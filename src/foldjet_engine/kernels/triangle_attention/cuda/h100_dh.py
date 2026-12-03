@@ -248,7 +248,12 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None = None) -> tor
             u = ext_d64_f8().triattn_d64_forward(proj16, sbias, gb, H, D**-0.5, kt, *f8)
         else:
             u = core.triattn_d64_forward(proj16, sbias, gb, H, D**-0.5, kt)
-        return _tail(module, pack, u, pair_p, B, L, L0, C, trans)
+        # q | k | v | g (4 H D channels per pair entry) and the bias are dead once the core ran: freed before the output projection, and u
+        # handed over so _tail frees it once projected (held here they set the module's peak: 4 + 1 + 1 pair-sized buffers at the last add)
+        del proj16, sbias, f8
+        box = [u]
+        del u
+        return _tail(module, pack, box, pair_p, B, L, L0, C, trans)
     y = _glue().ln_fwd(x, lnw, lnb, module.ln_pair.eps, L, trans)[0]  # the attention's row layout
     proj = torch.mm(y, pack["wcat"].t())
     # the pair bias [B, H, L, L]: from the rows the attention reads, or (an ending node on ``transposed_bias=False``) the pair as it is
@@ -259,11 +264,16 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None = None) -> tor
     # the 64-key tiles past each sample's last attended key (masked in every row, the padding included) skipped: the same bits
     kt = key_tiles(mask, L, 64)
     u = ext().triattn_dh_forward(proj, bias.contiguous(), gb, H, D, D**-0.5, query_tile(L, D), kt)
-    return _tail(module, pack, u, pair_p, B, L, L0, C, trans)
+    del proj, bias, y, yb
+    box = [u]
+    del u
+    return _tail(module, pack, box, pair_p, B, L, L0, C, trans)
 
 
-def _tail(module, pack, u, pair_p, B: int, L: int, L0: int, C: int, trans: bool) -> torch.Tensor:
-    """u Wo^T [+ out bias] (cuBLAS), back into the pair's layout (standard / untransposed / dual), + the pair."""
+def _tail(module, pack, box: list, pair_p, B: int, L: int, L0: int, C: int, trans: bool) -> torch.Tensor:
+    """u Wo^T [+ out bias] (cuBLAS), back into the pair's layout (standard / untransposed / dual), + the pair. ``box`` = [u], the only
+    reference: u is freed as soon as its projections are made."""
+    u = box.pop()
 
     def project(w):
         t = torch.mm(u, w.t())
@@ -274,10 +284,13 @@ def _tail(module, pack, u, pair_p, B: int, L: int, L0: int, C: int, trans: bool)
     kept = project(pack["wo"])
     if getattr(module, "dual_output", False):
         other = torch.mm(u, pack["wo_t"].t()).view(B, L, L, C)
+        del u
         delta = kept.transpose(1, 2) + other if trans else kept + other.transpose(1, 2)
     elif trans and not getattr(module, "untransposed_output", False):
+        del u
         delta = kept.transpose(1, 2)
     else:
+        del u
         delta = kept
     out = pair_p + delta
     return out[:, :L0, :L0].contiguous() if L != L0 else out
