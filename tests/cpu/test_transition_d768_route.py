@@ -1,6 +1,7 @@
 """H100 Transition D 768 (n 2) route: inference and training at every row count take the generic kernels, not the wide D768 build (its
 training structure: a / b written, [Wa; Wb] packed per call -- 1.6 - 2.1x slower at inference, 1.2 - 1.85x slower per training step above
-768 rows). Inference falls back to the wide build above 16384 rows. ``prefers_generic`` reads only dtype and shape, so this runs on CPU tensors."""
+768 rows). Inference falls back to the wide build above 16384 rows.
+``prefers_generic`` reads only dtype and shape, so this runs on CPU tensors."""
 
 import pytest
 import torch

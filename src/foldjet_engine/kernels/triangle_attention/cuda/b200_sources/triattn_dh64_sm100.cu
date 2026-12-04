@@ -24,10 +24,10 @@ using namespace sm100;
 #define TA_SPLIT 1        // forward: 1 = two issue warps (1: QK^T, 14: PV), 0 = one warp issues both (as triattn_sm100.cu: the issue loops)
 #endif
 #ifndef TA_HB
-#define TA_HB 0           // forward, inference only (B200 2026-11-18 part 14): the head-dim-32 inference core's softmax loop -- the staged bias
-                          // is bf16(bias * log2 e) (the front writes it so) added by mixed fp32 + bf16 adds (no unpack), the row offset fixed
-                          // at the first 32 keys' maximum (no per-chunk maximum: the overflow guard after the tile, P shifted by a power of
-                          // two, as triattn_sm100.cu), TA_POLY of 16 exponential pairs on the FMA pipe, TA_CK-key chunks.  No LSE.
+#define TA_HB 0           // forward, inference only (B200): the head-dim-32 inference core's softmax loop -- the staged bias
+                          // is bf16(bias * log2 e) (the front writes it so) added by mixed fp32 + bf16 adds (no unpack), the row offset
+                          // fixed at the first 32 keys' maximum (no per-chunk maximum: the overflow guard after the tile, P shifted by a
+                          // power of two, as triattn_sm100.cu), TA_POLY of 16 exponential pairs on the FMA pipe, TA_CK-key chunks.  No LSE.
 #endif
 #ifndef TA_CK
 #define TA_CK 16          // (TA_HB) keys a softmax chunk (16 or 32)
@@ -36,14 +36,16 @@ using namespace sm100;
 #define TA_POLY 0         // (TA_HB) exponential pairs of 16 on the FMA-pipe polynomial
 #endif
 #ifndef TA_O1
-#define TA_O1 0           // (with TA_HB; experiment, part 14) the row sum inside the PV MMA: [O | l] += P [V | 1], N = 80 (the B operand's second
-                          // MN block, reached by the descriptor's leading-byte offset, is a 2 KiB block of ones in place of the row-sum handoff);
-                          // no FADD2 a pair, no overflow guard (a row whose l / O leaves range is recomputed exactly at the drain).  TMEM:
-                          // two S / P buffers (2 x 128) + 2 x 80 = 416 columns.
+#define TA_O1 0           // (with TA_HB; experiment) the row sum inside the PV MMA: [O | l] += P [V | 1], N = 80 (the B operand's
+                          // second MN block, reached by the descriptor's leading-byte offset, is a 2 KiB block of ones in place of the
+                          // row-sum handoff); no FADD2 a pair, no overflow guard (a row whose l / O leaves range is recomputed exactly at
+                          // the drain).  TMEM: two S / P buffers (2 x 128) + 2 x 80 = 416 columns.
 #endif
 static_assert(!TA_O1 || TA_HB, "TA_O1 needs TA_HB");
 #ifndef TA_QS
-#define TA_QS 0           // (TA_HB, as triattn_sm100.cu TA_QS) q arrives pre-scaled by scale * log2 e (the host scales the q weight rows) and a row whose first 32 keys stay inside +-TA_QT keeps offset 0: the later tiles of a warp whose rows all have offset 0 take the loop with x = S + bias (two FHADD a key pair, no FFMA2)
+#define TA_QS 0           // (TA_HB, as triattn_sm100.cu TA_QS) q arrives pre-scaled by scale * log2 e (the host scales the q
+                          // weight rows) and a row whose first 32 keys stay inside +-TA_QT keeps offset 0: the later tiles of a
+                          // warp whose rows all have offset 0 take the loop with x = S + bias (two FHADD a key pair, no FFMA2)
 #endif
 static_assert(!TA_QS || TA_HB, "TA_QS needs TA_HB");
 constexpr float TA_QT = 24.f;
@@ -52,7 +54,8 @@ constexpr int D = 64, BM = 128, BN = 128, R = 2;
 constexpr int QT = BM * D;                                 // Q tile [128 q][64], 128B swizzle (16 KiB)
 constexpr int KVT = BN * D;                                // K or V tile [128 k][64], 128B swizzle (16 KiB)
 constexpr int BT = BM * BN;                                // bias tile [2 key halves][128 q][64], 128B swizzle, bf16 (32 KiB)
-constexpr int NKV = 3, NB = 2, NS = TA_O1 ? 2 : 3;         // K | V stages, bias stages, S / P TMEM buffers (NKV >= NS: QK^T runs NS - 1 ahead)
+constexpr int NKV = 3, NB = 2, NS = TA_O1 ? 2 : 3;         // K | V stages, bias stages, S / P TMEM
+                                                           // buffers (NKV >= NS: QK^T runs NS - 1 ahead)
 constexpr int DO = TA_O1 ? 80 : D;                         // O columns a row (TA_O1: column 64 .. 79 = the row sum)
 constexpr int THREADS = 448 + 32 * TA_SPLIT;                // 0 TMA, 1 MMA (QK^T), 2-5 / 6-9 softmax groups, 10-13 epilogue, 14 MMA (PV)
 constexpr int SMEM = (2 * R * QT + NKV * 2 * KVT + NB * BT) * 2 + 2 * R * BM * 4 + 512;   // (TA_O1: the row sums' 2 KiB hold the ones)
@@ -79,7 +82,12 @@ __device__ __forceinline__ float2 logit2hb(uint32_t w, float s0, float s1, float
 template <bool B> struct BC { static constexpr bool value = B; };
 __device__ __forceinline__ float2 logit2q(uint32_t w, float s0, float s1) { return make_float2(badd_lo(w, s0), badd_hi(w, s1)); }
 __device__ __forceinline__ float2 ex2_poly2(float2 x) {
-  x.x = fminf(fmaxf(x.x, -126.f), 128.f); x.y = fminf(fmaxf(x.y, -126.f), 128.f);  // upper clamp 128: a logit >= 2^128 above the offset must come out as inf / NaN (the guard's `hi` test then recomputes the tile exactly); without it n >= 129 carries out of the exponent field (garbage, often a tiny finite P: the spike key silently vanishes or the row turns NaN)
+  x.x = fminf(fmaxf(x.x, -126.f), 128.f); x.y = fminf(fmaxf(x.y, -126.f), 128.f);  // upper clamp 128: a logit >= 2^128 above the
+                                                                                   // offset must come out as inf / NaN (the guard's
+                                                                                   // `hi` test then recomputes the tile exactly);
+                                                                                   // without it n >= 129 carries out of the exponent
+                                                                                   // field (garbage, often a tiny finite P: the spike
+                                                                                   // key silently vanishes or the row turns NaN)
   const float2 t = add2(x, make_float2(12582912.f, 12582912.f));
   const float2 rr = add2(t, make_float2(-12582912.f, -12582912.f));
   const float2 f = add2(x, make_float2(-rr.x, -rr.y));
@@ -145,7 +153,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd64_sm100(
     int* __restrict__ FLAGS,
     const __nv_bfloat16* __restrict__ QG,                // (TA_HB) q / k [B*N*S rows at stride LD][H*64]: the overflow guard's recompute
     const __nv_bfloat16* __restrict__ KG, int LD,
-    const __nv_bfloat16* __restrict__ VG,                // (TA_O1) v at the stride LD and the pre-scaled bias [B*H*S][S]: a bad row's exact recompute
+    const __nv_bfloat16* __restrict__ VG,                // (TA_O1) v at the stride LD and the pre-scaled
+                                                         // bias [B*H*S][S]: a bad row's exact recompute
     const __nv_bfloat16* __restrict__ BG) {
   const int QTILES = S / BM, NK = S / BN, NG = (N + R - 1) / R;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -222,7 +231,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd64_sm100(
   } else if (warp == 1 || warp == 14) {
     // flattened sub-steps y (task k = y / SPT, key tile j, row r): QK^T runs up to NS - 1 sub-steps ahead of the PV GEMMs.
     // The indices of each issue stream are carried (no divisions) and, TA_SPLIT, warp 14 issues the PV stream while warp 1 issues
-    // QK^T(y) once PV(y - NS) has retired (its K / V stage barrier), as in triattn_sm100.cu (B200 2026-11-17).
+    // QK^T(y) once PV(y - NS) has retired (its K / V stage barrier), as in triattn_sm100.cu (B200).
     const int SPT = NK * R;
     const int mytasks = (int)blockIdx.x < ntasks ? (ntasks - 1 - (int)blockIdx.x) / (int)gridDim.x + 1 : 0;
     const int total = mytasks * SPT;
@@ -968,7 +977,8 @@ __global__ void __launch_bounds__(KB_THREADS, 1) triattn_bwd64_kv(
           }
           tmem_wait_ld();
           if (c == 1) {                             // both chunks loaded: the group's S^T buffer takes its next stage
-            fence_proxy_async();                    // the bias^T tile's reads, before its release: an arrive alone does not wait for outstanding LDS
+            fence_proxy_async();                    // the bias^T tile's reads, before its release: an
+                                                    // arrive alone does not wait for outstanding LDS
             tc_fence_before();
             __syncwarp();
             if (lane == 0) { arrive(A(se + gi)); arrive(A(be + bs)); }
@@ -1054,7 +1064,8 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd64_q(
     const __grid_constant__ CUtensorMap bmap,            // bias bf16 [B*H*S][S], box (64, 128), 128B swizzle
     const float* __restrict__ LSE, const float* __restrict__ DELTA,
     __nv_bfloat16* __restrict__ DQ, long ldo,            // [B*N*S rows at stride ldo][H*64]
-    const __grid_constant__ CUtensorMap dbmap,           // dbias slabs fp32 [P][B*H*S][S]; box (32, 128), 128B swizzle (deterministic: see triattn_sm100.cu)
+    const __grid_constant__ CUtensorMap dbmap,           // dbias slabs fp32 [P][B*H*S][S]; box (32, 128), 128B
+                                                         // swizzle (deterministic: see triattn_sm100.cu)
     const int per, const int bhs) {                      // tasks a CTA (a contiguous range), B*H*S
   const int QTL = S / BM, NG = (N + QR - 1) / QR, NKS = S / QB_KW, SPT = QR * NKS;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -1225,7 +1236,8 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd64_q(
           lse[r] = sLD[r * QB_LD + row];
           dl[r] = sLD[r * QB_LD + BM + row] + sLD[r * QB_LD + 2 * BM + row];
         }
-        fence_proxy_async();                        // the staging's reads (Q / dO, lse / delta), before its release: an arrive alone does not wait for outstanding LDS
+        fence_proxy_async();                        // the staging's reads (Q / dO, lse / delta), before its
+                                                    // release: an arrive alone does not wait for outstanding LDS
         __syncwarp();
         if (lane == 0) arrive(A(ae));
         tmem_wait_st();
@@ -1252,7 +1264,8 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd64_q(
 #pragma unroll
           for (int i = 0; i < 32; ++i) dacc[i] = 0.f;
         }
-        fence_proxy_async();                        // the bias tile's reads, before its release: an arrive alone does not wait for outstanding LDS
+        fence_proxy_async();                        // the bias tile's reads, before its release: an
+                                                    // arrive alone does not wait for outstanding LDS
         __syncwarp();
         if (lane == 0) arrive(A(be + bs));
 #pragma unroll
@@ -1386,7 +1399,7 @@ std::vector<torch::Tensor> triattn_fwd64(torch::Tensor q, torch::Tensor k, torch
 // q / 128 has n_u slabs
 __global__ void __launch_bounds__(256) tri_db_slabs64(const float* __restrict__ SL, float* __restrict__ DB, int S, int NG, int per, long total, long n4) {
   // a block = 32 float4 columns x 8 slab lanes: lane g sums slabs g, g + 8, ... (loads in flight), lane 0 adds the lane sums in lane
-  // order -- a fixed order every run (B200 2026-11-17: a thread walking every slab in series was latency-bound, 7 us at L128)
+  // order -- a fixed order every run (B200: a thread walking every slab in series was latency-bound, 7 us at L128)
   const int col = threadIdx.x & 31, lane = threadIdx.x >> 5;
   const long i = (long)blockIdx.x * 32 + col;
   float4 a = make_float4(0.f, 0.f, 0.f, 0.f);

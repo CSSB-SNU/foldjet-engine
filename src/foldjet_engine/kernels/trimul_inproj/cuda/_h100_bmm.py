@@ -5,6 +5,7 @@
 tiles as static-schedule kernels at the same speed. ATen re-installs its workspace each time it fetches the handle, so the
 setting stays local to these calls.
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda._h100_bmm.md
 
 import ctypes
 
@@ -141,7 +142,7 @@ def bmm(a, b, out):
 #: The TriMul contraction through a measured cuBLASLt configuration. cuBLAS's default heuristic (torch.bmm, and ``bmm`` above) is
 #: 5-18 % slower than another configuration of the same kernel family (algorithm 66, one k-pass: no split-K, the same fp32
 #: accumulation per output, outputs bitwise equal) at several TriMul lengths on H100; which one wins, and whether the heuristic offers
-#: it, changes from length to length, so only lengths measured twice in separate processes are listed (2026-10-31, record
+#: it, changes from length to length, so only lengths measured twice in separate processes are listed (record
 #: docs/records/trimul_h100_d256_20261031.md). Key: (L, a transposed (incoming), planes per launch) -> (tile id, custom option,
 #: cluster shape id) as cublasLtMatmulAlgoConfigGetAttribute reports them for the heuristic candidate. Anything else: ``bmm``.
 LT_CONFIGS: dict = {

@@ -1,18 +1,20 @@
-"""H100 inference with large-magnitude activations: the ``cuda`` backend must stay finite and as accurate as the ``pytorch`` backend when the residual
-streams carry |x| of 1e3 and spikes of 6.5e4 / 1e5 / 1e6 (AF3 MSA activations reach ~65536, past the fp16 maximum 65504).
+"""H100 inference with large-magnitude activations: the ``cuda`` backend must stay finite and as accurate as the ``pytorch`` backend when
+the residual streams carry |x| of 1e3 and spikes of 6.5e4 / 1e5 / 1e6 (AF3 MSA activations reach ~65536, past the fp16 maximum 65504).
 
-Why this test exists: the engine's judge and tests draw N(0, 1) inputs, where no intermediate leaves the fp16 range; a kernel that converts a residual or a
-raw activation to fp16 (the sm80 Transition's fp16 GEMM2 accumulator initialised with the residual: inf at 65536, the 5090 5I28 run) is invisible to them.
-Every H100 kernel family on an AF3 / Protenix / Boltz inference path is driven here with:
+Why this test exists: the engine's judge and tests draw N(0, 1) inputs, where no intermediate leaves the fp16 range; a kernel that converts
+a residual or a raw activation to fp16 (the sm80 Transition's fp16 GEMM2 accumulator initialised with the residual: inf at 65536, the 5090
+5I28 run) is invisible to them. Every H100 kernel family on an AF3 / Protenix / Boltz inference path is driven here with:
 
 * ``scale1e3``: the stressed inputs times 1e3;
-* ``spike65536`` / ``spike1e5`` / ``spike1e6``: 1 % of the entries of the stressed inputs replaced by +-65536 / 1e5 / 1e6 (the rest N(0, 1)).
+* ``spike65536`` / ``spike1e5`` / ``spike1e6``: 1 % of the entries of the
+  stressed inputs replaced by +-65536 / 1e5 / 1e6 (the rest N(0, 1)).
 
-The stressed inputs are the residual-carrying streams (``x`` / ``single`` / ``msa`` / ``pair`` / ``q``); masks, conditioning and the pair bias of the
-DiT blocks are left as they are (a 1e5 conditioning drives the softmax to a one-hot in every backend: not a numerics question).  The checks, per
-(module, mode): no Triton launch and the ``cuda`` backend connected; every output of the ``cuda`` backend finite; its error against the float64 gold
-(the ``pytorch`` backend with float64 parameters and inputs), taken over the outputs that are not themselves spikes, within the ``pytorch`` backend's own
-error (the engine accuracy standard, not bit-identity).  The float64 gold does not overflow, so a non-finite ``cuda`` output is always a bug.
+The stressed inputs are the residual-carrying streams (``x`` / ``single`` / ``msa`` / ``pair`` / ``q``); masks, conditioning and the pair
+bias of the DiT blocks are left as they are (a 1e5 conditioning drives the softmax to a one-hot in every backend: not a numerics question).
+The checks, per (module, mode): no Triton launch and the ``cuda`` backend connected; every output of the ``cuda`` backend finite; its error
+against the float64 gold (the ``pytorch`` backend with float64 parameters and inputs), taken over the outputs that are not themselves
+spikes, within the ``pytorch`` backend's own error (the engine accuracy standard, not bit-identity).  The float64 gold does not overflow, so
+a non-finite ``cuda`` output is always a bug.
 """
 
 from __future__ import annotations
@@ -158,7 +160,8 @@ def _outputs(out) -> list[torch.Tensor]:
 
 
 def _errors(out: torch.Tensor, gold: torch.Tensor) -> tuple[float, float]:
-    """(rms, max) error relative to the gold's rms / max, over the entries of the gold that are not spikes (all entries when there are none)."""
+    """(rms, max) error relative to the gold's rms / max, over the entries
+    of the gold that are not spikes (all entries when there are none)."""
     d, g = out.double() - gold, gold
     keep = g.abs() < 1e3
     if int(keep.sum()) > 0:
@@ -231,7 +234,8 @@ def test_large_magnitude_inference_sm90(case, mode: str) -> None:
         )
 
 
-# --------------------------------------------------------------------------------------------------------------------------------- TriAttn logit range
+# ---------------------------------------------------------------------------------------------------------------------------------
+# TriAttn logit range
 @needs_h100
 @pytest.mark.parametrize("starting", [False, True])
 @pytest.mark.parametrize(
@@ -242,8 +246,9 @@ def test_large_magnitude_inference_sm90(case, mode: str) -> None:
     ],
 )
 def test_triattn_fp16_logit_headroom_sm90(module: str, kwargs: dict, starting: bool) -> None:
-    """The H100 TriAttn cores keep the raw scores q.k + bias / scale in fp16 (documented range |s| < 65504).  LayerNorm bounds q / k / bias whatever the
-    activation magnitude, so only the pair LayerNorm gain can push the scores: a gain of 10 (scores x 100, far above a trained model's) must stay finite."""
+    """The H100 TriAttn cores keep the raw scores q.k + bias / scale in fp16 (documented range |s| < 65504).  LayerNorm bounds q / k / bias
+    whatever the activation magnitude, so only the pair LayerNorm gain can push the
+    scores: a gain of 10 (scores x 100, far above a trained model's) must stay finite."""
     base, gen = _build(module, dict(kwargs, starting=starting))
     with torch.no_grad():
         for name, p in base.named_parameters():
@@ -264,7 +269,8 @@ def test_triattn_fp16_logit_headroom_sm90(module: str, kwargs: dict, starting: b
         )
 
 
-# ----------------------------------------------------------------------------------------------------------------------------------- engine-fp8
+# -----------------------------------------------------------------------------------------------------------------------------------
+# engine-fp8
 FP8_CASES = [
     c for c in CASES if c[0] in ("transition_d128n4", "triattn_h16_d128", "trimul_d128_out", "opm_d128", "pwa_d128", "token_dit_protenix")
 ]
@@ -273,8 +279,9 @@ FP8_CASES = [
 @needs_h100
 @pytest.mark.parametrize("case", FP8_CASES, ids=[c[0] for c in FP8_CASES])
 def test_engine_fp8_large_magnitude_sm90(case) -> None:
-    """The opt-in ``engine-fp8`` backend (static e4m3 scales taken on the first call): a normal first call, then a call with 1e5 spikes -- finite (after
-    the lazy guard's re-run when a route saturated: ``fp8.check()``) and within the e4m3 routes' own error of the float64 gold."""
+    """The opt-in ``engine-fp8`` backend (static e4m3 scales taken on the first call): a normal first call, then a call with 1e5 spikes --
+    finite (after the lazy guard's re-run when a route saturated: ``fp8.check()``)
+    and within the e4m3 routes' own error of the float64 gold."""
     from foldjet_engine import fp8
 
     _, module, kwargs, keys, length, samples, depth = case

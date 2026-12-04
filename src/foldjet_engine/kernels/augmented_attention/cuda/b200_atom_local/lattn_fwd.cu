@@ -144,8 +144,9 @@ local_attn_fwd(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__
                   const __nv_bfloat16* __restrict__ qp, const __nv_bfloat16* __restrict__ kp, const __nv_bfloat16* __restrict__ vp, __nv_bfloat16* __restrict__ op) {
   extern __shared__ __align__(1024) uint8_t sm[];
   __shared__ int sred[32];
-#ifdef LATTN_PDL                                                       // the B200 variant path's build (2026-11-17): a programmatic dependent
-  pdl_wait();                                                          // launch -- no global access before this (q / k / v, the bias, the mask),
+#ifdef LATTN_PDL                                                       // the B200 variant path's build: a programmatic dependent
+  pdl_wait();                                                          // launch -- no global access before this
+                                                                       // (q / k / v, the bias, the mask),
   pdl_launch();                                                        // and the next kernel (post_fwd) may stage its weights meanwhile
 #endif
   const uint32_t su = smem_u32(sm);

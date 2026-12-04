@@ -35,7 +35,8 @@ void launch_attn_fwd(const a100::AttnParams& p, int z, int rows = 0) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The front: one persistent CTA of G::NW warps per SM (each warp walks the 32-token tiles of the grid-stride), W' resident in shared memory.
+// The front: one persistent CTA of G::NW warps per SM (each warp walks
+// the 32-token tiles of the grid-stride), W' resident in shared memory.
 template <class G>
 void launch_front(const a100::F1Params& p, int nsm) {
   static bool set[64] = {};                                   // the attribute is per device
@@ -74,8 +75,8 @@ void launch_attn_rf(const a100::AttnParams& p, int z, double scl, const at::Tens
   C10_CUDA_CHECK(err);
 }
 
-// The per-sample key tiles (a100::rf_key_tiles) of an inference call's global key mask [Z, L] (bool / uint8, non-zero = live), or an undefined
-// tensor when there is none: the cores then stream every key.
+// The per-sample key tiles (a100::rf_key_tiles) of an inference call's global key mask [Z, L] (bool / uint8, non-zero = live), or an
+// undefined tensor when there is none: the cores then stream every key.
 at::Tensor key_tiles_of(const torch::Tensor& key_mask, int64_t Z, int64_t L, const torch::Tensor& like) {
   if (!key_mask.defined() || !key_mask.numel()) return at::Tensor();
   TORCH_CHECK(key_mask.is_cuda() && key_mask.device() == like.device() && (key_mask.scalar_type() == at::kBool || key_mask.scalar_type() == at::kByte) &&
@@ -86,14 +87,16 @@ at::Tensor key_tiles_of(const torch::Tensor& key_mask, int64_t Z, int64_t L, con
   return kt;
 }
 
-// Inference core selection of the fast entries (attn_rf_set): -1 = the measured rule, 0 = the tuned AttnCfg cores, 1 / 2 = an rf geometry (A/B knob).
+// Inference core selection of the fast entries (attn_rf_set): -1 = the measured
+// rule, 0 = the tuned AttnCfg cores, 1 / 2 = an rf geometry (A/B knob).
 int g_rf_mode = -1;
 
 // rows: as launch_attn_rf (a row block must be a whole number of the geometry's CTA rows, else false).
 template <bool GATE>
 bool try_attn_rf(const a100::AttnParams& p, int z, double scl, const at::TensorOptions& opts, int rows = 0) {
   int mode = g_rf_mode;
-  if (mode < 0) mode = 2;               // L >= 512 (the callers' gate): the rf core at every measured cell (A100 80GB, d128 / d256, L 512-2048)
+  if (mode < 0) mode = 2;               // L >= 512 (the callers' gate): the rf core at every
+                                        // measured cell (A100 80GB, d128 / d256, L 512-2048)
   if (p.L % 128 != 0) return false;
   switch (mode) {
     case 1:                                                                                   // 2 x 2 warps, 4 rows x 64 queries (A/B)
@@ -231,17 +234,17 @@ void compact_attention_gate(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   compact_attention_impl<true>(q, k, v, bias, mask, out, indices, counts, compact_bias, scl, gate);
 }
 
-// Attention core forward.  q / k / v / out: token-major bf16 [z * L * L, ld] (element strides ldq / ldk / ldv / ldo, unit column stride; head h = columns
-// [32 h, 32 h + 32)); bias [z, H, L, L] bf16 contiguous (masked keys = bf16 min); lse: [z, H, L, L] fp32 or empty.  Schedule: `rows` pair rows
-// per CTA, `bn` keys per tile, `minb` CTAs per SM the registers are bounded for.
+// Attention core forward.  q / k / v / out: token-major bf16 [z * L * L, ld] (element strides ldq / ldk / ldv / ldo, unit column stride;
+// head h = columns [32 h, 32 h + 32)); bias [z, H, L, L] bf16 contiguous (masked keys = bf16 min); lse: [z, H, L, L] fp32 or empty.
+// Schedule: `rows` pair rows per CTA, `bn` keys per tile, `minb` CTAs per SM the registers are bounded for.
 template <int TUNED>
 void attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor out, torch::Tensor lse, int64_t L, int64_t H,
               int64_t Z, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldo, double scl, int64_t rows, int64_t bn, int64_t minb, torch::Tensor key_mask) {
   for (auto* t : {&q, &k, &v, &bias, &out}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == at::kBFloat16, "attn_fwd: bf16 CUDA tensors");
   TORCH_CHECK(bias.is_contiguous() && bias.numel() == Z * H * L * L, "attn_fwd: bias [z, H, L, L] contiguous");
   TORCH_CHECK(L % a100::TA_BM == 0 && L >= a100::TA_BM, "attn_fwd: L must be a multiple of 128");
-  // q / k / v / out are token-major views (rows of H * 32 channels, element stride ld between tokens: the projections of the front keep q | k | v | g in one
-  // [T, 512] buffer), so the extents are the storage's, and the 16-byte loads need aligned bases and strides
+  // q / k / v / out are token-major views (rows of H * 32 channels, element stride ld between tokens: the projections of the front keep q |
+  // k | v | g in one [T, 512] buffer), so the extents are the storage's, and the 16-byte loads need aligned bases and strides
   const int64_t T = Z * L * L;
   for (auto [t, ld] : std::initializer_list<std::pair<const torch::Tensor*, int64_t>>{{&q, ldq}, {&k, ldk}, {&v, ldv}, {&out, ldo}}) {
     TORCH_CHECK(ld >= H * 32 && ld % 8 == 0 && reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, "attn_fwd: row strides / alignment");
@@ -283,9 +286,9 @@ void attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor b
   else TORCH_CHECK(false, "attn_fwd: unsupported schedule (rows, bn, minb)");
 }
 
-// The gated inference core of attn_fwd_gate_fast (no plain output, no log-sum-exp; p.key_tiles optional) over every pair row (rows = 0) or over a block
-// of one sample's rows (attn_fwd_gate_rows, z = 1).  One selection for both, so a row block computes the bits of the whole-pair call's rows: the rf
-// core at L >= 512, the tuned AttnCfg cores otherwise.
+// The gated inference core of attn_fwd_gate_fast (no plain output, no log-sum-exp; p.key_tiles optional) over every pair row (rows = 0) or
+// over a block of one sample's rows (attn_fwd_gate_rows, z = 1).  One selection for both, so a row block computes the bits of the
+// whole-pair call's rows: the rf core at L >= 512, the tuned AttnCfg cores otherwise.
 static void launch_gate_inference(const a100::AttnParams& p, int z, double scl, const at::TensorOptions& opts, int rows = 0) {
   const int L = p.L, H = p.H;
   if (L >= 512 && try_attn_rf<true>(p, z, scl, opts, rows)) return;
@@ -298,8 +301,9 @@ static void launch_gate_inference(const a100::AttnParams& p, int z, double scl, 
   else launch_attn_fwd<a100::AttnCfg<2, 4, 32, 2, true>>(p, z, rows);
 }
 
-// Attention core forward with the sigmoid gate fused into its epilogue (the generic-width path): aout [z L L, ldao] = bf16(sigmoid(gate) bf16(out)) where gate is the front's g columns
-// (token-major view, row stride ldgate); `out` (the plain attention output, needed by the backward) may be an empty tensor.  The default schedule (2 rows, 32 keys, 2 CTAs per SM).
+// Attention core forward with the sigmoid gate fused into its epilogue (the generic-width path): aout [z L L, ldao] = bf16(sigmoid(gate)
+// bf16(out)) where gate is the front's g columns (token-major view, row stride ldgate); `out` (the plain attention output, needed by the
+// backward) may be an empty tensor.  The default schedule (2 rows, 32 keys, 2 CTAs per SM).
 template <int TUNED>
 void attn_fwd_gate(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor out, torch::Tensor lse, torch::Tensor gate, torch::Tensor aout, int64_t L,
                    int64_t H, int64_t Z, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldo, int64_t ldgate, int64_t ldao, double scl, torch::Tensor key_mask) {
@@ -324,7 +328,8 @@ void attn_fwd_gate(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Ten
   at::Tensor kt;   // inference: stream keys only up to each sample's last live key
   if (TUNED == 3 && !lse.numel() && !out.numel() && (kt = key_tiles_of(key_mask, Z, L, q)).defined()) p.key_tiles = kt.data_ptr<int>();
   if (TUNED == 4) {
-    launch_attn_fwd<a100::AttnCfg<2, 4, 32, 2, true, false, 128, true>>(p, (int)Z);   // training forward (out / lse kept): the fixed-shift gated core
+    launch_attn_fwd<a100::AttnCfg<2, 4, 32, 2, true, false, 128, true>>(p, (int)Z);   // training forward (out / lse
+                                                                                      // kept): the fixed-shift gated core
     return;
   }
   if (TUNED == 3 && !lse.numel() && !out.numel()) {
@@ -338,12 +343,12 @@ void attn_fwd_gate(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Ten
   else launch_attn_fwd<a100::AttnCfg<2, 4, 32, 2, true>>(p, (int)Z);
 }
 
-// The gated inference core of `attn_fwd_gate_fast` on a block of `rows` pair rows of one sample (the row-blocked inference of the wide path, sm80_wide.forward_rows:
-// pairs whose whole-pair projections would not fit).  q / k / v / gate / aout are token-major views of the block ([rows L, ld], token (i, j) at i L + j); bias
-// [1, H, L, L] is the whole sample's (query j, key k; masked keys = bf16 min), shared by every row; key_mask: the sample's [1, L] key mask (bool / uint8) or
-// an empty tensor, as attn_fwd_gate_fast takes it (the keys streamed up to the last live one).  The core and schedule of attn_fwd_gate_fast at the same L
-// (launch_gate_inference: the rf core at L >= 512), the grid covering the block's rows only: each row's output bits are the whole-pair call's.  No plain
-// output, no log-sum-exp (inference).
+// The gated inference core of `attn_fwd_gate_fast` on a block of `rows` pair rows of one sample (the row-blocked inference of the wide
+// path, sm80_wide.forward_rows: pairs whose whole-pair projections would not fit).  q / k / v / gate / aout are token-major views of the
+// block ([rows L, ld], token (i, j) at i L + j); bias [1, H, L, L] is the whole sample's (query j, key k; masked keys = bf16 min), shared
+// by every row; key_mask: the sample's [1, L] key mask (bool / uint8) or an empty tensor, as attn_fwd_gate_fast takes it (the keys streamed
+// up to the last live one).  The core and schedule of attn_fwd_gate_fast at the same L (launch_gate_inference: the rf core at L >= 512),
+// the grid covering the block's rows only: each row's output bits are the whole-pair call's.  No plain output, no log-sum-exp (inference).
 void attn_fwd_gate_rows(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor gate, torch::Tensor aout, int64_t L, int64_t H, int64_t rows,
                         int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldgate, int64_t ldao, double scl, torch::Tensor key_mask) {
   for (auto* t : {&q, &k, &v, &bias, &gate, &aout}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == at::kBFloat16, "attn_fwd_gate_rows: bf16 CUDA tensors");
@@ -367,9 +372,10 @@ void attn_fwd_gate_rows(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch
   launch_gate_inference(p, 1, scl, q.options(), (int)rows);
 }
 
-// The front: input LayerNorm + q | k | v | g + bias projections (f1_sm80.cuh).  x [T, 128] bf16 (T = Z L^2 tokens of Z square pair stacks, L a multiple of
-// 128; transposed != 0: the ending node, token (a, b) read from row (b, a)), w [520, 128] bf16 = W' (rows 516-519 zero), bvec [520] fp32, mask [Z, L]
-// uint8 or empty, out [T, 512] bf16 (q | k | v | g, token-major), bias [Z, 4, L, L] bf16, lnst [T, 2] fp32 (mean, rstd) or empty.
+// The front: input LayerNorm + q | k | v | g + bias projections (f1_sm80.cuh).  x [T, 128] bf16 (T = Z L^2 tokens of Z square pair stacks,
+// L a multiple of 128; transposed != 0: the ending node, token (a, b) read from row (b, a)), w [520, 128] bf16 = W' (rows 516-519 zero),
+// bvec [520] fp32, mask [Z, L] uint8 or empty, out [T, 512] bf16 (q | k | v | g, token-major), bias [Z, 4, L, L] bf16, lnst [T, 2] fp32
+// (mean, rstd) or empty.
 void front(torch::Tensor x, torch::Tensor w, torch::Tensor bvec, torch::Tensor mask, torch::Tensor out, torch::Tensor bias, torch::Tensor lnst, torch::Tensor xh,
            int64_t L, int64_t transposed, double eps, int64_t nw) {
   const int64_t T = x.numel() / 128;
@@ -398,8 +404,8 @@ void front(torch::Tensor x, torch::Tensor w, torch::Tensor bvec, torch::Tensor m
   else TORCH_CHECK(false, "front: unsupported warps per CTA");
 }
 
-// The front's weights in its layout (f1_pack_kernel): wq / wk / wv / wg [128, 128] bf16, wb [4, 128] bf16 (contiguous), gamma / beta [128] fp32
-// -> wp [520, 128] bf16, bvec [520] fp32.
+// The front's weights in its layout (f1_pack_kernel): wq / wk / wv / wg [128, 128] bf16, wb [4, 128] bf16 (contiguous), gamma / beta [128]
+// fp32 -> wp [520, 128] bf16, bvec [520] fp32.
 void front_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tensor wg, torch::Tensor wb, torch::Tensor gamma, torch::Tensor beta,
                 torch::Tensor wp, torch::Tensor bvec) {
   const torch::Tensor* ws[5] = {&wq, &wk, &wv, &wg, &wb};
@@ -419,9 +425,9 @@ void front_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Ten
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The back (f3_sm80.cuh): out = res + bf16(bf16(sigmoid(g) o) . Wo^T).  o [T, 128] bf16 contiguous (the attention output, token-major), g [T, 128] bf16 with
-// row stride ldg = g.stride(0) (the gate columns of the front's [T, 512] buffer), wo [128, 128] bf16 (to_out.weight), res / out [Z, L, L, 128] bf16
-// contiguous and distinct (transposed != 0: the ending node, token (a, b) reads / writes row (b, a)).
+// The back (f3_sm80.cuh): out = res + bf16(bf16(sigmoid(g) o) . Wo^T).  o [T, 128] bf16 contiguous (the attention output, token-major), g
+// [T, 128] bf16 with row stride ldg = g.stride(0) (the gate columns of the front's [T, 512] buffer), wo [128, 128] bf16 (to_out.weight),
+// res / out [Z, L, L, 128] bf16 contiguous and distinct (transposed != 0: the ending node, token (a, b) reads / writes row (b, a)).
 void back(torch::Tensor o, torch::Tensor g, torch::Tensor wo, torch::Tensor res, torch::Tensor out, torch::Tensor ds, int64_t L, int64_t transposed, int64_t nw) {
   const int64_t T = o.numel() / 128;
   TORCH_CHECK(L % 128 == 0 && L >= 128, "back: L must be a multiple of 128");
@@ -448,9 +454,10 @@ void back(torch::Tensor o, torch::Tensor g, torch::Tensor wo, torch::Tensor res,
   else TORCH_CHECK(false, "back: unsupported warps per CTA");
 }
 
-// The back's backward (b3_sm80.cuh): dout [T, 128] bf16 (the module's layout; transposed != 0: the ending node, token (a, b) reads row (b, a)), ds [Z, L, 128]
-// bf16 or empty, o [T, 128], g [T, 128] (row stride g.stride(0): the gate columns of the front's [T, 512] buffer), wot [128, 128] = Wo^T.  Writes dg
-// [T, 128] (row stride dg.stride(0): the gate columns of the [T, 512] gradient buffer), dov, dy, a [T, 128] (starting frame).
+// The back's backward (b3_sm80.cuh): dout [T, 128] bf16 (the module's layout; transposed != 0: the ending node, token (a, b) reads row (b,
+// a)), ds [Z, L, 128] bf16 or empty, o [T, 128], g [T, 128] (row stride g.stride(0): the gate columns of the front's [T, 512] buffer), wot
+// [128, 128] = Wo^T.  Writes dg [T, 128] (row stride dg.stride(0): the gate columns of the [T, 512] gradient buffer), dov, dy, a [T, 128]
+// (starting frame).
 template <class G>
 void launch_back_bwd(const a100::B3Params& p, int nsm) {
   static bool set[64] = {};                                   // the attribute is per device
@@ -495,9 +502,9 @@ void back_bwd(torch::Tensor dout, torch::Tensor ds, torch::Tensor o, torch::Tens
   else TORCH_CHECK(false, "back_bwd: unsupported warps per CTA");
 }
 
-// The front's backward (b1_sm80.cuh): d [T, 512] bf16 (dq | dk | dv | dg, row stride d.stride(0) >= 512), db [Z, 4, L, L] bf16, x / dout / dpair [T, 128]
-// bf16 in the module's layout (transposed != 0: the ending node, token (a, b) reads / writes row (b, a); dpair must not alias x or dout), lnst [T, 2]
-// fp32 (mean, rstd), wt [4, 128, 128] bf16 (W_p^T of q, k, v, g), wbt [128, 4] bf16 (Wb^T), gamma [128] fp32.
+// The front's backward (b1_sm80.cuh): d [T, 512] bf16 (dq | dk | dv | dg, row stride d.stride(0) >= 512), db [Z, 4, L, L] bf16, x / dout /
+// dpair [T, 128] bf16 in the module's layout (transposed != 0: the ending node, token (a, b) reads / writes row (b, a); dpair must not
+// alias x or dout), lnst [T, 2] fp32 (mean, rstd), wt [4, 128, 128] bf16 (W_p^T of q, k, v, g), wbt [128, 4] bf16 (Wb^T), gamma [128] fp32.
 template <class G>
 void launch_front_bwd(const a100::B1Params& p, int nsm) {
   static bool set[64] = {};                                   // the attribute is per device
@@ -541,9 +548,10 @@ void front_bwd(torch::Tensor d, torch::Tensor db, torch::Tensor x, torch::Tensor
   else TORCH_CHECK(false, "front_bwd: unsupported warps per CTA");
 }
 
-// The attention core's backward, query side (attn_bwd_dq_sm80.cuh): q / k / v token-major views [z L L, ld] bf16 (head h = columns [32 h, 32 h + 32)), dov
-// [z L L, lddo] (the attention output's gradient), bias [z, H, L, L] bf16, lse / delta [z, H, L, L] fp32 -> dq [z L L, lddq] bf16 (written in place, e.g. the
-// first 128 columns of the [T, 512] gradient buffer) and the partial bias gradients dbp [L / rows, z H, L, L] bf16 (``db_reduce`` sums them).
+// The attention core's backward, query side (attn_bwd_dq_sm80.cuh): q / k / v token-major views [z L L, ld] bf16 (head h = columns [32 h,
+// 32 h + 32)), dov [z L L, lddo] (the attention output's gradient), bias [z, H, L, L] bf16, lse / delta [z, H, L, L] fp32 -> dq [z L L,
+// lddq] bf16 (written in place, e.g. the first 128 columns of the [T, 512] gradient buffer) and the partial bias gradients dbp [L / rows, z
+// H, L, L] bf16 (``db_reduce`` sums them).
 template <class G>
 void launch_attn_bwd_dq(const a100::DqParams& p, int z) {
   static bool set[64] = {};                                   // the attribute is per device
@@ -597,8 +605,9 @@ void db_reduce(torch::Tensor dbp, torch::Tensor db, int64_t groups) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The attention core's backward, key side (attn_bwd_dkv_sm80.cuh): as attn_bwd_dq plus bias_t [z H, L, L] = the bias transposed (bias_t[k][j]) -> dk / dv
-// token-major views (written in place).  Schedule: `nst` query-tile ring stages, `bn` = 32 queries per tile, `minb` CTAs per SM.
+// The attention core's backward, key side (attn_bwd_dkv_sm80.cuh): as attn_bwd_dq plus bias_t [z H, L, L] = the bias transposed
+// (bias_t[k][j]) -> dk / dv token-major views (written in place).  Schedule: `nst` query-tile ring stages, `bn` = 32 queries per tile,
+// `minb` CTAs per SM.
 template <class G>
 void launch_attn_bwd_dkv(const a100::DkvParams& p, int z) {
   static bool set[64] = {};                                   // the attribute is per device
@@ -652,8 +661,9 @@ void bias_transpose(torch::Tensor bias, torch::Tensor bias_t, int64_t L) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The backward's weights in its kernels' layouts (wgrad_sm80.cuh, bwd_pack_kernel): wq / wk / wv / wg [128, 128], wb [4, 128], wo [128, 128] bf16 and the
-// LayerNorm scale (bf16 or fp32 [128]) -> wt [4, 128, 128] (W_p^T), wbt [128, 4], wot [128, 128] (Wo^T), gamma32 [128] fp32.
+// The backward's weights in its kernels' layouts (wgrad_sm80.cuh, bwd_pack_kernel): wq / wk / wv / wg [128, 128], wb [4, 128], wo [128,
+// 128] bf16 and the LayerNorm scale (bf16 or fp32 [128]) -> wt [4, 128, 128] (W_p^T), wbt [128, 4], wot [128, 128] (Wo^T), gamma32 [128]
+// fp32.
 void bwd_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tensor wg, torch::Tensor wb, torch::Tensor wo, torch::Tensor gamma, torch::Tensor wt,
               torch::Tensor wbt, torch::Tensor wot, torch::Tensor gamma32) {
   const torch::Tensor* ws[6] = {&wq, &wk, &wv, &wg, &wb, &wo};
@@ -676,8 +686,8 @@ void bwd_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tenso
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The parameters' gradients from G = D^T [xh | 1] ([516, 136] fp32): dwq / dwk / dwv / dwg [128, 128], dwb [4, 128] (bf16, written), dgamma / dbeta [128]
-// (the LayerNorm parameters' dtype, written); gamma / beta: the parameters themselves.
+// The parameters' gradients from G = D^T [xh | 1] ([516, 136] fp32): dwq / dwk / dwv / dwg [128, 128], dwb [4, 128] (bf16, written), dgamma
+// / dbeta [128] (the LayerNorm parameters' dtype, written); gamma / beta: the parameters themselves.
 void wgrad_finalize(torch::Tensor g, torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tensor wg, torch::Tensor wb, torch::Tensor dwq, torch::Tensor dwk,
                     torch::Tensor dwv, torch::Tensor dwg, torch::Tensor dwb, torch::Tensor gamma, torch::Tensor beta, torch::Tensor dgamma, torch::Tensor dbeta) {
   TORCH_CHECK(g.is_cuda() && g.scalar_type() == at::kFloat && g.is_contiguous() && g.numel() == 516 * 136, "wgrad_finalize: g [516, 136] fp32");

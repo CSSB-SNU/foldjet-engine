@@ -259,11 +259,14 @@ def forward(m, key_tensor, lnm_w, lnm_b, wv16, wg16, wo16, eps_m, w16):
 
 
 # ------------------------------------------------------------------------------------------------- the wide widths (pwa_wide)
-#: the pwa_wide widths served, (d_msa, channels per head) with 8 heads: AF3 / OpenFold3 / Protenix-v1 (64, 8), Protenix-v2 / OpenDDE (128, 8),
+#: the pwa_wide widths served, (d_msa, channels per head) with 8 heads: AF3 / OpenFold3 / Protenix-v1 (64, 8), Protenix-v2 / OpenDDE (128,
+#: 8),
 #: ESMFold2 (128, 16), and the BIG build (256, 32) of IntelliFold2 (d_pair 512; its gate / out pass is ``gate_w`` + ``out_w``).
 WIDE = ((64, 8), (128, 8), (128, 16), (256, 32))
-#: BIG build: ``ln_vt8`` also stores y (the bytes of ``ln_vg_w``'s y) and ``gate_w`` reads it, like the default route's ``BIG_INFER_Y``; needs
-#: N % 64 == 0, other lengths (N a multiple of 16) take the LayerNorm-again ``gate_w`` mode.  Module FP8 / default at S1024: with y 0.88 (N384) /
+#: BIG build: ``ln_vt8`` also stores y (the bytes of ``ln_vg_w``'s y) and ``gate_w`` reads it, like the default route's ``BIG_INFER_Y``;
+#: needs
+#: N % 64 == 0, other lengths (N a multiple of 16) take the LayerNorm-again ``gate_w`` mode.  Module FP8 / default at S1024: with y 0.88
+#: (N384) /
 #: 0.87 (N768), LayerNorm-again 0.98 / 0.97 (N400, a length without y: 1.03).  "0": always the LayerNorm-again mode
 BIG_Y = os.environ.get("FOLDJET_ENGINE_PWA_FP8_BIG_Y", "1") != "0"
 #: the BIG build is served from N % BIG_N_MULT == 0 (64: the y-keeping route; 16 admits the other multiples of 16, which lose at N400)

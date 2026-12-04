@@ -4,8 +4,10 @@
 //
 //   EPI_PLAIN   C[m, n] = acc (+ bias[n])                                   (the [v | g] projection, the gate logits)
 //   EPI_GATERES C[m, n] = R[m, n] + sigmoid(G[m % P, n]) acc                 (the residual gates: attention out, transition out)
-//   EPI_ADALN   C[m, c] = sigmoid(S + sb[c]) (X[m, c] - mean) rstd + B       (the AdaLN: S, B = the scale / bias columns c of aff [Ws; Wb]^T)
-//   EPI_SWIGLU  C[m, c] = silu(a) b                                          (the transition's expansion: a, b = columns c of xa [Wa; Wb]^T)
+//   EPI_ADALN   C[m, c] = sigmoid(S + sb[c]) (X[m, c] - mean) rstd + B       (the AdaLN: S, B = the scale / bias columns c of aff [Ws;
+//                                                                            Wb]^T)
+//   EPI_SWIGLU  C[m, c] = silu(a) b                                          (the transition's expansion: a, b = columns c of xa [Wa;
+//                                                                            Wb]^T)
 //
 // The paired epilogues (ADALN, SWIGLU) give a CTA the 64 output columns c0 .. c0 + 63 as B-tile rows 0 .. 63 = W1[c0 ..] and 64 .. 127 =
 // W2[c0 ..]; warp wn of the 4 along N takes rows wn*16 .. of each half, so a thread holds both operands of its output columns.
@@ -198,7 +200,8 @@ gemm(const Params<T> p) {
             const float2 r = p.R != nullptr ? load2(p.R + (size_t)row * p.N + col) : make_float2(0.f, 0.f);
             y0 = fmaf(sig(g.x), y0, r.x);
             y1 = fmaf(sig(g.y), y1, r.y);
-          } else if constexpr (EPI == EPI_SWIGLU_BWD) {   // acc = dh rounded to T first (the unfused path's dh, so the gradients are its values): da = dh b s (1 + a (1 - s)), db = dh a s, h = a s b
+          } else if constexpr (EPI == EPI_SWIGLU_BWD) {   // acc = dh rounded to T first (the unfused path's dh, so the gradients
+                                                          // are its values): da = dh b s (1 + a (1 - s)), db = dh a s, h = a s b
             if constexpr (sizeof(T) == 2) { y0 = __bfloat162float(__float2bfloat16_rn(y0)); y1 = __bfloat162float(__float2bfloat16_rn(y1)); }
             const float2 av = load2(p.AB + (size_t)row * 2 * p.N + col), bv2 = load2(p.AB + (size_t)row * 2 * p.N + p.N + col);
             const float sa0 = sig(av.x), sa1 = sig(av.y);

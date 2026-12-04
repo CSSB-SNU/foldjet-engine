@@ -40,7 +40,8 @@ constexpr int C = 128, TOK = 128;
 constexpr int XT = TOK * C * 2;            // 32 KB tiles ([128][128] bf16, 2 K-blocks)
 constexpr int DAT = 64 * TOK * 2;          // 16 KB
 #ifndef B7_SPLIT
-#define B7_SPLIT 1   // 1: source EW warps split by tile parity (warps 4-7 even tiles, 8-11 odd tiles, 128-thread barriers) from L >= B7_SPLIT_MINL (bitwise the same results)
+#define B7_SPLIT 1   // 1: source EW warps split by tile parity (warps 4-7 even tiles, 8-11 odd tiles,
+                     // 128-thread barriers) from L >= B7_SPLIT_MINL (bitwise the same results)
 #endif
 #ifndef B7_SPLIT_MINL
 #define B7_SPLIT_MINL 256
@@ -49,7 +50,8 @@ constexpr int DAT = 64 * TOK * 2;          // 16 KB
 #define B7_SPLIT_MAXL 512
 #endif
 #ifndef B7_ABL
-#define B7_ABL 0   // timing ablations (wrong results): 1 no W1 loads, 2 no dgp loads, 4 no consumer MMA, 8 no dx store, 16 no source EW math, 32 no ring store, 64 no consumer output pass, 128 no consumer c1c2 pass
+#define B7_ABL 0   // timing ablations (wrong results): 1 no W1 loads, 2 no dgp loads, 4 no consumer MMA, 8 no dx store,
+                   // 16 no source EW math, 32 no ring store, 64 no consumer output pass, 128 no consumer c1c2 pass
 #endif
 #ifndef B7_RD
 #define B7_RD 12
@@ -997,7 +999,8 @@ void b7g_backward(torch::Tensor x, torch::Tensor xn, torch::Tensor dy, torch::Te
     C10_CUDA_CHECK(cudaLaunchKernelExC(&cfg, fn, params));
   };
   static bool attr4 = false, attr8 = false, attr4s = false, attr8s = false;
-  const bool sp = B7_SPLIT && L >= B7_SPLIT_MINL && L <= B7_SPLIT_MAXL && (L & 255) == 0;   // sustained step (power cap): L256 / L512 gain, L384 / L768 / L1024 +0.2 %
+  const bool sp = B7_SPLIT && L >= B7_SPLIT_MINL && L <= B7_SPLIT_MAXL && (L & 255) == 0;   // sustained step (power cap): L256 /
+                                                                                            // L512 gain, L384 / L768 / L1024 +0.2 %
   if (NCH == 4) { if (sp) launch((const void*)b7g_kernel<4, 1>, attr4s); else launch((const void*)b7g_kernel<4, 0>, attr4); }
   else { if (sp) launch((const void*)b7g_kernel<8, 1>, attr8s); else launch((const void*)b7g_kernel<8, 0>, attr8); }
 }

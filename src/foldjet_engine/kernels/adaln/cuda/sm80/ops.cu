@@ -1,4 +1,5 @@
-// ops.cu -- torch bindings of the A100 (sm_80) AdaLN kernels: the row passes (adaln_rows.cuh).  Built on first use by kernels/adaln/cuda/sm80.py.
+// ops.cu -- torch bindings of the A100 (sm_80) AdaLN kernels: the row passes
+// (adaln_rows.cuh).  Built on first use by kernels/adaln/cuda/sm80.py.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -141,7 +142,8 @@ void adaln_epi_id(at::Tensor x, at::Tensor sbt, at::Tensor y, c10::optional<at::
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The identity AdaLN's backward rows: dm [M, 2 d] = dscale | dy with dscale = dy xhat, dx [M, d] (+ dres); psb is written (the column sums of dscale) and not used
+// The identity AdaLN's backward rows: dm [M, 2 d] = dscale | dy with dscale = dy
+// xhat, dx [M, d] (+ dres); psb is written (the column sums of dscale) and not used
 void adaln_bwd_x_id(at::Tensor dy, at::Tensor x, at::Tensor xst, at::Tensor sbt, c10::optional<at::Tensor> dres, at::Tensor dm, at::Tensor dx, at::Tensor psb,
                     int64_t period) {
   const int64_t M = x.size(0), d = x.size(1);
@@ -194,13 +196,15 @@ void cond_ln_bwd(at::Tensor dca, at::Tensor cond, at::Tensor cst, at::Tensor w, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------- atom width (128), bf16
+// ----------------------------------------------------------------------------------------------------------------------------
+// atom width (128), bf16
 void check_bf16_rows(const at::Tensor& t, const char* name, int64_t cols) {
   TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.dim() == 2 && t.size(1) == cols && t.scalar_type() == at::kBFloat16, name, ": a contiguous bf16 CUDA [rows, ", cols, "]");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": 16-byte aligned");
 }
 
-// y [M, 128] = the fused AdaLN of x [M, 128] with cond [P, 128] (row r reads cond row r % P); xst [M, 2] / cst [P, 2] fp32 (P == M) when the backward follows; cfg 0: 8 warps x 2 CTAs / SM, 1: 16 warps x 1, 2: 8 warps x 1 with the next tile prefetched by cp.async
+// y [M, 128] = the fused AdaLN of x [M, 128] with cond [P, 128] (row r reads cond row r % P); xst [M, 2] / cst [P, 2] fp32 (P == M)
+// when the backward follows; cfg 0: 8 warps x 2 CTAs / SM, 1: 16 warps x 1, 2: 8 warps x 1 with the next tile prefetched by cp.async
 void adaln_atom_fwd(at::Tensor x, at::Tensor cond, at::Tensor lnw, at::Tensor ws, at::Tensor wb, at::Tensor sb, at::Tensor y, c10::optional<at::Tensor> xst,
                     c10::optional<at::Tensor> cst, double eps_x, double eps_c, int64_t cfg) {
   const int64_t M = x.size(0), P = cond.size(0);
@@ -224,8 +228,9 @@ void adaln_atom_fwd(at::Tensor x, at::Tensor cond, at::Tensor lnw, at::Tensor ws
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the backward in one kernel (adaln_atom_bwd.cuh): dx (+ dres), dcond (+ dextra), dscale and aff (bf16, the operands of the weight-gradient GEMMs), psb / plnw [grid, 128] fp32 = per-CTA
-// partial column sums of dscale and of dcond_aff chat (grid = atom_bwd_grid(M)); cond is one row per row of x (P == M); wt1 = Ws^T, wt2 = Wb^T
+// the backward in one kernel (adaln_atom_bwd.cuh): dx (+ dres), dcond (+ dextra), dscale and aff (bf16, the operands of the weight-gradient
+// GEMMs), psb / plnw [grid, 128] fp32 = per-CTA partial column sums of dscale and of dcond_aff chat (grid = atom_bwd_grid(M)); cond is one
+// row per row of x (P == M); wt1 = Ws^T, wt2 = Wb^T
 int64_t atom_bwd_grid(int64_t M) {
   const int sms = mw::sm_count();
   return std::max<int64_t>(1, std::min<int64_t>(((M + 15) / 16 + AdalnAtomBwdCfg<8>::NW - 1) / AdalnAtomBwdCfg<8>::NW, (int64_t)sms));
@@ -252,7 +257,7 @@ void adaln_atom_bwd(at::Tensor dy, at::Tensor x, at::Tensor cond, at::Tensor xst
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------- atom width (128), fp32 (TF32)
+// ----------------------------------------------------------------------------------------------------------  atom width (128), fp32 (TF32)
 void check_f32_rows(const at::Tensor& t, const char* name, int64_t cols) {
   TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.dim() == 2 && t.size(1) == cols && t.scalar_type() == at::kFloat, name, ": a contiguous fp32 CUDA [rows, ", cols, "]");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": 16-byte aligned");
@@ -261,7 +266,8 @@ void check_f32_vec(const at::Tensor& t, const char* name) {
   TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.numel() == 128 && t.scalar_type() == at::kFloat && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": [128] fp32, 16-byte aligned");
 }
 
-// y [M, 128] = the fused AdaLN of x [M, 128] with cond [P, 128] (row r reads cond row r % P), fp32 rows, TF32 products (adaln_atom_fwd_tf32.cuh)
+// y [M, 128] = the fused AdaLN of x [M, 128] with cond [P, 128] (row r
+// reads cond row r % P), fp32 rows, TF32 products (adaln_atom_fwd_tf32.cuh)
 void adaln_atom_fwd_tf32(at::Tensor x, at::Tensor cond, at::Tensor lnw, at::Tensor ws, at::Tensor wb, at::Tensor sb, at::Tensor y, double eps_x, double eps_c) {
   const int64_t M = x.size(0), P = cond.size(0);
   check_f32_rows(x, "adaln_atom_fwd_tf32 x", 128);
@@ -279,9 +285,10 @@ void adaln_atom_fwd_tf32(at::Tensor x, at::Tensor cond, at::Tensor lnw, at::Tens
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ----------------------------------------------------------------------------------------------------------------------------------------------- the closing pass
-// sums[i] [rows, n] fp32 partial rows -> a fresh [n] vector shaped / typed like sum_like[i]; casts[i] a [R, C] fp32 matrix (any strides) -> a fresh contiguous [R, C] shaped / typed like
-// cast_like[i] (fp32 or bf16).  One launch (adaln_finish.cuh); the outputs are returned sums first.
+// -----------------------------------------------------------------------------------------------------------------------  the closing pass
+// sums[i] [rows, n] fp32 partial rows -> a fresh [n] vector shaped / typed like sum_like[i]; casts[i] a [R, C] fp32 matrix (any strides) ->
+// a fresh contiguous [R, C] shaped / typed like cast_like[i] (fp32 or bf16).  One launch (adaln_finish.cuh); the outputs are returned sums
+// first.
 std::vector<at::Tensor> finish(std::vector<at::Tensor> sums, std::vector<at::Tensor> sum_like, std::vector<at::Tensor> casts, std::vector<at::Tensor> cast_like) {
   TORCH_CHECK(sums.size() == sum_like.size() && casts.size() == cast_like.size(), "finish: one `like` tensor per source");
   const size_t njob = sums.size() + casts.size();

@@ -21,8 +21,9 @@ using bf = __nv_bfloat16;
 #ifndef GFOLD
 #define GFOLD 0
 #endif
-// K3_CSCALE == 2 (EXPERIMENTAL FP8 planes, the same contract as k3.cu): tri holds the raw e4m3 contraction (bf16); the true t is csc[0] x tri (one
-// power-of-two scalar scale). The LN_out statistics run on the raw values and are scaled here (mean x cs, variance x cs^2); the host folds csc into Wpf.
+// K3_CSCALE == 2 (EXPERIMENTAL FP8 planes, the same contract as k3.cu): tri holds the raw e4m3 contraction (bf16); the true t is csc[0] x
+// tri (one power-of-two scalar scale). The LN_out statistics run on the raw values and are scaled here (mean x cs, variance x cs^2); the
+// host folds csc into Wpf.
 #ifndef K3_CSCALE
 #define K3_CSCALE 0
 #endif
@@ -125,7 +126,8 @@ extern "C" __global__ void __launch_bounds__(384, 1) mw_b200style_k3reorder(__gr
 
   for (int tile = blockIdx.x; tile < p.tiles; tile += gridDim.x) {
     const int tok0 = tile * MT + 64 * w;
-    // batched samples (M = B L L, tokens b-major): these 64 tokens lie in sample s = tok0 / L^2, whose dropout scale is rows s L .. s L + L - 1
+    // batched samples (M = B L L, tokens b-major): these 64 tokens lie in
+    // sample s = tok0 / L^2, whose dropout scale is rows s L .. s L + L - 1
     const bf* const dsb = p.ds + (size_t)(tok0 / (p.L * p.L)) * p.L * D;
     for (int cb = 0; cb < NCB; ++cb) {
     float s1a = 0.f, s2a = 0.f, s1b = 0.f, s2b = 0.f, ka = 0.f, kb = 0.f;

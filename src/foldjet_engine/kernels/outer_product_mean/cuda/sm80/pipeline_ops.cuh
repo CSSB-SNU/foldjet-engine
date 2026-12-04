@@ -1,7 +1,8 @@
 // E053 binding-free snapshot of ops.cu; kernel mathematics unchanged.
 // ops.cu -- torch bindings of the A100 (sm_80) OuterProductMean kernels.
 //
-//   prologue      opm_prologue_sm80.cuh      LayerNorm + left / right projections + mask -> A, B [S, (L 32)] (the s-major operands of the grouped outer product)
+//   prologue      opm_prologue_sm80.cuh      LayerNorm + left / right projections + mask -> A, B [S, (L 32)] (the s-major operands of the
+//                                            grouped outer product)
 //   epilogue      opm_epilogue_sm80.cuh      O [(L 32), (L 32)] -> / n, d_hidden^2 -> d_pair projection, bias, residual
 //   dgrad         opm_dgrad_sm80.cuh         dz -> dzn, dO (grouped layout), dbo partials
 //   dwo           opm_dwo_sm80.cuh           dWo partials (split over rows of i)
@@ -28,8 +29,8 @@ namespace {
 void check_bf16(const torch::Tensor& t, const char* name) { TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kBFloat16 && t.is_contiguous(), name, ": a contiguous bf16 CUDA tensor"); }
 void check_f32(const torch::Tensor& t, const char* name) { TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kFloat && t.is_contiguous(), name, ": a contiguous fp32 CUDA tensor"); }
 
-// the dynamic shared-memory limit of a kernel, raised once per (kernel, device): kernels of one signature share a function-pointer type, so the
-// flag is keyed by the address
+// the dynamic shared-memory limit of a kernel, raised once per (kernel, device): kernels of one signature share a function-pointer type, so
+// the flag is keyed by the address
 template <class K> void raise_smem(K kernel, int bytes) {
   static std::set<std::pair<const void*, int>> done;
   const std::pair<const void*, int> key{reinterpret_cast<const void*>(kernel), (int)at::cuda::current_device()};
@@ -80,8 +81,8 @@ template <int CM, int NB, int NMINB> void launch_pb(const opm80::PbParams& p, in
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// block = 32 column quads x 8 row groups: thread (x, y) sums the rows y, y + 8, ... of its quad (loads in flight: R / 8 per thread), then the eight partials are summed in order
-// through shared memory: a fixed association, so the result does not depend on scheduling
+// block = 32 column quads x 8 row groups: thread (x, y) sums the rows y, y + 8, ... of its quad (loads in flight: R / 8 per thread), then
+// the eight partials are summed in order through shared memory: a fixed association, so the result does not depend on scheduling
 template <typename TOut> __global__ void __launch_bounds__(256) reduce_rows_kernel(const float* __restrict__ in, TOut* __restrict__ out, int R, long W) {
   __shared__ float4 red[8][32];
   const long c = ((long)blockIdx.x * 32 + threadIdx.x) * 4;
@@ -109,8 +110,8 @@ template <typename TOut> __global__ void __launch_bounds__(256) reduce_rows_kern
 
 }  // namespace
 
-// m [S, L, CM] bf16, mask uint8 [S, L] (empty: all valid), lnw / lnb fp32 [CM], wl / wr [32, CM] bf16 -> a / b [S, L 32] bf16 (the s-major operands of the outer product),
-// stats fp32 [S, L, 2] (empty: not saved)
+// m [S, L, CM] bf16, mask uint8 [S, L] (empty: all valid), lnw / lnb fp32 [CM], wl / wr [32, CM] bf16 -> a / b [S, L 32] bf16 (the s-major
+// operands of the outer product), stats fp32 [S, L, 2] (empty: not saved)
 void prologue(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wl, torch::Tensor wr, torch::Tensor a, torch::Tensor b,
               torch::Tensor stats, double eps, int64_t variant) {
   check_bf16(m, "m"); check_bf16(wl, "wl"); check_bf16(wr, "wr"); check_bf16(a, "a"); check_bf16(b, "b");
@@ -135,7 +136,8 @@ void prologue(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::Ten
   else TORCH_CHECK(false, "prologue: d_msa must be 64 or 128");
 }
 
-// O [L 32, L 32] bf16, norm fp32 [L, L] (empty: the constant norm_const), wo [CZ, 1024] bf16, bias fp32 [CZ], residual [L, L, CZ] bf16 (empty: none) -> out [L, L, CZ] bf16
+// O [L 32, L 32] bf16, norm fp32 [L, L] (empty: the constant norm_const), wo [CZ, 1024]
+// bf16, bias fp32 [CZ], residual [L, L, CZ] bf16 (empty: none) -> out [L, L, CZ] bf16
 // variant: the schedule (0: the shipped one; 1..: ring depth / CTAs per SM experiments, see the dispatch below)
 void epilogue(torch::Tensor O, torch::Tensor norm, double norm_const, torch::Tensor wo, torch::Tensor bias, torch::Tensor residual, torch::Tensor out, int64_t norm_first,
               int64_t variant, double norm_min = 1.0, double norm_add = 0.0) {
@@ -157,11 +159,14 @@ void epilogue(torch::Tensor O, torch::Tensor norm, double norm_const, torch::Ten
     else if (variant == 2) launch_epilogue<128, 4, 1>(p, st);   // one CTA, 4 stages
     else launch_epilogue<128, 2, 2>(p, st);                     // two CTAs per SM, 2 stages: the shipped schedule
   } else if (CZ == 256 || CZ == 384) {
-    if (variant == 1) {                                                          // wide: 16 warps, 128 pairs and all d_pair channels, one CTA per SM
+    if (variant == 1) {                                                          // wide: 16 warps, 128 pairs and all
+                                                                                 // d_pair channels, one CTA per SM
       if (CZ == 256) launch_epilogue<256, 2, 1, true>(p, st); else launch_epilogue<384, 2, 1, true>(p, st);
-    } else if (variant == 2) {                                                   // the first version: 8 warps, 64 pairs, all channels (two CTAs per SM at 256, one at 384)
+    } else if (variant == 2) {                                                   // the first version: 8 warps, 64 pairs, all
+                                                                                 // channels (two CTAs per SM at 256, one at 384)
       if (CZ == 256) launch_epilogue<256, 2, 2>(p, st); else launch_epilogue<384, 2, 1>(p, st);
-    } else {                                                                     // column tiles of 128 channels: the d_pair 128 CTA, two per SM (the shipped schedule)
+    } else {                                                                     // column tiles of 128 channels: the d_pair
+                                                                                 // 128 CTA, two per SM (the shipped schedule)
       p.ntile = CZ / 128;
       launch_epilogue<128, 2, 2>(p, st);
     }
@@ -170,7 +175,8 @@ void epilogue(torch::Tensor O, torch::Tensor norm, double norm_const, torch::Ten
   }
 }
 
-// dz [L, L, CZ] bf16, norm (as above), wo [CZ, 1024] -> dO [L 32, L 32] bf16, dzn [L, L, CZ] bf16, dbo_part fp32 [ceil(L / 32) * ceil(L / 4), CZ]
+// dz [L, L, CZ] bf16, norm (as above), wo [CZ, 1024] -> dO [L 32, L 32]
+// bf16, dzn [L, L, CZ] bf16, dbo_part fp32 [ceil(L / 32) * ceil(L / 4), CZ]
 void dgrad(torch::Tensor dz, torch::Tensor norm, double norm_const, torch::Tensor wo, torch::Tensor dO, torch::Tensor dzn, torch::Tensor dbo_part, int64_t norm_first,
            int64_t variant, double norm_min = 1.0, double norm_add = 0.0) {
   check_bf16(dz, "dz"); check_bf16(wo, "wo"); check_bf16(dO, "dO"); check_bf16(dzn, "dzn"); check_f32(dbo_part, "dbo_part");
@@ -214,8 +220,8 @@ void dwo(torch::Tensor dzn, torch::Tensor O, torch::Tensor part, int64_t i_per) 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// dA, dB [rows >= S, L 32] bf16, m [S, L, CM], stats fp32 [S, L, 2], mask uint8 [S, L] (or empty), lnw / lnb fp32 [CM], wl / wr [32, CM] -> dm [S, L, CM] bf16 and
-// part fp32 [nblk, 64 CM + 2 CM] (rows: dWl | dWr [64][CM], dgamma, dbeta)
+// dA, dB [rows >= S, L 32] bf16, m [S, L, CM], stats fp32 [S, L, 2], mask uint8 [S, L] (or empty), lnw / lnb fp32 [CM], wl / wr [32, CM] ->
+// dm [S, L, CM] bf16 and part fp32 [nblk, 64 CM + 2 CM] (rows: dWl | dWr [64][CM], dgamma, dbeta)
 void prologue_bwd(torch::Tensor dA, torch::Tensor dB, torch::Tensor m, torch::Tensor stats, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wl,
                   torch::Tensor wr, torch::Tensor dm, torch::Tensor part, int64_t variant) {
   check_bf16(dA, "dA"); check_bf16(dB, "dB"); check_bf16(m, "m"); check_bf16(dm, "dm"); check_bf16(wl, "wl"); check_bf16(wr, "wr");

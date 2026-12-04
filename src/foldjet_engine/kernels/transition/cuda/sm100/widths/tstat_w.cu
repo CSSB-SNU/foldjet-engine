@@ -1,7 +1,11 @@
-// tstat_w.cu (S90) -- the LayerNorm FOLD's pre-pass for the two-kernel Transition forward at D = 384 / 512 (inference, -DDIM=<D>): ONE launch with two kinds of blocks.
-//   row blocks   (blockIdx.x < nrb): the statistics of every row of x: rstd and c1 = mean rstd (one warp half / full per row as tln_w.cu), x read once, NO xn written
-//   prep blocks  (the rest): the gamma-folded weights Wp = bf16(W gamma) for [Wa ; Wb] (2 H rows) and, per weight row n, u_n = sum_k Wp_nk (of the rounded values) and
-//                v_n = sum_k beta_k W_nk, so that  a_n = rstd (x . Wp_n) - c1 u_n + v_n  =  LN(x) . W_n  (the expand GEMM takes the raw x as its A operand, tswiglu_w.cu -DFOLD)
+// tstat_w.cu (S90) -- the LayerNorm FOLD's pre-pass for the two-kernel Transition
+// forward at D = 384 / 512 (inference, -DDIM=<D>): ONE launch with two kinds of blocks.
+//   row blocks   (blockIdx.x < nrb): the statistics of every row of x: rstd and c1 = mean rstd (one warp half / full per row as tln_w.cu),
+//                x read once, NO xn written
+//   prep blocks  (the rest): the gamma-folded weights Wp = bf16(W gamma) for [Wa ; Wb] (2 H rows) and, per weight row n, u_n = sum_k Wp_nk
+//   (of the rounded values) and
+//                v_n = sum_k beta_k W_nk, so that  a_n = rstd (x . Wp_n) - c1 u_n + v_n  =  LN(x) . W_n  (the expand GEMM takes the raw x
+//                as its A operand, tswiglu_w.cu -DFOLD)
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -77,8 +81,9 @@ transition_ln_stats_w(const __nv_bfloat16* __restrict__ x, const float* __restri
       for (int o = 16; o; o >>= 1) { su += __shfl_xor_sync(0xffffffffu, su, o); sv += __shfl_xor_sync(0xffffffffu, sv, o); }
       if (lane == 0) { u[n] = su; v[n] = sv; }
       if (aug_on && lane == 0) {
-        // (S90, tfwd_d384.cu -DFOLD) the K16 correction operand of this weight row: [u_hi u_lo u_hi v_hi v_lo v_hi 0 0] (bf16 hi / lo pairs: -mean u and v / rstd are rank-1 terms of the expand's K loop),
-        // laid out as the chunk image the kernel bulk-copies: image (j, q) = 64 rows [32 Wa | 32 Wb] of the CTA rank q's 32 units of chunk j (64 units), 16 bytes a row
+        // (S90, tfwd_d384.cu -DFOLD) the K16 correction operand of this weight row: [u_hi u_lo u_hi v_hi v_lo v_hi 0 0] (bf16 hi / lo
+        // pairs: -mean u and v / rstd are rank-1 terms of the expand's K loop), laid out as the chunk image the kernel bulk-copies: image
+        // (j, q) = 64 rows [32 Wa | 32 Wb] of the CTA rank q's 32 units of chunk j (64 units), 16 bytes a row
         const int unit = n < H ? n : n - H, j = unit >> 6, w = unit & 63, q = w >> 5, i = (n < H ? 0 : 32) + (w & 31);
         auto hi_lo = [](float f, uint16_t& h, uint16_t& l) {
           const __nv_bfloat16 bh = __float2bfloat16(f);

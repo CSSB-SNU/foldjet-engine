@@ -1,6 +1,6 @@
-"""H100, 3.0.0 exploration (opt-in, off by default): the e4m3 TriMul planes at the n64-block widths (D64 / D384, ``tmn_kernels.cuh`` TMN_K1_F8 n64
-store) and B > 1 through the one-sample route per sample. Accuracy bounds only (the e4m3 storage error is ~3.7 % of the update); the bf16
-default route is not touched (POLICY None)."""
+"""H100, 3.0.0 exploration (opt-in, off by default): the e4m3 TriMul planes at the n64-block widths (D64 / D384, ``tmn_kernels.cuh``
+TMN_K1_F8 n64 store) and B > 1 through the one-sample route per sample. Accuracy bounds only (the e4m3 storage error is ~3.7 % of the
+update); the bf16 default route is not touched (POLICY None)."""
 
 from __future__ import annotations
 
@@ -74,7 +74,8 @@ def test_n64_block_widths(d: int, outgoing: bool, n: int) -> None:
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_samples_equal_one_sample_calls(d: int, outgoing: bool) -> None:
-    """B > 1 runs the one-sample route per sample with the module's static scales: each sample's rows equal a B = 1 call of the same module."""
+    """B > 1 runs the one-sample route per sample with the module's static
+    scales: each sample's rows equal a B = 1 call of the same module."""
     _needs_h100()
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_fp8 as F8
 

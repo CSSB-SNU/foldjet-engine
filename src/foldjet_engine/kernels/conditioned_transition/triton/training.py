@@ -22,6 +22,8 @@ GEMMs go through cuBLAS (torch.matmul, TF32). Triton fuses the two elementwise s
 the forward SwiGLU + gate, and the backward gate-grad + SwiGLU-grad.
 """
 
+# history: docs/version_history/kernels.conditioned_transition.triton.training.md
+
 from __future__ import annotations
 
 # _gate_fwd_kernel / _gate_bwd_kernel used to be defined here. They were bitwise equal to
@@ -263,7 +265,8 @@ def _dh_swiglu_bwd_kernel(
         do = tl.load(Dout + rows[:, None] * sdo0 + kc[None, :], mask=rmask[:, None] & kmask[None, :], other=0.0)
         if PRE:
             # fp32: Ws arrives as its transpose (ND, D), so the B tile is K-major. A TF32 wgmma reads its operands K-major only; the
-            # (D, ND) tile would be transposed through shared memory first (H100, fp32: M = 18432, d = 768 420 -> 373 us; M = 196608, d = 128 426 -> 315 us, tile search included).
+            # (D, ND) tile would be transposed through shared memory first (H100, fp32: M = 18432, d = 768 420 -> 373 us; M = 196608, d =
+            # 128 426 -> 315 us, tile search included).
             wt = tl.load(Ws + cols[:, None] * sw0 + kc[None, :], mask=nmask[:, None] & kmask[None, :], other=0.0)
             dh += tf32_dot(do, tl.trans(wt), out_dtype=tl.float32, pre_a=True, pre_b=True)
         else:
@@ -769,7 +772,8 @@ class ConditionedTransitionTailFunction(torch.autograd.Function):
         # 6948c77 measured at 1.73x, in the same function.
         dout, dscale = _gate_bwd(out, scale, dy, shape_key=both_key(out.shape[0]))
         # conditioning grads
-        # fp32 (TF32): the three weights the backward multiplies from the right are handed to cuBLAS as K-major copies, `a @ w.t()` of a contiguous
+        # fp32 (TF32): the three weights the backward multiplies from the right are handed to cuBLAS as K-major copies, `a @ w.t()` of a
+        # contiguous
         # `wT` instead of `a @ w`. The "nn" TF32 kernels (B read N-contiguous) run at 270 TFLOP/s where the "nt" ones reach 350: on an H100,
         # CUDA-graph replay, M = 18432, d = 768 (10 replays in one graph):
         #
@@ -777,7 +781,8 @@ class ConditionedTransitionTailFunction(torch.autograd.Function):
         #     dh    dout @ ws     164 us -> 131 us
         #     dcond dscale @ wsc   70 us ->  48 us
         #
-        # for the weight transposes (12 MB; a few us each in the compiled graph). bf16 stays as it was: its "nn" kernels are not penalised the same way.
+        # for the weight transposes (12 MB; a few us each in the compiled graph). bf16 stays as it was: its "nn" kernels are not penalised
+        # the same way.
         _tw = dy.dtype == torch.float32 and not ctx.master
         if _tw:
             wscT, wcatT = wsc.t().contiguous(), wcat.t().contiguous()
@@ -809,9 +814,11 @@ class ConditionedTransitionTailFunction(torch.autograd.Function):
         # cuBLAS TF32 GEMM that the Triton one does not quite match, and there is no saved
         # bandwidth left to pay for the difference. Everywhere else the fused form wins, so the
         # exception is one cell and not a dtype rule. The flat kernel stays reachable for it.
-        # H100 (portable switch on, M = 18432, d = 768, 2026-10-27): the fused kernel takes 407 us after its tile search against about 300 us for the
-        # cuBLAS dh (115 us) plus the flat pass (185 us, at its HBM roofline), so the split stays there too. With the K-major B tile and the pre-rounded dout the
-        # kernel is 373 us (M = 18432, d = 768, CUDA events, L2 flushed) against 316 us for the split (nt dh GEMM 131 us + the flat pass 185 us): still the split.
+        # H100 (portable switch on, M = 18432, d = 768): the fused kernel takes 407 us after its tile search against about 300 us for the
+        # cuBLAS dh (115 us) plus the flat pass (185 us, at its HBM roofline), so the split stays there too. With the K-major B tile and the
+        # pre-rounded dout the
+        # kernel is 373 us (M = 18432, d = 768, CUDA events, L2 flushed) against 316 us for the split (nt dh GEMM 131 us + the flat pass 185
+        # us): still the split.
         # At the atom width (M = 196608, d = 128) the same kernel is 315 us against 484 us for the split, and there it is used.
         wide_fp32 = dout.dtype == torch.float32 and x.shape[1] > _ATOM_D_MAX
         if not wide_fp32:
@@ -848,7 +855,8 @@ class ConditionedTransitionTailFunction(torch.autograd.Function):
         #
         # The two forms are not bitwise equal (different cuBLAS kernels accumulate in a different
         # order), which is a reduction-order difference and not a correctness one.
-        # H100, bf16, up to ~30k rows: the merged form is the faster one (cuBLAS picks a better kernel for the (2ND, M) x (M, K) product; M = 18432 / 24576:
+        # H100, bf16, up to ~30k rows: the merged form is the faster one (cuBLAS picks a better kernel for the (2ND, M) x (M, K) product; M
+        # = 18432 / 24576:
         # 138 -> 124 us / 185 -> 173 us); at M = 36864 it picks a worse one (274 -> 305 us), so the split stays there.
         merged = x.shape[1] <= _ATOM_D_MAX or (ctx.master and dab.shape[0] < 30000)
         if merged:

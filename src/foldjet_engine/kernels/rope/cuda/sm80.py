@@ -114,7 +114,8 @@ def supports_rope(x: Tensor, cos: Tensor, sin: Tensor) -> bool:
     return _rows.enabled(x.device) and loads()
 
 
-# ------------------------------------------------------------------------------------------------------------------ the fused norm + rotation
+# ------------------------------------------------------------------------------------------------------------------ the fused norm +
+# rotation
 def _qk_norm_rope_fwd_fake(q: Tensor, k: Tensor, cos: Tensor, sin: Tensor, eps: float) -> tuple[Tensor, Tensor]:
     """The normalised and rotated q and k: contiguous, like the inputs' shape and dtype."""
     return torch.empty_like(q, memory_format=torch.contiguous_format), torch.empty_like(k, memory_format=torch.contiguous_format)

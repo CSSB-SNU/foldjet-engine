@@ -1,11 +1,14 @@
-// adaln_atom_fwd_tf32.cuh -- AdaLN forward at the atom width (d_hidden = d_cond = 128), fp32 rows, TF32 tensor cores, A100 / sm_80, ONE kernel (the fp32 twin of ``adaln_atom_fwd.cuh``):
+// adaln_atom_fwd_tf32.cuh -- AdaLN forward at the atom width (d_hidden = d_cond = 128), fp32
+// rows, TF32 tensor cores, A100 / sm_80, ONE kernel (the fp32 twin of ``adaln_atom_fwd.cuh``):
 //
-//   aff = LN(cond) w                                      fp32 statistics, the operand of the products rounded to TF32 (as the cuBLAS / Triton TF32 paths do)
+//   aff = LN(cond) w                                      fp32 statistics, the operand of the products rounded to TF32 (as the cuBLAS /
+//                                                         Triton TF32 paths do)
 //   S | B = aff [Ws | Wb]^T + 0                           two 128 x 128 products on mma.sync m16n8k8 tf32, fp32 accumulation
 //   y = sigmoid(S + sb) (x - mean) rstd + B               LN(x) without affine, fp32 statistics, fp32 out
 //
-// The three row-sized streams (x, cond in, y out: 1.5 KB a row) are all the kernel moves.  One persistent CTA of 8 warps per SM; the weights Ws | Wb (fp32, rounded to TF32 once: 128 KB) stay in shared
-// memory in the f1 row order (adaln_tf32.cuh), a warp loops over tiles of 16 consecutive rows (row r reads cond row r % P).  Used for inference: nothing is saved for a backward (the training step keeps the
+// The three row-sized streams (x, cond in, y out: 1.5 KB a row) are all the kernel moves.  One persistent CTA of 8 warps per SM; the
+// weights Ws | Wb (fp32, rounded to TF32 once: 128 KB) stay in shared memory in the f1 row order (adaln_tf32.cuh), a warp loops over tiles
+// of 16 consecutive rows (row r reads cond row r % P).  Used for inference: nothing is saved for a backward (the training step keeps the
 // composition, whose backward reads the intermediates).
 #pragma once
 #include "adaln_tf32.cuh"
@@ -65,7 +68,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) adaln_atom_fwd_tf32_kernel(c
 #pragma unroll
         for (int h = 0; h < 2; ++h) ux[hh][gq][h] = rok[hh] ? ldg_f4(p.x + rr[hh] * 128 + 32 * gq + 8 * q4 + 4 * h) : zero4();
 
-    // ---- aff = LN(cond) w: the A fragments of the two products (k step 4 gk + s: a0 / a1 = element s of rows g8 / g8 + 8, a2 / a3 = element s + 4)
+    // ---- aff = LN(cond) w: the A fragments of the two products (k step 4 gk
+    // + s: a0 / a1 = element s of rows g8 / g8 + 8, a2 / a3 = element s + 4)
     float meanc[2], rstdc[2];
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
@@ -127,7 +131,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) adaln_atom_fwd_tf32_kernel(c
 #pragma unroll
       for (int gk = 0; gk < 4; ++gk)
 #pragma unroll
-        for (int sp = 0; sp < 2; ++sp) {                                  // k steps 2 sp, 2 sp + 1 of group gk: one LDS.128 a tile and matrix holds (b0, b1) of both
+        for (int sp = 0; sp < 2; ++sp) {                                  // k steps 2 sp, 2 sp + 1 of group gk: one LDS.128
+                                                                          // a tile and matrix holds (b0, b1) of both
           float4 bs[4], bb[4];
 #pragma unroll
           for (int t = 0; t < 4; ++t) {
@@ -136,7 +141,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) adaln_atom_fwd_tf32_kernel(c
             bb[t] = lds_f4(swb + tf_woff(row, cg));
           }
 #pragma unroll
-          for (int ss = 0; ss < 2; ++ss)                                  // the 8 accumulators are independent: a tile's next MMA is 8 MMAs away
+          for (int ss = 0; ss < 2; ++ss)                                  // the 8 accumulators are independent:
+                                                                          // a tile's next MMA is 8 MMAs away
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
               mma1688(as[t], aa[4 * gk + 2 * sp + ss], __float_as_uint(ss ? bs[t].z : bs[t].x), __float_as_uint(ss ? bs[t].w : bs[t].y));

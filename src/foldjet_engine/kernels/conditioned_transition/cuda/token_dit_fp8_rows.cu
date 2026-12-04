@@ -2,7 +2,8 @@
 // inference block (CondFold form, docs/h100/token_dit.md) with an e4m3 output and a DYNAMIC per-row scale, for the e4m3 GEMMs that
 // read them (the q|k|v|g projection and the expand + SwiGLU GEMM, docs/fp8.md "Token DiT").
 //
-//   adaln_in_cf_q8       out8 = e4m3(AdaLN(xin) / s), s[row] = max|AdaLN(xin)| / 448   (stats of the conditioning row stored as the bf16 pass does)
+//   adaln_in_cf_q8       out8 = e4m3(AdaLN(xin) / s), s[row] = max|AdaLN(xin)| / 448   (stats of the conditioning row stored as the bf16
+//                                                                                      pass does)
 //   resgate_adaln_cf_q8  out8 = e4m3(AdaLN(xin + sigmoid(gA) ya) / s), s[row] likewise
 //
 // The value quantized is the fp32 AdaLN output the bf16 pass rounds to bf16 (same expressions, same order: token_dit_rows.cu), so
@@ -97,8 +98,8 @@ __device__ __forceinline__ void adaln_q8(float a, float b, float c, float d, flo
   o.z = c * rstd * scl<SIG>(m.z) + h.z;
   o.w = d * rstd * scl<SIG>(m.w) + h.w;
   const float amax = block_max<NT>(fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w))), red);
-  // floor of the scale as quant_weight_ref (clamp_min(1e-30) / 448): a row of near-zero values (Protenix v1 has expand rows of max |w| ~5e-37) gave a
-  // subnormal scale, 1 / scale = inf and 0 * inf = NaN in the e4m3 bytes
+  // floor of the scale as quant_weight_ref (clamp_min(1e-30) / 448): a row of near-zero values (Protenix v1 has expand rows of max |w|
+  // ~5e-37) gave a subnormal scale, 1 / scale = inf and 0 * inf = NaN in the e4m3 bytes
   const float sc = fmaxf(amax, 1e-30f) / 448.f, inv = 1.f / sc;
   const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(o.x * inv, o.y * inv), __NV_SATFINITE, __NV_E4M3);
   const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(o.z * inv, o.w * inv), __NV_SATFINITE, __NV_E4M3);
@@ -130,9 +131,10 @@ __global__ void __launch_bounds__(NT) adaln_in_cf_q8_kernel(const __nv_bfloat16*
   adaln_q8<NT>(a, b, c, d, rstd, Gt, Gt + D, OUT + row * D, SROW + row, cf, 0, s, redm);
 }
 
-// The parallel block (Chai-1: identity AdaLN, SIG = false; the transition's AdaLN reads the same LN(xin)): out = AdaLN_{tables 0, 1}(xin) as
-// bf16 (the attention's q|k|v|g GEMM stays bf16) and out2 = e4m3(AdaLN_{tables 2, 3}(xin) / s2), s2[row] = its row max / 448 (the expand +
-// SwiGLU GEMM's operand). The values are the bf16 pass's (adaln_in_cf_kernel<NT, true, SIG>) before its store: out is bit-identical to it.
+// The parallel block (Chai-1: identity AdaLN, SIG = false; the transition's AdaLN reads the same LN(xin)): out = AdaLN_{tables 0, 1}(xin)
+// as bf16 (the attention's q|k|v|g GEMM stays bf16) and out2 = e4m3(AdaLN_{tables 2, 3}(xin) / s2), s2[row] = its row max / 448 (the expand
+// + SwiGLU GEMM's operand). The values are the bf16 pass's (adaln_in_cf_kernel<NT, true, SIG>) before its store: out is bit-identical to
+// it.
 template <int NT, bool SIG>
 __global__ void __launch_bounds__(NT) adaln_in_cf_par_q8_kernel(const __nv_bfloat16* __restrict__ XIN, const float* __restrict__ G,
     __nv_bfloat16* __restrict__ OUT, uint8_t* __restrict__ OUT8, float* __restrict__ SROW, int P, long sxin, long sg, float eps, CondFold cf) {
@@ -198,8 +200,8 @@ __global__ void __launch_bounds__(NT) quant_rows_kernel(const __nv_bfloat16* __r
     amax = fmaxf(amax, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
   }
   amax = block_max<NT>(amax, red);
-  // floor of the scale as quant_weight_ref (clamp_min(1e-30) / 448): a row of near-zero values (Protenix v1 has expand rows of max |w| ~5e-37) gave a
-  // subnormal scale, 1 / scale = inf and 0 * inf = NaN in the e4m3 bytes
+  // floor of the scale as quant_weight_ref (clamp_min(1e-30) / 448): a row of near-zero values (Protenix v1 has expand rows of max |w|
+  // ~5e-37) gave a subnormal scale, 1 / scale = inf and 0 * inf = NaN in the e4m3 bytes
   const float sc = fmaxf(amax, 1e-30f) / 448.f, inv = 1.f / sc;
 #pragma unroll
   for (int i = 0; i < VPT; ++i) {

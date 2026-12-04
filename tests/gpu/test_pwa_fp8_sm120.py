@@ -1,8 +1,8 @@
-"""RTX 5090: the opt-in e4m3 PWA key contraction (``kernels/integrations/pwa_fp8_sm120``, ``fp8.SM120_ROUTES["pwa"]``, docs/fp8.md "RTX 5090"):
-``ln_vt8`` against the default ``ln_v`` (every native width, a clipped token tail), ``w_quant``, error against the float64 module at the level of the
-H100 routes (judge 0.30-0.38 %, update rms 2.8-3.6 % there; inside the engine tolerance 8e-3) at the native widths and the BIG width, ``safe`` turns it
-on, the guard (sync redo, lazy ``take_overflow`` / ``rescale_all`` through ``fp8.check``), graph == eager, a capture before calibration runs the default,
-and the default route untouched (bytes) after the route ran."""
+"""RTX 5090: the opt-in e4m3 PWA key contraction (``kernels/integrations/pwa_fp8_sm120``, ``fp8.SM120_ROUTES["pwa"]``, docs/fp8.md "RTX
+5090"): ``ln_vt8`` against the default ``ln_v`` (every native width, a clipped token tail), ``w_quant``, error against the float64 module at
+the level of the H100 routes (judge 0.30-0.38 %, update rms 2.8-3.6 % there; inside the engine tolerance 8e-3) at the native widths and the
+BIG width, ``safe`` turns it on, the guard (sync redo, lazy ``take_overflow`` / ``rescale_all`` through ``fp8.check``), graph == eager, a
+capture before calibration runs the default, and the default route untouched (bytes) after the route ran."""
 
 from __future__ import annotations
 
@@ -83,8 +83,9 @@ def test_ln_vt8_matches_ln_v(d: int, c: int, nt: int) -> None:
     assert vt.shape == (8, s * c, n)
     ref = (v.float() * 4.0).transpose(1, 2)
     got = vt.float()
-    # one e4m3 rounding (at most one step, 12.5 % at a power of two) of nearly the same value: the default's v is bf16 and sums in another order, which
-    # moves the smallest values (near-cancelling sums) by up to ~1 % of max |v| in absolute terms (diag_vt8.py: 2 subnormal steps at |v| 0.014 of ~4)
+    # one e4m3 rounding (at most one step, 12.5 % at a power of two) of nearly the same value: the default's v is bf16 and sums in another
+    # order, which moves the smallest values (near-cancelling sums) by up to ~1 % of
+    # max |v| in absolute terms (diag_vt8.py: 2 subnormal steps at |v| 0.014 of ~4)
     assert ((got - ref).abs() <= 0.13 * ref.abs() + 0.01 * ref.abs().max()).all()
     assert ((got - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item() < 0.03
     assert amax.item() == pytest.approx(ref.abs().max().item(), rel=0.02)

@@ -53,10 +53,12 @@ __global__ void __launch_bounds__(256) triattn_delta_kernel(const __nv_bfloat16*
 #define TB_PPQ 0
 #endif
 #ifndef TB_Q8
-#define TB_Q8 1           // query side: 0 = off, 1 = the row-split kernel from S = 512 on, 2 = always (two warpgroups sum their dbias partials in shared memory: S / 8 reduce-adds per element)
+#define TB_Q8 1           // query side: 0 = off, 1 = the row-split kernel from S = 512 on, 2 = always (two
+                          // warpgroups sum their dbias partials in shared memory: S / 8 reduce-adds per element)
 #endif
 #ifndef TB_ABL
-#define TB_ABL 0          // experiments (time only, wrong results): bit 8 drops the dbias TMA reduce-adds, bit 32 every other one, bit 64 three of four
+#define TB_ABL 0          // experiments (time only, wrong results): bit 8 drops the dbias
+                          // TMA reduce-adds, bit 32 every other one, bit 64 three of four
 #endif
 #ifndef TB_TRACE
 #define TB_TRACE 0        // experiments: phase timestamps of CTA 0, warp 0 of each consumer warpgroup (key-side kernel)

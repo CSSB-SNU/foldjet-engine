@@ -1,6 +1,6 @@
-"""``gate32_bwd`` (kernels/augmented_attention/cuda/apb/apb_rows.cu): the gate / dO / dd glue of AttentionPairBias's fp32 (TF32) training backward in
-one kernel. Its dO and gate gradient are the statements' own fp32 operations (bitwise); dd sums each head's dhp products in order, where the
-statements' ``sum(-1)`` is free to order them: equal to a few fp32 ulp."""
+"""``gate32_bwd`` (kernels/augmented_attention/cuda/apb/apb_rows.cu): the gate / dO / dd glue of AttentionPairBias's fp32 (TF32) training
+backward in one kernel. Its dO and gate gradient are the statements' own fp32 operations (bitwise); dd sums each head's dhp products in
+order, where the statements' ``sum(-1)`` is free to order them: equal to a few fp32 ulp."""
 
 import pytest
 import torch

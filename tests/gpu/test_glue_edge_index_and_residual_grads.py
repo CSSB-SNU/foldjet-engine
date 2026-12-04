@@ -1,7 +1,7 @@
 """3.0.1 glue removal: (1) the slid edge windows' index tables (``edge.cu`` ``edge_index``) equal the torch int64 arithmetic they replaced,
-every bit, for every mask / conformer / ``slide_qblock`` case; (2) ``ParallelResidual`` on ``cuda``: a leaf branch's gradient is a fresh tensor
-written in the one backward pass (AccumulateGrad takes it: no full-tensor copy), a non-leaf branch or a leaf that already has a ``.grad`` keeps
-the shared ``g``; the values equal the reference's."""
+every bit, for every mask / conformer / ``slide_qblock`` case; (2) ``ParallelResidual`` on ``cuda``: a leaf branch's gradient is a fresh
+tensor written in the one backward pass (AccumulateGrad takes it: no full-tensor copy), a non-leaf branch or a leaf that already has a
+``.grad`` keeps the shared ``g``; the values equal the reference's."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ DS = 128
 
 
 def _reference(n, kmask, n0, qblock, uid):
-    """The torch arithmetic ``local_dit_h100._edge_index`` / ``_edge_valid`` ran before 3.0.1 (windows, key positions, validity [5, 32, 128])."""
+    """The torch arithmetic ``local_dit_h100._edge_index`` / ``_edge_valid``
+    ran before 3.0.1 (windows, key positions, validity [5, 32, 128])."""
     dev = "cuda"
     nwin = n // 32
     n_real = kmask.sum() if kmask is not None else torch.full((), n0, device=dev, dtype=torch.int64)

@@ -5,12 +5,12 @@
 //   xhat_p    = (x_p - mean) rstd         LayerNorm over the 512 products of a pair (eps 0.1)
 //   z[i, j]   = residual[i, j] + bf16(sum_p xhat_p W'[o, p] + b'[o])            W' = W_out . gamma (columns), b' = b_out + W_out beta
 //
-// ``chai_epilogue``: one persistent CTA per (tile of 64 consecutive pairs of a row i, slice of 128 outputs): a producer warp TMA-loads the pair
-// tile of O straight into the K-major wgmma layout (a 4-D box (l, k, j, g): for each group g the 64 j x 8 k x 8 l values land as 64 rows of
-// 128 B, the 16-byte chunk = k, swizzled) and the 128-wide slice of W' in 64-deep K blocks; four consumer warps (one warpgroup) normalise the
-// tile in place (statistics of 512 values per pair, two threads a pair), multiply it by the slice of W' (wgmma m64n128k16, K = 512), add the
-// bias and the residual and store the rows.  The pair tile never visits HBM in its [pair, 512] form; with ``save`` the normalised tile is also
-// TMA-stored (y, the operand of dW_out) with the statistics, for the backward.
+// ``chai_epilogue``: one persistent CTA per (tile of 64 consecutive pairs of a row i, slice of 128 outputs): a producer warp TMA-loads the
+// pair tile of O straight into the K-major wgmma layout (a 4-D box (l, k, j, g): for each group g the 64 j x 8 k x 8 l values land as 64
+// rows of 128 B, the 16-byte chunk = k, swizzled) and the 128-wide slice of W' in 64-deep K blocks; four consumer warps (one warpgroup)
+// normalise the tile in place (statistics of 512 values per pair, two threads a pair), multiply it by the slice of W' (wgmma m64n128k16, K
+// = 512), add the bias and the residual and store the rows.  The pair tile never visits HBM in its [pair, 512] form; with ``save`` the
+// normalised tile is also TMA-stored (y, the operand of dW_out) with the statistics, for the backward.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -164,7 +164,8 @@ __global__ void __launch_bounds__(160, 2) chai_epilogue_kernel(
         if (lane == 0) mb_arrive(b_empty + bslot);
       }
       bar_sync(1, 128);
-      if (SAVE && blockIdx.y == 0) {                          // the normalised tile is the operand of dW_out: re-lay it in place as [8 g][64 m][8 k chunks] (128 B swizzle), TMA-store it
+      if (SAVE && blockIdx.y == 0) {                          // the normalised tile is the operand of dW_out: re-lay it in
+                                                              // place as [8 g][64 m][8 k chunks] (128 B swizzle), TMA-store it
 #pragma unroll 1
         for (int g0 = 0; g0 < G; g0 += 4) {
           uint4 r[16];
@@ -226,8 +227,8 @@ __global__ void __launch_bounds__(160, 2) chai_epilogue_kernel(
 }
 }  // namespace
 
-// O [G, N K, N K] bf16 (the grouped outer product), wfold [CZ, 512] bf16 (W_out . gamma), bias [CZ] fp32 (b_out + W_out beta), residual [1, N, N, CZ]
-// bf16 (optional)  ->  [z [1, N, N, CZ] bf16, y [N N, 512] bf16 and stats [N N, 2] fp32 when ``save``]
+// O [G, N K, N K] bf16 (the grouped outer product), wfold [CZ, 512] bf16 (W_out . gamma), bias [CZ] fp32 (b_out + W_out beta), residual [1,
+// N, N, CZ] bf16 (optional)  ->  [z [1, N, N, CZ] bf16, y [N N, 512] bf16 and stats [N N, 2] fp32 when ``save``]
 std::vector<at::Tensor> chai_epilogue(at::Tensor O, at::Tensor wfold, at::Tensor bias, c10::optional<at::Tensor> residual, bool save, double eps) {
   TORCH_CHECK(O.is_cuda() && O.is_contiguous() && O.scalar_type() == at::kBFloat16 && O.dim() == 3 && O.size(0) == G && O.size(1) == O.size(2)
               && O.size(1) % (KK * BM) == 0, "O: contiguous bf16 [8, N K, N K] with N a multiple of 64 and K = 8");
@@ -388,7 +389,8 @@ __global__ void __launch_bounds__(128) chai_proj_kernel(const bf16* __restrict__
 }
 }  // namespace
 
-// x [T, 64] bf16 (T = S N rows), mask [T] bool or None, gamma / beta fp32 [64], w [128, 64] bf16 (left | right projection) -> [a, b [8, T, 8] bf16, stats [T, 2] fp32]
+// x [T, 64] bf16 (T = S N rows), mask [T] bool or None, gamma / beta fp32 [64], w
+// [128, 64] bf16 (left | right projection) -> [a, b [8, T, 8] bf16, stats [T, 2] fp32]
 std::vector<at::Tensor> chai_proj(at::Tensor x, c10::optional<at::Tensor> mask, at::Tensor gamma, at::Tensor beta, at::Tensor w, double eps, bool save) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.size(1) == 64, "x: contiguous bf16 [T, 64]");
   TORCH_CHECK(w.is_cuda() && w.is_contiguous() && w.scalar_type() == at::kBFloat16 && w.size(0) == 128 && w.size(1) == 64, "w: bf16 [128, 64]");
@@ -413,8 +415,8 @@ std::vector<at::Tensor> chai_proj(at::Tensor x, c10::optional<at::Tensor> mask, 
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // Chai-1 backward of the product LayerNorm: dy = dz W' (cuBLAS, [N N, 512]) and the saved y (normalised products) and rstd give, per pair,
 //   dO[p] = rstd (dy[p] - mean_p dy - y[p] mean_p (dy y)),
-// scattered into the grouped layout dO[g, i K + k, j K + l] that the two gradient GEMMs read.  A tile = one row i x 32 columns j: dy and y arrive
-// by TMA as 8 [32 pairs x 64] blocks (128 B swizzle), dO leaves by TMA from a [k][j][l] tile (the load map of the forward).
+// scattered into the grouped layout dO[g, i K + k, j K + l] that the two gradient GEMMs read.  A tile = one row i x 32 columns j: dy and y
+// arrive by TMA as 8 [32 pairs x 64] blocks (128 B swizzle), dO leaves by TMA from a [k][j][l] tile (the load map of the forward).
 namespace {
 constexpr int BM2 = 32;
 constexpr size_t SMEM_BWD = size_t(3 * BM2 * P) * 2 + 1024;
@@ -531,10 +533,11 @@ at::Tensor chai_bwd(at::Tensor dy, at::Tensor y, at::Tensor stats, int64_t N) {
 
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
-// The same backward with dy = dz W' fused in (H100, CZ = 256): dy never visits HBM.  A tile = 64 pairs (rows i, i + 1 x 32 columns j): y and dz
-// arrive by TMA (128 B swizzle), dy [64 x 512] = dz [64 x 256] W' is four wgmma m64n128 chains (K = 256, W'^T streamed through a two-slot ring)
-// whose bf16-rounded result is staged in shared memory (the rounding of the cuBLAS dy the old pass read), then the LayerNorm backward as in
-// chai_bwd_kernel, with dO written straight to global memory as 16-byte chunks (a warp = 32 consecutive j = 512 contiguous bytes).
+// The same backward with dy = dz W' fused in (H100, CZ = 256): dy never visits HBM.  A tile = 64 pairs (rows i, i + 1 x 32 columns j): y
+// and dz arrive by TMA (128 B swizzle), dy [64 x 512] = dz [64 x 256] W' is four wgmma m64n128 chains (K = 256, W'^T streamed through a
+// two-slot ring) whose bf16-rounded result is staged in shared memory (the rounding of the cuBLAS dy the old pass read), then the LayerNorm
+// backward as in chai_bwd_kernel, with dO written straight to global memory as 16-byte chunks (a warp = 32 consecutive j = 512 contiguous
+// bytes).
 namespace {
 constexpr int FBM = 64, FCZ = 256, FKB = FCZ / 64, FNC = P / 128;
 constexpr size_t FSMEM = size_t(2 * FBM * P + FBM * FCZ + 2 * B_EL) * 2 + 1024 + 256;
@@ -715,9 +718,9 @@ at::Tensor chai_bwd_fused(at::Tensor dz, at::Tensor wft, at::Tensor y, at::Tenso
 
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
-// Chai-1 backward of the prologue: dA, dB [8, T, 8] (the gradients of the group-major projections) -> dcat [T, 128] (masked, the operand of dW), the
-// LayerNorm output ln16 [T, 64] (bf16), dx [T, 64] and per-block sums of dgamma / dbeta; dln = dcat Wlr (mma.sync), then the LayerNorm backward on
-// the accumulator rows (statistics of the forward).  A block = 4 warps x 16 rows.
+// Chai-1 backward of the prologue: dA, dB [8, T, 8] (the gradients of the group-major projections) -> dcat [T, 128] (masked, the operand of
+// dW), the LayerNorm output ln16 [T, 64] (bf16), dx [T, 64] and per-block sums of dgamma / dbeta; dln = dcat Wlr (mma.sync), then the
+// LayerNorm backward on the accumulator rows (statistics of the forward).  A block = 4 warps x 16 rows.
 namespace {
 __global__ void __launch_bounds__(128) chai_projbwd_kernel(const bf16* __restrict__ X, const unsigned char* __restrict__ mask, const bf16* __restrict__ DA,
                                                             const bf16* __restrict__ DB, const float* __restrict__ gamma, const float* __restrict__ beta,

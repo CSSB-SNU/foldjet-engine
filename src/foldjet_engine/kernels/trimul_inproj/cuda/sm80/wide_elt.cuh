@@ -1,5 +1,5 @@
-// wide_elt.cuh -- the element type of the wide TriMul's row kernels: a 16-byte vector is 8 bf16 or 4 fp32 (the TF32 path).  The kernels are templates over one of
-// these traits; arithmetic is fp32 either way, every rounding to the storage type is the single one at a store.
+// wide_elt.cuh -- the element type of the wide TriMul's row kernels: a 16-byte vector is 8 bf16 or 4 fp32 (the TF32 path).  The kernels are
+// templates over one of these traits; arithmetic is fp32 either way, every rounding to the storage type is the single one at a store.
 #pragma once
 #include <cuda_bf16.h>
 #include "sm80_common.cuh"
@@ -32,8 +32,8 @@ struct F32 {
   DEVI static T from_f(float x) { return x; }
 };
 
-// round-to-nearest to the 10-bit TF32 mantissa (the value stays an fp32 word with the low 13 bits zero): the weights the TF32 MMAs read and whose sums the LayerNorm
-// fold subtracts
+// round-to-nearest to the 10-bit TF32 mantissa (the value stays an fp32 word with the low 13 bits zero): the weights the TF32 MMAs read and
+// whose sums the LayerNorm fold subtracts
 DEVI float tf32_round(float x) {
   uint32_t r;
   asm("cvt.rna.tf32.f32 %0, %1;\n" : "=r"(r) : "f"(x));

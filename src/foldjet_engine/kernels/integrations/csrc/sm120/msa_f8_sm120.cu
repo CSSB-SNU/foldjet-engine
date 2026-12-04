@@ -1,12 +1,17 @@
-// msa_f8_sm120.cu -- RTX 5090 (sm_120a) helpers of the opt-in e4m3 OuterProductMean / MSA pair-weighted-averaging routes (docs/fp8.md "RTX 5090").
+// msa_f8_sm120.cu -- RTX 5090 (sm_120a) helpers of the opt-in e4m3
+// OuterProductMean / MSA pair-weighted-averaging routes (docs/fp8.md "RTX 5090").
 //
-// The 5090's cuBLASLt takes e4m3 operands in the TN form only (both K-major), so the s-major operands of the default kernels are turned around once:
+// The 5090's cuBLASLt takes e4m3 operands in the TN form only (both K-major),
+// so the s-major operands of the default kernels are turned around once:
 //
-//   transpose_quant   X [B, R, N] bf16 -> Y [B, N, Rp] e4m3:  Y[b, n, r] = e4m3_satfinite(X[b, r, n] * q)  (r < R; 0 for R <= r < Rp, Rp % 16 == 0),
+//   transpose_quant   X [B, R, N] bf16 -> Y [B, N, Rp] e4m3:  Y[b, n, r] = e4m3_satfinite(X[b, r, n] * q)  (r < R; 0 for R <= r < Rp, Rp %
+//                     16 == 0),
 //                     the max |X q| over the call kept in amax (atomicMax on the fp32 bits: the e4m3 saturation guard)
-//                     OPM: A, B [S, 32 L] -> A2q, BTq [32 L, S]  (O = A^T B over K = S);  PWA BIG: v_hm [8, L, S 32] -> vT [8, S 32, L]  (o = w v over K = L)
+//                     OPM: A, B [S, 32 L] -> A2q, BTq [32 L, S]  (O = A^T B over K = S);  PWA BIG: v_hm [8, L, S 32] -> vT [8, S 32, L]  (o
+//                     = w v over K = L)
 //   w_quant           the softmax weights w (probabilities) -> e4m3 of 256 w (no saturation: 256 < 448)
-//   ln_vt8            LN(m) . Wv^T for 64 tokens of one MSA row, written as e4m3 vT [8, S C, N] (j contiguous) with the static v scale (the 8 x 8 / 16 / 32 widths
+//   ln_vt8            LN(m) . Wv^T for 64 tokens of one MSA row, written as e4m3 vT [8, S C, N] (j contiguous) with the static v scale (the
+//                     8 x 8 / 16 / 32 widths
 //                     of pwa_sm80: d_msa 64 / 128); vT tile = Wv . y^T on mma.sync bf16 (M = 8 C channels, N = 64 tokens, K = d_msa)
 //
 // Nothing here is reached unless the opt-in route is on (opm_fp8_sm120 / pwa_fp8_sm120).
@@ -40,8 +45,10 @@ DEVI void amax_store(float* amax, float v) {   // v >= 0 (NaN: kept as the large
 }
 
 // ------------------------------------------------------------------------------------------------------------ transpose_quant
-// one CTA: 64 rows r x 256 columns n of one batch; thread t owns column n0 + t: reads its 64 values down the staged tile, writes 64 bytes of Y's row.
-constexpr int TQ_R = 64, TQ_N = 256, TQ_ROW = TQ_N * 2 + 16;   // staged row: 512 B + 16 B pad (the column reads of a warp hit 16 consecutive words)
+// one CTA: 64 rows r x 256 columns n of one batch; thread t owns column n0 +
+// t: reads its 64 values down the staged tile, writes 64 bytes of Y's row.
+constexpr int TQ_R = 64, TQ_N = 256, TQ_ROW = TQ_N * 2 + 16;   // staged row: 512 B + 16 B pad (the column
+                                                               // reads of a warp hit 16 consecutive words)
 
 __global__ void __launch_bounds__(256) transpose_quant_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ y, const float* __restrict__ qp,
                                                                float* __restrict__ amax, int R, int N, int Rp) {
@@ -124,10 +131,11 @@ void w_quant(torch::Tensor w, torch::Tensor out, double scale) {
 }
 
 // ------------------------------------------------------------------------------------------------------------ ln_vt8
-// vT[h][s C + c][j] = e4m3( (LN(m[s, j, :]) . Wv[h C + c, :]) * vinv ),  m [S, N, D] bf16, Wv [8 C, D] bf16, vT [8, S C, N] e4m3 (N % 16 == 0).
-// One tile = MSA row s x NT consecutive tokens (a contiguous block of m); persistent CTAs, the next tile by cp.async into the other buffer. The LayerNorm runs in
-// place on the staged rows (y bf16 = the default ln_v's rounding), then vT tile = Wv . y^T on mma.sync m16n8k16 (A = Wv rows, B = y rows: both K-major in
-// shared memory), fp32 accumulators times vinv -> e4m3 pairs (two consecutive tokens) staged as [8 C][NT bytes] and stored as 16-byte runs along j.
+// vT[h][s C + c][j] = e4m3( (LN(m[s, j, :]) . Wv[h C + c, :]) * vinv ),  m [S, N, D] bf16, Wv [8 C, D] bf16, vT [8, S C, N] e4m3 (N % 16 ==
+// 0). One tile = MSA row s x NT consecutive tokens (a contiguous block of m); persistent CTAs, the next tile by cp.async into the other
+// buffer. The LayerNorm runs in place on the staged rows (y bf16 = the default ln_v's rounding), then vT tile = Wv . y^T on mma.sync
+// m16n8k16 (A = Wv rows, B = y rows: both K-major in shared memory), fp32 accumulators times vinv -> e4m3 pairs (two consecutive tokens)
+// staged as [8 C][NT bytes] and stored as 16-byte runs along j.
 DEVI void cp_async16(uint32_t dst, const void* src, uint32_t bytes) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(bytes) : "memory");
 }
@@ -174,7 +182,8 @@ template <int D, int C, int NT> struct Vt8Cfg {
   static_assert(SMEM <= 101376, "sm_120 shared memory");
 };
 
-// staged output row: NT bytes (NT / 16 chunks), the chunk index XORed with bits of the row so the 8 rows of an accumulator store spread over the banks
+// staged output row: NT bytes (NT / 16 chunks), the chunk index XORed with
+// bits of the row so the 8 rows of an accumulator store spread over the banks
 template <int NT> DEVI uint32_t swzo(uint32_t row, uint32_t chunk) {
   constexpr uint32_t NC = NT / 16;
   return row * NT + ((chunk ^ ((row >> (NC == 4 ? 1 : 2)) & (NC - 1))) << 4);
@@ -359,10 +368,10 @@ void ln_vt8(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor
 }
 
 // ------------------------------------------------------------------------------------------------------------ vt8_y (BIG width)
-// vT[h][s 32 + c][j] = e4m3( (y[s, j, :] . Wv[h 32 + c, :]) * vinv ) from the already normalised y [S, N, 256] (the BIG width's LayerNorm output), Wv [256, 256]:
-// Wv does not fit the 5090's shared memory whole, so a CTA keeps one half of its rows (128 channels = 4 heads, 64 KiB) and the two halves of a tile run on
-// neighbouring CTAs (y read twice, the second time mostly from L2). Tiles of 32 tokens of one MSA row, double-buffered; the e4m3 tile is staged in the y
-// buffer just consumed.
+// vT[h][s 32 + c][j] = e4m3( (y[s, j, :] . Wv[h 32 + c, :]) * vinv ) from the already normalised y [S, N, 256] (the BIG width's LayerNorm
+// output), Wv [256, 256]: Wv does not fit the 5090's shared memory whole, so a CTA keeps one half of its rows (128 channels = 4 heads, 64
+// KiB) and the two halves of a tile run on neighbouring CTAs (y read twice, the second time mostly from L2). Tiles of 32 tokens of one MSA
+// row, double-buffered; the e4m3 tile is staged in the y buffer just consumed.
 constexpr int VY_K = 256, VY_NCH = VY_K / 8, VY_NT = 32, VY_HALF = 128, VY_YB = VY_NT * VY_K * 2, VY_WB = VY_HALF * VY_K * 2;
 constexpr int VY_SMEM = 2 * VY_YB + VY_WB;
 static_assert(VY_SMEM <= 101376, "sm_120 shared memory");

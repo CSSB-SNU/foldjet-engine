@@ -1,5 +1,5 @@
-"""B200 OuterProductMean e4m3 product (``integrations.opm_fp8_b200``, opt-in ``FOLDJET_ENGINE_OPM_FP8=bound``, default OFF): route on / off, accuracy against the fp64 gold next to the
-bf16 route (large-weight stress), graph == eager, route stats, the depth gate."""
+"""B200 OuterProductMean e4m3 product (``integrations.opm_fp8_b200``, opt-in ``FOLDJET_ENGINE_OPM_FP8=bound``, default OFF): route on / off,
+accuracy against the fp64 gold next to the bf16 route (large-weight stress), graph == eager, route stats, the depth gate."""
 
 import copy
 import dataclasses
@@ -135,7 +135,8 @@ def test_graph_equals_eager(tmp_path, route):
     assert torch.equal(a, og.float()) and torch.equal(a, ye)
 
 
-# ---------------------------------------------------------------------------------------------------- wide prologue: e4m3 A2 / BT written by the drain (``opm_wprologue_f8``, agent G)
+# ---------------------------------------------------------------------------------------------------- wide prologue: e4m3 A2 / BT written
+# by the drain (``opm_wprologue_f8``, agent G)
 @pytest.mark.parametrize("dims,tag", [("d_msa=128;d_pair=384", "normalize_before_proj=False)"), ("d_msa=256;d_pair=512", "normalize_before_proj=False)"),
                                        ("d_msa=64;d_pair=128", "normalize_before_proj=True;projection_bias=True"),
                                        ("d_msa=128;d_pair=256", "count_offset")])
@@ -187,7 +188,8 @@ def test_wide_graph_equals_eager(tmp_path, route):
     assert torch.equal(a, og.float()) and torch.equal(a, ye)
 
 
-# ---------------------------------------------------------------------------------------------------- fused e4m3 kernel (S <= 512, ``opm_fused_infer_f8``) and the Chai-1 grouped product (agent G)
+# ---------------------------------------------------------------------------------------------------- fused e4m3 kernel (S <= 512,
+# ``opm_fused_infer_f8``) and the Chai-1 grouped product (agent G)
 @pytest.mark.parametrize("dims,tag,L,D", [("d_msa=64;d_pair=128", "normalize_before_proj=False)", 768, 384), ("d_msa=64;d_pair=128", "projection_bias=True", 768, 512),
                                           ("d_msa=64;d_pair=128", "normalize_before_proj=True)", 512, 256)])
 def test_fused_e4m3_accuracy_and_stress(tmp_path, route, dims, tag, L, D):
@@ -214,7 +216,8 @@ def test_fused_e4m3_accuracy_and_stress(tmp_path, route, dims, tag, L, D):
 
 def test_fused_e4m3_below_gate_is_bit_equal(tmp_path, route):
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=128", 512, 128, "normalize_before_proj=False)")  # padded S 128: the bf16 fused kernel
+    # padded S 128: the bf16 fused kernel
+    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=128", 512, 128, "normalize_before_proj=False)")
     H.POLICY = None
     y0 = _run(step)
     H.POLICY, B.MIN_S = "bound", None
@@ -254,8 +257,8 @@ def test_fused_e4m3_graph_equals_eager(tmp_path, route):
 
 @pytest.mark.parametrize("tag", ["normalize_before_proj=False)", "normalize_before_proj=True)"])
 def test_chai_grouped_e4m3_accuracy_gate_and_graph(tmp_path, route, tag):
-    """Chai-1's grouped OPM (8 x 8, product LayerNorm): the e4m3 grouped product from the gate (N >= 384, S >= 1024), error against fp64 next to the bf16 route's,
-    below the gate bit-equal, graph == eager."""
+    """Chai-1's grouped OPM (8 x 8, product LayerNorm): the e4m3 grouped product from the gate (N >= 384, S >= 1024), error against fp64
+    next to the bf16 route's, below the gate bit-equal, graph == eager."""
     H, B = route
     m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=256;d_hidden=64;groups=8", 384, 1024, tag)
     H.POLICY, B.MIN_S = None, None
@@ -281,7 +284,8 @@ def test_chai_grouped_e4m3_accuracy_gate_and_graph(tmp_path, route, tag):
     assert B.STATS["calls"] == 0 and torch.equal(z0, z1)
 
 
-# ---------------------------------------------------------------------------------------------------- input stress {x scale} x {offset} (agent G): the bound-policy scales cannot saturate (LayerNorm removes scale and offset)
+# ---------------------------------------------------------------------------------------------------- input stress {x scale} x {offset}
+# (agent G): the bound-policy scales cannot saturate (LayerNorm removes scale and offset)
 def _stress_inputs(inp, xs, off):
     out = dict(inp)
     for k, v in inp.items():
@@ -294,7 +298,8 @@ def _stress_inputs(inp, xs, off):
 @pytest.mark.parametrize("dims,tag,L,D", [("d_msa=128;d_pair=256", "normalize_before_proj=False)", 256, 1024), ("d_msa=64;d_pair=128", "normalize_before_proj=False)", 768, 384),
                                           ("d_msa=64;d_pair=256;d_hidden=64;groups=8", "normalize_before_proj=False)", 384, 1024)])
 def test_input_stress_scale_offset(tmp_path, route, xs, off, dims, tag, L, D):
-    """x scale {1e-3, 40} and offset 25 on the module's float inputs: finite, no saturation (static bound scales), error against fp64 next to the bf16 route's."""
+    """x scale {1e-3, 40} and offset 25 on the module's float inputs: finite, no
+    saturation (static bound scales), error against fp64 next to the bf16 route's."""
     H, B = route
     m, inp, step, S, C, case = _rig(tmp_path, dims, L, D, tag)
     inp2 = _stress_inputs(inp, xs, off)

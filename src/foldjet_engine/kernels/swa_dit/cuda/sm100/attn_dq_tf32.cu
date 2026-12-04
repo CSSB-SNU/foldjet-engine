@@ -1,25 +1,25 @@
-// attn_dq_tf32.cu — the fp32 SWA atom block's window-attention backward, dQ pass, on sm_100a with TF32 tensor cores (tcgen05.mma kind::tf32,
-// fp32 accumulation) and fp32 operands throughout (the fp32 counterpart of attn_dq.cu; the Triton fp32 path ran bf16 operands): keys j with
-// |i - j| <= 64 and j < seqused[n], queries i < seqused[n]
+// attn_dq_tf32.cu — the fp32 SWA atom block's window-attention backward, dQ pass, on sm_100a with TF32 tensor cores (tcgen05.mma
+// kind::tf32, fp32 accumulation) and fp32 operands throughout (the fp32 counterpart of attn_dq.cu; the Triton fp32 path ran bf16 operands):
+// keys j with |i - j| <= 64 and j < seqused[n], queries i < seqused[n]
 //   S = q K^T, dP = dO V^T (TMEM, fp32);  P = exp(S scale - LSE);  dS = P (dP - D);  dQ = scale sum_blocks dS K
-// Q / K / V head-major [N, H, S, 32] fp32 (the TF32 forward's saves: TF32-valued), dO row-major [N S, 128] fp32 (oproj_bwd_tf32.cu: TF32-valued),
-// LSE / D [N, H, S] fp32 (LSE: natural log of the sum of exp of the scaled scores), dQ out head-major fp32.
+// Q / K / V head-major [N, H, S, 32] fp32 (the TF32 forward's saves: TF32-valued), dO row-major [N S, 128] fp32 (oproj_bwd_tf32.cu:
+// TF32-valued), LSE / D [N, H, S] fp32 (LSE: natural log of the sum of exp of the scaled scores), dQ out head-major fp32.
 //
-// Why a pass of its own: dQ = dS K needs dS with the queries as rows; the key-major pass (attn_dkv_tf32.cu) holds dS^T with the keys as TMEM
-// lanes. Recomputing S / dP here, query-major, keeps every operand in a layout that is measured on B200 (K-major SS for S / dP, TS with an
-// MN-major B for dQ) and each query tile's dQ is complete inside one item: deterministic, no atomics, no fp32 dQ buffer.
+// Why a pass of its own: dQ = dS K needs dS with the queries as rows; the key-major pass (attn_dkv_tf32.cu) holds dS^T with the keys as
+// TMEM lanes. Recomputing S / dP here, query-major, keeps every operand in a layout that is measured on B200 (K-major SS for S / dP, TS
+// with an MN-major B for dQ) and each query tile's dQ is complete inside one item: deterministic, no atomics, no fp32 dQ buffer.
 // Items (sample, 128-query tile, head); the window's <= 8 32-key blocks [i0 - 64, i0 + 192) stream through a ring of 12 KB stages
 // (K, V K-major and K MN-major: the MN-major B operand of dQ must sit in the 128-B swizzle with 32-B atoms for kind::tf32, TMA "128a32",
 // UMMA layout type 1: the plain swizzle multiplies to zeros). The two compute warpgroups take alternate blocks (one query row per thread);
 // two MMA warps issue the MMAs: one the S / dP of every block (SS), one the dQ accumulation (TS)
 // in block order, so the shared dQ accumulator sums in a fixed order. Per block: S / dP (SS, M = 128 queries,
 // N = 32 keys, K = 32; double-buffered per warpgroup) -> dS (rounded to TF32) into TMEM -> dQ += dS K (TS, M = 128, N = 32, K = 32 keys).
-// Epilogue: a warpgroup of its own (12-15, one query row per thread) reads the item's dQ out of its double-buffered TMEM accumulator, scales it,
-// runs the head-wise qkvg backward (unrope + head RMS backward: dpq) and stores it into dP [M, 4C] at column 32 h by TMA, while the row
-// threads and the MMA warps already run the next item.
+// Epilogue: a warpgroup of its own (12-15, one query row per thread) reads the item's dQ out of its double-buffered TMEM accumulator,
+// scales it, runs the head-wise qkvg backward (unrope + head RMS backward: dpq) and stores it into dP [M, 4C] at column 32 h by TMA, while
+// the row threads and the MMA warps already run the next item.
 // Warps: 0 TMA producer, 1 S / dP issuer, 2 TMEM allocator, 3 dQ issuer, 4-11 row threads, 12-15 epilogue (512 threads).
-// Shared memory: q | dO item slots 2 x 32 KB | 12 block stages x 12 KB | dQ staging 16 KB | barriers. TMEM: warpgroup w at 160 w: S[b] at + 64 b, dP[b] at
-// + 64 b + 32, dS at + 128; dQ of item li at 320 + 32 (li & 1).
+// Shared memory: q | dO item slots 2 x 32 KB | 12 block stages x 12 KB | dQ staging 16 KB | barriers. TMEM: warpgroup w at 160 w: S[b] at +
+// 64 b, dP[b] at + 64 b + 32, dS at + 128; dQ of item li at 320 + 32 (li & 1).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -29,7 +29,8 @@ __host__ __device__ constexpr uint32_t idesc(int M, int N, int a_mn = 0, int b_m
   return (1u << 4) | (2u << 7) | (2u << 10) | ((uint32_t)a_mn << 15) | ((uint32_t)b_mn << 16) | ((uint32_t)(N >> 3) << 17) |
          ((uint32_t)(M >> 4) << 24);
 }
-// MN-major operand in the 128-B swizzle with 32-B atoms (TMA "128a32", UMMA layout type 1): SBO 512, LBO = bytes between 32-element MN atoms
+// MN-major operand in the 128-B swizzle with 32-B atoms (TMA "128a32",
+// UMMA layout type 1): SBO 512, LBO = bytes between 32-element MN atoms
 DEVI uint64_t desc_mn32b(uint32_t saddr, uint32_t lbo) {
   return (uint64_t)((saddr >> 4) & 0x3FFFu) | ((uint64_t)((lbo >> 4) & 0x3FFFu) << 16) | ((uint64_t)(512 >> 4) << 32) |
          ((uint64_t)1 << 46) | ((uint64_t)1 << 61);
@@ -49,7 +50,7 @@ DEVI uint32_t rna(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r
 #ifndef ST
 #define ST 12                                                              // block stages
 #endif
-// r3-swa part 21 (DXP): one item a CTA (the host routes it so); after the item the epilogue also writes this head's share of the qkvg
+// (DXP): one item a CTA (the host routes it so); after the item the epilogue also writes this head's share of the qkvg
 // backward's dx = dP W: [dpq_h | dg_h] [128 x 64] x [Wq_h; Wg_h] [64 x 128] (tcgen05 kind::tf32, TMEM columns 0 .. 127, free once dQ is
 // read) -> the fp32 partial h of XP [8, M, C] (the adaLN backward sums the eight partials in order; the dK / dV pass writes 4 + h).
 // Wq_h / Wg_h / dg_h land in the ring stages 8 .. 11 (an item streams <= 8 key blocks), the partial is staged in stages 0 .. 5.
@@ -59,7 +60,8 @@ DEVI uint32_t rna(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r
 constexpr int BK = 32, DH = 32, QM = 128, H = 4, HW = 64, QR = 2;
 constexpr int TQI = QM * 128, IST = 2 * TQI;                               // q (or dO) of the item: [128][32] fp32 = 16 KB; q | dO
 constexpr int TK = BK * 128, BLS = 3 * TK;                                 // a [32 keys][32] tile: 4 KB; K | V | K MN-major
-constexpr int NIT = 64;                                                    // items of a CTA whose (n, tile, h, block range, seqused) sit in a table
+constexpr int NIT = 64;                                                    // items of a CTA whose (n, tile, h,
+                                                                           // block range, seqused) sit in a table
 constexpr int XS = QM * 128;                                               // dQ staging tile: [128 rows][32 fp32], SW128 (16 KB)
 constexpr int O_IT = 0, O_BL = QR * IST, O_X = O_BL + ST * BLS, O_TAB = O_X + XS, O_BAR = O_TAB + NIT * 16, SMEM_BYTES = O_BAR + 512;
 static_assert(SMEM_BYTES <= 232448, "shared memory");
@@ -144,7 +146,8 @@ swa_attn_dq_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_cons
   };
 
   int4* itab = reinterpret_cast<int4*>(sm + O_TAB);                    // (n, 4 i0 + h, 65536 lo + hi, seqused) of item li < NIT: the
-  auto item_of = [&](int li, int& n, int& i0, int& h, int& lo, int& hi, int& sq) {    // look-ahead of the MMA warp must not wait on a global load
+  auto item_of = [&](int li, int& n, int& i0, int& h, int& lo, int& hi, int& sq) {    // look-ahead of the MMA warp must
+                                                                                      // not wait on a global load
     if (li >= NIT) { item_raw(li, n, i0, h, lo, hi, sq); return; }
     const int4 e = itab[li];
     n = e.x; i0 = e.y >> 2; h = e.y & 3; lo = e.z >> 16; hi = e.z & 0xffff; sq = e.w;
@@ -208,7 +211,8 @@ swa_attn_dq_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_cons
 #endif
     }
   } else if (warp == 1) {
-    // ------------------------------------------------------------------------------------------------ MMA issuer (block G -> warpgroup G & 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuer (block G -> warpgroup G & 1)
     auto issue_s = [&](int G, int li, int kb, int lo, int hi) {            // S / dP of block G into its warpgroup's buffer (G >> 1) & 1
       const int s = G % ST, is = li % QR, w = G & 1, gw = G >> 1, bs = gw & 1;
       if (kb == lo) mbar_wait(&B.it_full[is], (li / QR) & 1);
@@ -234,8 +238,8 @@ swa_attn_dq_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_cons
       for (int kb = lo; kb < hi; ++kb, ++G) issue_s(G, li, kb, lo, hi);
     }
   } else if (warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuer of dQ (block G -> warpgroup G & 1)
-    // a warp of its own: the S / dP issuer's waits and the dQ issue no longer queue behind each other
+    // ------------------------------------------------------------------------------------------------ MMA issuer of dQ (block G ->
+    // warpgroup G & 1) a warp of its own: the S / dP issuer's waits and the dQ issue no longer queue behind each other
     int G = 0;
     for (int li = 0; li < my_items; ++li) {
       int n, i0, h, lo, hi, sq; item_of(li, n, i0, h, lo, hi, sq);
@@ -259,9 +263,9 @@ swa_attn_dq_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_cons
     }
   } else if (warp >= 12) {
     // ------------------------------------------------------------------------------------------------ epilogue warpgroup (warps 12-15)
-    // dQ of an item sits in a TMEM buffer of its own (double-buffered): this warpgroup reads it out, scales it, runs the head-wise qkvg-backward
-    // tail (unrope + per-head RMS backward -> dpq) and stores it by TMA, while the row threads and the MMA warps already work on the next item.
-    // Thread = query row r = TMEM lane (the quarter of warp & 3).
+    // dQ of an item sits in a TMEM buffer of its own (double-buffered): this warpgroup reads it out, scales it, runs the head-wise
+    // qkvg-backward tail (unrope + per-head RMS backward -> dpq) and stores it by TMA, while the row threads and the MMA warps already work
+    // on the next item. Thread = query row r = TMEM lane (the quarter of warp & 3).
     pdl_wait();                                                            // the raw projection, cos / sin come from earlier kernels
     const int lq = warp & 3, r = lq * 32 + lane, et = tid - 384;
     const uint32_t trow = tmem + ((uint32_t)(lq * 32) << 16);

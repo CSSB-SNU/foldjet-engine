@@ -70,7 +70,8 @@ KERNELS = {
 }
 
 
-#: sm_90a-only kernels of ``lcross.cu`` (``ATOM_HOPPER``), by their ``_load`` name: the K / V AdaLN as row kernels ("kv_f", "kv_b", "a1x") and
+#: sm_90a-only kernels of ``lcross.cu`` (``ATOM_HOPPER``), by their ``_load`` name: the K / V AdaLN as row kernels ("kv_f", "kv_b", "a1x")
+#: and
 #: the sm_90a variant of the conditioning LayerNorm backward ("cln_b": dgamma as per-block partials, no atomics). Not in ``KERNELS``, which
 #: lists what sm_100a loads.
 _HOPPER_CROSS = {
@@ -499,7 +500,8 @@ def pair_bias_bwd(z, gamma, wb, dbias, eps=1e-5):
     return dz, dgamma, dwb
 
 
-# ------------------------------------------------------------------------------------------------ cross-attention mode (second AdaLN for K / V)
+# ------------------------------------------------------------------------------------------------ cross-attention mode (second AdaLN for K
+# / V)
 def _row_grid(M, d):
     """Blocks of the row kernels of ``lcross.cu``: a row per half-warp (16 rows per block), persistent at 8 blocks per SM."""
     return max(1, min(8 * num_sms(d), (M + 15) // 16))
@@ -1049,7 +1051,8 @@ def _esm_load(name: str, device_index: int):
     hopper = _hopper(device_index)
     func, smem = _ESM_KERNELS[name]
     if not hopper and torch.cuda.get_device_capability(device_index) == (12, 0):
-        smem -= _ESM_BIAS_SM120.get(name, 0)  # the sm_120a build reads the bias from global memory (lattn90_esm.cu, MWE_SM120): 99 KB a block
+        # the sm_120a build reads the bias from global memory (lattn90_esm.cu, MWE_SM120): 99 KB a block
+        smem -= _ESM_BIAS_SM120.get(name, 0)
     with torch.cuda.device(device_index):
         return driver.Kernel(esm_cubin(hopper), func, smem, pdl=hopper)
 

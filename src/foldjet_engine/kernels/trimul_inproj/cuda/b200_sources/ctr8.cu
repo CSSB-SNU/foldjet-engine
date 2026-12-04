@@ -56,7 +56,8 @@ DEV Item item_of(int it, int L, int nb, int d, int dir, int bn) {
   Item m;
   m.inc = dir == 2 || (dir == 0 && c >= d);
   const int pa = c, pb = c + (dir == 0 ? 2 * d : d);
-  m.ra = pa * nb + s; m.rb = pb * nb + s;   // plane indices (the maps are 3-D: [plane][row][col], out-of-range rows / columns of a tile read as zero and are not stored)
+  m.ra = pa * nb + s; m.rb = pb * nb + s;   // plane indices (the maps are 3-D: [plane][row][col], out-of-range
+                                            // rows / columns of a tile read as zero and are not stored)
   m.i0 = mt * TOK; m.j0 = nt * bn;
   m.trow = c * nb + s;
   return m;
@@ -174,8 +175,9 @@ __global__ void __launch_bounds__(NTHR, MINB)
             if (!m.inc) {
               auto pk = [&](int e) { return pack_bf16(__uint_as_float(v[8 * k + 2 * e]) * cs, __uint_as_float(v[8 * k + 2 * e + 1]) * cs); };
               sts128(stg + sw128(lane, cc * 4 + k), pk(0), pk(1), pk(2), pk(3));
-            } else {   // incoming: the planes come in the front's shuffled token order (position p holds token (p >> 1) + 8 (p & 1) of its 16-group), so row and column p of t
-                       // are token (p >> 1) + 8 (p & 1): undo it here (row: the staging row; column: natural column n = accumulator column 2 n (n < 8) / 2 (n - 8) + 1)
+            } else {   // incoming: the planes come in the front's shuffled token order (position p holds token (p >> 1) + 8 (p & 1) of its
+                       // 16-group), so row and column p of t are token (p >> 1) + 8 (p & 1): undo it here (row: the staging row; column:
+                       // natural column n = accumulator column 2 n (n < 8) / 2 (n - 8) + 1)
               const int g = k >> 1, od = k & 1, rn = (lane & ~15) | ((lane & 15) >> 1) | ((lane & 1) << 3);
               auto pk = [&](int e) { return pack_bf16(__uint_as_float(v[16 * g + 4 * e + od]) * cs, __uint_as_float(v[16 * g + 4 * e + 2 + od]) * cs); };
               sts128(stg + sw128(rn, cc * 4 + k), pk(0), pk(1), pk(2), pk(3));
@@ -212,7 +214,8 @@ void launch(const CUtensorMap& mp, const CUtensorMap& mt, const float* csc, int 
 
 }  // namespace ctr8
 
-// planes [P, (nb,) L, L] uint8 contiguous -> t [T, (nb,) L, L] bf16 contiguous (L % 128 == 0); csc [2] fp32 (device); d, dir, pdl as ctr_forward.
+// planes [P, (nb,) L, L] uint8 contiguous -> t [T, (nb,) L, L] bf16 contiguous
+// (L % 128 == 0); csc [2] fp32 (device); d, dir, pdl as ctr_forward.
 // cfg: 0 = default (BN 256 when L % 256 == 0 else 128; KB 1), else 100 * KB + BN / 128 forces a variant (A/B).
 void ctr8_forward(torch::Tensor planes, torch::Tensor t, torch::Tensor csc, int64_t d, int64_t dir, int64_t grid, int64_t pdl, int64_t cfg) {
   using namespace ctr8;
@@ -227,7 +230,8 @@ void ctr8_forward(torch::Tensor planes, torch::Tensor t, torch::Tensor csc, int6
   auto mp = tmap::make(planes.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, {(uint64_t)L, (uint64_t)L, (uint64_t)(P * nb)}, {(uint64_t)L, (uint64_t)L * L}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   auto mt = tmap::make(t.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {(uint64_t)L, (uint64_t)L, (uint64_t)(T * nb)}, {(uint64_t)L * 2, (uint64_t)L * L * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   const int64_t up128 = (L + 127) / 128 * 128, up256 = (L + 255) / 256 * 256;
-  int bn = (up256 == up128) ? 256 : 128, kb = 1;   // BN 256 unless it wastes a column tile; KB 2 (256 k a stage) measured slower than KB 1 at every L (B200 2026-11-19)
+  int bn = (up256 == up128) ? 256 : 128, kb = 1;   // BN 256 unless it wastes a column tile; KB 2 (256 k a
+                                                   // stage) measured slower than KB 1 at every L (B200)
   if (cfg > 0) { kb = (int)(cfg / 100); bn = 128 * (int)(cfg % 100); }
 
   const int items = (int)(T * nb * ((L + TOK - 1) / TOK) * ((L + bn - 1) / bn));

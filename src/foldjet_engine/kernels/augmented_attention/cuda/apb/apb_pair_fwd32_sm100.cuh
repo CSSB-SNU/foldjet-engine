@@ -1,7 +1,8 @@
-// apb_pair_fwd32_sm100.cuh -- AttentionPairBias fp32 pair -> bias on sm_100a (tcgen05 kind::tf32), inference, 2026-11-17 (part 6). Built
+// apb_pair_fwd32_sm100.cuh -- AttentionPairBias fp32 pair -> bias on sm_100a (tcgen05 kind::tf32), inference. Built
 // as a cubin by ../sm100/pair_fwd32.cu.
 //
-//   bias[h, i, p] = Wf[h] . LN(pair[i, k(p)])  fp32 head-major, keys in the TF32 core's key_perm order (``perm``: position p of a group of 8
+//   bias[h, i, p] = Wf[h] . LN(pair[i, k(p)])  fp32 head-major, keys in the TF32 core's key_perm order (``perm``: position p of a group of
+//   8
 //                   holds key p - r + 4 (r % 2) + r / 2, r = p % 8), ``neg`` on masked keys -- what apb_rows.cu pair_bias32_fwd writes.
 //
 // The fp32 FMA pass (pair_bias32_fwd) moves ~4.2 TB/s of pair and is 80 % of the 8-head d_pair 384 inference step; the mma.sync TF32 pass

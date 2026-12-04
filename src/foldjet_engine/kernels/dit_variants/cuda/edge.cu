@@ -1,7 +1,7 @@
 // dit_variants edge.cu -- the slid key window's EDGE and TAIL windows of the atom DiT variants, forward and backward, in fp32.
 //
-// With ``key_window = "slide"`` the keys of window w are [start_w, start_w + 128) with start_w = min(max(32 w - 48, 0), max(n_real - 128, 0));
-// that is the clipped window [32 w - 48, 32 w + 80) the mma.sync window attention reads for every window but windows 0, 1, the
+// With ``key_window = "slide"`` the keys of window w are [start_w, start_w + 128) with start_w = min(max(32 w - 48, 0), max(n_real - 128,
+// 0)); that is the clipped window [32 w - 48, 32 w + 80) the mma.sync window attention reads for every window but windows 0, 1, the
 // last three real ones (``widx``) and every window past the last real one (the TAIL, below). The five edge windows are redone here over
 // their own keys (``keys`` [5, 128], clamped to [0, N)) with their own
 // bias (``ebias`` [5, 4, 32, 128], natural units, -inf off the valid keys), and the results replace the kernel's rows.
@@ -215,8 +215,8 @@ __global__ void __launch_bounds__(128) edge_attn_fwd_k(const AT* __restrict__ Q,
   for (int i = 0; i < 8; ++i) st(O + ((long)a * N + wq * WQ + 8 * w + i) * DM + h * DH + l, acc[i]);
 }
 
-// compute phase of the backward: dq_e [A, 5, 32, 128], dk_e / dv_e [A, 5, 128, 128] (fp32, columns h 32 + d), debias partial [A, 5, 4, 32, 128];
-// zeroes the edge rows of dO (AT [A N, 128]) and of dd [A, 4, N]
+// compute phase of the backward: dq_e [A, 5, 32, 128], dk_e / dv_e [A, 5, 128, 128] (fp32, columns h 32 + d), debias partial [A, 5, 4, 32,
+// 128]; zeroes the edge rows of dO (AT [A N, 128]) and of dd [A, 4, N]
 template <typename AT>
 __global__ void __launch_bounds__(128) edge_bwd_compute_k(const AT* __restrict__ Q, const AT* __restrict__ K, const AT* __restrict__ V, AT* __restrict__ DO,
                                                           float* __restrict__ DD, const int64_t* __restrict__ keys, const int64_t* __restrict__ widx,
@@ -299,8 +299,8 @@ __global__ void __launch_bounds__(128) edge_bwd_compute_k(const AT* __restrict__
   }
 }
 
-// apply phase: dq (rows of the window; the main kernel wrote zeros there), dk / dv (rows of the keys; windows may share keys, so one block owns
-// all five windows of (a, head, 8 columns) and adds them one after the other)
+// apply phase: dq (rows of the window; the main kernel wrote zeros there), dk / dv (rows of the keys; windows may share keys, so one block
+// owns all five windows of (a, head, 8 columns) and adds them one after the other)
 template <typename AT>
 __global__ void __launch_bounds__(128) edge_bwd_apply_k(AT* __restrict__ DKV, long ldd, const int64_t* __restrict__ keys, const int64_t* __restrict__ widx,
                                                         const float* __restrict__ DQE, const float* __restrict__ DKE, const float* __restrict__ DVE, long N) {
@@ -339,7 +339,8 @@ __global__ void __launch_bounds__(128) edge_bwd_apply_k(AT* __restrict__ DKV, lo
 //   tail_bias_fwd    LN(z_w) gamma . Wb of the tail windows, -inf off the valid keys -> tb [nloop, 4, 32, 128] (rows below t0 unwritten)
 //   tail_attn_fwd    o rows of the tail windows: softmax(q k^T / sqrt(32) + tb) v over the shared 128 keys, on tensor cores (K / V
 //                    staged once per CTA; bf16 mma, or TF32 for fp32 operands as the window kernels)
-//   tail_bwd         dq kernel: CTA = (window, head, sample chunk): dq rows into dqt, d tb summed over the chunk's samples (dtbp [SC, ...]);
+//   tail_bwd         dq kernel: CTA = (window, head, sample chunk): dq rows into dqt, d tb summed over the chunk's samples (dtbp [SC,
+//                    ...]);
 //                    then dk / dv kernel: CTA = (sample, head, window chunk): dk / dv of the 128 shared keys over its windows in order
 //                    (dkvt [WC, A, 128, 256] fp32), then those rows of dO / D zeroed (the main kernel then adds nothing for them)
 //   tail_bwd_apply   after the main backward kernel: dqt rows and dkvt (its WC chunks summed in order) added into dq / dk / dv (one
@@ -709,7 +710,8 @@ __global__ void __launch_bounds__(128) tail_bwd_apply_k(AT* __restrict__ DKV, lo
   }
 }
 
-// d tb = sum of the SC partials (in order); the LN / projection backward of the tail windows ADDED into DZ; per-block partials of d gamma, d Wb
+// d tb = sum of the SC partials (in order); the LN / projection backward
+// of the tail windows ADDED into DZ; per-block partials of d gamma, d Wb
 template <typename ZT>
 __global__ void __launch_bounds__(256) tail_bias_bwd_k(const ZT* __restrict__ Z, const float* __restrict__ GAMMA, const float* __restrict__ WB,
                                                        const float* __restrict__ DTBP, int SC, const int64_t* __restrict__ INFO, ZT* __restrict__ DZ,
@@ -792,11 +794,11 @@ __global__ void __launch_bounds__(1024) tail_info_k(const bool* __restrict__ KM,
   }
 }
 
-// The five slid edge windows of ``_edge_tables`` (local_dit_h100._edge_index / _edge_valid) in ONE small kernel instead of the ~20 torch int64
-// launches of the same arithmetic (a graph that remakes the tables at every replay paid them every time): the window indices IDX [5], the key
-// positions KEYS [5, 128] (int64) and the key validity VALID [5, 32, 128] (uint8: the key is a real atom; with the conformer ids UID [n] a real
-// query also sees only its own conformer's keys, a padding query every valid key). One CTA of 1024 threads: the real count (the valid-key
-// bytes KM [n], real atoms first; nullptr: n0), then the 20480 flags.
+// The five slid edge windows of ``_edge_tables`` (local_dit_h100._edge_index / _edge_valid) in ONE small kernel instead of the ~20 torch
+// int64 launches of the same arithmetic (a graph that remakes the tables at every replay paid them every time): the window indices IDX [5],
+// the key positions KEYS [5, 128] (int64) and the key validity VALID [5, 32, 128] (uint8: the key is a real atom; with the conformer ids
+// UID [n] a real query also sees only its own conformer's keys, a padding query every valid key). One CTA of 1024 threads: the real count
+// (the valid-key bytes KM [n], real atoms first; nullptr: n0), then the 20480 flags.
 template <typename IT>
 __global__ void __launch_bounds__(1024) edge_index_k(const bool* __restrict__ KM, const IT* __restrict__ UID, long n, long n0, int qblock, long nwin,
                                                      int64_t* __restrict__ IDX, int64_t* __restrict__ KEYS, uint8_t* __restrict__ VALID) {
@@ -932,8 +934,8 @@ at::Tensor tail_info(c10::optional<at::Tensor> kmask, int64_t n0, bool qblock, a
 }
 
 std::vector<at::Tensor> edge_index(c10::optional<at::Tensor> kmask, c10::optional<at::Tensor> uid, int64_t n, int64_t n0, bool qblock, at::Tensor like) {
-  // (idx [5] int64, keys [5, 128] int64, valid [5, 32, 128] uint8) of the five slid edge windows (local_dit_h100._edge_tables); kmask: bool [n]
-  // valid keys, real atoms first (None: n0 real atoms); uid: int32 / int64 conformer ids [n] (None: no conformer mask)
+  // (idx [5] int64, keys [5, 128] int64, valid [5, 32, 128] uint8) of the five slid edge windows (local_dit_h100._edge_tables); kmask: bool
+  // [n] valid keys, real atoms first (None: n0 real atoms); uid: int32 / int64 conformer ids [n] (None: no conformer mask)
   const c10::cuda::CUDAGuard guard(like.device());
   const auto lo = like.options();
   auto idx = at::empty({5}, lo.dtype(at::kLong));
@@ -1029,7 +1031,8 @@ void tail_bwd_apply(at::Tensor dkv, at::Tensor info, at::Tensor dqt, at::Tensor 
 }
 
 at::Tensor tail_bias_bwd(at::Tensor z, at::Tensor gamma, at::Tensor wb, at::Tensor dtbp, at::Tensor info, at::Tensor dz, double eps) {
-  // dz (z's shape and dtype) += the tail windows' LN / projection backward of sum_sc dtbp[sc]; -> per-block partials [4 x SMs, 80] (a fixed grid per device: the same partials, in the same order, every call)
+  // dz (z's shape and dtype) += the tail windows' LN / projection backward of sum_sc dtbp[sc]; -> per-block
+  // partials [4 x SMs, 80] (a fixed grid per device: the same partials, in the same order, every call)
   const c10::cuda::CUDAGuard guard(z.device());
   TORCH_CHECK(dz.is_contiguous() && dz.sizes() == z.sizes() && dz.scalar_type() == z.scalar_type(), "tail_bias_bwd: dz like z");
   const int blocks = 4 * mw::sm_count(), SC = dtbp.size(0), nloop = dtbp.size(1);

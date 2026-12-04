@@ -95,10 +95,11 @@ void local_attn_dq_sm90(const __grid_constant__ CUtensorMap mq,
 //
 // A CTA owns 128 queries [q0, q0 + 128) (windows 4 c .. 4 c + 3), one head and a range of samples (SP CTAs split the samples); they see
 // the 224 keys [q0 - 48, q0 + 176). TMEM lane = query:  S = Q K^T [128 x 224] cols 0..223,  dP = dO V^T cols 224..447,  dQ cols 448..479.
-// Warp w (lane quadrant w & 3 = one window, band quarter w >> 2) reads its 32 x 32 band cells, computes dS = exp2(S c + bias - LSE) (dP - D)
-// and -- after the quadrant's warps have read -- writes dS as packed bf16 over S (cols 0..111, out-of-band cells zero): the TMEM A operand
-// of dQ += dS K (B = the K tile, MN-major). Warps with band quarter < 2 drain 32 x 16 of dQ each through shared memory with a TMA store.
-// Warp 16 issues the TMA loads (3 stages, refilled when a sample's MMAs commit) and the MMAs; the window's bias (log2 domain, key mask folded in) stays in shared memory.
+// Warp w (lane quadrant w & 3 = one window, band quarter w >> 2) reads its 32 x 32 band cells, computes dS = exp2(S c + bias - LSE) (dP -
+// D) and -- after the quadrant's warps have read -- writes dS as packed bf16 over S (cols 0..111, out-of-band cells zero): the TMEM A
+// operand of dQ += dS K (B = the K tile, MN-major). Warps with band quarter < 2 drain 32 x 16 of dQ each through shared memory with a TMA
+// store. Warp 16 issues the TMA loads (3 stages, refilled when a sample's MMAs commit) and the MMAs; the window's bias (log2 domain, key
+// mask folded in) stays in shared memory.
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
 using namespace s100;
@@ -146,7 +147,8 @@ local_attn_dq(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__ 
   if (warp == 0) tmem_alloc(smem_u32(tptr), 512);
   const int qd = warp & 3, qt = warp >> 2;
   const int wq = 4 * jc + qd;                                        // this quadrant's window; lane = query qq of it
-  if (!ctl) {                                                                  // lane = key offset jj (coalesced rows of the bias), loop over the queries
+  if (!ctl) {                                                                  // lane = key offset jj (coalesced rows
+                                                                               // of the bias), loop over the queries
     const int key = 32 * wq - KOFF + 32 * qt + lane;
     const bool kok = key >= 0 && key < N && (kmask == nullptr || kmask[key]);
     const float* src = gbias + (((size_t)h * nwin + (wq < nwin ? wq : 0)) * WQ) * WK + 32 * qt + lane;

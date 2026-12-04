@@ -175,7 +175,8 @@ __global__ void __launch_bounds__(128) attn_fwd_kernel(const __nv_bfloat16* __re
 // ---------------------------------------------------------------- backward ---------------------------------------------------------------
 struct BwdOut {
   __nv_bfloat16 *dq, *dk, *dv;
-  int rowmajor;                                            // 0: head-major [N, H, S, D] each; 1: rows of [N*S, ld] at column h*D (+ offsets)
+  int rowmajor;                                            // 0: head-major [N, H, S, D] each; 1: rows
+                                                           // of [N*S, ld] at column h*D (+ offsets)
   int ld;
 };
 constexpr int BWD_SMEM = 4 * TILE + 2 * KR * 4 + 3 * BM * 64;   // Q, K, V, dO tiles | lse, D | dq, dk, dv staging

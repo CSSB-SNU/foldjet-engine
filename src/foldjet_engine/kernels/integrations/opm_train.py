@@ -2,7 +2,7 @@
 
 H100 uses a WGMMA prologue, deterministic CUDA mask/parameter passes, cuBLAS contractions and CUDA epilogues.
 The seven inference cells and every training cell at S1024/2048/4096 use the persistent TMA prologue (the non-TMA WGMMA prologue is 5-6x
-slower than the legacy Triton one in training; TMA matches or beats legacy at S1024-4096, L128-768, 2026-10-07).
+slower than the legacy Triton one in training; TMA matches or beats legacy at S1024-4096, L128-768).
 S1024/L768 training owns cuBLAS workspaces for safe independent CUDA-graph lifetimes.
 S1024/L384 and S2048/L384 inference also use the gathered-TMA, overlapping-WGMMA epilogue.
 Other required inference cells retain the faster accurate historical composition;
@@ -10,7 +10,7 @@ training retains zero-gamma-safe CUDA backward. The all-shape CUDA-only goal rem
 The H100 shape routing lives in `_h100_path` / `_epilogue_*_enabled` / `_owned_blas_for`.
 
 The historical TRAINING path: one autograd.Function over the fused OPM kernels developed in MiniWorld's
-`runs/msa_bench_20260921` (2026-09-22): the upstream-style fused Triton PROLOGUE (LayerNorm + both projections + mask
+`runs/msa_bench_20260921`: the upstream-style fused Triton PROLOGUE (LayerNorm + both projections + mask
 straight into the GEMM layouts, vendored below with the LayerNorm statistics kept for the backward), cuBLAS for the
 grouped outer product, and this repo's `csrc/opm_epilogue.cu` for everything else:
 
@@ -26,6 +26,8 @@ The training path of OuterProductMean's ``cuda`` backend (``modules/msa.py``; no
 call is outside it, and the backend then raises ``BackendUnsupported`` -- no other path runs. It serves: d_msa=64, d_hidden=32, d_pair=128, batch 1, N % 64 == 0, S % 256 == 0,
 bf16 on sm_90a, normalize_before_proj, no interchain mask. Fuses the optional pair residual in the output epilogue. Inference omits LN statistics.
 """
+
+# history: docs/version_history/kernels.integrations.opm_train.md
 
 from __future__ import annotations
 
@@ -43,7 +45,7 @@ CM, CH, CZ = 64, 32, 128
 # (d_msa, d_pair) served on sm_90a: MiniWorld, Protenix-v2 / ESMFold2, OpenDDE, IntelliFold2 (d_hidden 32 throughout).  The widths
 # other than MiniWorld's run the wide composition: persistent TMA prologue at d_msa 64 / 128 / 256, cuBLAS contraction, the
 # c_z-sliced epilogue.  TRAIN_ONLY: widths served in training only (their inference would stay on `outer_product_mean.composed`);
-# IntelliFold2's (256, 512) inference runs here too since 2026-11-10 (0.17 / 0.91 / 3.5 ms at L 128 / 384 / 768, composed 0.71 / 2.7 / 7.7).
+# IntelliFold2's (256, 512) inference runs here too (2-4x faster than the composed path at L 128-768).
 SHAPES = ((64, 128), (128, 256), (128, 384), (256, 512))
 TRAIN_ONLY: tuple = ()
 _EXT: dict[str, Any] = {}
@@ -54,7 +56,8 @@ def _enabled() -> bool:
     return True
 
 
-_CUDA_PROLOGUE_FOR_LEGACY = True  # inference cells that used the Triton prologue run the CUDA one (`opm_prologue_wide`): 1.5-5.5 % faster at all 11 such cells (2026-10-13)
+# inference cells that used the Triton prologue run the CUDA one (`opm_prologue_wide`): 1.5-5.5 % faster at all 11 such cells
+_CUDA_PROLOGUE_FOR_LEGACY = True
 
 
 def _h100_path(s: int, n: int, *, training: bool, wide: bool = False) -> str:
@@ -62,7 +65,7 @@ def _h100_path(s: int, n: int, *, training: bool, wide: bool = False) -> str:
     if wide:  # d_msa / d_pair other than MiniWorld's: the wide composition (persistent TMA prologue at that d_msa)
         return "wide"
     # depth 512 (Boltz-2 / MiniWorld's depth 384, padded to 512): the TMA prologue beats the native one (inference 0.067 / 0.111 ms,
-    # training 0.254 / 0.298 ms at L 128; H100 2026-11-10)
+    # training 0.254 / 0.298 ms at L 128; H100)
     if training:
         return "tma" if s in (384, 512, 1024, 2048, 4096) else "native"
     if s == 512:
@@ -77,8 +80,9 @@ def _h100_path(s: int, n: int, *, training: bool, wide: bool = False) -> str:
         (4096, 128),
     ):
         return "tma"
-    # every other inference cell (S 1024 / 2048 / 4096 at N 512 and up, any N >= 1024, depths outside the table): the persistent TMA wide prologue
-    # ("legacy" = `_forward_wide`). The non-TMA native prologue took 825 us at L 1024 against 105 us for this one (H100, 2026-11-18); the
+    # every other inference cell (S 1024 / 2048 / 4096 at N 512 and up, any N >= 1024, depths outside the table): the persistent TMA wide
+    # prologue
+    # ("legacy" = `_forward_wide`). The non-TMA native prologue took 825 us at L 1024 against 105 us for this one (H100); the
     # wide prologue is bitwise the TMA one (opm_prologue_tma_hopper) at every cell measured.
     return "legacy"
 
@@ -410,7 +414,9 @@ def _ext(
 # ---- the fused prologue (vendored from the upstream msa_opm cell, with the LayerNorm statistics kept) ----
 @triton.jit(
     do_not_specialize=["S"]
-)  # the MSA depth (row count) enters as a loop bound / mask only: one compiled class per config, no re-JIT when S mod 16 flips between inputs (MSA track)
+    # the MSA depth (row count) enters as a loop bound / mask only: one compiled class per config, no re-JIT when S mod 16 flips between inputs
+    # (MSA track)
+)
 def _opm_prologue_kernel(
     M,
     MASK,
@@ -442,7 +448,8 @@ def _opm_prologue_kernel(
     MASK_I64: tl.constexpr,
     SAVE_STATS: tl.constexpr,
 ):
-    # Fused stock prologue: y = LN(m[s, i, :]) in fp32 (torch.nn.LayerNorm math: biased var, rsqrt(var + eps), affine), y -> bf16 (autocast),
+    # Fused stock prologue: y = LN(m[s, i, :]) in fp32 (torch.nn.LayerNorm math: biased var, rsqrt(var + eps), affine), y -> bf16
+    # (autocast),
     # a = y16 @ Wa^T, b = y16 @ Wb^T with fp32 accumulation (+ bf16-rounded bias in fp32, one rounding: the cuBLASLt epilogue), -> bf16,
     # * mask (0/1: exact).  Written directly in the GEMM layouts: A2[(iblk, c, bi), s] (iblk = i // BI) and BT[(i, e), s], zero-padded to
     # (NA | NBj) x SK.  Tile = BIP tokens x BS MSA rows; rows ordered (i, s) so that the stores are contiguous along s.
@@ -519,7 +526,8 @@ def fused_prologue(
     NA = triton.cdiv(N, BI) * BI
     NBj = triton.cdiv(N, BJ) * BJ
     SK = triton.cdiv(S, BK) * BK
-    A2 = torch.empty(NA * CH, SK, device=m.device, dtype=torch.bfloat16)  # pyright: ignore[reportArgumentType]  -- triton.cdiv is typed for constexpr operands; plain ints here
+    # triton.cdiv is typed for constexpr operands; plain ints here
+    A2 = torch.empty(NA * CH, SK, device=m.device, dtype=torch.bfloat16)  # pyright: ignore[reportArgumentType]
     BT = torch.empty(NBj * CH, SK, device=m.device, dtype=torch.bfloat16)  # pyright: ignore[reportArgumentType]  -- as above
     assert SK % BS == 0 and m.stride(2) == 1, (SK, BS, m.stride())
     grid = (SK // BS, triton.cdiv(max(NA, NBj), BIP))
@@ -1093,7 +1101,8 @@ def outer_product_mean(
     ]
     if torch.is_grad_enabled():
         save_o = True
-        # EXPERIMENTAL opt-in (FOLDJET_ENGINE_OPM_FP8_TRAIN / FOLDJET_ENGINE_FP8_TRAIN): FP8 products in forward and backward; off by default
+        # EXPERIMENTAL opt-in (FOLDJET_ENGINE_OPM_FP8_TRAIN / FOLDJET_ENGINE_FP8_TRAIN): FP8 products in forward and backward; off by
+        # default
         from foldjet_engine.kernels.integrations import opm_fp8_train
 
         if opm_fp8_train.MODE is not None and opm_fp8_train.serves(msa, msa.shape[3], cz):

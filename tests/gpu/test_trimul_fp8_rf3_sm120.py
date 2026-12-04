@@ -1,9 +1,11 @@
-"""RTX 5090: the e4m3 TriMul planes (``sm120_fp8``, through ``sm80_wide.forward_nograd_rf3``) on RoseTTAFold3's ``TriangleMultiplicationRF3`` (the H100 test, test_trimul_fp8_rf3.py, on the 5090 route).
+"""RTX 5090: the e4m3 TriMul planes (``sm120_fp8``, through ``sm80_wide.forward_nograd_rf3``) on RoseTTAFold3's
+``TriangleMultiplicationRF3`` (the H100 test, test_trimul_fp8_rf3.py, on the 5090 route).
 
 RF3's module hands the kernels ``to_left.weight * (1 / n)`` -- a new tensor in every call (``_LeftScaled``). The FP8 route keys its static
 calibration on the parameter and applies the factor to the contraction (the a-plane scale of the e4m3 contraction), so:
 
-* one calibration per module (no state per call), and a CUDA-graph capture after the eager warm-up takes the FP8 route (no capture fallback),
+* one calibration per module (no state per call), and a CUDA-graph capture
+  after the eager warm-up takes the FP8 route (no capture fallback),
 * the result stays inside the e4m3 storage error of the fp64 reference (about the plain module's), for any real length (masks),
 * a second call with another real length (another factor) needs no recalibration and stays accurate.
 """
@@ -82,8 +84,8 @@ def test_rf3_fp8_planes_accuracy_and_one_calibration(fp8_calib, d: int, outgoing
 
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_rf3_fp8_capture_takes_the_fp8_route_and_follows_the_length_factor(fp8_calib, outgoing: bool) -> None:
-    """Eager warm-up calibrates; a graph captured afterwards runs the FP8 route (no capture fallback), and replaying it after the mask's real length
-    changed (the factor is a device value read at replay) gives the right update without a recalibration."""
+    """Eager warm-up calibrates; a graph captured afterwards runs the FP8 route (no capture fallback), and replaying it after the mask's
+    real length changed (the factor is a device value read at replay) gives the right update without a recalibration."""
     _needs_5090()
     F8 = fp8_calib
     d, n = 128, 256

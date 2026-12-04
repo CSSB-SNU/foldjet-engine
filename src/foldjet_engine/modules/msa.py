@@ -68,15 +68,17 @@ class OuterProductMean(BackendModule, MasterWeights):
 
         m = LN(msa); a = mask * W_l m (+ b_l); b = mask * W_r m (+ b_r)
         o[i, j] = sum_s a[s, i] (x) b[s, j]                 # [d_hidden * d_hidden]
-        pair = W_out (o / n) + b_out                        # normalize_before_proj (AF3 SI Alg. 9 ordering, default; AF3 code divides after the projection: normalize_before_proj=False, count_offset=1e-3)
+        pair = W_out (o / n) + b_out                        # normalize_before_proj (AF3 SI Alg. 9 ordering, default; AF3 code
+                                                            # divides after the projection: normalize_before_proj=False,
+                                                            # count_offset=1e-3)
         pair = (W_out o + b_out) / n                        # normalize_before_proj=False (ESMFold2: the bias is divided too)
 
     ``n[i, j] = sum_s mask[s, i] mask[s, j]`` (fp32), as ``clamp(n, 1)`` (the Boltz approach) or, with ``count_offset``, AlphaFold 3's
     ``n + count_offset`` (``1e-3`` in the released code).
 
     ``projection_bias`` (RoseTTAFold3): the left / right projections carry a bias (masked rows lose it too). ``groups`` (Chai-1): ``groups``
-    outer products of ``d_hidden / groups`` wide halves, their ``groups * (d_hidden / groups)**2`` products LayerNorm'd (``product_norm``, eps
-    ``product_norm_eps``) before the out-projection, no division by the pair counts. ``mask_interchain``: pairs of different chains
+    outer products of ``d_hidden / groups`` wide halves, their ``groups * (d_hidden / groups)**2`` products LayerNorm'd (``product_norm``,
+    eps ``product_norm_eps``) before the out-projection, no division by the pair counts. ``mask_interchain``: pairs of different chains
     (``token_asym_id``) are zeroed.
 
     Parameters
@@ -90,6 +92,7 @@ class OuterProductMean(BackendModule, MasterWeights):
 
     """
 
+    # history: docs/version_history/modules.msa.md
     version = 4  # human-managed: bump when a change alters this class's accuracy or speed results
 
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
@@ -166,7 +169,8 @@ class OuterProductMean(BackendModule, MasterWeights):
 
     # ------------------------------------------------------------------------------------------------------------- engine kernels
     #: ``"cuda"``: the H100 (sm_90a) kernels, bf16 activations (bf16 or fp32-master parameters), one call routed by the module's form:
-    #:   standard (groups 1, no projection bias)  ``kernels.integrations.opm_train`` (WGMMA / TMA prologue, cuBLAS contraction, CUDA epilogue;
+    #:   standard (groups 1, no projection bias)  ``kernels.integrations.opm_train`` (WGMMA / TMA prologue,
+    #:       cuBLAS contraction, CUDA epilogue;
     #:       forward + backward) at d_hidden 32, (d_msa, d_pair) in ``opm_train.SHAPES`` (``opm_train.TRAIN_ONLY``: training only), batch 1;
     #:       inference of other widths:
     #:       ``kernels.outer_product_mean.composed.inference`` (cuBLAS + the ``cuda.gather`` pass; d_hidden % 8, d_hidden^2 in 512 / 1024)
@@ -174,9 +178,9 @@ class OuterProductMean(BackendModule, MasterWeights):
     #:       (S % 256, N % 64, d_msa 64 / 128, d_pair 128 / 256 / 384), else ``composed.inference``
     #:   groups (Chai-1, 8 x 8)  ``kernels.outer_product_mean.chai`` (fused CUDA passes, forward + backward; d_msa 64, N % 64)
     #: ``"triton"``: ``kernels.outer_product_mean.triton.main.triton_outer_product_mean`` (forward + backward, bf16 activations; d_msa /
-    #: d_hidden powers of two >= 16, d_pair % 32; the pair divisor clamp(n, 1) or, with ``count_offset``, n + count_offset; no ``mask_interchain``).
-    #: ``"anthropic"`` (inference only; the residual and the interchain mask are the module's): the model kit's own OPM kernel by the
-    #: module's form (the module is model-agnostic: the kit of the models its rows serve):
+    #: d_hidden powers of two >= 16, d_pair % 32; the pair divisor clamp(n, 1) or, with ``count_offset``, n + count_offset; no
+    #: ``mask_interchain``). ``"anthropic"`` (inference only; the residual and the interchain mask are the module's): the model kit's own
+    #: OPM kernel by the module's form (the module is model-agnostic: the kit of the models its rows serve):
     #:   normalize_before_proj, groups 1, d_pair 128 (Boltz-2, MiniWorld; RoseTTAFold3's biased projections in the same form)  the boltz2
     #:       kit's ``fpf_msa.boltz2.outer_product_mean`` (``opt_core.ops.msa_opm`` form ``mask_norm``: LN + a | b (+ bias) x mask prologue,
     #:       the outer GEMM over the depth, / clamp(n, 1) before the projection, proj_o + bias in its epilogue)
@@ -188,25 +192,12 @@ class OuterProductMean(BackendModule, MasterWeights):
     #:       ``ef2_msa_v2.opm_fused`` (LN + W x row mask producer, cuBLAS, projection + bias / clamp(n, 1) + pair residual epilogue)
     backends = ("pytorch", "anthropic", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
-        "cuda:a100_sm80": 5,  # 5 (2026-11-20): the Chai-1 products as the eight per-group skip launches again where cuBLAS bmm / the batched launch are slower (deep MSA x long pair: S 1024 L >= 1536, S 2048 L >= 768, S >= 4096 L >= 640; L 2048 S 1024 37.9 -> 32.2 ms; bit-identical outputs); 4 (2026-11-19): the dead-token liveness in one small kernel (torch amax 13-21 us), the Chai-1 products in one batched launch (bit-identical outputs); an all-live mask (probed once per mask tensor outside a capture) takes cuBLAS instead of the skip kernel
-        "cuda:h100_sm90": 6,  # 6 (2026-11-23): the Chai-1 grouped backward computes dy = dz W' inside the LayerNorm-backward pass (no [N N, 512] dy tensor); 5 (2026-11-22): training depth 384 (Boltz-2 / MiniWorld) runs unpadded (prologue backward at 4 s blocks a CTA; was padded to 512), the Chai-1 grouped path: weight forms in one launch, dx not cloned, one dgamma / dbeta reduction; 4 (2026-11-18): inference cells outside the TMA table (any N >= 1024, S outside 512 / 1024 / 2048 / 4096, N 512-768 at the other depths) take the wide TMA prologue, not the non-TMA native one (825 us at L 1024; opm_train._h100_path; outputs differ by at most 1 bf16 ulp from the native prologue)
-        # 2 (2026-11-16): AF3-order inference at depth > 4096 takes the wide TMA prologue (the native one streamed at 0.35 TB/s);
-        # 3 (2026-11-16): inference at depth > 4096 takes cuBLAS + the epilogue on the count table instead of the fused kernel (opm_train._product_route_deep)
+        "cuda:a100_sm80": 5,  # Chai-1 products as the per-group skip launches where cuBLAS bmm / the batched launch are slower
+        "cuda:h100_sm90": 6,  # the Chai-1 grouped backward computes dy = dz W' inside the LayerNorm-backward pass
         "triton": 2,
-        "cuda:5090_sm120": 6,  # 6 (2026-11-20): the masked projection epilogue takes 64-pair CTAs (two per SM; 128-pair ones left a 4th wave of two CTAs at L 256: 0.92 -> 0.90 ms at depth 1024, same outputs); 5 (2026-11-20): a full mask (no token masked in every MSA row: the speed measurer, unpadded batches) takes the cuBLAS product, as the A100 does, in place of the live-token skip kernel (L 384 rows 55 / 63: 1.93 -> 1.82, 1.72 -> 1.69 ms; the same outputs); 4 (2026-11-19): Chai-1 products at S >= 1024 to N 256 take cuBLAS (the live-token launch was 7 % slower there); the masked outer product takes the one-launch live-token reduction (bitwise the same outputs)
-        "cuda:b200_sm100": 4,  # 2026-11-16: the sm_100a kernels (kernels.integrations.opm_sm100, outer_product_mean.chai_sm100)
-        # b200 2 (2026-11-17): inference at depth <= 512 (S 384: every length; S 512: N >= 512) on the fused product + projection kernel
-        # (opm_sm100._fused_serves: opm_fused_infer, depth padded to 128); the unfused path pads the depth to 128 (was 256: 0.84-0.98 at S 384)
-        # b200 3 (2026-11-17, round 3): the count_offset divisor table off the prologue's bit rows (opm_norm(bits, dmin, doff); was a cuBLAS
-        # GEMM of the mask + clamp + add: the same fp32 values, three launches fewer); the count table on a side stream beside the product;
-        # inference hands the two projection biases to the prologue through the cast buffer (no cat, no fp32 copy); the cast 8 elements a thread
-        # b200 4 (2026-11-17): inference reads the bf16 parameter forms cast once per parameter version (opm_sm100._infer_flat, as the H100
-        # param_forms: no cast launch per call / graph replay; L128 inference geomean 0.96); the backward's parameter gradients (and Chai-1's) in
-        # one cast launch (_cast_cuda.cast, as the H100 path) instead of one copy each
-    }  # 2026-11-10: sm_80 paths; 2026-11-11: count_offset in the triton / sm_80 kernels (FoldJet R2); 2026-11-12: their sm_120a build (RTX 5090)
-    # (2026-11-13: inference past L 2048 forms the outer product per chunk of rows, sm80.epilogue_rows: bitwise the same outputs, no version change)
-    # 5090 2 (2026-11-13): CUTLASS products on sm_120a (256 x 128 masked outer product from L 512, dA / dB, the Chai-1 groups), wide epilogue at d_pair 256
-    # 5090 3 (2026-11-13): Chai-1 on sm_120a: masked batched products, 8-warp proj / projbwd, 2-stage epilogue, split-K dW, fused dWo / dgamma / dbeta
+        "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
+        "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
+    }
 
     # ------------------------------------------------------------------------------------------------------------------ anthropic
     def _anthropic_route(self, msa, mask, residual) -> tuple[str | None, str | None]:
@@ -253,7 +244,8 @@ class OuterProductMean(BackendModule, MasterWeights):
             return ("ef2", None) if (why := _anthropic.missing("ef2_msa_v2", path=_EF2_DRIVER)) is None else (None, why)
         if d_pair % 256 == 0 and (d_hidden * d_hidden) % 64 == 0 and self.count_offset is None:
             # the other widths of this form (IntelliFold2 256 / 32 / 512: no kit of its own): the esmfold2 kit's T12 lever
-            # (ef2_msa.opm_core_t12: the module's LN and a | b GEMM, the cuBLAS outer GEMM, the Triton projection + bias / clamp(n, 1) epilogue)
+            # (ef2_msa.opm_core_t12: the module's LN and a | b GEMM, the cuBLAS outer GEMM, the Triton projection + bias / clamp(n, 1)
+            # epilogue)
             return ("ef2_t12", None) if (why := _anthropic.missing("ef2_msa", path=_EF2_DRIVER)) is None else (None, why)
         return None, (
             f"(d_msa, d_hidden, d_pair) = ({d_msa}, {d_hidden}, {d_pair}) dividing after the projection: the kits' kernels take "
@@ -602,33 +594,18 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
 
     """
 
+    # history: docs/version_history/modules.msa.md
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
-        "cuda:a100_sm80": 3,  # 3 (2026-11-20): inference past L 2048 (pair_fwd stages the bf16 logits in the output rows when the shared-memory row does not fit; L <= 2048 bit-identical)
-        "cuda:h100_sm90": 6,  # 6 (2026-11-23): the BIG width gate_w / out_w read o / the residual into registers (coalesced prefetch) and take a third tile buffer; 5 (2026-11-23, thin-margins): the BIG width (d_msa 256 x 8 x 32) ln_vg_w on two warpgroups a CTA, one tile buffer each (the next tile streams in under the epilogue; was one warpgroup, no LayerNorm / epilogue overlap): r54 L128 depth 1024 471 -> 455 us (Triton 472); bit-identical outputs; 4 (2026-11-22): the wide builds' key mask without the pad copy and the pair LayerNorm's zero beta made once (the bf16 weight forms of the inference forward cached: five fewer graph nodes a call; bit-identical outputs; r54 L128 0.98 -> 1.005 of the Triton backend); 3 (2026-11-20): inference past L 2048 up to 8192 (pair_fwd3 stages the bf16 logits in the output rows when the shared-memory row does not fit; L <= 2048 bit-identical); 2 (2026-11-18, 3.0.1): wide-width training backward fuses the dropout mask + BIG dv permute (bit-identical); native builds at every served training shape
-        "cuda:5090_sm120": 4,  # 4 (2026-11-20): inference past the shared-memory logit row (L 4080 / 1840 / 2672 at d_pair 128 / 256 / 384) up to the card memory (8192 / 7712 / 6336; GLOB staging in the output rows); L within the old limit bit-identical; L 2048 at d_pair 256 newly served
-        "cuda:b200_sm100": 21,  # 2026-11-16: the sm_100a kernels (kernels.integrations.pwa_sm100)
-        # b200 2 (2026-11-17): inference runs pair_fwd on a side stream on SMs of its own beside the MSA side; wide build: one weight-cast
-        # launch, d_hidden 8 o / v tiles as flat 512-byte TMA rows, deeper stage rings at d_msa 64 / 8 x 8
-        # b200 3 (2026-11-17): wide build: the LayerNorm of ln_vg_w / gate_out_w by two threads a row with the row in registers (d_msa 128
-        # ln_vg_w 22.6 -> 17.7 us at L128 depth 1024, gate_out_w 57.1 -> 54.1 us at L256); inference reads bf16 Wv / Wg / Wo cast once per
-        # parameter version (pwa_sm100._infer_weights: no cast launch per call / per graph replay)
-        # b200 4 (2026-11-17): wide build: glue_w (training backward) back to 320 threads -- version 3 had given it the LayerNorm warps too
-        # and its extra warps drained heads 8-11 (training hung); gate_out_w keeps the one-thread LayerNorm at d_hidden 32
-        # (b200 4, same day): the backward's seven parameter gradients in one cast launch (_cast_cuda.cast, as the H100 path) instead of seven copies
-        # b200 5 (2026-11-17): training at d_msa 64 / 8 x 32 runs pair_fwd on the side stream beside ln_vg too (L128 depth 384 train step
-        # 167.0 -> 162.0 us); the wide build's backward casts Wg / Wv / Wo in one launch (was three .to)
-        # b200 20 (2026-11-17): inference at 64 / 8 x 32 / d_pair 128, N <= 512: pair_fwd and ln_vg in ONE launch on disjoint CTAs (pwa_dual:
-        # no fork / join graph edges; the same bits); L128 depth 384 graph 44.9 -> 40.8 us
-        # b200 21 (2026-11-18): inference at that width, N 128: o = w . v (tcgen05, in place over v) and the gate pass in ONE launch
-        # (pwa_ctr_gate, PDL dependent of pwa_dual, grid counter) instead of cuBLAS bmm + pwa_gate_out; the same bits; L128 depth 384
-        # graph 42.8 -> 38.9 us
-    }  # 2026-11-10: the BIG width (d_msa 256 / d_pair 512) on sm_80 (pwa_wide_sm80); 2026-11-12: the sm_120a build of the sm_80 paths (RTX 5090);
-    # 5090 2: inference up to the longest bf16 logit row of 99 KB (L 4080 at d_pair 128; sm80._sm120_infer_len)
-    # 5090 3 (2026-11-13): CUTLASS batched GEMMs for the key contraction / dv / dw (gemm_sm120), the BIG width's projections (v head-major from the epilogue), 3-warp gate_out
+        "cuda:a100_sm80": 3,  # inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
+        "cuda:h100_sm90": 6,  # BIG width gate_w / out_w: o / residual prefetched into registers, a third tile buffer
+        "cuda:5090_sm120": 4,  # inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
+        "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
+    }
 
     #: "cuda": the H100 kernels (kernels.integrations.pwa_train / pwa_wide); "triton": kernels.pair_weighted_averaging.triton (see the
-    #: _supports_ docstrings for the ranges). "anthropic" (inference only): the model kits' own masked PWA kernels (see _supports_anthropic).
+    #: _supports_ docstrings for the ranges). "anthropic" (inference only): the model kits' own masked PWA kernels (see
+    #: _supports_anthropic).
     backends = ("pytorch", "anthropic", "cuda", "triton")
 
     # ------------------------------------------------------------------------------------------------------------------ anthropic
@@ -641,8 +618,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
           d_msa 128, d_pair 256, 8 heads x 2^k (ESMFold2; Protenix-v2 at 8 x 8: its own kit's MSA cells take no mask)  the esmfold2 kit's
               ``ef2_msa_v2.pwa_fused`` (LN + Wv | Wg producer, LN_z + bias + key mask + fp32 softmax kernel, cuBLAS bmm, gate + Wout +
               residual epilogue).
-        Not served: the af3_torch kit fuses only the LN prologues (the rest is stock torch), Protenix's / AF3's 8 x 8 core form takes no mask,
-        Chai-1's kit has no PWA kernel."""
+        Not served: the af3_torch kit fuses only the LN prologues (the rest is stock torch), Protenix's / AF3's 8 x 8 core form takes no
+        mask, Chai-1's kit has no PWA kernel."""
         from foldjet_engine.modules import _anthropic
 
         if torch.is_grad_enabled():
@@ -667,13 +644,14 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         if d_msa == 128 and d_pair == 256 and not (H * D) & (H * D - 1) and H * D <= 256 and not D & (D - 1):
             return ("ef2", None) if (why := _anthropic.missing("ef2_msa_v2", path=_EF2_DRIVER)) is None else (None, why)
         if d_msa == 64 and d_pair == 128 and H <= 16 and 2 * H * D >= 16 and not (2 * H * D) & (2 * H * D - 1):
-            # AlphaFold 3 / OpenFold3 / Protenix-v1 (8 x 8): the af3_torch kit's MSAAttention path (levers pwa_lnl + pwa_msa: lnl_fused.ln_linear
-            # for LN(pair) -> logits planes and LN(msa) -> v | gate; softmax, the weighted sum, the gate and the out-projection its torch statements)
+            # AlphaFold 3 / OpenFold3 / Protenix-v1 (8 x 8): the af3_torch kit's MSAAttention path (levers pwa_lnl + pwa_msa:
+            # lnl_fused.ln_linear for LN(pair) -> logits planes and LN(msa) -> v | gate; softmax, the weighted sum, the gate and the
+            # out-projection its torch statements)
             return ("af3", None) if (why := _anthropic.missing("lnl_fused", path=_AF3T_KERNELS)) is None else (None, why)
         if D and not D & (D - 1) and D <= 64:
             # the other widths (OpenDDE 128 / 384, IntelliFold2 256 / 512: no kit of their own): the esmfold2 kit's T13 lever
-            # (ef2_msa.pwa_core_t13: the module's LN / bias projection / masked fp32 softmax / v / gate, the Triton weighted-sum x gate kernel,
-            # the module's out-projection)
+            # (ef2_msa.pwa_core_t13: the module's LN / bias projection / masked fp32 softmax / v / gate, the Triton weighted-sum x gate
+            # kernel, the module's out-projection)
             return ("ef2_t13", None) if (why := _anthropic.missing("ef2_msa", path=_EF2_DRIVER)) is None else (None, why)
         return None, (
             f"d_msa {d_msa}, d_pair {d_pair}, {H} heads x {D}: the kits' masked PWA kernels take d_msa 64 with 8 x 32 (boltz2), "
@@ -685,8 +663,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         return self._anthropic_route(msa, pair, mask)[1]
 
     def _anthropic_af3(self, msa, pair, mask):
-        """af3_torch's ``_msaattn_forward`` with both fused prologues on (per sample: the kit's kernels are unbatched), the module's key mask
-        added as the kit adds its MSA-derived one (``+ 1e9 * (mask - 1)``)."""
+        """af3_torch's ``_msaattn_forward`` with both fused prologues on (per sample: the kit's kernels are unbatched), the module's key
+        mask added as the kit adds its MSA-derived one (``+ 1e9 * (mask - 1)``)."""
         from foldjet_engine.modules import _anthropic
 
         kit = _anthropic.load("lnl_fused", path=_AF3T_KERNELS)
@@ -930,9 +908,9 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
 
     def _supports_cuda(self, msa, pair, mask=None) -> str | None:
         """``kernels.integrations.pwa_train`` (d_msa 64, d_pair 128, 8 heads x 32: N % 128, S even, N <= 8192 inference / 1024 training;
-        d_pair 256 / 384 / 512 with pwa_wide's pair kernels: N <= 1024 training / 8192 inference) and ``pwa_wide`` (d_msa 64 / 128, d_pair 128 / 256 / 384, 8 heads x
-        8 / 16, or d_msa 256, d_pair 512, 8 heads x 32 (the BIG build); N <= 1024 training / 8192 inference): bf16 activations, batch 1, sm_90a, forward + backward
-        (the residual and the row dropout in the kernels)."""
+        d_pair 256 / 384 / 512 with pwa_wide's pair kernels: N <= 1024 training / 8192 inference) and ``pwa_wide`` (d_msa 64 / 128, d_pair
+        128 / 256 / 384, 8 heads x 8 / 16, or d_msa 256, d_pair 512, 8 heads x 32 (the BIG build); N <= 1024 training / 8192 inference):
+        bf16 activations, batch 1, sm_90a, forward + backward (the residual and the row dropout in the kernels)."""
         why = self._common_refusal(msa, pair, mask)
         if why is not None:
             return why

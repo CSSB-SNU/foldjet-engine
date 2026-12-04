@@ -1,5 +1,6 @@
-// tf8_ln.cu -- the LayerNorm + e4m3 quantization pass of the opt-in B200 FP8 Transition (route fp8_sm100a.py): xn8 = e4m3(LN(x) sc[0]) from the fp32
-// LayerNorm (no bf16 rounding first); one warp per row, D a multiple of 8 up to 1024. sc[0] = sx = pow2 scale of the LayerNorm bound (cannot saturate).
+// tf8_ln.cu -- the LayerNorm + e4m3 quantization pass of the opt-in B200 FP8 Transition (route fp8_sm100a.py): xn8 = e4m3(LN(x) sc[0]) from
+// the fp32 LayerNorm (no bf16 rounding first); one warp per row, D a multiple of 8 up to 1024. sc[0] = sx = pow2 scale of the LayerNorm
+// bound (cannot saturate).
 // tf8_rowquant (microbenchmark): xq = e4m3(x / s_row), s_row = amax_row / 448 (one read + one write of the bf16 activations).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"

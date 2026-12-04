@@ -11,7 +11,8 @@
 #include "tailg_sm100.cuh"
 using namespace sm100;
 #ifndef FR_TCB
-#define FR_TCB 1   // B200 N2: the q / k / v front's bias projection on the tensor core (N = 16 GEMM with bf16 hi / lo weights) instead of the LN warps' FMAs
+#define FR_TCB 1   // B200 N2: the q / k / v front's bias projection on the tensor core (N
+                   // = 16 GEMM with bf16 hi / lo weights) instead of the LN warps' FMAs
 #endif
 #ifndef FR_NOBP
 #define FR_NOBP 0  // timing only: no bias projection on the CUDA cores in the front LayerNorm (WRONG bias)
@@ -56,8 +57,9 @@ template <int CX, int HD> struct Cfg {
 }  // namespace fr
 
 // NOUT: 4 (q, k, v, g), or 3 (q, k, v: the inference tail tri_tailg_sm100 projects the gate itself from x, as the H100's does)
-// Q8 (B200 FP8, docs/b200/fp8.md "TriAttn e4m3 q / k"; NOUT 3 only): q and k leave as e4m3 rows (the maps qmap / kmap are uint8, box 32 x 32, 32B swizzle), q8 = e4m3(q QA0[h] QVI[h]),
-// k8 = e4m3(k KA0[h] QVI[h]); GUARD[0] = running max of |q8|, |k8| (float bits), GUARD[1] = saturation flag (> 448).  Everything else is the bf16 front's.
+// Q8 (B200 FP8, docs/b200/fp8.md "TriAttn e4m3 q / k"; NOUT 3 only): q and k leave as e4m3 rows (the maps qmap / kmap are uint8, box 32 x
+// 32, 32B swizzle), q8 = e4m3(q QA0[h] QVI[h]), k8 = e4m3(k KA0[h] QVI[h]); GUARD[0] = running max of |q8|, |k8| (float bits), GUARD[1] =
+// saturation flag (> 448).  Everything else is the bf16 front's.
 template <int CX, int HD, int NOUT, bool Q8 = false>
 __global__ void __launch_bounds__(fr::Cfg<CX, HD>::THREADS, 1) tri_front_sm100(
     int R, int L, int ntiles, float eps,
@@ -76,7 +78,8 @@ __global__ void __launch_bounds__(fr::Cfg<CX, HD>::THREADS, 1) tri_front_sm100(
     const int TRANS,                                      // geometry of x / y / dy / dx (see load_rows)
     const int BT,                                         // 1: row (b, j, k) -> bias[b, h, k, j] (see the header)
     const int KL,                                         // the caller's length (L, or less for a ragged length)
-    const int V1,                                         // 1: v's channel 16 of every 32-channel head slot = 1.0 (16-channel heads, inference: the TA_D16 core's row sum)
+    const int V1,                                         // 1: v's channel 16 of every 32-channel head slot = 1.0
+                                                          // (16-channel heads, inference: the TA_D16 core's row sum)
     const float* __restrict__ QA0 = nullptr, const float* __restrict__ KA0 = nullptr, const float* __restrict__ QVI = nullptr, unsigned* __restrict__ GUARD = nullptr) {
   static_assert(!Q8 || NOUT == 3, "the e4m3 q / k front is the q | k | v form");
   using T = fr::Cfg<CX, HD>;
@@ -86,7 +89,8 @@ __global__ void __launch_bounds__(fr::Cfg<CX, HD>::THREADS, 1) tri_front_sm100(
   __nv_bfloat16* sX = reinterpret_cast<__nv_bfloat16*>(smb);   // [NST][XT]
   __nv_bfloat16* sW = sX + NST * XT;                             // [CX / 64][4 HD][64]
   __nv_bfloat16* sO = sW + WT;                                   // [DW drain warps][DWB][32][32] staging
-  __nv_bfloat16* sWb = sO + T::DW * DWB * WBT;                   // NOUT 1: the bias rows as a bf16 B operand [CX / 64][16][64] (128B-swizzled)
+  __nv_bfloat16* sWb = sO + T::DW * DWB * WBT;                   // NOUT 1: the bias rows as a bf16 B operand
+                                                                 // [CX / 64][16][64] (128B-swizzled)
   float* sP = reinterpret_cast<float*>(sWb + 16 * CX);           // lnw [CX] | lnb [CX] | Wb [4][CX]
   uint64_t* bars = reinterpret_cast<uint64_t*>(sP + 2 * CX + NH * CX);
   uint64_t* xf = bars;               // [NST] x landed
@@ -107,11 +111,13 @@ __global__ void __launch_bounds__(fr::Cfg<CX, HD>::THREADS, 1) tri_front_sm100(
     const int j = i - 2 * CX;
     sP[i] = i < CX ? LNW[i] : i < 2 * CX ? LNB[i - CX] : j >= NHB * CX ? 0.f : WB != nullptr ? WB[j] : __bfloat162float(WB16[j]);
   }
-  // B200 N2 (FR_TCB): the q | k | v front's bias projection (4 heads x 128 channels a row = 8 of the ~22 LayerNorm instructions a channel pair, the
-  // LN warps' critical path: 2.8 of the 3.7 us a tile) on the tensor core: one N = 16 GEMM [y] x [Wb hi | Wb lo] (rows 0..3 the bf16 weights, rows 4..7 their
-  // bf16 residue: fp32-grade weights), fp32 in the g tensor's TMEM columns (unused at NOUT 3), summed (hi + lo) by the drain.
+  // B200 N2 (FR_TCB): the q | k | v front's bias projection (4 heads x 128 channels a row = 8 of the ~22 LayerNorm instructions a channel
+  // pair, the LN warps' critical path: 2.8 of the 3.7 us a tile) on the tensor core: one N = 16 GEMM [y] x [Wb hi | Wb lo] (rows 0..3 the
+  // bf16 weights, rows 4..7 their bf16 residue: fp32-grade weights), fp32 in the g tensor's TMEM columns (unused at NOUT 3), summed (hi +
+  // lo) by the drain.
   constexpr bool BTC = (FR_TCB != 0) && NOUT == 3;
-  if (NOUT == 1 || BTC) {   // the bias rows (bf16) as the B operand of one N = 16 GEMM: row n, channel c at the 128B-swizzled [c / 64][n][64] slot
+  if (NOUT == 1 || BTC) {   // the bias rows (bf16) as the B operand of one N = 16 GEMM:
+                            // row n, channel c at the 128B-swizzled [c / 64][n][64] slot
     for (int i = tid; i < 16 * CX; i += blockDim.x) {
       const int n = i / CX, c = i % CX;
       const int nr = BTC ? (n & 3) : n;
@@ -274,7 +280,8 @@ __global__ void __launch_bounds__(fr::Cfg<CX, HD>::THREADS, 1) tri_front_sm100(
         wait(af + half, lt & 1);
         FTLS(10, 5 + half, lt);
         tc_fence_after();
-        if (NOUT == 1 || (BTC && half == 1)) {   // the bias GEMM's accumulator (column 3 HD): row (b, j, k) -> bias[b, h, qi, ki], masked keys at the finite -inf
+        if (NOUT == 1 || (BTC && half == 1)) {   // the bias GEMM's accumulator (column 3 HD): row (b, j, k)
+                                                 // -> bias[b, h, qi, ki], masked keys at the finite -inf
           float bv[32];
           tmem_ld32(tmem_at(tmem + 3 * HD, qq * 32, 0), bv);
           tmem_wait_ld();
@@ -316,7 +323,8 @@ __global__ void __launch_bounds__(fr::Cfg<CX, HD>::THREADS, 1) tri_front_sm100(
             continue;
           }
           if constexpr (Q8) {
-            if (half == 0) {   // q (k / CPT = 0) / k (1), head k % CPT: 32 channels -> 32 e4m3 bytes of the row, the 32B-swizzled [32][32] staging, one TMA store
+            if (half == 0) {   // q (k / CPT = 0) / k (1), head k % CPT: 32 channels -> 32 e4m3
+                               // bytes of the row, the 32B-swizzled [32][32] staging, one TMA store
               const int hh = k % CPT;
               const float sc = (k / CPT ? KA0[hh] : QA0[hh]) * QVI[hh];
               uint32_t w8[8];
@@ -535,7 +543,8 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm100(
           xw[c * 4] = u.x; xw[c * 4 + 1] = u.y; xw[c * 4 + 2] = u.z; xw[c * 4 + 3] = u.w;
         }
         tmem_wait_ld();
-        if (ch == 3) {                            // (xe: the residual tile's reads ordered before its release by the proxy fence -- an arrive
+        if (ch == 3) {                            // (xe: the residual tile's reads ordered before
+                                                  // its release by the proxy fence -- an arrive
           fence_proxy_async();                    // alone does not wait for outstanding LDS, and the next tile's TMA load overwrote them)
           tc_fence_before(); __syncwarp(); if (lane == 0) { arrive(ae + b); arrive(xe); }
         }
@@ -599,7 +608,8 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm100(
     const __grid_constant__ CUtensorMap wmap,             // Wo [128 out][128 in], box (64, 128), 128B swizzle
     const __grid_constant__ CUtensorMap domap,            // do / dg [R][128], box (64, 128), 128B swizzle (TMA stores)
     const __grid_constant__ CUtensorMap dgmap,
-    const __grid_constant__ CUtensorMap seedmap,          // dpair [R][128] <- dy (the residual's share; head_bwd adds dx), box (64, 128), 128B
+    const __grid_constant__ CUtensorMap seedmap,          // dpair [R][128] <- dy (the residual's share;
+                                                          // head_bwd adds dx), box (64, 128), 128B
     float* __restrict__ DELTA,                            // [B, L (i), 4, L (j)]
     float* __restrict__ DWO,                              // [128 out][128 in] fp32, accumulated (zeroed); deterministic: [grid][128][128]
                                                           // partials, this CTA's at DWO + blockIdx.x * C * C
@@ -613,7 +623,7 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm100(
   const bool drop = DROP != nullptr;
   extern __shared__ __align__(1024) unsigned char raw[];
   if ((int)blockIdx.x >= ntiles) {
-    // a CTA beyond the tiles (fewer tiles than SMs, B200 2026-11-17): the attention core's bias^T * log2e fp32 [b, h, k, q] for its
+    // a CTA beyond the tiles (fewer tiles than SMs, B200): the attention core's bias^T * log2e fp32 [b, h, k, q] for its
     // key-side kernel (tri_bwd_pre's 32 x 32 tiles, the same bits) on the otherwise idle SMs -- one launch fewer in the backward
     if (BT == nullptr) return;
     constexpr float L2E_ = 1.4426950408889634f;
@@ -880,7 +890,7 @@ constexpr uint32_t ID_DG = idesc_bf16(128, 128, 0, 1);    // A = d_t K-major, B 
 static_assert(SMEM <= 232448, "smem");
 }  // namespace hb
 
-// (round 9) the body takes its CTA index / count (BID, NBLK): tri_head_bwd_sm100 runs it on the whole grid, tri_hw_bwd_sm100 on the
+// the body takes its CTA index / count (BID, NBLK): tri_head_bwd_sm100 runs it on the whole grid, tri_hw_bwd_sm100 on the
 // grid's first NBLK CTAs beside tri_wgrad's body on the others
 __device__ __forceinline__ void head_bwd_body(const int BID, const int NBLK,
     int L, int ntiles, float eps,
@@ -940,8 +950,8 @@ __device__ __forceinline__ void head_bwd_body(const int BID, const int NBLK,
         expect_tx(xf + xb, XT * 2);
         for (int kh = 0; kh < 2; ++kh) load_rows(&xmap, sX + xb * XT + kh * BM * 64, xf + xb, kh * 64, t * BM, L, TRANS);
 #if HB_BOX3
-        // (round 9) both K halves of a tensor in ONE 3-D box (64 cols x 128 rows x 2 halves = 32 KiB) into a pair of ring slots, on the
-        // even slot's barrier (fewer, larger TMA boxes: the per-box issue cost, docs/b200/transition.md part 14)
+        // both K halves of a tensor in ONE 3-D box (64 cols x 128 rows x 2 halves = 32 KiB) into a pair of ring slots, on the
+        // even slot's barrier (fewer, larger TMA boxes: the per-box issue cost, docs/b200/transition.md)
         for (int q8 = 0; q8 < 8; q8 += 2, y += 2) {
           const int sl = y % NR;
           if (y >= NR) { wait(de + sl, ((y / NR) - 1) & 1); wait(de + sl + 1, ((y / NR) - 1) & 1); }
@@ -982,7 +992,7 @@ __device__ __forceinline__ void head_bwd_body(const int BID, const int NBLK,
     }
   } else {
     const int qq = warp & 3, r = qq * 32 + lane;   // TMEM lane = row
-    // (round 9, HB_GIC) the channel half as a compile-time constant: c_hb's Wb / gamma become immediate constant-bank operands of the
+    // (HB_GIC) the channel half as a compile-time constant: c_hb's Wb / gamma become immediate constant-bank operands of the
     // FFMAs (with gi from the warp index every one needed an indexed constant load)
 #if HB_GIC
     auto epi = [&](auto gic) {
@@ -1118,18 +1128,18 @@ constexpr int NR = WG_NR, NX = 2;
 constexpr int THREADS = 320;
 constexpr int NVEC = 8 * C + NH, RED = 4 * 1056;             // the channel warps' end-of-kernel partials [4 warps][NVEC (padded)]
 constexpr int NVECP = 1056;                                  // a CTA's slot of the vector partials (NVEC padded to 128 B)
-constexpr int SCR = 1024;                                    // (round 10) floats of scratch: the folded dWo sum's lane partials
+constexpr int SCR = 1024;                                    // floats of scratch: the folded dWo sum's lane partials
 constexpr int SMEM = 1024 + (NX * XT + NR * HT) * 2 + NX * BM * NH * 4 + (WG_VEC ? RED * 4 : 0) + SCR * 4 + 256;
 constexpr uint32_t IDESC = idesc_bf16(128, 64, 1, 1);     // A = xhat^T, B = d_t^T (a 64-wide half): both MN-major
 static_assert(SMEM <= 232448, "smem");
 static_assert(WG_VEC, "the vector sums run on 16-byte loads only");
 // tensor groups per row tile (see tri_wgrad_sm100): 2 while the tiles are few (a CTA runs half the projections over twice the tiles:
 // half the deterministic partials). Measured d128 training, wgrad + slot sum us, NG 1 / 2 / 4: L128 24.0 / 22.5 / 22.6, L256 41.9 /
-// 41.1 / 48.9, L768 183.5 / 210.7 / 294.3 (B200 2026-11-17)
+// 41.1 / 48.9, L768 183.5 / 210.7 / 294.3 (B200)
 inline int wg_groups(int ntiles, int sms) { return ntiles <= 8 * sms ? 2 : 1; }
 }  // namespace wg
 
-// (round 10) The deterministic tails folded into tri_wgrad (no tri_slot_sum / tri_param_finish launches).  The wgrad grid is at most
+// The deterministic tails folded into tri_wgrad (no tri_slot_sum / tri_param_finish launches).  The wgrad grid is at most
 // one CTA an SM (nsp <= SMs / NG, 512 TMEM columns a CTA), so every CTA is resident once the previous kernel drained: a grid barrier is
 // safe.  (1) The gate backward's dWo partials (ready before this kernel) are summed in CTA order by the row warps 2-5 after their xhat
 // loop (idle while the MMAs and the flush run) and written in the parameters' dtype.  (2) After the flush: a self-resetting grid barrier,
@@ -1138,7 +1148,7 @@ inline int wg_groups(int ntiles, int sms) { return ntiles <= 8 * sms ? 2 : 1; }
 // (sum_o W_t[o][c] M[c][o], sum_o W_t[o][c] cs[o]) into PART; (3) the last CTA to arrive (a self-resetting ticket) adds the 64 shares
 // a channel in a fixed order and writes dgamma | dbeta | dWb.  Every sum in a fixed order: the same bits every run.
 // Taken (the default, host fold = 2): (1) alone (F.mts null) -- the slot sum keeps the M_t / vector slots, the finish runs as before.
-// (2) + (3) (fold = 1) measured slower than the separate launches (L128 +0.4 us, L256 / 384 +6 us; docs/b200/triattn.md round 10): opt-in.
+// (2) + (3) (fold = 1) measured slower than the separate launches (L128 +0.4 us, L256 / 384 +6 us; docs/b200/triattn.md): opt-in.
 #ifndef WF_UN
 #define WF_UN 8          // slot loads in flight a thread (the folded M_t sums)
 #endif
@@ -1199,10 +1209,11 @@ __device__ __forceinline__ void wgrad_body(const int BID, const int NBLK,
     __nv_bfloat16* __restrict__ DW,                       // dW_q|k|v|g [4][128 o][128 c]
     __nv_bfloat16* __restrict__ DGB,                      // dgamma [128] | dbeta [128] | dWb [4][128]
     const int want_finish,                                // bit 1: deterministic (per-CTA partials: VEC slots, mtmap over the M_t slots)
-    const CUtensorMap& mtmap,                             // MT fp32 [4*128 c][128 o] (reduce-add target) or the slots [grid*4*128 c][128 o]; box (32, 128), 128B swizzle
+    const CUtensorMap& mtmap,                             // MT fp32 [4*128 c][128 o] (reduce-add target) or the
+                                                          // slots [grid*4*128 c][128 o]; box (32, 128), 128B swizzle
     const int TRANS,                                      // geometry of x / y / dy / dx (see load_rows)
     const int NG,                                         // tensor groups (1, 2, 4): see below
-    const WFold& F) {                                     // (round 10) the folded tails (F.bar null: off)
+    const WFold& F) {                                     // the folded tails (F.bar null: off)
   using namespace wg;
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
@@ -1211,7 +1222,7 @@ __device__ __forceinline__ void wgrad_body(const int BID, const int NBLK,
   __nv_bfloat16* sD = sX + NX * XT;                              // [NR][128][64]
   float* sDb = reinterpret_cast<float*>(sD + NR * HT);           // [NX][128 rows][4]
   float* sRed = sDb + NX * BM * NH;                              // [4][1056] (WG_VEC)
-  float* sScr = sRed + (WG_VEC ? RED : 0);                       // [SCR] (round 10) fold scratch
+  float* sScr = sRed + (WG_VEC ? RED : 0);                       // [SCR] fold scratch
   uint64_t* bars = reinterpret_cast<uint64_t*>(sScr + SCR);
   uint64_t* xf = bars;               // [NX]
   uint64_t* hf = xf + NX;            // [NX] count 4: xhat written
@@ -1312,7 +1323,7 @@ __device__ __forceinline__ void wgrad_body(const int BID, const int NBLK,
       __syncwarp();
       if (lane == 0) arrive(hf + xb);
     }
-    // (round 10) the gate backward's dWo partials, this CTA's float4 columns: 32 columns x 4 slot lanes (lane g: slots g, g + 4, ..),
+    // the gate backward's dWo partials, this CTA's float4 columns: 32 columns x 4 slot lanes (lane g: slots g, g + 4, ..),
     // the lane sums added in lane order
     if (F.bar != nullptr && F.dwo_in != nullptr) {
       const int r = tid - 64, col = r & 31, sl = r >> 5, ncol = C * C / 4, per = (ncol + NBLK - 1) / NBLK;
@@ -1449,7 +1460,8 @@ __device__ __forceinline__ void wgrad_body(const int BID, const int NBLK,
     }
     named_sync(3, 128);
     for (int i = t; i < NVEC; i += 128) {
-      if (i < 4 * C ? (unsigned)(i / C - T0) >= (unsigned)TS : grp != 0) continue;   // only this CTA's sums (the slot's other entries are the other groups')
+      if (i < 4 * C ? (unsigned)(i / C - T0) >= (unsigned)TS : grp != 0) continue;   // only this CTA's sums (the slot's
+                                                                                     // other entries are the other groups')
       const float a = sRed[i] + sRed[1056 + i] + sRed[2 * 1056 + i] + sRed[3 * 1056 + i];
       if (want_finish & 2) VEC[(long)split * NVECP + i] = a;
       else atomicAdd(VEC + i, a);
@@ -1458,7 +1470,7 @@ __device__ __forceinline__ void wgrad_body(const int BID, const int NBLK,
     // 128B-swizzled [128 c][32 o] fp32 staging (conflict-free) -> TMA stores of 16 KiB tiles into the CTA's slot (tri_slot_sum adds the
     // slots in CTA order: the same bits every run); the x / d rings are free once the GEMMs retired (fin). A round = one tensor (4
     // tiles, 4 buffers).
-    // (round 9, WG_DST) deterministic slots: straight from the registers -- a thread holds row c of M_t, 32 consecutive o a TMEM load
+    // (WG_DST) deterministic slots: straight from the registers -- a thread holds row c of M_t, 32 consecutive o a TMEM load
     // = 128 contiguous bytes (whole lines across the warp) -- no staging, no named barriers, no TMA store round trip
     if (WG_DST && (want_finish & 2) && MT != nullptr && mytiles > 0) {
       wait(fin, 0);
@@ -1511,7 +1523,8 @@ __device__ __forceinline__ void wgrad_body(const int BID, const int NBLK,
       }
       if (lead) {
         bulk_wait<0>();
-        if (F.bar != nullptr) asm volatile("fence.proxy.async.global;\n" ::: "memory");   // the slot (async-proxy writes) -> other CTAs' loads
+        if (F.bar != nullptr) asm volatile("fence.proxy.async.global;\n" ::: "memory");   // the slot (async-proxy writes)
+                                                                                          // -> other CTAs' loads
         TLS(1, 5);
       }
     }
@@ -1520,7 +1533,7 @@ __device__ __forceinline__ void wgrad_body(const int BID, const int NBLK,
   __syncthreads();
   if (warp == 1) tmem_dealloc(tmem, 512);
   if (F.bar != nullptr && F.mts != nullptr) {
-    // ---- (round 10) the slot sums and the parameter-gradient finish (see WFold) ----
+    // ---- the slot sums and the parameter-gradient finish (see WFold) ----
     wf_arrive_wait(F.bar, (unsigned)NBLK);
     if (tid == 0) TLS(1, 6);
     float* sc = reinterpret_cast<float*>(sX);                    // scratch: [128] float4 lane-1 partials | the groups' cs
@@ -1654,7 +1667,7 @@ __global__ void __launch_bounds__(wg::THREADS, 1) tri_wgrad_sm100(
              DW, DGB, want_finish, mtmap, TRANS, NG, F);
 }
 
-// (round 9) tri_head_bwd and tri_wgrad in ONE launch, split by CTA: neither reads the other's outputs (both read dq | dk | dv | dg, the
+// tri_head_bwd and tri_wgrad in ONE launch, split by CTA: neither reads the other's outputs (both read dq | dk | dv | dg, the
 // summed dbias and x), and neither fits beside the other on an SM (head_bwd 226 KiB of shared memory, wgrad all 512 TMEM columns), so
 // at L128 -- one tile a CTA, each kernel ~11-16 us of mostly per-CTA latency on 128-148 SMs -- they ran one after the other.  Here CTAs
 // 0 .. NH - 1 run head_bwd's tiles (round robin over NH) and CTAs NH .. grid - 1 wgrad's (NG tensor groups over the rest): both chains
@@ -1680,7 +1693,7 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_hw_bwd_sm100(
 struct SlotSeg { const float* in; float* out; long width, stride; int n; };   // n slots of `width` floats at `stride`
 // A block = 32 float4 columns x 16 slot lanes: lane g sums slots g, g + 16, g + 32, ... (in that order, 8 loads in flight), then lane 0
 // adds the lane sums in lane order -- a fixed order (the same bits every run) with enough loads in flight to read the partials from L2
-// at its bandwidth (B200 2026-11-17: 8 lanes x 4 loads -> 16 x 8: L128 d_pair 128 training 8.1 -> 6.8 us, L256 9.8 -> 8.3).
+// at its bandwidth (B200: 8 lanes x 4 loads -> 16 x 8: L128 d_pair 128 training 8.1 -> 6.8 us, L256 9.8 -> 8.3).
 #ifndef TB_SS_COLS
 #define TB_SS_COLS 32
 #endif
@@ -1842,7 +1855,7 @@ torch::Tensor tri_head_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv,
   TORCH_CHECK((long)(lnw.numel() + lnb.numel() + wb.numel()) * 4 == (long)sizeof(HbParams), "lnw / lnb / wb sizes");
   auto stream = at::cuda::getCurrentCUDAStream();
   // the constant bank, unless consts_ready (tri_hb_consts already did). (Read from global through the read-only path instead -- the
-  // kernel's PRM argument -- head_bwd took 11.1 -> 15.1 us at L128 against the 1.3 us upload: measured and not used, B200 2026-11-17)
+  // kernel's PRM argument -- head_bwd took 11.1 -> 15.1 us at L128 against the 1.3 us upload: measured and not used, B200)
   if (!consts_ready)
     C10_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_hb, packed ? lnw.data_ptr<float>() : prm.data_ptr<float>(), sizeof(HbParams), 0,
                                            cudaMemcpyDeviceToDevice, stream));
@@ -1885,7 +1898,7 @@ torch::Tensor tri_head_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv,
 }
 
 // head_bwd's constant block (lnw | lnb | Wb) uploaded on the current stream: prm fp32 [6, 128] (tri_pack_params' third output), for a
-// tri_head_bwd(consts_ready = true) launched after it (B200 2026-11-17: the upload on a side stream during the attention backward)
+// tri_head_bwd(consts_ready = true) launched after it (B200: the upload on a side stream during the attention backward)
 void tri_hb_consts(torch::Tensor prm) {
   TORCH_CHECK(prm.is_cuda() && prm.scalar_type() == torch::kFloat32 && prm.is_contiguous() && prm.numel() * 4 == (long)sizeof(HbParams), "prm fp32 [6, 128]");
   C10_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_hb, prm.data_ptr<float>(), sizeof(HbParams), 0, cudaMemcpyDeviceToDevice, at::cuda::getCurrentCUDAStream()));
@@ -1904,7 +1917,7 @@ torch::Tensor tri_slot_sum1(torch::Tensor slots) {
   return out;
 }
 
-// (round 10) the folded tails' arguments (WFold): bar = a per-device zeroed counter block (self-resetting), ws = the shares / B_h sums
+// the folded tails' arguments (WFold): bar = a per-device zeroed counter block (self-resetting), ws = the shares / B_h sums
 static WFold wfold_args(const torch::Tensor& like, const torch::Tensor& mts, const torch::Tensor& vecs, int nsp, const torch::Tensor& dwo32,
                         torch::Tensor& ws, const torch::Tensor& dwo_out, const void* w4, const float* lw, const float* lb, const float* wbf,
                         const torch::Tensor& dw, const torch::Tensor& dgb, bool f32) {
@@ -1945,8 +1958,9 @@ std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::
   const int ntiles = (int)(R / wg::BM), sms = num_sms(x.device().index());
   const int NG = wg::wg_groups(ntiles, sms);
   int nsp = std::min(ntiles, sms / NG);
-  const int fmode = det && finish ? (int)fold : 0;   // (round 10) 1: every tail folded in; 2: only the dWo sum (wgrad's idle row warps)
-  if (fmode == 1) { const int per = (ntiles + nsp - 1) / nsp; nsp = (ntiles + per - 1) / per; }   // the same tiles a CTA on fewer CTAs: fewer slots
+  const int fmode = det && finish ? (int)fold : 0;   // 1: every tail folded in; 2: only the dWo sum (wgrad's idle row warps)
+  if (fmode == 1) { const int per = (ntiles + nsp - 1) / nsp; nsp = (ntiles + per - 1) / per; }   // the same tiles a CTA on
+                                                                                                  // fewer CTAs: fewer slots
   const int grid = nsp * NG;
   // det: the per-CTA partials (every slot written whole by its CTA: no zeroing), summed into mt / vec by tri_slot_sum.
   // Otherwise ws: an already-zeroed fp32 buffer of >= 4*C*C + 8*C + NH floats (mt | vec) the CTAs reduce into, else fresh zeros.
@@ -2027,7 +2041,7 @@ std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::
   return {mt, vec.slice(0, 0, 4 * C).view({4, C}), vec.slice(0, 4 * C, 8 * C).view({NH, C}), vec.slice(0, 8 * C, 8 * C + NH)};
 }
 
-// (round 9) tri_head_bwd + tri_wgrad (deterministic, finished) as one split launch (tri_hw_bwd_sm100), then the slot sum and the finish:
+// tri_head_bwd + tri_wgrad (deterministic, finished) as one split launch (tri_hw_bwd_sm100), then the slot sum and the finish:
 // -> (dW_q|k|v|g, dgamma | dbeta | dWb, dWo) as tri_wgrad(finish = true, det = true); dx added into dpair in place as tri_head_bwd.
 // nhc: head_bwd's CTAs (0: by the tile count); nwc: wgrad's CTAs (0: the rest of the SMs, a multiple of its tensor groups).
 std::vector<torch::Tensor> tri_hw_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dg, torch::Tensor db, torch::Tensor x,
@@ -2192,8 +2206,8 @@ torch::Tensor tri_tail(torch::Tensor g, torch::Tensor o, torch::Tensor x, torch:
   return out;
 }
 
-// out = x + (sigmoid(LN(x) . Wg^T [+ gb]) o o) . Wo^T [+ bo]: o [R, 128] bf16 (the kernels' rows); x the caller's [B, Lr, Lr, 128] bf16; wo, wg
-// [128, 128] bf16 (wg: rows 3C.. of the front's w4); lnw / lnb fp32 [128]; gb / ob fp32 [128] or empty; out_ as in tri_tail
+// out = x + (sigmoid(LN(x) . Wg^T [+ gb]) o o) . Wo^T [+ bo]: o [R, 128] bf16 (the kernels' rows); x the caller's [B, Lr, Lr, 128] bf16;
+// wo, wg [128, 128] bf16 (wg: rows 3C.. of the front's w4); lnw / lnb fp32 [128]; gb / ob fp32 [128] or empty; out_ as in tri_tail
 torch::Tensor tri_tailg(torch::Tensor o, torch::Tensor x, torch::Tensor wo, torch::Tensor wg, torch::Tensor lnw, torch::Tensor lnb, double eps,
                         int64_t L, torch::Tensor out_, bool trans, int64_t lr, torch::Tensor gb, torch::Tensor ob) {
   return tailg::launch<C, C>(o, x, wo, wg, lnw, lnb, eps, L, out_, trans, lr, gb, ob);
@@ -2271,7 +2285,8 @@ std::vector<torch::Tensor> tri_front(torch::Tensor x, torch::Tensor lnw, torch::
   return launch_front<C, C>(x, lw, lb, eps, w4, wbf.data_ptr<float>(), nullptr, NH, mask, B, L, rows_geo(trans, L, lr), bt, g3, nullptr, 0, vpl);
 }
 
-// the same front with e4m3 q / k (B200 FP8): (q8, k8 uint8 [R, 128], v [R, 128] bf16, g empty, bias); qa0 / ka0 / qvi fp32 [4] (per-head scales: q8 = e4m3(q qa0 qvi)), guard int32 [2]
+// the same front with e4m3 q / k (B200 FP8): (q8, k8 uint8 [R, 128], v [R, 128] bf16, g empty,
+// bias); qa0 / ka0 / qvi fp32 [4] (per-head scales: q8 = e4m3(q qa0 qvi)), guard int32 [2]
 std::vector<torch::Tensor> tri_front_q8(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb,
                                         torch::Tensor mask, int64_t B, int64_t L, bool trans, bool bt, int64_t lr, torch::Tensor qa0, torch::Tensor ka0,
                                         torch::Tensor qvi, torch::Tensor guard) {

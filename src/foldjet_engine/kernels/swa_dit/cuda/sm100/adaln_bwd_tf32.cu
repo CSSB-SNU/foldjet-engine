@@ -14,7 +14,7 @@
 
 constexpr int C = 128, MODW = 6 * C, NWARP = 8;
 
-// programmatic dependent launch (round 3 part 4): wait for the kernel before (its outputs are this one's inputs), then let the next
+// programmatic dependent launch: wait for the kernel before (its outputs are this one's inputs), then let the next
 // kernel start its prologue under this one (it waits again before it reads)
 __device__ __forceinline__ void pdl_first() {
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -27,16 +27,17 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-// four channels as float4 from fp32 or bf16 rows (round 3 part 6: master training reads the bf16 x / dq2 and writes the bf16 dx in place)
+// four channels as float4 from fp32 or bf16 rows (master training reads the bf16 x / dq2 and writes the bf16 dx in place)
 __device__ __forceinline__ float4 ld4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 __device__ __forceinline__ float4 ld4(const __nv_bfloat16* p) {
   const uint2 u = *reinterpret_cast<const uint2*>(p);
   return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
 }
-// dy = the sum of ndy partials ndys elements apart, in partial order (round 3 part 6: the FFN norm's dy as ffn_bwd_gate_tf32's DYF partials;
-// ndy = 1: the GEMM's dy as it is)
+// dy = the sum of ndy partials ndys elements apart, in partial order (the FFN norm's dy as ffn_bwd_gate_tf32's DYF
+// partials; ndy = 1: the GEMM's dy as it is)
 __device__ __forceinline__ float4 ldy(const float* p, int ndy, int ndys) {
-  if (ndy >= 4 && ndy <= 8) {                                                        // r3-swa part 20: the (<= 8) partials loaded at once, then added in order
+  if (ndy >= 4 && ndy <= 8) {                                                        // the (<= 8) partials
+                                                                                     // loaded at once, then added in order
     float4 w[8];                                                           // (a load per add was eight L2 round trips in a row)
 #pragma unroll
     for (int g = 0; g < 8; ++g)
@@ -116,7 +117,7 @@ __device__ __forceinline__ void adaln_bwd(const TX* __restrict__ X, const float*
   }
 }
 
-// One augment per atom (A = 1; B200 2026-11-17, round 3 part 4): the same equations with one warp per row and eight rows per block, no
+// One augment per atom (A = 1; B200): the same equations with one warp per row and eight rows per block, no
 // exchange (an augment sum is its one term: the values the kernel above writes, 0 + term). The kernel above launches a block per atom
 // whose other seven warps find no augment -- 8192 blocks for one sample of 8192 atoms took ~30 us, twice per block backward.
 template <typename TX, typename TR, typename TO>

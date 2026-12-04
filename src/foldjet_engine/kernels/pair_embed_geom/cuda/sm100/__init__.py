@@ -1,8 +1,9 @@
-"""B200 (sm_100a) build and launch of the backbone pair-embedding kernels (``pair_embed_geom_sm100.cu``, 2026-11-16): the A100 source
+"""B200 (sm_100a) build and launch of the backbone pair-embedding kernels (``pair_embed_geom_sm100.cu``): the A100 source
 ``sm80/pair_embed_geom_sm80.cu`` (``sm90/pair_embed_geom.cu`` compiled unchanged with the mma.sync forms of its wgmma helpers: legal on
 sm_100a, which has no wgmma) built for sm_100a, plus the table gradient on the B200 tensor cores (``pe_tbl_sm100.cuh``: tcgen05 / TMEM /
 TMA, the kernel of the B200 branch). The launchers are the H100 ones (``sm90/__init__.py``) bound to this build, as the A100's are. Built
 on first use, never at import."""
+# history: docs/version_history/kernels.pair_embed_geom.cuda.sm100.md
 
 from __future__ import annotations
 
@@ -47,7 +48,7 @@ _forward_h100 = _on_this_build(_h100.forward)
 def forward(tbl, bb, ca, cb, mask, idx, chains, dlim, alim, with_codes=False, ln_eps=None, jp=0, gt=None):
     """The encoder pair [B, n, n, 256] bf16 (and its codes): the H100 launch for int32 ``idx`` / ``chains`` (gt 1), the one-launch kernels of
     this build (gt 2: they read int32 or int64 indices and write the same codes) for the int64 indices of the module's lean preparation
-    (2026-11-17: two cast kernels fewer per training step)."""
+    (two cast kernels fewer per training step)."""
     if gt is None:
         gt = 2 if idx.dtype == torch.int64 else _h100.GT
     return _forward_h100(tbl, bb, ca, cb, mask, idx, chains, dlim, alim, with_codes, ln_eps, jp, gt)
@@ -66,7 +67,7 @@ def forward_ca(tbl, ca, mask, idx, dlim, with_codes=False, ln_eps=None):
 
 def _eval_table(weight: torch.Tensor) -> torch.Tensor:
     """The bf16 table ``W^T`` [rows, 256] of an inference launch (the values of ``pg120_table``: ``tbl.copy_(weight.t())``), made once per weight
-    version (``_capture.param_forms``; a capture reads the entry its warm-up made, so a replay runs the forward kernel alone: 2026-11-17, a
+    version (``_capture.param_forms``; a capture reads the entry its warm-up made, so a replay runs the forward kernel alone: a
     CUDA-graph node costs ~2 us on this card and the table kernel was 2 of the 12-24 us of the L128 cases)."""
     from foldjet_engine.kernels import _capture
 
@@ -94,7 +95,7 @@ def forward_eval(weight, bb, ca_mask, has_cb, mask, residue_idx, chains, ln_eps)
 
 
 #: the decoder pair's inference launch (``pe_ca_sm100.cuh``): at most CA_CPS CTAs of 128 threads per SM (persistent warps). Measured
-#: 2026-11-16 (measurer timing, CUDA graph + L2 flush), S1 / S5 x L128 / 256 / 384: 1.24-1.50x the Triton kernel without the LayerNorm,
+#: (measurer timing, CUDA graph + L2 flush), S1 / S5 x L128 / 256 / 384: 1.24-1.50x the Triton kernel without the LayerNorm,
 #: 1.45-1.68x with it (S5 L384 63.4 / 65.5 us vs 79.7 / 100.2); the RTX 5090 one-launch kernel it replaces on this card: 12.2-168 us
 CA_CPS = 32
 
@@ -116,7 +117,8 @@ def forward_ca_eval(weight, ca, mask, residue_idx, ln_eps, cps=None):
     return out
 
 
-LN_BWD_L1 = False  # the LayerNorm backward: False the H100 kernel (the table in shared memory), True the RTX 5090 one (the table through the L1)
+# the LayerNorm backward: False the H100 kernel (the table in shared memory), True the RTX 5090 one (the table through the L1)
+LN_BWD_L1 = False
 #: inference from the module's own inputs per module (``modules/pair_embed.py`` _eval_sm120): the encoder pair by the RTX 5090's one-launch
 #: forward (gt 2: S1 L128 16.6 vs 27.2 us the H100 launch, S5 L384 189.5 vs 226.0), the decoder pair by :func:`forward_ca_eval`
 EVAL_ONE_LAUNCH = {"geom": True, "ca": True}
@@ -158,14 +160,15 @@ def backward(g, codes, mode, impl=None):
 
 
 
-# ---- round 3 (2026-11-17): the B200 kernels of both builders from the module's own inputs (pe_geom_sm100.cuh, pe_ln_sm100.cuh) -------------
+# ---- the B200 kernels of both builders from the module's own inputs (pe_geom_sm100.cuh, pe_ln_sm100.cuh) -------------
 def _none(dev) -> torch.Tensor:
     return torch.empty(0, device=dev, dtype=torch.int32)
 
 
 #: encoder forward / LayerNorm backward: lanes a pair (8 / 16 / 32) and CTAs of 128 threads per SM at most (persistent warps); the forward
-#: without the LayerNorm above GEOM_BIG pairs: GEOM_G_BIG lanes. Measured 2026-11-17 (measurer timing, S1 L128 / 256 / 384, us): forward G 16 x
-#: CPS 4 eval 20.5 / 40.9 / 63.5 (G 8 x CPS 8: 24.4 / 51.0 / 81.6; G 32 x CPS 4: 20.5 / 38.9 / 61.4, with the LayerNorm 22.5 / 47.0 / 77.9 vs
+#: without the LayerNorm above GEOM_BIG pairs: GEOM_G_BIG lanes. Measured (measurer timing, S1 L128 / 256 / 384, us): forward G 16 x
+#: CPS 4 eval 20.5 / 40.9 / 63.5 (G 8 x CPS 8: 24.4 / 51.0 / 81.6; G 32 x CPS 4: 20.5 / 38.9 / 61.4, with the LayerNorm 22.5 / 47.0 / 77.9
+#: vs
 #: G 16 22.5 / 45.0 / 73.8); LayerNorm backward CPS 8 vs 4: training L256 / L384 104.5 / 190.3 vs 108.5 / 192.5 (encoder), 51.2 / 84.0 vs
 #: 57.3 / 98.2 (decoder)
 GEOM_G, GEOM_CPS = 16, 4
@@ -176,7 +179,7 @@ GEOM_CPS_BIG = 6
 #: the forward with the table in shared memory (fwd_smt, one CTA of SMT_NW warps per SM; 0: off) above SMT_MIN pairs; lanes a pair
 SMT_NW, SMT_MIN, SMT_G, SMT_G_LN, SMT_TRAIN, SMT_CH = 16, 128 * 128, 16, 16, True, 32
 LN_G, LN_CPS = 16, 8
-#: the LayerNorm backward at most GEOM_BIG pairs: LN_G_SMALL lanes a pair (2026-11-17, round 3 restart, measurer timing, S1 L128 training
+#: the LayerNorm backward at most GEOM_BIG pairs: LN_G_SMALL lanes a pair (measurer timing, S1 L128 training
 #: with the LayerNorm: decoder 32.6 -> 30.6 us, encoder 51.1 either; at L256 / L384 8 lanes cost the decoder 2 - 6 us)
 LN_G_SMALL = 8
 #: pair slices (= fp32 partials, x 2 channel halves = CTAs) of the tcgen05 table gradient by pair count: (most pairs, slices), else NBLK_TC
@@ -241,7 +244,7 @@ def forward_b200(tw, bb, ca, cb, mask, idx, chains, dlim, alim, ln_eps, train, g
 #: a training step passes the module's weight to the forward launch, which makes the table (pg120_table, PDL behind it) instead of
 #: ``tbl.copy_(weight.t())`` (a non-PDL elementwise kernel, 2.8 - 3.8 us)
 TBL_IN_LAUNCH = True
-#: (rejected 2026-11-17: the decoder forward making the table in every CTA's shared memory from the fp32 weight -- one launch less -- ran
+#: (rejected: the decoder forward making the table in every CTA's shared memory from the fp32 weight -- one launch less -- ran
 #: 25.5 us at S1 L128 against 4.6 us + 2.3 us for pg120_table and this forward: 46.9 vs 30.5 us a training step)
 
 

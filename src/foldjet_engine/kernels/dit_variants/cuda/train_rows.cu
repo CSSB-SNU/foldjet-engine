@@ -3,7 +3,8 @@
 // (conditioned_transition/cuda/token_dit_train_rows.cu). The GEMMs between them are cuBLAS, the attention the local DiT's window kernels.
 //
 // Conventions
-//   rows           row = a * L + tok: the A samples of a token's / atom's row; the conditioning tables are per token (shared by the samples).
+//   rows           row = a * L + tok: the A samples of a token's / atom's row; the conditioning tables are per token (shared by the
+//                  samples).
 //   tab            [L, K * D] table of the conditioning (per column block c: scale / shift / gate logits), dtype TT (= AT).
 //   dtab partials  [S, L, K * D] fp32: the gradient of the tables. A token-major kernel (one block = one token x a split of the samples,
 //                  `unit = s * L + tok`) accumulates its columns over its samples in registers and writes ONE row: no atomics, a fixed
@@ -65,9 +66,9 @@ __device__ __forceinline__ float row_sum(float v, float* red) {
   if constexpr (NT == 32) return warp_sum(v); else return block_sum<NT>(v, red);
 }
 
-// ESMFold2 (``rms``, AtomDiTESMFold2Pair): every AdaLN is an affine-free RMSNorm (statistics mean 0, so xhat = x rstd) and the output gates are
-// raw logits (no sigmoid): the same kernels, with these two switches. ``mode`` bit 0 of the AdaLN kernels: sigmoid scale (Boltz-2 / RF3), bit 1:
-// ESMFold2. The residual-out passes take the ``raw`` gate flag directly.
+// ESMFold2 (``rms``, AtomDiTESMFold2Pair): every AdaLN is an affine-free RMSNorm (statistics mean 0, so xhat = x rstd) and the output gates
+// are raw logits (no sigmoid): the same kernels, with these two switches. ``mode`` bit 0 of the AdaLN kernels: sigmoid scale (Boltz-2 /
+// RF3), bit 1: ESMFold2. The residual-out passes take the ``raw`` gate flag directly.
 __device__ __forceinline__ float4 gate_f(float4 v, bool raw) { return raw ? v : sig4(v); }
 __device__ __forceinline__ float4 gate_df(float4 g, bool raw) {
   return raw ? make_float4(1.f, 1.f, 1.f, 1.f) : mul4(g, sub4(make_float4(1.f, 1.f, 1.f, 1.f), g));

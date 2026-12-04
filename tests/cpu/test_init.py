@@ -88,7 +88,8 @@ def test_engine_and_miniworld_presets_are_bit_identical(module: str, preset: str
     np.random.seed(99)
     torch.manual_seed(99)
     rows = describe_init(m, {"preset": preset, "rng": "legacy"}, rows=True)
-    assert [r for r in rows if r["parameter"] is not None and r["code"] != r["effective"]] == []  # pyright: ignore[reportIndexIssue,reportArgumentType,reportCallIssue]
+    # pyright: ignore[reportIndexIssue,reportArgumentType,reportCallIssue]
+    assert [r for r in rows if r["parameter"] is not None and r["code"] != r["effective"]] == []
     apply_init(m, {"preset": preset, "rng": "legacy"})
     assert _same(ref, _state(m)) == []
     apply_init(m)  # None = the engine preset
@@ -139,7 +140,8 @@ def _check_value(p: torch.Tensor, effective: str, fan_in: int) -> None:
 def test_af3_changes_exactly_its_entries(module: str):
     m = _build(module)
     before = _state(m)
-    rows = {r["parameter"]: r for r in describe_init(m, "af3", rows=True) if r["parameter"] is not None}  # pyright: ignore[reportIndexIssue,reportCallIssue,reportArgumentType]
+    # pyright: ignore[reportIndexIssue,reportCallIssue,reportArgumentType]
+    rows = {r["parameter"]: r for r in describe_init(m, "af3", rows=True) if r["parameter"] is not None}
     apply_init(m, {"preset": "af3"})
     after = _state(m)
     mods = dict(m.named_modules())
@@ -183,7 +185,8 @@ class _Two(nn.Module):
 
 
 def _rows(model, cfg) -> dict[str, dict]:
-    return {r["parameter"]: r for r in describe_init(model, cfg, rows=True)}  # pyright: ignore[reportIndexIssue,reportCallIssue,reportArgumentType]
+    # pyright: ignore[reportIndexIssue,reportCallIssue,reportArgumentType]
+    return {r["parameter"]: r for r in describe_init(model, cfg, rows=True)}
 
 
 def test_precedence_instance_over_pattern_over_preset():
@@ -363,7 +366,8 @@ def test_rng_torch_distribution():
 def test_describe_covers_every_parameter(module: str):
     m = _build(module)
     rows = describe_init(m, "af3", rows=True)
-    assert [r["parameter"] for r in rows if r["parameter"] is not None] == [n for n, _ in m.named_parameters()]  # pyright: ignore[reportIndexIssue,reportArgumentType,reportCallIssue]
+    # pyright: ignore[reportIndexIssue,reportArgumentType,reportCallIssue]
+    assert [r["parameter"] for r in rows if r["parameter"] is not None] == [n for n, _ in m.named_parameters()]
     text = describe_init(m, {"preset": "af3"})
     assert isinstance(text, str) and text.startswith("# init: preset af3")
     assert len(text.splitlines()) == len(rows) + 2

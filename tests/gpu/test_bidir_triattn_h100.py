@@ -133,7 +133,8 @@ def test_fused_tail_with_saved_u_equals_the_unfused_training(monkeypatch, kind, 
 @pytest.mark.parametrize("length", [128, 144, 256, 384, 512])
 @pytest.mark.parametrize(("batch", "masked", "w_std", "x_scale"), [(1, False, 0.1, 2.0), (1, True, 0.5, 0.5), (2, True, 0.1, 4.0)])
 def test_fused_gate_backward_equals_the_unfused_one(monkeypatch, kind, starting, length, batch, masked, w_std, x_scale):
-    """Training backward: du = Wo^T dy^T fused into the gate's backward; dx and every parameter gradient equal the torch.mm + gate_bwd bits."""
+    """Training backward: du = Wo^T dy^T fused into the gate's backward;
+    dx and every parameter gradient equal the torch.mm + gate_bwd bits."""
     from foldjet_engine.kernels.integrations import bidir_triattn_h100 as I
 
     if length >= 384 and batch > 1:
@@ -169,8 +170,8 @@ def test_fused_softmax_backward_equals_the_torch_ops(monkeypatch, kind, starting
 
 @pytest.mark.parametrize("trial", range(28))
 def test_fused_kernels_equal_the_unfused_bits_on_random_planes(trial):
-    """Kernel level, random planes of several scales and tails (Gaussian, heavy-tailed, sparse with outliers): the fused tail (with and without
-    the saved u) and the fused du + gate backward equal gate_u + torch.addmm and torch.mm + gate_bwd, bit for bit."""
+    """Kernel level, random planes of several scales and tails (Gaussian, heavy-tailed, sparse with outliers): the fused tail (with and
+    without the saved u) and the fused du + gate backward equal gate_u + torch.addmm and torch.mm + gate_bwd, bit for bit."""
     from foldjet_engine.kernels.integrations import bidir_triattn_h100 as I
 
     e, glue = I._ext(), I._glue()

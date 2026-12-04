@@ -1,7 +1,8 @@
-// qkvg_fwd_sm120.cuh -- the RTX 5090 (sm_120a) variant of qkvg_fwd_sm80.cuh's stage (the same statements and rounding points): the A100 kernel keeps the four
-// [128][128] weights (128 KB) in shared memory, over the 5090's 99 KB a block.  Here the CTAs come in pairs: CTA 2c + h holds HALF h of the packed weight rows
-// (h 0: q | k, h 1: v | g -- 64 KB) and computes those 4 output blocks of every tile it takes (the RMS norm / modulation of the tile is computed by both CTAs of a
-// pair).  ``nsplit`` (1 / 2 / 4) splits a half's 4 blocks over that many warps.  Built for sm_120a only (fused_sm120.cu).
+// qkvg_fwd_sm120.cuh -- the RTX 5090 (sm_120a) variant of qkvg_fwd_sm80.cuh's stage (the same statements and rounding points): the A100
+// kernel keeps the four [128][128] weights (128 KB) in shared memory, over the 5090's 99 KB a block.  Here the CTAs come in pairs: CTA 2c +
+// h holds HALF h of the packed weight rows (h 0: q | k, h 1: v | g -- 64 KB) and computes those 4 output blocks of every tile it takes (the
+// RMS norm / modulation of the tile is computed by both CTAs of a pair).  ``nsplit`` (1 / 2 / 4) splits a half's 4 blocks over that many
+// warps.  Built for sm_120a only (fused_sm120.cu).
 #pragma once
 #include "qkvg_fwd_sm80.cuh"
 

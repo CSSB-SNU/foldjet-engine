@@ -1,14 +1,18 @@
 // pwa_lt_gemm.cuh -- the batched products of the MSA pair-weighted averaging through cuBLASLt with a searched explicit algorithm.
 //
-//   bcast  o = w v  (op 0) and  dv = w^T dO  (op 1): the head-major tensors [8 ns, L, kp C] (the MSA rows in ns chunks, one batch each) times the [8, L, L] softmax weights of their
-//          head, shared by the ns chunks of a head -- cuBLASLt's pointer-array batch mode takes the w pointer of every batch from a device array, so the `_expand` copy of w
+//   bcast  o = w v  (op 0) and  dv = w^T dO  (op 1): the head-major tensors [8 ns, L, kp C] (the MSA rows in ns chunks, one batch each)
+//   times the [8, L, L] softmax weights of their
+//          head, shared by the ns chunks of a head -- cuBLASLt's pointer-array batch mode takes the w pointer of every batch from a device
+//          array, so the `_expand` copy of w
 //          (a 9 MB copy per product, 22-25 us at L384) never exists.
-//   dw     dW = dO v^T (op 2), the weight-gradient product: [8 ns, L, kp C] x [8 ns, L, kp C]^T -> fp32 [8 ns, L, L] (strided batches; K = kp C is large).
+//   dw     dW = dO v^T (op 2), the weight-gradient product: [8 ns, L, kp C] x [8 ns, L, kp C]^T -> fp32 [8 ns, L, L] (strided batches; K =
+//          kp C is large).
 //
-// The cuBLAS heuristic runs these on kernels 3-35 % slower than the best one (dw: 1.2-1.4x at every length; o / dv: 1.0-1.1x at C32, up to 3x at small L and C).  `pwa_lt_table.inc`
-// holds, for every registry shape, the explicit algorithm (tile, stages, swizzle; split-K never: an in-place bf16 reduction costs accuracy) found by an exhaustive search with
-// an accuracy (<= 1.05x the default's error against the fp32 product) and repeatability gate, and confirmed in 11 interleaved rounds (median >= 1.015x).  A shape that is not in the
-// table, or an algorithm this cuBLAS does not accept, returns false and the caller keeps its previous path.
+// The cuBLAS heuristic runs these on kernels 3-35 % slower than the best one (dw: 1.2-1.4x at every length; o / dv: 1.0-1.1x at C32, up to
+// 3x at small L and C).  `pwa_lt_table.inc` holds, for every registry shape, the explicit algorithm (tile, stages, swizzle; split-K never:
+// an in-place bf16 reduction costs accuracy) found by an exhaustive search with an accuracy (<= 1.05x the default's error against the fp32
+// product) and repeatability gate, and confirmed in 11 interleaved rounds (median >= 1.015x).  A shape that is not in the table, or an
+// algorithm this cuBLAS does not accept, returns false and the caller keeps its previous path.
 #pragma once
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -48,7 +52,8 @@ __global__ void pointers_kernel(const __nv_bfloat16* w, const __nv_bfloat16* v, 
   if (b < B) { wp[b] = w + (long)(b / ns) * ww; vp[b] = v + (long)b * vv; op[b] = o + (long)b * vv; }
 }
 
-// column-major view of the row-major C = op(a) op(b): D (N x M) = op1(b_cm) op2(a_cm).  b_cm is (b.cols x b.rows), a_cm (a.cols x a.rows); batch: pointer array or strided
+// column-major view of the row-major C = op(a) op(b): D (N x M) = op1(b_cm) op2(a_cm).
+// b_cm is (b.cols x b.rows), a_cm (a.cols x a.rows); batch: pointer array or strided
 inline Plan make_plan(const Entry& e, int64_t arows, int64_t acols, int64_t brows, int64_t bcols, int64_t M, int64_t N, bool ta, bool tb, bool f32, bool ptrmode, long sa, long sb, long sc) {
   Plan p;
   auto handle = at::cuda::getCurrentCUDABlasLtHandle();
@@ -91,7 +96,8 @@ inline const Plan* cached(const Entry& e, int dev, int64_t arows, int64_t acols,
   return &it->second;
 }
 
-// out = w[head] v (transpose: w^T v) for every batch b = (head, chunk); w [8, L, L], v and out [8 ns, L, N] bf16, contiguous.  false: not in the table (nothing was written)
+// out = w[head] v (transpose: w^T v) for every batch b = (head, chunk); w [8, L, L], v
+// and out [8 ns, L, N] bf16, contiguous.  false: not in the table (nothing was written)
 inline bool bcast(const at::Tensor& w, const at::Tensor& v, at::Tensor& out, bool transpose) {
   const int B = (int)v.size(0), L = (int)v.size(1), N = (int)v.size(2), ns = B / 8;
   const Entry* e = find(transpose ? 1 : 0, B, L, N);
@@ -111,7 +117,8 @@ inline bool bcast(const at::Tensor& w, const at::Tensor& v, at::Tensor& out, boo
   at::Tensor ws;
   if (plan->ws > 0) ws = at::empty({(int64_t)plan->ws}, v.options().dtype(at::kByte));
   const float alpha = 1.f, beta = 0.f;
-  // first operand: the per-batch v (cols N, rows L); second: the shared w; the matrix arguments of a pointer-array batch are the device arrays of the pointers
+  // first operand: the per-batch v (cols N, rows L); second: the shared w; the
+  // matrix arguments of a pointer-array batch are the device arrays of the pointers
   const auto status = cublasLtMatmul(at::cuda::getCurrentCUDABlasLtHandle(), plan->desc, &alpha, vp, plan->la, wp, plan->lb, &beta, op, plan->lc, op, plan->lc, &plan->algo,
                                      plan->ws > 0 ? ws.data_ptr() : nullptr, plan->ws, at::cuda::getCurrentCUDAStream());
   TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "PWA cuBLASLt batched GEMM failed: ", (int)status);

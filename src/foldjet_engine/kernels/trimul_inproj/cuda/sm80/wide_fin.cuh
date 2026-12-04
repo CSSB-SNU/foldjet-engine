@@ -1,9 +1,12 @@
-// wide_fin.cuh -- the end of the wide TriMul backward in one launch: the fp32 results of the weight-gradient GEMMs and the LayerNorm column sums become the
-// parameters' gradients, in the parameters' dtypes and strides (weights: bf16 or fp32 per the path's element type; LayerNorm vectors: bf16 or fp32 each).
-//   items [0, 4 Hs)             dW1 [4 Hs + D, D] row r (k1w packed order) -> W_l / W_lg / W_r / W_rg row (written through the output's strides: the bidirectional
+// wide_fin.cuh -- the end of the wide TriMul backward in one launch: the fp32 results of the weight-gradient GEMMs and the LayerNorm column
+// sums become the parameters' gradients, in the parameters' dtypes and strides (weights: bf16 or fp32 per the path's element type;
+// LayerNorm vectors: bf16 or fp32 each).
+//   items [0, 4 Hs)             dW1 [4 Hs + D, D] row r (k1w packed order) -> W_l / W_lg / W_r / W_rg row (written through the output's
+//                               strides: the bidirectional
 //                               module stores them [in, out], and a gradient with the same strides is taken over by autograd, not copied)
 //   items [4 Hs, 4 Hs + D)      dW1 row 4 Hs + n -> W_g row n
-//   items [.. + D)              dWo[n, k] = g_o[k] (G[n, k] - r1[n]) + r0[n] b_o[k]      (G = dpr^T X^T, r0 / r1 the column sums of gate_bwd)
+//   items [.. + D)              dWo[n, k] = g_o[k] (G[n, k] - r1[n]) + r0[n] b_o[k]      (G = dpr^T X^T, r0 / r1 the column sums of
+//                                                                                        gate_bwd)
 //   items [.. + 4)              d gamma_out, d beta_out ([Hs], from lnout_bwd) and d gamma_in, d beta_in ([D], from lnin_bwd)
 #pragma once
 #include "wide_elt.cuh"

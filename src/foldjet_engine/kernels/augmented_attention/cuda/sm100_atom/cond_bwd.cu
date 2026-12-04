@@ -136,7 +136,8 @@ extern "C" __global__ void atom_column_finish_sm90(const float* part,const float
 }
 
 #else
-// cond_bwd.cu — the atom DiT block's conditioning backward on sm_100a (dmod in the backward layout [dsc1 | dbi1 | dsc2 | dbi2 | dos | dts]):
+// cond_bwd.cu — the atom DiT block's conditioning backward on sm_100a
+// (dmod in the backward layout [dsc1 | dbi1 | dsc2 | dbi2 | dos | dts]):
 //   dcn_k = rn(dsc_k Wsc_k + dbi_k Wbi_k)  (k = 1, 2; one fp32 accumulation);  dco = rn(dos Wos);  dct = rn(dts Wts)
 //   cn_k = rn(g_k xhat):  dx_k = rn(LN_bwd(dcn_k g_k)),  d g_k += sum_rows dcn_k xhat
 //   dc = the bf16 sum of dct, dx_2, dco, dx_1 (autograd's order);  cn_1, cn_2 written for the dWmod GEMMs
@@ -206,7 +207,8 @@ atom_cond_bwd_sm100(const __grid_constant__ CUtensorMap mdmod, const __grid_cons
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     if (lane == 0) {
       if (w == 0) {
@@ -243,7 +245,8 @@ atom_cond_bwd_sm100(const __grid_constant__ CUtensorMap mdmod, const __grid_cons
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     if (w == 0) {
       mbar_wait(&B.wfull, 0);

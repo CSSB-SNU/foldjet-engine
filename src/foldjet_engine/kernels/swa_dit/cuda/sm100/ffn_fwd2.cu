@@ -13,7 +13,8 @@
 // Tiles: SP = min(A, 8) augments x AT = 32 / SP atoms (AT <= ATM); the tile stage (q | g | o | y | h | att | ffn | modulation) is
 // double-buffered (NSTG = 2, ATM = 8: A >= 4) or single (NSTG = 1, ATM = 32: A = 1 - 3, whose modulation is not shared by augments;
 // such small inference batches have about one tile per CTA anyway).
-// TMEM: Wu tiles (a 0-127, a 128-255, b 0-127, b 128-255) at 0 / 64 / 128 / 192, Wd at 256 (128 columns), att^T 384, a^T 416, b^T 448, ffn^T 480.
+// TMEM: Wu tiles (a 0-127, a 128-255, b 0-127, b 128-255) at 0 / 64 / 128
+// / 192, Wd at 256 (128 columns), att^T 384, a^T 416, b^T 448, ffn^T 480.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -32,7 +33,8 @@ constexpr int C = 128;
 constexpr int KBLK = 4096;                                                 // [32 rows][64] bf16, SW128
 constexpr int T_ = 2 * KBLK;                                               // one [32][128] tile
 constexpr int O_Q = 0, O_G = T_, O_O = 2 * T_, O_Y = 3 * T_, O_H = 4 * T_, O_ATT = 6 * T_, O_FF = 7 * T_, O_MOD = 8 * T_;
-constexpr int MODB = 16 * ATM * 128;                                       // modulation: 16 blocks (gate_a | shift_f | scale_f | gate_f) x AT rows
+constexpr int MODB = 16 * ATM * 128;                                       // modulation: 16 blocks (gate_a |
+                                                                           // shift_f | scale_f | gate_f) x AT rows
 constexpr int STG = O_MOD + MODB;                                          // 80 KB per stage (ATM 8)
 constexpr int O_WO = NSTG * STG, O_RED = O_WO + 2 * 16384, O_RS = O_RED + 2 * 4 * 16 * 4, O_BAR = O_RS + 2 * 16 * 4;
 // the six 32-KB weight units stage through the tile stages, then the Wo slot, then (if still short) O_WX
@@ -253,7 +255,8 @@ swa_ffn_fwd2_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
         const int r = 16 * wg + j;
         return base + cofs + (uint32_t)r * 128u + ((cch ^ (uint32_t)(r & 7)) << 4);
       };
-      auto modv = [&](int kind, int at) {                                  // kind 0 gate_a, 1 shift_f, 2 scale_f, 3 gate_f; channel c, atom at
+      auto modv = [&](int kind, int at) {                                  // kind 0 gate_a, 1 shift_f, 2 scale_f,
+                                                                           // 3 gate_f; channel c, atom at
         const int row = mrow0[kind] + at;
         return *reinterpret_cast<const float*>(sm + mo_ + row * 128 + ((cq ^ (uint32_t)(row & 7)) << 4) + cl4);
       };

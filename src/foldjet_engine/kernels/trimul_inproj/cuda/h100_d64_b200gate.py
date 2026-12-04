@@ -128,8 +128,10 @@ def _k1_cache():
 
 
 # --------------------------------------------------------------------------- forward
-# Batched samples (x [B, n, n, 64], B > 1: MiniWorld's templates): tokens b-major, M = B n n. K1 / K3 take the samples stacked along the slow
-# token axis (rows = B n) in one launch each, the planes are [c, B n, n] so the contraction batches over c x B, the pair mask is [B n, n] and
+# Batched samples (x [B, n, n, 64], B > 1: MiniWorld's templates): tokens b-major, M = B n n. K1 / K3 take the samples stacked along the
+# slow
+# token axis (rows = B n) in one launch each, the planes are [c, B n, n] so the contraction batches over c x B, the pair mask is [B n, n]
+# and
 # the row-dropout scale [B n, 64] (K3 / B1 read row s n + j for a token of sample s). B = 1 is the single-sample path unchanged.
 def _map(t, box, dims, strides):
     return T._launch_module().tensor_map(t, box, dims=dims, strides_bytes=strides, swizzle="128B", l2="128B")

@@ -3,9 +3,9 @@
 // Per plane channel c (a | b planes) and token t, with x_n = LN_in(z) and the forward's gated projection a = sigmoid(g) p m:
 //   dp = dA s m,  dg = dA p s (1 - s) m          (s = sigmoid(g), dA = gradient of the plane from the contraction backward)
 //   dW_g += dg (x) x_n,  dW_p += dp (x) x_n
-// Channel-stationary (the idea of the sm_90 B7 "source" CTAs): a CTA owns one 64-row weight block (32 plane channels: 8 gate rows | 8 proj rows
-// per group, the K1 packing) for a split of the token tiles, so its dW block stays in registers for the whole launch.  It recomputes (g, p) of
-// its block (MMA over the forward's saved x_n), forms (dg, dp), writes them token-major for the dx GEMM
+// Channel-stationary (the idea of the sm_90 B7 "source" CTAs): a CTA owns one 64-row weight block (32 plane channels: 8 gate rows | 8 proj
+// rows per group, the K1 packing) for a split of the token tiles, so its dW block stays in registers for the whole launch.  It recomputes
+// (g, p) of its block (MMA over the forward's saved x_n), forms (dg, dp), writes them token-major for the dx GEMM
 // (columns 64 b .. 64 b + 63 of the dx operand = the K1 weight-row order) and accumulates dW^T = x_n^T . DGP.  This is the fallback of the
 // B7 joint kernel (b7j_sm80.cuh) for token counts that are not a multiple of its 128-token tile; B8 then reads the dgp buffer.
 #pragma once
@@ -23,9 +23,9 @@ struct B7Params {
   int T, L, num_tiles, nstep, splits, ldd;
 };
 
-// ---- B7src v5 ("pair"): one CTA of 8 warps per SM = two 4-warp subgroups, each owning one 64-row weight block (blocks 2 pb, 2 pb + 1), sharing
-// a double-buffered x_n tile: the next tile's x_n lands during the whole current tile (the v4 kernel waited for it at every tile top), and
-// each x_n tile feeds two blocks.  Per subgroup as v4: dAB tile, mask factors, dgp staging, dW^T in registers.
+// ---- B7src v5 ("pair"): one CTA of 8 warps per SM = two 4-warp subgroups, each owning one 64-row weight block (blocks 2 pb, 2 pb + 1),
+// sharing a double-buffered x_n tile: the next tile's x_n lands during the whole current tile (the v4 kernel waited for it at every tile
+// top), and each x_n tile feeds two blocks.  Per subgroup as v4: dAB tile, mask factors, dgp staging, dW^T in registers.
 struct B7PCfg {
   static constexpr int CZ = 128, BM = 128, NTHR = 256;
   static constexpr int SMEM_W = 64 * CZ * 2, SMEM_Z = BM * CZ * 2, SMEM_A = 32 * BM * 2, SMEM_D = BM * 64 * 2, SMEM_M = BM * 4;

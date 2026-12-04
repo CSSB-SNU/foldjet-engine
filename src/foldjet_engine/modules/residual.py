@@ -9,10 +9,10 @@ MSA transition on the MSA, the two triangle multiplications and the pair transit
 :func:`parallel_residual` / :class:`ParallelResidual` compute it. ``"pytorch"`` (the reference) runs the statement with the differences and
 the sum in at least fp32 (``wide``) and one rounding to ``x``'s dtype; ``"triton"`` is the same in one pass over the tensors
 (``kernels/parallel_residual/triton``: reads ``x`` and the branches once, writes once) for CUDA tensors of one dtype (bf16 / fp16 / fp32),
-1 to 4 branches (the function and the CUDA kernel: 1 to 5); its backward is torch statements. ``"cuda"`` is the same arithmetic in a hand-written kernel
-(``kernels/parallel_residual/cuda``: one source, the H100 sm_90a and A100 sm_80 builds; 16-byte vector accesses, several vectors in
-flight per thread, streaming cache hints) over the same range, with its backward's ``(1 - n) g`` in one small kernel too. The backward
-is ``d out / d y_i = g`` (no kernel), ``d out / d x = (1 - n) g`` (fp32 product, one rounding). Ladder exception (user decision
+1 to 4 branches (the function and the CUDA kernel: 1 to 5); its backward is torch statements. ``"cuda"`` is the same arithmetic in a
+hand-written kernel (``kernels/parallel_residual/cuda``: one source, the H100 sm_90a and A100 sm_80 builds; 16-byte vector accesses, several
+vectors in flight per thread, streaming cache hints) over the same range, with its backward's ``(1 - n) g`` in one small kernel too. The
+backward is ``d out / d y_i = g`` (no kernel), ``d out / d x = (1 - n) g`` (fp32 product, one rounding). Ladder exception (user decision
 2026-11-11, docs/ladder.md): at the bandwidth wall ``"cuda"`` may be slower than ``"triton"`` in eval (1-5 % at L >= 384); it beats
 ``"pytorch"`` everywhere and ``"triton"`` in training.
 
@@ -64,8 +64,9 @@ class _ParallelResidualCudaFn(torch.autograd.Function):
         from foldjet_engine.kernels.parallel_residual import cuda as K
 
         ctx.n = len(branches)
-        # the branches that are leaves of the autograd graph (a parameter, or an input a caller differentiates): their gradient ends in AccumulateGrad,
-        # which takes a FRESH tensor as the leaf's `.grad` but copies a shared one (one full-tensor copy a leaf, each reading g again)
+        # the branches that are leaves of the autograd graph (a parameter, or an input a caller differentiates): their gradient ends in
+        # AccumulateGrad, which takes a FRESH tensor as the leaf's `.grad` but copies a shared one (one full-tensor copy a leaf, each
+        # reading g again)
         ctx.leaves = tuple(y if y.requires_grad and y.is_leaf else None for y in branches)
         return K.forward(x.contiguous(), [y.contiguous() for y in branches])
 
@@ -84,7 +85,8 @@ class _ParallelResidualCudaFn(torch.autograd.Function):
 
 
 def _cuda_reason(x: torch.Tensor, branches: list[torch.Tensor]) -> str | None:
-    """The Triton range (the kernels read the same tensors) on the cards the CUDA kernel is built for (H100 sm_90a, A100 sm_80, RTX 5090 sm_120a, B200 sm_100a)."""
+    """The Triton range (the kernels read the same tensors) on the cards the CUDA kernel is built for (H100 sm_90a, A100 sm_80, RTX 5090
+    sm_120a, B200 sm_100a)."""
     from foldjet_engine.modules.pair_embed import _cuda_arch_b200
 
     why = _triton_reason(x, branches, MAX_BRANCHES_CUDA) or _cuda_arch_b200(x.device)
@@ -106,7 +108,8 @@ def _triton_reason(x: torch.Tensor, branches: list[torch.Tensor], limit: int = M
 
 def fused_parallel_residual(x: torch.Tensor, branches: list[torch.Tensor]) -> torch.Tensor | None:
     """``x + sum_i (y_i - x)`` on the CUDA kernel (1 to :data:`MAX_BRANCHES_CUDA` branches), or ``None`` when the call is outside its range
-    (the caller then runs its own statements): the hook of :class:`~foldjet_engine.modules.pairformer.PairformerBlock`'s parallel schedule."""
+    (the caller then runs its own statements): the hook of :class:`~foldjet_engine.modules.pairformer.PairformerBlock`'s parallel
+    schedule."""
     if _cuda_reason(x, branches) is not None:
         return None
     return _ParallelResidualCudaFn.apply(x, *branches)
@@ -134,17 +137,15 @@ class ParallelResidual(BackendModule):
     """:func:`parallel_residual` as a module (no parameters): ``forward(x, y0, y1=None, y2=None, y3=None)`` -> ``x + sum_i (y_i - x)`` over
     the given branches. ``d`` (the channel width) and ``branches`` (the branch count) shape the measurement inputs only."""
 
+    # history: docs/version_history/modules.residual.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
-        "cuda:h100_sm90": 2,  # 2 (2026-11-20): ld.global.nc loads on the H100 (the streaming-hinted ones ran 3-4 % under the Triton kernel); same outputs
-        "cuda:a100_sm80": 2,  # 2 (2026-11-19): plain loads / stores on the A100 (the streaming-hinted ones ran 5-8 % under the Triton kernel); same outputs
-        "cuda:5090_sm120": 3,  # 3 (2026-11-23, thin-margins): PR_UNROLL=8 (2 branches; 4 vectors a thread for 3 branches, PR_UNROLL3) with ld.global.nc loads (PR_HINT=2): r162 L128 0.958 -> 1.02 of Triton, r163 0.934 -> 1.034, r164 1.09; L >= 640 ties (HBM wall); same outputs. 2 (2026-11-22): the sm_120a build with PR_UNROLL=4 (4 vectors a thread and tensor: L 128 3 branches 0.934 -> 1.012 of Triton, 2 branches 0.986 -> 1.09); same outputs. 1 (2026-11-12): the sm_120a build (RTX 5090)
-        "cuda:b200_sm100": 2,  # 2 (2026-11-17): parallel_residual_sm100.cu (the B200 build; see the notes below)
+        "cuda:h100_sm90": 2,  # ld.global.nc loads
+        "cuda:a100_sm80": 2,  # plain loads / stores
+        "cuda:5090_sm120": 3,  # PR_UNROLL=8 (PR_UNROLL3 for 3 branches) with ld.global.nc loads (PR_HINT=2)
+        "cuda:b200_sm100": 2,  # parallel_residual_sm100.cu: tensors past the L2 read through the default cache path
     }
-    # cuda:b200_sm100 1 (2026-11-16): the sm_100a build of parallel_residual.cu (B200)
-    # cuda:b200_sm100 2 (2026-11-17): parallel_residual_sm100.cu, tensors past the L2 read through the default cache path (ties Triton at the
-    # HBM wall)
 
     def __init__(self, d: int = 256, branches: int = 2, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -176,8 +177,8 @@ class ParallelResidual(BackendModule):
         return f"d={self.d}, branches={self.branches}, {super().extra_repr()}"
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
-        """``x`` on the row's stream (``token_pair`` [S, L, L, d], ``msa_token`` [S, D, L, d]) and the branches ``x + 0.1 N(0, 1)`` (a part's
-        residual output: its input plus a small update)."""
+        """``x`` on the row's stream (``token_pair`` [S, L, L, d], ``msa_token`` [S, D, L, d]) and the branches ``x + 0.1 N(0, 1)`` (a
+        part's residual output: its input plus a small update)."""
         shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=self.d)
         x = random_input(shape, dtype=torch.float32, device=device, generator=generator)
         out = {"x": x.to(dtype)}

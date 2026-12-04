@@ -37,6 +37,8 @@ TMA descriptors encoded on the host; launches go on torch's current stream and a
 Everything else keeps the Triton path, and so do fake tensors and torch.compile tracing (``available()``).
 """
 
+# history: docs/version_history/kernels.augmented_attention.cuda.sm100.md
+
 from __future__ import annotations
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -56,8 +58,8 @@ H, D = 16, 48
 _dir = Path(__file__).parent
 #: B200 fp32 token DiT inference at one sample: the TF32 core's query-tile-pair build (0: the sample-pair schedule)
 _TF32_QPAIR = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_TF32_QPAIR", "1") != "0"
-#: B200 fp32 token DiT inference at one sample (2026-11-17, AttentionPairBias part 7): the TF32 core's key split (``attn_inf_tf32 -DQPAIR
-#: -DKSPLIT`` + ``ksplit_combine32``) where the query-tile pairs leave most SMs idle. FOLDJET_ENGINE_TOKEN_B200_TF32_KSPLIT=n forces n chunks (1: off).
+#: B200 fp32 token DiT inference at one sample: the TF32 core's key split (``attn_inf_tf32 -DQPAIR -DKSPLIT`` + ``ksplit_combine32``)
+#: where the query-tile pairs leave most SMs idle. FOLDJET_ENGINE_TOKEN_B200_TF32_KSPLIT=n forces n chunks (1: off).
 _TF32_KSPLIT = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_TF32_KSPLIT")
 _KS32_NS = (2, 3, 4, 5, 6, 8, 10, 12, 16)  # chunk counts ksplit_combine32 is built for
 
@@ -221,7 +223,7 @@ def forward(q2, k2, v2, bias_hll, A, L, heads: int = H, dh: int = D):
         _tm(O, [W, A * L], W * 4, [16, 128], swizzle=64, dtype="f32"),
     )
     # A = 1 (a training block of one sample): the -DQPAIR build pairs two 128-query tiles of a head (AttentionPairBias's schedule) where
-    # the sample-pair schedule needed a zero partner sample -- the whole block padded to A = 2 (2026-11-17)
+    # the sample-pair schedule needs a zero partner sample (the whole block padded to A = 2)
     qpair = A == 1
     _sm100_kernel("attn_fwd2", "augattn_fwd2_sm100", dev, defs=((("QPAIR=1",) if qpair else ()) + _tdit_defs(heads, dh)))(
         _grid(((L // 128 + 1) // 2) * heads if qpair else (A // 2) * heads * (L // 128), dev),
@@ -301,7 +303,7 @@ def backward_tf32(
     8 x 48), default the token DiT layout's ``_tdit_defs``. ``dq_parts`` (bitwise repeatable dQ): ``attn_dqb_tf32 -DDQPART=1 -DDET=1``
     stores each 64-key chunk's dQ partial as its own slice instead of reduce-adding them in arrival order; the first return value is
     then the slices [L / 64, A L, W] (the caller adds them in order; ``dq`` is only zero-filled). ``det`` (the token DiT
-    training block, 2026-11-17): every output bitwise repeatable at any A -- the ``dq_parts`` build with the sample groups kept, each
+    training block): every output bitwise repeatable at any A -- the ``dq_parts`` build with the sample groups kept, each
     group's dbias stored as its own slice (``-DDBPART=1``) and added here in group order, ``attn_dkv_tf32 -DDET=1``, and the dQ slices
     added here in chunk order into ``dq`` (no zero fill)."""
     dev = _index(q)
@@ -395,10 +397,10 @@ def backward_tf32(
 
 def backward(q2, k2, v2, dob, bias_hll, LSE, Dd, A, L, heads: int = H, dh: int = D, det: bool = False, bias_nt: bool = False, side=None):
     """dQ, dK, dV [A L, heads dh] fp32 and dbias [heads, L, L] fp32. dob [A L, heads dh] bf16, Dd = rowsum(dO O) [A, heads, L]
-    fp32. Default 16 x 48 (d 768). ``det`` (the token DiT training block, 2026-11-17): bitwise repeatable -- ``attn_dkv -DDET=1``
+    fp32. Default 16 x 48 (d 768). ``det`` (the token DiT training block): bitwise repeatable -- ``attn_dkv -DDET=1``
     (dK / dV accumulated in block order) and ``attn_dqb -DDQPART=1 -DDQDET=1`` (each 128-key chunk's dQ partial stored as its own slice,
-    added here in chunk order, no zero fill; a step's two dQ MMA groups in a fixed order). ``bias_nt`` (the token DiT, 2026-11-17 part 7;
-    any A since part 10 -- the bias is shared by the samples, the tile attn_dkv loads does not depend on the sample): attn_dkv built
+    added here in chunk order, no zero fill; a step's two dQ MMA groups in a fixed order). ``bias_nt`` (the token DiT; any A -- the
+    bias is shared by the samples, the tile attn_dkv loads does not depend on the sample): attn_dkv built
     -DBIASNT=1 reads the bias as stored -- no bias_transpose launch (the same values). Only the token DiT passes it."""
     dev = _index(q2)
     W = heads * dh
@@ -441,7 +443,7 @@ def backward(q2, k2, v2, dob, bias_hll, LSE, Dd, A, L, heads: int = H, dh: int =
             int(A),
         )
 
-    # side (det only; the token DiT, 2026-11-17 part 7): (run, wait) -- attn_dqb launched through ``run`` (a side stream ordered after
+    # side (det only; the token DiT): (run, wait) -- attn_dqb launched through ``run`` (a side stream ordered after
     # the inputs) beside attn_dkv, ``wait`` joins it before dQ is read: with det, attn_dkv fills no dQ, and the two read only their inputs
     if side is not None and det:
         side[0](dqb)
@@ -496,7 +498,7 @@ def bias_transpose(bias):
 
 def bias_transpose64(bias, blocks: int = 64):
     """``bias_transpose`` in 64 x 64 tiles on a persistent grid of ``blocks`` blocks (``glue.cu`` bias_transpose64_bf16; L % 64 == 0): the
-    AttentionPairBias B200 training forward runs it beside the attention core and leaves that core its SMs (2026-11-17)."""
+    AttentionPairBias B200 training forward runs it beside the attention core and leaves that core its SMs."""
     Hh, L, _ = bias.shape
     out = torch.empty_like(bias)
     tiles = (L // 64) ** 2 * Hh
@@ -663,10 +665,11 @@ class GatedInferenceCore:
             if vmn:
                 assert S > 1 and srow is None, "the MN-major v build serves several samples"
                 kf = _sm100_kernel("attn_inf_tf32", "augattn_inf_tf32_sm100", self.device_index, defs=("VMN=1", *_tdit_defs(self.heads, self.dh)))
-            own = getattr(self, "tf32_qpair", True) and not vmn  # AttentionPairBias's -DKPERM core opts out of the token DiT's one-sample forms
+            # AttentionPairBias's -DKPERM core opts out of the token DiT's one-sample forms
+            own = getattr(self, "tf32_qpair", True) and not vmn
             ns = tf32_ksplit(L, Hh, self.nsm) if S == 1 and srow is None and own else 1
             if ns > 1:
-                # one sample, few work items (2026-11-17, AttentionPairBias part 7): the query-tile pairs x ns key chunks, each leaving its
+                # one sample, few work items: the query-tile pairs x ns key chunks, each leaving its
                 # normalised partial o and LSE; ksplit_combine32 merges them in chunk order, gates and writes o over q
                 from .. import apb as _apb_rows
 
@@ -694,7 +697,7 @@ class GatedInferenceCore:
                 return run
             if S == 1 and L > 128 and _TF32_QPAIR and own:
                 # one sample: ``attn_inf_tf32 -DQPAIR=1`` (two 128-query tiles of a head share its k / v^T blocks; two stages at 48 wide)
-                # where the sample-pair schedule computed a dropped partner sample (2026-11-17, part 3)
+                # where the sample-pair schedule would compute a dropped partner sample
                 kf = _sm100_kernel(
                     "attn_inf_tf32", "augattn_inf_tf32_sm100", self.device_index, defs=("QPAIR=1", *_tdit_defs(self.heads, self.dh))
                 )
@@ -750,8 +753,8 @@ class GatedInferenceCore:
 
     def folds(self, qkvg, bias, S, NB, L):
         """bf16, NB folds in ONE launch (``attn_inf -DFOLDARG=1``): ``qkvg`` [S NB L, 4 D] rows [S][NB][L] (the B200 R18 trunk_seeds),
-        ``bias`` [heads, NB, L, L] (``apb.pair_bias_batch``); a work item pairs two samples of one fold. 2026-11-17, part 3: the per-fold
-        launches were 5 x 7.8 us at L 128 (48 work items each on 148 SMs)."""
+        ``bias`` [heads, NB, L, L] (``apb.pair_bias_batch``); a work item pairs two samples of one fold. One launch
+        instead of one per fold (a fold alone has 48 work items at L 128 for 148 SMs)."""
         assert not self.fp32
         key = ("folds", qkvg.data_ptr(), bias.data_ptr(), S, NB, L, qkvg.shape[1], qkvg.dtype)
 
@@ -783,7 +786,8 @@ class GatedInferenceCore:
 
 
 # --------------------------------------------------------------------------------------------------- AttentionPairBias
-# One sample, d_single 384 as 8 heads x 48, 12 x 32, 24 x 16 (-DDHP=16) or 16 x 24, or d_single 512 as 16 x 32: the same kernels built with -DQPAIR=1 (a work item pairs two 128-query
+# One sample, d_single 384 as 8 heads x 48, 12 x 32, 24 x 16 (-DDHP=16) or 16 x 24, or d_single 512 as 16 x 32: the same kernels built with
+# -DQPAIR=1 (a work item pairs two 128-query
 # tiles of a head, sharing its k / v blocks; attn_inf, attn_fwd2), -DNHEAD (attn_dkv, attn_dqb: A = 1 needs no other change) and,
 # for 16 x 24, -DDHP=32: each head's rows are 32 wide in memory and in the MMAs, the caller's projection writing its 24 channels
 # and 8 zeros (so the pads of q, k, v, dO, and with them of O, dQ, dK, dV, are exactly 0); -DRSQDV is 1 / sqrt(24).
@@ -848,11 +852,9 @@ def apb_ksplit(L: int, heads: int, nsm: int = 148) -> int:
     the unsplit core has heads x ceil(L / 256) work items for ``nsm`` SMs (12-48 of 148 at L <= 768). A split into ns chunks makes ns
     times as many items, each 1 / ns as long, so the core takes ~ waves(ns) / ns of the unsplit time, waves = ceil(items ns / nsm). The
     choice is the smallest ns (a divisor of the key blocks ceil(L / 64), each item keeping at least two) that minimises it, kept only
-    when it at least halves the unsplit estimate, and only from L 512 on: the partials and the combine pass cost a launch (measured
-    2026-11-17, master eval step, unsplit -> split: 16 x 128 L 256 32.6 -> 34.6 us, L 384 39.0 -> 38.9, L 512 48.9 -> 44.8, L 768
-    67.7 -> 65.4, L 1024 96.1 -> 92.1; 12 x 128 L 512 47.0 -> 44.8, L 768 69.4 -> 63.3; 24 heads level). v20 (2026-11-17, the core and
-    the combine as programmatic dependents): from L 384 (``_KSPLIT_MIN_L``; master eval L 384 unsplit -> split, trimmed means: 16 x 128
-    40.9 -> 39.0 us, 12 x 128 39.2 -> 37.6, 16 x 256 50.8 -> 49.7, 8 x 384 57.4 -> 55.9, 24 heads and d 512 level; L 256 1.6-2.1 us slower)."""
+    when it at least halves the unsplit estimate, and only from L 384 on (``_KSPLIT_MIN_L``): the partials and the combine pass cost a
+    launch. With the core and the combine as programmatic dependents the split measured faster from L 384 on (24 heads and d 512
+    level; L 256 1.6-2.1 us slower)."""
     nbt = -(-L // 64)
     if _KSPLIT_FORCED is not None:
         forced = int(_KSPLIT_FORCED)
@@ -907,7 +909,7 @@ class ApbInferenceCore:
             return lambda: kp(grid, (384, 1, 1), mq, mk, mv, mb, mg, mq, int(L), 1)
         if ns == 1:
             return self.k.bind(grid, (384, 1, 1), mq, mk, mv, mb, mg, mq, int(L), 1)
-        if pdl:  # v20 (2026-11-17): the key-split build as a programmatic dependent too (-DPDLW=1; bind() takes PDL launches)
+        if pdl:  # the key-split build as a programmatic dependent too (-DPDLW=1; bind() takes PDL launches)
             if self.ksp is None:
                 self.ksp = _sm100_kernel(
                     "attn_inf", "augattn_inf_sm100", self.dev, pdl=True, defs=(*_apb_defs(self.heads, True, self.d), "KSPLIT=1", "PDLW=1")
@@ -924,7 +926,7 @@ class ApbInferenceCore:
         return kk.bind(grid, (384, 1, 1), mq, mk, mv, mb, mg, mq, int(L), 1, mpa, mpb, lp, int(ns))
 
     def __call__(self, qkvg, bias, pdl: bool = False):
-        """``pdl`` (2026-11-17, part 6): the unsplit core launched as a programmatic dependent of the previous kernel on the stream (its
+        """``pdl``: the unsplit core launched as a programmatic dependent of the previous kernel on the stream (its
         prologue overlaps that kernel's tail; the -DPDLW=1 build waits before its first load)."""
         L = qkvg.shape[0]
         W = apb_width(self.heads, self.d)
@@ -962,7 +964,7 @@ class ApbInferenceCore:
 
 def apb_forward(q, k, v, bias, L, heads: int = 8, d: int = 384, pdl: bool = False):
     """AttentionPairBias training forward (``attn_fwd2 -DQPAIR``): q, k, v [L, W] bf16 rows (W = ``apb_width(heads)``, column
-    views welcome), bias [heads, L, L] bf16 natural units -> O [L, W] fp32, LSE [heads, L] (log2). ``pdl`` (v20, 2026-11-17): the -DPDLW=1 build
+    views welcome), bias [heads, L, L] bf16 natural units -> O [L, W] fp32, LSE [heads, L] (log2). ``pdl``: the -DPDLW=1 build
     launched as a programmatic dependent of the previous kernel on the stream."""
     dev = _index(q)
     dh, W = APB_GEOMETRY[(heads, d)][0], apb_width(heads, d)
@@ -1029,14 +1031,14 @@ def apb_backward_stages(
     dkv_pdl: bool = False,
 ):
     """``apb_backward``'s three launches, unlaunched: ((bias_transpose, attn_dkv, attn_dqb), (dQ, dK, dV, dbias, bias^T)). The caller
-    holds bias^T until attn_dkv has run (2026-11-17: it was not returned, so the caching allocator handed its block to the next allocation on
-    the caller's stream -- the dO GEMM's output -- while the transpose wrote it on a side stream: wrong dK / dV on a cold
-    first call). Each runs on the stream current when it is called, so a caller can overlap them: the transpose needs only the bias; attn_dkv needs the transpose;
+    holds bias^T until attn_dkv has run (else the caching allocator can hand its block to the next allocation on the caller's
+    stream -- the dO GEMM's output -- while the transpose writes it on a side stream: wrong dK / dV on a cold first call). Each runs on
+    the stream current when it is called, so a caller can overlap them: the transpose needs only the bias; attn_dkv needs the transpose;
     attn_dqb (dQ chunk partials, no zero fill) needs neither -- it may run beside attn_dkv."""
     dev = _index(q)
     dh, W = APB_GEOMETRY[(heads, d)][0], apb_width(heads, d)
     nch = L // 128
-    # bias_nt (2026-11-17, part 6): attn_dkv built -DBIASNT=1 reads the bias as stored (no transpose: the stage does nothing)
+    # bias_nt: attn_dkv built -DBIASNT=1 reads the bias as stored (no transpose: the stage does nothing)
     made_t = bias_t is None and not bias_nt  # given: the forward made bias^T already (the returned transpose stage then does nothing)
     if bias_nt:
         bias_t = bias
@@ -1069,7 +1071,7 @@ def apb_backward_stages(
         )
         defs = _apb_defs(heads, False, d)
         tr = _sm100_kernel("glue", "bias_transpose_bf16", dev, smem=0).bind((L // 32, L // 32, heads), (32, 8, 1), bias, bias_t, int(L))
-        # dkv_pdl (v20, 2026-11-17): the -DPDLW=1 build launched as a programmatic dependent of the previous kernel on the stream
+        # dkv_pdl: the -DPDLW=1 build launched as a programmatic dependent of the previous kernel on the stream
         dkv_defs = defs + (("BIASNT=1",) if bias_nt else ()) + (("PDLW=1",) if dkv_pdl else ())
         dkv = _sm100_kernel("attn_dkv", "augattn_dkv_sm100", dev, pdl=dkv_pdl, defs=dkv_defs).bind(
             _grid(heads * (L // 128), dev),
@@ -1116,8 +1118,9 @@ def apb_backward_stages(
     return _apb_bound(key, build), (DQ, DK, DV, DB, bias_t)
 
 
-#: pair_bwd.cu builds a = a_hi + a_lo (PB_SPLIT, its default; 2026-11-17) at <= 16 heads: row 148 L 128 grad:pair 1.25 -> 1.00 x tol, no
-#: measurable cost there; 24 heads keep the single bf16 a (the split doubles K of D = a Wf: L 768 +8 us). FOLDJET_ENGINE_APB_B200_PB_SPLIT=0: never.
+#: pair_bwd.cu builds a = a_hi + a_lo (PB_SPLIT, its default) at <= 16 heads: row 148 L 128 grad:pair 1.25 -> 1.00 x tol, no
+#: measurable cost there; 24 heads keep the single bf16 a (the split doubles K of D = a Wf: L 768 +8 us).
+#: FOLDJET_ENGINE_APB_B200_PB_SPLIT=0: never.
 _PB_SPLIT_OFF = os.environ.get("FOLDJET_ENGINE_APB_B200_PB_SPLIT") == "0"
 
 
@@ -1131,7 +1134,7 @@ def _pair_fwd32_smem(dp: int) -> int:
 
 
 def apb_pair_fwd32(pair2d, wf, mask, out, L: int, eps: float, neg: float, perm: bool = True):
-    """AttentionPairBias's fp32 inference pair -> bias on tcgen05 kind::tf32 (``pair_fwd32.cu``, 2026-11-17 part 6): ``out`` [H, L, L] fp32
+    """AttentionPairBias's fp32 inference pair -> bias on tcgen05 kind::tf32 (``pair_fwd32.cu``): ``out`` [H, L, L] fp32
     = Wf . LN(pair) (Wf [H, dp] fp32 as packed: exp2 units), keys in the TF32 core's key_perm order when ``perm``, ``neg`` on the keys
     where ``mask`` ([L] bool or None) is False -- apb_rows.cu pair_bias32_fwd's result. pair2d [L L, dp] fp32 contiguous."""
     heads, dp = wf.shape

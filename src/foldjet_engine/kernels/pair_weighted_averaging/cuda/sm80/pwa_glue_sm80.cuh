@@ -1,19 +1,22 @@
-// pwa_glue_sm80.cuh -- MSA pair-weighted averaging backward, first stage ("glue"): from the output gradient to the gradients of the gated contraction output
+// pwa_glue_sm80.cuh -- MSA pair-weighted averaging backward, first stage ("glue"):
+// from the output gradient to the gradients of the gated contraction output
 //
 //   drb[s, i, :]   = bf16( dres[s, i, :] * keep[i, :] * dscale )                          the dropout backward (no dropout: dres itself)
 //   du[s, i, hc]   = drb . Wo[:, hc]                                                       (fp32, per unit of 16 channels)
 //   g[s, i, hc]    = sigmoid( y . Wg[hc, :] ),  y = bf16( LN(m) ) recomputed
-//   do             = bf16( du g )                                  -> head-major [8, L, S C] (the cotangent of o: dv = w^T do, dw = do v^T are cuBLAS bmm)
+//   do             = bf16( du g )                                  -> head-major [8, L, S C] (the cotangent of o: dv = w^T do, dw = do v^T
+//                                                                  are cuBLAS bmm)
 //   dgp            = bf16( du o g (1 - g) )                         -> head-major (the cotangent of the gate's pre-activation)
 //   dWo[d, hc]    += sum_tokens drb[t, d] bf16( g o )[t, hc]                                (fp32 partial per CTA)
 //   dWg[hc, d]    += sum_tokens dgp[t, hc] y[t, d]
 //
-// A CTA owns one GROUP of channels (64, or all of them when the layer has fewer: one group = one CTA column of the grid) and loops over tiles of one query row
-// i x NTOK consecutive MSA rows (persistent: the group's slices of Wo and Wg stay in shared memory).  Warps own 16 rows each; the per-token chain (LayerNorm on the
-// A fragments, the du and gate products on mma.sync, the elementwise gate algebra on the accumulators, o read in the accumulator layout) runs per unit of 16 channels
-// (C = 8, 16, 32 alike).  The two weight gradients contract over the tokens of the tile: g o and dgp go to shared memory, drb and y already live there (written
-// in place over the dres / m tiles), and every warp accumulates its fixed blocks of dWo / dWg in registers across the CTA's tiles (ldmatrix.trans operands);
-// the CTA's partials are written once at the end.
+// A CTA owns one GROUP of channels (64, or all of them when the layer has fewer: one group = one CTA column of the grid) and loops over
+// tiles of one query row i x NTOK consecutive MSA rows (persistent: the group's slices of Wo and Wg stay in shared memory).  Warps own 16
+// rows each; the per-token chain (LayerNorm on the A fragments, the du and gate products on mma.sync, the elementwise gate algebra on the
+// accumulators, o read in the accumulator layout) runs per unit of 16 channels (C = 8, 16, 32 alike).  The two weight gradients contract
+// over the tokens of the tile: g o and dgp go to shared memory, drb and y already live there (written in place over the dres / m tiles),
+// and every warp accumulates its fixed blocks of dWo / dWg in registers across the CTA's tiles (ldmatrix.trans operands); the CTA's
+// partials are written once at the end.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -49,7 +52,8 @@ template <int D, int C> struct GlueCfg {
   static_assert(SMEM <= 166912, "sm_80 shared memory");
 };
 
-// the tile's m and dres rows, and the group's slice of o ([NTOK tokens][GCH channels] in 128-byte-swizzled rows; the unit loop turns it into g o in place)
+// the tile's m and dres rows, and the group's slice of o ([NTOK tokens][GCH
+// channels] in 128-byte-swizzled rows; the unit loop turns it into g o in place)
 template <int D, int C>
 DEVI void gl_load(const GlueParams& p, uint32_t sym, uint32_t sdr, uint32_t sgo, int tl, int cg, int tid, uint32_t kpm, uint32_t tsm) {
   using G = GlueCfg<D, C>;
@@ -113,7 +117,8 @@ __global__ void __launch_bounds__(GlueCfg<D, C>::NTHR, 2) pwa_glue_kernel(const 
     cp_async_wait<0>();
     __syncthreads();
 
-    uint32_t kv[D / 16][2];                                             // the row's keep pairs, loaded ahead of the dropout backward (see pwa_gate_out_sm80.cuh)
+    uint32_t kv[D / 16][2];                                             // the row's keep pairs, loaded ahead of the
+                                                                        // dropout backward (see pwa_gate_out_sm80.cuh)
     if (p.keep != nullptr) {
 #pragma unroll
       for (int ks = 0; ks < D / 16; ++ks) {
@@ -183,7 +188,8 @@ __global__ void __launch_bounds__(GlueCfg<D, C>::NTHR, 2) pwa_glue_kernel(const 
     const bool v0ok = s0 + r0 < p.S, v1ok = s0 + r1 < p.S;
 #pragma unroll 2
     for (int u = 0; u < G::GU; ++u) {
-      uint32_t ov[4];                                                   // o of the unit in the accumulator layout: (r0, nt 0) (r1, nt 0) (r0, nt 1) (r1, nt 1)
+      uint32_t ov[4];                                                   // o of the unit in the accumulator layout:
+                                                                        // (r0, nt 0) (r1, nt 0) (r0, nt 1) (r1, nt 1)
       ldsm_x4(ov, sgo + swz128(warp * 16 + (lane & 15), 2 * u + (lane >> 4)));
       long off[2][2];
 #pragma unroll

@@ -2,8 +2,8 @@
 
 - the default route is untouched: ``core_h16()`` is the loaded fp16 core while the switch is off;
 - the FP8 core against an fp32 attention of the same fp16 operands (P and V on e4m3, per-(batch, head) V scale, the row sums from the
-  quantized P): relative error inside the e4m3 band (a 3-bit mantissa: a few percent, against 0.2 % of the fp16 core), head widths 32 and 16,
-  with a padded key mask, 4 and 8 heads;
+  quantized P): relative error inside the e4m3 band (a 3-bit mantissa: a few percent, against 0.2 % of the fp16 core), head widths 32 and
+  16, with a padded key mask, 4 and 8 heads;
 - ``vt_quant`` (the V^T pass) equals the torch reference except at exact rounding ties (one e4m3 step).
 """
 
@@ -75,7 +75,8 @@ def test_vt_quant_matches_the_torch_reference():
         assert torch.equal(sa, sb)
 
 
-# ---------------------------------------------------------------------------------------------- hi / lo V planes (FP8_PV_HL) and the fused front
+# ----------------------------------------------------------------------------------------------
+# hi / lo V planes (FP8_PV_HL) and the fused front
 
 
 @pytest.mark.parametrize(("heads", "dh", "length"), [(4, 32, 256), (8, 32, 512), (4, 16, 256), (12, 32, 256)])
@@ -166,8 +167,8 @@ def test_whitelist_gates_the_route():
 
 @pytest.mark.parametrize(("heads", "dh"), [(4, 32), (12, 32), (4, 16)])
 def test_vt_quant_static_scale_and_overflow_flag(heads, dh):
-    """The single-pass vt_quant with a static per-head scale equals the dynamic pass at the same scale (rounding ties aside), writes the scale it was given,
-    and sets the flag when a value saturates."""
+    """The single-pass vt_quant with a static per-head scale equals the dynamic pass at the same scale (rounding ties aside), writes the
+    scale it was given, and sets the flag when a value saturates."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     torch.manual_seed(heads + dh)
@@ -220,8 +221,9 @@ def _module_args(dp, heads, dh, length, wv_scale=1.0, seed=0):
 
 
 def test_unfused_sites_are_gated_static_and_guarded(monkeypatch):
-    """The whitelisted unfused route (d_pair 384, 12 heads: the generic front + the standalone V^T pass): below the S gate the default core runs (bit-identical),
-    above it the FP8 core with a per-site static scale (calibrated on the first call); a V that outgrows the scale sets the overflow flag."""
+    """The whitelisted unfused route (d_pair 384, 12 heads: the generic front + the standalone V^T pass): below the S gate the default core
+    runs (bit-identical), above it the FP8 core with a per-site static scale (calibrated
+    on the first call); a V that outgrows the scale sets the overflow flag."""
     from foldjet_engine.kernels.integrations import triattn_h100_sm90 as integ
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
@@ -262,8 +264,9 @@ def test_unfused_sites_are_gated_static_and_guarded(monkeypatch):
     ],
 )
 def test_front_made_v_planes_equal_the_standalone_pass(monkeypatch, dp, heads, dh, length, hl):
-    """The fronts that write the e4m3 V^T planes themselves (``FP8_FRONT_VT``: the d_pair-64 one-kernel fronts, the wide d_pair-256 front's V CTA) give the module output of the
-    standalone pass bit for bit (same fp16-rounded V, same static scale, same cvt); the key mask is padded."""
+    """The fronts that write the e4m3 V^T planes themselves (``FP8_FRONT_VT``: the d_pair-64 one-kernel fronts, the wide d_pair-256 front's
+    V CTA) give the module output of the standalone pass bit for bit (same
+    fp16-rounded V, same static scale, same cvt); the key mask is padded."""
     from foldjet_engine.kernels.integrations import triattn_h100_sm90 as integ
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
@@ -299,8 +302,9 @@ def test_front_gates_are_below_the_standalone_gates():
 
 
 def test_vscale_floor_and_zero_heads():
-    """The static V scale is never below 2^-30: a head whose calibration absmax is ~0 (all zero, or the dynamic pass's 1e-30 clamp) takes 1, not
-    2^-99 .. 2^-107 (which saturated the e4m3 cast on any later V of that head); every other head keeps the power of two above headroom x amax / 448."""
+    """The static V scale is never below 2^-30: a head whose calibration absmax is ~0 (all zero, or the dynamic pass's 1e-30 clamp) takes 1,
+    not 2^-99 .. 2^-107 (which saturated the e4m3 cast on any later V of that
+    head); every other head keeps the power of two above headroom x amax / 448."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     amax = torch.tensor([0.0, 1e-30 * 448.0, 1e-12, 3.0, 448.0])
@@ -312,7 +316,8 @@ def test_vscale_floor_and_zero_heads():
 
 
 def test_static_scale_of_a_zero_head_does_not_saturate_later():
-    """quantize_v_static calibrated on a V with one all-zero head: a later V with ordinary values in that head runs without the overflow flag."""
+    """quantize_v_static calibrated on a V with one all-zero head: a later
+    V with ordinary values in that head runs without the overflow flag."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     torch.manual_seed(5)
@@ -337,7 +342,8 @@ def test_static_scale_of_a_zero_head_does_not_saturate_later():
 
 
 def test_fused_route_s_gate():
-    """The fused d_pair-128 route (whitelist kind "fused") below FP8_PV_FUSED_MIN_S runs the fp16 core (output bytes of the default route); at the gate it is the FP8 route."""
+    """The fused d_pair-128 route (whitelist kind "fused") below FP8_PV_FUSED_MIN_S runs
+    the fp16 core (output bytes of the default route); at the gate it is the FP8 route."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
     from foldjet_engine.modules.triangle import TriangleAttention
 
@@ -368,8 +374,9 @@ def test_fused_route_s_gate():
 
 @pytest.mark.parametrize(("dp", "heads", "dh"), [(128, 4, 32), (64, 4, 32), (384, 12, 32)])
 def test_static_scales_follow_the_module_lifetime(dp, heads, dh):
-    """The static V scales are keyed by a tensor's address (the fused front's weight pack, an unfused site's V weight): kept while the module lives, dropped
-    when the tensor is freed (a later module at the same address calibrates its own scale instead of reading a stale one)."""
+    """The static V scales are keyed by a tensor's address (the fused front's weight pack, an unfused site's V weight): kept while the
+    module lives, dropped when the tensor is freed (a later module at the
+    same address calibrates its own scale instead of reading a stale one)."""
     import gc
 
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs

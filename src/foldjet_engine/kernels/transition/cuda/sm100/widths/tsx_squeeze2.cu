@@ -38,7 +38,7 @@ DEVI void tma_load_3d_2sm(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int
 static_assert(SMEM_BYTES <= 232448, "shared memory budget");
 constexpr uint32_t TCOLS = NBH > 32 ? NBH : 32;               // NB / 2 fp32 columns (at least 32: the allocation granule)
 #ifndef H16
-#define H16 0                                                   // part 17: fp32 inference on the fp16 tensor cores (tsx_squeeze.cu -DH16's
+#define H16 0                                                   // fp32 inference on the fp16 tensor cores (tsx_squeeze.cu -DH16's
 #endif                                                          // scheme: h / Ws16 fp16, fp32 x / out, y = acc sc[3] + x)
 #if H16
 constexpr uint32_t IDESC = (1u << 4) | ((uint32_t)(NB >> 3) << 17) | ((uint32_t)(128 >> 4) << 24);   // fp16 A / B (format 0), fp32 D

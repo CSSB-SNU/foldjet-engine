@@ -118,7 +118,8 @@ def _best(exact, cands, time_one, after=None):
         for c in cands:
             try:
                 ms.append(time_one(c))
-            except (OutOfResources, CompileTimeAssertionFailure, PTXASError):  # noqa: PERF203 -- per candidate: one failure must not stop the timing
+            # per candidate: one failure must not stop the timing
+            except (OutOfResources, CompileTimeAssertionFailure, PTXASError):  # noqa: PERF203
                 ms.append(math.inf)
         _WON[exact] = cands[ms.index(min(ms))]
         if after is not None:

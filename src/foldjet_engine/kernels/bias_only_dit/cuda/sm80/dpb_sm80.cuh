@@ -1,14 +1,19 @@
 // dpb_sm80.cuh -- the bias-only attention's bias gradient on A100 / sm_80 (the training backward; the twin of ``dpb_sm100.cu``):
 //
-//   dP_h[i, j]    = sum_a sum_d do[a, i, h, d] v[a, j, h, d]          (the attention weights P are shared by the A samples, so the samples are the contraction's outer loop)
-//   dbias_h[i, j] = P_h[i, j] (dP_h[i, j] - D_h[i]),   D_h[i] = sum_a dd[a, h, i]      (dd [A, NH, L] fp32: the per-sample row term of the backward, sum_d do o)
+//   dP_h[i, j]    = sum_a sum_d do[a, i, h, d] v[a, j, h, d]          (the attention weights P are shared by the A samples, so the samples
+//                                                                     are the contraction's outer loop)
+//   dbias_h[i, j] = P_h[i, j] (dP_h[i, j] - D_h[i]),   D_h[i] = sum_a dd[a, h, i]      (dd [A, NH, L] fp32: the per-sample row term of the
+//                                                                                      backward, sum_d do o)
 //
-// do / v are [A L][..] bf16 token-major views (head h at columns DH h, any row stride); P, dbias [NH L][L] bf16 (head-major, query rows).  A masked key has P = 0 and so dbias = 0.
+// do / v are [A L][..] bf16 token-major views (head h at columns DH h, any row stride); P,
+// dbias [NH L][L] bf16 (head-major, query rows).  A masked key has P = 0 and so dbias = 0.
 //
-// One CTA = (head, 128 queries, 128 keys): 8 warps as 4 (queries) x 2 (keys), a warp tile of 32 x 64 (2 x 8 mma tiles, 64 fp32 accumulators).  The K loop is the sample loop: a stage of the
-// NST-stage cp.async ring holds SG samples' do tile [128][DH] and v tile [128][DH] (rows padded to an odd number of 16-byte granules, so every ldmatrix is conflict-free without a swizzle);
-// both operands are K-contiguous, so ldmatrix WITHOUT .trans yields the A fragments (do) and the B fragments (v, rows = keys = the n index) of mma.m16n8k16.  The epilogue reads P in
-// the accumulator layout (a 4-byte pair per fragment row) and writes dbias the same way; D comes from a prologue pass over dd (shared memory).
+// One CTA = (head, 128 queries, 128 keys): 8 warps as 4 (queries) x 2 (keys), a warp tile of 32 x 64 (2 x 8 mma tiles, 64 fp32
+// accumulators).  The K loop is the sample loop: a stage of the NST-stage cp.async ring holds SG samples' do tile [128][DH] and v tile
+// [128][DH] (rows padded to an odd number of 16-byte granules, so every ldmatrix is conflict-free without a swizzle); both operands are
+// K-contiguous, so ldmatrix WITHOUT .trans yields the A fragments (do) and the B fragments (v, rows = keys = the n index) of mma.m16n8k16.
+// The epilogue reads P in the accumulator layout (a 4-byte pair per fragment row) and
+// writes dbias the same way; D comes from a prologue pass over dd (shared memory).
 #pragma once
 #include "sm80_common.cuh"
 
@@ -33,7 +38,9 @@ struct DpbParams {
   long long lddo, ldv;
   long long hsd, hsv;           // element offset of head h in do / v: DH, or a plane stride (see pv_gate_sm80.cuh)
   float* dbias32 = nullptr;     // fp32 dbias [NH L][L] (set: written instead of ``dbias``; the token DiT keeps its pair-bias gradient fp32)
-  float* dpart = nullptr;       // set: the S MODE -- dbias32 receives the raw dP = sum_a do v^T (fp32) and dpart [L / 128 x 2, NH L] the row sums of P dP per (key tile, warp column): D' = sum_j P dP, so that sum_j P (dP - D') = 0 exactly (the caller finishes dbias = P (dP - D'))
+  float* dpart = nullptr;       // set: the S MODE -- dbias32 receives the raw dP = sum_a do v^T (fp32) and dpart [L /
+                                // 128 x 2, NH L] the row sums of P dP per (key tile, warp column): D' = sum_j P dP, so
+                                // that sum_j P (dP - D') = 0 exactly (the caller finishes dbias = P (dP - D'))
 };
 
 template <class G>
@@ -159,8 +166,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) dpb_kernel(const DpbParams p
 
 namespace bo80 {
 
-// dd[a][h][i] = sum_d dO[h-th plane][a L + i][d] o[...][d]: the row term D of the bias-only attention's backward, one thread per (token, plane); head planes [S L][DH] bf16 one after the other
-// (``hs`` elements apart), S = A samples of L tokens each.
+// dd[a][h][i] = sum_d dO[h-th plane][a L + i][d] o[...][d]: the row term D of the bias-only attention's backward, one thread per (token,
+// plane); head planes [S L][DH] bf16 one after the other (``hs`` elements apart), S = A samples of L tokens each.
 template <int DH>
 __global__ void __launch_bounds__(128) delta_planes_kernel(const __nv_bfloat16* __restrict__ dO, const __nv_bfloat16* __restrict__ O, float* __restrict__ dd, int A, int L, int planes, long long hs) {
   const long long tokens = (long long)A * L;

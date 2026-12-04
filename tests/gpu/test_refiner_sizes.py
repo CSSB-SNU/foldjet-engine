@@ -1,11 +1,11 @@
 """FoldJet OpenDDE's structural-token refiner (5I28 n = 12 / 16: S = 2976 / 3968 tokens) at d_pair 384: TriangleAttention (12 heads) and
 AttentionPairBias (8 heads, the refiner's extra_pair_bias) on the ``cuda`` / ``triton`` backends.
 
-The float64 / float32 references do not fit at S (the accuracy measurer records those cases as skipped), so the refiner sizes are checked by a
-symmetry against the float32 reference at P = S / R: tiling the inputs R x R over the token axes leaves every P x P block of the output equal
-to the output at P (each query sees its P keys R times with the same logits: the softmax weights divide by R and the R copies sum back).
-The tolerance is the accuracy measurer's GREEN bound at P: ``max(err_pytorch, 8e-3)`` (the PyTorch reference at the case dtype against the
-float32 gold).
+The float64 / float32 references do not fit at S (the accuracy measurer records those cases as skipped), so the refiner sizes are checked by
+a symmetry against the float32 reference at P = S / R: tiling the inputs R x R over the token axes leaves every P x P block of the output
+equal to the output at P (each query sees its P keys R times with the same logits: the softmax weights divide by R and the R copies sum
+back). The tolerance is the accuracy measurer's GREEN bound at P: ``max(err_pytorch, 8e-3)`` (the PyTorch reference at the case dtype
+against the float32 gold).
 
 The row-blocked paths (the A100 wide inference ``sm80_wide.forward_rows`` and the module's ``_attention_rows`` for the Triton core) are also
 compared with the whole-pair calls at a small length, the thresholds lowered.
@@ -183,8 +183,8 @@ def _transition_rows(rows: int, step: int) -> list[tuple[int, int]]:
 @pytest.mark.parametrize("S", [2976, 3968])
 def test_transition_refiner_sizes_rows(backend: str, S: int) -> None:
     """Transition d_hidden 384 n 2 (master) at the refiner's pair rows (S^2: past one sm_80 launch's rows, the call is split): the module is
-    row-wise, so the float32 reference on the first / last rows and on both sides of each block boundary checks the whole call, at the measurer's
-    GREEN bound there. On A100 the cuda rows also equal (bitwise) one unsplit call on the same rows."""
+    row-wise, so the float32 reference on the first / last rows and on both sides of each block boundary checks the whole call, at the
+    measurer's GREEN bound there. On A100 the cuda rows also equal (bitwise) one unsplit call on the same rows."""
     from foldjet_engine.kernels.transition.cuda import fused_fwd_sm80, fused_wide_sm80
     from foldjet_engine.modules import Transition
 

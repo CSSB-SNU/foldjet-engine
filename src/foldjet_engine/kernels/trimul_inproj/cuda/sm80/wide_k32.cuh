@@ -1,17 +1,20 @@
-// wide_k32.cuh -- the fp32 (TF32 tensor-core) front, output side and front backward of the A100 "wide" TriMul: the math, the folds, the epilogues and the data flow
-// of wide_k1.cuh / wide_k3.cuh / wide_k1b.cuh with fp32 storage, TF32 MMAs (wide_gemm32.cuh) and fp32 accumulate; nothing is rounded to a narrower type (the product
-// of the gate is not rounded either: the fp32 reference has no bf16 rounding points).  The folded weights are TF32-rounded and their sums are taken over the rounded values.
+// wide_k32.cuh -- the fp32 (TF32 tensor-core) front, output side and front backward of the A100 "wide" TriMul: the math, the folds, the
+// epilogues and the data flow of wide_k1.cuh / wide_k3.cuh / wide_k1b.cuh with fp32 storage, TF32 MMAs (wide_gemm32.cuh) and fp32
+// accumulate; nothing is rounded to a narrower type (the product of the gate is not rounded either: the fp32 reference has no bf16 rounding
+// points).  The folded weights are TF32-rounded and their sums are taken over the rounded values.
 //
 //   k1w32   plane[pc, t] = sigmoid(g) p * m_i m_j      (fp32 planes [2 Hs, T] channel-major, staged 512-byte token rows)
 //   k3w32   y = z + ds sigmoid(g) p,  p' / g' optionally stored (fp32, the 0.5-scaled units)
-//   k1wb32  dpre = (dg, dp) in the packed-row order, token-major fp32 [T, ldd]; the plane gradient da is read straight from global (fp32: 8 tokens x 4 bytes = a 32-byte
+//   k1wb32  dpre = (dg, dp) in the packed-row order, token-major fp32 [T, ldd]; the plane gradient da is read straight from global (fp32: 8
+//   tokens x 4 bytes = a 32-byte
 //           sector per channel row, so no shared staging)
 #pragma once
 #include "wide_gemm32.cuh"
 
 namespace a100 {
 
-// ------------------------------------------------------------------------------------------------------------------------------------ k1w32
+// ------------------------------------------------------------------------------------------------------------------------------------
+// k1w32
 struct K1w32Params {
   const float* z;              // [T][D]
   const float* w1;             // [4 Hs][D] packed rows, TF32-rounded
@@ -69,7 +72,8 @@ __global__ void __launch_bounds__(128, 2) k1w32_kernel(const K1w32Params p) {
   tile_store16f<64, 128, 128, 16>(s0, p.planes + (size_t)(ntile * 64) * p.T + t0, p.T);
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------ k3w32
+// ------------------------------------------------------------------------------------------------------------------------------------
+// k3w32
 struct K3w32Params {
   const float* x;              // [Hc][T] contraction output, channel-major
   const float* z;              // [T][D]
@@ -120,8 +124,8 @@ __global__ void __launch_bounds__(256, 1) k3w32_kernel(const K3w32Params p) {
       ro[mt][rh] = a.y; mro[mt][rh] = a.x * a.y;
       ri[mt][rh] = b.y; mri[mt][rh] = b.x * b.y;
     }
-  // epilogue pass 1: o = p' (1 + tanh g') into the staged fp32 tile (no global load in this loop; training keeps the fragment pairs of p' and g'); pass 2 (as k3_residual_pass in
-  // wide_k3.cuh): y = z + [ds] o with coalesced 16-byte loads of z / ds
+  // epilogue pass 1: o = p' (1 + tanh g') into the staged fp32 tile (no global load in this loop; training keeps the fragment pairs of p'
+  // and g'); pass 2 (as k3_residual_pass in wide_k3.cuh): y = z + [ds] o with coalesced 16-byte loads of z / ds
   float2 wp[MT][NT][2], wg_[MT][NT][2];
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
@@ -179,7 +183,8 @@ __global__ void __launch_bounds__(256, 1) k3w32_kernel(const K3w32Params p) {
   if (p.ps != nullptr) { emit(wp, p.ps); emit(wg_, p.gs); }
 }
 
-// ----------------------------------------------------------------------------------------------------------------------------------- k1wb32
+// -----------------------------------------------------------------------------------------------------------------------------------
+// k1wb32
 struct K1wb32Params {
   const float* z;
   const float* w1;

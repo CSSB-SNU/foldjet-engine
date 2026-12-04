@@ -198,7 +198,8 @@ void atom_cond_fwd_single_sm90(const __grid_constant__ CUtensorMap mc,
 // rounding points):
 //   cn_k = rn(LayerNorm_{g_k}(c))  (weight only, eps 1e-5; the attention's and the transition's AdaLN, k = 1, 2)
 //   mod = [ s1 | bi1 | so | s2 | bi2 | st ]  bf16 [M, 768]:
-//     s1 = rn(sigmoid(rn(cn1 Wsc1^T + bsc1)))   bi1 = rn(cn1 Wbi1^T)   so = rn(sigmoid(rn(c Wos^T + bos)))   (attention: AdaLN scale / shift, output gate)
+//     s1 = rn(sigmoid(rn(cn1 Wsc1^T + bsc1)))   bi1 = rn(cn1 Wbi1^T)   so = rn(sigmoid(rn(c Wos^T + bos)))
+//       (attention: AdaLN scale / shift, output gate)
 //     s2 = rn(sigmoid(rn(cn2 Wsc2^T + bsc2)))   bi2 = rn(cn2 Wbi2^T)   st = rn(sigmoid(rn(c Wts^T + bts)))   (transition: the same)
 //   The module only ever uses the four scales through their sigmoids, so they leave as rn(sigmoid) (the same rounding points, and what
 //   autograd's sigmoid backward reads); the consumers (pre_fwd, post_fwd) then need no transcendental for them.
@@ -339,7 +340,8 @@ atom_cond_fwd_sm100(const __grid_constant__ CUtensorMap mc, const __grid_constan
       for (int e = 0; e < 8; ++e) gk[8 * kb + e] = __ldg(G + 64 * kb + 8 * ak + e);
     // epilogue: lane i addresses row fj = 16 wg + 8 ((i >> 3) & 1) + (i & 7) of channel group 8 (i >> 4) of a 16-lane half
     const uint32_t fj = (uint32_t)(16 * wg + 8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
-    float bias[3][4];                                                      // channel lb + 16 L + 8 h + lane / 4 of projection p: [p][2 L + h]
+    float bias[3][4];                                                      // channel lb + 16 L + 8 h + lane /
+                                                                           // 4 of projection p: [p][2 L + h]
 #pragma unroll
     for (int p = 0; p < 3; ++p)
 #pragma unroll
@@ -416,8 +418,8 @@ atom_cond_fwd_sm100(const __grid_constant__ CUtensorMap mc, const __grid_constan
       named_bar_sync(1 + wg, 128);
       if (qw == 0 && lane == 0) { mbar_arrive(&B.accfree[ab]); mbar_arrive(&B.ofull[ob]); }
     };
-    // The two warpgroups are staggered by half an iteration: warpgroup 0 runs tile T + 1's LayerNorm and then tile T's epilogue, warpgroup 1 tile
-    // T's epilogue and then tile T + 2's LayerNorm, so one's sigmoids (MUFU) overlap the other's row work.
+    // The two warpgroups are staggered by half an iteration: warpgroup 0 runs tile T + 1's LayerNorm and then tile T's epilogue, warpgroup
+    // 1 tile T's epilogue and then tile T + 2's LayerNorm, so one's sigmoids (MUFU) overlap the other's row work.
     if (wg == 1) {
       if (ntT > 0) xphase(0);
       if (ntT > 1) xphase(1);

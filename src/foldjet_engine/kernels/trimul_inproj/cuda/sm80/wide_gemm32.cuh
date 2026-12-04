@@ -1,12 +1,16 @@
-// wide_gemm32.cuh -- the TF32 sibling of wide_gemm.cuh: the GEMM tile of the A100 "wide" TriMul for fp32 operands (mma.sync m16n8k8 tf32 -> fp32 accumulate).
+// wide_gemm32.cuh -- the TF32 sibling of wide_gemm.cuh: the GEMM tile of the A100
+// "wide" TriMul for fp32 operands (mma.sync m16n8k8 tf32 -> fp32 accumulate).
 //
-// The data flow is the bf16 tile's: BK = 16 elements = the same 64-byte rows, a cp.async ring of ST stages, ldmatrix fragments (the 16-byte granule is 4 fp32; a k8 step
-// is two granules, so the A / B fragment addresses are the bf16 ones), one barrier per k-tile.  The tensor core reads the raw fp32 words and ignores the low 13 mantissa
-// bits (the hardware's TF32 truncation); the folded weights are pre-rounded to TF32 (wide_rows.cuh).
+// The data flow is the bf16 tile's: BK = 16 elements = the same 64-byte rows, a cp.async ring of ST stages, ldmatrix fragments (the 16-byte
+// granule is 4 fp32; a k8 step is two granules, so the A / B fragment addresses are the bf16 ones), one barrier per k-tile.  The tensor
+// core reads the raw fp32 words and ignores the low 13 mantissa bits (the hardware's TF32 truncation); the folded weights are pre-rounded
+// to TF32 (wide_rows.cuh).
 //
 //   A: AM = false  A[m][k] at A[m * lda + k]   (K-major rows: ldmatrix)
-//      AM = true   A[m][k] at A[k * lda + m]   (M-major, the channel-major contraction output): ldmatrix cannot transpose 32-bit words, so the fragments are four
-//                  32-bit shared loads per m16 tile; the rows (k) are swizzled so that the 4 k-rows x 8 tokens of a fragment load hit 32 distinct banks
+//      AM = true   A[m][k] at A[k * lda + m]   (M-major, the channel-major contraction output): ldmatrix cannot transpose 32-bit words, so
+//                                              the fragments are four
+//                  32-bit shared loads per m16 tile; the rows (k) are swizzled so that the 4 k-rows x 8 tokens of a fragment load hit 32
+//                  distinct banks
 //   B: always K-major rows B[n][k] at B[n * ldb + k]
 #pragma once
 #include "wide_gemm.cuh"
@@ -152,8 +156,10 @@ struct WTile32 {
   }
 };
 
-// ---- fp32 epilogue tiles (see tile_store16 in wide_gemm.cuh): a [ROWS][COLS] fp32 tile is staged in shared memory and leaves as 16-byte row stores.
-// ``stage_f1``: one word at (row, col), rows of COLS * 4 + 16 bytes (the channel-major planes: 32-bit stores of 8 tokens x 4 channels hit 32 banks);
+// ---- fp32 epilogue tiles (see tile_store16 in wide_gemm.cuh): a [ROWS][COLS]
+// fp32 tile is staged in shared memory and leaves as 16-byte row stores.
+// ``stage_f1``: one word at (row, col), rows of COLS * 4 + 16 bytes (the
+// channel-major planes: 32-bit stores of 8 tokens x 4 channels hit 32 banks);
 // ``stage_f2``: two adjacent columns as one 64-bit store, rows of COLS * 4 + 32 bytes (a half-warp's 8 x 4 pairs hit 32 banks).
 DEVI void stage_f1(uint32_t stg, int row, int col, int cols, float v) { sts32(stg + row * (cols * 4 + 16) + col * 4, __float_as_uint(v)); }
 DEVI void stage_f2(uint32_t stg, int row, int col, int cols, float a, float b) {

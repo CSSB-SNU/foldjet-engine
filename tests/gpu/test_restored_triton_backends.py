@@ -167,7 +167,8 @@ def test_bias_only_triangle_attention(starting, grad):
 @pytest.mark.parametrize("starting", [True, False])
 @pytest.mark.parametrize("grad", [False, True])
 def test_bias_only_triangle_attention_cuda(starting, grad):
-    """The ``"cuda"`` backend of the one-directional bias-only form (BidirectionalTriangleAttention's H100 / A100 kernels, one direction)."""
+    """The ``"cuda"`` backend of the one-directional bias-only form
+    (BidirectionalTriangleAttention's H100 / A100 kernels, one direction)."""
     cap = torch.cuda.get_device_capability()
     if cap not in ((9, 0), (8, 0)):
         pytest.skip("the bias-only cuda path is the H100 / A100 one")

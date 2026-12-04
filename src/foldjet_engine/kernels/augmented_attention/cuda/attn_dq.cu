@@ -28,7 +28,8 @@ using namespace tmn; using namespace tmn::sm90;
 #define NWG 3                    // consumer warpgroups: query rows per CTA = 64 NWG
 #endif
 #ifndef APB_KS
-#define APB_KS 1                     // key splits: APB_KS warpgroups per 64 query rows, each walking every APB_KS-th key block with its own dQ
+#define APB_KS 1                     // key splits: APB_KS warpgroups per 64 query rows, each
+                                     // walking every APB_KS-th key block with its own dQ
 #endif                           // accumulator (summed in shared memory at the end)
 #ifndef BLKSM
 #define BLKSM 1
@@ -83,7 +84,8 @@ constexpr int NCW = NWG * APB_KS;                // consumer warpgroups
 static_assert(APB_KS == 1 || FCLS == 1, "key splits do not combine with clusters");
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2F = 0.6931471805599453f;
-constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float division by a constant is a ~10-instruction routine
+constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float
+                                            // division by a constant is a ~10-instruction routine
 
 TMN_DEVI uint64_t dsw(uint32_t addr) { return smem_desc(addr, 16, 1024, 1); }          // K-major, 128-B swizzle
 TMN_DEVI uint64_t dmn(uint32_t base, int ks) { return smem_desc(base + ks * 2048, 16, 1024, 1); }   // MN-major, k-step = 16 rows

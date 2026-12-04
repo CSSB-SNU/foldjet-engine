@@ -8,9 +8,10 @@
 // Outputs: dX planes [CH][T]; A_o = d_o r_o (dW_o is then a long-K GEMM against the raw X plus rank-1 corrections, done by the host; dW_og
 // = d_g^T x_n needs no fold); d_g into the dx operand buffer; per-token (mu_o, r_o, mu_i, r_i).
 //
-// Structure (as K3): NG independent groups of 4 warps sharing the resident Wo' | Wog'; a group walks 32-token tiles; warp nw owns output channels
-// [32 nw, 32 nw + 32) for o / g and plane channels [CH/4 nw, CH/4 (nw + 1)) for dX.  LN statistics on the tensor cores (sum = x . 1, sum of
-// squares = Gram diagonal), K split over the 4 warps and exchanged.  The same o / g folds as K3: o = r (X . Wo'^T) - r mu s_o + b_o.
+// Structure (as K3): NG independent groups of 4 warps sharing the resident Wo' | Wog'; a group walks 32-token tiles; warp nw owns output
+// channels [32 nw, 32 nw + 32) for o / g and plane channels [CH/4 nw, CH/4 (nw + 1)) for dX.  LN statistics on the tensor cores (sum = x .
+// 1, sum of squares = Gram diagonal), K split over the 4 warps and exchanged.  The same o / g folds as K3: o = r (X . Wo'^T) - r mu s_o +
+// b_o.
 #pragma once
 #include <type_traits>
 #include "sm80_common.cuh"
@@ -133,7 +134,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) b1_kernel(const B1Params p) {
       default: partial(f, std::integral_constant<int, 3 * NQ>{}, std::integral_constant<int, NQ>{}, ps); break;
     }
   };
-  // exchange 2-value partials (held by lane q == g8 / 2 when diag, or any lane) of the 4 warps; returns the group sums of this thread's 4 rows
+  // exchange 2-value partials (held by lane q == g8 / 2 when diag, or any
+  // lane) of the 4 warps; returns the group sums of this thread's 4 rows
   auto exchange = [&](float (&ps)[2][2][2], int which, bool diag_lane_only, float (&sum)[2][2][2]) {
     float* base = sSt + which * (4 * 64);
     if (diag_lane_only ? (q == (g8 >> 1)) : (q == 0)) {
@@ -178,7 +180,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) b1_kernel(const B1Params p) {
     const int tile = gfirst + it * gstride;
     const int t0 = tile * BM;
     // ================= X: statistics and o (warp's 32 output channels) =================
-    // dy (and the dropout scale) of this thread's (row, output) pairs: issued now, consumed at d_o, so the DRAM latency hides under the X / z work
+    // dy (and the dropout scale) of this thread's (row, output) pairs: issued
+    // now, consumed at d_o, so the DRAM latency hides under the X / z work
     uint32_t dyr[2][2][4], dsr[2][2][4];
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
@@ -327,7 +330,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) b1_kernel(const B1Params p) {
       for (int kq = 0; kq < CQ / 16; ++kq) {
         uint32_t f[4];
         ldsm_x4_t(f, sX_u + b1_swz64(nw * CQ + 16 * kq + kx, 2 * mt + (mi & 1)));
-        // A-fragment regs: 0 (row g8, k 2q..) 1 (row g8+8, k 2q..) 2 (row g8, k 8 + 2q..) 3 (row g8+8, k 8 + 2q..) == C layout of n8 tiles 2kq, 2kq+1
+        // A-fragment regs: 0 (row g8, k 2q..) 1 (row g8+8, k 2q..) 2 (row g8, k
+        // 8 + 2q..) 3 (row g8+8, k 8 + 2q..) == C layout of n8 tiles 2kq, 2kq+1
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {         // n8 tile 2 kq + hh
           const uint32_t va = f[2 * hh], vb = f[2 * hh + 1];

@@ -1,17 +1,19 @@
 // bo_logits_sm100.cu -- the exact-fp32 pair-bias LOGITS of the bias-only token DiT's hoist for bf16 pair rows, sm_100a (tcgen05):
 //
-//   logits[h, r] = sum_c W'[h, c] LN0(x[r])[c]            W' = W diag(gamma) fp32 [16, CP], x [R, CP] bf16, CP = 128 or 256, R a multiple of 128
+//   logits[h, r] = sum_c W'[h, c] LN0(x[r])[c]            W' = W diag(gamma) fp32 [16, CP], x [R, CP] bf16, CP = 128 or 256, R a multiple
+//                                                         of 128
 //
-// A bf16 row is an exact operand, so for a row with |mean| <= std / 2 the logit is rs (sum_c W'_c x_c - mean sum_c W'_c): x (bf16, exact) times W' split into
-// three bf16 pieces (hi + mid + lo: 24 bits, the fp32 weight) on the bf16 tensor core -- every product exact in fp32, one accumulator per 64-column slab, the
-// slabs and pieces added in fp32 (smallest first) in the epilogue -- and the mean term from sum_c W'_c in fp64. The mean-subtraction cancels harmlessly there. A row
-// with a larger mean (|mean| > std / 2) takes the LN0-first path on the FMA pipe (the row's exact fp32 LN0 values, fp32 products): the error class of the exact
-// FMA GEMM in both cases (tests/gpu/test_bias_only_fp32_logits.py). The row statistics (two exact passes over the row in shared memory) are written as (mean, rstd)
-// when asked (the training backward's input).
+// A bf16 row is an exact operand, so for a row with |mean| <= std / 2 the logit is rs (sum_c W'_c x_c - mean sum_c W'_c): x (bf16, exact)
+// times W' split into three bf16 pieces (hi + mid + lo: 24 bits, the fp32 weight) on the bf16 tensor core -- every product exact in fp32,
+// one accumulator per 64-column slab, the slabs and pieces added in fp32 (smallest first) in the epilogue -- and the mean term from sum_c
+// W'_c in fp64. The mean-subtraction cancels harmlessly there. A row with a larger mean (|mean| > std / 2) takes the LN0-first path on the
+// FMA pipe (the row's exact fp32 LN0 values, fp32 products): the error class of the exact FMA GEMM in both cases
+// (tests/gpu/test_bias_only_fp32_logits.py). The row statistics (two exact passes over the row in shared memory) are written as (mean,
+// rstd) when asked (the training backward's input).
 //
-// A work item is a tile of 128 rows (TMA: CP / 64 slabs of [128 rows][64 cols] SW128 = one stage); M 128 x N 48 (3 pieces x 16 heads) x K 16 MMAs, one TMEM
-// accumulator per slab, two accumulator buffers. Warps: 0 TMA producer, 1 MMA, 2 TMEM allocator, 4-7 epilogue (one row a thread), 8-11 the row statistics
-// (one row a thread, a tile ahead of the epilogue, through a two-slot shared ring).
+// A work item is a tile of 128 rows (TMA: CP / 64 slabs of [128 rows][64 cols] SW128 = one stage); M 128 x N 48 (3 pieces x 16 heads) x K
+// 16 MMAs, one TMEM accumulator per slab, two accumulator buffers. Warps: 0 TMA producer, 1 MMA, 2 TMEM allocator, 4-7 epilogue (one row a
+// thread), 8-11 the row statistics (one row a thread, a tile ahead of the epilogue, through a two-slot shared ring).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;

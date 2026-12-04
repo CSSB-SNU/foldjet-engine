@@ -40,18 +40,18 @@ using namespace s100;
 #define NHEAD 16
 #endif
 #ifndef KPERM
-#define KPERM 0                          // -DKPERM=1 (AttentionPairBias fp32): the bias tile's keys come in apb_rows' pair_bias32_fwd order --
-#endif                                   // position p of each group of 8 holds key kperm8(p) -- and are added to their own key's logit
+#define KPERM 0                          // -DKPERM=1 (AttentionPairBias fp32): the bias tile's keys come in apb_rows' pair_bias32_fwd order
+#endif                                   // -- position p of each group of 8 holds key kperm8(p) -- and are added to their own key's logit
 static_assert(DHP == 64 || DHP == 48 || DHP == 32, "TF32 head width 64, 48 or 32");
 // the key whose bias sits at position p of the bias tile (a permutation within each group of 8 keys; identity without KPERM)
 __host__ __device__ constexpr int bias_key(int p) { return KPERM ? p - (p & 7) + 4 * ((p & 7) & 1) + ((p & 7) >> 1) : p; }
-// -DQPAIR=1 (one sample, 2026-11-17 part 3): a work item is (head, pair of 128-query tiles m0, m0 + 128) sharing its k / v^T blocks, as
+// -DQPAIR=1 (one sample): a work item is (head, pair of 128-query tiles m0, m0 + 128) sharing its k / v^T blocks, as
 // attn_inf.cu's -DQPAIR -- the sample-pair schedule computed a dropped partner sample at A = 1 (half of every item). A stage holds k and
 // v^T once and two bias tiles; at 48 wide that is 44 KB, so the build keeps two stages (three: 229 KB).
 #ifndef QPAIR
 #define QPAIR 0
 #endif
-// -DKSPLIT=1 (with QPAIR; 2026-11-17, AttentionPairBias part 7, for the token DiT's one-sample fp32 steps that had 12-24 work items): the
+// -DKSPLIT=1 (with QPAIR, for the token DiT's one-sample fp32 steps that had 12-24 work items): the
 // key axis is split into NS equal chunks of 32-key blocks (NS divides ceil(L / 32)), a work item is (head, tile pair, chunk), and the item
 // leaves its chunk's normalised partial o (fp32, maps mpa / mpb: [W, L, NS]) and partial LSE (log2 units, LSEP [NS][NHEAD][L]) instead of
 // the gated o (no g tile is loaded); apb_rows_sm100's ksplit_combine32 merges the chunks in chunk order, gates and writes o over q.
@@ -59,7 +59,7 @@ __host__ __device__ constexpr int bias_key(int p) { return KPERM ? p - (p & 7) +
 #define KSPLIT 0
 #endif
 static_assert(!KSPLIT || QPAIR, "the key split is built for the query-tile pairs");
-// -DVMN=1 (2026-11-18, token DiT part 8, several samples): v arrives as a column view of the q | k | v | g GEMM output (keys as rows) and
+// -DVMN=1 (token DiT, several samples): v arrives as a column view of the q | k | v | g GEMM output (keys as rows) and
 // PV reads it MN-major from 32-column atoms in the 128-B swizzle with 32-B atomicity (as attn_fwd_tf32.cu): no v^T GEMM. The 48-wide
 // tile is two atoms (8 KB; the second atom half used), so the 16 x 48 build keeps two stages. Default 0: the v^T build of before.
 #ifndef VMN
@@ -252,7 +252,8 @@ augattn_inf_tf32_sm100(const __grid_constant__ CUtensorMap mqa, const __grid_con
       if (++n == nb) { n = 0; ++li; }
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------ softmax of sample a0 + w, one query row per thread
+    // ------------------------------------------------------------------------------------
+    // softmax of sample a0 + w, one query row per thread
     setmaxnreg_inc<224>();
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);

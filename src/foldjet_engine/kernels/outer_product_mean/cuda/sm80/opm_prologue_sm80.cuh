@@ -1,16 +1,19 @@
-// opm_prologue_sm80.cuh -- OuterProductMean forward, front: LayerNorm of the MSA rows and the left / right projections, written straight into the s-major
-// operands of the outer-product GEMM.
+// opm_prologue_sm80.cuh -- OuterProductMean forward, front: LayerNorm of the MSA rows and the left / right projections, written straight
+// into the s-major operands of the outer-product GEMM.
 //
-//   y[s, i, :]  = bf16( LN(m[s, i, :]) )                          fp32 statistics, affine, one rounding (the module's bf16 LayerNorm output)
+//   y[s, i, :]  = bf16( LN(m[s, i, :]) )                          fp32 statistics, affine, one rounding (the module's bf16 LayerNorm
+//                                                                 output)
 //   a[s, i, c]  = bf16( y . Wl[c, :] ) * mask[s, i]               (and b with Wr)  -- the module's `left` / `right`
-//   A[s, i * 32 + c] = a[s, i, c],  B[s, j * 32 + e] = b[s, j, e]         both [S, L * 32] bf16 (a token's 32 channels are 64 contiguous bytes)
+//   A[s, i * 32 + c] = a[s, i, c],  B[s, j * 32 + e] = b[s, j, e]         both [S, L * 32] bf16 (a token's 32 channels are 64 contiguous
+//                                                                         bytes)
 //
-// so that O = A^T B (one cuBLAS call, K = S: the NT-class kernels, the fastest of the four operand layouts on this card) is the grouped outer product
-// O[(i, c), (j, e)] = sum_s a[s, i, c] b[s, j, e].  A CTA loops over tiles of one MSA row s x 128 consecutive tokens (8 warps x 16 tokens: the tile is one contiguous
-// block of m, of A, of B and of the statistics); the next tile's rows arrive by cp.async into a second buffer while the current one is processed.  The LayerNorm runs
-// on the A fragments of the projection (ldmatrix, quad shuffles) and leaves y in registers; the two projections are one mma.sync product with the 64 stacked weight
-// rows [Wl; Wr] as the B operand (n = channel), so a warp's accumulators are [16 tokens x 64 channels]: masked, rounded to bf16, staged as 64-byte token rows and stored
-// as contiguous 16-byte vectors.  Training saves the LayerNorm statistics (mean, rstd).
+// so that O = A^T B (one cuBLAS call, K = S: the NT-class kernels, the fastest of the four operand layouts on this card) is the grouped
+// outer product O[(i, c), (j, e)] = sum_s a[s, i, c] b[s, j, e].  A CTA loops over tiles of one MSA row s x 128 consecutive tokens (8 warps
+// x 16 tokens: the tile is one contiguous block of m, of A, of B and of the statistics); the next tile's rows arrive by cp.async into a
+// second buffer while the current one is processed.  The LayerNorm runs on the A fragments of the projection (ldmatrix, quad shuffles) and
+// leaves y in registers; the two projections are one mma.sync product with the 64 stacked weight rows [Wl; Wr] as the B operand (n =
+// channel), so a warp's accumulators are [16 tokens x 64 channels]: masked, rounded to bf16, staged as 64-byte token rows and stored as
+// contiguous 16-byte vectors.  Training saves the LayerNorm statistics (mean, rstd).
 #pragma once
 #include "sm80_common.cuh"
 
@@ -33,13 +36,15 @@ struct PrologueParams {
 };
 
 template <int CM, int NB> struct PrologueCfg {                              // NB: m tile buffers (the prefetch runs NB - 1 tiles ahead)
-  // d_msa 256: 64 tokens (4 warps x 16) per tile, so that two 32 KiB m buffers, the 32 KiB weights and the staging fit (128 tokens would take 176 KiB)
+  // d_msa 256: 64 tokens (4 warps x 16) per tile, so that two 32 KiB m buffers,
+  // the 32 KiB weights and the staging fit (128 tokens would take 176 KiB)
 #ifdef MWE_SM120   // 99 KiB: d_msa 128 on 64 tokens, d_msa 256 on 32 (every prefetch depth fits)
   static constexpr int NTOK = CM == 256 ? 32 : (CM == 128 ? 64 : 128), NTHR = 2 * NTOK, NCH = CM / 8;
 #else
   static constexpr int NTOK = CM == 256 ? 64 : 128, NTHR = 2 * NTOK, NCH = CM / 8;   // 16-byte chunks per m row
 #endif
-  static constexpr int MB = NTOK * CM * 2, WB = 64 * CM * 2, OB = 2 * NTOK * 64;   // one m tile, stacked weights, the staged a | b tiles ([128][32] bf16 each)
+  static constexpr int MB = NTOK * CM * 2, WB = 64 * CM * 2, OB = 2 * NTOK * 64;   // one m tile, stacked weights, the staged
+                                                                                   // a | b tiles ([128][32] bf16 each)
   static constexpr int SMEM = NB * MB + WB + OB + 2 * CM * 4;
   static_assert(CM == 64 || CM == 128 || CM == 256, "d_msa");
   static_assert(NB >= 2 && NB <= 4, "buffers");
@@ -67,18 +72,21 @@ __global__ void __launch_bounds__(PrologueCfg<CM, NB>::NTHR, NMINB) opm_prologue
   float* sgb = reinterpret_cast<float*>(smem + NB * C::MB + C::WB + C::OB);                  // gamma [CM], beta [CM]
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, q = lane & 3;
 
-  for (int u = tid; u < 64 * C::NCH; u += C::NTHR) {                                          // the stacked weights [Wl; Wr] -> shared memory (swizzled rows)
+  for (int u = tid; u < 64 * C::NCH; u += C::NTHR) {                                          // the stacked weights [Wl; Wr] ->
+                                                                                              // shared memory (swizzled rows)
     const int row = u / C::NCH, ch = u % C::NCH;
     cp_async16(sw + swzn<C::NCH>(row, ch), (row < 32 ? p.wl + row * CM : p.wr + (row - 32) * CM) + ch * 8);
   }
   for (int k = tid; k < CM; k += C::NTHR) { sgb[k] = p.lnw[k]; sgb[CM + k] = p.lnb[k]; }
 #pragma unroll
-  for (int j = 0; j < NB - 1; ++j) {                                                          // the first NB - 1 tiles (group 0 also carries the weights)
+  for (int j = 0; j < NB - 1; ++j) {                                                          // the first NB - 1 tiles (group
+                                                                                              // 0 also carries the weights)
     if (blockIdx.x + j * gridDim.x < p.ntile) pl_load<CM, NB>(p, sm0 + j * C::MB, blockIdx.x + j * gridDim.x, tid);
     cp_async_commit();
   }
 
-  // the tile's mask bytes (one per token, 128 B) are fetched one tile ahead into a register of the first NTOK threads, so that no global load sits in front of the barrier
+  // the tile's mask bytes (one per token, 128 B) are fetched one tile ahead into a register
+  // of the first NTOK threads, so that no global load sits in front of the barrier
   auto fetch = [&](int tl2) -> uint32_t {                                                      // 0 for padded tokens, 1 without a mask
     if (tid >= C::NTOK || tl2 >= p.ntile) return 0u;
     const int i2 = (tl2 % p.nti) * C::NTOK + tid;
@@ -90,7 +98,8 @@ __global__ void __launch_bounds__(PrologueCfg<CM, NB>::NTHR, NMINB) opm_prologue
 #pragma unroll 1
   for (int tl = blockIdx.x, buf = 0; tl < p.ntile; tl += gridDim.x, buf = buf + 1 == NB ? 0 : buf + 1) {
     const int s = tl / p.nti, i0 = (tl % p.nti) * C::NTOK;
-    const int nx = tl + (NB - 1) * gridDim.x;                                                 // prefetch into the buffer that was consumed last
+    const int nx = tl + (NB - 1) * gridDim.x;                                                 // prefetch into the buffer
+                                                                                              // that was consumed last
     if (nx < p.ntile) pl_load<CM, NB>(p, sm0 + (buf == 0 ? NB - 1 : buf - 1) * C::MB, nx, tid);
     cp_async_commit();
     if (tid < C::NTOK) smask[tid] = (uint8_t)mk;
@@ -152,7 +161,8 @@ __global__ void __launch_bounds__(PrologueCfg<CM, NB>::NTHR, NMINB) opm_prologue
       }
     }
 
-    // ---- the projection biases (RoseTTAFold3), before the mask and the one rounding (the reference's biased projection, masked rows lose it too)
+    // ---- the projection biases (RoseTTAFold3), before the mask and the one
+    // rounding (the reference's biased projection, masked rows lose it too)
     if (p.bl != nullptr) {
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {

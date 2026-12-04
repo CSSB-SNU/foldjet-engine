@@ -79,8 +79,8 @@ DEVI void st_async_v2f(uint32_t addr, uint32_t bar, uint32_t rank, float a, floa
 // accessing the same chunk of 32 consecutive rows spreads over the banks
 DEVI uint32_t swz16(uint32_t L) { return ((L >> 3) << 7) | (((L & 7u) ^ ((L >> 3) & 7u)) << 4); }
 // byte offset of 16-byte chunk c of row r in a CHUNK-MAJOR receive area ([chunk][128 rows] x 16 B): the lanes of a warp are consecutive
-// rows, so one st.async / ld.shared instruction covers one contiguous 512-B run (round 3 part 17, -DCHM=1; the SWA agent's measured
-// ~16 B/clk per SM for coalesced runs against ~10 B/clk for 32 scattered 16-B chunks, docs/b200/atom-dit.md part 15)
+// rows, so one st.async / ld.shared instruction covers one contiguous 512-B run (-DCHM=1; the SWA agent's measured
+// ~16 B/clk per SM for coalesced runs against ~10 B/clk for 32 scattered 16-B chunks, docs/b200/atom-dit.md)
 DEVI uint32_t chm16(uint32_t c, uint32_t r) { return (c * 128u + r) << 4; }
 // bulk copy of `bytes` from this CTA's shared memory to CTA `rank`'s (same offsets), completing on its barrier `bar`
 DEVI void dsm_bulk(uint32_t dst, uint32_t src, uint32_t bytes, uint32_t bar, uint32_t rank) {

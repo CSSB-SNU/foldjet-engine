@@ -107,7 +107,8 @@ def test_adaln_inference_wide(monkeypatch, nx, dtype) -> None:
         torch.backends.cuda.matmul.allow_tf32 = tf32
         try:
             with torch.no_grad():
-                _same_with_wide(monkeypatch, lambda t: [adaln_inference(*t, 1e-5, 1e-5)], [x, cond, lnw, sw, sb, bw])  # pyright: ignore[reportCallIssue]
+                # pyright: ignore[reportCallIssue]
+                _same_with_wide(monkeypatch, lambda t: [adaln_inference(*t, 1e-5, 1e-5)], [x, cond, lnw, sw, sb, bw])
         finally:
             torch.backends.cuda.matmul.allow_tf32 = False
             monkeypatch.undo()
@@ -127,7 +128,8 @@ def test_adaln_train_wide(monkeypatch, nx, mode) -> None:
     sb = _randn(nx, grad=True)
     training.set_forward_mode(mode)
     try:
-        _same_with_wide(monkeypatch, lambda t: [training.adaln_train(*t, 1e-5, 1e-5)], [x, cond, lnw, sw, sb, bw])  # pyright: ignore[reportCallIssue]
+        # pyright: ignore[reportCallIssue]
+        _same_with_wide(monkeypatch, lambda t: [training.adaln_train(*t, 1e-5, 1e-5)], [x, cond, lnw, sw, sb, bw])
     finally:
         training.set_forward_mode("auto")
 

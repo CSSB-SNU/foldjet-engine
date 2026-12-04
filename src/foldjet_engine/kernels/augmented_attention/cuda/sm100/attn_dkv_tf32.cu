@@ -23,7 +23,7 @@ using namespace s100;
 
 #ifndef DET
 #define DET 0                            // 1: dK / dV accumulated in block order: the issuer of block G waits for the other issuer's
-#endif                                   // accumulating MMAs of block G - 1 (bitwise repeatable; AttentionPairBias builds it, 2026-11-17)
+#endif                                   // accumulating MMAs of block G - 1 (bitwise repeatable; AttentionPairBias builds it)
 #ifndef PP
 #define PP 1                             // the two dS warpgroups take turns on the exponentials (named bars 3, 4)
 #endif
@@ -306,7 +306,8 @@ augattn_dkv_tf32_sm100(const __grid_constant__ CUtensorMap mqa, const __grid_con
         tc_fence_before();
         __syncwarp();
         if (lane == 0) mbar_arrive(&B.acc_free);
-        if (DQZ) {                                                         // zero this tile of dQ for attn_dqb_tf32's reductions (it runs next)
+        if (DQZ) {                                                         // zero this tile of dQ for attn_dqb_tf32's
+                                                                           // reductions (it runs next)
           constexpr int C4 = DH / 4;                                       // 128 rows x C4 float4, lanes along rows, half per warpgroup
           float4* zq = reinterpret_cast<float4*>(DQZ + ((size_t)a * L + k0) * ldq + head * DH);   // dQ rows: ldq floats apart
 #pragma unroll

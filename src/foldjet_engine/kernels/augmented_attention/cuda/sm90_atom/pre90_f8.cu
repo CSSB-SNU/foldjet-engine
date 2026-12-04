@@ -35,8 +35,8 @@ DEVI void adaln_half8(Tile& c, const T* p, int ld, int scol, int bcol, const flo
 #endif
 
 // KQLN (same math as pre90.cu's kq_ln_unit): the two 64-column units of q (mat 0) or k (mat 2) are held in registers; at the second,
-// LN(.) w + b of the whole row is stored for both halves (kq = [wq | bq | wk | bk] fp32 [4][128]). -> true: the unit is done. The grid splits
-// the units over at most 4 CTAs per tile, so both units of q (and of k) sit in one CTA.
+// LN(.) w + b of the whole row is stored for both halves (kq = [wq | bq | wk | bk] fp32 [4][128]). -> true: the unit is done. The grid
+// splits the units over at most 4 CTAs per tile, so both units of q (and of k) sit in one CTA.
 DEVI bool kq_ln_unit8(Tile& hold, float (*v)[4], int mat, int h, const float* kq, float kq_eps, T* dst, size_t row0, int g, int t) {
   if (mat != 0 && mat != 2) return false;
 #pragma unroll

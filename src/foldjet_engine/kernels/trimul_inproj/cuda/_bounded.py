@@ -12,6 +12,7 @@ accumulates each output in fp32 over the same k tiles in the same order; tests/g
 H100: the same skip on a CUTLASS 3 sm_90 GEMM with a bounded tile scheduler measured 1.04-1.06x of cuBLAS at the GEMM level on a few
 cells, but 0.96-0.98x at the module level unpadded, so H100 keeps cuBLAS (the work is on branch mask-skip-trimul-h100-wip).
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda._bounded.md
 
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ def _ext_sm80():
     )
 
 
-#: (planes, n, mode: 0 outgoing a b^T / 1 incoming a^T b) -> (config, log tile) of ``sm80/contract_bounded.cu``. A100, 2026-11-13 / 14
+#: (planes, n, mode: 0 outgoing a b^T / 1 incoming a^T b) -> (config, log tile) of ``sm80/contract_bounded.cu``. A100
 #: (tools/bench/contract_bounded_sm80.py, two runs; unpadded median ratio vs torch.bmm, then the L // 8 and L // 4 padded ratios). Only
 #: the cells within 1 % of cuBLAS or faster: L <= 1536 measured 0.91-0.99 (cuBLAS's ampere 128x128x32 x5 kernel stays ahead there), as
 #: did the outgoing d 256 / 384 cells at L 2048 (0.97-0.99). A cell absent here keeps cuBLAS (no skip).

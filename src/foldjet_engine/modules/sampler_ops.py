@@ -1,8 +1,10 @@
-"""The diffusion sampler's glue ops: ``AugmentNoise`` (the pre-denoiser part of a step), ``AlignEuler`` (the post-denoiser part) and ``PoolAtoms`` (the atom encoder's pooling).
+"""The diffusion sampler's glue ops: ``AugmentNoise`` (the pre-denoiser part of a step), ``AlignEuler`` (the post-denoiser part) and
+``PoolAtoms`` (the atom encoder's pooling).
 
-Each is a :class:`~foldjet_engine.modules.primitives.BackendModule` without parameters, eval only (no autograd) except ``PoolAtoms``, whose kernels have a backward in ``x``; ``_forward_pytorch`` (the dense references of
-``modules.functional``: ``augment_noise`` / ``align_euler`` / ``pool_atoms``) is the source of truth. The kernels (``kernels/sampler_ops``) replace ~100 small torch ops of
-a step by a few launches; the churn arithmetic stays on device scalars (no host read), the random numbers are drawn by the caller.
+Each is a :class:`~foldjet_engine.modules.primitives.BackendModule` without parameters, eval only (no autograd) except ``PoolAtoms``, whose
+kernels have a backward in ``x``; ``_forward_pytorch`` (the dense references of ``modules.functional``: ``augment_noise`` / ``align_euler``
+/ ``pool_atoms``) is the source of truth. The kernels (``kernels/sampler_ops``) replace ~100 small torch ops of a step by a few launches;
+the churn arithmetic stays on device scalars (no host read), the random numbers are drawn by the caller.
 """
 
 from typing import ClassVar
@@ -16,7 +18,8 @@ from foldjet_engine.modules.primitives import BackendModule, random_input
 
 
 def _cuda_h100(device: torch.device) -> str | None:
-    """Why the hand-written CUDA kernels cannot run on ``device`` (they are built for the H100, sm_90a, the A100, sm_80, the RTX 5090, sm_120a: the sm_80 source, and the B200, sm_100a: the H100 source), or ``None``."""
+    """Why the hand-written CUDA kernels cannot run on ``device`` (they are built for the H100, sm_90a, the A100, sm_80, the RTX 5090,
+    sm_120a: the sm_80 source, and the B200, sm_100a: the H100 source), or ``None``."""
     if device.type != "cuda":
         return "the kernels run on CUDA tensors only"
     cc = _devcap(device)
@@ -45,7 +48,8 @@ def _first(*reasons: str | None) -> str | None:
 
 
 def _coords_scene(length: int, samples: int, device, generator, dtype) -> tuple:
-    """``(coords [B, N, 3], mask [N])``: independent Gaussian clouds (sigma 10 A) around the point (3, 3, 3), the last quarter of the atoms padding (mask 0)."""
+    """``(coords [B, N, 3], mask [N])``: independent Gaussian clouds (sigma 10 A) around the point (3, 3, 3), the last quarter of the atoms
+    padding (mask 0)."""
     coords = random_input((samples, length, 3), dtype=dtype, device=device, generator=generator, scale=10.0) + 3
     mask = (torch.arange(length, device=device) < (length * 3) // 4).to(dtype)
     return coords, mask
@@ -59,11 +63,14 @@ class AugmentNoise(BackendModule):
 
     ``forward(coords, mask, rv, tr, noise, sigma, sigma_next)``:
 
-    * ``coords`` ``[B, N, 3]`` -- ``B`` samples of one structure of ``N`` atoms; ``mask`` ``[N]`` -- resolved atoms (the weights of the centre);
-    * ``rv`` ``[B, 2, 3]`` -- two random vectors per sample (the rigid motion's frame); ``tr`` ``[B, 3]`` -- the translation; ``noise`` ``[B, N, 3]``;
+    * ``coords`` ``[B, N, 3]`` -- ``B`` samples of one structure of ``N`` atoms; ``mask`` ``[N]`` -- resolved atoms (the weights of the
+      centre);
+    * ``rv`` ``[B, 2, 3]`` -- two random vectors per sample (the rigid motion's frame); ``tr`` ``[B, 3]`` -- the translation; ``noise``
+      ``[B, N, 3]``;
     * ``sigma`` / ``sigma_next`` ``[]`` -- device scalars: the noise level now and of the next step.
 
-    Returns ``(noisy [B, N, 3], sc [2])``, ``sc = (sigma_hat, noise magnitude)`` (what :class:`AlignEuler` reads). fp32 (fp64 for the gold run).
+    Returns ``(noisy [B, N, 3], sc [2])``, ``sc = (sigma_hat, noise magnitude)`` (what :class:`AlignEuler` reads). fp32 (fp64 for the gold
+    run).
 
     Parameters
     ----------
@@ -72,10 +79,11 @@ class AugmentNoise(BackendModule):
     gamma, gamma_min, sigma_min, sigma_max, noise_scale, variance_floor, clamp
         The churn of the sampler (defaults: AlphaFold 3). ``clamp`` clamps the variance at ``variance_floor``.
     backend : str
-        See :class:`BackendModule`. ``"cuda"``: the sm_90a kernels (``kernels/sampler_ops/cuda``, H100), as opaque ops. ``"triton"``: the portable Triton
-        kernels (``kernels/sampler_ops/triton``), any CUDA card, bitwise reproducible. Both need fp32 CUDA tensors.
+        See :class:`BackendModule`. ``"cuda"``: the sm_90a kernels (``kernels/sampler_ops/cuda``, H100), as opaque ops. ``"triton"``: the
+        portable Triton kernels (``kernels/sampler_ops/triton``), any CUDA card, bitwise reproducible. Both need fp32 CUDA tensors.
     """
 
+    # history: docs/version_history/modules.sampler_ops.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch", "cuda", "triton")
@@ -83,9 +91,7 @@ class AugmentNoise(BackendModule):
         "cuda:a100_sm80": 3,
         "cuda:5090_sm120": 1,
         "cuda:b200_sm100": 2,
-    }  # 2026-11-10: sm_80 paths; 3 (2026-11-11): small launches (B * C * N <= 2^18 atom reads) as one kernel; 2026-11-12: the sm_120a build;
-    # cuda:b200_sm100 1 (2026-11-16): the sm_100a build of the H100 source (sampler_ops.cu)
-    # cuda:b200_sm100 2 (2026-11-17, round 3): one thread-block-cluster kernel a call (sampler_ops_sm100.cu augment_noise_cl_k; was 2 kernels)
+    }
 
     def __init__(
         self,
@@ -117,8 +123,9 @@ class AugmentNoise(BackendModule):
         return augment_noise(coords, mask, rv, tr, noise, sigma, sigma_next, **self.churn)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
-        """``samples`` samples of one structure of ``length`` atoms (a Gaussian cloud around an offset origin, the last quarter padding), random frame vectors,
-        translations and noise, ``sigma = 2``, ``sigma_next = 1.5`` (inside the EDM window and above ``gamma_min``)."""
+        """``samples`` samples of one structure of ``length`` atoms (a Gaussian cloud around an offset origin, the last quarter padding),
+        random frame vectors, translations and noise, ``sigma = 2``, ``sigma_next = 1.5`` (inside the EDM window and above
+        ``gamma_min``)."""
         coords, mask = _coords_scene(length, samples, device, generator, dtype)
         return {
             "coords": coords,
@@ -165,22 +172,26 @@ class AugmentNoise(BackendModule):
 
 
 class AlignEuler(BackendModule):
-    """The post-denoiser part of one sampler step: the Euler update from ``noisy`` Kabsch-aligned onto the denoiser's ``denoised`` (weights ``mask``)::
+    """The post-denoiser part of one sampler step: the Euler update from ``noisy`` Kabsch-aligned onto the denoiser's ``denoised`` (weights
+    ``mask``)::
 
         aligned   = Kabsch(noisy -> denoised) (centred on each set's mask-weighted centre, rotation by Horn's quaternion method)
         direction = (aligned - denoised) / sigma_hat;      out = aligned + step_scale * (sigma_next - sigma_hat) * direction
 
-    ``forward(noisy, denoised, mask, sc, sigma_next)``: ``noisy`` / ``denoised`` ``[B, N, 3]``, ``mask`` ``[N]``, ``sc`` ``[>= 2]`` with ``sigma_hat = sc[0]`` (the
-    second output of :class:`AugmentNoise`), ``sigma_next`` ``[]``. Returns the updated coordinates ``[B, N, 3]``. fp32 (fp64 for the gold run).
+    ``forward(noisy, denoised, mask, sc, sigma_next)``: ``noisy`` / ``denoised`` ``[B, N, 3]``, ``mask`` ``[N]``, ``sc`` ``[>= 2]`` with
+    ``sigma_hat = sc[0]`` (the second output of :class:`AugmentNoise`), ``sigma_next`` ``[]``. Returns the updated coordinates
+    ``[B, N, 3]``. fp32 (fp64 for the gold run).
 
     Parameters
     ----------
     step_scale : float
         The sampler's step scale (AlphaFold 3: 1.5).
     backend : str
-        See :class:`BackendModule`. ``"cuda"``: the sm_90a kernels (H100); ``"triton"``: the portable kernels (any CUDA card). Both need fp32 CUDA tensors.
+        See :class:`BackendModule`. ``"cuda"``: the sm_90a kernels (H100); ``"triton"``: the portable kernels (any CUDA card). Both need
+        fp32 CUDA tensors.
     """
 
+    # history: docs/version_history/modules.sampler_ops.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch", "anthropic", "cuda", "triton")
@@ -188,10 +199,7 @@ class AlignEuler(BackendModule):
         "cuda:a100_sm80": 2,
         "cuda:5090_sm120": 1,
         "cuda:b200_sm100": 2,
-    }  # 2026-11-10: sm_80 paths; 2026-11-12: their sm_120a build
-    # cuda:b200_sm100 1 (2026-11-16): the sm_100a build of the H100 source (sampler_ops.cu)
-    # cuda:b200_sm100 2 (2026-11-17, round 3): one cluster kernel a call (align_euler_cl_k: one-pass moments, Horn's rotation in one thread's
-    # registers; was 3 kernels)
+    }
 
     def __init__(self, *, step_scale: float = 1.5, backend: str = "pytorch") -> None:
         super().__init__()
@@ -202,8 +210,8 @@ class AlignEuler(BackendModule):
         return align_euler(noisy, denoised, mask, sc, sigma_next, self.step_scale)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
-        """``samples`` rotated, shifted and noised copies of one structure of ``length`` atoms (``noisy``), the denoiser's answer (the structure plus 0.1 A),
-        the last quarter padding, ``sc = (4.0, 0.3)``, ``sigma_next = 2.5``."""
+        """``samples`` rotated, shifted and noised copies of one structure of ``length`` atoms (``noisy``), the denoiser's answer (the
+        structure plus 0.1 A), the last quarter padding, ``sc = (4.0, 0.3)``, ``sigma_next = 2.5``."""
         coords, mask = _coords_scene(length, samples, device, generator, dtype)
         angle = 6.0 * torch.rand((samples,), device=device, generator=generator)
         rot = torch.zeros((samples, 3, 3), device=device)
@@ -289,32 +297,29 @@ class PoolAtoms(BackendModule):
 
         out[s, t] = sum_a m[t, a] * relu(g[t, a] * x[s, idx[t, a]]) / max(sum_a m[t, a], 1e-10)
 
-    ``forward(x, idx, gather_mask, atom_mask)``: ``x`` ``[S, Q, C]`` -- atom features of ``S`` samples (the queries layout, flattened); ``idx`` ``[T, A]`` int --
-    the atoms of each of ``T`` tokens (the token-atoms layout), ``gather_mask`` / ``atom_mask`` ``[T, A]`` -- the gather's and the atoms' masks (bool). Returns
-    ``[S, T, C]`` in ``x``'s dtype (bf16; the sums run in fp32, fp64 for the gold run). Differentiable in ``x`` on every backend (FoldJet R17: training through
-    the encoder pooling): the kernels' backward is a gather over the slots sorted by atom row (fp32, fixed order, no atomics) and differentiates ``x`` only (a mask
-    that requires grad is refused).
+    ``forward(x, idx, gather_mask, atom_mask)``: ``x`` ``[S, Q, C]`` -- atom features of ``S`` samples (the queries layout, flattened);
+    ``idx`` ``[T, A]`` int -- the atoms of each of ``T`` tokens (the token-atoms layout), ``gather_mask`` / ``atom_mask`` ``[T, A]`` -- the
+    gather's and the atoms' masks (bool). Returns ``[S, T, C]`` in ``x``'s dtype (bf16; the sums run in fp32, fp64 for the gold run).
+    Differentiable in ``x`` on every backend (FoldJet R17: training through the encoder pooling): the kernels' backward is a gather over the
+    slots sorted by atom row (fp32, fixed order, no atomics) and differentiates ``x`` only (a mask that requires grad is refused).
 
     Parameters
     ----------
     backend : str
-        See :class:`BackendModule`. ``"cuda"``: the sm_90a kernel (H100), ``C % 4 == 0`` and ``C <= 4096``; ``"triton"``: the portable kernel (any CUDA card).
-        Both need bf16 ``x`` on CUDA and int32 / int64 ``idx``.
+        See :class:`BackendModule`. ``"cuda"``: the sm_90a kernel (H100), ``C % 4 == 0`` and ``C <= 4096``; ``"triton"``: the portable
+        kernel (any CUDA card). Both need bf16 ``x`` on CUDA and int32 / int64 ``idx``.
     """
 
+    # history: docs/version_history/modules.sampler_ops.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch", "anthropic", "cuda", "triton")
-    # cuda:h100_sm90 2 (2026-11-12): the wide pooling kernel at 1024+ CTAs takes SUB = 4 (engine 2.4.4's), below SUB = 8 (same bits)
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 3,
         "cuda:h100_sm90": 2,
         "cuda:5090_sm120": 2,
         "cuda:b200_sm100": 2,
-    }  # 2026-11-19: fp32 atom features on the sm_80 / sm_120a build (sampler_ops_f32_sm80.cu), forward and backward; 2026-11-10: sm_80 paths; 2026-11-12: their sm_120a build
-    # cuda:b200_sm100 1 (2026-11-16): the sm_100a build of the H100 source (sampler_ops.cu)
-    # cuda:b200_sm100 2 (2026-11-17, round 3): the forward with every atom row of a token in flight (pool_atoms_b200_k); the backward without
-    # the sort (pool_prep_b200_k + pool_bwd_b200_k: 2 kernels, was prep + torch.sort + bwd = 6-13)
+    }  # cuda:a100_sm80 3 / cuda:5090_sm120 2: fp32 atom features on the sm_80 / sm_120a build (sampler_ops_f32_sm80.cu)
 
     #: Channels of ``make_inputs``' atom features (the atom encoder's ``d_single``) and atoms per token (the token-atoms layout's width).
     _C, _A = 128, 24
@@ -327,8 +332,8 @@ class PoolAtoms(BackendModule):
         return pool_atoms(x, idx, gather_mask, atom_mask)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
-        """Atom features ``[samples, length + 64, 128]`` in ``dtype``, ``length // 8`` tokens of 24 atom slots with random atom indices, 70 % of the slots
-        real, the gather mask a superset of them, token 5 without atoms (its output is zero)."""
+        """Atom features ``[samples, length + 64, 128]`` in ``dtype``, ``length // 8`` tokens of 24 atom slots with random atom indices,
+        70 % of the slots real, the gather mask a superset of them, token 5 without atoms (its output is zero)."""
         tokens, rows = max(length // 8, 6), length + 64
         x = random_input((samples, rows, self._C), dtype=dtype, device=device, generator=generator)
         idx = torch.randint(0, rows, (tokens, self._A), device=device, generator=generator)
@@ -357,7 +362,8 @@ class PoolAtoms(BackendModule):
         return None
 
     def _supports_cuda(self, x, idx, gather_mask, atom_mask) -> str | None:
-        # fp32 atom features (the FoldJet training step runs the atom encoder in fp32): the sm_80 / sm_120a build has fp32 pooling kernels (sampler_ops_f32_sm80.cu)
+        # fp32 atom features (the FoldJet training step runs the atom encoder in fp32): the sm_80 / sm_120a build has fp32 pooling kernels
+        # (sampler_ops_f32_sm80.cu)
         why = self._supports_kernels(x, idx, gather_mask, atom_mask, fp32=_sm80_class(x.device))
         if why is None:
             c = x.shape[-1]
@@ -378,12 +384,12 @@ class PoolAtoms(BackendModule):
         return pool_atoms_triton(x, idx, gather_mask, atom_mask)
 
     # ------------------------------------------------------------------------------------------------------------- "anthropic"
-    # AlphaFold 3's kit kernel for exactly this statement (af3_torch/opt/forward/dtk/af3t_token_agg.py ``token_mean_relu``, the ``token_agg``
-    # lever of the atom-attention encoder): per (sample, token, channel block) one program reads the token's gathered rows once (masked slots
-    # not read), relu, the weights w = atom_mask * gather_mask and the hoisted 1 / clamp(sum atom_mask, 1e-10) (``operands``); fp32 out, cast
-    # to x's dtype like the reference. relu(g x) = g relu(x) needs g >= 0: a bool / non-negative gather mask. The other pooling kernels of the
-    # release (dtk_kernels.seg_reduce, of3_sampler.token_agg, Boltz-2 _k_segmean, ESMFold2 _e6_segmean) pool a sorted atom -> token map, not
-    # this token-atoms gather.
+    # AlphaFold 3's kit kernel for exactly this statement (af3_torch/opt/forward/dtk/af3t_token_agg.py ``token_mean_relu``, the
+    # ``token_agg`` lever of the atom-attention encoder): per (sample, token, channel block) one program reads the token's gathered rows
+    # once (masked slots not read), relu, the weights w = atom_mask * gather_mask and the hoisted 1 / clamp(sum atom_mask, 1e-10)
+    # (``operands``); fp32 out, cast to x's dtype like the reference. relu(g x) = g relu(x) needs g >= 0: a bool / non-negative gather mask.
+    # The other pooling kernels of the release (dtk_kernels.seg_reduce, of3_sampler.token_agg, Boltz-2 _k_segmean, ESMFold2 _e6_segmean)
+    # pool a sorted atom -> token map, not this token-atoms gather.
     _release = ("af3t_token_agg", "af3_torch/opt/forward/dtk")
 
     def _supports_anthropic(self, x, idx, gather_mask, atom_mask) -> str | None:

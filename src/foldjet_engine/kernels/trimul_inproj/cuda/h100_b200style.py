@@ -6,6 +6,7 @@ preactivations survive forward. Backward uses B200's folding identities and
 recomputes front preactivations in a WGMMA K1 epilogue. No architecture-100
 instructions are imported: the shared B200 auxiliary sources are plain CUDA.
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda.h100_b200style.md
 
 from functools import lru_cache
 
@@ -96,7 +97,7 @@ def _output_config(d):
 #: chain per 64 plane channels), schedule 6 = schedule 1 with the z tile travelling through the weight ring (no z tile buffer: twelve
 #: 16 KB slots) and every weight block loaded by two TMA loads from one packed, halved copy of the four weights (the producer thread's
 #: TMA issue rate bounded the old stream: 72 loads per tile, now 12); the gate is tanh(g / 2) (p / 2) + p / 2 in one FMA and the mask
-#: zeroes A rows. K1 at L1024 0.99 -> 0.90 ms, L1536 2.14 -> 1.90, L2048 3.75 -> 3.34 (2026-11-13); planes within 1 bf16 ulp of before
+#: zeroes A rows. K1 at L1024 0.99 -> 0.90 ms, L1536 2.14 -> 1.90, L2048 3.75 -> 3.34; planes within 1 bf16 ulp of before
 K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
 #: Inference K3 weight-ring depth (k3.cu WSTAGES: the weight chunks in a ring of their own beside the operand ring) by width; 0 = one ring
 K3_WSTAGES = {256: 3}
@@ -474,7 +475,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         if not save and mask.numel() == 0 and d in (256, 384):
             # no mask at inference: the direct K1 on an all-true token mask (L bytes) instead of packing the weights and building and
             # reading a bf16 [L, L] pair mask (same products: every mask factor is 1). No-mask calls vs Anthropic: D384 L128 1.07 -> 0.84x,
-            # D256 L384 1.01 -> 0.97x (2026-10-31)
+            # D256 L384 1.01 -> 0.97x
             mask = torch.ones(rows, device=x.device, dtype=torch.bool)
         if (
             d in (256, 384)

@@ -141,7 +141,8 @@ void atom_post_bwd_sm90(const __nv_bfloat16* dab,const __nv_bfloat16* dy,const _
 // Threads: accumulator stages in the mma-fragment layout (tcgen05.ld 16x256b; ldmatrix / stmatrix .trans against row-major tiles), the
 // row stage (LayerNorm recompute and backward, gates) eight threads per row, 16 channels each; the leader thread issues the TMA stores.
 // Stage (48 KB): dab [16][512] | dy -> gated | a2 -> da | s2 -> dsc2 | so -> dos | u -> du | sg -> dg | o -> dO | dx2.
-// TMEM: Wu^T 0 (256 columns: hidden 0-255 = Wa at 0, Wb at 128), Wo^T 256; warpgroup w's accumulators at 384 + 64 w: dxa 0, dxb 16, dgated 32.
+// TMEM: Wu^T 0 (256 columns: hidden 0-255 = Wa at 0, Wb at 128), Wo^T 256;
+// warpgroup w's accumulators at 384 + 64 w: dxa 0, dxb 16, dgated 32.
 // mrows: the rows of the conditioning tables (mod, mkv): M, or N when the samples share one conditioning (table row = r % mrows); then the
 // tiles go in the sample-inner order and the tables' gradient is summed over the samples here into PART [N / 16][J][16][C] (tsum.cuh)
 // SPDX-License-Identifier: Apache-2.0
@@ -150,9 +151,10 @@ void atom_post_bwd_sm90(const __nv_bfloat16* dab,const __nv_bfloat16* dy,const _
 using namespace s100;
 
 #ifndef UP
-#define UP 0                               // Boltz-2 (B200 variant path, 2026-11-17): the up-gated SwiGLU -- DAB = [da | db | du] [M, 768] and
-#endif                                     // dx2 = rn(rn(da Wa + du Wu) + rn(db Wb)): Wu^T [128][256] stays in shared memory (mwupt: no TMEM columns
-                                           // left) and its product accumulates onto dxa; one input stage per warpgroup (the stage is 56 KB, Wu^T 64 KB)
+#define UP 0                               // Boltz-2 (B200 variant path): the up-gated SwiGLU -- DAB = [da | db | du] [M, 768] and
+#endif                                     // dx2 = rn(rn(da Wa + du Wu) + rn(db Wb)): Wu^T [128][256] stays in shared memory (mwupt: no
+                                           // TMEM columns left) and its product accumulates onto dxa; one input stage per warpgroup (the
+                                           // stage is 56 KB, Wu^T 64 KB)
 #ifndef NSW
 #define NSW (UP ? 1 : 2)                   // input stages per warpgroup
 #endif
@@ -160,20 +162,23 @@ using namespace s100;
 #define RMS 0                              // ESMFold2: AdaLN 2 an RMSNorm with a raw (1 + s) scale, the attention's output gate so raw
 #endif
 #ifndef RAWSC
-#define RAWSC 0                            // ESMFold2 training (with RMS; round 3 part 7, 2026-11-17): the AdaLN tables hold the raw s (bias 0);
+#define RAWSC 0                            // ESMFold2 training (with RMS): the AdaLN tables hold the raw s (bias 0);
 #endif                                     // dxn = dy (1 + s) and dsc = dy x_n in fp32, each rounded once (the forward's -DRAWSC)
 #ifndef PARS
-#define PARS 0                             // RoseTTAFold3 / Chai-1 (B200 variant path, 2026-11-17): the parallel schedule -- the staged "a2" is the block
-#endif                                     // input a (the transition normalised it), so the attention branch reads dy alone: dso = rn(dy u), du = rn(dy so)
+#define PARS 0                             // RoseTTAFold3 / Chai-1 (B200 variant path): the parallel schedule -- the staged "a2" is the
+#endif                                     // block input a (the transition normalised it), so the attention branch reads dy alone: dso =
+                                           // rn(dy u), du = rn(dy so)
 #ifndef IDENT
-#define IDENT 0                            // Chai-1 (B200 variant path): the identity AdaLN, its scale s2 raw (dsc2 = ds2, no sigmoid backward)
+#define IDENT 0                            // Chai-1 (B200 variant path): the identity AdaLN, its
+                                           // scale s2 raw (dsc2 = ds2, no sigmoid backward)
 #endif
 constexpr int R = 16;
 constexpr int KB = R * 128;                                                // [16 rows][64] bf16, SW128 (2 KB)
 constexpr int T_ = 2 * KB;                                                 // [16][128] row-major tile (4 KB)
 constexpr int O_DAB = 0, O_DY = 4 * T_, O_A2 = 5 * T_, O_S2 = 6 * T_, O_SO = 7 * T_, O_U = 8 * T_, O_SG = 9 * T_, O_O = 10 * T_, O_X = 11 * T_,
               O_DU3 = 12 * T_, STG = (UP ? 14 : 12) * T_;                  // (UP: du [16][256] after the tile)
-constexpr int O_WU = 2 * NSW * STG;                                        // UP: Wu^T, four 64-wide K blocks of 16 KB (K-major SW128); under the
+constexpr int O_WU = 2 * NSW * STG;                                        // UP: Wu^T, four 64-wide K blocks of
+                                                                           // 16 KB (K-major SW128); under the
 constexpr int O_WEND = O_WU + (UP ? 65536 : 0);                            // weights' staging units: loaded once they are in TMEM
 constexpr int O_BAR = (O_WEND > 5 * 32768 ? O_WEND : 5 * 32768), O_RED = O_BAR + 512;
 constexpr int SMEM = O_RED + 8 * 256 * 4;
@@ -235,7 +240,8 @@ atom_post_bwd_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_const
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     TileSched S;
     S.init(w, ntT, ntile, mrows);
@@ -250,7 +256,8 @@ atom_post_bwd_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_const
       }
       mbar_wait(&B.wfree, 0);
 #if UP
-      if (w == 0) {                                                        // Wu^T into its resident place (the staging units are in TMEM now)
+      if (w == 0) {                                                        // Wu^T into its resident place (the
+                                                                           // staging units are in TMEM now)
         mbar_expect_tx(&B.wufull, 65536);
         for (int kb = 0; kb < 4; ++kb) tma_load_2d(su + O_WU + kb * 16384, &mwupt, &B.wufull, 64 * kb, 0);
       }
@@ -302,7 +309,8 @@ atom_post_bwd_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_const
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     TileSched S;
     S.init(w, ntT, ntile, mrows);
@@ -371,7 +379,8 @@ atom_post_bwd_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_const
     }
     const uint32_t fj = (uint32_t)(8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
     auto faddr = [&](uint32_t base, uint32_t ch) { return base + (ch >> 6) * KB + fj * 128u + ((((ch & 63u) >> 3) ^ (fj & 7u)) << 4); };
-    float bs2[16], bso[16];                                                // d bsc2, d bos over this thread's rows (channels 8 ak + e, 64 + 8 ak + e)
+    float bs2[16], bso[16];                                                // d bsc2, d bos over this thread's rows
+                                                                           // (channels 8 ak + e, 64 + 8 ak + e)
 #pragma unroll
     for (int e = 0; e < 16; ++e) { bs2[e] = 0.f; bso[e] = 0.f; }
     for (int i = 0; i < S.cnt; ++i) {

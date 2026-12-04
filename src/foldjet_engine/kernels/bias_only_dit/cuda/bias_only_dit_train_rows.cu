@@ -15,7 +15,8 @@
 //             res_adaln_b  x1 = x + sigmoid(Gg[:, 0:D] + bg1) y;  xt = sigmoid(G[:, 2D:3D] + bs2) LN(x1) + G[:, 3D:4D]
 //             res_c        out = x1 + sigmoid(Gg[:, D:2D] + bg2) z
 //             swiglu       h = silu(a) b (the path uses the expand GEMM's epilogue; kept for probes)
-//   backward  res_c_bwd, swiglu_bwd, res_adaln_b_bwd, adaln_a_bwd, cond_bwd, unfold (AdaLN / cond-LN weights), finalize (the small gradients),
+//   backward  res_c_bwd, swiglu_bwd, res_adaln_b_bwd, adaln_a_bwd, cond_bwd, unfold (AdaLN / cond-LN weights), finalize (the small
+//   gradients),
 //             pair_bias_bwd  d pair and dWf = dbias LN(pair) on mma.sync (LN(pair) rebuilt on chip)
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -378,7 +379,8 @@ __device__ __forceinline__ int bcol(int t, int n) { return 8 * (n / 2 + 4 * (t /
 // forward: 64 rows per warp item (four 16-row tiles), the bias staged per warp and stored as 128 bytes per head. NH heads (16 or
 // 24; 12 padded to 16 with zero weights) are NHP / 8 n-tiles of the product. CP: the pair width (128 or 256 channels: CP / 32
 // 16-byte chunks per lane and row, CP / 16 k-steps).
-template <int NH, typename OT = bf, int CP = 128>   // OT = float: the accumulators stored as they are (no BF16 rounding), straight from the registers
+template <int NH, typename OT = bf, int CP = 128>   // OT = float: the accumulators stored as they are
+                                                    // (no BF16 rounding), straight from the registers
 __global__ void __launch_bounds__(WPB * 32, 2) pair_bias_k(const bf* __restrict__ Z, const bf* __restrict__ WF, OT* __restrict__ BIAS,
     float2* __restrict__ PST, long R, float eps) {
   static_assert(CP == 128 || CP == 256, "pair width 128 or 256");
@@ -724,7 +726,8 @@ __global__ void __launch_bounds__(DC) unfold_k(const float* __restrict__ DWN, co
 struct Counts { int n[4]; };
 // OUT: bias sums [4, 768] | to_bias [NH, CP] in the projections' dtype; NOUT: cond-LN weights [2, 384] | ln_pair [CP] in the
 // LayerNorm weights' dtype (the engine's LayerNorms may keep fp32 weights in a bf16 block)
-constexpr int FIN_PB = 0, FIN_TOB = 4 * D, FIN_DW = 0;   // FIN_LNP = 2 d_cond, FIN_NOUT = FIN_LNP + CP (d_cond and CP are runtime arguments)
+constexpr int FIN_PB = 0, FIN_TOB = 4 * D, FIN_DW = 0;   // FIN_LNP = 2 d_cond, FIN_NOUT = FIN_LNP +
+                                                         // CP (d_cond and CP are runtime arguments)
 // rows g, g + RG, ... of a column, U (8 or 16) loads in flight
 template <int RG, int U = 8>
 __device__ __forceinline__ float colsum_rg(const float* base, long stride, int n, int g) {

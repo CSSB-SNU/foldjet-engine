@@ -43,7 +43,8 @@ def _build(suffix: str, gencode: str):
     )
 
 
-#: the A100 build (``conditioned_transition_sm80``) and the GeForce RTX 5090 one (``conditioned_transition_sm120``, the same sources for sm_120a); ``_ext`` loads the current card's
+#: the A100 build (``conditioned_transition_sm80``) and the GeForce RTX 5090 one (``conditioned_transition_sm120``, the same sources for
+#: sm_120a); ``_ext`` loads the current card's
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
 
@@ -200,7 +201,8 @@ def _pack_indices(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
 def pack_tf32(wa: torch.Tensor, wb: torch.Tensor, ws: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """``(wab [512, 128], wsp [128, 256])`` for ``atom_fwd_tf32``: [Wa; Wb] and the squeeze weight Ws [128, 256], TF32-rounded, the squeeze weight permuted for the kernel."""
     out_perm, unit_perm = _pack_indices(ws.device)
-    # the 8 inputs a lane reads of a row for 32 channels are stored as the pairs (e0, e4) (e1, e5) | (e2, e6) (e3, e7), as the AdaLN kernel's weights are (``adaln_tf32.cuh: load_weight128_tf32``)
+    # the 8 inputs a lane reads of a row for 32 channels are stored as the pairs (e0, e4) (e1, e5) | (e2, e6) (e3, e7), as the AdaLN
+    # kernel's weights are (``adaln_tf32.cuh: load_weight128_tf32``)
     col_perm = torch.arange(128, device=wa.device).view(16, 8)[:, [0, 4, 1, 5, 2, 6, 3, 7]].reshape(-1)
     return tf32_round(torch.cat([wa, wb])[:, col_perm]), tf32_round(ws[out_perm][:, unit_perm])
 

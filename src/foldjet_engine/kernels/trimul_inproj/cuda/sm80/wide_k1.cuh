@@ -2,16 +2,20 @@
 //
 //   plane[pc, t] = bf16( sigmoid(g) p ) * m_i m_j        g, p = LN_in(z[t]) . W_g[pc], LN_in(z[t]) . W_p[pc]        t = i L + j
 //
-// The input LayerNorm is folded into the weights (wide_rows.cuh): with W' = bf16(0.5 gamma W), s = sum_k W'[k], b = 0.5 W beta and the token's
-// (mean, rstd) = (mu, r) from ln_stats_rows,   0.5 (g or p) = r (z . W'^T) - r mu s + b,   so the A operand is the RAW input tile (a plain cp.async
-// stream, no LayerNorm pass) and the normalisation is two FMAs per accumulator in the epilogue.  sigmoid(g) p = p' (1 + tanh g') (one MUFU, one FMA).
-// A masked pair's value is exactly 0 (the product is rounded to bf16 first, then multiplied by the 0 / 1 pair mask, as the Triton front).
+// The input LayerNorm is folded into the weights (wide_rows.cuh): with W'
+// = bf16(0.5 gamma W), s = sum_k W'[k], b = 0.5 W beta and the token's
+// (mean, rstd) = (mu, r) from ln_stats_rows,   0.5 (g or p) = r (z . W'^T) - r mu s + b,   so the A operand is the RAW input tile (a plain
+//                                                                                          cp.async
+// stream, no LayerNorm pass) and the normalisation is two FMAs per accumulator in the epilogue.  sigmoid(g) p = p' (1 + tanh g') (one MUFU,
+// one FMA). A masked pair's value is exactly 0 (the product is rounded to bf16 first, then multiplied by the 0 / 1 pair mask, as the Triton
+// front).
 //
-// CTA tile = 128 tokens x 128 packed weight rows (= 64 plane channels: rows 16 j + 0..7 gate | 16 j + 8..15 projection of channels 8 j .. 8 j + 7, so one
-// thread holds both factors of an output); 4 warps with 64 x 64 warp tiles (WTile).  The tokens of every m16 tile are permuted (RP) so a thread's
-// (acc[.][.][0], acc[.][.][2]) / ([1], [3]) are the packed bf16 words (token 2 g8, 2 g8 + 1) of channels 2 q / 2 q + 1: they are staged channel-major in shared
-// memory (272-B rows: conflict-free) and leave as 16-B stores of 256 contiguous bytes per channel row.  The grid walks the n-tiles of one token tile
-// consecutively, so the token tile's input rows are read from DRAM once and re-read from L2 by its 6-12 n-tile CTAs.
+// CTA tile = 128 tokens x 128 packed weight rows (= 64 plane channels: rows 16 j + 0..7 gate | 16 j + 8..15 projection of channels 8 j .. 8
+// j + 7, so one thread holds both factors of an output); 4 warps with 64 x 64 warp tiles (WTile).  The tokens of every m16 tile are
+// permuted (RP) so a thread's (acc[.][.][0], acc[.][.][2]) / ([1], [3]) are the packed bf16 words (token 2 g8, 2 g8 + 1) of channels 2 q /
+// 2 q + 1: they are staged channel-major in shared memory (272-B rows: conflict-free) and leave as 16-B stores of 256 contiguous bytes per
+// channel row.  The grid walks the n-tiles of one token tile consecutively, so the token tile's input rows are read from DRAM once and
+// re-read from L2 by its 6-12 n-tile CTAs.
 #pragma once
 #include "wide_gemm.cuh"
 
@@ -23,8 +27,9 @@ DEVI size_t k1_token(int pos, int L, int tr) {
   const int r = pos / L;
   return (size_t)(pos - r * L) * L + r;
 }
-// the first plane position of one-tile-per-CTA block b.  Transposed planes with L % 128 == 0: the plane row runs fastest (b = column tile * L + row), so the CTAs in
-// flight read adjacent row-sized pieces of the SAME input rows (tokens (c, r), (c, r + 1), ...: contiguous memory) instead of 128 rows each far apart
+// the first plane position of one-tile-per-CTA block b.  Transposed planes with L % 128 == 0: the plane row runs fastest (b = column tile *
+// L + row), so the CTAs in flight read adjacent row-sized pieces of the SAME input rows (tokens (c, r), (c, r + 1), ...: contiguous memory)
+// instead of 128 rows each far apart
 DEVI int k1_tile_origin(int b, int L, int tr) {
   if (!tr || (L & 127) != 0) return b * 128;
   const int ct = b / L;
@@ -43,16 +48,17 @@ struct K1wParams {
   __nv_bfloat16* planes;       // [4 Hs / 2][T]
   int T, L, D, ncol;           // ncol = 4 Hs packed rows
   int tr = 0;                  // k1t / k1w64: plane (r, c) holds token (c, r) (the input rows are read transposed; L % 128 == 0)
-  // E8 (opt-in e4m3 planes, RTX 5090): planes8 [2 Hs][T] bytes, qinv[2] = 1 / scale of the a / b plane tensors (device, read at run time), peak[2] = int32 bits of the
-  // largest scaled |plane value| per tensor (atomic max; guard)
+  // E8 (opt-in e4m3 planes, RTX 5090): planes8 [2 Hs][T] bytes, qinv[2] = 1 / scale of the a / b plane tensors (device, read at run time),
+  // peak[2] = int32 bits of the largest scaled |plane value| per tensor (atomic max; guard)
   uint8_t* planes8 = nullptr;
   const float* qinv = nullptr;
   int* peak = nullptr;
-  int direction = 1;   // E8: 0 bidirectional, 1 outgoing, 2 incoming: incoming channels are written transposed (plane (c, r) = token (r, c); needs L % 32 == 0), so every plane contracts K-major
+  int direction = 1;   // E8: 0 bidirectional, 1 outgoing, 2 incoming: incoming channels are written transposed
+                       // (plane (c, r) = token (r, c); needs L % 32 == 0), so every plane contracts K-major
 };
 
-// ring depth: 4 stages (64 KB, two CTAs per SM in the A100's 164 KB); the RTX 5090 build (MWE_SM120: 100 KB per SM) takes 3 (48 KB) to keep two CTAs
-// resident -- the whole K of a D128 tile then no longer fits the ring, so D > 32 ST takes the in-loop statistics (wide_ops.cu)
+// ring depth: 4 stages (64 KB, two CTAs per SM in the A100's 164 KB); the RTX 5090 build (MWE_SM120: 100 KB per SM) takes 3 (48 KB) to keep
+// two CTAs resident -- the whole K of a D128 tile then no longer fits the ring, so D > 32 ST takes the in-loop statistics (wide_ops.cu)
 #ifndef K1W_ST
 #ifdef MWE_SM120
 #define K1W_ST 3
@@ -65,12 +71,13 @@ constexpr int K1W_STG = 272;   // bytes per staged channel row: 256 + 16
 constexpr int K1W_STG8 = 144;   // e4m3 planes: 128 token bytes + 16 per staged channel row
 constexpr int K1W_STATS_SMEM = K1wTile::SMEM + 128 * 8;     // + (mean, rstd) of the tile's 128 tokens
 
-// STATS: the input row statistics come from the tile itself instead of ln_stats_rows (D <= 128: every k-tile of the A operand is still in its ring slot when the mainloop
-// ends, and thread i owns token row i of the tile: two passes over its 4 granules per k-tile, exact in fp32 like ln_stats_rows), saving that kernel's read of z and its launch
-// INLOOP (D > 128, with STATS): the ring no longer holds the whole K, so each thread accumulates the statistics of its own cp.async granules (granule cb of tile rows
-// rb + 32 e, e < 4) as the stages go by -- a pivot-shifted sum and sum of squares of its 8 values per stage -- and the four threads of a row merge them at the end
-// (exact algebra: sum (x - m)^2 = sum_t [S2_t - 2 (m - p_t) S1_t + n (m - p_t)^2]).  The thread reads only granules it loaded itself, after its own cp.async wait, so
-// the hook needs no barrier of its own.
+// STATS: the input row statistics come from the tile itself instead of ln_stats_rows (D <= 128: every k-tile of the A operand is still in
+// its ring slot when the mainloop ends, and thread i owns token row i of the tile: two passes over its 4 granules per k-tile, exact in fp32
+// like ln_stats_rows), saving that kernel's read of z and its launch
+// INLOOP (D > 128, with STATS): the ring no longer holds the whole K, so each thread accumulates the statistics of its own cp.async
+// granules (granule cb of tile rows rb + 32 e, e < 4) as the stages go by -- a pivot-shifted sum and sum of squares of its 8 values per
+// stage -- and the four threads of a row merge them at the end (exact algebra: sum (x - m)^2 = sum_t [S2_t - 2 (m - p_t) S1_t + n (m -
+// p_t)^2]).  The thread reads only granules it loaded itself, after its own cp.async wait, so the hook needs no barrier of its own.
 struct K1StatHook {
   uint32_t off;                                    // wkmaj(rb, cb): this thread's granule of row rb inside a stage (+ 2048 per 32 rows)
   mutable float s1[4], s2[4], piv[4];
@@ -122,7 +129,8 @@ __global__ void __launch_bounds__(128, 2) k1w_kernel(const K1wParams p) {
       return;
     }
   }
-  // E8, incoming channels: this CTA's 128 tokens are 4 columns x 32 rows of the pair (token (r0 + m % 32, c0 + m / 32) for tile row m), so a (channel, column) store is 32 contiguous plane bytes
+  // E8, incoming channels: this CTA's 128 tokens are 4 columns x 32 rows of the pair (token (r0 + m
+  // % 32, c0 + m / 32) for tile row m), so a (channel, column) store is 32 contiguous plane bytes
   bool tr8 = false;
   int r0 = 0, c0 = 0;
   if constexpr (E8) {
@@ -191,7 +199,8 @@ __global__ void __launch_bounds__(128, 2) k1w_kernel(const K1wParams p) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp >> 1, wn = warp & 1, g8 = lane >> 2, q = lane & 3;
   constexpr int MT = K1wTile::MT, NP = K1wTile::NP;
   float rs[MT][2], mr[MT][2], mk[MT][2];
-  // E8: this CTA's 64 plane channels are all of tensor a (plane channel < Hs) or all of b (Hs is a multiple of 64): one inverse scale, one peak slot
+  // E8: this CTA's 64 plane channels are all of tensor a (plane channel < Hs)
+  // or all of b (Hs is a multiple of 64): one inverse scale, one peak slot
   float qv = 1.f, pk = 0.f;
   int slot = 0;
   if constexpr (E8) { slot = (ntile * 64 >= (p.ncol >> 2)) ? 1 : 0; qv = __ldg(p.qinv + slot); }
@@ -236,9 +245,11 @@ __global__ void __launch_bounds__(128, 2) k1w_kernel(const K1wParams p) {
           const float pp = fmaf(rs[mt][rh], ap, fmaf(-mr[mt][rh], cc ? sp.y : sp.x, cc ? bp.y : bp.x));
           u[rh][cc] = round_bf16f(fmaf(pp, tanh_approx(g), pp)) * mk[mt][rh];
         }
-      const int tw = 32 * wm + 8 * mt + g8;                            // 4-byte word of the 128-token row: tokens (64 wm + 16 mt + 2 g8, + 1)
+      const int tw = 32 * wm + 8 * mt + g8;                            // 4-byte word of the 128-token row:
+                                                                       // tokens (64 wm + 16 mt + 2 g8, + 1)
       if constexpr (E8) {
-        // tokens (2 tw, 2 tw + 1) of channel ch / ch + 1 as two e4m3 bytes (token 2 tw in the low byte); satfinite clamps, the peak records the unclamped scaled value
+        // tokens (2 tw, 2 tw + 1) of channel ch / ch + 1 as two e4m3 bytes (token 2 tw in
+        // the low byte); satfinite clamps, the peak records the unclamped scaled value
 #pragma unroll
         for (int cc = 0; cc < 2; ++cc) {
           const float v0 = u[0][cc] * qv, v1 = u[1][cc] * qv;
@@ -283,26 +294,31 @@ __global__ void __launch_bounds__(128, 2) k1w_kernel(const K1wParams p) {
 namespace a100 {
 
 // ---------------------------------------------------------------------------------------------------------------------------------- k1w64
-// k1w for D = 64 (bf16, in-kernel statistics): the same planes, bit for bit (the same MMAs in the same k order, the same two-pass statistics of each
-// token row by one thread, the same epilogue arithmetic), with the work of a token tile in ONE persistent CTA instead of 4 Hs / 128 short CTAs.
+// k1w for D = 64 (bf16, in-kernel statistics): the same planes, bit for bit (the same MMAs in the same k order, the same two-pass
+// statistics of each token row by one thread, the same epilogue arithmetic), with the work of a token tile in ONE persistent CTA instead of
+// 4 Hs / 128 short CTAs.
 //
-// At D = 64 the k1w GEMM is two k-tiles: a k1w CTA is a prologue (both operand tiles from L2 / DRAM), 64 HMMA per warp, the epilogue and its stores, and
-// it re-reads its token tile and recomputes its statistics once per n-tile -- latency-bound at 2 CTAs / SM (12 % occupancy, ~0.6 TB/s).  Here every CTA
-// keeps all 4 Hs packed weight rows resident in shared memory (loaded once), walks the token tiles blockIdx.x, + gridDim.x, ... with the next tile's
-// input rows streaming into the other half of a double buffer under the current tile's work, holds the tile's A fragments (all of K) in registers
-// across the n-tiles, and stores the plane words straight from the accumulators (4 channels x 32 contiguous bytes per warp store: whole sectors).
+// At D = 64 the k1w GEMM is two k-tiles: a k1w CTA is a prologue (both operand tiles from L2 / DRAM), 64 HMMA per warp, the epilogue and
+// its stores, and it re-reads its token tile and recomputes its statistics once per n-tile -- latency-bound at 2 CTAs / SM (12 % occupancy,
+// ~0.6 TB/s).  Here every CTA keeps all 4 Hs packed weight rows resident in shared memory (loaded once), walks the token tiles blockIdx.x,
+// + gridDim.x, ... with the next tile's input rows streaming into the other half of a double buffer under the current tile's work, holds
+// the tile's A fragments (all of K) in registers across the n-tiles, and stores the plane words straight from the accumulators (4 channels
+// x 32 contiguous bytes per warp store: whole sectors).
 //
 // 8 warps: 4 (32 tokens each) x 2 (64 packed rows = 32 channels of each 128-row n-tile).
 template <int HS, int NZ = 2>
 struct K1w64 {
   static constexpr int D = 64, NCOL = 4 * HS, NTN = NCOL / 128, NTHR = 256;
-  // G column groups (hidden 128: two): a CTA keeps the NCOLG = 256 packed rows of its group resident and does that group's NTNG = 2 n-tiles of every token tile it
-  // walks, so two CTAs fit an SM at either hidden width (16 warps; one 512-row CTA per SM ran at 12 % occupancy, latency-bound).  The groups of a token tile start
-  // together and walk the same tiles: the second read of an input tile is an L2 hit.  The same MMAs in the same k order per plane word: bit-identical planes.
+  // G column groups (hidden 128: two): a CTA keeps the NCOLG = 256 packed rows of its group resident and does that group's NTNG = 2 n-tiles
+  // of every token tile it walks, so two CTAs fit an SM at either hidden width (16 warps; one 512-row CTA per SM ran at 12 % occupancy,
+  // latency-bound).  The groups of a token tile start together and walk the same tiles: the second read of an input tile is an L2 hit.  The
+  // same MMAs in the same k order per plane word: bit-identical planes.
   static constexpr int G = HS / 64, NCOLG = NCOL / G, NTNG = NTN / G;
   static constexpr int W_KT = NCOLG * 64;                // bytes of one 32-wide k-tile of the packed weights (wkmaj rows)
   static constexpr int Z_KT = 128 * 64;                  // bytes of one k-tile of a 128-token input tile
-  static constexpr int ZOFF = 2 * W_KT, ZBUF = 2 * Z_KT;  // NZ input buffers after the weights (2: the next tile streams in under this one; 1: it streams in once this tile's rows sit in registers, 49 KB: two CTAs an SM on 100 KB)
+  static constexpr int ZOFF = 2 * W_KT, ZBUF = 2 * Z_KT;  // NZ input buffers after the weights (2: the next tile streams
+                                                          // in under this one; 1: it streams in once this tile's rows sit
+                                                          // in registers, 49 KB: two CTAs an SM on 100 KB)
   static constexpr int STOFF = ZOFF + NZ * ZBUF;           // (mean, rstd) of the current tile's 128 tokens
   static constexpr int SMEM = STOFF + 128 * 8;
 };
@@ -384,7 +400,8 @@ __global__ void __launch_bounds__(256, 2) k1w64_kernel(const K1wParams p) {
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) ldsm_x4(af[mt][kk], zb + aoff[kk] + mt * 1024);
     __syncthreads();
-    if constexpr (NZ == 1) {   // the rows are in registers and the statistics in shared memory: the next tile streams in under the n-tile loop
+    if constexpr (NZ == 1) {   // the rows are in registers and the statistics in shared
+                               // memory: the next tile streams in under the n-tile loop
       if (tile + step < ntiles) issue_z(tile + step, 0);
       cp_async_commit();
     }
@@ -408,8 +425,9 @@ __global__ void __launch_bounds__(256, 2) k1w64_kernel(const K1wParams p) {
     for (int nt = 0; nt < C::NTNG; ++nt) {
       const int gnt = grp * C::NTNG + nt;                 // the n-tile among all NTN
 #ifdef MWE_SM120
-      // one 16-row block (np: 8 channels' g and p rows) at a time: its 16 MMAs, then its epilogue, which the scheduler overlaps with the next block's MMAs
-      // (every block's accumulators are independent; 32 live registers instead of 64).  The same MMAs in the same k order per element: bit-identical planes.
+      // one 16-row block (np: 8 channels' g and p rows) at a time: its 16 MMAs, then its epilogue, which the scheduler overlaps with the
+      // next block's MMAs (every block's accumulators are independent; 32 live registers instead of 64).  The same MMAs in the same k order
+      // per element: bit-identical planes.
 #pragma unroll
       for (int np = 0; np < 4; ++np) {
         float acc[2][2][4];
@@ -500,11 +518,12 @@ __global__ void __launch_bounds__(256, 2) k1w64_kernel(const K1wParams p) {
 }
 
 
-// k1w for D = 64, one CTA per 128-token tile with all 4 Hs packed rows ("k1t"): 4 warps of 32 tokens, the tile's input rows read ONCE and their statistics
-// computed once (one thread per token row, k1w64's two passes), the tile's A fragments (all of K) held in registers while the packed weights stream from L2
-// in chunks of 64 rows (32 channels) through a two-slot cp.async ring.  ~33 KB of shared memory: four CTAs per SM.  k1w64 splits hidden 128 into two
-// column groups that each re-read the tile and recompute its statistics.  Per plane word: the same MMAs in the same k order, the same statistics and epilogue
-// arithmetic as k1w64 (chunk c = k1w64's n-tile c / 2, warp column c % 2): bit-identical planes and statistics.
+// k1w for D = 64, one CTA per 128-token tile with all 4 Hs packed rows ("k1t"): 4 warps of 32 tokens, the tile's input rows read ONCE and
+// their statistics computed once (one thread per token row, k1w64's two passes), the tile's A fragments (all of K) held in registers while
+// the packed weights stream from L2 in chunks of 64 rows (32 channels) through a two-slot cp.async ring.  ~33 KB of shared memory: four
+// CTAs per SM.  k1w64 splits hidden 128 into two column groups that each re-read the tile and recompute its statistics.  Per plane word:
+// the same MMAs in the same k order, the same statistics and epilogue arithmetic as k1w64 (chunk c = k1w64's n-tile c / 2, warp column c %
+// 2): bit-identical planes and statistics.
 template <int HS, int ST = 2>
 struct K1t {
   static constexpr int D = 64, NCOL = 4 * HS, NCH = NCOL / 64, NTHR = 128, MINB = ST == 2 ? 4 : 3;   // ST weight-ring slots (ST - 1 chunks in flight)
@@ -513,7 +532,8 @@ struct K1t {
   static constexpr int WOFF = 2 * Z_KT, WSLOT = 2 * W_KT; // the weight ring after the input tile
   static constexpr int STOFF = WOFF + ST * WSLOT;         // (mean, rstd) of the tile's 128 tokens
 #ifdef MWE_SM120
-  // RTX 5090: the statistics stay in registers (warp shuffles): hidden 128 is 32768 B, three CTAs an SM in the 100 KB (hidden 64 keeps its 1 KB of padding: two an SM, measured faster)
+  // RTX 5090: the statistics stay in registers (warp shuffles): hidden 128 is 32768 B, three
+  // CTAs an SM in the 100 KB (hidden 64 keeps its 1 KB of padding: two an SM, measured faster)
   static constexpr int SMEM = STOFF + (HS == 128 ? 0 : 128 * 8);
 #else
   static constexpr int SMEM = STOFF + 128 * 8;
@@ -613,7 +633,8 @@ __global__ void __launch_bounds__(128, K1t<HS, ST>::MINB) k1t_kernel(const K1wPa
 #pragma unroll 1
   for (int chn = 0; chn < C::NCH; ++chn) {
     cp_async_wait<ST - 2>();
-    __syncthreads();                                       // chunk chn landed; every warp finished chunk chn - 1, so its slot takes chunk chn + ST - 1
+    __syncthreads();                                       // chunk chn landed; every warp finished chunk
+                                                           // chn - 1, so its slot takes chunk chn + ST - 1
     issue_w(chn + ST - 1);
     const uint32_t sw = s0 + C::WOFF + (chn % ST) * C::WSLOT;
     float acc[2][8][4];
@@ -666,18 +687,20 @@ __global__ void __launch_bounds__(128, K1t<HS, ST>::MINB) k1t_kernel(const K1wPa
 namespace a100 {
 
 // ----------------------------------------------------------------------------------------------------------------------------------- k1tw
-// The k1t form at D = 256 (bf16 inference): one CTA per 128-token tile with all 4 Hs packed rows.  The tile's input rows (128 x 256 bf16, 64 KB) are read ONCE into
-// shared memory and stay there; their LayerNorm_in statistics are computed once from that copy (one thread per token row, k1w's two passes) and written to ``stw``
-// (ln_stats_rows and its read of z are gone); the packed weights stream from L2 in chunks of 64 rows (32 channels), one 32-wide k-tile (4 KB) per ring slot, one
-// ring across the chunks so the next chunk's first k-tiles are in flight under the current chunk's epilogue.  ~81 KB of shared memory: two CTAs per SM.
-// 4 warps of 32 tokens x the chunk's 64 packed rows; the epilogue stores the plane words straight from the accumulators (k1t's RP permutation: 32 contiguous bytes
-// per channel and warp store).  k1w re-read each token tile once per 128-row n-tile (8x at hidden 256) through 8-k-tile CTAs whose prologue and epilogue latency
+// The k1t form at D = 256 (bf16 inference): one CTA per 128-token tile with all 4 Hs packed rows.  The tile's input rows (128 x 256 bf16,
+// 64 KB) are read ONCE into shared memory and stay there; their LayerNorm_in statistics are computed once from that copy (one thread per
+// token row, k1w's two passes) and written to ``stw`` (ln_stats_rows and its read of z are gone); the packed weights stream from L2 in
+// chunks of 64 rows (32 channels), one 32-wide k-tile (4 KB) per ring slot, one ring across the chunks so the next chunk's first k-tiles
+// are in flight under the current chunk's epilogue.  ~81 KB of shared memory: two CTAs per SM. 4 warps of 32 tokens x the chunk's 64 packed
+// rows; the epilogue stores the plane words straight from the accumulators (k1t's RP permutation: 32 contiguous bytes per channel and warp
+// store).  k1w re-read each token tile once per 128-row n-tile (8x at hidden 256) through 8-k-tile CTAs whose prologue and epilogue latency
 // was half their time (A100 ncu: 58 % SM throughput, 12.5 % occupancy).
 //
-// TR (the outgoing direction): the tile is plane row r = t0 / L, plane columns c0 = t0 % L .. + 127, and plane (r, c) holds TOKEN (c, r): the input rows are read
-// transposed (128 rows of 512 contiguous bytes at a stride of L rows), so the planes come out [k][i] and the contraction of either direction is X = A^T B -- the
-// cuBLAS shape that runs 4-6 % faster on an A100 than A B^T at every TriMul plane size (the kit's sm_80 member contracts this way for the same reason).  The
-// statistics are written at the token's own index.  Requires L % 128 == 0 (a tile never crosses a plane row).
+// TR (the outgoing direction): the tile is plane row r = t0 / L, plane columns c0 = t0 % L .. + 127, and plane (r, c) holds TOKEN (c, r):
+// the input rows are read transposed (128 rows of 512 contiguous bytes at a stride of L rows), so the planes come out [k][i] and the
+// contraction of either direction is X = A^T B -- the cuBLAS shape that runs 4-6 % faster on an A100 than A B^T at every TriMul plane size
+// (the kit's sm_80 member contracts this way for the same reason).  The statistics are written at the token's own index.  Requires L % 128
+// == 0 (a tile never crosses a plane row).
 template <int ST>
 struct K1tw {
   static constexpr int D = 256, NK = D / 32, NTHR = 128;
@@ -793,7 +816,8 @@ __global__ void __launch_bounds__(128, 2) k1tw_kernel(const K1wParams p) {
 #pragma unroll
     for (int kt = 0; kt < C::NK; ++kt, ++s) {
       cp_async_wait<ST - 2>();
-      __syncthreads();                                     // stage s landed; every warp finished stage s - 1, so its slot takes stage s + ST - 1
+      __syncthreads();                                     // stage s landed; every warp finished stage
+                                                           // s - 1, so its slot takes stage s + ST - 1
       issue_w(s + ST - 1);
       const uint32_t sw = s0 + C::WOFF + (s % ST) * C::W_KT, sa = s0 + kt * C::Z_KT;
 #pragma unroll

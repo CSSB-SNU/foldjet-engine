@@ -165,7 +165,8 @@ def prune(store: dict, cid: int | bool | None = False) -> None:
         del store[k]
 
 
-#: id(store) -> the eager keys a capture under ``static_weights()`` / ``static_inputs()`` read or filled. A replay reads those entries, so the
+#: id(store) -> the eager keys a capture under ``static_weights()`` / ``static_inputs()`` read or filled. A replay reads those entries, so
+#: the
 #: count limit never evicts them (evicting one freed memory a captured graph still read); they go with the store's other eviction rules.
 _PINNED: dict[int, set] = {}
 
@@ -260,7 +261,8 @@ def lookup_inputs(store: dict, key, build, limit: int = 64, valid=None, alive=No
     if lineage is not None:
         lines = _LINEAGES.setdefault(id(store), {})
         old = lines.get((cid, lineage))
-        # (an entry a capture under static_inputs() read stays: that graph may still replay it -- e.g. a refill that only bumped the version)
+        # (an entry a capture under static_inputs() read stays: that graph may still replay it -- e.g. a refill that only bumped the
+        # version)
         if old is not None and old != sk and old in store and old not in pinned:
             del store[old]
             _CAPTURE_BUILT.discard((id(store), old))
@@ -309,7 +311,8 @@ _FORMS: dict = {}
 
 
 #: id -> form: the forms a capture read from the eager scope (``capture_reads_eager``): held for the life of the process, so a newer version
-#: of the parameters replacing the entry never frees memory a captured graph still reads. (A dict: a form read by many captures is held once.)
+#: of the parameters replacing the entry never frees memory a captured graph still reads. (A dict: a form read by many captures is held
+#: once.)
 _HELD_BY_CAPTURES: dict[int, object] = {}
 
 
@@ -554,12 +557,14 @@ def _params_of(owner) -> tuple:
     return tuple((weakref.ref(p), _version_of(p)) for p in owner.parameters())
 
 
-#: (id(store), key) -> a weak reference to the ``_Read`` of every hoisted table a capture under ``static_inputs()`` read from the eager cache
-#: (so a replay reads it as it is then, without its producing kernels). The record itself is held by the ``static_inputs()`` handles that were
+#: (id(store), key) -> a weak reference to the ``_Read`` of every hoisted table a capture under ``static_inputs()`` read from the eager
+#: cache
+#: (so a replay reads it as it is then, without its producing kernels). The record itself is held by the ``static_inputs()`` handles that
+#: were
 #: open when it was made (``StaticTables``), or by ``_UNOWNED`` when none was (``set_static_inputs`` alone). A record holds its table, its
 #: inputs and the build closure: held globally, it kept every item's tables alive for good -- FoldJet, which does not refresh, captures one
 #: sampler graph per fold, and the records kept each finished fold's pair conditioning (3.75 GiB) and 48 token-DiT pair biases (22.6 GiB)
-#: through the next fold's trunk (5I28 OpenDDE n = 16: out of memory at the structural-token refiner, 2026-11-13). Registered:
+#: through the next fold's trunk (5I28 OpenDDE n = 16: out of memory at the structural-token refiner). Registered:
 #: ``clear_weight_caches`` drops the records with the stores.
 _READS: dict = weight_cache("capture.static_reads")
 

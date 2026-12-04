@@ -1,6 +1,7 @@
-"""The H100 ``parallel_residual_sm90`` build reads with ``ld.global.nc`` (``PR_HINT=2``, kernels/parallel_residual/cuda/__init__.py ``_FLAGS``)
-where the previous build used streaming hints (``PR_HINT=0``). A load hint moves no bit: every output of the new build is bitwise the
-streaming-hint build's (forward 1 .. 5 branches, backward with and without leaf copies; bf16 / fp16 / fp32; whole-vector, tail and unaligned sizes)."""
+"""The H100 ``parallel_residual_sm90`` build reads with ``ld.global.nc`` (``PR_HINT=2``, kernels/parallel_residual/cuda/__init__.py
+``_FLAGS``) where the previous build used streaming hints (``PR_HINT=0``). A load hint moves no bit: every output of the new build is
+bitwise the streaming-hint build's (forward 1 .. 5 branches, backward with and
+without leaf copies; bf16 / fp16 / fp32; whole-vector, tail and unaligned sizes)."""
 
 import pytest
 import torch

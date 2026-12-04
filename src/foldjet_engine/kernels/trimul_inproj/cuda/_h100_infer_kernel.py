@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Modified by FoldJet Engine from Anthropic's uplifting-biomolecular-modeling@f4f62fa6, common/opt_core/opt_core/kernels/trimul/native/pkg/v5/python/trimul_native/kernel.py (Apache-2.0; see licenses/THIRD_PARTY_NOTICES.md).
+# Modified by FoldJet Engine from Anthropic's uplifting-biomolecular-modeling@f4f62fa6,
+# common/opt_core/opt_core/kernels/trimul/native/pkg/v5/python/trimul_native/kernel.py (Apache-2.0; see licenses/THIRD_PARTY_NOTICES.md).
 """Launch wrappers of the trimul_native kernels (csrc/tmn_kernels.cuh): kernel selection by name from the tile table, tensor-map encoding, the
 by-value parameter blocks (K1Params / K3Params) as pointer-patched ArgPacks, persistent-grid launches through launch.py (CUDA driver).
 
@@ -32,12 +33,15 @@ from foldjet_engine.kernels.trimul_inproj.cuda import _h100_launch as L
 NTHREADS = 384
 BLOCK = (NTHREADS, 1, 1)
 
-# ------------------------------------------------------------------------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------------------------------------------------------------------
 # Tile table (tuning data): (arch, c_z, c_hidden, 'b'|'f') -> default K1 config (BI, BJ, NSLOT, SKCH) and K3 config (BI, BJ, NSLOT, NACC);
-# Optional per-entry key (bf16 entries; default 0): k3_u_late = the update-only K3 (<name>_u) releases its z chunks pair by pair after each pair's output
+# Optional per-entry key (bf16 entries; default 0): k3_u_late = the update-only K3 (<name>_u) releases its z chunks pair by pair after each
+# pair's output
 # pass (1) instead of all at once after the fragment load (0).
-# every entry is an instantiation compiled into the width's unit (csrc/tmn_sm90_unit.cuh); `k1_variants` / `k3_variants` = the alternatives built.
-# 'f' entries: k3_mode 'f' (default) = K3 reads the fp32 z tile; 'p' = the fp32 K1 also writes bf16(LN_in(z)) rows and K3 reads those; 'c' = z is cast
+# every entry is an instantiation compiled into the width's unit (csrc/tmn_sm90_unit.cuh); `k1_variants` / `k3_variants` = the alternatives
+# built.
+# 'f' entries: k3_mode 'f' (default) = K3 reads the fp32 z tile; 'p' = the fp32 K1 also writes bf16(LN_in(z)) rows and K3 reads those; 'c' =
+# z is cast
 # to bf16 once, the bf16 K1 runs on the cast, K3 mode c normalises the cast tile and adds the fp32 residual from global (fp32 out).
 INCOMING_MODE = (
     "kt"  # incoming direction: "kt" = K1 reads z transposed and writes transposed planes so both directions run the NT contraction;
@@ -48,7 +52,10 @@ TILE_TABLE = {
     ("sm_90a", 256, 256, "b"): dict(
         k1=(2, 64, 4, 4),
         k3=(2, 64, 4, 1),
-        k3_u_late=1,  # update-only K3 releasing z pair by pair: -18..-24 % K3 at N 800-2048 (per-kernel same-process A/B); 64 / 128 keep the eager release (measured faster there)   # K1 4 x 32 KB ring: -1..-3 % op vs (2,64,8,2) at N 1200-2048 (same-process A/B); K3 (1,128,4,1) at
+        # update-only K3 releasing z pair by pair: -18..-24 % K3 at N 800-2048 (per-kernel same-process A/B); 64 / 128 keep the eager
+        # release (measured faster there)   # K1 4 x 32 KB ring: -1..-3 % op vs (2,64,8,2) at N 1200-2048 (same-process A/B); K3 (1,128,4,1)
+        # at
+        k3_u_late=1,
         k1_variants=[(2, 64, 4, 4), (2, 64, 8, 2), (1, 128, 8, 2)],
         k3_variants=[(2, 64, 4, 1), (1, 128, 4, 1), (1, 64, 4, 1)],
     ),  # N > 1200: -0.6 % without / +1..3 % with residual -> not tabled
@@ -59,14 +66,18 @@ TILE_TABLE = {
         k1_variants=[(2, 64, 4, 2)],
         k3_variants=[(2, 64, 4, 1)],
         k3_variants_f=[(1, 64, 4, 1)],
-    ),  # fp32 z at 256: route "c" = one bf16 cast pass + the bf16 K1 + K3 mode c (fp32 residual/out); "p" = fp32 K1 emitting bf16 LN rows + K3 mode p; "f" = fp32 tiles (split-N K3)
+        # fp32 z at 256: route "c" = one bf16 cast pass + the bf16 K1 + K3 mode c (fp32 residual/out); "p" = fp32 K1 emitting bf16 LN rows + K3
+        # mode p; "f" = fp32 tiles (split-N K3)
+    ),
     ("sm_90a", 128, 128, "b"): dict(
         k1=(6, 32, 8, 2),
         k3=(3, 64, 8, 1),
         by_n={
             1536: dict(k3=(3, 64, 8, 1)),
             4096: dict(k3=(2, 64, 8, 1)),
-        },  # experiment: 192-token K3 (3 consumer WGs) as the default up to N 1536   # measured: 192-token K1 tile -3..-5 % op vs (2,64,8,2) at every N (same-process A/B); K3 two accumulator sets N <= 1536
+            # experiment: 192-token K3 (3 consumer WGs) as the default up to N 1536   # measured: 192-token K1 tile -3..-5 % op vs (2,64,8,2) at
+            # every N (same-process A/B); K3 two accumulator sets N <= 1536
+        },
         k1_variants=[
             (6, 32, 8, 2),
             (3, 64, 8, 2),
@@ -96,7 +107,9 @@ TILE_TABLE = {
             400: dict(k1=(6, 32, 4, 1), k3=(2, 64, 4, 2)),
             1536: dict(k1=(6, 32, 4, 1)),
             4096: dict(),
-        },  # measured: 192-token K1 tiles (3 consumer warpgroups): (6,32) N<=1536, (3,64) above (-7..-16 % K1 vs the 128-token tiles); K3 a2 N<=400
+            # measured: 192-token K1 tiles (3 consumer warpgroups): (6,32) N<=1536, (3,64) above (-7..-16 % K1 vs the 128-token tiles); K3 a2
+            # N<=400
+        },
         k1_variants=[
             (3, 64, 4, 1),
             (6, 32, 4, 1),
@@ -138,7 +151,8 @@ TILE_TABLE = {
             (3, 64, 4, 1),
         ],
     ),  # (3,64,4,1) fits now but loses by 11 %: 512 threads cap it at 128 registers and its epilogue spills 444/408.
-    # The default and (3,64,4,1) exist only in a TMN_K3_PACKED_RING build; against a unit built without it the lookup refuses by name (no such kernel), which is what an A/B build should do.
+    # The default and (3,64,4,1) exist only in a TMN_K3_PACKED_RING build; against a unit built without it the lookup refuses by name (no
+    # such kernel), which is what an A/B build should do.
     ("sm_90a", 128, 256, "f"): dict(
         k1=(2, 64, 8, 2),
         k3=(1, 64, 4, 1),
@@ -152,9 +166,13 @@ TILE_TABLE = {
             800: dict(k1=(6, 32, 8, 1)),
             1536: dict(),
             4096: dict(k3=(2, 64, 4, 2)),
-        },  # measured: 192-token K1 tiles (3 consumer warpgroups): (6,32) N<=800, (3,64) above (-9..-16 % K1 vs the 128-token tiles); K3 a2 N>=2048
-        # K3 is a 192-token three-warpgroup tile too (measured at the bidirectional template shape, N 384/768, interleaved: K3 -5.5 / -6.6 %, op -1.5 / -1.3 %).
-        # Ring size does nothing at this width: W_RESIDENT needs NSLOT >= 2 NB = 4, which the tabled ring already has, so 6 and 8 slots tie with 4 (and (3,64,8,1) ties with (3,64,4,1) at 166 vs 133 KB).
+            # measured: 192-token K1 tiles (3 consumer warpgroups): (6,32) N<=800, (3,64) above (-9..-16 % K1 vs the 128-token tiles); K3 a2
+            # N>=2048
+        },
+        # K3 is a 192-token three-warpgroup tile too (measured at the bidirectional template shape, N 384/768, interleaved: K3 -5.5 / -6.6
+        # %, op -1.5 / -1.3 %).
+        # Ring size does nothing at this width: W_RESIDENT needs NSLOT >= 2 NB = 4, which the tabled ring already has, so 6 and 8 slots tie
+        # with 4 (and (3,64,8,1) ties with (3,64,4,1) at 166 vs 133 KB).
         k1_variants=[
             (3, 64, 8, 1),
             (6, 32, 8, 1),
@@ -937,7 +955,8 @@ class Kernels:
             if ent[9] is not tm_o:
                 pack.set_tensor_map(0, tm_o, field=4)
                 ent[9] = tm_o
-        # residual word: 1 on the residual path; on the update-only kernel it selects the z-chunk release schedule (table data per width): 1 = pair by pair
+        # residual word: 1 on the residual path; on the update-only kernel it selects the z-chunk release schedule (table data per width): 1
+        # = pair by pair
         # after each pair's output pass (as the residual path does), 0 = every chunk at once after the fragment load
         pp, rf = (
             (prof.data_ptr() if prof is not None else 0),

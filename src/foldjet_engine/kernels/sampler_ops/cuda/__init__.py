@@ -26,7 +26,7 @@ def ext():
 @functools.lru_cache(maxsize=None)
 def ext_sm100():
     """The B200 (sm_100a) build: ``sampler_ops_sm100.cu`` = ``sampler_ops.cu`` (the H100 source, unchanged, PDL kept) + the B200 single-launch
-    variants (2026-11-17: thread-block-cluster augment / align kernels, the pooling with every atom row in flight, the sort-free pooling backward)."""
+    variants (thread-block-cluster augment / align kernels, the pooling with every atom row in flight, the sort-free pooling backward)."""
     from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     ensure_cuda_home()

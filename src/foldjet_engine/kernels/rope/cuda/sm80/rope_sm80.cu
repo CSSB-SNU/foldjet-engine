@@ -1,12 +1,15 @@
-// A100 (sm_80) 3D-RoPE kernels: the standalone rotation and the fused Q/K RMSNorm + rotation (forward, and the fused input backward), bf16 or fp32.
+// A100 (sm_80) 3D-RoPE kernels: the standalone rotation and the fused Q/K
+// RMSNorm + rotation (forward, and the fused input backward), bf16 or fp32.
 //
-//   rotary prefix: the first 2 HALF channels of a head, lo = x[:HALF], hi = x[HALF:2 HALF]:   lo' = lo cos - hi sin,  hi' = hi cos + lo sin   (the tail passes through)
+//   rotary prefix: the first 2 HALF channels of a head, lo = x[:HALF], hi = x[HALF:2 HALF]:   lo' = lo cos - hi sin,  hi' = hi cos + lo sin
+//                                                                                             (the tail passes through)
 //   fused forward:  x -> n = round(x rsqrt(mean(x^2) + eps)) -> rotate(n)
 //   fused backward: g (the gradient of the rotated n) -> gn = round(rotate^T(g)) -> dx = rq (gn - n mean(gn n)),  n = x rq (not rounded)
 //
-// A row is one (position, tensor, head) of D channels, owned by G = D / CE lanes (CE = 8 bf16 / 4 fp32 per 16-byte chunk), so a warp serves 32 / G rows: for D = 32, 4 heads, a warp
-// takes one position's q AND k rows (the cos / sin of the position are read once).  Chunk c of the rotary prefix pairs with chunk c +- HALF / CE of the same row: one shuffle.
-// The Q / K inputs are the strided views of the interleaved QKV projection (unit channel stride, 16-byte aligned rows); outputs are contiguous [N, S, H, D].
+// A row is one (position, tensor, head) of D channels, owned by G = D / CE lanes (CE = 8 bf16 / 4 fp32 per 16-byte chunk), so a warp serves
+// 32 / G rows: for D = 32, 4 heads, a warp takes one position's q AND k rows (the cos / sin of the position are read once).  Chunk c of the
+// rotary prefix pairs with chunk c +- HALF / CE of the same row: one shuffle. The Q / K inputs are the strided views of the interleaved QKV
+// projection (unit channel stride, 16-byte aligned rows); outputs are contiguous [N, S, H, D].
 #include "norm_common.cuh"
 
 #include <torch/extension.h>
@@ -22,7 +25,8 @@ using namespace norms;
 
 namespace {
 
-constexpr int NT = 128;                      // threads of a CTA: a one-shot grid of small CTAs (the hardware balances the load; a persistent grid-stride loop was 6-16 % slower on this streaming kernel)
+constexpr int NT = 128;                      // threads of a CTA: a one-shot grid of small CTAs (the hardware balances the
+                                             // load; a persistent grid-stride loop was 6-16 % slower on this streaming kernel)
 constexpr int NW = NT / 32;
 
 struct Str { long n, s, h; };   // element strides of an [N, S, H, D] view (the channel stride is 1)
@@ -30,7 +34,8 @@ struct Str { long n, s, h; };   // element strides of an [N, S, H, D] view (the 
 template <typename XT> __device__ __forceinline__ float rnd(float v) { return v; }
 template <> __device__ __forceinline__ float rnd<bf>(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 
-// MODE 0: standalone rotation of Q (K, GQ, GK unused);  1: fused norm + rotation (Q, K -> OQ, OK);  2: its backward (Q, K, GQ, GK -> OQ = dq, OK = dk)
+// MODE 0: standalone rotation of Q (K, GQ, GK unused);  1: fused norm + rotation
+// (Q, K -> OQ, OK);  2: its backward (Q, K, GQ, GK -> OQ = dq, OK = dk)
 template <typename XT, int D, int MODE>
 __global__ void __launch_bounds__(NT) rope_kernel(const XT* __restrict__ Q, const XT* __restrict__ K, const XT* __restrict__ GQ, const XT* __restrict__ GK,
                                                   XT* __restrict__ OQ, XT* __restrict__ OK, const float* __restrict__ C, const float* __restrict__ S, Str sq, Str sk,
@@ -97,7 +102,8 @@ __global__ void __launch_bounds__(NT) rope_kernel(const XT* __restrict__ Q, cons
         Chunk<XT>::unpack(gr, v);
       }
     }
-    // the partner chunk's values (bf16 packed for the shuffle: v is exactly representable in bf16 in the fused modes; the standalone rotation reads bf16 inputs)
+    // the partner chunk's values (bf16 packed for the shuffle: v is exactly representable
+    // in bf16 in the fused modes; the standalone rotation reads bf16 inputs)
     float pv[CE];
     if constexpr (sizeof(XT) == 2) {
       uint4 pk;
@@ -111,7 +117,8 @@ __global__ void __launch_bounds__(NT) rope_kernel(const XT* __restrict__ Q, cons
     }
     float o[CE];
     if constexpr (MODE == 2) {
-      // rotate^T: lo' = g_lo cos + g_hi sin, hi' = g_hi cos - g_lo sin; non-rotary channels pass (cos 1, sin 0); rounded to the activation dtype
+      // rotate^T: lo' = g_lo cos + g_hi sin, hi' = g_hi cos - g_lo sin;
+      // non-rotary channels pass (cos 1, sin 0); rounded to the activation dtype
       float gn[CE], dot = 0.f;
 #pragma unroll
       for (int e = 0; e < CE; ++e) {
@@ -217,7 +224,8 @@ void by_dtype(const at::Tensor& q, const at::Tensor& k, const at::Tensor& gq, co
 
 }  // namespace
 
-// out = rotate(x) over the leading 2 HALF channels (x [N, S, H, D] strided view, cos / sin fp32 [N or 1, S, HALF]); ssign = -1 rotates by the opposite angle (the backward)
+// out = rotate(x) over the leading 2 HALF channels (x [N, S, H, D] strided view, cos /
+// sin fp32 [N or 1, S, HALF]); ssign = -1 rotates by the opposite angle (the backward)
 void rope_apply(at::Tensor x, at::Tensor cos, at::Tensor sin, at::Tensor out, double ssign) {
   c10::cuda::CUDAGuard guard(x.device());
   check_angles(cos, sin, x.size(0), x.size(1));

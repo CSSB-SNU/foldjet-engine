@@ -74,7 +74,9 @@ _NATIVE_TRAINING_SCOPE: ContextVar[bool] = ContextVar("pwa_native_training", def
 _SPLIT_MIN_N = 512
 
 
-NMAX_INFER = _wide.NMAX_INFER  # longest sequence of the inference path (pair_fwd3: the shared-memory row of logits up to 2048, the output rows past it; the bound is the 80 GB of the H100)
+# longest sequence of the inference path (pair_fwd3: the shared-memory row of logits up to 2048, the output rows past it; the bound is the
+# 80 GB of the H100)
+NMAX_INFER = _wide.NMAX_INFER
 
 
 def _split_contraction(n: int) -> bool:
@@ -98,7 +100,8 @@ def _training_default_shape(s: int, n: int) -> bool:
     return NATIVE_ANY_SHAPE and s > 0 and s % 2 == 0 and 0 < n <= 1024 and n % 128 == 0
 
 
-#: The CUDA pair backward (`pair_bwd3`) only at the six qualified shapes: its dgamma_z / dWb differ from the Triton kernel's by a few 1e-3 of
+#: The CUDA pair backward (`pair_bwd3`) only at the six qualified shapes: its dgamma_z / dWb differ from the Triton kernel's by a few 1e-3
+#: of
 #: the fp64 gold, which at d_pair 128 turned two GREEN rows of the accuracy run YELLOW (MSAPairWeightedAveraging 8 x 32, S 384, N 512 / 768:
 #: ln_pair.weight 0.96 -> 1.03, to_bias.weight 0.89 -> 1.02 of tol). NATIVE_PAIR_ANY_SHAPE = True routes every native shape through it.
 NATIVE_PAIR_ANY_SHAPE = False
@@ -193,7 +196,8 @@ def refusal(
         if wide:  # the wide path pads the length to a multiple of 16 itself; any depth
             if cap != (9, 0):
                 return "the wide kernels are built for sm_90a"
-            # inference past 1024 (FoldJet 5I28, E3): every wide width, the BIG build (d_msa 256 x 8 x 32, d_pair 512) included -- pair_fwd3's
+            # inference past 1024 (FoldJet 5I28, E3): every wide width, the BIG build (d_msa 256 x 8 x 32, d_pair 512) included --
+            # pair_fwd3's
             # bf16 row of 2048 logits fits next to its d_pair 512 tiles (pair_wide.cu NMAX_FWD); the MSA-side kernels take any N
             wide_max = _wide.NMAX if torch.is_grad_enabled() else _wide.NMAX_INFER
             if not 0 < n <= wide_max or s == 0:
@@ -782,7 +786,9 @@ class _PwaMath(torch.autograd.Function):
                 key = getattr(ctx, "key_mask", None)
                 key = key if key is not None and key.numel() else None
                 dz, dWb, dzw = k["pair3"].pair_bwd3(z, w16, dw, zw, eps_z, wb16, key)
-            else:  # the shapes beyond the six: the MSA side is native, the pair side stays the Triton kernel (accuracy of dgamma_z / dWb: see _native_pair_shape)
+            # the shapes beyond the six: the MSA side is native, the pair side stays the Triton kernel (accuracy of dgamma_z / dWb: see
+            # _native_pair_shape)
+            else:
                 dz, dWb, dzw = pair_bwd(z, w16, dw, zw, eps_z, wb, BJ=32)
             leaves = _cast_cuda.cast(
                 [dlw, dlb, dWv, dWg, dzw, dWb, dWo],
@@ -911,7 +917,8 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         wg16 = module.to_gate.weight.detach().to(bf).contiguous()
         wo16 = module.to_out.weight.detach().to(bf).contiguous()
     if native and k.get("gateout") is not None and _split_contraction(n):
-        # contraction on cuBLAS (it runs the same FLOPs ~2x faster than the fused kernel's n=64 wgmma tiles), gate / out pass in its own kernel;
+        # contraction on cuBLAS (it runs the same FLOPs ~2x faster than the fused kernel's n=64 wgmma tiles), gate / out pass in its own
+        # kernel;
         # at small N the fused kernel wins (the o round trip and the extra launch cost more than the faster contraction saves)
         out = k["gateout"].pwa_gateout(torch.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
     elif "fwd3" in k:
@@ -1023,7 +1030,8 @@ def _forward_op(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: fl
     scope = _NATIVE_TRAINING_SCOPE.set(_native_scope(args[0]))
     try:
         ctx = _SavedContext()
-        out = _PwaMath.forward(ctx, *args, eps_m, eps_z, p_drop)  # pyright: ignore[reportCallIssue]  -- args: the ten inputs in forward's order
+        # args: the ten inputs in forward's order
+        out = _PwaMath.forward(ctx, *args, eps_m, eps_z, p_drop)  # pyright: ignore[reportCallIssue]
         sv = ctx.saved_tensors
         f8 = [] if ctx.f8_vs is None else [ctx.f8_vs]  # the FP8 training route: v's scale for the backward
         return [out, *sv[2:6], sv[13] if p_drop else args[0].new_empty((0,)), *f8]

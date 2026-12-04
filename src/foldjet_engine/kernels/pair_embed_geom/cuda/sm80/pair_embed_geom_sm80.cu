@@ -18,8 +18,8 @@
 
 void backward(torch::Tensor g, torch::Tensor codes, torch::Tensor tpart, torch::Tensor dtbl, int64_t mode, int64_t impl);
 #define backward(...) backward_h100(__VA_ARGS__)   // the H100 definition only: the pybind entry `&backward` names the one below
-// MWE_HAS_GT2: the one-launch inference forwards (gt 2, section at the end) are built: always for the RTX 5090 (MWE_SM120), and for the A100 by
-// -DMWE_FWD_GT2 (sm80/__init__.py; griddepcontrol is sm_90+: pdl_wait / pdl_trigger are no-ops below it)
+// MWE_HAS_GT2: the one-launch inference forwards (gt 2, section at the end) are built: always for the RTX 5090 (MWE_SM120), and for the
+// A100 by -DMWE_FWD_GT2 (sm80/__init__.py; griddepcontrol is sm_90+: pdl_wait / pdl_trigger are no-ops below it)
 #if defined(MWE_SM120) || defined(MWE_FWD_GT2)
 #define MWE_HAS_GT2 1
 #endif
@@ -30,8 +30,8 @@ void ln_backward(torch::Tensor tbl, torch::Tensor codes, torch::Tensor dh, torch
 #define ln_backward(...) ln_backward_h100(__VA_ARGS__)
 #endif
 #ifdef MWE_HAS_GT2
-// the two forwards: `forward` / `forward_ca` below (gt 2: the RTX 5090 inference launches, sm120 section at the end); the H100 host functions
-// serve gt 0 / 1
+// the two forwards: `forward` / `forward_ca` below (gt 2: the RTX 5090 inference launches, sm120 section at the end); the H100 host
+// functions serve gt 0 / 1
 void forward_ca(torch::Tensor tbl, torch::Tensor ca, torch::Tensor mask, torch::Tensor idx, torch::Tensor dlim, torch::Tensor out, torch::Tensor codes,
                 int64_t ln, double eps, int64_t jp, int64_t gt);
 #define forward_ca(...) forward_ca_h100(__VA_ARGS__)
@@ -77,8 +77,8 @@ Fork& fork_events() {
 void backward_sm120(torch::Tensor g, torch::Tensor codes, torch::Tensor tpart, torch::Tensor dtbl, int64_t mode, int64_t impl);
 #endif
 
-// impl 3: tpart fp32 scratch [KS][NBLK][NTAB][256]; impl 4 (RTX 5090 only): [NB][NTAB][256], NB = tpart's partial count; else the H100 entry
-// point (tpart [NBLK][NTAB][256])
+// impl 3: tpart fp32 scratch [KS][NBLK][NTAB][256]; impl 4 (RTX 5090 only): [NB][NTAB][256], NB = tpart's partial count; else the H100
+// entry point (tpart [NBLK][NTAB][256])
 void backward(torch::Tensor g, torch::Tensor codes, torch::Tensor tpart, torch::Tensor dtbl, int64_t mode, int64_t impl) {
 #ifdef MWE_SM120
   if (impl >= 4) { backward_sm120(g, codes, tpart, dtbl, mode, impl); return; }
@@ -173,11 +173,12 @@ void ln_backward(torch::Tensor tbl, torch::Tensor codes, torch::Tensor dh, torch
 
 // ---- RTX 5090 table gradient (impl 4: 64 channels a CTA, impl 5: 128) ------------------------------------------------------------------
 // The product dT = F^T G of pg_bwd_mma (the one-hot A fragments built in registers from the codes, B = a cp.async ring of 64-pair gradient
-// tiles read by ldmatrix.trans, mma.sync m16n8k16, fp32 accumulators), with the table rows packed: 16-row m-tile k is table rows 16k .. 16k + 15
-// (encoder: 20 m-tiles = 320 rows for the 317, decoder: 10 = 160 for the 157; pg_bwd_mma pads every feature group to 32 rows: 416 / 160), and
-// the pairs cut in NB contiguous slices (NB = the partial count of the caller's scratch, sized for the card's 170 SMs) instead of the H100's 33.
-// A table row r of the pair's code: hit iff (c.x & req) == req and ((word >> sh) & mk) == loc (word c.y for the angles), the chain row the chain
-// product (bf16). Partials [NB][NTAB][256] fp32 summed in slice order (pg80_reduce_tbl): bitwise deterministic, no atomics.
+// tiles read by ldmatrix.trans, mma.sync m16n8k16, fp32 accumulators), with the table rows packed: 16-row m-tile k is table rows 16k .. 16k
+// + 15 (encoder: 20 m-tiles = 320 rows for the 317, decoder: 10 = 160 for the 157; pg_bwd_mma pads every feature group to 32 rows: 416 /
+// 160), and the pairs cut in NB contiguous slices (NB = the partial count of the caller's scratch, sized for the card's 170 SMs) instead of
+// the H100's 33. A table row r of the pair's code: hit iff (c.x & req) == req and ((word >> sh) & mk) == loc (word c.y for the angles), the
+// chain row the chain product (bf16). Partials [NB][NTAB][256] fp32 summed in slice order (pg80_reduce_tbl): bitwise deterministic, no
+// atomics.
 namespace {
 constexpr int TP5 = 64, ST5 = 4;
 struct RowD { uint32_t req, mk, loc; int sh, sel, chain; };
@@ -210,13 +211,14 @@ __device__ __forceinline__ uint32_t onehot_el(const RowD& d, const uint4& c, uin
 template <int MODE> struct G5 {
   static constexpr int NTAB = MODE == 0 ? NT : NT_CA, MT = (NTAB + 15) / 16, WR = MT / 2;
 };
-// shared memory of pg120_bwd: ST stages of [64 pairs x 64 WC channels] bf16 + codes (+ LNF: the per-pair LayerNorm statistics, and the table's
-// slice [NTAB][64 WC] bf16)
+// shared memory of pg120_bwd: ST stages of [64 pairs x 64 WC channels] bf16 + codes (+ LNF: the per-pair LayerNorm statistics, and the
+// table's slice [NTAB][64 WC] bf16)
 template <int MODE, int WC, int ST, bool LNF> constexpr size_t g5_smem() {
   return (size_t)ST * (TP5 * 128 * WC + TP5 * 16 + (LNF ? TP5 * 16 : 0)) + (LNF ? (size_t)G5<MODE>::NTAB * 128 * WC : 0);
 }
 
-// LNF: the pair's 8 channels [c0, c0 + 8) of the CTA's table slice Ts (row pitch 64 WC), summed as gather_rows sums them (the forward's order)
+// LNF: the pair's 8 channels [c0, c0 + 8) of the CTA's table slice Ts (row
+// pitch 64 WC), summed as gather_rows sums them (the forward's order)
 template <int MODE, int WC>
 __device__ __forceinline__ void slice_rows(const __nv_bfloat16* Ts, const uint4& cd, int c0, float (&x)[8]) {
 #pragma unroll
@@ -246,8 +248,9 @@ __device__ __forceinline__ void slice_rows(const __nv_bfloat16* Ts, const uint4&
   }
 }
 
-// LNF: d pair = rstd (dh - mean(dh) - hat mean(dh hat)) of one tile, in place (dh -> d pair, bf16; zeros for padding), hat = (bf16(pair) - mean) rstd
-// recomputed from the codes and the table slice; the statistics (mean, rstd, mean(dh), mean(dh hat)) per pair from pg120_ln_stats
+// LNF: d pair = rstd (dh - mean(dh) - hat mean(dh hat)) of one tile, in place (dh -> d pair, bf16; zeros for padding), hat = (bf16(pair) -
+// mean) rstd recomputed from the codes and the table slice; the statistics (mean, rstd, mean(dh), mean(dh hat)) per pair from
+// pg120_ln_stats
 template <int MODE, int WC, int NTH>
 __device__ __forceinline__ void ln_convert(unsigned char* Bst, const uint4* Cst, const float4* Sst, const __nv_bfloat16* Ts, int tid) {
   for (int c = tid; c < TP5 * 8 * WC; c += NTH) {
@@ -273,8 +276,8 @@ __device__ __forceinline__ void ln_convert(unsigned char* Bst, const uint4* Cst,
   }
 }
 
-// LNF false: the table gradient of g (= d pair); LNF true: of the LayerNorm backward of g (= d LayerNorm(pair)), the d pair never stored (each
-// tile converted in shared memory one tile ahead of its products, ln_convert; tbl / stats / ln unused otherwise)
+// LNF false: the table gradient of g (= d pair); LNF true: of the LayerNorm backward of g (= d LayerNorm(pair)), the d pair never stored
+// (each tile converted in shared memory one tile ahead of its products, ln_convert; tbl / stats / ln unused otherwise)
 template <int MODE, int WC, int ST, bool LNF>
 __global__ void __launch_bounds__(G5<MODE>::WR * WC * 32, 1)
 pg120_bwd(const __nv_bfloat16* g, const uint4* codes, long long P, long long per, float* tpart, const __nv_bfloat16* tbl, const float4* stats) {
@@ -283,7 +286,8 @@ pg120_bwd(const __nv_bfloat16* g, const uint4* codes, long long P, long long per
   static_assert(NTH >= TP5, "one thread per pair code of a tile");
   static_assert(ST >= 2 + LA, "stages");
   extern __shared__ __align__(128) unsigned char sm5[];
-  unsigned char* Bs = sm5;                                   // [ST][TP5 pairs][64 WC channels] bf16, 16-byte chunks XOR-swizzled by (pair & 7)
+  unsigned char* Bs = sm5;                                   // [ST][TP5 pairs][64 WC channels] bf16,
+                                                             // 16-byte chunks XOR-swizzled by (pair & 7)
   uint4* Cs = reinterpret_cast<uint4*>(sm5 + ST * BST);      // [ST][TP5] codes
   float4* Ss = reinterpret_cast<float4*>(sm5 + ST * (BST + TP5 * 16));                        // LNF: [ST][TP5] statistics
   __nv_bfloat16* Ts = reinterpret_cast<__nv_bfloat16*>(sm5 + ST * (BST + TP5 * 32));          // LNF: [NTAB][64 WC] table slice
@@ -397,8 +401,8 @@ void launch_bwd120(const __nv_bfloat16* gp, const uint4* cp, long long P, float*
   k<<<dim3(4 / WC, nb), G5<MODE>::WR * WC * 32, smem, st>>>(gp, cp, P, per, tp, tbl, stats);
 }
 
-// The LayerNorm statistics of every pair for the fused backward: (mean, rstd) of bf16(pair) and (mean(dh), mean(dh hat)), as ln_bwd_group computes
-// them (a warp per pair, the table through the L1, UL pairs in flight); zeros for padding. Memory-bound: reads dh once.
+// The LayerNorm statistics of every pair for the fused backward: (mean, rstd) of bf16(pair) and (mean(dh), mean(dh hat)), as ln_bwd_group
+// computes them (a warp per pair, the table through the L1, UL pairs in flight); zeros for padding. Memory-bound: reads dh once.
 template <int MODE, int UL>
 __global__ void __launch_bounds__(256, 3)
 pg120_ln_stats(const __nv_bfloat16* __restrict__ tbl, const uint4* codes, const __nv_bfloat16* dh, float4* stats, long long P, float eps) {
@@ -475,8 +479,9 @@ void backward_sm120(torch::Tensor g, torch::Tensor codes, torch::Tensor tpart, t
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The fused LayerNorm + table gradient (ln_backward's mode 2 / 3 = encoder / decoder): the table gradient straight from d LayerNorm(pair) = dh.
-// scratch fp32: [NB][NTAB][256] partials | [P] float4 statistics | the table gradient [NTAB][256] bf16 (NTAB * 128 floats), NB from its size.
+// The fused LayerNorm + table gradient (ln_backward's mode 2 / 3 = encoder / decoder): the table gradient straight from d LayerNorm(pair) =
+// dh. scratch fp32: [NB][NTAB][256] partials | [P] float4 statistics | the table gradient [NTAB][256] bf16 (NTAB * 128 floats), NB from its
+// size.
 // impl (the decoder): 5 = 128 channels a CTA (3 stages), 4 = 64 (4 stages); the encoder: 64 channels, 4 stages.
 void ln_table_grad_sm120(torch::Tensor tbl, torch::Tensor codes, torch::Tensor dh, torch::Tensor scratch, int64_t mode, double eps, int64_t impl) {
   const at::cuda::CUDAGuard guard(dh.device());
@@ -507,10 +512,11 @@ void ln_table_grad_sm120(torch::Tensor tbl, torch::Tensor codes, torch::Tensor d
 #endif  // MWE_SM120
 #ifdef MWE_HAS_GT2
 // ---- RTX 5090 inference forwards (gt 2) -------------------------------------------------------------------------------------------------
-// The forward-only launches of the two modules without their per-call preparation kernels (modules/pair_embed.py `_prepared`: the transposed
-// bf16 table, the uint8 masks, the int32 indices): the table is the module's weight [256, NT] (fp32 or bf16), transposed and rounded to bf16
-// here by one kernel (pg120_table: the values of `tbl.copy_(weight.t())`), the masks are read as bytes (bool or uint8), the indices as int32 or
-// int64 (IdxT), the bin limits are the module's (cached per device by the caller). The kernels: pg_fwd's (encoder) and the decoder's below.
+// The forward-only launches of the two modules without their per-call preparation kernels (modules/pair_embed.py `_prepared`: the
+// transposed bf16 table, the uint8 masks, the int32 indices): the table is the module's weight [256, NT] (fp32 or bf16), transposed and
+// rounded to bf16 here by one kernel (pg120_table: the values of `tbl.copy_(weight.t())`), the masks are read as bytes (bool or uint8), the
+// indices as int32 or int64 (IdxT), the bin limits are the module's (cached per device by the caller). The kernels: pg_fwd's (encoder) and
+// the decoder's below.
 namespace {
 __device__ __forceinline__ float as_f32(float v) { return v; }
 __device__ __forceinline__ float as_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
@@ -553,7 +559,8 @@ void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, cudaStream_t st
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = attr;
-  static const bool pdl_ok = [] {  // programmatic stream serialization is sm_90+ (the A100 build launches plainly: pdl_wait is a no-op there)
+  static const bool pdl_ok = [] {  // programmatic stream serialization is sm_90+ (the A100
+                                   // build launches plainly: pdl_wait is a no-op there)
     int d = 0, major = 0;
     cudaGetDevice(&d);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d);
@@ -656,8 +663,9 @@ pg120_fwd(const __nv_bfloat16* tbl, const float* bb, const uint8_t* ca, const ui
   }
 }
 
-// The encoder, one non-persistent CTA per PB consecutive pairs (in (b, i, j) order, across rows): thread t bins pair t (pg_fwd's arithmetic),
-// then warp w gathers and stores pairs 32 w .. 32 w + 31 PU at a time (pg_fwd's warp-per-pair layout and LayerNorm, store_pairs).
+// The encoder, one non-persistent CTA per PB consecutive pairs (in (b, i, j) order, across rows): thread t bins pair t (pg_fwd's
+// arithmetic), then warp w gathers and stores pairs 32 w .. 32 w + 31 PU at a time (pg_fwd's warp-per-pair layout and LayerNorm,
+// store_pairs).
 template <typename IdxT, int PB>
 __global__ void __launch_bounds__(PB)
 pg120_fwd_blk(const __nv_bfloat16* tbl, const float* bb, const uint8_t* ca, const uint8_t* cb, const uint8_t* mask, const IdxT* idx, const IdxT* chains,
@@ -738,9 +746,9 @@ pg120_fwd_blk(const __nv_bfloat16* tbl, const float* bb, const uint8_t* ca, cons
   }
 }
 
-// The decoder, one non-persistent CTA per PB consecutive pairs (in (b, i, j) order, across rows): a half-warp per pair (16 lanes x 16 channels:
-// channels 8 l .. 8 l + 7 and 128 + 8 l .. of lane l, so that a half-warp's store writes 256 contiguous bytes), its 16 lanes binning the pair
-// redundantly (broadcast loads), no item loop: the launch is a stream of short CTAs, as a fill is.
+// The decoder, one non-persistent CTA per PB consecutive pairs (in (b, i, j) order, across rows): a half-warp per pair (16 lanes x 16
+// channels: channels 8 l .. 8 l + 7 and 128 + 8 l .. of lane l, so that a half-warp's store writes 256 contiguous bytes), its 16 lanes
+// binning the pair redundantly (broadcast loads), no item loop: the launch is a stream of short CTAs, as a fill is.
 template <typename IdxT, int PB>
 __global__ void __launch_bounds__(PB * 16)
 pg120_fwd_ca_blk(const __nv_bfloat16* __restrict__ tbl, const float* __restrict__ ca, const uint8_t* __restrict__ mask, const IdxT* __restrict__ idx,
@@ -807,9 +815,9 @@ pg120_fwd_ca_blk(const __nv_bfloat16* __restrict__ tbl, const float* __restrict_
 }
 
 
-// The decoder with the bf16x2 forms (A100 / any sm_80+): as pg120_fwd_ca_blk, but the two table rows are summed packed (__hadd2: the sum of two
-// bf16 rounded once to bf16, the value the fp32 sum rounds to) and the LayerNorm reads the packed words, so a pair is ~half the instructions;
-// without the LayerNorm the packed sums are stored as they are.
+// The decoder with the bf16x2 forms (A100 / any sm_80+): as pg120_fwd_ca_blk, but the two table rows are summed packed (__hadd2: the sum of
+// two bf16 rounded once to bf16, the value the fp32 sum rounds to) and the LayerNorm reads the packed words, so a pair is ~half the
+// instructions; without the LayerNorm the packed sums are stored as they are.
 __device__ __forceinline__ uint32_t add2_bf16(uint32_t a, uint32_t b) {
   __nv_bfloat162 x = __hadd2(*reinterpret_cast<__nv_bfloat162*>(&a), *reinterpret_cast<__nv_bfloat162*>(&b));
   return *reinterpret_cast<uint32_t*>(&x);
@@ -818,7 +826,8 @@ template <typename IdxT, int PB, int FAST, int LPP>
 __global__ void __launch_bounds__(PB * LPP)
 pg80_fwd_ca_pk(const __nv_bfloat16* __restrict__ tbl, const float* __restrict__ ca, const uint8_t* __restrict__ mask, const IdxT* __restrict__ idx,
                const float* __restrict__ dlim, __nv_bfloat16* __restrict__ out, uint4* codes, int n, long long P, int nd, int ln, float eps) {
-  // LPP lanes a pair, NK = 32 / LPP chunks of 8 channels a lane: lane l holds channels 8 l + 8 LPP k .. + 7 (k < NK), so that LPP lanes store 16 LPP contiguous bytes
+  // LPP lanes a pair, NK = 32 / LPP chunks of 8 channels a lane: lane l holds channels
+  // 8 l + 8 LPP k .. + 7 (k < NK), so that LPP lanes store 16 LPP contiguous bytes
   constexpr int NK = 32 / LPP, NW = 4 * NK, NE = 8 * NK;
   __shared__ float dlim_s[32];
   if (threadIdx.x < 32) dlim_s[threadIdx.x] = threadIdx.x < nd ? dlim[threadIdx.x] : 0.f;
@@ -858,7 +867,8 @@ pg80_fwd_ca_pk(const __nv_bfloat16* __restrict__ tbl, const float* __restrict__ 
     float x[NE];
 #pragma unroll
     for (int e = 0; e < NW; e++) { x[2 * e] = bf_lo(q[e]); x[2 * e + 1] = bf_hi(q[e]); }
-    if constexpr (FAST == 1) {  // sum and sum of squares of the (bf16-valued) channels in one pass and one shuffle round; normalized by one fma
+    if constexpr (FAST == 1) {  // sum and sum of squares of the (bf16-valued) channels in
+                                // one pass and one shuffle round; normalized by one fma
       float s = 0.f, s2 = 0.f;
 #pragma unroll
       for (int e = 0; e < NE; e++) { s += x[e]; s2 = fmaf(x[e], x[e], s2); }
@@ -917,9 +927,10 @@ void forward_ca(torch::Tensor tbl, torch::Tensor ca, torch::Tensor mask, torch::
   const int nd = (int)dlim.numel(), l = (int)ln;
   const float e = (float)eps;
   if (gt == 2) {                                              // the launch: CTAs of 32 pairs
-    // jp (variant): 0 = the card's choice: the RTX 5090 pg120_fwd_ca_blk (32 pairs a CTA), else (A100) the packed kernel pg80_fwd_ca_pk with 8 lanes a pair
-    // (16 pairs a CTA) and the two-pass LayerNorm statistics. Measured on the A100 (L2 flushed, one sample, L 256 / 384, with the LayerNorm): 25.3 / 48.5 us
-    // against 35.3 / 75.0 for pg120_fwd_ca_blk and 30.0 / 57.9 for the Triton kernel; 5 samples: 101.6 / 227.7 against 166.5 / 375 and 117.6 / 260 us.
+    // jp (variant): 0 = the card's choice: the RTX 5090 pg120_fwd_ca_blk (32 pairs a CTA), else (A100) the packed kernel pg80_fwd_ca_pk
+    // with 8 lanes a pair (16 pairs a CTA) and the two-pass LayerNorm statistics. Measured on the A100 (L2 flushed, one sample, L 256 /
+    // 384, with the LayerNorm): 25.3 / 48.5 us against 35.3 / 75.0 for pg120_fwd_ca_blk and 30.0 / 57.9 for the Triton kernel; 5 samples:
+    // 101.6 / 227.7 against 166.5 / 375 and 117.6 / 260 us.
     // 1: pg120_fwd_ca_blk; 2: the packed kernel with one-pass statistics (sum and sum of squares, one fma to normalize)
     int var = (int)jp;
 #ifndef MWE_SM120

@@ -99,7 +99,7 @@ def pair_embed_adaln_cuda(tbl, lnw, lnb, gamma, beta, xt, sc, idx, mask, xlim, c
     return PairEmbedAdaLNFunction.apply(tbl, lnw, lnb, gamma, beta, xt, sc, idx, mask, xlim, clim, has_sc, nS, nX, eps1, eps2)
 
 
-# ---- B200 (sm_100a): kernels/pair_embed_adaln/cuda/sm100 ``forward_b200`` / ``backward_b200`` (2026-11-17) -------------------------------
+# ---- B200 (sm_100a): kernels/pair_embed_adaln/cuda/sm100 ``forward_b200`` / ``backward_b200`` ------------------------------------------
 def _fwd_b200_fake(tbl, lnw, lnb, gamma, beta, xt, sc, idx, mask, xlim, clim, has_sc, nS, nX, eps1, eps2, train):
     B, n = idx.shape
     return [

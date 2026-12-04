@@ -250,7 +250,8 @@ def test_padded_n_replay_builds_no_tables(atom_key, n_atoms):
     """N not a multiple of 128: a second eager call hits the hoisted tables, and a step captured under ``static_inputs()`` reads every one
     from the eager cache (none made inside the capture) and runs none of their kernels at a replay -- bitwise equal to eager.
 
-    The tables were keyed on a padded copy of the key mask / conformer ids made per call: every call missed, and every replay remade them."""
+    The tables were keyed on a padded copy of the key mask / conformer ids
+    made per call: every call missed, and every replay remade them."""
     from torch.profiler import ProfilerActivity, profile
 
     from foldjet_engine.capture import clear_weight_caches

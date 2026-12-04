@@ -1,12 +1,15 @@
-// gemm_swiglu_f8_sm100.cu -- h = bf16(silu(a) * b), [a | b] = (sx x8) (Wa8 sa ; Wb8 sb)^T, sm_100a: the e4m3 form of gemm_swiglu2_sm100.cu (the B200 bf16
-// token DiT transition expand GEMM with the SwiGLU in its epilogue). OPT-IN (token_dit_fp8_b200.py); the bf16 kernel is untouched.
+// gemm_swiglu_f8_sm100.cu -- h = bf16(silu(a) * b), [a | b] = (sx x8) (Wa8 sa ; Wb8 sb)^T, sm_100a: the e4m3 form of gemm_swiglu2_sm100.cu
+// (the B200 bf16 token DiT transition expand GEMM with the SwiGLU in its epilogue). OPT-IN (token_dit_fp8_b200.py); the bf16 kernel is
+// untouched.
 //
 // Same 2-CTA tcgen05 structure, ring, TMEM double buffer and h staging as gemm_swiglu2_sm100.cu. What changes:
-//   * X (e4m3 [M][D], dynamic per-row scale sx[M] fp32) and Wa / Wb (e4m3 [H][D], static per-output-channel scales swa / swb [H] fp32) stream in
-//     128-ELEMENT K-blocks (= the same 128 B swizzle row, the same 32 KB per stage): NKB = D / 128, four kind::f8f6f4 steps of K = 32 each.
+//   * X (e4m3 [M][D], dynamic per-row scale sx[M] fp32) and Wa / Wb (e4m3 [H][D], static per-output-channel scales swa / swb [H] fp32)
+//     stream in 128-ELEMENT K-blocks (= the same 128 B swizzle row, the same 32 KB per stage): NKB = D / 128, four kind::f8f6f4 steps of K
+//     = 32 each.
 //   * the fp32 accumulators hold the unscaled e4m3 product; the SwiGLU epilogue applies the scales in fp32 before silu:
 //         a = acc_a * sx[row] * swa[unit],  b = acc_b * sx[row] * swb[unit],  h = bf16(a * sigmoid(a) * b)
-//     (TMEM lane = row, so the row scale is one register per thread; the 64 unit scales of a step are two float2 loads per pair of units from L1).
+//     (TMEM lane = row, so the row scale is one register per thread; the 64 unit scales of a step are two float2 loads per pair of units
+//     from L1).
 // -DDIM=<D> (multiple of 128) -DHMUL=<H / D>.  -DITEM_SCHED as the bf16 build.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"

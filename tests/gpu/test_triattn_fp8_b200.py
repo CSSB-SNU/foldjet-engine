@@ -1,14 +1,18 @@
-"""B200 (sm_100a) TriangleAttention FP8 route: e4m3 P and V on tcgen05 ``kind::f8f6f4`` (``b200_fp8``, ``b200_sources/triattn_f8_sm100.cu``).
+"""B200 (sm_100a) TriangleAttention FP8 route: e4m3 P and V on tcgen05
+``kind::f8f6f4`` (``b200_fp8``, ``b200_sources/triattn_f8_sm100.cu``).
 
-OPT-IN: the default route is untouched (bit tests live in the ``bitscan`` tools of docs/b200/fp8.md; here: off = no route call, same bytes as before).
+OPT-IN: the default route is untouched (bit tests live in the ``bitscan``
+tools of docs/b200/fp8.md; here: off = no route call, same bytes as before).
 
 - FP8 off: no e4m3 call, counters 0, repeated bytes; enabling then disabling returns to the same bytes.
-- Accuracy against the fp32 PyTorch statements (judge form max|y - y64| / max|y64| <= 8e-3, the H100 FP8 PV tolerance) at every head-dim-32 geometry,
-  starting and ending node, key mask, ragged length, batch of two.
+- Accuracy against the fp32 PyTorch statements (judge form max|y - y64| / max|y64| <= 8e-3, the H100 FP8 PV tolerance) at every head-dim-32
+  geometry, starting and ending node, key mask, ragged length, batch of two.
 - Large logits (Wq / Wk x3, bias x25): finite, no NaN / inf, error against the fp32 statements within a small multiple of the bf16 route's.
 - CUDA-graph replay == the eager call (calibrated site); an uncalibrated capture takes the default route (counted).
-- Saturation guard: a V far above the calibration absmax sets the guard, ``take_overflow`` / ``rescale_all`` clear it and the redone call is finite.
-- Whitelist: only models of ``fp8.TRIATTN_MODELS`` serve it (Boltz-2 / IntelliFold2 / no model: the default route, same bytes); route stats keys.
+- Saturation guard: a V far above the calibration absmax sets the guard,
+  ``take_overflow`` / ``rescale_all`` clear it and the redone call is finite.
+- Whitelist: only models of ``fp8.TRIATTN_MODELS`` serve it (Boltz-2 /
+  IntelliFold2 / no model: the default route, same bytes); route stats keys.
 """
 
 import copy
@@ -37,7 +41,8 @@ def _needs_b200() -> None:
 
 @pytest.fixture(autouse=True)
 def _switches():
-    """Every test starts and ends with the TriAttn FP8 switches off (the H100 module's, which ``fp8.enable_triattn`` sets and ``b200_fp8`` reads); the S gates are opened to 256 for the small test sizes."""
+    """Every test starts and ends with the TriAttn FP8 switches off (the H100 module's, which ``fp8.enable_triattn`` sets and ``b200_fp8``
+    reads); the S gates are opened to 256 for the small test sizes."""
     hs.disable_fp8_pv()
     gates = b200_fp8.MIN_S, b200_fp8.MIN_S64
     b200_fp8.MIN_S = b200_fp8.MIN_S64 = 256
@@ -143,7 +148,8 @@ def test_off_is_untouched() -> None:
 
 @pytest.mark.parametrize("which", ["qk", "bias"])
 def test_large_logits_finite(which) -> None:
-    """Wq / Wk x3 and bias x25 (the n7 qs_big stress): no NaN / inf; the error against the fp32 statements within a small multiple of the bf16 route's."""
+    """Wq / Wk x3 and bias x25 (the n7 qs_big stress): no NaN / inf; the error
+    against the fp32 statements within a small multiple of the bf16 route's."""
     _needs_b200()
     from foldjet_engine.modules import triangle as T
 
@@ -210,7 +216,8 @@ def test_saturation_guard() -> None:
     with torch.no_grad():
         _on()
         m(x)  # calibrate on this x (the LayerNorm hides the scale of x: the value weight is what saturates)
-        assert not fp8.check()  # nothing saturated: ``fp8.check`` (the lazy guard of every route) sees this route's flag through the H100 module's registry
+        # nothing saturated: ``fp8.check`` (the lazy guard of every route) sees this route's flag through the H100 module's registry
+        assert not fp8.check()
         assert b200_fp8.overflow_peak() < 448.0
         m.to_value.weight.mul_(64.0)  # the weights changed in place (``_version``): the site recalibrates on the new V, nothing saturates
         m(x)
@@ -221,7 +228,9 @@ def test_saturation_guard() -> None:
             s.vsc.copy_(1.0 / s.vinv)
         m(x)
         assert b200_fp8.overflow_peak() > 448.0
-        for _ in range(4):  # ``fp8.check()``: the guard fired and widened every scale in place (rescale_all, x4); redo (at most 3 times in the docs: 64x = three x4 steps)
+        # ``fp8.check()``: the guard fired and widened every scale in place (rescale_all, x4); redo (at most 3 times in the docs: 64x =
+        # three x4 steps)
+        for _ in range(4):
             if not fp8.check():
                 break
             y = m(x)
@@ -235,7 +244,8 @@ def test_saturation_guard() -> None:
     [("af3", True), ("protenix1", True), ("openfold3", True), ("rosettafold3", True), ("opendde", False), ("boltz2", False), ("intellifold2", False), (None, False)],
 )
 def test_whitelist(model, fires) -> None:
-    """``fp8.enable("safe", model=...)``: the route fires only for the whitelisted call-site kinds of the model (d_pair-128 = ``fused``); other models run the default route (same bytes)."""
+    """``fp8.enable("safe", model=...)``: the route fires only for the whitelisted call-site kinds of the model (d_pair-128 = ``fused``);
+    other models run the default route (same bytes)."""
     _needs_b200()
     m = _module(TriangleAttention, 128, 4, {}, True)
     x = torch.randn(1, L, L, 128, device="cuda").bfloat16()
@@ -275,7 +285,8 @@ def test_route_stats_keys() -> None:
 
 
 def test_shipped_gates() -> None:
-    """The gates as shipped (measured, docs/b200/fp8.md 8.3): S >= 1024 for the head-dim-32 kinds; the 64-channel-head core is built but its gate is closed (module x1.04-1.12)."""
+    """The gates as shipped (measured, docs/b200/fp8.md 8.3): S >= 1024 for the head-dim-32
+    kinds; the 64-channel-head core is built but its gate is closed (module x1.04-1.12)."""
     import os
 
     if "FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS" not in os.environ:
@@ -285,7 +296,8 @@ def test_shipped_gates() -> None:
 
 
 def test_d64_core_when_opened() -> None:
-    """The 64-channel-head e4m3 core (kind ``d64``, Chai-1 trunk 256 x 4 x 64) with its gate opened: fires once, accuracy inside the judge tolerance."""
+    """The 64-channel-head e4m3 core (kind ``d64``, Chai-1 trunk 256 x 4 x 64)
+    with its gate opened: fires once, accuracy inside the judge tolerance."""
     _needs_b200()
     m = _module(TriangleAttentionChai1, 256, 4, {}, True)
     ref = copy.deepcopy(m).set_backend("pytorch").float()

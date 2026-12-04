@@ -18,9 +18,11 @@
 #include <cuda_fp16.h>
 #ifdef MW_F3_VTW
 #include <cuda_fp8.h>
-// MW_F3_VTW (1 = hi plane, 2 = hi + lo; opt-in FP8 PV route, default builds do not define it): V leaves the front as the FP8 core's e4m3 planes of V^T
-// ([B, N, H, planes, dh, S], the keys of each group of 32 permuted by vt_pos), made from the fp16-rounded V by vt_quant_k's arithmetic (static per-head
-// scale: f * vinv, cvt.rn.satfinite; the lo plane is the x16 residual).  Values past 448 saturate and set the int flag `ovf`.  The V plane of `p` is not written.
+// MW_F3_VTW (1 = hi plane, 2 = hi + lo; opt-in FP8 PV route, default builds do not define it): V leaves the front as the FP8 core's e4m3
+// planes of V^T ([B, N, H, planes, dh, S], the keys of each group of 32 permuted by vt_pos), made from the fp16-rounded V by vt_quant_k's
+// arithmetic (static per-head
+// scale: f * vinv, cvt.rn.satfinite; the lo plane is the x16 residual).  Values past
+// 448 saturate and set the int flag `ovf`.  The V plane of `p` is not written.
 __device__ __forceinline__ int vt_pos(int k) {   // position (inside a group of 32) of the key k: the PV wgmma's k32 A-fragment order
   const int blk = k >> 3, rem = k & 7;
   return 16 * (blk >> 1) + 4 * (rem >> 1) + 2 * (blk & 1) + (rem & 1);
@@ -266,13 +268,14 @@ void front_v3(CUTE_GRID_CONSTANT TW const tw,CUTE_GRID_CONSTANT TO const to,
     if(col0<4*HD) {
 #endif
 #ifdef MW_F3_VTW
-      unsigned char* vs8=reinterpret_cast<unsigned char*>(stg);   // V^T staging [plane][channel][64 keys], 64-byte rows, words XOR-swizzled by 4 * ((channel / 2) mod 4)
+      unsigned char* vs8=reinterpret_cast<unsigned char*>(stg);   // V^T staging [plane][channel][64 keys], 64-byte rows,
+                                                                  // words XOR-swizzled by 4 * ((channel / 2) mod 4)
       bool vovf=false;
       const bool vblk=(col0/HD)==2;   // this block holds the V columns (they start the block: 2 HD is a multiple of 128)
       if(vblk) {
-        // The accumulator holds rows (16 wi + g8, + 8) x columns 8 i + 2 t4 + {0, 1}.  Key position p = 16 wi + 4 (g8 / 2) + 2 hf + (g8 & 1): the 4 keys of word 4 wi + g8 / 2
-        // are the rows of the lane pair (g8 even, odd) at both halves; the pair swaps bytes (one shuffle) so each lane holds one whole word of one channel (lane parity picks
-        // channel 2 t4 + parity), a single 32-bit store.
+        // The accumulator holds rows (16 wi + g8, + 8) x columns 8 i + 2 t4 + {0, 1}.  Key position p = 16 wi + 4 (g8 / 2) + 2 hf + (g8 &
+        // 1): the 4 keys of word 4 wi + g8 / 2 are the rows of the lane pair (g8 even, odd) at both halves; the pair swaps bytes (one
+        // shuffle) so each lane holds one whole word of one channel (lane parity picks channel 2 t4 + parity), a single 32-bit store.
         const int lane=wt&31,wi=wt>>5,g8=lane>>2,t4=lane&3,odd=g8&1,pw=4*wi+(g8>>1);
         const uint32_t sel=odd?0x3715u:0x6240u;
         #pragma unroll

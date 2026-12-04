@@ -1,7 +1,9 @@
-// generated from the exhaustive cuBLASLt search of 2026-10-13 (docs/records/a100-opm-cublaslt-search-20261013.jsonl): the explicit algorithm of every GEMM shape of the OPM
-// (fwd O = A^T B: M = N = 32 L, K = S; dA = B dO^T, dB = A dO: M = S, N = K = 32 L) that beat the heuristic default by >= 1.5 % (median of 15 interleaved rounds, worst round
-// >= 0.99) with the same accuracy against the fp32 product (<= 1.05x the default's error) and bitwise-repeatable results; no split-K reduction in the bf16 output.
-// columns: M, N, K, transA, transB, algo id, tile id, stages id, split-K, reduction scheme, CTA swizzle, custom option   (// speed-up over the default, op, S, L)
+// generated from the exhaustive cuBLASLt search of 2026-10-13 (docs/records/a100-opm-cublaslt-search-20261013.jsonl): the explicit
+// algorithm of every GEMM shape of the OPM (fwd O = A^T B: M = N = 32 L, K = S; dA = B dO^T, dB = A dO: M = S, N = K = 32 L) that beat the
+// heuristic default by >= 1.5 % (median of 15 interleaved rounds, worst round >= 0.99) with the same accuracy against the fp32 product (<=
+// 1.05x the default's error) and bitwise-repeatable results; no split-K reduction in the bf16 output.
+// columns: M, N, K, transA, transB, algo id, tile id, stages id, split-K, reduction scheme, CTA swizzle, custom option
+//   (// speed-up over the default, op, S, L)
 {4096,4096,1024,1,0, 6,20,11,1,0,1,0},  // 1.042x fwd S1024 L128
 {1024,4096,4096,0,1, 21,20,11,1,0,0,0},  // 1.338x dA S1024 L128
 {1024,4096,4096,0,0, 21,20,11,1,0,0,0},  // 1.324x dB S1024 L128

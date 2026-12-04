@@ -1,12 +1,14 @@
-// wgrad_sm80.cuh -- the small kernels around the front's / back's backward: the weights in the backward kernels' layouts, and the parameters' gradients from
-// G = D^T [xh | 1].  Both replace a dozen tiny PyTorch launches (casts, transposes, concatenations, elementwise products) by one launch each.
+// wgrad_sm80.cuh -- the small kernels around the front's / back's backward: the weights in the backward kernels' layouts, and the
+// parameters' gradients from G = D^T [xh | 1].  Both replace a dozen tiny PyTorch launches (casts, transposes, concatenations, elementwise
+// products) by one launch each.
 #pragma once
 #include "sm80_common.cuh"
 
 namespace a100 {
 
-// ---- the weights of the backward: wt[p][c][o] = W_p[o][c] (p = q, k, v, g: the front's input gradient is D W, so the B operand is W^T), wbt[c][h] = Wb[h][c],
-// wot[c][o] = Wo[o][c] (the back's backward da = dy Wo), gamma32 = the LayerNorm scale as fp32.  One launch, one thread per element.
+// ---- the weights of the backward: wt[p][c][o] = W_p[o][c] (p = q, k, v, g: the front's input gradient is D W, so the B operand is W^T),
+// wbt[c][h] = Wb[h][c], wot[c][o] = Wo[o][c] (the back's backward da = dy Wo), gamma32 = the LayerNorm scale as fp32.  One launch, one
+// thread per element.
 struct BwdPackParams {
   const __nv_bfloat16* w[7];    // Wq, Wk, Wv, Wg: [128][128]; Wb: [4][128]; Wo: [128][128]; (unused)
   const void* gamma;            // [128] bf16 or fp32

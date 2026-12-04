@@ -1,17 +1,20 @@
-// ieee_f32.cu -- IEEE fp32 GEMM (FFMA, no tensor cores, no TF32) with fused epilogues, and the row kernels of an fp32 Transition (A100 sm_80, built for
-// sm_120a on the RTX 5090: static shared memory only, 34 KB a block, no TMA / cp.async.bulk).
+// ieee_f32.cu -- IEEE fp32 GEMM (FFMA, no tensor cores, no TF32) with fused epilogues, and the row kernels of an fp32 Transition (A100
+// sm_80, built for sm_120a on the RTX 5090: static shared memory only, 34 KB a block, no TMA / cp.async.bulk).
 //
-// One 128 x 128 x 16 block tile (64 x 128 when a small M would leave SMs idle), 256 threads, an 8 x 8 register tile a thread, a double-buffered shared tile fed through registers (one barrier a k step):
+// One 128 x 128 x 16 block tile (64 x 128 when a small M would leave SMs idle), 256 threads, an 8 x 8
+// register tile a thread, a double-buffered shared tile fed through registers (one barrier a k step):
 //   A: LA_MK  [M, K] row major (lda)        or LA_KM [K, M] row major (the transposed operand of a weight gradient)
-//   B: LB_NK  [N, K] row major (a weight [out, in])   or LB_KN [K, N] row major; rows below ``bsplit`` come from b0, the rest from b1 (the stacked [Wa; Wb] without a copy)
+//   B: LB_NK  [N, K] row major (a weight [out, in])   or LB_KN [K, N] row major; rows below ``bsplit`` come from b0, the rest from b1 (the
+//                                                     stacked [Wa; Wb] without a copy)
 // Split-K (a weight gradient, a small M with a long K) sums its slabs in slab order.
 // Epilogues:
 //   EPI_STORE   c[m, n] = acc                      (split-K: slab z at c + z * slab, summed by reduce_slabs in a fixed order)
 //   EPI_RES     c[m, n] = acc + r[m, n]
-//   EPI_SWIGLU  the block's 128 columns are 64 of Wa and the same 64 of Wb (b0 = Wa, b1 = Wb, both NK): h = silu(a) * b -> c [M, H]; a | b -> aux [M, 2 H] when given
+//   EPI_SWIGLU  the block's 128 columns are 64 of Wa and the same 64 of Wb (b0 = Wa, b1 = Wb, both NK): h = silu(a) * b -> c [M, H]; a | b
+//   -> aux [M, 2 H] when given
 //   EPI_DAB     acc = dh [M, H]; with the saved a | b (r, ldr = 2 H): d a = dh b silu'(a), d b = dh silu(a) -> aux [M, 2 H] (d a | d b)
-// The products and the sums are single-precision fused multiply-adds in a fixed order (k ascending inside a block, split-K slabs ascending): bitwise
-// repeatable, no atomics. expf is the accurate one (no fast-math).
+// The products and the sums are single-precision fused multiply-adds in a fixed order (k ascending inside a block, split-K slabs
+// ascending): bitwise repeatable, no atomics. expf is the accurate one (no fast-math).
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
@@ -24,7 +27,8 @@
 
 namespace {
 
-// the SM count of the current device (the attribute query: torch's cudaDeviceProp is laid out by the CUDA it was built with, which need not be the toolkit nvcc compiles against here)
+// the SM count of the current device (the attribute query: torch's cudaDeviceProp is laid out
+// by the CUDA it was built with, which need not be the toolkit nvcc compiles against here)
 int sm_count() {
   int dev = 0, n = 0;
   C10_CUDA_CHECK(cudaGetDevice(&dev));
@@ -32,9 +36,10 @@ int sm_count() {
   return n;
 }
 
-// The launch shape: a tile (128 x 128 or 128 x 64 by 256 threads, 64 x 128 or 64 x 64 by 128) and a split-K depth gz (the k range cut in gz slabs summed afterwards in slab order: bitwise
-// repeatable).  Chosen by a cost model fitted to timings of every (tile, gz) over the shapes of a Protenix v1 fp32 training step on the RTX 5090 (170 SMs): the busiest SM's
-// FFMA work (a SM alone with a CTA runs slower per FFMA than with several), a constant per launch, and for gz > 1 the slab round trip.  Depends on the shape and the SM count only.
+// The launch shape: a tile (128 x 128 or 128 x 64 by 256 threads, 64 x 128 or 64 x 64 by 128) and a split-K depth gz (the k range cut in gz
+// slabs summed afterwards in slab order: bitwise repeatable).  Chosen by a cost model fitted to timings of every (tile, gz) over the shapes
+// of a Protenix v1 fp32 training step on the RTX 5090 (170 SMs): the busiest SM's FFMA work (a SM alone with a CTA runs slower per FFMA
+// than with several), a constant per launch, and for gz > 1 the slab round trip.  Depends on the shape and the SM count only.
 struct Plan { int cfg; int gz; };
 struct CfgInfo { int bm, bn; double s1, s2, c0; };  // us per million FFMA of the busiest SM (one CTA a SM / several), constant (us)
 // B stored [K, N] (the backward GEMMs) and B stored [N, K] (the forward weights, transposed through shared memory) fit differently
@@ -66,8 +71,9 @@ Plan plan(long M, long N, long K, bool splittable, bool wide_only, bool kn) {
 }
 
 
-// The best (tile, gz) of the shapes of the real Protenix v1 fp32 training step on the RTX 5090 (timed over every candidate with cold operands: la, lb, M, N, K, cfg, gz); the model
-// above is the rule for every other shape (it lands within 8% of these by weighted time).  An entry is a plain choice of launch shape: any (cfg, gz) is correct for any shape.
+// The best (tile, gz) of the shapes of the real Protenix v1 fp32 training step on the RTX 5090 (timed over every candidate with cold
+// operands: la, lb, M, N, K, cfg, gz); the model above is the rule for every other shape (it lands within 8% of these by weighted time).
+// An entry is a plain choice of launch shape: any (cfg, gz) is correct for any shape.
 struct Tuned { int la, lb, M, N, K, cfg, gz; };
 constexpr Tuned TUNED[] = {
     {0, 0, 384, 768, 384, 2, 6},
@@ -171,7 +177,8 @@ void run_layout(Args& p, int64_t la, int64_t lb, Plan pl) {
 int kper_of(int64_t K, int gz) { return (int)(((K + gz - 1) / gz + BK - 1) / BK * BK); }
 }  // namespace
 
-// out [M, N] = A B (+ bias[n]); la / lb: 0 = [M,K] / [N,K], 1 = [K,M] / [K,N]. Split-K (a weight gradient, a small M) is summed in slab order.
+// out [M, N] = A B (+ bias[n]); la / lb: 0 = [M,K] / [N,K], 1 = [K,M] /
+// [K,N]. Split-K (a weight gradient, a small M) is summed in slab order.
 at::Tensor mm(at::Tensor a, int64_t lda, int64_t la, at::Tensor b, int64_t ldb, int64_t lb, int64_t M, int64_t N, int64_t K, c10::optional<at::Tensor> bias, c10::optional<at::Tensor> into) {
   if (into.has_value()) {
     check_f32(*into, "out");

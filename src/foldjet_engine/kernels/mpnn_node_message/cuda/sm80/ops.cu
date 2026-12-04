@@ -18,7 +18,8 @@ inline const bf* bptr(const torch::Tensor& t) { return reinterpret_cast<const bf
 inline int num_sms() { return mw::sm_count(); }
 }  // namespace
 
-// E [G * K, 128] bf16, q [G, 128] bf16, nb [NN, 128] bf16, idx [G * K] int64, W1e / W2 [128, 128] bf16, b2 [128] bf16, mask [G * K] fp32 or bf16 -> reduced [G, 128] fp32
+// E [G * K, 128] bf16, q [G, 128] bf16, nb [NN, 128] bf16, idx [G * K] int64, W1e / W2
+// [128, 128] bf16, b2 [128] bf16, mask [G * K] fp32 or bf16 -> reduced [G, 128] fp32
 torch::Tensor node_fwd(torch::Tensor edge, torch::Tensor query, torch::Tensor nbt, torch::Tensor idx, torch::Tensor w1, torch::Tensor w2, torch::Tensor b2, torch::Tensor mask, int64_t K, double scale) {
   CHECK_CUDA_BF16(edge); CHECK_CUDA_BF16(query); CHECK_CUDA_BF16(nbt); CHECK_CUDA_BF16(w1); CHECK_CUDA_BF16(w2); CHECK_CUDA_BF16(b2);
   TORCH_CHECK(idx.is_cuda() && idx.scalar_type() == torch::kLong && mask.is_cuda(), "idx must be a CUDA int64 tensor");
@@ -47,8 +48,9 @@ torch::Tensor node_fwd(torch::Tensor edge, torch::Tensor query, torch::Tensor nb
   return out;
 }
 
-// the backward but for the two weight-gradient GEMMs and the neighbour scatter (see node_bwd_sm80.cuh): the forward's inputs and gred = d reduced [G, 128] fp32 -> dedge / dpre / dh / act [rows, 128] bf16,
-// dquery [G, 128] bf16 and db2_part [ctas, 128] fp32 (one partial row per CTA).  The outputs are the caller's (views of larger buffers when the rows are chunked); returns the CTA count.
+// the backward but for the two weight-gradient GEMMs and the neighbour scatter (see node_bwd_sm80.cuh): the forward's inputs and gred = d
+// reduced [G, 128] fp32 -> dedge / dpre / dh / act [rows, 128] bf16, dquery [G, 128] bf16 and db2_part [ctas, 128] fp32 (one partial row
+// per CTA).  The outputs are the caller's (views of larger buffers when the rows are chunked); returns the CTA count.
 int64_t node_bwd(torch::Tensor edge, torch::Tensor query, torch::Tensor nbt, torch::Tensor idx, torch::Tensor w1, torch::Tensor w2, torch::Tensor b2, torch::Tensor mask, torch::Tensor gred,
                  torch::Tensor dedge, torch::Tensor dpre, torch::Tensor dh, torch::Tensor act, torch::Tensor dquery, torch::Tensor db2_part, int64_t K, double scale) {
   CHECK_CUDA_BF16(edge); CHECK_CUDA_BF16(query); CHECK_CUDA_BF16(nbt); CHECK_CUDA_BF16(w1); CHECK_CUDA_BF16(w2); CHECK_CUDA_BF16(b2); CHECK_CUDA_F32(gred);
@@ -82,7 +84,8 @@ int64_t node_bwd(torch::Tensor edge, torch::Tensor query, torch::Tensor nbt, tor
   return ctas;
 }
 
-// nb_grad [NN, 128] bf16 = the segmented sum of the dpre rows [rows, 128] bf16 selected by perm [rows] int64, segment j = perm[off[j] .. off[j + 1]) (off [NN + 1] int64)
+// nb_grad [NN, 128] bf16 = the segmented sum of the dpre rows [rows, 128] bf16 selected
+// by perm [rows] int64, segment j = perm[off[j] .. off[j + 1]) (off [NN + 1] int64)
 torch::Tensor nb_reduce(torch::Tensor dpre, torch::Tensor perm, torch::Tensor off, int64_t nn) {
   CHECK_CUDA_BF16(dpre); CHECK_CONTIG(dpre); CHECK_ALIGN16(dpre);
   TORCH_CHECK(perm.is_cuda() && perm.scalar_type() == torch::kLong && perm.is_contiguous() && off.is_cuda() && off.scalar_type() == torch::kLong && off.is_contiguous() && off.numel() == nn + 1, "bad CSR");

@@ -4,14 +4,14 @@
 //   P^T = exp2(S^T c + bias2 - LSE)   dS^T = P^T (dP^T - D)   dV = P^T dO   dK = dS^T Q / sqrt(32)
 //
 // A CTA owns 128 keys [k0, k0 + 128) of one head and a range of samples; they are seen by the 256 queries [k0 - 64, k0 + 192) (key j by the
-// queries within +/- 64 of it). TMEM lane = key: S^T = K Q^T cols 0..255, dP^T = V dO^T cols 256..511. Warp w < 16 (lane quadrant kq = w & 3:
-// keys k0 + 32 kq .., which see the five query cells kq .. kq + 4; qt = w >> 2: cell qt + 1, or the triangular cells 0 and 4 for qt = 3) reads
-// its cells, computes P^T and dS^T (the bias of query q, key j is bias2[h][q / 32][q % 32][j - 32 (q / 32) + 64], held per warp in shared
-// memory), and -- after the quadrant's warps have read -- writes both as packed bf16, P^T over S^T cols 0..127, dS^T over dP^T cols 256..383
-// (out-of-band cells zero): the TMEM A operands of dV = P^T dO into cols 128..159 and dK = dS^T Q into cols 384..415. Every warp drains 32 keys
-// x 16 columns of dK (qt < 2) or dV (qt >= 2) with a TMA store into dkv[row, 128 + h * 32 + d] / [.., 256 + ..] (row stride ldd). Warp 15
-// also issues the TMA loads (2 stages) and the MMAs: after dV / dK(it), the first halves of S^T / dP^T(it + 1) at once, the second halves (whose
-// columns hold dV / dK) once those are drained.
+// queries within +/- 64 of it). TMEM lane = key: S^T = K Q^T cols 0..255, dP^T = V dO^T cols 256..511. Warp w < 16 (lane quadrant kq = w &
+// 3: keys k0 + 32 kq .., which see the five query cells kq .. kq + 4; qt = w >> 2: cell qt + 1, or the triangular cells 0 and 4 for qt = 3)
+// reads its cells, computes P^T and dS^T (the bias of query q, key j is bias2[h][q / 32][q % 32][j - 32 (q / 32) + 64], held per warp in
+// shared memory), and -- after the quadrant's warps have read -- writes both as packed bf16, P^T over S^T cols 0..127, dS^T over dP^T cols
+// 256..383 (out-of-band cells zero): the TMEM A operands of dV = P^T dO into cols 128..159 and dK = dS^T Q into cols 384..415. Every warp
+// drains 32 keys x 16 columns of dK (qt < 2) or dV (qt >= 2) with a TMA store into dkv[row, 128 + h * 32 + d] / [.., 256 + ..] (row stride
+// ldd). Warp 15 also issues the TMA loads (2 stages) and the MMAs: after dV / dK(it), the first halves of S^T / dP^T(it + 1) at once, the
+// second halves (whose columns hold dV / dK) once those are drained.
 // Budgets: smem 2 x 50 KB stages + 80 KB bias + 16 KB staging; TMEM 512 columns; 512 threads (<= 128 registers).
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
@@ -62,7 +62,8 @@ local_attn_esm_dkv(const __grid_constant__ CUtensorMap tm_q, const __grid_consta
   }
   if (warp == 0) tmem_alloc(smem_u32(tptr), 512);
   const int kq = warp & 3, qt = warp >> 2;
-  {                                                                  // cell c of quadrant kq: queries of window 4 jc - 2 + kq + c, key column lane + 128 - 32 c
+  {                                                                  // cell c of quadrant kq: queries of window 4 jc
+                                                                     // - 2 + kq + c, key column lane + 128 - 32 c
     for (int cc = 0; cc < (qt < 3 ? 1 : 2); ++cc) {
       const int c = qt < 3 ? qt + 1 : 4 * cc, w = 4 * jc - 2 + kq + c;
       const bool ok = w >= 0 && w < nwin;
@@ -160,7 +161,8 @@ local_attn_esm_dkv(const __grid_constant__ CUtensorMap tm_q, const __grid_consta
     const float* sd = reinterpret_cast<const float*>(sm + s * STAGE + T_D);
     mbar_wait(sready, it & 1);
     tc_fence_after();
-    uint32_t pw[16], dw[16], pov = 0u, dov = 0u;                      // packed P^T / dS^T of cell_a (the triangle pair merged: see lattn_esm_dq.cu)
+    uint32_t pw[16], dw[16], pov = 0u, dov = 0u;                      // packed P^T / dS^T of cell_a (the triangle
+                                                                      // pair merged: see lattn_esm_dq.cu)
     auto cell_pd = [&](int c, bool second) {
       const float* sb = sbias + (kq * 5 + c) * 1024 + lane;
       const int x0 = 32 * kq + 32 * c;                               // query column of the cell

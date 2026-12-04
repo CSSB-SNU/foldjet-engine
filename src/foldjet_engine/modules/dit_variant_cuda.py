@@ -11,8 +11,8 @@ weight change is seen on the next call). Three attribute differences are bridged
 
   * ``expand`` is the concatenation of ``transition.expand_a`` / ``expand_b`` (the kernels' ``[g | v]`` rows; ``up`` follows it);
   * a bias-free query (RoseTTAFold3) is a zero bias;
-  * AdaLN: ``to_bias`` is the kernels' ``to_shift``; the sigmoid form's ``ln_cond.weight`` is ``cond_norm_weight``; one AdaLN for q and k / v
-    (every atom class here) is the kernels' ``q_adaln`` AND ``k_adaln``.
+  * AdaLN: ``to_bias`` is the kernels' ``to_shift``; the sigmoid form's ``ln_cond.weight`` is ``cond_norm_weight``; one AdaLN for
+    q and k / v (every atom class here) is the kernels' ``q_adaln`` AND ``k_adaln``.
 
 A100 atom calls, inference included, run ``cuda/train.py`` (autograd Functions, forward and backward) on the sm_80 builds, bf16 or fp32
 (TF32), under the caller's autocast (the master layout: fp32 parameters, bf16 activations under bf16 autocast; the conditioning tables are
@@ -36,9 +36,10 @@ from foldjet_engine.modules.transition import ConditionedTransition, UpGatedCond
 
 _BF, _F32 = torch.bfloat16, torch.float32
 
-#: the bf16 forms of the fp32 conditioning / pair a ``MasterEntryCast`` call rounds at its entry, per input tensor (``kernels._capture.hoisted_table``:
-#: keyed on the tensor's address / version / layout with a weak reference to it, scoped to a CUDA-graph capture like every per-item table): a sampler's
-#: steps read the same pair and conditioning, which were converted again at every call (Chai-1 L 2048: 42 % of the block call)
+#: the bf16 forms of the fp32 conditioning / pair a ``MasterEntryCast`` call rounds at its entry, per input tensor
+#: (``kernels._capture.hoisted_table``: keyed on the tensor's address / version / layout with a weak reference to it, scoped to a CUDA-graph
+#: capture like every per-item table): a sampler's steps read the same pair and conditioning, which were converted again at every call
+#: (Chai-1 L 2048: 42 % of the block call)
 _ENTRY_BF16: dict = _capture.weight_cache("dit_variant_cuda.entry_bf16")
 _ENTRY_LIMIT = 4  # forms (a pair is 2 GB at L 2048 x 256): the pair / conditioning of the item in flight
 
@@ -221,8 +222,9 @@ def _shared_cond(cond: torch.Tensor) -> bool:
 
 
 def _run(fn, stack, single, cond, call, *, wants_grad: bool, keep_autocast: bool = False, per_sample: bool = False):
-    """``fn(stack, single [A, N, d], cond [N, c], *call)`` once for a shared ``cond``, else once per sample; -> [A, 1, N, d]. ``per_sample``: a
-    ``cond`` that differs per sample goes to ``fn`` whole, [A, N, c], in one call (the A100 atom path's per-row tables)."""
+    """``fn(stack, single [A, N, d], cond [N, c], *call)`` once for a shared ``cond``, else once per sample; -> [A, 1, N, d].
+    ``per_sample``: a ``cond`` that differs per sample goes to ``fn`` whole, [A, N, c], in one call (the A100 atom path's per-row
+    tables)."""
     s = single[:, 0]
     # inference packs its own bf16 operands (an enclosing autocast must not recast its torch glue, e.g. the fp32 slid edge windows); the
     # training path keeps the caller's autocast: its conditioning tables run the module's own layers on the fp32 master weights
@@ -238,10 +240,11 @@ def _run(fn, stack, single, cond, call, *, wants_grad: bool, keep_autocast: bool
 
 
 def _round_bf16(t: torch.Tensor) -> torch.Tensor:
-    """``t`` rounded to bf16: for the per-item conditioning / pair of a sampler, once per tensor (``_ENTRY_BF16``) -- the later steps are served the
-    same bf16 tensor (also the key of the kernels' own hoisted tables: the pair bias, the grouped conditioning). The entry names the input by its
-    storage (weakly: a sampler passes a fresh alias of the caller's tensor at every call, and the entry must not keep the 2 GB pair alive),
-    address, layout and in-place version. A tensor the autograd records or an inference tensor (no version counter) is cast as it comes."""
+    """``t`` rounded to bf16: for the per-item conditioning / pair of a sampler, once per tensor (``_ENTRY_BF16``) -- the later steps are
+    served the same bf16 tensor (also the key of the kernels' own hoisted tables: the pair bias, the grouped conditioning). The entry names
+    the input by its storage (weakly: a sampler passes a fresh alias of the caller's tensor at every call, and the entry must not keep the 2
+    GB pair alive), address, layout and in-place version. A tensor the autograd records or an inference tensor (no version counter) is cast
+    as it comes."""
     if t.dtype == _BF:
         return t
     if t.is_inference() or (torch.is_grad_enabled() and t.requires_grad):
@@ -263,12 +266,13 @@ def _round_bf16(t: torch.Tensor) -> torch.Tensor:
 def _master_entry(module, single, cond, pair) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """``(single, cond, pair)`` rounded to bf16 when the call is the master layout with some fp32 activations, else None.
 
-    The master layout is the one in which the ``pytorch`` reference computes in bf16: a bf16 autocast is on, or ``single`` is bf16 next to fp32
-    master matrices (``primitives.master_autocast`` opens the autocast then). There every GEMM operand is rounded to bf16 anyway; what the
-    kernels add by rounding the fp32 activations at the entry is (1) the rounding of ``cond`` / ``pair`` BEFORE their LayerNorms (the reference
-    normalises them in fp32 and rounds the result) and, for an fp32 ``single``, (2) the rounding of the residual stream itself: about one bf16
-    ulp of ``|single|`` (2^-9 relative) on the output, which is then returned in ``single``'s dtype. Both are inside the master standard
-    (requirements/README.md: 8e-3); the ``*_fp32_cond`` / ``atom_single_fp32`` requirement rows measure them (FoldJet R7)."""
+    The master layout is the one in which the ``pytorch`` reference computes in bf16: a bf16 autocast is on, or ``single`` is bf16 next to
+    fp32 master matrices (``primitives.master_autocast`` opens the autocast then). There every GEMM operand is rounded to bf16 anyway; what
+    the kernels add by rounding the fp32 activations at the entry is (1) the rounding of ``cond`` / ``pair`` BEFORE their LayerNorms (the
+    reference normalises them in fp32 and rounds the result) and, for an fp32 ``single``, (2) the rounding of the residual stream itself:
+    about one bf16 ulp of ``|single|`` (2^-9 relative) on the output, which is then returned in ``single``'s dtype. Both are inside the
+    master standard (requirements/README.md: 8e-3); the ``*_fp32_cond`` / ``atom_single_fp32`` requirement rows measure them (FoldJet
+    R7)."""
     ts = (single, cond, pair)
     if not all(isinstance(t, torch.Tensor) and t.is_cuda and t.dtype in (_BF, _F32) for t in ts):
         return None
@@ -283,14 +287,15 @@ def _master_entry(module, single, cond, pair) -> tuple[torch.Tensor, torch.Tenso
 
 
 #: requirements streams of the Chai-1 DiT rows whose inputs are FoldJet's mixed layout (FoldJet R7): ``*_fp32_cond``: the case dtype's
-#: ``single`` with fp32 ``cond`` / ``pair``; ``atom_single_fp32``: ``single``, ``cond`` and ``pair`` all fp32 (the sampler glue's activations
-#: under the case's bf16 autocast)
+#: ``single`` with fp32 ``cond`` / ``pair``; ``atom_single_fp32``: ``single``, ``cond`` and ``pair`` all fp32 (the sampler glue's
+#: activations under the case's bf16 autocast)
 FP32_COND_STREAMS = ("token_single_fp32_cond", "atom_single_fp32_cond")
 FP32_ALL_STREAMS = ("atom_single_fp32",)
 
 
 def fp32_conditioning(inputs: dict, stream: str | None, generator: torch.Generator) -> dict:
-    """``make_inputs``'s dict with the activations a mixed-layout stream makes fp32 redrawn in fp32 (unrounded: the entry rounding is measured)."""
+    """``make_inputs``'s dict with the activations a mixed-layout stream makes fp32 redrawn in fp32 (unrounded: the entry rounding is
+    measured)."""
     names = ("cond", "pair") if stream in FP32_COND_STREAMS else ("single", "cond", "pair") if stream in FP32_ALL_STREAMS else ()
     out = dict(inputs)
     for name in names:
@@ -302,11 +307,12 @@ def fp32_conditioning(inputs: dict, stream: str | None, generator: torch.Generat
 class MasterEntryCast:
     """Mixin (first in the MRO) of the Chai-1 DiT blocks' ``"cuda"`` backend: a call the kernels refuse as it is because some activations
     are fp32 under the master layout (FoldJet's flow: bf16 ``single`` with the fp32 conditioning / pair, or the fp32 sampler glue under bf16
-    autocast) runs on the kernels with its activations rounded to bf16 at the entry (:func:`_master_entry`), the output in ``single``'s dtype.
-    A call the kernels serve as it is runs unchanged; anything else is refused with the kernels' own reason."""
+    autocast) runs on the kernels with its activations rounded to bf16 at the entry (:func:`_master_entry`), the output in ``single``'s
+    dtype. A call the kernels serve as it is runs unchanged; anything else is refused with the kernels' own reason."""
 
     def _supports_cuda(self, single, cond, pair, *args, **kwargs) -> str | None:
-        why = super()._supports_cuda(single, cond, pair, *args, **kwargs)  # pyright: ignore[reportAttributeAccessIssue]  -- cooperative mixin
+        # cooperative mixin
+        why = super()._supports_cuda(single, cond, pair, *args, **kwargs)  # pyright: ignore[reportAttributeAccessIssue]
         if why is None:
             return None
         cast16 = _master_entry(self, single, cond, pair)
@@ -316,12 +322,15 @@ class MasterEntryCast:
         return None if why16 is None else f"{why}; rounded to bf16 at the entry (master layout): {why16}"
 
     def _forward_cuda(self, single, cond, pair, *args, **kwargs) -> torch.Tensor:
-        if super()._supports_cuda(single, cond, pair, *args, **kwargs) is None:  # pyright: ignore[reportAttributeAccessIssue]  -- cooperative mixin
-            return super()._forward_cuda(single, cond, pair, *args, **kwargs)  # pyright: ignore[reportAttributeAccessIssue]  -- cooperative mixin
+        # cooperative mixin
+        if super()._supports_cuda(single, cond, pair, *args, **kwargs) is None:  # pyright: ignore[reportAttributeAccessIssue]
+            # cooperative mixin
+            return super()._forward_cuda(single, cond, pair, *args, **kwargs)  # pyright: ignore[reportAttributeAccessIssue]
         cast16 = _master_entry(self, single, cond, pair)
         if cast16 is None:  # _supports_cuda refused this call
             raise RuntimeError("MasterEntryCast: a call outside the cuda range reached _forward_cuda")
-        return super()._forward_cuda(*cast16, *args, **kwargs).to(single.dtype)  # pyright: ignore[reportAttributeAccessIssue]  -- cooperative mixin
+        # cooperative mixin
+        return super()._forward_cuda(*cast16, *args, **kwargs).to(single.dtype)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class VariantTokenCuda:
@@ -362,8 +371,8 @@ class VariantTokenCuda:
         return None
 
     def _a100_transition_delta(self, single, cond):
-        """The transition's update of the block input (no residual): the sm_80 ConditionedTransition where it serves the module, else its own
-        statements."""
+        """The transition's update of the block input (no residual): the sm_80 ConditionedTransition where it serves the module, else its
+        own statements."""
         from foldjet_engine.kernels.integrations import conditioned_transition_sm80 as ct_sm80
 
         grad = _wants_grad(self, single, cond)
@@ -376,7 +385,8 @@ class VariantTokenCuda:
         if _a100(single):
             return self._a100_token_reason(single, cond, pair, mask, compute_dtype, extra_pair_bias)
         # H100: the one token DiT algorithm (TokenDiTProtenix's "cuda" route with this block's options)
-        return super()._supports_cuda(single, cond, pair, mask, compute_dtype=compute_dtype, extra_pair_bias=extra_pair_bias)  # pyright: ignore[reportAttributeAccessIssue]  -- cooperative mixin: the token DiT class after it in the MRO defines it
+        # cooperative mixin: the token DiT class after it in the MRO defines it
+        return super()._supports_cuda(single, cond, pair, mask, compute_dtype=compute_dtype, extra_pair_bias=extra_pair_bias)  # pyright: ignore[reportAttributeAccessIssue]
 
     def _forward_cuda(self, single, cond, pair, mask=None, *, compute_dtype=None, extra_pair_bias=None) -> torch.Tensor:
         if _a100(single):
@@ -386,7 +396,8 @@ class VariantTokenCuda:
             if not self.parallel:
                 from foldjet_engine.kernels.integrations import conditioned_transition_sm80 as ct_sm80
 
-                # RTX 5090: Boltz-2's up-gated transition at inference on the sm_80 transition (AdaLN rows, one [a | b | u] GEMM, silu(a) b u)
+                # RTX 5090: Boltz-2's up-gated transition at inference on the sm_80 transition (AdaLN rows, one [a | b | u] GEMM,
+                # silu(a) b u)
                 if type(self.transition) is UpGatedConditionedTransition and ct_sm80.serves(
                     self.transition, single_a, cond, single_a.dtype, _wants_grad(self, single, cond)
                 ):
@@ -395,7 +406,8 @@ class VariantTokenCuda:
                 return self.transition(single_a, cond)
             return single_a + self._a100_transition_delta(single, cond)
         # H100: the one token DiT algorithm (TokenDiTProtenix's "cuda" route with this block's options), inference and training
-        return super()._forward_cuda(single, cond, pair, mask, compute_dtype=compute_dtype, extra_pair_bias=extra_pair_bias)  # pyright: ignore[reportAttributeAccessIssue]  -- cooperative mixin: the token DiT class after it in the MRO defines it
+        # cooperative mixin: the token DiT class after it in the MRO defines it
+        return super()._forward_cuda(single, cond, pair, mask, compute_dtype=compute_dtype, extra_pair_bias=extra_pair_bias)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class VariantAtomCuda:
@@ -448,7 +460,7 @@ class VariantAtomCuda:
         return single.is_cuda and _devcap(single.device) == (9, 0)
 
     def _b200_tc(self, single, cond, pair, mask, uid) -> bool:
-        """B200 (2026-11-17): the one-AdaLN variant block on the tcgen05 local atom block (``integrations/local_dit_b200``, its variant
+        """B200: the one-AdaLN variant block on the tcgen05 local atom block (``integrations/local_dit_b200``, its variant
         builds) where it serves the call; the dit_variants path otherwise."""
         from foldjet_engine.modules.atom_dit import _LocalAtomDiT
 

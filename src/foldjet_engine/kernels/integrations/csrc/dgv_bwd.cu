@@ -165,7 +165,8 @@ __global__ void __launch_bounds__(THREADS, 1) dgv_bwd_kernel(const float* __rest
     if (g >= NST) tma::wait(empty + st, ((g / NST) - 1) & 1);
     tma::expect_tx(full + st, TILE * 2);
     const int kbk = g % KB;
-    if (use_dv && kbk >= KB / 2) {                   // dv from the head-major cuBLAS result: one [64 i][32 c] tile per head, two heads per k-block
+    if (use_dv && kbk >= KB / 2) {                   // dv from the head-major cuBLAS result: one [64
+                                                     // i][32 c] tile per head, two heads per k-block
       const int row0 = t * BM, sidx = row0 / rowsN, i0 = row0 - sidx * rowsN;
       #pragma unroll
       for (int hh = 0; hh < 2; ++hh)
@@ -266,7 +267,8 @@ __global__ void __launch_bounds__(THREADS, 1) dgv_bwd_kernel(const float* __rest
 #endif
       const __nv_bfloat16* a = sDG + st * TILE;
       if (use_dv && kb >= KB / 2) {
-        // two [64 tok][32 c] head tiles (64-byte swizzle): dy += dv_h . Wv_h (K = 32), dWv_h^T [64 n][32 c] += y^T dv_h (accumulated transposed)
+        // two [64 tok][32 c] head tiles (64-byte swizzle): dy += dv_h . Wv_h
+        // (K = 32), dWv_h^T [64 n][32 c] += y^T dv_h (accumulated transposed)
         #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
           #pragma unroll
@@ -348,7 +350,8 @@ __global__ void __launch_bounds__(THREADS, 1) dgv_bwd_kernel(const float* __rest
   for (int q = 0; q < 4; ++q) {
     const int mt = q * 2 + wgi;
     if (use_dv && q >= 2) {
-      // transposed accumulators: row m = output column n, column = channel c of head 2 * (mt - 4) + hh -> dW[(mt * 64 + hh * 32 + c) * 64 + n]
+      // transposed accumulators: row m = output column n, column = channel
+      // c of head 2 * (mt - 4) + hh -> dW[(mt * 64 + hh * 32 + c) * 64 + n]
       #pragma unroll
       for (int hh = 0; hh < 2; ++hh)
         #pragma unroll
@@ -461,7 +464,8 @@ std::vector<torch::Tensor> dgv_bwd(torch::Tensor dgv, torch::Tensor y, torch::Te
 #endif
   CUtensorMap dgmap = map2d(dgv, M, KD, 64, BM, "dgv"), ymap = map2d(y, M, D, 64, BM, "y"), xmap = map2d(x, M, D, 64, BM, "x"),
               domap = map2d(dout, M, D, 64, BM, "dout"), dmmap = map2d(dm, M, D, 64, BM, "dm"), wmap = map2d(wgvT, D, KD, 64, D, "wgvT");
-  // dv_hm [8][N][S*32] bf16 (the cuBLAS contraction w^T . d_o): the dv half of dgv (columns 256..511) is read from it, head tile by head tile
+  // dv_hm [8][N][S*32] bf16 (the cuBLAS contraction w^T . d_o): the dv half
+  // of dgv (columns 256..511) is read from it, head tile by head tile
   int rowsN = 1, use_dv = 0;
   CUtensorMap dvmap = dgmap;
   if (dv_hm.has_value()) {

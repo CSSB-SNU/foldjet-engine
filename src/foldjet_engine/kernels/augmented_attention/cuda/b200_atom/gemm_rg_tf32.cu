@@ -1,12 +1,13 @@
 // gemm_rg_tf32.cu — the gated-residual product of the atom block's fp32 path (sm_100a, tcgen05 kind::tf32): the same product as
 // gemm_tf32.cu's mode 1 specialised to N = 128, with the residual and the gate arriving by TMA instead of per-thread global loads.
 //
-//   out[:, j] = res[:, j] + gate[:, j] * acc[:, j],   acc[M, 128] = A[:, 0 : K] . B[0 : 128, 0 : K]^T       (+ acc itself into out2 when save2)
+//   out[:, j] = res[:, j] + gate[:, j] * acc[:, j],   acc[M, 128] = A[:, 0 : K] . B[0 : 128, 0 : K]^T
+//     (+ acc itself into out2 when save2)
 //
 // One thread owns one row (one TMEM lane), so its res / gate values are 128 contiguous bytes of a row: a warp's load instruction touched 32
-// different cache lines, 16 bytes each, and the epilogue ran at a third of the bandwidth of the same product without them (144 against 42 us at
-// M = 196608). Here each epilogue warp loads its 32 x 32 chunk of res and of gate into shared memory with two TMA loads (128-B swizzle, the
-// layout the output staging uses), issued one chunk ahead of its use, and reads them with ld.shared.
+// different cache lines, 16 bytes each, and the epilogue ran at a third of the bandwidth of the same product without them (144 against 42
+// us at M = 196608). Here each epilogue warp loads its 32 x 32 chunk of res and of gate into shared memory with two TMA loads (128-B
+// swizzle, the layout the output staging uses), issued one chunk ahead of its use, and reads them with ld.shared.
 // Everything else is gemm_tf32.cu: persistent (128-row tile) CTAs, 4 warps' worth of TMA / MMA / TMEM roles, A rounded to tf32 (RNA) in
 // shared memory by warps 12..15, two TMEM accumulators, a 32 x 32 chunk per TMA store.
 // smem: 3 stages of A 16 KB | B 16 KB, 8 warps x (2 x 4 KB output staging + 4 KB res + 4 KB gate) + barriers = 229632 B.
@@ -14,7 +15,7 @@
 #include "../sm100/sm100.cuh"
 using namespace s100;
 
-// Round 3 part 13 (2026-11-18), -DGATEB=1: the attention output gate's backward as the epilogue of dgated = dyo Wo (mres = o, mgate = the
+// -DGATEB=1: the attention output gate's backward as the epilogue of dgated = dyo Wo (mres = o, mgate = the
 // gate pre-activation g, mo = dO, mo2 = dg): f32_gate_bwd's arithmetic element for element (dO = rna(dgated s), dg = dgated o s (1 - s),
 // D = the head sums of dO o in its lane tree order), so dgated never leaves TMEM.
 #ifndef GATEB

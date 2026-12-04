@@ -1,4 +1,5 @@
-// pwa_gate_out_sm80.cuh -- MSA pair-weighted averaging forward, the back end: the sigmoid gate, the output projection, the module's row dropout and the residual
+// pwa_gate_out_sm80.cuh -- MSA pair-weighted averaging forward, the back end: the
+// sigmoid gate, the output projection, the module's row dropout and the residual
 //
 //   y[s, i, :]    = bf16( LN(m[s, i, :]) )                                       (recomputed from m: the same arithmetic as `ln_v`)
 //   g[s, i, hc]   = sigmoid( y . Wg[hc, :] )                                     per unit of 16 channels
@@ -6,13 +7,14 @@
 //   upd[s, i, :]  = bf16( sum_hc u Wo[:, hc] );  upd = bf16( upd * keep[i, :] * dscale ) when the dropout is live
 //   out[s, i, :]  = bf16( m[s, i, :] + upd )
 //
-// A CTA owns one query row i and 128 consecutive MSA rows (8 warps x 16 rows) and loops over tiles (persistent: Wg and Wo stay in shared memory).  The m tile
-// arrives by cp.async (double-buffered, swizzled rows); the LayerNorm runs on the A fragments (ldmatrix, quad shuffles) and its output stays in registers as the A
-// fragments of the gate GEMM.  The contraction output o is the stream that decides the speed (201 MB at L384 / S1024): it is read by a cp.async ring of 8-KiB stages
-// ([128 tokens][32 channels] -- C = 32, 16, 8 alike: a stage is 32 consecutive channels, i.e. one head, two or four -- in 64-byte swizzled rows), several stages in
-// flight, and ldmatrix hands the fragments over in the accumulator layout.  The head loop is a loop over units of 16 channels: the gate for the unit is two n8 tiles
-// of mma (K = d_msa), u = g o is the A fragment of the unit's slice of the output projection (accumulator = A layout), which accumulates over the units in registers.
-// The output replaces the m tile in shared memory and is stored row by row.
+// A CTA owns one query row i and 128 consecutive MSA rows (8 warps x 16 rows) and loops over tiles (persistent: Wg and Wo stay in shared
+// memory).  The m tile arrives by cp.async (double-buffered, swizzled rows); the LayerNorm runs on the A fragments (ldmatrix, quad
+// shuffles) and its output stays in registers as the A fragments of the gate GEMM.  The contraction output o is the stream that decides the
+// speed (201 MB at L384 / S1024): it is read by a cp.async ring of 8-KiB stages ([128 tokens][32 channels] -- C = 32, 16, 8 alike: a stage
+// is 32 consecutive channels, i.e. one head, two or four -- in 64-byte swizzled rows), several stages in flight, and ldmatrix hands the
+// fragments over in the accumulator layout.  The head loop is a loop over units of 16 channels: the gate for the unit is two n8 tiles of
+// mma (K = d_msa), u = g o is the A fragment of the unit's slice of the output projection (accumulator = A layout), which accumulates over
+// the units in registers. The output replaces the m tile in shared memory and is stored row by row.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -31,7 +33,8 @@ struct GateOutParams {
   float eps, dscale;
 };
 
-// NW warps of 16 tokens each: 8 (the shipped tile, 128 tokens) or 12 (192 tokens: three warps a scheduler hide more of the dependent-instruction latency; 160 KB of shared memory at d_msa 64)
+// NW warps of 16 tokens each: 8 (the shipped tile, 128 tokens) or 12 (192 tokens: three warps a
+// scheduler hide more of the dependent-instruction latency; 160 KB of shared memory at d_msa 64)
 template <int D, int C, int NW = 8> struct GoCfg {
   static constexpr int NTHR = 32 * NW, NTOK = 16 * NW, NCH = D / 8, HC = 8 * C, NU = HC / 16, NCW = HC / 8, NS = HC / 32;   // NS: o stages (32 channels) per tile
   static constexpr int NR = D == 64 ? 4 : 3;                                          // o ring depth (stages in flight + 1)
@@ -41,7 +44,8 @@ template <int D, int C, int NW = 8> struct GoCfg {
   static_assert(SMEM <= 166912, "sm_80 shared memory");
 };
 
-// 64-byte rows (four 16-byte chunks): chunk ^ ((row >> 1) & 3) puts the eight rows of an ldmatrix / the eight lanes of a cp.async write phase on eight bank groups
+// 64-byte rows (four 16-byte chunks): chunk ^ ((row >> 1) & 3) puts the eight rows
+// of an ldmatrix / the eight lanes of a cp.async write phase on eight bank groups
 DEVI uint32_t swz64(uint32_t row, uint32_t chunk) { return row * 64u + (((chunk ^ (row >> 1)) & 3u) << 4); }
 
 template <int D, int C, int NW>
@@ -92,7 +96,8 @@ __global__ void __launch_bounds__(32 * NW, 1) pwa_gate_out_kernel(const GateOutP
   for (int k = tid; k < D; k += G::NTHR) { sgb[k] = p.lnw[k]; sgb[D + k] = p.lnb[k]; }
   cp_async_commit();
 
-  // the stream of o stages: n = 0, 1, ... enumerates (tile, stage) of this CTA in order.  The m rows of tile k + 1 are requested at the first stage of tile k (a whole tile
+  // the stream of o stages: n = 0, 1, ... enumerates (tile, stage) of this CTA in order.
+  // The m rows of tile k + 1 are requested at the first stage of tile k (a whole tile
   // ahead: the buffer they land in was last read by tile k - 1, which every warp has left at the barrier above).
   const int ntiles_mine = p.ntile > (int)blockIdx.x ? (p.ntile - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
   const int nstream = ntiles_mine * G::NS;
@@ -103,7 +108,8 @@ __global__ void __launch_bounds__(32 * NW, 1) pwa_gate_out_kernel(const GateOutP
     }
     cp_async_commit();
   };
-  if (ntiles_mine > 0) go_load_m<D, C, NW>(p, sm0, blockIdx.x, tid, tsm);                         // tile 0's rows ride with the first o stage's group
+  if (ntiles_mine > 0) go_load_m<D, C, NW>(p, sm0, blockIdx.x, tid, tsm);                         // tile 0's rows ride with
+                                                                                                  // the first o stage's group
 #pragma unroll
   for (int n = 0; n < G::NR - 1; ++n) issue(n);
 
@@ -115,15 +121,20 @@ __global__ void __launch_bounds__(32 * NW, 1) pwa_gate_out_kernel(const GateOutP
     tile_ij(tl, p.ntile_s, tsm, G::NTOK, i, s0);
     const uint32_t sm = sm0 + (k & 1) * G::MB;
     const int r0 = warp * 16 + gq, r1 = r0 + 8;
-    uint32_t kvals[D / 8];                                                                  // the row's keep pairs, loaded a whole tile body ahead of their use (a load issued next to the
-    if (p.keep != nullptr) {                                                                // epilogue's asm-volatile shared stores cannot be hoisted by the compiler: its latency was exposed 8 times a tile)
+    uint32_t kvals[D / 8];                                                                  // the row's keep pairs, loaded a
+                                                                                            // whole tile body ahead of their
+                                                                                            // use (a load issued next to the
+    if (p.keep != nullptr) {                                                                // epilogue's asm-volatile shared stores
+                                                                                            // cannot be hoisted by the compiler: its
+                                                                                            // latency was exposed 8 times a tile)
 #pragma unroll
       for (int nt = 0; nt < D / 8; ++nt) kvals[nt] = __ldg(reinterpret_cast<const unsigned int*>(p.keep + (long)i * D + nt * 8 + 2 * q));
     }
 
-    // stage n and the m rows of this tile must have landed.  The rows were requested in the group of stage n - NS + NR - 1 (the first stage of the previous tile + NR - 1): with fewer than NR - 1
-    // stages in a tile (d_hidden 8: NS = 2, NR = 4) that group is still allowed to be in flight under wait<NR - 2>, and the LayerNorm read the m tile before it arrived (a whole token row wrong,
-    // every few runs) -- the first stage of a tile therefore waits for at most NS - 1 pending groups
+    // stage n and the m rows of this tile must have landed.  The rows were requested in the group of stage n - NS + NR - 1 (the first stage
+    // of the previous tile + NR - 1): with fewer than NR - 1 stages in a tile (d_hidden 8: NS = 2, NR = 4) that group is still allowed to
+    // be in flight under wait<NR - 2>, and the LayerNorm read the m tile before it arrived (a whole token row wrong, every few runs) -- the
+    // first stage of a tile therefore waits for at most NS - 1 pending groups
     cp_async_wait<(G::NS >= G::NR - 1) ? G::NR - 2 : G::NS - 1>();
     __syncthreads();
     if (k + 1 < ntiles_mine) go_load_m<D, C, NW>(p, sm0 + ((k + 1) & 1) * G::MB, blockIdx.x + (k + 1) * gridDim.x, tid, tsm);
@@ -177,7 +188,8 @@ __global__ void __launch_bounds__(32 * NW, 1) pwa_gate_out_kernel(const GateOutP
 #pragma unroll
       for (int ul = 0; ul < 2; ++ul) {
         const int u = 2 * st + ul;
-        uint32_t ov[4];                                                                // o of the unit in the accumulator layout: (r0, nt 0) (r1, nt 0) (r0, nt 1) (r1, nt 1)
+        uint32_t ov[4];                                                                // o of the unit in the accumulator layout:
+                                                                                       // (r0, nt 0) (r1, nt 0) (r0, nt 1) (r1, nt 1)
         ldsm_x4(ov, so + swz64(warp * 16 + (lane & 15), 2 * ul + (lane >> 4)));
         float ga[2][4];
 #pragma unroll

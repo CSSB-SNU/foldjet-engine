@@ -1,13 +1,15 @@
-// post_fwd.cuh -- the attention output and the conditioned transition of the AF3 local atom DiT block on A100 / sm_80 (per row of M = A N; the bf16 module's rounding points, rn = round to bf16;
-// s2 | bi2 | so | st = mod[r, 512:1024] from cond_fwd, the scales and gates already as rn(sigmoid)):
+// post_fwd.cuh -- the attention output and the conditioned transition of the AF3 local atom DiT block on A100 / sm_80 (per row of M = A N;
+// the bf16 module's rounding points, rn = round to bf16; s2 | bi2 | so | st = mod[r, 512:1024] from cond_fwd, the scales and gates already
+// as rn(sigmoid)):
 //
 //   gated = rn(SG O);   u = rn(gated Wo^T);   a2 = rn(x + rn(so u))
 //   x2 = rn(rn(s2 rn(LayerNorm(a2))) + bi2);   h = rn(rn(silu(rn(x2 Wa^T))) rn(x2 Wb^T));   t = rn(h Ws^T);   out = rn(a2 + rn(st t))
 // With ``save`` it also writes u, a2, x2 and t (the backward's operands).
 //
-// The SWA ffn stage's structure (ffn_fwd_sm80.cuh): one persistent CTA per SM of NW warps x 16 rows per iteration; the output projection's weights stay in shared memory in the f1 row order;
-// the transition's weights stream through a two-stage ring of 64-unit chunks (Wa | Wb | Ws, 48 KB each), prefetched under the previous chunk's products; the hidden activations go from the
-// accumulators straight into the A fragments of the down projection.
+// The SWA ffn stage's structure (ffn_fwd_sm80.cuh): one persistent CTA per SM of NW warps x 16 rows per iteration; the output projection's
+// weights stay in shared memory in the f1 row order; the transition's weights stream through a two-stage ring of 64-unit chunks (Wa | Wb |
+// Ws, 48 KB each), prefetched under the previous chunk's products; the hidden activations go from the accumulators straight into the A
+// fragments of the down projection.
 #pragma once
 #include "rows_layout.cuh"
 
@@ -28,15 +30,16 @@ struct PostFwdParams {
   int prefetch;                                      // 1: the next tile's rows are requested into L2 while the tile before runs
 };
 
-// NW_ warps a CTA, HC_ hidden units a chunk of the transition's weight ring (64: 48 KB a stage, 32: 24 KB), MINB_ CTAs a SM (two 4-warp CTAs with their own rings are two groups
-// that drift apart: one's elementwise phase overlaps the other's products)
+// NW_ warps a CTA, HC_ hidden units a chunk of the transition's weight ring (64: 48 KB a stage, 32: 24 KB), MINB_ CTAs a SM (two 4-warp
+// CTAs with their own rings are two groups that drift apart: one's elementwise phase overlaps the other's products)
 template <int NW_, int HC_ = 64, int MINB_ = 1>
 struct PostCfg {
   static constexpr int NW = NW_, NTHR = NW_ * 32, HC = HC_, MINB = MINB_, NCH = 256 / HC_, NT8 = HC_ / 8, KS = HC_ / 16, DU = HC_ / 32;
   static constexpr int WO_BYTES = 128 * 256, W1 = HC_ * 256, CH_BYTES = 3 * HC_ * 256, SMEM = WO_BYTES + 2 * CH_BYTES;
 };
 
-// byte offset of 16-byte chunk c of row s of a [128][HC units] tile of bf16: rows of 128 B (HC = 64, 8 chunks, XOR with s & 7) or of 64 B (HC = 32, 4 chunks, XOR with (s >> 1) & 3)
+// byte offset of 16-byte chunk c of row s of a [128][HC units] tile of bf16: rows of 128 B
+// (HC = 64, 8 chunks, XOR with s & 7) or of 64 B (HC = 32, 4 chunks, XOR with (s >> 1) & 3)
 template <int HC>
 DEVI uint32_t swh(uint32_t s, uint32_t c) {
   return HC == 64 ? sw128(s, c) : s * 64u + ((c ^ ((s >> 1) & 3u)) << 4);
@@ -44,7 +47,8 @@ DEVI uint32_t swh(uint32_t s, uint32_t c) {
 
 template <class G>
 DEVI void pof_load_chunk(const PostFwdParams& p, uint32_t sb_stage, int j, int tid) {
-  // Wa_j and Wb_j: HC rows each of 256 B (natural order, the chunk swizzle of qf_woff); Ws_j: 128 permuted rows of HC hidden units, swizzled
+  // Wa_j and Wb_j: HC rows each of 256 B (natural order, the chunk swizzle
+  // of qf_woff); Ws_j: 128 permuted rows of HC hidden units, swizzled
   for (int i = tid; i < G::HC * 16; i += G::NTHR) {
     const int r = i >> 4, c = i & 15;
     cp_async16(sb_stage + qf_woff(r, c), p.wu + (size_t)(G::HC * j + r) * 128 + c * 8);
@@ -70,7 +74,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_fwd_kernel(const PostFw
   cp_async_wait<0>();
   __syncthreads();
 
-  uint32_t wbq[4];                                               // B-fragment address of channel chunk kb in row g8 (a row of Wo or of a Wa / Wb chunk)
+  uint32_t wbq[4];                                               // B-fragment address of channel chunk kb in
+                                                                 // row g8 (a row of Wo or of a Wa / Wb chunk)
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
@@ -84,7 +89,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_fwd_kernel(const PostFw
       rr[hh] = 16 * tile + g8 + 8 * hh;
       rok[hh] = tile < ntile && rr[hh] < p.M;
     }
-    if (p.prefetch) {                                            // the next tile's rows into L2 (its loads then hit): x, o, sg and the mod columns 512 .. 1023
+    if (p.prefetch) {                                            // the next tile's rows into L2 (its loads then
+                                                                 // hit): x, o, sg and the mod columns 512 .. 1023
       const int nt = tile + G::NW * (int)gridDim.x;
       if (nt < ntile) {
         pf_rows(p.x, 256, 0, 2, 16 * nt, 16, p.M, lane);
@@ -136,7 +142,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_fwd_kernel(const PostFw
         mma16816(acc[nt >> 2][nt & 3], a[2 * kb + 1], b.z, b.w);
       }
 
-    // ---- a2 = rn(x + rn(so u)); stays in registers as bf16 pairs a2p[hh][group][j] = channels 32 gq + 8 q4 + 2 j + {0, 1}; the row's mean and rstd
+    // ---- a2 = rn(x + rn(so u)); stays in registers as bf16 pairs a2p[hh][group][j]
+    // = channels 32 gq + 8 q4 + 2 j + {0, 1}; the row's mean and rstd
     uint32_t a2p[2][4][4];
     float mrs[2], rstd[2];
 #pragma unroll
@@ -186,7 +193,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_fwd_kernel(const PostFw
         if (p.x2s != nullptr && rok[hh]) stg128(p.x2s + (size_t)rr[hh] * 128 + 32 * gq + 8 * q4, n);
       }
 
-    // ---- the transition: NCH chunks of HC hidden units; a, b = x2 Wa^T, x2 Wb^T; h = rn(rn(silu(rn(a))) rn(b)) -> the A fragments of the down projection
+    // ---- the transition: NCH chunks of HC hidden units; a, b = x2 Wa^T, x2 Wb^T;
+    // h = rn(rn(silu(rn(a))) rn(b)) -> the A fragments of the down projection
     float dn[4][4][4];
 #pragma unroll
     for (int gq = 0; gq < 4; ++gq)
@@ -214,12 +222,14 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_fwd_kernel(const PostFw
           mma16816(ac[t], a[2 * kb + 1], b1.z, b1.w);
           mma16816(bc[t], a[2 * kb + 1], b2.z, b2.w);
         }
-      uint32_t hf[G::KS][4];                                     // k step ks of the down projection = hidden units 16 ks .. 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
+      uint32_t hf[G::KS][4];                                     // k step ks of the down projection = hidden units 16 ks
+                                                                 // .. 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
 #pragma unroll
       for (int ks = 0; ks < G::KS; ++ks) {
         uint32_t hp[4];
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {                            // elements 2 e, 2 e + 1 of the 8: tile 2 ks + (e >> 1), accumulator pair (e & 1)
+        for (int e = 0; e < 4; ++e) {                            // elements 2 e, 2 e + 1 of the 8: tile 2
+                                                                 // ks + (e >> 1), accumulator pair (e & 1)
           const float* aa = &ac[2 * ks + (e >> 1)][2 * (e & 1)];
           const float* bb = &bc[2 * ks + (e >> 1)][2 * (e & 1)];
           const uint32_t ar = pk2(aa[0], aa[1]), br = pk2(bb[0], bb[1]);                       // rn(a), rn(b)

@@ -65,7 +65,8 @@ def _rows16(weight: torch.Tensor) -> torch.Tensor:
     return weight if weight.storage_offset() % 8 == 0 and weight.stride(0) % 8 == 0 and weight.stride(1) == 1 else weight.clone()
 
 
-# =================================================================================================================================== edge tail
+# =================================================================================================================================== edge
+# tail
 def tail_serves(
     edge_states: torch.Tensor,
     edge_weight: torch.Tensor,
@@ -229,7 +230,8 @@ def _bwd(
     )
 
 
-#: rows of the slice of the edge tensor a replayed forward + backward works on at a time (the recompute policy): the saved activations of a slice are 1.3 KB per row
+#: rows of the slice of the edge tensor a replayed forward + backward works on at a time (the recompute policy): the saved activations of a
+#: slice are 1.3 KB per row
 _RECOMPUTE_CHUNK_ROWS = 1 << 19
 
 
@@ -607,7 +609,8 @@ def edge_tail_update(
     return out.reshape(edge_states.shape)
 
 
-# =================================================================================================================================== edge MLP
+# =================================================================================================================================== edge
+# MLP
 def mlp_serves(
     preactivation: torch.Tensor,
     hidden_weight: torch.Tensor,
@@ -720,7 +723,8 @@ def edge_mlp_update(
     return out.reshape(preactivation.shape)
 
 
-# =================================================================================================================================== edge LayerNorm
+# =================================================================================================================================== edge
+# LayerNorm
 def norm_serves(values: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether the CUDA backward of the compressed-save LayerNorm runs this call (the caller has checked ``_memory_supported``)."""
     return wanted() and on_a100(values.device) and _loads()
@@ -770,7 +774,8 @@ def edge_layer_norm_memory(values: torch.Tensor, weight: torch.Tensor, bias: tor
     return _MemoryLayerNorm.apply(values, weight, bias, eps)
 
 
-# =================================================================================================================================== edge dropout
+# =================================================================================================================================== edge
+# dropout
 def dropout_serves(values: torch.Tensor) -> bool:
     """Whether the CUDA pack / backward kernels of the bit-packed dropout mask run this call (the caller has checked ``_bitpack_supported``)."""
     return wanted() and on_a100(values.device) and _loads()

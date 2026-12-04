@@ -1,4 +1,4 @@
-// dcx_tf32.cu — the tail of the fp32 SWA atom block's few-tile backward in ONE kernel on sm_100a (B200 round 3 part 16): the qkvg
+// dcx_tf32.cu — the tail of the fp32 SWA atom block's few-tile backward in ONE kernel on sm_100a: the qkvg
 // projections' dx GEMM, the qkvg RMS-adaLN backward, the modulation's dc GEMM and silu' -- four dependent launches before
 // (cuBLAS dx = dP W -> adaln_bwd1 -> cuBLAS g Wmod -> mod_dsilu, ~16.7 us at 1024 rows on 16 CTAs each):
 //   dy = dP W                    (dP [M, 4C] TF32-valued, W = [Wqkv; Wg] [4C, C] TF32-valued)
@@ -6,9 +6,9 @@
 //   dmod[:, 0:C] = dy,  dmod[:, C:2C] = dy xh                                              (written; the other columns are inputs)
 //   dc = (dmod Wmod) silu'(c),  silu'(c) = s (1 + c (1 - s)),  s = sigmoid(c)               [+ PREV] [+ dq: FOLD]
 // One cluster of CL = 8 CTAs per 128-row tile; rank k owns the K slices k of both GEMMs and the rows 16 k .. 16 k + 15 of the tile:
-//   1. dy partial = dP[:, 64 k ..] W[64 k ..]  (TMEM, K 64)  -> staged as 8 row blocks, block o sent to rank o (cp.async.bulk shared::cta ->
-//      shared::cluster; the H100's DSMEM form, part 15: bulk copies, not per-thread DSMEM stores); rank k sums the 8 blocks of its rows in
-//      rank order (deterministic) and runs the adaLN on its 16 rows;
+//   1. dy partial = dP[:, 64 k ..] W[64 k ..]  (TMEM, K 64)  -> staged as 8 row blocks, block o sent to rank o (cp.async.bulk shared::cta
+//      -> shared::cluster; the H100's DSMEM form: bulk copies, not per-thread DSMEM stores); rank k sums the 8 blocks of its rows
+//      in rank order (deterministic) and runs the adaLN on its 16 rows;
 //   2. dc partial (early, needs nothing of step 1) = dmod[:, 2C + 64 k ..] Wmod[2C + 64 k ..] (K 64), and (late) the adaLN's columns
 //      dmod[:, 32 k .. 32 k + 31] Wmod[32 k ..] (K 32): every rank sends its 16 rows of those columns (2 KB) to rank o's operand tile
 //      (an all-gather by bulk copies) -> the 8 partials of a row block summed in rank order on its owner, then silu'.

@@ -533,8 +533,10 @@ def portable_pool_atoms(x, idx, gather_mask, atom_mask):
     return out
 
 
-# ---- the pooling's backward (training): d out[s, t] / d x[s, r] = sum over the gathered slots (t, a) with idx[t, a] = r of w[t, a] [x[s, r] > 0],
-# w = m / max(sum_a m, 1e-10), as the CUDA backward: the slots sorted by row (a stable sort), one program per (row, channel slice, sample) adds its slots in
+# ---- the pooling's backward (training): d out[s, t] / d x[s, r] = sum over the gathered slots (t, a) with idx[t, a] = r of w[t, a] [x[s,
+# r] > 0],
+# w = m / max(sum_a m, 1e-10), as the CUDA backward: the slots sorted by row (a stable sort), one program per (row, channel slice, sample)
+# adds its slots in
 # slot order (fp32; no atomics: bitwise reproducible).
 @configured("sampler_ops_pool_prep_triton", key=["shape_key"], default=dict(BLOCK=256, num_warps=4, num_stages=1))
 @triton.jit

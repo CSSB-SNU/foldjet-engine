@@ -40,7 +40,8 @@
 using namespace sm100;
 
 #ifndef B1G_ABL
-#define B1G_ABL 0   // timing ablations (wrong results): 1 no front MMAs, 2 no front epilogue math, 4 no LN-side MMAs, 8 no LN backward math, 16 no dTri store, 32 no ring dPr store
+#define B1G_ABL 0   // timing ablations (wrong results): 1 no front MMAs, 2 no front epilogue math, 4
+                    // no LN-side MMAs, 8 no LN backward math, 16 no dTri store, 32 no ring dPr store
 #endif
 namespace b1g {
 
@@ -767,7 +768,7 @@ __global__ void __launch_bounds__(512, 1)
 }  // namespace b1g
 
 // ================================================================================================ b1w: unified B1, C = 128, H = 128
-// (2026-11-17, round 3 training part 3) b1u's treatment for D128 one direction: one CTA does the front epilogue (P / dP / dG / S1 / S2,
+// b1u's treatment for D128 one direction: one CTA does the front epilogue (P / dP / dG / S1 / S2,
 // dWg) AND the LN_out backward / v / s of its tiles, dPr and (S1 | S2) in shared memory -- no L2 ring, no ring flags, no cooperative
 // launch, no front / LN role split (b1g at L128: 84 front + 64 LN CTAs, two tiles each, the dPr hand-over through L2 between them).
 // TMEM (512 columns): dWg^T 128 | A 128 | G 128 | Q 128 -- every per-tile operand single buffered, and dnr = dPr Wp' (two 64-channel
@@ -811,7 +812,8 @@ __global__ void __launch_bounds__(512, 1)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int cta = blockIdx.x, G = gridDim.x;
   const int n_local = a.tiles > cta ? (a.tiles - cta + G - 1) / G : 0;
-  if (B1W_PDL) pdl_trigger();   // the dependent (cgb / the contraction backward) is scheduled now: its CTAs start on SMs this grid leaves free
+  if (B1W_PDL) pdl_trigger();   // the dependent (cgb / the contraction backward) is
+                                // scheduled now: its CTAs start on SMs this grid leaves free
   if (tid == 0 && (su & 1023u)) asm volatile("trap;");
   if (tid == 0) {
     mbar_init(&B.wp_full, 1); mbar_init(&B.wg_full, 1); mbar_init(&B.last, 1);
@@ -1161,7 +1163,7 @@ __global__ void __launch_bounds__(512, 1)
   //   1. dWg partial (TMEM lanes = i, columns = o) -> part row cta [o][0 .. C) (lanes along i); D = A - v (TMEM lanes = o) -> smem [o][ch]
   //   2. thread (ch, o quarter): dWp[o][ch] = g_o[ch] D[o][ch] + b_o[ch] s[o] -> part [o][C + ch] (lanes along ch);
   //      dg_o[ch] = sum_o Wp[o][ch] D[o][ch], db_o[ch] = sum_o Wp[o][ch] s[o]: per quarter in o order, the quarters added in order
-  // (2026-11-17: the row-per-lane stores and the 128-long column loops took ~8 us of b1w at one tile per CTA)
+  // (the row-per-lane stores and the 128-long column loops took ~8 us of b1w at one tile per CTA)
   const float* vf = reinterpret_cast<const float*>(sm + S_VF);
   constexpr int D_LD = H + 4;
   float* Dm = reinterpret_cast<float*>(sm);            // [C][D_LD] fp32 (everything below S_SB is dead now)

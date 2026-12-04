@@ -2,10 +2,12 @@
 //
 //   dbias_h[i, j] = P_h[i, j] (sum_a sum_d do[a, i, h, d] v[a, j, h, d] - D_h[i]),   D_h[i] = sum_a dd[a, h, i]
 //
-// All operands fp32 (do / v [A L][..] token-major views, P / dbias [NH L][L]); the products on the tensor cores as mma.sync m16n8k8 TF32 (operands rounded to nearest tf32, fp32 accumulation, a fixed
-// order: the sample loop is the K loop, so a rerun is bit-identical).  Same CTA as the bf16 kernel: (head, 128 queries, 128 keys), 8 warps as 4 x 2, a warp tile of 32 x 64; a stage of the cp.async
-// ring is one sample's do tile [128][DH] and v tile [128][DH] fp32 (rows padded to an odd number of 16-byte granules).  Both operands are K-contiguous, so ldmatrix (32-bit words as 8x8 b16 matrices)
-// gives the A fragments (do) and the B fragments (v: row = key = n, words = k) without a transpose.
+// All operands fp32 (do / v [A L][..] token-major views, P / dbias [NH L][L]); the products on the
+// tensor cores as mma.sync m16n8k8 TF32 (operands rounded to nearest tf32, fp32 accumulation, a fixed
+// order: the sample loop is the K loop, so a rerun is bit-identical).  Same CTA as the bf16 kernel: (head, 128 queries, 128 keys), 8 warps
+// as 4 x 2, a warp tile of 32 x 64; a stage of the cp.async ring is one sample's do tile [128][DH] and v tile [128][DH] fp32 (rows padded
+// to an odd number of 16-byte granules).  Both operands are K-contiguous, so ldmatrix (32-bit words as 8x8 b16 matrices) gives the A
+// fragments (do) and the B fragments (v: row = key = n, words = k) without a transpose.
 #pragma once
 #include "pv_gate_tf32_sm80.cuh"
 
@@ -15,8 +17,8 @@ template <int DH_, int NST_, int MINB_>
 struct DpbTCfg {
   static constexpr int DH = DH_, NST = NST_, MINB = MINB_, NTHR = 256, BM = 128, BN = 128, KS = DH_ / 8;
 #ifdef MWE_SM120
-  // RTX 5090 (99 KB a block): head width 48 takes unpadded rows (192 B) with the granules rotated by the row (granule g of row r at (g + r) % 12: the 8 rows of an
-  // ldmatrix fall in 8 distinct 16-B bank groups) -- 98816 B in place of the padded 107008
+  // RTX 5090 (99 KB a block): head width 48 takes unpadded rows (192 B) with the granules rotated by the row (granule g of row r at (g + r)
+  // % 12: the 8 rows of an ldmatrix fall in 8 distinct 16-B bank groups) -- 98816 B in place of the padded 107008
   static constexpr bool ROT = DH_ == 48;
 #else
   static constexpr bool ROT = false;

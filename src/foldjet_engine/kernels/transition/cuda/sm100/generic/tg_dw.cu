@@ -1,13 +1,14 @@
 // tg_dw.cu -- the generic Transition backward's weight gradients on the B200 (sm_100a) with a deterministic split over the rows
-// (-DF32=<0 bf16 | 1 fp32 on the TF32 tensor cores> -DNT=<64 | 128 | 256>), round 3 part 5 (2026-11-17).
+// (-DF32=<0 bf16 | 1 fp32 on the TF32 tensor cores> -DNT=<64 | 128 | 256>).
 //   dWs  [D][H]  = dy^T h      (D / 128) x (H / NT) output tiles
 //   dWab [2H][D] = dab^T xn    (2 H / 128) x (D / NT) output tiles (dWa rows, then dWb rows)
-// One launch for both. The contraction runs over the M rows, read MN-major from the row-major activations (no transposed copies; tcgen05 reads MN-major tf32 and bf16 operands). CTA (tile t, split s) of the
-// grid T x S takes the 64-row K-blocks [s kb / S, (s + 1) kb / S) through a TMA ring into one 128 x NT fp32 accumulator in tensor memory
-// (TMA zero-fills the rows past M). S = 1: the tile goes straight to dWs / dWab; S > 1: to the slab s of the workspace WS [S][D H + 2 H D],
-// which tg_wsum (tg_rows.cu, the next launch) adds in slab order -- deterministic. This replaces the cuBLAS dW GEMMs (fp32 output,
-// K = M: at 16 384+ rows cuBLAS took 18 + 36 us at D 128 n 2 fp32 and 40 + 41 us at D 256 with a split-K reduce launch of its own).
-// The operands (dy, h, dab, xn) are complete when the gate GEMM this launch follows ends (griddepcontrol.wait before any load).
+// One launch for both. The contraction runs over the M rows, read MN-major from the row-major activations (no transposed copies; tcgen05
+// reads MN-major tf32 and bf16 operands). CTA (tile t, split s) of the grid T x S takes the 64-row K-blocks [s kb / S, (s + 1) kb / S)
+// through a TMA ring into one 128 x NT fp32 accumulator in tensor memory (TMA zero-fills the rows past M). S = 1: the tile goes straight to
+// dWs / dWab; S > 1: to the slab s of the workspace WS [S][D H + 2 H D], which tg_wsum (tg_rows.cu, the next launch) adds in slab order --
+// deterministic. This replaces the cuBLAS dW GEMMs (fp32 output, K = M: at 16 384+ rows cuBLAS took 18 + 36 us at D 128 n 2 fp32 and 40 +
+// 41 us at D 256 with a split-K reduce launch of its own). The operands (dy, h, dab, xn) are complete when the gate GEMM this launch
+// follows ends (griddepcontrol.wait before any load).
 // SPDX-License-Identifier: Apache-2.0
 #include "../widths/tsx_store.cuh"
 using namespace s100;
@@ -47,7 +48,8 @@ struct Bars {
 };
 
 // MN-major operand descriptor: bf16 128-B swizzle (layout type 2); tf32 128-B swizzle with 32-B atoms (layout type 1, the TMA map's
-// CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B: MN-major kind::tf32 reads this layout). LBO = 8 KB between MN blocks, SBO = 1 KB (bf16) between K groups.
+// CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B: MN-major kind::tf32 reads this
+// layout). LBO = 8 KB between MN blocks, SBO = 1 KB (bf16) between K groups.
 DEVI uint64_t desc_op(uint32_t saddr) {
   const uint64_t d = desc_mn128(saddr, 8192);
   // BASE32B (Swizzle<2,5,2>): the pattern repeats every 4 rows of 128 B, so the K groups are 4 rows (SBO 512 B)
@@ -62,7 +64,7 @@ DEVI void tg_dw_init(Bars& B) {
   fence_proxy_async();
 }
 
-// (round 3, training) one CTA's roles for grid index `bid` (the kernel: blockIdx.x), all threads; barriers fresh (tg_dw_init) and NT
+// one CTA's roles for grid index `bid` (the kernel: blockIdx.x), all threads; barriers fresh (tg_dw_init) and NT
 // tensor-memory columns at `tmem`. tg_bwd_small.cu (-DTG_DW_BODY, no kernel) runs it as a phase of one launch, several tiles per CTA on
 // the same barriers: it0 ring iterations and tc0 tiles before this one (the kernel: 0, 0). The epilogue is warps 4-7.
 DEVI void tg_dw_roles(const CUtensorMap* pdy, const CUtensorMap* ph, const CUtensorMap* pdab, const CUtensorMap* pxn, const CUtensorMap* pdylo,
@@ -161,7 +163,8 @@ DEVI void tg_dw_roles(const CUtensorMap* pdy, const CUtensorMap* ph, const CUten
 // maps (box EPB inner x 64 rows, MN-major operands): dy [M][D], h [M][H], dab [M][2 H], xn [M][D] (activation dtype); dylo: SPL, the
 // TF32 residual dy - dy_hi of the fp32 dy whose TF32 value is mdy (other builds: any map, unread).
 // o1 = dWs [D][H], o2 = dWab [2H][D] fp32 (S = 1), else the workspace ws [S][D H + 2 H D] (tg_wsum writes o1 / o2).
-// nrows > 0 (S = 1, launched after the LayerNorm backward): the first 2 D / 128 CTAs also sum its [nrows][2 D] dgamma | dbeta partials into dgb (the tg_colsum launch folded in).
+// nrows > 0 (S = 1, launched after the LayerNorm backward): the first 2 D / 128 CTAs also
+// sum its [nrows][2 D] dgamma | dbeta partials into dgb (the tg_colsum launch folded in).
 extern "C" __global__ void __launch_bounds__(256, 1)
 tg_dw_sm100(const __grid_constant__ CUtensorMap mdy, const __grid_constant__ CUtensorMap mh, const __grid_constant__ CUtensorMap mdab,
             const __grid_constant__ CUtensorMap mxn, const __grid_constant__ CUtensorMap mdylo, float* __restrict__ ws, float* __restrict__ o1, float* __restrict__ o2, int m, int d,

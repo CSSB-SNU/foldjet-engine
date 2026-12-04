@@ -8,12 +8,14 @@ non-coherent path (fp32: no L1 allocation, streaming stores). The backward write
 fixed order, then one column pass adds them in a fixed order: a replay is bit-identical. fp32 statistics; the affine parameters are
 read as they are (fp32 or bf16).
 
-Skewed rows (``ln_skew_sm100.cuh``, 2026-11-17): bf16 / fp32 rows of an odd width (267 / 451 / 651 / 831 / 833) are not a whole number of
+Skewed rows (``ln_skew_sm100.cuh``): bf16 / fp32 rows of an odd width (267 / 451 / 651 / 831 / 833) are not a whole number of
 16-byte vectors. They run
 the same register form on the aligned vectors a row spans (masked first / last vector), one row phase (row index mod 8 bf16 / 4 fp32) a CTA, the
 affine parameters as a phase-shifted copy in shared memory: :func:`layernorm_skew`.
 """
 
+
+# history: docs/version_history/kernels.layernorm.cuda.sm100.md
 from __future__ import annotations
 
 import functools
@@ -72,7 +74,7 @@ LAYOUTS = (
 #: launch overrides {(n, elem_bytes, backward): (tpr, ch, rpt, warps, ctas)} measured on the B200 (empty: :func:`rows_config` rule)
 TUNED: dict[tuple[int, int, bool], tuple[int, int, int, int, int]] = {}
 
-#: backward launches measured on the B200 (round 6, 2026-11-17; graph timing, L2 flushed, the training step forward + backward + column
+#: backward launches measured on the B200 (graph timing, L2 flushed, the training step forward + backward + column
 #: pass; docs/b200/transition.md): two rows a thread on four-warp CTAs, four CTAs a SM, two 16-byte vectors a thread where the width
 #: allows, e.g. fp32 [589824, 128] 249.8 (8 x 4 at 2 rows, 2-warp CTAs) -> 239.3 us with the forward below (Triton 237.3), fp32
 #: [589824, 64] 132.9 -> 126.8 (Triton 128.9), bf16 [589824, 256] 274.2 -> 266.0, bf16 [262144, 64] 51.0 -> 43.0.
@@ -137,10 +139,10 @@ DIRECT_BELOW: dict[tuple[int, int], int] = {(768, 4): 3072}
 #: 28.4 / 54.9 / 188 -> 26.5 / 51.0 / 172 us; bf16 64 / 128 / 256: no gain (a timer step slower at 1-4 of 5 sizes), not taken.
 ROWS_PF: set[tuple[int, int]] = {(384, 2)}
 
-#: fused backward (round 8, 2026-11-18): the column CTAs of ln_rows_sm100.cu (mwln::col_role, thread-block clusters of K, DSMEM fold) sum
+#: fused backward: the column CTAs of ln_rows_sm100.cu (mwln::col_role, thread-block clusters of K, DSMEM fold) sum
 #: dw / db inside the backward's launch (no partial rows, no column-pass launch; activations under 8 MB only). {(width, element bytes):
 #: ((max rows, K), ...)}: the first span holding the row count gives K; none: the separate column pass. Measured on the B200 (training
-#: steps, graph timing; docs/b200/transition.md round 8): fp32 [384 / 640 / 768, 768] 14.1 / 16.2 / 16.2 -> 12.1 / 14.1 / 14.1 us. Not taken
+#: steps, graph timing; docs/b200/transition.md): fp32 [384 / 640 / 768, 768] 14.1 / 16.2 / 16.2 -> 12.1 / 14.1 / 14.1 us. Not taken
 #: (slower): the skewed widths (bf16 / fp32 451-833: 14.1-16.2 -> 16.2-22.3), bf16 2560, bf16 / fp32 64-512 from 16 384 rows.
 FUSE_K: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {(768, 4): ((4095, 16),)}
 
@@ -291,8 +293,9 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.T
 #: the B200 (kernel durations, L2 flushed, [L^2, 267] / [L^2, 651], L 128-768; docs/b200/transition.md): 8 x 5 at 12 (forward) / 4
 #: (backward) CTAs a SM for 267; 651 forward 8 x 11 at 6 (16 x 6 and 32 x 3 are 5-7 % behind from L 384), backward 32 x 3 at 6 (16 x 6
 #: 12 % behind, 8 x 11 2x: its dw / db sums do not fit the registers).
-#: 2026-11-17 (part 2): the kernels take fp32 rows too (4 elements a vector, 4 row phases) and the 451 / 831 / 833 token streams:
-#: {element bytes: launches}, bf16 451 on 16 x 4, 831 / 833 on 32 x 4; fp32 267 on 8 x 9, 451 on 32 x 4, 651 on 32 x 6 (forward at 8 CTAs a SM with the
+#: the kernels take fp32 rows too (4 elements a vector, 4 row phases) and the 451 / 831 / 833 token streams:
+#: {element bytes: launches}, bf16 451 on 16 x 4, 831 / 833 on 32 x 4; fp32 267 on 8 x 9, 451 on 32 x 4, 651 on 32 x 6 (forward at 8 CTAs a
+#: SM with the
 #: next-tile prefetch: [65536, 651] 77.7 -> 63.4 us), 831 / 833 on 32 x 7.
 SKEW_FWD = {2: ((8, 5, 2, 12), (16, 4, 2, 8), (8, 11, 2, 6), (32, 4, 2, 8)), 4: ((8, 9, 2, 8), (32, 4, 2, 8), (32, 6, 2, 8), (32, 7, 2, 6))}
 SKEW_BWD = {2: ((8, 5, 2, 4), (16, 4, 2, 4), (32, 3, 2, 6), (32, 4, 2, 4)), 4: ((8, 9, 2, 4), (32, 4, 2, 4), (32, 6, 2, 4), (32, 7, 2, 4))}

@@ -2,10 +2,10 @@
 // (kernels/integrations/attention_pair_bias_b200.py). The attention core is sm_100a (kernels/augmented_attention/cuda/sm100), the
 // projections cuBLAS.
 //
-// Heads x head dim: 8 x 48, 12 x 32, 24 x 16, 16 x 24 (d_single 384) and 16 x 32 (d_single 512). The pair kernels run the heads in mma groups of 8 (12 heads as 16:
-// the 4 pad heads have zero Wf / dbias and are neither stored nor accumulated). For 16 x 24 every per-head row segment is 32 wide in memory (24 channels, 8 zeros):
-// q | k | v | g, O, og, dO and their gradients are W = heads x 32 = 512 wide; `prep` writes the padded weight packs, `finalize`
-// gathers the real rows / columns back. The others have no padding (W = d_single).
+// Heads x head dim: 8 x 48, 12 x 32, 24 x 16, 16 x 24 (d_single 384) and 16 x 32 (d_single 512). The pair kernels run the heads in mma
+// groups of 8 (12 heads as 16: the 4 pad heads have zero Wf / dbias and are neither stored nor accumulated). For 16 x 24 every per-head row
+// segment is 32 wide in memory (24 channels, 8 zeros): q | k | v | g, O, og, dO and their gradients are W = heads x 32 = 512 wide; `prep`
+// writes the padded weight packs, `finalize` gathers the real rows / columns back. The others have no padding (W = d_single).
 //
 //   pair_bias_fwd   bias[h, i, j] = Wf[h] . LN(pair[i, j])   (d_pair 128; LN without affine: its weight is folded into Wf, its
 //                   bias adds a per-head constant that the softmax cancels), -big on masked keys, bf16 head-major. One read of
@@ -146,8 +146,9 @@ __device__ __forceinline__ void wf_frags(const bf* W, uint32_t (&b)[NT8][DPW / 1
 
 // ST (optional): the (mean, rstd) of every pair row, for a backward that does not recompute them; BU (optional): the unmasked bias
 // fp32 head-major [NH, L, L] (the wide backward's S2 = sum_h dbias_h bias_h)
-// NB pairs (the batched inference, 2026-11-12): Z [NB, L, L, DPW], MASK [NB, L], OUT [NH, NB, L, L] (head-major, then the batch row: the
-// inference core's per-sample bias groups, attn_inf nbg = NB); the tiles of every batch row in one persistent pass. NB = 1 is the one-pair op.
+// NB pairs (the batched inference): Z [NB, L, L, DPW], MASK [NB, L], OUT [NH, NB, L, L] (head-major, then the batch row: the
+// inference core's per-sample bias groups, attn_inf nbg = NB); the tiles
+// of every batch row in one persistent pass. NB = 1 is the one-pair op.
 template <int NH, int DPW = DP>
 __global__ void __launch_bounds__(32 * fwd_warps<DPW>()) pair_bias_fwd_k(const bf* __restrict__ Z, const bf* __restrict__ W,
     const bool* __restrict__ MASK, bf* __restrict__ OUT, float2* __restrict__ ST, float* __restrict__ BU, int L, float eps, float neg, int NB = 1, int LO = 0) {
@@ -158,11 +159,13 @@ __global__ void __launch_bounds__(32 * fwd_warps<DPW>()) pair_bias_fwd_k(const b
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + NSF * FT + 2 * NHP * (128 + 4) * 4);
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
   const int ntj = (L + TR - 1) / TR;
-  const long LO_ = LO > 0 ? LO : L;                                          // the output planes' row length (a ragged L written into planes of the padded length)
+  const long LO_ = LO > 0 ? LO : L;                                          // the output planes' row length (a ragged L
+                                                                             // written into planes of the padded length)
   const long ntiles = (long)NB * L * ntj;
   // a tile past its batch row's last attended key (a padded tail; inference: no ST / BU, which want the unmasked values) holds masked keys
   // only: it is written neg without loading or computing its pair rows (the same bits). Each warp takes rows' bounds from the mask
-  // (key_len.cuh) while the first NSF tiles load (those go unbounded); the tiles from NSF on, issued after the loop's first barrier, use them.
+  // (key_len.cuh) while the first NSF tiles load (those go unbounded); the
+  // tiles from NSF on, issued after the loop's first barrier, use them.
   constexpr int KLB = 64;                                                   // batch rows with a bound (more: no skip)
   __shared__ int klen_s[KLB];
   const bool skip_dead = MASK != nullptr && ST == nullptr && BU == nullptr && NB <= KLB;
@@ -435,7 +438,8 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_k(const __gr
           bw4[4 * k] = bv.x; bw4[4 * k + 1] = bv.y; bw4[4 * k + 2] = bv.z; bw4[4 * k + 3] = bv.w;
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {                                       // K = the heads: m16n8k16 per two groups, m16n8k8 for an odd one
+        for (int k = 0; k < 4; ++k) {                                       // K = the heads: m16n8k16 per two
+                                                                            // groups, m16n8k8 for an odd one
           c[k][0] = c[k][1] = c[k][2] = c[k][3] = 0.f;
 #pragma unroll
           for (int p = 0; p + 1 < NT8; p += 2)
@@ -728,8 +732,9 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_wide_k(const
 //   pair_bias32_bwd   dpair = rstd (dx^ - mean(dx^) - x^ mean(dx^ x^)),  dx^ = sum_h dbias_h Wf[h]   (natural key order, natural units;
 //                     dWf = (rstd dbias) pair - (rstd dbias . mean) is the caller's GEMM)
 // A tile is 32 consecutive keys of one query row (L a multiple of 32): a block per tile in the forward, a warp per tile in the backward.
-// Lane l holds channels 4 l + 128 v (v < DPW / 128) of a row. Forward: a warp steps R = 32 / NHP rows at a time, their NHP x R head dot products reduce-scattered over the lanes (lane l ends with value l: row
-// l / NHP, head l % NHP), staged per tile in shared memory and stored as 128-B rows per head. Wf lives in shared memory.
+// Lane l holds channels 4 l + 128 v (v < DPW / 128) of a row. Forward: a warp steps R = 32 / NHP rows at a time, their NHP x R head dot
+// products reduce-scattered over the lanes (lane l ends with value l: row l / NHP, head l % NHP), staged per tile in shared memory and
+// stored as 128-B rows per head. Wf lives in shared memory.
 __device__ __forceinline__ int kperm8(int p) { const int r = p & 7; return p - r + 4 * (r & 1) + (r >> 1); }
 template <int NH> constexpr int nhp32() { return NH <= 8 ? 8 : NH <= 16 ? 16 : 32; }
 template <int NH, int DPW> constexpr int smem32() { return NH * DPW * 4 + 4 * nhp32<NH>() * 33 * 4; }   // the backward (BW32 = 4 warps)
@@ -1265,7 +1270,8 @@ void pair_bias_fwd_impl(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> ma
   TORCH_CHECK(dp == DP || ((dp == 2 * DP || dp == 3 * DP) && (nh == 8 || nh == 16)) || (dp == 4 * DP && nh == 16),
               "pair_bias: d_pair 128, 256 / 384 with 8 or 16 heads, or 512 with 16 heads");
   TORCH_CHECK(NB >= 1 && (NB == 1 || (!stats && !unmasked)), "pair_bias_fwd: a batch of pairs takes no stats / unmasked bias");
-  const int64_t lo = LO > 0 ? LO : L;  // LO > L: the planes are written at the padded length LO (a multiple of 8; the caller fills the pad), any L (inference only)
+  const int64_t lo = LO > 0 ? LO : L;  // LO > L: the planes are written at the padded length LO (a
+                                       // multiple of 8; the caller fills the pad), any L (inference only)
   TORCH_CHECK((L % 16 == 0 || (LO > L && !stats && !unmasked)) && lo >= L && lo % 8 == 0 && z.numel() == NB * L * L * dp && w.numel() == nh * dp && out.numel() == nh * NB * lo * lo, "pair_bias_fwd shapes");
   TORCH_CHECK(nh == 8 || nh == 12 || nh == 16 || nh == 24, "pair_bias: 8, 12, 16 or 24 heads");
   if (mask) { chk(*mask, at::kBool, "mask"); TORCH_CHECK(mask->numel() == NB * L, "mask [NB, L]"); }

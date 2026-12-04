@@ -67,8 +67,8 @@ void k1_impl(torch::Tensor z, torch::Tensor mask, torch::Tensor w, torch::Tensor
 #ifndef K1_TAIL
 #define K1_TAIL 0
 #endif
-  // main launch: 128-token tiles in whole waves of (SMs x 2) persistent CTAs; the tokens of a ragged last wave go to a tail launch of 64-token
-  // tiles (one wave), so the last wave is half as long instead of leaving most SMs idle
+  // main launch: 128-token tiles in whole waves of (SMs x 2) persistent CTAs; the tokens of a ragged last wave go to a tail launch of
+  // 64-token tiles (one wave), so the last wave is half as long instead of leaving most SMs idle
 #ifndef K1_MG
 #define K1_MG 2
 #endif
@@ -191,8 +191,8 @@ void launch_b1(const a100::B1Params& p) {
   a100::b1_kernel<G><<<b1_grid(p.num_tiles, G::NG), G::NTHR, G::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-// B1: x [CH, T], z/dy [T, 128], ds [L, 128] or empty, wo [128, CH], wg [128, 128], fold vectors; outputs dx [CH, T], ao [T, 128], dg (view with
-// row stride ldg), stats [T, 4]
+// B1: x [CH, T], z/dy [T, 128], ds [L, 128] or empty, wo [128, CH], wg [128, 128], fold vectors; outputs dx [CH, T], ao [T, 128], dg (view
+// with row stride ldg), stats [T, 4]
 void b1(torch::Tensor x, torch::Tensor z, torch::Tensor dy, torch::Tensor ds, torch::Tensor wo, torch::Tensor wg, torch::Tensor so,
         torch::Tensor bo, torch::Tensor sg, torch::Tensor bg, torch::Tensor dx, torch::Tensor ao, torch::Tensor dg,
         int64_t ldg, torch::Tensor stats, torch::Tensor red, torch::Tensor xn, torch::Tensor gin, torch::Tensor bin, int64_t L, double eps) {
@@ -253,8 +253,8 @@ int b7j_per_sm() {
   }
   return per_sm;
 }
-// B7 joint (cooperative): sources S = w1 blocks, C consumers per group, G groups; ring [G*RINGS*128*K4] bf16, prod [G*RINGS*S] / cons [G*RINGS]
-// int32 zeroed; dwpart [G * B7J_DWSEG, S*64, 128], lnpart [G*C, 2, 128] fp32
+// B7 joint (cooperative): sources S = w1 blocks, C consumers per group, G groups; ring [G*RINGS*128*K4] bf16, prod [G*RINGS*S] / cons
+// [G*RINGS] int32 zeroed; dwpart [G * B7J_DWSEG, S*64, 128], lnpart [G*C, 2, 128] fp32
 void b7j(torch::Tensor xn, torch::Tensor w1, torch::Tensor dab, torch::Tensor mask, torch::Tensor wdx, torch::Tensor dg, torch::Tensor z,
          torch::Tensor dy, torch::Tensor stats, torch::Tensor gamma, torch::Tensor ring, torch::Tensor prod, torch::Tensor cons, torch::Tensor dz,
          torch::Tensor dwpart, torch::Tensor lnpart, int64_t L, int64_t C, int64_t G, int64_t RINGS) {
@@ -340,8 +340,8 @@ void pack(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor w
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the end of the backward (finalize_sm80.cuh): dwp [G, 4 CH, 128] and part [P, 2, 128] fp32 -> the gradients of W_l, W_lg, W_r, W_rg ([CH, 128]
-// bf16, written through each output's strides) and of gamma_in, beta_in ([128], bf16 or fp32)
+// the end of the backward (finalize_sm80.cuh): dwp [G, 4 CH, 128] and part [P, 2, 128] fp32 -> the gradients of W_l, W_lg, W_r, W_rg ([CH,
+// 128] bf16, written through each output's strides) and of gamma_in, beta_in ([128], bf16 or fp32)
 void finalize(torch::Tensor dwp, torch::Tensor part, torch::Tensor dwl, torch::Tensor dwlg, torch::Tensor dwr, torch::Tensor dwrg,
               torch::Tensor dgi, torch::Tensor dbi) {
   const int CH = (int)dwl.size(0);

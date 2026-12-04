@@ -1,12 +1,16 @@
 // pv_gate_tf32_sm80.cuh -- the TF32 twin of pv_gate_sm80.cuh: the attention core of the fp32 bias-only token DiT block on A100 / sm_80.
 //
-//   out[s L + i, h DH + d] = sigmoid(g[s L + i, h DH + d]) * sum_j P[h L + i, j] v[s L + j, h DH + d]        (without the gate: the product alone)
+//   out[s L + i, h DH + d] = sigmoid(g[s L + i, h DH + d]) * sum_j P[h L + i, j] v[s L + j, h DH + d]
+//     (without the gate: the product alone)
 //
-// Everything is fp32 in memory (P [NH L][L], v / g / out [S L][..] views); the products run on the tensor cores as mma.sync m16n8k8 TF32 (operands rounded to nearest tf32 in registers, as cuBLAS rounds its
-// TF32 operands, fp32 accumulation).  Same schedule as the bf16 core: CTA = 128 queries of one head and a group of SG samples, 8 warps x 16 queries, an NST-stage cp.async ring of KC = 32 keys (a chunk is
-// ONE P tile [128][32] fp32 = 128 B per row and the SG samples' v tiles [32][DH] fp32), so P is read once per group.  A comes from shared memory through ldmatrix (32-bit words are what its 8x8 b16 matrices
-// carry: matrix 0 / 1 = rows 0-7 / 8-15 of the k8 block's first four words = a0 / a1, matrix 2 / 3 the last four = a2 / a3); B (k8 x n8, k = key, n = channel) is two 32-bit loads per MMA (ldmatrix.trans moves
-// 16-bit elements, not words).  Rows are padded (P 144 B, v (DH + 8) words) so that both are conflict-free without a swizzle.
+// Everything is fp32 in memory (P [NH L][L], v / g / out [S L][..] views); the products run on the tensor cores as mma.sync m16n8k8 TF32
+// (operands rounded to nearest tf32 in registers, as cuBLAS rounds its TF32 operands, fp32 accumulation).  Same schedule as the bf16 core:
+// CTA = 128 queries of one head and a group of SG samples, 8 warps x 16 queries, an NST-stage cp.async ring of KC = 32 keys (a chunk is ONE
+// P tile [128][32] fp32 = 128 B per row and the SG samples' v tiles [32][DH] fp32), so P is read once
+// per group.  A comes from shared memory through ldmatrix (32-bit words are what its 8x8 b16 matrices
+// carry: matrix 0 / 1 = rows 0-7 / 8-15 of the k8 block's first four words = a0 / a1, matrix 2 / 3 the last four = a2 / a3); B (k8 x n8, k
+// = key, n = channel) is two 32-bit loads per MMA (ldmatrix.trans moves 16-bit elements, not words).  Rows are padded (P 144 B, v (DH + 8)
+// words) so that both are conflict-free without a swizzle.
 #pragma once
 #include "sm80_common.cuh"
 #include "../../../augmented_attention/cuda/key_len.cuh"
@@ -78,8 +82,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) pv_gate_tf32_kernel(const PvTParam
     if (c0 < nch) pvt_load_chunk<G>(p, sb + c0 * G::STAGE, c0, q0, h, s0, ns, tid);
     cp_async_commit();
   }
-  // kmb (inference: the bool key mask [L] P was made with): the chunks past its last attended key hold P = 0 in every row; the warps read the bound
-  // (key_len.cuh) once the ring's first chunks are in flight (those load unbounded) and stop there (the same bits)
+  // kmb (inference: the bool key mask [L] P was made with): the chunks past its last attended key hold P = 0 in every row; the warps read
+  // the bound (key_len.cuh) once the ring's first chunks are in flight (those load unbounded) and stop there (the same bits)
   if (p.kmb) nch = warp_key_tiles(p.kmb, p.L, p.L, G::KC);
   for (int c = 0; c < nch; ++c) {
     cp_async_wait<G::NST - 2>();

@@ -1,9 +1,10 @@
-// qknorm_local.cu -- QK-norm of the AF3 atom block's q and k (H100 mma family, kernels/integrations/local_dit_h100.py): per head (4 heads x 32) RMSNorm
-// with one shared weight per tensor, eps in the denominator as torch's rms_norm.
+// qknorm_local.cu -- QK-norm of the AF3 atom block's q and k (H100 mma family, kernels/integrations/local_dit_h100.py): per head (4 heads x
+// 32) RMSNorm with one shared weight per tensor, eps in the denominator as torch's rms_norm.
 //
 //   forward   qo = q * rsqrt(mean(q^2) + eps) * wq,    ko likewise              (q, k [M, 128] bf16 or fp32, weights fp32 [32])
 //   backward  with x_hat = x rstd, g = dn w:   dx = rstd (g - x_hat mean(g x_hat)),   dw += dn x_hat
-//   rotary    (qknorm_rope_fwd, ESMFold2, inference) then qo = rot(qo), ko = rot(ko) with per-atom tables cos / sin [N, 16] (row r is atom r % N):
+//   rotary    (qknorm_rope_fwd, ESMFold2, inference) then qo = rot(qo), ko = rot(ko) with per-atom tables cos / sin [N, 16] (row r is atom
+//             r % N):
 //             channel c < 16 of a head pairs with c + 16, (a, b) -> (a cos - b sin, b cos + a sin) -- the partner is lane ^ 4.
 //
 // A warp per row, 8 lanes per head, 4 elements a lane: the mean of squares and the backward's mean are quad-of-octet shuffles, nothing
@@ -154,7 +155,8 @@ void qknorm_fwd(at::Tensor q, at::Tensor k, at::Tensor wq, at::Tensor wk, double
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ESMFold2 (inference): the norm, then the rotary with the per-atom tables cos, sin [natoms, 16] fp32 (rows r of q / k are atom r % natoms).
+// ESMFold2 (inference): the norm, then the rotary with the per-atom tables
+// cos, sin [natoms, 16] fp32 (rows r of q / k are atom r % natoms).
 void qknorm_rope_fwd(at::Tensor q, at::Tensor k, at::Tensor wq, at::Tensor wk, double eq, double ek, at::Tensor cs, at::Tensor sn, at::Tensor qo,
                      at::Tensor ko) {
   check(q, "q"); check(k, "k"); check(qo, "qo"); check(ko, "ko"); check_w(wq, "wq"); check_w(wk, "wk");

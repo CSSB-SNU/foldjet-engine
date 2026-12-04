@@ -15,6 +15,8 @@ but the query's, so those slots hold constants (the LN weights 1, the scale bias
 (FoldJet ``rope_norm``): its kernel weights are a constant 1 and take no gradient. One fold (B = 1), the rotary tables [1, N, 16].
 """
 
+# history: docs/version_history/kernels.integrations.local_dit_esm_b200.md
+
 from __future__ import annotations
 
 import functools
@@ -151,7 +153,7 @@ def _esm32_ready(index: int) -> bool:
     rows.fused_kernel32("pre_rms", index)
     rows.fused_kernel32("post_rms", index)
     rows.fused_kernel32("post_rms_pair", index)
-    for name in ("pre_rms_t", "post_rms_t", "post_rms_pair_t", "pre_rms_w", "post_rms_w"):  # (round 3 part 10 / 11: the transposed kernels)
+    for name in ("pre_rms_t", "post_rms_t", "post_rms_pair_t", "pre_rms_w", "post_rms_w"):  # (the transposed kernels)
         rows.fused_kernel32(name, index)
     return True
 
@@ -185,9 +187,9 @@ def _hoisting() -> bool:
     return True
 
 
-#: Training on the tcgen05 block (``_EsmBlock`` / ``_EsmBlock32``), routed since round 3 part 7 (2026-11-17): the AdaLNs on raw scale tables
-#: (``-DRAWSC``, forward and backward), the packs in one launch, the q / k norm + rotary inside the projection kernel and side-stream forks
-#: took bf16 1024 atoms 246 -> ~150 us (the sm_80 path 229). ``MW_ESM_TT=0`` sends training back to ``local_dit_esm`` (A / B only).
+#: Training on the tcgen05 block (``_EsmBlock`` / ``_EsmBlock32``): the AdaLNs on raw scale tables (``-DRAWSC``, forward and backward),
+#: the packs in one launch, the q / k norm + rotary inside the projection kernel and side-stream forks make it faster than the sm_80 path
+#: (bf16 1024 atoms ~150 us vs 229 us). ``MW_ESM_TT=0`` sends training back to ``local_dit_esm`` (A / B only).
 ROUTE_TRAINING = True
 
 
@@ -203,7 +205,7 @@ def _side2(index: int) -> torch.cuda.Stream:
 
 
 def _fork_rows() -> int:
-    """Up to how many rows the training block forks independent work onto side streams (round 3 part 7; ``MW_ESM_FORK`` overrides)."""
+    """Up to how many rows the training block forks independent work onto side streams (``MW_ESM_FORK`` overrides)."""
     return int(os.environ.get("MW_ESM_FORK", "4096"))
 
 
@@ -285,8 +287,9 @@ def _esm_fwd(
             mod, mkv = _hoisted(_HOIST_COND, cond, ("esm", wkey, n), tables) if _hoisting() else tables()
             bs = _kv_pack(weights, True)[1]
             wq, wk = qkw  # (the affine-free q / k RMSNorm: constant fp32 ones)
-            # Q / K leave the projection kernel normalised and rotated (``-DQKROPE=1``; round 3 part 4: one launch fewer)
-            if f8 is not None and f8.serves("pre", m, False):  # FP8 (opt-in): the e4m3 projections, same epilogue (RMS / rotary on the staged rows)
+            # Q / K leave the projection kernel normalised and rotated (``-DQKROPE=1``: one launch fewer)
+            # FP8 (opt-in): the e4m3 projections, same epilogue (RMS / rotary on the staged rows)
+            if f8 is not None and f8.serves("pre", m, False):
                 qn, kn, v, sg = f8.pre_fwd(
                     s2, mod, wp[0], wp[1], mkv=mkv, bs=bs, eps=RMS_EPS, parallel=True, rms=True, raw=True, rope=(wq, wk, cos, sin, RMS_EPS)
                 )
@@ -344,7 +347,8 @@ def run_block(module, single, cond, pair, mask=None, rope=None):
 #     tr_bwd_gate RMS -> post_bwd RMS (dO, D) -> esm dq (+ dbias) / dkv -> q / k norm + rotary backward -> esm pair-bias backward
 #     -> pre_bwd RMS (AdaLN 1 and the K / V AdaLN, dmkv) -> [dmod | dmkv] [Wmod; Wkv] (cuBLAS, K = 1024) -> SiLU backward -> atom_dw
 #
-# (``-DRMS=1`` builds of the row kernels; ``lattn_esm_dq.cu`` / ``lattn_esm_dkv.cu``, ``lesm.cu``, ``lbias.cu``). Every conditioning table of
+# (``-DRMS=1`` builds of the row kernels; ``lattn_esm_dq.cu`` / ``lattn_esm_dkv.cu``, ``lesm.cu``, ``lbias.cu``). Every conditioning table
+# of
 # ESMFold2's block is a product of silu(c), so the conditioning's gradient is one K = 1024 product of the eight tables' gradients (the
 # backward layout of dmod, then the K / V AdaLN's [scale | shift]) and the weight gradients of all eight are two grouped problems against
 # sc = rn(silu(c)). The constant slots of ``_esm_weights`` get no gradient.
@@ -362,7 +366,7 @@ _ESM_COND_BWD = (  # the weights of [dmod | dmkv] in the backward layout: [dsc1 
 )
 
 
-#: The bf16 / master training packs (``b200_atom.esm_pack``, one launch; round 3 part 7, 2026-11-17), rows of 128 elements of one bf16 buffer:
+#: The bf16 / master training packs (``b200_atom.esm_pack``, one launch), rows of 128 elements of one bf16 buffer:
 #: cond_fwd's [Wsc1; Wbi1; Wos; Wsc2; Wbi2; Wts; Wkv_scale; Wkv_shift; 0] at 0, Wp = [Wq; Wk; Wv; Wg] at 1152, Wo at 1664, Wu = [Wa; Wb] at
 #: 1792, Ws [128, 256] at 2304, the backward layout of the tables' weights (``_ESM_COND_BWD``) at 2560; transposed: Ws^T [256, 128] at 0,
 #: Wu^T [128, 512] at 256, Wo^T at 768, Wp^T [128, 512] at 896. The AdaLN scale tables are raw (``-DRAWSC=1`` row builds): the table bias
@@ -549,8 +553,10 @@ def _esm_bwd(
         dm6 = dmod[:, : 6 * DS_]
         tsums = _table_sums(a, n, True, dev) if shared else None  # (shared: the row kernels sum the tables' gradient over the samples)
         dp = torch.empty(m, 4 * DS_, device=dev, dtype=BF)  # [dq | dk | dv | dg]
-        # the row kernels' column sums: one partial row per CTA (``COLS_STRIDE`` = 1024 floats, at most one CTA per SM), summed in a fixed order
-        # below (local_dit_b200's layout): [0, 768) the bias columns (ESMFold2 has none: discarded), [768, 896) d bq, [896, 1024) d bs (discarded)
+        # the row kernels' column sums: one partial row per CTA (``COLS_STRIDE`` = 1024 floats, at most one CTA per SM), summed in a fixed
+        # order
+        # below (local_dit_b200's layout): [0, 768) the bias columns (ESMFold2 has none: discarded), [768, 896) d bq, [896, 1024) d bs
+        # (discarded)
         pcols = torch.zeros(num_sms(dev), 1024, device=dev)
         dbias_cols, dbq, dbs = pcols, pcols[:, 768:], pcols[:, 896:]
         dd = torch.empty(a, NH_, n, device=dev)
@@ -660,7 +666,8 @@ class _EsmBlock(torch.autograd.Function):
         return (None, None, None, ds, dc, dpair, *out, None, None)  # (the q / k norm weights: constants)
 
 
-# ------------------------------------------------------------------------------------------------------------ ESMFold2: the fp32 path (TF32)
+# ------------------------------------------------------------------------------------------------------------ ESMFold2: the fp32 path
+# (TF32)
 # fp32 activations and parameters (no autocast): the fp32 path's unfused kernels with their RMS builds (``sm100_atom`` rows_tf32.cu
 # ``f32_adaln_rms`` ..., gemm_tf32.cu) around ESMFold2's TF32 attention (``lattn_esm_tf32.cu``) and the fp32 q / k norm + rotary:
 #
@@ -740,8 +747,8 @@ def _esm_bcond32(device) -> torch.Tensor:
 
 
 def _esm_train_packs32(weights, qkw):
-    """The fp32 training operands of ESMFold2's block in ONE launch (``b200_atom.esm_pack``, fp32 outputs on the TF32 grid; round 3 part 7,
-    2026-11-17): (pk, bk) as ``_esm_pack32`` / ``_esm_pack32_bwd`` give them -- rows of 128 fp32 of one buffer: wcond (``_ESM_COND_BWD``) at
+    """The fp32 training operands of ESMFold2's block in ONE launch (``b200_atom.esm_pack``, fp32 outputs on the TF32 grid):
+    (pk, bk) as ``_esm_pack32`` / ``_esm_pack32_bwd`` give them -- rows of 128 fp32 of one buffer: wcond (``_ESM_COND_BWD``) at
     0, wp = [Wq; Wg; Wk; Wv] at 1024, wu = [Wa_0; Wb_0; Wa_1; Wb_1] at 1536, wo at 2048, ws [128, 256] at 2176; transposed: ws^T at 0,
     wu^T [128, 512] at 256, wo^T at 768, wp^T [128, 512] at 896, wcond^T [128, 1024] at 1408. Scoped to the capture (a step records it)."""
     named: dict[str, torch.Tensor] = dict(zip((*WEIGHTS, *CROSS_WEIGHTS), weights, strict=True))
@@ -815,7 +822,7 @@ def _esm_fwd32_fake(single, cond, pair, mask, weights, qkw, cos, sin, save):
     return [out, *(single.new_empty(shapes[k] if k in shapes else (m, widths.get(k, DS_))) for k in _ESM_SAVED32)]
 
 
-#: fp32 inference (round 3 part 12): the pair bias as the programmatic dependent of pre32, beside it (``esm.esm_bias_early``; it ran
+#: fp32 inference: the pair bias as the programmatic dependent of pre32, beside it (``esm.esm_bias_early``; it ran
 #: serially between the table GEMM and pre32: 5.9 us at 1024 atoms, 8.2 at 2048)
 _ESM_EB32 = os.environ.get("MW_LD12_EE", "1") != "0"
 #: ... up to this many rows of one sample (any with several): above, one sample's pre32 holds every SM and the bias beside it
@@ -862,7 +869,7 @@ def _esm_fwd32(
 
         jb = None
         launch = None
-        if not save and _ESM_EB32 and (m <= _ESM_EB32_ROWS or a > 1):  # round 3 part 12: beside pre32 (its PDL dependent)
+        if not save and _ESM_EB32 and (m <= _ESM_EB32_ROWS or a > 1):  # beside pre32 (its PDL dependent)
             st: dict = {"defer": True}
 
             def bias_e():
@@ -897,7 +904,7 @@ def _esm_fwd32(
             )  # P = [q | g | k | v], v tf32-rounded
             if launch is not None:
                 launch()
-            # (the q / k norm + rotary inside atom_pre_tf32's epilogue was measured slower, round 3 part 4: 3072 atoms 71.7 -> 86.0 us with
+            # (the q / k norm + rotary inside atom_pre_tf32's epilogue was measured slower: 3072 atoms 71.7 -> 86.0 us with
             # the silu GEMM A phase; the pre kernel alone 13.6 -> 18.5 us against this 2.8 us launch)
             qn, kn = local.esm_qkrope32(p[:, 0:DS_], p[:, 2 * DS_ : 3 * DS_], pk.wq, pk.wk, cos, sin, RMS_EPS)
             o = local.attn_esm32(qn.view(a, n, DS_), kn.view(a, n, DS_), p.view(a, n, 4 * DS_)[..., 3 * DS_ :], bias2)
@@ -1004,7 +1011,7 @@ def _esm_bwd32_op(
             rc, 8 * DS_, device=dev, dtype=F32
         )  # d [s1 | bi1 | s2 | bi2 | so | st | kv scale | kv shift] (summed over the samples)
         dt = rows.tail_bwd32(dy, t, tab[:, _ST], dtab[:, _ST], rms=True)
-        dab, hh = rows.dh_swiglu_bwd32(dt, bk.wsT, u)  # (round 3 part 11: one launch, dh in TMEM)
+        dab, hh = rows.dh_swiglu_bwd32(dt, bk.wsT, u)  # (one launch, dh in TMEM)
         dx2 = rows.gemm32(dab, bk.wuT)
         da1, dyo = rows.adaln_bwd32(
             a1, tab[:, _S2], dx2, dy, dtab[:, _S2], dtab[:, _B2], y=y, so=tab[:, _SO], dso=dtab[:, _SO], eps=RMS_EPS, rms=True
@@ -1020,7 +1027,8 @@ def _esm_bwd32_op(
         local.esm_qkrope_bwd32(
             dp[:, :DS_], dp[:, 2 * DS_ : 3 * DS_], p[:, :DS_], p[:, 2 * DS_ : 3 * DS_], pk.wq, pk.wk, cos, sin, RMS_EPS, weights=False
         )  # (the q / k norm weights: constants, no gradient)
-        (dx1, dbq), jx = _fork(dev, m, lambda: (rows.gemm32(dp, bk.wpT, k=2 * DS_), rows.colsum32(dp[:, :DS_])), second=True)  # [dq | dg] [Wq; Wg]
+        # [dq | dg] [Wq; Wg]
+        (dx1, dbq), jx = _fork(dev, m, lambda: (rows.gemm32(dp, bk.wpT, k=2 * DS_), rows.colsum32(dp[:, :DS_])), second=True)
         dxkv = rows.gemm32(dp, bk.wpT, k=2 * DS_, a_col0=2 * DS_, b_col0=2 * DS_)  # [dk | dv] [Wk; Wv]
         dres, _ = rows.adaln_bwd32(
             s2, tab[:, 6 * DS_ : 7 * DS_], dxkv, da1, dtab[:, 6 * DS_ : 7 * DS_], dtab[:, 7 * DS_ :], eps=RMS_EPS, rms=True

@@ -3,7 +3,8 @@
 // (or e4m3) of dinv * do, and max |dinv * do| into amax (the delayed-scale history).  Everything else is pwa_glue3's code.  Also w_quant_t
 // (w [H,N,N] bf16 -> e4m3 of 256 w^T).
 //
-// PWA backward glue from the saved o, warp-specialized (sm_90a), with the proj_o weight gradient folded in:  out[s,i,:] = msa[s,i,:] + sum_h (sigmoid(y[s,i,:] Wg_h^T) .* o_h[s,i,:]) Wo_h,
+// PWA backward glue from the saved o, warp-specialized (sm_90a), with the proj_o weight gradient
+// folded in:  out[s,i,:] = msa[s,i,:] + sum_h (sigmoid(y[s,i,:] Wg_h^T) .* o_h[s,i,:]) Wo_h,
 //   o_h[s,i,:] = sum_j w[h,i,j] v[h][j][s*C + :]      (v head-major), optionally saving o (natural [S][N][HC]).
 // A 384-thread block: two CONSUMER warpgroups own the two i-tiles (64 rows each) of one i-pair for one s-pair
 // and a PRODUCER warpgroup (one thread) streams, per (head, j-chunk), a 24 KB stage = {W chunk for consumer 0,
@@ -131,13 +132,17 @@ __device__ __forceinline__ uint32_t pack2(float a, float b) {
 
 // smem (bf16 elements from a 1 KiB-aligned base)
 template <int NST> struct SMX {
-  static constexpr int SOR = 0;                                     // [NST][2 consumers][TILE]  o tiles, natural layout [2 s][64 tok][32 c], 64B swizzle
-  static constexpr int SDO = SOR + NST * 2 * TILE;                  // [2 tile parity][2 consumers][2 s][TILE] dout tiles (K-major [64 i][64 d])
+  static constexpr int SOR = 0;                                     // [NST][2 consumers][TILE]  o tiles, natural
+                                                                    // layout [2 s][64 tok][32 c], 64B swizzle
+  static constexpr int SDO = SOR + NST * 2 * TILE;                  // [2 tile parity][2 consumers][2 s][TILE]
+                                                                    // dout tiles (K-major [64 i][64 d])
   static constexpr int SWG = SDO + 8 * TILE;                        // [2 head parity][32*64] Wg_h
   static constexpr int SWOT = SWG + 2 * 32 * 64;                    // [2 head parity][32*64] Wo^T_h
-  static constexpr int SDOUT = SWOT + 2 * 32 * 64;                  // [2 head parity][2 consumers][TILE] do staging (head-major tile [64 i][64 (s,c)])
+  static constexpr int SDOUT = SWOT + 2 * 32 * 64;                  // [2 head parity][2 consumers][TILE] do
+                                                                    // staging (head-major tile [64 i][64 (s,c)])
   static constexpr int SDGP = SDOUT + 4 * TILE;                     // [2 head parity][2 consumers][TILE] dgp staging (natural, 64B swizzle)
-  static constexpr int SGO = SDGP + 4 * TILE;                       // [2 head parity][2 consumers][TILE] go tiles (natural, 64B swizzle): the dWo B operand
+  static constexpr int SGO = SDGP + 4 * TILE;                       // [2 head parity][2 consumers][TILE] go tiles
+                                                                    // (natural, 64B swizzle): the dWo B operand
   static constexpr int SEND = SGO + 4 * TILE;
   static constexpr int NBAR = 2 * NST + 2 + 2 + 2 + 2 + 2;          // full, empty, fullD[2], doneT[2], fullW[2], wfree[2], goready[2]
   static constexpr int BYTES = SEND * 2 + NBAR * 8 + 1024;
@@ -152,7 +157,8 @@ template <int NST> struct SMX {
 // dout tiles per tile (parity buffers behind a doneT barrier) and the per-head weights (parity buffers).
 template <int NST, bool E5>
 __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_f8_kernel(int N, int S, int ntile, int ohm, float* __restrict__ dWo,
-    const __grid_constant__ CUtensorMap omap,     // o    natural [S][N][HC]     3-D box (32 c, 64 tok, 2 s), 64B swizzle (load); ohm: head-major [H*N][S*C], 2-D box (32 c, 64 tok), 64B swizzle
+    const __grid_constant__ CUtensorMap omap,     // o    natural [S][N][HC]     3-D box (32 c, 64 tok, 2 s), 64B swizzle (load); ohm:
+                                                  //                             head-major [H*N][S*C], 2-D box (32 c, 64 tok), 64B swizzle
     const __grid_constant__ CUtensorMap dmap,     // dout [S*N][D]              box (64, 64) (load)
     const __nv_bfloat16* __restrict__ Yg,         // y    [S*N][D]              (read as RS fragments)
     const __grid_constant__ CUtensorMap gmap,     // wg   [HC][D]               box (64, 32)
@@ -183,7 +189,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_f8_kernel(int N, int S, 
   uint64_t* goready = wfree + 2;         // [2] head parity, count 2: both consumers' go tiles of a head are in shared memory
   const int tid = threadIdx.x, lane = tid & 31;
   const int NI2 = N / 128;
-  auto tile_sp = [&](int t) { return G3_MAP ? t % (ntile / NI2) : t / NI2; };   // G3_MAP: sp fastest (concurrent CTAs store adjacent row pieces)
+  auto tile_sp = [&](int t) { return G3_MAP ? t % (ntile / NI2) : t / NI2; };   // G3_MAP: sp fastest (concurrent
+                                                                                // CTAs store adjacent row pieces)
   auto tile_ip = [&](int t) { return G3_MAP ? t / (ntile / NI2) : t % NI2; };
 
   if (tid == 0) {
@@ -229,7 +236,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_f8_kernel(int N, int S, 
           if (st != pw) continue;
           if (gs >= NST) tma::wait(empty + st, ((gs / NST) - 1) & 1);
           tma::expect_tx(full + st, 2 * TILE * 2);
-          if (ohm) {                                   // head-major o (the cuBLAS contraction): one 2-D box per s, the two planes of the natural tile
+          if (ohm) {                                   // head-major o (the cuBLAS contraction): one 2-D
+                                                       // box per s, the two planes of the natural tile
             for (int c = 0; c < 2; ++c)
               for (int si = 0; si < BS; ++si)
                 tma::load_2d(&omap, tma::sa(sOR + (st * 2 + c) * TILE + si * (TILE / 2)), full + st, (s0 + si) * C, h * N + ip * 128 + c * 64);
@@ -339,14 +347,16 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_f8_kernel(int N, int S, 
           wg::mma_m64n32k16_kk(wg::desc(sDOc + si * TILE + wg::off(0, ks * 2)), wg::desc(wot + wg::off(0, ks * 2)), duacc[si], ks == 0 ? 0 : 1);
         }
       wg::commit();
-      if (h > 0) {                                                 // the previous head's dWo GEMM, once both consumers' go tiles of it are in place:
+      if (h > 0) {                                                 // the previous head's dWo GEMM, once both
+                                                                   // consumers' go tiles of it are in place:
         tma::wait(goready + ((gh - 1) & 1), ((gh - 1) >> 1) & 1); // it retires under this head's wait<0>
         dwo_issue(h - 1, (gh - 1) & 1, sDOc, sDOo);
       }
       tma::wait(full + st, (gs / NST) & 1);                        // this head's o tiles
       const __nv_bfloat16* so = sOR + (st * 2 + c) * TILE;
       wg::wait<0>();
-      if (wtid == 0) tma::wait_read<1>();                          // head h-2's do / dgp stores have read this parity's staging (h-1's may still be in flight)
+      if (wtid == 0) tma::wait_read<1>();                          // head h-2's do / dgp stores have read this
+                                                                   // parity's staging (h-1's may still be in flight)
       wg_sync();
       __nv_bfloat16* sGO = sGOb + (hb * 2 + c) * TILE;
       __nv_bfloat16* sDOUT = sDOUTb + (hb * 2 + c) * TILE;
@@ -395,7 +405,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_f8_kernel(int N, int S, 
         tma::commit();
       }
       if (lane == 0) tma::arrive(empty + st);                      // the o tile was read with plain loads, all retired at the barrier
-      if (wtid == 0) { tma::arrive(goready + hb); tma::arrive(wfree + hb); }   // my go tile of this head is in place; Wg / Wo^T of this head are free
+      if (wtid == 0) { tma::arrive(goready + hb); tma::arrive(wfree + hb); }   // my go tile of this head is in place;
+                                                                               // Wg / Wo^T of this head are free
     }
     // the last head's dWo GEMM (both go tiles in place), retired before the tile ends
     tma::wait(goready + ((T * H + H - 1) & 1), ((T * H + H - 1) >> 1) & 1);
@@ -449,7 +460,8 @@ CUtensorMap map2d(void* base, long rows, long cols, int box_cols, int box_rows, 
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled(", what, ") failed: ", (int)r);
   return m;
 }
-CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, HC live columns, box (32 c, bi tok, 2 s), 64B swizzle
+CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, HC live
+                                                                           // columns, box (32 c, bi tok, 2 s), 64B swizzle
   alignas(64) CUtensorMap m{};
   uint64_t gdim[3] = {(uint64_t)HC, (uint64_t)N, (uint64_t)S};
   uint64_t gstride[2] = {(uint64_t)row_stride * 2, (uint64_t)N * row_stride * 2};

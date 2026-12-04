@@ -1,12 +1,14 @@
-// post90_f8up.cu — post90_f8.cu with Boltz-2's up-gate transition (UP): EXPERIMENTAL (opt-in, inference only, bf16): post90.cu's forward with the out-projection, the SwiGLU [a | b] projection and
-// the squeeze on e4m3 wgmma (f8w90.cuh). Same math and output as post90_fwd (UP) without SAVE:
+// post90_f8up.cu — post90_f8.cu with Boltz-2's up-gate transition (UP): EXPERIMENTAL (opt-in, inference only, bf16): post90.cu's forward
+// with the out-projection, the SwiGLU [a | b] projection and the squeeze on e4m3 wgmma (f8w90.cuh). Same math and output as post90_fwd (UP)
+// without SAVE:
 //
 //   u   = (o * sg) Wo^T            a2  = a + so * u          x2 = LN(a2) * s2 + bi2     (PARS: LN(a))
 //   h_j = silu(x2 Wa_j^T) * (x2 Wb_j^T) * (x2 Wu_j^T)       t = sum_j h_j Wd_j^T          out = a2 + st * t
 //
-// Weights (e4m3, scaled by powers of two, K permuted per k32 step): wo8 [128, 128], wab8 [4][128, 128] (chunk j = [Wa_j; Wb_j]), wd8 [4][128, 64]
-// (K = the chunk's 64 hidden), wu8 [4][64, 128] (chunk j of W_u); wsi [15] the inverse scales: Wo units 0, 1; [Wa_j | Wb_j] 2 + 2 j, 3 + 2 j; Wd 10; Wu_j 11 + j. h_j is scaled per row and
-// chunk; the squeeze accumulator is rescaled by the ratio of the chunk scales before each chunk's product (powers of two: exact).
+// Weights (e4m3, scaled by powers of two, K permuted per k32 step): wo8 [128, 128], wab8 [4][128, 128] (chunk j = [Wa_j; Wb_j]), wd8
+// [4][128, 64] (K = the chunk's 64 hidden), wu8 [4][64, 128] (chunk j of W_u); wsi [15] the inverse scales: Wo units 0, 1; [Wa_j | Wb_j] 2
+// + 2 j, 3 + 2 j; Wd 10; Wu_j 11 + j. h_j is scaled per row and chunk; the squeeze accumulator is rescaled by the ratio of the chunk scales
+// before each chunk's product (powers of two: exact).
 // SPDX-License-Identifier: Apache-2.0
 #include "f8w90.cuh"
 using namespace r90;
@@ -25,7 +27,8 @@ extern "C" __global__ __launch_bounds__(NTHR, MINB) void post90_f8up(const T* __
   pdl_wait();
   extern __shared__ uint8_t sm_raw[];
   constexpr int HB8 = 64, NCH = 256 / HB8;            // hidden chunk (as the bf16 kernel)
-  constexpr int ABB = 2 * HB8 * 128, UBB = HB8 * 128, BUF = ABB + UBB + 128 * 128;  // [Wa_j; Wb_j] 128 rows x 128 B, Wu_j 64 rows x 128 B, Wd_j 128 rows x 128 B (64 used)
+  constexpr int ABB = 2 * HB8 * 128, UBB = HB8 * 128, BUF = ABB + UBB + 128 * 128;  // [Wa_j; Wb_j] 128 rows x 128 B, Wu_j 64 rows
+                                                                                    // x 128 B, Wd_j 128 rows x 128 B (64 used)
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * ROWS + warp * 16;

@@ -249,7 +249,8 @@ def _h100(cells):
     # the opt-in FP8-plane route (docs/fp8.md, h100_b200style_fp8; hidden = pair at a width of ``WIDTHS``, one direction or both, bf16): per
     # width the FP8-plane K1 of one direction (TMN_K1_F8; the ``F8_CFG`` tile: D128, D64 / D384 n64 blocks; else the direct K1's tile of the
     # length), the bf16 K1 of the calibration pre-pass (``dynamic_scales``: the direct K1 of the length, one direction) and the K3 with the
-    # folded channel scale (K3_CSCALE; the any-L row form, at D256 / D384 also the token-flat form: L % 128 == 0), bidirectional one K3 over the
+    # folded channel scale (K3_CSCALE; the any-L row form, at D256 / D384 also the token-flat form: L % 128 == 0), bidirectional one K3 over
+    # the
     # 2 d channels (per-channel scale form). The cuBLASLt e4m3 contraction is a library call (nothing to build).
     fp8_k1 = h100_b200style_direct
     fp8 = [

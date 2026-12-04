@@ -1,8 +1,10 @@
-// generated from the exhaustive cuBLASLt search of 2026-10-13 (docs/records/a100-pwa-cublaslt-search-20261013.jsonl): the explicit algorithm of every batched product of the PWA
-// registry shapes (S 1024 / 2048 / 4096, L 128 .. 768, d_hidden 32 / 16 / 8) that beat the heuristic default by >= 1.5 % (median of 11 interleaved rounds, worst round >= 0.98)
-// with the same accuracy against the fp32 product and bitwise-repeatable results; split-K never (an in-place bf16 reduction costs accuracy).
-// op 0: o = w v, 1: dv = w^T dO (pointer-array batches, w shared by the ns chunks of a head), 2: dW = dO v^T (strided, fp32 out); B = 8 ns, N = kp C = (S / ns) C, L = L.
-// columns: op, B, L, N, algo id, tile id, stages id, split-K, reduction scheme, CTA swizzle, custom option   (// speed-up over the default, op, S, d_hidden)
+// generated from the exhaustive cuBLASLt search of 2026-10-13 (docs/records/a100-pwa-cublaslt-search-20261013.jsonl): the explicit
+// algorithm of every batched product of the PWA registry shapes (S 1024 / 2048 / 4096, L 128 .. 768, d_hidden 32 / 16 / 8) that beat the
+// heuristic default by >= 1.5 % (median of 11 interleaved rounds, worst round >= 0.98) with the same accuracy against the fp32 product and
+// bitwise-repeatable results; split-K never (an in-place bf16 reduction costs accuracy). op 0: o = w v, 1: dv = w^T dO (pointer-array
+// batches, w shared by the ns chunks of a head), 2: dW = dO v^T (strided, fp32 out); B = 8 ns, N = kp C = (S / ns) C, L = L.
+// columns: op, B, L, N, algo id, tile id, stages id, split-K, reduction scheme, CTA swizzle, custom option
+//   (// speed-up over the default, op, S, d_hidden)
 {1,32,128,2048, 6,20,11,1,0,1,0},  // 3.584x dv S1024 C8
 {1,32,256,2048, 6,20,11,1,0,0,0},  // 1.585x dv S1024 C8
 {1,32,384,2048, 6,20,11,1,0,0,0},  // 1.322x dv S1024 C8

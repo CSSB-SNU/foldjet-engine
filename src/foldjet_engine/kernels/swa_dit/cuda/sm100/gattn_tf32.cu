@@ -4,7 +4,8 @@
 //                          after them zero-filled (FA4 leaves the rows past seqused unwritten):
 //                            forward   Qh | Kh | Vh -> bf16, O16 = 0                       (NC 3, NZ 1)
 //                            backward  Qh | Kh | Vh | O | dO -> bf16, dQh = dKh = dVh = 0  (NC 5, NZ 3)
-//   swa_gtail_tf32_sm100   the head-wise tail of the qkvg backward for q and k (head = rope(RMSNorm_head(p)), affine-free, fp32 eps; the rotary
+//   swa_gtail_tf32_sm100   the head-wise tail of the qkvg backward for q and k (head = rope(RMSNorm_head(p)), affine-free, fp32 eps; the
+//                          rotary
 //                          on the channel pairs (c, c + 16)) and the v columns: dQh, dKh, dVh [N, 4, S, 32] bf16, pq, pk [N S, 128] fp32,
 //                          cos, sin [N S, 16] fp32 -> dP [N S, 4 C] columns 0 .. 3C = dpq | dpk | dpv, dpq / dpk rounded to TF32 (cvt.rna)
 //                          as the window kernels' epilogues write them (dpv: bf16 values, TF32-exact). One thread per (row, head).
@@ -116,7 +117,7 @@ swa_gtail_tf32_sm100(const uint16_t* __restrict__ DQH, const uint16_t* __restric
   }
 }
 
-// swa_gdelta_tf32_sm100 (round 3, part 2: the native global backward, gattn_bwd.cu, on the fp32 block): dO [N S, C] fp32 -> dO16 bf16 (the
+// swa_gdelta_tf32_sm100 (the native global backward, gattn_bwd.cu, on the fp32 block): dO [N S, C] fp32 -> dO16 bf16 (the
 // backward's operand, rounded as the cast) and D [N, H, S] = sum_{d in head h} bf16(dO) o with o the saved fp32 O (bf16 values) -- the D of
 // the same rounded dO the backward's dP = dO16 V^T uses (the TF32 out-projection's Dv is of the unrounded dO). One thread per (row, head).
 extern "C" __global__ void __launch_bounds__(256)
@@ -141,7 +142,7 @@ swa_gdelta_tf32_sm100(const float* __restrict__ O, const float* __restrict__ DO,
   }
 }
 
-// B200 round 3 part 16: the tail and the delta with EIGHT threads per (row, head) (lane k of the group: channels 4 k .. 4 k + 3), the
+// the tail and the delta with EIGHT threads per (row, head) (lane k of the group: channels 4 k .. 4 k + 3), the
 // head sums by shuffles in the group. One thread per (row, head) launched N S H threads -- at one sample of 2048 atoms 8192 threads, 32
 // blocks on 32 of 148 SMs (~8.7 / 4.2 us a block backward, ~0.7 TB/s). The same equations; the head sums' fp32 order differs (fixed:
 // deterministic).
@@ -173,7 +174,7 @@ extern "C" __global__ void __launch_bounds__(256)
 swa_gtail8_tf32_sm100(const uint16_t* __restrict__ DQH, const uint16_t* __restrict__ DKH, const uint16_t* __restrict__ DVH,
                       const float* __restrict__ PQ, const float* __restrict__ PK, const float* __restrict__ COS, const float* __restrict__ SIN,
                       float* __restrict__ DP, int N, int S, float eps) {
-  asm volatile("griddepcontrol.wait;" ::: "memory");  // (N1 round 4: a no-op unless launched with the PDL attribute)
+  asm volatile("griddepcontrol.wait;" ::: "memory");  // (a no-op unless launched with the PDL attribute)
   const long long total = (long long)N * S * H * 8;                       // a multiple of 32: whole warps take the loop together
   for (long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x; t < total; t += (long long)gridDim.x * blockDim.x) {
     const long long grp = t >> 3, m = grp >> 2;
@@ -207,14 +208,16 @@ swa_gdelta8_tf32_sm100(const float* __restrict__ O, const float* __restrict__ DO
   }
 }
 
-// B200 N1 round 4: the native global backward's three head casts (swa_gcast, nc 3 / nz 0) and the rounded dO with its D (swa_gdelta8) in ONE
-// launch -- the two are independent (disjoint inputs and outputs), the same per-element arithmetic, so bitwise the same results. The first
-// 3 n8 threads cast, the next 8 N S H threads take the delta (warp-uniform: 3 n8 is a multiple of 32, the delta's shuffles need whole warps).
+// the native global backward's three head casts (swa_gcast, nc 3 / nz 0) and the rounded dO with its D (swa_gdelta8) in
+// ONE launch -- the two are independent (disjoint inputs and outputs), the same per-element arithmetic, so bitwise the same results. The
+// first 3 n8 threads cast, the next 8 N S H threads take the delta (warp-uniform: 3 n8 is a multiple of 32, the delta's shuffles need whole
+// warps).
 template <bool EARLY>
 __device__ __forceinline__ void gprep_body(const float* __restrict__ s0, const float* __restrict__ s1, const float* __restrict__ s2, uint16_t* __restrict__ dst,
                      const float* __restrict__ O, const float* __restrict__ DO, uint16_t* __restrict__ DO16, float* __restrict__ DD, int n8, int N, int S) {
   asm volatile("griddepcontrol.wait;" ::: "memory");  // (a no-op unless launched with the PDL attribute)
-  if (EARLY) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");  // the dependents (gattn_bwd: waits on griddepcontrol.wait) start their prologue
+  if (EARLY) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");  // the dependents (gattn_bwd: waits on
+                                                                              // griddepcontrol.wait) start their prologue
   const float* const src[3] = {s0, s1, s2};
   const long long total1 = 3ll * n8, total = total1 + (long long)N * S * H * 8;
   for (long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x; t < total; t += (long long)gridDim.x * blockDim.x) {
@@ -257,7 +260,7 @@ swa_gcast_tf32_sm100(const float* __restrict__ s0, const float* __restrict__ s1,
                      const float* __restrict__ s4, uint16_t* __restrict__ dst, long long n8, int nc, int nz) {
   gcast_body<false>(s0, s1, s2, s3, s4, dst, n8, nc, nz);
 }
-// N1 round 4: the same, triggering the dependent launch (the global forward attention) first
+// the same, triggering the dependent launch (the global forward attention) first
 extern "C" __global__ void __launch_bounds__(256)
 swa_gcast_pdl_tf32_sm100(const float* __restrict__ s0, const float* __restrict__ s1, const float* __restrict__ s2, const float* __restrict__ s3,
                          const float* __restrict__ s4, uint16_t* __restrict__ dst, long long n8, int nc, int nz) {

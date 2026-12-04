@@ -1,7 +1,8 @@
 """Measured cuBLASLt configurations of the bidirectional D64 / D128 TriMul contractions (``_h100_bmm.contract``): key (L, a transposed (incoming half), planes per launch = D)
 -> (tile id, custom option, cluster shape id) of algorithm 66 (no split-K, no workspace; outputs bitwise equal to the default ``bmm`` pick, checked on every entry).
 Each entry won two separate-process sweeps of the heuristic candidates (rows of 7 interleaved rounds) and its length measured <= 0.995 of the default in the in-graph module
-replay (interleaved, off / control / on; H100, 2026-11-16). Lengths not listed run the default heuristic pick."""
+replay (interleaved, off / control / on; H100). Lengths not listed run the default heuristic pick."""
+# history: docs/version_history/kernels.trimul_inproj.cuda._h100_bmm_lt_bidir.md
 
 LT_BIDIR: dict = {
     (144, False, 64): (455, 3, 5),

@@ -2,7 +2,8 @@
 // (sm_90a, `parallel_residual_sm90`) and A100 (sm_80, `parallel_residual_sm80`) by kernels/parallel_residual/cuda/__init__.py.
 //
 //   forward   out = x + sum_i (y_i - x)      1 to 5 branches; the differences and the sum in fp32, ONE rounding to the dtype at the end
-//   backward  gx  = (1 - n) g                (d out / d y_i = g needs no kernel; the leaf branches' fresh copies of g ride the same pass); fp32 product, one rounding
+//   backward  gx  = (1 - n) g                (d out / d y_i = g needs no kernel; the leaf branches' fresh copies of g ride the same pass);
+//                                            fp32 product, one rounding
 //
 // The same arithmetic in the same order as the Triton kernel (kernels/parallel_residual/triton/main.py) and the pytorch reference: acc =
 // (y0 - x) + (y1 - x) + ..., out = x + acc. A pure streaming pass (n + 2 tensor passes), so the kernel is shaped for the HBM bandwidth:
@@ -48,13 +49,15 @@ constexpr int kUnroll = 4;  // 16-byte vectors per thread of the backward (one t
 // 16-byte vectors per thread and tensor of the forward: the loads of (1 + NB) tensors in flight fill the registers (measured H100: 4
 // vectors a tensor at NB = 3 ran 25 % under the bandwidth; one vector a tensor, as the Triton kernel, keeps the occupancy)
 #ifndef PR_UNROLL
-#define PR_UNROLL 0  // 0: the default (2 vectors a thread for one branch, else 1); N > 0: N vectors a thread and tensor (an arch build sets it)
+#define PR_UNROLL 0  // 0: the default (2 vectors a thread for one branch, else 1);
+                     // N > 0: N vectors a thread and tensor (an arch build sets it)
 #endif
 #ifndef PR_UNROLL3
 #define PR_UNROLL3 0  // N > 0: N vectors a thread for three branches (overrides PR_UNROLL there)
 #endif
 __host__ __device__ constexpr int fwd_unroll(int nb) { return nb == 3 && PR_UNROLL3 > 0 ? PR_UNROLL3 : PR_UNROLL > 0 ? PR_UNROLL : (nb == 1 ? 2 : 1); }
-constexpr int kMaxBranches = 5;  // 5: Chai-1's parallel PairformerBlock (two triangle multiplications, two triangle attentions, the transition)
+constexpr int kMaxBranches = 5;  // 5: Chai-1's parallel PairformerBlock (two triangle
+                                 // multiplications, two triangle attentions, the transition)
 
 struct Branches {
   const void* p[kMaxBranches];
@@ -129,7 +132,8 @@ __global__ void __launch_bounds__(kThreads) parallel_residual_fwd_scalar_k(const
   }
 }
 
-// the gradients of the leaf branches (``d out / d y_i = g``) as fresh tensors written in the same pass (``Branches``: the first ``nc`` pointers)
+// the gradients of the leaf branches (``d out / d y_i = g``) as fresh tensors
+// written in the same pass (``Branches``: the first ``nc`` pointers)
 template <typename T>
 __global__ void __launch_bounds__(kThreads) parallel_residual_bwd_k(const T* __restrict__ g, T* __restrict__ gx, Branches cp, int nc, float scale, int64_t n, int vec) {
   constexpr int V = 16 / sizeof(T);
@@ -235,9 +239,9 @@ at::Tensor forward(at::Tensor x, std::vector<at::Tensor> ys) {
   return out;
 }
 
-// [gx = (1 - n) g (the gradient of x: fp32 product, one rounding to g's dtype), then `copies` fresh tensors equal to g]: one pass. The copies are the
-// gradients of the branches that are leaves of the autograd graph: AccumulateGrad takes a fresh gradient as the leaf's `.grad` (no copy kernel),
-// where a shared g costs it one full-tensor copy a branch (each reads g again).
+// [gx = (1 - n) g (the gradient of x: fp32 product, one rounding to g's dtype), then `copies` fresh tensors equal to g]: one pass. The
+// copies are the gradients of the branches that are leaves of the autograd graph: AccumulateGrad takes a fresh gradient as the leaf's
+// `.grad` (no copy kernel), where a shared g costs it one full-tensor copy a branch (each reads g again).
 std::vector<at::Tensor> backward(at::Tensor g, int64_t nb, int64_t copies) {
   TORCH_CHECK(copies >= 0 && copies <= kMaxBranches, "parallel_residual backward: 0 to 4 copies");
   TORCH_CHECK(g.is_cuda(), "parallel_residual backward: a CUDA gradient");

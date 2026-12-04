@@ -1,21 +1,21 @@
-// b1_sm80.cuh -- the backward of the front (f1_sm80.cuh), A100 / sm_80: the input gradient of the five projections and of the LayerNorm, plus the residual,
-// in one pass over the pair tensor.
+// b1_sm80.cuh -- the backward of the front (f1_sm80.cuh), A100 / sm_80: the input gradient of the five projections and of the LayerNorm,
+// plus the residual, in one pass over the pair tensor.
 //
 //   dxn = bf16( [dq | dk | dv | dg | db] . [Wq; Wk; Wv; Wg; Wb] )       the LayerNorm output's gradient (K = 516, fp32 accumulation)
 //   dxh = dxn gamma;  xh = (x - mean) rstd
 //   dx  = bf16( rstd (dxh - mean(dxh) - xh mean(dxh xh)) )                the LayerNorm backward, statistics over the 128 channels
 //   dpair = bf16(dout + dx)                                              the residual's gradient joins
 //
-// The weights' and the LayerNorm affine's gradients are NOT computed here: with G = D^T [xh | 1] (one GEMM over the tokens, D = [dq | dk | dv | dg | db]),
-// dW = G diag(gamma) + s beta^T and, since dxn = D W, dgamma_c = sum_o W[o][c] G[o][c] and dbeta_c = sum_o W[o][c] s[o] (s = the column sums of D: the
-// ones column of [xh | 1]) -- the module-side code does that algebra on 516 x 128 matrices.
+// The weights' and the LayerNorm affine's gradients are NOT computed here: with G = D^T [xh | 1] (one GEMM over the tokens, D = [dq | dk |
+// dv | dg | db]), dW = G diag(gamma) + s beta^T and, since dxn = D W, dgamma_c = sum_o W[o][c] G[o][c] and dbeta_c = sum_o W[o][c] s[o] (s
+// = the column sums of D: the ones column of [xh | 1]) -- the module-side code does that algebra on 516 x 128 matrices.
 //
-// Layout of the front: a persistent CTA per SM with the weights resident in shared memory, a warp walks tiles of 16 tokens (one m16 tile) on its own, the
-// tokens go straight from global memory into the A fragments (k order permuted so a thread holds 8 consecutive channels: 16-byte loads), the packed weight
-// rows follow f1_channel so the accumulators hold 8 consecutive output channels per thread and the LayerNorm statistics are a quad shuffle away.  The
-// contraction is four blocks of 128 (the q, k, v, g gradients: Wp^T [c][o] resident, 4 x 32 KiB) and the bias heads (K = 4, padded to one k step).
-// ``x``, ``dout`` and ``dpair`` are in the module's layout (the ending node reads and writes the transposed positions); D, the statistics and db are in
-// the starting frame.
+// Layout of the front: a persistent CTA per SM with the weights resident in shared memory, a warp walks tiles of 16 tokens (one m16 tile)
+// on its own, the tokens go straight from global memory into the A fragments (k order permuted so a thread holds 8 consecutive channels:
+// 16-byte loads), the packed weight rows follow f1_channel so the accumulators hold 8 consecutive output channels per thread and the
+// LayerNorm statistics are a quad shuffle away.  The contraction is four blocks of 128 (the q, k, v, g gradients: Wp^T [c][o] resident, 4 x
+// 32 KiB) and the bias heads (K = 4, padded to one k step). ``x``, ``dout`` and ``dpair`` are in the module's layout (the ending node reads
+// and writes the transposed positions); D, the statistics and db are in the starting frame.
 #pragma once
 #include "f3_sm80.cuh"
 
@@ -51,7 +51,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) b1_gamma_kernel(const GammaB1Param
   float* gam = reinterpret_cast<float*>(smem_raw + 4 * 128 * 256 + 128 * 8);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
 
-  // ---- the weights into shared memory, once per CTA: packed row s of a block holds the input channel c = f1_channel(s) (its column of W_p, as a row over o)
+  // ---- the weights into shared memory, once per CTA: packed row s of a block
+  // holds the input channel c = f1_channel(s) (its column of W_p, as a row over o)
   for (int i = tid; i < 4 * 128 * 16; i += G::NTHR) {
     const int blk = i >> 11, row = (i >> 4) & 127, ch = i & 15;
     cp_async16(sb + blk * 32768 + f1_woff(row, ch), p.wt + ((size_t)blk * 128 + f1_channel(row)) * 128 + ch * 8);
@@ -127,7 +128,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) b1_gamma_kernel(const GammaB1Param
           mma16816(acc[nt], a[2 * kb + 1], bc.z, bc.w);
         }
     }
-    {                                                            // the bias heads: one k step (k = head, 4 of 16 real: lanes q4 < 2 hold heads 2 q4, 2 q4 + 1)
+    {                                                            // the bias heads: one k step (k = head, 4 of 16
+                                                                 // real: lanes q4 < 2 hold heads 2 q4, 2 q4 + 1)
       uint32_t adb[4] = {0u, 0u, 0u, 0u};
       if (q4 < 2) {
 #pragma unroll

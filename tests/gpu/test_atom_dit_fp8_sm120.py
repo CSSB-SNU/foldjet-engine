@@ -1,7 +1,7 @@
-"""RTX 5090 (sm_120a) atom DiT e4m3 route (``dit_variants.cuda.atom_fp8_sm120``, ``fp8.SM120_ROUTES["atom_dit"]``; opt-in, default OFF): accuracy
-against the fp64 gold next to the bf16 default for the atom DiT classes of the H100 route (Protenix: chained K / V AdaLN, OpenFold3: parallel,
-Boltz-2: up gate, RoseTTAFold3: q / k LayerNorm, Chai-1: slid window), the parts (pre / post), stress inputs, the default untouched byte for byte,
-graph == eager, training not served, the ``safe`` preset and ``route_stats``."""
+"""RTX 5090 (sm_120a) atom DiT e4m3 route (``dit_variants.cuda.atom_fp8_sm120``, ``fp8.SM120_ROUTES["atom_dit"]``; opt-in, default OFF):
+accuracy against the fp64 gold next to the bf16 default for the atom DiT classes of the H100 route (Protenix: chained K / V AdaLN,
+OpenFold3: parallel, Boltz-2: up gate, RoseTTAFold3: q / k LayerNorm, Chai-1: slid window), the parts (pre / post), stress inputs, the
+default untouched byte for byte, graph == eager, training not served, the ``safe`` preset and ``route_stats``."""
 
 import copy
 import dataclasses
@@ -209,12 +209,14 @@ def test_compiled_block_is_finite_and_equals_eager(f8, module, pick):
     torch.cuda.synchronize()
     y_c = (o if torch.is_tensor(o) else o[0]).float()
     assert f8.STATS["calls"] >= 1 and torch.isfinite(y_c).all()
-    # the compiled glue around the op rounds differently, so a few elements fall into the neighbouring e4m3 bin: rms 1e-3-level, max ~2 % seen
+    # the compiled glue around the op rounds differently, so a few elements
+    # fall into the neighbouring e4m3 bin: rms 1e-3-level, max ~2 % seen
     d = (y_c - y_e).float()
     assert (d.norm() / y_e.float().norm()).item() < 1e-2 and (d.abs().max() / y_e.abs().max()).item() < 5e-2, (d.norm(), d.abs().max())
 
 
-# ------------------------------------------------------------------------------------------------------------ ESMFold2 (the H100 RMS option)
+# ------------------------------------------------------------------------------------------------------------
+# ESMFold2 (the H100 RMS option)
 def _esm(n: int, a: int, shared: bool = True):
     """``AtomDiTESMFold2Pair`` (the H100 test's block: fp32 parameters, bf16 inputs, 40 masked atoms) and its float64 PyTorch twin."""
     from foldjet_engine.modules import AtomDiTESMFold2Pair
@@ -255,7 +257,8 @@ def _esm_err(y, y64, x, real):
 @pytest.mark.parametrize("parts", ["1", "pre", "post"])
 def test_esmfold2_accuracy_and_parts(f8, n, parts):
     """ESMFold2's atom block on the e4m3 rows (RMS mode of ``atom_f8_sm120``): finite, the e4m3 route really ran and was counted, the error
-    against the float64 module inside the H100 RMS route's bound (rms_rel < 6 %, the H100 test's; H100 measured 3.8e-2 / 6.4e-2 rms / max)."""
+    against the float64 module inside the H100 RMS route's bound (rms_rel
+    < 6 %, the H100 test's; H100 measured 3.8e-2 / 6.4e-2 rms / max)."""
     m, inputs, rope = _esm(n, 5)
     y64 = _esm_gold(m, inputs, rope)
     f8.enable_fp8(False)
@@ -342,8 +345,9 @@ def _tiny_rows(width: int) -> torch.Tensor:
 
 @pytest.mark.parametrize("width", [128, 256, 384, 768])
 def test_row_quant_of_tiny_rows_is_finite(width):
-    """Regression (5090-int: AF3 5I28 n = 4, the atom block's gated output of masked atoms): rows of subnormal values quantise to finite e4m3
-    bytes (amax floored at 1e-30, the H100 rule) and dequantise to the input within e4m3 rounding; atom (quant_q8, gate_q8) and token (quant_rows)."""
+    """Regression (5090-int: AF3 5I28 n = 4, the atom block's gated output of masked atoms): rows of subnormal values quantise to finite
+    e4m3 bytes (amax floored at 1e-30, the H100 rule) and dequantise to the input
+    within e4m3 rounding; atom (quant_q8, gate_q8) and token (quant_rows)."""
     from foldjet_engine.kernels.conditioned_transition.cuda import token_dit_fp8_sm120 as T
     from foldjet_engine.kernels.dit_variants.cuda import atom_fp8_sm120 as A
 

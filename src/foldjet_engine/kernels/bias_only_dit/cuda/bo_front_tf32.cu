@@ -11,16 +11,16 @@
 // (NV = 2 DA / CL: CL 8 192 / 256, CL 6 256 (DA 768 only), CL 4 384 / 512). The LayerNorm needs whole rows: per-row
 // (mean, M2) of the own columns are all-reduced through DSMEM (1 KB per CTA, Chan's combination). The GEMM needs the full-K xa:
 //   * each CTA writes its own xa k-blocks (built in shared memory, SW128) to an L2-resident scratch XA [M, 768] by TMA store (CL 4 /
-//     6: st.global, round 9, below), waits
+//     6: st.global, below), waits
 //     for the stores to complete (cp.async.bulk.wait_group 0, fence.proxy.async.global), then ONE release (fence.acq_rel.cluster) and
 //     CL relaxed remote arrivals on the cluster's `xaready` (count CL) -- round 2 used CL release.cluster arrivals, ~0.5 us each
 //     (xaready 1.3-4 us after the stores, with that much skew between CTAs);
 //   * every CTA's A producer waits `xaready` once (acquire.cluster), then streams all 24 xa k-blocks from L2 with TMA through a
 //     NAR = 6-stage ring, beside the W ring -- a plain TMA-fed GEMM, no per-block round trip.
 // Round 1 exchanged the blocks through a DSMEM push ring: ~1.4 us of round trips per k-block (33-35 us at every L); deleted.
-// Round 3 also prefetches the next k-block's x (statistics) and x / s1 / sh1 (xa) loads under the current one (round 2: one L2 /
+// Round 3 also prefetches the next k-block's x (statistics) and x / s1 / sh1 (xa) loads under the current one (one L2 /
 // HBM latency per k-block, serially: 4.7 us of statistics and 7 us of xa at CL 4).
-// The own blocks are staged in ring slots 0 .. KO - 1 = ring positions 0 .. KO - 1, and the GEMM takes them FIRST (round 4): the
+// The own blocks are staged in ring slots 0 .. KO - 1 = ring positions 0 .. KO - 1, and the GEMM takes them FIRST: the
 // row workers arrive on their `afull` themselves, so the MMAs run on them while the stores complete and the cluster signal travels;
 // the producer loads the other 24 - KO k-blocks (positions KO ..) after `xaready` (no CTA signals before its own stores have
 // completed, so the producer never overwrites a staging tile still being stored). Round 4 also issues all of the statistics pass's x

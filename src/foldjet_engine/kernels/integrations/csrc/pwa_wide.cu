@@ -29,7 +29,8 @@
 #define PW_C 16
 #endif
 #ifndef PW_NWG
-#define PW_NWG 1                                          // warpgroups per CTA: each walks its own tiles, the weights are shared (2 measured no faster)
+#define PW_NWG 1                                          // warpgroups per CTA: each walks its own tiles,
+                                                          // the weights are shared (2 measured no faster)
 #endif
 
 namespace {
@@ -37,7 +38,8 @@ using bf16 = __nv_bfloat16;
 constexpr int H = 8, C = PW_C, D = PW_D, HC = H * C, TS = 64, NWG = PW_NWG, NT = 128 * NWG;
 constexpr int NKD = D / 64, NKH = HC / 64, NK2 = 2 * HC / 64, NCD = D / 64, NCH = HC / 64;
 constexpr int TILE = TS * 64;                              // elements of one [64 rows][64 cols] block
-constexpr int YB = 3;                                      // gate_big_kernel: y tile buffers (the BIG build: y(t + 2) in flight while tile t runs)
+constexpr int YB = 3;                                      // gate_big_kernel: y tile buffers (the BIG
+                                                           // build: y(t + 2) in flight while tile t runs)
 constexpr int AB = 3;                                      // out_big_kernel: a tile buffers
 static_assert(D % 64 == 0 && HC % 64 == 0 && C % 8 == 0, "d_msa must be a multiple of 64, 8 * d_hidden of 64");
 // The BIG build (8 x 32 = 256 hidden channels at d_msa 256, IntelliFold2): one 128 KiB weight is what fits next to a double-buffered
@@ -51,9 +53,10 @@ static_assert(HC == 256 && D == 256, "the BIG build is written for d_msa 256 x (
 static_assert(HC <= 128 && D * HC <= 16384, "register / shared budget of the wide kernels");
 #endif
 
-// ln_vg_kernel: warpgroups per CTA (LWG) and tile buffers per warpgroup (LBUF).  The BIG build keeps a 128 KiB weight next to the tiles, so it runs
-// PW_LWG warpgroups on ONE tile buffer each: a warpgroup loads its next tile as soon as its GEMM has read the last one, and the other warpgroups
-// overlap its LayerNorm / epilogue with their own GEMMs (one warpgroup a CTA left the tensor cores idle through every LayerNorm and epilogue).
+// ln_vg_kernel: warpgroups per CTA (LWG) and tile buffers per warpgroup (LBUF).  The BIG build keeps a 128 KiB weight next to the tiles, so
+// it runs PW_LWG warpgroups on ONE tile buffer each: a warpgroup loads its next tile as soon as its GEMM has read the last one, and the
+// other warpgroups overlap its LayerNorm / epilogue with their own GEMMs (one warpgroup a CTA left the tensor cores idle through every
+// LayerNorm and epilogue).
 #ifndef PW_LWG
 #define PW_LWG (PW_BIG ? 2 : PW_NWG)
 #endif
@@ -177,7 +180,8 @@ __global__ void __launch_bounds__(LNT) ln_vg_kernel(const bf16* __restrict__ X, 
   }
   cp_commit();                                                   // the weights
   cp_wait<0>();
-  __syncthreads();                                               // (the only block-wide barrier: every thread arrives before any warpgroup runs out of tiles)
+  __syncthreads();                                               // (the only block-wide barrier: every thread
+                                                                 // arrives before any warpgroup runs out of tiles)
   if ((int)(blockIdx.x * LWG + wgi) < ntile) load(0, blockIdx.x * LWG + wgi);
   cp_commit();
   constexpr int TPR = D / 32;
@@ -195,7 +199,8 @@ __global__ void __launch_bounds__(LNT) ln_vg_kernel(const bf16* __restrict__ X, 
       cp_commit();
       cp_wait<1>();
     } else {
-      cp_wait<0>();                                              // the one buffer: this tile (its next tile is requested after the last GEMM below)
+      cp_wait<0>();                                              // the one buffer: this tile (its next tile
+                                                                 // is requested after the last GEMM below)
     }
     wg_sync(wgi);
     const int n = t % N, s0 = (t / N) * TS;
@@ -275,7 +280,8 @@ __global__ void __launch_bounds__(NT) gate_out_kernel(const bf16* __restrict__ O
     for (int k = tid; k < 2 * D; k += NT) sGB[k] = k < D ? LNW[k] : LNB[k - D];
   cp_commit();                                                   // the weights
   cp_wait<0>();
-  __syncthreads();                                               // (the only block-wide barrier: every thread arrives before any warpgroup runs out of tiles)
+  __syncthreads();                                               // (the only block-wide barrier: every thread
+                                                                 // arrives before any warpgroup runs out of tiles)
   if ((int)(blockIdx.x * NWG + wgi) < ntile) load(0, blockIdx.x * NWG + wgi);
   cp_commit();
   const int r0 = warp * 16 + (lane >> 2), q2 = (lane & 3) * 2;
@@ -401,7 +407,8 @@ __global__ void __launch_bounds__(NT) gate_bwd_kernel(const bf16* __restrict__ O
   }
   cp_commit();                                                   // the weights
   cp_wait<0>();
-  __syncthreads();                                               // (the only block-wide barrier: every thread arrives before any warpgroup runs out of tiles)
+  __syncthreads();                                               // (the only block-wide barrier: every thread
+                                                                 // arrives before any warpgroup runs out of tiles)
   if ((int)(blockIdx.x * NWG + wgi) < ntile) load(0, blockIdx.x * NWG + wgi);
   cp_commit();
   const int r0 = warp * 16 + (lane >> 2), q2 = (lane & 3) * 2;
@@ -481,7 +488,8 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
   extern __shared__ unsigned char smem_raw[];
   bf16* sA = reinterpret_cast<bf16*>(align1k(smem_raw));         // [2][NK2][TILE]  [dgp | dv]
   bf16* sB = sA + NWG * 2 * NK2 * TILE;                         // [NK2][D][64]    [Wg | Wv]^T: rows = d, k = 2 HC
-  bf16* sX = sB + NK2 * D * 64;                                 // [2][NWG][NCD][TILE]  x tile of the same (n, s0): prefetched, not read from HBM in the epilogue
+  bf16* sX = sB + NK2 * D * 64;                                 // [2][NWG][NCD][TILE]  x tile of the same (n, s0):
+                                                                // prefetched, not read from HBM in the epilogue
   bf16* sR = sX + NWG * 2 * NCD * TILE;                         // [2][NWG][NCD][TILE]  the residual gradient tile
   __shared__ float sGam[D];
   __shared__ float sRed[4 * NWG][2][D];
@@ -512,7 +520,8 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
   for (int k = tid; k < D; k += NT) sGam[k] = LNW[k];
   cp_commit();                                                   // the weights
   cp_wait<0>();
-  __syncthreads();                                               // (the only block-wide barrier: every thread arrives before any warpgroup runs out of tiles)
+  __syncthreads();                                               // (the only block-wide barrier: every thread
+                                                                 // arrives before any warpgroup runs out of tiles)
   if ((int)(blockIdx.x * NWG + wgi) < ntile) load(0, blockIdx.x * NWG + wgi);
   cp_commit();
   const int r0 = warp * 16 + (lane >> 2), q2 = (lane & 3) * 2;
@@ -580,7 +589,8 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
       sgx[rr] += __shfl_xor_sync(0xffffffffu, sgx[rr], 1); sgx[rr] += __shfl_xor_sync(0xffffffffu, sgx[rr], 2);
       sg[rr] *= (1.f / D); sgx[rr] *= (1.f / D);
     }
-    wg_sync(wgi);                                                // the [dgp | dv] tile has been read by every warp: it becomes the dm staging
+    wg_sync(wgi);                                                // the [dgp | dv] tile has been read by
+                                                                 // every warp: it becomes the dm staging
 #pragma unroll
     for (int jn = 0; jn < NCD; ++jn)
 #pragma unroll
@@ -744,7 +754,8 @@ __global__ void __launch_bounds__(NT) gate_big_kernel(const bf16* __restrict__ O
             st_put(sy, r0 + rr * 8, col, v);
           }
         }
-      if (round == 0 && t + tstep < ntile) load_o(t + tstep);   // the o registers are consumed: the next tile's o flies during the flush, the y wait and the GEMM
+      if (round == 0 && t + tstep < ntile) load_o(t + tstep);   // the o registers are consumed: the next tile's o
+                                                                // flies during the flush, the y wait and the GEMM
       wg_sync(wgi);
       st_flush_nat<HC>(sy, wtid, round == 0 ? A : G, HC, 0, n, N, s0, S);
       wg_sync(wgi);
@@ -848,7 +859,8 @@ __global__ void __launch_bounds__(NT) out_big_kernel(const bf16* __restrict__ A,
         *reinterpret_cast<uint4*>(OUT + ((long)(s0 + row) * N + n) * D + ch * 8) = o;
       }
     }
-    if (t + tstep < ntile) load_x(t + tstep);                    // the residual registers are consumed: the next tile's fly during the a wait and the GEMM
+    if (t + tstep < ntile) load_x(t + tstep);                    // the residual registers are consumed: the next
+                                                                 // tile's fly during the a wait and the GEMM
     wg_sync(wgi);
   }
 }
@@ -1043,7 +1055,8 @@ std::vector<torch::Tensor> ln_vg_w(torch::Tensor m, torch::Tensor lnw, torch::Te
   TORCH_CHECK(wv.dim() == 2 && wv.size(0) == HC && wv.size(1) == D, "wv: [", HC, ", ", D, "]");
   TORCH_CHECK(lnw.scalar_type() == torch::kFloat && lnw.numel() == D && lnb.scalar_type() == torch::kFloat && lnb.numel() == D, "LN params fp32 [D]");
   const int S = (int)m.size(0), N = (int)m.size(1);
-  auto y = save_y ? torch::empty_like(m) : torch::empty({0}, m.options());                      // inference keeps neither y nor the statistics
+  auto y = save_y ? torch::empty_like(m) : torch::empty({0}, m.options());                      // inference keeps neither
+                                                                                                // y nor the statistics
   auto v = torch::empty({H, (long)N, (long)S * C}, m.options());
   auto stats = save_y ? torch::empty({S, N, 2}, m.options().dtype(torch::kFloat)) : torch::empty({0}, m.options().dtype(torch::kFloat));
   const int ntile = N * ((S + TS - 1) / TS);

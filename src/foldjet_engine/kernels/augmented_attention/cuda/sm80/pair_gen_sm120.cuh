@@ -1,16 +1,18 @@
-// pair_gen_sm120.cuh -- the generic pair bias (``pair_bias_gen_kernel``, aux_sm80.cuh) with the pair staged through shared memory, for the RTX 5090 build
-// (MWE_SM120) only. Same arithmetic, same order of every sum (channels in order; per row the H dot products, the sum and the sum of squares as there), so the
-// result is bitwise the one of pair_bias_gen_kernel. What changes is how the pair reaches the FMAs. There a thread loads its own 8-channel chunk (32 B) straight
-// from global memory: a warp's load touches 32 rows C channels apart, and each 128-B line of the pair is fetched in four pieces at four different times -- on the
-// 5090 that ran at ~570 GB/s once a row is 1 KB or more (fp32 d_pair 256, bf16 512). Here a block (8 rows i x 32 columns j, 128 threads, two rows a thread) stages
-// 128 B of every element (32 fp32 / 64 bf16 channels: whole lines, eight threads to a line) through a two-stage cp.async ring.
+// pair_gen_sm120.cuh -- the generic pair bias (``pair_bias_gen_kernel``, aux_sm80.cuh) with the pair staged through shared memory, for the
+// RTX 5090 build (MWE_SM120) only. Same arithmetic, same order of every sum (channels in order; per row the H dot products, the sum and the
+// sum of squares as there), so the result is bitwise the one of pair_bias_gen_kernel. What changes is how the pair reaches the FMAs. There
+// a thread loads its own 8-channel chunk (32 B) straight from global memory: a warp's load touches 32 rows C channels apart, and each 128-B
+// line of the pair is fetched in four pieces at four different times -- on the 5090 that ran at ~570 GB/s once a row is 1 KB or more (fp32
+// d_pair 256, bf16 512). Here a block (8 rows i x 32 columns j, 128 threads, two rows a thread) stages 128 B of every element (32 fp32 / 64
+// bf16 channels: whole lines, eight threads to a line) through a two-stage cp.async ring.
 #pragma once
 
 namespace aa80 {
 
 constexpr int PG_NT = 128, PG_TJ = 32, PG_ROWS = 8;                  // threads, columns and rows of a block
-constexpr int PG_LINE = 128, PG_PITCH = PG_LINE;                     // bytes of an element per stage, unpadded: its 16-B chunk c is stored at c ^ (e & 7)
-                                                                     // (element e), so the 16-B reads of eight consecutive elements hit distinct banks
+constexpr int PG_LINE = 128, PG_PITCH = PG_LINE;                     // bytes of an element per stage, unpadded: its 16-B chunk c is stored
+                                                                     // at c ^ (e & 7) (element e), so the 16-B reads of eight consecutive
+                                                                     // elements hit distinct banks
 constexpr int PG_ELEMS = PG_ROWS * PG_TJ;
 constexpr int PG_STAGE = PG_ELEMS * PG_PITCH;
 constexpr int PG_NS = 2;
@@ -42,7 +44,8 @@ __global__ void __launch_bounds__(PG_NT) pair_bias_gen_staged_kernel(const TI* _
   const int i0 = blockIdx.y * PG_ROWS, j0 = blockIdx.x * PG_TJ, j = j0 + tx;
   const int NCH = C / CK;
 
-  auto issue = [&](int ch) {                                               // stage ch % 2 <- channels [ch CK, (ch + 1) CK) of the block's elements
+  auto issue = [&](int ch) {                                               // stage ch % 2 <- channels [ch CK, (ch
+                                                                           // + 1) CK) of the block's elements
     if (ch < NCH) {
       const uint32_t st = ring_s + (uint32_t)(ch % PG_NS) * PG_STAGE;
 #pragma unroll
@@ -75,7 +78,8 @@ __global__ void __launch_bounds__(PG_NT) pair_bias_gen_staged_kernel(const TI* _
 #pragma unroll 1
   for (int ch = 0; ch < NCH; ++ch) {
     cp_async_wait<0>();
-    __syncthreads();                                                       // stage ch landed; every thread is done with ch - 1, whose stage ch + 1 now takes
+    __syncthreads();                                                       // stage ch landed; every thread is done with
+                                                                           // ch - 1, whose stage ch + 1 now takes
     issue(ch + 1);
     const unsigned char* st = ring + (size_t)(ch % PG_NS) * PG_STAGE;
 #pragma unroll 2

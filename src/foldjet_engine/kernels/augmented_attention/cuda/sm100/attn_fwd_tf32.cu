@@ -184,7 +184,8 @@ augattn_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mqa, const __grid_con
       if (++n == nb) { n = 0; ++li; }
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------ softmax of sample a0 + w, one query row per thread
+    // ------------------------------------------------------------------------------------
+    // softmax of sample a0 + w, one query row per thread
     setmaxnreg_inc<224>();
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);

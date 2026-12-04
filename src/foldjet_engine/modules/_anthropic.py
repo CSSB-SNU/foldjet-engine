@@ -115,8 +115,8 @@ def cuda13_cubins_load() -> bool:
 
 def kernel_selection(provider: ModuleType, *args, **kwargs):
     """``(Selection, None)`` for the row an ``opt_core.kernels`` provider's ``select(*args, **kwargs)`` names -- a kernel row or a stock row
-    (``STOCK_ROWS``: SDPA, torch_swiglu, torch_math, the cuEquivariance op, the engine's own module ...): the release serves that row for the
-    cell, so the backend serves it too -- else ``(None, reason)`` when the provider refuses the call by name (no cell)."""
+    (``STOCK_ROWS``: SDPA, torch_swiglu, torch_math, the cuEquivariance op, the engine's own module ...): the release serves that row for
+    the cell, so the backend serves it too -- else ``(None, reason)`` when the provider refuses the call by name (no cell)."""
     try:
         sel = provider.select(*args, **kwargs)
     except provider.Refusal as e:

@@ -1,8 +1,9 @@
 // B200 (sm_100a): tuned cuBLASLt bf16 -> fp32 GEMMs for the bias-only training backward's tall-K contractions (dP, dWo, dW).
-// torch.mm / torch.bmm take the heuristic's first algorithm; for K = 16384 (dP, 4 heads of [L, K] x [K, L]) and K = L L (dWo, dW: [128, L L] x [L L, 128])
-// that algorithm leaves SMs idle. Here the first call of a shape (outside a graph capture) times the heuristic's 32 candidates on the call's own
-// operands, drops every one that is not deterministic (two runs bitwise equal) or not accurate (max error against the fp32 product), keeps the fastest.
-// A shape not calibrated while a graph is captured falls back to torch (the module's warm-up always calibrates first).
+// torch.mm / torch.bmm take the heuristic's first algorithm; for K = 16384 (dP, 4 heads of [L, K] x [K, L]) and K = L L (dWo, dW: [128, L
+// L] x [L L, 128]) that algorithm leaves SMs idle. Here the first call of a shape (outside a graph capture) times the heuristic's 32
+// candidates on the call's own operands, drops every one that is not deterministic (two runs bitwise equal) or not accurate (max error
+// against the fp32 product), keeps the fastest. A shape not calibrated while a graph is captured falls back to torch (the module's warm-up
+// always calibrates first).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -15,8 +16,9 @@
 namespace {
 struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t lf, ls, lc; std::vector<cublasLtMatmulHeuristicResult_t> cands; int chosen = -2; };
 using Key = std::tuple<int, int64_t, int64_t, int64_t, int64_t, int, int, int64_t, int64_t>;
-// The calibration reference and the torch fallbacks are plain fp32 products: the measurer allows TF32 for the cuda backend, and a TF32 reference (or fallback)
-// has an error of ~1e-3 of the largest value at K = L L, which rejected every candidate at L768 (chosen = -1: the bf16 operands cast to fp32 and a TF32 GEMM, +1.4 ms of the step).
+// The calibration reference and the torch fallbacks are plain fp32 products: the measurer allows TF32 for the cuda backend, and a TF32
+// reference (or fallback) has an error of ~1e-3 of the largest value at K = L L, which rejected every candidate at L768 (chosen = -1: the
+// bf16 operands cast to fp32 and a TF32 GEMM, +1.4 ms of the step).
 struct Tf32Off { bool prev; Tf32Off() : prev(at::globalContext().allowTF32CuBLAS()) { at::globalContext().setAllowTF32CuBLAS(false); } ~Tf32Off() { at::globalContext().setAllowTF32CuBLAS(prev); } };
 }
 // a: logical [(B,) M, K], b: logical [(B,) K, N] bf16, each row-major or the transpose of a row-major; -> out fp32 [(B,) M, N] row-major
@@ -87,7 +89,8 @@ torch::Tensor lt_mm(torch::Tensor a, torch::Tensor b, torch::Tensor fallback_dum
     }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
   }
-  if (p.chosen < 0) return torch::empty({0}, a.options().dtype(torch::kFloat32));  // caller falls back to torch.mm(a, b, out_dtype=float32): bf16 operands
+  if (p.chosen < 0) return torch::empty({0}, a.options().dtype(torch::kFloat32));  // caller falls back to torch.mm(a, b,
+                                                                                   // out_dtype=float32): bf16 operands
   auto ws = torch::empty({(int64_t)p.cands[p.chosen].workspaceSize + 16}, a.options().dtype(torch::kByte));
   LT_CHECK(run(p.cands[p.chosen], out, ws));
   return out;

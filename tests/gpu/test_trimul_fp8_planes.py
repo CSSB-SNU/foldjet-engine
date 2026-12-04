@@ -1,5 +1,6 @@
-"""H100: the experimental e4m3 TriMul planes (``h100_b200style_fp8``, opt-in): the fused route stays inside the e4m3 storage error of the fp32
-reference (about 4 % of the update, 6x the bf16 floor), masked rows stay exactly zero, and the default routes are untouched (POLICY None)."""
+"""H100: the experimental e4m3 TriMul planes (``h100_b200style_fp8``, opt-in): the fused route stays inside the e4m3 storage error of the
+fp32 reference (about 4 % of the update, 6x the bf16 floor), masked rows
+stay exactly zero, and the default routes are untouched (POLICY None)."""
 
 from __future__ import annotations
 
@@ -44,14 +45,16 @@ def test_fused_fp8_planes(d: int, outgoing: bool, n: int) -> None:
         leaves = [x, *cast_training_weights(mats), m.ln_pair.weight, m.ln_pair.bias, m.ln_out.weight, m.ln_out.bias]
         y = F8.run(leaves, mask, 1 if outgoing else 2)
     assert _rel(y - x, y32 - x.float()) < 0.06
-    # masked pair rows / columns: the update is only the (exactly zero) contraction through LN_out's bias; the plane bytes themselves are zero
+    # masked pair rows / columns: the update is only the (exactly zero)
+    # contraction through LN_out's bias; the plane bytes themselves are zero
     assert torch.isfinite(y.float()).all()
 
 
 @pytest.mark.parametrize("d", [128, 256])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_fp8_route_k3_pipe_and_fast_accum(d: int, outgoing: bool) -> None:
-    """The K3 pipeline macros of the FP8 route are bit-identical to the plain K3; cuBLASLt fast accumulation stays within 1 % of the update of the exact-accumulation route."""
+    """The K3 pipeline macros of the FP8 route are bit-identical to the plain K3; cuBLASLt
+    fast accumulation stays within 1 % of the update of the exact-accumulation route."""
     _needs_h100()
     from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as F
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_fp8 as F8
@@ -89,9 +92,10 @@ def test_fp8_route_k3_pipe_and_fast_accum(d: int, outgoing: bool) -> None:
 
 
 def test_calibration_state_follows_the_module_lifetime() -> None:
-    """The calibration state is keyed by the address of to_left's weight: it stays for the module's lifetime (no recalibration between calls)
-    and is dropped when the weight is freed, so a later module whose weight lands at the same address (another direction, other weights)
-    calibrates its own scales. Before, such a module read the stale state: 137 % update error (incoming after outgoing), NaN (bidirectional)."""
+    """The calibration state is keyed by the address of to_left's weight: it stays for the module's lifetime (no recalibration between
+    calls) and is dropped when the weight is freed, so a later module whose weight lands at the same address (another direction, other
+    weights) calibrates its own scales. Before, such a module read the stale
+    state: 137 % update error (incoming after outgoing), NaN (bidirectional)."""
     _needs_h100()
     import gc
 

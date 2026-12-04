@@ -2,14 +2,15 @@
 //   dpq = rn(headRMS_bwd(pq, unrope(dQ)));  dpk likewise;  dP = [dpq | dpk | dV | dG]  (bf16, [M, 512], for dWqkv / dWg on cuBLAS)
 //   dx = dP [Wq; Wk; Wv; Wg]  (fp32);  xh = q rstd;  dxh = dx (1 + scale_a);  dq = rn(dq1 + rstd (dxh - xh mean(dxh xh)))
 //   d shift_a += sum_aug dx,  d scale_a += sum_aug dx xh   (pre-summed over the tile's augments, then red.add)
-// Structure: persistent CTAs, tiles of SP augments x AT atoms (64 rows: SP = min(A, 8)); small tiles keep the ring deep (12 slots). The weights never touch shared memory: W^T [128 in][512 out]
-// is loaded once into TMEM as the bf16 A operand, and dx^T = W^T dP^T (M = 128 channels, N = 64 rows, K = 512) takes dP straight
-// from the input tiles in shared memory (B operand, K-major): dV (head-major, SW64) and dG as loaded, dpq / dpk written in place over
-// pq / pk by the row threads. So all of shared memory is a ring of 16-KB tile slots, eight uses per tile in the order
+// Structure: persistent CTAs, tiles of SP augments x AT atoms (64 rows: SP = min(A, 8)); small tiles keep the ring deep (12 slots). The
+// weights never touch shared memory: W^T [128 in][512 out] is loaded once into TMEM as the bf16 A operand, and dx^T = W^T dP^T (M = 128
+// channels, N = 64 rows, K = 512) takes dP straight from the input tiles in shared memory (B operand, K-major): dV (head-major, SW64) and
+// dG as loaded, dpq / dpk written in place over pq / pk by the row threads. So all of shared memory is a ring of 16-KB tile slots, eight
+// uses per tile in the order
 //   dV, dG, pq(->dpq), dQ, pk(->dpk), dK, q, dq1(->dq);
 // dV / dG are copied to dP by TMA stores from their slots (no thread touches them). Row threads: one (row, head) per thread in the
-// q / k phases (warpgroup w: heads 2w, 2w+1) and rows 32 w .. 32 w + 31 in the final phase, where a thread owns one channel (its TMEM lane): the
-// per-row sums (q^2, dx (1 + scale) q) go through a warp reduce-scatter plus a 4-warp smem exchange, and the augment sums of the
+// q / k phases (warpgroup w: heads 2w, 2w+1) and rows 32 w .. 32 w + 31 in the final phase, where a thread owns one channel (its TMEM
+// lane): the per-row sums (q^2, dx (1 + scale) q) go through a warp reduce-scatter plus a 4-warp smem exchange, and the augment sums of the
 // modulation gradient are per-thread register accumulators (AT == 8) or per-row red.add (other AT).
 // TMEM: W^T (bf16) at 0 (256 columns), dx^T[2] at 256 / 320.
 // SPDX-License-Identifier: Apache-2.0
@@ -17,7 +18,7 @@
 #include <type_traits>
 using namespace s100;
 #ifndef WPRE
-#define WPRE 0  // 1 (B200 round 3 part 8): the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
+#define WPRE 0  // 1: the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
 #endif
 
 constexpr int C = 128, D = 32, NSMAX = 12, UPT = 8;
@@ -60,7 +61,8 @@ struct RingPos {
   DEVI void next(int ns) { b += UPT; if (b >= ns) { b -= ns; p ^= 1u; } }
 };
 #ifndef DMOD_STORE
-#define DMOD_STORE 0  // 1 (B200 2026-11-17): one writer per dmod element (A <= SP: a tile holds every augment of its rows) -> a plain store, no zeroed dmod
+#define DMOD_STORE 0  // 1 (B200): one writer per dmod element (A <= SP: a tile holds
+                      // every augment of its rows) -> a plain store, no zeroed dmod
 #endif
 DEVI void red1(float* p, float v) {
   if (DMOD_STORE) *p = v;
@@ -114,7 +116,7 @@ swa_qkvg_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
   __syncthreads();
   tc_fence_after();
 #if !WPRE
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
 #endif
   const uint32_t tmem = B.tmem;
@@ -133,7 +135,7 @@ swa_qkvg_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-#if WPRE  // B200 round 3 part 8: the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
+#if WPRE  // the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
   pdl_wait();
   pdl_launch();
 #endif
@@ -201,7 +203,8 @@ swa_qkvg_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
       }
     }
   } else if (warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA stores: dP (dV, dG, dpq, dpk) and dq
+    // ------------------------------------------------------------------------------------------------
+    // TMA stores: dP (dV, dG, dpq, dpk) and dq
     if (lane == 0) {
       RingPos rp;
       for (int T = 0; T < ntT; ++T, rp.next(NS)) {
@@ -408,7 +411,7 @@ swa_qkvg_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
           if ((sok >> k) & 1u) { float* dm = DMOD + ((size_t)b * S + s0 + k) * (6 * C) + c; red1(dm, ash[k]); red1(dm + C, asc[k]); }
         if (tl) TR(T, 41);
       } else if constexpr (A1) {
-        // one augment on 64-row tiles (SP = 1, AT = 64; B200 round 3 part 8, master training of one sample): rows 32 wg + j are the atoms
+        // one augment on 64-row tiles (SP = 1, AT = 64, master training of one sample): rows 32 wg + j are the atoms
         // s0 + 32 wg + j -- the AT8 form with the scale per row and the modulation gradient stored per row (one writer per element), in
         // place of the generic path's row-at-a-time loop (a TMEM load, a wait and two butterflies per row: 22 us of a 1024-row step)
         {

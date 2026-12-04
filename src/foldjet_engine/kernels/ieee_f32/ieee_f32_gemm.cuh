@@ -1,6 +1,7 @@
-// ieee_f32_gemm.cuh -- the IEEE fp32 GEMM tile kernel of ieee_f32.cu (no torch / ATen: a plain CUDA header, so a standalone benchmark compiles the same code).
-// One kernel template over the output tile: BMT x BNT results by NT threads, each thread (4 NH) x (4 NJ) of them (FFMA outer products from shared memory, a 16-deep k tile
-// double-buffered through registers); the launch picks the tile and the split-K depth by the shape (ieee_f32.cu plan()).
+// ieee_f32_gemm.cuh -- the IEEE fp32 GEMM tile kernel of ieee_f32.cu (no torch / ATen: a plain CUDA header, so a standalone benchmark
+// compiles the same code). One kernel template over the output tile: BMT x BNT results by NT threads, each thread (4 NH) x (4 NJ) of them
+// (FFMA outer products from shared memory, a 16-deep k tile double-buffered through registers); the launch picks the tile and the split-K
+// depth by the shape (ieee_f32.cu plan()).
 #pragma once
 #include <cuda_runtime.h>
 #include <climits>

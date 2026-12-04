@@ -1,5 +1,5 @@
-// E168: private unroll1 prologue/output-gq resource/liveness experiment. Parent E165: original A100 dog=BF(dy@Wo), then FP32 gate product chains/BF final stores.
-// The physical Wo is transposed directly into the CTA's resident shared weight.
+// E168: private unroll1 prologue/output-gq resource/liveness experiment. Parent E165: original A100 dog=BF(dy@Wo), then FP32 gate product
+// chains/BF final stores. The physical Wo is transposed directly into the CTA's resident shared weight.
 // No global transpose/pack cache or global dog is used by the timed path.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>

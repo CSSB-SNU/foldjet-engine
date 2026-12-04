@@ -1,6 +1,6 @@
-// Torch binding of the fp32 Transition forward at one channel width F32_D and hidden multiple F32_N: kernels/transition_fwd_f32io.cu (D 64 /
-// 128, xn in the A fragments) and kernels/transition_fwd_f32xs.cu (D 256, xn in shared memory); inference (fwd) and the training forward that
-// saves xn / rstd / c1 (fwd_train, D 128 / 256). The builds of a kernel are template instances; ``variant`` picks one.
+// Torch binding of the fp32 Transition forward at one channel width F32_D and hidden multiple F32_N: kernels/transition_fwd_f32io.cu (D 64
+// / 128, xn in the A fragments) and kernels/transition_fwd_f32xs.cu (D 256, xn in shared memory); inference (fwd) and the training forward
+// that saves xn / rstd / c1 (fwd_train, D 128 / 256). The builds of a kernel are template instances; ``variant`` picks one.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda.h>
@@ -161,7 +161,8 @@ void run(const torch::Tensor& x, const torch::Tensor& gamma, const torch::Tensor
 
 }  // namespace
 
-// x fp32 [M, D]; gamma / beta fp32 [D]; wa16, wb16 fp16 [H, D] (scaled); wst16 = (Ws / s_ws)^T fp16 [H, D]; sc fp32 [4]. Returns x + transition(x).
+// x fp32 [M, D]; gamma / beta fp32 [D]; wa16, wb16 fp16 [H, D] (scaled);
+// wst16 = (Ws / s_ws)^T fp16 [H, D]; sc fp32 [4]. Returns x + transition(x).
 torch::Tensor fwd(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta, torch::Tensor wa, torch::Tensor wb, torch::Tensor wst,
                   torch::Tensor sc, double eps, int64_t variant, int64_t sms) {
   check_args(x, gamma, beta, wa, wb, wst, sc);
@@ -182,7 +183,8 @@ std::vector<torch::Tensor> fwd_train(torch::Tensor x, torch::Tensor gamma, torch
   return {out, xn, rstd, c1};
 }
 
-// ------------------------------------------------------------------------------------------------ the fp16 weight forms and scales (two launches)
+// ------------------------------------------------------------------------------------------------
+// the fp16 weight forms and scales (two launches)
 // stats (zeroed first): [0] max|gamma|, [1] max|beta|, [2] max(|Wa|, |Wb|), [3] max row L1 of Wa, Wb, [4] max|Ws| -- nonnegative floats, so
 // atomicMax on their bit patterns is the float max (order-free: deterministic).
 __global__ void __launch_bounds__(256) f32_forms_stats(const float* __restrict__ gamma, const float* __restrict__ beta, const float* __restrict__ wa,
@@ -254,8 +256,9 @@ std::vector<torch::Tensor> forms(torch::Tensor gamma, torch::Tensor beta, torch:
 }
 
 #if F32_D == 512
-// D = 512 forward, first half (kernels/transition_lnsg_f32.cu): h16 = fp16(silu(a) b / s_h) [M, H] with the LayerNorm inside the expand GEMM;
-// returns [h16, xn, rstd, c1] (the last three 1-element placeholders unless ``save``). The second half is the generic squeeze_res_h16.
+// D = 512 forward, first half (kernels/transition_lnsg_f32.cu): h16 = fp16(silu(a) b / s_h) [M, H] with the LayerNorm inside the expand
+// GEMM; returns [h16, xn, rstd, c1] (the last three 1-element placeholders unless ``save``). The second half is the generic
+// squeeze_res_h16.
 std::vector<torch::Tensor> expand(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta, torch::Tensor wa, torch::Tensor wb, torch::Tensor sc,
                                   double eps, bool save, int64_t sms) {
   const int64_t M = x.size(0);
@@ -280,8 +283,8 @@ std::vector<torch::Tensor> expand(torch::Tensor x, torch::Tensor gamma, torch::T
 #endif
 
 #if F32_D == 128
-// D = 128 backward dgrad (kernels/transition_bwd_f32dx.cu): returns [dx, h, dab, dgamma, dbeta]. xn, x, dy fp32 [M, D]; wst_p = Ws^T [H, D] and
-// wabt_p = [Wa; Wb]^T [D, 2 H] with their K columns permuted per 8 (0, 2, 4, 6, 1, 3, 5, 7), wa / wb [H, D]; all weights TF32-rounded.
+// D = 128 backward dgrad (kernels/transition_bwd_f32dx.cu): returns [dx, h, dab, dgamma, dbeta]. xn, x, dy fp32 [M, D]; wst_p = Ws^T [H, D]
+// and wabt_p = [Wa; Wb]^T [D, 2 H] with their K columns permuted per 8 (0, 2, 4, 6, 1, 3, 5, 7), wa / wb [H, D]; all weights TF32-rounded.
 std::vector<torch::Tensor> bwd_dx(torch::Tensor dy, torch::Tensor xn, torch::Tensor x, torch::Tensor rstd, torch::Tensor c1, torch::Tensor gamma,
                                   torch::Tensor wst_p, torch::Tensor wa, torch::Tensor wb, torch::Tensor wabt_p, int64_t sms, bool store) {
   const int64_t M = x.size(0);
@@ -310,8 +313,8 @@ std::vector<torch::Tensor> bwd_dx(torch::Tensor dy, torch::Tensor xn, torch::Ten
   return {dx, h, dab, dg, db};
 }
 
-// D = 128 weight gradients (kernels/transition_bwd_f32dw.cu): returns [dWa, dWb, dWs]. dy, xn fp32 [M, D]; wst = Ws^T [H, D], wa / wb [H, D]
-// (TF32-rounded); `repl` replicas of each 32-unit hidden slice (grid = H / 32 * repl CTAs).
+// D = 128 weight gradients (kernels/transition_bwd_f32dw.cu): returns [dWa, dWb, dWs]. dy, xn fp32 [M, D]; wst = Ws^T [H, D], wa / wb [H,
+// D] (TF32-rounded); `repl` replicas of each 32-unit hidden slice (grid = H / 32 * repl CTAs).
 std::vector<torch::Tensor> bwd_dw(torch::Tensor dy, torch::Tensor xn, torch::Tensor wst, torch::Tensor wa, torch::Tensor wb, int64_t repl) {
   const int64_t M = xn.size(0);
   check_2d(dy, torch::kFloat32, M, D, "dy fp32 [M, D]");

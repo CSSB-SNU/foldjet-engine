@@ -11,6 +11,7 @@ wgmma / tcgen05.  What is hand CUDA and what cuBLAS was decided by measurement (
 ``supported()`` is the whole gate: sm_80, bf16, width D in ``WIDTHS`` with hidden H a multiple of 64, any row count.  The reductions run in a
 fixed order (no atomics), so a replay is bit-identical.
 """
+# history: docs/version_history/kernels.transition.cuda.fused_wide_sm80.md
 
 from pathlib import Path
 
@@ -48,7 +49,8 @@ def _build(suffix: str, gencode: str):
     )
 
 
-#: the A100 build (``transition_wide_sm80``) and the GeForce RTX 5090 one (``transition_wide_sm120``, the same source for sm_120a); ``_ext`` loads the current card's
+#: the A100 build (``transition_wide_sm80``) and the GeForce RTX 5090 one (``transition_wide_sm120``, the same source for sm_120a); ``_ext``
+#: loads the current card's
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
 
@@ -83,8 +85,10 @@ def available(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     return supported(x, wa, ws) and _loads()
 
 
-#: Fewest rows for which ``fused_sm80`` (the D = 128 / n = 4 forward and backward kernels, 256-row tiles) beats this module's path: a tile costs ~55 us
-#: whatever the row count, so below it most SMs idle (msa_token rows are 1024 .. 6144: the kernel is 1.2-2x slower than Triton there).  Measured, docs page.
+#: Fewest rows for which ``fused_sm80`` (the D = 128 / n = 4 forward and backward kernels, 256-row tiles) beats this module's path: a tile
+#: costs ~55 us
+#: whatever the row count, so below it most SMs idle (msa_token rows are 1024 .. 6144: the kernel is 1.2-2x slower than Triton there).
+#: Measured, docs page.
 FUSED_MIN_ROWS = 8192
 
 
@@ -93,7 +97,8 @@ def route(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> str | None:
     from . import fused_sm80
 
     rows = x.numel() // x.shape[-1]
-    # fused_sm80's forward / backward are one launch each: past fused_fwd_sm80.max_rows their work lists overflow (transition_sm80 splits such inference calls)
+    # fused_sm80's forward / backward are one launch each: past fused_fwd_sm80.max_rows their work lists overflow (transition_sm80 splits
+    # such inference calls)
     if fused_sm80.available(x, wa, ws) and FUSED_MIN_ROWS <= rows <= fused_fwd_sm80.max_rows(x.device, x.dtype):
         return "fused"
     return "wide" if available(x, wa, ws) else None
@@ -108,7 +113,8 @@ def _tiles(m: int, d: int, h: int) -> tuple[int, int]:
     elif d == 256 and m < 32768:
         res = 2  # 64 x 128: 256 CTAs of the 128-row tile are 1.2 waves of the 216 resident slots, 512 are 2.4
     elif d == 256 and h == 512:  # (the fp32 tiles ask with h = 0: config 5 has no fp32 build)
-        res = 5  # 128 x 128 with a 5-slice ring (80 KB: two CTAs per SM): 3-5 % faster than config 0 at 65 k .. 262 k rows (token_pair d 256 n 2)
+        # 128 x 128 with a 5-slice ring (80 KB: two CTAs per SM): 3-5 % faster than config 0 at 65 k .. 262 k rows (token_pair d 256 n 2)
+        res = 5
     else:
         res = 0
     return dual, res
@@ -134,9 +140,7 @@ def _tiles_sm120(m: int, d: int, h: int) -> tuple[int, int]:
     elif d == 128:
         res = 2 if m < 393216 else 8
     else:
-        res = (
-            2 if _rows64_ok(m) else 7
-        )  # (config 7, 256 x 128 / 8 warps, was taken from 5e10 multiply-adds on: the interleaved A-B-A-B of 2026-11-19, D 256 .. 512 at 65 k .. 2 M rows, has config 2 1-4 % faster everywhere)
+        res = 2 if _rows64_ok(m) else 7  # config 7: 256 x 128 / 8 warps; config 2 measured 1-4 % faster at D 256 .. 512, 65 k .. 2 M rows
     return (2 if _rows64_ok(m) else 0), res
 
 
@@ -156,13 +160,17 @@ SM120_SMALL_ROWS = 2048
 SM120_HAND_SQUEEZE_MIN_ROWS = 512
 
 
-#: RTX 5090 inference: the LayerNorm is folded into the dual GEMM (``ext.ln_stats`` + ``ext.dual_swiglu_ln``): LN(x) W^T = rstd (x (gamma W)^T - mean sum_k (gamma W)) + beta W
-#: with W' = bf16(gamma W), cs = its row sums and bias = beta W (f32, cached by the parameters' version), so xn is never written or re-read (167 -> 87 us of the d 256 n 2
-#: L 512 call's LayerNorm).  Not bit-identical to ``ln_fwd`` + ``dual_swiglu`` (W' is rounded instead of xn): within the accuracy standard (docs page).  Widths from
+#: RTX 5090 inference: the LayerNorm is folded into the dual GEMM (``ext.ln_stats`` + ``ext.dual_swiglu_ln``): LN(x) W^T = rstd (x (gamma
+#: W)^T - mean sum_k (gamma W)) + beta W
+#: with W' = bf16(gamma W), cs = its row sums and bias = beta W (f32, cached by the parameters' version), so xn is never written or re-read
+#: (167 -> 87 us of the d 256 n 2
+#: L 512 call's LayerNorm).  Not bit-identical to ``ln_fwd`` + ``dual_swiglu`` (W' is rounded instead of xn): within the accuracy standard
+#: (docs page).  Widths from
 #: ``SM120_FUSED_LN_MIN_D`` on, the dual configs 0 / 2, grad off.
 SM120_FUSED_LN = True
 SM120_FUSED_LN_MIN_D = 256
-#: fewest rows: below it (L 128 pair, 16384 rows) the statistics pass + the epilogue's per-row loads cost more than the saved xn round trip (new / old 1.01-1.02)
+#: fewest rows: below it (L 128 pair, 16384 rows) the statistics pass + the epilogue's per-row loads cost more than the saved xn round trip
+#: (new / old 1.01-1.02)
 SM120_FUSED_LN_MIN_ROWS = 32768
 SM120_FUSED_LN_CFGS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14)
 SM120_DUAL_OVERRIDE = None  # experiments: the dual config of calls of at least SM120_DUAL_OVERRIDE_ROWS rows
@@ -194,23 +202,30 @@ def _ln_fold(gamma, beta, wa, wb):
     return _capture.param_forms("transition_sm120_ln_fold", [gamma, beta, wa, wb], build, capture_reads_eager=True)
 
 
-#: rows from which the statistics pass runs on a side stream in ``SM120_STATS_CHUNKS`` row chunks, so the bandwidth-bound statistics of chunk k + 1 overlap the tensor-bound dual GEMM of chunk k
+#: rows from which the statistics pass runs on a side stream in ``SM120_STATS_CHUNKS`` row chunks, so the bandwidth-bound statistics of
+#: chunk k + 1 overlap the tensor-bound dual GEMM of chunk k
 SM120_STATS_OVERLAP_MIN_ROWS = 131072
 SM120_STATS_CHUNKS = 8
 _side: dict = {}
 
 
-#: The fused LayerNorm path's tiles from ``m * H >= SM120_FOLD_BIG_WORK`` (rows x hidden width): dual config 14 (128 x 64, 3 stages, 48 KB: two CTAs per SM, warp tiles of 64 x (32 a + 32 b)) and
-#: squeeze config 13 (128 x 128, 3 stages, 48 KB, warp tiles of 64 x 64) instead of the 64-row tiles (2 / 2).  The GPU runs at its 575 W power limit there, and the larger warp tiles read
-#: shared memory half as often per MMA: interleaved A-B-A-B (CUDA graph, 256 MB L2 flush, vs Triton) d 256 n 4 L 1024 / 1536 1.008 / 1.034 -> 0.967 / 0.965, d 384 n 2 L 1024 0.986 -> 0.946,
-#: d 512 n 4 L 512 1.016 -> 0.990; below the work the 64-row tiles are 1-3 % faster (d 256 n 2 L 512 0.942 vs 0.965).  The accumulation order per output element is the same: the same bits.
+#: The fused LayerNorm path's tiles from ``m * H >= SM120_FOLD_BIG_WORK`` (rows x hidden width): dual config 14 (128 x 64, 3 stages, 48 KB:
+#: two CTAs per SM, warp tiles of 64 x (32 a + 32 b)) and
+#: squeeze config 13 (128 x 128, 3 stages, 48 KB, warp tiles of 64 x 64) instead of the 64-row tiles (2 / 2).  The GPU runs at its 575 W
+#: power limit there, and the larger warp tiles read
+#: shared memory half as often per MMA: interleaved A-B-A-B (CUDA graph, 256 MB L2 flush, vs Triton) d 256 n 4 L 1024 / 1536 1.008 / 1.034
+#: -> 0.967 / 0.965, d 384 n 2 L 1024 0.986 -> 0.946,
+#: d 512 n 4 L 512 1.016 -> 0.990; below the work the 64-row tiles are 1-3 % faster (d 256 n 2 L 512 0.942 vs 0.965).  The accumulation
+#: order per output element is the same: the same bits.
 SM120_FOLD_BIG_WORK = 200_000_000
 #: ... or a hidden width of at least this (d 512 n 4: L 256 1.009 -> 0.997 at 65536 rows)
 SM120_FOLD_BIG_H = 1536
 
 
-#: ... and the dual config 14 alone (the squeeze keeps its 64-row tile) below ``SM120_FOLD_14_ROWS`` rows (L 256 pair, 65536 rows: the 64 x 64 dual tile's 18 % smaller warp tiles
-#: leave it behind Triton's fused expand there: interleaved A-B-A-B, d 256 n 2 / n 4 L 256 1.044 / 0.990 -> 1.064 / 1.018, d 512 n 2 1.022 -> 1.032) and, from d 512, from
+#: ... and the dual config 14 alone (the squeeze keeps its 64-row tile) below ``SM120_FOLD_14_ROWS`` rows (L 256 pair, 65536 rows: the 64 x
+#: 64 dual tile's 18 % smaller warp tiles
+#: leave it behind Triton's fused expand there: interleaved A-B-A-B, d 256 n 2 / n 4 L 256 1.044 / 0.990 -> 1.064 / 1.018, d 512 n 2 1.022
+#: -> 1.032) and, from d 512, from
 #: ``SM120_FOLD_14_WORK_D512`` rows x hidden width (d 512 n 2 L 384: 0.997 -> 1.019)
 SM120_FOLD_14_ROWS = 98304
 SM120_FOLD_14_WORK_D512 = 100_000_000
@@ -269,13 +284,17 @@ def _mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.mm(a, b).float()
 
 
-#: bf16 training: the d_xn GEMM [M, D] = [dA | dB] [Wa; Wb] writes bf16 (what the Triton backend and PyTorch's bf16 autograd round to, accumulated in fp32), and ``ln_bwd``
-#: reads it as such: half the bytes of the fp32 d_xn through the GEMM's store and the LayerNorm backward's load (fp32 d_xn: 151 MB at L 384 d 256, 1.2-2 % of the
+#: bf16 training: the d_xn GEMM [M, D] = [dA | dB] [Wa; Wb] writes bf16 (what the Triton backend and PyTorch's bf16 autograd round to,
+#: accumulated in fp32), and ``ln_bwd``
+#: reads it as such: half the bytes of the fp32 d_xn through the GEMM's store and the LayerNorm backward's load (fp32 d_xn: 151 MB at L 384
+#: d 256, 1.2-2 % of the
 #: RTX 5090 d 256 .. 512 step, the cells that trailed the Triton backend).
 DXN_BF16 = True
-#: the saved-activation backward runs d_xn GEMM -> ln_bwd on the high-priority stream and [dWa; dWb] on the main one (see ``_bwd_saved_overlap``)
+#: the saved-activation backward runs d_xn GEMM -> ln_bwd on the high-priority stream and [dWa; dWb] on the main one (see
+#: ``_bwd_saved_overlap``)
 DXN_CHAIN_FIRST = True
-#: A100: d 256 n 2 at 200 k .. 350 k rows (L 512 pair) keeps the previous order (d_xn beside [dWa; dWb] on the weight stream; 4 % faster there, A-B-A-B vs the chain-first order; at 147 k and 410 k rows chain-first is 2-6 % faster)
+#: A100: d 256 n 2 at 200 k .. 350 k rows (L 512 pair) keeps the previous order (d_xn beside [dWa; dWb] on the weight stream; 4 % faster
+#: there, A-B-A-B vs the chain-first order; at 147 k and 410 k rows chain-first is 2-6 % faster)
 A100_CHAIN_FIRST_OFF_ROWS = (200_000, 350_000)
 
 
@@ -307,8 +326,10 @@ def _f32(t: torch.Tensor, cache: bool) -> torch.Tensor:
     return _capture.lookup(_affine, key, lambda: (t.float().contiguous(), t), limit=16)[0]
 
 
-#: Squeeze projections with the residual (the Transition) run the hand GEMM with the residual in its epilogue from HAND_SQUEEZE_MIN_ROWS rows on: with the lean pipelined
-#: mainloop it is 6-20 % faster than cuBLAS + a residual add pass at every width (one launch, no second pass over the output); with fewer rows its tiles leave most SMs
+#: Squeeze projections with the residual (the Transition) run the hand GEMM with the residual in its epilogue from HAND_SQUEEZE_MIN_ROWS
+#: rows on: with the lean pipelined
+#: mainloop it is 6-20 % faster than cuBLAS + a residual add pass at every width (one launch, no second pass over the output); with fewer
+#: rows its tiles leave most SMs
 #: idle and cuBLAS (which splits K) wins.  The bare FFN (no residual) is always cuBLAS.  Measured, docs page.
 HAND_SQUEEZE_MIN_ROWS = 8192
 
@@ -412,7 +433,8 @@ def _fwd_launch(
     m, d = x.shape
     if ln:
         gamma, beta = _f32(gamma, not save), _f32(beta, not save)
-    # the weights are bf16 or fp32 (a master); the fused forward casts (and packs, cached by the parameters' version) itself, the other path casts here
+    # the weights are bf16 or fp32 (a master); the fused forward casts (and packs, cached by the parameters' version) itself, the other path
+    # casts here
     if fused_fwd_sm80.supports(d, wa.shape[0], m) and fused_fwd_sm80.loads():
         # D = 64 / 128: the whole forward in one kernel (a warp owns 32 rows for the whole hidden dimension)
         out, xn, stats = fused_fwd_sm80.forward(x, gamma, beta, wa, wb, ws, eps, save, cache=not save, ln=ln)
@@ -434,7 +456,9 @@ def _fwd_launch(
         dual, res = (
             14,
             13,
-        )  # the training forward takes the 128-row tiles as well (interleaved A-B-A-B vs Triton, train D 256 .. 512 at 65 k .. 590 k rows: 18 -> 35 of 42 cells <= 1.00; same bits)
+            # the training forward takes the 128-row tiles as well (interleaved A-B-A-B vs Triton, train D 256 .. 512 at 65 k .. 590 k rows: 18
+            # -> 35 of 42 cells <= 1.00; same bits)
+        )
     if ln and not save and _fused_ln(m, d, dual, x):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
@@ -543,7 +567,8 @@ def _bwd_launch(
     if ln:
         gamma = _f32(gamma, False)
     if _one_kernel_bwd(m, d, h, x.device):
-        # D = 64 / 128, whole 256-row tiles: PW (a, b, dh, SwiGLU backward, dW partials, dA | dB blocks) + X (d_xn, LayerNorm backward) + the partial sums
+        # D = 64 / 128, whole 256-row tiles: PW (a, b, dh, SwiGLU backward, dW partials, dA | dB blocks) + X (d_xn, LayerNorm backward) +
+        # the partial sums
         return fused_bwd_sm80.backward(dy, x, xn, stats, gamma, wa, wb, ws, ln, gdt, wdt)
     ext = _ext()
     a_in = xn if ln else x
@@ -614,7 +639,8 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
     ready = torch.cuda.Event()
     ready.record(main)
     if _chain_first(m, d, h, x.device):
-        # the d_xn GEMM -> ln_bwd chain (the critical path) on the high-priority stream, so its GEMM takes the SMs first and the memory-bound ln_bwd runs
+        # the d_xn GEMM -> ln_bwd chain (the critical path) on the high-priority stream, so its GEMM takes the SMs first and the
+        # memory-bound ln_bwd runs
         # inside the weight-gradient GEMM [dWa; dWb] = dAB^T xn of the main stream (low priority)
         with torch.cuda.stream(side):
             side.wait_event(ready)
@@ -725,7 +751,8 @@ def _wab(wa: torch.Tensor, wb: torch.Tensor) -> torch.Tensor:
 
 
 def _training_weights(wa, wb, ws, dtype):
-    # fp32 masters (AMP): one launch casts the three projection weights, wa / wb into a stacked buffer, and the autograd Function keeps the casts out of autograd
+    # fp32 masters (AMP): one launch casts the three projection weights, wa / wb into a stacked buffer, and the autograd Function keeps the
+    # casts out of autograd
     # (unrounded fp32 master gradients).
     if dtype is torch.bfloat16 and all(w.dtype is torch.float32 for w in (wa, wb, ws)):
         wab, ws16 = _master_cast_wab(wa, wb, ws)
@@ -733,8 +760,10 @@ def _training_weights(wa, wb, ws, dtype):
     return tuple(w.to(dtype).contiguous() for w in (wa, wb, ws))
 
 
-#: RTX 5090: the rebuild (``ln_apply``: read x, write xn, at the memory roofline) costs 4-10 % of a D 64 / 128 Transition step at 262 k .. 590 k rows (L 512 .. 768 pair:
-#: 1.07 -> 1.14 ms, 2.33 -> 2.53 ms measured); it is kept for the Pairformer training size (L 384 pair = 147456 rows: -36 MiB a block) and below.
+#: RTX 5090: the rebuild (``ln_apply``: read x, write xn, at the memory roofline) costs 4-10 % of a D 64 / 128 Transition step at 262 k ..
+#: 590 k rows (L 512 .. 768 pair:
+#: 1.07 -> 1.14 ms, 2.33 -> 2.53 ms measured); it is kept for the Pairformer training size (L 384 pair = 147456 rows: -36 MiB a block) and
+#: below.
 SM120_XN_RECOMPUTE_MAX_ROWS = 147456
 
 
@@ -879,20 +908,28 @@ def swiglu_ffn_sm80(x, wa, wb, ws):
     return _WideTransitionSM80.apply(x, None, None, wa, wb, ws, 0.0, False)
 
 
-# ------------------------------------------------------------------------------------------------------- fp32 (the sm_90a f32io scheme on sm_80)
+# ------------------------------------------------------------------------------------------------------- fp32 (the sm_90a f32io scheme on
+# sm_80)
 #: fp32 activations, the bf16 wide structure on fp16 tensor cores with fp32 accumulation (``transition_wide_sm80.cu``'s fp32 bindings):
-#:   forward   ln_fwd_f32 (xn16 = fp16 xn / s_x; training: also (mean, rstd))  ->  dual_swiglu_f16 (h16 = fp16 silu(a) b / s_h)  ->  gemm_res_f32
+#:   forward   ln_fwd_f32 (xn16 = fp16 xn / s_x; training: also (mean, rstd))  ->  dual_swiglu_f16 (h16 = fp16 silu(a) b / s_h)  ->
+#: gemm_res_f32
 #:             (x + h Ws^T, fp32; few rows: split K and an ordered reduction)
-#:   backward  dy_f16 (dy16 = fp16 dy / s_dy, s_dy = max|dy| / 30000)  ->  gate_f16 (dh = dy16 Ws16 and a | b = xn16 [Wa16; Wb16]^T in one kernel; h16 and
-#:             [dA | dB] / s_dab in fp16, s_dab from a bound of |dA|, |dB|)  ->  dWs = dy16^T h16, [dWa; dWb] = dab16^T xn16, d_xn = dab16 [Wa16; Wb16]
+#:   backward  dy_f16 (dy16 = fp16 dy / s_dy, s_dy = max|dy| / 30000)  ->  gate_f16 (dh = dy16 Ws16 and a | b = xn16 [Wa16; Wb16]^T in one
+#: kernel; h16 and
+#:             [dA | dB] / s_dab in fp16, s_dab from a bound of |dA|, |dB|)  ->  dWs = dy16^T h16, [dWa; dWb] = dab16^T xn16, d_xn = dab16
+#: [Wa16; Wb16]
 #:             (cuBLAS fp16 -> fp32, the scales applied after, in ln_bwd_scaled)  ->  ln_bwd_scaled (fp32 rows, dx with the residual dy)
-#: fp16's 10-bit mantissa is TF32's, so each fp16 operand is rounded as the TF32 path rounds it; the device scales (``f32_forms``: the sm_90a f32io ``forms``,
-#: and ``dy_f16`` for the gradients; device arithmetic, no host sync) keep every fp16 operand inside fp16's range. TF32 must be allowed (the precision it
+#: fp16's 10-bit mantissa is TF32's, so each fp16 operand is rounded as the TF32 path rounds it; the device scales (``f32_forms``: the
+#: sm_90a f32io ``forms``,
+#: and ``dy_f16`` for the gradients; device arithmetic, no host sync) keep every fp16 operand inside fp16's range. TF32 must be allowed (the
+#: precision it
 #: reproduces): with TF32 off the call is refused, as on H100.
 F32_WIDTHS = WIDTHS
-#: rows up to which the fp32 path runs its few-rows tiles (64-row tiles of 32 hidden units, the squeeze split over K): the token-single rows (128 .. 768)
+#: rows up to which the fp32 path runs its few-rows tiles (64-row tiles of 32 hidden units, the squeeze split over K): the token-single rows
+#: (128 .. 768)
 F32_SMALL_ROWS = 4096
-#: the few-rows fp32 backward runs its two weight-gradient GEMMs (and their scalings) on side streams next to the d_xn GEMM -> ln_bwd chain (see ``_f32_bwd``)
+#: the few-rows fp32 backward runs its two weight-gradient GEMMs (and their scalings) on side streams next to the d_xn GEMM -> ln_bwd chain
+#: (see ``_f32_bwd``)
 F32_WGRAD_STREAMS = True
 
 
@@ -1031,8 +1068,10 @@ def _f32_bwd(
         xn16, wab16[:hid], wab16[hid:], dy16, wst16, sc, bs, 2 if dual != 12 else 12
     )  # [dA | dB] / s_dab [M, 2H], h / s_h [M, H]
     if F32_WGRAD_STREAMS and m <= F32_SMALL_ROWS:
-        # few rows: three short chains the SMs hold at once (64 .. 108 CTAs of the GEMMs): dWs = dy16^T h16 and its scaling, [dWa; dWb] = dab16^T xn16 and its scaling,
-        # d_xn = dab16 Wab16 -> ln_bwd (the scales of the weight gradients are applied by ``scale_inplace`` of their own chains, not by ln_bwd's finalize launch)
+        # few rows: three short chains the SMs hold at once (64 .. 108 CTAs of the GEMMs): dWs = dy16^T h16 and its scaling, [dWa; dWb] =
+        # dab16^T xn16 and its scaling,
+        # d_xn = dab16 Wab16 -> ln_bwd (the scales of the weight gradients are applied by ``scale_inplace`` of their own chains, not by
+        # ln_bwd's finalize launch)
         main = torch.cuda.current_stream(x.device)
         sa, sb = _weight_stream(x.device), _weight_stream2(x.device)
         ready = torch.cuda.Event()

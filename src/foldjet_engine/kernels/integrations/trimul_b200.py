@@ -6,6 +6,8 @@ Batched samples at every width: x [B, L, L, D] runs as one launch per stage (tok
 row-dropout scale are read per sample, the contraction batches over channels x B), up to ``max_batch(D)`` samples per launch.
 A call with more samples, or with more than fit in memory, runs in several launches (``_plan``): any B is served."""
 
+# history: docs/version_history/kernels.integrations.trimul_b200.md
+
 from __future__ import annotations
 
 import functools
@@ -35,7 +37,7 @@ def max_batch(width: int) -> int:
 #: falls back to the PyTorch statements because of size. The chunk is a deterministic function of the call's shapes, width, plane
 #: count and mode and of the device's TOTAL memory (never of live free memory), so torch.compile and CUDA-graph capture see the same
 #: split every time. One launch's working set per pair token = coefficient x D bytes: the measured peak of one batched call (inputs,
-#: outputs, saved tensors and workspace; B200, 2026-10-20) plus 5 %, which must fit CHUNK_MEMORY_FRACTION of the device. Training
+#: outputs, saved tensors and workspace; B200) plus 5 %, which must fit CHUNK_MEMORY_FRACTION of the device. Training
 #: that does not fit one launch is chunked in one of two ways: plain chunks when every chunk's saved tensors (held from its forward
 #: to the backward) fit next to one chunk's backward workspace and the caller's x / y / dy / dx, checkpointed chunks otherwise (each
 #: chunk's forward runs again in the backward). Chunks write their rows of y (and dx) in place.
@@ -65,7 +67,7 @@ _CALLER_PER_CHANNEL = 8.0
 #: Pair tokens (B L^2) one launch takes at most, for speed: the channel-major kernels slow down as their channel stride -- the
 #: launch's token count -- grows (k1w's plane stores: D64 0.13 ns per pair token at 0.59 M tokens, 0.24 ns at 2.4 M, also at one
 #: sample of L1536; k3w's loads of t: D512 1.5 -> 2.6 ns), so past this size a batch runs faster as several launches. Measured on
-#: B200 (2026-10-20, CUDA graph, launch size forced over B 4-48 x L128-768): inference is fastest at 0.44-0.59 M tokens per launch
+#: B200 (CUDA graph, launch size forced over B 4-48 x L128-768): inference is fastest at 0.44-0.59 M tokens per launch
 #: at every width (13-21 % over one launch at L256-768, within 2 % at L128); training at D128+ gains 2-5 % at L256-768 with up to
 #: 0.79 M (48 samples of L128); D64 training is fastest in one launch (key None: no cap).
 _LAUNCH_TOKENS = {(False, False): 589824, (False, True): 589824, (True, False): 786432, (True, True): None}  # (training, D64)
@@ -253,7 +255,7 @@ def _inference_params(module, bf, rf3: tuple | None = None, *, rf3_inline: bool 
 
         w = params
         # Wg / Wp fp32 as stored: k3w's LayerNorm-folded forms (fold_op, made here once per parameter set instead of per call) round
-        # bf16(W g) once from the master (2026-11-17)
+        # bf16(W g) once from the master
         wg, wp, gi, bi, go, bo = (t.float().contiguous() for t in w[4:10])
         wb = tuple(t.to(bf) for t in w[:4])
         # + k1w's packed front (b200_infer.pack_front: one TMA box per weight slot), + at D256 / D384 the LN_in-folded packed front and
@@ -275,7 +277,7 @@ def update_inference(
         return _padded_inference(module, pair, mask, bidirectional=bidirectional, rf3=rf3)
     token_mask = None if mask is None else mask.reshape(bsz * n).to(torch.bool).contiguous()
     assert not rf3 or (d <= 128 and bsz == 1), "the RoseTTAFold3 factor in the forms: D64 / D128, one sample"
-    # RoseTTAFold3 (D64 / D128, one sample): the length factor is applied inside the front kernels on the left projection (S90 part 3: no per-call
+    # RoseTTAFold3 (D64 / D128, one sample): the length factor is applied inside the front kernels on the left projection (no per-call
     # forms launch; the forms are the plain cached ones). env TRIMUL_B200_RF3 = 0: the factor folded into W_l by the forms launch (A/B)
     rf3_inline = bool(rf3) and os.environ.get("TRIMUL_B200_RF3", "1") == "1"
     params = _inference_params(module, pair.dtype, (token_mask, n) if rf3 and not rf3_inline else None, rf3_inline=rf3_inline)
@@ -366,7 +368,8 @@ def forward(
             if y is not None:
                 return y
         return update_inference(module, pair, mask, dropout_scale(pair, dropout_p) if live else None, bidirectional=bidirectional, rf3=rf3)
-    # training: the draw alone here, its scale made by the training call's forms launch (``b200_train.kernel_forms`` at D <= 128, the wide forms
+    # training: the draw alone here, its scale made by the training call's forms launch (``b200_train.kernel_forms`` at D <= 128, the wide
+    # forms
     # launch at D >= 256: S90)
     draw = b200_train.dropout_draw(pair, dropout_p) if live and b200_train.DROP_IN_FORMS else None
     if draw is not None:

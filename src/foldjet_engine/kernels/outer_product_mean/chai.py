@@ -179,7 +179,8 @@ def _bwd_op(args: list[torch.Tensor], kept: list[torch.Tensor], dz: torch.Tensor
     cz = wo.shape[0]
     dz2 = dz.reshape(n * n, cz).contiguous()
     lnw32, lnb32, wlr, wf, _ = _forms(lnw, lnb, wl, wr, gam, bet, wo, bo)
-    fused = getattr(cuda, "chai_bwd_fused", None) if cz == 256 and dz2.dtype == torch.bfloat16 and n % 64 == 0 else None  # H100: dy = dz W' is computed inside the LayerNorm-backward pass (no [N N, 512] dy tensor)
+    # H100: dy = dz W' is computed inside the LayerNorm-backward pass (no [N N, 512] dy tensor)
+    fused = getattr(cuda, "chai_bwd_fused", None) if cz == 256 and dz2.dtype == torch.bfloat16 and n % 64 == 0 else None
     dy = None if fused is not None else torch.mm(dz2, wf)  # [N N, 512] = dz W'
     dbo = torch.mm(dz2.new_ones((1, n * n)), dz2, out_dtype=f32).reshape(-1)  # sum over the pairs
     dwp = torch.mm(dz2.t(), y, out_dtype=f32)  # dW' = dz^T y
@@ -225,7 +226,8 @@ def _bwd_op(args: list[torch.Tensor], kept: list[torch.Tensor], dz: torch.Tensor
             dbo.to(bo.dtype),
         ]
     dw = torch.mm(dcat.t(), ln16, out_dtype=f32)  # [128, 64]
-    # chai_projbwd's dx is a fresh tensor of its own: on the H100 it is returned as it is (the clone was a 17 MB, ~10 us copy a step at L 128)
+    # chai_projbwd's dx is a fresh tensor of its own: on the H100 it is returned as it is (the clone was a 17 MB, ~10 us copy a step at L
+    # 128)
     own_dx = torch.cuda.get_device_capability(msa.device) == (9, 0)
     if own_dx:  # one column reduction of the per-block partials instead of two (dgamma | dbeta); the halves alias: copied below
         ps = part.sum(0)
@@ -288,7 +290,8 @@ def forward(module, msa, mask, token_asym_id=None, residual=None):
     return residual + z if residual is not None and not fuse else z
 
 
-# ---- EXPERIMENTAL e4m3 grouped product (opt-in with ``FOLDJET_ENGINE_OPM_FP8=bound``, H100 inference; docs/fp8.md "Chai-1 grouped OPM") ----
+# ---- EXPERIMENTAL e4m3 grouped product (opt-in with ``FOLDJET_ENGINE_OPM_FP8=bound``, H100 inference; docs/fp8.md "Chai-1 grouped OPM")
+# ----
 #: the shortest MSA depth S (padded rows of the call) that takes the e4m3 product; below it the bf16 batched GEMM runs unchanged
 # default: never (measured a net loss at every S, docs/fp8.md); 0 = every depth
 F8_MIN_S = int(os.environ.get("FOLDJET_ENGINE_OPM_FP8_CHAI_MINS", str(1 << 40)))

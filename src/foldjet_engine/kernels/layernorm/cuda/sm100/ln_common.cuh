@@ -36,7 +36,7 @@ inline int num_sms() {
   return cached[dev];
 }
 
-// Programmatic dependent launch (round 7, 2026-11-18): the kernels of this extension are launched as programmatic dependents of the
+// Programmatic dependent launch: the kernels of this extension are launched as programmatic dependents of the
 // previous kernel of their stream (``launch`` below) and enter through ``pdl_wait`` before they read anything the previous kernel may
 // have written; ``pdl_trigger`` (issued after the wait, so the grid before the previous one has completed when a dependent starts)
 // lets the next launch's CTAs become resident while this grid still runs. Without the launch attribute both are no-ops. Bits of
@@ -50,7 +50,7 @@ inline int& pdl_mode() {
 }
 
 // whether a forward (bit 1) / backward (bit 2) launch is a programmatic dependent: activations under 8 MB only (the kernels with the
-// wait are separate builds, PDL true; measured on the B200, round 7: the wait / trigger in every build cost 8-40 % on the large
+// wait are separate builds, PDL true; measured on the B200: the wait / trigger in every build cost 8-40 % on the large
 // HBM-bound training steps and 1.7x on the lean forward, and a large grid has no launch latency left to hide)
 inline bool pdl_on(bool is_fwd, int64_t bytes) {
   return (pdl_mode() & (is_fwd ? 1 : 2)) != 0 && bytes < (int64_t(8) << 20);
@@ -77,7 +77,7 @@ inline void launch(void (*k)(KArgs...), dim3 grid, dim3 block, size_t smem, cuda
   cudaLaunchKernelEx(&cfg, k, static_cast<KArgs>(args)...);
 }
 
-// The column role of a fused backward (round 8, 2026-11-18): dw / db summed by extra CTAs of the backward's own grid, concurrently
+// The column role of a fused backward: dw / db summed by extra CTAs of the backward's own grid, concurrently
 // with the dx CTAs (blocks [0, gx)), so a training step is two launches and the dx CTAs carry no partial sums. The grid is launched
 // in thread-block clusters of K CTAs (gx a multiple of K): column CTA gx + K cr + k is rank k of the cluster of column range cr (CW
 // columns: LP = 16 lanes a row x V elements a lane, 16-byte loads; two row slots a warp) and sums the rows of group k (W x 2 x nrt

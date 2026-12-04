@@ -24,7 +24,8 @@ def _sms(index: int) -> int:
 @device_constant
 def num_sms(device: torch.device | int | str | None = None) -> int:
     """SM count of ``device`` (``None``: the current device)."""
-    return _sms(torch.cuda._get_device_index(device, optional=True))  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
+    # torch internal, on purpose
+    return _sms(torch.cuda._get_device_index(device, optional=True))  # pyright: ignore[reportPrivateImportUsage]
 
 
 #: CUDA device index -> compute capability (fixed per device: read once). ``torch.cuda.get_device_capability`` costs ~0.85 us a call

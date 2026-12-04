@@ -4,7 +4,7 @@
 // dir 0 bidirectional (T = 2d: t channel c < d outgoing from planes c, 2d + c; c >= d incoming from planes c, 2d + c), 1 outgoing,
 // 2 incoming (T = d: planes c, d + c).
 //
-// Why (2026-11-17, round 3 fifth pass): at L128 / L256 the cuBLAS products are 2.9-4.6 us launches that neither start before the
+// Why: at L128 / L256 the cuBLAS products are 2.9-4.6 us launches that neither start before the
 // front has ended nor let the output kernel start before they end, and the bidirectional module issues two of them. Here one launch
 // serves both directions, triggers its dependents at entry (k3g / wide_ln_stats launch as its CTAs retire) and is itself launched as a
 // programmatic dependent of k1w (barrier init, TMEM allocation and tensor-map prefetch overlap k1w's tail; griddepcontrol.wait
@@ -22,19 +22,21 @@
 
 using namespace sm100;
 
-// S90 part 5: the item is M128 x BN (128, or 256 when L % 256 == 0: A / B operand traffic per output element 25 % lower, the kernel is L2-bandwidth
-// bound at L >= 384), a stage's boxes (2 + BN / 64, 16 KB each) are issued by that many lanes of warp 0 (one thread issues ~one TMA per 600 clk).
+// S90 part 5: the item is M128 x BN (128, or 256 when L % 256 == 0: A / B operand traffic per output element 25 % lower, the kernel is
+// L2-bandwidth bound at L >= 384), a stage's boxes (2 + BN / 64, 16 KB each) are issued by that many lanes of warp 0 (one thread issues
+// ~one TMA per 600 clk).
 namespace ctr {
 
 constexpr int NTHR = 384, TOK = 128, BOX = TOK * 64 * 2;     // [128][64] bf16 = 16 KB
 constexpr int OSTW = 32 * 64 * 2;                             // per epilogue warp: one [32 rows][64 cols] box = 4 KB
 
-// NSV: stages of the ring (0: the default, 3 at BN 128 / 2 at BN 256). (n2 2026-11-18) L128 (K = 128: one stage an item) with more items than SMs
-// (D384 / D512, bidirectional D256: 384-512 items for 148 SMs; measured: D512 -2 %, D384 / bidirectional D256 -1 %; D256 with 256 items: +2 %, not
-// used): NSV 1 -- 99 KB of shared memory, two CTAs an SM (256 TMEM columns each), two items resident at once instead of one.
+// NSV: stages of the ring (0: the default, 3 at BN 128 / 2 at BN 256). (n2) L128 (K = 128: one stage an item) with more items than SMs
+// (D384 / D512, bidirectional D256: 384-512 items for 148 SMs; measured: D512 -2 %, D384 / bidirectional D256 -1 %; D256 with 256 items: +2
+// %, not used): NSV 1 -- 99 KB of shared memory, two CTAs an SM (256 TMEM columns each), two items resident at once instead of one.
 template <int BN, int NSV = 0>
 struct Cfg {
-  static constexpr int NB = 2 + BN / 64;                      // boxes of a stage: A 2, B 2 K halves x BN / 128 row boxes (K-major) or BN / 64 MN boxes
+  static constexpr int NB = 2 + BN / 64;                      // boxes of a stage: A 2, B 2 K halves x BN /
+                                                              // 128 row boxes (K-major) or BN / 64 MN boxes
   static constexpr int STG = NB * BOX;
   static constexpr int NST = NSV ? NSV : (BN == 128 ? 3 : 2);
   static constexpr int O_ST = 0, O_OUT = NST * STG, O_BAR = O_OUT + 8 * OSTW, SMEM = O_BAR + 256 + 1024;

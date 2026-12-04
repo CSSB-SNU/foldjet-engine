@@ -167,7 +167,8 @@ swa_ffn_fwd3_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
     // ------------------------------------------------------------------------------------------------ MMA issuer
     auto wdesc = [&](uint32_t base, int ks) { return desc_sw64(base + (ks >> 1) * 8192) + (uint64_t)((ks & 1) * 2); };
     auto bdesc = [&](uint32_t base, int ks) { return desc_k128(base + (ks >> 2) * KBLK) + (uint64_t)((ks & 3) * 2); };
-    const uint32_t slot[4] = {T_A, T_B, T_FF, T_ATT};                      // gate_a^T -> a cols, shift_f^T -> b, scale_f^T -> ffn, gate_f^T -> att
+    const uint32_t slot[4] = {T_A, T_B, T_FF, T_ATT};                      // gate_a^T -> a cols, shift_f^T -> b,
+                                                                           // scale_f^T -> ffn, gate_f^T -> att
     auto mod_one = [&](int T, int k) {
       const uint32_t st = su + O_ST + (T & 1) * STG;
 #pragma unroll
@@ -185,7 +186,8 @@ swa_ffn_fwd3_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
       }
       __syncwarp();
     }
-    for (int u = 0; u < 6; ++u) {                                          // Wu / Wd unit u -> TMEM (tcgen05.cp, 128 lanes x 32 B per K16 step)
+    for (int u = 0; u < 6; ++u) {                                          // Wu / Wd unit u -> TMEM (tcgen05.cp,
+                                                                           // 128 lanes x 32 B per K16 step)
       mbar_wait(&B.ufull[u], 0);
       tc_fence_after();
       if (elect_one()) {
@@ -347,7 +349,8 @@ swa_ffn_fwd3_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
         rs[wg * 16 + lane] = rsqrtf(ss * (1.f / C) + eps);
       }
       named_bar_sync(1 + wg, 128);
-      mbar_wait(&B.scfull, T & 1);                                         // scale_f is in the ffn columns (and a is read: y may overwrite it)
+      mbar_wait(&B.scfull, T & 1);                                         // scale_f is in the ffn columns (and
+                                                                           // a is read: y may overwrite it)
       TR2(T, 4);
       tc_fence_after();
       {

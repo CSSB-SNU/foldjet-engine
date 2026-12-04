@@ -1,8 +1,11 @@
-// wgrad.cuh -- the weight gradients of the AF3 local atom DiT block on A100 / sm_80 as one grouped split-M product: for every problem D = A^T B (A [M][Ka] and B [M][Kb] bf16, row strides lda / ldb;
-// D [Ka][Kb] fp32, the weight's [out][in] layout) -- the products every activation-by-gradient pair of the backward asks for -- in a single launch, each operand read once from DRAM.
-//   wgrad_kernel   a CTA computes a 128 x 128 tile of one problem over a range of rows (the split): 8 warps of 64 x 32, A and B tiles of 64 rows through a three-stage cp.async ring, both operands read
+// wgrad.cuh -- the weight gradients of the AF3 local atom DiT block on A100 / sm_80 as one grouped split-M product: for every problem D =
+// A^T B (A [M][Ka] and B [M][Kb] bf16, row strides lda / ldb; D [Ka][Kb] fp32, the weight's [out][in] layout) -- the products every
+// activation-by-gradient pair of the backward asks for -- in a single launch, each operand read once from DRAM.
+//   wgrad_kernel   a CTA computes a 128 x 128 tile of one problem over a range of rows (the split): 8 warps of 64 x 32, A and B tiles of 64
+//                  rows through a three-stage cp.async ring, both operands read
 //                  as transposed fragments (ldmatrix.trans); the partial sums go to ``part`` [split][problem slab], one writer per element
-//   wgrad_reduce   adds the splits in a fixed order (deterministic) into the weights' gradients, rounded to their dtype; plain copies (bias / LayerNorm-weight gradients) go through the same launch
+//   wgrad_reduce   adds the splits in a fixed order (deterministic) into the weights' gradients, rounded to their dtype; plain copies (bias
+//                  / LayerNorm-weight gradients) go through the same launch
 #pragma once
 #include "rows_layout.cuh"
 
@@ -74,7 +77,8 @@ __global__ void __launch_bounds__(256, 1) wgrad_kernel(const __grid_constant__ W
         ldsm_x4_trans(af[mt], sa + sw256(row, colch));
       }
 #pragma unroll
-      for (int np = 0; np < 2; ++np) {                                         // B fragments of the n tiles 2 np, 2 np + 1: kb 32 wn + 16 np ..
+      for (int np = 0; np < 2; ++np) {                                         // B fragments of the n tiles 2 np,
+                                                                               // 2 np + 1: kb 32 wn + 16 np ..
         const int row = 16 * ks + (lane & 7) + 8 * ((lane >> 3) & 1), colch = (32 * wn + 16 * np) / 8 + (lane >> 4);
         ldsm_x4_trans(bfg[np], sbb + sw256(row, colch));
       }

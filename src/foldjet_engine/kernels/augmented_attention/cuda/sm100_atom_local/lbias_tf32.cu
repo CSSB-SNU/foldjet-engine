@@ -154,7 +154,8 @@ local_bias_bwd_f32(const float* __restrict__ z, const void* __restrict__ wb, con
   }
 }
 
-// the sum of the per-block partials G[h, c] -> dgamma[c] = sum_h G[h, c] Wb[h, c] (fp32 [16]) and dWb[h, c] = G[h, c] gamma[c] (fp32 [4, 16])
+// the sum of the per-block partials G[h, c] -> dgamma[c] = sum_h G[h, c]
+// Wb[h, c] (fp32 [16]) and dWb[h, c] = G[h, c] gamma[c] (fp32 [4, 16])
 extern "C" __global__ void __launch_bounds__(64)
 local_bias_fin_f32(const float* __restrict__ part, int nb, const void* __restrict__ wb, const void* __restrict__ gamma,
                    float* __restrict__ dgamma, float* __restrict__ dwb, int is_bf16) {

@@ -1,4 +1,5 @@
-// transition_wide_sm80.cu -- torch bindings of the wide-width A100 (sm_80) Transition kernels (tw_kernels_sm80.cuh), on the current CUDA stream.
+// transition_wide_sm80.cu -- torch bindings of the wide-width A100 (sm_80)
+// Transition kernels (tw_kernels_sm80.cuh), on the current CUDA stream.
 //   ln_fwd       x [M, D] bf16 -> (xn bf16, stats [M, 2] f32 | [0])
 //   dual_swiglu  xn [M, K], wa, wb [H, K] -> h [M, H]
 //   gate_bwd     xn, wa, wb, dh [M, H] -> (dab [M, 2H] = dA | dB, h [M, H])
@@ -89,7 +90,8 @@ void dispatch_dual(int cfg, const a100::DualParams& p, bool gate, int epi, cudaS
   }
 }
 #ifdef MWE_SM120
-// forward with the LayerNorm folded into the epilogue (a = x, p.stats / cs / bias set); only configs 0 / 2 (the RTX 5090 tiles) are instantiated
+// forward with the LayerNorm folded into the epilogue (a = x, p.stats / cs
+// / bias set); only configs 0 / 2 (the RTX 5090 tiles) are instantiated
 template <class C>
 void launch_dual_ln(const a100::DualParams& p, cudaStream_t st) {
   const int hn = C::HPW * C::WN;
@@ -121,7 +123,8 @@ int hidden_per_cta(int cfg) {
 }
 int bk_of(int cfg) { return cfg == 3 || cfg == 7 ? 64 : 32; }
 
-// the tile configurations of gate_dh (dh GEMM + SwiGLU backward from the saved a | b):  <BM, HN (hidden units per CTA tile), WM, WN, stages, BK>
+// the tile configurations of gate_dh (dh GEMM + SwiGLU backward from the
+// saved a | b):  <BM, HN (hidden units per CTA tile), WM, WN, stages, BK>
 using DCfg0 = a100::DhCfg<128, 64, 2, 2, 4>;        // 4 warps of 64 x 32, two CTAs per SM (80 KB)
 using DCfg1 = a100::DhCfg<128, 128, 2, 2, 4>;       // 4 warps of 64 x 64, one CTA per SM (128 KB)
 using DCfg2 = a100::DhCfg<128, 128, 2, 4, 3>;       // 8 warps of 64 x 32, one CTA per SM
@@ -243,7 +246,8 @@ torch::Tensor ln_stats(torch::Tensor x, double eps) {
   return stats;
 }
 
-// h = SwiGLU(LN(x) [Wa; Wb]^T): the dual GEMM on x with wa / wb = bf16(gamma W) (``ln_fold_weights``), the LayerNorm folded into the epilogue (stats from ln_stats, cs / bias [2, H] f32)
+// h = SwiGLU(LN(x) [Wa; Wb]^T): the dual GEMM on x with wa / wb = bf16(gamma W) (``ln_fold_weights``),
+// the LayerNorm folded into the epilogue (stats from ln_stats, cs / bias [2, H] f32)
 torch::Tensor dual_swiglu_ln(torch::Tensor x, torch::Tensor stats, torch::Tensor cs, torch::Tensor bias, torch::Tensor wa, torch::Tensor wb, int64_t cfg, c10::optional<torch::Tensor> out_buf = c10::nullopt) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2 && x.scalar_type() == at::kBFloat16, "x: [M, K] bf16");
   TORCH_CHECK(wa.is_contiguous() && wb.is_contiguous() && wa.sizes() == wb.sizes() && wa.size(1) == x.size(1), "wa / wb: [H, K]");
@@ -348,7 +352,8 @@ std::vector<torch::Tensor> ln_bwd_impl(torch::Tensor dxn, torch::Tensor x, torch
                                        const float* dscale, const a100::Scale2* sj = nullptr) {
   TORCH_CHECK(dxn.is_cuda() && dxn.is_contiguous() && (dxn.scalar_type() == at::kFloat || dxn.scalar_type() == at::kBFloat16) && dxn.dim() == 2, "dxn: [M, D] f32 (bf16 rows: or bf16)");
   const bool dxb = dxn.scalar_type() == at::kBFloat16;
-  const bool has_dy = dy.numel() > 0;                                       // an empty dy: no residual branch (the bare LayerNorm + Linear backward)
+  const bool has_dy = dy.numel() > 0;                                       // an empty dy: no residual branch (the
+                                                                            // bare LayerNorm + Linear backward)
   TORCH_CHECK(x.is_contiguous() && dy.is_contiguous() && x.sizes() == dxn.sizes() && (!has_dy || dy.sizes() == dxn.sizes()), "x / dy: [M, D]");
   TORCH_CHECK(stats.is_contiguous() && stats.size(0) == dxn.size(0) && stats.scalar_type() == at::kFloat && gamma.scalar_type() == at::kFloat, "stats / gamma");
   TORCH_CHECK(adt == at::kFloat || adt == at::kBFloat16, "f32 / bf16 affine gradients");
@@ -413,8 +418,8 @@ std::vector<torch::Tensor> ln_bwd_impl(torch::Tensor dxn, torch::Tensor x, torch
 std::vector<torch::Tensor> ln_bwd(torch::Tensor dxn, torch::Tensor x, torch::Tensor stats, torch::Tensor gamma, torch::Tensor dy, at::ScalarType adt) {
   return ln_bwd_impl(dxn, x, stats, gamma, dy, adt, nullptr);
 }
-// the fp32 Transition: d_xn scaled by *dscale (fp32 [1]: the fp16 d_xn GEMM's output scale) inside the kernel, and the finalize launch also scales the
-// weight gradients in place (a *= sa, b *= sb: the fp16 weight-gradient GEMMs' output scales)
+// the fp32 Transition: d_xn scaled by *dscale (fp32 [1]: the fp16 d_xn GEMM's output scale) inside the kernel, and the finalize launch also
+// scales the weight gradients in place (a *= sa, b *= sb: the fp16 weight-gradient GEMMs' output scales)
 std::vector<torch::Tensor> ln_bwd_scaled(torch::Tensor dxn, torch::Tensor x, torch::Tensor stats, torch::Tensor gamma, torch::Tensor dy, at::ScalarType adt,
                                          torch::Tensor dscale, torch::Tensor a, torch::Tensor sa, torch::Tensor b, torch::Tensor sb) {
   TORCH_CHECK(x.scalar_type() == at::kFloat && dscale.is_cuda() && dscale.scalar_type() == at::kFloat && dscale.numel() >= 1, "ln_bwd_scaled: fp32 rows, fp32 scale");
@@ -426,8 +431,9 @@ std::vector<torch::Tensor> ln_bwd_scaled(torch::Tensor dxn, torch::Tensor x, tor
   return ln_bwd_impl(dxn, x, stats, gamma, dy, adt, dscale.data_ptr<float>(), &job);
 }
 
-// out = rn(rn(a w^T) + res); res may be an empty tensor (no residual). out_buf: a caller-owned contiguous [M, N] bf16 buffer to write into (a row block of
-// a larger output: transition_sm80 splits a call past one launch's rows and joins the blocks without a copy), else a fresh tensor
+// out = rn(rn(a w^T) + res); res may be an empty tensor (no residual). out_buf: a caller-owned contiguous [M, N] bf16 buffer to write into
+// (a row block of a larger output: transition_sm80 splits a call past one launch's rows and joins the blocks without a copy), else a fresh
+// tensor
 torch::Tensor gemm_res(torch::Tensor a, torch::Tensor w, torch::Tensor res, int64_t cfg, c10::optional<torch::Tensor> out_buf = c10::nullopt) {
   TORCH_CHECK(a.is_cuda() && a.is_contiguous() && a.dim() == 2 && a.scalar_type() == at::kBFloat16, "a: [M, K] bf16");
   TORCH_CHECK(w.is_contiguous() && w.dim() == 2 && w.size(1) == a.size(1) && w.scalar_type() == at::kBFloat16, "w: [N, K] bf16");
@@ -514,17 +520,20 @@ std::vector<torch::Tensor> grad_cast(torch::Tensor ab, torch::Tensor s) {
   return {out_ab, out_s};
 }
 
-// ===================================================================================================================== the fp32 Transition (fp16 operands at TF32's rounding)
-// fp32 activations: the bf16 structure (ln_fwd -> dual_swiglu -> gemm_res) on fp16 tensor cores with fp32 accumulation. fp16's 10-bit mantissa is TF32's, so each
-// operand is rounded as the TF32 path rounds it; the device scales keep every fp16 operand inside fp16's range (the sm_90a f32io scheme for the forward).
+// ===================================================================================================================== the fp32 Transition
+// (fp16 operands at TF32's rounding) fp32 activations: the bf16 structure (ln_fwd -> dual_swiglu -> gemm_res) on fp16 tensor cores with
+// fp32 accumulation. fp16's 10-bit mantissa is TF32's, so each operand is rounded as the TF32 path rounds it; the device scales keep every
+// fp16 operand inside fp16's range (the sm_90a f32io scheme for the forward).
 //   f32_forms        gamma, beta, Wa, Wb [H, D], Ws [D, H] fp32 -> (Wab16 [2H, D], Ws16 [D, H], Ws16^T [H, D] | [0], sc [8])
 //   ln_fwd_f32       x [M, D] fp32 -> (xn16 = fp16 xn / s_x, stats | [0])
 //   dual_swiglu_f16  xn16, Wa16, Wb16, sc -> h16 = fp16 silu(a) b / s_h
 //   gemm_res_f32     h16, Ws16, x, sc -> x + h Ws^T fp32 (split K over ``splits`` CTAs per tile and a reduction pass when splits > 1)
 //   dy_f16           dy fp32 -> (dy16 = fp16 dy / s_dy, bs [8])
-//   gate_f16         xn16, Wa16, Wb16, dy16, Ws16^T, sc, bs -> (dab16 = fp16 [dA | dB] / s_dab, h16)   (the GEMMs after it cuBLAS fp16 -> fp32)
-// ln_bwd takes fp32 x / dy (dx fp32); ln_bwd_scaled multiplies d_xn by a device scale and scales the weight gradients in its finalize launch.
-// Tile configs of the fp16 dual GEMMs: 0 / 2 as the bf16 dual_swiglu (Cfg0 / Cfg2), 12: 64 rows x 32 hidden units (few rows: twice the CTAs of Cfg2).
+//   gate_f16         xn16, Wa16, Wb16, dy16, Ws16^T, sc, bs -> (dab16 = fp16 [dA | dB] / s_dab, h16)
+//     (the GEMMs after it cuBLAS fp16 -> fp32)
+// ln_bwd takes fp32 x / dy (dx fp32); ln_bwd_scaled multiplies d_xn by a device scale and scales the weight gradients in its finalize
+// launch. Tile configs of the fp16 dual GEMMs: 0 / 2 as the bf16 dual_swiglu (Cfg0 / Cfg2), 12: 64 rows x 32 hidden units (few rows: twice
+// the CTAs of Cfg2).
 namespace {
 using Cfg12 = a100::DualCfg<64, 32, 2, 2, 4>;        // 4 warps of 32 x (16 a + 16 b)
 int f16_hidden_per_cta(int cfg) { return cfg == 12 ? Cfg12::HPW * Cfg12::WN : hidden_per_cta(cfg); }
@@ -574,7 +583,8 @@ std::vector<torch::Tensor> f32_forms(torch::Tensor gamma, torch::Tensor beta, to
   auto wab16 = torch::empty({2 * H, D}, f16), ws16 = torch::empty({D, H}, f16), wst16 = torch::empty({transposed ? H : 0, D}, f16);
   auto stream = at::cuda::getCurrentCUDAStream();
   C10_CUDA_CHECK(cudaMemsetAsync(st.data_ptr(), 0, 8 * sizeof(float), stream));
-  const int sb = std::max(1, std::min((int)((2 * H + 7) / 8), 4 * num_sms()));   // a warp per weight row (8 per block), at most 4 waves of blocks
+  const int sb = std::max(1, std::min((int)((2 * H + 7) / 8), 4 * num_sms()));   // a warp per weight row (8 per
+                                                                                 // block), at most 4 waves of blocks
   a100::f32_forms_stats_kernel<<<sb, 256, 0, stream>>>(cptr<float>(gamma), cptr<float>(beta), cptr<float>(wa), cptr<float>(wb), cptr<float>(ws), mptr<float>(st),
                                                        (int)D, (int)H);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -614,7 +624,8 @@ void scale_inplace(torch::Tensor t, torch::Tensor s) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ln_bwd_scaled without the weight-gradient scaling (``scale_inplace`` applies it, on the weight-gradient streams): d_xn scaled by *dscale inside the kernel only
+// ln_bwd_scaled without the weight-gradient scaling (``scale_inplace`` applies it,
+// on the weight-gradient streams): d_xn scaled by *dscale inside the kernel only
 std::vector<torch::Tensor> ln_bwd_dscaled(torch::Tensor dxn, torch::Tensor x, torch::Tensor stats, torch::Tensor gamma, torch::Tensor dy, at::ScalarType adt,
                                           torch::Tensor dscale) {
   TORCH_CHECK(x.scalar_type() == at::kFloat && dscale.is_cuda() && dscale.scalar_type() == at::kFloat && dscale.numel() >= 1, "ln_bwd_dscaled: fp32 rows, fp32 scale");
@@ -700,7 +711,8 @@ std::vector<torch::Tensor> gate_f16(torch::Tensor a, torch::Tensor wa, torch::Te
   return {dab, h};
 }
 
-// cfg: 0 / 2 / 3 as gemm_res; 11: 64 x 64 tiles (few rows). splits > 1: split K, the partials summed in order by split_res_kernel (with the residual and the scale)
+// cfg: 0 / 2 / 3 as gemm_res; 11: 64 x 64 tiles (few rows). splits > 1: split K, the
+// partials summed in order by split_res_kernel (with the residual and the scale)
 torch::Tensor gemm_res_f32(torch::Tensor a, torch::Tensor w, torch::Tensor res, torch::Tensor sc, int64_t cfg, int64_t splits) {
   const int64_t M = a.size(0), K = a.size(1), N = w.size(0);
   check_f16(a, M, K, "a: [M, K] fp16");

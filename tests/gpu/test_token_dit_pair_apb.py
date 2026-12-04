@@ -115,7 +115,8 @@ def test_apb_pair_bias_is_deterministic(dp) -> None:
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
 @pytest.mark.parametrize("dp", [256, 512])
 def test_wide_inference_bias_matches_the_ln_rows_route(dp) -> None:
-    """The hoisted bias of a 256 / 512-wide pair: the one-pass kernel against LN rows + cuBLAS (``_pair_bias_wide``), masked keys at -1e30."""
+    """The hoisted bias of a 256 / 512-wide pair: the one-pass kernel
+    against LN rows + cuBLAS (``_pair_bias_wide``), masked keys at -1e30."""
     from foldjet_engine.kernels.augmented_attention.cuda import apb
     from foldjet_engine.kernels.conditioned_transition.cuda import _pair_bias_wide
 

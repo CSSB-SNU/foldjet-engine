@@ -257,7 +257,8 @@ def serves(module, single, cond, pair, compute_dtype=None, extra=None):
     if pair.ndim != 4 or tuple(pair.shape[:3]) != (single.shape[1], single.shape[2], single.shape[2]):
         return False
     if single.shape[1] != 1 and not (
-        # B trunk_seeds, each its own pair: bf16, a pair per trunk_seed -- H100 the grouped-bias attention, B200 one B = 1 step per trunk_seed
+        # B trunk_seeds, each its own pair: bf16, a pair per trunk_seed -- H100 the grouped-bias attention, B200 one B = 1 step per
+        # trunk_seed
         # (``update``; the default options only)
         single.dtype is torch.bfloat16
         and pair.ndim == 4

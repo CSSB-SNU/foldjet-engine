@@ -1,5 +1,6 @@
-// Shared device helpers of the A100 (sm_80) norm kernels: LayerNorm / RMSNorm rows (norm_rows.cu), 3D RoPE and the fused QK-norm + RoPE (kernels/rope/cuda/sm80),
-// the RMSNorm + adaLN modulation (kernels/rmsnorm/cuda/sm80).  bf16 <-> fp32 conversions, 16-byte chunks of either dtype, sub-warp group reductions.
+// Shared device helpers of the A100 (sm_80) norm kernels: LayerNorm / RMSNorm rows (norm_rows.cu), 3D RoPE and the fused QK-norm + RoPE
+// (kernels/rope/cuda/sm80), the RMSNorm + adaLN modulation (kernels/rmsnorm/cuda/sm80).  bf16 <-> fp32 conversions, 16-byte chunks of
+// either dtype, sub-warp group reductions.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -20,8 +21,9 @@ __device__ __forceinline__ uint32_t pack_bf2(float a, float b) {
 }
 
 // ------------------------------------------------------------------------------------------------ 16-byte chunks of x / y / dy / dx
-// CE elements of T per 16-byte chunk: 8 for bf16, 4 for fp32.  Chunk loads / stores are plain loads and stores (the `.cs` evict-first hints cost 3 % on a streaming kernel in the sandbox).
-// `load_raw` keeps the chunk packed (4 registers for 8 bf16: half the live state of the floats), `unpack` widens it where it is used.
+// CE elements of T per 16-byte chunk: 8 for bf16, 4 for fp32.  Chunk loads / stores are plain loads and stores (the `.cs` evict-first hints
+// cost 3 % on a streaming kernel in the sandbox). `load_raw` keeps the chunk packed (4 registers for 8 bf16: half the live state of the
+// floats), `unpack` widens it where it is used.
 template <typename T> struct Chunk;
 template <> struct Chunk<bf> {
   static constexpr int CE = 8;
@@ -96,7 +98,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 }  // namespace norms
 
-// ------------------------------------------------------------------------------------------------ cp.async (sm_80): 16-byte global -> shared copies, bypassing L1
+// ------------------------------------------------------------------------------------------------
+// cp.async (sm_80): 16-byte global -> shared copies, bypassing L1
 namespace norms {
 __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gsrc) {
   const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
@@ -106,8 +109,8 @@ __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commi
 template <int NPENDING> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(NPENDING)); }
 }  // namespace norms
 
-// a hint to bring the line at `p` into L1 (no register is held): the weight / bias chunks of a wide row are read after the row's statistics, and without the hint every chunk's first
-// touch is a serial L2 round trip
+// a hint to bring the line at `p` into L1 (no register is held): the weight / bias chunks of a wide row are read after the row's
+// statistics, and without the hint every chunk's first touch is a serial L2 round trip
 namespace norms {
 __device__ __forceinline__ void prefetch_l1(const void* p) { asm volatile("prefetch.global.L1 [%0];\n" ::"l"(p)); }
 }  // namespace norms

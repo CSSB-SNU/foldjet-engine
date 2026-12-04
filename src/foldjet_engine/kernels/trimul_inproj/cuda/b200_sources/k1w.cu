@@ -44,17 +44,20 @@ constexpr int OSTW = 64 * 32 * 2;              // per-warp output box: [64 ch][3
 #define K1W_EARLY 1   // the first ring fills are issued by thread 0 at kernel entry (one-tile latency: L128 / L256)
 #endif
 #ifndef K1W_PDL
-#define K1W_PDL 1   // launched as a programmatic dependent: barrier init, tensor-map prefetch and the TMEM allocation overlap the previous kernel
+#define K1W_PDL 1   // launched as a programmatic dependent: barrier init, tensor-map
+                    // prefetch and the TMEM allocation overlap the previous kernel
 #endif
 #ifndef K1W_XKEEP
 #define K1W_XKEEP 24   // x stays in L2 for k3g / the backward (no evict-first hint) while it is at most this many MB
 #endif
 #ifndef K1W_TRIG
-#define K1W_TRIG 1   // launch_dependents at entry: the inference contraction (ctr.cu, a programmatic dependent) schedules its CTAs as k1w's retire
+#define K1W_TRIG 1   // launch_dependents at entry: the inference contraction (ctr.cu,
+                     // a programmatic dependent) schedules its CTAs as k1w's retire
 #endif
 #ifndef K1W_SPRE
-#define K1W_SPRE 1   // D > K1W_INSTAT: k1w_stats (the previous kernel, plain launch) triggers at entry and writes only mean / rstd, so k1w loads
-                     // x, the weights and the affine before griddepcontrol.wait; only the transform warps wait, before they read mean / rstd
+#define K1W_SPRE 1   // D > K1W_INSTAT: k1w_stats (the previous kernel, plain launch) triggers at entry and writes only mean / rstd, so k1w
+                     // loads x, the weights and the affine before griddepcontrol.wait; only the transform warps wait, before they read mean
+                     // / rstd
 #endif
 #ifndef K1W_NWS512
 #define K1W_NWS512 6   // D512 weight ring slots (8: 64 KB ops of 4 K-blocks)
@@ -165,7 +168,8 @@ __global__ void __launch_bounds__(NTHREADS, 1)
   const int cta = blockIdx.x, G = gridDim.x;
   const int n_local = tiles > cta ? (tiles - cta + G - 1) / G : 0;
   const uint64_t xhint = (long long)tiles * TOK * D * 2 <= ((long long)K1W_XKEEP << 20) ? EVICT_NORMAL : EVICT_FIRST;
-  // flags bit 15 (S90): the packed weights come as 3-D boxes of gw K-blocks (one TMA op per gw blocks: a TMA op costs ~600 clk per SM whatever its size up to ~64 KB, so the stream is 2-3x faster than one 16 KB box per block)
+  // flags bit 15 (S90): the packed weights come as 3-D boxes of gw K-blocks (one TMA op per gw blocks: a TMA op
+  // costs ~600 clk per SM whatever its size up to ~64 KB, so the stream is 2-3x faster than one 16 KB box per block)
   const int gw = (stats_out & 32768) ? ((stats_out >> 16) & 7) : 1;
   const int gsh = gw >> 1, gmk = gw - 1;   // gw is 1 or 2: shifts / masks, not integer divisions in the MMA and loader loops
 #if K1W_EARLY
@@ -256,7 +260,8 @@ __global__ void __launch_bounds__(NTHREADS, 1)
       for (int i = 0; i < n_local; ++i)
         for (int c = 0; c < NCH; ++c)
           for (int kb = 0; kb < KB; ++kb) {
-            if (gw > 1) {   // S90: grouped packed weights, one 3-D op per gw K-blocks (this loop visits every block; the op is issued at the group's first block)
+            if (gw > 1) {   // S90: grouped packed weights, one 3-D op per gw K-blocks (this loop
+                            // visits every block; the op is issued at the group's first block)
               if (q >= nw0 && (q & gmk) == 0 && (q >> gsh) % wnp == me) {
                 const int g = s >> gsh, row0 = c * 64;
                 mbar_wait(&B.w_empty[g], ph ^ 1);
@@ -588,7 +593,8 @@ __global__ void __launch_bounds__(NTHREADS, 1)
     // ------------------------------------------------------------------ gate epilogue (k1.cu): warp quarter q = tokens 32q..32q+31
     const int grp = (warp - 8) >> 2, q = warp & 3;
     const uint32_t stg = su + G_::O_OUT + (warp - 8) * OSTW;
-    const bool wst = SMJ == 0 && (stats_out & 16384) != 0;   // flags bit 14: 128-byte plane rows (pairs of warps share a [64 ch][64 tok] SW128 box)
+    const bool wst = SMJ == 0 && (stats_out & 16384) != 0;   // flags bit 14: 128-byte plane rows (pairs of
+                                                             // warps share a [64 ch][64 tok] SW128 box)
     const int pi = grp * 2 + (q >> 1), hq = q & 1;
     float fa[4] = {0.f, 0.f, 0.f, 0.f}, fm[4] = {0.f, 0.f, 0.f, 0.f};   // FOLD: rs and the pair mask of this thread's rows
     for (int i = 0; i < n_local; ++i) {
@@ -675,7 +681,8 @@ __global__ void __launch_bounds__(NTHREADS, 1)
         work(3, gb, pb);
         fence_async_smem();
         __syncwarp();
-        if (wst) {   // 128-byte plane rows: the pair of warps (tokens 64 pi .. 64 pi + 63) completes one [64 ch][64 tok] SW128 box; its first warp stores it
+        if (wst) {   // 128-byte plane rows: the pair of warps (tokens 64 pi .. 64 pi + 63)
+                     // completes one [64 ch][64 tok] SW128 box; its first warp stores it
           named_bar_sync(3 + 2 * pi, 64);
           if (hq == 0 && lane == 0) {
             tma_store_2d(&mplane, sm + G_::O_OUT + pi * 8192, row0 + q * 32, c * 64);
@@ -833,10 +840,12 @@ static void k1w_forward_impl(torch::Tensor x, torch::Tensor wl, torch::Tensor wl
     TORCH_CHECK(wl.size(1) == D && wl.stride(1) == 1 && (wl.stride(0) * 2) % 16 == 0, "k1w_forward: packed front [2P, D], unit column stride");
     mw.m[0] = tmap::make(wl.data_ptr(), bf, {(uint64_t)D, (uint64_t)(2 * P)}, {(uint64_t)wl.stride(0) * 2}, {64, 128}, CU_TENSOR_MAP_SWIZZLE_128B);
     mw.m[1] = mw.m[2] = mw.m[3] = mw.m[0];
-    // S90: the packed weights as 3-D boxes of gwh K-blocks of one chunk ([k in 64][row][k block], the slot layout of gwh consecutive 16 KB images), inference only (flags bit 15)
+    // S90: the packed weights as 3-D boxes of gwh K-blocks of one chunk ([k in 64][row][k
+    // block], the slot layout of gwh consecutive 16 KB images), inference only (flags bit 15)
     const char* gw_env = std::getenv("TRIMUL_K1W_GW");
     const int kbh = (int)(D / 64);
-    const int gw4 = (D == 256 && K1W_NWS256 % 4 == 0) || (D == 512 && K1W_NWS512 % 4 == 0);   // 64 KB ops where the ring holds whole groups of four
+    const int gw4 = (D == 256 && K1W_NWS256 % 4 == 0) || (D == 512 && K1W_NWS512 % 4 == 0);   // 64 KB ops where the ring
+                                                                                              // holds whole groups of four
     gwh = kbh % 2 == 0 ? 2 : 1;   // 3 and 4 K-blocks (> 32 KB tensor boxes) fault (part 11 / 12)
     gw3 = grid < 0 && gwh > 1 && !(gw_env != nullptr && gw_env[0] == '0');
     if (gw3) mw.m[2] = tmap::make(wl.data_ptr(), bf, {64, (uint64_t)(2 * P), (uint64_t)kbh}, {(uint64_t)wl.stride(0) * 2, 128}, {64, 128, (uint32_t)gwh}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -857,8 +866,8 @@ static void k1w_forward_impl(torch::Tensor x, torch::Tensor wl, torch::Tensor wl
                          CU_TENSOR_MAP_SWIZZLE_128B);
   }
   const int n2 = planes.dim() == 5 ? L * L : 0;   // 0: the [P, M] map as before
-  // S90: inference planes written as [64 ch][64 tok] SW128 boxes (128-byte rows; flags bit 14) instead of [64 ch][32 tok] SW64 boxes (64-byte
-  // rows). env TRIMUL_K1W_WST = 0 off (A/B)
+  // S90: inference planes written as [64 ch][64 tok] SW128 boxes (128-byte rows; flags bit 14) instead of [64 ch][32 tok] SW64 boxes
+  // (64-byte rows). env TRIMUL_K1W_WST = 0 off (A/B)
   const char* wst_env = std::getenv("TRIMUL_K1W_WST");
   const bool wst = grid < 0 && n2 == 0 && D <= 256 && !(wst_env != nullptr && wst_env[0] == '0');
   auto mp = n2 ? tmap::make_chmajor(planes, n2, 32u, 64, CU_TENSOR_MAP_SWIZZLE_64B)
@@ -875,25 +884,26 @@ static void k1w_forward_impl(torch::Tensor x, torch::Tensor wl, torch::Tensor wl
   float* mu = mean.has_value() ? mean->data_ptr<float>() : nullptr;
   float* rs = rstd.has_value() ? rstd->data_ptr<float>() : nullptr;
   const char* wr_env = std::getenv("TRIMUL_K1W_WRES");
-  // resident weights (bit 1) by default where they fit the ring (D <= 128: 2026-11-17 pass 8, eval -0.4 to -1.7 %, training equal);
+  // resident weights (bit 1) by default where they fit the ring (D <= 128: eval -0.4 to -1.7 %, training equal);
   // env TRIMUL_K1W_WRES = 0 off, 1 on (A/B)
   const int wr_mode = wr_env != nullptr ? wr_env[0] - '0' : 1;
   TORCH_CHECK(!fold || (mu != nullptr && rs != nullptr), "k1w_forward: the folded front writes mean / rstd");
   const int so = (((D <= K1W_INSTAT || fold) && mu != nullptr) ? 1 : 0) | (wr_mode == 1 ? 2 : 0) | (fold ? 4096 : 0) | (wst ? 16384 : 0) | (gw3 ? (32768 | (gwh << 16)) : 0);
   const char* np_env = std::getenv("TRIMUL_K1W_NP");
-  // two weight-issuing warps (flags bit 3) at D >= 256 (2026-11-17, round 3 eighth pass: D384 L128 eval -5 %, D256 L128 -2.6 %, D384 L768
+  // two weight-issuing warps (flags bit 3) at D >= 256 (D384 L128 eval -5 %, D256 L128 -2.6 %, D384 L768
   // -7 %; D <= 128 no gain); env TRIMUL_K1W_NP = 1 / 2 overrides (A/B)
   int so_np = (np_env != nullptr ? np_env[0] >= '2' : D >= 256) ? 8 : 0;
-  // 2026-11-18 pass 13: at D >= 256 a third weight issuer (warp 0 after its x stream; the kernel uses it only with one tile a CTA,
+  // At D >= 256 a third weight issuer (warp 0 after its x stream; the kernel uses it only with one tile a CTA,
   // i.e. L128) -- rotated A/B, mean of 6 captures: bidirectional D256 L128 51.3 -> 50.9 (with the transform split 50.0-50.5), D384
   // 56.9 -> 55.6, D512 78.3 -> 76.7, bidirectional D384 85.6 -> 83.8; five / seven issuers (+ the transform warps) no better.
   // env TRIMUL_K1W_NP = 1 / 2 / 3 / 5 / 7 overrides (A/B)
-  if (np_env != nullptr ? (np_env[0] >= '3' && np_env[0] <= '7') : (inf13 && D >= 256)) {   // 3: warp 0 after its x stream; 4-7: + the transform warps
+  if (np_env != nullptr ? (np_env[0] >= '3' && np_env[0] <= '7') : (inf13 && D >= 256)) {   // 3: warp 0 after its x stream;
+                                                                                            // 4-7: + the transform warps
     so_np |= 64 | ((np_env != nullptr ? np_env[0] - '0' : 3) << 8);
   }
   const char* ew_env = std::getenv("TRIMUL_K1W_EW");        // 1: no weight boxes in the entry fill (A/B; measured level, not used)
   if (ew_env != nullptr && ew_env[0] == '1') so_np |= 32;
-  // the transform split over warps 4-7 and 8-11 (flags bit 7; one tile a CTA, in-kernel statistics; 2026-11-18 pass 13: D256 L128
+  // the transform split over warps 4-7 and 8-11 (flags bit 7; one tile a CTA, in-kernel statistics; D256 L128
   // 38.8 -> 38.3, bidirectional 50.9 -> 50.5 on top of the third issuer; D128 level). NOT used by default: the two-half statistics
   // change the bits, and a batch of samples (several tiles a CTA, no split) must give each sample's bits. env TRIMUL_K1W_TS = 1 (A/B)
   const char* ts_env = std::getenv("TRIMUL_K1W_TS");
@@ -907,8 +917,8 @@ static void k1w_forward_impl(torch::Tensor x, torch::Tensor wl, torch::Tensor wl
 }
 
 
-// rf3 < 0: off. RoseTTAFold3's length factor f on the left projection (accumulator side): rf3 > 0 the constant f, rf3 == 0 f = bf16(1 / max(n, 1)),
-// n the kept tokens of tokmask [L] (counted in the kernel); the planes of the left chunks are bf16(sigmoid(g) (f p)).
+// rf3 < 0: off. RoseTTAFold3's length factor f on the left projection (accumulator side): rf3 > 0 the constant f, rf3 == 0 f = bf16(1 /
+// max(n, 1)), n the kept tokens of tokmask [L] (counted in the kernel); the planes of the left chunks are bf16(sigmoid(g) (f p)).
 void k1w_forward(torch::Tensor x, torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor wrg,
                  c10::optional<torch::Tensor> tokmask, c10::optional<torch::Tensor> mean,
                  c10::optional<torch::Tensor> rstd, torch::Tensor gamma, torch::Tensor beta, torch::Tensor planes, int64_t grid,

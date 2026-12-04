@@ -1,6 +1,6 @@
-"""R17 (FoldJet): ``PoolAtoms`` trains -- the kernels' backward (cuda: H100 sm_90a / A100 sm_80; triton) equals the gradient of the reference
-statement in float64 up to bf16 rounding, is bitwise reproducible (no atomics, although random atom indices repeat), and a mask that requires
-grad is refused."""
+"""R17 (FoldJet): ``PoolAtoms`` trains -- the kernels' backward (cuda: H100 sm_90a / A100 sm_80; triton) equals the gradient of the
+reference statement in float64 up to bf16 rounding, is bitwise reproducible (no atomics, although random atom indices repeat), and a mask
+that requires grad is refused."""
 
 import pytest
 import torch
@@ -47,7 +47,8 @@ def test_pool_atoms_backward(backend: str, length: int, samples: int) -> None:
     assert gold is not None
     err = (got.double() - gold).abs().max() / gold.abs().max()
     assert err < 8e-3, f"{backend}: relative error {err:.3e}"
-    # the untouched rows (no gathered slot) and the relu's zero side: zeros, up to an fp32 cancellation of two equal slot terms (fma rounding, ~1e-9)
+    # the untouched rows (no gathered slot) and the relu's zero side: zeros,
+    # up to an fp32 cancellation of two equal slot terms (fma rounding, ~1e-9)
     assert float(got[gold == 0].abs().max()) <= 1e-6 * float(gold.abs().max())
 
 

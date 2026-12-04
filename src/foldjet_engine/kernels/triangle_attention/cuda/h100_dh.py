@@ -54,7 +54,8 @@ QUERY_TILE_128_MIN = 384
 
 #: inference of 64-channel heads on the wgmma core (h100_sources/triattn_d64_sm90.cu: fp16 operands and scores, two pair rows per CTA share
 #: the bias tile, TMA) for L a multiple of 128 from this length on, else the mma.sync core.  2.5.13 candidate (cand/ta-d64): the fp16 core
-#: replaced the bf16-operand / fp32-softmax wgmma core (2.5.12), core alone 1.18-1.44x faster (L 512-2048; see docs/h100/triangle_attention.md)
+#: replaced the bf16-operand / fp32-softmax wgmma core (2.5.12), core alone 1.18-1.44x faster (L 512-2048; see
+#: docs/h100/triangle_attention.md)
 D64_WGMMA_MIN = 128
 
 
@@ -165,7 +166,8 @@ def train_core(proj, bias, n_head, d, scale):
 TRAIN_WGMMA = True
 
 
-#: pair rows one CTA of the query-side backward takes (1 or 2): the rows' dS tiles are summed in shared memory before the bf16 dbias plane is
+#: pair rows one CTA of the query-side backward takes (1 or 2): the rows' dS tiles are summed in shared memory before the bf16 dbias plane
+#: is
 #: written, so the planes (written, then read back by the sum) are 1 / BWD_Q_ROWS of one plane per pair row
 BWD_Q_ROWS = 2
 

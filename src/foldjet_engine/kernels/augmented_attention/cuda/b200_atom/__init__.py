@@ -34,6 +34,8 @@ The cubins are built on first use by the newest nvcc here that knows sm_100a (``
 (``augmented_attention.cuda.sm100.driver``) on torch's current stream, CUDA-graph capturable.
 """
 
+# history: docs/version_history/kernels.augmented_attention.cuda.b200_atom.md
+
 from __future__ import annotations
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -115,8 +117,9 @@ KERNELS = {
     "condb": ("cond_bwd", "atom_cond_bwd_sm100", _SMEM, True),
 }
 
-#: The B200 variant path's forward builds (Boltz-2 / RoseTTAFold3 / Chai-1 on ``integrations/local_dit_b200``, 2026-11-17), loaded apart
-#: (``atom_kernel``): ``-DIDENT=1`` Chai-1's identity AdaLN tables, ``-DKQLN=1`` RoseTTAFold3's flat q / k LayerNorm, ``-DPARS=1`` the parallel
+#: The B200 variant path's forward builds (Boltz-2 / RoseTTAFold3 / Chai-1 on ``integrations/local_dit_b200``), loaded apart
+#: (``atom_kernel``): ``-DIDENT=1`` Chai-1's identity AdaLN tables, ``-DKQLN=1`` RoseTTAFold3's flat q / k LayerNorm, ``-DPARS=1`` the
+#: parallel
 #: schedule (RoseTTAFold3, Chai-1), ``-DUP=1`` Boltz-2's up-gated SwiGLU
 KERNELS_VAR = {
     "cond_id": ("cond_fwd", "atom_cond_fwd_sm100", _SMEM, True, ("IDENT=1", "PF=1")),
@@ -151,16 +154,18 @@ KERNELS_ESM = {
     "pre_rms_raw_rope": ("pre_fwd", "atom_pre_fwd_sm100", _SMEM, True, ("CROSS=1", "PARALLEL=1", "RMS=1", "RAWSC=1", "QKROPE=1")),
     "post_rms_raw": ("post_fwd", "atom_post_fwd_sm100", _SMEM, True, ("RMS=1", "RAWSC=1", "RES3=1")),
 }
-#: ... and the backward builds of ESMFold2's training block (``-DRMS=1``: RMSNorm backward, raw scales and gates), loaded apart (``KERNELS_ESM_TRAIN``)
+#: ... and the backward builds of ESMFold2's training block (``-DRMS=1``: RMSNorm backward, raw scales and gates), loaded apart
+#: (``KERNELS_ESM_TRAIN``)
 KERNELS_ESM_TRAIN = {
     "trg_rms": ("tr_bwd_gate", "atom_tr_bwd_gate_sm100", _SMEM, True, ("RMS=1",)),
     "postb_rms": ("post_bwd", "atom_post_bwd_sm100", _SMEM, True, ("RMS=1",)),
     "prebxp_rms": ("pre_bwd", "atom_pre_bwd_sm100", _SMEM, True, ("CROSS=1", "PARALLEL=1", "RMS=1")),
-    # round 3 part 7 (2026-11-17): the AdaLNs with the raw scale tables (``-DRAWSC=1``: (1 + s) in fp32, one rounding), forward and backward
+    # the AdaLNs with the raw scale tables (``-DRAWSC=1``: (1 + s) in fp32, one rounding), forward and backward
     "pre_rms_raw": ("pre_fwd", "atom_pre_fwd_sm100", _SMEM, True, ("CROSS=1", "PARALLEL=1", "RMS=1", "RAWSC=1")),
     "postb_rms_raw": ("post_bwd", "atom_post_bwd_sm100", _SMEM, True, ("RMS=1", "RAWSC=1")),
     "prebxp_rms_raw": ("pre_bwd", "atom_pre_bwd_sm100", _SMEM, True, ("CROSS=1", "PARALLEL=1", "RMS=1", "RAWSC=1")),
-    # ... and the projection kernel with the q / k norm + rotary that also saves the raw q | k (``-DQKSAVE=1``: local_esm_qkrope's launch removed)
+    # ... and the projection kernel with the q / k norm + rotary that also saves the raw q | k (``-DQKSAVE=1``: local_esm_qkrope's launch
+    # removed)
     "pre_rms_raw_rope_save": ("pre_fwd", "atom_pre_fwd_sm100", _SMEM, True, ("CROSS=1", "PARALLEL=1", "RMS=1", "RAWSC=1", "QKROPE=1", "QKSAVE=1")),
 }
 
@@ -966,7 +971,7 @@ KERNELS_FUSED32 = {
     "post_hw": ("fused_tf32", "atom_post_f16t", 229632, ("TU64=1", "F16=1", "PRE1R=1", "POST1R=1")),
     "post_rms_hw": ("fused_tf32", "atom_post_f16t", 229632, ("RMS=1", "TU64=1", "F16=1", "PRE1R=1", "POST1R=1")),
 }
-#: ... and their B200 variant-path builds (2026-11-17): RoseTTAFold3's flat q / k LayerNorm (pre), the parallel schedule and Boltz-2's
+#: ... and their B200 variant-path builds: RoseTTAFold3's flat q / k LayerNorm (pre), the parallel schedule and Boltz-2's
 #: up-gated SwiGLU (post)
 KERNELS_FUSED32_VAR = {
     "pre_kq": ("fused_tf32", "atom_pre_tf32", 229632, ("KQLN=1",)),
@@ -1033,7 +1038,7 @@ def _nfull(tiles, nsm_):
 
 
 def _quarters(var: str) -> bool:
-    """The fused kernels' quarter units when the quarters of every tile fit one wave (round 3 part 5, 2026-11-17): ``atom_post_tf32``
+    """The fused kernels' quarter units when the quarters of every tile fit one wave: ``atom_post_tf32``
     32-row units, ``atom_pre_tf32`` 64-row x 256-column units. MW_LD5_PQ=0 / MW_LD5_PRQ=0 turn them off (A / B measurements)."""
     import os
 
@@ -1302,7 +1307,8 @@ def post32(o, g, s, so, s2, b2, st, wo, wu, ws, eps=1e-5, nfull=None, rms=False,
         (grid, 1, 1),
         (384, 1, 1),
         _tm16(hp[0], (64, 128)) if hp is not None else _tm32(wo, (32, 128)),
-        _tm16(hp[1], (64, 64 if up else 128)) if hp is not None else _tm32(wu, (32, (64 if tr else 192) if up else 128 if tr else 256)),  # (up: the [Wa_q; Wb_q; Wu_q] quarter pack [768, 128]; tr: halves)
+        # (up: the [Wa_q; Wb_q; Wu_q] quarter pack [768, 128]; tr: halves)
+        _tm16(hp[1], (64, 64 if up else 128)) if hp is not None else _tm32(wu, (32, (64 if tr else 192) if up else 128 if tr else 256)),
         _tm16(hp[2], (64, 128)) if hp is not None else _tm32(ws, (32, 128)),
         o,
         g,

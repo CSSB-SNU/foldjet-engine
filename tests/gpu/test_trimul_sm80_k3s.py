@@ -1,6 +1,6 @@
-"""A100 (sm_80) TriMul D64 inference output stage: the 64-token single-stage ``k3s_kernel`` gives the same output bits as the k3w ZPRE form it
-replaces (the same MMAs in the same k order per element, the same two-pass LayerNorm_out statistics), at hidden width 64 and 128, both directions,
-the RoseTTAFold3 variant, padded inputs (the measurers' masks)."""
+"""A100 (sm_80) TriMul D64 inference output stage: the 64-token single-stage ``k3s_kernel`` gives the same output bits as the k3w ZPRE form
+it replaces (the same MMAs in the same k order per element, the same two-pass LayerNorm_out statistics), at hidden width 64 and 128, both
+directions, the RoseTTAFold3 variant, padded inputs (the measurers' masks)."""
 
 import copy
 
@@ -51,8 +51,8 @@ def test_k3s_bitwise_k3w(cls, d_hidden, outgoing: bool, length: int) -> None:
 @pytest.mark.parametrize("length", [640, 1536])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_k1t_bitwise_k1w64(outgoing: bool, length: int) -> None:
-    """The hidden-128 front in one CTA per token tile (``k1t_kernel``; 2 ring slots below L 1536, 3 from it) gives the output bits of the two-group
-    persistent ``k1w64_kernel``."""
+    """The hidden-128 front in one CTA per token tile (``k1t_kernel``; 2 ring slots below L 1536, 3 from it) gives the output bits of the
+    two-group persistent ``k1w64_kernel``."""
     from foldjet_engine.kernels.trimul_inproj.cuda import sm80_wide
 
     ext = sm80_wide._ext()

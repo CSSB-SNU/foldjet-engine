@@ -1,13 +1,15 @@
-// pwa_ln_v_sm80.cuh -- MSA pair-weighted averaging forward, the value projection: LayerNorm of the MSA rows and v = y Wv^T, written HEAD-MAJOR
+// pwa_ln_v_sm80.cuh -- MSA pair-weighted averaging forward, the value
+// projection: LayerNorm of the MSA rows and v = y Wv^T, written HEAD-MAJOR
 //
 //   y[s, j, :]            = bf16( LN(m[s, j, :]) )                          fp32 statistics, affine
-//   v[h, j, s * C + c]    = bf16( y[s, j, :] . Wv[h * C + c, :] )           [8, L, S C]: for one (h, j) the S x C values are one contiguous run
+//   v[h, j, s * C + c]    = bf16( y[s, j, :] . Wv[h * C + c, :] )           [8, L, S C]: for one (h, j) the S x C values are one contiguous
+//                                                                           run
 //
-// so that the contraction over the keys is a plain batched GEMM o[h] = w[h] v[h] (cuBLAS: [L x L] . [L x S C]).  A CTA owns 128 consecutive MSA rows
-// of one token j (8 warps x 16 rows) and loops over tiles (persistent: Wv is staged once per CTA).  The rows arrive by cp.async (double-buffered, swizzled): the
-// LayerNorm runs on the A fragments (ldmatrix, quad shuffles) and leaves y in registers as the A fragments of the projection (mma.sync, B = Wv's rows, K-major
-// already), per head a [16 x C] accumulator; the bf16 results are staged as [128 rows][8 C] and stored as 16-byte vectors along the (s, c) runs.  Training keeps the
-// LayerNorm statistics (mean, rstd) per token.
+// so that the contraction over the keys is a plain batched GEMM o[h] = w[h] v[h] (cuBLAS: [L x L] . [L x S C]).  A CTA owns 128 consecutive
+// MSA rows of one token j (8 warps x 16 rows) and loops over tiles (persistent: Wv is staged once per CTA).  The rows arrive by cp.async
+// (double-buffered, swizzled): the LayerNorm runs on the A fragments (ldmatrix, quad shuffles) and leaves y in registers as the A fragments
+// of the projection (mma.sync, B = Wv's rows, K-major already), per head a [16 x C] accumulator; the bf16 results are staged as [128
+// rows][8 C] and stored as 16-byte vectors along the (s, c) runs.  Training keeps the LayerNorm statistics (mean, rstd) per token.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -38,8 +40,9 @@ template <int D, int C> struct LnVCfg {
   static_assert(SMEM <= 166912, "sm_80 shared memory");
 };
 
-// the staged output tile [128 rows][8 C] (rows of NCO 16-byte chunks): the accumulator fragments are written by 8 consecutive rows at one chunk (those 8 rows must fall on 8 different
-// 4-bank groups) and read back by 8 lanes = 64 / C rows x C / 8 consecutive chunks (those must too): the 3 low bits of the row, rotated so that the rows of one read take the high key bits
+// the staged output tile [128 rows][8 C] (rows of NCO 16-byte chunks): the accumulator fragments are written by 8 consecutive rows at one
+// chunk (those 8 rows must fall on 8 different 4-bank groups) and read back by 8 lanes = 64 / C rows x C / 8 consecutive chunks (those must
+// too): the 3 low bits of the row, rotated so that the rows of one read take the high key bits
 template <int NCO, int C> DEVI uint32_t swzo(uint32_t row, uint32_t chunk) {
   constexpr int LC = C == 32 ? 2 : (C == 16 ? 1 : 0), LR = 3 - LC;
   const uint32_t key = ((row & ((1u << LR) - 1u)) << LC) | ((row >> LR) & ((1u << LC) - 1u));
@@ -157,7 +160,8 @@ __global__ void __launch_bounds__(256, 1) pwa_ln_v_kernel(const LnVParams p) {
     }
     __syncthreads();
     // ---- stores: for each head, the CTA's 128 rows x C values are one contiguous run of v[h][j]
-    // element (h, row j, MSA row s0 + t, channel 8 pc) is at ((h ns + sp) L + j) kp C + (s0 + t - sp kp) C + 8 pc: the tile's base once, then h strides and u * 8 (u = t C / 8 + pc)
+    // element (h, row j, MSA row s0 + t, channel 8 pc) is at ((h ns + sp) L + j) kp C + (s0 +
+    // t - sp kp) C + 8 pc: the tile's base once, then h strides and u * 8 (u = t C / 8 + pc)
     const int sp = (int)__umulhi((uint32_t)s0, kpm);
     __nv_bfloat16* const vbase = p.v + (((long)sp * p.L + j) * p.kp + (s0 - sp * p.kp)) * C;
     const long hstr = (long)p.ns * p.L * p.kp * C;

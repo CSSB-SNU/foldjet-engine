@@ -46,7 +46,8 @@ def _build(suffix: str, gencode: str):
     )
 
 
-#: the A100 build (``adaln_sm80``) and the GeForce RTX 5090 one (``adaln_sm120``, the same sources for sm_120a); ``_ext`` loads the current card's
+#: the A100 build (``adaln_sm80``) and the GeForce RTX 5090 one (``adaln_sm120``, the same sources for sm_120a); ``_ext`` loads the current
+#: card's
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
 
@@ -67,7 +68,8 @@ def blocks_for(rows: int, width: int, device: torch.device) -> int:
     return max(1, min(-(-rows // ROWS_PER_BLOCK[width]), 8 * _sm_count(index)))
 
 
-#: the warp-per-row kernels (``adaln_rows.cuh``): warps (rows) per block, and blocks per SM of the column-sum kernels (each block leaves one row of the partial buffer)
+#: the warp-per-row kernels (``adaln_rows.cuh``): warps (rows) per block, and blocks per SM of the column-sum kernels (each block leaves one
+#: row of the partial buffer)
 WARPS_PER_BLOCK = 4
 WARP_BLOCKS_PER_SM = 4
 
@@ -178,7 +180,8 @@ ATOM_FWD_PREFETCH_CFG, ATOM_FWD_PREFETCH_ROWS, ATOM_FWD_SMALL_ROWS = (
     2,
     24576,
     8192,
-)  # the forward's config 2 (8 warps x 1 CTA / SM + the cp.async prefetch of the next tile) from this many rows on, and below the small count
+# the forward's config 2 (8 warps x 1 CTA / SM + the cp.async prefetch of the next tile) from this many rows on, and below the small count
+)
 
 
 def atom_supported(x: torch.Tensor, cond: torch.Tensor) -> bool:
@@ -210,7 +213,9 @@ def atom_fwd(
     if cfg is None or cfg < 0:
         cfg = (
             ATOM_FWD_PREFETCH_CFG if (m >= ATOM_FWD_PREFETCH_ROWS or m < ATOM_FWD_SMALL_ROWS) else 0
-        )  # a warp with a second tile in sight prefetches it; at 8192 .. 24575 rows one tile a warp: two CTAs of 8 warps hide the latency better; at 5120 rows (the registry's N = 1024, A = 5) the prefetch kernel is 12.9 against 13.7 us, level with Triton's 12.9
+        # a warp with a second tile in sight prefetches it; at 8192 .. 24575 rows one tile a warp: two CTAs of 8 warps hide the latency
+        # better; at 5120 rows (the registry's N = 1024, A = 5) the prefetch kernel is 12.9 against 13.7 us, level with Triton's 12.9
+        )
     _ext().adaln_atom_fwd(x, cond, lnw, ws, wb, sb, y, xst, cst, float(eps_x), float(eps_c), cfg)
     return y, xst, cst
 

@@ -205,9 +205,9 @@ def test_grouped_refresh_then_replay_is_eager_on_the_new_fold_set(token_key, ato
 
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) path")
 def test_grouped_fold_count_change_is_a_new_signature_and_stale():
-    """Another fold count is another graph: ``signature`` of the static tensors differs, and a graph captured on 5 folds whose static tensors
-    now hold 3 folds' layout (re-pointed in place with ``set_``) refuses the refresh (``StaleStaticInputs``). The graph is not replayed after that: it
-    reads the 5-fold storage the tensors no longer hold."""
+    """Another fold count is another graph: ``signature`` of the static tensors differs, and a graph captured on 5 folds whose static
+    tensors now hold 3 folds' layout (re-pointed in place with ``set_``) refuses the refresh (``StaleStaticInputs``). The graph is not
+    replayed after that: it reads the 5-fold storage the tensors no longer hold."""
     from foldjet_engine.capture import StaleStaticInputs, clear_weight_caches, signature
 
     step = GroupedStep("protenix", "protenix", 160)

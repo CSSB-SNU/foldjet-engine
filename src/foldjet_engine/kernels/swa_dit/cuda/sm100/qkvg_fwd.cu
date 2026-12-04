@@ -124,7 +124,8 @@ swa_qkvg_fwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
     }
   } else if (warp >= 4) {
     pdl_wait();                                                            // the row threads store Q / K / V / G
-    // ------------------------------------------------------------------------------------------------ row threads: warpgroup wg = column half
+    // ------------------------------------------------------------------------------------------------
+    // row threads: warpgroup wg = column half
     const int wg = (warp - 4) >> 2, role = wg + 1;                         // role 1 / 2: heads 0-1 / 2-3, x channels 0-63 / 64-127
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     const int sp = (int)r / AT, at = (int)r % AT;

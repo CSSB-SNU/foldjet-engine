@@ -142,7 +142,7 @@ __global__ void __launch_bounds__(256) lnpart_sum_kernel(const float* __restrict
 }  // namespace wide
 
 #ifndef WLS_PDL
-#define WLS_PDL 1   // B200: ln_stats as a programmatic dependent of the contraction, triggering k3w at entry (2026-11-17)
+#define WLS_PDL 1   // B200: ln_stats as a programmatic dependent of the contraction, triggering k3w at entry
 #endif
 bool wide_ln_stats_pdl(const __nv_bfloat16* t, float* mo, float* ro, int M, int H, float eps, bool wide);   // below (B200 part)
 // mean / rstd [M] over the H channels of channel-major t [H, M]
@@ -211,15 +211,15 @@ inline void wa_launch(void (*kernel)(KArgs...), int grid, Args... args) {
 // bidirectional module keeps the four front matrices column-major), one element per thread, into one buffer:
 //   [wl | wlg | wr | wrg] row-major [R, D] each (k1w), w1 [4R, D] packed (b7m / b7g: chunk c = 64 gate rows, then 64 value rows, of
 //   the P = 2R planes [left | right]), wpp [D, R] (k3g: columns in its TMEM K order), wg [D, D], wp [D, R] (b1s / b1g),
-//   wpf [D, R] = bf16(Wp g_o) (b1s / b1g's LN_out-folded projection, 2026-11-17: ONE rounding of the stored parameter times g_o; the
+//   wpf [D, R] = bf16(Wp g_o) (b1s / b1g's LN_out-folded projection: ONE rounding of the stored parameter times g_o; the
 //   kernels formed it as bf16(bf16(Wp) g_o) before, a second rounding of every weight that the backward's sums over L^2 tokens carry
 //   coherently -- the D64 / D128 YELLOW weight gradients).
 // R = P / 2 = the contraction width h. Rounding: round to nearest even, as torch's cast.
 // RoseTTAFold3 (rf3 != 0): W_l is the reference's W_l * f, f = bf16(1 / max(n, 1)) the sample's length factor (n its kept tokens: the
 // token mask tm [tl], or tl without one), formed here: v = bf16(float(W_l) * f) as the reference's product then cast; f is also written
-// to fout (grad_reduce scales dW_l by it). (2026-11-17: the factor's ~7 launches -- mask sum, casts, reciprocal, the weight product --
+// to fout (grad_reduce scales dW_l by it). (the factor's ~7 launches -- mask sum, casts, reciprocal, the weight product --
 // and the uncached forms per call become this one launch.)
-// Row dropout (n8 > 0, 2026-11-17 part 3): blocks past the forms' also turn the reference's uniform draw dr (torch.rand, bf16) into the
+// Row dropout (n8 > 0): blocks past the forms' also turn the reference's uniform draw dr (torch.rand, bf16) into the
 // row-dropout scale dout = bf16(float(r > pb) * inv) -- drop_scale_kernel's arithmetic, 8 elements per thread -- so a training call
 // runs one launch for its forms and its dropout scale (the forms' cache misses once per step) instead of two.
 struct FormSrc { const void* p[6]; long long s0[6], s1[6]; int f32[6]; const float* go; const bool* tm; int tl; int rf3; float* fout;
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(256) forms_kernel(FormSrc s, int R, int D, __n
       const int i = ((int)blockIdx.x - fb) * 256 + threadIdx.x;
       if (i >= s.n8) return;
       const __nv_bfloat16 one = __float2bfloat16_rn(s.dinv), zero = __float2bfloat16_rn(0.f);
-      if (s.philox) {   // the draw itself (philox_rand_bf16: torch.rand's bits), no r tensor (2026-11-17 part 6: one launch fewer);
+      if (s.philox) {   // the draw itself (philox_rand_bf16: torch.rand's bits), no r tensor (one launch fewer);
         // one element per thread (n8 = n here): eight Philox blocks per thread made the four draw CTAs the forms launch's tail
         const auto seeds = at::cuda::philox::unpack(s.rng);
         reinterpret_cast<__nv_bfloat16*>(s.dout)[i] = philox_rand_bf16(std::get<0>(seeds), std::get<1>(seeds), i, s.pstride) > s.pb ? one : zero;
@@ -319,13 +319,13 @@ __global__ void __launch_bounds__(256) forms_kernel(FormSrc s, int R, int D, __n
   out[eo] = v;
 }
 
-// (2026-11-18, training part 8) forms_kernel's work with the draw made in it (philox), no RoseTTAFold3 factor, the D64 / D128 layout
+// forms_kernel's work with the draw made in it (philox), no RoseTTAFold3 factor, the D64 / D128 layout
 // (skip 0), on a FEW 1024-thread blocks with a grid stride: the training front k1wt (launched just before it, running
 // concurrently) needs whole SMs (512 threads, the register file), so this launch stays on the SMs k1wt leaves free and both run at
 // once. It is launched right after k1wt (which waited for the work before it, then triggered): it does NOT wait at entry (it reads the
 // parameters and the RNG scalars only, both older than k1wt's wait) and waits at its end, so its completion implies k1wt's (the
 // contraction after it is an ordinary launch). Per element the same arithmetic as forms_kernel.
-// mode (2026-11-18, training part 12): 0 the above (k1wt first). 1 wait-first: the forms launch BEFORE the one-launch training forward
+// mode: 0 the above (k1wt first). 1 wait-first: the forms launch BEFORE the one-launch training forward
 // tft (from the fp32 masters), which reads only ds of it, at its epilogue: wait at entry, then trigger. 2 chain: the forms launch AFTER
 // tft (tft = the first kernel, a programmatic dependent waiting at entry, triggering at entry so this launch runs beside it on the SMs
 // it leaves free). cnt[0] / cnt[1] are monotonic counters shared with tft: this launch draws ds first and adds 1 a block to cnt[0]
@@ -443,7 +443,8 @@ __global__ void __launch_bounds__(256) fold_prep_t_kernel(const T* __restrict__ 
 #endif
 constexpr int kGrU = GR_U;   // (#pragma unroll takes a constant expression, not a macro)
 #ifndef GR_W
-#define GR_W 16   // (16, 2026-11-17: D64 training L128 69.8 -> 67.7 us, D128 bidirectional L128 149.7 -> 145.5 / 150.2 us; 32 slower) grad_reduce warps per block (each sums every GR_W-th partial of the block's 128 outputs)
+#define GR_W 16   // (16: D64 training L128 69.8 -> 67.7 us, D128 bidirectional L128 149.7 -> 145.5 / 150.2 us; 32
+                  // slower) grad_reduce warps per block (each sums every GR_W-th partial of the block's 128 outputs)
 #endif
 __global__ void __launch_bounds__(32 * GR_W) grad_reduce_kernel(const float* __restrict__ pf, int nf, const float* __restrict__ lo, int nl,
                                                            const float* __restrict__ pw, int ns, const float* __restrict__ li, int nc,
@@ -520,7 +521,7 @@ __global__ void __launch_bounds__(256) drop_scale_kernel(const uint4* __restrict
 
 
 // ------------------------------------------------------------------------------------------------------------ ln_stats (PDL)
-// ln_stats_kernel (above, shared with the H100) as a programmatic dependent (2026-11-17): waits for the contraction, then lets k3w
+// ln_stats_kernel (above, shared with the H100) as a programmatic dependent: waits for the contraction, then lets k3w
 // launch at once, so k3w's set-up and its t / x / weight loads run during this pass (k3w waits for it before reading mu / rstd).
 // The same arithmetic in the same order as ln_stats_kernel (bitwise the same statistics).
 template <int H, int TPL>
@@ -582,7 +583,7 @@ __global__ void __launch_bounds__(256) ln_stats_pdl_kernel(const __nv_bfloat16* 
 }
 
 // ------------------------------------------------------------------------------------------------- graph RNG prologue writer
-// (2026-11-17 part 6; shared since part 7) A CUDA-graph replay that holds a Philox draw first refreshes the generator's two graph-owned
+// (shared) A CUDA-graph replay that holds a Philox draw first refreshes the generator's two graph-owned
 // int64 scalars with two aten::fill_ launches (CUDAGeneratorState::replay_prologue: seed, then offset). The scalars of a graph holding
 // this file's draw are registered at capture with the ONE B200 writer (kernels/_graph_rng_sm100.cu, shared with TriangleAttention's
 // drop_scale): it serves both fills with one programmatic launch. Its function table comes in once per load (trimul_graph_rng_api).
@@ -665,7 +666,8 @@ void trimul_forms(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::
   }
   const int total = 8 * R * D + 3 * D * R + D * D;
   TORCH_CHECK(R % 64 == 0 && out.is_contiguous() && out.scalar_type() == torch::kBFloat16 && out.numel() == total);
-  // drop_r / drop_out (bf16, contiguous, numel % 8 == 0): the row-dropout scale of the draw drop_r in the same launch (drop_scale's operands)
+  // drop_r / drop_out (bf16, contiguous, numel % 8 == 0): the row-dropout
+  // scale of the draw drop_r in the same launch (drop_scale's operands)
   s.dr = nullptr; s.dout = nullptr; s.pb = 0.f; s.dinv = 0.f; s.n8 = 0;
   if (drop_r.has_value()) {
     TORCH_CHECK(drop_out.has_value() && drop_r->is_contiguous() && drop_out->is_contiguous() && drop_r->scalar_type() == torch::kBFloat16 &&
@@ -676,7 +678,8 @@ void trimul_forms(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::
   }
   s.philox = 0; s.pstride = 0;
   if (drop_philox) {
-    // the draw inside this launch (forms_kernel's philox branch): the default generator's counter reserved here as torch.rand(n) reserves it
+    // the draw inside this launch (forms_kernel's philox branch): the default
+    // generator's counter reserved here as torch.rand(n) reserves it
     TORCH_CHECK(!drop_r.has_value() && drop_out.has_value() && drop_out->is_cuda() && drop_out->is_contiguous() &&
                 drop_out->scalar_type() == torch::kBFloat16 && drop_out->numel() % 8 == 0 && drop_out->numel() > 0,
                 "trimul_forms: drop_philox needs drop_out bf16 contiguous, numel % 8 == 0, and no drop_r");
@@ -685,9 +688,9 @@ void trimul_forms(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::
     s.philox = 1;
     philox_reserve(drop_out->numel(), drop_out->device(), &s.rng, &s.pstride);
   }
-  if (gs_blocks > 0) {   // (part 8) on gs_blocks 1024-thread blocks, beside k1wt (forms_gs_kernel)
+  if (gs_blocks > 0) {   // on gs_blocks 1024-thread blocks, beside k1wt (forms_gs_kernel)
     TORCH_CHECK(drop_philox && !s.rf3, "trimul_forms: gs_blocks needs the philox draw and no RoseTTAFold3 factor");
-    // gs_mode (part 12): 0 beside k1wt, 1 wait-first before tft, 2 after tft (chain; gs_cnt: tft's int32 [>= 2] counters)
+    // gs_mode: 0 beside k1wt, 1 wait-first before tft, 2 after tft (chain; gs_cnt: tft's int32 [>= 2] counters)
     TORCH_CHECK(gs_mode >= 0 && gs_mode <= 2 && (gs_mode != 2 || (gs_cnt.has_value() && gs_cnt->is_cuda() && gs_cnt->numel() >= 2 &&
                                                                     gs_cnt->scalar_type() == torch::kInt32)),
                 "trimul_forms: gs_mode 0 / 1 / 2 (2 with the int32 counters)");
@@ -700,7 +703,7 @@ void trimul_forms(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// (part 12) load forms_gs_kernel's module now (CUDA lazy loading): the chain launches it while tft runs and spins on it, and a
+// load forms_gs_kernel's module now (CUDA lazy loading): the chain launches it while tft runs and spins on it, and a
 // first launch that loads the module waits for the running kernel -- measured: the first chain step's two spins never met
 void trimul_forms_gs_preload() {
   static bool done = false;
@@ -710,11 +713,11 @@ void trimul_forms_gs_preload() {
   done = true;
 }
 
-// The D256-512 training's bf16 weight casts in one launch (2026-11-17; was six torch casts plus the packed-W1 / Wg concatenation of the
+// The D256-512 training's bf16 weight casts in one launch (was six torch casts plus the packed-W1 / Wg concatenation of the
 // input-gradient GEMM, four cat / two copy launches per backward): out bf16 [8 R D + D D + D R] = [wl | wlg | wr | wrg] [R, D] row-major,
 // W1 packed [4R, D] (as trimul_forms) directly followed by wg [D, D] (the [4R + D, D] operand of dxn = dcat [W1; Wg]), wp [D, R].
 // Values: round to nearest even of the stored parameter, exactly torch's .to(bf16).
-// (S90 2026-11-18) drop_out (bf16 [rows, cols], numel % 8 == 0), drop_p: the row-dropout scale of torch.rand's draw made in the same
+// (S90) drop_out (bf16 [rows, cols], numel % 8 == 0), drop_p: the row-dropout scale of torch.rand's draw made in the same
 // launch (forms_kernel's philox branch, as trimul_forms) -- the D256-512 training call's ds without its own two RNG-state fills, the
 // rand launch and the drop_scale launch.
 void wide_forms(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor wrg, torch::Tensor wg, torch::Tensor wp,
@@ -756,7 +759,7 @@ void grad_reduce(torch::Tensor pf, int64_t nf, torch::Tensor lo, int64_t nl, tor
   const int total = 4 * R * D + D * D + D * R + 2 * D + 2 * R;
   TORCH_CHECK(out.numel() == total, "grad_reduce: out size");
   TORCH_CHECK(R % 64 == 0 && D % 64 == 0 && total % 128 == 0);
-  // skip_o (2026-11-17 part 6): the output-side regions were summed by b7m's extra CTAs; only the pw blocks and the li blocks here
+  // skip_o: the output-side regions were summed by b7m's extra CTAs; only the pw blocks and the li blocks here
   const int nb = skip_o ? (4 * R * D + 2 * D) / 128 : total / 128;
   wa_launch<32 * GR_W>(grad_reduce_kernel, nb,
       pf.data_ptr<float>(), (int)nf, lo.data_ptr<float>(), (int)nl, pw.data_ptr<float>(), (int)ns, li.data_ptr<float>(), (int)nc, R, D,
@@ -787,7 +790,7 @@ void wide_fold_prep(torch::Tensor wp, torch::Tensor go, torch::Tensor bo, torch:
 }
 
 // ============================================================================================ wide training: gradient pack, column sums
-// (B200 only, 2026-11-17)
+// (B200 only)
 namespace wide {
 // The D256-512 backward's ten parameter gradients written once, in parameter order, into one fp32 buffer
 // [4 R D (wl, wlg, wr, wrg) | D D (wg) | D R (wp) | D (g_i) | D (b_i) | R (g_o) | R (b_o)] (the D64 / D128 grad_reduce layout):
@@ -837,7 +840,7 @@ __global__ void __launch_bounds__(1024) colsum32_kernel(const float* __restrict_
   }
 }
 
-// (S90 2026-11-18) the wide backward's three per-block partial tables (gate_bwd's r0 / r1, lnout_bwd's dg_o / db_o, lnin_bwd's dg_i / db_i)
+// (S90) the wide backward's three per-block partial tables (gate_bwd's r0 / r1, lnout_bwd's dg_o / db_o, lnin_bwd's dg_i / db_i)
 // reduced in ONE launch at the backward's end, instead of one colsum32 launch after each producer (three launches of 2-7 us each: 16-64
 // blocks walking up to 1000 rows). A (tile = 32 columns of one table) x (row split) grid; each block sums its rows in a fixed order
 // (warp w: rows w, w + 32, ...; the 32 warp sums in warp order), the LAST block of a tile (an arrival counter, zeroed by the gate_bwd
@@ -894,7 +897,8 @@ void wide_colsum(const float* part, float* out, int R, int C, cudaStream_t st) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The three partial tables of the wide backward -> their column sums (colsum3_kernel); cnt: [256 zeroed words | scratch], rs the row splits.
+// The three partial tables of the wide backward -> their column sums
+// (colsum3_kernel); cnt: [256 zeroed words | scratch], rs the row splits.
 void wide_colsum3(torch::Tensor pg, torch::Tensor po, torch::Tensor pi, torch::Tensor og, torch::Tensor oo, torch::Tensor oi, torch::Tensor cnt,
                   int64_t S) {
   using namespace wide;

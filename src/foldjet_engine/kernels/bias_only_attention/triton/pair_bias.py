@@ -22,6 +22,8 @@ registered (64 rows per program, swept once on an H100, ``docs/records/portable_
 what it ran.
 """
 
+# history: docs/version_history/kernels.bias_only_attention.triton.pair_bias.md
+
 from __future__ import annotations
 
 import functools
@@ -39,7 +41,7 @@ from foldjet_engine.kernels._tf32 import tf32_dot
 
 def _bwd_warps(c: int) -> int:
     """Warps of the backward program: 4, or 8 from 256 channels on -- its [64, C] row block, d xhat and the [16, C] dW' accumulator spill
-    at 4 warps there (H100, R = 4 x 512^2, 16 outputs, 2026-10-29: C 256 bf16 1611 -> 582 us, fp32 2588 -> 1040 us; C 128 stays at 4: 249
+    at 4 warps there (H100, R = 4 x 512^2, 16 outputs: C 256 bf16 1611 -> 582 us, fp32 2588 -> 1040 us; C 128 stays at 4: 249
     against 395 us)."""
     return 8 if c >= 256 else 4
 
@@ -84,7 +86,7 @@ def _ln_bias_fwd_kernel(
     mean = tl.sum(x, axis=1) / C
     xc = x - mean[:, None]
     rstd = tl.rsqrt(tl.sum(xc * xc, axis=1) / C + eps)
-    xh = xc * rstd[:, None]  # fp32: the logits are exact fp32 (user rule 2026-11-19; a bf16 xh / W lost peptide bonds)
+    xh = xc * rstd[:, None]  # fp32: the logits are exact fp32 (user rule; a bf16 xh / W lost peptide bonds)
     hh = tl.arange(0, NP)
     w = tl.load(W + hh[:, None] * C + cols[None, :], mask=(hh < N)[:, None], other=0.0).to(tl.float32)
     if (

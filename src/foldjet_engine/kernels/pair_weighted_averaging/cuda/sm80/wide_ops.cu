@@ -1,9 +1,12 @@
-// wide_ops.cu -- the A100 (sm_80) MSA pair-weighted averaging at the BIG width (d_msa 256, 8 heads x 32, IntelliFold2; integrations/pwa_wide_sm80.py):
-// the layout / gate kernels between the cuBLAS GEMMs. Every GEMM of the path is cuBLAS; these four kernels move the 64-byte head runs between
-// the natural layout of the projections and the head-major layout of the key contractions, the gate fused into the moves:
+// wide_ops.cu -- the A100 (sm_80) MSA pair-weighted averaging at the BIG width (d_msa 256, 8 heads x 32, IntelliFold2;
+// integrations/pwa_wide_sm80.py): the layout / gate kernels between the cuBLAS GEMMs. Every GEMM of the path is cuBLAS; these four kernels
+// move the 64-byte head runs between the natural layout of the projections and the head-major layout of the key contractions, the gate
+// fused into the moves:
 //
-//   natural      x[s, j, h * 32 + c]      rows (s, j) of the projections ([S L, ld]: vg = y [Wv; Wg]^T has ld 512, v at columns 0.., g at 256..)
-//   head-major   x[h, j, s * 32 + c]      [8, L, S 32]: for one (h, j) the S x 32 values are one run, so o = w v, dv = w^T do and dw = do v^T are
+//   natural      x[s, j, h * 32 + c]      rows (s, j) of the projections ([S L, ld]: vg = y [Wv; Wg]^T has ld 512, v at columns 0.., g at
+//                                         256..)
+//   head-major   x[h, j, s * 32 + c]      [8, L, S 32]: for one (h, j) the S x 32 values are one run, so o = w v, dv = w^T do and dw = do
+//                                         v^T are
 //                                         plain batched GEMMs (M = L, N or K = S 32)
 //
 //   to_hm      v natural -> head-major                                       (forward: the contraction's B operand)
@@ -50,7 +53,8 @@ __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x))
 // natural row (s, j) chunk k (16 bytes: head k / 4, channels 8 (k % 4)..) <-> head-major element offset
 __device__ __forceinline__ long hm_off(int s, int j, int k, int S, int L) { return (((long)(k >> 2) * L + j) * S + s) * C + (k & 3) * 8; }
 
-// to_hm / from_hm: one CTA per head-major run block (h, j): its S x 4 chunks, contiguous on the head-major side, 64-byte segments on the other
+// to_hm / from_hm: one CTA per head-major run block (h, j): its S x 4
+// chunks, contiguous on the head-major side, 64-byte segments on the other
 __global__ void __launch_bounds__(256) to_hm_k(const bf16* __restrict__ src, long ld, bf16* __restrict__ dst, int S, int L) {
   const int h = blockIdx.x / L, j = blockIdx.x - h * L;
   uint4* d = reinterpret_cast<uint4*>(dst) + (long)blockIdx.x * S * 4;
@@ -103,8 +107,8 @@ __global__ void __launch_bounds__(256) gate_bwd_k(const bf16* __restrict__ du, c
   *reinterpret_cast<uint4*>(dvg + (long)row * ldd + gcol + k * 8) = pack8(b);
 }
 
-// Inference, the pair side in one pass: logits[r, h] = bf16( bf16(LN(z[r, :])) . Wb[h, :] ), one warp per pair row of 512 channels (16 per lane),
-// two-pass statistics, the normalised values rounded to bf16 as the module's LayerNorm output before the 8 dot products (fp32).
+// Inference, the pair side in one pass: logits[r, h] = bf16( bf16(LN(z[r, :])) . Wb[h, :] ), one warp per pair row of 512 channels (16 per
+// lane), two-pass statistics, the normalised values rounded to bf16 as the module's LayerNorm output before the 8 dot products (fp32).
 constexpr int DZ = 512;
 // one row: the lane's 16 channels (8 lane + e, 256 + 8 lane + e) -> its head's logit (lanes with lane % 4 == 0 store it)
 __device__ __forceinline__ void pl_row(const uint4 (&raw)[2], const __nv_bfloat162 (&wr)[2][4][H], const float (*sg)[32], const float (*sb)[32], int lane,
@@ -210,8 +214,8 @@ __global__ void __launch_bounds__(256, MINB) pair_logits_k(const bf16* __restric
   }
 }
 
-// The softmax over the keys: w[h, i, :] = softmax_j(mask_j ? logits[i L + j, h] : bf16 min) (fp32, as F.softmax on the module's bf16 logits after
-// masked_fill with the dtype's min: a row with every key masked is uniform), one warp per (h, i) row, written bf16 [8, L, L].
+// The softmax over the keys: w[h, i, :] = softmax_j(mask_j ? logits[i L + j, h] : bf16 min) (fp32, as F.softmax on the module's bf16 logits
+// after masked_fill with the dtype's min: a row with every key masked is uniform), one warp per (h, i) row, written bf16 [8, L, L].
 __global__ void __launch_bounds__(256) softmax_k(const bf16* __restrict__ logits, const uint8_t* __restrict__ mask, bf16* __restrict__ w, int L) {
   const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (row >= H * L) return;

@@ -313,7 +313,8 @@ CUtensorMap maphm(const torch::Tensor& t, long A, long B, long S) {   // [A][B][
   uint32_t bdim[5] = {D, AT, 1, 1, SP};
   return encode(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 5, t.data_ptr(), gdim, gstride, bdim, CU_TENSOR_MAP_SWIZZLE_64B);
 }
-CUtensorMap mapmod(const torch::Tensor& t, long rows) {   // [rows][24 blocks][32] fp32 viewed as (32 ch, rows, 24 blocks) -> box (32, AT, 8)
+CUtensorMap mapmod(const torch::Tensor& t, long rows) {   // [rows][24 blocks][32] fp32 viewed as (32
+                                                          // ch, rows, 24 blocks) -> box (32, AT, 8)
   uint64_t gdim[3] = {32, (uint64_t)rows, 24}; uint64_t gstride[2] = {6 * C * 4, 128};
   uint32_t bdim[3] = {32, AT, 8};
   return encode(CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 3, t.data_ptr(), gdim, gstride, bdim, CU_TENSOR_MAP_SWIZZLE_128B);

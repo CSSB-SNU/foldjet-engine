@@ -25,7 +25,8 @@ using namespace s100;
 constexpr int C = 128, AT = 32;
 constexpr int KBLK = 4096;                                                 // [32 rows][64] bf16, SW128
 constexpr int T_ = 2 * KBLK;                                               // one [32][128] tile
-// Wmod[256:768] | Wo (first: staging slot B) | q -> q1 | g -> gated | o -> out | h (2 tiles) (q .. first h tile: staging slot A) | c -> a -> y
+// Wmod[256:768] | Wo (first: staging slot B) | q -> q1 | g -> gated | o
+// -> out | h (2 tiles) (q .. first h tile: staging slot A) | c -> a -> y
 constexpr int O_WM = 0, O_WO = 4 * 32768, O_Q = O_WO + 2 * 16384, O_G = O_Q + T_, O_O = O_G + T_, O_H = O_O + T_, O_CT = O_H + 2 * T_, O_Y = O_CT;
 constexpr int O_RED = O_CT + T_, O_RS = O_RED + 2 * 4 * 16 * 4, O_BAR = O_RS + 2 * 16 * 4;
 constexpr int SMEM = O_BAR + 256;
@@ -128,7 +129,8 @@ swa_ffn_fwd1t_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
     TRP(4, lane == 0);
     mbar_wait(&B.cfull, 0);
     tc_fence_after();
-    if (elect_one()) {                                                     // gate_a^T -> a cols, shift_f^T -> b, scale_f^T -> ffn, gate_f^T -> att
+    if (elect_one()) {                                                     // gate_a^T -> a cols, shift_f^T -> b,
+                                                                           // scale_f^T -> ffn, gate_f^T -> att
       const uint32_t slot[4] = {T_A, T_B, T_FF, T_ATT};
 #pragma unroll
       for (int k = 0; k < 4; ++k)
@@ -137,7 +139,8 @@ swa_ffn_fwd1t_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
       tc_commit(&B.modfull);
     }
     __syncwarp();
-    for (int u = 0; u < 6; ++u) {                                          // Wu / Wd unit u -> TMEM (tcgen05.cp, 128 lanes x 32 B per K16 step)
+    for (int u = 0; u < 6; ++u) {                                          // Wu / Wd unit u -> TMEM (tcgen05.cp,
+                                                                           // 128 lanes x 32 B per K16 step)
       mbar_wait(&B.ufull[u], 0);
       tc_fence_after();
       if (elect_one()) {

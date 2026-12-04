@@ -1,6 +1,6 @@
-"""H100: the experimental FP8-compute K1 (``h100_b200style_fp8.K1_F8C``, opt-in): K1 projects the e4m3-cast LayerNorm output with e4m3 weights. The module
-stays inside the e4m3 error of the fp32 reference (planes plus operands: about 6 % of the update), the planes inside 6 % of the fp32 planes, and the flag off
-is the plain e4m3-plane route."""
+"""H100: the experimental FP8-compute K1 (``h100_b200style_fp8.K1_F8C``, opt-in): K1 projects the e4m3-cast LayerNorm output with e4m3
+weights. The module stays inside the e4m3 error of the fp32 reference (planes plus operands: about 6 % of the update), the planes inside 6 %
+of the fp32 planes, and the flag off is the plain e4m3-plane route."""
 
 from __future__ import annotations
 

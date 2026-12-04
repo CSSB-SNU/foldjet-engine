@@ -5,7 +5,8 @@
 //
 //   xn8  = e4m3(LN(x) sx)                          F8G1: written to its own 32 KB buffer (x stays resident for the residual: no x reload)
 //   per hidden chunk j (32 units):
-//     [A|B] = xn8 [Wa8_j; Wb8_j]^T                  SS m64n64k32 e4m3 x 8          (F8G1 = 0: the 2.5.12 bf16 SS m64n64k16 x 16 over bf16 xn)
+//     [A|B] = xn8 [Wa8_j; Wb8_j]^T                  SS m64n64k32 e4m3 x 8          (F8G1 = 0: the 2.5.12 bf16 SS m64n64k16 x 16 over bf16
+//                                                                                  xn)
 //     h8_j  = e4m3(silu(A ca) B cb)                 ca = 1 / (sx s1), cb = ca sh: the C fragment IS the k32 e4m3 A fragment (K permutation)
 //     acc  += h8_j Ws8_j^T                          RS m64n256k32 e4m3 x 1         (Ws8 K-major [256 d][32 hs] per chunk, 32B swizzle)
 //   out = bf16(x + acc co)                         co = 1 / (sh s2)
@@ -42,7 +43,8 @@ using namespace tmn; using namespace tmn::sm90;
 #endif
 
 constexpr int D_ = 256, H_ = MW_N * 256, HS = 32, NCH = H_ / HS, ROWS = 128, WGR = 64;
-// slot: [Wa_j; Wb_j] (64 rows; e4m3: 2 K-slabs x [64][128 B] = 16 KB, bf16: 4 K-quarters x [64][128 B] = 32 KB), then Ws8_j [256 d][32 B] 8 KB
+// slot: [Wa_j; Wb_j] (64 rows; e4m3: 2 K-slabs x [64][128 B] = 16 KB,
+// bf16: 4 K-quarters x [64][128 B] = 32 KB), then Ws8_j [256 d][32 B] 8 KB
 constexpr int F_W2 = F8G1 ? 16384 : 32768;
 constexpr int F_SLOT = F_W2 + 8192;
 constexpr int NSLOT = WSLOTS;
@@ -354,8 +356,8 @@ void expect(bool ok, const char* what) {
 }
 }  // namespace
 
-// x [M, 256] bf16 (M a multiple of 128); w1 [H/32*64, 256] (chunk j = [Wa_j (32 rows); Wb_j (32 rows)], K natural): F8G1 uint8 (e4m3) | bf16;
-// w2 Ws8 [256, H] uint8 (e4m3, K permuted); scales float[>= 4] = {sx, ca, cb, co}; peak float[1] (atomicMax of max |h sh| as bits).
+// x [M, 256] bf16 (M a multiple of 128); w1 [H/32*64, 256] (chunk j = [Wa_j (32 rows); Wb_j (32 rows)], K natural): F8G1 uint8 (e4m3) |
+// bf16; w2 Ws8 [256, H] uint8 (e4m3, K permuted); scales float[>= 4] = {sx, ca, cb, co}; peak float[1] (atomicMax of max |h sh| as bits).
 torch::Tensor transition_fp8_d256_fwd(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta, torch::Tensor w1, torch::Tensor w2,
                                       torch::Tensor scales, torch::Tensor peak, double eps) {
   const int64_t M = x.size(0);

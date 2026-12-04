@@ -15,8 +15,8 @@
 // one S^T / dP^T -- so X(it + 1) loads during the softmax of it) and two Y slots of MN-major q 28 KB | MN-major dO 28 KB | LSE | D (58 KB;
 // a Y slot doubles as its sample's dK / dV staging once the sample's MMAs are done: 16 warps x 2 KB), barriers: 209152 B. TMEM: 512 of
 // 512 columns. Registers (<= 120, 544 threads): 32 dbias per thread, the band cells in quarters of 8. The bias is read per sample from
-// global memory (__ldg, the 32 lanes on 32 consecutive keys of one row: 128-B coalesced, L1 / L2 resident; holding it in 32 registers spilled):
-// log2 domain, -inf on invalid keys, 0 outside the windows.
+// global memory (__ldg, the 32 lanes on 32 consecutive keys of one row: 128-B coalesced, L1 / L2 resident; holding it in 32 registers
+// spilled): log2 domain, -inf on invalid keys, 0 outside the windows.
 // Threads: 17 warps: 16 P / dS warps (one key row per thread), warp 16 issues the TMA loads (lane 0) and the MMAs (whole warp,
 // elect_one). Each warp drains its 32 x 16 piece of dK or dV through its staging with a TMA store (the first chunk, whose start row is
 // negative, with plain 16-byte stores).
@@ -58,7 +58,8 @@ local_attn_dkv_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_const
                     const float* __restrict__ qp, const float* __restrict__ kp, const float* __restrict__ vp, const float* __restrict__ dop, const float* __restrict__ lsep, const float* __restrict__ ddp, int sN, int sA, int dN, int dA) {
   extern __shared__ __align__(1024) uint8_t sm[];
   __shared__ int sred[32];
-  __shared__ int sofs[2][512];                                       // per thread: its dbias offset (-1: none), its edge partial offset (registers: at the cap)
+  __shared__ int sofs[2][512];                                       // per thread: its dbias offset (-1: none), its
+                                                                     // edge partial offset (registers: at the cap)
   const uint32_t su = smem_u32(sm);
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + O_BAR);
   uint64_t *fullX = bars, *emptyX = bars + 1, *fullY = bars + 2, *yempty = bars + 4, *sready = bars + 6, *tready = bars + 7, *dready = bars + 8;
@@ -91,11 +92,13 @@ local_attn_dkv_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_const
   const int r = 32 * qd + lane, key = kb + r;
   const int wq = W0 + qdb + qt;                                      // this warp's band quarter = one window, queries 32 wq ..
   const bool wok = wq >= 0 && wq < nwin;
-  // this CTA's window (its cells and dbias); the others' cells are masked: a moved window in a clipped-window CTA, an unmoved one in an edge CTA
+  // this CTA's window (its cells and dbias); the others' cells are masked:
+  // a moved window in a clipped-window CTA, an unmoved one in an edge CTA
   const bool wmine = SPE == 0 ? wok : edge ? wok && slide_mine_x(jc, wq, nr) : wok && !slide_moved(wq, nr);   // (group 1 may reach past nwin)
   const int rr = key - (edge ? kb : 32 * wq - KOFF);                 // the key's column in window wq's 128 keys (0..127)
   const bool kok = key >= 0 && key < N && (kmask == nullptr || kmask[key]);
-  const bool bok = wmine && kok;                                      // read the bias; else -inf (invalid key, not this CTA's) or 0 (no such window)
+  const bool bok = wmine && kok;                                      // read the bias; else -inf (invalid key,
+                                                                      // not this CTA's) or 0 (no such window)
   const float bfill = wok ? -INFINITY : 0.f;
   const float* bsrc = gbias + (((size_t)h * nwin + (wok ? wq : 0)) * WQ) * WK + (bok ? rr : 0);
   if (!ctl) {
@@ -210,7 +213,8 @@ local_attn_dkv_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_const
         tmem_st8(tl + C_S + x0 + 8 * qq, sv);
         tmem_st8(tl + C_DP + x0 + 8 * qq, dv);
       }
-      if (qt < 3) {                                                  // out-of-band columns of this quadrant: [0, 32 qd) U [32 qd + 128, 224)
+      if (qt < 3) {                                                  // out-of-band columns of this quadrant:
+                                                                     // [0, 32 qd) U [32 qd + 128, 224)
         tmem_st16z(tl + C_S + z0); tmem_st16z(tl + C_S + z0 + 16);
         tmem_st16z(tl + C_DP + z0); tmem_st16z(tl + C_DP + z0 + 16);
       }
@@ -224,7 +228,8 @@ local_attn_dkv_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_const
         tmem_ld16(tl + (qt < 2 ? C_DK + 16 * qt : C_DV + 16 * (qt - 2)), v);
         tmem_wait_ld();
         const float sc = qt < 2 ? QSCALE : 1.f;
-        if (edge) {    // fp32 partial [group][A][head][dK 32 | dV 32 channels][128 keys] (lslide.cu adds it): coalesced across the lanes (keys)
+        if (edge) {    // fp32 partial [group][A][head][dK 32 | dV 32 channels][128
+                       // keys] (lslide.cu adds it): coalesced across the lanes (keys)
           float* d = spart + (size_t)sofs[1][tid] + (size_t)it * NH * 64 * KR;
 #pragma unroll
           for (int j = 0; j < 16; ++j) d[j * KR] = __uint_as_float(v[j]) * sc;

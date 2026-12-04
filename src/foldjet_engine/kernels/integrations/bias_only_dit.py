@@ -41,7 +41,8 @@ from foldjet_engine.kernels._key_len import kernel_mask
 D, DC, DP = 768, 384, 128
 #: the conditioning widths on H100 (the conditioning LayerNorm rows are built for both; the table GEMMs take any width): 384, and 768
 DCS_H100 = (384, 768)
-#: the pair widths of the pair-bias hoist (``FusedBiasOnlyDiT.hoist``: the LayerNorm rows template, the fp32 one-pass ``pair_bias`` template): 128,
+#: the pair widths of the pair-bias hoist (``FusedBiasOnlyDiT.hoist``: the LayerNorm rows template, the fp32 one-pass ``pair_bias``
+#: template): 128,
 #: and 256 on H100
 DPS = (128, 256)
 LAYOUTS = (

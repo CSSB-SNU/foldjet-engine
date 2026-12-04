@@ -1,18 +1,18 @@
 // apb_pair_fwd_rows_sm100.cuh -- B200 only (included by apb_rows_sm100.cu after the shared apb_rows.cu; no other build reads it).
-// pair_bias_fwd2_k (2026-11-17, v21): the shared d_pair 128 inference pair -> bias pass (apb_rows.cu pair_bias_fwd_k: the same tiles,
+// pair_bias_fwd2_k: the shared d_pair 128 inference pair -> bias pass (apb_rows.cu pair_bias_fwd_k: the same tiles,
 // mma.sync fragments, LN fold, row statistics and stores, so the same bits) with the tile loads spread over warp 0's lanes. The shared
 // kernel issues ONE 32 KB bulk copy per tile from thread 0; on the B200 one issuing thread starts about one bulk copy per ~600 clocks
 // whatever its size, and a warp waits for the whole tile. Here lane w of warp 0 copies warp w's 16 rows (4 KB) into the stage onto its
-// own mbarrier (PERW), so each warp starts on its rows as soon as they land; NSF2 stages; blocks per SM from the occupancy. Measured (standalone, L2 flushed, 2026-11-17): 2 stages x 2 blocks per SM
-// 0-2 us under the shared pass at L 384-1024 (24 heads 2-5 us), the same bits; 4 / 6 stages in one block per SM 10-40 % slower; the
-// loads alone (no mma, no stores) take 28.2 us for 105 MB at 2 x 2 x 32 KB in flight and 28.7 us at 6 x 32 KB: the pass sits at the
-// card's read rate for this access pattern (~3.7 TB/s), not at an issue or in-flight limit.
+// own mbarrier (PERW), so each warp starts on its rows as soon as they land; NSF2 stages; blocks per SM from the occupancy. Measured
+// (standalone, L2 flushed): 2 stages x 2 blocks per SM 0-2 us under the shared pass at L 384-1024 (24 heads 2-5 us), the same bits; 4 / 6
+// stages in one block per SM 10-40 % slower; the loads alone (no mma, no stores) take 28.2 us for 105 MB at 2 x 2 x 32 KB in flight and
+// 28.7 us at 6 x 32 KB: the pass sits at the card's read rate for this access pattern (~3.7 TB/s), not at an issue or in-flight limit.
 #pragma once
 namespace {
 // HINT (v22): 0 plain bulk copy, 1 L2::cache_hint evict_first (createpolicy fractional 1.0). Measured (standalone, 16 x 128 L 640 / 1024,
-// after the measurer's 256 MB zero fill): 30.8 / 61.5 -> 28.7 / 57.4 us; evict_last / evict_normal level with plain; after a read flush (clean L2)
-// all forms 28.7 / 54-55 us: the dirty lines the flush leaves cost the plain pass ~2-4 us there, and evict_first gets most of it back
-// (the read-once lines become the first victims). The loads alone (a probe build, no mma / stores): 28.7 -> 24.6 us (clean L2: 22.5).
+// after the measurer's 256 MB zero fill): 30.8 / 61.5 -> 28.7 / 57.4 us; evict_last / evict_normal level with plain; after a read flush
+// (clean L2) all forms 28.7 / 54-55 us: the dirty lines the flush leaves cost the plain pass ~2-4 us there, and evict_first gets most of it
+// back (the read-once lines become the first victims). The loads alone (a probe build, no mma / stores): 28.7 -> 24.6 us (clean L2: 22.5).
 template <int HINT>
 __device__ __forceinline__ void bulk_g2s_h(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
   if constexpr (HINT == 0) {
@@ -135,7 +135,8 @@ void pair_bias_fwd2_t(const at::Tensor& z, const at::Tensor& w, const c10::optio
   pair_bias_fwd2_k<NH, NSF2, HINT><<<(unsigned)std::min<long>(per_sm * nsm_of(z), ntiles), FNT, fwd2_smem<NH, NSF2>(), S()>>>(
       CP<bf>(z), CP<bf>(w), mask ? CP<bool>(*mask) : nullptr, P<bf>(out), (int)L, (float)eps, (float)neg);
 }
-// pair_bias_fwd's d_pair 128 one-pair inference form (no stats / unmasked bias); ``stages`` 2 or 3, ``bps`` blocks per SM (0: the occupancy)
+// pair_bias_fwd's d_pair 128 one-pair inference form (no stats / unmasked
+// bias); ``stages`` 2 or 3, ``bps`` blocks per SM (0: the occupancy)
 void pair_bias_fwd2(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, int64_t L, double eps, double neg,
                     int64_t stages, int64_t bps) {
   chk(z, at::kBFloat16, "pair"); chk(w, at::kBFloat16, "wf"); chk(out, at::kBFloat16, "bias");

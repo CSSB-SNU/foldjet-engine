@@ -1,14 +1,18 @@
-// embed_glue.cu — the InputFeatureEmbedder's own statements around its SWA atom transformer on sm_100a (B200 2026-11-17, round 3), each a
-// single launch instead of a chain of small torch launches (one system of a few thousand atoms: the glue was ~50 of the step's ~65 launches):
-//   swa_embed_rope_sm100     the 3D RoPE tables cos / sin [M, half] fp32 (functional.build_3d_rope: angle j = source_j * inv_freq_j, source the
+// embed_glue.cu — the InputFeatureEmbedder's own statements around its SWA atom transformer on sm_100a (B200), each a
+// single launch instead of a chain of small torch launches (one system
+// of a few thousand atoms: the glue was ~50 of the step's ~65 launches):
+//   swa_embed_rope_sm100     the 3D RoPE tables cos / sin [M, half] fp32 (functional.build_3d_rope: angle j = source_j * inv_freq_j, source
+//                            the
 //                            x / y / z coordinate, the space uid, or nothing (cos 1, sin 0)) and seqused [B] = valid atoms per row
 //                            (build_attention_params), the count by B extra blocks (one per row; integer sums, no atomics)
 //   swa_embed_feat_sm100     inference: the reference features, their bias-free projection W [128, n_in] (read as W^T rows) and, for the
 //                            "esmfold2" layout, the affine LayerNorm over the 128 channels, in fp32; out bf16 or fp32. One warp per atom.
 //                              legacy    f = [x, y, z, m, element, asinh(charge)] m            (m: ref_mask)
 //                              esmfold2  f = [x, y, z, charge, m, onehot_128(element)] m       (m: atom_mask)
-//   swa_embed_scatter_sm100  inference read-out: acc[b, token, :T] += sum of relu?(x[atom, :]) over a run of valid atoms of one token, acc[b, token, T] +=
-//                            their count (fp32 red.add into a zeroed [B, n_token, T + 1]: one add per cell when a token's atoms are contiguous)
+//   swa_embed_scatter_sm100  inference read-out: acc[b, token, :T] += sum of relu?(x[atom, :]) over a run of valid atoms of one token,
+//   acc[b, token, T] +=
+//                            their count (fp32 red.add into a zeroed [B, n_token, T + 1]: one add per cell when a token's atoms are
+//                            contiguous)
 //   swa_embed_tokmean_sm100  out = acc[..., :T] / max(acc[..., T], 1)   (bf16 or fp32)
 // No programmatic dependent launch.
 // SPDX-License-Identifier: Apache-2.0
@@ -23,7 +27,7 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
 }
 __device__ __forceinline__ float bf16lo(uint32_t v) { return __uint_as_float(v << 16); }
 __device__ __forceinline__ float bf16hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
-// round 3 part 14 (flags): bit 0 -- the positions are bf16 (read in place, widened: the values of their fp32 cast); bit 1 -- the projection
+// (flags): bit 0 -- the positions are bf16 (read in place, widened: the values of their fp32 cast); bit 1 -- the projection
 // weight is read as W [128, nf] (the parameter itself) instead of W^T [nf, 128]; featbwd bit 2 -- DPOS in bf16 (the positions' dtype)
 __device__ __forceinline__ float ldpos(const void* P, long long i, int fl) {
   return (fl & 1) ? __uint_as_float((uint32_t)reinterpret_cast<const uint16_t*>(P)[i] << 16) : reinterpret_cast<const float*>(P)[i];
@@ -35,8 +39,8 @@ __device__ __forceinline__ float4 ldw(const float* W, int k, int lane, int nf, i
   }
   return *reinterpret_cast<const float4*>(W + (size_t)k * C + 4 * lane);
 }
-// N1 round 4: nonzero bytes of a word (a byte is 0 or nonzero); the seqused count of a row on 16-byte loads (VEC). The count block of a row is the kernel tail
-// (256 threads, N / 256 one-byte rounds: ~8 - 11 us at 4096 - 6144 atoms; the rope blocks are done long before)
+// nonzero bytes of a word (a byte is 0 or nonzero); the seqused count of a row on 16-byte loads (VEC). The count block of a row
+// is the kernel tail (256 threads, N / 256 one-byte rounds: ~8 - 11 us at 4096 - 6144 atoms; the rope blocks are done long before)
 __device__ __forceinline__ int nz4(uint32_t w) { return __popc((((w & 0x7f7f7f7fu) + 0x7f7f7f7fu) | w) & 0x80808080u); }
 template <bool VEC>
 __device__ __forceinline__ void rope_body(const void* __restrict__ POS, const long long* __restrict__ UID, const uint8_t* __restrict__ MASK,
@@ -86,7 +90,8 @@ extern "C" __global__ void __launch_bounds__(256)
 swa_embed_feat_sm100(const void* __restrict__ POS, const long long* __restrict__ CHG, const long long* __restrict__ ELEM,
                      const uint8_t* __restrict__ MASK, const float* __restrict__ WT, const float* __restrict__ LNW,
                      const float* __restrict__ LNB, void* __restrict__ OUT, int M, int mode, int out_bf16, int ln, float eps,
-                     float* __restrict__ PROJ, int fl) {   // PROJ (training, round 3 part 11): the masked projection before the LayerNorm, fp32 [M, 128] (or null)
+                     float* __restrict__ PROJ, int fl) {   // PROJ (training): the masked projection
+                                                           // before the LayerNorm, fp32 [M, 128] (or null)
   const int lane = threadIdx.x & 31;
   const int nf = mode == 0 ? 6 : 133;
   for (long long r = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); r < M; r += (long long)gridDim.x * (blockDim.x >> 5)) {
@@ -136,7 +141,7 @@ swa_embed_feat_sm100(const void* __restrict__ POS, const long long* __restrict__
   }
 }
 
-// training backward of swa_embed_feat_sm100 (round 3 part 11), one warp per atom, lane = channels 4 lane .. 4 lane + 3:
+// training backward of swa_embed_feat_sm100, one warp per atom, lane = channels 4 lane .. 4 lane + 3:
 //   ln: xhat = (p - mean) rstd from the saved masked projection p; dp = rstd (dy g - mean(dy g) - xhat mean(dy g xhat));
 //       GB[0][r] = dy xhat, GB[1][r] = dy (the LayerNorm's weight / bias gradients are their column sums: torch.sum, fixed order)
 //   no ln: dp = dy
@@ -218,7 +223,8 @@ swa_embed_featbwd_sm100(const void* __restrict__ DY, const float* __restrict__ P
     }
     // the features (as swa_embed_feat_sm100 makes them); none when F is null (the weight gradient by swa_embed_dwf_sm100)
     if (F == nullptr) continue;
-    float* fr = F + (size_t)r * ((nf + 7) & ~7);                         // N2: rows padded to a multiple of 8 floats (16-B aligned GEMM operand)
+    float* fr = F + (size_t)r * ((nf + 7) & ~7);                         // N2: rows padded to a multiple of 8
+                                                                         // floats (16-B aligned GEMM operand)
     if (lane < 3) fr[lane] = ldpos(POS, r * 3 + lane, fl) * m;
     if (mode == 0) {
       if (lane == 3) fr[3] = m;
@@ -278,8 +284,8 @@ swa_embed_scatter_sm100(const void* __restrict__ X, const uint8_t* __restrict__ 
 
 // N2: the read-out scatter with ONE thread per (group of 8 atoms, 8 channels) instead of per (atom, 8 channels): the head of a run is found
 // inside the group (N a multiple of 8), the run's atoms are loaded in chunks of 8 (their token / mask loads together, then their data loads
-// together: the run was one dependent load chain per atom), the sums in the same order as swa_embed_scatter_sm100 (the same bits). 1 / 8 of the
-// threads, so one wave: ~4 us at 6144 atoms against 11.
+// together: the run was one dependent load chain per atom), the sums in the same order as swa_embed_scatter_sm100 (the same bits). 1 / 8 of
+// the threads, so one wave: ~4 us at 6144 atoms against 11.
 extern "C" __global__ void __launch_bounds__(256)
 swa_embed_scatter8_sm100(const void* __restrict__ X, const uint8_t* __restrict__ MASK, const long long* __restrict__ IDX,
                          float* __restrict__ ACC, int B, int N, int ntok, int T, int relu, int x_bf16) {
@@ -383,7 +389,7 @@ swa_embed_tokmean_sm100(const float* __restrict__ ACC, void* __restrict__ OUT, l
   }
 }
 
-// ---------------------------------------------------------------------------------------------- training read-out (round 3 part 11)
+// ---------------------------------------------------------------------------------------------- training read-out
 // one warp per atom, lane = channels 4 lane .. 4 lane + 3; x / y / dy bf16 or fp32 (flag), the arithmetic in fp32
 __device__ __forceinline__ void ld4(const void* p, size_t off, int bf, float (&v)[4]) {
   if (bf) {
@@ -517,13 +523,20 @@ swa_embed_tokgrad_sm100(const void* __restrict__ G, const float* __restrict__ AC
   }
 }
 // ---------------------------------------------------------------------------------------------- features' weight gradient (N2)
-//   swa_embed_dwf_sm100   DW[c][j] = sum_r DP[r][c] F[r][j], F the features swa_embed_featbwd_sm100 used to write (nf = 6 legacy: all dense; 133
-//                         esmfold2: 5 dense columns + the one-hot of the element, column 5 + e). One cluster of 8 CTAs (1024 threads) a column
-//                         group; fixed order everywhere (the same bits run to run). Dense column j (group j): CTA k sums rows k ch .. k ch + ch - 1
-//                         (thread (c, h): rows h, h + 8, ... of the chunk), the 8 h in order, then the 8 ranks in order over DSMEM. Hot group g
-//                         (esmfold2): CTA k takes the element e = 8 g + k: the rows with that element (clamped to 0 .. 127, as the features), in row
-//                         order, collected by a block-ordered compaction, thread (c, h) summing the matches h, h + 8, ... (8 loads in flight), the 8 h
-//                         in order. M <= 8192 (the match list is static shared memory). Was a cuBLAS GEMM with K = M on 2 CTAs (11 us + a 3-us reduce).
+//   swa_embed_dwf_sm100   DW[c][j] = sum_r DP[r][c] F[r][j], F the features swa_embed_featbwd_sm100 used to write (nf = 6 legacy: all
+//                         dense; 133
+//                         esmfold2: 5 dense columns + the one-hot of the element, column 5 + e). One cluster of 8 CTAs (1024 threads) a
+//                         column
+//                         group; fixed order everywhere (the same bits run to run). Dense column j (group j): CTA k sums rows k ch .. k ch
+//                         + ch - 1
+//                         (thread (c, h): rows h, h + 8, ... of the chunk), the 8 h in order, then the 8 ranks in order over DSMEM. Hot
+//                         group g
+//                         (esmfold2): CTA k takes the element e = 8 g + k: the rows with that element (clamped to 0 .. 127, as the
+//                         features), in row
+//                         order, collected by a block-ordered compaction, thread (c, h) summing the matches h, h + 8, ... (8 loads in
+//                         flight), the 8 h
+//                         in order. M <= 8192 (the match list is static shared memory). Was a cuBLAS GEMM with K = M on 2 CTAs (11 us + a
+//                         3-us reduce).
 extern "C" __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(1024)
 swa_embed_dwf_sm100(const float* __restrict__ DP, const void* __restrict__ POS, const long long* __restrict__ CHG, const long long* __restrict__ ELEM,
                     const uint8_t* __restrict__ MASK, float* __restrict__ DW, int M, int mode, int fl) {
@@ -538,7 +551,8 @@ swa_embed_dwf_sm100(const float* __restrict__ DP, const void* __restrict__ POS, 
   const int ndense = mode == 0 ? 6 : 5, nf = mode == 0 ? 6 : 133;
   if (grp < ndense) {
     const int j = grp, ch = (M + 7) / 8, i0 = min(M, k * ch), i1 = min(M, i0 + ch);
-    constexpr int U = 16;                                                   // DP rows in flight a thread (loaded before the feature values: they overlap)
+    constexpr int U = 16;                                                   // DP rows in flight a thread (loaded
+                                                                            // before the feature values: they overlap)
     const int nrow = (i1 - i0 + 7 - h) >> 3 > 0 ? (i1 - i0 - h + 7) >> 3 : 0;   // rows h, h + 8, .. of the chunk
     float v[U];
 #pragma unroll
@@ -634,10 +648,12 @@ swa_embed_dwf_sm100(const float* __restrict__ DP, const void* __restrict__ POS, 
   }
 }
 
-// ---------------------------------------------------------------------------------------------- column sums (round 3 part 13)
+// ---------------------------------------------------------------------------------------------- column sums
 //   swa_embed_colsum_sm100   OUT[r][c] = sum_i GB[r][i][c], i < M (the LayerNorm weight / bias gradients of featbwd / outnormbwd; was
-//                            torch.sum over dim 1: a 11-us reduce_kernel + memset on the step's chain). Grid (R, 8), cluster (1, 8): CTA k sums
-//                            rows k ch .. k ch + ch - 1 (1024 threads: 4 columns, rows g, g + 32, ... of the chunk), the 32 row groups in order in
+//                            torch.sum over dim 1: a 11-us reduce_kernel + memset on the step's chain). Grid (R, 8), cluster (1, 8): CTA k
+//                            sums
+//                            rows k ch .. k ch + ch - 1 (1024 threads: 4 columns, rows g, g + 32, ... of the chunk), the 32 row groups in
+//                            order in
 //                            shared memory, rank 0 the 8 chunks in rank order over DSMEM -- a fixed order: the same bits run to run.
 extern "C" __global__ void __cluster_dims__(1, 8, 1) __launch_bounds__(1024)
 swa_embed_colsum_sm100(const float* __restrict__ GB, float* __restrict__ OUT, int M) {

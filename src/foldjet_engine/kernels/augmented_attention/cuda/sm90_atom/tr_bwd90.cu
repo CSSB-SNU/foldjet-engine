@@ -27,7 +27,8 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void tr_bwd90(const T* __restri
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
   float* red = reinterpret_cast<float*>(sm_raw + (base - su(sm_raw)) + 2 * BUF);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const bool shared = spc > 0;   // grouped-sample mode (spc > 0: shared conditioning, samples a multiple of 4): warp w = sample w & 3 of a group of four, summed in the CTA
+  const bool shared = spc > 0;   // grouped-sample mode (spc > 0: shared conditioning, samples a multiple
+                                 // of 4): warp w = sample w & 3 of a group of four, summed in the CTA
   const size_t atom0 = (size_t)blockIdx.x * ROWS + warp * 16;
   for (int i = tid; i < NWARP * 128 * 1; i += NTHR) red[i] = 0.f;
   __syncthreads();
@@ -45,7 +46,8 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void tr_bwd90(const T* __restri
   const size_t row0 = shared ? (size_t)(sg4 * 4 + (warp & 3)) * natoms + (size_t)(acg * (NWARP / 4) + (warp >> 2)) * 16 : atom0;
   const size_t mrow = row0 % (size_t)nmod;   // rows of the modulation tables (nmod = M: per sample; = N: shared)
   const size_t prow = (size_t)sg4 * natoms + (size_t)acg * (NWARP / 4) * 16;   // partial row of this CTA's first atom block
-#if GRP_ALIAS   // the dmod-gradient slabs are used only in the prologue: they live in the second weight buffer, whose chunk is issued after them
+#if GRP_ALIAS   // the dmod-gradient slabs are used only in the prologue: they live
+                // in the second weight buffer, whose chunk is issued after them
   static_assert(GRP_BYTES <= BUF, "slabs must fit one weight buffer");
   T* const gred = reinterpret_cast<T*>(sm_raw + (base - su(sm_raw)) + BUF);
 #else
@@ -53,7 +55,8 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void tr_bwd90(const T* __restri
 #endif
   int gpar = 0;
 #define GFLUSH(DST, LD, COL) if (shared) { grp_flush(reinterpret_cast<T*>(DST), prow, LD, COL, gred + (size_t)gpar * FBUF, tid); gpar ^= GNB - 1; }
-  const int ncs = (int)gridDim.y, cy = (int)blockIdx.y, jper = NCH / ncs, j0 = cy * jper;   // hidden chunks of this CTA (small row counts: grid.y > 1)
+  const int ncs = (int)gridDim.y, cy = (int)blockIdx.y, jper = NCH / ncs, j0 = cy * jper;   // hidden chunks of this CTA
+                                                                                            // (small row counts: grid.y > 1)
   issue(j0);
   const bool late1 = GRP_ALIAS && shared;   // the second weight buffer holds the slabs: its chunk is issued after them
   if (!late1) { if (jper > 1) issue(j0 + 1); else cp_commit(); }

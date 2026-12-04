@@ -25,6 +25,8 @@ to nearest tf32), the LayerNorms, AdaLNs, gates, softmax, residual stream, saved
 on the grouped split-K kernel in tf32. Inference runs the fused ``atom_pre_tf32`` / ``atom_post_tf32`` kernels around the attention.
 """
 
+# history: docs/version_history/kernels.integrations.local_dit_b200.md
+
 from __future__ import annotations
 
 import functools
@@ -425,7 +427,8 @@ def _pair_bias_conf(pair, n, weights, save, uid, mask, n0, slide, f32=False):
     return _hoisted(_HOIST_BIAS, pair, key, build)
 
 
-#: fp32 inference (round 3 part 8): the pair bias as a programmatic dependent of atom_pre_tf32, running beside it (it reads the pair only but
+#: fp32 inference (round 3 part 8): the pair bias as a programmatic dependent of atom_pre_tf32, running beside it (it reads the pair only
+#: but
 #: ran after it: 1024 atoms 4.4 us, 6144: 13.3 us of the replay's critical path)
 _EARLY_BIAS = os.environ.get("MW_LD8_EB", "1") != "0"
 #: ... up to this many rows, or _EARLY_ROWS_SHARED when the samples share the conditioning (its tables are small: the projections start
@@ -464,9 +467,11 @@ def _pair_bias_deferred(pair, n, weights):
     return bias, st.pop("launch", None)
 
 
-#: bf16 inference (round 3 part 12): the pair bias made by the input-projection launch's compute warps before their first tile (``pre_*_eb``,
+#: bf16 inference (round 3 part 12): the pair bias made by the input-projection launch's compute warps before their first tile
+#: (``pre_*_eb``,
 #: ``-DEB=1``) -- they wait there for the conditioning tables anyway; no bias launch on the chain (Protenix: it ran after pre_fwd, 6.9 us at
-#: 2048 atoms; the variant path: forked beside the tables, where its 8-CTA-an-SM grid held the SMs the tables wanted: cond started at 7.6 us)
+#: 2048 atoms; the variant path: forked beside the tables, where its 8-CTA-an-SM grid held the SMs the tables wanted: cond started at 7.6
+#: us)
 _EB16 = os.environ.get("MW_LD12_EB", "1") != "0"
 #: ... up to this many rows m = A N (one conditioning per sample), or _EB16_ROWS_SHARED when the samples share it (small tables: the
 #: projection CTAs start sooner). Above, the projections hold every SM and the bias rides their critical path (Protenix 16384 atoms
@@ -590,7 +595,7 @@ def _block_fwd(
     IntelliFold2's slide_qblock rule). ``cond`` [1, F, N, 128] with A > 1 samples: the conditioning the samples share (``block``): its tables
     are made once ([F N, ..]) and the row kernels read them at row r % (F N). F > 1 folds (inference only, ``reason``): ``pair``
     [F, nwin, 32, 128, 16], one key mask; the rows are [A][F][N] and the attention takes fold f's pair bias for its rows (one launch).
-    ``var`` (2026-11-17): the variant block (Boltz-2 / RoseTTAFold3 / Chai-1, ``variant_leaves``): one AdaLN for q and k / v, ``weights`` the
+    ``var``: the variant block (Boltz-2 / RoseTTAFold3 / Chai-1, ``variant_leaves``): one AdaLN for q and k / v, ``weights`` the
     23 canonical leaves then the option leaves (KQLN: wq bq wk bk, UP: Wu); ``ident`` / ``pars`` / ``up`` / ``kqln`` the kernel builds
     (``b200_atom.KERNELS_VAR``), ``eps`` the activations' AdaLN epsilon, ``uid`` [N] Chai-1's conformer ids (inference only so far)."""
     from foldjet_engine.kernels.augmented_attention.cuda import b200_atom as rows
@@ -609,14 +614,16 @@ def _block_fwd(
         early = _EB16 and not save and uid is None and m <= cap and pair.dtype == BF and (var or len(weights) > len(WEIGHTS))
         if early:  # round 3 part 12: the bias inside the projection launch (ready now if hoisted: eb None)
             bias, eb = _pair_bias_pre(pair, n, weights)
-        elif var:  # the pair bias (+ conformer mask) on a side stream, beside the pack, conditioning and input projections (graph fork / join)
+        # the pair bias (+ conformer mask) on a side stream, beside the pack, conditioning and input projections (graph fork / join)
+        elif var:
             cur = torch.cuda.current_stream()
             side = _side_stream(single.device.index if single.device.index is not None else torch.cuda.current_device())
             fork = torch.cuda.Event()
             fork.record(cur)
             side.wait_event(fork)
             with torch.cuda.stream(side):
-                if uid is not None:  # Chai-1: a real query sees only the keys of its own conformer (-inf in the bias at the keys the kernel reads)
+                # Chai-1: a real query sees only the keys of its own conformer (-inf in the bias at the keys the kernel reads)
+                if uid is not None:
                     bias = _pair_bias_conf(pair, n, weights, save, uid, mask, n0, slide)
                 else:
                     bias = _pair_bias(pair, n, weights, save)
@@ -639,7 +646,8 @@ def _block_fwd(
         xkv = None
         from foldjet_engine.kernels.augmented_attention.cuda.b200_atom import f8 as _f8
 
-        f8 = _f8 if _f8.ENABLED else None  # FP8 (opt-in, ``b200_atom.f8``): inference, the plain and cross pre_fwd builds / the non-up post_fwd
+        # FP8 (opt-in, ``b200_atom.f8``): inference, the plain and cross pre_fwd builds / the non-up post_fwd
+        f8 = _f8 if _f8.ENABLED else None
         if cross and f8 is not None and f8.serves("pre", m, save):
             bs = _kv_pack(weights, not save)[1]
             w_pre, b_pre = wp
@@ -697,7 +705,7 @@ def _fused_wgrads(spec, weights, names, f32, dev, rows_r):
     """The weight gradients ``spec`` names -- (A, B, [(weight name, 128-row block), ...]) per product D = A^T B -- in one split-K launch
     (``b200_atom.AtomDw``), each written straight into a fresh buffer of its weight's shape and dtype; -> {name: gradient}. A weight made of
     several 128-row blocks (expand_a / expand_b: 256 rows) lists the block index of each destination. (One mechanism for autograd's
-    AccumulateGrad on both the local and the variant blocks: the returned views below; the merge of 2026-11-17 dropped the variant path's
+    AccumulateGrad on both the local and the variant blocks: the returned views below; this replaced the variant path's
     ``release`` flag, which solved the same copy.)"""
     from foldjet_engine.kernels.augmented_attention.cuda import b200_atom as rows
 
@@ -753,7 +761,7 @@ def _block_bwd(
     eps: float = 1e-5,
 ) -> list[torch.Tensor]:
     """d single, d cond, d pair, then one gradient per weight in ``WEIGHTS`` order, in the weight's dtype (all fresh tensors).
-    ``parallel`` / ``slide``: AlphaFold 3's K/V AdaLN of the raw atoms / slid key window. ``var`` (2026-11-17): the variant block
+    ``parallel`` / ``slide``: AlphaFold 3's K/V AdaLN of the raw atoms / slid key window. ``var``: the variant block
     (``_block_fwd``): ``weights`` the 23 canonical leaves then the option leaves, whose gradients follow in that order (KQLN: wq bq wk bk;
     UP: Wu); the flags are the forward's."""
     from foldjet_engine.kernels.augmented_attention.cuda import b200_atom as rows
@@ -787,8 +795,10 @@ def _block_bwd(
             dtab[:, : 6 * DS_] if dtab is not None else torch.empty(m, 6 * DS_, device=dev, dtype=BF)
         )  # [dsc1 | dbi1 | dsc2 | dbi2 | dos | dts]
         dp = torch.empty(m, 4 * DS_, device=dev, dtype=BF)  # [dq | dk | dv | dg]
-        # the row kernels' column sums: one partial row per CTA (``COLS_STRIDE`` = 1024 floats; their grids are at most one CTA per SM), summed
-        # in a fixed order below -- cols [0, 768): the bias columns, [768, 896): d bq, [896, 1024): d bs (K / V); qcols [0, 256): the cond LN weights
+        # the row kernels' column sums: one partial row per CTA (``COLS_STRIDE`` = 1024 floats; their grids are at most one CTA per SM),
+        # summed
+        # in a fixed order below -- cols [0, 768): the bias columns, [768, 896): d bq, [896, 1024): d bs (K / V); qcols [0, 256): the cond
+        # LN weights
         nsm = num_sms(dev)
         pcols = torch.zeros(nsm, 1024, device=dev)
         qcols = torch.zeros(nsm, 1024, device=dev)
@@ -1637,7 +1647,8 @@ def _block_bwd32(
             dres = da1
         ds, _ = rows.adaln_bwd32(s2, mod[:, _S1], dx1, dres, dmod[:, _S1], dmod[:, _B1])  # AdaLN 1 + the residual
 
-        def colsums():  # the bias gradients: column sums of the finished dmod / dp / dmkv (memory-bound; side stream 0, beside the products)
+        # the bias gradients: column sums of the finished dmod / dp / dmkv (memory-bound; side stream 0, beside the products)
+        def colsums():
             dcols = rows.colsum32(dmod)
             out = {
                 "attention.ada_ln_in.to_scale.bias": dcols[0:128],
@@ -1862,7 +1873,7 @@ def _io_reason(module, single, cond, pair, mask) -> str | None:
     return None
 
 
-# The variant blocks (2026-11-17, B200 round 3): Boltz-2 / RoseTTAFold3 / Chai-1 on the same tcgen05 kernels, their differences as builds
+# The variant blocks: Boltz-2 / RoseTTAFold3 / Chai-1 on the same tcgen05 kernels, their differences as builds
 # of them (``b200_atom.KERNELS_VAR``) and leaves (``local_dit_h100._leaf``: the parts a model lacks are constant leaves -- no gating query:
 # gate weight 0, sigmoid(0) = 0.5 exactly; no out projection: Wo = 2 I; no query bias: 0; identity AdaLN: scale bias 1), as the H100's
 # ``local_dit_h100.options``. Served so far: bf16 activations (bf16 / fp32 master parameters), inference.

@@ -1,14 +1,15 @@
-// dw_tf32.cu — the five weight-gradient GEMMs of the fp32 SWA atom block's backward in one launch on sm_100a (TF32 tcgen05.mma, fp32 accumulation):
+// dw_tf32.cu — the five weight-gradient GEMMs of the fp32 SWA atom block's
+// backward in one launch on sm_100a (TF32 tcgen05.mma, fp32 accumulation):
 //   dWqkvg [4C, C] = dP^T x           (dP [R, 4C] = [dpq | dpk | dpv | dg],  x [R, C])
 //   dWo    [C, C]  = datt^T gated
 //   dWu    [2 NHID, C] = dab^T y      (dab [R, 2 NHID] = [da | db])
 //   dWd    [C, NHID]   = dffn^T hh
-// with R = N S rows (the reduction), every operand a row-major [R, cols] fp32 tensor (TF32-valued, or truncated by the MMA like the kernels' own
-// operands): D[m][n] = sum_r A[r][m] B[r][n], both operands MN-major in the 128-B swizzle with 32-B atoms (TMA "128a32", UMMA layout type 1).
-// The reduction runs split-K: a CTA takes a contiguous slice of rows of ONE problem (CTAs per problem proportional to its bytes), streams it by TMA
-// through a ring of 16-row stages (A atoms | B atoms: one [16 rows][32 fp32] box each), accumulates the whole [m_total, n] tile in TMEM (m_total / 128
-// accumulators of N = n) and writes its partial sum to a workspace; dw_reduce_tf32 adds the slices of every element in slice order (deterministic).
-// These GEMMs read ~1.5 GB: the kernel is bound by memory, not by the tensor pipe.
+// with R = N S rows (the reduction), every operand a row-major [R, cols] fp32 tensor (TF32-valued, or truncated by the MMA like the
+// kernels' own operands): D[m][n] = sum_r A[r][m] B[r][n], both operands MN-major in the 128-B swizzle with 32-B atoms (TMA "128a32", UMMA
+// layout type 1). The reduction runs split-K: a CTA takes a contiguous slice of rows of ONE problem (CTAs per problem proportional to its
+// bytes), streams it by TMA through a ring of 16-row stages (A atoms | B atoms: one [16 rows][32 fp32] box each), accumulates the whole
+// [m_total, n] tile in TMEM (m_total / 128 accumulators of N = n) and writes its partial sum to a workspace; dw_reduce_tf32 adds the slices
+// of every element in slice order (deterministic). These GEMMs read ~1.5 GB: the kernel is bound by memory, not by the tensor pipe.
 // Warps: 0 TMA producer, 1 MMA issuer, 2 TMEM allocator, 4-7 epilogue (thread = row m = TMEM lane).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
@@ -51,12 +52,14 @@ DEVI void mma_ss(uint32_t d, uint64_t a, uint64_t b, uint32_t id, uint32_t acc) 
 #define NS (DW_CL ? 204800 / (12 * DW_BKR * 128) : 5)                      // ring stages (cluster build: <= 4 + 8 boxes a stage)
 #endif
 #ifndef DW_BOX3
-#define DW_BOX3 0                                                          // round 3 part 14: 3-D operand maps, two boxes a stage (cubin dw_tf32_b3)
+#define DW_BOX3 0                                                          // 3-D operand maps,
+                                                                           // two boxes a stage (cubin dw_tf32_b3)
 #endif
 #ifndef DW_DIRECT
-#define DW_DIRECT 0                                                        // round 3 part 14: coalesced direct stores of the partial sums (measured level: off)
+#define DW_DIRECT 0                                                        // coalesced direct stores
+                                                                           // of the partial sums (measured level: off)
 #endif
-// round 3 part 15: DW_CL > 1 -- one cluster of DW_CL CTAs per 128-row output tile (dWqkvg m-blocks 0-3, dWo, dWu m-blocks 0-3, dWd [128 x
+// DW_CL > 1 -- one cluster of DW_CL CTAs per 128-row output tile (dWqkvg m-blocks 0-3, dWo, dWu m-blocks 0-3, dWd [128 x
 // 256]: 10 tiles), rank k the k-th row slice of the reduction; the partials are summed in the cluster: every CTA sends column group o of
 // its accumulator (nn / DW_CL columns) to rank o's shared memory (slot = its rank, st.shared::cluster), rank o adds the DW_CL slots in rank
 // order and writes the final dW columns -- no workspace, no partial stores to global, no reduce launch. Deterministic (fixed order).
@@ -64,9 +67,10 @@ DEVI void mma_ss(uint32_t d, uint64_t a, uint64_t b, uint32_t id, uint32_t acc) 
 #define DW_CL 0
 #endif
 #ifndef DW_CLX
-#define DW_CLX 0                                                           // development: 1 no DSMEM sends, 2 no reduction rows (epilogue only)
+#define DW_CLX 0                                                           // development: 1 no DSMEM sends, 2
+                                                                           // no reduction rows (epilogue only)
 #endif
-// r3-swa part 21 (DW_GX): the cluster's partials meet in a global workspace (L2) instead of DSMEM -- every rank stores its [128][nn] fp32
+// (DW_GX): the cluster's partials meet in a global workspace (L2) instead of DSMEM -- every rank stores its [128][nn] fp32
 // accumulator to WS + (tile DW_CL + rank) 128 x 256 floats by its 128 epilogue threads (a row a thread, whole 128-B lines), one cluster
 // barrier (release / acquire), then rank o adds the DW_CL partials of its column group nn / DW_CL in rank order (0 + s0 + s1 + ...: the
 // DSMEM form's order, the same bits) and writes the final dW. A trace of the DSMEM form (clock64, CTA 0, L 1024, 2 tiles x 8 CTAs) had the
@@ -81,10 +85,12 @@ static_assert(DW_CL == 2 || DW_CL == 4 || DW_CL == 8 || DW_CL == 16, "cluster si
 constexpr int BKR = DW_BKR;                                                // reduction rows per stage
 static_assert(DW_CL || BKR == 16, "BKR");
 constexpr int ABOX = BKR * 128;                                            // one [16 rows][32 fp32] box: 2 KB
-constexpr int NBOX = DW_CL ? 12 : 20;                                                 // boxes of a stage (<= 16 A atoms + <= 8 B atoms: 4 + 8 at most together)
+constexpr int NBOX = DW_CL ? 12 : 20;                                                 // boxes of a stage (<= 16 A atoms + <=
+                                                                                      // 8 B atoms: 4 + 8 at most together)
 constexpr int STG = NBOX * ABOX;                                           // 40 KB
 constexpr int O_BAR = NS * STG, SMEM_BYTES = O_BAR + 256;
-constexpr int TILE = 128 * 128, NTILE = (NS * STG) / TILE;                 // the epilogue's staging tiles ([128 rows][32 fp32] SW128) over the ring
+constexpr int TILE = 128 * 128, NTILE = (NS * STG) / TILE;                 // the epilogue's staging tiles ([128
+                                                                           // rows][32 fp32] SW128) over the ring
 static_assert(SMEM_BYTES <= 232448, "shared memory");
 // problem p: m_total = 128 MBf(p), n = NNf(p), A columns = 32 AAf(p), B columns = 32 BBf(p)
 DEVI int MBf(int p) { return (p & 1) ? 1 : 4; }
@@ -118,8 +124,8 @@ swa_dw_tf32_sm100(const __grid_constant__ CUtensorMap ma0, const __grid_constant
   // tile of this cluster (cta0: the launch's first tile): 0-3 dWqkvg m-block, 4 dWo, 5-8 dWu m-block, 9 dWd; the slice = the cluster rank
   const int tile = (int)blockIdx.x / DW_CL + cta0;
 #if DWM
-  // N2 (DWM=1): the modulation's weight gradient dWmod [6C, C] = dmod^T silu(c) -- ONE problem of six 128-row output tiles (A = dmod [R, 6C], the A map's box
-  // 4 column atoms at 4 mbq; B = silu(c) [R, C]); the outputs o0 + 128 mbq rows
+  // N2 (DWM=1): the modulation's weight gradient dWmod [6C, C] = dmod^T silu(c) -- ONE problem of six 128-row output tiles (A = dmod [R,
+  // 6C], the A map's box 4 column atoms at 4 mbq; B = silu(c) [R, C]); the outputs o0 + 128 mbq rows
   const int p = 0;
   const int mbq = tile;
 #else
@@ -174,7 +180,7 @@ swa_dw_tf32_sm100(const __grid_constant__ CUtensorMap ma0, const __grid_constant
   TR(0, tid == 0);
 
   if (warp == 0) {
-    // a stage's boxes one per lane (round 3 part 4: one thread issuing the 20 loads of every stage spent ~37 ns on each -- 3 us for the 80
+    // a stage's boxes one per lane (one thread issuing the 20 loads of every stage spent ~37 ns on each -- 3 us for the 80
     // boxes of a 64-row slice before the last one was even requested)
     if (lane == 0) pdl_wait();                                             // the operands come from the previous kernels
     __syncwarp();
@@ -189,7 +195,7 @@ swa_dw_tf32_sm100(const __grid_constant__ CUtensorMap ma0, const __grid_constant
       __syncwarp();
       const int row = r0 + blk * BKR;
 #if DW_BOX3
-      // round 3 part 14: the stage as TWO boxes of 3-D maps ([32 fp32][16 rows][aa | bb column atoms]: the same smem layout as the
+      // the stage as TWO boxes of 3-D maps ([32 fp32][16 rows][aa | bb column atoms]: the same smem layout as the
       // aa + bb 2-KB boxes -- the SM's TMA cost is per box, not per byte)
 #if DW_CL
       if (lane == 0) tma_load_3d(st, mA, &B.full[s], 0, row, 4 * mbq);     // (the A maps of dWqkvg / dWu: boxes of 4 column atoms)
@@ -234,7 +240,7 @@ swa_dw_tf32_sm100(const __grid_constant__ CUtensorMap ma0, const __grid_constant
   // the partial leaves in rounds of 128 accumulator columns (dWd: two): the epilogue threads stage it in this CTA's ring as DW_CL blocks
   // [128 rows][cw] (block o = rank o's columns), one bulk copy (cp.async.bulk shared::cta -> shared::cluster) per block lands it in slot
   // `slice` of rank o's receive area, completing on rank o's `rcv` mbarrier; rank o then adds the DW_CL slots in rank order. (Round 3
-  // part 15, first form: the rows' own st.shared::cluster stores -- ~10 us for the 64 KB of a CTA: DSMEM wants bulk transfers.)
+  // first form: the rows' own st.shared::cluster stores -- ~10 us for the 64 KB of a CTA: DSMEM wants bulk transfers.)
   constexpr int cw = 128 / DW_CL, cq = cw / 4;                             // columns of a rank's group, float4s of its row
   constexpr uint32_t slot = 128u * cw * 4u;                                // one block: [128 rows][cw] fp32 (64 KB / DW_CL)
   constexpr uint32_t RECV = 0, STAGE = 65536;                              // receive area | staging area (in the ring: every MMA is done)
@@ -246,7 +252,8 @@ swa_dw_tf32_sm100(const __grid_constant__ CUtensorMap ma0, const __grid_constant
     // then bulk-loads the o-th contiguous 1/DW_CL of every rank's partial (any partition adds the same elements in the same order)
     const uint32_t PB = 128u * (uint32_t)nn * 4u, SL = PB / DW_CL;
     static_assert(DW_CL <= 8, "DW_GX: 8 partial slots a tile");
-    char* wst = reinterpret_cast<char*>(WS) + (size_t)tile * 8 * 128 * 256 * 4;    // this tile's DW_CL partials (8 slots a tile: any CL <= 8)
+    char* wst = reinterpret_cast<char*>(WS) + (size_t)tile * 8 * 128 * 256 * 4;    // this tile's DW_CL partials (8
+                                                                                   // slots a tile: any CL <= 8)
     if (warp >= 4) {
       const int lq = warp & 3, r = lq * 32 + lane;
       const uint32_t trow = tmem + ((uint32_t)(lq * 32) << 16);
@@ -370,12 +377,12 @@ swa_dw_tf32_sm100(const __grid_constant__ CUtensorMap ma0, const __grid_constant
 }
 #else
     // the partial sum leaves by TMA stores from [128 rows][32 fp32] SW128 tiles staged in the ring's stages (free: every MMA is done) --
-    // round 3 part 4: the rows' own 16-B global stores (one row per lane, 512 B apart) were 10 of a 64-row slice's 14.5 us
+    // the rows' own 16-B global stores (one row per lane, 512 B apart) were 10 of a 64-row slice's 14.5 us
     const CUtensorMap* mW = p == 3 ? &mws256 : &mws128;
     const int row0 = p == 3 ? slice * 128 : (int)(wso / 128) + slice * mbn * 128;   // in rows of nn floats of the map
     int i = 0;
 #if DW_DIRECT
-    // round 3 part 14: the staged tile leaves by coalesced 16-B global stores of all 128 epilogue threads (a warp: 4 rows of 128 B per
+    // the staged tile leaves by coalesced 16-B global stores of all 128 epilogue threads (a warp: 4 rows of 128 B per
     // instruction) instead of one thread's TMA stores -- one thread issued the 16 stores of a 512-row problem-0 slice ~600 clocks apart
     (void)row0;
     for (int mb = 0; mb < mbn; ++mb) {
@@ -452,7 +459,7 @@ swa_dw_reduce_tf32_sm100(const float* __restrict__ WS, float* __restrict__ o0, f
   if (i < E3 / 4) dw_sum(WS + off, o3, ns3, E3 / 4, i);
 }
 
-// B200 round 3 part 14: the same reduction with dWg (rows 3C .. 4C of dP^T x) written into a buffer of its own (OG [C, C]): the block
+// the same reduction with dWg (rows 3C .. 4C of dP^T x) written into a buffer of its own (OG [C, C]): the block
 // returns dWqkv and dWg as separate tensors without a copy (was dwqkvg[3C:].clone(), one more launch per block backward). Same sums.
 extern "C" __global__ void __launch_bounds__(256)
 swa_dw_reduce5_tf32_sm100(const float* __restrict__ WS, float* __restrict__ o0, float* __restrict__ o1, float* __restrict__ o2,

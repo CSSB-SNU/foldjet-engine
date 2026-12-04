@@ -3,14 +3,16 @@
 //   xn = LN(x)   a = xn Wa^T   b = xn Wb^T   dh = dy Ws        (recomputed here: nothing but x is saved by the forward)
 //   silu = a sig(a)   h = silu b   dA = dh b (sig + silu (1 - sig))   dB = dh silu        (h, dA, dB rounded to bf16)
 //   dWs = dy^T h   dWa = dA^T xn   dWb = dB^T xn   d_xn = dA Wa + dB Wb
-//   dx = (gamma d_xn - xhat ca - cb) rstd + dy,  ca = mean(gamma d_xn xhat), cb = mean(gamma d_xn);  dgamma = sum d_xn xhat, dbeta = sum d_xn
+//   dx = (gamma d_xn - xhat ca - cb) rstd + dy,  ca = mean(gamma d_xn xhat), cb = mean(gamma d_xn);  dgamma = sum d_xn xhat, dbeta = sum
+//   d_xn
 //
 // Three roles, 16 M D H FLOP in total (every product computed once):
 //   P  x, dy -> (mean, rstd), and dA, dB, h in FRAGMENT-NATIVE blocks: block (R, K, m) = rows 16 R .., hidden 16 K .., of matrix m,
 //      512 B = 32 lanes x the lane's m16k16 A-fragment words, so a consumer loads its A fragment (or, through movmatrix.trans, the
 //      transposed one) with one 16 B load per lane and no shared memory.                                            (6 M D H)
 //   X  d_xn = [dA | dB] [Wa; Wb] with f32 accumulation (A fragments straight from the blocks, B = [Wa; Wb] streamed through the ring and
-//      read with ldmatrix.trans), then the LayerNorm backward + residual in the accumulator layout -> dx; dgamma / dbeta partials.  (4 M D H)
+//      read with ldmatrix.trans), then the LayerNorm backward + residual in the accumulator layout -> dx; dgamma / dbeta partials.  (4 M D
+//      H)
 //   W  weight gradients (tr_bwd_w_sm80.cuh).                                                                          (6 M D H)
 // P and X share the forward's skeleton: 8 warps x 32 rows per CTA, weights through a cp.async ring of 32-hidden chunks with per-slot
 // FULL / EMPTY mbarriers and no CTA barrier, the remainder as half tiles first, and the forward's host permutations (thread q of a quad
@@ -23,7 +25,8 @@ namespace a100 {
 struct BwdParams {
   const __nv_bfloat16* x;      // [T][128]
   const __nv_bfloat16* dy;     // [T][128]
-  const __nv_bfloat16* wp;     // P weights: [16 chunks][W1: 16 k-granules x 64 rows (0.5 Wa | Wb) | W3: 16 k-granules x 32 rows (Ws^T)] x 16 B
+  const __nv_bfloat16* wp;     // P weights: [16 chunks][W1: 16 k-granules x 64 rows (0.5
+                               // Wa | Wb) | W3: 16 k-granules x 32 rows (Ws^T)] x 16 B
   const __nv_bfloat16* wx;     // X weights: [16 chunks][Wa: 16 n-granules x 32 hidden | Wb: same] x 16 B, n in the output permutation
   const float4* gb;            // LN affine, the forward's float4 slots
   const float* gamma;          // [128] plain
@@ -389,7 +392,8 @@ DEVI void x_tile(const BwdParams& p, const Ring<G>& w, uint32_t sGam, uint32_t s
   }
   if (LN && nmt > 0) { prefetch_rows<D>(p.x, nr0, 16 * nmt, p.T, lane); prefetch_rows<D>(p.dy, nr0, 16 * nmt, p.T, lane); }
 
-  if (!LN) {                                                    // the bare FFN: dx = d_xn (accumulator tile J = word J of the thread's 2 D / 4 bytes)
+  if (!LN) {                                                    // the bare FFN: dx = d_xn (accumulator tile
+                                                                // J = word J of the thread's 2 D / 4 bytes)
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
@@ -405,7 +409,8 @@ DEVI void x_tile(const BwdParams& p, const Ring<G>& w, uint32_t sGam, uint32_t s
       }
     return;
   }
-  // ---- LayerNorm backward + residual; accumulator tile J = word J of the thread's 2 D / 4 bytes (columns 32 (J / 4) + 8 q + 2 (J % 4) + e)
+  // ---- LayerNorm backward + residual; accumulator tile J = word J of the
+  // thread's 2 D / 4 bytes (columns 32 (J / 4) + 8 q + 2 (J % 4) + e)
   float dgs[D / 4], dbs[D / 4];
 #pragma unroll
   for (int k = 0; k < D / 4; ++k) dgs[k] = dbs[k] = 0.f;
@@ -477,8 +482,8 @@ DEVI void x_tile(const BwdParams& p, const Ring<G>& w, uint32_t sGam, uint32_t s
   }
 }
 
-// the X role of one CTA: d_xn = [dA | dB] [Wa; Wb] over its row tiles, then (LN) the LayerNorm backward + residual -> dx and the per-CTA dgamma / dbeta partials,
-// or (!LN, the bare FFN) dx = d_xn
+// the X role of one CTA: d_xn = [dA | dB] [Wa; Wb] over its row tiles, then (LN) the LayerNorm backward + residual -> dx and the per-CTA
+// dgamma / dbeta partials, or (!LN, the bare FFN) dx = d_xn
 template <class G, bool LN>
 DEVI void x_role(const BwdParams& p) {
   constexpr int D = G::D, NCHUNK = G::NCHUNK;

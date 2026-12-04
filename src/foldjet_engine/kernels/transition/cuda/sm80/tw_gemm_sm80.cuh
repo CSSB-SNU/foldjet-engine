@@ -1,4 +1,5 @@
-// tw_gemm_sm80.cuh -- the tile GEMM of the wide-width A100 (sm_80) Transition kernels: C[BM x BN] += A[BM x K] B^T, bf16 -> fp32, mma.sync.m16n8k16 (F16Of<...> configs: fp16 operands, the fp32 Transition).
+// tw_gemm_sm80.cuh -- the tile GEMM of the wide-width A100 (sm_80) Transition kernels: C[BM x BN] += A[BM
+// x K] B^T, bf16 -> fp32, mma.sync.m16n8k16 (F16Of<...> configs: fp16 operands, the fp32 Transition).
 //
 //   * operands stream through a ST-stage cp.async ring (one __syncthreads per BK slice: the barrier publishes the landed slice AND frees
 //     the stage the next load overwrites), A and B tiles are XOR-swizzled so ldmatrix and the 16-byte stores are conflict-free;
@@ -11,7 +12,8 @@
 #include "sm80_common.cuh"
 
 #ifndef TW_PIPE
-#define TW_PIPE 1        // 1: the lean loop's barrier sits in the last k step of a slice (needs ST >= 4 to keep two slices in flight); 0: at the top of the slice
+#define TW_PIPE 1        // 1: the lean loop's barrier sits in the last k step of a slice (needs
+                         // ST >= 4 to keep two slices in flight); 0: at the top of the slice
 #endif
 
 namespace a100 {
@@ -49,8 +51,9 @@ struct F16Of : C {
 // one cp.async copy of a 16-byte chunk; src_bytes 0 zero-fills (a row past the end: the pointer stays valid)
 DEVI void cp16(uint32_t dst, const void* src, bool ok) { cp_async16(dst, src, ok ? 16u : 0u); }
 
-// Per-lane ldmatrix state of one warp: row / chunk-xor terms of the A fragment (rows wm * 16 MT + 16 mt + lane % 16, k chunk + lane / 16) and of the
-// B fragment of an n8 pair (NK: rows n + lane % 8 + 8 (lane / 16), k chunk + (lane / 8) % 2; KN: k rows + lane % 8 + 8 ((lane / 8) % 2), n chunk + lane / 16)
+// Per-lane ldmatrix state of one warp: row / chunk-xor terms of the A fragment (rows wm * 16 MT + 16 mt + lane % 16, k chunk + lane / 16)
+// and of the B fragment of an n8 pair (NK: rows n + lane % 8 + 8 (lane / 16), k chunk + (lane / 8) % 2; KN: k rows + lane % 8 + 8 ((lane /
+// 8) % 2), n chunk + lane / 16)
 template <class C>
 struct Frag {
   uint32_t a_row, a_hi, b_row, b_hi;
@@ -72,7 +75,8 @@ struct Frag {
   }
 };
 
-// The mainloop.  load_a(stage_smem, kt) / load_b(stage_smem, kt) issue the cp.async copies of k slice kt (they do not commit).  smem: A stages, then B stages.
+// The mainloop.  load_a(stage_smem, kt) / load_b(stage_smem, kt) issue the cp.async
+// copies of k slice kt (they do not commit).  smem: A stages, then B stages.
 template <class C, class LA, class LB>
 DEVI void gemm_mainloop(float (&acc)[C::MT][C::NT][4], uint32_t smem, int KT, const LA& load_a, const LB& load_b, const Frag<C>& fr) {
   const uint32_t sA = smem, sB = smem + C::ST * C::A_STAGE;
@@ -118,11 +122,12 @@ DEVI void gemm_mainloop(float (&acc)[C::MT][C::NT][4], uint32_t smem, int KT, co
   __syncthreads();                                   // every stage is free again: the epilogue may reuse the whole shared window
 }
 
-// ------------------------------------------------------------------------------------------------------------------ lean mainloop (whole tiles)
-// The same ring and barrier protocol as gemm_mainloop for tiles whose rows all exist (no zero-fill, no predicates), with the address work moved out of the loop: the
-// cp.async sources are per-thread pointers the caller computes ONCE (pa[j] / pb[j]: row of the thread's j-th copy at k = 0, its 16-byte chunk column included), the smem
-// destinations are one per-thread term plus compile-time immediates (consecutive copies of a thread are NTHR / CPR rows apart: the swizzle term is the same), and the
-// ldmatrix addresses are one per-thread offset per k step plus immediates (16-row steps leave the swizzle unchanged).  Measured with ncu: the generic loop spends ~140 address
+// ------------------------------------------------------------------------------------------------------------------ lean mainloop (whole
+// tiles) The same ring and barrier protocol as gemm_mainloop for tiles whose rows all exist (no zero-fill, no predicates), with the address
+// work moved out of the loop: the cp.async sources are per-thread pointers the caller computes ONCE (pa[j] / pb[j]: row of the thread's
+// j-th copy at k = 0, its 16-byte chunk column included), the smem destinations are one per-thread term plus compile-time immediates
+// (consecutive copies of a thread are NTHR / CPR rows apart: the swizzle term is the same), and the ldmatrix addresses are one per-thread
+// offset per k step plus immediates (16-row steps leave the swizzle unchanged).  Measured with ncu: the generic loop spends ~140 address
 // instructions on 64 HMMA per BK = 32 slice (the compiler rematerialises the lambdas' row pointers: 254 registers), cuBLAS ~25.
 template <class C>
 struct LeanFrag {
@@ -138,7 +143,8 @@ struct LeanFrag {
 };
 
 template <class C>
-struct LeanCopies {                         // copies per thread of an A / B stage and the smem distance between a thread's consecutive copies
+struct LeanCopies {                         // copies per thread of an A / B stage and the smem
+                                            // distance between a thread's consecutive copies
   static constexpr int NJA = C::BM * C::CPA / C::NTHR, NJB = C::BN * C::CPB / C::NTHR;
   static constexpr int RPJA = C::NTHR / C::CPA, RPJB = C::NTHR / C::CPB;      // tile rows between a thread's consecutive copies
   static_assert(NJA * C::NTHR == C::BM * C::CPA && NJB * C::NTHR == C::BN * C::CPB, "tile copy");
@@ -147,8 +153,9 @@ struct LeanCopies {                         // copies per thread of an A / B sta
 
 struct NoPre { DEVI void operator()(int) const {} };
 
-// ``pre(kt)`` runs once per k slice kt, right before that slice's ring refill and commit: the cp.async copies it issues join the refill's group (they are complete at the loop's final wait).
-// A caller prefetches an epilogue operand in pieces this way, spread over the mainloop, instead of one burst in front of slice 0.
+// ``pre(kt)`` runs once per k slice kt, right before that slice's ring refill and commit: the cp.async copies it issues join the refill's
+// group (they are complete at the loop's final wait). A caller prefetches an epilogue operand in pieces this way, spread over the mainloop,
+// instead of one burst in front of slice 0.
 template <class C, class Pre = NoPre>
 DEVI void gemm_mainloop_lean(float (&acc)[C::MT][C::NT][4], uint32_t smem, int KT, const char* const (&pa)[LeanCopies<C>::NJA],
                              const char* const (&pb)[LeanCopies<C>::NJB], const LeanFrag<C>& fr, int tid, const Pre& pre = Pre()) {
@@ -189,9 +196,10 @@ DEVI void gemm_mainloop_lean(float (&acc)[C::MT][C::NT][4], uint32_t smem, int K
       }
   };
 #if TW_PIPE
-  // The barrier of the ring sits in the LAST k step of a slice: the next slice's wait + __syncthreads + first fragment loads are issued before that step's MMAs, so their latency
-  // hides under 32 MMAs per warp instead of idling the tensor pipe at every slice boundary (the CUTLASS multistage order).  Slice kt + 1 must have landed at slice kt's last step:
-  // one group less of lead than the plain loop (wait_group ST - 3), so the ring needs ST >= 4 to keep two slices in flight.
+  // The barrier of the ring sits in the LAST k step of a slice: the next slice's wait + __syncthreads + first fragment loads are issued
+  // before that step's MMAs, so their latency hides under 32 MMAs per warp instead of idling the tensor pipe at every slice boundary (the
+  // CUTLASS multistage order).  Slice kt + 1 must have landed at slice kt's last step: one group less of lead than the plain loop
+  // (wait_group ST - 3), so the ring needs ST >= 4 to keep two slices in flight.
   static_assert(C::ST >= 3, "ring depth");
   cp_async_wait<C::ST - 2>();
   __syncthreads();                                   // slice 0 landed
@@ -248,8 +256,8 @@ DEVI void zero_acc(float (&acc)[C::MT][C::NT][4]) {
     for (int nt = 0; nt < C::NT; ++nt) { acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f; }
 }
 
-// Generic tile loader for an operand stored [rows][ld] (K contiguous): rows r0 .. r0 + R of columns k0 .. k0 + BK into a stage laid out [R][BK] (CPR = BK / 8 chunks per row)
-// row_ptr(r) returns the global pointer of row r (r < R) of the tile or nullptr to zero-fill
+// Generic tile loader for an operand stored [rows][ld] (K contiguous): rows r0 .. r0 + R of columns k0 .. k0 + BK into a stage laid out
+// [R][BK] (CPR = BK / 8 chunks per row) row_ptr(r) returns the global pointer of row r (r < R) of the tile or nullptr to zero-fill
 template <int R, int CPR, int NTHR, class RowPtr>
 DEVI void load_rows_k(uint32_t stage, int k0, const RowPtr& row_ptr, int tid) {
   static_assert((R * CPR) % NTHR == 0, "tile copy");

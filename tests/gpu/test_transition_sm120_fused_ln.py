@@ -1,6 +1,7 @@
-"""RTX 5090 (sm_120a) Transition, bf16 inference at D >= 256: the LayerNorm folded into the dual GEMM (statistics kernel + gamma-folded weights + the epilogue's
-rstd (acc - mean cs) + bias) stays inside the accuracy standard (error against an fp64 evaluation no larger than the unfused ln_fwd + dual chain's, up to rounding),
-also for an input with a large mean, and is the path that serves from ``SM120_FUSED_LN_MIN_ROWS`` rows on."""
+"""RTX 5090 (sm_120a) Transition, bf16 inference at D >= 256: the LayerNorm folded into the dual GEMM (statistics kernel + gamma-folded
+weights + the epilogue's rstd (acc - mean cs) + bias) stays inside the accuracy standard (error against an fp64 evaluation no larger than
+the unfused ln_fwd + dual chain's, up to rounding), also for an input with a large
+mean, and is the path that serves from ``SM120_FUSED_LN_MIN_ROWS`` rows on."""
 
 import copy
 
@@ -57,7 +58,8 @@ def test_few_rows_and_training_keep_the_unfused_chain() -> None:
 
 
 def test_row_blocks_with_the_fused_layernorm_stay_accurate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An inference call past ``SM120_INFER_MAX_ROWS`` (``forward_into`` per row block: two fused blocks and one unfused remainder here) is as accurate as the single call."""
+    """An inference call past ``SM120_INFER_MAX_ROWS`` (``forward_into`` per row block:
+    two fused blocks and one unfused remainder here) is as accurate as the single call."""
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm80 as fw
 
     module = _module(256, 2)
@@ -75,7 +77,8 @@ def test_row_blocks_with_the_fused_layernorm_stay_accurate(monkeypatch: pytest.M
 
 
 def test_statistics_overlap_matches_the_serial_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Above ``SM120_STATS_OVERLAP_MIN_ROWS`` the statistics run on a side stream in row chunks (and under a CUDA graph): the output bits of the serial pass."""
+    """Above ``SM120_STATS_OVERLAP_MIN_ROWS`` the statistics run on a side stream
+    in row chunks (and under a CUDA graph): the output bits of the serial pass."""
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm80 as fw
 
     module = _module(256, 2)
@@ -100,7 +103,8 @@ def test_statistics_overlap_matches_the_serial_pass(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize(("d", "n", "rows"), [(256, 4, 70001), (384, 2, 66000), (512, 4, 65536)])
 def test_big_work_tiles_give_the_same_bits(monkeypatch: pytest.MonkeyPatch, d: int, n: int, rows: int) -> None:
-    """The 128-row tiles of the fused LayerNorm path (dual config 14, squeeze config 13) accumulate every output element in the order of the 64-row ones: the same bits."""
+    """The 128-row tiles of the fused LayerNorm path (dual config 14, squeeze config 13)
+    accumulate every output element in the order of the 64-row ones: the same bits."""
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm80 as fw
 
     module = _module(d, n)
@@ -119,7 +123,8 @@ def test_big_work_tiles_give_the_same_bits(monkeypatch: pytest.MonkeyPatch, d: i
 
 
 def test_training_forward_with_128_row_tiles_keeps_the_bits(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The training forward at D >= 256 takes dual config 14 / squeeze config 13 (``SM120_FUSED_LN_MIN_ROWS`` and up): outputs and gradients of the 64-row tiles' bits."""
+    """The training forward at D >= 256 takes dual config 14 / squeeze config 13
+    (``SM120_FUSED_LN_MIN_ROWS`` and up): outputs and gradients of the 64-row tiles' bits."""
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm80 as fw
 
     module = _module(256, 4)
@@ -150,7 +155,8 @@ def test_training_forward_with_128_row_tiles_keeps_the_bits(monkeypatch: pytest.
     ],
 )
 def test_fold_tile_rules(m: int, d: int, h: int, expected: tuple[int, int]) -> None:
-    """The folded-LayerNorm inference tiles: dual 14 below ``SM120_FOLD_14_ROWS`` rows and, from d 512, from ``SM120_FOLD_14_WORK_D512``; 14 / 13 from the big work."""
+    """The folded-LayerNorm inference tiles: dual 14 below ``SM120_FOLD_14_ROWS`` rows
+    and, from d 512, from ``SM120_FOLD_14_WORK_D512``; 14 / 13 from the big work."""
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm80 as fw
 
     assert fw._fold_tiles(m, h, 2, 2, d) == expected

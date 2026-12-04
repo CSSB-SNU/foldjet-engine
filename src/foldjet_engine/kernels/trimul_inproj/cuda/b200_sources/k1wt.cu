@@ -1,4 +1,4 @@
-// k1wt.cu -- (2026-11-18, round 3 training part 8; agent r3-trimul-train) the TRAINING front of the D64 / D128 one-direction path at
+// k1wt.cu -- (agent r3-trimul-train) the TRAINING front of the D64 / D128 one-direction path at
 // one-ring weight residency (every weight K-block of the CTA's tiles fits the ring: L128): k1w.cu's kernel (front LayerNorm, gated
 // projections, token mask -> planes; the same bits) with two changes, so the forms launch leaves the front's critical path:
 //   - the four front matrices are read as the stored fp32 master parameters and rounded to bf16 (round to nearest even: the forms
@@ -8,7 +8,7 @@
 //     forms launch (forms_gs_kernel, a programmatic dependent on the SMs this grid leaves free) does not wait for it at entry -- it reads
 //     only the parameters and the RNG scalars, older than this grid's wait -- and waits at its end, so its completion orders this grid
 //     before the contraction (an ordinary launch).
-// k1w.cu (the inference agent's) is unchanged; this copy is its kernel as of 2026-11-18 with the above edits.
+// k1w.cu (the inference agent's) is unchanged; this copy is its kernel as of with the above edits.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include "sm100.cuh"
@@ -30,17 +30,20 @@ constexpr int OSTW = 64 * 32 * 2;              // per-warp output box: [64 ch][3
 #define K1W_EARLY 1   // the first ring fills are issued by thread 0 at kernel entry (one-tile latency: L128 / L256)
 #endif
 #ifndef K1W_PDL
-#define K1W_PDL 1   // launched as a programmatic dependent: barrier init, tensor-map prefetch and the TMEM allocation overlap the previous kernel
+#define K1W_PDL 1   // launched as a programmatic dependent: barrier init, tensor-map
+                    // prefetch and the TMEM allocation overlap the previous kernel
 #endif
 #ifndef K1W_XKEEP
 #define K1W_XKEEP 24   // x stays in L2 for k3g / the backward (no evict-first hint) while it is at most this many MB
 #endif
 #ifndef K1W_TRIG
-#define K1W_TRIG 1   // launch_dependents at entry: the inference contraction (ctr.cu, a programmatic dependent) schedules its CTAs as k1w's retire
+#define K1W_TRIG 1   // launch_dependents at entry: the inference contraction (ctr.cu,
+                     // a programmatic dependent) schedules its CTAs as k1w's retire
 #endif
 #ifndef K1W_SPRE
-#define K1W_SPRE 1   // D > K1W_INSTAT: k1w_stats (the previous kernel, plain launch) triggers at entry and writes only mean / rstd, so k1w loads
-                     // x, the weights and the affine before griddepcontrol.wait; only the transform warps wait, before they read mean / rstd
+#define K1W_SPRE 1   // D > K1W_INSTAT: k1w_stats (the previous kernel, plain launch) triggers at entry and writes only mean / rstd, so k1w
+                     // loads x, the weights and the affine before griddepcontrol.wait; only the transform warps wait, before they read mean
+                     // / rstd
 #endif
 #ifndef K1W_NXS256
 #define K1W_NXS256 4
@@ -137,7 +140,7 @@ __global__ void __launch_bounds__(NTHREADS, 1)
   if (warp == 2) { tmem_alloc(&B.tmem, 512); tmem_relinquish(); }
   constexpr bool SPRE = K1W_SPRE && D > K1W_INSTAT;   // the wait moves to the transform warps (mean / rstd)
   static_assert(!SPRE, "k1wt: in-kernel statistics only");
-  // af (part 12): AFTER the wait-first forms launch, whose output this grid does not read (the masters, x, the mask and the LayerNorm
+  // af: AFTER the wait-first forms launch, whose output this grid does not read (the masters, x, the mask and the LayerNorm
   // vectors are older than that launch's wait): no wait here, one at the exit (this grid completes after the forms launch)
   if (!af) pdl_wait();   // as k1w: nothing global is read before this
   pdl_trigger();   // after the wait: the forms launch after this one (forms_gs_kernel) does not wait at entry and reads the RNG scalars

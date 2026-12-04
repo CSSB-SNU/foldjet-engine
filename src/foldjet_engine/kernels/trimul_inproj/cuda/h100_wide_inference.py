@@ -255,7 +255,8 @@ def _run(x, weights, mask):
 
         fold_into(wp, go, bo, wpf, wg, gi, bi, wgf, uv, gfold)
     else:
-        _fold[(D, 2 if gfold else 1)](wp, go, bo, wpf, wg, gi, bi, wgf, uv, D, BLOCK=triton.next_power_of_2(H), GATE=gfold, num_warps=4)  # ty: ignore[unknown-argument]
+        # ty: ignore[unknown-argument]
+        _fold[(D, 2 if gfold else 1)](wp, go, bo, wpf, wg, gi, bi, wgf, uv, D, BLOCK=triton.next_power_of_2(H), GATE=gfold, num_warps=4)
     k3, smem3 = _compile("k3", D, (bn, stages, gfold))
     p3 = launch.Struct(
         [

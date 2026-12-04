@@ -247,8 +247,8 @@ def test_serving_gate(f8t) -> None:
 @pytest.mark.skipif(not _H100, reason="H100")
 def test_saved_o_e4m3_mode(f8t) -> None:
     """Round 4 (O8: the saved attention output o stored as e4m3 + a delayed scale, dequantised in the backward): quantize / dequantize
-    match PyTorch's rounding, the forward output is the bwd route's, the saved bytes shrink, gradients stay inside the FP8 budget (0.4 -> ~2.6 %
-    on the gate / out gradients), the step is deterministic."""
+    match PyTorch's rounding, the forward output is the bwd route's, the saved bytes shrink, gradients stay inside the FP8 budget (0.4 ->
+    ~2.6 % on the gate / out gradients), the step is deterministic."""
     torch.manual_seed(1)
     o = (torch.randn(8, 128, 2048, device="cuda") * 3).bfloat16()
     inv = torch.full((1,), 0.25, device="cuda")

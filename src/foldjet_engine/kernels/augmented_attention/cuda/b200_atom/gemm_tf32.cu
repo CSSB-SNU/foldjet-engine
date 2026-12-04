@@ -23,17 +23,18 @@
 // warp 1 the MMAs (whole warp, elect_one), warp 2 owns TMEM, warps 4..11 are the epilogue (two warpgroups take alternate 32-column
 // chunks; a thread owns one row = one TMEM lane) and store each 32 x 32 chunk through a per-warp double-buffered 4 KB staging
 // (128-B swizzle) with a TMA store; warps 12..15 round the A slices (16 KB: 8 float4 per thread).
-// Budgets. smem: 3 stages of A 16 KB (128 rows x 32 fp32) | B 32 KB (256 rows x 32 fp32) + 8 warps x 2 x 4 KB staging + barriers = 213248 B.
+// Budgets. smem: 3 stages of A 16 KB (128 rows x 32 fp32) | B 32 KB (256
+// rows x 32 fp32) + 8 warps x 2 x 4 KB staging + barriers = 213248 B.
 // TMEM: two accumulators of NT columns (512 allocated): the epilogue of tile i overlaps the MMAs of tile i + 1. Registers: <= 128
 // (512 threads), the epilogue holds two 32-value chunks at most.
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
 using namespace s100;
 
-// Round 3 part 10 (2026-11-18): the input ring is 192 KB deep -- 6 stages of 32 KB at NT = 128, 4 of 48 KB at NT = 256 (was 3 x 48 KB):
+// The input ring is 192 KB deep -- 6 stages of 32 KB at NT = 128, 4 of 48 KB at NT = 256 (was 3 x 48 KB):
 // at many tiles the product is memory-bound (the training profile: 3.2 - 5.5 TB/s) and a stage of A is all a CTA has in flight from HBM;
 // the epilogue stagings went from two 4 KB buffers a warp to one to make the room.
-// Round 3 part 11 (2026-11-18), -DK64=1: a stage holds two K-slices (K = 64), each operand loaded by ONE 3-D TMA box [32 x rows x 2 slices]
+// -DK64=1: a stage holds two K-slices (K = 64), each operand loaded by ONE 3-D TMA box [32 x rows x 2 slices]
 // (maps (32, rows, K / 32) with the slice stride 128 B): a thread issues about one TMA load per ~600 clk whatever the box (the SWA agent's
 // finding), and the 16-KB boxes of the K = 32 stages held the K 256 / 512, N 128 products of the training step at ~3.5 TB/s. NT = 128 only
 // (3 stages of 64 KB). Same MMAs in the same order: the same bits.

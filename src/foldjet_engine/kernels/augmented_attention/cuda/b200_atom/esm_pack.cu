@@ -1,10 +1,10 @@
-// esm_pack.cu — ESMFold2's TRAINING weight packs in ONE launch (AtomDiTESMFold2Pair on the tcgen05 local-DiT block, round 3 part 7,
-// 2026-11-17; sm_100a, no tensor cores). A captured training step repeats its packs (the weights change between replays); the torch packs
+// esm_pack.cu — ESMFold2's TRAINING weight packs in ONE launch (AtomDiTESMFold2Pair on the tcgen05 local-DiT block;
+// sm_100a, no tensor cores). A captured training step repeats its packs (the weights change between replays); the torch packs
 // were ~30 launches of casts, cats and transposes (bf16) or ~12 (fp32). The layouts are the caller's (``local_dit_esm_b200``): a table of
 // up to 24 [128][128] units, each copied from its source (fp32 or bf16, a row pitch) to one or two places of the flat forward pack BF and,
 // optionally, transposed into the flat pack BT; a null source writes zeros. F32 = 0: bf16 outputs (the bf16 / master block); F32 = 1: fp32
-// outputs on the TF32 grid (cvt.rna, the fp32 block's kind::tf32 MMAs). The last CTA copies up to 4 [128] vectors into VEC (fp32, unrounded;
-// a null source: zeros).
+// outputs on the TF32 grid (cvt.rna, the fp32 block's kind::tf32 MMAs). The last CTA copies up to 4 [128] vectors into VEC (fp32,
+// unrounded; a null source: zeros).
 // One CTA per 16-column strip of a unit (8 per unit, as var_pack.cu). The unit table is a by-value parameter read with CONSTANT indices (a
 // compare chain): indexed at run time the compiler copies it into every thread's local memory (col_jobs.cu).
 // SPDX-License-Identifier: Apache-2.0

@@ -1,6 +1,6 @@
-"""RTX 5090 (sm_120a) Transition: (1) bf16 inference past ``SM120_INFER_MAX_ROWS`` runs as row blocks written into one output (the 64-row tile configs
-stay usable: the L 2048 pair call ran the 128-row ones) with the output bits of the single call; (2) the training forward keeps ``xn`` (no rebuild) above
-``SM120_XN_RECOMPUTE_MAX_ROWS`` rows and gives the same gradients as the rebuilding path."""
+"""RTX 5090 (sm_120a) Transition: (1) bf16 inference past ``SM120_INFER_MAX_ROWS`` runs as row blocks written into one output (the 64-row
+tile configs stay usable: the L 2048 pair call ran the 128-row ones) with the output bits of the single call; (2) the training forward keeps
+``xn`` (no rebuild) above ``SM120_XN_RECOMPUTE_MAX_ROWS`` rows and gives the same gradients as the rebuilding path."""
 
 import copy
 

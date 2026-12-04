@@ -45,8 +45,8 @@ __device__ __forceinline__ int vchunk(int r, int c8) {
   else return c8;
 }
 // d_hidden 8: a head's block of 128 MSA rows (128 x 16 B) is 2 KB contiguous both in the head-major o / v and in its (unswizzled)
-// staging tile, so the forward's o loads and v stores move it as a (256, 4) box of 512-byte rows instead of 128 rows of 16 bytes
-// (2026-11-17). flat_row(s0): the second coordinate of the 128-row block at s0 in that map.
+// staging tile, so the forward's o loads and v stores move it as a (256, 4) box of 512-byte rows instead of 128 rows of 16 bytes.
+// flat_row(s0): the second coordinate of the 128-row block at s0 in that map.
 constexpr bool FLATV = C == 8;
 __host__ __device__ constexpr int flat_row(int s0) { return FLATV ? s0 * C / 256 : s0; }
 static CUtensorMap head_map(void* p, long S, long N, uint32_t rows, const char* name) {
@@ -197,12 +197,12 @@ __device__ __forceinline__ void ln_half(__nv_bfloat16* tile, int r, int hf, cons
 }
 
 // ---------------------------------------------------------------------------------------------
-// ln_vg_w.  Tile = token n x 128 MSA rows s.  warp 0: x tiles by TMA (Wv once); warps 2 .. 2 + LNWARPS - 1: the LayerNorm in place (two threads a row at d_msa <= 128, 2026-11-17; a thread a row at 256);
-// warp 1: stores y by TMA (training) and issues v = y . Wv^T (M = 128 s, N = HC, K = D) into one of two TMEM accumulators;
-// the next four warps drain it (TMEM lane = s): a thread holds its row's HC values = eight C-wide head rows, written into eight [128 s][C]
-// tiles -- the head-major v boxes -- and stored by TMA.
+// ln_vg_w.  Tile = token n x 128 MSA rows s.  warp 0: x tiles by TMA (Wv once); warps 2 .. 2 + LNWARPS - 1: the LayerNorm in place (two
+// threads a row at d_msa <= 128; a thread a row at 256); warp 1: stores y by TMA (training) and issues v = y . Wv^T (M = 128 s, N = HC, K =
+// D) into one of two TMEM accumulators; the next four warps drain it (TMEM lane = s): a thread holds its row's HC values = eight C-wide
+// head rows, written into eight [128 s][C] tiles -- the head-major v boxes -- and stored by TMA.
 namespace lvw {
-// x stages: 3; 6 at d_msa 64 / 8 x 8 (16 KiB tiles; B200 2026-11-17, L128 / L256 depth 1024: 16.2 -> 15.7 us, 20.8 -> 18.9 us;
+// x stages: 3; 6 at d_msa 64 / 8 x 8 (16 KiB tiles; B200 L128 / L256 depth 1024: 16.2 -> 15.7 us, 20.8 -> 18.9 us;
 // d_msa 128 / 8 x 8 with 4 measured the same as with 3)
 constexpr int BS = 128, NST = WS ? 1 : (D == 64 && C == 8 ? 6 : 3), VB = WS ? 1 : 2;
 constexpr int XT = BS * D;                      // x / y tile [KB][128][64]
@@ -218,7 +218,8 @@ constexpr int TCOLS = 2 * HC < 32 ? 32 : 2 * HC;
 static_assert(SMEM <= 232448, "one CTA per SM");
 }  // namespace lvw
 
-template <typename LT_, bool F8_ = false>      // F8_: EXPERIMENTAL e4m3 v (opt-in pwa_fp8_b200 route, docs/b200/fp8.md); false = the default kernel
+template <typename LT_, bool F8_ = false>      // F8_: EXPERIMENTAL e4m3 v (opt-in pwa_fp8_b200 route,
+                                               // docs/b200/fp8.md); false = the default kernel
 __global__ void __launch_bounds__(lvw::THREADS, 1) ln_vg_w_sm100(
     int N, int S, int ntiles, float eps, int want_y,
     const __grid_constant__ CUtensorMap xmap,     // m [S][N][D]: (D, N, S), box (64, 1, 128), 128B swizzle
@@ -404,16 +405,17 @@ __device__ __forceinline__ void ld256(const void* p, uint4& a, uint4& b) {
 
 
 // ---------------------------------------------------------------------------------------------
-// gate_out_w.  Per tile of one token n x 128 MSA rows s (a head's o block is 128 consecutive rows: 8 C bytes x 128 contiguous): g = sigmoid(y Wg^T) [128 x HC], u = g * o,
-// out = msa + drop(bf16(u Wo^T)).  warp 0: o | msa tiles (2-stage ring), the resident Wg, Wo; warp 1: tcgen05 issue; warps 2-9: the gate
-// drain (u back to TMEM, packed, as the out GEMM's A); warps 10-13: the output epilogue; warps 14 on: y = LN(msa) in place (8 warps, two threads a row, at d_msa <= 128; 4 warps, a thread a row, at 256). The work goes
-// in half-tile steps (heads 0-3 / 4-7): the gate GEMM of the next half runs while this half drains, the out GEMM takes u in two K halves.
+// gate_out_w.  Per tile of one token n x 128 MSA rows s (a head's o block is 128 consecutive rows: 8 C bytes x 128 contiguous): g =
+// sigmoid(y Wg^T) [128 x HC], u = g * o, out = msa + drop(bf16(u Wo^T)).  warp 0: o | msa tiles (2-stage ring), the resident Wg, Wo; warp
+// 1: tcgen05 issue; warps 2-9: the gate drain (u back to TMEM, packed, as the out GEMM's A); warps 10-13: the output epilogue; warps 14 on:
+// y = LN(msa) in place (8 warps, two threads a row, at d_msa <= 128; 4 warps, a thread a row, at 256). The work goes in half-tile steps
+// (heads 0-3 / 4-7): the gate GEMM of the next half runs while this half drains, the out GEMM takes u in two K halves.
 namespace gow {
 constexpr int BM = 128;
 constexpr int OT = BM * HC;                     // o tile [8 heads][128 rows][C]
 constexpr int YT = BM * D;                      // msa tile [KB][128][64] -> y in place (the gate GEMM's A)
 constexpr int STAGE = OT + YT;
-// o | msa stages: 2; 4 at d_msa 64 / 8 x 8 (B200 2026-11-17, L128 / L256 depth 1024: 18.7 -> 16.7 us, 35.8 -> 29.9 us; d_msa 128 / 8 x 8
+// o | msa stages: 2; 4 at d_msa 64 / 8 x 8 (B200 L128 / L256 depth 1024: 18.7 -> 16.7 us, 35.8 -> 29.9 us; d_msa 128 / 8 x 8
 // with 3 measured the same as with 2)
 constexpr int NST = WS ? 1 : (D == 64 && C == 8 ? 4 : 2);
 constexpr int WGT = HC * D;                     // Wg [KB][HC][64]
@@ -426,13 +428,14 @@ constexpr int WBUF = WS ? WRS * SLOT : WGT + WOT;
 #ifndef PW_GLN2
 #define PW_GLN2 (PW_LN2 && PW_C != 32)
 #endif
-constexpr bool GLN2 = PW_GLN2;                  // B200 2026-11-17: the gate pass spent 3-9 us of 17-58 in the one-thread LayerNorm
+constexpr bool GLN2 = PW_GLN2;                  // B200: the gate pass spent 3-9 us of 17-58 in the one-thread LayerNorm
 constexpr int LNWARPS = GLN2 ? 8 : 4;
 constexpr int THREADS = (14 + LNWARPS) * 32;
 constexpr int LNB_ = WS ? 0 : 2 * D * 4;          // gamma / beta in shared memory (WS: the LayerNorm reads them through L1: no room)
 constexpr int SMEM = 1024 + (NST * STAGE + WBUF) * 2 + LNB_ + 512;
 constexpr int GREG = WS ? 1 : 2, OB = WS ? 1 : 2;               // TMEM gate-half regions, out buffers
-constexpr int COL_G = 0, COL_U = GREG * (HC / 2), COL_OUT = COL_U + HC / 2;   // gate [GREG][HC / 2] fp32 | u [HC / 2] packed bf16 | out [OB][D]
+constexpr int COL_G = 0, COL_U = GREG * (HC / 2), COL_OUT = COL_U + HC / 2;   // gate [GREG][HC / 2] fp32 | u [HC
+                                                                              // / 2] packed bf16 | out [OB][D]
 constexpr int TCOLS = 512;
 constexpr uint32_t ID_G = idesc_bf16(128, HC / 2, 0, 0);
 constexpr uint32_t ID_OUT = idesc_bf16(128, D, 0, 0);
@@ -877,7 +880,8 @@ __global__ void __launch_bounds__(glw::THREADS, 1) glue_w_sm100(
       __syncwarp();
     }
   } else {
-    const int q = warp & 3, pp = (warp - 2) >> 2, r = q * 32 + lane;   // TMEM lane = row s0 + r; pp: heads 4 pp .. 4 pp + 3, channels of half pp
+    const int q = warp & 3, pp = (warp - 2) >> 2, r = q * 32 + lane;   // TMEM lane = row s0 + r; pp: heads 4
+                                                                       // pp .. 4 pp + 3, channels of half pp
     for (int lt = 0; lt < nt; ++lt) {
       int n, s0; tile(lt, n, s0);
       const int st = lt % NST, b = lt % NB, s = s0 + r;
@@ -989,7 +993,8 @@ static_assert(SMEM <= 232448 && STAGE * 2 >= 4 * 2 * D * 4, "one CTA per SM; the
 
 // the K-major A descriptor of the dv tile's k-step kk (16 value channels): [128 s][C] head blocks as TMA landed them
 __device__ __forceinline__ uint64_t dv_desc(const __nv_bfloat16* dv, int kk) {
-  if constexpr (C == 8) return sdesc(sa(dv + 2 * kk * 128 * 8), 128 * 8 * 2, 128, 0);       // no swizzle: core matrices 8 rows x 16 B; heads 2kk, 2kk+1 along K
+  if constexpr (C == 8) return sdesc(sa(dv + 2 * kk * 128 * 8), 128 * 8 * 2, 128, 0);       // no swizzle: core matrices 8 rows
+                                                                                            // x 16 B; heads 2kk, 2kk+1 along K
   else if constexpr (C == 16) return sdesc(sa(dv + kk * 128 * 16), 16, 256, 6);             // 32B swizzle, one head a step
   else return desc_k64(dv + (kk >> 1) * 128 * 32 + (kk & 1) * 16);                         // 64B swizzle, two steps a head
 }
@@ -1212,7 +1217,8 @@ __global__ void __launch_bounds__(dbw::THREADS, 1) dvb_w_sm100(
 // (tcgen05, one 256-column TMEM region per half, so the next half's GEMMs run while this one drains); a thread a row: g = sigmoid(G),
 // do = DU g, dgp = DU o g (1 - g), go = g o.
 //   warp 0: the y | dres tile (one stage) and the dout' store;  warp 1: tcgen05;  warps 2-9: the dropout prep and the drain (a row and two
-//   heads of the half a thread);  warp 10: the weight ring (16 KiB slots: a half's Wg k-block [128 hc][64 d] or Wo k-block [2][64 d][64 hc]).
+//   heads of the half a thread);  warp 10: the weight ring (16 KiB slots: a half's Wg k-block [128 hc][64 d] or Wo k-block [2][64 d][64
+//   hc]).
 namespace gws {
 constexpr int BS = 128;
 constexpr int YT = BS * D;                      // y [KB][128 s][64], 128B swizzle (64 KiB)
@@ -1347,7 +1353,8 @@ __global__ void __launch_bounds__(gws::THREADS, 1) glue_ws_sm100(
     for (int lt = 0; lt < nt; ++lt) {
       const int t = (int)blockIdx.x + lt * (int)gridDim.x, n = t / NSB, s = (t % NSB) * BS + r;
       wait(full, lt & 1);
-      if (DMASK != nullptr) {                    // dout' = dres . keep / (1 - p) in place: row r, channel half pp (keep is per token, channel)
+      if (DMASK != nullptr) {                    // dout' = dres . keep / (1 - p) in place: row r,
+                                                 // channel half pp (keep is per token, channel)
         const uint4* km = reinterpret_cast<const uint4*>(sMK);
 #pragma unroll 4
         for (int e = 0; e < D / 16; ++e) {
@@ -1713,7 +1720,8 @@ std::vector<torch::Tensor> ln_vg_w(torch::Tensor m, torch::Tensor lnw, torch::Te
   return {v, y};
 }
 
-// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): ln_vg_w with v written as e4m3 (v * qv, saturating) -> (v8 head-major [H, N, S*C] e4m3, y or empty)
+// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): ln_vg_w with v written
+// as e4m3 (v * qv, saturating) -> (v8 head-major [H, N, S*C] e4m3, y or empty)
 std::vector<torch::Tensor> ln_vg_w_f8(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wv, double eps, double qv, bool want_y, int64_t ctas) {
   using namespace lvw;
   TORCH_CHECK(m.is_contiguous() && m.scalar_type() == torch::kBFloat16 && m.dim() == 3 && m.size(2) == D, "m: [S, N, d_msa] bf16");

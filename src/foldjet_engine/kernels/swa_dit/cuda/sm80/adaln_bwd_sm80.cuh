@@ -1,11 +1,14 @@
-// adaln_bwd_sm80.cuh -- the adaLN-modulated RMSNorm backward of a 16-row tile that ends the FFN dy kernel and the qkvg backward kernel (A100 / sm_80).  For a row with the input q (q1 of the FFN half,
-// the block input of the first half), its modulation scale, the gradient dx of the normalised-and-modulated tensor (the f1-ordered accumulators ``acc`` of the kernel's last product) and the residual
-// gradient dres:
+// adaln_bwd_sm80.cuh -- the adaLN-modulated RMSNorm backward of a 16-row tile that ends the FFN dy kernel and the qkvg backward kernel
+// (A100 / sm_80).  For a row with the input q (q1 of the FFN half, the block input of the first half), its modulation scale, the gradient
+// dx of the normalised-and-modulated tensor (the f1-ordered accumulators ``acc`` of the kernel's last product) and the residual gradient
+// dres:
 //
 //   rstd = 1 / sqrt(mean(q^2) + eps),  xh = q rstd,  dxh = dx (1 + scale)
-//   dq = rn(dres + rstd (dxh - xh mean(dxh xh))),  d scale = dx xh,  d shift = dx          (the modulation gradients: ``bwd_rows_sm80.cuh``)
+//   dq = rn(dres + rstd (dxh - xh mean(dxh xh))),  d scale = dx xh,  d shift = dx          (the modulation gradients:
+//                                                                                          ``bwd_rows_sm80.cuh``)
 //
-// Three passes over the 32 channels a thread holds of a row (rstd, the mean, the outputs) that recompute xh and dxh instead of holding them.
+// Three passes over the 32 channels a thread holds of a row (rstd, the
+// mean, the outputs) that recompute xh and dxh instead of holding them.
 #pragma once
 #include "bwd_rows_sm80.cuh"
 #include "qkvg_fwd_sm80.cuh"     // rn
@@ -14,13 +17,16 @@ namespace sw80 {
 
 DEVI float4 ldg_f4b(const float* p) { return __ldg(reinterpret_cast<const float4*>(p)); }
 
-// acc[gq][j][2 hh + e]: dx of channel 32 gq + 8 q4 + 2 j + e of row g8 + 8 hh.  ``scale`` = the modulation's scale columns of the batch row start at mod + mrow 768 + scale_col; the shift gradient
-// goes to dmod[.., shift_col + c], the scale gradient to dmod[.., shift_col + 128 + c].
+// acc[gq][j][2 hh + e]: dx of channel 32 gq + 8 q4 + 2 j + e of row g8 + 8 hh.  ``scale`` = the modulation's scale columns of the batch row
+// start at mod + mrow 768 + scale_col; the shift gradient goes to dmod[.., shift_col + c], the scale gradient to dmod[.., shift_col + 128 +
+// c].
 template <int MODE>
 DEVI void adaln_bwd_epilogue(const float (&acc)[4][4][4], const RowMap& rm, int lane, const __nv_bfloat16* q, const __nv_bfloat16* dres, const float* mod, int scale_col, __nv_bfloat16* dq_out,
                              float* dmod, int shift_col, int B, int S, float eps) {
   const int q4 = lane & 3;
-  float res[4][2] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};         // MODE_HOIST: per group of 32 channels, this lane's two reduced values (d shift | d scale), summed over the row halves
+  float res[4][2] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};         // MODE_HOIST: per group of 32 channels,
+                                                                              // this lane's two reduced values (d shift
+                                                                              // | d scale), summed over the row halves
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     uint4 uq[4];
@@ -77,7 +83,9 @@ DEVI void adaln_bwd_epilogue(const float (&acc)[4][4][4], const RowMap& rm, int 
     }
   }
   if (MODE == MODE_HOIST && rm.rok[0]) {
-    const int b2 = (lane >> 2) & 1, c0 = 4 * ((lane >> 3) & 1) + 2 * ((lane >> 4) & 1);      // g8_base(lane, 16) = 8 b2 + c0: the group (shift | scale) and the channel pair of this lane
+    const int b2 = (lane >> 2) & 1, c0 = 4 * ((lane >> 3) & 1) + 2 * ((lane >> 4) & 1);      // g8_base(lane, 16) = 8 b2 + c0:
+                                                                                             // the group (shift | scale) and
+                                                                                             // the channel pair of this lane
 #pragma unroll
     for (int gq = 0; gq < 4; ++gq)
       *reinterpret_cast<float2*>(dmod + ((size_t)rm.blk * B * S + rm.mrow[0]) * 768 + shift_col + 128 * b2 + 32 * gq + 8 * q4 + c0) = make_float2(res[gq][0], res[gq][1]);

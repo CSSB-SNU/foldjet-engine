@@ -71,7 +71,9 @@ def _planes(x, weights, token, gi, bi, xs, d, transposed, sub, scales, margin, a
     abq = torch.empty((2 * d, npad, npad), dtype=torch.float8_e4m3fn, device=x.device)
     if (
         d == 512
-    ):  # the packed shared-resident K1 (the bf16 route's D512 front) with the e4m3 plane store: weights pre-scaled and packed once per calibration
+        # the packed shared-resident K1 (the bf16 route's D512 front) with the e4m3 plane store: weights pre-scaled and packed once per
+        # calibration
+    ):
         from ._h100_pack import owned_bf16_mask
         from .h100_b200style_ss_regtune import front_f8, prescale_pack
 
@@ -252,27 +254,37 @@ GUARD = _os.environ.get(
     "FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync"
 )  # "sync" (eager only) | "lazy" (no host sync: capturable) | "off". Under CUDA-graph capture the guard is always lazy.
 HEADROOM = float(_os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
-#: smallest L the FP8 planes take, per (width, direction: 1 outgoing / 2 incoming); below it the bf16 default route runs unchanged. Measured on H100 (CUDA-graph replay of the module,
-#: same-cubin control): D128 outgoing loses 1-3 % up to L128 and wins from L144 (-5 %), D128 incoming loses 0-7 % up to L176 and wins from L192 (-8 %); D256 shows no GPU gain below
-#: L224 outgoing (+-3 %, and +15-20 us of host launch work against the default in eager mode; -6 % from L224), incoming from L144 (flat up to L128, -10 % at L144-176 where the default incoming is slower than its
+#: smallest L the FP8 planes take, per (width, direction: 1 outgoing / 2 incoming); below it the bf16 default route runs unchanged. Measured
+#: on H100 (CUDA-graph replay of the module,
+#: same-cubin control): D128 outgoing loses 1-3 % up to L128 and wins from L144 (-5 %), D128 incoming loses 0-7 % up to L176 and wins from
+#: L192 (-8 %); D256 shows no GPU gain below
+#: L224 outgoing (+-3 %, and +15-20 us of host launch work against the default in eager mode; -6 % from L224), incoming from L144 (flat up
+#: to L128, -10 % at L144-176 where the default incoming is slower than its
 #: outgoing, flat at L192, -7 % from L224). ``FOLDJET_ENGINE_TRIMUL_FP8_MINL=<n>`` replaces every gate (0 = none).
 #: direction 0 = bidirectional: D128 graph replay 0.95 at L256, 1.00-1.04 at L144-224; D256 1.01-1.04 up to L768, 0.975 at L1024
-#: D64 / D384 (n64 K1 blocks, 3.0.0 exploration): D64 +13.5 % at L128, -2 % at L256 (control 1.00: not clear), -10 % from L512; D384 -4 .. -8 % from L128 (graph replay, cool);
-#: bidirectional D64 +4 % at L512, L1024 -7 % cool but +8 % sustained, -22 % at L2048; bidirectional D384 -3 % at L512 (not clear), -8 % at L1024
+#: D64 / D384 (n64 K1 blocks, 3.0.0 exploration): D64 +13.5 % at L128, -2 % at L256 (control 1.00: not clear), -10 % from L512; D384 -4 ..
+#: -8 % from L128 (graph replay, cool);
+#: bidirectional D64 +4 % at L512, L1024 -7 % cool but +8 % sustained, -22 % at L2048; bidirectional D384 -3 % at L512 (not clear), -8 % at
+#: L1024
 MIN_L = {(128, 1): 144, (128, 2): 192, (256, 1): 224, (256, 2): 144, (128, 0): 256, (256, 0): 1024}
 MIN_L.update({(64, 1): 512, (64, 2): 512, (384, 1): 128, (384, 2): 128, (64, 0): 2048, (384, 0): 1024})
-#: D512 (IntelliFold2 trunk; one direction, L % 128 == 0, packed shared-resident K1 with the e4m3 plane store + k3reorder K3_CSCALE=2): every length gains (graph replay, FP8 / default 0.76 at L128, 0.87 at L256, 0.89-0.94 at L384-L2048, control 1.00): no gate
+#: D512 (IntelliFold2 trunk; one direction, L % 128 == 0, packed shared-resident K1 with the e4m3 plane store + k3reorder K3_CSCALE=2):
+#: every length gains (graph replay, FP8 / default 0.76 at L128, 0.87 at L256, 0.89-0.94 at L384-L2048, control 1.00): no gate
 MIN_L.update({(512, 1): 0, (512, 2): 0})
-#: D512 (IntelliFold2 trunk) is served only inside what was measured: B = 1, L <= MAX_L_512; FOLDJET_ENGINE_TRIMUL_FP8_D512=0 switches the D512 route off (every other width unchanged)
+#: D512 (IntelliFold2 trunk) is served only inside what was measured: B = 1, L <= MAX_L_512; FOLDJET_ENGINE_TRIMUL_FP8_D512=0 switches the
+#: D512 route off (every other width unchanged)
 MAX_L_512 = 2048
 D512 = _os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_D512", "1") != "0"
-#: widths the route serves: D128 / D256 (n128 K1 blocks) and, from the 3.0.0 exploration (branch fp8x/trimul), D64 / D384 (n64 K1 blocks), D512 (the packed K1)
+#: widths the route serves: D128 / D256 (n128 K1 blocks) and, from the 3.0.0 exploration (branch fp8x/trimul), D64 / D384 (n64 K1 blocks),
+#: D512 (the packed K1)
 WIDTHS = (64, 128, 256, 384, 512)
 #: samples per call the route takes (B > 1 runs the one-sample route per sample into one output; exploration, branch fp8x/trimul)
 MAX_SAMPLES = 16
 _MINL_ENV = _os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
 GUARD_STATS = {"calls": 0, "retries": 0, "fallbacks": 0, "capture_fallbacks": 0}
-_CACHES: dict = {}  # calibration state per module (key: data_ptr of its to_left weight; dropped when that tensor is freed): static device tensors, so a captured graph reads them at replay
+# calibration state per module (key: data_ptr of its to_left weight; dropped when that tensor is freed): static device tensors, so a
+# captured graph reads them at replay
+_CACHES: dict = {}
 _LAZY: dict = {}
 
 
@@ -349,7 +361,9 @@ def serves(module, pair, mask, bidirectional) -> bool:
     if module.ln_pair.eps != 1e-5 or module.ln_out.eps != 1e-5:
         return False
     if d == 512 and (bidirectional or pair.shape[0] != 1 or pair.shape[1] % 128 or pair.shape[1] > MAX_L_512 or not D512):
-        return False  # D512 (measured: one direction, one sample, L % 128 == 0, L <= 2048; token-flat K3 k3reorder.cu K3_CSCALE=2): everything else keeps the bf16 route
+        # D512 (measured: one direction, one sample, L % 128 == 0, L <= 2048; token-flat K3 k3reorder.cu K3_CSCALE=2): everything else keeps
+        # the bf16 route
+        return False
     gate = MIN_L.get((d, 0 if bidirectional else 1 if module.outgoing else 2), 256)
     if pair.shape[1] < (int(_MINL_ENV) if _MINL_ENV is not None else gate):
         return False  # below the gate the bf16 default route is as fast or faster (see MIN_L)
@@ -444,8 +458,10 @@ def inference(
             GUARD_STATS["capture_fallbacks"] += 1
             return _default(pair, mask, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo, direction, lfac)
         cache = _CACHES[key] = {}
-        # keyed by the address of to_left's weight: drop the state when that tensor is freed, so another module whose weight later sits at the
-        # same address calibrates its own scales (a stale entry served another module's prescaled weights and K3 operands: wrong output, NaN)
+        # keyed by the address of to_left's weight: drop the state when that tensor is freed, so another module whose weight later sits at
+        # the
+        # same address calibrates its own scales (a stale entry served another module's prescaled weights and K3 operands: wrong output,
+        # NaN)
         weakref.finalize(wl, _CACHES.pop, key, None)
     lazy = GUARD == "lazy" or capturing or GUARD == "off"
     if GUARD == "lazy" or capturing:
@@ -471,7 +487,8 @@ def module_route(module, pair, mask, bidirectional):
     if not serves(module, pair, mask, bidirectional):
         return None
     m = mask.reshape(1, -1) if mask is not None else torch.empty(0, device=pair.device, dtype=torch.bool)
-    # RoseTTAFold3 (``_LeftScaled``): the module's ``to_left.weight`` is a fresh product ``W_a * (1 / n)`` per call -- no stable address to key
+    # RoseTTAFold3 (``_LeftScaled``): the module's ``to_left.weight`` is a fresh product ``W_a * (1 / n)`` per call -- no stable address to
+    # key
     # the calibration on and a new tensor inside every capture. The route takes the parameter itself and the factor beside it.
     lf = getattr(module, "left_length_factor", None)
     wl = module.left_base_weight if lf is not None else module.to_left.weight

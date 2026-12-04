@@ -1,21 +1,22 @@
-// oproj_bwd_fused_tf32.cu — the fp32 SWA atom block's whole out-projection backward in ONE kernel on sm_100a (TF32 tensor cores, tcgen05.mma
-// kind::tf32, fp32 accumulation): the former oproj prep kernel + cuBLAS dgated = datt Wo + oproj post kernel. The block output is
-// q1 = q + gate_a att,  att = gated Wo^T,  gated = sigmoid(g) o  (g: the raw gate, o: the attention output):
+// oproj_bwd_fused_tf32.cu — the fp32 SWA atom block's whole out-projection backward in ONE kernel on sm_100a (TF32 tensor cores,
+// tcgen05.mma kind::tf32, fp32 accumulation): the former oproj prep kernel + cuBLAS dgated = datt Wo + oproj post kernel. The block output
+// is q1 = q + gate_a att,  att = gated Wo^T,  gated = sigmoid(g) o  (g: the raw gate, o: the attention output):
 //   datt = dq1 gate_a                       (rounded to TF32: the A operand of dgated and an operand of dWo = datt^T gated)
 //   dgated = datt Wo                        (TMEM: M = 128 rows, N = 128, K = 128; Wo^T [128 j][128 c] resident in shared memory, 64 KB)
 //   so = sigmoid(g);  dO = dgated so;  dG = dgated o so (1 - so);  gated = so o;  Dv[n, h, s] = sum_{d in head h} dO o
-// -> DATT, GATED, DO [M, C] (TF32-rounded), dG into dP [M, 4C] at column 3C (TF32-rounded: dP is the operand of dx = dP W), Dv [N, H, S] fp32.
-// (d gate_a = sum_aug dq1 att is the FFN adaLN backward kernel's: it already walks the augments of every atom.)
+// -> DATT, GATED, DO [M, C] (TF32-rounded), dG into dP [M, 4C] at column 3C (TF32-rounded: dP is the operand of dx = dP W), Dv [N, H, S]
+// fp32. (d gate_a = sum_aug dq1 att is the FFN adaLN backward kernel's: it already walks the augments of every atom.)
 //
 // Tile: SP = min(A, 16) augments x AT = 128 / SP atoms of one batch element (<= 128 rows). Per tile the TMA ring carries, in the order the
 // row threads consume them, dq1 k-block kb (4-D box [32 channels, AT atoms, 1, SP augments]) and gate_a k-block kb (2-D box [32, AT] of
-// mod [B S, 6C]) for kb = 0..3, then o and g of head h for h = 0..3 (16 ring entries; the weights arrive once, at start, as four 16-KB boxes).
-// Warps: 0 TMA producer (ring); 1 TMEM allocator + MMA issuer; 3 TMA producer of Wo^T; 4-11 row threads, two warpgroups, thread = tile row =
-// TMEM lane: phase A (both warpgroups, channels 32 kb + 16 wg .. + 15): datt -> TMEM T_A (the MMA A operand) and the DATT store;
-// the MMA warp then issues 16 MMAs (4 k-blocks x 4 K = 8 steps) into T_D; phase E (warpgroup wg: heads 2 wg, 2 wg + 1, a whole 32-channel head
-// per thread, so the head sum Dv is thread-local): dO, dG, gated, Dv.
-// Outputs leave by TMA stores from SW128 / SW64 staging tiles. TMEM: datt (A) 0 | dgated (D) 128. Shared memory: Wo^T 64 KB | ring 4 x 16 KB |
-// staging 2 warpgroups x 3 tiles x 16 KB | barriers = 229,888 B.
+// mod [B S, 6C]) for kb = 0..3, then o and g of head h for h = 0..3 (16
+// ring entries; the weights arrive once, at start, as four 16-KB boxes).
+// Warps: 0 TMA producer (ring); 1 TMEM allocator + MMA issuer; 3 TMA producer of Wo^T; 4-11 row threads, two warpgroups, thread = tile row
+// = TMEM lane: phase A (both warpgroups, channels 32 kb + 16 wg .. + 15): datt -> TMEM T_A (the MMA A operand) and the DATT store;
+// the MMA warp then issues 16 MMAs (4 k-blocks x 4 K = 8 steps) into T_D; phase E (warpgroup wg: heads 2 wg, 2 wg + 1, a whole 32-channel
+// head per thread, so the head sum Dv is thread-local): dO, dG, gated, Dv.
+// Outputs leave by TMA stores from SW128 / SW64 staging tiles. TMEM: datt (A) 0 | dgated (D) 128. Shared memory: Wo^T 64 KB | ring 4 x 16
+// KB | staging 2 warpgroups x 3 tiles x 16 KB | barriers = 229,888 B.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -59,7 +60,7 @@ swa_oproj_bwd_fused_tf32_sm100(const __grid_constant__ CUtensorMap mdq1, const _
   const uint32_t su = smem_u32(sm);
   Bars& B = *reinterpret_cast<Bars*>(sm + O_BAR);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  // items (B200 2026-11-17, round 3 part 4): (tile, head group) -- NG = 1 / 2 / 4 groups of 4 / NG heads each (head h = hp NG + group),
+  // items (B200): (tile, head group) -- NG = 1 / 2 / 4 groups of 4 / NG heads each (head h = hp NG + group),
   // for few tiles (the host picks NG so that ntile NG fills the SMs): every item makes datt and dgated of its tile (group 0 stores
   // DATT), reads o / g of its heads only and runs their epilogues -- 3 staged stores per warpgroup instead of 6 (or one warpgroup only)
   const int nitem = ntile * NG, nh = 4 / NG, NAKi = 8 + 2 * nh;
@@ -146,7 +147,8 @@ swa_oproj_bwd_fused_tf32_sm100(const __grid_constant__ CUtensorMap mdq1, const _
       const int ia = NAKi * T, gi = group(T);
       auto slot_of = [&](int k) { return su + O_A + ((ia + k) % NA) * KB; };
       auto await_ = [&](int k) { mbar_wait(&B.afull[(ia + k) % NA], ((ia + k) / NA) & 1); };
-      // ---- phase A: datt = dq1 gate_a (this warpgroup's 16 channels of every k-block) -> TMEM T_A and the DATT store (SW64 tile [128][16])
+      // ---- phase A: datt = dq1 gate_a (this warpgroup's 16 channels of
+      // every k-block) -> TMEM T_A and the DATT store (SW64 tile [128][16])
 #pragma unroll 1
       for (int kb = 0; kb < 4; ++kb) {
         await_(2 * kb);
@@ -160,7 +162,8 @@ swa_oproj_bwd_fused_tf32_sm100(const __grid_constant__ CUtensorMap mdq1, const _
           dt[4 * e + 2] = tf32r(d4.z * g4.z); dt[4 * e + 3] = tf32r(d4.w * g4.w);
         }
         tmem_st16(trow + T_A + 32 * kb + 16 * wg, dt);
-        if (NG >= 4 ? kb % NG == gi : gi == 0) {                          // the items of a tile share the DATT stores (r3-swa part 20, NG 4: was
+        if (NG >= 4 ? kb % NG == gi : gi == 0) {                          // the items of a tile share the DATT
+                                                                          // stores (NG 4: was
           // group 0 alone: four store round trips through one staging tile on the CTAs every other CTA then waits for)
           stage_wait();
 #pragma unroll
@@ -175,7 +178,8 @@ swa_oproj_bwd_fused_tf32_sm100(const __grid_constant__ CUtensorMap mdq1, const _
       tc_fence_before();
       __syncwarp();
       if (lane == 0) mbar_arrive(&B.adone);
-      // ---- phase E: dgated is in T_D; warpgroup wg owns heads 2 wg, 2 wg + 1: a whole 32-channel head per thread. The o / g ring entries of
+      // ---- phase E: dgated is in T_D; warpgroup wg owns heads 2 wg, 2 wg
+      // + 1: a whole 32-channel head per thread. The o / g ring entries of
       //      head h are released one head at a time by every warp (the slots' count is 8; the other warpgroup only waits for them to
       //      arrive and releases them, so six slots suffice for the eight entries)
       mbar_wait(&B.dfull, T & 1);
@@ -198,7 +202,8 @@ swa_oproj_bwd_fused_tf32_sm100(const __grid_constant__ CUtensorMap mdq1, const _
             gv[4 * q] = g4.x; gv[4 * q + 1] = g4.y; gv[4 * q + 2] = g4.z; gv[4 * q + 3] = g4.w;
           }
           tmem_wait_ld();
-          if (NG == 1 && (h & 1) == 1) {                                            // both heads read out of T_D: the next tile's MMAs may start
+          if (NG == 1 && (h & 1) == 1) {                                            // both heads read out of T_D: the
+                                                                                    // next tile's MMAs may start
             tc_fence_before();
             __syncwarp();
             if (lane == 0) mbar_arrive(&B.dfree);
@@ -220,9 +225,9 @@ swa_oproj_bwd_fused_tf32_sm100(const __grid_constant__ CUtensorMap mdq1, const _
         }
         if (ok) DV[((size_t)n * H + h) * S + s] = dvs;
         // dO, dG, gated: one SW128 tile, reused three times (a wait for the previous store's smem read in between)
-        // r3-swa part 20 (FREE): one item a CTA with one head (NG 4) -- the ring slots 2 .. 7 are never refilled after phase A (entries 8 / 9
-        // go to slots 0 / 1; every row warp has passed phase A: dfull waited for adone): the three tiles stage in slots 2 + 3 wg .. without
-        // a store round trip between them (was one SW128 tile used three times, a wait for the previous store's read in between)
+        // (FREE): one item a CTA with one head (NG 4) -- the ring slots 2 .. 7 are never refilled after phase A (entries 8 /
+        // 9 go to slots 0 / 1; every row warp has passed phase A: dfull waited for adone): the three tiles stage in slots 2 + 3 wg ..
+        // without a store round trip between them (was one SW128 tile used three times, a wait for the previous store's read in between)
         const bool fr = ntT == 1 && NG == 4 && NAKi == 10 && NA == 8;
 #pragma unroll
         for (int t = 0; t < 3; ++t) {

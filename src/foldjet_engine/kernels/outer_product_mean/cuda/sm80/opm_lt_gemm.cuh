@@ -2,10 +2,11 @@
 //
 //   mm(a, b, ta, tb) = op(a) @ op(b), row-major bf16 [M, N], fp32 accumulation, the same arithmetic as at::mm.
 //
-// cuBLAS's heuristic runs these GEMMs on kernels that are 1.3x slower than the best one at L128 (dA, dB) and 2-10 % slower at most other lengths, and at L256 it picks a split-K
-// with a bf16 reduction (error 2.03e-3 against the fp32 product, 1.66e-3 for the algorithms below).  `opm_lt_table.inc` holds the explicit configuration of every (M, N, K,
-// layout) of the registry shapes (S 1024 / 2048 / 4096, L 128 .. 768) that beat the default by >= 1.5 %, found by an exhaustive search (tile, stages, split-K with an fp32
-// workspace reduction, swizzle, custom option) with an accuracy and repeatability gate; any other shape, or an algorithm this cuBLAS does not accept, runs at::mm.
+// cuBLAS's heuristic runs these GEMMs on kernels that are 1.3x slower than the best one at L128 (dA, dB) and 2-10 % slower at most other
+// lengths, and at L256 it picks a split-K with a bf16 reduction (error 2.03e-3 against the fp32 product, 1.66e-3 for the algorithms below).
+// `opm_lt_table.inc` holds the explicit configuration of every (M, N, K, layout) of the registry shapes (S 1024 / 2048 / 4096, L 128 ..
+// 768) that beat the default by >= 1.5 %, found by an exhaustive search (tile, stages, split-K with an fp32 workspace reduction, swizzle,
+// custom option) with an accuracy and repeatability gate; any other shape, or an algorithm this cuBLAS does not accept, runs at::mm.
 #pragma once
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -44,7 +45,8 @@ inline Plan make_plan(const Entry& e, int64_t arows, int64_t acols, int64_t brow
   Plan p;
   auto handle = at::cuda::getCurrentCUDABlasLtHandle();
   auto set = [&](cublasLtMatmulAlgoConfigAttributes_t at, int v) { uint32_t x = (uint32_t)v; return cublasLtMatmulAlgoConfigSetAttribute(&p.algo, at, &x, sizeof(x)) == CUBLAS_STATUS_SUCCESS; };
-  // the row-major product C = op(a) op(b) is, column-major, C^T (N x M) = op(b)^T op(a)^T: b is the first operand, a the second, both described by their column-major view
+  // the row-major product C = op(a) op(b) is, column-major, C^T (N x M) = op(b)^T op(a)^T:
+  // b is the first operand, a the second, both described by their column-major view
   cublasOperation_t o1 = e.tb ? CUBLAS_OP_T : CUBLAS_OP_N, o2 = e.ta ? CUBLAS_OP_T : CUBLAS_OP_N;
   if (cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return p;
   cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &o1, sizeof(o1));

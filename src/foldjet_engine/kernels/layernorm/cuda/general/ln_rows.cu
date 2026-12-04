@@ -103,7 +103,8 @@ __global__ void __launch_bounds__(RW_THREADS) ln_rw_bwd_kernel(const T* __restri
                                                               const float* __restrict__ rstd, T* __restrict__ dx,
                                                               float* __restrict__ dw_part, float* __restrict__ db_part, int64_t M,
                                                               int N) {
-  constexpr bool WIDE_TAIL = EPL > 16;  // rows of 17+ values a lane (651 / 831 / 833 ...): the CTA tail through whole column vectors; narrower rows keep the per-column tail (bit-identical to before)
+  constexpr bool WIDE_TAIL = EPL > 16;  // rows of 17+ values a lane (651 / 831 / 833 ...): the CTA tail through whole
+                                        // column vectors; narrower rows keep the per-column tail (bit-identical to before)
   __shared__ float red_wide[RW_WARPS][WIDE_TAIL ? EPL * 32 : 1];
   __shared__ float red[RW_WARPS][WIDE_TAIL ? 1 : 33];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -348,13 +349,13 @@ __global__ void __launch_bounds__(256) ln_rw_bwd_col_reduce(const float* __restr
   }
 }
 
-// Staged fp32 backward (rows that are not a 16-byte multiple, many rows): the warp-per-row backward above has one row's x and dy in flight per
-// warp (184 registers a thread, one CTA of 8 warps an SM: 26 % of the DRAM peak at 651). Here U consecutive rows (a whole number of 16-byte
-// chunks) of x and dy, and their mean / rstd, travel to shared memory in tiles of R rows through a ST-stage cp.async ring a persistent CTA
-// keeps full (16-byte copies, no register cost), and the CTA's NW warps take the rows of the tile in turn (warp w: rows w, w + NW, ...: a fixed
-// assignment, a fixed order: a replay is bit-identical). dx is stored from registers (a warp's row is one coalesced run); dw / db are per-lane
-// column sums in registers, one partial row per CTA exactly as in ln_rw_bwd_kernel (the same tail through shared memory). The M mod U rows
-// past the last whole tile are done by CTA 0's warps straight from global memory.
+// Staged fp32 backward (rows that are not a 16-byte multiple, many rows): the warp-per-row backward above has one row's x and dy in flight
+// per warp (184 registers a thread, one CTA of 8 warps an SM: 26 % of the DRAM peak at 651). Here U consecutive rows (a whole number of
+// 16-byte chunks) of x and dy, and their mean / rstd, travel to shared memory in tiles of R rows through a ST-stage cp.async ring a
+// persistent CTA keeps full (16-byte copies, no register cost), and the CTA's NW warps take the rows of the tile in turn (warp w: rows w, w
+// + NW, ...: a fixed assignment, a fixed order: a replay is bit-identical). dx is stored from registers (a warp's row is one coalesced
+// run); dw / db are per-lane column sums in registers, one partial row per CTA exactly as in ln_rw_bwd_kernel (the same tail through shared
+// memory). The M mod U rows past the last whole tile are done by CTA 0's warps straight from global memory.
 __device__ __forceinline__ void cp_async16(unsigned dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src) : "memory");
 }
@@ -533,11 +534,13 @@ __global__ void __launch_bounds__(NW * 32) ln_stage_bwd_kernel(const float* __re
 #define MWLN_RW_EPLS4(M_, ...) M_(4, __VA_ARGS__) M_(8, __VA_ARGS__) M_(12, __VA_ARGS__) M_(16, __VA_ARGS__) M_(20, __VA_ARGS__) \
   M_(24, __VA_ARGS__) M_(28, __VA_ARGS__) M_(32, __VA_ARGS__)
 
-//: the staged fp32 backward (ln_stage_bwd_kernel): from this many rows (it beat the warp-per-row backward at every M measured, 128 .. 590 k rows, widths 267 .. 833); default geometry: warps per CTA, ring stages, units of U rows a tile
+//: the staged fp32 backward (ln_stage_bwd_kernel): from this many rows (it beat the warp-per-row backward at every M
+//measured, 128 .. 590 k rows, widths 267 .. 833); default geometry: warps per CTA, ring stages, units of U rows a tile
 constexpr int64_t STAGE_BWD_MIN_ROWS = 1;
 constexpr int STAGE_BWD_NW = 8, STAGE_BWD_ST = 3, STAGE_BWD_UNITS = 2;           // from STAGE_BWD_BIG_ROWS rows
 constexpr int64_t STAGE_BWD_BIG_ROWS = 16384;
-constexpr int STAGE_BWD_NW_SMALL = 4, STAGE_BWD_ST_SMALL = 3, STAGE_BWD_UNITS_SMALL = 1;  // fewer rows: a tile of U rows, 4 warps (11.1 vs 11.4 us at 651 x 128)
+constexpr int STAGE_BWD_NW_SMALL = 4, STAGE_BWD_ST_SMALL = 3, STAGE_BWD_UNITS_SMALL = 1;  // fewer rows: a tile of U rows, 4
+                                                                                          // warps (11.1 vs 11.4 us at 651 x 128)
 
 static int rw_epl(int N) {
   const int need = (N + 31) / 32;
@@ -600,7 +603,8 @@ static void rows_fwd_impl(int64_t mode, int epl, const CT* xp, const float* wp, 
     nw = int(mode / 100000);
     target = int(mode % 100000);
   }
-  // few rows: a CTA per row; fp32 rows of 449+ values: up to SMALL_MAX_ROWS_WIDE_F32 rows (the warp-per-row kernel is 1-1.7 us behind there, a tie from ~64 k rows)
+  // few rows: a CTA per row; fp32 rows of 449+ values: up to SMALL_MAX_ROWS_WIDE_F32
+  // rows (the warp-per-row kernel is 1-1.7 us behind there, a tie from ~64 k rows)
   const int64_t small_max = (sizeof(CT) == 4 && N > 448) ? SMALL_MAX_ROWS_WIDE_F32 : SMALL_MAX_ROWS;
   if (mode == 3 || (mode == 0 && M <= small_max)) {
     const int pt = (N + mwln::SM_THREADS - 1) / mwln::SM_THREADS;

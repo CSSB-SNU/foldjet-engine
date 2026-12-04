@@ -19,8 +19,8 @@
 // Roles (320 threads, one CTA per SM): warp 0 TMA producer, warp 1 MMA issuer (and TMEM owner), warps 2-9 the epilogue -- warp w reads
 // TMEM lanes 32 (w % 4) .. + 31, i.e. rows 32 (w % 4) .. of the tile; the two warps of a lane quarter split the 32-column units (a
 // 128-B fp32 group each, or the two halves of a 128-B bf16 group, joined by a named barrier) and TMA-store 32-row slabs from a swizzled
-// staging buffer. Accumulators are double-buffered in tensor memory (2 x NACC x BN columns), so the epilogue of tile i overlaps the main loop
-// of tile i + 1. Operands stream through an NST-deep ring of [A | B_0 | B_1] K-blocks of 128 bytes per row (64 bf16 / 32 fp32), 128-B
+// staging buffer. Accumulators are double-buffered in tensor memory (2 x NACC x BN columns), so the epilogue of tile i overlaps the main
+// loop of tile i + 1. Operands stream through an NST-deep ring of [A | B_0 | B_1] K-blocks of 128 bytes per row (64 bf16 / 32 fp32), 128-B
 // swizzled, K-major on both sides (nn.Linear weights as stored).
 //
 // Split K (KS > 1, single-phase epilogues; the host uses it with PLAIN): tile t is (K slice t / (M tiles x N tiles), output tile); slice s
@@ -38,7 +38,7 @@ using namespace s100;
 #define F32 0
 #endif
 #ifndef H16
-#define H16 0                                        // round 3 part 4: fp32 inference on the fp16 tensor cores (MODE 0 / 1 only, see below)
+#define H16 0                                        // fp32 inference on the fp16 tensor cores (MODE 0 / 1 only, see below)
 #endif
 static_assert(!H16 || (!F32 && (MODE == 0 || MODE == 1)), "H16: the SWIGLU / RESID epilogues of the fp16-operand fp32 forward");
 // -DH16=1: fp16 A / B (kind::f16, format 0) under fused_generic_sm100a._h16_forms' scales, passed as `bias` = sc[4]: SWIGLU stores
@@ -56,11 +56,12 @@ static_assert(!H16 || (!F32 && (MODE == 0 || MODE == 1)), "H16: the SWIGLU / RES
 #define TG_TRACE(i) do { } while (0)                  // (analysis builds) epilogue trace points
 #endif
 #ifndef GSTORE
-#define GSTORE 0                                     // (round 3, training; tg_bwd_small.cu) the epilogue stores rows from registers (st.global to gO0 /
-#endif                                               // gO1) instead of staging + TMA stores: no bulk-store completion wait before a grid barrier
+#define GSTORE 0                                     // (tg_bwd_small.cu) the epilogue stores rows from registers
+#endif                                               // (st.global to gO0 / gO1) instead of staging + TMA stores: no bulk-store completion
+                                                     // wait before a grid barrier
 #ifndef BMN
-#define BMN 0                                        // (round 3, training; tg_bwd_small.cu) the B operands MN-major: [K][N] row-major weights
-#endif                                               // (no transposed copies), BNL / BKE 128-B N blocks of BKE K rows per stage
+#define BMN 0                                        // (tg_bwd_small.cu) the B operands MN-major: [K][N] row-major
+#endif                                               // weights (no transposed copies), BNL / BKE 128-B N blocks of BKE K rows per stage
 #ifndef CTA2
 #define CTA2 0                                       // 1: CTA pairs (cta_group::2): M = 256 products, B split by N across the pair
 #endif
@@ -80,7 +81,8 @@ constexpr int BKE = 128 / ESZ;                       // elements per 128-byte K-
 constexpr bool OUT_F32 = OUTF_PP;                   // PLAIN (and the H16 RESID) write fp32 whatever the operands
 constexpr int OCG = OUT_F32 ? 32 : 64;               // output columns per 128-byte staging row
 constexpr int UPG = OCG / 32;                        // 32-column TMEM loads per output group
-constexpr int NOUT = MODE == 7 ? 2 : (GAT || MODE == 5) ? 3 : 1;   // staged outputs per group (GATE: h, dA, dB; SWIGLU_AB: h, a, b; MODE 7: dA, dB)
+constexpr int NOUT = MODE == 7 ? 2 : (GAT || MODE == 5) ? 3 : 1;   // staged outputs per group (GATE: h, dA,
+                                                                   // dB; SWIGLU_AB: h, a, b; MODE 7: dA, dB)
 constexpr bool LDAB = MODE == 6 || MODE == 7;            // the epilogue TMA-loads the saved a, b into its dA / dB slabs
 constexpr int SL_A = MODE == 7 ? 0 : 1, SL_B = SL_A + 1;   // staging slots of dA (a) and dB (b)
 // staging slabs: bf16 outputs (UPG 2) are staged by one warp per lane quarter (4 owners), fp32 ones by every epilogue warp (8); so the
@@ -248,9 +250,9 @@ DEVI void tg_gemm_init(Bars& B) {
   fence_barrier_init();
 }
 
-// (round 3, training) the roles of one CTA over the tiles cta, cta + ncta, ... (the kernel below: blockIdx.x, gridDim.x), every thread of the
-// CTA, barriers initialised and tensor memory allocated by the caller: tg_bwd_small.cu (-DTG_GEMM_BODY, no kernel) runs the gate and the
-// d_xn tiles as phases of one launch through it. Maps as the kernel's.
+// the roles of one CTA over the tiles cta, cta + ncta, ... (the kernel below: blockIdx.x, gridDim.x), every thread of
+// the CTA, barriers initialised and tensor memory allocated by the caller: tg_bwd_small.cu (-DTG_GEMM_BODY, no kernel) runs the gate and
+// the d_xn tiles as phases of one launch through it. Maps as the kernel's.
 DEVI void tg_gemm_roles(const CUtensorMap* pA0, const CUtensorMap* pA1, const CUtensorMap* pB0, const CUtensorMap* pB1, const CUtensorMap* pB2,
                         const CUtensorMap* pO0, const CUtensorMap* pO1, const void* __restrict__ res, const float* __restrict__ bias, int M, int N,
                         int K0, int K1, int ldres, int hoff, int KS, int MSTR, Bars& B, uint32_t su, uint32_t tmem, int cta, int ncta,
@@ -363,7 +365,7 @@ DEVI void tg_gemm_roles(const CUtensorMap* pA0, const CUtensorMap* pA1, const CU
       const int m0 = (tt / NT) * 128 * NCTA + (int)rank * 128, n0 = (tt % NT) * BN;
       const int row = m0 + q4 * 32 + lane;
 #if MODE == 6 || MODE == 7
-      // (round 3, training) without PREF: the tile's first group's a, b are requested before its accumulator is ready, so their load
+      // without PREF: the tile's first group's a, b are requested before its accumulator is ready, so their load
       // latency leaves the epilogue's chain (the one-group tiles of tg_bwd_small: ~1 us); same bits
       bool ab_early = false;
       if (!PREF) {
@@ -543,7 +545,8 @@ DEVI void tg_gemm_roles(const CUtensorMap* pA0, const CUtensorMap* pA1, const CU
 }
 
 #ifndef TG_GEMM_BODY
-// maps: A0 / A1 [M][K_p] (box BKE x 128), B0..B2 [N][K_p] (box BKE x BN), O0 / O1 outputs (box OCG x 32). Unused maps may repeat a used one.
+// maps: A0 / A1 [M][K_p] (box BKE x 128), B0..B2 [N][K_p] (box BKE x BN),
+// O0 / O1 outputs (box OCG x 32). Unused maps may repeat a used one.
 extern "C" __global__ void __launch_bounds__(64 + 32 * NEPI, 1)
 tg_gemm_sm100(const __grid_constant__ CUtensorMap mA0, const __grid_constant__ CUtensorMap mA1, const __grid_constant__ CUtensorMap mB0,
               const __grid_constant__ CUtensorMap mB1, const __grid_constant__ CUtensorMap mB2, const __grid_constant__ CUtensorMap mO0,
@@ -567,7 +570,7 @@ tg_gemm_sm100(const __grid_constant__ CUtensorMap mA0, const __grid_constant__ C
   tc_fence_before();
   __syncthreads();
   if (CTA2) cluster_sync();                        // the leader's barriers exist before the peer's loads and arrivals target them
-  pdl_wait();                                      // (round 3 part 5) programmatic dependent launches: the previous launch's outputs
+  pdl_wait();                                      // programmatic dependent launches: the previous launch's outputs
   pdl_launch();                                    // are complete past this point; the next launch may start its prologue
   tc_fence_after();
   const uint32_t tmem = B.tmem;

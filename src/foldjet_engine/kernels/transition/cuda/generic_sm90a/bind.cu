@@ -60,8 +60,8 @@ const CUtensorMap& slab_map(const torch::Tensor& t, int box_rows) {
   const cuuint32_t box[2] = {(cuuint32_t)(128 / es), (cuuint32_t)box_rows};
   const cuuint32_t elem[2] = {1, 1};
   // cuTensorMapEncodeTiled is a driver call and needs a current context. The autograd engine runs backward on its own thread, and when the
-  // caching allocator serves every tensor from its pool no runtime call has made the primary context current there: CUDA_ERROR_INVALID_CONTEXT.
-  // (cudaSetDevice binds it; cudaFree(0) would do too but is an unsafe call inside a CUDA-graph capture.)
+  // caching allocator serves every tensor from its pool no runtime call has made the primary context current there:
+  // CUDA_ERROR_INVALID_CONTEXT. (cudaSetDevice binds it; cudaFree(0) would do too but is an unsafe call inside a CUDA-graph capture.)
   if (cudaSetDevice(t.get_device()) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed before cuTensorMapEncodeTiled");
   CUresult r = encoder()(&map, is_bf16(t) ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : is_f16(t) ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, t.data_ptr(), dims,
                          strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
@@ -369,7 +369,8 @@ h16_absmax_kernel(const float* __restrict__ gamma, const float* __restrict__ bet
   }
 }
 
-// inv_sh = 1 / s_h, s = s_h * s_w, ws16 = half(Ws / s_w): s_h = max(1, (sqrt(D) max|gamma| + max|beta|)^2 max-row-L1^2 / 60000), s_w = max(1, max|Ws| / 60000)
+// inv_sh = 1 / s_h, s = s_h * s_w, ws16 = half(Ws / s_w): s_h = max(1, (sqrt(D)
+// max|gamma| + max|beta|)^2 max-row-L1^2 / 60000), s_w = max(1, max|Ws| / 60000)
 __global__ void __launch_bounds__(256)
 h16_apply_kernel(const float* __restrict__ ws, const float* __restrict__ st, __half* __restrict__ ws16, float* __restrict__ inv_sh,
                  float* __restrict__ s_out, long long n, int D) {
@@ -536,9 +537,9 @@ std::vector<torch::Tensor> ln_bwd(torch::Tensor dxn, torch::Tensor x, torch::Ten
   return {dx, dg, db};
 }
 
-// Weight prep in one launch: returns (wst [HID, D], wabt [D, 2 HID], wa_r, wb_r, ws_r) -- bit 0..5 of `mask` selects Ws^T, the Wa^T / Wb^T halves of
-// [Wa;Wb]^T, and copies of Wa / Wb / Ws; with `round` (fp32 activations) every output is rounded to nearest TF32. Outputs not selected are
-// 1-element placeholders.
+// Weight prep in one launch: returns (wst [HID, D], wabt [D, 2 HID], wa_r, wb_r, ws_r) -- bit 0..5 of `mask` selects Ws^T, the Wa^T / Wb^T
+// halves of [Wa;Wb]^T, and copies of Wa / Wb / Ws; with `round` (fp32 activations) every output is rounded to nearest TF32. Outputs not
+// selected are 1-element placeholders.
 std::vector<torch::Tensor> prep(torch::Tensor wa, torch::Tensor wb, torch::Tensor ws, int64_t mask, bool round) {
   const int64_t HID = wa.size(0), D = wa.size(1);
   check_act(wa, D, "wa"); check_act(wb, D, "wb"); check_act(ws, HID, "ws");

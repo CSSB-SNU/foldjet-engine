@@ -1,7 +1,7 @@
 // TriangleAttention inference at L = 128 on B200 (sm_100a): the whole update of a pair row in ONE CTA (front + core + tail fused).
 //
 // At L128 every kernel of the three-kernel chain (tri_front -> triattn_fwd -> tri_tail) runs one 128-row tile a CTA, so each one is
-// its own start-up / load / drain latency for ~1 us of work (round 3 parts 3 / 6: the core alone is two thirds skeleton).  Here a CTA
+// its own start-up / load / drain latency for ~1 us of work (the core alone is two thirds skeleton).  Here a CTA
 // owns one pair row (b, n) of 128 tokens and does, with the intermediates in shared memory / TMEM only:
 //   phase A  y = LN(x) (in place), q | k | v | g = y . W^T (four 128 x HD GEMMs into all 512 TMEM columns), q / k / v drained into the
 //            core's operand layouts ([128][32] 64B-swizzled per head), g kept in TMEM (fp32);
@@ -18,8 +18,8 @@ using namespace sm100;
 namespace {
 constexpr float L2E = 1.4426950408889634f;
 #ifndef L1_P1ST
-#define L1_P1ST 1       // 1: the softmax's first pass stores the logits over S (0: the second pass recomputes them from S and the bias: d_pair 128
-                        // L128 kernel 23.1 vs 22.1 us a module -- the second pass, MUFU-bound, is the longer one)
+#define L1_P1ST 1       // 1: the softmax's first pass stores the logits over S (0: the second pass recomputes them from S and the bias:
+                        // d_pair 128 L128 kernel 23.1 vs 22.1 us a module -- the second pass, MUFU-bound, is the longer one)
 #endif
 #define TLM(i)
 __device__ __forceinline__ float ex2f(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
@@ -27,7 +27,12 @@ __device__ __forceinline__ float ex2f(float x) { float y; asm("ex2.approx.ftz.f3
 #define L1_POLY 4       // this many of a chunk's 16 exponential pairs on the FMA pipe (the softmax's second pass is MUFU-bound)
 #endif
 __device__ __forceinline__ float2 ex2_poly2(float2 x) {   // triattn_sm100.cu's degree-3 2^x on the FMA pipe, two at a time
-  x.x = fminf(fmaxf(x.x, -126.f), 128.f); x.y = fminf(fmaxf(x.y, -126.f), 128.f);  // upper clamp 128: a logit >= 2^128 above the offset must come out as inf / NaN (the guard's `hi` test then recomputes the tile exactly); without it n >= 129 carries out of the exponent field (garbage, often a tiny finite P: the spike key silently vanishes or the row turns NaN)
+  x.x = fminf(fmaxf(x.x, -126.f), 128.f); x.y = fminf(fmaxf(x.y, -126.f), 128.f);  // upper clamp 128: a logit >= 2^128 above the
+                                                                                   // offset must come out as inf / NaN (the guard's
+                                                                                   // `hi` test then recomputes the tile exactly);
+                                                                                   // without it n >= 129 carries out of the exponent
+                                                                                   // field (garbage, often a tiny finite P: the spike
+                                                                                   // key silently vanishes or the row turns NaN)
   const float2 t = add2(x, make_float2(12582912.f, 12582912.f));
   const float2 rr = add2(t, make_float2(-12582912.f, -12582912.f));
   const float2 f = add2(x, make_float2(-rr.x, -rr.y));
@@ -162,16 +167,21 @@ __global__ void __launch_bounds__(LC<CX, HD>::THREADS, 1) tri_l128_sm100(
     const __grid_constant__ CUtensorMap bmap,             // bias [B NH L][L], box (64, 128), 128B swizzle
     const __grid_constant__ CUtensorMap ymap,             // out rows (the caller's layout), box (32, 32), 64B swizzle
     const __grid_constant__ CUtensorMap xrmap,            // x rows in the output's geometry (the residual), box (64, 128), 128B swizzle
-    const int geoy,                                       // the output's geometry (Chai-1's untransposed ending node: geo without the trans bit)
-    const __grid_constant__ CUtensorMap sqmap,            // TR: the saved q / k / v [R][HD], box (32, 32), 64B swizzle (a warp's rows of a head)
+    const int geoy,                                       // the output's geometry (Chai-1's untransposed
+                                                          // ending node: geo without the trans bit)
+    const __grid_constant__ CUtensorMap sqmap,            // TR: the saved q / k / v [R][HD], box (32,
+                                                          // 32), 64B swizzle (a warp's rows of a head)
     const __grid_constant__ CUtensorMap skmap, const __grid_constant__ CUtensorMap svmap,
-    const __grid_constant__ CUtensorMap sgmap, const __grid_constant__ CUtensorMap somap,   // TR: the saved g / o, box (32, 32), 64B swizzle
+    const __grid_constant__ CUtensorMap sgmap, const __grid_constant__ CUtensorMap somap,   // TR: the saved g / o, box
+                                                                                            // (32, 32), 64B swizzle
     const float* __restrict__ LNW, const float* __restrict__ LNB,
     const float* __restrict__ WB, const __nv_bfloat16* __restrict__ WB16,   // the bias rows [NH][CX]: fp32, or (WB null) bf16
     const bool* __restrict__ MASK, __nv_bfloat16* __restrict__ BIAS, const int BTR, const int KL,
     const float* __restrict__ GBp, const float* __restrict__ OBp,         // gate bias [HD] / out bias [CX] fp32 (RoseTTAFold3), or null
-    const int GROUND,                                                      // 1: g rounded to bf16 before the sigmoid (tri_tail), 0: fp32 (tri_tailg)
-    unsigned long long* __restrict__ GBAR,     // GB: [256] arrival counters, slot gridDim.x (monotonic: a launch waits for the next multiple)
+    const int GROUND,                                                      // 1: g rounded to bf16 before the sigmoid
+                                                                           // (tri_tail), 0: fp32 (tri_tailg)
+    unsigned long long* __restrict__ GBAR,     // GB: [256] arrival counters, slot gridDim.x
+                                               // (monotonic: a launch waits for the next multiple)
     const L1Save SAVE,                                  // TR: q, k, v, g, o [R][HD] bf16 (the chain's saved intermediates, kernel rows)
     float* __restrict__ LSEo,                           // TR: [B, L, NH, 128] base-2 log-sum-exp (the core's)
     const __nv_bfloat16* __restrict__ DROP,             // TR: [B][Lr][CX] dropout scale or null (tri_tail's)
@@ -559,7 +569,8 @@ __global__ void __launch_bounds__(LC<CX, HD>::THREADS, 1) tri_l128_sm100(
         uint32_t gw[16], ow[16];
 #pragma unroll
         for (int i = 0; i < 16; ++i) { gw[i] = pack2(g[2 * i], g[2 * i + 1]); ow[i] = pack2(o[2 * i] * inv, o[2 * i + 1] * inv); }
-        __nv_bfloat16* sg = reinterpret_cast<__nv_bfloat16*>(smb + T::STG);   // g | o staging of this head (the previous head's stores read)
+        __nv_bfloat16* sg = reinterpret_cast<__nv_bfloat16*>(smb + T::STG);   // g | o staging of this head (the
+                                                                              // previous head's stores read)
         if (h > 0) { if (lane == 0) bulk_wait_read<0>(); __syncwarp(); }
         put64(sg, gw);
         put64(sg + QT, ow);

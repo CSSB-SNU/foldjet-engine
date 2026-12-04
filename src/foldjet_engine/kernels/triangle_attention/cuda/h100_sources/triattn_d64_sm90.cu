@@ -7,8 +7,8 @@
 // fp16 = bias / scale (masked keys -inf), shared by the N = S pair rows; u [B N S][HD] bf16.
 //
 // The design of the 32-channel fp16 core (triattn_h16_sm90.cu) at head width 64: a CTA task = one (b, h, 128-query tile) x R = 2 pair rows;
-// 384 threads: warpgroup 0 = TMA producer (one thread), warpgroups 1 / 2 = consumers of queries 0-63 / 64-127 of both rows.  Per BN-key tile
-// the producer stages the bias tile once (shared by the two rows) and K | V of each row; a consumer alternates the rows (G = the bias
+// 384 threads: warpgroup 0 = TMA producer (one thread), warpgroups 1 / 2 = consumers of queries 0-63 / 64-127 of both rows.  Per BN-key
+// tile the producer stages the bias tile once (shared by the two rows) and K | V of each row; a consumer alternates the rows (G = the bias
 // fragment as the fp16 score accumulator's initial value + S += Q_r K^T issued; the PV of the other row issued; X = the exponentials of
 // row r while that PV runs):
 //   - the score GEMM accumulates in fp16 (m64nBNk16.f16): no bf16 -> fp32 unpack of the bias per logit, half the accumulator registers;
@@ -18,10 +18,10 @@
 //     reached through each V descriptor's leading-byte offset): no fp32 -> 16-bit pack, the row sums from the tensor core;
 //   - the row offset rises lazily (o and l rescaled, p <= 2^(TE_TAU + 1)): the full row maximum (shuffles) only when a lane of the warp
 //     sees a logit past its row's offset + TE_TAU, or a row has no finite logit yet.
-// The Q tiles of a task travel through the K | V ring (no separate Q buffer: room for a fourth stage); each Q stage also carries the task id
-// and its live key tiles for the consumers (the producer takes tasks from a global counter: dynamic schedule).
-// Precision: q / k / v / sbias in fp16 (11-bit mantissa, made from the fp32 GEMM accumulators: the bf16 core's operands had 8 bits), the score
-// sum rounded to fp16 once per k16 step, P in fp16.  Range: |q . k + bias / scale| < 65504 (the front clamps the bias at +-6e4).
+// The Q tiles of a task travel through the K | V ring (no separate Q buffer: room for a fourth stage); each Q stage also carries the task
+// id and its live key tiles for the consumers (the producer takes tasks from a global counter: dynamic schedule).
+// Precision: q / k / v / sbias in fp16 (11-bit mantissa, made from the fp32 GEMM accumulators: the bf16 core's operands had 8 bits), the
+// score sum rounded to fp16 once per k16 step, P in fp16.  Range: |q . k + bias / scale| < 65504 (the front clamps the bias at +-6e4).
 // KT[b] (key_tiles in BN-key tiles) bounds sample b's key tiles: the tiles past its last attended key are -inf in every row (p = 0), so
 // skipping them gives the same result.  A row without an attended key gives u = 0.
 #include <torch/extension.h>
@@ -40,10 +40,13 @@ using namespace sm90;
 #define TE_NB (TE_BN == 128 ? 2 : 3)      // bias ring stages (one per key tile)
 #endif
 #ifndef TE_F8PV
-#define TE_F8PV 0         // opt-in FP8 variant: P and V on the e4m3 tensor-core path (the 32-channel core's F8PV design, triattn_h16_sm90.cu): V arrives as e4m3 V^T planes (vt_quant), p = 2^(x + 8) as e4m3 bytes; built with -DTE_F8PV=1
+#define TE_F8PV 0         // opt-in FP8 variant: P and V on the e4m3 tensor-core path (the 32-channel
+                          // core's F8PV design, triattn_h16_sm90.cu): V arrives as e4m3 V^T planes
+                          // (vt_quant), p = 2^(x + 8) as e4m3 bytes; built with -DTE_F8PV=1
 #endif
 #if TE_F8PV
-#define TE_TAU 0.5f       // F8PV: p = 2^(logit - m + 8) must stay below 448: the offset rises as soon as a logit exceeds it by 0.5 log2 units
+#define TE_TAU 0.5f       // F8PV: p = 2^(logit - m + 8) must stay below 448: the offset
+                          // rises as soon as a logit exceeds it by 0.5 log2 units
 #endif
 #ifndef TE_TAU
 #define TE_TAU 8.f        // a tile raises a row's offset only when its maximum exceeds it by more than this many log2 units
@@ -52,7 +55,8 @@ using namespace sm90;
 #define TE_POLY 8         // exponential pairs of every 16 on the FMA-pipe polynomial (0, 1, 2, 4, 8, 16), the rest on the MUFU
 #endif
 #ifndef TE_BIAS_L2
-#define TE_BIAS_L2 (20 << 20)   // the CTAs running together work on the largest group of heads whose bias (hg S^2 fp16) fits this many bytes
+#define TE_BIAS_L2 (20 << 20)   // the CTAs running together work on the largest group of
+                                // heads whose bias (hg S^2 fp16) fits this many bytes
 #endif
 #ifndef TE_DYN
 #define TE_DYN 1          // dynamic task schedule (a global counter)
@@ -104,7 +108,8 @@ __device__ __forceinline__ void mma_pv(float (&d)[36], const uint32_t (&a)[4], u
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
 #if TE_F8PV
-// F8PV: [O | l] += P [V | 1] on e4m3: m64n72k32, fp32 accumulation, A = P from registers (4 x 4 e4m3), B = [V^T (64 rows); ones (8 rows)] K-major from shared (72 rows of 128 keys)
+// F8PV: [O | l] += P [V | 1] on e4m3: m64n72k32, fp32 accumulation, A = P from registers (4
+// x 4 e4m3), B = [V^T (64 rows); ones (8 rows)] K-major from shared (72 rows of 128 keys)
 __device__ __forceinline__ void mma_f8_n72(float (&d)[36], const uint32_t (&a)[4], uint64_t b) {
   asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, 1, 0;\n"
                "wgmma.mma_async.sync.aligned.m64n72k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
@@ -149,7 +154,8 @@ __device__ __forceinline__ uint32_t hdup(float x) { const unsigned short h = __h
 __device__ __forceinline__ float hround(float x) { return __half2float(__float2half_rn(x)); }
 }  // namespace
 
-template <bool ORD1>      // ORD1: task order (query tile, head in its group of hg, row group, head group); else (query tile, head, row group)
+template <bool ORD1>      // ORD1: task order (query tile, head in its group of hg, row
+                          // group, head group); else (query tile, head, row group)
 __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
     int N, int H, int S, int ntasks, float scl,          // scl = scale log2(e)
     int hg,
@@ -157,7 +163,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
     const __grid_constant__ CUtensorMap kvmap,           // the same tensor, box (64, BN)
     const __grid_constant__ CUtensorMap bmap,            // sbias [B H S][S] fp16, box (64, 128), 128B swizzle
 #if TE_F8PV
-    const __grid_constant__ CUtensorMap vtmap,           // V^T e4m3 [B N H 64 rows][S keys] (keys permuted inside each group of 32: vt_quant), box (128, 64), 128B swizzle
+    const __grid_constant__ CUtensorMap vtmap,           // V^T e4m3 [B N H 64 rows][S keys] (keys permuted inside
+                                                         // each group of 32: vt_quant), box (128, 64), 128B swizzle
     const float* __restrict__ VS,                        // per (b, h) V scale fp32 [B H]
 #endif
     const __half* __restrict__ P, long ld,               // proj (the gate's columns), its row stride
@@ -178,7 +185,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   for (int i = tid; i < ONES / 2; i += THREADS) reinterpret_cast<uint32_t*>(smb + (sOnes - sB))[i] = 0x3C003C00u;   // fp16 pairs (1, 1)
 #if TE_F8PV
-  for (int i = tid; i < NKV * 256; i += THREADS) {          // F8PV: the 8 ones rows (e4m3 1.0 = 0x38) behind each stage's 64 V^T rows (1 KiB)
+  for (int i = tid; i < NKV * 256; i += THREADS) {          // F8PV: the 8 ones rows (e4m3 1.0 = 0x38)
+                                                            // behind each stage's 64 V^T rows (1 KiB)
     const int s = i / 256, e = i % 256;
     reinterpret_cast<uint32_t*>(smb + (sKV - sB) + (s * STG + KVT) * 2 + 128 * 64)[e] = 0x38383838u;
   }
@@ -204,7 +212,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
       prefetch_map(&qmap); prefetch_map(&kvmap); prefetch_map(&bmap);
       int st = 0, kph = 0, bs = 0, bph = 0;
 #if TE_F8PV
-      bool qdirty[NKV];   // F8PV: a stage that carried Q tiles lost its ones rows (the Q tiles fill the whole stage): rewritten before its next K / V^T load
+      bool qdirty[NKV];   // F8PV: a stage that carried Q tiles lost its ones rows (the Q tiles
+                          // fill the whole stage): rewritten before its next K / V^T load
 #pragma unroll
       for (int s = 0; s < NKV; ++s) qdirty[s] = false;
 #endif
@@ -265,7 +274,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
   const uint32_t blane = sB + lrow * 128, qlane = sKV + lrow * 128;
   const uint64_t kd0 = desc_k128(sKV);
   #if TE_F8PV
-  const uint64_t vd0 = desc_k128(sKV + KVT * 2);         // F8PV: V^T rows K-major (128 keys = 128 bytes per row), the ones rows right behind the 64 V^T rows
+  const uint64_t vd0 = desc_k128(sKV + KVT * 2);         // F8PV: V^T rows K-major (128 keys = 128 bytes per
+                                                         // row), the ones rows right behind the 64 V^T rows
 #else
   const uint64_t vd0 = gdesc(sKV + KVT * 2, sOnes - (sKV + KVT * 2), 1024, SW128);
 #endif   // V of stage 0, its columns 64..71 the ones block
@@ -273,7 +283,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
   int gst = 0, gph = 0, bs = 0, bph = 0, xst = 0;
   uint32_t qa[R][4][4];
   float o[R][36], m[R][2];                         // [O | l] per row (o[32] = row g's sum, o[34] = row g + 8's); the offsets (log2 units)
-  uint32_t sc[R][BN / 4];                          // per row: the score accumulator (fp16 pairs), then its probabilities = its PV's A fragments
+  uint32_t sc[R][BN / 4];                          // per row: the score accumulator (fp16 pairs),
+                                                   // then its probabilities = its PV's A fragments
   auto G = [&](int r) {
     if (r == 0) wait(bfu(bs), bph);
     const uint32_t btile = blane + bs * BT * 2;
@@ -347,7 +358,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
       }
     }
 #if TE_F8PV
-    // p = 2^(x + 8) directly as e4m3 bits (triattn_h16_sm90.cu F8conv): x = logit - m + 8, clamped at -7, byte = round(8 x + 56); written in place as the PV steps' A fragments
+    // p = 2^(x + 8) directly as e4m3 bits (triattn_h16_sm90.cu F8conv): x = logit - m + 8,
+    // clamped at -7, byte = round(8 x + 56); written in place as the PV steps' A fragments
     const uint32_t nb0 = hdup(m[r][0] > -INFINITY ? 8.f - m[r][0] : 0.f), nb1 = hdup(m[r][1] > -INFINITY ? 8.f - m[r][1] : 0.f);
 #pragma unroll
     for (int kk = 0; kk < BN / 32; ++kk) {
@@ -355,7 +367,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
       for (int i = 4 * kk; i < 4 * kk + 4; ++i) {
         uint32_t x0 = hfma2(sc[r][2 * i], scl2, nb0), x1 = hfma2(sc[r][2 * i + 1], scl2, nb1);
         x0 = hmax2(x0, 0xC700C700u); x1 = hmax2(x1, 0xC700C700u);                       // x >= -7
-        x0 = hmin2(x0, 0x48604860u); x1 = hmin2(x1, 0x48604860u);                       // x <= 8.75: byte <= 126 = 448 (127 is the e4m3 NaN; with large fp16 logits the offset's rounding can put x past 8.875)
+        x0 = hmin2(x0, 0x48604860u); x1 = hmin2(x1, 0x48604860u);                       // x <= 8.75: byte <= 126 = 448 (127 is the
+                                                                                        // e4m3 NaN; with large fp16 logits the
+                                                                                        // offset's rounding can put x past 8.875)
         x0 = hfma2(x0, 0x48004800u, 0x64386438u); x1 = hfma2(x1, 0x48004800u, 0x64386438u);   // 8 x + 56 + 1024
         sc[r][2 * i] = x0; sc[r][2 * i + 1] = x1;
       }
@@ -422,7 +436,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
     X(0);
     // the last key tile peeled (as TA_RC in triattn_h16_sm90.cu: no loop path keeps a retired row's probabilities live)
     for (int j = 0; j + 1 < nk; ++j) { step(1); step(0); }
-    if (TE_GPF) {   // the gate rows of the epilogue into L1 under the last sub-step (lane: pair row lane / 16, query row lane % 16 of the warp)
+    if (TE_GPF) {   // the gate rows of the epilogue into L1 under the last sub-step
+                    // (lane: pair row lane / 16, query row lane % 16 of the warp)
       const long grow = (long)row0(b, g * R + (lane >> 4)) + qt * BM + qrow + (lane & 15);
       asm volatile("prefetch.global.L1 [%0];\n" :: "l"(P + grow * ld + 3 * HD + h * D));
     }
@@ -440,7 +455,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
       if (n >= N) continue;                      // a padding row: computed on row N - 1, not stored
       const float l0 = o[r][32], l1 = o[r][34];  // accumulator columns 64..71 = P 1: the row sums
 #if TE_F8PV
-      const float vsc = VS[b * H + h];   // the row sum is of the e4m3 probabilities (the ones rows of the PV): P V8 / l is normalised, times the V scale
+      const float vsc = VS[b * H + h];   // the row sum is of the e4m3 probabilities (the ones rows
+                                         // of the PV): P V8 / l is normalised, times the V scale
       const float inv0 = l0 > 0.f ? vsc / l0 : 0.f, inv1 = l1 > 0.f ? vsc / l1 : 0.f;
 #else
       const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
@@ -468,8 +484,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
   }
 }
 
-// proj [B S S, 4 H 64] fp16 contiguous (q | k | v | g), sbias [B, H, S, S] fp16 contiguous (= bias / scale, masked keys -inf), S % 128 == 0;
-// gate_bias fp32 [H 64] or empty; key_tiles int32 [B] (BN-key tiles, h100_sm90.key_tiles(mask, S, BN)) or None -> u [B S S, H 64] bf16
+// proj [B S S, 4 H 64] fp16 contiguous (q | k | v | g), sbias [B, H, S, S] fp16 contiguous (= bias / scale, masked keys -inf), S % 128 ==
+// 0; gate_bias fp32 [H 64] or empty; key_tiles int32 [B] (BN-key tiles, h100_sm90.key_tiles(mask, S, BN)) or None -> u [B S S, H 64] bf16
 at::Tensor triattn_d64_forward(at::Tensor proj, at::Tensor sbias, at::Tensor gate_bias, int64_t H, double scale,
                                 std::optional<at::Tensor> key_tiles
 #if TE_F8PV

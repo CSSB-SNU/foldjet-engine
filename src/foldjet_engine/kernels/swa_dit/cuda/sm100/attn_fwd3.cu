@@ -104,7 +104,8 @@ swa_attn_fwd3_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
       }
     }
   } else if (warp == 1 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1 + w: head 2 hp + w)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1 + w: head 2 hp + w)
     const int w = warp - 1;
     const uint32_t tb = tmem + 256 * w;
     for (int li = 0; li < my_items; ++li) {
@@ -141,7 +142,8 @@ swa_attn_fwd3_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
     }
   } else if (warp >= 4) {
     pdl_wait();                                                            // LSE / O stores
-    // ------------------------------------------------------------------------------------------------ softmax of head 2 hp + w, one query row per thread
+    // ------------------------------------------------------------------------------------------------
+    // softmax of head 2 hp + w, one query row per thread
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16) + 256 * w;
     const float SC = scale * LOG2E;

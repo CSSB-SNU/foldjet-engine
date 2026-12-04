@@ -14,8 +14,8 @@
 // GEMM's A operand rounded to tf32 into shared memory; then every warp computes ITS slice of the output columns for all R rows (the
 // split over N keeps all 8 warps busy at any row count: a 1024-row call is 64 tiles of 16 rows on 64 CTAs), reading A from shared memory
 // and B from its own cp.async ring of 4 KB weight chunks (``Ring``), in the fragment order the host packed (``_pack`` in composed.py: one
-// 16-byte shared load per thread and (k-step pair, n tile)); one CTA of 8 warps per SM. The FFN chains four such products through shared memory (gated -> q1 ->
-// y -> h) with a CTA barrier between them. CTAs are persistent over tiles.
+// 16-byte shared load per thread and (k-step pair, n tile)); one CTA of 8 warps per SM. The FFN chains four such products through shared
+// memory (gated -> q1 -> y -> h) with a CTA barrier between them. CTAs are persistent over tiles.
 //
 // Fragments (m16n8k8 tf32): thread (g, t) = (lane / 4, lane % 4); an A k-step holds rows g, g + 8 at physical k = t, t + 4, B at k = t,
 // t + 4 of column g, the accumulator rows g, g + 8 at columns 2t, 2t + 1. Physical k t / t + 4 is LOGICAL k 2t / 2t + 1 here (the sum
@@ -29,7 +29,8 @@ using namespace sw80;
 
 constexpr int C = 128, NHID = 256, MODW = 768;
 constexpr int NW = 8, NTHR = NW * 32;
-constexpr int XS = C + 8, HS = NHID + 8;   // shared row strides (floats): 544 / 1056 B, = 32 mod 128 -> the float2 A loads are conflict free
+constexpr int XS = C + 8, HS = NHID + 8;   // shared row strides (floats): 544 / 1056 B, = 32
+                                           // mod 128 -> the float2 A loads are conflict free
 
 DEVI uint32_t tf32(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return r; }
 DEVI float tf32f(float x) { return __uint_as_float(tf32(x)); }

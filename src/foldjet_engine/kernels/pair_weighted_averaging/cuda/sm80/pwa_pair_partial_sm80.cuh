@@ -1,17 +1,20 @@
-// pwa_pair_bwd_sm80.cuh -- MSA pair-weighted averaging backward, the pair side: the softmax backward, the bias-projection backward and the LayerNorm backward
-// of the pair, one CTA (8 warps) per query row i.
+// pwa_pair_bwd_sm80.cuh -- MSA pair-weighted averaging backward, the pair side: the softmax backward, the bias-projection backward and the
+// LayerNorm backward of the pair, one CTA (8 warps) per query row i.
 //
 //   sdot[h]       = sum_j w[h, i, j] dw[h, i, j]
 //   db[h, j]      = bf16( w (dw - sdot) ),  0 on masked keys                  (the module's bias gradient is bf16)
 //   dzn[j, :]     = sum_h db[h, j] Wb[h, :]                                   (mma, K = 8 heads padded to 16; fp32)
-//   dz[i, j, :]   = bf16( rstd (g - mean(g) - xhat mean(g xhat)) ),  g = dzn gamma, xhat = (z - mean) rstd           (z read once more; LN statistics recomputed)
-//   M[h, d]      += sum_j db[h, j] xhat[j, d],  S[h] += sum_j db[h, j]        per row; dWb = gamma M + beta S, dgamma = sum_h Wb M, dbeta = sum_h Wb S
+//   dz[i, j, :]   = bf16( rstd (g - mean(g) - xhat mean(g xhat)) ),  g = dzn gamma, xhat = (z - mean) rstd
+//     (z read once more; LN statistics recomputed)
+//   M[h, d]      += sum_j db[h, j] xhat[j, d],  S[h] += sum_j db[h, j]        per row; dWb = gamma M + beta S, dgamma = sum_h Wb M, dbeta =
+//                                                                             sum_h Wb S
 //
-// The softmax backward (phase 0) runs one warp per head and leaves db as bf16 [L][8] in shared memory.  Phase 1: a warp takes 16 keys at a time; the tile (cp.async,
-// swizzled rows) is read by ldmatrix three times (statistics, the row sums of g and g xhat, then dz): dzn is recomputed per 64-column chunk (one mma per n8 tile),
-// never held for the whole row.  M accumulates on the tensor cores: xhat (bf16, in the A-fragment layout of the tile) is transposed in registers with movmatrix into the
-// A^T fragments of M^T = xhat^T db, accumulated in registers across the warp's tiles; the eight warps' partials are summed in a fixed order through shared memory and written
-// per row (the caller sums the L rows: no atomics, bit-reproducible).
+// The softmax backward (phase 0) runs one warp per head and leaves db as bf16 [L][8] in shared memory.  Phase 1: a warp takes 16 keys at a
+// time; the tile (cp.async, swizzled rows) is read by ldmatrix three times (statistics, the row sums of g and g xhat, then dz): dzn is
+// recomputed per 64-column chunk (one mma per n8 tile), never held for the whole row.  M accumulates on the tensor cores: xhat (bf16, in
+// the A-fragment layout of the tile) is transposed in registers with movmatrix into the A^T fragments of M^T = xhat^T db, accumulated in
+// registers across the warp's tiles; the eight warps' partials are summed in a fixed order through shared memory and written per row (the
+// caller sums the L rows: no atomics, bit-reproducible).
 #pragma once
 #include "sm80_common.cuh"
 
@@ -36,7 +39,8 @@ struct PairBwdParams {
 
 template <int DZ> struct PairBwdCfg {
   static constexpr int NW = 8, NTHR = 256, GJ = 16, NK = DZ / 16, NCHK = DZ / 8;
-  static constexpr int NBUF = DZ <= 256 ? 2 : 1;                       // tile buffers per warp (the next tile's rows arrive while this one is processed)
+  static constexpr int NBUF = DZ <= 256 ? 2 : 1;                       // tile buffers per warp (the next tile's
+                                                                       // rows arrive while this one is processed)
   static constexpr int TILE = GJ * DZ * 2, TILES = NW * NBUF * TILE;
   static constexpr int PREP = DZ * 4 * 4 + 2 * DZ * 4;                 // wbt [DZ][4] words, gamma / beta
   static constexpr int NCH64 = DZ / 64;                                // 64-column chunks (4 ks, 8 n8 tiles)
@@ -75,8 +79,8 @@ __global__ void __launch_bounds__(256, NMINB) pwa_pair_bwd_kernel(const PairBwdP
     for (int qq = 0; qq < 4; ++qq)
       wbt[k * 4 + qq] = pack_bf16(__bfloat162float(p.wb[(2 * qq) * DZ + k]), __bfloat162float(p.wb[(2 * qq + 1) * DZ + k]));
   }
-  // ---- phase 0: the softmax backward of head `warp` for this query row.  The row's first 32 PB keys are loaded into registers first (one latency for all of them), then
-  // the warp's first tile is requested, then the arithmetic runs under both.
+  // ---- phase 0: the softmax backward of head `warp` for this query row.  The row's first 32 PB keys are loaded into registers first (one
+  // latency for all of them), then the warp's first tile is requested, then the arithmetic runs under both.
   const int ngroups = L / C::GJ;
   const uint32_t tb0 = sbase + warp * C::NBUF * C::TILE;
   {
@@ -151,7 +155,8 @@ __global__ void __launch_bounds__(256, NMINB) pwa_pair_bwd_kernel(const PairBwdP
   }
   __syncthreads();
 
-  float cm[C::NK][4];                                                                 // M^T [d][h] for the warp's tiles: m16 tile mt = rows 16 mt..
+  float cm[C::NK][4];                                                                 // M^T [d][h] for the warp's tiles:
+                                                                                      // m16 tile mt = rows 16 mt..
 #pragma unroll
   for (int mt = 0; mt < C::NK; ++mt) cm[mt][0] = cm[mt][1] = cm[mt][2] = cm[mt][3] = 0.f;
 
@@ -207,7 +212,8 @@ __global__ void __launch_bounds__(256, NMINB) pwa_pair_bwd_kernel(const PairBwdP
         float dzn[4] = {0.f, 0.f, 0.f, 0.f};
         mma16816(dzn, adb, wbt[(d0 + g) * 4 + q], 0u);
         const float2 gm = *reinterpret_cast<const float2*>(sg + d0 + 2 * q);
-        const uint32_t xa = a[nt >> 1][(nt & 1) * 2], xb = a[nt >> 1][(nt & 1) * 2 + 1];            // (row g | row g + 8), columns d0 + 2 q, +1
+        const uint32_t xa = a[nt >> 1][(nt & 1) * 2], xb = a[nt >> 1][(nt & 1) * 2 + 1];            // (row g | row g + 8),
+                                                                                                    // columns d0 + 2 q, +1
         const float ga0 = dzn[0] * gm.x, ga1 = dzn[1] * gm.y, gb0 = dzn[2] * gm.x, gb1 = dzn[3] * gm.y;
         gs0 += ga0 + ga1; gs1 += gb0 + gb1;
         gx0 = fmaf(ga0, (bf16lo(xa) - m0) * rs0, fmaf(ga1, (bf16hi(xa) - m0) * rs0, gx0));
@@ -226,7 +232,8 @@ __global__ void __launch_bounds__(256, NMINB) pwa_pair_bwd_kernel(const PairBwdP
       uint32_t a[4][4];
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) ldsm_x4(a[kk], tile + swzn<C::NCHK>(lane & 15, 2 * (4 * ch + kk) + (lane >> 4)));
-      uint32_t xw[8][2];                                                                           // xhat (bf16 pairs) of the n8 tiles: (row g, row g + 8)
+      uint32_t xw[8][2];                                                                           // xhat (bf16 pairs) of the n8
+                                                                                                   // tiles: (row g, row g + 8)
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         const int d0 = ch * 64 + nt * 8;
@@ -243,7 +250,8 @@ __global__ void __launch_bounds__(256, NMINB) pwa_pair_bwd_kernel(const PairBwdP
         xw[nt][1] = pack_bf16(xb0, xb1);
       }
 #pragma unroll
-      for (int mp = 0; mp < 4; ++mp) {                                                             // m16 tiles (d columns 16 mp ..) of this chunk = n8 tiles (2 mp, 2 mp + 1)
+      for (int mp = 0; mp < 4; ++mp) {                                                             // m16 tiles (d columns 16 mp ..) of this
+                                                                                                   // chunk = n8 tiles (2 mp, 2 mp + 1)
         uint32_t at[4];
         at[0] = movT(xw[2 * mp][0]); at[1] = movT(xw[2 * mp + 1][0]); at[2] = movT(xw[2 * mp][1]); at[3] = movT(xw[2 * mp + 1][1]);
         mma16816(cm[ch * 4 + mp], at, bd0, bd1);

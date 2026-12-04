@@ -19,10 +19,12 @@
 #define TG_NOPDL 0   // timing only: the tail never waits for the previous grid (WRONG results; the bound of a finer core -> tail hand-off)
 #endif
 #ifndef TG_HF2
-#define TG_HF2 1     // B200 N2 (needs TG_HALF): the gate step multiplies o by 0.5 in packed bf16 (exact) and takes u = h + h tanh(G): one FMUL less a pair (not bitwise the same rounding: fp32 last bit)
+#define TG_HF2 1     // B200 N2 (needs TG_HALF): the gate step multiplies o by 0.5 in packed bf16 (exact) and takes
+                     // u = h + h tanh(G): one FMUL less a pair (not bitwise the same rounding: fp32 last bit)
 #endif
 #ifndef TG_HALF
-#define TG_HALF 1    // B200 N2: gate GEMM on y / 2 (gamma | beta | gate bias halved at load): sigmoid = 0.5 + 0.5 tanh(G), one FMUL less an element; same bits
+#define TG_HALF 1    // B200 N2: gate GEMM on y / 2 (gamma | beta | gate bias halved at load):
+                     // sigmoid = 0.5 + 0.5 tanh(G), one FMUL less an element; same bits
 #endif
 #ifndef TG_STAMP
 #define TG_STAMP 0   // timing only: %globaltimer start / end / rank / tiles of every CTA into g_tg_stamp (read by tri_tail_stamps)
@@ -40,16 +42,20 @@
 #define TG_NOLN 0    // timing only: no LayerNorm arithmetic (y not written)
 #endif
 #ifndef TG_PD
-#define TG_PD 0      // drain software pipeline: the next chunk's TMEM load is issued before this chunk is processed; the slot release of a tile is deferred behind the next tile's first load
+#define TG_PD 0      // drain software pipeline: the next chunk's TMEM load is issued before this chunk is
+                     // processed; the slot release of a tile is deferred behind the next tile's first load
 #endif
 #ifndef TG_DS
-#define TG_DS 0      // 1: the starting node (TRANS = 0) stores y straight from registers (no smem write-back / TMA store: the x slot is free once its residual is read)
+#define TG_DS 0      // 1: the starting node (TRANS = 0) stores y straight from registers (no smem
+                     // write-back / TMA store: the x slot is free once its residual is read)
 #endif
 #ifndef TG_NXS4
-#define TG_NXS4 1    // 1: four x slots at CP = HD = 128 (the shared memory squeezed: no 1 KiB alignment slack, the LN partial sums in one [2][128] buffer)
+#define TG_NXS4 1    // 1: four x slots at CP = HD = 128 (the shared memory squeezed: no 1
+                     // KiB alignment slack, the LN partial sums in one [2][128] buffer)
 #endif
 #ifndef TG_DW2
-#define TG_DW2 0     // 1: a second drain warp group (warps 15-18): group 0 drains K chunk 0 (channels 0-63), group 1 chunk 1 (CP = 128 only)
+#define TG_DW2 0     // 1: a second drain warp group (warps 15-18): group 0 drains
+                     // K chunk 0 (channels 0-63), group 1 chunk 1 (CP = 128 only)
 #endif
 #ifndef TG_NOU
 #define TG_NOU 0     // timing only: no gate arithmetic (u not written)
@@ -69,8 +75,9 @@ __device__ __forceinline__ float sig_t(float x) {   // 0.5 + 0.5 tanh(x / 2): on
   asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
   return fmaf(0.5f, t, 0.5f);
 }
-// B200 N2 (TG_HALF): the gate GEMM runs on y / 2 (the LayerNorm's gamma | beta and the gate bias are halved when loaded: a power-of-two scale is exact in fp32 and bf16,
-// so G is exactly g / 2 and sigmoid(g) = 0.5 + 0.5 tanh(G): one FMUL less an element in the gate step, the same bits as sig_t)
+// B200 N2 (TG_HALF): the gate GEMM runs on y / 2 (the LayerNorm's gamma | beta and the gate bias are halved when loaded: a power-of-two
+// scale is exact in fp32 and bf16, so G is exactly g / 2 and sigmoid(g) = 0.5 + 0.5 tanh(G): one FMUL less an element in the gate step, the
+// same bits as sig_t)
 __device__ __forceinline__ float sig_g(float x) {
   if (!TG_HALF) return sig_t(x);
   float t;
@@ -84,9 +91,10 @@ template <int CP, int HD> struct Cfg {
   static constexpr int XT = BM * CP, OT = BM * HD;        // x and o tiles: [K chunks of 64][128][64] 128B-swizzled
   static constexpr bool TIGHT = TG_NXS4 && CP == 128 && HD == 128;
   static constexpr int SRN = TIGHT ? 2 : 4;                // LN partial-sum buffers [SRN][128]
-  static constexpr int NXS = CP == 128 ? (TIGHT ? 4 : 3) : 4;            // x slots live from the load to the drain (the result is written over them)
+  static constexpr int NXS = CP == 128 ? (TIGHT ? 4 : 3) : 4;            // x slots live from the load to the drain
+                                                                         // (the result is written over them)
   static constexpr int NOS = CP == 128 ? 1 : HD == 128 ? 3 : 4;   // o slots from the load to the gate step
-  // (B200 2026-11-17: NXS / NOS 2 / 2 at CP 128 measured slower: L384 163.8 -> 176.1 us, L768 821 -> 893)
+  // (B200: NXS / NOS 2 / 2 at CP 128 measured slower: L384 163.8 -> 176.1 us, L768 821 -> 893)
   static constexpr int SMEM = (TIGHT ? 0 : 1024) + (2 * CP * HD + NXS * XT + NOS * OT) * 2 + 2 * CP * 4 + SRN * BM * 4 + 512;
   // TMEM columns: G [HD] fp32 | OUT [2][CP] fp32 | Y [2][CP / 2] bf16 pairs | U [2][HD / 2] (none: over Y when CP = HD)
   static constexpr int TG = 0, TO = HD, TY = HD + 2 * CP, TU = CP == HD ? TY : TY + CP;
@@ -96,7 +104,8 @@ template <int CP, int HD> struct Cfg {
   static_assert(NTM <= 512, "TMEM");
 };
 
-template <int CP, int HD, int OPL = 0>   // OPL 1: o is a channel-major plane [HD][R] (the bias-only chain), loaded as [64 c][128 tokens] boxes
+template <int CP, int HD, int OPL = 0>   // OPL 1: o is a channel-major plane [HD][R] (the
+                                         // bias-only chain), loaded as [64 c][128 tokens] boxes
 __global__ void __launch_bounds__(Cfg<CP, HD>::THREADS, 1) tri_tailg_sm100(
     int ntiles, int L, float eps,
     const __grid_constant__ CUtensorMap omap,             // o [R][HD] bf16, box (64, 128), 128B swizzle
@@ -235,7 +244,8 @@ __global__ void __launch_bounds__(Cfg<CP, HD>::THREADS, 1) tri_tailg_sm100(
         sR[hv * BM + row] = s0.x + s0.y + s1.x + s1.y;
         named_sync(1, 256);
         const float mean = (sR[row] + sR[BM + row]) * (1.f / CP);
-        if (T::TIGHT) named_sync(1, 256);                   // (one partial-sum buffer: everyone has read the sums before the variances overwrite them)
+        if (T::TIGHT) named_sync(1, 256);                   // (one partial-sum buffer: everyone has read the
+                                                            // sums before the variances overwrite them)
         const float2 nm = make_float2(-mean, -mean);
         float2 v0 = make_float2(0.f, 0.f), v1 = v0;
 #pragma unroll
@@ -304,7 +314,8 @@ __global__ void __launch_bounds__(Cfg<CP, HD>::THREADS, 1) tri_tailg_sm100(
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
             const int k = c8 * 8 + 2 * e;
-            if (TG_HF2 && TG_HALF) {   // u = h (1 + tanh G) with h = o / 2 from one packed bf16 multiply (exact): one FMUL less a pair than f * (0.5 + 0.5 tanh G)
+            if (TG_HF2 && TG_HALF) {   // u = h (1 + tanh G) with h = o / 2 from one packed bf16 multiply
+                                       // (exact): one FMUL less a pair than f * (0.5 + 0.5 tanh G)
               uint32_t hh;
               asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(hh) : "r"(oo[e]), "r"(0x3f003f00u));
               const float2 h = bf2f(hh);
@@ -332,8 +343,8 @@ __global__ void __launch_bounds__(Cfg<CP, HD>::THREADS, 1) tri_tailg_sm100(
       }
     }
   } else if (warp < 14 || (T::DW2 && warp >= 15)) {
-    // ---- drain of tile j: OUT[j % 2] + the residual from the tile's x slot (TMA-loaded: global loads of the rows cost ~1/3 of the kernel),
-    // the result written back over the slot in place and stored by this warp's own TMA stores ([32 rows][64] a store); the slot is
+    // ---- drain of tile j: OUT[j % 2] + the residual from the tile's x slot (TMA-loaded: global loads of the rows cost ~1/3 of the
+    // kernel), the result written back over the slot in place and stored by this warp's own TMA stores ([32 rows][64] a store); the slot is
     // released once the stores have read it
     if (!TG_NOPDL) pdl_wait();                     // PDL: the stores come after the core (and everything before it) completed
     const int qq = warp & 3, r = qq * 32 + lane;
@@ -350,7 +361,8 @@ __global__ void __launch_bounds__(Cfg<CP, HD>::THREADS, 1) tri_tailg_sm100(
       __nv_bfloat16* xs = sX + s * T::XT;
       const uint32_t tbase = tmem + ((uint32_t)(qq * 32) << 16) + T::TO + b * CP;
       float vv[2][32];
-      if (TG_PD) {                                 // chunk 0's TMEM load, then the previous tile's slot release (its stores had the chain above to finish)
+      if (TG_PD) {                                 // chunk 0's TMEM load, then the previous tile's slot
+                                                   // release (its stores had the chain above to finish)
         tmem_ld32(tbase + chb * 32, vv[0]);
         if (TG_PD == 1 && j >= 1 && lane == 0) { bulk_wait_read<0>(); arrive(xe + sp); }
       }
@@ -366,7 +378,8 @@ __global__ void __launch_bounds__(Cfg<CP, HD>::THREADS, 1) tri_tailg_sm100(
         for (int c = 0; c < 4; ++c)
           xw4[c] = TG_NORES ? make_uint4(0u, 0u, 0u, 0u) : *reinterpret_cast<const uint4*>(xr + ((((ch & 1) * 4 + c) ^ (r & 7)) << 3));
         tmem_wait_ld();
-        if (TG_PD && c2 + 1 < NCHD) tmem_ld32(tbase + (ch + 1) * 32, vv[(c2 + 1) & 1]);   // next chunk's load overlaps this chunk's arithmetic and stores
+        if (TG_PD && c2 + 1 < NCHD) tmem_ld32(tbase + (ch + 1) * 32, vv[(c2 + 1) & 1]);   // next chunk's load overlaps this
+                                                                                          // chunk's arithmetic and stores
         else if (c2 == NCHD - 1) { tc_fence_before(); __syncwarp(); if (lane == 0) arrive(ae + b); }
 #pragma unroll
         for (int c = 0; c < 4; ++c) {

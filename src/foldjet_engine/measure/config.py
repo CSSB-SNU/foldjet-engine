@@ -56,10 +56,10 @@ EXTERNAL = ("anthropic", "cueq")
 #: sealed CUDA-13.0 cubins load (trimul_native on both cards; esm_v61 and the ef2_t16 transition cubin on an H100); on the engine's
 #: CUDA-12.x driver they cannot, and the provider serves slower step-aside rows. The judge plans these backends' cases into separate
 #: groups that tools/slurm/cycle.sh runs through the card's kit-stack wrapper (K* groups), takes their tokens only from records of that
-#: stack (``on_kit_stack``), and compares their environment with ``kit_stack_env(card)`` (2026-11-13).
+#: stack (``on_kit_stack``), and compares their environment with ``kit_stack_env(card)``.
 #:   h100_sm90  third_party/anthropic/kit_stack.sh: torch 2.13.0+cu130 (a kit venv) inside the kits' CUDA-13.0 container.
-#:   b200_sm100 third_party/anthropic/kit_stack_b200.sh (2026-11-17): a kit venv (torch 2.13.0+cu130, triton 3.7.1, the esmfold2 venv130 package set) on the
-#:              B200 host, whose driver (580, CUDA 13.1) loads the CUDA-13 cubins natively; the engine worktree on PYTHONPATH.
+#:   b200_sm100 third_party/anthropic/kit_stack_b200.sh: a kit venv (torch 2.13.0+cu130, triton 3.7.1, the esmfold2 venv130 package set) on
+#:              the B200 host, whose driver (580, CUDA 13.1) loads the CUDA-13 cubins natively; the engine worktree on PYTHONPATH.
 #:   a100_sm80  third_party/anthropic/kit_stack_compat.sh: the engine's own environment (torch cu129) with the CUDA-13.0 forward-compatible
 #:              libcuda in front of the host's (cssb3: driver 570 = CUDA 12.8) and the release's sm_80 triangle-attention extension built
 #:              for cu129 by build_local.sh. Measured equal to the kit venv130 on the same GPU within 2 % (TriMul / TriAttn, L 768 / 1024).
@@ -77,7 +77,8 @@ def kit_stack(gpu: str, backend: str) -> bool:
 
 
 def kit_stack_env(gpu: str) -> dict:
-    """The env keys of the judge as a kit-stack record of card ``gpu`` states them where they differ from this process's (``KIT_STACK_ENVS``)."""
+    """The env keys of the judge as a kit-stack record of card ``gpu`` states
+    them where they differ from this process's (``KIT_STACK_ENVS``)."""
     return KIT_STACK_ENVS.get(gpu, {})
 
 
@@ -86,7 +87,7 @@ def on_kit_stack(env: dict, gpu: str | None = None) -> bool:
     CUDA-13 driver library (``cuda_driver``, ``cuDriverGetVersion``: the forward-compatible libcuda of the A100 wrapper).
     A card is judged by its driver library only when its kit stack is the engine's own environment (``KIT_STACK_ENVS[gpu] == {}``: the
     A100 compat wrapper). A card with no kit stack (the RTX 5090) or whose kit stack is a CUDA-13 torch build (the B200 kit venv, whose host
-    driver is CUDA 13 natively, so the engine's cu129 records state ``cuda_driver`` 13 too) is told by its torch build only (2026-11-23)."""
+    driver is CUDA 13 natively, so the engine's cu129 records state ``cuda_driver`` 13 too) is told by its torch build only."""
     major = lambda v: str(v or "").split(".")[0]
     if major(env.get("cuda")) == "13":
         return True
@@ -95,12 +96,12 @@ def on_kit_stack(env: dict, gpu: str | None = None) -> bool:
     return major(env.get("cuda_driver")) == "13"
 
 
-#: Backends measured with TF32 products allowed in float32 PyTorch matmuls: every backend (user decisions 2026-11-10: first the
+#: Backends measured with TF32 products allowed in float32 PyTorch matmuls: every backend (user decisions: first the
 #: reference and the Triton rung, then "TF32 on for all, always").
 TF32_BACKENDS = ("pytorch", "triton", "cuda", *EXTERNAL)
 #: Human-managed version of the TF32 rule each backend is measured under (backend -> version): bump a backend's entry when its TF32
 #: treatment changes. Only float32 cases depend on it (bf16 / master matmuls never use TF32), so the judge owes exactly those.
-#: 1: TF32 for pytorch only (measurers v1); 2: TF32 for every backend (2026-11-10).
+#: 1: TF32 for pytorch only (measurers v1); 2: TF32 for every backend. History: docs/version_history/measure.config.md
 TF32_RULE = {"pytorch": "1", "triton": "2", "cuda": "2", "anthropic": "2", "cueq": "2"}
 #: Keys read by measure/speed.py only, allowed at the top level (collected into ``Config.speed``).
 SPEED_KEYS = ("timing", "warmup", "iterations", "flush_l2", "compile_mode")
@@ -341,8 +342,9 @@ def _table(path: str) -> list[dict]:
 def versions(module: str, mode: str, gpu: str | None = None) -> dict:
     """Human-managed versions a result depends on: ``module`` (the class attribute ``version``: bump it when the class's math, its
     reference or a backend adapter changes a result) and ``kernels`` (name -> the ``version`` column of requirements_kernel.csv for
-    every kernel listed for the class whose role serves ``mode`` and, for a card-specific kernel (name suffix ``_smNN``), only on that card: bump a kernel's when its algorithm changes a result). ``tables``: the launch-config table versions of
-    those kernels' families for ``gpu`` (default: the card this process measures on, :func:`result_gpu`)."""
+    every kernel listed for the class whose role serves ``mode`` and, for a card-specific kernel (name suffix ``_smNN``), only on that card:
+    bump a kernel's when its algorithm changes a result). ``tables``: the launch-config table versions of those kernels' families for
+    ``gpu`` (default: the card this process measures on, :func:`result_gpu`)."""
     cls = module_class(module)
     rows = [
         r for r in _table(str(KERNELS)) if module in (r.get("modules") or "").split("|") and mode in ROLE_MODES.get(r.get("role", ""), ())
@@ -410,8 +412,8 @@ def environment() -> dict:
             )
         except Exception:  # recorded as absent
             env["driver"] = None
-        # the CUDA version of the driver LIBRARY this process loaded (cuDriverGetVersion), e.g. "12.9" / "13.0": a forward-compatible libcuda
-        # in front of the host's raises it above the kernel driver's (the kit stack of an A100, see KIT_STACK_BACKENDS)
+        # the CUDA version of the driver LIBRARY this process loaded (cuDriverGetVersion), e.g. "12.9" / "13.0": a forward-compatible
+        # libcuda in front of the host's raises it above the kernel driver's (the kit stack of an A100, see KIT_STACK_BACKENDS)
         from foldjet_engine.modules._anthropic import driver_version
 
         v = driver_version()

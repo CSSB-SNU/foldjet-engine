@@ -1,14 +1,16 @@
-// attn_bwd_dq_tf32_sm80.cuh -- attention with a shared pair bias, backward, the query side, A100 / sm_80, fp32 operands on the TF32 tensor cores: dq and the bias gradient.
-// The twin of attn_bwd_dq_sm80.cuh (see it and attn_fwd_tf32_sm80.cuh for the structure and the fragment conventions):
+// attn_bwd_dq_tf32_sm80.cuh -- attention with a shared pair bias, backward, the query side, A100 / sm_80, fp32 operands on the TF32 tensor
+// cores: dq and the bias gradient. The twin of attn_bwd_dq_sm80.cuh (see it and attn_fwd_tf32_sm80.cuh for the structure and the fragment
+// conventions):
 //
 //   P  = 2^(scl q.k + bscl bias - lse)         recomputed from the forward's log-sum-exp (base 2, scaled domain; masked keys -> 0)
 //   dP = dO . V^T,  dS = P (dP - delta)        delta[a, h, i] = sum_d o do
 //   dq = sm_scale  sum_k dS K                  dbias[h, i, k] = sum_a dS_a[i, k]     (the bias is shared by every sample)
 //
-// One CTA = (head h, 128-query tile) x R samples (the bias tile of a key tile is staged once for the R samples and their dS is summed in registers into ONE fp32 partial
-// dbp[sample group][h][row][k]; ``db_reduce32_kernel`` adds the A / R partials in a fixed order).  dS is dQ's A operand straight from the S accumulator (the key index of the mma
-// permuted, see the forward) and K's B fragment two scalar shared loads.  ``qt0`` / the partial's row count let the host run the query tiles in chunks (the partials of a chunk are
-// [groups][H][chunk rows][L]).
+// One CTA = (head h, 128-query tile) x R samples (the bias tile of a key tile is staged once for the R samples and their dS is summed in
+// registers into ONE fp32 partial dbp[sample group][h][row][k]; ``db_reduce32_kernel`` adds the A / R partials in a fixed order).  dS is
+// dQ's A operand straight from the S accumulator (the key index of the mma permuted, see the forward) and K's B fragment two scalar shared
+// loads.  ``qt0`` / the partial's row count let the host run the query tiles in chunks (the partials of a chunk are [groups][H][chunk
+// rows][L]).
 #pragma once
 #include "attn_fwd_tf32_sm80.cuh"
 
@@ -155,7 +157,8 @@ __global__ void __launch_bounds__(256, G::MINB) attn_bwd_dq_tf32_kernel(const Dq
           mma1688_tf32(acc[r][np], pa, tf32_nearest(lds32(addr)), tf32_nearest(lds32(addr + T::PITCH)));
         }
       }
-      if (r == R - 1) {                                          // the bias gradient of this key tile, summed over the R samples: one fp32 partial
+      if (r == R - 1) {                                          // the bias gradient of this key tile, summed
+                                                                 // over the R samples: one fp32 partial
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
           const long long row = (((long long)gi * p.H + h) * p.rows_chunk + (blockIdx.x * BM + warp * 16 + g8 + 8 * hh)) * L + j * BN;
@@ -180,7 +183,8 @@ __global__ void __launch_bounds__(256, G::MINB) attn_bwd_dq_tf32_kernel(const Dq
   }
 }
 
-// The bias gradient: db[h][r0 + r][k] = scale * sum over the `groups` sample groups of dbp[g][h][r][k] (the chunk's rows), in a fixed order.  8 consecutive keys per thread.
+// The bias gradient: db[h][r0 + r][k] = scale * sum over the `groups` sample groups of
+// dbp[g][h][r][k] (the chunk's rows), in a fixed order.  8 consecutive keys per thread.
 __global__ void __launch_bounds__(256) db_reduce32_kernel(const float* __restrict__ dbp, float* __restrict__ db, int groups, int H, int rows_chunk, int L, int r0, float scale) {
   const long long plane8 = (long long)H * rows_chunk * L / 8;
   const long long i = (long long)blockIdx.x * 256 + threadIdx.x;       // 8 elements each

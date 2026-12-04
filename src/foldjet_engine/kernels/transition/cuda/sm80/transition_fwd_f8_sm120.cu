@@ -1,4 +1,5 @@
-// transition_fwd_f8_sm120.cu -- torch binding of the OPT-IN e4m3 Transition inference forward on the RTX 5090 (tr_fwd_f8_sm120.cuh; fp8_sm120.py), current stream:
+// transition_fwd_f8_sm120.cu -- torch binding of the OPT-IN e4m3 Transition inference
+// forward on the RTX 5090 (tr_fwd_f8_sm120.cuh; fp8_sm120.py), current stream:
 //   fwd8  x [T, D] bf16, w [NCHUNK * SLOT] uint8 (fp8_sm120._pack), gb [2 D] f32 slots, sc [>= 5] f32, peak [1] f32 -> out [T, D] bf16
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>

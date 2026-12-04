@@ -17,6 +17,8 @@ The fp32 path (TF32 tensor cores: ``pv_gate_tf32.cu``, ``dpb32_sm100.cu``, ``gem
 ``tf32.py``.
 """
 
+# history: docs/version_history/kernels.bias_only_dit.cuda.md
+
 from __future__ import annotations
 
 import functools
@@ -38,7 +40,8 @@ LAYOUTS = ((16, 48), (24, 32), (12, 64), (16, 64))
 _H100_PVX = True
 _H100_DPB2 = True  # the 128 x TN bias-gradient kernel (False: the 64 x 64 ``dpb_pipe``)
 _H100_PVX_FORCE = (0, 0, 0)  # (consumer warpgroups, samples per CTA, cluster); 0 = the host cost model
-#: Longest L the Hopper inference path serves: ``pvx`` / ``pvx32`` stream P through a TMA ring (no length bound of their own), the softmax rows keep
+#: Longest L the Hopper inference path serves: ``pvx`` / ``pvx32`` stream P through a TMA ring (no length bound of their own), the softmax
+#: rows keep
 #: a row of up to 3072 keys in registers and run two passes over longer ones (``softmax_rows_long``), 8192 the host bound of both. Past
 #: ``H100_REGISTER_L`` the call must also fit the device's memory (``long_refusal``: a refusal, never an out-of-memory).
 H100_MAX_L = 8192
@@ -1050,7 +1053,9 @@ def prebuild(target, rows):
     family are launched through ``augmented_attention.cuda.sm100`` (B200 only)."""
     if (
         target.arch in ("sm80", "sm120")
-    ):  # A100 (sm120: the same builds for sm_120a) (integrations/bias_only_dit_sm80.py): the sm_80 cores and the portable row kernels (bf16; fp32 rows32)
+        # A100 (sm120: the same builds for sm_120a) (integrations/bias_only_dit_sm80.py): the sm_80 cores and the portable row kernels (bf16;
+        # fp32 rows32)
+    ):
         from . import sm80, tf32
 
         served = {"bfloat16" if r["dtype"] == "master" else r["dtype"] for r in rows}
@@ -1072,13 +1077,14 @@ def prebuild(target, rows):
 
     bf16, fp32, eval_, train_ = {"bfloat16"}, {"float32"}, {"eval"}, {"train"}
     builds = (
-        # the fused pair-bias hoist rows (integrations/bias_only_dit_hoist.py, runner.hoist): ln0_fwd_rows (fp32 LN0 for the exact logits) and
+        # the fused pair-bias hoist rows (integrations/bias_only_dit_hoist.py, runner.hoist): ln0_fwd_rows (fp32 LN0 for the exact logits)
+        # and
         # ln0_bwd_rows
         (
             hoist.ext,
             None,
             None,
-        ),  # eval too since 2026-11-19: ln0_fwd_rows, the fp32 LN0 of the exact-logits hoist (runner.hoist, every dtype)
+        ),  # eval too: ln0_fwd_rows, the fp32 LN0 of the exact-logits hoist (runner.hoist, every dtype)
         (h100_ext, None, None),  # pv_gate_inf.cu: the attention core (bf16 pv_cta / fp32 pv_cta_tf32), dpb, swiglu pipeline
         (h100_gemm_ext, bf16, eval_),  # one-launch conditioning tables, squeeze + out-projection (the bf16 inference step)
         (functools.partial(_rows_ext, True), bf16, None),

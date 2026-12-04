@@ -398,8 +398,8 @@ __global__ void __launch_bounds__(THREADS) triattn_dh_bwd_kv(const bf16* __restr
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// backward, query side: dQ of 64 queries of one (b, h) for NR consecutive pair rows (one warpgroup of 4 warps each), and the dbias plane of the
-// group
+// backward, query side: dQ of 64 queries of one (b, h) for NR consecutive pair rows (one warpgroup of 4 warps each), and the dbias plane of
+// the group
 template <int D, int NR> struct SmemQ {
   static constexpr int LD = D + 8, LB = BN + 8;
   bf16 q[NR][BM * LD];
@@ -413,9 +413,9 @@ template <int D, int NR> struct SmemQ {
 
 // One pair row (the row's dS written once as a bf16 plane, DB bf16 [S / NR, B, H, S, S]: no read-modify-write, a short CTA per (query tile,
 // head, group)) and dQ += dS K on the bf16 dS of the row alone -- the data flow and the operand of the Triton backward; the caller sums the
-// planes in fp32.  NR rows per CTA (warpgroup r takes row NR p + r, all share the bias tile): the rows' fp32 dS fragments are added in fixed
-// order (row 0 + row 1 + ...) through shared memory before the plane is rounded and stored, so the planes are NR times fewer (written and
-// read back by the sum: 2 B S^3 H / NR each way) and each plane element is the rounding of a sum, not a sum of roundings.
+// planes in fp32.  NR rows per CTA (warpgroup r takes row NR p + r, all share the bias tile): the rows' fp32 dS fragments are added in
+// fixed order (row 0 + row 1 + ...) through shared memory before the plane is rounded and stored, so the planes are NR times fewer (written
+// and read back by the sum: 2 B S^3 H / NR each way) and each plane element is the rounding of a sum, not a sum of roundings.
 template <int D, int NR>
 __global__ void __launch_bounds__(THREADS* NR) triattn_dh_bwd_q(const bf16* __restrict__ P, const bf16* __restrict__ BIAS, const bf16* __restrict__ DO,
     const float* __restrict__ LSE, const float* __restrict__ DELTA, bf16* __restrict__ DQ, bf16* __restrict__ DB, long ldd, int B, int S, int H,
@@ -529,11 +529,13 @@ __global__ void __launch_bounds__(THREADS* NR) triattn_dh_bwd_q(const bf16* __re
             for (int e = 0; e < 4; ++e) sv[nn][e] += sm.st[r - 1][((warp * 8 + nn) * 4 + e) * 32 + lane];
       }
     }
-    if (wgi == 0) {   // the group's 16 dS rows of this key tile (64 bf16 = 128 bytes each), 16 bytes per lane, streaming (read once by the sum)
+    if (wgi == 0) {   // the group's 16 dS rows of this key tile (64 bf16 = 128 bytes
+                      // each), 16 bytes per lane, streaming (read once by the sum)
 #pragma unroll
       for (int nn = 0; nn < BN / 8; ++nn) {
         const int col = nn * 8 + 2 * t;
-        *reinterpret_cast<uint32_t*>(&sm.ds[r0 * LB + col]) = pk(sv[nn][0], sv[nn][1]);   // staged: 4-byte stores scattered over 8 rows per warp cost more
+        *reinterpret_cast<uint32_t*>(&sm.ds[r0 * LB + col]) = pk(sv[nn][0], sv[nn][1]);   // staged: 4-byte stores scattered
+                                                                                          // over 8 rows per warp cost more
         *reinterpret_cast<uint32_t*>(&sm.ds[(r0 + 8) * LB + col]) = pk(sv[nn][2], sv[nn][3]);
       }
       __syncwarp();
@@ -664,7 +666,8 @@ std::vector<at::Tensor> triattn_dh_forward_train(at::Tensor proj, at::Tensor bia
 }
 
 // backward: dout [B S S, H D] bf16, lse / delta fp32 [B, S, H, S]; dq / dk / dv are written into columns dqcol / dkcol / dvcol (+ h D) of
-// dall [B S S, *] bf16 (row stride dall.stride(0)) -> dbias planes bf16 [S / nr, B, H, S, S] (the sums over nr pair rows; the caller sums them over the first axis)
+// dall [B S S, *] bf16 (row stride dall.stride(0)) -> dbias planes bf16 [S / nr, B,
+// H, S, S] (the sums over nr pair rows; the caller sums them over the first axis)
 at::Tensor triattn_dh_backward(at::Tensor proj, at::Tensor bias, at::Tensor dout, at::Tensor lse, at::Tensor delta, at::Tensor dall, int64_t dqcol,
                                int64_t dkcol, int64_t dvcol, int64_t H, int64_t D, double scale, int64_t nr) {
   check_core(proj, bias, H, D);

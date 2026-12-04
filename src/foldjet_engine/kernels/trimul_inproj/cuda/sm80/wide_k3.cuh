@@ -1,29 +1,32 @@
-// wide_k3.cuh -- the output side of the A100 "wide" TriMul (any width D, hidden channels Hc = D or 2 D): output projection of the LayerNormed contraction,
-// input-LayerNorm gate, dropout row scale, residual -- two tensor-core GEMMs and the whole epilogue in one kernel.
+// wide_k3.cuh -- the output side of the A100 "wide" TriMul (any width D, hidden channels Hc = D or 2 D): output projection of the
+// LayerNormed contraction, input-LayerNorm gate, dropout row scale, residual -- two tensor-core GEMMs and the whole epilogue in one kernel.
 //
-//   p' = r_o (X^T . Wo'^T) - r_o mu_o s_o + e_o           Wo' = bf16(0.5 gamma_out Wo)   [D, Hc]   (X = contraction planes, channel-major [Hc, T])
+//   p' = r_o (X^T . Wo'^T) - r_o mu_o s_o + e_o           Wo' = bf16(0.5 gamma_out Wo)   [D, Hc]   (X = contraction planes, channel-major
+//                                                                                                  [Hc, T])
 //   g' = r_i (z   . Wg'^T) - r_i mu_i s_g + e_g           Wg' = bf16(0.5 gamma_in  Wg)   [D, D]
 //   y  = bf16(z + bf16(bf16(p') (1 + tanh g') [ds[j]]))   (= z + sigmoid(g) p ds)
-// Both LayerNorms are folded into the weights (wide_rows.cuh) and undone per token from the statistics of ln_stats_cm (over X) and ln_stats_rows
-// (over z): the MMAs read the raw X / z operands.  The X operand is channel-major, so it is the M-major A operand (ldmatrix.trans); the z tile is the
-// gate GEMM's A operand.
-// Epilogue in two passes (the second is ``k3_residual_pass``): o = bf16(p' (1 + tanh g')) leaves the accumulators into a staged shared tile, then every thread
-// takes 16-byte granules of it and adds the residual z (and the dropout scale) with coalesced 16-byte loads issued four granules ahead.  The first version loaded
-// z / ds per accumulator pair, each load followed by its use: that serialised a global-memory latency per element and made the epilogue about half of the
-// kernel's time (measured: the whole TriMul forward 3 % faster at D384 L768, the training forward 8 %).
-// Training variant: p' and g' are also stored (bf16, the 0.5-scaled units) for the backward.
+// Both LayerNorms are folded into the weights (wide_rows.cuh) and undone per token from the statistics of ln_stats_cm (over X) and
+// ln_stats_rows (over z): the MMAs read the raw X / z operands.  The X operand is channel-major, so it is the M-major A operand
+// (ldmatrix.trans); the z tile is the gate GEMM's A operand.
+// Epilogue in two passes (the second is ``k3_residual_pass``): o = bf16(p' (1 + tanh g')) leaves the accumulators into a staged shared
+// tile, then every thread takes 16-byte granules of it and adds the residual z (and the dropout scale) with coalesced 16-byte loads issued
+// four granules ahead.  The first version loaded z / ds per accumulator pair, each load followed by its use: that serialised a
+// global-memory latency per element and made the epilogue about half of the kernel's time (measured: the whole TriMul forward 3 % faster at
+// D384 L768, the training forward 8 %). Training variant: p' and g' are also stored (bf16, the 0.5-scaled units) for the backward.
 //
-// CTA tile = 128 tokens x BN output channels, 8 warps (4 x 2), warp tile 32 x BN / 2 for both accumulators; one CTA per SM, a 4-stage ring (5 for D512 inference).  (Tried and not kept: one
-// accumulator set with a shared-memory stash of p' and two CTAs per SM, which ran exactly as fast once the epilogue was fixed.)
+// CTA tile = 128 tokens x BN output channels, 8 warps (4 x 2), warp tile 32 x BN / 2 for both accumulators; one CTA per SM, a 4-stage ring
+// (5 for D512 inference).  (Tried and not kept: one accumulator set with a shared-memory stash of p' and two CTAs per SM, which ran exactly
+// as fast once the epilogue was fixed.)
 #pragma once
 #include "wide_gemm.cuh"
 
 namespace a100 {
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------------- residual pass
-// The residual pass of the output stages: the staged tile at s0 holds o (bf16, rows of BN * 2 + 16 bytes); y = z + [ds] o, written in 16-byte granules.  The loads of z (and ds)
-// are coalesced 16-byte loads issued four granules ahead of their use, so a thread never waits on a global load between two dependent instructions (the per-element 4-byte
-// loads this replaces made the output stage's epilogue about half of its time).  With a row scale the product ``o ds`` is rounded to bf16 before the add, as before.
+// --------------------------------------------------------------------------------------------------------------------------  residual pass
+// The residual pass of the output stages: the staged tile at s0 holds o (bf16, rows of BN * 2 + 16 bytes); y = z + [ds] o, written in
+// 16-byte granules.  The loads of z (and ds) are coalesced 16-byte loads issued four granules ahead of their use, so a thread never waits
+// on a global load between two dependent instructions (the per-element 4-byte loads this replaces made the output stage's epilogue about
+// half of its time).  With a row scale the product ``o ds`` is rounded to bf16 before the add, as before.
 template <int BN, int NTHR, int ROWS = 128>
 DEVI void k3_residual_pass(uint32_t s0, const __nv_bfloat16* z, const __nv_bfloat16* ds, __nv_bfloat16* out, int t0, int n0, int D, int L, int tid, uint32_t zsm = 0u, uint32_t zstage = 0u) {
   constexpr int GR = BN / 8, PER = ROWS * GR / NTHR;     // granules per row; granules per thread
@@ -62,7 +65,8 @@ struct K3wParams {
   const __nv_bfloat16* wg;     // [D][D]
   const float *so, *eo, *sg, *eg;   // [D] fold vectors (0.5-scaled)
   const float2* sto;           // [T] (mean, rstd) of X over its Hc channels (XSTATS = false)
-  float2* stw;                 // XSTATS: written here (mean, rstd of X over its Hc channels, two-pass fp32), every CTA owns its token tile (D <= BN)
+  float2* stw;                 // XSTATS: written here (mean, rstd of X over its Hc channels,
+                               // two-pass fp32), every CTA owns its token tile (D <= BN)
   float eps;
   const float2* sti;           // [T] (mean, rstd) of z over its D channels
   const __nv_bfloat16* ds;     // [L][D] dropout row scale or nullptr
@@ -72,8 +76,8 @@ struct K3wParams {
   int T, L, D, Hc;
 };
 
-// the statistics exchange of k3w (XSTATS): 3 KB (sums, squares, (mean, rstd) of 128 tokens); CMP (RTX 5090, BN 64 inference at D 128): 1 KB, the three share one area, so the CTA
-// is 50176 B and two fit an SM
+// the statistics exchange of k3w (XSTATS): 3 KB (sums, squares, (mean, rstd) of 128 tokens); CMP (RTX 5090, BN 64 inference at D 128): 1
+// KB, the three share one area, so the CTA is 50176 B and two fit an SM
 constexpr int k3w_xstats_bytes(bool cmp) { return cmp ? 1024 : 3072; }
 constexpr int k3w_sq_off(bool cmp) { return cmp ? 0 : 1024; }
 
@@ -83,13 +87,14 @@ struct K3wCfg {
   using TG = WTile<128, BN, 4, 2, ST, false, false>;
   static constexpr int NTHR = TP::NTHR, SMEM = TP::SMEM, SMEM_X = TP::SMEM + k3w_xstats_bytes(CMP);     // + the statistics exchange: sums, squares, (mean, rstd) of the 128 tokens
   static_assert(TP::SMEM == TG::SMEM, "one ring for both phases");
-  // ZPRE (D = BN = 64, in-kernel statistics): the gate GEMM's ZK = D / 32 k-tiles get their own stages after the statistics exchange, issued before the output
-  // projection runs (k3w_kernel) -- two CTAs still fit an SM
+  // ZPRE (D = BN = 64, in-kernel statistics): the gate GEMM's ZK = D / 32 k-tiles get their own stages after the statistics exchange,
+  // issued before the output projection runs (k3w_kernel) -- two CTAs still fit an SM
   static constexpr int ZK = 2, SMEM_Z = SMEM_X + ZK * TG::STAGE;
 };
 
-// XSTATS (Hc <= 128: every k-tile of the X operand is still in its ring slot when the first GEMM ends): the LayerNorm_out statistics come from the tile instead of
-// ln_stats_cm -- thread (token, half) sums its half of the channels from shared memory, two passes, the halves merged through shared memory (exact in fp32)
+// XSTATS (Hc <= 128: every k-tile of the X operand is still in its ring slot when the first GEMM ends): the LayerNorm_out statistics come
+// from the tile instead of ln_stats_cm -- thread (token, half) sums its half of the channels from shared memory, two passes, the halves
+// merged through shared memory (exact in fp32)
 template <int BN, bool XSTATS, int ST = 4, bool ZPRE = false, bool CMP = false>
 __global__ void __launch_bounds__(256, BN == 64 ? 2 : 1) k3w_kernel(const K3wParams p) {
   using Cfg = K3wCfg<BN, ST, CMP>;
@@ -102,7 +107,8 @@ __global__ void __launch_bounds__(256, BN == 64 ? 2 : 1) k3w_kernel(const K3wPar
   const int t0 = mtile * 128, n0 = ntile * BN;
   TP tp;
   TG tg;
-  const uint32_t zs = s0 + Cfg::SMEM_X;                              // ZPRE: the gate GEMM's stages (the z tile and Wg'), after the statistics exchange
+  const uint32_t zs = s0 + Cfg::SMEM_X;                              // ZPRE: the gate GEMM's stages (the z tile
+                                                                     // and Wg'), after the statistics exchange
   if constexpr (ZPRE) tg.issue_all(zs, Cfg::ZK, GemmOps{p.z, (size_t)p.D, t0, p.T, p.wg, (size_t)p.D, n0, p.D});
   tp.run_fast(s0, p.Hc >> 5, GemmOps{p.x, (size_t)p.T, t0, p.T, p.wo, (size_t)p.Hc, n0, p.D});
   if constexpr (XSTATS) {
@@ -145,7 +151,8 @@ __global__ void __launch_bounds__(256, BN == 64 ? 2 : 1) k3w_kernel(const K3wPar
   }
   if constexpr (ZPRE) tg.run_loaded(zs, Cfg::ZK); else
     tg.run_fast(s0, p.D >> 5, GemmOps{p.z, (size_t)p.D, t0, p.T, p.wg, (size_t)p.D, n0, p.D});
-  // ---- epilogue pass 1: o = bf16(p' (1 + tanh g')) into the staged tile (no global load in this loop; training keeps the fragment words of p' and g')
+  // ---- epilogue pass 1: o = bf16(p' (1 + tanh g')) into the staged tile (no
+  // global load in this loop; training keeps the fragment words of p' and g')
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp >> 1, wn = warp & 1, g8 = lane >> 2, q = lane & 3;
   constexpr int MT = TP::MT, NT = 2 * TP::NP, WTN = TP::WTN;
   float ro[MT][2], mro[MT][2], ri[MT][2], mri[MT][2];
@@ -203,20 +210,24 @@ __global__ void __launch_bounds__(256, BN == 64 ? 2 : 1) k3w_kernel(const K3wPar
   if (p.ps != nullptr) { emit(wp, p.ps); if (p.gs != nullptr) emit(wg, p.gs); }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------- k3s (D64 inference)
-// k3w for D = 64, bf16 inference with in-kernel statistics (Hc = 64 or 128): the same arithmetic in 64-token CTAs of 4 warps (each warp 16 tokens x all 64
-// output channels), single stage -- every k-tile of both GEMMs (X . Wo'^T: Hc / 32 stages, then z . Wg'^T: 2 stages) is issued at the start as two commit groups,
-// so the gate operands land while the output projection runs -- and three (Hc 128) or four (Hc 64) CTAs per SM.  k3w's 128-token, 8-warp CTA with a 4-stage
-// ring ran two per SM and was latency-bound on its reads of X / z.  Every output element sees the same MMAs in the same k order and the statistics the same
-// per-thread two-pass sums in the same order (the halves merged the same way): the outputs are bit-identical to k3w_kernel<64, true, 4, true>.
+// ---------------------------------------------------------------------------------------------------------------------------------- k3s
+// (D64 inference) k3w for D = 64, bf16 inference with in-kernel statistics (Hc = 64 or 128): the same arithmetic in 64-token CTAs of 4
+// warps (each warp 16 tokens x all 64 output channels), single stage -- every k-tile of both GEMMs (X . Wo'^T: Hc / 32 stages, then z .
+// Wg'^T: 2 stages) is issued at the start as two commit groups, so the gate operands land while the output projection runs -- and three (Hc
+// 128) or four (Hc 64) CTAs per SM.  k3w's 128-token, 8-warp CTA with a 4-stage ring ran two per SM and was latency-bound on its reads of X
+// / z.  Every output element sees the same MMAs in the same k order and the statistics the same per-thread two-pass sums in the same order
+// (the halves merged the same way): the outputs are bit-identical to k3w_kernel<64, true, 4, true>.
 template <int HC>
 struct K3s {
   static constexpr int BM = 64, BN = 64, NTHR = 128, NKX = HC / 32, NKZ = 2;
-  using TP = WTile<BM, BN, 4, 1, 3, true, false>;            // the ring depth template argument is unused here (run_loaded over NKX consecutive stages)
+  using TP = WTile<BM, BN, 4, 1, 3, true, false>;            // the ring depth template argument is unused
+                                                             // here (run_loaded over NKX consecutive stages)
   using TG = WTile<BM, BN, 4, 1, 3, false, false>;
   static_assert(TP::STAGE == TG::STAGE, "one stage size");
-  static constexpr int STAGE = TP::STAGE, ZOFF = NKX * STAGE, XS = ZOFF + NKZ * STAGE;   // X / Wo' stages, z / Wg' stages, the statistics exchange
-  // RTX 5090, hidden 128: 1024 B (sums and squares share 512 B): the CTA is 50176 B, two an SM in the 100 KB (50688 B was one an SM); hidden 64 keeps the 1536 B form
+  static constexpr int STAGE = TP::STAGE, ZOFF = NKX * STAGE, XS = ZOFF + NKZ * STAGE;   // X / Wo' stages, z / Wg' stages,
+                                                                                         // the statistics exchange
+  // RTX 5090, hidden 128: 1024 B (sums and squares share 512 B): the CTA is 50176 B,
+  // two an SM in the 100 KB (50688 B was one an SM); hidden 64 keeps the 1536 B form
 #ifdef MWE_SM120
   static constexpr bool CMP = HC == 128;
 #else
@@ -241,7 +252,8 @@ __global__ void __launch_bounds__(128, HC == 64 ? 4 : 3) k3s_kernel(const K3wPar
   cp_async_wait<1>();
   __syncthreads();
   tp.run_loaded(s0, C::NKX);
-  // ---- LayerNorm_out statistics of the 64 tokens from the resident X tile: thread (token, half) sums its half of each k-tile's 32 channels, two passes
+  // ---- LayerNorm_out statistics of the 64 tokens from the resident X tile:
+  // thread (token, half) sums its half of each k-tile's 32 channels, two passes
   {
     const int tk = threadIdx.x & 63, hf = threadIdx.x >> 6;
     auto elem = [&](int kt, int k) {
@@ -274,7 +286,8 @@ __global__ void __launch_bounds__(128, HC == 64 ? 4 : 3) k3s_kernel(const K3wPar
     }
   }
   cp_async_wait<0>();
-  __syncthreads();                                            // the gate operands landed; the statistics published; every warp past the X stages
+  __syncthreads();                                            // the gate operands landed; the statistics
+                                                              // published; every warp past the X stages
   tg.run_loaded(zs, C::NKZ);
   // ---- epilogue: o = bf16(p' (1 + tanh g')) staged over the X stages, then the residual pass (z from the resident gate tile)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q = lane & 3;

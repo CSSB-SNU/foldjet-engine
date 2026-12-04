@@ -1,5 +1,6 @@
-"""B200 (sm_100a), fp32 with TF32 off: the Transition's cuda backend serves training and inference on the IEEE fp32 chain (``kernels/ieee_f32`` built for sm_100a);
-it was refused to Triton (the diffusion-head conditioning transitions of the AF3 / Protenix af3_default recipe).  Accuracy: max|y - y64| / max|y64| vs float64."""
+"""B200 (sm_100a), fp32 with TF32 off: the Transition's cuda backend serves training and inference on the IEEE fp32 chain
+(``kernels/ieee_f32`` built for sm_100a); it was refused to Triton (the diffusion-head conditioning transitions of the AF3 / Protenix
+af3_default recipe).  Accuracy: max|y - y64| / max|y64| vs float64."""
 
 import pytest
 import torch
@@ -24,7 +25,8 @@ def _err(y: torch.Tensor, y64: torch.Tensor) -> float:
     return ((y.double() - y64).abs().max() / y64.abs().max()).item()
 
 
-# the diffusion-head conditioning shapes (pair d 128 n 2 [384, 384, 128]; single d 384 n 2 [1, 384, 384] / rollout [20, 384, 384]) and a few more
+# the diffusion-head conditioning shapes (pair d 128 n 2 [384, 384, 128];
+# single d 384 n 2 [1, 384, 384] / rollout [20, 384, 384]) and a few more
 @pytest.mark.parametrize(("shape", "d", "n"), [((384, 384, 128), 128, 2), ((1, 384, 384), 384, 2), ((20, 384, 384), 384, 2), ((17, 256), 256, 2), ((300, 768), 768, 2), ((3, 130, 64), 64, 4)])
 def test_transition_ieee_b200(shape: tuple[int, ...], d: int, n: int) -> None:
     m = Transition(d_hidden=d, n=n, master_weights=True, backend="cuda").cuda()

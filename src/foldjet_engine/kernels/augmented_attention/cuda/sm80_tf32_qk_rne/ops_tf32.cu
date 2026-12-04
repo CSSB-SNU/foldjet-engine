@@ -1,9 +1,11 @@
-// ops_tf32.cu -- torch bindings of the A100 (sm_80) TF32 attention-with-shared-bias kernels (fp32 operands, TF32 tensor cores; head dim 32 or 48): a third extension of the family
-// (the bf16 kernels are ops.cu, the gates glue_ops.cu).
+// ops_tf32.cu -- torch bindings of the A100 (sm_80) TF32 attention-with-shared-bias kernels (fp32 operands, TF32 tensor cores; head dim 32
+// or 48): a third extension of the family (the bf16 kernels are ops.cu, the gates glue_ops.cu).
 //
 //   attn_fwd_tf32      attn_fwd_tf32_sm80.cuh       o (or sigmoid(g) o) fp32 and the log-sum-exp
-//   attn_bwd_dq_tf32   attn_bwd_dq_tf32_sm80.cuh    dq and the fp32 bias-gradient partials of a chunk of query tiles;  db_reduce32: their fixed-order sum
-//   attn_bwd_dkv_tf32  attn_bwd_dkv_tf32_sm80.cuh   dk, dv;  bias_transpose32: the bias transposed for it;  attn_delta32: the backward's row term sum_d dO o
+//   attn_bwd_dq_tf32   attn_bwd_dq_tf32_sm80.cuh    dq and the fp32 bias-gradient partials of a chunk of query tiles;  db_reduce32: their
+//                                                   fixed-order sum
+//   attn_bwd_dkv_tf32  attn_bwd_dkv_tf32_sm80.cuh   dk, dv;  bias_transpose32: the bias transposed for it;  attn_delta32: the backward's
+//                                                   row term sum_d dO o
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -70,8 +72,9 @@ void launch_dkv32(const aa80_tf32_qk_rne::Dkv32Params& p, int A) {
 
 }  // namespace
 
-// q / k / v / gate: token-major fp32 views [A L][ld] (head h = columns [hd h, hd h + hd)), bias [H][L][L] fp32 natural units (masked keys -inf).  gate: g (sigmoid(g) o is written to
-// ``out``, which may be q; lse is not written) or an empty tensor (o is written and lse [A][H][L]).  ss: tokens between samples (<= 0: L); kpen: per-sample key penalties.
+// q / k / v / gate: token-major fp32 views [A L][ld] (head h = columns [hd h, hd h + hd)), bias [H][L][L] fp32 natural units (masked keys
+// -inf).  gate: g (sigmoid(g) o is written to ``out``, which may be q; lse is not written) or an empty tensor (o is written and lse
+// [A][H][L]).  ss: tokens between samples (<= 0: L); kpen: per-sample key penalties.
 void attn_fwd_tf32(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor gate, torch::Tensor out, torch::Tensor lse, int64_t A, int64_t L, int64_t H,
                    int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldg, int64_t ldo, double scl, double bscl, int64_t nkv, int64_t minb, int64_t ss, torch::Tensor kpen,
                    int64_t kps) {
@@ -102,8 +105,9 @@ void attn_fwd_tf32(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Ten
   TORCH_CHECK(false, "attn_fwd_tf32: unsupported schedule (hd, nkv, minb, gate, kpen)");
 }
 
-// The backward, query side: q / k / v / dov token-major fp32 views, bias [H][L][L] fp32 natural units, lse / delta [A][H][L] -> dq [A L][lddq] fp32 and the partial bias gradients
-// dbp [A / rows][H][nqt 128][L] fp32 of the query tiles qt0 .. qt0 + nqt - 1 (``db_reduce32`` sums them into db's rows of those tiles).
+// The backward, query side: q / k / v / dov token-major fp32 views, bias [H][L][L] fp32 natural units, lse / delta [A][H][L] -> dq [A
+// L][lddq] fp32 and the partial bias gradients dbp [A / rows][H][nqt 128][L] fp32 of the query tiles qt0 .. qt0 + nqt - 1 (``db_reduce32``
+// sums them into db's rows of those tiles).
 void attn_bwd_dq_tf32(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor dov, torch::Tensor bias, torch::Tensor lse, torch::Tensor delta, torch::Tensor dq,
                       torch::Tensor dbp, int64_t A, int64_t L, int64_t H, int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t lddo, int64_t lddq, double scl, double bscl,
                       double sm_scale, int64_t rows, int64_t nkv, int64_t minb, int64_t ss, torch::Tensor kpen, int64_t kps, int64_t qt0, int64_t nqt) {
@@ -132,7 +136,8 @@ void attn_bwd_dq_tf32(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::
   TORCH_CHECK(false, "attn_bwd_dq_tf32: unsupported schedule (hd, rows, nkv, minb, kpen)");
 }
 
-// db [H][L][L] rows r0 .. r0 + rows_chunk of every plane = scale x the sum of the `groups` partials dbp [groups][H][rows_chunk][L] (fixed order).
+// db [H][L][L] rows r0 .. r0 + rows_chunk of every plane = scale x the sum
+// of the `groups` partials dbp [groups][H][rows_chunk][L] (fixed order).
 void db_reduce32(torch::Tensor dbp, torch::Tensor db, int64_t groups, int64_t H, int64_t rows_chunk, int64_t L, int64_t r0, double scale) {
   TORCH_CHECK(dbp.is_cuda() && dbp.scalar_type() == at::kFloat && dbp.is_contiguous() && dbp.numel() == groups * H * rows_chunk * L && L % 8 == 0, "db_reduce32: dbp [groups, H, rows, L] fp32");
   TORCH_CHECK(db.is_cuda() && db.scalar_type() == at::kFloat && db.is_contiguous() && db.numel() == H * L * L && r0 >= 0 && r0 + rows_chunk <= L, "db_reduce32: db [H, L, L] fp32");

@@ -1,5 +1,6 @@
-"""H100 Transition training at D 768 (n 2, above 768 rows), D 384 / 512 (above 16384 / 12288 rows) runs the generic kernels (cuda:h100_sm90 7): the step's output and every gradient stay
-inside the engine accuracy standard against a float64 reference (tolerance max(error of the bf16 PyTorch reference, 8e-3), rms relative)."""
+"""H100 Transition training at D 768 (n 2, above 768 rows), D 384 / 512 (above 16384 / 12288 rows) runs the generic kernels (cuda:h100_sm90
+7): the step's output and every gradient stay inside the engine accuracy standard against a float64 reference (tolerance max(error of the
+bf16 PyTorch reference, 8e-3), rms relative)."""
 
 import pytest
 import torch

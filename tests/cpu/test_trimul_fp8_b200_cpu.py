@@ -1,4 +1,5 @@
-"""CPU-side checks of the B200 e4m3-plane TriMul route (``b200_fp8``): import without a GPU, the scale arithmetic, the in-place refresh / rescale contract."""
+"""CPU-side checks of the B200 e4m3-plane TriMul route (``b200_fp8``): import
+without a GPU, the scale arithmetic, the in-place refresh / rescale contract."""
 
 import math
 import os
@@ -18,7 +19,8 @@ def test_off_by_default():
 def test_pow2_scale_floor_and_zero():
     s = F8.pow2_scale(torch.tensor([0.0, 448.0, 449.0, 1e-30, 4.0, 1e-9]))
     assert s[0] == 1.0 and s[1] == 1.0 and s[2] == 2.0
-    assert s[3] == F8.SCALE_FLOOR and s[5] == F8.SCALE_FLOOR  # never below 2^-30: a ~0 amax must not give a scale that saturates a later input
+    # never below 2^-30: a ~0 amax must not give a scale that saturates a later input
+    assert s[3] == F8.SCALE_FLOOR and s[5] == F8.SCALE_FLOOR
     assert s[4] == 2.0**-6 and 4.0 / s[4] <= 448.0 < 4.0 / (s[4] / 2)
 
 

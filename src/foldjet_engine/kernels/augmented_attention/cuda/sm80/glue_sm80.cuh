@@ -1,6 +1,6 @@
-// glue_sm80.cuh -- the row-wise elementwise passes of the A100 (sm_80) AugmentedAttentionPairBias path: the sigmoid gates and their backward.  Memory-bound CUDA
-// (16-byte vectors, 8 elements a thread), bf16 or fp32 operands, fp32 arithmetic, one rounding.  Operands are [M][d] row-major with a row stride (a gate that is a column
-// block of the projection output keeps that stride).
+// glue_sm80.cuh -- the row-wise elementwise passes of the A100 (sm_80) AugmentedAttentionPairBias path: the sigmoid gates and their
+// backward.  Memory-bound CUDA (16-byte vectors, 8 elements a thread), bf16 or fp32 operands, fp32 arithmetic, one rounding.  Operands are
+// [M][d] row-major with a row stride (a gate that is a column block of the projection output keeps that stride).
 //
 //   gate_rows       og = sigmoid(g) o                                       (the attention output gate)
 //   gate_bwd        dob = dog sigmoid(g),  dg = dog o sigmoid(g) (1 - sigmoid(g))
@@ -86,9 +86,9 @@ __global__ void __launch_bounds__(GLUE_NT) res_gate_kernel(const T* __restrict__
   }
 }
 
-// bias_pack: the attention core's bias [H][Lp][Lp] bf16 in RAW units from a natural-unit bias [H][L][L] (bf16 / fp32): out = in x scale, the key columns of a masked key (``km``: one
-// byte per key of each batch element b = plane / H, null = all valid) and the columns j >= L (padding) carry ``fill``, the query rows i >= L are 0 (finite).  L a multiple of 8.
-// 8 output columns a thread; the planes are (b, h).
+// bias_pack: the attention core's bias [H][Lp][Lp] bf16 in RAW units from a natural-unit bias [H][L][L] (bf16 / fp32): out = in x scale,
+// the key columns of a masked key (``km``: one byte per key of each batch element b = plane / H, null = all valid) and the columns j >= L
+// (padding) carry ``fill``, the query rows i >= L are 0 (finite).  L a multiple of 8. 8 output columns a thread; the planes are (b, h).
 template <typename T>
 __global__ void __launch_bounds__(GLUE_NT) bias_pack_kernel(const T* __restrict__ in, const unsigned char* __restrict__ km, __nv_bfloat16* __restrict__ out, int L, int Lp, int H, long long rows,
                                                              float scale, float fill) {

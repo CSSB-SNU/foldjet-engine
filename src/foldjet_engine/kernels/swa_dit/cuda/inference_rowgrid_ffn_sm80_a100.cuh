@@ -1,16 +1,21 @@
-// ffn_fwd_sm80.cuh -- the last stage of the SWA atom DiT block, A100 / sm_80: the gated output projection with its residual, the adaLN-modulated RMSNorm and the SwiGLU FFN with
-// its residual.  The twin of the Triton ``_swa_oproj_ffn_fwd_kernel`` with its rounding points (rn = round to bf16):
+// ffn_fwd_sm80.cuh -- the last stage of the SWA atom DiT block, A100 / sm_80: the gated output projection with its residual, the
+// adaLN-modulated RMSNorm and the SwiGLU FFN with its residual.  The twin of the Triton ``_swa_oproj_ffn_fwd_kernel`` with its rounding
+// points (rn = round to bf16):
 //
 //   gated = rn(sigmoid(G) O)             att = rn(gated Wo^T)             q1 = rn(Qin + rn(rn(gate_a) att))
 //   y     = rn(rn(q1 rstd) (1 + scale_f) + shift_f)       rstd = 1 / sqrt(mean(q1^2) + eps)
-//   h_u   = rn(a_u sigmoid(a_u) b_u),  a = y Wu1^T, b = y Wu2^T   (fp32)        ffn = rn(sum_u h_u Wd[:, u])        out = rn(q1 + rn(rn(gate_f) ffn))
+//   h_u   = rn(a_u sigmoid(a_u) b_u),  a = y Wu1^T, b = y Wu2^T   (fp32)        ffn = rn(sum_u h_u Wd[:, u])
+//     out = rn(q1 + rn(rn(gate_f) ffn))
 //
-// gate_a | shift_f | scale_f | gate_f are mod[mrow, 256:384] | [384:512] | [512:640] | [640:768].  With ``save`` the kernel also writes q1, att, y and ffn (the backward's operands).
+// gate_a | shift_f | scale_f | gate_f are mod[mrow, 256:384] | [384:512] | [512:640] |
+// [640:768].  With ``save`` the kernel also writes q1, att, y and ffn (the backward's operands).
 //
-// One CTA = NW warps x 16 rows per iteration (tiles are dealt round-robin over the CTAs, so a small problem still uses every SM).  The output projection's weights stay in shared
-// memory (rows in the f1 order: a thread's accumulator pair over the 4 n tiles of a group is 8 consecutive channels, so a row's channels are the same 8 + 8 + 8 + 8 in the
-// accumulators of the projection, in the A fragments of the next product and in the FFN's output); the FFN's weights stream through a two-stage ring of 64-unit chunks
-// (Wu1 | Wu2 | Wd, 48 KB each), prefetched under the previous chunk's products; the hidden activations go from the accumulators straight into the A fragments of the down projection.
+// One CTA = NW warps x 16 rows per iteration (tiles are dealt round-robin over the CTAs, so a small problem still uses every SM).  The
+// output projection's weights stay in shared memory (rows in the f1 order: a thread's accumulator pair over the 4 n tiles of a group is 8
+// consecutive channels, so a row's channels are the same 8 + 8 + 8 + 8 in the accumulators of the projection, in the A fragments of the
+// next product and in the FFN's output); the FFN's weights stream through a two-stage ring of 64-unit chunks (Wu1 | Wu2 | Wd, 48 KB each),
+// prefetched under the previous chunk's products; the hidden activations go
+// from the accumulators straight into the A fragments of the down projection.
 #pragma once
 #include "qkvg_fwd_sm80.cuh"     // qf_channel / qf_woff, rn
 
@@ -80,12 +85,14 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ffn_fwd_kernel(const FfnFwdP
   cp_async_wait<0>();
   __syncthreads();
 
-  uint32_t wbq[4];                                               // B-fragment address of channel chunk kb in row g8 (a row of Wo or of a Wu chunk)
+  uint32_t wbq[4];                                               // B-fragment address of channel chunk kb
+                                                                 // in row g8 (a row of Wo or of a Wu chunk)
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
-  // Tiles are 16 consecutive atoms of one sample, numbered with the SAMPLE FASTEST: the 8 warps of a CTA take consecutive tiles, i.e. (mostly) the same atoms of 8 samples, which
-  // read the same rows of the hoisted modulation (L1 hits) and whose loads are issued together.  A warp past the last tile runs on masked rows (the barriers stay uniform).
+  // Tiles are 16 consecutive atoms of one sample, numbered with the SAMPLE FASTEST: the 8 warps of a CTA take consecutive tiles, i.e.
+  // (mostly) the same atoms of 8 samples, which read the same rows of the hoisted modulation (L1 hits) and whose loads are issued together.
+  // A warp past the last tile runs on masked rows (the barriers stay uniform).
   const int nsamp = p.M / p.S, ntile = ((p.S + G::ROW_TILE-1) / G::ROW_TILE) * nsamp;
   for (int base = blockIdx.x * G::NW; base < ntile; base += G::NW * gridDim.x) {
 #ifdef SWA_PROF
@@ -157,7 +164,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ffn_fwd_kernel(const FfnFwdP
       }
 
     PT(2);
-    // ---- q1 = rn(Qin + rn(rn(gate_a) att)), then the row's sum of squares; q1 stays in registers (bf16 pairs q1p[hh][group][j] = channels 32 gq + 8 q4 + 2 j + {0, 1})
+    // ---- q1 = rn(Qin + rn(rn(gate_a) att)), then the row's sum of squares; q1 stays in
+    // registers (bf16 pairs q1p[hh][group][j] = channels 32 gq + 8 q4 + 2 j + {0, 1})
     uint32_t q1p[2][4][4];
     float ss[2] = {0.f, 0.f};
 #pragma unroll
@@ -239,7 +247,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ffn_fwd_kernel(const FfnFwdP
           mma16816(bc[t], a[2 * kb + 1], b2.z, b2.w);
         }
       PT(6);
-      uint32_t hf[G::HC/16][4];                                         // k step ks of the down projection = hidden units 16 ks .. 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
+      uint32_t hf[G::HC/16][4];                                         // k step ks of the down projection = hidden units 16 ks
+                                                                        // .. 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
 #pragma unroll
       for (int ks = 0; ks < G::HC/16; ++ks) {
         float hv[8];

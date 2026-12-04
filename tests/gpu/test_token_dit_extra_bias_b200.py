@@ -1,6 +1,6 @@
-"""B200 (sm_100a): OpenDDE's ``TokenDiTProtenix`` + ``extra_pair_bias`` [L, L] at inference is served by the cuda backend (it was refused with "inference: outside
-the fused H100 inference block's range" and ran on Triton).  Accuracy against float64: rms / max error, bounded by PyTorch's own error at the same dtype (x 2)
-plus a floor; a masked key stays masked; the bias is not dropped."""
+"""B200 (sm_100a): OpenDDE's ``TokenDiTProtenix`` + ``extra_pair_bias`` [L, L] at inference is served by the cuda backend (it was refused
+with "inference: outside the fused H100 inference block's range" and ran on Triton).  Accuracy against float64: rms / max error, bounded by
+PyTorch's own error at the same dtype (x 2) plus a floor; a masked key stays masked; the bias is not dropped."""
 
 from __future__ import annotations
 
@@ -36,7 +36,8 @@ def _run(m, inp, backend: str, autocast: bool):
 @pytest.mark.parametrize("samples", [1, 5])
 @pytest.mark.parametrize("length", [28, 100, 256, 384])
 def test_extra_pair_bias_b200(dtype: str, samples: int, length: int) -> None:
-    if (dtype, samples, length) == ("float32", 1, 100):  # a separate, older B200 hole: fp32 one-sample inference is NaN at L 100 / 104 with or without extra_pair_bias
+    # a separate, older B200 hole: fp32 one-sample inference is NaN at L 100 / 104 with or without extra_pair_bias
+    if (dtype, samples, length) == ("float32", 1, 100):
         pytest.xfail("fp32 S=1 L=100: NaN without extra_pair_bias too (composed runner, unrelated to this change)")
     m = _built(dtype)
     act = torch.bfloat16 if dtype == "master" else torch.float32

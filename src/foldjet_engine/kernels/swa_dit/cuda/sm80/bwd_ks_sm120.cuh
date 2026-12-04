@@ -1,10 +1,13 @@
 #pragma once
-// bwd_ks_sm120.cuh -- the FFN backward's dy kernel and the qkvg backward kernel of the SWA atom DiT block for the RTX 5090 (sm_120a; 99 KB of shared memory per block), the K-split form.
-// A 16-row tile of 5120 rows is one of only 320: a warp per tile leaves 2 warps on an SM and the mma of one warp alone (512 products of m16n8k16 per tile) ~ 9 us.  Here a tile is FOUR warps ("parts"),
-// each summing the K blocks kb = 4 kg + part (kg = 0 .. 3) of the 512 K units, and the CTA holds NW tiles (one group per CTA, grid = the number of groups).  The weight W^T [128 channels][512] streams
-// through a 3-stage cp.async ring of 32 KB (stage kg = the four K blocks 4 kg .. 4 kg + 3, 8 KB each, shared by all tiles of the CTA).  The partial sums meet in shared memory (the ring, free after the
-// last stage): part p receives the others' partial sums of ITS group of 32 channels (a reduce-scatter in the fixed order of the parts), and the adaLN backward then runs per channel group on every
-// part (the row statistic of the dot product is exchanged through shared memory).  The sm_80 headers are not changed.
+// bwd_ks_sm120.cuh -- the FFN backward's dy kernel and the qkvg backward kernel of the SWA atom DiT block for the RTX 5090 (sm_120a; 99 KB
+// of shared memory per block), the K-split form. A 16-row tile of 5120 rows is one of only 320: a warp per tile leaves 2 warps on an SM and
+// the mma of one warp alone (512 products of m16n8k16 per tile) ~ 9 us.  Here a tile is FOUR warps ("parts"), each summing the K blocks kb
+// = 4 kg + part (kg = 0 .. 3) of the 512 K units, and the CTA holds NW tiles (one group per CTA, grid = the number of groups).  The weight
+// W^T [128 channels][512] streams through a 3-stage cp.async ring of 32 KB (stage kg = the four K blocks 4 kg .. 4 kg + 3, 8 KB each,
+// shared by all tiles of the CTA).  The partial sums meet in shared memory (the ring, free after the last stage): part p receives the
+// others' partial sums of ITS group of 32 channels (a reduce-scatter in the fixed order of the
+// parts), and the adaLN backward then runs per channel group on every part (the row statistic
+// of the dot product is exchanged through shared memory).  The sm_80 headers are not changed.
 
 #include "ffn_bwd_sm80.cuh"      // adaln_bwd_epilogue helpers (ldg_f4b), wut_off, qf_channel
 #include "qkvg_bwd_sm80.cuh"
@@ -18,8 +21,9 @@ struct KsCfg {
   static constexpr int STAGE = 32768, SMEM = NST * STAGE + 2048;
 };
 
-// stage of K blocks 4 kg + j (32 units each), j < 4: sub-block j, smem row r (the f1 order: output channel qf_channel(r)) of 64 B at r 64 -- the B fragment of row g8 of n tile nt, chunk q4 is at
-// j 8192 + nt 512 + g8 64 + q4 16 (a quarter warp reads 128 contiguous bytes: no bank conflicts)
+// stage of K blocks 4 kg + j (32 units each), j < 4: sub-block j, smem row r (the f1 order: output channel qf_channel(r)) of 64 B at r 64
+// -- the B fragment of row g8 of n tile nt, chunk q4 is at j 8192 + nt 512 + g8 64 + q4 16 (a quarter warp reads 128 contiguous bytes: no
+// bank conflicts)
 template <class G>
 DEVI void bs_load_stage(const __nv_bfloat16* wt, uint32_t stage, int kg, int tid) {
   for (int i = tid; i < G::KPS * 512; i += G::NTHR) {
@@ -28,7 +32,8 @@ DEVI void bs_load_stage(const __nv_bfloat16* wt, uint32_t stage, int kg, int tid
   }
 }
 
-// one K-split tile reduce-scatter: part r writes its partial sums of the groups of the other parts (acc[gq] of 4 x 4 per lane) into xb [gq][3][16][32 lanes]
+// one K-split tile reduce-scatter: part r writes its partial sums of the groups
+// of the other parts (acc[gq] of 4 x 4 per lane) into xb [gq][3][16][32 lanes]
 DEVI void ks_scatter(const float (&acc)[4][4][4], float* xb, int part, int lane) {
 #pragma unroll
   for (int gq = 0; gq < 4; ++gq)
@@ -64,8 +69,9 @@ DEVI uint4 pick4(const uint4 (&v)[4], int i) {
   return r;
 }
 
-// the adaLN backward on this part's group of 32 channels of a tile (mine[j][2 hh + e]: channel 32 part + 8 q4 + 2 j + e of row g8 + 8 hh); uq = q of all 4 groups, udr = the residual gradient of
-// the group; xd [part][16 rows] of the tile in shared memory carries the partial dot products.  ks_pre: what does not depend on the product (the row statistic, the scale), computed while the ring streams.
+// the adaLN backward on this part's group of 32 channels of a tile (mine[j][2 hh + e]: channel 32 part + 8 q4 + 2 j + e of row g8 + 8 hh);
+// uq = q of all 4 groups, udr = the residual gradient of the group; xd [part][16 rows] of the tile in shared memory carries the partial dot
+// products.  ks_pre: what does not depend on the product (the row statistic, the scale), computed while the ring streams.
 struct KsPre {
   float rstd[2], sc[2][8], ev[2][8];
 };

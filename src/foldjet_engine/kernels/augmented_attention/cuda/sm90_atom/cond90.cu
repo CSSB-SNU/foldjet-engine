@@ -4,7 +4,8 @@
 //   mod = [ s1 | bi1 | so | s2 | bi2 | st ]   [M, 768]    s1 = sigmoid(n W1s' + b), bi1 = n W1b', s2 / bi2 likewise from n W2*',
 //                                                       so = sigmoid(c Wso + b), st = sigmoid(c Wst + b)
 //   mkv = [ pre | shift ]            [M, 256]    n Wkv'  (the K / V AdaLN's modulation; its sigmoid and bias are applied by pre90)
-// One CTA = NWARP warps x 16 rows: the launcher builds NWARP = 4, one warpgroup = 64 rows; the eight 128 x 128 weights stream through shared memory in 64-row units (swizzled K-major tiles).
+// One CTA = NWARP warps x 16 rows: the launcher builds NWARP = 4, one warpgroup = 64 rows; the
+// eight 128 x 128 weights stream through shared memory in 64-row units (swizzled K-major tiles).
 // SPDX-License-Identifier: Apache-2.0
 #include "rms90.cuh"
 using namespace r90;
@@ -56,7 +57,8 @@ extern "C" __global__ __launch_bounds__(NTHR, MINB) void cond90_fwd(const T* __r
 #pragma unroll   // bf16: specialised units (335 -> 278 us); the fp32 build spills when unrolled (433 -> 1095 us)
 #endif
   for (int u = 0; u < 16; ++u) {
-    if (!RMS && u == 12) { ld_tile(x, c + row0 * 128, 128, 0, g, t); rna(x); }  // the last two matrices read the raw conditioning (RMS: silu(c))
+    if (!RMS && u == 12) { ld_tile(x, c + row0 * 128, 128, 0, g, t); rna(x); }  // the last two matrices read the
+                                                                                // raw conditioning (RMS: silu(c))
     cp_wait<RING - 1>();
     proxy_fence();
     __syncthreads();
@@ -82,8 +84,8 @@ extern "C" __global__ __launch_bounds__(NTHR, MINB) void cond90_fwd(const T* __r
   }
 }
 
-// Small row counts: grid.y splits the 16 weight units over CTAs (units u0 .. u0 + 16 / gridDim.y - 1 of this CTA; the products are independent),
-// so a few 64-row tiles occupy many SMs instead of one SM walking all 16 units.
+// Small row counts: grid.y splits the 16 weight units over CTAs (units u0 .. u0 + 16 / gridDim.y - 1 of this CTA; the products are
+// independent), so a few 64-row tiles occupy many SMs instead of one SM walking all 16 units.
 extern "C" __global__ __launch_bounds__(NTHR, 1) void cond90_split(const T* __restrict__ c, const T* __restrict__ w, const float* __restrict__ bias,
                                                                 T* __restrict__ mod, T* __restrict__ mkv, int M, float eps) {
   pdl_wait();
@@ -98,7 +100,8 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void cond90_split(const T* __re
   if (upc > 1) issue(1); else cp_commit();
   Tile x;
   ld_tile(x, c + row0 * 128, 128, 0, g, t);
-  if (!IDENT && (RMS || u0 < 12)) cond_in(x, eps);  // matrices 0 .. 5 read LN(c) (IDENT: the raw c), 6 and 7 the raw conditioning (RMS: all eight silu(c))
+  if (!IDENT && (RMS || u0 < 12)) cond_in(x, eps);  // matrices 0 .. 5 read LN(c) (IDENT: the raw c), 6 and
+                                                    // 7 the raw conditioning (RMS: all eight silu(c))
   rna(x);
 #pragma unroll 1
   for (int ul = 0; ul < upc; ++ul) {

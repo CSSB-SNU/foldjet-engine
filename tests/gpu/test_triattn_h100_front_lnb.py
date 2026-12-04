@@ -1,6 +1,7 @@
-"""H100 TriangleAttention inference at d_pair 384 x 12 heads of 32 channels (fp16 core, unfused front): the pair bias is made inside the LayerNorm
-kernel (``ln_bias_fwd``, ``h100_sm90_generic.FRONT_LNB``; the bias GEMM on mma.sync, the bits of the cuBLAS fp16 GEMM) and the module output is BIT-IDENTICAL
-to the LayerNorm + cuBLAS bias GEMM + bias kernel route (starting / ending node, a key mask). L 2048 takes the row-blocked path (``ln_bias_blocks``)."""
+"""H100 TriangleAttention inference at d_pair 384 x 12 heads of 32 channels (fp16 core, unfused front): the pair bias is made inside the
+LayerNorm kernel (``ln_bias_fwd``, ``h100_sm90_generic.FRONT_LNB``; the bias GEMM on mma.sync, the bits of the cuBLAS fp16 GEMM) and the
+module output is BIT-IDENTICAL to the LayerNorm + cuBLAS bias GEMM + bias kernel route (starting / ending node, a key mask). L 2048 takes
+the row-blocked path (``ln_bias_blocks``)."""
 
 import pytest
 import torch

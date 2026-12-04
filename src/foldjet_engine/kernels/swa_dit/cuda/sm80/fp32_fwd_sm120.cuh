@@ -1,6 +1,7 @@
-// fp32_fwd_sm120.cuh -- GENERATED from fp32_fwd_sm80.cuh for the RTX 5090 (sm_120a): the same two fused TF32 inference kernels with each warp's weight ring two
-// chunks deep instead of 4 / 3 (the A100's ring is 128 KB a CTA, over the 5090's 99 KB a block): qkvg 74 / 83 / 100 KB at MT 1 / 2 / 4, the FFN 99.8 KB at MT 1
-// (its only shape here).  The statements, operands and summation order are the A100 kernels'; only the cp.async prefetch depth differs.  Namespace sw120f.
+// fp32_fwd_sm120.cuh -- GENERATED from fp32_fwd_sm80.cuh for the RTX 5090 (sm_120a): the same two fused TF32 inference kernels with each
+// warp's weight ring two chunks deep instead of 4 / 3 (the A100's ring is 128 KB a CTA, over the 5090's 99 KB a block): qkvg 74 / 83 / 100
+// KB at MT 1 / 2 / 4, the FFN 99.8 KB at MT 1 (its only shape here).  The statements, operands and summation order are the A100 kernels';
+// only the cp.async prefetch depth differs.  Namespace sw120f.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -13,7 +14,8 @@ using namespace sw80;
 
 constexpr int C = 128, NHID = 256, MODW = 768;
 constexpr int NW = 8, NTHR = NW * 32;
-constexpr int XS = C + 8, HS = NHID + 8;   // shared row strides (floats): 544 / 1056 B, = 32 mod 128 -> the float2 A loads are conflict free
+constexpr int XS = C + 8, HS = NHID + 8;   // shared row strides (floats): 544 / 1056 B, = 32
+                                           // mod 128 -> the float2 A loads are conflict free
 
 DEVI uint32_t tf32(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return r; }
 DEVI float tf32f(float x) { return __uint_as_float(tf32(x)); }
@@ -35,8 +37,9 @@ DEVI float sig(float v) { return 1.f / (1.f + expf(-v)); }      // rows_sm80.cuh
 constexpr int CHUNK = 1024;                 // floats per chunk (4 KB)
 template <int KIND> constexpr int chunks_per_tile() { return KIND == 0 ? 8 : 14; }
 
-// HALF (s5090/four): the weights are stored as fp16 (the tf32-rounded values of the fp32 packs, exactly representable: 10 mantissa bits), half the bytes of a chunk through
-// L2; the B fragments are widened to fp32 (the same tf32 bits) in registers before the mma.  The slot stride is CHUNK floats (fp32 weights) or CHUNK / 2.
+// HALF (s5090/four): the weights are stored as fp16 (the tf32-rounded values of the fp32 packs, exactly representable: 10 mantissa bits),
+// half the bytes of a chunk through L2; the B fragments are widened to fp32 (the same tf32 bits) in registers before the mma.  The slot
+// stride is CHUNK floats (fp32 weights) or CHUNK / 2.
 template <int NS, int KIND, bool HALF_ = false>
 struct Ring {
   using E = std::conditional_t<HALF_, __half, float>;

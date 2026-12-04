@@ -1,17 +1,19 @@
-"""B200 TriangleAttention inference with a logit far above the row's first 32 keys: the ``cuda`` backend must stay finite and as accurate as the
-``pytorch`` backend (engine accuracy standard against a float64 gold).
+"""B200 TriangleAttention inference with a logit far above the row's first 32 keys: the ``cuda`` backend must stay finite and as accurate as
+the ``pytorch`` backend (engine accuracy standard against a float64 gold).
 
-Why this test exists: the B200 inference cores fix a row's softmax offset from its first 32 keys and raise it only in a guard after the tile's exponentials
-(sum past 2^64, inf or NaN: the tile is then recomputed exactly). The exponentials that run on the FMA pipe (``ex2_poly2``: Cody-Waite integer part into the
-exponent bits) had no upper clamp: a logit >= 2^129 above the offset carried out of the exponent field -> a tiny finite or NaN P that the guard did not see
-(real AF3 / Chai-1 targets on the B200: 'non-finite AF3 coordinates', 2026-11-22; scores reach 160 log2 units, a 143-unit spike over the first 32 keys).
-N(0, 1) judge inputs never get there. The test scales the q / k projection weights until the largest (row max - first-32-key max) is 130 .. 160 log2 units
-(measured on the float64 gold's own scores), for every B200 inference core that has the FMA-pipe exponential:
+Why this test exists: the B200 inference cores fix a row's softmax offset from its first 32 keys and raise it only in a guard after the
+tile's exponentials (sum past 2^64, inf or NaN: the tile is then recomputed exactly). The exponentials that run on the FMA pipe
+(``ex2_poly2``: Cody-Waite integer part into the exponent bits) had no upper clamp: a logit >= 2^129 above the offset carried out of the
+exponent field -> a tiny finite or NaN P that the guard did not see (real AF3 / Chai-1 targets on the B200: 'non-finite AF3 coordinates';
+scores reach 160 log2 units, a 143-unit spike over the first 32 keys). N(0, 1) judge inputs never get there. The test scales the q / k
+projection weights until the largest (row max - first-32-key max) is 130 .. 160 log2 units (measured on the float64 gold's own scores), for
+every B200 inference core that has the FMA-pipe exponential:
 
 * ``af3_d128_L256``: head dim 32, the fused front + ``triattn_sm100`` core (the AF3 / RF3 d_pair 128 route);
-* ``af3_d128_L128``: the L = 128 fused kernel (``tri_l128_sm100``; its softmax takes the exact row maximum first, so it was never reachable -- kept as a
-  guard for the clamp this file's kernel shares);
-* ``af3_d64_h16``: head dim 16 (TA_D16: no per-tile guard, the row sum is the PV GEMM's channel 16; a non-finite l / O sends the row to ``d16_exact``);
+* ``af3_d128_L128``: the L = 128 fused kernel (``tri_l128_sm100``; its softmax takes the exact row maximum first, so it was never reachable
+  -- kept as a guard for the clamp this file's kernel shares);
+* ``af3_d64_h16``: head dim 16 (TA_D16: no per-tile guard, the row sum is the
+  PV GEMM's channel 16; a non-finite l / O sends the row to ``d16_exact``);
 * ``chai1_d256_dh64``: head dim 64 (``triattn_dh64_sm100``).
 """
 
@@ -59,7 +61,8 @@ def _gold(base, inputs: dict) -> torch.Tensor:
 
 
 def _spike(base, inputs: dict) -> float:
-    """The largest (row max - max of the row's first 32 keys) of the float64 gold's logits, in log2 units (the quantity the offset logic sees)."""
+    """The largest (row max - max of the row's first 32 keys) of the float64
+    gold's logits, in log2 units (the quantity the offset logic sees)."""
     gm = copy.deepcopy(base).double()
     cap: dict[str, torch.Tensor] = {}
     for name in ("to_query", "to_key", "to_bias"):

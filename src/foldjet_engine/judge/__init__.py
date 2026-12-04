@@ -46,7 +46,7 @@ from foldjet_engine.measure import config as cfgmod
 HERE = Path(__file__).resolve().parent
 TOKENS = HERE / "tokens"  # per card, one file per module class: tokens/<gpu>/<module>.jsonl, sorted by case
 #: The cards results are kept for (``kernels._launch_config.gpu_key``) and their compute capability.
-# 5090_sm120: GeForce RTX 5090; b200_sm100: NVIDIA B200 (2026-11-16)
+# 5090_sm120: GeForce RTX 5090; b200_sm100: NVIDIA B200
 GPUS = {"h100_sm90": [9, 0], "a100_sm80": [8, 0], "5090_sm120": [12, 0], "b200_sm100": [10, 0]}
 ANSWERS = HERE / "answers.jsonl"  # a person's answers: {"part", "old", "new", "verdict": keep | remeasure, "reason", "date"}
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -300,7 +300,8 @@ def issue(paths: list[str], now: Now) -> int:
                     "evidence": {
                         "host": (meta.get("env") or {}).get("host"),
                         "gpu": (meta.get("env") or {}).get("gpu"),
-                        # a kit-stack backend: the CUDA version of the driver library its record ran on (what makes an A100 record the kit stack)
+                        # a kit-stack backend: the CUDA version of the driver library
+                        # its record ran on (what makes an A100 record the kit stack)
                         **(
                             {"cuda_driver": (meta.get("env") or {}).get("cuda_driver")}
                             if cfgmod.kit_stack(now.gpu, rec["backend"]) and (meta.get("env") or {}).get("cuda_driver")
@@ -308,7 +309,8 @@ def issue(paths: list[str], now: Now) -> int:
                         ),
                         "record": os.path.relpath(path),
                     },
-                    "issued": datetime.datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005 -- local wall-clock time, as every token so far
+                    # local wall-clock time, as every token so far
+                    "issued": datetime.datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005
                 }
                 if kind == "accuracy" and rec["backend"] not in ("pytorch", *cfgmod.EXTERNAL):
                     tok["result"]["pass"] = rec.get("light") == "GREEN"
@@ -361,8 +363,8 @@ def owed(
     n_groups: int = 4,
 ) -> int:
     """``redo``: result statuses (e.g. ``failed``) measured again although current (after a measurer fix that changes no other result,
-    so its version stays). ``again``: backends measured again although current (a person asked for it). ``again_modules`` (optionally of ``again_kinds`` only):
-    module classes measured again although current (a measurer fix that changes only their results)."""
+    so its version stays). ``again``: backends measured again although current (a person asked for it). ``again_modules`` (optionally of
+    ``again_kinds`` only): module classes measured again although current (a measurer fix that changes only their results)."""
     tokens, given = load_tokens(now.gpu), answers()
     tally, reasons, questions = collections.Counter(), collections.Counter(), collections.Counter()
     todo = collections.defaultdict(

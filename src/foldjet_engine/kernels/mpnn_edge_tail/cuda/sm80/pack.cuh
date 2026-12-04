@@ -1,8 +1,12 @@
-// pack.cuh -- the weights of the three-layer chain in the shared-memory image the kernels copy straight into smem (one launch each, any parameter dtype).
+// pack.cuh -- the weights of the three-layer chain in the shared-memory image
+// the kernels copy straight into smem (one launch each, any parameter dtype).
 //
-//   forward image   layer l = 0 (edge block of the packed W1), 1 (W2), 2 (W3):  tile[r][c] = W_l[perm(r)][c]     r = packed (output) row, c = logical input channel
-//   backward image  layer l = 0 (dX3), 1 (dX2), 2 (dX1):                       tile[r][c] = Wsrc_l[c][perm(r)]  the transposed weight (Wsrc = W3, W2, W1e), rows in the f1 order
-//   Each tile is 128 rows of 256 B stored with the ``woff`` chunk swizzle; elements are rounded to bf16 (fp32 weights come from the autocast contract).
+//   forward image   layer l = 0 (edge block of the packed W1), 1 (W2), 2 (W3):  tile[r][c] = W_l[perm(r)][c]
+//     r = packed (output) row, c = logical input channel
+//   backward image  layer l = 0 (dX3), 1 (dX2), 2 (dX1):                       tile[r][c] = Wsrc_l[c][perm(r)]  the transposed weight (Wsrc
+//                                                                              = W3, W2, W1e), rows in the f1 order
+//   Each tile is 128 rows of 256 B stored with the ``woff`` chunk swizzle; elements are rounded to bf16 (fp32 weights come from the
+//   autocast contract).
 //   tab = [b2 | b3 | gamma | beta] fp32 (the two biases rounded through bf16 first, as the Triton path adds them), natural channel order.
 #pragma once
 #include "common.cuh"

@@ -1,21 +1,26 @@
-// wide_rows.cuh -- the memory-bound pieces around the A100 "wide" TriMul GEMM kernels (any width D, either direction; bf16 or fp32 storage, see wide_elt.cuh):
+// wide_rows.cuh -- the memory-bound pieces around the A100 "wide" TriMul GEMM
+// kernels (any width D, either direction; bf16 or fp32 storage, see wide_elt.cuh):
 //   ln_stats_rows   per-token (mean, rstd) over the D channels of a token-major [T, D] tensor (two-pass, fp32)
-//   ln_stats_cm     per-token (mean, rstd) over the H channels of the channel-major contraction output [H, T] (the B200 wide_aux kernel: every
+//   ln_stats_cm     per-token (mean, rstd) over the H channels of the channel-major contraction output [H, T] (the B200 wide_aux kernel:
+//                   every
 //                   read covers 512 contiguous bytes of a channel row; pivot-shifted partial sums merged with Chan's formula)
 //   wpack_kernel    every folded weight layout of the forward in one launch (one warp per row):
-//                     rows [0, 4 H)         W1p row r = 16 j + i -> plane channel 8 j + (i % 8), gate row for i < 8 (left = channel < H), else projection:
-//                                           bf16 (TF32 for fp32) of 0.5 gamma_in W ; vs = row sum of the rounded values ; vb = 0.5 W beta_in
+//                     rows [0, 4 H)         W1p row r = 16 j + i -> plane channel 8 j + (i % 8), gate row for i < 8 (left = channel < H),
+//                                           else projection:
+//                                           bf16 (TF32 for fp32) of 0.5 gamma_in W ; vs = row sum of the rounded values ; vb = 0.5 W
+//                                           beta_in
 //                     rows [4 H, 4 H + D)   Wo' [D, Hc]  rounded 0.5 gamma_out Wo, so, eo
 //                     rows [.. + D)         Wg' [D, D]   rounded 0.5 gamma_in Wg, sg, eg
-//                   LayerNorm folds: LN(x) . W^T = r (x . W'^T) - r mu s + b, and the 0.5 makes sigmoid(g) p = p' (1 + tanh g') (exact in bf16)
+//                   LayerNorm folds: LN(x) . W^T = r (x . W'^T) - r mu s + b, and the 0.5 makes sigmoid(g) p = p' (1 + tanh g') (exact in
+//                   bf16)
 #pragma once
 #include "wide_elt.cuh"
 
 namespace a100 {
 
 // ---------------------------------------------------------------------------------------------------------------- ln_stats_rows
-// D / VEC sixteen-byte granules per row; LPR lanes cooperate on a row (RPW rows per warp pass); every load of a pass is issued before the first
-// reduction.  Statistics: mean = sum / D, var = sum (x - mean)^2 / D over the registers (two-pass), rstd = rsqrt(var + eps).
+// D / VEC sixteen-byte granules per row; LPR lanes cooperate on a row (RPW rows per warp pass); every load of a pass is issued before the
+// first reduction.  Statistics: mean = sum / D, var = sum (x - mean)^2 / D over the registers (two-pass), rstd = rsqrt(var + eps).
 template <int D, class E>
 __global__ void __launch_bounds__(256) ln_stats_rows_kernel(const typename E::T* __restrict__ z, float2* __restrict__ st, int T, float eps) {
   constexpr int V = E::VEC, G = D / V, LPR = G < 32 ? G : 32, RPW = 32 / LPR, NI = (G + LPR - 1) / LPR;
@@ -56,9 +61,10 @@ __global__ void __launch_bounds__(256) ln_stats_rows_kernel(const typename E::T*
 }
 
 // ------------------------------------------------------------------------------------------------------------------- ln_stats_cm
-// x is channel-major [H, M]: block = 32 * TPL tokens (lane = TPL tokens), 8 warps split the channels; each thread keeps pivot-shifted sums (pivot =
-// its first channel's value), the eight partitions are merged with Chan's formula.  TPL = E::VEC: one 16-byte load per channel row (256 / 128 tokens per
-// block); TPL = 4 bytes' worth (2 bf16, 1 fp32): one 4-byte load, for the lengths that leave fewer than two blocks per SM.
+// x is channel-major [H, M]: block = 32 * TPL tokens (lane = TPL tokens), 8 warps split the channels; each thread keeps pivot-shifted sums
+// (pivot = its first channel's value), the eight partitions are merged with Chan's formula.  TPL = E::VEC: one 16-byte load per channel row
+// (256 / 128 tokens per block); TPL = 4 bytes' worth (2 bf16, 1 fp32): one 4-byte load, for the lengths that leave fewer than two blocks
+// per SM.
 template <int H, int TPL, class E>
 __global__ void __launch_bounds__(256) ln_stats_cm_kernel(const typename E::T* __restrict__ x, float2* __restrict__ st, int M, float eps) {
   using T = typename E::T;
@@ -123,10 +129,14 @@ struct WPackParams {
   T *w1, *wo3, *wg3;                             // [4 Hs, D], [D, Hc], [D, D]
   float *vs, *vb;                                // [4 Hs] (front rows, packed order)
   float *so, *eo, *sg, *eg;                      // [D] each
-  T* wdx;                                        // training only (else nullptr): [4 Hs + D, D] the UNSCALED weights, packed row order, then Wg
-  float* spx;                                    // training only: [D]  sum_k Wo[n, k] gamma_out[k]  (exact: the backward's LayerNorm_out row-sum identity)
-  int Hs, D, Hc;                                 // per-side channels, input width, hidden channels (= Hs: the contraction output has Hs channels)
-  int wf32;                                      // 1 with bf16 activations: the six weights are fp32 masters (read as float, rounded to bf16 here, as a cast kernel would)
+  T* wdx;                                        // training only (else nullptr): [4 Hs + D, D] the
+                                                 // UNSCALED weights, packed row order, then Wg
+  float* spx;                                    // training only: [D]  sum_k Wo[n, k] gamma_out[k]
+                                                 // (exact: the backward's LayerNorm_out row-sum identity)
+  int Hs, D, Hc;                                 // per-side channels, input width, hidden channels
+                                                 // (= Hs: the contraction output has Hs channels)
+  int wf32;                                      // 1 with bf16 activations: the six weights are fp32 masters
+                                                 // (read as float, rounded to bf16 here, as a cast kernel would)
 };
 
 // a weight element as float in the activations' dtype; the wf32 branch is uniform over the launch

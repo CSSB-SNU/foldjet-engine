@@ -3,7 +3,8 @@
 // The row kernels' GEMMs run as wgmma m64nNk32 e4m3 x e4m3 -> fp32 with the A operand from registers, as in the bf16 kernels:
 //   A  the C-fragment tile of the activation, scaled per row by a power of two (2^floor(log2(448 / amax_row)), from the exact row amax:
 //      dynamic, no calibration, the e4m3 cast cannot saturate) and packed 4 values per register.
-//   B  the weight, e4m3 scaled by a power of two per 64-row unit / matrix (host side, once per weight version), K-major in the 128-byte swizzle; its K axis
+//   B  the weight, e4m3 scaled by a power of two per 64-row unit / matrix (host side, once per weight version), K-major in the 128-byte
+//   swizzle; its K axis
 //      is permuted inside each 32-slot step so the A fragment is the accumulator pairs as they lie: slot s = 16 h + 4 t + 2 a + b of a k32
 //      step holds logical column 16 h + 8 a + 2 t + b (row90.cuh: tile nt, element e of lane t is logical column 8 nt + 2 t + e).
 //   epilogue  acc * (1 / row scale) * (1 / weight scale): exact powers of two, so the only roundings are the two e4m3 casts.
@@ -23,8 +24,8 @@ DEVI uint32_t e4x4(float x0, float x1, float x2, float x3) {
   return (uint32_t)lo | ((uint32_t)hi << 16);
 }
 // the largest power of two s with amax * s <= 448 (amax 0: 1)
-// integer arithmetic on the exponent (no division): amax = m 2^e, m in [1, 2): 448 / amax = (1.75 / m) 2^(8 - e), so the power is 8 - e, one
-// less when m > 1.75; clamped to the normal range (a zero or subnormal amax gives the largest scale, harmless: the row is ~0)
+// integer arithmetic on the exponent (no division): amax = m 2^e, m in [1, 2): 448 / amax = (1.75 / m) 2^(8 - e), so the power is 8 - e,
+// one less when m > 1.75; clamped to the normal range (a zero or subnormal amax gives the largest scale, harmless: the row is ~0)
 DEVI float pow2_for(float amax) {
   const int b = __float_as_int(amax);
   const int e = (b >> 23) & 0xff, below = (b & 0x7fffff) > 0x600000;

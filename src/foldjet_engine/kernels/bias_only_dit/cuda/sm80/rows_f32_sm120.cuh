@@ -5,11 +5,14 @@
 //   cond3         C3[0] = LN(c) w1, C3[1] = LN(c) w2, C3[2] = c          one read of c for both AdaLNs' cond LayerNorms and the gate GEMM's
 //                                                                         operand: the three [M, dc] operands of one strided-batched GEMM
 //   resgate_adaln out = x + sigmoid(g + bs) y;  xa = sigmoid(S + sb) LN(out) + B    the attention's output gate + residual and the
-//                                                                         transition's AdaLN in one pass (out is written: the transition's residual)
-//   gate_res_b    y = x + sigmoid(g + b) z                               the transition's output gate (g a strided column block of the GEMM)
+//                                                                         transition's AdaLN in one pass (out is written: the transition's
+//                                                                         residual)
+//   gate_res_b    y = x + sigmoid(g + b) z                               the transition's output gate (g a strided column block of the
+//                                                                        GEMM)
 //
-// One warp owns a row (the LayerNorm rows; no block barriers): lane l holds the float4 vectors v = 0 .. D / 128 - 1 at columns 4 (32 v + l);
-// the LayerNorm arithmetic is that of adaln_rows.cuh (cond_ln / adaln_epi): the same sums in the same order. Sigmoids are 1 / (1 + exp(-v)).
+// One warp owns a row (the LayerNorm rows; no block barriers): lane l holds the float4 vectors v = 0 .. D / 128 - 1 at columns 4 (32 v +
+// l); the LayerNorm arithmetic is that of adaln_rows.cuh (cond_ln / adaln_epi): the same sums in the same order. Sigmoids are 1 / (1 +
+// exp(-v)).
 #pragma once
 #include <cuda_runtime.h>
 
@@ -62,7 +65,8 @@ __global__ void __launch_bounds__(RW * 32) cond3_kernel(const float* __restrict_
   }
 }
 
-// out = x + sigmoid(g + bs) y; xa = sigmoid(S + sb) LN(out) + B, S | B = a row of SBT [M, 2 D] (row stride ssb); g a row of G (row stride sg)
+// out = x + sigmoid(g + bs) y; xa = sigmoid(S + sb) LN(out) + B, S | B =
+// a row of SBT [M, 2 D] (row stride ssb); g a row of G (row stride sg)
 template <int D>
 __global__ void __launch_bounds__(RW * 32) resgate_adaln_kernel(const float* __restrict__ Y, const float* __restrict__ G, long sg, const float* __restrict__ BS,
                                                                 const float* __restrict__ X, const float* __restrict__ SBT, long ssb, const float* __restrict__ SB,
@@ -114,12 +118,14 @@ __global__ void __launch_bounds__(256) gate_res_b_kernel(const float* __restrict
 
 namespace r120 {
 
-// ---- pair_softmax: P [H, L, L] = softmax over the keys of the pair bias rstd (z . W' - mean sum W') (masked keys 0), fp32, in ONE pass over the pair: a block owns a
-// query row i, writes the row's H x L biases to shared memory (never to global memory) and turns them into P there. The pair bias of pair_bias_gen (aux_sm80.cuh:
-// the LayerNorm of the C channels, mean / rstd = rsqrt(max(E x^2 - mean^2, 0) + eps), the H dot products with the folded weight W' = Wb diag(ln w)) and the softmax of
-// softmax_rows (bias_only_dit_f32_rows.cu: masked keys at -3e38, __expf, the sum pairwise per float4, 1 / sum) -- only the order of the channel sums differs (a warp
-// owns an element: lane l takes channels 4 (32 v + l) .. + 3, the H + 2 sums then reduced across the lanes).
-constexpr int PS_H = 16, PS_WP = 32;  // heads; a W' row: 32 floats, its 4 float4s at the slots q ^ ((c >> 2) & 7) (the 8 lanes of a 16-B read phase take rows 4 apart: distinct bank quads)
+// ---- pair_softmax: P [H, L, L] = softmax over the keys of the pair bias rstd (z . W' - mean sum W') (masked keys 0), fp32, in ONE pass
+// over the pair: a block owns a query row i, writes the row's H x L biases to shared memory (never to global memory) and turns them into P
+// there. The pair bias of pair_bias_gen (aux_sm80.cuh: the LayerNorm of the C channels, mean / rstd = rsqrt(max(E x^2 - mean^2, 0) + eps),
+// the H dot products with the folded weight W' = Wb diag(ln w)) and the softmax of softmax_rows (bias_only_dit_f32_rows.cu: masked keys at
+// -3e38, __expf, the sum pairwise per float4, 1 / sum) -- only the order of the channel sums differs (a warp owns an element: lane l takes
+// channels 4 (32 v + l) .. + 3, the H + 2 sums then reduced across the lanes).
+constexpr int PS_H = 16, PS_WP = 32;  // heads; a W' row: 32 floats, its 4 float4s at the slots q ^ ((c >> 2) & 7)
+                                      // (the 8 lanes of a 16-B read phase take rows 4 apart: distinct bank quads)
 __device__ __forceinline__ int ps_w(int c, int h) { return c * PS_WP + ((((h >> 2) ^ (c >> 2)) & 7) << 2) + (h & 3); }
 template <int C>
 constexpr int ps_smem(int L) { return (PS_H * L + C * PS_WP + PS_H) * 4; }

@@ -2,10 +2,13 @@
 // One shape-independent build (every size is a launch argument).
 //
 //   drop_bwd_w  dout = bf16(bf16(dres * keep) * scale): the module's row dropout on the update, x * mask / (1 - p), what autograd of
-//               `x * mask` then `* (1 / (1 - p))` computes in bf16 (the mask is exactly 0 / 1, the product is the identity or zero; the scale is
-//               one fp32 multiply rounded to bf16, the same arithmetic as the two PyTorch kernels it replaces: bit-identical, one read + one write
+//               `x * mask` then `* (1 / (1 - p))` computes in bf16 (the mask is exactly 0 / 1, the product is the identity or zero; the
+//               scale is
+//               one fp32 multiply rounded to bf16, the same arithmetic as the two PyTorch kernels it replaces: bit-identical, one read +
+//               one write
 //               of [S, N, D] instead of two of each plus a temporary).
-//   perm_dv_w   dgv[s, n, HC + h C + c] = dvh[h, n, s C + c]: the head-major dv of the cuBLAS contraction into the second half of the natural
+//   perm_dv_w   dgv[s, n, HC + h C + c] = dvh[h, n, s C + c]: the head-major dv of the cuBLAS contraction into the second half of the
+//               natural
 //               [S, N, 2 HC] buffer (the BIG build's dgv; PyTorch's strided copy ran at 0.3 of the bandwidth).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>

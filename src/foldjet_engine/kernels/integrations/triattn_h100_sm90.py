@@ -9,6 +9,8 @@ fit in memory) in launches run one after another (``plan``).
 The kernel launches are ``opaque`` custom ops (``kernels._compile``): the module compiles to one graph, the weight packs and the launches
 run eagerly inside the ops (also under a CUDA-graph capture), and the autograd function below calls one op forward and one backward."""
 
+# history: docs/version_history/kernels.integrations.triattn_h100_sm90.md
+
 from __future__ import annotations
 
 import itertools
@@ -128,7 +130,8 @@ def serves(module, pair: torch.Tensor, mask: torch.Tensor | None = None) -> bool
     return _kind(module, pair, mask) is not None
 
 
-# ---------------------------------------------------------------- weight packs (``kernels._capture.param_forms``: cached while the parameters are unchanged)
+# ---------------------------------------------------------------- weight packs (``kernels._capture.param_forms``: cached while the
+# parameters are unchanged)
 def _packed(kind: int, weights: tuple[torch.Tensor, ...]):
     def build():
         with torch.no_grad():
@@ -521,7 +524,7 @@ def max_batch(kind: int, length: int | None = None) -> int:
 #: runs out of memory because of its batch and never falls back to the PyTorch statements because of its size.  The chunk is a
 #: deterministic function of the call's path, shapes, widths and mode and of the device's TOTAL memory (never of live free memory), so
 #: torch.compile and CUDA-graph capture see the same split every time.  The working set is counted in bytes per pair token (Lp^2 per
-#: sample) from the tensors each path allocates (``_bytes_per_token``; against the measured peaks of one launch, H100 80GB 2026-10-19: fused +0 / +5 %,
+#: sample) from the tensors each path allocates (``_bytes_per_token``; against the measured peaks of one launch, H100 80GB: fused +0 / +5 %,
 #: generic +0 / +25 %).  Training that does not fit in one launch is chunked in one of two ways (``_Chunked``): when every chunk's
 #: saved tensors (held from the forward to the backward) fit next to one chunk's backward workspace, each chunk keeps them; otherwise
 #: the backward reruns each chunk's forward first (checkpoint), so only the chunk being differentiated holds saved tensors.  No split
@@ -533,8 +536,8 @@ _SLACK = 1 << 30
 #: Inference working-set cap: an inference launch's own tensors (on top of the caller's pair and output) take at most this share of
 #: the device's total memory.  The budget above treats the call as the device's only tenant, but an inference call runs inside a
 #: model that holds its activations, caches and the allocator's free blocks: FoldBench's 2432-token targets (Protenix's 4 templates on
-#: the d_pair-64 stack, one 22.6 GiB q | k | v | g block) ran out of memory with 34 GiB in use and 44 GiB reserved but fragmented
-#: (2026-10-30).  More samples than the cap takes run in sample chunks (``plan``); one sample that alone exceeds it runs in blocks of
+#: the d_pair-64 stack, one 22.6 GiB q | k | v | g block) ran out of memory with 34 GiB in use and 44 GiB reserved but fragmented.
+#: More samples than the cap takes run in sample chunks (``plan``); one sample that alone exceeds it runs in blocks of
 #: pair rows (``_rows_blocks``, ``_generic_rows``).  Like the budget, a function of the device's total memory only.
 INFERENCE_WORKSET_FRACTION = 0.25
 
@@ -560,7 +563,8 @@ def _bytes_per_token(kind: int, d_pair: int, n_head: int, padded: bool, dc: int 
         return 12 * c + 2 * h + pad + wide, 10 * c + 6 * h + pad // 2, 10 * c + 12 * h + pad
     # heads padded to 32 channels, the bias columns to 8
     hd, hp = dc * h, (h + 7) // 8 * 8
-    slabs = 2 * h * (length // _dh_rows(length)) if dc != 32 else 0  # the bf16 dbias planes of the 64-channel backward: one per ``h100_dh.BWD_Q_ROWS`` pair rows
+    # the bf16 dbias planes of the 64-channel backward: one per ``h100_dh.BWD_Q_ROWS`` pair rows
+    slabs = 2 * h * (length // _dh_rows(length)) if dc != 32 else 0
     # inference: y, the LN statistics, q | k | v | g | bias, sbias, u = sigmoid(g) o O, the output and cublasLt's tuning copy of it
     # saved: y, statistics, q | k | v | g, sbias, o, lse, u
     # backward: ddrop, dyln; du, do; dall = [dq | dk | dv | dg | dbias]; delta, dbias, its slab sum (fp32)

@@ -9,9 +9,9 @@
 //   EPI_GATEBWD  dog = A B (B MN-major: Wo [768, DA]), then the gate backward of a = sigmoid(g) o:
 //                do = dog sigmoid(g), dg = dog ao (1 - sigmoid(g)), dd[s, h, i] = sum_{head h} dog ao      (training backward)
 //
-// Persistent CTAs walk 128 x BN output tiles (m fastest; BN 64 .. 256), two consumer warpgroups (rows 0-63 / 64-127: one m64nBNk16 wgmma slab each), a
-// producer warp streaming [A 128 x 64 | B BN x 64] k-blocks by TMA through an NST-stage ring. A K-major [M, K] bf16; B K-major [N, K]
-// (weights as nn.Linear stores them) or MN-major [K, N] (EPI_GATEBWD: Wo itself, [64 k][64 n] boxes, wgmma transposed B).
+// Persistent CTAs walk 128 x BN output tiles (m fastest; BN 64 .. 256), two consumer warpgroups (rows 0-63 / 64-127: one m64nBNk16 wgmma
+// slab each), a producer warp streaming [A 128 x 64 | B BN x 64] k-blocks by TMA through an NST-stage ring. A K-major [M, K] bf16; B
+// K-major [N, K] (weights as nn.Linear stores them) or MN-major [K, N] (EPI_GATEBWD: Wo itself, [64 k][64 n] boxes, wgmma transposed B).
 // PDL: launch_dependents after setup; the producer waits before its first A load (and, unless BPRE, before the B loads: inference
 // weights are packed once and may be prefetched under the previous kernel); the consumers wait before the epilogue's reads/stores.
 // Deterministic: no atomics, fixed-order sums.
@@ -77,7 +77,8 @@ DEVI uint32_t ldg_u32(const void* p) { uint32_t v; asm volatile("ld.global.nc.b3
 DEVI float2 ldg_f2(const void* p) { float2 v; asm volatile("ld.global.nc.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(p)); return v; }
 
 constexpr int QM = 128, KB = 64, SA = QM * 128, SMEM_MAX = 232448;
-enum { EPI_RESOUT = 0, EPI_GATEBWD = 1, EPI_NONE = 2, EPI_BIAS = 3 };   // NONE: the mainloop alone (probes); BIAS: out = acc + bias[col] (bf16)
+enum { EPI_RESOUT = 0, EPI_GATEBWD = 1, EPI_NONE = 2, EPI_BIAS = 3 };   // NONE: the mainloop alone (probes);
+                                                                        // BIAS: out = acc + bias[col] (bf16)
 
 template <int BN> struct Cfg {
   static constexpr int SB = BN * 128, ST = SA + SB;

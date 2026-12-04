@@ -1,8 +1,8 @@
-"""RTX 5090: the opt-in e4m3 OuterProductMean product (``kernels/integrations/opm_fp8_sm120``, ``fp8.SM120_ROUTES["opm"]``, docs/fp8.md "RTX 5090"):
-the transposing e4m3 cast against torch, error against the float64 module at the level of the H100 ``bound`` route (judge 0.6-1.4 % there, tol
-max(PyTorch bf16, 8e-3) up to 1.72 x), ``safe`` / ``engine-fp8`` turn it on and ``disable`` off, the guard (``calib`` with a too-small headroom:
-sync redo; lazy ``overflow_peak`` / ``rescale_all`` through ``fp8.check``), graph == eager, a capture before calibration runs the default, gates,
-and the default route untouched (bytes) after the route ran."""
+"""RTX 5090: the opt-in e4m3 OuterProductMean product (``kernels/integrations/opm_fp8_sm120``, ``fp8.SM120_ROUTES["opm"]``, docs/fp8.md "RTX
+5090"): the transposing e4m3 cast against torch, error against the float64 module at the level of the H100 ``bound`` route (judge 0.6-1.4 %
+there, tol max(PyTorch bf16, 8e-3) up to 1.72 x), ``safe`` / ``engine-fp8`` turn it on and ``disable`` off, the guard (``calib`` with a
+too-small headroom: sync redo; lazy ``overflow_peak`` / ``rescale_all`` through ``fp8.check``), graph == eager, a capture before calibration
+runs the default, gates, and the default route untouched (bytes) after the route ran."""
 
 from __future__ import annotations
 

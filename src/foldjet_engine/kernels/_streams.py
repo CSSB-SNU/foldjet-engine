@@ -10,7 +10,7 @@ import torch
 @functools.cache
 def _skips_in_capture(index: int) -> bool:
     """Only the sm_80-family cards (A100 sm_80, RTX 5090 sm_120) skip ``record_stream`` during a capture; the H100 and the B200 keep it.
-    (Until 2026-11-23 the test was "not an H100", which took the B200 in too: its captured token DiT steps then raced in ``_cond_gemm``,
+    (A test "not an H100" would take the B200 in too: its captured token DiT steps then raced in ``_cond_gemm``,
     whose side-stream GEMMs are not fork/join ordered -- AF3 5I28 n = 4 bf16 pLDDT 43.8 against 88.2 eager.)"""
     return torch.cuda.get_device_capability(index)[0] in (8, 12)
 

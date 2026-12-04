@@ -898,7 +898,7 @@ def _ext_key(name: str, kwargs: dict, sources: list[str] | None, inline: bool) -
 def _pinned_cutlass(kwargs: dict) -> dict | None:
     """``kwargs`` with every CUTLASS include directory of another release than ``_codegraph.CUTLASS_PINNED`` replaced by
     ``CUTLASS_STANDIN`` (keyed as the pinned release), or None when there is none: the key the prebuilt artifact has. A
-    CUTLASS_PATH to another checkout (4.8.0 in FoldJet's runs, 2026-10-30) otherwise re-keyed every CUTLASS extension and
+    CUTLASS_PATH to another checkout (4.8.0 in FoldJet's runs) otherwise re-keyed every CUTLASS extension and
     compiled the prebuilt ones again on the first call."""
     from foldjet_engine.kernels import _codegraph as cg
 

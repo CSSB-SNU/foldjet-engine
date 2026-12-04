@@ -1,5 +1,5 @@
-// attn2_ops.cu -- torch bindings of the generalised triangle-attention core (attn2_fwd_sm80.cuh, attn2_bwd_sm80.cuh): head dim 16 | 32, element strides, optional per-pair-row key mask.
-// A separate extension from ops.cu's (the d_pair-128 kernels stay as they are).
+// attn2_ops.cu -- torch bindings of the generalised triangle-attention core (attn2_fwd_sm80.cuh, attn2_bwd_sm80.cuh): head dim 16 | 32,
+// element strides, optional per-pair-row key mask. A separate extension from ops.cu's (the d_pair-128 kernels stay as they are).
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
@@ -20,7 +20,8 @@ a100::Lay lay_of(const std::vector<int64_t>& v) {
   return a100::Lay{v[0], v[1], v[2], v[3]};
 }
 
-// a strided bf16 tensor (a [z, a, j, h, d] view with the strides `l`): 16-byte aligned base and strides (the granule loads), extents inside the storage
+// a strided bf16 tensor (a [z, a, j, h, d] view with the strides `l`): 16-byte
+// aligned base and strides (the granule loads), extents inside the storage
 void check_strided(const torch::Tensor& t, const a100::Lay& l, int64_t Z, int64_t L, int64_t H, int64_t hd, const char* what) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kBFloat16, what, ": bf16 CUDA tensor");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, what, ": 16-byte aligned base");
@@ -56,8 +57,8 @@ void check_mask(const torch::Tensor& m, int64_t Z, int64_t L, const char* what) 
 static int g_dq_sched = 0, g_dkv_sched = 0;
 void attn2_set_sched(int64_t dq, int64_t dkv) { g_dq_sched = (int)dq; g_dkv_sched = (int)dkv; }
 
-// The register-resident inference core (attn_rf_fwd_sm80.cuh) for unmasked 16-channel token-major calls without log-sum-exp: -1 = the measured rule,
-// 0 = off, 1.. = a geometry (A/B knob).
+// The register-resident inference core (attn_rf_fwd_sm80.cuh) for unmasked 16-channel token-major calls without log-sum-exp: -1 = the
+// measured rule, 0 = off, 1.. = a geometry (A/B knob).
 static int g_rf16 = -1;
 void attn2_rf_set(int64_t mode) { g_rf16 = (int)mode; }
 
@@ -74,8 +75,9 @@ void launch_rf16(const a100::AttnParams& p, int64_t Z, double scl, const torch::
 }
 }  // namespace
 
-// Forward: out (Lay lo) = softmax(sm_scale q . k + bias [+ rowmask]) v with q / k / v / out strided [z, a, j, h, d] views (a = the pair row, L of them); bias [z, H, L, L] bf16 contiguous
-// (the shared key mask folded in: masked = bf16 min); rowmask [z, L, L] uint8 (the per-row key mask) or empty; lse [z, H, L, L] fp32 or empty.  The default schedule (2 rows, 32 keys, 2 CTAs / SM).
+// Forward: out (Lay lo) = softmax(sm_scale q . k + bias [+ rowmask]) v with q / k / v / out strided [z, a, j, h, d] views (a = the pair
+// row, L of them); bias [z, H, L, L] bf16 contiguous (the shared key mask folded in: masked = bf16 min); rowmask [z, L, L] uint8 (the
+// per-row key mask) or empty; lse [z, H, L, L] fp32 or empty.  The default schedule (2 rows, 32 keys, 2 CTAs / SM).
 void attn2_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor rowmask, torch::Tensor out, torch::Tensor lse, std::vector<int64_t> lq,
                std::vector<int64_t> lk, std::vector<int64_t> lv, std::vector<int64_t> lo, int64_t L, int64_t H, int64_t Z, int64_t hd, double scl, int64_t fixed, int64_t sched, torch::Tensor key_mask) {
   TORCH_CHECK(hd == 16 || hd == 32 || hd == 64, "attn2_fwd: head dim 16, 32 or 64");
@@ -95,7 +97,8 @@ void attn2_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor 
   p.bias = reinterpret_cast<const bf*>(bias.data_ptr()); p.rowmask = rowmask.numel() ? rowmask.data_ptr<uint8_t>() : nullptr;
   p.out = reinterpret_cast<bf*>(out.data_ptr()); p.lse = lse.numel() ? lse.data_ptr<float>() : nullptr;
   p.lq = Lq; p.lk = Lk; p.lv = Lv; p.lo = Lo; p.L = (int)L; p.H = (int)H; p.scl = (float)scl;
-  at::Tensor kt;   // inference without per-row masks: stream keys only up to each sample's last live key (the global mask, already in the bias)
+  at::Tensor kt;   // inference without per-row masks: stream keys only up to each
+                   // sample's last live key (the global mask, already in the bias)
   if (!lse.numel() && !rowmask.numel() && key_mask.defined() && key_mask.numel()) {
     TORCH_CHECK(key_mask.is_cuda() && key_mask.device() == q.device() && (key_mask.scalar_type() == at::kBool || key_mask.scalar_type() == at::kByte) &&
                 key_mask.is_contiguous() && key_mask.numel() == Z * L, "attn2_fwd: key_mask bool / uint8 [Z, L]");
@@ -107,16 +110,18 @@ void attn2_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor 
   const dim3 grid((unsigned)(L / a100::T2_BM), (unsigned)(L / 2), (unsigned)(Z * H));
   const bool mask = rowmask.numel() != 0;
 #define FWD2(HD, MASK, FIX) { using G = a100::Attn2Cfg<HD, 2, 4, 32, 2, MASK, FIX>; launch<G>(a100::attn2_fwd_kernel<G>, G::SMEM, grid, p); }
-  // `fixed` (the first key tile's maximum as the softmax shift, a CTA with a non-finite seed recomputed online) is for the unmasked variants
+  // `fixed` (the first key tile's maximum as the softmax shift, a CTA with
+  // a non-finite seed recomputed online) is for the unmasked variants
 #define FWD2S(R_, NKV_, BN_, MINB_) { const dim3 g((unsigned)(L / a100::T2_BM), (unsigned)(L / R_), (unsigned)(Z * H)); \
     if (fixed == 2) { using G = a100::Attn2Cfg<16, R_, NKV_, BN_, MINB_, false, 2>; launch<G>(a100::attn2_fwd_kernel<G>, G::SMEM, g, p); } \
     else { using G = a100::Attn2Cfg<16, R_, NKV_, BN_, MINB_, false, 1>; launch<G>(a100::attn2_fwd_kernel<G>, G::SMEM, g, p); } }
-  // schedules of the 16-channel fixed-shift core (R rows, NKV stages, BN keys, CTAs / SM); 0 = automatic: 4 rows x 4 stages from L = 256 (measured -5..-8 % at L384-768, +4 % at L128), else the base 2 x 4
-  // the register-resident core (attn_rf_fwd_sm80.cuh) for unmasked token-major inference: 16-channel heads (the fixed-shift callers), 32 / 64-channel heads (the
-  // RoseTTAFold3 / Chai-1 variants: its own running-max recomputation replaces their online softmax) from L rf_min.  A100 (2026-11-17, core alone, CUDA graph, interleaved,
-  // the rf build vs this attn2 core at the same L): 64-channel heads 1.39-1.62x at L 128-384, 32-channel 1.27-1.44x at L 256 / 384 (0.92-1.00x at L 128), 16-channel
-  // 1.04-1.12x at L 256-768 (0.88-0.91x at L 128); error vs fp64 within the rf core's own at L 512 (rms 6.5e-4 / 7.8e-4 max 8.5e-3).  The RTX 5090 build keeps
-  // the earlier floors (not measured there).
+  // schedules of the 16-channel fixed-shift core (R rows, NKV stages, BN keys, CTAs / SM); 0 = automatic: 4 rows x 4 stages from L = 256
+  // (measured -5..-8 % at L384-768, +4 % at L128), else the base 2 x 4 the register-resident core (attn_rf_fwd_sm80.cuh) for unmasked
+  // token-major inference: 16-channel heads (the fixed-shift callers), 32 / 64-channel heads (the RoseTTAFold3 / Chai-1 variants: its own
+  // running-max recomputation replaces their online softmax) from L rf_min.  A100 (core alone, CUDA graph, interleaved, the rf build vs
+  // this attn2 core at the same L): 64-channel heads 1.39-1.62x at L 128-384, 32-channel 1.27-1.44x at L 256 / 384 (0.92-1.00x at L 128),
+  // 16-channel 1.04-1.12x at L 256-768 (0.88-0.91x at L 128); error vs fp64 within the rf core's own at L 512 (rms 6.5e-4 / 7.8e-4 max
+  // 8.5e-3).  The RTX 5090 build keeps the earlier floors (not measured there).
 #ifdef TRIATTN_SM120
   constexpr int RF_MIN64 = 512, RF_MIN32 = 512, RF_MIN16 = 512, RF_AUTO16 = 1024;
 #else
@@ -129,7 +134,8 @@ void attn2_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor 
     a100::AttnParams r{};
     r.q = p.q; r.k = p.k; r.v = p.v; r.bias = p.bias; r.out = p.out; r.lse = nullptr;
     r.ldq = Lq.tok; r.ldk = Lk.tok; r.ldv = Lv.tok; r.ldo = Lo.tok; r.L = (int)L; r.H = (int)H; r.scl = (float)scl; r.key_tiles = p.key_tiles;
-    if (hd == 16) launch_rf16<a100::AttnRCfg<1, 2, 4, RF_ST16, false, 16, true>>(r, Z, scl, q);   // 2 rows x 128 queries, the bias operand converted in registers
+    if (hd == 16) launch_rf16<a100::AttnRCfg<1, 2, 4, RF_ST16, false, 16, true>>(r, Z, scl, q);   // 2 rows x 128 queries, the bias
+                                                                                                  // operand converted in registers
     else if (hd == 32) launch_rf16<a100::AttnRCfg<1, 2, 4, RF_ST32, false, 32>>(r, Z, scl, q);              // as the d_pair-128 core
     else launch_rf16<a100::AttnRCfg<2, 1, 2, RF_ST64, false, 64, true>>(r, Z, scl, q);                  // 2 x 2 warps, 2 rows x 64 queries, one row per warp
     return;
@@ -154,7 +160,8 @@ void attn2_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor 
     return;
   }
 #undef FWD2S
-  if (hd == 64) {      // 64-channel heads: 2 pair rows, 3 stages (the prefetch stays within the two bias buffers: R = 1 would need NKV <= 2), online softmax, 72 KiB
+  if (hd == 64) {      // 64-channel heads: 2 pair rows, 3 stages (the prefetch stays within the
+                       // two bias buffers: R = 1 would need NKV <= 2), online softmax, 72 KiB
     if (mask) { using G = a100::Attn2Cfg<64, 2, 3, 32, 2, true, 0>; launch<G>(a100::attn2_fwd_kernel<G>, G::SMEM, grid, p); }
     else { using G = a100::Attn2Cfg<64, 2, 3, 32, 2, false, 0>; launch<G>(a100::attn2_fwd_kernel<G>, G::SMEM, grid, p); }
     return;
@@ -164,14 +171,16 @@ void attn2_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor 
 #undef FWD2
 }
 
-// Backward, query side: dq (Lay ldq) and the bias gradient partials dbp [L / rows, z H, L, L] bf16 (db_reduce sums them).  lse / delta [z, H, L, L] fp32.  Default schedule: 4 rows, 3 K | V stages, 32 keys, 1 CTA / SM.
+// Backward, query side: dq (Lay ldq) and the bias gradient partials dbp [L / rows, z H, L, L] bf16 (db_reduce
+// sums them).  lse / delta [z, H, L, L] fp32.  Default schedule: 4 rows, 3 K | V stages, 32 keys, 1 CTA / SM.
 void attn2_bwd_dq(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor dov, torch::Tensor bias, torch::Tensor rowmask, torch::Tensor lse, torch::Tensor delta, torch::Tensor dq,
                   torch::Tensor dbp, std::vector<int64_t> lq, std::vector<int64_t> lk, std::vector<int64_t> lv, std::vector<int64_t> ld, std::vector<int64_t> ldq, int64_t L, int64_t H,
                   int64_t Z, int64_t hd, double scl, double sm_scale) {
   constexpr int ROWS = 4;
   constexpr int ROWS64 = 2;                                   // 64-channel heads: Q and dO of 2 rows (128 B rows) fit the shared memory
 #ifdef TRIATTN_SM120
-  constexpr int NKV64 = 2;                                    // RTX 5090 (99 KB per block): a two-stage K | V ring keeps the 64-channel dq kernel at 98 KB (3 stages: 106 KB)
+  constexpr int NKV64 = 2;                                    // RTX 5090 (99 KB per block): a two-stage K | V ring keeps
+                                                              // the 64-channel dq kernel at 98 KB (3 stages: 106 KB)
 #else
   constexpr int NKV64 = 3;
 #endif
@@ -204,7 +213,8 @@ void attn2_bwd_dq(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tens
     else { using G = a100::Dq2Cfg<64, ROWS64, NKV64, 32, 1, false>; launch<G>(a100::attn2_bwd_dq_kernel<G>, G::SMEM, g, p); }
     return;
   }
-  if (hd == 16 && !mask && g_dq_sched != 0) {                                 // schedule experiments of the 16-channel query side (rows stay 4: the bias-gradient partials)
+  if (hd == 16 && !mask && g_dq_sched != 0) {                                 // schedule experiments of the 16-channel query
+                                                                              // side (rows stay 4: the bias-gradient partials)
     switch (g_dq_sched) {
       case 1: DQ2S(2, 32, 1) break;
       case 2: DQ2S(4, 32, 1) break;
@@ -245,7 +255,8 @@ void attn2_bias_transpose(torch::Tensor bias, torch::Tensor bias_t, int64_t L) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Backward, key side: dk (Lay ldk) and dv (Lay ldv); bias_t [z H, L, L] = the bias transposed.  Default schedule: 4 query-tile stages, 32 queries per tile, 2 CTAs / SM.
+// Backward, key side: dk (Lay ldk) and dv (Lay ldv); bias_t [z H, L, L] = the bias
+// transposed.  Default schedule: 4 query-tile stages, 32 queries per tile, 2 CTAs / SM.
 void attn2_bwd_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor dov, torch::Tensor bias_t, torch::Tensor rowmask, torch::Tensor lse, torch::Tensor delta, torch::Tensor dk,
                    torch::Tensor dv, std::vector<int64_t> lq, std::vector<int64_t> lk, std::vector<int64_t> lv, std::vector<int64_t> ld, std::vector<int64_t> ldk, std::vector<int64_t> ldv,
                    int64_t L, int64_t H, int64_t Z, int64_t hd, double scl, double sm_scale) {
@@ -272,7 +283,8 @@ void attn2_bwd_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Ten
   const bool mask = rowmask.numel() != 0;
 #define DKV2(HD, MASK) { using G = a100::Dkv2Cfg<HD, 4, 32, 2, MASK>; launch<G>(a100::attn2_bwd_dkv_kernel<G>, G::SMEM, grid, p); }
 #define DKV2S(NST_, MINB_) { using G = a100::Dkv2Cfg<16, NST_, 32, MINB_, false>; launch<G>(a100::attn2_bwd_dkv_kernel<G>, G::SMEM, grid, p); }
-  if (hd == 64) {                                              // K | V resident (2 x 16 KiB), 3 query-tile stages, 1 CTA / SM (the accumulators of 64 channels)
+  if (hd == 64) {                                              // K | V resident (2 x 16 KiB), 3 query-tile stages,
+                                                               // 1 CTA / SM (the accumulators of 64 channels)
     if (mask) { using G = a100::Dkv2Cfg<64, 3, 32, 1, true>; launch<G>(a100::attn2_bwd_dkv_kernel<G>, G::SMEM, grid, p); }
     else { using G = a100::Dkv2Cfg<64, 3, 32, 1, false>; launch<G>(a100::attn2_bwd_dkv_kernel<G>, G::SMEM, grid, p); }
     return;
@@ -295,7 +307,8 @@ void attn2_bwd_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Ten
 #undef DKV2
 }
 
-// delta [z, H, L rows, L queries] fp32 = sum_d o . do for the strided [z, a, j, h, d] views o (Lay lo) and dov (Lay ld): the backward's row term.
+// delta [z, H, L rows, L queries] fp32 = sum_d o . do for the strided [z,
+// a, j, h, d] views o (Lay lo) and dov (Lay ld): the backward's row term.
 void attn2_delta(torch::Tensor o, torch::Tensor dov, torch::Tensor delta, std::vector<int64_t> lo, std::vector<int64_t> ld, int64_t L, int64_t H, int64_t Z, int64_t hd) {
   TORCH_CHECK(hd == 16 || hd == 32 || hd == 64, "attn2_delta: head dim 16, 32 or 64");
   TORCH_CHECK(L % 128 == 0 && L >= 128 && Z * H <= 65535 && L <= 65535, "attn2_delta: L a multiple of 128, grid");

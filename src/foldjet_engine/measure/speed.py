@@ -47,8 +47,8 @@ The policies
   (``zero_grad(set_to_none=True)``, PyTorch's default, then backward): the captured backward allocates its gradients from the graph's
   pool and writes them, with no zeroing kernel and no accumulation add. Zeroing outside the graph would capture ``grad += g`` instead
   (one extra add per tensor, not the production step); ``zero_()`` inside would add memsets. No optimizer step.
-- ``master``: fp32 parameters, bf16 activations (``config.DTYPES``), the step's forward under ``torch.autocast("cuda", bfloat16)`` inside the captured region (the backward
-  runs outside autocast, as it does in training).
+- ``master``: fp32 parameters, bf16 activations (``config.DTYPES``), the step's forward under ``torch.autocast("cuda", bfloat16)`` inside
+  the captured region (the backward runs outside autocast, as it does in training).
 - L2: ``flush_l2: true`` (default) writes a 256 MB buffer (5x the H100's 50 MB L2) before every timed call, outside its events: every
   call starts cold (weights and inputs from HBM), as Triton's ``do_bench`` (the old engine's timer) does. Cold is the reproducible
   choice that favours no backend; ``false`` gives warm-L2 numbers for small working sets.
@@ -60,7 +60,8 @@ The policies
 - Seeds: the module is built after ``torch.manual_seed(seed)`` once per case and deep-copied for every backend (same weights); the inputs
   come from ``make_inputs`` with a ``torch.Generator`` seeded the same way for every backend; the upstream gradients from a seeded
   generator. TF32: every backend runs with TF32 products allowed in float32 PyTorch matmuls (the engine's fp32 kernels compute
-  in TF32 too, and the accuracy measurer judges against the same reference; measure/config.py ``TF32_BACKENDS``). The flags of the run are in each record (``tf32_matmul``).
+  in TF32 too, and the accuracy measurer judges against the same reference; measure/config.py
+  ``TF32_BACKENDS``). The flags of the run are in each record (``tf32_matmul``).
 """
 
 from __future__ import annotations
@@ -86,9 +87,9 @@ from foldjet_engine.modules.primitives import BackendUnsupported, unpadded_masks
 
 TIMING_MODES = ("graph", "compile+graph", "eager")
 #: Human-managed version of this measurer's meaning (how a step is timed: graph capture, L2 flush, statistics, the TF32 rule): bump it
-#: when a change can alter a speed record, not for refactors. Recorded in ``meta`` with the config's version, the measurement settings and the
-#: environment.
-SPEED_VERSION = "4"  # 4 (2026-11-13): inputs without padding positions (unpadded_masks)
+#: when a change can alter a speed record, not for refactors. Recorded in ``meta`` with the config's version, the measurement settings and
+#: the environment.
+SPEED_VERSION = "4"  # 4: inputs without padding positions (unpadded_masks); history: docs/version_history/measure.speed.md
 _FLUSH_BYTES = 256 * 1024 * 1024
 
 
@@ -124,7 +125,7 @@ def make_step(
     conditioning does; every other input is used as is."""
     from foldjet_engine.measure.config import TF32_BACKENDS, expanded_base, expanded_dims
 
-    allow = backend in TF32_BACKENDS  # every backend (user decision 2026-11-10, see TF32_RULE); one left out: fp32 without TF32
+    allow = backend in TF32_BACKENDS  # every backend (user decision, see TF32_RULE); one left out: fp32 without TF32
     torch.backends.cuda.matmul.allow_tf32 = allow
     torch.backends.cudnn.allow_tf32 = allow
     module.set_backend(backend)

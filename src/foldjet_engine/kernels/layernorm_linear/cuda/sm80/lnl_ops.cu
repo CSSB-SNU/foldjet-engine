@@ -86,7 +86,8 @@ void lnl_forward(torch::Tensor x, torch::Tensor w, torch::Tensor gamma, torch::T
 #undef FWD_CASE
 }
 
-// dx [M, D] bf16, dw [nh, D] bf16, dgamma [D] (fp32, or bf16 when the LayerNorm scale was) from dout [M, nh] bf16 and the forward's stats / u
+// dx [M, D] bf16, dw [nh, D] bf16, dgamma [D] (fp32, or bf16 when the
+// LayerNorm scale was) from dout [M, nh] bf16 and the forward's stats / u
 void lnl_backward(torch::Tensor x, torch::Tensor w, torch::Tensor gamma, torch::Tensor dout, torch::Tensor stats, torch::Tensor u, torch::Tensor dx, torch::Tensor dw,
                   torch::Tensor dgamma, int64_t ln_bf16) {
   const int64_t M = x.size(0), D = x.size(1), nh = w.size(0);

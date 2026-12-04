@@ -1,6 +1,6 @@
 """Boltz-2's up-gated conditioned transition (``UpGatedConditionedTransition``: ``hidden = silu(W_a h) (W_b h) (W_u h)``) on the RTX 5090's
-sm_80-family ``cuda`` path at inference (``conditioned_transition_sm80.inference_up``: AdaLN rows, one ``[a | b | u]`` GEMM, ``silu(a) b u`` in one
-row pass, cached weight casts).
+sm_80-family ``cuda`` path at inference (``conditioned_transition_sm80.inference_up``: AdaLN rows, one ``[a | b | u]`` GEMM, ``silu(a) b u``
+in one row pass, cached weight casts).
 
 Before (TokenDiTBoltz2 cuda:5090_sm120 2), the token DiT ran this transition as the module's own statements: every call cast the fp32 master
 weights to bf16 (seven casts a block) and ran six split-K cuBLAS GEMMs -- FoldJet Boltz-2 5I28 n = 1 spent ~0.55 s of its 1.42 s there.

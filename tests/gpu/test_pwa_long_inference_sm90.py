@@ -1,7 +1,7 @@
-"""H100 ``pwa_train`` / ``pwa_wide`` inference past N 2048 (FoldJet AF3 n >= 17: N 2176 .. 3200+): ``pair_fwd3`` stages the bf16 logits in the output rows
-(``csrc/pair3.cu`` / ``pair_wide.cu`` GLOB) when the shared-memory row does not fit.  The cuda backend must serve these lengths (no CUDA hole) and match a
-row-chunked float64 reference as closely as the ``pytorch`` backend does (the engine accuracy standard, not bit-identity); N <= 2048 keeps the shared-memory
-path, and the output-row path reproduces it bit for bit there (wide pair kernels)."""
+"""H100 ``pwa_train`` / ``pwa_wide`` inference past N 2048 (FoldJet AF3 n >= 17: N 2176 .. 3200+): ``pair_fwd3`` stages the bf16 logits in
+the output rows (``csrc/pair3.cu`` / ``pair_wide.cu`` GLOB) when the shared-memory row does not fit.  The cuda backend must serve these
+lengths (no CUDA hole) and match a row-chunked float64 reference as closely as the ``pytorch`` backend does (the engine accuracy standard,
+not bit-identity); N <= 2048 keeps the shared-memory path, and the output-row path reproduces it bit for bit there (wide pair kernels)."""
 
 import copy
 import gc
@@ -26,7 +26,8 @@ WIDTHS = [(64, 128, 8), (64, 128, 32), (64, 256, 32), (128, 256, 8), (128, 256, 
 def gold_f64(
     mod: MSAPairWeightedAveraging, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None, rows: int = 64
 ) -> torch.Tensor:
-    """The module's math in float64 with the pair side (LN, bias projection, softmax) taken ``rows`` query rows at a time (a full float64 pair does not fit)."""
+    """The module's math in float64 with the pair side (LN, bias projection, softmax)
+    taken ``rows`` query rows at a time (a full float64 pair does not fit)."""
     m = copy.deepcopy(mod).double()
     h = m.n_head
     x = msa[0].double()  # [S, L, D]
@@ -62,7 +63,8 @@ def _check(d_msa: int, d_pair: int, d_hidden: int, length: int) -> None:
         gold = gold_f64(base, inp["msa"], inp["pair"], inp["mask"])
         with torch.autocast("cuda", dtype=torch.bfloat16):
             err, rms = _errs(kern(**inp), gold)
-            try:  # the pytorch backend materialises a [8, L, L] fp32 logit tensor: it does not always fit next to the pair at the long lengths
+            # the pytorch backend materialises a [8, L, L] fp32 logit tensor: it does not always fit next to the pair at the long lengths
+            try:
                 err_ref, rms_ref = _errs(base(**inp), gold)
             except torch.OutOfMemoryError:
                 err_ref = rms_ref = 0.0

@@ -1,5 +1,6 @@
 """FoldJet API requests on the GPU: R1 (a weight replaced after ``clear_weight_caches`` is picked up by a cached H100 kernel path),
-R18 (the multi-fold call of the DiT blocks on ``cuda`` (H100) and ``triton`` equals one call per fold; on A100 one sm_80 call per fold), R12 (``parallel_residual`` on ``triton`` and ``cuda``)."""
+R18 (the multi-fold call of the DiT blocks on ``cuda`` (H100) and ``triton`` equals one call per fold; on A100 one sm_80 call per fold), R12
+(``parallel_residual`` on ``triton`` and ``cuda``)."""
 
 from __future__ import annotations
 

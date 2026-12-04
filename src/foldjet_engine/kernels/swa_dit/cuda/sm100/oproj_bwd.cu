@@ -13,7 +13,7 @@
 #include <type_traits>
 using namespace s100;
 #ifndef WPRE
-#define WPRE 0  // 1 (B200 round 3 part 8): the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
+#define WPRE 0  // 1: the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
 #endif
 
 constexpr int C = 128, H = 4, NSMAX = 12, UPT = 4;
@@ -39,7 +39,8 @@ DEVI void sts_bf16(uint32_t a, float x) {
   asm volatile("st.shared.u16 [%0], %1;" :: "r"(a), "h"(v) : "memory");
 }
 #ifndef DMOD_STORE
-#define DMOD_STORE 0  // 1 (B200 2026-11-17): one writer per dmod element (A <= SP: a tile holds every augment of its rows) -> a plain store, no zeroed dmod
+#define DMOD_STORE 0  // 1 (B200): one writer per dmod element (A <= SP: a tile holds
+                      // every augment of its rows) -> a plain store, no zeroed dmod
 #endif
 DEVI void red1(float* p, float v) {
   if (DMOD_STORE) *p = v;
@@ -89,7 +90,7 @@ swa_oproj_bwd_sm100(const __grid_constant__ CUtensorMap mdq1, const __grid_const
   __syncthreads();
   tc_fence_after();
 #if !WPRE
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
 #endif
   const uint32_t tmem = B.tmem;
@@ -108,7 +109,7 @@ swa_oproj_bwd_sm100(const __grid_constant__ CUtensorMap mdq1, const __grid_const
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-#if WPRE  // B200 round 3 part 8: the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
+#if WPRE  // the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
   pdl_wait();
   pdl_launch();
 #endif
@@ -172,7 +173,8 @@ swa_oproj_bwd_sm100(const __grid_constant__ CUtensorMap mdq1, const __grid_const
       tma_store_wait0();
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------------------ channel threads: channel c, rows 32 wg ..
+    // ------------------------------------------------------------------------------------------------
+    // channel threads: channel c, rows 32 wg ..
     const int wg = (warp - 4) >> 2, qw = warp & 3;
     const uint32_t lb = (uint32_t)qw * 32;
     const int c = (int)lb + lane;
@@ -230,7 +232,7 @@ swa_oproj_bwd_sm100(const __grid_constant__ CUtensorMap mdq1, const __grid_const
           sts_bf16(aD + j * 128 + xo[k], d1 * ga[k]);
         }
       } else if constexpr (A1) {
-        // one augment on 64-row tiles (B200 round 3 part 8): row 32 wg + j is atom s0 + 32 wg + j; d gate_a stored per row
+        // one augment on 64-row tiles: row 32 wg + j is atom s0 + 32 wg + j; d gate_a stored per row
         float d1_[32], at__[32];
 #pragma unroll
         for (int j = 0; j < 32; ++j) { d1_[j] = lds_bf16(aD + j * 128 + xo[j & 7]); at__[j] = lds_bf16(aA + j * 128 + xo[j & 7]); }

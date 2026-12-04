@@ -29,6 +29,7 @@ sm_100a (``transition.cuda.fused_sm100a.kernel_toolchain``) and cached under ``s
 the launches go through the CUDA driver on torch's current stream (programmatic dependent launch between the stages), CUDA-graph
 capturable. Page: ``docs/gpus/b200/swa_atom_dit/swa_atom_dit.md`` ("fp32 (TF32) path").
 """
+# history: docs/version_history/kernels.swa_dit.cuda.sm100.tf32_fwd.md
 
 from __future__ import annotations
 
@@ -48,7 +49,7 @@ PDL = True  # programmatic dependent launch between the forward kernels
 #: round 3 part 4 (swa-global, development switch): fp32 global INFERENCE on the F32IO attention build (gattn_fwd32: the fp32
 #: q rounded to bf16 in the kernel, O written fp32) -- the q cast and O16.float() gone
 F32IO_GLOBAL = True
-#: ... up to this many rows N S (B200 2026-11-17, `_tools/ab4.py`, block alone: S5 L1024 67.5 -> 65.4 us, L4096 225 -> 219, embedder
+#: ... up to this many rows N S (B200, `_tools/ab4.py`, block alone: S5 L1024 67.5 -> 65.4 us, L4096 225 -> 219, embedder
 #: L4096 278 -> 275, L6144 352 -> 348; slower above: S5 L6144 410 -> 434 (measurer), S5 L8192 584 -> 621)
 F32IO_MAX_ROWS = 20480
 #: round 3 part 16 (development switch): the F32IO build for training's global forward too (lse saved for the native backward)
@@ -61,7 +62,8 @@ CUBINS = {
     "wprep_tf32": ("wprep_tf32", ()),
     "mod_fwd_tf32": ("mod_fwd_tf32", ()),
     "qkvg_fwd_tf32": ("qkvg_fwd_tf32", ()),
-    # round 3 part 7: fp32 inference of one augment -- shift_a / scale_a made inside qkvg (MODF), the modulation kernel beside it (LATE_TRIGGER)
+    # round 3 part 7: fp32 inference of one augment -- shift_a / scale_a made inside qkvg (MODF), the modulation kernel beside it
+    # (LATE_TRIGGER)
     "qkvg_fwd_tf32_modf": ("qkvg_fwd_tf32", ("-DMODF=1",)),
     "mod_fwd_tf32_lt": ("mod_fwd_tf32", ("-DLATE_TRIGGER=1",)),
     "attn_fwd_tf32": ("attn_fwd_tf32", ()),
@@ -83,7 +85,7 @@ CUBINS = {
     "dw_tf32_direct": ("dw_tf32", ("-DDW_DIRECT=1",)),  # round 3 part 14: coalesced direct stores (development A/B, DwTf32.DIRECT_STORE)
     "dw_tf32_b3": ("dw_tf32", ("-DDW_BOX3=1",)),  # round 3 part 14: two 3-D-map boxes a ring stage (DwTf32.BOX3)
     "dw_reduce_tf32": ("dw_tf32", ()),
-    # global attention glue (B200 2026-11-17, round 3): the casts around the bf16 global attention and the backward's head-wise tail
+    # global attention glue: the casts around the bf16 global attention and the backward's head-wise tail
     "gattn_tf32": ("gattn_tf32", ()),
     # round 3 part 16: the few-tile backward tail (dx GEMM -> adaLN -> dc GEMM -> silu') on one 8-CTA cluster per tile (tf32_bwd.DcxTf32)
     "dcx_tf32": ("dcx_tf32", ()),
@@ -94,10 +96,11 @@ CUBINS = {
     "dcx_tf32_st2_tr": ("dcx_tf32", ("-DSTA=2", "-DTRACE=1")),
     "dcx_tf32_st3": ("dcx_tf32", ("-DSTA=3",)),
     "dcx_tf32_st3_tr": ("dcx_tf32", ("-DSTA=3", "-DTRACE=1")),
-    # r3-swa part 19: the c gradient's GEMM split at column 2C -- the early columns off the chain, silu' in the late launch (tf32_bwd.DcgTf32)
+    # r3-swa part 19: the c gradient's GEMM split at column 2C -- the early columns off the chain, silu' in the late launch
+    # (tf32_bwd.DcgTf32)
     "dcg_tf32": ("dcg_tf32", ()),
 }
-#: few-tile builds (B200 2026-11-17, round 3 part 4): -DROWS=64 / 32 tile slots with a deeper weight ring (:func:`tile_rows`)
+#: few-tile builds: -DROWS=64 / 32 tile slots with a deeper weight ring (:func:`tile_rows`)
 ROWS_STEMS = ("ffn_fwd_tf32",)
 for _s in ROWS_STEMS:
     for _r in (64, 32):
@@ -197,7 +200,8 @@ for _c in (4, 8, 16):
                 SMEM[_n + "g"] = SMEM[_n]
                 FUNCS[_n + "g"] = FUNCS[_n]
 
-#: N2 (2026-11-18): the modulation's weight gradient dWmod = dmod^T silu(c) on the cluster dW kernel's one-problem build (DWM=1: six 128-row tiles of 8 CTAs; tf32_bwd.DwModTf32)
+#: the modulation's weight gradient dWmod = dmod^T silu(c) on the cluster dW kernel's one-problem build (DWM=1: six 128-row tiles of
+#: 8 CTAs; tf32_bwd.DwModTf32)
 CUBINS["dw_tf32_cl8_r32g_dwm"] = ("dw_tf32", ("-DDW_BOX3=1", "-DDW_CL=8", "-DDW_BKR=32", "-DDW_GX=1", "-DDWM=1"))
 SMEM["dw_tf32_cl8_r32g_dwm"] = SMEM["dw_tf32_cl8_r32g"]
 FUNCS["dw_tf32_cl8_r32g_dwm"] = FUNCS["dw_tf32_cl8_r32g"]
@@ -233,7 +237,7 @@ def _f32map(t, dims, strides, box, swizzle=128):
     return _sm._map(t, dims, strides, box, swizzle=swizzle, dtype="f32")
 
 
-#: round 3 part 11 (B200 2026-11-17): few-tile FFN stages on a CTA pair per tile when 2 x tiles fit the SMs (ffn_fwd_tf32 -DPAIR: rank r
+#: few-tile FFN stages on a CTA pair per tile when 2 x tiles fit the SMs (ffn_fwd_tf32 -DPAIR: rank r
 #: runs hidden chunks 4 r .. 4 r + 3, the partial ffn halves exchanged over DSMEM)
 FFN_PAIR = True
 #: development override of :func:`tile_rows` (None: the rule)
@@ -607,15 +611,17 @@ GLUE8 = __import__("os").environ.get("SWA_GLUE8", "1") == "1"
 #: N1 round 4 master switch (A/B): the three global-glue changes below (swa_gprep, swa_gcast early trigger, gprep launched programmatically)
 N1_GLUE = __import__("os").environ.get("SWA_N1_GLUE", "1") == "1"
 GPREP_PDL = __import__("os").environ.get("SWA_GPREP_PDL", "1") == "1"
-GTAIL_PDL = __import__("os").environ.get("SWA_GTAIL_PDL", "0") == "1"  # N1 round 4: swa_gtail8 launched programmatically (starts under the attention backward, waits on griddepcontrol.wait)
-GCAST_PDL = __import__("os").environ.get("SWA_GCAST_PDL", "1") == "1"  # N1 round 4: swa_gcast triggers its dependent launch (the attention) at once
+# N1 round 4: swa_gtail8 launched programmatically (starts under the attention backward, waits on griddepcontrol.wait)
+GTAIL_PDL = __import__("os").environ.get("SWA_GTAIL_PDL", "0") == "1"
+# N1 round 4: swa_gcast triggers its dependent launch (the attention) at once
+GCAST_PDL = __import__("os").environ.get("SWA_GCAST_PDL", "1") == "1"
 GCAST_IN_PDL = __import__("os").environ.get("SWA_GCAST_IN_PDL", "0") == "1"  # ... and is itself launched programmatically
 #: ... and is itself launched programmatically (starts before the out-projection backward ends; waits on griddepcontrol.wait)
 GPREP_IN_PDL = __import__("os").environ.get("SWA_GPREP_IN_PDL", "1") == "1"
 
 
 class GlobalGlue:
-    """The glue of the fp32 block's global attention (gattn_tf32.cu; B200 2026-11-17, round 3): the fp32 -> bf16 casts of the attention's
+    """The glue of the fp32 block's global attention (gattn_tf32.cu): the fp32 -> bf16 casts of the attention's
     operands with the zero fill of its outputs in one launch, and the backward's head-wise tail in one launch (were ~10 / ~50 torch launches
     per block: at one sample of a few thousand atoms the fp32 global training step was mostly those)."""
 
@@ -631,7 +637,8 @@ class GlobalGlue:
         self.kd8 = driver.Kernel(cubin("gattn_tf32"), "swa_gdelta8_tf32_sm100", 0)
         self.kp = driver.Kernel(cubin("gattn_tf32"), "swa_gprep_tf32_sm100", 0)  # N1 round 4: cast + delta in one launch
         self.kp2 = driver.Kernel(cubin("gattn_tf32"), "swa_gprep_pdl_tf32_sm100", 0)
-        self.kp2p = driver.Kernel(cubin("gattn_tf32"), "swa_gprep_pdl_tf32_sm100", 0, pdl=True)  # ... triggering the dependent launch (gattn_bwd) first
+        # ... triggering the dependent launch (gattn_bwd) first
+        self.kp2p = driver.Kernel(cubin("gattn_tf32"), "swa_gprep_pdl_tf32_sm100", 0, pdl=True)
         self.kc2 = driver.Kernel(cubin("gattn_tf32"), "swa_gcast_pdl_tf32_sm100", 0)  # triggers the dependent attention launch first
         self.kc2p = driver.Kernel(cubin("gattn_tf32"), "swa_gcast_pdl_tf32_sm100", 0, pdl=True)
 
@@ -750,7 +757,7 @@ def _tf32_wmod(wmod):
 
 def _forms(fn, *ts, save: bool = True):
     """fn(*ts) (a weight form) cached per weight version: an inference call (``save`` false, grad off) through ``dispatch.eval_form`` -- a
-    CUDA-graph capture reads the form its eager warm-up made, so a replay runs no wprep / round launch (B200 2026-11-17: 9.5 us of an
+    CUDA-graph capture reads the form its eager warm-up made, so a replay runs no wprep / round launch (9.5 us of an
     fp32 L 1024 block) -- else scoped to the capture (``_sm._cached``)."""
     if not save and not torch.is_grad_enabled():
         from foldjet_engine.kernels.swa_dit.dispatch import eval_form
@@ -778,7 +785,8 @@ def block_fwd_tf32(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B, save, hal
         run()
         lse = torch.empty(N, H, S, device=q.device, dtype=torch.float32)
         if glob:  # global attention: the bf16 global attention (FlashAttention-4, or PyTorch's FlashAttention-2) on the
-            # TF32 stages' fp32 heads rounded to bf16 -- the attention precision of the fp32 block's Triton path and of the H100 fp32 global block
+            # TF32 stages' fp32 heads rounded to bf16 -- the attention precision of the fp32 block's Triton path and of the H100 fp32 global
+            # block
             # (the three casts and the zeroed O in one launch: GlobalGlue.cast)
             # the native forward (every row of O written: no zero fill) for inference, and for training where the native backward serves
             # (sm100.NATIVE_TRAIN_FWD, as sm100.block_fwd), else FA4's (O zeroed by the cast launch)
@@ -833,7 +841,8 @@ def mod_fwd_tf32(c: torch.Tensor, wmod: torch.Tensor, infer: bool = False) -> to
     return out
 
 
-#: round 3 part 7 (development switch): fp32 inference of one augment with shift_a / scale_a made inside the qkvg stage (:func:`block_fwd_tf32_c`)
+#: round 3 part 7 (development switch): fp32 inference of one augment with shift_a / scale_a made inside the qkvg stage
+#: (:func:`block_fwd_tf32_c`)
 MODF = True
 
 
@@ -848,7 +857,7 @@ def modf_ok(q: torch.Tensor, B: int, half_window: int) -> bool:
 
 def _modf_groups(R: int) -> int | None:
     """The modulation kernel's channel groups beside the MODF qkvg stage: 6 (one 128-channel block per CTA) when its CTAs fit the SMs
-    next to the qkvg stage's 4 ntile CTAs, else None. Measured (B200 2026-11-17, `_tools/modf.py`, graph replay, L2 flushed, block
+    next to the qkvg stage's 4 ntile CTAs, else None. Measured (B200, `_tools/modf.py`, graph replay, L2 flushed, block
     alone): 1024 rows 49.2 -> 47.1 us; 2048 rows (3 groups) 49.1 -> 49.2, 3072 rows (1 group) 49.2 -> 53.2 -- with fewer groups the
     modulation ends after the attention and the FFN waits for it."""
     nsm, ntile = num_sms(), R // 128
@@ -856,7 +865,7 @@ def _modf_groups(R: int) -> int | None:
 
 
 def block_fwd_tf32_c(q, c, wmod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B, half_window=HW):
-    """fp32 inference of one augment from c (:func:`modf_ok`; B200 2026-11-17, round 3 part 7): the modulation kernel (LATE_TRIGGER build)
+    """fp32 inference of one augment from c (:func:`modf_ok`): the modulation kernel (LATE_TRIGGER build)
     and the qkvg stage (MODF build: shift_a / scale_a from c inside) start together, so the chain is qkvg -> attention -> FFN (was mod ->
     qkvg -> attention -> FFN); the FFN reads the modulation's other columns. The same bits as ``mod_fwd_tf32`` + :func:`block_fwd_tf32`."""
     N, S, _ = q.shape

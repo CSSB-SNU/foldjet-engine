@@ -79,7 +79,8 @@ static_assert(DH == 16 || DH == 32 || DH == 48 || DH == 64, "unsupported head wi
 static_assert(DM % DH == 0, "row width must contain complete heads");
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2F = 0.6931471805599453f;
-constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float division by a constant is a ~10-instruction routine
+constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float
+                                            // division by a constant is a ~10-instruction routine
 
 TMN_DEVI uint64_t dsw(uint32_t addr) { return smem_desc(addr, 16, 1024, 1); }          // K-major, 128-B swizzle
 TMN_DEVI uint64_t dmn(uint32_t base, int ks) { return smem_desc(base + ks * 2048, 16, 1024, 1); }   // MN-major, k-step = 16 rows
@@ -180,14 +181,16 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   const int wg = wgi % NWG, kspl = wgi / NWG;                       // its 64-row group, and its key split
   // KMB (inference, FCLS 1): the key mask bytes of each bias group (sample s reads row (s % nbg), rows kms bytes apart; kms 0: one row
   // for all). The key blocks past the row's last attended key are masked in every row -- exact zeros after the row's live max -- so they
-  // are neither loaded nor computed (the same bits). Every warp reads the bound itself (key_len.cuh), producer and consumers alike, once its
-  // first loads are in flight (the mask read hides under them).
+  // are neither loaded nor computed (the same bits). Every warp reads the bound itself (key_len.cuh), producer and consumers alike, once
+  // its first loads are in flight (the mask read hides under them).
   const bool kbound = FCLS == 1 && KMB != nullptr;
   const uint8_t* kmrow = kbound ? KMB + (nbg > 1 ? samp % nbg : 0) * kms : nullptr;
   int nblocks = L / BN;
-  // nbg distinct biases, bias [H, nbg, L, L], the samples laid out [A / nbg][nbg]: sample s reads bias s % nbg. nbg = 1: one bias per head shared by
-  // every sample [H, L, L]; nbg = A: one bias per sample (the PSB layout); 1 < nbg < A: one per trunk_seed (each its own pair), shared by its A / nbg samples
-  const int brow = (nbg > 1 ? head * nbg + samp % nbg : head) * L + m0;                             // this tile's first row in the [H nbg L, L] bias map
+  // nbg distinct biases, bias [H, nbg, L, L], the samples laid out [A / nbg][nbg]: sample s reads bias s % nbg. nbg = 1: one bias per head
+  // shared by every sample [H, L, L]; nbg = A: one bias per sample (the PSB layout); 1 < nbg < A: one per trunk_seed (each its own pair),
+  // shared by its A / nbg samples
+  const int brow = (nbg > 1 ? head * nbg + samp % nbg : head) * L + m0;                             // this tile's first row in
+                                                                                                    // the [H nbg L, L] bias map
 
   if (tid == 0) {
     for (int s = 0; s < STAGES; ++s) { mbar_init(&full[s], NISS); mbar_init(&empty[s], FCLS * 4 * NWG); }
@@ -571,8 +574,8 @@ void attn_fwd_o_og(torch::Tensor qkvg, torch::Tensor bias, torch::Tensor O, torc
 // The inference core: qkvg [S*L, 3072] bf16 (q | k | v | g, q in exp2 units: sm_scale log2 e folded into Wq, bq or the
 // qk-norm weight), bias_all [nb*H, L, L] bf16 (log2 units, masked keys -inf), block = which H-row slice of it. Writes
 // sigmoid(g) softmax(q k^T + bias) v over q.
-// ``nbg`` distinct hoisted biases (one per trunk_seed, each its own pair): bias_all [nb * H * nbg, L, L], the S samples laid out [S / nbg][nbg]
-// (sample s reads bias s % nbg); nbg = 1 is the one-bias core.
+// ``nbg`` distinct hoisted biases (one per trunk_seed, each its own pair): bias_all [nb * H * nbg, L, L], the S samples laid out [S /
+// nbg][nbg] (sample s reads bias s % nbg); nbg = 1 is the one-bias core.
 // ``kmask`` (optional): the bool key mask [1, L] (every group) or [nbg, L], the key blocks past each row's last attended key
 // are skipped (bitwise the same outputs; key_len.cuh).
 void attn_inf(torch::Tensor qkvg, torch::Tensor bias_all, int64_t block, int64_t S, int64_t nbg, c10::optional<torch::Tensor> kmask) {

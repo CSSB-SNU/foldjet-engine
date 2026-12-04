@@ -4,8 +4,10 @@
 // LayerNorms are two-pass in fp32 (mean, then the variance of the centred values), eps as given. "scale" operands are the stored
 // sigmoids s (the conditioning tables keep sigmoid(pre)), so the pre-activation gradients are d s * s (1 - s). Strided operands (column
 // blocks of the [M, 768] conditioning table, of the [M, 512] q | k | v | g projection) come with their row stride.
-// Every kernel executes griddepcontrol.wait before its first global access (programmatic dependent launch; a no-op when launched without it).
-//   f32_ln_aff      cn_k = LN(c) * g_k for up to three weights (the conditioning LayerNorms: AdaLN 1, AdaLN 2, the cross mode's K / V AdaLN),
+// Every kernel executes griddepcontrol.wait before its first global access
+// (programmatic dependent launch; a no-op when launched without it).
+//   f32_ln_aff      cn_k = LN(c) * g_k for up to three weights (the conditioning LayerNorms: AdaLN 1, AdaLN 2, the cross mode's K / V
+//                   AdaLN),
 //                   rows ld apart; optionally a copy of c (oc): the [cn1 | cn2 | c | cnkv] operand of the grouped conditioning GEMM
 //   f32_adaln       x = LN(a) * scale + shift (AdaLN 1, AdaLN 2, the K / V AdaLN)
 //   f32_gate        gated = sigmoid(g) * o
@@ -64,9 +66,9 @@ DEVI void red4(float* p, float a, float b, float c, float d) {
   if (row >= M) return;                                                   \
   const int ch = 4 * lane;
 
-// The table-gradient kernels below (tail / AdaLN backward): a warp per table row i (mrows rows; mrows < M when the A = M / mrows samples share
-// one conditioning, table row = r % mrows) runs through the rows a mrows + i in the samples' order: the per-row outputs as before, the
-// tables' gradient summed over the samples in registers (fp32, fixed order) and written once.
+// The table-gradient kernels below (tail / AdaLN backward): a warp per table row i (mrows rows; mrows < M when the A = M / mrows samples
+// share one conditioning, table row = r % mrows) runs through the rows a mrows + i in the samples' order: the per-row outputs as before,
+// the tables' gradient summed over the samples in registers (fp32, fixed order) and written once.
 #define TABLE_ROWS                                                        \
   pdl_wait();                                                             \
   pdl_launch();                                                           \
@@ -282,9 +284,10 @@ f32_ln_bwd(const float* __restrict__ c, float* __restrict__ dc, const float* __r
   }
 }
 
-// column sums of a [M, 128 g] fp32 view (row pitch ld): grid (G, g); block (blockIdx.x, blockIdx.y) sums rows blockIdx.x * 8 + warp, + G * 8, ...
-// of its 128-column block and writes the block's 128 partial sums to part[blockIdx.x][128 blockIdx.y ..]; the G partial rows are summed by the host
-// (the weight-gradient bias sums: torch's reduce_kernel took 130-170 us per [196608, 128..768] sum, ten times a bandwidth bound)
+// column sums of a [M, 128 g] fp32 view (row pitch ld): grid (G, g); block (blockIdx.x, blockIdx.y) sums rows blockIdx.x * 8 + warp, + G *
+// 8, ... of its 128-column block and writes the block's 128 partial sums to part[blockIdx.x][128 blockIdx.y ..]; the G partial rows are
+// summed by the host (the weight-gradient bias sums: torch's reduce_kernel took 130-170 us per [196608, 128..768] sum, ten times a
+// bandwidth bound)
 extern "C" __global__ void __launch_bounds__(256)
 f32_colsum(const float* __restrict__ x, int ld, float* __restrict__ part, int ldp, int M) {
   pdl_wait();

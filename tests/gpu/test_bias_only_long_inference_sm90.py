@@ -1,8 +1,9 @@
-"""H100 bias-only token DiT inference past L 3072 (FoldJet AF3 n >= 25: 3200+ tokens): the softmax rows keep a row of up to 3072 keys in registers and
-run two passes over longer ones (``bias_only_dit_rows.cu`` softmax_rows_long_kernel, ``bias_only_dit_f32_rows.cu`` softmax_rows_long_k), the PV cores
-(pvx / pvx32) take L up to 8192, and a call past 3072 must fit the device memory (a refusal, never an out-of-memory).  The cuda backend must serve these
-lengths (no CUDA hole), match a row-chunked float64 reference as closely as the ``pytorch`` backend does (the engine accuracy standard, not
-bit-identity), and keep the pair-bias logits and the softmax fp32 (user rule 2026-11-19: bf16 logits break the peptide bonds)."""
+"""H100 bias-only token DiT inference past L 3072 (FoldJet AF3 n >= 25: 3200+ tokens): the softmax rows keep a row of up to 3072 keys in
+registers and run two passes over longer ones (``bias_only_dit_rows.cu`` softmax_rows_long_kernel, ``bias_only_dit_f32_rows.cu``
+softmax_rows_long_k), the PV cores (pvx / pvx32) take L up to 8192, and a call past 3072 must fit the device memory (a refusal, never an
+out-of-memory).  The cuda backend must serve these lengths (no CUDA hole), match a row-chunked float64 reference as closely as the
+``pytorch`` backend does (the engine accuracy standard, not bit-identity), and keep the pair-bias logits and the softmax fp32 (user rule:
+bf16 logits break the peptide bonds)."""
 
 # torch's Tensor.pow / mean overloads are not resolved by the checker in the error-measure helpers:
 # pyright: reportCallIssue=false
@@ -30,13 +31,15 @@ requires_h100 = pytest.mark.skipif(_card() != (9, 0), reason="H100 (sm_90)")
 
 @pytest.fixture(autouse=True)
 def _free_cuda_between_cases():
-    """The long cases hold tens of GiB (pair, float64 gold, two module copies): free it before and after each case so one process runs them all."""
+    """The long cases hold tens of GiB (pair, float64 gold, two module copies):
+    free it before and after each case so one process runs them all."""
     gc.collect()
     torch.cuda.empty_cache()
     yield
     from foldjet_engine.kernels.integrations import bias_only_dit
 
-    bias_only_dit._RUNNERS.clear()  # a runner keeps the last hoisted pair-bias P and its (pair, mask) key tensors alive: tens of GiB at these lengths
+    # a runner keeps the last hoisted pair-bias P and its (pair, mask) key tensors alive: tens of GiB at these lengths
+    bias_only_dit._RUNNERS.clear()
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -107,7 +110,8 @@ def _check(dtype: str, length: int, pad: int, d_pair: int = 128, d_cond: int = 3
             y = kern(**inp)
             rms, mx = _errs(y, gold)
             del y
-            try:  # the pytorch backend materialises fp32 logits and a fp32 LayerNorm of the pair: not always next to the pair at the long lengths
+            # the pytorch backend materialises fp32 logits and a fp32 LayerNorm of the pair: not always next to the pair at the long lengths
+            try:
                 ref = copy.deepcopy(m).set_backend("pytorch")
                 rms_ref, mx_ref = _errs(ref(**inp), gold)
             except torch.OutOfMemoryError:
@@ -179,7 +183,8 @@ def test_refuses_past_the_bound_cleanly() -> None:
 
 @requires_h100
 def test_refuses_what_cannot_fit_in_memory() -> None:
-    """A pair that cannot sit beside P and the step (48 samples) in the device memory is refused with the memory as the reason (not an out-of-memory)."""
+    """A pair that cannot sit beside P and the step (48 samples) in the device
+    memory is refused with the memory as the reason (not an out-of-memory)."""
     m = _block("float32", d_pair=256).set_backend("cuda")
     length, samples = 8192, 48
     inp = {
@@ -198,8 +203,8 @@ def test_refuses_what_cannot_fit_in_memory() -> None:
 @requires_h100
 @pytest.mark.parametrize("length", [3200, 4096, 6144, 8192])
 def test_softmax_rows_two_pass(length: int) -> None:
-    """The two-pass rows past the register softmax: bf16 P of fp32 logits (huge, key spread ~500) and fp32 P, masked keys, a fully masked row,
-    against the float64 softmax (the fp32 logits are NOT rounded: a bf16 logit would move P by O(1))."""
+    """The two-pass rows past the register softmax: bf16 P of fp32 logits (huge, key spread ~500) and fp32 P, masked keys, a fully masked
+    row, against the float64 softmax (the fp32 logits are NOT rounded: a bf16 logit would move P by O(1))."""
     from foldjet_engine.kernels.bias_only_dit import cuda as K
     from foldjet_engine.kernels.bias_only_dit.cuda import tf32
 

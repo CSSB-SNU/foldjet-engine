@@ -1,12 +1,13 @@
-// sm80_common.cuh -- PTX helpers of the A100 (sm_80) MSA pair-weighted-averaging kernels: cp.async (zero-fill), ldmatrix (+ .trans), mma.sync m16n8k16
-// bf16 -> fp32, bf16 packing, the 128-byte-row XOR swizzle.
+// sm80_common.cuh -- PTX helpers of the A100 (sm_80) MSA pair-weighted-averaging kernels: cp.async (zero-fill), ldmatrix (+ .trans),
+// mma.sync m16n8k16 bf16 -> fp32, bf16 packing, the 128-byte-row XOR swizzle.
 #pragma once
 #include <cuda_bf16.h>
 #include <stdint.h>
 
 #define DEVI __device__ __forceinline__
 
-// the dynamic shared memory a block may use: 163 KiB on the A100; 99 KiB on the RTX 5090 (MWE_SM120: the sm_120a build of these sources, kernels/_msa_card.py)
+// the dynamic shared memory a block may use: 163 KiB on the A100; 99 KiB on the
+// RTX 5090 (MWE_SM120: the sm_120a build of these sources, kernels/_msa_card.py)
 #ifdef MWE_SM120
 #define MWE_SMEM_MAX 101376
 #else
@@ -92,26 +93,31 @@ DEVI float warp_max(float v) {
   return v;
 }
 
-// The head-major tensors v, o, dO, dgp, dv ([8 ns, L, (S / ns) C]): the MSA rows are split in `ns` chunks of kp = S / ns rows, each chunk its own batch of the cuBLAS products
-// (the weight-gradient product dw = dO v^T contracts over S C, a K the card runs far better as ns batches of K / ns).  Element (head h, row j, MSA row s, channel c) lives at
-// (((h ns + s / kp) L + j) kp + s % kp) C + c; ns = 1 is the plain [8, L, S C] layout.  A tile of 128 (or 64) consecutive rows never straddles a chunk (kp is a multiple of 128
-// when ns > 1).  hm_row: index of the tile's first row (in units of C elements).
+// The head-major tensors v, o, dO, dgp, dv ([8 ns, L, (S / ns) C]): the MSA rows are split in `ns` chunks of kp = S / ns rows, each chunk
+// its own batch of the cuBLAS products (the weight-gradient product dw = dO v^T contracts over S C, a K the card runs far better as ns
+// batches of K / ns).  Element (head h, row j, MSA row s, channel c) lives at (((h ns + s / kp) L + j) kp + s % kp) C + c; ns = 1 is the
+// plain [8, L, S C] layout.  A tile of 128 (or 64) consecutive rows never straddles a chunk (kp is a multiple of 128 when ns > 1).  hm_row:
+// index of the tile's first row (in units of C elements).
 DEVI long hm_row(int h, int j, int s0, int L, int kp, int ns) {
   const int sp = s0 / kp;
   return (((long)h * ns + sp) * L + j) * kp + (s0 - sp * kp);
 }
 
-// the division s0 / kp as a multiply-high: kpm = hm_magic(kp) is computed once per thread (the runtime division of hm_row cost ~30 instructions a call, and the address
-// calculation of the head-major loads and stores was 35-50 % of the instructions of the PWA kernels).  Exact for s0 < 2^16 and kp < 2^13 (n e / (d 2^32) < 1 / d).
+// the division s0 / kp as a multiply-high: kpm = hm_magic(kp) is computed once per thread (the runtime division of hm_row cost ~30
+// instructions a call, and the address calculation of the head-major loads and stores was 35-50 % of the instructions of the PWA kernels).
+// Exact for s0 < 2^16 and kp < 2^13 (n e / (d 2^32) < 1 / d).
 DEVI uint32_t hm_magic(int kp) { return 0xffffffffu / (uint32_t)kp + 1u; }
 DEVI long hm_row(int h, int j, int s0, int L, int kp, int ns, uint32_t kpm) {
   const int sp = (int)__umulhi((uint32_t)s0, kpm);
-  return (long)(((h * ns + sp) * L + j) * kp + (s0 - sp * kp));       // 8 S L rows < 2^31 (S <= 8192, L <= 1024): 32-bit arithmetic, one widening by the caller's * C
+  return (long)(((h * ns + sp) * L + j) * kp + (s0 - sp * kp));       // 8 S L rows < 2^31 (S <= 8192, L <= 1024): 32-bit
+                                                                      // arithmetic, one widening by the caller's * C
 }
 
-// a tile index -> (query row, first MSA row) without the runtime division by ntile_s: tsm = hm_magic(ntile_s), exact for tl * ntile_s < 2^32
+// a tile index -> (query row, first MSA row) without the runtime division
+// by ntile_s: tsm = hm_magic(ntile_s), exact for tl * ntile_s < 2^32
 DEVI void tile_ij(int tl, int ntile_s, uint32_t tsm, int ntok, int& i, int& s0) {
-  i = ntile_s == 1 ? tl : (int)__umulhi((uint32_t)tl, tsm);          // hm_magic(1) would be 2^32: one tile column (S <= ntok) needs no division
+  i = ntile_s == 1 ? tl : (int)__umulhi((uint32_t)tl, tsm);          // hm_magic(1) would be 2^32: one tile
+                                                                     // column (S <= ntok) needs no division
   s0 = (tl - i * ntile_s) * ntok;
 }
 

@@ -1,6 +1,7 @@
 """H100 (opt-in FP8 route, off by default): the e4m3 TriMul planes at D512 (IntelliFold2's trunk pairformer): the direct n64-block F8 K1
-(``h100_b200style_direct.F8_CFG[512]``), the cuBLASLt e4m3 contraction and ``k3reorder.cu`` with ``K3_CSCALE=2`` (token-flat K3, L % 128 == 0, one
-direction). Accuracy bounds only (the e4m3 storage error is ~3.7 % of the update, bf16 floor 0.65 %); the default route is not touched (POLICY None)."""
+(``h100_b200style_direct.F8_CFG[512]``), the cuBLASLt e4m3 contraction and ``k3reorder.cu`` with ``K3_CSCALE=2`` (token-flat K3, L % 128 ==
+0, one direction). Accuracy bounds only (the e4m3 storage error is ~3.7 % of the
+update, bf16 floor 0.65 %); the default route is not touched (POLICY None)."""
 
 from __future__ import annotations
 

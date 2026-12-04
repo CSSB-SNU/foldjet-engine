@@ -1,8 +1,11 @@
-// pwa8_fp8_b200.cu -- EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): the MSAPairWeightedAveraging key contraction of ALL heads in ONE launch on tcgen05 kind::f8f6f4:
-//   o[h][i][c] = dq * sum_k w8[h][i][k] * v8[h][k][c]        w8 [H, M, K] e4m3 (K contiguous: a K-major A operand), v8 [H, K, NC] e4m3 (NC = S C contiguous: an MN-major B operand), o [H, M, NC] bf16
-// The structure of ctr8.cu (the TriMul e4m3 contraction: TMA producer, one MMA thread, TMEM double buffer, 8 epilogue warps) with the two operands in different majors (A K-major
-// like its outgoing form, B MN-major like its incoming form), the plane index = the head, and a rectangular output (M x NC) instead of a square L x L. dq = sw sv (a device scalar).
-// Replaces the eight per-head `torch._scaled_mm` launches (a single equal-flop cuBLASLt launch measured 0.64-1.0 of the eight, docs/b200/fp8.md).
+// pwa8_fp8_b200.cu -- EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): the
+// MSAPairWeightedAveraging key contraction of ALL heads in ONE launch on tcgen05 kind::f8f6f4:
+//   o[h][i][c] = dq * sum_k w8[h][i][k] * v8[h][k][c]        w8 [H, M, K] e4m3 (K contiguous: a K-major A operand), v8 [H, K, NC] e4m3 (NC
+//                                                            = S C contiguous: an MN-major B operand), o [H, M, NC] bf16
+// The structure of ctr8.cu (the TriMul e4m3 contraction: TMA producer, one MMA thread, TMEM double buffer, 8 epilogue warps) with the two
+// operands in different majors (A K-major like its outgoing form, B MN-major like its incoming form), the plane index = the head, and a
+// rectangular output (M x NC) instead of a square L x L. dq = sw sv (a device scalar). Replaces the eight per-head `torch._scaled_mm`
+// launches (a single equal-flop cuBLASLt launch measured 0.64-1.0 of the eight, docs/b200/fp8.md).
 #include "../../../trimul_inproj/cuda/b200_sources/sm100.cuh"
 #include "../../../trimul_inproj/cuda/b200_sources/tmap.h"
 #include <c10/cuda/CUDAGuard.h>
@@ -51,7 +54,8 @@ struct Item {
 };
 DEV Item item_of(int it, int M, int NC, int bn) {
   const int MT = (M + TOK - 1) / TOK, NT = (NC + bn - 1) / bn;
-  // row tiles fastest: the 148 concurrent CTAs cover MT row tiles x a band of column tiles, so the v8 column tile (K x bn bytes) is read once from HBM and re-used by the MT row tiles from L2
+  // row tiles fastest: the 148 concurrent CTAs cover MT row tiles x a band of column tiles, so the
+  // v8 column tile (K x bn bytes) is read once from HBM and re-used by the MT row tiles from L2
   const int mt = it % MT, r1 = it / MT, nt = r1 % NT, h = r1 / NT;
   Item m;
   m.h = h; m.i0 = mt * TOK; m.j0 = nt * bn;
@@ -121,7 +125,8 @@ __global__ void __launch_bounds__(NTHR, MINB)
 #pragma unroll
           for (int kb = 0; kb < KB; ++kb) {
 #pragma unroll
-            for (int kk = 0; kk < 4; ++kk)   // A K-major (32 k = 32 B per MMA), B MN-major (32 k rows = 4096 B per MMA, the next 128 cols a box away)
+            for (int kk = 0; kk < 4; ++kk)   // A K-major (32 k = 32 B per MMA), B MN-major (32 k
+                                             // rows = 4096 B per MMA, the next 128 cols a box away)
               umma_f8(acc, desc_k_sw128(a + kb * BOX + kk * 32), desc_mn_sw128(b + kb * BB + kk * 4096, BOX), id, (ks | kb | kk) != 0);
           }
           umma_commit(&B.empty[slot]);
@@ -187,7 +192,8 @@ static void launch(const CUtensorMap& mw, const CUtensorMap& mv, const CUtensorM
 
 }  // namespace pwa8
 
-// w8 [H, M, K] e4m3 contiguous, v8 [H, K, NC] e4m3 contiguous, o [H, M, NC] bf16 contiguous, dq [1] fp32 (device): o[h] = dq (w8[h] . v8[h]); M % 128 == 0, K % 16 == 0, NC % 128 == 0. cfg: 0 = BN 256 (NC % 256 == 0) else 128; 100 KB + BN / 128 forces.
+// w8 [H, M, K] e4m3 contiguous, v8 [H, K, NC] e4m3 contiguous, o [H, M, NC] bf16 contiguous, dq [1] fp32 (device): o[h] = dq
+// (w8[h] . v8[h]); M % 128 == 0, K % 16 == 0, NC % 128 == 0. cfg: 0 = BN 256 (NC % 256 == 0) else 128; 100 KB + BN / 128 forces.
 void pwa8_forward(torch::Tensor w8, torch::Tensor v8, torch::Tensor o, torch::Tensor dq, int64_t grid, int64_t cfg) {
   using namespace pwa8;
   TORCH_CHECK(w8.is_cuda() && w8.is_contiguous() && w8.scalar_type() == at::kFloat8_e4m3fn && w8.dim() == 3, "w8: contiguous e4m3 [H, M, K]");

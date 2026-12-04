@@ -1,18 +1,20 @@
-// pwa_dgv_bwd_sm80.cuh -- MSA pair-weighted averaging backward, last MSA-side stage: from the gradients of the gate and of the value (dgp, dv: head-major
-// [8, L, S C], the glue's and the cuBLAS bmm's outputs) to the MSA gradient and the value weight gradient
+// pwa_dgv_bwd_sm80.cuh -- MSA pair-weighted averaging backward, last MSA-side stage: from the gradients of the gate and of the value (dgp,
+// dv: head-major [8, L, S C], the glue's and the cuBLAS bmm's outputs) to the MSA gradient and the value weight gradient
 //
 //   dy             = dgp . Wg + dv . Wv                                         (fp32, mma.sync, K = 8 C)
 //   dm             = bf16( LN_backward(dy; m, gamma) + dres )                    (the residual's gradient joins here)
 //   dgamma, dbeta += sum_tokens dy xhat, dy
 //   dWv[hc, d]    += sum_tokens dv[t, hc] y[t, d]                                (y = bf16(LN(m)) recomputed; fp32 partial per CTA)
 //
-// A CTA owns tiles of one position j x NTOK = 128 consecutive MSA rows (8 warps x 16, persistent: Wg and Wv stay in shared memory).  Everything the tile reads
-// besides m arrives by cp.async as a STREAM OF 16-KiB ITEMS ([128 tokens][64 channels], 128-byte swizzled rows) through a ring of NRING slots: per group of 64 channels
-// the dgp chunk and the dv chunk, then the dres columns; an item's slot is refilled with item + NRING as soon as the tile has consumed it (a barrier after the last
-// reader), so the loads run one to two groups ahead of the arithmetic and no global load sits on the mma chain.  m has its own buffer (y over m in place; the next tile's
-// m is requested once the tile's last dWv product has read y).  Per group the dy products read their A fragments by ldmatrix straight in the accumulator layout (the A
-// fragments of a K = 16 step) and multiply with the unit's rows of Wg / Wv (ldmatrix.trans); the dWv contraction over the tokens runs on the dv chunk and y.  The LayerNorm
-// backward runs on dy's accumulator layout (a row = a quad of lanes), dm replaces dres in its slot, dgamma / dbeta are summed per warp into shared memory (exclusive rows).
+// A CTA owns tiles of one position j x NTOK = 128 consecutive MSA rows (8 warps x 16, persistent: Wg and Wv stay in shared memory).
+// Everything the tile reads besides m arrives by cp.async as a STREAM OF 16-KiB ITEMS ([128 tokens][64 channels], 128-byte swizzled rows)
+// through a ring of NRING slots: per group of 64 channels the dgp chunk and the dv chunk, then the dres columns; an item's slot is refilled
+// with item + NRING as soon as the tile has consumed it (a barrier after the last reader), so the loads run one to two groups ahead of the
+// arithmetic and no global load sits on the mma chain.  m has its own buffer (y over m in place; the next tile's m is requested once the
+// tile's last dWv product has read y).  Per group the dy products read their A fragments by ldmatrix straight in the accumulator layout
+// (the A fragments of a K = 16 step) and multiply with the unit's rows of Wg / Wv (ldmatrix.trans); the dWv contraction over the tokens
+// runs on the dv chunk and y.  The LayerNorm backward runs on dy's accumulator layout (a row = a quad of lanes),
+// dm replaces dres in its slot, dgamma / dbeta are summed per warp into shared memory (exclusive rows).
 #pragma once
 #include "sm80_common.cuh"
 
@@ -39,16 +41,19 @@ constexpr int dgv_smem_of(int wb, int d, int ntok, int nring) { return 2 * wb + 
 template <int D, int C> struct DgvCfg {
   static constexpr int HC = 8 * C, NG = HC / 64, NTHR = 256, NCH = D / 8;
   static constexpr int WB = HC * D * 2;
-#ifdef MWE_SM120   // 99 KiB: dgamma | dbeta in registers; tiles of 64 MSA rows (warps 0-3 own the rows, all eight take the dWv block) and the deepest ring that fits
+#ifdef MWE_SM120   // 99 KiB: dgamma | dbeta in registers; tiles of 64 MSA rows (warps 0-3 own
+                   // the rows, all eight take the dWv block) and the deepest ring that fits
   static constexpr int NTOK = dgv_smem_of(WB, D, 128, 4) <= MWE_SMEM_MAX ? 128 : 64;
   static constexpr int NRING = dgv_smem_of(WB, D, NTOK, 4) <= MWE_SMEM_MAX ? 4 : (dgv_smem_of(WB, D, NTOK, 3) <= MWE_SMEM_MAX ? 3 : 2);
   static constexpr int RED = 0;
 #else
   static constexpr int NTOK = 128;
-  static constexpr int NRING = (D == 128 && C == 16) ? 3 : 4;                 // slots of the item ring (3: the weights leave no room for a fourth)
+  static constexpr int NRING = (D == 128 && C == 16) ? 3 : 4;                 // slots of the item ring (3: the
+                                                                              // weights leave no room for a fourth)
   static constexpr int RED = 8 * 2 * D * 4;
 #endif
-  static constexpr int NDRES = D / 64, NITEM = 2 * NG + NDRES;                 // items per tile: (dgp, dv) of every group, then the dres columns
+  static constexpr int NDRES = D / 64, NITEM = 2 * NG + NDRES;                 // items per tile: (dgp, dv) of every
+                                                                               // group, then the dres columns
   static constexpr int YB = NTOK * D * 2, CB = NTOK * 128;    // weights, the m / y tile, one item
   static constexpr int SMEM = 2 * WB + YB + NRING * CB + 2 * D * 4 + RED;
   static constexpr int RN = D / 16;                      // n8 tiles per warp of the dWv group block: m = 4 x 16 (hc), n = 2 warps x D / 2
@@ -70,7 +75,8 @@ DEVI void dg_load_m(const DgvParams& p, uint32_t sym, int tl, int tid, uint32_t 
   }
 }
 
-// stream item n (tile k = n / NITEM of this CTA, item i = n % NITEM of the tile) into its slot; items past the last tile load nothing (the caller still commits a group)
+// stream item n (tile k = n / NITEM of this CTA, item i = n % NITEM of the tile) into
+// its slot; items past the last tile load nothing (the caller still commits a group)
 template <int D, int C>
 DEVI void dg_load_item(const DgvParams& p, uint32_t slot, int n, int tid, uint32_t kpm, uint32_t tsm) {
   using G = DgvCfg<D, C>;
@@ -84,7 +90,8 @@ DEVI void dg_load_item(const DgvParams& p, uint32_t slot, int n, int tid, uint32
     const bool ok = s0 + t < p.S;
     const __nv_bfloat16* src;
     long off;
-    if (i < 2 * G::NG) {                                                    // dgp / dv: channels 64 g + 8 x .. of the head-major run of (h, j)
+    if (i < 2 * G::NG) {                                                    // dgp / dv: channels 64 g + 8 x ..
+                                                                            // of the head-major run of (h, j)
       const int cabs = 64 * (i >> 1) + 8 * x, h = cabs / C, cc = cabs % C;
       src = (i & 1) ? p.dv : p.dgp;
       off = (hm_row(h, j, s0, p.L, p.kp, p.ns, kpm) + t) * C + cc;
@@ -103,9 +110,11 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
   const uint32_t swg = smem_u32(smem), swv = swg + G::WB, sym = swv + G::WB, sring = sym + G::YB;
   float* sgb = reinterpret_cast<float*>(smem + 2 * G::WB + G::YB + G::NRING * G::CB);        // gamma [D], beta [D]
 #ifdef MWE_SM120
-  float* sred = reinterpret_cast<float*>(smem + 2 * G::WB + G::YB);                            // [8 warps][dgamma D | dbeta D]: the ring, after the last tile
+  float* sred = reinterpret_cast<float*>(smem + 2 * G::WB + G::YB);                            // [8 warps][dgamma D | dbeta D]:
+                                                                                               // the ring, after the last tile
   static_assert(G::NRING * G::CB >= 8 * 2 * D * 4, "the final dgamma | dbeta rows fit the ring");
-  float rg[D / 64][4];                                                                         // this warp's dgamma | dbeta partials of columns nt * 8 + 2 q (+1), nt % 8 == gq
+  float rg[D / 64][4];                                                                         // this warp's dgamma | dbeta partials of
+                                                                                               // columns nt * 8 + 2 q (+1), nt % 8 == gq
 #pragma unroll
   for (int u = 0; u < D / 64; ++u) rg[u][0] = rg[u][1] = rg[u][2] = rg[u][3] = 0.f;
 #else
@@ -125,7 +134,8 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
 #endif
   if ((int)blockIdx.x < p.ntile) dg_load_m<D, C>(p, sym, blockIdx.x, tid, tsm);
   cp_async_commit();                                                                          // group: weights + the first tile's m
-  auto issue = [&](int n) {                                                                    // stream item n into slot n % NRING (always one group)
+  auto issue = [&](int n) {                                                                    // stream item n into slot n
+                                                                                               // % NRING (always one group)
     dg_load_item<D, C>(p, sring + (n % G::NRING) * G::CB, n, tid, kpm, tsm);
     cp_async_commit();
   };
@@ -139,18 +149,21 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
     for (int b = 0; b < G::RN; ++b) awv[a][b][0] = awv[a][b][1] = awv[a][b][2] = awv[a][b][3] = 0.f;
 
 #ifdef MWE_SM120
-  const bool rows = warp * 16 < G::NTOK;                                                       // the warp owns 16 rows of the tile (all of them unless NTOK = 64)
+  const bool rows = warp * 16 < G::NTOK;                                                       // the warp owns 16 rows of the tile
+                                                                                               // (all of them unless NTOK = 64)
 #else
   constexpr bool rows = true;
 #endif
-  const int wrow = rows ? warp * 16 : 0;                                                       // (a warp without rows reads warp 0's and writes nothing)
+  const int wrow = rows ? warp * 16 : 0;                                                       // (a warp without rows reads
+                                                                                               // warp 0's and writes nothing)
   const int r0 = wrow + gq, r1 = r0 + 8;
   int n = 0;                                                                                   // the next stream item to consume
 #pragma unroll 1
   for (int tl = blockIdx.x, kt = 0; tl < p.ntile; tl += gridDim.x, ++kt) {
     int j, s0;
     tile_ij(tl, p.ntile_s, tsm, G::NTOK, j, s0);
-    if (kt == 0) cp_async_wait<G::NRING>(); else cp_async_wait<G::NDRES>();                    // this tile's m (and, first time, the weights) has landed
+    if (kt == 0) cp_async_wait<G::NRING>(); else cp_async_wait<G::NDRES>();                    // this tile's m (and, first
+                                                                                               // time, the weights) has landed
     __syncthreads();
 
     // ---- LayerNorm statistics; y over the m tile (the dWv operand); xa stays in registers for xhat
@@ -192,11 +205,13 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
 #pragma unroll
     for (int gi = 0; gi < G::NG; ++gi) {
       cp_async_wait<G::NRING - 2>();
-      __syncthreads();                                                  // items n (dgp) and n + 1 (dv) have landed; on the first group y is complete too
+      __syncthreads();                                                  // items n (dgp) and n + 1 (dv) have landed;
+                                                                        // on the first group y is complete too
       const uint32_t sdgp = sring + (n % G::NRING) * G::CB, sdv = sring + ((n + 1) % G::NRING) * G::CB;
 #pragma unroll
       for (int u = 0; rows && u < 4; ++u) {
-        uint32_t ag[4];                                                 // the unit's dgp: the A fragments of the K = 16 step (rows r0 / r1, channels 2 q, 2 q + 8)
+        uint32_t ag[4];                                                 // the unit's dgp: the A fragments of the K = 16
+                                                                        // step (rows r0 / r1, channels 2 q, 2 q + 8)
         ldsm_x4(ag, sdgp + swz128(wrow + (lane & 15), 2 * u + (lane >> 4)));
 #pragma unroll
         for (int np = 0; np < D / 16; ++np) {
@@ -206,7 +221,8 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
           mma16816(dy[2 * np + 1], ag, bf[2], bf[3]);
         }
       }
-      if (G::NRING == 3) {                                              // three slots: the dgp slot is refilled as soon as every warp has read it
+      if (G::NRING == 3) {                                              // three slots: the dgp slot is refilled
+                                                                        // as soon as every warp has read it
         __syncthreads();
         issue(n + G::NRING);
       }
@@ -252,7 +268,8 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
     // ---- LayerNorm backward on dy's accumulator layout; dm = dx + dres in place over the dres columns
     if (rows) {
       float s1A = 0.f, s2A = 0.f, s1B = 0.f, s2B = 0.f;
-      // xhat at the accumulator positions (n8 tile nt = 2 ks + b: the A fragments a0 / a1 (b = 0) and a2 / a3 (b = 1) of ks hold the same (row, column) pairs)
+      // xhat at the accumulator positions (n8 tile nt = 2 ks + b: the A fragments a0
+      // / a1 (b = 0) and a2 / a3 (b = 1) of ks hold the same (row, column) pairs)
       auto xh = [&](int nt, int e) {
         const uint32_t w = xa[nt >> 1][2 * (nt & 1) + (e >> 1)];
         const float xv = (e & 1) ? bf16hi(w) : bf16lo(w);
@@ -300,7 +317,8 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
       const int v = it * G::NTHR + tid, c = v / (G::NTOK * 8), w = v % (G::NTOK * 8), x = w & 7, t = w >> 3;
       if (s0 + t < p.S) stg128(p.dm + ((long)(s0 + t) * p.L + j) * D + 64 * c + 8 * x, lds128(sring + ((n + c) % G::NRING) * G::CB + swz128(t, x)));
     }
-    __syncthreads();                                                    // the dres slots are read out: refill them (the next tile's first items)
+    __syncthreads();                                                    // the dres slots are read out: refill
+                                                                        // them (the next tile's first items)
 #pragma unroll
     for (int c = 0; c < G::NDRES; ++c) issue(n + c + G::NRING);
     n += G::NDRES;
@@ -322,7 +340,8 @@ __global__ void __launch_bounds__(256, 1) pwa_dgv_bwd_kernel(const DgvParams p) 
   }
   __syncthreads();
 #ifdef MWE_SM120
-  {                                                                      // the warps' rows into the (idle) ring, then the fixed-order sum below
+  {                                                                      // the warps' rows into the (idle)
+                                                                         // ring, then the fixed-order sum below
     float* wr = sred + warp * 2 * D;
 #pragma unroll
     for (int nt = 0; nt < D / 8; ++nt) {

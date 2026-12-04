@@ -76,7 +76,9 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
     if x.shape[-1] not in WIDTHS or cond.shape[-1] not in WIDTHS or x.numel() == 0:
         return False
     ada = module.ada_ln_in
-    if is_identity(ada):  # IdentityAdaptiveLayerNorm (Chai-1): (1 + W_s c) LN(x) + W_b c on the raw conditioning, bias-free; the generic row passes + cuBLAS (no d = dc = 128 atom kernels)
+    # IdentityAdaptiveLayerNorm (Chai-1): (1 + W_s c) LN(x) + W_b c on the raw conditioning, bias-free; the generic row passes + cuBLAS (no
+    # d = dc = 128 atom kernels)
+    if is_identity(ada):
         if ada.to_scale.bias is not None or ada.to_bias.bias is not None or module.to_scale.bias is None:
             return False
         if x.shape[-1] == 128 and cond.shape[-1] == 128:
@@ -530,7 +532,8 @@ def train_bwd(
             dws = br.run(lambda: _wgrad(dz, h), dz, h)
             dwab = br.run(lambda: _wgrad(dab, xa), dab, xa)
             dxa = _mm_op(dab, wab)  # the AdaLN's dy [M, d]
-            if lnw.numel() == 0:  # the identity AdaLN: dscale = dy xhat, d cond = [dscale | dy] [Ws; Wb] + the gate's, no LN(cond), no scale bias
+            # the identity AdaLN: dscale = dy xhat, d cond = [dscale | dy] [Ws; Wb] + the gate's, no LN(cond), no scale bias
+            if lnw.numel() == 0:
                 dm, dx = ka.bwd_x_identity(dxa, x, xst, sbt, dy if residual else None, x.dtype)
                 dw1 = br.run(lambda: _wgrad(dm, cond), dm, cond)
                 br.wait(dcond2_ready, dcond2)
@@ -567,7 +570,8 @@ class _Training(torch.autograd.Function):
     def forward(ctx, residual, eps_x, eps_c, x, cond, *params):
         ctx.fp32_grads = master((params[1],), x.dtype)
         leaves = [params[0], *cast_params(tuple(params[1:]), x.dtype, False)]
-        y, *saved = train_fwd(x, cond, *leaves, eps_x, eps_c, residual)  # pyright: ignore[reportCallIssue]  -- *leaves: the module's parameters, in train_fwd's order
+        # *leaves: the module's parameters, in train_fwd's order
+        y, *saved = train_fwd(x, cond, *leaves, eps_x, eps_c, residual)  # pyright: ignore[reportCallIssue]
         ctx.save_for_backward(x, cond, *leaves, *saved)
         ctx.residual = residual
         return y
@@ -576,7 +580,8 @@ class _Training(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, dy):
         v = ctx.saved_tensors
-        grads = train_bwd(dy.contiguous(), *v, ctx.residual, ctx.fp32_grads)  # pyright: ignore[reportCallIssue]  -- *v: the tensors forward saved, in train_bwd's order
+        # *v: the tensors forward saved, in train_bwd's order
+        grads = train_bwd(dy.contiguous(), *v, ctx.residual, ctx.fp32_grads)  # pyright: ignore[reportCallIssue]
         return (None, None, None, *grads)
 
 
@@ -613,6 +618,8 @@ def update(
             _tf8.STATS["declined"] += 1
     if up is not None:  # Boltz-2's up-gated transition: inference only (``serves``)
         p = _params(module)
-        return inference_up(xs, cs, *p[:6], up.weight, *p[6:], *eps, residual).reshape(x.shape)  # pyright: ignore[reportCallIssue]  -- the parameters, in inference_up's order
-    y = _Training.apply(residual, *eps, xs, cs, *_params(module)) if grad else inference(xs, cs, *_params(module), *eps, residual)  # pyright: ignore[reportCallIssue]  -- *_params(module): the parameters, in inference's order
+        # the parameters, in inference_up's order
+        return inference_up(xs, cs, *p[:6], up.weight, *p[6:], *eps, residual).reshape(x.shape)  # pyright: ignore[reportCallIssue]
+    # *_params(module): the parameters, in inference's order
+    y = _Training.apply(residual, *eps, xs, cs, *_params(module)) if grad else inference(xs, cs, *_params(module), *eps, residual)  # pyright: ignore[reportCallIssue]
     return y.reshape(x.shape)

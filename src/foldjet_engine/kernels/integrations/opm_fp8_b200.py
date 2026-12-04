@@ -21,14 +21,17 @@ from . import opm_fp8 as _h
 _dir = Path(__file__).parent
 E4M3 = torch.float8_e4m3fn
 
-#: the fewest padded depths / lengths the B200 route takes (module time, docs/b200/fp8.md): S >= 1024 at every L (L128 S1024 0.89), S 512 from N 256 where the fused bf16 kernel does not serve (0.90-0.95); the fused kernel (S <= 512, N >= 512) and below keep bf16
+#: the fewest padded depths / lengths the B200 route takes (module time, docs/b200/fp8.md): S >= 1024 at every L (L128 S1024 0.89), S 512
+#: from N 256 where the fused bf16 kernel does not serve (0.90-0.95); the fused kernel (S <= 512, N >= 512) and below keep bf16
 MIN_S: int | None = None
 
 
 def _gate(s: int, n: int, wide: bool = False) -> bool:
     if MIN_S is not None:
         return s >= MIN_S
-    if wide:  # d_msa 128 / 256 or c_z 256 / 384 / 512 (no bf16 fused kernel; the wide e4m3 prologue + product + epilogue): 0.84-0.95 from padded S 256 at N 256-768 (docs/b200/fp8.md); S 128 0.92-0.96 stays bf16
+    # d_msa 128 / 256 or c_z 256 / 384 / 512 (no bf16 fused kernel; the wide e4m3 prologue + product + epilogue): 0.84-0.95 from padded S
+    # 256 at N 256-768 (docs/b200/fp8.md); S 128 0.92-0.96 stays bf16
+    if wide:
         return s >= 256
     return s >= 1024 or (s >= 512 and n >= 256)
 
@@ -88,7 +91,8 @@ def serves(args, n: int, s: int, save: bool):
     return c
 
 
-#: gate of the fused e4m3 kernel (the bf16 fused kernel serves S <= 512): padded S >= 256 (`_gate_fused`); MIN_S_FUSED / MIN_S (the other routes' override) replace it
+#: gate of the fused e4m3 kernel (the bf16 fused kernel serves S <= 512): padded S >= 256 (`_gate_fused`); MIN_S_FUSED / MIN_S (the other
+#: routes' override) replace it
 MIN_S_FUSED: int | None = None
 
 
@@ -97,7 +101,8 @@ def _gate_fused(s: int, n: int) -> bool:
         return s >= MIN_S
     if MIN_S_FUSED is not None:
         return s >= MIN_S_FUSED
-    return s >= 256  # measured (docs/b200/fp8.md): S 256 0.94-0.95, S 384 0.87-0.89, S 512 0.78-0.87 at L 384-1024; S 128 is flat (0.985-0.996): bf16
+    # measured (docs/b200/fp8.md): S 256 0.94-0.95, S 384 0.87-0.89, S 512 0.78-0.87 at L 384-1024; S 128 is flat (0.985-0.996): bf16
+    return s >= 256
 
 
 def serves_fused(args, n: int, s: int):
@@ -137,7 +142,8 @@ def _gate_chai(s: int, n: int) -> bool:
         return s >= MIN_S
     if MIN_S_CHAI is not None:
         return s >= MIN_S_CHAI
-    return (n >= 384 and s >= 1024) or (n >= 256 and s >= 2048) or (n >= 768 and s >= 512)  # measured (docs/b200/fp8.md): every served cell <= 0.92, the cells outside lose or are flat
+    # measured (docs/b200/fp8.md): every served cell <= 0.92, the cells outside lose or are flat
+    return (n >= 384 and s >= 1024) or (n >= 256 and s >= 2048) or (n >= 768 and s >= 512)
 
 
 def serves_chai(lnw, lnb, wl, wr, n: int, s: int):

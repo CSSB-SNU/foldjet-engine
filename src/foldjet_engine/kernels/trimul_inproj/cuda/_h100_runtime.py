@@ -3,6 +3,7 @@
 All source reads are package-relative; binaries and temporary headers live in a
 content-addressed user cache. Module handles are specific to a CUDA device.
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda._h100_runtime.md
 
 from pathlib import Path
 from functools import lru_cache, wraps
@@ -30,7 +31,7 @@ _D64_UNI_AFFINE_FORCED = False  # uni outgoing D64: the affine-split backward in
 
 
 def _preserved_width(width):
-    """The preserved native glue: D128 serves every length 128..1024 natively (2026-10-13); the wider widths keep the qualified cells."""
+    """The preserved native glue: D128 serves every length 128..1024 natively; the wider widths keep the qualified cells."""
     return width == 128
 
 

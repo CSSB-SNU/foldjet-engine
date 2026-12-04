@@ -1,9 +1,9 @@
 """B200 (sm_100a): ``GatedInferenceCore.runs`` (bound launches keyed by buffer addresses) is bounded and does not own the caller's tensors.
 
-A diffusion sampler allocates fresh qkvg / bias tensors at every step. The cache used to keep each run's tensors alive (TMA-map ``keep`` and the
-run's closure), so it grew by the step's tensors (~1.1 GiB per step at 1029 tokens) until the card was full. Now a run holds only descriptors and
-its own scratch, the keys carry the layout, and the cache is an LRU: fresh tensors leave memory flat; the same static tensors still hit; a CUDA
-graph that captured a run keeps working (bit for bit) after the run was evicted.
+A diffusion sampler allocates fresh qkvg / bias tensors at every step. The cache used to keep each run's tensors alive (TMA-map ``keep`` and
+the run's closure), so it grew by the step's tensors (~1.1 GiB per step at 1029 tokens) until the card was full. Now a run holds only
+descriptors and its own scratch, the keys carry the layout, and the cache is an LRU: fresh tensors leave memory flat; the same static
+tensors still hit; a CUDA graph that captured a run keeps working (bit for bit) after the run was evicted.
 """
 
 import gc
@@ -62,8 +62,8 @@ def test_fresh_tensors_every_step_keep_memory_flat(fp32: bool, S: int, L: int) -
 
 @pytest.mark.parametrize(("fp32", "S", "L"), CASES)
 def test_cache_is_bounded_when_every_step_has_new_addresses(fp32: bool, S: int, L: int, monkeypatch) -> None:
-    """Live tensors with distinct addresses (an allocator that never recycles): the LRU holds at most ``cap`` runs, and the runs own none of the
-    caller's buffers (dropping the tensors frees them even though their runs are cached)."""
+    """Live tensors with distinct addresses (an allocator that never recycles): the LRU holds at most ``cap`` runs, and the runs own none of
+    the caller's buffers (dropping the tensors frees them even though their runs are cached)."""
     sm = _sm100()
     monkeypatch.setattr(sm.BoundedRuns, "cap", 4)
     core = _core(fp32)
@@ -173,8 +173,8 @@ def test_gemm_swiglu_runs_do_not_pin_fresh_tensors() -> None:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "tf32"])
 def test_token_dit_sampler_steps_keep_memory_flat(dtype) -> None:
-    """The module level: a token DiT inference block called for 50 'diffusion steps' with fresh inputs (B200 CUDA path, both precisions) keeps
-    allocated memory flat, and its output at the last step for the first step's inputs is the first step's output, bit for bit."""
+    """The module level: a token DiT inference block called for 50 'diffusion steps' with fresh inputs (B200 CUDA path, both precisions)
+    keeps allocated memory flat, and its output at the last step for the first step's inputs is the first step's output, bit for bit."""
     from foldjet_engine.measure import config as C
     from foldjet_engine.modules.token_dit import TokenDiTProtenix
 

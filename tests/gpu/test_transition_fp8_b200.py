@@ -1,5 +1,6 @@
-"""B200 (sm_100a) FP8 Transition route (``kernels/transition/cuda/fp8_sm100a.py``, docs/b200/fp8.md): route on / off, error against fp64 next to the default
-route, saturation / rescale (sync and lazy guard, ``fp8.check()``), CUDA-graph replay = eager bytes, route_stats counters, default route untouched."""
+"""B200 (sm_100a) FP8 Transition route (``kernels/transition/cuda/fp8_sm100a.py``, docs/b200/fp8.md): route on / off, error against fp64
+next to the default route, saturation / rescale (sync and lazy guard, ``fp8.check()``),
+CUDA-graph replay = eager bytes, route_stats counters, default route untouched."""
 
 from __future__ import annotations
 
@@ -117,7 +118,8 @@ def test_large_activation_stress(route, scale, off):
     y8 = r.transition_sm100a(x, gm, bt, wa, wb, ws, EPS)
     yd = r.transition_sm100a(x, gm, bt, wa, wb, ws, EPS, _fp8=False)
     assert torch.isfinite(y8.float()).all()
-    assert _judge(y8, y64) < 0.07 and _judge(y8, y64) / _judge(yd, y64) < 16  # (x scale 1e-3: eps dominates the LayerNorm, the update is ~6.5 % of y - x as on the H100)
+    # (x scale 1e-3: eps dominates the LayerNorm, the update is ~6.5 % of y - x as on the H100)
+    assert _judge(y8, y64) < 0.07 and _judge(y8, y64) / _judge(yd, y64) < 16
 
 
 def test_sync_guard_redoes_a_saturated_call(route):
@@ -253,7 +255,8 @@ def test_ragged_rows(route, rows):
 
 
 def test_module_engine_fp8_backend_serves_the_route(route):
-    """``Transition(backend="engine-fp8")`` (the framework scope) reaches the B200 route; the cuda backend after it is the default route's bytes; training stays default."""
+    """``Transition(backend="engine-fp8")`` (the framework scope) reaches the B200 route;
+    the cuda backend after it is the default route's bytes; training stays default."""
     from foldjet_engine.modules import Transition
 
     f8, _r = route
@@ -354,7 +357,8 @@ def test_fused_stress(route, d, scale, off):
     yc = _both(route, x, gm, bt, wa, wb, ws, False)
     yd = r.transition_sm100a(x, gm, bt, wa, wb, ws, EPS, _fp8=False)
     assert torch.isfinite(y8.float()).all()
-    # (x scale 1e-3: eps dominates the LayerNorm, the update is ~6.5 % of y - x: the fused kernel is within 5 % of the chain's error, whatever the band)
+    # (x scale 1e-3: eps dominates the LayerNorm, the update is ~6.5 % of y - x:
+    # the fused kernel is within 5 % of the chain's error, whatever the band)
     assert _judge(y8, y64) < 0.08 and _judge(y8, y64) <= 1.05 * _judge(yc, y64) + 1e-3 and _judge(y8, y64) / _judge(yd, y64) < 20
 
 
@@ -432,7 +436,8 @@ def test_fused_off_is_the_default_route(route):
 
 
 def test_gates_of_the_fused_widths(route):
-    """D 128 / 256 gates, the D 256 n 2 upper row limit and the chain below the fused kernel's row threshold (served rows are the measured ones, docs/b200/fp8.md section 8)."""
+    """D 128 / 256 gates, the D 256 n 2 upper row limit and the chain below the fused kernel's
+    row threshold (served rows are the measured ones, docs/b200/fp8.md section 8)."""
     f8, r = route
     f8.MIN_ROWS = None
     f8.FUSED_MIN_ROWS = {(256, 4): 12288, (256, 2): 1 << 60}
@@ -444,7 +449,8 @@ def test_gates_of_the_fused_widths(route):
     g256, g256n2 = _weights(256, 4), _weights(256, 2)
     assert not f8.serves(_x(512, 256), g256[2], g256[4]) and f8.serves(_x(1024, 256), g256[2], g256[4]) and f8.serves(_x(262144, 256), g256[2], g256[4])
     assert f8.serves(_x(4096, 256), g256n2[2], g256n2[4]) and not f8.serves(_x(8192, 256), g256n2[2], g256n2[4])
-    # D 256 n 4 at 4096 rows runs the chain (the fused kernel has a floor there); at 16384 rows the fused kernel: both within the e4m3 band, the chain bytes differ from the fused bytes
+    # D 256 n 4 at 4096 rows runs the chain (the fused kernel has a floor there); at 16384 rows the fused kernel: both within the e4m3 band,
+    # the chain bytes differ from the fused bytes
     gm, bt, wa, wb, ws = g256
     for rows in (4096, 16384):
         x = _x(rows, 256)
@@ -479,7 +485,8 @@ def test_fused_nonfinite_input_does_not_break_the_guard(route, d):
 
 @pytest.mark.parametrize("d,n", [(128, 4), (256, 4)])
 def test_fused_second_module_and_weight_update(route, d, n):
-    """Two modules (different weights) keep separate calibrations; an in-place weight update is repacked (the cache key is data_ptr + _version)."""
+    """Two modules (different weights) keep separate calibrations; an in-place
+    weight update is repacked (the cache key is data_ptr + _version)."""
     f8, r = route
     gm, bt, wa, wb, ws = _weights(d, n, seed=0)
     gm2, bt2, wa2, wb2, ws2 = _weights(d, n, seed=5)

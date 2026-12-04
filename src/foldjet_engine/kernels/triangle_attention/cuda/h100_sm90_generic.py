@@ -18,6 +18,7 @@ and the fused front also writes AF3's flipped ending-node bias (no separate tran
 Training also serves the module variants (AF3 / RF3 / Chai-1 ending-node bias flip, RF3 gate / out biases, Chai-1 untransposed / dual output)
 and heads of 64 channels, whose core is the mma.sync core of ``h100_dh`` (forward with O / LSE and its backward).
 """
+# history: docs/version_history/kernels.triangle_attention.cuda.h100_sm90_generic.md
 
 import functools
 from pathlib import Path
@@ -265,8 +266,8 @@ _FRONT_L = {
     (512, 512): 128,
 }
 #: d_pair -> the longest L of the one-kernel front when the heads have 16 channels and stay compact on the fp16 core (AF3 d_pair 64,
-#: 4 heads x 16): beyond ``_FRONT_L`` it still beats LN + cuBLAS GEMM + bias glue, which write the heads padded to 32 channels (module,
-#: 2026-11-13: L1024 2.61 -> 2.31 ms, L1536 7.5 -> 6.9 ms, L2048 17.4 -> 16.5 ms; 32-channel heads at d_pair 64 gain 0-3 % there and
+#: 4 heads x 16): beyond ``_FRONT_L`` it still beats LN + cuBLAS GEMM + bias glue, which write the heads padded to 32 channels (module:
+#: L1024 2.61 -> 2.31 ms, L1536 7.5 -> 6.9 ms, L2048 17.4 -> 16.5 ms; 32-channel heads at d_pair 64 gain 0-3 % there and
 #: keep their limit)
 _FRONT_L_COMPACT = {64: 2048}
 
@@ -301,12 +302,15 @@ def _front_y16(defs: tuple[str, ...] = ()):
 #: (d_pair, 32 x heads) served by the fp16-exact fused front beyond ``_FRONT_L`` (fp16 inference, 32-channel heads): bit-identical to
 #: LN + cuBLAS fp16 GEMMs + bias kernel, which it replaces there.  ``FRONT_Y16`` False: the unfused route as before.
 FRONT_Y16 = True
-#: the unfused fp16 inference route (LayerNorm + cuBLAS q | k | v | g GEMM + bias GEMM + bias kernel): the LayerNorm kernel also makes the bias
+#: the unfused fp16 inference route (LayerNorm + cuBLAS q | k | v | g GEMM + bias GEMM + bias kernel): the LayerNorm kernel also makes the
+#: bias
 #: (mma.sync, bit-identical to the cuBLAS GEMM), which removes the bias GEMM and its re-read of y.  False: the three kernels as before.
 FRONT_LNB = True
-#: LABELED, default OFF: also take the fp16-exact front at the lengths where the bf16 one-kernel front is the default (d_pair 64, 32-channel heads,
-#: L 384..768): the q / k / v / g / bias bits then equal the unfused fp16 route's (the L > 768 default), not the bf16 front's (rounding of y and W
-#: in bf16 instead of fp16; numeric difference measured in the 2026-11-14 report)
+#: LABELED, default OFF: also take the fp16-exact front at the lengths where the bf16 one-kernel front is the default (d_pair 64, 32-channel
+#: heads,
+#: L 384..768): the q / k / v / g / bias bits then equal the unfused fp16 route's (the L > 768 default), not the bf16 front's (rounding of y
+#: and W
+#: in bf16 instead of fp16; numeric difference measured, see the history file)
 FRONT_Y16_SHORT = False
 #: extra -D knobs of the bf16 fused front build (experiments / controls: ("MW_F3_PF2=1",) = the load schedule before the prefetch)
 FRONT_DEFS: tuple[str, ...] = ()
@@ -540,10 +544,13 @@ def _forward(
         and 128 < C <= 512
         and C % 16 == 0
         and tuple(wcat.shape) == (4 * HD + _hp(H), C)
-    )  # fp16 inference on the unfused route: LayerNorm + bias GEMM + bias kernel in one kernel (bit-identical; the GEMM of q | k | v | g stays cuBLAS)
+    # fp16 inference on the unfused route: LayerNorm + bias GEMM + bias kernel in one kernel (bit-identical; the GEMM of q | k | v | g stays
+    # cuBLAS)
+    )
     if fused or y16:  # LN + projection + head-major scaled bias: one kernel (and the flip of AF3's ending node in its bias store)
         y = mean = rstd = None
-        # opt-in FP8 PV route (h100_sm90.FP8_PV, unfused sites): the front makes the e4m3 V^T planes itself (MW_F3_VTW build) instead of the standalone pass
+        # opt-in FP8 PV route (h100_sm90.FP8_PV, unfused sites): the front makes the e4m3 V^T planes itself (MW_F3_VTW build) instead of the
+        # standalone pass
         vtargs = _core_mod.front_vt_args(pair.device, L, H, dq, B, C) if h16 and not need and head_dim in (D, COMPACT) else None
         calib = (
             vtargs == _core_mod.CALIBRATE
@@ -581,7 +588,8 @@ def _forward(
         q, k, v, gt = ((proj[i].view(torch.float16) if h16 and (i < 3 or y16) else proj[i]).view(B, L, L, H, dq) for i in range(4))
         if calib:
             vt, vs = _core_mod.quantize_v_static(v, _core_mod._SITE)
-    elif lnbias:  # fp16 inference: LN + the bias GEMM + the bias kernel in two kernels (the GEMM of q | k | v | g stays cuBLAS), bit for bit
+    # fp16 inference: LN + the bias GEMM + the bias kernel in two kernels (the GEMM of q | k | v | g stays cuBLAS), bit for bit
+    elif lnbias:
         y, sbias = g.ln_bias_fwd(x, lnw.float().contiguous(), lnb.float().contiguous(), _half(wcat)[4 * HD :], front_mask, eps, L, trans, H, scale)
         mean = rstd = None
     else:
@@ -638,7 +646,7 @@ def _forward(
             assert not btr, "the fused front's flipped bias is read by the fp16 core only"
             o, lse, _, u = _core_mod._core().triattn_fwd(q, k, v, sbias, scale, need, gt, need)
     # (the ending node's out-projection writes its transposed rows as a strided batch over i: one cublasLt GEMM per sample; one GEMM
-    # + the residual kernel's transposed store was slower except at d_pair 64 L128, measured 2026-10-20)
+    # + the residual kernel's transposed store was slower except at d_pair 64 L128)
     # RoseTTAFold3's out bias in the same epilogue, before its one rounding: added to the bf16 sum afterwards it was a second
     # rounding at the residual's scale
     bo = None if out_bias is None else out_bias.to(torch.bfloat16).contiguous()

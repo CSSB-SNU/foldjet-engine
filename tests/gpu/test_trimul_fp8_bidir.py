@@ -1,7 +1,7 @@
-"""H100: the opt-in e4m3 TriMul planes route for the BIDIRECTIONAL block (``h100_b200style_fp8``, direction 0: first d_hidden channels outgoing, second
-incoming; two single-direction K1 + e4m3 contraction launches into one ``tri``, one K3 over 2 d channels with per-channel scales): the update stays at the
-single-direction e4m3 level (about 4 % of the fp32 reference update), the calibrated route is capturable, below the min-L gate the bf16 default runs
-bit-identically, and the pow2 scale has a floor."""
+"""H100: the opt-in e4m3 TriMul planes route for the BIDIRECTIONAL block (``h100_b200style_fp8``, direction 0: first d_hidden channels
+outgoing, second incoming; two single-direction K1 + e4m3 contraction launches into one ``tri``, one K3 over 2 d channels with per-channel
+scales): the update stays at the single-direction e4m3 level (about 4 % of the fp32 reference update), the calibrated route is capturable,
+below the min-L gate the bf16 default runs bit-identically, and the pow2 scale has a floor."""
 
 from __future__ import annotations
 
@@ -85,8 +85,8 @@ def test_bidirectional_fp8_k3_pipe_bit_identical(d: int) -> None:
 
 @pytest.mark.parametrize("d,n", [(128, 384), (256, 1024)])
 def test_bidirectional_calibrated_route_graph_and_guard(d: int, n: int) -> None:
-    """Module hook, calibrated scales: eager call = graph replay (static device tensors), the update stays at the e4m3 level, the guard peak is below 448,
-    ``rescale_all`` keeps the route finite and consistent, and the bf16 default is untouched once the policy is off."""
+    """Module hook, calibrated scales: eager call = graph replay (static device tensors), the update stays at the e4m3 level, the guard peak
+    is below 448, ``rescale_all`` keeps the route finite and consistent, and the bf16 default is untouched once the policy is off."""
     _needs_h100()
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_fp8 as F8
 
@@ -145,7 +145,8 @@ def test_bidirectional_below_min_l_is_the_default_route() -> None:
 
 
 def test_pow2_scale_floor() -> None:
-    """A channel whose amax is 0 or denormal-sized must not get 2^-99 (saturates the e4m3 cast on any later input); normal channels are unchanged."""
+    """A channel whose amax is 0 or denormal-sized must not get 2^-99 (saturates
+    the e4m3 cast on any later input); normal channels are unchanged."""
     _needs_h100()
     from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as F
 

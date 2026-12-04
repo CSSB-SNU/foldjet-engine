@@ -1,6 +1,6 @@
-// attn2_bwd_sm80.cuh -- the backward of attn2_fwd_sm80.cuh (head dim HD = 16 | 32, element strides, optional per-pair-row key mask): the query side (dq and the pair bias' gradient
-// partials, as attn_bwd_dq_sm80.cuh) and the key side (dk, dv, as attn_bwd_dkv_sm80.cuh).  A masked key has weight 0 in the recomputed P, so it contributes nothing to dS, dq, dk, dv or
-// the bias gradient.
+// attn2_bwd_sm80.cuh -- the backward of attn2_fwd_sm80.cuh (head dim HD = 16 | 32, element strides, optional per-pair-row key mask): the
+// query side (dq and the pair bias' gradient partials, as attn_bwd_dq_sm80.cuh) and the key side (dk, dv, as attn_bwd_dkv_sm80.cuh).  A
+// masked key has weight 0 in the recomputed P, so it contributes nothing to dS, dq, dk, dv or the bias gradient.
 #pragma once
 #include <type_traits>
 
@@ -8,7 +8,7 @@
 
 namespace a100 {
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------- query side
+// -----------------------------------------------------------------------------------------------------------------------------  query side
 struct Dq2Params {
   const __nv_bfloat16 *q, *k, *v;   // strided (Lay lq, lk, lv)
   const __nv_bfloat16* dov;         // strided (Lay ld): the attention output's gradient
@@ -39,8 +39,9 @@ struct Dq2Cfg {
   static constexpr int SMEM = OFF_M + (MASK ? R * MASK_WORDS * 4 : 0);
 };
 
-// One sub-step of the query side -- key tile (K | V at kbase) of the pair row whose Q and dO tiles are at qaddr / daddr: S = Q K^T and dP = dO V^T, P, dS = P (dP - delta) (summed into the bias
-// gradient's accumulators) and dQ += dS K for the warp's 16 queries.  MK: the tile has a masked key (a masked key has weight 0); the caller branches once per sub-step on the tile's bit word.
+// One sub-step of the query side -- key tile (K | V at kbase) of the pair row whose Q and dO tiles are at qaddr / daddr: S = Q K^T and dP =
+// dO V^T, P, dS = P (dP - delta) (summed into the bias gradient's accumulators) and dQ += dS K for the warp's 16 queries.  MK: the tile has
+// a masked key (a masked key has weight 0); the caller branches once per sub-step on the tile's bit word.
 template <class G, bool MK>
 DEVI void dq_step(const Dq2Params& p, uint32_t qaddr, uint32_t daddr, uint32_t kbase, uint32_t bm, int lane, int warp, const float (&b2)[G::NT][4], const float (&lsev)[2],
                   const float (&dlt)[2], float (&acc)[Hd<G::HD>::NTV][4], float (&dbacc)[G::NT][4]) {
@@ -74,7 +75,8 @@ DEVI void dq_step(const Dq2Params& p, uint32_t qaddr, uint32_t daddr, uint32_t k
       mma16816(dpacc[2 * pp + 1], da[ks], vb[2], vb[3]);
     }
   // ---- P, dS = P (dP - delta); the bias gradient sums dS over the rows
-  [[maybe_unused]] const uint32_t sh = bm >> (2 * (lane & 3));      // columns 8 nt + 2 q4 and + 1 of this thread are bits 8 nt and 8 nt + 1 of bm >> 2 q4
+  [[maybe_unused]] const uint32_t sh = bm >> (2 * (lane & 3));      // columns 8 nt + 2 q4 and + 1 of this thread
+                                                                    // are bits 8 nt and 8 nt + 1 of bm >> 2 q4
   uint32_t pa[KB][4];
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
@@ -178,7 +180,8 @@ __global__ void __launch_bounds__(256, G::MINB) attn2_bwd_dq_kernel(const Dq2Par
       } else {
         dq_step<G, false>(p, qaddr, daddr, kbase, bm, lane, warp, b2, lsev[r], dlt[r], acc[r], dbacc);
       }
-      if (r == R - 1) {                                          // the bias gradient of this key tile, summed over the R rows: one bf16 partial
+      if (r == R - 1) {                                          // the bias gradient of this key tile,
+                                                                 // summed over the R rows: one bf16 partial
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
           const long long row = (((long long)gi * p.ZH + (z * p.H + h)) * L + qt * T2_BM + warp * 16 + g8 + 8 * hh) * L + j * BN;
@@ -202,7 +205,7 @@ __global__ void __launch_bounds__(256, G::MINB) attn2_bwd_dq_kernel(const Dq2Par
   }
 }
 
-// -------------------------------------------------------------------------------------------------------------------------------------------------------- key side
+// -------------------------------------------------------------------------------------------------------------------------------  key side
 struct Dkv2Params {
   const __nv_bfloat16 *q, *k, *v;   // strided (Lay lq, lk, lv)
   const __nv_bfloat16* dov;         // strided (Lay ld)
@@ -255,7 +258,8 @@ struct Qd2Loader {
       qd_dst[i] = (is_q ? 0 : G::QD_BYTES) + Hd<G::HD>::swz(token, g);
       qd_src[i] = (is_q ? p.q : p.dov) + z * l.z + row * l.row + token * l.tok + h * l.head + g * 8;
     }
-    {                                                          // lse | delta of the BN queries: 2 x BN floats = 16 chunks of 16 B (threads 0-15)
+    {                                                          // lse | delta of the BN queries: 2 x BN
+                                                               // floats = 16 chunks of 16 B (threads 0-15)
       const int which = (tid >> 3) & 1, cc = tid & 7;
       rt_src = (which ? p.delta : p.lse) + (plane + row) * L + cc * 4;
       rt_dst = 2 * G::QD_BYTES + which * (BN * 4) + cc * 16;
@@ -312,8 +316,10 @@ __global__ void __launch_bounds__(256, G::MINB) attn2_bwd_dkv_kernel(const Dkv2P
 #pragma unroll
   for (int i = 0; i < NTV; ++i) dkacc[i][0] = dkacc[i][1] = dkacc[i][2] = dkacc[i][3] = dvacc[i][0] = dvacc[i][1] = dvacc[i][2] = dvacc[i][3] = 0.f;
 
-  bool keep[2] = {true, true};                                   // the key mask of this thread's two key rows (the same for every query tile)
-  bool all_keys = true;                                          // every key of this warp's 16 is real: the masking below is skipped (a branch the whole warp takes alike)
+  bool keep[2] = {true, true};                                   // the key mask of this thread's two key
+                                                                 // rows (the same for every query tile)
+  bool all_keys = true;                                          // every key of this warp's 16 is real: the masking below
+                                                                 // is skipped (a branch the whole warp takes alike)
   if constexpr (G::MASK) {
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) keep[hh] = p.rowmask[((long long)z * L + row) * L + kt * T2_BM + warp * 16 + g8 + 8 * hh] != 0;
@@ -330,7 +336,8 @@ __global__ void __launch_bounds__(256, G::MINB) attn2_bwd_dkv_kernel(const Dkv2P
     ldsm_x4(vf[ks], sbase + G::OFF_V + T::swz(krow, 2 * ks + (lane >> 4)));
   }
 
-  // the query-tile loop, in two copies: with the masking of the keys (some key of this warp's 16 is masked) and without (the code of a kernel without a mask)
+  // the query-tile loop, in two copies: with the masking of the keys (some key of
+  // this warp's 16 is masked) and without (the code of a kernel without a mask)
   auto run = [&](auto mk) {
   constexpr bool MK = decltype(mk)::value;
   for (int s = 0; s < NJ; ++s) {
@@ -437,9 +444,10 @@ __global__ void __launch_bounds__(256, G::MINB) attn2_bwd_dkv_kernel(const Dkv2P
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------- the row term
-// delta[z][h][row][query] = sum_d o[z, row, query, h, d] do[z, row, query, h, d] (fp32 sum of the bf16 products): the backward's row term when no back stage computes it (the projected-attention
-// leaf).  One thread per (z h, row, query): its head-dim run (HD * 2 bytes) of o and of do through 16-byte loads.
+// ---------------------------------------------------------------------------------------------------------------------------  the row term
+// delta[z][h][row][query] = sum_d o[z, row, query, h, d] do[z, row, query, h, d] (fp32 sum of the bf16 products): the backward's row term
+// when no back stage computes it (the projected-attention leaf).  One thread per (z h, row, query): its head-dim run (HD * 2 bytes) of o
+// and of do through 16-byte loads.
 struct DeltaParams {
   const __nv_bfloat16 *o, *dov;     // strided (Lay lo, ld)
   float* delta;                     // [z][H][L rows][L queries]

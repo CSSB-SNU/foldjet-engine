@@ -22,7 +22,7 @@
 // (warpgroup wg, warp w % 4, lane) = tile row r = 32 (w % 4) + lane = TMEM lane r. Both warpgroups take the row's RMS over all 128
 // channels; warpgroup wg writes x channels 64 wg .. 64 wg + 63 and runs the epilogue of heads 2 wg, 2 wg + 1 (the per-head RMS and
 // the RoPE pairs (d, d + 16) in one thread's registers).
-// Every per-row table arrives by TMA (round 3: the modulation and cos / sin used to be 16-B global loads, one row per lane -- 32
+// Every per-row table arrives by TMA (the modulation and cos / sin used to be 16-B global loads, one row per lane -- 32
 // sectors per warp load through an L1 of ~24 KB -- and were the row threads' main stall in Nsight Compute):
 //   * the ring carries, per item, q0 q1 q2 q3 (4-D boxes [32 channels, AT atoms, 1, SP augments]) then sh0 sc0 sh1 sc1 sh2 sc2 sh3 sc3
 //     (2-D boxes [32 channels, AT rows] of mod [B S, 6C], columns 32 kb of shift_a / 128 + 32 kb of scale_a; row at serves every
@@ -36,14 +36,16 @@
 //   TMEM (512)     x[b] at 128 b (b = item parity; 128 fp32 columns), acc[b] at 256 + 128 b (one projection, 128 fp32 columns):
 //                  item T + 1's x is written while item T's projections run, projection p + 1 accumulates while p's epilogue reads
 //   registers      x: one 16-channel unit at a time (q from TMEM, shift, scale as float4s); epilogue: one head's 32 accumulators + 4
-//                  cos / sin float4s at a time -- designed for <= 128 / thread (launch bound 384 threads x 1 CTA leaves the compiler up to 168)
-// Outputs leave by TMA stores from a per-warpgroup [128][32] SW128 staging tile (Q / K / V head-major as 5-D boxes [32, AT, 1, 1, SP]; G, p_q, p_k as
-// row boxes); the x save stays on direct 16-B stores. Shared memory: ring 128 KB | weight ring NW = 6 x 8 KB | cos / sin 16 KB | staging 32 KB.
+//                  cos / sin float4s at a time -- designed for <= 128 / thread (launch bound 384 threads x 1 CTA leaves the compiler up to
+//                  168)
+// Outputs leave by TMA stores from a per-warpgroup [128][32] SW128 staging tile (Q / K / V head-major as 5-D boxes [32, AT, 1, 1, SP]; G,
+// p_q, p_k as row boxes); the x save stays on direct 16-B stores. Shared memory: ring 128 KB | weight ring NW = 6 x 8 KB | cos / sin 16 KB
+// | staging 32 KB.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
 #ifndef PL
-#define PL 8  // lanes that issue the TMA loads of the activation / weight producer warps (round 3 part 10; 1: one lane)
+#define PL 8  // lanes that issue the TMA loads of the activation / weight producer warps (1: one lane)
 #endif
 
 // ------------------------------------------------------------------ kind::tf32 (local: sm100.cuh is the bf16 kernels' header)
@@ -75,7 +77,7 @@ DEVI void tma_store_5d(const CUtensorMap* m, uint32_t src, int c0, int c1, int c
                :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(c4) : "memory");
 }
 
-// io16 (B200 2026-11-17, round 3 part 6): q arrives as bf16 (master training: no fp32 copy of x). Its k-blocks are [AT, SP] boxes of
+// io16 (B200): q arrives as bf16 (master training: no fp32 copy of x). Its k-blocks are [AT, SP] boxes of
 // [32 bf16] rows, 64-B swizzled, in the first half of a ring slot; pass 1 converts them (the rest is the fp32 kernel).
 constexpr int C = 128, H = 4, D = 32;
 constexpr int KB = 128 * 128;                                              // activation k-block: [128 rows][32 fp32], SW128 (16 KB)
@@ -90,7 +92,7 @@ constexpr int SMEM_BYTES = O_BAR + 512;
 static_assert(SMEM_BYTES <= 232448, "shared memory");
 static_assert((O_W % 1024) == 0 && (O_CS % 1024) == 0 && (O_STG % 1024) == 0 && (O_BAR % 1024) == 0, "1 KB alignment of the swizzled tiles");
 // cos / sin: row at, 16-B chunk k (of 4) in the 64-B swizzle is sm100.cuh's sw64 (chunk k ^ ((at >> 1) & 3)): conflict-free over 8 rows
-// MODF (B200 2026-11-17, round 3 part 7; fp32 inference of one augment, one item per CTA, one projection per item): shift_a | scale_a =
+// MODF (B200; fp32 inference of one augment, one item per CTA, one projection per item): shift_a | scale_a =
 // silu(c) Wmod[0 .. 2C)^T computed here (the ring's k-blocks 4-7 carry c; silu in place by the row threads; 16 Wmod slots stream ahead of
 // W through the weight ring; M128 N64 MMAs into TMEM 128 .. 383), so this kernel does not wait for mod_fwd_tf32 (which runs beside it for
 // the FFN's columns, built with its PDL trigger after its own wait: when this kernel starts, everything before that kernel is complete).
@@ -156,7 +158,7 @@ swa_qkvg_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
 
   if (warp == 0) {
     // ------------------------------------------------------------------------------------------------ TMA producer: the activation ring
-    // PL lanes issue (lane l: loads l mod PL; round 3 part 10): from one lane the 8-KB loads streamed at ~14 B / clock per CTA
+    // PL lanes issue (lane l: loads l mod PL): from one lane the 8-KB loads streamed at ~14 B / clock per CTA
     // (_tools/t0/tmabw.py: one thread issues a TMA load per ~600 clocks whatever its size)
     if (lane < PLA) {
       if (!MF) pdl_wait();                                                 // q / mod come from the previous kernels
@@ -207,7 +209,8 @@ swa_qkvg_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
     // per item, per projection p of its group: half hf (output rows 128 p + 64 hf ..), k-blocks 0-3 -- the MMA warp's order
     if (lane < PLW) {                                                      // PLW lanes issue (as the activation ring)
       if (!MF) pdl_wait();                                                 // W: the weight-form kernel (wprep_tf32) runs in the chain
-      const int jm = (MF && ntT > 0) ? 16 : 0, per = PG * 8;               // Wmod rows 0 .. 2C (shift_a | scale_a): 4 x 64 rows, k-blocks 0-3
+      const int jm = (MF && ntT > 0) ? 16 : 0, per = PG * 8;               // Wmod rows 0 .. 2C (shift_a |
+                                                                           // scale_a): 4 x 64 rows, k-blocks 0-3
       for (int j = lane; j < jm + ntT * per; j += PLW) {
         const int slot = j % NW;
         if (j >= NW) mbar_wait(&B.wempty[slot], ((j / NW) - 1) & 1);
@@ -278,8 +281,8 @@ swa_qkvg_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     const int sp = (int)r / AT, at = (int)r % AT;
     const bool rowok = (int)r < SP * AT;
-    // outputs: each warpgroup stages a thread's 32 values (one 128-B row) in a [128][32] SW128 tile and one thread stores it by TMA (a thread's own
-    // 128-B row stored directly touched 32 half-filled sectors per store instruction)
+    // outputs: each warpgroup stages a thread's 32 values (one 128-B row) in a [128][32] SW128 tile and one thread stores it by TMA (a
+    // thread's own 128-B row stored directly touched 32 half-filled sectors per store instruction)
     const bool elected = (warp & 3) == 0 && lane == 0;
     const uint32_t xs = su + O_STG + (uint32_t)wg * KB;
     auto stage_wait = [&]() { if (elected) tma_store_wait_read0(); named_bar_sync(1 + wg, 128); };
@@ -296,7 +299,8 @@ swa_qkvg_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
       const int n = (a0 + sp) * Bn + b, s = s0 + at;
       const bool ok = rowok && a0 + sp < A && s < S;
       const uint32_t tx = trow + T_X + 128 * xb;
-      if (MF) {                                                            // silu(c) of this warpgroup's k-blocks 2 wg, 2 wg + 1, in place, TF32-rounded
+      if (MF) {                                                            // silu(c) of this warpgroup's k-blocks 2
+                                                                           // wg, 2 wg + 1, in place, TF32-rounded
         for (int k = 0; k < 2; ++k) {
           const int kb = 2 * wg + k;
           mbar_wait(&B.afull[4 + kb], 0);
@@ -486,7 +490,8 @@ swa_qkvg_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
     }
   }
   if (warp >= 4 && (warp & 3) == 0 && lane == 0) tma_store_wait0();
-  if (MF) pdl_wait();                                                      // this grid completes after mod_fwd_tf32 (the FFN reads its columns)
+  if (MF) pdl_wait();                                                      // this grid completes after mod_fwd_tf32
+                                                                           // (the FFN reads its columns)
   tc_fence_before();
   __syncthreads();
   if (warp == 1) { tc_fence_after(); tmem_dealloc(tmem, 512); }

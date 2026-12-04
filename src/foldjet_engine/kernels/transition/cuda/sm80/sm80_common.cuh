@@ -52,7 +52,8 @@ DEVI void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t 
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// ---- mma.sync m16n8k16 fp16 x fp16 -> fp32 (the fp32 Transition: fp16 operands carry TF32's 10-bit mantissa, device scales keep them in range)
+// ---- mma.sync m16n8k16 fp16 x fp16 -> fp32 (the fp32 Transition: fp16
+// operands carry TF32's 10-bit mantissa, device scales keep them in range)
 DEVI void mma16816_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -100,7 +101,8 @@ DEVI uint32_t pack_f16(float lo, float hi) {
 // ---- arithmetic statement
 DEVI float tanh_approx(float x) { float y; asm("tanh.approx.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 DEVI float sigmoid(float g) { return fmaf(tanh_approx(0.5f * g), 0.5f, 0.5f); }   // one MUFU op
-DEVI float sigmoid_f32(float g) { return 1.f / (1.f + __expf(-g)); }   // the fp32 paths: __expf (a few ulp of fp32), not tanh.approx (2^-11)
+DEVI float sigmoid_f32(float g) { return 1.f / (1.f + __expf(-g)); }   // the fp32 paths: __expf (a few ulp
+                                                                       // of fp32), not tanh.approx (2^-11)
 DEVI float quad_sum(float v) {
   v += __shfl_xor_sync(0xffffffffu, v, 1);
   v += __shfl_xor_sync(0xffffffffu, v, 2);

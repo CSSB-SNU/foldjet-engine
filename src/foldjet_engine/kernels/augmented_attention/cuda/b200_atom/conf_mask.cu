@@ -1,4 +1,4 @@
-// conf_mask.cu — Chai-1's conformer mask on the windowed pair bias, in place, one launch (B200 variant path, 2026-11-17; sm_100a).
+// conf_mask.cu — Chai-1's conformer mask on the windowed pair bias, in place, one launch (B200 variant path; sm_100a).
 //
 //   bias [4][nwin][32][128] fp32 (natural units, the tcgen05 attention's operand): slot (w, i, j) -> -inf unless the query 32 w + i and the
 //   key in that slot share a conformer id, or the query is a padding atom (kmask[q] == 0: it keeps every valid key).

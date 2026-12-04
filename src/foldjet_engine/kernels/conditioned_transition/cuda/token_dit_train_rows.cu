@@ -49,7 +49,8 @@ using bf = __nv_bfloat16;
 #define TOKEN_EMPTY_UNIFORM 0
 #endif
 #ifndef TD_DC
-#define TD_DC 384                // conditioning width: 384 (AF3), 768 (a token DiT conditioned at its own width), 128 / 256 (a multiple of 128)
+#define TD_DC 384                // conditioning width: 384 (AF3), 768 (a token DiT conditioned
+                                 // at its own width), 128 / 256 (a multiple of 128)
 #endif
 #ifndef TD_N
 #define TD_N 2                   // transition expansion: SwiGLU hidden width n * D; expand_a / expand_b are [n D, D], squeeze [D, n D]
@@ -258,7 +259,8 @@ __global__ void __launch_bounds__(NT) res_adaln_b_q8_k(const XI* __restrict__ X,
   }
 }
 
-// XT, RX: RX recomputes x1 = x + sigmoid(Gg[:, :D] + bg1) y from the block input x (XT, read instead of the saved fp32 x1; the same fp32 expression)
+// XT, RX: RX recomputes x1 = x + sigmoid(Gg[:, :D] + bg1) y from the block
+// input x (XT, read instead of the saved fp32 x1; the same fp32 expression)
 template <typename OT, typename AT, typename XT = float, bool RX = false>
 __global__ void __launch_bounds__(NT) res_c_k(const XT* __restrict__ X1, const AT* __restrict__ Z, const AT* __restrict__ GG,
     long sgg, const float* __restrict__ BG2, OT* __restrict__ OUT, int M, int rpb, int Lg = 0, const AT* __restrict__ Y1 = nullptr,
@@ -511,7 +513,8 @@ __global__ void __launch_bounds__(NT) adaln_a_bwd_k(const AT* DXA, long sxa, int
 
 template <typename CT, typename OT, typename AT>
 __global__ void __launch_bounds__(NTC) cond_bwd_k(const AT* __restrict__ DCHAT, const AT* __restrict__ DCG, const CT* __restrict__ C,
-    const float2* __restrict__ CST, OT* __restrict__ DCO, int M, int rpb, int Crows = 0) {   // Crows: C is a [Crows, DC] block repeated (sm_90 native)
+    const float2* __restrict__ CST, OT* __restrict__ DCO, int M, int rpb, int Crows = 0) {   // Crows: C is a [Crows, DC]
+                                                                                             // block repeated (sm_90 native)
   __shared__ float red[NTC / 32];
   const int col = threadIdx.x * 4;
   for (long r = (long)blockIdx.x * rpb, re = min((long)M, r + rpb); r < re; ++r) {
@@ -596,8 +599,8 @@ __device__ __forceinline__ void mma_tf32(float (&d)[4], float a0, float a1, floa
 __device__ __forceinline__ void put_bias(float* p, float v) { *p = v; }
 __device__ __forceinline__ void put_bias(bf* p, float v) { *p = __float2bfloat16_rn(v); }
 
-// OT: the bias dtype (fp32, or bf16 for the bf16 core: one rounding of LN(z) Wf^T + extra); EX: an optional [R] fp32 term (the [L, L] extra pair bias)
-// added to every head, scaled by EXS
+// OT: the bias dtype (fp32, or bf16 for the bf16 core: one rounding of LN(z) Wf^T + extra); EX: an optional [R] fp32 term (the [L, L] extra
+// pair bias) added to every head, scaled by EXS
 template <typename ZT, typename OT>
 __global__ void __launch_bounds__(256) pair_bias_k(const ZT* __restrict__ Z, long sz, const float* __restrict__ WF,
     const bool* __restrict__ MASK, OT* __restrict__ BIAS, float2* __restrict__ PST, long R, int L, float eps,
@@ -1189,7 +1192,8 @@ void pair_ln_bwd(at::Tensor dxh, at::Tensor z, at::Tensor pst, at::Tensor dz) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// transpose: the tiled kernel is tdr::transpose_k (token_dit_common.cuh), shared with the pair kernels of augmented_attention/cuda/pair_rows.cu.
+// transpose: the tiled kernel is tdr::transpose_k (token_dit_common.cuh),
+// shared with the pair kernels of augmented_attention/cuda/pair_rows.cu.
 
 void transpose(at::Tensor src, at::Tensor dst) {
   const int64_t M = src.size(0), N = src.size(1);
@@ -1423,8 +1427,9 @@ __global__ void train_db_tf32_reduce90_k(const float* in,float* out,int A,int L)
  for(int a=0;a<A;++a)v+=in[a*n+j];
  out[i]=v;
 }
-// bf16 path: dbias [NHH, L, L] (query-major) summed over the samples in fixed order, times `scale`, rounded to bf16 -- or kept fp32 (`f32out`,
-// what the AttentionPairBias pair-bias backward reads: no rounding of the gradient, no conversion pass); the TF32 path ignores both
+// bf16 path: dbias [NHH, L, L] (query-major) summed over the samples in fixed order, times `scale`, rounded to bf16 -- or kept fp32
+// (`f32out`, what the AttentionPairBias pair-bias backward reads: no rounding of the gradient, no conversion pass); the TF32 path ignores
+// both
 at::Tensor train_db_reduce90(at::Tensor db,bool fp32,double scale,bool f32out) {
  const at::cuda::CUDAGuard guard(db.device());int A=db.size(0),L=db.size(2);
  TORCH_CHECK(db.dim()==4&&db.is_contiguous()&&db.scalar_type()==at::kFloat&&db.size(1)==NHH&&db.size(3)==L&&L%32==0,"native dBias partial layout");

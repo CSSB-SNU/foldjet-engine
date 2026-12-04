@@ -8,7 +8,8 @@ void check_bf16(const torch::Tensor& t, const char* name) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kBFloat16, name, ": a bf16 CUDA tensor");
 }
 
-// a token-major operand [T][ld] viewed over `t`: row stride ld (>= H hd), 16-byte aligned rows, and the whole [T][H hd] window inside the storage
+// a token-major operand [T][ld] viewed over `t`: row stride ld (>= H hd),
+// 16-byte aligned rows, and the whole [T][H hd] window inside the storage
 void check_tokens(const torch::Tensor& t, const char* name, int64_t T, int64_t ld, int64_t cols) {
   TORCH_CHECK(ld >= cols && ld % 8 == 0 && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": row stride / alignment");
   TORCH_CHECK((t.storage_offset() + (T - 1) * ld + cols) * t.element_size() <= (int64_t)t.storage().nbytes(), name, ": tensor extents");
@@ -24,8 +25,9 @@ void check_grad(const torch::Tensor& t, const char* name, int64_t n) {
               ": a contiguous fp32 or bf16 CUDA tensor of ", n, " elements");
 }
 
-// a gradient operand [T][ld] (a view of a wider buffer is fine: the gradient of q / k / v written straight into the columns of the projection's gradient):
-// fp32 or bf16, unit column stride, row stride ld >= cols (a multiple of 2 elements), the whole [T][cols] window inside the storage
+// a gradient operand [T][ld] (a view of a wider buffer is fine: the gradient of q / k / v written straight into the columns of the
+// projection's gradient): fp32 or bf16, unit column stride, row stride ld >= cols (a multiple of 2 elements), the whole [T][cols] window
+// inside the storage
 void check_grad_view(const torch::Tensor& t, const char* name, int64_t T, int64_t ld, int64_t cols) {
   TORCH_CHECK(t.is_cuda() && (t.scalar_type() == at::kFloat || t.scalar_type() == at::kBFloat16) && t.dim() == 2 && t.stride(1) == 1 && t.stride(0) == ld && ld >= cols &&
               ld % 2 == 0, name, ": a fp32 / bf16 CUDA view [T][ld]");

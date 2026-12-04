@@ -9,7 +9,7 @@ constexpr int C = 128, NWARP = 8;
 
 __device__ __forceinline__ uint32_t tf32r(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return r & 0xffffe000u; }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
-// acc = the sum of np partials ps floats apart, in partial order (round 3 part 12: g Wmod as a K-split batched GEMM; np = 1: acc itself)
+// acc = the sum of np partials ps floats apart, in partial order (g Wmod as a K-split batched GEMM; np = 1: acc itself)
 __device__ __forceinline__ float4 acc_sum(const float* __restrict__ p, int np, int ps) {
   float4 g = *reinterpret_cast<const float4*>(p);
   for (int k = 1; k < np; ++k) {
@@ -39,7 +39,7 @@ swa_mod_dsilu_tf32_sm100(const float* __restrict__ ACC, const float* __restrict_
                                                   g.z * sz * (1.f + c.z * (1.f - sz)), g.w * sw * (1.f + c.w * (1.f - sw)));
 }
 
-// c bf16 (round 3 part 6, master training: c is read in place, dc leaves as bf16): the same equations on c's bf16 values
+// c bf16 (master training: c is read in place, dc leaves as bf16): the same equations on c's bf16 values
 __device__ __forceinline__ float4 ldb4(const uint16_t* p) {
   const uint2 u = *reinterpret_cast<const uint2*>(p);
   return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
@@ -67,7 +67,7 @@ swa_mod_dsilu_tf32_c16_sm100(const float* __restrict__ ACC, const uint16_t* __re
                                                  bf2(g.z * sz * (1.f + c.z * (1.f - sz)), g.w * sw * (1.f + c.w * (1.f - sw))));
 }
 
-// B200 round 3 part 14: dc of one block of a stack whose blocks share c, summed across the blocks in the kernel (no autograd adds): out =
+// dc of one block of a stack whose blocks share c, summed across the blocks in the kernel (no autograd adds): out =
 // (PREV + dc) [+ XADD], fp32 sums in the stack's backward order (the last block first: PREV null), rounded once at the end. c fp32 or bf16
 // (c_bf16), out fp32 (the running sum) or bf16 (out_bf16: the stack's c gradient), XADD (null or the first block's x gradient, x_bf16) when
 // x and c are one tensor (the InputFeatureEmbedder's single): the sum leaves as that tensor's whole gradient.

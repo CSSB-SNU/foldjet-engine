@@ -331,7 +331,8 @@ PFN_cuTensorMapEncodeTiled_v12000 tma_encode() {
   }
   return fn;
 }
-CUtensorMap map2d(const torch::Tensor& t, uint64_t rows, uint64_t cols, uint32_t brows) {   // [rows][cols] bf16 -> box (64 cols, brows rows)
+CUtensorMap map2d(const torch::Tensor& t, uint64_t rows, uint64_t cols, uint32_t brows) {   // [rows][cols] bf16 -> box
+                                                                                            // (64 cols, brows rows)
   alignas(64) CUtensorMap m{};
   uint64_t gdim[2] = {cols, rows}; uint64_t gstride[1] = {cols * 2};
   uint32_t bdim[2] = {64, brows}; uint32_t estride[2] = {1, 1};
@@ -350,7 +351,8 @@ CUtensorMap map4d(const torch::Tensor& t, long A, long B, long S) {   // [A][B][
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled(4d) failed: ", (int)r);
   return m;
 }
-CUtensorMap mapmod(const torch::Tensor& t, long rows) {   // [rows][24 blocks][32] fp32 viewed as (32 ch, rows, 24 blocks) -> box (32, AT, 16)
+CUtensorMap mapmod(const torch::Tensor& t, long rows) {   // [rows][24 blocks][32] fp32 viewed as (32
+                                                          // ch, rows, 24 blocks) -> box (32, AT, 16)
   alignas(64) CUtensorMap m{};
   uint64_t gdim[3] = {32, (uint64_t)rows, 24}; uint64_t gstride[2] = {6 * C * 4, 128};
   uint32_t bdim[3] = {32, AT, 16}; uint32_t estride[3] = {1, 1, 1};

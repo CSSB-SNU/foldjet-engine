@@ -157,7 +157,8 @@ def _forward(msa, pair, mask, leaves, eps_m, eps_z, keep, dscale, save):
     if not save and _sm120():
         from foldjet_engine.kernels.integrations import pwa_fp8_sm120
 
-        if pwa_fp8_sm120.ENABLED and pwa_fp8_sm120.serves_big(S, L):  # opt-in e4m3 contraction (docs/fp8.md "RTX 5090"): g alone here, v as e4m3 below
+        # opt-in e4m3 contraction (docs/fp8.md "RTX 5090"): g alone here, v as e4m3 below
+        if pwa_fp8_sm120.ENABLED and pwa_fp8_sm120.serves_big(S, L):
             f8 = pwa_fp8_sm120
     if f8 is not None:
         v_hm, vg = None, _mm_sm120(y, wvg[HC:])

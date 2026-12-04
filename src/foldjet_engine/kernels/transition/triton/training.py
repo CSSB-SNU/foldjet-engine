@@ -199,7 +199,8 @@ def squeeze_swiglu_bwd_saved(
     return _launch_bwd(dy, dy, dy, ws, shape_key, a, b, scale)[1]
 
 
-#: Rows up to which dx is two GEMMs over the dAB halves instead of one over a stacked [Wa; Wb] (the stacking copy is most of the cost there).
+#: Rows up to which dx is two GEMMs over the dAB halves instead of one over a stacked [Wa; Wb] (the stacking copy is most of the cost
+#: there).
 _DX_SPLIT_MAX_ROWS = 4096
 
 

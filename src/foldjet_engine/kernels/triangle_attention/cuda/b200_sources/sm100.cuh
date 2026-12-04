@@ -465,7 +465,7 @@ inline int num_sms(int dev) {
   if (sms[dev] == 0) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
   return sms[dev];
 }
-// Programmatic dependent launch (B200 2026-11-17, inference chain front -> core -> tail): a kernel launched with `launch_pdl` may start
+// Programmatic dependent launch (B200 inference chain front -> core -> tail): a kernel launched with `launch_pdl` may start
 // while the previous kernel of the stream still runs; it must execute pdl_wait() (griddepcontrol.wait: the previous grid complete and its
 // memory visible) before touching anything that grid writes or reads.  pdl_trigger() lets the next PDL launch start.  Both are no-ops
 // for a kernel launched the ordinary way.  MINIWORLD_TRIATTN_B200_PDL=0 launches ordinarily (A/B).

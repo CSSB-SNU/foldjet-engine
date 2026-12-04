@@ -2,10 +2,11 @@
 ``tri_front_sm90<3, VTW, true>``): opt-in, default off.
 
 - the switch is off by default and changes nothing while the FP8 PV route is off;
-- the F8QK core (S += Q K^T as one m64n128k32 e4m3 wgmma, fp16 accumulator) on e4m3 q / k equals the F8 PV core on the same values dequantized to
-  fp16 up to the score accumulation order (mean |difference| tiny; single elements move by one e4m3 step of P);
+- the F8QK core (S += Q K^T as one m64n128k32 e4m3 wgmma, fp16 accumulator) on e4m3 q / k equals the F8 PV core on the same values
+  dequantized to fp16 up to the score accumulation order (mean |difference| tiny; single elements move by one e4m3 step of P);
 - the product-1 per-head scale (q / sq, k * sq) and its refusal when q / k do not both fit;
-- the module: front-made e4m3 q / k agree with the torch pass, the update error stays inside the e4m3 band, no NaN, no overflow on in-range inputs.
+- the module: front-made e4m3 q / k agree with the torch pass, the update
+  error stays inside the e4m3 band, no NaN, no overflow on in-range inputs.
 """
 
 from __future__ import annotations

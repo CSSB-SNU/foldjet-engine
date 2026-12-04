@@ -1,5 +1,6 @@
 // sm80_common.cuh -- PTX helpers of the A100 (sm_80) attention kernels: cp.async, ldmatrix,
-// mma.sync m16n8k16 bf16 -> fp32 and the small arithmetic statements (a copy of the TriangleAttention family's header: every kernel family owns its own).
+// mma.sync m16n8k16 bf16 -> fp32 and the small arithmetic statements (a copy
+// of the TriangleAttention family's header: every kernel family owns its own).
 #pragma once
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -61,7 +62,8 @@ DEVI void sts64(uint32_t a, uint2 v) { asm volatile("st.shared.v2.u32 [%0], {%1,
 DEVI uint4 lds128(uint32_t a) {
   uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a)); return v;
 }
-DEVI uint4 lds128_ro(uint32_t a) {   // a shared-memory load of read-only data: not volatile, so the compiler may schedule it ahead of the mma it feeds
+DEVI uint4 lds128_ro(uint32_t a) {   // a shared-memory load of read-only data: not volatile, so
+                                     // the compiler may schedule it ahead of the mma it feeds
   uint4 v; asm("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a)); return v;
 }
 DEVI uint4 ldg128(const void* p) { return __ldg(reinterpret_cast<const uint4*>(p)); }

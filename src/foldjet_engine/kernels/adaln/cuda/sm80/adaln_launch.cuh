@@ -9,7 +9,8 @@
 
 namespace adl {
 
-// a persistent kernel over tiles of 16 rows: one CTA of G::NW warps per G::MINB per SM at most, tiles dealt round-robin to the warps (the kernel loops over them)
+// a persistent kernel over tiles of 16 rows: one CTA of G::NW warps per G::MINB per
+// SM at most, tiles dealt round-robin to the warps (the kernel loops over them)
 template <class G, typename K, typename Pm>
 void launch_persistent(K kernel, const Pm& p, int64_t ntile, cudaStream_t st, int minb = -1) {
   C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, G::SMEM));

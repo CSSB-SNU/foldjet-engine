@@ -1,17 +1,20 @@
-// tail_fwd.cuh -- the ProteinMPNN encoder edge tail on the A100 (sm_80), forward: the whole chain of the Triton path in one kernel (its rounding points; rn = round to bf16)
+// tail_fwd.cuh -- the ProteinMPNN encoder edge tail on the A100 (sm_80), forward: the
+// whole chain of the Triton path in one kernel (its rounding points; rn = round to bf16)
 //
 //   pre   = rn(rn(query[g] + rn(edge W1e^T)) + neighbor[idx])         act1 = rn(gelu(pre))
 //   hid   = rn(act1 W2^T + b2)                                         act2 = rn(gelu(hid))
 //   upd   = rn(act2 W3^T + b3)         dropped = rn(keep ? upd / (1 - p) : 0)        values = rn(edge + dropped)
 //   out   = rn(layer_norm(values) * gamma + beta)                      statistics in fp32 over the 128 channels
 //
-// A persistent CTA per SM of NW warps; the three 128 x 128 weights (96 KiB, the packed image of pack.cuh) stay in shared memory for the CTA's life and every warp runs its own loop over
-// tiles of 16 rows (no CTA barrier after the prologue).  A row's edge, query and gathered neighbour vectors go straight from global memory into the A fragments / epilogue operands
-// (16-byte loads: the f1 permutation of common.cuh), each product's accumulators become the next product's A fragments in registers, and the epilogues write 16-byte vectors straight
-// from the registers.  Every product is computed in two halves of 64 output channels (32 accumulator registers; the A fragments are read twice), which is what keeps the kernel under
-// 170 registers.  With SAVE (training) the kernel also writes the backward's operands: act1 / act2 (the GELU outputs, bf16: the weight-gradient operands), d1 / d2 (the GELU derivatives at pre /
-// hid, fp16: the chain backward multiplies by them, so neither GELU is evaluated again), values, the row statistics and the packed dropout decisions (one 32-bit word
-// per row and quad lane, bit 8 a + 2 s + e of the thread's channel 32 a + 8 q + 2 s + e).
+// A persistent CTA per SM of NW warps; the three 128 x 128 weights (96 KiB, the packed image of pack.cuh) stay in shared memory for the
+// CTA's life and every warp runs its own loop over tiles of 16 rows (no CTA barrier after the prologue).  A row's edge, query and gathered
+// neighbour vectors go straight from global memory into the A fragments / epilogue operands (16-byte loads: the f1 permutation of
+// common.cuh), each product's accumulators become the next product's A fragments in registers, and the epilogues write 16-byte vectors
+// straight from the registers.  Every product is computed in two halves of 64 output channels (32 accumulator registers; the A fragments
+// are read twice), which is what keeps the kernel under 170 registers.  With SAVE (training) the kernel also writes the backward's
+// operands: act1 / act2 (the GELU outputs, bf16: the weight-gradient operands), d1 / d2 (the GELU derivatives at pre / hid, fp16: the chain
+// backward multiplies by them, so neither GELU is evaluated again), values, the row statistics and the packed dropout
+// decisions (one 32-bit word per row and quad lane, bit 8 a + 2 s + e of the thread's channel 32 a + 8 q + 2 s + e).
 #pragma once
 #include "common.cuh"
 
@@ -30,15 +33,17 @@ struct TailFwdParams {
   float2* stats;                 // [rows] (mean, rstd) or nullptr
   uint32_t* keep;                // [rows][4] or nullptr
   int rows, K;
-  int row_base;                  // global index of this launch's first row (the dropout counter is keyed by the row of the whole tensor: a chunk of a replayed forward draws the same decisions)
+  int row_base;                  // global index of this launch's first row (the dropout counter is keyed by the row
+                                 // of the whole tensor: a chunk of a replayed forward draws the same decisions)
   float eps, scale;              // scale = 1 / (1 - p)
   uint32_t thr;                  // keep threshold of the draw
 };
 
-// acc = A . W^T for 8 n tiles (64 output channels) of one packed weight tile (``base`` = the tile's address + 16384 h for half h): kb = 32-channel groups of k, n tiles in groups of 4 so a
-// dependent mma is 4 issues away
+// acc = A . W^T for 8 n tiles (64 output channels) of one packed weight tile (``base`` = the tile's address + 16384 h for half h): kb =
+// 32-channel groups of k, n tiles in groups of 4 so a dependent mma is 4 issues away
 DEVI void gemm_half(float (&acc)[8][4], const uint32_t (&a)[8][4], uint32_t base, const uint32_t (&wq)[4]) {
-  // the B fragments of group (kb, n4) are loaded one group ahead of the mma that use them (the loads are volatile: they stay where they are written)
+  // the B fragments of group (kb, n4) are loaded one group ahead of the mma
+  // that use them (the loads are volatile: they stay where they are written)
   uint4 bc[4], bn[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) bc[j] = lds128(base + j * 2048 + wq[0]);
@@ -120,7 +125,8 @@ __global__ void __launch_bounds__(NW * 32, 1) tail_fwd_kernel(const TailFwdParam
           a[2 * kb + 1][hh] = e[hh][kb].z;  a[2 * kb + 1][2 + hh] = e[hh][kb].w;
         }
     }
-    uint32_t res[2][4][4];                       // the residual (the edge pairs), a copy the compiler merges with the A fragments until they are overwritten
+    uint32_t res[2][4][4];                       // the residual (the edge pairs), a copy the compiler
+                                                 // merges with the A fragments until they are overwritten
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh)
 #pragma unroll

@@ -1,10 +1,11 @@
-// token_dit_train_rows_sm100.cu -- the B200 (sm_100a) build of token_dit_train_rows.cu (2026-11-17). The shared source (the H100 / A100 /
+// token_dit_train_rows_sm100.cu -- the B200 (sm_100a) build of token_dit_train_rows.cu. The shared source (the H100 / A100 /
 // RTX 5090 builds) is included unchanged; its module body becomes a function this file calls, and three entry points are replaced by the
 // B200's own kernels below (same Python names, so the callers do not branch on the card):
 //   pair_bias      one more argument, ``masked``: the value of the masked keys (-inf for the training blocks, -1e30 for the B200 fp32
 //                  inference bias, whose fully masked rows stay finite) -- pair_bias_m_k
 //   train_pack90   UNR (8) 4-element vectors per thread, every vector's loads issued before the first store: one vector per thread made
-//   train_final90  the ~10 M element pack ~10000 short-lived blocks, bound by block turnover (15-18 us) -- train_pack100_k / train_final100_k
+//   train_final90  the ~10 M element pack ~10000 short-lived blocks, bound by block turnover (15-18 us) -- train_pack100_k /
+//   train_final100_k
 //   unfold_lnw     the cond-LN weight gradients as per-block partial rows added in block order (the shared kernel adds them with float
 //                  atomics: RoseTTAFold3's ln_cond gradients differed run to run) -- unfold_lnw100_k / lnw_reduce100_k
 #include <torch/extension.h>
@@ -288,7 +289,7 @@ void unfold_lnw100(at::Tensor dwn, at::Tensor ws1, at::Tensor wb1, at::Tensor ws
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ---- the final gradients split by their producers (2026-11-17, part 3): a captured training step ran the cond-LN weight partials,
+// ---- the final gradients split by their producers: a captured training step ran the cond-LN weight partials,
 // the partial-row reductions and ONE final kernel (a copy of every weight gradient into its leaf, ~57 MB at d 768) as a 25 us tail
 // after the last row pass. The weight-gradient GEMMs now write their leaves themselves; what remains runs beside the chain:
 //   final_lnw100     the four cond-AdaLN weight leaves dW = dWn diag(w) (straight into their leaves) and the cond-LN weight partial rows
@@ -319,7 +320,8 @@ __global__ void __launch_bounds__(NTC) final_lnw100_k(const float* __restrict__ 
   }
   V4<float>::store(PART + (long)blockIdx.x * DC + col, acc);
 }
-// train_reduce_parts90_k with the lnw partial rows of final_lnw100_k: D / 64 groups (D / 128 per branch) of 4 D / LNW_R / (D / 64) rows each
+// train_reduce_parts90_k with the lnw partial rows of final_lnw100_k: D
+// / 64 groups (D / 128 per branch) of 4 D / LNW_R / (D / 64) rows each
 __global__ void final_reduce100_k(const float* allp, const float* lnp, float* out, float* lout, int rows, int width) {
   const int c = (blockIdx.x * 256 + threadIdx.x) * 4;
   if (c >= width) return;

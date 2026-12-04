@@ -1,9 +1,9 @@
 // pack90.cu — every weight form of the AF3 atom block's row kernels (forward and backward packs) in one launch.
 //
-// The torch expression of the packs (cast / gamma fold / transpose / lane + slot permutations / cat: ~150 small kernels, ~190 us per call at
-// fp32) becomes an index map: out[...] = cast(src[row][col] * scale[col]) with row / col the inverse of the lane permutation (``pcol``, 16 bytes
-// per lane) and, for TF32, of the slot permutation [0 2 4 6 1 3 5 7] of the K axis. Block y = the output tensor; fp32 or bf16 sources (bit j of
-// ``wbf``), tf32 (rounded to nearest, ties away) or bf16 outputs.
+// The torch expression of the packs (cast / gamma fold / transpose / lane + slot permutations / cat: ~150 small kernels, ~190 us per call
+// at fp32) becomes an index map: out[...] = cast(src[row][col] * scale[col]) with row / col the inverse of the lane permutation (``pcol``,
+// 16 bytes per lane) and, for TF32, of the slot permutation [0 2 4 6 1 3 5 7] of the K axis. Block y = the output tensor; fp32 or bf16
+// sources (bit j of ``wbf``), tf32 (rounded to nearest, ties away) or bf16 outputs.
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda_bf16.h>
 #include <stdint.h>

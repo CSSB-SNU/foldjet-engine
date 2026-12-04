@@ -24,7 +24,8 @@ struct CtTailFwdCfg {
   static constexpr int WSC_BYTES = QF_ROWS * 256, CH_BYTES = 3 * 16384, SMEM = WSC_BYTES + 2 * CH_BYTES;
 };
 
-// chunk j = hidden units 64 j .. 64 j + 63: Wa_j and Wb_j (64 rows of 256 B each, natural order, the qf_woff swizzle), Ws_j (128 output rows in the f1 order x 64 hidden units: 128 B rows, sw128)
+// chunk j = hidden units 64 j .. 64 j + 63: Wa_j and Wb_j (64 rows of 256 B each, natural order, the
+// qf_woff swizzle), Ws_j (128 output rows in the f1 order x 64 hidden units: 128 B rows, sw128)
 template <class G>
 ADL_DEVI void tail_load_chunk(const CtTailFwdParams& p, uint32_t stage, int j, int tid) {
   for (int i = tid; i < 64 * 16; i += G::NTHR) {
@@ -50,12 +51,14 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_atom_fwd_kernel(const CtTailFwd
   const uint32_t sbase = smem_u32(smem_raw), swsc = sbase, sring = sbase + G::WSC_BYTES;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
 
-  if (blockIdx.y == 0) load_weight128(swsc, p.wsc, tid, G::NTHR);                                  // the gate weight, once per CTA, in the f1 row order
+  if (blockIdx.y == 0) load_weight128(swsc, p.wsc, tid, G::NTHR);                                  // the gate weight, once per
+                                                                                                   // CTA, in the f1 row order
   cp_async_commit();
   cp_async_wait<0>();
   __syncthreads();
 
-  uint32_t wbq[4];                                                            // B-fragment address of channel chunk kb in row g8 of a group of 8 rows
+  uint32_t wbq[4];                                                            // B-fragment address of channel chunk
+                                                                              // kb in row g8 of a group of 8 rows
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
@@ -80,7 +83,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_atom_fwd_kernel(const CtTailFwd
     uint32_t a[8][4];
     a_from_vec(a, ux);
 
-    float dn[4][4][4];                                                        // z = h Ws^T: group gq of 4 n tiles = channels 32 gq + 8 q4 + 0 .. 7 of rows g8 / g8 + 8
+    float dn[4][4][4];                                                        // z = h Ws^T: group gq of 4 n tiles = channels
+                                                                              // 32 gq + 8 q4 + 0 .. 7 of rows g8 / g8 + 8
 #pragma unroll
     for (int gq = 0; gq < 4; ++gq)
 #pragma unroll
@@ -108,7 +112,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_atom_fwd_kernel(const CtTailFwd
           mma16816(bc[t], a[2 * kb], b2.x, b2.y);
           mma16816(bc[t], a[2 * kb + 1], b2.z, b2.w);
         }
-      uint32_t hf[4][4];                                                      // k step ks of the squeeze = hidden units 16 ks .. 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
+      uint32_t hf[4][4];                                                      // k step ks of the squeeze = hidden units 16 ks ..
+                                                                              // 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         float hv[8];
@@ -122,7 +127,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_atom_fwd_kernel(const CtTailFwd
         hf[ks][0] = pack_bf16(hv[0], hv[1]); hf[ks][1] = pack_bf16(hv[2], hv[3]);
         hf[ks][2] = pack_bf16(hv[4], hv[5]); hf[ks][3] = pack_bf16(hv[6], hv[7]);
       }
-      if (j == 1 && blockIdx.y == 0) {                                                           // the epilogue's operands: requested now, consumed after the squeeze's products
+      if (j == 1 && blockIdx.y == 0) {                                                           // the epilogue's operands: requested now,
+                                                                                                 // consumed after the squeeze's products
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
           const long crow = rok[hh] ? rr[hh] % p.P : 0;

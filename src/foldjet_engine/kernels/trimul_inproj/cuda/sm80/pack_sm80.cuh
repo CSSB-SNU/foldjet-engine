@@ -2,7 +2,8 @@
 // captured CUDA graph repacks after an optimizer step).  One warp per item, fixed-order warp reductions (bit-identical replays):
 //   items [0, 4 CH)          K1 row r: w1 (granule-major 64-row blocks, 0.5 W) and, in training, wdx row r (W unscaled, row-major)
 //   items [4 CH, 4 CH + 128) W_og row c: wg3 = bf16(0.5 W_og diag gamma_in), sg / bg; training: wdx row 4 CH + c, sg_b1 / bg_b1
-//   items [.. + 128)         W_o row c:  wo3 = bf16(0.5 W_o diag gamma_out), so / bo; training: wob1 = bf16(W_o diag gamma_out), so_b1 / bo_b1
+//   items [.. + 128)         W_o row c:  wo3 = bf16(0.5 W_o diag gamma_out), so / bo; training: wob1 = bf16(W_o diag gamma_out), so_b1 /
+//                            bo_b1
 // K1 row order: r = 64 step + 16 nw + n  ->  plane channel oc = 32 step + 8 nw + (n % 8), gate row for n < 8 (left = oc < CH).
 #pragma once
 #include <cuda_bf16.h>
@@ -18,7 +19,8 @@ struct PackParams {
   __nv_bfloat16 *wdx, *wob1;                             // training only (else nullptr): [(4 CH + 128) * 128], [128 * CH]
   float* vec;                                            // [8][128]: so, bo, sg, bg, so_b1, bo_b1, sg_b1, bg_b1
   int CH;
-  int f32;                                               // 1: wl .. wo are fp32 masters (read as float, rounded to bf16 here, as a cast kernel would)
+  int f32;                                               // 1: wl .. wo are fp32 masters (read as float,
+                                                         // rounded to bf16 here, as a cast kernel would)
 };
 
 // one weight element as bf16: the six weights of a call share one dtype, so the branch is warp-uniform

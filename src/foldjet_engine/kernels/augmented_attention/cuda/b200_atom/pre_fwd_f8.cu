@@ -1,4 +1,4 @@
-#define F8 1   // the e4m3 build (agent E, 2026-11-19): pre_fwd.cu's sm_100a half with the F8 sections on; pre_fwd.cu itself is untouched
+#define F8 1   // the e4m3 build: pre_fwd.cu's sm_100a half with the F8 sections on; pre_fwd.cu itself is untouched
 // pre_fwd.cu — the atom DiT block's attention input stage on sm_100a (per row r of M = A N; the bf16 module's rounding points):
 //   xn = rn(LayerNorm(a))  (no affine, eps 1e-5);  x1 = rn(rn(s1 xn) + bi1)   (AdaLN; s1 = rn(sigmoid(sc1)) / bi1 from cond_fwd's mod)
 //   Q = rn(x1 Wq^T + bq);  K = rn(x1 Wk^T);  V = rn(x1 Wv^T);  SG = rn(sigmoid(rn(x1 Wg^T)))   all row-major bf16 [M, 128]; optionally
@@ -12,13 +12,14 @@
 // stored transposed by stmatrix.trans into row-major 128-B-swizzled staging tiles; TMA stores.
 // TMEM: W_p at 64 p (256 columns); accumulator set b at 256 + 128 b, projection p at + 32 p.
 // Cross-attention mode (-DCROSS=1, ``pre_fwd_kv``): the keys and values are projected from a second AdaLN of x1,
-//   xkv = rn(LN(x1) sigmoid(mkv_pre + bs) + mkv_shift)      (mkv [M, 256] = [pre-sigmoid scale | shift]: the K / V modulation GEMM's output)
+//   xkv = rn(LN(x1) sigmoid(mkv_pre + bs) + mkv_shift)      (mkv [M, 256] = [pre-sigmoid scale | shift]: the K / V modulation GEMM's
+//                                                           output)
 //   K = rn(xkv Wk^T);  V = rn(xkv Wv^T)
 // (-DPARALLEL=1: AlphaFold 3's xkv = LN(a) sigmoid(mkv_pre + bs) + mkv_shift, the raw atoms' statistics reused)
-// computed from the registers that hold x1 (a second LayerNorm over the same eight threads), written to its own staging tile (the B operand of
-// the K / V projections; saved for the backward when ``save``). Q and G read the x1 tile as before. Input stages are 40 KB (a | s1 | bi1 | mkv)
-// so two (NI = 2) fit beside the x1 / xkv rings (3 tiles each) and the outputs; (NI = 3 needs a two-deep xkv ring, whose extra wait on
-// the previous tile's store cost 30 %: 167 us against 130 at 196608 rows.)
+// computed from the registers that hold x1 (a second LayerNorm over the same eight threads), written to its own staging tile (the B operand
+// of the K / V projections; saved for the backward when ``save``). Q and G read the x1 tile as before. Input stages are 40 KB (a | s1 | bi1
+// | mkv) so two (NI = 2) fit beside the x1 / xkv rings (3 tiles each) and the outputs; (NI = 3 needs a two-deep xkv ring, whose extra wait
+// on the previous tile's store cost 30 %: 167 us against 130 at 196608 rows.)
 // mrows: the rows of the conditioning tables (mod, mkv): M, or N when the samples share one conditioning (table row = r % mrows)
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
@@ -28,8 +29,9 @@ using namespace s100;
 #define RMS 0                              // ESMFold2: RMSNorm statistics (the K / V AdaLN's scale raw, identity-centred by its bias)
 #endif
 #ifndef RAWSC
-#define RAWSC 0                            // ESMFold2 inference (with RMS): the AdaLN as its reference module computes it, ((1 + s) x_n + b) in fp32
-#endif                                     // and ONE rounding; the table holds the raw s (bias 0), not rn(1 + s) (which costs s its low bits)
+#define RAWSC 0                            // ESMFold2 inference (with RMS): the AdaLN as its reference module computes it, ((1 + s) x_n +
+#endif                                     // b) in fp32 and ONE rounding; the table holds the raw s (bias 0), not rn(1 + s) (which costs s
+                                           // its low bits)
 
 #ifndef DIAG
 #define DIAG 0
@@ -41,37 +43,43 @@ using namespace s100;
 #define PARALLEL 0                         // CROSS: the K / V AdaLN normalises the raw atoms a (AlphaFold 3) instead of x1 (Protenix)
 #endif
 #ifndef KQLN
-#define KQLN 0                             // RoseTTAFold3 (B200 variant path, 2026-11-17): the affine LayerNorm of the flat q and of the flat k
-#endif                                     // (over all 128 channels, eps kq_eps, weights KQ = [wq | bq | wk | bk] fp32 [4][128]) after their
-                                           // projections, on the staged output rows; ``save``: the raw projections q | k to QKR [M, 256] bf16
+#define KQLN 0                             // RoseTTAFold3 (B200 variant path): the affine LayerNorm of the flat q and of the flat k
+#endif                                     // (over all 128 channels, eps kq_eps, weights KQ = [wq | bq | wk | bk] fp32 [4][128]) after
+                                           // their projections, on the staged output rows; ``save``: the raw projections q | k to QKR [M,
+                                           // 256] bf16
 #ifndef QKROPE
-#define QKROPE 0                           // ESMFold2 inference (with CROSS / RMS; round 3 part 4, 2026-11-17): the per-head q / k RMSNorm (eps
-#endif                                     // QEPS, weights QWQ / QWK [32]) and the rotary (tables QCS / QSN fp32 [QN, 16], row r is atom r % QN) on the
-                                           // staged Q / K rows when not ``save`` -- lesm.cu local_esm_qkrope's arithmetic, one launch fewer
+#define QKROPE 0                           // ESMFold2 inference (with CROSS / RMS): the per-head q / k RMSNorm (eps
+#endif                                     // QEPS, weights QWQ / QWK [32]) and the rotary (tables QCS / QSN fp32 [QN, 16], row r is atom r
+                                           // % QN) on the staged Q / K rows when not ``save`` -- lesm.cu local_esm_qkrope's arithmetic, one
+                                           // launch fewer
 #ifndef QKSAVE
-#define QKSAVE 0                           // ESMFold2 training (with QKROPE; round 3 part 7, 2026-11-17): ``save`` stores the raw projections q | k to
-#endif                                     // QKR [M, 256] bf16 (the q / k norm backward reads them), then normalises and rotates as in inference
+#define QKSAVE 0                           // ESMFold2 training (with QKROPE): ``save`` stores the raw projections q | k to
+#endif                                     // QKR [M, 256] bf16 (the q / k norm backward reads
+                                           // them), then normalises and rotates as in inference
 #ifndef PF
-#define PF 0                               // B200 variant path, round 3b (2026-11-17): warp 3 prefetches this CTA's first input tile into L2 at the
-#endif                                     // start (a hint: under the previous kernel, before griddepcontrol.wait); PFP = the tensor's base (null: off)
+#define PF 0                               // B200 variant path: warp 3 prefetches this CTA's first input tile into L2 at the
+#endif                                     // start (a hint: under the previous kernel, before
+                                           // griddepcontrol.wait); PFP = the tensor's base (null: off)
 #ifndef ADA1
-#define ADA1 0                             // x1 = rn(s1 LN(a) + bi1) with ONE rounding (the bf16-autocast reference keeps the LayerNorm and the AdaLN's
-#endif                                     // products in fp32; B200 round 3b, 2026-11-17)
+#define ADA1 0                             // x1 = rn(s1 LN(a) + bi1) with ONE rounding (the bf16-autocast reference keeps the LayerNorm and
+#endif                                     // the AdaLN's products in fp32; B200)
 #ifndef EB
-#define EB 0                               // round 3 part 12 (2026-11-18): the windowed pair bias (lbias.cu local_bias_fwd's arithmetic, row for row)
-#endif                                     // made by this launch's compute warps BEFORE their first tile -- the time they otherwise wait for
-                                           // the conditioning tables: CTA b takes rows [ER b / G, ER (b + 1) / G) of EZ [ER, 16] bf16 -> EBIAS
-                                           // [4, ER] fp32. EZ / EWB / EG are complete before the chain's first launch (the caller's contract,
-                                           // as local_bias_fwd_f32_early's); EBIAS is a fresh buffer the dependents read after their wait.
+#define EB 0                               // the windowed pair bias (lbias.cu local_bias_fwd's arithmetic, row for row)
+#endif                                     // made by this launch's compute warps BEFORE their first tile -- the time they otherwise wait
+                                           // for the conditioning tables: CTA b takes rows [ER b / G, ER (b + 1) / G) of EZ [ER, 16] bf16
+                                           // -> EBIAS [4, ER] fp32. EZ / EWB / EG are complete before the chain's first launch (the
+                                           // caller's contract, as local_bias_fwd_f32_early's); EBIAS is a fresh buffer the dependents read
+                                           // after their wait.
 #ifndef F8ABL
 #define F8ABL 0
 #endif
 #ifndef F8
-#define F8 0                               // FP8 (agent E, 2026-11-19; opt-in, inference only, ``save`` = 0): the projections on tcgen05 kind::f8f6f4.
-#endif                                     // x1 (and the K / V AdaLN's xkv) leave the AdaLN threads as e4m3 with a dynamic per-row scale (row max / 448,
-                                           // the 8 threads of a row reduce it), the weights are e4m3 with a static per-output-channel scale (SW fp32
-                                           // [512]) and the K axis permuted so that thread ak's 16 channels are the 16-B chunk ak of the 128-B row;
-                                           // the epilogue multiplies the accumulator by sx[row] sw[channel] in fp32 before the bias / sigmoid.
+#define F8 0                               // FP8 (opt-in, inference only, ``save`` = 0): the projections on tcgen05 kind::f8f6f4.
+#endif                                     // x1 (and the K / V AdaLN's xkv) leave the AdaLN threads as e4m3 with a dynamic per-row scale
+                                           // (row max / 448, the 8 threads of a row reduce it), the weights are e4m3 with a static
+                                           // per-output-channel scale (SW fp32 [512]) and the K axis permuted so that thread ak's 16
+                                           // channels are the 16-B chunk ak of the 128-B row; the epilogue multiplies the accumulator by
+                                           // sx[row] sw[channel] in fp32 before the bias / sigmoid.
 #ifndef NI
 #define NI (CROSS ? 2 : 4)
 #endif
@@ -84,7 +92,8 @@ constexpr int T_ = 2 * KBLK;                                               // [3
 // outputs (Q | K | V | G) x 2, freed when the TMA stores have read them
 constexpr int IST = (CROSS ? 5 : 3) * T_, O_IN = 0, O_X = NI * IST, O_XK = O_X + 3 * T_, O_O = O_XK + (CROSS ? 3 : 0) * T_, OST = 4 * T_;
 constexpr int O_BAR = O_O + 2 * OST;
-constexpr int O_SX = O_BAR + 768;                                          // F8: the row scales, [3 x-ring slots][xa | xkv][32] fp32 (768 B)
+constexpr int O_SX = O_BAR + 768;                                          // F8: the row scales, [3 x-ring
+                                                                           // slots][xa | xkv][32] fp32 (768 B)
 constexpr int SMEM = O_BAR + 256 + ((EB || F8) ? 512 : 0) + (F8 ? 768 : 0);   // (EB: the bias weights at O_BAR + 256)
 static_assert(SMEM <= 232448, "shared memory");
 static_assert(O_BAR >= 4 * 32768, "the weight units stage through the rings");
@@ -97,8 +106,8 @@ DEVI uint32_t cvt_e4m3x2(float x0, float x1) {
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(x1), "f"(x0));
   return r;
 }
-// the 16 channels (bf16x2 words w[2][4], channel 8 kb + 2 e + {0, 1}) of a thread -> 16 e4m3 bytes with the row's scale: the eight threads of the
-// row (lanes ^ 1, 2, 4) share the row maximum m; sc = m / 448 is the dequantisation factor (1 for an all-zero row)
+// the 16 channels (bf16x2 words w[2][4], channel 8 kb + 2 e + {0, 1}) of a thread -> 16 e4m3 bytes with the row's scale: the eight threads
+// of the row (lanes ^ 1, 2, 4) share the row maximum m; sc = m / 448 is the dequantisation factor (1 for an all-zero row)
 DEVI uint4 quant_row16(const uint32_t (&w)[2][4], float& sc) {
 #if F8ABL
   sc = 1.f;
@@ -132,7 +141,8 @@ DEVI float sigm_x(float x) { return RMS ? x : __fdividef(1.f, 1.f + __expf(-x));
 DEVI float rnb(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 DEVI uint32_t bmul2(uint32_t a, uint32_t b) { uint32_t r; asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
 DEVI uint32_t badd2(uint32_t a, uint32_t b) { uint32_t r; asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
-// 16 lanes x 32 columns, the mma-accumulator fragment: r[4m + 0, 1] = lane t / 4, columns 8 m + 2 (t % 4) + {0, 1}; r[4m + 2, 3] = lane 8 + t / 4
+// 16 lanes x 32 columns, the mma-accumulator fragment: r[4m + 0, 1] = lane
+// t / 4, columns 8 m + 2 (t % 4) + {0, 1}; r[4m + 2, 3] = lane 8 + t / 4
 DEVI void tmem_ld16x256b4(uint32_t taddr, uint32_t (&r)[16]) {
   asm volatile("tcgen05.ld.sync.aligned.16x256b.x4.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), "=r"(r[8]), "=r"(r[9]), "=r"(r[10]),
@@ -151,8 +161,8 @@ DEVI void tmem_ld16x256b2(uint32_t taddr, uint32_t (&r)[8]) {
 DEVI float eb_param(const void* p, int i, int bf) {
   return bf ? __uint_as_float((uint32_t)reinterpret_cast<const unsigned short*>(p)[i] << 16) : reinterpret_cast<const float*>(p)[i];
 }
-// the pair bias rows of this CTA (EB above): lbias.cu's load_row / normalise / head sums, statement for statement (the same bits), 4 rows of
-// a thread in flight; ct = the compute thread 0..255
+// the pair bias rows of this CTA (EB above): lbias.cu's load_row / normalise / head sums, statement for statement (the same bits), 4 rows
+// of a thread in flight; ct = the compute thread 0..255
 DEVI void eb_rows(const __nv_bfloat16* __restrict__ z, const void* __restrict__ wb, const void* __restrict__ gamma, float* __restrict__ bias,
                   int rows, float eps, int bf, int ct, float* scr) {
   float* sw = scr;
@@ -365,7 +375,8 @@ atom_pre_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constant
 #pragma unroll
     for (int i = 0; i < 4; ++i) bq[i] = __ldg(BQ + lb + 8 * i + (lane >> 2));
     const uint32_t fj = (uint32_t)(16 * wg + 8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
-    float bsr[16];                                                         // the K / V AdaLN's scale bias at this thread's channels 64 kb + 8 ak + e
+    float bsr[16];                                                         // the K / V AdaLN's scale bias at this
+                                                                           // thread's channels 64 kb + 8 ak + e
 #pragma unroll
     for (int i = 0; i < 16; ++i) bsr[i] = CROSS ? __ldg(BS + 64 * (i >> 3) + 8 * ak + (i & 7)) : 0.f;
     auto xphase = [&](int T) {
@@ -430,7 +441,8 @@ atom_pre_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constant
         if (ak == 0) reinterpret_cast<float*>(sm + O_SX)[xb * 64 + ar] = sc;
       }
 #endif
-      if (CROSS) {                                                         // xkv = LN(x1) sigmoid(pre + bs) + shift, from the x1 just rounded
+      if (CROSS) {                                                         // xkv = LN(x1) sigmoid(pre + bs) +
+                                                                           // shift, from the x1 just rounded
         float y[16];                                                       // (PARALLEL: LN(a), the statistics above)
 #if PARALLEL
 #pragma unroll

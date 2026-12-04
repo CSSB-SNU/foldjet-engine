@@ -168,7 +168,8 @@ class GatedInferenceCore:
     ``bias`` the hoisted ``[n_blocks H, L, L]`` (block ``b`` = rows ``[b H, b H + H)``), pre-scaled by log2 e with ``-inf`` on masked keys; q is
     pre-scaled by sm_scale log2 e (the runner folds both into the weights), so the kernel's scales are 1."""
 
-    #: the runner reads this to tell the A100 cores (q | k | v | g column blocks, the product written over q) from the sm_100a ones (fp32: q | k | g and v^T)
+    #: the runner reads this to tell the A100 cores (q | k | v | g column blocks, the product written over q) from the sm_100a ones (fp32: q
+    #: | k | g and v^T)
     ampere = True
 
     def __init__(self, index: int, dtype: torch.dtype, heads: int, head_dim: int):
@@ -423,11 +424,13 @@ def backward(
     return dq, dk, dv, db
 
 
-# ------------------------------------------------------------------------------------------------- the attention module's core (any head dim of HEAD_DIMS)
+# ------------------------------------------------------------------------------------------------- the attention module's core (any head
+# dim of HEAD_DIMS)
 #: head dims the plain-epilogue kernels are instantiated for: 32 (the atom DiT: 4 heads) and 48 (the token DiT: 16 heads)
 HEAD_DIMS = (32, 48, 64)
 _MODE_PLAIN, _MODE_PGATE = 2, 3
-#: the pair bias of the atom width: 16 pair channels, 4 heads of 32 (``aux_sm80.cuh``); a masked or padded key's bias is this in natural units (bf16 -9984)
+#: the pair bias of the atom width: 16 pair channels, 4 heads of 32 (``aux_sm80.cuh``); a masked or padded key's bias is this in natural
+#: units (bf16 -9984)
 PAIR_C, PAIR_H, PAIR_HD, MASKED_BIAS = 16, 4, 32, -1e4
 
 
@@ -942,7 +945,8 @@ def pair_bias_backward(
     return dz, (dw * bias_weight.float()).sum(0), dw * ln_weight.float()[None]
 
 
-# ------------------------------------------------------------------------------------------------- fp32 operands on the TF32 tensor cores (``ops_tf32.cu``)
+# ------------------------------------------------------------------------------------------------- fp32 operands on the TF32 tensor cores
+# (``ops_tf32.cu``)
 #: head dims the TF32 kernels are instantiated for
 TF32_HEAD_DIMS = (32, 48)
 #: head dims of the module-level TF32 core (``tf32_forward`` / ``tf32_backward``; the gated inference core keeps TF32_HEAD_DIMS)

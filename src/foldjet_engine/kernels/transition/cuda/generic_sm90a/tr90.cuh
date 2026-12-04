@@ -73,8 +73,8 @@ __device__ __forceinline__ float sigmoidf_(float x) { return rcpf(1.f + ex2f(-1.
 
 // bf16 outputs are staged through shared memory and written by TMA: a thread's wgmma fragment holds 2 contiguous bf16 (4 B), a quad of
 // threads 16 B of a row -- half a DRAM sector per store, which costs 5x the kernel on the gate stage.  A [64 rows][64 cols] bf16 block is
-// 8 KB in the layout of a {64, 64} TMA box with SWIZZLE_128B (16-byte chunk ^= row & 7, conflict-free for the fragment writes).  fp32 / TF32
-// outputs write 8 B per thread = a whole 32 B sector per quad, and are stored directly.
+// 8 KB in the layout of a {64, 64} TMA box with SWIZZLE_128B (16-byte chunk ^= row & 7, conflict-free for the fragment writes).  fp32 /
+// TF32 outputs write 8 B per thread = a whole 32 B sector per quad, and are stored directly.
 __device__ __forceinline__ uint32_t stg_addr(uint32_t base, int blk, int r, int c) {   // c: even column inside the 64-wide block
   const uint32_t cb = (uint32_t)c * 2;
   return base + blk * 8192 + r * 128 + ((((cb >> 4) ^ (r & 7)) << 4) | (cb & 15));
@@ -197,7 +197,8 @@ gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ CUte
       fence_regs(acc); wgmma_fence();
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
-        if (BT) mmaT<BN>(acc, dsc(a0 + ks * 32), smem_desc(b0 + ks * 2048, 8192, 1024, 1));   // MN-major B: LBO = 64-column chunk, SBO = 8 K rows
+        if (BT) mmaT<BN>(acc, dsc(a0 + ks * 32), smem_desc(b0 + ks * 2048, 8192, 1024, 1));   // MN-major B: LBO = 64-column
+                                                                                              // chunk, SBO = 8 K rows
         else mma<T, BN>(acc, dsc(a0 + ks * 32), dsc(b0 + ks * 32));
       }
       wgmma_commit();
@@ -514,7 +515,8 @@ ln_fwd_kernel(const T* __restrict__ x, const float* __restrict__ gamma, const fl
 
 // LayerNorm backward + residual from the saved statistics: xhat = x rstd - c1, wdy = gamma dxn,
 //   dx = rstd (wdy - mean(wdy) - xhat mean(wdy xhat)) + dy;  dgamma += dxn xhat;  dbeta += dxn.
-// dxn is [M][D] in the activation dtype.  Persistent blocks of 8 warps; per-block partial dgamma / dbeta [gridDim.x][D] (deterministic, summed by the caller).
+// dxn is [M][D] in the activation dtype.  Persistent blocks of 8 warps; per-block
+// partial dgamma / dbeta [gridDim.x][D] (deterministic, summed by the caller).
 template <typename T, int PER>
 __global__ void __launch_bounds__(256)
 ln_bwd_kernel(const T* __restrict__ dxn, const T* __restrict__ x, const T* __restrict__ dy, const float* __restrict__ rstd,
@@ -588,8 +590,8 @@ namespace tr90 {
 // ------------------------------------------------------------------------------------------------------------------------------
 // Backward weight prep, one launch: wst = Ws^T [HID][D], wabt = [Wa;Wb]^T [D][2 HID] (the K-major B operands of the gate and d_xn
 // GEMMs) and, for fp32 activations, TF32-rounded copies of Wa / Wb (the gate's B operands; every output is rounded to nearest TF32).
-// 32x32 tiles through shared memory, blockIdx.z picks the job (bit z of `mask` enables it): 0 wst, 1 wabt left half (Wa), 2 wabt right half (Wb),
-// 3 / 4 / 5 copies of Wa / Wb / Ws (rounded when `round`).
+// 32x32 tiles through shared memory, blockIdx.z picks the job (bit z of `mask` enables it): 0 wst, 1 wabt left half (Wa), 2 wabt right half
+// (Wb), 3 / 4 / 5 copies of Wa / Wb / Ws (rounded when `round`).
 template <typename T>
 __global__ void __launch_bounds__(256)
 prep_bwd_kernel(const T* __restrict__ wa, const T* __restrict__ wb, const T* __restrict__ ws, T* __restrict__ wst, T* __restrict__ wabt,

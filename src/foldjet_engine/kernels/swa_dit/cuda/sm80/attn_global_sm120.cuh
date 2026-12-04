@@ -1,12 +1,14 @@
-// attn_global_sm120.cuh -- the RTX 5090 (sm_120a) forward of the SWA atom DiT block's GLOBAL attention (every key j < seqused, no window), inference (no lse).
+// attn_global_sm120.cuh -- the RTX 5090 (sm_120a) forward of the SWA atom DiT
+// block's GLOBAL attention (every key j < seqused, no window), inference (no lse).
 //
 //   o[i] = softmax_j( scale q_i . k_j ) v_j       over 0 <= j < seqused, per (sample n, head h); a query i >= seqused writes 0
 //
-// Why: PyTorch's bundled FlashAttention-2 (hdim 32, 128 x 128 tiles, 4 warps) is what the composed block called for a global window; on the RTX 5090 it runs at ~85 TFLOPs
-// (156 us for N 1, S 5120) and needs token-major Q / K / V copies (a transpose each).  Here: head-major [N][H][S][32] planes read as they are, an FA2-style online
-// softmax over 64-key blocks on mma.sync m16n8k16 (the operand layouts of attn_fwd_sm80.cuh), and the keys SPLIT over two warps of a CTA: a CTA = 4 query groups (16 queries
-// each, 64 queries) x 2 key halves (the odd / even 64-key blocks of every 128-key stage), merged through shared memory at the end.  A call of N 1, S 5120 has
-// 4 x 5120 / 16 = 1280 query groups for 170 SMs (7.5 warps an SM); the split doubles the warps that hide the mma / exp latency.
+// Why: PyTorch's bundled FlashAttention-2 (hdim 32, 128 x 128 tiles, 4 warps) is what the composed block called for a global window; on the
+// RTX 5090 it runs at ~85 TFLOPs (156 us for N 1, S 5120) and needs token-major Q / K / V copies (a transpose each).  Here: head-major
+// [N][H][S][32] planes read as they are, an FA2-style online softmax over 64-key blocks on mma.sync m16n8k16 (the operand layouts of
+// attn_fwd_sm80.cuh), and the keys SPLIT over two warps of a CTA: a CTA = 4 query groups (16 queries each, 64 queries) x 2 key halves (the
+// odd / even 64-key blocks of every 128-key stage), merged through shared memory at the end.  A call of N 1, S 5120 has 4 x 5120 / 16 =
+// 1280 query groups for 170 SMs (7.5 warps an SM); the split doubles the warps that hide the mma / exp latency.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -177,9 +179,12 @@ __global__ void __launch_bounds__(AG_NW * 32, 2) attn_global_fwd_kernel(const At
 
 // ======================================================================================================== backward
 // For a query i and a key j < seqused (training; lse from the forward above, D_i = rowsum(dO_i o_i) from the out-projection backward):
-//   p_ij = exp(scale q_i . k_j - lse_i),  dp_ij = dO_i . v_j,  ds_ij = rn(p_ij (dp_ij - D_i)),   dQ_i = scale sum_j ds_ij k_j,  dK_j = scale sum_i ds_ij q_i,  dV_j = sum_i rn(p_ij) dO_i
-// (the statements and rounding points of attn_bwd_sm80.cuh, without a band).  Both kernels split the streamed operand over two warps of a CTA like the forward (4 row groups x 2 halves of every 128-row stage)
-// and merge through shared memory.  Q, K, V, dQ, dK, dV are head-major [N][H][S][32] planes, dO is [N S][128].
+//   p_ij = exp(scale q_i . k_j - lse_i),  dp_ij = dO_i . v_j,  ds_ij = rn(p_ij (dp_ij - D_i)),   dQ_i = scale sum_j ds_ij k_j,  dK_j =
+//                                                                                                scale sum_i ds_ij q_i,  dV_j = sum_i
+//                                                                                                rn(p_ij) dO_i
+// (the statements and rounding points of attn_bwd_sm80.cuh, without a band).  Both kernels split the streamed operand over two warps of a
+// CTA like the forward (4 row groups x 2 halves of every 128-row stage) and merge through shared memory.  Q, K, V, dQ, dK, dV are
+// head-major [N][H][S][32] planes, dO is [N S][128].
 struct AttnGBwdParams {
   const __nv_bfloat16 *q, *k, *v, *d_o;
   const float *lse, *dvv;       // [N][H][S]
@@ -305,7 +310,8 @@ __global__ void __launch_bounds__(AG_NW * 32, 2) attn_global_bwd_dq_kernel(const
   }
 }
 
-// keys on the rows: a CTA = 4 warps x 16 keys = 64 keys, the queries streamed in stages of 128 (Q | dO rows, lse, D) with the two halves of a stage on the two warp halves
+// keys on the rows: a CTA = 4 warps x 16 keys = 64 keys, the queries streamed in stages
+// of 128 (Q | dO rows, lse, D) with the two halves of a stage on the two warp halves
 constexpr int AGB_STAGE = 2 * AG_STAGE_ROWS * AG_KP + 2 * AG_STAGE_ROWS * 4, AGB_SMEM = 2 * AGB_STAGE;
 static_assert(AGB_SMEM >= AG_NQ * 32 * 33 * 4, "the merge buffer reuses the stages");
 

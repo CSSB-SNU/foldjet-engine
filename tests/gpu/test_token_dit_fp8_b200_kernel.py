@@ -1,4 +1,5 @@
-"""B200 e4m3 expand + SwiGLU kernel (``gemm_swiglu_f8_sm100.cu``) and the quantising row passes on sm_100a: against a torch reference on the SAME e4m3 operands."""
+"""B200 e4m3 expand + SwiGLU kernel (``gemm_swiglu_f8_sm100.cu``) and the quantising
+row passes on sm_100a: against a torch reference on the SAME e4m3 operands."""
 
 import pytest
 import torch

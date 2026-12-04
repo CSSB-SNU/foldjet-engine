@@ -934,8 +934,10 @@ class AdaLNTrainFn(torch.autograd.Function):
         ctx.with_cond = with_cond
         if with_stream or with_cond:
             ctx.set_materialize_grads(False)
-            # (y, x, cond): the extra outputs ARE x and cond (views), for a caller that adds x to something downstream (a residual) and / or feeds
-            # cond to another consumer. Their gradients arrive in THIS backward and join dx inside `_bwd_x` and dcond inside the cond LayerNorm
+            # (y, x, cond): the extra outputs ARE x and cond (views), for a caller that adds x to something downstream (a residual) and / or
+            # feeds
+            # cond to another consumer. Their gradients arrive in THIS backward and join dx inside `_bwd_x` and dcond inside the cond
+            # LayerNorm
             # backward, so autograd never runs the add of the two paths into x or into cond.
             outs = [y.reshape(orig_x_shape)]
             if with_stream:
@@ -1009,7 +1011,8 @@ class AdaLNTrainFn(torch.autograd.Function):
             if dcx is not None:
                 dcond = dcond + dcx
         else:
-            # fp32 (TF32): the "nn" cuBLAS kernel (right operand N-contiguous) is the slower one; a K-major copy of the (small) weight takes the "nt" kernel
+            # fp32 (TF32): the "nn" cuBLAS kernel (right operand N-contiguous) is the slower one; a K-major copy of the (small) weight takes
+            # the "nt" kernel
             w_dg = w_cat.t().contiguous().t() if D.dtype == torch.float32 else w_cat
             dcond_aff = _mm(D.t(), w_dg)  # cuBLAS dgrad → (M,NC)
             dcond, dlnw, _ = _ln_bwd(

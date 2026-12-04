@@ -1,5 +1,5 @@
-"""The H100 bf16 token DiT step's SwiGLU GEMM operands (``kernels/conditioned_transition/cuda``): the tile choice and the per-64 re-tiling of
-the weight rows (CPU: layout only)."""
+"""The H100 bf16 token DiT step's SwiGLU GEMM operands (``kernels/conditioned_transition/cuda``): the tile choice and the per-64 re-tiling
+of the weight rows (CPU: layout only)."""
 
 from __future__ import annotations
 

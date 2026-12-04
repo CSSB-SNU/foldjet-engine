@@ -317,7 +317,8 @@ transition_sx_gdx(const __grid_constant__ CUtensorMap mdy, const __grid_constant
     tc_fence_after();
     tmem_ld16(trow + (1 - ks) * OW + g * 16, v);               // the partner's half of this block -> its shared memory: staged in
     tmem_wait_ld();                                            // ring stage 0 (free once the products are done), one bulk copy
-#ifdef STA   // (S90) the partner's half straight from the registers into its shared memory, st.async on its barrier (no staging, no bulk copy)
+#ifdef STA   // (S90) the partner's half straight from the registers into its
+             // shared memory, st.async on its barrier (no staging, no bulk copy)
     {
       const uint32_t pr = (uint32_t)(ks ? rank - NBLK : rank + NBLK);
 #pragma unroll

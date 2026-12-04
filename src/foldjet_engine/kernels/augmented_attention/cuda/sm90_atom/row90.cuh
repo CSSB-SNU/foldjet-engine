@@ -1,9 +1,9 @@
 // row90.cuh — building blocks of the H100 atom-block row kernels (wgmma, the A operand from registers; bf16 or TF32).
 //
-// A warp owns 16 rows x 128 columns held as C fragments, f[16][4]: f[nt][0..1] = (row g, cols 8 nt + 2 t, +1), f[nt][2..3] = (row g + 8, same
-// columns), g = lane / 4, t = lane % 4. A C fragment is its own next A operand: bf16 m16n8k16 packs (f[2ks], f[2ks+1]) pairs, TF32 m16n8k8
-// permutes the k slots (slot t -> column 8 nt + 2 t, slot t + 4 -> 8 nt + 2 t + 1) and the B operand follows the same permutation, so no
-// data moves between a GEMM's epilogue and the next GEMM's A operand.
+// A warp owns 16 rows x 128 columns held as C fragments, f[16][4]: f[nt][0..1] = (row g, cols 8 nt + 2 t, +1), f[nt][2..3] = (row g + 8,
+// same columns), g = lane / 4, t = lane % 4. A C fragment is its own next A operand: bf16 m16n8k16 packs (f[2ks], f[2ks+1]) pairs, TF32
+// m16n8k8 permutes the k slots (slot t -> column 8 nt + 2 t, slot t + 4 -> 8 nt + 2 t + 1) and the B operand follows the same permutation,
+// so no data moves between a GEMM's epilogue and the next GEMM's A operand.
 //
 // -DTF32=1: activations are fp32 in memory, every MMA operand is rounded to nearest tf32 (cvt.rna) before the tensor core reads it,
 // weights are rounded once on the host. Otherwise activations are bf16.
@@ -110,8 +110,8 @@ DEVI float round_store(float x) {  // the value a T store followed by a T load w
 
 // ---- 16 x 128 row tile ------------------------------------------------------------------------------------------------------
 // Lane layout: a lane's VEC consecutive columns of a group of GS (= 16 fp32 / 32 bf16, i.e. 16 bytes per lane) sit in TPG = GS / 8
-// consecutive n-tiles of its fragment: tile nt = TPG gp + s, element e (0, 1) of row g (2, 3: row g + 8) <-> column GS gp + VEC t + 2 s + e.
-// Every access of a tile to memory is then one 16-byte vector per row; the weights' K and row axes are permuted the same way when packed
+// consecutive n-tiles of its fragment: tile nt = TPG gp + s, element e (0, 1) of row g (2, 3: row g + 8) <-> column GS gp + VEC t + 2 s +
+// e. Every access of a tile to memory is then one 16-byte vector per row; the weights' K and row axes are permuted the same way when packed
 // (``sm90_atom._lperm``), so the MMA sees the logical order 8 nt + 2 t + e.
 constexpr int GS = 64 / ES, VEC = GS / 4, TPG = GS / 8;
 DEVI int pcol(int nt, int t) { return (nt / TPG) * GS + VEC * t + 2 * (nt % TPG); }  // memory column of tile nt, elements e = 0, 1
@@ -200,8 +200,8 @@ DEVI void col_partial_nt(const float (*v)[4], int nt0, float* red, int warp, int
     }
   }
 }
-// NT tiles of a modulation gradient: per-sample rows (T, dT + row_s) or, for a shared conditioning, accumulated over the CTA's samples in fp32
-// rows (dF + row_a; the CTA owns them, so no atomics: the first sample stores, the later ones add)
+// NT tiles of a modulation gradient: per-sample rows (T, dT + row_s) or, for a shared conditioning, accumulated over the CTA's samples in
+// fp32 rows (dF + row_a; the CTA owns them, so no atomics: the first sample stores, the later ones add)
 template <int NT>
 DEVI void put_nt(const float (*v)[4], T* dT, float* dF, size_t row_s, size_t row_a, int ld, int col, bool shared, bool first, int g, int t) {
   if (!shared) { st_nt<NT, false>(v, dT + row_s * ld, ld, col, g, t); return; }
@@ -307,7 +307,8 @@ constexpr int KSTEPS = 16;   // k8 steps over K = 128
 // The A fragments are the tile's own registers: a tile that feeds a product is rounded to tf32 in place first (``rna``), so no converted
 // copies stay live while the asynchronous products run (16 k steps x 4 registers was 64 extra registers).
 DEVI void afrag(const Tile& c, int kt, uint32_t* a) {
-  // slot t -> column 8 kt + 2 t, slot t + 4 -> 8 kt + 2 t + 1: the weights' K columns are permuted the same way (kernels/.../__init__.py pack)
+  // slot t -> column 8 kt + 2 t, slot t + 4 -> 8 kt + 2 t + 1: the weights'
+  // K columns are permuted the same way (kernels/.../__init__.py pack)
   a[0] = __float_as_uint(c.f[kt][0]); a[1] = __float_as_uint(c.f[kt][2]); a[2] = __float_as_uint(c.f[kt][1]); a[3] = __float_as_uint(c.f[kt][3]);
 }
 DEVI void rna(Tile& c) {

@@ -1,6 +1,6 @@
-"""RTX 5090 (sm_120a) TriangleAttention bf16 training, rows engine (d_pair 128, 4 heads of 32): the forward does not save the normalised input ``xh``
-[T, D + 8] (38 MiB at L 384); the backward rebuilds it with the forward's own ``ln_rows`` launch.  The saved bytes drop by one such tensor and every
-gradient is bitwise the saved-xh path's."""
+"""RTX 5090 (sm_120a) TriangleAttention bf16 training, rows engine (d_pair 128, 4 heads of 32): the forward does not save the normalised
+input ``xh`` [T, D + 8] (38 MiB at L 384); the backward rebuilds it with the forward's own ``ln_rows`` launch.  The saved bytes drop by one
+such tensor and every gradient is bitwise the saved-xh path's."""
 
 import copy
 

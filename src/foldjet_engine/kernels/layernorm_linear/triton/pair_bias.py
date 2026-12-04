@@ -87,7 +87,8 @@ def _layer_norm_linear_fwd(
             h_mask = hcols < NH
             oacc = tl.zeros([BLOCK_M1, BLOCK_K_NH], dtype=tl.float32)
             pw = tl.load(pw_ptr + hcols[None, :] * N + cols[:, None], mask=h_mask[None, :] & col_mask[:, None], other=0.0).to(tl.float32)
-            if TC:  # 16-bit input: the LayerNorm output is rounded to the input dtype and projected on tensor cores, as LayerNorm -> Linear does
+            # 16-bit input: the LayerNorm output is rounded to the input dtype and projected on tensor cores, as LayerNorm -> Linear does
+            if TC:
                 oacc = tl.dot(y.to(x_ptr.dtype.element_ty), pw.to(x_ptr.dtype.element_ty), oacc)
             else:
                 oacc = tl.dot(y, pw, oacc, allow_tf32=False)
@@ -137,7 +138,9 @@ def _layer_norm_linear_fwd(
                 pw = tl.load(pw_ptr + hcols[None, :] * N + cols[:, None], mask=h_mask[None, :] & col_mask[:, None], other=0.0).to(
                     tl.float32
                 )
-                if TC:  # 16-bit input: the LayerNorm output is rounded to the input dtype and projected on tensor cores, as LayerNorm -> Linear does
+                # 16-bit input: the LayerNorm output is rounded to the input dtype and projected on tensor cores, as LayerNorm -> Linear
+                # does
+                if TC:
                     oacc = tl.dot(y.to(x_ptr.dtype.element_ty), pw.to(x_ptr.dtype.element_ty), oacc)
                 else:
                     oacc = tl.dot(y, pw, oacc, allow_tf32=False)

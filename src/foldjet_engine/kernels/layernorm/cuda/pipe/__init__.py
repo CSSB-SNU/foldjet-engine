@@ -54,7 +54,8 @@ def serves(x: torch.Tensor) -> bool:
     return supported(x) and torch.cuda.get_device_capability(x.device) == (9, 0)
 
 
-#: Rows of this many bytes (bf16 / fp16 64, fp32 32 values) have an inference-only forward (eight lanes a row, ``ln_pipe.cu`` direct forward);
+#: Rows of this many bytes (bf16 / fp16 64, fp32 32 values) have an inference-only forward (eight lanes a row, ``ln_pipe.cu`` direct
+#: forward);
 #: nothing else of this module takes them (the ring and the backward start at ``MIN_ROW_BYTES``)
 SMALL_ROW_BYTES = 128
 

@@ -1,6 +1,6 @@
 """H100 TriMul single-direction D512 training: the output-LN backward with the next row tile's TMA loads in flight
-(``output_ln_uni_pf.cu``) is BIT-IDENTICAL to the single-buffered source it replaces (``output_ln_d512_l384.cu``): output, input gradient and
-every parameter gradient of the module (outgoing / incoming, L384 and L768, fp32 masters and bf16 parameters, a masked sample)."""
+(``output_ln_uni_pf.cu``) is BIT-IDENTICAL to the single-buffered source it replaces (``output_ln_d512_l384.cu``): output, input gradient
+and every parameter gradient of the module (outgoing / incoming, L384 and L768, fp32 masters and bf16 parameters, a masked sample)."""
 
 import pytest
 import torch

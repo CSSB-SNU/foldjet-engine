@@ -1,13 +1,16 @@
-// post_bwd.cuh -- the second part of the AF3 local atom DiT block's post-attention backward on A100 / sm_80 (the bf16 module's autograd rounding points):
+// post_bwd.cuh -- the second part of the AF3 local atom DiT block's post-attention
+// backward on A100 / sm_80 (the bf16 module's autograd rounding points):
 //   dx2 = rn(rn(da Wa) + rn(db Wb))                                        (DAB = [da | db] from tr_bwd.cuh)
 //   x2 = rn(rn(s2 xn) + bi2), xn = rn(LN(a2)):  dbi2 = dx2;  ds2 = rn(dx2 xn);  dxn = rn(dx2 s2);  dsc2 = rn(rn(ds2 rn(1 - s2)) s2)
 //   da2 = rn(dy + rn(LN_bwd(dxn)))                                         (out = a2 + st t: the residual)
 //   a2 = x + rn(so u):  DA = da2 (pre_bwd adds the AdaLN1 path);  dso = rn(da2 u);  du = rn(da2 so);  dos = rn(rn(dso rn(1 - so)) so)
 //   u = rn(gated Wo^T):  dgated = rn(du Wo);  gated = rn(sg o):  dsg = rn(dgated o);  dO = rn(dgated sg);  dg = rn(rn(dsg rn(1 - sg)) sg)
 //   D[a, h, n] = the sum over head h's 32 channels of dO o (fp32, the attention backward's row term)
-// -> DA [M, 128]; dmod columns 512 .. (dsc2), 640 .. (dbi2), 768 .. (dos); DU, GATED (dWo = DU^T GATED); DO; dg into dP's block [128, 256); D; the column sums of dsc2 and dos (atomics).
-// Structure (the SWA ffn_bwd dy kernel's): Wu^T [128 channels][512 hidden] and Wo^T stay in shared memory (160 KB), a warp owns tiles of 16 rows; the dab fragments of a block of 32 hidden
-// units are requested three blocks ahead; the products' accumulators are the row stages' operands (the f1 order: a thread's 8 consecutive channels of each 32).
+// -> DA [M, 128]; dmod columns 512 .. (dsc2), 640 .. (dbi2), 768 .. (dos); DU, GATED (dWo = DU^T
+// GATED); DO; dg into dP's block [128, 256); D; the column sums of dsc2 and dos (atomics).
+// Structure (the SWA ffn_bwd dy kernel's): Wu^T [128 channels][512 hidden] and Wo^T stay in shared memory (160 KB), a warp owns tiles of 16
+// rows; the dab fragments of a block of 32 hidden units are requested three blocks ahead; the products' accumulators are the row stages'
+// operands (the f1 order: a thread's 8 consecutive channels of each 32).
 #pragma once
 #include "rows_layout.cuh"
 
@@ -33,15 +36,16 @@ struct PostBwdParams {
   int prefetch;                                      // 1: the next tile's rows are requested into L2
 };
 
-// STREAM_ = false: Wu^T stays in shared memory (160 KB with Wo^T, one CTA of 8 warps a SM); true: Wu^T streams through a three-stage ring of 64-unit chunks (16 KB), 80 KB with Wo^T,
-// two CTAs of 4 warps a SM (two groups that drift apart)
+// STREAM_ = false: Wu^T stays in shared memory (160 KB with Wo^T, one CTA of 8 warps a SM); true: Wu^T streams through a three-stage ring
+// of 64-unit chunks (16 KB), 80 KB with Wo^T, two CTAs of 4 warps a SM (two groups that drift apart)
 template <int NW_, bool STREAM_ = false, int MINB_ = 1>
 struct PostBwdCfg {
   static constexpr int NW = NW_, NTHR = NW_ * 32, STREAM = STREAM_, MINB = MINB_, NST = 3, W_BYTES = 128 * 128;
   static constexpr int WU_BYTES = STREAM_ ? NST * W_BYTES : 128 * 1024, SMEM = WU_BYTES + 128 * 256;
 };
 
-// byte offset of 16-byte chunk `chunk` (0 .. 63) of row `row` of the [128][1024 B] Wu^T tile: the chunk index is XOR-ed with 4 on odd rows (as qf_woff)
+// byte offset of 16-byte chunk `chunk` (0 .. 63) of row `row` of the [128][1024
+// B] Wu^T tile: the chunk index is XOR-ed with 4 on odd rows (as qf_woff)
 DEVI uint32_t wut_off(uint32_t row, uint32_t chunk) { return row * 1024u + ((chunk ^ ((row & 1u) << 2)) << 4); }
 
 DEVI uint32_t omin(uint32_t s) { return pk2(1.f - bf16lo(s), 1.f - bf16hi(s)); }   // rn(1 - s) per half
@@ -211,7 +215,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_bwd_kernel(const PostBw
     cp_async_wait<0>();
     __syncthreads();
 
-    const uint32_t wlane = g8 * 1024u + q4 * 16u, gpar = g8 & 1u;    // the B fragment of hidden block kb (32 units) in row g8 of a group of 8 rows is at wlane + 64 (kb ^ gpar)
+    const uint32_t wlane = g8 * 1024u + q4 * 16u, gpar = g8 & 1u;    // the B fragment of hidden block kb (32 units) in row
+                                                                     // g8 of a group of 8 rows is at wlane + 64 (kb ^ gpar)
     for (int base = blockIdx.x * G::NW; base < ntile; base += G::NW * gridDim.x) {
       const int tile = base + warp;
       int rr[2];
@@ -264,7 +269,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_bwd_kernel(const PostBw
       pb_tail(p, dx2p, rr, rok, swo, wbq, lane, bsc, bos);
     }
   } else {
-    // Wo^T once; Wu^T streams: chunk j of a tile = units 64 j .. 64 j + 63 (j < 4: da, j >= 4: db) of all 128 channels, 16 KB, shared by the CTA's warps
+    // Wo^T once; Wu^T streams: chunk j of a tile = units 64 j .. 64 j + 63 (j <
+    // 4: da, j >= 4: db) of all 128 channels, 16 KB, shared by the CTA's warps
     for (int i = tid; i < 128 * 16; i += G::NTHR) cp_async16(swo + qf_woff(i >> 4, i & 15), p.wot + (size_t)qf_channel(i >> 4) * 128 + (i & 15) * 8);
     const int ngrp = (ntile + G::NW - 1) / G::NW;
     const int mine = (int)blockIdx.x < ngrp ? (ngrp - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
@@ -296,7 +302,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_bwd_kernel(const PostBw
     };
     for (int ci = 0; ci < total; ++ci) {
       cp_async_wait<G::NST - 2>();
-      __syncthreads();                                             // chunk ci (and Wo^T) are in shared memory; the stage of chunk ci - 1 is free
+      __syncthreads();                                             // chunk ci (and Wo^T) are in shared memory;
+                                                                   // the stage of chunk ci - 1 is free
       const int j = ci & 7, tl = ci >> 3, tile = ((int)blockIdx.x + tl * (int)gridDim.x) * G::NW + warp;
       {
         const int cn = ci + G::NST - 1;
@@ -319,7 +326,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_bwd_kernel(const PostBw
       for (int kbp = 0; kbp < 2; ++kbp)
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) au[kbp][hh] = an[kbp][hh];
-      if (j < 7) load_a(j + 1, an);                                // the next chunk's fragments (a new tile's first chunk is requested with its rows)
+      if (j < 7) load_a(j + 1, an);                                // the next chunk's fragments (a new tile's
+                                                                   // first chunk is requested with its rows)
       const uint32_t wst = sw + (ci % G::NST) * G::W_BYTES;
 #pragma unroll
       for (int kbp = 0; kbp < 2; ++kbp) {
@@ -348,7 +356,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) post_bwd_kernel(const PostBw
     }
   }
 
-  // ---- column sums: d bsc2 -> dbias[512 ..], d bos -> dbias[768 ..] (the lane sums over the 8 rows of the tile, then one atomic per channel and warp)
+  // ---- column sums: d bsc2 -> dbias[512 ..], d bos -> dbias[768 ..] (the lane
+  // sums over the 8 rows of the tile, then one atomic per channel and warp)
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb)
 #pragma unroll

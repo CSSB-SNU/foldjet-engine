@@ -9,11 +9,11 @@
 // TMEM lane = query. P is fp32 and as wide as S, so it goes in place over S and fills its 256 columns: one S buffer (cols 0..255) and O
 // (cols 256..287); the next sample's QK^T is issued right after this sample's PV (the MMAs execute in order), so only its latency shows.
 // Warp w (lane quadrant qd = w & 3, qt = w >> 2: cell qt + 1, or the triangular cells 0 and 4 for qt = 3) holds the bias of its cells in
-// registers (the triangle pair shares 32 + 1: cell 0 is -inf left of the diagonal, cell 4 right of it), reads its cells, exchanges row maxima
-// and sums with the quadrant's warps through shared memory and writes P (rounded to tf32, RNA: kind::tf32 truncates) over exactly the
-// cells it read; warps qt < 3 zero one of the quadrant's three out-of-band 32-column blocks. Warps qt < 2 drain O (32 rows x 16 fp32 each,
-// TMA stores), qt = 2 writes the LSE. Warp 15 also issues the TMA loads (2 stages: q 16 KB | k 32 KB | v 32 KB, v MN-major in the 128-B
-// swizzle with 32-B atoms) and the MMAs. Budgets: smem 2 x 80 KB + 8 KB exchange + 16 KB O staging; TMEM 512 columns; 512 threads.
+// registers (the triangle pair shares 32 + 1: cell 0 is -inf left of the diagonal, cell 4 right of it), reads its cells, exchanges row
+// maxima and sums with the quadrant's warps through shared memory and writes P (rounded to tf32, RNA: kind::tf32 truncates) over exactly
+// the cells it read; warps qt < 3 zero one of the quadrant's three out-of-band 32-column blocks. Warps qt < 2 drain O (32 rows x 16 fp32
+// each, TMA stores), qt = 2 writes the LSE. Warp 15 also issues the TMA loads (2 stages: q 16 KB | k 32 KB | v 32 KB, v MN-major in the
+// 128-B swizzle with 32-B atoms) and the MMAs. Budgets: smem 2 x 80 KB + 8 KB exchange + 16 KB O staging; TMEM 512 columns; 512 threads.
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
 using namespace s100;

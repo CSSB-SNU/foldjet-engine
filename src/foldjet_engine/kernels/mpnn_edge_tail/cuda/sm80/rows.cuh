@@ -1,13 +1,15 @@
-// rows.cuh -- the two streaming kernels of the memory policies on the A100 (sm_80): the edge LayerNorm's backward from the compressed (bf16) input copy and the edge dropout's bit-packed mask
-// (pack the ATen mask to one bit per element; the backward that reads the bits).  Both are bandwidth-bound: 16-byte vectors per thread, several rows in flight per warp.
+// rows.cuh -- the two streaming kernels of the memory policies on the A100 (sm_80): the edge LayerNorm's backward from the compressed
+// (bf16) input copy and the edge dropout's bit-packed mask (pack the ATen mask to one bit per element; the backward that reads the bits).
+// Both are bandwidth-bound: 16-byte vectors per thread, several rows in flight per warp.
 #pragma once
 #include "common.cuh"
 
 namespace me80 {
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------- LayerNorm backward
-// dx = rstd (w dy - (xhat mean(w dy xhat) + mean(w dy))),  dw = sum dy xhat,  db = sum dy; width 128, a half warp owns a row (lane l of 16: channels 8 l .. 8 l + 7, one 16-byte load of the
-// bf16 input and of a bf16 gradient), a warp takes two rows at a time, 8 warps per CTA, 4 row pairs of every warp in flight.
+// ---------------------------------------------------------------------------------------------------------------------  LayerNorm backward
+// dx = rstd (w dy - (xhat mean(w dy xhat) + mean(w dy))),  dw = sum dy xhat,  db = sum dy; width 128, a half warp owns a row (lane l of 16:
+// channels 8 l .. 8 l + 7, one 16-byte load of the bf16 input and of a bf16 gradient), a warp takes two rows at a time, 8 warps per CTA, 4
+// row pairs of every warp in flight.
 struct LnBwdParams {
   const void* dy;              // [rows][128] bf16 or fp32
   const __nv_bfloat16* x;      // [rows][128] the forward's input rounded to bf16
@@ -100,8 +102,9 @@ __global__ void __launch_bounds__(256) ln_bwd_kernel(const LnBwdParams p) {
   }
 }
 
-// 8 blocks of 1024 threads (one SM would take ~5 us to pull the 400 KB of partials through its L2 port): block b owns 32 of the 256 columns (dw | db), a warp = 32 consecutive columns of one row
-// group, 32 row groups; group g adds its rows (r = g, g + 32, ...) in order and the 32 group sums are added in order: a fixed summation order
+// 8 blocks of 1024 threads (one SM would take ~5 us to pull the 400 KB of partials through its L2 port): block b owns 32 of the 256 columns
+// (dw | db), a warp = 32 consecutive columns of one row group, 32 row groups; group g adds its rows (r = g, g + 32, ...) in order and the
+// 32 group sums are added in order: a fixed summation order
 __global__ void __launch_bounds__(1024) ln_finalize_kernel(const float* __restrict__ part, int nblocks, void* dw, void* db, int w_fp32) {
   __shared__ float red[32][33];
   const int c = threadIdx.x & 31, g = threadIdx.x >> 5, col = blockIdx.x * 32 + c;       // col: 0..255
@@ -120,8 +123,9 @@ __global__ void __launch_bounds__(1024) ln_finalize_kernel(const float* __restri
   }
 }
 
-// --------------------------------------------------------------------------------------------------------------------------------------------------- dropout
-// packed[i / 8] bit (i % 8) = mask[i] (bool, one byte per element); the backward reads the bits.  The element counts are arbitrary (the tails go element by element).
+// --------------------------------------------------------------------------------------------------------------------------------  dropout
+// packed[i / 8] bit (i % 8) = mask[i] (bool, one byte per element); the backward reads
+// the bits.  The element counts are arbitrary (the tails go element by element).
 __global__ void __launch_bounds__(256) pack_mask_kernel(const uint8_t* __restrict__ mask, uint8_t* __restrict__ packed, long long n) {
   const long long b = (long long)blockIdx.x * blockDim.x + threadIdx.x;       // output byte
   const long long nbytes = (n + 7) / 8;

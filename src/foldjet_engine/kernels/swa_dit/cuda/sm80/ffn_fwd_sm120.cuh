@@ -1,7 +1,8 @@
-// ffn_fwd_sm120.cuh -- the RTX 5090 (sm_120a) variant of ffn_fwd_sm80.cuh's stage (the same statements and rounding points): the A100 kernel keeps Wo (32 KB) resident
-// and streams the FFN weights through a two-stage ring of 64-unit chunks (48 KB each): 128 KB, over the 5090's 99 KB a block.  Here the chunks are 32 hidden units
-// (Wu1_j | Wu2_j | Wd_j = 8 + 8 + 8 KB; Wd's rows of 64 B in a 64-byte XOR swizzle), the ring two stages of 24 KB: 80 KB.  The hidden units are summed into the
-// down projection's accumulators in the same order (chunk by chunk, 16 units per mma k step).  Built for sm_120a only (fused_sm120.cu).
+// ffn_fwd_sm120.cuh -- the RTX 5090 (sm_120a) variant of ffn_fwd_sm80.cuh's stage (the same statements and rounding points): the A100
+// kernel keeps Wo (32 KB) resident and streams the FFN weights through a two-stage ring of 64-unit chunks (48 KB each): 128 KB, over the
+// 5090's 99 KB a block.  Here the chunks are 32 hidden units (Wu1_j | Wu2_j | Wd_j = 8 + 8 + 8 KB; Wd's rows of 64 B in a 64-byte XOR
+// swizzle), the ring two stages of 24 KB: 80 KB.  The hidden units are summed into the down projection's accumulators in the same order
+// (chunk by chunk, 16 units per mma k step).  Built for sm_120a only (fused_sm120.cu).
 #pragma once
 #include "ffn_fwd_sm80.cuh"
 
@@ -44,12 +45,14 @@ __global__ void __launch_bounds__(G::NTHR, 1) ffn_fwd_u32_kernel(const FfnFwdPar
   cp_async_wait<0>();
   __syncthreads();
 
-  uint32_t wbq[4];                                               // B-fragment address of channel chunk kb in row g8 (a row of Wo or of a Wu chunk)
+  uint32_t wbq[4];                                               // B-fragment address of channel chunk kb
+                                                                 // in row g8 (a row of Wo or of a Wu chunk)
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
-  // Tiles are 16 consecutive atoms of one sample, numbered with the SAMPLE FASTEST: the 8 warps of a CTA take consecutive tiles, i.e. (mostly) the same atoms of 8 samples, which
-  // read the same rows of the hoisted modulation (L1 hits) and whose loads are issued together.  A warp past the last tile runs on masked rows (the barriers stay uniform).
+  // Tiles are 16 consecutive atoms of one sample, numbered with the SAMPLE FASTEST: the 8 warps of a CTA take consecutive tiles, i.e.
+  // (mostly) the same atoms of 8 samples, which read the same rows of the hoisted modulation (L1 hits) and whose loads are issued together.
+  // A warp past the last tile runs on masked rows (the barriers stay uniform).
   const int nsamp = p.M / p.S, ntile = ((p.S + 15) / 16) * nsamp;
   for (int base = blockIdx.x * G::NW; base < ntile; base += G::NW * gridDim.x) {
 #ifdef SWA_PROF
@@ -119,7 +122,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ffn_fwd_u32_kernel(const FfnFwdPar
       }
 
     PT(2);
-    // ---- q1 = rn(Qin + rn(rn(gate_a) att)), then the row's sum of squares; q1 stays in registers (bf16 pairs q1p[hh][group][j] = channels 32 gq + 8 q4 + 2 j + {0, 1})
+    // ---- q1 = rn(Qin + rn(rn(gate_a) att)), then the row's sum of squares; q1 stays in
+    // registers (bf16 pairs q1p[hh][group][j] = channels 32 gq + 8 q4 + 2 j + {0, 1})
     uint32_t q1p[2][4][4];
     float ss[2] = {0.f, 0.f};
 #pragma unroll
@@ -199,7 +203,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ffn_fwd_u32_kernel(const FfnFwdPar
           mma16816(bc[t], a[2 * kb], b2.x, b2.y);
           mma16816(bc[t], a[2 * kb + 1], b2.z, b2.w);
         }
-      uint32_t hf[2][4];                                         // k step ks of the down projection = hidden units 16 ks .. 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
+      uint32_t hf[2][4];                                         // k step ks of the down projection = hidden units 16 ks
+                                                                 // .. 16 ks + 15 of the chunk = n tiles 2 ks, 2 ks + 1
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
         float hv[8];

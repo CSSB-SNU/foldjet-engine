@@ -1,11 +1,14 @@
 // pwa_glue_v2.cuh -- the tuned PWA backward glue with a prefetch pipeline.
 //
-// Same arithmetic and accumulation order as pwa_glue_tuned.cuh (MODE 1: 64-wide MSA, 4 warps, 64-row tiles, groups of 64 channels; the outputs are bit-identical), two changes:
-//   * the next tile's m / dres / o rows are requested (cp.async) at the top of a tile and land while it computes (the first version waited for every tile's rows in front of
-//     its LayerNorm: the whole load latency was exposed 6144 x 4 times);
-//   * dO and dgp leave through shared memory (the dgp tile is staged for the weight-gradient product anyway, dO gets its own) as 16-byte vector stores of 64-byte (C = 32)
+// Same arithmetic and accumulation order as pwa_glue_tuned.cuh (MODE 1: 64-wide MSA, 4
+// warps, 64-row tiles, groups of 64 channels; the outputs are bit-identical), two changes:
+//   * the next tile's m / dres / o rows are requested (cp.async) at the top of a tile and land while it computes (the first version waited
+//     for every tile's rows in front of its LayerNorm: the whole load latency was exposed 6144 x 4 times);
+//   * dO and dgp leave through shared memory (the dgp tile is staged for the weight-gradient
+//     product anyway, dO gets its own) as 16-byte vector stores of 64-byte (C = 32)
 //     runs: the 4-byte fragment stores of the first version wrote half of every 32-byte sector.
-// Shared memory: Wo / Wg slices 16 KB, two tile sets (m -> y, dres -> drb, o -> g o) 48 KB, dgp and dO staging 16 KB = 80.5 KB: two CTAs per SM.
+// Shared memory: Wo / Wg slices 16 KB, two tile sets (m -> y, dres -> drb,
+// o -> g o) 48 KB, dgp and dO staging 16 KB = 80.5 KB: two CTAs per SM.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -107,14 +110,16 @@ __global__ void __launch_bounds__(GlueV2Cfg<D, C>::NTHR, 2) pwa_glue_v2_kernel(c
     tile_ij(tl, p.ntile_s, tsm, G::NTOK, i, s0);
     const uint32_t sym = sbase + buf * SETB, sdr = sym + G::YB, sgo = sdr + G::YB;
     cp_async_wait<0>();
-    __syncthreads();                                                    // this tile's rows (and the weights) have landed; everyone left the previous tile
+    __syncthreads();                                                    // this tile's rows (and the weights) have
+                                                                        // landed; everyone left the previous tile
     if (tl + (int)gridDim.x < p.ntile) {
       const uint32_t nb = sbase + (buf ^ 1) * SETB;
       gl2_load<D, C>(p, nb, nb + G::YB, nb + 2 * G::YB, tl + gridDim.x, cg, tid, kpm, tsm);
     }
     cp_async_commit();
 
-    uint32_t kv[D / 16][2];                                             // the row's keep pairs, loaded ahead of the dropout backward (see pwa_gate_out_sm80.cuh)
+    uint32_t kv[D / 16][2];                                             // the row's keep pairs, loaded ahead of the
+                                                                        // dropout backward (see pwa_gate_out_sm80.cuh)
     if (p.keep != nullptr) {
 #pragma unroll
       for (int ks = 0; ks < D / 16; ++ks) {
@@ -182,7 +187,8 @@ __global__ void __launch_bounds__(GlueV2Cfg<D, C>::NTHR, 2) pwa_glue_v2_kernel(c
     // ---- units of 16 channels of this group
 #pragma unroll 2
     for (int u = 0; u < G::GU; ++u) {
-      uint32_t ov[4];                                                   // o of the unit in the accumulator layout: (r0, nt 0) (r1, nt 0) (r0, nt 1) (r1, nt 1)
+      uint32_t ov[4];                                                   // o of the unit in the accumulator layout:
+                                                                        // (r0, nt 0) (r1, nt 0) (r0, nt 1) (r1, nt 1)
       ldsm_x4(ov, sgo + swz128(warp * 16 + (lane & 15), 2 * u + (lane >> 4)));
       float du[2][4], ga[2][4];
 #pragma unroll

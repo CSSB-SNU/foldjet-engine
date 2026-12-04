@@ -1,5 +1,6 @@
-// opm_prologue_bwd_sm80.cuh -- OuterProductMean backward, last stage: from the gradients of the two projections (dA, dB, the cuBLAS products of dO with
-// the kept B / A operands) to the MSA gradient and the weight gradients.  Everything between dA | dB and dm is one pass over the tokens:
+// opm_prologue_bwd_sm80.cuh -- OuterProductMean backward, last stage: from the gradients of the two projections (dA, dB, the cuBLAS
+// products of dO with the kept B / A operands) to the MSA gradient and the weight gradients.  Everything between dA | dB and dm is one pass
+// over the tokens:
 //
 //   da, db = dA, dB rows (token (s, i): 32 + 32 contiguous bf16), zeroed where the mask is 0 (the forward's `* mask`)
 //   dy     = da . Wl + db . Wr                                  (fp32; mma.sync, M = 16 tokens per warp, K = 64, N = d_msa)
@@ -7,11 +8,12 @@
 //   dW[c | e, :] += [da | db]^T y,   y = bf16(LN(m)) recomputed from the saved statistics (the forward's bits)
 //   dgamma += dy xhat, dbeta += dy
 //
-// Persistent: a CTA walks tiles of 64 MSA rows x 2 tokens (128 tokens, 8 warps x 16), prefetching the next tile's dA | dB / m rows and (mean, rstd) pairs (8-byte cp.async copies
-// into shared memory) by cp.async, and the mask byte of the next tile into a register of the first 128 threads, while the
-// current one is processed (NBUF = 2: one CTA per SM; NBUF = 1: the next tile's rows are requested at the end of the tile and two CTAs share the SM), and keeps dW
-// (a [64][d_msa] fp32 tile, mma accumulators) in registers; dgamma / dbeta are summed per warp into shared memory (exclusive rows); one fp32 partial row per CTA is
-// written at the end (`reduce_rows` sums them in a fixed order: no atomics, bit-reproducible).
+// Persistent: a CTA walks tiles of 64 MSA rows x 2 tokens (128 tokens, 8 warps x 16), prefetching the next tile's dA | dB / m rows and
+// (mean, rstd) pairs (8-byte cp.async copies into shared memory) by cp.async, and the mask byte of the next tile into a register of the
+// first 128 threads, while the current one is processed (NBUF = 2: one CTA per SM; NBUF = 1: the next tile's rows are requested at the end
+// of the tile and two CTAs share the SM), and keeps dW (a [64][d_msa] fp32 tile, mma accumulators) in registers; dgamma / dbeta are summed
+// per warp into shared memory (exclusive rows); one fp32 partial row per CTA is written at the end (`reduce_rows` sums them in a fixed
+// order: no atomics, bit-reproducible).
 #pragma once
 #include "sm80_common.cuh"
 
@@ -53,7 +55,8 @@ template <int CM, int NBUF>
 DEVI void pb_load(const PbParams& p, uint32_t sdab, uint32_t sx, uint32_t sst, int tl, int tid) {
   using C = PbCfg<CM, NBUF>;
   const int s0 = (tl % p.ntile_s) * 64, i0 = (tl / p.ntile_s) * 2;
-  if (tid < C::NTOK) {                                                  // the tile's (mean, rstd) pairs: 8-byte copies, zero for padded tokens
+  if (tid < C::NTOK) {                                                  // the tile's (mean, rstd) pairs: 8-byte
+                                                                        // copies, zero for padded tokens
     const int t = tid, s = s0 + (t >> 1), i = i0 + (t & 1);
     const bool ok = (s < p.S) & (i < p.L);
     cp_async8(sst + t * 8, p.stats + (ok ? (long)s * p.L + i : 0), ok ? 8u : 0u);
@@ -88,7 +91,8 @@ __global__ void __launch_bounds__(256, NMINB) opm_prologue_bwd_kernel(const PbPa
   const uint32_t sw = smem_u32(smem), sdab0 = sw + C::WB, sx0 = sdab0 + NBUF * C::DAB, sy = sx0 + NBUF * C::XT;
   float* sgb = reinterpret_cast<float*>(smem + C::WB + NBUF * C::DAB + NBUF * C::XT + C::YT);       // gamma [CM], beta [CM]
 #ifdef MWE_SM120
-  float* sred = reinterpret_cast<float*>(smem + C::WB);                                             // [8 warps][dgamma CM | dbeta CM]: the tile buffers, after the last tile
+  float* sred = reinterpret_cast<float*>(smem + C::WB);                                             // [8 warps][dgamma CM | dbeta CM]: the
+                                                                                                    // tile buffers, after the last tile
   const float2* sst_gen = reinterpret_cast<const float2*>(sgb + 2 * CM);                              // [NBUF][128] (mean, rstd) of the tiles
   float rg[CM / 64][4];                                                                               // this warp's dgamma | dbeta partials of columns nt * 8 + 2 q (+1), nt % 8 == gq
 #pragma unroll
@@ -234,7 +238,8 @@ __global__ void __launch_bounds__(256, NMINB) opm_prologue_bwd_kernel(const PbPa
         const float dxb0 = stB.y * (acc[nt][2] * gm.x - m1B - h2 * m2B), dxb1 = stB.y * (acc[nt][3] * gm.y - m1B - h3 * m2B);
         sts32(sx + swzn<C::NCH>(r0, col >> 3) + (col & 7) * 2, pack_bf16(dxa0, dxa1));
         sts32(sx + swzn<C::NCH>(r1, col >> 3) + (col & 7) * 2, pack_bf16(dxb0, dxb1));
-        // dgamma = sum dy xhat, dbeta = sum dy over the warp's 16 rows: the eight row lanes of the column first, then the warp's exclusive shared row
+        // dgamma = sum dy xhat, dbeta = sum dy over the warp's 16 rows: the eight
+        // row lanes of the column first, then the warp's exclusive shared row
         float gA = acc[nt][0] * h0 + acc[nt][2] * h2, gB = acc[nt][1] * h1 + acc[nt][3] * h3;
         float bA = acc[nt][0] + acc[nt][2], bB = acc[nt][1] + acc[nt][3];
         gA += __shfl_xor_sync(0xffffffffu, gA, 4); gA += __shfl_xor_sync(0xffffffffu, gA, 8); gA += __shfl_xor_sync(0xffffffffu, gA, 16);
@@ -295,7 +300,8 @@ __global__ void __launch_bounds__(256, NMINB) opm_prologue_bwd_kernel(const PbPa
     }
   __syncthreads();
 #ifdef MWE_SM120
-  {                                                                      // the warps' rows into the (now idle) tile buffers, then the fixed-order sum below
+  {                                                                      // the warps' rows into the (now idle) tile
+                                                                         // buffers, then the fixed-order sum below
     float* wr = sred + warp * 2 * CM;
 #pragma unroll
     for (int nt = 0; nt < CM / 8; ++nt) {
@@ -315,11 +321,12 @@ __global__ void __launch_bounds__(256, NMINB) opm_prologue_bwd_kernel(const PbPa
 
 }  // namespace opm80
 
-// ----------------------------------------------------------------------------------------------------------------------- d_msa 256 (the wide tile)
-// The kernel above at d_msa 256 needs ~195 KiB of shared memory (the m and y tiles of 128 tokens are 64 KiB each) and two [16 x 256] fp32 accumulator sets per
-// thread.  This one is the same pass over 64 tokens (32 MSA rows x 2 tokens) with the d_msa split between warp pairs: warp w owns the 16 tokens 16 (w & 3) ..
-// and the 128 channels 128 (w >> 2) .. of dy, so the LayerNorm backward's row sums are the sum of two warps' halves (exchanged through shared memory).  dW
-// ([64][256], K = the 64 tokens) is a 2 x 4 warp grid as above; one tile buffer (the next tile's rows are requested at the end of a tile), one CTA per SM.
+// ----------------------------------------------------------------------------------------------------------------------- d_msa 256 (the
+// wide tile) The kernel above at d_msa 256 needs ~195 KiB of shared memory (the m and y tiles of 128 tokens are 64 KiB each) and two [16 x
+// 256] fp32 accumulator sets per thread.  This one is the same pass over 64 tokens (32 MSA rows x 2 tokens) with the d_msa split between
+// warp pairs: warp w owns the 16 tokens 16 (w & 3) .. and the 128 channels 128 (w >> 2) .. of dy, so the LayerNorm backward's row sums are
+// the sum of two warps' halves (exchanged through shared memory).  dW ([64][256], K = the 64 tokens) is a 2 x 4 warp grid as above; one
+// tile buffer (the next tile's rows are requested at the end of a tile), one CTA per SM.
 namespace opm80 {
 
 struct PbWide {
@@ -473,7 +480,8 @@ __global__ void __launch_bounds__(256, 1) opm_prologue_bwd_wide_kernel(const PbP
     __syncthreads();                     // every warp's dy is done: y overwrites the weights (read by dW after the row-sum barrier below)
     y_tile();
 #endif
-    // ---- LayerNorm backward: the row sums over this half, exchanged with the other half's warp, then dx -> the m tile in place (this half's columns)
+    // ---- LayerNorm backward: the row sums over this half, exchanged with the
+    // other half's warp, then dx -> the m tile in place (this half's columns)
     const int r0 = tg * 16 + gq, r1 = r0 + 8;
     const int sA = s0 + (r0 >> 1), iA = i0 + (r0 & 1), sB = s0 + (r1 >> 1), iB = i0 + (r1 & 1);
     const bool okA = (sA < p.S) & (iA < p.L), okB = (sB < p.S) & (iB < p.L);

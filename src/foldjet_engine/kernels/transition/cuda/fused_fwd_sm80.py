@@ -40,7 +40,8 @@ def _build(suffix: str, gencode: str):
     )
 
 
-#: the A100 build (``transition_fwd_sm80``) and the GeForce RTX 5090 one (``transition_fwd_sm120``: the same source for sm_120a, a shallower weight ring)
+#: the A100 build (``transition_fwd_sm80``) and the GeForce RTX 5090 one (``transition_fwd_sm120``: the same source for sm_120a, a shallower
+#: weight ring)
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
 
@@ -55,8 +56,10 @@ def loads() -> bool:
     return True
 
 
-#: Fewest rows for which the one-kernel forward beats the wide chain (LN, dual GEMM, squeeze): below it the kernel's fixed per-tile time (a 256-row tile takes
-#: 20 us at D = 64 / H = 256 and 55 us at D = 128 / H = 512, whatever the row count) leaves most SMs idle.  The crossovers measured against the chain with the
+#: Fewest rows for which the one-kernel forward beats the wide chain (LN, dual GEMM, squeeze): below it the kernel's fixed per-tile time (a
+#: 256-row tile takes
+#: 20 us at D = 64 / H = 256 and 55 us at D = 128 / H = 512, whatever the row count) leaves most SMs idle.  The crossovers measured against
+#: the chain with the
 #: lean pipelined GEMM kernels (CUDA graph; docs page): (64, 128) 2 k rows, (64, 256) 4.5 k, (128, 256) 10 k, (128, 512) 13 k.
 MIN_ROWS = {(64, 128): 2048, (64, 256): 4096, (128, 256): 10240, (128, 512): 12288}
 
@@ -69,7 +72,8 @@ def supports(d: int, h: int, rows: int | None = None) -> bool:
 
 
 # --------------------------------------------------------------------------------------------------------------- rows per launch
-#: Entries of a CTA's work list in the one-kernel forward / backward kernels (``sm80/tr_fwd_sm80.cuh`` / ``tr_bwd_sm80.cuh`` ``MAX_ITEMS``); the
+#: Entries of a CTA's work list in the one-kernel forward / backward kernels (``sm80/tr_fwd_sm80.cuh`` / ``tr_bwd_sm80.cuh`` ``MAX_ITEMS``);
+#: the
 #: schedule keeps two for the remainder's half tile and the terminator, so one launch (one CTA per SM) takes at most 253 tiles per SM.
 MAX_ITEMS = 255
 
@@ -195,8 +199,10 @@ def forward(x, gamma, beta, wa, wb, ws, eps: float, save: bool, cache: bool, ln:
 
 
 # ------------------------------------------------------------------------------------------------------------------ fp32 (inference)
-#: (D, H) of the fp32 build (``TrCfgT<D, H, true>``: x / out fp32, the wide family's fp32 scheme -- fp16 operands at TF32's rounding with the f32_forms
-#: scales, fp32 accumulation -- in the one-kernel forward, 16 rows per warp): the float32 eval rows where the three-launch wide chain is slower than the
+#: (D, H) of the fp32 build (``TrCfgT<D, H, true>``: x / out fp32, the wide family's fp32 scheme -- fp16 operands at TF32's rounding with
+#: the f32_forms
+#: scales, fp32 accumulation -- in the one-kernel forward, 16 rows per warp): the float32 eval rows where the three-launch wide chain is
+#: slower than the
 #: kits (token_pair d 128 n 2).
 F32_SHAPES = ((128, 256),)
 #: Fewest rows for which the fused fp32 forward serves (below it the wide chain's few-rows split-K squeeze).

@@ -242,7 +242,8 @@ def _outer(sm, a, b, mk):
         return sm.lt_mm(a, b, True, False)
     from foldjet_engine.kernels.outer_product_mean.cuda import ogemm_sm80
 
-    # nothing to skip: cuBLAS.  The RTX 5090 from L 384 only (s5090/four: rows 55 / 63 at L 384 1.93 -> 1.82 / 1.72 -> 1.69 ms; at L 128 the skip kernel leads: 0.25 vs 0.27 ms)
+    # nothing to skip: cuBLAS.  The RTX 5090 from L 384 only (s5090/four: rows 55 / 63 at L 384 1.93 -> 1.82 / 1.72 -> 1.69 ms; at L 128 the
+    # skip kernel leads: 0.25 vs 0.27 ms)
     if (not _card.sm120() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
         return torch.mm(a.t(), b)
     return ogemm_sm80.outer(a, b, ogemm_sm80.live_tokens(mk))
@@ -312,7 +313,8 @@ def inference(
             )
             return out.unsqueeze(0)
         o = None
-        if _card.sm120() and (f8 := _f8_sm120()).POLICY is not None and f8.serves(m.shape[0], m.shape[1]):  # opt-in e4m3 product (docs/fp8.md "RTX 5090")
+        # opt-in e4m3 product (docs/fp8.md "RTX 5090")
+        if _card.sm120() and (f8 := _f8_sm120()).POLICY is not None and f8.serves(m.shape[0], m.shape[1]):
             o = f8.outer(a, b, leaves, m.shape[1])
         if o is None:
             o = _outer(sm, a, b, mk)
@@ -532,7 +534,9 @@ def backward(
         da = _bwd_mm(sm, b, dO, True)  # [S, 32 L]: dA[s, (i, c)]
         db = _bwd_mm(sm, a, dO, False)  # dB[s, (j, e)]
         dpb = []
-        if pb:  # the projection biases: sum over the valid (s, i) of dA | dB (a masked row lost its bias), one bf16 0 / 1 GEMM with fp32 accumulation
+        # the projection biases: sum over the valid (s, i) of dA | dB (a masked row lost its bias), one bf16 0 / 1 GEMM with fp32
+        # accumulation
+        if pb:
             rows = depth * length
             ones = msa.new_ones((1, rows)) if mk is None else mk.reshape(1, rows).to(torch.bfloat16)
             dpb = [torch.mm(ones, t[:depth].reshape(rows, CH), out_dtype=torch.float32).view(CH) for t in (da, db)]

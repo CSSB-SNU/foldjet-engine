@@ -1,7 +1,7 @@
 """H100: the experimental e4m3 row kernels of the atom DiT (``local_dit_h100.FP8_ROWS``, opt-in): the bf16 inference forward with pre90_f8 /
-post90_f8 stays inside the e4m3 error of the fp32 reference (about 3 % rms of the output, 7x the bf16 route), every value finite; switched off,
-the default route is untouched; options outside ``sm90_atom.f8.OPTIONS`` (RoseTTAFold3's KQLN, ESMFold2's RMS), per-sample conditioning and training keep the bf16
-kernels. Boltz-2's up-gate (UP: ``post90_f8up``) is on the route."""
+post90_f8 stays inside the e4m3 error of the fp32 reference (about 3 % rms of the output, 7x the bf16 route), every value finite; switched
+off, the default route is untouched; options outside ``sm90_atom.f8.OPTIONS`` (RoseTTAFold3's KQLN, ESMFold2's RMS), per-sample conditioning
+and training keep the bf16 kernels. Boltz-2's up-gate (UP: ``post90_f8up``) is on the route."""
 
 from __future__ import annotations
 
@@ -163,8 +163,8 @@ def _run_esm(m, inputs, rope, fp8):
 @pytest.mark.parametrize("n", [256, 1024, 2048])
 @pytest.mark.parametrize("parts", [True, "pre", "post"])
 def test_fp8_rows_esmfold2_pair_error(n: int, parts) -> None:
-    """ESMFold2's RMS atom block (``AtomDiTESMFold2Pair``) on the e4m3 rows: finite, inside the e4m3 error of the fp64 module, the e4m3 route
-    really ran (differs from bf16); switched off again the default route comes back bitwise."""
+    """ESMFold2's RMS atom block (``AtomDiTESMFold2Pair``) on the e4m3 rows: finite, inside the e4m3 error of the fp64 module, the e4m3
+    route really ran (differs from bf16); switched off again the default route comes back bitwise."""
     _needs_h100()
     m, inputs, rope = _esm_block(n, 5)
     ref = m.set_backend("pytorch").double()

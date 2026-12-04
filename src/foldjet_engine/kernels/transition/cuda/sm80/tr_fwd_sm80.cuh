@@ -18,12 +18,13 @@
 //
 // Host-side permutations (pack() in transition_a100.py) give thread q of a quad the four 16 B vectors i = 0..3 at columns 32 i + 8 q .. + 7
 // of its rows, for x and for out alike (a quad's vector i is 64 contiguous bytes: full sectors for the store):
-//   * GEMM1 k order: mma k-step s, index kk <-> logical column 32 (s / 2) + 8 (kk % 8 / 2) + 4 (s % 2) + 2 (kk / 8) + kk % 2, so the thread's
-//     A fragments are its own x words (4 x 16 B per row, no shuffle);
+//   * GEMM1 k order: mma k-step s, index kk <-> logical column 32 (s / 2) + 8 (kk % 8 / 2) + 4 (s % 2) + 2 (kk / 8) + kk % 2, so the
+//     thread's A fragments are its own x words (4 x 16 B per row, no shuffle);
 //   * GEMM2 n order: physical output column 8 J + 2 q + e <-> logical 32 (J / 4) + 8 q + 2 (J % 4) + e, so the accumulator of n8 tile J is
 //     word J of the same 64 B the thread read for the LayerNorm;
 //   * Wa is pre-scaled by 1/2 (exact): silu(a) b = a' b (1 + tanh a'), one MUFU per hidden unit.
-// Build knobs (all timed in README.md): TR_XSTAGE, TR_NST, TR_AHEAD, TR_CH, TR_RES, TR_NWARP, TANH16, G2_AHEAD, LN_PRE2, TR_SLEEP, TR_TRACE, ABL_NOCOPY.
+// Build knobs (all timed in README.md): TR_XSTAGE, TR_NST, TR_AHEAD, TR_CH,
+// TR_RES, TR_NWARP, TANH16, G2_AHEAD, LN_PRE2, TR_SLEEP, TR_TRACE, ABL_NOCOPY.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -43,7 +44,8 @@ struct TrParams {
   __nv_bfloat16* xn;           // training: LN(x) bf16 [T][128] for the backward (the GEMM's bits), or nullptr
   int T, num_tiles;
   float eps;
-  // the fp32 Transition (TrCfgT<D, H, true>): x / out fp32, the fp16 weight forms with their scales sc (f32_forms: [1 / s_x, s_x s_w, 1 / s_h, s_h s_ws, ..])
+  // the fp32 Transition (TrCfgT<D, H, true>): x / out fp32, the fp16 weight forms
+  // with their scales sc (f32_forms: [1 / s_x, s_x s_w, 1 / s_h, s_h s_ws, ..])
   const float* x32;
   float* out32;
   const float* sc;
@@ -66,12 +68,12 @@ template <int D_ = 128, int H_ = 512, bool F32_ = false>
 struct TrCfgT {
   // 8 warps: one CTA per SM, 4-slot ring; 4 warps: two independent CTAs per SM (the SM sub-partition's two warps belong to different
   // CTAs), 2-slot ring in lockstep
-  // F32: fp32 x / out on fp16 tensor cores with fp32 accumulation (the wide family's fp32 scheme, fused): 16 rows per warp (MTF = 1: the fp32
-  // output accumulator takes the registers of the second m16 tile), inference only
+  // F32: fp32 x / out on fp16 tensor cores with fp32 accumulation (the wide family's fp32 scheme, fused): 16 rows per warp (MTF = 1: the
+  // fp32 output accumulator takes the registers of the second m16 tile), inference only
   static constexpr bool F32 = F32_;
-  // F32H (RTX 5090 build): the fp32 Transition squeezes in f16 accumulation (twice the f32-accumulate tensor rate on GeForce Blackwell, half the
-  // accumulator registers: 32 rows per warp, the weights stream from L2 half as often); h16 carries a per-call power of two (f16s) so that the
-  // worst-case sum of H products stays inside f16 range; the residual is added in fp32 at the store
+  // F32H (RTX 5090 build): the fp32 Transition squeezes in f16 accumulation (twice the f32-accumulate tensor rate on GeForce Blackwell,
+  // half the accumulator registers: 32 rows per warp, the weights stream from L2 half as often); h16 carries a per-call power of two (f16s)
+  // so that the worst-case sum of H products stays inside f16 range; the residual is added in fp32 at the store
   static constexpr bool F32H = F32 && TR_F32H;
   static constexpr int MTF = F32 && !F32H ? 1 : 2;   // m16 tiles per warp of a full work item
   static constexpr int D = D_, H = H_, NWARP = TR_NWARP, NTHR = 32 * NWARP, MINB = 8 / NWARP, BM = 16 * MTF * NWARP;
@@ -79,7 +81,8 @@ struct TrCfgT {
 #ifndef TR_CH
 #define TR_CH 32
 #endif
-  static constexpr int CH = TR_CH, NCHUNK = H / CH, NSTEP = CH / 16;   // hidden units per ring slot, chunks per tile, 16-unit steps per chunk
+  static constexpr int CH = TR_CH, NCHUNK = H / CH, NSTEP = CH / 16;   // hidden units per ring slot, chunks
+                                                                       // per tile, 16-unit steps per chunk
   static constexpr int SLOT_W1 = 2 * CH * D * 2;            // [16 k-granules][2 CH rows (a | b of the 16-unit steps)][16 B]
   static constexpr int GR1 = 2 * CH * 16;                   // W1 k-granule stride
   static constexpr int SLOT = SLOT_W1 + CH * D * 2;         // + [CH / 8 hidden-granules][128 out rows][16 B]
@@ -123,9 +126,10 @@ DEVI uint32_t swz_x(uint32_t r, uint32_t G) { return r * 256 + ((G ^ ((r & 1u) <
 
 // GEMM2 runs in f16 (h and Ws as f16, f16 accumulation): the same tensor rate on sm_80 as f32 accumulation and half the accumulator
 // registers (64 instead of 128 for 32 x 128 outputs); the accumulator starts at x, so it also carries the residual.
-// The accumulator carries (x + Ws h) * TR_RESID_SCALE: a bf16 x reaches 3.4e38 but an f16 only 65504 (AF3 5I28 msa_transition: |x| = 65536 -> inf), so x
-// starts scaled by 2^-4 and the packed Ws (pack flag bit 30) carries the same factor; the bf16 store multiplies it back (powers of two: exact except at
-// the f16 subnormal floor).  |x| up to 1.0e6 is finite.  The fp32 builds (G::F32) add x in fp32 at the store: not affected.
+// The accumulator carries (x + Ws h) * TR_RESID_SCALE: a bf16 x reaches 3.4e38 but an f16 only 65504 (AF3 5I28 msa_transition: |x| = 65536
+// -> inf), so x starts scaled by 2^-4 and the packed Ws (pack flag bit 30) carries the same factor; the bf16 store multiplies it back
+// (powers of two: exact except at the f16 subnormal floor).  |x| up to 1.0e6 is finite.  The fp32 builds (G::F32) add x in fp32 at the
+// store: not affected.
 constexpr float TR_RESID_SCALE = 1.f / 16.f, TR_RESID_UNSCALE = 16.f;
 DEVI void mma16816_h(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
@@ -145,7 +149,8 @@ DEVI uint32_t swiglu2(float a0, float b0, float a1, float b1) {
 #endif
 }
 
-// the fp32 path: a = acc s_ab, b likewise, h = silu(a) b in fp32 (sigmoid_f32, as the wide fp32 kernels), fp16 h / s_h (s_h = sc[2] = 1 / s_h)
+// the fp32 path: a = acc s_ab, b likewise, h = silu(a) b in fp32 (sigmoid_f32,
+// as the wide fp32 kernels), fp16 h / s_h (s_h = sc[2] = 1 / s_h)
 DEVI uint32_t swiglu2_f32(float a0, float b0, float a1, float b1, float s_ab, float s_h) {
   a0 *= s_ab; b0 *= s_ab; a1 *= s_ab; b1 *= s_ab;
   return pack_f16(a0 * sigmoid_f32(a0) * b0 * s_h, a1 * sigmoid_f32(a1) * b1 * s_h);
@@ -192,7 +197,8 @@ DEVI void issue_w(const TrParams& p, const TrWarp& w, int c, int s) {   // chunk
 }
 
 template <class G>
-DEVI void load_x(const TrParams& p, const TrWarp& w, int r0, int mt) {  // this warp's 16 mt rows from r0 -> its staging (zero-filled past T)
+DEVI void load_x(const TrParams& p, const TrWarp& w, int r0, int mt) {  // this warp's 16 mt rows from r0 ->
+                                                                        // its staging (zero-filled past T)
 #if !TR_XSTAGE
   if (w.lane < 16 * mt && r0 + w.lane < p.T) {                // no staging: pull the rows into L2 (two 128 B lines per row)
     const char* a = G::F32 ? reinterpret_cast<const char*>(p.x32 + (size_t)(r0 + w.lane) * G::D)
@@ -225,7 +231,8 @@ DEVI void tile(const TrParams& p, TrWarp& w, int r0, int xpar, int nr0, int nmt)
   const int g8 = w.g8, q = w.q;
   const float s_ab = G::F32 ? __ldg(p.sc + 1) : 0.f;
   float s_h = G::F32 ? __ldg(p.sc + 2) : 0.f;
-  // F32H: a power of two f keeps the f16 accumulator inside its range: the sum of H products |h16| |ws16| is at most H a_max^2 max|Ws| / (s_h s_ws) (sc[4], sc[5] = D max|Ws|, sc[3])
+  // F32H: a power of two f keeps the f16 accumulator inside its range: the sum of H products
+  // |h16| |ws16| is at most H a_max^2 max|Ws| / (s_h s_ws) (sc[4], sc[5] = D max|Ws|, sc[3])
   float f16s = 1.f;
   if constexpr (G::F32H) {
     const float bound = (float)G::H * __ldg(p.sc + 4) * __ldg(p.sc + 4) * (__ldg(p.sc + 5) * (1.f / G::D)) / __ldg(p.sc + 3);
@@ -233,7 +240,8 @@ DEVI void tile(const TrParams& p, TrWarp& w, int r0, int xpar, int nr0, int nmt)
   }
   s_h *= f16s;   // the fp32 path's scales
 
-  // ---- LayerNorm of rows (16 mt + 8 hr + g8) straight into the A fragments: word v = 2 s + e2 of the thread's 2 D / 4 bytes -> fa[mt][s][hr + 2 e2].
+  // ---- LayerNorm of rows (16 mt + 8 hr + g8) straight into the A fragments:
+  // word v = 2 s + e2 of the thread's 2 D / 4 bytes -> fa[mt][s][hr + 2 e2].
   //      The same bytes (as f16) initialise the output accumulator: word J = accumulator tile J, so the residual costs nothing at the end.
   uint32_t fa[MT][NS][4];
   uint32_t acc2[MT][NJ][2];                                    // f16x2 [mt][n8 tile J][row g8 | g8 + 8]
@@ -244,7 +252,8 @@ DEVI void tile(const TrParams& p, TrWarp& w, int r0, int xpar, int nr0, int nmt)
   STAMP(1);
   float acc2f[MT][NJ][4];                                       // F32: the fp32 output accumulator [mt][n8 tile J][c0..c3]
   if constexpr (G::F32) {
-    // fp32 rows: the LayerNorm in fp32, the A fragments fp16 xn / s_x (sc[0] = 1 / s_x); the accumulator starts at 0 (the residual is added in fp32 at the store)
+    // fp32 rows: the LayerNorm in fp32, the A fragments fp16 xn / s_x (sc[0] = 1 /
+    // s_x); the accumulator starts at 0 (the residual is added in fp32 at the store)
     const float s_x = __ldg(p.sc);
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
@@ -321,7 +330,8 @@ DEVI void tile(const TrParams& p, TrWarp& w, int r0, int xpar, int nr0, int nmt)
       for (int e = 0; e < 4 * NV; ++e) { xv[2 * e] = bf16lo(wv[e]); xv[2 * e + 1] = bf16hi(wv[e]); }
 #pragma unroll
       for (int e = 0; e < 4 * NV; ++e) acc2[mt][e][hr] = LN ? pack_f16(xv[2 * e] * TR_RESID_SCALE, xv[2 * e + 1] * TR_RESID_SCALE) : 0u;   // LN: the output accumulator starts at x / 16 (the residual)
-      if (LN) {                                                  // the LayerNorm: statistics, the normalised A fragments, xn / stats for the backward
+      if (LN) {                                                  // the LayerNorm: statistics, the normalised
+                                                                 // A fragments, xn / stats for the backward
       float sm = 0.f;
 #pragma unroll
       for (int e = 0; e < 8 * NV; ++e) sm += xv[e];
@@ -356,7 +366,8 @@ DEVI void tile(const TrParams& p, TrWarp& w, int r0, int xpar, int nr0, int nmt)
 #endif
         }
       }
-      } else {                                                   // the bare FFN: the rows themselves are the A fragments (word 2 i + 0 / 1 of the thread's bytes)
+      } else {                                                   // the bare FFN: the rows themselves are the A
+                                                                 // fragments (word 2 i + 0 / 1 of the thread's bytes)
 #pragma unroll
         for (int i = 0; i < NS; ++i) { fa[mt][i][hr] = wv[2 * i]; fa[mt][i][hr + 2] = wv[2 * i + 1]; }
       }
@@ -465,8 +476,8 @@ DEVI void tile(const TrParams& p, TrWarp& w, int r0, int xpar, int nr0, int nmt)
 
   STAMP(19);
   if constexpr (G::F32) {
-    // ---- fp32 store: out = acc s_h s_ws + x (x re-read from L2, where the item's prefetch put it); tiles J = 4 i .. 4 i + 3 are the thread's 8 floats
-    // at columns 32 i + 8 q .. + 7 of its rows (32 contiguous bytes)
+    // ---- fp32 store: out = acc s_h s_ws + x (x re-read from L2, where the item's prefetch put it); tiles J = 4 i .. 4 i + 3 are the
+    // thread's 8 floats at columns 32 i + 8 q .. + 7 of its rows (32 contiguous bytes)
     const float s_o = __ldg(p.sc + 3) / f16s;
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
@@ -537,7 +548,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) tr_fwd_kernel(const TrParams
   // at once, is then half as large -- then full tiles b, b + grid, ...
   const int f = p.num_tiles / grid, rem = p.num_tiles - f * grid;
   const int rem_rows = p.T - f * grid * BM, nh = (rem_rows + BM / 2 - 1) / (BM / 2);
-  // F32H: up to two half tiles a CTA (the 2304 tiles of L 768 on 170 SMs: 94 left over = 188 halves, not a round of 14 full tiles on 94 SMs)
+  // F32H: up to two half tiles a CTA (the 2304 tiles of L 768 on 170 SMs:
+  // 94 left over = 188 halves, not a round of 14 full tiles on 94 SMs)
   constexpr int MAXH = G::F32H ? 2 : 1;
   const bool half_mode = G::MTF == 2 && rem > 0 && nh <= MAXH * grid;
   const int n_full = half_mode ? f : f + (b < rem ? 1 : 0);

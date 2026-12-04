@@ -112,16 +112,16 @@ void local_bias_samples_sm90(const float* __restrict__ partial,float* __restrict
 #else
 // lattn_dkv.cu — dK, dV and dbias of the AF3 windowed atom attention on tcgen05 (sm_100a), key-centric.
 //
-// A CTA owns 128 keys [kb, kb + 128) with kb = 128 j - 112 (so every TMEM lane quadrant's 32 keys see the same 4 query windows), one head and
-// a range of samples (SP CTAs split the samples; SP = 1 writes dbias directly). Its keys see the 7 windows W0 .. W0 + 6 (W0 = 4 j - 5,
+// A CTA owns 128 keys [kb, kb + 128) with kb = 128 j - 112 (so every TMEM lane quadrant's 32 keys see the same 4 query windows), one head
+// and a range of samples (SP CTAs split the samples; SP = 1 writes dbias directly). Its keys see the 7 windows W0 .. W0 + 6 (W0 = 4 j - 5,
 // 224 queries from q0 = 32 W0). TMEM lane = key:
 //   S^T = K Q^T [128 x 224] cols 0..223,  dP^T = V dO^T cols 224..447,  dK += dS^T Q cols 448..479,  dV += P^T dO cols 480..511.
 // Warp w (lane quadrant w & 3, band quarter w >> 2 = one query window) reads its 32 x 32 band cells of S^T / dP^T, computes
-// P = exp2(S c + bias - LSE) and dS = P (dP - D), adds dS into the dbias cells it holds in registers (summed over the samples), and -- after
-// the quadrant's four warps have read -- writes P^T and dS^T as packed bf16 over S^T (cols 0..111 / 112..223, out-of-band cells zero): the
-// TMEM A operands of dV += P^T dO and dK += dS^T Q. Each warp drains its 32 x 16 piece of dK or dV through shared memory with a TMA store
-// (the first chunk, whose start row is negative, stores with plain 16-byte rows). Warp 15 also issues the TMA loads (3 stages) and the MMAs.
-// The per-window bias (log2 domain, key mask folded in as -inf) sits in shared memory for all the samples.
+// P = exp2(S c + bias - LSE) and dS = P (dP - D), adds dS into the dbias cells it holds in registers (summed over the samples), and --
+// after the quadrant's four warps have read -- writes P^T and dS^T as packed bf16 over S^T (cols 0..111 / 112..223, out-of-band cells
+// zero): the TMEM A operands of dV += P^T dO and dK += dS^T Q. Each warp drains its 32 x 16 piece of dK or dV through shared memory with a
+// TMA store (the first chunk, whose start row is negative, stores with plain 16-byte rows). Warp 15 also issues the TMA loads (3 stages)
+// and the MMAs. The per-window bias (log2 domain, key mask folded in as -inf) sits in shared memory for all the samples.
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
 using namespace s100;
@@ -299,7 +299,8 @@ local_attn_dkv(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__
     tc_fence_after();
     tmem_st16(tl + C_PP + x0 / 2, pw);
     tmem_st16(tl + C_PS + x0 / 2, dw);
-    if (qt < 3) {                                                    // out-of-band packed columns of this quadrant: [0, 16 qd) U [16 qd + 64, 112)
+    if (qt < 3) {                                                    // out-of-band packed columns of this
+                                                                     // quadrant: [0, 16 qd) U [16 qd + 64, 112)
       const int z = qt < qd ? 16 * qt : 16 * qt + 64;
       tmem_st16z(tl + C_PP + z);
       tmem_st16z(tl + C_PS + z);

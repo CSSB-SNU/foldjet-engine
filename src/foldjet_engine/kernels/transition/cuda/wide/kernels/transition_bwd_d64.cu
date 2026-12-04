@@ -55,7 +55,8 @@ constexpr int W_HDB = W_IN + 2 * W_INB;                        // h, dA, dB: [12
 constexpr int W_BAR = W_HDB + 3 * 16384;
 // ---- DX role shared memory
 constexpr int X_RING = 0, X_SLOT = 24576;                      // 2 slots: Ws_j 8 KB at +0, then [Wa_j; Wb_j] 16 KB at +8192
-constexpr int X_IN = 2 * X_SLOT, X_INB = 32768, X_XN = 16384;  // per buffer: dy 16 KB, xn 16 KB (the xn half is reloaded with x for the epilogue)
+constexpr int X_IN = 2 * X_SLOT, X_INB = 32768, X_XN = 16384;  // per buffer: dy 16 KB, xn 16 KB (the xn
+                                                               // half is reloaded with x for the epilogue)
 constexpr int X_DGB = X_IN + 2 * X_INB;                        // [2][128] fp32 dgamma / dbeta partials (shared-memory atomics)
 constexpr int X_GAM = X_DGB + 1024;                            // gamma, fp32 [64]
 constexpr int X_BAR = X_GAM + 512;
@@ -307,7 +308,8 @@ TMN_DEVI void input_role(const Par& p, uint8_t* sm, int cta, int tid, int wg, in
     wgmma_wait<0>(); fence_regs(acc2);          // the last chunk's slot is released by the next tile's j == 0 (one release per chunk)
     // ---- epilogue: LayerNorm backward + residual + dx, in the m64n128 C-fragment layout (a quad holds one whole row)
     mbar_wait(x_full, i & 1);
-    float dgp[16], dbp[16];                                      // this tile's dgamma / dbeta partials (the gate accumulators are dead here)
+    float dgp[16], dbp[16];                                      // this tile's dgamma / dbeta partials
+                                                                 // (the gate accumulators are dead here)
 #pragma unroll
     for (int e = 0; e < 16; ++e) { dgp[e] = 0.f; dbp[e] = 0.f; }
     const int lrow = wg * WGR + 16 * warp + (lane >> 2);          // row within the 128-row tile (and + 8)

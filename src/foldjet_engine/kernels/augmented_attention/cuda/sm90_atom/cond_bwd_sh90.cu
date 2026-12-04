@@ -1,6 +1,6 @@
-// cond_bwd_sh90.cu — backward of the conditioning tables for a conditioning shared by the samples (sm_90a, wgmma), per 16-row warp tile of the
-// N shared atoms: the modulation gradients arrive as P partial rows (the sample groups of the block backward), are summed in fp32 here (the
-// sums are written out in fp32: the operands of the weight-gradient GEMMs) and run through the same products as cond_bwd90:
+// cond_bwd_sh90.cu — backward of the conditioning tables for a conditioning shared by the samples (sm_90a, wgmma), per 16-row warp tile of
+// the N shared atoms: the modulation gradients arrive as P partial rows (the sample groups of the block backward), are summed in fp32 here
+// (the sums are written out in fp32: the operands of the weight-gradient GEMMs) and run through the same products as cond_bwd90:
 //   dn = ds[:, 0:128] Ws1' + ds[:, 128:256] Wb1' + ds[:, 384:512] Ws2' + ds[:, 512:640] Wb2' + dk[:, 0:128] Wkp' + dk[:, 128:256] Wks'
 //   dcraw = ds[:, 256:384] Wso + ds[:, 640:768] Wst        dc = (LN'(dn) + dcraw) * inv_a
 // SPDX-License-Identifier: Apache-2.0

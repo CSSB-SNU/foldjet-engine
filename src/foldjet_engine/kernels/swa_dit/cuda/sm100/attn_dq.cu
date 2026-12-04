@@ -92,7 +92,7 @@ swa_attn_dq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
   const uint32_t tmem = B.tmem;
 
@@ -126,7 +126,8 @@ swa_attn_dq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
       }
     }
   } else if (warp == 1 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1 + w: head 2 hp + w)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1 + w: head 2 hp + w)
     const int w = warp - 1;
     const uint32_t tS = tmem + T_S + w * 128, tDP = tS + 64;
     // S / dP of block G (global block counter G, item li, key block kb)
@@ -164,7 +165,8 @@ swa_attn_dq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
       for (int kb = lo; kb < hi; ++kb, ++G) {
         const int s = G % ST;
         const bool last = kb == hi - 1;
-        if (nli < my_items) { issue_s(G + 1, nli, nkb, nlo, nhi); adv(nli, nkb, nlo, nhi); }   // S / dP(G + 1) first (dQ is double-buffered)
+        if (nli < my_items) { issue_s(G + 1, nli, nkb, nlo, nhi); adv(nli, nkb, nlo, nhi); }   // S / dP(G + 1) first (dQ
+                                                                                               // is double-buffered)
         mbar_wait(&B.ds_full[w][G & 1], (G >> 1) & 1);          // per buffer: the row threads may run one block ahead
         if (kb == lo && li >= 2) mbar_wait(&B.dq_free[w][qb], ((li >> 1) - 1) & 1);   // item li - 2's dQ has been read out
         tc_fence_after();
@@ -182,7 +184,8 @@ swa_attn_dq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
       }
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------------------ dS of head 2 hp + w, one query row per thread
+    // ------------------------------------------------------------------------------------------------
+    // dS of head 2 hp + w, one query row per thread
 #if SETMAXNREG
     setmaxnreg_inc<224>();
 #endif

@@ -1,12 +1,12 @@
-"""EXPERIMENTAL OuterProductMean FP8 route (``kernels.integrations.opm_fp8``, opt-in, H100): e4m3 A2 / BT from the wide prologue's FP8 build,
-cuBLASLt e4m3 grouped product, the default epilogue.
+"""EXPERIMENTAL OuterProductMean FP8 route (``kernels.integrations.opm_fp8``, opt-in, H100): e4m3 A2 / BT from the wide prologue's FP8
+build, cuBLASLt e4m3 grouped product, the default epilogue.
 
 - off (``POLICY`` None): the route is never taken and no FP8 extension is built;
 - the e4m3 operands are the default bf16 A2 / BT within one e4m3 rounding (same mask, same bit rows), masked rows exactly zero;
 - the module output against the float64 reference: inside the FP8 error budget (rms < 4 %, max < 8 % of max|y64|; the bf16 default ~0.3 %),
   finite, for both scale policies, both normalisation orders, the row-chunked product and the pair residual;
-- ``bound`` scales never saturate; ``calib`` with a forced too-small scale: the sync guard redoes the call, the lazy guard reports the peak and
-  ``rescale_all`` raises the scales in place;
+- ``bound`` scales never saturate; ``calib`` with a forced too-small scale: the sync guard redoes the call, the lazy guard reports the peak
+  and ``rescale_all`` raises the scales in place;
 - a CUDA-graph capture of a calibrated module replays to the eager output bit for bit."""
 
 import copy

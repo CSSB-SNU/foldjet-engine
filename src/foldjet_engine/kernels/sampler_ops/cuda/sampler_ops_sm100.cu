@@ -1,18 +1,25 @@
 // sampler_ops_sm100.cu -- the B200 (sm_100a) build of the sampler glue: sampler_ops.cu (the H100 source, compiled unchanged; its own module
-// definition renamed away) plus single-launch variants for the B200, where a CUDA-graph replay pays ~2 us per kernel node (2026-11-17, measurer
+// definition renamed away) plus single-launch variants for the B200, where a CUDA-graph replay pays ~2 us per kernel node (measurer
 // timing: one empty kernel 6.0 us, each further dependent kernel +2.0 us, PDL or not) and these ops are a few microseconds of work:
 //
 //   augment_noise   ONE thread-block-cluster kernel per sample (augment_noise_cl_k): the CTAs of a sample's cluster load their atoms, sum
-//                   (w, w p) per CTA, exchange the CTA sums through distributed shared memory (every CTA adds the cluster's partials in rank
-//                   order: the same total, bitwise, in every CTA, no atomics), then centre / rotate / re-noise their own atoms. Was 2 kernels.
-//   align_euler     ONE cluster kernel (align_euler_cl_k): one-pass moments about atom 0 (sum w, w m', w r', w m' r'^T) -> ONE cluster exchange
+//                   (w, w p) per CTA, exchange the CTA sums through distributed shared memory (every CTA adds the cluster's partials in
+//                   rank
+//                   order: the same total, bitwise, in every CTA, no atomics), then centre / rotate / re-noise their own atoms. Was 2
+//                   kernels.
+//   align_euler     ONE cluster kernel (align_euler_cl_k): one-pass moments about atom 0 (sum w, w m', w r', w m' r'^T) -> ONE cluster
+//                   exchange
 //                   -> the centred covariance and Horn's rotation in thread 0's registers (horn_rotation_one: no shuffles, no division per
 //                   squaring) -> the Euler update. Was 3 kernels.
-//   pool_atoms      up to 1536 CTAs: the wide kernel with every atom row of a token requested at once (SUB 32: one dependent round trip after the index load
+//   pool_atoms      up to 1536 CTAs: the wide kernel with every atom row of a token requested at once (SUB 32: one dependent round trip
+//                   after the index load
 //                   instead of three); in training it also zeroes the backward's per-row counters.
-//   pool_atoms bwd  no sort: pool_prep_b200_k writes the slot weights and buckets every gathered slot under its row (an atomic counter per row
-//                   gives a position, CAP slots a row); pool_bwd_b200_k (PDL-chained) orders each row's few slots by slot index in registers and
-//                   adds them in that order -- the stable sort's order, so the sums are those of the H100 kernel, bitwise, and reproducible.
+//   pool_atoms bwd  no sort: pool_prep_b200_k writes the slot weights and buckets every gathered slot under its row (an atomic counter per
+//   row
+//                   gives a position, CAP slots a row); pool_bwd_b200_k (PDL-chained) orders each row's few slots by slot index in
+//                   registers and
+//                   adds them in that order -- the stable sort's order, so the sums are those of the H100 kernel, bitwise, and
+//                   reproducible.
 //                   A row with more than CAP slots scans the slot keys in order instead (correct for any index, slow only for such rows).
 //                   Was prep + torch.sort (4-11 kernels: radix passes, memsets, copies) + bwd.
 // Sizes outside the single-launch contracts take sampler_ops.cu's kernels unchanged.
@@ -49,9 +56,10 @@ void launch_cluster(void (*kernel)(KArgs...), dim3 grid, dim3 block, int cluster
 }
 
 // Horn's rotation in ONE thread's registers: horn_rotation's method (N(H) + |N|_F I squared 12 times, the column of largest norm as the
-// quaternion) on the 10 distinct entries of the symmetric matrix, rescaled by a power of two (exact) from its trace before squarings 0, 3, 6, 9
-// instead of a division by the largest entry after each (trace = sum of the eigenvalues >= the largest: three squarings of a matrix with
-// trace in [1, 2) stay in [4^-8, 2^8]). ~530 instructions; the 16-entry version with a division per squaring was ~1400 (1.6 us on one thread).
+// quaternion) on the 10 distinct entries of the symmetric matrix, rescaled by a power of two (exact) from its trace before squarings 0, 3,
+// 6, 9 instead of a division by the largest entry after each (trace = sum of the eigenvalues >= the largest: three squarings of a matrix
+// with trace in [1, 2) stay in [4^-8, 2^8]). ~530 instructions; the 16-entry version with a division per squaring was ~1400 (1.6 us on one
+// thread).
 __device__ __forceinline__ void horn_rotation_one(const float* h, float* rot) {
   const float sxx = h[0], sxy = h[1], sxz = h[2], syx = h[3], syy = h[4], syz = h[5], szx = h[6], szy = h[7], szz = h[8];
   float a00 = sxx + syy + szz, a01 = syz - szy, a02 = szx - sxz, a03 = sxy - syx, a11 = sxx - syy - szz, a12 = sxy + syx, a13 = szx + sxz,
@@ -100,10 +108,11 @@ __device__ __forceinline__ void horn_rotation_one(const float* h, float* rot) {
     for (int c = 0; c < 3; ++c) rot[a * 3 + c] = Q[c * 3 + a];
 }
 
-// The cluster exchange of NV block sums (red[v * 8] of block_sums) in ONE cluster barrier: every CTA pushes its sums into slot [its rank][v] of every
-// CTA's ``inbox`` (distributed shared memory stores), the caller runs cl.sync() (release / acquire: the stores visible, none read remotely after it,
-// so no CTA can exit under a reader), then cluster_fold adds the slots in rank order -- the same total, bitwise, in every CTA. (Measured 2026-11-17:
-// a cluster barrier after the loads is free in a graph replay, a pull exchange with a second barrier costs one 2 us replay step.)
+// The cluster exchange of NV block sums (red[v * 8] of block_sums) in ONE cluster barrier: every CTA pushes its sums into slot [its
+// rank][v] of every CTA's ``inbox`` (distributed shared memory stores), the caller runs cl.sync() (release / acquire: the stores visible,
+// none read remotely after it, so no CTA can exit under a reader), then cluster_fold adds the slots in rank order -- the same total,
+// bitwise, in every CTA. (Measured: a cluster barrier after the loads is free in a graph replay, a pull exchange with a second barrier
+// costs one 2 us replay step.)
 template <int NV>
 __device__ __forceinline__ void cluster_push(cg::cluster_group& cl, const float* red, float* inbox) {
   const int nc = (int)cl.num_blocks(), me = (int)cl.block_rank();
@@ -135,7 +144,8 @@ __device__ __forceinline__ void cluster_total(cg::cluster_group& cl, const float
   }
 }
 
-// grid (nc, B), cluster (nc, 1, 1): CTA rank c of sample b owns atoms [c THREADS K, (c + 1) THREADS K) (augment_noise_k's mapping with CHUNK = THREADS K).
+// grid (nc, B), cluster (nc, 1, 1): CTA rank c of sample b owns atoms [c THREADS
+// K, (c + 1) THREADS K) (augment_noise_k's mapping with CHUNK = THREADS K).
 template <int K>
 __global__ void __launch_bounds__(THREADS) augment_noise_cl_k(const float* __restrict__ p, const float* __restrict__ w, const float* __restrict__ rv,
                                                               const float* __restrict__ tr, const float* __restrict__ noise,
@@ -289,11 +299,12 @@ __global__ void __launch_bounds__(THREADS) align_euler_cl_k(const float* __restr
 }
 
 
-// Atoms per thread K and CTAs per sample nc = ceil(N / (THREADS K)) of the cluster kernels (measured 2026-11-17, measurer timing, S 1 / 5 / 48 x
+// Atoms per thread K and CTAs per sample nc = ceil(N / (THREADS K)) of the cluster kernels (measured, measurer timing, S 1 / 5 / 48 x
 // N 1024-16384): the smallest K in 1, 2, 4 whose cluster fits (nc <= 16) while the launch stays within g_cta_per_sm CTAs per SM (B nc; past
 // that K 4 is 2-6 us faster at S 48: N 4096 align 12.1 vs 16.2, N 8192 14.1 vs 18.2); K 8 only when K 4 does not fit a cluster (2 us slower
-// than K 4 where both fit). One CTA of K 4 / 8 for N <= 2048 (no exchange) measured 2 us SLOWER than the 4- / 8-CTA cluster (align N 1024 10.0
-// vs 8.0, N 2048 12.1 vs 10.0). nc 0 when N needs more than 8 x 256 x 16 atoms a sample (the two- / three-kernel chain of sampler_ops.cu then).
+// than K 4 where both fit). One CTA of K 4 / 8 for N <= 2048 (no exchange) measured 2 us SLOWER than the 4- / 8-CTA cluster (align N 1024
+// 10.0 vs 8.0, N 2048 12.1 vs 10.0). nc 0 when N needs more than 8 x 256 x 16 atoms a sample (the two- / three-kernel chain of
+// sampler_ops.cu then).
 int g_cta_per_sm = 4;
 void cluster_shape(int64_t n, int64_t samples, int& K, int& nc) {
   const int64_t budget = (int64_t)g_cta_per_sm * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
@@ -357,8 +368,8 @@ at::Tensor align_euler_b200(at::Tensor noisy, at::Tensor denoised, at::Tensor ma
   return out;
 }
 
-// ---- pooling forward: pool_atoms_wide_k's arithmetic (same atom order, same bits) with all of a token's atoms (<= 32 a round) requested at once;
-// ``zero`` (training) is the backward's row counter array, zeroed by the sample-0 CTAs (rows / tokens entries each).
+// ---- pooling forward: pool_atoms_wide_k's arithmetic (same atom order, same bits) with all of a token's atoms (<= 32 a round) requested
+// at once; ``zero`` (training) is the backward's row counter array, zeroed by the sample-0 CTAs (rows / tokens entries each).
 template <int IC, int GC, int MC>
 __global__ void pool_atoms_b200_k(const __nv_bfloat16* __restrict__ x, const void* idx, const void* gm, const void* am, __nv_bfloat16* out, int atoms,
                                   int tokens, int rows, int channels, int* zero) {
@@ -421,11 +432,13 @@ void pool_b200(dim3 grid, cudaStream_t s, const __nv_bfloat16* x, const at::Tens
 }
 
 // [out [S, T, C] bf16, count [R] int32 (zeroed when ``train``, else empty)]
-// pool_atoms_b200_k up to g_pool_b200_max CTAs (tokens x samples), sampler_ops.cu's wide kernel (SUB 8 / 4) above. Measured 2026-11-17 (measurer
-// timing, us, base / this kernel): S1 N 8192 12.1 / 10.0, N 12288 12.1 / 10.0, S5 N 2048 (1280 CTAs) 12.1 / 10.0; equal (10.0) up to 896 CTAs;
-// from 1920 CTAs on the base kernel wins (S5 N 3072 12.1 / 14.1, S1 N 16384 12.1 / 14.1, S48 N 8192 73.5 / 116.5: 32 rows a thread in flight
-// lose to SUB 4 once the grid is several waves). Training above the limit: the base forward + a zero fill of the counters (S48 N 8192 182 / 225).
-// Rejected: a shuffle-free forward (2 channels a thread, every thread reading the token's indices itself): 16.2 us at S1 N 1024 (10.0 here).
+// pool_atoms_b200_k up to g_pool_b200_max CTAs (tokens x samples), sampler_ops.cu's wide kernel (SUB 8 / 4) above. Measured (measurer
+// timing, us, base / this kernel): S1 N 8192 12.1 / 10.0, N 12288 12.1 / 10.0, S5 N 2048 (1280 CTAs) 12.1 / 10.0; equal (10.0) up to 896
+// CTAs; from 1920 CTAs on the base kernel wins (S5 N 3072 12.1 / 14.1, S1 N 16384 12.1 / 14.1, S48 N 8192 73.5 / 116.5: 32 rows a thread in
+// flight lose to SUB 4 once the grid is several waves). Training above the limit: the base forward + a zero fill of the counters (S48 N
+// 8192 182 / 225).
+// Rejected: a shuffle-free forward (2 channels a thread, every thread
+// reading the token's indices itself): 16.2 us at S1 N 1024 (10.0 here).
 int64_t g_pool_b200_max = 1536;
 std::vector<at::Tensor> pool_atoms_b200(at::Tensor x, at::Tensor idx, at::Tensor gather_mask, at::Tensor atom_mask, bool train) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == at::kBFloat16 && x.dim() == 3, "x: contiguous bf16 cuda [S, Q, C]");
@@ -464,7 +477,8 @@ std::vector<at::Tensor> pool_atoms_b200(at::Tensor x, at::Tensor idx, at::Tensor
 // ---- pooling backward without a sort
 constexpr int CAP = 16;   // bucketed slots a row (a row with more scans the keys)
 
-// key / w as pool_atoms_prep_k; a gathered slot k also takes position atomicAdd(count[row]) of its row's bucket (positions >= CAP are not stored).
+// key / w as pool_atoms_prep_k; a gathered slot k also takes position
+// atomicAdd(count[row]) of its row's bucket (positions >= CAP are not stored).
 __global__ void pool_prep_b200_k(const void* idx, int idx_code, const void* gm, int gm_code, const void* am, int am_code, int* count, int* bucket,
                                  int* key, float* w, int atoms, int tokens, int rows) {
   pdl_trigger();
@@ -484,7 +498,8 @@ __global__ void pool_prep_b200_k(const void* idx, int idx_code, const void* gm, 
   }
 }
 
-// grid / block as pool_atoms_bwd_k (warp per row, spb samples a block). The row's slots in ascending slot order (the stable sort's), each sum as there.
+// grid / block as pool_atoms_bwd_k (warp per row, spb samples a block). The
+// row's slots in ascending slot order (the stable sort's), each sum as there.
 __global__ void __launch_bounds__(32 * BWD_ROWS) pool_bwd_b200_k(const __nv_bfloat16* __restrict__ gout, const __nv_bfloat16* __restrict__ x,
                                                                  const int* __restrict__ count, const int* __restrict__ bucket,
                                                                  const int* __restrict__ key, const float* __restrict__ w, __nv_bfloat16* __restrict__ gx,

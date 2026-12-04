@@ -1,8 +1,10 @@
-// token_pair_init_sm80.cu -- the A100 (sm_80) build of sm90/token_pair_init.cu: the backward, reduce and prep kernels and every host entry point are
-// the H100 source compiled unchanged (that file stays byte-identical); only the forward kernel differs. Its H100 form fetches the class-row table
-// by one bulk (TMA) copy completing on an mbarrier (sm_90 only); here the CTA's threads fetch it by cp.async, overlapping the same packing of the
-// rows' bins, and the sums are the H100 kernel's in the same order. How: the H100 kernel's definition is renamed (tpi_fwd_h100, its inline asm
-// emptied: it is never launched), and the host code's `tpi_fwd<<<...>>>` / cudaFuncSetAttribute(tpi_fwd, ...) bind to the kernel declared here.
+// token_pair_init_sm80.cu -- the A100 (sm_80) build of sm90/token_pair_init.cu: the backward, reduce and prep kernels and every host entry
+// point are the H100 source compiled unchanged (that file stays byte-identical); only the forward kernel differs. Its H100 form fetches the
+// class-row table by one bulk (TMA) copy completing on an mbarrier (sm_90 only); here the CTA's threads fetch it by cp.async, overlapping
+// the same packing of the rows' bins, and the sums are the H100 kernel's in the same order. How: the H100 kernel's definition is renamed
+// (tpi_fwd_h100, its inline asm
+// emptied: it is never launched), and the host code's `tpi_fwd<<<...>>>`
+// / cudaFuncSetAttribute(tpi_fwd, ...) bind to the kernel declared here.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -22,10 +24,11 @@ tpi_fwd(const float* __restrict__ left, const float* __restrict__ right, const f
         const uint8_t* __restrict__ bond, float* __restrict__ out, int B, int L, int rmax, int smax, int R);
 
 #ifdef MWE_SM120
-// RTX 5090: a persistent grid (one CTA per SM, the class-row table fetched once per CTA) over work units of TPI_UNIT_COLS columns of one row of z
+// RTX 5090: a persistent grid (one CTA per SM, the class-row table fetched
+// once per CTA) over work units of TPI_UNIT_COLS columns of one row of z
 #define TPI_UNIT_COLS 64
-// L <= TPI_WHOLE_ROW_L: one unit is a whole row (L 128 on 170 SMs: 128 one-row CTAs as the previous kernel; 64-column units split each row into two units, a 2 us loss
-// there); longer calls the 64-column units (measured L 256 / 384: 128-column units trail them by 3-8 %).
+// L <= TPI_WHOLE_ROW_L: one unit is a whole row (L 128 on 170 SMs: 128 one-row CTAs as the previous kernel; 64-column units split each row
+// into two units, a 2 us loss there); longer calls the 64-column units (measured L 256 / 384: 128-column units trail them by 3-8 %).
 #define TPI_WHOLE_ROW_L 128
 static inline int tpi_unit_cols(int L) { return L <= TPI_WHOLE_ROW_L ? TPI_WHOLE_ROW_L : TPI_UNIT_COLS; }
 static inline unsigned tpi_grid_sm120(int B, int L) {
@@ -43,8 +46,9 @@ static inline unsigned tpi_grid_sm120(int B, int L) {
 static_assert(TPI_FWD_WARPS == NWARP, "the forward launch is 32 * NWARP threads");
 
 #ifdef MWE_SM120
-// Persistent forward (R = 1 rows per tile, the 5090's setting): each CTA fetches the table once, then walks the work units (row i, 64 columns) of the whole call in a
-// grid-stride loop -- 384 one-row CTAs on 170 SMs are 2.3 waves of 3; units of 64 columns keep every SM busy to the end.  The sum order per element is the one-row kernel's.
+// Persistent forward (R = 1 rows per tile, the 5090's setting): each CTA fetches the table once, then walks the work units (row i, 64
+// columns) of the whole call in a grid-stride loop -- 384 one-row CTAs on 170 SMs are 2.3 waves of 3; units of 64 columns keep every SM
+// busy to the end.  The sum order per element is the one-row kernel's.
 template <int UC>
 __device__ __forceinline__ void tpi_fwd_persistent(const float* __restrict__ left, const float* __restrict__ right, const float* __restrict__ tbl, const int* __restrict__ ids,
         const uint8_t* __restrict__ bond, float* __restrict__ out, int B, int L, int rmax, int smax) {

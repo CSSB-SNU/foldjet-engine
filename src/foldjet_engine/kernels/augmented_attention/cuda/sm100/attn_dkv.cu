@@ -14,14 +14,14 @@ using namespace s100;
 
 #ifndef DET
 #define DET 0                            // 1: dK / dV accumulated in block order: the issuer of block G waits for the other issuer's
-#endif                                   // accumulating MMAs of block G - 1 (bitwise repeatable; AttentionPairBias builds it, 2026-11-17)
+#endif                                   // accumulating MMAs of block G - 1 (bitwise repeatable; AttentionPairBias builds it)
 #ifndef PP
 #define PP 1                             // FA4-style ping-pong: the two dS warpgroups take turns on the exponentials (named bars 3, 4)
 #endif
 #ifndef BIASNT
-#define BIASNT 0                         // 1 (AttentionPairBias, 2026-11-17 part 6): the bias read AS STORED [H, L(query), L(key)] -- a TMA box of
-#endif                                   // 128 keys x 64 queries, no swizzle; thread r reads its key column (16-bit loads, a warp 64 contiguous bytes)
-                                         // -- instead of the transposed copy: no transpose launch. A = 1 only.
+#define BIASNT 0                         // 1 (AttentionPairBias): the bias read AS STORED [H, L(query), L(key)] -- a TMA box of
+#endif                                   // 128 keys x 64 queries, no swizzle; thread r reads its key column (16-bit loads, a warp 64
+                                         // contiguous bytes) -- instead of the transposed copy: no transpose launch. A = 1 only.
 #ifndef TST
 #define TST 1                            // dK / dV leave through smem-staged TMA bulk stores (coalesced) instead of per-row st.v4
 #endif
@@ -35,7 +35,8 @@ using namespace s100;
 #define DHP 48                           // head width in memory and in the MMAs: 48 (token DiT 16 x 48), 64, 32, 16; 16 x 24: 32 (the
 #endif                                   // projection pads each head's 24 channels with 8 zero ones, so q / k / v / dO pads are exactly 0)
 #ifndef RSQDV
-#define RSQDV 0.14433756729740643f       // 1 / sqrt(real head dim): 1 / sqrt 48; 1 / sqrt 24 = 0.2041241452319315f; 1 / sqrt 16 = 0.25f; 1 / sqrt 32, 1 / sqrt 64 = 0.125f
+#define RSQDV 0.14433756729740643f       // 1 / sqrt(real head dim): 1 / sqrt 48; 1 / sqrt 24 = 0.2041241452319315f;
+                                         // 1 / sqrt 16 = 0.25f; 1 / sqrt 32, 1 / sqrt 64 = 0.125f
 #endif
 static_assert(DHP == 64 || DHP == 48 || DHP == 32 || DHP == 16, "head width 64, 48, 32 or 16");
 constexpr int BQ = 64, KM = 128, DH = DHP, DM = NHEAD * DH;
@@ -62,7 +63,7 @@ __device__ unsigned long long g_tr[8][256];
 #define PCNT 0
 #endif
 #ifndef PDLW
-#define PDLW 0                           // 1 (AttentionPairBias v20, 2026-11-17): launched as a programmatic dependent -- griddepcontrol.wait after the
+#define PDLW 0                           // 1 (AttentionPairBias): launched as a programmatic dependent -- griddepcontrol.wait after the
 #endif                                   // prologue (barriers, TMEM), then its own dependents may be scheduled
 // 2^x for a pair on the FMA pipe (as attn_fwd2.cu): degree-3 fit of 2^f, f = x - round(x), exponent added to the bit pattern
 DEVI f2 ex2_poly2(f2 x) {
@@ -324,7 +325,8 @@ augattn_dkv_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
         if (lane == 0) mbar_arrive(&B.acc_free);
         if (w == 0 && r == 0) TR(7, G);
         if (DQZ) {                                                         // zero this tile of dQ for attn_dqb's reductions (it runs next):
-          float4* zq = reinterpret_cast<float4*>(DQZ + ((size_t)a * L + k0) * DM + head * DH);   // 128 rows x DH / 4 float4, lanes along rows
+          float4* zq = reinterpret_cast<float4*>(DQZ + ((size_t)a * L + k0) * DM + head * DH);   // 128 rows x DH / 4 float4,
+                                                                                                 // lanes along rows
 #pragma unroll
           for (int k = 0; k < DH / 8; ++k) {
             const int idx = w * 16 * DH + k * 128 + (int)r, row = idx / (DH / 4), ch = idx % (DH / 4);

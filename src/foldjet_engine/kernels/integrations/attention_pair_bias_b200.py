@@ -35,6 +35,8 @@ stats and unmasked fp32 bias). B200 retains its finite masked logits. H100 uses
 zero attention update for an all-false key mask; its dWb shadow also applies
 masked_fill's zero derivative at every masked key."""
 
+# history: docs/version_history/kernels.integrations.attention_pair_bias_b200.md
+
 from __future__ import annotations
 
 import math
@@ -134,7 +136,7 @@ def _kernel_leaves(leaves) -> list[torch.Tensor]:
     Hopper: the projections stay in their own dtype (one dtype for the seven; ``prep`` rounds them to bf16 inside its pass, so an
     fp32 master costs no cast launch); only the LayerNorm vectors become fp32 (a no-op for fp32 parameters)."""
     lnw, lnb, wq, bq, wk, wv, wg, wo, lnpw, wb = leaves
-    if torch.cuda.get_device_capability(lnw.device) in ((9, 0), (10, 0)):  # B200 (2026-11-17): as Hopper, prep_dp rounds
+    if torch.cuda.get_device_capability(lnw.device) in ((9, 0), (10, 0)):  # B200: as Hopper, prep_dp rounds
         dt = wq.dtype if wq.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16
         w = [t if t.dtype == dt else t.to(dt) for t in (wq, bq, wk, wv, wg, wo, wb)]
         return [lnw.float(), lnb.float(), *w[:6], lnpw.float(), w[6]]
@@ -231,7 +233,7 @@ def _prep(
         wpack, bvec = wq.new_empty((4 * W, D), dtype=bf), wq.new_empty((4 * W,), dtype=bf)
         wf, wbo, wop = wq.new_empty((H, dp), dtype=bf), wq.new_empty((H, dp), dtype=bf), wq.new_empty((D, W), dtype=bf)
         E = _rows().ext()
-        E.prep_mb(_PREP_MB if D == 512 else 0)  # v28: one wave at D 512
+        E.prep_mb(_PREP_MB if D == 512 else 0)  # one wave at D 512
         if ln is not None and ln[0].dtype == bf and ln[0].is_contiguous():
             # the pack and LayerNorm(single) of the first batch row in one launch (prep_ln); ``ln`` = ln_rows' arguments, True appended
             E.prep_ln(wq, bq, wk, wv, wg, wo, wb, lnpw, wpack, bvec, wop, wf, qs, ws, wbo, float(gate_bias), *ln)
@@ -311,7 +313,8 @@ def inference(
     B, L = single.shape[:2]
     rows, dev = _rows(), single.device
     hopper = torch.cuda.get_device_capability(dev) == (9, 0)
-    # H100, L % 128 != 0 (FoldJet OpenDDE n = 12: 2976 tokens): the core takes whole 128-token tiles, so it runs at ``lq`` (single rows zero, the
+    # H100, L % 128 != 0 (FoldJet OpenDDE n = 12: 2976 tokens): the core takes whole 128-token tiles, so it runs at ``lq`` (single rows
+    # zero, the
     # pad keys masked, the pad query rows dropped); the PAIR is read as it is -- the pair pass writes the real [L, L] block of the [lq, lq]
     # bias planes (``pair_bias_padded``), so the call costs the unpadded pair read, not a padded copy of the whole pair
     lq = -(-L // 128) * 128 if (L % 128 and hopper) else L
@@ -377,82 +380,69 @@ def inference(
 
 
 _SIDE: dict = {}
-#: B200 step stages on side streams (FOLDJET_ENGINE_APB_B200_STREAMS=0: every stage on the caller's stream, in program order). On by default:
-#: measured under the speed tokens' graph timing (2026-11-17, same build, streams on / off): master eval 16 x 128 L 128 24.5 / 26.5 us,
-#: L 512 46.9 / 49.0 us; master train 16 x 512 L 128 91.9 / 100.3 us, L 512 307 / 326 us.
+#: B200 step stages on side streams (FOLDJET_ENGINE_APB_B200_STREAMS=0: every stage on the caller's stream, in program order). On by
+#: default: faster in master eval and train under graph timing (e.g. train 16 x 512 L 128 100.3 -> 91.9 us).
 _STREAMS = os.environ.get("FOLDJET_ENGINE_APB_B200_STREAMS", "1") != "0"
 #: B200: the bf16 pair -> bias pass on tcgen05 (sm100/pair_fwd.cu) instead of the shared mma.sync pass
 _PAIR_TC = os.environ.get("FOLDJET_ENGINE_APB_B200_PAIR_TC")
 #: B200 inference: the weight packs through ``_capture.param_forms(capture_reads_eager=True)`` (grad off): made once per parameter version,
-#: read by a capture as its eager warm-up made them. FOLDJET_ENGINE_APB_B200_EAGER_PACKS=0: packed inside every capture (one launch per replay).
+#: read by a capture as its eager warm-up made them. FOLDJET_ENGINE_APB_B200_EAGER_PACKS=0: packed inside every capture (one launch per
+#: replay).
 _EAGER_PACKS = os.environ.get("FOLDJET_ENGINE_APB_B200_EAGER_PACKS", "1") != "0"
-#: B200 bf16 inference, d_pair 128 at L 384-640: SMs the pair pass leaves free (``sm_reserve``; FOLDJET_ENGINE_APB_B200_FWD_RESERVE, 0: none).
+#: B200 bf16 inference, d_pair 128 at L 384-640: SMs the pair pass leaves free (``sm_reserve``; FOLDJET_ENGINE_APB_B200_FWD_RESERVE, 0:
+#: none).
 #: The pass fills every SM, so the q | k | v | g GEMM (ready when LayerNorm(single) ends, a few microseconds into the step) sat queued
 #: until the pass ended and ran as its tail; with 8 SMs' worth of blocks left out it starts under the pass.
 _FWD_RESERVE = int(os.environ.get("FOLDJET_ENGINE_APB_B200_FWD_RESERVE", "8"))
-#: B200 bf16 inference: the pair pass starts when LayerNorm(single) has ended (FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN=0: with the step). The pass
-#: takes every SM at once; LayerNorm launched beside it ran starved (2.0 -> 2.8-5.6 us) and the GEMM after it later still. With LayerNorm
-#: alone first (~2 us), the GEMM and the pass start together. Measured (2026-11-17, master eval, graph timing, two A / B rounds, with the
-#: step -> after LN): 16 x 128 L 128 / 256 / 768 27.1 / 34.7 / 67.3 -> 24.4 / 32.6 / 63.5-65.0 us, 12 x 128 L 512 47.0 -> 43.1, 8 x 384 L 128 /
-#: 256 / 1024 30.5 / 42.8 / 170.4 -> 26.6 / 39.0 / 165.9, 16 x 512 L 128 / 384 32.6 / 66.0 -> 30.5 / 63.4; no case slower. (The fp32 FMA pass
-#: loses the same way round: 8 x 384 L 512 147.9 -> 169.8 us, so fp32 keeps its order.)
+#: B200 bf16 inference: the pair pass starts when LayerNorm(single) has ended (FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN=0: with the step). The
+#: pass takes every SM at once; LayerNorm launched beside it ran starved (2.0 -> 2.8-5.6 us) and the GEMM after it later still. With
+#: LayerNorm alone first (~2 us), the GEMM and the pass start together: 2-4 us faster in every master eval case measured, none slower.
+#: (The fp32 FMA pass loses the same way round: 8 x 384 L 512 147.9 -> 169.8 us, so fp32 keeps its order.)
 _PAIR_AFTER_LN = os.environ.get("FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN", "1") != "0"
-#: B200 bf16 inference (v20, 2026-11-17): the core after the q | k | v | g GEMM (and its key-split combine after it) launched as programmatic
+#: B200 bf16 inference: the core after the q | k | v | g GEMM (and its key-split combine after it) launched as programmatic
 #: dependents (attn_inf -DPDLW=1, ksplit_combine through pdl_go). FOLDJET_ENGINE_APB_B200_INF_PDL=0: plain launches.
 _INF_PDL = os.environ.get("FOLDJET_ENGINE_APB_B200_INF_PDL", "1") != "0"
 
 
 def _fwd_reserve(dp: int, L: int) -> int:
-    """Measured (2026-11-17, master eval, graph timing, reserve 0 / 8 / 16 / 32): 16 x 128 L 384 / 512 / 640 40.5 / 46.9 / 57.2 -> 39.3 /
-    44.9 / 55.3 us at 8 (16: 38.8 / 45.1 / 57.3; 32: 39.4 / 44.9 / 57.3), 12 x 128 38.7 / 44.9 / 55.3 -> 36.7 / 42.9 / 55.2; level at
-    L 768 (65.4 -> 65.1), slower from L 1024 at 16 / 32 (89.9 -> 92.0 / 98.0); nothing at L 128 / 256 (24 / 48 / 74 SMs: the same medians) and
-    nothing in the training forward (its GEMM is not the tail there). The fp32 pass (8 x 384) only loses: 145.8 -> 145.8 / 147.9 / 158.2."""
+    """Measured (master eval, graph timing, reserve 0 / 8 / 16 / 32): 8 SMs save 1-2 us at 16 / 12 x 128 L 384-640; level at L 768, slower
+    from L 1024 at 16 / 32; nothing at L 128 / 256 and nothing in the training forward (its GEMM is not the tail there). The fp32 pass
+    (8 x 384) only loses."""
     return _FWD_RESERVE if _STREAMS and dp == DP and 384 <= L <= 640 else 0
 
 
-#: B200 bf16 inference, d_pair 128 (v21, 2026-11-17): the pair pass as ``pair_bias_fwd2`` (apb_pair_fwd_rows_sm100.cuh: the shared pass with
+#: B200 bf16 inference, d_pair 128: the pair pass as ``pair_bias_fwd2`` (apb_pair_fwd_rows_sm100.cuh: the shared pass with
 #: each warp's 16 rows loaded by its own lane / mbarrier) -- "stages:blocks per SM" (0: the occupancy); None: the shared pass.
 #: FOLDJET_ENGINE_APB_B200_PF2 forces (0: off).
 _PF2 = os.environ.get("FOLDJET_ENGINE_APB_B200_PF2", "2:0")
 
 
 def _pf2(dp: int, L: int, heads: int, train: bool = False) -> tuple[int, int] | None:
-    """Measured (2026-11-17, master eval step, shared -> pair_bias_fwd2 2:0, the same bits): 24 x 128 L 384 / 512 / 768 41.0 / 51.2 / 73.7
-    -> 40.9 / 49.2 / 71.6 us, 12 x 128 L 512 / 768 45.1 / 62.8 -> 43.0 / 61.4, 16 x 128 (d 512) L 640 / 768 57.2 / 65.5 -> 55.3 / 63.5, the
-    rest level; training L 768 12 x 128 194.4 -> 190.5, 24 x 128 254.0 -> 251.9, L 128 +-2 us (training: from L 384)."""
+    """Measured (master eval step, shared -> pair_bias_fwd2 2:0, the same bits): 1-2 us faster at L 384-768 for 12 / 16 / 24 heads, the
+    rest level; training L 768 2-4 us faster, L 128 +-2 us (training: from L 384)."""
     if _PF2 is None or _PF2 == "0" or dp != DP:
         return None
     s, b = _PF2.split(":")
     if s == "2" and L >= _PF2_EVF_MIN_L and not train:
-        s = "12"  # v22: the same pass with the pair loads under an L2 evict_first policy (the same bits)
+        s = "12"  # the same pass with the pair loads under an L2 evict_first policy (the same bits)
     return int(s), int(b)
 
 
-#: v22 (2026-11-17): from this L the pair tiles of ``pair_bias_fwd2`` load with an L2 evict_first policy (stages code 12). After the measurer's
-#: flush (a 256 MB zero fill, the L2 full of dirty lines) every line the pass brings in first writes a dirty one back; lines marked
-#: evict_first are chosen as victims before them, so the read-once stream mostly evicts itself. Standalone (16 x 128 L 640 / 1024, after the
-#: write flush): 30.8 / 61.5 -> 28.7 / 57.4 us (the loads alone 28.7 / 58.4 -> 24.6 / 50.1); after a read flush (clean L2) every form reads
-#: 28.7 / 54-55 us; 24 heads level (the mma / stores bound it). Step A / B (master eval, 2:0 -> 12:0, trimmed means): r41 L 768 / 1024 63.6 /
-#: 90.5 -> 61.4 / 86.7, r146 L 768 61.4 -> 57.3, r147 L 512 / 768 50.7 / 69.6 -> 49.2 / 67.7, L 384 level to +1 us (r41 / r147): from L 512.
-#: Inference only: the training forward (A / B L 512 level, L 768 -1 to -9 us) read 3 more cases above 0.667 in the measurer (r146 L 640 / 768,
-#: r222 L 768, +5 to +9 us), so it keeps the plain loads.
+#: From this L the pair tiles of ``pair_bias_fwd2`` load with an L2 evict_first policy (stages code 12). After the measurer's flush (a
+#: 256 MB zero fill, the L2 full of dirty lines) every line the pass brings in first writes a dirty one back; lines marked evict_first are
+#: chosen as victims before them, so the read-once stream mostly evicts itself (standalone 16 x 128 L 640 / 1024: 30.8 / 61.5 -> 28.7 /
+#: 57.4 us; after a read flush, a clean L2, every form reads the same; 24 heads level: the mma / stores bound it). The eval step gains
+#: from L 512 (L 384 level to +1 us). Inference only: the training forward read slower cases in the measurer (+5 to +9 us at L 640 / 768),
+#: so it keeps the plain loads.
 _PF2_EVF_MIN_L = int(os.environ.get("FOLDJET_ENGINE_APB_B200_PF2_EVF_MIN_L", "512"))
 
 
 def _pair_tc(dp: int, L: int, heads: int, train: bool = False) -> bool:
-    """Whether the bf16 pair -> bias pass runs on tcgen05 (FOLDJET_ENGINE_APB_B200_PAIR_TC=0 / 1 forces). Measured (2026-11-17, master eval step,
-    graph timing, the shared pass -> tcgen05): d_pair 256 L 512 / 768 59.3 / 94.1 -> 59.9 / 94.7 us, L 1024 / 1536 / 2048 139.7 / 274.3 / 458.6
-    -> 135.6 / 252.4 / 410.5; d_pair 384 (8 heads) L 384 / 512 / 640 / 768 55.2 / 72.1 / 98.2 / 126.8 -> 55.9 / 71.7 / 92.7 / 113.2, (16 heads)
-    L 256 / 384 / 512 42.9 / 59.4 / 79.8 -> 43.5 / 57.8 / 72.2; d_pair 512 L 256 / 384 / 512 / 768 45.0 / 69.5 / 88.0 / 159.7 -> 45.6 / 67.6 /
-    84.4 / 141.8. The training forward (``train``: the pass also writes the row statistics and the unmasked bias) keeps d_pair 256 from
-    L 512 (master train step 205.7 -> 202.8 us).
-
-    Re-measured (2026-11-17, round 3 part 4, Wf read before the first tiles' loads, shared -> tcgen05): eval d_pair 128 never wins
-    (16 x 128 L 128 / 512 / 768 24.5 / 44.8 / 65.5 -> 26.4 / 46.9 / 68.1 us); d_pair 256 L 512 / 768 / 1024 59.4 / 95.4 / 141.3 -> 59.2 / 94.2 / 134.9;
-    d_pair 384 x 16 heads L 128 / 256 / 384 28.6 / 42.8 / 61.2 -> 30.5 / 40.8 / 55.8, x 8 heads L 256 / 384 38.9 / 57.2 -> 40.7 / 57.0; d_pair
-    512 L 128 / 256 / 384 30.8 / 46.9 / 67.5 -> 30.6 / 42.8 / 61.4. Training (wide rows): d_pair 256 L 128 / 256 / 384 79.8 / 108.4 / 151.3 ->
-    81.8 / 106.3 / 147.5; 384 x 16 heads L 256 139.3 -> 137.0, x 8 heads L 256 / 384 108.3 / 147.8 -> 108.4 / 147.3; 512 L 128 / 256 96.1 / 143.4
-    -> 96.1 / 139.1."""
+    """Whether the bf16 pair -> bias pass runs on tcgen05 (FOLDJET_ENGINE_APB_B200_PAIR_TC=0 / 1 forces). Measured (master eval step, graph
+    timing, the shared pass -> tcgen05): d_pair 128 never wins; d_pair 256 from L 768 (L 1024 / 2048 139.7 / 458.6 -> 135.6 / 410.5 us);
+    d_pair 384 from L 256 at 16 heads, from L 384 at 8 heads; d_pair 512 everywhere (level at L 128). The training forward (``train``:
+    the pass also writes the row statistics and the unmasked bias) takes d_pair 256 from L 256 (L 256 / 384 108.4 / 151.3 -> 106.3 /
+    147.5 us)."""
     if _PAIR_TC is not None:
         return _PAIR_TC != "0"
     if dp == 512:
@@ -465,13 +455,12 @@ def _pair_tc(dp: int, L: int, heads: int, train: bool = False) -> bool:
 #: B200 training backward: SMs the pair backward leaves free (``apb_rows_sm100.cu`` sm_reserve). It fills every SM for most of the
 #: backward, so the main stream's row passes / GEMMs launched beside it (qkv_bwd, dW, dxa, ln_bwd) sat queued until it ended.
 _RESERVE = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SM_RESERVE", "8"))
-#: B200 training backward: dxa = dqkvg W (the head of the tail dxa -> ln_bwd -> finalize) is issued before dW q|k|v|g (a side stream).
-#: Measured (2026-11-17, master train, graph timing, after / before): 12 x 128 L 128 / 512 71.5 / 137.0 -> 69.4 / 133.1 us, 16 x 128 L 128 /
-#: 512 / 768 75.6 / 143.1 / 227.0 -> 71.6 / 139.1 / 218.9, 16 x 256 L 384 / 512 153.2 / 204.6 -> 149.4 / 200.7. FOLDJET_ENGINE_APB_B200_DXA_FIRST=0: after.
+#: B200 training backward: dxa = dqkvg W (the head of the tail dxa -> ln_bwd -> finalize) is issued before dW q|k|v|g (a side stream):
+#: 2-8 us faster in master train (graph timing). FOLDJET_ENGINE_APB_B200_DXA_FIRST=0: after.
 _DXA_FIRST = os.environ.get("FOLDJET_ENGINE_APB_B200_DXA_FIRST", "1") != "0"
 #: B200 training backward, d_pair 128: the pair backward on tcgen05 (sm100 ``pair_bwd.cu``) instead of the mma.sync pass (L % 128 == 0).
 _PAIR_BWD_TC = os.environ.get("FOLDJET_ENGINE_APB_B200_PAIR_BWD_TC", "1") != "0"
-#: v23 (2026-11-18): at L 128 the backward dQ + dbias pass as ``dqb_small`` (apb_rows_sm100.cu: a CTA per head and 32 query rows, mma.sync, no
+#: At L 128 / 256 the backward dQ + dbias pass as ``dqb_small`` (apb_rows_sm100.cu: a CTA per head and 32 query rows, mma.sync, no
 #: dQ combine: NH L / 32 CTAs instead of attn_dqb's NH work items). FOLDJET_ENGINE_APB_B200_DQB_SMALL=0: attn_dqb.
 _DQB_SMALL = os.environ.get("FOLDJET_ENGINE_APB_B200_DQB_SMALL", "1") != "0"
 
@@ -480,20 +469,19 @@ def _dqb_small(L: int) -> bool:
     return _DQB_SMALL and L in (128, 256)
 
 
-#: v27 (2026-11-18): the training attention backward at L 128 / 256 in ONE launch (``small_core_bwd``: gate_bwd + attn_dkv + dqb + qkv_bwd;
+#: The training attention backward at L 128 / 256 in ONE launch (``small_core_bwd``: gate_bwd + attn_dkv + dqb + qkv_bwd;
 #: a CTA per head and SBWD query / key rows). 0: the separate stages. FOLDJET_ENGINE_APB_B200_SBWD overrides.
 _SBWD = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SBWD", "32"))
 
 
-#: v27: finalize_red split into its three parts, each launched on the stream that makes its inputs (dWf part after the pair backward on
-#: side 1, the copies after the dW GEMMs on side 0, the row columns after ln_bwd on main). FOLDJET_ENGINE_APB_B200_FSPLIT=0: one launch at the end.
-#: Measured (master train, A / B, the same bits): 16 heads L 128 -0.5 .. -1.9 us, L 256 -0.6 .. -3.0, L 384 -0.2 .. -1.6, L 768 level;
-#: 12 heads L 128 +1.5, L 768 +4.1: 16 heads up to L 512 only.
+#: finalize_red split into its three parts, each launched on the stream that makes its inputs (dWf part after the pair backward on side 1,
+#: the copies after the dW GEMMs on side 0, the row columns after ln_bwd on main). FOLDJET_ENGINE_APB_B200_FSPLIT=0: one launch at the end.
+#: Measured (master train, A / B, the same bits): 16 heads 0.2-3 us faster up to L 384, L 768 level; 12 heads +1.5 to +4.1 us: 16 heads
+#: up to L 512 only (24 heads: below).
 _FSPLIT = os.environ.get("FOLDJET_ENGINE_APB_B200_FSPLIT", "1") != "0"
-#: v29: the parts form at 12 heads up to L _FS12 (0: never) and at 24 heads at the lengths _FS24_L (16 heads: L <= 512 as above);
-#: _FR_MAXH: the most heads finalize_red serves. A / B (master train r147 24 x 128, one launch -> parts): L 256 79.9 -> 76.1 us (with the
-#: pair backward reserve 16), L 384 114.7 -> 111.5, L 512 149.7 -> 148.5 (measurer: 149.5 -> 153.7, not taken), L 640 201.4 -> 197.6, L 768
-#: 248.7 -> 247.0, L 128 53.3 -> 54.5 (not taken); r146 12 x 128 L 256 69.8 -> 70.9 (not at 12 heads).
+#: The parts form at 12 heads up to L _FS12 (0: never) and at 24 heads at the lengths _FS24_L (16 heads: L <= 512 as above); _FR_MAXH: the
+#: most heads finalize_red serves. 24 x 128 master train (one launch -> parts): 1.7-3.8 us faster at L 256 / 384 / 640 / 768 (L 256 with
+#: the pair backward reserve 16), not taken at L 512 (slower in the measurer) and L 128; 12 heads L 256 +1.1 us.
 _FS12 = 0
 _FS24_L = (256, 384, 640, 768)
 _FR_MAXH = 16
@@ -514,11 +502,11 @@ def _rsqd(heads: int, d: int) -> float:
 
 
 _PBTC_RESERVE = os.environ.get("FOLDJET_ENGINE_APB_B200_PBTC_RESERVE")
-#: B200 training, d_pair 128 tail (2026-11-17, part 5; measured per head count, ``_apb/ab.py`` interleaved graph replays):
+#: B200 training, d_pair 128 tail (measured per head count, ``_apb/ab.py`` interleaved graph replays):
 #: acc_reduce + finalize in one launch (``finalize_red``) at <= 16 heads (24 heads: its 24-head column sums per thread lost 2-10 us);
 #: the gate backward with every lane busy (``gate_bwd2``) at 12 heads (24: no gain); bias^T made in the forward beside the core
 #: (``bias_transpose64``, 64-block persistent grid) at <= 16 heads or L <= 256 (24 heads L 768: 10 us slower than the backward's own
-#: transpose beside dWo). FOLDJET_ENGINE_APB_B200_P5=0: the part 4 forms everywhere.
+#: transpose beside dWo). FOLDJET_ENGINE_APB_B200_P5=0: the earlier forms everywhere.
 _P5 = os.environ.get("FOLDJET_ENGINE_APB_B200_P5", "1") != "0"
 _TR_BLOCKS = 64
 
@@ -528,7 +516,7 @@ def _fwd_transpose(heads: int, L: int) -> bool:
     return _P5 and L % 64 == 0 and (heads <= 16 or L <= 256) and not _BIASNT_ALL and not _sbwd(L, heads)
 
 
-#: B200 training backward (2026-11-17, part 6): attn_dkv reads the bias as stored (``-DBIASNT=1``) where neither the forward nor the
+#: B200 training backward: attn_dkv reads the bias as stored (``-DBIASNT=1``) where neither the forward nor the
 #: backward should transpose it. FOLDJET_ENGINE_APB_B200_BIASNT=0: never (the backward transposes); =all: everywhere (no forward transpose).
 _BIASNT = os.environ.get("FOLDJET_ENGINE_APB_B200_BIASNT", "1")
 _BIASNT_ALL = _BIASNT == "all"
@@ -541,28 +529,26 @@ def _bias_nt(heads: int, L: int) -> bool:
 
 def _pbtc_reserve(heads: int, L: int) -> int:
     """SMs the tcgen05 pair backward leaves to the row passes / GEMMs beside it (qkv_bwd, dxa, dW q|k|v|g, ln_bwd): it is bound by the
-    card's memory rate rather than by its SM count. Measured (2026-11-17, master train, graph timing, reserve 8 / 32 / 56): 16 x 128 L 384 /
-    512 / 768 120.5 / 139.2 / 223.2 -> 110.4 / 135.5 / 227.1 / (56) 114.4 / 145.2 / 244.9 us; 12 x 128 100.3 / 130.8 / 198.4 -> 98.1 /
-    131.0 / 206.8; 24 x 128 118.6 / 155.5 / 266.2 -> 118.7 / 163.6 / 281.9. FOLDJET_ENGINE_APB_B200_PBTC_RESERVE forces."""
+    card's memory rate rather than by its SM count. Measured (master train, graph timing, reserve 8 / 32 / 56): 32 wins at 16 x 128 L 384 /
+    512 (120.5 / 139.2 -> 110.4 / 135.5 us) and 12 x 128 L 384, level or slower at L 768 and at 24 heads; 56 loses.
+    FOLDJET_ENGINE_APB_B200_PBTC_RESERVE forces."""
     if _PBTC_RESERVE is not None:
         return int(_PBTC_RESERVE)
-    # v20 (2026-11-17, master train L 128, reserve 32 -> 64 / 96, trimmed means): 12 x 128 61.5 -> 61.4 / 59.4 us, 16 x 128 (d 512) 71.7 ->
-    # 69.6 / 69.6, 16 x 128 65.5 -> 63.5 / 63.4, 24 x 128 70.1 -> - / 67.6; at L 256 both lose 2-4 us
+    # L 128 (master train, reserve 32 -> 64 / 96, trimmed means): 96 is 0.1-2.5 us faster at 12 / 16 / 24 heads; at L 256 both lose 2-4 us
     if L <= 128:
-        # v27 (with small_core_bwd, master train, 96 -> 80): r147 -2.1, r148 -1.8 us, r146 / r222 level
+        # with small_core_bwd (master train, 96 -> 80): up to 2.1 us faster, the rest level
         return 80 if _sbwd(L, heads) else 96
     if L == 256 and _sbwd(L, heads):
-        return 48  # v27 (with small_core_bwd, 32 -> 48): r146 -3.1, r147 -2.5, r148 -2.2, r222 -6.0 us; 56 / 64 / 72 less
+        return 48  # with small_core_bwd (32 -> 48): 2.2-6.0 us faster; 56 / 64 / 72 less
     if L == 256 and heads == 24 and _fsplit(heads, L):
-        return 16  # v29 (24 heads, finalize parts; r147 reserve 8 / 16 / 24 / 32 / 40: 79.9 -> 76.1 / 76.7 / 76.7 / 76.6 us)
+        return 16  # (24 heads, finalize parts; reserve 8 / 16 / 24 / 32 / 40: 79.9 -> 76.1 / 76.7 / 76.7 / 76.6 us)
     return 32 if heads <= 16 and L <= 512 else 8
 
 
-#: B200 bf16 training (v20, 2026-11-17): the main stream's own kernels launched as programmatic dependents of the kernel before them (PDL:
-#: attn_fwd2 / attn_dkv -DPDLW=1, the row passes gate_rows / gate_bwd / qkv_bwd / ln_bwd / finalize_red through the extension's pdl_go; each
-#: opens with griddepcontrol.wait, so the values are the same). Measured (master train, graph replays interleaved, off -> on): L 128 12 x 128
-#: 63.5 -> 61.4 us, 16 x 256 77.8 -> 73.7, 16 x 384 90.1 -> 86.0; L 256 24 x 128 88.1 -> 84.0, 16 x 256 104.4 -> 98.4; L 512 / 768 level to
-#: 2-8 us slower (12 x 128: 125.0 -> 127.0, 190.5 -> 198.7): L <= 256 only. FOLDJET_ENGINE_APB_B200_PDL=0 / 1 forces off / on.
+#: B200 bf16 training: the main stream's own kernels launched as programmatic dependents of the kernel before them (PDL: attn_fwd2 /
+#: attn_dkv -DPDLW=1, the row passes gate_rows / gate_bwd / qkv_bwd / ln_bwd / finalize_red through the extension's pdl_go; each opens with
+#: griddepcontrol.wait, so the values are the same). Measured (master train, graph replays interleaved, off -> on): L 128 / 256 2-6 us
+#: faster; L 512 / 768 level to 2-8 us slower: L <= 256 only. FOLDJET_ENGINE_APB_B200_PDL=0 / 1 forces off / on.
 _PDL = os.environ.get("FOLDJET_ENGINE_APB_B200_PDL")
 _PDL_MAX = 256
 
@@ -586,9 +572,9 @@ def _pdl_call(E, pdl: bool, fn, *args) -> None:
 
 
 def _bwd_reserve(dp: int, L: int) -> int:
-    """Measured (2026-11-17, master training, graph timing, reserve 0 / 8 / 20): d_pair 128 x 12 heads L 256 / 512 / 768 92.1 / 141.1 /
-    212.9 -> 86.0 / 134.8 / 209.0 us at 8 (20: 85.7 / 134.9 / 215.0); a wide pair's backward is the whole step from L 512 on and loses what
-    it gives up (d_pair 256 L 512 / 768 204.8 / 362.5 -> 207.2 / 370.5 us), so it reserves only up to L 256 (112.4 -> 110.5 us)."""
+    """Measured (master training, graph timing, reserve 0 / 8 / 20): d_pair 128 x 12 heads L 256 / 512 / 768 4-6 us faster at 8 (20: no
+    better); a wide pair's backward is the whole step from L 512 on and loses what it gives up (d_pair 256 L 512 / 768 +2 / +8 us), so it
+    reserves only up to L 256 (112.4 -> 110.5 us)."""
     return _RESERVE if _STREAMS and (dp == DP or L <= 256) else 0
 
 
@@ -620,7 +606,7 @@ def _after(stream: torch.cuda.Stream, event: torch.cuda.Event) -> None:
 
 
 def _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias, extra, lp=None):
-    """``inference`` on B200 (2026-11-17): the same kernels and values, on two streams. The side stream makes the weight pack (a capture
+    """``inference`` on B200: the same kernels and values, on two streams. The side stream makes the weight pack (a capture
     records it; eager calls hit the cache) and then each batch row's pair pass (the bias planes need only Wf and the pair); the main stream
     runs LN(single), the q | k | v | g GEMM once the pack is there, the core once the row's planes are there, and to_out. At small L
     every stage is a few microseconds of latency, so the pair pass (the largest) runs under LN + GEMM instead of after them. The side
@@ -642,7 +628,8 @@ def _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias,
         xa = single.new_empty((L, D))
         wf_dp = leaves[9].shape[1]
         ln0: list = [single[0], lnw, lnb, xa, None, eps_s, out[0]]
-        # the tcgen05 pair pass forms Wf itself (it starts with the step, on the side stream); the pack + LN launch then leads the main stream
+        # the tcgen05 pair pass forms Wf itself (it starts with the step, on the side stream); the pack + LN launch then leads the main
+        # stream
         raw = tc = _pair_tc(wf_dp, L0, H)
         pack_stream = main if raw else side
         with torch.cuda.stream(pack_stream):
@@ -682,7 +669,7 @@ def _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias,
                 else:
                     was = E.sm_reserve(_fwd_reserve(wf_dp, L0))
                     pf2 = _pf2(wf_dp, L0, H)
-                    if pf2 is not None:  # v21: the B200 form of the d_pair 128 pass (per-warp tile loads)
+                    if pf2 is not None:  # the B200 form of the d_pair 128 pass (per-warp tile loads)
                         made = torch.empty(H, L0, L0, device=dev, dtype=torch.bfloat16)
                         E.pair_bias_fwd2(p2, wf, _row(mask, b), made, L0, eps_p, NEG, *pf2)
                     else:
@@ -699,14 +686,14 @@ def _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias,
             qkvg = torch.addmm(bvec, xa, wpack.t())
             _after(main, planes)
             bias.record_stream(main)
-            # v27: small_core on this path at L 128 / 256 (d_pair 256 / 384 / 512; an extra bias is folded into the planes already)
+            # small_core on this path at L 128 / 256 (d_pair 256 / 384 / 512; an extra bias is folded into the planes already)
             nf = _small_nf(L, H) if L == L0 and (extra is None or _SMALL_NFX) else 0
             if nf == 2:  # core + to_out in one launch (y = seed + o Wo^T)
                 E.small_core(qkvg, bias, wop, y, L, _INF_PDL, _SCQB)
-            elif nf == 1 or (extra is None and L == L0 and _small_long(L, H)):  # v26: the mma.sync core (128-key chunks from L 384)
+            elif nf == 1 or (extra is None and L == L0 and _small_long(L, H)):  # the mma.sync core (128-key chunks from L 384)
                 E.small_core(qkvg, bias, wop, y, L, _INF_PDL, _sc_mode(L, H))
             else:
-                _cores_b200(dev, H, D)(qkvg, bias, pdl=_INF_PDL)  # v20: the core (and its key-split combine) as programmatic dependents
+                _cores_b200(dev, H, D)(qkvg, bias, pdl=_INF_PDL)  # the core (and its key-split combine) as programmatic dependents
             if B > 1:
                 prev_core = torch.cuda.Event()
                 _rec(prev_core, main)
@@ -719,19 +706,18 @@ def _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias,
         return out if L == L0 else out[:, :L0].contiguous()
 
 
-#: B200 bf16 inference (2026-11-17, part 6): LayerNorm(single), the q | k | v | g GEMM and the pair pass in ONE launch (``inf_front``,
-#: apb_rows_sm100.cu), then the core and to_out: 3 launches per batch row instead of 5. FOLDJET_ENGINE_APB_B200_FRONT=0 / 1 forces off / on (where
+#: B200 bf16 inference: LayerNorm(single), the q | k | v | g GEMM and the pair pass in ONE launch (``inf_front``,
+#: apb_rows_sm100.cu), then the core and to_out: 3 launches per batch row instead of 5. FOLDJET_ENGINE_APB_B200_FRONT=0 / 1 forces off / on
+#: (where
 #: the kernel serves: d_pair 128 / 256, L % 128 == 0); FOLDJET_ENGINE_APB_B200_FRONT_PB: its pair blocks (0: the kernel's rule).
 _FRONT = os.environ.get("FOLDJET_ENGINE_APB_B200_FRONT")
 _FRONT_PB = os.environ.get("FOLDJET_ENGINE_APB_B200_FRONT_PB")
 
 
 def _front_pb(L: int, D: int, dp: int, heads: int) -> int:
-    """inf_front's ``pblocks``. v24 (2026-11-18): at L 256 (d_pair 128, D 384) the overlapped roles in one wave (``inf_fronto_k``, 6 pair
-    tiles per pair-only block): standalone after an L2 flush (CUPTI) 12 x 128 12.8 -> 10.6 us, 16 x 128 14.0 -> 13.3, 24 x 128 14.4 -> 11.7;
-    D 512 (16 x 128 d 512) 15.7 -> 16.5 and L 128 6.2 -> 7.7: the default split there. Step (master eval L 256, interleaved replays): 12 x 128
-    28.5 -> 26.7, 24 x 128 30.6 -> 27.7, 16 x 128 28.7 -> 29.5 us (not at 16 heads). L 384 (12 / 24 heads, D 384): KA 6 / 8 level,
-    10 / 13 / 16 1.5-7 us slower."""
+    """inf_front's ``pblocks``. At L 256 / 384 (d_pair 128, D 384, 12 / 24 heads) the overlapped roles in one wave (``inf_fronto_k``, 6
+    pair tiles per pair-only block): the master eval step 1.8-2.9 us faster at L 256 (standalone, after an L2 flush: 12 x 128
+    12.8 -> 10.6 us); 16 heads, D 512 and L 128 lose: the default split there."""
     if _FRONT_PB is not None:
         return int(_FRONT_PB)
     return -106 if (L in (256, 384) and D == 384 and dp == DP and heads in (12, 24)) else 0
@@ -748,10 +734,9 @@ def _front(dp: int, L: int, heads: int, D: int = 384) -> bool:
         return False
     if _FRONT is not None:
         return _FRONT != "0"
-    # v20 (2026-11-17): d_pair 256 at L 128 too (master eval, 400 interleaved replays, trimmed means: 16 x 256 + gate constant 28.67 ->
-    # 26.62 us, 16 x 256 level 26.63 -> 26.62; at L 256 it loses 2-4 us)
-    # v24 (2026-11-18): with the overlapped roles (``_front_pb``) also at L 384 for 12 / 24 heads at D 384 (master eval, interleaved replays:
-    # 12 x 128 36.9 -> 35.2, 24 x 128 40.2 -> 37.0 us; 16 heads level, D 512 +4, L 512 / 640 level to +6: not there)
+    # d_pair 256 at L 128 too (16 x 256 + gate constant 28.67 -> 26.62 us; at L 256 it loses 2-4 us); with the overlapped roles
+    # (``_front_pb``) also at L 384 for 12 / 24 heads at D 384 (1.7-3.2 us faster; 16 heads level, D 512 +4, L 512 / 640 level to +6:
+    # not there)
     return (dp == DP and (L <= _FRONT_MAX or (L == 384 and D == 384 and heads in (12, 24)))) or (dp == 2 * DP and L <= 128)
 
 
@@ -806,43 +791,47 @@ def _inference_front(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias
         return out
 
 
-#: v23 (2026-11-18): at L 128 / 256 the core as ``small_core`` (apb_rows_sm100.cu: a CTA per head and query block, mma.sync, launched as
+#: At L 128 / 256 the core as ``small_core`` (apb_rows_sm100.cu: a CTA per head and query block, mma.sync, launched as
 #: the front's programmatic dependent) instead of attn_inf (tcgen05, 16 work items). 1: the rule below; 2: to_out fused wherever small_core
 #: runs; 0: attn_inf + cuBLAS to_out.
-#: v26 (2026-11-18): the fused form (core + to_out in one launch: a cluster of the heads of a 16-query block exchanges the gated o by
+#: The fused form (core + to_out in one launch: a cluster of the heads of a 16-query block exchanges the gated o by
 #: st.async into each peer's shared memory; 24 heads: 2 heads per CTA, a cluster of 12) at d_pair 128, L 128 (``_small_fused``).
 _SMALL = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL", "1"))
-#: v26: queries per CTA of the fused form (16 / 32 / 64): the o exchange per CTA is (H - heads per CTA) slots of that many rows
+#: Queries per CTA of the fused form (16 / 32 / 64): the o exchange per CTA is (H - heads per CTA) slots of that many rows
 _SCQB = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SCQB", "16"))
 
 
 def _small_core(L: int, heads: int, dp: int) -> bool:
-    # measured (master eval, interleaved graph replays, attn_inf -> small_core then cuBLAS to_out): L 256 16 x 128 30.72 -> 29.49 us, 12 x 128
-    # 28.69 -> 27.25, 24 x 128 30.60 -> 29.97, 16 x 128 (d 512) 32.37 -> 30.73; d_pair 256 L 128 26.63 -> 24.59 (r42 / r43); d_pair 128 L 128
-    # core-only level to one timer step slower (12 x 128 20.47 -> 22.53); v26: d_pair 128 L 128 fused (``_small_fused``)
+    # measured (master eval, interleaved graph replays, attn_inf -> small_core then cuBLAS to_out): L 256 16 x 128 30.72 -> 29.49 us, 12 x
+    # 128
+    # 28.69 -> 27.25, 24 x 128 30.60 -> 29.97, 16 x 128 (d 512) 32.37 -> 30.73; d_pair 256 L 128 26.63 -> 24.59; d_pair 128 L 128
+    # core-only level to one timer step slower (12 x 128 20.47 -> 22.53); d_pair 128 L 128 fused (``_small_fused``)
     return _SMALL > 0 and (L == 256 or (L == 128 and (dp != DP or _small_fused(L, dp))) or _small_long(L, heads))
 
 
 def _small_fused(L: int, dp: int) -> bool:
-    # v26 (master eval, interleaved graph replays, L2 flushed, trimmed means; attn_inf + cuBLAS to_out -> fused, 16 queries per CTA):
+    # (master eval, interleaved graph replays, L2 flushed, trimmed means; attn_inf + cuBLAS to_out -> fused, 16 queries per CTA):
     # L 128 12 x 128 20.5 -> 18.4 / 18.4 -> 16.4, 16 x 128 (d 512) 22.5 -> 18.5 / 19.7, 24 x 128 20.5 -> 19.5, 16 x 128 level (18.5);
-    # 32 queries per CTA: about half of that; 64 (v23's form, 64 KB of o per CTA): level to +1.2. L 256: +2 to +10 us (the core-only form
-    # stays); d_pair 256 L 128 (r42 / r43): level.
+    # 32 queries per CTA: about half of that; 64 (64 KB of o per CTA): level to +1.2. L 256: +2 to +10 us (the core-only form
+    # stays); d_pair 256 L 128: level.
     return _SMALL == 2 or (_SMALL == 1 and L == 128 and dp == DP)
 
 
-#: v26 (2026-11-18): at L 384 / 512 / 640 the core as ``small_core`` in 128-key chunks (running maximum), no key split and no combine launch,
-#: where its CTAs fit in one wave (``_small_long``). FOLDJET_ENGINE_APB_B200_SMALL_LONG: 1 the rule, 0 off (attn_inf + key split + combine), 32 / 64
+#: At L 384 / 512 / 640 the core as ``small_core`` in 128-key chunks (running maximum), no key split and no combine launch,
+#: where its CTAs fit in one wave (``_small_long``). FOLDJET_ENGINE_APB_B200_SMALL_LONG: 1 the rule, 0 off (attn_inf + key split + combine),
+#: 32 / 64
 #: forces that many queries per CTA wherever the kernel serves (head width <= 32). FOLDJET_ENGINE_APB_B200_SMALL_QB: queries per CTA of the
 #: core-only form at L 128 / 256 (0: the rule, 32 at L 256 up to 16 heads, else 64).
 _SMALL_LONG = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_LONG", "1"))
 _SMALL_QB = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_QB", "0"))  # 0: the rule in _sc_mode
 
 
-#: v27 (2026-11-18): the non-front inference path (d_pair 256 / 384 / 512, where inf_front does not serve) at L 128 / 256: 2 the fused
-#: small_core (core + to_out) at L 128, 1 the core-only small_core at L 256, 0 attn_inf + cuBLAS to_out. FOLDJET_ENGINE_APB_B200_SMALL_NF overrides.
+#: The non-front inference path (d_pair 256 / 384 / 512, where inf_front does not serve) at L 128 / 256: 2 the fused
+#: small_core (core + to_out) at L 128, 1 the core-only small_core at L 256, 0 attn_inf + cuBLAS to_out. FOLDJET_ENGINE_APB_B200_SMALL_NF
+#: overrides.
 _SMALL_NF = os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_NF")
-_SMALL_NFX = os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_NFX", "1") != "0"  # also with an extra bias (folded into the planes by planes_fix)
+# also with an extra bias (folded into the planes by planes_fix)
+_SMALL_NFX = os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_NFX", "1") != "0"
 
 
 def _small_nf(L: int, heads: int) -> int:
@@ -855,7 +844,8 @@ def _small_nf(L: int, heads: int) -> int:
 
 
 def _small_long(L: int, heads: int) -> bool:
-    # measured (master eval, interleaved graph replays, L2 flushed, trimmed means, attn_inf + combine -> small_core 32 / 64 queries per CTA):
+    # measured (master eval, interleaved graph replays, L2 flushed, trimmed means, attn_inf + combine -> small_core 32 / 64 queries per
+    # CTA):
     # L 384 16 x 128 36.9 -> 34.8 / 35.1, 12 x 128 35.9 -> 32.8 / 33.0, 24 x 128 37.9 -> 36.3 / 35.7, 16 x 128 (d 512) 39.0 -> 34.8 / 35.5;
     # L 512 (64) 16 x 128 43.0 -> 41.0, 12 x 128 43.0 -> 40.5, 16 x 128 (d 512) 44.5 -> 41.0, 24 x 128 48.0 -> 49.5 (192 CTAs: two waves);
     # L 640 (64) 12 x 128 53.3 -> 49.1, 16 heads +0.8 to +2.6 (160 CTAs), 24 x 128 +1.9; 32 per CTA at L 512 / 640: +1 to +8 us
@@ -871,7 +861,8 @@ def _sc_mode(L: int, heads: int) -> int:
     if L <= 256:
         if _SMALL_QB:
             return 0 if _SMALL_QB == 64 else -_SMALL_QB
-        # L 256 (master eval, 64 -> 32 queries per CTA): 16 x 128 28.7 -> 28.0, 12 x 128 26.7 -> 25.0, 16 x 128 (d 512) 30.7 -> 29.0, 24 x 128
+        # L 256 (master eval, 64 -> 32 queries per CTA): 16 x 128 28.7 -> 28.0, 12 x 128 26.7 -> 25.0, 16 x 128 (d 512) 30.7 -> 29.0, 24 x
+        # 128
         # 27.8 -> 28.5 (not there); L 128 (d_pair 256 core-only): not measured, stays 64
         return -32 if (L == 256 and heads <= 16) else 0
     if _SMALL_LONG > 1:
@@ -998,11 +989,13 @@ def _backward_fake(single, pair, mask, leaves, eps_s, eps_p, saved, dy):
     ]
 
 
-#: v25 (2026-11-18): B200 bf16 / master training of 16 x 32 heads at d_single 512 (W == d_single: no head padding): the dW q | k | v | g GEMM
-#: rows and dWo ARE the parameter gradients -- ``backward_nc`` returns the two GEMM outputs, the autograd function hands out views of them, and
+#: B200 bf16 / master training of 16 x 32 heads at d_single 512 (W == d_single: no head padding): the dW q | k | v | g GEMM
+#: rows and dWo ARE the parameter gradients -- ``backward_nc`` returns the two GEMM outputs, the autograd function hands out views of them,
+#: and
 #: finalize_red_nc (no copy blocks; it reads neither GEMM output) runs on the main stream beside the GEMMs. The same values (bitwise).
-#: Measured (master train r148, graph replays interleaved, trimmed means, off -> on): L 128 63.6 / 63.5 -> 61.3 / 61.0 us, L 256 84.0 / 81.5 ->
-#: 83.4 / 83.5, L 384 110.4 / 108.6 -> 107.3 / 108.4, L 512 135.1 -> 133.0, L 768 218.4 -> 215.6; the other unpadded layouts (12 x 32, 24 x 16
+#: Measured (master train, graph replays interleaved, trimmed means, off -> on): L 128 63.6 / 63.5 -> 61.3 / 61.0 us, L 256 84.0 / 81.5 ->
+#: 83.4 / 83.5, L 384 110.4 / 108.6 -> 107.3 / 108.4, L 512 135.1 -> 133.0, L 768 218.4 -> 215.6; the other unpadded layouts (12 x 32, 24 x
+#: 16
 #: at 384: 5 MB less to copy) level to +1.6 us -- not routed. FOLDJET_ENGINE_APB_B200_NOCOPY=0: the copying finalize everywhere.
 _NOCOPY = os.environ.get("FOLDJET_ENGINE_APB_B200_NOCOPY", "1") != "0"
 _NC_SMALL = (0, 1, 3, 8, 9)  # ln_single w / b, bq, ln_pair w, Wb: finalize_red_nc's outputs
@@ -1130,7 +1123,7 @@ def backward(
     return [dx_all, dz_all, *outs]
 
 
-#: v26: the bf16 training forward at L 128 (d_pair 128) as ONE launch for the core, the gate and to_out (``small_core_train``,
+#: The bf16 training forward at L 128 (d_pair 128) as ONE launch for the core, the gate and to_out (``small_core_train``,
 #: apb_rows_sm100.cu: the fused small_core form with attn_fwd2's scaling, also writing O / LSE / og for the backward); the value is the
 #: queries per CTA (16 / 32), 0: attn_fwd2 -> gate_rows -> cuBLAS to_out. FOLDJET_ENGINE_APB_B200_TRF overrides.
 _TRF = int(os.environ.get("FOLDJET_ENGINE_APB_B200_TRF", "16"))
@@ -1138,19 +1131,17 @@ _TRF256 = int(os.environ.get("FOLDJET_ENGINE_APB_B200_TRF256", "0"))  # 1: also 
 
 
 def _train_fused(L: int, dp: int, heads: int) -> bool:
-    # v26 (master train L 128, interleaved replays, trimmed means, attn_fwd2 + gate_rows + to_out -> fused 16 / 32 queries per CTA): 12 x 128
-    # 53.6 -> 51.3 / 51.3, 24 x 128 60.3 -> 59.4 / 59.4, 16 x 128 (d 512) 60.4 -> 57.4 / 57.4, 16 x 128 58.6 -> 54.2 / 54.8; gradients within
-    # 6e-3 (relative to the max) of the attn_fwd2 path
+    # measured (master train L 128, interleaved replays, trimmed means, attn_fwd2 + gate_rows + to_out -> fused 16 / 32 queries per CTA):
+    # 12 x 128 53.6 -> 51.3 / 51.3, 24 x 128 60.3 -> 59.4 / 59.4, 16 x 128 (d 512) 60.4 -> 57.4 / 57.4, 16 x 128 58.6 -> 54.2 / 54.8;
+    # gradients within 6e-3 (relative to the max) of the attn_fwd2 path
     return _TRF > 0 and (L == 128 or (L == 256 and _TRF256 > 0)) and dp == DP and heads != 8
 
 
-#: v28 (2026-11-18): the q | k | v | g GEMM captured before the side stream's pair pass (graph node order), so its CTAs take SMs first
-#: instead of queueing behind the pair pass's persistent grid (timeline r148 L 256: the GEMM 14.8 -> 20.9 us behind the pass; first: 8.4 ->
-#: 12.0, the pass 9.1 -> 11.7 us beside it). A / B (master train, interleaved replays, trimmed means, the same bits): L 256 r147 83.2 -> 80.4,
-#: r222 75.2 -> 74.7, r148 / r146 level; L 384 / 512 r148 106.0 / 133.6 -> 104.5 / 132.5, r222 103.9 -> 102.6, r146 level; L 768 r146 198.6
-#: -> 193.6, r148 223.5 -> 218.3, r222 216.2 -> 213.8, r147 +3.4; L 640 level; L 128 +1.3 to +2.7 (not routed). Wide pairs (d_pair 256-512,
-#: the tcgen05 / wide pass) lose: r223 / r225 / r226 / r47 L 256 / 384 +3 to +14 us -- d_pair 128 only. FOLDJET_ENGINE_APB_B200_GEMM_FIRST = 0 / 1
-#: forces.
+#: The q | k | v | g GEMM captured before the side stream's pair pass (graph node order), so its CTAs take SMs first instead of queueing
+#: behind the pair pass's persistent grid (timeline L 256: the GEMM 14.8 -> 20.9 us behind the pass; first: 8.4 -> 12.0, the pass 9.1 ->
+#: 11.7 us beside it). Master train A / B (the same bits): level to 5 us faster at L 256 / 384 / 512 / 768 (one layout +3.4 at L 768),
+#: L 640 level, L 128 +1.3 to +2.7 (not routed). Wide pairs (d_pair 256-512, the tcgen05 / wide pass) lose 3-14 us at L 256 / 384 --
+#: d_pair 128 only. FOLDJET_ENGINE_APB_B200_GEMM_FIRST = 0 / 1 forces.
 _GEMM_FIRST = os.environ.get("FOLDJET_ENGINE_APB_B200_GEMM_FIRST")
 
 
@@ -1160,13 +1151,14 @@ def _gemm_first(L: int, heads: int, dp: int) -> bool:
     return dp == DP and 256 <= L <= 768 and (heads <= 16 or L == 256)
 
 
-#: v28: prep_ln's minimum blocks per SM at D 512 (__launch_bounds__(256, 5)): without it the D 512 launch took 64 registers a thread, 4
-#: blocks per SM, and the 16 x 32 pack + LayerNorm (689 blocks) ran in two waves after the flush -- 6.2 -> 4.4 us (r148, timeline). A / B
-#: (master train r148, the same bits): L 128 / 256 / 384 / 512 55.4 / 78.5 / 108.8 / 135.5 -> 53.4 / 75.9 / 106.0 / 133.6 us. D 384 (48
+#: prep_ln's minimum blocks per SM at D 512 (__launch_bounds__(256, 5)): without it the D 512 launch took 64 registers a thread, 4
+#: blocks per SM, and the 16 x 32 pack + LayerNorm (689 blocks) ran in two waves after the flush -- 6.2 -> 4.4 us (timeline). A / B
+#: (master train, the same bits): L 128 / 256 / 384 / 512 55.4 / 78.5 / 108.8 / 135.5 -> 53.4 / 75.9 / 106.0 / 133.6 us. D 384 (48
 #: registers, 5 blocks per SM already) keeps the plain build. FOLDJET_ENGINE_APB_B200_PREP_MB=0: off.
 _PREP_MB = int(os.environ.get("FOLDJET_ENGINE_APB_B200_PREP_MB", "5"))
-#: v28: the training forward runs pair_bias_fwd2 (v21's 8-lane-issue form, the same bits) from L 256 at 16 heads, else from L 384. A / B (with
-#: the GEMM first): L 256 r148 75.9 -> 73.9, r222 74.4 -> 74.0; 12 / 24 heads +1.4 / +0.8 (kept from 384). FOLDJET_ENGINE_APB_B200_PF2_TMIN forces.
+#: The training forward runs pair_bias_fwd2 (the 8-lane-issue form, the same bits) from L 256 at 16 heads, else from L 384. A / B (with the
+#: GEMM first): 16 heads L 256 75.9 -> 73.9 / 74.4 -> 74.0 us; 12 / 24 heads +1.4 / +0.8 (kept from 384).
+#: FOLDJET_ENGINE_APB_B200_PF2_TMIN forces.
 _PF2_TMIN = os.environ.get("FOLDJET_ENGINE_APB_B200_PF2_TMIN")
 
 
@@ -1185,7 +1177,7 @@ def _ln_gemm(E, ln: bool, x, lnw, lnb, xa, st, eps_s, y, main, packed, bvec, wpa
 
 
 def _forward_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias):
-    """``forward`` on B200 (2026-11-17): the same kernels and values on two streams, as ``_inference_b200``: the weight pack and each row's
+    """``forward`` on B200: the same kernels and values on two streams, as ``_inference_b200``: the weight pack and each row's
     pair pass on the side stream, LN(single) / the q | k | v | g GEMM / the core / the gate / to_out on the main one."""
     B, L = single.shape[:2]
     rows = _rows()
@@ -1194,7 +1186,7 @@ def _forward_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias):
     H, _, W, D = _geometry(leaves)
     dev = single.device
     sm = _sm100()
-    pdl = _pdl_on(L)  # v20: the main stream's own kernels as programmatic dependents
+    pdl = _pdl_on(L)  # the main stream's own kernels as programmatic dependents
     with torch.cuda.device(dev):
         main, side = torch.cuda.current_stream(dev), _side_stream(dev)
         _join(side, main)
@@ -1216,12 +1208,12 @@ def _forward_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias):
             st = st0 if b == 0 else x.new_empty((L, 2), dtype=torch.float32)
             gemm_args = (E, b > 0 or len(ln0) == 7, x, lnw, lnb, xa, st, eps_s, y, main, packed if b == 0 else None, bvec, wpack)
             gemm_first = _gemm_first(L, H, dp)
-            if gemm_first:  # v28: the q | k | v | g GEMM captured before the side pair pass (its CTAs take SMs first)
+            if gemm_first:  # the q | k | v | g GEMM captured before the side pair pass (its CTAs take SMs first)
                 qkvg = _ln_gemm(*gemm_args)
             with torch.cuda.stream(side):
                 wide: list[torch.Tensor] = []  # a wide pair: (row stats, unmasked bias) for its backward
                 pf2 = _pf2(dp, L, H, train=True) if _pf2_tmin(H) <= L else None  # L 128: +-2 us, one timer step either way
-                if pf2 is not None:  # v21: the B200 form of the d_pair 128 pass (the same bits)
+                if pf2 is not None:  # the B200 form of the d_pair 128 pass (the same bits)
                     bias = pair.new_empty((H, L, L))
                     E.pair_bias_fwd2(pair[b].view(L * L, DP), wf, m, bias, L, eps_p, NEG, *pf2)
                 elif dp == DP:
@@ -1241,7 +1233,7 @@ def _forward_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias):
             if not gemm_first:
                 qkvg = _ln_gemm(*gemm_args)
             _after(main, planes)
-            if _train_fused(L, dp, H):  # v26: core + gate + to_out in one launch (O, LSE, og saved as attn_fwd2 / gate_rows write them)
+            if _train_fused(L, dp, H):  # core + gate + to_out in one launch (O, LSE, og saved as attn_fwd2 / gate_rows write them)
                 O, LSE, og = x.new_empty((L, W), dtype=torch.float32), x.new_empty((H, L), dtype=torch.float32), x.new_empty((L, W))
                 E.small_core_train(qkvg, bias, wop, y, O, LSE, og, L, pdl, sm.APB_GEOMETRY[(H, D)][1] ** -0.5, _TRF)
             else:
@@ -1259,14 +1251,14 @@ def _forward_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias):
 
 
 def _backward_b200(single, pair, mask, leaves, eps_p, saved, dy, nocopy: bool = False):
-    """``backward`` on B200 (2026-11-17): the same kernels and values, the independent stages on three streams per batch row --
+    """``backward`` on B200: the same kernels and values, the independent stages on three streams per batch row --
     main: dO = dy Wo, the gate backward, attn_dkv, qkv_bwd, dxa, the LayerNorm backward; side 0: dWo, the bias transpose, dW q|k|v|g;
     side 1: attn_dqb, then the pair backward (it needs only dbias). The parameter-gradient accumulator's regions are disjoint per writer."""
     B, L = single.shape[:2]
     rows = _rows()
     E = rows.ext()
     sm = _sm100()
-    pdl = _pdl_on(L)  # v20: the main stream's own kernels as programmatic dependents
+    pdl = _pdl_on(L)  # the main stream's own kernels as programmatic dependents
     lnw, lnpw = leaves[0], leaves[8]
     H, _, W, D = _geometry(leaves)
     dp = leaves[9].shape[1]
@@ -1298,7 +1290,7 @@ def _backward_b200(single, pair, mask, leaves, eps_p, saved, dy, nocopy: bool = 
             _join(s1, main)
             dqkvg = torch.empty_like(qkvg)
             sbq = _sbwd(L, H)
-            if sbq:  # v27: gate_bwd + dkv + dqb + qkv_bwd in one launch; the pair backward and dxa / dW start together after it
+            if sbq:  # gate_bwd + dkv + dqb + qkv_bwd in one launch; the pair backward and dxa / dW start together after it
                 DB = torch.empty((H, L, L), device=dev, dtype=f32)
                 with torch.cuda.stream(s1):
                     dwo = torch.mm(dy2.t(), og, out_dtype=f32)
@@ -1358,7 +1350,7 @@ def _backward_b200(single, pair, mask, leaves, eps_p, saved, dy, nocopy: bool = 
             if not _DXA_FIRST:
                 dxa = dqkvg @ wpack
             _pdl_call(E, pdl, E.ln_bwd_p, dxa, x, st, lnw, dy2, dx_all[b], acc)
-            if _fsplit(H, L):  # v27: finalize_red's parts where their inputs are made (the same blocks: the same bits)
+            if _fsplit(H, L):  # finalize_red's parts where their inputs are made (the same blocks: the same bits)
                 if nocopy:
                     small = [torch.empty(leaves[i].shape, dtype=f32, device=dev) for i in _NC_SMALL]
                     ph = small[0]  # out[2], out[4..7]: not written without the copy part
@@ -1382,7 +1374,7 @@ def _backward_b200(single, pair, mask, leaves, eps_p, saved, dy, nocopy: bool = 
                 else:
                     torch._foreach_add_(outs, got)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
                 continue
-            if nocopy:  # v25: finalize reads only acc: it runs beside dWo / dW q|k|v|g, whose outputs are the gradients themselves
+            if nocopy:  # finalize reads only acc: it runs beside dWo / dW q|k|v|g, whose outputs are the gradients themselves
                 _join(main, s2)
                 small = [torch.empty(leaves[i].shape, dtype=f32, device=dev) for i in _NC_SMALL]
                 ph = small[0]  # out[2], out[4..7]: not written by finalize_red_nc
@@ -1446,7 +1438,7 @@ def _backward_attn(
     dp,
     eps_p,
 ):
-    """The v26 attention backward up to dqkvg on the main stream (gate_bwd, attn_dkv, attn_dqb / dqb_small, qkv_bwd; dWo and the bias
+    """The attention backward up to dqkvg on the main stream (gate_bwd, attn_dkv, attn_dqb / dqb_small, qkv_bwd; dWo and the bias
     transpose on s1, dqb and the pair backward on s2); returns dWo."""
     f32 = torch.float32
     dob = qkvg.new_empty((L, W))
@@ -1476,7 +1468,7 @@ def _backward_attn(
     _pdl_call(E, pdl, E.gate_bwd2 if _P5 and H == 12 else E.gate_bwd_p, dog, O, qkvg, dob, dd, dqkvg)
     _join(s2, main)
     with torch.cuda.stream(s2):
-        if _dqb_small(L):  # v23: the query rows split over NH L / 32 CTAs (the same quantities)
+        if _dqb_small(L):  # the query rows split over NH L / 32 CTAs (the same quantities)
             E.dqb_small(qkvg[:, :W], qkvg[:, W : 2 * W], qkvg[:, 2 * W : 3 * W], dob, bias, LSE, dd, DQ, DB, L, W // H, _rsqd(H, D))
         else:
             dqb()
@@ -1639,7 +1631,7 @@ class _Training(torch.autograd.Function):
             list(v[13 : 13 + ctx.saved_count]),
         )
         eps_s, eps_p = ctx.eps
-        if _nocopy(single, leaves):  # v25: B200, 16 x 32 at 512 (no head padding)
+        if _nocopy(single, leaves):  # B200, 16 x 32 at 512 (no head padding)
             dx, dz, dwp, dwo, *small = backward_nc(single, pair, mask, leaves, eps_s, eps_p, saved, dy)
             grads = _nc_grads(dwp, dwo, small)
         else:
@@ -1901,7 +1893,7 @@ def _b200_tf32_core(device_index: int, heads: int, dhp: int):
         defs = (f"NHEAD={heads}", f"DHP={dhp}", "KPERM=1")
         core.k = sm._sm100_kernel("attn_inf_tf32", "augattn_inf_tf32_sm100", device_index, defs=defs)
         core.nsm, core.runs = num_sms(device_index), sm.BoundedRuns()
-        # (2026-11-17, part 6) the attributes the class now reads: its device, and no -DQPAIR TF32 build (that one has no -DKPERM key order)
+        # the attributes the class now reads: its device, and no -DQPAIR TF32 build (that one has no -DKPERM key order)
         core.device_index, core.tf32_qpair = device_index, False  # pyright: ignore[reportAttributeAccessIssue]
         _B200_TF32_CORES[key] = core
     return core
@@ -1909,12 +1901,12 @@ def _b200_tf32_core(device_index: int, heads: int, dhp: int):
 
 def _tc32(heads: int, dp: int, L: int) -> bool:
     """fp32 inference on B200: the pair pass on the TF32 tensor cores (``pair_bias32_tc``) where it is the faster one (measured alone, L 128 /
-    512, 2026-11-17: 16 x 128 86 -> 47 us, 16 x 512 244 -> 135 us, 24 x 128 148 -> 51 us at L 512; at L 128 its fixed part makes it level or
+    512: 16 x 128 86 -> 47 us, 16 x 512 244 -> 135 us, 24 x 128 148 -> 51 us at L 512; at L 128 its fixed part makes it level or
     slower, and 8 heads' fp32 pass is short: 8 x 384 106 -> 125 us at L 512)."""
     return L % 128 == 0 and L >= 256 and (heads > 8 or (dp < 384 and L >= 384))
 
 
-#: B200 fp32 inference (2026-11-17, part 6): the pair pass on tcgen05 kind::tf32 (``sm100.apb_pair_fwd32``). FOLDJET_ENGINE_APB_B200_PF32=0 / 1
+#: B200 fp32 inference: the pair pass on tcgen05 kind::tf32 (``sm100.apb_pair_fwd32``). FOLDJET_ENGINE_APB_B200_PF32=0 / 1
 #: forces off / on (L % 128 == 0, d_pair % 64 == 0).
 _PF32 = os.environ.get("FOLDJET_ENGINE_APB_B200_PF32")
 
@@ -1925,7 +1917,7 @@ def _pf32(heads: int, dp: int, L: int) -> bool:
         return False
     if _PF32 is not None:
         return _PF32 != "0"
-    # measured (2026-11-17, A / B, fp32 eval step, FMA or mma.sync TF32 pass -> tcgen05): 8 x 384 L 256 / 384 / 512 / 768 64.5 / 98.3 / 145.4 /
+    # measured (A / B, fp32 eval step, FMA or mma.sync TF32 pass -> tcgen05): 8 x 384 L 256 / 384 / 512 / 768 64.5 / 98.3 / 145.4 /
     # 264.2 -> 55.3 / 83.9 / 120.8 / 206.8 us; at L 512 every layout: 16 x 128 84.0 -> 73.7, 12 x 128 79.9 -> 71.7, 24 x 128 92.2 -> 75.8,
     # 16 x 256 116.7 -> 96.3, 16 x 384 167.9 -> 118.9, 16 x 512 172.0 -> 143.4
     return (256 if heads == 8 and dp == 384 else 512) <= L
@@ -1951,7 +1943,7 @@ def _inference32_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra
     order), masked keys ``NEG`` (finite), then the B200 TF32 gated core built ``-DKPERM=1`` (``_b200_tf32_core``: the bias read in that key
     order, k and v^T in natural order). The B rows share one launch per row-wise stage (LN rows, the q | k | g GEMM, the v^T GEMM batched
     over the rows, to_out onto the residual seeds); the pair pass and the core run per row (each row its own bias planes).
-    B = 1 (2026-11-17): the packs and the pair pass (+ ``planes_fix``: extra_pair_bias, the pad to ``lp``) on the side stream beside LN and
+    B = 1: the packs and the pair pass (+ ``planes_fix``: extra_pair_bias, the pad to ``lp``) on the side stream beside LN and
     the GEMMs, as ``_inference_b200``."""
     B, L0 = single.shape[:2]
     L = lp or L0  # the core's length; the pair pass runs at L0

@@ -7,12 +7,12 @@
 //
 // lattn_fwd.cu's frame with the wider band. A CTA owns 128 queries (four windows) of one head and a range of samples; its keys are the 256
 // positions [q0 - 64, q0 + 192) (window w%4 = qd sees the 160 of them from 32 qd: five 32-key cells, the outer two triangular). TMEM lane =
-// query: S = Q K^T [128 x 256] in two buffers (cols 0..255 / 256..511), P (packed bf16) over the first half of its buffer, O = P V [128 x 32]
-// in cols 128..159 of the same buffer (TMEM is full: the next sample's S into that buffer is issued once O is drained, i.e. at the
+// query: S = Q K^T [128 x 256] in two buffers (cols 0..255 / 256..511), P (packed bf16) over the first half of its buffer, O = P V [128 x
+// 32] in cols 128..159 of the same buffer (TMEM is full: the next sample's S into that buffer is issued once O is drained, i.e. at the
 // tready of the following sample). Warp w < 16: lane quadrant qd = w & 3 (one window), qt = w >> 2: cells 1..3 (qt < 3), cells 0 and 4
 // (qt = 3, 64 values); the bias from shared memory ([key][query], -inf folded in); the quadrant's four warps exchange row maxima and sums
-// through shared memory; out-of-band P cells are zeroed. Warp 16 issues the TMA loads (2 stages) and the MMAs. O leaves through shared memory
-// and per-warp TMA stores; the LSE (log2 units) is written when a pointer is given.
+// through shared memory; out-of-band P cells are zeroed. Warp 16 issues the TMA loads (2 stages) and the MMAs. O leaves through shared
+// memory and per-warp TMA stores; the LSE (log2 units) is written when a pointer is given.
 // Budgets: smem 2 x 40 KB stages + 84.5 KB bias + 16 KB O staging + 8 KB reductions; TMEM 512 columns; 544 threads.
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
@@ -57,8 +57,10 @@ local_attn_esm(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__
     fence_barrier_init();
   }
   if (warp == 0) tmem_alloc(smem_u32(tptr), 512);
-#ifdef LATTN_PDL                                                       // (round 3 part 11) a programmatic dependent launch: the setup above runs
-  pdl_wait();                                                          // under the bias kernel; no global access before the wait, and the next
+#ifdef LATTN_PDL                                                       // a programmatic
+                                                                       // dependent launch: the setup above runs
+  pdl_wait();                                                          // under the bias kernel; no global
+                                                                       // access before the wait, and the next
   pdl_launch();                                                        // kernel (post_fwd) may stage its weights meanwhile
 #endif
   const int qd = warp & 3, qt = warp >> 2;

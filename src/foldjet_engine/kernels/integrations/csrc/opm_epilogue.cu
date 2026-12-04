@@ -32,7 +32,8 @@
 // EXPERIMENTAL, opt-in build (`opm_fp8.py`, never the default): the wide prologue writes A2 / BT as e4m3 bytes (static power-of-two
 // scale per operand, saturating cast, max |scaled value| reported) for a cuBLASLt e4m3 grouped product.
 #include <cuda_fp8.h>
-// round 2: f8tr != 0 also writes A2 / BT in the [s, (i,c)] layout (maps amt / bmt) from the same accumulator: no byte-transpose pass in the backward
+// f8tr != 0 also writes A2 / BT in the [s, (i,c)] layout (maps amt
+// / bmt) from the same accumulator: no byte-transpose pass in the backward
 #define OPM_F8_KPARAMS , const float* __restrict__ f8q, float* __restrict__ f8amax, const __grid_constant__ CUtensorMap amt, const __grid_constant__ CUtensorMap bmt, int f8tr
 #else
 #define OPM_F8_KPARAMS
@@ -184,7 +185,8 @@ __global__ void __launch_bounds__(256) opm_count_tiled(const unsigned* __restric
   int v=0;
   #pragma unroll 8
   for(int k=0;k<W;++k) v+=__popc(pi[k]&pj[k]);
-  norm[(long)(i0+threadIdx.y)*N+j0+threadIdx.x]=fmaxf(float(v),dmin)+doff;   // divisor = max(count, dmin) + doff: (1, 0) the clamp, (0, offset) count + offset, (S, 0) the MSA depth
+  norm[(long)(i0+threadIdx.y)*N+j0+threadIdx.x]=fmaxf(float(v),dmin)+doff;   // divisor = max(count, dmin) + doff: (1, 0) the clamp,
+                                                                             // (0, offset) count + offset, (S, 0) the MSA depth
 }
 static void opm_count_launch(const unsigned* bits, float* norm, int S, int N, float dmin = 1.0f, float doff = 0.0f) {
   const int W=S/32;
@@ -1283,7 +1285,8 @@ __device__ __forceinline__ void ld4(const void* map,void* dst,uint64_t* b,int x,
 __global__ __launch_bounds__(THREADS) void opm_epilogue_kernel(
     const __nv_bfloat16* __restrict__ O,      // [N*CH, N*CH] grouped GEMM output
     const float* __restrict__ NORM,           // [N, N]  mask counts in fp32, already clamped >= 1 (unused when BITS is set)
-    const unsigned* __restrict__ BITS, int BW, int BI0, // inference: the mask bit rows [N, BW words] (the i rows from BI0: a row chunk); the count is taken in the kernel
+    const unsigned* __restrict__ BITS, int BW, int BI0, // inference: the mask bit rows [N, BW words] (the i rows
+                                                        // from BI0: a row chunk); the count is taken in the kernel
     const __nv_bfloat16* __restrict__ BF,     // [K/16][CZ/8][32][4] pre-swizzled projection weight
     const float* __restrict__ BIAS,           // [CZ]  bf16-rounded bias, held in fp32
     const __nv_bfloat16* __restrict__ RESIDUAL, // optional [1, NI, NJ, CZ]
@@ -1512,14 +1515,15 @@ static_assert((DG_ROWT / DG_MW) * ((CHUNK / 8) / DG_NW) == DG_WARPS, "the warp g
 
 #if defined(MINIWORLD_OPM_FP8)
 #define DG_K(SPV) opm_dgrad_kernel<SPV>
-// FP8 build: weight chunks double buffered for KZ 256..511 (round-2 measurement: 256 gains vs one buffer) and always for the single-pass variant
+// FP8 build: weight chunks double buffered for KZ 256..511 (round-2
+// measurement: 256 gains vs one buffer) and always for the single-pass variant
 constexpr int dg_wbuf(int kz, bool sp) { return (sp || (kz >= 256 && kz < 512)) ? 2 : 1; }
 #else
 #define DG_K(SPV) opm_dgrad_kernel
 constexpr int dg_wbuf(int kz, bool) { return (kz >= 384 && kz < 512) ? 2 : 1; }
 #endif
 #if defined(MINIWORLD_OPM_FP8)
-// round 2: single-pass dual-plane dO (KZ = 128): the transposed plane dO^T [(j,e),(i,c)] is staged for the whole tile in shared memory
+// single-pass dual-plane dO (KZ = 128): the transposed plane dO^T [(j,e),(i,c)] is staged for the whole tile in shared memory
 // (512 rows (jl, e) x 256 bytes (il, c); words rotated by h(row) so a warp's 2-byte stores hit 32 distinct banks) and flushed at the end
 // with coalesced 4-byte stores: one GEMM, one dz read, both planes.
 constexpr int DG_T_BYTES = DG_BJ * CH * DG_BI * CH;   // 131072
@@ -1540,7 +1544,8 @@ __device__ __forceinline__ int dg_box(int p, int n) {
 }
 
 #if defined(MINIWORLD_OPM_FP8)
-template <bool SP>   // SP: the single-pass dual-plane variant (double-buffered weights, one CTA per SM); false: round 1 plane-per-launch (3 CTAs per SM)
+template <bool SP>   // SP: the single-pass dual-plane variant (double-buffered weights,
+                     // one CTA per SM); false: round 1 plane-per-launch (3 CTAs per SM)
 #endif
 __global__ __launch_bounds__(DG_THREADS) void opm_dgrad_kernel(
     const __nv_bfloat16* __restrict__ DZ,     // [NI, NJ, CZ]
@@ -1602,7 +1607,8 @@ __global__ __launch_bounds__(DG_THREADS) void opm_dgrad_kernel(
   // loop was one dependent global round trip per row, the whole of the staging time at one CTA per SM.
   if (tid < RPP * SLOTS) {
     const int z8 = (tid % SLOTS) * 8;
-    constexpr int UNR = KZ >= 384 ? 8 : (KZ > 128 ? 16 : 1);   // rows of dz in flight per thread (measured: 256 -> 16, 384 -> 8 on L768 S1024)
+    constexpr int UNR = KZ >= 384 ? 8 : (KZ > 128 ? 16 : 1);   // rows of dz in flight per thread (measured:
+                                                               // 256 -> 16, 384 -> 8 on L768 S1024)
     for (int pb = tid / SLOTS; pb < DG_NP; pb += RPP * UNR) {
       uint4 raw[UNR];
       float invs[UNR];
@@ -2183,7 +2189,8 @@ constexpr int DW_NG = 128;               // (c,e) columns per CTA.  Halving it t
                                          // pairs per warp, 80 registers and three blocks per SM
                                          // instead of two, but the extra L1 traffic (42.7 -> 55.3%
                                          // of peak) cancels the occupancy: 219 -> 226 us.
-constexpr int DW_IB = CZ > 128 ? 8 : 4;  // whole i rows per CTA: a k slice must not straddle two rows (8 when c_z is wide: halves the partial buffer)
+constexpr int DW_IB = CZ > 128 ? 8 : 4;  // whole i rows per CTA: a k slice must not straddle two
+                                         // rows (8 when c_z is wide: halves the partial buffer)
 constexpr int DW_WARPS = 8;
 constexpr int DW_THREADS = DW_WARPS * 32;
 constexpr int DW_ZT = ZW / 16;            // 8 mma m tiles down one c_z slice
@@ -2531,7 +2538,8 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
 
 #if defined(MINIWORLD_OPM_FP8)
 // FP8 training (`opm_fp8_train.py`): dO[(i,c),(j,e)] and dO^T[(j,e),(i,c)] as e4m3 / e5m2 bytes (x dgq[0]) in one launch (gridDim.z = 2),
-// the K-major operands of the two backward products dA = BT^T . dO^T and dB = A2^T . dO on cuBLASLt's TN FP8 form; dz/n and dbo as opm_dgrad.
+// the K-major operands of the two backward products dA = BT^T . dO^T and
+// dB = A2^T . dO on cuBLASLt's TN FP8 form; dz/n and dbo as opm_dgrad.
 // bw2: [2 NCH, CZ] bf16 = Wo^T rows (c, e), then rows (e, c).
 std::vector<torch::Tensor> opm_dgrad_f8(torch::Tensor dz, torch::Tensor norm, torch::Tensor bw2, int64_t ni, int64_t nj, int64_t after,
                                         torch::Tensor dgq, torch::Tensor dgamax, int64_t fmt, bool single) {
@@ -2624,9 +2632,10 @@ __global__ __launch_bounds__(1024) void opm_f8_dscale_kernel(const float* __rest
     out[0] = s; out[1] = 1.f / s;
   }
 }
-// DELAYED dO scale (round 2): no pass over dz.  st = {sd, q = 1 / sd, last scaled amax, calls pushed, overflow count}, hist [HN] true amax (unscaled).
-// The previous call's dgrad wrote max |dO * q| into amax: true = amax * sd; the next scale covers margin x max(hist) (power of two over fmax).
-// amax is zeroed here (the dgrad atomically maxes into it again).  CUDA-graph safe (all device).  seed != 0: hist is set to {seed_true, 0, ...}
+// DELAYED dO scale: no pass over dz.  st = {sd, q = 1 / sd, last scaled amax, calls pushed, overflow count}, hist [HN] true amax
+// (unscaled). The previous call's dgrad wrote max |dO * q| into amax: true = amax * sd; the next scale covers margin x max(hist) (power of
+// two over fmax). amax is zeroed here (the dgrad atomically maxes into it again).  CUDA-graph safe (all device).  seed != 0: hist is set to
+// {seed_true, 0, ...}
 __global__ void opm_f8_dscale_update_kernel(float* __restrict__ amax, float* __restrict__ hist, float* __restrict__ st, float* __restrict__ sd_out,
                                             float* __restrict__ q_out, int hn, float fmax, float margin) {
   if (threadIdx.x != 0) return;
@@ -2698,7 +2707,8 @@ torch::Tensor opm_f8_dscale(torch::Tensor dz, torch::Tensor norm, torch::Tensor 
   return out;
 }
 
-// delayed dO scale (see opm_f8_dscale_update_kernel): sd_out / q_out fp32 [1] (separate allocations), st fp32 [5], hist fp32 [hn], amax fp32 [1]
+// delayed dO scale (see opm_f8_dscale_update_kernel): sd_out / q_out fp32
+// [1] (separate allocations), st fp32 [5], hist fp32 [hn], amax fp32 [1]
 void opm_f8_dscale_update(torch::Tensor amax, torch::Tensor hist, torch::Tensor st, torch::Tensor sd_out, torch::Tensor q_out, double fmax, double margin) {
   TORCH_CHECK(amax.numel() == 1 && st.numel() == 5 && sd_out.numel() == 1 && q_out.numel() == 1 && hist.is_cuda(), "opm_f8_dscale_update: fp32 device state");
   opm_f8_dscale_update_kernel<<<1, 32, 0, at::cuda::getCurrentCUDAStream()>>>(amax.data_ptr<float>(), hist.data_ptr<float>(), st.data_ptr<float>(),
@@ -2766,7 +2776,8 @@ torch::Tensor opm_epilogue(torch::Tensor O, torch::Tensor norm, torch::Tensor bf
                            int64_t ni, int64_t nj, c10::optional<torch::Tensor> residual, int64_t after, c10::optional<torch::Tensor> out_,
                            double dmin = 1.0, double doff = 0.0, int64_t i0 = 0) {   // i0: the first i of a row chunk (mask bit rows)
   TORCH_CHECK(O.is_cuda() && O.scalar_type() == torch::kBFloat16 && O.is_contiguous(), "O: contiguous cuda bf16");
-  const bool from_bits = norm.scalar_type() == torch::kInt32;   // inference: the prologue's mask bit rows [N, S/32] instead of the fp32 count
+  const bool from_bits = norm.scalar_type() == torch::kInt32;   // inference: the prologue's mask bit rows
+                                                                // [N, S/32] instead of the fp32 count
   TORCH_CHECK((from_bits && norm.dim() == 2 && norm.size(1) % 4 == 0) || norm.scalar_type() == torch::kFloat32, "norm: fp32 count [N, N] or int32 mask bits [N, S/32]");
   TORCH_CHECK(i0 == 0 || (from_bits && i0 >= 0 && i0 + ni <= norm.size(0)), "i0: a row chunk of the mask bit rows (inference)");
   TORCH_CHECK(norm.is_contiguous(), "norm: contiguous");
@@ -2838,8 +2849,8 @@ torch::Tensor opm_epilogue(torch::Tensor O, torch::Tensor norm, torch::Tensor bf
   return out;
 }
 
-// infer: inference needs neither the transposed Wo nor the gamma-folded prologue-backward weight (two outputs left empty); pbl / pbr: RoseTTAFold3's projection
-// biases, packed as one fp32 [64] vector ([left | right], the wide prologue's `pbias`) in the same launch.
+// infer: inference needs neither the transposed Wo nor the gamma-folded prologue-backward weight (two outputs left empty); pbl / pbr:
+// RoseTTAFold3's projection biases, packed as one fp32 [64] vector ([left | right], the wide prologue's `pbias`) in the same launch.
 std::vector<torch::Tensor> opm_native_pack(std::vector<torch::Tensor> p, bool infer = false, c10::optional<torch::Tensor> pbl = c10::nullopt,
                                            c10::optional<torch::Tensor> pbr = c10::nullopt) {
   TORCH_CHECK(p.size()==6,"six parameters required");
@@ -3052,10 +3063,13 @@ std::vector<torch::Tensor> opm_prologue_wide(torch::Tensor m, torch::Tensor mask
 //   pass q      GEMM tile of 128 rows = (16 i) x (c in [8 q, 8 q + 8)) by 256 columns = (8 j) x (32 e), K = S: two consumer warpgroups
 //               (m64n256 each), a producer warpgroup (warp 0: the A / B tiles by TMA, A through a 3-D map [i][c][s]; warp 1: the weight).
 //               The fp32 accumulator is rounded to bf16 (as cuBLAS' output was) and written to shared memory as Opair[kc][pair][64 k]
-//               (kc = e / 8, k = (c, e % 8) in a row of 128 B; the XOR swizzle by the pair's j makes the fragment stores bank-conflict free).
+//               (kc = e / 8, k = (c, e % 8) in a row of 128 B; the XOR swizzle by the pair's j makes the fragment stores bank-conflict
+//               free).
 //   projection  z^T[o, pair] += W_q[o, k] Opair[pair, k] with wgmma m64n128k16: A = the 64 KiB slice of the weight that belongs to
-//               pass q (k permuted on the host to this layout), B = Opair; the 128 x 128 fp32 result stays in registers across the four passes.
-//   epilogue    / count + bias (or (. + bias) / count when `after`) + residual, bf16, to z; the count is the popcount of the two tokens' mask bits.
+//               pass q (k permuted on the host to this layout), B = Opair; the 128 x 128 fp32 result stays in registers across the four
+//               passes.
+//   epilogue    / count + bias (or (. + bias) / count when `after`) + residual, bf16, to z; the count is the popcount of the two tokens'
+//               mask bits.
 // Against one tile of 32 pairs per weight pass this streams the 256 KiB weight once per 128 pairs instead of once per 32.
 namespace opm_fused {
 #ifndef OPM_FUSED_BK
@@ -3288,7 +3302,8 @@ __global__ __launch_bounds__(384, 1) void opm_fused_kernel(
     asm volatile("bar.sync 2, 256;\n" ::: "memory");   // the counts are in shared memory; every projection wgmma has finished reading Opair
     // ---- epilogue: count, bias, bf16 -> a [pair][o] tile in the (dead) Opair buffer, then coalesced 16 B rows to z (+ residual)
     {
-      __nv_bfloat16* st = reinterpret_cast<__nv_bfloat16*>(smem + OP_OFF);   // row stride 272 B: the four lanes of a quad hit four bank groups
+      __nv_bfloat16* st = reinterpret_cast<__nv_bfloat16*>(smem + OP_OFF);   // row stride 272 B: the four lanes
+                                                                             // of a quad hit four bank groups
 #pragma unroll
       for (int t2 = 0; t2 < 16; ++t2) {
 #pragma unroll
@@ -3314,7 +3329,8 @@ __global__ __launch_bounds__(384, 1) void opm_fused_kernel(
         __nv_bfloat162* a2p = reinterpret_cast<__nv_bfloat162*>(&val);
         const __nv_bfloat162* r2p = reinterpret_cast<const __nv_bfloat162*>(&r);
 #pragma unroll
-        for (int q2 = 0; q2 < 4; ++q2) a2p[q2] = __hadd2(a2p[q2], r2p[q2]);   // the update is rounded to bf16 first, as the unfused path does
+        for (int q2 = 0; q2 < 4; ++q2) a2p[q2] = __hadd2(a2p[q2], r2p[q2]);   // the update is rounded to bf16
+                                                                              // first, as the unfused path does
       }
       *reinterpret_cast<uint4*>(Z + zi) = val;
     }

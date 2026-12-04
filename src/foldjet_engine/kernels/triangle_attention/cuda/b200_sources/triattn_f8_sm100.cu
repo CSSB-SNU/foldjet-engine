@@ -1,23 +1,28 @@
-// Triangle-attention inference forward with e4m3 P and V on the B200 (sm_100a): the H100 FP8 PV route (docs/fp8.md "TriAttn forward: FP8 PV")
-// on tcgen05 `kind::f8f6f4`.  D = 32 (d_pair 128 x 4 heads, and every other head-dim-32 shape: they share the core) or, built with -DTF_D=64,
-// 64 channels; bf16 q / k, fp16 bias, fp32 accumulation, bf16 out.  OPT-IN: the default route (triattn_sm100.cu) is untouched.
+// Triangle-attention inference forward with e4m3 P and V on the B200 (sm_100a): the H100 FP8 PV route (docs/fp8.md "TriAttn forward: FP8
+// PV") on tcgen05 `kind::f8f6f4`.  D = 32 (d_pair 128 x 4 heads, and every other head-dim-32 shape: they share the core) or, built with
+// -DTF_D=64, 64 channels; bf16 q / k, fp16 bias, fp32 accumulation, bf16 out.  OPT-IN: the default route (triattn_sm100.cu) is untouched.
 //
 //   out[b,n,h,q,:] = softmax_k( scale * q . k + bias ) @ v                    P and V on e4m3, the rest as the bf16 core
 //
 // H100 recipe, redone for tcgen05 (docs/b200/fp8.md "TriAttn FP8 on the B200"):
 //   * P is formed as e4m3 BYTES straight from the logit (no exponential): p = 2^(x - m + 8) as the e4m3 byte 8 (x - m) + 120 (an e4m3
-//     byte b is 2^((b >> 3) - 7) (1 + (b & 7) / 8): the byte of 8 x is 2^x to ~3 bits).  Per key pair: x = f16(S) * scl + bias (HFMA2, the bias fp16
-//     pre-scaled by log2 e), the tile maximum (HMNMX2), then HFMA2.RELU (t = relu(x - m + 15)) and HFMA2 (8 t + 1024: the byte is the low 8 bits of
-//     the fp16 mantissa), one PRMT a word of 4 keys; the words go to TMEM as the A operand of the PV MMA (4 e4m3 a 32-bit column, 8 columns a K = 32).
+//     byte b is 2^((b >> 3) - 7) (1 + (b & 7) / 8): the byte of 8 x is 2^x to ~3 bits).  Per key pair: x = f16(S) * scl + bias (HFMA2, the
+//     bias fp16
+//     pre-scaled by log2 e), the tile maximum (HMNMX2), then HFMA2.RELU (t = relu(x - m + 15)) and HFMA2 (8 t + 1024: the byte is the low 8
+//     bits of
+//     the fp16 mantissa), one PRMT a word of 4 keys; the words go to TMEM as the A operand of the PV MMA (4 e4m3 a 32-bit column, 8 columns
+//     a K = 32).
 //     127 is the e4m3 NaN byte: after the vote t <= 15.5, so no upper clamp is needed.
-//   * the row sum comes from the PV GEMM: [O | l] += P [V | 1] as one M128 N(D + 16) K32 e4m3 MMA (B = V^T rows 0..D-1 + 16 ones rows), so the sum is
-//     the sum of the quantised P (self-normalising, as the H100's).
-//   * V arrives as e4m3 V^T planes [B N H D][S] (f8_vtq: a per-head static power-of-two scale vinv, calibrated on the first eager call, saturation
-//     flag in `guard`), K-major in the 128-byte swizzle: 4 MMAs of K = 32 a 128-key tile (the bf16 core issues 8 of K = 16).
-//   * the row offset m: tile 0 and any row whose tile maximum leaves the window top (x - m > 0.5) put it at max + TF_RAISE (window [m - 15, m + 0.5]); the
-//     shift enters the byte conversion's constant and O / l are rescaled in TMEM (warp-uniform, after the previous PV of the row retired).  A row whose
-//     final l is below 2^(8 - TF_RAISE) / 2 (every key under the window) or not finite is recomputed exactly at the drain (exact_row).
-// TMEM: S [3 x 128] | O, l [2 rows x (D + 16)] = 480 of 512 columns at D = 32 (S x 2 + 2 x 80 = 416 at D = 64); two pair rows a task (R = 2).
+//   * the row sum comes from the PV GEMM: [O | l] += P [V | 1] as one M128 N(D + 16) K32 e4m3 MMA (B = V^T rows 0..D-1 + 16 ones rows), so
+//     the sum is the sum of the quantised P (self-normalising, as the H100's).
+//   * V arrives as e4m3 V^T planes [B N H D][S] (f8_vtq: a per-head static power-of-two scale vinv, calibrated on the first eager call,
+//     saturation flag in `guard`), K-major in the 128-byte swizzle: 4 MMAs of K = 32 a 128-key tile (the bf16 core issues 8 of K = 16).
+//   * the row offset m: tile 0 and any row whose tile maximum leaves the window top (x - m > 0.5) put it at max + TF_RAISE (window [m - 15,
+//     m + 0.5]); the shift enters the byte conversion's constant and O / l are rescaled in TMEM (warp-uniform, after the previous PV of the
+//     row retired).  A row whose final l is below 2^(8 - TF_RAISE) / 2 (every key under the window) or not finite is recomputed exactly at
+//     the drain (exact_row).
+// TMEM: S [3 x 128] | O, l [2 rows x (D + 16)] = 480 of 512 columns at D
+// = 32 (S x 2 + 2 x 80 = 416 at D = 64); two pair rows a task (R = 2).
 #include <torch/extension.h>
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
@@ -31,28 +36,34 @@ using namespace sm100;
 #define TF_NKV (TF_D == 32 ? 6 : 3)
 #endif
 #ifndef TF_RAISE_E
-#define TF_RAISE_E TF_RAISE   // the raise of a row that leaves the window after tile 0 (a larger value = fewer rescale events, a lower byte window for those rows)
+#define TF_RAISE_E TF_RAISE   // the raise of a row that leaves the window after tile 0 (a larger
+                              // value = fewer rescale events, a lower byte window for those rows)
 #endif
 #ifndef TF_RAISE
 #define TF_RAISE 3.0f    // a raised offset puts the tile maximum this far below the window top (its probability is 2^(8 - TF_RAISE))
 #endif
 #ifndef TF_Q8
-#define TF_Q8 0          // 1: q and k arrive as e4m3 rows (per-head power-of-two scales, product 1 at calibration; the logit multiplier LM[h] = 1 / (qa ka) makes it exact when widened): the QK^T MMA is kind::f8f6f4 (K = 32 in one MMA at D = 32)
+#define TF_Q8 0          // 1: q and k arrive as e4m3 rows (per-head power-of-two scales, product 1 at calibration; the logit multiplier
+                         // LM[h] = 1 / (qa ka) makes it exact when widened): the QK^T MMA is kind::f8f6f4 (K = 32 in one MMA at D = 32)
 #endif
 #ifndef TF_ABL
-#define TF_ABL 0         // (timing only, WRONG results) ablation bits: 1 no logits, 4 no tile maximum, 8 no byte conversion, 16 no S loads, 32 no P stores, 64 one QK^T MMA of two (the e4m3 q / k ceiling: K = 32 in one MMA)
+#define TF_ABL 0         // (timing only, WRONG results) ablation bits: 1 no logits, 4 no tile maximum, 8 no byte conversion,
+                         // 16 no S loads, 32 no P stores, 64 one QK^T MMA of two (the e4m3 q / k ceiling: K = 32 in one MMA)
 #endif
 
 namespace {
 constexpr int D = TF_D, BM = 128, BN = 128, R = 2, NGR = 2, NS = (TF_D == 32 ? 3 : 2), NKV = TF_NKV, NB = 2, CK = 16, NCK = BN / CK;
-constexpr int QT = BM * D, KVT = BN * D, BT = BM * BN;          // elements: q tile [128][D] bf16 (64B swizzle at D = 32, 128B at 64), k tile, bias tile 32 KiB
-constexpr int EB = TF_Q8 ? 1 : 2;                                 // bytes an element of q / k (e4m3 in the TF_Q8 build: 32B swizzle at D = 32, 64B at 64)
+constexpr int QT = BM * D, KVT = BN * D, BT = BM * BN;          // elements: q tile [128][D] bf16 (64B swizzle at
+                                                                // D = 32, 128B at 64), k tile, bias tile 32 KiB
+constexpr int EB = TF_Q8 ? 1 : 2;                                 // bytes an element of q / k (e4m3 in the TF_Q8
+                                                                  // build: 32B swizzle at D = 32, 64B at 64)
 constexpr int QBY = QT * EB;                                      // bytes of a q tile
 constexpr int KB = KVT * EB, VB = (D + 16) * 128, STG = KB + VB;   // bytes: K tile, V^T D rows + 16 ones rows of 128 B
 constexpr int OC = D + 16;                                       // [O (D), l (16)] columns a row
 constexpr int COL_S = 0, COL_O = NS * BN;
 static_assert(COL_O + R * OC <= 512, "TMEM");
-constexpr int THREADS = 480;                                      // 0 TMA, 1 QK^T, 2-5 / 6-9 softmax groups (rows 0 / 1), 10-13 epilogue, 14 PV
+constexpr int THREADS = 480;                                      // 0 TMA, 1 QK^T, 2-5 / 6-9 softmax groups
+                                                                  // (rows 0 / 1), 10-13 epilogue, 14 PV
 constexpr int SMEM = 1024 + 2 * R * QBY + NKV * STG + NB * BT * 2 + R * BM * 4 + 512;
 static_assert(SMEM <= 232448, "smem");
 constexpr uint32_t ID_S = idesc_bf16(128, BN, 0, 0);
@@ -85,7 +96,8 @@ __device__ __forceinline__ uint32_t hfma2r(uint32_t a, uint32_t b, uint32_t c) {
 __device__ __forceinline__ uint32_t hfma2(uint32_t a, uint32_t b, uint32_t c) { uint32_t r; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) { uint32_t r; asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel)); return r; }
 
-// a row whose final l is out of range is recomputed exactly (fp32, two passes over the keys from q / k / v / the pre-scaled bias in global memory)
+// a row whose final l is out of range is recomputed exactly (fp32, two passes
+// over the keys from q / k / v / the pre-scaled bias in global memory)
 template <int C>
 __device__ __noinline__ void exact_row(const __nv_bfloat16* __restrict__ qp, const __nv_bfloat16* __restrict__ kp, const __nv_bfloat16* __restrict__ vp,
                                        const __half* __restrict__ bp, int LD, int S, float scl, uint32_t* ob) {
@@ -118,7 +130,8 @@ __device__ __noinline__ void exact_row(const __nv_bfloat16* __restrict__ qp, con
   for (int k2 = 0; k2 < C / 2; ++k2) ob[k2] = pack2(o[2 * k2] * inv, o[2 * k2 + 1] * inv);
 }
 
-// the e4m3 q / k form of exact_row: logit = scl_eff * (q8 . k8) + bias with scl_eff = scale log2e / (qa ka), v bf16 at its own row stride LDV
+// the e4m3 q / k form of exact_row: logit = scl_eff * (q8 . k8) + bias
+// with scl_eff = scale log2e / (qa ka), v bf16 at its own row stride LDV
 template <int C>
 __device__ __noinline__ void exact_row8(const unsigned char* __restrict__ qp, const unsigned char* __restrict__ kp, const __nv_bfloat16* __restrict__ vp,
                                         const __half* __restrict__ bp, int LD8, int LDV, int S, float scl, uint32_t* ob) {
@@ -256,7 +269,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_f8_fwd_sm100(
         const unsigned char* q = sQ + (qb * R + r) * QBY;
         const unsigned char* kk = sKV + st * STG;
 #pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks)   // e4m3: K = 32 bytes an MMA; 32B swizzle (rows of 32 B, 8-row atoms of 256 B) at D = 32, 64B (512 B atoms) at D = 64
+        for (int ks = 0; ks < D / 32; ++ks)   // e4m3: K = 32 bytes an MMA; 32B swizzle (rows of 32 B, 8-row
+                                              // atoms of 256 B) at D = 32, 64B (512 B atoms) at D = 64
           mma_ss_f8(tmem + COL_S + b * BN, sdesc(sa(q + ks * 32), 16, D == 32 ? 256 : 512, D == 32 ? 6 : 4), sdesc(sa(kk + ks * 32), 16, D == 32 ? 256 : 512, D == 32 ? 6 : 4), ID_QK8, ks ? 1u : 0u);
 #else
         const __nv_bfloat16* q = reinterpret_cast<const __nv_bfloat16*>(sQ + (qb * R + r) * QBY);
@@ -302,7 +316,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_f8_fwd_sm100(
     for (int t = blockIdx.x; t < ntasks; t += gridDim.x, ++lt) {
       int bh, qt, g; decode(t, bh, qt, g);
 #if TF_Q8
-      const float lmh = LM[bh % H] * QV[bh % H] * QV[bh % H];            // the logit multiplier 1 / (qa ka) of the head's e4m3 q / k scales (QV: the widening factor)
+      const float lmh = LM[bh % H] * QV[bh % H] * QV[bh % H];            // the logit multiplier 1 / (qa ka) of the head's
+                                                                         // e4m3 q / k scales (QV: the widening factor)
       const uint32_t sclh = f16x2(scl * lmh, scl * lmh);
 #else
       const uint32_t sclh = f16x2(scl, scl);
@@ -344,14 +359,16 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_f8_fwd_sm100(
               }
             }
           }
-          // the tile maximum against the window top (+0.5): tile 0 and any row above the window put the offset at (max + TF_RAISE); the shift
-          // goes into the byte conversion's constant (c = 15 - offset), O / l are rescaled by 2^(old - new) (j > 0: tile 0 has nothing yet)
+          // the tile maximum against the window top (+0.5): tile 0 and any row above the window put the offset at (max + TF_RAISE); the
+          // shift goes into the byte conversion's constant (c = 15 - offset), O / l are rescaled by 2^(old - new) (j > 0: tile 0 has
+          // nothing yet)
           const __half2 hm = *reinterpret_cast<const __half2*>(&vmax);
           const float v = fmaxf(__low2float(hm), __high2float(hm));
           const bool fin = v > -60000.f && v < 60000.f;      // a tile of masked keys (-inf) or garbage keeps the offset
           const bool up = fin && (j == 0 || v > mr + 0.5f);
           const float mn = up ? v + (j == 0 ? TF_RAISE : TF_RAISE_E) : mr;
-          if (j > 0 ? __any_sync(0xffffffffu, up) : false) {   // rare, warp-uniform: O / l rescale (the PV of the previous tile of this row must have retired)
+          if (j > 0 ? __any_sync(0xffffffffu, up) : false) {   // rare, warp-uniform: O / l rescale (the PV of the
+                                                               // previous tile of this row must have retired)
             if (lane == 0) atomicAdd(STAT + 1, 1);
             const int yp = xs - R;
             wait(kve + yp % NKV, (yp / NKV) & 1);
@@ -359,7 +376,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_f8_fwd_sm100(
             const float f = up ? ex2f(mr - mn) : 1.f;
             const uint32_t oa = tmem_at(tmem + COL_O + r * OC, q * 32, 0);
 #pragma unroll 1
-            for (int hf = 0; hf < D / 32; ++hf) {               // O in 32-column halves and l (column D: the epilogue reads that one only): one load round trip each
+            for (int hf = 0; hf < D / 32; ++hf) {               // O in 32-column halves and l (column D: the epilogue
+                                                                // reads that one only): one load round trip each
               float ov[32];
               tmem_ld32(oa + hf * 32, ov);
               float lv = 0.f;
@@ -459,13 +477,15 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_f8_fwd_sm100(
 }
 
 // V^T e4m3 planes: out[(b n h) * 32 + c][s] = e4m3(v[b n s][h * 32 + c] * vinv[h]); guard = max over |v vinv| (float bits, atomicMax)
-// one CTA a (b n) row and 128-key tile: every head (the row's H * 64 bytes are read contiguously), tiles [H * 32][132] in dynamic shared memory
+// one CTA a (b n) row and 128-key tile: every head (the row's H * 64 bytes
+// are read contiguously), tiles [H * 32][132] in dynamic shared memory
 __global__ void __launch_bounds__(128) f8_vtq_kernel(const __nv_bfloat16* __restrict__ v, int ld, unsigned char* __restrict__ out, int S, int H,
                                                       const float* __restrict__ vinv, unsigned* __restrict__ guard) {
   extern __shared__ __align__(16) unsigned char vq_smem[];
   unsigned char (*tile)[132] = reinterpret_cast<unsigned char (*)[132]>(vq_smem);   // [H * 32][132]
   const int bn = blockIdx.y, s0 = blockIdx.x * 128, t = threadIdx.x;
-  constexpr int NG8 = D / 8, KGN = 128 / NG8, NPASS = 32 / KGN;   // channel groups a head, key groups a pass (4 keys each), passes over the 128 keys
+  constexpr int NG8 = D / 8, KGN = 128 / NG8, NPASS = 32 / KGN;   // channel groups a head, key groups a pass
+                                                                  // (4 keys each), passes over the 128 keys
   const int e = t % NG8, kg0 = t / NG8;                // channel group (8 channels) and key group (4 keys) of this thread
   const size_t ldq = (size_t)ld / 8;                   // row stride in uint4
   float mx = 0.f;
@@ -529,8 +549,8 @@ torch::Tensor f8_vtq(torch::Tensor v, torch::Tensor vinv, torch::Tensor guard) {
   return out;
 }
 
-// q, k, v [B, N, S, H, 32] bf16 (rows at a common stride), v8t from f8_vtq, bias bf16 [B, H, S, S] (pre-scaled by log2 e), vsc fp32 [H] (1 / vinv)
-// -> (out [B, N, S, H, 32] bf16, stat int32 [2] (cumulative: rows recomputed exactly, rare tiles))
+// q, k, v [B, N, S, H, 32] bf16 (rows at a common stride), v8t from f8_vtq, bias bf16 [B, H, S, S] (pre-scaled by log2 e), vsc fp32 [H] (1
+// / vinv) -> (out [B, N, S, H, 32] bf16, stat int32 [2] (cumulative: rows recomputed exactly, rare tiles))
 std::vector<torch::Tensor> triattn_f8_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor v8t, torch::Tensor bias, double scale,
                                           torch::Tensor vsc, torch::Tensor out_) {
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kBFloat16 && q.dim() == 5 && q.size(4) == D, "q: [B, N, S, H, D] bf16");
@@ -572,8 +592,9 @@ std::vector<torch::Tensor> triattn_f8_fwd(torch::Tensor q, torch::Tensor k, torc
 
 #if TF_Q8
 namespace {
-// q, k -> e4m3 rows: q8 = e4m3(q qa[h]), k8 = e4m3(k ka[h]) (per-head powers of two; qa ka = 1 at calibration), guard[0] = running max of |q qa|, |k ka| (float bits), guard[1] = saturation flag (> 448).
-// One uint4 (8 channels of one head) a thread and tensor; q / k / the outputs are [B N S, H D] rows (q, k at the common stride ld, the outputs dense).
+// q, k -> e4m3 rows: q8 = e4m3(q qa[h]), k8 = e4m3(k ka[h]) (per-head powers of two; qa ka = 1 at calibration), guard[0] = running max of
+// |q qa|, |k ka| (float bits), guard[1] = saturation flag (> 448). One uint4 (8 channels of one head) a thread and tensor; q / k / the
+// outputs are [B N S, H D] rows (q, k at the common stride ld, the outputs dense).
 __global__ void __launch_bounds__(256) f8_qkq_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k, int ld, int H, long rows,
                                                       unsigned char* __restrict__ q8, unsigned char* __restrict__ k8, const float* __restrict__ qa,
                                                       const float* __restrict__ ka, const float* __restrict__ qvi, unsigned* __restrict__ guard) {
@@ -622,7 +643,8 @@ std::vector<torch::Tensor> f8_qkq(torch::Tensor q, torch::Tensor k, torch::Tenso
   return {q8, k8};
 }
 
-// q8, k8 uint8 [B, N, S, H, 32] dense (f8_qkq), lm fp32 [H] (1 / (qa ka)), v bf16 [B, N, S, H, 32], v8t, bias fp16 [B, H, S, S] (pre-scaled by log2 e), vsc fp32 [H] -> (out bf16, stat)
+// q8, k8 uint8 [B, N, S, H, 32] dense (f8_qkq), lm fp32 [H] (1 / (qa ka)), v bf16 [B, N, S, H,
+// 32], v8t, bias fp16 [B, H, S, S] (pre-scaled by log2 e), vsc fp32 [H] -> (out bf16, stat)
 std::vector<torch::Tensor> triattn_f8qk_fwd(torch::Tensor q8, torch::Tensor k8, torch::Tensor lm, torch::Tensor qv, torch::Tensor v, torch::Tensor v8t, torch::Tensor bias, double scale,
                                             torch::Tensor vsc, torch::Tensor out_) {
   TORCH_CHECK(q8.is_cuda() && q8.scalar_type() == torch::kUInt8 && q8.dim() == 5 && q8.size(4) == D && k8.sizes() == q8.sizes() && q8.is_contiguous() && k8.is_contiguous(), "q8 / k8: [B, N, S, H, D] uint8, dense");

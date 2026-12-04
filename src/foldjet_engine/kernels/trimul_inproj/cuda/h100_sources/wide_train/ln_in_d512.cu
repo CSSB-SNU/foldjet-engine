@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// LN_in forward for C_Z = 512 (bf16 in, bf16 out): one warp per pair row, fp32 two-pass centred statistics, y = bf16((x - mean) rstd gamma + beta).
-// Feeds the front K1 (front_pre_ss.cu with MW_PROF_MODE bit 0 = operand already normalised) and is the saved x_n of the training forward.
+// LN_in forward for C_Z = 512 (bf16 in, bf16 out): one warp per pair row, fp32 two-pass centred statistics, y = bf16((x - mean) rstd gamma
+// + beta). Feeds the front K1 (front_pre_ss.cu with MW_PROF_MODE bit 0 = operand already normalised) and is the saved x_n of the training
+// forward.
 #include <cuda_bf16.h>
 #include <cstdint>
 struct Params { const __nv_bfloat16* x; __nv_bfloat16* xn; const float* gamma; const float* beta; int M; float eps; };

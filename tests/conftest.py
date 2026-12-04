@@ -1,7 +1,7 @@
 """Shared pytest setup: GPU / card markers skip cleanly where the hardware is absent.
 
-``gpu``  needs a CUDA device; ``h100`` / ``a100`` / ``rtx5090`` additionally need that card (sm_90 / sm_80 / sm_120). A test without a GPU marker must run on a
-CPU-only node.
+``gpu``  needs a CUDA device; ``h100`` / ``a100`` / ``rtx5090`` additionally need that card (sm_90 / sm_80 / sm_120). A test without a GPU
+marker must run on a CPU-only node.
 """
 
 from __future__ import annotations
@@ -42,9 +42,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(autouse=True)
 def _restore_tf32_flags():
-    """The measure harness (``speed.make_step`` / ``accuracy``) sets ``torch.backends.{cuda.matmul,cudnn}.allow_tf32`` process-wide; a test that builds a
-    step through it would leak that into every later test of the process (the B200 sampler glue test compares against fp32 PyTorch and fails under TF32).
-    Restore the flags after each test (n14 integration: found when the atom DiT FP8 test file ran before ``test_misc_b200.py`` in one process)."""
+    """The measure harness (``speed.make_step`` / ``accuracy``) sets ``torch.backends.{cuda.matmul,cudnn}.allow_tf32`` process-wide; a test
+    that builds a step through it would leak that into every later test of the process (the B200 sampler glue test compares against fp32
+    PyTorch and fails under TF32). Restore the flags after each test (n14 integration: found when the atom DiT FP8 test file ran before
+    ``test_misc_b200.py`` in one process)."""
     import sys
 
     torch = sys.modules.get("torch")

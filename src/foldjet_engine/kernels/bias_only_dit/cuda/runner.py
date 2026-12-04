@@ -47,6 +47,8 @@ core and cuBLAS's kernels each fill an SM's shared memory, so the chains did not
 output-gate table GEMM on a side stream (no change).
 """
 
+# history: docs/version_history/kernels.bias_only_dit.cuda.runner.md
+
 from __future__ import annotations
 
 import weakref
@@ -61,7 +63,8 @@ EPS = 1e-5
 #: Code switches for two measured-slower kernel paths kept for A/B (formerly settings.bias_only_dit_cond / _resln, default off).
 _COND_TABLES = False
 _RESLN_GEMM = False
-#: the bf16 logits mode on H100 (``FusedBiasOnlyDiT.hoist_bf16``): the pair-bias kernel of the training rows (LN on chip, bf16 mma, one pass over the
+#: the bf16 logits mode on H100 (``FusedBiasOnlyDiT.hoist_bf16``): the pair-bias kernel of the training rows (LN on chip, bf16 mma, one pass
+#: over the
 #: pair) in place of the LayerNorm rows + cuBLAS GEMM; both are the same bf16-logit arithmetic
 _BF16_ONE_PASS = True
 
@@ -95,7 +98,8 @@ class _Lazy:
         return self.made[key]
 
 
-#: B200 inference hoist, bf16: the pair LayerNorm + bias projection in ONE pass (the training block's ``pair_bias`` kernel) at pair 128 / 256
+#: B200 inference hoist, bf16: the pair LayerNorm + bias projection in ONE pass (the training block's ``pair_bias`` kernel) at pair 128 /
+#: 256
 _B200_HOIST1 = True
 #: B200 inference hoist, fp32: the tensor-core pair-bias kernel (``pair_bias_tc``, _HOIST_TC_TERMS products) at pair 128 as at 256
 _B200_HOIST_TC = True
@@ -227,7 +231,7 @@ class FusedBiasOnlyDiT:
         table weights in its order, their biases, the gate projections, the folded pair projection, per block [Wv; Wg], [Wa; Wb] (bf16
         as cast; fp32 rounded to the nearest TF32) and Wo / Wsq in the tail kernels' pair-packed forms -- in ONE launch per block
         (``bo_pack_sm100.cu``), the same values as ``_pack_torch`` + ``_pack3`` / ``_pack3b``, bit for bit. A CUDA-graph replay re-runs the
-        pack (it is scoped to the capture), so it makes only what the step reads (2026-11-17: r104 L128 S5 pack 36 / 42 us -> see
+        pack (it is scoped to the capture), so it makes only what the step reads (see
         docs/b200/bias-only.md): the tail forms for the cluster of ``rows`` (all of them when None; another one on first use,
         ``_TailForms``), none of the 12-launch step's natural forms (``_step_natural`` on first use). False: not this card / path (the torch
         pack then)."""
@@ -393,7 +397,7 @@ class FusedBiasOnlyDiT:
         m = None if mask is None else mask.reshape(L).to(torch.bool).contiguous()
         if logits_bf16 and self.dtype is torch.bfloat16 and pair.dtype is torch.bfloat16:
             return self.hoist_bf16(z2d, L, m)
-        # The logits are EXACT fp32 (user rule 2026-11-19, bias-only DiT, every dtype): LN0(pair) in fp32 (one row pass), the gamma-folded
+        # The logits are EXACT fp32 (user rule, bias-only DiT, every dtype): LN0(pair) in fp32 (one row pass), the gamma-folded
         # weights unrounded fp32, the products on the FMA pipe (cuBLAS fp32, TF32 off), the softmax over the keys fp32; only the finished
         # P is rounded to the runner's dtype. The logits are 1e3..2e5 with a key spread of ~500: bf16 (resolution 32..1024) or a TF32 /
         # split-product operand changes which keys the attention picks (peptide C-N +0.1 A, FoldBench lDDT halved).
@@ -422,7 +426,7 @@ class FusedBiasOnlyDiT:
         return P
 
     def hoist_bf16(self, z2d, L, m):
-        """The ``"bf16"`` logits mode of ``hoist`` (``foldjet_engine.bias_logits``, inference only; the engine's bf16 hoist before 2026-11-19): the
+        """The ``"bf16"`` logits mode of ``hoist`` (``foldjet_engine.bias_logits``, inference only; the engine's former bf16 hoist): the
         logits LN0(pair) W'^T computed and STORED in bf16 (LN0 rounded to bf16, W' bf16, fp32 accumulation, bf16 store), the softmax over the
         keys in fp32 on those values, P rounded to bf16. H100, 12 / 16 / 24 heads, R a multiple of 128: ONE pass over the pair rows per block
         (``train.pair_bias``: LN on chip, mma on bf16) else the LayerNorm rows + one cuBLAS GEMM for every block. Not bit-compatible with the fp32
@@ -516,7 +520,7 @@ class FusedBiasOnlyDiT:
 
                 wab = self.per[0]["wab"]
                 # its 128 x 256 tiles under-fill the SMs at few rows (<= half a wave) and lose a whole second wave just past one:
-                # there cuBLAS + the SwiGLU rows is faster (2026-10-19, us: M128 10.6 -> 6.0, M640 10.6 -> 9.7, M1536 19.2 -> 17.6)
+                # there cuBLAS + the SwiGLU rows is faster (us: M128 10.6 -> 6.0, M640 10.6 -> 9.7, M1536 19.2 -> 17.6)
                 tiles = (xa.shape[0] // 128) * (wab.shape[0] // 256)
                 nsm = num_sms(idx)
                 small = _H100_EXPAND_ROWS and (tiles <= nsm // 2 or nsm < tiles <= nsm * 11 // 10)
@@ -826,7 +830,8 @@ class FusedBiasOnlyDiT:
         key = ("inf3b", idx)
         if key not in self._ops:
             # p_early: the core loads P before its PDL wait (-DP_EARLY). Invariant (_step3b): P is ``hoist``'s output (or the
-            # integration's per-call softmax of a hoisted bias, ``_infer_bias``), written before the step by no kernel of its PDL chain, and the step's FIRST front is launched without the programmatic attribute
+            # integration's per-call softmax of a hoisted bias, ``_infer_bias``), written before the step by no kernel of its PDL chain, and
+            # the step's FIRST front is launched without the programmatic attribute
             # (``serial``) whenever the core takes P early -- so every kernel of the chain starts after all earlier stream work,
             # P's writer included, is complete and visible, also where hoist runs right before the step (a P-cache miss, or both
             # in one captured graph). Never for a P made inside a PDL chain (the training backward's P^T: PvGateCore's default).
@@ -952,7 +957,8 @@ class FusedBiasOnlyDiT:
         C.adaln_in_rows(single, x[:0] if nocopy else x, g1[:, 0, 0], g1[:, 0, 1], xa, T, EPS, ps)
         sqro = hopper and _H100_SQ_RESOUT and resln is None and not ps and not self.fp32
         h100_tf32 = self.fp32 and hopper
-        # the H100 TF32 core skips the key blocks past the last attended key (the bf16 pvx core reads no mask: its skip cost every unpadded call)
+        # the H100 TF32 core skips the key blocks past the last attended key (the bf16 pvx core reads no mask: its skip cost every unpadded
+        # call)
         km = {"kmask": kmask} if kmask is not None and h100_tf32 else {}
         for b, p in enumerate(self.per):
             if h100_tf32:
@@ -1026,11 +1032,11 @@ _H100_NOCOPY = True
 #: Hopper 12-launch step: the expand GEMM as cuBLAS + the SwiGLU rows where gemm_swiglu_sm90 under-fills the SMs (see _gemm_swiglu).
 _H100_EXPAND_ROWS = True
 #: Hopper 12-launch step: the two conditioning-table GEMMs as one sm_90a launch (bo_gemm_sm90.cu cond_tables) instead of two cuBLAS, up to
-#: _H100_COND1_ROWS table rows (2026-10-19, us per block: L128 A1 37.0 -> 35.4, L384 A1 48.6 -> 47.9; slower from 768 rows: L768 A1 72.0 -> 78.4)
+#: _H100_COND1_ROWS table rows (us per block: L128 A1 37.0 -> 35.4, L384 A1 48.6 -> 47.9; slower from 768 rows: L768 A1 72.0 -> 78.4)
 _H100_COND1 = True
 _H100_COND1_ROWS = 384
 #: Hopper 12-launch step: the squeeze GEMM + the last residual as one kernel (bo_gemm_sm90.cu sq_resout) instead of cuBLAS + the rows;
-#: off: 1.1-1.5x slower (its epilogue runs after the mainloop with the tensor core idle; 2026-10-19 record).
+#: off: 1.1-1.5x slower (its epilogue runs after the mainloop with the tensor core idle).
 _H100_SQ_RESOUT = False
 
 

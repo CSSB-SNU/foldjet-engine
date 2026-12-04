@@ -60,7 +60,7 @@ local_bias_fwd_f32(const float* __restrict__ z, const void* __restrict__ wb, con
   }
 }
 
-// 2026-11-17 (round 3 part 8): local_bias_fwd_f32 as a programmatic dependent of atom_pre_tf32 (inference), running BESIDE it: the bias
+// local_bias_fwd_f32 as a programmatic dependent of atom_pre_tf32 (inference), running BESIDE it: the bias
 // depends on the pair only. It reads z / the weights and writes the bias before any wait -- safe because its caller makes z, the
 // parameters and the output buffer before the launches of the chain (z and the parameters are complete: >= 2 launches earlier; the output
 // is a fresh allocation no running kernel reads), and atom_pre_tf32 lets dependents start only after its own wait (everything before it
@@ -182,7 +182,8 @@ local_bias_bwd_f32(const float* __restrict__ z, const void* __restrict__ wb, con
   }
 }
 
-// the sum of the per-block partials G[h, c] -> dgamma[c] = sum_h G[h, c] Wb[h, c] (fp32 [16]) and dWb[h, c] = G[h, c] gamma[c] (fp32 [4, 16])
+// the sum of the per-block partials G[h, c] -> dgamma[c] = sum_h G[h, c]
+// Wb[h, c] (fp32 [16]) and dWb[h, c] = G[h, c] gamma[c] (fp32 [4, 16])
 extern "C" __global__ void __launch_bounds__(64)
 local_bias_fin_f32(const float* __restrict__ part, int nb, const void* __restrict__ wb, const void* __restrict__ gamma,
                    float* __restrict__ dgamma, float* __restrict__ dwb, int is_bf16) {

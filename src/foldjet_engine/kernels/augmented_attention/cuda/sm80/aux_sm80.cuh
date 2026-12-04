@@ -1,18 +1,24 @@
-// aux_sm80.cuh -- the small kernels around the attention core of the A100 (sm_80) attention-with-shared-bias path: the pair bias's producer and its backward
-// (the atom width: 16 pair channels, 4 heads) and the backward's row term delta.  All memory-bound CUDA, no tensor cores.
+// aux_sm80.cuh -- the small kernels around the attention core of the A100 (sm_80) attention-with-shared-bias path: the pair bias's producer
+// and its backward (the atom width: 16 pair channels, 4 heads) and the backward's row term delta.  All memory-bound CUDA, no tensor cores.
 //
-// pair_bias_fwd:  bias[h, i, j] = oscale rstd (z[i, j, :] . W'[h] - mean sum_c W'[h, c])        W' = gamma * Wb   (LayerNorm without offset, eps 1e-5)
-//                 written head-major [H, N, N] (bf16 for bf16 z with oscale = sqrt(head dim): the attention core takes its bias in raw units, bias / sm_scale;
+// pair_bias_fwd:  bias[h, i, j] = oscale rstd (z[i, j, :] . W'[h] - mean sum_c W'[h, c])        W' = gamma * Wb
+//   (LayerNorm without offset, eps 1e-5)
+//                 written head-major [H, N, N] (bf16 for bf16 z with oscale = sqrt(head dim): the attention core takes its bias in raw
+//                 units, bias / sm_scale;
 //                 fp32 for fp32 z with oscale = 1: the TF32 core takes natural units); the key mask (kv: one
-//                 byte per key, null = every key valid) and the padding (N > NZ: the attention's length is the next multiple of 128) are folded in: a masked or
-//                 padded key's column is MASKED (-1e4 natural units: a score that 2^(.) turns into 0 for any row with a valid key and that keeps the log-sum-exp
+//                 byte per key, null = every key valid) and the padding (N > NZ: the attention's length is the next multiple of 128) are
+//                 folded in: a masked or
+//                 padded key's column is MASKED (-1e4 natural units: a score that 2^(.) turns into 0 for any row with a valid key and that
+//                 keeps the log-sum-exp
 //                 finite), a padded query row is 0.
-// pair_bias_bwd:  dz = rstd (dxh - mean(dxh) - xh mean(dxh xh)),  dxh = sum_h dbias[h] W'[h];   d(W')[h, c] = sum_ij dbias[h] xh[c]   (per-block partials,
-//                 summed by the caller in a fixed order).  It reads only i, j < NZ and drops dbias on masked keys (the module's masked_fill passes no gradient).
+// pair_bias_bwd:  dz = rstd (dxh - mean(dxh) - xh mean(dxh xh)),  dxh = sum_h dbias[h] W'[h];   d(W')[h, c] = sum_ij dbias[h] xh[c]
+//                                                                                               (per-block partials,
+//                 summed by the caller in a fixed order).  It reads only i, j < NZ and drops dbias on masked keys (the module's masked_fill
+//                 passes no gradient).
 // attn_delta:     delta[a][h][i] = sum_d dO[a, i, h, d] O[a, i, h, d]   (the attention backward's row term; O bf16 or fp32).
 //
-// The pair bias kernels follow the B200 atom DiT's (``sm100_atom/pair_bias.cu``, plain CUDA): one element (i, j) per thread-iteration, a block tile of 32 rows x
-// 64 columns, 256 threads.
+// The pair bias kernels follow the B200 atom DiT's (``sm100_atom/pair_bias.cu``, plain CUDA): one element (i, j) per thread-iteration, a
+// block tile of 32 rows x 64 columns, 256 threads.
 #pragma once
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -154,10 +160,11 @@ __global__ void __launch_bounds__(PB_NT) pair_bias_bwd_kernel(const T* __restric
   }
 }
 
-// ---- the pair bias at any pair width: bias[h, i, j] = oscale rstd (z[i, j, :] . W'[h] - mean sum_c W'[h, c]) for C channels (a multiple of 8) and H heads (a multiple of 4)
-// One thread per column j and R rows (i0 + ty + 4 r), as ``pair_bias_fwd_kernel``, but STREAMING over the channels in chunks of 8: the row sums, the sums of squares and the H dot products
-// (fp32 FMAs against W' held channel-major [C][H] in shared memory, read as warp-uniform float4s, each used by the thread's R rows) accumulate in registers, so a row never has to fit
-// in them.  The pair is read once; a block covers 64 columns x 4 R rows.
+// ---- the pair bias at any pair width: bias[h, i, j] = oscale rstd (z[i, j, :] . W'[h] - mean sum_c W'[h, c]) for C channels (a multiple
+// of 8) and H heads (a multiple of 4) One thread per column j and R rows (i0 + ty + 4 r), as ``pair_bias_fwd_kernel``, but STREAMING over
+// the channels in chunks of 8: the row sums, the sums of squares and the H dot products (fp32 FMAs against W' held channel-major [C][H] in
+// shared memory, read as warp-uniform float4s, each used by the thread's R rows) accumulate in registers, so a row never has to fit in
+// them.  The pair is read once; a block covers 64 columns x 4 R rows.
 template <int H> struct PbGenCfg { static_assert(H % 4 == 0 && H <= 32, "heads: a multiple of 4"); };
 __device__ __forceinline__ void pb_load8(const __nv_bfloat16* p, float (&x)[8]) {
   const uint4 a = __ldg(reinterpret_cast<const uint4*>(p));
@@ -247,20 +254,26 @@ __global__ void __launch_bounds__(PB_NT) pair_bias_gen_kernel(const TI* __restri
   }
 }
 
-// ---- the backward of the pair bias at any width: dz = LN_bwd(sum_h db[h] W'[h]) and dW'[h, c] = sum_ij db[h, i, j] xh[i, j, c]  (xh = (z - mean) rstd: LayerNorm without affine; W' folded)
-// A block takes RPC rows i of TE consecutive columns j: the tile's z (TE x C) and its dbias (TE x H, a masked key's / a padded element's 0) go to shared memory, then
-//   dz phase   TPE = 256 / TE threads per element take interleaved channels (c = q + TPE k: conflict-free with the row pitch C + 4): statistics by warp shuffles, xh in place of z,
-//              dxh_c = sum_h db[h] W'[c][h] (FMAs against W' channel-major in shared memory), m1 = mean dxh, m2 = mean dxh xh, dz = rstd (dxh - m1 - xh m2) staged and stored as coalesced vectors;
-//   dW phase   thread (head group, channel slot) owns HB = H / 4 heads x CB = C / 64 channels of dW' and runs over the tile's elements and rows: per element one g read per head and one xh read per
+// ---- the backward of the pair bias at any width: dz = LN_bwd(sum_h db[h] W'[h]) and dW'[h, c] = sum_ij db[h, i, j] xh[i, j, c]  (xh = (z
+// - mean) rstd: LayerNorm without affine; W' folded) A block takes RPC rows i of TE consecutive columns j: the tile's z (TE x C) and its
+// dbias (TE x H, a masked key's / a padded element's 0) go to shared memory, then
+//   dz phase   TPE = 256 / TE threads per element take interleaved channels (c = q + TPE k: conflict-free with the row pitch C + 4):
+//              statistics by warp shuffles, xh in place of z,
+//              dxh_c = sum_h db[h] W'[c][h] (FMAs against W' channel-major in shared memory), m1 = mean dxh, m2 = mean dxh xh, dz = rstd
+//              (dxh - m1 - xh m2) staged and stored as coalesced vectors;
+//   dW phase   thread (head group, channel slot) owns HB = H / 4 heads x CB = C / 64 channels of dW' and runs over the tile's elements and
+//              rows: per element one g read per head and one xh read per
 //              channel feed HB x CB FMAs; the block's partial [H, C] goes to pw (the caller sums the blocks in a fixed order).
 // C a multiple of 64 (64, 128, 256, 512: TE = 128, 64, 32, 16), H = 8, 12, 16 or 24 (a multiple of 4).
-// W' sits channel-major with a row pitch WP(H) of an odd number of float4s (H or H + 4): the dz phase's TPE threads of an element read the float4s of TPE consecutive
-// channels, which then fall in distinct bank quads (a pitch of an even number of float4s -- H = 8, 16 -- put them 2- / 4-way on the same banks).
-// 2026-11-12 (A100): the padded pitch and the next row's tile prefetched into registers during the current row's two phases (PbRaw8): 3.65 -> 1.72 ms at H 16, C 256,
-// the pair 768 x 768 (C 128: 1.07 -> 0.74; C 512 H 24, 256 x 256: 0.82 -> 0.59), the same values bitwise.
-// MWE_SM120 (the RTX 5090's 99 KB per block): C 512 with more than 12 heads takes tiles of 8 elements (one warp per element; 16 elements need 108 / 125 KB at
-// H 16 / 24); every other (C, H) keeps the A100 tile. The sm_80 build ignores H_.
-// TEO (RTX 5090 build only, the token DiT's bf16 training: bias_only_dit_sm80): a smaller tile of TEO elements, so two blocks share an SM (C 256: 89 KB at 32)
+// W' sits channel-major with a row pitch WP(H) of an odd number of float4s (H or H + 4): the dz phase's TPE threads of an element read the
+// float4s of TPE consecutive channels, which then fall in distinct bank quads (a pitch of an even number of float4s -- H = 8, 16 -- put
+// them 2- / 4-way on the same banks). (A100): the padded pitch and the next row's tile prefetched into registers during the current row's
+// two phases (PbRaw8): 3.65 -> 1.72 ms at H 16, C 256, the pair 768 x 768 (C 128: 1.07 -> 0.74; C 512 H 24, 256 x 256: 0.82 -> 0.59), the
+// same values bitwise.
+// MWE_SM120 (the RTX 5090's 99 KB per block): C 512 with more than 12 heads takes tiles of 8 elements (one warp per element; 16 elements
+// need 108 / 125 KB at H 16 / 24); every other (C, H) keeps the A100 tile. The sm_80 build ignores H_.
+// TEO (RTX 5090 build only, the token DiT's bf16 training: bias_only_dit_sm80):
+// a smaller tile of TEO elements, so two blocks share an SM (C 256: 89 KB at 32)
 template <int C_, int H_ = 0, int TEO = 0> struct PbBwdCfg {
 #ifdef MWE_SM120
   static constexpr int TE = TEO ? TEO : C_ == 64 ? 128 : C_ == 128 ? 64 : C_ == 256 ? 32 : (C_ == 512 && H_ > 12) ? 8 : 16;
@@ -272,7 +285,8 @@ template <int C_, int H_ = 0, int TEO = 0> struct PbBwdCfg {
   static constexpr int wp(int H) { return ((H / 4) & 1) ? H : H + 4; }
   static constexpr int smem(int H) { return (C_ * wp(H) + 2 * TE * P + TE * H) * 4; }
 };
-// The raw 16-byte vectors of 8 channels (bf16: one uint4; fp32: two float4), held in registers between the prefetch and the shared-memory fill.
+// The raw 16-byte vectors of 8 channels (bf16: one uint4; fp32: two float4),
+// held in registers between the prefetch and the shared-memory fill.
 template <typename T> struct PbRaw8;
 template <> struct PbRaw8<__nv_bfloat16> {
   uint4 a;
@@ -321,8 +335,8 @@ __global__ void __launch_bounds__(256) pair_bias_gen_bwd_kernel(
   for (int hb = 0; hb < HB; ++hb)
 #pragma unroll
     for (int cb = 0; cb < CB; ++cb) acc[hb][cb] = 0.f;
-  // Row i's z tile and dbias, fetched into registers one row ahead (raw: the conversions and the key mask wait for the shared-memory fill), so the loads of
-  // row i + 1 are in flight during row i's dz and dW phases.
+  // Row i's z tile and dbias, fetched into registers one row ahead (raw: the conversions and the key mask wait for the shared-memory fill),
+  // so the loads of row i + 1 are in flight during row i's dz and dW phases.
   PbRaw8<T> zr[NT];
   float gr[NG];
   unsigned char kr[NG];
@@ -461,17 +475,23 @@ __global__ void __launch_bounds__(128) attn_delta_kernel(const __nv_bfloat16* __
   delta[(a * H + h) * L + i] = s;
 }
 
-// ---- pair_bias_gen_bwd_tc: the fp32 backward of pair_bias_gen on tensor cores, batched (the AttentionPairBias composed path's wide pair, d_pair 128 / 256 / 384 / 512)
-// The same math as pair_bias_gen_bwd -- dz = rstd (dxh - mean(dxh) - xh mean(dxh xh)), dxh = db W'^T, dW' = db^T xh (xh = (z - mean) rstd) -- with both products on TF32
-// mma.sync m16n8k8 (fp32 accumulation; dxh in 3xTF32 -- each operand split into two TF32 parts, ~fp32 accurate --, dW' in 1xTF32 with the operands rounded to the
-// nearest, as a TF32 GEMM) and one read of z / one write of dz:
-//   a CTA of 8 warps is persistent over tiles of 16 consecutive pair elements (i, j) of one batch row; each warp owns C / 8 channels.  A tile's z (16 x C) and its
-//   dbias (16 x H, a masked key's / a tail element's 0) arrive in shared memory through a cp.async ring (2 - 3 stages); the warp keeps its z slice in the mma accumulator
-//   layout in registers: two-pass row statistics (mean, then the centred variance) by quad shuffles + a cross-warp shared-memory sum in warp order,
+// ---- pair_bias_gen_bwd_tc: the fp32 backward of pair_bias_gen on tensor cores, batched (the AttentionPairBias composed path's wide pair,
+// d_pair 128 / 256 / 384 / 512) The same math as pair_bias_gen_bwd -- dz = rstd (dxh - mean(dxh) - xh mean(dxh xh)), dxh = db W'^T, dW' =
+// db^T xh (xh = (z - mean) rstd) -- with both products on TF32 mma.sync m16n8k8 (fp32 accumulation; dxh in 3xTF32 -- each operand split
+// into two TF32 parts, ~fp32 accurate --, dW' in 1xTF32 with the operands rounded to the nearest, as a TF32 GEMM) and one read of z / one
+// write of dz:
+//   a CTA of 8 warps is persistent over tiles of 16 consecutive pair elements (i, j) of one batch row; each warp owns C / 8 channels.  A
+//   tile's z (16 x C) and its
+//   dbias (16 x H, a masked key's / a tail element's 0) arrive in shared memory through a cp.async ring (2 - 3 stages); the warp keeps its
+//   z slice in the mma accumulator
+//   layout in registers: two-pass row statistics (mean, then the centred variance) by quad shuffles + a cross-warp shared-memory sum in
+//   warp order,
 //   dxh = g (16 x H) W'^T (H x C/8) on tensor cores (3xTF32), m1 / m2 likewise, dz stored straight from the accumulator registers;
-//   dW'^T (C/8 x H per warp) += xh^T (C/8 x 16) g (16 x H) on tensor cores (xh re-read from the shared tile in the A-fragment layout), kept in registers over the CTA's tiles.
-// The CTA's dW' partial [H, C] goes to pw[b][cta]; pair_bias_pw_reduce sums them per batch row in CTA order (fixed: a replay is bit-identical, and a batch row's dW' does not
-// depend on B -- the per-row CTA count is fixed by the caller).  C a multiple of 128 (<= 512), H a multiple of 8 (<= 24).
+//   dW'^T (C/8 x H per warp) += xh^T (C/8 x 16) g (16 x H) on tensor cores (xh re-read from the shared tile in the A-fragment layout), kept
+//   in registers over the CTA's tiles.
+// The CTA's dW' partial [H, C] goes to pw[b][cta]; pair_bias_pw_reduce sums them per batch row in CTA order (fixed: a replay is
+// bit-identical, and a batch row's dW' does not depend on B -- the per-row CTA count is fixed by the caller).  C a multiple of 128 (<=
+// 512), H a multiple of 8 (<= 24).
 DEVI uint32_t pbt_tf32(float x) {
   uint32_t r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
@@ -496,7 +516,8 @@ DEVI void pbt_cp4(float* dst, const float* src, bool valid) {
 DEVI void pbt_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N> DEVI void pbt_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
 
-// z element access of the tensor-core backward: fp32 (as always) or bf16 (the bias-only token DiT's bf16 training: the pair stays bf16 in shared memory, converted to fp32 on read)
+// z element access of the tensor-core backward: fp32 (as always) or bf16 (the bias-only token
+// DiT's bf16 training: the pair stays bf16 in shared memory, converted to fp32 on read)
 DEVI float2 pbt_rd2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 DEVI float2 pbt_rd2(const __nv_bfloat16* p) {
   const uint32_t w = *reinterpret_cast<const uint32_t*>(p);
@@ -509,12 +530,15 @@ DEVI void pbt_st2(__nv_bfloat16* p, float a, float b) { *reinterpret_cast<__nv_b
 
 template <int C_, int H_, int ZB_ = 4> struct PbTcCfg {
   static constexpr int C = C_, H = H_, NW = 8, NT = 256, TM = 16, CW = C_ / NW, NN = CW / 8, MT = CW / 16, KH = H_ / 8;
-  static constexpr int P = C_ + 8;          // z row pitch: the accumulator-layout float2 reads and the A-fragment reads are conflict-free (P = 8 mod 32)
-  static constexpr int HP = H_ + 4;         // dbias / W' row pitch (H + 4 = 4 mod 8: the fragment reads of 8 rows x 4 heads are conflict-free)
+  static constexpr int P = C_ + 8;          // z row pitch: the accumulator-layout float2 reads and
+                                            // the A-fragment reads are conflict-free (P = 8 mod 32)
+  static constexpr int HP = H_ + 4;         // dbias / W' row pitch (H + 4 = 4 mod 8: the fragment
+                                            // reads of 8 rows x 4 heads are conflict-free)
   static constexpr int ZST = TM * P, GST = TM * HP, RED = 4 * NW * TM + 2 * TM;
   static constexpr int FIXED = C_ * HP + RED;
 #ifdef MWE_SM120
-  static constexpr int CAP = 101376;        // the RTX 5090's 99 KB per block: C 384 x 16 heads at 2 stages (85.6 KB); C 512 x 16 / 24 heads do not fit (FITS false)
+  static constexpr int CAP = 101376;        // the RTX 5090's 99 KB per block: C 384 x 16 heads at 2 stages
+                                            // (85.6 KB); C 512 x 16 / 24 heads do not fit (FITS false)
 #else
   static constexpr int CAP = 160 * 1024;
 #endif
@@ -528,7 +552,8 @@ template <int C, int H, typename TZ = float, bool DW3_ = false>
 __global__ void __launch_bounds__(256, 2) pair_bias_gen_bwd_tc_kernel(const TZ* __restrict__ z, const float* __restrict__ wcm, const float* __restrict__ db, TZ* __restrict__ dz,
                                                                       float* __restrict__ pw, int N, int NZ, const unsigned char* __restrict__ kv, float eps) {
   using G = PbTcCfg<C, H, (int)sizeof(TZ)>;
-  constexpr bool DW3 = DW3_ && sizeof(TZ) == 4;                // dW' on 3xTF32 (fp32 pair only; bf16: the rounding of the bf16 network dominates)
+  constexpr bool DW3 = DW3_ && sizeof(TZ) == 4;                // dW' on 3xTF32 (fp32 pair only; bf16: the
+                                                               // rounding of the bf16 network dominates)
   constexpr int TM = G::TM, P = G::P, HP = G::HP, NW = G::NW, CW = G::CW, NN = G::NN, MT = G::MT, KH = G::KH, ST = G::STAGES;
 #ifdef MWE_SM120
   static_assert(G::SMEM <= 101376, "sm_120a: 99 KB of shared memory per block");
@@ -599,7 +624,8 @@ __global__ void __launch_bounds__(256, 2) pair_bias_gen_bwd_tc_kernel(const TZ* 
   for (long long t = blockIdx.x; t < tiles; t += nct, ++it) {
     const int s = it % ST;
     pbt_wait<ST - 2>();
-    __syncthreads();                                // stage s has landed for every thread; every warp is done with the stage the next load overwrites
+    __syncthreads();                                // stage s has landed for every thread; every warp
+                                                    // is done with the stage the next load overwrites
     {
       const long long tn = t + (long long)(ST - 1) * nct;
       if (tn < tiles) load(tn, (it + ST - 1) % ST);
@@ -744,7 +770,8 @@ __global__ void __launch_bounds__(256, 2) pair_bias_gen_bwd_tc_kernel(const TZ* 
     }
 }
 
-// dw[b][e] = sum over the CTAs g = 0, 1, ... (in order) of pw[b][g][e]: the per-batch-row fixed-order sum of pair_bias_gen_bwd_tc's partials
+// dw[b][e] = sum over the CTAs g = 0, 1, ... (in order) of pw[b][g][e]:
+// the per-batch-row fixed-order sum of pair_bias_gen_bwd_tc's partials
 __global__ void __launch_bounds__(256) pair_bias_pw_reduce_kernel(const float* __restrict__ pw, float* __restrict__ dw, int nct, int HC) {
   const int e = blockIdx.x * 256 + threadIdx.x, b = blockIdx.y;
   if (e >= HC) return;

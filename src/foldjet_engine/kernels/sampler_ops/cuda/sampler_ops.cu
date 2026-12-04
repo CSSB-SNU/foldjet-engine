@@ -4,14 +4,16 @@
 //                   mask, then re-noise: noisy = aug + magnitude * noise. The churn arithmetic (sigma_hat, the noise magnitude) runs on
 //                   the device scalars sigma / sigma_next and sigma_hat is written to ``sc`` for the denoiser.
 //   align_euler     Kabsch-align ``noisy`` onto ``denoised`` (weighted, Horn's quaternion method: the dominant eigenvector of the 4x4
-//                   N(H) by 12 squarings, no SVD), then the Euler update  aligned + step_scale (sigma_next - sigma_hat) (aligned - denoised) / sigma_hat.
+//                   N(H) by 12 squarings, no SVD), then the Euler update  aligned + step_scale (sigma_next - sigma_hat) (aligned -
+//                   denoised) / sigma_hat.
 //   pool_atoms      the atom encoder's pooling: out[s, t] = sum_a m[t, a] relu(g[t, a] x[s, idx[t, a]]) / max(sum_a m[t, a], 1e-10)
 //                  (x bf16 [S, Q, C] atom features in the queries layout, idx / g the gather of the token-atoms layout, m the atom mask),
 //                  rounded to bf16: the gather, relu and masked mean as one pass over the atoms' rows.
 //
-// The first two are a pass over per-chunk partial sums ([B, C] blocks of 256 / 512 / 1024 atoms) and a pass that reduces the C partials of its sample
-// again in every block, so no atomics and no host read; the kernels of an op are chained with programmatic dependent launch. The arithmetic is that of the torch path (utils.rigid_align, augmentation) in
-// fp32; no fast-math, no contraction where the torch path rounds between operations.
+// The first two are a pass over per-chunk partial sums ([B, C] blocks of 256 / 512 / 1024 atoms) and a pass that reduces the C partials of
+// its sample again in every block, so no atomics and no host read; the kernels of an op are chained with programmatic dependent launch. The
+// arithmetic is that of the torch path (utils.rigid_align, augmentation) in fp32; no fast-math, no contraction where the torch path rounds
+// between operations.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -32,8 +34,9 @@ struct Churn {
   int clamp;
 };
 
-// Programmatic dependent launch: a kernel of a chain starts its (input-only) prologue while the previous kernel drains, and ``pdl_wait`` blocks until that
-// kernel is complete and its writes are visible. A kernel launched without the attribute (the first of a chain) makes ``pdl_wait`` a no-op.
+// Programmatic dependent launch: a kernel of a chain starts its (input-only) prologue while the previous kernel drains, and ``pdl_wait``
+// blocks until that kernel is complete and its writes are visible. A kernel launched without the attribute (the first of a chain) makes
+// ``pdl_wait`` a no-op.
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 
@@ -48,7 +51,8 @@ void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, cudaStream_t stream
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...));
 }
 
-// Atoms per block of the partial-sum passes: 1024 (K = 4 per thread) unless the launch is smaller than two waves of blocks, then halved down to 256.
+// Atoms per block of the partial-sum passes: 1024 (K = 4 per thread) unless
+// the launch is smaller than two waves of blocks, then halved down to 256.
 int chunk_for(int64_t n, int64_t b) {
   int chunk = CHUNK;
   while (chunk > 256 && b * ((n + chunk - 1) / chunk) < 264) chunk /= 2;
@@ -89,9 +93,10 @@ __device__ __forceinline__ void churn_scalars(const Churn& c, float sigma, float
   magnitude = __fmul_rn(c.noise_scale, __fsqrt_rn(variance));
 }
 
-// Sums the chunk partials of sample ``b`` in chunk order, one value per thread: values 0 .. N1 of the records of ``src1`` and (if N2 > 0) values 0 .. N2 of
-// ``src2``; the result of value v is in ``out[v]``. The records are staged in shared memory (one round trip of independent loads per tile instead of a dependent
-// chain over the chunks), then thread v adds its column in order, so the sum is the serial one of a single thread.
+// Sums the chunk partials of sample ``b`` in chunk order, one value per thread: values 0 .. N1 of the records of ``src1`` and (if N2 > 0)
+// values 0 .. N2 of ``src2``; the result of value v is in ``out[v]``. The records are staged in shared memory (one round trip of
+// independent loads per tile instead of a dependent chain over the chunks), then thread v adds its column in order, so the sum is the
+// serial one of a single thread.
 constexpr int TILE = 128;
 template <int N1, int N2>
 __device__ __forceinline__ void sum_partials(const float* src1, const float* src2, int b, int nchunks, float* buf /* [TILE][N1 + N2] */, float* out) {
@@ -144,8 +149,9 @@ __global__ void moments_k(const float* __restrict__ p, const float* __restrict__
   if (threadIdx.x < 4) part[((size_t)b * gridDim.x + blockIdx.x) * PART + threadIdx.x] = red[threadIdx.x * 8];
 }
 
-// ---- augment + re-noise. The coordinates, mask and noise of the block's atoms and the rotation frame / churn scalars do not depend on the partials: they are
-// read (and computed) before ``pdl_wait``; the partials of the sample are then summed by four threads (one value each, in chunk order).
+// ---- augment + re-noise. The coordinates, mask and noise of the block's atoms and the rotation frame / churn scalars do not depend on the
+// partials: they are read (and computed) before ``pdl_wait``; the partials of the sample are then summed by four threads (one value each,
+// in chunk order).
 template <int K>
 __global__ void augment_noise_k(const float* __restrict__ p, const float* __restrict__ w, const float* __restrict__ part,
                                 const float* __restrict__ rv, const float* __restrict__ tr, const float* __restrict__ noise,
@@ -302,7 +308,8 @@ __device__ void horn_rotation(const float* h, float* rot /* [9] shared out */, f
     float s = 0.f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) s = fmaf(__shfl_sync(0xffffffffu, m, (i << 2) | k), __shfl_sync(0xffffffffu, m, (k << 2) | j), s);
-    // max |s| over the 16 entries: every lane gathers all 16 and reduces locally (the shuffles overlap; the xor tree of shuffles was 5 dependent rounds)
+    // max |s| over the 16 entries: every lane gathers all 16 and reduces locally
+    // (the shuffles overlap; the xor tree of shuffles was 5 dependent rounds)
     float sv[16];
 #pragma unroll
     for (int q = 0; q < 16; ++q) sv[q] = fabsf(__shfl_sync(0xffffffffu, s, q));
@@ -384,9 +391,9 @@ __global__ void align_euler_k(const float* __restrict__ m, const float* __restri
   }
 }
 
-// ---- encoder pooling. One block per (token, sample); a thread owns 4 consecutive channels (C % 4 == 0). The atoms' (mask, gather mask, row) are loaded
-// one atom per lane and handed to the warp by shuffles, so the rows of up to 32 atoms are requested at once (the loop of the generic kernel below is a
-// dependent chain of two loads per atom).
+// ---- encoder pooling. One block per (token, sample); a thread owns 4 consecutive channels (C % 4 == 0). The atoms' (mask, gather mask,
+// row) are loaded one atom per lane and handed to the warp by shuffles, so the rows of up to 32 atoms are requested at once (the loop of
+// the generic kernel below is a dependent chain of two loads per atom).
 __device__ __forceinline__ float ldf(const void* p, int code, long i) {
   switch (code) {
     case 0: return ((const float*)p)[i];
@@ -452,9 +459,10 @@ __global__ void pool_atoms_fast_k(const __nv_bfloat16* __restrict__ x, const voi
 }
 
 
-// Wide variant (channels % 8 == 0, the one launched): a thread owns 8 consecutive channels (one 16-byte load per atom row), the rows of SUB atoms are requested at once; the atom loop runs over
-// the real atom count (no 32-wide padding), the channel order of the sums is the atom order, exactly as pool_atoms_fast_k. SUB = 8 (was 4):
-// a 24-atom token is 3 rounds of row loads instead of 6 (latency bound at L2-cold token counts; H100 L1024 9.7 -> 9.4 us, same bits).
+// Wide variant (channels % 8 == 0, the one launched): a thread owns 8 consecutive channels (one 16-byte load per atom row), the rows of SUB
+// atoms are requested at once; the atom loop runs over the real atom count (no 32-wide padding), the channel order of the sums is the atom
+// order, exactly as pool_atoms_fast_k. SUB = 8 (was 4): a 24-atom token is 3 rounds of row loads instead of 6 (latency bound at L2-cold
+// token counts; H100 L1024 9.7 -> 9.4 us, same bits).
 template <int IC, int GC, int MC, int SUB = 8>
 __global__ void pool_atoms_wide_k(const __nv_bfloat16* __restrict__ x, const void* idx, const void* gm, const void* am, __nv_bfloat16* out, int atoms,
                                   int tokens, int rows, int channels) {
@@ -545,7 +553,7 @@ int code_of(const at::Tensor& t) {
   }
 }
 
-// SUB of the wide kernel by the launch's CTA count (tokens x samples): 4 from POOL_SUB4_BLOCKS CTAs on, 8 below. H100 2026-11-12 (C 128, 24
+// SUB of the wide kernel by the launch's CTA count (tokens x samples): 4 from POOL_SUB4_BLOCKS CTAs on, 8 below. H100 (C 128, 24
 // atoms per token, graph replay): SUB 4 / SUB 8 equal (+-0.7%) up to 640 CTAs, SUB 4 1.7-5.6% faster from 1024 on (N 16384 S 5: 16.8 vs
 // 17.6 us; N 16384 S 48: 143.7 vs 151.8 us; engine 2.4.4 ran SUB 4). The sums run in the same atom order either way (same bits).
 // The A100 build (sampler_ops_sm80.cu includes this file after defining the PDL launch attribute away) keeps SUB 8 everywhere.
@@ -608,11 +616,13 @@ at::Tensor pool_atoms(at::Tensor x, at::Tensor idx, at::Tensor gather_mask, at::
   return out;
 }
 
-// ---- the pooling's backward (training). d out[s, t] / d x[s, r] = sum over the slots (t, a) with idx[t, a] = r of w[t, a] [x[s, r] > 0], w = m / max(sum_a m, 1e-10)
-// on a gathered slot (m != 0 and g != 0, as the forward kernels: relu(g x) = relu(x) for a 0 / 1 gather mask), 0 elsewhere. An atom row may be read by several slots
-// (any idx), so the gradient is a gather, not a scatter: the slots are sorted by row (a stable sort of ``key``, done by the caller), and one warp per
-// (row, sample) adds its rows' slots in slot order (fp32, fixed order: no atomics, bitwise reproducible).
-//   prep: key[k] = idx[k] for a gathered slot k = t A + a, else R (sorted past every row), w[k] as above (the forward's fp32 sum of the token's atom mask).
+// ---- the pooling's backward (training). d out[s, t] / d x[s, r] = sum over the slots (t, a) with idx[t, a] = r of w[t, a] [x[s, r] > 0],
+// w = m / max(sum_a m, 1e-10) on a gathered slot (m != 0 and g != 0, as the forward kernels: relu(g x) = relu(x) for a 0 / 1 gather mask),
+// 0 elsewhere. An atom row may be read by several slots (any idx), so the gradient is a gather, not a scatter: the slots are sorted by row
+// (a stable sort of ``key``, done by the caller), and one warp per (row, sample) adds its rows' slots in slot order (fp32, fixed order: no
+// atomics, bitwise reproducible).
+//   prep: key[k] = idx[k] for a gathered slot k = t A + a, else R (sorted past every row), w[k] as above (the forward's fp32 sum of the
+//   token's atom mask).
 __global__ void pool_atoms_prep_k(const void* idx, int idx_code, const void* gm, int gm_code, const void* am, int am_code, int* key, float* w,
                                   int atoms, int tokens, int rows) {
   const long k = (long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -627,15 +637,18 @@ __global__ void pool_atoms_prep_k(const void* idx, int idx_code, const void* gm,
 }
 
 constexpr int BWD_ROWS = 8;     // rows (warps) per block
-constexpr int BWD_SAMPLES = 8;  // at most this many samples per block (the row's slot range is searched once per block); fewer when the rows alone do not fill the GPU
+constexpr int BWD_SAMPLES = 8;  // at most this many samples per block (the row's slot range is searched
+                                // once per block); fewer when the rows alone do not fill the GPU
 
-// The first k in [0, n) with v[k] >= x (n if none), v sorted ascending; the whole warp calls it and gets the same answer. A 32-ary search: each round
-// the 32 lanes probe 32 evenly spaced keys (one load each, in parallel), so 3 072 slots take three rounds instead of twelve dependent loads.
+// The first k in [0, n) with v[k] >= x (n if none), v sorted ascending; the whole warp calls it and gets the same answer. A 32-ary search:
+// each round the 32 lanes probe 32 evenly spaced keys (one load each, in parallel), so 3 072 slots take three rounds instead of twelve
+// dependent loads.
 __device__ __forceinline__ int warp_lower_bound(const int* __restrict__ v, int n, int x, int lane) {
   int lo = 0, hi = n;
   while (hi - lo > 32) {
     const int step = (hi - lo + 31) / 32, pos = lo + lane * step;
-    const int cnt = __popc(__ballot_sync(0xffffffffu, pos < hi && __ldg(v + pos) < x));  // probes lo, lo + step, ... below x (a prefix: v is sorted)
+    const int cnt = __popc(__ballot_sync(0xffffffffu, pos < hi && __ldg(v + pos) < x));  // probes lo, lo + step, ... below
+                                                                                         // x (a prefix: v is sorted)
     if (cnt == 0) return lo;
     const int nlo = lo + (cnt - 1) * step + 1;
     hi = min(hi, lo + cnt * step);
@@ -653,7 +666,8 @@ __device__ __forceinline__ int warp_run_end(const int* __restrict__ v, int n, in
   }
 }
 
-// grid (ceil(R / BWD_ROWS), ceil(S / spb)), spb <= BWD_SAMPLES samples per block (pool_atoms_bwd), block (32, BWD_ROWS): a lane owns 4 consecutive channels (C % 4 == 0), stepping 128 channels.
+// grid (ceil(R / BWD_ROWS), ceil(S / spb)), spb <= BWD_SAMPLES samples per block (pool_atoms_bwd),
+// block (32, BWD_ROWS): a lane owns 4 consecutive channels (C % 4 == 0), stepping 128 channels.
 __global__ void __launch_bounds__(32 * BWD_ROWS) pool_atoms_bwd_k(const __nv_bfloat16* __restrict__ gout, const __nv_bfloat16* __restrict__ x,
                                                                   const int* __restrict__ skey, const long long* __restrict__ perm,
                                                                   const float* __restrict__ w, __nv_bfloat16* __restrict__ gx, int atoms, int tokens,
@@ -703,7 +717,8 @@ std::vector<at::Tensor> pool_atoms_prep(at::Tensor idx, at::Tensor gather_mask, 
   return {key, w};
 }
 
-// d x [S, R, C] bf16 of the upstream gradient ``gout`` [S, T, C] bf16: ``skey`` / ``perm`` the stable sort of ``key`` (int32 / int64 [T A]), ``w`` of pool_atoms_prep.
+// d x [S, R, C] bf16 of the upstream gradient ``gout`` [S, T, C] bf16: ``skey`` /
+// ``perm`` the stable sort of ``key`` (int32 / int64 [T A]), ``w`` of pool_atoms_prep.
 at::Tensor pool_atoms_bwd(at::Tensor gout, at::Tensor x, at::Tensor skey, at::Tensor perm, at::Tensor w, int64_t atoms) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == at::kBFloat16 && x.dim() == 3, "x: contiguous bf16 cuda [S, Q, C]");
   TORCH_CHECK(gout.is_contiguous() && gout.scalar_type() == at::kBFloat16 && gout.dim() == 3 && gout.size(0) == x.size(0) && gout.size(2) == x.size(2),
@@ -716,8 +731,9 @@ at::Tensor pool_atoms_bwd(at::Tensor gout, at::Tensor x, at::Tensor skey, at::Te
   const at::cuda::OptionalCUDAGuard guard(x.device());
   auto gx = at::empty_like(x);
   if (gx.numel() == 0) return gx;
-  // samples per block: up to BWD_SAMPLES (one slot search per row and block), fewer while the grid holds less than ~32 blocks (256 warps) per SM: a short
-  // structure with many samples (1024 atoms x 48 samples) is otherwise latency bound on the serial sample loop. The sums do not depend on it.
+  // samples per block: up to BWD_SAMPLES (one slot search per row and block), fewer while the grid holds less than ~32 blocks (256 warps)
+  // per SM: a short structure with many samples (1024 atoms x 48 samples) is otherwise latency bound on the serial sample loop. The sums do
+  // not depend on it.
   const int64_t row_blocks = (R + BWD_ROWS - 1) / BWD_ROWS, target = 32LL * mw::sm_count();
   const int64_t want = std::max<int64_t>(1, (target + row_blocks - 1) / row_blocks);
   const int spb = (int)std::min<int64_t>(BWD_SAMPLES, std::max<int64_t>(1, (S + want - 1) / want));

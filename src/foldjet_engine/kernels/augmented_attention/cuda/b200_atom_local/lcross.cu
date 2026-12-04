@@ -2,8 +2,8 @@
 //
 // AF3 / Protenix atom attention (cross_attention_mode): a = AdaLN_a(a, s) feeds q and the gate; the keys and values are projected from
 //   xkv = AdaLN_kv(a, s) = LN(a) * sigmoid(Ws LN_g(s) + bs) + Wb LN_g(s)       (a the already normalised atoms, LN without affine)
-// The K / V AdaLN itself and its backward run inside pre_fwd.cu / pre_bwd.cu (-DCROSS=1). These kernels are the row-wise parts around cuBLAS
-// GEMMs ([M, 128] bf16 rows), those of the conditioning's LayerNorm:
+// The K / V AdaLN itself and its backward run inside pre_fwd.cu / pre_bwd.cu (-DCROSS=1). These kernels are the row-wise parts around
+// cuBLAS GEMMs ([M, 128] bf16 rows), those of the conditioning's LayerNorm:
 //   local_cond_ln        cn = LN(c) * gamma                                   (the conditioning's LayerNorm, bf16 out)
 //   local_cond_ln_bwd    dc (optionally added onto a given dc) and dgamma of local_cond_ln
 // sm_90a (ATOM_HOPPER) additionally: local_cond_ln_bwd_sm90 (dgamma as per-block partials), local_kv_fwd_sm90 / local_kv_bwd_sm90 /
@@ -107,7 +107,8 @@ DEVI void cond_ln_body(const __nv_bfloat16* __restrict__ c, const float* __restr
   }
 }
 
-// dc = LN backward of (dcn * gamma) (+ dcin in bf16 when given: the gradient of c's other consumer; dc may be dcin); dgamma += sum rows dcn * LN(c)
+// dc = LN backward of (dcn * gamma) (+ dcin in bf16 when given: the gradient
+// of c's other consumer; dc may be dcin); dgamma += sum rows dcn * LN(c)
 template <int U, bool PARTIAL = false>
 DEVI void cond_ln_bwd_body(const __nv_bfloat16* __restrict__ c, const __nv_bfloat16* __restrict__ dcn, const float* __restrict__ gamma,
                            __nv_bfloat16* dc, const __nv_bfloat16* dcin, float* __restrict__ dgamma, int M, float eps) {
@@ -243,8 +244,8 @@ local_kv_bwd_sm90(const __nv_bfloat16* __restrict__ x1, const __nv_bfloat16* __r
   st4(dmkv + (size_t)row * 2 * DM + DM + lane * 4, dy);
 }
 
-// ds += AdaLN 1 backward of dx1 (the gradient the K / V branch sends to x1); dmod[:, 0:128] += d pre-sigmoid scale, dmod[:, 128:256] += dx1.
-// The scale-bias column sum (dbias) is not accumulated here: finish_columns_hopper reduces it from dmod.
+// ds += AdaLN 1 backward of dx1 (the gradient the K / V branch sends to x1); dmod[:, 0:128] += d pre-sigmoid scale, dmod[:, 128:256] +=
+// dx1. The scale-bias column sum (dbias) is not accumulated here: finish_columns_hopper reduces it from dmod.
 extern "C" __global__ void __launch_bounds__(256)
 local_adaln1_extra_sm90(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ mod, const __nv_bfloat16* __restrict__ dx1,
                         __nv_bfloat16* __restrict__ ds, __nv_bfloat16* __restrict__ dmod, float* __restrict__ dbias, int M, float eps) {
@@ -328,9 +329,9 @@ extern "C" __global__ void local_kv_pack_sm90(const void* gamma,const void* ws,c
 }
 #endif
 
-// local_sample_sum: out[i, c] = sum over the samples a = 0 .. A - 1, in that order, of x[a n + i, c] (bf16 [A n, cols], rows ldx apart; fp32
-// sums, bf16 out, rows ldo apart): the gradient of a conditioning table the samples share (the row kernels write it per sample row). A thread
-// per (row, 8 columns); deterministic.
+// local_sample_sum: out[i, c] = sum over the samples a = 0 .. A - 1, in that order, of x[a n + i, c] (bf16 [A n, cols], rows ldx apart;
+// fp32 sums, bf16 out, rows ldo apart): the gradient of a conditioning table the samples share (the row kernels write it per sample row). A
+// thread per (row, 8 columns); deterministic.
 extern "C" __global__ void __launch_bounds__(256)
 local_sample_sum(const __nv_bfloat16* __restrict__ x, int ldx, __nv_bfloat16* __restrict__ out, int ldo, int A, int n, int cols) {
   const int groups = cols / 8;

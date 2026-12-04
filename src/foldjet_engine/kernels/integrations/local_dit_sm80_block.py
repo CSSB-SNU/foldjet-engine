@@ -68,7 +68,8 @@ def serves(module, single, cond, pair, mask) -> bool:
     if a.use_qk_norm:
         return False
     # A100 (and the B200: its sm_100a build, 227 KB of shared memory a block) only: its row kernels keep 128-160 KB of weights in shared
-    # memory (the RTX 5090 has 99 KB a block); on the 5090 the atom DiTs take the dit_variants path (modules/dit_variant_cuda.VariantAtomCuda) instead
+    # memory (the RTX 5090 has 99 KB a block); on the 5090 the atom DiTs take the dit_variants path
+    # (modules/dit_variant_cuda.VariantAtomCuda) instead
     if not (single.is_cuda and torch.cuda.get_device_capability(single.device) in ((8, 0), (10, 0))):
         return False
     if (single.dtype, cond.dtype, pair.dtype) != (BF, BF, BF):
@@ -458,7 +459,8 @@ def _block_bwd(
         names = WEIGHTS + CROSS_WEIGHTS[: len(weights) - len(WEIGHTS)]
         A, T, K = "attention.", "transition.", "attention.ada_ln_kv."
         grads = {name: torch.empty(w.shape, device=dev, dtype=w.dtype) for name, w in zip(names, weights, strict=True)}
-        # the weight gradients: D = A^T B products of the activations and gradients the kernels wrote (one grouped launch), and the small fp32 sums
+        # the weight gradients: D = A^T B products of the activations and gradients the kernels wrote (one grouped launch), and the small
+        # fp32 sums
         problems = [
             (dt, hh),
             (dab, x2),

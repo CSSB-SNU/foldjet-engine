@@ -20,6 +20,7 @@ The path developed in ``experiments/a100_trimul_fwd`` (tag ``archive/a100-sm80-b
 plane), L a multiple of 16.
 ``supports()`` is the whole gate; everything it rejects keeps the existing path.
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda.sm80.md
 
 import functools
 from pathlib import Path
@@ -112,7 +113,8 @@ def supports(pair: torch.Tensor, d_hidden: int, mask: torch.Tensor | None = None
         return False
     if mask is not None and (mask.shape != (pair.shape[0], n) or mask.dtype is not torch.bool):
         return False
-    # the fused set is A100-only: its K3 / B1 / B7 tiles are sized for 164 KB of shared memory (the RTX 5090 has 99 KB per block); D128 on the 5090
+    # the fused set is A100-only: its K3 / B1 / B7 tiles are sized for 164 KB of shared memory (the RTX 5090 has 99 KB per block); D128 on
+    # the 5090
     # takes the wide set (sm80_wide) instead
     return _cap(pair.device.index if pair.device.index is not None else torch.cuda.current_device()) == (8, 0)
 
@@ -398,8 +400,9 @@ def _gemm_tk(a, b):
     """a [T, M], b [T, N] (or a transposed view) -> a^T b in fp32 with K = T split into chunks (a batched GEMM + a sum): cuBLAS picks a
     non-split-K kernel for these 128 x 256 x L^2 shapes (0.99 ms instead of ~0.3 at L = 768)."""
     if on_sm120():
-        # RTX 5090: cuBLAS runs the unsplit long-K GEMM well here (split-K inside), while the chunked bmm with an fp32 output takes 32 x 32 WMMA kernels
-        # (2-3x slower); b^T a then a transposed copy measured best of the layouts (bench_tk, 2026-11-12); fp32 accumulation either way
+        # RTX 5090: cuBLAS runs the unsplit long-K GEMM well here (split-K inside), while the chunked bmm with an fp32 output takes 32 x 32
+        # WMMA kernels
+        # (2-3x slower); b^T a then a transposed copy measured best of the layouts (bench_tk); fp32 accumulation either way
         return torch.mm(b.t(), a, out_dtype=torch.float32).t().contiguous()
     T = a.shape[0]
     S = next((s for s in (32, 16, 8, 4, 2) if T % s == 0 and T // s >= 256), 1)

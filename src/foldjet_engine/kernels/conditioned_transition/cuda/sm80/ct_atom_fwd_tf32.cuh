@@ -1,5 +1,6 @@
-// ct_atom_fwd_tf32.cuh -- the ConditionedTransition tail at the atom width (d_hidden = d_cond = 128, expansion 2: hidden 256), fp32 rows, TF32 tensor cores, A100 / sm_80: the fp32 twin of ``ct_atom_fwd.cuh``
-// (inference), in TWO kernels because fp32 rows double every register the bf16 kernel keeps (the gate's cond rows and the residual rows do not fit next to the A fragments and the accumulators):
+// ct_atom_fwd_tf32.cuh -- the ConditionedTransition tail at the atom width (d_hidden = d_cond = 128, expansion 2: hidden 256), fp32 rows,
+// TF32 tensor cores, A100 / sm_80: the fp32 twin of ``ct_atom_fwd.cuh`` (inference), in TWO kernels because fp32 rows double every register
+// the bf16 kernel keeps (the gate's cond rows and the residual rows do not fit next to the A fragments and the accumulators):
 //
 //   ct_tail_tf32_kernel   [a | b] = xa [Wa; Wb]^T      xa = the AdaLN's output (fp32); a, b in fp32 accumulators, never stored
 //                         h = silu(a) b                 on the accumulators, rounded to TF32 as the operand of the squeeze
@@ -7,14 +8,17 @@
 //   ct_gate_tf32_kernel   g = cond Wg^T + bg            a fourth product on the raw conditioning (cond row r % P)
 //                         y = x + sigmoid(g) z          the residual (x = nullptr: the update alone)
 //
-// The pre-activation and the hidden h never leave the registers (the f1 order of adaln_tf32.cuh: the accumulators of one product are the A fragments of the next, see the m16n8k8 mapping below).  The weights
-// stream through a three-stage ring of 32-hidden-unit chunks (Wa | Wb | Ws rows, 48 KB a stage, prefetched with ``cp.async`` two chunks ahead, one barrier per chunk) and are pre-packed on the host
+// The pre-activation and the hidden h never leave the registers (the f1 order of adaln_tf32.cuh: the accumulators of one product are the A
+// fragments of the next, see the m16n8k8 mapping below).  The weights stream through a three-stage ring of 32-hidden-unit chunks (Wa | Wb |
+// Ws rows, 48 KB a stage, prefetched with ``cp.async`` two chunks ahead, one barrier per chunk) and are pre-packed on the host
 // (``kernels/conditioned_transition/cuda/sm80.py``: TF32-rounded, the squeeze weight permuted).
 //
-// h as the A operand of the squeeze: the expand's accumulators of n tile T (8 hidden units 8 T + n, n = 2 q4 + e0) hold, for row g8, units 8 T + 2 q4 + {0, 1} in (c0, c1) and for row g8 + 8 in (c2, c3).
-// k step (s, p) of the squeeze (s = 0, 1 within a chunk of 4 n tiles, p = 0, 1) takes a0 = h(g8; T0 = 2 s; c_p), a1 = h(g8 + 8; T0; c_{2 + p}), a2 = h(g8; T1 = 2 s + 1; c_p), a3 = h(g8 + 8; T1; c_{2 + p}):
-// "k = q4" is hidden unit 8 T0 + 2 q4 + p and "k = q4 + 4" is unit 8 T1 + 2 q4 + p, so the squeeze weight's B fragment (b0 = Ws[o][8 T0 + 2 q4 + p], b1 = Ws[o][8 T1 + 2 q4 + p]) needs, per chunk and output row, the 8
-// units {2 q4 + p, 8 + 2 q4 + p, 16 + 2 q4 + p, 24 + 2 q4 + p}: the host packs a chunk's 32 units of a row as [q4][idx], idx = 4 s + 2 sel + p (sel = 0: T0, 1: T1), two LDS.128 a row and chunk.
+// h as the A operand of the squeeze: the expand's accumulators of n tile T (8 hidden units 8 T + n, n = 2 q4 + e0) hold, for row g8, units
+// 8 T + 2 q4 + {0, 1} in (c0, c1) and for row g8 + 8 in (c2, c3). k step (s, p) of the squeeze (s = 0, 1 within a chunk of 4 n tiles, p =
+// 0, 1) takes a0 = h(g8; T0 = 2 s; c_p), a1 = h(g8 + 8; T0; c_{2 + p}), a2 = h(g8; T1 = 2 s + 1; c_p), a3 = h(g8 + 8; T1; c_{2 + p}): "k =
+// q4" is hidden unit 8 T0 + 2 q4 + p and "k = q4 + 4" is unit 8 T1 + 2 q4 + p, so the squeeze weight's B fragment (b0 = Ws[o][8 T0 + 2 q4 +
+// p], b1 = Ws[o][8 T1 + 2 q4 + p]) needs, per chunk and output row, the 8 units {2 q4 + p, 8 + 2 q4 + p, 16 + 2 q4 + p, 24 + 2 q4 + p}:
+// the host packs a chunk's 32 units of a row as [q4][idx], idx = 4 s + 2 sel + p (sel = 0: T0, 1: T1), two LDS.128 a row and chunk.
 #pragma once
 #include "adaln_tf32.cuh"
 
@@ -23,7 +27,8 @@ namespace adl {
 struct CtTailTf32Params {
   const float* xa;               // [M][128]
   const float* wab;              // [512][128]  [Wa; Wb] rows, TF32-rounded
-  const float* wsp;              // [128][256]  the squeeze weight packed for the kernel (rows in the f1 order, chunk blocks of [q4][idx]), TF32-rounded
+  const float* wsp;              // [128][256]  the squeeze weight packed for the kernel (rows
+                                 // in the f1 order, chunk blocks of [q4][idx]), TF32-rounded
   float* z;                      // [M][128]
   long M;
 };
@@ -32,11 +37,13 @@ template <int NW_>
 struct CtTailTf32Cfg {
   static constexpr int NW = NW_, NTHR = NW_ * 32, MINB = 1;
   static constexpr int HC = 32, NCH = 256 / HC, NST = 3;                // hidden units a chunk, chunks a tile, ring depth
-  static constexpr int STAGE = 3 * HC * 512;                            // Wa | Wb | Ws rows of a chunk (HC rows of 512 B, and 128 rows of 128 B)
+  static constexpr int STAGE = 3 * HC * 512;                            // Wa | Wb | Ws rows of a chunk (HC rows
+                                                                        // of 512 B, and 128 rows of 128 B)
   static constexpr int SMEM = NST * STAGE;
 };
 
-// byte offset of 16-byte granule `g` (0 .. 7) of packed squeeze row `row` (rows of 128 B; the granule is XOR-ed with 1 on odd rows: the two rows a quarter warp reads fall on disjoint bank groups)
+// byte offset of 16-byte granule `g` (0 .. 7) of packed squeeze row `row` (rows of 128 B; the granule
+// is XOR-ed with 1 on odd rows: the two rows a quarter warp reads fall on disjoint bank groups)
 ADL_DEVI uint32_t tf_wsoff(uint32_t row, uint32_t g) { return row * 128u + ((g ^ (row & 1u)) << 4); }
 
 template <class G>
@@ -78,7 +85,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_tail_tf32_kernel(const CtTailTf
     tail_tf32_load_chunk<G>(p, sring + G::STAGE, 1, tid);
     cp_async_commit();
 
-    uint32_t a[16][4];                                                   // k step 4 gk + s: a0 / a1 = element s of rows g8 / g8 + 8, a2 / a3 = element s + 4
+    uint32_t a[16][4];                                                   // k step 4 gk + s: a0 / a1 = element s of
+                                                                         // rows g8 / g8 + 8, a2 / a3 = element s + 4
 #pragma unroll
     for (int gq = 0; gq < 4; ++gq)
 #pragma unroll
@@ -88,7 +96,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_tail_tf32_kernel(const CtTailTf
         for (int s = 0; s < 4; ++s) { a[4 * gq + s][hh] = to_tf32(v[s]); a[4 * gq + s][2 + hh] = to_tf32(v[s + 4]); }
       }
 
-    float dn[4][4][4];                                                   // z = h Ws^T: group og of 4 n tiles = channels 32 og + 8 q4 + 0 .. 7 of rows g8 / g8 + 8
+    float dn[4][4][4];                                                   // z = h Ws^T: group og of 4 n tiles = channels
+                                                                         // 32 og + 8 q4 + 0 .. 7 of rows g8 / g8 + 8
 #pragma unroll
     for (int og = 0; og < 4; ++og)
 #pragma unroll
@@ -97,7 +106,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_tail_tf32_kernel(const CtTailTf
 #pragma unroll 1
     for (int c = 0; c < G::NCH; ++c) {
       if (c + 1 < G::NCH) cp_async_wait<1>(); else cp_async_wait<0>();
-      __syncthreads();                                                   // chunk c is in shared memory for every warp, and stage (c + 2) % 3 is free
+      __syncthreads();                                                   // chunk c is in shared memory for every
+                                                                         // warp, and stage (c + 2) % 3 is free
       if (c + 2 < G::NCH) { tail_tf32_load_chunk<G>(p, sring + ((c + 2) % G::NST) * G::STAGE, c + 2, tid); cp_async_commit(); }
       const uint32_t stg = sring + (c % G::NST) * G::STAGE, wa_s = stg, wb_s = stg + G::HC * 512, ws_s = stg + 2 * G::HC * 512;
 
@@ -107,7 +117,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_tail_tf32_kernel(const CtTailTf
 #pragma unroll
       for (int gk = 0; gk < 4; ++gk)
 #pragma unroll
-        for (int sp = 0; sp < 2; ++sp) {                                 // k steps 2 sp, 2 sp + 1 of group gk: one LDS.128 a tile and matrix holds (b0, b1) of both (adaln_tf32.cuh)
+        for (int sp = 0; sp < 2; ++sp) {                                 // k steps 2 sp, 2 sp + 1 of group gk: one LDS.128 a tile
+                                                                         // and matrix holds (b0, b1) of both (adaln_tf32.cuh)
           float4 ba[4], bb[4];
 #pragma unroll
           for (int t = 0; t < 4; ++t) {
@@ -116,7 +127,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_tail_tf32_kernel(const CtTailTf
             bb[t] = lds_f4(wb_s + tf_woff(row, cg));
           }
 #pragma unroll
-          for (int ss = 0; ss < 2; ++ss)                                 // the 8 accumulators are independent: a tile's next MMA is 8 MMAs away
+          for (int ss = 0; ss < 2; ++ss)                                 // the 8 accumulators are independent:
+                                                                         // a tile's next MMA is 8 MMAs away
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
               mma1688(ac[t], a[4 * gk + 2 * sp + ss], __float_as_uint(ss ? ba[t].z : ba[t].x), __float_as_uint(ss ? ba[t].w : ba[t].y));
@@ -145,7 +157,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_tail_tf32_kernel(const CtTailTf
 
 #pragma unroll
       for (int og = 0; og < 4; ++og) {
-        float4 w0[4], w1[4];                                             // the 4 n tiles of output group og: steps (s = 0: p = 0, 1) in w0, (s = 1) in w1
+        float4 w0[4], w1[4];                                             // the 4 n tiles of output group og: steps
+                                                                         // (s = 0: p = 0, 1) in w0, (s = 1) in w1
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const uint32_t row = (4 * og + j) * 8 + g8;
@@ -174,7 +187,7 @@ __global__ void __launch_bounds__(G::NTHR, 1) ct_tail_tf32_kernel(const CtTailTf
   }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------------- gate + residual
+// ------------------------------------------------------------------------------------------------------------------------  gate + residual
 struct CtGateTf32Params {
   const float* z;                // [M][128]
   const float* xin;              // [M][128] or nullptr
@@ -240,7 +253,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ct_gate_tf32_kernel(const Ct
 #pragma unroll
       for (int gk = 0; gk < 4; ++gk)
 #pragma unroll
-        for (int sp = 0; sp < 2; ++sp) {                                 // k steps 2 sp, 2 sp + 1 of group gk (b0, b1 of both in one LDS.128), the 4 n tiles interleaved
+        for (int sp = 0; sp < 2; ++sp) {                                 // k steps 2 sp, 2 sp + 1 of group gk (b0, b1 of
+                                                                         // both in one LDS.128), the 4 n tiles interleaved
           float4 bg[4];
 #pragma unroll
           for (int t = 0; t < 4; ++t) bg[t] = lds_f4(swg + tf_woff((4 * og + t) * 8 + g8, 8 * gk + 2 * q4 + sp));

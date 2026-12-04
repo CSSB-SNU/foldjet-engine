@@ -71,8 +71,9 @@ def _train_grads(m: Transition, x: torch.Tensor, dy: torch.Tensor) -> list[torch
 @pytest.mark.skipif(not _a100(), reason="A100 (sm_80) Transition")
 @pytest.mark.parametrize(("d_hidden", "n"), [(256, 2), (384, 2), (512, 4)])
 def test_transition_sm80_train_overlap_backward_bits(d_hidden: int, n: int) -> None:
-    """The saved-activation backward runs d_xn (a bf16 GEMM output, ``fused_wide_sm80._dxn_gemm``) -> ``ln_bwd`` on a side stream next to [dWa; dWb] (``fused_wide_sm80._bwd_saved_overlap``) and ``ln_bwd``
-    keeps two rows in flight: the gradients equal the one-stream order of the same kernels bit for bit, run to run and under a graph."""
+    """The saved-activation backward runs d_xn (a bf16 GEMM output, ``fused_wide_sm80._dxn_gemm``) -> ``ln_bwd`` on a side stream next to
+    [dWa; dWb] (``fused_wide_sm80._bwd_saved_overlap``) and ``ln_bwd`` keeps two rows in flight: the gradients equal the one-stream order of
+    the same kernels bit for bit, run to run and under a graph."""
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm80 as fw
 
     m = _master(Transition(d_hidden=d_hidden, n=n)).train()
@@ -137,8 +138,9 @@ def test_transition_sm80_train_overlap_backward_bits(d_hidden: int, n: int) -> N
 @pytest.mark.skipif(not _a100(), reason="A100 (sm_80) Transition")
 @pytest.mark.parametrize(("d_hidden", "n", "rows"), [(768, 2, 128), (384, 2, 384)])
 def test_transition_sm80_fp32_few_rows_streams_bits(monkeypatch: pytest.MonkeyPatch, d_hidden: int, n: int, rows: int) -> None:
-    """The fp32 (TF32-allowed) few-rows backward runs its two weight-gradient GEMMs and their scalings on side streams (``fused_wide_sm80._f32_bwd``,
-    ``F32_WGRAD_STREAMS``): the same kernels on the same operands as the one-stream order (the scalings inside ``ln_bwd``'s finalize launch), the same bits, eager and under a graph."""
+    """The fp32 (TF32-allowed) few-rows backward runs its two weight-gradient GEMMs and their scalings on side streams
+    (``fused_wide_sm80._f32_bwd``, ``F32_WGRAD_STREAMS``): the same kernels on the same operands as the one-stream order (the scalings
+    inside ``ln_bwd``'s finalize launch), the same bits, eager and under a graph."""
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm80 as fw
 
     torch.backends.cuda.matmul.allow_tf32 = True

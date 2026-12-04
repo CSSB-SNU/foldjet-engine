@@ -35,7 +35,8 @@ using namespace tmn; using namespace tmn::sm90;
 #define STAGGER 0   // 1: CTA c walks the hidden chunks starting at chunk c % NCH (spreads the weight fetches over the L2 slices)
 #endif
 #ifndef DECOUPLE
-#define DECOUPLE 0   // 1: the weight-slot refill is issued by whichever warpgroup retires the slot last (no blocking handshake between the two)
+#define DECOUPLE 0   // 1: the weight-slot refill is issued by whichever warpgroup
+                     // retires the slot last (no blocking handshake between the two)
 #endif
 #ifndef XFIRST
 #define XFIRST 0   // 1: issue the x tile's TMA before the weight chunks'
@@ -44,7 +45,8 @@ using namespace tmn; using namespace tmn::sm90;
 #define SUBCH 0   // 1: software-pipelined 32-unit sub-chunks (G1 of sub-chunk t + 1 runs on the tensor core while swiglu of t runs on MUFU)
 #endif
 #ifndef NEWTON
-#define NEWTON 0   // 1: the sigmoid reciprocal by three Newton steps on the FMA pipe instead of MUFU.RCP (the swiglu of a chunk is MUFU-bound)
+#define NEWTON 0   // 1: the sigmoid reciprocal by three Newton steps on the FMA pipe
+                   // instead of MUFU.RCP (the swiglu of a chunk is MUFU-bound)
 #endif
 #ifndef WSLOTS
 #define WSLOTS 2   // weight-ring slots (3 hides the refill latency of chunks 2 and 3 for n = 2)
@@ -182,9 +184,11 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
   uint32_t* w_cnt = reinterpret_cast<uint32_t*>(sm + F_BAR + 64 + 16 * 8);   // [NSLOT] retire counters (DECOUPLE)
   const int n_local = (tiles > cta) ? (tiles - cta + NCTA - 1) / NCTA : 0;
   const uint32_t wmax = (uint32_t)n_local * NCH;
-  const bool pp = (DECOUPLE != 0) && (tiles <= 2 * NCTA);   // ping-pong only while a CTA has <= 2 tiles (1 - 3 % slower beyond: the extra coupling is gone)
+  const bool pp = (DECOUPLE != 0) && (tiles <= 2 * NCTA);   // ping-pong only while a CTA has <= 2 tiles (1 -
+                                                            // 3 % slower beyond: the extra coupling is gone)
 #if CPX
-  if (n_local > 0) {                                       // tile 0, own 64 rows: 8 x 16 B per thread, 128B-swizzled exactly as the TMA lays it out
+  if (n_local > 0) {                                       // tile 0, own 64 rows: 8 x 16 B per thread,
+                                                           // 128B-swizzled exactly as the TMA lays it out
     const uint32_t xdst = su + F_X;
     const __nv_bfloat16* xsrc = xin + (size_t)(cta * ROWS + wg * WGR) * D_;
 #pragma unroll
@@ -276,9 +280,9 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
     if (i == 0) asm volatile("bar.sync 4, 256;\n" ::: "memory");   // gamma/beta staged by all threads
 #endif
 #if LNFRAG
-    // ---------------------------------------------------------------- LayerNorm in the A-fragment layout (see transition_fwd_d64.cu): the x tile is read
-    // with ldmatrix.x4 exactly as the wgmma A operand is laid out, the four lanes of a quad hold a row (two shuffles per reduction), and xn
-    // stays in registers as the RS operand of the first GEMM of every chunk -- no shared-memory store, fence or barrier.
+    // ---------------------------------------------------------------- LayerNorm in the A-fragment layout (see transition_fwd_d64.cu): the
+    // x tile is read with ldmatrix.x4 exactly as the wgmma A operand is laid out, the four lanes of a quad hold a row (two shuffles per
+    // reduction), and xn stays in registers as the RS operand of the first GEMM of every chunk -- no shared-memory store, fence or barrier.
     uint32_t af[8][4];
     {
       const int mi = lane >> 3, mrow = wg * WGR + 16 * warp + 8 * (mi & 1) + (lane & 7);
@@ -637,8 +641,8 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
   }
 }
 
-// ================================================================================== SPLIT2: 64-row tile, hidden split over the two warpgroups
-// Latency variant for few rows (one tile per CTA, n = 2: four hidden chunks). The 128-row tile keeps both warpgroups on
+// ================================================================================== SPLIT2: 64-row tile, hidden split over the two
+// warpgroups Latency variant for few rows (one tile per CTA, n = 2: four hidden chunks). The 128-row tile keeps both warpgroups on
 // different rows and every chunk on both, so a CTA holds 128 rows' worth of MMA (3.4 us) for as few as 24 CTAs. Here a CTA
 // owns 64 rows, warpgroup w runs chunks w and w + 2 (resident, never recycled; chunks 0/1 are fetched first so the pair
 // starts at once), and the two partial y accumulators are reduced through shared memory: each warpgroup hands the other the

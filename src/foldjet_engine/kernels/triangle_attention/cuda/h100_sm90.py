@@ -4,6 +4,7 @@ Kernel bodies are raw-PTX wgmma / TMA hand-CUDA in ``h100_sources/`` (no CUTLASS
 path (``b200_triattn.py``): front (LN + projections + bias) | attention core | tail (gate + out-projection + residual), and the
 matching backward.
 """
+# history: docs/version_history/kernels.triangle_attention.cuda.h100_sm90.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 import functools
@@ -70,28 +71,40 @@ def _core_h16(defs: tuple[str, ...] = ()):
 
 
 # ---- opt-in FP8 PV route (inference, head width 32 / 16): P and V on the e4m3 tensor-core path (triattn_h16_sm90.cu, -DTA_F8PV=1) ----
-#: False: the fp16 core (default; bit-identical to before).  True: the fp16 core's call sites run the FP8 variant: V is quantized to e4m3 per
-#: (batch, head) and stored transposed [B, N, H, 32, S] with the keys of each group of 32 permuted (:func:`vt_perm`); P is formed as e4m3 bytes
-#: directly from the logits (piecewise-linear 2^x, no MUFU) and the row sums come from the quantized P.  q, k, the bias and the score GEMM stay fp16.
-#: The LSE and anything else the variant does not take run the fp16 core (heads of 16 channels are served: V^T rows 16 - 31 are TMA zero fill).
+#: False: the fp16 core (default; bit-identical to before).  True: the fp16 core's call sites run the FP8 variant: V is quantized to e4m3
+#: per
+#: (batch, head) and stored transposed [B, N, H, 32, S] with the keys of each group of 32 permuted (:func:`vt_perm`); P is formed as e4m3
+#: bytes
+#: directly from the logits (piecewise-linear 2^x, no MUFU) and the row sums come from the quantized P.  q, k, the bias and the score GEMM
+#: stay fp16.
+#: The LSE and anything else the variant does not take run the fp16 core (heads of 16 channels are served: V^T rows 16 - 31 are TMA zero
+#: fill).
 FP8_PV = False
 
-#: Route call counters (observability, ``foldjet_engine.fp8.route_stats()``; plain ints bumped at Python call time, i.e. eager / capture time,
-#: never inside a kernel or a graph replay): ``d128_calls`` = entries of the fused d_pair-128 :func:`inference`; ``pv_fused`` = of those, the
-#: calls that took the front-made e4m3 V^T route; ``qk`` = of those, the calls on the e4m3 q / k core; ``pv_front`` = unfused / generic / wide
+#: Route call counters (observability, ``foldjet_engine.fp8.route_stats()``; plain ints bumped at Python call time, i.e. eager / capture
+#: time,
+#: never inside a kernel or a graph replay): ``d128_calls`` = entries of the fused d_pair-128 :func:`inference`; ``pv_fused`` = of those,
+#: the
+#: calls that took the front-made e4m3 V^T route; ``qk`` = of those, the calls on the e4m3 q / k core; ``pv_front`` = unfused / generic /
+#: wide
 #: calls whose front made the V^T planes; ``pv_pass`` = calls through the standalone V^T pass (:class:`_F8Core`); ``calibrations`` = first
 #: (eager) calls of a site that took its static scale instead.  PV calls = ``pv_fused + pv_front + pv_pass``.
 STATS = {"d128_calls": 0, "pv_fused": 0, "qk": 0, "pv_front": 0, "pv_pass": 0, "calibrations": 0, "pv_d64": 0}
 
-#: True: the 64-channel-head wgmma core (``h100_dh``: Chai-1 trunk / confidence, RoseTTAFold3 templates) runs its FP8 PV variant (``triattn_d64_sm90.cu`` -DTE_F8PV=1): V on e4m3 V^T planes
-#: (the standalone ``vt_quant`` pass, static per-site scale, the same overflow flag), p as e4m3 bytes.  Call-site kind "d64" of :data:`foldjet_engine.fp8.TRIATTN_MODELS`.
+#: True: the 64-channel-head wgmma core (``h100_dh``: Chai-1 trunk / confidence, RoseTTAFold3 templates) runs its FP8 PV variant
+#: (``triattn_d64_sm90.cu`` -DTE_F8PV=1): V on e4m3 V^T planes
+#: (the standalone ``vt_quant`` pass, static per-site scale, the same overflow flag), p as e4m3 bytes.  Call-site kind "d64" of
+#: :data:`foldjet_engine.fp8.TRIATTN_MODELS`.
 FP8_PV_D64 = False
-#: the shortest padded S the d64 FP8 core takes: below it the V^T pass costs more than the core gains (module time, CUDA graph, Chai-1 trunk node: FP8 / fp16 core 1.12 at L128,
-#: 1.04-1.06 at L256-512, 1.01 at L768, 0.986 at L1024, 0.944 at L1536, 0.930 at L2048; docs/fp8.md).  ``FOLDJET_ENGINE_TRIATTN_D64_MINS=<s>`` overrides it (0 = no gate)
+#: the shortest padded S the d64 FP8 core takes: below it the V^T pass costs more than the core gains (module time, CUDA graph, Chai-1 trunk
+#: node: FP8 / fp16 core 1.12 at L128,
+#: 1.04-1.06 at L256-512, 1.01 at L768, 0.986 at L1024, 0.944 at L1536, 0.930 at L2048; docs/fp8.md).
+#: ``FOLDJET_ENGINE_TRIATTN_D64_MINS=<s>`` overrides it (0 = no gate)
 FP8_PV_D64_MIN_S = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_D64_MINS", "1024"))
 
 
-#: True: V on two e4m3 planes (hi, and the rounding residual x16 rounded again): V^T [B, N, H, 2, 32, S], PV on m64n72k32; the V rounding error falls
+#: True: V on two e4m3 planes (hi, and the rounding residual x16 rounded again): V^T [B, N, H, 2, 32, S], PV on m64n72k32; the V rounding
+#: error falls
 #: from ~2^-4 to ~2^-8 of V (cost: one wider PV).  Read at the call, not cached with the core.
 FP8_PV_HL = False
 
@@ -100,13 +113,19 @@ def _core_f8pv():
     return _core_h16((("TA_F8PV=1", "TA_F8HL=1") if FP8_PV_HL else ("TA_F8PV=1",)))
 
 
-# ---- EXPERIMENTAL (2026-11-17, branch fp8x/triattn): q and k on e4m3 as well (S += Q K^T as one m64n128k32 e4m3 wgmma, fp16 accumulator) ----
-#: False (default): nothing changes.  True, with the FP8 PV route on: the d_pair-128 fused route (``FP8_PV_FUSED``) also stores q / k as e4m3 (made by the
-#: front itself with ``FP8_QK_FRONT``, else by a torch pass after it) and runs the F8QK core (``-DTA_F8QK=1``); every other call site is unchanged.
-#: Scales: per head a power of two ``sq`` with q8 = q / sq, k8 = k * sq (product 1: the bias and the softmax scale stay as they are), calibrated on the
-#: site's first (eager) call; a site whose q / k absmax product does not fit (448 / FP8_QK_HEADROOM)^2 keeps the fp16 score GEMM.  Saturation sets the
-#: overflow flag of :func:`take_overflow`; :func:`rescale_all` then turns the q / k e4m3 off for every calibrated site (the product-1 scale cannot widen).
-#: Output error on real activations about doubles against the FP8 PV route (docs/fp8.md, "TriAttn: where else FP8 can go").  Not for default use.
+# ---- EXPERIMENTAL: q and k on e4m3 as well (S += Q K^T as one m64n128k32 e4m3 wgmma, fp16 accumulator) ----
+#: False (default): nothing changes.  True, with the FP8 PV route on: the d_pair-128 fused route (``FP8_PV_FUSED``) also stores q / k as
+#: e4m3 (made by the
+#: front itself with ``FP8_QK_FRONT``, else by a torch pass after it) and runs the F8QK core (``-DTA_F8QK=1``); every other call site is
+#: unchanged.
+#: Scales: per head a power of two ``sq`` with q8 = q / sq, k8 = k * sq (product 1: the bias and the softmax scale stay as they are),
+#: calibrated on the
+#: site's first (eager) call; a site whose q / k absmax product does not fit (448 / FP8_QK_HEADROOM)^2 keeps the fp16 score GEMM.
+#: Saturation sets the
+#: overflow flag of :func:`take_overflow`; :func:`rescale_all` then turns the q / k e4m3 off for every calibrated site (the product-1 scale
+#: cannot widen).
+#: Output error on real activations about doubles against the FP8 PV route (docs/fp8.md, "TriAttn: where else FP8 can go").  Not for default
+#: use.
 FP8_QK = False
 FP8_QK_FRONT = True
 FP8_QK_HEADROOM = 2.0
@@ -150,16 +169,21 @@ def qk_site(site, q, k, heads: int, d: int = 32):
     return _QK_AUTO[site]
 
 
-#: opt-in, d_pair 128 inference only (needs FP8_PV; FP8_PV_HL picks the hi + lo planes, else the hi plane alone): the front writes V as the core's e4m3 planes of V^T itself (``tri_front_vt``), with
-#: the static per-head scale ``FP8_VSCALE`` (fp32 [4], powers of two; see :func:`vscale_from_amax`); the standalone ``vt_quant`` pass is gone.  Values past 448 x scale
-#: saturate and set a device flag: :func:`take_overflow` reads (and clears) it -- the caller re-scales and redoes the forward when it is set.
+#: opt-in, d_pair 128 inference only (needs FP8_PV; FP8_PV_HL picks the hi + lo planes, else the hi plane alone): the front writes V as the
+#: core's e4m3 planes of V^T itself (``tri_front_vt``), with
+#: the static per-head scale ``FP8_VSCALE`` (fp32 [4], powers of two; see :func:`vscale_from_amax`); the standalone ``vt_quant`` pass is
+#: gone.  Values past 448 x scale
+#: saturate and set a device flag: :func:`take_overflow` reads (and clears) it -- the caller re-scales and redoes the forward when it is
+#: set.
 FP8_PV_FUSED = False
 FP8_VSCALE: Any = None
 _OVF: dict = {}
 
 
-#: the smallest static V scale (as the TriMul planes' ``_h100_fp8.SCALE_FLOOR``).  A head whose calibration absmax is ~0 (all zero, or the 1e-30 clamp of the
-#: dynamic pass's scale) got 2^-99 .. 2^-107 before, which saturates the e4m3 cast on any later V of that head; such a head now takes scale 1 (V up to 448 fits,
+#: the smallest static V scale (as the TriMul planes' ``_h100_fp8.SCALE_FLOOR``).  A head whose calibration absmax is ~0 (all zero, or the
+#: 1e-30 clamp of the
+#: dynamic pass's scale) got 2^-99 .. 2^-107 before, which saturates the e4m3 cast on any later V of that head; such a head now takes scale
+#: 1 (V up to 448 fits,
 #: a later saturation still sets the overflow flag).
 VSCALE_FLOOR = 2.0**-30
 
@@ -181,11 +205,13 @@ def take_overflow() -> bool:
     return hit
 
 
-#: True: the scale of each weight pack is calibrated on its first fused call (eager; one extra front launch): the per-head power of two above 4 x the V absmax of
+#: True: the scale of each weight pack is calibrated on its first fused call (eager; one extra front launch): the per-head power of two
+#: above 4 x the V absmax of
 #: that call; :func:`rescale_all` raises every calibrated scale (after :func:`take_overflow` reported a saturation, then redo the forward).
 FP8_VSCALE_AUTO = False
 _VS_AUTO: dict = {}
-#: derived, per static-scale key: 1 / scale fp32 [H] (the planes' pass / front takes it) and the scale repeated per sample [B * H] (the core takes it).  Kept in memory that
+#: derived, per static-scale key: 1 / scale fp32 [H] (the planes' pass / front takes it) and the scale repeated per sample [B * H] (the core
+#: takes it).  Kept in memory that
 #: :func:`rescale_all` updates in place (a captured graph follows), so a call launches no torch glue kernel for them.
 _VINV: dict = {}
 _VSB: dict = {}
@@ -227,7 +253,9 @@ def rescale_all(factor: float = 4.0) -> None:
     for key in _VS_AUTO:
         _VS_AUTO[key].mul_(
             factor
-        )  # in place: a captured graph reads the scale from this memory (the fused front takes 1 / scale inside the capture), so a replay follows
+            # in place: a captured graph reads the scale from this memory (the fused front takes 1 / scale inside the capture), so a replay
+            # follows
+        )
     for key, t in _VINV.items():
         t.copy_(1.0 / _VS_AUTO[key])
     for (key, batch), t in _VSB.items():
@@ -236,8 +264,10 @@ def rescale_all(factor: float = 4.0) -> None:
         _QK_AUTO[key] = None
 
 
-#: the shortest S at which the fused d_pair-128 route (the front writes the V^T planes) replaces the fp16 core (hi plane; x 2 with hi + lo, as the other gates).
-#: Measured on 2.5.12 (module, CUDA-graph replay, same process): L128 +10 % (cool and sustained, control within 1 %), L256 -6 %; 0 = no gate.
+#: the shortest S at which the fused d_pair-128 route (the front writes the V^T planes) replaces the fp16 core (hi plane; x 2 with hi + lo,
+#: as the other gates).
+#: Measured on 2.5.12 (module, CUDA-graph replay, same process): L128 +10 % (cool and sustained, control within 1 %), L256 -6 %; 0 = no
+#: gate.
 FP8_PV_FUSED_MIN_S = 256
 
 
@@ -273,7 +303,8 @@ def quantize_v_torch(v):
     return vt.contiguous(), scale.contiguous()
 
 
-#: None: V is scaled per (batch, head) by its amax (one extra read of v); a float: that amax for every head (no pass; v beyond it saturates at e4m3 max)
+#: None: V is scaled per (batch, head) by its amax (one extra read of v); a float: that amax for every head (no pass; v beyond it saturates
+#: at e4m3 max)
 FP8_PV_AMAX = None
 
 
@@ -294,17 +325,22 @@ def quantize_v(v):
     return quantize_v_torch(v)
 
 
-#: head channels -> the shortest S at which the standalone-V^T FP8 core (hi plane; x 2 for hi + lo) replaces the fp16 core (below it the V^T pass costs more than the core gains: measured per config);
+#: head channels -> the shortest S at which the standalone-V^T FP8 core (hi plane; x 2 for hi + lo) replaces the fp16 core (below it the V^T
+#: pass costs more than the core gains: measured per config);
 #: empty = no gate (direct use of ``FP8_PV``).  Set by :func:`enable_fp8_pv_for`.
 FP8_PV_MIN_S: dict = {}
-#: with ``FP8_PV_FUSED``: also serve the call sites that have no fused front (d_pair 64 / 256 / 384 and the like) by the standalone V^T pass, gated by ``FP8_PV_MIN_S``
+#: with ``FP8_PV_FUSED``: also serve the call sites that have no fused front (d_pair 64 / 256 / 384 and the like) by the standalone V^T
+#: pass, gated by ``FP8_PV_MIN_S``
 FP8_PV_UNFUSED = False
 
 
-#: the call site of the next standalone-V^T core call (the weight pointer, set by the integration): with ``FP8_VSCALE_AUTO`` its V scale is calibrated once and
-#: then static (one pass over V, no amax pass), with the same overflow flag / :func:`take_overflow` / :func:`rescale_all` contract as the fused front
+#: the call site of the next standalone-V^T core call (the weight pointer, set by the integration): with ``FP8_VSCALE_AUTO`` its V scale is
+#: calibrated once and
+#: then static (one pass over V, no amax pass), with the same overflow flag / :func:`take_overflow` / :func:`rescale_all` contract as the
+#: fused front
 _SITE: Any = None
-#: the tensor whose address ``_SITE`` is (set with it by the integration): its release drops the site's static scale (:func:`_forget_on_free`)
+#: the tensor whose address ``_SITE`` is (set with it by the integration): its release drops the site's static scale
+#: (:func:`_forget_on_free`)
 _SITE_T: Any = None
 
 
@@ -334,13 +370,16 @@ def quantize_v_static(v, site):
     return quantize_v(v)
 
 
-#: the width-generic fronts that make the V^T planes themselves (``front_fused3_sm90.cu`` with ``MW_F3_VTW``: d_pair 64, the bf16 / Y16 one-kernel fronts) instead of the standalone
+#: the width-generic fronts that make the V^T planes themselves (``front_fused3_sm90.cu`` with ``MW_F3_VTW``: d_pair 64, the bf16 / Y16
+#: one-kernel fronts) instead of the standalone
 #: ``vt_quant`` pass; the planes are bit for bit the pass's (same fp16-rounded V, same static scale, same cvt).  False: the standalone pass.
 FP8_FRONT_VT = True
 
 
-#: (d_pair, heads, channels) -> the shortest S at which the call takes the V^T planes from the front (hi plane; x 2 with hi + lo): the front's planes cost ~nothing (the pass is gone),
-#: so the gate is lower than ``FP8_PV_MIN_S`` of the standalone pass.  Measured per config (module time against the 2.5.9 default, interleaved, same-cubin control): see docs/fp8.md.
+#: (d_pair, heads, channels) -> the shortest S at which the call takes the V^T planes from the front (hi plane; x 2 with hi + lo): the
+#: front's planes cost ~nothing (the pass is gone),
+#: so the gate is lower than ``FP8_PV_MIN_S`` of the standalone pass.  Measured per config (module time against the 2.5.9 default,
+#: interleaved, same-cubin control): see docs/fp8.md.
 #: A config not listed uses the standalone pass's gate.  Set by :func:`enable_fp8_pv_for`; empty = no gate.
 FP8_PV_FRONT_MIN_S: dict = {}
 FP8_PV_UNFUSED_FRONT_MIN_S = {(64, 4, 32): 256, (64, 2, 32): 256, (64, 4, 16): 256, (256, 8, 32): 768}
@@ -384,15 +423,19 @@ def core_h16() -> Any:
     return _F8Core if FP8_PV and (not FP8_PV_FUSED or FP8_PV_UNFUSED) else _core_h16()
 
 
-#: Models whose end-level accuracy was checked with the FP8 PV route (FoldJet, 200 steps, trunk seeds 0-3: same-seed RMSD inside the bf16 trunk-seed spread),
-#: with the call sites checked: "fused" = the d_pair-128 front that writes V^T itself, "unfused" = the other fronts through the standalone V^T pass (gated by S).
-#: NOT a general route: Boltz-2 9c90 is bistable and flips under V rounding, so "boltz2" is deliberately absent.  Extend only after an end-level check.
-#: "af3" (3.0.0): fused + unfused, end level on 4 targets x 4 trunk seeds (docs/fp8.md "widened scope") and FoldBench 27 targets with every route
+#: Models whose end-level accuracy was checked with the FP8 PV route (FoldJet, 200 steps, trunk seeds 0-3: same-seed RMSD inside the bf16
+#: trunk-seed spread),
+#: with the call sites checked: "fused" = the d_pair-128 front that writes V^T itself, "unfused" = the other fronts through the standalone
+#: V^T pass (gated by S).
+#: NOT a general route: Boltz-2 9c90 is bistable and flips under V rounding, so "boltz2" is deliberately absent.  Extend only after an
+#: end-level check.
+#: "af3" (3.0.0): fused + unfused, end level on 4 targets x 4 trunk seeds (docs/fp8.md "widened scope") and FoldBench 27 targets with every
+#: route
 #: of the ``foldjet_engine.fp8`` "safe" preset (0 flagged, lDDT +0.0000).  One table: derived from ``foldjet_engine.fp8.TRIATTN_MODELS``
 #: (which also says where e4m3 q / k was validated: af3 only); this function family sets the PV route alone.
 FP8_PV_WHITELIST: dict = {m: kinds for m, (kinds, _qk) in _fp8_switch.TRIATTN_MODELS.items()}
 
-#: the S gate of the unfused sites that :func:`enable_fp8_pv_for` sets (head channels -> shortest S, hi plane; measured 2026-11-15, docs/fp8.md)
+#: the S gate of the unfused sites that :func:`enable_fp8_pv_for` sets (head channels -> shortest S, hi plane; measured, docs/fp8.md)
 FP8_PV_UNFUSED_MIN_S = {32: 1024, 16: 512}
 
 
@@ -434,7 +477,7 @@ _fp8_preset_at_import()
 # inference(): the front writes q / k / v and the bias in fp16 for the fp16 core (faster, and closer to fp32: see triattn_h16_sm90.cu)
 INFERENCE_FP16 = True
 #: inference(): the tail projects the gate from x itself (g = LN(x) . Wg^T in fp32, ``tri_tail(wg=...)``) and the front skips g -- a
-#: [R, 128] bf16 store and its load fewer (2026-11-13)
+#: [R, 128] bf16 store and its load fewer
 INFERENCE_TAIL_GATE = True
 
 
@@ -646,7 +689,8 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
     x = pair.contiguous().view(M, cw)
     empty = torch.empty(0, device=pair.device)
     gb = None if gate_bias is None else gate_bias.float().contiguous()
-    # opt-in FP8 PV route: the group-2 CTA of the wide front writes the e4m3 V^T hi plane itself (static scale; the hi + lo planes stay on the standalone pass)
+    # opt-in FP8 PV route: the group-2 CTA of the wide front writes the e4m3 V^T hi plane itself (static scale; the hi + lo planes stay on
+    # the standalone pass)
     vtargs = front_vt_args(pair.device, L, nh, D, B, cw) if INFERENCE_FP16 and nh == 8 and L % 128 == 0 else None
     calib = vtargs == CALIBRATE  # the site's static V scale is not taken yet (the front runs as it is; the scale comes from this call's V)
     if calib:
@@ -859,7 +903,7 @@ def triangle_attention(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask=None, eps=1e
 
 #: Query-side backward launches: tasks = (b, h, 128-query tile) x slabs, each a whole tile's pair rows (its dbias partials
 #: reduce-added in order).  A launch of many samples was slower per sample than launches of a few (B48: 1.07-1.55x over H 4-16 and
-#: L128-768, 2026-10-20): the tasks after the first wave start out of step with the other query tiles of their (b, h), which then
+#: L128-768): the tasks after the first wave start out of step with the other query tiles of their (b, h), which then
 #: read the same K / V rows from DRAM at different times.  So B samples run in launches of ``g`` samples whose tasks make one wave of
 #: ~96 CTAs (one sample, any g >= 1: the single launch as before).
 BWD_Q_WAVE = 96

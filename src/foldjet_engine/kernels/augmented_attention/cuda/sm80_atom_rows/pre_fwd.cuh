@@ -1,14 +1,18 @@
-// pre_fwd.cuh -- the attention input stage of the AF3 local atom DiT block on A100 / sm_80 (per row r of M = A N; the bf16 module's rounding points, rn = round to bf16):
+// pre_fwd.cuh -- the attention input stage of the AF3 local atom DiT block on A100 /
+// sm_80 (per row r of M = A N; the bf16 module's rounding points, rn = round to bf16):
 //
-//   xn = rn(LayerNorm(x))  (no affine, eps 1e-5);   x1 = rn(rn(s1 xn) + bi1)                                   (the AdaLN; s1 | bi1 | skv | bikv = mod[r, 0:512] from cond_fwd)
+//   xn = rn(LayerNorm(x))  (no affine, eps 1e-5);   x1 = rn(rn(s1 xn) + bi1)
+//     (the AdaLN; s1 | bi1 | skv | bikv = mod[r, 0:512] from cond_fwd)
 //   Q = rn(x1 Wq^T + bq),  G = rn(x1 Wg^T),  SG = rn(sigmoid(G))                                                (row-major bf16 [M, 128])
-//   xkv = rn(rn(skv rn(LayerNorm(x1))) + bikv)                                                                  (the cross-attention mode's second AdaLN)
+//   xkv = rn(rn(skv rn(LayerNorm(x1))) + bikv)
+//     (the cross-attention mode's second AdaLN)
 //   K = rn(xkv Wk^T),  V = rn(xkv Wv^T)
 // With ``save`` it also writes x1 and xkv (the backward's operands of the weight gradients).
 //
-// The structure is the SWA qkvg stage's: one persistent CTA per SM of NW warps; the four [128][128] weights Wq | Wg | Wk | Wv (packed in the f1 row order) stay in shared memory; every warp
-// runs its own loop over tiles of 16 MT rows; the rows go from global memory into the A fragments (LayerNorm and modulation on the registers); the accumulators of a block of 64 output
-// channels are the epilogue's 8-channel pieces and the next product's A fragments.
+// The structure is the SWA qkvg stage's: one persistent CTA per SM of NW warps; the four [128][128] weights Wq | Wg | Wk | Wv (packed in
+// the f1 row order) stay in shared memory; every warp runs its own loop over tiles of 16 MT rows; the rows go from global memory into the A
+// fragments (LayerNorm and modulation on the registers); the accumulators of a block of 64 output channels are the epilogue's 8-channel
+// pieces and the next product's A fragments.
 #pragma once
 #include "rows_layout.cuh"
 
@@ -48,7 +52,8 @@ DEVI void pf_gemm_block(const uint32_t sb, const uint32_t (&wb)[4], const uint32
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) b[nt] = lds128_ro(wblk + nt * 8 * 256 + wb[kb]);
 #pragma unroll
-    for (int half = 0; half < 2; ++half)                         // the two k steps of the block: 16 independent accumulators between dependent products
+    for (int half = 0; half < 2; ++half)                         // the two k steps of the block: 16 independent
+                                                                 // accumulators between dependent products
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
@@ -78,7 +83,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) pre_fwd_kernel(const PreFwdParams 
   cp_async_wait<0>();
   __syncthreads();
 
-  uint32_t wb[4];                                                // this thread's B-fragment address of channel chunk kb in row g8 of block 0
+  uint32_t wb[4];                                                // this thread's B-fragment address of
+                                                                 // channel chunk kb in row g8 of block 0
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wb[kb] = qf_woff(g8, 4 * kb + q4);
 
@@ -102,7 +108,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) pre_fwd_kernel(const PreFwdParams 
         rok[mt][hh] = rr[mt][hh] < p.M;
       }
 
-    // ---- x1 = AdaLN(x): LayerNorm statistics, modulation on the registers (packed bf16 arithmetic, one rounding per operation); the statistics of x1 for the key / value AdaLN
+    // ---- x1 = AdaLN(x): LayerNorm statistics, modulation on the registers (packed bf16
+    // arithmetic, one rounding per operation); the statistics of x1 for the key / value AdaLN
     uint32_t a[G::MT][8][4];
     float m1[G::MT][2], r1[G::MT][2];
 #pragma unroll

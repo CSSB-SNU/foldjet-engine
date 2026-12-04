@@ -80,7 +80,7 @@ def fwd_w_smem(r_max: int, s_max: int) -> int:
 
 def fwd_w_pipe(B: int, L: int, sms: int) -> bool:
     """``tpi_fwd_w``'s branch-free item path: where the grid has at least two warps per work item (a warp's one item is latency, not bandwidth:
-    2026-11-17, a launch back to back, us: L128 8.8 -> 6.9 with it; L256 10.7 -> 11.0 and L384 17.8 -> 18.4 without it is better)."""
+    a launch back to back, us: L128 8.8 -> 6.9 with it; L256 10.7 -> 11.0 and L384 17.8 -> 18.4 without it is better)."""
     return 2 * B * ((L + 1) // 2) * ((L + 15) // 16) <= sms * W_WARPS
 
 

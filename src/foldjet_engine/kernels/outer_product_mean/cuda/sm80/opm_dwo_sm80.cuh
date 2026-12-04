@@ -2,11 +2,12 @@
 //
 //   dWo[z, (c, e)] = sum_(i, j) dzn[i, j, z] O[(i, c), (j, e)]
 //
-// a GEMM with M = d_pair (z), N = 1024 (c, e), K = the L^2 pairs, so the pair axis is split over CTAs (rows of i) and the fp32 partials are summed
-// afterwards in a fixed order (`reduce_rows`): no atomics, bit-reproducible.  O is read in place (no permuted copy).  Grid = (8 column tiles of 128 =
-// four c values) x (d_pair / 128 row tiles of z) x (splits).  A stage is 32 pairs (one i, 32 consecutive j): A = dzn[pairs][128 z] (256-byte
-// rows, 8 KiB), B = O[pairs][128 (c, e)] gathered from four O rows (8 KiB); both are K-major in shared memory (rows = pairs), so both fragments come
-// through ldmatrix.trans.  Warp tile 64 x 32 (2 x 4 warps), a 4-stage cp.async ring, one barrier per stage.
+// a GEMM with M = d_pair (z), N = 1024 (c, e), K = the L^2 pairs, so the pair axis is split over CTAs (rows of i) and the fp32 partials are
+// summed afterwards in a fixed order (`reduce_rows`): no atomics, bit-reproducible.  O is read in place (no permuted copy).  Grid = (8
+// column tiles of 128 = four c values) x (d_pair / 128 row tiles of z) x (splits).  A stage is 32 pairs (one i, 32 consecutive j): A =
+// dzn[pairs][128 z] (256-byte rows, 8 KiB), B = O[pairs][128 (c, e)] gathered from four O rows (8 KiB); both are K-major in shared memory
+// (rows = pairs), so both fragments come through ldmatrix.trans.  Warp tile 64 x 32 (2 x 4 warps), a 4-stage cp.async ring, one barrier per
+// stage.
 #pragma once
 #include "sm80_common.cuh"
 

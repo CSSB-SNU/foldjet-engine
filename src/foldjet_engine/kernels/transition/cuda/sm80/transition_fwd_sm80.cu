@@ -1,5 +1,5 @@
-// transition_fwd_sm80.cu -- torch bindings of the fused A100 (sm_80) Transition FORWARD for the widths D = 64 / 128 and the hidden widths H = 128 .. 512 (tr_fwd_sm80.cuh, the
-// kernel of fused_sm80 generalised over (D, H)), on the current CUDA stream:
+// transition_fwd_sm80.cu -- torch bindings of the fused A100 (sm_80) Transition FORWARD for the widths D = 64 / 128 and the hidden widths H
+// = 128 .. 512 (tr_fwd_sm80.cuh, the kernel of fused_sm80 generalised over (D, H)), on the current CUDA stream:
 //   fwd   x [T, D] bf16 -> (out [T, D], xn [T, D] | [0], stats [T, 2] f32 | [0]);  any T (rows past the end are predicated)
 //   pack  the weight / affine layouts of the kernel in one launch (gather tables built by the Python side)
 #include <ATen/cuda/CUDAContext.h>
@@ -83,7 +83,8 @@ torch::Tensor fwd_f32_t(torch::Tensor x, torch::Tensor w, torch::Tensor gb, torc
 }
 }  // namespace
 
-// ln: the LayerNorm + residual Transition; else the bare SwiGLU FFN (no LayerNorm, no residual: xn / stats are never written, gb is not read)
+// ln: the LayerNorm + residual Transition; else the bare SwiGLU FFN (no
+// LayerNorm, no residual: xn / stats are never written, gb is not read)
 std::vector<torch::Tensor> fwd(int64_t D, int64_t H, bool ln, torch::Tensor x, torch::Tensor w, torch::Tensor gb, double eps, bool save) {
 #define FWD_CASE(DV, HV)                                                                                                                              \
   if (D == DV && H == HV) return ln ? fwd_t<DV, HV, true>(x, w, gb, eps, save) : fwd_t<DV, HV, false>(x, w, gb, eps, false);
@@ -101,7 +102,8 @@ torch::Tensor fwd_f32(int64_t D, int64_t H, torch::Tensor x, torch::Tensor w, to
 }
 
 // weight packing in one launch: out16[j] = cvt(scale * src[idx16[j]]), out32[j] = src32[idx32[j]].  idx16 entry: bits 0-25 element,
-// 26-27 source (Wa | Wb | Ws, bf16), 28: x 0.5, 29: f16 (else bf16), 30: x TR_RESID_SCALE (the squeeze weights); idx32: bits 0-25 element, 26: beta (else gamma), f32 sources
+// 26-27 source (Wa | Wb | Ws, bf16), 28: x 0.5, 29: f16 (else bf16), 30: x TR_RESID_SCALE
+// (the squeeze weights); idx32: bits 0-25 element, 26: beta (else gamma), f32 sources
 __global__ void pack_kernel(const __nv_bfloat16* __restrict__ wa, const __nv_bfloat16* __restrict__ wb, const __nv_bfloat16* __restrict__ ws,
                             const float* __restrict__ gamma, const float* __restrict__ beta, const int* __restrict__ idx16, int n16,
                             uint16_t* __restrict__ out16, const int* __restrict__ idx32, int n32, float* __restrict__ out32) {
@@ -118,8 +120,8 @@ __global__ void pack_kernel(const __nv_bfloat16* __restrict__ wa, const __nv_bfl
   }
 }
 
-// the fp32 forms' packing: out16[j] = the 16-bit code src[idx16[j]] unchanged (sources: Wa16 / Wb16 = the halves of wab16 [2H][D], Ws16 [D][H], fp16 already
-// scaled by f32_forms; the x0.5 / f16 flags are not used), out32[j] = the fp32 affine as pack()
+// the fp32 forms' packing: out16[j] = the 16-bit code src[idx16[j]] unchanged (sources: Wa16 / Wb16 = the halves of wab16 [2H][D], Ws16
+// [D][H], fp16 already scaled by f32_forms; the x0.5 / f16 flags are not used), out32[j] = the fp32 affine as pack()
 __global__ void pack_raw_kernel(const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb, const uint16_t* __restrict__ ws, const float* __restrict__ gamma,
                                 const float* __restrict__ beta, const int* __restrict__ idx16, int n16, uint16_t* __restrict__ out16, const int* __restrict__ idx32,
                                 int n32, float* __restrict__ out32) {

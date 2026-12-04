@@ -15,7 +15,7 @@ O(L_atom^2) atom-pair features the ESMFold2 path discards.
 position, charge, atom mask and the element one-hot (atomic number, 128 classes) -> ``Linear`` -> an affine ``LayerNorm`` (``atom_norm``)
 that both starts the atom stream and conditions every block -> the transformer -> ``Linear + ReLU`` with no terminal norm -> the token
 mean. The default ``"legacy"`` layout above is the one MiniWorld trained through v2.3.0: its scalar element and un-normalised
-condition let the residual stream grow without bound and collapse onto one direction, after which the bias-free ReLU dies (2026-10-22).
+condition let the residual stream grow without bound and collapse onto one direction, after which the bias-free ReLU dies.
 
 ``token_pool="linear"`` replaces the terminal ``Linear + ReLU`` with the LLM / ViT read-out: an affine ``LayerNorm`` (``atom_out_norm``)
 -> a bias-free ``Linear`` -> the token mean, no activation. The bias-free ReLU sat on a stream whose atoms share one direction, so
@@ -75,7 +75,7 @@ def atom_single_features_esmfold2(
 
 
 def _colsum(K, gb: torch.Tensor) -> torch.Tensor:
-    """B200 (round 3 part 13): the column sums [R, 128] of the per-row LayerNorm weight / bias gradient terms ``gb`` [R, M, 128] fp32 in
+    """B200: the column sums [R, 128] of the per-row LayerNorm weight / bias gradient terms ``gb`` [R, M, 128] fp32 in
     one cluster launch (embed_glue.cu ``swa_embed_colsum_sm100``, fixed order) -- was ``gb.sum(1)``: a memset + an 11-us reduce."""
     out = torch.empty(gb.shape[0], 128, device=gb.device, dtype=torch.float32)
     K.colsum((gb.shape[0], 8, 1), (1024, 1, 1), gb, out, int(gb.shape[1]))
@@ -137,7 +137,7 @@ class _TokenMeanB200(torch.autograd.Function):
         dev = g.device
         g = g.contiguous()
         dx = torch.empty(b, n, t, device=dev, dtype=ctx.x_dtype)
-        with torch.cuda.device(dev):  # round 3 part 11: one launch (gather, / count, the ReLU's mask)
+        with torch.cuda.device(dev):  # one launch (gather, / count, the ReLU's mask)
             sm100._ctx_current(dev.index if dev.index is not None else torch.cuda.current_device())  # the autograd worker thread
             K = sm100.embed_glue(dev.index if dev.index is not None else torch.cuda.current_device())
             K.tokgrad((min((b * n * (t // 8) + 255) // 256, 16 * num_sms()), 1, 1), (256, 1, 1), g, acc, idx, x if ctx.relu else g, dx, int(b), int(n),
@@ -145,18 +145,18 @@ class _TokenMeanB200(torch.autograd.Function):
         return dx, None, None, None, None
 
 
-#: B200 training (round 3 part 11, development switch): the read-out's terminal norm + mask as :class:`_OutNormB200`, the ReLU inside
+#: B200 training (development switch): the read-out's terminal norm + mask as :class:`_OutNormB200`, the ReLU inside
 #: :class:`_TokenMeanB200`, its backward one launch
 _READOUT_B200 = True
 
 
-#: N1 round 4 (development switch): the rope launch's seqused count on 16-byte loads (embed_glue.cu swa_embed_rope2), inference only (the step
-#: of a training forward measured +8 us at window 128 L 4096 with it, -4 us with global attention: the old launch stays there)
+#: Development switch: the rope launch's seqused count on 16-byte loads (embed_glue.cu swa_embed_rope2), inference only (the
+#: step of a training forward measured +8 us at window 128 L 4096 with it, -4 us with global attention: the old launch stays there)
 _ROPE2 = True
 
 
 class _OutNormB200(torch.autograd.Function):
-    """B200 training (round 3 part 11): ``atom_out_norm(x).to(x.dtype) * mask`` in one launch (mode 0 identity, 1 affine LayerNorm, 2
+    """B200 training: ``atom_out_norm(x).to(x.dtype) * mask`` in one launch (mode 0 identity, 1 affine LayerNorm, 2
     affine-free RMSNorm; fp32 statistics, the norm rounded to x's dtype before the mask, as the statements); backward one launch (+ one
     column sum for the LayerNorm's weight / bias gradients, fixed order)."""
 
@@ -200,7 +200,7 @@ class _OutNormB200(torch.autograd.Function):
 
 
 class _ReadoutB200(torch.autograd.Function):
-    """B200 training (round 3 part 14): :class:`_OutNormB200` and the read-out's bias-free GEMM ``y Wr^T`` in one Function, the GEMM on
+    """B200 training: :class:`_OutNormB200` and the read-out's bias-free GEMM ``y Wr^T`` in one Function, the GEMM on
     ``wr`` -- Wr in the activation dtype, made ahead on a side stream once per weight version (``_b200_side_forms``; was a cast in front
     of the GEMM and the gradient's cast back to fp32 every step). Backward: dy = g Wr and the norm's backward on the current stream, the
     weight gradient g^T y with fp32 output (no bf16 rounding of it, no cast) on a side stream beside them."""
@@ -264,7 +264,7 @@ class _ReadoutB200(torch.autograd.Function):
 
 
 def _b200_side_forms(stream, forms):
-    """B200 round 3 part 14: weight forms made on ``stream`` (forked by the caller), cached per weight version
+    """B200: weight forms made on ``stream`` (forked by the caller), cached per weight version
     (``kernels._capture.param_forms``: eager once per optimizer update, a capture once per capture). ``forms``: (tag, w, dtype, transpose);
     returns the forms (allocated on the current stream)."""
     from foldjet_engine.kernels import _capture
@@ -283,19 +283,19 @@ def _b200_side_forms(stream, forms):
     return out
 
 
-#: B200 training (round 3 part 14, development switch): the step's weight forms on a side stream ahead (_b200_side_forms, the blocks'
+#: B200 training (development switch): the step's weight forms on a side stream ahead (_b200_side_forms, the blocks'
 #: packs), the positions cast once, the read-out norm + GEMM as one Function (_ReadoutB200)
 _GLUE_B200 = True
 
 
-#: B200 training (round 3 part 11, development switch): the features, projection and LayerNorm as :class:`_FeatB200`
+#: B200 training (development switch): the features, projection and LayerNorm as :class:`_FeatB200`
 _FEAT_B200 = True
 
 
-_FEAT_DWK = __import__("os").environ.get("SWA_FEATDWK", "1") == "1"  # N2: swa_embed_dwf_sm100 for the features' weight gradient
-#: N2 (development switches, 2026-11-18; all on): the inference read-out's terminal norm on swa_embed_outnorm_sm100 (it also zeroes the scatter's
-#: accumulator), the master read-out weight's bf16 form cached, the read-out scatter on one thread a group of 8 atoms (swa_embed_scatter8_sm100), the RoPE
-#: launch beside the features on a side stream (training)
+_FEAT_DWK = __import__("os").environ.get("SWA_FEATDWK", "1") == "1"  # swa_embed_dwf_sm100 for the features' weight gradient
+#: Development switches (all on): the inference read-out's terminal norm on swa_embed_outnorm_sm100 (it also zeroes the
+#: scatter's accumulator), the master read-out weight's bf16 form cached, the read-out scatter on one thread a group of 8 atoms
+#: (swa_embed_scatter8_sm100), the RoPE launch beside the features on a side stream (training)
 _EVAL_OUTNORM = __import__("os").environ.get("SWA_EVAL_OUTNORM", "1") == "1"
 _EVAL_RW = __import__("os").environ.get("SWA_EVAL_RW", "1") == "1"
 _SCATTER8 = __import__("os").environ.get("SWA_SCATTER8", "1") == "1"
@@ -311,7 +311,7 @@ class _nullctx:
 
 
 class _FeatB200(torch.autograd.Function):
-    """B200 training (round 3 part 11): the reference features, their bias-free projection and (``"esmfold2"``) the affine LayerNorm as
+    """B200 training: the reference features, their bias-free projection and (``"esmfold2"``) the affine LayerNorm as
     one launch (embed_glue.cu ``swa_embed_feat_sm100``, fp32 arithmetic on the fp32 weights, as inference; it also keeps the masked
     projection for the backward), the output in ``act``. Backward: one launch (``swa_embed_featbwd_sm100``: the LayerNorm backward, the
     positions' gradient, the features), the weight gradient as one GEMM DP^T F and the LayerNorm's weight / bias gradients as one column
@@ -326,7 +326,7 @@ class _FeatB200(torch.autograd.Function):
         m, dev = b * n, pos.device
         with torch.cuda.device(dev), torch.autocast("cuda", enabled=False):
             K = sm100.embed_glue(dev.index if dev.index is not None else torch.cuda.current_device())
-            # round 3 part 14: the positions read in place (bf16 widened in the kernel: no cast launch) and W [128, nf] read as it is
+            # the positions read in place (bf16 widened in the kernel: no cast launch) and W [128, nf] read as it is
             # (no transposed copy per step): flags bit 0 / bit 1 (embed_glue.cu ldpos / ldw)
             posk = pos.detach().contiguous() if pos.dtype in (torch.float32, torch.bfloat16) else pos.detach().float().contiguous()
             wk = w.detach().contiguous()
@@ -359,14 +359,15 @@ class _FeatB200(torch.autograd.Function):
             K = sm100.embed_glue(dev.index if dev.index is not None else torch.cuda.current_device())
             dp = torch.empty(m, 128, device=dev, dtype=torch.float32)
             gb = torch.empty(2, m, 128, device=dev, dtype=torch.float32) if ln else None
-            nfs = (nf + 7) // 8 * 8  # N2: F's rows padded to 16-B multiples (featbwd writes them so; the GEMM fallback reads f[:, :nf])
-            dwk = _FEAT_DWK and m <= 8192 and nf in (6, 133) and nf == (133 if esm else 6)  # N2: the weight gradient by swa_embed_dwf_sm100 (no F)
+            nfs = (nf + 7) // 8 * 8  # F's rows padded to 16-B multiples (featbwd writes them so; the GEMM fallback reads f[:, :nf])
+            # the weight gradient by swa_embed_dwf_sm100 (no F)
+            dwk = _FEAT_DWK and m <= 8192 and nf in (6, 133) and nf == (133 if esm else 6)
             f = None if dwk else torch.empty(m, nfs, device=dev, dtype=torch.float32)
             dpos = torch.empty(b, n, 3, device=dev, dtype=torch.bfloat16 if dfl & 4 else torch.float32)
             K.featbwd(grid, (256, 1, 1), g, proj if ln else dp, posk, charge, element, fmask, wk, lw, dp, gb if ln else dp, f, dpos, int(m),
                       int(esm), int(g.dtype == torch.bfloat16), int(ln), float(eps), dfl)
             res: dict[str, Any] = {"dw": torch.empty(128, nf, device=dev, dtype=torch.float32)}  # (allocated on the current stream)
-            def gemm():  # round 3 part 14: the weight gradient's GEMM on a side stream beside the column sum and the cast
+            def gemm():  # the weight gradient's GEMM on a side stream beside the column sum and the cast
                 if dwk:
                     K.dwf(((6 if not esm else 5 + 16) * 8, 1, 1), (1024, 1, 1), dp, posk, charge, element, fmask, res["dw"], int(m), int(esm), int(fl))
                 else:
@@ -397,22 +398,11 @@ class InputFeatureEmbedder(BackendModule):
     does not have.
     """
 
+    # history: docs/version_history/modules.embedder.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch", "anthropic", "cuda", "triton")
-    # 2026-11-10: kits; sm_80 paths; H100 inference (cached weight forms, slim modulation, fp32 global on the fp32 stages, PDL)
-    # cuda:a100_sm80 6 (2026-11-12): bf16 training: the weight forms in one launch (train_forms), row-count launch shapes and K splits, the
-    # few-row modulation backward on cuBLAS (sm80.train_cfg)
-    # cuda:h100_sm90 3 (2026-11-12): bf16 / master global attention on the composed bf16 stages around FlashAttention-4 (was the native stages)
-    # triton 2 (2026-11-12): served (its SWAAtomTransformer gained "triton", window and global)
-    # cuda:5090_sm120 1 (2026-11-12): routed on the RTX 5090 (its children's sm_120a builds)
-    # cuda:b200_sm100 21 (2026-11-18, round 3 part 15): its stack as SWAAtomTransformer 20 (cluster dW sum, TF32-route prefetch)
-    # cuda:b200_sm100 20 (2026-11-18, round 3 part 14): the step's glue -- positions read in place (bf16 widened in the RoPE / feature
-    # kernels, dpos written bf16), W read in place by the feature kernels, the read-out weight form and the blocks' packs on a side stream,
-    # the terminal norm + read-out GEMM as one Function (weight gradient fp32 out on a side stream), the features' weight GEMM beside the
-    # column sum; the stack's x = c gradient summed inside the first block's dsilu launch (SWAAtomTransformer 19)
-    # cuda:b200_sm100 19 (2026-11-18, round 3 part 13): the LayerNorm weight / bias gradients of the features and the terminal norm as one
-    # cluster column-sum launch (embed_glue.cu swa_embed_colsum_sm100, fixed order) in place of gb.sum(1) (memset + 11-us reduce, twice a step)
+    # cuda:b200_sm100: inference versions are even, training versions odd
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
         "cuda:a100_sm80": 8,
@@ -420,50 +410,7 @@ class InputFeatureEmbedder(BackendModule):
         "triton": 2,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 34,
-    }  # cuda:a100_sm80 8 / cuda:5090_sm120 2 (2026-11-15): its atom_norm LayerNorm runs the changed forward row kernels (sm_80 / sm_120a; LayerNorm cuda 3 on both cards); no kernel row bump: one would also owe every triton case that lists it
-    # cuda:b200_sm100 34 (2026-11-19, N7, inference) / 33 (training): the global attention forward's split build (gattn_fwd.cu CMBS=2) combines the pieces' partials through shared memory, CTA order kept (same bits; N 1 L 5120 - 7168 -4 .. -7 % of the kernel)
-    # cuda:b200_sm100 32 (2026-11-18, N2 round, inference; inference versions are even): the terminal norm of the read-out on the one-launch norm of the training
-    # read-out (embed_glue.cu swa_embed_outnorm_sm100: fp32 statistics, rounded to the activation dtype, times the mask; it also zeroes the scatter's accumulator),
-    # the scatter on one thread a group of 8 atoms (swa_embed_scatter8_sm100: the same bits, 11 -> 8 us at 6144 atoms), the master read-out weight's bf16 form
-    # cached (no cast launch); L 6144 eval master legacy 305 -> 293 us, float32 360 -> 344 us
-    # cuda:b200_sm100 31 (2026-11-18, N2 round, training; training versions are odd): the features' weight gradient on one structured kernel
-    # (embed_glue.cu swa_embed_dwf_sm100: dense columns by row chunks over a cluster, the element one-hot columns by a block-ordered match list; fixed order;
-    # featbwd writes no F), the RoPE launch on a side stream beside the features, the TF32 route's weight forms made at the start of the step, the scatter8 launch
-    # in the training read-out, dWmod on the cluster dW kernel (its stack as SWAAtomTransformer 29); L 4096 master global training 669.9 -> 647 us, L 8192 1418 -> 1386 us
-    # cuda:b200_sm100 30 (2026-11-18, N1 round 4, inference; inference versions are even): the rope launch's seqused count (embed_glue.cu swa_embed_rope2: 16-byte loads in the one-block-a-row count that was the launch's tail, 7.4 - 10.8 -> 3.2 - 3.4 us) in inference (same integers, same bits); eval step -2 - -12 us (L 3072 - 8192)
-    # cuda:b200_sm100 29 (2026-11-18, N1 round 4, training; training versions are odd): its atom transformer's global blocks as SWAAtomTransformer 27 (fused cast + delta launch, early attention trigger; the same bits)
-    # cuda:b200_sm100 27 (2026-11-18, r3-swa part 21): its atom transformer's training as SWAAtomTransformer 26
-    # cuda:b200_sm100 26 (2026-11-18, r3-swa part 20): its atom transformer's training as SWAAtomTransformer 25 (the same bits)
-    # cuda:b200_sm100 25 (2026-11-18, r3-swa part 19): its atom transformer's master training as SWAAtomTransformer 24
-    # cuda:b200_sm100 24 (2026-11-18, r3-swa part 18): the global blocks' attention backward of one sample on the cluster split (SWAAtomTransformer 23)
-    # cuda:b200_sm100 23 (2026-11-18, r3-swa part 17): the global blocks' attention forward of one sample on the cluster split (SWAAtomTransformer 22)
-    # cuda:b200_sm100 22 (2026-11-18, round 3 part 16): its global blocks as SWAAtomTransformer 21 (F32IO training forward, eight-thread glue)
-    # cuda:b200_sm100 18 (2026-11-18, round 3 part 12): its SWAAtomTransformer child (cuda:b200_sm100 18)
-    # cuda:b200_sm100 17 (2026-11-17, round 3 part 11): its SWAAtomTransformer child (cuda:b200_sm100 17: the few-tile fp32 FFN stage on CTA pairs);
-    # the RoPE tables in one launch also under a gradient into the positions (no B200 block Function differentiates cos / sin: the same
-    # bits; master training L 1024 window 436 -> 393 us, float32 training L 2048 global 725 -> 684)
-    # and its training statements as Functions on embed_glue.cu: features + projection + LayerNorm (_FeatB200: 1 launch forward, 1 + a GEMM +
-    # a column sum backward), the terminal norm + mask (_OutNormB200), the ReLU inside the token mean with a one-launch backward: master training
-    # L 1024 window 393 -> 358 us, legacy L 2048 window 479 -> 389 (lights within YELLOW, none above the B200 tokens)
-    # cuda:b200_sm100 16 (2026-11-17, round 3 part 10): its SWAAtomTransformer child (cuda:b200_sm100 16: multi-lane TMA issue in the fp32 forward stages)
-    # cuda:b200_sm100 15 (2026-11-17, round 3 part 4, swa-global): its SWAAtomTransformer child (cuda:b200_sm100 15: fp32 global inference on gattn_fwd32)
-    # cuda:b200_sm100 14 (2026-11-17, round 3 part 8): its SWAAtomTransformer child (cuda:b200_sm100 14: master training on the bf16 forward + TF32 backward)
-    # cuda:b200_sm100 13 (2026-11-17, round 3 part 3, swa-global): its SWAAtomTransformer child (cuda:b200_sm100 13)
-    # cuda:b200_sm100 12 (2026-11-17, round 3 part 7): its SWAAtomTransformer child (cuda:b200_sm100 12)
-    # cuda:b200_sm100 1 (2026-11-16): routed on the B200 (its atom transformer and norms run their sm_100a builds)
-    # cuda:b200_sm100 11 (2026-11-17, merge of round 3 part 6 + swa-global part 2): its SWAAtomTransformer child (cuda:b200_sm100 11)
-    # cuda:b200_sm100 10 (2026-11-17, round 3 part 2, swa-global): its SWAAtomTransformer child (cuda:b200_sm100 10: global attention training backward on gattn_bwd.cu)
-    # cuda:b200_sm100 9 (2026-11-17, round 3 part 6): its SWAAtomTransformer child (cuda:b200_sm100 9: master training without fp32 copies,
-    # dy inside the FFN gate kernel)
-    # cuda:b200_sm100 7 (2026-11-17, round 3 part 4): its SWAAtomTransformer child (cuda:b200_sm100 7: float32 training of few tiles)
-    # cuda:b200_sm100 8 (2026-11-17, round 3 part 5): its SWAAtomTransformer child (cuda:b200_sm100 8: master training of one sample on the TF32 kernels)
-    # cuda:b200_sm100 6 (2026-11-17, round 3, swa-global): its SWAAtomTransformer child (cuda:b200_sm100 6: global attention forward on gattn_fwd.cu)
-    # cuda:b200_sm100 2 (2026-11-17): its SWA atom transformer (SWAAtomTransformer cuda:b200_sm100 2: PDL, streams, FA4 global) and LayerNorm (cuda:b200_sm100 2: sub-warp row kernels) children changed
-    # cuda:b200_sm100 5 (2026-11-17, round 3): its SWAAtomTransformer child (cuda:b200_sm100 5: many-tile inference blocks, modulation inside)
-    # cuda:b200_sm100 4 (2026-11-17, round 3): its SWAAtomTransformer child (cuda:b200_sm100 4: few-tile inference blocks)
-    # cuda:b200_sm100 3 (2026-11-17, round 3): its own statements on embed_glue.cu (RoPE tables + seqused, inference features + projection + LayerNorm,
-    # the token mean; training: the token mean as one Function) and its SWAAtomTransformer child (cuda:b200_sm100 3)
-    # cuda:a100_sm80 7 (2026-11-13): its SWAAtomTransformer's
+    }
     #: The engine backends this composition hands to its children.
     _ENGINE_BACKENDS = ("cuda", "triton")
 
@@ -578,7 +525,7 @@ class InputFeatureEmbedder(BackendModule):
             return self._forward_b200(*args, n_token)
         return self._forward_pytorch(*args, n_token)  # the composition; the transformer and the norms run their "cuda" backends
 
-    # ------------------------------------------------------------------------------------------------ B200 (sm_100a) glue, round 3
+    # ------------------------------------------------------------------------------------------------ B200 (sm_100a) glue
     # One system of a few thousand atoms is launch-bound: the composition's own statements were ~50 small torch launches around the
     # transformer's ~12. On a B200 the "cuda" forward runs them on kernels/swa_dit/cuda/sm100/embed_glue.cu:
     #   every call      the 3D RoPE tables and seqused in one launch (no gradient flows through them: pos / uid / mask only)
@@ -586,9 +533,9 @@ class InputFeatureEmbedder(BackendModule):
     #                   weights, the result in the activation dtype), and the token mean as a zero fill, one scatter launch and one
     #                   normalising launch around the read-out's GEMM (its mask folded into the scatter; fp32 sums, as the statements)
     # A gradient keeps the features, the projection and the read-out GEMM on their statements (autograd) and takes the token mean as one
-    # Function (_TokenMeanB200: fixed-order sums); a gradient into the positions also keeps the RoPE tables on theirs. The transformer and the norms run their
-    # own "cuda" backends as before. Range: bool masks, int64 uid / element / charge / token index, fp32 or bf16 positions,
-    # d_atom 128, d_token a multiple of 8; anything else runs the statements.
+    # Function (_TokenMeanB200: fixed-order sums); a gradient into the positions also keeps the RoPE tables on theirs. The transformer and
+    # the norms run their own "cuda" backends as before. Range: bool masks, int64 uid / element / charge / token index, fp32 or bf16
+    # positions, d_atom 128, d_token a multiple of 8; anything else runs the statements.
     _B200_CONST: ClassVar[dict] = {}
 
     def _b200_glue(self, pos, ref_mask, element, charge, space_uid, atom_mask, atom_to_token) -> bool:
@@ -661,7 +608,7 @@ class InputFeatureEmbedder(BackendModule):
                 int(n),
                 int(half),
                 int(nrope),
-                int(pos32.dtype == torch.bfloat16),  # round 3 part 14: bf16 positions read in place (flag bit 0)
+                int(pos32.dtype == torch.bfloat16),  # bf16 positions read in place (flag bit 0)
             )
         return cos, sin, seq, cu, n, atom_mask
 
@@ -673,7 +620,7 @@ class InputFeatureEmbedder(BackendModule):
         dev = pos.device
         b, n = pos.shape[:2]
         pos_grad = pos.requires_grad and torch.is_grad_enabled()
-        # the RoPE tables in one launch also under a gradient into the positions (round 3 part 11): no B200 block Function differentiates
+        # the RoPE tables in one launch also under a gradient into the positions: no B200 block Function differentiates
         # cos / sin (_SWATrainB200, SWADiTBlockFunction return None for them), so the statements' ~25 launches (~65 us of a one-sample
         # step) built tables whose gradient was dropped -- the positions' gradient is the features' alone either way
         train = pos_grad or (torch.is_grad_enabled() and any(p.requires_grad for p in self.parameters()))
@@ -685,7 +632,7 @@ class InputFeatureEmbedder(BackendModule):
         act = torch.bfloat16 if pos.dtype == torch.bfloat16 or torch.is_autocast_enabled("cuda") else torch.float32
         glue = None
         if _GLUE_B200 and not fused and _FEAT_B200 and w.dtype == torch.float32 and lnok:
-            # round 3 part 14: the weight forms this step needs, made ahead on a side stream while the RoPE launch and the features run (per
+            # the weight forms this step needs, made ahead on a side stream while the RoPE launch and the features run (per
             # weight version: an eager step after the first makes none): the read-out weight in the activation dtype, the atom transformer's
             # block packs (the features read the positions and W in place: no forms)
             from foldjet_engine.modules.atom_dit import _b200_prefetch_hybrid
@@ -706,7 +653,7 @@ class InputFeatureEmbedder(BackendModule):
 
                 _b200_prefetch_tf32_forms(list(self.atom_transformer.blocks), xs)
             glue = (None, wr, None, ev_all, evs)
-        # N2: the RoPE launch on a side stream beside the features (it needs nothing of them; both ran back to back on the chain: 7 + 7 us),
+        # the RoPE launch on a side stream beside the features (it needs nothing of them; both ran back to back on the chain: 7 + 7 us),
         # joined before the transformer
         rope_side = _ROPE_SIDE and train  # (inference: the RoPE launch is 3 us and measured level)
         cur0 = torch.cuda.current_stream()
@@ -716,14 +663,15 @@ class InputFeatureEmbedder(BackendModule):
             s2r.wait_stream(cur0)
         with torch.autocast("cuda", enabled=False), (torch.cuda.stream(s2r) if rope_side else _nullctx()):
             if pos.dtype in (torch.float32, torch.bfloat16):
-                params = self._b200_params(pos.detach().contiguous(), space_uid, atom_mask)  # (round 3 part 14: read in place)
+                params = self._b200_params(pos.detach().contiguous(), space_uid, atom_mask)  # read in place
             else:
                 params = self._b200_params(pos.detach().float().contiguous(), space_uid, atom_mask)
         if rope_side:
             for t_ in params:
                 if isinstance(t_, torch.Tensor):
                     t_.record_stream(cur0)
-        if not fused:  # a gradient: the features + projection (+ LayerNorm) as one Function (round 3 part 11), the read-out on its statements
+        # a gradient: the features + projection (+ LayerNorm) as one Function, the read-out on its statements
+        if not fused:
             if _FEAT_B200 and w.dtype == torch.float32 and lnok:
                 single = _FeatB200.apply(
                     pos, w, cast(Any, ln).weight if esm else None, cast(Any, ln).bias if esm else None, charge.contiguous(), element.contiguous(),
@@ -747,11 +695,11 @@ class InputFeatureEmbedder(BackendModule):
             mode = 1 if isinstance(on, LayerNorm) else 2 if isinstance(on, RMSNorm) and on.weight is None else 0 if isinstance(on, nn.Identity) else -1
             lnok = mode != 1 or (isinstance(on, LayerNorm) and on.weight is not None and on.bias is not None and on.weight.dtype == torch.float32)
             if _READOUT_B200 and mode >= 0 and lnok and single.dtype in (torch.bfloat16, torch.float32) and single.shape[-1] == 128:
-                # round 3 part 11: the terminal norm + mask in one launch, the ReLU inside the token mean (its backward one launch)
+                # the terminal norm + mask in one launch, the ReLU inside the token mean (its backward one launch)
                 eps = float(on.eps) if isinstance(on, LayerNorm) else float(on.effective_eps(single.dtype)) if isinstance(on, RMSNorm) and mode == 2 else 0.0
                 lin = self.atom_single_rep_to_token_single[0]
                 if glue is not None and lin.bias is None and glue[1].dtype == single.dtype and lin.weight.dtype == torch.float32:
-                    # round 3 part 14: the norm and the read-out GEMM as one Function on the read-out weight's form made ahead
+                    # the norm and the read-out GEMM as one Function on the read-out weight's form made ahead
                     per_atom = _ReadoutB200.apply(
                         single, on.weight if mode == 1 else None, on.bias if mode == 1 else None, atom_mask.contiguous(), mode, eps, lin.weight,
                         glue[1],
@@ -798,7 +746,7 @@ class InputFeatureEmbedder(BackendModule):
                 int(ln is not None),
                 eps,
                 None,
-                int(pos32.dtype == bf),  # round 3 part 14: bf16 positions read in place (flag bit 0); W^T the cached form
+                int(pos32.dtype == bf),  # bf16 positions read in place (flag bit 0); W^T the cached form
             )
         if rope_side:
             cur0.wait_stream(s2r)
@@ -808,9 +756,9 @@ class InputFeatureEmbedder(BackendModule):
         nok = nmode != 1 or (isinstance(on, LayerNorm) and on.weight is not None and on.bias is not None and on.weight.dtype == torch.float32)
         acc_pre = None
         if _EVAL_OUTNORM and nmode >= 0 and nok and single.dtype in (bf, torch.float32) and single.shape[-1] == 128 and self.d_token % 8 == 0:
-            # N2: the terminal norm (mwpipe's fp32 RMSNorm is a 22-us launch at 6144 atoms; bf16 2 us + a cast) as the one-launch norm of the
-            # training read-out (embed_glue.cu swa_embed_outnorm_sm100: fp32 statistics, rounded to the activation dtype, times the mask --
-            # masked rows are dropped by the scatter anyway), which also zeroes the scatter's accumulator
+            # the terminal norm (mwpipe's fp32 RMSNorm is a 22-us launch at 6144 atoms; bf16 2 us + a cast) as the one-launch norm of
+            # the training read-out (embed_glue.cu swa_embed_outnorm_sm100: fp32 statistics, rounded to the activation dtype, times the mask
+            # -- masked rows are dropped by the scatter anyway), which also zeroes the scatter's accumulator
             eps_n = float(on.eps) if isinstance(on, LayerNorm) else float(on.effective_eps(single.dtype)) if isinstance(on, RMSNorm) else 0.0
             single = single.contiguous()
             mm_ = single.numel() // 128
@@ -829,7 +777,7 @@ class InputFeatureEmbedder(BackendModule):
             single = self.atom_out_norm(single).to(single.dtype)
         lin0 = self.atom_single_rep_to_token_single[0]
         if _EVAL_RW and single.dtype == bf and lin0.bias is None and lin0.weight.dtype == torch.float32:
-            # N2: the master read-out weight's bf16 form made once per weight version (inference form: a graph replay runs no cast launch)
+            # the master read-out weight's bf16 form made once per weight version (inference form: a graph replay runs no cast launch)
             wrb = eval_form("ife_b200_rw_bf16", [lin0.weight], lambda: lin0.weight.detach().to(bf).contiguous())
             per_atom = F.linear(single, wrb)
         else:
@@ -922,7 +870,8 @@ class InputFeatureEmbedder(BackendModule):
         return self.to_tokens(single, atom_mask, atom_to_token, n_token)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
-        """``samples`` systems of ``length`` atoms (real atoms first), 8 atoms per token and per conformer, elements 1..19, charges -1..1."""
+        """``samples`` systems of ``length`` atoms (real atoms first), 8 atoms per token and per conformer, elements 1..19, charges
+        -1..1."""
         mask = key_mask(samples, length, device=device)
         index = (torch.arange(length, device=device) // 8).expand(samples, length).contiguous()
         return {

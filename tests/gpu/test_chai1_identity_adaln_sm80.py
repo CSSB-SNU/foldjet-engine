@@ -1,10 +1,12 @@
-"""Chai-1's token DiT (``IdentityAdaptiveLayerNorm``: no ``ln_cond``, a ``(1 + W_s c)`` scale) on the sm_80-family ``cuda`` path (A100, RTX 5090).
+"""Chai-1's token DiT (``IdentityAdaptiveLayerNorm``: no ``ln_cond``, a
+``(1 + W_s c)`` scale) on the sm_80-family ``cuda`` path (A100, RTX 5090).
 
-rc/3.0.4's fp32 IEEE change put the AdaLN of the AugmentedAttention block on ``adaln_sm80`` (``augattn_sm80._adaln``); ``adaln_sm80.serves`` and
-``conditioned_transition_sm80.serves`` read ``module.ln_cond`` and raised ``AttributeError: 'IdentityAdaptiveLayerNorm' object has no attribute
-'ln_cond'`` for every fp32 call that reached them (the 5090 judge re-measure: 44 ``error`` tokens, rows 110 / 111 / 268). The identity AdaLN is
-not the sigmoid form of those kernels; first the gates refused it (PyTorch ops in the cuda path: a CUDA hole), now both gates serve it with the
-identity form of the row kernels (``adaln_epi`` / ``adaln_bwd_x`` with ``ID``: ``(1 + S) LN(x) + B``, ``S | B`` = one GEMM of the raw conditioning), forward and backward.
+rc/3.0.4's fp32 IEEE change put the AdaLN of the AugmentedAttention block on ``adaln_sm80`` (``augattn_sm80._adaln``); ``adaln_sm80.serves``
+and ``conditioned_transition_sm80.serves`` read ``module.ln_cond`` and raised ``AttributeError: 'IdentityAdaptiveLayerNorm' object has no
+attribute 'ln_cond'`` for every fp32 call that reached them (the 5090 judge re-measure: 44 ``error`` tokens, rows 110 / 111 / 268). The
+identity AdaLN is not the sigmoid form of those kernels; first the gates refused it (PyTorch ops in the cuda path: a CUDA hole), now both
+gates serve it with the identity form of the row kernels (``adaln_epi`` / ``adaln_bwd_x`` with ``ID``: ``(1 + S) LN(x) + B``, ``S | B`` =
+one GEMM of the raw conditioning), forward and backward.
 """
 
 from __future__ import annotations
@@ -66,8 +68,8 @@ def _grads(fn, leaves: list[torch.Tensor], dy: torch.Tensor) -> list[torch.Tenso
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("grad", [False, True])
 def test_identity_kernels_vs_fp64(what: str, dtype: torch.dtype, grad: bool) -> None:
-    """The identity AdaLN / the Chai-1 ConditionedTransition on the sm_80-family kernels: forward and (grad) every input / weight gradient stay within the
-    pytorch error of the fp64 reference (fp32 with TF32 off = IEEE; bf16 with fp32 master weights)."""
+    """The identity AdaLN / the Chai-1 ConditionedTransition on the sm_80-family kernels: forward and (grad) every input / weight gradient
+    stay within the pytorch error of the fp64 reference (fp32 with TF32 off = IEEE; bf16 with fp32 master weights)."""
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
@@ -113,7 +115,8 @@ def test_identity_kernels_vs_fp64(what: str, dtype: torch.dtype, grad: bool) -> 
 @pytest.mark.parametrize("grad", [False, True])
 @pytest.mark.parametrize("length", [128, 256])
 def test_chai1_token_dit_fp32_ieee_cuda_vs_fp64(length: int, grad: bool) -> None:
-    """fp32, TF32 off (IEEE): the cuda route serves the call (no AttributeError, no refusal) and stays within the pytorch error of the fp64 reference."""
+    """fp32, TF32 off (IEEE): the cuda route serves the call (no AttributeError,
+    no refusal) and stays within the pytorch error of the fp64 reference."""
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")

@@ -1,5 +1,6 @@
 // sm80_common.cuh -- PTX helpers of the A100 (sm_80) SWA atom DiT kernels: cp.async, ldmatrix,
-// mma.sync m16n8k16 bf16 -> fp32 and the small arithmetic statements (a copy of the attention families headers: every kernel family owns its own).
+// mma.sync m16n8k16 bf16 -> fp32 and the small arithmetic statements (a copy
+// of the attention families headers: every kernel family owns its own).
 #pragma once
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -61,7 +62,8 @@ DEVI void sts64(uint32_t a, uint2 v) { asm volatile("st.shared.v2.u32 [%0], {%1,
 DEVI uint4 lds128(uint32_t a) {
   uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a)); return v;
 }
-DEVI uint4 lds128_ro(uint32_t a) {   // a shared-memory load of read-only data: not volatile, so the compiler may schedule it ahead of the mma it feeds
+DEVI uint4 lds128_ro(uint32_t a) {   // a shared-memory load of read-only data: not volatile, so
+                                     // the compiler may schedule it ahead of the mma it feeds
   uint4 v; asm("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a)); return v;
 }
 DEVI uint4 ldg128(const void* p) { return __ldg(reinterpret_cast<const uint4*>(p)); }
@@ -87,13 +89,15 @@ DEVI uint32_t add_bf16x2(uint32_t a, uint32_t b) {   // bf16(a + b) per half: th
   uint32_t r; asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(a), "r"(0x3f803f80u), "r"(b)); return r;   // a * 1 + b, one rounding (sm_80 has no add.bf16x2)
 }
 
-// rn(a * b + c) per half with ONE rounding to bf16: fma.rn.bf16x2, which is what the compiled framework does with `x + g * y` on bf16 tensors
+// rn(a * b + c) per half with ONE rounding to bf16: fma.rn.bf16x2, which
+// is what the compiled framework does with `x + g * y` on bf16 tensors
 DEVI uint32_t fma_bf16x2(uint32_t a, uint32_t b, uint32_t c) {
   uint32_t r; asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r;
 }
 
 // ---- arithmetic statement
-DEVI float sigmoidf(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }      // ex2 + rcp: the IEEE division of 1 / (1 + e) costs 10x more
+DEVI float sigmoidf(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }      // ex2 + rcp: the IEEE division
+                                                                                // of 1 / (1 + e) costs 10x more
 DEVI float silu_f(float x) { return __fdividef(x, 1.f + __expf(-x)); }
 DEVI float ex2f(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }       // 2^x in one MUFU op (0 for -inf)
 DEVI float tanh_approx(float x) { float y; asm("tanh.approx.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }

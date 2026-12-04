@@ -6,7 +6,8 @@
 //   xn8  = e4m3(LN(x) * sx)                         LayerNorm in the A-fragment layout, quantized in registers (no bf16 rounding first)
 //   per hidden chunk j (64 units):
 //     [A|B] = xn8 [Wa8_j; Wb8_j]^T                   RS m64n128k32 x 4, fp32
-//     h8_j  = e4m3(silu(A ca) B cb)                  ca = 1 / (sx s1), cb = ca sh: the C fragment IS the k32 A fragment after a K permutation
+//     h8_j  = e4m3(silu(A ca) B cb)                  ca = 1 / (sx s1), cb = ca sh: the C fragment IS the k32 A fragment after a K
+//                                                    permutation
 //     acc  += h8_j Ws8_j^T                           RS m64n128k32 x 2
 //   out = bf16(x + acc co)                           co = 1 / (sh s2)
 //
@@ -172,7 +173,8 @@ transition_fwd_fp8(const __grid_constant__ CUtensorMap mx, const __grid_constant
     const int buf = i & 1, trow = (cta + i * NCTA) * ROWS;
     const uint32_t xu = su + F_X + buf * F_XB;
     mbar_wait(x_full + buf, (i >> 1) & 1);
-    // ---------------------------------------------------------------- LayerNorm in the A-fragment layout (the 2.5.12 LNFRAG code), quantized
+    // ----------------------------------------------------------------
+    // LayerNorm in the A-fragment layout (the 2.5.12 LNFRAG code), quantized
 #if F8G1
     uint32_t af[4][4];                                   // e4m3 k32 fragments of xn sx, K in the logical (permuted) order
 #else
@@ -255,7 +257,8 @@ transition_fwd_fp8(const __grid_constant__ CUtensorMap mx, const __grid_constant
 #pragma unroll
       for (int m = 0; m < (F8G1 ? 4 : 8); ++m) fence_regs(af[m]);
       fence_regs(AB); fence_regs(acc);
-      if (pp && j == 0 && wg == 1) asm volatile("bar.sync 5, 256;\n" ::: "memory");   // SKEW: warpgroup 1 starts after warpgroup 0's first chunk
+      if (pp && j == 0 && wg == 1) asm volatile("bar.sync 5, 256;\n" ::: "memory");   // SKEW: warpgroup 1 starts after
+                                                                                      // warpgroup 0's first chunk
       wgmma_fence();
 #pragma unroll
 #if F8G1
@@ -412,7 +415,8 @@ void expect(bool ok, const char* what) {
 }  // namespace
 
 // x [M,128] bf16 (M a multiple of 128); w1 [NCH*128, 128] e4m3 (uint8 view; chunk j = [Wa_j; Wb_j], K permuted);
-// w2: F8G2 Ws8 [128, H] e4m3 (K permuted) | else Ws^T [H, 128] bf16; scales float[8] = {sx, ca, cb, co}; peak uint32[1] (float bits, atomicMax).
+// w2: F8G2 Ws8 [128, H] e4m3 (K permuted) | else Ws^T [H, 128] bf16; scales
+// float[8] = {sx, ca, cb, co}; peak uint32[1] (float bits, atomicMax).
 torch::Tensor transition_fp8_fwd(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta, torch::Tensor w1, torch::Tensor w2,
                                  torch::Tensor scales, torch::Tensor peak, double eps) {
   const int64_t M = x.size(0);

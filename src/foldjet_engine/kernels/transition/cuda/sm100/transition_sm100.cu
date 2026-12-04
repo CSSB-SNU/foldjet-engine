@@ -248,7 +248,7 @@ std::vector<torch::Tensor> transition_fused_fwd(torch::Tensor x, torch::Tensor g
   launch(k.fwd, grid, 512, k.fwd_smem, 2, at::cuda::getCurrentCUDAStream(),
          {(void*)&mx, (void*)&mwa, (void*)&mwb, (void*)&mws, (void*)&mout, (void*)&mxn, (void*)&g, (void*)&b, (void*)&rs, (void*)&c,
           (void*)&tiles, (void*)&e, (void*)&sv},
-         "forward launch", /*pdl=*/save);   // (training part 4) training: a programmatic dependent of the weight cast
+         "forward launch", /*pdl=*/save);   // training: a programmatic dependent of the weight cast
   return {out, xn, rstd, c1};
 }
 
@@ -322,7 +322,7 @@ std::vector<torch::Tensor> transition_fused_bwd(torch::Tensor dy, torch::Tensor 
   launch(k.bwd, sms, 512, k.bwd_smem, 2, stream,
          {(void*)&mdy, (void*)&mxn, (void*)&mx, (void*)&mws, (void*)&mwa, (void*)&mwb, (void*)&mdx, (void*)&rs, (void*)&c, (void*)&g,
           (void*)&xg, (void*)&pab, (void*)&ps, (void*)&pg, (void*)&tiles, (void*)&ndw},
-         "backward launch", /*pdl=*/true);   // (training part 4) its prologue overlaps the previous kernel's tail
+         "backward launch", /*pdl=*/true);   // its prologue overlaps the previous kernel's tail
   // a programmatic dependent of the backward: its blocks are scheduled as the backward's CTAs leave and wait (griddepcontrol.wait)
   // for the whole backward
   launch(k.reduce, static_cast<unsigned>(k.reduce_blocks), 256, 0, 1, stream,
@@ -398,8 +398,8 @@ void load_cubin(const std::string& name, const std::string& path) {
   cubin(name);                                               // load on the current device now: a rejected cubin fails here
 }
 
-// 2-D bf16 (or fp32, from the tensor) descriptor over [outer][inner] elements with rows `row_stride` elements apart (-1: inner, i.e. contiguous), a
-// (box_inner x box_outer) box and 128-B swizzle. A row stride wider than `inner` describes a column slice of a wider matrix.
+// 2-D bf16 (or fp32, from the tensor) descriptor over [outer][inner] elements with rows `row_stride` elements apart (-1: inner, i.e.
+// contiguous), a (box_inner x box_outer) box and 128-B swizzle. A row stride wider than `inner` describes a column slice of a wider matrix.
 // (swizzle 1: CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B, the layout MN-major kind::tf32 operands read; 0: 128-B swizzle)
 // kb_box > 1: a 3-D map (box_inner elements, outer rows, inner / box_inner K-blocks; K-block stride box_inner elements) whose box
 // (box_inner x box_outer x kb_box) lands as kb_box consecutive [box_outer rows][box_inner] K-block slabs: one TMA for several K-blocks

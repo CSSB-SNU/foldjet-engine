@@ -1,4 +1,4 @@
-// var_pack32.cu — the B200 variant block's fp32 (TF32) TRAINING weight packs in ONE launch (2026-11-17; sm_100a, no tensor cores): var_pack.cu
+// var_pack32.cu — the B200 variant block's fp32 (TF32) TRAINING weight packs in ONE launch (sm_100a, no tensor cores): var_pack.cu
 // with fp32 outputs on the TF32 grid (cvt.rna: a kind::tf32 MMA truncates its operands). It replaces the ~12 launches of the torch pack
 // (a cat, the rounding, a copy, a transpose per operand) that every captured training step repeats.
 //
@@ -76,7 +76,8 @@ atom_var_pack32(const void* m0, const void* m1, const void* m2, const void* m3, 
   *reinterpret_cast<float4*>(BF + fo + r * fp + c16 + h8) = x0;
   *reinterpret_cast<float4*>(BF + fo + r * fp + c16 + h8 + 4) = x1;
   __syncthreads();
-  const int j = tid >> 4, r8 = 8 * (tid & 15);                             // X^T row c16 + j, columns r8 .. + 7 = the strip's column j, rows r8 ..
+  const int j = tid >> 4, r8 = 8 * (tid & 15);                             // X^T row c16 + j, columns r8 .. + 7
+                                                                           // = the strip's column j, rows r8 ..
   const float4 y0 = make_float4(tile[r8][j], tile[r8 + 1][j], tile[r8 + 2][j], tile[r8 + 3][j]);
   const float4 y1 = make_float4(tile[r8 + 4][j], tile[r8 + 5][j], tile[r8 + 6][j], tile[r8 + 7][j]);
   float* bt = BT + to + (c16 + j) * tp + r8;

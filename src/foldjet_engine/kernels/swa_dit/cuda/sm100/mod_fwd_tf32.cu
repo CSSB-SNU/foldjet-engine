@@ -18,7 +18,7 @@
 // Warps: 0 TMA producer of the c tiles (lane 0); 1 TMEM allocator + MMA issuer (whole warp waits, elect_one() issues); 2 TMA producer
 // of the Wmod ring (lane 0); 3 idle; 4-7 epilogue (thread = tile row = TMEM lane: warp w reads lanes 32 (w % 4) ..); 8-15 silu (thread
 // = tile row r, half h: k-blocks 2 h, 2 h + 1).
-// Round 2 (measured round 1: ~10 us per item whatever its channel blocks -- the silu was the pipeline's slowest stage): the silu
+// (measured round 1: ~10 us per item whatever its channel blocks -- the silu was the pipeline's slowest stage): the silu
 // ran on 4 warps (one per SMSP) with the IEEE reciprocal (__frcp_rn) and one 16-B chunk per step (the volatile shared-memory accesses
 // serialise load -> math -> store), so nothing hid its latency. Now 8 warps, a whole 128-B k-block row (8 chunks) loaded before the
 // math (32 independent sigmoids), and the approximate reciprocal.
@@ -48,7 +48,7 @@ DEVI float silu32(float x) { return x * rcpf(1.f + ex2f(-1.4426950408889634f * x
 // the bulk store group issued two quarters ago has finished READING its staging buffer (at most one group still reading)
 DEVI void tma_store_wait_read1() { asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory"); }
 
-// io16 (B200 2026-11-17, round 3 part 6): c arrives as bf16 (master training: no fp32 copy of c). Its k-block kb is loaded as a [128 rows]
+// io16 (B200): c arrives as bf16 (master training: no fp32 copy of c). Its k-block kb is loaded as a [128 rows]
 // [32 bf16] 64-B-swizzled box into the first 8 KB of the fp32 k-block slot; the silu threads read their two k-blocks' bf16 rows, meet
 // at a named barrier (the fp32 rows they write overlap other rows' bf16), then write the fp32 k-blocks as before.
 constexpr int KB = 128 * 128;                                              // one k-block: [128 rows][32 fp32], 128-B swizzle (16 KB)
@@ -96,7 +96,7 @@ swa_mod_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mc, const __grid_cons
   tc_fence_after();
   const uint32_t tmem = B.tmem;
 #ifdef LATE_TRIGGER
-  // round 3 part 7 (beside qkvg_fwd_tf32 -DMODF): the trigger after this grid's own wait -- when the dependent kernel starts, everything
+  // (beside qkvg_fwd_tf32 -DMODF): the trigger after this grid's own wait -- when the dependent kernel starts, everything
   // before this kernel is complete (MODF reads q / c without a griddepcontrol.wait of its own)
   pdl_wait();
 #endif
@@ -104,7 +104,8 @@ swa_mod_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mc, const __grid_cons
 
   if (warp == 0) {
     // ------------------------------------------------------------------------------------------------ TMA producer: c tiles
-    // the four k-blocks of a tile by lanes 0 - 3 at once (round 3 part 10: one thread issues a TMA load per ~600 clocks, _tools/t0/tmabw.py)
+    // the four k-blocks of a tile by lanes 0 - 3 at once (
+    // one thread issues a TMA load per ~600 clocks, _tools/t0/tmabw.py)
     if (lane < 4) {
       pdl_wait();                                                          // c comes from the previous kernels
       for (int T = 0; T < ntT; ++T) {

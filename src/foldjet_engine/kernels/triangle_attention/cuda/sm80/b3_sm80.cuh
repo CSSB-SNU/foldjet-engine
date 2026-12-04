@@ -1,4 +1,5 @@
-// b3_sm80.cuh -- the backward of the back (f3_sm80.cuh), A100 / sm_80: the output projection's input gradient and the gate's two gradients in one pass.
+// b3_sm80.cuh -- the backward of the back (f3_sm80.cuh), A100 / sm_80: the
+// output projection's input gradient and the gate's two gradients in one pass.
 //
 //   dy = bf16(dout ds)                 the residual's gradient through the dropout scale (training; dy = dout without dropout)
 //   da = bf16(dy . Wo)                 to_out's input gradient
@@ -6,11 +7,11 @@
 //   do = bf16(da s)                    gradient of the attention output
 //   dg = bf16(da o s (1 - s))          gradient of the gate pre-activation
 //
-// Same layout as the back: a persistent CTA per SM, a warp walks tiles of 16 tokens (one m16 tile), the tokens go from global memory straight into the
-// A fragments (k order permuted so a thread holds 8 consecutive channels), the packed weight rows follow f1_channel so the accumulators hold 8 consecutive
-// output channels per thread and every store is 16 bytes.  The product is da[t][ci] = sum_o dy[t][o] Wo[o][ci], so the B operand is Wo^T: the host hands
-// the kernel Wo^T (``wot``) and the shared-memory fill gathers its rows exactly as the back gathers Wo's.  ``dout`` is read at the transposed position for
-// the ending node; everything else is in the starting frame.
+// Same layout as the back: a persistent CTA per SM, a warp walks tiles of 16 tokens (one m16 tile), the tokens go from global memory
+// straight into the A fragments (k order permuted so a thread holds 8 consecutive channels), the packed weight rows follow f1_channel so
+// the accumulators hold 8 consecutive output channels per thread and every store is 16 bytes.  The product is da[t][ci] = sum_o dy[t][o]
+// Wo[o][ci], so the B operand is Wo^T: the host hands the kernel Wo^T (``wot``) and the shared-memory fill gathers its rows exactly as the
+// back gathers Wo's.  ``dout`` is read at the transposed position for the ending node; everything else is in the starting frame.
 #pragma once
 #include "f3_sm80.cuh"
 
@@ -132,7 +133,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) b3_kernel(const B3Params p) {
         stg128(p.dg + tok * p.lddg + col, make_uint4(d_g[0], d_g[1], d_g[2], d_g[3]));
         stg128(p.a + tok * 128 + col, make_uint4(av[0], av[1], av[2], av[3]));
         stg128(p.dy + tok * 128 + col, make_uint4(a[2 * og][hh], a[2 * og][2 + hh], a[2 * og + 1][hh], a[2 * og + 1][2 + hh]));
-        if (p.delta != nullptr) {                                // delta[head og][token] = sum_d o do over the head's 32 channels (4 threads x 8): a quad sum
+        if (p.delta != nullptr) {                                // delta[head og][token] = sum_d o do over the
+                                                                 // head's 32 channels (4 threads x 8): a quad sum
           float dl = 0.f;
 #pragma unroll
           for (int j = 0; j < 4; ++j) dl = fmaf(bf16lo(ow[j]), bf16lo(d_o[j]), fmaf(bf16hi(ow[j]), bf16hi(d_o[j]), dl));

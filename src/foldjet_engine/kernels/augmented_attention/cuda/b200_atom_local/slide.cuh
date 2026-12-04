@@ -43,11 +43,11 @@ __device__ __forceinline__ int slide_nreal(const uint8_t* __restrict__ km, int N
 }
 
 // window w is one the slide moves: windows 0 and 1, and every window from the first whose clipped keys end past n_real on (the last
-// real windows AND every window of padding queries past them, 2026-11-17: they all read [max(n_real - 128, 0), n_real) like the reference)
+// real windows AND every window of padding queries past them: they all read [max(n_real - 128, 0), n_real) like the reference)
 __device__ __forceinline__ bool slide_moved(int w, int nr) {
   return nr > 0 && (w < 2 || 32 * w + 80 > nr);
 }
-// The edge groups (2026-11-23: the TAIL on the tensor cores). Group 0 holds windows 0 and 1 (keys [0, 128)); group 1 the moved windows
+// The edge groups (the TAIL on the tensor cores). Group 0 holds windows 0 and 1 (keys [0, 128)); group 1 the moved windows
 // wf1 .. wf1 + 3 (wf1 = max(2, last - 2), last = the last window holding a real atom: the moved real windows and the first padding ones);
 // the TAIL (every window of padding queries past them) reads group 1's slid keys [kb, kb + 128) too, so it is more groups of the same
 // shape: group g >= 1 holds the windows wf1 + 4 (g - 1) .. + 3, and every group runs the kernel's own tcgen05 edge program (before: the

@@ -58,9 +58,9 @@ using csrc_sm90::mma::cp_commit;
 using csrc_sm90::mma::cp_wait;
 
 // ---------------------------------------------------------------- forward ----------------------------------------------------------------
-// GLOB (inference past N 2048, where the fp32 row of the 8 heads no longer fits): the logits -- bf16-rounded values already -- are staged as bf16 in the CTA's own
-// output rows W[h][i][:] (global memory, 8 x N x 2 bytes, resident in L2) and the softmax pass rewrites them in place: the same values, the same reductions in the
-// same order, the same __expf, so the output equals the shared-memory path's.
+// GLOB (inference past N 2048, where the fp32 row of the 8 heads no longer fits): the logits -- bf16-rounded values already -- are staged
+// as bf16 in the CTA's own output rows W[h][i][:] (global memory, 8 x N x 2 bytes, resident in L2) and the softmax pass rewrites them in
+// place: the same values, the same reductions in the same order, the same __expf, so the output equals the shared-memory path's.
 template <bool GLOB> struct LogitT {
   using type = float;
   static __device__ __forceinline__ float ld(const float* p) { return *p; }
@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(THREADS, 2) pair_fwd_kernel(const __nv_bfloat1
   }
 }
 
-// ---------------------------------------------------------------- backward ----------------------------------------------------------------
+// ---------------------------------------------------------------- backward ---------------------------------------------------------------
 // db = bf16(w (dw - sum_j w dw)); dzn = db . Wb (mma, K = 8 heads padded to 16); dz = LN_bwd(dzn) (registers);
 // dWb^T[d][h] += zn^T . db (mma, A = zn tile read transposed with ldmatrix.trans); dgamma partials in registers.
 // A fragments of the transposed 16x16 sub-tile (d rows 16*mt.., j cols) of a [16 j][128 d] tile
@@ -179,7 +179,8 @@ __global__ void __launch_bounds__(THREADS, 2) pair_bwd_kernel(const __nv_bfloat1
   // per-element accumulators:  M^T[d][h] = sum_j xhat[j][d] db[j][h] (mma, A = the xhat tile read transposed) and
   // dWb[h][d] = gamma[d] M^T[d][h],  dgamma[d] = sum_h Wb[h][d] M^T[d][h]  (dzn = db . Wb is linear in db, zn = xhat gamma).
   extern __shared__ __align__(128) unsigned char smem[];
-  unsigned char* tiles = smem;                                          // [NWARP][3][TILEB]: two x stages + one aux (xhat / dz) tile per warp
+  unsigned char* tiles = smem;                                          // [NWARP][3][TILEB]: two x stages +
+                                                                        // one aux (xhat / dz) tile per warp
   float* sg = reinterpret_cast<float*>(smem + NWARP * 3 * TILEB);       // gamma [DZ]
   float* acc = sg + DZ;                                                 // [H][DZ] M^T (as [h][d])
   uint32_t* wbt2 = reinterpret_cast<uint32_t*>(acc + H * DZ);  // [DZ][4]: pack(Wb[2q][d], Wb[2q+1][d])
@@ -190,7 +191,8 @@ __global__ void __launch_bounds__(THREADS, 2) pair_bwd_kernel(const __nv_bfloat1
   for (int k = tid; k < DZ; k += THREADS) sg[k] = LNW[k];
   for (int k = tid; k < H * DZ; k += THREADS) acc[k] = 0.f;
   for (int k = tid; k < DZ * 4; k += THREADS) { const int d = k >> 2, qq = k & 3; wbt2[k] = pack2(__bfloat162float(WB[(2 * qq) * DZ + d]), __bfloat162float(WB[(2 * qq + 1) * DZ + d])); }
-  for (int k0 = 0; k0 < H * N; k0 += 8 * THREADS) {                     // staged in chunks of 8 per thread: all 16 loads in flight before the stores
+  for (int k0 = 0; k0 < H * N; k0 += 8 * THREADS) {                     // staged in chunks of 8 per thread: all
+                                                                        // 16 loads in flight before the stores
     float vd[8], vw[8];
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -438,7 +440,8 @@ torch::Tensor pair_fwd3(torch::Tensor z, torch::Tensor mask, torch::Tensor ln_w,
   auto w = torch::empty({H, N, N}, z.options());
   const int NP = N + 4;
   const int smem = NWARP * 2 * TILEB + (H * NP + DZ) * 4;
-  // glob: -1 = automatic (the shared-memory row up to N 2048 -- the unchanged path -- and the output rows past it), 0 = shared memory, 1 = output rows
+  // glob: -1 = automatic (the shared-memory row up to N 2048 -- the unchanged
+  // path -- and the output rows past it), 0 = shared memory, 1 = output rows
   const bool use_glob = glob < 0 ? N > NMAX_FWD : glob != 0;
   static bool attr = false, attr_glob = false;
   const __nv_bfloat16* zp = reinterpret_cast<const __nv_bfloat16*>(z.data_ptr<at::BFloat16>());

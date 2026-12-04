@@ -23,36 +23,41 @@ using namespace sm100;
 
 // Per-length schedule knobs (the host builds one variant per configuration and picks it by L; see b200_triattn.py):
 #ifndef TA_R
-#define TA_R 4           // forward: pair rows per CTA task (2 / 4: the two softmax groups take alternate rows; 3: three groups, one row each)
+#define TA_R 4           // forward: pair rows per CTA task (2 / 4: the two softmax
+                         // groups take alternate rows; 3: three groups, one row each)
 #endif
 #ifndef TA_NKV
 #define TA_NKV 5         // forward: K | V ring stages
 #endif
 #ifndef TA_PSHIFT
-#define TA_PSHIFT 1      // forward: a finite overflowing tile sum shifts P by a power of two instead of recomputing S (see the overflow guard)
+#define TA_PSHIFT 1      // forward: a finite overflowing tile sum shifts P by a power
+                         // of two instead of recomputing S (see the overflow guard)
 #endif
 #ifndef TA_QR
 #define TA_QR 4          // backward, query side: pair rows per task (even: the two grad groups take rows gi, gi + 2, ...)
 #endif
 #ifndef TA_HB
-#define TA_HB 0          // forward (inference): the staged bias is bf16(bias * log2 e) (the front writes it so), added by mixed fp32 + bf16 adds
+#define TA_HB 0          // forward (inference): the staged bias is bf16(bias * log2 e)
+                         // (the front writes it so), added by mixed fp32 + bf16 adds
 #endif
 #ifndef TA_CK
 #define TA_CK 32         // forward: keys a softmax chunk (32, or 16: half the S registers a thread; the same bits)
 #endif
 #ifndef TA_D16
-#define TA_D16 0         // forward (inference): 16-channel heads (channels 16 .. 31 of q / k zero) whose V carries 1.0 in channel 16: one QK^T MMA,
-                         // the row sum l = O[:, 16] from the PV GEMM (no FADD2 a pair, no per-tile overflow guard: checked at the drain)
+#define TA_D16 0         // forward (inference): 16-channel heads (channels 16 .. 31 of q / k zero) whose V carries 1.0 in channel 16: one
+                         // QK^T MMA, the row sum l = O[:, 16] from the PV GEMM (no FADD2 a pair, no per-tile overflow guard: checked at the
+                         // drain)
 #endif
 #ifndef TA_D16C
-#define TA_D16C 0        // (with TA_D16) compact 16-channel heads in global memory: q / k / v / out [.., H, 16] (the H100 fp16 core's layout).
-                         // q / k / v load through 3-D maps [rows][H][16] whose 32-channel box zero-fills channels 16 .. 31 (the smem tiles
-                         // are the padded ones); the PV issue warp writes v's channel 16 = 1.0 into each landed V tile (the row sum);
-                         // out stores channels 0 .. 15.  Half the bytes through the front's stores, these loads and the tail's o loads.
+#define TA_D16C 0        // (with TA_D16) compact 16-channel heads in global memory: q / k / v / out [.., H, 16] (the H100 fp16 core's
+                         // layout). q / k / v load through 3-D maps [rows][H][16] whose 32-channel box zero-fills channels 16 .. 31 (the
+                         // smem tiles are the padded ones); the PV issue warp writes v's channel 16 = 1.0 into each landed V tile (the row
+                         // sum); out stores channels 0 .. 15.  Half the bytes through the front's stores, these loads and the tail's o
+                         // loads.
 #endif
 static_assert(!TA_D16C || TA_D16, "TA_D16C needs TA_D16");
 #ifndef TA_ONES
-#define TA_ONES 0        // (B200 2026-11-18 part 12, inference, 32-channel heads) the row sum on the tensor core, the H100 fp16 core's
+#define TA_ONES 0        // (B200 inference, 32-channel heads) the row sum on the tensor core, the H100 fp16 core's
                          // [O | l] += P [V | 1]: after a sub-step's PV, eight ts MMAs M128 N16 K16 with B = a ones tile accumulate l_r in
                          // TMEM columns COL_L + 16 r (no FADD2 a pair, no per-tile overflow guard: a bad row is recomputed exactly at the
                          // drain, as TA_D16).  TMEM: two rows (480 + 32 columns) only; with three rows only as the timing ceiling TA_ONESX
@@ -75,7 +80,7 @@ namespace {
 constexpr int D = 32, BM = 128, BN = 128, R = TA_R;
 constexpr int DG = TA_D16C ? 16 : 32;                     // channels a head in global q / k / v / out (the smem tiles are D wide)
 static_assert(R >= 2 && R <= 4, "R");
-// R = 3 (B200 2026-11-17): three softmax groups, one pair row and one S / P buffer each (group = row = buffer), and each group drains
+// R = 3 (B200): three softmax groups, one pair row and one S / P buffer each (group = row = buffer), and each group drains
 // its own row (no epilogue warps, no row-sum handoff): three softmax warps a sub-partition keep its one MUFU unit (a warp instruction
 // per 8 clk, the bound of the op: 128 exponentials a row and tile) busy while a group waits for its PV + next QK^T.
 constexpr bool G3 = R == 3;
@@ -85,7 +90,8 @@ constexpr int QT = BM * D;                                 // Q tile [128 q][32]
 constexpr int KVT = BN * D;                                // K or V tile [128 k][32], 64B swizzle (8 KiB)
 constexpr int BT = BM * BN;                                // bias tile [2 key halves][128 q][64], 128B swizzle, bf16 (32 KiB)
 #ifndef TA_S16
-#define TA_S16 0         // (experiment) S accumulated in fp16 (kind::f16, f16 accumulator: q / k fp16): 64 TMEM columns a buffer, six buffers
+#define TA_S16 0         // (experiment) S accumulated in fp16 (kind::f16, f16 accumulator:
+                         // q / k fp16): 64 TMEM columns a buffer, six buffers
 #endif
 #ifndef TA_H16T
 #define TA_H16T 0        // (experiment, timing only, WRONG results; needs TA_S16, TA_PH): packed fp16 softmax loop
@@ -94,18 +100,21 @@ constexpr int BT = BM * BN;                                // bias tile [2 key h
 #define TA_NB 2          // bias tile ring stages
 #endif
 constexpr int NKV = TA_NKV, NB = TA_NB;
-constexpr int THREADS = G3 ? 480 : 448 + 32 * TA_SPLIT;   // 0 TMA, 1 MMA (QK^T), 2-5 / 6-9 softmax groups (even / odd rows), 10-13 epilogue (R = 3: the third group), 14 MMA (PV)
+constexpr int THREADS = G3 ? 480 : 448 + 32 * TA_SPLIT;   // 0 TMA, 1 MMA (QK^T), 2-5 / 6-9 softmax groups (even / odd
+                                                          // rows), 10-13 epilogue (R = 3: the third group), 14 MMA (PV)
 static_assert(!G3 || TA_SPLIT, "R = 3 needs the two issue warps");
 constexpr int ONT = TA_ONES ? 16 * D : 0;                 // (TA_ONES) the ones tile: B [16 rows][32] K-major 64B-swizzled, all 1.0 (1 KiB)
 constexpr int SMEM = 1024 + (2 * R * QT + NKV * 2 * KVT + NB * BT + ONT) * 2 + 2 * 2 * R * BM * 4 + 2 * R * BM * 4 + 512;   // + the row sums / offsets for the epilogue
-constexpr int NS = TA_S16 ? 6 : 3;                                      // S/P TMEM buffers: with two, a group's buffer sat idle through PV + QK^T
+constexpr int NS = TA_S16 ? 6 : 3;                                      // S/P TMEM buffers: with two, a group's
+                                                                        // buffer sat idle through PV + QK^T
 constexpr int BNS = TA_S16 ? BN / 2 : BN;                  // TMEM columns of one S / P buffer
-constexpr int COL_S = 0, COL_O = NS * BNS;                  // S/P [NS][128] | O [R rows][32] (single: the next task's first PV waits the drain)
+constexpr int COL_S = 0, COL_O = NS * BNS;                  // S/P [NS][128] | O [R rows][32] (single:
+                                                            // the next task's first PV waits the drain)
 constexpr int COL_L = 512 - 32;                            // (TA_ONES) l_r: 16 columns a row (two rows)
 constexpr bool NOSUM = TA_D16 || TA_ONES;                  // the row sum comes from the tensor core: no FADD2, no per-tile guard
 static_assert(!TA_ONES || COL_O + R * D <= COL_L, "TA_ONES: TMEM");
-// TA_ONES with three rows (48 sum columns do not fit beside 3 S + 3 O): a two-slot ring -- sub-step y's ones MMAs write its partial sum into
-// slot y & 1 (no accumulate) and commit lfu[row] (per row: a group waits on its own commits in order -- one barrier per slot let a
+// TA_ONES with three rows (48 sum columns do not fit beside 3 S + 3 O): a two-slot ring -- sub-step y's ones MMAs write its partial sum
+// into slot y & 1 (no accumulate) and commit lfu[row] (per row: a group waits on its own commits in order -- one barrier per slot let a
 // group wait two phases ahead and read a stale slot); the row's group reads it after the tile, adds it in fp32 (key-tile order) and arrives
 // lem[y & 1], which the PV warp waits before the ones MMAs of y + 2.  TA_ONESX: the timing ceiling without the ring (WRONG sums).
 constexpr bool ORING = TA_ONES && G3 && !TA_ONESX;
@@ -145,12 +154,14 @@ __device__ __forceinline__ float2 logit2(uint32_t w, float s0, float s1, float2 
 template <bool B> struct BC { static constexpr bool value = B; };
 __device__ __forceinline__ float2 logit2q(uint32_t w, float s0, float s1) { return make_float2(badd_lo(w, s0), badd_hi(w, s1)); }
 #ifndef TA_POLY
-#define TA_POLY 0        // forward: this many of a chunk's 16 exponential pairs as an FMA-pipe polynomial (0: all on the MUFU; with the two issue
-                         // warps, L768: 4 / 8 / 12 of 16 took 700 / 834 / 900 us against 625 -- the softmax warps are bound by their own issue)
+#define TA_POLY 0        // forward: this many of a chunk's 16 exponential pairs as an FMA-pipe polynomial (0: all on the MUFU; with the two
+                         // issue warps, L768: 4 / 8 / 12 of 16 took 700 / 834 / 900 us against 625 -- the softmax warps are bound by their
+                         // own issue)
 #endif
 #ifndef TA_QS
-#define TA_QS 0          // (HB core) q arrives pre-scaled by scale * log2 e (the host scales the q weight rows) and the offset starts at 0 (provisional): the
-                         // softmax loop's logit is x = S + bias (two FHADD, no FFMA2) while every row of the warp still has offset 0; scl = 1 for the rare paths
+#define TA_QS 0          // (HB core) q arrives pre-scaled by scale * log2 e (the host scales the q weight rows) and the offset starts at 0
+                         // (provisional): the softmax loop's logit is x = S + bias (two FHADD, no FFMA2) while every row of the warp still
+                         // has offset 0; scl = 1 for the rare paths
 #endif
 constexpr float TA_QT = 24.f;   // TA_QS: the log2-domain band of a row's first-32-key maximum that keeps offset 0
 #ifndef TA_PSUB
@@ -189,11 +200,17 @@ constexpr float TA_PMAX = 0x1p64f, TA_PMIN = 0x1p-64f;
 // 2^x on the FMA pipe, two at a time: n = round(x) by the 1.5 * 2^23 add, 2^f (|f| <= 1/2) by a degree-3 minimax polynomial
 // (relative error 7.5e-5, well under P's bf16 rounding), n added into the exponent bits: (bits(t) << 23) == n << 23 exactly.
 __device__ __forceinline__ float2 ex2_poly2(float2 x) {
-  x.x = fminf(fmaxf(x.x, -126.f), 128.f); x.y = fminf(fmaxf(x.y, -126.f), 128.f);  // upper clamp 128: a logit >= 2^128 above the offset must come out as inf / NaN (the guard's `hi` test then recomputes the tile exactly); without it n >= 129 carries out of the exponent field (garbage, often a tiny finite P: the spike key silently vanishes or the row turns NaN)
+  x.x = fminf(fmaxf(x.x, -126.f), 128.f); x.y = fminf(fmaxf(x.y, -126.f), 128.f);  // upper clamp 128: a logit >= 2^128 above the
+                                                                                   // offset must come out as inf / NaN (the guard's
+                                                                                   // `hi` test then recomputes the tile exactly);
+                                                                                   // without it n >= 129 carries out of the exponent
+                                                                                   // field (garbage, often a tiny finite P: the spike
+                                                                                   // key silently vanishes or the row turns NaN)
   const float2 t = add2(x, make_float2(12582912.f, 12582912.f));
   const float2 rr = add2(t, make_float2(-12582912.f, -12582912.f));
 #if TA_PSUB
-  const float2 f = fma2(rr, make_float2(-1.f, -1.f), x);   // x - rr in one FFMA2 (the -rr negations were two FADDs of their own); the same bits
+  const float2 f = fma2(rr, make_float2(-1.f, -1.f), x);   // x - rr in one FFMA2 (the -rr negations were
+                                                           // two FADDs of their own); the same bits
 #else
   const float2 f = add2(x, make_float2(-rr.x, -rr.y));
 #endif
@@ -270,7 +287,8 @@ constexpr int CX = TA_D16 ? 16 : 32;   // channels of the exact recompute / the 
 
 __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm100(
     int N, int H, int S, int ntasks, float scl,          // scl = scale * log2(e)
-    const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] bf16 (the projection's layout), box (32, 128) at column h*32, 64B swizzle
+    const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] bf16 (the projection's layout),
+                                                         // box (32, 128) at column h*32, 64B swizzle
     const __grid_constant__ CUtensorMap kmap,
     const __grid_constant__ CUtensorMap vmap,
     const __grid_constant__ CUtensorMap bmap,            // bias bf16 [B*H*S][S], box (64, 128), 128B swizzle
@@ -279,7 +297,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm100(
     int* __restrict__ FLAGS,
     const __nv_bfloat16* __restrict__ QG,                // q / k [B*N*S rows at stride LD][H*32]: the overflow guard's recompute
     const __nv_bfloat16* __restrict__ KG, int LD,
-    const __nv_bfloat16* __restrict__ VG,                // (TA_D16) v at the stride LD and the bias [B*H*S][S]: the exact recompute of a bad row
+    const __nv_bfloat16* __restrict__ VG,                // (TA_D16) v at the stride LD and the bias
+                                                         // [B*H*S][S]: the exact recompute of a bad row
     const __nv_bfloat16* __restrict__ BG) {
   const int QTILES = S / BM, NK = S / BN, NG = (N + R - 1) / R;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -373,7 +392,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm100(
   } else if (warp == 1 || warp == 14) {
     // flattened sub-steps y (task k = y / SPT, key tile j, row r): QK^T runs up to NS - 1 sub-steps ahead of the PV GEMMs, so a
     // softmax group finds its next S ready when it hands over P (issued strictly one ahead, each group idled ~1K cycles per sub-step).
-    // B200 2026-11-17 (clock64 buckets of a CTA, L768): one warp issuing both streams was the kernel's critical path -- ~1500 clk of
+    // B200 (clock64 buckets of a CTA, L768): one warp issuing both streams was the kernel's critical path -- ~1500 clk of
     // issue a sub-step (ten MMAs, two commits, the index divisions) against ~1150 clk of softmax work, the softmax groups waiting on
     // S a quarter of the time.  Now the indices are carried (no divisions: 661 -> 638 us) and, TA_SPLIT, warp 14 issues the PV
     // stream while warp 1 issues QK^T(y) once PV(y - NS) has retired (the K / V stage barrier kve: the two streams are ordered by
@@ -435,7 +454,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm100(
       FT(4);
       wait(pf + b, bp);
       FT(1);
-      if (!G3 && w == 0 && k >= 1) wait(oe, (k - 1) & 1);   // the previous task's O was drained (R = 3: the row's group arrives pf after its drain)
+      if (!G3 && w == 0 && k >= 1) wait(oe, (k - 1) & 1);   // the previous task's O was drained (R = 3:
+                                                            // the row's group arrives pf after its drain)
       FT(2);
       tc_fence_after();
       if (elect_one()) {
@@ -538,7 +558,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm100(
               }
             }
           };
-          if (TA_H16T) {   // (experiment, timing only, WRONG results) the packed fp16 loop: HFMA2 logits, HSUB2 offset, ex2.f16x2, HADD2 sum, P as fp16 pairs
+          if (TA_H16T) {   // (experiment, timing only, WRONG results) the packed fp16 loop:
+                           // HFMA2 logits, HSUB2 offset, ex2.f16x2, HADD2 sum, P as fp16 pairs
             const __half2 sch = __float2half2_rn(0.01f), mh = __float2half2_rn(*mslot);
             __half2 acc2 = __float2half2_rn(0.f);
             uint32_t sw[2][8];
@@ -596,7 +617,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm100(
                 for (int i2 = 2; i2 < 32; i2 += 2) { m0 = fmaxf(m0, s32[i2 / CK][i2 % CK]); m1 = fmaxf(m1, s32[i2 / CK][i2 % CK + 1]); }
                 mr = fmaxf(m0, m1);
                 if (!(mr > -1e30f)) { mr = 0.f; *lslot = -1.f; }   // the first 32 keys all masked: -inf - -inf would be NaN
-                if (TA_QS && mr < TA_QT && mr > -TA_QT) mr = 0.f;   // TA_QS: a row whose first 32 keys stay inside +-TA_QT keeps offset 0 (the later tiles then take the FHADD-only loop)
+                if (TA_QS && mr < TA_QT && mr > -TA_QT) mr = 0.f;   // TA_QS: a row whose first 32 keys stay inside +-TA_QT keeps
+                                                                    // offset 0 (the later tiles then take the FHADD-only loop)
                 *mslot = mr;
 #pragma unroll
                 for (int i2 = 0; i2 < 32; ++i2) s32[i2 / CK][i2 % CK] -= mr;
@@ -662,7 +684,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm100(
               } else {
                 float f = 1.f;
 #if TA_PSHIFT
-                // B200 2026-11-17: a sum past TA_PMAX that is still finite (< 2^127: then every p <= the sum is finite too) raises the
+                // B200: a sum past TA_PMAX that is still finite (< 2^127: then every p <= the sum is finite too) raises the
                 // offset by the sum's binary exponent e instead of recomputing S: P (bf16, in TMEM) is scaled by 2^-e, which is exact,
                 // so P is the same as with the offset m + e from the start; l_r, O_r by 2^-e below.  The recompute from q / k (a
                 // 128-key fp32 dot loop a row) took a wide-spread case 11x the steady state (d_pair 256 L128: core 14 -> 158 us).
@@ -1016,10 +1038,10 @@ __device__ __forceinline__ void row_sw64(const __nv_bfloat16* tile, int row, uin
 // ---- dbias = the query-side kernel's slabs summed in slab order (deterministic): element (bh, q, k) of unit u = bh * (S / 128) + q / 128
 // has n_u slabs (the CTAs that ran the unit's NG tasks, `per` consecutive tasks a CTA)
 __global__ void __launch_bounds__(256) triattn_db_slabs(const float* __restrict__ SL, float* __restrict__ DB, int S, int NG, int per, long total, long n4) {
-  pdl_trigger();   // round 8: PDL at S = 128 (launch_pdl_if): the next kernel may launch; this one waits for the previous grid
+  pdl_trigger();   // PDL at S = 128 (launch_pdl_if): the next kernel may launch; this one waits for the previous grid
   pdl_wait();
   // a block = 32 float4 columns x 8 slab lanes: lane g sums slabs g, g + 8, ... (loads in flight), lane 0 adds the lane sums in lane
-  // order -- a fixed order every run (B200 2026-11-17: a thread walking every slab in series was latency-bound, 7 us at L128)
+  // order -- a fixed order every run (B200: a thread walking every slab in series was latency-bound, 7 us at L128)
   const int col = threadIdx.x & 31, lane = threadIdx.x >> 5;
   const long i = (long)blockIdx.x * 32 + col;
   float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1048,10 +1070,10 @@ __global__ void __launch_bounds__(256) triattn_db_slabs(const float* __restrict_
   }
 }
 
-// ---- S90 (training, wide path, starting-node bias orientation): the slab sum with the head backward's A block written directly: dbias bf16 into
-// rows [R][ldo] (row (b, j, k): its H heads, then zeros -- tri_db_rows' output) so tri_db_rows' launch and its fp32 round trip are gone.  Blocks
-// [0, nb_sum) = triattn_db_slabs' sum (the same fixed order, the same bits); the later blocks write the zero columns [H, 64) of every row
-// (16-byte stores from the first multiple of 8 columns, 2-byte stores before it).
+// ---- S90 (training, wide path, starting-node bias orientation): the slab sum with the head backward's A block written directly: dbias
+// bf16 into rows [R][ldo] (row (b, j, k): its H heads, then zeros -- tri_db_rows' output) so tri_db_rows' launch and its fp32 round trip
+// are gone.  Blocks [0, nb_sum) = triattn_db_slabs' sum (the same fixed order, the same bits); the later blocks write the zero columns [H,
+// 64) of every row (16-byte stores from the first multiple of 8 columns, 2-byte stores before it).
 __global__ void __launch_bounds__(256) triattn_db_slabs_rows(const float* __restrict__ SL, __nv_bfloat16* __restrict__ OUT, long ldo, int H, int S, int NG, int per,
                                                              long total, long n4, long nb_sum, long R) {
   pdl_trigger();
@@ -1166,7 +1188,7 @@ __global__ void __launch_bounds__(KB_THREADS, 1) triattn_bwd_kv_sm100(
     const float* __restrict__ LSE, const float* __restrict__ DELTA,   // [B, N, H, S]
     const __grid_constant__ CUtensorMap dkmap,           // dK / dV [B*N*S][H*32] bf16, box (32, 128), 64B swizzle (TMA stores)
     const __grid_constant__ CUtensorMap dvmap) {
-  pdl_trigger();   // round 8: PDL at S = 128 (launch_pdl_if): the next kernel may launch; this one waits for the previous grid
+  pdl_trigger();   // PDL at S = 128 (launch_pdl_if): the next kernel may launch; this one waits for the previous grid
   pdl_wait();
   const int NK = S / BN, NG = (N + KR - 1) / KR, NQS = S / KB_QW, SPT = KR * NQS;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -1346,7 +1368,8 @@ __global__ void __launch_bounds__(KB_THREADS, 1) triattn_bwd_kv_sm100(
           }
           tmem_wait_ld();
           if (c == 1) {                             // both chunks loaded: the group's S^T buffer takes its next stage
-            fence_proxy_async();                    // the bias^T tile's reads, before its release: an arrive alone does not wait for outstanding LDS
+            fence_proxy_async();                    // the bias^T tile's reads, before its release: an
+                                                    // arrive alone does not wait for outstanding LDS
             tc_fence_before();
             __syncwarp();
             if (lane == 0) { arrive(A(se + gi)); arrive(A(be + bs)); }
@@ -1445,7 +1468,7 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd_q_sm100(
     const __grid_constant__ CUtensorMap dqmap,           // dQ [B*N*S][H*32] bf16, box (32, 128), 64B swizzle (TMA stores)
     const __grid_constant__ CUtensorMap dbmap,           // dbias slabs fp32 [P][B*H*S][S]; box (32, 128), 128B swizzle (see below)
     const int per, const int bhs) {                      // tasks a CTA (a contiguous range), B*H*S
-  pdl_trigger();   // round 8: PDL at S = 128 (launch_pdl_if): the next kernel may launch; this one waits for the previous grid
+  pdl_trigger();   // PDL at S = 128 (launch_pdl_if): the next kernel may launch; this one waits for the previous grid
   pdl_wait();
   const int QTL = S / BM, NG = (N + QR - 1) / QR, NKS = S / QB_KW, SPT = QR * NKS;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -1609,7 +1632,8 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd_q_sm100(
         }
 #pragma unroll
         for (int r = 0; r < QR; ++r) { lse[r] = sLD[r * 2 * BM + row]; dl[r] = sLD[r * 2 * BM + BM + row]; }
-        fence_proxy_async();                        // the staging's reads (Q / dO, lse / delta), before its release: an arrive alone does not wait for outstanding LDS
+        fence_proxy_async();                        // the staging's reads (Q / dO, lse / delta), before its
+                                                    // release: an arrive alone does not wait for outstanding LDS
         __syncwarp();
         if (lane == 0) arrive(A(ae));
         tmem_wait_st();
@@ -1636,7 +1660,8 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd_q_sm100(
 #pragma unroll
           for (int i = 0; i < 32; ++i) dacc[i] = 0.f;
         }
-        fence_proxy_async();                        // the bias tile's reads, before its release: an arrive alone does not wait for outstanding LDS
+        fence_proxy_async();                        // the bias tile's reads, before its release: an
+                                                    // arrive alone does not wait for outstanding LDS
         __syncwarp();
         if (lane == 0) arrive(A(be + bs));
 #pragma unroll
@@ -1732,7 +1757,8 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd_q_sm100(
 // q, k, v [B, N, S, H, 32] bf16 contiguous (the projection's layout: row (b, n, s) holds all heads); bias [B, H, S, S] (any float
 // dtype; staged to bf16 when it is not); S % 128 == 0; no mask.
 // (q / k / v rows may sit at a common stride: column slices of one projection output)
-// -> (out [B, N, S, H, 32] bf16 contiguous, lse fp32 [B, N, H, S] base 2 (empty unless want_lse), flags int32 [1]: rows whose offset overflowed,
+// -> (out [B, N, S, H, 32] bf16 contiguous, lse fp32 [B, N, H, S] base 2
+// (empty unless want_lse), flags int32 [1]: rows whose offset overflowed,
 //     a per-device counter accumulated over every call since the extension loaded -- never re-zeroed, so no memset per call)
 // out_ / lse_: tensors to write into (a group of samples' part of a batch's out [B, N, S, H, 32] / lse [B, N, H, S], contiguous), or
 // empty (fresh tensors)
@@ -1806,8 +1832,8 @@ torch::Tensor triattn_delta_rows(torch::Tensor dout, torch::Tensor out) {
 }
 
 // B200 training tails round 8: the core backward's three launches as programmatic dependents (entry trigger +
-// wait) at S = 128 when the caller asks (pdl: the wide path; module training L128 d_pair 64 x 2 x 32 85.5 -> 83.5 us; slower on the d_pair 128
-// path (+1 us) and at L256 / L768)
+// wait) at S = 128 when the caller asks (pdl: the wide path; module training L128 d_pair 64 x 2 x 32 85.5 -> 83.5 us; slower on the d_pair
+// 128 path (+1 us) and at L256 / L768)
 template <typename... P, typename... A>
 inline void launch_pdl_if(bool on, void (*kern)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t st, A&&... args) {
   if (on) { launch_pdl(kern, grid, block, smem, st, std::forward<A>(args)...); return; }
@@ -1885,7 +1911,8 @@ std::vector<torch::Tensor> triattn_bwd(torch::Tensor q, torch::Tensor k, torch::
   // raw_slabs: the slabs come back unsummed with (NG, per) on the host -- the caller's consumer sums them in the same order
   // (tri_head_bwd: the fused d_pair 128 path, one launch fewer)
   if (raw_slabs) return {dq, dk, dv, slabs, torch::tensor({(long)NGq, (long)per2}, torch::kLong)};
-  if (db_rows.defined() && db_rows.numel() > 0) {   // (S90) the slab sum writes the head backward's dbias rows [R][64] directly (starting-node orientation)
+  if (db_rows.defined() && db_rows.numel() > 0) {   // (S90) the slab sum writes the head backward's dbias
+                                                    // rows [R][64] directly (starting-node orientation)
     TORCH_CHECK(db_rows.scalar_type() == torch::kBFloat16 && db_rows.dim() == 2 && db_rows.size(0) == B * S * S && db_rows.size(1) == 64 && db_rows.stride(1) == 1 && db_rows.stride(0) % 8 == 0 && H <= 16,
                 "db_rows: bf16 [B S^2, 64] rows at a 16-byte-multiple stride");
     const long n4 = B * H * S * S / 4, nbs = (n4 + 31) / 32, Rr = B * S * S;

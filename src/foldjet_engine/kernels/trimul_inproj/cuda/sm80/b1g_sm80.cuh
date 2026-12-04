@@ -1,7 +1,8 @@
 // b1g_sm80.cuh -- TriMul backward, output side, A100 / sm_80: the sm_90 B1 algorithm (h100_sources/b1/b1_fused.cu) on sm_80 -- the forward
 // saved the LayerNorm statistics and x_n, and the W_o weight gradient accumulates on chip for the whole launch.
 //
-// Per token (the forward's saved mu_o, r_o, x_n):  o = r (X . Wo'^T) - r mu s_o + b_o  (Wo' = Wo diag g_o),  g = x_n . Wog^T,  s = sigmoid(g)
+// Per token (the forward's saved mu_o, r_o, x_n):  o = r (X . Wo'^T) - r
+// mu s_o + b_o  (Wo' = Wo diag g_o),  g = x_n . Wog^T,  s = sigmoid(g)
 //   dupd = dy ds[j];  d_o = dupd s;  d_g = dupd o s (1 - s)
 //   A_o = d_o r_o  ->  acc' = A_o . Wo' = r dx_hat  ->  dX = acc' - mean(acc') - x_hat mean(acc' x_hat)
 //   G += A_o^T X^T   (on chip; the host forms dW_o = (G - v_o 1^T) g_o + S_o b_o^T and the LN_out affine gradients from G, v_o, S_o)

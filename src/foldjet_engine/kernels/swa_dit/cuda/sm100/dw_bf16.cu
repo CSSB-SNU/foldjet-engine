@@ -1,5 +1,5 @@
-// dw_bf16.cu — the five weight-gradient GEMMs of the bf16 SWA atom block's backward in one launch on sm_100a (kind::f16 bf16 tcgen05.mma, fp32
-// accumulation), the bf16 counterpart of dw_tf32.cu (same split-K structure, fp32 partial sums, deterministic reduction):
+// dw_bf16.cu — the five weight-gradient GEMMs of the bf16 SWA atom block's backward in one launch on sm_100a (kind::f16 bf16 tcgen05.mma,
+// fp32 accumulation), the bf16 counterpart of dw_tf32.cu (same split-K structure, fp32 partial sums, deterministic reduction):
 //   dWqkvg [4C, C] = dP^T x,  dWo = datt^T gated,  dWu [2 NHID, C] = dab^T y,  dWd [C, NHID] = dffn^T hh
 // every operand a row-major [R, cols] bf16 tensor; D[m][n] = sum_r A[r][m] B[r][n] with both operands MN-major in the 128-B swizzle
 // (TMA boxes [32 rows][64 bf16], UMMA layout type 2, SBO 1024, LBO = the distance between 64-column atoms).

@@ -20,6 +20,8 @@ tokens, an FP8 wgrad would need token-major (transposed) 8-bit copies of both op
 unchanged (bit-identical).
 """
 
+# history: docs/version_history/kernels.conditioned_transition.cuda.token_dit_fp8_train.md
+
 from __future__ import annotations
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -83,11 +85,13 @@ def _from_env() -> frozenset[str]:
 PLACES: frozenset[str] = _from_env()
 #: incoming gradients (the dgrad A operands) as e5m2 instead of e4m3
 GRAD_E5M2: bool = os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_GRAD", "e4m3").strip().lower() == "e5m2"
-#: the fewest block rows M = A L (after padding) that take the placements; smaller calls keep bf16 (``FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_MIN_ROWS``).
-#: H100, CUDA graph fwd + bwd, 2026-11-18: `fast` won at M 18432 / 36864 (-2.2 / -1.1 % cool), was within the same-cubin control at
+#: the fewest block rows M = A L (after padding) that take the placements; smaller calls keep bf16
+#: (``FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_MIN_ROWS``).
+#: H100, CUDA graph fwd + bwd: `fast` won at M 18432 / 36864 (-2.2 / -1.1 % cool), was within the same-cubin control at
 #: 3072 .. 12288
 MIN_ROWS: int = int(os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_MIN_ROWS", "16384"))
-#: release candidate: the bit-identical byte reductions (no FP8) are part of the DEFAULT H100 bf16 training block ("nox": no fp32 copy of the input, "hsave":
+#: release candidate: the bit-identical byte reductions (no FP8) are part of the DEFAULT H100 bf16 training block ("nox": no fp32 copy of
+#: the input, "hsave":
 #: the forward keeps h); FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES=0 restores the 3.0.1 route (bit-identical outputs and gradients either way)
 DEFAULT_BYTES: frozenset[str] = frozenset() if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES", "1") == "0" else frozenset(("nox", "hsave"))
 #: round 4: ``res_adaln_b`` writes the e4m3 xt itself (``res_adaln_b_q8``) instead of a q8 pass over xt (the same 8-bit operands)

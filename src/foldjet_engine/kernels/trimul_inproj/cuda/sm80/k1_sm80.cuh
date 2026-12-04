@@ -2,25 +2,27 @@
 //
 //   ab[oc, t] = bf16( sigmoid(LN_in(z)[t] . Wg[oc]) * (LN_in(z)[t] . Wp[oc]) * m_i m_j ),  t = i L + j,  oc in [0, 2 CH)  (a | b planes)
 //
-// Ideas carried over from the sm_90 K1 (tmn_kernels.cuh): persistent CTAs, two CTAs per SM (the sm_90 64-token tile runs that way too), weight
-// blocks streamed through a ring (L2-resident after the first tile) while the tile's A operand stays in registers for every block, gate | proj
-// rows interleaved so one thread owns both factors of an output, and a transposing staging buffer so the channel-major plane store leaves in
-// 128 B rows.  sm_80 substitutions: cp.async (+ cp.async.mbarrier.arrive) for TMA, mma.sync m16n8k16 with ldmatrix B fragments for wgmma, and
-//   * two independent 4-warp CTAs per SM instead of producer / consumer warpgroups: one CTA's epilogue, LayerNorm and tile turnover run under the
-//     other's MMAs (with mma.sync a warp's own MMAs and epilogue do not overlap, and a 9th warp would cap registers at 168);
-//   * weight blocks stored granule-column-major ([16 B k-granule][64 rows]): the 8 rows of an ldmatrix are consecutive 16 B, conflict-free, and
-//     every k-step's address is the previous one plus an immediate;
+// Ideas carried over from the sm_90 K1 (tmn_kernels.cuh): persistent CTAs, two CTAs per SM (the sm_90 64-token tile runs that way too),
+// weight blocks streamed through a ring (L2-resident after the first tile) while the tile's A operand stays in registers for every block,
+// gate | proj rows interleaved so one thread owns both factors of an output, and a transposing staging buffer so the channel-major plane
+// store leaves in 128 B rows.  sm_80 substitutions: cp.async (+ cp.async.mbarrier.arrive) for TMA, mma.sync m16n8k16 with ldmatrix B
+// fragments for wgmma, and
+//   * two independent 4-warp CTAs per SM instead of producer / consumer warpgroups: one CTA's epilogue, LayerNorm and tile turnover run
+//     under the other's MMAs (with mma.sync a warp's own MMAs and epilogue do not overlap, and a 9th warp would cap registers at 168);
+//   * weight blocks stored granule-column-major ([16 B k-granule][64 rows]): the 8 rows of an ldmatrix are consecutive 16 B, conflict-free,
+//     and every k-step's address is the previous one plus an immediate;
 //   * the LayerNorm done once per element in shared memory (the warps would otherwise repeat it on their fragments);
-//   * sigmoid(g) p = 0.5 p (1 + tanh(g / 2)) with the 0.5 folded into both weight rows on the host (exact in bf16): one MUFU and one FFMA per
-//     output; the pair mask is an AND on the packed word.
+//   * sigmoid(g) p = 0.5 p (1 + tanh(g / 2)) with the 0.5 folded into both weight rows on the host (exact in bf16): one MUFU and one FFMA
+//     per output; the pair mask is an AND on the packed word.
 //
-// CTA = 4 warps (2 M-groups x 2 N-warps).  Tile = 128 consecutive tokens; warp (mg, nw) owns token rows [64 mg, 64 mg + 64) and, per weight block
-// (64 rows = 32 output channels in 4 groups of 8 gate rows | 8 proj rows), the groups 2 nw and 2 nw + 1.  Planes have Np = L, so plane offset = t
-// and one warp's 64 tokens of a channel are a single 128 B segment.
+// CTA = 4 warps (2 M-groups x 2 N-warps).  Tile = 128 consecutive tokens; warp (mg, nw) owns token rows [64 mg, 64 mg + 64) and, per weight
+// block (64 rows = 32 output channels in 4 groups of 8 gate rows | 8 proj rows), the groups 2 nw and 2 nw + 1.  Planes have Np = L, so
+// plane offset = t and one warp's 64 tokens of a channel are a single 128 B segment.
 #pragma once
 #include "sm80_common.cuh"
 #ifndef K1_FRAGLN
-#define K1_FRAGLN 0                              // 1: LayerNorm on the A fragments in registers (the sm_90 "class 1" LN) instead of the in-place smem pass
+#define K1_FRAGLN 0                              // 1: LayerNorm on the A fragments in registers (the
+                                                 // sm_90 "class 1" LN) instead of the in-place smem pass
 #endif
 #ifndef K1_PROF
 #define K1_PROF 0
@@ -29,8 +31,8 @@
 
 namespace a100 {
 
-// z tile rows (256 B): granule g of row r at g ^ ((r >> 1) & 7) -- the A-fragment ldmatrix reads rows {2 i + b} (token-pair order), which this
-// maps to 8 distinct granules; the LayerNorm pass and the fill touch whole rows, where any in-row permutation is conflict-free
+// z tile rows (256 B): granule g of row r at g ^ ((r >> 1) & 7) -- the A-fragment ldmatrix reads rows {2 i + b} (token-pair order), which
+// this maps to 8 distinct granules; the LayerNorm pass and the fill touch whole rows, where any in-row permutation is conflict-free
 DEVI uint32_t swz_z(uint32_t row, uint32_t byte_in_row) {
   return row * 256 + ((((byte_in_row >> 4) ^ ((row >> 1) & 7u)) << 4) | (byte_in_row & 15u));
 }
@@ -51,15 +53,16 @@ struct K1Params {
 
 template <int CH_, int NST_ = 2, int MT_ = 4, int MG_ = 2>
 struct K1Cfg {
-  // MT m16 tiles per warp, MG M-groups of 2 N-warps: MG = 2 -> 4 warps, 2 CTAs per SM; MG = 4 -> 8 warps, one CTA per SM (twice the tokens per
-  // weight-block stream and room for a deeper ring)
+  // MT m16 tiles per warp, MG M-groups of 2 N-warps: MG = 2 -> 4 warps, 2 CTAs per SM; MG = 4 -> 8 warps, one CTA per SM (twice the tokens
+  // per weight-block stream and room for a deeper ring)
   static constexpr int CH = CH_, CZ = 128, MT = MT_, MG = MG_, WROWS = 16 * MT_, BM = MG * WROWS, NST = NST_;
   static constexpr int NW = 2 * MG, NTHR = 32 * NW, MINB = MG == 2 ? 2 : 1;
   static constexpr int NSTEP = 4 * CH / 64;                // weight blocks per tile
   static constexpr int SLOT = 64 * CZ * 2;                 // 16 KB, [16 granules][64 rows][16 B]
   static constexpr int SMEM_Z = BM * CZ * 2;
   static constexpr int SMEM_W = NST * SLOT;
-  static constexpr int STG_PITCH = 4 * (8 * MT + 4);      // [8 ch][WROWS tok] staging rows padded by 4 words: conflict-free, additive addresses
+  static constexpr int STG_PITCH = 4 * (8 * MT + 4);      // [8 ch][WROWS tok] staging rows padded by 4
+                                                          // words: conflict-free, additive addresses
   static constexpr int STG_BUF = 8 * STG_PITCH;
   static constexpr int SMEM_STG = NW * 2 * STG_BUF;        // per warp: one buffer per channel group of the step
   static constexpr int SMEM_GB = 2 * CZ * 4;
@@ -107,7 +110,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) k1_kernel(const K1Params p) 
   }
   __syncthreads();
 
-  // ---- weight block blk -> slot s: every thread issues 8 of the 1024 granules (host packs each block granule-major: a straight 16 KB copy)
+  // ---- weight block blk -> slot s: every thread issues 8 of the 1024
+  // granules (host packs each block granule-major: a straight 16 KB copy)
   const __nv_bfloat16* w_src = p.w + tid * 8;
   const uint32_t w_dst = sW_u + tid * 16;
   auto issue_w = [&](int blk, int s) {
@@ -138,7 +142,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) k1_kernel(const K1Params p) 
   // token order inside each m16 tile: fragment row r <-> token 2 (r % 8) + r / 8, so accumulator rows g8 and g8 + 8 are the ADJACENT tokens
   // 2 g8, 2 g8 + 1 and a thread's (c0, c2) / (c1, c3) are already the packed (tok, tok + 1) words of channels 2q / 2q + 1 (no shuffle)
   const uint32_t st_off = (2 * q) * G::STG_PITCH + g8 * 4;   // staging [8 ch][WROWS tok]: word (channel 2q, token pair 8 mt + g8)
-  // B fragments of group gi (rows 16 gi .. 16 gi + 15 of the block): matrix mi = lane / 8 -> row (mi >> 1) * 8 + lane % 8, granule 2 ks + (mi & 1)
+  // B fragments of group gi (rows 16 gi .. 16 gi + 15 of the block): matrix
+  // mi = lane / 8 -> row (mi >> 1) * 8 + lane % 8, granule 2 ks + (mi & 1)
   const uint32_t b_off = ((lane >> 3) & 1) * 1024 + (32 * nw + ((lane >> 4) & 1) * 8 + (lane & 7)) * 16;
 
   // ---- LayerNorm, in place, of 4 rows (32 w + r0 + lr): 8 lanes per row, granules lc and lc + 8 (128 B per 8 lanes: conflict-free)
@@ -150,8 +155,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) k1_kernel(const K1Params p) 
     if (m && p.mask != nullptr) { const int i = t / p.L, j = t - i * p.L; m = __ldg(p.mask + i) && __ldg(p.mask + j); }
     sMask[mb * BM + tid] = m ? 1 : 0;
   };
-  // masked (or past-T) tokens are normalised to ZERO rows: their projections, hence both planes' values, are exactly 0 -- the epilogue carries
-  // no mask arithmetic
+  // masked (or past-T) tokens are normalised to ZERO rows: their projections, hence both planes' values, are exactly 0 -- the epilogue
+  // carries no mask arithmetic
   auto ln_pass = [&](int r0, int mb, int tb) {
     const int row = G::LN_ROWS * warp + r0 + lr;
     const bool keep = sMask[mb * BM + row] != 0;
@@ -222,8 +227,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) k1_kernel(const K1Params p) 
     bar_sync(1, NT);                             // every warp has its fragments and mask: the tile buffers take the next tile
     if (has_next) { load_z(tile + (int)gridDim.x); mask_table(tile + (int)gridDim.x, (it + 1) & 1); }   // read by the spread LN (after step barriers)
     if (K1_FRAGLN) {
-      // fragment LayerNorm: words 0 / 2 of fa[mt][ks] hold token 2 g8, words 1 / 3 token 2 g8 + 1 (tile rows WR mg + 16 mt + 2 g8 + {0, 1}),
-      // channels 16 ks + 2 q + {0, 1} (words 0 / 1) and + 8 (words 2 / 3): 32 channels per lane, the quad holds the row's 128
+      // fragment LayerNorm: words 0 / 2 of fa[mt][ks] hold token 2 g8, words 1 / 3 token 2 g8 + 1 (tile rows WR mg + 16 mt + 2 g8 + {0,
+      // 1}), channels 16 ks + 2 q + {0, 1} (words 0 / 1) and + 8 (words 2 / 3): 32 channels per lane, the quad holds the row's 128
       const int mbuf = it & 1;
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
@@ -316,7 +321,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) k1_kernel(const K1Params p) 
       }
       __syncwarp();
     };
-    auto next_block = [&]() -> uint32_t {      // CTA barrier (every warp retired the previous block: its slot takes block u + NST - 1), then wait block u
+    auto next_block = [&]() -> uint32_t {      // CTA barrier (every warp retired the previous block:
+                                               // its slot takes block u + NST - 1), then wait block u
       K1P(2);                                    // 2: MMA groups + epilogue chunks (since the previous mark)
       bar_sync(1, NT);
       K1P(3);                                    // 3: per-step CTA barrier
@@ -348,7 +354,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) k1_kernel(const K1Params p) 
       K1P(2);
       epi_store(1, step);
       K1P(5);
-      if (!K1_FRAGLN && has_next && step >= G::LN_S0) {       // the next tile's z (issued at this tile's start) -> LayerNorm, spread over the second half
+      if (!K1_FRAGLN && has_next && step >= G::LN_S0) {       // the next tile's z (issued at this tile's start)
+                                                              // -> LayerNorm, spread over the second half
         if (step == G::LN_S0) mbar_wait(barZ, (it + 1) & 1);
 #pragma unroll
         for (int k = 0; k < G::LN_PER_STEP; ++k) {

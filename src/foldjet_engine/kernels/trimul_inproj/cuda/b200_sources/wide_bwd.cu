@@ -324,21 +324,21 @@ __global__ void __launch_bounds__(256) ln_apply_kernel(const __nv_bfloat16* __re
 
 }  // namespace wbwd
 
-// ============================================================================================ B200-only (S90, 2026-11-18)
+// ============================================================================================ B200-only (S90)
 // Opened after the first namespace close (h100_b200style_aux.py compiles only the text above it for the H100). The B200 wide backward's
 // memory-bound kernels as measured by clock (``_tools/micro.py``: L2-flushed graph replays on random data, D256 L512): gate_bwd 3.9 TB/s,
-// lnout_bwd 3.7 TB/s against a 6.0 TB/s copy. gate_bwd3 (a row per warp) and lnout_bwd2 (16 channel rows per block) replace them on the B200
-// (the kernels above stay for the H100 port); fp32 sums associate differently, the per-element arithmetic is the same.
+// lnout_bwd 3.7 TB/s against a 6.0 TB/s copy. gate_bwd3 (a row per warp) and lnout_bwd2 (16 channel rows per block) replace them on the
+// B200 (the kernels above stay for the H100 port); fp32 sums associate differently, the per-element arithmetic is the same.
 namespace wbwd {
 
 
 #ifndef GB3_RR
 #define GB3_RR 1      // gate_bwd3: rows a warp keeps in flight (every load of them issued before the first reduction)
 #endif
-// gate_bwd3: one row per warp (lane = 8 channels, NI = ceil(D / 256) channel groups per lane), the rows' loads first (lnin_bwd's structure):
-// the per-token sums S1 / S2 are ONE warp reduction each (no segmented shuffle, no atomics, no zeroing: each row is written once),
-// the per-column sums r0 / r1 are per-thread registers summed over the warp's rows, then over the block's 8 warps in warp order -> a row
-// of per-block partials (colsum). Same arithmetic per element as gate_bwd_kernel; the sums associate differently (fp32, fixed order).
+// gate_bwd3: one row per warp (lane = 8 channels, NI = ceil(D / 256) channel groups per lane), the rows' loads first (lnin_bwd's
+// structure): the per-token sums S1 / S2 are ONE warp reduction each (no segmented shuffle, no atomics, no zeroing: each row is written
+// once), the per-column sums r0 / r1 are per-thread registers summed over the warp's rows, then over the block's 8 warps in warp order -> a
+// row of per-block partials (colsum). Same arithmetic per element as gate_bwd_kernel; the sums associate differently (fp32, fixed order).
 // Block 0 also zeroes colsum3's arrival counters (cnt: 256 words, nullable): one memset launch fewer.
 template <int D>
 __global__ void __launch_bounds__(256) gate_bwd3_kernel(const __nv_bfloat16* __restrict__ dy, const __nv_bfloat16* __restrict__ p,
@@ -525,8 +525,8 @@ torch::Tensor wide_gate_bwd(torch::Tensor dy, torch::Tensor p, torch::Tensor g, 
   // gate_bwd3 writes S1 / S2 once each (no zeroing); block 0 zeroes colsum3's counters
   if (cnt.has_value()) TORCH_CHECK(cnt->data_ptr<float>() == S2.data_ptr<float>() + M, "wide_gate_bwd: cnt right after S2");
   // r0 / r1 (the W_o column sums) from per-block partials reduced in block order (gate_bwd3_kernel + colsum, the H100
-  // port's deterministic form): bit-identical run to run (2026-11-16; before, an atomic flush per block into r01)
-  // B200 grid WGB_BLOCKS (2026-11-17): 148 x 15 blocks left a 2220-row partial table (4.5 MB at D256) and a 7-17 us column sum at L128;
+  // port's deterministic form): bit-identical run to run (before, an atomic flush per block into r01)
+  // B200 grid WGB_BLOCKS: 148 x 15 blocks left a 2220-row partial table (4.5 MB at D256) and a 7-17 us column sum at L128;
   // a multiple of 3 keeps the thread count a multiple of D / 8 (gate_bwd_kernel owns fixed columns per thread)
   const int gb = WGB_BLOCKS;
   auto part = torch::empty({(int64_t)gb * 2 * D}, S1.options());

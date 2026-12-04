@@ -1,15 +1,19 @@
 // pv_gate_sm80.cuh -- the attention core of the bias-only token DiT on A100 / sm_80 (mma.sync, ldmatrix, cp.async):
 //
-//   out[s L + i, h DH + d] = sigmoid(g[s L + i, h DH + d]) * sum_j P[h L + i, j] v[s L + j, h DH + d]        (without the gate: the product alone)
+//   out[s L + i, h DH + d] = sigmoid(g[s L + i, h DH + d]) * sum_j P[h L + i, j] v[s L + j, h DH + d]
+//     (without the gate: the product alone)
 //
-// P [NH L][L] bf16 is one block's attention weights, softmax(pair bias): the same for every sample, so it is the A operand and each sample's v the B operand of one GEMM per head.  v / g / out are [S L][W]
-// bf16 views (W = NH DH) with any row stride: in the step v | g are the column halves of the v | g GEMM output.  The product accumulates in fp32 over the bf16 operands as given, the gate and the
+// P [NH L][L] bf16 is one block's attention weights, softmax(pair bias): the same for every sample, so it is the A operand and each
+// sample's v the B operand of one GEMM per head.  v / g / out are [S L][W] bf16 views (W = NH DH) with any row stride: in the step v | g
+// are the column halves of the v | g GEMM output.  The product accumulates in fp32 over the bf16 operands as given, the gate and the
 // result's single rounding to bf16 are the epilogue (the reference ``kernels/bias_only_dit/reference.pv_gate``).
 //
-// One CTA = 128 queries of one head and a group of SG samples: 8 warps x 16 queries.  The keys stream through an NST-stage cp.async ring of KC = 64 keys, a chunk being ONE P tile [128][64] and the SG
-// samples' v tiles [64][DH]: P is read once per group, not once per sample, and each warp issues SG x DH / 8 MMAs per P fragment.  Rows are padded to an odd number of 16-byte granules (P 144 B, v 80 /
-// 112 / 144 B), so every ldmatrix is conflict-free without a swizzle.  P comes out of shared memory through ldmatrix as the A fragments, v through ldmatrix.trans as the B fragments of DH / 8 n8 tiles.
-// A single CTA per SM is request-bound (16-byte cp.async granules, ~18 GB/s per SM measured), so the grouping, not a deeper ring, is what shortens the core: see the table in cuda/sm80/__init__.py.
+// One CTA = 128 queries of one head and a group of SG samples: 8 warps x 16 queries.  The keys stream through an NST-stage cp.async ring of
+// KC = 64 keys, a chunk being ONE P tile [128][64] and the SG samples' v tiles [64][DH]: P is read once per group, not once per sample, and
+// each warp issues SG x DH / 8 MMAs per P fragment.  Rows are padded to an odd number of 16-byte granules (P 144 B, v 80 / 112 / 144 B), so
+// every ldmatrix is conflict-free without a swizzle.  P comes out of shared memory through ldmatrix as the A fragments, v through
+// ldmatrix.trans as the B fragments of DH / 8 n8 tiles. A single CTA per SM is request-bound (16-byte cp.async granules, ~18
+// GB/s per SM measured), so the grouping, not a deeper ring, is what shortens the core: see the table in cuda/sm80/__init__.py.
 #pragma once
 #include "sm80_common.cuh"
 #include "../../../augmented_attention/cuda/key_len.cuh"
@@ -32,8 +36,10 @@ struct PvParams {
   __nv_bfloat16* out;           // [S L][..], row stride ldo
   int L, nh, S;
   long long ldv, ldg, ldo;
-  long long hsv, hsg, hso;      // element offset of head h in v / g / out: DH (head h at columns DH h of token rows), or a plane stride (head planes [S L][DH] one after the other: ldv = DH)
-  const uint8_t* kmb;           // inference: the bool key mask [L] P was made with, or null (the chunks past its last attended key are skipped)
+  long long hsv, hsg, hso;      // element offset of head h in v / g / out: DH (head h at columns DH h of token
+                                // rows), or a plane stride (head planes [S L][DH] one after the other: ldv = DH)
+  const uint8_t* kmb;           // inference: the bool key mask [L] P was made with, or null
+                                // (the chunks past its last attended key are skipped)
 };
 
 template <class G>
@@ -68,15 +74,16 @@ __global__ void __launch_bounds__(G::NTHR, 1) pv_gate_kernel(const PvParams p) {
 #pragma unroll
     for (int t = 0; t < G::NT; ++t) { o[i][t][0] = o[i][t][1] = o[i][t][2] = o[i][t][3] = 0.f; }
 
-  // NST-stage ring, one barrier per chunk: chunks 0 .. NST - 2 are in flight before the first product; iteration c waits for chunk c, passes the barrier (every warp is done with chunk c - 1, whose stage
-  // chunk c + NST - 1 now takes) and issues that load; a group is committed every iteration, empty at the end, so the wait count is the same throughout
+  // NST-stage ring, one barrier per chunk: chunks 0 .. NST - 2 are in flight before the first product; iteration c waits for chunk c,
+  // passes the barrier (every warp is done with chunk c - 1, whose stage chunk c + NST - 1 now takes) and issues that load; a group is
+  // committed every iteration, empty at the end, so the wait count is the same throughout
 #pragma unroll
   for (int c0 = 0; c0 < G::NST - 1; ++c0) {
     if (c0 < nch) pv_load_chunk<G>(p, sb + c0 * G::STAGE, c0, q0, h, s0, ns, tid);
     cp_async_commit();
   }
-  // kmb (inference: the bool key mask [L] P was made with): the chunks past its last attended key hold P = 0 in every row; the warps read the bound
-  // (key_len.cuh) once the ring's first chunks are in flight (those load unbounded) and stop there (the same bits)
+  // kmb (inference: the bool key mask [L] P was made with): the chunks past its last attended key hold P = 0 in every row; the warps read
+  // the bound (key_len.cuh) once the ring's first chunks are in flight (those load unbounded) and stop there (the same bits)
   if (p.kmb) nch = warp_key_tiles(p.kmb, p.L, p.L, G::KC);
   for (int c = 0; c < nch; ++c) {
     cp_async_wait<G::NST - 2>();

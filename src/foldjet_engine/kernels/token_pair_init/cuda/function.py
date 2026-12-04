@@ -165,7 +165,7 @@ class TokenPairInitFunctionW(torch.autograd.Function):
     """B200, fp32 weights and int32 / int64 ids as the caller holds them: the forward is the ONE launch of the forward-only call
     (``tpi_fwd_w``: no ids / table prep, bf16 ``left`` / ``right`` read as they are) and the backward two launches on the same tensors
     (``tpi_bwd_w`` and its fixed-order reduce ``tpi_bwd_red``: bitwise repeatable, nothing zero-filled, ``dleft`` / ``dright`` written in the
-    inputs' dtypes) -- 2026-11-17: the prep by torch ops (stack, cast, cat), the bf16 casts and the fills were 3-5 of the step's 7-11
+    inputs' dtypes) -- the prep by torch ops (stack, cast, cat), the bf16 casts and the fills would be 3-5 of the step's 7-11
     launches. The weight gradients are transposed views of the kernel's table gradient (as ``TokenPairInitFunction``'s are)."""
 
     @staticmethod

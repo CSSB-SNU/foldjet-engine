@@ -1,8 +1,9 @@
-"""Bias-only token DiT inference at 1024 < L <= 3072 (FoldJet AF3 n = 9 .. 24: 1152 .. 3072 tokens), bf16 / master / fp32 parameters, on H100, A100
-and RTX 5090.  3.0.5 raised ``RuntimeError: softmax_t: L a multiple of 32, at most 1024`` on the H100 for bf16 / master inference there (the fp32-logit hoist
-had moved to ``softmax_t``'s P-only form, which holds 1024 keys): ``softmax_hoist`` takes ``softmax_rows`` past 1024.  A100 / RTX 5090 never called
-``softmax_t`` in inference (``softmax_rows``), and are pinned here too.  The cuda backend must serve the lengths (no CUDA hole), run both the pair path
-and (H100) the hoisted-bias path, and match a row-chunked float64 reference as closely as the ``pytorch`` backend does (the engine accuracy standard)."""
+"""Bias-only token DiT inference at 1024 < L <= 3072 (FoldJet AF3 n = 9 .. 24: 1152 .. 3072 tokens), bf16 / master / fp32 parameters, on
+H100, A100 and RTX 5090.  3.0.5 raised ``RuntimeError: softmax_t: L a multiple of 32, at most 1024`` on the H100 for bf16 / master inference
+there (the fp32-logit hoist had moved to ``softmax_t``'s P-only form, which holds 1024 keys): ``softmax_hoist`` takes ``softmax_rows`` past
+1024.  A100 / RTX 5090 never called ``softmax_t`` in inference (``softmax_rows``), and are pinned here too.  The cuda backend must serve the
+lengths (no CUDA hole), run both the pair path and (H100) the hoisted-bias path, and match a row-chunked float64 reference as closely as the
+``pytorch`` backend does (the engine accuracy standard)."""
 
 # torch's Tensor.pow / mean overloads are not resolved by the checker in the error-measure helpers:
 # pyright: reportCallIssue=false
@@ -26,7 +27,8 @@ requires_cuda_card = pytest.mark.skipif(_CARD not in ((9, 0), (8, 0), (12, 0)), 
 
 @pytest.fixture(autouse=True)
 def _free_cuda_between_cases():
-    """A bias-only runner keeps its last hoisted P and the (pair, mask) key tensors alive: drop the runners and the cache after each case, so the long-L tests of the same process fit."""
+    """A bias-only runner keeps its last hoisted P and the (pair, mask) key tensors alive: drop the runners and the cache after each case,
+    so the long-L tests of the same process fit."""
     yield
     from foldjet_engine.kernels.integrations import bias_only_dit
 
@@ -126,7 +128,8 @@ def test_hoisted_bias_inference_past_1024(dtype: str, length: int, pad: int) -> 
 @pytest.mark.skipif(_CARD != (9, 0), reason="H100")
 @pytest.mark.parametrize("length", [1024, 1152, 2048, 3072])
 def test_softmax_hoist_every_length(length: int) -> None:
-    """``softmax_hoist`` = the fp32 softmax of fp32 logits (huge, key spread ~500), P rounded to bf16, at the lengths either side of softmax_t's 1024."""
+    """``softmax_hoist`` = the fp32 softmax of fp32 logits (huge, key spread
+    ~500), P rounded to bf16, at the lengths either side of softmax_t's 1024."""
     from foldjet_engine.kernels.bias_only_dit import cuda as K
 
     g = torch.Generator(device="cuda").manual_seed(3)
@@ -142,5 +145,6 @@ def test_softmax_hoist_every_length(length: int) -> None:
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize(("length", "pad"), [(3200, 0), (4096, 200)])
 def test_pair_inference_past_3072_sm80(dtype: str, length: int, pad: int) -> None:
-    """AF3 n >= 25 (3200+ tokens): 3.0.5's row softmax held 3072 keys (``softmax_rows: L ... at most 3072``); the two-pass rows take them."""
+    """AF3 n >= 25 (3200+ tokens): 3.0.5's row softmax held 3072 keys
+    (``softmax_rows: L ... at most 3072``); the two-pass rows take them."""
     _check(dtype, length, pad, hoist=False)

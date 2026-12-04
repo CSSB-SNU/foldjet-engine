@@ -19,6 +19,8 @@ Backward: dWo = dy^T U^T, dU = Wo^T dy^T -> dO, dG (``gate_bwd``) -> dV_s = dO_s
 dO_e V_e^T (fp32) -> the softmax gradients -> dW = dC y, dy_ln = dC^T W (fp32) -> glue ``ln_bwd`` (+ the residual's dy).
 """
 
+# history: docs/version_history/kernels.integrations.bidir_triattn_h100.md
+
 from __future__ import annotations
 
 import os
@@ -70,12 +72,15 @@ def _b200() -> bool:
 #: FOLDJET_ENGINE_BIDIR_B200_NATIVE=0 switches back to the torch ops (H100 / A100 / RTX 5090 never take this path).
 B200_NATIVE = os.environ.get("FOLDJET_ENGINE_BIDIR_B200_NATIVE", "1") != "0"
 
-#: (S90 training, cuda:b200_sm100 61) the single-direction (use_self_attention=False) LayerNorm backward's input gradient dyln = dc^T W written as bf16 instead of fp32 (2 x 67 MB less traffic at L512): row 188 training step -2.4 .. -3.0 % (L256 199.7 -> 193.7 us, L512 568.7 -> 553.6, L768 1201.1 -> 1164.7, starting; ending -2.5 .. -2.7 %); the bf16 dyln rounds the cotangent once before the LayerNorm backward (accuracy: row 188 training, 8 cases, no RED, GREEN / YELLOW as before).
+#: (S90 training, cuda:b200_sm100 61) the single-direction (use_self_attention=False) LayerNorm backward's input gradient dyln = dc^T W
+#: written as bf16 instead of fp32 (2 x 67 MB less traffic at L512): row 188 training step -2.4 .. -3.0 % (L256 199.7 -> 193.7 us, L512
+#: 568.7 -> 553.6, L768 1201.1 -> 1164.7, starting; ending -2.5 .. -2.7 %); the bf16 dyln rounds the cotangent once before the LayerNorm
+#: backward (accuracy: row 188 training, 8 cases, no RED, GREEN / YELLOW as before).
 DYLN_BF16 = os.environ.get("FOLDJET_ENGINE_BIDIR_B200_DYLN_BF16", "1") != "0"
 
 
 #: the native ending GEMMs up to this length: they win at L128 (one launch for 4 heads instead of 4-8) and tie at L256; from L384 on
-#: cuBLAS's batched GEMM per head is faster (B200 2026-11-17, measurer: ending eval L384 0.132 vs 0.151 ms, L768 0.422 vs 0.559)
+#: cuBLAS's batched GEMM per head is faster (B200, ending eval L384 0.132 vs 0.151 ms, L768 0.422 vs 0.559)
 BO_GEMM_MAX_L = 256
 
 
@@ -122,18 +127,24 @@ def _ext():
     return h100_bidir.ext()
 
 
-#: (N1, cuda:b200_sm100 71 / Bidirectional 5) the bias-only paths' LayerNorm forward / backward and fused gate backward (C = 128, K = 128) on the B200 kernels of
+#: (N1, cuda:b200_sm100 71 / Bidirectional 5) the bias-only paths' LayerNorm forward / backward and fused gate backward (C = 128, K = 128)
+#: on the B200 kernels of
 #: ``b200_sources/lnbwd_sm100.cu``: x / dyln / dy of a row in flight together and a row step ahead, 2 CTAs an SM (fewer partial rows for the
-#: column sum). forward y / mean / rstd and dx bitwise equal, d gamma / d beta fp32 sums regrouped. FOLDJET_ENGINE_BIDIR_B200_LNBWD=0 turns it off.
+#: column sum). forward y / mean / rstd and dx bitwise equal, d gamma / d beta fp32 sums regrouped. FOLDJET_ENGINE_BIDIR_B200_LNBWD=0 turns
+#: it off.
 B200_LNBWD = os.environ.get("FOLDJET_ENGINE_BIDIR_B200_LNBWD", "1") != "0"
 
 
-#: (N1) the single-direction training backward's two weight-gradient GEMMs (dWo = dt^T u, dW = dc^T y: tall-K split-K GEMMs of 9-12 us at L128, 36 us at L512
-#: with their reduce) off the main chain as branches of the captured graph (they read tensors the chain already has and nothing reads their results before the
-#: end): the dWo GEMM beside the gate backward / core GEMMs, the dW GEMM beside the dyln GEMM and the LayerNorm backward. One sample (B = 1), B200, graph capture only.
+#: (N1) the single-direction training backward's two weight-gradient GEMMs (dWo = dt^T u, dW = dc^T y: tall-K split-K GEMMs of 9-12 us at
+#: L128, 36 us at L512
+#: with their reduce) off the main chain as branches of the captured graph (they read tensors the chain already has and nothing reads their
+#: results before the
+#: end): the dWo GEMM beside the gate backward / core GEMMs, the dW GEMM beside the dyln GEMM and the LayerNorm backward. One sample (B =
+#: 1), B200, graph capture only.
 #: FOLDJET_ENGINE_BIDIR_B200_SIDE=0 turns it off.
 B200_SIDE = int(os.environ.get("FOLDJET_ENGINE_BIDIR_B200_SIDE", "3"))   # bit 0: the dWo branch, bit 1: the dW branch
-B200_SIDE_MAX_L = int(os.environ.get("FOLDJET_ENGINE_BIDIR_B200_SIDE_MAX_L", "256"))   # the dWo branch only up to this length (beyond it the core GEMMs fill the SMs: it slows the chain); the dW branch at every length
+# the dWo branch only up to this length (beyond it the core GEMMs fill the SMs: it slows the chain); the dW branch at every length
+B200_SIDE_MAX_L = int(os.environ.get("FOLDJET_ENGINE_BIDIR_B200_SIDE_MAX_L", "256"))
 
 
 def _ln_fwd(g, x, lnw, lnb, eps, L):
@@ -158,8 +169,10 @@ def _ln_bwd(g, bo, dyln, x, dy, lnw, mean, rstd, L):
     return dx, (bo.bo_colsum(part) if bo is not None else part.sum(0))  # B200: one deterministic launch (torch: a slow tall reduce)
 
 
-#: (N1, cuda:b200_sm100 71 / Bidirectional 5) the tall-K fp32-output contractions of the bias-only backward (dWo, dW, dP: K = 16384 .. L L) on tuned cublasLt
-#: algorithms (``b200_sources/ltmm_sm100.cu``, chosen per shape by a deterministic / accurate timing sweep at the first eager call). FOLDJET_ENGINE_BIDIR_B200_LT=0 turns it off.
+#: (N1, cuda:b200_sm100 71 / Bidirectional 5) the tall-K fp32-output contractions of the bias-only backward (dWo, dW, dP: K = 16384 .. L L)
+#: on tuned cublasLt
+#: algorithms (``b200_sources/ltmm_sm100.cu``, chosen per shape by a deterministic / accurate timing sweep at the first eager call).
+#: FOLDJET_ENGINE_BIDIR_B200_LT=0 turns it off.
 B200_LT = os.environ.get("FOLDJET_ENGINE_BIDIR_B200_LT", "1") != "0"
 
 
@@ -207,7 +220,8 @@ OFF: set = set()
 #: d_pair 128, K = 2 d_hidden or d_hidden in (128, 256), L L % 128 == 0: the gate and the out-projection with its residual in one kernel
 #: (``tail`` of triattn_bidir_sm90.cu). Inference: no u planes; training (u saved for the backward): the kernel also writes u. The same
 #: arithmetic as gate_u + torch.addmm (u rounded to bf16, k16 steps in order, the product rounded to bf16 and then x added): the outputs and
-#: u equal the unfused tail's bits (tests/gpu/test_bidir_triattn_h100.py). BIDIR_FUSED_TAIL=0 switches it off; BIDIR_FUSED_TAIL_SAVE=0 only the training use.
+#: u equal the unfused tail's bits (tests/gpu/test_bidir_triattn_h100.py). BIDIR_FUSED_TAIL=0 switches it off; BIDIR_FUSED_TAIL_SAVE=0 only
+#: the training use.
 FUSED_TAIL = os.environ.get("BIDIR_FUSED_TAIL", "1") != "0"
 FUSED_TAIL_SAVE = os.environ.get("BIDIR_FUSED_TAIL_SAVE", "1") != "0"
 
@@ -233,7 +247,8 @@ def _planes_gemm(w, y):
     return e.cgemm(w, y, torch.empty(w.shape[0], y.shape[0], device=y.device, dtype=y.dtype))
 
 
-#: Training backward, d_pair 128, K in (128, 256), L L % 64 == 0: du = Wo^T dy^T and the gate's backward in one kernel (``gate_bwd_fused`` of
+#: Training backward, d_pair 128, K in (128, 256), L L % 64 == 0: du = Wo^T dy^T and the gate's backward in one kernel (``gate_bwd_fused``
+#: of
 #: triattn_bidir_sm90.cu: no du planes). The same arithmetic as torch.mm + gate_bwd (du rounded to bf16, k16 steps in order): equal bits
 #: (tests/gpu/test_bidir_triattn_h100.py). BIDIR_FUSED_GBWD=0 switches it off.
 FUSED_GBWD = os.environ.get("BIDIR_FUSED_GBWD", "1") != "0"
@@ -243,7 +258,8 @@ def _gate_bwd(dy, wo, g, o, dg):
     """-> dO [K, L L] (dG written into ``dg``): ``gate_bwd(torch.mm(wo.t(), dy.t()), g, o, dg)``; dy [L L, C] rows of one sample, wo [C, K]."""
     K = wo.shape[1]
     if FUSED_GBWD and wo.shape[0] == 128 and K in (128, 256) and dy.shape[0] % 64 == 0 and _planes_ext("gbwd") is not None:
-        if B200_LNBWD and _b200() and K == 128:  # (N1) the same kernel with the gate / o loads of a tile issued before its GEMM: bitwise equal
+        # (N1) the same kernel with the gate / o loads of a tile issued before its GEMM: bitwise equal
+        if B200_LNBWD and _b200() and K == 128:
             from foldjet_engine.kernels.triangle_attention.cuda import b200_bidir
 
             return b200_bidir.lnb().gate_bwd128(dy.contiguous(), wo, g, o, dg, 2)
@@ -293,9 +309,12 @@ def _probs(bias: torch.Tensor, keep: torch.Tensor | None, H: int, L: int) -> tor
     return torch.softmax(logits, -1).to(torch.bfloat16)
 
 
-#: The RTX 5090 (sm_120a): the plane contractions on CUTLASS tensor-op tiles (``pair_weighted_averaging.cuda.gemm_sm120``) instead of cuBLAS, whose heuristic picks 32 x 32 WMMA
-#: tiles there for these shapes (L 256, 4 x 32-channel heads: the P v contraction 51 -> 41 us, the out-projection with its residual 63 -> 43 us; L 512: 348 -> 209, 248 -> 137 us)
-#: and copies the residual into the output first (addmm). The same accumulation (bf16 products, fp32 sums rounded once): within bf16 rounding of the cuBLAS bits.
+#: The RTX 5090 (sm_120a): the plane contractions on CUTLASS tensor-op tiles (``pair_weighted_averaging.cuda.gemm_sm120``) instead of
+#: cuBLAS, whose heuristic picks 32 x 32 WMMA
+#: tiles there for these shapes (L 256, 4 x 32-channel heads: the P v contraction 51 -> 41 us, the out-projection with its residual 63 -> 43
+#: us; L 512: 348 -> 209, 248 -> 137 us)
+#: and copies the residual into the output first (addmm). The same accumulation (bf16 products, fp32 sums rounded once): within bf16
+#: rounding of the cuBLAS bits.
 #: From L 256 (at L 128 the call is the same speed). FOLDJET_ENGINE_BIDIR_SM120_GEMM=0 switches it off (the A100 and H100 never take it).
 SM120_GEMM = os.environ.get("FOLDJET_ENGINE_BIDIR_SM120_GEMM", "1") != "0"
 _PV_CFG, _OUT_CFG = 0, 2  # gemm_sm120.CFGS: 128 x 128 x 32 (P v); 256 x 128 x 32 (the out-projection, N = d_pair 128)

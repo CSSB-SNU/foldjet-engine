@@ -1,5 +1,6 @@
 // tg_roits tile's max |w| and (Wa, Wb tiles) the largest
-//                sum of squares of one of its rows over its 32 columns (PART[t] as a float4);s.cu -- the row passes of the generic sm_100a Transition (around the tcgen05 GEMMs of tg_gemm.cu), -DF32=1 for fp32 activations:
+//                sum of squares of one of its rows over its 32 columns (PART[t] as a float4);s.cu -- the row passes of the generic sm_100a
+//                Transition (around the tcgen05 GEMMs of tg_gemm.cu), -DF32=1 for fp32 activations:
 //
 //   tg_ln_fwd_*   xn = LN(x) gamma + beta (bf16, or fp32 rounded to the TF32 grid: the expand GEMM's operand), and the row's mean / rstd
 //   tg_ln_bwd_*   dx = dy + LN backward of d_xn (fp32) through gamma; per-block partial sums of d_xn xhat (dgamma) and d_xn (dbeta);
@@ -8,12 +9,12 @@
 //   tg_splitsum   out = res + the sum of a split-K GEMM's fp32 partial slabs in slab order (the squeeze's split route, kept for A/B runs:
 //                 at small M the host takes cuBLAS addmm, measured faster than the split GEMM plus this launch)
 //   tg_prep       the weights in the activation dtype (fp32: on the TF32 grid), and for the backward Ws^T and [Wa; Wb]^T
-//   tg_prep16     (-DF32=1, round 3 part 7) tg_prep's copies plus the fp16 forward forms and their device scales in ONE launch (the fp32
+//   tg_prep16     (-DF32=1) tg_prep's copies plus the fp16 forward forms and their device scales in ONE launch (the fp32
 //                 training forward on the fp16 tensor cores; a software grid barrier between the bounds pass and the conversion pass)
 //
 // A row is TPR consecutive lanes (8 / 16 / 32: a warp holds 32 / TPR rows, so a narrow row does not leave lanes idle), a lane loading
-// 16-B vectors where the width allows (VEC 8 bf16 / 4 fp32). D a multiple of 64 up to 1024; the host picks the instantiation. Statistics in fp32 from the row held in registers (two passes, no E[x^2] - E[x]^2).
-// Every reduction has a fixed order: a replay is bit-identical.
+// 16-B vectors where the width allows (VEC 8 bf16 / 4 fp32). D a multiple of 64 up to 1024; the host picks the instantiation. Statistics in
+// fp32 from the row held in registers (two passes, no E[x^2] - E[x]^2). Every reduction has a fixed order: a replay is bit-identical.
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -29,8 +30,9 @@ typedef __nv_bfloat16 T;
 #endif
 
 
-// (round 3 part 5) every kernel here but tg_prep (whose copies the small-M chains read before their griddepcontrol.wait) starts with PDL_ENTRY: launched as a programmatic dependent launch it waits for the previous launch's
-// outputs, then lets the next launch start its prologue (a no-op without the launch attribute)
+// every kernel here but tg_prep (whose copies the small-M chains read before their griddepcontrol.wait) starts with
+// PDL_ENTRY: launched as a programmatic dependent launch it waits for the previous launch's outputs, then lets the next launch start its
+// prologue (a no-op without the launch attribute)
 #define PDL_ENTRY() asm volatile("griddepcontrol.wait;\n\tgriddepcontrol.launch_dependents;" ::: "memory")
 __device__ __forceinline__ float tf32r(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return __uint_as_float(r); }
 __device__ __forceinline__ float2 ld2(const T* p) {
@@ -347,7 +349,7 @@ extern "C" __global__ void __launch_bounds__(256) tg_round_tf32(const float4* __
   }
 }
 
-// (round 3 part 5) tg_round_tf32 that also writes the TF32 residual L = tf32(x - Y): the weight-gradient GEMM (tg_dw.cu -DSPL) forms
+// tg_round_tf32 that also writes the TF32 residual L = tf32(x - Y): the weight-gradient GEMM (tg_dw.cu -DSPL) forms
 // dWs = (dy_hi + dy_lo)^T h, as cuBLAS' fp32 GEMM saw dy unrounded (dy rounded once to TF32 measured 1.2-1.4x the YELLOW limit on
 // grad:squeeze.weight at the fp32 single-track rows 217 / 219)
 extern "C" __global__ void __launch_bounds__(256) tg_split_tf32(const float4* __restrict__ X, float4* __restrict__ Y, float4* __restrict__ L,
@@ -363,8 +365,8 @@ extern "C" __global__ void __launch_bounds__(256) tg_split_tf32(const float4* __
 
 // 32 columns per block, the rows dealt round robin over the NW = blockDim / 32 warps (row r to warp r % NW, each warp adding its rows in
 // order), then the NW warp sums added in warp order: a fixed order, and R / NW loads in flight per thread instead of R in sequence. 256
-// threads (8 warps) as before for every caller; the Transition backward launches 1024 (round 3 part 4: its ~600 partial rows, 16 blocks, took
-// 8 us with 8 warps)
+// threads (8 warps) as before for every caller; the Transition backward launches 1024 (its ~600 partial rows, 16 blocks,
+// took 8 us with 8 warps)
 extern "C" __global__ void __launch_bounds__(1024) tg_colsum(const float* __restrict__ P, float* __restrict__ OUT, int R, int N) {
   __shared__ float red[32][33];
   PDL_ENTRY();
@@ -383,12 +385,12 @@ extern "C" __global__ void __launch_bounds__(1024) tg_colsum(const float* __rest
   }
 }
 
-// (round 3 part 5) the generic backward's last launch when the weight gradients ran split over the rows (tg_dw.cu, S slabs):
+// the generic backward's last launch when the weight gradients ran split over the rows (tg_dw.cu, S slabs):
 // blocks [0, nbw): sum over s = 0 .. S - 1 of WS[s][i] (16-B vectors, slab order) into O1 (the first N1
 // vectors: dWs) / O2 (dWab); blocks [nbw, ...): tg_colsum of the LayerNorm backward's [R, NC] dgamma | dbeta partials (32
 // columns per block, 8 warps over the rows, warps added in order). Vector i < N1 of slab s is WS[s SA + i], vector i >= N1 is
 // WS2[s SB + i - N1] (16-B units): tg_dw's slabs are WS2 = WS + N1 vectors, SA = SB = N4; the cuBLAS slab products of the fp32
-// backward two separate [S][...] buffers (round 3, 2026-11-17 night).
+// backward two separate [S][...] buffers (night).
 extern "C" __global__ void __launch_bounds__(256) tg_wsum(const float* __restrict__ WS, float* __restrict__ O1, float* __restrict__ O2, int S,
                                                          int N1, int N4, const float* __restrict__ P, float* __restrict__ OUTC, int R, int NC, int nbw,
                                                          const float* __restrict__ WS2, int SA, int SB) {
@@ -438,8 +440,8 @@ extern "C" __global__ void __launch_bounds__(256) tg_wsum(const float* __restric
   }
 }
 
-// out [M, N] (T) = res + sum over the NS fp32 slabs P[s] (slab stride SST elements, row stride N), the slabs added in order first; 4 columns
-// per thread (N a multiple of 4)
+// out [M, N] (T) = res + sum over the NS fp32 slabs P[s] (slab stride SST elements, row stride N), the slabs added in order first; 4
+// columns per thread (N a multiple of 4)
 extern "C" __global__ void __launch_bounds__(256) tg_splitsum(const float* __restrict__ P, const T* __restrict__ RES, T* __restrict__ OUT, int M,
                                                              int N, int NS, int SST) {
   PDL_ENTRY();
@@ -524,11 +526,12 @@ extern "C" __global__ void __launch_bounds__(256) tg_prep(const void* __restrict
 
 #if F32
 // ---------------------------------------------------------------------------------------------------------------------------------
-// tg_prep16 (round 3 part 7): the fp32 TRAINING forward on the fp16 tensor cores needs, per step, the backward's TF32 copies (tg_prep's
+// tg_prep16: the fp32 TRAINING forward on the fp16 tensor cores needs, per step, the backward's TF32 copies (tg_prep's
 // Ws^T, [Wa; Wb]^T, Wa, Wb; not Ws: the forward is fp16) AND the forward's fp16 weight forms with their device scales
 // (fused_generic_sm100a._h16_forms: ~10 torch launches; the H100's f32_forms_stats + f32_forms_apply: two). Here ONE launch with
 // tg_prep's grid (one block per 32 x 32 tile, no residency assumption):
-//   every block  its tile's TF32 copies / transposes, the fp16 forms at scale 1 (Wa16 = fp16(Wa), ...), its tile's max |w| and (Wa, Wb tiles)
+//   every block  its tile's TF32 copies / transposes, the fp16 forms at scale 1 (Wa16 = fp16(Wa), ...), its tile's max |w| and (Wa, Wb
+//   tiles)
 //                the largest sum of squares of one of its rows over its 32 columns (PART[t], a float4);
 //   last block   (a ticket counter, BAR[0], back at 0 when it is done: the buffer is zeroed once per device) reduces those in a fixed
 //                order -- max |Wa|, |Wb|, |Ws|, for the largest row L2 norm of Wa / Wb the bound

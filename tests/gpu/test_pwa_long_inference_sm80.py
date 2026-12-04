@@ -1,6 +1,6 @@
-"""``pwa_sm80`` inference past L 2048 on the A100 and the RTX 5090 (FoldJet AF3 n >= 17: L 2176 .. 3200+): ``pair_fwd`` stages the bf16 logits in the output rows when the
-shared-memory row does not fit.  The cuda backend must serve these lengths (no CUDA hole) and match a row-chunked float64 reference as closely as the
-``pytorch`` backend does (the engine accuracy standard, not bit-identity)."""
+"""``pwa_sm80`` inference past L 2048 on the A100 and the RTX 5090 (FoldJet AF3 n >= 17: L 2176 .. 3200+): ``pair_fwd`` stages the bf16
+logits in the output rows when the shared-memory row does not fit.  The cuda backend must serve these lengths (no CUDA hole) and match a
+row-chunked float64 reference as closely as the ``pytorch`` backend does (the engine accuracy standard, not bit-identity)."""
 
 import copy
 import gc
@@ -23,7 +23,8 @@ def _card() -> tuple[int, int] | None:
 def gold_f64(
     mod: MSAPairWeightedAveraging, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None, rows: int | None = None
 ) -> torch.Tensor:
-    """The module's math in float64 with the pair side (LN, bias projection, softmax) taken ``rows`` query rows at a time (a full float64 pair does not fit)."""
+    """The module's math in float64 with the pair side (LN, bias projection, softmax)
+    taken ``rows`` query rows at a time (a full float64 pair does not fit)."""
     m = copy.deepcopy(mod).double()
     h = m.n_head
     x = msa[0].double()  # [S, L, D]
@@ -46,7 +47,8 @@ def gold_f64(
 
 
 def make_inputs_chunked(mod: MSAPairWeightedAveraging, length: int, depth: int, gen: torch.Generator, rows: int = 32) -> dict:
-    """``mod.make_inputs`` with the pair drawn ``rows`` rows at a time: its one fp32 draw of [L, L, d_pair] needs 3x the bf16 pair (more than the 32 GB card has at the longest L)."""
+    """``mod.make_inputs`` with the pair drawn ``rows`` rows at a time: its one fp32 draw of [L, L, d_pair] needs 3x the bf16 pair (more
+    than the 32 GB card has at the longest L)."""
     d_msa, d_pair = mod.ln_msa.normalized_shape[0], mod.ln_pair.normalized_shape[0]
     pair = torch.empty(1, length, length, d_pair, dtype=torch.bfloat16, device="cuda")
     for i0 in range(0, length, rows):
@@ -72,7 +74,8 @@ def _longest(d_pair: int) -> int:
 
 _NARROW = [(64, 128, 8), (64, 128, 32), (64, 256, 32), (128, 256, 16), (128, 384, 8)]
 _CASES = [(*w, n) for w in _NARROW for n in (2176, 3072, 4096, "max")]
-# the BIG width (pwa_wide_sm80: cuBLAS composition, no length bound but the pair itself): not at L 4096, where the pytorch reference (fp32 LayerNorm of the pair, 32 GiB) does not fit next to the pair
+# the BIG width (pwa_wide_sm80: cuBLAS composition, no length bound but the pair itself): not at L 4096, where the pytorch reference (fp32
+# LayerNorm of the pair, 32 GiB) does not fit next to the pair
 _CASES += [(256, 512, 32, 2176), (256, 512, 32, 3072)]
 
 
@@ -86,7 +89,8 @@ def test_pwa_sm80_inference_past_2048(d_msa: int, d_pair: int, d_hidden: int, wa
     gen = torch.Generator(device="cuda").manual_seed(0)
     base = MSAPairWeightedAveraging(d_msa, d_pair, 8, d_hidden=d_hidden, p_drop=0.25).cuda().eval()
     C.randomize(base, gen)
-    # at the card's longest L the bf16 pair alone is ~28 GiB of the 32 GB: the MSA depth shrinks to 8 so the float64 gold (v, o, x: ~S*L*h*c*8 bytes each) fits next to it
+    # at the card's longest L the bf16 pair alone is ~28 GiB of the 32 GB: the MSA depth shrinks to 8 so the float64 gold (v, o, x:
+    # ~S*L*h*c*8 bytes each) fits next to it
     inp = make_inputs_chunked(base, length, 8 if want == "max" else 32, gen)
     kern = copy.deepcopy(base).set_backend("cuda")
     with torch.no_grad():
@@ -113,7 +117,8 @@ def test_pwa_sm80_inference_past_2048(d_msa: int, d_pair: int, d_hidden: int, wa
 @pytest.mark.skipif(_card() != (8, 0), reason="A100")
 @pytest.mark.parametrize(("d_msa", "d_pair", "d_hidden"), _NARROW)
 def test_pwa_sm80_inference_gate(d_msa: int, d_pair: int, d_hidden: int) -> None:
-    """The narrow kernels take L a multiple of 16 up to MAX_LEN_INFER (8192) and refuse the rest by a reason (the call then falls to another backend); shapes only (no memory)."""
+    """The narrow kernels take L a multiple of 16 up to MAX_LEN_INFER (8192) and refuse the
+    rest by a reason (the call then falls to another backend); shapes only (no memory)."""
     mod = MSAPairWeightedAveraging(d_msa, d_pair, 8, d_hidden=d_hidden, p_drop=0.25).cuda().eval().set_backend("cuda")
 
     def refusal(length: int) -> str | None:
@@ -132,7 +137,8 @@ def test_pwa_sm80_inference_gate(d_msa: int, d_pair: int, d_hidden: int) -> None
 @pytest.mark.skipif(_card() != (12, 0), reason="RTX 5090")
 @pytest.mark.parametrize("d_pair", [128, 256, 384])
 def test_pwa_sm120_refuses_past_its_limit(d_pair: int) -> None:
-    """Past the 5090's limit the cuda backend refuses cleanly (another backend serves it, no OOM): shapes only, nothing is allocated for the pair."""
+    """Past the 5090's limit the cuda backend refuses cleanly (another backend
+    serves it, no OOM): shapes only, nothing is allocated for the pair."""
     longest = _longest(d_pair)
     base = MSAPairWeightedAveraging(64, d_pair, 8, d_hidden=8, p_drop=0.25).cuda().eval().set_backend("cuda")
     length = longest + 16

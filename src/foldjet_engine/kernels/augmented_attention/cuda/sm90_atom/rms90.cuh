@@ -1,9 +1,9 @@
 // rms90.cuh — the conditioning helpers of the forward row kernels (cond90, pre90, post90), on top of row90.cuh.
 //
 // -DRMS=1: ESMFold2's conditioning (AtomDiTESMFold2Pair, kernels/integrations/local_dit_esm.py). Every AdaLN normalises with an affine-free
-// RMSNorm (``norm_stats``: mean 0), the conditioning tables are products of silu(c) (no LayerNorm of it, cond90), the scales are (1 + s) and
-// the output gates raw (``cond_act``: cond90 adds the bias and applies no sigmoid; pre90 likewise for the K / V scale). Otherwise AlphaFold 3's:
-// LayerNorms and sigmoids.
+// RMSNorm (``norm_stats``: mean 0), the conditioning tables are products of silu(c) (no LayerNorm of it, cond90), the scales are (1 + s)
+// and the output gates raw (``cond_act``: cond90 adds the bias and applies no sigmoid; pre90 likewise for the K / V scale). Otherwise
+// AlphaFold 3's: LayerNorms and sigmoids.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "row90.cuh"

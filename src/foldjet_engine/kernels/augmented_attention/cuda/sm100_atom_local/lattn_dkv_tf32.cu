@@ -15,8 +15,8 @@
 // one S^T / dP^T -- so X(it + 1) loads during the softmax of it) and two Y slots of MN-major q 28 KB | MN-major dO 28 KB | LSE | D (58 KB;
 // a Y slot doubles as its sample's dK / dV staging once the sample's MMAs are done: 16 warps x 2 KB), barriers: 209152 B. TMEM: 512 of
 // 512 columns. Registers (<= 120, 544 threads): 32 dbias per thread, the band cells in quarters of 8. The bias is read per sample from
-// global memory (__ldg, the 32 lanes on 32 consecutive keys of one row: 128-B coalesced, L1 / L2 resident; holding it in 32 registers spilled):
-// log2 domain, -inf on invalid keys, 0 outside the windows.
+// global memory (__ldg, the 32 lanes on 32 consecutive keys of one row: 128-B coalesced, L1 / L2 resident; holding it in 32 registers
+// spilled): log2 domain, -inf on invalid keys, 0 outside the windows.
 // Threads: 17 warps: 16 P / dS warps (one key row per thread), warp 16 issues the TMA loads (lane 0) and the MMAs (whole warp,
 // elect_one). Each warp drains its 32 x 16 piece of dK or dV through its staging with a TMA store (the first chunk, whose start row is
 // negative, with plain 16-byte stores).
@@ -189,7 +189,8 @@ local_attn_dkv_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_const
         tmem_st8(tl + C_S + x0 + 8 * qq, sv);
         tmem_st8(tl + C_DP + x0 + 8 * qq, dv);
       }
-      if (qt < 3) {                                                  // out-of-band columns of this quadrant: [0, 32 qd) U [32 qd + 128, 224)
+      if (qt < 3) {                                                  // out-of-band columns of this quadrant:
+                                                                     // [0, 32 qd) U [32 qd + 128, 224)
         tmem_st16z(tl + C_S + z0); tmem_st16z(tl + C_S + z0 + 16);
         tmem_st16z(tl + C_DP + z0); tmem_st16z(tl + C_DP + z0 + 16);
       }

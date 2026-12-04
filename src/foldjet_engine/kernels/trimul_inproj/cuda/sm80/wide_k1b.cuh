@@ -2,10 +2,11 @@
 //   g' = 0.5 g,  p' = 0.5 p        (g, p = LN_in(z) . W_g[pc], LN_in(z) . W_p[pc])
 // and turns the plane gradient da [2 Hs, T] (channel-major, from the contraction backward) into the pre-activation gradients
 //   dg = da p s (1 - s),   dp = da s,   s = 0.5 + 0.5 tanh g'          (0 for a masked pair)
-// written TOKEN-major into dpre [T, ldd] in the packed-row order of k1w's weights (columns 16 j + 0..7: dg of channels 8 j .., 16 j + 8..15: dp), so cuBLAS takes
-// dW1 = dpre^T x_n and dx_n = dpre [W1 ; ..] directly (the output gate's gradient sits in dpre's last D columns, written by gate_bwd).
-// Same tile as k1w (128 tokens x 128 packed rows, 4 warps, no token permutation: the stores are token-major); the 64 x 128 da tile of the CTA is prefetched
-// (cp.async, 272-B shared rows) under the mainloop and read in the accumulators' fragment layout.
+// written TOKEN-major into dpre [T, ldd] in the packed-row order of k1w's weights (columns 16 j + 0..7: dg of channels 8 j .., 16 j +
+// 8..15: dp), so cuBLAS takes dW1 = dpre^T x_n and dx_n = dpre [W1 ; ..] directly (the output gate's gradient sits in dpre's last D
+// columns, written by gate_bwd). Same tile as k1w (128 tokens x 128 packed rows, 4 warps, no token permutation: the stores are
+// token-major); the 64 x 128 da tile of the CTA is prefetched (cp.async, 272-B shared rows) under the mainloop and read in the
+// accumulators' fragment layout.
 #pragma once
 #include "wide_gemm.cuh"
 
@@ -25,8 +26,9 @@ struct K1wbParams {
 
 using K1wbTile = WTile<128, 128, 2, 2, 3, false, false>;
 constexpr int K1WB_DA = 272;                                        // bytes per staged da row (256 + 16)
-// The da tile (64 x 272 B) is prefetched into its own buffer under the mainloop (A100: 66.5 KB, two CTAs per SM).  The RTX 5090 build (MWE_SM120,
-// 100 KB per SM) loads it into the free ring after the mainloop instead (48 KB: two CTAs per SM, the other CTA's mainloop covers the load).
+// The da tile (64 x 272 B) is prefetched into its own buffer under the mainloop (A100: 66.5 KB, two CTAs per SM).  The RTX 5090 build
+// (MWE_SM120, 100 KB per SM) loads it into the free ring after the mainloop instead (48 KB: two CTAs per SM, the other CTA's mainloop
+// covers the load).
 #ifdef MWE_SM120
 constexpr int K1WB_SMEM = K1wbTile::SMEM;
 #else

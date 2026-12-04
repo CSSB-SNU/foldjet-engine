@@ -154,9 +154,9 @@ def test_af3_compact_front_past_768(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("L", [128, 384])
 def test_af3_flip_bias_read_transposed(L: int) -> None:
-    """AF3 d_pair 64 ending node on the one-kernel front: the bias is stored as the front's rows have it (each masked row whole) and the fp16
-    core reads its tiles transposed (``triattn_fwd_h16(bias_transposed=True)``).  Against the PyTorch reference with a ragged key mask with
-    holes: the update within bf16 rounding (a wrong transpose or mask axis is O(1)), bitwise run to run."""
+    """AF3 d_pair 64 ending node on the one-kernel front: the bias is stored as the front's rows have it (each masked row whole) and the
+    fp16 core reads its tiles transposed (``triattn_fwd_h16(bias_transposed=True)``).  Against the PyTorch reference with a ragged key mask
+    with holes: the update within bf16 rounding (a wrong transpose or mask axis is O(1)), bitwise run to run."""
     _needs_h100()
     from foldjet_engine.modules.triangle import TriangleAttentionAF3
 

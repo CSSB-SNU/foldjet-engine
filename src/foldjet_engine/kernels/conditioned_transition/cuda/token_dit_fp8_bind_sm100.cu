@@ -1,5 +1,6 @@
-// token_dit_fp8_bind_sm100.cu -- the python module of the B200 e4m3 token DiT rows: token_dit_fp8_rows.cu (arch-neutral CUDA: the quantising AdaLN row passes and
-// the row quantizer) built for sm_100a without the sm_90a SwiGLU GEMM (gemm_swiglu_f8_sm100.cu is the B200 GEMM, a cubin launched by token_dit_fp8_b200.py).
+// token_dit_fp8_bind_sm100.cu -- the python module of the B200 e4m3 token DiT rows: token_dit_fp8_rows.cu (arch-neutral CUDA: the
+// quantising AdaLN row passes and the row quantizer) built for sm_100a without the sm_90a SwiGLU GEMM (gemm_swiglu_f8_sm100.cu is the B200
+// GEMM, a cubin launched by token_dit_fp8_b200.py).
 #include <torch/extension.h>
 
 void adaln_in_rows_cf_q8(at::Tensor xin, at::Tensor g, at::Tensor r, at::Tensor b, at::Tensor b2, at::Tensor c, at::Tensor stats,

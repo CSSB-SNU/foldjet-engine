@@ -9,7 +9,7 @@ The block is its two parts, each on its sm_80 path:
 The attention of the Function (no query, no key: the logits are the pair bias, one softmax for every sample):
 
     forward   [v | g] = xa [Wv; Wg]^T                         cuBLAS, one GEMM (the two weights packed once per parameter version)
-              bias = LN(pair) Wf^T, head-major [H, L, L] FP32  the generic sm_80 pair-bias kernel (``augmented_attention/cuda/sm80.pair_bias_generic``, ``out_dtype=fp32``: fp32 FFMA on the on-chip LN, Wf fp32; USER RULE 2026-11-19: the logits are 1e3 .. 2e5)
+              bias = LN(pair) Wf^T, head-major [H, L, L] FP32  the generic sm_80 pair-bias kernel (``augmented_attention/cuda/sm80.pair_bias_generic``, ``out_dtype=fp32``: fp32 FFMA on the on-chip LN, Wf fp32; USER RULE: the logits are 1e3 .. 2e5)
               P = softmax(bias) over the keys (mask: 0)        fp32 softmax, P rounded to bf16 only for the bf16 core; the family's row kernels (``bias_only_dit_rows.cu`` / fp32 ``bias_only_dit_f32_rows.cu``;
                                                                training also writes P^T beside P)
               a = sigmoid(g) (P v) per head and sample        the sm_80 bias-only core (``bias_only_dit/cuda/sm80``: ``PvGate`` / TF32 ``PvGateTF32``)
@@ -26,6 +26,8 @@ parameters (bf16 autocast, AMP's bf16-mixed): the op casts them outside autograd
 32 / 48 / 64 with 768 or 1024 attention channels, the pair [1, L, L, dp] (dp 64 / 128 / 256 / 512), a bool key mask [1, L] or none, no hoisted bias, LayerNorm eps 1e-5, and the AdaLN /
 ConditionedTransition sm_80 paths serving their parts.
 """
+
+# history: docs/version_history/kernels.integrations.bias_only_dit_sm80.md
 
 from __future__ import annotations
 
@@ -49,7 +51,8 @@ LAYOUTS = ((16, 48), (24, 32), (12, 64), (16, 64))
 
 
 def _a100(t: torch.Tensor) -> bool:
-    return t.is_cuda and torch.cuda.get_device_capability(t.device) in ((8, 0), (12, 0))  # 12.0: RTX 5090, sm_120a build (kernels/_sm120.py)
+    # 12.0: RTX 5090, sm_120a build (kernels/_sm120.py)
+    return t.is_cuda and torch.cuda.get_device_capability(t.device) in ((8, 0), (12, 0))
 
 
 def _core():
@@ -200,12 +203,14 @@ def _fwd(
     da = wvg.shape[0] // 2
     with torch.cuda.device(x.device), _tf32(f32):
         if _sm120(x):
-            # RTX 5090: the pair bias and its softmax (memory-bound) on a side stream beside the two GEMMs that do not need them (tensor-bound:
+            # RTX 5090: the pair bias and its softmax (memory-bound) on a side stream beside the two GEMMs that do not need them
+            # (tensor-bound:
             # [v | g] and the residual gate's logits); the same kernels and values, joined before the core
             main, side = torch.cuda.current_stream(), _side_stream(x.device)
             side.wait_stream(main)
             with torch.cuda.stream(side):
-                bias = _sm80().pair_bias_generic(pair[0], wcm, None, length, EPS, oscale=1.0, out_dtype=None if logits_bf16 else F32)  # [H, L, L], natural units
+                # [H, L, L], natural units
+                bias = _sm80().pair_bias_generic(pair[0], wcm, None, length, EPS, oscale=1.0, out_dtype=None if logits_bf16 else F32)
                 P, Pt = _softmax(bias, mask, save, x.dtype)
                 del bias
             vg = _mm120(x, wvg)  # [M, 2 da]
@@ -220,7 +225,8 @@ def _fwd(
                 _record_stream(mask, side)
         else:
             vg = torch.mm(x, wvg.t())  # [M, 2 da]
-            bias = _sm80().pair_bias_generic(pair[0], wcm, None, length, EPS, oscale=1.0, out_dtype=None if logits_bf16 else F32)  # [H, L, L], natural units
+            # [H, L, L], natural units
+            bias = _sm80().pair_bias_generic(pair[0], wcm, None, length, EPS, oscale=1.0, out_dtype=None if logits_bf16 else F32)
             P, Pt = _softmax(bias, mask, save, x.dtype)
             del bias
             g2 = None
@@ -286,10 +292,13 @@ def _bwd(
 
             s_ = torch.bmm(hm(do), hm(vg[:, :da]).transpose(1, 2), out_dtype=F32) if not f32 else torch.bmm(hm(do), hm(vg[:, :da]).transpose(1, 2))
             pf = P.float()
-            db = pf * (s_ - (pf * s_).sum(-1, keepdim=True))  # fp32; D' = sum_j P dP (the softmax backward's row term from the same dP: the row sums of db are 0)
+            # fp32; D' = sum_j P dP (the softmax backward's row term from the same dP: the row sums of db are 0)
+            db = pf * (s_ - (pf * s_).sum(-1, keepdim=True))
         else:
-            # S mode: the core writes dP = sum_a do v^T (fp32) and the row sums of P dP per (key tile, warp column) in a fixed order; D' = sum_j P dP (not the sum of
-            # do . o over the gated, rounded a: that is a different number by a rounding of a, and the logits' gradient sums over 1e3-large terms), db = P (dP - D') fp32
+            # S mode: the core writes dP = sum_a do v^T (fp32) and the row sums of P dP per (key tile, warp column) in a fixed order; D' =
+            # sum_j P dP (not the sum of
+            # do . o over the gated, rounded a: that is a different number by a rounding of a, and the logits' gradient sums over 1e3-large
+            # terms), db = P (dP - D') fp32
             db = torch.empty(P.shape, device=P.device, dtype=F32)
             dpart = torch.empty((length // 128) * 2, heads * length, device=P.device, dtype=F32)
             (core.Dpb32 if f32 else core.Dpb)(heads, hd)(
@@ -322,7 +331,8 @@ def _bwd(
         dwb = dwf * lnw.float()[None]
     grads = [dwvg[:da], dwvg[da:], dwo, dws, dbs, dlnw, dwb]
     outs = [torch.empty(p.shape, device=dev, dtype=p.dtype) for p in params]
-    torch._foreach_copy_(outs, [g.reshape(p.shape) for g, p in zip(grads, params, strict=True)])  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
+    # torch internal, on purpose
+    torch._foreach_copy_(outs, [g.reshape(p.shape) for g, p in zip(grads, params, strict=True)])  # pyright: ignore[reportPrivateImportUsage]
     return [dx, dcond, dz.view(pair.shape), *outs]
 
 
@@ -354,7 +364,8 @@ class _Attention(torch.autograd.Function):
         )
 
 
-#: the pair-bias backward on TF32 tensor cores (augmented_attention sm80 ``pair_bias_gen_bwd_tc``, bf16 and fp32 pair; one read of z, one write of dz; the pair gradient's product in 3xTF32,
+#: the pair-bias backward on TF32 tensor cores (augmented_attention sm80 ``pair_bias_gen_bwd_tc``, bf16 and fp32 pair; one read of z, one
+#: write of dz; the pair gradient's product in 3xTF32,
 #: dW' in 1xTF32 on the rounded xh) instead of the fp32-FFMA ``pair_bias_gen_bwd`` (d_pair 128 / 256, 16 heads)
 PB_BWD_TC = True
 #: CTAs of the tensor-core pair-bias backward per SM (persistent over the pair tiles)
@@ -364,7 +375,8 @@ PB_TC_CTA = 2
 ADA_ATTN_120 = True
 #: RTX 5090 training: the transition on _CT120 (its GEMMs through _ltm)
 CT_120 = True
-#: RTX 5090 bf16 training, d_pair 256: the pair-bias backward's tile (augmented_attention sm80 pair_bias_gen_bwd_te; 0: the shared kernel's 32)
+#: RTX 5090 bf16 training, d_pair 256: the pair-bias backward's tile (augmented_attention sm80 pair_bias_gen_bwd_te; 0: the shared kernel's
+#: 32)
 PB_TE = 8
 #: RTX 5090 training: the attention's bias gradient as a batched GEMM (+ one elementwise pass) up to this L, else the Dpb core
 DPB_GEMM_MAXL = 128  # (measured: L 128 S48 -2.4 % fp32 / -1 % master; L 256 and S1 slower)
@@ -422,7 +434,7 @@ class _AdaAttention120(torch.autograd.Function):
 #: the fastest of cuBLASLt's candidates and a grid of tiles / stages / split-K at the S48 L768 rows (graph replay, L2 flushed; the error vs
 #: at::mm 0, 1e-5 of the maximum with split-K); a shape not listed runs at::mm (as the sm_80 path)
 LT_TRAIN_ON = True
-_LT_TRAIN: dict[tuple, tuple[int, ...]] = {  # us at::mm -> this (2026-11-14)
+_LT_TRAIN: dict[tuple, tuple[int, ...]] = {  # us at::mm -> this
     (36864, 768, 768, False, False, False): (21, 20, 10, 1, 0, 0, 0),  # dy Wo: 242.5 -> 233.2
     (36864, 768, 1536, False, False, False): (21, 20, 10, 1, 0, 0, 0),  # d[v|g] [Wv; Wg]: 464.9 -> 440.2
     (36864, 384, 768, False, False, False): (21, 23, 9, 1, 0, 0, 0),  # d g Ws (cond 384): 178.1 -> 139.0
@@ -435,7 +447,7 @@ _LT_TRAIN: dict[tuple, tuple[int, ...]] = {  # us at::mm -> this (2026-11-14)
 
 
 #: the fp32 training's GEMMs (TF32, fp32 out), as _LT_TRAIN
-_LT_TRAIN32: dict[tuple, tuple[int, ...]] = {  # S48 L128 rows (6144); us at::mm -> this (2026-11-14)
+_LT_TRAIN32: dict[tuple, tuple[int, ...]] = {  # S48 L128 rows (6144); us at::mm -> this
     (6144, 3072, 768, False, True, True): (21, 20, 9, 1, 0, 0, 0),  # xa [Wa; Wb]^T: 348.1 -> 311.3
     (6144, 1536, 768, False, True, True): (21, 17, 9, 1, 0, 0, 0),  # x [Wv; Wg]^T: 184.1 -> 171.8
     (6144, 1536, 384, False, True, True): (21, 23, 3, 1, 0, 0, 0),  # LN(c) [Ws; Wb]^T: 102.4 -> 98.3
@@ -511,7 +523,8 @@ def _ct_bwd120(
         dcond2 = br.run(lambda: _ltm(dg, wsc), dg, wsc)
         dcond2_ready = br.mark()
         swb = SWB_CFG if x.dtype is BF else SWB_CFG32
-        if swb is not None and x.shape[0] % 128 == 0 and x.shape[0] >= 4096:  # (a few rows: at::mm, r104 L384 S1 GREEN) dh = dz Ws with the SwiGLU backward in gemm120's epilogue (dh stays in registers)
+        # (a few rows: at::mm, r104 L384 S1 GREEN) dh = dz Ws with the SwiGLU backward in gemm120's epilogue (dh stays in registers)
+        if swb is not None and x.shape[0] % 128 == 0 and x.shape[0] >= 4096:
             dab, h = torch.empty_like(ab), ab.new_empty(ab.shape[0], nd)
             _core()._ext().gemm120_swiglu_bwd(dz, ws.t().contiguous(), ab, dab, h, swb)
         else:
@@ -607,7 +620,8 @@ def block(module, single, cond, pair, mask, grad: bool, logits_bf16: bool = Fals
             return _block_eval_sm120(module, single, cond, pair, mask, logits_bf16 and dt is BF)
         if not grad and _fused_eval_f32(module, single, cond):
             return _block_eval_sm120_f32(module, single, cond, pair, mask)
-        if ADA_ATTN_120 and grad and _sm120(single) and d != 128:  # RTX 5090 training: the AdaLN inside the attention's Function (_AdaAttention120)
+        # RTX 5090 training: the AdaLN inside the attention's Function (_AdaAttention120)
+        if ADA_ATTN_120 and grad and _sm120(single) and d != 128:
             ada = at.ada_ln_in
             cs = cond.to(dt).expand(a, 1, length, cond.shape[-1]).reshape(a * length, cond.shape[-1]).contiguous()
             xs, pr = single.to(dt).reshape(a * length, d).contiguous(), pair.contiguous()
@@ -630,15 +644,19 @@ def block(module, single, cond, pair, mask, grad: bool, logits_bf16: bool = Fals
 
 
 # ---------------------------------------------------------------------------------------------------- RTX 5090 inference block
-# The whole block's forward on the RTX 5090 when no gradient is needed: every GEMM is gemm120 (bias_only_dit/cuda/sm80/gemm_sm120.cuh) with the
+# The whole block's forward on the RTX 5090 when no gradient is needed: every GEMM is gemm120 (bias_only_dit/cuda/sm80/gemm_sm120.cuh) with
+# the
 # block's row pass fused into its epilogue -- the AdaLNs (sigmoid(S + sb) LN(x) + B), [v | g], the residual gates (r + sigmoid(g) acc), the
 # transition's SwiGLU -- so no [S | B], [a | b], y or z is written and read back and no weight is packed (the GEMM reads [W1; W2] as one
-# operand). The cond-only work (the pair bias + softmax, the two gate GEMMs, the transition's cond LayerNorm) runs on a side stream beside the
+# operand). The cond-only work (the pair bias + softmax, the two gate GEMMs, the transition's cond LayerNorm) runs on a side stream beside
+# the
 # AdaLN and [v | g]. bf16 activations (with or without fp32 master weights) only, on mma.sync bf16. The attention core and the row
 # statistics are the sm_80 path's kernels.
 # FP32_FUSED (not routed): gemm120's fp32 form (TF32, operands rounded to nearest: 2-4e-4 relative per GEMM, as cuBLAS) ran the fp32 block
-# 2-8 % faster than triton at L 256 / 384 / 512 / 768 (5 % slower at L 640), but its maximum error crossed PyTorch's own (cuBLAS TF32) in 3 of
-# the 24 fp32 inference cases (GREEN -> YELLOW at 3.5-4.0e-4 against 3.4-3.8e-4) while 5 others went YELLOW -> GREEN; fp32 keeps the sm_80 path.
+# 2-8 % faster than triton at L 256 / 384 / 512 / 768 (5 % slower at L 640), but its maximum error crossed PyTorch's own (cuBLAS TF32) in 3
+# of
+# the 24 fp32 inference cases (GREEN -> YELLOW at 3.5-4.0e-4 against 3.4-3.8e-4) while 5 others went YELLOW -> GREEN; fp32 keeps the sm_80
+# path.
 
 #: the CTA tile (gemm120 cfg) per (dtype, epilogue kind, M, N, K): measured (graph replay, L2 flushed) over the nine tiles, the paired
 #: epilogues (AdaLN, SwiGLU) over the six that hold 64 output columns; any shape not listed: the largest tile that still fills the SMs
@@ -738,9 +756,11 @@ def _block_eval_sm120(module, single, cond, pair, mask, logits_bf16: bool = Fals
             return (gemm(EPI_PLAIN, cs, wsg, d, bias=bs), gemm(EPI_PLAIN, cs, wsc, d, bias=bsc),
                     ka.cond_ln(cs, cada.ln_cond.weight, dt, float(cada.ln_cond.eps))[0])  # fmt: skip
 
-        # below SIDE_COND_MAX_L the side stream also takes the cond work; from it on the pair bias alone outlasts the main stream's AdaLN and [v | g]
+        # below SIDE_COND_MAX_L the side stream also takes the cond work; from it on the pair bias alone outlasts the main stream's AdaLN
+        # and [v | g]
         with torch.cuda.stream(side):
-            bias = _sm80().pair_bias_generic(pr[0], wcm, None, length, EPS, oscale=1.0, out_dtype=None if logits_bf16 else F32)  # [H, L, L], natural units
+            # [H, L, L], natural units
+            bias = _sm80().pair_bias_generic(pr[0], wcm, None, length, EPS, oscale=1.0, out_dtype=None if logits_bf16 else F32)
             P, _ = _softmax(bias, mask, False, dt)
             del bias
             if length < SIDE_COND_MAX_L:
@@ -768,12 +788,15 @@ def _block_eval_sm120(module, single, cond, pair, mask, logits_bf16: bool = Fals
 
 
 # ---------------------------------------------------------------------------------------------------- RTX 5090 fp32 inference block
-# fp32 activations and weights, no gradient: every GEMM stays cuBLAS on TF32 (the values of the sm_80 path's GEMMs: gemm120's TF32 form moved
+# fp32 activations and weights, no gradient: every GEMM stays cuBLAS on TF32 (the values of the sm_80 path's GEMMs: gemm120's TF32 form
+# moved
 # 3 cases GREEN -> YELLOW, see FP32_FUSED; the GEMMs go through cuBLASLt with measured configurations, _LT_F32), but the two AdaLN tables
 # [S | B] are ONE strided-batched GEMM of the two cond LayerNorms one row pass writes (rows_f32_sm120.cuh cond3), the two residual gates'
 # logits one GEMM [Wsg; Wsc] on the side stream behind the pair bias + softmax (one pass, pair_softmax) -- where the sm_80 path ran five
-# GEMMs at 1536 / 768 columns on the main stream, each leaving most of a last wave of the 170 SMs idle; the attention's residual gate and the
-# transition's AdaLN are one row pass; both gates add their bias in their row pass. The packed weights ([Ws; Wb] x 3, [Wv; Wg], [Wa; Wb], the folded pair weight) are param_forms read by a capture as
+# GEMMs at 1536 / 768 columns on the main stream, each leaving most of a last wave of the 170 SMs idle; the attention's residual gate and
+# the
+# transition's AdaLN are one row pass; both gates add their bias in their row pass. The packed weights ([Ws; Wb] x 3, [Wv; Wg], [Wa; Wb],
+# the folded pair weight) are param_forms read by a capture as
 # its eager warm-up made them (capture_reads_eager: no concatenation in a replay -- 20 us a call at L 128-384).
 
 
@@ -873,7 +896,7 @@ def _block_eval_sm120_f32(module, single, cond, pair, mask) -> torch.Tensor:
 #: the fp32 block's GEMMs on cuBLASLt with an explicit configuration (lt_f32_sm120.cuh: algorithm, tile, stages, split-K, reduction,
 #: swizzle, custom option) per (batch, M, N, K): the fastest of a search over cuBLASLt's candidates and a grid of tiles / stages / split-K
 #: (graph replay, L2 flushed; error vs at::mm <= 1e-4 of its maximum, 0 without split-K); a shape not listed runs at::mm / at::bmm
-_LT_F32: dict[tuple[int, int, int, int], tuple[int, ...]] = {  # (B, M, N, K): config  -- us at::mm -> this (2026-11-13)
+_LT_F32: dict[tuple[int, int, int, int], tuple[int, ...]] = {  # (B, M, N, K): config  -- us at::mm -> this
     (3, 640, 1536, 384): (21, 15, 6, 1, 0, 0, 0),  # 50.9 -> 36.9
     (3, 640, 1536, 768): (21, 15, 6, 1, 0, 0, 0),  # 91.9 -> 67.3
     (1, 640, 1536, 768): (21, 17, 6, 1, 0, 0, 0),  # 28.2 -> 26.4

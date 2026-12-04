@@ -1,7 +1,8 @@
 """The FP8 backend ``engine-fp8`` (name resolution, its scope per module call, outside the judge) and the lower-level switch
 (``foldjet_engine.fp8``): ``FOLDJET_ENGINE_FP8=<preset>`` / ``fp8.enable(preset)`` map to the per-route switches;
 an explicitly set per-route variable wins; unset = every route off (the default route). TriAttn FP8 only for a model in
-``fp8.TRIATTN_MODELS`` (``FOLDJET_ENGINE_FP8_MODEL`` / ``enable(model=)``); FP8 is outside the judge (no registry dtype, no judge / measure path)."""
+``fp8.TRIATTN_MODELS`` (``FOLDJET_ENGINE_FP8_MODEL`` / ``enable(model=)``);
+FP8 is outside the judge (no registry dtype, no judge / measure path)."""
 
 from __future__ import annotations
 
@@ -17,7 +18,8 @@ import pytest
 from foldjet_engine import fp8
 
 _STATUS = "import json; from foldjet_engine import fp8; print(json.dumps(fp8.status()))"
-_ROUTE_VARS = ("FOLDJET_ENGINE_FP8", *fp8.PRESETS["safe"], "FOLDJET_ENGINE_ATOMDIT_FP8_B200", "FOLDJET_ENGINE_TOKEN_DIT_FP8_B200")  # "FOLDJET_ENGINE_FP8" also covers FOLDJET_ENGINE_FP8_MODEL
+# "FOLDJET_ENGINE_FP8" also covers FOLDJET_ENGINE_FP8_MODEL
+_ROUTE_VARS = ("FOLDJET_ENGINE_FP8", *fp8.PRESETS["safe"], "FOLDJET_ENGINE_ATOMDIT_FP8_B200", "FOLDJET_ENGINE_TOKEN_DIT_FP8_B200")
 _PKG = Path(fp8.__file__).resolve().parent
 
 
@@ -50,7 +52,8 @@ SAFE = {
     "token_dit": ["expand"],
     "atom_dit": [] if fp8.arch() == "sm100" else ["post", "pre"],  # B200: status lists the b200_atom.f8 stages (opt-in, not in the preset)
 }
-#: the TriAttn part per validated model (af3 / openfold3: PV fused + unfused and q / k; protenix1: PV fused + q / k; the others: PV only, on their checked kinds)
+#: the TriAttn part per validated model (af3 / openfold3: PV fused + unfused and q
+#: / k; protenix1: PV fused + q / k; the others: PV only, on their checked kinds)
 TRIATTN_OF = {
     "af3": {"pv": ["fused", "unfused"], "qk": True},
     "protenix1": {"pv": ["fused"], "qk": True},
@@ -60,7 +63,8 @@ TRIATTN_OF = {
     "rosettafold3": {"pv": ["fused"], "qk": True},
     "chai1": {"pv": ["d64", "unfused"], "qk": False},
 }
-# (the B200 TriAttn route builds and serves e4m3 q / k since docs/b200/fp8.md "TriAttn e4m3 q / k": status reports the whitelist's qk on both archs; the gate is S >= 1024)
+# (the B200 TriAttn route builds and serves e4m3 q / k since docs/b200/fp8.md "TriAttn
+# e4m3 q / k": status reports the whitelist's qk on both archs; the gate is S >= 1024)
 
 
 def _routes(status: dict) -> dict:
@@ -287,8 +291,9 @@ print(json.dumps(out))
     ("env", "model"), [({}, "af3"), ({}, None), ({"FOLDJET_ENGINE_FP8_MODEL": "protenix1"}, None), ({"FOLDJET_ENGINE_FP8": "safe"}, "boltz2")]
 )
 def test_engine_fp8_scope(env, model):
-    """An engine-fp8 module's call runs with the ``safe`` routes (+ the TriAttn part of its model); a module on another backend called inside
-    it runs with the process's own switches; everything is restored after the call (also after a refusal); the default path never opens it."""
+    """An engine-fp8 module's call runs with the ``safe`` routes (+ the TriAttn part of its model); a module on another backend called
+    inside it runs with the process's own switches; everything is restored
+    after the call (also after a refusal); the default path never opens it."""
     code = _SCOPE.replace("MODEL", repr(model))
     proc = subprocess.run([sys.executable, "-c", code], env={**_clean_env(), **env}, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr[-3000:]
@@ -334,13 +339,15 @@ def test_b200_transition_route_follows_the_preset():
     assert policy(FOLDJET_ENGINE_TRANSITION_FP8="calib") == "'calib'"
 
 
-# ---- the final B200 route table (n14 integration: TriMul / TriAttn / Transition replace the slot module, the atom DiT rows route is opt-in)
+# ---- the final B200 route table (n14 integration: TriMul / TriAttn /
+# Transition replace the slot module, the atom DiT rows route is opt-in)
 def test_b200_final_route_table():
     assert set(fp8.B200_ROUTES) == {"triattn", "trimul", "transition"}
     assert set(fp8.B200_OPTIN) == {"atom_dit"} and not set(fp8.B200_OPTIN) & set(fp8.B200_ROUTES)
     for slot in ("triattn", "trimul", "transition", "atom_dit"):
         assert fp8.serves_sm100(slot), slot
-    # OPM / PWA / token DiT keep their H100-named module in the slot: their B200 forms live behind the same switches (opm_sm100 / pwa_sm100 / token_dit_fp8)
+    # OPM / PWA / token DiT keep their H100-named module in the slot: their B200
+    # forms live behind the same switches (opm_sm100 / pwa_sm100 / token_dit_fp8)
     for slot in ("opm", "pwa", "token_dit"):
         assert not fp8.serves_sm100(slot), slot
     # the atom DiT rows route is NOT in the preset (measured effect <= 0.3 percent, outside the judge): no variable of the preset names it
@@ -375,13 +382,15 @@ def test_b200_routes_follow_the_preset_with_per_route_precedence():
     # the atom DiT rows route is switched by its own variable only (with or without the preset)
     assert _b200_switches(FOLDJET_ENGINE_ATOMDIT_FP8_B200="1")["atom_b200"] == ["post", "pre"]
     assert _b200_switches(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_ATOMDIT_FP8_B200="pre")["atom_b200"] == ["pre"]
-    assert _b200_switches(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_ATOMDIT_FP8="1")["atom_b200"] == []  # the H100 variable does not reach the B200 route
+    # the H100 variable does not reach the B200 route
+    assert _b200_switches(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_ATOMDIT_FP8="1")["atom_b200"] == []
     assert _b200_switches(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_UP="0")["up"] is False
 
 
-# ---- RTX 5090 (sm_120a): TriAttn / TriMul / Transition replace the slot module; the Transition follows the preset exactly as on the H100 (2026-11-23)
+# ---- RTX 5090 (sm_120a): TriAttn / TriMul / Transition replace the slot module; the Transition follows the preset exactly as on the H100
 def test_sm120_route_table():
-    # every H100 slot has a 5090 module (5090-int: fp8-5090 TriMul / TriAttn / Transition, fp8-5090-msa OPM / PWA, fp8-5090-dit token / atom DiT)
+    # every H100 slot has a 5090 module (5090-int: fp8-5090 TriMul / TriAttn
+    # / Transition, fp8-5090-msa OPM / PWA, fp8-5090-dit token / atom DiT)
     assert set(fp8.SM120_ROUTES) == set(fp8.SLOTS)
     assert fp8.SM120_ROUTES["transition"] == "foldjet_engine.kernels.transition.cuda.fp8_sm120"
     assert fp8.SM120_ROUTES["opm"] == "foldjet_engine.kernels.integrations.opm_fp8_sm120"
@@ -408,9 +417,11 @@ def _sm120_tr(**env) -> dict:
 def test_sm120_transition_route_is_explicit_opt_in():
     off = _sm120_tr()
     assert off == {"policy": None, "guard": "sync", "minrows": None, "widths": [128, 256, 384, 512], "headroom": 16.0}
-    assert _sm120_tr(FOLDJET_ENGINE_FP8="safe")["policy"] is None  # NOT in the safe preset on the 5090 (owner decision 2026-11-23, docs/fp8.md)
-    assert _sm120_tr(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_TRANSITION_FP8="calib")["policy"] == "calib"  # the explicit variable turns it on
-    assert _sm120_tr(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_TRANSITION_FP8="")["policy"] is None  # an explicitly set per-route variable wins
+    assert _sm120_tr(FOLDJET_ENGINE_FP8="safe")["policy"] is None  # NOT in the safe preset on the 5090 (owner decision, docs/fp8.md)
+    # the explicit variable turns it on
+    assert _sm120_tr(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_TRANSITION_FP8="calib")["policy"] == "calib"
+    # an explicitly set per-route variable wins
+    assert _sm120_tr(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_TRANSITION_FP8="")["policy"] is None
     assert _sm120_tr(FOLDJET_ENGINE_TRANSITION_FP8="calib")["policy"] == "calib"
     # the guard contract variables of the H100 route
     g = _sm120_tr(FOLDJET_ENGINE_FP8="safe", FOLDJET_ENGINE_TRANSITION_FP8_GUARD="lazy", FOLDJET_ENGINE_TRANSITION_FP8_MINROWS="0")

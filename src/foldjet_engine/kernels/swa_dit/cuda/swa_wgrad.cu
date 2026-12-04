@@ -1,6 +1,7 @@
 // ESMFold2 SWA atom block, the four weight-gradient GEMMs of one block's backward in ONE launch (CUDA sm_90a, bf16 operands, fp32
 // accumulate, mma.sync m16n8k16, cp.async pipeline):
-//   dWqkv, dWg  = dP^T x        [384, 128], [128, 128]   (dP [M, 4C] = dp_q | dp_k | dv | dG; the first 3C columns give dWqkv, the last C dWg)
+//   dWqkv, dWg  = dP^T x        [384, 128], [128, 128]   (dP [M, 4C] = dp_q | dp_k | dv | dG; the first 3C columns give dWqkv, the last C
+//                                                        dWg)
 //   dWo         = datt^T gated  [128, 128]
 //   dWu         = dab^T y       [512, 128]
 //   dWd         = dffn^T h      [128, 256]

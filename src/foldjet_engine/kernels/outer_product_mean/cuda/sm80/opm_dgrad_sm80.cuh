@@ -1,14 +1,16 @@
 // opm_dgrad_sm80.cuh -- OuterProductMean backward, first stage: the gradient of the grouped outer product straight from the pair gradient.
 //
 //   dzn[i, j, :]      = bf16( dz[i, j, :] / n_ij )                                     (kept for dWo)
-//   dO[(i, c), (j, e)] = bf16( sum_z dzn[i, j, z] Wo[z, (c, e)] )                      written in the GROUPED layout of O: the [N, N, 1024] permute
+//   dO[(i, c), (j, e)] = bf16( sum_z dzn[i, j, z] Wo[z, (c, e)] )                      written in the GROUPED layout of O: the [N, N, 1024]
+//                                                                                      permute
 //                                                                                      of the module's chain never exists
 //   dbo partials      = sum over the CTA's pairs of dz (AF3 order) or dz / n (ESMFold2 order), one row per CTA (reduced by `reduce_rows`)
 //
-// A CTA owns 4 i x 32 j pairs (M = 128 rows); the dzn tile ([128][d_pair], converted in flight) stays in shared memory and the CTA sweeps the 1024 (c, e)
-// outputs in 8 passes of 128 columns (four c values): per pass K = d_pair in chunks of 32 rows of Wo (cp.async ring), mma.sync with A from the tile
-// (ldmatrix) and B = Wo read through ldmatrix.trans (Wo[z][(c, e)] is k-major rows already: no transposed copy of the weight).  A pass ends with
-// a bf16 [128 pairs][128 columns] tile in shared memory and 2 KiB contiguous stores per (i, c): dO[(i, c), j0.. * 32 ..] .
+// A CTA owns 4 i x 32 j pairs (M = 128 rows); the dzn tile ([128][d_pair], converted in flight) stays in shared memory and the CTA sweeps
+// the 1024 (c, e) outputs in 8 passes of 128 columns (four c values): per pass K = d_pair in chunks of 32 rows of Wo (cp.async ring),
+// mma.sync with A from the tile (ldmatrix) and B = Wo read through ldmatrix.trans (Wo[z][(c, e)] is k-major rows already: no transposed
+// copy of the weight).  A pass ends with a bf16 [128 pairs][128 columns] tile in shared memory and 2 KiB contiguous stores per (i, c):
+// dO[(i, c), j0.. * 32 ..] .
 #pragma once
 #include "sm80_common.cuh"
 
@@ -29,11 +31,13 @@ struct DgradParams {
   float norm_add = 0.f;
 };
 
-// BI_ = 4: the shipped CTA (128 pairs, warp tile 64 x 32); BI_ = 2: 64 pairs (warp tile 32 x 32), the dz tile and the output tile halve, so two CTAs fit one SM at d_pair 256 / 384 (the
-// 128-pair CTA holds 120 / 150 KB of shared memory: one CTA of 8 warps per SM, its epilogue phases with no mma behind them)
+// BI_ = 4: the shipped CTA (128 pairs, warp tile 64 x 32); BI_ = 2: 64 pairs (warp tile 32 x 32), the dz tile and the output tile halve, so
+// two CTAs fit one SM at d_pair 256 / 384 (the 128-pair CTA holds 120 / 150 KB of shared memory: one CTA of 8 warps per SM, its epilogue
+// phases with no mma behind them)
 template <int CZ, int NSTAGE = 3, int NMINB = 1, int BI_ = 4, int KR_ = 32> struct DgCfg {
   static constexpr int BJ = 32, BI = BI_, MT = BI * BJ, NTHR = 256;   // 128 or 64 pairs
-  static constexpr int WM = MT / 2, RM = WM / 16, NIT = MT / 16;       // rows of a warp's tile (2 warps along M), its m16 tiles, store iterations of a pass
+  static constexpr int WM = MT / 2, RM = WM / 16, NIT = MT / 16;       // rows of a warp's tile (2 warps along M),
+                                                                       // its m16 tiles, store iterations of a pass
   static constexpr int NCH = CZ / 8;                                 // 16-byte chunks per dzn row
   static constexpr int KCH = CZ / KR_;                                // KR_-row chunks of Wo per pass (32 or 64: one barrier per chunk)
   static constexpr int STAGES = NSTAGE, BST = KR_ * 256;             // Wo chunk: KR_ rows x 128 columns x 2 B

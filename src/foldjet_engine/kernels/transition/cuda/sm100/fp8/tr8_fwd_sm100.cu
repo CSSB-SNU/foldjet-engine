@@ -1,18 +1,24 @@
-// tr8_fwd_sm100.cu -- the e4m3 fused Transition forward of the opt-in B200 FP8 route (fp8_sm100a.py; docs/b200/fp8.md "Fused e4m3"): the structure of
-// tr_fwd_sm100.cu (2-CTA tcgen05 pair, 128-row tiles, 64-unit hidden chunks, SwiGLU from tensor memory on two warpgroups, h written back to tensor memory
-// and consumed there by the squeeze as the TMEM A operand, LayerNorm of the next tile + residual epilogue on warps 8-11) with e4m3 operands:
-//   LayerNorm  xn8 = e4m3(LN(x) sx) from the fp32 LayerNorm (sx = pow2 LayerNorm-bound scale: cannot saturate), x stays bf16 in smem for the residual
-//   expand     [a|b] = xn8 [Wa8_j; Wb8_j]^T      N = 128 (leader: Wa8_j rows, peer: Wb8_j), K = D = 4 (D 128) / 8 (D 256) kind::f8f6f4 K32 steps
+// tr8_fwd_sm100.cu -- the e4m3 fused Transition forward of the opt-in B200 FP8 route (fp8_sm100a.py; docs/b200/fp8.md "Fused e4m3"): the
+// structure of tr_fwd_sm100.cu (2-CTA tcgen05 pair, 128-row tiles, 64-unit hidden chunks, SwiGLU from tensor memory on two warpgroups, h
+// written back to tensor memory and consumed there by the squeeze as the TMEM A operand, LayerNorm of the next tile + residual epilogue on
+// warps 8-11) with e4m3 operands:
+//   LayerNorm  xn8 = e4m3(LN(x) sx) from the fp32 LayerNorm (sx = pow2 LayerNorm-bound scale: cannot saturate), x stays bf16 in smem for
+//   the residual
+//   expand     [a|b] = xn8 [Wa8_j; Wb8_j]^T      N = 128 (leader: Wa8_j rows, peer: Wb8_j), K = D = 4 (D 128) / 8 (D 256) kind::f8f6f4 K32
+//                                                steps
 //   SwiGLU     h = silu(a ca) (b cb) -> e4m3 (cvt.rn.satfinite), 64 bytes a row and chunk = 16 TMEM columns, max |h| -> guard buffer
-//   squeeze    acc += h8 Ws8^T over a PAIR of chunks (K = 128 = 128 B rows of Ws8: the 128-B-swizzle tensor map; 4 TS MMAs K32, A from TMEM), N = D
+//   squeeze    acc += h8 Ws8^T over a PAIR of chunks (K = 128 = 128 B rows of Ws8: the 128-B-swizzle tensor map; 4 TS MMAs K32, A from
+//              TMEM), N = D
 //   epilogue   out = x + acc co  (co = 1 / (sh s2))
-// D = 128: h in its own TMEM columns (double buffered per pair), two xn8 buffers. D = 256 (DIM=256): the output accumulator takes 256 columns, so h is
-// written IN PLACE over the first 16 columns of its own [a|b] buffer and expand(c + 2) waits for the squeeze of the pair that read it (as tfwd_d256.cu);
-// one xn8 buffer (the LayerNorm of tile i + 1 waits for the last expand of tile i); the LayerNorm reads the row in three passes (no 128-register row).
-// scales sc[] = [sx, ca = 1 / (sx s1), cb = sh ca, co = 1 / (sh s2)]. Inference only, rows a multiple of 128.
-// Build switches (defaults in brackets; the measured A/B of every one is in docs/b200/fp8.md section 8.2): HS_ hidden units a chunk [64; 32 = four [a|b] buffers in flight, slower], NAB_, PAIRSQ [1 at D 128: one squeeze per pair
-// of chunks; 0: per chunk], LNP [1: packed f32x2 LayerNorm], LNH [1 at D 256: LayerNorm + epilogue on warps 4-11 (halves of the columns), SwiGLU on warps 12-15], RESG [1 at D 256: residual re-read from L2], NXS_ / NW_ / NWS_ / XNB_ (ring depths),
-// ABL (timing ablations: WRONG output), PROBE (clock64 stamps of one CTA into the peak buffer: `work/n14-f/probe.py`).
+// D = 128: h in its own TMEM columns (double buffered per pair), two xn8 buffers. D = 256 (DIM=256): the output accumulator takes 256
+// columns, so h is written IN PLACE over the first 16 columns of its own [a|b] buffer and expand(c + 2) waits for the squeeze of the pair
+// that read it (as tfwd_d256.cu); one xn8 buffer (the LayerNorm of tile i + 1 waits for the last expand of tile i); the LayerNorm reads the
+// row in three passes (no 128-register row). scales sc[] = [sx, ca = 1 / (sx s1), cb = sh ca, co = 1 / (sh s2)]. Inference only, rows a
+// multiple of 128. Build switches (defaults in brackets; the measured A/B of every one is in docs/b200/fp8.md section 8.2): HS_ hidden
+// units a chunk [64; 32 = four [a|b] buffers in flight, slower], NAB_, PAIRSQ [1 at D 128: one squeeze per pair of chunks; 0: per chunk],
+// LNP [1: packed f32x2 LayerNorm], LNH [1 at D 256: LayerNorm + epilogue on warps 4-11 (halves of the columns), SwiGLU on warps 12-15],
+// RESG [1 at D 256: residual re-read from L2], NXS_ / NW_ / NWS_ / XNB_ (ring depths), ABL (timing
+// ablations: WRONG output), PROBE (clock64 stamps of one CTA into the peak buffer: `work/n14-f/probe.py`).
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda_fp16.h>
 #include "sm100.cuh"
@@ -38,7 +44,8 @@ template <class F> DEVI float tree32(F f) { return tree_sum<0, 1, 32>(f); }
 #endif
 constexpr int D_ = DIM, H_ = HID, HS = HS_, NAB = NAB_, NCH = H_ / HS, CPS = 128 / HS, NSL = NCH / CPS, ROWS = 128;
 static_assert((D_ == 128 || D_ == 256) && (HS == 32 || HS == 64) && (NCH & (NCH - 1)) == 0 && NSL >= 1 && NAB * 2 * HS <= 256, "shape");
-constexpr bool INPL = D_ > 128;                                // h in place over its [a|b] buffer (the output accumulator takes 256 columns)
+constexpr bool INPL = D_ > 128;                                // h in place over its [a|b] buffer (the
+                                                               // output accumulator takes 256 columns)
 #ifndef NXS_
 #define NXS_ (INPL ? 1 : 4)
 #endif
@@ -55,7 +62,8 @@ constexpr bool INPL = D_ > 128;                                // h in place ove
 #define PAIRSQ (HS_ == 64 && DIM == 128)   // 1: one squeeze per PAIR of chunks (K = 128 on the whole Ws slot); 0: one per chunk
 #endif
 #ifndef LNH
-#define LNH (DIM == 256)   // 1: LayerNorm + epilogue on warps 4-11 (two warpgroups, one half of the columns each, statistics exchanged in shared memory), every SwiGLU chunk on warps 12-15
+#define LNH (DIM == 256)   // 1: LayerNorm + epilogue on warps 4-11 (two warpgroups, one half of the columns
+                           // each, statistics exchanged in shared memory), every SwiGLU chunk on warps 12-15
 #endif
 #ifndef LNP
 #define LNP 1      // 1: packed-pair (f32x2) LayerNorm, three passes
@@ -64,13 +72,15 @@ constexpr bool INPL = D_ > 128;                                // h in place ove
 #define ABL 0      // timing ablations (WRONG output): 1 no tanh, 2 no LayerNorm reductions, 4 no residual loads in the epilogue
 #endif
 #ifndef RESG
-#define RESG (INPL ? 1 : 0)       // 1: the residual x is read back from global memory (L2) in the epilogue and y stored from registers: the x stage lives only until the LayerNorm has read it
+#define RESG (INPL ? 1 : 0)       // 1: the residual x is read back from global memory (L2) in the epilogue and y
+                                  // stored from registers: the x stage lives only until the LayerNorm has read it
 #endif
 constexpr int NXS = NXS_, NW = NW_, NWS = NWS_, XNB = XNB_;
 constexpr int XB = D_ / 64;                                    // 128-B (64 bf16) column blocks of an x tile
 constexpr int KB8 = D_ / 128;                                  // 128-B (128 e4m3) K-blocks of xn8 and of a weight slot
 constexpr int TILE = ROWS * D_ * 2, TILE8 = ROWS * D_;
-constexpr int WAB_SLOT = HS * D_, WS_SLOT = (D_ / 2) * 128, WAB_KB = HS * 128;    // this CTA's half: [64 n][D B] as KB8 blocks of 8 KB; Ws8 [D/2 d][128 B (a pair of chunks)]
+constexpr int WAB_SLOT = HS * D_, WS_SLOT = (D_ / 2) * 128, WAB_KB = HS * 128;    // this CTA's half: [64 n][D B] as KB8 blocks of
+                                                                                  // 8 KB; Ws8 [D/2 d][128 B (a pair of chunks)]
 constexpr int O_WAB = 0, O_WS = NW * WAB_SLOT;
 constexpr int O_X = O_WS + NWS * WS_SLOT;
 constexpr int O_XN = O_X + NXS * TILE;
@@ -430,7 +440,8 @@ tr8_fwd_sm100(const __grid_constant__ CUtensorMap mx, const __grid_constant__ CU
             }
             sts128(xnb + sw128(r, Q), make_uint4(o[0], o[1], o[2], o[3]));
           }
-        } else {                                   // D = 256: three passes over the shared row (mean, variance, quantize), 32 x 16-byte chunks of 8 columns
+        } else {                                   // D = 256: three passes over the shared row (mean,
+                                                   // variance, quantize), 32 x 16-byte chunks of 8 columns
           float s0 = 0.f, s1 = 0.f;
 #pragma unroll
           for (int q = 0; q < 32; ++q) {

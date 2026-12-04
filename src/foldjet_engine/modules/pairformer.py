@@ -64,30 +64,19 @@ class PairformerBlock(BackendModule, MasterWeights):
     """One Pairformer block: triangle multiplication outgoing / incoming (or one bidirectional update), triangle attention starting /
     ending, the pair transition; with ``config.d_single`` the single track after it."""
 
+    # history: docs/version_history/modules.pairformer.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch", "anthropic", "cuda", "triton")
+    # the block has no kernel of its own (it runs when every child does): its versions follow its sub-modules
     backend_versions: ClassVar[dict[str, int]] = {
-        "anthropic": 2,  # 2026-11-13: its sub-modules' anthropic paths (TriAttn folded block + cu129 core prebuilts, Transition folded residual)
-        "anthropic:a100_sm80": 3,  # 2026-11-13: the A100 kit stack (its TriMul / TriAttn sub-modules on the kits' sm_80 native rows)
-        "cuda:a100_sm80": 10,  # 10 (2026-11-19): its TriangleAttention training (forward_train key_mask=None; every train call raised before); 9 (2026-11-14): its TriMul's k1tw / transposed-plane fronts; 8: its TriMul's bounded contraction; 7: APB key-tile skip (mask-skip-attn); 6: TriMul D64 k3s; 5: TriAttn rf core
+        "anthropic": 2,
+        "anthropic:a100_sm80": 3,
+        "cuda:a100_sm80": 10,
         "cuda:h100_sm90": 9,
-        "cuda:5090_sm120": 3,  # the sub-modules sm_120a builds (1, 2026-11-12); 2 (2026-11-13): their main-merge changes on sm_120a; 3 (2026-11-13): its TriMul sm_120 launch choices
-        "cuda:b200_sm100": 2,  # 2: (2026-11-17) the children changed in the optimization round (TriMul 2, TriAttn 4, Transition 2, LayerNorm 2); 1 (2026-11-16): the sub-modules' B200 (sm_100a) routes; the block itself has no kernel (it runs when every child does)
-    }  # 2026-11-11: the A100 sub-modules' inference weight forms read by captures; cuda 3 / 2 (2026-11-11): B > 1 without autograd runs
-    # batched (the cuda AttentionPairBias takes B > 1: no refusal-driven per-sample path)
-    # cuda:a100_sm80 4 (2026-11-12): its AttentionPairBias's generic sm_80 pair-bias backward faster (the same values)
-    # cuda:h100_sm90 3 (2026-11-12): its TriMul / TriangleAttention training dropout scale by the H100 Philox kernel, TriMul small-L tiles
-    # cuda:h100_sm90 4 (2026-11-13): its TriMul / Transition inference cast fp32-master weights once per parameter version
-    # cuda:h100_sm90 5 (2026-11-13): its TriangleAttention at d_pair 128 x 4 heads projects the gate in the inference tail (fp32), d_pair
-    # 256 x 8 heads keeps the wide front's CTA groups in step
-    # cuda:h100_sm90 6 (2026-11-13): its TriangleAttention: d_pair 256 x 8 heads LayerNorm folded into the wide front's pack, d_pair 128
-    # ending-node tail reads o transposed (bitwise the same), AF3 d_pair 64 one-kernel front up to L2048
-    # cuda:h100_sm90 7 (2026-11-13): its TriangleAttention inference skips the dead trailing key tiles of a padded mask (bitwise the same)
-    # cuda:h100_sm90 8 / cuda:a100_sm80 6 (2026-11-13): its AttentionPairBias inference skips the core's key tiles past each row's last attended
-    # key and the pair-bias tiles whose keys are all masked (bitwise the same)
-    # cuda:h100_sm90 9 (2026-11-14): its TriangleAttention fp16 core counts the live key tiles from the mask (no glue launches) and, at
-    # d_pair 64 x 4 heads, short-L schedule changes (see TriangleAttention cuda:h100_sm90 7)
+        "cuda:5090_sm120": 3,
+        "cuda:b200_sm100": 2,
+    }
 
     def __init__(self, config: PairformerConfig, master_weights: bool = False, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -249,11 +238,11 @@ class PairformerBlock(BackendModule, MasterWeights):
     # reference composition, so each update runs on ITS backend. A sub-module without that backend stays on "pytorch" for the module tree,
     # but ``unsupported`` then refuses the whole call naming it: the block never runs a mixed schedule silently.
     # ``"anthropic"``: the release's fused pairformer layers are drivers of the same pieces, not one kernel -- the boltz2 kit's pairfuse
-    # (``bz_pairfuse.pfm_forward``, fast row ``trimul=core.fast, triatt=core.fast, transition=core.fast``: the core's TriMul face, pair_fused's
-    # tri_attn_block, the core's transition provider, in the stock layer order) and protenix_v2's BLK2 (c_z 256 only) -- and both patch their
-    # stock model classes (boltz / protenix must be installed). The block's anthropic backend is that composition on the sub-modules' own
-    # anthropic backends (TriangleMultiplication: core TriMul fast; TriangleAttention: tri_attn_block with core tier:fast; Transition: the
-    # core provider), the residuals added by each update instead of folded into the kernels' epilogues.
+    # (``bz_pairfuse.pfm_forward``, fast row ``trimul=core.fast, triatt=core.fast, transition=core.fast``: the core's TriMul face,
+    # pair_fused's tri_attn_block, the core's transition provider, in the stock layer order) and protenix_v2's BLK2 (c_z 256 only) -- and
+    # both patch their stock model classes (boltz / protenix must be installed). The block's anthropic backend is that composition on the
+    # sub-modules' own anthropic backends (TriangleMultiplication: core TriMul fast; TriangleAttention: tri_attn_block with core tier:fast;
+    # Transition: the core provider), the residuals added by each update instead of folded into the kernels' epilogues.
     def _backend_children(self) -> list[tuple[str, BackendModule]]:
         names = [
             "tri_multi",
@@ -347,8 +336,9 @@ class PairformerBlock(BackendModule, MasterWeights):
 
     def _parallel_sum(self, x: torch.Tensor, outputs: list[torch.Tensor], deltas_first: bool, fuse: bool) -> torch.Tensor:
         """``x + sum_i (y_i - x)`` over the updates' outputs ``y_i``: the fused kernel when ``fuse`` (the updates ran on ``cuda``) and the
-        call is in its range, else the reference statements. (``deltas_first``, the pair track's reference statement: ``x + sum_i (y_i - x)``
-        with the deltas summed first; the single track's is ``x + (y_0 - x) + (y_1 - x)``, left to right: the fallback keeps each as it was.)"""
+        call is in its range, else the reference statements. (``deltas_first``, the pair track's reference statement: ``x + sum_i (y_i -
+        x)`` with the deltas summed first; the single track's is ``x + (y_0 - x) + (y_1 - x)``, left to right: the fallback keeps each as it
+        was.)"""
         if fuse:
             fused = fused_parallel_residual(x, outputs)
             if fused is not None:
@@ -371,7 +361,7 @@ class Pairformer(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
         "anthropic:a100_sm80": 3,
-    }  # 2026-11-13: the blocks' anthropic paths (see PairformerBlock)
+    }  # the blocks' anthropic paths (see PairformerBlock); history: docs/version_history/modules.pairformer.md
 
     def __init__(self, config: PairformerConfig | None = None, master_weights: bool = False, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -400,7 +390,8 @@ class Pairformer(BackendModule, MasterWeights):
             pair, single = block(pair, mask, single, extra_pair_bias)
         return pair, cast(torch.Tensor, single)
 
-    # "cuda" / "triton": every block takes the backend (see :class:`PairformerBlock`); the blocks are alike, so the first one states the range.
+    # "cuda" / "triton": every block takes the backend (see :class:`PairformerBlock`); the blocks are alike, so the first one states the
+    # range.
     def set_backend(self, backend: str = "pytorch"):
         super().set_backend(backend)
         for block in cast("list[PairformerBlock]", self.pairformer_blocks):

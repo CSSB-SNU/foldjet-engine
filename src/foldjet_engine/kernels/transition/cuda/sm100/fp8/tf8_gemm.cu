@@ -1,12 +1,15 @@
-// tf8_gemm.cu -- the e4m3 GEMMs of the opt-in B200 (sm_100a) FP8 Transition (route fp8_sm100a.py; docs/b200/fp8.md): one persistent, warp-specialised
-// tcgen05 kernel (320 threads, one CTA per SM: warp 0 TMA producer, warp 1 MMA issuer + TMEM owner, warps 2-9 epilogue), C[M, N] = A[M, K] B[N, K]^T
-// with K-major 128-B-swizzled operands. -DE4=1: e4m3 operands on kind::f8f6f4 (K = 128 elements per 128-B block, 4 MMAs of K = 32), fp32 accumulation
-// in TMEM; -DE4=0: bf16 on kind::f16 (K = 64 per block, 4 MMAs of K = 16) with the same tile, ring and epilogue (the microbenchmark's control).
-//   MODE 0 SWIGLU8  h8 = e4m3(silu(acc0 sc[1]) * acc1 sc[2])  (acc0 = A Wa^T, acc1 = A Wb^T, two accumulators); max |h8 value| -> *peak (guard)
+// tf8_gemm.cu -- the e4m3 GEMMs of the opt-in B200 (sm_100a) FP8 Transition (route fp8_sm100a.py; docs/b200/fp8.md): one persistent,
+// warp-specialised tcgen05 kernel (320 threads, one CTA per SM: warp 0 TMA producer, warp 1 MMA issuer + TMEM owner, warps 2-9 epilogue),
+// C[M, N] = A[M, K] B[N, K]^T with K-major 128-B-swizzled operands. -DE4=1: e4m3 operands on kind::f8f6f4 (K = 128 elements per 128-B
+// block, 4 MMAs of K = 32), fp32 accumulation in TMEM; -DE4=0: bf16 on kind::f16 (K = 64 per block, 4 MMAs of K = 16) with the same tile,
+// ring and epilogue (the microbenchmark's control).
+//   MODE 0 SWIGLU8  h8 = e4m3(silu(acc0 sc[1]) * acc1 sc[2])  (acc0 = A Wa^T, acc1 = A Wb^T, two accumulators); max |h8 value| -> *peak
+//   (guard)
 //   MODE 1 RESID8   out(bf16) = res + acc sc[3]               (the squeeze: A = h8, B = Ws8)
 //   MODE 2 PLAIN    out(bf16) = acc sc[1]                     (microbenchmark)
-// The maps are 2-D, 128-B swizzle, box (64 bf16-typed elements = 128 B) x rows: e4m3 tensors are described as bf16 views (TMA moves bytes), so the K
-// coordinate of block k is 64 k in both builds.  Epilogue stores go straight from registers (one row per thread, 32-column groups).
+// The maps are 2-D, 128-B swizzle, box (64 bf16-typed elements = 128 B) x rows: e4m3 tensors are described as bf16 views (TMA moves bytes),
+// so the K coordinate of block k is 64 k in both builds.  Epilogue stores go straight from registers (one row per thread, 32-column
+// groups).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -21,7 +24,8 @@ using namespace s100;
 #define BN 128
 #endif
 #ifndef PAIRB
-#define PAIRB 0   // 1: a 2-CTA cluster takes two m-tiles at the same n: each CTA loads HALF of the B rows and multicasts them to both (B intake per CTA halves); own MMAs (cta_group::1)
+#define PAIRB 0   // 1: a 2-CTA cluster takes two m-tiles at the same n: each CTA loads HALF of the B
+                  // rows and multicasts them to both (B intake per CTA halves); own MMAs (cta_group::1)
 #endif
 #ifndef ABL
 #define ABL 0   // timing ablations only (wrong output): 1 no silu, 2 no stores, 3 no epilogue math and no stores
@@ -81,7 +85,8 @@ tf8_gemm_sm100(const __grid_constant__ CUtensorMap mA, const __grid_constant__ C
   tc_fence_before();
   __syncthreads();
 #if PAIRB
-  cluster_sync_relaxed();                                       // the peer may multicast into this CTA from here on: the barriers are initialised
+  cluster_sync_relaxed();                                       // the peer may multicast into this CTA from
+                                                                // here on: the barriers are initialised
 #endif
   pdl_wait();
   pdl_launch();

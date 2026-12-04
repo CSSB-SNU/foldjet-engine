@@ -1,5 +1,5 @@
-"""H100 fp16 inference core on heads of 16 channels (the compact path of AF3's d_pair 64): the exponential pairs split between the MUFU and the
-FMA polynomial (``TA_POLY16``) -- deterministic run to run, and inside the engine's accuracy standard against an fp64 reference
+"""H100 fp16 inference core on heads of 16 channels (the compact path of AF3's d_pair 64): the exponential pairs split between the MUFU and
+the FMA polynomial (``TA_POLY16``) -- deterministic run to run, and inside the engine's accuracy standard against an fp64 reference
 (``max|x - gold| / max|gold|`` <= the judge's fixed 8e-3 for the master dtype), batch of two with a key mask, logits of a wide spread."""
 
 import pytest

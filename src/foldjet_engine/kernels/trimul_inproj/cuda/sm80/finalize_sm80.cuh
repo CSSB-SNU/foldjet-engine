@@ -1,8 +1,9 @@
 // finalize_sm80.cuh -- the end of the TriMul backward in one launch: the input-projection weight gradients and the LayerNorm_in gradients.
 //
-// B7 joint (or B7src + B8) leaves fp32 partials: dwp [G][4 CH][128] (per source group, K1 row order) and part [P][2][128] (per consumer CTA:
-// d gamma_in, d beta_in).  This kernel sums them in a fixed order (bit-identical replays), undoes the K1 row order and writes
-//   d W_l, d W_lg, d W_r, d W_rg   [CH, 128] bf16 or fp32, through the strides of the parameter they belong to (the bidirectional module stores
+// B7 joint (or B7src + B8) leaves fp32 partials: dwp [G][4 CH][128] (per source group, K1 row order) and part [P][2][128] (per consumer
+// CTA: d gamma_in, d beta_in).  This kernel sums them in a fixed order (bit-identical replays), undoes the K1 row order and writes
+//   d W_l, d W_lg, d W_r, d W_rg   [CH, 128] bf16 or fp32, through the strides of the parameter they belong to (the bidirectional module
+//                                  stores
 //                                   them [in, out]: a gradient with the same strides is taken over by autograd, not copied),
 //   d gamma_in, d beta_in          [128] bf16 or fp32 (the parameter's dtype).
 // One warp per output row (4 CH rows) plus one warp per LayerNorm vector.  It replaces the sums, the row gathers and the dtype casts that
@@ -16,7 +17,8 @@ namespace a100 {
 struct FinalizeParams {
   const float* dwp;               // [G][4 CH][128]
   const float* part;              // [P][2][128]
-  void* w[4];                     // outputs (bf16 or fp32, one dtype for the four), in the order of the parameters: W_l, W_lg, W_r, W_rg ([CH, 128] through rs / ks)
+  void* w[4];                     // outputs (bf16 or fp32, one dtype for the four), in the order of
+                                  // the parameters: W_l, W_lg, W_r, W_rg ([CH, 128] through rs / ks)
   int rs[4], ks[4];               // element strides of each output: output channel, input channel
   void* ln[2];                    // d gamma_in, d beta_in [128]
   int w_f32;                      // 1: the four weight gradients are fp32 (fp32 master parameters), 0: bf16
@@ -27,7 +29,8 @@ struct FinalizeParams {
 __global__ void __launch_bounds__(256) finalize_kernel(const FinalizeParams p) {
   const int item = (int)(blockIdx.x * 8 + (threadIdx.x >> 5)), lane = threadIdx.x & 31, CH = p.CH;
   if (item < 4 * CH) {
-    // output (k, oc): k = 0 W_l, 1 W_lg, 2 W_r, 3 W_rg  ->  K1 row r = 64 step + 16 nw + n, plane channel 32 step + 8 nw + (n % 8), gate rows n < 8
+    // output (k, oc): k = 0 W_l, 1 W_lg, 2 W_r, 3 W_rg  ->  K1 row r = 64 step
+    // + 16 nw + n, plane channel 32 step + 8 nw + (n % 8), gate rows n < 8
     const int k = item / CH, oc = item - k * CH;
     const int ocf = oc + ((k >> 1) ? CH : 0);
     const int r = 64 * (ocf >> 5) + 16 * ((ocf & 31) >> 3) + ((k & 1) ? 0 : 8) + (ocf & 7);

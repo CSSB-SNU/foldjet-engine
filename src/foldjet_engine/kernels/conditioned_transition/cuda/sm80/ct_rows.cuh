@@ -1,11 +1,13 @@
-// ct_rows.cuh -- the row passes of the ConditionedTransition tail on A100 (sm_80): the SwiGLU and the output gate with its residual, forward and backward.  The GEMMs between
-// them are cuBLAS; the AdaLN in front of the tail is ``kernels/adaln/cuda/sm80``.
+// ct_rows.cuh -- the row passes of the ConditionedTransition tail on A100 (sm_80): the SwiGLU and the output gate with its residual,
+// forward and backward.  The GEMMs between them are cuBLAS; the AdaLN in front of the tail is ``kernels/adaln/cuda/sm80``.
 //
-//   h = silu(a) b,  [a | b] = xa [Wa; Wb]^T                  swiglu_fwd / swiglu_bwd (the backward recomputes h for the weight gradient of the squeeze)
+//   h = silu(a) b,  [a | b] = xa [Wa; Wb]^T                  swiglu_fwd / swiglu_bwd (the backward recomputes h for the weight gradient of
+//                                                            the squeeze)
 //   h = silu(a) b u, [a | b | u] = xa [Wa; Wb; Wu]^T         swiglu_up_fwd (Boltz-2's up-gated transition, inference)
 //   y = x + sigmoid(g) z,  g = cond Wsc^T + bsc, z = h Ws^T   gate_res_fwd (x optional: the update alone) / gate_res_bwd
 //
-// Elementwise passes are flat (a thread owns 4 consecutive columns); the column sums of the gate backward leave a block as one row of a [blocks, d] fp32 partial buffer.
+// Elementwise passes are flat (a thread owns 4 consecutive columns); the column sums
+// of the gate backward leave a block as one row of a [blocks, d] fp32 partial buffer.
 #pragma once
 #include "adaln_common.cuh"
 
@@ -34,7 +36,8 @@ __global__ void __launch_bounds__(256) swiglu_up_fwd_kernel(const T* __restrict_
   }
 }
 
-// h = silu(a) b: da = dh b s (1 + a (1 - s)), db = dh a s with s = sigmoid(a); DAB [M, 2N] = [da | db]; H [M, N] = h is written for the squeeze's weight gradient
+// h = silu(a) b: da = dh b s (1 + a (1 - s)), db = dh a s with s = sigmoid(a); DAB
+// [M, 2N] = [da | db]; H [M, N] = h is written for the squeeze's weight gradient
 template <typename T>
 __global__ void __launch_bounds__(256) swiglu_bwd_kernel(const T* __restrict__ DH, const T* __restrict__ AB, long sab, T* __restrict__ DAB, T* __restrict__ H, long M,
                                                          int N4) {
@@ -62,7 +65,8 @@ __global__ void __launch_bounds__(256) gate_res_fwd_kernel(const T* __restrict__
   }
 }
 
-// dz = sigmoid(g) dy, dg = dy z s (1 - s) (both stored in T: the operands of the GEMMs), the column sums of dg (fp32, unrounded) -> PB [blocks, d]
+// dz = sigmoid(g) dy, dg = dy z s (1 - s) (both stored in T: the operands
+// of the GEMMs), the column sums of dg (fp32, unrounded) -> PB [blocks, d]
 template <int NT, int R, typename T>
 __global__ void __launch_bounds__(NT * R) gate_res_bwd_kernel(const T* __restrict__ DY, const T* __restrict__ Z, const T* __restrict__ G, T* __restrict__ DZ, T* __restrict__ DG,
                                                               float* __restrict__ PB, long M) {

@@ -1,17 +1,22 @@
 // msg_bwd_sm80.cuh -- the backward of the fused hidden-message reduction on A100 (sm_80): everything of it but the weight-gradient GEMM.
 //
-//   per 16-row tile (rows of one group), replaying the forward:   a = bf16(gelu(P))   projected = bf16(a W^T + bias)                            (recomputed: nothing was saved)
+//   per 16-row tile (rows of one group), replaying the forward:   a = bf16(gelu(P))   projected = bf16(a W^T + bias)
+//                                                                                     (recomputed: nothing was saved)
 //   gh = bf16(g[group, o] mask[n] / scale)     dproj = bf16(float(gh) gelu'(projected))     db += dproj
-//   dX = bf16(dproj W)   dP = bf16(float(dX) gelu'(P))                                                                                          (the gradient of the preactivation)
+//   dX = bf16(dproj W)   dP = bf16(float(dX) gelu'(P))
+//                        (the gradient of the preactivation)
 //
-// and it writes dP, a and dproj ([rows, 128] bf16) so that dW = dproj^T a is ONE cuBLAS GEMM over the rows (the integration chunks the rows to bound the two temporaries).  The bias gradient is summed
-// in registers (fp32, a fixed order), per CTA, and written as one partial row per CTA: a small deterministic reduction finishes it (no atomics anywhere).
+// and it writes dP, a and dproj ([rows, 128] bf16) so that dW = dproj^T a is ONE cuBLAS GEMM over the rows (the integration chunks the rows
+// to bound the two temporaries).  The bias gradient is summed in registers (fp32, a fixed order), per CTA, and written as one partial row
+// per CTA: a small deterministic reduction finishes it (no atomics anywhere).
 //
-// The two GEMMs use opposite orientations so no fragment ever crosses lanes through shuffles: the replay GEMM is run transposed (A = W from shared memory, B = the GELU'd activation tile in registers: C^T [o][n],
-// the layout of the forward kernel), its epilogue (bias, gelu', the mask and group gradient: per o and per n) writes dproj^T [o][n] to a small shared tile (STS.32 pairs along n), and ldmatrix.trans reads it back
-// as the A fragments of dX = dproj W (m = n, k = o; B = W through ldmatrix.trans), the same tile stored as the dproj output.  gelu'(P) needs the raw P: the 32 registers of the tile's fragments stay live.
-// Register budget (it spilled at 168 registers): the group gradient is re-read from L1 where it is used, the bias gradient is a reduce-scatter over the quad into 4 persistent registers, and dX is computed in
-// two halves of 64 input channels (32 accumulators live at a time instead of 64).
+// The two GEMMs use opposite orientations so no fragment ever crosses lanes through shuffles: the replay GEMM is run transposed (A = W from
+// shared memory, B = the GELU'd activation tile in registers: C^T [o][n], the layout of the forward kernel), its epilogue (bias, gelu', the
+// mask and group gradient: per o and per n) writes dproj^T [o][n] to a small shared tile (STS.32 pairs along n), and ldmatrix.trans reads
+// it back as the A fragments of dX = dproj W (m = n, k = o; B = W through ldmatrix.trans), the same tile stored as the dproj output.
+// gelu'(P) needs the raw P: the 32 registers of the tile's fragments stay live. Register budget (it spilled at 168 registers): the group
+// gradient is re-read from L1 where it is used, the bias gradient is a reduce-scatter over the quad into 4 persistent
+// registers, and dX is computed in two halves of 64 input channels (32 accumulators live at a time instead of 64).
 #pragma once
 #include "mpnn_common.cuh"
 
@@ -32,8 +37,10 @@ struct MsgBwdParams {
 };
 
 #ifndef MP_BWD_STAGE
-#define MP_BWD_STAGE 0           // 1: the three outputs (a, dproj, dP) leave through a shared staging tile as 16-byte stores (a store from the fragment layout is 4 bytes per lane: 8 rows x 16 B per instruction).
-                                 // Measured on the A100: 1383 us instead of 1314 us at 16384 groups (the extra shared-memory traffic and the 10 instead of 12 warps cost more than the wider stores save): off.
+#define MP_BWD_STAGE 0           // 1: the three outputs (a, dproj, dP) leave through a shared staging tile as 16-byte stores (a store from
+                                 // the fragment layout is 4 bytes per lane: 8 rows x 16 B per instruction). Measured on the A100: 1383 us
+                                 // instead of 1314 us at 16384 groups (the extra shared-memory traffic and
+                                 // the 10 instead of 12 warps cost more than the wider stores save): off.
 #endif
 #if defined(MWE_SM120) && !defined(MP_BWD_NW)
 #define MP_BWD_NW 8              // RTX 5090 (sm_120a): 99 KB of shared memory a block -- 33 KB + 8 x 8.1 KB (12 warps need 130 KB)
@@ -42,7 +49,8 @@ struct MsgBwdParams {
 #define MP_BWD_NW (MP_BWD_STAGE ? 10 : 12)
 #endif
 #ifndef MP_BWD_RELOAD
-#define MP_BWD_RELOAD 1          // 1: the raw P fragments are not kept in registers through the replay GEMM: the tile stays in shared memory and is read again for the dX epilogue
+#define MP_BWD_RELOAD 1          // 1: the raw P fragments are not kept in registers through the replay GEMM:
+                                 // the tile stays in shared memory and is read again for the dX epilogue
 #endif
 
 struct MsgBwdCfg {
@@ -82,7 +90,8 @@ __global__ void __launch_bounds__(MsgBwdCfg::NTHR, MsgBwdCfg::MINB) msg_bwd_kern
   const uint32_t tb = sb + C::W_BYTES + 512 + warp * C::WSTRIDE;      // the P tile; then the dproj^T tile at tb + TILE; then the mask
   const uint32_t dpt = tb + C::TILE, mkb = dpt + C::DPT, stgb = mkb + 128;
   const bf* sbias = reinterpret_cast<const bf*>(smem_raw + C::W_BYTES);
-  // the staging tile [16 rows][256 B] (swizzled like the P tile) -> `chunks` 16-byte stores per lane of rows 0 .. 15, columns gran0 .. gran0 + width - 1 of 16-byte granules (width 16: whole rows, 8 per lane; 8: half rows)
+  // the staging tile [16 rows][256 B] (swizzled like the P tile) -> `chunks` 16-byte stores per lane of rows 0 ..
+  // 15, columns gran0 .. gran0 + width - 1 of 16-byte granules (width 16: whole rows, 8 per lane; 8: half rows)
   auto flush = [&](bf* dst, int gran0, int width) {
     const int per_row = width, n = 16 * width / 32;
 #pragma unroll
@@ -116,7 +125,8 @@ __global__ void __launch_bounds__(MsgBwdCfg::NTHR, MsgBwdCfg::MINB) msg_bwd_kern
   if (ntiles > 0) issue(0);
   cp_async_commit();
 
-  // the bias gradient: after a tile's quad reduce-scatter lane q4 holds the sums of indices idx = base .. base + 3 (idx = 2 m + h <-> o = 16 m + g8 + 8 h), base = (q4 >> 1) * 8 + (q4 & 1) * 4
+  // the bias gradient: after a tile's quad reduce-scatter lane q4 holds the sums of indices idx =
+  // base .. base + 3 (idx = 2 m + h <-> o = 16 m + g8 + 8 h), base = (q4 >> 1) * 8 + (q4 & 1) * 4
   float dbp[4] = {0.f, 0.f, 0.f, 0.f};
   const bool hi2 = (q4 & 2) != 0, hi1 = (q4 & 1) != 0;
   for (int64_t k = 0; k < ntiles; ++k) {
@@ -125,7 +135,8 @@ __global__ void __launch_bounds__(MsgBwdCfg::NTHR, MsgBwdCfg::MINB) msg_bwd_kern
     cp_async_wait<0>();
     __syncwarp();
 #if !MP_BWD_RELOAD
-    uint32_t praw[8][4];                                             // the raw preactivation, B-fragment layout (n = g8 + 8 h, channels 16 s + 8 b + 2 q4 (+1)) = praw[s][2 h + b]
+    uint32_t praw[8][4];                                             // the raw preactivation, B-fragment layout (n = g8 + 8
+                                                                     // h, channels 16 s + 8 b + 2 q4 (+1)) = praw[s][2 h + b]
 #pragma unroll
     for (int s = 0; s < 8; ++s) ldsm_x4(praw[s], bbase + ((((2 * s + gb) ^ x7)) << 4));
 #endif
@@ -170,7 +181,8 @@ __global__ void __launch_bounds__(MsgBwdCfg::NTHR, MsgBwdCfg::MINB) msg_bwd_kern
 
       // ---- replay GEMM (transposed) and its epilogue: dproj^T[o][n] -> the shared tile
 #pragma unroll
-      for (int mp = 0; mp < 4; ++mp) {                                // two output m-tiles at a time: four independent accumulator chains per k step
+      for (int mp = 0; mp < 4; ++mp) {                                // two output m-tiles at a time: four
+                                                                      // independent accumulator chains per k step
         float acc[2][2][4];
 #pragma unroll
         for (int u = 0; u < 2; ++u)
@@ -197,7 +209,8 @@ __global__ void __launch_bounds__(MsgBwdCfg::NTHR, MsgBwdCfg::MINB) msg_bwd_kern
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
               const uint32_t pr = pack_bf16(acc[u][j][2 * h] + b, acc[u][j][2 * h + 1] + b);             // projected
-              // g mask / scale stays fp32 into the GELU derivative (the Triton path rounds it to bf16 first: one rounding fewer, and the product is rounded once, to bf16)
+              // g mask / scale stays fp32 into the GELU derivative (the Triton path rounds it
+              // to bf16 first: one rounding fewer, and the product is rounded once, to bf16)
               const uint32_t dp = pack_bf16(gg * mks[j][0] * gelu_grad_f(bf16lo(pr)), gg * mks[j][1] * gelu_grad_f(bf16hi(pr)));
               s2 += bf16lo(dp) + bf16hi(dp);
               sts32(dpt + dpt_swz(o, j) + 4 * q4, dp);
@@ -223,7 +236,8 @@ __global__ void __launch_bounds__(MsgBwdCfg::NTHR, MsgBwdCfg::MINB) msg_bwd_kern
     }
     __syncwarp();
 
-    // ---- dX = dproj W (m = n, k = o, N = i), two halves of 64 input channels; the A fragments are the transposed read of the dproj^T tile, which are also dproj's rows for the output
+    // ---- dX = dproj W (m = n, k = o, N = i), two halves of 64 input channels; the A fragments
+    // are the transposed read of the dproj^T tile, which are also dproj's rows for the output
 #define MP_STR_(x) #x
 #define MP_XSTR_(x) MP_STR_(x)
 #define MP_PRAGMA(x) _Pragma(MP_XSTR_(x))
@@ -268,7 +282,8 @@ __global__ void __launch_bounds__(MsgBwdCfg::NTHR, MsgBwdCfg::MINB) msg_bwd_kern
       }
 #endif
 #if MP_BWD_RELOAD
-      uint32_t praw[4][4];                                           // the raw fragments of this half's 4 channel steps s = 4 half .. 4 half + 3 (praw[s - 4 half][2 h + b])
+      uint32_t praw[4][4];                                           // the raw fragments of this half's 4 channel steps s
+                                                                     // = 4 half .. 4 half + 3 (praw[s - 4 half][2 h + b])
 #pragma unroll
       for (int ss = 0; ss < 4; ++ss) ldsm_x4(praw[ss], bbase + ((((2 * (4 * half + ss) + gb) ^ x7)) << 4));
       if (half == 1) {                                               // the tile is dead: the next one may land in its place

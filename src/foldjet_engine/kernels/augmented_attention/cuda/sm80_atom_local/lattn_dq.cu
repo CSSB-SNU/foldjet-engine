@@ -2,9 +2,10 @@
 //
 //   P = exp2(S - LSE)    dP = dO V^T    dS = P (dP - D)    dQ = dS K / sqrt(32)     (bf16 into dq[row, h * 32 + d], row stride ldd)
 //
-// dbias partials: dS summed over the samples a CTA visits (the two sample slots add through shared memory at the end) -> dbp[z][h][w][32][128] fp32,
-// the sum over z is the caller's (local_bias_bwd). Same CTA structure as lattn_fwd.cu: (window, head, sample chunk), 4 warps = 2 samples x 2 query tiles, the window's bias (log2 units, key mask folded in)
-// in shared memory, one stage of 2 samples (q | K | V | dO), per-thread precomputed cp.async offsets; 58 KB: two CTAs per SM.
+// dbias partials: dS summed over the samples a CTA visits (the two sample slots add through shared memory at the end) ->
+// dbp[z][h][w][32][128] fp32, the sum over z is the caller's (local_bias_bwd). Same CTA structure as lattn_fwd.cu: (window, head, sample
+// chunk), 4 warps = 2 samples x 2 query tiles, the window's bias (log2 units, key mask folded in) in shared memory, one stage of 2 samples
+// (q | K | V | dO), per-thread precomputed cp.async offsets; 58 KB: two CTAs per SM.
 // SPDX-License-Identifier: Apache-2.0
 #include "local.cuh"
 #ifndef ATT_PF

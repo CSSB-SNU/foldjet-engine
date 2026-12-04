@@ -1,9 +1,11 @@
-// mlp.cuh -- the ProteinMPNN edge-message MLP on the A100 (sm_80): update = rn(rn(gelu(rn(gelu(x) Wh^T + bh))) Wo^T + bo), both products in one kernel (the tail's layers 2 and 3 without
-// the gathers, dropout, residual and LayerNorm), and its backward: G2 = rn(rn(go Wo) gelu'(hid)), grad_x = rn(rn(G2 Wh) gelu'(x)) (the Triton path's and the bf16 autograd chain's rounding of the product before the derivative), the weight gradients from dw.cuh (jobs: (go, hid) -> dWo and
-// (G2, x) -> dWh).  ``hid`` is the "compute" policy's saved projection; with RECOMP the backward kernel recomputes it from x (the "memory" policy: nothing but the input is kept).
+// mlp.cuh -- the ProteinMPNN edge-message MLP on the A100 (sm_80): update = rn(rn(gelu(rn(gelu(x) Wh^T + bh))) Wo^T + bo), both products in
+// one kernel (the tail's layers 2 and 3 without the gathers, dropout, residual and LayerNorm), and its backward: G2 = rn(rn(go Wo)
+// gelu'(hid)), grad_x = rn(rn(G2 Wh) gelu'(x)) (the Triton path's and the bf16 autograd chain's rounding of the product before the
+// derivative), the weight gradients from dw.cuh (jobs: (go, hid) -> dWo and (G2, x) -> dWh).  ``hid`` is the "compute" policy's
+// saved projection; with RECOMP the backward kernel recomputes it from x (the "memory" policy: nothing but the input is kept).
 //
-// The structure is tail_fwd.cuh / tail_bwd.cuh's: resident weight images (forward: Wh | Wo; backward: Wo^T | Wh^T | Wh), a warp = 16 rows, 16-byte vectors straight into the fragments,
-// two halves of 64 output channels per product.
+// The structure is tail_fwd.cuh / tail_bwd.cuh's: resident weight images (forward: Wh | Wo; backward: Wo^T | Wh^T | Wh), a warp = 16 rows,
+// 16-byte vectors straight into the fragments, two halves of 64 output channels per product.
 #pragma once
 #include "tail_fwd.cuh"
 

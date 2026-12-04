@@ -1,5 +1,5 @@
 // tdt_pair32_sm100.cu -- fp32 (kind::tf32) GEMM on a CTA PAIR (cta_group::2) for the token DiT's few-row fp32 inference steps, sm_100a
-// (round 3 part 9, 2026-11-18). C[M, N] = A[M, K] W[N, K]^T with a row-local epilogue, fp32 operands (the tensor cores read the TF32
+// C[M, N] = A[M, K] W[N, K]^T with a row-local epilogue, fp32 operands (the tensor cores read the TF32
 // bits of each value, as cuBLAS's TF32 kernels do), fp32 accumulation.
 //
 // One 2-CTA cluster per (row tile of 2 HR rows, N chunk of 2 NH weight rows). CTA r loads rows [HR r, HR r + HR) of the tile's A and
@@ -10,7 +10,7 @@
 //     the leader's NH weight rows' columns, lanes 64-127 the peer's (same rows, same column addresses); NH tensor-memory columns.
 //   HR 128 (M = 256 pair): CTA r holds its 128 rows x the whole N (columns [0, NH) the leader's half, [NH, 2 NH) the peer's).
 // Operand boxes: 3-D TMA (32 fp32 of K, rows, KBX K-blocks), KBX K-blocks per box and ring stage -- the per-SM BOX rate, not the bytes,
-// paces these small-M kernels (Transition part 14), so a stage is one A box + one W box. Lane s of the producer warp issues ring stage s;
+// paces these small-M kernels (Transition), so a stage is one A box + one W box. Lane s of the producer warp issues ring stage s;
 // the weight boxes of the first ring round are issued before griddepcontrol.wait (they do not depend on the previous kernel).
 //
 // EPI 0  out[:, n] = acc + bias[n] (bias may be null); columns n < rnac rounded to TF32 (cvt.rna: the TF32 attention core's operands)

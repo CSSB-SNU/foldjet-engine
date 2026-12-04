@@ -20,6 +20,8 @@ the pair output is cut back. A batch of MSA stacks runs one stack at a time. bf1
 The kernels and their measurements come from the B200 branch (``origin/b200/ladder-final``: ``docs/gpus/b200/opm/opm.md``).
 """
 
+# history: docs/version_history/kernels.integrations.opm_sm100.md
+
 from __future__ import annotations
 
 import warnings
@@ -169,8 +171,7 @@ def _flat_numel(ps: list[torch.Tensor]) -> int:
 
 def _counts(bits: torch.Tensor, dmin: float, doff: float) -> torch.Tensor:
     """The pair divisor table [N, N] fp32 max(n, dmin) + doff off the prologue's bit rows (`opm_norm`: the exact popcount, then one fp32
-    add of the offset): (1, 0) the clamp at 1, (0, ``count_offset``) AlphaFold 3's n + offset. (Until 2026-11-17 the count_offset table
-    came from a cuBLAS GEMM of the mask + clamp / add: three launches more, the same fp32 values.)"""
+    add of the offset): (1, 0) the clamp at 1, (0, ``count_offset``) AlphaFold 3's n + offset."""
     return _ext().opm_norm(bits, float(dmin), float(doff))
 
 
@@ -274,13 +275,13 @@ def _forward(args: list[torch.Tensor], eps: float, after: bool, dmin: float, dof
 
 #: Inference at c_z 128 (d_hidden 32): the outer product and the projection in ONE kernel (`opm_fused_infer`, `opm_fused_sm100<128>`:
 #: the grouped product [(i, c), (j, e)] never reaches HBM, the counts are popcounts of the prologue's bit rows) where it measured faster
-#: than cuBLAS + the count table + the epilogue (B200, GPU 1, CUDA graph, L2 flushed, 2026-11-17; module, fused / unfused, min of 3):
+#: than cuBLAS + the count table + the epilogue (B200, CUDA graph, L2 flushed; module, fused / unfused, min of 3):
 #: S384 0.77-0.89 at every N (the fused kernel pads the depth to 128, the unfused path to 256: a third of the product is padding), S512
 #: 0.93-0.98 from N 512 (1.01 at N 256); S1024 / S2048 0.97-1.17, run to run unstable (the fused mainloop's long-K gap): not served.
 #: Only the clamp-1 divisor (no ``count_offset``), no interchain mask.
 _FUSED_OFF = [False]  # A / B switch for measurements
 #: The depth every path pads to: 128 (every sm_100a kernel takes S % 128; 256 was the H100 integration's multiple, a third of the work
-#: padding at depth 384). Measured against 256 at S 384 (2026-11-17): inference 0.88-0.91, training 0.84-0.98 (L 128-768), the same
+#: padding at depth 384). Measured against 256 at S 384: inference 0.88-0.91, training 0.84-0.98 (L 128-768), the same
 #: outputs (bitwise in inference; gradients within 7e-7 relative: the fp32 sums over fewer padded rows). A / B switch.
 _S_ALIGN = [128]
 

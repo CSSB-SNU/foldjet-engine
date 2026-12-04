@@ -7,8 +7,8 @@
 #include <stdint.h>
 
 #define DEVI __device__ __forceinline__
-// the backward row kernels' column sums (bias / LayerNorm-weight gradients): one partial row of COLS_STRIDE floats per CTA, summed in a fixed
-// order by the caller (b200_atom.ColSums) -- the float atomics into one vector were not run-to-run deterministic
+// the backward row kernels' column sums (bias / LayerNorm-weight gradients): one partial row of COLS_STRIDE floats per CTA, summed in a
+// fixed order by the caller (b200_atom.ColSums) -- the float atomics into one vector were not run-to-run deterministic
 #define COLS_STRIDE 1024
 
 namespace s100 {
@@ -24,8 +24,9 @@ DEVI float bf16hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 DEVI float2 h2f2(uint32_t v) { float2 r; asm("{ .reg .f16 l, h; mov.b32 {l, h}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h; }" : "=f"(r.x), "=f"(r.y) : "r"(v)); return r; }
 // math::sigmoid of the Anthropic kit, exactly as the sm_90a kernels evaluate it: rcp.approx(1 + ex2.approx(-a log2 e))
 // 2^x on the FMA pipe (no MUFU): x = n + f with n = round(x), f in [-0.5, 0.5], 2^f by a degree-6 fit (max relative error 1.9e-9
-// before rounding; measured 7.9e-8 in fp32 against ex2.approx's 1.4e-7), exponent added in the integer domain. x is clamped to [-125, 125], where 1 + 2^x and its
-// reciprocal behave exactly as with ex2.approx.ftz for the sigmoid (both ends round to 1 or to a value below bf16 resolution).
+// before rounding; measured 7.9e-8 in fp32 against ex2.approx's 1.4e-7), exponent added in the integer domain. x is clamped to [-125, 125],
+// where 1 + 2^x and its reciprocal behave exactly as with ex2.approx.ftz for the sigmoid (both ends round to 1 or to a value below bf16
+// resolution).
 DEVI float ex2_poly(float x) {
   x = fminf(fmaxf(x, -125.f), 125.f);
   const float j = __fadd_rn(x, 12582912.f);                  // 1.5 * 2^23: round(x) lands in the low mantissa bits
@@ -38,8 +39,8 @@ DEVI float ex2_poly(float x) {
   p = fmaf(p, f, 1.0f);
   return __int_as_float(__float_as_int(p) + (__float_as_int(j) << 23));
 }
-// 1/d on the FMA pipe: bit-trick seed (relative error <= ~12 %) three Newton steps r <- r (2 - d r) (error squares each step) and a residual correction, for
-// the sigmoid's denominator d = 1 + 2^x in [1, 2^125]
+// 1/d on the FMA pipe: bit-trick seed (relative error <= ~12 %) three Newton steps r <- r (2 - d r) (error squares each step) and a
+// residual correction, for the sigmoid's denominator d = 1 + 2^x in [1, 2^125]
 DEVI float rcp_nr(float d) {
   float r = __int_as_float(0x7EF311C3 - __float_as_int(d));
   r = r * fmaf(-d, r, 2.f);

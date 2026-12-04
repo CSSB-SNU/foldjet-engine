@@ -3,7 +3,7 @@
 A replay runs the graph's branches concurrently; a step captured on one stream is a chain, every kernel after the one before it. The
 bias-only token DiT has two parts that read nothing of each other until the attention core -- the pair part (pair LayerNorm + bias
 projection + softmax, and its backward) and the conditioning / single part -- so a capturing step forks the pair part onto a stream of
-its own and joins it where its result is first read (2026-11-17, docs/b200/bias-only.md).
+its own and joins it where its result is first read (docs/b200/bias-only.md).
 
 Rules of use (the allocator keys its free blocks by stream, so a block freed and reused on ONE stream is ordered by that stream):
 
@@ -14,6 +14,8 @@ Rules of use (the allocator keys its free blocks by stream, so a block freed and
 
 Eager calls (no capture) and the other cards never fork: ``fork`` returns None and ``on(None)`` / ``join(.., None)`` do nothing.
 """
+
+# history: docs/version_history/kernels.bias_only_dit.cuda.side.md
 
 from __future__ import annotations
 

@@ -1,17 +1,18 @@
-// apb_rows_sm100.cu -- the B200 (sm_100) build of AttentionPairBias's row / pair extension (2026-11-17): the shared source apb_rows.cu
+// apb_rows_sm100.cu -- the B200 (sm_100) build of AttentionPairBias's row / pair extension: the shared source apb_rows.cu
 // (compiled unchanged for H100) plus B200-only passes. Only the sm_100 build compiles this file (apb/__init__.py ``_ext("100")``), so the
 // H100 extension, its source and its key are untouched. The shared file's module body is kept (its PYBIND11_MODULE renamed into a plain
 // function, called from this file's module, which then adds the B200 entry points).
 //
 //   prep_dp   ``prep`` for any pair width dp (128 / 256 / 384 / 512) in ONE launch: W q | k | v | g, its bias, Wo, and Wf / Wb over all dp
-//             columns (the wide pair's Wf / Wb were three to four torch launches after ``prep``). The same arithmetic as ``prep`` per element
+//             columns (the wide pair's Wf / Wb were three to four torch launches after ``prep``). The same arithmetic as ``prep`` per
+//             element
 //             (each parameter rounded to bf16 first, then scaled), so fp32 masters go in as they are: no cast launches.
 // SPDX-License-Identifier: Apache-2.0
 #include <torch/extension.h>
 #pragma push_macro("PYBIND11_MODULE")
 #undef PYBIND11_MODULE
 #define PYBIND11_MODULE(name, variable) static void apb_shared_defs(pybind11::module_& variable)
-// SM reserve (2026-11-17): the pair passes fill every SM (their rings take the SM's shared memory / thread slots), so a kernel launched
+// SM reserve: the pair passes fill every SM (their rings take the SM's shared memory / thread slots), so a kernel launched
 // beside them on another stream (the q | k | v | g GEMM, the backward's row passes) sat queued until they ended. ``sm_reserve(k)`` makes
 // every grid this extension sizes by the SM count leave k SMs free (the shared source reads the count through cudaDeviceGetAttribute,
 // wrapped here; the shared file itself is untouched). The caller sets it around the launches it wants to share the card and resets it.
@@ -26,7 +27,7 @@ static inline cudaError_t apb_dev_attr(int* v, cudaDeviceAttr a, int d) {
 #include "apb_rows.cu"
 #pragma pop_macro("PYBIND11_MODULE")
 #undef cudaDeviceGetAttribute
-// PDL (2026-11-17, v20; v21: the hook moved out of the shared apb_rows.cu): B200 kernels open with APB_PDL_ENTRY -- griddepcontrol.wait
+// PDL (the hook lives here, not in the shared apb_rows.cu): B200 kernels open with APB_PDL_ENTRY -- griddepcontrol.wait
 // (they read nothing before it), then let their own programmatic dependents be scheduled; launched plainly both are no-ops. The B200
 // launchers below (``pdl_go``) start them as programmatic dependents of the previous kernel on the stream while ``pdl(1)`` is set. The
 // shared row kernels' PDL forms (*_pk) are B200 copies in apb_rows_pdl_sm100.cuh.
@@ -36,7 +37,7 @@ static inline cudaError_t apb_dev_attr(int* v, cudaDeviceAttr a, int d) {
 
 namespace {
 
-// PDL launches (2026-11-17, v20): ``pdl(1)`` makes the launchers below start their kernel as a programmatic dependent of the previous kernel
+// PDL launches: ``pdl(1)`` makes the launchers below start their kernel as a programmatic dependent of the previous kernel
 // on the stream (its griddepcontrol.wait, APB_PDL_ENTRY, holds every read); ``pdl(0)``: plain launches (the same kernels and values).
 int g_pdl = 0;
 template <typename... KA, typename... A>
@@ -53,8 +54,8 @@ void pdl_go(void (*k)(KA...), unsigned grid, unsigned block, size_t smem, A... a
   cfg.numAttrs = g_pdl ? 1 : 0;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, a...));
 }
-// the shared row launchers' B200 forms through pdl_go (the same kernels, grids and arguments as apb_rows.cu gate_rows / gate_bwd / qkv_bwd /
-// ln_bwd / ln_rows; bf16 activations)
+// the shared row launchers' B200 forms through pdl_go (the same kernels, grids and arguments as apb_rows.cu gate_rows / gate_bwd / qkv_bwd
+// / ln_bwd / ln_rows; bf16 activations)
 void gate_rows_p(at::Tensor o, at::Tensor qkvg, at::Tensor og) {
   const int64_t M = o.size(0), W = o.size(1);
   chk(o, at::kFloat, "o"); chk(qkvg, at::kBFloat16, "qkvg"); chk(og, at::kBFloat16, "og");
@@ -246,10 +247,11 @@ void prep_ln(at::Tensor wq, at::Tensor bq, at::Tensor wk, at::Tensor wv, at::Ten
 // (mma.sync m16n8k8: x^ = (x - mean) rstd and Wf rounded to TF32 to nearest, fp32 sums -- the reference's own TF32 Linear) instead of
 // fp32 FMAs and lane shuffles. The fp32 pass was issue-bound (shuffle reduce-scatters, 18 FMAs per element: 1.8-2.3 TB/s at L 512).
 // Persistent, one block per SM (6-8 warps); a tile is TK consecutive keys of one query row (TK DPW 4 bytes = 48-64 KB, contiguous),
-// brought by DPW / 32 TMA boxes of 32 columns in the 128-B swizzle (conflict-free fragment reads), 3 stages (2 at 512). Warp w takes the 16-row group
-// w % RG of the tile and the 128-column slice w / RG (RG x KS = 8 warps, 6 at 384): it reads its 64 values into registers once, the row statistics
-// are sums about a pivot (the row's first value) combined over the slices in a fixed order, then the MMAs over its slice; the slices'
-// partial products are added in slice order (deterministic). Each tile's planes are staged and leave in 16-byte stores per head row.
+// brought by DPW / 32 TMA boxes of 32 columns in the 128-B swizzle (conflict-free fragment reads), 3 stages (2 at 512). Warp w takes the
+// 16-row group w % RG of the tile and the 128-column slice w / RG (RG x KS = 8 warps, 6 at 384): it reads its 64 values into registers
+// once, the row statistics are sums about a pivot (the row's first value) combined over the slices in a fixed order, then the MMAs over its
+// slice; the slices' partial products are added in slice order (deterministic). Each tile's planes are staged and leave in 16-byte stores
+// per head row.
 template <int DPW> constexpr int tc_rows() { return DPW <= 128 ? 128 : DPW <= 256 ? 64 : 32; }
 template <int DPW> constexpr int tc_warps() { return (tc_rows<DPW>() / 16) * (DPW / 128); }   // row groups x 128-column slices (6 at 384)
 template <int DPW> constexpr int tc_st() { return DPW >= 512 ? 2 : 3; }             // stages (512: 3 x 64 KB do not fit beside Wf)
@@ -280,7 +282,8 @@ __global__ void __launch_bounds__(256, 1) pair_bias32_tc_k(const __grid_constant
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   float* wsm = reinterpret_cast<float*>(smem + TC_ST * TB);                 // [NHP][WS] TF32 bit patterns
-  float* part = wsm + NHP * WS;                                             // [KS][NHP][PS] (written after a tile's first barrier, read before the next one's)
+  float* part = wsm + NHP * WS;                                             // [KS][NHP][PS] (written after a tile's
+                                                                            // first barrier, read before the next one's)
   float* sst = part + KS * NHP * PS;                                    // [KS][TK][2]: per slice (sum, sum of squares) about the pivot
   uint64_t* full = reinterpret_cast<uint64_t*>(sst + KS * TK * 2);
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
@@ -524,7 +527,8 @@ template <int NH>
 __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_wide1_k(const __grid_constant__ CUtensorMap tmz,
     const __grid_constant__ CUtensorMap tmd, const bf* __restrict__ W, const float2* __restrict__ ST, const float* __restrict__ BU,
     bf* __restrict__ DZ, float* __restrict__ AWF, float* __restrict__ AHS, int L, int dpw, int acc_stride) {
-  const int NC = dpw / DP, c0 = (int)(blockIdx.x % NC) * DP;                 // this block's chunk, its index and count among the chunk's blocks
+  const int NC = dpw / DP, c0 = (int)(blockIdx.x % NC) * DP;                 // this block's chunk, its index and
+                                                                             // count among the chunk's blocks
   const long bi = blockIdx.x / NC, gd = gridDim.x / NC;
   constexpr int NT8 = nhp<NH>() / 8, BW = NT8, BT = bwd_tile<NH>(), NSB = bwd_stages<NH>();
   constexpr int RING = NSB * BT > 8 * (NH * DP + NH) * 4 ? NSB * BT : 8 * (NH * DP + NH) * 4;
@@ -699,7 +703,8 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_wide1_k(cons
     if (acc_stride) dst[(long)blockIdx.x * acc_stride] = v;
     else atomicAdd(dst, v);
   }
-  if (acc_stride) {                                                         // block partial rows: the other chunks' columns (and, past chunk 0,
+  if (acc_stride) {                                                         // block partial rows: the other
+                                                                            // chunks' columns (and, past chunk 0,
     float* row = AWF + (long)blockIdx.x * acc_stride;                       // the head sums) of this block's row are zero
     for (int c = threadIdx.x; c < NH * dpw + NH; c += 256)
       if (c < NH * dpw ? (c % dpw) / DP != c0 / DP : c0 != 0) row[c] = 0.f;
@@ -751,13 +756,13 @@ void pair_bias_bwd_wide1(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tenso
 }
 
 // ------------------------------------------------------------------------------------------------ key-split combine (B200)
-// (from origin/b200/ladder-final apb_rows.cu, 2026-10-20; the cores built -DKSPLIT=1: sm100/attn_inf.cu)
+// (from origin/b200/ladder-final apb_rows.cu; the cores built -DKSPLIT=1: sm100/attn_inf.cu)
 // Key-split combine (the sm_100a forward cores built -DKSPLIT): row r of the [A L] rows (sample r / L, row r % L), head h. The NS
 // chunks' normalised partial o_c [NS, M, W] and partial LSE_c [NS, A, NH, L] (log2 units) merge in chunk order as
 // o = sum_c w_c o_c, w_c = 2^(LSE_c - max) / sum 2^(LSE_c' - max); LSE = max + log2(sum). A thread per four columns of a row
 // (its head's weights from the NS LSE values, which every thread of the head reads: L1 hits). Templated on NS so the NS partial
-// loads are unconditional and issue together (a runtime chunk count left them one latency each). Inference: sigmoid(g) o as bf16 over the q columns of qkvg; training: O (fp32), LSE and og = sigmoid(g) o (bf16),
-// the gate_rows pass folded in.
+// loads are unconditional and issue together (a runtime chunk count left them one latency each). Inference: sigmoid(g) o as bf16 over the q
+// columns of qkvg; training: O (fp32), LSE and og = sigmoid(g) o (bf16), the gate_rows pass folded in.
 constexpr int NSMAX = 16, CNT = 256;
 template <int NS, bool TRAIN>
 __global__ void __launch_bounds__(CNT) ksplit_combine_k(const float* __restrict__ OP, const float* __restrict__ LP, bf* __restrict__ QKVG,
@@ -841,9 +846,9 @@ void ksplit_combine(at::Tensor op, at::Tensor lp, at::Tensor qkvg, c10::optional
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ksplit_combine32 (2026-11-17, part 7): the fp32 twin of the inference combine, for sm100/attn_inf_tf32.cu -DKSPLIT=1 (one sample): the NS
-// chunks' partial o [NS, L, W] and LSE [NS, NH, L] merge in chunk order (the weights as ksplit_combine_k's), then sigmoid(g) o is written as
-// fp32 over q (q at column 0, g at column goff of the [L, ld] fp32 q | k | g rows). A thread per four columns of a row.
+// ksplit_combine32: the fp32 twin of the inference combine, for sm100/attn_inf_tf32.cu -DKSPLIT=1 (one sample): the NS
+// chunks' partial o [NS, L, W] and LSE [NS, NH, L] merge in chunk order (the weights as ksplit_combine_k's), then sigmoid(g) o is written
+// as fp32 over q (q at column 0, g at column goff of the [L, ld] fp32 q | k | g rows). A thread per four columns of a row.
 template <int NS>
 __global__ void __launch_bounds__(CNT) ksplit_combine32_k(const float* __restrict__ OP, const float* __restrict__ LP, float* __restrict__ QKG,
     int L, int W, int NH, int DHP, int ld, int goff) {
@@ -905,8 +910,8 @@ void ksplit_combine32(at::Tensor op, at::Tensor lp, at::Tensor qkg, int64_t goff
 
 // ------------------------------------------------------------------------------------------------ bias planes fix-ups, one launch (B200)
 // planes_fix: DST [H, LP, LP] = SRC [H, L, L] (+ scale * EX), `neg` on the pad keys (>= L) of the real rows, 0 in the pad query rows.
-// EX [HE, L, L] (HE = 1: shared by the heads; fp32 or bf16), natural key order; ``perm``: SRC / DST hold the TF32 core's key order (position
-// p of a group of 8 = key p - r + 4 (r % 2) + r / 2, r = p % 8), so EX is read at that key. LP == L: in place (DST == SRC).
+// EX [HE, L, L] (HE = 1: shared by the heads; fp32 or bf16), natural key order; ``perm``: SRC / DST hold the TF32 core's key order
+// (position p of a group of 8 = key p - r + 4 (r % 2) + r / 2, r = p % 8), so EX is read at that key. LP == L: in place (DST == SRC).
 // Replaces, for extra_pair_bias, the cast + (fp32: sort / gather) + add launches, and for L % 128 != 0 the padded copy of the pair.
 template <typename T, typename E>
 __global__ void __launch_bounds__(256) planes_fix_k(const T* SRC, T* DST, const E* EX, int HE, int L, int LP, float scale, float neg, int perm) {
@@ -948,13 +953,13 @@ void planes_fix(at::Tensor src, at::Tensor dst, c10::optional<at::Tensor> extra,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ------------------------------------------------------------------------------------------------ backward tail (2026-11-17, part 5)
+// ------------------------------------------------------------------------------------------------ backward tail
 // finalize_red: acc_reduce_k + finalize_k in ONE launch (the H100 runs them as two; on the B200 they were the last two launches of every
-// training step, ~3 us of launch latency each). Blocks [0, ncopy): finalize's copies (dW q | k | v | g real rows, dWo real columns), 4 values
-// a thread. [ncopy, ncopy + nra): the row-kernel columns [0, 2 D + W) (dlnw | dlnb | dbq), 32 a block, summed over rows_a in acc_reduce_k's
-// order (warp w: rows w, w + 16, ...; warp 0 adds the 16 sums in warp order). The rest: 8 pair channels c a block, dWf[h, c] for every head
-// (64 row groups g: rows g, g + 64, ..., the upper 32 groups added onto the lower, then the 32 in order), dWb = dWf ln_pair.weight,
-// dln_pair.weight[c] = sum_h dWf[h, c] Wb[h, c] in head order. Deterministic; every output written by one thread.
+// training step, ~3 us of launch latency each). Blocks [0, ncopy): finalize's copies (dW q | k | v | g real rows, dWo real columns), 4
+// values a thread. [ncopy, ncopy + nra): the row-kernel columns [0, 2 D + W) (dlnw | dlnb | dbq), 32 a block, summed over rows_a in
+// acc_reduce_k's order (warp w: rows w, w + 16, ...; warp 0 adds the 16 sums in warp order). The rest: 8 pair channels c a block, dWf[h, c]
+// for every head (64 row groups g: rows g, g + 64, ..., the upper 32 groups added onto the lower, then the 32 in order), dWb = dWf
+// ln_pair.weight, dln_pair.weight[c] = sum_h dWf[h, c] Wb[h, c] in head order. Deterministic; every output written by one thread.
 constexpr int FR_T = 512, FR_G = FR_T / 8;
 template <int NH>
 __global__ void __launch_bounds__(FR_T) finalize_red_k(const float* __restrict__ DWP, const float* __restrict__ DWO, const float* __restrict__ ACC,
@@ -985,7 +990,8 @@ __global__ void __launch_bounds__(FR_T) finalize_red_k(const float* __restrict__
     return;
   }
   bid -= ncopy;
-  if (bid < nra) {                                                          // 8 columns, 64 row groups: rows g, g + 64, ... (loads issued together)
+  if (bid < nra) {                                                          // 8 columns, 64 row groups: rows g, g
+                                                                            // + 64, ... (loads issued together)
     const int c = bid * 8 + (tid & 7), g = tid >> 3, split = 2 * D + W;
     float value = 0.f;
     if (c < split) {
@@ -1079,15 +1085,16 @@ void finalize_red(at::Tensor dwp, at::Tensor dwo, at::Tensor acc, at::Tensor wb,
                   int64_t rows_b) {
   finalize_red_impl(dwp, dwo, acc, wb, lpw, out, rows_a, rows_b, true);
 }
-// v25 (2026-11-18): finalize_red without its copy blocks -- at W == d_single (no head padding) the dW q | k | v | g rows and dWo ARE the
-// parameter gradients (the caller hands out views of the GEMM outputs); out[2], out[4..7] are not written. It reads neither dwp nor dwo, so it
-// need not wait for the dW GEMMs (the caller joins their stream after it).
+// finalize_red without its copy blocks -- at W == d_single (no head padding) the dW q | k | v | g rows and dWo ARE the
+// parameter gradients (the caller hands out views of the GEMM outputs); out[2], out[4..7] are not written. It reads neither dwp nor dwo, so
+// it need not wait for the dW GEMMs (the caller joins their stream after it).
 void finalize_red_nc(at::Tensor dwp, at::Tensor dwo, at::Tensor acc, at::Tensor wb, at::Tensor lpw, std::vector<at::Tensor> out, int64_t rows_a,
                      int64_t rows_b) {
   finalize_red_impl(dwp, dwo, acc, wb, lpw, out, rows_a, rows_b, false);
 }
-// v27: one part of finalize_red (bits: 4 dWf | dWb | dln_pair.weight from the pair backward's rows, 2 dlnw | dlnb | dbq from the row kernels', 1
-// the dW copies; copy = false: no copy blocks) -- each launched where its inputs are made (the same blocks and statements: the same bits)
+// v27: one part of finalize_red (bits: 4 dWf | dWb | dln_pair.weight from the pair backward's rows, 2 dlnw | dlnb | dbq from the row
+// kernels', 1 the dW copies; copy = false: no copy blocks) -- each launched where its inputs are made (the same blocks and statements: the
+// same bits)
 void finalize_part(at::Tensor dwp, at::Tensor dwo, at::Tensor acc, at::Tensor wb, at::Tensor lpw, std::vector<at::Tensor> out, int64_t rows_a,
                    int64_t rows_b, bool copy, int64_t parts) {
   finalize_red_impl(dwp, dwo, acc, wb, lpw, out, rows_a, rows_b, copy, (int)parts);
@@ -1134,7 +1141,7 @@ void gate_bwd2(at::Tensor dog, at::Tensor o, at::Tensor qkvg, at::Tensor dob, at
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ------------------------------------------------------------------------------------------------ fused inference front (2026-11-17, part 6)
+// ------------------------------------------------------------------------------------------------ fused inference front
 // inf_front_k: LayerNorm(single) + the q | k | v | g GEMM + the pair -> bias pass of the bf16 inference step in ONE launch, with roles (the
 // three are independent: the GEMM reads the packed weights, the pair pass Wf; neither reads the other's output). Blocks [0, G): GEMM tiles
 // of S1_BM rows x S1_BN qkvg columns -- the tile's weight rows go to shared memory by bulk copies (one per row: one round trip), the
@@ -1194,7 +1201,7 @@ __device__ __forceinline__ void s1_gemm(int tile, const bf* __restrict__ X, cons
   if (!tmw) Bs = As + S1_BM * LD;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   uint64_t* bar = reinterpret_cast<uint64_t*>(s1_bar<V>(smem, tmw != nullptr));
-  // v24 (2026-11-18): every first-touch load is issued before anything waits (stamps after an L2 flush: a bulk-copy issue holds its
+  // every first-touch load is issued before anything waits (stamps after an L2 flush: a bulk-copy issue holds its
   // thread ~1 us, so the rows' loads issued after warp 0's copies started 2 us late): the rows, LayerNorm's weights and the epilogue's
   // bias into registers first, then the weight rows by bulk copies, one per lane over the eight warps (S1_BN = 64 rows).
   FRT(0, 0);
@@ -1470,7 +1477,8 @@ __global__ void __launch_bounds__(S1_NT, DPW == DP ? 2 : 1) inf_fronto_k(const b
   if (b < G) {
     for (int it = b; it < G; it += P) {
       s1_gemm<V>(it, X, LW, LB, WP, BV, Y, QKVG, L, NC, eps_s, smem, use_tmw ? &tmw : nullptr);
-      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");  // the tile's generic shared accesses before later bulk copies land there
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");  // the tile's generic shared accesses
+                                                                    // before later bulk copies land there
       __syncthreads();
       if (threadIdx.x == 0) asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(su32(s1_bar<V>(smem, use_tmw != 0))) : "memory");
       __syncthreads();
@@ -1518,7 +1526,8 @@ void inf_front_t(const at::Tensor& z, const at::Tensor& wf, const c10::optional<
 }
 // z [L L, dp] bf16, wf [H, dp] bf16, mask [L] bool or None -> bias [H, L, L] bf16 (exp2 units as packed); x [L, D] bf16, lw / lb [D] fp32,
 // wp [4 W, D] bf16 (the pack), bv [4 W] bf16 -> qkvg [L, 4 W] = LN(x) wp^T + bv, y [L, D] = x (residual seed). d_pair 128 (8 / 12 / 16 / 24
-// heads) or 256 (8 / 16 heads); D 384 / 512. ``pblocks``: pair blocks (0: the default rule; <= -100: inf_fronto_k with KA = -100 - pblocks).
+// heads) or 256 (8 / 16 heads); D 384 / 512. ``pblocks``: pair blocks (0:
+// the default rule; <= -100: inf_fronto_k with KA = -100 - pblocks).
 void inf_front(at::Tensor z, at::Tensor wf, c10::optional<at::Tensor> mask, at::Tensor bias, int64_t L, double eps_p, double neg, at::Tensor x,
                at::Tensor lw, at::Tensor lb, at::Tensor wp, at::Tensor bv, c10::optional<at::Tensor> y, at::Tensor qkvg, double eps_s,
                int64_t pblocks) {
@@ -1547,7 +1556,7 @@ void inf_front(at::Tensor z, at::Tensor wf, c10::optional<at::Tensor> mask, at::
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// small_core_k (v23, 2026-11-18): the bf16 inference core AND to_out in ONE launch for short sequences (L 128 / 256), launched as a
+// small_core_k: the bf16 inference core AND to_out in ONE launch for short sequences (L 128 / 256), launched as a
 // programmatic dependent of the front (inf_front: LN + q | k | v | g GEMM + pair pass). The step was front -> attn_inf (tcgen05, one CTA
 // per head and query-tile pair: 16 work items for 148 SMs) -> cuBLAS to_out (its own launch).
 // A CTA is (head h, 64-query block qb), 4 warps of 16 query rows, mma.sync; a CLUSTER is the NH heads of one query block (NH <= 16):
@@ -1633,7 +1642,8 @@ __global__ void __launch_bounds__(2 * QB_, 1) small_core_k(bf* __restrict__ QKVG
     mbar_init(&bars[0], 1);
     if (TO) mbar_init(&bars[1], 1);
     mbar_fence_init();
-    if (TO) mbar_expect_tx(&bars[1], (uint32_t)((NH - HPC) * C::OB));  // armed before the cluster arrive below: the peers' st.async count down
+    if (TO) mbar_expect_tx(&bars[1], (uint32_t)((NH - HPC) * C::OB));  // armed before the cluster arrive
+                                                                       // below: the peers' st.async count down
   }
   __syncthreads();
   if constexpr (TO) asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");  // waited on before the exchange
@@ -1897,11 +1907,11 @@ void sc_long(const at::Tensor& qkvg, const at::Tensor& bias, const at::Tensor& w
     TORCH_CHECK(false, "small_core: L > 256 needs head width <= 32");
   }
 }
-// qkvg [L, 4 W] bf16 (q | k | v | g), bias [H, L, L] bf16 (exp2 units), wo [D, W] bf16 (the packed Wo), out [L, D] bf16 (the residual seed).
-// to_out > 0: out = seed + o Wo^T in the same launch (a cluster per query block; v26: to_out = 16 / 32 / 64 (1: 64) queries per CTA, 24
-// heads 2 per CTA); 0: the gated o over q (attn_inf's contract), out untouched (the caller's to_out follows), 64 queries per CTA; v26: -32 /
-// -64 the same with 32 / 64 queries per CTA, also at L 384 / 512 / 640 (128-key chunks; head width 16 / 32 only). L 128 / 256 otherwise;
-// (H, D) 8 / 12 / 16 / 24 x 384, 16 x 512.
+// qkvg [L, 4 W] bf16 (q | k | v | g), bias [H, L, L] bf16 (exp2 units), wo [D, W] bf16 (the packed Wo), out [L, D] bf16 (the residual
+// seed). to_out > 0: out = seed + o Wo^T in the same launch (a cluster per query block; v26: to_out = 16 / 32 / 64 (1: 64) queries per CTA,
+// 24 heads 2 per CTA); 0: the gated o over q (attn_inf's contract), out untouched (the caller's to_out follows), 64 queries per CTA; v26:
+// -32 / -64 the same with 32 / 64 queries per CTA, also at L 384 / 512 / 640 (128-key chunks; head width 16 / 32 only). L 128 / 256
+// otherwise; (H, D) 8 / 12 / 16 / 24 x 384, 16 x 512.
 void small_core(at::Tensor qkvg, at::Tensor bias, at::Tensor wo, at::Tensor out, int64_t L, bool pdl, int64_t to_out) {
   chk(qkvg, at::kBFloat16, "qkvg"); chk(bias, at::kBFloat16, "bias"); chk(wo, at::kBFloat16, "wo"); chk(out, at::kBFloat16, "out");
   const int64_t H = bias.size(0), D = out.size(-1), W = wo.size(1);
@@ -1980,7 +1990,7 @@ void small_core_train(at::Tensor qkvg, at::Tensor bias, at::Tensor wo, at::Tenso
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// dqb_small_k (v23, 2026-11-18): the training backward's dQ + dbias pass at L 128 (attn_dqb -DQPAIR=0 -DDQPART -DDET's values: one key chunk,
+// dqb_small_k: the training backward's dQ + dbias pass at L 128 (attn_dqb -DQPAIR=0 -DDQPART -DDET's values: one key chunk,
 // one sample) with the QUERY rows split over CTAs: a CTA is (head h, 32-query block), 2 warps of 16 rows, mma.sync, so dQ needs no combine
 // and the pass runs as NH L / 32 CTAs (attn_dqb: NH work items) -- it heads the side stream's dqb -> pair backward chain. Per row:
 //   x = S rsqd log2e + bias log2e - LSE (S = q k^T), P = 2^x, dP = dO v^T, dS = P (dP - D), dbias = dS (fp32, plain stores),
@@ -2109,7 +2119,7 @@ void dqb_small(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor dob, at::Ten
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// small_core_bwd_k (v27, 2026-11-18): the whole training attention backward at L 128 / 256 in ONE launch -- gate_bwd + attn_dkv + attn_dqb
+// small_core_bwd_k: the whole training attention backward at L 128 / 256 in ONE launch -- gate_bwd + attn_dkv + attn_dqb
 // (dqb_small) + qkv_bwd. A CTA is (head h, block j of QB rows); it loads the head's q / k / v (all L rows), makes dO = dog sigmoid(g) and
 // D = rowsum(dO o) for all L rows itself (redundant over the L / QB CTAs of a head: no exchange, no cluster), then
 //   query warps (QB / 16 slabs x SP key splits): rows j QB ..: S, P, dP, dS over their L / SP keys -> dbias (fp32, the pair backward's
@@ -2188,8 +2198,8 @@ __global__ void __launch_bounds__(SB<DHP, L, QB, SP>::NTH, SB<DHP, L, QB, SP>::N
   for (int r = tid; r < L; r += NTH) lse_s[r] = LSE[(long)h * L + r];
   asm volatile("griddepcontrol.wait;" ::: "memory");
   SBT(1);
-  // gate backward for every row of the head: dO = dog s (bf16 into do_s), D = sum dog og (og = s o, the forward's bf16), dg = dog o s (1 - s)
-  // (rows j0 .. only, with o fp32)
+  // gate backward for every row of the head: dO = dog s (bf16 into do_s), D = sum dog og (og = s o, the forward's bf16), dg = dog o s (1 -
+  // s) (rows j0 .. only, with o fp32)
   {
 #pragma unroll
     for (int c = 0; c < CPT / 4; ++c) dg4[c] = V4<bf>::load(DOG + (long)rr * W + h * DHP + gc0 + 4 * c);
@@ -2446,7 +2456,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pair_bias32_tc", &pair_bias32_tc);
   m.def("pack2_rna", &pack2_rna);
   m.def("gate32", &gate32);
-  // the shared apb_rows.cu (3.0.6) now also defines a 7-argument gate32_bwd; pick this file's 9-argument overload (pybind overloads by arity)
+  // the shared apb_rows.cu (3.0.6) now also defines a 7-argument gate32_bwd;
+  // pick this file's 9-argument overload (pybind overloads by arity)
   m.def("gate32_bwd", static_cast<void (*)(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t, int64_t, int64_t)>(&gate32_bwd));
   m.def("pair_bias_bwd_wide1", &pair_bias_bwd_wide1);
   m.def("pair_bwd_wide1_blocks", &pair_bwd_wide1_blocks);

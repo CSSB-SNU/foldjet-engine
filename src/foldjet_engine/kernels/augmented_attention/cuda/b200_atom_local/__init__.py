@@ -14,8 +14,8 @@ The attention stage of ``modules/atom_local``'s block, forward and backward; mma
   lattn_dkv.cu   dK, dV and dbias (key-centric: 16 keys see exactly 4 query windows = 128 queries; dbias is summed over the samples).
   slide.cuh      AlphaFold 3's slid key window inside lattn_fwd / dq / dkv (and their tf32 twins): the windows whose slid keys differ
                  from the clipped ones run as edge CTAs of the same launches, on the tensor cores -- the TAIL too (the query windows of
-                 padding atoms, which read the last 128 real keys: groups of 4 windows, slide_ngroups; 2026-11-23, before: CUDA cores in
-                 the one group-1 CTA per head, ~114 ms dQ + dK / dV at N = 4096, 2,048 real atoms, 48 samples).
+                 padding atoms, which read the last 128 real keys: groups of 4 windows, slide_ngroups; on the CUDA cores in
+                 the one group-1 CTA per head it took ~114 ms dQ + dK / dV at N = 4096, 2,048 real atoms, 48 samples).
   lslide.cu      the slid keys' dK / dV partials of those edge CTAs (one per group), added into dk / dv in group order (deterministic).
   lattn_esm.cu, lattn_esm_dq.cu, lattn_esm_dkv.cu, lesm.cu   ESMFold2's 192-key rank-window attention (forward; dQ + bias gradient;
                  dK / dV) and its q / k RMSNorm + rotary, position-indexed pair bias and conditioning SiLU (inference and training).
@@ -33,6 +33,8 @@ The fp32 path (fp32 activations; ``KERNELS_TF32``, loaded by ``_load32`` and onl
                  caller's [A N, 512] tensors.
   lbias_tf32.cu  the pair bias and its backward on an fp32 pair.
 """
+
+# history: docs/version_history/kernels.augmented_attention.cuda.b200_atom_local.md
 
 from __future__ import annotations
 
@@ -85,7 +87,8 @@ KERNELS = {
 }
 
 
-#: sm_90a-only kernels of ``lcross.cu`` (``ATOM_HOPPER``), by their ``_load`` name: the K / V AdaLN as row kernels ("kv_f", "kv_b", "a1x") and
+#: sm_90a-only kernels of ``lcross.cu`` (``ATOM_HOPPER``), by their ``_load`` name: the K / V AdaLN as row kernels ("kv_f", "kv_b", "a1x")
+#: and
 #: the sm_90a variant of the conditioning LayerNorm backward ("cln_b": dgamma as per-block partials, no atomics). Not in ``KERNELS``, which
 #: lists what sm_100a loads.
 _HOPPER_CROSS = {
@@ -162,7 +165,7 @@ def _mma_bias(bias, km, n, d):
 
 @functools.lru_cache(maxsize=None)
 def _load_pdl_fwd(device_index: int):
-    """``local_attn_fwd`` built ``-DLATTN_PDL`` and launched as a programmatic dependent (the B200 variant path, 2026-11-17): it waits for
+    """``local_attn_fwd`` built ``-DLATTN_PDL`` and launched as a programmatic dependent (the B200 variant path): it waits for
     the previous kernel before any global access and lets the next one (``post_fwd``) stage its weights while it runs."""
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
@@ -508,7 +511,8 @@ def attn_bwd(q, k, v, do, bias, lse, dd, dkv, kmask=None, slide=False, qblock=Fa
     )
     nk = (N + 112 + 127) // 128
     sp = 2 if 2 * nk * NH <= num_sms(d) and A > 1 else 1  # two sample halves add into dbias exactly (0 + a + b)
-    spe = _edge_split(nk * NH * sp, sp, A, d, cap=2, groups=slide_ngroups(nwin)) if slide else 0  # (<= 2: the moved windows' dbias adds exactly too)
+    # (<= 2: the moved windows' dbias adds exactly too)
+    spe = _edge_split(nk * NH * sp, sp, A, d, cap=2, groups=slide_ngroups(nwin)) if slide else 0
     spart = torch.empty(slide_ngroups(nwin) * A * NH * 64 * 128 + 4, device=q.device, dtype=torch.float32) if slide else None  # (+ n_real)
     _load("dkv", d)(
         ((nk * sp + slide_ngroups(nwin) * spe) * NH, 1, 1),
@@ -625,7 +629,8 @@ def pair_bias_bwd(z, gamma, wb, dbias, eps=1e-5):
     return dz, dgamma, dwb
 
 
-# ------------------------------------------------------------------------------------------------ cross-attention mode (second AdaLN for K / V)
+# ------------------------------------------------------------------------------------------------ cross-attention mode (second AdaLN for K
+# / V)
 def _row_grid(M, d):
     """Blocks of the row kernels of ``lcross.cu``: a row per half-warp (16 rows per block), persistent at 8 blocks per SM."""
     return max(1, min(8 * num_sms(d), (M + 15) // 16))

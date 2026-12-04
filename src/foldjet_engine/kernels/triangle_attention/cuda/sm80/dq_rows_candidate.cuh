@@ -4,11 +4,12 @@
 //   dP = dO . V^T,  dS = P (dP - delta)        delta[j] = sum_d o do (the front's backward term, saved by the back's backward)
 //   dq = sm_scale  sum_k dS K                  dbias[j, k] = sum_i dS_i[j, k]     (the bias is shared by every pair row i)
 //
-// The structure of the forward (attn_fwd_sm80.cuh): one CTA task = (z, head h, 128-query tile) x R pair rows, warp w owns 16 queries of every row; the key
-// tiles stream through an NKV-stage cp.async ring (K | V of a row's key tile) and the bias tile of a key tile is staged once for the R rows.  Per key tile
-// and row (a "sub-step"): S = Q K^T (mma), P, dP = dO V^T (mma; V's rows are the B operand like K's), dS (fp32), dQ += dS K (mma; K via ldmatrix.trans).
-// The bias gradient of the R rows of a CTA is summed in registers over the rows of a key tile and written once per key tile as a bf16 PARTIAL
-// dbp[row group][z h][j][k]; ``db_reduce_kernel`` adds the L / R partials (fixed order: deterministic).
+// The structure of the forward (attn_fwd_sm80.cuh): one CTA task = (z, head h, 128-query tile) x R pair rows, warp w owns 16 queries of
+// every row; the key tiles stream through an NKV-stage cp.async ring (K | V of a row's key tile) and the bias tile of a key tile is staged
+// once for the R rows.  Per key tile and row (a "sub-step"): S = Q K^T (mma), P, dP = dO V^T (mma; V's rows are the B operand like K's), dS
+// (fp32), dQ += dS K (mma; K via ldmatrix.trans). The bias gradient of the R rows of a CTA is summed in registers over the rows of a key
+// tile and written once per key tile as a bf16 PARTIAL dbp[row group][z h][j][k]; ``db_reduce_kernel`` adds the L / R partials (fixed
+// order: deterministic).
 #pragma once
 #include "attn_fwd_sm80.cuh"
 
@@ -16,7 +17,8 @@ namespace triattn_dq80 {
 using namespace a100;
 
 struct DqParams {
-  const __nv_bfloat16 *q, *k, *v;   // token-major [z * L * L][ld] (the front's [T, 512] buffer: row stride 512), head h = columns [32 h, 32 h + 32)
+  const __nv_bfloat16 *q, *k, *v;   // token-major [z * L * L][ld] (the front's [T, 512] buffer:
+                                    // row stride 512), head h = columns [32 h, 32 h + 32)
   const __nv_bfloat16* dov;         // [z * L * L][lddo] the attention output's gradient
   const __nv_bfloat16* bias;        // [z][H][L][L] bf16, masked keys = bf16 min
   const float* lse;                 // [z][H][L][L] (row i, query j): the forward's log-sum-exp
@@ -53,7 +55,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
   const int h = blockIdx.z % p.H, z = blockIdx.z / p.H;
   const long long tok0 = (long long)z * L * L;
 
-  // ---- loads: as the forward: sub-step s = (key tile j = s / R, row r = s % R) brings its K | V, the first row of a key tile also its bias tile
+  // ---- loads: as the forward: sub-step s = (key tile j = s / R, row r = s
+  // % R) brings its K | V, the first row of a key tile also its bias tile
   const KVBiasLoader<G> loader(p.k, p.v, p.ldk, p.ldv, p.bias, L, tok0, row0, h, z, p.H, qt, tid);
   auto issue = [&](int s) { loader.issue(sbase, s, NS, L); };
   // Q and dO of the R rows ride in group 0
@@ -155,7 +158,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
           mma16816(acc[r][2 * np], pa[c], kb[0], kb[1]);
           mma16816(acc[r][2 * np + 1], pa[c], kb[2], kb[3]);
         }
-      if (r == R - 1) {                                          // the bias gradient of this key tile, summed over the R rows: one bf16 partial
+      if (r == R - 1) {                                          // the bias gradient of this key tile,
+                                                                 // summed over the R rows: one bf16 partial
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
           const long long row = (((long long)gi * p.ZH + (z * p.H + h)) * L + qt * G::BM + warp * 16 + g8 + 8 * hh) * L + j * BN;
@@ -179,7 +183,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
   }
 }
 
-// The bias gradient: db[z h][j][k] = sum over the G row groups of the partials, in a fixed order.  8 consecutive keys per thread (16-byte loads).
+// The bias gradient: db[z h][j][k] = sum over the G row groups of the
+// partials, in a fixed order.  8 consecutive keys per thread (16-byte loads).
 __global__ void __launch_bounds__(256) db_reduce_kernel(const __nv_bfloat16* __restrict__ dbp, __nv_bfloat16* __restrict__ db, int groups, long long plane8) {
   const long long i = (long long)blockIdx.x * 256 + threadIdx.x;       // 8 elements each
   if (i >= plane8) return;

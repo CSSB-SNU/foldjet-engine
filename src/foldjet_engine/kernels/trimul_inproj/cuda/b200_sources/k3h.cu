@@ -1,6 +1,6 @@
 // k3h.cu -- the TriMul output (k3g.cu inference: LN_out + output projection + gate + residual) on M = 64 tcgen05 tiles, for small L:
 //   xo = bf16(LN_out(t)),  xn = bf16(LN_in(x)),  p = xo Wp^T,  g = xn Wg^T,  y = bf16(x + bf16(sigmoid(g) p))
-// Why (2026-11-17, round 3 sixth pass): see k1h.cu -- at L128 / L256 k3g's time is one 128-token tile's dependency chain. Here a tile
+// Why: see k1h.cu -- at L128 / L256 k3g's time is one 128-token tile's dependency chain. Here a tile
 // is 64 tokens (tcgen05.mma cta_group::1 M = 64; two CTAs per SM): LN_in on two threads per row, LN_out on 16 tokens per warp, the
 // epilogue on 16 rows x half the channels per warp.
 //
@@ -408,7 +408,7 @@ torch::Tensor k3h_tl() {
 }
 
 // ======================================================================================================================== k3hf
-// k3hf (2026-11-18, round 3 pass 15): k3h with BOTH LayerNorms folded into the weights (k3w's form at M = 64):
+// k3hf: k3h with BOTH LayerNorms folded into the weights (k3w's form at M = 64):
 //   p = rs_o (t^T Wp'^T - mu_o sp) + ep        Wp' = bf16(Wp g_o) [C, H], sp = rowsum(Wp'), ep = Wp b_o
 //   g = rs_i (x Wg'^T  - mu_i sg) + eg         Wg' = bf16(Wg g_i) [C, C], sg = rowsum(Wg'), eg = Wg b_i
 //   y = bf16(x + bf16(sigmoid(g) p))
@@ -435,7 +435,8 @@ struct Geo {
   static constexpr int O_WG = 0, O_WP = O_WG + WG, O_X = O_WP + WP, O_T = O_X + 2 * XT, O_VEC = O_T + 2 * TT,
                        O_STI = O_VEC + 16 * C, O_STO = O_STI + 2 * TOK * 8, O_BAR = O_STO + 2 * TOK * 8;
   static constexpr int SMEM = O_BAR + 256;
-  static constexpr int CPS3 = (SMEM + 1024 <= 233472 / 3) ? 1 : 0;   // three CTAs per SM fit (one accumulator buffer: 128 TMEM columns a CTA)
+  static constexpr int CPS3 = (SMEM + 1024 <= 233472 / 3) ? 1 : 0;   // three CTAs per SM fit (one accumulator
+                                                                     // buffer: 128 TMEM columns a CTA)
   static_assert(4 * C <= 256, "two [p | g] accumulators in 256 TMEM columns");
 };
 
@@ -579,7 +580,8 @@ __global__ void __launch_bounds__(NTHREADS, CPS)
           asm("tanh.approx.f32 %0, %1;" : "=f"(th.x) : "f"(h.x));
           asm("tanh.approx.f32 %0, %1;" : "=f"(th.y) : "f"(h.y));
           const float2 sgm = __ffma2_rn(th, make_float2(0.5f, 0.5f), make_float2(0.5f, 0.5f));
-          {   // y = bf16(x + bf16(sigmoid(g) p)) as one packed bf16 add of the two bf16 words (the fp32 sum of two bf16 values rounded once)
+          {   // y = bf16(x + bf16(sigmoid(g) p)) as one packed bf16 add of the
+              // two bf16 words (the fp32 sum of two bf16 values rounded once)
             const float2 pr = __fmul2_rn(sgm, pp);
             uint32_t yw;
             asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(yw) : "r"(xw), "r"(pack_bf16(pr.x, pr.y)));
@@ -639,7 +641,8 @@ __global__ void __launch_bounds__(NTHREADS, CPS)
       epi_tile(i, 1);
     }
   } else if (warp >= 8 && warp < 12) {
-    // ------------------------------------------------------------------ LN_out statistics (k3h's one-pass pivot form): warp q = tokens 16 q ..
+    // ------------------------------------------------------------------
+    // LN_out statistics (k3h's one-pass pivot form): warp q = tokens 16 q ..
     const int q = warp & 3, t4 = lane & 3, tr = lane >> 2;
     const int tok0 = q * 16, tc = tok0 >> 3;
     auto up = [](uint32_t w) { return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u)); };

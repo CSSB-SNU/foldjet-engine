@@ -3,11 +3,12 @@
 //   dWa = dA^T xn,  dWb = dB^T xn,  dWs = dy^T h          (dh, a, b, h, dA, dB recomputed from dy and xn, as transition_bwd_f32dx.cu)
 //
 // The DW role of the bf16 D = 128 backward (transition_fused_bwd_sm90a_kernel.cu) in TF32. CTA b owns hidden slice s = b % NSL (HS = 32
-// units) and the 128-row tiles r, r + REPL, ... (r = b / NSL); the slice's Ws^T_s / [Wa_s; Wb_s] (48 KB) stay resident. Per tile the producer
-// TMA-loads xn and dy; each consumer warpgroup recomputes dh (RS, dy fragments from shared memory) and [a | b] (SS) for its 64 rows, forms h,
-// dA, dB (rounded to nearest TF32) and writes them TRANSPOSED to shared memory ([hidden][rows], K-major over the rows: TF32 wgmma reads
-// only K-major operands, so the contraction over rows needs rows-contiguous B tiles; the A operands xn^T / dy^T are read from the
-// row-major tiles straight into A-fragment registers). Then warpgroup cw accumulates, for the d half [64 cw, 64 cw + 64), over all 128 rows:
+// units) and the 128-row tiles r, r + REPL, ... (r = b / NSL); the slice's Ws^T_s / [Wa_s; Wb_s] (48 KB) stay resident. Per tile the
+// producer TMA-loads xn and dy; each consumer warpgroup recomputes dh (RS, dy fragments from shared memory) and [a | b] (SS) for its 64
+// rows, forms h, dA, dB (rounded to nearest TF32) and writes them TRANSPOSED to shared memory ([hidden][rows], K-major over the rows: TF32
+// wgmma reads only K-major operands, so the contraction over rows needs rows-contiguous B tiles; the A operands xn^T / dy^T are read from
+// the row-major tiles straight into A-fragment registers). Then warpgroup cw accumulates, for the d half [64 cw, 64 cw + 64), over all 128
+// rows:
 //   dW_ab^T [64 d][2 HS] += xn^T [d][rows] [dA | dB] [rows][2 HS]       RS m64n64
 //   dW_s    [64 d][HS]   += dy^T [d][rows] h [rows][HS]                RS m64n32
 // The accumulators live across the CTA's tiles and are written once as the CTA's partial ([D][3 HS] per CTA); `f32_dw_reduce` sums the

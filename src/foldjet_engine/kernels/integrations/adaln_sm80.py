@@ -17,6 +17,8 @@ untouched), the weight / conditioning gradients on GEMMs; the d = dc = 128 atom 
 Numerics and timings: ``docs/gpus/a100/adaptive_layernorm/adaptive_layernorm.md``.
 """
 
+# history: docs/version_history/kernels.integrations.adaln_sm80.md
+
 from __future__ import annotations
 
 import contextlib
@@ -66,7 +68,8 @@ def _period(x: torch.Tensor, cond: torch.Tensor, grad: bool) -> int | None:
         m *= s
     if clead == lead:
         shared = len(lead) > 1 and lead[0] > 1 and cond.stride(0) == 0
-        return m if (grad or not shared) else m // lead[0]  # pyright: ignore[reportGeneralTypeIssues]  -- `shared` (len(lead) > 1 and ...) is narrowed as an aliased condition and misnarrows lead to tuple[()]
+        # `shared` (len(lead) > 1 and ...) is narrowed as an aliased condition and misnarrows lead to tuple[()]
+        return m if (grad or not shared) else m // lead[0]  # pyright: ignore[reportGeneralTypeIssues]
     if not grad and len(lead) > 1 and lead[0] > 1 and clead[0] == 1 and clead[1:] == lead[1:]:
         return m // lead[0]
     return None
@@ -100,14 +103,16 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
         and cond.shape[-1] == 128
         and x.numel() // 128 < FP32_ATOM_MIN_ROWS
     ):
-        return False  # fp32 inference of a few rows at the atom width: Triton's fused kernel is 10-12 % faster there than the TF32 kernel's launch + weight-staging prologue (the registry's N = 1024, A = 5)
+        # fp32 inference of a few rows at the atom width: Triton's fused kernel is 10-12 % faster there than the TF32 kernel's launch +
+        # weight-staging prologue (the registry's N = 1024, A = 5)
+        return False
     return _period(x, cond, grad) is not None and _loads()
 
 
 @contextlib.contextmanager
 def _tf32(on: bool):
-    """The fp32 path's GEMMs follow the CALLER's precision (the 2026-11-06 rule: fp32 with TF32 off is IEEE): nothing is forced here any more (it used to set
-    allow_tf32 for the cuBLAS calls, which ran 's1688' TF32 GEMMs under a caller that had TF32 off).  Kept as a no-op for the callers that still wrap a call in it."""
+    """The fp32 path's GEMMs follow the CALLER's precision (fp32 with TF32 off is IEEE): nothing is forced here. Kept as a no-op for the
+    callers that still wrap a call in it."""
     yield
 
 

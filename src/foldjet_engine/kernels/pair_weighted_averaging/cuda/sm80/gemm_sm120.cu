@@ -1,10 +1,11 @@
 // The RTX 5090's (sm_120a) batched GEMMs of the MSA pair-weighted averaging: the key contraction o = w v, its transpose dv = w^T do and the
 // weight-gradient product dw = do v^T, on CUTLASS 2.x sm_80 tensor-op GEMMs (mma.sync + cp.async multistage, every tile under the 99 KB of
-// shared memory).  cuBLAS's heuristic on this card picks a 32 x 32 WMMA kernel for the batched shapes with M = L in 128..640 (80 TFLOP/s, half
-// of what it reaches from L 768 on), so these replace it there and everywhere else on the 5090 (one GEMM per product, the same at every L).
+// shared memory).  cuBLAS's heuristic on this card picks a 32 x 32 WMMA kernel for the batched shapes with M = L in 128..640 (80 TFLOP/s,
+// half of what it reaches from L 768 on), so these replace it there and everywhere else on the 5090 (one GEMM per product, the same at
+// every L).
 //
-// The head-major tensors are [8 ns, L, K] (the MSA rows of a head in ns chunks); w [8, L, L] is shared by the ns chunks of its head: batch b
-// reads the A matrix at (b / a_div) * stride_A (a_div = ns for w, 1 for a per-batch A).  fp32 accumulation, no split-K: bit-reproducible.
+// The head-major tensors are [8 ns, L, K] (the MSA rows of a head in ns chunks); w [8, L, L] is shared by the ns chunks of its head: batch
+// b reads the A matrix at (b / a_div) * stride_A (a_div = ns for w, 1 for a per-batch A).  fp32 accumulation, no split-K: bit-reproducible.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -30,7 +31,8 @@ struct Cfg {
   static_assert(sizeof(typename GK::SharedStorage) <= 101376, "the RTX 5090's 99 KB of shared memory per block");
 };
 
-// GemmBatched's body (cutlass/gemm/kernel/gemm_batched.h) with the A matrix of batch b at (b / a_div) * stride_A: w shared by a head's chunks
+// GemmBatched's body (cutlass/gemm/kernel/gemm_batched.h) with the A
+// matrix of batch b at (b / a_div) * stride_A: w shared by a head's chunks
 constexpr int GROUP = 8;
 
 template <class GK>
@@ -46,7 +48,8 @@ __global__ void __launch_bounds__(GK::kThreadCount) bgemm_kernel(typename GK::Pa
   const int per = GROUP * tn, first = (id / per) * GROUP, gsz = min(tm - first, GROUP);
   const cutlass::gemm::GemmCoord tile(first + (id % per) % gsz, (id % per) / gsz, 0);
   const int batch = blockIdx.z;
-  if (live != nullptr) {  // rows / columns of ch channels per token: a tile whose row tokens or column tokens are all dead (masked in every MSA row: a = b = 0) is 0
+  if (live != nullptr) {  // rows / columns of ch channels per token: a tile whose row tokens or
+                          // column tokens are all dead (masked in every MSA row: a = b = 0) is 0
     const int M = params.problem_size.m(), N = params.problem_size.n(), r0 = tile.m() * Mma::Shape::kM, c0 = tile.n() * Mma::Shape::kN;
     const int r1 = min(M, r0 + Mma::Shape::kM), c1 = min(N, c0 + Mma::Shape::kN);
     bool lr = false, lc = false;
@@ -178,7 +181,8 @@ void mm(torch::Tensor a, torch::Tensor b, torch::Tensor c, torch::Tensor out, bo
   const int64_t sa = a.dim() == 3 ? ar * ac : 0, sb = b.dim() == 3 ? br * bc : 0, so = M * N;
   TORCH_CHECK(c.numel() == 0 || (c.scalar_type() == at::kBFloat16 && c.is_contiguous() && c.sizes() == out.sizes()), "pwa gemm_sm120 mm: c bf16 like out or empty");
   const void* cin = c.numel() ? c.data_ptr() : nullptr;
-  // live (optional, [M / ch] uint8 tokens; requires M == N, no c): output tiles whose row or column tokens are all dead are written as zeros
+  // live (optional, [M / ch] uint8 tokens; requires M == N, no c): output
+  // tiles whose row or column tokens are all dead are written as zeros
   TORCH_CHECK(live.numel() == 0 || (live.is_cuda() && live.scalar_type() == at::kByte && live.is_contiguous() && M == N && M % ch == 0 && live.numel() == M / ch && !cin),
               "pwa gemm_sm120 mm: live [M / ch] uint8, square, no c");
   const uint8_t* lp = live.numel() ? live.data_ptr<uint8_t>() : nullptr;
@@ -192,8 +196,9 @@ void mm(torch::Tensor a, torch::Tensor b, torch::Tensor c, torch::Tensor out, bo
     dispatch<RowM, RowM, bf>((int)cfg, a.data_ptr(), ac, sa, 1, b.data_ptr(), bc, sb, out.data_ptr(), N, so, cin, (int)M, (int)N, (int)K, (int)B, s, lp, (int)ch);
 }
 
-// split-K weight gradient: a [K, M], b [K, N] bf16 -> out fp32 [P, M, N], out[p] = a[p Kc:(p+1) Kc]^T b[p Kc:(p+1) Kc] (Kc = K / P; the caller sums
-// the P partials in order): the few-tile, long-K products a^T b (M, N <= 512, K = the pairs or the tokens) that cuBLAS runs on a WMMA kernel on the 5090
+// split-K weight gradient: a [K, M], b [K, N] bf16 -> out fp32 [P, M, N], out[p] = a[p Kc:(p+1) Kc]^T b[p Kc:(p+1) Kc] (Kc = K / P; the
+// caller sums the P partials in order): the few-tile, long-K products a^T b (M, N <= 512, K = the pairs or the tokens) that cuBLAS runs on
+// a WMMA kernel on the 5090
 void wgrad_splitk(torch::Tensor a, torch::Tensor b, torch::Tensor out, int64_t cfg) {
   for (auto* t : {&a, &b})
     TORCH_CHECK(t->is_cuda() && t->scalar_type() == at::kBFloat16 && t->is_contiguous() && t->dim() == 2, "pwa gemm_sm120 wgrad_splitk: contiguous bf16 2-D");
@@ -207,10 +212,10 @@ void wgrad_splitk(torch::Tensor a, torch::Tensor b, torch::Tensor out, int64_t c
                               at::cuda::getCurrentCUDAStream());
 }
 
-// ---- the BIG width's value | gate projection with the head-major store (pwa_wide_sm80): [v | g] = y [Wv; Wg]^T, y [S L, 256] (rows (s, j)),
-// v written head-major [8, L, S 32] (the contraction's operand: no separate to_hm pass) and g natural [S L, 256] right after it in one buffer.
-// The epilogue's permuted store (CUTLASS PermuteDLayout) maps (row, column) -> offset; L rides in the store's stride argument (the source C is
-// never read: beta 0, null C).
+// ---- the BIG width's value | gate projection with the head-major store (pwa_wide_sm80): [v | g] = y [Wv; Wg]^T, y [S L, 256] (rows (s,
+// j)), v written head-major [8, L, S 32] (the contraction's operand: no separate to_hm pass) and g natural [S L, 256] right after it in one
+// buffer. The epilogue's permuted store (CUTLASS PermuteDLayout) maps (row, column) -> offset; L rides in the store's stride argument (the
+// source C is never read: beta 0, null C).
 namespace {
 class HeadMajorVG : public cutlass::layout::PermuteBase {
   using Index = int32_t;
@@ -263,10 +268,11 @@ void vg_head_major(torch::Tensor y, torch::Tensor wvg, torch::Tensor out, int64_
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ---- the Chai-1 OuterProductMean's out-projection gradients in one pass (outer_product_mean/chai.py on the RTX 5090; W' = W gamma, b' = b + W beta):
+// ---- the Chai-1 OuterProductMean's out-projection gradients in one pass
+// (outer_product_mean/chai.py on the RTX 5090; W' = W gamma, b' = b + W beta):
 //   dWo[o, p] = dW'[o, p] gamma[p] + dbo[o] beta[p],  dgamma[p] = sum_o W[o, p] dW'[o, p],  dbeta[p] = sum_o W[o, p] dbo[o]
-// dwp fp32 [CZ, P], dbo fp32 [CZ], w [CZ, P] (any float dtype, read as fp32), gamma / beta fp32 [P] -> dwo fp32 [CZ, P], dgamma / dbeta fp32 [P].
-// 32 columns x 8 row groups a CTA (fp32 sums of the reference's (W * dW').sum(0) / W^T dbo).
+// dwp fp32 [CZ, P], dbo fp32 [CZ], w [CZ, P] (any float dtype, read as fp32), gamma / beta fp32 [P] -> dwo fp32 [CZ, P], dgamma / dbeta
+// fp32 [P]. 32 columns x 8 row groups a CTA (fp32 sums of the reference's (W * dW').sum(0) / W^T dbo).
 namespace {
 __device__ __forceinline__ float to_f32(float x) { return x; }
 __device__ __forceinline__ float to_f32(__nv_bfloat16 x) { return __bfloat162float(x); }
@@ -325,7 +331,8 @@ void chai_wo_grads(torch::Tensor dwp, torch::Tensor dbo, torch::Tensor w, torch:
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// live[t] = any_s mask[s, t] (uint8 0 / 1) for mask [S, N] bytes: 32 tokens x 8 row groups a CTA (the torch column reduction runs few CTAs here)
+// live[t] = any_s mask[s, t] (uint8 0 / 1) for mask [S, N] bytes: 32 tokens
+// x 8 row groups a CTA (the torch column reduction runs few CTAs here)
 namespace {
 __global__ void __launch_bounds__(256) live_tokens_k(const uint8_t* __restrict__ mask, uint8_t* __restrict__ live, int S, int N) {
   __shared__ int red[8][32];
@@ -356,8 +363,9 @@ void live_tokens(torch::Tensor mask, torch::Tensor live) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// column sums of fp32 partials [R, C] into two outputs (columns < split -> out_a, the rest -> out_b): the Chai-1 backward's per-block dgamma | dbeta
-// rows and its split-K dW partials in one launch each, without the slice copies (32 columns x 8 row groups a CTA, the groups added in order)
+// column sums of fp32 partials [R, C] into two outputs (columns < split -> out_a, the rest -> out_b): the Chai-1 backward's per-block
+// dgamma | dbeta rows and its split-K dW partials in one launch each, without the slice copies (32 columns x 8 row groups a CTA, the groups
+// added in order)
 namespace {
 __global__ void __launch_bounds__(1024) colsum2_k(const float* __restrict__ in, float* __restrict__ out_a, float* __restrict__ out_b, int R, int C, int split) {
   __shared__ float red[32][32];

@@ -1,10 +1,12 @@
-// cond_bwd.cuh -- the conditioning backward of the AF3 local atom DiT block on A100 / sm_80 (dmod in the layout [dsc1 | dbi1 | dsckv | dbikv | dsc2 | dbi2 | dos | dts] of cond_fwd's mod; the bf16 module's
-// autograd rounding points):
-//   variants v = 0, 1, 2 (the three AdaLNs):  dcn_v = rn(dsc_v Wsc_v + dbi_v Wbi_v)  (one fp32 accumulation, K = 256);  cn_v = rn(g_v xhat);  dx_v = rn(LN_bwd(rn(dcn_v g_v)));  d g_v += sum_rows dcn_v xhat
+// cond_bwd.cuh -- the conditioning backward of the AF3 local atom DiT block on A100 / sm_80 (dmod in the layout [dsc1 | dbi1 | dsckv |
+// dbikv | dsc2 | dbi2 | dos | dts] of cond_fwd's mod; the bf16 module's autograd rounding points):
+//   variants v = 0, 1, 2 (the three AdaLNs):  dcn_v = rn(dsc_v Wsc_v + dbi_v Wbi_v)  (one fp32 accumulation, K = 256);  cn_v = rn(g_v
+//   xhat);  dx_v = rn(LN_bwd(rn(dcn_v g_v)));  d g_v += sum_rows dcn_v xhat
 //   variant 3 (the gates):  dcg = rn(dos Wos + dts Wts)
 //   dc = the bf16 sum of dx_0, dx_kv, dx_2, dcg;  cn_0, cn_kv, cn_2 are written for the dWmod GEMMs
-// A CTA of NW warps takes tiles of 16 NW rows; the transposed weights W_v^T [128 channels][256 units] stream through a three-stage cp.async ring in chunks of 64 units (16 KB), shared by the warps; a
-// warp's A fragments (dmod rows, 8 consecutive units per thread and 32) are requested a chunk ahead. d g is accumulated in shared memory (lane sums scattered over the quad's rows).
+// A CTA of NW warps takes tiles of 16 NW rows; the transposed weights W_v^T [128 channels][256 units] stream through a three-stage cp.async
+// ring in chunks of 64 units (16 KB), shared by the warps; a warp's A fragments (dmod rows, 8 consecutive units per thread and 32) are
+// requested a chunk ahead. d g is accumulated in shared memory (lane sums scattered over the quad's rows).
 #pragma once
 #include "rows_layout.cuh"
 
@@ -23,17 +25,20 @@ struct CondBwdParams {
   int prefetch;                                      // 1: the next tile's rows are requested into L2
 };
 
-// NSTAGE_: chunks in flight (weights and the warps' dmod rows are requested NSTAGE_ - 1 chunks ahead); a warp's dmod fragments of a chunk (16 rows x 64 units, 2 KB) stage through shared memory
+// NSTAGE_: chunks in flight (weights and the warps' dmod rows are requested NSTAGE_ - 1 chunks
+// ahead); a warp's dmod fragments of a chunk (16 rows x 64 units, 2 KB) stage through shared memory
 template <int NW_, int MINB_, int NSTAGE_ = 3>
 struct CondBwdCfg {
   static constexpr int NW = NW_, NTHR = NW_ * 32, MINB = MINB_, NSTAGE = NSTAGE_, W_BYTES = 128 * 128, A_BYTES = 16 * 128;
   static constexpr int O_A = NSTAGE * W_BYTES, O_G = O_A + NW * NSTAGE * A_BYTES, O_DG = O_G + 3 * 128 * 4, SMEM = O_DG + 3 * 128 * 4;
 };
 
-DEVI int cb_variant_chunk(int j, int cross) { return (!cross && j >= 4) ? j + 4 : j; }          // the weight chunk (variant 4 v + unit chunk) of the j-th chunk of a tile
+DEVI int cb_variant_chunk(int j, int cross) { return (!cross && j >= 4) ? j + 4 : j; }          // the weight chunk (variant 4 v + unit
+                                                                                                // chunk) of the j-th chunk of a tile
 
 template <class G>
-struct CbLoadW {                                                   // the weight chunk loader's index math, once per thread: pieces i = tid + k NTHR of a chunk (row i >> 3, piece i & 7)
+struct CbLoadW {                                                   // the weight chunk loader's index math, once per thread:
+                                                                   // pieces i = tid + k NTHR of a chunk (row i >> 3, piece i & 7)
   static constexpr int KN = 128 * 8 / G::NTHR;
   int src[KN];
   uint32_t dst[KN];
@@ -45,7 +50,8 @@ struct CbLoadW {                                                   // the weight
       dst[k] = w128_off(r, ch);
     }
   }
-  DEVI void load(const CondBwdParams& p, uint32_t stage, int wj) const {                         // variant wj / 4, units 64 (wj % 4) .. + 63
+  DEVI void load(const CondBwdParams& p, uint32_t stage, int wj) const {                         // variant wj / 4, units
+                                                                                                 // 64 (wj % 4) .. + 63
     const size_t base = (size_t)(wj >> 2) * 128 * 256 + 64 * (wj & 3);
 #pragma unroll
     for (int k = 0; k < KN; ++k) cp_async16(stage + dst[k], p.wt + base + src[k]);
@@ -53,7 +59,9 @@ struct CbLoadW {                                                   // the weight
 };
 
 template <class G>
-DEVI void cb_load_a(const CondBwdParams& p, uint32_t stage, int wj, int t0, int lane) {            // the warp's 16 rows x 64 units of dmod (variant wj / 4, units 64 (wj % 4) ..), zero rows past M
+DEVI void cb_load_a(const CondBwdParams& p, uint32_t stage, int wj, int t0, int lane) {            // the warp's 16 rows x 64 units of
+                                                                                                   // dmod (variant wj / 4, units 64
+                                                                                                   // (wj % 4) ..), zero rows past M
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const int i = lane + 32 * k, r = i >> 3, ch = i & 7;
@@ -79,8 +87,10 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) cond_bwd_kernel(const CondBw
   const uint32_t sa = sb + G::O_A + warp * G::NSTAGE * G::A_BYTES;     // this warp's ring of dmod fragments
   CbLoadW<G> ldw;
   ldw.init(tid);
-  int icj = 0, ij = 0, itl = 0, ist = 0;                           // the request stream: chunk, its index in the tile, the tile, the ring stage (counters, no divisions)
-  auto issue = [&]() {                                             // the next chunk of this CTA's stream: the shared weights and this warp's rows
+  int icj = 0, ij = 0, itl = 0, ist = 0;                           // the request stream: chunk, its index in the tile,
+                                                                   // the tile, the ring stage (counters, no divisions)
+  auto issue = [&]() {                                             // the next chunk of this CTA's stream: the
+                                                                   // shared weights and this warp's rows
     if (icj < total) {
       const int wj = cb_variant_chunk(ij, p.cross), tile = (int)blockIdx.x + itl * (int)gridDim.x;
       ldw.load(p, sb + ist * G::W_BYTES, wj);
@@ -94,7 +104,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) cond_bwd_kernel(const CondBw
 #pragma unroll
   for (int s = 0; s < G::NSTAGE - 1; ++s) issue();
 
-  uint32_t wb[2];                                                  // B-fragment address of the unit block kb' (32 units = chunks 4 kb' .. + 3) in row g8
+  uint32_t wb[2];                                                  // B-fragment address of the unit block kb'
+                                                                   // (32 units = chunks 4 kb' .. + 3) in row g8
 #pragma unroll
   for (int kbp = 0; kbp < 2; ++kbp) wb[kbp] = w128_off(g8, 4 * kbp + q4);
 
@@ -106,7 +117,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) cond_bwd_kernel(const CondBw
   int jn = 0, tl = 0, cs = 0;                                      // the consumed chunk: its index in the tile, the tile, the ring stage
   for (int ci = 0; ci < total; ++ci) {
     cp_async_wait<G::NSTAGE - 2>();
-    __syncthreads();                                               // chunk ci (weights and rows) is in shared memory; the stages of chunk ci - 1 are free
+    __syncthreads();                                               // chunk ci (weights and rows) is in shared
+                                                                   // memory; the stages of chunk ci - 1 are free
     const int tile = (int)blockIdx.x + tl * (int)gridDim.x;
     const int wj = cb_variant_chunk(jn, p.cross), v = wj >> 2, kc = wj & 3;
     const int t0 = (tile * G::NW + warp) * 16;

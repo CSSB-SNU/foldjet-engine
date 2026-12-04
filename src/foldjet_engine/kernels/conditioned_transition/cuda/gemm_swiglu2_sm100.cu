@@ -87,7 +87,8 @@ gemm_swiglu2_sm100(const __grid_constant__ CUtensorMap mxn, const __grid_constan
 
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { mbar_init(&B.full[s], 1); mbar_init(&B.empty[s], 1); }
-    for (int s = 0; s < 2; ++s) { mbar_init(&B.acc_full[s], 1); mbar_init(&B.acc_empty[s], 16); }   // 8 warps (both warpgroups) in each CTA of the pair
+    for (int s = 0; s < 2; ++s) { mbar_init(&B.acc_full[s], 1); mbar_init(&B.acc_empty[s], 16); }   // 8 warps (both warpgroups)
+                                                                                                    // in each CTA of the pair
     for (int g = 0; g < 2; ++g) { mbar_init(&B.staged[g], 4); mbar_init(&B.stage_free[g], 1); }
     fence_barrier_init();
     prefetch_map(&mxn); prefetch_map(&mwa); prefetch_map(&mwb); prefetch_map(&mh);

@@ -1,6 +1,8 @@
-// Device facts by the cudaDeviceGetAttribute query.  Never read cudaDeviceProp through at::cuda::getCurrentDeviceProperties() / cudaGetDeviceProperties() in an extension: libtorch fills the struct by
-// the layout of the CUDA it was built with (12.9 here), the extension reads it by the layout of the toolkit nvcc compiles against (12.8 / 13.x: fields were removed and moved), so a field read lands
-// on the wrong member (multiProcessorCount read as 1 on the RTX 5090 server).  The attribute query has no struct: the answer is the same for every toolkit.
+// Device facts by the cudaDeviceGetAttribute query.  Never read cudaDeviceProp through at::cuda::getCurrentDeviceProperties() /
+// cudaGetDeviceProperties() in an extension: libtorch fills the struct by the layout of the CUDA it was built with (12.9 here), the
+// extension reads it by the layout of the toolkit nvcc compiles against (12.8 / 13.x: fields were removed and moved), so a field read lands
+// on the wrong member (multiProcessorCount read as 1 on the RTX 5090 server).
+// The attribute query has no struct: the answer is the same for every toolkit.
 #pragma once
 #include <cuda_runtime.h>
 #include <c10/cuda/CUDAException.h>

@@ -1,12 +1,13 @@
-// post90_f8.cu — EXPERIMENTAL (opt-in, inference only, bf16): post90.cu's forward with the out-projection, the SwiGLU [a | b] projection and
-// the squeeze on e4m3 wgmma (f8w90.cuh). Same math and output as post90_fwd without SAVE / UP:
+// post90_f8.cu — EXPERIMENTAL (opt-in, inference only, bf16): post90.cu's forward with the out-projection, the SwiGLU [a | b] projection
+// and the squeeze on e4m3 wgmma (f8w90.cuh). Same math and output as post90_fwd without SAVE / UP:
 //
 //   u   = (o * sg) Wo^T            a2  = a + so * u          x2 = LN(a2) * s2 + bi2     (PARS: LN(a))
 //   h_j = silu(x2 Wa_j^T) * (x2 Wb_j^T)       t = sum_j h_j Wd_j^T          out = a2 + st * t
 //
-// Weights (e4m3, scaled by powers of two, K permuted per k32 step): wo8 [128, 128], wab8 [4][128, 128] (chunk j = [Wa_j; Wb_j]), wd8 [4][128, 64]
-// (K = the chunk's 64 hidden); wsi [11] the inverse scales: Wo units 0, 1; [Wa_j | Wb_j] 2 + 2 j, 3 + 2 j; Wd 10. h_j is scaled per row and
-// chunk; the squeeze accumulator is rescaled by the ratio of the chunk scales before each chunk's product (powers of two: exact).
+// Weights (e4m3, scaled by powers of two, K permuted per k32 step): wo8 [128, 128], wab8 [4][128, 128] (chunk j = [Wa_j; Wb_j]), wd8
+// [4][128, 64] (K = the chunk's 64 hidden); wsi [11] the inverse scales: Wo units 0, 1; [Wa_j | Wb_j] 2 + 2 j, 3 + 2 j; Wd 10. h_j is
+// scaled per row and chunk; the squeeze accumulator is rescaled by the ratio of the chunk scales before each chunk's product (powers of
+// two: exact).
 // SPDX-License-Identifier: Apache-2.0
 #include "f8w90.cuh"
 using namespace r90;

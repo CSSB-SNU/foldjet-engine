@@ -240,7 +240,8 @@ def test_atom_dead_windows(name: str, kw: dict | None, dtype: str) -> None:
 @pytest.mark.parametrize("dtype", ["master", "float32"])
 @pytest.mark.parametrize("which", ["apb", "protenix", "boltz2"])
 def test_padded_against_reference(which: str, dtype: str) -> None:
-    """Padded tails that drop most key tiles (and the pair-bias tiles past them): every position, the padded rows included, against PyTorch."""
+    """Padded tails that drop most key tiles (and the pair-bias tiles past
+    them): every position, the padded rows included, against PyTorch."""
     L = 512
     if which == "apb":
         m, B = _apb(128, dtype), 2

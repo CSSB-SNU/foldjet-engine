@@ -1,7 +1,7 @@
 """The RTX 5090 bias-only TriangleAttention path: the P v contraction and the out-projection with its residual on CUTLASS tiles
-(``bidir_triattn_h100._pv`` / ``_out_proj``, from L 256) against the cuBLAS route they replace (``SM120_GEMM = False``), both measured against the fp32 PyTorch
-reference (the accuracy standard: no worse than the route it replaces, output and every gradient), for the single-direction module (both directions) and the
-bidirectional one, masked and not."""
+(``bidir_triattn_h100._pv`` / ``_out_proj``, from L 256) against the cuBLAS route they replace (``SM120_GEMM = False``), both measured
+against the fp32 PyTorch reference (the accuracy standard: no worse than the route it replaces, output and every gradient), for the
+single-direction module (both directions) and the bidirectional one, masked and not."""
 
 from __future__ import annotations
 

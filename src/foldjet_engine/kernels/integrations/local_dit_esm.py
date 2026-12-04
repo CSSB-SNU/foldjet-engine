@@ -373,7 +373,8 @@ def _infer_a100(
     concatenations per call (the saved packs of the backward are not made)."""
     if os.environ.get("FOLDJET_ENGINE_ESM_A100_INFER", "1") == "0":  # A / B switch: the training block's forward
         return _train_fwd(x, tab, bias2, cos, sin, wq, bq, wk, wv, wg, wo, torch.cat([wa, wb]), wsq, length, tl)[:1]
-    # the opt-in RTX 5090 e4m3 rows (fp8.SM120_ROUTES["atom_dit"], the H100 RMS option's switch FOLDJET_ENGINE_ATOMDIT_FP8; docs/fp8.md "RTX 5090",
+    # the opt-in RTX 5090 e4m3 rows (fp8.SM120_ROUTES["atom_dit"], the H100 RMS option's switch FOLDJET_ENGINE_ATOMDIT_FP8; docs/fp8.md "RTX
+    # 5090",
     # atom DiT): off (the default) or off the 5090, parts() is empty and this block runs below unchanged
     from foldjet_engine.kernels.dit_variants.cuda import atom_fp8_sm120 as _a8
 
@@ -576,7 +577,8 @@ def _block(module, single, cond, pair, kmask, cos, sin):
     tab = torch.mm(Fn.silu(c), torch.cat(ws).to(dt).t()) + ones
     z = _ld._trunk(pair, n)
     bias2 = _PairBias.apply(z.contiguous(), att.ln_pair.weight, att.to_bias.weight, kmask, nreal)
-    if not torch.is_grad_enabled():  # inference (the A100 sampler): no saved activations, the weight casts / packs cached per parameter version
+    # inference (the A100 sampler): no saved activations, the weight casts / packs cached per parameter version
+    if not torch.is_grad_enabled():
         out = _infer_a100(x, tab, bias2, cos, sin, att.to_query.weight, att.to_query.bias, att.to_key.weight, att.to_value.weight, att.to_gate.weight,
                           att.to_out.weight, tr.expand_a.weight, tr.expand_b.weight, tr.squeeze.weight, n, n if shared else m)[0]  # fmt: skip
         return _ld._unpadded(out.view(a, 1, n, DS), single.shape)
@@ -650,6 +652,7 @@ def run_block(module, single, cond, pair, mask=None, rope=None):
         if not (cond.is_contiguous() or _shared(cond)):
             cond = cond.contiguous()
         return _infer_h100(single.contiguous(), cond, pair.contiguous(), mask, _weights(module), cos, sin)
-    if not grad and os.environ.get("FOLDJET_ENGINE_ESM_A100_HOIST", "1") != "0":  # A100 inference: the conditioning table and the windowed pair bias per fold, not per step
+    # A100 inference: the conditioning table and the windowed pair bias per fold, not per step
+    if not grad and os.environ.get("FOLDJET_ENGINE_ESM_A100_HOIST", "1") != "0":
         return _infer_a100_hoisted(single.contiguous(), cond, pair.contiguous(), mask, _a100_weights(module), cos, sin)
     return _block(module, single.contiguous(), cond, pair.contiguous(), _ld._keys(mask, n0, n), cos, sin)

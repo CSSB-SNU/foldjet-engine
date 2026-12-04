@@ -9,6 +9,8 @@
 Built on first use (``load_extension``), never at import.
 """
 
+# history: docs/version_history/kernels.bias_only_dit.cuda.hoist.md
+
 from __future__ import annotations
 
 import contextlib
@@ -70,8 +72,8 @@ def ln0_rows(x: torch.Tensor, out: torch.Tensor, eps: float = 1e-5) -> None:
 
 
 def ln0_fp32(x: torch.Tensor, eps: float = 1e-5, stats: bool = False):
-    """LN(x) without affine in fp32 [R, C] from x bf16 / fp32 [R, C] (C = 128 or 256), for the EXACT fp32 pair-bias logits (user rule
-    2026-11-19). ``stats``: also (mean, rstd) as float [R, 2], what the pair_bias backward kernels read. Returns (y, pst or None)."""
+    """LN(x) without affine in fp32 [R, C] from x bf16 / fp32 [R, C] (C = 128 or 256), for the EXACT fp32 pair-bias logits (user
+    rule). ``stats``: also (mean, rstd) as float [R, 2], what the pair_bias backward kernels read. Returns (y, pst or None)."""
     y = torch.empty(x.shape[0], x.shape[1], device=x.device, dtype=torch.float32)
     pst = torch.empty(x.shape[0], 2, device=x.device, dtype=torch.float32) if stats else x.new_empty(0, dtype=torch.float32)
     ext().ln0_fwd_rows_cuda(x, y, pst, float(eps))
@@ -167,7 +169,8 @@ def logits_tc(p2: torch.Tensor, wf32: torch.Tensor, out: torch.Tensor, pst: torc
         return
     from foldjet_engine.kernels.bias_only_dit.cuda import tf32
 
-    # launch bounds (blocks of 8 warps an SM): 2 at 128 channels; 1 at 256 (register file: 2 spilled 360 bytes, 190 us against 295 us at L 768)
+    # launch bounds (blocks of 8 warps an SM): 2 at 128 channels; 1 at 256 (register file: 2 spilled 360 bytes, 190 us against 295 us at L
+    # 768)
     mb = OPT["tc_mb"] or (1 if p2.shape[1] == 256 else 2)
     tf32.rows32().logits_tc_cuda(p2, wf32, out, 1e-5, mb, out.new_empty(0) if pst is None else pst)
 

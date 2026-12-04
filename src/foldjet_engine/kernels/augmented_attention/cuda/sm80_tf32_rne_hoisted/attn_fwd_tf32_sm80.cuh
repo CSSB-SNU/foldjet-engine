@@ -1,21 +1,29 @@
-// attn_fwd_tf32_sm80.cuh -- attention with a shared pair bias, forward, A100 / sm_80, FP32 operands on the TF32 tensor cores (mma.sync m16n8k8, fp32 accumulation): the twin of
-// attn_fwd_sm80.cuh for fp32 callers (head dim HD a multiple of 8: 32 or 48).
+// attn_fwd_tf32_sm80.cuh -- attention with a shared pair bias, forward, A100 / sm_80, FP32 operands on the TF32 tensor cores (mma.sync
+// m16n8k8, fp32 accumulation): the twin of attn_fwd_sm80.cuh for fp32 callers (head dim HD a multiple of 8: 32 or 48).
 //
-//   o[a, i, h, :] = softmax_k( scl q[a, i, h, :] . k[a, k, h, :] + bscl bias[h, i, k] ) @ v[a, k, h, :]        (base 2: scl = sm_scale log2 e, bscl = log2 e)
+//   o[a, i, h, :] = softmax_k( scl q[a, i, h, :] . k[a, k, h, :] + bscl bias[h, i, k] ) @ v[a, k, h, :]
+//     (base 2: scl = sm_scale log2 e, bscl = log2 e)
 //
-// Structure of the bf16 kernel (one CTA = (head h, 128-query tile) of one sample, 8 warps x 16 queries, K | V through an NKV-stage cp.async ring, the bias tile of the key tile through
-// a two-deep ring, online softmax in registers) with fp32 tiles.  What changes with TF32:
-//   * fragments.  A (16 x 8, row): a0 = A[g][t], a1 = A[g + 8][t], a2 = A[g][t + 4], a3 = A[g + 8][t + 4] (g = lane / 4, t = lane % 4); B (8 x 8, col): b0 = B[t][g], b1 = B[t + 4][g];
-//     C: c0 = C[g][2 t], c1 = C[g][2 t + 1], c2 = C[g + 8][2 t], c3 = C[g + 8][2 t + 1].  ldmatrix moves 16-bit units, but an fp32 element is exactly the pair a thread gets of a row, so the
-//     non-transposed ldmatrix.x4 loads Q's A fragments (and K's B fragments: rows = keys) from an fp32 tile unchanged.  Tile rows are PITCH = HD + 4 floats: an odd number of 16-byte
+// Structure of the bf16 kernel (one CTA = (head h, 128-query tile) of one sample, 8 warps x 16 queries, K | V through an NKV-stage cp.async
+// ring, the bias tile of the key tile through a two-deep ring, online softmax in registers) with fp32 tiles.  What changes with TF32:
+//   * fragments.  A (16 x 8, row): a0 = A[g][t], a1 = A[g + 8][t], a2 = A[g][t + 4], a3 = A[g
+//     + 8][t + 4] (g = lane / 4, t = lane % 4); B (8 x 8, col): b0 = B[t][g], b1 = B[t + 4][g];
+//     C: c0 = C[g][2 t], c1 = C[g][2 t + 1], c2 = C[g + 8][2 t], c3 = C[g + 8][2 t + 1].  ldmatrix moves 16-bit units, but an fp32 element
+//     is exactly the pair a thread gets of a row, so the
+//     non-transposed ldmatrix.x4 loads Q's A fragments (and K's B fragments: rows = keys) from an fp32 tile unchanged.  Tile rows are PITCH
+//     = HD + 4 floats: an odd number of 16-byte
 //     granules (ldmatrix conflict-free) that also makes the scalar V reads conflict-free (see below).
-//   * P V.  The S accumulator is already P's A fragment if the logical key index k of the mma is permuted: slot t <-> key 2 t, slot t + 4 <-> key 2 t + 1 of the 8-key tile (a0 = P[g][2 t]
-//     = c0, a1 = P[g + 8][2 t] = c2, a2 = P[g][2 t + 1] = c1, a3 = P[g + 8][2 t + 1] = c3).  V's B fragment is then b0 = V[2 t][n], b1 = V[2 t + 1][n]: two scalar shared loads per
-//     fragment (an 8 x 8 transpose by ldmatrix does not exist for 32-bit elements); with PITCH = HD + 4 the 32 lanes of such a load fall into 32 different banks.
-//   * the bias tile is fp32 [128][BN = 32] (16 KB), swizzled so the float2 fragment reads of a half-warp (4 rows x 32 bytes) cover all 32 banks.
-// E063: operands, including P/dS fragments, use explicit cvt.rna.tf32.f32 before the tensor core, matching the existing AdaLN TF32 rounding policy.  Masked keys: -inf in the bias, or per-sample penalties (KM,
-// as attn_fwd_sm80.cuh).  A row without a valid key gets a zero output.
-// Epilogues: GATE: sigmoid(g) o written to ``out`` (may alias q: a CTA reads its q tile before any other thread writes it); else o and the log-sum-exp lse[a][h][i] = m + log2 l.
+//   * P V.  The S accumulator is already P's A fragment if the logical key index k of the mma is permuted: slot t <-> key 2 t, slot t + 4
+//     <-> key 2 t + 1 of the 8-key tile (a0 = P[g][2 t] = c0, a1 = P[g + 8][2 t] = c2, a2 = P[g][2 t + 1] = c1, a3 = P[g + 8][2 t + 1] =
+//     c3).  V's B fragment is then b0 = V[2 t][n], b1 = V[2 t + 1][n]: two scalar shared loads per fragment (an 8 x 8 transpose by ldmatrix
+//     does not exist for 32-bit elements); with PITCH = HD + 4 the 32 lanes of such a load fall into 32 different banks.
+//   * the bias tile is fp32 [128][BN = 32] (16 KB), swizzled so the float2
+//     fragment reads of a half-warp (4 rows x 32 bytes) cover all 32 banks.
+// E063: operands, including P/dS fragments, use explicit cvt.rna.tf32.f32 before the tensor core, matching the existing AdaLN TF32 rounding
+// policy.  Masked keys: -inf in the bias, or per-sample penalties (KM, as attn_fwd_sm80.cuh).  A row without a valid key gets a zero
+// output.
+// Epilogues: GATE: sigmoid(g) o written to ``out`` (may alias q: a CTA reads its q tile
+// before any other thread writes it); else o and the log-sum-exp lse[a][h][i] = m + log2 l.
 #pragma once
 #include "attn_fwd_sm80.cuh"
 
@@ -70,13 +78,15 @@ struct Fwd32Cfg {
   static constexpr int PEN_BYTES = KM ? BN * 4 : 0;
   static constexpr int STAGE = KV_BYTES + PEN_BYTES;
   static constexpr int B_BYTES = BM * BN * 4;                // fp32 bias tile
-  static constexpr int NBIAS = (NKV - 1) / R + 1;            // the bias tile of key tile j rides with the K | V of its first sample: the tiles in flight
+  static constexpr int NBIAS = (NKV - 1) / R + 1;            // the bias tile of key tile j rides with the K
+                                                             // | V of its first sample: the tiles in flight
   static constexpr int OFF_Q = 0, OFF_KV = OFF_Q + Q_BYTES, OFF_B = OFF_KV + NKV * STAGE;
   static constexpr int SMEM = OFF_B + NBIAS * B_BYTES;
 };
 
-// The cp.async work of one pipeline stage of the forward and of the query-side backward: the K | V tile of sub-step s = (key tile j = s / R, sample r = s % R) (and its penalties) and,
-// for the first sample of a key tile, its bias tile.  G: Fwd32Cfg or Dq32Cfg (HD, BN, R, NKV, NBIAS, KV_BYTES, STAGE, B_BYTES, OFF_KV, OFF_B, KM, T).
+// The cp.async work of one pipeline stage of the forward and of the query-side backward: the K | V tile of sub-step s = (key tile j = s /
+// R, sample r = s % R) (and its penalties) and, for the first sample of a key tile, its bias tile.  G: Fwd32Cfg or Dq32Cfg (HD, BN, R, NKV,
+// NBIAS, KV_BYTES, STAGE, B_BYTES, OFF_KV, OFF_B, KM, T).
 template <class G>
 struct KVBias32Loader {
   static constexpr int HG = G::HD / 4, BN = G::BN, R = G::R, NKV = G::NKV;
@@ -152,7 +162,8 @@ __global__ void __launch_bounds__(256, G::MINB) attn_fwd_tf32_kernel(const Fwd32
 #pragma unroll
   for (int i = 0; i < NO; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
 
-  const int qrow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);        // ldmatrix row of this lane in the Q tile (matrices 0 / 1: rows 0-7 / 8-15; 2 / 3 the same rows, +4 columns)
+  const int qrow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);        // ldmatrix row of this lane in the Q tile (matrices 0 /
+                                                                          // 1: rows 0-7 / 8-15; 2 / 3 the same rows, +4 columns)
   const int krow = (lane & 7) + 8 * (lane >> 4);                           // ldmatrix row of this lane in a pair of K n-tiles
   for (int j = 0; j < NJ; ++j) {
     cp_async_wait<NKV - 2>();

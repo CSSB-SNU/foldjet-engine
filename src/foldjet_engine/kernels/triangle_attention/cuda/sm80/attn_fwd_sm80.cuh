@@ -35,20 +35,24 @@ struct AttnParams {
   long long ldq, ldk, ldv, ldo;     // row strides in elements
   int L, H;
   float scl;                        // log2 e / sqrt(32)
-  // the gated variant (AttnCfg::GATE): aout = bf16(sigmoid(gate) bf16(out)) as the output projection's operand, gate = the front's g columns; `out` may then be nullptr (inference)
+  // the gated variant (AttnCfg::GATE): aout = bf16(sigmoid(gate) bf16(out)) as the output
+  // projection's operand, gate = the front's g columns; `out` may then be nullptr (inference)
   const __nv_bfloat16* gate;        // token-major [z * L * L][ldgate], head h = columns [32 h, 32 h + 32)
   __nv_bfloat16* aout;              // token-major [z * L * L][ldao]
   long long ldgate, ldao;
   const int *indices = nullptr, *counts = nullptr;  // optional compact key order and live counts, [Z, L] / [Z]
   const __nv_bfloat16* dense_bias = nullptr;        // unpermuted bias for the adaptive gated inference core
-  const int* key_tiles = nullptr;                   // optional [z]: 32-key slots up to each sample's last live key (rf_key_tiles); later keys are dead in every row
+  const int* key_tiles = nullptr;                   // optional [z]: 32-key slots up to each sample's last live
+                                                    // key (rf_key_tiles); later keys are dead in every row
 };
 
 #ifndef A100_ATTN_FIXALL
-#define A100_ATTN_FIXALL 1    // 1: the tuned inference cores of every length (and the adaptive core's dense branch) use the fixed-shift softmax (experiment flag, with A100_ATTN_NOSHIFT)
+#define A100_ATTN_FIXALL 1    // 1: the tuned inference cores of every length (and the adaptive core's dense
+                              // branch) use the fixed-shift softmax (experiment flag, with A100_ATTN_NOSHIFT)
 #endif
 #ifndef A100_ATTN_NOSHIFT
-#define A100_ATTN_NOSHIFT 1   // 1: the fixed-shift variants use no shift at all (weights 2^s); an overflowed / tiny / empty sum sends the CTA to the online softmax
+#define A100_ATTN_NOSHIFT 1   // 1: the fixed-shift variants use no shift at all (weights 2^s); an
+                              // overflowed / tiny / empty sum sends the CTA to the online softmax
 #endif
 
 template <int R_, int NKV_, int BN_, int MINB_, bool GATE_ = false, bool COMPACT_ = false, int BM_ = 128, bool FIXED_SHIFT_ = false>
@@ -78,9 +82,10 @@ DEVI uint32_t bias_off(uint32_t row, uint32_t g) {
 
 DEVI float ex2f(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 
-// The cp.async work of one pipeline stage of the forward and of the query-side backward: the K | V tile of sub-step s = (key tile j = s / R, pair row r = s % R)
-// and, for the first row of a key tile, its bias tile.  Everything that depends on the thread only (shared-memory offsets, the global pointers at (row0, key tile
-// 0)) is made once in the constructor, so the loop pays one 64-bit address update per chunk instead of the whole index computation.  G: AttnCfg or DqCfg.
+// The cp.async work of one pipeline stage of the forward and of the query-side backward: the K | V tile of sub-step s = (key tile j = s /
+// R, pair row r = s % R) and, for the first row of a key tile, its bias tile.  Everything that depends on the thread only (shared-memory
+// offsets, the global pointers at (row0, key tile 0)) is made once in the constructor, so the loop pays one 64-bit address update per chunk
+// instead of the whole index computation.  G: AttnCfg or DqCfg.
 template <class G, bool COMPACT = false>
 struct KVBiasLoader {
   static constexpr int BN = G::BN, R = G::R, NKV = G::NKV, KVN = (8 * BN + G::NTHR - 1) / G::NTHR, BI = BN / 16;
@@ -171,13 +176,15 @@ DEVI bool attn_fwd_body(const AttnParams p) {
     for (int i = 0; i < 4; ++i) acc[r][i][0] = acc[r][i][1] = acc[r][i][2] = acc[r][i][3] = 0.f;
   }
 
-  const int qrow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);   // ldmatrix row of this lane: Q rows (V keys, K keys use other lane bits below)
+  const int qrow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);   // ldmatrix row of this lane: Q rows (V
+                                                                     // keys, K keys use other lane bits below)
   for (int j = 0; j < NJ; ++j) {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const int s = j * R + r, st = s % NKV;
       cp_async_wait<NKV - 2>();
-      __syncthreads();                                   // sub-step s landed; every warp is past s - 1, so its stage is free for s + NKV - 1
+      __syncthreads();                                   // sub-step s landed; every warp is past s -
+                                                         // 1, so its stage is free for s + NKV - 1
       issue(s + NKV - 1);
       if (r == 0) {                                      // this key tile's bias fragments: bias * log2 e in the S accumulator layout
         const uint32_t bb = sbase + G::OFF_B + (j & 1) * G::B_BYTES;
@@ -275,7 +282,8 @@ DEVI bool attn_fwd_body(const AttnParams p) {
   if constexpr (G::COMPACT) cp_async_wait<0>();
   // ---- epilogue: O / l (a zero sum -> zero output), bf16 stores, optionally the log-sum-exp
   bool bad = false;
-  uint32_t gate_w[G::GATE ? R : 1][2][4];                            // the gated variant reads g first, all of it before the first store (the stores are volatile asm: a load after one would wait for it)
+  uint32_t gate_w[G::GATE ? R : 1][2][4];                            // the gated variant reads g first, all of it before the first store
+                                                                     // (the stores are volatile asm: a load after one would wait for it)
   if constexpr (G::GATE) {
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -308,13 +316,15 @@ DEVI bool attn_fwd_body(const AttnParams p) {
       for (int nt = 0; nt < 4; ++nt) {
         const uint32_t ow = pack_bf16(acc[r][nt][2 * hh] * inv, acc[r][nt][2 * hh + 1] * inv);
         if (!G::GATE || p.out != nullptr) stg32(p.out + tok * p.ldo + h * TA_D + 8 * nt + 2 * (lane & 3), ow);
-        if constexpr (G::GATE) {                                  // a = bf16(sigmoid(g) o): the module's sigmoid-gate statement (f3_sm80.cuh's gate_pair)
+        if constexpr (G::GATE) {                                  // a = bf16(sigmoid(g) o): the module's sigmoid-gate
+                                                                  // statement (f3_sm80.cuh's gate_pair)
           const uint32_t gw = gate_w[r][hh][nt];
           stg32(p.aout + tok * p.ldao + h * TA_D + 8 * nt + 2 * (lane & 3), pack_bf16(bf16lo(ow) * sigmoid(bf16lo(gw)), bf16hi(ow) * sigmoid(bf16hi(gw))));
         }
       }
       if (p.lse != nullptr && (lane & 3) == 0) {
-        const float mm = G::NOSHIFT ? 0.f : (m[r][hh] == -INFINITY ? -1e38f : m[r][hh]);   // unshifted weights: the log-sum-exp is log2 of the plain sum
+        const float mm = G::NOSHIFT ? 0.f : (m[r][hh] == -INFINITY ? -1e38f : m[r][hh]);   // unshifted weights: the log-sum-exp
+                                                                                           // is log2 of the plain sum
         p.lse[((long long)(z * p.H + h) * L + (row0 + r)) * L + query] = mm + log2f(lt > 0.f ? lt : 1.f);
       }
     }
@@ -362,7 +372,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_adaptive_fwd_kernel(con
     using Dense = AttnCfg<G::R, G::NKV, G::BN, G::MINB, G::GATE, false, G::BM, (bool)A100_ATTN_FIXALL>;
     AttnParams dense = p;
     dense.bias = p.dense_bias;
-    attn_checked_body<Dense>(dense);                                  // the fixed-shift dense core recomputes an unseeded / overflowed CTA online
+    attn_checked_body<Dense>(dense);                                  // the fixed-shift dense core recomputes
+                                                                      // an unseeded / overflowed CTA online
   } else {
     attn_fwd_body<G>(p);
   }

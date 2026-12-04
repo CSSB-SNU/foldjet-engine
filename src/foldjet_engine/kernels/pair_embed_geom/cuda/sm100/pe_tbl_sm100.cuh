@@ -41,13 +41,15 @@ constexpr int NBLK = 74;          // pair slices: 2 channel halves x 74 = 148 CT
 
 // R: the row decoder of one builder
 //   R::NPADMAX  rows of the one-hot buffer (a multiple of 16), R::TCOLS TMEM columns (power of two >= NPADMAX), R::MAXR rows a pair can use
-//   R::Code, R::CB (its bytes: 16 = a [64][4] int32 TMA box of a 2-D map; 4 = one int32 word, copied by the producer warp's lanes, two a lane,
+//   R::Code, R::CB (its bytes: 16 = a [64][4] int32 TMA box of a 2-D map; 4 = one int32 word, copied by the producer warp's lanes, two a
+//   lane,
 //   one tile ahead in registers -- a rank-1 tensor map faulted), R::DEAD (the code of no pair)
 //   int rows(const Code&, int (&r)[MAXR], uint32_t (&v)[MAXR]) const   its rows and bf16 values (bits)
-// the reduce of the slice partials inside the launch (FR, 2026-11-17): every CTA, after a grid barrier, sums its share of the columns over the
-// slices in slice order into dw [256][NTAB] (each sum rounded to bf16): the adds and the rounding of reduce_parts_t<true>, the same bits, without
-// the reduce launch (~2 us of graph node) and with all SMs reading the partials (the reduce kernel: 7.8 us for 12 MB on 79-157 CTAs). The launch
-// is cooperative (every CTA resident: one per SM); bar [2] = (arrivals, generation), zero once, reusable by every launch on the device.
+// the reduce of the slice partials inside the launch (FR): every CTA, after a grid barrier, sums its share of the columns over the
+// slices in slice order into dw [256][NTAB] (each sum rounded to bf16): the adds and the rounding of reduce_parts_t<true>, the same bits,
+// without the reduce launch (~2 us of graph node) and with all SMs reading the partials (the reduce kernel: 7.8 us for 12 MB on 79-157
+// CTAs). The launch is cooperative (every CTA resident: one per SM); bar [2] = (arrivals, generation), zero once, reusable by every launch
+// on the device.
 __device__ __forceinline__ void grid_barrier(unsigned* bar, unsigned nct) {
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -252,9 +254,9 @@ inline size_t smem_bytes() {
   return 1024 + (size_t)NS * GST + (size_t)NF * R::NPADMAX * 128 + (size_t)NS * TP * R::CB + (2 * NS + 2 * NF + 1) * 8 + 16;
 }
 
-// dtbl[k] = sum over the n partials [n][NTAB * 256] in order (fp32 adds, one rounding to OutT). 16 partials are requested at once (2026-11-17:
-// with 4 in flight the 74 strided loads of a thread were 19 dependent round trips, ~11 us whatever the table size); the adds keep their order
-// (a missing partial adds +0), so the sums are the same bits.
+// dtbl[k] = sum over the n partials [n][NTAB * 256] in order (fp32 adds, one rounding to OutT). 16 partials are requested at once (
+// with 4 in flight the 74 strided loads of a thread were 19 dependent round trips, ~11 us whatever the table size); the adds keep their
+// order (a missing partial adds +0), so the sums are the same bits.
 template <typename OutT>
 __global__ void __launch_bounds__(256) reduce_parts(const float* __restrict__ part, OutT* __restrict__ out, int n, long width) {
   const long k4 = (long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -272,8 +274,8 @@ __global__ void __launch_bounds__(256) reduce_parts(const float* __restrict__ pa
   o[0] = sm100::from_f<OutT>(s.x); o[1] = sm100::from_f<OutT>(s.y); o[2] = sm100::from_f<OutT>(s.z); o[3] = sm100::from_f<OutT>(s.w);
 }
 
-// reduce_parts written in the weight's layout: dw [256][NTAB] fp32 (no transposed copy afterwards); RB: every sum rounded to bf16 first (the
-// value of the bf16 table gradient reduce_parts<__nv_bfloat16> writes), else the fp32 sum. The same adds in the same order.
+// reduce_parts written in the weight's layout: dw [256][NTAB] fp32 (no transposed copy afterwards); RB: every sum rounded to bf16 first
+// (the value of the bf16 table gradient reduce_parts<__nv_bfloat16> writes), else the fp32 sum. The same adds in the same order.
 template <bool RB>
 __global__ void __launch_bounds__(256) reduce_parts_t(const float* __restrict__ part, float* __restrict__ dw, int n, int NTAB) {
   const long k4 = (long)blockIdx.x * blockDim.x + threadIdx.x, width = (long)NTAB * 256;
@@ -295,8 +297,8 @@ __global__ void __launch_bounds__(256) reduce_parts_t(const float* __restrict__ 
   dw[(ch + 0) * NTAB + row] = s.x; dw[(ch + 1) * NTAB + row] = s.y; dw[(ch + 2) * NTAB + row] = s.z; dw[(ch + 3) * NTAB + row] = s.w;
 }
 
-// reduce_parts_t with two columns a thread and up to 80 partials requested at once (one round trip for the 74 slices instead of five dependent
-// ones); the same adds in the same order (a missing partial adds +0)
+// reduce_parts_t with two columns a thread and up to 80 partials requested at once (one round trip for the 74 slices instead of five
+// dependent ones); the same adds in the same order (a missing partial adds +0)
 template <bool RB>
 __global__ void __launch_bounds__(256) reduce_parts_t2(const float* __restrict__ part, float* __restrict__ dw, int n, int NTAB) {
   const long k2 = (long)blockIdx.x * blockDim.x + threadIdx.x, width = (long)NTAB * 256;
@@ -323,7 +325,8 @@ inline CUtensorMap g_map(const void* g, long long P) {
   return sm100::make_map<2>(g, {256ull, (uint64_t)P}, {256ull}, {64u, 64u}, CU_TENSOR_MAP_SWIZZLE_128B, "pair-embed gradient");
 }
 
-// the 16-byte codes [ncodes][4] int32 as (4, ncodes), box (4, 64); past the end: zero fill (no live bit). A 4-byte code needs no map (G's is passed).
+// the 16-byte codes [ncodes][4] int32 as (4, ncodes), box (4, 64); past the
+// end: zero fill (no live bit). A 4-byte code needs no map (G's is passed).
 template <class R>
 inline CUtensorMap c_map(const void* codes, long long ncodes) {
   return sm100::make_map<2>(codes, {4ull, (uint64_t)ncodes}, {4ull}, {4u, 64u}, CU_TENSOR_MAP_SWIZZLE_NONE, "pair-embed codes",
@@ -343,8 +346,8 @@ inline void launch(const void* g, long long P, const void* codes, long long ncod
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// launch + the fused reduce (FR) into dw [256][NTAB] fp32: one cooperative launch of 2 x nblk CTAs (at most one per SM); bar: 2 zeroed words.
-// Programmatic stream serialization: the CTAs set up (barriers, TMEM, the zeroed one-hot buffers) while the previous kernel ends
+// launch + the fused reduce (FR) into dw [256][NTAB] fp32: one cooperative launch of 2 x nblk CTAs (at most one per SM); bar: 2 zeroed
+// words. Programmatic stream serialization: the CTAs set up (barriers, TMEM, the zeroed one-hot buffers) while the previous kernel ends
 template <class R>
 inline void launch_fr(const void* g, long long P, const void* codes, long long ncodes, const R& rd, int NTAB, int nchunk, int ncw, float* tpart,
                       float* dw, unsigned* bar, cudaStream_t st, int nblk) {

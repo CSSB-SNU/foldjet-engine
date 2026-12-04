@@ -4,10 +4,11 @@
 //   S | B = aff [Ws | Wb]^T                               two 128 x 128 products on mma.sync m16n8k16, fp32 accumulation, NOT rounded
 //   y = rn(sigmoid(S + sb) (x - mean) rstd + B)           LN(x) without affine, fp32 statistics; one rounding
 //
-// The three row-sized streams (x, cond in, y out: 768 bytes a row) are all the kernel moves: the [M, 256] S | B of the cuBLAS composition never exists.  One persistent CTA per SM
-// (or two), NW warps; the weights stay in shared memory in the f1 row order (adaln_mma.cuh); every warp loops over tiles of 16 consecutive rows (tile = 16 rows of the flattened
-// [M, 128]), loading the tile's x and cond rows as the vectors of its A fragments before anything waits for them.  Row r reads cond row r % P (P < M: one conditioning shared by
-// M / P samples).  With ``xst`` / ``cst`` the kernel also writes the (mean, rstd) of every x row and of every cond row (P == M) for the backward.
+// The three row-sized streams (x, cond in, y out: 768 bytes a row) are all the kernel moves: the [M, 256] S | B of the cuBLAS composition
+// never exists.  One persistent CTA per SM (or two), NW warps; the weights stay in shared memory in the f1 row order (adaln_mma.cuh); every
+// warp loops over tiles of 16 consecutive rows (tile = 16 rows of the flattened [M, 128]), loading the tile's x and cond rows as the
+// vectors of its A fragments before anything waits for them.  Row r reads cond row r % P (P < M: one conditioning shared by M / P samples).
+// With ``xst`` / ``cst`` the kernel also writes the (mean, rstd) of every x row and of every cond row (P == M) for the backward.
 #pragma once
 #include "adaln_mma.cuh"
 
@@ -30,7 +31,8 @@ struct AdalnAtomFwdParams {
 template <int NW_, int MINB_, bool PF_ = false>
 struct AdalnAtomFwdCfg {
   static constexpr int NW = NW_, NTHR = NW_ * 32, MINB = MINB_;
-  static constexpr bool PF = PF_;                                        // cp.async prefetch of the next tile into a per-warp staging buffer (x rows | cond rows: 8 KB)
+  static constexpr bool PF = PF_;                                        // cp.async prefetch of the next tile into a per-warp
+                                                                         // staging buffer (x rows | cond rows: 8 KB)
   static constexpr int STAGE = 8192, SMEM = 2 * QF_ROWS * 256 + (PF_ ? NW_ * 8192 : 0);   // Ws | Wb (| the staging buffers)
 };
 
@@ -46,14 +48,16 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) adaln_atom_fwd_kernel(const 
   cp_async_wait<0>();
   __syncthreads();
 
-  uint32_t wbq[4];                                                       // B-fragment address of channel chunk kb in row g8 of a group of 8 packed rows
+  uint32_t wbq[4];                                                       // B-fragment address of channel chunk kb
+                                                                         // in row g8 of a group of 8 packed rows
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
   const long ntile = (p.M + 15) / 16;
   const long first = (long)blockIdx.x * G::NW + warp, stride = (long)gridDim.x * G::NW;
   const uint32_t sstage = sbase + 2 * QF_ROWS * 256 + warp * G::STAGE;
-  // the staging buffer receives the tile's x rows (4 KB) then its cond rows (4 KB), 256 B rows in the qf_woff order: a warp copies 2 rows per instruction (coalesced 512 B)
+  // the staging buffer receives the tile's x rows (4 KB) then its cond rows (4 KB), 256
+  // B rows in the qf_woff order: a warp copies 2 rows per instruction (coalesced 512 B)
   auto prefetch = [&](long t) {
     for (int i = lane; i < 256; i += 32) {
       const int r = i >> 4, c = i & 15;
@@ -70,7 +74,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) adaln_atom_fwd_kernel(const 
     bool rok[2];
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) { rr[hh] = tile * 16 + g8 + 8 * hh; rok[hh] = rr[hh] < p.M; }
-    // every input of the tile is requested before anything waits for it (PF: it was requested during the previous tile and is read from the staging buffer)
+    // every input of the tile is requested before anything waits for it (PF: it
+    // was requested during the previous tile and is read from the staging buffer)
     uint4 ux[2][4], uc[2][4];
     if (G::PF) {
       cp_async_wait<0>();

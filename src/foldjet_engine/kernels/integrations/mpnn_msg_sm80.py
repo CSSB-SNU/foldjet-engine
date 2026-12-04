@@ -90,7 +90,8 @@ def _aligned(t: torch.Tensor) -> torch.Tensor:
     return t if t.data_ptr() % 16 == 0 else t.clone()
 
 
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- hidden message
+# ------------------------------------------------------------------------------------------------------------------------------------------
+# hidden message
 def serves_message(preactivation: torch.Tensor, backend: str) -> bool:
     """The gate of ``message_hidden_reduce`` after its own contract check passed (bf16 [..., 48, 128] contiguous, [128, 128] / [128] projection, fp32 mask): an A100 and the extension builds."""
     return backend != "pytorch" and _enabled() and _a100(preactivation.device) and _message_loads()
@@ -187,7 +188,8 @@ def message_hidden_reduce(
     return _Message.apply(preactivation, weight, bias, edge_mask, neighbor_scale)
 
 
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- node message
+# ------------------------------------------------------------------------------------------------------------------------------------------
+# node message
 def serves_node(edge_states: torch.Tensor, backend: str) -> bool:
     """The gate of ``node_message_reduce`` after ``node_message_supported`` passed (bf16 [B, T, K, 128] edges with K <= 128, bf16 [B, T, 128] node projections, int64 indices, bf16 or fp32-under-autocast
     parameters, fp32 or bf16 mask): an A100 and the extension builds (``backend`` is one of the Triton policies: both run the same replaying path)."""
@@ -323,7 +325,8 @@ def _node_bwd(
         k,
         neighbor_scale,
     )
-    # Autocast's Linear rounds a bias gradient to BF16 before the FP32 parameter gradient (the Triton path keeps that boundary). The rounding lives HERE, inside the op: a bf16 round trip in the traced
+    # Autocast's Linear rounds a bias gradient to BF16 before the FP32 parameter gradient (the Triton path keeps that boundary). The
+    # rounding lives HERE, inside the op: a bf16 round trip in the traced
     # graph would be fused away by Inductor (it keeps fused intermediates in fp32), and compiled would no longer equal eager.
     db2 = db2.to(torch.bfloat16).to(torch.float32)
     return [
@@ -394,7 +397,8 @@ class _NodeMessage(torch.autograd.Function):
             grad_edge_weight,
             grad_hidden_weight,
             grad_hidden_bias,
-        ) = _node_bwd(grad_reduced.contiguous(), *saved, ctx.neighbor_scale)  # pyright: ignore[reportCallIssue]  -- *saved: the tensors forward saved, in _node_bwd's order
+            # *saved: the tensors forward saved, in _node_bwd's order
+        ) = _node_bwd(grad_reduced.contiguous(), *saved, ctx.neighbor_scale)  # pyright: ignore[reportCallIssue]
         return (
             grad_edge,
             grad_query.to(query_dtype),
@@ -444,7 +448,8 @@ def node_message_reduce(
     )
 
 
-# ------------------------------------------------------------------------------------------------------------------------------------------------------------------- relative position
+# ------------------------------------------------------------------------------------------------------------------------------------------
+# relative position
 def serves_relpos(bucket: torch.Tensor, table: torch.Tensor, bias: torch.Tensor) -> bool:
     """The gate of ``relative_position_embed`` (backend ``triton``) after its contract check passed: an A100, a 16-channel table of at most 79 buckets, bf16 or fp32."""
     return (

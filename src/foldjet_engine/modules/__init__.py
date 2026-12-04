@@ -12,17 +12,20 @@ One file per op family; a folder only where a family needs several files:
     pairformer.py  PairformerBlock, Pairformer, PairformerConfig
     mpnn/          ProteinMPNN (features, layers, model, loss)
     attention.py   AttentionPairBias, AugmentedAttentionPairBias (+ FlatQKNorm / Ungated variants), BiasOnlyAttention
-    token_dit.py   TokenDiT (selector) + one block class per model: TokenDiTProtenix (also AF3) / Boltz2 / RoseTTAFold3 / Chai1 / MiniWorld /
-                   MiniWorldBiasOnly
+    token_dit.py   TokenDiT (selector) + one block class per model: TokenDiTProtenix (also AF3) / Boltz2 / RoseTTAFold3 / Chai1 /
+                   MiniWorld / MiniWorldBiasOnly
     atom_dit.py    AtomDiT (selector) + one block class per model: AtomDiTOpenFold3 (also AF3) / Boltz2 / RoseTTAFold3 / Chai1 / Protenix /
                    ESMFold2 / MiniWorld, SWA3DRoPEAttention, SWAAtomTransformer
-    dit_stack.py   TokenDiTStack / AtomDiTStack (n blocks of one model, run in order), from_shared_pair (a released stack's shared pair norm)
+    dit_stack.py   TokenDiTStack / AtomDiTStack (n blocks of one model, run in order), from_shared_pair (a released stack's shared pair
+                   norm)
     residual.py    ParallelResidual / parallel_residual (the fused residual add of parallel branches: x + sum_i (y_i - x))
     embedder.py    InputFeatureEmbedder
     smooth_lddt.py SmoothLddtLoss (the diffusion loss, AF3 Algorithm 27)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
-    pair_embed.py  PairEmbedAdaLN, PairEmbedGeom, PairEmbedCA (La-Proteina's pair embeddings: the denoiser's pair builder, the autoencoder's encoder / decoder pair)
-    token_pair_init.py  TokenPairInit (the input feature embedder's token-pair initialisation: left + right + relative-position and bond Linears)
+    pair_embed.py  PairEmbedAdaLN, PairEmbedGeom, PairEmbedCA (La-Proteina's pair embeddings: the denoiser's pair builder, the
+                   autoencoder's encoder / decoder pair)
+    token_pair_init.py  TokenPairInit (the input feature embedder's token-pair initialisation: left + right + relative-position and
+                   bond Linears)
     init.py        apply_init / describe_init: parameter initialisation from presets (init_presets/*.yaml) and config (docs/init.md)
 """
 

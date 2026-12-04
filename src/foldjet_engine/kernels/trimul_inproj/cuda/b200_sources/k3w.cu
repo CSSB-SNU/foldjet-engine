@@ -10,9 +10,9 @@
 // Work item = 128 tokens x 128 output channels (p and g accumulators, 2 x 128 TMEM columns, double buffered). K streams through
 // a ring of 32 KB stages (A 16 KB + B 16 KB): H / 64 stages of (t block, Wp' block), then D / 64 of (x block, Wg' block).
 // 128 + 32 EPW threads: warp 0 TMA (stages), warp 1 MMA, warp 2 TMEM alloc, warp 3 TMA (residual x tile); warps 4.. epilogue
-// (thread = token; EPW = 8: two warps per TMEM lane quarter, each half of the item's channels -- 2026-11-17, the epilogue's sigmoid /
+// (thread = token; EPW = 8: two warps per TMEM lane quarter, each half of the item's channels -- the epilogue's sigmoid /
 // fold arithmetic was latency-bound at one warp per SM sub-partition).
-// Schedule (2026-11-17): with many token tiles per CTA ("grouped") a CTA runs every channel item of a token tile back to back, so the
+// Schedule: with many token tiles per CTA ("grouped") a CTA runs every channel item of a token tile back to back, so the
 // second item's t / x K-blocks are L2 hits of the first's on the same die (before: items of one tile on neighbouring CTAs, which on
 // the two-die B200 could each fetch the tile from HBM).
 #include "sm100.cuh"
@@ -33,32 +33,35 @@ static __device__ unsigned long long g_k3tl[160][32];
 namespace k3w {
 
 #ifndef K3W_GREG
-#define K3W_GREG 0   // 1: inference epilogue with the residual and y through registers / global (measured +30-40 % at D256 / D384 L1024 / L768, +3-12 % D512: off)
+#define K3W_GREG 0   // 1: inference epilogue with the residual and y through registers / global
+                     // (measured +30-40 % at D256 / D384 L1024 / L768, +3-12 % D512: off)
 #endif
-// (n2 2026-11-18) inference, D >= 256, item epilogue pipeline: the next item's per-channel vectors and mu_i / rs_i are prefetched (global loads in flight
-// during the current item), the output TMA store is issued by warp 3 (no epilogue thread waits for a store); the second and later items of a CTA
-// no longer wait ~1.3 us for the previous item's store read + the reload of the residual tile. K3W_X2_<D>: 0 the previous form; 1 also
-// two residual / output tiles (one weight-stage ring slot less); 2 one tile.
+// (n2) inference, D >= 256, item epilogue pipeline: the next item's per-channel vectors and mu_i / rs_i are prefetched (global loads in
+// flight during the current item), the output TMA store is issued by warp 3 (no epilogue thread waits for a store); the second and later
+// items of a CTA no longer wait ~1.3 us for the previous item's store read + the reload of the residual tile. K3W_X2_<D>: 0 the previous
+// form; 1 also two residual / output tiles (one weight-stage ring slot less); 2 one tile.
 #ifndef K3W_X2_256
 #define K3W_X2_256 1   // D256 mode 1: L128 30.6 -> 30.1, L256 84.5 -> 82.0, L384 176.0 -> 168.8 us (CUPTI span, 3 chains); mode 2 level
 #endif
 #ifndef K3W_X2_256B
-#define K3W_X2_256B 0   // D256 bidirectional (H 512: 12 stages an item): mode 1 measured +2..3 % at L256-L512 (the stage ring is the limit there)
+#define K3W_X2_256B 0   // D256 bidirectional (H 512: 12 stages an item): mode 1 measured
+                        // +2..3 % at L256-L512 (the stage ring is the limit there)
 #endif
 #ifndef K3W_X2_384
-#define K3W_X2_384 0   // (measured: mode 2 level, mode 1 +3 % at L256: one stage ring slot less costs more than the epilogue gains at D384 / D512)
+#define K3W_X2_384 0   // (measured: mode 2 level, mode 1 +3 % at L256: one stage ring
+                       // slot less costs more than the epilogue gains at D384 / D512)
 #endif
 #ifndef K3W_X2_512
 #define K3W_X2_512 0
 #endif
 #ifndef K3W_SIG
-#define K3W_SIG 2   // epilogue sigmoid: 0 ex2 + rcp (two MUFU ops), 2 tanh.approx (one MUFU op; 2026-11-17, k1w / k3g's form)
+#define K3W_SIG 2   // epilogue sigmoid: 0 ex2 + rcp (two MUFU ops), 2 tanh.approx (one MUFU op, k1w / k3g's form)
 #endif
 #ifndef K3W_EPW
 #define K3W_EPW 8
 #endif
 constexpr int EPW = K3W_EPW, NTHR = 128 + 32 * EPW, ECH = 128 / (EPW / 4);   // epilogue warps, threads, channels per epilogue warp
-// OST (inference, 2026-11-18): the LN_out statistics (mu_o / rs_o) computed in this kernel from the t stages it already streams
+// OST (inference): the LN_out statistics (mu_o / rs_o) computed in this kernel from the t stages it already streams
 // (no wide_ln_stats launch): four more warps (warps 4 + EPW ..) read every t stage from shared memory as it lands (thread = 8 tokens
 // x 8 channels of the stage, pivot-shifted sums as ln_stats), arrive on the stage's empty barrier with the MMA, and hand the per-token
 // mean / rstd of each item to the epilogue through a double-buffered shared-memory table. Items of a token tile already seen by
@@ -118,7 +121,7 @@ DEV float4 lds128f_k3w(uint32_t a) {
   asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(a));
   return v;
 }
-// the per-channel epilogue vectors through ld.shared (2026-11-18 pass 12: as a generic float* they compiled to LD.E -- the generic path,
+// the per-channel epilogue vectors through ld.shared (pass 12: as a generic float* they compiled to LD.E -- the generic path,
 // ~2x the epilogue time); uniform across the warp (lanes = tokens of the same channel): one broadcast wavefront
 #ifndef K3W_VLDS
 #define K3W_VLDS 1
@@ -135,7 +138,8 @@ __global__ void __launch_bounds__(OST ? NTHR_OST : NTHR, 1)
                const float* __restrict__ mu_o, const float* __restrict__ rs_o, const float* __restrict__ mu_i,
                const float* __restrict__ rs_i, const __nv_bfloat16* __restrict__ ds, int items, int L, int grouped, int flags, float eps,
                const __nv_bfloat16* __restrict__ xg, __nv_bfloat16* __restrict__ yg) {
-  constexpr bool GR = K3W_GREG && !SAVE;   // S90: residual from global into registers, y stored from registers (the epilogue off shared memory)
+  constexpr bool GR = K3W_GREG && !SAVE;   // S90: residual from global into registers, y stored
+                                           // from registers (the epilogue off shared memory)
   constexpr int KBT = H / 64, KBX = D / 64, NKB = KBT + KBX, NTL = D / NTILE;
   constexpr int XM = SAVE ? 0 : xm_of(D, H);   // item epilogue pipeline mode (0 off, 1 two residual tiles, 2 one)
   constexpr bool X2 = XM != 0;
@@ -143,8 +147,9 @@ __global__ void __launch_bounds__(OST ? NTHR_OST : NTHR, 1)
   using LY = Lay<SAVE, OST, XM>;
   constexpr int NST = LY::NST, O_ST = LY::O_ST, O_XR = LY::O_XR, O_PS = LY::O_PS, O_GS = LY::O_GS, O_VEC = LY::O_VEC, O_BAR = LY::O_BAR;
   const int pdl = flags & 1;
-  // flags bit 4 (XF, OST inference, pass 15): the x / Wg' stages of a CTA's first item are loaded and multiplied BEFORE griddepcontrol.wait,
-  // then the t stages (the previous kernel triggers only after its own wait -- ctr trig 2 -- or completes: x is older than it)
+  // flags bit 4 (XF, OST inference, pass 15): the x / Wg' stages of a CTA's first item are loaded and multiplied BEFORE
+  // griddepcontrol.wait, then the t stages (the previous kernel triggers only after its own wait -- ctr trig 2 -- or completes: x is older
+  // than it)
   const int xf = (OST && pdl && (flags & 16)) ? 1 : 0;
   auto kb_of = [&](int j) { return xf ? (j < KBX ? KBT + j : j - KBX) : j; };   // stage j of an item -> K-block (t blocks 0..KBT-1)
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -206,8 +211,9 @@ __global__ void __launch_bounds__(OST ? NTHR_OST : NTHR, 1)
       if (OST && pdl && !xf) pdl_wait();
       int m0, n0;
       if constexpr (X2) {
-        // XB residual / output tiles: this thread loads item i's x tile into tile i % XB once the store of item i - XB (same tile) has read it,
-        // and issues every item's output store when the epilogue marks the tile written (y_ready): the epilogue warps never wait for a store
+        // XB residual / output tiles: this thread loads item i's x tile into tile i % XB once the store of item i - XB (same tile) has read
+        // it, and issues every item's output store when the epilogue marks the tile written (y_ready): the epilogue warps never wait for a
+        // store
         int cnt = 0;
         for (int i = 0; S.get(i, m0, n0); ++i, ++cnt) {
           const int b = XB == 2 ? (i & 1) : 0;
@@ -376,7 +382,8 @@ __global__ void __launch_bounds__(OST ? NTHR_OST : NTHR, 1)
 #else
 #define VSL(i) ldf2(vs + (i))
 #endif
-    if (pdl) pdl_wait();   // mu_o / rs_o are the previous kernel's (wide_ln_stats) output (OST: mu_i / rs_i, older); t, x, the weights and vec are older
+    if (pdl) pdl_wait();   // mu_o / rs_o are the previous kernel's (wide_ln_stats) output
+                           // (OST: mu_i / rs_i, older); t, x, the weights and vec are older
     int m0, n0;
     constexpr int VPT = (4 * NTILE) / (32 * EPW);   // X2: per-channel vector elements a thread prefetches
     static_assert((4 * NTILE) % (32 * EPW) == 0, "vs fill");
@@ -433,7 +440,8 @@ __global__ void __launch_bounds__(OST ? NTHR_OST : NTHR, 1)
       else if (!GR) mbar_wait(&B.xr_full, i & 1);
       if (et == 0 && i < 2) K3TL(12 + i)
       if (et == 0) K3T2(i, 7)
-      // (n2) the row-dropout scale: without it (inference, no dropout) the multiply by the constant 1.0 and the unpacking of its bf16 words are left out (the same bits)
+      // (n2) the row-dropout scale: without it (inference, no dropout) the multiply by the
+      // constant 1.0 and the unpacking of its bf16 words are left out (the same bits)
       auto epi_loop = [&](auto nods_t) {
       constexpr bool NODS = decltype(nods_t)::value;
 #pragma unroll 1
@@ -512,7 +520,8 @@ __global__ void __launch_bounds__(OST ? NTHR_OST : NTHR, 1)
       if (dsr == nullptr) epi_loop(std::true_type{}); else epi_loop(std::false_type{});
       if (et == 0 && i < 2) K3TL(i ? 7 : 4)
       if constexpr (X2) {
-        if (hn) {   // the next item's vectors into the other buffer (its last readers finished the previous item before this item's end barrier)
+        if (hn) {   // the next item's vectors into the other buffer (its last readers
+                    // finished the previous item before this item's end barrier)
 #pragma unroll
           for (int q = 0; q < VPT; ++q) vs[((i + 1) & 1) * 4 * NTILE + et + q * 32 * EPW] = vnext[q];
           mi_c = minx; ri_c = rinx;
@@ -558,8 +567,8 @@ int num_sms() {
 }  // namespace k3w
 
 // x [M, D], t [H, M], wpq = bf16(Wp g_o) [D, H], wgq = bf16(Wg g_i) [D, D] bf16; vec [4, D] fp32 = (sp, ep, sg, eg);
-// mu_o / rs_o / mu_i / rs_i [M] fp32; ds [B L, D] bf16 or none (M = B L L, tokens b-major); y [M, D] bf16; p_out / g_out [M, D] bf16 (training, optional):
-// the output projection p and the gate logit g, before the gate.
+// mu_o / rs_o / mu_i / rs_i [M] fp32; ds [B L, D] bf16 or none (M = B L L, tokens b-major); y [M, D] bf16; p_out / g_out [M, D] bf16
+// (training, optional): the output projection p and the gate logit g, before the gate.
 void k3w_forward(torch::Tensor x, torch::Tensor t, torch::Tensor wpq, torch::Tensor wgq, torch::Tensor vec, torch::Tensor mu_o,
                  torch::Tensor rs_o, torch::Tensor mu_i, torch::Tensor rs_i, c10::optional<torch::Tensor> ds, torch::Tensor y,
                  int64_t L, int64_t grid, c10::optional<torch::Tensor> p_out, c10::optional<torch::Tensor> g_out, int64_t pdl) {
@@ -583,7 +592,7 @@ void k3w_forward(torch::Tensor x, torch::Tensor t, torch::Tensor wpq, torch::Ten
   auto mps = save ? tmap::make(p_out->data_ptr(), bf, {(uint64_t)D, (uint64_t)M}, {(uint64_t)D * 2}, {64, 128}, CU_TENSOR_MAP_SWIZZLE_128B) : my;
   auto mgs = save ? tmap::make(g_out->data_ptr(), bf, {(uint64_t)D, (uint64_t)M}, {(uint64_t)D * 2}, {64, 128}, CU_TENSOR_MAP_SWIZZLE_128B) : my;
   const int items = (int)(M / TOK * (D / NTILE)), tiles = (int)(M / TOK);
-  // pdl bit 3 (inference, with OST; 2026-11-18 pass 13): the tile-grouped schedule at every length -- a CTA runs all D / 128 channel
+  // pdl bit 3 (inference, with OST;): the tile-grouped schedule at every length -- a CTA runs all D / 128 channel
   // items of a token tile back to back, so the LN_out statistics of a tile are computed once (OST) and its t / x K-blocks are L2 hits
   // for the later items -- on min(tiles, SMs) CTAs (L128: one tile a CTA). env TRIMUL_K3W_GRID / TRIMUL_K3W_GROUPED override (A/B).
   const char* gr_env = std::getenv("TRIMUL_K3W_GRID");

@@ -102,7 +102,8 @@ def _bwd_wg(master=False, affine_split=False, gatepipe=True):
 
 
 # --------------------------------------------------------------------------- forward
-# Batched samples (x [B, n, n, 64]): as ``h100_d64_b200gate`` -- rows = B n of the slow token axis in K1 / K3, planes [c, B n, n] folded into
+# Batched samples (x [B, n, n, 64]): as ``h100_d64_b200gate`` -- rows = B n of the slow token axis in K1 / K3, planes [c, B n, n] folded
+# into
 # cuBLAS's batch dim, pair mask [B n, n], dropout scale [B n, 64].
 def _front(x, w1, maskf, gi, bi, ab):
     kk, K = D64._k1()

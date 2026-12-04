@@ -6,7 +6,8 @@
 // consecutive (b0 = its first block). Per destination element:
 //   mode 0  dst[e] = src[e] (x scale[e % period] when period > 0)      the casts, cats (one segment per part) and folded LN weights
 //   mode 1  dst[e] = cs (0: the AdaLN shift biases; AttentionPairBias: the gate bias)
-//   mode 3  head-padded rows: dst row h dhp + j = src row h dh + j for j < dh, else 0 (rows of ``cols``; AttentionPairBias fp32, 16 x 24 as 16 x 32)
+//   mode 3  head-padded rows: dst row h dhp + j = src row h dh + j for j < dh, else 0 (rows of ``cols``; AttentionPairBias fp32, 16 x 24 as
+//   16 x 32)
 //   mode 4  head-padded columns: dst[r, h dhp + j] = src[r, h dh + j] for j < dh, else 0 (dst rows of ``cols`` = H dhp)
 //   (every mode but 1 then multiplies by cs)
 //   mode 2  the pair pack of a [768, K] weight for the tail kernels (bo_tail_bf16.cu / bo_tail_tf32.cu): cluster cl, NC = 768 / cl
@@ -14,12 +15,13 @@
 //           dst[((c (K / 2bw) + p) 2 + h) NC + n, k] = W[NC c + n, bw o_c(2 p + h) + k], o_c the natural order or, with zo > 0, CTA c's
 //           z order (its own zo k-blocks first: j < zo -> zo c + j; j < zo + zo c -> j - zo; else j)
 // Arithmetic: the value in fp32 (src and scale read as stored), one product, then one rounding to the destination: bf16 (rn), fp32,
-// or fp32 holding the nearest TF32 (``_tf32.tf32_grid``, which ``tf32.round_tf32`` applies). The same values as the torch pack, bit for bit.
+// or fp32 holding the nearest TF32 (``_tf32.tf32_grid``, which
+// ``tf32.round_tf32`` applies). The same values as the torch pack, bit for bit.
 // SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
 #include <cuda_bf16.h>
 
-// UNR vector groups per thread, every load before any store (2026-11-17: one load in flight per thread left a 7 M-element pack at
+// UNR vector groups per thread, every load before any store (one load in flight per thread left a 7 M-element pack at
 // ~17 us, latency-bound): a block covers PER_BLK consecutive elements of one segment, group u of thread t at (u TPB + t) VEC
 constexpr int MAXSEG = 48, VEC = 4, TPB = 256, UNR = 4, PER_BLK = TPB * VEC * UNR;
 

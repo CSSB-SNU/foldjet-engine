@@ -1,6 +1,7 @@
-"""The 5090_sm120 launch-config tables hold the fp32 training keys of an augment chunk of 8 / 12 / 24 samples x 384 tokens (width 384, 2048 / 4096 /
-8192 row buckets). Without them the Transition expand kernel ran its default config (131072 B of shared memory) and raised ``OutOfResources`` against
-the card's 101376 B; a stored config was timed on the card (a config that does not fit is recorded failed by the pretuner and never stored)."""
+"""The 5090_sm120 launch-config tables hold the fp32 training keys of an augment chunk of 8 / 12 / 24 samples x 384 tokens (width 384, 2048
+/ 4096 / 8192 row buckets). Without them the Transition expand kernel ran its default config (131072 B of shared memory) and raised
+``OutOfResources`` against the card's 101376 B; a stored config was timed on the card
+(a config that does not fit is recorded failed by the pretuner and never stored)."""
 
 from __future__ import annotations
 

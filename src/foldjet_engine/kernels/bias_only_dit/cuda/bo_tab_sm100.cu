@@ -2,7 +2,7 @@
 // runner.FusedBiasOnlyDiT._tables3 / _tables3b at one block). The two table GEMMs (cuBLAS, no bias) write their products straight into
 // the table [T, 6 x 768] = (gate1, gate2 | s1, s2, sh1, sh2); this pass adds the biases and applies the sigmoid to the first NS columns
 // in place -- what torch.addmm(bias) x 2 + torch.cat + a strided sigmoid_ did in four launches (two of them strided elementwise kernels:
-// ~26 us of a 190 us step at r104 master L512 S5, 2026-11-17).
+// ~26 us of a 190 us step at r104 master L512 S5).
 //   tab[t, j] = f(tab[t, j] + bias[j]),  f = sigmoid for j < NS, identity else
 // The value in fp32, one rounding to the table's dtype (bf16: the product was rounded to bf16 by the GEMM first).
 // SPDX-License-Identifier: Apache-2.0

@@ -1,4 +1,4 @@
-// var_pack.cu — the B200 variant block's weight packs in ONE launch (2026-11-17; sm_100a, no tensor cores): the row kernels' stacked bf16
+// var_pack.cu — the B200 variant block's weight packs in ONE launch (sm_100a, no tensor cores): the row kernels' stacked bf16
 // operands, the fp32 vector pack and, for training, the backward's transposed bf16 A operands, straight from the parameters (fp32 master or
 // bf16; a per-source dtype mask). It replaces a torch.cat per pack plus a cast (and one more cat for the transposes): the packs are part of
 // every captured training step (a capture records them: the weights change between replays).
@@ -77,7 +77,8 @@ atom_var_pack(const void* m0, const void* m1, const void* m2, const void* m3, co
   *reinterpret_cast<uint4*>(BF + fo + r * fp + c16 + h8) = o;
   if (!do_t) return;
   __syncthreads();
-  const int j = tid >> 4, r8 = 8 * (tid & 15);                             // X^T row c16 + j, columns r8 .. + 7 = the strip's column j, rows r8 ..
+  const int j = tid >> 4, r8 = 8 * (tid & 15);                             // X^T row c16 + j, columns r8 .. + 7
+                                                                           // = the strip's column j, rows r8 ..
   *reinterpret_cast<uint4*>(BT + to + (c16 + j) * tp + r8) =
       make_uint4((uint32_t)tile[r8][j] | ((uint32_t)tile[r8 + 1][j] << 16), (uint32_t)tile[r8 + 2][j] | ((uint32_t)tile[r8 + 3][j] << 16),
                  (uint32_t)tile[r8 + 4][j] | ((uint32_t)tile[r8 + 5][j] << 16), (uint32_t)tile[r8 + 6][j] | ((uint32_t)tile[r8 + 7][j] << 16));

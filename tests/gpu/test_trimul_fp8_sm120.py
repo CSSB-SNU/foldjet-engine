@@ -1,5 +1,6 @@
-"""RTX 5090: the opt-in e4m3-plane TriMul chain (``sm120_fp8``: k1w8 front, cuBLASLt batched e4m3 contraction): accuracy against the float64 module (next to the bf16
-default's), saturation / rescale through a captured graph, graph replay == eager, route statistics and gates, and the default route untouched (POLICY None = off)."""
+"""RTX 5090: the opt-in e4m3-plane TriMul chain (``sm120_fp8``: k1w8 front, cuBLASLt batched e4m3 contraction): accuracy against the float64
+module (next to the bf16 default's), saturation / rescale through a captured graph, graph replay == eager, route statistics and gates, and
+the default route untouched (POLICY None = off)."""
 
 from __future__ import annotations
 
@@ -65,7 +66,8 @@ def f8():
 @pytest.mark.parametrize("d,kind", [(64, 1), (64, 2), (64, 0), (128, 1), (128, 2), (128, 0), (256, 1), (256, 2), (256, 0), (384, 1), (512, 1), (512, 2)])
 @pytest.mark.parametrize("n", [256, 384])
 def test_accuracy_against_float64(f8, d, kind, n):
-    """update error < 6 % of the update (the e4m3 storage error, ~6x the bf16 floor) and < 9x the bf16 default's; no saturation, the route ran."""
+    """update error < 6 % of the update (the e4m3 storage error, ~6x the bf16
+    floor) and < 9x the bf16 default's; no saturation, the route ran."""
     m = _make(d, kind)
     torch.manual_seed(3)
     x = torch.randn(1, n, n, d, device="cuda").bfloat16()
@@ -104,7 +106,8 @@ def test_stress_inputs(f8, xs, off):
 
 
 def test_saturation_rescale_through_graph(f8):
-    """calibrate, then replay a captured graph with scales 64x too small: the lazy guard reports a peak > 448, ``rescale_all`` (in place) fixes the SAME graph."""
+    """calibrate, then replay a captured graph with scales 64x too small: the lazy
+    guard reports a peak > 448, ``rescale_all`` (in place) fixes the SAME graph."""
     d, n = 128, 256
     m = _make(d, 1)
     torch.manual_seed(1)
@@ -139,7 +142,8 @@ def test_saturation_rescale_through_graph(f8):
 
 
 def test_sync_guard_redoes_a_saturating_call(f8):
-    """eager ``sync`` guard: scales 64x too small after calibration -> the call detects the overflow, raises the scales and redoes itself (retries >= 1), output accurate."""
+    """eager ``sync`` guard: scales 64x too small after calibration -> the call detects
+    the overflow, raises the scales and redoes itself (retries >= 1), output accurate."""
     d, n = 128, 256
     m = _make(d, 2)
     x = torch.randn(1, n, n, d, device="cuda").bfloat16()

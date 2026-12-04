@@ -6,7 +6,7 @@ TriangleAttention (``triangle_attention/cuda/b200_sources/pack_sm100.cu``: the u
 override and its capture registration routed here) -- register their captured scalars here through ``api()``: a C table of function
 pointers each extension takes once after it is loaded (``connect``). One registry and one writer serve both families: the override
 ``pack.cu`` registers on its own is a forwarder into this writer's ``fill``, so whichever registration is last the same code runs.
-Before (2026-11-17 part 6) each family registered its own override and the last registration won: the other's graphs fell back to
+With one override per family the last registration won: the other's graphs fell back to
 ATen's two fill launches.
 """
 

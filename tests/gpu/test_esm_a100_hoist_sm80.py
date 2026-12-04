@@ -1,7 +1,8 @@
-"""A100: ``AtomDiTESMFold2Pair`` inference hoists its conditioning table and windowed pair bias per fold (``local_dit_esm._infer_a100_hoisted``).
+"""A100: ``AtomDiTESMFold2Pair`` inference hoists its conditioning table and windowed pair bias per fold
+(``local_dit_esm._infer_a100_hoisted``).
 
-The hoisted builds are ``_block``'s own statements, so every call equals the call with the hoist off (``FOLDJET_ENGINE_ESM_A100_HOIST=0``) BITWISE; a new
-conditioning or pair tensor, an in-place weight change and another key mask must not be served the old tables."""
+The hoisted builds are ``_block``'s own statements, so every call equals the call with the hoist off (``FOLDJET_ENGINE_ESM_A100_HOIST=0``)
+BITWISE; a new conditioning or pair tensor, an in-place weight change and another key mask must not be served the old tables."""
 
 import pytest
 import torch

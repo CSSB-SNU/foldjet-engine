@@ -125,7 +125,8 @@ def epilogue(
     length = o.shape[0] // CH
     out = o.new_empty((length, length, wo.shape[0]))
     if variant is None:
-        # schedule experiments (ring depth / CTAs per SM); 0 is the shipped one.  The RTX 5090 at d_pair 256 from L 512: the wide CTA (16 warps,
+        # schedule experiments (ring depth / CTAs per SM); 0 is the shipped one.  The RTX 5090 at d_pair 256 from L 512: the wide CTA (16
+        # warps,
         # all channels; its 99 KiB hold one 2-CTA schedule CTA, so the shipped overlap is gone there): 6-9 % faster, the same bits
         variant = 1 if _card.sm120() and wo.shape[0] == 256 and length >= 512 else 0
     ext().epilogue(
@@ -245,7 +246,8 @@ def reduce_rows(part: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
 
 # ------------------------------------------------------------------------------------------------------------- RTX 5090: row chunks
-#: Past ROWS_TOKENS pairs the 5090's inference forms the grouped outer product per chunk of rows i (``O`` is 2 KiB a pair: 14 GiB at L 2688), a fixed function
+#: Past ROWS_TOKENS pairs the 5090's inference forms the grouped outer product per chunk of rows i (``O`` is 2 KiB a pair: 14 GiB at L
+#: 2688), a fixed function
 #: of the shape; ROWS_BYTES bounds one chunk's O.
 ROWS_TOKENS = 2048 * 2048
 ROWS_BYTES = 1 << 30
@@ -301,7 +303,8 @@ def epilogue_rows(
     empty_f, empty_b = _none(a, torch.float32), _none(a, torch.bfloat16)
     for i0 in range(0, length, step):
         i1 = min(length, i0 + step)
-        i0 = i1 - -(-(i1 - i0) // 4) * 4  # the kernel takes rows in groups of 4: a short last chunk starts earlier (its overlap rewrites the same values)
+        # the kernel takes rows in groups of 4: a short last chunk starts earlier (its overlap rewrites the same values)
+        i0 = i1 - -(-(i1 - i0) // 4) * 4
         o = torch.mm(a[:, i0 * CH : i1 * CH].t(), b)
         ext_rows.epilogue_rows(
             o,

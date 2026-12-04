@@ -4,9 +4,10 @@ per launch = D B) -> (tile id, custom option, cluster shape id) of algorithm 66 
 ``bmm`` pick, checked on every entry). Candidates: the bit-equal configuration with the smallest worst-run ratio in two separate-process sweeps
 of the heuristic candidates (rows of 7 interleaved rounds; <= 0.98 of the rc/2.5.13 pick); kept when the in-graph module replay
 (TriangleMultiplication, no mask, interleaved off / control / on, 15 rounds) measured <= 0.995 of the rc/2.5.13 pick in two processes for
-the key's own shape (P 64: D64 B1, P 128: D128 B1, P 256: D128 B2) and <= 1.002 for D64 B2 (which shares the P 128 keys); H100,
-2026-11-17. The P 256 keys of ``LT_CONFIGS`` (measured on D256) not beaten are carried, so every call not listed runs what rc/2.5.13 ran.
+the key's own shape (P 64: D64 B1, P 128: D128 B1, P 256: D128 B2) and <= 1.002 for D64 B2 (which shares the P 128 keys); H100.
+The P 256 keys of ``LT_CONFIGS`` (measured on D256) not beaten are carried, so every call not listed runs what rc/2.5.13 ran.
 Lengths not listed run the default heuristic pick."""
+# history: docs/version_history/kernels.trimul_inproj.cuda._h100_bmm_lt_uni.md
 
 LT_UNI: dict = {
     (144, False, 64): (455, 3, 5),  # module 0.993

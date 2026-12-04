@@ -23,8 +23,9 @@ template <> __device__ __forceinline__ float4 rnd<__nv_bfloat16>(float4 a) {    
                      __bfloat162float(__float2bfloat16_rn(a.z)), __bfloat162float(__float2bfloat16_rn(a.w)));
 }
 
-// dst [N, M] = src [M, N]^T (either operand dtype): 32 x 32 tiles through shared memory, both sides coalesced. Launch: grid (ceil(N / 32), ceil(M / 32)), 256 threads.
-// GUARD = false: M and N are multiples of 32 (the token DiT / pair kernels). GUARD = true: any M, N (bounds-checked; the DiT variant training rows).
+// dst [N, M] = src [M, N]^T (either operand dtype): 32 x 32 tiles through shared memory, both sides coalesced. Launch: grid (ceil(N / 32),
+// ceil(M / 32)), 256 threads. GUARD = false: M and N are multiples of 32 (the token DiT / pair kernels). GUARD = true: any M, N
+// (bounds-checked; the DiT variant training rows).
 template <typename T, bool GUARD = false>
 __global__ void __launch_bounds__(256) transpose_k(const T* __restrict__ S_, T* __restrict__ Dst, long M, long N) {
   __shared__ T tile[32][33];

@@ -39,8 +39,9 @@ torch::Tensor msg_fwd(torch::Tensor p, torch::Tensor w, torch::Tensor bias, torc
   return out;
 }
 
-// the backward but for dW (see msg_bwd_sm80.cuh): P, mask, gred = d reduced [groups, 128] fp32 -> dp [rows, 128] (the gradient of P), a = bf16(gelu(P)) and dproj [rows, 128] (for the weight-gradient GEMM) and
-// db_part [ctas, 128] fp32 (the bias gradient, one partial row per CTA).  All outputs are the caller's (views of larger buffers when the rows are chunked).
+// the backward but for dW (see msg_bwd_sm80.cuh): P, mask, gred = d reduced [groups, 128] fp32 -> dp [rows, 128] (the gradient of P), a =
+// bf16(gelu(P)) and dproj [rows, 128] (for the weight-gradient GEMM) and db_part [ctas, 128] fp32 (the bias gradient, one partial row per
+// CTA).  All outputs are the caller's (views of larger buffers when the rows are chunked).
 int64_t msg_bwd(torch::Tensor p, torch::Tensor w, torch::Tensor bias, torch::Tensor mask, torch::Tensor gred, torch::Tensor dp, torch::Tensor a, torch::Tensor dproj,
                 torch::Tensor db_part, double scale) {
   CHECK_CUDA_BF16(p); CHECK_CUDA_BF16(w); CHECK_CUDA_BF16(bias); CHECK_CUDA_F32(mask); CHECK_CUDA_F32(gred); CHECK_CUDA_BF16(dp); CHECK_CUDA_BF16(a); CHECK_CUDA_BF16(dproj); CHECK_CUDA_F32(db_part);
@@ -62,7 +63,8 @@ int64_t msg_bwd(torch::Tensor p, torch::Tensor w, torch::Tensor bias, torch::Ten
   return ctas;
 }
 
-// the WHOLE backward, dW included (see msg_bwd_fused_sm80.cuh): dp [rows, 128] bf16 (the gradient of P), dw_part [ctas, 128 * 128] fp32 (one slice per CTA), db_part [ctas, 128] fp32; returns ctas
+// the WHOLE backward, dW included (see msg_bwd_fused_sm80.cuh): dp [rows, 128] bf16 (the gradient
+// of P), dw_part [ctas, 128 * 128] fp32 (one slice per CTA), db_part [ctas, 128] fp32; returns ctas
 int64_t msg_bwd_fused(torch::Tensor p, torch::Tensor w, torch::Tensor bias, torch::Tensor mask, torch::Tensor gred, torch::Tensor dp, torch::Tensor dw_part, torch::Tensor db_part, double scale) {
   CHECK_CUDA_BF16(p); CHECK_CUDA_BF16(w); CHECK_CUDA_BF16(bias); CHECK_CUDA_F32(mask); CHECK_CUDA_F32(gred); CHECK_CUDA_BF16(dp); CHECK_CUDA_F32(dw_part); CHECK_CUDA_F32(db_part);
   CHECK_CONTIG(p); CHECK_CONTIG(w); CHECK_CONTIG(bias); CHECK_CONTIG(mask); CHECK_CONTIG(gred); CHECK_CONTIG(dp); CHECK_CONTIG(dw_part); CHECK_CONTIG(db_part);

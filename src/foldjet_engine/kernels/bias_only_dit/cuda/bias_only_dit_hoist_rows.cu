@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(WPB * 32) ln0_bwd_rows_kernel(const XT* __rest
   }
 }
 
-// y = LN0(x) in fp32 (no affine) for the EXACT pair-bias logits (user rule 2026-11-19: the bias-only DiT's logits and their softmax are fp32;
+// y = LN0(x) in fp32 (no affine) for the EXACT pair-bias logits (user rule: the bias-only DiT's logits and their softmax are fp32;
 // bf16 / TF32 / split-product operands lost peptide bonds). x bf16 or fp32 [R, C], y fp32 [R, C]; ``PST`` (float2 [R]: mean, rstd; may be
 // null) is what the pair_bias backward kernels read. Same sums in the same order as ln0_bwd_rows_kernel, so the backward's y is this
 // kernel's. One warp per RPW rows, no shared memory, no barrier.
@@ -160,13 +160,16 @@ __global__ void __launch_bounds__(WPB * 32) ln0_fwd_rows_kernel(const XT* __rest
   }
 }
 
-// The exact fp32 hoist backward of ONE block (N = 16 heads), every product exact fp32 on the FMA pipe (user rule 2026-11-19), in two passes over the
-// pair rows that never write d LN0 (R x 128 fp32) or Y: the row statistics (mean, rstd: ln0_fwd's, saved by the forward) come in as PST [R] float2.
+// The exact fp32 hoist backward of ONE block (N = 16 heads), every product exact fp32 on the FMA pipe (user rule), in two passes over the
+// pair rows that never write d LN0 (R x 128 fp32) or Y: the row statistics
+// (mean, rstd: ln0_fwd's, saved by the forward) come in as PST [R] float2.
 //   dln_bwd_kernel   d LN0 = dbias^T W' (16 FMAs a channel) and the LN0 backward -> d pair
-//   dwf_kernel       dW' = dbias Y, Y = (x - mean) rstd rebuilt per row: a partial [16, 128] per warp over its rows in a fixed order; the caller sums
+//   dwf_kernel       dW' = dbias Y, Y = (x - mean) rstd rebuilt per row: a partial [16, 128] per warp over its rows in a fixed order; the
+//                    caller sums
 //                    the warps' partials in a fixed order (torch sum)
-// A warp deals itself tiles of 32 rows round robin (nw warps, ~2 blocks of 8 an SM), a lane owns channels 4 lane .. 4 lane + 3; dbias [16, R] fp32 is read 32 rows at a time (coalesced) into a
-// per-warp shared tile, W' sits in shared memory. No atomics, no communication between warps: bitwise repeatable for any grid.
+// A warp deals itself tiles of 32 rows round robin (nw warps, ~2 blocks of 8 an SM), a lane owns channels 4 lane .. 4 lane + 3; dbias [16,
+// R] fp32 is read 32 rows at a time (coalesced) into a per-warp shared tile, W' sits in shared memory. No atomics, no communication between
+// warps: bitwise repeatable for any grid.
 template <int NN, int RG, typename XT, typename OT>
 __global__ void __launch_bounds__(WPB * 32, 2) dln_bwd_kernel(const XT* __restrict__ X, const float2* __restrict__ PST, const float* __restrict__ DB, long dbs,
     const float* __restrict__ WF, OT* __restrict__ DX, long R) {
@@ -176,7 +179,8 @@ __global__ void __launch_bounds__(WPB * 32, 2) dln_bwd_kernel(const XT* __restri
   for (int t = threadIdx.x; t < NN * 32; t += WPB * 32) sw[t] = reinterpret_cast<const float4*>(WF)[t];
   __syncthreads();
   const long NWt = (long)gridDim.x * WPB;
-  for (long tile = (long)blockIdx.x * WPB + wi; tile * 32 < R; tile += NWt) {   // R % 32 == 0 (checked by the caller): whole tiles of 32 rows, tiles dealt round robin
+  for (long tile = (long)blockIdx.x * WPB + wi; tile * 32 < R; tile += NWt) {   // R % 32 == 0 (checked by the caller): whole
+                                                                                // tiles of 32 rows, tiles dealt round robin
     const long r0 = tile * 32;
     {
       float v[NN];
@@ -283,11 +287,11 @@ __global__ void __launch_bounds__(WPB * 32, 2) dwf_kernel(const XT* __restrict__
     reinterpret_cast<float4*>(PART + (w * NN + n) * 128)[lane] = make_float4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]);
 }
 
-// The exact fp32 pair-bias LOGITS of one block (N = 16 heads) in one pass over the pair rows: logits[n, r] = sum_c W'[n, c] LN0(x[r])[c], every product
-// and sum fp32 on the FMA pipe (user rule 2026-11-19), without LN0 (R x 128 fp32) ever being stored. A lane owns ONE ROW (a warp: 32 rows staged
-// through shared memory, rows 132 floats apart: conflict-free float4 reads); the row statistics follow ln0_fwd_rows_kernel's arithmetic (the lane
-// partials of 4 channels, then warp_sum's xor-butterfly, written out as the same tree over 32 partials); the dot products run c = 0 .. 127 in
-// order. PST (float2 [R]: mean, rstd; may be null).
+// The exact fp32 pair-bias LOGITS of one block (N = 16 heads) in one pass over the pair rows: logits[n, r] = sum_c W'[n, c] LN0(x[r])[c],
+// every product and sum fp32 on the FMA pipe (user rule), without LN0 (R x 128 fp32) ever being stored. A lane owns ONE ROW (a warp: 32
+// rows staged through shared memory, rows 132 floats apart: conflict-free float4 reads); the row statistics follow ln0_fwd_rows_kernel's
+// arithmetic (the lane partials of 4 channels, then warp_sum's xor-butterfly, written out as the same tree over 32 partials); the dot
+// products run c = 0 .. 127 in order. PST (float2 [R]: mean, rstd; may be null).
 template <typename XT>
 __global__ void __launch_bounds__(64) logits_fused_kernel(const XT* __restrict__ X, const float* __restrict__ WF, float* __restrict__ LG,
     float2* __restrict__ PST, long R, float eps) {
@@ -358,11 +362,12 @@ __global__ void __launch_bounds__(64) logits_fused_kernel(const XT* __restrict__
 }
 
 
-// The softmax-gradient epilogue of the bf16 bias-only attention's EXACT fp32 bias gradient (user rule 2026-11-19), one pass: dbias = P o (dP - D) with
-// P = softmax(logits) re-formed in fp32 from the saved fp32 logits (key mask folded in: masked keys P = 0, as torch.softmax of the filled logits) and
-// D = sum_j P dP the exact fp32 row sum. dP [H L, L] fp32 is the batched GEMM's output (OUT may alias it). One warp per row; the row (L = 128 KC keys,
-// lane: 4 consecutive keys of every 128) lives in registers: logits and dP are read once, the result written once. Fixed order everywhere (lane
-// partials in key order, then warp_sum's xor tree): bitwise repeatable.
+// The softmax-gradient epilogue of the bf16 bias-only attention's EXACT fp32 bias gradient (user rule), one pass: dbias = P o (dP - D) with
+// P = softmax(logits) re-formed in fp32 from the saved fp32 logits (key mask folded in: masked keys P = 0, as torch.softmax of the filled
+// logits) and D = sum_j P dP the exact fp32 row sum. dP [H L, L] fp32 is the batched GEMM's output (OUT may alias it). One warp per row;
+// the row (L = 128 KC keys,
+// lane: 4 consecutive keys of every 128) lives in registers: logits and dP are read once, the result written once. Fixed order everywhere
+// (lane partials in key order, then warp_sum's xor tree): bitwise repeatable.
 template <int KC>
 __global__ void __launch_bounds__(128) dbias_rows_kernel(const float* __restrict__ LG, const float* __restrict__ DP, float* __restrict__ OUT, const bool* __restrict__ MASK,
     long rows, int L, bool pin) {
@@ -408,8 +413,9 @@ __global__ void __launch_bounds__(128) dbias_rows_kernel(const float* __restrict
         make_float4(l[k].x * (d[k].x - s), l[k].y * (d[k].y - s), l[k].z * (d[k].z - s), l[k].w * (d[k].w - s));
 }
 
-// do, v [A L, H dh] bf16 (sample-major rows, head-major columns; any row stride) -> head-major [H, L, A dh] copies of both (the operands of the bias gradient's
-// batched GEMM dP[h] = dO[h] V[h]^T, K = (a, d)): one block per source row, 16-byte chunks; a row of a head's slab is written as A runs of dh contiguous elements
+// do, v [A L, H dh] bf16 (sample-major rows, head-major columns; any row stride) -> head-major [H, L, A dh] copies of both (the operands of
+// the bias gradient's batched GEMM dP[h] = dO[h] V[h]^T, K = (a, d)): one block per source row, 16-byte chunks; a row of a head's slab is
+// written as A runs of dh contiguous elements
 __global__ void __launch_bounds__(128) permute_dv_kernel(const int4* __restrict__ DO, long ldo, const int4* __restrict__ V, long ldv, int4* __restrict__ ODO,
     int4* __restrict__ OV, int A, int H, int L, int dh8) {
   const int t = threadIdx.x;
@@ -495,8 +501,9 @@ void ln0_fwd_rows(at::Tensor x, at::Tensor y, at::Tensor pst, double eps) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// dx [R, 128] and part [nw, 16, 128] (nw warps, a multiple of 8: tiles of 32 rows dealt round robin) from x [R, 128] (bf16 / fp32), the saved row statistics pst float [R, 2] (mean, rstd), dbias [16, R] fp32
-// (row stride any, columns contiguous) and W' [16, 128] fp32; R a multiple of 32
+// dx [R, 128] and part [nw, 16, 128] (nw warps, a multiple of 8: tiles of 32 rows dealt round robin) from x [R, 128] (bf16 / fp32), the
+// saved row statistics pst float [R, 2] (mean, rstd), dbias [16, R] fp32 (row stride any, columns contiguous) and W' [16, 128] fp32; R a
+// multiple of 32
 void hoist_bwd_fused(at::Tensor x, at::Tensor db, at::Tensor wf, at::Tensor pst, at::Tensor dx, at::Tensor part, int64_t nw, int64_t rg) {
   const int64_t R = x.size(0);
   TORCH_CHECK(x.dim() == 2 && x.size(1) == 128 && R % 32 == 0, "hoist_bwd_fused: rows of 128 channels, R a multiple of 32");
@@ -529,7 +536,8 @@ void hoist_bwd_fused(at::Tensor x, at::Tensor db, at::Tensor wf, at::Tensor pst,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// out [H L, L] fp32 <- P o (dp - D) (out may be dp) from the fp32 logits lg [H L, L] and the key mask (bool [L] or an empty tensor); L = 128 KC, KC 1 .. 8
+// out [H L, L] fp32 <- P o (dp - D) (out may be dp) from the fp32 logits lg [H
+// L, L] and the key mask (bool [L] or an empty tensor); L = 128 KC, KC 1 .. 8
 void dbias_rows(at::Tensor lg, at::Tensor dp, at::Tensor out, at::Tensor mask, bool pin) {
   const int64_t L = lg.dim() == 2 ? lg.size(1) : 0, rows_ = lg.size(0);
   TORCH_CHECK(L % 128 == 0 && L >= 128 && L <= 1024 && lg.size(0) % L == 0, "dbias_rows: L a multiple of 128, at most 1024");
@@ -548,7 +556,8 @@ void dbias_rows(at::Tensor lg, at::Tensor dp, at::Tensor out, at::Tensor mask, b
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// lg [16, R] fp32 = W' LN0(x)^T from x [R, 128] (bf16 / fp32), W' [16, 128] fp32; pst float [R, 2] (mean, rstd) or an empty tensor; R a multiple of 32
+// lg [16, R] fp32 = W' LN0(x)^T from x [R, 128] (bf16 / fp32), W' [16, 128]
+// fp32; pst float [R, 2] (mean, rstd) or an empty tensor; R a multiple of 32
 void logits_fused(at::Tensor x, at::Tensor wf, at::Tensor lg, at::Tensor pst, double eps) {
   const int64_t R = x.size(0);
   TORCH_CHECK(x.dim() == 2 && x.size(1) == 128 && R % 32 == 0, "logits_fused: rows of 128 channels, R a multiple of 32");

@@ -6,6 +6,8 @@ every v value: no calibration, no guard); fp32 accumulation, bf16 o exactly wher
 [H, N, S C] (the default ln_vg output) is used as it is (MN-major B operand of cuBLASLt's e4m3 GEMM: no transpose, unlike Hopper's K-major wgmma); one cast launch each for w and v
 (``opm_fp8_b200.cu``'s ``opm_cast1``), 8 head GEMMs (``torch._scaled_mm``). Switch: the H100 module's ``pwa_fp8.ENABLED`` (so ``fp8.enable`` reaches it)."""
 
+# history: docs/version_history/kernels.integrations.pwa_fp8_b200.md
+
 from __future__ import annotations
 
 import functools
@@ -22,11 +24,13 @@ from . import opm_fp8 as _o
 from . import pwa_fp8 as _h
 
 E4M3 = torch.float8_e4m3fn
-#: gates from the B200 measurement (docs/b200/fp8.md): head dim 32 from N 1280 (0.95 at 1280, 0.82 at 2048), 16 from 1792 (0.91 at 2048), 8 never (0.95-0.97 at 2048: below the 5 % bar); None = this rule
+#: gates from the B200 measurement (docs/b200/fp8.md): head dim 32 from N 1280 (0.95 at 1280, 0.82 at 2048), 16 from 1792 (0.91 at 2048), 8
+#: never (0.95-0.97 at 2048: below the 5 % bar); None = this rule
 MIN_N: int | None = None
-#: 2026-11-24: OFF unless ``FOLDJET_ENGINE_PWA_FP8_B200=1`` (on top of ``FOLDJET_ENGINE_PWA_FP8`` / the ``safe`` preset): FoldJet F3 RoseTTAFold3 5I28 n = 12 / 16
-#: (compile + CUDA graphs) gave non-finite coordinates with this route and only with it (every other FP8 route alone finite; ``safe`` without PWA
-#: finite, 0.90x bf16); its eager calls stay in range (max |v8| 20 of 448), the fault is in the captured replay, not localized yet
+#: OFF unless ``FOLDJET_ENGINE_PWA_FP8_B200=1`` (on top of ``FOLDJET_ENGINE_PWA_FP8`` / the ``safe`` preset): FoldJet F3
+#: RoseTTAFold3 5I28 n = 12 / 16 (compile + CUDA graphs) gave non-finite coordinates with this route and only with it (every other FP8
+#: route alone finite; ``safe`` without PWA finite, 0.90x bf16); its eager calls stay in range
+#: (max |v8| 20 of 448), the fault is in the captured replay, not localized yet
 B200_ON: bool = os.environ.get("FOLDJET_ENGINE_PWA_FP8_B200", "") == "1"
 _CACHES: dict = {}
 STATS = _h.STATS
@@ -54,7 +58,8 @@ def prebuild_items():
 
 def _scales(args, device):
     wv, lnw, lnb = args[5], args[3], args[4]
-    # (was the pointer of wv alone: a freed weight's address reused by another module's weight at a new version, or an in-place update, read a stale scale)
+    # (was the pointer of wv alone: a freed weight's address reused by another module's weight at a new version, or an in-place update, read
+    # a stale scale)
     key = (wv.data_ptr(), wv._version, tuple(wv.shape), lnw.data_ptr(), lnw._version, lnb.data_ptr(), lnb._version)
     c = _CACHES.get(key)
     if c is not None:
@@ -108,7 +113,8 @@ def set_on(on: bool) -> None:
     MIN_N = 0
 
 
-#: fused form (v written as e4m3 by ``ln_vg_f8``: no cast pass over v): the shape gate (N padded), replaced by the measurement (docs/b200/fp8.md)
+#: fused form (v written as e4m3 by ``ln_vg_f8``: no cast pass over v): the shape gate (N padded), replaced by the measurement
+#: (docs/b200/fp8.md)
 MIN_WORK_FUSED: int | None = None  # None = the (N, S) rule of `_gate_fused`; an int replaces it by padded N^2 S >= MIN_WORK_FUSED
 
 
@@ -117,7 +123,8 @@ def _gate_fused(n: int, s: int) -> bool:
         return n >= MIN_N
     if MIN_WORK_FUSED is not None:
         return n * n * s >= MIN_WORK_FUSED
-    # measured with the grouped contraction (docs/b200/fp8.md, MiniWorld 64 / 128 8 x 32): S 1024 from N 256 (0.916 / 0.931 / 0.909 at N 256 / 384 / 512), S 512 from N 640 (0.939; N 512 0.986, N 384 0.980, N 256 1.017 stay bf16)
+    # measured with the grouped contraction (docs/b200/fp8.md, MiniWorld 64 / 128 8 x 32): S 1024 from N 256 (0.916 / 0.931 / 0.909 at N 256
+    # / 384 / 512), S 512 from N 640 (0.939; N 512 0.986, N 384 0.980, N 256 1.017 stay bf16)
     return (s >= 1024 and n >= 256) or (s >= 512 and n >= 640)
 
 
@@ -131,7 +138,8 @@ def serves_fused(args, n: int):
     return c
 
 
-#: wide builds (d_msa 64 / 128 / 256, 8 x 8 / 16 / 32; ``ln_vg_w_f8``): the work gate padded N^2 S per head dim C, from the sweep of docs/b200/fp8.md WITH the grouped contraction kernel (every served cell <= 0.95; the smaller cells lose or are flat)
+#: wide builds (d_msa 64 / 128 / 256, 8 x 8 / 16 / 32; ``ln_vg_w_f8``): the work gate padded N^2 S per head dim C, from the sweep of
+#: docs/b200/fp8.md WITH the grouped contraction kernel (every served cell <= 0.95; the smaller cells lose or are flat)
 MIN_WORK_WIDE: dict[int, int] = {8: 1_600_000_000, 16: 600_000_000, 32: 600_000_000}
 
 
@@ -153,14 +161,18 @@ def serves_fused_wide(args, n: int):
     return sc
 
 
-#: the eight per-head GEMMs on this many streams (a fork / join of the capture: the head grids fill each other's tails; one equal-flop launch measured 0.64-1.0, two streams 0.88-1.0 of the eight serial heads, docs/b200/fp8.md); 1 = serial
+#: the eight per-head GEMMs on this many streams (a fork / join of the capture: the head grids fill each other's tails; one equal-flop
+#: launch measured 0.64-1.0, two streams 0.88-1.0 of the eight serial heads, docs/b200/fp8.md); 1 = serial
 HEAD_STREAMS = 2
 _HS: dict = {}
 
 
-#: ONE grouped tcgen05 e4m3 launch for all eight heads (`pwa8_fp8_b200.cu`: A K-major, B MN-major, per-head planes; docs/b200/fp8.md) instead of the per-head `_scaled_mm`s (HEAD_STREAMS)
+#: ONE grouped tcgen05 e4m3 launch for all eight heads (`pwa8_fp8_b200.cu`: A K-major, B MN-major, per-head planes; docs/b200/fp8.md)
+#: instead of the per-head `_scaled_mm`s (HEAD_STREAMS)
 GROUPED = True
-#: the grouped kernel is the faster of the two up to this per-head work N^2 S C (measured: N256 SC8192 0.41, N768 SC16384 0.80, N1280 SC8192 0.80 of the eight per-head GEMMs; N1536 SC8192 0.98, N768 SC32768 1.04, N2048 SC8192 1.08, N1536 SC32768 1.21 where cuBLAS reaches 2.8 PF/s against 2.4); above it the 2-stream per-head GEMMs run
+#: the grouped kernel is the faster of the two up to this per-head work N^2 S C (measured: N256 SC8192 0.41, N768 SC16384 0.80, N1280 SC8192
+#: 0.80 of the eight per-head GEMMs; N1536 SC8192 0.98, N768 SC32768 1.04, N2048 SC8192 1.08, N1536 SC32768 1.21 where cuBLAS reaches 2.8
+#: PF/s against 2.4); above it the 2-stream per-head GEMMs run
 GROUPED_MAX_WORK = 15_000_000_000
 
 

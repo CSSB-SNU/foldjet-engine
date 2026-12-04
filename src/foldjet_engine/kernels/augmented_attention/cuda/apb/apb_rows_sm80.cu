@@ -5,10 +5,10 @@
 // Also built for the A100 (-DAPB_SM80, integrations/attention_pair_bias_sm80.py): the row passes below are plain CUDA and shared;
 // the two pair passes (bulk copies / TMA, sm_90+) are replaced by apb_pair_bias_sm80.cuh, which has the same entry points.
 //
-// Heads x head dim: 8 x 48, 12 x 32, 24 x 16, 16 x 24 (d_single 384) and 16 x 32 (d_single 512). The pair kernels run the heads in mma groups of 8 (12 heads as 16:
-// the 4 pad heads have zero Wf / dbias and are neither stored nor accumulated). For 16 x 24 every per-head row segment is 32 wide in memory (24 channels, 8 zeros):
-// q | k | v | g, O, og, dO and their gradients are W = heads x 32 = 512 wide; `prep` writes the padded weight packs, `finalize`
-// gathers the real rows / columns back. The others have no padding (W = d_single).
+// Heads x head dim: 8 x 48, 12 x 32, 24 x 16, 16 x 24 (d_single 384) and 16 x 32 (d_single 512). The pair kernels run the heads in mma
+// groups of 8 (12 heads as 16: the 4 pad heads have zero Wf / dbias and are neither stored nor accumulated). For 16 x 24 every per-head row
+// segment is 32 wide in memory (24 channels, 8 zeros): q | k | v | g, O, og, dO and their gradients are W = heads x 32 = 512 wide; `prep`
+// writes the padded weight packs, `finalize` gathers the real rows / columns back. The others have no padding (W = d_single).
 //
 //   pair_bias_fwd   bias[h, i, j] = Wf[h] . LN(pair[i, j])   (d_pair 128; LN without affine: its weight is folded into Wf, its
 //                   bias adds a per-head constant that the softmax cancels), -big on masked keys, bf16 head-major. One read of
@@ -93,7 +93,8 @@ __device__ __forceinline__ void gram_stats(const float (&g0)[4], const float (&g
   rs1 = rsqrtf(fmaxf(s1 * (1.f / DPW) - mu1 * mu1, 0.f) + eps);
 }
 
-#ifndef APB_SM80   // sm_90+ / sm_100a: bulk copies and TMA. The sm_80 build (-DAPB_SM80) takes the pair passes from apb_pair_bias_sm80.cuh (included below).
+#ifndef APB_SM80   // sm_90+ / sm_100a: bulk copies and TMA. The sm_80 build (-DAPB_SM80)
+                   // takes the pair passes from apb_pair_bias_sm80.cuh (included below).
 // ------------------------------------------------------------------------------------------------ bulk copies (sm_90+)
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n)); }
@@ -392,7 +393,8 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_k(const __gr
           bw4[4 * k] = bv.x; bw4[4 * k + 1] = bv.y; bw4[4 * k + 2] = bv.z; bw4[4 * k + 3] = bv.w;
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {                                       // K = the heads: m16n8k16 per two groups, m16n8k8 for an odd one
+        for (int k = 0; k < 4; ++k) {                                       // K = the heads: m16n8k16 per two
+                                                                            // groups, m16n8k8 for an odd one
           c[k][0] = c[k][1] = c[k][2] = c[k][3] = 0.f;
 #pragma unroll
           for (int p = 0; p + 1 < NT8; p += 2)
@@ -747,8 +749,9 @@ __global__ void __launch_bounds__(256) prep_k(const T* __restrict__ WQ, const T*
 }
 
 #ifdef APB_SM80
-// The training step's pack: ``prep_k`` for weights of either dtype (an fp32 master is rounded to bf16 here, in the packing kernel, instead of one cast kernel per
-// weight), Wo always copied into WOP [D, W] (padded columns zero; the forward and the backward read this bf16 copy), WFN (the natural-unit Wf) optional.
+// The training step's pack: ``prep_k`` for weights of either dtype (an fp32 master is rounded to bf16 here, in the packing kernel, instead
+// of one cast kernel per weight), Wo always copied into WOP [D, W] (padded columns zero; the forward and the backward read this bf16 copy),
+// WFN (the natural-unit Wf) optional.
 __device__ __forceinline__ float ldf(const bf* p) { return __bfloat162float(*p); }
 __device__ __forceinline__ float ldf(const float* p) { return *p; }
 __device__ __forceinline__ uint4 load8bf(const bf* p) { return *reinterpret_cast<const uint4*>(p); }
@@ -1174,7 +1177,8 @@ void finalize(at::Tensor dwp, at::Tensor dwo, at::Tensor acc, at::Tensor wb, at:
 }
 
 #ifdef APB_SM80
-// The training step's pack: wq .. wb the parameters as they are (all bf16 or all fp32), wo [D, W'] copied into wop [D, W] (always), wf_nat optional
+// The training step's pack: wq .. wb the parameters as they are (all bf16
+// or all fp32), wo [D, W'] copied into wop [D, W] (always), wf_nat optional
 void prep_train(at::Tensor wq, at::Tensor bq, at::Tensor wk, at::Tensor wv, at::Tensor wg, at::Tensor wo, at::Tensor wb,
           at::Tensor lpw, at::Tensor wp, at::Tensor bv, at::Tensor wop, at::Tensor wf, double qs, double ws, c10::optional<at::Tensor> wf_nat) {
   const auto dt = wq.scalar_type();

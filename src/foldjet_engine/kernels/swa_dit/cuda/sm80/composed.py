@@ -30,16 +30,21 @@ from foldjet_engine.kernels.swa_dit.cuda import sm80
 
 C, H, D = sm80.C, sm80.H, sm80.D
 _BF, _F32 = torch.bfloat16, torch.float32
-#: RTX 5090 bf16 window inference on the fused stages within 99 KB (``sm80.block_infer_sm120``); False: the composed row stages (``_fwd_fp32``)
+#: RTX 5090 bf16 window inference on the fused stages within 99 KB (``sm80.block_infer_sm120``); False: the composed row stages
+#: (``_fwd_fp32``)
 FUSED_SM120 = True
-#: RTX 5090 bf16 training forward on the fused stages (``sm80.block_infer_sm120`` with ``save``: the saves of the backward written by the stages themselves) from this many rows; None: the composed row stages
+#: RTX 5090 bf16 training forward on the fused stages (``sm80.block_infer_sm120`` with ``save``: the saves of the backward written by the
+#: stages themselves) from this many rows; None: the composed row stages
 TRAIN_FUSED_SM120_MIN_ROWS: int | None = 4096
-#: RTX 5090 bf16 training backward: the FFN backward's gate kernel and the out-projection backward of the sm_80 stages (``sm80.ffn_bwd_gate_sm120`` / ``oproj_bwd``) in place of the composed row stages around cuBLAS products
+#: RTX 5090 bf16 training backward: the FFN backward's gate kernel and the out-projection backward of the sm_80 stages
+#: (``sm80.ffn_bwd_gate_sm120`` / ``oproj_bwd``) in place of the composed row stages around cuBLAS products
 BWD_FUSED_SM120 = True
-#: RTX 5090 training backward: the FFN backward's dy kernel and the qkvg backward kernel with their weights STREAMED (``bwd_ks_sm120.cuh``; the sm_80 kernels keep 128 KB resident) in place of
+#: RTX 5090 training backward: the FFN backward's dy kernel and the qkvg backward kernel with their weights STREAMED (``bwd_ks_sm120.cuh``;
+#: the sm_80 kernels keep 128 KB resident) in place of
 #: the cuBLAS products and row stages around them
 BWD_STREAM_SM120 = True
-#: RTX 5090 training backward: the five weight-gradient GEMMs as one grouped kernel (``sm80.wgrad5_sm120``, ``wgrad5_sm120.cu``) in place of five cuBLAS products; needs the row count a multiple of 256
+#: RTX 5090 training backward: the five weight-gradient GEMMs as one grouped kernel (``sm80.wgrad5_sm120``, ``wgrad5_sm120.cu``) in place of
+#: five cuBLAS products; needs the row count a multiple of 256
 WGRAD5_SM120 = True
 #: ... up to this many rows (measured: 48 samples x 2048 .. 8192 rows, 98304 .. 393216: cuBLAS and the kernel are level)
 WGRAD5_MAX_ROWS_SM120 = 16384
@@ -47,12 +52,15 @@ WGRAD5_MAX_ROWS_SM120 = 16384
 OPROJ_BWD_CFG_SM120 = 1
 #: RTX 5090: the bf16 modulation backward on cuBLAS products (``_mod_bwd``) at every row count (the A100 table: up to 3072 rows)
 MOD_BWD_GEMM_SM120 = True
-#: RTX 5090 global-attention inference on ``attn_global_sm120.cuh`` (False: FlashAttention-2); one sample from this many rows stays on FlashAttention-2 (measured: 8192 rows 270 vs 254 us)
+#: RTX 5090 global-attention inference on ``attn_global_sm120.cuh`` (False: FlashAttention-2); one sample from this many rows stays on
+#: FlashAttention-2 (measured: 8192 rows 270 vs 254 us)
 GLOBAL_SM120 = True
 GLOBAL_SM120_SINGLE_MAX = 8192
-#: RTX 5090 global-attention TRAINING on the sm_120a forward with lse and backward of ``attn_global_sm120.cuh`` (False: FlashAttention-2 fwd / bwd)
+#: RTX 5090 global-attention TRAINING on the sm_120a forward with lse and backward of ``attn_global_sm120.cuh`` (False: FlashAttention-2 fwd
+#: / bwd)
 GLOBAL_TRAIN_SM120 = True
-#: ... for sequences up to this length (graph replays, S 1024 / 2048 / 4096 / 5120: forward + backward 48 / 95 / 309 / 383 us against FlashAttention-2 69 / 125 / 298 / 371: the backward kernel loses from 4096)
+#: ... for sequences up to this length (graph replays, S 1024 / 2048 / 4096 / 5120: forward + backward 48 / 95 / 309 / 383 us against
+#: FlashAttention-2 69 / 125 / 298 / 371: the backward kernel loses from 4096)
 GLOBAL_TRAIN_SM120_MAX_S = 3072
 
 
@@ -414,7 +422,8 @@ def _fp32_packs(wqkv, wg, wo, wu, wd) -> list[torch.Tensor]:
     return [_pack(torch.cat([wqkv, wg]), _qkvg_rows(dev)), _pack(wo), _pack(wu, _wu_rows(dev)), _pack(wd)]
 
 
-#: RTX 5090 fp32 inference: the out-projection + FFN kernel streams its weight packs as fp16 (the tf32-rounded values, exact inside fp16's range; ``_fp16_packs``): half the bytes
+#: RTX 5090 fp32 inference: the out-projection + FFN kernel streams its weight packs as fp16 (the tf32-rounded values, exact inside fp16's
+#: range; ``_fp16_packs``): half the bytes
 #: through L2 for every 16- / ``FFN_F16W_MT * 16``-row tile (s5090/four).  False: the fp32 packs.
 FFN_F16W_SM120 = os.environ.get("MWE_SWA_FFN_F16W", "1") != "0"
 FFN_F16W_MT = int(
@@ -542,7 +551,8 @@ def _prepare(x, cond, cos, sin, weights, save: bool = True):
     from foldjet_engine.kernels.swa_dit.dispatch import eval_form
 
     dt = x.dtype
-    # the weights in x's dtype (casts of fp32 masters): once per weight version in inference (``save`` false), read by a capture as its warm-up
+    # the weights in x's dtype (casts of fp32 masters): once per weight version in inference (``save`` false), read by a capture as its
+    # warm-up
     # made them; a training call casts every time
     ws = eval_form(("swa_a100_composed", dt), weights, lambda: [w.detach().to(dt).contiguous() for w in weights], save)
     c = cond.reshape(-1, cond.shape[-1]).to(dt).contiguous()
@@ -601,8 +611,10 @@ def train_forms(weights) -> tuple[list[torch.Tensor], dict[str, torch.Tensor]]:
     return ws, forms
 
 
-#: RTX 5090, fp32 training: the stages of a call of more rows than this run on chunks of whole samples of about this many rows. The stage-to-stage tensors of a chunk
-#: (100 MB each at 196608 rows) stay in the 96 MB L2 then (measured, window 128 float32 train, ns a row: 24576 rows 52.3, 49152 56.3, 196608 57.1)
+#: RTX 5090, fp32 training: the stages of a call of more rows than this run on chunks of whole samples of about this many rows. The
+#: stage-to-stage tensors of a chunk
+#: (100 MB each at 196608 rows) stay in the 96 MB L2 then (measured, window 128 float32 train, ns a row: 24576 rows 52.3, 49152 56.3, 196608
+#: 57.1)
 CHUNK_ROWS_SM120 = 24576
 CHUNK_MIN_ROWS_SM120 = 32768
 _FWD_SAVES = ("qh", "kh", "vh", "g", "o", "lse", "q1", "x", "pq", "pk", "att", "y", "ffn")
@@ -698,7 +710,8 @@ class SWABlockA100(torch.autograd.Function):
                 dx, dmod, *dw = _bwd_bf16(*args, forms=forms)
             elif (nsub := _chunk_samples(x, half_window)) is not None:  # the RTX 5090, fp32: chunks of samples (``_fwd_fp32_chunked``)
                 dx, dmod, *dw = _bwd_fp32_chunked(*args[:-1], half_window=half_window, nsub=nsub)
-            else:  # fp32, or the RTX 5090 (the bf16 stages keep 128 KB of weights resident: the composed fp32-structured path, bf16 rounded)
+            # fp32, or the RTX 5090 (the bf16 stages keep 128 KB of weights resident: the composed fp32-structured path, bf16 rounded)
+            else:
                 dx, dmod, *dw = _bwd_fp32(*args, forms=forms)
             dc, dwmod = _mod_bwd(dmod, c, a, wmod)
         grads = [g.to(dt) for g, dt in zip((dwmod, *dw), dtypes, strict=True)]

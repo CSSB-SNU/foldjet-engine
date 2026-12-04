@@ -1,14 +1,20 @@
-// cond_fwd.cuh -- the conditioning projections of the AF3 local atom DiT block on A100 / sm_80 (per row r of M = A N; c bf16 [M, 128]; the bf16 module's rounding points):
+// cond_fwd.cuh -- the conditioning projections of the AF3 local atom DiT block on A100
+// / sm_80 (per row r of M = A N; c bf16 [M, 128]; the bf16 module's rounding points):
 //
-//   cn_k = rn(LayerNorm_{g_k}(c))     (weight only, eps 1e-5; k = 0 the attention's AdaLN, 1 its key / value AdaLN, 2 the transition's AdaLN)
+//   cn_k = rn(LayerNorm_{g_k}(c))     (weight only, eps 1e-5; k = 0 the attention's AdaLN, 1 its key / value AdaLN, 2 the transition's
+//                                     AdaLN)
 //   mod  = [ s1 | bi1 | skv | bikv | s2 | bi2 | so | st ]  bf16 [M, 1024]:
-//     s1 = rn(sigmoid(rn(cn_0 Wsc1^T + bsc1)))   bi1 = rn(cn_0 Wbi1^T)     skv = rn(sigmoid(rn(cn_1 Wsckv^T + bsckv)))   bikv = rn(cn_1 Wbikv^T)
-//     s2 = rn(sigmoid(rn(cn_2 Wsc2^T + bsc2)))   bi2 = rn(cn_2 Wbi2^T)     so = rn(sigmoid(rn(c Wos^T + bos)))   st = rn(sigmoid(rn(c Wts^T + bts)))
-//   (the module uses the scales and gates only through their sigmoids, so they leave as rn(sigmoid): the same rounding points, and what autograd's sigmoid backward reads.)
+//     s1 = rn(sigmoid(rn(cn_0 Wsc1^T + bsc1)))   bi1 = rn(cn_0 Wbi1^T)     skv = rn(sigmoid(rn(cn_1 Wsckv^T + bsckv)))
+//       bikv = rn(cn_1 Wbikv^T)
+//     s2 = rn(sigmoid(rn(cn_2 Wsc2^T + bsc2)))   bi2 = rn(cn_2 Wbi2^T)     so = rn(sigmoid(rn(c Wos^T + bos)))
+//       st = rn(sigmoid(rn(c Wts^T + bts)))
+//   (the module uses the scales and gates only through their sigmoids, so they leave as rn(sigmoid): the same rounding points, and what
+//   autograd's sigmoid backward reads.)
 //
-// A CTA of NW warps takes tiles of 32 NW rows (a warp: 32 rows = two row blocks of 16); the packed weight W [1024][128] (the eight [128][128] matrices in the order of the mod columns)
-// streams through a cp.async ring in chunks of 64 output channels, shared by the warps of the CTA. Every four chunks the A operand changes (cn_0, cn_1, cn_2, c): the warp rebuilds its
-// fragments from its raw rows (staged in shared memory, 8 KB a warp, requested a tile ahead) with the row statistics it computed at the start of the tile.
+// A CTA of NW warps takes tiles of 32 NW rows (a warp: 32 rows = two row blocks of 16); the packed weight W [1024][128] (the eight
+// [128][128] matrices in the order of the mod columns) streams through a cp.async ring in chunks of 64 output channels, shared by the warps
+// of the CTA. Every four chunks the A operand changes (cn_0, cn_1, cn_2, c): the warp rebuilds its fragments from its raw rows (staged in
+// shared memory, 8 KB a warp, requested a tile ahead) with the row statistics it computed at the start of the tile.
 #pragma once
 #include "rows_layout.cuh"
 
@@ -69,7 +75,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) cond_fwd_kernel(const CondFw
   const int nch = p.cross ? CF_NCH : CF_NCH - 4;                           // chunks per tile
   const int total = mine * nch;
   if (mine > 0) cf_load_rows<G>(p, raw, (int)blockIdx.x * G::ROWS + warp * G::RW, lane);
-  int iw = 0, ij = 0, ist = 0;                                             // the weight request stream: chunk, its index in the tile, the ring stage (counters, no divisions)
+  int iw = 0, ij = 0, ist = 0;                                             // the weight request stream: chunk, its index in the
+                                                                           // tile, the ring stage (counters, no divisions)
   auto next_w = [&]() {
     if (iw < total) cf_load_w<G>(p, sb + ist * G::W_BYTES, cf_chunk(ij, p.cross), tid);
     ++iw;
@@ -88,10 +95,12 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) cond_fwd_kernel(const CondFw
 
   float mrs[G::MT][2], rstd[G::MT][2];                                     // mean * rstd, rstd
   uint32_t af[G::MT][8][4];
-  int jn = 0, tl = 0, cs = 0;                                              // the consumed chunk: its index in the tile, the tile, the ring stage
+  int jn = 0, tl = 0, cs = 0;                                              // the consumed chunk: its index in
+                                                                           // the tile, the tile, the ring stage
   for (int ci = 0; ci < total; ++ci) {
     cp_async_wait<G::NSTAGE - 2>();
-    __syncthreads();                                                       // chunk ci (and, at a tile start, the raw rows) are in shared memory; the stage of chunk ci - 1 is free
+    __syncthreads();                                                       // chunk ci (and, at a tile start, the raw rows) are
+                                                                           // in shared memory; the stage of chunk ci - 1 is free
     const int tile = (int)blockIdx.x + tl * (int)gridDim.x;
     const int j = cf_chunk(jn, p.cross);                                   // the weight chunk (0 .. 15)
     const int t0 = tile * G::ROWS + warp * G::RW;
@@ -124,7 +133,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) cond_fwd_kernel(const CondFw
           mrs[mt][hh] = m * rs;
         }
     }
-    if ((j & 3) == 0) {                                                    // the A operand of this group of four chunks: cn_0, cn_1, cn_2, raw c
+    if ((j & 3) == 0) {                                                    // the A operand of this group of four
+                                                                           // chunks: cn_0, cn_1, cn_2, raw c
       const int var = j >> 2;
 #pragma unroll
       for (int mt = 0; mt < G::MT; ++mt)

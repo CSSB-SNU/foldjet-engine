@@ -4,8 +4,8 @@
   are bit-identical to the PyTorch ops they replace;
 * a wide-width training step is bit-identical with ``pwa_wide.FUSED_BWD_AUX`` on and off (seeded dropout);
 * the native builds serve every shape the refusal admits (``pwa_train.NATIVE_ANY_SHAPE``): deterministic (two calls give the same bytes: no
-  float atomics in dgamma / dbeta), within the engine tolerance of the fp32 PyTorch module, and the pair side beyond the six qualified shapes
-  stays the Triton kernel (``NATIVE_PAIR_ANY_SHAPE`` off): ln_pair.weight / to_bias.weight equal the 3.0.0 routing's.
+  float atomics in dgamma / dbeta), within the engine tolerance of the fp32 PyTorch module, and the pair side beyond the six qualified
+  shapes stays the Triton kernel (``NATIVE_PAIR_ANY_SHAPE`` off): ln_pair.weight / to_bias.weight equal the 3.0.0 routing's.
 """
 
 import pytest
@@ -122,8 +122,8 @@ def test_native_any_shape_deterministic_and_close(switches, n: int, s: int) -> N
 @pytest.mark.skipif(not _H100, reason="H100")
 @pytest.mark.parametrize(("n", "s"), [(256, 128), (768, 256)])
 def test_glue3_mask_prefetch_bit_identical(switches, n: int, s: int) -> None:
-    """3.0.1: ``pwa_glue3`` loads the dropout keep mask one tile ahead (``GLUE3_MASK_PF``): the same bytes as the loads inside the masking loop,
-    with a second o-stage slot count (``GLUE3_NST`` 3) too; two calls of the same configuration agree (no float atomics)."""
+    """3.0.1: ``pwa_glue3`` loads the dropout keep mask one tile ahead (``GLUE3_MASK_PF``): the same bytes as the loads inside the masking
+    loop, with a second o-stage slot count (``GLUE3_NST`` 3) too; two calls of the same configuration agree (no float atomics)."""
     saved = (PT.GLUE3_NST, PT.GLUE3_MASK_PF)
     try:
         m = _module(64, 128, 32, 0.15)

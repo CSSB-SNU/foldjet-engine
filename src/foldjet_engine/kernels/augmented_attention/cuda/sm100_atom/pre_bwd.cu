@@ -123,12 +123,13 @@ extern "C" __global__ void atom_grad_pack_sm90(const float* p0,const float* p1,c
 // columns); the two compute warpgroups take alternate tiles, each with its own TMA producer warp, MMA warp, NSW-stage ring and four
 // accumulators dx_p^T = W_p^T dP_p^T (M = 128 channels, N = 16 rows, K = 128).
 // Stage (32 KB): dP [16][512] | a | s1 -> dsc1 | DA -> d single | dx1.
-// Cross-attention mode (-DCROSS=1, ``pre_bwd_kv``): the keys and values come from a second AdaLN of x1, xkv = LN(x1) sigmoid(pre + bs) + shift
-// (mkv = [pre | shift]), so the K / V projections' input gradient is that AdaLN's: with the real Wk, Wv in W^T, projections 1 and 2 give
+// Cross-attention mode (-DCROSS=1, ``pre_bwd_kv``): the keys and values come from a second AdaLN of x1, xkv = LN(x1) sigmoid(pre + bs) +
+// shift (mkv = [pre | shift]), so the K / V projections' input gradient is that AdaLN's: with the real Wk, Wv in W^T, projections 1 and 2
+// give
 //   dxkv = rn(dk Wk + dv Wv)   (one fp32 sum, one rounding: a K = 256 product)
-// which goes through the AdaLN's backward in the row stage (x1 and pre are staged: two more tiles) into dx1_kv, added to dx1 = rn(dg Wg + dq Wq)
-// in bf16 before AdaLN 1's backward; dmkv = [dpre | dxkv] is stored and d bs reduced. 44-KB stages, two per warpgroup. This replaces a K = 256
-// cuBLAS GEMM, a separate K / V AdaLN backward kernel and the dx1_kv round trip of the separate formulation.
+// which goes through the AdaLN's backward in the row stage (x1 and pre are staged: two more tiles) into dx1_kv, added to dx1 = rn(dg Wg +
+// dq Wq) in bf16 before AdaLN 1's backward; dmkv = [dpre | dxkv] is stored and d bs reduced. 44-KB stages, two per warpgroup. This replaces
+// a K = 256 cuBLAS GEMM, a separate K / V AdaLN backward kernel and the dx1_kv round trip of the separate formulation.
 // TMEM: W^T 0 (256 columns, projection p at 64 p); warpgroup w's accumulators at 256 + 64 w + 16 p.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
@@ -202,7 +203,8 @@ atom_pre_bwd_sm100(const __grid_constant__ CUtensorMap mdp, const __grid_constan
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     if (lane == 0) {
       if (w == 0) {
@@ -252,7 +254,8 @@ atom_pre_bwd_sm100(const __grid_constant__ CUtensorMap mdp, const __grid_constan
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     if (w == 0) {
       mbar_wait(&B.wfull, 0);
@@ -293,7 +296,8 @@ atom_pre_bwd_sm100(const __grid_constant__ CUtensorMap mdp, const __grid_constan
     const uint32_t aoff = sw128((uint32_t)ar, (uint32_t)ak);
     const uint32_t fj = (uint32_t)(8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
     auto faddr = [&](uint32_t base, uint32_t ch) { return base + (ch >> 6) * KB + fj * 128u + ((((ch & 63u) >> 3) ^ (fj & 7u)) << 4); };
-    float bs1[16], bq[16], bsk[16], bsr[16];                               // d bsc1, d bq, d bs over this thread's rows (channels 8 ak + e, 64 + 8 ak + e), bs
+    float bs1[16], bq[16], bsk[16], bsr[16];                               // d bsc1, d bq, d bs over this thread's rows
+                                                                           // (channels 8 ak + e, 64 + 8 ak + e), bs
 #pragma unroll
     for (int e = 0; e < 16; ++e) {
       bs1[e] = 0.f; bq[e] = 0.f; bsk[e] = 0.f;

@@ -1,6 +1,7 @@
 """sm_100a (B200) backward of the fused SWA atom DiT block in fp32: hand-written tcgen05 / TMEM / TMA kernels with TF32 tensor-core MMAs
 (``kind::tf32``, fp32 accumulation), the fp32 counterparts of the bf16 backward kernels (``sm100.block_bwd``), built from the bf16
 kernels' structure and the forward kernels' (``tf32_fwd``) TF32 layouts. Host side: tensor maps, launches, weight forms."""
+# history: docs/version_history/kernels.swa_dit.cuda.sm100.tf32_bwd.md
 
 from __future__ import annotations
 
@@ -466,18 +467,19 @@ class DwTf32:
 
     FRAC = (44 / 148, 28 / 148, 44 / 148, 32 / 148)
     SHAPES = ((4 * C, C), (C, C), (2 * NHID, C), (C, NHID))
-    #: least rows of a slice (B200 2026-11-17, round 3 part 4: 64, was 256 -- one sample of 1024 atoms ran each problem on 4 CTAs, 16 ring
+    #: least rows of a slice (64, not 256: at 256 one sample of 1024 atoms ran each problem on 4 CTAs, 16 ring
     #: stages through a ring of 5 at ~2.3 us a round)
     MINROWS = 64
     #: round 3 part 14 (development A/B): True -- the partial sums leave by the 128 epilogue threads' coalesced stores (dw_tf32.cu
-    #: DW_DIRECT); measured level against the single-thread TMA stores (ESMFold2 master L 1024: part 0 ~10 us after the attention either way)
+    #: DW_DIRECT); measured level against the single-thread TMA stores (ESMFold2 master L 1024: part 0 ~10 us after the attention either
+    #: way)
     DIRECT_STORE = False
     #: round 3 part 14: a ring stage's operands as two boxes of 3-D maps (dw_tf32.cu DW_BOX3) instead of aa + bb (up to 20) 2-KB boxes
     BOX3 = True
     #: round 3 part 15: the H100's form -- one cluster of CLUSTER CTAs per 128-row output tile (10 tiles), rank k the k-th row slice, the
     #: partials summed in rank order over DSMEM inside the kernel (dw_tf32.cu DW_CL): no 256-KB partial per CTA, no workspace, no reduce
     #: launch. Up to CL_MAX_ROWS rows (more rows: the split-K form over every SM + the reduce launch). 0: off; -1: 4 CTAs a cluster up
-    #: to 2048 rows, 8 above (B200 2026-11-18, graph replay of the step: ESMFold2 master L 2048 102.2 -> 96.2 us with 4 or 8, SWA 3
+    #: to 2048 rows, 8 above (B200, graph replay of the step: ESMFold2 master L 2048 102.2 -> 96.2 us with 4 or 8, SWA 3
     #: blocks L 1024 236.3 -> 231.2 (4) / 233.2 (8), embedder global L 2048 620.3 -> 610.7 / 612.2; L 4096 / 8192 with 8: ESMFold2
     #: 139.0 -> 132.9 / 184.3 -> 176.2, SWA L 8192 540.5 -> 520.9; 16 CTAs: slower, its six-cluster launch waits for whole GPCs)
     CLUSTER = int(__import__("os").environ.get("SWA_DWCL", "-1"))
@@ -622,7 +624,8 @@ class DwTf32:
         return run, outs
 
 
-#: N2 (development switch): the modulation's weight gradient dWmod = dmod^T silu(c) on the cluster dW kernel (DwModTf32) instead of a cuBLAS GEMM with K = rows
+#: N2 (development switch): the modulation's weight gradient dWmod = dmod^T silu(c) on the cluster dW kernel (DwModTf32) instead of a cuBLAS
+#: GEMM with K = rows
 DWM_KERNEL = __import__("os").environ.get("SWA_DWM_KERNEL", "1") == "1"
 
 
@@ -865,7 +868,7 @@ def mm_tf32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         torch.backends.cuda.matmul.allow_tf32 = previous
 
 
-#: B200 (2026-11-18, round 3 part 12): the few-tile backward's dx = dP W and dc = dmod Wmod GEMMs as K-split batched GEMMs (KS
+#: B200: the few-tile backward's dx = dP W and dc = dmod Wmod GEMMs as K-split batched GEMMs (KS
 #: slices of K on KS x the CTAs; the partials summed in slice order by the adaLN / dsilu kernels that read them -- deterministic). One
 #: sample of 1024 rows ran each on 16 CTAs of cuBLAS's 128 x 64 tiles (5 / 7 us for K = 512 / 768). 0: the plain GEMMs. Measured
 #: (ESMFold2 float32 training L 2048 / 3072 114.5 -> 112.5 / 126.8 -> 125.1 us, master 3072 120.6 -> 118.9, SWA 3 blocks L 2048 348 -> 340):
@@ -953,7 +956,7 @@ def _global_attn_bwd(qh, kh, vh, o, do, lse, seqused, pq, pk, cos, sin, dp, B):
     columns 0 .. 3C of dp, TF32-rounded as the window kernels write them. One modulation row per sequence row only (B = N)."""
     n, _, s, _ = qh.shape
     assert B == n, "global attention on the TF32 stages: one modulation / rotary row per sequence row (B = N)"
-    # B200 2026-11-17 (round 3): the five casts and the three zero fills in one launch, the head-wise tail (:func:`_head_tail`'s equations)
+    # B200: the five casts and the three zero fills in one launch, the head-wise tail (:func:`_head_tail`'s equations)
     # and the v columns in one launch (gattn_tf32.cu; were ~50 torch launches per block)
     glue = _f.global_glue(_index(qh))
     if _sm.native_global_train(qh):
@@ -1062,7 +1065,7 @@ def block_bwd_tf32(
         if modb is None:
             run()
             return [dq.view(N, S, C), dmod, dwqkv, dwg, dwo, dwu, dwd]
-        # B200 (2026-11-17): the modulation backward (c, Wmod fp32) from dmod, its dc and dW chains on side streams beside the weight gradients
+        # B200: the modulation backward (c, Wmod fp32) from dmod, its dc and dW chains on side streams beside the weight gradients
         c_mod, w_mod, dca = (*modb, None)[:3]
         res = {}
 
@@ -1089,7 +1092,7 @@ DYF = __import__("os").environ.get("SWA_DYF", "1") == "1"
 def _bwd_few(
     K, dy, q, mod, cos, sin, seqused, w, wab, wu, wdt, wot, qh, kh, vh, g, o, lse, q1, x, pq, pk, att, y, ffn, B, half_window, modb, dmod
 ):
-    """:func:`block_bwd_tf32` for at most one 128-row tile per SM (B200 2026-11-17, round 3 part 4): the same kernels and operands (so the
+    """:func:`block_bwd_tf32` for at most one 128-row tile per SM: the same kernels and operands (so the
     same bits), launched as the dependencies allow instead of one after the other -- every stage is a few CTAs there and the step is the
     length of its dependent chain. Side stream 1: the weight-gradient slices of a problem as soon as its operands exist (dWu / dWd after
     the FFN gate kernel, dWo after the out-projection, dWqkv | dWg after the attention), then their reduction. Side stream 2: dK / dV

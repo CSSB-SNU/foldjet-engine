@@ -70,7 +70,8 @@ transition_lnsg_f32(const __grid_constant__ CUtensorMap mwa, const __grid_consta
   uint32_t seq = 0;
   for (int i = 0; i < n_local; ++i) {
     const int trow = (cta + i * ncta) * C::ROWS + wg * 64;
-    // ---------------------------------------------------------------- LayerNorm (fp32) -> resident fp16 xn, four rows of the warp at a time
+    // ----------------------------------------------------------------
+    // LayerNorm (fp32) -> resident fp16 xn, four rows of the warp at a time
 #pragma unroll 1
     for (int rb = 0; rb < 16; rb += 4) {
       float v[4][C::CPL];

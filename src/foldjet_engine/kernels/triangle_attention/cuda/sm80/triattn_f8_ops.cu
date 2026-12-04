@@ -1,5 +1,6 @@
 // triattn_f8_ops.cu -- torch bindings of the RTX 5090 (sm_120a) e4m3 triangle-attention cores (attn_rf8_sm120.cuh), OPT-IN.
-// Heads of 32 channels (the d_pair-128 / 4 x 32 kind and the other 32-channel widths) and of 64 channels (Chai-1's trunk / confidence head, kind "d64").
+// Heads of 32 channels (the d_pair-128 / 4 x 32 kind and the other 32-channel
+// widths) and of 64 channels (Chai-1's trunk / confidence head, kind "d64").
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
@@ -18,11 +19,12 @@
 
 namespace {
 using G8 = a100::AttnRCfg<1, 2, 4, RF8_ST, true, 32, false>;
-// 64-channel heads: the default core's geometry (2 x 2 warps, 2 pair rows x 64 queries, one row per warp; the bias C operand converted in registers)
+// 64-channel heads: the default core's geometry (2 x 2 warps, 2 pair rows x
+// 64 queries, one row per warp; the bias C operand converted in registers)
 using G64 = a100::AttnRCfg<2, 1, 2, RF8_ST64, true, 64, (bool)RF8_BCVT64>;
 
-// v8 [z L rows, H, L / 32, HD 32] <- the e4m3 key-permuted tiles of v (token-major [z L L, ldv], head h = columns [hd h, hd h + hd)) x vinv[h]; with k8 (numel > 0) also the
-// e4m3 [key][channel-permuted] tiles of k x ks[h]; peak int32 [4] (see the kernel)
+// v8 [z L rows, H, L / 32, HD 32] <- the e4m3 key-permuted tiles of v (token-major [z L L, ldv], head h = columns [hd h, hd h + hd)) x
+// vinv[h]; with k8 (numel > 0) also the e4m3 [key][channel-permuted] tiles of k x ks[h]; peak int32 [4] (see the kernel)
 void quant_hd(torch::Tensor v, torch::Tensor vinv, torch::Tensor v8, torch::Tensor k, torch::Tensor ks, torch::Tensor k8, torch::Tensor peak, int64_t L, int64_t H, int64_t rows, int64_t ldv,
               int64_t ldk, int64_t hd) {
   const bool qk = k8.numel() > 0;
@@ -57,8 +59,8 @@ void quant_hd(torch::Tensor v, torch::Tensor vinv, torch::Tensor v8, torch::Tens
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the gated inference core with e4m3 P V (and, with k8 / qs given, e4m3 Q K^T): aout [z L L, ldao] = bf16(sigmoid(gate) bf16(softmax(...) v)); v8 / k8 from quant, vsc fp32 [H] = 1 / vinv,
-// qs fp32 [H]; key_mask [Z, L] bool / uint8 or empty
+// the gated inference core with e4m3 P V (and, with k8 / qs given, e4m3 Q K^T): aout [z L L, ldao] = bf16(sigmoid(gate) bf16(softmax(...)
+// v)); v8 / k8 from quant, vsc fp32 [H] = 1 / vinv, qs fp32 [H]; key_mask [Z, L] bool / uint8 or empty
 void attn_f8_gate_hd(torch::Tensor q, torch::Tensor k, torch::Tensor v8, torch::Tensor vsc, torch::Tensor k8, torch::Tensor qs, torch::Tensor peak, torch::Tensor bias, torch::Tensor gate,
                      torch::Tensor aout, int64_t L, int64_t H, int64_t Z, int64_t ldq, int64_t ldk, int64_t ldgate, int64_t ldao, double scl, torch::Tensor key_mask, int64_t hd) {
   const bool qk = k8.numel() > 0;

@@ -3,8 +3,8 @@
 // tsx_expand2.cu launches one pair per (128-row tile, 2 UH-unit chunk) with M = 128 pair products (64 rows a CTA: the tensor cores at
 // half rate) and, past one wave (tiles x H / (2 UH) pairs > 74), every pair loads its weight panel again. Here the grid is (chunk j,
 // group g) pairs, at most one wave, and the products are M = 256: CTA r holds the 128 rows of tile 2 rb + r of a 256-row block rb and
-// its B half [Wa_r; Wb_r] (units [h0, h0 + UH)), and receives in its tensor memory its 128 rows x [a_0 | b_0 | a_1 | b_1] (columns 0 .. 2 UH
-// the leader's B rows, 2 UH .. 4 UH the peer's). Pair (j, g) keeps its weight panel (the whole K) RESIDENT in shared memory, loaded once
+// its B half [Wa_r; Wb_r] (units [h0, h0 + UH)), and receives in its tensor memory its 128 rows x [a_0 | b_0 | a_1 | b_1] (columns 0 .. 2
+// UH the leader's B rows, 2 UH .. 4 UH the peer's). Pair (j, g) keeps its weight panel (the whole K) RESIDENT in shared memory, loaded once
 // before griddepcontrol.wait (parameters), and loops over the row blocks g, g + tg, ... The blocks' xn K-blocks stream through an A ring
 // of STG stages (KBX K-blocks per 3-D box; lane s of the producer warp issues ring slot s across block boundaries, so the next block's
 // xn lands during the current block's products); the accumulator is double-buffered in tensor memory (2 x 4 UH columns): the SwiGLU of

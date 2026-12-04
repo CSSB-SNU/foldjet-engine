@@ -366,7 +366,8 @@ __global__ void __launch_bounds__(NTHREADS, 1)
         work(3, gb, pb);
         fence_async_smem();   // the generic-proxy reads of the da box before the TMA that refills it
         __syncwarp();
-        if (K1WB_PF && lane == 0) {                          // the da box is free: the next chunk's load (c + 2, else the next tile's first)
+        if (K1WB_PF && lane == 0) {                          // the da box is free: the next chunk's load
+                                                             // (c + 2, else the next tile's first)
           if (c + 2 < NCH) issue_da(i, c + 2);
           else if (i + 1 < n_local) issue_da(i + 1, grp);
         }

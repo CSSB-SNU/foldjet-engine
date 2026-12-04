@@ -133,7 +133,7 @@ tdt_epi_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constant__ CU
         tma_load_2d(b, &mb, &full[s], kb * BK, n0);
 #endif
     };
-    // (2026-11-17, part 6) the first NST stages issued by NST lanes in parallel: one thread issues about one TMA load per ~600 clk
+    // The first NST stages issued by NST lanes in parallel: one thread issues about one TMA load per ~600 clk
     // whatever the box size, and a split-K CTA has only a few K-blocks -- its whole operand stream is these first stages
     const int pre = nloc < NST ? nloc : NST;
     if (lane < pre) { mbar_expect_tx(&full[lane], STAGE); load_b(lane, kb0 + lane); }   // weights: before the wait

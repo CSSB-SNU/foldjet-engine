@@ -18,7 +18,7 @@
 // g, o, q as 4-D boxes [32 channels, AT atoms, 1, SP augments]; the modulation columns gate_a | shift_f | scale_f | gate_f as 2-D
 // boxes [32 channels, AT rows] of mod [B S, 6C] (row at of the box serves every augment of atom at). Each group is loaded while the
 // previous one is consumed: q / gate_a under phase A, shift_f / scale_f once phase B has released q / gate_a, gate_f under phase D,
-// the next tile's g / o under phase D / E. (Round 3: the modulation used to be read with 16-B global loads, one row per lane -- 32
+// the next tile's g / o under phase D / E. (the modulation used to be read with 16-B global loads, one row per lane -- 32
 // sectors per warp load, an L1 of ~24 KB next to 232 KB of shared memory -- and those loads were ~45% of the row threads' stall
 // samples, Nsight Compute.) Outputs leave by plain 16-B global stores (64 B per thread and unit).
 // Warps: 0 TMA producer of the activation ring (lane 0); 1 TMEM allocator + MMA issuer (whole warp waits, elect_one() issues); 3 TMA
@@ -41,10 +41,10 @@
 using namespace s100;
 
 #ifndef NOMMA
-#define NOMMA 0  // timing probe (round 3 part 10): 1 skips the a | b and ffn MMAs (garbage out)
+#define NOMMA 0  // timing probe: 1 skips the a | b and ffn MMAs (garbage out)
 #endif
 #ifndef PL
-#define PL 8  // lanes that issue the TMA loads of each producer warp (round 3 part 10; 1: the earlier single-lane producers)
+#define PL 8  // lanes that issue the TMA loads of each producer warp (1: the earlier single-lane producers)
 #endif
 #ifndef MMA_INORDER
 #define MMA_INORDER 0
@@ -79,20 +79,20 @@ DEVI void stg16w(float* p, const uint32_t (&v)[16]) {                       // 6
   for (int k = 0; k < 4; ++k) stg128(p + 4 * k, make_uint4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]));
 }
 
-// ROWS (B200 2026-11-17, round 3 part 4): rows of a tile slot. The -DROWS=64 / 32 builds serve few tiles (one tile per CTA, A = 1): the
+// ROWS (B200): rows of a tile slot. The -DROWS=64 / 32 builds serve few tiles (one tile per CTA, A = 1): the
 // activation k-blocks and staging tiles shrink with the rows and the shared memory goes to a deeper weight ring -- a cold TMA load lands
 // ~2.3 us after its issue, so an 8-slot ring streams 8 x 8 KB per 2.3 us (56 slots: 16 us) whatever the tile holds. Row threads of
 // rows >= ROWS ("ghosts") keep every barrier but stage nothing.
 #ifndef ROWS
 #define ROWS 128
 #endif
-// io16 (B200 2026-11-17, round 3 part 6): q arrives and out leaves as bf16 (master training: no fp32 copies of x and of the block's
+// io16 (B200): q arrives and out leaves as bf16 (master training: no fp32 copies of x and of the block's
 // output). q's k-blocks are [AT, SP] boxes of [32 bf16] rows, 64-B swizzled, in the first half of their ring slots; out is staged
 // as [rows][16 bf16] (32-B rows, unswizzled) and stored by the same boxes. The saves stay fp32.
 constexpr int C = 128;
 constexpr int KB = ROWS * 128;                                              // activation k-block: [128 rows][32 fp32], SW128 (16 KB)
 constexpr int WB = 64 * 128;                                               // weight slot: [64 output rows][32 fp32], SW128 (8 KB)
-// PAIR (B200 2026-11-17, round 3 part 11): a cluster of 2 CTAs per tile (few tiles: one tile per pair, 2 x tiles <= SMs). Both CTAs make
+// PAIR (B200): a cluster of 2 CTAs per tile (few tiles: one tile per pair, 2 x tiles <= SMs). Both CTAs make
 // gated / att / q1 / y (each its own copy), CTA rank r runs hidden chunks 4 r .. 4 r + 3 only (32 weight slots instead of 56) into a
 // partial ffn, sends the other CTA's output half of it into that CTA's shared memory (st.shared::cluster, a remote mbarrier arrive per
 // thread) and makes out for output channels 64 r .. 64 r + 63 as q1 + gate_f (ffn_own + ffn_peer) (an fp32 add commutes: both halves
@@ -106,7 +106,7 @@ constexpr int NA = 8, NW = 8, BARB = 512;
 #elif ROWS == 64
 constexpr int NA = 8, NW = PAIR ? 16 : 18, BARB = 1024;
 #elif defined(NA32)
-constexpr int NA = NA32, NW = NW32, BARB = 1024;                            // timing experiments (round 3 part 10)
+constexpr int NA = NA32, NW = NW32, BARB = 1024;                            // timing experiments
 #else
 constexpr int NA = 8, NW = PAIR ? 22 : 23, BARB = 1024;
 #endif
@@ -157,8 +157,9 @@ DEVI void wslot_pair(int k, int j0, int& which, int& c0, int& c1) {
 // PAIR: 16-B chunk q (0 .. 15) of row r of the [ROWS][64] exchange tile, XOR-swizzled by the row (the rows' 256-B stride)
 DEVI uint32_t xoff(uint32_t r, uint32_t q) { return r * 256u + ((q ^ (r & 15u)) << 4); }
 #ifndef XSTA
-#define XSTA 0                           // 1 (r3-swa part 18, built, OFF): PAIR exchange by st.async into a chunk-major tile ([chunk][ROWS] x 16 B: a
-#endif                                   // warp's 32 rows = one 512-B run) completing by bytes; same bits, level (ESMFold2 fp32 eval L 1024 - 5120 +-2 us)
+#define XSTA 0                           // 1 (built, OFF): PAIR exchange by st.async into a chunk-major tile ([chunk][ROWS]
+#endif                                   // x 16 B: a warp's 32 rows = one 512-B run) completing by bytes; same bits, level (ESMFold2 fp32
+                                         // eval L 1024 - 5120 +-2 us)
 DEVI uint32_t xoff2(uint32_t r, uint32_t q) { return XSTA ? (q * (uint32_t)ROWS + r) * 16u : xoff(r, q); }
 DEVI void st_async4x(uint32_t dst, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t bar) {
   asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];"
@@ -219,8 +220,8 @@ swa_ffn_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mg, const __grid_cons
 
   if (warp == 0) {
     // ------------------------------------------------------------------------------------------------ TMA producer: the activation ring
-    // PL lanes issue (lane l: ring loads i = l mod PL): one thread issues a TMA load per ~600 clocks whatever its size (round 3 part 10,
-    // _tools/t0/tmabw.py), so from one lane the 4 - 8 KB loads of this kernel streamed at 7 - 14 B / clock per CTA
+    // PL lanes issue (lane l: ring loads i = l mod PL): one thread issues a TMA load per ~600 clocks whatever its size
+    // (_tools/t0/tmabw.py), so from one lane the 4 - 8 KB loads of this kernel streamed at 7 - 14 B / clock per CTA
     if (lane < PL) {
       pdl_wait();                                                          // g / o / q / mod come from the previous kernels
       const uint32_t abytes = (uint32_t)(SP * AT * 128), mbytes = (uint32_t)(AT * 128);   // full boxes (out of range: zero-filled)
@@ -348,8 +349,8 @@ swa_ffn_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mg, const __grid_cons
     const int sp = (int)rs / AT, at = (int)rs % AT;
     const bool rowok = !ghost && (int)r < SP * AT;
     float* red = reinterpret_cast<float*>(sm + O_RED);                     // [tile parity][warpgroup][128 rows]
-    // outputs: each warpgroup stages its 16 channels of a unit as [128 rows][64 B] tiles (SW64, one row per thread) and one thread stores them
-    // by TMA (a thread's own 64-B pieces stored directly cost far more than the stores themselves, as in ffn_bwd_gate_tf32.cu)
+    // outputs: each warpgroup stages its 16 channels of a unit as [128 rows][64 B] tiles (SW64, one row per thread) and one thread stores
+    // them by TMA (a thread's own 64-B pieces stored directly cost far more than the stores themselves, as in ffn_bwd_gate_tf32.cu)
     const bool elected = (warp & 3) == 0 && lane == 0;
     const uint32_t stg = su + O_STG + (uint32_t)wg * 2 * SGB;
     auto stage = [&](int k, const uint32_t (&v)[16]) {
@@ -551,7 +552,8 @@ swa_ffn_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mg, const __grid_cons
       }
       await_(K_GF + 2 * (int)rank + wg);
       mbar_wait_cl(&B.xfull, T & 1);
-      if (XSTA && r == 0 && wg == 0 && T + 1 < ntT) mbar_expect_tx(&B.xfull, ROWS * 256);   // the next tile (the peer's bytes may come first)
+      if (XSTA && r == 0 && wg == 0 && T + 1 < ntT) mbar_expect_tx(&B.xfull, ROWS * 256);   // the next tile (the peer's
+                                                                                            // bytes may come first)
       constexpr int NU = 2;
 #else
       await_(K_GF + 2 * wg);

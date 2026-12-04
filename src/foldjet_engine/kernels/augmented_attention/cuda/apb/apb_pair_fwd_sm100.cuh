@@ -1,4 +1,4 @@
-// apb_pair_fwd_sm100.cuh -- AttentionPairBias pair -> bias on sm_100a (tcgen05), 2026-11-17. Built as a cubin by ../sm100/pair_fwd.cu.
+// apb_pair_fwd_sm100.cuh -- AttentionPairBias pair -> bias on sm_100a (tcgen05). Built as a cubin by ../sm100/pair_fwd.cu.
 //
 //   bias[h, i, j] = Wf[h] . LN(pair[i, j])  (LN without affine: its weight is folded into Wf), ``neg`` on masked keys; bf16 head-major.
 //
@@ -63,7 +63,8 @@ __device__ __forceinline__ void pair_fwd_tc_body(const CUtensorMap& tmz, const v
     const long n = u / UPT;
     if (n >= mine) return;
     const long t = blockIdx.x + n * gridDim.x;
-    const long row0 = (t / ntj) * L + (t % ntj) * TR;                       // a tile past L runs into the next rows (not stored); past the end: zeros
+    const long row0 = (t / ntj) * L + (t % ntj) * TR;                       // a tile past L runs into the next rows
+                                                                            // (not stored); past the end: zeros
     const int s = (int)(u % NS), c0 = (int)(u % UPT) * KC;
     mbar_expect_tx(&B.full[s], (uint32_t)UB);
 #pragma unroll
@@ -126,7 +127,8 @@ __device__ __forceinline__ void pair_fwd_tc_body(const CUtensorMap& tmz, const v
         const long n = u / UPT;
         const int s = (int)(u % NS), a = (int)(n & 1), p = (int)(u % UPT);
         mbar_wait(&B.full[s], (uint32_t)((u / NS) & 1));
-        if (p == 0 && n >= 2) mbar_wait(&B.afree[a], (uint32_t)(((n - 2) >> 1) & 1));   // the epilogue of tile n - 2 has read this accumulator
+        if (p == 0 && n >= 2) mbar_wait(&B.afree[a], (uint32_t)(((n - 2) >> 1) & 1));   // the epilogue of tile n - 2
+                                                                                        // has read this accumulator
         tc_fence_after();
 #pragma unroll
         for (int b = 0; b < NBOX; ++b) {

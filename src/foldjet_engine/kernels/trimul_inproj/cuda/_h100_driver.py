@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Modified by FoldJet Engine from Anthropic's uplifting-biomolecular-modeling@f4f62fa6, common/opt_core/opt_core/kernels/trimul/native/pkg/v5/python/trimul_native/_driver.py (Apache-2.0; see licenses/THIRD_PARTY_NOTICES.md).
+# Modified by FoldJet Engine from Anthropic's uplifting-biomolecular-modeling@f4f62fa6,
+# common/opt_core/opt_core/kernels/trimul/native/pkg/v5/python/trimul_native/_driver.py (Apache-2.0; see licenses/THIRD_PARTY_NOTICES.md).
 """trimul_native._driver -- the CUDA driver entry points this package calls, bound over ``libcuda.so.1`` with the standard library
 (ctypes), or over the ``cuda.bindings`` wheel when that is importable and asked for.  Both forms call the same driver functions and
 produce identical results; the ctypes form has no dependency beyond the driver library every CUDA image mounts.
@@ -194,7 +195,8 @@ _SIGS = {  # entry point -> argtypes; restype is CUresult (c_int) everywhere
     ],
     "cuStreamIsCapturing": [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)],
 }
-_OPTIONAL_SIGS = {  # present on drivers with the tensor-map API (CUDA 12.0+); absence is reported by name at the first tensor-map call, not at load
+# present on drivers with the tensor-map API (CUDA 12.0+); absence is reported by name at the first tensor-map call, not at load
+_OPTIONAL_SIGS = {
     "cuTensorMapEncodeTiled": [
         ctypes.c_void_p,
         ctypes.c_int,

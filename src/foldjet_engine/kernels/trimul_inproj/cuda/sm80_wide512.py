@@ -217,7 +217,8 @@ def _contract(planes, x, hs, n, direction):
         _cp.planes(1, a[h:], b[h:], x[h:])
 
 
-#: bf16 with a hidden width <= 128 (D64 both modules, D128 one direction): the statistics kernels are replaced by in-kernel two-pass statistics of k1w / k3w (see ``_run_forward``); False keeps the kernels (probe switch for A / B timings).
+#: bf16 with a hidden width <= 128 (D64 both modules, D128 one direction): the statistics kernels are replaced by in-kernel two-pass
+#: statistics of k1w / k3w (see ``_run_forward``); False keeps the kernels (probe switch for A / B timings).
 _FUSE_STATS = True
 
 
@@ -235,7 +236,8 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save):
     ds = _aligned(ds) if ds.numel() else ds
     pk = _pack(*_cast_weights(leaves))
     hs = pk["hs"]
-    # bf16, hidden width <= 128: k1w computes the input rows' statistics from its own tile and k3w the output stage's LayerNorm_out statistics -- the two statistics kernels and
+    # bf16, hidden width <= 128: k1w computes the input rows' statistics from its own tile and k3w the output stage's LayerNorm_out
+    # statistics -- the two statistics kernels and
     # their reads of z / X are gone (every k-tile of both operands is still in its ring slot when its GEMM ends)
     fuse_z = (
         _FUSE_STATS and z.dtype is torch.bfloat16 and hs <= 128

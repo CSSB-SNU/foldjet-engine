@@ -1,7 +1,8 @@
 // opm_fp8_b200.cu -- EXPERIMENTAL (opt-in, MINIWORLD_OPM_FP8=bound, B200): the e4m3 operands of OuterProductMean's grouped product
-// O[(i,c),(j,e)] = sum_s A2[(i,c), s] BT[(j,e), s]. A2 / BT are the bf16 outputs of the default prologue; here one launch casts both to e4m3 with a static
-// power-of-two scale (q = 1 / dequantisation scale, device scalars: the scale bound of opm_fp8.bound_scales cannot be exceeded by any input), saturating
-// cvt.rn.satfinite.e4m3x2 (no NaN byte). The product is torch._scaled_mm (cuBLASLt e4m3, fp32 accumulation, bf16 O).
+// O[(i,c),(j,e)] = sum_s A2[(i,c), s] BT[(j,e), s]. A2 / BT are the bf16 outputs of the default prologue; here one launch casts both to
+// e4m3 with a static power-of-two scale (q = 1 / dequantisation scale, device scalars: the scale bound of opm_fp8.bound_scales cannot be
+// exceeded by any input), saturating cvt.rn.satfinite.e4m3x2 (no NaN byte). The product is torch._scaled_mm (cuBLASLt e4m3, fp32
+// accumulation, bf16 O).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

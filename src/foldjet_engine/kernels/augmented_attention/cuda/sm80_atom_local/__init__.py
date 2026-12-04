@@ -12,7 +12,9 @@ import torch
 from foldjet_engine.kernels import _nvcc
 
 NH, DH, DM, DP, WQ, WK = 4, 32, 128, 16, 32, 128
-PREFETCH = False  # L2 prefetch of the next sample pair's rows in the attention kernels: measured slower (A = 48, N = 4096: fwd 208 -> 294 us, dq +11 %, dkv +17 %), so off; True and clear the caches of ``cubin`` / ``_load`` to repeat
+# L2 prefetch of the next sample pair's rows in the attention kernels: measured slower (A = 48, N = 4096: fwd 208 -> 294 us, dq +11 %, dkv
+# +17 %), so off; True and clear the caches of ``cubin`` / ``_load`` to repeat
+PREFETCH = False
 _dir = Path(__file__).parent
 KERNELS = {
     "fwd": ("lattn_fwd", "local_attn_fwd", 54272),
@@ -34,7 +36,8 @@ def cubin(stem):
     (``kernels/_prebuild.py`` plans it)."""
     from foldjet_engine.kernels._sm120 import sm80_cubin_flags
 
-    suffix, flags = sm80_cubin_flags(["-std=c++17", "-O3", "-arch=sm_80", "-cubin", "-lineinfo", f"-DATT_PF={int(PREFETCH)}", f"-I{_dir}"])  # sm_120a on an RTX 5090
+    # sm_120a on an RTX 5090
+    suffix, flags = sm80_cubin_flags(["-std=c++17", "-O3", "-arch=sm_80", "-cubin", "-lineinfo", f"-DATT_PF={int(PREFETCH)}", f"-I{_dir}"])
     return str(_nvcc.cubin(f"atom_local_sm80{suffix}/{stem}", flags, source=_dir / f"{stem}.cu"))
 
 
@@ -90,7 +93,8 @@ def attn_fwd(q, k, v, bias, mask=None, split=None):
     out = torch.empty_like(q)
     lse = torch.empty(samples, NH, n, device=q.device, dtype=torch.float32)
     if split is None:
-        split = 1  # measured (A = 1 .. 48, N = 2048 .. 8192): one chunk of samples per (window, head) is the fastest; more only repeat the bias load
+        # measured (A = 1 .. 48, N = 2048 .. 8192): one chunk of samples per (window, head) is the fastest; more only repeat the bias load
+        split = 1
     _load("fwd", _dev(q))(
         (windows, NH, split),
         (128, 1, 1),

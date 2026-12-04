@@ -18,7 +18,8 @@
 constexpr int QROWS = 192, KROWS = 64;
 constexpr int O_QS = 0, O_DS = QROWS * 64, O_KS = 2 * QROWS * 64, O_VS = O_KS + KROWS * 64, O_LS = O_VS + KROWS * 64;
 constexpr int O_DD = O_LS + QROWS * 4, STAGE = O_DD + QROWS * 4;
-constexpr int O_BF = (STAGE + 15) / 16 * 16;                       // per-warp bias fragments: [warp][nt][lane] float4 (log2 units + key term)
+constexpr int O_BF = (STAGE + 15) / 16 * 16;                       // per-warp bias fragments: [warp][nt][lane]
+                                                                   // float4 (log2 units + key term)
 constexpr int SMEM_BYTES = O_BF + 4 * 16 * 32 * 16;
 
 extern "C" __global__ void __launch_bounds__(128, 2)
@@ -74,7 +75,8 @@ local_attn_dkv(const __nv_bfloat16* __restrict__ gq, const __nv_bfloat16* __rest
     ko[k] = (ok ? key : 0) * DM + h * DH + cch * 8;
   }
   const bool edge = qbase < 0 || qbase + QROWS > N;                  // CTA-uniform: some of the 192 queries lie outside the sequence
-  const int lq0 = tid, lq1 = tid + 128;                               // the two LSE / D entries of this thread (the second only for tid < 64)
+  const int lq0 = tid, lq1 = tid + 128;                               // the two LSE / D entries of this
+                                                                      // thread (the second only for tid < 64)
   const int lr0 = qbase + lq0, lr1 = qbase + lq1;
   const bool lok0 = lr0 >= 0 && lr0 < N, lok1 = lq1 < QROWS && lr1 >= 0 && lr1 < N;
 

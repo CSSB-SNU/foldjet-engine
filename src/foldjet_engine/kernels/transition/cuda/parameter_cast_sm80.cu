@@ -26,7 +26,8 @@ std::vector<torch::Tensor> result(std::vector<torch::Tensor> src){
   }
   if(blocks){parameter_cast_bf16_kernel<<<blocks,256,0,at::cuda::getCurrentCUDAStream()>>>(args);C10_CUDA_KERNEL_LAUNCH_CHECK();}return out;
 }
-// One launch: (wab [2H, D] = bf16(wa) ; bf16(wb) stacked, ws bf16) -- the stacked operand of the d_xn GEMM and of the dual GEMM (wa, wb are its two halves) without a cat copy.
+// One launch: (wab [2H, D] = bf16(wa) ; bf16(wb) stacked, ws bf16) -- the stacked operand
+// of the d_xn GEMM and of the dual GEMM (wa, wb are its two halves) without a cat copy.
 std::vector<torch::Tensor> result_wab(torch::Tensor wa, torch::Tensor wb, torch::Tensor ws){
   TORCH_CHECK(wa.is_cuda()&&wa.is_contiguous()&&wa.scalar_type()==at::kFloat&&wa.sizes()==wb.sizes()&&wb.is_contiguous()&&wb.scalar_type()==at::kFloat&&wb.device()==wa.device()&&ws.is_contiguous()&&ws.scalar_type()==at::kFloat&&ws.device()==wa.device(),"fp32 contiguous same-device masters");
   at::cuda::CUDAGuard guard(wa.device());

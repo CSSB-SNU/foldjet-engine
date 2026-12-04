@@ -43,7 +43,8 @@ def _score(w):
     return 0.25 * w * dq / q
 
 
-#: |d_pred - d_gt| (fp32) below which the sign of the difference is decided again, exactly. The fp32 distances carry up to ~7.5e-6 A of error
+#: |d_pred - d_gt| (fp32) below which the sign of the difference is decided again, exactly. The fp32 distances carry up to ~7.5e-6 A of
+#: error
 #: (measured, d < 30 A), so near the kink of |.| a pair can take the wrong sign: an error of ~1e-3 of the gradient that no sum order of the
 #: rest removes (fp64 and PyTorch's fp32 take the sign of the exact difference, the latter by luck).
 SIGN_EPS = tl.constexpr(8e-6)

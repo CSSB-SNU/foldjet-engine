@@ -1,14 +1,15 @@
-"""The lifetime of the token DiT's hoisted pair bias (``kernels/conditioned_transition/cuda``, ``kernels._capture``), FoldJet 5I28 OpenDDE n = 16.
+"""The lifetime of the token DiT's hoisted pair bias
+(``kernels/conditioned_transition/cuda``, ``kernels._capture``), FoldJet 5I28 OpenDDE n = 16.
 
-FoldJet captures one sampler graph per fold under ``static_weights()`` + ``static_inputs()``, never refreshes it, and drops the handle; after the
-fold it drops its pair and calls ``release_dead_inputs``. Before the fix the refresh records of that capture (one per block, held globally) kept the
-pair and every block's bias alive for good: 3.75 GiB of pair conditioning and 24 x 0.47 GiB of biases per fold at 3968 structural tokens, through
-the next fold's trunk. Checked here on the real H100 path:
+FoldJet captures one sampler graph per fold under ``static_weights()`` + ``static_inputs()``, never refreshes it, and drops the handle;
+after the fold it drops its pair and calls ``release_dead_inputs``. Before the fix the refresh records of that capture (one per block, held
+globally) kept the pair and every block's bias alive for good: 3.75 GiB of pair conditioning and 24 x 0.47 GiB of biases per fold at 3968
+structural tokens, through the next fold's trunk. Checked here on the real H100 path:
 
 - the records go with the dropped handle, so once the caller drops the pair the biases are freed (allocated memory returns to where it was);
 - a replay of that graph while the pair is held is still bitwise the eager output (nothing it reads was freed);
-- a pair written in place (a new version) replaces its old biases in the cache instead of adding a second set (``lookup_inputs``'s ``lineage``),
-  and the eager output on it equals a fresh pair's, bitwise.
+- a pair written in place (a new version) replaces its old biases in the cache instead of adding a second set (``lookup_inputs``'s
+  ``lineage``), and the eager output on it equals a fresh pair's, bitwise.
 """
 
 from __future__ import annotations

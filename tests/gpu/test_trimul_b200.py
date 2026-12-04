@@ -1,4 +1,5 @@
-# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false, reportOptionalIterable=false, reportArgumentType=false, reportGeneralTypeIssues=false, reportPrivateImportUsage=false
+# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false, reportOptionalIterable=false, reportArgumentType=false,
+# reportGeneralTypeIssues=false, reportPrivateImportUsage=false
 """B200 (sm_100a) TriMul through the classes' ``cuda`` backend (``kernels/integrations/trimul_b200``): the route serves every requirement
 width (D64-D512, both directions, bidirectional, hidden 2 D at D64 / D128, RoseTTAFold3's length factor), inference and training; the
 outputs and gradients stay near the fp32 statements; runs are bitwise repeatable (the b1s / b1g / b7g ring flags spin across CTAs:
@@ -248,7 +249,7 @@ def test_b200_rf3_factor_in_forms(d, masked, train) -> None:
         if train:
             assert torch.equal(a, b)
         else:
-            # inference (S90 part 3): the factor is applied on the left projection's accumulator inside the front kernels (power-of-two factors give
+            # inference: the factor is applied on the left projection's accumulator inside the front kernels (power-of-two factors give
             # the same bits; a counted n not a power of two rounds the weight product differently): inside the bf16 noise of the output
             d = (a.float() - b.float()).abs()
             assert d.max().item() <= 8e-2 and d.pow(2).mean().sqrt().item() <= 4e-3
@@ -327,7 +328,7 @@ def test_b200_pdl_chain_graph_matches_eager(kind, d, length, train) -> None:
 @pytest.mark.parametrize(("d", "r"), [(256, 256), (256, 512), (384, 384), (512, 512)])
 def test_b200_wide_forms_and_grad_pack(d, r) -> None:
     """D256-512 training: ``wide_forms`` (one launch) is bitwise the six bf16 casts and the packed [W1; Wg] operand it replaced (fp32
-    masters, one column-major); ``wide_grad_pack`` is bitwise the unpack / dWp expression / copies it replaced (2026-11-17)."""
+    masters, one column-major); ``wide_grad_pack`` is bitwise the unpack / dWp expression / copies it replaced."""
     from foldjet_engine.kernels.trimul_inproj.cuda import b200_train as T
 
     g = torch.Generator(device="cuda").manual_seed(3)
@@ -358,7 +359,7 @@ def test_b200_wide_forms_and_grad_pack(d, r) -> None:
 
 def test_b200_dropout_scale_graph_replays() -> None:
     """Captured in a CUDA graph, ``b200_infer.dropout_scale`` draws, replay after replay, what the reference's captured draw gives from
-    the same seed (2026-11-17)."""
+    the same seed."""
     from foldjet_engine.kernels.trimul_inproj.cuda.b200_infer import dropout_scale
     from foldjet_engine.modules.functional import dropout_scale as reference
 
@@ -549,7 +550,7 @@ def test_b200_m64_tiles(kind, d, hidden, length, monkeypatch) -> None:
 
 @pytest.mark.parametrize(("samples", "length", "d"), [(1, 128, 64), (1, 256, 64), (1, 768, 128), (2, 128, 64), (8, 640, 128)])
 def test_b200_philox_forms_draw_is_torch_rand(samples, length, d) -> None:
-    """``forms_philox_op`` (the draw made inside the forms launch, 2026-11-17 part 6): the row-dropout scale is bitwise the reference's
+    """``forms_philox_op`` (the draw made inside the forms launch): the row-dropout scale is bitwise the reference's
     torch.rand draw turned into the scale, and the generator stands where torch.rand leaves it (the next draw is equal), draw after
     draw; (8, 640, 128) covers more elements than one pass of torch's grid (several Philox calls per thread)."""
     from foldjet_engine.kernels.trimul_inproj.cuda import b200_train as BT
@@ -648,7 +649,7 @@ def test_b200_philox_in_forms_step_bits(kind, d, hidden) -> None:
 
 @pytest.mark.parametrize(("kind", "hidden", "masked"), [("out", None, True), ("in", 128, False), ("rf3", None, True)])
 def test_b200_b7m_extra_ctas_reduce_bits(kind, hidden, masked) -> None:
-    """D64 L128 (b7m tiles < SMs): b7m's extra CTAs summing the B1 kernel's parameter-gradient partials (``B7M_XR``, 2026-11-17 part 6)
+    """D64 L128 (b7m tiles < SMs): b7m's extra CTAs summing the B1 kernel's parameter-gradient partials (``B7M_XR``)
     give grad_reduce's bits for every gradient, and repeated backwards stay bitwise equal."""
     from foldjet_engine.kernels.trimul_inproj.cuda import b200_train as BT
 
@@ -669,7 +670,7 @@ def test_b200_b7m_extra_ctas_reduce_bits(kind, hidden, masked) -> None:
 
 @pytest.mark.parametrize("writer", [2, 0], ids=["writer_pdl", "aten_fill"])
 def test_b200_graph_rng_writer_shared_with_triattn(writer) -> None:
-    """ONE graph RNG writer (``kernels/_graph_rng_sm100``, 2026-11-17 part 7) serves the RNG prologue of graphs holding TriangleAttention's
+    """ONE graph RNG writer (``kernels/_graph_rng_sm100``) serves the RNG prologue of graphs holding TriangleAttention's
     draw (``b200_triattn.drop_scale``, pack.cu), TriMul's (the forms launch) or both, all captured in one process: replay after replay
     the draws equal those of ATen's fills (writer 0), and with the writer on no replay launches ATen's fill kernel (before, the family
     that registered its fill_ override last served only its own scalars)."""
@@ -752,7 +753,7 @@ def test_b200_graph_rng_writer_shared_with_triattn(writer) -> None:
 
 @pytest.mark.parametrize(("kind", "hidden", "length"), [("out", None, 128), ("in", None, 128), ("out", 128, 128), ("in", 128, 128)])
 def test_b200_k1wt_master_front_bits(kind, hidden, length) -> None:
-    """The training front from the fp32 master weights right after the forms launch (``k1wt``, 2026-11-18 part 8): a dropout training
+    """The training front from the fp32 master weights right after the forms launch (``k1wt``): a dropout training
     step's y, dx and parameter gradients are bitwise those of the k1w path, two steps in a row, eager and replayed in a CUDA graph."""
     from foldjet_engine.kernels.trimul_inproj.cuda import b200_train as BT
 
@@ -870,7 +871,7 @@ def test_b200_l128_one_launch(kind, masked) -> None:
 @pytest.mark.parametrize("kind", ["out", "in", "rf3"])
 @pytest.mark.parametrize("masked", [False, True])
 def test_b200_l128_train_one_launch(kind, masked) -> None:
-    """D64 L = 128 training forward through ``tf_train_sm100.cu`` (one cluster launch, 2026-11-18 training part 11) against the
+    """D64 L = 128 training forward through ``tf_train_sm100.cu`` (one cluster launch) against the
     k1w -> cuBLAS -> k3g chain (``TRAIN_TF`` off) and an fp64 reference: y, dx and every parameter gradient (the unchanged backward on
     the one-launch saved set) carry the chain's error (not bitwise: the contraction sums in another order); repeated steps and a
     CUDA-graph replay give the same bits."""
@@ -944,7 +945,7 @@ def test_b200_l128_train_one_launch(kind, masked) -> None:
 )
 @pytest.mark.parametrize("masked", [False, True])
 def test_b200_l128_train_master_after_forms(kind, hidden, chain, masked) -> None:
-    """(2026-11-18 training part 12) the L128 training front reading the fp32 master weights itself -- hidden 64: the one-launch forward
+    """The L128 training front reading the fp32 master weights itself -- hidden 64: the one-launch forward
     (``TFT_MASTER``) as the first kernel with the forms launch beside it (``TFT_CHAIN``) or right after a small wait-first forms launch,
     hidden 128: k1wt after such a forms launch (``K1WT_AF``) -- with a live row dropout: y, dx and every parameter gradient bitwise those
     of the forms-fed route, eager (the forms launch's steps and a cached-forms step) and in a CUDA-graph replay under the same
@@ -1098,7 +1099,8 @@ def test_b200_wide_philox_in_forms_step_bits(kind, d, length) -> None:
 
 @pytest.mark.parametrize("writer", [2, 0], ids=["writer_pdl", "aten_fill"])
 def test_b200_wide_philox_forms_graph_replays(writer) -> None:
-    """S90: captured in a CUDA graph, the wide forms launch's draw gives, replay after replay, the reference's captured draw from the same seed."""
+    """S90: captured in a CUDA graph, the wide forms launch's draw gives,
+    replay after replay, the reference's captured draw from the same seed."""
     from foldjet_engine.kernels.trimul_inproj.cuda import b200_train as BT
     from foldjet_engine.kernels.trimul_inproj.cuda.b200_infer import drop_scale_op
 
@@ -1134,8 +1136,8 @@ def test_b200_wide_philox_forms_graph_replays(writer) -> None:
 
 @pytest.mark.parametrize(("kind", "d", "length"), [("out", 64, 128), ("in", 128, 256), ("out", 256, 128), ("bidir", 64, 128), ("rf3", 128, 128)])
 def test_b200_train_graph_captures_equal_bits_with_poisoned_memory(kind, d, length) -> None:
-    """S90: two fresh CUDA-graph captures of one training step (y, dx, every parameter gradient) are bitwise equal, also when a capture's pool is
-    poisoned (0xFF blocks allocated, filled and freed inside the capture before the step): no kernel reads uninitialised memory."""
+    """S90: two fresh CUDA-graph captures of one training step (y, dx, every parameter gradient) are bitwise equal, also when a capture's
+    pool is poisoned (0xFF blocks allocated, filled and freed inside the capture before the step): no kernel reads uninitialised memory."""
     m = _module(kind, d).set_backend("cuda").train()
     m.p_drop = 0.25
     x, mask = _inputs(m, length)

@@ -1,6 +1,7 @@
-// fused_sm120.cu -- the RTX 5090 (sm_120a) extension of the SWA atom DiT block's fused bf16 inference stages: qkvg (qkvg_fwd_sm120.cuh, the weights split over
-// CTA pairs) and the out-projection + FFN (ffn_fwd_sm120.cuh, 32-unit weight chunks), each within the card's 99 KB of shared memory.  The window attention between
-// them is the sm_80 extension's (``swa_dit_sm80``, its sm_120a build).  Built for sm_120a only; the sm_80 sources and their builds are untouched.
+// fused_sm120.cu -- the RTX 5090 (sm_120a) extension of the SWA atom DiT block's fused bf16 inference stages: qkvg (qkvg_fwd_sm120.cuh, the
+// weights split over CTA pairs) and the out-projection + FFN (ffn_fwd_sm120.cuh, 32-unit weight chunks), each within the card's 99 KB of
+// shared memory.  The window attention between them is the sm_80 extension's (``swa_dit_sm80``, its sm_120a build).  Built for sm_120a
+// only; the sm_80 sources and their builds are untouched.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -83,7 +84,8 @@ void ks_dispatch(const sw80::FfnBwdDyParams* pd, const sw80::QkvgBwdParams* pq) 
 
 }  // namespace
 
-// qkvg stage (inference): x [M, C] bf16, mod [B S, 6C] fp32, cos / sin [B S, 16] fp32, Wqkv [3C, C], Wg [C, C] -> Qh, Kh, Vh [N, H, S, 32] (tm: token-major [M, H, 32]), G [M, C]
+// qkvg stage (inference): x [M, C] bf16, mod [B S, 6C] fp32, cos / sin [B S, 16] fp32, Wqkv
+// [3C, C], Wg [C, C] -> Qh, Kh, Vh [N, H, S, 32] (tm: token-major [M, H, 32]), G [M, C]
 void swa_qkvg_fwd_half(torch::Tensor x, torch::Tensor mod, torch::Tensor cos, torch::Tensor sin, torch::Tensor wqkv, torch::Tensor wg, torch::Tensor qh, torch::Tensor kh,
                        torch::Tensor vh, torch::Tensor g, int64_t S, int64_t B, double eps, double qk_eps, int64_t cfg, bool tm, int64_t nsplit, int64_t max_pairs,
                        c10::optional<torch::Tensor> xs, c10::optional<torch::Tensor> pqs, c10::optional<torch::Tensor> pks) {
@@ -112,7 +114,8 @@ void swa_qkvg_fwd_half(torch::Tensor x, torch::Tensor mod, torch::Tensor cos, to
   }
 }
 
-// out-projection + gated residual + FFN stage (inference): Qin, G, O [M, C] bf16, mod [B S, 6C] fp32, Wo [C, C], Wu [2 hidden, C], Wd [C, hidden] -> out [M, C]
+// out-projection + gated residual + FFN stage (inference): Qin, G, O [M, C] bf16,
+// mod [B S, 6C] fp32, Wo [C, C], Wu [2 hidden, C], Wd [C, hidden] -> out [M, C]
 void swa_ffn_fwd_u32(torch::Tensor qi, torch::Tensor g, torch::Tensor o, torch::Tensor mod, torch::Tensor wo, torch::Tensor wu, torch::Tensor wd, torch::Tensor out, int64_t S,
                      int64_t B, double eps, int64_t cfg, c10::optional<torch::Tensor> q1s, c10::optional<torch::Tensor> atts, c10::optional<torch::Tensor> ys,
                      c10::optional<torch::Tensor> ffs) {
@@ -152,7 +155,8 @@ void launch_qkvg_f32(const sw120f::QkvgParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the fp32 qkvg stage on TF32 (fp32_fwd_sm120.cuh; ops.cu swa_qkvg_f32's contract): q [M, C] fp32, the packed [Wq; Wk; Wv; Wg] -> Qh, Kh, Vh bf16, G fp32; mt 1, 2 or 4
+// the fp32 qkvg stage on TF32 (fp32_fwd_sm120.cuh; ops.cu swa_qkvg_f32's contract): q
+// [M, C] fp32, the packed [Wq; Wk; Wv; Wg] -> Qh, Kh, Vh bf16, G fp32; mt 1, 2 or 4
 void swa_qkvg_f32(torch::Tensor q, torch::Tensor mod, torch::Tensor cos, torch::Tensor sin, torch::Tensor w, torch::Tensor qh, torch::Tensor kh, torch::Tensor vh,
                   torch::Tensor g, int64_t S, int64_t B, double eps, double qk_eps, bool hm, int64_t mt) {
   CHECK_CUDA_F32(q); CHECK_CUDA_F32(mod); CHECK_CUDA_F32(cos); CHECK_CUDA_F32(sin); CHECK_CUDA_F32(w); CHECK_CUDA_F32(g);
@@ -211,8 +215,8 @@ void launch_ffn_f32h(const sw120f::FfnParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// swa_ffn_f32 with the weight packs in fp16 (the tf32-rounded values of the fp32 packs, exact while their magnitudes are inside fp16's range: the caller checks): half the bytes
-// through L2 per row tile; mt 1 or 2 (16 / 32-row tiles)
+// swa_ffn_f32 with the weight packs in fp16 (the tf32-rounded values of the fp32 packs, exact while their magnitudes are inside fp16's
+// range: the caller checks): half the bytes through L2 per row tile; mt 1 or 2 (16 / 32-row tiles)
 void swa_ffn_f32h(torch::Tensor q, torch::Tensor g, torch::Tensor o, torch::Tensor mod, torch::Tensor wo, torch::Tensor wu, torch::Tensor wd, torch::Tensor out, int64_t S,
                   int64_t B, double eps, int64_t mt) {
   CHECK_CUDA_F32(q); CHECK_CUDA_F32(g); CHECK_CUDA_F32(mod); CHECK_CUDA_F32(out);
@@ -244,8 +248,9 @@ void launch_ffn_bwd_gate_sm120(const sw80::FfnBwdGateParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the FFN backward's gate kernel alone (ffn_bwd_sm80.cuh; its 72 KB weight ring fits the 99 KB; the dy kernel keeps 128 KB of Wu^T and does not): dy [M, 128] bf16 (dq2), y, ffn, mod [M, 768] fp32
-// (one modulation row per sequence row: MODE_SINGLE), Wu [512, 128], Wd^T [256, 128] -> dffn [M, 128], hh [M, 256], dab [M, 512] bf16, d gate_f in dmod columns 640 .. 767
+// the FFN backward's gate kernel alone (ffn_bwd_sm80.cuh; its 72 KB weight ring fits the 99 KB; the dy kernel keeps 128 KB of Wu^T and does
+// not): dy [M, 128] bf16 (dq2), y, ffn, mod [M, 768] fp32 (one modulation row per sequence row: MODE_SINGLE), Wu [512, 128], Wd^T [256,
+// 128] -> dffn [M, 128], hh [M, 256], dab [M, 512] bf16, d gate_f in dmod columns 640 .. 767
 void swa_ffn_bwd_gate(torch::Tensor dy, torch::Tensor y, torch::Tensor ffn, torch::Tensor mod, torch::Tensor wu, torch::Tensor wdt, torch::Tensor dffn, torch::Tensor hh,
                       torch::Tensor dab, torch::Tensor dmod, int64_t S, int64_t B, int64_t cfg, int64_t hsplit) {
   TORCH_CHECK(hsplit == 1 || hsplit == 2 || hsplit == 4 || hsplit == 8, "hsplit must be 1, 2, 4 or 8");
@@ -282,7 +287,8 @@ void swa_attn_global_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// global-attention backward (attn_global_sm120.cuh): q, k, v, dq, dk, dv head-major [N, 4, S, 32] bf16, d_o [N S, C] bf16, lse and D [N, 4, S] fp32, seqused [N] int32
+// global-attention backward (attn_global_sm120.cuh): q, k, v, dq, dk, dv head-major
+// [N, 4, S, 32] bf16, d_o [N S, C] bf16, lse and D [N, 4, S] fp32, seqused [N] int32
 void swa_attn_global_bwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d_o, torch::Tensor lse, torch::Tensor dvv, torch::Tensor seqused, torch::Tensor dq, torch::Tensor dk, torch::Tensor dvo) {
   for (const auto* t : {&q, &k, &v, &d_o, &dq, &dk, &dvo}) { CHECK_CUDA_BF16(*t); CHECK_CONTIG(*t); }
   CHECK_CUDA_F32(lse); CHECK_CUDA_F32(dvv); CHECK_CONTIG(lse); CHECK_CONTIG(dvv);
@@ -300,8 +306,8 @@ void swa_attn_global_bwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the FFN backward's dy kernel streaming its weight (bwd_ks_sm120.cuh): dab [M, 512] da | db, q1, dy (= dq2) [M, 128] bf16, mod [M, 768] fp32, Wu^T [128, 512] -> dq1 [M, 128] bf16;
-// d shift_f | d scale_f go into dmod columns 384 .. 639
+// the FFN backward's dy kernel streaming its weight (bwd_ks_sm120.cuh): dab [M, 512] da | db, q1, dy (= dq2) [M, 128] bf16, mod [M, 768]
+// fp32, Wu^T [128, 512] -> dq1 [M, 128] bf16; d shift_f | d scale_f go into dmod columns 384 .. 639
 void swa_ffn_bwd_dy_stream(torch::Tensor dab, torch::Tensor q1, torch::Tensor dy, torch::Tensor mod, torch::Tensor wut, torch::Tensor dq1, torch::Tensor dmod, int64_t S, int64_t B, double eps) {
   for (const auto* t : {&dab, &q1, &dy, &wut, &dq1}) { CHECK_CUDA_BF16(*t); CHECK_CONTIG(*t); }
   CHECK_CUDA_F32(mod); CHECK_CUDA_F32(dmod); CHECK_CONTIG(mod); CHECK_CONTIG(dmod);

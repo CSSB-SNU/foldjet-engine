@@ -1,17 +1,20 @@
-// qkvg_fwd_sm80.cuh -- the first stage of the SWA atom DiT block, A100 / sm_80: the adaLN-modulated RMSNorm of the residual stream, the four projections q | k | v | g
-// (128 -> 128 each), the per-head RMS norm and RoPE of q and k, written head-major.  The twin of the Triton ``_swa_qkvg_fwd_kernel`` with its rounding points:
+// qkvg_fwd_sm80.cuh -- the first stage of the SWA atom DiT block, A100 / sm_80: the adaLN-modulated RMSNorm of the residual stream, the
+// four projections q | k | v | g (128 -> 128 each), the per-head RMS norm and RoPE of q and k, written head-major.  The twin of the Triton
+// ``_swa_qkvg_fwd_kernel`` with its rounding points:
 //
-//   x    = rn(rn(q rstd) (1 + scale_a) + shift_a)          rstd = 1 / sqrt(mean(q^2) + eps), fp32;  shift_a | scale_a = mod[mrow, 0:128] | mod[mrow, 128:256]
+//   x    = rn(rn(q rstd) (1 + scale_a) + shift_a)          rstd = 1 / sqrt(mean(q^2) + eps), fp32;  shift_a | scale_a = mod[mrow, 0:128] |
+//                                                          mod[mrow, 128:256]
 //   p_*  = rn(x W_*^T)                                      fp32 accumulate (q, k: rounded to bf16 before the head norm)
 //   Q    = rn(rope(rn(p_q rstd_h)))   rstd_h = 1 / sqrt(mean_head(p_q^2) + qk_eps)         (same for K);  V = p_v;  G = p_g
 //
-// Q / K / V are written head-major [N][H][S][32], G row-major [M][128]; with ``save`` also x and the pre-norm p_q, p_k (row-major bf16).  mrow = (n % B) S + s is the
-// row of the hoisted modulation (and of the RoPE angles) of the row r = n S + s.
+// Q / K / V are written head-major [N][H][S][32], G row-major [M][128]; with ``save`` also x and the pre-norm p_q, p_k (row-major bf16).
+// mrow = (n % B) S + s is the row of the hoisted modulation (and of the RoPE angles) of the row r = n S + s.
 //
-// The structure is the TriangleAttention front's (f1_sm80.cuh): one persistent CTA per SM of NW warps; the 4 x [128][128] weights stay in shared memory in the kernel's
-// row order (``f1_channel``: a thread's accumulator pair over the 4 n tiles of a group is 8 consecutive output channels, so a head's 32 channels are a quad's 8 + 8 + 8 + 8
-// and the head norm is a quad reduction; the RoPE partner d + 16 is the lane two over); every warp runs its own loop over tiles of 32 rows, with the rows going from
-// global memory into the A fragments (RMS norm and modulation on the registers).
+// The structure is the TriangleAttention front's (f1_sm80.cuh): one persistent CTA per SM of NW warps; the 4 x [128][128] weights stay in
+// shared memory in the kernel's row order (``f1_channel``: a thread's accumulator pair over the 4 n tiles of a group is 8 consecutive
+// output channels, so a head's 32 channels are a quad's 8 + 8 + 8 + 8 and the head norm is a quad reduction; the RoPE partner d + 16 is the
+// lane two over); every warp runs its own loop over tiles of 32 rows, with the rows going from global memory into the A fragments (RMS norm
+// and modulation on the registers).
 #pragma once
 #include "sm80_common.cuh"
 
@@ -31,13 +34,17 @@ struct QkvgFwdParams {
   __nv_bfloat16 *xs, *pqs, *pks;                     // [M][128] or nullptr (save)
   int M, S, B;
   float eps, qk_eps;
-  int tm;                                            // 1: Q / K / V token-major [M][4][32] (the global attention's layout) instead of head-major
-  int nsplit;                                        // 1, 2, 4 or 8: a work item is (tile, 8 / nsplit of the 8 output blocks); small calls split the blocks over warps
+  int tm;                                            // 1: Q / K / V token-major [M][4][32] (the global
+                                                     // attention's layout) instead of head-major
+  int nsplit;                                        // 1, 2, 4 or 8: a work item is (tile, 8 / nsplit of the 8
+                                                     // output blocks); small calls split the blocks over warps
 };
 
-// packed row s -> the output channel it holds: in a block of 64 rows the 8 n tiles are (og, j) = (nt >> 2, nt & 3) and column n of a tile holds channel 32 og + 8 (n >> 1) + 2 j + (n & 1)
+// packed row s -> the output channel it holds: in a block of 64 rows the 8 n tiles are (og, j)
+// = (nt >> 2, nt & 3) and column n of a tile holds channel 32 og + 8 (n >> 1) + 2 j + (n & 1)
 DEVI int qf_channel(int s) { return (s & ~63) + 32 * ((s >> 5) & 1) + 8 * ((s >> 1) & 3) + 2 * ((s >> 3) & 3) + (s & 1); }
-// byte offset of 16-byte chunk `chunk` of packed row `row` (rows of 256 B; the chunk index is XOR-ed with 4 on odd rows: the 2 rows x 4 chunks a quarter warp reads fall in 8 bank groups)
+// byte offset of 16-byte chunk `chunk` of packed row `row` (rows of 256 B; the chunk index is
+// XOR-ed with 4 on odd rows: the 2 rows x 4 chunks a quarter warp reads fall in 8 bank groups)
 DEVI uint32_t qf_woff(uint32_t row, uint32_t chunk) { return row * 256u + ((chunk ^ ((row & 1u) << 2)) << 4); }
 
 // NW warps per CTA, each looping over tiles of 16 MT rows
@@ -54,7 +61,8 @@ DEVI size_t qkv_off(const QkvgFwdParams& p, int r, int n, int s, int head) {
   return p.tm ? ((size_t)r * 4 + head) * 32 : (((size_t)n * 4 + head) * p.S + s) * 32;
 }
 
-// 8 consecutive channels d = 8 q4 .. 8 q4 + 7 of a head: RoPE with the partner d +- 16 (the lane q4 ^ 2); cs / sn = cos / sin of f = d mod 16
+// 8 consecutive channels d = 8 q4 .. 8 q4 + 7 of a head: RoPE with the
+// partner d +- 16 (the lane q4 ^ 2); cs / sn = cos / sin of f = d mod 16
 DEVI void rope8(float (&x)[8], const float (&cs)[8], const float (&sn)[8], int q4) {
   float o[8];
 #pragma unroll
@@ -84,13 +92,14 @@ __global__ void __launch_bounds__(G::NTHR, 1) qkvg_fwd_kernel(const QkvgFwdParam
   cp_async_wait<0>();
   __syncthreads();
 
-  uint32_t wb[4];                                                // this thread's B-fragment address of channel chunk kb in row g8 of block 0
+  uint32_t wb[4];                                                // this thread's B-fragment address of
+                                                                 // channel chunk kb in row g8 of block 0
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wb[kb] = sb + qf_woff(g8, 4 * kb + q4);
 
-  // tiles are dealt out round-robin over the CTAs (the first gridDim.x tiles go to the warp 0 of every CTA, ...): a problem with few tiles still uses every SM
-  // a work item is (tile, block group): with nsplit > 1 the 8 output blocks of a tile go to nsplit warps (each recomputes the tile's A fragments), so a call of few tiles
-  // keeps more warps busy
+  // tiles are dealt out round-robin over the CTAs (the first gridDim.x tiles go to the warp 0 of every CTA, ...): a problem with few tiles
+  // still uses every SM a work item is (tile, block group): with nsplit > 1 the 8 output blocks of a tile go to nsplit warps (each
+  // recomputes the tile's A fragments), so a call of few tiles keeps more warps busy
   const int ntile = (p.M + G::ROWS - 1) / G::ROWS, nsplit = p.nsplit, nitem = ntile * nsplit, bper = 8 / nsplit;
   for (int item = warp * gridDim.x + blockIdx.x; item < nitem; item += G::NW * gridDim.x) {
     const int tile = item / nsplit, bgrp = item - tile * nsplit;

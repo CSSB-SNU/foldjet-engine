@@ -1,5 +1,6 @@
-"""The H100 token DiT's per-block call cache (``modules/token_dit._call_cache``) on served calls: a cached route still refuses an unsupported
-call (with its reason), a replaced weight is read by the next call, and the cached path's output is the uncached one, bit for bit."""
+"""The H100 token DiT's per-block call cache (``modules/token_dit._call_cache``) on served calls: a cached route still refuses an
+unsupported call (with its reason), a replaced weight is read by the next
+call, and the cached path's output is the uncached one, bit for bit."""
 
 from __future__ import annotations
 

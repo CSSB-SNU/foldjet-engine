@@ -1,5 +1,6 @@
-"""B200 atom DiT e4m3 rows route (``augmented_attention.cuda.b200_atom.f8``, opt-in, default OFF; docs/b200/fp8.md "Agent E"): route on / off, accuracy against the
-fp64 gold next to the bf16 default route (input x {1e-3, 1, 40}, offset 25, weights x 8), graph == eager, route stats, row gate, fp32 / training / save decline."""
+"""B200 atom DiT e4m3 rows route (``augmented_attention.cuda.b200_atom.f8``, opt-in, default OFF; docs/b200/fp8.md "Agent E"): route on /
+off, accuracy against the fp64 gold next to the bf16 default route (input x {1e-3, 1, 40}, offset 25, weights x 8), graph == eager, route
+stats, row gate, fp32 / training / save decline."""
 
 import copy
 import dataclasses
@@ -85,7 +86,8 @@ def test_route_accuracy_stress_and_stats(tmp_path, f8, module):
         e0, e1 = _err(y0, gold, x), _err(y1, gold, x)
         assert torch.isfinite(y1).all()
         # the e4m3 error is ~6x the bf16 default route's (rms 5 % vs 0.9 % of the update); never saturated / non-finite at any scale
-        assert e1[0] < max(0.12, 1.5 * e0[0]) and e1[0] < 12 * max(e0[0], 5e-3), (module, scale, offset, e0, e1)  # (x 40: the update is small against the input, both routes are input-rounding bound)
+        # (x 40: the update is small against the input, both routes are input-rounding bound)
+        assert e1[0] < max(0.12, 1.5 * e0[0]) and e1[0] < 12 * max(e0[0], 5e-3), (module, scale, offset, e0, e1)
         assert f8.STATS["pre"] > before["pre"]
         if True:
             assert f8.STATS["post"] > before["post"]
@@ -127,7 +129,8 @@ def test_graph_equals_eager(tmp_path, f8):
         g.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, eager)
-        # saturation protocol through the captured graph: new input contents (x 40 + 25, x 1e-3) in the static input, replayed, against the eager route
+        # saturation protocol through the captured graph: new input contents (x
+        # 40 + 25, x 1e-3) in the static input, replayed, against the eager route
         x = rig.inp[rig.xk]
         x0 = x.clone()
         for scale, offset in ((40.0, 25.0), (1e-3, 0.0)):

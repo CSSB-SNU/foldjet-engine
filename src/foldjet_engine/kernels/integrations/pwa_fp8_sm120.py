@@ -33,7 +33,8 @@ from foldjet_engine.fp8 import env as _fp8_env
 E4M3_MAX = 448.0
 W_SCALE = 2.0**-8
 ENABLED = _fp8_env("FOLDJET_ENGINE_PWA_FP8") == "1"
-#: ``calls`` = native widths, ``wide_calls`` = the BIG width, ``retries`` = eager saturation redos, ``declined`` = calls the gate sent to the default
+#: ``calls`` = native widths, ``wide_calls`` = the BIG width, ``retries`` = eager saturation redos, ``declined`` = calls the gate sent to
+#: the default
 STATS = {"calls": 0, "wide_calls": 0, "retries": 0, "declined": 0, "calibrations": 0}
 GUARD = os.environ.get("FOLDJET_ENGINE_PWA_FP8_GUARD", "sync")
 HEADROOM = float(os.environ.get("FOLDJET_ENGINE_PWA_FP8_HEADROOM", "16"))
@@ -46,10 +47,12 @@ def _env_int(name: str, default: int) -> int:
 
 
 #: smallest S * N served per (d_msa, C) at the native widths (same-process A-B, docs/fp8.md "RTX 5090"); 0 = no gate
-MIN_SN: dict = {(64, 8): 1 << 15, (64, 16): 1 << 15, (64, 32): 1 << 15, (128, 8): 1 << 15, (128, 16): 1 << 15}  # S128 N128: 0.97 (64 x 8); S128 N256: 1.05
+# S128 N128: 0.97 (64 x 8); S128 N256: 1.05
+MIN_SN: dict = {(64, 8): 1 << 15, (64, 16): 1 << 15, (64, 32): 1 << 15, (128, 8): 1 << 15, (128, 16): 1 << 15}
 MIN_SN_ALL: int | None = int(os.environ["FOLDJET_ENGINE_PWA_FP8_SM120_MINSN"]) if os.environ.get("FOLDJET_ENGINE_PWA_FP8_SM120_MINSN") else None
 #: smallest S * N served at the BIG width
-BIG_MIN_SN = _env_int("FOLDJET_ENGINE_PWA_FP8_SM120_BIG_MINSN", 1 << 14)  # the smallest measured cell (S64 N256: 1.03); every measured BIG cell gains
+# the smallest measured cell (S64 N256: 1.03); every measured BIG cell gains
+BIG_MIN_SN = _env_int("FOLDJET_ENGINE_PWA_FP8_SM120_BIG_MINSN", 1 << 14)
 #: ln_vt8 tile (tokens) and resident CTAs per SM, per (d_msa, C)
 VT8_CFG: dict = {}
 

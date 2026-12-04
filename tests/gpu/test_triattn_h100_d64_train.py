@@ -1,7 +1,8 @@
 """H100 TriangleAttention training core of 64-channel heads (RF3 4 x 64, Chai-1 / confidence d_pair 256 x 4, AF3 d_pair 512 x 8): the wgmma
-forward (``triattn_d64t_sm90.cu``: o, base-2 lse, u) against an fp64 reference and the mma.sync forward, and the query-side backward taking two
-pair rows a CTA (``BWD_Q_ROWS`` 2: their dS tiles added in shared memory, half the dbias planes) against one row a CTA and an fp64 reference:
-dq / dk / dv bitwise the same, dbias within the bf16 rounding of the planes, every run bitwise equal to its repeat (deterministic)."""
+forward (``triattn_d64t_sm90.cu``: o, base-2 lse, u) against an fp64 reference and the mma.sync forward, and the query-side backward taking
+two pair rows a CTA (``BWD_Q_ROWS`` 2: their dS tiles added in shared memory, half the dbias planes) against one row a CTA and an fp64
+reference: dq / dk / dv bitwise the same, dbias within the bf16 rounding
+of the planes, every run bitwise equal to its repeat (deterministic)."""
 
 import pytest
 import torch

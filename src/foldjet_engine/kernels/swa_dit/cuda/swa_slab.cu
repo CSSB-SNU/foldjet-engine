@@ -2,12 +2,14 @@
 // 256, bf16 operands, fp32 accumulate, mma.sync m16n8k16).  Math and rounding points are the Triton kernels':
 //   qkvg fwd    x = rn(RMS(q) (1 + scale_a) + shift_a);  p = rn(x W^T) for W = Wq, Wk, Wv, Wg;  Q / K = rn(rope(rn(headRMS(p))));
 //               V = p_v;  G = p_g   (Q / K / V head-major [N, H, S, D], G row-major; saves x, p_q, p_k)          _swa_qkvg_fwd_kernel
-//   oproj fwd   att = rn(rn(sigmoid(g) O) Wo^T);  q1 = rn(q + rn(rn(ga) att))                                       _swa_oproj_ffn_fwd_kernel,
+//   oproj fwd   att = rn(rn(sigmoid(g) O) Wo^T);  q1 = rn(q + rn(rn(ga) att))
+//               _swa_oproj_ffn_fwd_kernel,
 //   ffn fwd     y = rn(RMS(q1) (1 + scale_f) + shift_f);  h = rn(silu(y Wa^T) (y Wb^T));  ffn = rn(h Wd^T);        the two halves
 //               out = rn(q1 + rn(rn(gf) ffn))
 //   ffn bwd     dffn = rn(dq2 rn(gf));  dh = dffn Wd;  da = rn(dh b sa (1 + a (1 - sa))), db = rn(dh a sa), h = rn(a sa b) (a, b
 //               recomputed from y);  dy = da Wa + db Wb;  dq1 = rn(dq2 + rstd (dyh - xh mean(dyh xh))), dyh = dy (1 + scale_f);
-//               d scale_f = sum_aug dy xh, d shift_f = sum_aug dy, d gate_f = sum_aug dq2 ffn; writes dffn, h, [da | db]  _swa_ffn_bwd_kernel
+//               d scale_f = sum_aug dy xh, d shift_f = sum_aug dy, d gate_f = sum_aug dq2 ffn; writes dffn, h, [da | db]
+//               _swa_ffn_bwd_kernel
 //   oproj bwd   datt = rn(dq1 rn(ga));  gated = rn(sg O);  dgated = datt Wo;  dO = rn(dgated sg);  dG = rn(dgated O sg (1 - sg));
 //               D_h = rowsum_h(dO O);  d gate_a = sum_aug dq1 att                                                   _swa_oproj_bwd_kernel
 //   qkvg bwd    dp_q = rn(headRMS_bwd(pq, unrope(dQ))) (k alike);  dx = [dp_q | dp_k | dv | dG] [Wq; Wk; Wv; Wg];

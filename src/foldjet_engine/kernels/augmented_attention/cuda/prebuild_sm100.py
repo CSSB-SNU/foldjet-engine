@@ -115,7 +115,8 @@ def prebuild_sm100(target, rows):
             if r["dtype"] != "float32" and r["mode"] == "eval" and r["module"] in ("TokenDiTProtenix", "TokenDiTMiniWorld"):
                 pack = True
     if token and not apb_rows:
-        # the token DiTs' pair bias is AttentionPairBias's one pass (bf16: apb.pair_bias / pair_bias_fwd_stats; fp32 from L 256: pair_bias32_tc)
+        # the token DiTs' pair bias is AttentionPairBias's one pass (bf16: apb.pair_bias / pair_bias_fwd_stats; fp32 from L 256:
+        # pair_bias32_tc)
         calls.append(ft.partial(apb._ext, "100", False))
     if pack:  # the default-option blocks' one-launch bf16 inference pack (conditioned_transition.cuda._b200_pack: bo_pack_sm100)
         calls.append(ft.partial(sm100.cubin, "bo_pack_sm100", (), src_dir=str(bo_dir)))

@@ -4,12 +4,13 @@
 //   dP^T = V . dO^T,  dS^T = P^T (dP^T - delta[q])
 //   dv = sum_q P^T dO        dk = sm_scale sum_q dS^T Q
 //
-// One CTA = (head h, 128-key tile) of ONE sample (grid.y): warp w owns the 16 keys [16 w, 16 w + 16): K and V of the tile sit in registers as the A
-// operands of S^T = K Q^T and dP^T = V dO^T, dk / dv accumulate over the query tiles of the sample.  The query tiles stream through an NST-stage cp.async
-// ring: Q, dO, the row terms lse / delta and the TRANSPOSED bias tile bias^T[k][q] (the host hands the bias transposed: bias_t[h][k][j], so its tile reads like
-// the forward's bias tile).  Per query tile (BN = 32): S^T and dP^T (mma; B operands = the Q / dO rows, ldmatrix), P^T and dS^T (fp32), dv += P^T dO and
-// dk += dS^T Q (mma; B operands = dO / Q via ldmatrix.trans).  Builds with OB (bf16 gradients) take the bias^T in raw units and start S^T from it through the
-// tensor core (see the forward's MODE_PLAIN).
+// One CTA = (head h, 128-key tile) of ONE sample (grid.y): warp w owns the 16 keys [16 w, 16 w + 16): K and V of the tile sit in registers
+// as the A operands of S^T = K Q^T and dP^T = V dO^T, dk / dv accumulate over the query tiles of the sample.  The query tiles stream
+// through an NST-stage cp.async
+// ring: Q, dO, the row terms lse / delta and the TRANSPOSED bias tile bias^T[k][q] (the host hands the bias transposed: bias_t[h][k][j], so
+// its tile reads like the forward's bias tile).  Per query tile (BN = 32): S^T and dP^T (mma; B operands = the Q / dO rows, ldmatrix), P^T
+// and dS^T (fp32), dv += P^T dO and dk += dS^T Q (mma; B operands = dO / Q via ldmatrix.trans).  Builds with OB (bf16 gradients) take the
+// bias^T in raw units and start S^T from it through the tensor core (see the forward's MODE_PLAIN).
 #pragma once
 #include "attn_bwd_dq_sm80.cuh"
 
@@ -22,7 +23,8 @@ struct DkvParams {
   const float* lse;                 // [A][H][L]
   const float* delta;               // [A][H][L]
   void *dk, *dv;                    // [A * L][lddk / lddv]: fp32, or bf16 when the schedule has OB
-  const float* kpen;                // KM: per-sample key penalties [A][L] (0 / -inf), sample stride kps floats: the gradients of a masked key are 0
+  const float* kpen;                // KM: per-sample key penalties [A][L] (0 / -inf), sample
+                                    // stride kps floats: the gradients of a masked key are 0
   long long ldq, ldk, ldv, lddo, lddk, lddv, ss, kps;   // ss: tokens between consecutive samples
   int L, H;
   float scl, bscl, sm_scale;
@@ -43,8 +45,8 @@ struct DkvCfg {
   static constexpr int SMEM = OFF_STAGE + NST * STAGE;
 };
 
-// The cp.async work of one pipeline stage of the key side (query tile s: Q, dO, lse | delta, the transposed bias tile), with everything that depends on the
-// thread only made once (see KVBiasLoader).
+// The cp.async work of one pipeline stage of the key side (query tile s: Q, dO, lse | delta, the transposed bias tile), with everything
+// that depends on the thread only made once (see KVBiasLoader).
 template <class G>
 struct QdLoader {
   static constexpr int NT_ = G::NTHR, HG = G::HD / 8, BN = G::BN, NC = 2 * BN * HG, QN = (NC + NT_ - 1) / NT_, BI = BN / 16;
@@ -64,7 +66,8 @@ struct QdLoader {
       qd_ld[it] = which ? (int)lddo : (int)ldq;
       qd_src[it] = (which ? dov : q) + (rowtok + token) * qd_ld[it] + h * G::HD + g * 8;
     }
-    {                                                           // lse | delta of the BN queries: 2 x BN floats = 16 chunks of 16 B (threads 0-15)
+    {                                                           // lse | delta of the BN queries: 2 x BN
+                                                                // floats = 16 chunks of 16 B (threads 0-15)
       const int which = (tid >> 3) & 1, c = tid & 7;
       rt_src = (which ? delta : lse) + ahl + c * 4;
       rt_dst = 2 * G::QD_BYTES + which * (BN * 4) + c * 16;
@@ -121,7 +124,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dkv_kernel(const Dk
   for (int i = 0; i < NO; ++i) dkacc[i][0] = dkacc[i][1] = dkacc[i][2] = dkacc[i][3] = dvacc[i][0] = dvacc[i][1] = dvacc[i][2] = dvacc[i][3] = 0.f;
 
   const int krow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);       // ldmatrix row of this lane in the K / V tile
-  // OB (bf16 gradients: the module-level core) takes the bias in raw units (bias / sm_scale) and adds it into S^T through the tensor core, as the forward's MODE_PLAIN
+  // OB (bf16 gradients: the module-level core) takes the bias in raw units (bias /
+  // sm_scale) and adds it into S^T through the tensor core, as the forward's MODE_PLAIN
 #ifdef AA_NO_RAWB
   constexpr bool RAWB = false;                              // (A/B builds only)
 #else
@@ -230,7 +234,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dkv_kernel(const Dk
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     const long long tok = rowtok + kt * G::BK + warp * 16 + g8 + 8 * hh;
-    // KM: a masked key has no weight, so its dk / dv are exactly 0 (the loop above ran its row without the penalty: the values are discarded here; rows never mix)
+    // KM: a masked key has no weight, so its dk / dv are exactly 0 (the loop above ran
+    // its row without the penalty: the values are discarded here; rows never mix)
     const bool key_ok = !G::KM || __ldg(p.kpen + (long long)a * p.kps + kt * G::BK + warp * 16 + g8 + 8 * hh) == 0.f;
 #pragma unroll
     for (int nt = 0; nt < NO; ++nt) {

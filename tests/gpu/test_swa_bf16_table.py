@@ -1,10 +1,12 @@
 """H100: the SWA atom block's training modulation table in bf16 (3.0.1).
 
-* kernel level: the slab kernels read a bf16 modulation (and write its gradient in bf16) with the same arithmetic as an fp32 table holding the
-  same bf16 values: forward outputs / saved tensors, dq and the weight gradients are bit-identical, dmod equals the fp32 dmod rounded to bf16;
-* module level: a master training step with the bf16 table (``dispatch._BF16_TABLE``) is deterministic (two calls, the same bytes) and within the
-  engine tolerance of the float64 PyTorch statements for the output and every gradient, as the fp32 table of 3.0.0 is;
-* the table is bf16 only where the stages are the composed ones (``dispatch.bf16_table``): fp32 blocks and the A/B switch keep the fp32 table.
+* kernel level: the slab kernels read a bf16 modulation (and write its gradient in bf16) with the same arithmetic as an fp32 table holding
+  the same bf16 values: forward outputs / saved tensors, dq and the weight
+  gradients are bit-identical, dmod equals the fp32 dmod rounded to bf16;
+* module level: a master training step with the bf16 table (``dispatch._BF16_TABLE``) is deterministic (two calls, the same bytes) and
+  within the engine tolerance of the float64 PyTorch statements for the output and every gradient, as the fp32 table of 3.0.0 is;
+* the table is bf16 only where the stages are the composed ones
+  (``dispatch.bf16_table``): fp32 blocks and the A/B switch keep the fp32 table.
 """
 
 from __future__ import annotations
@@ -52,7 +54,8 @@ def table_switch():
 
 
 @pytest.mark.skipif(not _H100, reason="the H100 (sm_90) path")
-@pytest.mark.parametrize(("length", "samples"), [(256, 1), (200, 4)])  # A = 1 per module call (B = N); the augment count is the kernels' own
+# A = 1 per module call (B = N); the augment count is the kernels' own
+@pytest.mark.parametrize(("length", "samples"), [(256, 1), (200, 4)])
 def test_slab_kernels_bf16_table_matches_widened(length, samples):
     m = _module()
     inp = _inputs(m, length, samples)
@@ -61,16 +64,19 @@ def test_slab_kernels_bf16_table_matches_widened(length, samples):
     n, _s, _ = x.shape
     w = [p.detach().to(torch.bfloat16).contiguous() for p in (m.attn.Wqkv.weight, m.attn.gate_proj.weight, m.attn.out_proj.weight, m.ffn.w_up.weight, m.ffn.w_down.weight)]
     c = cond.reshape(-1, cond.shape[-1])
-    mod_bf = F.linear(F.silu(c), m.adaln_modulation[1].weight.detach().to(torch.bfloat16))  # [N*S, 768] bf16  # pyright: ignore[reportCallIssue]  -- adaln_modulation[1] is the Linear (nn.Sequential indexing is untyped)
+    # [N*S, 768] bf16  # pyright: ignore[reportCallIssue]  -- adaln_modulation[1] is the Linear (nn.Sequential indexing is untyped)
+    mod_bf = F.linear(F.silu(c), m.adaln_modulation[1].weight.detach().to(torch.bfloat16))
     mod_f = mod_bf.float()
     q = x.contiguous()
     fwd = {}
     for tag, mod in (("bf", mod_bf), ("f32", mod_f)):
-        fwd[tag] = dispatch.swa_dit_block_fwd(q, mod, cos, sin, seqused, *w, n, m.attn.half_window, 1e-5, True)  # pyright: ignore[reportCallIssue]  -- the weight list unpacked into the launcher's fixed parameters
+        # pyright: ignore[reportCallIssue]  -- the weight list unpacked into the launcher's fixed parameters
+        fwd[tag] = dispatch.swa_dit_block_fwd(q, mod, cos, sin, seqused, *w, n, m.attn.half_window, 1e-5, True)
     for a, b in zip(fwd["bf"], fwd["f32"], strict=True):
         assert torch.equal(a.view(torch.int16) if a.dtype == torch.bfloat16 else a, b.view(torch.int16) if b.dtype == torch.bfloat16 else b)
     dy = torch.randn(q.shape, device="cuda", generator=torch.Generator("cuda").manual_seed(3)).to(torch.bfloat16)
-    bwd = {tag: dispatch.swa_dit_block_bwd(dy, q, mod, cos, sin, seqused, *w, *fwd[tag][1:], n, m.attn.half_window, 1e-5) for tag, mod in (("bf", mod_bf), ("f32", mod_f))}  # pyright: ignore[reportCallIssue]
+    # pyright: ignore[reportCallIssue]
+    bwd = {tag: dispatch.swa_dit_block_bwd(dy, q, mod, cos, sin, seqused, *w, *fwd[tag][1:], n, m.attn.half_window, 1e-5) for tag, mod in (("bf", mod_bf), ("f32", mod_f))}
     assert bwd["bf"][1].dtype == torch.bfloat16 and bwd["f32"][1].dtype == torch.float32
     assert torch.equal(bwd["bf"][1].view(torch.int16), bwd["f32"][1].to(torch.bfloat16).view(torch.int16))
     for a, b in zip(bwd["bf"][:1] + bwd["bf"][2:], bwd["f32"][:1] + bwd["f32"][2:], strict=True):

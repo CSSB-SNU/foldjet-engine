@@ -3,9 +3,9 @@
 //   S = q k^T / sqrt(32) + bias[h][w]      O = softmax(S) v      (bf16 O [A N, 128], row LSE [A, 4, N] in log2 units)
 //
 // One CTA = (query window w, head h, a chunk of the samples); 4 warps = 2 samples x 2 query tiles of 16 rows; the 128 keys of a window
-// fit one softmax (no online rescaling). The window's bias [32][128] (log2 units, key mask folded in as -inf) stays in shared memory for all
-// the CTA's samples; the q / K / V tiles of a sample pair come in with cp.async from per-thread precomputed offsets (one 16-B copy per thread
-// and 32 rows). 54 KB of shared memory: three CTAs (12 warps) per SM. Keys outside [0, N) and keys with kmask == 0 get -inf.
+// fit one softmax (no online rescaling). The window's bias [32][128] (log2 units, key mask folded in as -inf) stays in shared memory for
+// all the CTA's samples; the q / K / V tiles of a sample pair come in with cp.async from per-thread precomputed offsets (one 16-B copy per
+// thread and 32 rows). 54 KB of shared memory: three CTAs (12 warps) per SM. Keys outside [0, N) and keys with kmask == 0 get -inf.
 // SPDX-License-Identifier: Apache-2.0
 #include "local.cuh"
 #ifndef ATT_PF
@@ -99,7 +99,8 @@ local_attn_fwd(const __nv_bfloat16* __restrict__ gq, const __nv_bfloat16* __rest
   for (int p = z; p < npair; p += psplit) {
     issue(p);
 #if ATT_PF
-    if (cch == 0 && p + psplit < npair) {                           // the next sample pair's rows into L2 (one 64-byte row slice a thread): its copies then hit
+    if (cch == 0 && p + psplit < npair) {                           // the next sample pair's rows into L2 (one 64-byte
+                                                                    // row slice a thread): its copies then hit
 #pragma unroll
       for (int slot = 0; slot < 2; ++slot) {
         const int a = 2 * (p + psplit) + slot;

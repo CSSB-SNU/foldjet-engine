@@ -1,8 +1,9 @@
 """Smooth lDDT loss (AlphaFold 3 Algorithm 27, the diffusion loss): ``SmoothLddtLoss``.
 
 A :class:`~foldjet_engine.modules.primitives.BackendModule` without parameters; ``_forward_pytorch`` (the dense reference,
-``functional.smooth_lddt_loss``) is the source of truth. The kernels (``kernels/smooth_lddt``) build no [N, N] float tensor: the ground-truth pair
-set is kept as bit masks / tile flags, the augments (rigid motions of one structure) share it, and the backward is analytic.
+``functional.smooth_lddt_loss``) is the source of truth. The kernels (``kernels/smooth_lddt``) build no [N, N] float tensor: the
+ground-truth pair set is kept as bit masks / tile flags, the augments (rigid motions of one structure) share it, and the backward is
+analytic.
 """
 
 from typing import ClassVar
@@ -26,8 +27,10 @@ class SmoothLddtLoss(BackendModule):
 
     ``forward(x_pred, gt, is_nuc, mask)``:
 
-    * ``x_pred`` ``[A, B, N, 3]`` -- predicted (denoised) atom coordinates of ``A`` augments of ``B`` structures; the loss is differentiable in it;
-    * ``gt`` ``[B, N, 3]`` -- the ground-truth coordinates (one structure per batch entry, the same for every augment); data: it gets no gradient;
+    * ``x_pred`` ``[A, B, N, 3]`` -- predicted (denoised) atom coordinates of ``A`` augments of ``B`` structures; the loss is differentiable
+      in it;
+    * ``gt`` ``[B, N, 3]`` -- the ground-truth coordinates (one structure per batch entry, the same for every augment); data: it gets no
+      gradient;
     * ``is_nuc`` / ``mask`` ``[B, N]`` bool -- nucleotide atoms (radius 30 A instead of 15 A) / resolved atoms.
 
     Returns the scalar loss in at least fp32 (fp32 for fp32 / bf16 ``x_pred``, fp64 for fp64). Every backend computes in fp32.
@@ -36,11 +39,12 @@ class SmoothLddtLoss(BackendModule):
     ----------
     backend : str
         See :class:`BackendModule`. ``"cuda"`` (H100 sm_90a, B200 sm_100a): the engine's hand-written CUDA kernels, one cubin per arch
-        (``kernels/smooth_lddt/cuda``: pair-set prep, forward, analytic deterministic backward), ``x_pred`` fp32 or bf16 (the gradient comes back
-        in its dtype). ``"triton"``: the portable Triton kernels (``kernels/smooth_lddt/triton``), any CUDA card, ``x_pred`` fp32 or bf16. Both
-        pad ``N`` to a multiple of 128 themselves (padded atoms are unresolved).
+        (``kernels/smooth_lddt/cuda``: pair-set prep, forward, analytic deterministic backward), ``x_pred`` fp32 or bf16 (the gradient comes
+        back in its dtype). ``"triton"``: the portable Triton kernels (``kernels/smooth_lddt/triton``), any CUDA card, ``x_pred`` fp32 or
+        bf16. Both pad ``N`` to a multiple of 128 themselves (padded atoms are unresolved).
     """
 
+    # history: docs/version_history/modules.smooth_lddt.md
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 3,
@@ -51,11 +55,7 @@ class SmoothLddtLoss(BackendModule):
         "triton:h100_sm90": 2,
         "triton:5090_sm120": 2,
         "triton:b200_sm100": 2,
-    }  # 2026-11-10: A100 split tile launches (KS column parts); 2026-11-12: the sm_120a cubin
-    # 2026-11-22 (every cuda:* +1, every triton:* 1 -> 2): the gradient takes the sign of the EXACT d_pred - d_gt for the pairs next to the kink of |.|
-    # (the fp32 sign is wrong for ~1 pair in 1e6; fp32-train grad:x_pred at N 5120 / 7168 was off by 1.3e-3 against fp64, now ~1e-7)
-    # cuda:b200_sm100 1 (2026-11-16): the B200 takes the split tile launches (KS column parts, the A100's fill) at every length
-    # cuda:b200_sm100 2 (2026-11-17): slddt_prep4 (four threads a row) for prep grids of at most 4 CTAs per SM (N <= 3072 at B1)
+    }
 
     backends = ("pytorch", "cuda", "triton")
 
@@ -68,8 +68,8 @@ class SmoothLddtLoss(BackendModule):
         return smooth_lddt_loss(x_pred.to(dtype), gt.detach().to(dtype), is_nuc, mask)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
-        """One structure of ``length`` atoms (a compact random globule, ~1 atom per 10 A^3), ``samples`` augments of it with 1 A coordinate noise
-        (``x_pred`` in ``dtype``; ``gt`` fp32, the coordinates are data), one atom in eight a nucleotide, 5 % unresolved atoms."""
+        """One structure of ``length`` atoms (a compact random globule, ~1 atom per 10 A^3), ``samples`` augments of it with 1 A coordinate
+        noise (``x_pred`` in ``dtype``; ``gt`` fp32, the coordinates are data), one atom in eight a nucleotide, 5 % unresolved atoms."""
         gt = random_input((1, length, 3), dtype=torch.float32, device=device, generator=generator, scale=1.6 * length ** (1 / 3))
         noise = random_input((samples, 1, length, 3), dtype=torch.float32, device=device, generator=generator)
         is_nuc = torch.rand((1, length), device=device, generator=generator) < 0.125

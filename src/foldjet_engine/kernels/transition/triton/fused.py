@@ -1580,7 +1580,8 @@ def _fused_bwd_impl(
         gatebwd_hook is not None
         and (taken := gatebwd_hook(x2, rstd, c1, ln_weight, ln_bias, expand_a_weight, expand_b_weight, grad_expand)) is not None
     ):
-        # The caller's fused expand + gate-backward (the sm90 hand-CUDA WGMMA one, see ``transition/cuda/train_route.py``); None = not taken.
+        # The caller's fused expand + gate-backward (the sm90 hand-CUDA WGMMA one, see ``transition/cuda/train_route.py``); None = not
+        # taken.
         h, dAB, xn = taken
     else:
         h, dAB, xn = _transition_expand_gatebwd_stacked(

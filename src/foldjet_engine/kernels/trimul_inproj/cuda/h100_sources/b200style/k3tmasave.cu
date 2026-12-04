@@ -116,7 +116,8 @@ extern "C" __global__ void __launch_bounds__(384, 1) mw_b200style_k3tmasave(__gr
 
   for (int tile = blockIdx.x; tile < p.tiles; tile += gridDim.x) {
     const int tok0 = tile * MT + 64 * w;
-    // batched samples (M = B L L, tokens b-major): these 64 tokens lie in sample s = tok0 / L^2, whose dropout scale is rows s L .. s L + L - 1
+    // batched samples (M = B L L, tokens b-major): these 64 tokens lie in
+    // sample s = tok0 / L^2, whose dropout scale is rows s L .. s L + L - 1
     const bf* const dsb = p.ds + (size_t)(tok0 / (p.L * p.L)) * p.L * D;
     for (int cb = 0; cb < NCB; ++cb) {
     float s1a = 0.f, s2a = 0.f, s1b = 0.f, s2b = 0.f, ka = 0.f, kb = 0.f;

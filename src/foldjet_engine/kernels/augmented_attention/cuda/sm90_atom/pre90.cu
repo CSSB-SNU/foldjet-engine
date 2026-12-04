@@ -5,8 +5,9 @@
 //   xkv = LN(x1) * sigmoid(mkv[:, 0:128] + bs) + mkv[:, 128:256]
 //   k   = xkv Wk^T           v  = xkv Wv^T
 // q, k, v only feed MMAs (TF32: rounded to nearest on the way out). SAVE also writes x1 and xkv for the backward.
-// PAR (AlphaFold 3's K / V norm): xkv = LN(x) * sigmoid(...) + ..., the second AdaLN of the raw x next to the first, not of x1 (its backward: pre_bwd90_par;
-// the chained one is pre_bwd90). par 2: ONE AdaLN for q and k / v (Boltz-2, RF3, Chai-1): xkv = x1 (not written; its backward: pre_bwd90_sh).
+// PAR (AlphaFold 3's K / V norm): xkv = LN(x) * sigmoid(...) + ..., the second AdaLN of the raw x next to the first, not of x1 (its
+// backward: pre_bwd90_par; the chained one is pre_bwd90). par 2: ONE AdaLN for q and k / v (Boltz-2, RF3, Chai-1): xkv = x1 (not written;
+// its backward: pre_bwd90_sh).
 // SPDX-License-Identifier: Apache-2.0
 #include "rms90.cuh"
 using namespace r90;
@@ -78,7 +79,8 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const T* __restr
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * ROWS + warp * 16;
-  const size_t mrow = row0 % (size_t)nmod;   // rows of the modulation tables (nmod = M: per sample; = N: one conditioning shared by the samples)
+  const size_t mrow = row0 % (size_t)nmod;   // rows of the modulation tables (nmod = M: per sample;
+                                             // = N: one conditioning shared by the samples)
   auto issue = [&](int u) { load_w(base + (u & 1) * UNIT, w + (size_t)u * 64 * 128, 128, 64, 128, tid, NTHR); cp_commit(); };
   issue(0);
   issue(1);
@@ -141,9 +143,9 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const T* __restr
   }
 }
 
-// Small row counts: grid.y splits the 8 projection units (q lo / hi, g lo / hi, k lo / hi, v lo / hi) over CTAs. A CTA computes AdaLN 1 (and the
-// K / V AdaLN when its units are k or v) in registers and runs its units; the saved x1 / xkv are written by the CTA of the first unit that
-// reads them. 2, 4 or 8 CTAs per tile: a CTA's units never mix x1 and xkv operands.
+// Small row counts: grid.y splits the 8 projection units (q lo / hi, g lo / hi, k lo / hi, v lo / hi) over CTAs. A CTA computes AdaLN 1
+// (and the K / V AdaLN when its units are k or v) in registers and runs its units; the saved x1 / xkv are written by the CTA of the first
+// unit that reads them. 2, 4 or 8 CTAs per tile: a CTA's units never mix x1 and xkv operands.
 extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_split(const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv,
                                                                 const T* __restrict__ w, const float* __restrict__ bq, const float* __restrict__ bs,
                                                                 T* __restrict__ q, T* __restrict__ sg, T* __restrict__ k, T* __restrict__ v,

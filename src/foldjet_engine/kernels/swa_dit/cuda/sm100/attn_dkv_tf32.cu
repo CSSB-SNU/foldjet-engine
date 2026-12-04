@@ -1,25 +1,28 @@
 // attn_dkv_tf32.cu — the fp32 SWA atom block's window-attention backward, dK / dV pass, on sm_100a with TF32 tensor cores (tcgen05.mma
-// kind::tf32, fp32 accumulation) and fp32 operands throughout (the fp32 counterpart of attn_dkv.cu; the Triton fp32 path ran bf16 operands):
-// keys j < seqused[n], queries i with |i - j| <= 64 and i < seqused[n]
+// kind::tf32, fp32 accumulation) and fp32 operands throughout (the fp32 counterpart of attn_dkv.cu; the Triton fp32 path ran bf16
+// operands): keys j < seqused[n], queries i with |i - j| <= 64 and i < seqused[n]
 //   S^T = K q^T, dP^T = V dO^T (TMEM, fp32);  P^T = exp(S^T scale - LSE);  dS^T = P^T (dP^T - D)
 //   dV = sum_blocks P^T dO;  dK = scale sum_blocks dS^T q
-// Q / K / V head-major [N, H, S, 32] fp32 (the TF32 forward's saves), dO row-major [N S, 128] fp32 (oproj_bwd_tf32.cu: TF32-valued), LSE / D
-// [N, H, S] fp32 (LSE: natural log of the sum of exp of the scaled scores).
+// Q / K / V head-major [N, H, S, 32] fp32 (the TF32 forward's saves), dO row-major [N S, 128] fp32 (oproj_bwd_tf32.cu: TF32-valued), LSE /
+// D [N, H, S] fp32 (LSE: natural log of the sum of exp of the scaled scores).
 // One head of 32 fp32 is one 128-B row, so every tile is a plain K-major 128-B-swizzled box [rows][32]; the MN-major B operands of
 // dV += P^T dO and dK += dS^T q (dO / q with the queries as K) must sit in the 128-B swizzle with 32-B atoms for kind::tf32 (TMA "128a32",
 // UMMA layout type 1; the plain swizzle multiplies to zeros), so dO and q come in twice (K-major for S^T / dP^T, MN-major for dV / dK).
 // Items (sample, 128-key tile, head): the window's <= 8 32-query blocks [j0 - 64, j0 + 192) stream through a ring with their LSE / D (bulk
-// copies). The two compute warpgroups take alternate blocks (one key row per thread); two MMA warps issue the MMAs: one the S^T / dP^T of every block (SS),
-// one the dV / dK accumulation (TS) in block order, so the shared dK / dV accumulators sum in a fixed order (deterministic); a warp of its own for
-// each keeps the waits of one from queueing behind the issue of the other (dK/dV pair 0.588 -> 0.559 ms; with dQ's split 0.491 ms). Per block: S^T / dP^T (SS, M = 128 keys, N = 32, K = 32; double-buffered
-// per warpgroup) -> P^T, dS^T (rounded to TF32) into TMEM -> dV += P^T dO, dK += dS^T q (TS, A from TMEM, M = 128, N = 32, K = 32).
-// Epilogue: a warpgroup of its own (12-15, one key row per thread) reads the item's dK / dV out of their double-buffered TMEM accumulators, runs dK
-// (scaled) through unrope + the head RMS backward (qkvg_bwd: dpk), rounds dV to TF32 (dpv) and stores both into dP [M, 4C] (columns C + 32 h /
-// 2 C + 32 h) by TMA from two shared-memory tiles, while the row threads and the MMA warps already run the next item; the K / V slot is
-// released after the item's last S^T / dP^T reads (two item slots).
+// copies). The two compute warpgroups take alternate blocks (one key row per thread); two MMA warps issue the MMAs: one the S^T / dP^T of
+// every block (SS), one the dV / dK accumulation (TS) in block order, so the shared dK / dV accumulators sum in a fixed order
+// (deterministic); a warp of its own for each keeps the waits of one from queueing behind the issue of the other (dK/dV pair 0.588 -> 0.559
+// ms; with dQ's split 0.491 ms). Per block: S^T / dP^T (SS, M = 128 keys, N = 32, K = 32; double-buffered per warpgroup) -> P^T, dS^T
+// (rounded to TF32) into TMEM -> dV += P^T dO, dK += dS^T q (TS, A from TMEM, M = 128, N = 32, K = 32).
+// Epilogue: a warpgroup of its own (12-15, one key row per thread) reads the item's dK / dV out of their double-buffered TMEM accumulators,
+// runs dK (scaled) through unrope + the head RMS backward (qkvg_bwd: dpk), rounds dV to TF32 (dpv) and stores both into dP [M, 4C] (columns
+// C + 32 h / 2 C + 32 h) by TMA from two shared-memory tiles, while the row threads and the MMA warps already run the next item; the K / V
+// slot is released after the item's last S^T / dP^T reads (two item slots).
 // Warps: 0 TMA producer, 1 S^T / dP^T issuer, 2 TMEM allocator, 3 dV / dK issuer, 4-11 row threads, 12-15 epilogue (512 threads).
-// Shared memory: K | V item slots 2 x 32 KB | 7 block stages x 17 KB (q | dO | q MN | dO MN | LSE | D) | dK / dV staging 2 x 16 KB | barriers.
-// TMEM: warpgroup w at 192 w: S^T[b] at + 64 b, dP^T[b] at + 64 b + 32, P^T at + 128, dS^T at + 160;  dV | dK of item li at 384 + 64 (li & 1) + 0 | 32.
+// Shared memory: K | V item slots 2 x 32 KB | 7 block stages x 17 KB (q
+// | dO | q MN | dO MN | LSE | D) | dK / dV staging 2 x 16 KB | barriers.
+// TMEM: warpgroup w at 192 w: S^T[b] at + 64 b, dP^T[b] at + 64 b + 32, P^T
+// at + 128, dS^T at + 160;  dV | dK of item li at 384 + 64 (li & 1) + 0 | 32.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -49,7 +52,7 @@ DEVI uint32_t rna(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r
 #ifndef ST
 #define ST 7                                                               // block stages
 #endif
-// r3-swa part 21 (DXP): one item a CTA (the host routes it so); after the item the epilogue also writes this head's share of the qkvg
+// (DXP): one item a CTA (the host routes it so); after the item the epilogue also writes this head's share of the qkvg
 // backward's dx = dP W: [dpk_h | dpv_h] [128 x 64] x [Wk_h; Wv_h] [64 x 128] (tcgen05 kind::tf32, TMEM columns 0 .. 127, free once the
 // item's dV / dK are in) -> the fp32 partial 4 + h of XP [8, M, C]. Wk_h / Wv_h land in the unused second item slot, the partial is
 // staged in the block ring.
@@ -60,11 +63,14 @@ constexpr int BQ = 32, DH = 32, KM = 128, H = 4, HW = 64, QR = 2;
 constexpr int TKV = KM * 128, IST = 2 * TKV;                               // K (or V) of the item: [128][32] fp32 = 16 KB; K | V
 constexpr int TQ = BQ * 128;                                               // a [32][32] fp32 block tile: 4 KB
 constexpr int BLS = 4 * TQ + 1024;                                         // q | dO | q MN | dO MN | LSE (128 B) | D (128 B), 1-KB aligned
-constexpr int NIT = 64;                                                    // items of a CTA whose (n, tile, h, block range, seqused) sit in a table
-constexpr int XS = KM * 128;                                               // output staging tile: [128 rows][32 fp32], SW128 (16 KB), one per warpgroup
+constexpr int NIT = 64;                                                    // items of a CTA whose (n, tile, h,
+                                                                           // block range, seqused) sit in a table
+constexpr int XS = KM * 128;                                               // output staging tile: [128 rows][32
+                                                                           // fp32], SW128 (16 KB), one per warpgroup
 constexpr int O_IT = 0, O_BL = QR * IST, O_X = O_BL + ST * BLS, O_TAB = O_X + 2 * XS, O_BAR = O_TAB + NIT * 16, SMEM_BYTES = O_BAR + 512;
 static_assert(SMEM_BYTES <= 232448, "shared memory");
-constexpr uint32_t T_ACC = 384;                                            // dV | dK of item li at T_ACC + 64 (li & 1) + 0 | 32: double-buffered for the epilogue warps
+constexpr uint32_t T_ACC = 384;                                            // dV | dK of item li at T_ACC + 64 (li & 1) + 0
+                                                                           // | 32: double-buffered for the epilogue warps
 constexpr uint32_t I_S = tf::idesc(128, BQ), I_O = tf::idesc(128, DH, 0, 1);
 constexpr float LOG2E = 1.4426950408889634f;
 
@@ -149,7 +155,8 @@ swa_attn_dkv_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
   };
 
   int4* itab = reinterpret_cast<int4*>(sm + O_TAB);                    // (n, 4 j0 + h, 65536 lo + hi, seqused) of item li < NIT: the
-  auto item_of = [&](int li, int& n, int& j0, int& h, int& lo, int& hi, int& sq) {    // look-ahead of the MMA warp must not wait on a global load
+  auto item_of = [&](int li, int& n, int& j0, int& h, int& lo, int& hi, int& sq) {    // look-ahead of the MMA warp must
+                                                                                      // not wait on a global load
     if (li >= NIT) { item_raw(li, n, j0, h, lo, hi, sq); return; }
     const int4 e = itab[li];
     n = e.x; j0 = e.y >> 2; h = e.y & 3; lo = e.z >> 16; hi = e.z & 0xffff; sq = e.w;
@@ -215,7 +222,8 @@ swa_attn_dkv_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
 #endif
     }
   } else if (warp == 1) {
-    // ------------------------------------------------------------------------------------------------ MMA issuer (block G -> warpgroup G & 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuer (block G -> warpgroup G & 1)
     auto issue_s = [&](int G, int li, int qb, int lo, int hi) {            // S^T / dP^T of block G into its warpgroup's buffer (G >> 1) & 1
       const int s = G % ST, is = li % QR, w = G & 1, gw = G >> 1, bs = gw & 1;
       if (qb == lo) mbar_wait(&B.it_full[is], (li / QR) & 1);
@@ -241,8 +249,8 @@ swa_attn_dkv_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
       for (int qb = lo; qb < hi; ++qb, ++G) issue_s(G, li, qb, lo, hi);
     }
   } else if (warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuer of dV / dK (block G -> warpgroup G & 1)
-    // a warp of its own: the S^T / dP^T issuer's waits and the dV / dK issue no longer queue behind each other
+    // ------------------------------------------------------------------------------------------------ MMA issuer of dV / dK (block G ->
+    // warpgroup G & 1) a warp of its own: the S^T / dP^T issuer's waits and the dV / dK issue no longer queue behind each other
     int G = 0;
     for (int li = 0; li < my_items; ++li) {
       int n, j0, h, lo, hi, sq; item_of(li, n, j0, h, lo, hi, sq);
@@ -268,9 +276,9 @@ swa_attn_dkv_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
     }
   } else if (warp >= 12) {
     // ------------------------------------------------------------------------------------------------ epilogue warpgroup (warps 12-15)
-    // dV and dK of an item sit in a TMEM buffer of their own (double-buffered): this warpgroup reads them out, rounds dV (dpv), runs dK through
-    // the head-wise qkvg-backward tail (scale, unrope + per-head RMS backward -> dpk) and stores both by TMA, while the row threads and the MMA
-    // warps already work on the next item. Thread = key row r = TMEM lane (the quarter of warp & 3).
+    // dV and dK of an item sit in a TMEM buffer of their own (double-buffered): this warpgroup reads them out, rounds dV (dpv), runs dK
+    // through the head-wise qkvg-backward tail (scale, unrope + per-head RMS backward -> dpk) and stores both by TMA, while the row threads
+    // and the MMA warps already work on the next item. Thread = key row r = TMEM lane (the quarter of warp & 3).
     pdl_wait();                                                            // the raw projection, cos / sin come from earlier kernels
     const int lq = warp & 3, r = lq * 32 + lane, et = tid - 384;
     const uint32_t trow = tmem + ((uint32_t)(lq * 32) << 16);
@@ -301,7 +309,8 @@ swa_attn_dkv_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
         sts128((su + O_X) + sw128((uint32_t)r, (uint32_t)q), make_uint4(__float_as_uint(d[4 * q]), __float_as_uint(d[4 * q + 1]), __float_as_uint(d[4 * q + 2]), __float_as_uint(d[4 * q + 3])));
       fence_proxy_async();
       named_bar_sync(1, 128);
-      if (et == 0) {                                                       // dP [M, 4C] = [dpq | dpk | dpv | dg]: dpk at column C + 32 h, dpv at 2 C + 32 h
+      if (et == 0) {                                                       // dP [M, 4C] = [dpq | dpk | dpv | dg]: dpk
+                                                                           // at column C + 32 h, dpv at 2 C + 32 h
         tma_store_2d(&mdp, su + O_X, 128 + 32 * h, n * S + j0);
         tma_store_2d(&mdp, su + O_X + XS, 256 + 32 * h, n * S + j0);
         tma_store_commit();
@@ -362,8 +371,8 @@ swa_attn_dkv_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
         tc_fence_after();
         uint32_t sv[32], dv[32];
         const int i0 = qb * BQ;
-        // the keys of this warp (32 consecutive) see the queries [jw - HW, jw + 31 + HW]: a block outside that range is all masked (P^T = dS^T = 0)
-        // for the whole warp -- 3 of the 8 blocks of an item -- and skips the loads and the exponentials
+        // the keys of this warp (32 consecutive) see the queries [jw - HW, jw + 31 + HW]: a block outside that range is all masked (P^T =
+        // dS^T = 0) for the whole warp -- 3 of the 8 blocks of an item -- and skips the loads and the exponentials
         const bool live = (i0 + BQ - 1 >= j0 + 32 * lq - HW) && (i0 <= j0 + 32 * lq + 31 + HW);
         if (live) {
           tmem_ld32(trow + 192 * w + 64 * bs, sv);

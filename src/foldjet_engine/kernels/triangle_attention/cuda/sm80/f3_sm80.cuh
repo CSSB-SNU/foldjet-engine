@@ -1,15 +1,16 @@
 // f3_sm80.cuh -- the back of the triangle attention, A100 / sm_80: the gate, the output projection and the residual in one pass.
 //
-//   a = bf16(sigmoid(g) o)         per token and channel: the module's sigmoid-gate statement, rounded to bf16 as the operand of the product
+//   a = bf16(sigmoid(g) o)         per token and channel: the module's sigmoid-gate statement, rounded to bf16 as the operand of the
+//                                  product
 //   y = bf16(a . Wo^T)             to_out
 //   out = bf16(res + y)            the residual add in bf16 (the module's ``pair + out``)
 //
-// Token t = (a, b) of the "starting" problem; ``transposed`` reads the residual from and writes the result to row (b L + a) (the ending node, with no
-// transposing copy on either side).  The layout is that of the front (f1_sm80.cuh): a persistent CTA per SM, Wo resident in shared memory, every warp
-// walking tiles (here of 16 tokens, one m16 tile) on its own; o and g go from global memory straight into the A fragments (the k order permuted so a
-// thread holds 8 consecutive channels), the packed Wo rows follow f1_channel so the accumulators hold 8 consecutive output channels per thread and
-// the residual / result are 16-byte accesses.  The product is a fifth of the traffic's time at most (32 KFLOP against 1 KiB per token): the
-// kernel is a memory stream, the tensor pipe is mostly idle.
+// Token t = (a, b) of the "starting" problem; ``transposed`` reads the residual from and writes the result to row (b L + a) (the ending
+// node, with no transposing copy on either side).  The layout is that of the front (f1_sm80.cuh): a persistent CTA per SM, Wo resident in
+// shared memory, every warp walking tiles (here of 16 tokens, one m16 tile) on its own; o and g go from global memory straight into the A
+// fragments (the k order permuted so a thread holds 8 consecutive channels), the packed Wo rows follow f1_channel so the accumulators hold
+// 8 consecutive output channels per thread and the residual / result are 16-byte accesses.  The product is a fifth of the traffic's time at
+// most (32 KFLOP against 1 KiB per token): the kernel is a memory stream, the tensor pipe is mostly idle.
 #pragma once
 #include "f1_sm80.cuh"
 
@@ -118,7 +119,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) f3_kernel(const F3Params p) {
         uint32_t y[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) y[j] = pack_bf16(acc[4 * og + j][2 * hh], acc[4 * og + j][2 * hh + 1]);
-        if (p.ds != nullptr) {                                  // out = res + bf16(y ds): ds[z][column][channel], the column being the token's second index
+        if (p.ds != nullptr) {                                  // out = res + bf16(y ds): ds[z][column][channel],
+                                                                // the column being the token's second index
           const uint4 d = ldg128(p.ds + ((size_t)z * L + b0 + g8 + 8 * hh) * 128 + 32 * og + 8 * q4);
           y[0] = mul_bf16x2(y[0], d.x); y[1] = mul_bf16x2(y[1], d.y); y[2] = mul_bf16x2(y[2], d.z); y[3] = mul_bf16x2(y[3], d.w);
         }

@@ -1,5 +1,5 @@
-// ops.cu -- the torch extension of the A100 (sm_80) bias-only token DiT cores: out = sigmoid(g) * (P v) per head and sample (see pv_gate_sm80.cuh) and the bias gradient
-// dbias = P (sum_a do v^T - D) (see dpb_sm80.cuh).
+// ops.cu -- the torch extension of the A100 (sm_80) bias-only token DiT cores: out = sigmoid(g) * (P v) per head and sample (see
+// pv_gate_sm80.cuh) and the bias gradient dbias = P (sum_a do v^T - D) (see dpb_sm80.cuh).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -50,8 +50,9 @@ void launch_stages(const bo80::PvParams& p, int stages, int sg) {
 }
 }  // namespace
 
-// out [S L, W] = sigmoid(g) * (P v) per head (g may be an empty tensor: the product alone): P [nh L, L] bf16 contiguous, v / g / out bf16 views [S L, W = nh DH] (any row stride), S samples;
-// ``stages`` (2 or 3) is the depth of the cp.async ring, ``sg`` (1 .. 4) the samples a CTA takes
+// out [S L, W] = sigmoid(g) * (P v) per head (g may be an empty tensor: the product alone): P [nh L, L] bf16 contiguous, v / g / out bf16
+// views [S L, W = nh DH] (any row stride), S samples; ``stages`` (2 or 3) is the depth of the cp.async ring, ``sg`` (1 .. 4) the samples a
+// CTA takes
 // kmask: the bool key mask [L] P was made with, or empty: the chunks past its last attended key (P = 0) are skipped (the same bits)
 void pv_gate(torch::Tensor v, torch::Tensor P, torch::Tensor out, torch::Tensor g, int64_t S, int64_t nh, int64_t dh, int64_t stages, int64_t sg, torch::Tensor kmask) {
   check_view(v, "v"); check_view(out, "out");
@@ -166,11 +167,13 @@ void launch_dpb_cfg(const bo80::DpbParams& p, int cfg) {
 }
 }  // namespace
 
-// dbias [nh L, L] = P (sum_a do v^T - D) per head, D[h, i] = sum_a dd[a, h, i]: do / v bf16 views [A L, W = nh DH] (any row stride), P / dbias bf16 [nh L, L] contiguous, dd fp32 [A, nh, L];
-// ``cfg`` picks the schedule (0: 2 stages x 1 sample, two CTAs per SM; 1: 3 x 1; 2: 2 x 2; 3: 3 x 2)
+// dbias [nh L, L] = P (sum_a do v^T - D) per head, D[h, i] = sum_a dd[a, h, i]: do / v bf16 views [A L, W = nh DH] (any row stride), P /
+// dbias bf16 [nh L, L] contiguous, dd fp32 [A, nh, L]; ``cfg`` picks the schedule (0: 2 stages x 1 sample, two CTAs per SM; 1: 3 x 1; 2: 2
+// x 2; 3: 3 x 2)
 void dpb(torch::Tensor dout, torch::Tensor v, torch::Tensor P, torch::Tensor dd, torch::Tensor dbias, int64_t A, int64_t nh, int64_t dh, int64_t cfg, torch::Tensor dpart) {
   check_view(dout, "do"); check_view(v, "v");
-  const bool d32 = dbias.is_cuda() && dbias.scalar_type() == torch::kFloat;   // fp32 dbias (P stays bf16): the token DiT keeps its pair-bias gradient unrounded
+  const bool d32 = dbias.is_cuda() && dbias.scalar_type() == torch::kFloat;   // fp32 dbias (P stays bf16): the token DiT
+                                                                              // keeps its pair-bias gradient unrounded
   TORCH_CHECK(P.is_cuda() && P.scalar_type() == torch::kBFloat16 && P.is_contiguous() && P.dim() == 2 && dbias.is_cuda() && (d32 || dbias.scalar_type() == torch::kBFloat16) && dbias.is_contiguous()
               && dbias.sizes() == P.sizes(), "P bf16 and dbias bf16 / fp32 must be contiguous CUDA [nh L, L]");
   const int64_t L = P.size(1);
@@ -235,13 +238,15 @@ void dpb32(torch::Tensor dout, torch::Tensor v, torch::Tensor P, torch::Tensor d
 }
 
 
-// ---- head PLANES (the bias-only attention family: v / out [B H, L (t), L (n), D] -- head plane h is [S L][D], S = L samples, one plane after the other; P [nh L, L] has the plane's P at rows h L)
+// ---- head PLANES (the bias-only attention family: v / out [B H, L (t), L (n), D] -- head plane h
+// is [S L][D], S = L samples, one plane after the other; P [nh L, L] has the plane's P at rows h L)
 void check_planes(const torch::Tensor& t, const char* what, int64_t rows, int64_t dh) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == torch::kBFloat16 && t.is_contiguous() && t.dim() == 2 && t.size(0) == rows && t.size(1) == dh, what, " must be a contiguous CUDA bf16 [planes S L, DH]");
   TORCH_CHECK((reinterpret_cast<uintptr_t>(t.data_ptr()) & 15) == 0, what, " must be 16-byte aligned");
 }
 
-// out [nh S L, DH] = P v per head plane (the product alone): P [nh L, L] bf16, v / out contiguous bf16 [nh S L, DH]; S samples (the t axis); ``stages`` / ``sg`` as ``pv_gate``
+// out [nh S L, DH] = P v per head plane (the product alone): P [nh L, L] bf16, v / out
+// contiguous bf16 [nh S L, DH]; S samples (the t axis); ``stages`` / ``sg`` as ``pv_gate``
 void pv_planes(torch::Tensor v, torch::Tensor P, torch::Tensor out, int64_t S, int64_t nh, int64_t dh, int64_t stages, int64_t sg) {
   TORCH_CHECK(P.is_cuda() && P.scalar_type() == torch::kBFloat16 && P.is_contiguous() && P.dim() == 2, "P must be a contiguous CUDA bf16 [nh L, L]");
   const int64_t L = P.size(1);
@@ -258,7 +263,8 @@ void pv_planes(torch::Tensor v, torch::Tensor P, torch::Tensor out, int64_t S, i
   }
 }
 
-// dbias [nh L, L] = P (sum_a do v^T - D) per head plane, D[h, i] = sum_a dd[a, h, i]: do / v contiguous bf16 [nh A L, DH] (A samples), dd fp32 [A, nh, L]
+// dbias [nh L, L] = P (sum_a do v^T - D) per head plane, D[h, i] = sum_a dd[a,
+// h, i]: do / v contiguous bf16 [nh A L, DH] (A samples), dd fp32 [A, nh, L]
 void dpb_planes(torch::Tensor dout, torch::Tensor v, torch::Tensor P, torch::Tensor dd, torch::Tensor dbias, int64_t A, int64_t nh, int64_t dh, int64_t cfg) {
   TORCH_CHECK(P.is_cuda() && P.scalar_type() == torch::kBFloat16 && P.is_contiguous() && P.dim() == 2 && dbias.is_cuda() && dbias.scalar_type() == torch::kBFloat16 && dbias.is_contiguous()
               && dbias.sizes() == P.sizes(), "P and dbias must be contiguous CUDA bf16 [nh L, L]");
@@ -392,8 +398,8 @@ void gemm120(int64_t epi, torch::Tensor a, torch::Tensor w1, c10::optional<torch
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// RTX 5090 training: dh = a w^T (a = dz [M, K], w = Ws^T [N, K]) with the SwiGLU backward in the epilogue: dab [M, 2 N] = [da | db], h [M, N]
-// from ab [M, 2 N] = [a | b] (bf16, contiguous; dh never leaves the registers)
+// RTX 5090 training: dh = a w^T (a = dz [M, K], w = Ws^T [N, K]) with the SwiGLU backward in the epilogue: dab [M, 2 N] = [da | db], h [M,
+// N] from ab [M, 2 N] = [a | b] (bf16, contiguous; dh never leaves the registers)
 namespace {
 template <typename B>
 void swiglu_bwd120_t(torch::Tensor& a, torch::Tensor& w, torch::Tensor& ab, torch::Tensor& dab, torch::Tensor& h, int64_t cfg) {
@@ -486,8 +492,8 @@ void resgate_adaln_f32(torch::Tensor y, torch::Tensor g, torch::Tensor bs, torch
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// P [16, L, L] fp32 = softmax over the keys of the pair bias of z [L, L, C] fp32 (C 128 / 256) with W' = wcm [C, 16] fp32, kv a bool [L] key mask or empty;
-// L a multiple of 128, at most 1024 (the row's biases in shared memory)
+// P [16, L, L] fp32 = softmax over the keys of the pair bias of z [L, L, C] fp32 (C 128 / 256) with W' = wcm [C, 16] fp32, kv a bool [L]
+// key mask or empty; L a multiple of 128, at most 1024 (the row's biases in shared memory)
 void pair_softmax_f32(torch::Tensor z, torch::Tensor wcm, torch::Tensor kv, torch::Tensor p, int64_t L, double eps, int64_t cfg) {
   const at::cuda::CUDAGuard guard(z.device());
   TORCH_CHECK(z.is_cuda() && z.scalar_type() == at::kFloat && z.is_contiguous() && wcm.is_contiguous() && wcm.scalar_type() == at::kFloat && wcm.dim() == 2 && wcm.size(1) == r120::PS_H,

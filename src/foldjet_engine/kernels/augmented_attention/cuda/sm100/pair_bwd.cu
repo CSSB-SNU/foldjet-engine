@@ -1,4 +1,4 @@
-// pair_bwd.cu -- AttentionPairBias pair backward on sm_100a (tcgen05), d_pair 128, 2026-11-17 (``sm100.apb_pair_bwd``; -DPB_NH = 8 |
+// pair_bwd.cu -- AttentionPairBias pair backward on sm_100a (tcgen05), d_pair 128, (``sm100.apb_pair_bwd``; -DPB_NH = 8 |
 // 12 | 16 | 24). What apb_rows.cu pair_bias_bwd_k computes (the mma.sync pass the B200 ran), with every product on the tensor core:
 //
 //   x^ = (x - mean) rstd (LN of a pair row, its weight folded into Wf), a = rstd dbias (bf16, the operand of both products below)
@@ -12,7 +12,8 @@
 //   warp 8   MMA issuer, whichever is ready first:
 //            MMA1(n) = X [Wf ; 1]^T (Wf . x per head and the row sum; N = 32);
 //            MMA2(n) = D[n & 1] = a Wf (A = a[n & 1] [128 keys][64 heads] K-major, B = Wf^T [128 columns][64 heads] K-major, K = 16 / 32)
-//                      and dWf^T += X^T a (A = the pair tile read MN-major, B = a read MN-major, N = 64; in TMEM over all the block's tiles);
+//                      and dWf^T += X^T a (A = the pair tile read MN-major, B = a read MN-major, N = 64; in TMEM over all the block's
+//                      tiles);
 //   warps 0-7 epilogue, thread = key, warps w and w + 4 share TMEM lanes 32 (w % 4) and take one 64-column box each. Phase A(n): the
 //            row's sum of squares from shared memory (the halves' sums exchanged; no Gram MMA: it cost 0.5 us of tensor time per
 //            tile on the critical path), mean from MMA1, S1, S2, the halves' 8-head chunks of a into a[n & 1]. Phase B(n): dpair = D + k x
@@ -20,8 +21,9 @@
 //   warp 10  store warp: TMA-stores both dpair boxes of tile n, waits for their read, hands the stage back (the epilogue never waits).
 // dWf, the mean term and hsum leave as the block's partial row (the caller's accumulator row blockIdx.x, reduced in a fixed order by
 // finalize). Wf's global reads go out before the first tiles' loads (behind 148 SMs' tiles they took ~5 us of start-up).
-// Measured (2026-11-17, alone, graph replay, L2 flushed): 16 heads L 512 43.0 -> 38.9 us, 24 heads 51.2 -> 49.2, 12 heads L 128 12.3 ->
-// 12.3, 8 heads L 768 63.5 -> 65.5 (the shared pass runs two blocks per SM there); a block moves ~5.3 TB/s of the card's rate in steady state.
+// Measured (alone, graph replay, L2 flushed): 16 heads L 512 43.0 -> 38.9 us, 24 heads 51.2 -> 49.2, 12 heads L 128 12.3 ->
+// 12.3, 8 heads L 768 63.5 -> 65.5 (the shared pass runs two blocks per
+// SM there); a block moves ~5.3 TB/s of the card's rate in steady state.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -32,7 +34,8 @@ using namespace s100;
 constexpr int NH = PB_NH, DP = 128, TR = 128;
 constexpr int NHC = (NH + 7) / 8, KH = (NH + 15) / 16;                  // 8-head chunks of a row of a; K = 16 steps of D = a Wf
 #ifndef PB_SPLIT
-#define PB_SPLIT 1                       // a = a_hi + a_lo (two bf16 parts, the low one at head slots LO..): D and dWf see a at ~fp32 precision
+#define PB_SPLIT 1                       // a = a_hi + a_lo (two bf16 parts, the low one at head
+                                         // slots LO..): D and dWf see a at ~fp32 precision
 #endif
 constexpr int LO = NH <= 16 ? 16 : 32, KD = PB_SPLIT ? (LO + NH + 15) / 16 : KH;   // K steps of D = a Wf (with the low part)
 constexpr int ONES = 24, NB32 = 32;                                     // B rows of MMA1: heads, then ones at row 24
@@ -171,7 +174,8 @@ extern "C" __global__ void __launch_bounds__(352, 1) apb_pair_bwd_sm100(const __
       }
     }
   } else if (warp == 10) {
-    if (lane == 0) {                                                       // the store warp: tile n's dpair boxes, then its stage back to the loader
+    if (lane == 0) {                                                       // the store warp: tile n's dpair boxes,
+                                                                           // then its stage back to the loader
       for (long n = 0; n < mine; ++n) {
         const long t = blockIdx.x + n * gridDim.x;
         const int s = (int)(n % NS), i = (int)(t / ntj), j0 = (int)(t % ntj) * TR;
@@ -305,7 +309,8 @@ extern "C" __global__ void __launch_bounds__(352, 1) apb_pair_bwd_sm100(const __
       kc = kn; cc = cn;
     }
     // ---- the block's partial row: dWf[h, c] = (X^T a)[c, h] - sum_r a mean (half 0), hsum
-    float* cr = reinterpret_cast<float*>(smem + O_A);                      // [2 NH][128]: both a tiles are idle now (every MMA has completed)
+    float* cr = reinterpret_cast<float*>(smem + O_A);                      // [2 NH][128]: both a tiles are idle
+                                                                           // now (every MMA has completed)
     if (half == 0) {
 #pragma unroll
       for (int h = 0; h < NH; ++h) { cr[h * TR + r] = corr[h]; cr[(NH + h) * TR + r] = hsum[h]; }

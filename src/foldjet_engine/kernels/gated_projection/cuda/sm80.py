@@ -80,7 +80,8 @@ def serves_elementwise(*tensors: torch.Tensor) -> bool:
     return _is_ampere(t0.device.index if t0.device.index is not None else torch.cuda.current_device()) and _loads()
 
 
-# --------------------------------------------------------------------------------------------------------------------- the gated output projection
+# --------------------------------------------------------------------------------------------------------------------- the gated output
+# projection
 def _gate_out_fwd_fake(g2, r2, wo):
     """(M, N): the projection replaces DH with wo's out_features."""
     return g2.new_empty((g2.shape[0], wo.shape[0]))
@@ -133,8 +134,10 @@ class _GateOut(torch.autograd.Function):
         return d_g.reshape(ctx.shape), d_r.reshape(ctx.shape), d_wo
 
 
-#: From this output width the fused GEMM is bound by the gate transform (every 128-column tile of the output re-forms the same gated A rows) and the one-pass CUDA
-#: gate + cuBLAS (the "split" path: 5 passes over the activation instead of 3, but each at its own roofline) is faster: measured on an A100, 128 / 256 wide the fused
+#: From this output width the fused GEMM is bound by the gate transform (every 128-column tile of the output re-forms the same gated A rows)
+#: and the one-pass CUDA
+#: gate + cuBLAS (the "split" path: 5 passes over the activation instead of 3, but each at its own roofline) is faster: measured on an A100,
+#: 128 / 256 wide the fused
 #: kernel wins or ties, 384 / 768 wide the split path is 1.3-1.6x faster.
 SPLIT_MIN_N = 384
 
@@ -151,7 +154,8 @@ def gated_projection(gate: torch.Tensor, x: torch.Tensor, out_weight: torch.Tens
     return _GateOut.apply(gate, x, out_weight.t())
 
 
-# ------------------------------------------------------------------------------------------------------------------------------- elementwise gates
+# -------------------------------------------------------------------------------------------------------------------------------
+# elementwise gates
 def _sigmul_fake(gate, out):
     """Same shape and dtype as gate."""
     return torch.empty_like(gate)

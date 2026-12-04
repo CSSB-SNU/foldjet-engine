@@ -6,7 +6,8 @@
 // The reference builds 317 binned one-hot channels per pair (sequence separation, four CA-to-backbone distances, five inter-residue
 // orientation angles, a chain product), a bias-free Linear over them and a mask.  A one-hot times a matrix is a row gather: this kernel
 // bins the pair (distances, dihedrals and bond angles as torch computes them), and sums up to ten rows of the table, which sits in shared
-// memory as bf16 (autocast runs the Linear on bf16 weights; the sum is fp32).  Persistent CTAs, one warp per (b, i) row, 32 pairs at a time.
+// memory as bf16 (autocast runs the Linear on bf16 weights; the sum is
+// fp32).  Persistent CTAs, one warp per (b, i) row, 32 pairs at a time.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -32,11 +33,12 @@ constexpr uint32_t MASKED = 1u << 31, F_DIST = 1u << 28, F_ORI = 1u << 29;
 constexpr uint32_t LIVE = 1u << 31;          // bit 31 of the stored code word: the pair is live (the forward's word 0 xor MASKED)
 constexpr int NT_CA = 157, R_CAD = 127;
 
-// bf16 -> fp32 of the two halves of a packed word: one instruction each (the compiler turns a bf16x2 unpack into PRMT + SHL for the odd element)
+// bf16 -> fp32 of the two halves of a packed word: one instruction each
+// (the compiler turns a bf16x2 unpack into PRMT + SHL for the odd element)
 __device__ __forceinline__ float bf_lo(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float bf_hi(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
-// bf16 store of 8 channels per lane; ln != 0: first the LayerNorm (no affine) over the 256 channels of the pair, on the values as a bf16 Linear output
-// would hold them (what torch's layer_norm sees), statistics in fp32
+// bf16 store of 8 channels per lane; ln != 0: first the LayerNorm (no affine) over the 256 channels of the pair, on the values as a bf16
+// Linear output would hold them (what torch's layer_norm sees), statistics in fp32
 __device__ __forceinline__ void store_pair(__nv_bfloat16* dst, float (&x)[8], bool ln, float eps) {
   if (ln) {
     float s = 0.f;
@@ -57,7 +59,8 @@ __device__ __forceinline__ void store_pair(__nv_bfloat16* dst, float (&x)[8], bo
   *reinterpret_cast<uint4*>(dst) = u;
 }
 // store_pair of PU pairs at once (pairs t0 .. t0 + PU - 1 of a chunk, the ones < cnt stored): the warp sums of the PU LayerNorms are
-// interleaved (independent shuffle chains in flight); each pair's sums are the same butterfly as store_pair's, so the result is bitwise the same.
+// interleaved (independent shuffle chains in flight); each pair's sums are
+// the same butterfly as store_pair's, so the result is bitwise the same.
 constexpr int PU = 4;
 template <bool CS = false>
 __device__ __forceinline__ void store_pairs(__nv_bfloat16* dst0, int t0, int cnt, float (&x)[PU][8], bool ln, float eps) {
@@ -113,8 +116,8 @@ __device__ __forceinline__ V3 unit(V3 a) { float n = fmaxf(nrm(a), 1e-8f); retur
 __device__ __forceinline__ float dihedral(V3 a, V3 b, V3 c, V3 d) {
   V3 b0 = sub(b, a), b1 = sub(c, b), b2 = sub(d, c);
   V3 n1 = unit(cross(b0, b1)), n2 = unit(cross(b1, b2));
-  // An exact zero is +0, as torch's +0-seeded vecdot gives it: a degenerate dihedral (CB_j == CB_i on the diagonal: n2 = 0) can leave the FMA
-  // chain at -0, and atan2(0, -0) = pi lands in the last bin where torch has atan2(0, +0) = 0.
+  // An exact zero is +0, as torch's +0-seeded vecdot gives it: a degenerate dihedral (CB_j == CB_i on the diagonal: n2 = 0) can leave the
+  // FMA chain at -0, and atan2(0, -0) = pi lands in the last bin where torch has atan2(0, +0) = 0.
   float cosv = dot(n1, n2);
   cosv = cosv == 0.f ? 0.f : cosv;
   V3 x = cross(n1, n2);
@@ -126,8 +129,8 @@ __device__ __forceinline__ float bond(V3 a, V3 b, V3 c) {
   const float dt = dot(b0, b1);
   return atan2f(nrm(cross(b0, b1)), dt == 0.f ? 0.f : dt);  // +0 for an exact zero, as in dihedral()
 }
-// torch.bucketize(v, lim) with the boundaries ascending (as bucketize requires): the number of limits strictly below v, by a binary search over the
-// (shared-memory) limits; NaN gives 0 as in the linear count.  n <= 31.
+// torch.bucketize(v, lim) with the boundaries ascending (as bucketize requires): the number of limits strictly below v, by a binary search
+// over the (shared-memory) limits; NaN gives 0 as in the linear count.  n <= 31.
 __device__ __forceinline__ int bucket(float v, const float* lim_s, int n) {
   int pos = 0;
 #pragma unroll
@@ -143,10 +146,10 @@ __device__ __forceinline__ V3 atom(const float* bb, int b, int n, int i, int a) 
   return {p[0], p[1], p[2]};
 }
 
-// Launch of the two forwards: work items of jp pairs (jp <= 0: chosen here), at most cps CTAs per SM (the table fills shared memory), nw warps
-// per CTA (<= nw_max). The chunk is the largest of 32 / 16 that still gives a quarter of the GPU's warp slots an item each, else 8 (the
-// fastest chunk at L 128 / 256 / 384 on H100); a launch with fewer items than warp slots narrows its CTAs so that it still spreads over
-// every SM.
+// Launch of the two forwards: work items of jp pairs (jp <= 0: chosen here), at most cps CTAs per SM (the table fills shared memory), nw
+// warps per CTA (<= nw_max). The chunk is the largest of 32 / 16 that still gives a quarter of the GPU's warp slots an item each, else 8
+// (the fastest chunk at L 128 / 256 / 384 on H100); a launch with fewer items than warp slots narrows its CTAs so that it still spreads
+// over every SM.
 struct Launch { int grid, nw, jp; };
 static Launch fwd_launch(int B, int n, int sms, int cps, int nw_max, int jp, int jp_max = 32) {
   const long long slots = (long long)sms * cps * nw_max;
@@ -185,8 +188,9 @@ pg_fwd(const __nv_bfloat16* tbl, const float* bb, const uint8_t* ca, const uint8
   if (threadIdx.x < 32) { dlim_s[threadIdx.x] = threadIdx.x < 20 ? dlim[threadIdx.x] : 0.f; alim_s[threadIdx.x] = threadIdx.x < 20 ? alim[threadIdx.x] : 0.f; }
   __syncthreads();
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c0 = lane * 8;
-  // work item = one chunk of jp (8, 16 or 32) pairs of one (b, i) row: lanes < jp bin the chunk, then the warp gathers and stores pair by pair. A
-  // chunk finer than a row keeps every SM busy at the short lengths (one row per warp left most SMs idle: B * n rows over 16-warp CTAs).
+  // work item = one chunk of jp (8, 16 or 32) pairs of one (b, i) row: lanes < jp bin the chunk, then the warp gathers and stores pair by
+  // pair. A chunk finer than a row keeps every SM busy at the short lengths (one row per warp left most SMs idle: B * n rows over 16-warp
+  // CTAs).
   const int nch = (n + jp - 1) / jp;
   for (long long item = (long long)blockIdx.x * nwb + warp; item < (long long)B * n * nch; item += (long long)gridDim.x * nwb) {
     const int row = (int)(item / nch), j0 = (int)(item - (long long)row * nch) * jp;
@@ -282,7 +286,8 @@ void forward(torch::Tensor tbl, torch::Tensor bb, torch::Tensor ca, torch::Tenso
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
-// Decoder pair embedding: pair[b,i,j] = M_ij * (T[sep] + T[127 + bin(|ca_i - ca_j|)]),  table [157][256] (127 sequence separations, 30 CA distances).
+// Decoder pair embedding: pair[b,i,j] = M_ij * (T[sep] + T[127 + bin(|ca_i -
+// ca_j|)]),  table [157][256] (127 sequence separations, 30 CA distances).
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // HL: the LayerNorm output by half-warps (see below); HP pairs per half-warp and step
 constexpr int HP = 2;
@@ -299,7 +304,8 @@ pg_fwd_ca(const __nv_bfloat16* tbl, const float* ca, const uint8_t* mask, const 
   if (threadIdx.x < 32) dlim_s[threadIdx.x] = threadIdx.x < nd ? dlim[threadIdx.x] : 0.f;
   __syncthreads();
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c0 = lane * 8;
-  // work item = one chunk of jp (8, 16 or 32) pairs of one row (finer than a row: the tail wave of a launch of a few rows per warp is short)
+  // work item = one chunk of jp (8, 16 or 32) pairs of one row (finer than
+  // a row: the tail wave of a launch of a few rows per warp is short)
   const int nch = (n + jp - 1) / jp;
   for (long long item = (long long)blockIdx.x * nwb + warp; item < (long long)B * n * nch; item += (long long)gridDim.x * nwb) {
     const int row = (int)(item / nch), jc = (int)(item - (long long)row * nch);
@@ -410,16 +416,18 @@ pg_fwd_ca(const __nv_bfloat16* tbl, const float* ca, const uint8_t* mask, const 
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
-// Backward of both builders w.r.t. the table: dT[r][c] = sum over the pairs that use row r of dpair[pair][c]  (x the chain product for the chain row).
+// Backward of both builders w.r.t. the table: dT[r][c] = sum over the pairs
+// that use row r of dpair[pair][c]  (x the chain product for the chain row).
 //
-// The forward leaves one 16-byte code per pair: word 0 = the packed bins (bit 31: the pair is live, i.e. not padding), word 1 = the five angle bins,
-// word 2 = the chain product (float). dT is a product of the one-hot matrix F^T [rows x pairs] and the gradient G [pairs x 256]: the mma.sync
-// kernel pg_bwd_mma (impl 2, kept for A/B) builds the bf16 one-hot A fragments of each feature group straight from the codes (nothing is materialised), takes the B
-// fragments of a 64-pair x 64-channel tile of G with ldmatrix.trans from a cp.async ring, and accumulates in fp32 registers. Warp w owns two
-// 16-row m-tiles of one feature group (sequence separation + chain: 4 warps, each of the 4 distances: 1, each of the 5 angles: 1; decoder: 4 + 1),
-// CTA (q, t) = channel slice q (64) of pair slice t (a contiguous range, tiles in order); the 33 slice partials are added in slice order by
-// pg_reduce_tbl. Bitwise deterministic, no atomics. impl 0 is the earlier shared-memory read-modify-write kernel (kept for A/B). The
-// launched kernel (impl 1, sm90/__init__.py BWD_IMPL) is pg_bwd_mma4 below: the same product on wgmma.
+// The forward leaves one 16-byte code per pair: word 0 = the packed bins (bit 31: the pair is live, i.e. not padding), word 1 = the five
+// angle bins, word 2 = the chain product (float). dT is a product of the one-hot matrix F^T [rows x pairs] and the gradient G [pairs x
+// 256]: the mma.sync kernel pg_bwd_mma (impl 2, kept for A/B) builds the bf16 one-hot A fragments of each feature group straight from the
+// codes (nothing is materialised), takes the B fragments of a 64-pair x 64-channel tile of G with ldmatrix.trans from a cp.async ring, and
+// accumulates in fp32 registers. Warp w owns two 16-row m-tiles of one feature group (sequence separation + chain: 4 warps, each of the 4
+// distances: 1, each of the 5 angles: 1; decoder: 4 + 1), CTA (q, t) = channel slice q (64) of pair slice t (a contiguous range, tiles in
+// order); the 33 slice partials are added in slice order by pg_reduce_tbl. Bitwise deterministic, no atomics. impl 0 is the earlier
+// shared-memory read-modify-write kernel (kept for A/B). The launched kernel (impl 1, sm90/__init__.py BWD_IMPL) is pg_bwd_mma4 below: the
+// same product on wgmma.
 // ---------------------------------------------------------------------------------------------------------------------------------------
 constexpr int NBLK = 33, TU = 4;
 __device__ __forceinline__ int code_bin(const uint4& c, int kind, int k) {
@@ -637,9 +645,10 @@ __device__ __forceinline__ int scatter_rows(const uint4 c, int (&rows)[11], uint
 }
 
 // ---- tensor-core kernel (wgmma) ----------------------------------------------------------------------------------------------------
-// As version 3 (the one-hot operand A scattered into shared memory, B = the gradient tile), but the products are issued as warpgroup MMAs: one wgmma.m64n64k16 per
-// (64 rows, 16 pairs) with both operands read from shared memory through descriptors (A: K-major, B: N-major, both 128-byte swizzled: exactly the layouts the scatter
-// and the cp.async already produce).  One warpgroup per 64 table rows (5 for the encoder table, 3 for the decoder's), 32 fp32 accumulators per thread.
+// As version 3 (the one-hot operand A scattered into shared memory, B = the gradient tile), but the products are issued as warpgroup MMAs:
+// one wgmma.m64n64k16 per (64 rows, 16 pairs) with both operands read from shared memory through descriptors (A: K-major, B: N-major, both
+// 128-byte swizzled: exactly the layouts the scatter and the cp.async already produce).  One warpgroup per 64 table rows (5 for the encoder
+// table, 3 for the decoder's), 32 fp32 accumulators per thread.
 template <int MODE> struct M4 {
   static constexpr int NWG = MODE == 0 ? 5 : 3;                      // warpgroups = 64-row groups
   static constexpr int NTH = NWG * 128 + 64;                         // + two scatter warps
@@ -652,7 +661,8 @@ pg_bwd_mma4(const __nv_bfloat16* g, const uint4* codes, long long P, float* tpar
   constexpr int NTAB = MODE == 0 ? NT : NT_CA;
   constexpr int NROWS = NWG * 64;
   extern __shared__ __align__(1024) unsigned char dsm0[];
-  // layout (1024-byte aligned: the hardware swizzle works on address bits): B stages [ST3][8192], A buffers [2][NROWS * 128], codes [ST3][64 * 16]
+  // layout (1024-byte aligned: the hardware swizzle works on address bits):
+  // B stages [ST3][8192], A buffers [2][NROWS * 128], codes [ST3][64 * 16]
   unsigned char* dsm = dsm0 + ((1024u - ((unsigned)__cvta_generic_to_shared(dsm0) & 1023u)) & 1023u);
   unsigned char* Bs = dsm;
   unsigned char* Ab = dsm + ST3 * TP * 128;
@@ -662,7 +672,8 @@ pg_bwd_mma4(const __nv_bfloat16* g, const uint4* codes, long long P, float* tpar
   const int q = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
   const long long per = (P + NBLK - 1) / NBLK, p0 = (long long)t * per, p1 = min(P, p0 + per);
   const int ntiles = p1 > p0 ? (int)((p1 - p0 + TP - 1) / TP) : 0;
-  const int wuni = __shfl_sync(0xffffffffu, tid >> 5, 0);        // warp index known to be uniform: keeps the wgmma out of a 'divergent' path for ptxas
+  const int wuni = __shfl_sync(0xffffffffu, tid >> 5, 0);        // warp index known to be uniform: keeps the
+                                                                 // wgmma out of a 'divergent' path for ptxas
   const bool scat = wuni >= NWG * 4;
   const int wg = wuni >> 2;
 
@@ -757,8 +768,9 @@ pg_bwd_mma4(const __nv_bfloat16* g, const uint4* codes, long long P, float* tpar
 }
 
 
-// ---- LayerNorm backward with the pair recomputed from the codes ---------------------------------------------------------------------------
-// hat = LN(bf16(T[rows])): the pair itself is never stored; dx = rstd * (dh - mean(dh) - hat * mean(dh * hat)) per pair, written as bf16 (zeros for padding).
+// ---- LayerNorm backward with the pair recomputed from the codes -------------------------------------------------------------------------
+// hat = LN(bf16(T[rows])): the pair itself is never stored; dx = rstd * (dh -
+// mean(dh) - hat * mean(dh * hat)) per pair, written as bf16 (zeros for padding).
 template <int MODE>
 __device__ __forceinline__ void gather_rows(const __nv_bfloat16* T, const uint4& cd, int c0, float (&x)[8]) {
 #pragma unroll
@@ -789,9 +801,9 @@ __device__ __forceinline__ void gather_rows(const __nv_bfloat16* T, const uint4&
   }
 }
 
-// LayerNorm backward of U pairs at once (each a row of 256 channels over a warp, 8 per lane), written stage by stage over the U pairs so that the U independent
-// shuffle reductions overlap.  Per pair the arithmetic and its order are exactly those of the one-pair version: dx = rstd * (dh - mean(dh) - hat * mean(dh * hat)) with
-// hat = LN(bf16(pair)); a dead pair (code without the live bit) gives zeros.
+// LayerNorm backward of U pairs at once (each a row of 256 channels over a warp, 8 per lane), written stage by stage over the U pairs so
+// that the U independent shuffle reductions overlap.  Per pair the arithmetic and its order are exactly those of the one-pair version: dx =
+// rstd * (dh - mean(dh) - hat * mean(dh * hat)) with hat = LN(bf16(pair)); a dead pair (code without the live bit) gives zeros.
 template <int MODE, int U>
 __device__ __forceinline__ void ln_bwd_group(const __nv_bfloat16* T, const uint4 (&cd)[U], const uint4 (&gv)[U], int c0, float eps, uint4 (&o)[U]) {
   float x[U][8], g[U][8], mean[U], rstd[U], t[U];
@@ -844,8 +856,9 @@ __device__ __forceinline__ void ln_bwd_group(const __nv_bfloat16* T, const uint4
   }
 }
 
-// Each warp owns pairs p, p + stride, p + 2 stride, ... (stride = 16 warps x grid), UL of them per step.  The loads are pipelined two steps deep: the codes of step
-// k + 2 and the dh rows of step k + 1 (whose codes arrived one step ago, so the dh of dead pairs is never read) are in flight while step k is computed.
+// Each warp owns pairs p, p + stride, p + 2 stride, ... (stride = 16 warps x grid), UL of them per step.  The loads are pipelined two steps
+// deep: the codes of step k + 2 and the dh rows of step k + 1 (whose codes arrived one step ago, so the dh of dead pairs is never read) are
+// in flight while step k is computed.
 #ifndef UL_G
 #define UL_G 2
 #endif
@@ -915,7 +928,8 @@ void forward_ca(torch::Tensor tbl, torch::Tensor ca, torch::Tensor mask, torch::
   uint4* cp = codes.defined() && codes.numel() > 0 ? reinterpret_cast<uint4*>(codes.data_ptr<int>()) : nullptr;
   auto st = at::cuda::getCurrentCUDAStream();
   if (gt) {
-    const Launch L = fwd_launch(B, n, sms, 2 * GT_CPS, GT_THREADS / 32, (int)jp, 16);   // the decoder pair bins cheaply: chunks of at most 16 (fastest at L 384)
+    const Launch L = fwd_launch(B, n, sms, 2 * GT_CPS, GT_THREADS / 32, (int)jp, 16);   // the decoder pair bins cheaply: chunks
+                                                                                        // of at most 16 (fastest at L 384)
     auto f = pg_fwd_ca<true, true, true>;   // the LayerNorm output by half-warps
     f<<<L.grid, L.nw * 32, 0, st>>>(tp, ca.data_ptr<float>(), mask.data_ptr<uint8_t>(), idx.data_ptr<int>(), dlim.data_ptr<float>(), op,
                                                   cp, B, n, (int)dlim.numel(), (int)ln, (float)eps, L.jp);
@@ -929,8 +943,8 @@ void forward_ca(torch::Tensor tbl, torch::Tensor ca, torch::Tensor mask, torch::
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// mode 0: geometry table [317][256]; mode 1: decoder table [157][256]. impl 1 (launched): wgmma (pg_bwd_mma4), impl 2: the first tensor-core kernel (pg_bwd_mma, mma.sync), impl 0: shared-memory
-// read-modify-write (pg_bwd_tbl).
+// mode 0: geometry table [317][256]; mode 1: decoder table [157][256]. impl 1 (launched): wgmma (pg_bwd_mma4), impl 2: the first
+// tensor-core kernel (pg_bwd_mma, mma.sync), impl 0: shared-memory read-modify-write (pg_bwd_tbl).
 // dtbl bf16 [NTAB][256], tpart fp32 scratch [NBLK][NTAB][256].
 void backward(torch::Tensor g, torch::Tensor codes, torch::Tensor tpart, torch::Tensor dtbl, int64_t mode, int64_t impl) {
   const at::cuda::CUDAGuard guard(g.device());

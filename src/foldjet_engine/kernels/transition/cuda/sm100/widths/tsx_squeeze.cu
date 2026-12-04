@@ -28,11 +28,13 @@ using namespace s100;
 #define F32 0
 #endif
 #ifndef H16
-#define H16 0                                                   // round 3 part 4: h / Ws16 on the fp16 tensor cores, fp32 x / out, y = acc sc[3] + x
+#define H16 0                                                   // h / Ws16 on the fp16 tensor
+                                                                // cores, fp32 x / out, y = acc sc[3] + x
 #endif
 static_assert(!(H16 && F32), "H16 is its own operand type");
 #ifndef CHM
-#define CHM 1                                                   // part 17: partials received chunk-major (512-B runs per warp store); 0: row-major swizzled
+#define CHM 1                                                   // partials received chunk-major (512-B
+                                                                // runs per warp store); 0: row-major swizzled
 #endif
 #if CHM
 #define RXO(i) chm16((uint32_t)(i), (uint32_t)r)

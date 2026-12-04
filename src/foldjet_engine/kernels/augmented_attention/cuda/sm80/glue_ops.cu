@@ -1,5 +1,5 @@
-// glue_ops.cu -- torch bindings of glue_sm80.cuh (the gates of the A100 AugmentedAttentionPairBias path); a second extension of the family, so a change of the attention
-// kernels does not rebuild it and the other way round.
+// glue_ops.cu -- torch bindings of glue_sm80.cuh (the gates of the A100 AugmentedAttentionPairBias path); a second extension of the family,
+// so a change of the attention kernels does not rebuild it and the other way round.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -94,8 +94,8 @@ void res_gate_bwd(torch::Tensor dout, torch::Tensor y, torch::Tensor g2, torch::
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// out [P][Lp][Lp] bf16 (the core's raw-unit bias) from in [P][L][L] bf16 / fp32 (natural units, P = B H planes): in x scale, ``fill`` on masked / padded keys, 0 on padded query rows
-// (see glue_sm80.cuh); km: a bool [B][L] key mask or an empty tensor
+// out [P][Lp][Lp] bf16 (the core's raw-unit bias) from in [P][L][L] bf16 / fp32 (natural units, P = B H planes): in x scale, ``fill`` on
+// masked / padded keys, 0 on padded query rows (see glue_sm80.cuh); km: a bool [B][L] key mask or an empty tensor
 void bias_pack(torch::Tensor in, torch::Tensor km, torch::Tensor out, int64_t L, int64_t Lp, int64_t H, double scale, double fill) {
   TORCH_CHECK(in.is_cuda() && (in.scalar_type() == at::kBFloat16 || in.scalar_type() == at::kFloat) && in.is_contiguous() && in.dim() == 3 && in.size(1) == L && in.size(2) == L,
               "bias_pack: in [P, L, L] contiguous bf16 / fp32");

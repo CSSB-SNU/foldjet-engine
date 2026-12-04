@@ -101,8 +101,9 @@ NOT_WEIGHT_DERIVED = {
     "kernels/integrations/pwa_fp8_train.py:_WS": "constant w scale per device",
     "kernels/integrations/pwa_fp8_train.py:_OVF": "FP8 training overflow count per device",
     "kernels/integrations/pwa_fp8_train.py:_EXT": "extensions",
-    # the opt-in FP8 routes of TriAttn / TriMul / Transition: static e4m3 scales calibrated from activations (keyed by a weight's address, dropped
-    # when it is freed; rescale_all updates them in place), per-device overflow flags, gate tables and cuBLASLt algorithm picks -- not weight forms
+    # the opt-in FP8 routes of TriAttn / TriMul / Transition: static e4m3 scales calibrated from activations (keyed by a weight's address,
+    # dropped when it is freed; rescale_all updates them in place), per-device
+    # overflow flags, gate tables and cuBLASLt algorithm picks -- not weight forms
     "kernels/triangle_attention/cuda/h100_sm90.py:_QK_AUTO": "FP8 q / k scales per site calibrated from activations",
     "kernels/triangle_attention/cuda/h100_sm90.py:_QK_INV": "the front's multipliers of the FP8 q / k scales",
     "kernels/triangle_attention/cuda/h100_sm90.py:_OVF": "FP8 V saturation flags per device",
@@ -329,8 +330,8 @@ def test_instance_cache_attributes_cleared():
 
 
 def test_refresh_records_a_capture_read_and_rewrites_in_place(monkeypatch):
-    """R26 on the CPU (the capture faked): a hit served to a capture under ``static_inputs()`` is recorded with its build; a refresh writes the
-    build from the input's current contents into the recorded table (same storage); a changed weight raises ``StaleStaticInputs``."""
+    """R26 on the CPU (the capture faked): a hit served to a capture under ``static_inputs()`` is recorded with its build; a refresh writes
+    the build from the input's current contents into the recorded table (same storage); a changed weight raises ``StaleStaticInputs``."""
     store = _capture.weight_cache("test_capture_api.refresh")
     try:
         owner = torch.nn.Linear(2, 2)

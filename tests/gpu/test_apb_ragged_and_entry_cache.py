@@ -6,9 +6,9 @@ block of the padded bias planes (``apb.pair_bias_padded``) instead of ``F.pad``-
 the output is bitwise the padded-pair flow's (the 3.0.0 flow, run here through ``_reads_ragged`` switched off), for B = 1 and the batched
 H100 path, with and without a key mask / extra_pair_bias, every d_pair the pair pass takes.
 
-Entry cache: ``MasterEntryCast`` rounds fp32 ``cond`` / ``pair`` to bf16 at the entry; a sampler's steps pass the same tensors, so the bf16 form
-is cached per tensor (``kernels._capture.hoisted_table``): a hit while the tensor is unchanged, a new form when it is written in place, no cache
-for a tensor the autograd records.
+Entry cache: ``MasterEntryCast`` rounds fp32 ``cond`` / ``pair`` to bf16 at the entry; a sampler's steps pass the same tensors, so the bf16
+form is cached per tensor (``kernels._capture.hoisted_table``): a hit while the tensor is unchanged, a new form when it is written in place,
+no cache for a tensor the autograd records.
 """
 
 from __future__ import annotations

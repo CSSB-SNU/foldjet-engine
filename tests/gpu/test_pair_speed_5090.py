@@ -1,5 +1,6 @@
-"""RTX 5090 (sm_120a), s5090/pair-speed (and s5090/four: the RF3 D 128 split front): the D 256 triangle-attention front without constant columns (K = 256, the LayerNorm shift in the GEMM bias),
-the persistent TokenPairInit forward and the Chai-1 outer-product products at S >= 1024 keep the old outputs (the shift's one bf16 rounding aside)."""
+"""RTX 5090 (sm_120a), s5090/pair-speed (and s5090/four: the RF3 D 128 split front): the D 256 triangle-attention front without constant
+columns (K = 256, the LayerNorm shift in the GEMM bias), the persistent TokenPairInit forward and the Chai-1 outer-product products at S >=
+1024 keep the old outputs (the shift's one bf16 rounding aside)."""
 
 import copy
 
@@ -38,7 +39,8 @@ def test_bare_front_matches_padded_front(cls, length: int, monkeypatch: pytest.M
         padded = _run(module, inputs, "cuda")
     ref = _run(module, inputs, "pytorch")
     scale = ref.abs().max().item()
-    # the bare form differs from the padded one by the shift's single bf16 rounding; both stay inside the accuracy standard against the reference
+    # the bare form differs from the padded one by the shift's single bf16
+    # rounding; both stay inside the accuracy standard against the reference
     assert (bare - padded).abs().max().item() <= 8e-3 * scale
     assert (bare - ref).abs().max().item() <= max((padded - ref).abs().max().item(), 8e-3 * scale)
 
@@ -81,8 +83,9 @@ def test_rf3_gate_bias_folded_into_the_front_shift(length: int, monkeypatch: pyt
 @pytest.mark.parametrize("starting", [True, False])
 @pytest.mark.parametrize("length", [128, 384])
 def test_rf3_d128_front_split_into_two_gemms(length: int, starting: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """s5090/four: inference at D 128 with four 32-channel heads runs q | k | v | g (N 512) and the bias heads (N 8) as two GEMMs on ``ln_rows``' padded rows
-    (K = 128): within the bf16 rounding of the folded shift of the single K = 136 / N = 520 GEMM, and no further from the reference than it."""
+    """s5090/four: inference at D 128 with four 32-channel heads runs q | k | v | g (N 512) and the bias heads (N 8) as two GEMMs on
+    ``ln_rows``' padded rows (K = 128): within the bf16 rounding of the folded shift of
+    the single K = 136 / N = 520 GEMM, and no further from the reference than it."""
     from foldjet_engine.modules import TriangleAttentionRF3
 
     module = TriangleAttentionRF3(d_pair=128, n_head=4, starting=starting, p_drop=0.0, master_weights=True).cuda().float()

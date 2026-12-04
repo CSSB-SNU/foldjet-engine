@@ -26,8 +26,9 @@ C = 256
 NBLK = 192  # pair slices of the table-gradient kernel (fixed)
 RB = 8  # rows of pairs per program of the backward row kernel (one partial per program)
 #: B200 (capability (10, 0)) only: rows of pairs per program of the backward row kernel by (most rows B * n, RB); None: RB everywhere.
-#: 2026-11-17 (measurer timing, fp32 training, RB 8 / 1 / 2 / 4, us): L128 S1 511 / 162 / 198 / 299, S5 616 / 450 / 376 / 444; L256 S1 1003 / 332 /
-#: 391 / 584, S5 1492 / 1209 / 1207 / 1116; L384 S1 1560 / 604 / 676 / 928, S5 2499 / 2362 / 2154 / 2078 (RB 8: 16 - 48 programs at S1)
+#: measured (measurer timing, fp32 training, RB 8 / 1 / 2 / 4, us): L128 S1 511 / 162 / 198 / 299, S5 616 / 450 / 376 / 444;
+#: L256 S1 1003 / 332 / 391 / 584, S5 1492 / 1209 / 1207 / 1116; L384 S1 1560 / 604 / 676 / 928, S5 2499 / 2362 / 2154 / 2078
+#: (RB 8: 16 - 48 programs at S1)
 RB_B200: tuple | None = ((384, 1), (640, 2), (1 << 30, 4))
 DX_CHUNK_BYTES = 1 << 29  # scratch for d(table sum): at most this many bytes of pairs at a time
 _HAS_SC = 1 << 24
@@ -335,5 +336,6 @@ def portable_backward(tbl, lnw, lnb, gamma, bins, dout, nS, nX, eps1, eps2):
     dtbl = _reduce(tpart, 1, nchunk * NBLK, NT * C, NT * C, 0, key).view(NT, C)
     dgb = _reduce(part, B, nrb, 512, 1024, 0, key)
     dl = _reduce(part, 1, B * nrb, 512, 1024, 512, key)
-    # clones: for a short sequence (one row block) _reduce returns a view of ``part``, and a custom op must not return outputs that alias each other
+    # clones: for a short sequence (one row block) _reduce returns a view of ``part``, and a custom op must not return outputs that alias
+    # each other
     return dtbl.clone(), dl[0, :C].clone(), dl[0, C:].clone(), dgb[:, :C].clone(), dgb[:, C:].clone()

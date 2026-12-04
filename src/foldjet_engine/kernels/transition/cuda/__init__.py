@@ -15,11 +15,14 @@ def transition_sm90a(x, ln_weight, ln_bias, wa, wb, ws, eps, n, fp8=True):
     from . import fused_generic_sm90a, fused_sm90a, fused_wide_sm90a
 
     training = torch.is_grad_enabled() and any(t.requires_grad for t in (x, ln_weight, wa, wb, ws))
-    if x.dtype is torch.float32 and not fused_generic_sm90a._tf32_allowed():  # fp32 with TF32 off = IEEE products: the engine's IEEE fp32 CUDA chain (kernels/ieee_f32: FFMA GEMMs, fused SwiGLU / residual / SwiGLU-backward epilogues, LayerNorm row kernels), forward and backward
+    # fp32 with TF32 off = IEEE products: the engine's IEEE fp32 CUDA chain (kernels/ieee_f32: FFMA GEMMs, fused SwiGLU / residual /
+    # SwiGLU-backward epilogues, LayerNorm row kernels), forward and backward
+    if x.dtype is torch.float32 and not fused_generic_sm90a._tf32_allowed():
         from foldjet_engine.kernels import ieee_f32
 
         f = torch.float32
-        w = [t.to(f) for t in (ln_weight, ln_bias, wa, wb, ws)]  # a cast stays in autograd: a bf16 master's gradient comes back in its dtype
+        # a cast stays in autograd: a bf16 master's gradient comes back in its dtype
+        w = [t.to(f) for t in (ln_weight, ln_bias, wa, wb, ws)]
         if not ieee_f32.supported_transition(x, w[2], w[4], hopper=True):
             return None
         return ieee_f32.transition_ieee(x, w[0].contiguous(), w[1].contiguous(), w[2].contiguous(), w[3].contiguous(), w[4].contiguous(), float(eps))
@@ -53,11 +56,13 @@ def transition_sm80(x, ln_weight, ln_bias, wa, wb, ws, eps, fp8=True):
     from . import fused_fwd_sm80, fused_sm80, fused_wide_sm80
     from ..._sm120_builds import is_sm120
 
-    if x.dtype is torch.float32 and not fused_wide_sm80.tf32_allowed():  # fp32 with TF32 off: IEEE fp32 products, the engine's own fp32 kernels (kernels/ieee_f32)
+    # fp32 with TF32 off: IEEE fp32 products, the engine's own fp32 kernels (kernels/ieee_f32)
+    if x.dtype is torch.float32 and not fused_wide_sm80.tf32_allowed():
         from foldjet_engine.kernels import ieee_f32
 
         f = torch.float32
-        w = [t.to(f) for t in (ln_weight, ln_bias, wa, wb, ws)]  # a cast stays in autograd: a bf16 master's gradient comes back in its dtype
+        # a cast stays in autograd: a bf16 master's gradient comes back in its dtype
+        w = [t.to(f) for t in (ln_weight, ln_bias, wa, wb, ws)]
         if not ieee_f32.supported_transition(x, w[2], w[4]):
             return None
         return ieee_f32.transition_ieee(x, w[0].contiguous(), w[1].contiguous(), w[2].contiguous(), w[3].contiguous(), w[4].contiguous(), float(eps))
@@ -65,13 +70,15 @@ def transition_sm80(x, ln_weight, ln_bias, wa, wb, ws, eps, fp8=True):
     rows = x.numel() // x.shape[-1] if x.dim() else 0
     limit = fused_fwd_sm80.max_rows(x.device, x.dtype)
     grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, ln_weight, ln_bias, wa, wb, ws))
-    if fp8 and not grad and x.dtype is torch.bfloat16:  # the RTX 5090 e4m3 route (fp8.SM120_ROUTES slot; explicit FOLDJET_ENGINE_TRANSITION_FP8 only, not in safe: fp8.SM120_PRESET_EXCLUDED)
+    # the RTX 5090 e4m3 route (fp8.SM120_ROUTES slot; explicit FOLDJET_ENGINE_TRANSITION_FP8 only, not in safe: fp8.SM120_PRESET_EXCLUDED)
+    if fp8 and not grad and x.dtype is torch.bfloat16:
         from . import fp8_sm120
 
         if fp8_sm120.POLICY is not None and fp8_sm120.serves(x, wa, ws):
             return fp8_sm120.inference(x, ln_weight, ln_bias, wa, wb, ws, eps)
     if x.dtype is torch.bfloat16 and not grad and is_sm120(x.device) and not fused_fwd_sm80.supports(x.shape[-1], wa.shape[0]):
-        # RTX 5090 inference of the wide chain (D 256 and up; the D 64 / 128 one-kernel forward takes any row count in one launch): no call past the rows the 64-row tile
+        # RTX 5090 inference of the wide chain (D 256 and up; the D 64 / 128 one-kernel forward takes any row count in one launch): no call
+        # past the rows the 64-row tile
         # configs take (fused_wide_sm80._rows64_ok): a 4 M-row call (L 2048 pair) ran the 128-row tiles, 8-10 % slower
         limit = min(limit, fused_wide_sm80.SM120_INFER_MAX_ROWS)
     if rows > limit and not grad:
@@ -79,7 +86,8 @@ def transition_sm80(x, ln_weight, ln_bias, wa, wb, ws, eps, fp8=True):
         # Training past it is refused by modules.Transition (the backward would need the same split of its weight-gradient sums).
         flat = x.reshape(-1, x.shape[-1]).contiguous()
         d, h = x.shape[-1], wa.shape[0]
-        # balanced blocks of whole 256-row tiles (no short tail block), each written into its rows of one output: the wide chain's hand squeeze
+        # balanced blocks of whole 256-row tiles (no short tail block), each written into its rows of one output: the wide chain's hand
+        # squeeze
         # writes there directly (no join copy: at 2976^2 rows of D 384 the copy was 8 % of the call)
         nblk = -(-rows // limit)
         per = -(-rows // nblk)
@@ -290,8 +298,10 @@ def prebuild(target, rows):
         if any(d in fp8_sm100a.WIDTHS and d % 128 == 0 and "eval" in m for (d, _n), m in half.items()):
             yield ft.partial(fused_sm100a.build_cubins, "fp8", fp8_sm100a._specs())
     elif target.arch == "sm80":
-        # A100 (transition_sm80): fused_sm80 at D 128 / n 4 with bf16 weights, the wide extension at every other width (and as fused_sm80's small-row path), its
-        # one-kernel forward / backward builds (fused_fwd_sm80 / fused_bwd_sm80: (D, H) in their SHAPES) and the fp32-master cast; bf16 rows, and the float32 rows on the wide extension
+        # A100 (transition_sm80): fused_sm80 at D 128 / n 4 with bf16 weights, the wide extension at every other width (and as fused_sm80's
+        # small-row path), its
+        # one-kernel forward / backward builds (fused_fwd_sm80 / fused_bwd_sm80: (D, H) in their SHAPES) and the fp32-master cast; bf16
+        # rows, and the float32 rows on the wide extension
         from . import fused_bwd_sm80, fused_fwd_sm80, fused_sm80, fused_wide_sm80, parameter_cast_sm80
 
         served = {k: v for k, v in half.items() if v and k[0] in fused_wide_sm80.WIDTHS}
@@ -302,7 +312,9 @@ def prebuild(target, rows):
 
             yield ieee_f32._ext_sm80
         f32 = any(dt == "float32" for (d, _n), v in shapes.items() if d in fused_wide_sm80.F32_WIDTHS for (dt, _m) in v)
-        if half.get((128, 4)):  # fused_sm80 takes bf16 weights and bf16 activations: the requirements rows carry only the master dtype, whose bf16-model twin (bf16 parameters, the AF3 bf16 model) reaches it at 256-row multiples from FUSED_MIN_ROWS
+        # fused_sm80 takes bf16 weights and bf16 activations: the requirements rows carry only the master dtype, whose bf16-model twin (bf16
+        # parameters, the AF3 bf16 model) reaches it at 256-row multiples from FUSED_MIN_ROWS
+        if half.get((128, 4)):
             yield fused_sm80._ext
         if served or f32:
             yield fused_wide_sm80._ext_sm80
@@ -312,8 +324,10 @@ def prebuild(target, rows):
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
             yield fused_bwd_sm80._ext_sm80
     elif target.arch == "sm120":
-        # GeForce RTX 5090 (transition_sm80 on sm_120a): the wide extension and the fp32-master cast built for sm_120a; fused_sm80 needs more shared
-        # memory than its 99 KB a block and is not served there (kernels/_sm120_builds.py); the one-kernel forward (fused_fwd_sm80) and backward
+        # GeForce RTX 5090 (transition_sm80 on sm_120a): the wide extension and the fp32-master cast built for sm_120a; fused_sm80 needs
+        # more shared
+        # memory than its 99 KB a block and is not served there (kernels/_sm120_builds.py); the one-kernel forward (fused_fwd_sm80) and
+        # backward
         # (fused_bwd_sm80) are, with their sm_120 tiles (a shallower weight ring; 32-row PW stages)
         from . import fused_bwd_sm80, fused_fwd_sm80, fused_wide_sm80, parameter_cast_sm80
 
@@ -330,7 +344,8 @@ def prebuild(target, rows):
             yield fused_fwd_sm80._ext_sm120
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
             yield fused_bwd_sm80._ext_sm120
-        # the e4m3 inference forward of the FP8 preset (fp8_sm120, fp8.SM120_ROUTES; docs/fp8.md "RTX 5090"): one extension, every (D, H) it serves
+        # the e4m3 inference forward of the FP8 preset (fp8_sm120, fp8.SM120_ROUTES; docs/fp8.md "RTX 5090"): one extension, every (D, H) it
+        # serves
         from . import fp8_sm120
 
         if any((d, d * n) in fp8_sm120.SHAPES and "eval" in modes for (d, n), modes in served.items()):

@@ -1,13 +1,14 @@
-// dw.cuh -- the weight gradients of the edge tail (and of the edge MLP) on the A100 (sm_80): dW_l[o][i] = sum_r G_l[r][o] A_l[r][i] over all rows, three matrices in one launch, plus the
-// column sums of G_l (the bias gradients) from a ones column of the same product.
+// dw.cuh -- the weight gradients of the edge tail (and of the edge MLP) on the A100 (sm_80): dW_l[o][i] = sum_r G_l[r][o] A_l[r][i] over
+// all rows, three matrices in one launch, plus the column sums of G_l (the bias gradients) from a ones column of the same product.
 //
 //   job 0: G = G3 (gradient of the third product), A = rn(gelu(hid))        -> dW3, db3
 //   job 1: G = G2,                                  A = rn(gelu(pre))        -> dW2, db2
 //   job 2: G = G1,                                  A = edge                 -> dW1e
 //
-// A CTA = 8 warps owns (job, row slab) and walks its slab in stages of 64 rows through a two-stage shared-memory ring (G tile by cp.async, A tile by cp.async, or by registers when
-// it needs the GELU).  Each warp owns a 32 x 64 block of the 128 x 128 result (A operand = the transposed G tile, B operand = the A tile, both by ldmatrix.trans) and the warps of the
-// first column half also run one extra n tile against a constant ones fragment, whose accumulator is the column sum of G.  Partial results of every (job, slab) go to a fp32 buffer,
+// A CTA = 8 warps owns (job, row slab) and walks its slab in stages of 64 rows through a two-stage shared-memory ring (G tile by cp.async,
+// A tile by cp.async, or by registers when it needs the GELU).  Each warp owns a 32 x 64 block of the 128 x 128 result (A operand = the
+// transposed G tile, B operand = the A tile, both by ldmatrix.trans) and the warps of the first column half also run one extra n tile
+// against a constant ones fragment, whose accumulator is the column sum of G.  Partial results of every (job, slab) go to a fp32 buffer,
 // summed in a fixed order by ``dw_finalize_kernel`` (no atomics: a replay is bit-identical).
 #pragma once
 #include "common.cuh"
@@ -24,8 +25,9 @@ struct DwParams {
 };
 
 constexpr int DW_STAGE = 2 * 64 * 256;     // G tile + A tile of 64 rows (256 B each)
-// GELU = the A operand is rn(gelu(a)) (the edge MLP: a = hid, x): two stages, the next A tile in registers until it is activated.  Otherwise (the edge tail: the chain kernel saved the
-// GELU outputs) the A tiles are plain bf16 and every tile comes through a three-stage cp.async ring.
+// GELU = the A operand is rn(gelu(a)) (the edge MLP: a = hid, x): two stages, the next A tile in registers until it is activated.
+// Otherwise (the edge tail: the chain kernel saved the GELU outputs) the A tiles are plain bf16 and every tile comes through a three-stage
+// cp.async ring.
 constexpr int DW_SMEM_GELU = 2 * DW_STAGE, DW_SMEM_PLAIN = 3 * DW_STAGE;
 
 template <bool GELU>
@@ -42,7 +44,8 @@ __global__ void __launch_bounds__(256, 1) dw_kernel(const DwParams p) {
   const int nstage = row_hi > row_lo ? (row_hi - row_lo + 63) >> 6 : 0;
 
   const int wm = warp >> 1, wn = warp & 1;                         // 4 x 2 warps: o rows 32 wm .., i columns 64 wn ..
-  const int ar = (((lane >> 4) & 1) << 3) + (lane & 7), ag = (lane >> 3) & 1;      // A (transposed G tile) ldmatrix lane -> (k row, 8-column granule)
+  const int ar = (((lane >> 4) & 1) << 3) + (lane & 7), ag = (lane >> 3) & 1;      // A (transposed G tile) ldmatrix
+                                                                                   // lane -> (k row, 8-column granule)
   const int br = (((lane >> 3) & 1) << 3) + (lane & 7), bg = lane >> 4;            // B (A tile)
 
   float acc[2][8][4], accs[2][4];
@@ -53,7 +56,8 @@ __global__ void __launch_bounds__(256, 1) dw_kernel(const DwParams p) {
     accs[mt][0] = accs[mt][1] = accs[mt][2] = accs[mt][3] = 0.f;
   }
 
-  uint4 areg[4];                                                   // the A tile of the next stage, in registers until it is activated (GELU jobs)
+  uint4 areg[4];                                                   // the A tile of the next stage, in registers
+                                                                   // until it is activated (GELU jobs)
   auto issue = [&](int stage, int buf) {
     const int row0 = row_lo + stage * 64;
     const uint32_t gt = sb + buf * DW_STAGE, at = gt + 64 * 256;
@@ -87,7 +91,8 @@ __global__ void __launch_bounds__(256, 1) dw_kernel(const DwParams p) {
   if (GELU) {
     if (nstage > 0) { issue(0, 0); activate(0); }
   } else {
-    issue(0, 0);                                                   // the ring holds 2 stages in flight: a group per stage, empty ones past the end
+    issue(0, 0);                                                   // the ring holds 2 stages in flight: a
+                                                                   // group per stage, empty ones past the end
     issue(1, 1);
   }
   for (int s = 0; s < nstage; ++s) {
@@ -149,9 +154,10 @@ DEVI void store_cvt4(void* base, int fp32, size_t i, float4 v) {
   else *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(base) + i) = make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
 }
 
-// The sums over the slabs / CTAs, in a fixed order.  Region A (the weight gradients and the bias column sums): one thread per 4 consecutive outputs (coalesced), the slabs added in
-// increasing order, the loads unrolled.  Region B (the LayerNorm partials: 2 x 128 outputs, one partial per CTA of the chain kernel): one warp per 4 outputs, lane l adds the partials
-// l, l + 32, ... in increasing order and the 32 sums are combined by a butterfly (a fixed order), so no thread walks the ~100 partials alone.
+// The sums over the slabs / CTAs, in a fixed order.  Region A (the weight gradients and the bias column sums): one thread per 4 consecutive
+// outputs (coalesced), the slabs added in increasing order, the loads unrolled.  Region B (the LayerNorm partials: 2 x 128 outputs, one
+// partial per CTA of the chain kernel): one warp per 4 outputs, lane l adds the partials l, l + 32, ... in increasing order and the 32 sums
+// are combined by a butterfly (a fixed order), so no thread walks the ~100 partials alone.
 DEVI float4 butterfly_sum4(float4 s) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {

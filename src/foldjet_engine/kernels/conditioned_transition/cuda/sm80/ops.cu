@@ -1,4 +1,5 @@
-// ops.cu -- torch bindings of the A100 (sm_80) ConditionedTransition kernels (ct_rows.cuh).  Built on first use by kernels/conditioned_transition/cuda/sm80.py.
+// ops.cu -- torch bindings of the A100 (sm_80) ConditionedTransition kernels
+// (ct_rows.cuh).  Built on first use by kernels/conditioned_transition/cuda/sm80.py.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -115,13 +116,15 @@ void gate_res_bwd(at::Tensor dy, at::Tensor z, at::Tensor g, at::Tensor dz, at::
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------- atom width (128), bf16
+// ----------------------------------------------------------------------------------------------------------------------------
+// atom width (128), bf16
 void check_bf16_rows(const at::Tensor& t, const char* name, int64_t cols) {
   TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.dim() == 2 && t.size(1) == cols && t.scalar_type() == at::kBFloat16, name, ": a contiguous bf16 CUDA [rows, ", cols, "]");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": 16-byte aligned");
 }
 
-// y [M, 128] = x + sigmoid(cond Wsc^T + bsc) (silu(xa Wa^T) (xa Wb^T)) Ws^T; wab [512, 128] = [Wa; Wb], wd [128, 256] = Ws; x null: the update alone; zs [M, 128] = rn(z) when given
+// y [M, 128] = x + sigmoid(cond Wsc^T + bsc) (silu(xa Wa^T) (xa Wb^T)) Ws^T; wab [512, 128]
+// = [Wa; Wb], wd [128, 256] = Ws; x null: the update alone; zs [M, 128] = rn(z) when given
 void ct_atom_fwd(at::Tensor xa, c10::optional<at::Tensor> xin, at::Tensor cond, at::Tensor wab, at::Tensor wd, at::Tensor wsc, at::Tensor bsc, at::Tensor y,
                  c10::optional<at::Tensor> zs) {
   const int64_t M = xa.size(0), P = cond.size(0);
@@ -143,13 +146,15 @@ void ct_atom_fwd(at::Tensor xa, c10::optional<at::Tensor> xin, at::Tensor cond, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------- atom width (128), fp32 (TF32), inference
+// ----------------------------------------------------------------------------------------------------------------------------------
+// atom width (128), fp32 (TF32), inference
 void check_f32_rows(const at::Tensor& t, const char* name, int64_t cols) {
   TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.dim() == 2 && t.size(1) == cols && t.scalar_type() == at::kFloat, name, ": a contiguous fp32 CUDA [rows, ", cols, "]");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": 16-byte aligned");
 }
 
-// z [M, 128] = (silu(xa Wa^T) (xa Wb^T)) Ws^T on TF32 tensor cores (ct_atom_fwd_tf32.cuh); wab [512, 128] = TF32-rounded [Wa; Wb], wsp [128, 256] = the packed squeeze weight (sm80.py: pack_tf32)
+// z [M, 128] = (silu(xa Wa^T) (xa Wb^T)) Ws^T on TF32 tensor cores (ct_atom_fwd_tf32.cuh); wab [512,
+// 128] = TF32-rounded [Wa; Wb], wsp [128, 256] = the packed squeeze weight (sm80.py: pack_tf32)
 void ct_tail_tf32(at::Tensor xa, at::Tensor wab, at::Tensor wsp, at::Tensor z) {
   const int64_t M = xa.size(0);
   check_f32_rows(xa, "ct_tail_tf32 xa", 128);
@@ -182,7 +187,8 @@ void ct_gate_tf32(at::Tensor z, c10::optional<at::Tensor> xin, at::Tensor cond, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the backward's gate kernel (ct_atom_bwd.cuh): dz, dg, dcond2 [M, 128], hh [M, 256], dab [M, 512] bf16 and pbsc [grid, 128] fp32 (per-CTA partial column sums of dg; grid = ct_bwd_grid(M))
+// the backward's gate kernel (ct_atom_bwd.cuh): dz, dg, dcond2 [M, 128], hh [M, 256], dab [M,
+// 512] bf16 and pbsc [grid, 128] fp32 (per-CTA partial column sums of dg; grid = ct_bwd_grid(M))
 int64_t ct_bwd_grid(int64_t M) {
   const int sms = mw::sm_count();
   return std::max<int64_t>(1, std::min<int64_t>(((M + 15) / 16 + CtAtomBwdGateCfg<8>::NW - 1) / CtAtomBwdGateCfg<8>::NW, (int64_t)sms));

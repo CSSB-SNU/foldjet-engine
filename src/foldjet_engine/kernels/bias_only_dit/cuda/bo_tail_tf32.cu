@@ -15,16 +15,16 @@
 // (NC = 768 / CL) and hidden units [NH c, NH c + NH) of a, b, h (NH = 1536 / CL). A tile's activations are 384 KB fp32, a | b alone
 // 3072 accumulator columns, and A = 5, L768 gives only 30 tiles: one CTA per tile would not fit and would leave 118 SMs idle.
 //   CL = 8 (default): NC 96, NH 192; a | b in one pass. At most 15 clusters of 8 are resident (measured), so 16-30 tiles take two rounds.
-//   CL = 6 (round 5, for 16..22 tiles -- A = 5, L512: 20 tiles = 120 CTAs, ONE round instead of two at CL 8): NC 128, NH 256; TMEM
+//   CL = 6 (for 16..22 tiles -- A = 5, L512: 20 tiles = 120 CTAs, ONE round instead of two at CL 8): NC 128, NH 256; TMEM
 //          Y 128 + a | b 256 + Z 128 = 512, so a | b runs in TWO passes of 128 hidden units each, re-streaming xt from L2 (its W
 //          slots hold the pass's a and b rows: [128][32] + [128][32]); h is written by st.global through per-warp transpose tiles
 //          (its 8 own blocks do not fit the 6-slot ring) and z waits for the cluster's h before its first k-block.
 //
 // Exchanges inside the cluster: the LN statistics (1 KB per CTA, pushed into every peer's shared memory, Chan's combination); xt and
 // h, the next GEMM's full-K A operand, written by their owners to XT / H, then ONE release per exchange (stores complete,
-// fence.proxy.async.global, fence.acq_rel.cluster, CL relaxed remote arrivals on xtready / hready; CL 8: st.global, below); the A producer waits once
-// (acquire.cluster) and streams the operand from L2 like any TMA-fed GEMM. Round 1's DSMEM push ring (one round trip per k-block,
-// ~1.3 us each) was deleted.
+// fence.proxy.async.global, fence.acq_rel.cluster, CL relaxed remote arrivals on xtready / hready; CL 8: st.global, below); the A producer
+// waits once (acquire.cluster) and streams the operand from L2 like any TMA-fed GEMM. Round 1's DSMEM push ring (one round trip per
+// k-block, ~1.3 us each) was deleted.
 //
 // The A ring (NAR = 6 x 16 KB, [128 rows][32 fp32] SW128 boxes) carries one sequence (position i, slot i % 6):
 //   [0, NKA)             a k-blocks                         MMA, P1 (y)
@@ -42,7 +42,7 @@
 //   pair-packed W [768, K] -> P [(CL (K / 64) 2) NC, 32]:  P[((c (K / 64) + p) 2 + h) NC + n, k] = W[NC c + n, 64 p + 32 h + k]
 // H is BLOCKED k-block-major -- [row tile][48 k-blocks][128 rows][32], every k-block a contiguous 16 KB -- and the z GEMM's L2 h
 // blocks load TWO per TMA box (one 32-KB box into two adjacent ring slots; the second slot's afull completed by a plain arrive):
-// round 6, CL 8, L768: z's H stall 7.6 -> 3.7 us, the tile 50.3 -> 46.2 us. XT is row-major (row stride xstride). Deleted after
+// CL 8, L768: z's H stall 7.6 -> 3.7 us, the tile 50.3 -> 46.2 us. XT is row-major (row stride xstride). Deleted after
 // round 7's A/B (each lost at every L): row-major H, blocked XT with paired xt loads, the weight prefetch into L2.
 // Round 8 loaded x / gate1 / s2 / sh2 with per-thread ld.global while y ran (into a TMEM stash): the y GEMM's TMA intake collapsed
 // (a period 0.25 -> 0.96 us, Wo 0.57 -> 2.4 us per pair; tile 46.3 -> 66.7 us at L768) -- reverted: they come through the ring.

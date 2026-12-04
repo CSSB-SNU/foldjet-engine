@@ -20,7 +20,8 @@
 // alternate strictly between the row threads and the MMA warp; accfull / infull / xcfree / ofull / ofree are per buffer.
 // Threads as qkvg_fwd2: warp 0 TMA loads (one per lane), warp 1 MMAs, warp 2 TMA stores (one per lane), warps 4 - 11 one channel per
 // thread (warpgroup wg: rows 16 wg .. for a / x; the epilogue: warpgroup 0 -> Q, V, warpgroup 1 -> K, G, warp = head).
-// TMEM (512 columns): Wmod units at 0 / 64; accumulator set b at 128 + 128 b (projection p at + 32 p); shift_a at 384, scale_a at 416; Wg at 448.
+// TMEM (512 columns): Wmod units at 0 / 64; accumulator set b at 128 + 128
+// b (projection p at + 32 p); shift_a at 384, scale_a at 416; Wg at 448.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -34,7 +35,8 @@ constexpr int C = 128, H = 4, D = 32, AT = 32;
 constexpr int KBLK = 4096;                                                 // [32 rows][64] bf16, SW128
 constexpr int T_ = 2 * KBLK;                                               // [32][128] row-major tile (8 KB)
 constexpr int UNIT = 32768;                                                // one [128][128] bf16 weight unit: K-major SW64 [128][32] atoms
-// W (4 units) | output staging: Q | K | V (head-major: 4 heads x [32][32], SW64) | G (row-major) | 2 input stages: q -> x | c -> a | 4 x (cos | sin)
+// W (4 units) | output staging: Q | K | V (head-major: 4 heads x [32][32],
+// SW64) | G (row-major) | 2 input stages: q -> x | c -> a | 4 x (cos | sin)
 constexpr int O_W = 0, O_HQ = 4 * UNIT, O_IN = O_HQ + 4 * T_;
 constexpr int I_X = 0, I_CT = T_, ISTG = 2 * T_, NCS = 4, CSTG = 2 * AT * 64, O_CSN = O_IN + 2 * ISTG;   // cos | sin: NCS buffers of 4 KB
 constexpr int O_RED = O_CSN + NCS * CSTG, O_RS = O_RED + 2 * 4 * 16 * 4, O_RR = O_RS + 2 * 16 * 4, O_BAR = O_RR + 2 * 4 * 32 * 4;
@@ -227,7 +229,8 @@ swa_qkvg_fwd3_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
     float* red = reinterpret_cast<float*>(sm + O_RED);                     // [2 wg][4 warps][16 rows]
     float* rsv = reinterpret_cast<float*>(sm + O_RS);                      // [2 wg][16 rows] rstd
     float* rrv = reinterpret_cast<float*>(sm + O_RR);                      // [2 wg][4 warps (heads)][32 rows] head-RMS factor
-    const uint32_t tl = tmem + (lb << 16) + 16 * wg;                       // this thread's lane (channel), the warpgroup's 16 columns (rows)
+    const uint32_t tl = tmem + (lb << 16) + 16 * wg;                       // this thread's lane (channel), the
+                                                                           // warpgroup's 16 columns (rows)
     const bool lead = qw == 0 && lane == 0;
     auto xphase = [&](int T) {
       const uint32_t st = su + O_IN + (T & 1) * ISTG;

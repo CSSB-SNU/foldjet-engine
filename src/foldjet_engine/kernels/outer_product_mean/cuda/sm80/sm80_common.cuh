@@ -6,7 +6,8 @@
 
 #define DEVI __device__ __forceinline__
 
-// the dynamic shared memory a block may use: 163 KiB on the A100; 99 KiB on the RTX 5090 (MWE_SM120: the sm_120a build of these sources, kernels/_msa_card.py)
+// the dynamic shared memory a block may use: 163 KiB on the A100; 99 KiB on the
+// RTX 5090 (MWE_SM120: the sm_120a build of these sources, kernels/_msa_card.py)
 #ifdef MWE_SM120
 #define MWE_SMEM_MAX 101376
 #else
@@ -83,8 +84,8 @@ DEVI float quad_sum(float v) {                       // the four lanes of an mma
   return v;
 }
 
-// rows of 64 bytes (4 chunks of 16 B): the chunk is XORed with (row >> 1) & 3, so that the eight rows an mma fragment store touches (lanes = row g, word q) land on 32
-// distinct banks, and a 16-byte row read by consecutive rows is conflict free
+// rows of 64 bytes (4 chunks of 16 B): the chunk is XORed with (row >> 1) & 3, so that the eight rows an mma fragment store touches (lanes
+// = row g, word q) land on 32 distinct banks, and a 16-byte row read by consecutive rows is conflict free
 DEVI uint32_t swz64(uint32_t row, uint32_t chunk) { return row * 64u + (((chunk ^ (row >> 1)) & 3u) << 4); }
 
 // byte offset of 16-byte chunk `chunk` of row `row` in a tile of 128-byte rows (8 chunks), chunk ^ (row & 7): the eight rows of an ldmatrix

@@ -1,4 +1,5 @@
-# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false, reportOptionalIterable=false, reportArgumentType=false, reportGeneralTypeIssues=false, reportPrivateImportUsage=false
+# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false, reportOptionalIterable=false, reportArgumentType=false,
+# reportGeneralTypeIssues=false, reportPrivateImportUsage=false
 """S90: Transition TRAINING on the B200 reads no uninitialised memory.
 
 One training step (y, dx, every parameter gradient) is compared bitwise

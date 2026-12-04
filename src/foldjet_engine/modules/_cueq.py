@@ -1,8 +1,8 @@
 """Loader of NVIDIA cuEquivariance (the ``"cueq"`` backend of the shared modules): ``cuequivariance_torch`` + ``cuequivariance_ops_torch``.
 
 The adapters call the public ops ``cuequivariance_torch.triangle_multiplicative_update`` / ``triangle_attention``. Both ops run their own
-PyTorch formula for some calls (short sequences, head widths their kernels do not take): the modules' ``_supports_cueq`` refuse exactly those
-calls, reading the library's own thresholds (:func:`ops`), so a ``"cueq"`` forward is always a cuEquivariance kernel.
+PyTorch formula for some calls (short sequences, head widths their kernels do not take): the modules' ``_supports_cueq`` refuse exactly
+those calls, reading the library's own thresholds (:func:`ops`), so a ``"cueq"`` forward is always a cuEquivariance kernel.
 
 :func:`unavailable` says why the library cannot be used (``None`` when it can): not installed, another major / minor version than the one
 these adapters were written against, or not an H100 (the device the adapters are verified on).

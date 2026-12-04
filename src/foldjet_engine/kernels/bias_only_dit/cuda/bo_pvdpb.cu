@@ -12,9 +12,9 @@
 //
 // Sync protocol. Each body keeps its own file's protocol unchanged (its mbarriers, its TMEM allocation and dealloc, its exit), all
 // inside its own CTA. Programmatic dependent launch: the launch may start before the previous kernel ends (the
-// tail's last launch triggers early); every thread runs griddepcontrol.wait before its body (do, dd and the tail's other outputs complete and visible).
-// No launch_dependents: the next kernel (the dxa GEMM, cuBLAS) waits for this one to finish. Shared memory: the larger of the two
-// bodies' layouts, each laid out from the dynamic base by its own file.
+// tail's last launch triggers early); every thread runs griddepcontrol.wait before its body (do, dd and the tail's other outputs complete
+// and visible). No launch_dependents: the next kernel (the dxa GEMM, cuBLAS) waits for this one to finish. Shared memory: the larger of the
+// two bodies' layouts, each laid out from the dynamic base by its own file.
 // The bodies' sources are included here: the host passes a hash of them (-DSRC_HASH) so the cubin cache rebuilds when they change.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"

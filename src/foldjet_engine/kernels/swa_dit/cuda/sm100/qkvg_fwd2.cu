@@ -3,9 +3,10 @@
 //   x = rn(RMS(q) (1 + scale_a) + shift_a);  p_{q,k,v,g} = x W_{q,k,v,g}^T;
 //   Q = rn(rope(rn(headRMS(rn(p_q)))))  (same for K);  V = rn(p_v);  G = rn(p_g)
 //   Q / K / V head-major [N, H, S, D]; G row-major [M, C]; optionally x, rn(p_q), rn(p_k) saved for the backward.
-// Structure (as ffn_fwd2.cu): 32-row tiles (SP = min(A, 8) augments x AT = 32 / SP atoms, AT <= ATM: 8 by default, 32 for A = 1 - 3); W = [Wq; Wk; Wv; Wg] (4 x 128 x 128) lives in
-// TMEM as the bf16 A operand (TMA into the idle stages, tcgen05.cp by the MMA warp); p^T = W_p x^T (M = 128 output channels, N = 32 rows)
-// into a double-buffered set of 4 accumulators, so tile T + 1's projections run under tile T's epilogue.
+// Structure (as ffn_fwd2.cu): 32-row tiles (SP = min(A, 8) augments x AT = 32 / SP atoms, AT <= ATM: 8 by default, 32 for A = 1 - 3); W =
+// [Wq; Wk; Wv; Wg] (4 x 128 x 128) lives in TMEM as the bf16 A operand (TMA into the idle stages, tcgen05.cp by the MMA warp); p^T = W_p
+// x^T (M = 128 output channels, N = 32 rows) into a double-buffered set of 4 accumulators, so tile T + 1's projections run under tile T's
+// epilogue.
 // Threads: x one channel per thread (rows 16 w .. per warpgroup; the row RMS by reduce-scatter + 4-warp exchange). Epilogue one output
 // channel per thread: warp q of a warpgroup is head q, so the per-head RMS is a warp sum (reduce-scatter, then the 32 row factors through
 // shared memory) and the RoPE partner d +- 16 is lane ^ 16; warpgroup 0 takes Q and V, warpgroup 1 K and G. Every output leaves through a
@@ -177,7 +178,8 @@ swa_qkvg_fwd2_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
     float* red = reinterpret_cast<float*>(sm + O_RED);                     // [2 wg][4 warps][16 rows]
     float* rsv = reinterpret_cast<float*>(sm + O_RS);                      // [2 wg][16 rows] rstd
     float* rrv = reinterpret_cast<float*>(sm + O_RR);                      // [2 wg][4 warps (heads)][32 rows] head-RMS factor
-    int mrow0[2];                                                          // first modulation row of kind k (0 shift_a, 1 scale_a) for channel c
+    int mrow0[2];                                                          // first modulation row of kind k (0
+                                                                           // shift_a, 1 scale_a) for channel c
     const uint32_t cq = (uint32_t)((c & 31) >> 2), cl4 = (uint32_t)(c & 3) * 4;
     auto xphase = [&](int T) {
       // x = rn(RMS(q) (1 + scale_a) + shift_a) over rows 16 wg .. of the tile, one channel per thread -> x staging (row-major)

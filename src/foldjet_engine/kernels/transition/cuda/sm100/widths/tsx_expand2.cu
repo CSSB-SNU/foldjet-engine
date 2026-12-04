@@ -4,11 +4,11 @@
 // products (cta_group::2): CTA r holds rows [64 r, 64 r + 64) of the tile's xn and its own B half [Wa_r; Wb_r] (UH rows each, units
 // [h0, h0 + UH)), and receives in its tensor memory its 64 rows of the WHOLE product [a_0 | b_0 | a_1 | b_1], folded over the 128 lanes
 // (measured with tsx_pairtest.cu). So each SM takes half the tile's xn and half the pair's weights, and its accumulator is complete over K:
-// no K split, no partial exchange (tsx_expand.cu -DSK=2 spends ~1 us of a [1, 128, 768] call exchanging partials in distributed shared memory).
-// The weight K-blocks are loaded before griddepcontrol.wait (parameters), lane s of the producer warp issuing ring stage s.
-// -DFOLD=1 (N5): the LayerNorm folded into this kernel (no tsx_ln launch; the pair-chain analogue of tsx_expand.cu -DFOLD): the RAW x is the
-// A operand (resident, 64 rows a CTA, one barrier a K-block), Wp = bf16(W gamma) the B operand (its own ring), the row statistics come from
-// the x tile in shared memory as its K-blocks land (shifted single pass), and the epilogue applies the rank-1 terms in fp32:
+// no K split, no partial exchange (tsx_expand.cu -DSK=2 spends ~1 us of a [1, 128, 768] call exchanging partials in distributed shared
+// memory). The weight K-blocks are loaded before griddepcontrol.wait (parameters), lane s of the producer warp issuing ring stage s.
+// -DFOLD=1 (N5): the LayerNorm folded into this kernel (no tsx_ln launch; the pair-chain analogue of tsx_expand.cu -DFOLD): the RAW x is
+// the A operand (resident, 64 rows a CTA, one barrier a K-block), Wp = bf16(W gamma) the B operand (its own ring), the row statistics come
+// from the x tile in shared memory as its K-blocks land (shifted single pass), and the epilogue applies the rank-1 terms in fp32:
 // a = rs (acc - mean u_n) + v_n with u_n = sum_k Wp_nk and v_n = sum_k beta_k W_nk (aug [H][4] fp32 = u_a v_a u_b v_b: a weight form).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
@@ -28,10 +28,12 @@ using namespace s100;
 #define FOLD 0
 #endif
 #ifndef SIGT
-#define SIGT 1                                                  // FOLD epilogue: packed f32x2 + the one-MUFU tanh sigmoid (tsx_expand.cu keeps sigmoid_kit)
+#define SIGT 1                                                  // FOLD epilogue: packed f32x2 + the one-MUFU tanh
+                                                                // sigmoid (tsx_expand.cu keeps sigmoid_kit)
 #endif
 #ifndef FABL
-#define FABL 0                                                  // timing ablations of the fold (wrong results): 1 no peer relay, 2 no statistics pass
+#define FABL 0                                                  // timing ablations of the fold (wrong results):
+                                                                // 1 no peer relay, 2 no statistics pass
 #endif
 constexpr int D_ = DIM, H_ = HID, ROWS = 128, HR = 64, NKB = D_ / 64, NP = H_ / (2 * UH);
 static_assert((UH == 16 || UH == 32 || UH == 64) && H_ % (2 * UH) == 0 && D_ % 64 == 0, "16- / 32- / 64-unit halves, whole K-blocks");
@@ -59,7 +61,7 @@ constexpr int O_A = 0, O_W = STG * AST, O_BAR = O_W + STG * WST, SMEM_BYTES = O_
 static_assert(SMEM_BYTES <= 232448, "shared memory budget");
 constexpr uint32_t TCOLS = 2 * UH < 32 ? 32 : 2 * UH;
 #ifndef H16
-#define H16 0                                                   // part 17: fp32 inference on the fp16 tensor cores (tsx_expand.cu -DH16's
+#define H16 0                                                   // fp32 inference on the fp16 tensor cores (tsx_expand.cu -DH16's
 #endif                                                          // scheme: xn / Wa16 / Wb16 fp16, [a | b] sc[1], h = fp16(silu(a) b sc[2]))
 static_assert(!(FOLD && H16), "the fold is the bf16 chain's");
 #if H16
@@ -133,9 +135,11 @@ transition_sx_expand2(const __grid_constant__ CUtensorMap mxn, const __grid_cons
     fence_barrier_init();
     prefetch_map(&mxn); prefetch_map(&mwa); prefetch_map(&mwb);
 #if FOLD
-    if (!(FABL & 4))                                           // x is produced by the launch before this one: only an L2 prefetch is legal before griddepcontrol.wait
+    if (!(FABL & 4))                                           // x is produced by the launch before this one: only
+                                                               // an L2 prefetch is legal before griddepcontrol.wait
       asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(xg + (size_t)arow * (D_ * 2)), "r"(HR * D_ * 2) : "memory");
-    mbar_expect_tx(&B.augfull, AUGB);                          // the pair's unit rows of the rank-1 terms (a weight form, not produced by an earlier launch)
+    mbar_expect_tx(&B.augfull, AUGB);                          // the pair's unit rows of the rank-1 terms (a
+                                                               // weight form, not produced by an earlier launch)
     bulk_g2s(su + O_AUG, aug + (size_t)(j * 2 * UH) * 4, AUGB, &B.augfull);
 #endif
   }
@@ -146,7 +150,8 @@ transition_sx_expand2(const __grid_constant__ CUtensorMap mxn, const __grid_cons
   tc_fence_after();
   const uint32_t tmem = B.tmem;
 #if FOLD
-  // the interleaved Wp ([H / UH][Wa_c; Wb_c: 2 UH rows][D], mwa; mwb unused): this CTA's [Wa_r; Wb_r] of K-blocks st KBX .. st KBX + KBX - 1 in ONE 3-D box
+  // the interleaved Wp ([H / UH][Wa_c; Wb_c: 2 UH rows][D], mwa; mwb unused): this
+  // CTA's [Wa_r; Wb_r] of K-blocks st KBX .. st KBX + KBX - 1 in ONE 3-D box
   auto load_w = [&](int st) { tma_load_3d_2sm(su + O_W + (st % STG) * WST, &mwa, &B.full[st % STG], 0, 2 * h0, st * KBX); };
 #else
   auto load_w = [&](int st) {                                  // ring stage st % STG: the weights of K-blocks st KBX .. st KBX + KBX - 1
@@ -159,17 +164,20 @@ transition_sx_expand2(const __grid_constant__ CUtensorMap mxn, const __grid_cons
   };
 #endif
 #if FOLD
-  if (warp == 0 && lane < STG) {                               // the weights of ring stage `lane` (they do not depend on the previous launch)
+  if (warp == 0 && lane < STG) {                               // the weights of ring stage `lane` (they
+                                                               // do not depend on the previous launch)
     if (leader) mbar_expect_tx(&B.full[lane], 2 * WST);
     load_w(lane);
   }
   pdl_wait();                                                  // x is complete and visible
   if (tid == 0) TSX_ST(1);
   pdl_launch();
-  if (warp == 3 && lane < NS) {                                // the resident x tile: stage `lane` (KBX K-blocks, one 3-D box), the leader's barrier counts both CTAs' bytes
+  if (warp == 3 && lane < NS) {                                // the resident x tile: stage `lane` (KBX K-blocks, one
+                                                               // 3-D box), the leader's barrier counts both CTAs' bytes
     if (leader) mbar_expect_tx(&B.xfull[lane], 2 * AST);
     load_a(su + O_A + lane * AST, &mxn, &B.xfull[lane], lane, arow);
-    if (leader) {                                              // the peer's threads cannot wait on the leader's barrier: tell it when K-block `lane` has landed
+    if (leader) {                                              // the peer's threads cannot wait on the leader's
+                                                               // barrier: tell it when K-block `lane` has landed
       mbar_wait(&B.xfull[lane], 0);
       if (!(FABL & 1)) mbar_arrive_remote(&B.xready[lane], 1);
     }
@@ -246,9 +254,9 @@ transition_sx_expand2(const __grid_constant__ CUtensorMap mxn, const __grid_cons
     const float s1 = __ldg(sc + 1), s2 = __ldg(sc + 2);
 #endif
 #if FOLD
-    // statistics of row r (of this CTA's 64) from the raw x tile in shared memory as its K-blocks land: shifted single pass (shift = the row's
-    // first element: sum (x - s), sum (x - s)^2), the two halves of the K-blocks on warps 4-5 + 6-7 (threads 0-63 / 64-127 of warps 4-7),
-    // exchanged through shared memory. The peer reads its x through the leader's relay (xready), the leader through xfull.
+    // statistics of row r (of this CTA's 64) from the raw x tile in shared memory as its K-blocks land: shifted single pass (shift = the
+    // row's first element: sum (x - s), sum (x - s)^2), the two halves of the K-blocks on warps 4-5 + 6-7 (threads 0-63 / 64-127 of warps
+    // 4-7), exchanged through shared memory. The peer reads its x through the leader's relay (xready), the leader through xfull.
     float mean_ = 0.f, rs_ = 1.f;
     {
       auto xwait = [&](int kb) { if (leader) mbar_wait(&B.xfull[kb / KBX], 0); else if (!(FABL & 1)) mbar_wait_cl(&B.xready[kb / KBX], 0); };
@@ -313,7 +321,8 @@ transition_sx_expand2(const __grid_constant__ CUtensorMap mxn, const __grid_cons
         const int ui = (q >> 1) * UH + g * EC + cc + 2 * k;
         const uint4 c0 = lds128(su + O_AUG + ui * 16), c1 = lds128(su + O_AUG + ui * 16 + 16);
 #if SIGT
-        // packed fp32x2 arithmetic, the sigmoid through one MUFU op (0.5 tanh(a / 2) + 0.5: the epilogue's 16 K MUFU ops a CTA at the two-op form are ~0.5 us)
+        // packed fp32x2 arithmetic, the sigmoid through one MUFU op (0.5 tanh(a / 2)
+        // + 0.5: the epilogue's 16 K MUFU ops a CTA at the two-op form are ~0.5 us)
         const f2 ta = fma2(mk2(rs_, rs_), fma2(mk2(-mean_, -mean_), mk2u(c0.x, c1.x), mk2u(av[2 * k], av[2 * k + 1])), mk2u(c0.y, c1.y));
         const f2 tb = fma2(mk2(rs_, rs_), fma2(mk2(-mean_, -mean_), mk2u(c0.z, c1.z), mk2u(bv[2 * k], bv[2 * k + 1])), mk2u(c0.w, c1.w));
         const f2 h2 = mul2(mul2(ta, sigmoid2(ta)), tb);

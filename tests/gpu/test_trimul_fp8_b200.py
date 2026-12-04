@@ -1,5 +1,6 @@
-"""B200: the opt-in e4m3-plane TriMul chain (``b200_fp8``): accuracy against the float64 module (next to the bf16 default's), saturation / rescale through captured
-graphs, graph replay == eager, route statistics and gates, RoseTTAFold3's length factor, and the default route untouched (POLICY None = off)."""
+"""B200: the opt-in e4m3-plane TriMul chain (``b200_fp8``): accuracy against the float64 module (next to the bf16 default's), saturation /
+rescale through captured graphs, graph replay == eager, route statistics and gates,
+RoseTTAFold3's length factor, and the default route untouched (POLICY None = off)."""
 
 from __future__ import annotations
 
@@ -69,7 +70,8 @@ def f8():
 @pytest.mark.parametrize("d,kind", [(64, 1), (64, 0), (128, 1), (128, 2), (128, 0), (256, 1), (256, 0), (384, 2), (512, 1)])
 @pytest.mark.parametrize("n", [256, 384])
 def test_accuracy_against_float64(f8, d, kind, n):
-    """update error < 6 % of the update (the e4m3 storage error, 6x the bf16 floor) and < 7.5x the bf16 default's; no saturation, the route ran."""
+    """update error < 6 % of the update (the e4m3 storage error, 6x the bf16
+    floor) and < 7.5x the bf16 default's; no saturation, the route ran."""
     m = _make(d, kind)
     torch.manual_seed(3)
     x = torch.randn(1, n, n, d, device="cuda").bfloat16()
@@ -90,7 +92,8 @@ def test_accuracy_against_float64(f8, d, kind, n):
 
 @pytest.mark.parametrize("xs,off", [(1e-3, 0.0), (40.0, 0.0), (1.0, 25.0), (40.0, 25.0)])
 def test_stress_inputs(f8, xs, off):
-    """large / small activations and offsets: finite output, error against float64 inside the e4m3 band (the scales come from the first call: the guard handles the rest)."""
+    """large / small activations and offsets: finite output, error against float64 inside
+    the e4m3 band (the scales come from the first call: the guard handles the rest)."""
     d, n = 128, 256
     m = _make(d, 1)
     torch.manual_seed(5)
@@ -107,12 +110,14 @@ def test_stress_inputs(f8, xs, off):
 
 
 def test_saturation_rescale_through_graph(f8):
-    """calibrate on a small input, replay a captured graph on a 60x larger one: the lazy guard reports a peak > 448, ``rescale_all`` (in place) fixes the SAME graph."""
+    """calibrate on a small input, replay a captured graph on a 60x larger one: the lazy
+    guard reports a peak > 448, ``rescale_all`` (in place) fixes the SAME graph."""
     d, n = 128, 256
     m = _make(d, 1)
     torch.manual_seed(1)
     x_small = torch.randn(1, n, n, d, device="cuda").bfloat16()
-    x_big = (torch.randn(1, n, n, d, device="cuda") * 60.0 + 3.0).bfloat16()  # (LN_in makes the planes scale invariant: the saturation is forced below)
+    # (LN_in makes the planes scale invariant: the saturation is forced below)
+    x_big = (torch.randn(1, n, n, d, device="cuda") * 60.0 + 3.0).bfloat16()
     f8.POLICY, f8.GUARD, f8._MINL_ENV = "calib", "lazy", "0"
     with torch.no_grad():
         m(x_small, None)
@@ -183,8 +188,10 @@ def test_default_untouched_and_gates(f8):
         f8.POLICY, f8.GUARD, f8._MINL_ENV = "calib", "lazy", "0"
         m(x, None)
         assert f8.serves(m, x, None, False)
-        assert not f8.serves(m, torch.zeros(1, 200, 200, d, device="cuda", dtype=torch.bfloat16), None, False)  # L / ceil128(L) < 0.9: ctr8 tile quantisation (L400 D256 measured +5 % slower)
-        assert f8.serves(m, torch.zeros(1, 1000, 1000, d, device="cuda", dtype=torch.bfloat16), None, False)  # L % 16 != 0 but 1000 / 1024: padded on the host
+        # L / ceil128(L) < 0.9: ctr8 tile quantisation (L400 D256 measured +5 % slower)
+        assert not f8.serves(m, torch.zeros(1, 200, 200, d, device="cuda", dtype=torch.bfloat16), None, False)
+        # L % 16 != 0 but 1000 / 1024: padded on the host
+        assert f8.serves(m, torch.zeros(1, 1000, 1000, d, device="cuda", dtype=torch.bfloat16), None, False)
         assert not f8.serves(m, x.float(), None, False)
         f8._MINL_ENV = None
         assert not f8.serves(m, x[:, :128, :128].contiguous(), None, False) or f8.MIN_L.get((128, 1), 256) <= 128
@@ -259,7 +266,8 @@ def test_hidden_twice_the_pair_width(f8, d, hid, kind, n):
 
 @pytest.mark.parametrize("d,kind,n", [(64, 0, 1008), (128, 1, 1000), (64, 2, 1000)])
 def test_any_length_padded_on_the_host(f8, d, kind, n):
-    """L % 16 != 0 (and L % 128 != 0): padded with masked tokens like the default route, ctr8's 3-D maps clip the tiles; accuracy as at the multiples of 128."""
+    """L % 16 != 0 (and L % 128 != 0): padded with masked tokens like the default
+    route, ctr8's 3-D maps clip the tiles; accuracy as at the multiples of 128."""
     m = _make(d, kind)
     torch.manual_seed(3)
     x = torch.randn(1, n, n, d, device="cuda").bfloat16()
@@ -289,7 +297,8 @@ def test_lengths_far_from_a_tile_multiple_keep_the_default(f8, n):
 
 
 def test_rf3_graph_follows_the_mask(f8):
-    """A captured RF3 call reads the real length from the mask at replay: after the mask changed, the replay is accurate without recalibration (the factor rides on csc)."""
+    """A captured RF3 call reads the real length from the mask at replay: after the mask changed, the replay is accurate without
+    recalibration (the factor rides on csc)."""
     d, n = 128, 256
     m = _make(d, 1, rf3=True)
     torch.manual_seed(2)
@@ -319,9 +328,11 @@ def test_rf3_graph_follows_the_mask(f8):
     assert f8.GUARD_STATS["calibrations"] == 1
 
 
-# ---------------------------------------------------------------------------------------------------- quiet-GPU gate re-measurement + wider sweeps (agent G)
+# ----------------------------------------------------------------------------------------------------
+# quiet-GPU gate re-measurement + wider sweeps (agent G)
 def test_remeasured_gates(f8):
-    """MIN_L after the quiet-GPU re-measurement (docs/b200/fp8.md): D384 serves from 128 (bidirectional) / 256, the D128 bidirectional block from 384; the default route unchanged below."""
+    """MIN_L after the quiet-GPU re-measurement (docs/b200/fp8.md): D384 serves from 128 (bidirectional) / 256, the D128 bidirectional block
+    from 384; the default route unchanged below."""
     assert f8.MIN_L[(384, 0)] == 128 and f8.MIN_L[(384, 1)] == 256 and f8.MIN_L[(384, 2)] == 256 and f8.MIN_L[(128, 0)] == 384
     m = _make(384, 1)
     x = torch.randn(1, 256, 256, 384, device="cuda").bfloat16()

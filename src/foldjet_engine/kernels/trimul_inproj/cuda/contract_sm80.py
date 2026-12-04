@@ -3,6 +3,7 @@
 On the A100 it is a candidate only (the callers keep cuBLAS there). On the GeForce RTX 5090 (the same source built for sm_120a) it is the
 contraction of the wide TriMul path (``sm80_wide``, forward and backward): cuBLAS picks 32 x 32 WMMA kernels for many of these batched
 plane shapes on sm_120 (2-3x off the tensor-core rate); the tile per (mode, channels, length) comes from ``SM120_TILES``."""
+# history: docs/version_history/kernels.trimul_inproj.cuda.contract_sm80.md
 
 import functools
 from pathlib import Path
@@ -44,9 +45,10 @@ def run(a, b, out, h, *, mode=-1, config=0, grid=0):
     (_ext120() if sm80.on_sm120() else _ext()).run(a, b, out, h, mode, config, grid)
 
 
-#: RTX 5090 (sm_120a): the measured tile (``contract_tuned.cu`` config) per (mode, channels, length); a shape that is not listed keeps cuBLAS
+#: RTX 5090 (sm_120a): the measured tile (``contract_tuned.cu`` config) per (mode, channels, length); a shape that is not listed keeps
+#: cuBLAS
 #: (``bench_contract``: own tile vs cuBLAS bmm, L2 flushed, median). Modes: 0 NT (out = a b^T), 1 TN (a^T b), 2 NN (a b).
-SM120_TILES: dict[tuple[int, int, int], int] = {  # 2026-11-12, every listed shape 1.0-3.0x faster than cuBLAS bmm (all 90 measured shapes)
+SM120_TILES: dict[tuple[int, int, int], int] = {  # every listed shape 1.0-3.0x faster than cuBLAS bmm (all 90 measured shapes)
     (0, 64, 128): 2, (1, 64, 128): 4, (2, 64, 128): 4, (0, 64, 256): 1, (1, 64, 256): 2, (2, 64, 256): 1,
     (0, 64, 384): 13, (1, 64, 384): 2, (2, 64, 384): 2, (0, 64, 512): 2, (1, 64, 512): 2, (2, 64, 512): 2,
     (0, 64, 640): 1, (1, 64, 640): 3, (2, 64, 640): 14, (0, 64, 768): 14, (1, 64, 768): 1, (2, 64, 768): 2,
@@ -62,9 +64,9 @@ SM120_TILES: dict[tuple[int, int, int], int] = {  # 2026-11-12, every listed sha
     (0, 512, 128): 1, (1, 512, 128): 0, (2, 512, 128): 1, (0, 512, 256): 1, (1, 512, 256): 3, (2, 512, 256): 2,
     (0, 512, 384): 1, (1, 512, 384): 2, (2, 512, 384): 1, (0, 512, 512): 1, (1, 512, 512): 1, (2, 512, 512): 1,
     (0, 512, 640): 1, (1, 512, 640): 1, (2, 512, 640): 1, (0, 512, 768): 1, (1, 512, 768): 1, (2, 512, 768): 1,
-    # 2026-11-19, hidden 128 (the D64 / D128 inference at L 128 / 256): the 64 x 64 tile of the modes 0 / 1 (in-module kernel times, us: L 256 32.7 -> 28.4 outgoing,
-    # 32.5 -> 27.0 incoming; L 128 6.8 -> 6.1); the 128 x 128 tile is 512 tiles on 170 SMs (3.01 per SM); every config was swept at L 128 .. 512, L 384 / 512 keep theirs
-    # 2026-11-13, the inference lengths 1024 / 1536 / 2048 (modes 0 / 1): 1.09-1.19x faster than cuBLAS bmm (220-229 TF against 190-200)
+    # hidden 128 (the D64 / D128 inference at L 128 / 256): the 64 x 64 tile of the modes 0 / 1 (faster in the module; the 128 x 128
+    # tile is 512 tiles on 170 SMs, 3.01 per SM); every config was swept at L 128 .. 512, L 384 / 512 keep theirs
+    # the inference lengths 1024 / 1536 / 2048 (modes 0 / 1): 1.09-1.19x faster than cuBLAS bmm (220-229 TF against 190-200)
     (0, 64, 1024): 14, (1, 64, 1024): 3, (0, 64, 1536): 1, (1, 64, 1536): 1, (0, 64, 2048): 0, (1, 64, 2048): 1,
     (0, 128, 1024): 1, (1, 128, 1024): 1, (0, 128, 1536): 15, (1, 128, 1536): 11, (0, 128, 2048): 15, (1, 128, 2048): 1,
     (0, 256, 1024): 1, (1, 256, 1024): 1, (0, 256, 1536): 15, (1, 256, 1536): 1, (0, 256, 2048): 15, (1, 256, 2048): 0,

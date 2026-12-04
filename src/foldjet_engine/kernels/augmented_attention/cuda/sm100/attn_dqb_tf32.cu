@@ -46,14 +46,17 @@ static_assert(DHP == 64 || DHP == 48 || DHP == 32, "TF32 head width 64, 48 or 32
 #define ROT 1                            // start each key chunk's sample walk at a different sample (spreads the dQ reductions)
 #endif
 #ifndef DET
-#define DET 0                            // 1: a step's two dQ MMAs in a fixed order (issuer 1's after issuer 0's of the same step, issuer 0's
-#endif                                   // after issuer 1's of the previous step): a step's dQ partial bitwise repeatable (with DQPART the whole dQ)
+#define DET 0                            // 1: a step's two dQ MMAs in a fixed order (issuer 1's after issuer 0's of the same step, issuer
+#endif                                   // 0's after issuer 1's of the previous step): a step's dQ partial bitwise repeatable (with DQPART
+                                         // the whole dQ)
 #ifndef DQPART
-#define DQPART 0                         // 1: each 64-key chunk's dQ partial is STORED to its own slice DQ[chunk][a L + row] (rows ldq floats
-#endif                                   // apart; the caller adds the L / 64 slices in order) instead of reduce-added into one zeroed dQ; NS = 1
+#define DQPART 0                         // 1: each 64-key chunk's dQ partial is STORED to its own slice DQ[chunk][a L + row] (rows ldq
+#endif                                   // floats apart; the caller adds the L / 64 slices in order) instead of reduce-added into one
+                                         // zeroed dQ; NS = 1
 #ifndef DBPART
-#define DBPART 0                         // 1: each sample group's dbias is STORED to its own slice DB[group][head][q][k] (the caller adds the NS
-#endif                                   // slices in order: bitwise repeatable) instead of reduce-added into one zeroed DB (2026-11-17, token DiT)
+#define DBPART 0                         // 1: each sample group's dbias is STORED to its own slice DB[group][head][q][k] (the caller adds
+#endif                                   // the NS slices in order: bitwise repeatable) instead of reduce-added into one zeroed DB (token
+                                         // DiT)
 constexpr int NDQ = 3;                   // dQ accumulator buffers (the epilogue of step g runs NDQ - 1 = 2 steps later)
 constexpr int BN = 32, KC = 64, DH = DHP, QM = 128, DM = NHEAD * DHP;
 constexpr int NA = DH / 32, NBX = (DH % 32) / 16, NV = (DH + 31) / 32;    // 128-B boxes, 64-B boxes, MN atoms of a head row
@@ -223,7 +226,8 @@ augattn_dqb_tf32_sm100(const __grid_constant__ CUtensorMap mqa, const __grid_con
         else __nanosleep(20);
       }
       if (g >= NDQ) mbar_wait(&B.dq_free[b], ((g / NDQ) - 1) & 1);         // step g - NDQ's dQ has been read out (and zeroed)
-      if (DET) {                                                           // issuer 0 (g) after issuer 1 (g - 1), issuer 1 (g) after issuer 0 (g)
+      if (DET) {                                                           // issuer 0 (g) after issuer 1 (g - 1),
+                                                                           // issuer 1 (g) after issuer 0 (g)
         if (w == 1) mbar_wait(&B.ds_free[0], g & 1);
         else if (g >= 1) mbar_wait(&B.ds_free[1], (g - 1) & 1);
       }
@@ -246,7 +250,8 @@ augattn_dqb_tf32_sm100(const __grid_constant__ CUtensorMap mqa, const __grid_con
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     if (PP && w == 1) named_bar_arrive(3, 256);                          // warpgroup 0 takes the first exp turn
-    auto epi = [&](int g, int arow, int head) {                            // dQ of step g (rows arow .. arow + 127 of DQ, head): TMEM -> reductions
+    auto epi = [&](int g, int arow, int head) {                            // dQ of step g (rows arow .. arow + 127
+                                                                           // of DQ, head): TMEM -> reductions
       const int b = g % NDQ;
       mbar_wait(&B.dq_full[b], (g / NDQ) & 1);
       tc_fence_after();

@@ -1,6 +1,7 @@
 // D >= 384 forward, first half: LayerNorm inside the SwiGLU expand GEMM (h = silu(xn Wa^T) * xn Wb^T), xn / rstd / c1 saved
 // behind a runtime flag. See kernels/ln_swiglu_gemm.cu. KD is the channel width.
-#if WIDE_D > 512                                           // D768: the headers the shared pipelines expect at global scope (ln_swiglu_gemm.cu brings them otherwise)
+#if WIDE_D > 512                                           // D768: the headers the shared pipelines expect at
+                                                           // global scope (ln_swiglu_gemm.cu brings them otherwise)
 #include "tmn_kernels.cuh"
 using namespace tmn; using namespace tmn::sm90;
 #include "wgmma_n.cuh"
@@ -35,7 +36,8 @@ void wide_lnsg_launch(const CUtensorMap& mx, const CUtensorMap& mw1p, const CUte
 namespace mw_split {
 #undef WAIT0
 #define WAIT0 1
-#if WIDE_D == 512                                         // 64-wide K slabs, 3 stages: -1.6 % of the D512 training step against 32 x 4 (384 x 384 pair)
+#if WIDE_D == 512                                         // 64-wide K slabs, 3 stages: -1.6 % of the D512
+                                                          // training step against 32 x 4 (384 x 384 pair)
 #define MW_EXP_TBK 64
 #define MW_EXP_NSTAGE 3
 #else

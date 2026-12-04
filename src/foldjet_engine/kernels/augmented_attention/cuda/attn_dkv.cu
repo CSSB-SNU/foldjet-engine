@@ -88,7 +88,8 @@ constexpr int NCW = NWG * APB_KS;                // consumer warpgroups
 static_assert(APB_KS == 1 || (DBC == 1 && !RV4), "query-block splits need the plain dbias writer");
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2F = 0.6931471805599453f;
-constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float division by a constant is a ~10-instruction routine
+constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float
+                                            // division by a constant is a ~10-instruction routine
 
 TMN_DEVI uint64_t dsw(uint32_t addr) { return smem_desc(addr, 16, 1024, 1); }          // K-major, 128-B swizzle
 TMN_DEVI uint64_t dmn(uint32_t base, int ks) { return smem_desc(base + ks * 2048, 16, 1024, 1); }   // MN-major, k-step = 16 rows

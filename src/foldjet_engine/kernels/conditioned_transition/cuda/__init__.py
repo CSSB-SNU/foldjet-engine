@@ -7,6 +7,8 @@ either. ``pair_bias_all`` is a CUDA LayerNorm of the pair rows and one cuBLAS GE
 head-major (a fused WMMA LayerNorm + projection kernel measured 3.4-3.6x slower on B200 and was dropped). Built on first use (``load_extension``), never at import.
 """
 
+# history: docs/version_history/kernels.conditioned_transition.cuda.md
+
 from __future__ import annotations
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -182,7 +184,8 @@ def _tf32_wab(wab, ht=128):
     )[0]
 
 
-#: The hoisted pair bias of a 256 / 512-wide pair on the AttentionPairBias kernel (``make_bias``); False: LN rows + cuBLAS (the tests' and the benchmarks' A / B switch)
+#: The hoisted pair bias of a 256 / 512-wide pair on the AttentionPairBias kernel (``make_bias``); False: LN rows + cuBLAS (the tests' and
+#: the benchmarks' A / B switch)
 WIDE_APB = True
 
 
@@ -211,7 +214,8 @@ def _pair_bias_wide(z2d, wf, mask, L):
 #: A bias-free query (RoseTTAFold3) is a zero to_query.bias leaf, the identity AdaLN a ones ln_cond / to_scale.bias leaf, no gating
 #: query a zero to_gate leaf: the caller's leaf list (``kernels/integrations/token_dit.leaves``).
 VARIANT_DEFAULT = (0.0, 1.0, 1e-5, 1.0, 0.0, 0.0, 1e-5, 0.0)
-#: Boltz-2's block (``kernels/integrations/token_dit.options``): the default plus the up-gate transition (rna set by ``up``); the one other variant the e4m3 expand serves
+#: Boltz-2's block (``kernels/integrations/token_dit.options``): the default plus the up-gate transition (rna set by ``up``); the one other
+#: variant the e4m3 expand serves
 VARIANT_UP = (0.0, 1.0, 1e-5, 1.0, 1.0, 0.0, 1e-5, 1.0)
 _COND_FOLD: dict = _capture.weight_cache("conditioned_transition.cond_fold")  # [W1; W2], W1 1, b1, b2 per weight pack (``_cond_fold_pack``)
 
@@ -376,9 +380,11 @@ _NO_GATE = 1.0e4  # gate logits of a block without a gating query: sigmoid(1e4) 
 _B200_FOLDS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
 #: B200 bf16 inference: the pair pass on a side stream too, issued after the folded conditioning GEMM (part 3: 1-8 % faster at L 128 -
 #: 512; part 2 had measured the fork 1-10 % slower with the pair pass issued first, where it held the SMs the chain needed).
-#: OFF by default since 2026-11-24 (FOLDJET_ENGINE_TOKEN_B200_BF16_FORK=1 turns it on): with several shapes' sampler graphs alive in one process
-#: (FoldJet's per-shape sampler-graph cache, F4) the bf16 fork gave non-finite coordinates (AF3 12 FoldBench targets in one process: 1 of 12,
-#: 27 targets: 9 of 27); with the fork off 12 / 12 finite. Recording the side-stream outputs on the caller's stream did not fix it: cause open.
+#: OFF by default (FOLDJET_ENGINE_TOKEN_B200_BF16_FORK=1 turns it on): with several shapes' sampler graphs alive in one process
+#: (FoldJet's per-shape sampler-graph cache, F4) the bf16 fork gave non-finite coordinates (AF3 12 FoldBench targets in one process: 1 of
+#: 12,
+#: 27 targets: 9 of 27); with the fork off 12 / 12 finite. Recording the side-stream outputs on the caller's stream did not fix it: cause
+#: open.
 _B200_BF16_FORK = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_BF16_FORK", "0") == "1"
 #: B200 fp32 inference inside a capture, one sample: the v^T GEMM on the chain (0: beside it)
 _B200_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_MAIN", "1") != "0"
@@ -388,7 +394,8 @@ _B200_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_MAIN", "1") != "0"
 #: slower, left beside); on a stream of its own at L 256 with a shared conditioning (beside the q | k rows and the pair pass:
 #: Boltz-2 r183 132.8 -> 126.9 us). 0: v^T beside the chain as before
 _B200_VT_RULE = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_RULE", "1") != "0"
-#: B200 fp32 inference without a gating query (Chai-1): the gate columns from the q | k | g GEMM (zero rows, bias +1e4; 0: fill + a q | k GEMM)
+#: B200 fp32 inference without a gating query (Chai-1): the gate columns from the q | k | g GEMM (zero rows, bias +1e4; 0: fill + a q | k
+#: GEMM)
 _B200_NOGATE_GEMM = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_NOGATE_GEMM", "1") != "0"
 #: B200 fp32: the pair -> bias pass and the v^T GEMM of a captured inference step as a parallel branch of the graph, joined before the
 #: core (``bias_only_dit.cuda.side``; FOLDJET_ENGINE_TOKEN_B200_STREAMS=0: one chain). The pair pass is the largest stage of a step whose
@@ -398,7 +405,8 @@ _B200_STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
 _B200_VMN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VMN", "1") != "0"
 #: B200 parallel blocks inside a capture: the transition on its own stream beside the attention (0: on the chain after it)
 _B200_PAR = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAR", "1") != "0"
-#: B200 fp32 inference, several samples (part 9): the CTA-pair TF32 GEMMs (``pair32``) for q | k | v | g with the TF32 rounding of q | k | v in
+#: B200 fp32 inference, several samples (part 9): the CTA-pair TF32 GEMMs (``pair32``) for q | k | v | g with the TF32 rounding of q | k | v
+#: in
 #: the epilogue, the out projection and the up-gate expand with the SwiGLU epilogue (0: cuBLAS + the row passes)
 _B200_PAIR32 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAIR32", "5"))  # bits: 1 q | k | v | g, 2 out projection, 4 expand
 
@@ -427,7 +435,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     from ...bias_only_dit.cuda import side as _side
 
     # (fp32 only: bf16 inference steps measured 1-10 % slower with the fork at L 128 / 384 -- the bf16 pair pass is short, the fork
-    # and join edges cost more than the overlap wins; fp32 5-9 % faster at L 128, 2026-11-17)
+    # and join edges cost more than the overlap wins; fp32 5-9 % faster at L 128)
     sfork = (
         _side.fork(single.device) if b200 and _B200_STREAMS and (single.dtype is torch.float32 or _B200_BF16_FORK) else None
     )  # (None outside a capture)
@@ -540,7 +548,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         # a block with model options keeps its weight pack across CUDA-graph captures and replays (per weight pointer / version, as the
         # variants' inference packs always did: the blocks are inference only here, so their weights do not change under a graph; a
         # first call inside a capture records the pack, an in-place weight change after a capture needs a new capture)
-        # B200 (2026-11-17): the default-option blocks too -- token_inference is inference only (grad off), and a replay that repacked
+        # B200: the default-option blocks too -- token_inference is inference only (grad off), and a replay that repacked
         # spent 17 of 82 us (bf16, bo_pack_sm100) / 13 of 104 us (fp32, token_pack_vector) at L 128 on weights that had not changed
         hit = _STATIC_PACKS.get(key)
         made = hit is None
@@ -553,14 +561,14 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
                 # the gate columns (no fill per call)
                 hit[0][6][3 * D :] = _NO_GATE
             elif not gated and b200 and _B200_NOGATE_GEMM:
-                # B200 fp32, no gating query (2026-11-17, part 4): the q | k | g pack's gate rows are zero (to_gate.weight = 0), their bias
+                # B200 fp32, no gating query: the q | k | g pack's gate rows are zero (to_gate.weight = 0), their bias
                 # +1e4: ONE contiguous GEMM with the bias in its epilogue writes the gate columns too -- the per-call strided fill and the
                 # strided bias copy of an addmm into a q | k view were 5.0 + 6.0 us at Chai-1 r110 L 128
                 hit[0][6][2 * D : 3 * D] = _NO_GATE
             if b200 and not fp32 and "fold" not in hit[1][1]:
                 # B200: the folded conditioning's operands ([W1; W2], W1 1, b1 / b2 in fp32) belong to this static pack: made once
                 # with it (``_cond_fold_pack`` is scoped to the capture: a replay re-ran its cat, row sum and two casts, ~23 us of
-                # 88 at Boltz-2 master L 128 -- 2026-11-17)
+                # 88 at Boltz-2 master L 128)
                 w1_, b1_, w2_, b2_ = hit[0][:4]
                 hit[1][1]["fold"] = (
                     torch.cat([w1_, w2_]).contiguous(),
@@ -569,7 +577,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
                     b2_.float().contiguous(),
                 )
             if b200 and fp32 and _B200_VMN and "qkvg4" not in hit[1][1]:
-                # B200 fp32, several samples (part 8): the q | k | v | g weight / bias (the pack's order is q | k | g | v) for ONE GEMM whose
+                # B200 fp32, several samples (part 8): the q | k | v | g weight / bias (the pack's order is q | k | g | v) for ONE GEMM
+                # whose
                 # v columns the core reads MN-major; made after the no-gate bias above
                 wp, bp = hit[0][5], hit[0][6]
                 hit[1][1]["qkvg4"] = tuple(torch.cat([t[: 2 * D], t[3 * D : 4 * D], t[2 * D : 3 * D]]).contiguous() for t in (wp, bp))
@@ -606,7 +615,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             if b200:
                 # B200: the sm_100a TF32 core reads its bias in natural key order. ONE pass over the pair (the training block's
                 # ``pair_bias``: LayerNorm + the projection on TF32 tensor cores + the key mask as -inf; wf carries log2 e): the LN rows,
-                # a cuBLAS GEMM and the mask fill read / wrote the fp32 pair twice more (2026-11-17: r99 L2048 1.40 of 2.06 ms)
+                # a cuBLAS GEMM and the mask fill read / write the fp32 pair twice more (1.40 of 2.06 ms at r99 L2048)
                 from .train import ext as _train_ext
 
                 bias = single.new_empty((heads, L, L))
@@ -659,18 +668,20 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             dp = pair.shape[-1]
             # one pass over the pair for every width / head count the AttentionPairBias kernel is built for (128; 256 with 8 / 16 heads;
             # 512 with 16: Protenix-v2, ESMFold2, Chai-1, IntelliFold2); the LN rows + GEMM pair serves the rest
-            # (B200, 2026-11-17: a wide pair at a head count ``apb.pair_bias`` is built for takes its one pass too: the LayerNorm rows + GEMM +
-            # mask fill read / wrote the pair three times, 0.35 against 0.20 ms at L 768 for pair 256 / 128; on B200 with no ``L % 16`` gate and
+            # (B200: a wide pair at a head count ``apb.pair_bias`` is built for takes its one pass too: the LayerNorm rows + GEMM +
+            # mask fill read / wrote the pair three times, 0.35 against 0.20 ms at L 768 for pair 256 / 128; on B200 with no ``L % 16`` gate
+            # and
             # no ``WIDE_APB`` switch, elsewhere the 3.0.3 rule)
             fast = dp == 128 or (heads in apb.PAIR_WIDTHS.get(dp, ()) and (b200 or (WIDE_APB and L % 16 == 0)))
             one = (lambda z: apb.pair_bias(z, wf, mask, L, 1e-5, -1e30)) if fast else (lambda z: _pair_bias_wide(z, wf, mask, L))
             if B == 1:
                 bias = one(pair.view(L * L, dp))
             else:
-                # one bias per trunk_seed (its own pair), laid out [H, B, L, L] for the grouped attention (NBG = B); built once per trajectory
+                # one bias per trunk_seed (its own pair), laid out [H, B, L, L] for the grouped attention (NBG = B); built once per
+                # trajectory
                 # (B200: [B, H, L, L], each trunk_seed's planes contiguous for its core launch)
                 if b200 and _B200_FOLDS and dp == 128 and pair.is_contiguous():
-                    # B200 (2026-11-17, part 3): every trunk_seed's bias in ONE pass, [H, B, L, L] (the fold core launch reads that layout;
+                    # B200: every trunk_seed's bias in ONE pass, [H, B, L, L] (the fold core launch reads that layout;
                     # one pass per trunk_seed + a stack were 5 x 4.4 + 1.9 us at L 128)
                     mb = None if mask is None else mask.reshape(1, L).expand(B, L).contiguous()
                     bias = apb.pair_bias_batch(pair.reshape(B, L, L, dp), wf, mb, 1e-5, -1e30)
@@ -725,7 +736,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             ),
         )[0]
 
-    # B200 fp32 inside a capture (2026-11-17, part 3): the pair pass (a persistent grid on every SM) is issued after the conditioning
+    # B200 fp32 inside a capture: the pair pass (a persistent grid on every SM) is issued after the conditioning
     # GEMMs below -- issued first, it held the SMs while the conditioning rows and their GEMMs queued behind it (~11 us at L 128)
     late_bias = sfork is not None
     bias = None if late_bias else bias_lookup()
@@ -784,15 +795,18 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # the fused kernel loses to cuBLAS + the SwiGLU rows below ~768 rows (its 128 x 256 tiles leave SMs idle): measured per cell
     fused_expand = fp32 and _FP32_SWIGLU_GEMM and not up and not b200 and M >= 768 and _swiglu_gemm_ok(xa, wab_fp32)
     # EXPERIMENTAL e4m3 placements (opt-in, default off: ``token_dit_fp8.PLACES`` empty -> f8 empty, the bf16 route below unchanged)
-    # (``identity``: Chai-1's form, the parallel block with the identity AdaLN, no up-gate / k-q LayerNorm / per-head q-k norm: expand, out, squeeze only,
-    # the transition's AdaLN comes out of the attention's LN pass as e4m3; any other parallel block (RoseTTAFold3 ...): expand only, one quantising row pass)
+    # (``identity``: Chai-1's form, the parallel block with the identity AdaLN, no up-gate / k-q LayerNorm / per-head q-k norm: expand, out,
+    # squeeze only,
+    # the transition's AdaLN comes out of the attention's LN pass as e4m3; any other parallel block (RoseTTAFold3 ...): expand only, one
+    # quantising row pass)
     identity = parallel and not sig and not up and not kq_ln and not qk
     # ``up``: the default block plus Boltz-2's up-gate transition (its expand reads [Wa 64 | Wb 64 | Wu 64] tiles, ht 64)
     f8 = (
         _fp8.active(
             M, D, fp32, (plain or v == VARIANT_UP) and fold, identity and fold, parallel and fold and not up and not identity, up, b200
         )
-        if _fp8.PLACES  # (B200: the tcgen05 e4m3 expand of token_dit_fp8_b200, expand only unless FOLDJET_ENGINE_TOKEN_DIT_FP8_B200 says more)
+        # (B200: the tcgen05 e4m3 expand of token_dit_fp8_b200, expand only unless FOLDJET_ENGINE_TOKEN_DIT_FP8_B200 says more)
+        if _fp8.PLACES
         else frozenset()
     )
     if _fp8.PLACES:  # observability only (fp8.route_stats()): plain int bumps at call time
@@ -837,7 +851,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         xt = xa
         adaln_in_rows(single.view(M, D), x, g1[:, 0], g1[:, 1], xa, P, ada_eps, sig)
     if f8 and "expand" in f8 and parallel and not identity:
-        # the parallel schedule's transition input is the block input's AdaLN rows (one quantising row pass; before any fork: the B200 side-stream
+        # the parallel schedule's transition input is the block input's AdaLN rows (one quantising row pass; before any fork: the B200
+        # side-stream
         # schedule runs the transition beside the attention)
         xt8, sxt = _fp8.rows_q8(xt)
     keep: list = []
@@ -846,7 +861,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         h = single.new_empty((M, ws.shape[1]))
         if f8 and "expand" in f8:
             a8, sa8, ht = f8w["expand"]
-            # (B200 parallel schedule: the transition runs beside the attention core on a side stream; a persistent expand grid over every SM would
+            # (B200 parallel schedule: the transition runs beside the attention core on a side stream; a persistent expand grid over every
+            # SM would
             # wait for the core's CTAs (Chai-1 L512 A5: 1.044 with 148 CTAs, 0.964 with 96): ``token_dit_fp8.B200_PAR_CTAS``)
             nsm_f8 = _fp8.B200_PAR_CTAS if b200 and xpar else _fp8_nsm(single.device.index)
             _fp8.ext().gemm_swiglu_f8(xt8, a8, h, sxt, sa8, nsm_f8, ht, _PDL, up)
@@ -875,7 +891,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             swiglu_rows(ab, h)
             keep.append(ab)
         elif b200:
-            # B200 bf16: from gemm_swiglu.MIN_ROWS rows the sm_100a expand GEMM with the SwiGLU epilogue (the composed runner's: [a | b] never
+            # B200 bf16: from gemm_swiglu.MIN_ROWS rows the sm_100a expand GEMM with the SwiGLU epilogue (the composed runner's: [a | b]
+            # never
             # reaches HBM), below it cuBLAS + the SwiGLU row pass
             gsw = _b200_swiglu(xt, vpack["wab2"])
             if gsw is not None:
@@ -895,7 +912,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         keep.append(h)  # (side stream: referenced until the join)
         return y
 
-    # B200 inside a capture, the parallel block (RoseTTAFold3, Chai-1; 2026-11-18, part 8): the transition reads only xt, so it runs on a
+    # B200 inside a capture, the parallel block (RoseTTAFold3, Chai-1): the transition reads only xt, so it runs on a
     # stream of its own beside the attention, forked after the q | k rows (beside the core, whose 48 work items at five samples L 128 leave
     # most SMs idle) and joined before the output pass. The same kernels, the same bits.
     spar = ypar = None
@@ -904,9 +921,9 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         torch.cuda.current_stream(single.device).wait_event(matrix_ready)
     vt = None
     # (one sample: the side stream's pair pass outlasts the chain to the core -- v^T on the chain, after the q | k rows; five samples keep
-    # it beside the chain: measured 4-6 % slower on the chain at L 256 - 512, 2026-11-17 part 3)
+    # it beside the chain: measured 4-6 % slower on the chain at L 256 - 512)
     several = fp32 and sfork is not None and A * B > 1 and _B200_VT_RULE
-    # B200 fp32, several samples (2026-11-18, part 8): ONE q | k | v | g GEMM and the core reading v MN-major from its columns
+    # B200 fp32, several samples: ONE q | k | v | g GEMM and the core reading v MN-major from its columns
     # (``attn_inf_tf32 -DVMN``): no v^T GEMM, q | k | v rounded in one pass
     # (measured per row, VMN on / off: L 128 2-10 us faster except the parallel block with a gate and a conditioning per sample --
     # RoseTTAFold3 r109 80.7 -> 83.7 us, its v^T beside the chain overlaps better; from L 256 the core's two stages lose: L 512
@@ -986,7 +1003,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         vt = torch.mm(wqkvg[3 * D :], xa.t())
         if qk_rna:
             rna_rows(vt, M)
-    # the core skips the key tiles past the last attended key of a padded mask, reading the mask itself (``kernels._key_len``; the same bits)
+    # the core skips the key tiles past the last attended key of a padded mask, reading the mask itself (``kernels._key_len``; the same
+    # bits)
     _side.join(single.device, sfork)  # the bias (and v^T) are in
     _side.join(single.device, svt)
     kmask = kernel_mask(mask, L)
@@ -1010,7 +1028,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
                 core(qkvg, bias, 0, A)
             elif _B200_FOLDS and pair.shape[-1] == 128 and pair.is_contiguous():  # (the bias is [H, B, L, L]: built for this above)
                 # B trunk_seeds (rows [A][B][L]) in ONE launch: a work item pairs two samples of one fold and reads that fold's bias
-                # planes (2026-11-17, part 3; the per-fold launches below were 5 x 7.8 us at L 128)
+                # planes (the per-fold launches below: 5 x 7.8 us at L 128)
                 core.folds(qkvg, bias, A, B, L)
             else:  # B trunk_seeds (rows [A][B][L]): one launch per trunk_seed, its samples B L rows apart, its own bias planes
                 for b in range(B):
@@ -1251,7 +1269,8 @@ def prebuild(target, rows):
         and _kv(r["dims"]).get("d_single") == "768"
         and any(k.startswith(_TOKEN_ROWS_KERNELS) for k in r["kernels"])
         for r in rows
-    ):  # width-768 bf16 training blocks: the default byte reductions (nox / hsave) and the opt-in FP8 training placements run these row kernels
+        # width-768 bf16 training blocks: the default byte reductions (nox / hsave) and the opt-in FP8 training placements run these row kernels
+    ):
         from . import token_dit_fp8_train as _f8train
 
         yield _f8train.ext
@@ -1288,7 +1307,7 @@ _SM100_UP = frozenset({"TokenDiTBoltz2"})
 def _prebuild_sm100(rows):
     """The B200 builds: the token DiT rows extension for sm_100 (``_arch_ext("100")``: the composed runner, ``token_inference``, the
     training block's rows and the bias-only hoist); the training rows (``train.rows_ext_sm100``: token_dit_train_rows_sm100.cu, sm_100a only, rpb 2 as the B200 training
-    block loads them since 2026-11-17 -- the empty-uniform variants are H100's) per layout of the token DiT rows that train or run fp32
+    block loads them -- the empty-uniform variants are H100's) per layout of the token DiT rows that train or run fp32
     inference (its one-pass pair bias); the sm_100a SwiGLU GEMM (``gemm_swiglu.GemmSwiglu``)
     where a row's M = samples x length reaches ``gemm_swiglu.MIN_ROWS``: bf16 inference of the composed runner (h only) and bf16 training
     of a block without the up gate (``-DSAVE_AB``; the training block pads the samples to an even count)."""

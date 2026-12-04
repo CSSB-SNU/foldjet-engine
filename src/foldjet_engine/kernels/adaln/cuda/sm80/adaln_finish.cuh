@@ -1,7 +1,9 @@
-// adaln_finish.cuh -- the closing pass of a backward, ONE launch for all of it: the column sums of the per-block partial rows (d sb, d w, d b: [blocks, n] fp32 -> a vector in the parameter's
-// dtype) and the casts of the weight gradients (fp32 GEMM outputs, any strides -> a fresh contiguous matrix in the parameter's dtype).  Before it a backward closed with a dozen small torch
-// kernels (a column reduce_kernel at ~30 us a call, copy kernels at 2-5 us): 70-130 us of a step that the weight-gradient GEMMs and the row passes do not need.  Fixed order everywhere
-// (rows are dealt to sixteen warps round-robin, the sixteen partial sums added in order): bit-reproducible, no atomics.
+// adaln_finish.cuh -- the closing pass of a backward, ONE launch for all of it: the column sums of the per-block partial rows (d sb, d w, d
+// b: [blocks, n] fp32 -> a vector in the parameter's dtype) and the casts of the weight gradients (fp32 GEMM outputs, any strides -> a
+// fresh contiguous matrix in the parameter's dtype).  Before it a backward closed with a dozen small torch
+// kernels (a column reduce_kernel at ~30 us a call, copy kernels at 2-5 us): 70-130 us of a step that the weight-gradient GEMMs and the row
+// passes do not need.  Fixed order everywhere (rows are dealt to sixteen warps round-robin, the sixteen partial sums added in order):
+// bit-reproducible, no atomics.
 #pragma once
 #include "adaln_common.cuh"
 

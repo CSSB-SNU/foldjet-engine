@@ -9,7 +9,8 @@
 // pair and runs a Linear over it; a one-hot times a matrix is a row gather, so this kernel never materialises it.
 //
 //   forward   one pass writing z (the only large tensor): per row the table part is recomputed only where the bins change along j
-//   backward  one pass over dz by private-table streams (no atomics), then a fixed-order reduce launch: dleft (row sums), dright (column sums)
+//   backward  one pass over dz by private-table streams (no atomics), then a fixed-order reduce launch: dleft (row sums), dright (column
+//   sums)
 //             and the class-row gradients dW[bin][:] -- bitwise repeatable (tpi_bwd / tpi_bwd_w + tpi_bwd_red below).
 //
 // tbl [141][128] = [Wrel^T ; Wbond^T] (bins 0..138 relative position, 139/140 bond); ids [5][B*L] int32 = asym, residue,
@@ -153,21 +154,22 @@ tpi_fwd(const float* __restrict__ left, const float* __restrict__ right, const f
     }
 }
 
-// Forward in ONE launch (the inference call, and the forward of a training step on fp32 weights): no ids / table prep before it. One CTA per SM
-// stages TWO kinds of table rows in shared memory (fp32): the 2 (2 rmax + 2) - 1 MERGED rows M[a] = T[residue class] + T[token class] (the token
-// class is "other" unless the residue offset is 0 in the same chain: a < nr = residue class a with token "other", a >= nr = residue offset 0 with
-// token class a) and the 4 (2 smax + 2) COMBINED rows C[c3 + ns (same_entity + 2 bond)] = (T[chain class c3] + same_entity T[138]) + T[bond row],
-// where T = [Wrel^T ; Wbond^T]: a pair's table part is TWO rows, where the five-row sum per position made the kernel compute-bound on ids that change
-// at every position (2026-11-17: ~65 warp instructions per pair at L 384 -- 4.1 TB/s of z where a fill writes 7.3; three rows: 24.6 us, two: 22.5 at
-// L 384 under the measurer -- the shared-memory reads share the LSU with the z stores). The ids are read as they are (int32 or int64, ``wide`` bit k
-// for id tensor k), left / right as fp32 or bf16.
-// Work items are (b, row pair, 16 positions): lane = (row r, position) packs its pair's word, then the warp walks the 16 positions, one register copy of
-// right[j] serving both rows; the items are split EVENLY over the warps of the grid (contiguous ranges). ``pipe`` (the host sets it where the grid has
-// at least two warps per item: a warp's one item is latency, not bandwidth): a whole item looks up every pair's rows without branches, the reads
-// of the next positions issuing ahead of this one's adds and stores (L 128: 14.3 -> 12.3 us).
+// Forward in ONE launch (the inference call, and the forward of a training step on fp32 weights): no ids / table prep before it. One CTA
+// per SM stages TWO kinds of table rows in shared memory (fp32): the 2 (2 rmax + 2) - 1 MERGED rows M[a] = T[residue class] + T[token
+// class] (the token class is "other" unless the residue offset is 0 in the same chain: a < nr = residue class a with token "other", a >= nr
+// = residue offset 0 with token class a) and the 4 (2 smax + 2) COMBINED rows C[c3 + ns (same_entity + 2 bond)] = (T[chain class c3] +
+// same_entity T[138]) + T[bond row], where T = [Wrel^T ; Wbond^T]: a pair's table part is TWO rows, where the five-row sum per position
+// made the kernel compute-bound on ids that change at every position (~65 warp instructions per pair at L 384 -- 4.1 TB/s of z where a fill
+// writes 7.3; three rows: 24.6 us, two: 22.5 at L 384 under the measurer -- the shared-memory reads share the LSU with the z stores). The
+// ids are read as they are (int32 or int64, ``wide`` bit k for id tensor k), left / right as fp32 or bf16.
+// Work items are (b, row pair, 16 positions): lane = (row r, position) packs its pair's word, then the warp walks the 16 positions, one
+// register copy of right[j] serving both rows; the items are split EVENLY over the warps of the grid (contiguous ranges). ``pipe`` (the
+// host sets it where the grid has at least two warps per item: a warp's one item is latency, not bandwidth): a whole item looks up every
+// pair's rows without branches, the reads of the next positions issuing ahead of this one's adds and stores (L 128: 14.3 -> 12.3 us).
 //   z = ((left + M) + C) + right       (tpi_fwd adds the five rows one by one: the same sum to the last bit or two)
 #ifndef TPI_W_WARPS
-#define TPI_W_WARPS 16                               // 16 warps: 128 registers a thread (the first item's loads are held across the staging)
+#define TPI_W_WARPS 16                               // 16 warps: 128 registers a thread (the first
+                                                     // item's loads are held across the staging)
 #endif
 constexpr int WW = TPI_W_WARPS;
 constexpr int JB = 16;                               // positions per work item (x 2 rows = 32 pairs, one per lane)
@@ -176,8 +178,8 @@ constexpr int JB = 16;                               // positions per work item 
 #endif
 constexpr int UW = TPI_W_UNR;                        // positions per group of right[j] loads (JB / 2: two groups per item)
 
-// channels 4 lane .. 4 lane + 3 of row ``row`` of left / right [B L, 128]: fp32 as stored, or bf16 widened (exact) -- the bf16 autocast call reads its
-// inputs as they are instead of two cast launches before the kernel
+// channels 4 lane .. 4 lane + 3 of row ``row`` of left / right [B L, 128]: fp32 as stored, or bf16 widened (exact) -- the bf16 autocast
+// call reads its inputs as they are instead of two cast launches before the kernel
 __device__ __forceinline__ float4 ld_lr(const void* p, int bf, size_t row, int lane) {
     if (!bf) return __ldg(reinterpret_cast<const float4*>(p) + row * 32 + lane);
     const uint2 u = __ldg(reinterpret_cast<const uint2*>(p) + row * 32 + lane);
@@ -185,14 +187,14 @@ __device__ __forceinline__ float4 ld_lr(const void* p, int bf, size_t row, int l
                        __uint_as_float(u.y & 0xffff0000u));
 }
 
-// z stores: streaming (st.global.cs; plain and L1::no_allocate stores measured the same, 2026-11-17)
+// z stores: streaming (st.global.cs; plain and L1::no_allocate stores measured the same)
 __device__ __forceinline__ void z_store(float4* p, float4 v) {
     __stcs(p, v);
 }
 
-// -DTPI_TRACE (a measuring build, never planned): one more argument, ev [grid][WW][10] uint64 -- per warp %globaltimer at entry (0) and exit (9) and
-// clock64 at: 1 entry, 2 first loads issued, 3 weights in shared memory, 4 table rows built, 5 after the barrier, 6 first item's first group
-// written, 7 first item written, 8 last item written.
+// -DTPI_TRACE (a measuring build, never planned): one more argument, ev [grid][WW][10] uint64 -- per warp %globaltimer at entry (0) and
+// exit (9) and clock64 at: 1 entry, 2 first loads issued, 3 weights in shared memory, 4 table rows built, 5 after the barrier, 6 first
+// item's first group written, 7 first item written, 8 last item written.
 #ifdef TPI_TRACE
 #define TPI_TRACE_ARG , unsigned long long* __restrict__ ev
 #define TPI_EV0()                                                                                     \
@@ -256,7 +258,8 @@ tpi_fwd_w(const void* __restrict__ left, const void* __restrict__ right, const f
         if (p.bond == 0xffffffffu) return 0xffffffffu;
         const uint32_t w = pack_pair(p.a, p.c, (uint8_t)p.bond, rmax, smax);
         const uint32_t c = ((w >> 16) & 255u) - 2u * nr + (uint32_t)ns * ((w >> 24) & 3u);   // chain class + ns (same entity + 2 bond)
-        const uint32_t b1 = w & 255u, b2 = (w >> 8) & 255u;   // the residue x token row: b1, or the token class where the residue offset is 0
+        const uint32_t b1 = w & 255u, b2 = (w >> 8) & 255u;   // the residue x token row: b1, or the token
+                                                              // class where the residue offset is 0
         return (b1 == (uint32_t)rmax ? b2 : b1) | ((uint32_t)(NM + c) << 16);
     };
     auto ld_left = [&](const Item& q, float4* lf) {
@@ -268,18 +271,19 @@ tpi_fwd_w(const void* __restrict__ left, const void* __restrict__ right, const f
         for (int u = 0; u < UW; u++) rv[u] = ld_lr(right, lr_bf16, (size_t)(q.b * L + q.j0 + min(u0 + u, q.nj - 1)), lane);
     };
     // Every load is issued one step before its value is needed, and no value is used before the loads beside it are issued, so a warp
-    // waits ONE memory round trip where it waited one per step (2026-11-17: the kernel was a constant ~8 us of serial round trips at every L
+    // waits ONE memory round trip where it waited one per step (the kernel was a constant ~8 us of serial round trips at every L
     // -- the L2 is cold: ids, then left, then four groups of right, then the weights -- before its ~7 TB/s of z):
-    //   * the weights' bulk copies, the first item's ids and bond, its left rows and first right group, and the second item's ids and bond are
-    //     all in flight before the first of them is used (the table staging);
+    //   * the weights' bulk copies, the first item's ids and bond, its left rows and first right group, and the second item's ids and bond
+    //     are all in flight before the first of them is used (the table staging);
     //   * inside an item, the second right group before the first is written, the next item's left / first right group before the second,
     //     and the ids / bond of the item after the next.
     TPI_EV0();
     TPI_EV(1);
-    // The weights reach shared memory as they are by bulk copies (cp.async.bulk, issued first by one thread: whole lines at the copy engine's
-    // rate, nothing held in registers), and ONE pass builds the merged and the combined rows from that raw copy -- one barrier where the per-lane
-    // transposing loads took two (2026-11-17, -DTPI_TRACE at L 384: per-lane loads of 32 floats of a channel, each straddling two lines, kept the
-    // warps waiting on the SM's outstanding misses, and four warps per CTA took two round trips; L 384 19.35 -> 18.53 us a launch back to back).
+    // The weights reach shared memory as they are by bulk copies (cp.async.bulk, issued first by one thread: whole lines at the copy
+    // engine's rate, nothing held in registers), and ONE pass builds the merged and the combined rows from that raw copy -- one barrier
+    // where the per-lane transposing loads took two (-DTPI_TRACE at L 384: per-lane loads of 32 floats of a channel, each straddling two
+    // lines, kept the warps waiting on the SM's outstanding misses, and four warps per CTA took two round trips; L 384 19.35 -> 18.53 us a
+    // launch back to back).
     //   raw: w_rel [128][nrel] at float offset (NM + NC) * 128, w_bond [128][2] behind it; the mbarrier behind both.
     float* raw = reinterpret_cast<float*>(Ts + (NM + NC) * 32);
     const float* rawb = raw + P * nrel;
@@ -308,7 +312,8 @@ tpi_fwd_w(const void* __restrict__ left, const void* __restrict__ right, const f
         ld_left(q, lf);
         ld_right(q, 0, rva);
     }
-    const Pair p1 = ld_pair(it0 + 1);                // the second item's ids / bond: in flight behind the first item's loads and the weights
+    const Pair p1 = ld_pair(it0 + 1);                // the second item's ids / bond: in flight
+                                                     // behind the first item's loads and the weights
     TPI_EV(2);
     __syncthreads();                                 // the mbarrier's init seen by every thread
     {
@@ -320,9 +325,9 @@ tpi_fwd_w(const void* __restrict__ left, const void* __restrict__ right, const f
                          : "memory");
     }
     TPI_EV(3);
-    {   // TWO table rows per pair: the merged residue x token rows M[a] = T[residue class] + T[token class] (a < nr: residue class a, token "other";
-        // a >= nr: residue offset 0, token class a) and the combined rows, both from the raw copy, a thread per channel (raw reads at a stride of
-        // nrel words: odd, no bank conflict; the row stores consecutive words). No class rows: nothing reads them.
+    {   // TWO table rows per pair: the merged residue x token rows M[a] = T[residue class] + T[token class] (a < nr: residue class a, token
+        // "other"; a >= nr: residue offset 0, token class a) and the combined rows, both from the raw copy, a thread per channel (raw reads
+        // at a stride of nrel words: odd, no bank conflict; the row stores consecutive words). No class rows: nothing reads them.
         float* Tm = reinterpret_cast<float*>(Ts);
         const int ch = threadIdx.x & (P - 1);
         // the row both halves share is read once per thread (token "other" for a < nr, residue offset 0 for a >= nr); four rows in flight
@@ -346,7 +351,8 @@ tpi_fwd_w(const void* __restrict__ left, const void* __restrict__ right, const f
         }
     }
     TPI_EV(4);
-    __syncthreads();                                 // the table rows: nothing of the ids is waited for here (a CTA-wide wait for the slowest warp)
+    __syncthreads();                                 // the table rows: nothing of the ids is waited for
+                                                     // here (a CTA-wide wait for the slowest warp)
     uint32_t cur = pair_word(p0), nxt = 0xffffffffu;
     TPI_EV(5);
     for (int it = it0; it < it1; ++it) {
@@ -400,13 +406,15 @@ tpi_fwd_w(const void* __restrict__ left, const void* __restrict__ right, const f
         if (nj > UW) ld_right(q, UW, rvb);           // the second group's loads, in flight while the first group is written
         group(0, rva);
         if (it == it0) {
-            nxt = pair_word(p1);                     // the second item's word: its ids were issued before the staging (in flight until here)
+            nxt = pair_word(p1);                     // the second item's word: its ids were issued
+                                                     // before the staging (in flight until here)
             TPI_EV(6);
         }
         Item qn = q;
         float4 lfn[2];
         const bool more = it + 1 < it1;
-        if (more) {                                  // the next item's left rows and first group, in flight while the second group is written
+        if (more) {                                  // the next item's left rows and first group,
+                                                     // in flight while the second group is written
             qn = item(it + 1);
             ld_left(qn, lfn);
             ld_right(qn, 0, rva);
@@ -425,20 +433,22 @@ tpi_fwd_w(const void* __restrict__ left, const void* __restrict__ right, const f
     TPI_DUMP();
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
-// Backward (2026-11-17, bitwise repeatable: no atomics). dz [B][L][L][128] fp32 is read ONCE by "streams": a stream is 4 / BCL warps of a CTA that walk
-// the same run of units -- a unit is BC positions j of one row i -- each warp on its own slice of the 128 channels (a lane holds BCL channels), all of them
-// adding into ONE private class table of the stream in shared memory (disjoint columns per warp: plain load / add / store, in the order of the walk).
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// Backward (bitwise repeatable: no atomics). dz [B][L][L][128] fp32 is read ONCE by "streams": a stream is 4 / BCL warps of a CTA that walk
+// the same run of units -- a unit is BC positions j of one row i -- each warp on its own slice of the 128 channels (a lane holds BCL
+// channels), all of them adding into ONE private class table of the stream in shared memory (disjoint columns per warp: plain load / add /
+// store, in the order of the walk).
 //
-//   * TWO table rows per pair, where the forward's sum has five: the residue and token classes are one class (the token class is "other" unless the
-//     residue offset is 0 in the same chain: rows 0 .. nr-1 = residue class with token class "other", rows nr .. nr + 2 rmax = token class with residue
-//     class rmax), and chain class x same-entity x bond another (same entity <=> chain class != "other": 2 ns rows). The CTA expands its streams' tables
-//     to the nbin class rows of the forward's table at the end (fixed order) and writes them to wpart [grid][nbin][128].
-//   * The units are ordered (b, column chunk, row) and split EVENLY and STATICALLY over the streams of the grid (contiguous runs): a stream walks DOWN
-//     the rows of a column chunk, the column sums of its run in registers (stored once per chunk and stream: cpart [streams][K][BC][128]) and the row
-//     sum of each unit (rpart [units][128]: dz / BC).
-//   * tpi_bwd_red adds the partials in a fixed order: dleft[b, i] over the column chunks, dright[b, j] over the streams of its chunk, the table
-//     gradient over the CTAs; dleft / dright in fp32 or bf16 (the fp32 sums rounded once).
+//   * TWO table rows per pair, where the forward's sum has five: the residue and token classes are one class (the token class is "other"
+//     unless the residue offset is 0 in the same chain: rows 0 .. nr-1 = residue class with token class "other", rows nr .. nr + 2 rmax =
+//     token class with residue class rmax), and chain class x same-entity x bond another (same entity <=> chain class != "other": 2 ns
+//     rows). The CTA expands its streams' tables to the nbin class rows of the forward's table at the end (fixed order) and writes them to
+//     wpart [grid][nbin][128].
+//   * The units are ordered (b, column chunk, row) and split EVENLY and STATICALLY over the streams of the grid (contiguous runs): a stream
+//     walks DOWN the rows of a column chunk, the column sums of its run in registers (stored once per chunk and stream: cpart
+//     [streams][K][BC][128]) and the row sum of each unit (rpart [units][128]: dz / BC).
+//   * tpi_bwd_red adds the partials in a fixed order: dleft[b, i] over the column chunks, dright[b, j] over the streams of its chunk, the
+//     table gradient over the CTAs; dleft / dright in fp32 or bf16 (the fp32 sums rounded once).
 // The loads of a unit (dz, ids, bond) are issued one unit ahead, the first before the table is zeroed.
 #ifndef TPI_BCL
 #define TPI_BCL 1                                    // channels per lane: 1 / 2 / 4 -> 4 / 2 / 1 warps per stream
@@ -571,8 +581,8 @@ __device__ __forceinline__ void bwd_body(const float* __restrict__ g, const Ids&
         }
     }
     __syncthreads();
-    // the CTA's tables as the nbin class rows of the forward's table: a warp per class row, a lane per four channels (fixed order: streams, then
-    // rows; four loads in flight)
+    // the CTA's tables as the nbin class rows of the forward's table: a warp per class row, a lane per four channels (fixed order: streams,
+    // then rows; four loads in flight)
     const float4* T4 = reinterpret_cast<const float4*>(sm);
     const int nw = blockDim.x >> 5;
     for (int bin = warp; bin < nbin; bin += nw) {
@@ -631,9 +641,9 @@ __device__ __forceinline__ void st_grad(void* d, int bf, size_t idx, float v) {
     if (bf) reinterpret_cast<__nv_bfloat16*>(d)[idx] = __float2bfloat16_rn(v);
     else reinterpret_cast<float*>(d)[idx] = v;
 }
-// The fixed-order sums of tpi_bwd's partials: block x < B L: dleft row x; < 2 B L: dright row x - B L; then one class row of the table gradient
-// each. ``G`` / ``nst``: the grid and streams per CTA of the tpi_bwd launch. A thread's terms are LOADED RB at a time and then added in order
-// (2026-11-17: a load consumed by the add behind it is one memory round trip per term, ~0.4 us each here -- 148 CTA terms were ~60 us).
+// The fixed-order sums of tpi_bwd's partials: block x < B L: dleft row x; < 2 B L: dright row x - B L; then one class row of the table
+// gradient each. ``G`` / ``nst``: the grid and streams per CTA of the tpi_bwd launch. A thread's terms are LOADED RB at a time and then
+// added in order (a load consumed by the add behind it is one memory round trip per term, ~0.4 us each here -- 148 CTA terms were ~60 us).
 constexpr int RB = 32;
 
 extern "C" __global__ void __launch_bounds__(P)

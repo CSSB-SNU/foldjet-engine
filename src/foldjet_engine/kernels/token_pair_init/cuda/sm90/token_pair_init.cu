@@ -7,7 +7,8 @@
 // these kernels never materialise it.  tbl [nbin][128] = [Wrel^T ; Wbond^T] (bins 0..138 relative position, 139 / 140 bond);
 // ids [5][B L] int32 = asym, residue, token, entity, sym; bond [B L L] uint8.
 //
-//   forward   one pass writing z (the only large tensor): a CTA writes R rows (R <= 8) of one batch element; the class-row table arrives by one bulk
+//   forward   one pass writing z (the only large tensor): a CTA writes R rows (R <= 8) of one batch element; the class-row table arrives by
+//             one bulk
 //             (TMA) copy that overlaps the packing of the rows bins, and right[j] is loaded once for the R rows (plain CUDA cores).
 //   backward  BITWISE DETERMINISTIC (the SM100 kernel's global atomics are not): a CTA takes a quarter of the channels (32, one
 //             per lane) of RB rows over every column; its four warps split the columns (j = warp mod 4).  Per position a warp
@@ -28,7 +29,8 @@
 #endif
 constexpr int P = 128;
 #ifdef MWE_SM120
-constexpr int NWARP = 16;                          // RTX 5090 (sm_120a build): the 72 KB class-row table leaves one forward CTA per SM, so it takes twice the warps
+constexpr int NWARP = 16;                          // RTX 5090 (sm_120a build): the 72 KB class-row table leaves
+                                                   // one forward CTA per SM, so it takes twice the warps
 #else
 constexpr int NWARP = 8;
 #endif
@@ -72,9 +74,10 @@ __device__ __forceinline__ void pack_rows(uint32_t* pk, const int* ids, const ui
 
 
 // ------------------------------------------------------------------------------------------------ forward v2
-// A CTA writes R rows of z for one batch element.  The class-row table is fetched by one bulk copy (TMA) that overlaps the packing of the R rows' bins; each
-// warp then owns a group of UNR columns at a time: it loads right[j] ONCE and writes the R rows' outputs for them (right is read 1/R times as often as
-// when every row is a CTA of its own).  The sum order per element is that of tpi_fwd: left + right, then the class rows, the entity row, the bond row.
+// A CTA writes R rows of z for one batch element.  The class-row table is fetched by one bulk copy (TMA) that overlaps the packing of the R
+// rows' bins; each warp then owns a group of UNR columns at a time: it loads right[j] ONCE and writes the R rows' outputs for them (right
+// is read 1/R times as often as when every row is a CTA of its own).  The sum order per element is that of tpi_fwd: left + right, then the
+// class rows, the entity row, the bond row.
 #ifndef TPI_UNR
 #define TPI_UNR 4
 #endif

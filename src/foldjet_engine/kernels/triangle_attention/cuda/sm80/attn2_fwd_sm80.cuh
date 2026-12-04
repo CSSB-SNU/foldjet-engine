@@ -1,8 +1,9 @@
-// attn2_fwd_sm80.cuh -- the triangle-attention core, forward, A100 / sm_80, generalised from attn_fwd_sm80.cuh: head dim HD = 16 or 32 (a native 16-channel head: half the tile bytes, one k step
-// of the score product, two n tiles of the output), element strides for every operand (token-major packed buffers AND head-major [A, B, H, L, D] tensors read in place), and an optional
-// per-pair-row key mask (the augmented-attention contract: mask[z][row][key]).  The arithmetic and the schedule are attn_fwd_sm80.cuh's (see its header): one CTA task =
-// (z, head h, 128-query tile) x R pair rows, warp w owns the 16 queries [16 w, 16 w + 16) of every row, K | V stream through an NKV-stage cp.async ring, the bias tile through two
-// buffers, fp32 online softmax in base 2, mma.sync for both products.
+// attn2_fwd_sm80.cuh -- the triangle-attention core, forward, A100 / sm_80, generalised from attn_fwd_sm80.cuh: head dim HD = 16 or 32 (a
+// native 16-channel head: half the tile bytes, one k step of the score product, two n tiles of the output), element strides for every
+// operand (token-major packed buffers AND head-major [A, B, H, L, D] tensors read in place), and an optional per-pair-row key mask (the
+// augmented-attention contract: mask[z][row][key]).  The arithmetic and the schedule are attn_fwd_sm80.cuh's (see its header): one CTA task
+// = (z, head h, 128-query tile) x R pair rows, warp w owns the 16 queries [16 w, 16 w + 16) of every row, K | V stream through an NKV-stage
+// cp.async ring, the bias tile through two buffers, fp32 online softmax in base 2, mma.sync for both products.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -23,7 +24,8 @@ struct Hd {
   static constexpr int ROWB = HD * 2;                         // bytes per row
   static constexpr int KS = HD / 16;                          // 16-wide k steps of the score product
   static constexpr int NTV = HD / 8;                          // n tiles (8 channels) of the output
-  // 128 B rows (HD 64): g ^ (r & 7);  64 B rows: 16 B granule g of row r at g ^ ((r >> 1) & 3);  32 B rows: g ^ ((r >> 2) & 1): the 8 rows of one ldmatrix matrix cover all 32 banks
+  // 128 B rows (HD 64): g ^ (r & 7);  64 B rows: 16 B granule g of row r at g ^ ((r >> 1) &
+  // 3);  32 B rows: g ^ ((r >> 2) & 1): the 8 rows of one ldmatrix matrix cover all 32 banks
   static DEVI uint32_t swz(uint32_t row, uint32_t g) {
     if constexpr (HD == 64) return row * 128u + ((g ^ (row & 7u)) << 4);
     else if constexpr (HD == 32) return row * 64u + ((g ^ ((row >> 1) & 3u)) << 4);
@@ -40,19 +42,22 @@ struct Attn2Params {
   Lay lq, lk, lv, lo;
   int L, H;
   float scl;                        // log2 e / sqrt(HD)
-  const int* key_tiles = nullptr;   // optional [z]: 32-key slots up to each sample's last live key; later keys are dead in every row (inference)
+  const int* key_tiles = nullptr;   // optional [z]: 32-key slots up to each sample's last
+                                    // live key; later keys are dead in every row (inference)
 };
 
-// The per-pair-row key masks as bit words: word w of a row = the mask bytes of its keys [32 w, 32 w + 32) as bits (bit c set = key 32 w + c is real).  A CTA builds the words of its R rows once
-// (one warp ballot per word, ahead of the main loop) and reads one word per (row, key tile) with one shared load; a tile whose word is all ones (the usual case: padding is the exception)
-// skips the masking arithmetic altogether -- a branch every thread of the CTA takes alike.  L <= 32 MASK_WORDS = 8192.
+// The per-pair-row key masks as bit words: word w of a row = the mask bytes of its keys [32 w, 32 w + 32) as bits (bit c set = key 32 w + c
+// is real).  A CTA builds the words of its R rows once (one warp ballot per word, ahead of the main loop) and reads one word per (row, key
+// tile) with one shared load; a tile whose word is all ones (the usual case: padding is the exception) skips the masking arithmetic
+// altogether -- a branch every thread of the CTA takes alike.  L <= 32 MASK_WORDS = 8192.
 constexpr int MASK_WORDS = 256;
 constexpr uint32_t ALL_KEYS = 0xffffffffu;
 
 template <int R>
 DEVI void build_mask_words(uint32_t mw, const uint8_t* rowmask, long long first_row, int L, int tid) {
   const int warp = tid >> 5, lane = tid & 31, nw = L / 32;
-  constexpr int UNR = 4;                                     // groups of 8 words (one per warp) in flight: 32 words of a row per pass, i.e. L <= 1024 in one pass
+  constexpr int UNR = 4;                                     // groups of 8 words (one per warp) in flight: 32
+                                                             // words of a row per pass, i.e. L <= 1024 in one pass
   for (int w0 = 0; w0 < nw; w0 += 8 * UNR) {
     uint32_t v[R][UNR];
 #pragma unroll
@@ -73,13 +78,15 @@ DEVI void build_mask_words(uint32_t mw, const uint8_t* rowmask, long long first_
   }
 }
 
-// FIXED_: the softmax shift is the first key tile's row maximum for the whole row (no max reduction, no accumulator rescale after the first tile); a CTA whose seed or sums are not
-// finite recomputes with the online softmax (attn2_fwd_kernel).  Unmasked variants only.
+// FIXED_: the softmax shift is the first key tile's row maximum for the whole row (no max reduction, no accumulator rescale after the first
+// tile); a CTA whose seed or sums are not finite recomputes with the online softmax (attn2_fwd_kernel).  Unmasked variants only.
 template <int HD_, int R_, int NKV_, int BN_, int MINB_, bool MASK_, int FIXED_ = 0>
 struct Attn2Cfg {
   using T = Hd<HD_>;
   static constexpr int HD = HD_, R = R_, NKV = NKV_, BN = BN_, MINB = MINB_, NTHR = 256;
-  static constexpr bool MASK = MASK_, FIXED = FIXED_ != 0, NOSHIFT = FIXED_ == 2;     // FIXED_ 2: no shift at all (weights 2^s, the unshifted exponent), the fallback decides on overflow / an empty sum
+  static constexpr bool MASK = MASK_, FIXED = FIXED_ != 0, NOSHIFT = FIXED_ == 2;     // FIXED_ 2: no shift at all (weights 2^s,
+                                                                                      // the unshifted exponent), the fallback
+                                                                                      // decides on overflow / an empty sum
   static_assert(BN == 64 || BN == 32, "BN");
   static_assert(!MASK_ || BN == 32, "the masked variants read one mask word per key tile");
   static_assert(!(FIXED_ && MASK_), "the fixed shift is for the unmasked variants");
@@ -101,8 +108,9 @@ DEVI uint32_t bias_off2(uint32_t row, uint32_t g) {
 
 DEVI float ex2f2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 
-// The cp.async work of one pipeline stage (forward and the query side of the backward): the K | V tile of sub-step s = (key tile j = s / R, pair row r = s % R) and, for the first row
-// of a key tile, its bias tile.  Per-thread offsets are made once in the constructor.  G: Attn2Cfg or Dq2Cfg.
+// The cp.async work of one pipeline stage (forward and the query side of the backward): the K | V tile of sub-step s = (key tile j = s / R,
+// pair row r = s % R) and, for the first row of a key tile, its bias tile.  Per-thread offsets are made once in the constructor.  G:
+// Attn2Cfg or Dq2Cfg.
 template <class G>
 struct KV2Loader {
   static constexpr int BN = G::BN, R = G::R, NKV = G::NKV, BI = BN / 16, GR = Hd<G::HD>::GR;
@@ -150,9 +158,10 @@ struct KV2Loader {
   }
 };
 
-// One sub-step of the forward -- key tile (K | V at kbase) of the pair row whose Q tile is at qaddr: S = Q K^T, the online softmax and O += P V for the warp's 16 queries.  MK: the tile has a
-// masked key (its bit word bm is not all ones).  The two variants are two separate straight-line bodies (the caller branches once per sub-step, so the unmasked one is the code of a kernel
-// without a mask and the masked one pays only its own selects).
+// One sub-step of the forward -- key tile (K | V at kbase) of the pair row whose Q tile is at qaddr: S = Q K^T, the online softmax and O +=
+// P V for the warp's 16 queries.  MK: the tile has a masked key (its bit word bm is not all ones).  The two variants are two separate
+// straight-line bodies (the caller branches once per sub-step, so the unmasked one is the code of a kernel without a mask and the masked
+// one pays only its own selects).
 template <class G, bool MK>
 DEVI void fwd_step(const Attn2Params& p, uint32_t qaddr, uint32_t kbase, uint32_t bm, int lane, int warp, const float (&b2)[G::NT][4], float (&acc)[Hd<G::HD>::NTV][4], float (&m)[2],
                    float (&l)[2], bool first) {
@@ -177,7 +186,8 @@ DEVI void fwd_step(const Attn2Params& p, uint32_t qaddr, uint32_t kbase, uint32_
     }
   // ---- online softmax (base 2)
   float mx[2] = {-INFINITY, -INFINITY};
-  [[maybe_unused]] const uint32_t sh = bm >> (2 * (lane & 3));      // a masked key has logit -inf: columns 8 nt + 2 q4 and + 1 of this thread are bits 8 nt and 8 nt + 1 of bm >> 2 q4
+  [[maybe_unused]] const uint32_t sh = bm >> (2 * (lane & 3));      // a masked key has logit -inf: columns 8 nt + 2 q4 and + 1
+                                                                    // of this thread are bits 8 nt and 8 nt + 1 of bm >> 2 q4
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
     sacc[nt][0] = fmaf(sacc[nt][0], p.scl, b2[nt][0]);
@@ -248,7 +258,8 @@ DEVI void fwd_step(const Attn2Params& p, uint32_t qaddr, uint32_t kbase, uint32_
 }
 
 template <class G>
-DEVI bool attn2_fwd_body(const Attn2Params& p) {   // true: a fixed-shift CTA whose seed / sums are not finite (the caller recomputes it with the online softmax)
+DEVI bool attn2_fwd_body(const Attn2Params& p) {   // true: a fixed-shift CTA whose seed / sums are not finite
+                                                   // (the caller recomputes it with the online softmax)
   constexpr int HD = G::HD, R = G::R, NKV = G::NKV, BN = G::BN, NT = G::NT, NTV = Hd<HD>::NTV, GR = Hd<HD>::GR;
   using T = Hd<HD>;
   extern __shared__ __align__(128) unsigned char smem_raw[];
@@ -327,7 +338,8 @@ DEVI bool attn2_fwd_body(const Attn2Params& p) {   // true: a fixed-shift CTA wh
       float lt = l[r][hh];
       lt += __shfl_xor_sync(0xffffffffu, lt, 1);
       lt += __shfl_xor_sync(0xffffffffu, lt, 2);
-      if constexpr (G::FIXED) {                        // no finite seed, an overflowed / empty sum or accumulator: the online softmax decides
+      if constexpr (G::FIXED) {                        // no finite seed, an overflowed / empty sum
+                                                       // or accumulator: the online softmax decides
         bad |= !isfinite(lt) || lt <= 0.f || (!G::NOSHIFT && m[r][hh] == -INFINITY) || (G::NOSHIFT && lt < 0x1p-80f);   // unshifted: a sum this small may have flushed weights near 2^-126
 #pragma unroll
         for (int nt = 0; nt < NTV; ++nt) bad |= !isfinite(acc[r][nt][2 * hh]) || !isfinite(acc[r][nt][2 * hh + 1]);
@@ -338,14 +350,16 @@ DEVI bool attn2_fwd_body(const Attn2Params& p) {   // true: a fixed-shift CTA wh
 #pragma unroll
       for (int nt = 0; nt < NTV; ++nt) stg32(orow + 8 * nt + 2 * (lane & 3), pack_bf16(acc[r][nt][2 * hh] * inv, acc[r][nt][2 * hh + 1] * inv));
       if (p.lse != nullptr && (lane & 3) == 0) {
-        const float mm = G::NOSHIFT ? 0.f : (m[r][hh] == -INFINITY ? -1e38f : m[r][hh]);   // unshifted weights: the log-sum-exp is log2 of the plain sum
+        const float mm = G::NOSHIFT ? 0.f : (m[r][hh] == -INFINITY ? -1e38f : m[r][hh]);   // unshifted weights: the log-sum-exp
+                                                                                           // is log2 of the plain sum
         p.lse[((long long)(z * p.H + h) * L + (row0 + r)) * L + query] = mm + log2f(lt > 0.f ? lt : 1.f);
       }
     }
   }
   if constexpr (G::FIXED) {
     cp_async_wait<0>();
-    return __syncthreads_or(bad);                      // the whole CTA agrees (and every warp is past its smem reads before a recompute reuses the buffers)
+    return __syncthreads_or(bad);                      // the whole CTA agrees (and every warp is past its
+                                                       // smem reads before a recompute reuses the buffers)
   }
   return false;
 }

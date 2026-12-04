@@ -1,11 +1,15 @@
-"""B200 (sm_100a) TriangleAttention FP8: e4m3 q / k on top of the e4m3 P / V route (``b200_fp8``, ``-DTF_Q8=1`` build of ``b200_sources/triattn_f8_sm100.cu``).
+"""B200 (sm_100a) TriangleAttention FP8: e4m3 q / k on top of the e4m3 P / V route
+(``b200_fp8``, ``-DTF_Q8=1`` build of ``b200_sources/triattn_f8_sm100.cu``).
 
-OPT-IN, default OFF (the shipped S gates ``b200_fp8.QK_MINS_SHIPPED`` are set from the measurements of docs/b200/fp8.md "TriAttn e4m3 q / k"; the tests open them).
-FP8 off stays bit-identical: no q / k pass, no e4m3 call, counters 0.
+OPT-IN, default OFF (the shipped S gates ``b200_fp8.QK_MINS_SHIPPED`` are set from the measurements of docs/b200/fp8.md "TriAttn e4m3 q /
+k"; the tests open them). FP8 off stays bit-identical: no q / k pass, no e4m3 call, counters 0.
 
-- Kernel: e4m3 q / k core against the fp64 gold (random q / k / v / bias, masked keys, large logits): finite, error within a small multiple of the P / V-only core's.
-- Module: accuracy against the fp32 PyTorch statements at the head-dim-32 geometries (fused d_pair 128 / unfused 64 / 256 / 384), mask, batch, ragged length.
-- Saturation: q / k far above the calibration absmax set the guard flag; ``fp8.check()`` widens the scales in place (``qv``) and the redone call is clean.
+- Kernel: e4m3 q / k core against the fp64 gold (random q / k / v / bias, masked keys,
+  large logits): finite, error within a small multiple of the P / V-only core's.
+- Module: accuracy against the fp32 PyTorch statements at the head-dim-32 geometries
+  (fused d_pair 128 / unfused 64 / 256 / 384), mask, batch, ragged length.
+- Saturation: q / k far above the calibration absmax set the guard flag;
+  ``fp8.check()`` widens the scales in place (``qv``) and the redone call is clean.
 - CUDA-graph replay == eager (calibrated site); an uncalibrated capture declines the q / k part; graph == eager.
 - Gates / status: a closed gate means not served (``status()["triattn"]["qk"]`` False, counters 0); route stats keys.
 """
@@ -27,8 +31,11 @@ pytestmark = [pytest.mark.gpu]
 L2E = 1.4426950408889634
 _SHIPPED = dict(b200_fp8.QK_MINS_SHIPPED)
 
-#: judge form max|y - y64| / max|y64| of the module (the H100 FP8 PV tolerance 8e-3; the e4m3 q / k crosses it on the H100 too: 0.85-0.95 %): the QK route's bound here
-TOL_QK = 1.5e-2  # measured judge errors of the q / k route: 0.0074-0.0131 over every geometry at L384 / L1024 (docs/b200/fp8.md "TriAttn e4m3 q / k"); the P / V-only route 0.0047-0.0087
+#: judge form max|y - y64| / max|y64| of the module (the H100 FP8 PV tolerance 8e-3;
+#: the e4m3 q / k crosses it on the H100 too: 0.85-0.95 %): the QK route's bound here
+# measured judge errors of the q / k route: 0.0074-0.0131 over every geometry at L384 / L1024 (docs/b200/fp8.md "TriAttn e4m3 q / k"); the P
+# / V-only route 0.0047-0.0087
+TOL_QK = 1.5e-2
 
 
 def _needs_b200() -> None:
@@ -74,7 +81,8 @@ def _zero() -> None:
 
 
 L = 384
-#: (class, d_pair, n_head, kwargs, the front writes e4m3 q / k): the wide fronts (d_pair 256 / 384) write bf16 q / k, the standalone pass is not served there
+#: (class, d_pair, n_head, kwargs, the front writes e4m3 q / k): the wide fronts
+#: (d_pair 256 / 384) write bf16 q / k, the standalone pass is not served there
 CASES = [
     (TriangleAttention, 128, 4, {}, True),
     (TriangleAttentionAF3, 128, 4, {}, True),
@@ -85,7 +93,8 @@ CASES = [
 ]
 
 
-# ------------------------------------------------------------------------------------------------------------------------------ kernel level
+# ------------------------------------------------------------------------------------------------------------------------------
+# kernel level
 def _make(N, S, H, sq=1.0, sb=1.0, seed=0, ntail=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     r = lambda *s: torch.randn(*s, device="cuda", generator=g)
@@ -151,8 +160,9 @@ def test_core_stress_logits_and_masks() -> None:
         assert torch.isfinite(o_qk).all(), (sq, sb, ntail)
         err = float((o_qk.double() - o64).abs().max())
         if sq == 6.0:
-            # q, k x 6: logits ~36 sigma, a softmax that is one key per row: the 6 % e4m3 rounding of q / k moves the logit by ~2 and flips the winning key on some rows (measured max
-            # error 4.49 = 1.04 x max|o|: a wrong V row, not a blow-up); only "finite and bounded by the size of o" is asserted there
+            # q, k x 6: logits ~36 sigma, a softmax that is one key per row: the 6 % e4m3 rounding of q / k moves the logit by ~2 and flips
+            # the winning key on some rows (measured max error 4.49 = 1.04 x max|o|: a wrong V
+            # row, not a blow-up); only "finite and bounded by the size of o" is asserted there
             assert err <= 1.2 * float(o64.abs().max()), (sq, sb, ntail, err)
         else:
             assert err <= 0.35 * float(o64.abs().max()) + 0.2, (sq, sb, ntail, err)
@@ -275,7 +285,8 @@ def test_graph_equals_eager_and_uncalibrated_capture() -> None:
         torch.cuda.synchronize()
         assert b200_fp8.STATS.get("capture_fallbacks", 0) >= 1
         assert torch.equal(yg2, y2)
-        # a calibrated V site whose q / k scales were never made (calibrated by the P / V route first): the capture runs the P / V core with the q / k part declined
+        # a calibrated V site whose q / k scales were never made (calibrated by the P /
+        # V route first): the capture runs the P / V core with the q / k part declined
         m3 = _module(TriangleAttention, 128, 4, {}, True)
         _on(False)
         m3(x)
@@ -301,7 +312,8 @@ def test_saturation_guard_qk() -> None:
         assert not fp8.check()
         s0 = {k: (v.qv.clone() if v.qk else None) for k, v in b200_fp8._SITES.items()}
         assert any(v is not None for v in s0.values())
-        m.to_query.weight.mul_(200.0)  # q x 200 at the calibrated static scales: q8 leaves e4m3 (the Q weight is not the V weight: no recalibration of the site)
+        # q x 200 at the calibrated static scales: q8 leaves e4m3 (the Q weight is not the V weight: no recalibration of the site)
+        m.to_query.weight.mul_(200.0)
         m(x)
         assert b200_fp8.overflow_peak() > 448.0
         for _ in range(6):
@@ -311,7 +323,8 @@ def test_saturation_guard_qk() -> None:
         else:
             raise AssertionError("still saturating after 6 rescales")
         assert torch.isfinite(m(x)).all()
-        assert any(bool((v.qv > 1.0).any()) for v in b200_fp8._SITES.values() if v.qk)  # the q / k scales were widened in place (qv), not recalibrated
+        # the q / k scales were widened in place (qv), not recalibrated
+        assert any(bool((v.qv > 1.0).any()) for v in b200_fp8._SITES.values() if v.qk)
 
 
 def test_route_stats_keys() -> None:
@@ -323,7 +336,8 @@ def test_route_stats_keys() -> None:
 
 @pytest.mark.parametrize("model,qk", [("af3", True), ("protenix1", True), ("openfold3", True), ("rosettafold3", True), ("opendde", False), ("chai1", False), ("boltz2", False), (None, False)])
 def test_status_qk_follows_whitelist_and_gate(model, qk) -> None:
-    """``status()["triattn"]["qk"]`` is True only for the models whose whitelist lists q / k, now that the route is built and its gate is open; the unlisted models stay False."""
+    """``status()["triattn"]["qk"]`` is True only for the models whose whitelist lists q / k, now that the route is built and its gate is
+    open; the unlisted models stay False."""
     _needs_b200()
     b200_fp8.QK_MINS_SHIPPED.update(_SHIPPED)  # as shipped (the fixture opened the gates to 256)
     fp8.enable("safe", model=model)
@@ -335,9 +349,11 @@ def test_status_qk_follows_whitelist_and_gate(model, qk) -> None:
 
 
 def test_shipped_gates_are_the_measured_ones() -> None:
-    """The gates as shipped (docs/b200/fp8.md "TriAttn e4m3 q / k"): read from the module, not from an environment variable of this process."""
+    """The gates as shipped (docs/b200/fp8.md "TriAttn e4m3 q / k"): read
+    from the module, not from an environment variable of this process."""
     import os
 
     if "FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS" not in os.environ:
         assert set(_SHIPPED) == {"fused", "unfused", "d64"}
-        assert _SHIPPED["fused"] == 1024 and _SHIPPED["unfused"] == 1024 and _SHIPPED["d64"] >= 1 << 30  # measured: the front-written e4m3 rows win from S = 1024; the 64-channel core has no front
+        # measured: the front-written e4m3 rows win from S = 1024; the 64-channel core has no front
+        assert _SHIPPED["fused"] == 1024 and _SHIPPED["unfused"] == 1024 and _SHIPPED["d64"] >= 1 << 30

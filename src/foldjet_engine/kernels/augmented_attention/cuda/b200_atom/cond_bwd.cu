@@ -136,7 +136,8 @@ extern "C" __global__ void atom_column_finish_sm90(const float* part,const float
 }
 
 #else
-// cond_bwd.cu — the atom DiT block's conditioning backward on sm_100a (dmod in the backward layout [dsc1 | dbi1 | dsc2 | dbi2 | dos | dts]):
+// cond_bwd.cu — the atom DiT block's conditioning backward on sm_100a
+// (dmod in the backward layout [dsc1 | dbi1 | dsc2 | dbi2 | dos | dts]):
 //   dcn_k = rn(dsc_k Wsc_k + dbi_k Wbi_k)  (k = 1, 2; one fp32 accumulation);  dco = rn(dos Wos);  dct = rn(dts Wts)
 //   cn_k = rn(g_k xhat):  dx_k = rn(LN_bwd(dcn_k g_k)),  d g_k += sum_rows dcn_k xhat
 //   dc = the bf16 sum of dct, dx_2, dco, dx_1 (autograd's order);  cn_1, cn_2 written for the dWmod GEMMs
@@ -156,8 +157,8 @@ using namespace s100;
 #define ORD 0                              // the order of dc's four bf16 additions
 #endif
 #ifndef IDENT
-#define IDENT 0                            // Chai-1 (B200 variant path, 2026-11-17): the identity AdaLN -- the tables are of the RAW c (cond_fwd.cu IDENT):
-#endif                                     // no LayerNorm backward (dx_k = dcn_k), cn1 = cn2 = c, no d g_k
+#define IDENT 0                            // Chai-1 (B200 variant path): the identity AdaLN -- the tables are of the RAW c (cond_fwd.cu
+#endif                                     // IDENT): no LayerNorm backward (dx_k = dcn_k), cn1 = cn2 = c, no d g_k
 constexpr int R = 16;
 constexpr int KB = R * 128;                                                // [16 rows][64] bf16, SW128 (2 KB)
 constexpr int T_ = 2 * KB;                                                 // [16][128] row-major tile (4 KB)
@@ -209,7 +210,8 @@ atom_cond_bwd_sm100(const __grid_constant__ CUtensorMap mdmod, const __grid_cons
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     if (lane == 0) {
       if (w == 0) {
@@ -246,7 +248,8 @@ atom_cond_bwd_sm100(const __grid_constant__ CUtensorMap mdmod, const __grid_cons
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     if (w == 0) {
       mbar_wait(&B.wfull, 0);

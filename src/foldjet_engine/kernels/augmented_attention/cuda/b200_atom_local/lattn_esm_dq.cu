@@ -1,17 +1,18 @@
-// lattn_esm_dq.cu — dQ and the bias gradient of ESMFold2's atom attention on sm_100a (``LocalDiTBlock(**ESMFOLD2)`` training; tcgen05 / TMEM /
-// TMA), the query-centric half of lattn_esm.cu's backward (lattn_esm_dkv.cu is the key-centric half):
+// lattn_esm_dq.cu — dQ and the bias gradient of ESMFold2's atom attention on sm_100a (``LocalDiTBlock(**ESMFOLD2)`` training; tcgen05 /
+// TMEM / TMA), the query-centric half of lattn_esm.cu's backward (lattn_esm_dkv.cu is the key-centric half):
 //
 //   P = exp2(S c + bias2 - LSE)   dP = dO V^T   dS = P (dP - D)   dQ = dS K / sqrt(32)   dbias[h][w][i][c] = sum over the samples of dS
 //
-// (S = q k^T, c = log2(e) / sqrt(32); bias2 and LSE in log2 units as lattn_esm.cu has them, dbias in natural units, by position like bias2).
-// lattn_esm.cu's frame: a CTA owns 128 queries [q0, q0 + 128) of one head and a range of samples (SP CTAs split the samples), and the 256 key
-// positions [q0 - 64, q0 + 192). TMEM lane = query: S = Q K^T cols 0..255, dP = dO V^T cols 256..511. Warp w < 16 (lane quadrant qd = w & 3 =
-// one window, qt = w >> 2: cell qt + 1, or the two triangular cells 0 and 4 for qt = 3) computes dS over its cells, adds it into its dbias
-// registers (summed over the samples; cell 0 is zero left of the diagonal and cell 4 right of it, so the pair shares 32 registers + 1), and --
-// after the quadrant's four warps have read S -- writes dS as packed bf16 over S cols 0..127 (out-of-band cells zero): the TMEM A operand of
-// dQ = dS K into cols 128..159. Warps with qt < 2 drain dQ (32 queries x 16 columns each, TMA stores into dq[row, h * 32 + d], row stride ldd).
-// Warp 15 also issues the TMA loads (2 stages) and the MMAs: after dQ(it), dP(it + 1) and the first half of S(it + 1) at once, the second half (whose
-// columns hold dQ) once dQ(it) is drained. dbias: SP = 1 writes [4, nwin, 32, 160] directly, SP > 1 one such plane per part (summed by the caller).
+// (S = q k^T, c = log2(e) / sqrt(32); bias2 and LSE in log2 units as lattn_esm.cu has them, dbias in natural units, by position like
+// bias2). lattn_esm.cu's frame: a CTA owns 128 queries [q0, q0 + 128) of one head and a range of samples (SP CTAs split the samples), and
+// the 256 key positions [q0 - 64, q0 + 192). TMEM lane = query: S = Q K^T cols 0..255, dP = dO V^T cols 256..511. Warp w < 16 (lane
+// quadrant qd = w & 3 = one window, qt = w >> 2: cell qt + 1, or the two triangular cells 0 and 4 for qt = 3) computes dS over its cells,
+// adds it into its dbias registers (summed over the samples; cell 0 is zero left of the diagonal and cell 4 right of it, so the pair shares
+// 32 registers + 1), and -- after the quadrant's four warps have read S -- writes dS as packed bf16 over S cols 0..127 (out-of-band cells
+// zero): the TMEM A operand of dQ = dS K into cols 128..159. Warps with qt < 2 drain dQ (32 queries x 16 columns each, TMA stores into
+// dq[row, h * 32 + d], row stride ldd). Warp 15 also issues the TMA loads (2 stages) and the MMAs: after dQ(it), dP(it + 1) and the first
+// half of S(it + 1) at once, the second half (whose columns hold dQ) once dQ(it) is drained. dbias: SP = 1 writes [4, nwin, 32, 160]
+// directly, SP > 1 one such plane per part (summed by the caller).
 // Budgets: smem 2 x 49 KB stages + 82.5 KB bias + 8 KB dQ staging; TMEM 512 columns; 512 threads (<= 128 registers).
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"

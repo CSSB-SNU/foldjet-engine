@@ -1,17 +1,17 @@
 // ffn_bwd_dy.cu — second half of the SWA atom block's FFN backward on sm_100a (the Triton _ffn_bwd's dq1 and modulation gradient):
 //   dy = DAB Wu (fp32, DAB = [da | db] from ffn_bwd_gate.cu);  xh = q1 rstd;  dxh = dy (1 + scale_f)
 //   dq1 = rn(dq2 + rstd (dxh - xh mean(dxh xh)));  d shift_f += sum_aug dy,  d scale_f += sum_aug dy xh,  d gate_f += sum_aug dq2 ffn
-// Structure of qkvg_bwd.cu: Wu^T [128 ch][512 hidden] lives in TMEM as the bf16 A operand, dy^T = Wu^T DAB^T (M = 128 channels, N = 64 rows,
-// K = 512) takes DAB straight from its tiles (K-major B); 64-row tiles of SP augments x AT atoms; a ring of 8-KB slots (a [64 rows][64]
-// block each), 14 uses per tile: DAB blocks 0-7, q1 x 2, ffn x 2, dq2 x 2 (-> dq1 in place, TMA-stored). Final phase: one channel per
-// thread, rows 32 w .. per warpgroup; per-row sums by reduce-scatter + 4-warp exchange; augment sums in registers (AT = 8).
+// Structure of qkvg_bwd.cu: Wu^T [128 ch][512 hidden] lives in TMEM as the bf16 A operand, dy^T = Wu^T DAB^T (M = 128 channels, N = 64
+// rows, K = 512) takes DAB straight from its tiles (K-major B); 64-row tiles of SP augments x AT atoms; a ring of 8-KB slots (a [64
+// rows][64] block each), 14 uses per tile: DAB blocks 0-7, q1 x 2, ffn x 2, dq2 x 2 (-> dq1 in place, TMA-stored). Final phase: one channel
+// per thread, rows 32 w .. per warpgroup; per-row sums by reduce-scatter + 4-warp exchange; augment sums in registers (AT = 8).
 // TMEM: Wu^T (bf16) at 0 (256 columns), dy^T[2] at 256 / 320.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 #include <type_traits>
 using namespace s100;
 #ifndef WPRE
-#define WPRE 0  // 1 (B200 round 3 part 8): the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
+#define WPRE 0  // 1: the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
 #endif
 #ifndef TRACE
 #define TRACE 0  // 1: CTA 0 stamps globaltimer (ns) into TRb (timing experiments)
@@ -41,7 +41,8 @@ DEVI void sts_bf16(uint32_t a, float x) {
   asm volatile("st.shared.u16 [%0], %1;" :: "r"(a), "h"(v) : "memory");
 }
 #ifndef DMOD_STORE
-#define DMOD_STORE 0  // 1 (B200 2026-11-17): one writer per dmod element (A <= SP: a tile holds every augment of its rows) -> a plain store, no zeroed dmod
+#define DMOD_STORE 0  // 1 (B200): one writer per dmod element (A <= SP: a tile holds
+                      // every augment of its rows) -> a plain store, no zeroed dmod
 #endif
 DEVI void red1(float* p, float v) {
   if (DMOD_STORE) *p = v;
@@ -90,7 +91,7 @@ swa_ffn_bwd_dy_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_cons
   __syncthreads();
   tc_fence_after();
 #if !WPRE
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
 #endif
   const uint32_t tmem = B.tmem;
@@ -110,7 +111,7 @@ swa_ffn_bwd_dy_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_cons
   __syncthreads();
   tc_fence_after();
   if (threadIdx.x == 0) EVT(1);
-#if WPRE  // B200 round 3 part 8: the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
+#if WPRE  // the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
   pdl_wait();
   pdl_launch();
 #endif
@@ -179,7 +180,8 @@ swa_ffn_bwd_dy_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_cons
       EVT(9);
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------------------ channel threads: channel c, rows 32 wg ..
+    // ------------------------------------------------------------------------------------------------
+    // channel threads: channel c, rows 32 wg ..
     const int wg = (warp - 4) >> 2, qw = warp & 3;
     const uint32_t lb = (uint32_t)qw * 32;
     const int c = (int)lb + lane;

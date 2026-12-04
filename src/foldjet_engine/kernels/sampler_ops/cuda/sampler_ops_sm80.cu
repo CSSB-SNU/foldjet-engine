@@ -1,13 +1,15 @@
-// sampler_ops_sm80.cu -- the A100 (sm_80) build of sampler_ops.cu: the same kernels, launched plainly (no programmatic dependent launch, which needs
-// sm_90). sampler_ops.cu is compiled as it is (the H100 build's source stays byte-identical); this wrapper only turns its two PDL pieces into no-ops:
-//   * the device side: ``asm volatile("griddepcontrol...")`` in pdl_wait / pdl_trigger becomes an empty asm statement (every header is included
-//     first, so the macro reaches sampler_ops.cu's own two statements only);
+// sampler_ops_sm80.cu -- the A100 (sm_80) build of sampler_ops.cu: the same kernels, launched plainly (no programmatic dependent launch,
+// which needs sm_90). sampler_ops.cu is compiled as it is (the H100 build's source stays byte-identical); this wrapper only turns its two
+// PDL pieces into no-ops:
+//   * the device side: ``asm volatile("griddepcontrol...")`` in pdl_wait / pdl_trigger becomes an empty asm statement (every header is
+//     included first, so the macro reaches sampler_ops.cu's own two statements only);
 //   * the host side: the launch attribute becomes cudaLaunchAttributeIgnore, so each kernel waits for the previous one by stream order.
-// and adds one A100 variant: augment_noise of a small launch as ONE kernel (augment_noise_one_k below). Without PDL the two-pass chain (moments_k,
-// augment_noise_k) pays two launch latencies and two cold round trips for a few microseconds of work; for a small structure every block instead
-// sums the whole sample's weights and moments itself (the sample is a few hundred KB, read from L2 after the first block's misses) and then moves
-// its own chunk. (A cooperative launch of the two passes with a grid barrier was measured slower: its launch costs more than the second kernel.)
-// sampler_ops.cu's own module definition is renamed (unused) so that this file's module binds the dispatcher as ``augment_noise``.
+// and adds one A100 variant: augment_noise of a small launch as ONE kernel (augment_noise_one_k below). Without PDL the two-pass chain
+// (moments_k, augment_noise_k) pays two launch latencies and two cold round trips for a few microseconds of work; for a small structure
+// every block instead sums the whole sample's weights and moments itself (the sample is a few hundred KB, read from L2 after the first
+// block's misses) and then moves its own chunk. (A cooperative launch of the two passes with a grid barrier was measured slower: its launch
+// costs more than the second kernel.) sampler_ops.cu's own module definition is renamed (unused) so that this file's module binds the
+// dispatcher as ``augment_noise``.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -31,13 +33,13 @@
 #endif
 
 namespace {
-//: The one-kernel path's bound on the atoms all its blocks read together (B * C * N): every block re-reads its sample, so the redundant L2 traffic
-//: is B * C * N * 16 bytes (4 MB here, about a microsecond of L2 bandwidth); larger launches take the two-pass chain.
+//: The one-kernel path's bound on the atoms all its blocks read together (B * C * N): every block re-reads its sample, so the redundant L2
+//traffic : is B * C * N * 16 bytes (4 MB here, about a microsecond of L2 bandwidth); larger launches take the two-pass chain.
 constexpr int64_t ONE_KERNEL_READS = 1 << 18;
 constexpr int SUM_BATCH = 32;
 
-// ---- augment + re-noise in one kernel: the block's own atoms (augment_noise_k's mapping) are loaded first, then the block sums w, w p over its whole
-// sample (thread t takes atoms t, t + THREADS, ... ; one block tree), then the per-atom arithmetic of augment_noise_k.
+// ---- augment + re-noise in one kernel: the block's own atoms (augment_noise_k's mapping) are loaded first, then the block sums w, w p
+// over its whole sample (thread t takes atoms t, t + THREADS, ... ; one block tree), then the per-atom arithmetic of augment_noise_k.
 template <int K>
 __global__ void __launch_bounds__(THREADS) augment_noise_one_k(const float* __restrict__ p, const float* __restrict__ w, const float* __restrict__ rv,
                                                                const float* __restrict__ tr, const float* __restrict__ noise,
@@ -73,7 +75,8 @@ __global__ void __launch_bounds__(THREADS) augment_noise_one_k(const float* __re
     s_mag = mag;
     if (blockIdx.x == 0 && b == 0) { sc[0] = sh; sc[1] = mag; }
   }
-  // the whole sample, SUM_BATCH atoms per thread in flight at once (every load of a batch issued before its sums: the pass is latency bound)
+  // the whole sample, SUM_BATCH atoms per thread in flight at once (every
+  // load of a batch issued before its sums: the pass is latency bound)
   float v[4] = {0.f, 0.f, 0.f, 0.f};
   const float* ps = p + (size_t)b * n * 3;
   for (int i0 = threadIdx.x; i0 < n; i0 += SUM_BATCH * THREADS) {

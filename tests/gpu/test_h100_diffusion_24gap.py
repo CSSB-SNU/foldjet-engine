@@ -1,4 +1,4 @@
-"""H100 regressions vs engine 2.4.4 on the diffusion side (2026-11-12), the served pieces:
+"""H100 regressions vs engine 2.4.4 on the diffusion side, the served pieces:
 
 * ``pair_bias_all`` on the ``cuda`` backend is the fused hoist on H100 (pair 128 / 256, bf16 / fp32): each block's bias a contiguous
   head-major [1, H, L, L] slice (the bias-only block copies nothing per call), the PyTorch fold's values to rounding, the training path's

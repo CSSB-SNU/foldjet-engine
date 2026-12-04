@@ -11,7 +11,9 @@ F8_CFG: dict = {
     128: (3, 64, 6, 1, 1, 6, 128),
     64: (3, 64, 4, 1, 1),  # n64 blocks (tmn_kernels.cuh TMN_K1_F8 n64 store): the long D64 direct tile (BJ 64: TMA plane stores)
     384: (2, 64, 2, 6, 1),  # n64 blocks: the D384 direct tile of the bf16 route (an n128 D384 ring does not fit shared memory)
-}  # FP8 planes with the bf16-compute K1: three warpgroups, 24 KB ring slots (K1 0.84-0.90x of the earlier 2-warpgroup (2, 64, 4) tile, planes bit-identical); (2, 64, 4, 1, 1, 6, 128) is the two-warpgroup form
+    # FP8 planes with the bf16-compute K1: three warpgroups, 24 KB ring slots (K1 0.84-0.90x of the earlier 2-warpgroup (2, 64, 4) tile, planes
+    # bit-identical); (2, 64, 4, 1, 1, 6, 128) is the two-warpgroup form
+}
 #: FP8-compute K1 tiles: D128 runs three consumer warpgroups (192-token tiles, 24 KB z chunks in the ring slots)
 F8C_CFG: dict = {128: (3, 64, 6, 1, 1, 6, 128), 256: (3, 64, 4, 1, 1, 6, 128)}
 

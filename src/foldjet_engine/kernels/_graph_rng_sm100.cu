@@ -8,7 +8,7 @@
 // first: the previous stream work complete and visible, as for an ordinary launch) whose launch overlaps the previous kernel. Same
 // values, same stream order before the graph; every other fill_ goes to ATen's.
 //
-// Before (2026-11-17 part 6) TriMul (wide_aux.cu) and TriangleAttention (pack.cu) each registered their own override with their own
+// Before TriMul (wide_aux.cu) and TriangleAttention (pack.cu) each registered their own override with their own
 // registry: the last registration served the fills and the other family's scalars fell back to ATen's two launches. Here one
 // registration serves one registry; the families' extensions register their graphs' scalars through `api()` (a C table of function
 // pointers handed over by Python once per extension load: the extensions are separate shared objects).

@@ -1,5 +1,5 @@
-// rows_ops.cu -- torch bindings of the generic-width row kernels of the A100 triangle attention (rows_sm80.cuh), on the current CUDA stream.
-// The attention core's kernels are ops.cu's (a separate extension: this one builds in seconds).
+// rows_ops.cu -- torch bindings of the generic-width row kernels of the A100 triangle attention (rows_sm80.cuh), on the current CUDA
+// stream. The attention core's kernels are ops.cu's (a separate extension: this one builds in seconds).
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include <algorithm>
@@ -35,7 +35,8 @@ cudaStream_t stream() { return at::cuda::getCurrentCUDAStream(); }
 
 }  // namespace
 
-// ---- weights: wq / wk / wv / wg [H hd, D], wb [H, D] bf16 (contiguous) -> out [NR, D + 8] (folded: W diag(gamma) | b_hi | b_lo | 0 ...) or [4 DHp, D] (plain)
+// ---- weights: wq / wk / wv / wg [H hd, D], wb [H, D] bf16 (contiguous) -> out
+// [NR, D + 8] (folded: W diag(gamma) | b_hi | b_lo | 0 ...) or [4 DHp, D] (plain)
 void w_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tensor wg, torch::Tensor wb, torch::Tensor gamma, torch::Tensor beta, torch::Tensor out,
             int64_t D, int64_t H, int64_t hd, int64_t folded) {
   const torch::Tensor* ws[5] = {&wq, &wk, &wv, &wg, &wb};
@@ -81,7 +82,8 @@ void ln_rows(torch::Tensor x, torch::Tensor xh, torch::Tensor stats, int64_t D, 
   TORCH_CHECK(D % 64 == 0 && D >= 64 && D <= 512 && T % (L * L) == 0 && T < (int64_t(1) << 31), "ln_rows: D a multiple of 64 up to 512, T a multiple of L^2 below 2^31");
   check_rows(x, T, D, "ln_rows x");
   const bool padded = (D == 256 || D == 384 || D == 512) && xh.size(-1) == D + 32 && !stats.numel();
-  const bool bare = (D == 256 || D == 384 || D == 512) && xh.size(-1) == D;  // RTX 5090 inference: no constant columns (the shift is the GEMM bias)
+  const bool bare = (D == 256 || D == 384 || D == 512) && xh.size(-1) == D;  // RTX 5090 inference: no constant
+                                                                             // columns (the shift is the GEMM bias)
   check_rows(xh, T, D + (bare ? 0 : padded ? 32 : 8), "ln_rows xh");
   TORCH_CHECK(!stats.numel() || (stats.scalar_type() == at::kFloat && stats.is_contiguous() && stats.numel() == 2 * T), "ln_rows: stats [T, 2] fp32");
   a100::LnRowsParams p;
@@ -158,9 +160,11 @@ void out_rows(torch::Tensor y, torch::Tensor res, torch::Tensor ds, torch::Tenso
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// out = bf16(res + a w^T) in one cuBLASLt GEMM: the residual is the epilogue's C operand (beta = 1), so neither the product nor a row kernel's second pass exists.  a [T, K] (the starting frame),
-// w [N, K], res / out [T, N] (the module's layout; distinct).  The ending node (transposed) writes the transposed positions as L strided batches per sample: batch a is the rows a L .. a L + L - 1 of
-// `a`, its output rows b are at (b L + a) N (row stride L N, batch stride N).  Returns false when cuBLASLt offers no algorithm (the caller then runs the GEMM and out_rows).
+// out = bf16(res + a w^T) in one cuBLASLt GEMM: the residual is the epilogue's C operand (beta = 1), so neither the product nor a row
+// kernel's second pass exists.  a [T, K] (the starting frame), w [N, K], res / out [T, N] (the module's layout; distinct).  The ending node
+// (transposed) writes the transposed positions as L strided batches per sample: batch a is the rows a L .. a L + L - 1 of `a`, its output
+// rows b are at (b L + a) N (row stride L N, batch stride N).  Returns false when
+// cuBLASLt offers no algorithm (the caller then runs the GEMM and out_rows).
 struct ResPlan {
   bool ok = false;
   cublasLtMatmulDesc_t op = nullptr;
@@ -189,7 +193,8 @@ bool out_gemm_residual(torch::Tensor a, torch::Tensor w, torch::Tensor res, torc
     auto it = plans.find(key);
     if (it == plans.end()) {
       ResPlan p;
-      // row-major C = a w^T is, column-major, C^T (N x M) = w a^T: w first (transposed: it is [N, K] row-major = K x N column-major), a second
+      // row-major C = a w^T is, column-major, C^T (N x M) = w a^T: w first
+      // (transposed: it is [N, K] row-major = K x N column-major), a second
       cublasOperation_t o1 = CUBLAS_OP_T, o2 = CUBLAS_OP_N;
       const int32_t bc = (int32_t)batch;
       const int64_t a_stride = transposed ? L * K : 0, c_stride = transposed ? N : 0, c_ld = transposed ? L * N : N;
@@ -251,7 +256,8 @@ void dy_rows(torch::Tensor dout, torch::Tensor ds, torch::Tensor dy, int64_t L, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the gate's gradients: da [T, DHp] (= bf16(dy Wo)), o [T, DHp], g (strided gate columns) -> dg (strided: the gate columns of the gradient buffer), dov, a [T, DHp], delta [Z, H, L, L] fp32 or empty
+// the gate's gradients: da [T, DHp] (= bf16(dy Wo)), o [T, DHp], g (strided gate columns) -> dg
+// (strided: the gate columns of the gradient buffer), dov, a [T, DHp], delta [Z, H, L, L] fp32 or empty
 void gate_bwd(torch::Tensor da, torch::Tensor o, torch::Tensor g, torch::Tensor dg, torch::Tensor dov, torch::Tensor a, torch::Tensor delta, int64_t L, int64_t H) {
   const int64_t T = o.size(0), DHp = o.size(1);
   TORCH_CHECK(DHp == H * 32 && DHp <= 512 && T % (L * L) == 0 && T < (int64_t(1) << 31), "gate_bwd: DHp = 32 H");
@@ -269,7 +275,8 @@ void gate_bwd(torch::Tensor da, torch::Tensor o, torch::Tensor g, torch::Tensor 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the front's backward rows: dxn [T, D] (bf16(D W)), db [Z, H, L, L], wb [H, D], x / dout [T, D] (the module's layout), stats [T, 2], gamma [D] fp32 -> dpair [T, D] (the module's layout; not x / dout)
+// the front's backward rows: dxn [T, D] (bf16(D W)), db [Z, H, L, L], wb [H, D], x / dout [T, D] (the
+// module's layout), stats [T, 2], gamma [D] fp32 -> dpair [T, D] (the module's layout; not x / dout)
 static void ln_bwd_launch(torch::Tensor dxn, torch::Tensor db, torch::Tensor wb, torch::Tensor x, torch::Tensor stats, torch::Tensor dout, torch::Tensor gamma, torch::Tensor dpair,
                           int64_t L, int64_t H, int64_t transposed, const torch::Tensor* xh) {
   const int64_t T = x.size(0), D = x.size(1);
@@ -311,7 +318,8 @@ void ln_bwd(torch::Tensor dxn, torch::Tensor db, torch::Tensor wb, torch::Tensor
 }
 
 #ifdef TRIATTN_SM120
-// ln_bwd that also writes the forward's xh [T, D + 8] (RTX 5090 training: xh is not saved, the backward's weight-gradient GEMMs read this one)
+// ln_bwd that also writes the forward's xh [T, D + 8] (RTX 5090 training:
+// xh is not saved, the backward's weight-gradient GEMMs read this one)
 void ln_bwd_xh(torch::Tensor dxn, torch::Tensor db, torch::Tensor wb, torch::Tensor x, torch::Tensor stats, torch::Tensor dout, torch::Tensor gamma, torch::Tensor dpair,
                torch::Tensor xh, int64_t L, int64_t H, int64_t transposed) {
   TORCH_CHECK(xh.scalar_type() == at::kBFloat16 && xh.is_contiguous() && xh.numel() == x.size(0) * (x.size(1) + 8), "ln_bwd_xh: xh [T, D + 8] bf16");
@@ -319,11 +327,13 @@ void ln_bwd_xh(torch::Tensor dxn, torch::Tensor db, torch::Tensor wb, torch::Ten
 }
 #endif
 
-// the parameters' gradients (rows_sm80.cuh, wgrad_w_kernel): g [4 DHp + H, D + 8] fp32, go [D, DHp] fp32 -> dwq .. dwg [H hd, D], dwb [H, D], dwo [D, H hd] (bf16), dgamma / dbeta [D] (the LayerNorm parameters' dtype)
+// the parameters' gradients (rows_sm80.cuh, wgrad_w_kernel): g [4 DHp + H, D + 8] fp32, go [D, DHp] fp32 -> dwq
+// .. dwg [H hd, D], dwb [H, D], dwo [D, H hd] (bf16), dgamma / dbeta [D] (the LayerNorm parameters' dtype)
 void wgrad_w(torch::Tensor g, torch::Tensor go, torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tensor wg, torch::Tensor wb, torch::Tensor dwq, torch::Tensor dwk,
              torch::Tensor dwv, torch::Tensor dwg, torch::Tensor dwb, torch::Tensor dwo, torch::Tensor gamma, torch::Tensor beta, torch::Tensor dgamma, torch::Tensor dbeta,
              int64_t D, int64_t H, int64_t hd) {
-  const int64_t DHp = go.numel() / D;                                  // the hidden width of the layout: H 32 (heads padded to 32) or H hd (native)
+  const int64_t DHp = go.numel() / D;                                  // the hidden width of the layout: H 32
+                                                                       // (heads padded to 32) or H hd (native)
   const int64_t slot = DHp == H * hd ? hd : 32;
   TORCH_CHECK(g.is_cuda() && g.scalar_type() == at::kFloat && g.is_contiguous() && g.numel() == (4 * DHp + H) * (D + 8), "wgrad_w: g [4 DHp + H, D + 8] fp32");
   TORCH_CHECK(go.is_cuda() && go.scalar_type() == at::kFloat && go.is_contiguous() && go.numel() == D * DHp, "wgrad_w: go [D, DHp] fp32");
@@ -352,15 +362,17 @@ void wgrad_w(torch::Tensor g, torch::Tensor go, torch::Tensor wq, torch::Tensor 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ====================================================================================================================================================================
+// =========================================================================================================================================
 // The fused front / back kernels for d_pair 64 | 128 and hidden 64 | 128 (fused_sm80.cuh)
-// ====================================================================================================================================================================
+// =========================================================================================================================================
 namespace {
 
-// One persistent CTA of G::NW warps per SM (G::MINB per SM): each warp walks the tiles of the grid-stride with the weights resident in shared memory.
+// One persistent CTA of G::NW warps per SM (G::MINB per SM): each warp walks
+// the tiles of the grid-stride with the weights resident in shared memory.
 template <class G, int TILE, class Params>
 void launch_fused(void (*kernel)(const Params), int smem, const Params& p, int nsm_) {
-  static bool set[64] = {};                                   // the attribute is per device and per kernel instantiation (this function is instantiated per kernel)
+  static bool set[64] = {};                                   // the attribute is per device and per kernel instantiation
+                                                              // (this function is instantiated per kernel)
   const int dev = at::cuda::current_device() & 63;
   if (!set[dev]) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
@@ -372,7 +384,8 @@ void launch_fused(void (*kernel)(const Params), int smem, const Params& p, int n
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the instantiated geometries: d_pair 64 | 128 x hidden 64 | 128 with 32-channel heads, and the native 16-channel heads of d_pair 64 / hidden 64 (4 heads)
+// the instantiated geometries: d_pair 64 | 128 x hidden 64 | 128 with 32-channel
+// heads, and the native 16-channel heads of d_pair 64 / hidden 64 (4 heads)
 #define FUSED_WIDTHS(DIN, DH, HDV, ...)                                                                                                     \
   if ((DIN) == 64 && (DH) == 64 && (HDV) == 32) { constexpr int kDIN = 64, kDH = 64, kHD = 32; __VA_ARGS__ }                                \
   else if ((DIN) == 64 && (DH) == 128 && (HDV) == 32) { constexpr int kDIN = 64, kDH = 128, kHD = 32; __VA_ARGS__ }                         \
@@ -383,7 +396,8 @@ void launch_fused(void (*kernel)(const Params), int smem, const Params& p, int n
 
 }  // namespace
 
-// the front's weights: wq / wk / wv / wg [H hd, DIN], wb [H, DIN] bf16, gamma / beta [DIN] fp32 -> wp [4 DH + 8, DIN] bf16 (W' in f1_channel order), bvec [4 DH + 8] fp32
+// the front's weights: wq / wk / wv / wg [H hd, DIN], wb [H, DIN] bf16, gamma / beta
+// [DIN] fp32 -> wp [4 DH + 8, DIN] bf16 (W' in f1_channel order), bvec [4 DH + 8] fp32
 void fused_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tensor wg, torch::Tensor wb, torch::Tensor gamma, torch::Tensor beta, torch::Tensor wp,
                 torch::Tensor bvec, int64_t DIN, int64_t DH, int64_t H, int64_t hd) {
   const torch::Tensor* ws[5] = {&wq, &wk, &wv, &wg, &wb};
@@ -405,7 +419,8 @@ void fused_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Ten
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the front: x [T, DIN] bf16 (module layout), w [4 DH + 8, DIN], bvec, mask [Z, L] uint8 or empty -> out [T, 4 DH] (q | k | v | g), bias [Z, H, L, L], lnst [T, 2] fp32 / xh [T, DIN + 8] (training) or empty
+// the front: x [T, DIN] bf16 (module layout), w [4 DH + 8, DIN], bvec, mask [Z, L] uint8 or empty -> out
+// [T, 4 DH] (q | k | v | g), bias [Z, H, L, L], lnst [T, 2] fp32 / xh [T, DIN + 8] (training) or empty
 void fused_front(torch::Tensor x, torch::Tensor w, torch::Tensor bvec, torch::Tensor mask, torch::Tensor out, torch::Tensor bias, torch::Tensor lnst, torch::Tensor xh,
                  int64_t L, int64_t transposed, double eps, int64_t DIN, int64_t DH, int64_t hd) {
   const int64_t T = x.numel() / DIN, H = DH / hd, Z = T / (L * L);
@@ -429,7 +444,8 @@ void fused_front(torch::Tensor x, torch::Tensor w, torch::Tensor bvec, torch::Te
   })
 }
 
-// the back: o [T, DH], g [T, DH] (row stride g.stride(0)), wo [DIN, DH] bf16, res / out [T, DIN] (module layout, distinct), ds [Z, L, DIN] or empty
+// the back: o [T, DH], g [T, DH] (row stride g.stride(0)), wo [DIN, DH] bf16,
+// res / out [T, DIN] (module layout, distinct), ds [Z, L, DIN] or empty
 void fused_back(torch::Tensor o, torch::Tensor g, torch::Tensor wo, torch::Tensor res, torch::Tensor out, torch::Tensor ds, int64_t L, int64_t transposed, int64_t DIN, int64_t DH,
                 int64_t hd) {
   const int64_t T = o.size(0);
@@ -450,7 +466,8 @@ void fused_back(torch::Tensor o, torch::Tensor g, torch::Tensor wo, torch::Tenso
   })
 }
 
-// the back's backward: dout [T, DIN] (module layout), ds, o [T, DH], g (strided), wot [DH, DIN] -> dg (strided), dov [T, DH], dy [T, DIN], a [T, DH], delta [Z, H, L, L] fp32 or empty
+// the back's backward: dout [T, DIN] (module layout), ds, o [T, DH], g (strided), wot [DH,
+// DIN] -> dg (strided), dov [T, DH], dy [T, DIN], a [T, DH], delta [Z, H, L, L] fp32 or empty
 void fused_back_bwd(torch::Tensor dout, torch::Tensor ds, torch::Tensor o, torch::Tensor g, torch::Tensor wot, torch::Tensor dg, torch::Tensor dov, torch::Tensor dy, torch::Tensor a,
                     torch::Tensor delta, int64_t L, int64_t transposed, int64_t DIN, int64_t DH, int64_t hd) {
   const int64_t T = o.size(0), H = DH / hd;
@@ -475,7 +492,8 @@ void fused_back_bwd(torch::Tensor dout, torch::Tensor ds, torch::Tensor o, torch
   })
 }
 
-// the front's backward: d [T, 4 DH] (dq | dk | dv | dg, row stride d.stride(0)), db [Z, H, L, L], x / dout [T, DIN] (module layout), lnst [T, 2], wt [4, DIN, DH], wbt [DIN, H], gamma [DIN] fp32 -> dpair [T, DIN]
+// the front's backward: d [T, 4 DH] (dq | dk | dv | dg, row stride d.stride(0)), db [Z, H, L, L], x / dout
+// [T, DIN] (module layout), lnst [T, 2], wt [4, DIN, DH], wbt [DIN, H], gamma [DIN] fp32 -> dpair [T, DIN]
 void fused_front_bwd(torch::Tensor d, torch::Tensor db, torch::Tensor x, torch::Tensor lnst, torch::Tensor dout, torch::Tensor dpair, torch::Tensor wt, torch::Tensor wbt,
                      torch::Tensor gamma, int64_t L, int64_t transposed, int64_t DIN, int64_t DH, int64_t hd) {
   const int64_t T = x.size(0), H = DH / hd;
@@ -501,7 +519,8 @@ void fused_front_bwd(torch::Tensor d, torch::Tensor db, torch::Tensor x, torch::
   })
 }
 
-// the backward's weights: wq .. wg [H hd, DIN], wb [H, DIN], wo [DIN, H hd] bf16, gamma [DIN] (fp32 / bf16) -> wt [4, DIN, DH], wbt [DIN, H], wot [DH, DIN] bf16, gamma32 [DIN] fp32
+// the backward's weights: wq .. wg [H hd, DIN], wb [H, DIN], wo [DIN, H hd] bf16, gamma [DIN]
+// (fp32 / bf16) -> wt [4, DIN, DH], wbt [DIN, H], wot [DH, DIN] bf16, gamma32 [DIN] fp32
 void fused_bwd_pack(torch::Tensor wq, torch::Tensor wk, torch::Tensor wv, torch::Tensor wg, torch::Tensor wb, torch::Tensor wo, torch::Tensor gamma, torch::Tensor wt,
                     torch::Tensor wbt, torch::Tensor wot, torch::Tensor gamma32, int64_t DIN, int64_t DH, int64_t H, int64_t hd) {
   const torch::Tensor* ws[6] = {&wq, &wk, &wv, &wg, &wb, &wo};

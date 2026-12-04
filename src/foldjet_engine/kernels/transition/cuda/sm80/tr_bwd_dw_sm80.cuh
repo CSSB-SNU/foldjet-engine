@@ -15,7 +15,8 @@ namespace a100 {
 struct DWParams {
   const __nv_bfloat16* xn;     // [T][128] LN(x), bf16 (the forward's bits; the fused kernel writes it in its prologue)
   const __nv_bfloat16* dy;     // [T][128]
-  const __nv_bfloat16* wdw;    // [8 slices][W1s: 16 k-granules x 128 rows (0.5 Wa | Wb of 4 16-unit steps) | W3s: 16 x 64 rows (Ws^T)] x 16 B
+  const __nv_bfloat16* wdw;    // [8 slices][W1s: 16 k-granules x 128 rows (0.5 Wa | Wb
+                               // of 4 16-unit steps) | W3s: 16 x 64 rows (Ws^T)] x 16 B
   const float* gamma;
   const float* beta;
   float* part;                 // [nrep][3][512][128] f32

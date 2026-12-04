@@ -59,7 +59,7 @@ def test_folded_conditioning_matches_reference(model, dc, dp, bound, shared):
         b.set_backend("pytorch")
         ref = b(x.float(), cond.float(), pair.float(), mask).float()
     rel = float((out - ref).norm() / ref.norm())
-    # measured 2026-11-12 (H100): esmfold2 3.6e-3, boltz2 4.1e-3, protenix / rosettafold3 3.1e-3 (the unfolded step: 3.9e-3 / 4.9e-3 /
+    # measured (H100): esmfold2 3.6e-3, boltz2 4.1e-3, protenix / rosettafold3 3.1e-3 (the unfolded step: 3.9e-3 / 4.9e-3 /
     # 3.2e-3 / 3.2e-3)
     assert rel < bound, rel
 

@@ -19,6 +19,8 @@ selection helpers pick for each row's (samples, length) on the target's SM count
 The row extensions (``bias_only_dit_rows_cuda``, ``bias_only_dit_train_rows_cuda``, ``bias_only_dit_f32_rows_cuda``) are the portable
 builds (sm_80 / sm_90 / sm_100 images)."""
 
+# history: docs/version_history/kernels.bias_only_dit.cuda.prebuild_sm100.md
+
 from __future__ import annotations
 
 import functools as ft
@@ -63,8 +65,9 @@ def prebuild_sm100(target, rows):
     calls.append(ft.partial(_rows_ext, False))
     if any(r["mode"] == "train" for r in mine):
         calls.append(ft.partial(train._rows_ext, False))
-    # the pair-bias hoist of every dtype (integrations/bias_only_dit_hoist.py, runner.hoist; 2026-11-19 exact fp32 logits): the LN0 / softmax / bias-gradient
-    # rows (hoist.ext: ln0_fwd_rows_cuda, ...) and the fp32 row kernels (rows32: the tensor-core logits and hoist backward, the fp32 softmax), bf16 rows too
+    # the pair-bias hoist of every dtype (integrations/bias_only_dit_hoist.py, runner.hoist; exact fp32 logits): the LN0 / softmax /
+    # bias-gradient rows (hoist.ext: ln0_fwd_rows_cuda, ...) and the fp32 row kernels (rows32: the tensor-core logits and hoist backward,
+    # the fp32 softmax), bf16 rows too
     calls.append(hoist.ext)
     calls.append(tf32.rows32)
     for r in mine:
@@ -77,7 +80,8 @@ def prebuild_sm100(target, rows):
         hd = _head_defs(nh, dh)
         hp = 2 if dh == 32 else 1
         f32 = r["dtype"] == "float32"
-        if not f32 and int(d.get("d_pair", 128)) in (128, 256):  # hoist.logits_sm100: the bf16 pair rows' tcgen05 logits (eval hoist and training forward)
+        # hoist.logits_sm100: the bf16 pair rows' tcgen05 logits (eval hoist and training forward)
+        if not f32 and int(d.get("d_pair", 128)) in (128, 256):
             calls.append(_cubin("bo_logits_sm100", (f"CP={int(d.get('d_pair', 128))}",), _dir))
         lengths, samples = r["lengths"], r["samples"]
         shapes = [(S, L) for S in samples for L in lengths]
@@ -85,7 +89,8 @@ def prebuild_sm100(target, rows):
             calls.append(_cubin("bo_pack_sm100", (), _dir))  # runner._pack_b200: the three-kernel step's pack in one launch
             calls.append(_cubin("bo_tab_sm100", (), _dir))  # runner._tab_b200: the one-block conditioning table pass
             if not f32:
-                # inf3_bf16_ready: every tail (CL 8 / 6 and the pair tail) for x / out fp32 and bf16, every front for x fp32 and bf16, a PDL core
+                # inf3_bf16_ready: every tail (CL 8 / 6 and the pair tail) for x / out fp32 and bf16, every front for x fp32 and bf16, a PDL
+                # core
                 for cl in (*inf3_bf16.TAIL_CLUSTERS, inf3_bf16.TAIL_PAIR):
                     for xbf, obf in ((True, True), (True, False), (False, False), (False, True)):
                         if cl == inf3_bf16.TAIL_PAIR:

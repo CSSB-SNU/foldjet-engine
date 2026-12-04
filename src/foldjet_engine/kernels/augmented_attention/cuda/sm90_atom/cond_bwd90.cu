@@ -1,5 +1,6 @@
 // cond_bwd90.cu — backward of the conditioning tables (sm_90a, wgmma), per 16-row warp tile:
-//   dn = dmod[:, 0:128] Ws1' + dmod[:, 128:256] Wb1' + dmod[:, 384:512] Ws2' + dmod[:, 512:640] Wb2' + dmkv[:, 0:128] Wkp' + dmkv[:, 128:256] Wks'
+//   dn = dmod[:, 0:128] Ws1' + dmod[:, 128:256] Wb1' + dmod[:, 384:512] Ws2' + dmod[:, 512:640] Wb2' + dmkv[:, 0:128] Wkp' + dmkv[:,
+//   128:256] Wks'
 //   dcraw = dmod[:, 256:384] Wso + dmod[:, 640:768] Wst
 //   dc = LN'(dn) + dcraw          (the LayerNorm weights are folded into W'; their gradients come from the weight gradients)
 // SPDX-License-Identifier: Apache-2.0

@@ -2,23 +2,27 @@
 //
 //   o[i] = softmax_j( scale q_i . k_j ) v_j       over |i - j| <= HW and j < seqused, per (sample n, head h)
 //
-// The Triton ``_swa_attn_fwd_kernel``'s statement, padding rows included: a query >= seqused reads q = 0 (so its lse is log(number of valid keys in its
-// window), or 0 when there are none) and writes o = 0.  Q / K / V are bf16 tensors viewed as [N][S][H][32] with any element strides (``Str3``: the fused block's head-major
-// [N][H][S][32] planes, the module's row-major [N][S][H][32], a slice of the fused qkv projection); O is row-major [N S][C] (head h in columns 32 h ..), bf16; lse [N][H][S] fp32
-// (natural log of the softmax denominator of the scaled scores).
+// The Triton ``_swa_attn_fwd_kernel``'s statement, padding rows included: a query >= seqused reads q = 0 (so its lse is log(number of valid
+// keys in its window), or 0 when there are none) and writes o = 0.  Q / K / V are bf16 tensors viewed as [N][S][H][32] with any element
+// strides (``Str3``: the fused block's head-major [N][H][S][32] planes, the module's row-major [N][S][H][32], a slice of the fused qkv
+// projection); O is row-major [N S][C] (head h in columns 32 h ..), bf16; lse [N][H][S] fp32 (natural log of the softmax denominator of the
+// scaled scores).
 //
-// One CTA = 8 warps x 16 queries = 128 queries of one (n, h).  Its keys are the span [i0 - HW, i0 + 128 + HW) = 256 rows, loaded once through cp.async
-// (zero-filled outside [0, seqused)); a warp's 16 queries need 144 of them, so its scores are 18 n8 tiles in registers (72 fp32) and the softmax is a single
-// pass: the row maximum over the whole window, no running rescale.  Only the first and last 16 keys of a warp's window cross the band's edge, but the mask
-// (r <= t <= r + 128 for the query row r and the key t of the warp's span, and 0 <= j < seqused) is applied to every score: it is a few integer
-// compares.  P goes to bf16 for the PV products, the denominator is the fp32 sum of the unrounded P (as the Triton kernel).
+// One CTA = 8 warps x 16 queries = 128 queries of one (n, h).  Its keys are the span [i0 - HW, i0 + 128 + HW) = 256 rows, loaded once
+// through cp.async (zero-filled outside [0, seqused)); a warp's 16 queries need 144 of them, so its scores are 18 n8 tiles in registers (72
+// fp32) and the softmax is a single
+// pass: the row maximum over the whole window, no running rescale.  Only the first and last 16 keys of a warp's window cross the band's
+// edge, but the mask (r <= t <= r + 128 for the query row r and the key t of the warp's span, and 0 <= j < seqused) is applied to every
+// score: it is a few integer compares.  P goes to bf16 for the PV products, the denominator is the fp32 sum of the unrounded P (as the
+// Triton kernel).
 #pragma once
 #include "sm80_common.cuh"
 
 namespace sw80 {
 
 constexpr int AF_HD = 32, AF_H = 4, AF_C = 128, AF_HW = 64;
-constexpr int AF_NW = 8, AF_QT = AF_NW * 16, AF_SPAN = AF_QT + 2 * AF_HW, AF_KP = 80;     // 80-byte rows (5 granules): ldmatrix is conflict free
+constexpr int AF_NW = 8, AF_QT = AF_NW * 16, AF_SPAN = AF_QT + 2 * AF_HW, AF_KP = 80;     // 80-byte rows (5 granules):
+                                                                                          // ldmatrix is conflict free
 constexpr int AF_NKT = (16 + 2 * AF_HW) / 8;                                              // n8 key tiles of a warp's 144-key window
 constexpr int AF_SMEM = 2 * AF_SPAN * AF_KP;
 
@@ -41,7 +45,8 @@ struct AttnFwdParams {
   float* o32;                   // non-null: O is written here in fp32 [N S][128] instead of p.o (the fp32 block)
 };
 
-// the row stride of a tensor in the kernels: HM (the fused block's head-major [N][H][S][32] planes) makes it the compile-time 32, so the address arithmetic of the DiT's kernels is the one it always was
+// the row stride of a tensor in the kernels: HM (the fused block's head-major [N][H][S][32] planes)
+// makes it the compile-time 32, so the address arithmetic of the DiT's kernels is the one it always was
 template <bool HM>
 DEVI long long row_stride(long long runtime) { return HM ? (long long)AF_HD : runtime; }
 
@@ -110,9 +115,11 @@ __global__ void __launch_bounds__(AF_NW * 32, 2) attn_fwd_kernel(const AttnFwdPa
     mma16816(s[nt], qa[1], b[2], b[3]);
   }
 
-  // ---- mask and row maxima: row r (g8 or g8 + 8), key t = 8 nt + 2 q4 + {0, 1}; valid iff r <= t <= r + 128 and 0 <= q0 - HW + t < seqused
+  // ---- mask and row maxima: row r (g8 or g8 + 8), key t = 8 nt + 2 q4
+  // + {0, 1}; valid iff r <= t <= r + 128 and 0 <= q0 - HW + t < seqused
   const int jb = q0 - AF_HW;
-  // the band (r <= t <= r + 128) only cuts the first two and the last two n8 tiles of the 18, and the sequence bounds only the warps at its ends: inside the sequence the mask is applied to those four tiles
+  // the band (r <= t <= r + 128) only cuts the first two and the last two n8 tiles of the 18, and the
+  // sequence bounds only the warps at its ends: inside the sequence the mask is applied to those four tiles
   const bool inside = jb >= 0 && jb + 16 + 2 * AF_HW <= su;
   float mx0 = -INFINITY, mx1 = -INFINITY;
 #pragma unroll

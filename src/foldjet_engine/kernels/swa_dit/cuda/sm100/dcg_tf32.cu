@@ -4,7 +4,8 @@
 //                                                                                                   after the FFN adaLN backward)
 //   late  (after the qkvg adaLN backward):                 dc = (E + dmod[:, 0:2C] Wmod[0:2C]) silu'(c)  [+ PREV] [+ XADD]
 // The late launch is K = 2C (one third of the GEMM) with the silu' (and the stack's running sum, mod_bwd_tf32.cu swa_mod_dsilu_acc_sm100's
-// equations) in its epilogue. TF32 operands (dmod fp32 as the MMA reads it, Wmod fp32), fp32 accumulation; another sum order than one K = 6C
+// equations) in its epilogue. TF32 operands (dmod fp32 as the MMA reads
+// it, Wmod fp32), fp32 accumulation; another sum order than one K = 6C
 // GEMM (E is summed first): deterministic (no atomics, fixed order).
 // One CTA per (128-row tile, NB-column split): warp 0 TMA producer (the first NST stages one lane each -- a TMA issue costs its thread ~600
 // clocks; the Wmod boxes before griddepcontrol.wait), warp 1 TMEM allocator + MMA issuer, warps 4-7 the epilogue (thread = tile row = TMEM
@@ -39,7 +40,8 @@ DEVI uint32_t bf2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %
 }  // namespace dcg
 
 constexpr int C = 128, NSTMAX = 12;                                    // ring slots: as many as fit (NB 32: 11, 64: 9, 128: 6)
-constexpr int SA = 128 * 128;                                          // A [128][32] fp32 16 KB | B [NB / 32 atoms][32][32] fp32 (NB * 128 B)
+constexpr int SA = 128 * 128;                                          // A [128][32] fp32 16 KB | B [NB / 32
+                                                                       // atoms][32][32] fp32 (NB * 128 B)
 constexpr int DATA = 225280, O_BAR = DATA, SMEM_BYTES = O_BAR + 256;   // 11 slots of NB 32
 static_assert(SMEM_BYTES <= 232448, "shared memory");
 

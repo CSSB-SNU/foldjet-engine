@@ -55,7 +55,8 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void post90_fwd(const T* __rest
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * ROWS + warp * 16;
-  const size_t mrow = row0 % (size_t)nmod;   // rows of the modulation tables (nmod = M: per sample; = N: one conditioning shared by the samples)
+  const size_t mrow = row0 % (size_t)nmod;   // rows of the modulation tables (nmod = M: per sample;
+                                             // = N: one conditioning shared by the samples)
   // step s: 0, 1 = Wo units; 2 + j = chunk j
   auto issue = [&](int s) {
     const uint32_t d = base + (s & 1) * BUF;

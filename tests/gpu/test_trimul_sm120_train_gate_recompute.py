@@ -1,6 +1,7 @@
-"""RTX 5090 (sm_120a) TriMul bf16 training, wide path (d_pair 128, hidden 128): the forward saves p' but not the output gate's pre-activation g' (36 MiB at L 384);
-the backward recomputes g' = x_n W_g^T / 2 from the LayerNorm-ed input.  The saved bytes drop by one [T, D] bf16 tensor and the gradients stay inside the bf16
-noise of the saved-g' path (they are not bit-identical: x_n is rounded to bf16 before the GEMM)."""
+"""RTX 5090 (sm_120a) TriMul bf16 training, wide path (d_pair 128, hidden 128): the forward saves p' but not the output gate's
+pre-activation g' (36 MiB at L 384); the backward recomputes g' = x_n W_g^T / 2 from the LayerNorm-ed input.  The saved bytes drop by one
+[T, D] bf16 tensor and the gradients stay inside the bf16 noise of the saved-g'
+path (they are not bit-identical: x_n is rounded to bf16 before the GEMM)."""
 
 import copy
 
@@ -63,7 +64,8 @@ def test_gate_recompute_saves_one_gate_tensor_and_matches(outgoing: bool, monkey
 @pytest.mark.parametrize("mode", [0, 1])
 @pytest.mark.parametrize("length", [128, 256])
 def test_repicked_plane_gemm_tile_is_bitwise_the_old_tile(mode: int, length: int) -> None:
-    """Hidden 128, L 128 / 256 (modes 0 / 1): the 64 x 64 tile the table names now gives the bits of the 128 x 128 tile it replaced (the k order per element is the same)."""
+    """Hidden 128, L 128 / 256 (modes 0 / 1): the 64 x 64 tile the table names now gives
+    the bits of the 128 x 128 tile it replaced (the k order per element is the same)."""
     from foldjet_engine.kernels.trimul_inproj.cuda import contract_sm80
 
     assert contract_sm80.SM120_TILES[(mode, 128, length)] == 4

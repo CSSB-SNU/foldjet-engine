@@ -1,4 +1,4 @@
-// tg_bwd_small.cu -- (round 3, training) the generic Transition backward at a few row tiles in ONE launch on the B200 (sm_100a), for the
+// tg_bwd_small.cu -- the generic Transition backward at a few row tiles in ONE launch on the B200 (sm_100a), for the
 // single-track cells whose forward is the small-M chain (fused_small_sm100a.chain, which keeps [a | b]): fp32 (TF32) D 384 / 768 and bf16
 // D 768, n 2. The generic backward ran 5-6 launches there (tg_split_tf32, GATE_AB, PLAIN split K, tg_ln_bwds, tg_dw), each a few us of
 // fixed latency at one to six row tiles; here they are phases of one persistent grid (one CTA per SM, 320 threads) separated by software
@@ -56,7 +56,8 @@ using namespace s100;
 #define PROBE 0
 #endif
 #ifndef LNW
-#define LNW 1                                      // P3: several warps per row where the CTA's rows leave warps idle (A/B: 0 = one per warp)
+#define LNW 1                                      // P3: several warps per row where the CTA's rows
+                                                   // leave warps idle (A/B: 0 = one per warp)
 #endif
 #ifndef LN2SB
 #define LN2SB 4                                    // P3 with two warps per row: d_xn slabs per load round
@@ -65,10 +66,12 @@ using namespace s100;
 #define EWU 2                                      // P1b: vectors per thread per load round (A/B: 1 = one per round)
 #endif
 #ifndef BREL
-#define BREL 1                                     // the barrier arrival as atom.add.release.gpu instead of __threadfence + atomicAdd (A/B: 0)
+#define BREL 1                                     // the barrier arrival as atom.add.release.gpu
+                                                   // instead of __threadfence + atomicAdd (A/B: 0)
 #endif
 #ifndef PFSEL
-#define PFSEL 1                                    // the proxy fences only at the barriers whose data the next phase TMA-loads (A/B: 0 = all)
+#define PFSEL 1                                    // the proxy fences only at the barriers whose
+                                                   // data the next phase TMA-loads (A/B: 0 = all)
 #endif
 #ifndef NTW
 #define NTW 64
@@ -190,7 +193,8 @@ DEVI void grid_sync(unsigned* cnt, unsigned target, unsigned* gen = nullptr, uns
     gstamp(ps);
 #if BREL
     gstamp(ps ? ps + 1 : ps);
-    unsigned old;                                  // the arrival as a gpu-scope release (cumulative over the CTA's writes ordered by bar.sync)
+    unsigned old;                                  // the arrival as a gpu-scope release (cumulative
+                                                   // over the CTA's writes ordered by bar.sync)
     asm volatile("atom.add.release.gpu.global.u32 %0, [%1], 1;" : "=r"(old) : "l"(cnt) : "memory");
 #else
     __threadfence();
@@ -328,8 +332,8 @@ DEVI void ln_rows(float* red, int c, int G, int M, int KSP, int MP, int npr, con
 // (OCG x 32); d_xn: pA [dA | dB] [M][2H] (BKE x 128), pB [Wa; Wb]^T [D][2H] (BKE x BNP), pO slabs [KSP MP][D] fp32 (32 x 32); dW (MN-major,
 // EPB x 64): wdy dyg, wh h, wdab [dA | dB], wxn xn, wdylo dylo (fp32).
 // DY the incoming gradient (fp32: split in P0 into DYG / DYLO, which the maps above read; bf16: the maps read DY itself), AB the forward's
-// [a | b] (gate epilogue), X / MEAN / RSTD / GAMMA the forward's, DX out, DXN the slabs pO writes, DWS [D][H] / DWAB [2H][D] / DGB [2D] fp32
-// out, PART [G][2D] fp32 scratch, CNT 8 counters. KSP d_xn K slices (slab stride MP rows; 1: MP = 0), NPC d_xn CTAs.
+// [a | b] (gate epilogue), X / MEAN / RSTD / GAMMA the forward's, DX out, DXN the slabs pO writes, DWS [D][H] / DWAB [2H][D] / DGB [2D]
+// fp32 out, PART [G][2D] fp32 scratch, CNT 8 counters. KSP d_xn K slices (slab stride MP rows; 1: MP = 0), NPC d_xn CTAs.
 extern "C" __global__ void __launch_bounds__(NTHR, 1)
 tg_bwd_small_sm100(const __grid_constant__ CUtensorMap gA, const __grid_constant__ CUtensorMap gB, const __grid_constant__ CUtensorMap gR,
                    const __grid_constant__ CUtensorMap gOh, const __grid_constant__ CUtensorMap gOd, const __grid_constant__ CUtensorMap pA,
@@ -401,7 +405,8 @@ tg_bwd_small_sm100(const __grid_constant__ CUtensorMap gA, const __grid_constant
 #if GSPLIT
   // P1a: dh = dy Ws over KSG K slices (fp32 slabs [KSG][M][H] at GP), every CTA; P1b: the gate elementwise from the slabs and [a | b]
   gsk::tg_gemm_roles(&gA, &gA, &gB, &gB, &gB, &gOh, &gOh, GP, DGB, M, HID, DIM, 0, 0, 0, KSG, M, BK, su, tmem, c, G, GP);
-  __syncwarp();                                    // the roles leave lanes 0 (TMA / MMA issue) diverged: reconverge each warp before bar.sync
+  __syncwarp();                                    // the roles leave lanes 0 (TMA / MMA issue)
+                                                   // diverged: reconverge each warp before bar.sync
   tc_fence_before();
   STS(1);
   grid_sync(CNT + 4, target, nullptr, PSA(18), false);   // the dh slabs: generic stores, read with ld.global.cg

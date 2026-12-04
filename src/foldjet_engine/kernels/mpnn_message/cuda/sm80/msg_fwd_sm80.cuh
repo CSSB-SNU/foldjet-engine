@@ -1,14 +1,18 @@
 // msg_fwd_sm80.cuh -- the fused hidden-message reduction of ProteinMPNN on A100 (sm_80), forward (and the no-grad inference):
 //
-//   a = bf16(gelu(P))   projected = bf16(a W^T + bias)   hidden = bf16(gelu(projected))   reduced[g, :] = sum_k mask[g, k] hidden[g, k, :] / scale
+//   a = bf16(gelu(P))   projected = bf16(a W^T + bias)   hidden = bf16(gelu(projected))   reduced[g, :] = sum_k mask[g, k] hidden[g, k, :]
+//                                                                                         / scale
 //
-// P [G * 48, 128] bf16 (the rounding points are those of the Triton kernel and of the bf16 PyTorch module), W [128, 128] bf16 [out, in], mask fp32, reduced [G, 128] fp32.
-// The GEMM is run TRANSPOSED: C^T[o][n] = sum_i W[o][i] a[n][i], so that W is the A operand (its row-major [out, in] layout is the fragment layout: ldmatrix from shared memory) and the activation tile is
-// the B operand straight from the tile in registers, and the sum over the 48 neighbours n is a sum over the columns of C^T: thread-local over a lane's columns and ONE quad shuffle (2 xor steps) per group,
-// not a 3-level cross-lane reduction.  The kernel is bound by the two GELUs (2 x 128 per row; 9 FMA-pipe + 2 MUFU instructions each, see mpnn_common.cuh) -- not by the tensor cores or HBM.
+// P [G * 48, 128] bf16 (the rounding points are those of the Triton kernel and of the bf16 PyTorch module), W [128, 128] bf16 [out, in],
+// mask fp32, reduced [G, 128] fp32. The GEMM is run TRANSPOSED: C^T[o][n] = sum_i W[o][i] a[n][i], so that W is the A operand (its
+// row-major [out, in] layout is the fragment layout: ldmatrix from shared memory) and the activation tile is the B operand straight from
+// the tile in registers, and the sum over the 48 neighbours n is a sum over the columns of C^T: thread-local over a lane's columns and ONE
+// quad shuffle (2 xor steps) per group, not a 3-level cross-lane reduction.  The kernel is bound by the two GELUs
+// (2 x 128 per row; 9 FMA-pipe + 2 MUFU instructions each, see mpnn_common.cuh) -- not by the tensor cores or HBM.
 //
-// One warp = one group at a time (three 16-row tiles), no inter-warp traffic: a CTA of 16 warps keeps the 32 KB weight resident in shared memory (swizzled, one copy for the 16 warps); every warp owns a 4 KB
-// tile buffer (cp.async, single buffered: the tile is consumed into the B-fragment registers by 8 ldmatrix before the next tile's copy is issued, which then overlaps this tile's whole compute).
+// One warp = one group at a time (three 16-row tiles), no inter-warp traffic: a CTA of 16 warps keeps the 32 KB weight resident in shared
+// memory (swizzled, one copy for the 16 warps); every warp owns a 4 KB tile buffer (cp.async, single buffered: the tile is consumed into
+// the B-fragment registers by 8 ldmatrix before the next tile's copy is issued, which then overlaps this tile's whole compute).
 #pragma once
 #include "mpnn_common.cuh"
 
@@ -51,8 +55,9 @@ __global__ void __launch_bounds__(MsgFwdCfg::NTHR, MsgFwdCfg::MINB) msg_fwd_kern
   const int64_t ntiles = ng * 3;
   const uint32_t tb = sb + C::W_BYTES + warp * C::WSTRIDE;
 
-  // per-lane ldmatrix addressing.  A fragments (W, rows of 16 outputs, k step s): matrix mi = lane >> 3 -> row (mi & 1) * 8 + (lane & 7), granule 2 s + (mi >> 1);
-  // B fragments (tile rows n, k step s): matrix mi -> tile row (mi >> 1) * 8 + (lane & 7), granule 2 s + (mi & 1).  Both rows are 256 B swizzled by (row & 7) = lane & 7.
+  // per-lane ldmatrix addressing.  A fragments (W, rows of 16 outputs, k step s): matrix mi = lane >> 3 -> row (mi & 1) * 8 + (lane & 7),
+  // granule 2 s + (mi >> 1); B fragments (tile rows n, k step s): matrix mi -> tile row (mi >> 1) * 8 + (lane & 7), granule 2 s + (mi & 1).
+  // Both rows are 256 B swizzled by (row & 7) = lane & 7.
   const int mi = lane >> 3, x7 = lane & 7;
   const uint32_t abase = sb + ((mi & 1) * 8 + x7) * 256;
   const uint32_t bbase = tb + ((mi >> 1) * 8 + x7) * 256;
@@ -88,7 +93,8 @@ __global__ void __launch_bounds__(MsgFwdCfg::NTHR, MsgFwdCfg::MINB) msg_fwd_kern
   for (int64_t k = 0; k < ntiles; ++k) {
     cp_async_wait<0>();
     __syncwarp();
-    uint32_t bfr[8][4];                                            // GELU'd activation, B fragments: [k step][n tile 0: b0, b1; n tile 1: b0, b1]
+    uint32_t bfr[8][4];                                            // GELU'd activation, B fragments: [k step][n
+                                                                   // tile 0: b0, b1; n tile 1: b0, b1]
 #pragma unroll
     for (int s = 0; s < 8; ++s) ldsm_x4(bfr[s], bbase + ((((2 * s + gb) ^ x7)) << 4));
     const uint2 m0 = lds64(tb + C::TILE + (2 * q4) * 4), m1 = lds64(tb + C::TILE + (8 + 2 * q4) * 4);

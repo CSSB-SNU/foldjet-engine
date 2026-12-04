@@ -184,7 +184,8 @@ def attn_esm_sm100(q, k, v, bias2, lse=None):
     return o
 
 
-#: ESMFold2's training kernels on sm_100a (bf16): the attention backward (``lattn_esm_dq.cu``: dQ + the bias gradient; ``lattn_esm_dkv.cu``: dK,
+#: ESMFold2's training kernels on sm_100a (bf16): the attention backward (``lattn_esm_dq.cu``: dQ + the bias gradient; ``lattn_esm_dkv.cu``:
+#: dK,
 #: dV), the q / k RMSNorm + rotary backward and the conditioning's SiLU backward (``lesm.cu``), the position-indexed pair bias backward
 #: (``lbias.cu``; its block partials reduced by ``local_bias_fin``). Loaded apart from the inference kernels (``load_esm_train``).
 KERNELS_ESM_TRAIN = {
@@ -337,7 +338,8 @@ def esm_bias_bwd(z, gamma, wb, dbias2, kmask, n0, eps=1e-5):
     return dz, dgamma, dwb
 
 
-#: ESMFold2's fp32-path kernels on sm_100a (TF32 attention: ``lattn_esm_tf32.cu``; the fp32 q / k norm + rotary of ``lesm.cu``), loaded apart
+#: ESMFold2's fp32-path kernels on sm_100a (TF32 attention: ``lattn_esm_tf32.cu``; the fp32 q / k norm + rotary of ``lesm.cu``), loaded
+#: apart
 #: (``load_esm32``).
 KERNELS_ESM32 = {
     "esm32": ("lattn_esm_tf32", "local_attn_esm_tf32", 188672),

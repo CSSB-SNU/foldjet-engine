@@ -63,7 +63,8 @@ using namespace tmn; using namespace tmn::sm90;
 #define INPLACE_P 0  // 1: p is written back into the score registers (no separate pa array): fewer live registers, room for BLKSM 3
 #endif
 #ifndef MC_BIAS
-#define MC_BIAS 0    // 1: the cluster-multicast bias tile in shared memory (width 32 only fits two CTAs / SM); measured 0.99x at 24 x 32, off
+#define MC_BIAS 0    // 1: the cluster-multicast bias tile in shared memory (width
+                     // 32 only fits two CTAs / SM); measured 0.99x at 24 x 32, off
 #endif
 #ifndef PREFETCH_BIAS
 #define PREFETCH_BIAS 0  // 1: block n + 1's bias is loaded into registers while block n's QK wgmma / softmax run
@@ -77,8 +78,8 @@ using namespace tmn; using namespace tmn::sm90;
                      // max shuffles, barriers) at the cost of 32 more score registers
 #endif
 #ifndef BIAS_L1PF
-#define BIAS_L1PF 0  // > 0: each warp prefetches its 16 rows' bias lines (2 x 128 B a row) BIAS_L1PF blocks ahead into L1: one instruction a
-                     // block; the bias seed then hits L1 (the wgmma fence waited on the L2 / DRAM latency of the bias loads)
+#define BIAS_L1PF 0  // > 0: each warp prefetches its 16 rows' bias lines (2 x 128 B a row) BIAS_L1PF blocks ahead into L1: one instruction
+                     // a block; the bias seed then hits L1 (the wgmma fence waited on the L2 / DRAM latency of the bias loads)
 #endif
 #ifndef BIAS_AFTER
 #define BIAS_AFTER 0 // 1: the QK wgmma overwrites the scores (scale-d = 0) and the bias is loaded under it and ADDED afterwards: the wgmma
@@ -275,7 +276,8 @@ attn_tf32_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_consta
   }
 
   // ---- consumer warpgroups: 64 query rows each
-  const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31, warp = (tid >> 5) & 3;   // wg: warp-uniform to the compiler (descriptors in uniform registers)
+  const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31, warp = (tid >> 5) & 3;   // wg: warp-uniform to the compiler
+                                                                                                  // (descriptors in uniform registers)
   const int g = lane >> 2, t = lane & 3;
   const int row = m0 + wg * 64 + warp * 16 + g;                     // this lane's rows: row, row + 8 (within the sample)
   const float* brow0 = Bias + ((size_t)head * L + row) * L + 2 * t;

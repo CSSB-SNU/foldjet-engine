@@ -1,8 +1,9 @@
-// The OuterProductMean's grouped outer product on A100 with the dead tokens skipped: O[(i, c), (j, e)] = sum_s a[s, i, c] b[s, j, e], i.e. O = A^T B with
-// A, B [S, 32 L] (the prologue's s-major operands), on a CUTLASS 2.x sm_80 GEMM (128 x 128 x 32 tiles, 64 x 64 warps, 4-stage cp.async pipeline: 0.96 of
-// cuBLAS on the bare product).  A token whose mask column is all zero (padding: masked in every MSA row) has a = b = 0, so every O block of a pair with
-// such a token is exactly 0: a threadblock whose 4 row tokens (or 4 column tokens) are all dead writes its zero tile instead of running the K loop.  The
-// liveness comes from the device ([L] uint8), so the launch is shape-static (CUDA graphs) and the result is the dense product's, bit for bit.
+// The OuterProductMean's grouped outer product on A100 with the dead tokens skipped: O[(i, c), (j, e)] = sum_s a[s, i, c] b[s, j, e], i.e.
+// O = A^T B with A, B [S, 32 L] (the prologue's s-major operands), on a CUTLASS 2.x sm_80 GEMM (128 x 128 x 32 tiles, 64 x 64 warps,
+// 4-stage cp.async pipeline: 0.96 of cuBLAS on the bare product).  A token whose mask column is all zero (padding: masked in every MSA row)
+// has a = b = 0, so every O block of a pair with such a token is exactly 0: a threadblock whose 4 row tokens (or 4 column tokens) are all
+// dead writes its zero tile instead of running the K loop.  The liveness comes from the device ([L] uint8), so the launch is shape-static
+// (CUDA graphs) and the result is the dense product's, bit for bit.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -21,12 +22,14 @@ using Gemm = cutlass::gemm::device::Gemm<bf, cutlass::layout::ColumnMajor, bf, c
 using GK = Gemm::GemmKernel;
 
 __global__ void __launch_bounds__(GK::kThreadCount) ogemm_skip_kernel(typename GK::Params params, const uint8_t* __restrict__ live, bf* __restrict__ out,
-                                                                     int ldo, int ch) {   // ch: channels per token (32: the OPM, 8: a Chai-1 group)
+                                                                     int ldo, int ch) {   // ch: channels per token (32:
+                                                                                          // the OPM, 8: a Chai-1 group)
   extern __shared__ __align__(16) unsigned char smem[];
   typename GK::ThreadblockSwizzle sw;
   const cutlass::gemm::GemmCoord tile = sw.get_tile_offset(params.swizzle_log_tile);
   if (params.grid_tiled_shape.m() <= tile.m() || params.grid_tiled_shape.n() <= tile.n()) return;
-  const int tpt = TM / ch, t0 = tile.m() * tpt, u0 = tile.n() * tpt;      // tokens per tile side (4 or 16), 4-byte words of the liveness bytes
+  const int tpt = TM / ch, t0 = tile.m() * tpt, u0 = tile.n() * tpt;      // tokens per tile side (4 or 16),
+                                                                          // 4-byte words of the liveness bytes
   uint32_t lm = 0u, ln = 0u;
   for (int w = 0; w < tpt / 4; ++w) {
     lm |= *reinterpret_cast<const uint32_t*>(live + t0 + 4 * w);
@@ -47,8 +50,8 @@ __global__ void __launch_bounds__(GK::kThreadCount) ogemm_skip_kernel(typename G
 }  // namespace
 
 #ifndef MWE_SM120
-// The batched form (the Chai-1 groups: G products of one launch share the liveness): one launch of G x tiles instead of G launches of 3 waves with a
-// 0.67-full last one (A100, L 384, 8 groups: 8 x 90 us = 721 us -> one launch of 21 waves; cuBLAS's bmm does the same).
+// The batched form (the Chai-1 groups: G products of one launch share the liveness): one launch of G x tiles instead of G launches of 3
+// waves with a 0.67-full last one (A100, L 384, 8 groups: 8 x 90 us = 721 us -> one launch of 21 waves; cuBLAS's bmm does the same).
 namespace batched {
 using GemmB = cutlass::gemm::device::GemmBatched<bf, cutlass::layout::ColumnMajor, bf, cutlass::layout::RowMajor, bf, cutlass::layout::RowMajor, float,
                                                  cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, cutlass::gemm::GemmShape<TM, TN, TK>,
@@ -85,8 +88,8 @@ __global__ void __launch_bounds__(GKB::kThreadCount) kernel(typename GKB::Params
 #endif
 
 #ifdef MWE_SM120
-// The RTX 5090 (sm_120a, 99 KB of shared memory): from 16384 product rows (L 512 at 32 channels) a 256 x 128 tile, 3 stages (72 KB; 3-5 % ahead
-// of 128 x 128 there, behind it on the shorter products, which keep the kernel above).
+// The RTX 5090 (sm_120a, 99 KB of shared memory): from 16384 product rows (L 512 at 32 channels) a 256 x 128 tile, 3 stages (72 KB; 3-5 %
+// ahead of 128 x 128 there, behind it on the shorter products, which keep the kernel above).
 namespace sm120 {
 constexpr int TM = 256, TN = 128, TK = 32;
 using Gemm = cutlass::gemm::device::Gemm<bf, cutlass::layout::ColumnMajor, bf, cutlass::layout::RowMajor, bf, cutlass::layout::RowMajor, float,
@@ -136,7 +139,8 @@ void launch(bf* A, bf* B, bf* C, const uint8_t* live, int M, int K, int ch) {
 }  // namespace sm120
 #endif
 
-// a, b [S, ch L] bf16 (row-major), live [L] uint8 (0 = a token masked in every MSA row), out [ch L, ch L] bf16 = a^T b; ch = 32 or 8 (128 / ch tokens a tile side)
+// a, b [S, ch L] bf16 (row-major), live [L] uint8 (0 = a token masked in every MSA
+// row), out [ch L, ch L] bf16 = a^T b; ch = 32 or 8 (128 / ch tokens a tile side)
 void ogemm_skip(torch::Tensor a, torch::Tensor b, torch::Tensor live, torch::Tensor out, int64_t ch) {
   TORCH_CHECK(ch == 32 || ch == 8, "ogemm_skip: 32 or 8 channels a token");
   TORCH_CHECK(a.is_cuda() && a.scalar_type() == at::kBFloat16 && a.is_contiguous() && b.sizes() == a.sizes() && b.is_contiguous() && b.scalar_type() == at::kBFloat16,
@@ -190,7 +194,8 @@ __global__ void live_tokens_k(const uint8_t* __restrict__ m, uint8_t* __restrict
 }
 
 #ifndef MWE_SM120
-// a, b [G, S, ch L] bf16, live [L] uint8, out [G, ch L, ch L] bf16: out[g] = a[g]^T b[g] with the dead tokens' blocks written as zeros (ch 8: a Chai-1 group)
+// a, b [G, S, ch L] bf16, live [L] uint8, out [G, ch L, ch L] bf16: out[g] =
+// a[g]^T b[g] with the dead tokens' blocks written as zeros (ch 8: a Chai-1 group)
 void ogemm_skip_batched(torch::Tensor a, torch::Tensor b, torch::Tensor live, torch::Tensor out, int64_t ch) {
   TORCH_CHECK(ch == 32 || ch == 8, "ogemm_skip_batched: 32 or 8 channels a token");
   TORCH_CHECK(a.is_cuda() && a.dim() == 3 && a.scalar_type() == at::kBFloat16 && a.is_contiguous() && b.sizes() == a.sizes() && b.is_contiguous() && b.scalar_type() == at::kBFloat16,

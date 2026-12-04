@@ -1,16 +1,17 @@
-// lattn_esm_dq_tf32.cu — dQ and the bias gradient of ESMFold2's atom attention for the fp32 path, tcgen05 kind::tf32 (sm_100a): the fp32 twin
-// of lattn_esm_dq.cu with lattn_dq_tf32.cu's fp32 conventions.
+// lattn_esm_dq_tf32.cu — dQ and the bias gradient of ESMFold2's atom attention for the fp32 path, tcgen05 kind::tf32 (sm_100a): the fp32
+// twin of lattn_esm_dq.cu with lattn_dq_tf32.cu's fp32 conventions.
 //
 //   P = exp2(S c + bias2 - LSE)   dP = dO V^T   dS = P (dP - D)   dQ = dS K / sqrt(32)   dbias[h][w][i][c] = sum over the samples of dS
 //
-// q, k, v, dO fp32 [A, N, 128] views (tf32-rounded: the forward's q / k, v, and dO from the gate backward); dQ fp32 into dq[row, h * 32 + d]
-// (row stride ldd) through per-warp TMA stores, staged in the MN-major k slot once dQ has read it. A CTA owns 128 queries of one head and a range of samples, the 256 key positions [q0 - 64, q0 + 192).
-// TMEM lane = query: S cols 0..255, dP cols 256..511. dS is fp32 and goes in place over S: every warp writes exactly the cells it read (no
-// barrier between readers and writers); warps qt < 3 zero one out-of-band block. dQ = dS K (B = K a second time, MN-major: one slot, the 128-B
-// swizzle with 32-B atoms) into cols 256..287 once dP is read; the next sample's S is issued right after it, its dP once dQ is drained.
-// Warp w (qd = w & 3, qt = w >> 2: cell qt + 1, or the triangular cells 0 and 4 for qt = 3) holds the bias and the dbias sums of its cells in
-// registers, each the triangle pair merged in 32 + 1 (cell 0 is -inf left of the diagonal, cell 4 right of it), the bias loaded once; LSE / D
-// are read before the sample's MMAs are waited for. Warp 15 also issues the TMA loads (2 stages: q | dO | k | v, 96 KB) and the MMAs.
+// q, k, v, dO fp32 [A, N, 128] views (tf32-rounded: the forward's q / k, v, and dO from the gate backward); dQ fp32 into dq[row, h * 32 +
+// d] (row stride ldd) through per-warp TMA stores, staged in the MN-major k slot once dQ has read it. A CTA owns 128 queries of one head
+// and a range of samples, the 256 key positions [q0 - 64, q0 + 192). TMEM lane = query: S cols 0..255, dP cols 256..511. dS is fp32 and
+// goes in place over S: every warp writes exactly the cells it read (no barrier between readers and writers); warps qt < 3 zero one
+// out-of-band block. dQ = dS K (B = K a second time, MN-major: one slot, the 128-B swizzle with 32-B atoms) into cols 256..287 once dP is
+// read; the next sample's S is issued right after it, its dP once dQ is drained. Warp w (qd = w & 3, qt = w >> 2: cell qt + 1, or the
+// triangular cells 0 and 4 for qt = 3) holds the bias and the dbias sums of its cells in registers, each the triangle pair merged in 32 + 1
+// (cell 0 is -inf left of the diagonal, cell 4 right of it), the bias loaded once; LSE / D are read before the sample's MMAs are waited
+// for. Warp 15 also issues the TMA loads (2 stages: q | dO | k | v, 96 KB) and the MMAs.
 // Budgets: smem 2 x 96 KB + 32 KB (MN-major k) = 224 KB; TMEM 512 columns; 512 threads.
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
@@ -135,7 +136,8 @@ local_attn_esm_dq_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_co
   float acc[32], ext = 0.f;
 #pragma unroll
   for (int j = 0; j < 32; ++j) acc[j] = 0.f;
-  float bl[32], bx = -INFINITY;                                      // this row's bias over its cells (log2 units), the triangle pair merged:
+  float bl[32], bx = -INFINITY;                                      // this row's bias over its cells (log2
+                                                                     // units), the triangle pair merged:
   {                                                                  // cell 0 is -inf left of the diagonal, cell 4 right of it
     const float* brow = gbias + (((size_t)h * nwin + wq) * WQ + lane) * SPAN;
     if (!tri) {
@@ -201,7 +203,8 @@ local_attn_esm_dq_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_co
     mbar_wait(dready, it & 1);
     tc_fence_after();
     if (qt < 2) {                                                    // dQ: 32 queries x 16 columns per warp, staged in the MN-major k slot
-      const uint32_t ob = su + O_KM + warp * 2048;                   // (dQ(it), its reader, is done) -> per-warp TMA stores; [32][64 B], 64-B swizzle
+      const uint32_t ob = su + O_KM + warp * 2048;                   // (dQ(it), its reader, is done) -> per-warp
+                                                                     // TMA stores; [32][64 B], 64-B swizzle
 #pragma unroll
       for (int x = 0; x < 2; ++x) {                                  // 8 columns at a time (the bias and dbias registers stay live)
         uint32_t v[8];
@@ -229,14 +232,16 @@ local_attn_esm_dq_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_co
         mbar_wait(dfree, it & 1);                                    // dQ(it) drained from cols 256..287
         tc_fence_after();
         mma_dp(it + 1);
-        mbar_wait(sfree, it & 1);                                    // the staging read by the stores (dQ(it) done before): the k slot is free
+        mbar_wait(sfree, it & 1);                                    // the staging read by the stores (dQ(it)
+                                                                     // done before): the k slot is free
         if (lane == 0) load_km(it + 1);
         __syncwarp();
       }
     }
   }
   if (lane == 0) tma_store_wait0();
-  uint32_t t2;                                                       // the thread index re-read: the row offset is not kept live from the bias
+  uint32_t t2;                                                       // the thread index re-read: the row
+                                                                     // offset is not kept live from the bias
   asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t2));                   // load (it was spilled)
   const int wq2 = 4 * jc + ((t2 >> 5) & 3);
   float* dstb = dbias + (SP > 1 ? (size_t)part * NH * nwin * WQ * SPAN : 0) + (((size_t)h * nwin + wq2) * WQ + (t2 & 31)) * SPAN;

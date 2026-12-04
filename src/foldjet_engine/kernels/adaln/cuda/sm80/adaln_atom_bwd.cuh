@@ -1,23 +1,26 @@
-// adaln_atom_bwd.cuh -- AdaLN backward at the atom width (128 / 128), bf16 rows, A100 / sm_80, ONE kernel (the forward is ``adaln_atom_fwd.cuh``).  Per row, with the saved row
-// statistics (mean, rstd) of x and of cond:
+// adaln_atom_bwd.cuh -- AdaLN backward at the atom width (128 / 128), bf16 rows, A100 / sm_80, ONE kernel (the forward is
+// ``adaln_atom_fwd.cuh``).  Per row, with the saved row statistics (mean, rstd) of x and of cond:
 //
 //   aff = rn(chat w), chat = (cond - mean_c) rstd_c                 recomputed, and stored: the operand of both weight gradients (cuBLAS)
 //   scale = aff Ws^T (the forward's product, same instruction order), g = sigmoid(scale + sb), xh = (x - mean_x) rstd_x
 //   dscale = dy xh g (1 - g)   (stored as bf16: the operand of dWs),   dxh = dy g
 //   dx = rstd_x (dxh - mean(dxh) - xh mean(dxh xh)) (+ dres)
-//   dcond_aff = dscale Ws + dy Wb                                  two products on the tensor cores, fp32 accumulators: never rounded, never stored
+//   dcond_aff = dscale Ws + dy Wb                                  two products on the tensor cores, fp32 accumulators: never rounded,
+//                                                                  never stored
 //   dcond = rstd_c (dcond_aff w - mean(dcond_aff w) - chat mean(dcond_aff w chat)) (+ dextra)
 //
-// The column sums leave as per-CTA partial rows: d sb = sum dscale, d w = sum dcond_aff chat (fp32; the host adds the rows).  dWs = dscale^T aff and dWb = dy^T aff are GEMMs over all
-// rows and stay with cuBLAS.  One CTA of 8 warps per SM, each warp loops over tiles of 16 rows (the layout of adaln_mma.cuh); the three weights (Ws for the recomputed gate, Ws^T and
-// Wb^T for the product with dscale / dy) live in shared memory in the f1 row order, and dxh waits in a per-warp shared buffer between the row sums and the dx pass.
+// The column sums leave as per-CTA partial rows: d sb = sum dscale, d w = sum dcond_aff chat (fp32; the host adds the rows).  dWs =
+// dscale^T aff and dWb = dy^T aff are GEMMs over all rows and stay with cuBLAS.  One CTA of 8 warps per SM, each warp loops over tiles of
+// 16 rows (the layout of adaln_mma.cuh); the three weights (Ws for the recomputed gate, Ws^T and Wb^T for the product with dscale / dy)
+// live in shared memory in the f1 row order, and dxh waits in a per-warp shared buffer between the row sums and the dx pass.
 #pragma once
 #include "adaln_mma.cuh"
 
 namespace adl {
 
-// Sums the NV values of every lane over the 8 lanes that share lane & 3 (lane bits 2, 3, 4: the rows g8 of an mma tile) and scatters the sums: afterwards v[0 .. NV / 8) of a lane hold the
-// sums of the values base .. base + NV / 8 - 1, base = NV / 2 b2 + NV / 4 b3 + NV / 8 b4 (b2, b3, b4: the lane's bits 2, 3, 4).  NV - NV / 8 shuffles per lane.
+// Sums the NV values of every lane over the 8 lanes that share lane & 3 (lane bits 2, 3, 4: the rows g8 of an mma tile) and scatters the
+// sums: afterwards v[0 .. NV / 8) of a lane hold the sums of the values base .. base + NV / 8 - 1, base = NV / 2 b2 + NV / 4 b3 + NV / 8 b4
+// (b2, b3, b4: the lane's bits 2, 3, 4).  NV - NV / 8 shuffles per lane.
 template <int NV>
 ADL_DEVI void reduce_scatter_g8(float (&v)[NV], int lane) {
   static_assert(NV % 8 == 0, "NV must be a multiple of 8");
@@ -83,15 +86,16 @@ __global__ void __launch_bounds__(G::NTHR, 1) adaln_atom_bwd_kernel(const AdalnA
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
-  float accsb[4] = {0.f, 0.f, 0.f, 0.f}, acclw[4] = {0.f, 0.f, 0.f, 0.f};      // this lane's channel 32 gq + 8 q4 + g8_base(lane, 8) of d sb / d w, summed over the warp's tiles
+  float accsb[4] = {0.f, 0.f, 0.f, 0.f}, acclw[4] = {0.f, 0.f, 0.f, 0.f};      // this lane's channel 32 gq + 8 q4 + g8_base(lane,
+                                                                               // 8) of d sb / d w, summed over the warp's tiles
   const long ntile = (p.M + 15) / 16;
   for (long tile = (long)blockIdx.x * G::NW + warp; tile < ntile; tile += (long)gridDim.x * G::NW) {
     long rr[2];
     bool rok[2];
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) { rr[hh] = tile * 16 + g8 + 8 * hh; rok[hh] = rr[hh] < p.M; }
-    // only dy stays in registers for the whole tile (it is the A operand of the last product); x and cond are read again where they are needed (L2 hits: the registers they would hold
-    // were what made the 255-register kernel spill)
+    // only dy stays in registers for the whole tile (it is the A operand of the last product); x and cond are read again where they are
+    // needed (L2 hits: the registers they would hold were what made the 255-register kernel spill)
     uint4 udy[2][4];
     float2 xs[2], cs[2];
     auto ldrow = [&](const bf* base, int hh, int gq) -> uint4 { return rok[hh] ? ldg128(base + rr[hh] * 128 + 32 * gq + 8 * q4) : make_uint4(0u, 0u, 0u, 0u); };
@@ -124,7 +128,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) adaln_atom_bwd_kernel(const AdalnA
       a_from_vec(aaff, uaff);
     }
 
-    // ---- pass 1, per group of 32 channels: scale = aff Ws^T, the gate, dscale (-> A fragments of the next product, global), dxh (-> shared), the row sums of dxh and dxh xh
+    // ---- pass 1, per group of 32 channels: scale = aff Ws^T, the gate, dscale (-> A
+    // fragments of the next product, global), dxh (-> shared), the row sums of dxh and dxh xh
     uint32_t ads[8][4];
     float s1[2] = {0.f, 0.f}, s2[2] = {0.f, 0.f};
 #pragma unroll
@@ -192,7 +197,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) adaln_atom_bwd_kernel(const AdalnA
       }
 
     // ---- dcond_aff = dscale Ws + dy Wb: fp32 accumulators in the f1 order; the cond rows are requested first
-    uint4 uc2[2][4];                                                           // the cond rows again, for the LayerNorm backward after the products
+    uint4 uc2[2][4];                                                           // the cond rows again, for the
+                                                                               // LayerNorm backward after the products
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh)
 #pragma unroll

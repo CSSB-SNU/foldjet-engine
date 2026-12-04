@@ -11,6 +11,8 @@ attention core: the ``t`` slices are the SAMPLES of ``kernels/bias_only_dit/cuda
 ``serves`` is the gate: A100 (sm_80), bf16, v ``[B, H, L, L, D]`` with D 32 / 48 / 64 and L a multiple of 128 up to 1024, bias ``[B, H, L, L]`` (the family's ``bias_only_attention`` door takes Triton otherwise). One autograd Function whose forward and backward are each one opaque op.
 """
 
+# history: docs/version_history/kernels.bias_only_attention.cuda.sm80.md
+
 from __future__ import annotations
 
 import torch
@@ -34,7 +36,8 @@ def serves(v: torch.Tensor, bias: torch.Tensor) -> bool:
     return _loads()
 
 
-#: a training call (autograd on) below this L keeps the Triton kernels: at L = 128 the CUDA backward (softmax, two cores, the row term, the bias-gradient core) loses to Triton (0.172 against 0.109 ms, 2026-10-04,
+#: a training call (autograd on) below this L keeps the Triton kernels: at L = 128 the CUDA backward (softmax, two cores, the row term,
+#: the bias-gradient core) loses to Triton (0.172 against 0.109 ms,
 #: ``bench.py target=bias_only_attention``); every other L wins (training 1.7-5.2x Triton from L = 256, inference at every L).
 MIN_TRAIN_LENGTH = 256
 

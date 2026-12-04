@@ -1,6 +1,7 @@
-// tg_fused_h16.cu -- the whole fp32-activation Transition forward at d = 64 / 128 / 256 in one tcgen05 kernel (inference), with the products
-// on the fp16 tensor cores (kind::f16, fp32 accumulation): fp16 has TF32's 10-bit mantissa and rounds to nearest, so xn, Wa, Wb, h and
-// Ws are rounded as the TF32 path rounds them, at twice the TF32 tensor rate and half the operand bytes (the H100 f32io forward's scheme).
+// tg_fused_h16.cu -- the whole fp32-activation Transition forward at d = 64 / 128 / 256 in one tcgen05 kernel (inference), with the
+// products on the fp16 tensor cores (kind::f16, fp32 accumulation): fp16 has TF32's 10-bit mantissa and rounds to nearest, so xn, Wa, Wb, h
+// and Ws are rounded as the TF32 path rounds them, at twice the TF32 tensor rate and half the operand bytes (the H100 f32io forward's
+// scheme).
 //
 //   y = x + Ws (silu(Wa xn) * (Wb xn)),   xn = LN(x) gamma + beta
 //
@@ -28,18 +29,18 @@ using namespace s100;
 // D = 256 ("XG"): the y accumulator takes 256 TMEM columns, so [a | b] and xn are single-buffered and the x tile is not staged in shared
 // memory (the LayerNorm warps read their rows from global memory / L2); the weight ring has two stages
 #define XG (D == 256)
-// -DSAVE_BUILD=1 (round 3 part 7): the training build, which also writes xn (fp32 on the TF32 grid), mean and rstd when SAVE is set
+// -DSAVE_BUILD=1: the training build, which also writes xn (fp32 on the TF32 grid), mean and rstd when SAVE is set
 #ifndef SAVE_BUILD
 #define SAVE_BUILD 0
 #endif
-// -DHSIG: the SwiGLU sigmoid. 1 (round 3 part 20; default: the inference build): 0.5 tanh.approx(z / 2) + 0.5, one MUFU op a unit
+// -DHSIG: the SwiGLU sigmoid. 1 (default: the inference build): 0.5 tanh.approx(z / 2) + 0.5, one MUFU op a unit
 // (the bf16 kernels' TR_SIG 1 form); 0: 1 / (1 + 2^(-z log2 e)), two MUFU ops (the training build: its saved h / gate stay as before);
 // 9: timing probe only, no sigmoid (wrong numbers). Measured (random weights, fp64 reference): rms error 3.652e-4 / 3.879e-4 at
 // [16 384, 256] / [65 536, 128] n 2 either way (the fp16 rounding of h dominates)
 #ifndef HSIG
 #define HSIG (SAVE_BUILD ? 0 : 1)
 #endif
-// timing probes only (wrong numbers; round 3 part 20): TBLN 1 / 2 the LayerNorm statistics (mean 0, rstd 1) / the whole LayerNorm
+// timing probes only (wrong numbers): TBLN 1 / 2 the LayerNorm statistics (mean 0, rstd 1) / the whole LayerNorm
 // skipped, TBW the weight rings loaded once and never refilled, TBEPI 1 / 2 / 3 no y epilogue / no residual loads / no y stores
 #ifndef TBLN
 #define TBLN 0
@@ -50,7 +51,7 @@ using namespace s100;
 #ifndef TBEPI
 #define TBEPI 0
 #endif
-// -DMLANE=1 (round 3 part 10): the weight / x TMA boxes issued from a lane each (see the producer); default: the inference build only
+// -DMLANE=1: the weight / x TMA boxes issued from a lane each (see the producer); default: the inference build only
 // (the training build, SAVE_BUILD 1, keeps the one-lane producer unless asked for)
 #ifndef MLANE
 #define MLANE (!SAVE_BUILD)
@@ -76,32 +77,34 @@ constexpr int O_W = 0, O_WS = O_W + NSW * WST, O_H = O_WS + NSS * WS_BYTES;
 constexpr int O_XS = O_H + NH * H_BYTES;         // the x tile [128][D] fp32, TMA-loaded (128-B swizzled) for the LayerNorm warps
 constexpr int XS_BYTES = XG ? 0 : XKB * 128 * 128;
 constexpr int O_BAR = O_XS + XS_BYTES;
-// -DLNS=1 (round 3 part 10; default: the inference build): gamma | beta staged in shared memory after the barriers (beside 224 KB of
+// -DLNS=1 (default: the inference build): gamma | beta staged in shared memory after the barriers (beside 224 KB of
 // shared memory the SM has next to no L1: every __ldg of them was an L2 round trip per 32 columns of the store pass), at D 256 (x from
 // global memory) the CTA's x tiles prefetched into L2 by a bulk prefetch, the statistics pass 16 loads deep and the store pass loading
 // the next 32 columns while it converts the current ones. The same arithmetic: the same bits.
 #ifndef LNS
 #define LNS (!SAVE_BUILD)
 #endif
-// -DRXC=1 (round 3 part 10; default: the inference build): the epilogue's residual read coalesced through the staging slab (see there)
+// -DRXC=1 (default: the inference build): the epilogue's residual read coalesced through the staging slab (see there)
 #ifndef RXC
 #define RXC (!SAVE_BUILD)
 #endif
-// -DXLN=1 (round 3 part 10; default: the D 256 inference build): the LayerNorm reads its rows in the 16x256b fragment order (see there)
+// -DXLN=1 (default: the D 256 inference build): the LayerNorm reads its rows in the 16x256b fragment order (see there)
 #ifndef XLN
 #define XLN (XG && LNS && !SAVE_BUILD)
 #endif
 static_assert(!XLN || (XG && LNS && !SAVE_BUILD), "XLN: the D 256 inference build with LNS");
-// -DYST=1 (round 3 part 10; default with RXC in the inference build): y written by coalesced stores from the staging slab (see there)
+// -DYST=1 (default with RXC in the inference build): y written by coalesced stores from the staging slab (see there)
 #ifndef YST
 #define YST (RXC && !SAVE_BUILD)
 #endif
 static_assert(!YST || RXC, "YST needs RXC");
-// -DRXT=1 (round 3 part 20; default: the inference build): a CTA's LAST tile takes its residual x from a TMA copy into the (then idle)
+// -DRXT=1 (default: the inference build): a CTA's LAST tile takes its residual x from a TMA copy into the (then idle)
 // weight ring and writes y by TMA stores from there (see the epilogue); the other tiles as before. The same arithmetic: the same bits.
-// -DEP3=1 (S90; D 128 inference, M a multiple of 128): the y epilogue is split over BOTH warp groups and uses no staging (the h buffers the SwiGLU chunks need are not touched): K-blocks 0 / 1 (32 columns
-// each) of tile i by the SwiGLU warps (half 0 / half 1) right after their chunks, K-blocks 2 / 3 by the LayerNorm warps after the LayerNorm of the next tile. The residual x is re-read from global
-// memory in 128-B row segments, y written the same way from registers (store_t / load_t); every warp releases the accumulator (`yempty`, 12 arrivals) after its last TMEM load.
+// -DEP3=1 (S90; D 128 inference, M a multiple of 128): the y epilogue is split over BOTH warp groups and uses no staging (the h buffers the
+// SwiGLU chunks need are not touched): K-blocks 0 / 1 (32 columns each) of tile i by the SwiGLU warps (half 0 / half 1) right after their
+// chunks, K-blocks 2 / 3 by the LayerNorm warps after the LayerNorm of the next tile. The residual x is re-read from global memory in 128-B
+// row segments, y written the same way from registers (store_t / load_t); every
+// warp releases the accumulator (`yempty`, 12 arrivals) after its last TMEM load.
 #ifndef EP3
 #define EP3 0
 #endif
@@ -116,13 +119,13 @@ static_assert(!EP3 || (D == 128 && !SAVE_BUILD), "EP3: D 128 inference");
 #define RXT (MLANE && YST && !SAVE_BUILD && !EP3)
 #endif
 static_assert(!RXT || (MLANE && YST && !SAVE_BUILD), "RXT: the inference build with the lane-parallel producer");
-// -DLNA=1 (round 3 part 11; default: the D 256 inference build): at a CTA's first tile the SwiGLU warps of half 0 (idle until the first
+// -DLNA=1 (default: the D 256 inference build): at a CTA's first tile the SwiGLU warps of half 0 (idle until the first
 // expand) normalize the first 16-row group of each 32-row quarter, the LayerNorm warps the second (barrier xa0); the same bits.
 #ifndef LNA
 #define LNA (XLN)
 #endif
 static_assert(!LNA || XLN, "LNA: the XLN build");
-// -DXS0=1 (round 3 part 11; default with LNA): the CTA's first x tile by TMA into shared memory (the second expand stage and the
+// -DXS0=1 (default with LNA): the CTA's first x tile by TMA into shared memory (the second expand stage and the
 // squeeze ring, 128 KB, unused until the first tile's LayerNorm is done: the producer holds those loads back until then), the first
 // tile's LayerNorm reading it from there (one bulk read of x instead of two global passes; measured: [65 536, 256] n 2 84.3 -> 81.0 us
 // back-to-back, one tile per CTA unchanged). The same arithmetic: the same bits.
@@ -150,10 +153,12 @@ __host__ __device__ constexpr uint32_t idesc_f16(int M, int N) {
 
 DEVI float tf32r(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return __uint_as_float(r); }
 
-// y blocks cb0 .. cb0 + ncb - 1 (32 fp32 columns each) of the 32 rows of this warp's TMEM lane quarter: residual rows from global memory, y to `Y` (both 128-B row segments through load_t / store_t)
+// y blocks cb0 .. cb0 + ncb - 1 (32 fp32 columns each) of the 32 rows of this warp's TMEM lane quarter:
+// residual rows from global memory, y to `Y` (both 128-B row segments through load_t / store_t)
 DEVI void y_blocks(uint32_t tm, const float* X, float* Y, size_t off0, int cb0, int ncb, float s_y, int lane, uint64_t* yfull, uint32_t par, uint64_t* yempty) {
   uint4 xr[2][8];
-  if (ncb == 0) {                                               // nothing to read: wait for the tile's accumulator, then count this warp out
+  if (ncb == 0) {                                               // nothing to read: wait for the tile's
+                                                                // accumulator, then count this warp out
     mbar_wait(yfull, par);
     __syncwarp();
     if (lane == 0) mbar_arrive(yempty);
@@ -245,7 +250,7 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
   const uint32_t tmem = B.tmem;
   if (threadIdx.x == 0) STAMP(0);
 #if XLN
-  // (round 3 part 10) D 256: the LayerNorm reads its rows in the tcgen05 16x256b fragment order (a quad of lanes holds 16 consecutive
+  // D 256: the LayerNorm reads its rows in the tcgen05 16x256b fragment order (a quad of lanes holds 16 consecutive
   // columns of two rows, r and r + 8, of a 16-row group): a load touches 8 rows (8 L1 wavefronts) instead of 32 with a row per lane, in
   // both passes. Statistics: each lane sums its quarter of the two rows about the row's first element, the quad adds them by shuffles
   // (summation order differs from the row-per-lane build: the same error to rounding). Group hf of the 32-row quarter wq of tile t.
@@ -324,8 +329,8 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
   if (warp == 0) {
     // ------------------------------------------------------------------------------------------------ producer
 #if MLANE
-    // (round 3 part 10) every box of a chunk from a lane of its own: one lane issues ~one TMA load per 600 clk (BRIEF6), and a chunk is
-    // 2 KBD expand boxes of 8 KB + one squeeze box. Measured (round 3 part 10): the same time as the one-lane producer at every width
+    // every box of a chunk from a lane of its own: one lane issues ~one TMA load per 600 clk (BRIEF6), and a chunk is
+    // 2 KBD expand boxes of 8 KB + one squeeze box. Measured: the same time as the one-lane producer at every width
     // (the chunk period is set by the MMA / SwiGLU pipeline, not by the issue rate); kept, the same bits.
     // Lanes 0 .. 2 KBD - 1: the expand boxes (lane 0 posts the stage's byte count first); lane 2 KBD: the squeeze chunk.
     constexpr int NWL = 2 * KBD;
@@ -489,12 +494,12 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
         return make_float4(__uint_as_float(w.x), __uint_as_float(w.y), __uint_as_float(w.z), __uint_as_float(w.w));
       };
 #if XLN
-      // (round 3 part 10) D 256: the rows read in the tcgen05 16x256b fragment order (a quad of lanes holds 16 consecutive columns of
+      // D 256: the rows read in the tcgen05 16x256b fragment order (a quad of lanes holds 16 consecutive columns of
       // two rows, r and r + 8, of a 16-row half): a load touches 8 rows (8 L1 wavefronts) instead of 32 with a row per lane, in both
       // passes. Statistics: each lane sums its quarter of the two rows about the row's first element, the quad adds them by shuffles
       // (summation order differs from the row-per-lane build: the same error to rounding)
       {
-        // (round 3 part 11) both 16-row groups' statistics before the wait for the xn buffer (it had been group 0's statistics, then
+        // both 16-row groups' statistics before the wait for the xn buffer (it had been group 0's statistics, then
         // after the wait group 0's store, group 1's statistics and store: three of four passes behind the previous tile's last expand).
         // At the CTA's first tile with LNA the SwiGLU warps of half 0 take group 0 (they are idle until the first expand). Same bits.
         const int h0 = (LNA && tc == 0) ? 1 : 0;
@@ -602,7 +607,7 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
           const float4 gg = __ldg(reinterpret_cast<const float4*>(G) + 8 * u + j), bb = __ldg(reinterpret_cast<const float4*>(Bt) + 8 * u + j);
           o[2 * j] = f2h2(((v.x - mean) * rstd * gg.x + bb.x) * inv_sx, ((v.y - mean) * rstd * gg.y + bb.y) * inv_sx);
           o[2 * j + 1] = f2h2(((v.z - mean) * rstd * gg.z + bb.z) * inv_sx, ((v.w - mean) * rstd * gg.w + bb.w) * inv_sx);
-          if (save)   // (round 3 part 7) the backward's xn: fp32 on the TF32 grid (the generic backward's GATE / weight-gradient operand)
+          if (save)   // the backward's xn: fp32 on the TF32 grid (the generic backward's GATE / weight-gradient operand)
             reinterpret_cast<float4*>(xnr)[8 * u + j] =
                 make_float4(tf32r((v.x - mean) * rstd * gg.x + bb.x), tf32r((v.y - mean) * rstd * gg.y + bb.y),
                             tf32r((v.z - mean) * rstd * gg.z + bb.z), tf32r((v.w - mean) * rstd * gg.w + bb.w));
@@ -693,7 +698,7 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
             // the scales folded into two constants and the products packed (fp32x2): t = a k1 = -a s_ab log2 e,
             // h = (a / (1 + 2^t)) (b k2), k2 = s_ab^2 / s_h
 #if HSIG == 1
-            // (round 3 part 20) sigmoid(z) = 0.5 tanh(z / 2) + 0.5, z = a s_ab: one MUFU op per unit
+            // sigmoid(z) = 0.5 tanh(z / 2) + 0.5, z = a s_ab: one MUFU op per unit
             const f2 A = mk2u(a[e], a[e + 1]), T = mul2(A, KT);
             const f2 G = fma2(mk2(tanhf_approx(lo2(T)), tanhf_approx(hi2(T))), mk2(0.5f, 0.5f), mk2(0.5f, 0.5f));
 #elif HSIG == 9
@@ -725,7 +730,7 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
 #endif
 #if RXT
       if (t + (int)gridDim.x >= tiles) {
-        // (round 3 part 20, RXT) the CTA's last tile: its residual x is in the (idle) weight ring as XKB swizzled [128][32] boxes; each
+        // (RXT) the CTA's last tile: its residual x is in the (idle) weight ring as XKB swizzled [128][32] boxes; each
         // lane adds its row's accumulator in place and the warp's [32 rows][32 columns] sub-box goes out by a TMA store (no global
         // residual loads, no slab round trip, no per-slab store wait). Same arithmetic: the same bits.
         mbar_wait(&B.yfull, tc & 1);
@@ -771,7 +776,7 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
       const float* xrow = X + (ok ? row : 0) * D + half * (D / 2);
       uint4 cur[8];
 #if RXC
-      // (round 3 part 10) the residual slab [32 rows][32 columns] read coalesced (load q: rows 4 q .. 4 q + 3, 8 lanes a 128-byte row
+      // the residual slab [32 rows][32 columns] read coalesced (load q: rows 4 q .. 4 q + 3, 8 lanes a 128-byte row
       // segment) and passed through the staging slab, instead of a row per lane (32 L1 wavefronts a load, the same count again as the
       // LayerNorm's x pass); each lane then reads its own row back from shared memory. The same arithmetic: the same bits.
       const uint32_t rq0 = (uint32_t)(lane >> 3), cq = (uint32_t)(lane & 7);
@@ -822,7 +827,7 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
           }
         }
 #if YST
-        // (round 3 part 10) the slab written by the warp's own coalesced stores (y's pointer in XN): no TMA store, no wait for its read
+        // the slab written by the warp's own coalesced stores (y's pointer in XN): no TMA store, no wait for its read
         // before the next slab (that wait had been the per-slab latency of the output pass)
         __syncwarp();
 #pragma unroll
@@ -852,7 +857,7 @@ tg_fused_h16_sm100(const __grid_constant__ CUtensorMap mX, const __grid_constant
     }
   }
   tc_fence_before();
-  // (round 3 part 20) reconverge the role warps first: the producer / MMA warps leave their roles lane by lane, and bar.sync counts a
+  // reconverge the role warps first: the producer / MMA warps leave their roles lane by lane, and bar.sync counts a
   // diverged warp's partial arrival as the whole warp (the stamps showed this barrier passed before the epilogue warps had finished,
   // so warp 1 could free the tensor memory under their last loads)
   __syncwarp();

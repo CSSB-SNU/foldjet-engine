@@ -33,8 +33,8 @@ constexpr int WSPAN = 144;                         // positions a 16-query warp 
 constexpr int BS = 168;    // fp32 row stride of the bias tile (160 + 8: conflict-free float2 reads)
 #ifdef MWE_SM120
 // RTX 5090 (sm_120a build, 99 KB of shared memory a block): the forward and dQ kernels read the CTA's bias rows straight from global memory
-// (the 40 KB [64][160] tile of its two windows, L1 / L2 resident; row stride SPAN) and the TF32 dK / dV kernel its band entries, instead of a
-// shared copy; the rest of each layout is unchanged.
+// (the 40 KB [64][160] tile of its two windows, L1 / L2 resident; row stride SPAN) and the TF32 dK / dV kernel its band entries, instead of
+// a shared copy; the rest of each layout is unchanged.
 constexpr int BSR = SPAN;
 #else
 constexpr int BSR = BS;    // row stride of the bias rows the kernels read (the shared tile's)
@@ -212,7 +212,8 @@ extern "C" __global__ __launch_bounds__(128) void h_attn_esm(const bf16* __restr
   float* sb = reinterpret_cast<float*>(sm);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int q0 = 64 * blockIdx.x, h = blockIdx.y, a0 = blockIdx.z * spc, a1 = min(A, a0 + spc), nwin = N / 32, w0 = q0 / 32;
-  // the warp's 144 positions start 16 warp rows into the staged K / V (which start at q0 - 64), at column 16 (warp & 1) of its window's bias
+  // the warp's 144 positions start 16 warp rows into the staged K / V
+  // (which start at q0 - 64), at column 16 (warp & 1) of its window's bias
   const int kr0 = 16 * warp, bc0 = 16 * (warp & 1);
 #ifdef MWE_SM120
   const float* bt = bias + (size_t)(h * nwin + w0) * 32 * SPAN;
@@ -767,7 +768,8 @@ extern "C" __global__ __launch_bounds__(128) void h_attn_esm_dkv_tf32(const floa
       const int c0 = qr + 2 * t;              // query columns c0, c0 + 1 of rows g (keys kr + g) and g + 8
       const float2 lq = *reinterpret_cast<const float2*>(sl + c0), dq2 = *reinterpret_cast<const float2*>(sl + 192 + c0);
 #ifdef MWE_SM120
-      // the band entry (key kr + g [+ 8], query qs + c0 [+ 1]) straight from the bias, -inf outside the rank window or the atoms, as the band fill would
+      // the band entry (key kr + g [+ 8], query qs + c0 [+ 1]) straight from the
+      // bias, -inf outside the rank window or the atoms, as the band fill would
       auto band = [&](int key, int qq) -> float {
         if (qq < 0 || qq >= N || abs(qq - key) > HALF) return -INFINITY;
         const int win = qq >> 5;
@@ -805,8 +807,9 @@ extern "C" __global__ __launch_bounds__(128) void h_attn_esm_dkv_tf32(const floa
 }
 
 // ------------------------------------------------------------------------------------------------------------------ pair bias backward
-// z: the trunked pair [nwin, 32, 192, 16] bf16 / fp32; dbias [4][nwin][32][160] fp32 (natural units, by position, as the forward lays it out);
-// dz in z's dtype (0 on the slots no position of the band maps to); part[block][h * 16 + c] = sum dbias[h] LN(z)[c] for local_bias_fin.
+// z: the trunked pair [nwin, 32, 192, 16] bf16 / fp32; dbias [4][nwin][32][160] fp32 (natural units, by position, as the forward lays it
+// out); dz in z's dtype (0 on the slots no position of the band maps to); part[block][h * 16 + c] = sum dbias[h] LN(z)[c] for
+// local_bias_fin.
 extern "C" __global__ __launch_bounds__(256) void h_pair_bias_esm_bwd(const void* __restrict__ z, const float* __restrict__ wb, const float* __restrict__ gamma,
                                                                        const float* __restrict__ dbias, const int* __restrict__ nreal, void* __restrict__ dz,
                                                                        float* __restrict__ part, int N, float eps, int zbf16) {

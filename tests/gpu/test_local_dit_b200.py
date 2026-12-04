@@ -1,8 +1,8 @@
 """B200 (sm_100a, card ``b200_sm100``): the local atom DiT blocks' ``"cuda"`` path (``kernels/integrations/local_dit_b200.py``,
-``local_dit_esm_b200.py``) is reproducible ACROSS PROCESSES: two fresh interpreters given the same weights and inputs produce the same output
-and (training) the same input / weight gradients, bit for bit; and within one process two identical calls agree bit for bit.
+``local_dit_esm_b200.py``) is reproducible ACROSS PROCESSES: two fresh interpreters given the same weights and inputs produce the same
+output and (training) the same input / weight gradients, bit for bit; and within one process two identical calls agree bit for bit.
 
-Background (2026-11-18): an earlier probe saw two processes disagree on the ``to_out`` / ``squeeze`` weight gradients and on Chai-1's
+Background: an earlier probe saw two processes disagree on the ``to_out`` / ``squeeze`` weight gradients and on Chai-1's
 inference output. The cause was the probe, not a kernel: the modules' default (``legacy``) initialisation draws its truncated normals from
 NumPy's global random state (``primitives._trunc_normal_init`` via scipy), which ``torch.manual_seed`` does not seed, so each process built
 different weights. Here the weights are set explicitly from a seeded torch generator, so any cross-process difference is the kernels'

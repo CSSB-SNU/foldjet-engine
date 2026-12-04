@@ -37,7 +37,8 @@ def serves(block, single: torch.Tensor, cond: torch.Tensor, grad: bool) -> bool:
     the sigmoid form of one LayerNorm epsilon."""
     if grad or os.environ.get("FOLDJET_ENGINE_TOKEN_COND_PACK", "1") == "0":
         return False
-    if _devcap(single.device) != (8, 0):  # measured and tested on the A100 only; the RTX 5090 keeps its unpacked path (cuda:5090_sm120 unchanged)
+    # measured and tested on the A100 only; the RTX 5090 keeps its unpacked path (cuda:5090_sm120 unchanged)
+    if _devcap(single.device) != (8, 0):
         return False
     if single.dtype is not BF or cond.dtype is not BF or single.ndim != 4 or single.shape[1] != 1 or cond.ndim != 4:
         return False

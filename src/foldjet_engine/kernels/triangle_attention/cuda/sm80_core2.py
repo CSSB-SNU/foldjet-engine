@@ -25,10 +25,12 @@ DQ_ROWS = 4
 #: forward schedule of the 16-channel fixed-shift core (0 = automatic by L; 1-12: see attn2_ops.cu), a module-level knob for sweeps
 SCHED = 0
 
-#: softmax mode of the 16-channel fixed-shift core: 1 = the first key tile's maximum as the shift, 2 = no shift (weights 2^s; the online fallback decides on overflow / an empty sum)
+#: softmax mode of the 16-channel fixed-shift core: 1 = the first key tile's maximum as the shift, 2 = no shift (weights 2^s; the online
+#: fallback decides on overflow / an empty sum)
 FIXMODE = 2
 
-#: schedules of the unmasked 16-channel backward kernels (0 = the base schedule; the defaults measured -2.4..-3 % of a D64 training step; see attn2_ops.cu), module-level knobs for sweeps
+#: schedules of the unmasked 16-channel backward kernels (0 = the base schedule; the defaults measured -2.4..-3 % of a D64 training step;
+#: see attn2_ops.cu), module-level knobs for sweeps
 DQ_SCHED = 3  # 3 stages x 32 keys x 2 CTAs / SM
 DKV_SCHED = 5  # 2 stages x 3 CTAs / SM
 
@@ -135,7 +137,8 @@ def dq_rows(head_dim: int) -> int:
     return 2 if head_dim == 64 else DQ_ROWS
 
 
-#: the transient memory of a training step (the bias gradient's partials, cubic in L) above which the callers' Triton path serves the gradient
+#: the transient memory of a training step (the bias gradient's partials, cubic in L) above which the callers' Triton path serves the
+#: gradient
 MAX_DBP_BYTES = 16 << 30
 
 

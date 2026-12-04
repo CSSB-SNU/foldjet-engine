@@ -1,6 +1,7 @@
 // lattn_dq_tf32.cu — dQ of the AF3 windowed atom attention for the fp32 path, tcgen05 kind::tf32 (sm_100a): the fp32 twin of lattn_dq.cu.
 //
-//   P = exp2(S - LSE)    dP = dO V^T    dS = P (dP - D)    dQ = dS K / sqrt(32)     (fp32 into dq[row, qcol + h * 32 + d], row stride of dP)
+//   P = exp2(S - LSE)    dP = dO V^T    dS = P (dP - D)    dQ = dS K / sqrt(32)     (fp32 into dq[row, qcol + h * 32 + d], row stride of
+//                                                                                   dP)
 //
 // A CTA owns 128 queries [q0, q0 + 128) (windows 4 c .. 4 c + 3), one head and a range of samples (SP CTAs split the samples); they see
 // the 224 keys [q0 - 48, q0 + 176). TMEM lane = query:  S = Q K^T [128 x 224] cols 0..223,  dP = dO V^T cols 224..447,  dQ cols 448..479.
@@ -152,7 +153,8 @@ local_attn_dq_tf32(const __grid_constant__ CUtensorMap tm_q, const __grid_consta
       }
       mma_d(it);                                                     // commits dready and empty2
       if (it + 1 < nit) {
-        mma_s(it + 1);                                               // after dQ(it) in the MMA order: it reads dS(it) before S(it + 1) lands
+        mma_s(it + 1);                                               // after dQ(it) in the MMA order: it
+                                                                     // reads dS(it) before S(it + 1) lands
         mbar_wait(empty2, it & 1);
         if (lane == 0) load2(it + 1);
         __syncwarp();

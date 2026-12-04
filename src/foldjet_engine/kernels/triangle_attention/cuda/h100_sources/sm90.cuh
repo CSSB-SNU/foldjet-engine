@@ -229,8 +229,8 @@ __device__ __forceinline__ float4 lds128(uint32_t saddr) {
   return v;
 }
 
-// 4-D tile transfers: the pair tensor of an ending node is read / written through a map (c, j, i, b) with strides (1, L C, C, L L C), so the
-// kernels see the transposed pair [b, i, j] without a copy.  pair_* take the 2-D row of the starting layout and L; tr = 0 keeps 2-D.
+// 4-D tile transfers: the pair tensor of an ending node is read / written through a map (c, j, i, b) with strides (1, L C, C, L L C), so
+// the kernels see the transposed pair [b, i, j] without a copy.  pair_* take the 2-D row of the starting layout and L; tr = 0 keeps 2-D.
 __device__ __forceinline__ void load_4d(const void* map, uint32_t dst, uint32_t bar, int c0, int c1, int c2, int c3) {
   asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5, %6}], [%2];\n"
                :: "r"(dst), "l"(map), "r"(bar), "r"(c0), "r"(c1), "r"(c2), "r"(c3) : "memory");

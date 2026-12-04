@@ -1,7 +1,9 @@
-// transition_bwd_sm80.cu -- torch bindings of the fused A100 (sm_80) Transition BACKWARD for D = 64 / 128 and the hidden widths H = 128 .. 512 (the PW and X roles of fused_sm80,
-// tr_bwd_g_sm80.cuh / tr_bwd_sm80.cuh generalised over (D, H)), on the current CUDA stream:
-//   bwd  PW (per hidden slice x row replica: a, b, dh, the SwiGLU backward, dWa / dWb / dWs^T partials, dA | dB blocks), X (d_xn = [dA | dB] [Wa; Wb], the LayerNorm backward
-//        + residual -> dx, dgamma / dbeta partials; the bare FFN: dx = d_xn), then the partial sums in a fixed order -> the gradients in the parameters' dtypes
+// transition_bwd_sm80.cu -- torch bindings of the fused A100 (sm_80) Transition BACKWARD for D = 64 / 128 and the hidden widths H = 128 ..
+// 512 (the PW and X roles of fused_sm80, tr_bwd_g_sm80.cuh / tr_bwd_sm80.cuh generalised over (D, H)), on the current CUDA stream:
+//   bwd  PW (per hidden slice x row replica: a, b, dh, the SwiGLU backward, dWa / dWb / dWs^T partials, dA | dB blocks), X (d_xn = [dA |
+//   dB] [Wa; Wb], the LayerNorm backward
+//        + residual -> dx, dgamma / dbeta partials; the bare FFN: dx = d_xn), then the partial sums in a fixed order -> the gradients in
+//        the parameters' dtypes
 //   pack the weight layouts of the two roles in one launch (gather tables built by the Python side)
 // Rows must be a whole number of 256-row tiles.
 #include <ATen/cuda/CUDAContext.h>
@@ -33,7 +35,8 @@ template <class T> T* mptr(torch::Tensor& t) { return reinterpret_cast<T*>(t.dat
 __device__ __forceinline__ void cvt_to(float& o, float v) { o = v; }
 __device__ __forceinline__ void cvt_to(__nv_bfloat16& o, float v) { o = __float2bfloat16_rn(v); }
 
-// the partial sums in one launch, in a fixed order, straight into the parameters' dtypes: part [nrep][dWa (2x) | dWb | dWs^T][H][D], dgb [ng][dgamma | dbeta][D]
+// the partial sums in one launch, in a fixed order, straight into the parameters'
+// dtypes: part [nrep][dWa (2x) | dWb | dWs^T][H][D], dgb [ng][dgamma | dbeta][D]
 template <bool LN, class TW, class TA>
 __global__ void finalize_g_kernel(const float* __restrict__ part, int nrep, const float* __restrict__ dgb, int ng, float sa, int D, int H, TW* __restrict__ dwa,
                                   TW* __restrict__ dwb, TW* __restrict__ dws, TA* __restrict__ dgam, TA* __restrict__ dbeta) {
@@ -70,13 +73,15 @@ std::vector<torch::Tensor> bwd_t(torch::Tensor dy, torch::Tensor x, torch::Tenso
   TORCH_CHECK(T % 256 == 0 && dy.size(0) == T && a_in.size(0) == T, "T % 256 and matching rows");
   TORCH_CHECK(wdw.numel() == (int64_t)PG::NSL * PG::WRES / 2 && wx.numel() == (int64_t)XG::NCHUNK * XG::SLOT / 2, "packed weights");
   TORCH_CHECK((adt == at::kFloat || adt == at::kBFloat16) && (wdt == at::kFloat || wdt == at::kBFloat16), "f32 / bf16 gradients");
-  // PW grid: NSL slices x nrep = two waves, with at least 4 row stages (64 rows) per replica: a small T would otherwise write (and sum) mostly empty partial sums
+  // PW grid: NSL slices x nrep = two waves, with at least 4 row stages (64 rows) per
+  // replica: a small T would otherwise write (and sum) mostly empty partial sums
   const int nsm = num_sms(), nrep = nrep_in > 0 ? (int)nrep_in : std::max(1, std::min(2 * nsm / PG::NSL, (int)(T / PG::RS / 4)));
   auto f32 = x.options().dtype(at::kFloat);
   auto ab = torch::empty({3 * T * H}, x.options());                           // [T / 16][H / 16 K][dA | dB | (unused)][32 lanes] 16 B
   auto part = torch::empty({nrep, 3, H, D}, f32);
   auto dx = torch::empty_like(x);
-  const int gx = (int)std::min<int64_t>(2 * (T / 256), nsm);               // fewer tiles than half the SMs: half tiles (the schedule deals them first), so twice the CTAs share the rows
+  const int gx = (int)std::min<int64_t>(2 * (T / 256), nsm);               // fewer tiles than half the SMs: half tiles (the schedule
+                                                                           // deals them first), so twice the CTAs share the rows
   auto dgb = torch::empty({LN ? gx : 0, 2, D}, f32);
   auto st = at::cuda::getCurrentCUDAStream();
 

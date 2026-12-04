@@ -28,6 +28,7 @@ parameters get fp32 gradients in their own dtype. Every reduction has one order:
 
 ``supported()`` is the whole gate. Every launch is an opaque op with a fake, so the module traces under ``torch.compile``.
 """
+# history: docs/version_history/kernels.transition.cuda.fused_generic_sm100a.md
 
 from __future__ import annotations
 
@@ -263,11 +264,10 @@ def _ab(m: int, hid: int, nsm: int, d: int = 0, f32: bool = True) -> bool:
 
 #: bf16 widths from which training keeps a, b (``_ab``) and takes d_xn from cuBLAS (``_dxn_cublas``) at every row count
 _AB_WIDE = 768
-#: fp32 widths from which training keeps a, b too (S90, 2026-11-18; the TF32 recompute GATE tile with three accumulators ran at ~30 % of the
-#: cuBLAS TF32 rate; module training step, graph, L2 flushed, us, recompute -> keep a, b: D 512 n 2 [16 384 / 65 536 / 147 456 / 262 144 / 409 600 /
-#: 589 824, 512] 533 / 1800 / 3923 / 7078 / 11015 / 15583 -> 440 / 1432 / 3074 / 5384 / 8354 / 12093; D 256 n 2 (with the TF32 forward
-#: instead of the fp16 one, `_train_h16`) 196.6 / 612.4 / 1243.2 / 3297 -> 188.5 / 563.2 / 1157.3 / 3087). D 128 keeps the fp16 forward and the recompute
-#: (keep a, b + TF32 forward: 276 -> 303 us at 65 536 rows). `_AB_F32_MIN_D` = 1 << 30: the old rule (A/B).
+#: fp32 widths from which training keeps a, b too (the TF32 recompute GATE tile with three accumulators runs at ~30 % of the cuBLAS TF32
+#: rate; keeping a, b measured faster at D 512 n 2 and D 256 n 2 (with the TF32 forward instead of the fp16 one, `_train_h16`) at every
+#: row count 16 384 - 589 824). D 128 keeps the fp16 forward and the recompute (keep a, b + TF32 forward is slower there).
+#: `_AB_F32_MIN_D` = 1 << 30: the old rule (A/B).
 _AB_F32_MIN_D = 256
 
 
@@ -280,14 +280,16 @@ def _dxn_cublas(d: int, f32: bool) -> bool:
 
 
 #: fp32 widths whose d_xn is cuBLAS (TF32) at one K split
-#: (S90) 128 and 512 added: [16 384 / 147 456 / 262 144 / 409 600 / 589 824, 128] n 2 fp32 98.3 / 546.8 / 917.2 / 1398.9 / 1994.6 -> 96.3 / 522.9 / 876.5 /
+#: (S90) 128 and 512 added: [16 384 / 147 456 / 262 144 / 409 600 / 589 824, 128] n 2 fp32 98.3 / 546.8 / 917.2 / 1398.9 / 1994.6 -> 96.3 /
+#: 522.9 / 876.5 /
 #: 1337.3 / 1902.6 us; D 512 (with a, b kept) 7 -> 4.85 ms at 262 144 rows beside the AB change above
 _DXN_CUBLAS_F32 = (128, 256, 512)
 
 
-#: fp32 inference widths whose whole forward is the one kernel ``tg_fused_h16`` (2026-11-17, round 3; it replaced the TF32 ``tg_fused_f32``): the products
+#: fp32 inference widths whose whole forward is the one kernel ``tg_fused_h16`` (in place of the TF32 ``tg_fused_f32``): the products
 #: on the fp16 tensor cores (fp16 = TF32's mantissa, rounded to nearest; twice the TF32 rate, half the operand bytes), as the H100's
-#: f32io forward runs them; device scales keep every fp16 operand in range (``_h16_forms``). FUSED_H16 = False runs the TF32 GEMM chain (A/B).
+#: f32io forward runs them; device scales keep every fp16 operand in range (``_h16_forms``). FUSED_H16 = False runs the TF32 GEMM chain
+#: (A/B).
 FUSED_H16_WIDTHS = (64, 128, 256)
 FUSED_H16 = True
 #: the fp16 operands' range: each scale is max(bound / _F16_BOUND, 1) (the H100's fused_wide_sm90a._F16_BOUND)
@@ -298,12 +300,13 @@ _F16_BOUND = 30000.0
 H16_BOUND_L2 = True
 
 
-#: (2026-11-17, round 3 part 4) the D 256 cap of 2^20 rows is gone: with the L1 h bound tg_fused_h16 had measured YELLOW 1.050 / 1.161 x tol
-#: at 1536^2 / 2048^2 rows (H100 token 1.040 / absent, Triton 1.000 / 1.002); with the Cauchy-Schwarz bound (``H16_BOUND_L2``) GREEN 0.9998 / 0.9995.
+#: no row cap at D 256: with the Cauchy-Schwarz bound (``H16_BOUND_L2``) tg_fused_h16 measured GREEN at 1536^2 / 2048^2 rows.
 
 
-#: (S90) tg_fused_h16 at D 128 with the y epilogue split over the SwiGLU and the LayerNorm warps and no staging (EP3): from this many rows (fine us, routed -> EP3: [98 304, 128] n 2 45.0 -> 43.6,
-#: [262 144] 103.1 -> 91.2, [589 824] 223.2 -> 196.5, [1 048 576] 399.6 -> 353.3; below it level or slower: [65 536] 32.3 -> 32.5, [16 384] 11.7 -> 12.6)
+#: (S90) tg_fused_h16 at D 128 with the y epilogue split over the SwiGLU and the LayerNorm warps and no staging (EP3): from this many rows
+#: (fine us, routed -> EP3: [98 304, 128] n 2 45.0 -> 43.6,
+#: [262 144] 103.1 -> 91.2, [589 824] 223.2 -> 196.5, [1 048 576] 399.6 -> 353.3; below it level or slower: [65 536] 32.3 -> 32.5, [16 384]
+#: 11.7 -> 12.6)
 EP3_F32 = True
 EP3_MIN_ROWS = 98304
 
@@ -425,12 +428,14 @@ _DW_SLAB_NS = 1500.0
 #: 137 -> 131, n 4 188 -> 184, D 512 n 2 260 -> 248; 147 456 rows D 384 n 2 976 -> 1092, D 512 n 4 (65 536) 1255 -> 1334; fp32 D 512 n 2
 #: 147 456 rows 4224 -> 4279; fp32 D 256 n 2 262 144 rows 2998 -> 2475, D 128 n 2 65 536 408 -> 289
 DW_MAX_ROWS = 16384
-#: (round 3 part 5, takeover) fp32 (TF32): tg_dw only up to this many x elements (rows x D); measured (graph, us, tg_dw -> cuBLAS, `b200cfg/p6dw.sh`):
-#: D 512 16 384 rows 708 -> 539, D 256 16 384 227 -> 232, 65 536 760 -> 703, 262 144 2848 -> 2637, 589 824 6372 -> 5618; D 128 16 384 104 -> 115,
-#: 65 536 305 -> 309, 147 456 633 -> 629, 589 824 2353 -> 2227 (the dy split pass and the slab traffic grow with M; cuBLAS' fp32 GEMMs do not).
-#: 2026-11-17 night: 2^22 -> 2^21 with cuBLAS over 8 row slabs (WGRAD_SPLIT): fp32 [16 384, 256] n 2 training step 204.8 -> 194.6 us (tg_dw
-#: 59.9 + tg_wsum 10.2 + the dy split 10.1 against two slab bmm 22.7 + 16.4, tg_round_tf32 8.2); D 128 at 16 384 rows (2^21) keeps tg_dw
-#: (96.2 either way)
+#: (round 3 part 5, takeover) fp32 (TF32): tg_dw only up to this many x elements (rows x D); measured (graph, us, tg_dw -> cuBLAS,
+#: `b200cfg/p6dw.sh`):
+#: D 512 16 384 rows 708 -> 539, D 256 16 384 227 -> 232, 65 536 760 -> 703, 262 144 2848 -> 2637, 589 824 6372 -> 5618; D 128 16 384 104 ->
+#: 115,
+#: 65 536 305 -> 309, 147 456 633 -> 629, 589 824 2353 -> 2227 (the dy split pass and the slab traffic grow with M; cuBLAS' fp32 GEMMs do
+#: not).
+#: 2^21 since cuBLAS runs over 8 row slabs (WGRAD_SPLIT): faster at fp32 [16 384, 256] n 2; D 128 at 16 384 rows (2^21) keeps tg_dw
+#: (level either way)
 DW_MAX_F32_ELEMS = 1 << 21
 
 
@@ -717,7 +722,7 @@ def _fwd_h16x3_launch(
 
 
 # ---------------------------------------------------------------------------------- fp32 TRAINING forward on fp16 (round 3 part 7)
-#: (2026-11-17, round 3 part 7) the H100's ``F32_TRAIN_SHAPES``: the fp32 training forward on the inference's fp16-operand build with saves
+#: the H100's ``F32_TRAIN_SHAPES``: the fp32 training forward on the inference's fp16-operand build with saves
 #: (``tg_fused_h16`` at D 64 / 128 / 256 also writing xn on the TF32 grid, mean and rstd), the step's fp16 weight forms and scales made by
 #: ``tg_prep16`` in ONE launch beside tg_prep's TF32 copies; the backward is the generic TF32 recompute backward, unchanged (the H100's
 #: structure). From TRAIN_H16_MIN_ROWS rows: below, the step measured even or slower (graph, us, TF32 -> fp16: D 128 16 384 rows 104.4 ->
@@ -844,7 +849,7 @@ def _mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.mm(a, b).float()
 
 
-#: (round 3, 2026-11-17 night) the fp32 (TF32) weight-gradient GEMMs on cuBLAS over many rows: the rows (the GEMM's K) split into
+#: the fp32 (TF32) weight-gradient GEMMs on cuBLAS over many rows: the rows (the GEMM's K) split into
 #: WGRAD_SPLIT slabs, one torch.bmm of the slab products, then their sum over the slabs (a fixed reduction: deterministic). cuBLAS'
 #: TF32 kernels (cutlass3x 256 x 256 two-SM tiles) do not split K: dWab = dab^T xn [1024, 256] is 4 output tiles over 147 456 rows.
 #: Measured (graph, L2 flushed, us, mm -> 16 slabs; error vs fp64 equal, 3e-4): [147 456, 256] n 2 dWab 290.8 -> 135.2, dWs 98.4 -> 94.2;
@@ -852,7 +857,8 @@ def _mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 #: (`b200cfg/skp.py`). Below WGRAD_SPLIT_MIN_ROWS (or a row count the slabs do not divide) the single mm.
 WGRAD_SPLIT = 16
 WGRAD_SPLIT_MIN_ROWS = 65536
-#: 8 slabs from WGRAD_SPLIT_SMALL_ROWS up to WGRAD_SPLIT_MIN_ROWS ([16 384, 256]: dWs 30.7 -> 26.6, dWab 45.0 -> 36.9; [16 384, 512]: 49.2 -> 43.0,
+#: 8 slabs from WGRAD_SPLIT_SMALL_ROWS up to WGRAD_SPLIT_MIN_ROWS ([16 384, 256]: dWs 30.7 -> 26.6, dWab 45.0 -> 36.9; [16 384, 512]: 49.2
+#: -> 43.0,
 #: 67.6 -> 67.7)
 WGRAD_SPLIT_SMALL_ROWS = 16384
 
@@ -878,7 +884,8 @@ def _ln_bwd_blocks(m: int, rows_per_warp: int, nsm: int) -> int:
     return max(1, min(-(-m // (8 * rows_per_warp)), nsm * 4))
 
 
-#: (round 3, training) the backward of the small-M chain cells in ONE launch (``generic/tg_bwd_small.cu``: dy split, GATE_AB, the d_xn split-K
+#: (round 3, training) the backward of the small-M chain cells in ONE launch (``generic/tg_bwd_small.cu``: dy split, GATE_AB, the d_xn
+#: split-K
 #: tiles beside the weight-gradient tiles, the LayerNorm backward and the dgamma | dbeta sum as phases of one persistent grid with software
 #: grid barriers) instead of 5-6 launches of a few us of fixed latency each. False: the generic launches (A/B).
 SMALL_BWD = True
@@ -892,7 +899,8 @@ SB_PROBE = False
 SB_STAMPS = None
 #: extra nvcc flags of the one-launch backward (A/B builds)
 SB_FLAGS: tuple[str, ...] = ()
-#: fp32: dy as it is in the one-launch backward (the MMAs truncate it to TF32; no dy_lo term in dWs, no split phase): YELLOW 1.36-1.59 x tol on
+#: fp32: dy as it is in the one-launch backward (the MMAs truncate it to TF32; no dy_lo term in dWs, no split phase): YELLOW 1.36-1.59 x tol
+#: on
 #: rows 217 / 219 float32 (the split: 1.00-1.08); False: the TF32 split (A/B)
 SB_DYRAW = True
 

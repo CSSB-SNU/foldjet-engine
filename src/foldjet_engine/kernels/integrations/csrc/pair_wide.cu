@@ -25,10 +25,13 @@ constexpr int DZ = PW_DZ, H = 8, NWARP = PW_NWARP, THREADS = NWARP * 32, GJ = 16
 constexpr int KS_ = DZ / 16, CPR = DZ / 8;                // k steps / 16-byte chunks per row
 static_assert(DZ % 64 == 0, "d_pair must be a multiple of 64");
 constexpr int TILEB = GJ * DZ * 2;                        // one [16][DZ] bf16 tile
-// the forward holds H rows of N bf16 logits next to its tile ring: N <= 2048 fits every width (d_pair 384: 144 KiB of tiles + 32 KiB of logits; FoldForge
-// 5I28 E3: 1536 / 2048 tokens in inference). The backward stages the w / dw rows [H][N] fp32 on the tile area: N <= 1024 (pair_bwd3).
-constexpr int NMAX_FWD = 2048;                            // the longest N whose bf16 row of logits is kept in shared memory (the unchanged path)
-constexpr int NMAX_INFER_GLOB = 8192;                     // past it the logits are staged in the output rows (GLOB); the bound is the 80 GB of the H100 (pair [N, N, DZ] + w [8, N, N])
+// the forward holds H rows of N bf16 logits next to its tile ring: N <= 2048 fits every width (d_pair 384: 144 KiB of tiles + 32 KiB of
+// logits; FoldForge 5I28 E3: 1536 / 2048 tokens in inference). The backward stages the w / dw rows [H][N] fp32 on the tile area: N <= 1024
+// (pair_bwd3).
+constexpr int NMAX_FWD = 2048;                            // the longest N whose bf16 row of logits is
+                                                          // kept in shared memory (the unchanged path)
+constexpr int NMAX_INFER_GLOB = 8192;                     // past it the logits are staged in the output rows (GLOB); the
+                                                          // bound is the 80 GB of the H100 (pair [N, N, DZ] + w [8, N, N])
 
 __device__ __forceinline__ uint32_t sa(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(x)); }
@@ -64,9 +67,10 @@ using csrc_sm90::mma::cp_commit;
 using csrc_sm90::mma::cp_wait;
 
 // ---------------------------------------------------------------- forward ----------------------------------------------------------------
-// GLOB (inference past N 2048, where the bf16 row of the 8 heads no longer fits next to the tile ring): the bf16 logits are staged in the CTA's own
-// output rows W[h][i][:] (global memory, 8 x N x 2 bytes, resident in L2) instead of shared memory, and the softmax pass rewrites them in place -- the same
-// bf16 values, the same reductions in the same order, the same __expf: the output equals the shared-memory path's.
+// GLOB (inference past N 2048, where the bf16 row of the 8 heads no longer fits next to the tile ring): the bf16 logits are staged in the
+// CTA's own output rows W[h][i][:] (global memory, 8 x N x 2 bytes, resident in L2) instead of shared memory, and the softmax pass rewrites
+// them in place -- the same bf16 values, the same reductions in the same order, the same __expf: the output equals the shared-memory
+// path's.
 template <bool GLOB>
 __global__ void __launch_bounds__(THREADS, PW_MINB) pair_fwd_kernel(const __nv_bfloat16* __restrict__ Z, const __nv_bfloat16* __restrict__ MASK,
                                                               const float* __restrict__ LNW, const float* __restrict__ LNB, const __nv_bfloat16* __restrict__ WB,
@@ -193,7 +197,7 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_fwd_kernel(const __nv_b
   }
 }
 
-// ---------------------------------------------------------------- backward ----------------------------------------------------------------
+// ---------------------------------------------------------------- backward ---------------------------------------------------------------
 // db = bf16(w (dw - sum_j w dw)); dzn = db . Wb (mma, K = 8 heads padded to 16); dz = LN_bwd(dzn) (registers);
 // dWb^T[d][h] += zn^T . db (mma, A = zn tile read transposed with ldmatrix.trans); dgamma / dbeta partials in registers.
 // A fragments of the transposed 16x16 sub-tile (d rows 16*mt.., j cols) of a [16 j][128 d] tile
@@ -210,12 +214,14 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
   // S[h] = sum_j db[j][h]:  dWb[h][d] = gamma[d] M^T[d][h] + beta[d] S[h],  dgamma[d] = sum_h Wb[h][d] M^T[d][h],
   // dbeta[d] = sum_h Wb[h][d] S[h]  (dzn = db . Wb is linear in db, zn = xhat gamma + beta).
   extern __shared__ __align__(128) unsigned char smem[];
-  unsigned char* tiles = smem;                                          // [NWARP][3][TILEB]: two x stages + one aux (xhat / dz) tile per warp
+  unsigned char* tiles = smem;                                          // [NWARP][3][TILEB]: two x stages +
+                                                                        // one aux (xhat / dz) tile per warp
   float* sg = reinterpret_cast<float*>(smem + NWARP * 2 * TILEB);       // gamma [DZ], beta [DZ]
   float* acc = sg + 2 * DZ;                                             // [H][DZ] M^T (as [h][d]), [DZ] unused, [H] S
   uint32_t* wbt2 = reinterpret_cast<uint32_t*>(acc + H * DZ + DZ + H);  // [DZ][4]: pack(Wb[2q][d], Wb[2q+1][d])
   __nv_bfloat16* sdb = reinterpret_cast<__nv_bfloat16*>(wbt2 + DZ * 4); // [N][H] db (bf16)
-  uint2* sPt = reinterpret_cast<uint2*>(sdb + (size_t)N * H);           // [2][KS_][32]: B fragments of P = gamma . Wb, hi then lo bf16 parts
+  uint2* sPt = reinterpret_cast<uint2*>(sdb + (size_t)N * H);           // [2][KS_][32]: B fragments of P =
+                                                                        // gamma . Wb, hi then lo bf16 parts
   float* sc = reinterpret_cast<float*>(sPt + 2 * KS_ * 32);             // [H]: c_h = sum_d P[h][d]
   float* sdw = reinterpret_cast<float*>(tiles);                         // staging of dw / w rows [H][N] fp32 each, aliased on the tile area
   float* sw = sdw + H * N;
@@ -223,7 +229,8 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
   for (int k = tid; k < DZ; k += THREADS) { sg[k] = LNW[k]; sg[DZ + k] = LNB[k]; }
   for (int k = tid; k < H * DZ + DZ + H; k += THREADS) acc[k] = 0.f;
   for (int k = tid; k < DZ * 4; k += THREADS) { const int d = k >> 2, qq = k & 3; wbt2[k] = pack2(__bfloat162float(WB[(2 * qq) * DZ + d]), __bfloat162float(WB[(2 * qq + 1) * DZ + d])); }
-  for (int k0 = 0; k0 < H * N; k0 += 8 * THREADS) {                     // staged in chunks of 8 per thread: all 16 loads in flight before the stores
+  for (int k0 = 0; k0 < H * N; k0 += 8 * THREADS) {                     // staged in chunks of 8 per thread: all
+                                                                        // 16 loads in flight before the stores
     float vd[8], vw[8];
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -261,7 +268,8 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
   float cm[KS_][4];                                                      // M^T accumulators: rows d = 16 mt + r / + 8, cols h = 2q, 2q+1
 #pragma unroll
   for (int mt = 0; mt < KS_; ++mt) { cm[mt][0] = cm[mt][1] = cm[mt][2] = cm[mt][3] = 0.f; }
-  const uint32_t tbase = sa(tiles + warp * 2 * TILEB);               // two x stages per warp; xhat^T for the M^T mma comes from registers (movmatrix)
+  const uint32_t tbase = sa(tiles + warp * 2 * TILEB);               // two x stages per warp; xhat^T for the M^T
+                                                                     // mma comes from registers (movmatrix)
   const int ngroups = N / GJ;
   int gi = warp;
   if (gi < ngroups) cp_tile(tbase, Z + ((long)i * N + gi * GJ) * DZ, lane);
@@ -328,7 +336,8 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
           const float2 g0 = *reinterpret_cast<const float2*>(sg + col), g1 = *reinterpret_cast<const float2*>(sg + col + 8);
           const float xa = (x0.x - m0) * rs0, xb = (x0.y - m0) * rs0, xc = (x2.x - m0) * rs0, xd = (x2.y - m0) * rs0;   // row r
           const float xe = (x1.x - m1) * rs1, xf = (x1.y - m1) * rs1, xg = (x3.x - m1) * rs1, xhh = (x3.y - m1) * rs1;  // row r+8
-          {                                                             // M^T[d][h] += xhat^T . db: the bf16 xhat fragment, transposed in registers
+          {                                                             // M^T[d][h] += xhat^T . db: the bf16 xhat
+                                                                        // fragment, transposed in registers
             uint32_t at[4];
             const uint32_t p0 = pack2(xa, xb), p1 = pack2(xe, xf), p2 = pack2(xc, xd), p3 = pack2(xg, xhh);
             asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[0]) : "r"(p0));
@@ -396,7 +405,8 @@ torch::Tensor pair_fwd3(torch::Tensor z, torch::Tensor mask, torch::Tensor ln_w,
   auto w = torch::empty({H, N, N}, z.options());
   const int NP = N + 4;
   const int smem = NWARP * 2 * TILEB + H * NP * 2 + 2 * DZ * 4;
-  // glob: -1 = automatic (the shared-memory row up to N 2048 -- the unchanged path -- and the output rows past it), 0 = shared memory, 1 = output rows
+  // glob: -1 = automatic (the shared-memory row up to N 2048 -- the unchanged
+  // path -- and the output rows past it), 0 = shared memory, 1 = output rows
   const bool use_glob = glob < 0 ? N > NMAX_FWD : glob != 0;
   static bool attr = false, attr_glob = false;
   if (use_glob) {

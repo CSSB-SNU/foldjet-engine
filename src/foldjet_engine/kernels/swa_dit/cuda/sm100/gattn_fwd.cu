@@ -1,8 +1,11 @@
 // gattn_fwd.cu — the SWA atom block's GLOBAL attention forward on sm_100a (tcgen05), in place of FlashAttention-4's on the B200:
 //
-//   O[n, i, h] = softmax_j(q[n, h, i] . k[n, h, j] scale) v[n, h, j]   over the keys j < seqused[n]     (bf16; query rows i >= seqused[n]: 0)
-//   LSE[n, h, i] = lmul log2 sum_j exp(q . k scale)                     (lmul = ln 2: the natural log, FA4's convention; lmul = -1: the negated log2
-//                                                                        gattn_bwd.cu reads; 0 on the rows i >= seqused[n]); LSE may be null
+//   O[n, i, h] = softmax_j(q[n, h, i] . k[n, h, j] scale) v[n, h, j]   over the keys j < seqused[n]
+//     (bf16; query rows i >= seqused[n]: 0)
+//   LSE[n, h, i] = lmul log2 sum_j exp(q . k scale)                     (lmul = ln 2: the natural log, FA4's convention; lmul = -1: the
+//                                                                       negated log2
+//                                                                        gattn_bwd.cu reads; 0 on the rows i >= seqused[n]); LSE may be
+//                                                                        null
 //
 // Qh | Kh | Vh are the head-major [N, 4, S, 32] bf16 heads the qkvg stage writes (RMSNorm + 3D RoPE already applied), dense 64-B rows,
 // 64-B swizzled tiles; O is the token-major [N S, 128] bf16 the out-projection stage reads. S is a multiple of 128.
@@ -21,7 +24,7 @@
 // CL > 1 (built, not routed: measured 0 - 2 % at N 1 - 48, worse at N 5 S 1024): a cluster of CL CTAs takes CL consecutive tile pairs of
 // one head and multicasts each stage's K | V parts (L2 -> SM traffic / CL).
 // TMEM: S[w][b] at w * 128 + b * 64 (64 cols), P[w][b] at 256 + w * 64 + b * 32 (bf16, 32 cols), O[w] at 384 + w * 64 (32 cols).
-// SPLITB=1 (the split build, round 3 part 3): an item's key range cut across CTAs where whole items leave SMs idle (see the kernel's
+// SPLITB=1 (the split build): an item's key range cut across CTAs where whole items leave SMs idle (see the kernel's
 // split comment; host: GattnFwd.splits). P16=1 (built, not routed): P in fp16, V converted to fp16 in shared memory by warp 3.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
@@ -40,14 +43,15 @@ using namespace s100;
 #define QR 2                             // q ring slots (2 x 8 KB each)
 #endif
 #ifndef LSUMR
-#define LSUMR 0                          // 1: the row sum of the bf16-ROUNDED P (2026-11-17: no accuracy change in training, +13 - 16 % time)
+#define LSUMR 0                          // 1: the row sum of the bf16-ROUNDED P (no accuracy change in training, +13 - 16 % time)
 #endif
 #ifndef P16
 #define P16 0                            // 1: P in fp16 (10 mantissa bits, 8x finer than bf16; P in [2^-8.2, 2^8.2] fits): PV on f16
                                          // operands, each stage's V converted bf16 -> fp16 in shared memory by warp 3 (training forward)
 #endif
 #ifndef EXH
-#define EXH 0                            // r3-swa part 18 probe: with P16, P = ex2.approx.f16x2 of the f16-rounded scores (one MUFU op a pair)
+#define EXH 0                            // r3-swa part 18 probe: with P16, P = ex2.approx.f16x2
+                                         // of the f16-rounded scores (one MUFU op a pair)
 #endif
 #ifndef MIXV
 #define MIXV 0                           // probe: P16 with V left bf16 (a mixed-type f16 / bf16 MMA)
@@ -61,14 +65,17 @@ using namespace s100;
 #ifndef NOEXP
 #define NOEXP 0                         // timing probe: no exponentials (wrong values)
 #endif
-#ifndef FPMOD                            // r3-swa part 18: of every FPMOD exponential pairs, FPCNT on the FMA pipe (ex2 by a degree-3 polynomial,
-#define FPMOD 8                          // as gattn_bwd.cu / FA4), the rest on MUFU. F32IO builds 1 of 8 (S5 L 8192 522 -> 459 us alone, N 1 L 8192
-#endif                                   // 114.7 -> 102.4; level at L 1024 - 6144 one sample); bf16 none (1 of 4: level to +3 %, 2 of 4: +20 %)
+#ifndef FPMOD                            // of every FPMOD exponential pairs,
+                                         // FPCNT on the FMA pipe (ex2 by a degree-3 polynomial,
+#define FPMOD 8                          // as gattn_bwd.cu / FA4), the rest on MUFU. F32IO builds 1 of 8 (S5 L 8192 522 -> 459 us alone, N
+#endif                                   // 1 L 8192 114.7 -> 102.4; level at L 1024 - 6144 one sample); bf16 none (1 of 4: level to +3 %, 2
+                                         // of 4: +20 %)
 #ifndef FPCNT
 #define FPCNT (F32IO ? 1 : 0)
 #endif
 #ifndef CMBS
-#define CMBS (F32IO ? 0 : 2)             // N7: split-mode combine through shared-memory staging, CMBS foreign pieces a round (0: off; F32IO: its staging does not fit beside the raw tiles, and measured level)
+#define CMBS (F32IO ? 0 : 2)             // N7: split-mode combine through shared-memory staging, CMBS foreign pieces a round
+                                         // (0: off; F32IO: its staging does not fit beside the raw tiles, and measured level)
 #endif
 DEVI f2 fsub2(f2 a, f2 b) { f2 r; asm("sub.rn.f32x2 %0, %1, %2;" : "=l"(r.v) : "l"(a.v), "l"(b.v)); return r; }
 // 2^x of a pair on the FMA pipe (gattn_bwd.cu ex2_poly2); x >= -126 (callers clamp; masked -inf entries selected to 0 after)
@@ -82,7 +89,8 @@ DEVI f2 fex2_poly2(f2 x) {
   return mk2(__int_as_float(__float_as_int(lo2(p)) + (__float_as_int(lo2(j)) << 23)), __int_as_float(__float_as_int(hi2(p)) + (__float_as_int(hi2(j)) << 23)));
 }
 #ifndef TRACE
-#define TRACE 0                          // -DTRACE=1: clock64 stamps of CTA 0 into TRb[16 G + k] (k < 8: softmax row 0 of warpgroup 0; 8 ..: its MMA warp)
+#define TRACE 0                          // -DTRACE=1: clock64 stamps of CTA 0 into TRb[16 G + k] (k
+                                         // < 8: softmax row 0 of warpgroup 0; 8 ..: its MMA warp)
 #endif
 #define EV(k) do { if (TRACE && blockIdx.x == 0 && w == 0 && r == 0 && G < 128) TRb[16 * G + (k)] = clock64(); } while (0)
 #define EVM(k, g) do { if (TRACE && blockIdx.x == 0 && w == 0 && lane == 0 && (g) < 128) TRb[16 * (g) + (k)] = clock64(); } while (0)
@@ -103,9 +111,11 @@ DEVI void st_async1(uint32_t dst, uint32_t a, uint32_t bar) {
 }
 
 #ifndef F32IO
-#define F32IO 0                          // 1: fp32 io (the fp32 block's inference, round 3 part 4): Qh | Kh | Vh fp32 head-major, TMA-loaded raw
-                                         // into staging and rounded to the bf16 tiles by warp 3; O written fp32 (bf16 values) by the softmax threads.
-                                         // 2: only q fp32 (converted once per item); K | V bf16 as usual (one conversion per head, not per item)
+#define F32IO 0                          // 1: fp32 io (the fp32 block's inference): Qh | Kh | Vh fp32 head-major,
+                                         // TMA-loaded raw into staging and rounded to the bf16 tiles by warp 3; O written fp32 (bf16
+                                         // values) by the softmax threads.
+                                         // 2: only q fp32 (converted once per item); K | V bf16
+                                         // as usual (one conversion per head, not per item)
 #endif
 #ifndef RS
 #define RS 3                             // F32IO: raw K | V stages (16 KB each)
@@ -114,10 +124,10 @@ DEVI void st_async1(uint32_t dst, uint32_t a, uint32_t bar) {
 #define BNK 64                          // keys per block; != 64: P aliased onto its S in TMEM (BNK 96: S[w][b] 96 columns, O at 384)
 #endif
 #ifndef CSPLIT
-#define CSPLIT 0                         // 1 (r3-swa part 17): the CLUSTER split -- one item per cluster of CS = %cluster_nctarank CTAs
+#define CSPLIT 0                         // 1: the CLUSTER split -- one item per cluster of CS = %cluster_nctarank CTAs
                                          // (launch attribute: 2 - 8), rank k the k-th contiguous share of the item's key blocks; the
-                                         // partial (O, l) reduce-scattered over DSMEM by st.async (row r -> rank r / (128 / CS), lane = row:
-                                         // one 512-B contiguous run per instruction), summed by the row's owner in rank order (fixed)
+                                         // partial (O, l) reduce-scattered over DSMEM by st.async (row r -> rank r / (128 / CS), lane =
+                                         // row: one 512-B contiguous run per instruction), summed by the row's owner in rank order (fixed)
 #endif
 constexpr int BN = BNK, DH = 32, QM = 128, H = 4;
 constexpr bool PAL = BN != 64;
@@ -199,7 +209,8 @@ swa_gattn_fwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
   // (slot (CTA, first / last piece of its range, warpgroup)), and the piece that completes the item's counter (CNT [item][w]) adds
   // the pieces in CTA order -- fixed, whoever comes last -- and writes O / LSE. No running maximum: partial sums add directly.
   const int GD = (int)gridDim.x, cid = (int)blockIdx.x;
-  const bool SPL = CL == 1 && (SPLITB < 0 ? split != 0 : SPLITB == 1);   // SPLITB: the mode fixed at build time (the split code costs the whole-item
+  const bool SPL = CL == 1 && (SPLITB < 0 ? split != 0 : SPLITB == 1);   // SPLITB: the mode fixed at build time
+                                                                         // (the split code costs the whole-item
                                                                            // loop ~10 % when merely present)
   long long T = 0;
   auto start_of = [&](int cc) { return (long long)cc * T / GD; };
@@ -250,7 +261,8 @@ swa_gattn_fwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
   __syncthreads();
   tc_fence_after();
   const uint32_t tmem = B.tmem;
-  if (CL > 1 || CSPLIT) cluster_sync();                                    // every CTA's barriers are initialized before any multicast / st.async
+  if (CL > 1 || CSPLIT) cluster_sync();                                    // every CTA's barriers are initialized
+                                                                           // before any multicast / st.async
   pdl_launch();
   pdl_wait();                                                              // seqused / q / K / V come from the kernels before
   int my_items;
@@ -434,7 +446,8 @@ swa_gattn_fwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
       }
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------ softmax of tile m0 + 128 w, one query row per thread
+    // ------------------------------------------------------------------------------------
+    // softmax of tile m0 + 128 w, one query row per thread
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     if (PP && w == 1) named_bar_arrive(3, 256);                            // warpgroup 0 takes the first exp turn
@@ -593,8 +606,10 @@ swa_gattn_fwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
             for (int k = 0; k < DH; ++k) ov[k] = 0u;
             l_i = 0.f;
 #if CMBS
-            {                                                                // N7: the pieces' partials staged in shared memory (cp.async, all FOREIGN pieces of a group in
-              const uint32_t cb = su + O_CMB + (uint32_t)w * CMB_W;           // flight; this CTA's own piece went from its registers to the own slot), then added in
+            {                                                                // N7: the pieces' partials staged in shared memory
+                                                                             // (cp.async, all FOREIGN pieces of a group in
+              const uint32_t cb = su + O_CMB + (uint32_t)w * CMB_W;           // flight; this CTA's own piece went from its
+                                                                              // registers to the own slot), then added in
               const uint32_t co = cb + CMBS * CMB_P;                          // CTA order: the same fp32 adds -- bitwise the same O / LSE
               for (int cc0 = P.c0; cc0 <= P.c1; cc0 += CMBS + 1) {
                 const int ne = min(CMBS + 1, P.c1 - cc0 + 1);

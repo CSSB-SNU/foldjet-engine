@@ -1,7 +1,8 @@
 // TriangleAttention on B200 for the widths other than d_pair 128 (C = 64 .. 512, a multiple of 64; heads of 16 or 32 channels),
 // around the sm_100a attention core (triattn_sm100.cu, head dim 32):
 //
-//   q | k | v | g, bias = LN(x) . [Wq; Wk; Wv; Wg; Wb]^T   tri_wfront<C, ND>  2-CTA clusters; bias head-major, masked keys = finfo(bf16).min
+//   q | k | v | g, bias = LN(x) . [Wq; Wk; Wv; Wg; Wb]^T   tri_wfront<C, ND>  2-CTA clusters; bias head-major, masked keys =
+//                                                          finfo(bf16).min
 //   o = attention(q, k, v, bias)                          triattn_fwd
 //   out = x + drop o ((sigmoid(g) o o) . Wo^T [+ bo])     tri_wtail<C>       without dropout the residual enters the accumulator by MMA
 //
@@ -141,7 +142,8 @@ __device__ __forceinline__ long long gtimer() { long long t; asm volatile("mov.u
 #define WF_BIG_MAXL 256
 #endif
 #ifndef WT_MERGE
-#define WT_MERGE 0       // 1: the d_pair 384 tail runs both 192-column halves of a tile as one item (g / o loaded and gated once; one 384-column accumulator)
+#define WT_MERGE 0       // 1: the d_pair 384 tail runs both 192-column halves of a tile as one
+                         // item (g / o loaded and gated once; one 384-column accumulator)
 #endif
 #ifndef WT_DW8
 #define WT_DW8 1         // 1: the inference tail drains with eight warps (L <= 256)
@@ -150,7 +152,8 @@ __device__ __forceinline__ long long gtimer() { long long t; asm volatile("mov.u
 #define WT_PAIR 2        // the tail drain takes two 32-column slices a round (one TMEM wait, two stores, one commit)
 #endif
 #ifndef WF_ML
-#define WF_ML 1          // producer lanes of the front's W stream (a stage y goes to lane y % WF_ML: one lane issues ~one TMA load per 600 clk whatever its size)
+#define WF_ML 1          // producer lanes of the front's W stream (a stage y goes to lane y %
+                         // WF_ML: one lane issues ~one TMA load per 600 clk whatever its size)
 #endif
 #ifndef WT_ML
 #define WT_ML 1          // producer lanes of the tail's stage stream (stage y -> lane y % WT_ML)
@@ -195,7 +198,8 @@ __global__ void __launch_bounds__(WT<C, PR>::THR, 1) tri_wtail_sm100(int ntiles,
     const __grid_constant__ CUtensorMap ymap,                                               // out [R][C], box (32, 32), 64B swizzle
     const __nv_bfloat16* __restrict__ X,                                                    // residual [R][C] (dropout path)
     const __nv_bfloat16* __restrict__ DROP, int L,          // dropout scale [B][L (the row's last index)][C] or nullptr
-    const int TRANS,                                        // geometry of x / out: the ending node's layout, a ragged length (see load_rows)
+    const int TRANS,                                        // geometry of x / out: the ending node's
+                                                            // layout, a ragged length (see load_rows)
     const float* __restrict__ OB,                           // out-projection bias [C] fp32 (inside the dropout), or nullptr
     const int DFIRST) {                                     // 1: the dropout scale is indexed by the row's FIRST position (Chai-1's
                                                             // untransposed / second dual update: the caller's broadcast axis lies
@@ -341,7 +345,8 @@ __global__ void __launch_bounds__(WT<C, PR>::THR, 1) tri_wtail_sm100(int ntiles,
       wait(af + acc, (lt / T::NACC) & 1);
       tc_fence_after();
       if (WT_TL && lt == 0 && warp == 10 && lane == 0) TLS(2);
-      if (PR >= 1 && PR <= 3) {                               // two 32-column slices a round: one TMEM wait, one fence, one commit (as the front's drain)
+      if (PR >= 1 && PR <= 3) {                               // two 32-column slices a round: one TMEM wait,
+                                                              // one fence, one commit (as the front's drain)
 #pragma unroll
         for (int k = 0; k < CO / 32; k += 2) {
           float v2[2][32];
@@ -357,7 +362,8 @@ __global__ void __launch_bounds__(WT<C, PR>::THR, 1) tri_wtail_sm100(int ntiles,
           tmem_wait_ld();
           if (k + 2 >= CO / 32) { tc_fence_before(); __syncwarp(); if (lane == 0) arrive(ae + acc); }
           if (PR == 3) { if (qq == 0 && lane == 0 && nst >= 2) bulk_wait_read<1>(); named_sync(2, 128); }   // the 128-row buffer is free for all four warps
-          else if (lane == 0 && nst >= (PR == 2 ? 2 : 1)) bulk_wait_read<PR == 2 ? 1 : 0>();   // the previous round's stores have read their buffers
+          else if (lane == 0 && nst >= (PR == 2 ? 2 : 1)) bulk_wait_read<PR == 2 ? 1 : 0>();   // the previous round's stores
+                                                                                               // have read their buffers
           __syncwarp();
 #pragma unroll
           for (int p = 0; p < 2; ++p) {
@@ -551,7 +557,8 @@ __global__ void __launch_bounds__((10 + ND) * 32, 1) tri_wfront_sm100(int ntiles
     float2* __restrict__ STATS,                                                 // (mean, rstd) [R] for the backward, or nullptr
     const float* __restrict__ GB,                                               // gate bias [HDp] fp32 (padded layout; GBIAS)
     const int BT,                                                               // 1: bias[b, h, k, j] from row (b, j, k) (see the header)
-    const int NT, const int BIGF) {                                                             // projections written: 4 (q, k, v, g), or 3 (no g: tri_wtailg projects it)
+    const int NT, const int BIGF) {                                                             // projections written: 4 (q, k, v, g),
+                                                                                                // or 3 (no g: tri_wtailg projects it)
   using T = WF<C, ND>;
   const int G = (TRANS ? 1 : 0) | LR2;                 // geometry of x (see load_rows): LR2 = the ragged length << 1, else 0
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -895,7 +902,8 @@ __global__ void __launch_bounds__((10 + ND) * 32, 1) tri_wfront_sm100(int ntiles
 // ---- dy_s = dy o drop[b, j, :] (the module's broadcast dropout scale), 8 channels a thread
 __global__ void __launch_bounds__(256) tri_scale_rows(const __nv_bfloat16* __restrict__ DY, const __nv_bfloat16* __restrict__ DROP,
                                                       __nv_bfloat16* __restrict__ OUT, int C, int L, long R, int trans,
-                                                      const __nv_bfloat16* __restrict__ X) {   // X: + a residual (bias-only path's tail), or nullptr
+                                                      const __nv_bfloat16* __restrict__ X) {   // X: + a residual (bias-only
+                                                                                               // path's tail), or nullptr
   const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   const int per = C / 8;
   if (i >= R * per) return;
@@ -919,7 +927,7 @@ __global__ void __launch_bounds__(256) tri_scale_rows(const __nv_bfloat16* __res
   *reinterpret_cast<uint4*>(OUT + row * C + c) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
-// ---- the backward's small set-up passes in one launch (B200 2026-11-17: at L128 each was its own ~1.2-2.4 us launch):
+// ---- the backward's small set-up passes in one launch (B200: at L128 each was its own ~1.2-2.4 us launch):
 // blocks [0, nsb): dy_s = dy o drop (tri_scale_rows' body; nsb = 0 without dropout); [nsb, nsb + nbt): bias^T * log2e fp32 for the
 // core's key-side kernel (triattn_biasT's 32 x 32 tiles, the same bits); the rest: the dbias accumulator zeroed (the query-side
 // kernel reduce-adds into it).
@@ -968,7 +976,7 @@ __global__ void __launch_bounds__(256) tri_bwd_pre(const __nv_bfloat16* __restri
 __global__ void __launch_bounds__(256) tri_db_rows(const float* __restrict__ DB, __nv_bfloat16* __restrict__ OUT, long ldo, int H, int L,
                                                    long R, int bt) {
   // a thread = one row x one 8-column (16-byte) piece, the piece index slowest: a warp's loads are 32 consecutive rows of one head
-  // plane (coalesced), the pieces beyond the heads only write zeros (B200 2026-11-17: one thread a whole row took 6.4 us at L128)
+  // plane (coalesced), the pieces beyond the heads only write zeros (B200: one thread a whole row took 6.4 us at L128)
   const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 8 * R) return;
   const int q = (int)(t / R);
@@ -1014,7 +1022,8 @@ template <int C, bool TRANS, bool DUAL>   // TRANS: dy_s and u in the ending nod
 __global__ void __launch_bounds__(320, 1) tri_wgbwd_sm100(int ntiles, int L, int LR2, int HDp, int NBR,
     const __grid_constant__ CUtensorMap amap,                                   // dy_s [R][C], box (64, 128), 128B swizzle
     const __grid_constant__ CUtensorMap amap2,                                  // the same in the other orientation (dual only)
-    const __grid_constant__ CUtensorMap wmap,                                   // WoT [HDp][C] ([HDp][2C] dual), box (64, NBR), 128B swizzle
+    const __grid_constant__ CUtensorMap wmap,                                   // WoT [HDp][C] ([HDp][2C] dual),
+                                                                                // box (64, NBR), 128B swizzle
     const __grid_constant__ CUtensorMap domap, const __grid_constant__ CUtensorMap dgmap,
     const __grid_constant__ CUtensorMap umap,                                   // [R][HDp], box (32, 32), 64B swizzle
     const __grid_constant__ CUtensorMap gmap, const __grid_constant__ CUtensorMap omap,   // g / o [R][HDp], box (32, 32), 64B swizzle
@@ -1205,7 +1214,8 @@ template <int C> struct WH {
 
 template <int C>
 __global__ void __launch_bounds__((2 + WH<C>::ND) * 32, 1) tri_whbwd_sm100(int ntiles, int HDp, int L, int TRANS,   // TRANS: the geometry of x / dy / dx (see load_rows)
-    const __grid_constant__ CUtensorMap amap,                                            // D = [dq | dk | dv | dg | db] [R][4 HDp + 64], box (64, 128), 128B
+    const __grid_constant__ CUtensorMap amap,                                            // D = [dq | dk | dv | dg | db] [R][4
+                                                                                         // HDp + 64], box (64, 128), 128B
     const __grid_constant__ CUtensorMap wmap,                                            // W^T [C][4 HDp + 64], box (64, NNR), 128B
     const __grid_constant__ CUtensorMap dxmap,                                           // dx [R][C], box (32, 32), 64B
     const __grid_constant__ CUtensorMap xhmap,                                           // xhat | 1 [R][C + 64], box (32, 32), 64B
@@ -1541,7 +1551,8 @@ torch::Tensor tri_gate_mul_h(torch::Tensor g, torch::Tensor o) {
 }
 
 
-// ---- fused wide tail: g [R, HDp] (dense rows at a 16-byte-multiple stride), o [R, HDp], x [R, C], wo [C, HDp] -> x + (sigmoid(g) o o) . wo^T
+// ---- fused wide tail: g [R, HDp] (dense rows at a 16-byte-multiple
+// stride), o [R, HDp], x [R, C], wo [C, HDp] -> x + (sigmoid(g) o o) . wo^T
 template <int C, int PR>
 static void launch_wtail_t(const torch::Tensor& g, const torch::Tensor& o, const torch::Tensor& x, const torch::Tensor& wo, torch::Tensor& out,
                          const __nv_bfloat16* drop, long L, int geo, const float* ob, bool dfirst) {
@@ -1565,7 +1576,8 @@ static void launch_wtail_t(const torch::Tensor& g, const torch::Tensor& o, const
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The 64 x 32 store-box drain (PR 2) from L <= 256: its larger staging ring takes 8 KiB of the stage ring, which costs the longer pairs (L >= 384).
+// The 64 x 32 store-box drain (PR 2) from L <= 256: its larger staging ring
+// takes 8 KiB of the stage ring, which costs the longer pairs (L >= 384).
 template <int C>
 static void launch_wtail(const torch::Tensor& g, const torch::Tensor& o, const torch::Tensor& x, const torch::Tensor& wo, torch::Tensor& out,
                          const __nv_bfloat16* drop, long L, int geo, const float* ob, bool dfirst) {
@@ -1765,7 +1777,7 @@ std::vector<torch::Tensor> tri_bwd_pre_h(torch::Tensor dy, torch::Tensor drop, i
   const int nsb = dr ? (int)((R * (C / 8) + 255) / 256) : 0;
   const int nbt = (int)(BH * (S / 32) * (S / 32));
   const long nz4 = BH * S * S / 4;
-  // zero = false: the dbias buffer is returned unzeroed (the cores write every element since B200 2026-11-17: deterministic slabs)
+  // zero = false: the dbias buffer is returned unzeroed (the cores write every element since B200: deterministic slabs)
   const int nzb = zero ? (int)std::min<long>((nz4 + 255) / 256, 296) : 0;
   tri_bwd_pre<<<(unsigned)(nsb + nbt + nzb), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr<at::BFloat16>()),
@@ -1955,7 +1967,7 @@ std::vector<torch::Tensor> tri_wfinish_h(torch::Tensor G, torch::Tensor wcat, to
   return {dw, dwb, dwou, dgb};
 }
 
-// ---- the wide path's weight packs in one launch (B200 2026-11-17).  The pack was a dozen and a half torch casts / fills / cats /
+// ---- the wide path's weight packs in one launch (B200).  The pack was a dozen and a half torch casts / fills / cats /
 // transposes (`b200_triattn.pack_wide_weights`), each its own launch: a training capture replays them every step, ~50 us of a
 // 140-170 us step at L128.  Outputs (bf16, HDp = heads x slot, a head's channels beyond `hd` zero):
 //   wcat [4 HDp + 16, C] = [Wq; Wk; Wv; Wg; Wb (16 rows)]   wo_p [C, HDp] = Wo   wo_t [HDp, C (2 C: | Wo2^T)] = Wo^T

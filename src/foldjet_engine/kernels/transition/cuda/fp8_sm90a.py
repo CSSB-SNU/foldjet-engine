@@ -60,13 +60,15 @@ SIGT = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_SIGT", "1"))
 SLOTS = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_SLOTS", "4"))
 _MINROWS_ENV = os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_MINROWS")
 MIN_ROWS: int | None = int(_MINROWS_ENV) if _MINROWS_ENV else None  # replaces ROW_GATE for every width when set (0 = no gate)
-#: smallest row count routed per width (below it the 2.5.12 route runs). D 128: L128 = 16384 rows (0.66-0.71 of the default; fewer not measured).
+#: smallest row count routed per width (below it the 2.5.12 route runs). D 128: L128 = 16384 rows (0.66-0.71 of the default; fewer not
+#: measured).
 #: D 256: 8192 rows (0.69-0.70; at 6144 rows 1.09 / 0.99 and at 4096 1.24-1.39: the default runs the generic kernels there and one CTA per
 #: 128-row tile leaves most SMs idle). D 384 / 512: L256 = 65536 rows (0.59-0.74); the token-count single transition (D 384 n 4, 256-4096
 #: rows) is 1.5-3.4x SLOWER on the wide FP8 chain than the default (generic) and cuBLAS e4m3 GEMMs bound any gain there at 0-17 %
 #: (docs/fp8.md), so the gate stays.
 ROW_GATE = {128: 16384, 256: 8192, 384: 65536, 512: 65536}
-ABL = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_ABL", "0"))  # timing ablation only (wrong output): 3 no chunk loop, 4 no swiglu math
+# timing ablation only (wrong output): 3 no chunk loop, 4 no swiglu math
+ABL = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_ABL", "0"))
 #: widths with an FP8 build: 128 / 256 (one fused kernel each), 384 / 512 (the wide chain); G1 / G2 pick the e4m3 GEMMs
 WIDTHS = tuple(int(w) for w in os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_WIDTHS", "128,256,384,512").split(",") if w)
 

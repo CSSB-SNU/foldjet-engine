@@ -272,7 +272,8 @@ def transition_ieee(x, gamma, beta, wa, wb, ws, eps):
     return _gemm_res(h, ws, flat).reshape(shape)
 
 
-# ---------------------------------------------------------------------------------------------------------------------------- drop-in for the engine's own fp32 torch.mm / torch.addmm calls
+# ---------------------------------------------------------------------------------------------------------------------------- drop-in for
+# the engine's own fp32 torch.mm / torch.addmm calls
 def tf32_allowed() -> bool:
     """torch lets fp32 products run on TF32 tensor cores (``allow_tf32`` or a matmul precision other than "highest"): else fp32 means IEEE."""
     return bool(torch.backends.cuda.matmul.allow_tf32) or torch.get_float32_matmul_precision() != "highest"

@@ -16,6 +16,7 @@ persistent producer-warpgroup (TMA) + two-consumer-warpgroup (wgmma) GEMM skelet
 
 ``supported()`` is the whole gate.  Every launch has a fake, so the module traces under ``torch.compile``.
 """
+# history: docs/version_history/kernels.transition.cuda.fused_generic_sm90a.md
 
 import functools
 from pathlib import Path
@@ -86,21 +87,24 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
 
 
 # Rows up to which the generic kernels (tiles over the output columns too) beat the row-tile-per-CTA fused / wide builds, which leave SMs
-# idle below ~132 tiles: (inference, training) per D, measured at n = 4 on H100 against those builds, anthropic and the compiled PyTorch reference.
+# idle below ~132 tiles: (inference, training) per D, measured at n = 4 on H100 against those builds, anthropic and the compiled PyTorch
+# reference.
 _PREFER_GENERIC_ROWS = {
     64: (3072, 3072),
     128: (6144, 3072),
     256: (6144, 12288),
-    # D 384 / 512 training: the generic step ties the wide build (D 384: within 3 %) or beats it by 8 - 17 % (D 512, n 2 / 4: 16384 rows 362 / 425 us,
-    # 65536 1248 / 1398, 147456 2727 / 3000, 589824 10708 / 11626 us) at every row count from 16384 up (H100 2026-11-18, step, CUDA graph): no limit
+    # D 384 / 512 training: the generic step ties the wide build (D 384: within 3 %) or beats it by 8 - 17 % (D 512, n 2 / 4: 16384 rows 362
+    # / 425 us,
+    # 65536 1248 / 1398, 147456 2727 / 3000, 589824 10708 / 11626 us) at every row count from 16384 up (H100, step, CUDA graph): no limit
     384: (16384, 1 << 30),
     512: (16384, 1 << 30),
     # D 768 (n = 2: Boltz-2 / ESMFold2 token single, 128 .. 2048 rows): the wide D768 build is the training structure (LayerNorm kernel,
     # an expand that also writes a / b, the [Wa; Wb] row-block pack per call, squeeze); at inference it took 1.6 - 2.1x the generic
-    # kernels at every row count (H100 2026-11-17, CUDA graph: 1024 rows 47.9 / 23.4 us, 2048 63.2 / 33.9, 4096 79.7 / 53.9, 8192
-    # 145.9 / 103.9), so inference stays generic; training at 128 - 768 rows (the train rows) 59 - 84 us generic (2026-11-10).
-    # Training above 768 rows: the generic forward saves xn / a | b for its backward (``_saves_ab``), so it serves the training step too, and the
-    # step (forward + backward, CUDA graph, 2026-11-18) is 1.2 - 1.85x faster than the wide build at every row count 1024 - 32768
+    # kernels at every row count (H100, CUDA graph: 1024 rows 47.9 / 23.4 us, 2048 63.2 / 33.9, 4096 79.7 / 53.9, 8192
+    # 145.9 / 103.9), so inference stays generic; training at 128 - 768 rows (the train rows) 59 - 84 us generic.
+    # Training above 768 rows: the generic forward saves xn / a | b for its backward (``_saves_ab``), so it serves the training step too,
+    # and the
+    # step (forward + backward, CUDA graph) is 1.2 - 1.85x faster than the wide build at every row count 1024 - 32768
     # (1024 rows 89 / 166 us, 2048 130 / 211, 4096 202 / 275, 8192 363 / 457, 16384 665 / 786, 32768 1274 / 1446): no limit
     768: (16384, 1 << 30),
 }
@@ -186,15 +190,17 @@ def _fwd_h16(ext, x, xn, gamma, beta, wa, wb, ws, cache=False):
     return h, ext.squeeze_res_h16(h, ws16, x, s)
 
 
-#: fp32 training calls of at most D rows (and never more than this; d >= _F32_CUBLAS_MIN_D) run as cuBLAS GEMMs (TF32) around the LayerNorm / SwiGLU kernels: a 128-row
+#: fp32 training calls of at most D rows (and never more than this; d >= _F32_CUBLAS_MIN_D) run as cuBLAS GEMMs (TF32) around the LayerNorm
+#: / SwiGLU kernels: a 128-row
 #: tile per CTA leaves most SMs idle there (the token-stream conditioning transitions, 128 - 768 rows), and cuBLAS's split-K / small tiles
 #: fill them (measured, H100: d 768, 128 rows: the hand SwiGLU GEMM 21 us against two cuBLAS GEMMs of 6 us, training step 109 -> 81 us;
 #: d 384 at 768 rows the hand kernels stay ahead, 77 against 84 us).
 _F32_CUBLAS_MAX_ROWS = 2048
-#: ... and only from this width on (2026-11-10, H100 graph, training step, n 4: d 384 at 128 / 256 / 384 rows the cuBLAS plan 63 / 70 / 91-94 us
+#: ... and only from this width on (H100 graph, training step, n 4: d 384 at 128 / 256 / 384 rows the cuBLAS plan 63 / 70 / 91-94 us
 #: against the hand kernels 83 / 91 / 98 us and the Triton rung 75 / 84 / 95 us; at d 384 above D rows the hand kernels stay ahead).
 _F32_CUBLAS_MIN_D = 384
-#: fp32 inference rows up to which the squeeze is a cuBLAS addmm (residual as its C): one 128-row tile of the hand GEMM per CTA leaves the card
+#: fp32 inference rows up to which the squeeze is a cuBLAS addmm (residual as its C): one 128-row tile of the hand GEMM per CTA leaves the
+#: card
 #: mostly idle there (d 768, 128 rows: 11 us against cuBLAS split-K).
 _F32_SQUEEZE_CUBLAS_ROWS = 512
 
@@ -238,7 +244,8 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 # Rows up to which the weight gradients overlap the dxn -> ln_bwd chain profitably (measured, n = 4, training step):
-# 1.25 - 1.28x at D64 / 128 for 768 - 3072 rows, 1.03 - 1.13x at D256 / 384, nothing at 12 288 rows and 1-3 % LOSS at 49 152+ (the SMs are full)
+# 1.25 - 1.28x at D64 / 128 for 768 - 3072 rows, 1.03 - 1.13x at D256 / 384, nothing at 12 288 rows and 1-3 % LOSS at 49 152+ (the SMs are
+# full)
 _DW_ASIDE_ROWS = {64: 12288, 128: 3072, 256: 3072, 384: 3072, 512: 768, 768: 3072}  # 768: the fp32 cuBLAS plan of the token stream
 
 
@@ -414,7 +421,9 @@ def _bwd_launch(
     tf32 = x.dtype is torch.float32
     if (
         ab.numel() > 1
-    ):  # bf16 training, or the small-row fp32 cuBLAS plan: a | b saved by the forward; bf16 reads the weights as stored (MN-major wgmma operand)
+        # bf16 training, or the small-row fp32 cuBLAS plan: a | b saved by the forward; bf16 reads the weights as stored (MN-major wgmma
+        # operand)
+    ):
         _, gate_cublas, _ = _cublas_plan(x.shape[0], x.shape[1], wa.shape[0])
         if gate_cublas or tf32:
             dab = ext.swiglu_bwd(torch.mm(dy, ws), ab)  # dh by cuBLAS, SwiGLU backward in one elementwise pass

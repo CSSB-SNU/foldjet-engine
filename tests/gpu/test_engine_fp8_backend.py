@@ -1,6 +1,6 @@
-"""H100: the ``engine-fp8`` backend (engine 3.0.0). Selecting it on a module turns that module's FP8 route on (route call counts), within the
-route's error; a module on ``cuda`` (the default engine) gives the same bytes before and after an ``engine-fp8`` call in the same process,
-and every switch is back off after the call."""
+"""H100: the ``engine-fp8`` backend (engine 3.0.0). Selecting it on a module turns that module's FP8 route on (route call counts), within
+the route's error; a module on ``cuda`` (the default engine) gives the same bytes before and after an ``engine-fp8`` call in the same
+process, and every switch is back off after the call."""
 
 from __future__ import annotations
 
@@ -140,8 +140,8 @@ def _train_sha1(m: torch.nn.Module, args, train: bool) -> str:
 @pytest.mark.parametrize("train", [True, False], ids=["train_mode", "eval_grad_on"])
 @pytest.mark.parametrize("kind", ["trimul", "transition"])
 def test_engine_fp8_training_runs_the_default_path(kind: str, train: bool) -> None:
-    """engine-fp8 accelerates inference only: a training call (train mode, or autograd on) gives the bytes of the cuda backend (output, input
-    and parameter gradients) and takes no FP8 route."""
+    """engine-fp8 accelerates inference only: a training call (train mode, or autograd on) gives the bytes of the cuda backend (output,
+    input and parameter gradients) and takes no FP8 route."""
     _needs_h100()
     m, args, route = _case(kind)
     torch.manual_seed(0)

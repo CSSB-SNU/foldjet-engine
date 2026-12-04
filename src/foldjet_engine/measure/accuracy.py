@@ -54,7 +54,8 @@ from foldjet_engine.modules.primitives import BackendUnsupported
 
 YELLOW_FACTOR = 5.0
 #: Human-managed version of this measurer's meaning (the light's rule, the tensors measured, the gold, the inputs): bump it when a change
-#: can alter an accuracy record, not for refactors. It is recorded in ``meta`` with the config's version, the measurement settings and the environment.
+#: can alter an accuracy record, not for refactors. It is recorded in ``meta``
+#: with the config's version, the measurement settings and the environment.
 ACCURACY_VERSION = "3"
 
 

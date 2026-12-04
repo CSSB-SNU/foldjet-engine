@@ -1,12 +1,12 @@
-// pe_ln_sm100.cuh -- B200 (sm_100a) LayerNorm backward of the backbone pair builders (PairEmbedGeom MODE 0 / PairEmbedCA MODE 1, 2026-11-17),
+// pe_ln_sm100.cuh -- B200 (sm_100a) LayerNorm backward of the backbone pair builders (PairEmbedGeom MODE 0 / PairEmbedCA MODE 1),
 // included by pair_embed_geom_sm100.cu after pe_ca_sm100.cuh (it uses the A100 source's constants and pe100ca's bf16 pack helpers).
 //
 //   hat = LN(bf16(pair)),  dx = rstd * (dh - mean(dh) - hat * mean(dh * hat))     per pair, bf16, zeros for padding
 //
-// The H100 kernel (pg_ln_bwd: one CTA of 16 warps per SM holding the table in shared memory, a warp per pair) took 14.7 us at L128 and 84.5 us
-// at L384 on this card (S1, encoder). Here, as in pe_ca_sm100.cuh / pe_adaln_sm100.cuh: persistent warps over chunks of 32 consecutive pairs,
-// the 16-byte codes of the next chunk and the d pair of the next step in flight while a step is computed, a group of G lanes a pair (32 / G
-// pairs per warp step), the table through the L1, fp32x2 elementwise arithmetic.
+// The H100 kernel (pg_ln_bwd: one CTA of 16 warps per SM holding the table in shared memory, a warp per pair) took 14.7 us at L128 and 84.5
+// us at L384 on this card (S1, encoder). Here, as in pe_ca_sm100.cuh / pe_adaln_sm100.cuh: persistent warps over chunks of 32 consecutive
+// pairs, the 16-byte codes of the next chunk and the d pair of the next step in flight while a step is computed, a group of G lanes a pair
+// (32 / G pairs per warp step), the table through the L1, fp32x2 elementwise arithmetic.
 // The rows of a pair are added in the H100 kernel's order (the pair itself has its bits); the LayerNorm sums use two fp32x2
 // accumulators a lane and a shuffle tree over the G lanes (fixed order: bitwise reproducible; not the H100 kernel's order).
 #pragma once
@@ -39,8 +39,8 @@ __device__ __forceinline__ void ldrow(const __nv_bfloat16* __restrict__ tbl, int
   o[0] = unpack2(u.x); o[1] = unpack2(u.y); o[2] = unpack2(u.z); o[3] = unpack2(u.w);
 }
 
-// channels c .. c + 7 of the pair of code (w0 with its LIVE bit, w1, chain product pc): the fp32 sum of its table rows in gather_rows' order
-// (a dead pair: zeros), not yet rounded to bf16
+// channels c .. c + 7 of the pair of code (w0 with its LIVE bit, w1, chain product pc): the fp32 sum of its table rows in gather_rows'
+// order (a dead pair: zeros), not yet rounded to bf16
 template <int MODE, typename TT, bool S = false>
 __device__ __forceinline__ void pair8(const TT* __restrict__ tbl, uint32_t w0, uint32_t w1, float pc, int c, f2 (&x)[4]) {
   x[0] = x[1] = x[2] = x[3] = splat(0.f);

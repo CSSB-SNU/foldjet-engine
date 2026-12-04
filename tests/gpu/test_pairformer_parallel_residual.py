@@ -1,6 +1,6 @@
 """``PairformerBlock(parallel=True)`` on ``"cuda"``: the updates' deltas are summed by the fused parallel-residual kernel (one pass, fp32
 sum, one rounding) instead of the reference's bf16 subtraction / addition statements (Chai-1's trunk: 19-22 % of its forward at 512 to 2048
-tokens went into those adds, audit 2026-11-18).
+tokens went into those adds).
 
 The fused result is judged as the engine judges a backend: its error against an fp64 run of the reference statements is at most
 ``max(err of the unfused cuda block, 8e-3)`` (``measure/accuracy.py``'s tolerance), forward and gradients; the kernel itself is bitwise the
@@ -130,8 +130,8 @@ def test_other_backends_keep_the_reference_statements(monkeypatch):
 
 
 def test_per_sub_module_backends_fuse_too(monkeypatch):
-    """FoldJet picks the backend per op: the block stays on ``"pytorch"``, its sub-modules run ``cuda``; the fused sum runs as for a block set
-    to ``cuda`` (bitwise the same output)."""
+    """FoldJet picks the backend per op: the block stays on ``"pytorch"``, its sub-modules run ``cuda``; the fused sum runs as for a block
+    set to ``cuda`` (bitwise the same output)."""
     m = _block(True).set_backend("cuda").eval()
     pair, mask, s = _inputs(True)
     with torch.no_grad():

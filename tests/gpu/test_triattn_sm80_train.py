@@ -3,7 +3,7 @@
 ``PairformerBlock`` with the single track, ``cuda`` against ``pytorch`` on the same fp32 master weights under bf16 autocast, forward output
 and every parameter gradient, with and without masked keys.
 
-Regression: b04dc9caf (2026-11-13) added the ``key_mask`` argument to the sm_80 attention op for the inference key streaming and left the
+Regression: b04dc9caf added the ``key_mask`` argument to the sm_80 attention op for the inference key streaming and left the
 training forward calling it without one, so every training call raised ``missing value for argument 'key_mask'`` (judge tokens of
 TriangleAttention / TriangleAttentionAF3 / PairformerBlock train rows on a100_sm80 recorded that error).
 """
@@ -98,8 +98,9 @@ def test_pairformer_block_train_cuda_matches_pytorch(masked):
 
 @skip
 def test_pairformer_block_train_compiles_and_matches_eager():
-    """torch.compile of a Protenix trunk block: the Transition refusal reads the SM count (``fused_fwd_sm80._num_sms``, a lazy module-dict cache); written
-    inside the trace it raised ``AssertionError: Guard failed on the same frame it was created`` (``___dict_contains(0, ..._SMS)``)."""
+    """torch.compile of a Protenix trunk block: the Transition refusal reads the SM count (``fused_fwd_sm80._num_sms``, a lazy module-dict
+    cache); written inside the trace it raised ``AssertionError: Guard failed
+    on the same frame it was created`` (``___dict_contains(0, ..._SMS)``)."""
     from foldjet_engine.modules import PairformerBlock, PairformerConfig
 
     torch.manual_seed(0)
@@ -115,7 +116,8 @@ def test_pairformer_block_train_compiles_and_matches_eager():
     eo, eg = _train(eager, args)
     from foldjet_engine.kernels.transition.cuda import fused_fwd_sm80
 
-    fused_fwd_sm80._SMS.clear()  # the cache cold, as in a fresh process whose first call is the compiled one (the eager call above filled it)
+    # the cache cold, as in a fresh process whose first call is the compiled one (the eager call above filled it)
+    fused_fwd_sm80._SMS.clear()
     comp.compile()
     co, cg = _train(comp, args)
     for a, b in zip(co, eo, strict=True):

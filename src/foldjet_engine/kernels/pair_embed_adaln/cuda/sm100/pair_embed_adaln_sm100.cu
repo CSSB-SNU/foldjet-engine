@@ -68,7 +68,7 @@ void backward_tc(torch::Tensor tbl, torch::Tensor lnw, torch::Tensor lnb, torch:
 }
 
 
-// ---- B200 forward / backward (pe_adaln_sm100.cuh, 2026-11-17) -----------------------------------------------------------------------------
+// ---- B200 forward / backward (pe_adaln_sm100.cuh) -----------------------------------------------------------------------------
 namespace {
 template <typename T> const T* cptr(const torch::Tensor& t) { return static_cast<const T*>(t.data_ptr()); }
 void check_gb(const torch::Tensor& gamma, const torch::Tensor& beta) {
@@ -133,8 +133,9 @@ void forward_b200(torch::Tensor tbl, torch::Tensor lnw, torch::Tensor lnb, torch
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// dw [256, NT] fp32 (the weight's layout), dlw / dlb [256] fp32, dgamma / dbeta [B, 256] in gamma's dtype, from d pair = dout [B, n, n, 256] bf16.
-// part [B cps][4][256], tpart [nchunk][parts][NT][256] fp32 scratch (parts: pe100::NBLK with tc, else NBLK), dx [chunk_b, n, n, 256] bf16.
+// dw [256, NT] fp32 (the weight's layout), dlw / dlb [256] fp32, dgamma / dbeta [B, 256] in gamma's dtype, from d pair = dout [B, n, n,
+// 256] bf16. part [B cps][4][256], tpart [nchunk][parts][NT][256] fp32 scratch (parts: pe100::NBLK with tc, else NBLK), dx [chunk_b, n, n,
+// 256] bf16.
 // tc: the table gradient on tcgen05 (pe_tbl_sm100.cuh), else the warpgroup kernel as mma.sync (pe_bwd_tbl4, NT <= 192).
 void backward_b200(torch::Tensor tbl, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor gamma, torch::Tensor bins, torch::Tensor dout,
                    torch::Tensor dx, torch::Tensor part, torch::Tensor tpart, torch::Tensor dw, torch::Tensor dgamma, torch::Tensor dbeta,
@@ -210,7 +211,8 @@ void stats_b200(torch::Tensor w, torch::Tensor lnw, torch::Tensor lnb, torch::Te
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Inference: out [B, n, n, 256] bf16 from the tables of stats_b200; gamma / beta fp32 / bf16, idx int32 / int64, mask bytes: read as they are.
+// Inference: out [B, n, n, 256] bf16 from the tables of stats_b200; gamma
+// / beta fp32 / bf16, idx int32 / int64, mask bytes: read as they are.
 void forward_s_b200(torch::Tensor u, torch::Tensor gg, torch::Tensor v, torch::Tensor bt, torch::Tensor bb, torch::Tensor gamma, torch::Tensor beta,
                     torch::Tensor xt, torch::Tensor sc, int64_t has_sc, torch::Tensor idx, torch::Tensor mask, torch::Tensor xl, torch::Tensor cl,
                     torch::Tensor out, int64_t nS, int64_t nX, double e1, double e2, int64_t g, int64_t cps, int64_t ch) {

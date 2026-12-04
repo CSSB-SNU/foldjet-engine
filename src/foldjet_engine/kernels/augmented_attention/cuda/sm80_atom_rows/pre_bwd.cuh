@@ -1,11 +1,16 @@
-// pre_bwd.cuh -- the attention-input backward of the AF3 local atom DiT block on A100 / sm_80 (the bf16 module's autograd rounding points), dP = [dq | dg | dk | dv] [M, 512]:
+// pre_bwd.cuh -- the attention-input backward of the AF3 local atom DiT block on A100 /
+// sm_80 (the bf16 module's autograd rounding points), dP = [dq | dg | dk | dv] [M, 512]:
 //   dxq = rn(dq Wq + dg Wg)  (one fp32 sum, one rounding: K = 256)       dxkv = rn(dk Wk + dv Wv)  (K = 256)
-//   cross: xkv = rn(rn(skv xk) + bikv), xk = rn(LN(x1)):  dbikv = dxkv;  dskv = rn(dxkv xk);  dxhat = rn(dxkv skv);  dsckv = rn(rn(dskv rn(1 - skv)) skv);  dx1 = rn(dxq + rn(LN_bwd(dxhat)))
+//   cross: xkv = rn(rn(skv xk) + bikv), xk = rn(LN(x1)):  dbikv = dxkv;  dskv = rn(dxkv xk);  dxhat = rn(dxkv skv);  dsckv = rn(rn(dskv
+//   rn(1 - skv)) skv);  dx1 = rn(dxq + rn(LN_bwd(dxhat)))
 //   otherwise (K and V from x1 itself): dx1 = rn(dxq + dxkv)
-//   x1 = rn(rn(s1 xn) + bi1), xn = rn(LN(x)):  dbi1 = dx1;  ds1 = rn(dx1 xn);  dxn = rn(dx1 s1);  dsc1 = rn(rn(ds1 rn(1 - s1)) s1);  d single = rn(DA + rn(LN_bwd(dxn)))
-// -> d single [M, 128]; dmod columns 0 .. (dsc1), 128 .. (dbi1), 256 .. (dsckv), 384 .. (dbikv); the column sums of dsc1, dsckv (dbias[0 ..], dbias[256 ..]) and of dq (dbq).
-// Structure (pre_fwd.cuh's frame): Wq^T | Wg^T and Wk^T | Wv^T ([128 channels][256 units] each, 64 KB) stay in shared memory; a warp owns tiles of 16 rows; the dP fragments of a block of 32 units are
-// requested three blocks ahead; the accumulators are the row stages' operands (the f1 order).
+//   x1 = rn(rn(s1 xn) + bi1), xn = rn(LN(x)):  dbi1 = dx1;  ds1 = rn(dx1 xn);  dxn = rn(dx1 s1);  dsc1 = rn(rn(ds1 rn(1 - s1)) s1);  d
+//   single = rn(DA + rn(LN_bwd(dxn)))
+// -> d single [M, 128]; dmod columns 0 .. (dsc1), 128 .. (dbi1), 256 .. (dsckv), 384 ..
+// (dbikv); the column sums of dsc1, dsckv (dbias[0 ..], dbias[256 ..]) and of dq (dbq).
+// Structure (pre_fwd.cuh's frame): Wq^T | Wg^T and Wk^T | Wv^T ([128 channels][256 units] each, 64 KB) stay in shared memory; a warp owns
+// tiles of 16 rows; the dP fragments of a block of 32 units are requested three blocks ahead; the accumulators are the row stages' operands
+// (the f1 order).
 #pragma once
 #include "rows_layout.cuh"
 
@@ -36,7 +41,8 @@ struct PreBwdCfg {
 // byte offset of 16-byte chunk `chunk` (0 .. 31) of row `row` of a [128][512 B] tile (the chunk index is XOR-ed with 4 on odd rows)
 DEVI uint32_t w512_off(uint32_t row, uint32_t chunk) { return row * 512u + ((chunk ^ ((row & 1u) << 2)) << 4); }
 
-// acc = the 16 rows of dP columns [col0, col0 + 256) times the packed weight at ``wbase`` (K = 256 in 8 blocks of 32 units); optionally also the column sums of columns [0, 128) into dbq
+// acc = the 16 rows of dP columns [col0, col0 + 256) times the packed weight at ``wbase`` (K =
+// 256 in 8 blocks of 32 units); optionally also the column sums of columns [0, 128) into dbq
 template <bool SUMS>
 DEVI void pb_product(const PreBwdParams& p, uint32_t wbase, int col0, const int (&rr)[2], const bool (&rok)[2], int g8, int q4, float (&acc)[4][4][4], float (&dbq)[4][8]) {
 #pragma unroll
@@ -220,7 +226,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) pre_bwd_kernel(const PreBwdParams 
     }
   }
 
-  // ---- column sums: d bsc1 -> dbias[0 ..], d bskv -> dbias[256 ..], d bq (the lane sums over the 8 rows of the tile, then one atomic per channel and warp)
+  // ---- column sums: d bsc1 -> dbias[0 ..], d bskv -> dbias[256 ..], d bq (the
+  // lane sums over the 8 rows of the tile, then one atomic per channel and warp)
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb)
 #pragma unroll

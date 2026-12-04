@@ -1,18 +1,25 @@
-// node_bwd_sm80.cuh -- the backward of the fused encoder node message on A100 (sm_80), but for the two weight-gradient GEMMs and the neighbour scatter (the integration finishes those):
+// node_bwd_sm80.cuh -- the backward of the fused encoder node message on A100 (sm_80), but for
+// the two weight-gradient GEMMs and the neighbour scatter (the integration finishes those):
 //
 //   replay (nothing was saved):  pre = bf16(bf16(q + bf16(E W1e^T)) + nb[idx])   act = bf16(gelu(pre))   hid = bf16(act W2^T + b2)
-//   gh = bf16(g[group, o'] mask[n] / scale)   dh = bf16(float(gh) gelu'(hid))   db2 += dh                    (dh [rows, 128] and act [rows, 128] are written: dW2 = dh^T act, one cuBLAS GEMM)
-//   dact = dh W2     dpre = bf16(dact gelu'(pre))      (written: dW1e = dpre^T E, one cuBLAS GEMM; and the neighbour gradient nb_grad[j] = sum of the dpre rows whose edge points at j: a segmented reduction)
+//   gh = bf16(g[group, o'] mask[n] / scale)   dh = bf16(float(gh) gelu'(hid))   db2 += dh
+//     (dh [rows, 128] and act [rows, 128] are written: dW2 = dh^T act, one cuBLAS GEMM)
+//   dact = dh W2     dpre = bf16(dact gelu'(pre))      (written: dW1e = dpre^T E, one cuBLAS GEMM; and the neighbour gradient nb_grad[j] =
+//                                                      sum of the dpre rows whose edge points at j: a segmented reduction)
 //   dedge = bf16(dpre W1e)  (written: the gradient of the edge states)      dquery[g] = sum_k dpre[g, k]  (written, bf16)
 //
-// Per 16-row tile of a group, one warp, as the forward kernel (same pipeline: the edge tile is re-requested once GEMM 1 has consumed it, the gathered neighbour tile once it has been consumed).  The layouts chain
-// without shuffles: GEMM 1 (natural, in two halves of 64 output channels: 32 accumulators live) -> pre / act in the C layout (n = g8 + 8 h, o = 8 j + 2 q4 (+1)) = the B layout of the transposed GEMM 2; its
-// epilogue writes dh^T [o'][n] to a shared tile (STS.32), whose transposed ldmatrix are the A fragments of dact = dh W2 (also dh's rows for the output); dact comes out in the layout of pre, so gelu'(pre) needs
-// no reload and dpre (packed) is directly the A fragments of dedge = dpre W1e.  The bias gradient and dquery are reduce-scatters over the quad / over the eight row lanes into persistent registers.  No atomics.
+// Per 16-row tile of a group, one warp, as the forward kernel (same pipeline: the edge tile is re-requested once GEMM 1 has consumed it,
+// the gathered neighbour tile once it has been consumed).  The layouts chain without shuffles: GEMM 1 (natural, in two halves of 64 output
+// channels: 32 accumulators live) -> pre / act in the C layout (n = g8 + 8 h, o = 8 j + 2 q4 (+1)) = the B layout of the transposed GEMM 2;
+// its epilogue writes dh^T [o'][n] to a shared tile (STS.32), whose transposed ldmatrix are the A fragments of dact = dh W2 (also dh's rows
+// for the output); dact comes out in the layout of pre, so gelu'(pre) needs no reload and dpre
+// (packed) is directly the A fragments of dedge = dpre W1e.  The bias gradient and dquery are
+// reduce-scatters over the quad / over the eight row lanes into persistent registers.  No atomics.
 //
-// The four [rows, 128] outputs (act, dh, dpre, dedge) do not leave from the fragment layout (a store there is 4 bytes per lane: 8 rows x 16 B per instruction, which throttles the load-store queue): each goes
-// through a shared staging tile and leaves as 16-byte stores of whole 256-byte rows.  The staging tile is the neighbour tile for `act` (its next gather is requested right after) and the dh^T tile for the others
-// (dh's rows are held in registers once, and written over the dh^T tile when its last transposed read is done).
+// The four [rows, 128] outputs (act, dh, dpre, dedge) do not leave from the fragment layout (a store there is 4 bytes per lane: 8 rows x 16
+// B per instruction, which throttles the load-store queue): each goes through a shared staging tile and leaves as 16-byte stores of whole
+// 256-byte rows.  The staging tile is the neighbour tile for `act` (its next gather is requested right after) and the dh^T tile for the
+// others (dh's rows are held in registers once, and written over the dh^T tile when its last transposed read is done).
 #pragma once
 #include "mpnn_common.cuh"
 
@@ -40,7 +47,8 @@ struct NodeBwdParams {
 };
 
 #ifdef MWE_SM120
-#define MP_NODE_BWD_ALIAS 1      // RTX 5090 (sm_120a, 99 KB a block): the dh^T / staging tile is the edge tile (dead after GEMM 1); the next edge tile is requested when the tile is done
+#define MP_NODE_BWD_ALIAS 1      // RTX 5090 (sm_120a, 99 KB a block): the dh^T / staging tile is the edge tile
+                                 // (dead after GEMM 1); the next edge tile is requested when the tile is done
 #define MP_NODE_BWD_NW 4         // the two weights (64.5 KB) + 4 x 8 KB
 #else
 #define MP_NODE_BWD_ALIAS 0
@@ -58,7 +66,8 @@ static_assert(NodeBwdCfg::SMEM <= 101376, "the RTX 5090 allows 99 KB of shared m
 // the dh^T tile: 128 rows (o') of 32 B (16 n), 16-B granule jn of row o' stored at granule jn ^ ((o' >> 2) & 1)
 DEVI uint32_t ht_swz(uint32_t o, uint32_t jn) { return o * 32u + ((jn ^ ((o >> 2) & 1u)) << 4); }
 
-// a staging tile [16 rows][256 B] (swizzled sw256) -> rows < nv, granules gran0 .. gran0 + W - 1 of the row-major global tensor `dst` (rows of 128 bf16): 16-byte stores
+// a staging tile [16 rows][256 B] (swizzled sw256) -> rows < nv, granules gran0 ..
+// gran0 + W - 1 of the row-major global tensor `dst` (rows of 128 bf16): 16-byte stores
 template <int W>
 DEVI void flush_tile(uint32_t stg, bf* dst, int gran0, int nv, int lane) {
   constexpr int N = 16 * W / 32;
@@ -98,7 +107,8 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
   const uint32_t aw2 = sw2 + ((mi & 1) * 8 + x7) * 256;
   const bf* sb2 = reinterpret_cast<const bf*>(smem_raw + C::W_BYTES);
 
-  // tile k of this warp = tile t of its group number gi: k / ntl by an invariant-divisor multiply (ntl <= 8, k < 2^29: exact; a 64-bit division by a runtime value is a subroutine call)
+  // tile k of this warp = tile t of its group number gi: k / ntl by an invariant-divisor multiply
+  // (ntl <= 8, k < 2^29: exact; a 64-bit division by a runtime value is a subroutine call)
   const uint32_t ntl_inv = ntl == 1 ? 0u : 0xFFFFFFFFu / (uint32_t)ntl + 1u;
   auto tile_info = [&](int64_t k, int64_t& row0, int& nv, int64_t& g, int& t) {
     const uint32_t ku = (uint32_t)k, giu = ntl == 1 ? ku : __umulhi(ku, ntl_inv);
@@ -163,7 +173,8 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
   }
   cp_async_commit();
 
-  float dbp[4] = {0.f, 0.f, 0.f, 0.f};                             // db2 reduce-scatter over the quad (as msg_bwd): lane q4 holds idx = base .. base + 3, idx = 2 m' + h <-> o' = 16 m' + g8 + 8 h
+  float dbp[4] = {0.f, 0.f, 0.f, 0.f};                             // db2 reduce-scatter over the quad (as msg_bwd): lane q4 holds idx
+                                                                   // = base .. base + 3, idx = 2 m' + h <-> o' = 16 m' + g8 + 8 h
   float dqp[4] = {0.f, 0.f, 0.f, 0.f};                             // dquery reduce-scatter over the eight row lanes: see the end of a tile
   const bool hi2 = (q4 & 2) != 0, hi1 = (q4 & 1) != 0;
   const bool g4 = (g8 & 1) != 0, g8b = (g8 & 2) != 0, g16 = (g8 & 4) != 0;
@@ -184,7 +195,8 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
 
     // ---- replay GEMM 1 (two halves of 64 output channels) and its epilogue: pre = bf16(bf16(q + bf16(acc)) + nb), act = bf16(gelu(pre))
     uint32_t preP[16][2], actf[16][2];
-    float gg16[8][2];                                              // g[16 m + g8 + 8 h] / scale: loaded early, used by the second GEMM's epilogue
+    float gg16[8][2];                                              // g[16 m + g8 + 8 h] / scale: loaded early,
+                                                                   // used by the second GEMM's epilogue
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
       float acc1[8][4];
@@ -227,7 +239,8 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
         }
       }
     }
-    // act leaves through the neighbour tile (every lane has read its own words of it: it overwrites the same words), whose next gather is requested right after
+    // act leaves through the neighbour tile (every lane has read its own words of
+    // it: it overwrites the same words), whose next gather is requested right after
 #pragma unroll
     for (int j = 0; j < 16; ++j)
 #pragma unroll
@@ -283,9 +296,11 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
     }
     __syncwarp();
 
-    // ---- dact = dh W2 in two halves of 64 channels -> dpre = bf16(dact gelu'(pre)): the A fragments of dedge, dpre[j][h] = the pair (n = g8 + 8 h, o = 8 j + 2 q4 (+1))
+    // ---- dact = dh W2 in two halves of 64 channels -> dpre = bf16(dact gelu'(pre)): the
+    // A fragments of dedge, dpre[j][h] = the pair (n = g8 + 8 h, o = 8 j + 2 q4 (+1))
     uint32_t dpre[16][2];
-    uint32_t ad[8][4];                                             // dh as A fragments (rows n, k = o'): read once, they are also dh's rows for the output
+    uint32_t ad[8][4];                                             // dh as A fragments (rows n, k = o'): read
+                                                                   // once, they are also dh's rows for the output
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       float accx[8][4];
@@ -331,7 +346,8 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
     flush_tile<16>(tbh, p.dpre + row0 * 128, 0, nv, lane);
     __syncwarp();
 
-    // ---- dquery: the column sums of dpre over the 16 rows (thread-local over h, then a reduce-scatter over the eight row lanes; invalid rows hold exact zeros)
+    // ---- dquery: the column sums of dpre over the 16 rows (thread-local over h,
+    // then a reduce-scatter over the eight row lanes; invalid rows hold exact zeros)
     {
       float v[32];
 #pragma unroll
@@ -341,7 +357,8 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
       }
       float w16[16];
 #pragma unroll
-      for (int i = 0; i < 16; ++i) {                               // xor 16: lanes whose g8 bit 2 is set keep v[16 ..], the others v[0 .. 15]
+      for (int i = 0; i < 16; ++i) {                               // xor 16: lanes whose g8 bit 2 is set
+                                                                   // keep v[16 ..], the others v[0 .. 15]
         const float send = g16 ? v[i] : v[i + 16], keep = g16 ? v[i + 16] : v[i];
         w16[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
       }
@@ -390,7 +407,8 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
 
     if (++tg == ntl) {                                             // the group is complete: dquery[g] (bf16)
       tg = 0;
-      // lane (g8, q4) holds the sums of indices idx = 8 g8b' ... : after the three steps it kept v-index set { 16 g16 + 8 g8b + 4 g4 + i } (i = 0..3), idx = 2 j + e <-> o = 8 j + 2 q4 + e
+      // lane (g8, q4) holds the sums of indices idx = 8 g8b' ... : after the three steps it kept
+      // v-index set { 16 g16 + 8 g8b + 4 g4 + i } (i = 0..3), idx = 2 j + e <-> o = 8 j + 2 q4 + e
       const int base = 16 * (g16 ? 1 : 0) + 8 * (g8b ? 1 : 0) + 4 * (g4 ? 1 : 0);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -422,8 +440,9 @@ __global__ void __launch_bounds__(NodeBwdCfg::NTHR, NodeBwdCfg::MINB) node_bwd_k
   }
 }
 
-// nb_grad[j] = sum over the edges e pointing at node j of dpre[e] (rows of 128 bf16), in the order of ``perm`` (the edges sorted stably by destination: ascending edge id, a fixed summation order);
-// ``off`` [NN + 1] the segment starts.  One warp per node, 4 channels per lane, 8 rows in flight.  bf16 out (the rounding the Triton path applies after its fp32 accumulation).
+// nb_grad[j] = sum over the edges e pointing at node j of dpre[e] (rows of 128 bf16), in the order of ``perm`` (the edges sorted stably by
+// destination: ascending edge id, a fixed summation order); ``off`` [NN + 1] the segment starts.  One warp per node, 4 channels per lane, 8
+// rows in flight.  bf16 out (the rounding the Triton path applies after its fp32 accumulation).
 __global__ void __launch_bounds__(256) nb_reduce_kernel(const bf* __restrict__ dpre, const int64_t* __restrict__ perm, const int64_t* __restrict__ off, bf* __restrict__ out, int64_t nn) {
   const int64_t node = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;

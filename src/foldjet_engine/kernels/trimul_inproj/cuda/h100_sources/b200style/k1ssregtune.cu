@@ -16,9 +16,10 @@ constexpr int AB = MT * 128, A_BYTES = KB * AB, SLOT = BN * 128, W_BYTES = NS * 
 #ifndef PRIVATESTORE
 #define PRIVATESTORE 0
 #endif
-// F8PLANES (inference only): the gated planes leave as e4m3 bytes. The packed weights are pre-scaled per plane channel by 1 / scale (a power of two,
-// host side), so the gate epilogue value is already the scaled plane value; it is cast saturating to e4m3 and stored by TMA as uint8 planes
-// (64B swizzle, [32 ch][64 tok] staging, the n64-block byte exchange of tmn_kernels.cuh TMN_K1_F8: two 32-channel halves per 128-column block).
+// F8PLANES (inference only): the gated planes leave as e4m3 bytes. The packed weights are pre-scaled per plane channel by 1 / scale (a
+// power of two, host side), so the gate epilogue value is already the scaled plane value; it is cast saturating to e4m3 and stored by TMA
+// as uint8 planes (64B swizzle, [32 ch][64 tok] staging, the n64-block byte exchange of tmn_kernels.cuh TMN_K1_F8: two 32-channel halves
+// per 128-column block).
 #ifndef F8PLANES
 #define F8PLANES 0
 #endif
@@ -38,7 +39,8 @@ struct Params {
 #endif
   int M, L, tiles, emit_xn;
 #if F8PLANES
-  int transposed;   // 1: token (r, c) reads pair[c][r] (the incoming direction: K-major planes) and stores its LN statistics at the swapped token
+  int transposed;   // 1: token (r, c) reads pair[c][r] (the incoming direction: K-major
+                    // planes) and stores its LN statistics at the swapped token
 #endif
 };
 TMN_DEVI uint32_t read_word(uint32_t addr) {
@@ -78,7 +80,8 @@ void KERNEL_NAME(__grid_constant__ const Params p) {
         const int tok = (blockIdx.x + i * gridDim.x) * MT;
         mbar_arrive_expect_tx(af, A_BYTES);
 #if F8PLANES
-        if (p.transposed) {   // the tile's 128 tokens (r, c0 .. c0 + 127) read pair[c][r]: one 3-D box [64 ch][128 c][1 r] (L % 128 == 0: one row per tile)
+        if (p.transposed) {   // the tile's 128 tokens (r, c0 .. c0 + 127) read pair[c][r]: one
+                              // 3-D box [64 ch][128 c][1 r] (L % 128 == 0: one row per tile)
           const int tr = tok / p.L, tc = tok - tr * p.L;
           for (int k = 0; k < KB; ++k) tma_load_3d(sa + k * AB, &p.x, af, k * 64, tc, tr);
         } else
@@ -161,7 +164,8 @@ void KERNEL_NAME(__grid_constant__ const Params p) {
 #if F8PLANES
         if (p.stats && (lane&3)==0) {
           int si = tok0 + r;
-          if (p.transposed) { const int tr = tok0 / p.L; si = (tok0 - tr * p.L + r) * p.L + tr; }   // the statistics sit at the pair token K3 reads
+          if (p.transposed) { const int tr = tok0 / p.L; si = (tok0 - tr * p.L + r) * p.L + tr; }   // the statistics sit at
+                                                                                                    // the pair token K3 reads
           p.stats[2 * si] = mu; p.stats[2 * si + 1] = rs;
         }
 #else
@@ -272,7 +276,8 @@ void KERNEL_NAME(__grid_constant__ const Params p) {
       } else {
 #if F8PLANES
         static_assert(BN == 128 && NP == 64, "the e4m3 plane store is written for 128-column blocks (two 32-channel halves)");
-        // accumulator groups q (8 columns): 0..3 gate / 4..7 projection of half 0 (plane channels 0..31 of the block), 8..11 / 12..15 of half 1
+        // accumulator groups q (8 columns): 0..3 gate / 4..7 projection of half
+        // 0 (plane channels 0..31 of the block), 8..11 / 12..15 of half 1
         const bool odd = (lane & 4) != 0;
         const int cq = lane & 3;
         const int tpl = 16 * wiw + 2 * (lane >> 3);
@@ -299,7 +304,8 @@ void KERNEL_NAME(__grid_constant__ const Params p) {
         for (int half = 0; half < 2; ++half) {
           const uint32_t sbuf = stage_u + half * 2048;   // [32 ch][64 tok] bytes, 64B-swizzled rows
 #pragma unroll
-          for (int k = 0; k < 2; ++k) {   // the byte exchange: the lane pair (lane, lane ^ 4) swaps so each holds 4 consecutive tokens of two channels
+          for (int k = 0; k < 2; ++k) {   // the byte exchange: the lane pair (lane, lane ^ 4) swaps
+                                          // so each holds 4 consecutive tokens of two channels
             const uint32_t snd = __byte_perm(px[half][2*k], px[half][2*k+1], selsend);
             const uint32_t own = __byte_perm(px[half][2*k], px[half][2*k+1], selkeep);
             const uint32_t rcv = __shfl_xor_sync(0xffffffffu, snd, 4);

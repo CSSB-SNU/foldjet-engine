@@ -629,7 +629,8 @@ def transition_wide_sm90a(x, gamma, beta, wa, wb, ws, eps):
 #: path rounds it; device scales (``forms``) keep every fp16 operand inside fp16's range. Training (D 128 / 256 / 512, n 2: the requirement
 #: rows) runs the saving build of the same forward (xn, rstd, c1) and a native-TF32 recompute backward: at D 128 (from
 #: ``_F32_FUSED_BWD_MIN_ROWS``) the bf16 D 128 backward's two roles as two kernels (``kernels/transition_bwd_f32dx.cu``: dh, a, b, SwiGLU
-#: backward, d_xn, LayerNorm backward and residual in one pass; ``kernels/transition_bwd_f32dw.cu``: dWa / dWb / dWs per hidden slice on chip),
+#: backward, d_xn, LayerNorm backward and residual in one pass; ``kernels/transition_bwd_f32dw.cu``: dWa / dWb / dWs per hidden slice on
+#: chip),
 #: else the generic build's (``gate``: dh, a, b and the SwiGLU backward in one pass -> cuBLAS TF32 dW -> ``dxn_gemm`` -> ``ln_bwd``), the
 #: bf16 D 384 / 512 backward structure. A
 #: TF32 d_xn GEMM with the LayerNorm backward in its epilogue (the bf16 D 256 ``dxln``) was built and measured slower than the two launches
@@ -806,7 +807,8 @@ def _k8_perm(k: int, device: str) -> torch.Tensor:
 
 
 #: D 128 training rows from which the two-kernel TF32 backward (`_f32_bwd`) runs; below, the generic recompute backward (H100 graph, 128^2
-#: rows: 0.106 against 0.101 ms -- one 128-row tile per CTA leaves the per-tile latency exposed; 384^2: 0.74 against 0.85, 768^2: 2.82 against
+#: rows: 0.106 against 0.101 ms -- one 128-row tile per CTA leaves the per-tile latency exposed; 384^2: 0.74 against 0.85, 768^2: 2.82
+#: against
 #: 2.94 ms).
 _F32_FUSED_BWD_MIN_ROWS = 65536
 

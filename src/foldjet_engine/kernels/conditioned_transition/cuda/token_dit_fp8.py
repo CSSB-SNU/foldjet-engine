@@ -12,6 +12,8 @@ not needed here). Products: ``torch._scaled_mm`` with row-wise scales (bf16 out,
 ``gemm_swiglu_f8_sm90.cu`` (expand + SwiGLU, e4m3 wgmma). Default (PLACES empty): the 2.5.12 bf16 route runs unchanged.
 """
 
+# history: docs/version_history/kernels.conditioned_transition.cuda.token_dit_fp8.md
+
 from __future__ import annotations
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -49,17 +51,20 @@ def _parse(v: str) -> frozenset[str]:
 PLACES: frozenset[str] = _parse(_fp8_env("FOLDJET_ENGINE_TOKEN_DIT_FP8", "") or "")
 #: Route call counters (``foldjet_engine.fp8.route_stats()``; plain ints at Python call time, never inside a kernel or graph replay):
 #: ``calls`` = block calls that took at least one placement, one counter per placement (``expand`` / ``qkvg`` / ``out`` / ``squeeze``),
-#: ``declined`` = block calls the route is on for (``PLACES`` set) that :func:`active` sent to the bf16 route (width / rows / fp32 / options).
+#: ``declined`` = block calls the route is on for (``PLACES`` set) that :func:`active` sent to the bf16 route (width / rows / fp32 /
+#: options).
 STATS = {"calls": 0, "declined": 0, "expand": 0, "qkvg": 0, "out": 0, "squeeze": 0}
-#: per placement, the fewest step rows M = A B L that take it (H100, CUDA graph, 2026-11-17, docs/fp8.md): the e4m3 expand + SwiGLU won at
+#: per placement, the fewest step rows M = A B L that take it (H100, CUDA graph, docs/fp8.md): the e4m3 expand + SwiGLU won at
 #: every M measured (768 .. 10240); the row-wise cuBLAS e4m3 qkvg GEMM lost at M = 768 / 1536 / 1920 (+1 .. +2 %), won from 2560 on;
 #: out / squeeze (a separate quantizing row pass) lost or tied everywhere -- their gate only bounds the loss
 MIN_ROWS_PER: dict[str, int] = {"qkvg": 2560, "expand": 640, "out": 2560, "squeeze": 2560}
-#: the expand of Boltz-2's up-gate block (n192 tiles, three e4m3 operands per tile): the kernel is 26-28 % faster than the bf16 up-gate kernel at every M
-#: (11.4 -> 8.4 us at M = 1920, 26.6 -> 19.1 us at 5120), but the block in a CUDA graph (H100, 2026-11-18, A = 5) is slower below M = 2560 (1920: +2.7 %,
-#: 1280: +3.2 %, 640: +5.6 %), level at 2560 (0.998), faster above (3840 0.991, 5120 0.965, 7680 0.954): gate 2560
+#: the expand of Boltz-2's up-gate block (n192 tiles, three e4m3 operands per tile): the kernel is 26-28 % faster than the bf16 up-gate
+#: kernel at every M
+#: (11.4 -> 8.4 us at M = 1920, 26.6 -> 19.1 us at 5120), but the block in a CUDA graph (H100, A = 5) is slower below M = 2560
+#: (1920: +2.7 %, 1280: +3.2 %, 640: +5.6 %), level at 2560 (0.998), faster above (3840 0.991, 5120 0.965, 7680 0.954): gate 2560
 MIN_ROWS_UP = 2560
-#: the same gates inside a CUDA graph whose e4m3 weights are remade at every replay (captured without ``static_weights()`` and without an eager warm-up pack: see :func:`active`); RoseTTAFold3 = parallel, k-q LayerNorm
+#: the same gates inside a CUDA graph whose e4m3 weights are remade at every replay (captured without ``static_weights()`` and without an
+#: eager warm-up pack: see :func:`active`); RoseTTAFold3 = parallel, k-q LayerNorm
 MIN_ROWS_SCOPED = 3200
 MIN_ROWS_SCOPED_RF3 = 10240
 #: RoseTTAFold3 (parallel block, rows_q8 + expand), every pack made once
@@ -72,7 +77,8 @@ _F8_PACKS: dict = _capture.weight_cache("conditioned_transition.token_fp8_packs"
 
 @functools.lru_cache(maxsize=None)
 def ext():
-    if torch.cuda.is_available() and torch.cuda.get_device_capability(torch.cuda.current_device()) == (10, 0):  # B200: the tcgen05 expand + the row passes of sm_100a
+    # B200: the tcgen05 expand + the row passes of sm_100a
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(torch.cuda.current_device()) == (10, 0):
         from . import token_dit_fp8_b200
 
         return token_dit_fp8_b200.ext()
@@ -101,7 +107,8 @@ def ext():
 
 
 #: B200 (sm_100a): the placements built there (the tcgen05 e4m3 expand; qkvg / out / squeeze are measured in docs/b200/fp8.md and not served
-#: unless listed by ``FOLDJET_ENGINE_TOKEN_DIT_FP8_B200`` (comma list), the up-gate expand is not built) and their row gates (starting value = the H100 gate,
+#: unless listed by ``FOLDJET_ENGINE_TOKEN_DIT_FP8_B200`` (comma list), the up-gate expand is not built) and their row gates (starting value
+#: = the H100 gate,
 #: replaced by the B200 measurement, docs/b200/fp8.md)
 B200_PLACES: frozenset[str] = frozenset(
     p for p in (_fp8_env("FOLDJET_ENGINE_TOKEN_DIT_FP8_B200", "expand") or "").replace(" ", "").split(",") if p in _ALL
@@ -109,11 +116,12 @@ B200_PLACES: frozenset[str] = frozenset(
 #: CTAs of the e4m3 expand grid when the parallel block runs it beside the attention core (side stream, graph capture; docs/b200/fp8.md)
 B200_PAR_CTAS = 96
 MIN_ROWS_B200: dict[str, int] = {"qkvg": 2560, "expand": 1024, "out": 2560, "squeeze": 2560}
-#: agent E (2026-11-19): RoseTTAFold3's parallel non-identity block (``rows_q8`` + the e4m3 expand) on a B200 -- measured in docs/b200/fp8.md
+#: RoseTTAFold3's parallel non-identity block (``rows_q8`` + the e4m3 expand) on a B200 -- measured in docs/b200/fp8.md
 #: (served with the ``expand`` placement from ``MIN_ROWS_B200_RF3`` rows; ``FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_RF3=0`` turns it off)
 B200_RF3: bool = (_fp8_env("FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_RF3", "1") or "1") not in ("", "0")
 MIN_ROWS_B200_RF3 = 2560
-#: agent E: Boltz-2's up-gate expand on tcgen05 (``gemm_swiglu_f8_up_sm100.cu``; ``FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_UP=0`` turns it off), its row gate (docs/b200/fp8.md)
+#: Boltz-2's up-gate expand on tcgen05 (``gemm_swiglu_f8_up_sm100.cu``; ``FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_UP=0`` turns it off),
+#: its row gate (docs/b200/fp8.md)
 B200_UP: bool = (_fp8_env("FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_UP", "1") or "1") not in ("", "0")
 MIN_ROWS_B200_UP = 1280
 
@@ -133,7 +141,9 @@ def active(
         return frozenset()
     places = PLACES if plain else (PLACES - {"qkvg"} if identity else PLACES & {"expand"})
     if b200:
-        rf3 = not (plain or identity)  # RoseTTAFold3 (parallel, k-q LayerNorm): ``rows_q8`` + the e4m3 expand, measured 0.95-0.99 from 2560 rows (docs/b200/fp8.md, agent E)
+        # RoseTTAFold3 (parallel, k-q LayerNorm): ``rows_q8`` + the e4m3 expand, measured 0.95-0.99 from 2560 rows (docs/b200/fp8.md, agent
+        # E)
+        rf3 = not (plain or identity)
         if rf3 and not B200_RF3:
             return frozenset()
         places = places & B200_PLACES - ({"expand"} if up and not B200_UP else set())
@@ -142,10 +152,11 @@ def active(
             for p in places
             if M >= (MIN_ROWS if MIN_ROWS is not None else MIN_ROWS_B200_UP if up and p == "expand" else MIN_ROWS_B200_RF3 if rf3 else MIN_ROWS_B200[p])
         )
-    # a graph captured without ``static_weights()`` that does NOT find the e4m3 weights its eager warm-up made (grad on, or no eager call first) remakes
-    # them at every replay (one ``quant_rows`` pass, ~6 us for the expand weight): it pays only from MIN_ROWS_SCOPED rows (H100 module A-B, CUDA graph,
-    # 2026-11-23: default / FP8 = 0.97-0.98 at 1280, 0.994-1.000 at 1920 / 2560, 1.004-1.009 from 3200 for the default / Chai-1 / MiniWorld / Protenix
-    # blocks, Boltz-2's up-gate 1.012 at 2560); RoseTTAFold3's parallel block (rows_q8 + expand) reaches 1.0 only at 7680 rows and 1.006 at 10240
+    # a graph captured without ``static_weights()`` that does NOT find the e4m3 weights its eager warm-up made (grad on, or no eager
+    # call first) remakes them at every replay (one ``quant_rows`` pass, ~6 us for the expand weight): it pays only from MIN_ROWS_SCOPED
+    # rows (H100 module A-B, CUDA graph: default / FP8 = 0.97-0.98 at 1280, 0.994-1.000 at 1920 / 2560, 1.004-1.009 from 3200 for the
+    # default / Chai-1 / MiniWorld / Protenix blocks, Boltz-2's up-gate 1.012 at 2560); RoseTTAFold3's parallel block (rows_q8 + expand)
+    # reaches 1.0 only at 7680 rows and 1.006 at 10240
     scoped = _capture.capture_id() is not None and (torch.is_grad_enabled() or not any(k[0] is None for k in _F8_PACKS))
 
     def gate(p: str) -> int:
@@ -154,7 +165,8 @@ def active(
         if up and p == "expand":
             return MIN_ROWS_UP
         g = MIN_ROWS_PER[p]
-        if not (plain or identity):  # RoseTTAFold3's parallel block: 0.994 at 640 rows with every pack made once, 1.001 at 1280, 1.011 from 1920
+        # RoseTTAFold3's parallel block: 0.994 at 640 rows with every pack made once, 1.001 at 1280, 1.011 from 1920
+        if not (plain or identity):
             g = max(g, MIN_ROWS_RF3)
         return max(g, MIN_ROWS_SCOPED_RF3 if not (plain or identity) else MIN_ROWS_SCOPED) if scoped else g
 
@@ -200,7 +212,8 @@ def weight_pack(key, wqkvg, wo, ws, wab_ht, bqkvg, places=None):
     want = _want(places if places is None or isinstance(places, frozenset) else frozenset(places))
     k = ("f8", ht, want, *key)
     if _capture._graph_capture_id() is None:
-        # an eager call: the eager entry, as ``lookup`` serves it outside a capture (nothing to scope, pin or hold) without its three capture
+        # an eager call: the eager entry, as ``lookup`` serves it outside a capture (nothing to scope, pin or hold) without its three
+        # capture
         # queries -- the host side of a sampler's token DiT call is its cost in eager runs (AF3 FoldBench 28 tokens, 9600 calls per forward)
         hit = _F8_PACKS.get((None, k))
         if hit is not None:
@@ -224,7 +237,8 @@ def weight_pack(key, wqkvg, wo, ws, wab_ht, bqkvg, places=None):
             out["expand"] = (a8, as_, ht)
         return out
 
-    # inference only (no e4m3 backward exists): a graph captured with grad off reads the entry its eager warm-up made, so a replay remakes nothing
+    # inference only (no e4m3 backward exists): a graph captured with grad off reads the entry its eager warm-up made, so a replay remakes
+    # nothing
     return _capture.lookup(_F8_PACKS, k, build, limit=_capture.BLOCK_CACHE_LIMIT, capture_reads_eager=True)
 
 

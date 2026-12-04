@@ -1,6 +1,6 @@
 // tf_sm100.cu -- the whole D64 TriMul inference update at L = 128 in ONE launch (B200, sm_100a only), one direction, hidden 64.
 //
-// Why a new design (docs/b200/trimul.md, round 3 part 9): the three-launch chain k1w -> contraction -> k3g is three one-tile
+// Why a new design (docs/b200/trimul.md): the three-launch chain k1w -> contraction -> k3g is three one-tile
 // dependency chains in a row, and the earlier one-launch version of the same three phases (two grid barriers, t through L2) was not
 // faster. This kernel removes one of the two all-to-all exchanges: the contraction is computed by the CTAs that own the OUTPUT tokens,
 // so t never goes to global memory and the output phase needs no second grid barrier.
@@ -36,7 +36,8 @@ static __device__ unsigned long long g_tftl[128][16];
 #define TF_DIRECT 1   // planes and y written by the threads with st.global (no shared-memory staging, no TMA store)
 #endif
 #ifndef TF_XREG
-#define TF_XREG 2     // x at entry by ld.global before anything else: 2 all 512 threads coalesced into the swizzled tile (taken), 1 the LN threads' rows into registers (slower), 0 one TMA box
+#define TF_XREG 2     // x at entry by ld.global before anything else: 2 all 512 threads coalesced into the
+                      // swizzled tile (taken), 1 the LN threads' rows into registers (slower), 0 one TMA box
 #endif
 #ifndef TF_OPL
 #define TF_OPL 4      // operand-issuing lanes: 4 (channel quarters) or 8 (channel pairs, a barrier per contraction warp)
@@ -599,7 +600,8 @@ __global__ void __launch_bounds__(512, 1)
 #pragma unroll
         for (int q2 = 0; q2 < 2; ++q2) {
           const int q = cq * 2 + q2;
-          const uint32_t a = su + O_T + sw128(r, q);   // y staged over the t tile (read by LN_out, complete): other warps may still read the operands
+          const uint32_t a = su + O_T + sw128(r, q);   // y staged over the t tile (read by LN_out,
+                                                       // complete): other warps may still read the operands
           const uint32_t xw[4] = {xv8[4 * q2], xv8[4 * q2 + 1], xv8[4 * q2 + 2], xv8[4 * q2 + 3]};
           uint32_t o[4];
 #pragma unroll

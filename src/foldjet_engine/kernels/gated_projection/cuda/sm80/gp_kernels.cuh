@@ -1,21 +1,24 @@
-// gp_kernels.cuh -- the gated projections of the A100 (sm_80), hand CUDA: the output projection of a gated activation (gate_out forward / dgrad), the dual-GEMM
-// sigmoid gates of the triangle multiplication (tm1: four projections of one input, tm2: gate and output projection), and the one-pass elementwise gates.  All on
-// the GEMM tile of the wide TriMul (``trimul_inproj/cuda/sm80/wide_gemm.cuh``: mma.sync m16n8k16, a cp.async ring, ldmatrix fragments, staged 16-byte epilogue
-// stores); the accumulators are fp32 and every rounding to bf16 is the single one at a store, as the fused Triton kernels these replace.
+// gp_kernels.cuh -- the gated projections of the A100 (sm_80), hand CUDA: the output projection of a gated activation (gate_out forward /
+// dgrad), the dual-GEMM sigmoid gates of the triangle multiplication (tm1: four projections of one input, tm2: gate and output projection),
+// and the one-pass elementwise gates.  All on the GEMM tile of the wide TriMul (``trimul_inproj/cuda/sm80/wide_gemm.cuh``: mma.sync
+// m16n8k16, a cp.async ring, ldmatrix fragments, staged 16-byte epilogue stores); the accumulators are fp32 and every rounding to bf16 is
+// the single one at a store, as the fused Triton kernels these replace.
 //
-//   gp_fwd        out[m, n]  = sum_k bf16(sigmoid(g[m, k]) v[m, k]) W[n, k]          the gated tile is formed in shared memory by the mainloop's hook
+//   gp_fwd        out[m, n]  = sum_k bf16(sigmoid(g[m, k]) v[m, k]) W[n, k]          the gated tile is formed in shared memory by the
+//                                                                                    mainloop's hook
 //   gp_dgrad      dA = dO W (fp32 accumulate), s = sigmoid(g):  dv = s dA,  dg = dA v s (1 - s),  a = bf16(s v)   (a feeds the dW GEMM)
 //   tm2           out = sigmoid(x Wg) (y Wo);   backward (recompute): dB = d s, dA = dB (y Wo) (1 - s)
-//   tm1           left = sigmoid(x WLg) (x WL), right = sigma(x WRg) (x WR);  backward: dLB = dL s_L, dLA = dLB (x WL) (1 - s_L), likewise right
+//   tm1           left = sigmoid(x WLg) (x WL), right = sigma(x WRg) (x WR);  backward: dLB = dL s_L, dLA = dLB (x WL) (1 - s_L), likewise
+//                 right
 //   sigmul / gres elementwise: a = bf16(sigmoid(g) o);  y = bf16(x + bf16(g b))   and their gradients
 #pragma once
 #include "wide_gemm.cuh"
 
 namespace a100 {
 
-// --------------------------------------------------------------------------------------------------------------------------- gated A operand
-// The A tile of a stage is the VALUE tile (cp.async from v); the hook adds the GATE tile (cp.async from g, EXTRA bytes after A and B) and, once this thread's
-// granules of the stage have landed, turns its own granules of the value tile into bf16(sigmoid(g) v) in place.
+// --------------------------------------------------------------------------------------------------------------------------- gated A
+// operand The A tile of a stage is the VALUE tile (cp.async from v); the hook adds the GATE tile (cp.async from g, EXTRA bytes after A and
+// B) and, once this thread's granules of the stage have landed, turns its own granules of the value tile into bf16(sigmoid(g) v) in place.
 template <int BM, int NTHR, int GOFF>
 struct GateHook {
   const __nv_bfloat16* g;
@@ -44,7 +47,8 @@ struct GateHook {
   }
 };
 
-// ------------------------------------------------------------------------------------------------------------------------------------ gp_fwd
+// ------------------------------------------------------------------------------------------------------------------------------------
+// gp_fwd
 struct GpFwdParams {
   const __nv_bfloat16* v; size_t ldv;       // value (the attention output) [M][K]
   const __nv_bfloat16* g; size_t ldg;       // gate logits [M][K]
@@ -72,7 +76,8 @@ __global__ void __launch_bounds__(128, 2) gp_fwd_kernel(const GpFwdParams p) {
   Tile tl;
   const typename C::Hook hook{p.g, p.ldg, t0, p.M};
   const GemmOps ops{p.v, p.ldv, t0, p.M, p.w, (size_t)p.K, n0, p.N};
-  if ((p.M & (BM - 1)) == 0) tl.run_fast(s0, p.K >> 5, ops, hook);          // whole tiles: the minimal-addressing mainloop; a ragged last tile needs run()'s bounds handling
+  if ((p.M & (BM - 1)) == 0) tl.run_fast(s0, p.K >> 5, ops, hook);          // whole tiles: the minimal-addressing mainloop; a
+                                                                            // ragged last tile needs run()'s bounds handling
   else tl.run(s0, p.K >> 5, ops, hook);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp >> 1, wn = warp & 1, g8 = lane >> 2, q = lane & 3;
   constexpr int MT = Tile::MT, NT = 2 * Tile::NP, WTN = Tile::WTN;
@@ -87,7 +92,8 @@ __global__ void __launch_bounds__(128, 2) gp_fwd_kernel(const GpFwdParams p) {
   tile_store16<BM, BN, 128>(s0, p.out + (size_t)t0 * p.ldo + n0, p.ldo, p.M - t0);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------- gp_dgrad
+// ----------------------------------------------------------------------------------------------------------------------------------
+// gp_dgrad
 struct GpDgradParams {
   const __nv_bfloat16* dO; size_t ldo;      // [M][N]
   const __nv_bfloat16* wt;                  // W^T [K][N] (the reduction runs over N: K-major rows of the GEMM's B)
@@ -104,8 +110,9 @@ struct GpDgradCfg {
   static constexpr int SMEM = Tile::SMEM > 2 * BM * (BN * 2 + 16) ? Tile::SMEM : 2 * BM * (BN * 2 + 16);
 };
 
-// The epilogue needs g and v at every accumulator element.  Loading them per element (4-byte loads, each followed by its use) serialised one global latency per element;
-// instead the g and v tiles are copied into the (now free) ring with coalesced 16-byte cp.async, and the elements are read from shared memory in the staged layout.
+// The epilogue needs g and v at every accumulator element.  Loading them per element (4-byte loads, each followed by its use) serialised
+// one global latency per element; instead the g and v tiles are copied into the (now free) ring with coalesced 16-byte cp.async, and the
+// elements are read from shared memory in the staged layout.
 template <int BM, int BN>
 __global__ void __launch_bounds__(128, 2) gp_dgrad_kernel(const GpDgradParams p) {
   using Tile = typename GpDgradCfg<BM, BN>::Tile;
@@ -163,8 +170,9 @@ __global__ void __launch_bounds__(128, 2) gp_dgrad_kernel(const GpDgradParams p)
   emit(wa, p.a);
 }
 
-// -------------------------------------------------------------------------------------------------------------------------------------- tm2
-// Two accumulators over the same output tile (gate = x Wg, projection = y Wo, K = N = D), 8 warps, one CTA per SM (the TriMul's K3w structure).
+// --------------------------------------------------------------------------------------------------------------------------------------
+// tm2 Two accumulators over the same output tile (gate = x Wg, projection = y Wo, K = N = D), 8 warps, one CTA per SM (the TriMul's K3w
+// structure).
 struct Tm2Params {
   const __nv_bfloat16 *x, *y;               // [M][D]
   const __nv_bfloat16 *wgt, *wot;           // [D][D]: W^T, i.e. [out][in]
@@ -173,8 +181,9 @@ struct Tm2Params {
   int M, D;
 };
 
-// The backward's epilogue needs the output gradient at every accumulator element: its tile is copied into the (free) ring with coalesced 16-byte cp.async and read from shared
-// memory in the staged layout (a global load per element, each followed by its use, serialised one latency per element).
+// The backward's epilogue needs the output gradient at every accumulator element: its tile is copied into the (free) ring with coalesced
+// 16-byte cp.async and read from shared memory in the staged layout (a global load per element, each followed by its use, serialised one
+// latency per element).
 template <int BN>
 __global__ void __launch_bounds__(256, BN == 64 ? 2 : 1) tm2_kernel(const Tm2Params p) {
   using TG = WTile<128, BN, 4, 2, 4, false, false>;
@@ -183,7 +192,8 @@ __global__ void __launch_bounds__(256, BN == 64 ? 2 : 1) tm2_kernel(const Tm2Par
   const int ntn = p.D / BN;
   const int mtile = (int)blockIdx.x / ntn, ntile = (int)blockIdx.x - mtile * ntn;
   const int t0 = mtile * 128, n0 = ntile * BN;
-  const bool whole = (p.M & 127) == 0;                   // whole tiles: the minimal-addressing mainloop; a ragged last tile needs run()'s bounds handling
+  const bool whole = (p.M & 127) == 0;                   // whole tiles: the minimal-addressing mainloop; a
+                                                         // ragged last tile needs run()'s bounds handling
   TG tg;
   const GemmOps og{p.x, (size_t)p.D, t0, p.M, p.wgt, (size_t)p.D, n0, p.D}, ob{p.y, (size_t)p.D, t0, p.M, p.wot, (size_t)p.D, n0, p.D};
   if (whole) tg.run_fast(s0, p.D >> 5, og); else tg.run(s0, p.D >> 5, og);
@@ -239,9 +249,9 @@ __global__ void __launch_bounds__(256, BN == 64 ? 2 : 1) tm2_kernel(const Tm2Par
   }
 }
 
-// -------------------------------------------------------------------------------------------------------------------------------------- tm1
-// One GEMM over the packed weights (rows 16 j + 0..7 gate | 16 j + 8..15 projection of channels 8 j .. 8 j + 7; channels [0, D) left, [D, 2 D) right), the
-// 128 x 128 tile of the TriMul's front (64 channels of one side per CTA), token-major outputs.
+// --------------------------------------------------------------------------------------------------------------------------------------
+// tm1 One GEMM over the packed weights (rows 16 j + 0..7 gate | 16 j + 8..15 projection of channels 8 j .. 8 j + 7; channels [0, D) left,
+// [D, 2 D) right), the 128 x 128 tile of the TriMul's front (64 channels of one side per CTA), token-major outputs.
 struct Tm1Params {
   const __nv_bfloat16* x;                   // [M][D]
   const __nv_bfloat16* w1;                  // [4 D][D] packed rows
@@ -317,8 +327,8 @@ __global__ void __launch_bounds__(128, 2) tm1_kernel(const Tm1Params p) {
   }
 }
 
-// --------------------------------------------------------------------------------------------------------------------------------- elementwise
-// 16-byte vectors of 8 bf16; the < 8 trailing elements are handled by the first threads.
+// ---------------------------------------------------------------------------------------------------------------------------------
+// elementwise 16-byte vectors of 8 bf16; the < 8 trailing elements are handled by the first threads.
 DEVI void unpack8w(uint4 v, float (&f)[8]) {
   const uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
@@ -405,7 +415,8 @@ __global__ void __launch_bounds__(256) gres_bwd_kernel(const __nv_bfloat16* __re
 }
 
 
-// ---- the TriMul output gate (trimul_inproj/triton/gate_elem.py): forward y = bf16(res + ds[m % L] (p sigmoid(g))) and the saved gate; backward (d_proj, d_glogit)
+// ---- the TriMul output gate (trimul_inproj/triton/gate_elem.py): forward y = bf16(res
+// + ds[m % L] (p sigmoid(g))) and the saved gate; backward (d_proj, d_glogit)
 __global__ void __launch_bounds__(256) gate_elem_fwd_kernel(const __nv_bfloat16* __restrict__ glogit, const __nv_bfloat16* __restrict__ proj, const __nv_bfloat16* __restrict__ res,
                                                              const __nv_bfloat16* __restrict__ ds, __nv_bfloat16* __restrict__ y, __nv_bfloat16* __restrict__ gate, size_t M, int N, int L) {
   const int g8 = N >> 3;
@@ -429,7 +440,8 @@ __global__ void __launch_bounds__(256) gate_elem_fwd_kernel(const __nv_bfloat16*
   }
 }
 
-// d_proj = dy ds gate;  d_glogit = dy ds proj gate (1 - gate)   (from_preact: ``gate`` holds the pre-activation and the sigmoid is taken here)
+// d_proj = dy ds gate;  d_glogit = dy ds proj gate (1 - gate)   (from_preact: ``gate`` holds the pre-activation and the sigmoid is taken
+//                                                               here)
 __global__ void __launch_bounds__(256) gate_elem_bwd_kernel(const __nv_bfloat16* __restrict__ dy, const __nv_bfloat16* __restrict__ proj, const __nv_bfloat16* __restrict__ gate,
                                                              const __nv_bfloat16* __restrict__ ds, __nv_bfloat16* __restrict__ dproj, __nv_bfloat16* __restrict__ dglogit, size_t M,
                                                              int N, int L, int from_preact) {

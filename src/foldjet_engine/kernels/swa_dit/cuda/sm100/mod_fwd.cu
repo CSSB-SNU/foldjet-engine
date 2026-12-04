@@ -8,7 +8,7 @@
 #include "sm100.cuh"
 using namespace s100;
 #ifndef LATE_TRIGGER
-#define LATE_TRIGGER 0  // 1 (round 3 part 8): trigger the next kernel only after this one's wait -- the qkvg stage after it (qkvg_fwd1t
+#define LATE_TRIGGER 0  // 1: trigger the next kernel only after this one's wait -- the qkvg stage after it (qkvg_fwd1t
                         // LATE_WAIT) then reads its own inputs without a wait and waits for this kernel once, at its end
 #endif
 

@@ -1,18 +1,18 @@
 """The engine's FP8 (e4m3) inference routes on H100 (engine 3.0.0; opt-in, off by default: the default stays the bf16 / fp16 engine).
 
-The user-facing name is the backend **``engine-fp8``**: the engine ``cuda`` backend with the ``safe`` preset's FP8 routes on for the calls of
-the modules that select it (every other module, and every module by default, runs the bf16 / fp16 engine, bit-identical to 2.5.14)::
+The user-facing name is the backend **``engine-fp8``**: the engine ``cuda`` backend with the ``safe`` preset's FP8 routes on for the calls
+of the modules that select it (every other module, and every module by default, runs the bf16 / fp16 engine, bit-identical to 2.5.14)::
 
     TriangleMultiplication(128, backend="engine-fp8")         # or module.set_backend("engine-fp8"); a composite passes it to its parts
-    foldjet_engine.fp8.set_model("af3")                     # + the TriAttn FP8 routes validated for that model (or FOLDJET_ENGINE_FP8_MODEL=af3)
+    foldjet_engine.fp8.set_model("af3")  # + the TriAttn FP8 routes validated for that model (or FOLDJET_ENGINE_FP8_MODEL=af3)
 
 ``engine-fp8`` is not a class's ``backends`` entry (the judge, the registry and the measurers never see it): ``set_backend`` resolves it to
 ``cuda`` (``module.backend == "cuda"``, ``module.engine_fp8 is True``, ``module.backend_name == "engine-fp8"``) on every class that has a
 ``cuda`` backend; ``engine_fp8`` (:data:`BACKEND_ID`) is accepted too, for places where ``-`` cannot stand. The module's ``_forward_cuda``
 (an instance attribute ``set_backend`` installs, so ``forward`` and a runtime that calls ``_forward_<backend>`` directly both reach it) runs
 inside :class:`BackendScope`, which turns the routes on for the call and restores the switches after it (a module on another backend called
-through its ``forward`` inside it runs with the switches as they were before). Its range is ``cuda``'s; calls the FP8 routes do not take (fp32, cards other than
-H100 / B200 / the RTX 5090 TriMul route) run the default kernels.
+through its ``forward`` inside it runs with the switches as they were before). Its range is ``cuda``'s; calls the FP8 routes do not take
+(fp32, cards other than H100 / B200 / the RTX 5090 TriMul route) run the default kernels.
 
 ``engine-fp8`` accelerates inference; training under ``engine-fp8`` runs the default bf16 path: every FP8 route is a forward (inference)
 path with no FP8 backward, so a call in train mode (``module.training``, dropout live) or with autograd on (``torch.is_grad_enabled()``)
@@ -28,19 +28,20 @@ The lower-level switch (process wide, every ``cuda`` module) stays::
 
 ``"safe"`` is the set validated end to end on AF3 (FoldBench, 27 targets, 0 flagged, lDDT +0.0000 against bf16, whole forward 0.97-0.80x;
 docs/fp8.md "fp8safe2"): TriMul e4m3 planes (static scales, calibrated), OuterProductMean e4m3 product (weight-bound scales), PWA e4m3 key
-contraction, Transition e4m3 GEMMs (calibrated), token DiT e4m3 expand + SwiGLU (not ``qkvg``; Boltz-2's up-gate block too, from 2560 rows), atom DiT e4m3 row kernels (``pre`` + ``post``; Boltz-2 from 2048 atoms):
-these routes do not depend on the model.
+contraction, Transition e4m3 GEMMs (calibrated), token DiT e4m3 expand + SwiGLU (not ``qkvg``; Boltz-2's up-gate block too, from 2560 rows),
+atom DiT e4m3 row kernels (``pre`` + ``post``; Boltz-2 from 2048 atoms): these routes do not depend on the model.
 
-TriAttn FP8 runs **only for a validated model** (:data:`TRIATTN_MODELS`; decision 2026-11-17): the FP8 PV route on the call-site kinds checked
+TriAttn FP8 runs **only for a validated model** (:data:`TRIATTN_MODELS`): the FP8 PV route on the call-site kinds checked
 end to end for that model, and e4m3 q / k on the fused d_pair-128 route only where that was checked too. The model is named once, either
-``FOLDJET_ENGINE_FP8_MODEL=<model>`` next to ``FOLDJET_ENGINE_FP8`` (read at import of the TriAttn kernels) or ``enable(preset, model=<model>)`` (run
-time; :func:`enable` does not read ``FOLDJET_ENGINE_FP8_MODEL``). No model, or a model not in :data:`TRIATTN_MODELS` (e.g. Boltz-2):
-TriAttn keeps the default fp16 core, bit-identical to FP8 off. q / k e4m3 is in ``safe`` for af3 although its module error (judge form) is
-above the module tolerance: the end-level AF3 FoldBench run with it on flagged 0 / 27 targets.
+``FOLDJET_ENGINE_FP8_MODEL=<model>`` next to ``FOLDJET_ENGINE_FP8`` (read at import of the TriAttn kernels) or ``enable(preset,
+model=<model>)`` (run time; :func:`enable` does not read ``FOLDJET_ENGINE_FP8_MODEL``). No model, or a model not in :data:`TRIATTN_MODELS`
+(e.g. Boltz-2): TriAttn keeps the default fp16 core, bit-identical to FP8 off. q / k e4m3 is in ``safe`` for af3 although its module error
+(judge form) is above the module tolerance: the end-level AF3 FoldBench run with it on flagged 0 / 27 targets.
 
-Each route keeps its own switch (``FOLDJET_ENGINE_TRIMUL_FP8``, ``FOLDJET_ENGINE_OPM_FP8``, ``FOLDJET_ENGINE_PWA_FP8``, ``FOLDJET_ENGINE_TRANSITION_FP8``,
-``FOLDJET_ENGINE_TOKEN_DIT_FP8``, ``FOLDJET_ENGINE_ATOMDIT_FP8`` and their ``_GUARD`` / gate variables; TriAttn: ``h100_sm90.enable_fp8_pv_for``):
-with ``FOLDJET_ENGINE_FP8`` set, a per-route variable that is set explicitly (also to the empty string = off) wins over the preset.
+Each route keeps its own switch (``FOLDJET_ENGINE_TRIMUL_FP8``, ``FOLDJET_ENGINE_OPM_FP8``, ``FOLDJET_ENGINE_PWA_FP8``,
+``FOLDJET_ENGINE_TRANSITION_FP8``, ``FOLDJET_ENGINE_TOKEN_DIT_FP8``, ``FOLDJET_ENGINE_ATOMDIT_FP8`` and their ``_GUARD`` / gate variables;
+TriAttn: ``h100_sm90.enable_fp8_pv_for``): with ``FOLDJET_ENGINE_FP8`` set, a per-route
+variable that is set explicitly (also to the empty string = off) wins over the preset.
 
 FP8 is outside the judge: no registry row, tolerance or ``backend_versions`` entry exists for it (registry dtypes ``float32|master``), no
 class lists ``engine-fp8`` in its ``backends``, and the judge tokens cover the default route only. Do not run the judge / measure tools with
@@ -52,8 +53,9 @@ of each site (calibration) and kept for the process. A value past the e4m3 range
 :func:`check` once (one host sync per route): True means some route saturated and was rescaled -- run that forward again (at most 3 times).
 OuterProductMean (``bound``), token DiT and atom DiT (exact per-row scales) cannot saturate.
 
-The routes take inference calls in bf16 (``master`` modules) on H100 (sm_90a), on the RTX 5090 (sm_120a: every slot of :data:`SM120_ROUTES`, docs/fp8.md "RTX 5090";
-the same preset variables as on the H100) and, for the slots of :data:`B200_ROUTES` (TriMul, TriAttn, Transition; docs/b200/fp8.md; the atom DiT rows route via :data:`B200_OPTIN`), on B200 (sm_100a); everything else (training, fp32, other GPUs) runs the
+The routes take inference calls in bf16 (``master`` modules) on H100 (sm_90a), on the RTX 5090 (sm_120a: every slot of :data:`SM120_ROUTES`,
+docs/fp8.md "RTX 5090"; the same preset variables as on the H100) and, for the slots of :data:`B200_ROUTES` (TriMul, TriAttn, Transition;
+docs/b200/fp8.md; the atom DiT rows route via :data:`B200_OPTIN`), on B200 (sm_100a); everything else (training, fp32, other GPUs) runs the
 default route, whose outputs are bit-identical with FP8 off.
 """
 
@@ -88,13 +90,14 @@ PRESETS = MappingProxyType(
         ),
     }
 )
-#: TriAttn FP8 per validated model: model -> (call-site kinds of the FP8 PV route, e4m3 q / k on the fused route). Only end-level evidence for
-#: exactly these routes puts a model here (docs/fp8.md): af3 = FoldBench 27 targets with the whole ``safe`` set incl. q / k (0 flagged) and 4
-#: targets x 4 trunk seeds with PV; protenix1 (PV + q / k, 25 targets x 4 trunk seeds) / opendde (PV only: no d_pair-128 site) = the listed kinds; protenix2 =
-#: PV on its d_pair-256 front-made sites ("unfused"; no d_pair-128 site, so no q / k) and openfold3 = PV on both kinds + q / k (docs/fp8.md
-#: "TriAttn whitelist: Protenix v2, OpenFold3 (IntelliFold2 not added)": 4 trunk seeds per target, 3.0.1 environment). Boltz-2 is out on purpose
-#: (9c90 bistable); chai1 = PV on the 64-channel-head core ("d64") + the template stack ("unfused"), 12 targets x 4 trunk seeds inside, gates removed (docs/fp8.md "Chai-1"). IntelliFold2 stays out (end-level 10 / 12, its trunk heads are 64-channel). ``h100_sm90.FP8_PV_WHITELIST`` is derived from
-#: this table. Extend only after an end-level check.
+#: TriAttn FP8 per validated model: model -> (call-site kinds of the FP8 PV route, e4m3 q / k on the fused route). Only end-level evidence
+#: for exactly these routes puts a model here (docs/fp8.md): af3 = FoldBench 27 targets with the whole ``safe`` set incl. q / k (0 flagged)
+#: and 4 targets x 4 trunk seeds with PV; protenix1 (PV + q / k, 25 targets x 4 trunk seeds) / opendde (PV only: no d_pair-128 site) = the
+#: listed kinds; protenix2 = PV on its d_pair-256 front-made sites ("unfused"; no d_pair-128 site, so no q / k) and openfold3 = PV on both
+#: kinds + q / k (docs/fp8.md "TriAttn whitelist: Protenix v2, OpenFold3 (IntelliFold2 not added)": 4 trunk seeds per target, 3.0.1
+#: environment). Boltz-2 is out on purpose (9c90 bistable); chai1 = PV on the 64-channel-head core ("d64") + the template stack ("unfused"),
+#: 12 targets x 4 trunk seeds inside, gates removed (docs/fp8.md "Chai-1"). IntelliFold2 stays out (end-level 10 / 12, its trunk heads are
+#: 64-channel). ``h100_sm90.FP8_PV_WHITELIST`` is derived from this table. Extend only after an end-level check.
 TRIATTN_MODELS = MappingProxyType(
     {
         "af3": (frozenset({"fused", "unfused"}), True),
@@ -103,18 +106,19 @@ TRIATTN_MODELS = MappingProxyType(
         "protenix2": (frozenset({"unfused"}), False),
         "openfold3": (frozenset({"fused", "unfused"}), True),
         "rosettafold3": (frozenset({"fused"}), True),
-        "chai1": (frozenset({"d64", "unfused"}), False),  # d64: the 64-channel-head core (trunk + confidence; H100 gate S >= 1024, RTX 5090 L >= 256), unfused: the template stack
+        # d64: the 64-channel-head core (trunk + confidence; H100 gate S >= 1024, RTX 5090 L >= 256), unfused: the template stack
+        "chai1": (frozenset({"d64", "unfused"}), False),
     }
 )
 _NO_TRIATTN: tuple[frozenset[str], bool] = (frozenset(), False)
 
-#: Models whose FP8 run is wrong on the B200 (capability (10, 0)): every FP8 route stays off for them there (``FOLDJET_ENGINE_FP8`` reads as off,
-#: :func:`enable` acts as :func:`disable`), whatever the preset. Remove an entry only after an end-level check on the B200.
+#: Models whose FP8 run is wrong on the B200 (capability (10, 0)): every FP8 route stays off for them there (``FOLDJET_ENGINE_FP8`` reads as
+#: off, :func:`enable` acts as :func:`disable`), whatever the preset. Remove an entry only after an end-level check on the B200.
 B200_BLOCKED_MODELS = MappingProxyType(
     {
-        # (empty since 2026-11-24) chai1 was blocked for non-finite 5I28 n = 8 coordinates under FP8 (2026-11-23); with the B200 PWA e4m3 route
-        # off by default (a888a8143: the route alone gave RoseTTAFold3 n = 12 / 16 non-finite) Chai-1 n = 8 FP8 is finite on the B200 (3.34 s,
-        # bf16 3.43 s, compile + CUDA graphs).
+        # Empty. chai1 was blocked for non-finite 5I28 n = 8 coordinates under FP8; with the B200 PWA e4m3 route off by default
+        # (a888a8143: the route alone gave RoseTTAFold3 n = 12 / 16 non-finite) Chai-1 n = 8 FP8 is finite on the B200 (3.34 s, bf16 3.43 s,
+        # compile + CUDA graphs).
     }
 )
 
@@ -138,7 +142,8 @@ def preset() -> str | None:
 
 
 def model() -> str | None:
-    """The model ``FOLDJET_ENGINE_FP8_MODEL`` names (lower case; None: unset or empty). Only read with ``FOLDJET_ENGINE_FP8`` set, for the TriAttn part."""
+    """The model ``FOLDJET_ENGINE_FP8_MODEL`` names (lower case; None: unset or
+    empty). Only read with ``FOLDJET_ENGINE_FP8`` set, for the TriAttn part."""
     v = os.environ.get("FOLDJET_ENGINE_FP8_MODEL", "").strip().lower()
     return v or None
 
@@ -151,7 +156,8 @@ def triattn_for(model_name: str | None) -> tuple[frozenset[str], bool]:
 
 
 def env(name: str, default: str | None = None) -> str | None:
-    """A route module's switch: the variable when it is set (also when set to ""), else the ``FOLDJET_ENGINE_FP8`` preset's value, else ``default``."""
+    """A route module's switch: the variable when it is set (also when set to
+    ""), else the ``FOLDJET_ENGINE_FP8`` preset's value, else ``default``."""
     if name in os.environ:
         return os.environ[name]
     p = preset()
@@ -162,43 +168,50 @@ def env(name: str, default: str | None = None) -> str | None:
 
 #: The route slots of :func:`_modules` / :func:`status` / :func:`route_stats`, in tuple order.
 SLOTS = ("triattn", "trimul", "opm", "pwa", "transition", "token_dit", "atom_dit")
-#: B200 (sm_100a, capability (10, 0)) route modules: slot -> module path. On a B200 :func:`_modules` returns this module instead of the H100 one for
-#: that slot; it must offer the same interface as the H100 module of the slot (``POLICY`` / ``ENABLED`` / ``PLACES`` / ``FP8_ROWS``, ``GUARD``,
-#: ``GUARD_STATS`` / ``STATS``, ``overflow_peak`` / ``rescale_all`` / ``take_overflow`` where the slot has a static-scale guard) and read its switch
-#: through :func:`env` with the preset's variable name. A slot with no entry runs the default route on a B200 (the H100 module's ``serves`` is
-#: False there). Entries are added by the route's owner when its B200 module exists and is verified.
+#: B200 (sm_100a, capability (10, 0)) route modules: slot -> module path. On a B200 :func:`_modules` returns this module instead of the H100
+#: one for that slot; it must offer the same interface as the H100 module of the slot (``POLICY`` / ``ENABLED`` / ``PLACES`` / ``FP8_ROWS``,
+#: ``GUARD``, ``GUARD_STATS`` / ``STATS``, ``overflow_peak`` / ``rescale_all`` / ``take_overflow`` where the slot has a static-scale guard)
+#: and read its switch through :func:`env` with the preset's variable name. A slot with no entry runs the default route on a B200 (the H100
+#: module's ``serves`` is False there). Entries are added by the route's owner when its B200 module exists and is verified.
 B200_ROUTES: dict[str, str] = {
-    "triattn": "foldjet_engine.kernels.triangle_attention.cuda.b200_fp8",  # (agent D; delegates its switches to the h100_sm90 ones that enable_triattn sets, so the model whitelist decides)
+    # (agent D; delegates its switches to the h100_sm90 ones that enable_triattn sets, so the model whitelist decides)
+    "triattn": "foldjet_engine.kernels.triangle_attention.cuda.b200_fp8",
     "trimul": "foldjet_engine.kernels.trimul_inproj.cuda.b200_fp8",  # (agent B; a tree without that file keeps the H100 module in the slot)
     "transition": "foldjet_engine.kernels.transition.cuda.fp8_sm100a",
 }
-#: B200 routes that are served at capability (10, 0) but are NOT in a slot replacement and NOT in the ``safe`` preset (their own interface, own switch variable;
-#: measured effect too small / outside the judge: docs/b200/fp8.md "Agent E"): slot -> module path. The atom DiT e4m3 rows route: ``FOLDJET_ENGINE_ATOMDIT_FP8_B200`` (1 / all / pre / post).
+#: B200 routes that are served at capability (10, 0) but are NOT in a slot replacement and NOT in the ``safe`` preset (their own interface,
+#: own switch variable; measured effect too small / outside the judge: docs/b200/fp8.md "Agent E"): slot -> module path. The atom DiT e4m3
+#: rows route: ``FOLDJET_ENGINE_ATOMDIT_FP8_B200`` (1 / all / pre / post).
 B200_OPTIN: dict[str, str] = {
     "atom_dit": "foldjet_engine.kernels.augmented_attention.cuda.b200_atom.f8",
 }
 #: RTX 5090 (sm_120a, capability (12, 0)) route modules: slot -> module path (same interface as the H100 module of the slot; the same preset
-#: variables, so ``FOLDJET_ENGINE_FP8=safe`` / ``engine-fp8`` turn on the same slots as on the H100, except the ones in :data:`SM120_PRESET_EXCLUDED`:
-#: the Transition is an explicit opt-in on the 5090, ``FOLDJET_ENGINE_TRANSITION_FP8`` / alias ``_SM120``). Slots without an entry keep the H100 module.
+#: variables, so ``FOLDJET_ENGINE_FP8=safe`` / ``engine-fp8`` turn on the same slots as on the H100, except the ones in
+#: :data:`SM120_PRESET_EXCLUDED`: the Transition is an explicit opt-in on the 5090, ``FOLDJET_ENGINE_TRANSITION_FP8`` / alias ``_SM120``).
+#: Slots without an entry keep the H100 module.
 SM120_ROUTES: dict[str, str] = {
     "triattn": "foldjet_engine.kernels.triangle_attention.cuda.sm120_fp8",
     "trimul": "foldjet_engine.kernels.trimul_inproj.cuda.sm120_fp8",
     "opm": "foldjet_engine.kernels.integrations.opm_fp8_sm120",
     "pwa": "foldjet_engine.kernels.integrations.pwa_fp8_sm120",
-    "token_dit": "foldjet_engine.kernels.conditioned_transition.cuda.token_dit_fp8_sm120",  # e4m3 expand (+ opt-in squeeze / qkvg / out) on cuBLASLt row-wise e4m3
-    "atom_dit": "foldjet_engine.kernels.dit_variants.cuda.atom_fp8_sm120",  # e4m3 pre / post GEMMs of the dit_variants atom block (every 5090 atom DiT)
+    # e4m3 expand (+ opt-in squeeze / qkvg / out) on cuBLASLt row-wise e4m3
+    "token_dit": "foldjet_engine.kernels.conditioned_transition.cuda.token_dit_fp8_sm120",
+    # e4m3 pre / post GEMMs of the dit_variants atom block (every 5090 atom DiT)
+    "atom_dit": "foldjet_engine.kernels.dit_variants.cuda.atom_fp8_sm120",
     "transition": "foldjet_engine.kernels.transition.cuda.fp8_sm120",
 }
 #: RTX 5090 routes outside any slot and preset (as :data:`B200_OPTIN`): none (the e4m3 Transition moved into :data:`SM120_ROUTES`).
 SM120_OPTIN: dict[str, str] = {}
-#: RTX 5090 slots whose module stays in SM120_ROUTES (status / route_stats / check / disable) but which a preset does NOT turn on: the e4m3 Transition
-#: (owner decision 2026-11-23, docs/fp8.md "RTX 5090": FoldJet end level 24 / 36 targets inside with it, 33 / 36 without; the H100 F11 finding).
-#: It runs only with ``FOLDJET_ENGINE_TRANSITION_FP8=calib`` (alias ``_SM120``) set explicitly or ``fp8_sm120.POLICY`` set at run time.
+#: RTX 5090 slots whose module stays in SM120_ROUTES (status / route_stats / check / disable) but which a preset does NOT turn on: the e4m3
+#: Transition (owner decision, docs/fp8.md "RTX 5090": FoldJet end level 24 / 36 targets inside with it, 33 / 36 without; the H100 F11
+#: finding). It runs only with ``FOLDJET_ENGINE_TRANSITION_FP8=calib`` (alias
+#: ``_SM120``) set explicitly or ``fp8_sm120.POLICY`` set at run time.
 SM120_PRESET_EXCLUDED: frozenset[str] = frozenset({"transition"})
 
 
 def arch() -> str:
-    """``"sm100"`` when the current CUDA device is a B200 (capability (10, 0)), ``"sm120"`` on an RTX 5090 (12, 0), else ``"sm90"`` (the H100 modules; also what a CPU-only process sees)."""
+    """``"sm100"`` when the current CUDA device is a B200 (capability (10, 0)), ``"sm120"`` on an RTX 5090 (12, 0), else ``"sm90"`` (the
+    H100 modules; also what a CPU-only process sees)."""
     try:
         import torch
 
@@ -214,7 +227,8 @@ def arch() -> str:
 
 
 def serves_sm100(slot: str) -> bool:
-    """Whether the FP8 route ``slot`` (one of :data:`SLOTS`) has a B200 module in this tree (``engine-fp8`` / ``FOLDJET_ENGINE_FP8`` then serve it at capability (10, 0))."""
+    """Whether the FP8 route ``slot`` (one of :data:`SLOTS`) has a B200 module in this
+    tree (``engine-fp8`` / ``FOLDJET_ENGINE_FP8`` then serve it at capability (10, 0))."""
     path = B200_ROUTES.get(slot) or B200_OPTIN.get(slot)
     if path is None:
         return False
@@ -251,7 +265,9 @@ def _modules() -> tuple[Any, ...]:
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_fp8 as tm
 
     mods = dict(zip(SLOTS, (ta, tm, opm, pwa, tr, td, ad), strict=True))
-    if a == "sm120":  # RTX 5090: the SM120_ROUTES modules take their slots (every slot listed there; a slot without an entry keeps the H100 module, whose serves() is False off sm_90)
+    # RTX 5090: the SM120_ROUTES modules take their slots (every slot listed there; a slot without an entry keeps the H100 module, whose
+    # serves() is False off sm_90)
+    if a == "sm120":
         import importlib
 
         for slot, path in SM120_ROUTES.items():
@@ -262,7 +278,8 @@ def _modules() -> tuple[Any, ...]:
         for slot, path in B200_ROUTES.items():
             try:
                 mods[slot] = importlib.import_module(path)
-            except ModuleNotFoundError as e:  # the route file is absent in this tree: the slot keeps the H100 module (a missing dependency is an error)
+            # the route file is absent in this tree: the slot keeps the H100 module (a missing dependency is an error)
+            except ModuleNotFoundError as e:
                 if e.name != path:
                     raise
     _MODULES[a] = tuple(mods[k] for k in SLOTS)
@@ -282,8 +299,8 @@ _MODEL: list[str | None] = [None]
 
 
 def set_model(name: str | None) -> None:
-    """The model ``engine-fp8`` modules run for (its TriAttn FP8 routes, :data:`TRIATTN_MODELS`); None: ``FOLDJET_ENGINE_FP8_MODEL`` (read at each
-    scope entry). A model outside :data:`TRIATTN_MODELS` keeps TriAttn on the default fp16 core. Process wide."""
+    """The model ``engine-fp8`` modules run for (its TriAttn FP8 routes, :data:`TRIATTN_MODELS`); None: ``FOLDJET_ENGINE_FP8_MODEL`` (read
+    at each scope entry). A model outside :data:`TRIATTN_MODELS` keeps TriAttn on the default fp16 core. Process wide."""
     _MODEL[0] = name.strip().lower() if name else None
 
 
@@ -325,10 +342,11 @@ _BASE: list[tuple] = []  # the switches before the outermost scope
 
 
 class BackendScope:
-    """``with BackendScope(on):`` the route switches of one module call: ``on`` = the ``engine-fp8`` preset (``safe`` + :func:`backend_model`'s
-    TriAttn part); off (inside an ``engine-fp8`` call) = the switches as they were before the outermost scope. The switches are restored on
-    exit. An ``engine-fp8`` module's ``_forward_cuda`` opens it (``modules.primitives._EngineFP8Forward``); ``BackendModule.forward`` opens
-    it off for a module on another (non-reference) backend only while an ``engine-fp8`` call is running, so the default route never enters it."""
+    """``with BackendScope(on):`` the route switches of one module call: ``on`` = the ``engine-fp8`` preset (``safe`` +
+    :func:`backend_model`'s TriAttn part); off (inside an ``engine-fp8`` call) = the switches as they were before the outermost scope. The
+    switches are restored on exit. An ``engine-fp8`` module's ``_forward_cuda`` opens it (``modules.primitives._EngineFP8Forward``);
+    ``BackendModule.forward`` opens it off for a module on another (non-reference) backend
+    only while an ``engine-fp8`` call is running, so the default route never enters it."""
 
     __slots__ = ("on", "pushed", "snap")
 
@@ -365,7 +383,8 @@ class BackendScope:
 
 def enable_triattn(kinds, qk: bool) -> None:
     """The TriAttn FP8 PV route on the call-site kinds ``kinds`` (``fused``: the d_pair-128 front writes the e4m3 V^T planes; ``unfused``:
-    the other sites, front-made planes or the standalone pass, S-gated), hi plane, static per-site scales; ``qk``: e4m3 q / k on the fused route."""
+    the other sites, front-made planes or the standalone pass, S-gated), hi
+    plane, static per-site scales; ``qk``: e4m3 q / k on the fused route."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as ta
 
     ta.disable_fp8_pv()
@@ -384,8 +403,8 @@ def enable_triattn(kinds, qk: bool) -> None:
 
 def enable(name: str = "safe", *, model: str | None = None, guard: str | None = None) -> None:
     """Switch every route of preset ``name`` on (run time; replaces the routes' current switches). ``model``: the TriAttn FP8 routes
-    :data:`TRIATTN_MODELS` lists for that model; None (default) or an unlisted model: TriAttn stays on the default fp16 core (the other routes
-    are on regardless of ``model``). ``guard``: ``"sync"`` / ``"lazy"`` for TriMul / OPM / PWA / Transition (None: as they are)."""
+    :data:`TRIATTN_MODELS` lists for that model; None (default) or an unlisted model: TriAttn stays on the default fp16 core (the other
+    routes are on regardless of ``model``). ``guard``: ``"sync"`` / ``"lazy"`` for TriMul / OPM / PWA / Transition (None: as they are)."""
     if name not in PRESETS:
         raise ValueError(f"unknown FP8 preset {name!r} (use one of {', '.join(PRESETS)})")
     if _b200_blocked(model if model is not None else backend_model()):  # B200: FP8 stays off for this model (B200_BLOCKED_MODELS)
@@ -411,7 +430,8 @@ def enable(name: str = "safe", *, model: str | None = None, guard: str | None = 
 
 
 def disable() -> None:
-    """Every FP8 route off (the default route: the bf16 / fp16 kernels, bit-identical to the engine without FP8). Calibrated scales are kept."""
+    """Every FP8 route off (the default route: the bf16 / fp16 kernels,
+    bit-identical to the engine without FP8). Calibrated scales are kept."""
     _ta, tm, opm, pwa, tr, td, ad = _modules()
     tm.POLICY = opm.POLICY = tr.POLICY = None
     pwa.ENABLED = False
@@ -457,11 +477,12 @@ def _stat_dicts() -> dict[str, dict]:
 def route_stats() -> dict[str, dict[str, int]]:
     """The call counters of every FP8 route, a copy: which routes fired since the process began (or the last :func:`reset_route_stats`).
 
-    Keys: ``triattn`` (``pv_fused`` / ``pv_front`` / ``pv_pass`` = the PV route per call-site kind, ``qk``, ``d128_calls``, ``calibrations``),
-    ``trimul`` / ``opm`` / ``transition`` (``calls``, ``retries``, ``fallbacks``, ``capture_fallbacks``), ``pwa`` (``calls`` native width,
-    ``wide_calls``, ``retries``, ``declined``), ``token_dit`` (``calls``, per placement, ``declined``), ``atom_dit`` (``calls``, ``pre`` /
-    ``post``, ``fallbacks`` + ``why_*``). A route that never fired has all zeros. The counters are plain ints bumped at Python call time
-    (eager or CUDA-graph capture time, outside every kernel): a replayed graph does not count again. Nothing here changes any output."""
+    Keys: ``triattn`` (``pv_fused`` / ``pv_front`` / ``pv_pass`` = the PV route per call-site kind, ``qk``, ``d128_calls``,
+    ``calibrations``), ``trimul`` / ``opm`` / ``transition`` (``calls``, ``retries``, ``fallbacks``, ``capture_fallbacks``), ``pwa``
+    (``calls`` native width, ``wide_calls``, ``retries``, ``declined``), ``token_dit`` (``calls``, per placement, ``declined``),
+    ``atom_dit`` (``calls``, ``pre`` / ``post``, ``fallbacks`` + ``why_*``). A route that never fired has all zeros. The counters are plain
+    ints bumped at Python call time (eager or CUDA-graph capture time, outside every
+    kernel): a replayed graph does not count again. Nothing here changes any output."""
     return {name: dict(d) for name, d in _stat_dicts().items()}
 
 

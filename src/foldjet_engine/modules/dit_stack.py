@@ -11,9 +11,9 @@ does alone. What the stack guarantees is the hand-over the blocks' caches rely o
 once per fold and reused over the sampler's steps; ``extra_pair_bias`` / ``compute_dtype`` (token) and ``uid`` (Chai-1's atom blocks) are
 forwarded to every block.
 
-Layout (the blocks' own): ``single`` / ``cond`` ``[A, B, L, d]`` (A diffusion samples per fold, B folds), token ``pair`` ``[B, L, L, d_pair]``,
-atom ``pair`` the trunked ``[B, nwin, 32, 128, d_pair]``, ``mask`` the bool key mask ``[B, L]``. ``B`` is the multi-fold axis (several
-trunk_seeds of one input, each with its own pair and conditioning; the multi-fold contract in docs/modules.md).
+Layout (the blocks' own): ``single`` / ``cond`` ``[A, B, L, d]`` (A diffusion samples per fold, B folds), token ``pair`` ``[B, L, L,
+d_pair]``, atom ``pair`` the trunked ``[B, nwin, 32, 128, d_pair]``, ``mask`` the bool key mask ``[B, L]``. ``B`` is the multi-fold axis
+(several trunk_seeds of one input, each with its own pair and conditioning; the multi-fold contract in docs/modules.md).
 
 A released stack (AlphaFold 3, Boltz-2, Chai-1) keeps ONE pair LayerNorm and one projection of ``n_blocks * n_head`` rows (or one per super
 block of blocks, whose row-concatenation is that projection) for the whole stack; :func:`from_shared_pair` gives each block its copy of
@@ -87,7 +87,8 @@ class _DiTStack(nn.Module):
     def load_shared_pair(
         self, norm_weight: torch.Tensor, projection: torch.Tensor | Sequence[torch.Tensor], norm_bias: torch.Tensor | None = None
     ):
-        """Copy a released stack's shared pair LayerNorm weight / projection into the blocks (:func:`from_shared_pair`); returns ``self``."""
+        """Copy a released stack's shared pair LayerNorm weight / projection into the blocks (:func:`from_shared_pair`); returns
+        ``self``."""
         per_block = from_shared_pair(norm_weight, projection, n_blocks=len(self.blocks), n_head=self._n_head(), norm_bias=norm_bias)
         for block, state in zip(self.blocks, per_block, strict=True):
             for name, value in state.items():
@@ -98,9 +99,9 @@ class _DiTStack(nn.Module):
 class TokenDiTStack(_DiTStack):
     """``n_blocks`` ``TokenDiT(model, ...)`` blocks run in order.
 
-    ``forward(single, cond, pair, mask=None, *, extra_pair_bias=None, compute_dtype=None)``: ``single`` / ``cond`` ``[A, B, L, d]``, ``pair``
-    ``[B, L, L, d_pair]``, ``mask`` ``[B, L]`` (or ``[A, B, L]``); the options are passed to every block (a block refuses one it has
-    not). Every block reads the same ``pair`` / ``cond`` / ``mask`` objects (its pair bias is hoisted once per pair)."""
+    ``forward(single, cond, pair, mask=None, *, extra_pair_bias=None, compute_dtype=None)``: ``single`` / ``cond`` ``[A, B, L, d]``,
+    ``pair`` ``[B, L, L, d_pair]``, ``mask`` ``[B, L]`` (or ``[A, B, L]``); the options are passed to every block (a block refuses one it
+    has not). Every block reads the same ``pair`` / ``cond`` / ``mask`` objects (its pair bias is hoisted once per pair)."""
 
     def __init__(
         self,

@@ -1,4 +1,5 @@
-// ops.cu -- the torch extension of the A100 (sm_80) row stages of the AF3 local atom DiT block (kernels/augmented_attention/cuda/sm80_atom_rows), bf16, C = 128.
+// ops.cu -- the torch extension of the A100 (sm_80) row stages of the AF3 local
+// atom DiT block (kernels/augmented_attention/cuda/sm80_atom_rows), bf16, C = 128.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -137,7 +138,8 @@ void launch_tr_bwd(const lr80::TrBwdParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// dy, t, x2 [M, 128], mod [M, 1024], wu [512, 128], wst [256, 128] = Ws^T -> dt [M, 128], hh [M, 256], dab [M, 512], dts into dmod columns 896 .., d bts into dbts [128] (accumulated)
+// dy, t, x2 [M, 128], mod [M, 1024], wu [512, 128], wst [256, 128] = Ws^T -> dt [M, 128], hh
+// [M, 256], dab [M, 512], dts into dmod columns 896 .., d bts into dbts [128] (accumulated)
 void local_tr_bwd(torch::Tensor dy, torch::Tensor t, torch::Tensor x2, torch::Tensor mod, torch::Tensor wu, torch::Tensor wst, torch::Tensor dt, torch::Tensor hh,
                   torch::Tensor dab, torch::Tensor dmod, torch::Tensor dbts, bool prefetch, int64_t cfg) {
   CHECK_CUDA_BF16(dy); CHECK_CUDA_BF16(t); CHECK_CUDA_BF16(x2); CHECK_CUDA_BF16(mod); CHECK_CUDA_BF16(wu); CHECK_CUDA_BF16(wst);
@@ -231,7 +233,8 @@ void launch_cond_bwd(const lr80::CondBwdParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// dmod [M, 1024], c [M, 128], wt [4, 128, 256] (the variants' transposed weights), gamma [3, 128] -> dc [M, 128], cn [3, M, 128], d gamma [3, 128] (accumulated)
+// dmod [M, 1024], c [M, 128], wt [4, 128, 256] (the variants' transposed weights),
+// gamma [3, 128] -> dc [M, 128], cn [3, M, 128], d gamma [3, 128] (accumulated)
 void local_cond_bwd(torch::Tensor dmod, torch::Tensor c, torch::Tensor wt, torch::Tensor gamma, torch::Tensor dc, torch::Tensor cn, torch::Tensor dgamma, bool cross, double eps, bool prefetch, int64_t cfg) {
   CHECK_CUDA_BF16(dmod); CHECK_CUDA_BF16(c); CHECK_CUDA_BF16(wt); CHECK_CUDA_F32(gamma); CHECK_CUDA_BF16(dc); CHECK_CUDA_BF16(cn); CHECK_CUDA_F32(dgamma);
   CHECK_CONTIG(dmod); CHECK_CONTIG(c); CHECK_CONTIG(wt); CHECK_CONTIG(gamma); CHECK_CONTIG(dc); CHECK_CONTIG(cn); CHECK_CONTIG(dgamma);
@@ -249,8 +252,9 @@ void local_cond_bwd(torch::Tensor dmod, torch::Tensor c, torch::Tensor wt, torch
   }
 }
 
-// the grouped weight gradients: problems D_i = A_i^T B_i (bf16 views, any row strides; D [Ka][Kb]) over their M rows in ``splits`` partial sums (part [splits, slab] fp32), then the segments
-// (a range of a problem's partial sums added over the splits, or a plain fp32 copy) rounded into the weights' gradient tensors
+// the grouped weight gradients: problems D_i = A_i^T B_i (bf16 views, any row strides; D [Ka][Kb]) over their M rows in ``splits`` partial
+// sums (part [splits, slab] fp32), then the segments (a range of a problem's partial sums added over the splits, or a plain fp32 copy)
+// rounded into the weights' gradient tensors
 void local_wgrad(std::vector<torch::Tensor> A, std::vector<torch::Tensor> B, std::vector<int64_t> KA, std::vector<int64_t> KB, int64_t M, int64_t splits, torch::Tensor part,
                  std::vector<torch::Tensor> src, std::vector<int64_t> src_off, std::vector<int64_t> src_n, std::vector<int64_t> src_nsplit, std::vector<torch::Tensor> dst) {
   const int np = (int)A.size(), ns = (int)src.size();

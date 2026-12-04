@@ -11,6 +11,8 @@ run the TF32 kernels; operands are rounded to nearest tf32, the residual stream,
                the TAIL windows (every query window past the last real one; they all read the last 128 real atoms) by its tail kernels.
 """
 
+# history: docs/version_history/kernels.integrations.local_dit_h100.md
+
 from __future__ import annotations
 
 import contextlib
@@ -26,9 +28,11 @@ from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._tf32 import tf32_matmul
 from foldjet_engine.kernels.integrations import local_dit as _ld
 
-#: EXPERIMENTAL, opt-in (default off): the bf16 inference forward runs row-kernel GEMMs on e4m3 wgmma (``sm90_atom.f8``). The kernels it covers:
+#: EXPERIMENTAL, opt-in (default off): the bf16 inference forward runs row-kernel GEMMs on e4m3 wgmma (``sm90_atom.f8``). The kernels it
+#: covers:
 #: ``"pre"`` (q | gate | k | v projections, pre90_f8) and / or ``"post"`` (out-projection, SwiGLU, squeeze, post90_f8). Set by
-#: ``FOLDJET_ENGINE_ATOMDIT_FP8`` at import (``1`` / ``all``: both; ``pre``; ``post``) or ``enable_fp8()``. Training, fp32 and the options outside
+#: ``FOLDJET_ENGINE_ATOMDIT_FP8`` at import (``1`` / ``all``: both; ``pre``; ``post``) or ``enable_fp8()``. Training, fp32 and the options
+#: outside
 #: ``sm90_atom.f8.OPTIONS`` keep the bf16 / TF32 kernels. docs/fp8.md, "Atom DiT".
 _FP8_PARTS = ("pre", "post")
 
@@ -46,19 +50,22 @@ def _fp8_parts(value: bool | str | Iterable[str] | None) -> frozenset:
 
 FP8_ROWS: frozenset = _fp8_parts(_fp8_env("FOLDJET_ENGINE_ATOMDIT_FP8", ""))
 #: Route call counters (``foldjet_engine.fp8.route_stats()``; plain ints at Python call time, never inside a kernel or graph replay):
-#: ``calls`` = forward calls that took the e4m3 row kernels, ``pre`` / ``post`` = of those, per part; ``fallbacks`` = calls the route is on for
-#: (``FP8_ROWS`` set) that ran bf16 instead, with the first failing gate counted in ``why_save`` (training forward) / ``why_tf32`` / ``why_opts``
+#: ``calls`` = forward calls that took the e4m3 row kernels, ``pre`` / ``post`` = of those, per part; ``fallbacks`` = calls the route is on
+#: for
+#: (``FP8_ROWS`` set) that ran bf16 instead, with the first failing gate counted in ``why_save`` (training forward) / ``why_tf32`` /
+#: ``why_opts``
 #: (options outside ``f8.OPTIONS``) / ``why_cond`` (per-sample conditioning).
 STATS = {"calls": 0, "pre": 0, "post": 0, "fallbacks": 0, "why_save": 0, "why_tf32": 0, "why_opts": 0, "why_cond": 0}
-#: Boltz-2 (UP, ``post90_f8up``): the route needs at least this many (padded) atoms per sample. H100, CUDA graph, A = 5 (2026-11-18): the e4m3 block is
-#: 4 % slower at 512 / 1024 atoms (35.2 / 38.1 against 33.8 / 36.8 us), 24 / 16 / 18 % faster at 2048 / 4096 / 8192 (49.0 / 83.9 / 143.0 against 64.2 / 99.9 / 175.1 us)
+#: Boltz-2 (UP, ``post90_f8up``): the route needs at least this many (padded) atoms per sample. H100, CUDA graph, A = 5: the e4m3 block
+#: is 4 % slower at 512 / 1024 atoms (35.2 / 38.1 against 33.8 / 36.8 us), 24 / 16 / 18 % faster at 2048 / 4096 / 8192
+#: (49.0 / 83.9 / 143.0 against 64.2 / 99.9 / 175.1 us)
 FP8_UP_MIN_N = 2048
 
 
 def _pack8_on(p: dict, weights: list, f8mod) -> dict:
     """The e4m3 pack of the block whose bf16 pack is ``p``. An eager call keeps it in ``p`` (the bf16 entry of the same weights at the same
     version, so the same lifetime): a sampler's next calls read one dict key instead of a second pack lookup and the 27-tensor key of
-    ``f8.pack8`` (eager AF3 FoldBench, 2400 calls per forward: ~0.06 s of host time at 28 tokens, 2026-11-23). A capture always asks
+    ``f8.pack8`` (eager AF3 FoldBench, 2400 calls per forward: ~0.06 s of host time at 28 tokens). A capture always asks
     ``pack8`` (its scope rules: a capture with grad off reads the eager entry)."""
     if _capture._graph_capture_id() is not None:
         return f8mod.pack8(weights)
@@ -98,7 +105,8 @@ def _edge_tables(z, gamma, wb, n, kmask, n0, qblock=False, uid=None):
     [5, 128] and their pair bias [5, h, 32, 128] (fp32, natural units, -inf off the valid keys: ``edge_bias_fwd``, the pair LayerNorm and
     projection of those windows only). It depends on the real atom count, the pair and the block's LN / bias weights, so inference builds it
     once per pair (``_HOIST_EDGES``) and reads it at every step."""
-    # one small kernel (edge.cu ``edge_index``): the indices, key positions and key validity (conformer mask included) of the five windows --
+    # one small kernel (edge.cu ``edge_index``): the indices, key positions and key validity (conformer mask included) of the five windows
+    # --
     # not the ~20 torch int64 launches of the same arithmetic, which a graph that remakes the tables at every replay paid every time
     idx, keys, valid = _edge_ext().edge_index(kmask, uid, n, n0, qblock, z)
     ebias = _edge_ext().edge_bias_fwd(z[idx].contiguous(), gamma.float().contiguous(), wb.float().contiguous(), valid, _ld.EPS)

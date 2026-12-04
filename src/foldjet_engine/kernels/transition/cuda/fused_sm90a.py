@@ -112,7 +112,8 @@ def _cuda_prepare(wa, wb, ws, transpose=True):
 
 # D128 forward build constants (the measured configuration; every one is a compile-time macro of transition_fused_fwd_sm90a_kernel.cu).
 # LNFRAG: LayerNorm in the wgmma A-fragment layout, x_n kept in registers as the RS operand (forward without saves; the saving build keeps
-# the shared-memory LayerNorm).  XFIRST: the x tile's TMA before the weight chunks'.  DECOUPLE: the weight-slot refill is issued by whichever
+# the shared-memory LayerNorm).  XFIRST: the x tile's TMA before the weight chunks'.  DECOUPLE: the weight-slot refill is issued by
+# whichever
 # warpgroup retires the slot last.  SKEW: the two consumer warpgroups start half a chunk apart.  RSMASK: rows-per-slice mask.
 _FWD_TUNING = dict(
     LNFRAG=1, RSMASK=256, PDL=0, ABL=0, SKEW=1, TRACE=0, XFIRST=1, DECOUPLE=1, STAGGER=0, CPX=0, SUBCH=0, NEWTON=0, WSLOTS=2, GBSMEM=0

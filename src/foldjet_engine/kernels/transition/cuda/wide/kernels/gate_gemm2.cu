@@ -28,7 +28,8 @@ constexpr int F_XN = 0, F_DY = 0, F_W1 = 0, F_WS = 2 * B64, F_STAGE = 4 * B64;
 constexpr int F_XN = 0, F_DY = 0, F_W1 = 2 * B64, F_WS = 0, F_STAGE = 6 * B64;
 #define GATE_FENCE_AB(x) fence_regs(x)
 #else
-constexpr int F_XN = 0, F_DY = 2 * B64, F_W1 = 4 * B64, F_WS = 8 * B64, F_STAGE = 10 * B64;   // xn, dy [128][TBK]; W1p [256][TBK]; Ws^T [128][TBK]
+constexpr int F_XN = 0, F_DY = 2 * B64, F_W1 = 4 * B64, F_WS = 8 * B64, F_STAGE = 10 * B64;   // xn, dy [128][TBK]; W1p
+                                                                                              // [256][TBK]; Ws^T [128][TBK]
 #define GATE_FENCE_AB(x) fence_regs(x)
 #endif
 #if MW_EXPAND_ONLY

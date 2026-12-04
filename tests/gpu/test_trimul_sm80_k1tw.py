@@ -1,12 +1,12 @@
-"""A100 (sm_80) TriMul inference fronts: the D256 ``k1tw_kernel`` (one CTA per token tile, LayerNorm_in statistics in-kernel) and the transposed
-outgoing planes (plane (r, c) = token (c, r), so the contraction runs as A^T B).
+"""A100 (sm_80) TriMul inference fronts: the D256 ``k1tw_kernel`` (one CTA per token tile, LayerNorm_in statistics in-kernel) and the
+transposed outgoing planes (plane (r, c) = token (c, r), so the contraction runs as A^T B).
 
 * kernel level: k1tw's transposed planes are bit for bit the transpose of its plain planes (the same statistics and MMAs per token, only the
   store position moves), its statistics are the same bits either way, and both match ``ln_stats_rows`` + ``k1w`` (the front it replaces) to
   bf16 rounding;
-* module level: the D64 outgoing output is bit for bit the same with and without transposed planes (hidden 64 / 128, the RoseTTAFold3 variant),
-  and the D256 output with k1tw stays as close to the PyTorch reference as the replaced front and is deterministic, both directions, padded
-  inputs (the measurers' masks), L % 128 == 0 (transposed) and not (plain planes)."""
+* module level: the D64 outgoing output is bit for bit the same with and without transposed planes (hidden 64 / 128, the RoseTTAFold3
+  variant), and the D256 output with k1tw stays as close to the PyTorch reference as the replaced front and is deterministic, both
+  directions, padded inputs (the measurers' masks), L % 128 == 0 (transposed) and not (plain planes)."""
 
 import copy
 

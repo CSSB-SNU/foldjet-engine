@@ -22,13 +22,15 @@ TMN_DEVI void mw_k1_shared(const P& p) {
   uint64_t* barW_empty = bars + 2 + NSLOT;       // [NSLOT]
   uint64_t* barGo = bars + G::NBAR;              // one-shot: warpgroup 0 -> warpgroup 1 start offset
   static_assert((G::NBAR + 1) * 8 <= G::SMEM_BAR, "barrier area");
-  // start offset in weight blocks, clamped to what the ring can hold: with a streamed ring warpgroup 0 alone can retire at most NSLOT/SPB - 1 blocks
-  // before it needs a slot that only both warpgroups together release (a larger offset would deadlock by construction)
+  // start offset in weight blocks, clamped to what the ring can hold: with a streamed ring warpgroup 0 alone can retire at most NSLOT/SPB -
+  // 1 blocks before it needs a slot that only both warpgroups together release (a larger offset would deadlock by construction)
   constexpr int K1OFF = TMN_K1_START_OFFSET <= 0 ? 0 : (G::W_RESIDENT || TMN_K1_START_OFFSET <= G::NSLOT / G::SPB - 1) ? TMN_K1_START_OFFSET : (G::NSLOT / G::SPB - 1);
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);   // warp-uniform by construction: the register reallocation below (setmaxnreg) and the role split
-                                                            // are per warp, and the allocator budgets each side of the branch by its setmaxnreg value
+  const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);   // warp-uniform by construction: the register
+                                                          // reallocation below (setmaxnreg) and the role split
+                                                            // are per warp, and the allocator budgets each
+                                                            // side of the branch by its setmaxnreg value
   if (tid == 0 && dyn_smem_size() < (uint32_t)G::SMEM) __trap();
   const int n_iter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;     // tiles blockIdx.x + it * gridDim.x
   for (int i = tid; i < CZ; i += G::NTHR) { sGamma[i] = p.gamma[i]; sBeta[i] = p.beta[i]; }
@@ -46,8 +48,10 @@ TMN_DEVI void mw_k1_shared(const P& p) {
   if (wg == 0) {
     // ------------------------------------------------------------------ producer warpgroup
     setmaxnreg_dec<G::PROD_REGS>();
-    if (warp == 0 && lane == 0) {                       // z tiles: one load per tile, issued as soon as the consumers have pulled the previous tile into registers
-      pdl_wait();                                       // TMN_PDL: z (and mask) may still be written by the previous grid; the weight ring is already in flight
+    if (warp == 0 && lane == 0) {                       // z tiles: one load per tile, issued as soon as the
+                                                        // consumers have pulled the previous tile into registers
+      pdl_wait();                                       // TMN_PDL: z (and mask) may still be written by the
+                                                        // previous grid; the weight ring is already in flight
       for (int it = 0; it < n_iter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
         if (it > 0) mbar_wait(barA_empty, (it - 1) & 1);
@@ -56,7 +60,8 @@ TMN_DEVI void mw_k1_shared(const P& p) {
 #pragma unroll
         for (int kc = 0; kc < G::NKCA; ++kc) tma_load_3d(sA + kc * G::CHUNK_BYTES, &p.tm_z, barA_full, kc * G::CHUNK_CH, j0, i0);
       }
-    } else if (warp == 1 && lane == 0) {                // weight ring: NBLK * SPB slot loads per tile, identical sequence every tile (L2-resident after the first)
+    } else if (warp == 1 && lane == 0) {                // weight ring: NBLK * SPB slot loads per tile, identical
+                                                        // sequence every tile (L2-resident after the first)
       const uint32_t per_tile = (uint32_t)(NBLK * SPB);
       const uint32_t n_w = G::W_RESIDENT ? (n_iter > 0 ? per_tile : 0u) : (uint32_t)n_iter * per_tile;
       for (uint32_t w_iter = 0; w_iter < n_w; ++w_iter) {
@@ -80,28 +85,32 @@ TMN_DEVI void mw_k1_shared(const P& p) {
   const size_t plane = (size_t)p.Np * (size_t)p.Np;
   const int rho0 = 64 * cw + 16 * wiw;                  // first of this warp's 16 token rows (tile-relative)
   const int rowA = rho0 + (lane >> 2), rowB = rowA + 8;  // this thread's accumulator rows
-  // stmatrix role: lane -> (matrix idx, row rr): channel ch = 16 hq + 8 (idx>>1) + rr; token granule tg = 2 wiw + (idx&1) (8 tokens each), stored at tg ^ (ch & 7)
+  // stmatrix role: lane -> (matrix idx, row rr): channel ch = 16 hq + 8 (idx>>1) +
+  // rr; token granule tg = 2 wiw + (idx&1) (8 tokens each), stored at tg ^ (ch & 7)
   const int idx = lane >> 3, rr = lane & 7;
   const int chq = 8 * (idx >> 1) + rr;
-  constexpr uint32_t SWM = (TMN_K1_STORE32 != 0 && BJ == 32) ? 3u : 7u;   // staging swizzle: 64B pattern for the [32][2][32] store box, else 128B
+  constexpr uint32_t SWM = (TMN_K1_STORE32 != 0 && BJ == 32) ? 3u : 7u;   // staging swizzle: 64B pattern for the
+                                                                          // [32][2][32] store box, else 128B
   const uint32_t sts_off0 = (uint32_t)chq * 128 + (uint32_t)(((2 * wiw + (idx & 1)) ^ (chq & SWM)) * 16);
   const uint32_t sts_off1 = sts_off0 + 16 * 128;
-  // store role: warp wiw stores channels 8 wiw .. 8 wiw + 7 of the block; instruction e (0,1): lanes 8k..8k+7 -> channel 8 wiw + 4 e + k, granule lane%8
+  // store role: warp wiw stores channels 8 wiw .. 8 wiw + 7 of the block;
+  // instruction e (0,1): lanes 8k..8k+7 -> channel 8 wiw + 4 e + k, granule lane%8
   const int st_ch0 = 8 * wiw + (lane >> 3), st_g = lane & 7;
   const uint32_t ld_off0 = (uint32_t)st_ch0 * 128 + (uint32_t)((st_g ^ (st_ch0 & SWM)) * 16);
   const uint32_t ld_off1 = (uint32_t)(st_ch0 + 4) * 128 + (uint32_t)((st_g ^ ((st_ch0 + 4) & SWM)) * 16);
   const int bar_id = 1 + cw;                            // named barrier of this warpgroup
   uint32_t w_iter = 0;
-  // TMA plane store (BJ % 64 == 0: this warpgroup's 64 tokens are one plane row segment): the elected thread stores the whole [32 ch][64 tok] staging
-  // buffer of a block with one bulk-tensor store; the buffer written two blocks later is the same one, so the elected thread drains the previous
-  // store's smem READ before each block's warpgroup barrier (issued a block earlier: normally complete already).
+  // TMA plane store (BJ % 64 == 0: this warpgroup's 64 tokens are one plane row segment): the elected thread stores the whole [32 ch][64
+  // tok] staging buffer of a block with one bulk-tensor store; the buffer written two blocks later is the same one, so the elected thread
+  // drains the previous store's smem READ before each block's warpgroup barrier (issued a block earlier: normally complete already).
   // TMN_K1_STORE32 (experiment): BJ == 32 tiles store through a [32 tok][2 pair rows][32 ch] box; the staging row (128 B) already holds the
   // warpgroup's 64 tokens as row i (first 32) then row i+1 (next 32), which is exactly that box's linear order under the same 128B swizzle.
   constexpr bool TMAST = (TMN_K1_BULK_STORE != 0) && (BJ % 64 == 0 || (TMN_K1_STORE32 != 0 && BJ == 32));
   const bool st_elect = (wiw == 0) && (lane == 0);
 
   pdl_wait();                                                     // TMN_PDL: consumers read the mask and write the planes
-  if (K1OFF > 0 && cw == 1 && n_iter > 0) mbar_wait(barGo, 0);   // start offset: warpgroup 0's first K1OFF weight blocks retire before warpgroup 1 starts
+  if (K1OFF > 0 && cw == 1 && n_iter > 0) mbar_wait(barGo, 0);   // start offset: warpgroup 0's first K1OFF weight
+                                                                 // blocks retire before warpgroup 1 starts
   for (int t_local = 0; t_local < n_iter; ++t_local) {
     const int tile = (int)blockIdx.x + t_local * (int)gridDim.x;
     const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
@@ -117,8 +126,10 @@ TMN_DEVI void mw_k1_shared(const P& p) {
     const int st_n = min(8, p.Np - js_);                                   // valid tokens of this lane's 8-token granule (ragged planes)
     __nv_bfloat16* gp0 = p.ab + (size_t)st_ch0 * plane + (size_t)is_ * p.Np + js_;   // + 32 b * plane per block; + 4 * plane for e = 1
     const size_t blk_stride = 32 * plane, e_stride = 4 * plane;
-    const int iw = i0 + (64 * cw) / BJ, jw = j0 + (64 * cw) % BJ;              // this warpgroup's plane row / first token (TMA store coordinates)
-    // TMN_K1_WARPSTORE geometry: lane = channel of the block; granule e = tokens 64 cw + 16 wiw + 8 e .. +7 (this warp's own stmatrix granules 2 wiw + e)
+    const int iw = i0 + (64 * cw) / BJ, jw = j0 + (64 * cw) % BJ;              // this warpgroup's plane row / first
+                                                                               // token (TMA store coordinates)
+    // TMN_K1_WARPSTORE geometry: lane = channel of the block; granule e = tokens
+    // 64 cw + 16 wiw + 8 e .. +7 (this warp's own stmatrix granules 2 wiw + e)
     const int rho_w0 = 64 * cw + 16 * wiw, rho_w1 = rho_w0 + 8;
     const int is_w0 = i0 + rho_w0 / BJ, js_w0 = j0 + rho_w0 % BJ, is_w1 = i0 + rho_w1 / BJ, js_w1 = j0 + rho_w1 % BJ;
     const bool ok_w0 = (is_w0 < p.Np) && (js_w0 < p.Np), ok_w1 = (is_w1 < p.Np) && (js_w1 < p.Np);
@@ -138,19 +149,21 @@ TMN_DEVI void mw_k1_shared(const P& p) {
     } else {
       load_frag_bf16<KS, G::CHUNK_BYTES>(fa, sA_u, rho0, lane);
     }
-    // WAR across proxies: the reads above go through the generic proxy, the producer's refill of sA is an async-proxy (TMA) write.  The mbarrier
-    // release alone does not order the two; fence.proxy.async does.
+    // WAR across proxies: the reads above go through the generic proxy, the producer's refill of sA is an async-proxy (TMA) write.  The
+    // mbarrier release alone does not order the two; fence.proxy.async does.
     fence_proxy_async();
     __syncwarp();
     // Retain input shared tile until the last WGMMA consumer finishes. //              // the producer may refill sA with the next tile now
     if (!G::ZF32) {
-      constexpr bool LNSER = KS >= 24;                   // the affine pass serialised at 24+ k-steps (96 live fragment registers): schedule only, same values
+      constexpr bool LNSER = KS >= 24;                   // the affine pass serialised at 24+ k-steps (96 live
+                                                         // fragment registers): schedule only, same values
       if (LNM == 1) st = ln_fragment<KS, LNSER>(fa, sGamma, sBeta, lane, p.eps);
       else if (LNM == 4) st = ln_fragment<KS, false, math::TX>(fa, sGamma, sBeta, lane, p.eps);
       else if (LNM == 2) st = ln_stock<0, LNSER>(fa, sGamma, sBeta, lane, p.eps);
       else st = LnStats{0.f, 1.f, 0.f, 1.f};
     }
-    if (EMITX) {                                          // the normalised rows as bf16 for K3's gate operand: 4-byte stores, 4 lanes cover 32 contiguous bytes
+    if (EMITX) {                                          // the normalised rows as bf16 for K3's gate operand:
+                                                          // 4-byte stores, 4 lanes cover 32 contiguous bytes
       const int q = lane & 3;
       __nv_bfloat16* xa = p.xz + ((size_t)iA * (size_t)p.xs_i + (size_t)jA * (size_t)p.xs_j) + 2 * q;
       __nv_bfloat16* xb = p.xz + ((size_t)iB * (size_t)p.xs_i + (size_t)jB * (size_t)p.xs_j) + 2 * q;
@@ -160,7 +173,8 @@ TMN_DEVI void mw_k1_shared(const P& p) {
         if (vB) { stg32(xb + 16 * ks, fa[ks][1]); stg32(xb + 16 * ks + 8, fa[ks][3]); }
       }
     }
-    if (SAVE) {                                           // dormant save-intermediates: LN_in statistics per pair row (row owner lane of each quad)
+    if (SAVE) {                                           // dormant save-intermediates: LN_in statistics
+                                                          // per pair row (row owner lane of each quad)
       if (p.stats != nullptr && (lane & 3) == 0) {
         if (vA) { p.stats[2 * ((size_t)iA * p.N + jA)] = st.mA; p.stats[2 * ((size_t)iA * p.N + jA) + 1] = st.rA; }
         if (vB) { p.stats[2 * ((size_t)iB * p.N + jB)] = st.mB; p.stats[2 * ((size_t)iB * p.N + jB) + 1] = st.rB; }
@@ -199,7 +213,8 @@ TMN_DEVI void mw_k1_shared(const P& p) {
       });
       wgmma_commit();
     };
-    auto epilogue = [&](float (&ac)[32], int b, uint32_t wi, bool release) {   // release: free the block's ring slots here (schedule 0) or not (already freed)
+    auto epilogue = [&](float (&ac)[32], int b, uint32_t wi, bool release) {   // release: free the block's ring slots here
+                                                                               // (schedule 0) or not (already freed)
       fence_regs(ac);
       __syncwarp();
       if (K1OFF > 0 && cw == 0 && t_local == 0 && b == K1OFF - 1 && wiw == 0 && lane == 0) mbar_arrive(barGo);   // warpgroup 1 may start
@@ -214,7 +229,8 @@ TMN_DEVI void mw_k1_shared(const P& p) {
       for (int q = 0; q < 4; ++q) {
         float vA0 = math::gate(ac[4 * q + 0], ac[4 * (q + 4) + 0], mA), vA1 = math::gate(ac[4 * q + 1], ac[4 * (q + 4) + 1], mA);   // sigmoid(g) p m, fp32
         float vB0 = math::gate(ac[4 * q + 2], ac[4 * (q + 4) + 2], mB), vB1 = math::gate(ac[4 * q + 3], ac[4 * (q + 4) + 3], mB);
-        if (TMN_K1_NO_VSEL == 0) {   // experiment TMN_K1_NO_VSEL: invalid rows already carry mA/mB == 0 (zero-filled OOB z rows give finite products)
+        if (TMN_K1_NO_VSEL == 0) {   // experiment TMN_K1_NO_VSEL: invalid rows already carry
+                                     // mA/mB == 0 (zero-filled OOB z rows give finite products)
           if (!vA) { vA0 = 0.f; vA1 = 0.f; }
           if (!vB) { vB0 = 0.f; vB1 = 0.f; }
         }
@@ -224,11 +240,14 @@ TMN_DEVI void mw_k1_shared(const P& p) {
       stsm_x4_t(sbuf + sts_off0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);      // channels 0..15 of the block
       stsm_x4_t(sbuf + sts_off1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);      // channels 16..31
       if (TMAST && p.vec) {
-        fence_proxy_async();                                                 // the stmatrix writes -> visible to the async proxy that reads the buffer
-        if (st_elect) tma_store_wait_read<0>();                              // the store issued from the other buffer's twin a block ago has read it
+        fence_proxy_async();                                                 // the stmatrix writes -> visible to the
+                                                                             // async proxy that reads the buffer
+        if (st_elect) tma_store_wait_read<0>();                              // the store issued from the other
+                                                                             // buffer's twin a block ago has read it
         named_bar_sync(bar_id, 128);
         if (st_elect) { tma_store_3d(&p.tm_ab, sStage + cw * 8192 + (b & 1) * 4096, jw, iw, 32 * b); tma_store_commit(); }
-      } else if (TMN_K1_WARPSTORE != 0) {              // warp-local: this warp reads back only the granules its own stmatrix wrote -> no warpgroup barrier
+      } else if (TMN_K1_WARPSTORE != 0) {              // warp-local: this warp reads back only the granules
+                                                       // its own stmatrix wrote -> no warpgroup barrier
         __syncwarp();
         const uint4 v0 = lds128(sbuf + wl_off0), v1 = lds128(sbuf + wl_off1);
         const size_t bo = (size_t)b * blk_stride;
@@ -241,13 +260,15 @@ TMN_DEVI void mw_k1_shared(const P& p) {
         const size_t bo = (size_t)b * blk_stride;
         if (st_ok) {
           if (p.vec) { stg128(gp0 + bo, v0); stg128(gp0 + bo + e_stride, v1); }
-          else { stg_ragged(gp0 + bo, v0, st_n); stg_ragged(gp0 + bo + e_stride, v1, st_n); }   // unpadded planes with Np % 8 != 0: element stores, j < Np
+          else { stg_ragged(gp0 + bo, v0, st_n); stg_ragged(gp0 + bo + e_stride, v1, st_n); }   // unpadded planes with Np % 8
+                                                                                                // != 0: element stores, j < Np
         }
       }
     };
 
     if constexpr (G::SCHED == 1) {
-      // ---- schedule 1: one block at a time — per-slot waits under the earlier slots' MMAs, full retire, every slot released before the epilogue
+      // ---- schedule 1: one block at a time — per-slot waits under the earlier
+      // slots' MMAs, full retire, every slot released before the epilogue
       (void)acc1; (void)issue_block;
 #pragma unroll 1
       for (int b = 0; b < NBLK; ++b, w_iter += SPB) {
@@ -291,7 +312,8 @@ TMN_DEVI void mw_k1_shared(const P& p) {
       epilogue(acc1, b + 1, w_iter + SPB, true);
     }
     }
-    // the A fragments are read ASYNCHRONOUSLY by every block's wgmma: keep their registers allocated until the last group of this tile has retired
+    // the A fragments are read ASYNCHRONOUSLY by every block's wgmma: keep
+    // their registers allocated until the last group of this tile has retired
     fence_proxy_async();__syncwarp();if(lane==0)mbar_arrive(barA_empty);
   }
   if (TMAST && st_elect) tma_store_wait_all();           // every bulk store of this CTA complete before its shared memory is released

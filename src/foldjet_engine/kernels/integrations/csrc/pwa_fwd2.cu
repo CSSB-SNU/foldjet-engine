@@ -81,15 +81,19 @@ __device__ __forceinline__ uint32_t pack2(float a, float b) {
 }
 
 // smem (bf16 elements from a 1 KiB-aligned base)
-template <int NST, int MODE> struct SMX {                           // MODE 0: forward; MODE 2: plain contraction (dv), natural-layout output per head
+template <int NST, int MODE> struct SMX {                           // MODE 0: forward; MODE 2: plain contraction
+                                                                    // (dv), natural-layout output per head
   static constexpr bool P = MODE == 2;
   static constexpr int SRING = 0;                                   // [NST][3][TILE]: W chunk c0, W chunk c1, v chunk
-  static constexpr int SY = SRING + NST * 3 * TILE;                 // [2 consumers][2 s][TILE] (single-buffered: reloaded after the last epilogue of a tile)
+  static constexpr int SY = SRING + NST * 3 * TILE;                 // [2 consumers][2 s][TILE] (single-buffered:
+                                                                    // reloaded after the last epilogue of a tile)
   static constexpr int SWG = SY + (P ? 0 : 4 * TILE);               // [2 head parity][32*64] Wg_h
   static constexpr int SWO = SWG + (P ? 0 : 2 * 32 * 64);           // [2 head parity][64*32] Wo_h (64B swizzle)
   static constexpr int SOUT = SWO + (P ? 0 : 2 * 64 * 32);          // [2 consumers][2 s][TILE] output staging (residual in, sum out)
-  static constexpr int SO = SOUT + (P ? 0 : 4 * TILE);              // [2 consumers][P ? 2 : 1][TILE] o staging (natural layout tile, 64B swizzle)
-  static constexpr bool O2 = P && NST < 4;                          // plain: double-buffered o staging only when it still leaves room for 2 blocks/SM
+  static constexpr int SO = SOUT + (P ? 0 : 4 * TILE);              // [2 consumers][P ? 2 : 1][TILE] o staging
+                                                                    // (natural layout tile, 64B swizzle)
+  static constexpr bool O2 = P && NST < 4;                          // plain: double-buffered o staging only when
+                                                                    // it still leaves room for 2 blocks/SM
   static constexpr int SEND = SO + (O2 ? 4 : 2) * TILE;
   static constexpr int NBAR = 2 * NST + 1 + 1 + 2 + 2 + 2;          // full, empty, fullY, yfree, fullW[2], wfree[2], resB[2]
   static constexpr int BYTES = SEND * 2 + NBAR * 8 + (P ? 0 : 1024);
@@ -186,7 +190,8 @@ __global__ void __launch_bounds__(THREADS, SMX<NST, MODE>::MINB) pwa_fwd2_kernel
             tma::load_2d(&vmap, tma::sa(stg + 2 * TILE), full + st, sp * NB, h * N + jc * BJ);
           }
         }
-        if (pw == 0 && !PLAIN) issue_y(T + 1);                       // after ALL of tile T's stages were issued: blocks until tile T's last epilogue
+        if (pw == 0 && !PLAIN) issue_y(T + 1);                       // after ALL of tile T's stages were issued:
+                                                                     // blocks until tile T's last epilogue
       }
     }
     return;
@@ -242,7 +247,8 @@ __global__ void __launch_bounds__(THREADS, SMX<NST, MODE>::MINB) pwa_fwd2_kernel
         continue;
       }
       if (h == H / 2 && wtid == 0) {                               // residual tiles into the output staging: all but the newest bulk group
-        tma::wait_read<1>();                                       // (this head's o store) have retired, so the previous tile's out store has
+        tma::wait_read<1>();                                       // (this head's o store) have retired,
+                                                                   // so the previous tile's out store has
         tma::expect_tx(resB + c, 2 * TILE * 2);
         for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, (s0 + si) * N + i0);
       }
@@ -273,7 +279,8 @@ __global__ void __launch_bounds__(THREADS, SMX<NST, MODE>::MINB) pwa_fwd2_kernel
           wg::mma_m64n64k16_kmn(wg::desc(a + wg::off(0, ks * 2)), wg::desc_mn(bv + ks * 16 * 64), oacc, (jc == 0 && ks == 0) ? 0 : 1);
         wg::commit();
         if (jc > 0) { wg::wait<1>(); if (lane == 0) tma::arrive(empty + ((gs - 1) % NST)); }
-        if (jc == 0 && h > 0) {                                      // the previous head's out-projection group is retired (older than this chunk):
+        if (jc == 0 && h > 0) {                                      // the previous head's out-projection group
+                                                                     // is retired (older than this chunk):
           wg_sync();                                                 // every warp is past that head's Wo_h / Wg_h tiles
           if (wtid == 0) tma::arrive(wfree + ((gh - 1) & 1));
         }
@@ -334,7 +341,8 @@ __global__ void __launch_bounds__(THREADS, SMX<NST, MODE>::MINB) pwa_fwd2_kernel
         const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(so + tma::sw128(r_acc + 8, cc)));
         float u0 = __bfloat162float(__float2bfloat16(out[nt * 4 + 0])), u1 = __bfloat162float(__float2bfloat16(out[nt * 4 + 1]));
         float u2 = __bfloat162float(__float2bfloat16(out[nt * 4 + 2])), u3 = __bfloat162float(__float2bfloat16(out[nt * 4 + 3]));
-        if (dmask != nullptr) {                                        // the module's row-broadcast dropout: keep-mask[i][d] (0/1) shared over s,
+        if (dmask != nullptr) {                                        // the module's row-broadcast dropout:
+                                                                       // keep-mask[i][d] (0/1) shared over s,
           const float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dmask + (long)(i0 + r_acc) * D + cc));       // x * mask / (1-p) as
           const float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dmask + (long)(i0 + r_acc + 8) * D + cc));   // bf16(bf16(x) * mask * fp32 scale)
           u0 = __bfloat162float(__float2bfloat16(u0 * (k0.x * dscale))); u1 = __bfloat162float(__float2bfloat16(u1 * (k0.y * dscale)));
@@ -381,7 +389,8 @@ CUtensorMap map2d(void* base, long rows, long cols, int box_cols, int box_rows, 
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled(", what, ") failed: ", (int)r);
   return m;
 }
-CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, box (32 c, bi tok, 2 s), 64B swizzle
+CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, box
+                                                                           // (32 c, bi tok, 2 s), 64B swizzle
   alignas(64) CUtensorMap m{};
   uint64_t gdim[3] = {(uint64_t)HC, (uint64_t)N, (uint64_t)S};
   uint64_t gstride[2] = {(uint64_t)row_stride * 2, (uint64_t)N * row_stride * 2};

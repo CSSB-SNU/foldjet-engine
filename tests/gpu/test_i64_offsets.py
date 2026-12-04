@@ -1,4 +1,4 @@
-"""64-bit address arithmetic in the Triton kernels (I64 audit, 2026-11-12): every kernel below formed an int32 product that wraps past
+"""64-bit address arithmetic in the Triton kernels (I64 audit): every kernel below formed an int32 product that wraps past
 2**31 elements (a channel index times the row count M on an m-major view, ``(i * N + j) * d`` over a pair), or launched B * H * L
 programs on grid axis y / z (CUDA caps those at 65535). Each test runs the kernel at a size past the bound and checks the rows /
 columns at the high offsets against a float32 reference computed on those rows only (the full reference would not fit next to the

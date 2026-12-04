@@ -140,8 +140,9 @@ __global__ void __launch_bounds__(256) swiglu_rows_kernel(const __nv_bfloat16* _
   V4<__nv_bfloat16>::store(o + 4, make_float4(a1.x * sg(a1.x) * b1.x, a1.y * sg(a1.y) * b1.y, a1.z * sg(a1.z) * b1.z, a1.w * sg(a1.w) * b1.w));
 }
 
-// One warp per row of 768 = 16 heads x 48, 24 x 32 or 12 x 64 (or 1024 = 16 x 64); lane l owns the 4-wide chunks c = l, l + 32, ... (every access 256 contiguous bytes).
-// Chunk c belongs to head c / 12: the warp's 192 chunk sums go through shared memory and lanes 0..15 add their head's twelve.
+// One warp per row of 768 = 16 heads x 48, 24 x 32 or 12 x 64 (or 1024 = 16 x 64); lane l owns the 4-wide chunks c = l, l + 32, ... (every
+// access 256 contiguous bytes). Chunk c belongs to head c / 12: the warp's 192 chunk sums go through shared memory and lanes 0..15 add
+// their head's twelve.
 template <int NCH>                                   // 4-wide chunks per lane: 6 (768 channels) or 8 (1024: 16 x 64)
 __global__ void __launch_bounds__(WPB * 32) gate_bwd_rows_kernel(const __nv_bfloat16* __restrict__ DA, const __nv_bfloat16* __restrict__ AO,
     const __nv_bfloat16* __restrict__ G, __nv_bfloat16* __restrict__ DO, __nv_bfloat16* __restrict__ DG, float* __restrict__ DD,
@@ -241,9 +242,9 @@ __global__ void __launch_bounds__(256) softmax_rows_kernel(const IT* __restrict_
   }
 }
 
-// Rows past the 3072 keys a warp keeps in registers (softmax_rows_kernel<12>): the same warp per row, two passes over it -- an online max / sum
-// (a running maximum rescales the lane's sum; the lanes combine at the end), then the weights. The row (4 L bytes fp32) is read twice from
-// L2; the registers hold no row, so any L fits (the host bounds it). Same masking as above (a fully masked row is uniform).
+// Rows past the 3072 keys a warp keeps in registers (softmax_rows_kernel<12>): the same warp per row, two passes over it -- an online max /
+// sum (a running maximum rescales the lane's sum; the lanes combine at the end), then the weights. The row (4 L bytes fp32) is read twice
+// from L2; the registers hold no row, so any L fits (the host bounds it). Same masking as above (a fully masked row is uniform).
 template <typename IT = __nv_bfloat16>
 __global__ void __launch_bounds__(256) softmax_rows_long_kernel(const IT* __restrict__ BIAS, __nv_bfloat16* P,
     const bool* __restrict__ MASK, long R, int L) {
@@ -562,7 +563,8 @@ void softmax_t(at::Tensor bias, at::Tensor p, c10::optional<at::Tensor> pt_opt, 
 }
 
 void softmax_rows(at::Tensor bias, at::Tensor p, c10::optional<at::Tensor> mask) {
-  const bool f32 = bias.scalar_type() == at::kFloat;       // fp32 logits (the sm_80 / sm_120 token DiT: the pair-bias logits stay fp32 up to the softmax), P bf16
+  const bool f32 = bias.scalar_type() == at::kFloat;       // fp32 logits (the sm_80 / sm_120 token DiT: the
+                                                           // pair-bias logits stay fp32 up to the softmax), P bf16
   TORCH_CHECK(bias.is_cuda() && (bias.scalar_type() == at::kBFloat16 || f32) && bias.is_contiguous() && bias.dim() == 2, "softmax_rows: bf16 or fp32 [R, L]");
   TORCH_CHECK(p.scalar_type() == at::kBFloat16 && p.is_contiguous() && p.sizes() == bias.sizes(), "softmax_rows: p bf16 like bias");
   const int64_t R = bias.size(0), L = bias.size(1);

@@ -1,6 +1,7 @@
-// triattn_d64t_sm90.cu -- triangle-attention core for heads of 64 channels (RoseTTAFold3's 4 x 64 heads, Chai-1's d_pair 256, AF3's d_pair 512
-// x 8), TRAINING forward, sm_90a, wgmma + TMA (raw PTX, sm90.cuh), bf16 operands, fp32 logits / softmax / accumulation, P in bf16 -- the bf16
-// core of 2.5.12 (the inference core before the fp16 one) with the training outputs: O = o / l (bf16) and the base-2 LSE besides u:
+// triattn_d64t_sm90.cu -- triangle-attention core for heads of 64 channels (RoseTTAFold3's 4 x 64 heads, Chai-1's d_pair 256, AF3's d_pair
+// 512 x 8), TRAINING forward, sm_90a, wgmma + TMA (raw PTX, sm90.cuh), bf16 operands, fp32 logits / softmax / accumulation, P in bf16 --
+// the bf16 core of 2.5.12 (the inference core before the fp16 one) with the training outputs: O = o / l (bf16) and the base-2 LSE besides
+// u:
 //
 //   u[b,n,s,h,:] = sigmoid(g[b,n,s,h,:] (+ gb[h,:])) * softmax_k( scale q[b,n,s,h,:] . k[b,n,k,h,:] + bias[b,h,s,k] ) @ v[b,n,k,h,:]
 //
@@ -36,7 +37,8 @@ using namespace sm90;
 #define TD_TAU 8.f        // a tile raises a row's offset only when its maximum exceeds it by more than this many log2 units
 #endif
 #ifndef TD_ORDER1_MINS
-#define TD_ORDER1_MINS 2048   // from this S on the CTAs running together work on one head (its bias stays L2-resident across the row groups)
+#define TD_ORDER1_MINS 2048   // from this S on the CTAs running together work on one
+                              // head (its bias stays L2-resident across the row groups)
 #endif
 #ifndef TD_DYN
 #define TD_DYN 1          // dynamic task schedule (a global counter)
@@ -318,8 +320,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_d64_sm90(
   }
 }
 
-// proj [B S S, 4 H 64] bf16 contiguous (q | k | v | g, the gate as it is), bias [B, H, S, S] bf16 contiguous (natural units, masked keys -inf),
-// S % 128 == 0 -> (o [B S S, H 64] bf16 = softmax V before the gate, lse [B, S, H, S] fp32 base 2, u = sigmoid(g) o [B S S, H 64] bf16)
+// proj [B S S, 4 H 64] bf16 contiguous (q | k | v | g, the gate as it is), bias [B, H, S, S] bf16 contiguous (natural units, masked keys
+// -inf), S % 128 == 0 -> (o [B S S, H 64] bf16 = softmax V before the gate, lse [B, S, H, S] fp32 base 2, u = sigmoid(g) o [B S S, H 64]
+// bf16)
 std::vector<at::Tensor> triattn_d64_forward_train(at::Tensor proj, at::Tensor bias, int64_t H, double scale) {
   TORCH_CHECK(proj.is_cuda() && proj.scalar_type() == at::kBFloat16 && proj.is_contiguous() && proj.dim() == 2 && proj.size(1) == 4 * H * D,
               "proj: contiguous bf16 [B S S, 4 H 64]");

@@ -215,7 +215,8 @@ __device__ __forceinline__ void ln_vg_body(const int BIDX, const int NBLK,
         tmem_ld32(tmem_at(tmem + b * HC, q * 32, h * C), v);
         tmem_wait_ld();
         if (h == H - 1) { tc_fence_before(); __syncwarp(); if (lane == 0) arrive(acce + b); }
-        if constexpr (F8) {  // EXPERIMENTAL e4m3 v (opt-in route, docs/b200/fp8.md): v * qv saturating e4m3, a 32-byte row, staging without swizzle
+        if constexpr (F8) {  // EXPERIMENTAL e4m3 v (opt-in route, docs/b200/fp8.md): v *
+                             // qv saturating e4m3, a 32-byte row, staging without swizzle
           uint8_t* row8 = reinterpret_cast<uint8_t*>(vb) + (h * BS + r) * C;
           uint32_t pk[8];
 #pragma unroll
@@ -295,12 +296,15 @@ static_assert(SMEM <= 232448, "one CTA per SM");
 template <typename WT_>
 __global__ void __launch_bounds__(go::THREADS, 1) pwa_gate_out_sm100(
     int N, int S, int ntiles, float eps, const WT_* __restrict__ LNW, const WT_* __restrict__ LNB,
-    const __grid_constant__ CUtensorMap omap,     // o head-major as (32 c, S, H*N), box (32, 128, 1), 64B swizzle: a head's block is 8 KiB contiguous
-    const __grid_constant__ CUtensorMap ymap,     // msa [S][N][64] as (64, N, S), box (64, 1, 128), 128B swizzle: y = LN(msa) is recomputed here
+    const __grid_constant__ CUtensorMap omap,     // o head-major as (32 c, S, H*N), box (32, 128, 1),
+                                                  // 64B swizzle: a head's block is 8 KiB contiguous
+    const __grid_constant__ CUtensorMap ymap,     // msa [S][N][64] as (64, N, S), box (64, 1, 128),
+                                                  // 128B swizzle: y = LN(msa) is recomputed here
     const __grid_constant__ CUtensorMap gmap,     // Wg [256][64], box (64, 256), 128B swizzle
     const __grid_constant__ CUtensorMap wmap,     // Wo [64][256], box (64, 64), 128B swizzle
     const __nv_bfloat16* __restrict__ MSA, __nv_bfloat16* __restrict__ OUT,
-    const __nv_bfloat16* __restrict__ DMASK, float dscale, float thr) {   // keep = DMASK > thr (the module's rand > p, or a 0/1 mask and 0.5)
+    const __nv_bfloat16* __restrict__ DMASK, float dscale, float thr) {   // keep = DMASK > thr (the module's
+                                                                          // rand > p, or a 0/1 mask and 0.5)
   using namespace go;
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
@@ -1553,9 +1557,9 @@ __global__ void __launch_bounds__(dv2::THREADS, 1) dv_bwd_sm100(
 // dWb^T += zn^T . db (M = 128 d, N = 16, K = 128 j) accumulated in TMEM over the CTA's tiles; db^T is the A operand of
 // the first and the B operand of the second.  Thread = (row j = TMEM lane, channel half = warp / 4): the two halves of a
 // row exchange their LayerNorm row sums through shared memory.
-// the row of the tile, d_pair 128: each channel half its own 64-channel block; d_pair 64 (MiniWorld's pair width): the two halves of the one
-// block (chunks 0-3 / 4-7 of its 128-byte row).  The dWb^T GEMM keeps M = 128 d: at d_pair 64 its A operand's second 64-d atom is the first
-// one again (LBO 0), so TMEM lanes 64-127 hold a copy that is never read.
+// the row of the tile, d_pair 128: each channel half its own 64-channel block; d_pair 64 (MiniWorld's pair width): the two halves of the
+// one block (chunks 0-3 / 4-7 of its 128-byte row).  The dWb^T GEMM keeps M = 128 d: at d_pair 64 its A operand's second 64-d atom is the
+// first one again (LBO 0), so TMEM lanes 64-127 hold a copy that is never read.
 template <int DZ_>
 struct PB2 {
   static constexpr int DZ = DZ_, BJ = 128, HP = 16, KB = DZ / 64;
@@ -2192,14 +2196,15 @@ __global__ void __launch_bounds__(320, 1) pair_bwd_w_sm100(
 //   warps 0-7: row statistics (thread = row j = TMEM lane), the logits -> a bf16 row buffer [8][N] in shared memory; two groups
 //   of four take alternate tiles (the per-row sums are latency-bound at one warp per SMSP), each with its own TMEM accumulator;
 //   warps 8-11: softmax over j of the previous row, straight to global (two row buffers: the rows overlap).
-// Built per (DZ, NMAX): d_pair 64 (MiniWorld's B200 trunk: one 64-channel unit a tile), 128 (MiniWorld, Chai-1), 256 (Protenix-v2, ESMFold2), 384 (OpenDDE); a row of up to 1024 or 2048 logits.
-// At NMAX 2048 the softmax reads the row three times from shared memory (max, sum, store) instead of holding it in registers.
+// Built per (DZ, NMAX): d_pair 64 (MiniWorld's B200 trunk: one 64-channel unit a tile), 128 (MiniWorld, Chai-1), 256 (Protenix-v2,
+// ESMFold2), 384 (OpenDDE); a row of up to 1024 or 2048 logits. At NMAX 2048 the softmax reads the row three times from shared memory (max,
+// sum, store) instead of holding it in registers.
 __device__ __forceinline__ float2 ld_pair(const __nv_bfloat16* p) { return bf2f(*reinterpret_cast<const uint32_t*>(p)); }
 __device__ __forceinline__ float2 ld_pair(const float* p) { return *reinterpret_cast<const float2*>(p); }
 
 // L32_ (training: the softmax also leaves in fp32 for the backward): the row of logits kept in fp32 instead of bf16 (the bf16 rounding of a
-// logit, 2^-9 of its size, moved w by up to ~1 % at large logits -- the module rounds its logits too, but its other roundings differ); the z
-// ring is then two units shorter to fit the wider row buffer.
+// logit, 2^-9 of its size, moved w by up to ~1 % at large logits -- the module rounds its logits too, but its other roundings differ); the
+// z ring is then two units shorter to fit the wider row buffer.
 template <int DZ_, int NMAX_, bool L32_ = false>
 struct PF {
   static constexpr int DZ = DZ_, BJ = 128, HP = 16, NMAX = NMAX_;
@@ -2210,7 +2215,8 @@ struct PF {
   static constexpr int UB = KB % 2 == 0 ? 2 : 1;             // blocks per ring unit (one barrier round per unit)
   static constexpr int KU = KB / UB;                         // units per tile
   static constexpr int UT = UB * BJ * 64;                    // one unit [UB][128 j][64], 128B swizzle
-  static constexpr int NSU = ((NMAX <= 1024 ? 10 : 8) - (L32_ ? 2 : 0)) / UB;   // ring units: 160 / 128 KiB of z (1024: the five 32 KiB stages of before)
+  static constexpr int NSU = ((NMAX <= 1024 ? 10 : 8) - (L32_ ? 2 : 0)) / UB;   // ring units: 160 / 128 KiB of z (1024:
+                                                                                // the five 32 KiB stages of before)
   static constexpr int WGT = HP * DZ;                        // Wg [KB d blocks][16 h][64], rows 8-15 zero
   static constexpr int LB = H * NMAX;                        // one row's logits [8][NMAX] bf16
   static constexpr int THREADS = 448;
@@ -2464,7 +2470,8 @@ __global__ void __launch_bounds__(448, 1) pair_fwd_sm100(int N, float eps, const
 // Inference, MiniWorld's MSA side: pair_fwd and ln_vg in ONE launch on disjoint CTAs (CTAs [0, npair) run pair_fwd's body over the rows
 // i, the rest ln_vg's over the (token, 128-row) tiles), instead of two kernels on two streams joined before the bmm: the graph keeps one
 // branch (no fork / join edges). The same code per CTA as the two kernels, so the same bits.
-template <typename T_, int DZ_, bool F8_ = false>   // F8_ (EXPERIMENTAL, opt-in: pwa_fp8_b200): the MSA side writes an e4m3 v (v * qv, u8 map); false = the default kernel
+template <typename T_, int DZ_, bool F8_ = false>   // F8_ (EXPERIMENTAL, opt-in: pwa_fp8_b200): the MSA side writes
+                                                    // an e4m3 v (v * qv, u8 map); false = the default kernel
 __global__ void __launch_bounds__(448, 1) pwa_dual_fwd_sm100(int npair, int N, float eps_z, const __grid_constant__ CUtensorMap zmap,
     const uint8_t* __restrict__ MASK, const T_* __restrict__ LNWZ, const T_* __restrict__ WB, __nv_bfloat16* __restrict__ W,
     int S, int ntiles, float eps_m, const __grid_constant__ CUtensorMap xmap, const __grid_constant__ CUtensorMap ymap,
@@ -2614,8 +2621,8 @@ std::vector<torch::Tensor> pwa_wprep_host(torch::Tensor wg, torch::Tensor wv, to
   return {wot, wgvt, wgh};
 }
 
-// z [N, N, DZ] bf16 (DZ 64 / 128 / 256 / 384 / 512), key mask [N] (bool), LayerNorm scale [DZ] and proj_z weight [8, DZ] (fp32 or bf16) -> w [H, N, N] bf16.
-// N a multiple of 128, at most 2048 (the build holding a row of 1024 logits up to N 1024, the 2048 one above).
+// z [N, N, DZ] bf16 (DZ 64 / 128 / 256 / 384 / 512), key mask [N] (bool), LayerNorm scale [DZ] and proj_z weight [8, DZ] (fp32 or bf16) ->
+// w [H, N, N] bf16. N a multiple of 128, at most 2048 (the build holding a row of 1024 logits up to N 1024, the 2048 one above).
 template <int DZ, int NMAX>
 static void pair_fwd_launch(const torch::Tensor& z, const torch::Tensor& mask, const torch::Tensor& lnw, double eps, const torch::Tensor& wb, torch::Tensor& w,
                             float* w32, int ctas) {
@@ -2749,7 +2756,8 @@ std::vector<torch::Tensor> ln_vg(torch::Tensor m, torch::Tensor lnw, torch::Tens
   return {v, y};
 }
 
-// EXPERIMENTAL (opt-in, docs/b200/fp8.md): m [S, N, 64] bf16 -> v8 = e4m3(v * qv) head-major [H, N, S*C] (the default ln_vg's v, one saturating cast in the drain; no y)
+// EXPERIMENTAL (opt-in, docs/b200/fp8.md): m [S, N, 64] bf16 -> v8 = e4m3(v * qv)
+// head-major [H, N, S*C] (the default ln_vg's v, one saturating cast in the drain; no y)
 torch::Tensor ln_vg_f8(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wv, double eps, double qv, int64_t ctas) {
   using namespace lv;
   TORCH_CHECK(m.is_cuda() && m.scalar_type() == torch::kBFloat16 && m.is_contiguous() && m.dim() == 3 && m.size(2) == D, "m: [S, N, 64] bf16");
@@ -2986,8 +2994,8 @@ static std::vector<torch::Tensor> pair_bwd_n_launch(const torch::Tensor& z, cons
   return {dz, dWb, dg};
 }
 
-// z [N, N, d_pair] bf16, w16 [H, N, N] bf16 (the forward's softmax), dw [H, N, N] fp32 or bf16 -> (dz, dWb [H, d_pair], dgamma); d_pair 64 / 128 on
-// pair_bwd_sm100, 256 / 384 / 512 on pair_bwd_w_sm100
+// z [N, N, d_pair] bf16, w16 [H, N, N] bf16 (the forward's softmax), dw [H, N, N] fp32 or bf16 -> (dz, dWb [H, d_pair], dgamma); d_pair 64
+// / 128 on pair_bwd_sm100, 256 / 384 / 512 on pair_bwd_w_sm100
 std::vector<torch::Tensor> pair_bwd(torch::Tensor z, torch::Tensor w16, torch::Tensor dw, torch::Tensor lnw, double eps, torch::Tensor wb,
                                     int64_t wb_bf16, int64_t ln_bf16) {
   TORCH_CHECK(z.is_contiguous() && z.scalar_type() == torch::kBFloat16 && z.dim() == 3 && z.size(0) == z.size(1), "z: [N, N, d_pair] bf16");

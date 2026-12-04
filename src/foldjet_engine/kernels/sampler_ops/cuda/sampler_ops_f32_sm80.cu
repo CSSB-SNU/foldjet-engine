@@ -1,6 +1,8 @@
-// sampler_ops_f32_sm80.cu -- the encoder pooling (PoolAtoms) on fp32 atom features: A100 (sm_80) and RTX 5090 (sm_120a). The same statement as the bf16 kernels of
-// sampler_ops.cu:  out[s, t] = sum_a m[t, a] relu(g[t, a] x[s, idx[t, a]]) / max(sum_a m[t, a], 1e-10)  (fp32 sums in atom order), and its gradient wrt x
-// (a gather over the slots sorted by row, as pool_atoms_bwd_k; ``pool_atoms_prep`` of the bf16 extension makes the slots' key and weight).
+// sampler_ops_f32_sm80.cu -- the encoder pooling (PoolAtoms) on fp32 atom features:
+// A100 (sm_80) and RTX 5090 (sm_120a). The same statement as the bf16 kernels of
+// sampler_ops.cu:  out[s, t] = sum_a m[t, a] relu(g[t, a] x[s, idx[t, a]]) / max(sum_a m[t, a], 1e-10)  (fp32 sums in atom order), and its
+// gradient wrt x (a gather over the slots sorted by row, as pool_atoms_bwd_k; ``pool_atoms_prep`` of the bf16 extension makes the slots'
+// key and weight).
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
@@ -33,7 +35,8 @@ int code_of(const at::Tensor& t) {
 
 constexpr int NO_ROW = INT_MIN;
 
-// grid (T, S), block ceil(C / 4 / 32) * 32 threads: a thread owns 4 consecutive channels. The atoms' (mask, row) are read one per lane and handed to the warp by shuffles.
+// grid (T, S), block ceil(C / 4 / 32) * 32 threads: a thread owns 4 consecutive channels.
+// The atoms' (mask, row) are read one per lane and handed to the warp by shuffles.
 __global__ void pool_f32_k(const float* __restrict__ x, const void* idx, int ic, const void* gm, int gc, const void* am, int mc, float* out, int atoms, int tokens,
                            int rows, int channels) {
   const int t = blockIdx.x, s = blockIdx.y, c = threadIdx.x * 4, lane = threadIdx.x & 31;
@@ -81,7 +84,8 @@ __global__ void pool_f32_k(const float* __restrict__ x, const void* idx, int ic,
 
 constexpr int BWD_ROWS = 8, BWD_SAMPLES = 8;
 
-// the SM count by the attribute query (torch's cudaDeviceProp can be laid out by another CUDA version than the toolkit nvcc compiles against)
+// the SM count by the attribute query (torch's cudaDeviceProp can be laid
+// out by another CUDA version than the toolkit nvcc compiles against)
 int sm_count() {
   int dev = 0, n = 0;
   C10_CUDA_CHECK(cudaGetDevice(&dev));

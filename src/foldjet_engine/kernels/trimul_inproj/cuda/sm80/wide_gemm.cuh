@@ -1,38 +1,42 @@
-// wide_gemm.cuh -- the bf16 tensor-core GEMM tile of the A100 "wide" TriMul path (any width D, either direction) and of the gated-projection ops.
+// wide_gemm.cuh -- the bf16 tensor-core GEMM tile of the A100 "wide" TriMul
+// path (any width D, either direction) and of the gated-projection ops.
 //
 //   C[m, n] = sum_k A[m, k] B[n, k]      bf16 x bf16 -> fp32 accumulate, one CTA tile BM x BN, BK = 32, a cp.async ring of ST stages
 //
-// The mainloop is the contraction kernel's (contract_sm80.cuh): ldmatrix fragments double-buffered across the k16 steps, one barrier per k-tile,
-// the next stage issued under the current MMAs.  What this adds over it: runtime leading dimensions, M / N bounds (zero-filled loads), a
-// 2 x 2 / 4 x 2 / ... warp grid, and a token permutation inside every m16 tile (RP) so that accumulator rows g8 and g8 + 8 are the ADJACENT tokens
-// 2 g8, 2 g8 + 1 (a thread's (c0, c2) / (c1, c3) are then the packed bf16 pairs of one channel's two neighbouring tokens: the transposing
-// epilogue stores need no shuffle).
+// The mainloop is the contraction kernel's (contract_sm80.cuh): ldmatrix fragments double-buffered across the k16 steps, one barrier per
+// k-tile, the next stage issued under the current MMAs.  What this adds over it: runtime leading dimensions, M / N bounds (zero-filled
+// loads), a 2 x 2 / 4 x 2 / ... warp grid, and a token permutation inside every m16 tile (RP) so that accumulator rows g8 and g8 + 8 are
+// the ADJACENT tokens 2 g8, 2 g8 + 1 (a thread's (c0, c2) / (c1, c3) are then the packed bf16 pairs of one channel's two neighbouring
+// tokens: the transposing epilogue stores need no shuffle).
 //
 // Operand layouts (bf16):
-//   A: AM = false  A[m][k] at A[m * lda + k]      (K-major rows: ldmatrix)          AM = true  A[m][k] at A[k * lda + m]  (M-major: ldmatrix.trans)
+//   A: AM = false  A[m][k] at A[m * lda + k]      (K-major rows: ldmatrix)          AM = true  A[m][k] at A[k * lda + m]  (M-major:
+//                                                                                   ldmatrix.trans)
 //   B: always K-major rows B[n][k] at B[n * ldb + k] (the weights, [out, in])
-// Shared tiles: K-major 64-B rows (granule c of row r at c ^ ((r >> 1) & 3)), M-major rows of BM * 2 bytes (granule c at c ^ (r & 7)): the eight
-// rows of an ldmatrix land in eight distinct 16-B bank groups.
+// Shared tiles: K-major 64-B rows (granule c of row r at c ^ ((r >> 1) & 3)), M-major rows of BM * 2 bytes (granule c at c ^ (r & 7)): the
+// eight rows of an ldmatrix land in eight distinct 16-B bank groups.
 #pragma once
 #include "sm80_common.cuh"
 
 namespace a100 {
 
-// K-major tile (64-B rows, 4 granules): a pair of rows is one 128-B unit whose eight granules are permuted by (row >> 1) & 7.  Both the eight
-// consecutive rows of an ldmatrix and the eight rows 2 k + b of the token-permuted (RP) fragment read land in eight distinct 16-B bank groups.
+// K-major tile (64-B rows, 4 granules): a pair of rows is one 128-B unit whose eight granules are permuted by (row >> 1) & 7.  Both the
+// eight consecutive rows of an ldmatrix and the eight rows 2 k + b of the token-permuted (RP) fragment read land in eight distinct 16-B
+// bank groups.
 DEVI uint32_t wkmaj(uint32_t row, uint32_t c) { return (row >> 1) * 128 + ((((row & 1u) * 4u + c) ^ ((row >> 1) & 7u)) << 4); }
 template <int BM> DEVI uint32_t wmmaj(uint32_t row, uint32_t c) { return row * (BM * 2) + ((c ^ (row & 7u)) << 4); }
 
 struct GemmOps {
   const __nv_bfloat16* A;  size_t lda;  int i0, Mlim;      // tile origin (rows of C) and the number of valid rows
   const __nv_bfloat16* B;  size_t ldb;  int j0, Nlim;      // tile origin (columns of C = rows of B) and the number of valid columns
-  int rstep = 1, estep = 0;   // token-row strides of the A tile (run_fast, K-major A): tile row rb sits rstep rows after row rb - 1, the granule step e estep rows (0 = the default NTHR / 4); k1w E8 reads
-                              // a tile of 4 columns x 32 rows of the pair (rstep = L, estep = 1) so the plane stores come out transposed
+  int rstep = 1, estep = 0;   // token-row strides of the A tile (run_fast, K-major A): tile row rb sits rstep rows after row rb - 1, the
+                              // granule step e estep rows (0 = the default NTHR / 4); k1w E8 reads a tile of 4 columns x 32 rows of the
+                              // pair (rstep = L, estep = 1) so the plane stores come out transposed
 };
 
-// A hook adds work to the ring: ``load(stage_base, k-tile)`` issues extra cp.async (EXTRA bytes of shared memory per stage, after the A and B tiles) and
-// ``transform(stage_base)`` runs on this thread's own granules once its loads of the stage have landed, before the barrier that publishes the stage (the gated
-// projections turn a (gate, value) pair of tiles into the A tile there).  NoHook is the plain GEMM.
+// A hook adds work to the ring: ``load(stage_base, k-tile)`` issues extra cp.async (EXTRA bytes of shared memory per stage, after the A and
+// B tiles) and ``transform(stage_base)`` runs on this thread's own granules once its loads of the stage have landed, before the barrier
+// that publishes the stage (the gated projections turn a (gate, value) pair of tiles into the A tile there).  NoHook is the plain GEMM.
 struct NoHook {
   DEVI void load(uint32_t, int) const {}
   DEVI void transform(uint32_t) const {}
@@ -87,7 +91,8 @@ struct WTile {
     }
   }
 
-  // acc = A B^T over nk k-tiles of 32; ends with every cp.async retired and every warp past the ring (the caller may reuse the shared memory)
+  // acc = A B^T over nk k-tiles of 32; ends with every cp.async retired
+  // and every warp past the ring (the caller may reuse the shared memory)
   template <class Hook = NoHook>
   DEVI void run(uint32_t s0, int nk, const GemmOps& o, const Hook& hook = Hook()) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -163,12 +168,13 @@ struct WTile {
     __syncthreads();
   }
 
-  // run() for tiles that need no bounds handling (Mlim a multiple of BM, Nlim of BN: the caller guarantees it) and no hook, with the addressing of the loop reduced to a few
-  // per-thread bases plus immediates.  run()'s generic code (a runtime predicate, a clamped 64-bit row product and a swizzle per granule, a modulo per stage) executes ~160
-  // integer instructions per warp and k-tile next to 64 HMMA; the in-order issue of those dependent chains is what starves the tensor pipe.  Here every smem offset of a
-  // thread's cp.async granules and ldmatrix fragments is linear in the granule index e / the m16 or n16 tile t (the swizzles XOR with bits that e and t do not touch: one
-  // row step of 16 is +1024 bytes of a K-major tile, one granule step is NTHR * 16 bytes), the global source of a k-tile is a base plus k-tile * stride, and the stage
-  // addresses rotate without a modulo.  Same MMAs in the same order as run(): bit-identical results.
+  // run() for tiles that need no bounds handling (Mlim a multiple of BM, Nlim of BN: the caller guarantees it) and no hook, with the
+  // addressing of the loop reduced to a few per-thread bases plus immediates.  run()'s generic code (a runtime predicate, a clamped 64-bit
+  // row product and a swizzle per granule, a modulo per stage) executes ~160 integer instructions per warp and k-tile next to 64 HMMA; the
+  // in-order issue of those dependent chains is what starves the tensor pipe.  Here every smem offset of a thread's cp.async granules and
+  // ldmatrix fragments is linear in the granule index e / the m16 or n16 tile t (the swizzles XOR with bits that e and t do not touch: one
+  // row step of 16 is +1024 bytes of a K-major tile, one granule step is NTHR * 16 bytes), the global source of a k-tile is a base plus
+  // k-tile * stride, and the stage addresses rotate without a modulo.  Same MMAs in the same order as run(): bit-identical results.
   template <class Hook = NoHook>
   DEVI void run_fast(uint32_t s0, int nk, const GemmOps& o, const Hook& hook = Hook()) {
     static_assert(NTHR % 64 == 0, "granule steps keep the swizzle's (row >> 1) & 7");
@@ -242,7 +248,8 @@ struct WTile {
     hook.transform(s0);                                                // stage 0
     __syncthreads();
     load_frags(0, rd, 0);
-    // as run(): at the last k16 step of k-tile kt stage kt + 1 must have landed and every warp be past stage kt - 1, so its slot takes stage kt + ST - 1
+    // as run(): at the last k16 step of k-tile kt stage kt + 1 must have landed
+    // and every warp be past stage kt - 1, so its slot takes stage kt + ST - 1
 #pragma unroll 1
     for (int kt = 0; kt < nk; ++kt) {
 #pragma unroll
@@ -267,10 +274,11 @@ struct WTile {
     __syncthreads();
   }
 
-  // ---- a whole operand pair issued ahead of its GEMM (a kernel with two GEMM phases issues the second phase's tiles before the first runs, so their global-memory
-  // latency passes under the first phase instead of between the phases): ``issue_all`` puts the nk k-tiles into nk consecutive stages at ``s`` as ONE commit group (the
-  // caller's later ``cp_async_wait`` calls retire it with the older groups); ``run_loaded`` is run_fast()'s MMA sequence over those stages once they have landed and a
-  // barrier has published them -- the same MMAs in the same order as run() / run_fast(): bit-identical accumulators.  No bounds handling (whole tiles, as run_fast).
+  // ---- a whole operand pair issued ahead of its GEMM (a kernel with two GEMM phases issues the second phase's tiles before the first
+  // runs, so their global-memory latency passes under the first phase instead of between the phases): ``issue_all`` puts the nk k-tiles
+  // into nk consecutive stages at ``s`` as ONE commit group (the caller's later ``cp_async_wait`` calls retire it with the older groups);
+  // ``run_loaded`` is run_fast()'s MMA sequence over those stages once they have landed and a barrier has published them -- the same MMAs
+  // in the same order as run() / run_fast(): bit-identical accumulators.  No bounds handling (whole tiles, as run_fast).
   DEVI void issue_all(uint32_t s, int nk, const GemmOps& o) const {
 #pragma unroll 1
     for (int kt = 0; kt < nk; ++kt) load_stage(s, kt, kt, o);
@@ -318,9 +326,10 @@ struct WTile {
   }
 };
 
-// ---- epilogue tiles: a [ROWS][COLS] bf16 tile is staged in shared memory (rows of COLS * 2 + 16 bytes: the words of one mma fragment row group land in 32
-// distinct banks) and leaves as 16-byte stores covering whole rows -- the scattered 4-byte fragment stores of a row-major output ran at a fraction of the
-// DRAM rate.  ``stage_word`` writes one fragment word (two adjacent columns of one row); ``tile_store16`` stores the tile (the caller brackets both with barriers).
+// ---- epilogue tiles: a [ROWS][COLS] bf16 tile is staged in shared memory (rows of COLS * 2 + 16 bytes: the words of one mma fragment row
+// group land in 32 distinct banks) and leaves as 16-byte stores covering whole rows -- the scattered 4-byte fragment stores of a row-major
+// output ran at a fraction of the DRAM rate.  ``stage_word`` writes one fragment word (two adjacent columns of one row); ``tile_store16``
+// stores the tile (the caller brackets both with barriers).
 DEVI void stage_word(uint32_t stg, int row, int col2, int cols, uint32_t w) { sts32(stg + row * (cols * 2 + 16) + col2 * 4, w); }
 template <int ROWS, int COLS, int NTHR>
 DEVI void tile_store16(uint32_t stg, __nv_bfloat16* dst, size_t ld, int rows_valid = ROWS) {

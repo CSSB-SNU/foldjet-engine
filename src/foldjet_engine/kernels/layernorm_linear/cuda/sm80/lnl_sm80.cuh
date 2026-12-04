@@ -1,13 +1,19 @@
-// lnl_sm80.cuh -- fused LayerNorm + projection to a few outputs on sm_80 (A100): out[r, h] = sum_c ((x[r, c] - mean_r) rstd_r gamma_c) W[h, c], h < nh <= 16, over rows of D channels
-// (D = 16 or a multiple of 64 up to 512), bf16 in / bf16 out, fp32 statistics and accumulation.  The LayerNorm has no beta and the Linear no bias (ops.layer_norm_linear).
+// lnl_sm80.cuh -- fused LayerNorm + projection to a few outputs on sm_80 (A100): out[r, h] = sum_c ((x[r, c] - mean_r) rstd_r gamma_c) W[h,
+// c], h < nh <= 16, over rows of D channels (D = 16 or a multiple of 64 up to 512), bf16 in / bf16 out, fp32 statistics and accumulation.
+// The LayerNorm has no beta and the Linear no bias (ops.layer_norm_linear).
 //
-//   forward   one warp per tile of 16 rows: the rows go from global memory straight into the A fragments of mma.sync (a lane of a quad owns CW consecutive channels of each
-//             32-channel group, so every load is 16 bytes), the statistics are quad shuffles on the registers, n = bf16((x - mean) rstd gamma) is the mma operand, W^T is the B
-//             operand from shared memory.  Training also writes (mean, rstd) and u = the fp32 result before rounding (the backward's row sums).
+//   forward   one warp per tile of 16 rows: the rows go from global memory straight into the A fragments of mma.sync (a lane of a quad owns
+//             CW consecutive channels of each
+//             32-channel group, so every load is 16 bytes), the statistics are quad shuffles on the registers, n = bf16((x - mean) rstd
+//             gamma) is the mma operand, W^T is the B
+//             operand from shared memory.  Training also writes (mean, rstd) and u = the fp32 result before rounding (the backward's row
+//             sums).
 //   backward  one warp per (slice of 64 channels, tile of 16 rows), everything slice-local given the saved statistics:
 //                 dxn = dout W         (mma: A = dout [16 rows x 16 heads], B = W [16 heads x channels], the B fragments stay in registers)
-//                 dx  = rstd (dxn gamma - s1 / D - xhat s2 / D)    s1 = dout . (W gamma), s2 = dout . u  (the row sums over the channels are row sums over the heads)
-//                 Gn += dout^T xhat    (mma over the rows: the xhat words are transposed with movmatrix)    dW = Gn gamma,  dgamma = sum_h W Gn
+//                 dx  = rstd (dxn gamma - s1 / D - xhat s2 / D)    s1 = dout . (W gamma), s2 = dout . u  (the row sums over the channels
+//                                                                  are row sums over the heads)
+//                 Gn += dout^T xhat    (mma over the rows: the xhat words are transposed with movmatrix)
+//                   dW = Gn gamma,  dgamma = sum_h W Gn
 //             The Gn accumulators of a warp are written once as partials; ``lnl_finalize`` sums them in a fixed order.
 #pragma once
 #include <cuda_bf16.h>
@@ -41,7 +47,8 @@ DEVI void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t 
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// the transpose of the 8x8 bf16 matrix held in the usual fragment layout (lane = 4 row + col pair): the lane (g, q) receives rows 2q, 2q + 1 of column g of the input
+// the transpose of the 8x8 bf16 matrix held in the usual fragment layout (lane = 4
+// row + col pair): the lane (g, q) receives rows 2q, 2q + 1 of column g of the input
 DEVI uint32_t movmatrix_t(uint32_t a) {
   uint32_t d;
   asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(d) : "r"(a));
@@ -54,12 +61,13 @@ DEVI float quad_sum(float v) {
   return v;
 }
 
-// byte offset of 16-byte chunk `chunk` of row `row` of a table with rows of `rowb` bytes (a multiple of 128): the chunk index is XOR-ed with 4 on odd rows, so the two rows x four
-// chunks a quarter warp reads per fragment load fall in 8 different bank groups
+// byte offset of 16-byte chunk `chunk` of row `row` of a table with rows of `rowb` bytes (a multiple of 128): the chunk index is XOR-ed
+// with 4 on odd rows, so the two rows x four chunks a quarter warp reads per fragment load fall in 8 different bank groups
 template <int ROWB>
 DEVI uint32_t woff(uint32_t row, uint32_t chunk) { return row * ROWB + ((chunk ^ ((row & 1u) << 2)) << 4); }
 
-// how a row of D channels is spread over the 4 lanes of a quad: CW consecutive channels per lane and 32-channel (CW = 8) or 16-channel (CW = 4) group
+// how a row of D channels is spread over the 4 lanes of a quad: CW consecutive
+// channels per lane and 32-channel (CW = 8) or 16-channel (CW = 4) group
 template <int D>
 struct Row {
   static_assert(D == 16 || (D % 64 == 0 && D <= 512), "D");
@@ -92,7 +100,7 @@ struct Chunk<4> {
   static DEVI T make(uint32_t a, uint32_t b, uint32_t, uint32_t) { return make_uint2(a, b); }
 };
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------------- forward
+// --------------------------------------------------------------------------------------------------------------------------------  forward
 struct FwdParams {
   const __nv_bfloat16* x;       // [M][D]
   const __nv_bfloat16* w;       // [nh][D]
@@ -226,7 +234,7 @@ __global__ void __launch_bounds__(G::NTHR, 1) lnl_fwd_kernel(const FwdParams p) 
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------------ backward
+// -------------------------------------------------------------------------------------------------------------------------------  backward
 struct BwdParams {
   const __nv_bfloat16* x;       // [M][D]
   const __nv_bfloat16* w;       // [nh][D]
@@ -255,7 +263,8 @@ struct BwdShape {
   static constexpr int DOUT_B = 16 * 16 * 2, U_B = 16 * 16 * 4, ST_B = 16 * 8, BUF = DOUT_B + U_B + ST_B;
   static constexpr int WG_B = 16 * 4;                          // W gamma row sums (fp32, 16 entries)
   static constexpr int STAGE_B = NW * 2 * BUF + WG_B;
-  static constexpr int RED_B = RP * 16 * D * 4;                // the CTA's partial sums [RP][nh][D] (nh <= 16), in the staging memory after the loop
+  static constexpr int RED_B = RP * 16 * D * 4;                // the CTA's partial sums [RP][nh][D] (nh <=
+                                                               // 16), in the staging memory after the loop
   static constexpr int SMEM = STAGE_B > RED_B ? STAGE_B : RED_B;
 };
 
@@ -315,8 +324,9 @@ __global__ void __launch_bounds__(BwdShape<D>::NTHR, 1) lnl_bwd_kernel(const Bwd
     const uint32_t buf = mybuf + which * S::BUF;
     const long long r0 = tile * 16;
     const bool live = tile < ntile;
-    // dout: 16 rows x nh bf16 = 2 nh chunks of 16 bytes, rows r0 ..; the zero-padded tile is [16][16] (row stride 32 bytes): copy row-wise 16-byte pieces is not aligned for odd nh, so
-    // the tile is gathered by the compute loop from the contiguous copy at offset 0 (row stride nh * 2 bytes)
+    // dout: 16 rows x nh bf16 = 2 nh chunks of 16 bytes, rows r0 ..; the zero-padded tile is [16][16] (row stride 32 bytes): copy row-wise
+    // 16-byte pieces is not aligned for odd nh, so the tile is gathered by the compute loop from the contiguous copy at offset 0 (row
+    // stride nh * 2 bytes)
     for (int c = lane; c < 2 * nh; c += 32) {
       const long long e0 = r0 * nh + (long long)c * 8;                 // first element of the chunk
       const uint32_t bytes = (live && e0 < p.M * nh) ? (uint32_t)mn64(16, (p.M * nh - e0) * 2) : 0u;
@@ -360,7 +370,8 @@ __global__ void __launch_bounds__(BwdShape<D>::NTHR, 1) lnl_bwd_kernel(const Bwd
     const float2* stsm = reinterpret_cast<const float2*>(bptr + S::DOUT_B + S::U_B);               // [16] (mean, rstd)
     const long long r0 = tile * 16;
 
-    // the dout fragments: A[m = row][k = head] for dxn (rows g8 / g8 + 8, heads 2 q4, 2 q4 + 1 | + 8) and A'[m = head][k = row] for dW (heads g8 / g8 + 8, rows 2 q4, 2 q4 + 1 | + 8)
+    // the dout fragments: A[m = row][k = head] for dxn (rows g8 / g8 + 8, heads 2 q4, 2 q4 + 1
+    // | + 8) and A'[m = head][k = row] for dW (heads g8 / g8 + 8, rows 2 q4, 2 q4 + 1 | + 8)
     auto dv = [&](int row, int h) -> unsigned short { return (row < 16 && h < nh) ? __bfloat16_as_ushort(dsm[row * nh + h]) : (unsigned short)0; };
     uint32_t ad[4], at[4];
     ad[0] = (uint32_t)dv(g8, 2 * q4) | ((uint32_t)dv(g8, 2 * q4 + 1) << 16);
@@ -400,7 +411,8 @@ __global__ void __launch_bounds__(BwdShape<D>::NTHR, 1) lnl_bwd_kernel(const Bwd
         accx[j][0] = accx[j][1] = accx[j][2] = accx[j][3] = 0.f;
         mma16816(accx[j], ad, bw[gr][j][0], bw[gr][j][1]);
       }
-      uint32_t xw[2][CW / 2];                                                  // the lane's x as bf16 pairs, then xhat (bf16) for the dW mma
+      uint32_t xw[2][CW / 2];                                                  // the lane's x as bf16 pairs, then
+                                                                               // xhat (bf16) for the dW mma
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh)
 #pragma unroll
@@ -411,7 +423,8 @@ __global__ void __launch_bounds__(BwdShape<D>::NTHR, 1) lnl_bwd_kernel(const Bwd
         const float2 st = stsm[g8 + 8 * hh];
         const float mean = st.x, rstd = st.y;
 #pragma unroll
-        for (int i = 0; i < CW / 2; ++i) {                                     // word i = channels 2 i, 2 i + 1 of the lane's CW: n tile j = i, columns e = 0, 1
+        for (int i = 0; i < CW / 2; ++i) {                                     // word i = channels 2 i, 2 i + 1 of the
+                                                                               // lane's CW: n tile j = i, columns e = 0, 1
           const float x0 = bf16lo(xw[hh][i]), x1 = bf16hi(xw[hh][i]);
           const float h0 = (x0 - mean) * rstd, h1 = (x1 - mean) * rstd;
           xh[hh][i] = pack_bf16(h0, h1);
@@ -421,7 +434,8 @@ __global__ void __launch_bounds__(BwdShape<D>::NTHR, 1) lnl_bwd_kernel(const Bwd
         const long long row = r0 + g8 + 8 * hh;
         if (row < p.M) C::st(p.dx + (size_t)row * D + slice * S::SWC + gr * R::GW + q4 * CW, C::make(out[hh][0], out[hh][1], CW == 8 ? out[hh][CW / 2 - 2] : 0u, CW == 8 ? out[hh][CW / 2 - 1] : 0u));
       }
-      // Gn[h][c] += sum_rows dout[row][h] xhat[row][c]: B'[k = rows][n = channel slot] = movmatrix of the lane's word i (rows g8 | g8 + 8 -> k 0..7 | 8..15)
+      // Gn[h][c] += sum_rows dout[row][h] xhat[row][c]: B'[k = rows][n = channel
+      // slot] = movmatrix of the lane's word i (rows g8 | g8 + 8 -> k 0..7 | 8..15)
 #pragma unroll
       for (int j = 0; j < NJ; ++j) mma16816(accw[gr][j], at, movmatrix_t(xh[0][j]), movmatrix_t(xh[1][j]));
     }
@@ -429,9 +443,11 @@ __global__ void __launch_bounds__(BwdShape<D>::NTHR, 1) lnl_bwd_kernel(const Bwd
     cur ^= 1;
   }
   cp_async_wait<0>();
-  __syncthreads();                                                 // every warp is done with its staging buffers: the shared memory now holds the CTA's partial sums
+  __syncthreads();                                                 // every warp is done with its staging buffers: the
+                                                                   // shared memory now holds the CTA's partial sums
 
-  // the partial Gn of every warp, [rp][h][channel] (lane: h = g8, g8 + 8; channels base + CW q4 + 2 j + e), then one partial row per CTA: the sum over the row partitions in order
+  // the partial Gn of every warp, [rp][h][channel] (lane: h = g8, g8 + 8; channels base + CW
+  // q4 + 2 j + e), then one partial row per CTA: the sum over the row partitions in order
   float* red = reinterpret_cast<float*>(smem_raw);
 #pragma unroll
   for (int gr = 0; gr < GR; ++gr)
@@ -451,8 +467,9 @@ __global__ void __launch_bounds__(BwdShape<D>::NTHR, 1) lnl_bwd_kernel(const Bwd
   }
 }
 
-// Gn[h][c] = the sum of the P partials in order, dW[h][c] = gamma_c Gn[h][c] (bf16); then dgamma_c = sum_h W[h][c] Gn[h][c] (the LayerNorm scale's dtype).  Two small launches:
-// one thread per (h, c) for the first (the partials are read coalesced along c), one thread per channel for the second.
+// Gn[h][c] = the sum of the P partials in order, dW[h][c] = gamma_c Gn[h][c] (bf16); then dgamma_c = sum_h W[h][c] Gn[h][c] (the LayerNorm
+// scale's dtype).  Two small launches: one thread per (h, c) for the first (the partials are read coalesced along c), one thread per
+// channel for the second.
 struct FinParams {
   const float* part;            // [P][nh][D]
   float* gn;                    // [nh][D]

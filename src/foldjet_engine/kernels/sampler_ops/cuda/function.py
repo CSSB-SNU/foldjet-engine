@@ -153,7 +153,7 @@ class _PoolAtomsCuda(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, idx, gather_mask, atom_mask):
-        if _b200(x):  # 2026-11-17: the sort-free backward (sampler_ops_sm100.cu)
+        if _b200(x):  # the sort-free backward (sampler_ops_sm100.cu)
             out, count = _pool_atoms_train_op(x, idx, gather_mask, atom_mask)
             ctx.save_for_backward(x, idx, gather_mask, atom_mask, count)
             return out

@@ -33,7 +33,8 @@ constexpr int THREADS = 512;
 #define FIN_ILP 4
 #endif
 constexpr int TB = BR * 128;                              // one bf16 k-block of a tile: 64 rows x 128 B
-constexpr int SET = 65536;                                // per buffer set: X (y) 16 KB | D (dq2 -> dffn) 16 KB | P (fp32 partials) 32 KB; X|D -> fp32 dy
+constexpr int SET = 65536;                                // per buffer set: X (y) 16 KB | D (dq2 -> dffn)
+                                                          // 16 KB | P (fp32 partials) 32 KB; X|D -> fp32 dy
 constexpr int SSET = 0, SW = 2 * SET, SEND = SW + NST * 16384;
 constexpr int NBAR = 10 + 2 * NST;
 constexpr int BYTES = SEND + NBAR * 8;
@@ -128,7 +129,8 @@ __global__ void __launch_bounds__(THREADS, 1) ffn_bwd_kernel(Args args, const __
   };
   if (wgi == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 " PROD_REGS ";\n" ::: "memory");
-    if (warp >= 2) {                                       // pass A (warps 2, 3: 32 rows each): dffn = rn(dq2 * rn(gate_f)) -> D (in place) and global
+    if (warp >= 2) {                                       // pass A (warps 2, 3: 32 rows each): dffn =
+                                                           // rn(dq2 * rn(gate_f)) -> D (in place) and global
       const int c0 = lane * 4;
       for (int T = 0; T < ntT; ++T) {
         int b, a0, s0; coords(blockIdx.x + T * gridDim.x, b, a0, s0);
@@ -210,7 +212,8 @@ __global__ void __launch_bounds__(THREADS, 1) ffn_bwd_kernel(Args args, const __
       const int st = T & 1;
       unsigned char* sX = smem + SSET + st * SET;
       unsigned char* sD = sX + 2 * TB;
-      unsigned char* sStg = sX + 4 * TB;                   // the set's partials region is free while its tile is in the GEMMs: [da|db|h] staging x 2
+      unsigned char* sStg = sX + 4 * TB;                   // the set's partials region is free while its
+                                                           // tile is in the GEMMs: [da|db|h] staging x 2
       tma::wait(afull + st, (T >> 1) & 1);
       auto grow = [&](int rl, bool& ok) {
         const long a = a0 + rl / AT, s = s0 + rl % AT;
@@ -282,7 +285,8 @@ __global__ void __launch_bounds__(THREADS, 1) ffn_bwd_kernel(Args args, const __
           }
         }
         wg::commit();
-        {                                                  // [da_j | db_j | h_j] -> staging slot j & 1 -> TMA stores (clipped at the tensor edges)
+        {                                                  // [da_j | db_j | h_j] -> staging slot j & 1
+                                                           // -> TMA stores (clipped at the tensor edges)
           unsigned char* stg = sStg + (j & 1) * 12288;
           if (tq == 0 && j >= 2) tma::store_wait_read<1>();
           if (j == 0 && T >= 2) tma::wait(pfree + st, ((T >> 1) - 1) & 1);   // the row warpgroup is done with the previous tile's partials
@@ -441,7 +445,8 @@ PFN_cuTensorMapEncodeTiled_v12000 tma_encode() {
   }
   return fn;
 }
-CUtensorMap map2d(const torch::Tensor& t, uint64_t rows, uint64_t cols, uint32_t brows) {   // [rows][cols] bf16 -> box (64 cols, brows rows)
+CUtensorMap map2d(const torch::Tensor& t, uint64_t rows, uint64_t cols, uint32_t brows) {   // [rows][cols] bf16 -> box
+                                                                                            // (64 cols, brows rows)
   alignas(64) CUtensorMap m{};
   uint64_t gdim[2] = {cols, rows}; uint64_t gstride[1] = {cols * 2};
   uint32_t bdim[2] = {64, brows}; uint32_t estride[2] = {1, 1};

@@ -140,7 +140,8 @@ def test_parallel_schedule_takes_expand_only() -> None:
     assert 0 < rel < 0.12, rel
 
 
-# --- Chai-1's option block (parallel attention / transition, identity AdaLN, no gating query): expand / out / squeeze, never qkvg ----------------
+# --- Chai-1's option block (parallel attention / transition, identity AdaLN,
+# no gating query): expand / out / squeeze, never qkvg ----------------
 
 
 def test_active_placements_of_the_chai1_block() -> None:
@@ -229,7 +230,8 @@ def test_chai1_parallel_rows_kernel_matches_reference() -> None:
     F.ext().adaln_in_rows_cf_par_q8(xin, G, r1, b1, b2, c, stats, out, out8, s, 0.1, 1e-5, False, False)
     assert torch.equal(out, ref1)
     amax = None
-    # the e4m3 image of the fp32 AdaLN row: within one e4m3 rounding of the bf16 row (itself within one bf16 rounding), scale = row max / 448
+    # the e4m3 image of the fp32 AdaLN row: within one e4m3 rounding of the
+    # bf16 row (itself within one bf16 rounding), scale = row max / 448
     deq = out8.float() * s
     amax = ref2.float().abs().amax(1, keepdim=True)
     torch.testing.assert_close(s, amax / 448.0, rtol=1e-2, atol=0)
@@ -268,7 +270,8 @@ def test_gemm_swiglu_f8_up_matches_reference(M: int) -> None:
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
 def test_boltz2_expand_route_runs_and_is_close() -> None:
     """Boltz-2's block takes the e4m3 expand (it was refused: ``plain`` is False with the up-gate): output differs from the bf16 route by
-    a few percent of the update; against the PyTorch fp64 reference (random weights) the e4m3 expand costs about what it costs the AF3-family blocks (docs/fp8.md "Token DiT": expand 5.4 % of the update) and the bf16 route stays under 1 %."""
+    a few percent of the update; against the PyTorch fp64 reference (random weights) the e4m3 expand costs about what it costs the
+    AF3-family blocks (docs/fp8.md "Token DiT": expand 5.4 % of the update) and the bf16 route stays under 1 %."""
     m = _master_boltz2()
     g = torch.Generator(device="cuda").manual_seed(1)
     inputs = m.make_inputs(length=384, samples=5, depth=None, dtype=torch.bfloat16, device="cuda", generator=g)

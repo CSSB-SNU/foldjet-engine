@@ -1,4 +1,5 @@
-// ops.cu -- torch bindings of the A100 (sm_80) MPNN edge kernels, on the current CUDA stream.  Built once by ``cuda/sm80.py`` (``load_extension``), never at import.
+// ops.cu -- torch bindings of the A100 (sm_80) MPNN edge kernels, on the current CUDA
+// stream.  Built once by ``cuda/sm80.py`` (``load_extension``), never at import.
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -31,7 +32,8 @@ void set_smem(K kernel, int bytes) {
 template <class T> const T* cptr(const torch::Tensor& t) { return reinterpret_cast<const T*>(t.data_ptr()); }
 template <class T> T* mptr(torch::Tensor& t) { return reinterpret_cast<T*>(t.data_ptr()); }
 
-// fork / join events of the side stream of the backward (per thread and device, created once, never destroyed: the CUDA context may be gone when a thread exits)
+// fork / join events of the side stream of the backward (per thread and device,
+// created once, never destroyed: the CUDA context may be gone when a thread exits)
 at::cuda::CUDAEvent& side_event(int64_t device, int which) {
   static thread_local std::vector<at::cuda::CUDAEvent>* events = new std::vector<at::cuda::CUDAEvent>(64);
   return (*events)[(size_t)(device & 31) * 2 + which];
@@ -52,7 +54,8 @@ void check_act(const torch::Tensor& t, const char* name) {
 
 }  // namespace
 
-// ---- weights: layer l of the image is the matrix wl itself (forward image) or its transpose (trl: the backward image) -> (img uint8 [96 KiB], tab fp32 [512])
+// ---- weights: layer l of the image is the matrix wl itself (forward image) or
+// its transpose (trl: the backward image) -> (img uint8 [96 KiB], tab fp32 [512])
 std::vector<torch::Tensor> pack(bool tr0, bool tr1, bool tr2, torch::Tensor w0, torch::Tensor w1, torch::Tensor w2, torch::Tensor b2, torch::Tensor b3, torch::Tensor gamma, torch::Tensor beta) {
   const c10::cuda::CUDAGuard guard(w0.device());
   check_weight(w0, "w0"); check_weight(w1, "w1"); check_weight(w2, "w2");
@@ -73,7 +76,8 @@ std::vector<torch::Tensor> pack(bool tr0, bool tr1, bool tr2, torch::Tensor w0, 
   return {img, tab};
 }
 
-// ---- the edge tail forward: (out, act1, d1, act2, d2, values, stats, keep); everything after ``out`` is empty without ``save`` (keep: also without dropout)
+// ---- the edge tail forward: (out, act1, d1, act2, d2, values, stats, keep);
+// everything after ``out`` is empty without ``save`` (keep: also without dropout)
 #ifndef MPNN_FWD_NW
 #define MPNN_FWD_NW 12
 #endif
@@ -146,8 +150,10 @@ torch::Tensor dropout_mask(torch::Tensor seed, int64_t rows, double drop_p) {
   return mask;
 }
 
-// ---- the edge tail backward (saveact policy): the chain kernel (LayerNorm / dropout backward + dX x 3), the weight-gradient kernel, the two reductions of G1 and the fixed-order sums
-//      -> (grad_edge, grad_query, grad_neighbor, dW1e, dW2, dW3, db2, db3, dgamma, dbeta); parameter gradients in the parameters' dtypes (bf16 or fp32)
+// ---- the edge tail backward (saveact policy): the chain kernel (LayerNorm / dropout backward
+// + dX x 3), the weight-gradient kernel, the two reductions of G1 and the fixed-order sums
+//      -> (grad_edge, grad_query, grad_neighbor, dW1e, dW2, dW3, db2, db3, dgamma, dbeta); parameter gradients in the parameters' dtypes
+//      (bf16 or fp32)
 constexpr int BWD_NW = 8;
 
 template <bool DROP>
@@ -177,8 +183,8 @@ std::vector<torch::Tensor> tail_bwd(torch::Tensor go, torch::Tensor edge, torch:
   auto f32 = go.options().dtype(at::kFloat);
   auto gedge = torch::empty_like(go);
 
-  // scratch, three allocations instead of nine (a host-side cost at small sizes): G3 | G2 | G1 (bf16), the fp32 partials (LayerNorm | weight gradients | bias column sums) and the integer
-  // work of the reverse graph (counts | fill cursors | offsets | row lists)
+  // scratch, three allocations instead of nine (a host-side cost at small sizes): G3 | G2 | G1 (bf16), the fp32 partials (LayerNorm |
+  // weight gradients | bias column sums) and the integer work of the reverse graph (counts | fill cursors | offsets | row lists)
   const int ntile = (int)((rows + 15) / 16);
   const int grid = std::max(1, std::min((ntile + BWD_NW - 1) / BWD_NW, nsm));
   const int stages_total = (int)((rows + 63) / 64);
@@ -219,9 +225,12 @@ std::vector<torch::Tensor> tail_bwd(torch::Tensor go, torch::Tensor edge, torch:
   dp.part = part_p; dp.csum = csum_p;
   set_smem(dw_kernel<false>, DW_SMEM_PLAIN);
 
-  // -- everything that does not need the weight gradients runs on a pool stream next to the weight-gradient kernel: the reverse graph (CSR: counts, offsets, row lists; it depends on idx
-  //    alone) and the two reductions of G1.  A weight-gradient CTA leaves 8 K of an SM's registers and half its shared memory free (a chain-kernel CTA leaves nothing), enough for these
-  //    small kernels (4-warp CTAs); the main stream goes on with the fixed-order sums and joins the side stream at the end.  The events are the fork / join edges of a CUDA graph capture too.
+  // -- everything that does not need the weight gradients runs on a pool stream next to the
+  // weight-gradient kernel: the reverse graph (CSR: counts, offsets, row lists; it depends on idx
+  //    alone) and the two reductions of G1.  A weight-gradient CTA leaves 8 K of an SM's registers and half its shared memory free (a
+  //    chain-kernel CTA leaves nothing), enough for these
+  //    small kernels (4-warp CTAs); the main stream goes on with the fixed-order sums and joins the side stream at the end.  The events are
+  //    the fork / join edges of a CUDA graph capture too.
   auto gnbr = torch::empty({nodes, D}, go.options()), gquery = torch::empty({groups, D}, go.options());
   auto dw1e = like_param(go, {D, D}, w_fp32), dw2 = like_param(go, {D, D}, w_fp32), dw3 = like_param(go, {D, D}, w_fp32);
   auto db2 = like_param(go, {D}, b_fp32), db3 = like_param(go, {D}, b_fp32);
@@ -240,7 +249,8 @@ std::vector<torch::Tensor> tail_bwd(torch::Tensor go, torch::Tensor edge, torch:
   forked.record(st);                                                  // the chain kernel (and the zero fill) are behind this point
   dw_kernel<false><<<3 * slabs, 256, DW_SMEM_PLAIN, st>>>(dp);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  dw_finalize_kernel<<<(((3 * D * D + 2 * D) / 4 + 255) / 256) + 8, 256, 0, st>>>(fp);       // region A blocks + 8 blocks (64 warps) for the LayerNorm partials
+  dw_finalize_kernel<<<(((3 * D * D + 2 * D) / 4 + 255) / 256) + 8, 256, 0, st>>>(fp);       // region A blocks + 8 blocks (64
+                                                                                             // warps) for the LayerNorm partials
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   forked.block(side);

@@ -1,8 +1,8 @@
-"""H100 TriangleAttention inference at d_pair 64, 32-channel heads, beyond the one-kernel bf16 front's length (``h100_sm90_generic.FRONT_Y16``):
-the fp16-exact fused front (``front_fused3_sm90.cu`` built with ``MW_F3_Y16``) replaces LayerNorm + cuBLAS fp16 GEMMs + bias kernel and
-its module output is BIT-IDENTICAL to the unfused route (starting / ending node, AF3's flip, RoseTTAFold3's biases, a key mask).
-``FRONT_Y16_SHORT`` (default off, labeled) also takes it below that length: bits move to the fp16 route's (bf16 y and W of the one-kernel
-front become fp16); against the fp32 PyTorch reference it must be no less accurate."""
+"""H100 TriangleAttention inference at d_pair 64, 32-channel heads, beyond the one-kernel bf16 front's length
+(``h100_sm90_generic.FRONT_Y16``): the fp16-exact fused front (``front_fused3_sm90.cu`` built with ``MW_F3_Y16``) replaces LayerNorm +
+cuBLAS fp16 GEMMs + bias kernel and its module output is BIT-IDENTICAL to the unfused route (starting / ending node, AF3's flip,
+RoseTTAFold3's biases, a key mask). ``FRONT_Y16_SHORT`` (default off, labeled) also takes it below that length: bits move to the fp16
+route's (bf16 y and W of the one-kernel front become fp16); against the fp32 PyTorch reference it must be no less accurate."""
 
 import copy
 

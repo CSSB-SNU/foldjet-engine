@@ -46,8 +46,10 @@ PLACES: frozenset[str] = _parse(_fp8_env("FOLDJET_ENGINE_TOKEN_DIT_FP8", "") or 
 #: e4m3 placement (expand / squeeze), ``declined`` = token transition calls with a transition placement in ``PLACES`` sent to the bf16 route
 #: (fp32, width, row gate); per placement the calls that took it (``qkvg`` / ``out``: attention calls).
 STATS = {"calls": 0, "declined": 0, "expand": 0, "qkvg": 0, "out": 0, "squeeze": 0}
-#: per placement, the fewest step rows M = A B L that take it (RTX 5090, same-process A-B, 6 rounds, docs/fp8.md "RTX 5090" token DiT): expand
-#: 1.04-1.27x and qkvg 1.11-1.18x already at M 640 / 768 (the smallest measured); squeeze 0.98-0.99 and out 0.98-0.99 at 640, 1.02-1.05 from 1280
+#: per placement, the fewest step rows M = A B L that take it (RTX 5090, same-process A-B, 6 rounds, docs/fp8.md "RTX 5090" token DiT):
+#: expand
+#: 1.04-1.27x and qkvg 1.11-1.18x already at M 640 / 768 (the smallest measured); squeeze 0.98-0.99 and out 0.98-0.99 at 640, 1.02-1.05 from
+#: 1280
 MIN_ROWS_PER: dict[str, int] = {"qkvg": 640, "expand": 640, "out": 1280, "squeeze": 1280}
 #: Boltz-2's up-gated expand (its own GEMM shape [a | b | u])
 MIN_ROWS_UP = 640

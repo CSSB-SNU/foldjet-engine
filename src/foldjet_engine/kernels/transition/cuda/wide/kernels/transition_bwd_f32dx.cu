@@ -1,4 +1,5 @@
-// transition_bwd_f32dx.cu -- the fp32 Transition backward's dgrad at D = 128 (hidden n D) as ONE fused sm_90a kernel, native TF32 tensor cores:
+// transition_bwd_f32dx.cu -- the fp32 Transition backward's dgrad at D =
+// 128 (hidden n D) as ONE fused sm_90a kernel, native TF32 tensor cores:
 //
 //   dh = dy Ws      a = xn Wa^T, b = xn Wb^T      sig = sigmoid(a)      h = a sig b      dA = dh b sig (1 + a (1 - sig))      dB = dh a sig
 //   d_xn = dA Wa + dB Wb      dx = rstd (gamma d_xn - xhat mean(gamma d_xn xhat) - mean(gamma d_xn)) + dy,   xhat = x rstd - c1
@@ -6,17 +7,17 @@
 // The DX role of the bf16 D = 128 backward (transition_fused_bwd_sm90a_kernel.cu) in TF32: a persistent CTA per 128-row tile, a producer
 // warpgroup (TMA) and two consumer warpgroups of 64 rows; the hidden chunks (HS = 32 units) stream through a two-slot weight ring, and per
 // chunk each warpgroup computes dh (RS: dy in A-fragment registers, loaded once per tile and rounded to nearest TF32), [a | b] (SS over the
-// resident xn tile), the SwiGLU backward in the accumulator registers, and accumulates d_xn with an RS m64n128 whose A fragments ARE the dA /
-// dB accumulators (rounded to TF32): d_xn never leaves registers; the LayerNorm backward, the residual and the dgamma / dbeta partials follow
-// in the same fragment layout. h and [dA | dB] are stored for the weight gradients (cuBLAS TF32 GEMMs, the bf16 wide builds' wgrad).
+// resident xn tile), the SwiGLU backward in the accumulator registers, and accumulates d_xn with an RS m64n128 whose A fragments ARE the dA
+// / dB accumulators (rounded to TF32): d_xn never leaves registers; the LayerNorm backward, the residual and the dgamma / dbeta partials
+// follow in the same fragment layout. h and [dA | dB] are stored for the weight gradients (cuBLAS TF32 GEMMs, the bf16 wide builds' wgrad).
 //
-// K order inside a k-step: a TF32 A fragment holds columns (q, q + 4) of each 8-wide k-step, the C fragment columns (2q, 2q + 1). Taking the
-// C fragment as the A fragment reads the k-step's columns in the order (0, 2, 4, 6, 1, 3, 5, 7); the B operands of the two RS products (Ws^T
-// over d, [Wa; Wb]^T over the hidden units) are stored with their K columns permuted the same way (fused_wide_sm90a._f32_bwd_forms), and dy
-// is read into the A fragments as (2q, 2q + 1) pairs.
+// K order inside a k-step: a TF32 A fragment holds columns (q, q + 4) of each 8-wide k-step, the C fragment columns (2q, 2q + 1). Taking
+// the C fragment as the A fragment reads the k-step's columns in the order (0, 2, 4, 6, 1, 3, 5, 7); the B operands of the two RS products
+// (Ws^T over d, [Wa; Wb]^T over the hidden units) are stored with their K columns permuted the same way (fused_wide_sm90a._f32_bwd_forms),
+// and dy is read into the A fragments as (2q, 2q + 1) pairs.
 //
-// dgamma / dbeta: each warp accumulates its own [2][D] fp32 row of `part` ([grid][8 warps][2][D]) across its tiles -- one owner per address,
-// a fixed order -- and `f32_part_reduce` sums the rows in a fixed order: replays are bit-identical.
+// dgamma / dbeta: each warp accumulates its own [2][D] fp32 row of `part` ([grid][8 warps][2][D]) across its tiles -- one owner per
+// address, a fixed order -- and `f32_part_reduce` sums the rows in a fixed order: replays are bit-identical.
 #pragma once
 #include "transition_fwd_f32io.cu"
 #include "../../generic_sm90a/wgmma_ops.cuh"
@@ -122,7 +123,8 @@ transition_bwd_f32dx(const __grid_constant__ CUtensorMap mxn, const __grid_const
   for (int i = 0; i < n_local; ++i) {
     const int r0 = (cta + i * ncta) * C::ROWS + 64 * cw + rf;   // global rows r0, r0 + 8
     const bool ok0 = r0 < M, ok1 = r0 + 8 < M;
-    // ---------------------------------------------------------------- dy -> TF32 A fragments (k-step ks: columns 8 ks + 2q, + 1 of rows r0, r0 + 8)
+    // ---------------------------------------------------------------- dy ->
+    // TF32 A fragments (k-step ks: columns 8 ks + 2q, + 1 of rows r0, r0 + 8)
     uint32_t fy[D / 8][4];
 #pragma unroll
     for (int ks = 0; ks < D / 8; ++ks) {
@@ -248,8 +250,8 @@ transition_bwd_f32dx(const __grid_constant__ CUtensorMap mxn, const __grid_const
   }
 }
 
-// dgamma / dbeta from the [rows][2][D] partials, summed in a fixed order: a block of 1024 threads per 32 output columns, 32 row groups (rows g,
-// g + 32, ...) then the 32 group sums in order
+// dgamma / dbeta from the [rows][2][D] partials, summed in a fixed order: a block of 1024 threads per 32 output columns, 32 row groups
+// (rows g, g + 32, ...) then the 32 group sums in order
 __global__ void __launch_bounds__(1024) f32_part_reduce(const float* __restrict__ part, float* __restrict__ dg, float* __restrict__ db, int rows, int D) {
   __shared__ float red[32][33];
   const int c = blockIdx.x * 32 + (threadIdx.x & 31), g = threadIdx.x >> 5;

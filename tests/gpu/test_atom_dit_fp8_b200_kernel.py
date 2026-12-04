@@ -1,4 +1,5 @@
-"""B200 atom DiT e4m3 row kernels (pre_fwd / post_fwd ``-DF8=1``) against an fp64 reference on random rows, next to the bf16 kernels (stress: scale 1e-3 .. 40, offset)."""
+"""B200 atom DiT e4m3 row kernels (pre_fwd / post_fwd ``-DF8=1``) against an fp64
+reference on random rows, next to the bf16 kernels (stress: scale 1e-3 .. 40, offset)."""
 
 import pytest
 import torch

@@ -1,9 +1,9 @@
 // epilogue_rows_sm120.cu -- the RTX 5090 (sm_120a) launcher of the OuterProductMean epilogue over a chunk of pair rows i (inference only).
 //
-// The grouped outer product O [(L 32), (L 32)] bf16 is 2 KiB a pair (14 GiB at L 2688, 18 GiB at L 3072): past L 2048 the 5090 forms it per chunk of rows,
-// O_c = A[:, i0 32 : i1 32]^T B [(ci 32), (L 32)], and runs this epilogue on it: the same kernel and schedule as ``epilogue`` (variant 0), the grid's i axis covering
-// the chunk's rows (the kernel's row index is local to the chunk: O, norm, residual and out point at the chunk's first row; the j extent is L).
-// The sm_80 sources are untouched (this file is built for sm_120a only).
+// The grouped outer product O [(L 32), (L 32)] bf16 is 2 KiB a pair (14 GiB at L 2688, 18 GiB at L 3072): past L 2048 the 5090 forms it per
+// chunk of rows, O_c = A[:, i0 32 : i1 32]^T B [(ci 32), (L 32)], and runs this epilogue on it: the same kernel and schedule as
+// ``epilogue`` (variant 0), the grid's i axis covering the chunk's rows (the kernel's row index is local to the chunk: O, norm, residual
+// and out point at the chunk's first row; the j extent is L). The sm_80 sources are untouched (this file is built for sm_120a only).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -30,8 +30,8 @@ template <int CZ, int NS, int NB> void launch_rows(const opm80::EpilogueParams& 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// O [rows 32, >= L 32] bf16 (row stride O.stride(0)), norm fp32 [rows, L] or empty, wo bf16 [CZ, 1024], bias fp32 [CZ], residual bf16 [rows, L, CZ] or empty,
-// out [rows, L, CZ] bf16; rows a multiple of 4.
+// O [rows 32, >= L 32] bf16 (row stride O.stride(0)), norm fp32 [rows, L] or empty, wo bf16 [CZ, 1024], bias fp32 [CZ], residual bf16
+// [rows, L, CZ] or empty, out [rows, L, CZ] bf16; rows a multiple of 4.
 void epilogue_rows(torch::Tensor O, torch::Tensor norm, double norm_const, torch::Tensor wo, torch::Tensor bias, torch::Tensor residual, torch::Tensor out,
                    int64_t norm_first, double norm_min, double norm_add) {
   TORCH_CHECK(O.is_cuda() && O.scalar_type() == at::kBFloat16 && O.dim() == 2 && O.stride(1) == 1 && O.stride(0) % 8 == 0, "O: bf16 [rows 32, L 32] rows");
@@ -50,7 +50,8 @@ void epilogue_rows(torch::Tensor O, torch::Tensor norm, double norm_const, torch
   p.ldo = O.stride(0); p.L = L; p.norm_const = (float)norm_const; p.norm_first = (int)norm_first; p.cz = CZ; p.ntile = 1;
   p.norm_min = (float)norm_min; p.norm_add = (float)norm_add;
   auto st = at::cuda::getCurrentCUDAStream();
-  if (CZ == 128 || CZ == 256 || CZ == 384 || CZ == 512) {  // epilogue's variant 0: column tiles of 128 channels on the d_pair 128 CTA, two per SM
+  if (CZ == 128 || CZ == 256 || CZ == 384 || CZ == 512) {  // epilogue's variant 0: column tiles of 128
+                                                           // channels on the d_pair 128 CTA, two per SM
     p.ntile = CZ / 128;
     launch_rows<128, 2, 2>(p, rows, st);
   } else {

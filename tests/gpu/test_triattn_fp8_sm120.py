@@ -1,6 +1,7 @@
-"""RTX 5090: the opt-in e4m3 TriAttn core (``sm120_fp8``: e4m3 V (and, on the fused d_pair-128 kind, e4m3 q / k) in the register-resident core, V / K quantisation pass,
-static per-head scales): accuracy against the float64 module next to the bf16 default's, route statistics and gates, saturation / rescale (eager redo, captured graph), graph
-replay == eager, masks, and the default route untouched with the switch off (bit for bit)."""
+"""RTX 5090: the opt-in e4m3 TriAttn core (``sm120_fp8``: e4m3 V (and, on the fused d_pair-128 kind, e4m3 q / k) in the register-resident
+core, V / K quantisation pass, static per-head scales): accuracy against the float64 module next to the bf16 default's, route statistics and
+gates, saturation / rescale (eager redo, captured graph), graph replay == eager,
+masks, and the default route untouched with the switch off (bit for bit)."""
 
 from __future__ import annotations
 
@@ -65,7 +66,8 @@ def _on(model="af3"):
 @pytest.mark.parametrize("n", [256, 512])
 @pytest.mark.parametrize("masked", [False, True])
 def test_accuracy_against_float64(f8, d, h, n, masked):
-    """update error < 8 % of the update and < 8x the bf16 default's (e4m3 P / V, plus e4m3 q / k on the d_pair-128 kind); no saturation, the route ran."""
+    """update error < 8 % of the update and < 8x the bf16 default's (e4m3 P / V,
+    plus e4m3 q / k on the d_pair-128 kind); no saturation, the route ran."""
     from foldjet_engine import fp8
 
     m = _make(d, h)
@@ -158,8 +160,8 @@ def test_gates_and_models(f8):
 
 
 def test_graph_equals_eager_and_saturation(f8):
-    """a captured graph (lazy guard) replays the eager bytes; a V scale made too small saturates: the flag is read by fp8.check(), the scale widened in place, the replay follows;
-    the eager guard (sync) redoes a saturating call."""
+    """a captured graph (lazy guard) replays the eager bytes; a V scale made too small saturates: the flag is read by fp8.check(), the scale
+    widened in place, the replay follows; the eager guard (sync) redoes a saturating call."""
     from foldjet_engine import fp8
 
     m = _make(128, 4)
@@ -224,7 +226,8 @@ def test_qk_saturation_drops_qk(f8):
 
 
 def test_pv_only_gate(f8):
-    """shipped setting (PV_ONLY off): only calls with e4m3 q / k take the e4m3 core; the unfused kind, QK off, and a site whose q / k saturated run the default core."""
+    """shipped setting (PV_ONLY off): only calls with e4m3 q / k take the e4m3 core;
+    the unfused kind, QK off, and a site whose q / k saturated run the default core."""
     from foldjet_engine import fp8
 
     f8.PV_ONLY = False
@@ -258,13 +261,14 @@ def test_pv_only_gate(f8):
     assert torch.isfinite(y0).all()
 
 
-#: every model of the whitelist plus two deliberately absent ones and no model (2026-11-23: the 5090 route honours fp8.TRIATTN_MODELS exactly)
+#: every model of the whitelist plus two deliberately absent ones and no model (the 5090 route honours fp8.TRIATTN_MODELS exactly)
 _MODELS = [None, "boltz2", "intellifold2", "af3", "protenix1", "opendde", "protenix2", "openfold3", "rosettafold3", "chai1"]
 
 
 def _expect(model, kind: str, pv_only: bool) -> tuple[bool, bool]:
-    """(the e4m3 core fires, with e4m3 q / k) for a 32-channel-head site of ``kind`` under ``model``, from the table alone: the kind listed for the model; q / k only on the fused
-    kind and only where the table has them; without q / k only with the PV-only switch (the 5090 gate). The d64 kind (64-channel heads) has no 5090 core."""
+    """(the e4m3 core fires, with e4m3 q / k) for a 32-channel-head site of ``kind`` under ``model``, from the table alone: the kind listed
+    for the model; q / k only on the fused kind and only where the table has them; without q / k only with the PV-only switch (the 5090
+    gate). The d64 kind (64-channel heads) has no 5090 core."""
     from foldjet_engine import fp8
 
     kinds, qk = fp8.triattn_for(model)
@@ -277,8 +281,9 @@ def _expect(model, kind: str, pv_only: bool) -> tuple[bool, bool]:
 @pytest.mark.parametrize("pv_only", [False, True], ids=["shipped", "pvonly"])
 @pytest.mark.parametrize("model", _MODELS, ids=[str(m) for m in _MODELS])
 def test_model_whitelist_table(f8, model, pv_only):
-    """fp8.enable("safe", model=m): the 5090 core fires exactly on the call-site kinds TRIATTN_MODELS lists for m (fused = d_pair 128 / 4 x 32, unfused = d_pair 256 / 8 x 32),
-    with e4m3 q / k exactly where the table has them; nothing for no model / an unlisted one; a 64-channel-head site (Chai-1 d64) never; disable() = nothing."""
+    """fp8.enable("safe", model=m): the 5090 core fires exactly on the call-site kinds TRIATTN_MODELS lists for m (fused = d_pair 128 / 4 x
+    32, unfused = d_pair 256 / 8 x 32), with e4m3 q / k exactly where the table has them; nothing for no model / an unlisted one; a
+    64-channel-head site (Chai-1 d64) never; disable() = nothing."""
     from foldjet_engine import fp8
 
     f8.PV_ONLY = pv_only
@@ -294,7 +299,8 @@ def test_model_whitelist_table(f8, model, pv_only):
         st = fp8.route_stats()["triattn"]
         fires, with_qk = _expect(model, kind, pv_only)
         assert (st["pv_front"] > 0, st.get("qk", 0) > 0) == (fires, with_qk), (model, kind, st)
-    # the d64 kind (64-channel heads, Chai-1): the 32-channel gate never takes them; the 64-channel core exactly where the table lists d64 (chai1), at L 512
+    # the d64 kind (64-channel heads, Chai-1): the 32-channel gate never takes
+    # them; the 64-channel core exactly where the table lists d64 (chai1), at L 512
     x = torch.empty(1, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         assert not f8.serves(x, 128, 2, 64, 1024)
@@ -311,7 +317,8 @@ def test_model_whitelist_table(f8, model, pv_only):
 
 
 def test_env_model_at_import():
-    """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=<m> (read at import): af3 fires the e4m3 q / k core at L640, boltz2 / no model do not (one fresh process each)."""
+    """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=<m> (read at import): af3 fires
+    the e4m3 q / k core at L640, boltz2 / no model do not (one fresh process each)."""
     import json
     import os
     import subprocess
@@ -339,7 +346,8 @@ def test_env_model_at_import():
 
 
 def test_late_qk_calibration(f8):
-    """a fused site calibrated while q / k was not wanted (QK off) takes its q / k scales on the first call with q / k wanted (no stale PV-only site)."""
+    """a fused site calibrated while q / k was not wanted (QK off) takes its q
+    / k scales on the first call with q / k wanted (no stale PV-only site)."""
     from foldjet_engine import fp8
 
     f8.MIN_L = 0
@@ -360,9 +368,10 @@ def test_late_qk_calibration(f8):
     assert site.qk and fp8.route_stats()["triattn"]["qk"] == 1
 
 
-# ---------------------------------------------------------------------------------------------------------------- 64-channel heads (kind d64)
-# Chai-1's trunk / confidence-head triangle attention (d_pair 256, 4 heads x 64 channels) on the RTX 5090 runs sm80_wide.variant_forward_ops; the e4m3 core of 64-channel heads
-# (sm120_fp8.serves_d64 / route(hd=64)) replaces its core + gate_rows when fp8.TRIATTN_MODELS turns the d64 kind on (FOLDJET_ENGINE_FP8_MODEL=chai1).
+# ---------------------------------------------------------------------------------------------------------------- 64-channel heads (kind
+# d64) Chai-1's trunk / confidence-head triangle attention (d_pair 256, 4 heads x 64 channels) on the RTX 5090 runs
+# sm80_wide.variant_forward_ops; the e4m3 core of 64-channel heads (sm120_fp8.serves_d64 / route(hd=64)) replaces its core + gate_rows when
+# fp8.TRIATTN_MODELS turns the d64 kind on (FOLDJET_ENGINE_FP8_MODEL=chai1).
 
 
 def _make_chai(model="chai1", starting=True, seed=1):
@@ -403,8 +412,8 @@ def _upd_err(y, y64, x):
 @pytest.mark.parametrize("starting", [True, False])
 @pytest.mark.parametrize("n", [256, 512])
 def test_d64_accuracy_against_float64(f8, model, starting, n):
-    """update error of the e4m3 P / V core of 64-channel heads (q / k bf16, as the H100 d64 route: rms 3.3-3.7 %, max 3.0-4.3 %): rms < 6 %, max < 8 %, < 8x the bf16 default's;
-    the route ran, nothing saturated."""
+    """update error of the e4m3 P / V core of 64-channel heads (q / k bf16, as the H100 d64 route: rms 3.3-3.7 %, max 3.0-4.3 %): rms < 6 %,
+    max < 8 %, < 8x the bf16 default's; the route ran, nothing saturated."""
     from foldjet_engine import fp8
 
     m, m64 = _make_chai(model, starting)
@@ -448,7 +457,8 @@ def test_d64_default_untouched_when_off(f8):
 
 
 def test_d64_gates_and_models(f8):
-    """below D64_MIN_L, a model without the d64 kind (af3, opendde, no model), training (grad): the default core; L % 128 != 0 refused by serves_d64."""
+    """below D64_MIN_L, a model without the d64 kind (af3, opendde, no model),
+    training (grad): the default core; L % 128 != 0 refused by serves_d64."""
     from foldjet_engine import fp8
 
     m, _ = _make_chai()
@@ -479,8 +489,8 @@ def test_d64_gates_and_models(f8):
 
 
 def test_d64_graph_equals_eager_and_saturation(f8):
-    """a captured graph (lazy guard) replays the eager bytes; a V scale made too small saturates inside the graph: fp8.check() flags it and widens the scale in place, the replay
-    follows; the eager sync guard redoes a saturating call."""
+    """a captured graph (lazy guard) replays the eager bytes; a V scale made too small saturates inside the graph: fp8.check() flags it and
+    widens the scale in place, the replay follows; the eager sync guard redoes a saturating call."""
     from foldjet_engine import fp8
 
     m, _ = _make_chai(starting=False)
@@ -542,7 +552,8 @@ def test_d64_capture_before_calibration_runs_default(f8):
 
 
 def test_d64_env_model_at_import():
-    """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=chai1 (read at import) turns the d64 core on exactly as on the H100; af3 / no model leave the Chai-1 module on the default core."""
+    """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=chai1 (read at import) turns the d64 core on exactly as on the H100; af3 / no model
+    leave the Chai-1 module on the default core."""
     import json
     import os
     import subprocess
@@ -570,7 +581,8 @@ def test_d64_env_model_at_import():
 
 
 def test_d64_env_model_at_import():
-    """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=chai1 (read at import, as on the H100) fires the 64-channel e4m3 core on Chai-1's trunk node at L 256; af3 / no model do not."""
+    """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=chai1 (read at import, as on the H100) fires the 64-channel e4m3 core on Chai-1's
+    trunk node at L 256; af3 / no model do not."""
     import json
     import os
     import subprocess

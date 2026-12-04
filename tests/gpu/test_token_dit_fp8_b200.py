@@ -1,5 +1,5 @@
-"""B200 token DiT e4m3 expand route (``conditioned_transition.cuda.token_dit_fp8_b200``, opt-in, default OFF): route on / off, accuracy against the fp64 gold next
-to the bf16 default route, saturation stress (input x 0.05 / x 20), graph == eager, route stats, row gate."""
+"""B200 token DiT e4m3 expand route (``conditioned_transition.cuda.token_dit_fp8_b200``, opt-in, default OFF): route on / off, accuracy
+against the fp64 gold next to the bf16 default route, saturation stress (input x 0.05 / x 20), graph == eager, route stats, row gate."""
 
 import copy
 import dataclasses
@@ -88,7 +88,8 @@ def test_route_accuracy_stress_and_stats(tmp_path, f8, module):
         assert torch.isfinite(y1).all()
         assert not torch.equal(y0, y1)  # the route took the e4m3 expand
         # the H100 route's figures: ~5.4 % update rms at input scale 1 (6.2 % Chai-1), diluted at x 20; the bf16 route 0.7 %
-        if scale == 20.0:  # the update is a few % of the stream here: judge form (max error over max |y64|) and rms within the H100 route's 9-13 %
+        # the update is a few % of the stream here: judge form (max error over max |y64|) and rms within the H100 route's 9-13 %
+        if scale == 20.0:
             assert e1[1] < 0.01 and e1[0] < 0.2, (scale, e0, e1)
         else:
             assert e1[0] < 0.09 and e1[1] < 0.15, (scale, e0, e1)
@@ -119,7 +120,8 @@ def test_rf3_row_gate_and_flag(f8, monkeypatch):
 
 
 def test_rf3_and_boltz2_up_gate_served(tmp_path, f8, monkeypatch):
-    """Agent E: Boltz-2's up-gate expand (tcgen05 ``gemm_swiglu_f8_up_sm100``) and RoseTTAFold3's ``rows_q8`` + expand are served with the expand placement."""
+    """Agent E: Boltz-2's up-gate expand (tcgen05 ``gemm_swiglu_f8_up_sm100``) and
+    RoseTTAFold3's ``rows_q8`` + expand are served with the expand placement."""
     for module in ("TokenDiTBoltz2", "TokenDiTRoseTTAFold3"):
         rig = Rig(_case(tmp_path, module, 384))
         f8.PLACES, f8.MIN_ROWS = frozenset(), 0

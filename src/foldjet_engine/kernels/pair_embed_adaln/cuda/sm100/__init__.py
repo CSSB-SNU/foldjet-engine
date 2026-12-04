@@ -1,4 +1,4 @@
-"""B200 (sm_100a) build and launch of the pair-embedding + adaptive-LayerNorm kernels (``pair_embed_adaln_sm100.cu``, 2026-11-16): the A100
+"""B200 (sm_100a) build and launch of the pair-embedding + adaptive-LayerNorm kernels (``pair_embed_adaln_sm100.cu``): the A100
 source ``sm80/pair_embed_adaln_sm80.cu`` (``sm90/pair_embed_adaln.cu`` compiled unchanged with the mma.sync forms of its wgmma helpers: legal
 on sm_100a) built for sm_100a, plus the backward with its table gradient on the B200 tensor cores (``backward_tc``: pair_embed_geom's
 ``pe_tbl_sm100.cuh``, tcgen05). The forward launcher is the H100 one bound to this build. Built on first use, never at import."""
@@ -91,7 +91,7 @@ def backward(tbl, lnw, lnb, gamma, bins, dout, nS, nX, eps1, eps2):
     return dtbl, dlw, dlb, dgamma, dbeta
 
 
-# ---- the B200 kernels (pe_adaln_sm100.cuh, 2026-11-17, round 3) ----------------------------------------------------------------------------
+# ---- the B200 kernels (pe_adaln_sm100.cuh) -----------------------------------------------------------------------------------------------
 #: forward: lanes a pair (8 / 16 / 32) and CTAs of 128 threads per SM at most (persistent warps)
 FWD_G, FWD_CPS = 16, 4
 #: backward rows: lanes a pair (16 / 32) and CTAs per SM (all samples of a launch share the card)
@@ -155,8 +155,8 @@ def backward_b200(tbl, lnw, lnb, gamma, bins, dout, nS, nX, eps1, eps2, g=None, 
     return dw, dlw, dlb, dgamma, dbeta
 
 
-#: inference from the LayerNorm statistics tables (pe_adaln_sm100.cuh fwd_s): lanes a pair (8 / 16), CTAs per SM. CPS 2 (2026-11-17,
-#: round 3 restart; measurer timing, S1 L128 / 256 / 384 fp32 eval): 16.3 / 28.6 / 49.1 us vs 18.3 / 34.7 / 51.1 at CPS 4 (a warp then has two
+#: inference from the LayerNorm statistics tables (pe_adaln_sm100.cuh fwd_s): lanes a pair (8 / 16), CTAs per SM. CPS 2 (measurer timing,
+#: S1 L128 / 256 / 384 fp32 eval): 16.3 / 28.6 / 49.1 us vs 18.3 / 34.7 / 51.1 at CPS 4 (a warp then has two
 #: chunks, so the next chunk's inputs and Gram entries are in flight); CPS 1 / 3 slower
 FWS_G, FWS_CPS = 8, 2
 STATS = True  # inference by fwd_s (False: the training forward without the codes; A/B)

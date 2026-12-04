@@ -1,8 +1,8 @@
-"""A100 (sm_80) and RTX 5090 (sm_120a) register-resident triangle-attention inference core (``kernels/triangle_attention/cuda/sm80/attn_rf_fwd_sm80.cuh``): against a
-float32 reference on sampled pair rows, the plain and the gated (``bf16(sigmoid(g) bf16(o))``) forms at 32-channel heads, the 16-channel form of
-the generalised core, masked keys, a query whose keys are all masked (zero output) and logits large enough that the unshifted pass cannot
-finish its tiles (the fix-list recomputation with the running maximum); bitwise equal run to run; the same values as the tuned AttnCfg core
-within the bf16 class.
+"""A100 (sm_80) and RTX 5090 (sm_120a) register-resident triangle-attention inference core
+(``kernels/triangle_attention/cuda/sm80/attn_rf_fwd_sm80.cuh``): against a float32 reference on sampled pair rows, the plain and the gated
+(``bf16(sigmoid(g) bf16(o))``) forms at 32-channel heads, the 16-channel form of the generalised core, masked keys, a query whose keys are
+all masked (zero output) and logits large enough that the unshifted pass cannot finish its tiles (the fix-list recomputation with the
+running maximum); bitwise equal run to run; the same values as the tuned AttnCfg core within the bf16 class.
 """
 
 import math
@@ -169,8 +169,8 @@ def test_rf_core_32(kind: str, gate: bool) -> None:
 @pytest.mark.parametrize("hd", [16, 32, 64])
 @pytest.mark.parametrize("kind", KINDS)
 def test_rf_core_attn2(kind: str, hd: int, L: int | None) -> None:
-    """The generalised core's entry: 16-channel heads (fixed-shift callers), 32 / 64 (the RoseTTAFold3 / Chai-1 variants, online softmax callers);
-    at L 512 and at the rf floor of the head dim (None: ``_rf_floor``)."""
+    """The generalised core's entry: 16-channel heads (fixed-shift callers), 32 / 64 (the RoseTTAFold3 / Chai-1 variants, online softmax
+    callers); at L 512 and at the rf floor of the head dim (None: ``_rf_floor``)."""
     L, H = L or _rf_floor()[hd], 4
     q, k, v, g, bias = _inputs(L, H, hd, kind, seed=1)
     rows = [0, 3, L // 2 + 1, L - 1]

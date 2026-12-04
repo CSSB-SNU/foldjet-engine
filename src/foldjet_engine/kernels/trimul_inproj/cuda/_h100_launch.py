@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Modified by FoldJet Engine from Anthropic's uplifting-biomolecular-modeling@f4f62fa6, common/opt_core/opt_core/kernels/trimul/native/pkg/v5/python/trimul_native/launch.py (Apache-2.0; see licenses/THIRD_PARTY_NOTICES.md).
+# Modified by FoldJet Engine from Anthropic's uplifting-biomolecular-modeling@f4f62fa6,
+# common/opt_core/opt_core/kernels/trimul/native/pkg/v5/python/trimul_native/launch.py (Apache-2.0; see licenses/THIRD_PARTY_NOTICES.md).
 """trimul_native.launch -- load this package's arch-keyed cubins into the framework's primary context and launch their kernels on the
 framework's current stream, with kernel arguments packed from a declared signature.
 
@@ -767,7 +768,8 @@ def tensor_map_cached(cache, tensor, box, **kw):
     return tm
 
 
-# ---------------------------------------------------------------------------------------------------------------- parameter-block driver surface
+# ---------------------------------------------------------------------------------------------------------------- parameter-block driver
+# surface
 class BlockDriver(object):
     """The minimal launch surface the op assembly (kernel.py) is written against, over this package's driver binding and context handling:
 

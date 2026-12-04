@@ -16,7 +16,8 @@ TMN_DEVI LnStats ln_recompute_fragment(uint32_t (&fa)[KS][4], const float* sGamm
       sB_ += bf16lo(fa[ks][1]) + bf16hi(fa[ks][1]) + bf16lo(fa[ks][3]) + bf16hi(fa[ks][3]);
     }
     meanA = quad_sum(sA_) * invC; meanB = quad_sum(sB_) * invC;
-  } else {                                              // the statement: group sums of the 4 values a k-step holds per row, balanced tree over k-steps, lane butterfly
+  } else {                                              // the statement: group sums of the 4 values a k-step holds
+                                                        // per row, balanced tree over k-steps, lane butterfly
     float gA[KS], gB[KS];
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
@@ -51,7 +52,8 @@ TMN_DEVI LnStats ln_recompute_fragment(uint32_t (&fa)[KS][4], const float* sGamm
   const float mrA = meanA * rA, mrB = meanB * rB; (void)mrA; (void)mrB;
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) fence_regs(fa[ks]);
-  uint32_t chain[RECOMP_LN_CHAINS] = {};                        // two interleaved chains: step ks waits for step ks-2 (two steps' loads in flight)
+  uint32_t chain[RECOMP_LN_CHAINS] = {};                        // two interleaved chains: step ks waits for
+                                                                // step ks-2 (two steps' loads in flight)
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const uint32_t k0 = (uint32_t)(16 * ks + 2 * (lane & 3)) + (SERIAL ? zero_dep(chain[ks & (RECOMP_LN_CHAINS-1)]) : 0u);
@@ -86,7 +88,8 @@ TMN_DEVI LnStats ln_stats_only(uint32_t (&fa)[KS][4], const float* sGamma, const
       sB_ += bf16lo(fa[ks][1]) + bf16hi(fa[ks][1]) + bf16lo(fa[ks][3]) + bf16hi(fa[ks][3]);
     }
     meanA = quad_sum(sA_) * invC; meanB = quad_sum(sB_) * invC;
-  } else {                                              // the statement: group sums of the 4 values a k-step holds per row, balanced tree over k-steps, lane butterfly
+  } else {                                              // the statement: group sums of the 4 values a k-step holds
+                                                        // per row, balanced tree over k-steps, lane butterfly
     float gA[KS], gB[KS];
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {

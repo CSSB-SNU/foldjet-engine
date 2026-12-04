@@ -1,0 +1,67 @@
+# Version history: `foldjet_engine.modules.pairformer`
+
+Moved out of the source comments of `src/foldjet_engine/modules/pairformer.py` (de-duplicated, otherwise as written).
+Each entry: `- **N** (date): text`. The block itself has no kernel: its versions follow its sub-modules (it runs when every child does).
+
+## PairformerBlock
+
+### version
+
+- **1**: current value (no dated entry recorded).
+
+### all cuda keys
+
+- **(no number)** (2026-11-11): the A100 sub-modules' inference weight forms read by captures.
+
+### anthropic
+
+- **2** (2026-11-13): its sub-modules' anthropic paths (TriAttn folded block + cu129 core prebuilts, Transition folded residual).
+
+### anthropic:a100_sm80
+
+- **3** (2026-11-13): the A100 kit stack (its TriMul / TriAttn sub-modules on the kits' sm_80 native rows).
+
+### cuda (A100) / cuda:a100_sm80
+
+- **3** (2026-11-11): B > 1 without autograd runs batched (the cuda AttentionPairBias takes B > 1: no refusal-driven per-sample path).
+- **4** (2026-11-12): its AttentionPairBias's generic sm_80 pair-bias backward faster (the same values).
+- **5**: TriAttn rf core.
+- **6**: TriMul D64 k3s.
+- **6** (2026-11-13, recorded with cuda:h100_sm90 8): its AttentionPairBias inference skips the core's key tiles past each row's last
+  attended key and the pair-bias tiles whose keys are all masked (bitwise the same).
+- **7**: APB key-tile skip (mask-skip-attn).
+- **8**: its TriMul's bounded contraction.
+- **9** (2026-11-14): its TriMul's k1tw / transposed-plane fronts.
+- **10** (2026-11-19): its TriangleAttention training (forward_train key_mask=None; every train call raised before).
+
+### cuda (H100) / cuda:h100_sm90
+
+- **2** (2026-11-11): B > 1 without autograd runs batched (the cuda AttentionPairBias takes B > 1: no refusal-driven per-sample path).
+- **3** (2026-11-12): its TriMul / TriangleAttention training dropout scale by the H100 Philox kernel, TriMul small-L tiles.
+- **4** (2026-11-13): its TriMul / Transition inference cast fp32-master weights once per parameter version.
+- **5** (2026-11-13): its TriangleAttention at d_pair 128 x 4 heads projects the gate in the inference tail (fp32), d_pair 256 x 8 heads
+  keeps the wide front's CTA groups in step.
+- **6** (2026-11-13): its TriangleAttention: d_pair 256 x 8 heads LayerNorm folded into the wide front's pack, d_pair 128 ending-node tail
+  reads o transposed (bitwise the same), AF3 d_pair 64 one-kernel front up to L2048.
+- **7** (2026-11-13): its TriangleAttention inference skips the dead trailing key tiles of a padded mask (bitwise the same).
+- **8** (2026-11-13): its AttentionPairBias inference skips the core's key tiles past each row's last attended key and the pair-bias tiles
+  whose keys are all masked (bitwise the same).
+- **9** (2026-11-14): its TriangleAttention fp16 core counts the live key tiles from the mask (no glue launches) and, at d_pair 64 x 4
+  heads, short-L schedule changes (see TriangleAttention cuda:h100_sm90 7).
+
+### cuda:5090_sm120
+
+- **1** (2026-11-12): the sub-modules' sm_120a builds.
+- **2** (2026-11-13): their main-merge changes on sm_120a.
+- **3** (2026-11-13): its TriMul sm_120 launch choices.
+
+### cuda:b200_sm100
+
+- **1** (2026-11-16): the sub-modules' B200 (sm_100a) routes.
+- **2** (2026-11-17): the children changed in the optimization round (TriMul 2, TriAttn 4, Transition 2, LayerNorm 2).
+
+## Pairformer
+
+### anthropic / anthropic:a100_sm80
+
+- **2** / **3** (2026-11-13): the blocks' anthropic paths (see PairformerBlock).

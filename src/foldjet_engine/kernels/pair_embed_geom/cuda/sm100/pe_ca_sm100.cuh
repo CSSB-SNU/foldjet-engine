@@ -1,18 +1,18 @@
-// pe_ca_sm100.cuh -- B200 (sm_100a) inference forward of the decoder CA pair (PairEmbedCA, 2026-11-16), included by pair_embed_geom_sm100.cu
+// pe_ca_sm100.cuh -- B200 (sm_100a) inference forward of the decoder CA pair (PairEmbedCA), included by pair_embed_geom_sm100.cu
 // after the A100 source (it uses that source's constants, bucket(), table_of() / pg120_table and launch_pdl / pdl_wait).
 //
 // The op writes B n^2 x 256 bf16: pair p = M_p * (T[sep_p] + T[127 + dbin_p]) (optionally its LayerNorm over the 256 channels, no affine).
-// The RTX 5090's one-launch kernel (pg120_fwd_ca_blk: a non-persistent CTA of 32 pairs, every half-warp binning its pair from three dependent
-// global loads before its first store) keeps few bytes in flight per SM on the B200, and its LayerNorm costs ~10 shuffles and ~10 scalar
-// instructions per channel and pair, which bind the B200 before its HBM does. Here:
-//  * a warp owns chunks of 32 consecutive pairs (flat (b, i, j) order, across rows); lane l bins pair 32 q + l (coalesced loads of the j side,
-//    broadcast of the i side) and the codes go to the lanes by shuffles;
-//  * a group of G lanes owns a pair (32 / G pairs per warp step, U steps interleaved): lane g of the group holds the 16-byte vectors of channels
-//    k G 8 + 8 g (k < 256 / (8 G)), so every store instruction writes 8 G contiguous bytes per pair;
-//  * persistent warps (grid-stride over the chunks) load the inputs of their next chunk before writing the current one, so the input latency
-//    hides behind the stores; the table rows come through the L1 (80 KB, L1 / L2 resident);
-//  * packed arithmetic: bf16(T[r0] + T[r1]) as one bf16x2 add per two channels (the correctly rounded sum: what rounding the fp32 sum gives),
-//    the LayerNorm in fp32x2 (FADD2 / FFMA2 / FMUL2, sm_100), log2(G) shuffles per reduction.
+// The RTX 5090's one-launch kernel (pg120_fwd_ca_blk: a non-persistent CTA of 32 pairs, every half-warp binning its pair from three
+// dependent global loads before its first store) keeps few bytes in flight per SM on the B200, and its LayerNorm costs ~10 shuffles and ~10
+// scalar instructions per channel and pair, which bind the B200 before its HBM does. Here:
+//  * a warp owns chunks of 32 consecutive pairs (flat (b, i, j) order, across rows); lane l bins pair 32 q + l (coalesced loads of the j
+//    side, broadcast of the i side) and the codes go to the lanes by shuffles;
+//  * a group of G lanes owns a pair (32 / G pairs per warp step, U steps interleaved): lane g of the group holds the 16-byte vectors of
+//    channels k G 8 + 8 g (k < 256 / (8 G)), so every store instruction writes 8 G contiguous bytes per pair;
+//  * persistent warps (grid-stride over the chunks) load the inputs of their next chunk before writing the current one, so the input
+//    latency hides behind the stores; the table rows come through the L1 (80 KB, L1 / L2 resident);
+//  * packed arithmetic: bf16(T[r0] + T[r1]) as one bf16x2 add per two channels (the correctly rounded sum: what rounding the fp32 sum
+//    gives), the LayerNorm in fp32x2 (FADD2 / FFMA2 / FMUL2, sm_100), log2(G) shuffles per reduction.
 // LayerNorm: mean of the bf16 sum, then the centred second moment, rsqrtf(var + eps), (x - mean) * rstd; fixed lane order and shuffle tree:
 // bitwise reproducible run to run.
 #pragma once
@@ -179,11 +179,11 @@ fwd_ca(const __nv_bfloat16* __restrict__ tbl, const float* __restrict__ ca, cons
 }  // namespace pe100ca
 
 // B200 inference: the decoder pair [B, n, n, 256] bf16 (its LayerNorm when ln) from the module's weight [256, 157] (fp32 / bf16) or a bf16
-// table [157, 256], CA [B, n, 3] fp32, mask [B, n] bytes, idx [B, n] int32 / int64, the bin limits (<= 31); cps: CTAs (of 128 threads) per SM
-// at most. The launch: 8 lanes a pair, one warp step at a time, streaming stores (measured 2026-11-16, measurer timing, cps 8 / 16 / 32 x
+// table [157, 256], CA [B, n, 3] fp32, mask [B, n] bytes, idx [B, n] int32 / int64, the bin limits (<= 31); cps: CTAs (of 128 threads) per
+// SM at most. The launch: 8 lanes a pair, one warp step at a time, streaming stores (measured, measurer timing, cps 8 / 16 / 32 x
 // lanes 8 / 16 / 32 x U 1 / 2 / 4 x cs 0 / 1 over S1 / S5 x L128 / 256 / 384 with and without the LayerNorm: the best or within 2 us
-// everywhere; 32 lanes a pair 1.1-1.5x slower with the LayerNorm). Up to CA_SMALL pairs four warp steps interleaved (S1 L128: 12.1 vs 14.2 us;
-// from S5 L128 / S1 L256 on one step is as fast or 2 us faster with the LayerNorm).
+// everywhere; 32 lanes a pair 1.1-1.5x slower with the LayerNorm). Up to CA_SMALL pairs four warp steps interleaved (S1 L128: 12.1 vs 14.2
+// us; from S5 L128 / S1 L256 on one step is as fast or 2 us faster with the LayerNorm).
 constexpr int CA_LANES = 8;
 constexpr long long CA_SMALL = 128 * 128;
 torch::Tensor forward_ca_b200(torch::Tensor tbl, torch::Tensor ca, torch::Tensor mask, torch::Tensor idx, torch::Tensor dlim, torch::Tensor out, torch::Tensor codes, int64_t ln,

@@ -1,7 +1,8 @@
-"""Attentions over the token / atom single stream, each with its residual: ``AttentionPairBias`` (the Pairformer's single attention: AlphaFold 3
-Algorithm 24 without the conditioning), ``AugmentedAttentionPairBias`` (Algorithm 24 with the adaptive conditioning: the DiT's attention) with
-its model variants ``FlatQKNormAugmentedAttention`` (RoseTTAFold3: LayerNorm of the flat q / k) and ``UngatedAugmentedAttention`` (Chai-1: no
-gating query), and ``BiasOnlyAttention`` (the bias-only DiT's attention: the pair bias alone is the logits, no query and no key).
+"""Attentions over the token / atom single stream, each with its residual: ``AttentionPairBias`` (the Pairformer's single attention:
+AlphaFold 3 Algorithm 24 without the conditioning), ``AugmentedAttentionPairBias`` (Algorithm 24 with the adaptive conditioning: the DiT's
+attention) with its model variants ``FlatQKNormAugmentedAttention`` (RoseTTAFold3: LayerNorm of the flat q / k) and
+``UngatedAugmentedAttention`` (Chai-1: no gating query), and ``BiasOnlyAttention`` (the bias-only DiT's attention: the pair bias alone is
+the logits, no query and no key).
 
 Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_pytorch`` is the reference.
 """
@@ -113,8 +114,8 @@ def _triton_core(q, k, v, bias, mask, head_major: bool = False):
     return core(q, k.to(dt), v.to(dt), bias.to(dt), mask)
 
 
-#: the requirements stream whose ``make_inputs`` adds an ``extra_pair_bias`` (OpenDDE's structural-token refiner: an [L, L] logit bias on every
-#: head, FoldJet R3)
+#: the requirements stream whose ``make_inputs`` adds an ``extra_pair_bias`` (OpenDDE's structural-token refiner: an [L, L] logit bias on
+#: every head, FoldJet R3)
 EXTRA_BIAS_STREAM = "token_single_extra_bias"
 
 
@@ -185,64 +186,19 @@ class AttentionPairBias(BackendModule, MasterWeights):
 
     """
 
+    # history: docs/version_history/modules.attention.md
     version = 3  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch", "anthropic", "cueq", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
-        "cuda:a100_sm80": 9,  # 2026-11-19 (9; 5090 4): the fp32 GEMMs of the fused update follow the caller's TF32 setting (IEEE fp32: the engine's own GEMM, kernels/ieee_f32)
-        "cuda:h100_sm90": 6,  # 6 (2026-11-20): the fp32 TF32 training backward's gate / dO / dd glue in one kernel (eight launches before; dd summed in order, agrees to fp32 rounding)
-        "cuda:b200_sm100": 29,  # 29 (2026-11-18): 24-head training (d_pair 128, L 256-768) with finalize_red in its three parts per stream, the pair backward reserve 16 at L 256; 28 (2026-11-18): training forward -- prep_ln one wave at d_single 512 (__launch_bounds__(256, 5)), the q | k | v | g GEMM captured before the side pair pass (L 256-768), pair_bias_fwd2 from L 256 at 16 heads; 27 (2026-11-18): training L 128 / 256 attention backward in one launch (small_core_bwd: gate_bwd + dkv + dqb + qkv_bwd), the pair backward reserve 80 (L 128) / 48 (L 256), finalize_red split into its three parts per stream (16 heads, L <= 512); 26 (2026-11-18): inference small_core fused with to_out at L 128 (16 queries a CTA, st.async o exchange; 24 heads 2 a CTA), core-only small_core at L 384 / 512 / 640 (128-key chunks, no key split / combine) and 32 queries a CTA at L 256; 25 (2026-11-18): training 16 x 32 at d_single 512: no dW copies (finalize_red_nc beside the dW GEMMs, the gradients views of their outputs); 24 (2026-11-18): inf_front loads before waits, one tensor-map box per GEMM tile, overlapped roles (inf_fronto_k) at L 256 / 384 for 12 / 24 heads; 21 (2026-11-17): pair_bias_fwd2, the PDL row kernels as B200 copies; 22: its pair loads L2 evict_first in inference from L 512; 23 (2026-11-18): L 128 / 256 dqb_small / dkv_small (training), small_core (inference L 256, d_pair 256 L 128)
+        "cuda:a100_sm80": 9,  # the fused update's fp32 GEMMs follow the caller's TF32 setting (IEEE fp32: kernels/ieee_f32)
+        "cuda:h100_sm90": 6,  # the fp32 TF32 training backward's gate / dO / dd glue in one kernel
+        "cuda:b200_sm100": 29,
         "cuda:5090_sm120": 4,
         "triton:a100_sm80": 2,
         "triton:h100_sm90": 2,
-    }  # 2026-11-10: kits; sm_80 paths; 3: inference packs read by captures; triton:a100_sm80 / triton:h100_sm90 2 (2026-11-11): the Triton core returns dbias head-major on the A100 / H100; cuda:a100_sm80 4 / cuda:h100_sm90 2 (2026-11-11): B > 1 served (one step per batch row, FoldJet 5I28 confidence head); cuda:a100_sm80 5 (2026-11-12): the composed fp32 path's pair backward is one TF32 tensor-core launch for the batch (pair_bias_gen_bwd_tc); cuda:a100_sm80 6 (2026-11-12): the generic sm_80 pair-bias backward (pair_bias_gen_bwd, bf16 pairs) 1.4-2.1x faster, the same values; cuda:5090_sm120 2 (2026-11-12): the pair-bias backwards fit 99 KB on sm_120a (TF32 tensor-core kernel at 2 stages, d_pair 512 x 16 / 24 heads on the one-pass kernel with 8-element tiles)
-    # cuda:b200_sm100 20 (2026-11-17, v20): bf16 / master training at L <= 256: the main stream's own kernels (attn_fwd2, gate_rows,
-    # gate_bwd, attn_dkv, qkv_bwd, ln_bwd, finalize_red) launched as programmatic dependents (same values, bitwise); the tcgen05 pair backward
-    # leaves 96 SMs at L 128 (partial-row count changes: same sums, another fixed order); bf16 inference: the core and its key-split combine
-    # as programmatic dependents, the key split from L 384 (was 512). (Part 7's PDL pair backward measured level and reverted; its fp32
-    # one-sample key split for the token DiT, ksplit_combine32, kept.)
-    # cuda:b200_sm100 9 (2026-11-17, round 3 part 6): bf16 inference at d_pair 128, L <= 256: LayerNorm(single), the q | k | v | g GEMM and
-    # the pair pass in ONE launch (inf_front), the core after it as a programmatic dependent; training at 24 heads L > 256: attn_dkv reads
-    # the bias as stored (-DBIASNT=1, no transpose launch); fp32 inference 8 heads x d_pair 384 from L 512: the pair pass on tcgen05
-    # kind::tf32 (pair_fwd32.cu); the fp32 core keeps its -DKPERM build after the token DiT's QPAIR change (it raised AttributeError)
-    # cuda:b200_sm100 8 (2026-11-17, round 3 part 5): bf16 / master training: acc_reduce + finalize in one launch (finalize_red, <= 16
-    # heads), the gate backward with every lane busy at 12 heads (gate_bwd2), bias^T made by the forward beside its core (bias_transpose64,
-    # <= 16 heads or L <= 256: no transpose launch in the backward), the d_pair 128 pair backward with a = a_hi + a_lo (PB_SPLIT, <= 16 heads:
-    # row 148 L 128 grad:pair 1.25 -> 1.00 x tol)
-    # cuda:b200_sm100 7 (2026-11-17, round 3 part 4, second half): training, d_pair 128: the pair backward on tcgen05 (sm100/pair_bwd.cu:
-    # a Wf and X^T a on the tensor core, the row sums of squares in the epilogue, a store warp; it leaves 32 SMs to the row passes / GEMMs
-    # at <= 16 heads and L <= 512, else 8); the tcgen05 pair -> bias pass reads Wf before its first tiles' loads (start-up), and serves
-    # d_pair 512 at every L, d_pair 384 from L 256 at 16 heads (384 at 8), d_pair 256 from L 256 in training (768 in inference)
-    # cuda:b200_sm100 6 (2026-11-17, round 3 part 4): inference (bf16 and fp32): the weight packs through param_forms(capture_reads_eager):
-    # a capture reads the pack its eager warm-up made, no pack launch per replay (grad off); d_pair 128 inference at L 384-640: the pair pass
-    # leaves 8 SMs so the q | k | v | g GEMM runs under it; the tcgen05 pair pass thresholds re-measured (d_pair 384 / 512 from L 384, 256
-    # from L 1024); bf16 inference: the pair pass starts when LayerNorm(single) has ended (it ran starved beside the pass); training backward:
-    # dxa issued before dW q|k|v|g (the head of the tail)
-    # cuda:b200_sm100 5 (2026-11-17, round 3 part 3): a wide bf16 pair's pair -> bias pass on tcgen05 (sm100/pair_fwd.cu: X X^T and X Wf^T
-    # per 16 columns, row statistics from the Gram diagonal, 192 KB of pair in flight per SM, Wf formed in the kernel so inference starts
-    # it with the step): d_pair 384 from L 384, 256 / 512 from L 512, inference and the training forward; the key-split inference core is
-    # the -DKSPLIT=1 build of the shared sm100/attn_inf.cu (one source)
-    # cuda:b200_sm100 4 (2026-11-17, round 3 continued): extra_pair_bias and the L % 128 pad on the bias planes in one launch (planes_fix: no
-    # sort / gather / cast launches, no padded copy of the pair), fp32 inference on three streams (the packs + pair pass, LN + the q | k | g
-    # GEMM, the v^T GEMM), the key-split bf16 inference core from L 512 (attn_inf -DKSPLIT=1 + ksplit_combine), the pair backward leaves
-    # 8 SMs to the row passes beside it (d_pair 128; wide up to L 256), fp32 training dQ bitwise repeatable (attn_dqb_tf32 -DDQPART=1 -DDET=1)
-    # cuda:b200_sm100 3 (2026-11-17, round 3): bf16 / master: no weight casts (fp32 masters into prep_dp), the pack and LayerNorm(single) in
-    # one launch (prep_ln), the pack / pair pass and the independent backward stages on side streams, a wide pair's backward in one launch
-    # (pair_bias_bwd_wide1, was one per 128 columns); fp32: the pair pass on the TF32 tensor cores (pair_bias32_tc: inference at L >= 256
-    # where it is faster, training always, natural key order: no gathers), the training glue in single launches (pack2_rna, gate32,
-    # gate32_bwd, the packs), dq / dk / dv written into their column blocks
-    # cuda:b200_sm100 2 (2026-11-17): fp32 inference: the TF32 core reads the pair pass's key order itself (-DKPERM=1: no k / v gathers), the
-    # row-wise stages batched over B, the inference packs in one launch; fp32 L 128 served (was refused: slower than triton)
-    # cuda:b200_sm100 1 (2026-11-16): B200 (sm_100a): bf16 / master inference and training on the sm_100a path of attention_pair_bias_b200.py;
-    # fp32 inference on the B200 TF32 gated core (attn_inf_tf32 built per head layout); fp32 training refused
-    # cuda:5090_sm120 3 (2026-11-13, main merge): the padded L % 128 inference and batched B > 1 paths above on the sm_120a build
-    # cuda:a100_sm80 7 / cuda:h100_sm90 3 (2026-11-12): inference at L % 128 != 0 runs padded to a multiple of 128 (FoldJet OpenDDE n = 12: 2976)
-    # cuda:h100_sm90 4 (2026-11-12): bf16 inference at B > 1 runs the batch rows together, one launch per stage (5 launches per chunk of
-    # rows instead of 5 per row; the per-row values bit for bit): engine 2.4.4 parity at L 128 for the confidence head's S = 5 / 8
-    # cuda:a100_sm80 8 / cuda:h100_sm90 5 (2026-11-13): inference skips what a padded key mask makes dead (bitwise the same outputs): the
-    # core's key tiles past each row's last attended key (kernels._key_len; H100 attn_inf / attn_tf32_inf, A100 the fused step's and the
-    # composed path's sm_80 core) and the pair-bias tiles whose keys are all masked (written as the mask value without reading the pair)
+    }
 
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
     dead: bool = False
@@ -362,7 +318,8 @@ class AttentionPairBias(BackendModule, MasterWeights):
 
     # ------------------------------------------------------------------------------------------------------------- "triton"
     # The reference's statements with the attention core (q k^T / sqrt(D) + pair bias [+ extra], key mask, softmax, P v) on the Triton
-    # pair-bias attention kernel (forward and backward); the LayerNorms / projections are the module's. bf16 / fp32 / master, head dim <= 64.
+    # pair-bias attention kernel (forward and backward); the LayerNorms / projections are the module's. bf16 / fp32 / master, head dim <=
+    # 64.
     def _supports_triton(self, single, pair, mask=None, extra_pair_bias=None) -> str | None:
         why = self._call_refusal(single, pair, mask) if single.dim() == 3 else "single must be [B, L, d]"
         return why or self._extra_reason(single, extra_pair_bias) or _triton_core_reason(single, self._head_dim())
@@ -390,19 +347,18 @@ class AttentionPairBias(BackendModule, MasterWeights):
     # ------------------------------------------------------------------------------------------------------------- "cuda"
     # H100 (sm_90): the whole op as hand CUDA + cuBLAS (kernels/integrations/attention_pair_bias_b200.py, its H100 branches; the residual is
     # folded there). No gradient -> the inference op (LayerNorm rows, one packed q | k | v | g GEMM, pair LayerNorm + head projection pass,
-    # the gated sm_90a wgmma core, to_out accumulated onto the residual); a gradient -> one autograd Function (forward + backward on the same
-    # rows / cores, fp32 weight gradients onto the parameters). Range = ``refusal``: bf16 activations (parameters bf16 or fp32 masters) or
-    # float32 activations with float32 parameters (the TF32 path: attn_tf32 core, fp32 row / pair kernels, fp32 GEMMs), any batch B
-    # (the one-row step per batch row inside each op, the weight packs made once; FoldJet 5I28 confidence head: its samples as B),
-    # 8 x 48 / 12 x 32 / 16 x 24 / 24 x 16 heads at d_single 384 or 16 x 32 at 512, d_pair 128, 256 / 384 (8 or 16 heads) or 512 (16 heads),
-    # gate_bias, no QK-norm, L a multiple of 128; everything else is refused, never run elsewhere. extra_pair_bias (eval only, FoldJet R3:
-    # OpenDDE's refiner): added to the bias planes the pair pass writes, before the core, in the core's units (exp2; the fp32 core's key order).
-    # A100 (sm_80): kernels/integrations/attention_pair_bias_sm80.py -- the fused C++ step (bf16 activations, any B, the same head layouts,
+    # the gated sm_90a wgmma core, to_out accumulated onto the residual); a gradient -> one autograd Function (forward + backward on the
+    # same rows / cores, fp32 weight gradients onto the parameters). Range = ``refusal``: bf16 activations (parameters bf16 or fp32 masters)
+    # or float32 activations with float32 parameters (the TF32 path: attn_tf32 core, fp32 row / pair kernels, fp32 GEMMs), any batch B (the
+    # one-row step per batch row inside each op, the weight packs made once; FoldJet 5I28 confidence head: its samples as B), 8 x 48 / 12 x
+    # 32 / 16 x 24 / 24 x 16 heads at d_single 384 or 16 x 32 at 512, d_pair 128, 256 / 384 (8 or 16 heads) or 512 (16 heads), gate_bias, no
+    # QK-norm, L a multiple of 128; everything else is refused, never run elsewhere. extra_pair_bias (eval only, FoldJet R3: OpenDDE's
+    # refiner): added to the bias planes the pair pass writes, before the core, in the core's units (exp2; the fp32 core's key order). A100
+    # (sm_80): kernels/integrations/attention_pair_bias_sm80.py -- the fused C++ step (bf16 activations, any B, the same head layouts,
     # d_pair 128, any L, no gate_bias) and, for fp32 (TF32 core), the wider pairs (256 / 384 / 512) and gate_bias, the path composed from
     # the sm_80 attention kernels (any B, L a multiple of 128, head dims 16-64; both one step per batch row); no QK-norm; inference and
-    # training (the weight gradients summed over B). extra_pair_bias (eval only): the composed path, its planes added to the bias tensor
-    # it makes.
-    # Its ``refusal`` is the range there.
+    # training (the weight gradients summed over B). extra_pair_bias (eval only): the composed path, its planes added to the bias tensor it
+    # makes. Its ``refusal`` is the range there.
     def _supports_cuda(self, single, pair, mask=None, extra_pair_bias=None) -> str | None:
         from foldjet_engine.kernels.integrations import attention_pair_bias_b200 as native
 
@@ -435,7 +391,8 @@ class AttentionPairBias(BackendModule, MasterWeights):
     @staticmethod
     def _reads_ragged(single) -> bool:
         """H100 bf16 inference takes a ragged L (L % 128 != 0) as it is: the pair pass writes the real block of the padded bias planes
-        (``kernels.augmented_attention.cuda.apb.pair_bias_padded``), so the call pads only single / mask -- never the [L, L, d_pair] pair."""
+        (``kernels.augmented_attention.cuda.apb.pair_bias_padded``), so the call pads only single / mask -- never the [L, L, d_pair]
+        pair."""
         return single.dtype != torch.float32 and _devcap(single.device) == (9, 0)
 
     def _cuda_grad(self, single, pair, extra_pair_bias=None) -> bool:
@@ -463,21 +420,23 @@ class AttentionPairBias(BackendModule, MasterWeights):
             # query rows dropped. Every real row attends over the same keys with the same logits as unpadded.
             lp = -(-L // 128) * 128
             if _devcap(single.device) in _SM80_BUILDS:
-                # A100 / RTX 5090 (the composed path): the pair stays as it is -- its bias kernel writes the [H, Lp, Lp] planes from the [L, L] pair,
-                # the pad keys masked, the pad query rows 0 -- so only single / mask / extra_pair_bias are padded (no padded pair copy)
+                # A100 / RTX 5090 (the composed path): the pair stays as it is -- its bias kernel writes the [H, Lp, Lp] planes from the [L,
+                # L] pair, the pad keys masked, the pad query rows 0 -- so only single / mask / extra_pair_bias are padded (no padded pair
+                # copy)
                 from foldjet_engine.kernels.integrations import attention_pair_bias_sm80 as sm80
 
                 single_p, _, mask_p, extra_p = _pad_tokens(single, None, mask, extra_pair_bias, lp)
                 extra = None if extra_p is None else _extra_planes(extra_p, single.shape[0], self.n_head, lp)
                 return sm80.update_generic(self, single_p, pair, mask_p, False, extra=extra)[:, :L].contiguous()
             if _devcap(single.device) == (10, 0) and L % 32 == 0:
-                # B200 (2026-11-17): the pair pass runs at L and its bias planes are padded to lp (planes_fix, with extra_pair_bias in the
+                # B200: the pair pass runs at L and its bias planes are padded to lp (planes_fix, with extra_pair_bias in the
                 # same launch): no padded copy of the pair (at L 2976 x d_pair 384 that copy was most of the call)
                 extra = None if extra_pair_bias is None else _extra_planes(extra_pair_bias, single.shape[0], self.n_head, L)
                 return native.update_inference(self, single, pair, mask, extra=extra, lp=lp)
             single_p, pair_p, mask_p, extra_p = _pad_tokens(single, pair, mask, extra_pair_bias, lp)
             return self._forward_cuda(single_p, pair_p, mask_p, extra_p)[:, :L].contiguous()
-        # extra_pair_bias (eval only, ``_supports_cuda``): [B, H, L, L] planes added to the kernels' hoisted bias before the core (FoldJet R3)
+        # extra_pair_bias (eval only, ``_supports_cuda``): [B, H, L, L] planes added to the kernels' hoisted bias before the core (FoldJet
+        # R3)
         extra = None if extra_pair_bias is None else _extra_planes(extra_pair_bias, single.shape[0], self.n_head, single.shape[1])
         if _devcap(single.device) in _SM80_BUILDS:
             from foldjet_engine.kernels.integrations import attention_pair_bias_sm80 as sm80
@@ -504,17 +463,17 @@ class AttentionPairBias(BackendModule, MasterWeights):
             return f"dtype {single.dtype}: bfloat16 / float32 only"
         return None
 
-    # "anthropic": the kits' Pairformer single attention (af3_torch's lever ``apb``: ``_pair_logits_fused`` / ``_apb_planes`` + ``_selfattn_forward`` /
-    # ``_apb_attention``; openfold3's ``cells/apb_trunk`` and protenix's ``pf_attn`` bind the same two faces) on the shared core's pair-bias
-    # provider (opt_core.kernels.apb), by the kits' tier word "fast":
+    # "anthropic": the kits' Pairformer single attention (af3_torch's lever ``apb``: ``_pair_logits_fused`` / ``_apb_planes`` +
+    # ``_selfattn_forward`` / ``_apb_attention``; openfold3's ``cells/apb_trunk`` and protenix's ``pf_attn`` bind the same two faces) on the
+    # shared core's pair-bias provider (opt_core.kernels.apb), by the kits' tier word "fast":
     #   * the PRODUCER ``pair_bias_planes`` -- bias = W_b LN_p(pair), head-major, on the row the provider selects for the cell
     #     bias_c<d_pair>h<H> (ln_proj / lnl_ln_linear / fpf_pf_bias; a geometry no cell lists: the provider names its stock row);
     #   * the CORE ``pair_bias_attention`` -- sigmoid(g) * softmax(q k^T / sqrt(D) + bias) v, the cell pf_h16d24 (other geometries: no cell
     #     word, the provider names its boundary's row), the key mask folded as -1e9 as the kits do.
     # Every row served as the release serves it; LN(single), q / k / v / gate and the out-projection are the module's statements (the kits'
-    # too). The module is model-agnostic and every kit binds the same provider, so one wiring serves every requirement row. ``ln_pair`` has no
-    # offset: the producer gets a zero LayerNorm bias (exact). Forward only: no kit carries a backward for this op (every carried row of the
-    # provider's table is ``backward: false``; only its stock rows -- SDPA, cuEquivariance, torch -- differentiate), so a call with a
+    # too). The module is model-agnostic and every kit binds the same provider, so one wiring serves every requirement row. ``ln_pair`` has
+    # no offset: the producer gets a zero LayerNorm bias (exact). Forward only: no kit carries a backward for this op (every carried row of
+    # the provider's table is ``backward: false``; only its stock rows -- SDPA, cuEquivariance, torch -- differentiate), so a call with a
     # gradient is refused.
     def _anthropic_core_select(self, single):
         from foldjet_engine.modules import _anthropic
@@ -545,7 +504,8 @@ class AttentionPairBias(BackendModule, MasterWeights):
         prov = _anthropic.load("opt_core.kernels.apb")
         h, c = self.n_head, int(pair.shape[-1])
         cell = prov.cell_word("bias", heads=h, c_z=c)
-        # no producer cell for this geometry: the producer boundary's stock row by name (a cell-less tier word would name the CORE's stock row)
+        # no producer cell for this geometry: the producer boundary's stock row by name (a cell-less tier word would name the CORE's stock
+        # row)
         word = "fast" if cell is not None else prov.STOCK_OF_BOUNDARY["producer"]
         return _anthropic.kernel_selection(
             prov, tuple(_devcap(pair.device)), pair.dtype, cell, int(pair.shape[1]), word=word, c_z=c, heads=h
@@ -618,9 +578,9 @@ class AttentionPairBias(BackendModule, MasterWeights):
             )
             return single + self.to_out(o.reshape(b, n, h * d))
 
-    # "cueq": cuequivariance_torch.attention_pair_bias -- the whole op (LayerNorm of single and pair, q / k / v / gate / pair-bias projections,
-    # masked softmax attention, gate, out-projection) on the module's parameters; the residual is the module's. Which route the library takes
-    # for a call (a kernel, or its own native PyTorch formula) is the library's choice.
+    # "cueq": cuequivariance_torch.attention_pair_bias -- the whole op (LayerNorm of single and pair, q / k / v / gate / pair-bias
+    # projections, masked softmax attention, gate, out-projection) on the module's parameters; the residual is the module's. Which route the
+    # library takes for a call (a kernel, or its own native PyTorch formula) is the library's choice.
     def _supports_cueq(self, single, pair, mask=None, extra_pair_bias=None) -> str | None:
         from foldjet_engine.modules import _cueq
 
@@ -804,8 +764,8 @@ class AugmentedAttentionPairBias(BackendModule):
     ) -> torch.Tensor:
         """The update alone (no residual).
 
-        ``extra_pair_bias`` ``[L, L]``: an additive logit term for every head, sample and batch row, on top of the pair's own bias and before
-        the key mask, in the dtype of the bias; differentiable.
+        ``extra_pair_bias`` ``[L, L]``: an additive logit term for every head, sample and batch row, on top of the pair's own bias and
+        before the key mask, in the dtype of the bias; differentiable.
 
         ``compute_dtype`` sets the precision the attention core runs in, per call (``None``: the caller's dtype). The projections, the gate
         and the output stay in the module's dtype; the core's result comes back in the input dtype.
@@ -865,7 +825,7 @@ class AugmentedAttentionPairBias(BackendModule):
     def _attention_core_triton(self, query, key, value, bias, mask=None, compute_dtype=None):
         if compute_dtype is not None:
             query, key, value, bias = (t.to(compute_dtype) for t in (query, key, value, bias))
-        # B200 (2026-11-17): dbias as the head-major view (no sum over A = 1, no transposing copy), as the A100 / H100 always had it
+        # B200: dbias as the head-major view (no sum over A = 1, no transposing copy), as the A100 / H100 always had it
         b200 = query.is_cuda and _devcap(query.device) == (10, 0)
         return _triton_core(query, key, value, bias, mask, head_major=b200)
 
@@ -893,8 +853,8 @@ class AugmentedAttentionPairBias(BackendModule):
 
 class FlatQKNormAugmentedAttention(AugmentedAttentionPairBias):
     """RoseTTAFold3's DiT attention: :class:`AugmentedAttentionPairBias` with an affine LayerNorm of the flat q / k, over all heads at once
-    (``norm_query`` / ``norm_key``, each ``LayerNorm(n_head * d)``, computed in fp32) in place of the per-head RMSNorm, and a bias-free query
-    projection (RF3 ``AttentionPairBiasDiffusion.to_q``: ``MultiDimLinear(..., bias=False)``).
+    (``norm_query`` / ``norm_key``, each ``LayerNorm(n_head * d)``, computed in fp32) in place of the per-head RMSNorm, and a bias-free
+    query projection (RF3 ``AttentionPairBiasDiffusion.to_q``: ``MultiDimLinear(..., bias=False)``).
 
     Invariant: ``to_query.bias is None`` (the release has no query bias). A checkpoint layout that stores one for RoseTTAFold3 (an all-zero
     tensor) is the bias-free query: drop it after checking it is zero; a non-zero value is a conversion error. Used by
@@ -925,21 +885,22 @@ class BiasOnlyAttention(BackendModule):
     """Pair-bias attention without queries and keys, with adaptive conditioning (the bias-only token DiT's attention).
 
     ``out = single + sigmoid(to_scale(cond)) * to_out(sigmoid(g) * softmax(bias) v)`` (the residual is the module's own input), with
-    ``bias = to_bias(LN(pair))`` [B, H, L, L] shared by every augmented sample, ``v`` and ``g`` projections of ``AdaLN(single, cond)``. A key
-    mask [B, L] enters as the largest negative finite logit (a fully masked row is uniform, not NaN). ``bias=`` [B, H, L, L] given (a hoisted
-    pair bias, :func:`~foldjet_engine.modules.token_dit.pair_bias_all`): those are the logits, and ``ln_pair`` / ``to_bias`` / ``pair`` are
-    not read.
+    ``bias = to_bias(LN(pair))`` [B, H, L, L] shared by every augmented sample, ``v`` and ``g`` projections of ``AdaLN(single, cond)``. A
+    key mask [B, L] enters as the largest negative finite logit (a fully masked row is uniform, not NaN). ``bias=`` [B, H, L, L] given (a
+    hoisted pair bias, :func:`~foldjet_engine.modules.token_dit.pair_bias_all`): those are the logits, and ``ln_pair`` / ``to_bias`` /
+    ``pair`` are not read.
 
     Everything around the core is :class:`AugmentedAttentionPairBias`'s (AdaLN, the value and gate projections, both sigmoid gates, the
-    conditioning scale), minus ``to_query``, ``to_key`` and the QK-norm. With no query and no key the attention weights depend on neither the
-    sample nor the single representation, only on the pair: ONE softmax serves every augmented sample.
+    conditioning scale), minus ``to_query``, ``to_key`` and the QK-norm. With no query and no key the attention weights depend on neither
+    the sample nor the single representation, only on the pair: ONE softmax serves every augmented sample.
 
-    ``backend="triton"`` (engine 2.4's portable path, ``kernels/bias_only_attention/triton``): the AdaLN on its ``"triton"`` backend, the pair
-    LayerNorm + bias projection in one pass (``pair_bias.pair_bias_logits``, head-major logits, forward and backward), the value and gate
-    projections as ONE GEMM over the concatenated weights; with a gradient the feature-major training core (``core_t.bias_only_core_t``: the
-    value / gate GEMM, ``softmax(bias) v`` as a batched GEMM over the heads, the sigmoid gate in Triton, ``to_out``; no permute copies), one pair
-    for every sample or a pair per sample; inference: the batched einsum (one softmax for every sample, a cuBLAS GEMM per head -- the flash
-    bias-only kernel of ``triton/main.py`` does not beat it, as engine 2.4 measured). bf16 or fp32 activations, CUDA.
+    ``backend="triton"`` (engine 2.4's portable path, ``kernels/bias_only_attention/triton``): the AdaLN on its ``"triton"`` backend, the
+    pair LayerNorm + bias projection in one pass (``pair_bias.pair_bias_logits``, head-major logits, forward and backward), the value and
+    gate projections as ONE GEMM over the concatenated weights; with a gradient the feature-major training core
+    (``core_t.bias_only_core_t``: the value / gate GEMM, ``softmax(bias) v`` as a batched GEMM over the heads, the sigmoid gate in Triton,
+    ``to_out``; no permute copies), one pair for every sample or a pair per sample; inference: the batched einsum (one softmax for every
+    sample, a cuBLAS GEMM per head -- the flash bias-only kernel of ``triton/main.py`` does not beat it, as engine 2.4 measured). bf16 or
+    fp32 activations, CUDA.
     """
 
     backends = ("pytorch", "triton")
@@ -979,7 +940,8 @@ class BiasOnlyAttention(BackendModule):
         return self
 
     def _logits_mode(self, single, cond, pair, bias) -> str:
-        """The mode this call runs: bf16 only when asked for, bf16 activations and no autograd (:func:`foldjet_engine.bias_logits.effective`)."""
+        """The mode this call runs: bf16 only when asked for, bf16 activations and no autograd
+        (:func:`foldjet_engine.bias_logits.effective`)."""
         return _bias_logits.effective(self.pair_bias_logits, grad=_wants_grad(self, single, cond, pair, bias), dtype=single.dtype)
 
     def _attention_weights(self, pair, mask, bias, dtype, mode: str = "fp32"):

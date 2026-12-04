@@ -20,6 +20,8 @@ backward. The ending node runs the same kernels on the caller's [B, I, J, C] pai
 tensors (x, y, dy, dx) address them through 4-D tensor maps (``trans``), the intermediates stay in the starting-node layout, and no
 transposed copy is made."""
 
+# history: docs/version_history/kernels.integrations.triattn_b200.md
+
 from __future__ import annotations
 
 from typing import Any
@@ -184,9 +186,9 @@ def _infer(kind, args, eps, n_head, head_dim, trans, variant, out=None):
         y, _ = k.fused_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, None, False, out, trans, bt, f32(weights[6]), f32(weights[7]))
         return y
     # the head-dim-32 core's HB build (bias pre-scaled by log2 e) above L128 (the L128 kernel computes its own bias from the plain pack)
-    # (B200 part 12: also at L128 when the L128 kernel does not serve the width -- d_pair 256 / 384 run the chain there)
+    # (B200: also at L128 when the L128 kernel does not serve the width -- d_pair 256 / 384 run the chain there)
     hb = k.HB_INFER and k.slot(head_dim) == k.D and (k.padded_length(pair.shape[1]) > k.TOK or not (k.L128_FUSED and pair.shape[-1] == 64))
-    hb = hb or (k.HB64_INFER and k.slot(head_dim) == 64)  # (part 14) the head-dim-64 core's HB build, every length
+    hb = hb or (k.HB64_INFER and k.slot(head_dim) == 64)  # the head-dim-64 core's HB build, every length
     return k.wide_inference(
         pair,
         lnw,
@@ -351,8 +353,9 @@ def max_batch(kind: int, length: int | None = None) -> int:
 #: runs out of memory because of its batch and never falls back to the PyTorch statements because of its size.  The chunk is a
 #: deterministic function of the call's path, shapes, widths, node and mode and of the device's TOTAL memory (never of live free
 #: memory), so torch.compile and CUDA-graph capture see the same split every time.  The working set is counted in bytes per pair token
-#: (Lp^2 per sample) from the tensors each path allocates (``_bytes_per_token``; against the measured peaks of one launch, B200
-#: 2026-10-20, seven widths x both nodes x padded / whole-tile L x B 1-4: -1.0 / +2.3 %, the -1 % fixed allocations at B = 1).  Training that does not fit in one launch is chunked in one of two ways (``_Chunked``): when
+#: (Lp^2 per sample) from the tensors each path allocates (``_bytes_per_token``; against the measured peaks of one launch, B200,
+#: seven widths x both nodes x padded / whole-tile L x B 1-4: -1.0 / +2.3 %, the -1 % fixed allocations at B = 1).  Training that does
+#: not fit in one launch is chunked in one of two ways (``_Chunked``): when
 #: every chunk's saved tensors (held from the forward to the backward) fit next to one chunk's backward workspace, each chunk keeps
 #: them; otherwise the backward reruns each chunk's forward first (checkpoint), so only the chunk being differentiated holds saved
 #: tensors.  No split sheds the caller's own tensors (pair, the output, dy, dx): a call whose inputs and outputs alone exceed the

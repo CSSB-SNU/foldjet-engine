@@ -4,12 +4,13 @@
 //   xhat_p    = (x_p - mean) rstd         LayerNorm over the 512 products of a pair (eps 0.1),  p = (g, k, l)
 //   z[i, j]   = residual[i, j] + bf16(sum_p xhat_p W'[o, p] + b'[o])           W' = W_out . gamma (columns), b' = b_out + W_out beta
 //
-// ``chai_epilogue``: a CTA task = 64 consecutive pairs of a row i x 256 outputs (8 warps: 2 x 32 pairs, 4 x 64 outputs; two CTAs per SM).  The pair tile arrives by
-// cp.async straight from the grouped O in K blocks of four (g, k) runs (64 pairs x 8 l: one contiguous 1 KiB run each) together with the W' block; the
-// GEMM runs on the raw products, the LayerNorm statistics are summed from the same blocks and the normalisation is the epilogue's affine
-// (z = rstd (x W'^T - mean colsum W') + b'; with save y = bf16(xhat) from the L2-resident runs).  ``chai_bwd``: the product LayerNorm's backward per 32-pair tile (dy, y staged in shared memory), dO written
-// in the grouped layout (for each (g, k) the 32 pairs are one contiguous 512 B run).  ``chai_proj`` / ``chai_projbwd`` (LayerNorm + projections and their
-// backward, mma.sync) are ``chai.cu``'s, which use no sm_90 feature.
+// ``chai_epilogue``: a CTA task = 64 consecutive pairs of a row i x 256 outputs (8 warps: 2 x 32 pairs, 4 x 64 outputs; two CTAs per SM).
+// The pair tile arrives by cp.async straight from the grouped O in K blocks of four (g, k) runs (64 pairs x 8 l: one contiguous 1 KiB run
+// each) together with the W' block; the GEMM runs on the raw products, the LayerNorm statistics are summed from the same blocks and the
+// normalisation is the epilogue's affine (z = rstd (x W'^T - mean colsum W') + b'; with save y = bf16(xhat) from the L2-resident runs).
+// ``chai_bwd``: the product LayerNorm's backward per 32-pair tile (dy, y staged in shared memory), dO written in the grouped layout (for
+// each (g, k) the 32 pairs are one contiguous 512 B run).  ``chai_proj`` / ``chai_projbwd`` (LayerNorm + projections and their backward,
+// mma.sync) are ``chai.cu``'s, which use no sm_90 feature.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -40,7 +41,8 @@ struct EpiCfg {
   static_assert(2 * SMEM <= 166912, "two CTAs per SM");
 };
 
-// stage s of task (i, j0): the A block = products 32 kb .. 32 kb + 31 of the 64 pairs (the (g, k) runs 4 kb .. 4 kb + 3 of O: 64 pairs x 16 B each), the B block = W'[:, 32 kb ..]
+// stage s of task (i, j0): the A block = products 32 kb .. 32 kb + 31 of the 64 pairs (the
+// (g, k) runs 4 kb .. 4 kb + 3 of O: 64 pairs x 16 B each), the B block = W'[:, 32 kb ..]
 template <int ZT>
 DEVI void epi_load(uint32_t st, const bf16* O, const bf16* wf, long nk, int i, int j0, int kb, int tid) {
   {
@@ -54,9 +56,9 @@ DEVI void epi_load(uint32_t st, const bf16* O, const bf16* wf, long nk, int i, i
   }
 }
 
-// z = rstd (x W'^T - mean colsum(W')) + b': the GEMM runs on the raw products (streamed with W' in K blocks: no pair tile has to sit in shared memory before
-// the product), the LayerNorm statistics are summed from the same blocks, and the normalisation is the epilogue's affine.  With SAVE, y = bf16(xhat) and
-// the statistics are written for the backward (the tile's O runs re-read, from L2).
+// z = rstd (x W'^T - mean colsum(W')) + b': the GEMM runs on the raw products (streamed with W' in K blocks: no pair tile has to sit in
+// shared memory before the product), the LayerNorm statistics are summed from the same blocks, and the normalisation is the epilogue's
+// affine.  With SAVE, y = bf16(xhat) and the statistics are written for the backward (the tile's O runs re-read, from L2).
 template <int ZT, bool SAVE>
 __global__ void __launch_bounds__(256, 2) chai_epilogue_kernel(const bf16* __restrict__ O, const bf16* __restrict__ wf, const float* __restrict__ bias,
                                                                const float* __restrict__ colsum, const bf16* __restrict__ residual, bf16* __restrict__ out,
@@ -67,7 +69,8 @@ __global__ void __launch_bounds__(256, 2) chai_epilogue_kernel(const bf16* __res
   float* sst = reinterpret_cast<float*>(smem + NS * C::STAGE);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, q = lane & 3;
   const int wm = warp & 1, wn = warp >> 1;
-  const int sr = warp * 8 + (lane & 7), sc = lane >> 3;          // statistics: row sr, chunk sc of each A block (the 8 lanes of a phase on 8 rows)
+  const int sr = warp * 8 + (lane & 7), sc = lane >> 3;          // statistics: row sr, chunk sc of each A
+                                                                 // block (the 8 lanes of a phase on 8 rows)
   const long nk = (long)N * KK;
   const int halves = CZ / ZT;
   for (int t = blockIdx.x; t < tasks; t += gridDim.x) {
@@ -122,7 +125,8 @@ __global__ void __launch_bounds__(256, 2) chai_epilogue_kernel(const bf16* __res
       sst[sr * 2 + 1] = rsqrtf(var + eps);
     }
     cp_async_wait<0>();
-    __syncthreads();                                     // the statistics are visible; every warp is past its reads of the ring (it becomes the output tile)
+    __syncthreads();                                     // the statistics are visible; every warp is past its
+                                                         // reads of the ring (it becomes the output tile)
     if (SAVE && n0 == 0) {                               // y = bf16(xhat) [pair][p] and the statistics, from the tile's O runs (L2)
 #pragma unroll 4
       for (int it = 0; it < BM * 64 / 256; ++it) {
@@ -137,7 +141,8 @@ __global__ void __launch_bounds__(256, 2) chai_epilogue_kernel(const bf16* __res
       }
       if (tid < BM) { stats[(pair0 + tid) * 2] = sst[tid * 2]; stats[(pair0 + tid) * 2 + 1] = sst[tid * 2 + 1]; }
     }
-    // ---- rstd (acc - mean colsum) + b', bf16, into the [pairs][ZT] output tile (512-byte rows, chunk XOR row), then 16-byte rows (+ residual)
+    // ---- rstd (acc - mean colsum) + b', bf16, into the [pairs][ZT] output
+    // tile (512-byte rows, chunk XOR row), then 16-byte rows (+ residual)
     constexpr int OCH = ZT / 8;
 #pragma unroll
     for (int nt = 0; nt < C::NT; ++nt) {
@@ -171,7 +176,8 @@ __global__ void __launch_bounds__(256, 2) chai_epilogue_kernel(const bf16* __res
   }
 }
 
-// ---- the product LayerNorm's backward: a CTA = 32 pairs (row i, j0 ..), dy and y staged (32 KiB each, chunk XOR row), thread (m, g) = pair m, group g
+// ---- the product LayerNorm's backward: a CTA = 32 pairs (row i, j0 ..), dy
+// and y staged (32 KiB each, chunk XOR row), thread (m, g) = pair m, group g
 DEVI uint32_t b_off(int row, int chunk) { return row * 1024 + ((chunk ^ (row & 7)) << 4); }
 
 __global__ void __launch_bounds__(256) chai_bwd_kernel(const bf16* __restrict__ dy, const bf16* __restrict__ y, const float* __restrict__ stats,
@@ -225,7 +231,8 @@ __global__ void __launch_bounds__(256) chai_bwd_kernel(const bf16* __restrict__ 
 }
 }  // namespace
 
-// O [G, N K, N K] bf16, wfold [CZ, 512] bf16, bias [CZ] fp32, residual [1, N, N, CZ] bf16 (optional) -> [z, y [N N, 512], stats [N N, 2] (with save)]
+// O [G, N K, N K] bf16, wfold [CZ, 512] bf16, bias [CZ] fp32, residual [1,
+// N, N, CZ] bf16 (optional) -> [z, y [N N, 512], stats [N N, 2] (with save)]
 #ifdef MWE_SM120   // the RTX 5090: the column sums of W' come from the caller (cached with the folded weights: two kernels less a call)
 std::vector<at::Tensor> chai_epilogue(at::Tensor O, at::Tensor wfold, at::Tensor bias, c10::optional<at::Tensor> residual, bool save, double eps,
                                       at::Tensor colsum_in) {
@@ -398,7 +405,8 @@ __global__ void __launch_bounds__(128) chai_proj_kernel(const bf16* __restrict__
 }
 }  // namespace
 
-// x [T, 64] bf16 (T = S N rows), mask [T] bool or None, gamma / beta fp32 [64], w [128, 64] bf16 (left | right projection) -> [a, b [8, T, 8] bf16, stats [T, 2] fp32]
+// x [T, 64] bf16 (T = S N rows), mask [T] bool or None, gamma / beta fp32 [64], w
+// [128, 64] bf16 (left | right projection) -> [a, b [8, T, 8] bf16, stats [T, 2] fp32]
 std::vector<at::Tensor> chai_proj(at::Tensor x, c10::optional<at::Tensor> mask, at::Tensor gamma, at::Tensor beta, at::Tensor w, double eps, bool save) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.size(1) == 64, "x: contiguous bf16 [T, 64]");
   TORCH_CHECK(w.is_cuda() && w.is_contiguous() && w.scalar_type() == at::kBFloat16 && w.size(0) == 128 && w.size(1) == 64, "w: bf16 [128, 64]");
@@ -426,11 +434,12 @@ std::vector<at::Tensor> chai_proj(at::Tensor x, c10::optional<at::Tensor> mask, 
 
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
-// Chai-1 backward of the prologue: dA, dB [8, T, 8] (the gradients of the group-major projections) -> dcat [T, 128] (masked, the operand of dW), the
-// LayerNorm output ln16 [T, 64] (bf16), dx [T, 64] and per-block sums of dgamma / dbeta; dln = dcat Wlr (mma.sync), then the LayerNorm backward on
-// the accumulator rows (statistics of the forward).  A block = 4 warps x 16 rows.
+// Chai-1 backward of the prologue: dA, dB [8, T, 8] (the gradients of the group-major projections) -> dcat [T, 128] (masked, the operand of
+// dW), the LayerNorm output ln16 [T, 64] (bf16), dx [T, 64] and per-block sums of dgamma / dbeta; dln = dcat Wlr (mma.sync), then the
+// LayerNorm backward on the accumulator rows (statistics of the forward).  A block = 4 warps x 16 rows.
 namespace {
-#ifdef MWE_SM120   // the RTX 5090 (99 KiB: one CTA per SM): 8 warps x 16 rows a block (two of the 64-row groups, each with its own partial row), the same sums
+#ifdef MWE_SM120   // the RTX 5090 (99 KiB: one CTA per SM): 8 warps x 16 rows a block (two
+                   // of the 64-row groups, each with its own partial row), the same sums
 #define CHAI_PB_NW 8
 #else
 #define CHAI_PB_NW 4
@@ -558,7 +567,8 @@ __global__ void __launch_bounds__(128) chai_projbwd_kernel(const bf16* __restric
   }
   __syncthreads();
 #ifdef MWE_SM120
-  {                                                        // one partial row per 64-row group (4 warps), summed in the same order as the 4-warp block
+  {                                                        // one partial row per 64-row group (4 warps),
+                                                           // summed in the same order as the 4-warp block
     const int grp = tid >> 7, w = (tid >> 6) & 1, c = tid & 63;
     const long row = (long)blockIdx.x * (CHAI_PB_NW / 4) + grp;
     if (row < (T + 63) / 64)

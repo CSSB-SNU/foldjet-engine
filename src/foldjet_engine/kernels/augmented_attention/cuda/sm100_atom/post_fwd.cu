@@ -408,7 +408,8 @@ DEVI uint32_t bmul2(uint32_t a, uint32_t b) { uint32_t r; asm("mul.rn.bf16x2 %0,
 DEVI uint32_t badd2(uint32_t a, uint32_t b) { uint32_t r; asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
 DEVI float sigm(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
 DEVI float rnb(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
-// 16 lanes x 16 columns, the mma-accumulator fragment: r[4m + 0, 1] = lane t / 4, columns 8 m + 2 (t % 4) + {0, 1}; r[4m + 2, 3] = lane 8 + t / 4
+// 16 lanes x 16 columns, the mma-accumulator fragment: r[4m + 0, 1] = lane
+// t / 4, columns 8 m + 2 (t % 4) + {0, 1}; r[4m + 2, 3] = lane 8 + t / 4
 DEVI void tmem_ld16x256b2(uint32_t taddr, uint32_t (&r)[8]) {
   asm volatile("tcgen05.ld.sync.aligned.16x256b.x2.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]) : "r"(taddr));
@@ -451,7 +452,8 @@ atom_post_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constan
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     if (lane == 0) {
       if (w == 0) {
@@ -505,7 +507,8 @@ atom_post_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constan
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     if (w == 0) {
       mbar_wait(&B.wfull, 0);
@@ -541,7 +544,8 @@ atom_post_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constan
 #pragma unroll
         for (int ks = 0; ks < (DIAG == 2 ? 0 : 8); ++ks)
 #pragma unroll
-          for (int q = 0; q < 4; ++q)                                      // a0 -> 0 (Wa unit 0), b0 -> 16 (unit 2), a1 -> 32 (unit 1), b1 -> 48 (unit 3)
+          for (int q = 0; q < 4; ++q)                                      // a0 -> 0 (Wa unit 0), b0 -> 16 (unit 2),
+                                                                           // a1 -> 32 (unit 1), b1 -> 48 (unit 3)
             umma_ts(ta + 16 * q, tmem + T_WU + 64 * ((q & 1) * 2 + (q >> 1)) + ks * 8, bdesc(st + O_G, ks), I_16, ks > 0 ? 1u : 0u);
         tc_commit(&B.abfull[w]);
       }
@@ -564,7 +568,8 @@ atom_post_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constan
     // row-wise stages: row ar, 16-B chunk ak of both 64-channel blocks
     const int ar = ct >> 3, ak = ct & 7;
     const uint32_t aoff = sw128((uint32_t)ar, (uint32_t)ak);
-    // fragment stages: lane i addresses row j = 8 (mi & 1) + (i & 7) of 8 x 8 block mi = i / 8 (channel group 8 (mi >> 1) of a 16-lane half)
+    // fragment stages: lane i addresses row j = 8 (mi & 1) + (i & 7) of 8
+    // x 8 block mi = i / 8 (channel group 8 (mi >> 1) of a 16-lane half)
     const uint32_t fj = (uint32_t)(8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
     auto faddr = [&](uint32_t base, uint32_t ch) {                          // row fj, channels ch .. ch + 7 of a row-major tile
       return base + (ch >> 6) * KB + fj * 128u + ((((ch & 63u) >> 3) ^ (fj & 7u)) << 4);

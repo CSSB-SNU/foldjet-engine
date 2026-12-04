@@ -33,7 +33,8 @@ struct B8Cfg {
   static constexpr int STAGE = TILE_A + TILE_B;
   static constexpr int RING = ST * STAGE;                          // 64 KB: also the z | dy staging tiles of the epilogue
   static constexpr int XCH = RING;                                  // [2 column warps][128 rows][2] fp32 row sums
-  static constexpr int ACC = XCH + 2 * 128 * 2 * 4;                 // [2 wm][2][128] fp32 dgamma | dbeta of this CTA, one slot per M-warp row (no atomics: replays are bit-identical)
+  static constexpr int ACC = XCH + 2 * 128 * 2 * 4;                 // [2 wm][2][128] fp32 dgamma | dbeta of this CTA, one slot
+                                                                    // per M-warp row (no atomics: replays are bit-identical)
   static constexpr int GAM = ACC + 2 * 2 * 128 * 4;                     // [128] fp32 gamma
   static constexpr int SMEM = GAM + 128 * 4;
   static_assert(2 * SMEM <= 166912, "two CTAs per SM");

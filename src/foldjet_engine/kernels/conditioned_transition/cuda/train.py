@@ -5,6 +5,8 @@ Built on first use (``load_extension``), never at import. Entry points take the 
 or fp32), per-column bias / weight gradient sums as per-block partial rows that the host sums.
 """
 
+# history: docs/version_history/kernels.conditioned_transition.cuda.train.md
+
 from __future__ import annotations
 
 import functools
@@ -85,8 +87,8 @@ def rows_ext(
 
 def rows_ext_sm100(d: int = 768, hd: int = 48, rpb: int = 8, *, empty_uniform: bool = False, dc: int = 384, n: int = 2, dp: int = 128):
     """The B200 build (sm_100a only): ``token_dit_train_rows_sm100.cu`` -- the shared source included unchanged, plus the B200's own
-    ``pair_bias`` (the masked keys' value as an argument) and 8-vector ``train_pack90`` / ``train_final90`` (2026-11-17: the shared
-    source and the other cards' extension names and builds are exactly origin/main's)."""
+    ``pair_bias`` (the masked keys' value as an argument) and 8-vector ``train_pack90`` / ``train_final90`` (the shared
+    source and the other cards' extension names and builds are unchanged)."""
     return rows_ext(d, hd, rpb, empty_uniform=empty_uniform, dc=dc, n=n, dp=dp, hopper=False, sm100=True)
 
 

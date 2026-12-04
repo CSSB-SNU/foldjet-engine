@@ -1,11 +1,14 @@
-// tr_bwd.cuh -- the first part of the AF3 local atom DiT block's ConditionedTransition backward on A100 / sm_80 (the bf16 module's autograd rounding points; forward
-// out = rn(a2 + rn(st t)), t = rn(h Ws^T), h = rn(rn(silu(a)) b), a | b = rn(x2 Wa^T) | rn(x2 Wb^T)):
-//   dt = rn(dy st);  dst = rn(dy t);  dts = rn(rn(dst rn(1 - st)) st)                       (st = rn(sigmoid(ts)) of cond_fwd's mod, columns 896 ..)
+// tr_bwd.cuh -- the first part of the AF3 local atom DiT block's ConditionedTransition backward on A100 / sm_80 (the bf16 module's autograd
+// rounding points; forward out = rn(a2 + rn(st t)), t = rn(h Ws^T), h = rn(rn(silu(a)) b), a | b = rn(x2 Wa^T) | rn(x2 Wb^T)):
+//   dt = rn(dy st);  dst = rn(dy t);  dts = rn(rn(dst rn(1 - st)) st)                       (st = rn(sigmoid(ts)) of cond_fwd's mod,
+//                                                                                           columns 896 ..)
 //   a, b = recomputed from x2;  dh = rn(dt Ws);  sa = sigmoid(a);  sl = rn(a sa);  h = rn(sl b)
 //   ds = rn(dh b);  db = rn(dh sl);  da = rn(ds sa (1 + a (1 - sa)))
-//   -> DT [M, 128], HH [M, 256] (dWs = DT^T HH), DAB = [da | db] [M, 512] (dWu = DAB^T x2, and post_bwd's input), dts into dmod columns 896 .., d bts = the column sums of dts.
-// Structure (the SWA ffn_bwd gate kernel's): a warp owns tiles of 16 rows; the A fragments of x2 and of dt stay in registers; Wa | Wb | Ws^T stream through a three-stage cp.async ring in
-// chunks of 32 hidden units shared by the warps of a CTA (a thread's units 32 j + 8 q4 .. + 7: 4 n tiles of the f1 order).
+//   -> DT [M, 128], HH [M, 256] (dWs = DT^T HH), DAB = [da | db] [M, 512] (dWu = DAB^T x2, and post_bwd's input), dts into dmod columns 896
+//   .., d bts = the column sums of dts.
+// Structure (the SWA ffn_bwd gate kernel's): a warp owns tiles of 16 rows; the A fragments of x2 and of dt stay in registers; Wa | Wb |
+// Ws^T stream through a three-stage cp.async ring in chunks of 32 hidden units shared by the warps of a CTA (a thread's units 32 j + 8 q4
+// .. + 7: 4 n tiles of the f1 order).
 #pragma once
 #include "rows_layout.cuh"
 
@@ -32,11 +35,13 @@ struct TrBwdCfg {
   static constexpr int STAGE = 3 * HC * 256, SMEM = NST * STAGE;           // Wa | Wb | Ws^T rows of a chunk
 };
 
-// the chunk loader's index math, once per thread: thread tid copies the 16-byte pieces i = tid + k NTHR of a chunk (row i >> 4 of the chunk, piece i & 15)
+// the chunk loader's index math, once per thread: thread tid copies the 16-byte
+// pieces i = tid + k NTHR of a chunk (row i >> 4 of the chunk, piece i & 15)
 template <class G>
 struct TbLoad {
   static constexpr int KN = G::HC * 16 / G::NTHR;
-  int src[KN];                                                   // element offset of the piece in Wa's chunk-0 rows (hidden unit of the row * 128 + piece * 8)
+  int src[KN];                                                   // element offset of the piece in Wa's chunk-0 rows
+                                                                 // (hidden unit of the row * 128 + piece * 8)
   uint32_t dst[KN];                                              // byte offset in a stage
   DEVI void init(int tid) {
 #pragma unroll
@@ -83,7 +88,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) tr_bwd_kernel(const TrBwdPar
     cp_async_commit();
   }
 
-  float dbs[4][8];                                                 // column sums of dts over the rows this lane saw (channels 32 kb + 8 q4 + i)
+  float dbs[4][8];                                                 // column sums of dts over the rows this
+                                                                   // lane saw (channels 32 kb + 8 q4 + i)
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb)
 #pragma unroll
@@ -148,7 +154,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) tr_bwd_kernel(const TrBwdPar
         }
     }
 
-    // ---- chunk j: a, b = x2 Wa^T, x2 Wb^T and dh = dt Ws of hidden units 32 j .. 32 j + 31 (4 n tiles each; thread: units 32 j + 8 q4 .. + 7)
+    // ---- chunk j: a, b = x2 Wa^T, x2 Wb^T and dh = dt Ws of hidden units
+    // 32 j .. 32 j + 31 (4 n tiles each; thread: units 32 j + 8 q4 .. + 7)
     const uint32_t stg = sring + (ci % G::NST) * G::STAGE, wa = stg, wb = stg + G::HC * 256, wd = stg + 2 * G::HC * 256;
     float ac[4][4], bc[4][4], dc[4][4];
 #pragma unroll

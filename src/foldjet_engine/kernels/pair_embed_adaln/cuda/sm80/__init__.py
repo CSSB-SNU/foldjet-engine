@@ -19,7 +19,8 @@ _dir = Path(__file__).parent
 @functools.lru_cache(maxsize=None)
 def ext():
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags
-    from foldjet_engine.kernels._sm120 import sm80_load_extension as load_extension  # RTX 5090: the same source for sm_120a (kernels/_sm120.py)
+    # RTX 5090: the same source for sm_120a (kernels/_sm120.py)
+    from foldjet_engine.kernels._sm120 import sm80_load_extension as load_extension
 
     ensure_cuda_home()
     return load_extension(

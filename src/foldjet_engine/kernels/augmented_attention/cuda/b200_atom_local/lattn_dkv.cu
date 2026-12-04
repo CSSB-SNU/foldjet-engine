@@ -112,16 +112,16 @@ void local_bias_samples_sm90(const float* __restrict__ partial,float* __restrict
 #else
 // lattn_dkv.cu — dK, dV and dbias of the AF3 windowed atom attention on tcgen05 (sm_100a), key-centric.
 //
-// A CTA owns 128 keys [kb, kb + 128) with kb = 128 j - 112 (so every TMEM lane quadrant's 32 keys see the same 4 query windows), one head and
-// a range of samples (SP CTAs split the samples; SP = 1 writes dbias directly). Its keys see the 7 windows W0 .. W0 + 6 (W0 = 4 j - 5,
+// A CTA owns 128 keys [kb, kb + 128) with kb = 128 j - 112 (so every TMEM lane quadrant's 32 keys see the same 4 query windows), one head
+// and a range of samples (SP CTAs split the samples; SP = 1 writes dbias directly). Its keys see the 7 windows W0 .. W0 + 6 (W0 = 4 j - 5,
 // 224 queries from q0 = 32 W0). TMEM lane = key:
 //   S^T = K Q^T [128 x 224] cols 0..223,  dP^T = V dO^T cols 224..447,  dK += dS^T Q cols 448..479,  dV += P^T dO cols 480..511.
 // Warp w (lane quadrant w & 3, band quarter w >> 2 = one query window) reads its 32 x 32 band cells of S^T / dP^T, computes
-// P = exp2(S c + bias - LSE) and dS = P (dP - D), adds dS into the dbias cells it holds in registers (summed over the samples), and -- after
-// the quadrant's four warps have read -- writes P^T and dS^T as packed bf16 over S^T (cols 0..111 / 112..223, out-of-band cells zero): the
-// TMEM A operands of dV += P^T dO and dK += dS^T Q. Each warp drains its 32 x 16 piece of dK or dV through shared memory with a TMA store
-// (the first chunk, whose start row is negative, stores with plain 16-byte rows). Warp 15 also issues the TMA loads (3 stages) and the MMAs.
-// The per-window bias (log2 domain, key mask folded in as -inf) sits in shared memory for all the samples.
+// P = exp2(S c + bias - LSE) and dS = P (dP - D), adds dS into the dbias cells it holds in registers (summed over the samples), and --
+// after the quadrant's four warps have read -- writes P^T and dS^T as packed bf16 over S^T (cols 0..111 / 112..223, out-of-band cells
+// zero): the TMEM A operands of dV += P^T dO and dK += dS^T Q. Each warp drains its 32 x 16 piece of dK or dV through shared memory with a
+// TMA store (the first chunk, whose start row is negative, stores with plain 16-byte rows). Warp 15 also issues the TMA loads (3 stages)
+// and the MMAs. The per-window bias (log2 domain, key mask folded in as -inf) sits in shared memory for all the samples.
 // Slid key window (SPE > 0, slide.cuh): the clipped-window CTAs mask the moved windows' cells and skip their dbias; the last 8 SPE CTAs
 // (edge: 128 slid keys x the group's windows) write those windows' dbias and their dK / dV as an fp32 partial that lslide.cu adds.
 // SPDX-License-Identifier: Apache-2.0
@@ -152,7 +152,8 @@ local_attn_dkv(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__
                 const __nv_bfloat16* __restrict__ qp, const __nv_bfloat16* __restrict__ kp, const __nv_bfloat16* __restrict__ vp, const __nv_bfloat16* __restrict__ dop, const float* __restrict__ lsep, const float* __restrict__ ddp) {
   extern __shared__ __align__(1024) uint8_t sm[];
   __shared__ int sred[32];
-  __shared__ int sofs[2][512];                                       // per thread: its dbias offset (-1: none), its edge partial offset (registers: at the cap)
+  __shared__ int sofs[2][512];                                       // per thread: its dbias offset (-1: none), its
+                                                                     // edge partial offset (registers: at the cap)
   const uint32_t su = smem_u32(sm);
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + O_BAR);
   uint64_t *full = bars, *sready = bars + NST, *tready = bars + NST + 1, *dready = bars + NST + 2;
@@ -186,7 +187,8 @@ local_attn_dkv(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__
   const int wq = W0 + qdb + qt;                                      // this warp's band quarter = one window, queries 32 wq ..
   const bool kok = key >= 0 && key < N && (kmask == nullptr || kmask[key]);
   const bool wok = wq >= 0 && wq < nwin;
-  // this CTA's window (its cells and dbias); the others' cells are masked: a moved window in a clipped-window CTA, an unmoved one in an edge CTA
+  // this CTA's window (its cells and dbias); the others' cells are masked:
+  // a moved window in a clipped-window CTA, an unmoved one in an edge CTA
   const bool wmine = SPE == 0 ? wok : edge ? wok && slide_mine_x(jc, wq, nr) : wok && !slide_moved(wq, nr);   // (group 1 may reach past nwin)
   const int rr = key - (edge ? kb : 32 * wq - KOFF);                 // the key's column in window wq's 128 keys
   {
@@ -254,7 +256,8 @@ local_attn_dkv(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__
     tmem_ld16(tm + ((uint32_t)(32 * qd) << 16) + col, v);
     tmem_wait_ld();
     const float sc = qt < 2 ? QSCALE : 1.f;
-    if (edge) {        // fp32 partial [group][A][head][dK 32 | dV 32 channels][128 keys] (lslide.cu adds it): coalesced across the lanes (keys)
+    if (edge) {        // fp32 partial [group][A][head][dK 32 | dV 32 channels][128
+                       // keys] (lslide.cu adds it): coalesced across the lanes (keys)
       float* d = spart + (size_t)sofs[1][tid] + (size_t)itd * NH * 64 * KR;
 #pragma unroll
       for (int j = 0; j < 16; ++j) d[j * KR] = __uint_as_float(v[j]) * sc;
@@ -327,7 +330,8 @@ local_attn_dkv(const __grid_constant__ CUtensorMap tm_q, const __grid_constant__
     tc_fence_after();
     tmem_st16(tl + C_PP + x0 / 2, pw);
     tmem_st16(tl + C_PS + x0 / 2, dw);
-    if (qt < 3) {                                                    // out-of-band packed columns of this quadrant: [0, 16 qd) U [16 qd + 64, 112)
+    if (qt < 3) {                                                    // out-of-band packed columns of this
+                                                                     // quadrant: [0, 16 qd) U [16 qd + 64, 112)
       const int z = qt < qdb ? 16 * qt : 16 * qt + 64;
       tmem_st16z(tl + C_PP + z);
       tmem_st16z(tl + C_PS + z);

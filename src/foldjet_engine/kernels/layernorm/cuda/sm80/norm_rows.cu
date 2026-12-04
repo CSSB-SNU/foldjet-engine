@@ -5,23 +5,38 @@
 //
 // An optional per-row scale `RS` (the AF pair mask folded into the epilogue: y = LN(x) rs) scales y in the forward and dy in the backward.
 //
-// Vector path (width a multiple of one 16-byte chunk, 16-byte aligned rows): a row is NV = N / CE chunks (CE = 8 bf16 or 4 fp32); G lanes (a power of two <= 32, by default the largest
-// that divides NV) own it, lane g holding chunks g, g + G, ... (V of them: coalesced), so a warp serves 32 / G rows and the statistics are a shuffle over G lanes.
-//   forward:  a one-shot grid of CTAs of 128 threads, a warp per row group or, for a mid-sized bf16 problem, per two or four of them (the loads of all issued first, the weight / bias
-//             read once for all: `fwd_cfg_bf16` picks the geometry by width and size).  A persistent grid-stride loop and the `.cs` cache hints were 3-10 % slower on a streaming kernel.
-//   backward: the dw / db column partials stay in registers over a persistent loop, are folded through shared memory into one fp32 partial row per CTA, and a small kernel adds
-//             the partials in a fixed order.  The grid is one wave of CTAs, no more than one per 64 rows (every CTA is a partial row to write and read back: that is what a small
-//             M pays for).  Large M: the persistent warps take chunks of row groups from a work counter (static assignment left 10-30 % on the table at wide rows: the CTAs
-//             finish at different times), which makes the order of the rows inside the partial rows -- dw / db, not dx -- vary from run to run (fp32 rounding); small M: static
-//             assignment, bit-reproducible.  Every backward walks the rows from the last to the first (the forward wrote them last: they are still in L2); a small call (a row group a warp at most)
-//             runs a quarter-size kernel (UN = 1: the code of a call this small comes from DRAM), a call of rows of one or two chunks a lane keeps the loads of the next batch in flight while it
-//             computes this one; the bf16 kernels of 3-4 chunks a lane are compiled for one CTA a SM (the register cap of two 256-thread CTAs spilled their dw / db accumulators).
-// Scalar path (any other width / alignment): a warp per row, lane l on columns l, l + 32, ...; with the row cached in registers up to 32 * VS columns.  Every load of a row and of its weight / bias is a volatile
-//             read-only load issued up front (the compiler left to itself issued them in groups of six and waited for each group).  The weight / bias dtype is a template constant of every
-//             forward kernel (a runtime flag put each parameter load behind a predicated convert that waited for it: a DRAM round trip per chunk).
-// Row-per-CTA path (RTX 5090 only: odd widths up to 1024, at most 2048 rows): a CTA of 128 threads a row (a third of the loads and arithmetic a thread issues; a call of a few hundred rows is
+// Vector path (width a multiple of one 16-byte chunk, 16-byte aligned rows): a row is NV = N / CE chunks (CE = 8 bf16 or 4 fp32); G lanes
+// (a power of two <= 32, by default the largest that divides NV) own it, lane g holding chunks g, g + G, ... (V of them: coalesced), so a
+// warp serves 32 / G rows and the statistics are a shuffle over G lanes.
+//   forward:  a one-shot grid of CTAs of 128 threads, a warp per row group or, for a mid-sized bf16 problem, per two or four of them (the
+//   loads of all issued first, the weight / bias
+//             read once for all: `fwd_cfg_bf16` picks the geometry by width and size).  A persistent grid-stride loop and the `.cs` cache
+//             hints were 3-10 % slower on a streaming kernel.
+//   backward: the dw / db column partials stay in registers over a persistent loop, are folded through shared memory into one fp32 partial
+//   row per CTA, and a small kernel adds
+//             the partials in a fixed order.  The grid is one wave of CTAs, no more than one per 64 rows (every CTA is a partial row to
+//             write and read back: that is what a small
+//             M pays for).  Large M: the persistent warps take chunks of row groups from a work counter (static assignment left 10-30 % on
+//             the table at wide rows: the CTAs
+//             finish at different times), which makes the order of the rows inside the partial rows -- dw / db, not dx -- vary from run to
+//             run (fp32 rounding); small M: static
+//             assignment, bit-reproducible.  Every backward walks the rows from the last to the first (the forward wrote them last: they
+//             are still in L2); a small call (a row group a warp at most)
+//             runs a quarter-size kernel (UN = 1: the code of a call this small comes from DRAM), a call of rows of one or two chunks a
+//             lane keeps the loads of the next batch in flight while it
+//             computes this one; the bf16 kernels of 3-4 chunks a lane are compiled for one CTA a SM (the register cap of two 256-thread
+//             CTAs spilled their dw / db accumulators).
+// Scalar path (any other width / alignment): a warp per row, lane l on columns l, l + 32, ...; with the row
+// cached in registers up to 32 * VS columns.  Every load of a row and of its weight / bias is a volatile
+//             read-only load issued up front (the compiler left to itself issued them in groups of six and waited for each group).  The
+//             weight / bias dtype is a template constant of every
+//             forward kernel (a runtime flag put each parameter load behind a predicated convert that waited for it: a DRAM round trip per
+//             chunk).
+// Row-per-CTA path (RTX 5090 only: odd widths up to 1024, at most 2048 rows): a CTA of 128 threads
+// a row (a third of the loads and arithmetic a thread issues; a call of a few hundred rows is
 //             latency bound), the two row sums a shuffle and a fixed-order sum of the four warp partials.
-// Staged path (odd widths, many rows): tiles of rows copied to shared memory with cp.async by 4-warp CTAs, normalised there (the affine in registers), copied back out.
+// Staged path (odd widths, many rows): tiles of rows copied to shared memory with
+// cp.async by 4-warp CTAs, normalised there (the affine in registers), copied back out.
 #include "norm_common.cuh"
 
 #include <torch/extension.h>
@@ -41,14 +56,17 @@ namespace {
 constexpr int NTF = 128;      // threads per CTA, forward kernels
 constexpr int NTB = 256;      // threads per CTA, vector backward
 constexpr int CHUNK_GROUPS = 4;   // row groups a persistent backward warp takes from the work counter at a time
-// the backward walks the rows from the last to the first: the forward touched the last rows most recently, so they are the ones still in L2 (5090: 96 MB, d 64 / 256 / 384 training 5-8 % faster)
+// the backward walks the rows from the last to the first: the forward touched the last rows most
+// recently, so they are the ones still in L2 (5090: 96 MB, d 64 / 256 / 384 training 5-8 % faster)
 #ifndef BWD_NOREV
 #define BWD_ROW(i, M) ((M) - 1 - (i))
 #else
 #define BWD_ROW(i, M) (i)
 #endif
 #ifndef BWD_MINB_WIDE
-#define BWD_MINB_WIDE 1   // CTAs a SM the bf16 backward (V >= 2) is compiled for (the launch bound the compiler sees): a cap of 128 registers (two 256-thread CTAs) spilled the dw / db accumulators of the rows of 3 and 4 chunks a lane (d 384 / 512 bf16: 96-820 bytes of local memory, 10 % behind Triton on the 5090)
+#define BWD_MINB_WIDE 1   // CTAs a SM the bf16 backward (V >= 2) is compiled for (the launch bound the compiler sees): a cap
+                          // of 128 registers (two 256-thread CTAs) spilled the dw / db accumulators of the rows of 3 and 4
+                          // chunks a lane (d 384 / 512 bf16: 96-820 bytes of local memory, 10 % behind Triton on the 5090)
 #endif
 #ifndef BWD_NT_WIDE
 #define BWD_NT_WIDE 128   // threads of its CTA (1 CTA is bounded by 255 registers: 3-4 CTAs of 4 warps a SM at the 150-170 it takes)
@@ -63,12 +81,14 @@ __device__ __forceinline__ const void* param_ptr(const void* p, bool is_bf16, lo
 }
 
 // ------------------------------------------------------------------------------------------------------------------ forward, vector path
-// UN row groups per warp (a warp's 32 / G rows each, UN groups `wstride` apart): the loads of all of them are issued before any is computed and the weight / bias are loaded once for all
-// of them -- a warp moves UN V 512 bytes at a time instead of V 512, which is what a mid-sized problem (a few waves of one-shot CTAs) needs to keep its bytes in flight.
+// UN row groups per warp (a warp's 32 / G rows each, UN groups `wstride` apart): the loads of all of them are issued before any is computed
+// and the weight / bias are loaded once for all of them -- a warp moves UN V 512 bytes at a time instead of V 512, which is what a
+// mid-sized problem (a few waves of one-shot CTAs) needs to keep its bytes in flight.
 template <typename XT, int G, int V, int UN, bool RMS, bool WBF, bool WEARLY>
 __global__ void __launch_bounds__(NTF) fwd_vec(const XT* __restrict__ X, XT* __restrict__ Y, const void* __restrict__ W, const void* __restrict__ B, bool,
                                                const XT* __restrict__ RS, float* __restrict__ MEAN, float* __restrict__ RSTD, long M, int N, float eps) {
-  constexpr bool w_bf = WBF;   // the parameter dtype is a compile-time constant: a runtime flag put every parameter load behind a predicated convert that waited for it (a DRAM round trip per chunk)
+  constexpr bool w_bf = WBF;   // the parameter dtype is a compile-time constant: a runtime flag put every parameter
+                               // load behind a predicated convert that waited for it (a DRAM round trip per chunk)
   constexpr int CE = Chunk<XT>::CE, RPW = 32 / G;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int g = lane & (G - 1), sub = lane / G;
@@ -95,7 +115,8 @@ __global__ void __launch_bounds__(NTF) fwd_vec(const XT* __restrict__ X, XT* __r
     }
   } else {
 #pragma unroll
-    for (int v = 0; v < V; ++v) {                    // wide rows read their parameters per chunk after the statistics: warm L1 now, together
+    for (int v = 0; v < V; ++v) {                    // wide rows read their parameters per chunk
+                                                     // after the statistics: warm L1 now, together
       if (W) prefetch_l1(param_ptr(W, w_bf, (long)(g + G * v) * CE));
       if (B) prefetch_l1(param_ptr(B, w_bf, (long)(g + G * v) * CE));
     }
@@ -159,8 +180,9 @@ template <typename XT, int V, int UN> struct BwdRegs {
   float mean[UN], rstd[UN], rs[UN];
 };
 
-// UN row groups (a warp's 32 / G rows each, at rg0, rg0 + step, ...; the first `cnt` of them valid): the loads of all of them are issued before any is computed (a warp keeps UN groups
-// in flight: narrow rows move little data per group).  The x / dy chunks stay packed (widened where used).
+// UN row groups (a warp's 32 / G rows each, at rg0, rg0 + step, ...; the first `cnt` of them valid): the loads of all of them are issued
+// before any is computed (a warp keeps UN groups in flight: narrow rows move little data per group).  The x / dy chunks stay packed
+// (widened where used).
 template <typename XT, int G, int V, int MODE, int UN>
 __device__ __forceinline__ void bwd_load(BwdRegs<XT, V, UN>& R, long rg0, long step, int cnt, const XT* __restrict__ DY, const XT* __restrict__ X, const XT* __restrict__ RS,
                                          const float* __restrict__ MEAN, const float* __restrict__ RSTD, long M, int N, int g, int sub) {
@@ -237,7 +259,8 @@ __device__ __forceinline__ void bwd_groups(long rg0, long step, int cnt, const X
   bwd_compute<XT, G, V, MODE, UN>(R, w, DX, aw, ab, N, invN, g);
 }
 
-// the CTA's partial row of dw / db: into the partial-sum matrix, or -- a call of one CTA, where the partial row is the answer -- straight into the gradient (its dtype), which saves the reduction kernel
+// the CTA's partial row of dw / db: into the partial-sum matrix, or -- a call of one CTA, where the
+// partial row is the answer -- straight into the gradient (its dtype), which saves the reduction kernel
 __device__ __forceinline__ void store_partial(float* __restrict__ P, void* __restrict__ Out, bool o_bf, int N, int t, float s) {
   if (Out) {
     if (o_bf) reinterpret_cast<bf*>(Out)[t] = __float2bfloat16_rn(s);
@@ -247,7 +270,8 @@ __device__ __forceinline__ void store_partial(float* __restrict__ P, void* __res
   }
 }
 
-// row groups in flight per iteration of a backward warp: more when a group is little data; every knob below was measured on both cards (A-B-A-B, CUDA graph, flushed L2)
+// row groups in flight per iteration of a backward warp: more when a group is little
+// data; every knob below was measured on both cards (A-B-A-B, CUDA graph, flushed L2)
 #ifndef BWD_SMALL_GROUPS
 #define BWD_SMALL_GROUPS 2048   // up to this many row groups: CTAs of 128 threads
 #endif
@@ -255,17 +279,21 @@ __device__ __forceinline__ void store_partial(float* __restrict__ P, void* __res
 #if defined(MWE_SM120)
 #define BWD_ROWS_CTA 64         // rows a CTA at least (every CTA is a partial row of dw / db); RTX 5090: 32 / 64 / 128 the same
 #else
-#define BWD_ROWS_CTA 32         // A100: 16384 x 128 / 64 fp32 and 8192 x 128 training 2-5 % faster than 64 (more warps in flight), 128 slower
+#define BWD_ROWS_CTA 32         // A100: 16384 x 128 / 64 fp32 and 8192 x 128 training 2-5
+                                // % faster than 64 (more warps in flight), 128 slower
 #endif
 #endif
 #ifndef BWD_PREFETCH
-#define BWD_PREFETCH 1          // the loads of the next batch of a warp issued before this batch is computed (rows of one chunk a lane; with two the doubled registers cost 10 % at d 256 fp32)
+#define BWD_PREFETCH 1          // the loads of the next batch of a warp issued before this batch is computed (rows
+                                // of one chunk a lane; with two the doubled registers cost 10 % at d 256 fp32)
 #endif
 #ifndef BWD_UN_V1
 #if defined(MWE_SM120)
-#define BWD_UN_V1 4             // row groups a warp has in flight, rows of one chunk a lane (d 64 / 128 bf16, d 128 fp32); RTX 5090: 4 (1 / 2 / 8 / 16 slower)
+#define BWD_UN_V1 4             // row groups a warp has in flight, rows of one chunk a lane (d 64
+                                // / 128 bf16, d 128 fp32); RTX 5090: 4 (1 / 2 / 8 / 16 slower)
 #else
-#define BWD_UN_V1 2             // A100: 2 (4 was 3 % slower, 8 / 16 6-20 % slower: the kernel's code grows with it and a small call runs it cold)
+#define BWD_UN_V1 2             // A100: 2 (4 was 3 % slower, 8 / 16 6-20 % slower: the
+                                // kernel's code grows with it and a small call runs it cold)
 #endif
 #endif
 #ifndef BWD_UN_V2
@@ -273,15 +301,18 @@ __device__ __forceinline__ void store_partial(float* __restrict__ P, void* __res
 #endif
 template <int V> constexpr int bwd_unroll() { return V == 1 ? BWD_UN_V1 : (V == 2 ? BWD_UN_V2 : 1); }
 
-// DYN: the warps take chunks of CHUNK_GROUPS row groups from the work counter CTR (zeroed by the host); otherwise a static grid-stride assignment.
-// The CTA is capped at two per SM (128 registers) for V >= 2, which is what a row of 768 bf16 needs (V = 3 chunks per lane, 24 dw and 24 db partials).
+// DYN: the warps take chunks of CHUNK_GROUPS row groups from the work counter CTR (zeroed by the host); otherwise a static grid-stride
+// assignment. The CTA is capped at two per SM (128 registers) for V >= 2, which is what a row of 768 bf16 needs (V = 3 chunks per lane, 24
+// dw and 24 db partials).
 template <typename XT, int G, int V, int MODE, bool DYN, bool ONE = false>
 __global__ void __launch_bounds__(NTB, (V >= 2 && sizeof(XT) == 2) ? BWD_MINB_WIDE : (V >= 2 ? 2 : 1)) bwd_vec(const XT* __restrict__ DY, const XT* __restrict__ X, const void* __restrict__ W, bool w_bf,
                                                                const XT* __restrict__ RS, const float* __restrict__ MEAN, const float* __restrict__ RSTD, XT* __restrict__ DX,
                                                                float* __restrict__ PDW, float* __restrict__ PDB, int* __restrict__ CTR, long M, int N, void* DWo, void* DBo, bool o_bf) {
   constexpr int CE = Chunk<XT>::CE, RPW = 32 / G;
   constexpr bool DB = MODE == 0;
-  constexpr int UN = ONE ? 1 : bwd_unroll<V>();   // ONE: every warp has at most one row group (a small M): the code is a quarter of the size (1784 -> ~500 instructions of d 256 bf16), which is most of such a call: its instructions come from DRAM through a flushed L2
+  constexpr int UN = ONE ? 1 : bwd_unroll<V>();   // ONE: every warp has at most one row group (a small M): the code is a
+                                                  // quarter of the size (1784 -> ~500 instructions of d 256 bf16), which is
+                                                  // most of such a call: its instructions come from DRAM through a flushed L2
   extern __shared__ float red[];                    // [warps][N]
   const int nthr = blockDim.x, nwarp = nthr >> 5;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -317,7 +348,8 @@ __global__ void __launch_bounds__(NTB, (V >= 2 && sizeof(XT) == 2) ? BWD_MINB_WI
     const long stride = (long)gridDim.x * nwarp;
     long rg = (long)blockIdx.x * nwarp + warp;
     if constexpr (BWD_PREFETCH && !ONE && V == 1) {
-      // software pipeline: the loads of the next batch are in flight while this one is computed (a warp is otherwise idle for one DRAM round trip a batch, and a small call has 2-4 batches)
+      // software pipeline: the loads of the next batch are in flight while this one is computed (a
+      // warp is otherwise idle for one DRAM round trip a batch, and a small call has 2-4 batches)
       if (rg < ngroups) {
         BwdRegs<XT, V, UN> cur, nxt;
         bwd_load<XT, G, V, MODE, UN>(cur, rg, stride, (int)min((long)UN, (ngroups - rg + stride - 1) / stride), DY, X, RS, MEAN, RSTD, M, N, g, sub);
@@ -336,7 +368,8 @@ __global__ void __launch_bounds__(NTB, (V >= 2 && sizeof(XT) == 2) ? BWD_MINB_WI
         bwd_groups<XT, G, V, MODE, UN>(rg, stride, (int)min((long)UN, (ngroups - rg + stride - 1) / stride), DY, X, w, RS, MEAN, RSTD, DX, aw, ab, M, N, invN, g, sub);
     }
   }
-  // the rows of a warp's sub-groups -> one row of partial sums per warp (every sub-group gets the sum), then one per CTA through shared memory
+  // the rows of a warp's sub-groups -> one row of partial sums per warp
+  // (every sub-group gets the sum), then one per CTA through shared memory
   if constexpr (RPW > 1) {
 #pragma unroll
     for (int o = G; o < 32; o <<= 1)
@@ -382,9 +415,10 @@ __global__ void __launch_bounds__(NTB, (V >= 2 && sizeof(XT) == 2) ? BWD_MINB_WI
 }
 
 // ------------------------------------------------------------------------------------------------------------------ partial sums -> dw, db
-// P partial rows [P, N] added in a fixed order.  Block (8, 32): thread (x, y) owns the column quad 8 blockIdx.x + x (float4 loads: N a multiple of 4) and the rows y, y + 32, ...;
-// eight rows are loaded before any is added (the partials sit in L2: it is the load latency, not the bandwidth, that a small reduction pays for), so up to 256 partial rows take one
-// round of loads.  The 32 row slices fold through the shuffles of a warp (lane = 8 y' + x: the four slices of a warp) and one shared-memory round across the eight warps.
+// P partial rows [P, N] added in a fixed order.  Block (8, 32): thread (x, y) owns the column quad 8 blockIdx.x + x (float4 loads: N a
+// multiple of 4) and the rows y, y + 32, ...; eight rows are loaded before any is added (the partials sit in L2: it is the load latency,
+// not the bandwidth, that a small reduction pays for), so up to 256 partial rows take one round of loads.  The 32 row slices fold through
+// the shuffles of a warp (lane = 8 y' + x: the four slices of a warp) and one shared-memory round across the eight warps.
 __device__ __forceinline__ float4 add4(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
 __device__ __forceinline__ float4 shfl_xor4(float4 v, int o) {
   return make_float4(__shfl_xor_sync(0xffffffffu, v.x, o), __shfl_xor_sync(0xffffffffu, v.y, o), __shfl_xor_sync(0xffffffffu, v.z, o), __shfl_xor_sync(0xffffffffu, v.w, o));
@@ -458,11 +492,12 @@ __global__ void __launch_bounds__(512) reduce_partials(const float* __restrict__
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------ scalar path (any width, any alignment)
-// VS > 0: the row is cached in registers, lane l holding columns l + 32 k (k < VS, N <= 32 VS); VS = 0: the row is read again from L1 for each pass.
-// one row held at `x` (global or shared memory) normalised into `y` (may be the same place) by the 32 lanes of a warp; mean / rstd come back in every lane
-// volatile read-only loads: the compiler keeps them in program order and does not sink a load behind the first use of an earlier one, so a row of 27 columns and its 54
-// parameter loads are all in flight together (left to itself it issued groups of six and waited for each group: ~14 dependent round trips, bf16 rows 1 us behind fp32 ones)
+// ------------------------------------------------------------------------------------------------------------------ scalar path (any
+// width, any alignment) VS > 0: the row is cached in registers, lane l holding columns l + 32 k (k < VS, N <= 32 VS); VS = 0: the row is
+// read again from L1 for each pass. one row held at `x` (global or shared memory) normalised into `y` (may be the same place) by the 32
+// lanes of a warp; mean / rstd come back in every lane volatile read-only loads: the compiler keeps them in program order and does not sink
+// a load behind the first use of an earlier one, so a row of 27 columns and its 54 parameter loads are all in flight together (left to
+// itself it issued groups of six and waited for each group: ~14 dependent round trips, bf16 rows 1 us behind fp32 ones)
 __device__ __forceinline__ float ldg_f32(const float* p) { float v; asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(v) : "l"(p)); return v; }
 __device__ __forceinline__ float ldg_el(const float* p) { return ldg_f32(p); }
 __device__ __forceinline__ float ldg_el(const bf* p) { unsigned short u; asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(u) : "l"(p)); return __uint_as_float((unsigned)u << 16); }
@@ -475,8 +510,8 @@ __device__ __forceinline__ void norm_row_scalar(const XT* x, XT* y, int N, int l
   float xr[VR], wr[VR], br[VR];
   float s = 0.f;
   if constexpr (VS > 0) {
-    // every load of the row and of the parameters is issued before any is used (the stores come last: a load placed after a store is serialised behind it, which cost a 27-column
-    // row 5 of its 9 microseconds)
+    // every load of the row and of the parameters is issued before any is used (the stores come last: a load placed after a store is
+    // serialised behind it, which cost a 27-column row 5 of its 9 microseconds)
 #pragma unroll
     for (int k = 0; k < VS; ++k) { const int c = lane + 32 * k; xr[k] = ldg_el(x + min(c, N - 1)); }
 #pragma unroll
@@ -541,11 +576,12 @@ __global__ void __launch_bounds__(NTF) fwd_scalar(const XT* __restrict__ X, XT* 
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------ row-per-CTA path (odd widths, few rows)
-// A row of N <= 1024 (any alignment) is normalised by a whole CTA of NTR threads, thread t on columns t + NTR k: a third of the loads / arithmetic a lane of the warp-per-row kernel
-// above has to issue for the same row (VS = 27 columns at d 833 against VK = 7), which is the whole latency of a call of a few hundred rows (each warp-per-row lane runs ~100 loads
-// and ~400 instructions in series while most SMs idle).  Every load of the row and of the parameters is issued up front (volatile, as in norm_row_scalar); the two row sums are a
-// warp shuffle and a fixed-order sum of the NTR / 32 warp partials through shared memory (deterministic).
+// ------------------------------------------------------------------------------------------------------------------ row-per-CTA path (odd
+// widths, few rows) A row of N <= 1024 (any alignment) is normalised by a whole CTA of NTR threads, thread t on columns t + NTR k: a third
+// of the loads / arithmetic a lane of the warp-per-row kernel above has to issue for the same row (VS = 27 columns at d 833 against VK =
+// 7), which is the whole latency of a call of a few hundred rows (each warp-per-row lane runs ~100 loads and ~400 instructions in series
+// while most SMs idle).  Every load of the row and of the parameters is issued up front (volatile, as in norm_row_scalar); the two row sums
+// are a warp shuffle and a fixed-order sum of the NTR / 32 warp partials through shared memory (deterministic).
 constexpr int NTR = 128;
 template <typename XT, int VK, bool RMS, bool WBF>
 __global__ void __launch_bounds__(NTR) fwd_rowcta(const XT* __restrict__ X, XT* __restrict__ Y, const void* __restrict__ W, const void* __restrict__ B, bool,
@@ -607,13 +643,15 @@ __global__ void __launch_bounds__(NTR) fwd_rowcta(const XT* __restrict__ X, XT* 
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------ staged path (odd widths, M large)
-// A row of N elements is not a whole number of 16-byte chunks, but U rows are (U = 16 / gcd(16, row bytes), 8 bf16 rows of 267): a unit of U rows is contiguous, 16-byte
-// aligned and a whole number of chunks.  A CTA of NW warps copies a tile of R rows (a multiple of U) into shared memory with cp.async (coalesced, 16 bytes a lane), the warps
-// normalise their rows there in place (lane l on columns l + 32 k: scalar shared-memory accesses, which never miss) and the tile is copied back out the same way.  The tail rows
-// (M mod U) are the scalar kernel's.  The weight / bias of the lane's columns are loaded into registers once, while the tile's copy is in flight (per row they were two more
-// loads an element: the kernel is issue bound at 2-byte elements).  Small CTAs and tiles (many resident per SM) overlap one CTA's copy with another's arithmetic (the H100
-// staged forward, general/ln_rows.cu, is the same scheme).  VS = ceil(N / 32) rounded up to a built value (an exact fit for the requirement widths: idle slots are issue).
+// ------------------------------------------------------------------------------------------------------------------ staged path (odd
+// widths, M large) A row of N elements is not a whole number of 16-byte chunks, but U rows are (U = 16 / gcd(16, row bytes), 8 bf16 rows of
+// 267): a unit of U rows is contiguous, 16-byte aligned and a whole number of chunks.  A CTA of NW warps copies a tile of R rows (a
+// multiple of U) into shared memory with cp.async (coalesced, 16 bytes a lane), the warps normalise their rows there in place (lane l on
+// columns l + 32 k: scalar shared-memory accesses, which never miss) and the tile is copied back out the same way.  The tail rows (M mod U)
+// are the scalar kernel's.  The weight / bias of the lane's columns are loaded into registers once, while the tile's copy is in flight (per
+// row they were two more loads an element: the kernel is issue bound at 2-byte elements).  Small CTAs and tiles (many resident per SM)
+// overlap one CTA's copy with another's arithmetic (the H100 staged forward, general/ln_rows.cu, is the same scheme).
+// VS = ceil(N / 32) rounded up to a built value (an exact fit for the requirement widths: idle slots are issue).
 constexpr int NTG = 256, NWG = NTG / 32;   // the staged backward's CTA
 
 template <typename XT, int VS, bool RMS, int NW, bool WBF>
@@ -679,7 +717,8 @@ __global__ void __launch_bounds__(NW * 32) fwd_stage(const XT* __restrict__ X, X
   for (int c = tid; c < nchunks; c += NT) *reinterpret_cast<uint4*>(gy + 16 * c) = *reinterpret_cast<const uint4*>(smem + 16 * c);
 }
 
-// one row of the backward: xs = x, ds = dy (scaled by the row scale) in, dxs = dx out (ds and dxs may be the same place); the lane's columns l + 32 k keep their dw / db partials in aw / ab
+// one row of the backward: xs = x, ds = dy (scaled by the row scale) in, dxs = dx out (ds and dxs
+// may be the same place); the lane's columns l + 32 k keep their dw / db partials in aw / ab
 template <typename XT, int VS, bool RMS>
 __device__ __forceinline__ void bwd_row_scalar(const XT* xs, const XT* ds, XT* dxs, int N, int lane, const float (&wreg)[VS], float mean, float rstd, float rs, float (&aw)[VS], float (&ab)[VS]) {
   const float invN = 1.f / (float)N;
@@ -707,7 +746,8 @@ __device__ __forceinline__ void bwd_row_scalar(const XT* xs, const XT* ds, XT* d
   }
 }
 
-// Persistent CTAs (static tile assignment, two stages of cp.async prefetch); the dw / db partials of the lanes' columns are added in registers and folded into one partial row per CTA.
+// Persistent CTAs (static tile assignment, two stages of cp.async prefetch); the dw / db partials
+// of the lanes' columns are added in registers and folded into one partial row per CTA.
 template <typename XT, int VS, bool RMS, int RPT>
 __global__ void __launch_bounds__(NTG) bwd_stage(const XT* __restrict__ DY, const XT* __restrict__ X, const void* __restrict__ W, bool w_bf, const XT* __restrict__ RS,
                                                  const float* __restrict__ MEAN, const float* __restrict__ RSTD, XT* __restrict__ DX, float* __restrict__ PDW,
@@ -811,7 +851,8 @@ __global__ void __launch_bounds__(NTG) bwd_stage(const XT* __restrict__ DY, cons
   }
 }
 
-// four warps per CTA; each warp keeps its own dw / db partial row in shared memory (a lane touches only its own columns), one partial row per CTA at the end
+// four warps per CTA; each warp keeps its own dw / db partial row in shared memory
+// (a lane touches only its own columns), one partial row per CTA at the end
 constexpr int NTS = 128, NWS = NTS / 32;
 
 template <typename XT, int VS, bool RMS>
@@ -862,8 +903,9 @@ __global__ void __launch_bounds__(NTS) bwd_scalar(const XT* __restrict__ DY, con
   }
 }
 
-// Scalar backward with the row cached in registers (N <= 32 VS): per row every load (x, dy) is issued before any is used and dx is written last (`bwd_row_scalar`); the dw / db partials stay
-// in the lane's registers over the warp's rows (no shared-memory read-modify-write per element) and are folded through shared memory into one partial row per CTA.
+// Scalar backward with the row cached in registers (N <= 32 VS): per row every load (x, dy) is issued before any is used and dx is written
+// last (`bwd_row_scalar`); the dw / db partials stay in the lane's registers over the warp's rows (no shared-memory read-modify-write per
+// element) and are folded through shared memory into one partial row per CTA.
 template <typename XT, int VS, bool RMS>
 __global__ void __launch_bounds__(NTS) bwd_scalar_reg(const XT* __restrict__ DY, const XT* __restrict__ X, const void* __restrict__ W, bool w_bf, const XT* __restrict__ RS,
                                                       const float* __restrict__ MEAN, const float* __restrict__ RSTD, XT* __restrict__ DX, float* __restrict__ PDW,
@@ -911,9 +953,10 @@ __global__ void __launch_bounds__(NTS) bwd_scalar_reg(const XT* __restrict__ DY,
   }
 }
 
-// Wide rows (bf16, N = 256 V, V = 6, 8, 10: 1536 / 2048 / 2560 columns): a warp per row, the 32 lanes owning chunks lane + 32 v, the row's x and dy chunks packed in registers (16 V registers).  The
-// dw / db partials of a lane (8 V floats each) do not fit the registers next to them: they are accumulated into the warp's own rows of shared memory (a lane touches only its own columns, so no
-// atomics and no barrier), then folded across the warps into one partial row per CTA like the other backward kernels.
+// Wide rows (bf16, N = 256 V, V = 6, 8, 10: 1536 / 2048 / 2560 columns): a warp per row, the 32 lanes owning chunks lane + 32 v, the row's
+// x and dy chunks packed in registers (16 V registers).  The dw / db partials of a lane (8 V floats each) do not fit the registers next to
+// them: they are accumulated into the warp's own rows of shared memory (a lane touches only its own columns, so no atomics and no barrier),
+// then folded across the warps into one partial row per CTA like the other backward kernels.
 template <typename XT, int V, int MODE>
 __global__ void __launch_bounds__(NTS) bwd_wide(const XT* __restrict__ DY, const XT* __restrict__ X, const void* __restrict__ W, bool w_bf, const XT* __restrict__ RS,
                                                 const float* __restrict__ MEAN, const float* __restrict__ RSTD, XT* __restrict__ DX, float* __restrict__ PDW,
@@ -1036,7 +1079,8 @@ template <typename T> const T* optp_t(const c10::optional<at::Tensor>& t) { retu
 template <typename T> T* optp_w(const c10::optional<at::Tensor>& t) { return t.has_value() && t->defined() ? reinterpret_cast<T*>(t->data_ptr()) : nullptr; }
 bool aligned16(const void* p) { return p == nullptr || (reinterpret_cast<uintptr_t>(p) & 15) == 0; }
 
-// the lane group of the vector path for a row of NV chunks: (G, V), or (0, 0) when the row is not served (odd NV: a lane per row is not worth a path)
+// the lane group of the vector path for a row of NV chunks: (G, V), or (0,
+// 0) when the row is not served (odd NV: a lane per row is not worth a path)
 std::pair<int, int> lane_group(int NV) {
   int g = 1;
   while (g < 32 && NV % (2 * g) == 0) g *= 2;
@@ -1044,10 +1088,12 @@ std::pair<int, int> lane_group(int NV) {
   return {g, NV / g};
 }
 
-// What a bf16 forward is run with, by width and size (E = M x N elements; measured in the production op, a fresh output each call, CUDA graph: probes/ln_fwd_knobs.py).  A problem of a
-// few waves of one-shot CTAs with one narrow row group a warp keeps too few bytes in flight per warp: two row groups a warp (the loads of both issued first, the weight / bias loaded once for
-// both) took 5-20 % off the mid-sized forwards; at the sizes where HBM is the limit every configuration is the same speed (and below ~1M elements the second group only adds latency).
-// 64 wide rows: the lane group follows the size (8 lanes a row at the ends, 4 in between: 8 rows a warp, a shorter shuffle chain).
+// What a bf16 forward is run with, by width and size (E = M x N elements; measured in the production op, a fresh output each call, CUDA
+// graph: probes/ln_fwd_knobs.py).  A problem of a few waves of one-shot CTAs with one narrow row group a warp keeps too few bytes in flight
+// per warp: two row groups a warp (the loads of both issued first, the weight / bias loaded once for both) took 5-20 % off the mid-sized
+// forwards; at the sizes where HBM is the limit every configuration is the same speed (and below ~1M elements the second group only adds
+// latency). 64 wide rows: the lane group follows the size (8 lanes a row
+// at the ends, 4 in between: 8 rows a warp, a shorter shuffle chain).
 struct FwdCfg { int G, UN; };
 FwdCfg fwd_cfg_bf16(int N, long M, int G0) {
   const double E = (double)M * (double)N;
@@ -1062,13 +1108,15 @@ FwdCfg fwd_cfg_bf16(int N, long M, int G0) {
     case 128: return {16, E < 1.2e6 ? 1 : 2};
     case 256: return {32, (E >= 1.2e6 && E < 1.2e7) ? 2 : 1};
 #if defined(MWE_SM120)
-    case 384: return {16, 1};   // RTX 5090 (kernel durations, L2 flushed, 16384 x 384 pair rows 17.0 -> 15.1 us; a second row group a warp only costs there)
+    case 384: return {16, 1};   // RTX 5090 (kernel durations, L2 flushed, 16384 x 384 pair rows
+                                // 17.0 -> 15.1 us; a second row group a warp only costs there)
 #else
     case 384: return {16, (E >= 4e6 && E < 1.2e7) ? 2 : 1};
 #endif
     case 512: return {32, (E >= 2e6 && E < 2e7) ? 2 : 1};
 #if defined(MWE_SM120)
-    case 768: return {32, 1};   // RTX 5090: one row group a warp at every size (7680 x 768 bf16 1.12 -> 1.09 of the Triton kernel, 10240 rows 1.12 -> 0.97)
+    case 768: return {32, 1};   // RTX 5090: one row group a warp at every size (7680 x 768 bf16
+                                // 1.12 -> 1.09 of the Triton kernel, 10240 rows 1.12 -> 0.97)
 #else
     case 768: return {32, (E >= 2e6 && E < 8e6) ? 2 : 1};
 #endif
@@ -1078,9 +1126,10 @@ FwdCfg fwd_cfg_bf16(int N, long M, int G0) {
 // (lane group, chunks per lane, row groups per warp) the bf16 configurations above add to the default pairs
 #define NORMS_TRIPLES_FWD_BF(X) X(2, 1, 2) X(2, 1, 4) X(8, 1, 2) X(4, 2, 1) X(4, 2, 2) X(16, 1, 2) X(32, 1, 2) X(16, 3, 2) X(32, 2, 2) X(32, 3, 2)
 
-// Weight / bias loaded up front (every load of the row and of its parameters in flight together: one DRAM round trip instead of two): the rows of up to 6 chunks a lane always (fp32 d 768,
-// bf16 d 768 / 512 / ...), the wider ones (bf16 d 2560: 10 chunks, 160 parameter registers) while the call is small enough (a few hundred rows: occupancy is not the limit);
-// a large call keeps the per-chunk parameter loads behind the statistics.  A100 d 2560 L 768: 1.35x -> 0.84x of the Triton kernel; fp32 d 768: 1.3-1.5x -> 0.9x.
+// Weight / bias loaded up front (every load of the row and of its parameters in flight together: one DRAM round trip instead of two): the
+// rows of up to 6 chunks a lane always (fp32 d 768, bf16 d 768 / 512 / ...), the wider ones (bf16 d 2560: 10 chunks, 160 parameter
+// registers) while the call is small enough (a few hundred rows: occupancy is not the limit); a large call keeps the per-chunk parameter
+// loads behind the statistics.  A100 d 2560 L 768: 1.35x -> 0.84x of the Triton kernel; fp32 d 768: 1.3-1.5x -> 0.9x.
 template <typename XT, int V> constexpr bool early_default() { return V <= 6; }
 constexpr long EARLY_MAX_ROWS = 2048;
 
@@ -1144,7 +1193,8 @@ void run_fwd_rowcta(const XT* X, XT* Y, const void* W, const void* B, bool w_bf,
 
 // rows served by the row-per-CTA kernel instead of the warp-per-row one (odd widths up to 1024):
 #if defined(MWE_SM120)
-constexpr long ROWCTA_MAX_ROWS = 2048;    // RTX 5090: 833 x 128 .. 2048 rows 1.0-1.3 of the Triton kernel -> 0.85-1.0 (kernel durations, L2 flushed)
+constexpr long ROWCTA_MAX_ROWS = 2048;    // RTX 5090: 833 x 128 .. 2048 rows 1.0-1.3 of the Triton
+                                          // kernel -> 0.85-1.0 (kernel durations, L2 flushed)
 #else
 constexpr long ROWCTA_MAX_ROWS = -1;      // A100: the warp-per-row kernel is 8 % faster there (probe), the row-per-CTA one is not used
 #endif
@@ -1191,8 +1241,9 @@ int vs_bucket(int N) { return N <= 96 ? 3 : N <= 160 ? 5 : N <= 288 ? 9 : N <= 3
 // the staged forward's values per lane: an exact fit for the requirement widths (9: 267, 15: 451, 21: 651, 27: 831 / 833)
 int vs_fwd_bucket(int N) { return N <= 96 ? 3 : N <= 160 ? 5 : N <= 288 ? 9 : N <= 384 ? 12 : N <= 480 ? 15 : N <= 576 ? 18 : N <= 672 ? 21 : N <= 864 ? 27 : 32; }
 
-// The staged forward's geometry: CTAs of 4 warps, tiles of the whole units in 16 KB (both dtypes; probe on A100, graph timing, L2 flushed, 267 / 651 x L128-768:
-// 2 / 8 warps and 4-41 KB tiles were the same or up to 20 % slower; 8 warps of 10 KB, the old geometry, were 15-25 % slower on the bf16 rows).
+// The staged forward's geometry: CTAs of 4 warps, tiles of the whole units in 16 KB (both dtypes; probe on A100, graph timing, L2 flushed,
+// 267 / 651 x L128-768: 2 / 8 warps and 4-41 KB tiles were the same or up to 20 % slower; 8 warps of 10 KB, the old geometry, were 15-25 %
+// slower on the bf16 rows).
 constexpr int STAGE_FWD_NW = 4;
 constexpr long STAGE_FWD_TILE = 16384;
 
@@ -1258,8 +1309,9 @@ void run_bwd_vec(const XT* DY, const XT* X, const void* W, bool w_bf, const XT* 
   constexpr int RPW = 32 / G;
   const long groups = (M + RPW - 1) / RPW;
   const int sms = sm_count();
-  // the persistent grid: at most one wave of CTAs of NTB threads.  Little work (a small M) takes smaller CTAs and, past one CTA per SM, no more than one per 64 rows: every CTA
-  // costs one partial row of dw / db (written, then read by the reduction kernel, whose latency is what a small M pays for), and a warp keeps several row groups in flight anyway.
+  // the persistent grid: at most one wave of CTAs of NTB threads.  Little work (a small M) takes smaller CTAs and, past one CTA per SM, no
+  // more than one per 64 rows: every CTA costs one partial row of dw / db (written, then read by the reduction kernel, whose latency is
+  // what a small M pays for), and a warp keeps several row groups in flight anyway.
   const int nt = groups <= BWD_SMALL_GROUPS ? 128 : ((V >= 2 && sizeof(XT) == 2) ? BWD_NT_WIDE : NTB);
   const size_t dyn = (size_t)(nt / 32) * N * sizeof(float);
   auto stat = bwd_vec<XT, G, V, MODE, false>;
@@ -1454,8 +1506,8 @@ void check_params(const char* what, const c10::optional<at::Tensor>& t, int64_t 
 
 }  // namespace
 
-// y = norm(x) over the rows of x [M, N] (contiguous, bf16 or fp32).  w / b: [N] fp32 or bf16 (None: ones / zeros; one dtype for both); rs: [M] in x's dtype or None; mean / rstd:
-// [M] fp32 or None (the statistics for the backward; mean is None for RMSNorm).
+// y = norm(x) over the rows of x [M, N] (contiguous, bf16 or fp32).  w / b: [N] fp32 or bf16 (None: ones / zeros; one dtype for both); rs:
+// [M] in x's dtype or None; mean / rstd: [M] fp32 or None (the statistics for the backward; mean is None for RMSNorm).
 void norm_fwd(at::Tensor x, c10::optional<at::Tensor> w, c10::optional<at::Tensor> b, c10::optional<at::Tensor> rs, at::Tensor y, c10::optional<at::Tensor> mean,
               c10::optional<at::Tensor> rstd, double eps, bool rms) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() && y.is_contiguous() && y.sizes() == x.sizes() && y.scalar_type() == x.scalar_type(), "norm_fwd: x / y");

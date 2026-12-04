@@ -1,8 +1,9 @@
-// var_rows_tf32.cu — the row-wise fp32 stages the B200 variant blocks' fp32 training adds to rows_tf32.cu's (2026-11-17; sm_100a, CUDA cores;
+// var_rows_tf32.cu — the row-wise fp32 stages the B200 variant blocks' fp32 training adds to rows_tf32.cu's (sm_100a, CUDA cores;
 // rows of 128 channels, one warp per row, a lane holds 4 consecutive channels):
 //   f32_adaln_bwd_id  f32_adaln_bwd for Chai-1's identity AdaLN: the scale is raw (1 + W c), so d scale = dx LN(a) (no sigmoid backward);
 //                     da = dres + LN backward of dx * scale, d shift = dx. Tables with fewer rows than a (shared by the samples): summed.
-//   f32_kqln_fwd      RoseTTAFold3's flat q / k LayerNorm on the projection P [M][512] = [q | k | v | g], in place: the raw q | k out to QKR
+//   f32_kqln_fwd      RoseTTAFold3's flat q / k LayerNorm on the projection P [M][512] = [q | k | v | g], in place: the raw q | k out to
+//                     QKR
 //                     [M][256], y_p = rna_tf32(LN(x_p) w_p + b_p) (q / k only feed the attention's kind::tf32 MMAs, which truncate)
 //   f32_kqln_bwd      its backward on dP's dq | dk, in place, and the column sums [d wq | d bq | d wk | d bk] as one partial row per CTA
 //                     (PARTS [grid][512]; the host sums them in order: deterministic)
@@ -131,9 +132,10 @@ f32_kqln_bwd(float* __restrict__ dP, const float* __restrict__ QKR, const float*
   }
 }
 
-// f32_ln_bwd2: the two conditioning LayerNorms' backward from ONE grouped product D [M][384] = [dcn1 | dcn2 | dc0] (the variant blocks' fp32
-// training; rows_tf32.cu's f32_ln_bwd reads three [M][128] tensors):
-//   xn = LN(c);  dc = dc0 + sum_k LN backward of dcn_k g_k;  d g_k += sum_rows dcn_k xn   (PARTS [grid][256] = [d g1 | d g2], a partial row per
+// f32_ln_bwd2: the two conditioning LayerNorms' backward from ONE grouped product D [M][384] = [dcn1 | dcn2 | dc0] (the variant blocks'
+// fp32 training; rows_tf32.cu's f32_ln_bwd reads three [M][128] tensors):
+//   xn = LN(c);  dc = dc0 + sum_k LN backward of dcn_k g_k;  d g_k += sum_rows dcn_k xn   (PARTS [grid][256] = [d g1 | d g2], a partial row
+//                                                                                         per
 //   CTA, summed by the host in order: deterministic). DC [M][128] is a fresh output.
 extern "C" __global__ void __launch_bounds__(256)
 f32_ln_bwd2(const float* __restrict__ c, const float* __restrict__ D, const float* __restrict__ g1, const float* __restrict__ g2,

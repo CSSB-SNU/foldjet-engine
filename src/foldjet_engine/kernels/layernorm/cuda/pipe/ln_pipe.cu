@@ -1,14 +1,17 @@
 // Warp-per-row-group LayerNorm / RMSNorm with a cp.async ring per warp (sm80+; tuned on H100).
 //
-// A row of N elements is N * itemsize / 16 chunks of 16 bytes: TPR lanes of a warp hold it, CH chunks per lane (TPR 16 or 32, CH > 1 only at
-// TPR = 32), so a warp-pass covers RPP = 32 / TPR rows. A warp streams its passes through a ring of STAGES shared-memory stages filled by
+// A row of N elements is N * itemsize / 16 chunks of 16 bytes: TPR lanes of a warp hold it, CH chunks per lane (TPR 16 or 32, CH > 1 only
+// at TPR = 32), so a warp-pass covers RPP = 32 / TPR rows. A warp streams its passes through a ring of STAGES shared-memory stages filled
+// by
 // cp.async: every lane reads back exactly the bytes it copied, so a warp needs no barrier, and a few passes of every warp are in flight at
-// once (the HBM latency x bandwidth product of an H100 needs ~20 KB per SM). The grid is persistent (SMs x resident CTAs); warp w takes passes
-// w, w + W, w + 2W ... so the whole device sweeps the tensor front to back.
+// once (the HBM latency x bandwidth product of an H100 needs ~20 KB per SM). The grid is persistent (SMs x resident CTAs); warp w takes
+// passes w, w + W, w + 2W ... so the whole device sweeps the tensor front to back.
 //
-// forward : y = (x - mean) * rstd * w + b (RMS: mean = 0, no bias), fp32 statistics. The training forward also stores (mean, rstd) per row (8
+// forward : y = (x - mean) * rstd * w + b (RMS: mean = 0, no bias), fp32
+// statistics. The training forward also stores (mean, rstd) per row (8
 //           bytes, 3% of a D128 bf16 row) so the backward is one reduction per row instead of three.
-// backward: dx from x, dy and the saved statistics; the affine gradients are kept in registers per lane, summed over the warps of the CTA in
+// backward: dx from x, dy and the saved statistics; the affine gradients
+// are kept in registers per lane, summed over the warps of the CTA in
 //           shared memory and stored as one fp32 partial row per CTA (plain stores, no atomics); pipe_reduce, launched behind it with
 //           programmatic dependent launch, adds the partial rows in a fixed order and writes dw / db in the weight dtype. Deterministic:
 //           the gradients are bit-reproducible from call to call and replay to replay.
@@ -83,16 +86,19 @@ constexpr int THREADS = WARPS * 32;
 #define MWP_D3CH 1  // the lean multi-chunk direct forward
 #endif
 #ifndef MWP_D3CH_MIN
-#define MWP_D3CH_MIN (int64_t(32) << 20)  // activation bytes from which it runs (below: the ring, 1-2% ahead at x[1, 128, 128, 256] fp32, 16.8 MB)
+#define MWP_D3CH_MIN (int64_t(32) << 20)  // activation bytes from which it runs (below: the ring,
+                                          // 1-2% ahead at x[1, 128, 128, 256] fp32, 16.8 MB)
 #endif
 #ifndef MWP_D3CH_EMAX
-#define MWP_D3CH_EMAX 12  // values a lane holds of a row (CH * VEC) at most: wider rows (bf16 512, fp32 512) stay on the PW 1 direct forward, 3% ahead of it at x[1, 768, 768, 512] bf16
+#define MWP_D3CH_EMAX 12  // values a lane holds of a row (CH * VEC) at most: wider rows (bf16 512, fp32 512)
+                          // stay on the PW 1 direct forward, 3% ahead of it at x[1, 768, 768, 512] bf16
 #endif
 #ifndef MWP_D3CH_PWE
 #define MWP_D3CH_PWE 48  // values a lane holds over its rows (PW * CH * VEC) at most
 #endif
 #ifndef MWP_RED_H100_PMAX
-#define MWP_RED_H100_PMAX 192  // per-CTA partial rows up to which it runs (P = 264 at bf16 N = 384: 4.2 us against pipe_reduce 4.0 us; P = 132: 3.0 against 3.8)
+#define MWP_RED_H100_PMAX 192  // per-CTA partial rows up to which it runs (P = 264 at bf16 N = 384:
+                               // 4.2 us against pipe_reduce 4.0 us; P = 132: 3.0 against 3.8)
 #endif
 #ifndef MWP_RED_H100
 #define MWP_RED_H100 1  // the 1024-thread backward reduce on sm_90
@@ -101,7 +107,8 @@ constexpr int THREADS = WARPS * 32;
 #define MWP_D3STAT_SMEM 1  // the training forward stores a CTA's (mean, rstd) rows together
 #endif
 #ifndef MWP_D3MINB_PW
-#define MWP_D3MINB_PW 4  // from this many rows a warp the build is held to MWP_D3MINB_REGS registers a thread (more CTAs resident, so the grid stays one wave)
+#define MWP_D3MINB_PW 4  // from this many rows a warp the build is held to MWP_D3MINB_REGS
+                         // registers a thread (more CTAs resident, so the grid stays one wave)
 #endif
 #ifndef MWP_D3MINB_REGS
 #define MWP_D3MINB_REGS 64
@@ -147,7 +154,8 @@ template <int TPR> __device__ __forceinline__ void group_sum2(float& a, float& b
   }
 }
 
-// One lane's fp32 affine values for its columns (fill where `p` is null or past N); `p` is 16-byte aligned, read as 4-byte or 16-byte vectors.
+// One lane's fp32 affine values for its columns (fill where `p` is null
+// or past N); `p` is 16-byte aligned, read as 4-byte or 16-byte vectors.
 template <int TPR, int CH, int VEC>
 __device__ __forceinline__ void load_affine(const void* __restrict__ p, int wcode, float fill, int l, int N, float* out) {
 #pragma unroll
@@ -301,7 +309,8 @@ __global__ void __launch_bounds__(THREADS, MWP_MINB_FWD)
 }
 
 // Non-persistent forward for single-chunk rows: a warp takes PW consecutive passes, issues all their loads, then computes and stores; the
-// hardware schedules the CTAs. On rows of 256-512 bytes this keeps HBM busier than the cp.async ring (no startup latency per warp, no lock-step).
+// hardware schedules the CTAs. On rows of 256-512 bytes this keeps HBM
+// busier than the cp.async ring (no startup latency per warp, no lock-step).
 template <typename T, int TPR, int VEC, bool RMS, int PW, bool PAD>
 __global__ void __launch_bounds__(THREADS) direct_fwd(const T* __restrict__ x, const void* __restrict__ w, const void* __restrict__ b, int wcode,
                                                       T* __restrict__ y, float* __restrict__ ws, float2* __restrict__ stats, int64_t M, int N,
@@ -346,11 +355,13 @@ __global__ void __launch_bounds__(THREADS) direct_fwd(const T* __restrict__ x, c
   }
 }
 
-// Exact-fit single-chunk rows whose weight / bias have the activation's dtype (the common case): the direct forward again, written the way a
-// plain copy kernel is -- no per-element dtype branches, vector affine loads -- which keeps it at 40 registers (the generic one needs 56: 4
-// resident CTAs of 8 warps per SM instead of 6), which is worth 2-3% on the pair LayerNorm forward (within ~1% of a plain copy). PW row passes per warp, DW warps per CTA.
+// Exact-fit single-chunk rows whose weight / bias have the activation's dtype (the common case): the direct forward again, written the way
+// a plain copy kernel is -- no per-element dtype branches, vector affine loads -- which keeps it at 40 registers (the generic one needs 56:
+// 4 resident CTAs of 8 warps per SM instead of 6), which is worth 2-3% on the pair LayerNorm forward (within ~1% of a plain copy). PW row
+// passes per warp, DW warps per CTA.
 template <typename WT, int VEC> __device__ __forceinline__ void load_vec_f(const WT* p, float* o) {
-  if constexpr (std::is_same<WT, float>::value) {  // fp32 affine values of 2-byte activations (the master-weight regime): VEC / 4 float4 loads
+  if constexpr (std::is_same<WT, float>::value) {  // fp32 affine values of 2-byte activations (the
+                                                   // master-weight regime): VEC / 4 float4 loads
 #pragma unroll
     for (int j = 0; j < VEC / 4; ++j) {
       const float4 v = *reinterpret_cast<const float4*>(p + 4 * j);
@@ -368,7 +379,8 @@ __global__ void __launch_bounds__(DW * 32) direct2_fwd(const T* __restrict__ x, 
                                                        float* __restrict__ ws, float2* __restrict__ stats, int64_t M, int N, float eps) {
   constexpr int RPP = 32 / TPR;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900  // programmatic dependent launch (launched with it on sm_90+): the next launch overlaps this one
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900  // programmatic dependent launch (launched with it
+                                                    // on sm_90+): the next launch overlaps this one
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
   asm volatile("griddepcontrol.wait;\n" ::: "memory");  // x and the weights may be the predecessor's output
 #endif
@@ -555,8 +567,8 @@ __global__ void __launch_bounds__(DW * 32, (CH == 1 && PW >= MWP_D3MINB_PW ? 655
 
 // Inference forward of multi-chunk rows (CH = 2..4 chunks of 16 bytes per lane, a warp per row): the direct forward for wide rows. The
 // persistent cp.async ring (pipe_fwd) measured 2-5% behind the HBM floor here (bf16 384 / 512, fp32 256 / 384 / 512 at L384-768 pair
-// streams, from 48 MB); a warp that loads its whole row up front (CH x 16 bytes per lane in flight) and lets the hardware schedule the CTAs keeps
-// HBM busier. The affine values (WT: the activation dtype or fp32) are loaded after the row, vectorized, once per warp.
+// streams, from 48 MB); a warp that loads its whole row up front (CH x 16 bytes per lane in flight) and lets the hardware schedule the CTAs
+// keeps HBM busier. The affine values (WT: the activation dtype or fp32) are loaded after the row, vectorized, once per warp.
 #ifndef MWP_DCH
 #define MWP_DCH 1
 #endif
@@ -635,10 +647,10 @@ __global__ void __launch_bounds__(MWP_DCHW * 32) directch_fwd(const T* __restric
   }
 }
 
-// Inference forward of exact-fit single-chunk rows on sm_90 (no statistics, no workspace): rows are contiguous, so a tile of BK_TB bytes is ONE
-// TMA bulk copy (cp.async.bulk, no tensor map) into shared memory, normalised in place by the CTA and written back by ONE bulk store. A
-// persistent CTA keeps BK_ST tiles in flight; the copy engine moves the bytes instead of 16-byte thread loads and stores. Taken for the activation
-// sizes where it measured ahead of the direct forward (MWP_BK_MIN .. MWP_BK_MAX below).
+// Inference forward of exact-fit single-chunk rows on sm_90 (no statistics, no workspace): rows are contiguous, so a tile of BK_TB bytes is
+// ONE TMA bulk copy (cp.async.bulk, no tensor map) into shared memory, normalised in place by the CTA and written back by ONE bulk store. A
+// persistent CTA keeps BK_ST tiles in flight; the copy engine moves the bytes instead of 16-byte thread loads and stores. Taken for the
+// activation sizes where it measured ahead of the direct forward (MWP_BK_MIN .. MWP_BK_MAX below).
 #ifndef MWP_BK
 #define MWP_BK 1
 #endif
@@ -651,11 +663,13 @@ __global__ void __launch_bounds__(MWP_DCHW * 32) directch_fwd(const T* __restric
 #ifndef MWP_BK_W
 #define MWP_BK_W 8  // warps per CTA
 #endif
-// the activation sizes (bytes) the bulk forward takes: measured against the direct forward on an H100 (L2 flushed between calls, as the ladder
-// times), x[1, L, L, 128] bf16: L256 (17 MB) 0.98x and L384 (38 MB) 0.96x the Triton kernel where the direct forward is 1.03x / 1.01x; at
-// L128 (4 MB) the persistent ring does not fill (1.14x) and from ~75 MB (L768, or L384 at 256 columns) it falls behind the direct forward.
+// the activation sizes (bytes) the bulk forward takes: measured against the direct forward on an H100 (L2 flushed between calls, as the
+// ladder times), x[1, L, L, 128] bf16: L256 (17 MB) 0.98x and L384 (38 MB) 0.96x the Triton kernel where the direct forward is 1.03x /
+// 1.01x; at L128 (4 MB) the persistent ring does not fill (1.14x) and from ~75 MB (L768, or L384 at 256 columns) it falls behind the direct
+// forward.
 #ifndef MWP_BK_MIN
-#define MWP_BK_MIN (int64_t(12) << 20)  // was 8 MB: from the lean direct3 forward the 8.4 MB calls (16384 rows of 512 bytes, fp32 weights) are 10% faster than the bulk kernel; 16.8 MB and up stay ahead on it
+#define MWP_BK_MIN (int64_t(12) << 20)  // was 8 MB: from the lean direct3 forward the 8.4 MB calls (16384 rows of 512 bytes,
+                                        // fp32 weights) are 10% faster than the bulk kernel; 16.8 MB and up stay ahead on it
 #endif
 #ifndef MWP_BK_MAX
 #define MWP_BK_MAX (int64_t(48) << 20)
@@ -964,8 +978,8 @@ __global__ void __launch_bounds__(512) pipe_reduce(const float* __restrict__ par
   }
 }
 // dw / db = the sum of the P per-CTA partial rows in a fixed order: a block is 32 columns x 32 row slices of ONE of the two (dw, db), so a
-// thread has P / 32 independent loads in flight and the blocks are twice as many; it sits on the critical path (it starts when the backward ends:
-// 6.2 us after it with 16 slices and both sums a thread at N = 256), converted to the weight dtype
+// thread has P / 32 independent loads in flight and the blocks are twice as many; it sits on the critical path (it starts when the backward
+// ends: 6.2 us after it with 16 slices and both sums a thread at N = 256), converted to the weight dtype
 template <bool RMS>
 __global__ void __launch_bounds__(1024) pipe_reduce_h100(const float* __restrict__ part, int P, int N, void* __restrict__ dw_out, void* __restrict__ db_out,
                                                     int wcode) {
@@ -1018,7 +1032,8 @@ template <typename K> int resident_ctas(K kernel, size_t smem) {
   return n < 1 ? 1 : n;
 }
 
-// direct3_fwd with PW row passes a warp: its launch (PDL for small activations, see launch_direct2); grid_out != nullptr: only the CTAs it would take
+// direct3_fwd with PW row passes a warp: its launch (PDL for small activations,
+// see launch_direct2); grid_out != nullptr: only the CTAs it would take
 template <typename T, typename WT, int TPR, int CH, int VEC, bool RMS, int PW, bool STATS>
 void launch_d3(const T* x, const WT* w, const WT* b, T* y, float* ws, float2* stats, int64_t M, int N, float eps, cudaStream_t s, int64_t* grid_out) {
   constexpr int RPP = 32 / TPR;
@@ -1058,9 +1073,9 @@ void launch_d3_auto(const T* x, const WT* w, const WT* b, T* y, float* ws, float
   else launch_d3<T, WT, TPR, CH, VEC, RMS, MWP_D3PW2, STATS>(x, w, b, y, ws, stats, M, N, eps, s, nullptr);
 }
 
-// The multi-chunk rows (CH >= 2, a warp a row): the smallest of PW 1 / 2 / 4 / 8 rows a warp whose grid is one wave of resident CTAs, else the largest
-// allowed, where a lane holds at most MWP_D3CH_PWE values over its rows (PW * CH * VEC: past that the build spills or fits few CTAs: 2x slower at
-// x[1, 512, 512, 512] fp32 when the build was held to 64 registers).
+// The multi-chunk rows (CH >= 2, a warp a row): the smallest of PW 1 / 2 / 4 / 8 rows a warp whose grid is one wave of resident CTAs, else
+// the largest allowed, where a lane holds at most MWP_D3CH_PWE values over its rows (PW * CH * VEC: past that the build spills or fits few
+// CTAs: 2x slower at x[1, 512, 512, 512] fp32 when the build was held to 64 registers).
 template <typename T, typename WT, int CH, int VEC, bool RMS, int PW, bool STATS>
 bool d3ch_fits(int64_t M, int N) {
   static int occ = 0;
@@ -1172,7 +1187,8 @@ void launch_fwd_pad(const T* x, const void* w, const void* b, int wcode, T* y, f
     }
   }
 #if MWP_DCH
-  if constexpr (CH > 1 && TPR == 32 && !PAD) {  // the lean multi-chunk forward (direct3_fwd with CH chunks a lane, weights loaded once a warp), inference and training
+  if constexpr (CH > 1 && TPR == 32 && !PAD) {  // the lean multi-chunk forward (direct3_fwd with CH chunks a
+                                                // lane, weights loaded once a warp), inference and training
     if (MWP_D3CH && CH * VEC <= MWP_D3CH_EMAX && sm_major() == 9 && (stats != nullptr || ws == nullptr) && per_sm == 0 && M * int64_t(N) * int64_t(sizeof(T)) >= MWP_D3CH_MIN) {
       constexpr int WC = std::is_same<T, float>::value ? 0 : (std::is_same<T, __nv_bfloat16>::value ? 1 : 2);
       const bool st = stats != nullptr;
@@ -1234,7 +1250,8 @@ void launch_bwd_wg(const T* dy, const T* x, const void* w, const float2* stats, 
   if (smem > 48 * 1024) cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
   static int occ = 0;
   if (!occ) occ = resident_ctas(k, smem);
-  if (per_sm == 0) per_sm = CH == 1 ? MWP_BWD_CTAS1 : MWP_BWD_CTAS;  // fewer CTAs per SM end the backward sooner (less contention on the partial rows and the tail)
+  if (per_sm == 0) per_sm = CH == 1 ? MWP_BWD_CTAS1 : MWP_BWD_CTAS;  // fewer CTAs per SM end the backward sooner (less
+                                                                     // contention on the partial rows and the tail)
   const int64_t cap = int64_t(num_sms()) * (per_sm > 0 && per_sm < occ ? per_sm : occ);
   const int64_t need = ((M + RPP - 1) / RPP + WARPS - 1) / WARPS;
   const int grid = int(need < cap ? need : cap);
@@ -1282,7 +1299,8 @@ inline bool pick(int nchunk, int& tpr, int& ch) {
 template <typename T, int VEC, bool RMS>
 bool dispatch_fwd(int tpr, int ch, const T* x, const void* w, const void* b, int wcode, T* y, float* ws, float2* stats, int64_t M, int N,
                   float eps, int gm, cudaStream_t s) {
-  if (tpr == 8) {  // 128-byte rows (bf16 / fp16 64, fp32 32 values): the inference forward only, eight lanes a row (the backward and the ring have no such build)
+  if (tpr == 8) {  // 128-byte rows (bf16 / fp16 64, fp32 32 values): the inference forward
+                   // only, eight lanes a row (the backward and the ring have no such build)
     constexpr int WC = std::is_same<T, float>::value ? 0 : (std::is_same<T, __nv_bfloat16>::value ? 1 : 2);
     if (stats != nullptr || ws != nullptr) return false;
     if (wcode == WC) {
@@ -1323,7 +1341,8 @@ bool dispatch_bwd(int tpr, int ch, const T* dy, const T* x, const void* w, const
 }  // namespace mwpipe
 
 // x [M, N] contiguous, rows 16-byte aligned; w, b [N] (bf16 / fp16 / fp32, 16-byte aligned) or empty. Returns y; `ws` (fp32 [1]) only flags
-// that the backward wants affine gradients (the kernel zeroes it when given) and `stats` (fp32 [M, 2]: mean, rstd) written when given: the training forward hands both to the backward.
+// that the backward wants affine gradients (the kernel zeroes it when given) and `stats` (fp32
+// [M, 2]: mean, rstd) written when given: the training forward hands both to the backward.
 torch::Tensor pipe_forward(torch::Tensor x, torch::Tensor w, torch::Tensor b, double eps, bool rms, torch::Tensor ws, torch::Tensor stats,
                            int64_t per_sm) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x must be contiguous CUDA [M, N]");

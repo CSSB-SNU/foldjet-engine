@@ -1,10 +1,10 @@
 """Small-L accuracy smoke of the engine backends (cuda, triton) against the float64 gold, through the measurer itself
 (``measure.accuracy.measure_case``: the same gold, reference, inputs, tolerances and light rule the judge's tokens come from).
 
-Per module class (the major ones first, then every other class with a cuda or triton backend): its first requirements row at the row's smallest length / depth / sample count, every dtype and mode of the
-row (forward outputs; in train also every input and parameter gradient). A backend passes a case when the measurer says GREEN or YELLOW
-(``requirements/README.md``: RED = inaccurate); a measurer ``error`` fails; ``unsupported`` / ``skipped`` (out of memory) skip with the
-measurer's reason. Run on an H100: ``pytest tests/gpu -m gpu``.
+Per module class (the major ones first, then every other class with a cuda or triton backend): its first requirements row at the row's
+smallest length / depth / sample count, every dtype and mode of the row (forward outputs; in train also every input and parameter gradient).
+A backend passes a case when the measurer says GREEN or YELLOW (``requirements/README.md``: RED = inaccurate); a measurer ``error`` fails;
+``unsupported`` / ``skipped`` (out of memory) skip with the measurer's reason. Run on an H100: ``pytest tests/gpu -m gpu``.
 """
 
 from __future__ import annotations

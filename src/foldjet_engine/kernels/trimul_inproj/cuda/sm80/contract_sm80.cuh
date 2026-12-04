@@ -3,10 +3,10 @@
 //   outgoing (NT):  X_c = A_c B_c^T     X[c, i, j] = sum_k a[c, i, k] b[c, j, k]     (operand rows = tokens, k contiguous)
 //   incoming (TN):  X_c = A_c^T B_c     X[c, i, j] = sum_k a[c, k, i] b[c, k, j]     (operand rows = k, tokens contiguous)
 //
-// One launch serves every channel; a bidirectional TriMul's two halves (NT on channels [0, h), TN on [h, CH)) run in the same grid, so neither
-// half has a tail of its own.  CTA tile 128 x 128, k-step 32, cp.async multistage ring; 4 warps with 64 x 64 warp tiles (ldmatrix A / B
-// fragments, mma.sync m16n8k16), two CTAs per SM.  The grid walks the 9 / 36 tiles of one channel consecutively, so a channel's two planes
-// are read from DRAM once and reused from L2 by its tiles.
+// One launch serves every channel; a bidirectional TriMul's two halves (NT on channels [0, h), TN on [h, CH)) run in the same grid, so
+// neither half has a tail of its own.  CTA tile 128 x 128, k-step 32, cp.async multistage ring; 4 warps with 64 x 64 warp tiles (ldmatrix A
+// / B fragments, mma.sync m16n8k16), two CTAs per SM.  The grid walks the 9 / 36 tiles of one channel consecutively, so a channel's two
+// planes are read from DRAM once and reused from L2 by its tiles.
 #pragma once
 #include "sm80_common.cuh"
 
@@ -133,7 +133,8 @@ DEVI void contract_tile_g(const __nv_bfloat16* __restrict__ A, const __nv_bfloat
   }
   cp_async_wait<0>();
   __syncthreads();                                                   // every warp is out of the ring: it stages the output tile
-  // epilogue: bf16 words -> [128][128] staging tile (16 B granule g of row r at g ^ (r & 7): the 8 rows of a store land in 8 distinct slots)
+  // epilogue: bf16 words -> [128][128] staging tile (16 B granule g of row
+  // r at g ^ (r & 7): the 8 rows of a store land in 8 distinct slots)
   //           -> 16 B coalesced plane rows (256 B per 16 threads)
   const int g8 = lane >> 2, q = lane & 3;
 #pragma unroll

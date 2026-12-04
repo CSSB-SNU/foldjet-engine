@@ -23,7 +23,8 @@
 // warp 1 the MMAs (whole warp, elect_one), warp 2 owns TMEM, warps 4..11 are the epilogue (two warpgroups take alternate 32-column
 // chunks; a thread owns one row = one TMEM lane) and store each 32 x 32 chunk through a per-warp double-buffered 4 KB staging
 // (128-B swizzle) with a TMA store; warps 12..15 round the A slices (16 KB: 8 float4 per thread).
-// Budgets. smem: 3 stages of A 16 KB (128 rows x 32 fp32) | B 32 KB (256 rows x 32 fp32) + 8 warps x 2 x 4 KB staging + barriers = 213248 B.
+// Budgets. smem: 3 stages of A 16 KB (128 rows x 32 fp32) | B 32 KB (256
+// rows x 32 fp32) + 8 warps x 2 x 4 KB staging + barriers = 213248 B.
 // TMEM: two accumulators of NT columns (512 allocated): the epilogue of tile i overlaps the MMAs of tile i + 1. Registers: <= 128
 // (512 threads), the epilogue holds two 32-value chunks at most.
 // SPDX-License-Identifier: Apache-2.0

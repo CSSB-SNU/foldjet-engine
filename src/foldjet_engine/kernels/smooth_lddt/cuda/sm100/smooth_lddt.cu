@@ -58,12 +58,13 @@ __device__ __forceinline__ float rat_n(float w) {
     return fmaf(n, w, 2.02979066e-05f);
 }
 // ---- the sign of d_pred - d_gt at the kink --------------------------------------------------------------------------------------------
-// The fp32 distances carry up to ~1e-5 A of error (d < 30 A), so a pair with |d_pred - d_gt| below SIGN_EPS (8e-6: the largest fp32 error of d_pred - d_gt measured over 3e7 random pairs, d < 30 A, was 7.5e-6) can take the wrong sign of the
-// |.| in the gradient (a wrong-signed pair is an error of ~1e-3 of the gradient that no accumulation order removes; the fp64 reference and
-// PyTorch's fp32 take the sign of the exact difference by luck). The hot loop only COUNTS such pairs and remembers the last (branch-free:
-// a branch with a fp64 body in the loop costs 7-9 % in registers and scheduling); after the loop the row takes the exact sign for them:
-// the correction coef(exact sign) - coef(fp32 sign) of each pair, with the sign of |x_i - x_j|^2 - |g_i - g_j|^2 in fp64 of the fp32
-// inputs (the reference's own number). Two or more such pairs in a row (~1e-4 of the rows) rescan the row's pair mask.
+// The fp32 distances carry up to ~1e-5 A of error (d < 30 A), so a pair with |d_pred - d_gt| below SIGN_EPS (8e-6: the largest fp32 error
+// of d_pred - d_gt measured over 3e7 random pairs, d < 30 A, was 7.5e-6) can take the wrong sign of the |.| in the gradient (a wrong-signed
+// pair is an error of ~1e-3 of the gradient that no accumulation order removes; the fp64 reference and PyTorch's fp32 take the sign of the
+// exact difference by luck). The hot loop only COUNTS such pairs and remembers the last (branch-free: a branch with a fp64 body in the loop
+// costs 7-9 % in registers and scheduling); after the loop the row takes the exact sign for them: the correction coef(exact sign) -
+// coef(fp32 sign) of each pair, with the sign of |x_i - x_j|^2 - |g_i - g_j|^2 in fp64 of the fp32 inputs (the reference's own number). Two
+// or more such pairs in a row (~1e-4 of the rows) rescan the row's pair mask.
 constexpr float SIGN_EPS = 8e-6f;
 
 __device__ __noinline__ void slddt_fix_pair(const float* __restrict__ xb, const float* __restrict__ gb, const int8_t* __restrict__ nucb, int i, int j,
@@ -307,7 +308,8 @@ __device__ __forceinline__ void fwd_full_impl(const float* __restrict__ X, const
         sg[p] = make_float4(gb[p * 3], gb[p * 3 + 1], gb[p * 3 + 2], 0.f);
     }
     __syncthreads();
-    constexpr int ROWS = FB / S;               // rows of the CTA: S threads share a row, thread s of S walks the 4-word groups q with q % S == s
+    constexpr int ROWS = FB / S;               // rows of the CTA: S threads share a row, thread s
+                                               // of S walks the 4-word groups q with q % S == s
     const int i = ib * ROWS + t / S, sp = t % S, W = N / 32;
     float acc = 0.f;
     if (i < N) {
@@ -401,9 +403,10 @@ __device__ __forceinline__ void bwd_full_impl(const float* __restrict__ X, const
     gx[i * 3] = a0 * go; gx[i * 3 + 1] = a1 * go; gx[i * 3 + 2] = a2 * go;
 }
 
-// The whole-structure kernels at other CTA sizes. Forward: FB threads, S of them per row (the row's 4-word groups are dealt out round-robin), so that a launch
-// with few rows (A48 x N1024 = 49k rows = 11 warps per SM) still keeps the SM's schedulers fed; partials stay one per 128 rows. Backward: FB threads, one per row.
-// A launch of A * B augments of N atoms has A * B * N * S / FB CTAs; when that is fewer than the card has SMs the smaller / split CTAs fill it.
+// The whole-structure kernels at other CTA sizes. Forward: FB threads, S of them per row (the row's 4-word groups are dealt out
+// round-robin), so that a launch with few rows (A48 x N1024 = 49k rows = 11 warps per SM) still keeps the SM's schedulers fed; partials
+// stay one per 128 rows. Backward: FB threads, one per row. A launch of A * B augments of N atoms has A * B * N * S / FB CTAs; when that is
+// fewer than the card has SMs the smaller / split CTAs fill it.
 #define SLDDT_FWD_FULL(FB, S)                                                                                                                          \
     extern "C" __global__ void __launch_bounds__(FB) slddt_fwd_full_##FB##s##S(const float* __restrict__ X, const float* __restrict__ G,                \
                                                                                const uint32_t* __restrict__ FM, float* __restrict__ OUT, int B,        \

@@ -37,7 +37,8 @@ extern "C" __global__ __launch_bounds__(NTHR, MINB) void post_bwd90(
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
   float* red = reinterpret_cast<float*>(sm_raw + (base - su(sm_raw)) + 2 * UNIT);  // [2 sets][8 warps][128]
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const bool shared = spc > 0;   // grouped-sample mode (spc > 0: shared conditioning, samples a multiple of 4): warp w = sample w & 3 of a group of four, summed in the CTA
+  const bool shared = spc > 0;   // grouped-sample mode (spc > 0: shared conditioning, samples a multiple
+                                 // of 4): warp w = sample w & 3 of a group of four, summed in the CTA
   const size_t atom0 = (size_t)blockIdx.x * ROWS + warp * 16;
   for (int i = tid; i < NWARP * 128 * 2; i += NTHR) red[i] = 0.f;
   __syncthreads();

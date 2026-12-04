@@ -27,7 +27,8 @@ def prebuild(target, _rows):
         yield functools.partial(opm_train._ext, arch="sm100")
         yield opm_sm100._ext_wide
         yield from pwa_sm100.builds()
-        from foldjet_engine.kernels.integrations import opm_fp8_b200  # the opt-in e4m3 routes (docs/b200/fp8.md): the cast / e4m3 helper extension
+        # the opt-in e4m3 routes (docs/b200/fp8.md): the cast / e4m3 helper extension
+        from foldjet_engine.kernels.integrations import opm_fp8_b200
 
         yield from opm_fp8_b200.prebuild_items()
         yield from _prebuild_mpnn()  # ProteinMPNN: the sm_100a builds of the sm_80 sources (<name>_sm100, kernels/_sm120.py building_sm100)
@@ -64,7 +65,9 @@ def prebuild(target, _rows):
         training = r["mode"] == "train"
         if not training and (cm, cz) == base:  # inference past depth 4096 (beyond the rows' depths): the product route's epilogue build
             add(native=True, tma=False, cm=cm, cz=cz, fused=False)
-        if r["dtype"] != "float32":  # the opt-in FP8 routes (docs/fp8.md, opm_fp8: inference; docs/fp8_training.md, opm_fp8_train: training at the widths of opm_train.SHAPES): the e4m3 prologue build
+        # the opt-in FP8 routes (docs/fp8.md, opm_fp8: inference; docs/fp8_training.md, opm_fp8_train: training at the widths of
+        # opm_train.SHAPES): the e4m3 prologue build
+        if r["dtype"] != "float32":
             add(native=True, tma=False, cm=cm, cz=cz, fp8=True)
             opm_f8 = True
         for s in r["depths"]:

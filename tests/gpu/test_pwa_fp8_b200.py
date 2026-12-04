@@ -1,5 +1,5 @@
-"""B200 MSAPairWeightedAveraging e4m3 contraction (``integrations.pwa_fp8_b200``, opt-in ``FOLDJET_ENGINE_PWA_FP8=1``, default OFF): route on / off, accuracy against the fp64 gold next
-to the bf16 route, graph == eager, route stats, the shape gate."""
+"""B200 MSAPairWeightedAveraging e4m3 contraction (``integrations.pwa_fp8_b200``, opt-in ``FOLDJET_ENGINE_PWA_FP8=1``, default OFF): route
+on / off, accuracy against the fp64 gold next to the bf16 route, graph == eager, route stats, the shape gate."""
 
 import copy
 import dataclasses
@@ -128,7 +128,8 @@ def test_graph_equals_eager(tmp_path, route):
     assert torch.equal(a, og.float()) and torch.equal(a, ye)
 
 
-# ---------------------------------------------------------------------------------------------------- wide builds: the fused e4m3 v (``ln_vg_w_f8``, agent G)
+# ----------------------------------------------------------------------------------------------------
+# wide builds: the fused e4m3 v (``ln_vg_w_f8``, agent G)
 WIDE_CASES = [  # (label fragment, N, depth): each above the build's work gate (MIN_WORK_WIDE)
     ("d_msa=64;d_pair=128;n_head=8;d_hidden=8;p_drop=0.25", 1536, 1024),
     ("d_msa=128;d_pair=256;n_head=8;d_hidden=16;p_drop=0.25", 1280, 1024),
@@ -198,11 +199,13 @@ def test_wide_graph_equals_eager(tmp_path, route):
     assert torch.equal(a, og.float()) and torch.equal(a, ye)
 
 
-# ---------------------------------------------------------------------------------------------------- input stress {x scale} x {offset} (agent G)
+# ----------------------------------------------------------------------------------------------------
+# input stress {x scale} x {offset} (agent G)
 @pytest.mark.parametrize("xs,off", [(1e-3, 0.0), (40.0, 0.0), (1.0, 25.0), (40.0, 25.0)])
 @pytest.mark.parametrize("dims,L,D", [("d_msa=128;d_pair=256;n_head=8;d_hidden=16;p_drop=0.25", 1280, 1024), ("d_msa=64;d_pair=128;n_head=8;d_hidden=8;p_drop=0.25", 1536, 1024)])
 def test_wide_input_stress_scale_offset(tmp_path, route, xs, off, dims, L, D):
-    """x scale {1e-3, 40} and offset 25 on the float inputs: finite, static bound scales cannot saturate, error against fp64 next to the bf16 route's."""
+    """x scale {1e-3, 40} and offset 25 on the float inputs: finite, static bound
+    scales cannot saturate, error against fp64 next to the bf16 route's."""
     H, B = route
     m, inp, step, S = _rig(tmp_path, dims, L, D)
     inp2 = dict(inp)
@@ -226,10 +229,12 @@ def test_wide_input_stress_scale_offset(tmp_path, route, xs, off, dims, L, D):
     assert e1[1] < 0.05 and e1[1] < 8 * e0[1] + 0.02, (e0, e1)
 
 
-# ---------------------------------------------------------------------------------------------------- the grouped one-launch contraction (``pwa8_forward``, agent G)
+# ----------------------------------------------------------------------------------------------------
+# the grouped one-launch contraction (``pwa8_forward``, agent G)
 @pytest.mark.parametrize("n,sc", [(128, 1024), (256, 8192), (768, 16384), (1280, 8192)])
 def test_grouped_kernel_equals_per_head_gemms(route, n, sc):
-    """pwa8_forward (all heads, one tcgen05 e4m3 launch) == the eight per-head cuBLASLt `_scaled_mm`s bit for bit (same fp32 accumulation, the scale applied before the bf16 rounding)."""
+    """pwa8_forward (all heads, one tcgen05 e4m3 launch) == the eight per-head cuBLASLt `_scaled_mm`s bit for bit (same fp32 accumulation,
+    the scale applied before the bf16 rounding)."""
     H, B = route
     E4 = torch.float8_e4m3fn
     torch.manual_seed(2)
@@ -248,7 +253,8 @@ def test_grouped_kernel_equals_per_head_gemms(route, n, sc):
 
 def test_grouped_route_equals_streams_route(tmp_path, route):
     H, B = route
-    m, inp, step, S = _rig(tmp_path, "d_msa=64;d_pair=128;n_head=8;d_hidden=8;p_drop=0.25", 1280, 1024)  # per-head work 1.3e10: the grouped kernel serves
+    # per-head work 1.3e10: the grouped kernel serves
+    m, inp, step, S = _rig(tmp_path, "d_msa=64;d_pair=128;n_head=8;d_hidden=8;p_drop=0.25", 1280, 1024)
     H.ENABLED, B.MIN_N = True, 0
     old = (B.GROUPED, B.HEAD_STREAMS)
     try:

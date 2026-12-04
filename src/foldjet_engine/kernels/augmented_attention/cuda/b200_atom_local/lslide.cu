@@ -3,12 +3,13 @@
 // The attention kernels run the windows the slide moves in edge CTAs of their own launches (slide.cuh): the forward writes their O / LSE,
 // dQ their dQ rows, dK / dV their dbias windows -- and, since the clipped-window CTAs own the dK / dV rows of every key, the edge CTAs'
 // dK / dV of the slid keys go to an fp32 partial spart [NG groups][A][4 heads][dK 32 | dV 32 channels][128 keys] (key-contiguous: the
-// edge CTAs' lanes are keys). This kernel adds them: dk[key] = rn(dk[key] + (group 0's + (group 1's + .. + group NG-1's))), in a fixed order
-// (deterministic; group 0 = keys [0, 128), group 1 = [max(n_real - 128, 0), ..) when it has a window, the two overlapping when
+// edge CTAs' lanes are keys). This kernel adds them: dk[key] = rn(dk[key] + (group 0's + (group 1's + .. + group NG-1's))), in a fixed
+// order (deterministic; group 0 = keys [0, 128), group 1 = [max(n_real - 128, 0), ..) when it has a window, the two overlapping when
 // n_real < 256). A block takes (sample, 32 slots of a group): the partial in through shared memory (coalesced over the keys), then a warp
 // per key row read-modify-writes its dK | dV columns (coalesced over the channels). n_real (the key mask's population count) is the one
 // the dK / dV kernel's first edge CTA took, stored after the partial.
-//   spart [NG A 4 64 128 + 4] fp32 (the last 16 B: n_real as an int); dkv [A N, *] rows ldd elements apart, dK at columns kcol .., dV at vcol .. (bf16, or fp32 on the fp32 path).
+//   spart [NG A 4 64 128 + 4] fp32 (the last 16 B: n_real as an int); dkv [A N, *] rows ldd elements apart, dK at columns kcol .., dV at
+//   vcol .. (bf16, or fp32 on the fp32 path).
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -33,7 +34,8 @@ __device__ __forceinline__ void slide_add(const float* __restrict__ spart, T* __
                                           int kcol, int vcol, int N, int A, int NG) {
   __shared__ float tile[32][NC + 1];                                  // [key of the tile][channel]
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int nr = __ldg(reinterpret_cast<const int*>(spart) + (size_t)NG * A * NC * KR);   // n_real, as the dK / dV kernel's edge CTAs took it
+  const int nr = __ldg(reinterpret_cast<const int*>(spart) + (size_t)NG * A * NC * KR);   // n_real, as the dK / dV
+                                                                                          // kernel's edge CTAs took it
   const int nwin = (N + 31) >> 5;
   int wf1, kb1;
   const bool g1 = slide_group_x(1, nr, nwin, wf1, kb1);
@@ -99,7 +101,8 @@ __device__ __forceinline__ void slide_add(const float* __restrict__ spart, T* __
         if (dst[j][i] == nullptr) continue;
         const int cc = E * (lane + 32 * i);
         const uint4 u4 = cur[j][i];
-        float t[E];                                                   // tile[kk][cc ..]: element (r + lane / 4) % E first (no bank conflicts)
+        float t[E];                                                   // tile[kk][cc ..]: element (r + lane
+                                                                      // / 4) % E first (no bank conflicts)
 #pragma unroll
         for (int r = 0; r < E; ++r) {
           const int e = (r + (lane >> 2)) & (E - 1);

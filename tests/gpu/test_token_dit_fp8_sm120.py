@@ -1,7 +1,7 @@
-"""RTX 5090 (sm_120a) token DiT e4m3 route (``conditioned_transition.cuda.token_dit_fp8_sm120``, ``fp8.SM120_ROUTES["token_dit"]``; opt-in, default
-OFF): accuracy against the fp64 gold next to the bf16 default for every token DiT class the H100 route covers (Protenix / MiniWorld default block,
-Boltz-2 up gate, RoseTTAFold3 parallel block, Chai-1 identity AdaLN), stress inputs (x 0.05 / x 20), the opt-in placements, the default untouched
-byte for byte, the row gate, graph == eager, the ``safe`` preset and ``route_stats``."""
+"""RTX 5090 (sm_120a) token DiT e4m3 route (``conditioned_transition.cuda.token_dit_fp8_sm120``, ``fp8.SM120_ROUTES["token_dit"]``; opt-in,
+default OFF): accuracy against the fp64 gold next to the bf16 default for every token DiT class the H100 route covers (Protenix / MiniWorld
+default block, Boltz-2 up gate, RoseTTAFold3 parallel block, Chai-1 identity AdaLN), stress inputs (x 0.05 / x 20), the opt-in placements,
+the default untouched byte for byte, the row gate, graph == eager, the ``safe`` preset and ``route_stats``."""
 
 import copy
 import dataclasses
@@ -116,7 +116,8 @@ def test_expand_accuracy_stress_and_stats(f8, module):
 
 @pytest.mark.parametrize("module", ["TokenDiTProtenix", "TokenDiTMiniWorld", "TokenDiTBoltz2", "TokenDiTChai1", "TokenDiTRoseTTAFold3"])
 def test_opt_in_placements(f8, module):
-    """qkvg / out / squeeze (opt-in, not in safe): served where the H100 route serves them, error bounded (the H100 all-four column: 6.6 % / 4.4e-2)."""
+    """qkvg / out / squeeze (opt-in, not in safe): served where the H100 route
+    serves them, error bounded (the H100 all-four column: 6.6 % / 4.4e-2)."""
     rig = Rig(_case(module, 384))
     gold, x = rig.gold()
     _on(f8, "all")
@@ -136,7 +137,8 @@ def test_opt_in_placements(f8, module):
 
 @pytest.mark.parametrize("module", ["TokenDiTProtenix", "TokenDiTBoltz2"])
 def test_default_untouched_and_gate(f8, module):
-    """With the route off the block is the default byte for byte, also after e4m3 calls; below the row gate the route declines (bit-equal)."""
+    """With the route off the block is the default byte for byte, also
+    after e4m3 calls; below the row gate the route declines (bit-equal)."""
     rig = Rig(_case(module, 128))  # M = 640
     f8.PLACES = frozenset()
     y0 = rig.run()

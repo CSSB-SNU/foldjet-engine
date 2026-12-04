@@ -35,20 +35,23 @@ using bf = __nv_bfloat16;
 #endif
 // K3_DIAG (measurement builds only): 1 = no epilogue arithmetic (y = the x tile as loaded), 2 = no MMAs issued, 3 = both, 4 = no weight
 // reloads (each ring stage keeps the weight chunk of its first use)
-// WSTAGES (> 0): the weight chunks in their own ring of WSTAGES [BN n][64 k] slots, so the token operand ring (STAGES slots of [128 tok][64 k])
-// runs further ahead of the consumers (it is the HBM stream; the weights come from L2); 0 = one ring of [operand | weight] stages
+// WSTAGES (> 0): the weight chunks in their own ring of WSTAGES [BN n][64 k] slots, so the token operand ring (STAGES slots of [128 tok][64
+// k]) runs further ahead of the consumers (it is the HBM stream; the weights come from L2); 0 = one ring of [operand | weight] stages
 #ifndef WSTAGES
 #define WSTAGES 0
 #endif
 #ifndef K3_CSCALE
-#define K3_CSCALE 0   // EXPERIMENTAL FP8 planes: tri holds the raw e4m3 contraction (bf16); channel c of the true t is csc[c] x tri (power of two): the LN_out statistics
-#endif                // weight the loaded values; the host folds csc into Wpf (the projection operand), so the MMA is unchanged
+#define K3_CSCALE 0   // EXPERIMENTAL FP8 planes: tri holds the raw e4m3 contraction (bf16); channel c of the true t is csc[c] x tri (power
+#endif                // of two): the LN_out statistics weight the loaded values; the host folds csc into Wpf (the projection operand), so
+                      // the MMA is unchanged
 #ifndef K3_DIAG
 #define K3_DIAG 0
 #endif
 // ---- pipeline variants (all default 0 = the code below unchanged; each is bit-identical to the default, only the schedule differs)
-// K3_XSPF: the LN_in statistics (mean, rstd) of the NEXT tile are loaded into registers at the top of the current tile (the default loads them
-//   after the gate MMAs of their own tile are issued, so the first FMUL waits the full global-load latency: 12 % of the D128 stall samples).
+// K3_XSPF: the LN_in statistics (mean, rstd) of the NEXT tile are loaded
+// into registers at the top of the current tile (the default loads them
+//   after the gate MMAs of their own tile are issued, so the first FMUL waits the full global-load latency: 12 % of the D128 stall
+//   samples).
 // K3_XEARLY: the residual x tile TMA load is issued before the gate MMAs of the (tile, column block), not after them.
 #ifndef K3_XSPF
 #define K3_XSPF 0
@@ -57,15 +60,17 @@ using bf = __nv_bfloat16;
 #define K3_XEARLY 0
 #endif
 // K3_EPI2: the P pair is rounded to bf16 with one packed convert (value-identical to two scalar round_bf16).
-// K3_DESC: the wgmma descriptors of the four k16 steps are the first one plus a constant (no per-step address arithmetic on the uniform datapath).
+// K3_DESC: the wgmma descriptors of the four k16 steps are the first one
+// plus a constant (no per-step address arithmetic on the uniform datapath).
 #ifndef K3_EPI2
 #define K3_EPI2 0
 #endif
 #ifndef K3_DESC
 #define K3_DESC 0
 #endif
-// K3_WRES (NCB == 1, i.e. D128): both weight matrices stay resident in shared memory (loaded once per CTA), the operand ring holds only the [128 tok x 64 k]
-// chunks (16 KB stages), so the same shared memory gives a ring of 5-7 stages instead of 4 and the per-tile L2 weight traffic disappears.
+// K3_WRES (NCB == 1, i.e. D128): both weight matrices stay resident in shared memory (loaded once per CTA), the operand ring holds only the
+// [128 tok x 64 k] chunks (16 KB stages), so the same shared memory gives a ring of 5-7 stages instead of 4 and the per-tile L2 weight
+// traffic disappears.
 #ifndef K3_WRES
 #define K3_WRES 0
 #endif
@@ -163,7 +168,8 @@ extern "C" __global__ void __launch_bounds__(384, 1) mw_b200style_k3(__grid_cons
           for (int kc = 0; kc < KG + KP; ++kc, ++it) {
             const int s = it % NS; const uint32_t u = it / NS;
             if (u > 0) mbar_wait(empty + s, (u - 1) & 1);
-            const bool wload = !K3_WRES && NW == 0 && ((K3_DIAG & 4) == 0 || it < (uint32_t)NS);   // K3_DIAG 4 (measurement): weights only in the first NS stages
+            const bool wload = !K3_WRES && NW == 0 && ((K3_DIAG & 4) == 0 || it < (uint32_t)NS);   // K3_DIAG 4 (measurement): weights
+                                                                                                   // only in the first NS stages
             mbar_arrive_expect_tx(full + s, wload ? STAGE : ABYTES);
             uint8_t* a = ring + s * STAGE;
             if (kc < KG) {
@@ -228,7 +234,8 @@ extern "C" __global__ void __launch_bounds__(384, 1) mw_b200style_k3(__grid_cons
     if constexpr (NW > 0) mbar_wait(wfull + (i % (NW ? NW : 1)), (i / (NW ? NW : 1)) & 1);
   };
   auto wchunk = [&](uint32_t i) -> uint32_t {
-    if constexpr (K3_WRES) return wring_u + (i % (KG + KP)) * WBYTES;                        // resident weights: chunk kc of the tile sequence (NCB == 1)
+    if constexpr (K3_WRES) return wring_u + (i % (KG + KP)) * WBYTES;                        // resident weights: chunk kc of
+                                                                                             // the tile sequence (NCB == 1)
     return NW > 0 ? wring_u + (i % (NW ? NW : 1)) * WBYTES : ring_u + (i % NS) * STAGE + ABYTES;
   };
 
@@ -252,7 +259,8 @@ extern "C" __global__ void __launch_bounds__(384, 1) mw_b200style_k3(__grid_cons
 #if ROWPAD
     const int ci = (2 * tile + w) / p.CJ, cj = ((2 * tile + w) % p.CJ) * 64;   // this warpgroup's chunk: pair row ci, tokens cj .. cj + 63
 #endif
-    // batched samples (M = B L L, tokens b-major): these 64 tokens lie in sample s = tok0 / L^2, whose dropout scale is rows s L .. s L + L - 1
+    // batched samples (M = B L L, tokens b-major): these 64 tokens lie in
+    // sample s = tok0 / L^2, whose dropout scale is rows s L .. s L + L - 1
     const bf* const dsb = p.ds + (size_t)(tok0 / (p.L * p.L)) * p.L * D;
     float s1a = 0.f, s2a = 0.f, s1b = 0.f, s2b = 0.f, ka = 0.f, kb = 0.f;
     float2 xsA = make_float2(0.f, 1.f), xsB = xsA;
@@ -268,7 +276,8 @@ extern "C" __global__ void __launch_bounds__(384, 1) mw_b200style_k3(__grid_cons
     if constexpr (GFOLD) { xsA = ldg64f(p.xs + 2 * (size_t)(tok0 + rowA)); xsB = ldg64f(p.xs + 2 * (size_t)(tok0 + rowB)); }
 #endif
     for (int cb = 0; cb < NCB; ++cb) {
-      const int xbi = XB > 1 ? (int)(xe % XB) : 0;                // the residual tile: the y store that last used this buffer has left shared memory -> load x [64 tok][BN] over it
+      const int xbi = XB > 1 ? (int)(xe % XB) : 0;                // the residual tile: the y store that last used this buffer
+                                                                  // has left shared memory -> load x [64 tok][BN] over it
       uint8_t* const xcur = xbuf + (w * XB + xbi) * XBYTES;
       uint64_t* const xbar = xfull + w * XB + xbi;
       const uint32_t xb_u = xb_w + xbi * XBYTES;

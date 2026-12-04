@@ -1,14 +1,15 @@
-// pwa_pair_fwd_sm80.cuh -- MSA pair-weighted averaging forward, the pair side: LayerNorm of the pair, the 8-head bias projection, the key mask and the
-// softmax over the keys, one CTA per query row i.
+// pwa_pair_fwd_sm80.cuh -- MSA pair-weighted averaging forward, the pair side: LayerNorm of the pair, the 8-head bias projection, the key
+// mask and the softmax over the keys, one CTA per query row i.
 //
 //   zn[i, j, :]  = bf16( LN(z[i, j, :]) )                   fp32 statistics (two-pass), affine, one rounding
 //   logit[h]     = bf16( zn . Wb[h, :] )                    mma.sync, fp32 accumulation, the bf16 output of the module's `to_bias`
 //   w[h, i, :]   = softmax_j( key mask ? logit : -1e30 )    fp32, written bf16 [8, L, L]
 //
-// A warp takes 16 keys at a time: the [16][DZ] tile is staged by cp.async (swizzled rows), read once into mma A fragments (ldmatrix) which stay in
-// registers through the statistics (quad shuffles: a row is four lanes), the normalisation (straight into the A fragments of the projection) and the
-// product with Wb^T (B fragments held in registers; N = 8 heads is one n8 tile).  The next tile's copy is issued as soon as the fragments are loaded.
-// The logits of the whole row are staged in shared memory [8][L], then warp h takes the softmax of head h.
+// A warp takes 16 keys at a time: the [16][DZ] tile is staged by cp.async (swizzled rows), read once into mma A fragments (ldmatrix) which
+// stay in registers through the statistics (quad shuffles: a row is four lanes), the normalisation (straight into the A fragments of the
+// projection) and the product with Wb^T (B fragments held in registers; N = 8 heads is one n8 tile).  The next tile's copy is issued as
+// soon as the fragments are loaded. The logits of the whole row are staged in shared memory [8][L], then warp h takes the softmax of head
+// h.
 #pragma once
 #include <type_traits>
 #include "sm80_common.cuh"
@@ -40,7 +41,8 @@ template <int DZ> struct PairFwdCfg {
 
 template <int NCH> DEVI uint32_t tile_off(int r, int ch) { return swzn<NCH>(r, ch); }
 
-template <int DZ> DEVI void pf_load_tile(uint32_t dst, const __nv_bfloat16* src_row0, int lane) {   // 16 rows x DZ*2 bytes, contiguous in global
+template <int DZ> DEVI void pf_load_tile(uint32_t dst, const __nv_bfloat16* src_row0, int lane) {   // 16 rows x DZ*2 bytes,
+                                                                                                    // contiguous in global
   using C = PairFwdCfg<DZ>;
 #pragma unroll
   for (int q = 0; q < C::GJ * C::NCHK / 32; ++q) {
@@ -49,29 +51,34 @@ template <int DZ> DEVI void pf_load_tile(uint32_t dst, const __nv_bfloat16* src_
   }
 }
 
-// The row of logits in shared memory: fp32 (LT = float), or bf16 (LT = __nv_bfloat16) when an fp32 row would not fit (long L in inference, FoldForge 5I28 E3) --
-// the same values: each logit is a bf16-rounded number already, and a masked key's -1e30 only has to vanish under exp.
+// The row of logits in shared memory: fp32 (LT = float), or bf16 (LT = __nv_bfloat16) when an fp32 row would not fit (long L in inference,
+// FoldForge 5I28 E3) -- the same values: each logit is a bf16-rounded number already, and a masked key's -1e30 only has to vanish under
+// exp.
 DEVI float lt_f(float v) { return v; }
 DEVI float lt_f(__nv_bfloat16 v) { return __bfloat162float(v); }
 template <typename LT> DEVI LT f_lt(float v);
 template <> DEVI float f_lt<float>(float v) { return v; }
 template <> DEVI __nv_bfloat16 f_lt<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
 
-// GLOB (inference, L past what a bf16 row of the 8 heads fits next to the tiles): the bf16-valued logits are staged in the output rows themselves (w[h][i][:], global memory,
-// the CTA's own 8 x L x 2 bytes, resident in L2) instead of shared memory, and the softmax rewrites them in place -- the same values, the same order of the reductions.
+// GLOB (inference, L past what a bf16 row of the 8 heads fits next to the tiles): the bf16-valued logits are staged in the output rows
+// themselves (w[h][i][:], global memory, the CTA's own 8 x L x 2 bytes, resident in L2) instead of shared memory, and the softmax rewrites
+// them in place -- the same values, the same order of the reductions.
 template <int DZ, typename LT = float, bool GLOB = false>
 __global__ void __launch_bounds__(256, 1) pwa_pair_fwd_kernel(const PairFwdParams p) {
   using C = PairFwdCfg<DZ>;
   extern __shared__ __align__(128) unsigned char smem[];
   const uint32_t sbase = smem_u32(smem);
   float* sg = reinterpret_cast<float*>(smem + C::LW * C::TILE);             // gamma [DZ], beta [DZ]
-  uint2* sbw = reinterpret_cast<uint2*>(sg + 2 * DZ);                       // B fragments of Wb^T: [ks][lane] = (n = head lane / 4, k = 16 ks + 2 (lane % 4) (+8)) pairs
+  uint2* sbw = reinterpret_cast<uint2*>(sg + 2 * DZ);                       // B fragments of Wb^T: [ks][lane] = (n = head
+                                                                            // lane / 4, k = 16 ks + 2 (lane % 4) (+8)) pairs
   LT* sb = GLOB ? reinterpret_cast<LT*>(p.w) + (long)blockIdx.x * p.L : reinterpret_cast<LT*>(sbw + C::NK * 32);   // logits [8][NP] (GLOB: w[h][i][:], LT is bf16)
-  using NPT = std::conditional_t<GLOB, long, int>;                          // 32-bit strides in shared memory (as before), 64-bit in the output rows
+  using NPT = std::conditional_t<GLOB, long, int>;                          // 32-bit strides in shared memory (as
+                                                                            // before), 64-bit in the output rows
   const NPT NP = GLOB ? (NPT)((long)p.L * p.L) : (NPT)(p.L + 4);          // the stride of a head
   const int i = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
   for (int k = tid; k < DZ; k += C::NTHR) { sg[k] = p.lnw[k]; sg[DZ + k] = p.lnb[k]; }
-  for (int idx = tid; idx < C::NK * 32; idx += C::NTHR) {                    // (kept in shared memory: 2 NK registers a thread would not fit at d_pair 384)
+  for (int idx = tid; idx < C::NK * 32; idx += C::NTHR) {                    // (kept in shared memory: 2 NK registers
+                                                                             // a thread would not fit at d_pair 384)
     const int ks = idx >> 5, l = idx & 31, gg = l >> 2, qq = l & 3;
     sbw[idx] = make_uint2(*reinterpret_cast<const uint32_t*>(p.wb + gg * DZ + 16 * ks + 2 * qq), *reinterpret_cast<const uint32_t*>(p.wb + gg * DZ + 16 * ks + 2 * qq + 8));
   }

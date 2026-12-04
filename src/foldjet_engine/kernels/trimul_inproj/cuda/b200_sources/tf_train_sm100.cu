@@ -7,12 +7,12 @@
 //   scratch buffer as in tf_sm100.cu; the token-order planes are written after the plane-row release (off the counter path).
 //   The kernel triggers its programmatic dependents (b1u) at entry: a dependent grid launches only once every CTA of this grid has
 //   triggered, i.e. is resident, so the counter waits cannot be starved by the dependents' CTAs.
-// Part 12 (2026-11-18): x by all 512 threads' coalesced ld.global and one release fence a CTA (the inference kernel's pass-10 TF_XREG 2
-// / TF_ONEFENCE, TFT_XREG / TFT_ONEFENCE, same bits), FM (fp32 masters read here, TFT_FM 1-3) and chain (this grid first, the forms launch its dependent)
-// are bitwise experiments, all measured level or slower and off by default (b200_train.TFT_MASTER / TFT_CHAIN).
+// Part 12: x by all 512 threads' coalesced ld.global and one release fence a CTA (the inference kernel's pass-10 TF_XREG 2
+// / TF_ONEFENCE, TFT_XREG / TFT_ONEFENCE, same bits), FM (fp32 masters read here, TFT_FM 1-3) and chain (this grid first, the forms launch
+// its dependent) are bitwise experiments, all measured level or slower and off by default (b200_train.TFT_MASTER / TFT_CHAIN).
 // The rest of this header is tf_sm100.cu's.
 //
-// Why a new design (docs/b200/trimul.md, round 3 part 9): the three-launch chain k1w -> contraction -> k3g is three one-tile
+// Why a new design (docs/b200/trimul.md): the three-launch chain k1w -> contraction -> k3g is three one-tile
 // dependency chains in a row, and the earlier one-launch version of the same three phases (two grid barriers, t through L2) was not
 // faster. This kernel removes one of the two all-to-all exchanges: the contraction is computed by the CTAs that own the OUTPUT tokens,
 // so t never goes to global memory and the output phase needs no second grid barrier.
@@ -51,10 +51,12 @@ static __device__ unsigned long long g_tftl[128][16];
 #define TFT_XNT 1   // the saved xn staged in shared memory and written by one TMA store (whole sectors)
 #endif
 #ifndef TFT_XREG
-#define TFT_XREG 0   // (part 12, measured level: off) the inference kernel's TF_XREG 2: x by all 512 threads (coalesced ld.global) as the first loads, no TMA box
+#define TFT_XREG 0   // (measured level: off) the inference kernel's TF_XREG 2: x by
+                     // all 512 threads (coalesced ld.global) as the first loads, no TMA box
 #endif
 #ifndef TFT_ONEFENCE
-#define TFT_ONEFENCE 0   // (part 12, measured level: off) the inference kernel's TF_ONEFENCE: one gpu-scope fence after the CTA barrier releases the planes
+#define TFT_ONEFENCE 0   // (measured level: off) the inference kernel's TF_ONEFENCE:
+                         // one gpu-scope fence after the CTA barrier releases the planes
 #endif
 #ifndef TFT_SKIP
 #define TFT_SKIP 0   // experiments: bit 0 token-order planes, 1 t, 2 xn, 3 mo / ro not stored
@@ -63,7 +65,8 @@ static __device__ unsigned long long g_tftl[128][16];
 #define TFT_FM 3   // the master-weights variant: 1 every CTA loads all six fp32 masters itself, 2 the cluster multicasts quarters (TMA)
 #endif
 #ifndef TFT_TRIG
-#define TFT_TRIG 3    // griddepcontrol.launch_dependents when the epilogue starts (1: at entry -- b1u then ran ~4 us slower, measured; 2: t full)
+#define TFT_TRIG 3    // griddepcontrol.launch_dependents when the epilogue starts (1:
+                      // at entry -- b1u then ran ~4 us slower, measured; 2: t full)
 #endif
 namespace tft {
 constexpr int C = 64, H = 64, TOK = 128, L = 128;
@@ -166,7 +169,7 @@ DEV unsigned ld_acquire(const unsigned* p) {
 }
 
 // OUT = 1 outgoing (t_c = a_c b_c^T over the second token index), 0 incoming (a_c^T b_c over the first).
-// FM = 1 (2026-11-18, training part 12): the six weight matrices are read as their fp32 masters (m.wf) and rounded to bf16 (RNE: the
+// FM = 1: the six weight matrices are read as their fp32 masters (m.wf) and rounded to bf16 (RNE: the
 // forms launch's rounding, the same operand bits) into the SW128 weight boxes by warps 8-15 at entry; nothing of the kernel reads the
 // previous launch (the forms launch, wait-first: the work before it is complete when this grid starts) until ds at the epilogue, so
 // griddepcontrol.wait moves there and the forms launch runs beside this kernel's front instead of before it.
@@ -179,7 +182,7 @@ __global__ void __launch_bounds__(512, 1)
               float* __restrict__ mo, float* __restrict__ ro, float4* __restrict__ zero_buf, int zero_n4, unsigned* __restrict__ cnt,
               int chain, int nb, const __nv_bfloat16* __restrict__ xg) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  // chain (FM only; part 12): this grid is the step's FIRST kernel and the forms launch (forms_gs_kernel mode 2) its programmatic
+  // chain (FM only): this grid is the step's FIRST kernel and the forms launch (forms_gs_kernel mode 2) its programmatic
   // dependent: wait for the work before it here (x, every buffer), read the ds counter's base, then trigger at entry so the forms
   // launch runs beside this grid; ds is waited for at the epilogue (cnt[0] + nb), where cnt[1] gets one add a CTA (the forms launch
   // then triggers the backward: the trigger point of TFT_TRIG 3)
@@ -197,7 +200,7 @@ __global__ void __launch_bounds__(512, 1)
   // token index (i L + j) of the sub-block's row r (the x box order: outgoing j inner, incoming i inner)
   auto tok_of = [&](int r) { return OUT ? (i0 + (r >> 4)) * L + j0 + (r & 15) : (i0 + (r & 7)) * L + j0 + (r >> 3); };
 #if TFT_XREG
-  // (part 12, the inference kernel's pass 10) the x tile by all 512 threads, coalesced (32 B a thread, token row tid / 4), as the first
+  // (the inference kernel's pass 10) the x tile by all 512 threads, coalesced (32 B a thread, token row tid / 4), as the first
   // loads; into the swizzled tile before the cluster barrier below (x is older than the previous kernel's wait: see below)
   uint4 xw0, xw1;
   {
@@ -873,7 +876,7 @@ void tft_forward(torch::Tensor x, torch::Tensor wl, torch::Tensor wlg, torch::Te
   tft_launch(x, wl, wlg, wr, wrg, wg, wp, tokmask, gi, bi, go, bo, ds, blocked, planes, t, xn, mo, ro, zero_buf, y, dir, eps, false);
 }
 
-// (part 12) the same from the fp32 masters wl, wlg, wr, wrg, wg, wp; launched right after the wait-first forms launch, which makes ds
+// the same from the fp32 masters wl, wlg, wr, wrg, wg, wp; launched right after the wait-first forms launch, which makes ds
 void tft_forward_master(torch::Tensor x, torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor wrg, torch::Tensor wg,
                         torch::Tensor wp, c10::optional<torch::Tensor> tokmask, torch::Tensor gi, torch::Tensor bi, torch::Tensor go,
                         torch::Tensor bo, torch::Tensor ds, torch::Tensor blocked, torch::Tensor planes, torch::Tensor t, torch::Tensor xn,
@@ -881,7 +884,7 @@ void tft_forward_master(torch::Tensor x, torch::Tensor wl, torch::Tensor wlg, to
   tft_launch(x, wl, wlg, wr, wrg, wg, wp, tokmask, gi, bi, go, bo, ds, blocked, planes, t, xn, mo, ro, zero_buf, y, dir, eps, true);
 }
 
-// (part 12) the chain: from the masters as the step's first kernel; the forms launch (trimul_forms gs_mode 2 with the same counters
+// the chain: from the masters as the step's first kernel; the forms launch (trimul_forms gs_mode 2 with the same counters
 // cnt and nb blocks) MUST follow it on the stream (its epilogue waits for that launch's ds)
 void tft_forward_chain(torch::Tensor x, torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor wrg, torch::Tensor wg,
                        torch::Tensor wp, c10::optional<torch::Tensor> tokmask, torch::Tensor gi, torch::Tensor bi, torch::Tensor go,

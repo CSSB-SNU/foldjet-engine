@@ -155,7 +155,8 @@ __device__ __forceinline__ void ln_half_row256(__nv_bfloat16* tile, int r, int h
   rstd_out = rstd;
 }
 
-template <int CM, typename WT, bool F8 = false>   // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): A2 / BT written as e4m3(value * q), amap / bmap are u8 maps (box 64 x 32, 64B swizzle); false = the default kernel
+template <int CM, typename WT, bool F8 = false>   // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): A2 / BT written as e4m3(value * q),
+                                                  // amap / bmap are u8 maps (box 64 x 32, 64B swizzle); false = the default kernel
 __global__ void __launch_bounds__(448, WPro<CM>::CTAS) opm_wprologue_sm100(
     int N, int S, int ntiles, float eps,
     const __grid_constant__ CUtensorMap xmap,      // m [S][N][CM] as (64, N, S, CM / 64), box (64, 1, 128, CM / 64), 128B swizzle
@@ -165,7 +166,8 @@ __global__ void __launch_bounds__(448, WPro<CM>::CTAS) opm_wprologue_sm100(
     const __grid_constant__ CUtensorMap wamap,     // Wa [32][CM], box (64, 32), 128B swizzle
     const __grid_constant__ CUtensorMap wbmap,     // Wb [32][CM]
     const WT* __restrict__ LNW, const WT* __restrict__ LNB,
-    const void* __restrict__ PB, int pb_bf16,      // the projection biases (fp32 | bf16): left PB[0, 32), right PB[pb_roff, + 32); or nullptr
+    const void* __restrict__ PB, int pb_bf16,      // the projection biases (fp32 | bf16): left
+                                                   // PB[0, 32), right PB[pb_roff, + 32); or nullptr
     int pb_roff,
     float2* __restrict__ STATS,                    // [N][S] (mean, rstd) or nullptr
     uint32_t* __restrict__ BITS,                   // [N][S/32]
@@ -244,7 +246,7 @@ __global__ void __launch_bounds__(448, WPro<CM>::CTAS) opm_wprologue_sm100(
       }
     }
   } else if (warp <= 9) {
-    // ---------------- LayerNorm: row r, channel half hf (lanes 0-15 / 16-31 of a warp share 16 rows), CM / 2 channels each ----------------
+    // ---------------- LayerNorm: row r, channel half hf (lanes 0-15 / 16-31 of a warp share 16 rows), CM / 2 channels each ---------------
     const int r = (warp - 2) * 16 + (lane & 15), hf = lane >> 4;
     int lt = 0;
     for (int t = blockIdx.x; t < ntiles; t += gridDim.x, ++lt) {
@@ -295,7 +297,8 @@ __global__ void __launch_bounds__(448, WPro<CM>::CTAS) opm_wprologue_sm100(
 #pragma unroll
           for (int k = 0; k < 32; ++k) acc[k] += ((mb >> k) & 1u) ? pb : 0.f;
         }
-        if constexpr (F8) {  // 32 s of this channel as 32 e4m3 bytes (two 16-byte chunks of the 64-byte staging row, 64B swizzle): the projection bias is in the value before the cast
+        if constexpr (F8) {  // 32 s of this channel as 32 e4m3 bytes (two 16-byte chunks of the 64-byte
+                             // staging row, 64B swizzle): the projection bias is in the value before the cast
           const float qq = (q & 1) ? qb : qa;
           uint8_t* row8 = reinterpret_cast<uint8_t*>(sT + b * TT) + (sh * 64 + ch) * 64;
 #pragma unroll
@@ -421,7 +424,8 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(192, 1) opm_wepilogu
     const __grid_constant__ CUtensorMap bmap,     // Wo [CZ][NCH], box (64, NW / 2)
     const __grid_constant__ CUtensorMap zmap,     // z as (64 z, NJ j, CZ / 64, NI i), box (64, BJ, 1, BI): one 64-column block
     const __grid_constant__ CUtensorMap rmap,     // the residual, same layout
-    const float* __restrict__ NORM,               // the mask counts [NI][NJ] (clamped >= 1; opm_sm100.cu's opm_norm off the prologue's bits)
+    const float* __restrict__ NORM,               // the mask counts [NI][NJ] (clamped >= 1;
+                                                  // opm_sm100.cu's opm_norm off the prologue's bits)
     const void* __restrict__ BIAS, int bias_bf16, int has_res, int after,
     const int* __restrict__ ASYM) {               // chain ids [N] (the interchain mask), or nullptr
   using C = WEp<NW>;
@@ -1023,8 +1027,9 @@ __global__ void __launch_bounds__(192, 1) opm_wdwo_sm100(
 // under this tile's compute.  d_msa 256 (IntelliFold-v2): a CTA PAIR (cluster of two) takes each tile, each CTA 128 of the channels --
 // its own x half, Wf columns, dm half and rows of R -- so every per-CTA buffer is the d_msa 128 kernel's; the four partial row sums
 // (two warp halves x two CTAs) are exchanged through distributed shared memory (each thread stores its pair into the peer's ring and
-// arrives on the peer's barrier) and added in one fixed order in both CTAs.  The dW GEMM's A operand (mask . xh) is exactly M = 128 channels: the masked column sums leave the
-// kernel (the host's GEMV over dA / dB, which also gives RoseTTAFold3's projection-bias gradients).
+// arrives on the peer's barrier) and added in one fixed order in both CTAs.  The dW GEMM's A operand (mask . xh) is exactly M = 128
+// channels: the masked column sums leave the kernel (the host's GEMV over dA / dB, which also gives RoseTTAFold3's projection-bias
+// gradients).
 namespace wpb {
 constexpr int CM = 128, BS = 128, KB = 2;
 constexpr int NSA = 4, NSX = 2;
@@ -1352,7 +1357,8 @@ constexpr uint32_t IDESC = idesc_bf16(128, 128);
 static_assert(SMEM <= 232448, "one CTA per SM");
 }  // namespace cpro
 
-template <typename WT, bool F8 = false>   // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): a / b written as e4m3(value * q), the maps are u8 maps; false = the default kernel
+template <typename WT, bool F8 = false>   // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): a / b written as
+                                          // e4m3(value * q), the maps are u8 maps; false = the default kernel
 __global__ void __launch_bounds__(448, 1) opm_chai_prologue_sm100(
     int N, int S, int ntiles, float eps,
     const __grid_constant__ CUtensorMap xmap,      // m [S][N][64] as (64, N, S), box (64, 8, 16), 128B swizzle
@@ -2127,9 +2133,9 @@ static void prologue_launch(torch::Tensor& m, torch::Tensor& mask, torch::Tensor
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// m [S, N, CM] bf16 (CM 64 / 128), mask bool [S, N], LayerNorm affine fp32 | bf16, wa / wb bf16 [32, CM], pbias fp32 | bf16 or empty: the left
-// biases pbias[0, 32), the right ones pbias[pb_roff, + 32) (32: [left | right]; 64: the two 64-aligned segments of opm_cast_bf16's buffer)
-// -> [A2 [N*32, S], BT [N*32, S], stats [N, S, 2] (save_stats) | empty, bits int32 [N, S/32]]
+// m [S, N, CM] bf16 (CM 64 / 128), mask bool [S, N], LayerNorm affine fp32 | bf16, wa / wb bf16 [32, CM], pbias fp32 | bf16 or empty: the
+// left biases pbias[0, 32), the right ones pbias[pb_roff, + 32) (32: [left | right]; 64: the two 64-aligned segments of opm_cast_bf16's
+// buffer) -> [A2 [N*32, S], BT [N*32, S], stats [N, S, 2] (save_stats) | empty, bits int32 [N, S/32]]
 std::vector<torch::Tensor> opm_wprologue(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, double eps,
                                          torch::Tensor wa, torch::Tensor wb, torch::Tensor pbias, bool save_stats, int64_t pb_roff) {
   TORCH_CHECK(m.is_cuda() && m.scalar_type() == torch::kBFloat16 && m.is_contiguous() && m.dim() == 3, "m: [S, N, CM] bf16");
@@ -2157,7 +2163,8 @@ std::vector<torch::Tensor> opm_wprologue(torch::Tensor m, torch::Tensor mask, to
   return {A2, BT, stats, bits};
 }
 
-// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): opm_wprologue with e4m3 A2 / BT = e4m3((proj + masked bias) * qa | qb), written by the drain (no cast pass) -> [A2q, BTq, bits]
+// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): opm_wprologue with e4m3 A2 / BT =
+// e4m3((proj + masked bias) * qa | qb), written by the drain (no cast pass) -> [A2q, BTq, bits]
 std::vector<torch::Tensor> opm_wprologue_f8(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, double eps,
                                             torch::Tensor wa, torch::Tensor wb, torch::Tensor pbias, int64_t pb_roff, double qa, double qb) {
   TORCH_CHECK(m.is_cuda() && m.scalar_type() == torch::kBFloat16 && m.is_contiguous() && m.dim() == 3, "m: [S, N, CM] bf16");
@@ -2225,7 +2232,8 @@ static void epilogue_launch(torch::Tensor& O, torch::Tensor& norm, torch::Tensor
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// O [ni*32, nj*32] bf16, norm fp32 [ni, nj] (the mask counts, clamped >= 1), wo bf16 [CZ, 1024] (CZ 128 / 256 / 384), bias fp32 | bf16 [CZ] -> z [1, ni, nj, CZ] (+ residual)
+// O [ni*32, nj*32] bf16, norm fp32 [ni, nj] (the mask counts, clamped >= 1), wo bf16 [CZ,
+// 1024] (CZ 128 / 256 / 384), bias fp32 | bf16 [CZ] -> z [1, ni, nj, CZ] (+ residual)
 torch::Tensor opm_wepilogue(torch::Tensor O, torch::Tensor norm, torch::Tensor wo, torch::Tensor bias, int64_t ni, int64_t nj,
                             c10::optional<torch::Tensor> residual, int64_t after, c10::optional<torch::Tensor> asym) {
   TORCH_CHECK(O.is_cuda() && O.scalar_type() == torch::kBFloat16 && O.is_contiguous(), "O: contiguous cuda bf16");
@@ -2284,8 +2292,8 @@ static std::vector<torch::Tensor> dgrad_launch(torch::Tensor& dz, torch::Tensor&
   return {dO, dzp, colsum(dbo_part, grad_bf16 ? torch::kBFloat16 : torch::kFloat32)};
 }
 
-// dz [ni, nj, CZ] bf16 (CZ 64 / 128 / 256 / 384 / 512), norm fp32 [ni, nj], wo bf16 [CZ, 1024] -> [dO [ni*32, nj*32], dz/n [ni, nj, CZ], dbias [CZ]]
-// (dbias = sum dz, or sum dz/n with `after`)
+// dz [ni, nj, CZ] bf16 (CZ 64 / 128 / 256 / 384 / 512), norm fp32 [ni, nj], wo bf16 [CZ, 1024] -> [dO [ni*32, nj*32], dz/n [ni, nj, CZ],
+// dbias [CZ]] (dbias = sum dz, or sum dz/n with `after`)
 std::vector<torch::Tensor> opm_wdgrad(torch::Tensor dz, torch::Tensor norm, torch::Tensor wo, int64_t ni, int64_t nj, int64_t grad_bf16,
                                       c10::optional<torch::Tensor> asym, int64_t after) {
   TORCH_CHECK(wo.scalar_type() == torch::kBFloat16 && wo.is_contiguous() && wo.dim() == 2 && wo.size(1) == NCH, "wo: bf16 [c_z, 1024]");
@@ -2494,7 +2502,8 @@ std::vector<torch::Tensor> opm_chai_prologue(torch::Tensor m, torch::Tensor mask
   return {a, b, stats};
 }
 
-// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): opm_chai_prologue with e4m3 a / b = e4m3(value * qa | qb) written by the drain (half the bytes, no cast pass) -> {a8, b8} [8, S N, 8] e4m3
+// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): opm_chai_prologue with e4m3 a / b = e4m3(value
+// * qa | qb) written by the drain (half the bytes, no cast pass) -> {a8, b8} [8, S N, 8] e4m3
 std::vector<torch::Tensor> opm_chai_prologue_f8(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, double eps,
                                                 torch::Tensor wl, torch::Tensor wr, double qa, double qb) {
   using namespace cpro;
@@ -2611,8 +2620,8 @@ torch::Tensor opm_chai_lnbwd(torch::Tensor dy, torch::Tensor y, torch::Tensor st
   return dO;
 }
 
-// dA^T, dB^T [8, N 8, S] bf16 (the gradients of the group-major projections, transposed), m [S, N, 64], stats [N, S, 2], mask bool [S, N], gamma / beta,
-// wl / wr bf16 [64, 64] -> [dm [1, S, N, 64], dW_left, dW_right fp32 [64, 64], dgamma, dbeta (gamma's dtype)]
+// dA^T, dB^T [8, N 8, S] bf16 (the gradients of the group-major projections, transposed), m [S, N, 64], stats [N, S, 2], mask bool [S, N],
+// gamma / beta, wl / wr bf16 [64, 64] -> [dm [1, S, N, 64], dW_left, dW_right fp32 [64, 64], dgamma, dbeta (gamma's dtype)]
 std::vector<torch::Tensor> opm_chai_prologue_bwd(torch::Tensor dA, torch::Tensor dB, torch::Tensor m, torch::Tensor stats, torch::Tensor mask,
                                                  torch::Tensor gamma, torch::Tensor beta, torch::Tensor wl, torch::Tensor wr) {
   using namespace cpb;

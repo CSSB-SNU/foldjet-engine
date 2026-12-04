@@ -1,5 +1,6 @@
-"""EXPERIMENTAL e4m3 PV of the 64-channel-head wgmma core (``triattn_d64_sm90.cu`` -DTE_F8PV=1; Chai-1's trunk / confidence triangle attention,
-``h100_sm90.FP8_PV_D64``, docs/fp8.md "Chai-1 TriAttn d64"): the core against the fp16 core, the module route against the fp16 route, and the switch off = default bytes."""
+"""EXPERIMENTAL e4m3 PV of the 64-channel-head wgmma core (``triattn_d64_sm90.cu`` -DTE_F8PV=1; Chai-1's trunk / confidence triangle
+attention, ``h100_sm90.FP8_PV_D64``, docs/fp8.md "Chai-1 TriAttn d64"): the core against the fp16 core, the module route against the fp16
+route, and the switch off = default bytes."""
 
 from __future__ import annotations
 

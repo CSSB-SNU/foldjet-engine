@@ -45,6 +45,7 @@ Sources: ``b200_sources/{k1w,k3g,b1s,b7m,b1g,b7g,wide_aux}.cu`` (D64 / D128), ``
 Every call owns its buffers. The ``*_into`` ops are the same launches writing y (forward) / dx (backward) into a caller's buffer:
 ``trimul_train_chunked`` runs a batch in chunks of samples as one autograd node, each chunk writing its rows of y and dx in place.
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda.b200_train.md
 
 import functools
 from pathlib import Path
@@ -65,27 +66,28 @@ B1_RSF = 4  # b1s / b1g ring slots per front CTA
 #: D64 one direction (contraction width 64): the unified B1 (``b1s.cu`` ``b1u_kernel``: each CTA runs the front epilogue AND the LN_out
 #: backward of its tiles, dPr in shared memory; no L2 ring, no ring flags, no cooperative launch) instead of b1s's front / LN CTA split.
 B1U = True
-#: D64 at contraction width 128 (hidden 128 one direction, bidirectional): the unified B1 at H = 128 (``b1s.cu`` ``b1v_kernel``: A^T = tri dPr
-#: on 128 TMEM lanes, dnr in a two-slot ring of 64-channel halves) instead of the ring b1s (2026-11-17, pass 2).
+#: D64 at contraction width 128 (hidden 128 one direction, bidirectional): the unified B1 at H = 128 (``b1s.cu`` ``b1v_kernel``: A^T = tri
+#: dPr
+#: on 128 TMEM lanes, dnr in a two-slot ring of 64-channel halves) instead of the ring b1s.
 B1V = True
-#: D128 one direction (contraction width 128): the unified B1 at C = 128 (``b1g.cu`` ``b1w_kernel``: one CTA per tile runs the front epilogue AND
-#: the LN_out backward, dPr in shared memory, dnr in G's TMEM columns) instead of the ring b1g, up to this L (2026-11-17, part 3).
+#: D128 one direction (contraction width 128): the unified B1 at C = 128 (``b1g.cu`` ``b1w_kernel``: one CTA per tile runs the front
+#: epilogue AND
+#: the LN_out backward, dPr in shared memory, dnr in G's TMEM columns) instead of the ring b1g, up to this L.
 B1W = True
-B1W_MAX_L = 256  # 128 -> 256 (2026-11-19, n1-trimul): D128 L256 one-direction step 0.1931 -> 0.1848 ms (graph median, 3 rounds); L384+ keeps the ring b1g (L384 +0.7 %)
+B1W_MAX_L = 256  # L384+ keeps the ring b1g (measured +0.7 % at L384)
 #: the row-dropout scale of a D64 / D128 training call made by its forms' launch from the reference's draw (``forms_drop_op``) instead of a
-#: separate ``drop_scale`` launch (2026-11-17, part 3).
+#: separate ``drop_scale`` launch.
 DROP_IN_FORMS = True
 #: the plane gradient of the D64 / D128 backward in one launch (``b7m.cu`` ``cgb_kernel``: every product of the contraction backward as
-#: 128 x 128 tcgen05 tiles) up to this L; cuBLAS (one batched GEMM launch per product) above it (2026-11-17, pass 2).
+#: 128 x 128 tcgen05 tiles) up to this L; cuBLAS (one batched GEMM launch per product) above it.
 CGB_MAX_L = 256
 #: b7m with fewer tiles than SMs (L128 one sample): up to B7M_XG extra CTAs on the free SMs sum the B1 kernel's (output-side) parameter
-#: gradient partials while the tiles run; grad_reduce then sums only b7m's partials (2026-11-17 part 6)
+#: gradient partials while the tiles run; grad_reduce then sums only b7m's partials
 B7M_XR = True
 B7M_XG = 32
 #: the D64 / D128 training forward's contraction by ``ctr.cu`` (the inference route's small-L kernel, bitwise cuBLAS) in these
-#: (L, bidirectional, contracted width) cells, where it measured faster in the training step (2026-11-17, round 3 training part 4;
-#: graph, A / B in one process, three rounds): bidirectional L128 D64 72.8 -> 68.8 us, D128 141.0 -> 136.4; one direction L128 at 128
-#: contracted channels (D128, D64 hidden 128) 95.3 -> 93.4 / 70.8 -> 69.3. Equal or slower: bidirectional D64 L256, one direction D64
+#: (L, bidirectional, contracted width) cells, where it measured faster in the training step: bidirectional L128 D64 / D128, one
+#: direction L128 at 128 contracted channels (D128, D64 hidden 128). Equal or slower: bidirectional D64 L256, one direction D64
 #: L128 / L256, D64 hidden 128 L256, D128 L256, bidirectional D128 L256.
 TRAIN_CTR = True
 TRAIN_CTR_CELLS = frozenset({(128, True, 64), (128, True, 128), (128, False, 128)})
@@ -107,7 +109,7 @@ def _ext():
 
 @functools.lru_cache(maxsize=1)
 def _k1wt():
-    """The training front from the fp32 master weights (``b200_sources/k1wt.cu``, 2026-11-18 part 8): its own small extension."""
+    """The training front from the fp32 master weights (``b200_sources/k1wt.cu``): its own small extension."""
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     src = Path(__file__).with_name("b200_sources")
@@ -122,7 +124,7 @@ def _k1wt():
 
 
 #: the D64 one-direction hidden-64 L128 one-sample training forward in ONE cluster launch (``b200_sources/tf_train_sm100.cu``, a copy
-#: of the inference agent's ``tf_sm100.cu`` that also writes the backward's saved set; 2026-11-18 round 3 training part 11)
+#: of the inference ``tf_sm100.cu`` that also writes the backward's saved set)
 TRAIN_TF = True
 #: extra nvcc defines of ``_tft_ext`` (experiments)
 TFT_DEFS: tuple[str, ...] = ()
@@ -200,7 +202,7 @@ FRONT_CAP_D128_2 = 84
 
 def _front_ctas(length: int, width: int, direction: int, planes: int | None = None) -> int:
     """b1s / b1g front CTAs: the largest multiple of L/128 <= 90 (D64, either plane count) / 80 (D128, 4 D planes) / 84 (D128,
-    2 D planes), measured on L128-L768 (kernel alone, B200 2026-10-30; b1s at B4) -- per plane count, so a one-direction
+    2 D planes), measured on L128-L768 (kernel alone, B200; b1s at B4) -- per plane count, so a one-direction
     hidden-2 D block takes the bidirectional value (the kernels' per-token work is the same)."""
     rows = length // TOK
     planes = (4 if direction == 0 else 2) * width if planes is None else planes
@@ -208,14 +210,14 @@ def _front_ctas(length: int, width: int, direction: int, planes: int | None = No
     return (cap // rows) * rows
 
 
-#: One-direction b7g source groups by length (S90 part 5, 2026-11-18, graph medians of L128-L1024 at 16-22 groups; the 18 of 2026-10-30 predates the
-#: consumer-pair stream; L128-L256 flat, L384 -1.7 %, L512 -2.1 %, L768-L1024 -1.5 to -3 %). Bidirectional (8 chunks) stays at 12.
+#: One-direction b7g source groups by length (graph medians of L128-L1024 at 16-22 groups, with the consumer-pair stream: L128-L256 flat,
+#: L384 -1.7 %, L512 -2.1 %, L768-L1024 -1.5 to -3 % against 18). Bidirectional (8 chunks) stays at 12.
 _B7_SG4 = {384: 21, 512: 20, 768: 22, 1024: 22}
 
 
 def _b7_source_groups(length: int, nch: int) -> int:
     """b7g source groups of nch source CTAs each (the rest of the SMs consume, in pairs): 18 x 4 one direction; 12 x 8
-    bidirectional, measured on L128-L768 (2026-10-30, after the hand-over / consumer-pair changes)."""
+    bidirectional, measured on L128-L768 (after the hand-over / consumer-pair changes)."""
     if B7_SG:
         return B7_SG
     if nch == 4:
@@ -264,7 +266,7 @@ def _forms_rf3_fake(params, mask, length):
 def forms_rf3_op(params: list[torch.Tensor], mask: torch.Tensor | None, length: int) -> list[torch.Tensor]:
     """``forms_op`` for RoseTTAFold3: W_l (and its rows of the packed W1) times the sample's length factor f = bf16(1 / max(n, 1)), n the
     kept tokens of ``mask`` [L] (``length`` without one), as the reference's ``to_left.weight * f`` then cast -> [buffer, f (fp32 [1])].
-    One launch for what the factor took ~7 (mask sum, casts, reciprocal, the weight product) plus an uncached forms launch (2026-11-17)."""
+    One launch for what the factor took ~7 (mask sum, casts, reciprocal, the weight product) plus an uncached forms launch."""
     out, f = _forms_rf3_fake(params, mask, length)
     with torch.cuda.device(out.device):
         _ext().trimul_forms(*params[:7], out, mask, int(length), f)
@@ -278,7 +280,7 @@ def _forms_drop_fake(params, r, p):
 @opaque(fake=_forms_drop_fake, name="trimul_b200_forms_drop")
 def forms_drop_op(params: list[torch.Tensor], r: torch.Tensor, p: float) -> list[torch.Tensor]:
     """``forms_op`` and the row-dropout scale of the reference's draw r (``dropout_draw``) in ONE launch -> [buffer, ds] (ds bitwise
-    ``b200_infer.drop_scale_op(r, p)``; 2026-11-17 part 3: one launch fewer per training call)."""
+    ``b200_infer.drop_scale_op(r, p)``; one launch fewer per training call)."""
     out, ds = _forms_drop_fake(params, r, p)
     with torch.cuda.device(out.device):
         _ext().trimul_forms(*params[:7], out, None, 0, None, r, ds, float(p))
@@ -306,8 +308,8 @@ def _forms_philox_fake(params, rows, cols, p):
 def forms_philox_op(params: list[torch.Tensor], rows: int, cols: int, p: float) -> list[torch.Tensor]:
     """``forms_drop_op`` with the draw made inside the same launch: the default generator's counter is reserved as
     ``torch.rand([rows * cols])`` reserves it and the kernel computes torch.rand's bits itself (``wide_aux.cu`` ``philox_rand_bf16``)
-    -> [buffer, ds [rows, cols]], ds bitwise ``drop_scale_op(torch.rand(...), p)`` under the same generator state (part 6: the draw's
-    own launch removed). Eager only (``dropout_draw`` hands traced code the torch draw)."""
+    -> [buffer, ds [rows, cols]], ds bitwise ``drop_scale_op(torch.rand(...), p)`` under the same generator state (the draw has no
+    launch of its own). Eager only (``dropout_draw`` hands traced code the torch draw)."""
     out, ds = _forms_philox_fake(params, rows, cols, p)
     with torch.cuda.device(out.device):
         _philox_ext().trimul_forms(*params[:7], out, None, 0, None, None, ds, float(p), True)
@@ -321,8 +323,8 @@ def _forms_philox_gs_fake(params, rows, cols, p, blocks):
 @opaque(fake=_forms_philox_gs_fake, name="trimul_b200_forms_philox_gs")
 def forms_philox_gs_op(params: list[torch.Tensor], rows: int, cols: int, p: float, blocks: int) -> list[torch.Tensor]:
     """``forms_philox_op`` on ``blocks`` 1024-thread blocks (``wide_aux.cu`` ``forms_gs_kernel``, the same values): beside ``k1wt``,
-    which does not wait for it and takes the other SMs (2026-11-18 part 8). ``blocks`` < 0: on -blocks blocks, waiting for the work
-    before it at entry and then triggering: BEFORE ``tft`` from the fp32 masters, which reads only ds of it (part 12)."""
+    which does not wait for it and takes the other SMs. ``blocks`` < 0: on -blocks blocks, waiting for the work
+    before it at entry and then triggering: BEFORE ``tft`` from the fp32 masters, which reads only ds of it."""
     out, ds = _forms_philox_fake(params, rows, cols, p)
     with torch.cuda.device(out.device):
         _philox_ext().trimul_forms(*params[:7], out, None, 0, None, None, ds, float(p), True, abs(int(blocks)), 1 if int(blocks) < 0 else 0)
@@ -345,7 +347,7 @@ def forms_rf3_philox_op(
 
 
 #: the training front from the fp32 master weights BEFORE the forms launch, which runs beside it (``k1wt`` + ``forms_philox_gs_op``;
-#: 2026-11-18 part 8): bitwise, measured level (D64 L128 0.0555 -> 0.0553 ms, hidden 128 0.0676 -> 0.0676): k1wt takes 6.9 us (k1w
+#: bitwise, measured level (D64 L128 0.0555 -> 0.0553 ms, hidden 128 0.0676 -> 0.0676): k1wt takes 6.9 us (k1w
 #: 6.3: the fp32 loads and the conversion), and the forms launch, which must complete after k1wt, puts ~0.9 us before the contraction.
 #: Off (an experiment, ``K1WT = True`` to run it).
 K1WT = False
@@ -353,15 +355,15 @@ K1WT = False
 K1WT_MIN_FREE = 8
 #: forms_gs_kernel blocks (1024 threads) per SM left free by k1wt
 K1WT_GS_PER_SM = 1
-#: (2026-11-18 part 12) k1wt AFTER a small wait-first forms launch (``TFTM_GS_BLOCKS`` blocks) that it waits for only at its exit
+#: k1wt AFTER a small wait-first forms launch (``TFTM_GS_BLOCKS`` blocks) that it waits for only at its exit
 #: (``after_forms``): the forms launch beside the front, not before it, where ``tft`` does not serve the cell (hidden 128). Bitwise;
 #: measured level (hidden 128 L128 0.0680-0.0682 -> 0.0679-0.0680 ms; 8 forms blocks: 0.0723, the forms launch gates k1wt's exit): off.
 K1WT_AF = False
 
-#: the draw inside the forms launch (``forms_philox_op``) instead of a torch.rand launch before it (2026-11-17 part 6)
+#: the draw inside the forms launch (``forms_philox_op``) instead of a torch.rand launch before it
 PHILOX_IN_FORMS = True
 #: a graph holding that draw: its RNG prologue (the generator scalars' two aten fills) served by one programmatic launch
-#: (``kernels/_graph_rng_sm100.cu``, shared with TriangleAttention since part 7) instead of two ordinary ones (2026-11-17 part 6)
+#: (``kernels/_graph_rng_sm100.cu``, shared with TriangleAttention) instead of two ordinary ones
 GRAPH_RNG_WRITER = 2  # 0: ATen's fills, 1: one ordinary launch, 2: one programmatic launch
 
 
@@ -429,10 +431,10 @@ def kernel_forms(
     cached while the parameters are unchanged (``kernels._capture.param_forms``: inside a CUDA-graph capture once per capture, so a
     training step's no-grad recycles and its training forward share one launch per block). ``eval_reads_eager`` (an eval-mode no-grad
     call): a capture is served the eager entry its warm-up made (``capture_reads_eager``, the H100 inference forms' contract), so an
-    inference graph replays no ``trimul_forms`` launch (2026-11-17). ``rf3`` = (token mask [L] or None, L): RoseTTAFold3's length factor
+    inference graph replays no ``trimul_forms`` launch. ``rf3`` = (token mask [L] or None, L): RoseTTAFold3's length factor
     folded into W_l in the same launch (``forms_rf3_op``; per call, not cached: it depends on the mask), f appended as a 14th entry.
     ``drop`` = (r, p): the row-dropout scale of the draw r (``dropout_draw``) appended last, made by the forms' launch when it runs
-    (``forms_drop_op`` / ``forms_rf3_drop_op``), else by ``drop_scale_op`` (the forms came from the cache) -- 2026-11-17 part 3."""
+    (``forms_drop_op`` / ``forms_rf3_drop_op``), else by ``drop_scale_op`` (the forms came from the cache)."""
     params = tuple(params)
 
     def vecs():
@@ -651,11 +653,11 @@ def _forward_body(leaves, mask, ds, direction, y):
     return [y, planes, t, mean, rstd, mo, ro, vec, pv, gv]
 
 
-#: S90: the training k3w computes the LN_out statistics in-kernel (the inference OST warps) and saves them: no wide_ln_stats launch
+#: the training k3w computes the LN_out statistics in-kernel (the inference OST warps) and saves them: no wide_ln_stats launch
 K3W_TRAIN_OST = True
 #: ... from this length of a side (L256 measured slower: k3w 61.3 us in-kernel against 52.0 + the 6.5 us ln_stats launch)
 K3W_TRAIN_OST_MINL = 384
-#: S90: the wide backward's three partial-table column sums in ONE launch (``wide_colsum3``) with this many row splits per column tile
+#: the wide backward's three partial-table column sums in ONE launch (``wide_colsum3``) with this many row splits per column tile
 COLSUM3_SPLIT = 2
 
 
@@ -686,7 +688,7 @@ def _backward_into_fake(leaves, mask, ds, direction, saved, dy, dx):
     return _grads_fake(leaves)
 
 
-# Renamed (_g1) 2026-11-17 when the gradients became one buffer (wide_grad_pack) and the leaves gained the packed [W1; Wg] form: new
+# Renamed (_g1) when the gradients became one buffer (wide_grad_pack) and the leaves gained the packed [W1; Wg] form: new
 # custom-op names give new FX-graph-cache keys (see the note above the D64 / D128 ops).
 @opaque(fake=_backward_fake, name="trimul_b200_train_bwd_g1")
 def backward(
@@ -738,7 +740,8 @@ def _backward_body(leaves, mask, ds, direction, saved, dy, dx):
         pg = E.wide_gate_bwd(dy2, pv, gv, ds, vec, mo, ro, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, c3, cnt if c3 else None)
         cur = torch.cuda.current_stream()
         side = _side_stream(x.device) if SIDE_BWD and not torch.compiler.is_compiling() else None
-        if side is not None:  # S90: the weight-gradient GEMMs and ln_apply run beside the input-gradient chain (own stream, joined before the gradient pack)
+        # the weight-gradient GEMMs and ln_apply run beside the input-gradient chain (own stream, joined before the gradient pack)
+        if side is not None:
             ev_g = torch.cuda.Event()
             ev_g.record(cur)
             side.wait_stream(cur)
@@ -774,9 +777,10 @@ def _backward_body(leaves, mask, ds, direction, saved, dy, dx):
         if side is not None:
             cur.wait_stream(side)
         if c3:
-            E.wide_colsum3(pg, po, pi, acc[: 2 * d], acc[4 * d :], acc[2 * d : 4 * d], cnt, COLSUM3_SPLIT)  # S90: the three column sums, one launch
+            # the three column sums, one launch
+            E.wide_colsum3(pg, po, pi, acc[: 2 * d], acc[4 * d :], acc[2 * d : 4 * d], cnt, COLSUM3_SPLIT)
         # the ten gradients in parameter order, one fp32 buffer (fp32: the parameters may be an fp32 master; the autograd function
-        # splits it and hands each back in its parameter's dtype). One launch (2026-11-17; was ten copies + four elementwise launches).
+        # splits it and hands each back in its parameter's dtype). One launch.
         grads = acc.new_empty((_grad_total(leaves),))
         E.wide_grad_pack(dw, dwp_mm, acc, go, bo, grads)
     return [dx, grads]
@@ -784,7 +788,8 @@ def _backward_body(leaves, mask, ds, direction, saved, dy, dx):
 
 # The D64 / D128 ops carry an _sm suffix since the D64 saved set became sample-major (5-D planes / t): inductor's FX graph cache
 # keys a graph on its code and input metadata, not on a custom op's fake output, so a graph compiled when these ops returned 4-D
-# planes would be reused under the old names (and fail its size asserts). New names give new keys. Renamed again (_smf) when the leaves became the
+# planes would be reused under the old names (and fail its size asserts). New names give new keys. Renamed again (_smf) when the leaves
+# became the
 # kernel forms and the saved set / gradient outputs changed (cached weight forms, flags buffer, one gradient buffer).
 def _forward_small_fake(leaves, mask, ds, direction):
     """y and the saved set: planes, t, x_n, LN_out mean / rstd."""
@@ -831,8 +836,8 @@ def front_master_op(
     after_forms: bool = False,
 ) -> torch.Tensor:
     """The training front (k1w's planes, the same bits) by ``k1wt`` (k1wt.cu) from ``wmaster`` = the fp32 master W_l, W_lg, W_r, W_rg,
-    BEFORE the forms launch (2026-11-18 part 8; ``k1wt_plan``): the forms launch after it runs beside it (``forms_philox_gs_op``).
-    ``after_forms`` (part 12): launched right AFTER the wait-first forms launch, waiting for it only at its exit."""
+    BEFORE the forms launch (``k1wt_plan``): the forms launch after it runs beside it (``forms_philox_gs_op``).
+    ``after_forms``: launched right AFTER the wait-first forms launch, waiting for it only at its exit."""
     planes = _front_master_fake(x, wmaster, mask, gi, bi, direction)
     with torch.cuda.device(x.device):
         _k1wt().k1wt_forward(x.reshape(-1, x.shape[-1]), *wmaster, mask, gi, bi, planes, num_sms(), EPS, bool(after_forms))
@@ -854,7 +859,7 @@ def forward_small_master(
     return [y, *rest]
 
 
-#: (2026-11-18 part 12) the one-launch training forward (``tft``) from the fp32 MASTER weights, launched right after a small wait-first
+#: the one-launch training forward (``tft``) from the fp32 MASTER weights, launched right after a small wait-first
 #: forms launch (``forms_philox_gs_op`` on ``TFTM_GS_BLOCKS`` 1024-thread blocks: the draw, ds and the backward's forms) that it does not
 #: wait for until its epilogue (ds): the forms launch leaves the forward's critical path. Bitwise; measured level (D64 L128 out / in
 #: 0.0512-0.0520 / 0.0533-0.0540 ms either way): tft starts ~0.5 us earlier, but the 96 KB of fp32 masters (cold after the L2 flush)
@@ -916,7 +921,7 @@ def forward_tft_master(
     return [y, planes, t, xn, mo, ro, zb]
 
 
-#: (2026-11-18 part 12) the chain: ``tft`` from the masters as the step's FIRST kernel (it waits for the work before it at entry and
+#: the chain: ``tft`` from the masters as the step's FIRST kernel (it waits for the work before it at entry and
 #: triggers at once), the forms launch after it as its programmatic dependent on ``TFTC_GS_BLOCKS`` blocks beside it (ds first, then the
 #: backward's forms), which triggers the backward when every tft CTA is at its epilogue (counters shared by the two launches).
 #: Bitwise; measured slower (D64 L128 0.0513 / 0.0534 -> 0.0573 / 0.0574 ms: tft 17-18 us with the master conversion, the forms launch
@@ -1041,7 +1046,7 @@ def _backward_small_into_fake(leaves, mask, ds, direction, saved, dy, dx, wl_sca
     return leaves[0].new_empty((_grad_total(leaves),), dtype=torch.float32)
 
 
-# _smf2 (2026-11-17): wl_scale added (RoseTTAFold3's length factor: dW_l = f dW_l', in grad_reduce); new names, new FX-cache keys
+# _smf2: wl_scale added (RoseTTAFold3's length factor: dW_l = f dW_l', in grad_reduce); new names, new FX-cache keys
 @opaque(fake=_backward_small_fake, name="trimul_b200_train_small_bwd_smf2")
 def backward_small(
     leaves: list[torch.Tensor],
@@ -1105,7 +1110,7 @@ def _backward_hid_body(leaves, mask, ds, direction, saved, dy, dx):
         x2 = x.reshape(m, d)
         dy2 = dy.contiguous().view(m, d)
         t2 = t.view(h, m)
-        # (2026-11-17: Wp' = trimul_forms' wpf, rounded once from the stored Wp, measured neither better nor worse here over four input
+        # (Wp' = trimul_forms' wpf, rounded once from the stored Wp, measured neither better nor worse here over four input
         # seeds at L384 / L640 -- unlike b1s / b1g -- so this path keeps wide_fold_prep on the bf16 forms)
         wpq = torch.empty_like(wp, dtype=torch.bfloat16)
         wgq = torch.empty_like(wg, dtype=torch.bfloat16)
@@ -1250,7 +1255,7 @@ def _wide_forms_philox_fake(params, rows, cols, p):
 
 @opaque(fake=_wide_forms_philox_fake, name="trimul_b200_wide_forms_philox")
 def wide_forms_philox_op(params: list[torch.Tensor], rows: int, cols: int, p: float) -> list[torch.Tensor]:
-    """``wide_forms_op`` and the row-dropout scale of torch.rand's draw made in the same launch (S90: ``forms_philox_op``'s draw for the
+    """``wide_forms_op`` and the row-dropout scale of torch.rand's draw made in the same launch (``forms_philox_op``'s draw for the
     D256-512 training call) -> [buffer, ds [rows, cols]], ds bitwise ``drop_scale_op(torch.rand(...), p)`` under the same generator state.
     Eager / graph capture (the graph RNG writer registers the captured scalars); ``dropout_draw`` hands traced code the torch draw."""
     out, ds = _wide_forms_philox_fake(params, rows, cols, p)
@@ -1263,17 +1268,17 @@ def _kernel_leaves(leaves, drop=None):
     """The kernels' operands: x, the six projection weights bf16 row-major, the four LayerNorm vectors fp32, and the packed
     [W1; Wg] [4R + D, D] of the input-gradient GEMM (a 12th leaf, read by ``_backward_body``).
     The casts happen here, outside autograd, so the parameters can be an fp32 master and still receive unrounded fp32 gradients.
-    (2026-11-17: folding Wp / Wg from the fp32 masters instead, as the D64 / D128 path now does, measured no better over four input
+    (Folding Wp / Wg from the fp32 masters instead, as the D64 / D128 path now does, measured no better over four input
     seeds at D256 L384 / D512 L640 -- the D256+ gradients sum the folded-weight rounding over 4-8x more channels -- so the
-    training fold stays on these casts.) The casts are one ``wide_forms`` launch (2026-11-17; round to nearest even, bitwise torch's
-    ``.to(bf16)``; was six cast launches, plus four cat / two copy launches for [W1; Wg] in every backward)."""
+    training fold stays on these casts.) The casts are one ``wide_forms`` launch (round to nearest even, bitwise torch's
+    ``.to(bf16)``)."""
     x = leaves[0]
     assert x.dtype == torch.bfloat16, "B200 wide TriMul training: bf16 activations"
     wl = leaves[1]
     r, d = wl.shape
     rd = r * d
     ds = None
-    if drop is not None and isinstance(drop[0], DeferredDraw):   # S90: the draw and its scale in the forms launch
+    if drop is not None and isinstance(drop[0], DeferredDraw):   # the draw and its scale in the forms launch
         rows, cols = drop[0].shape
         buf, ds = wide_forms_philox_op(list(leaves[1:7]), int(rows), int(cols), float(drop[1]))
     else:
@@ -1339,7 +1344,7 @@ class _TrainingSmall(torch.autograd.Function):
             front = front_master_op(leaves[0], plan[0], mask, leaves[7].detach(), leaves[8].detach(), direction)
         gs = -TFTM_GS_BLOCKS if tftm else (-plan[1] if af else (plan[1] if plan else 0))
         forms = kernel_forms(leaves[1:], rf3=(mask, rf3) if rf3 else None, drop=drop, gs_blocks=gs)
-        if af:  # (part 12) the forms launch first (wait-first, a few blocks), then k1wt beside it
+        if af:  # the forms launch first (wait-first, a few blocks), then k1wt beside it
             front = front_master_op(leaves[0], plan[0], mask, leaves[7].detach(), leaves[8].detach(), direction, True)
         if drop is not None:
             ds = forms.pop()  # the row-dropout scale, made by the forms' launch
@@ -1371,7 +1376,7 @@ class _Training(torch.autograd.Function):
         ctx.param_dtypes = [t.dtype for t in leaves[1:]]
         if drop is None:
             leaves = _kernel_leaves(leaves)
-        else:  # S90: the row-dropout scale made by the forms launch (a drawn r: drop_scale_op) in place of ds
+        else:  # the row-dropout scale made by the forms launch (a drawn r: drop_scale_op) in place of ds
             leaves, ds = _kernel_leaves(leaves, drop)
         y, *saved = forward(leaves, mask, ds, direction)
         ctx.direction = direction

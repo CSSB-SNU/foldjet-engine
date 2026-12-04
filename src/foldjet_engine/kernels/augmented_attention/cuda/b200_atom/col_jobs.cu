@@ -1,4 +1,4 @@
-// col_jobs.cu — the small gradients of the B200 variant block's backward in ONE launch (2026-11-17; sm_100a, CUDA cores): up to 16 jobs, each the
+// col_jobs.cu — the small gradients of the B200 variant block's backward in ONE launch (sm_100a, CUDA cores): up to 16 jobs, each the
 // column sums of a few fp32 partial rows into a fresh output of the parameter's dtype,
 //   dst[c] = sum_{r < rows} src[r * pitch + c],  c < n     (the rows in order: deterministic; rows = 1: a copy / cast)
 // It replaces a reduction per partial buffer and a slice + clone (+ cast) per bias / LayerNorm-weight gradient (~14 launches of a step).

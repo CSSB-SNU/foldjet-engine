@@ -46,6 +46,7 @@ and ``triton/backward_fp32.py`` for qkvg, out-projection + FFN and their backwar
 kernels on bf16 operands (what FlashAttention-4 runs in the per-op fp32 path). Both write the same saved tensors and the
 same dW operands. The fp32 backward materialises the dW operands as the bf16 one does and keeps dq1 in fp32.
 """
+# history: docs/version_history/kernels.swa_dit.dispatch.md
 
 from __future__ import annotations
 
@@ -198,8 +199,8 @@ def _h100_global(q, half_window):
 
 def _h100_global_composed(q, half_window):
     """bf16 global attention on H100: the composed bf16 stages (the window block's hand-CUDA qkvg / out-projection + FFN and their
-    backwards) with FlashAttention-4 in the window attention's place -- 2026-11-12: A 1 x B 48, 1024 atoms, master training 2.19 ms on
-    the native stages (six row passes and cuBLAS GEMMs per direction) against 1.997 for the "triton" backend."""
+    backwards) with FlashAttention-4 in the window attention's place: measured faster than the native stages (six row passes and
+    cuBLAS GEMMs per direction) for master training at A 1 x B 48, 1024 atoms."""
     from foldjet_engine.kernels.swa_dit.cuda.loader import is_sm90
 
     return (
@@ -661,9 +662,8 @@ def _device_index(device: torch.device) -> int:
 
 @device_constant
 def _tf32_bwd_ready(device: torch.device) -> bool:
-    """Whether an sm_100a TF32 backward serves fp32 training calls on ``device``: yes (B200, 2026-11-16: ``cuda/sm100/tf32_bwd``, the
-    backward rebuilt on 2026-10-07 / 08 after the first one -- different gradients for identical steps, faults on poisoned memory -- was
-    removed; every gradient column written by one kernel, plain stores, no atomics). The saves of a TF32 training forward are fp32
+    """Whether an sm_100a TF32 backward serves fp32 training calls on ``device``: yes (B200: ``cuda/sm100/tf32_bwd``; every gradient
+    column written by one kernel, plain stores, no atomics). The saves of a TF32 training forward are fp32
     heads, which :func:`_swa_dit_block_bwd` sends to it."""
     return True
 
@@ -860,7 +860,8 @@ def _swa_dit_block_fwd(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B, half_
             PKs = torch.empty_like(qf)
         else:
             Xs = PQs = PKs = G
-        _swa_qkvg_fwd_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        _swa_qkvg_fwd_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](
             qf,
             mod_q,
             cos,
@@ -899,7 +900,8 @@ def _swa_dit_block_fwd(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B, half_
     else:
         O = torch.empty_like(qf)
         lse = torch.empty(N, H, S, device=q.device, dtype=torch.float32)
-        _swa_attn_fwd_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        _swa_attn_fwd_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](
             Qh, Kh, Vh, seqused, O, lse, S, D**-0.5, shape_key=atom_key(S, A=A, C=C), C=C, H=H, D=D, HW=half_window
         )
     if impl_f[0] == "slab":
@@ -918,7 +920,8 @@ def _swa_dit_block_fwd(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B, half_
             FFs = torch.empty_like(qf)
         else:
             Att = Ys = ABs = FFs = q2
-        _swa_oproj_ffn_fwd_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        _swa_oproj_ffn_fwd_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](
             qf,
             O,
             G,
@@ -994,7 +997,8 @@ def _swa_dit_fwd_fp32_launch(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B,
         PKs = torch.empty_like(qf)
     else:
         Xs = PQs = PKs = G
-    _swa_qkvg_fwd_fp32_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    _swa_qkvg_fwd_fp32_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](
         qf,
         mod,
         cos,
@@ -1023,7 +1027,8 @@ def _swa_dit_fwd_fp32_launch(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B,
     )
     O = torch.empty(M, C, device=dev, dtype=torch.bfloat16)
     lse = torch.empty(N, H, S, device=dev, dtype=torch.float32)
-    _swa_attn_fwd_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    _swa_attn_fwd_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](
         Qh,
         Kh,
         Vh,
@@ -1047,7 +1052,8 @@ def _swa_dit_fwd_fp32_launch(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B,
         FFs = torch.empty_like(qf)
     else:
         Att = Ys = FFs = q2
-    _swa_oproj_ffn_fwd_fp32_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    _swa_oproj_ffn_fwd_fp32_kernel[lambda m: (triton.cdiv(M, m["BR"]),)](
         qf,
         O,
         G,
@@ -1330,7 +1336,8 @@ def _swa_dit_block_bwd(
         dffn = torch.empty_like(dO)
     datt = torch.empty_like(dO)
     gated = torch.empty_like(dO)
-    grid_t = lambda m: (triton.cdiv(S, m["AT"]), triton.cdiv(A, m["SP"]), B)  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    grid_t = lambda m: (triton.cdiv(S, m["AT"]), triton.cdiv(A, m["SP"]), B)
     dy2 = dy.reshape(M, C)
     dwu: torch.Tensor | None = None
     dwd: torch.Tensor | None = None
@@ -1382,7 +1389,8 @@ def _swa_dit_block_bwd(
             dwu32 = torch.zeros(2 * NHID, C, device=dev, dtype=torch.float32)
             dwd32 = torch.zeros(C, NHID, device=dev, dtype=torch.float32)
             sms = num_sms(dev.index if dev.index is not None else torch.cuda.current_device())
-            ns = lambda m: max(1, min(triton.cdiv(M, m["BR"]), 2 * sms // (NHID // m["HS"])))  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+            # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+            ns = lambda m: max(1, min(triton.cdiv(M, m["BR"]), 2 * sms // (NHID // m["HS"])))
             _swa_ffn_dw_kernel[lambda m: (ns(m), NHID // m["HS"])](
                 dy2,
                 mod,
@@ -1476,7 +1484,8 @@ def _swa_dit_block_bwd(
     dQh = torch.empty(N, H, S, D, device=dev, dtype=torch.bfloat16)
     dKh = torch.empty_like(dQh)
     dVh = torch.empty_like(dQh)
-    _swa_attn_bwd_dq_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    _swa_attn_bwd_dq_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](
         qh,
         kh,
         vh,
@@ -1493,7 +1502,8 @@ def _swa_dit_block_bwd(
         D=D,
         HW=half_window,
     )
-    _swa_attn_bwd_dkv_kernel[lambda m: (triton.cdiv(S, m["BN"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    _swa_attn_bwd_dkv_kernel[lambda m: (triton.cdiv(S, m["BN"]), N * H)](
         qh,
         kh,
         vh,
@@ -1599,7 +1609,8 @@ def _bwd_attention_side(
     bf = torch.bfloat16
     scale = D**-0.5
     dP = torch.empty(M, 4 * C, device=dev, dtype=bf)
-    grid_t = lambda m: (triton.cdiv(S, m["AT"]), triton.cdiv(A, m["SP"]), B)  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    grid_t = lambda m: (triton.cdiv(S, m["AT"]), triton.cdiv(A, m["SP"]), B)
     if ext_o is not None:
         dO, datt, gated, Dv = ext_o.oproj_bwd(dq1, g, o, att, mod, dmod, wo, dP, A, B, S)
         dG = dP[:, 3 * C :]
@@ -1636,10 +1647,12 @@ def _bwd_attention_side(
         dQh = torch.empty(N, H, S, D, device=dev, dtype=bf)
         dKh = torch.empty_like(dQh)
         dVh = torch.empty_like(dQh)
-        _swa_attn_bwd_dq_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        _swa_attn_bwd_dq_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](
             qh, kh, vh, dO, lse, Dv, seqused, dQh, S, scale, shape_key=atom_key(S, A=Ak, C=C), C=C, H=H, D=D, HW=half_window
         )
-        _swa_attn_bwd_dkv_kernel[lambda m: (triton.cdiv(S, m["BN"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+        _swa_attn_bwd_dkv_kernel[lambda m: (triton.cdiv(S, m["BN"]), N * H)](
             qh, kh, vh, dO, lse, Dv, seqused, dKh, dVh, S, scale, shape_key=atom_key(S, A=Ak, C=C), C=C, H=H, D=D, HW=half_window
         )
         heads = [dQh, dKh, dVh]
@@ -1776,7 +1789,8 @@ def _swa_dit_bwd_fp32_triton(
     dffn = torch.empty(M, C, device=dev, dtype=f32)
     datt = torch.empty(M, C, device=dev, dtype=f32)
     gated = torch.empty(M, C, device=dev, dtype=f32)
-    grid_t = lambda m: (triton.cdiv(S, m["AT"]), triton.cdiv(A, m["SP"]), B)  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    grid_t = lambda m: (triton.cdiv(S, m["AT"]), triton.cdiv(A, m["SP"]), B)
     _swa_ffn_bwd_fp32_kernel[grid_t](
         dy.reshape(M, C),
         q1,
@@ -1824,7 +1838,8 @@ def _swa_dit_bwd_fp32_triton(
     dQh = torch.empty(N, H, S, D, device=dev, dtype=torch.bfloat16)
     dKh = torch.empty_like(dQh)
     dVh = torch.empty_like(dQh)
-    _swa_attn_bwd_dq_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    _swa_attn_bwd_dq_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](
         qh,
         kh,
         vh,
@@ -1841,7 +1856,8 @@ def _swa_dit_bwd_fp32_triton(
         D=D,
         HW=half_window,
     )
-    _swa_attn_bwd_dkv_kernel[lambda m: (triton.cdiv(S, m["BN"]), N * H)](  # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    # ty: ignore[invalid-argument-type]  # ty cannot bind triton's self-typed __call__
+    _swa_attn_bwd_dkv_kernel[lambda m: (triton.cdiv(S, m["BN"]), N * H)](
         qh,
         kh,
         vh,

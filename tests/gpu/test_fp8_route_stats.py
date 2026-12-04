@@ -1,6 +1,6 @@
 """H100: ``foldjet_engine.fp8.route_stats()`` -- the per-route call counters (observability only). Every route has a counter dict, a reset
-zeroes them, an ``engine-fp8`` Pairformer block moves the TriMul / Transition / TriAttn counters, and the default (cuda) block moves none and
-returns the same bytes before and after."""
+zeroes them, an ``engine-fp8`` Pairformer block moves the TriMul / Transition / TriAttn counters, and the default (cuda) block moves none
+and returns the same bytes before and after."""
 
 from __future__ import annotations
 

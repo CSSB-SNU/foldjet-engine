@@ -1,16 +1,19 @@
-// common.cuh -- helpers of the A100 (sm_80) MPNN edge kernels: PTX wrappers (cp.async, ldmatrix, mma.sync m16n8k16 bf16 -> fp32), bf16 packing, the exact-erf GELU and its
-// derivative, a counter-based hash for the dropout draw, and the two index maps every kernel of the family shares (the shared-memory swizzle of a 256-byte weight row and the "f1"
-// channel permutation).  Every kernel family of this repository owns its own copy of such a header.
+// common.cuh -- helpers of the A100 (sm_80) MPNN edge kernels: PTX wrappers (cp.async, ldmatrix, mma.sync m16n8k16 bf16 -> fp32), bf16
+// packing, the exact-erf GELU and its derivative, a counter-based hash for the dropout draw, and the two index maps every kernel of the
+// family shares (the shared-memory swizzle of a 256-byte weight row and the "f1" channel permutation).  Every kernel family of this
+// repository owns its own copy of such a header.
 //
-// Geometry (m16n8k16, a warp = 16 rows, g = lane / 4, q = lane % 4): the accumulator of n tile j holds (row g, cols 8 j + 2 q, +1) and (row g + 8, the same columns); the A fragment
-// of k block kk = (row g, k 16 kk + 2 q, +1), (row g + 8, same), (row g, k 16 kk + 8 + 2 q, +1), (row g + 8, same); the B fragment of (kk, n tile) = (k 16 kk + 2 q, +1; n = g) and
-// (k 16 kk + 8 + 2 q, +1; n = g).
+// Geometry (m16n8k16, a warp = 16 rows, g = lane / 4, q = lane % 4): the accumulator of n tile j holds (row g, cols 8 j + 2 q, +1) and (row
+// g + 8, the same columns); the A fragment of k block kk = (row g, k 16 kk + 2 q, +1), (row g + 8, same), (row g, k 16 kk + 8 + 2 q, +1),
+// (row g + 8, same); the B fragment of (kk, n tile) = (k 16 kk + 2 q, +1; n = g) and (k 16 kk + 8 + 2 q, +1; n = g).
 //
-// The channel permutation ("f1 order").  A thread's accumulators over the 4 n tiles j = 4 a + s of a group a are the 8 CONSECUTIVE logical channels 32 a + 8 q + 0..7 of its row,
-// and the same 8 channels are, as bf16 pairs, the A fragments (k blocks 2 a, 2 a + 1) of the next product: so every activation tensor is read and written as 16-byte vectors
-// (thread q of a quad owns the vector at channel 32 a + 8 q of each of its two rows), the layers chain through registers, and the only thing that is permuted is the ROW order of
-// the weights in shared memory (``perm``): packed row r = 32 a + 8 s + 2 q + e holds logical output channel 32 a + 8 q + 2 s + e.  The k order needs nothing: lane (g, q)
-// reads the 16-byte chunk 4 kb + q of its weight row, i.e. logical k = 32 kb + 8 q .. + 7, which is exactly the thread's own vector of that group.
+// The channel permutation ("f1 order").  A thread's accumulators over the 4 n tiles j = 4 a + s of a group a are the 8 CONSECUTIVE logical
+// channels 32 a + 8 q + 0..7 of its row, and the same 8 channels are, as bf16 pairs, the A fragments (k blocks 2 a, 2 a + 1) of the next
+// product: so every activation tensor is read and written as 16-byte vectors (thread q of a quad owns the vector at channel 32 a + 8 q of
+// each of its two rows), the layers chain through registers, and the only thing that is permuted is the ROW order of the weights in shared
+// memory (``perm``): packed row r = 32 a + 8 s + 2 q + e holds logical output channel 32 a + 8 q + 2 s + e.  The k order needs nothing:
+// lane (g, q) reads the 16-byte chunk 4 kb + q of its weight row, i.e. logical k
+// = 32 kb + 8 q .. + 7, which is exactly the thread's own vector of that group.
 #pragma once
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -54,7 +57,8 @@ DEVI void mma16816_z(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_
 }
 
 // ---- shared / global vector access
-// volatile on purpose: the weight fragments are loop-invariant, and a plain asm is hoisted out of the tile loop (the whole 96 KiB of fragments, spilled to local memory)
+// volatile on purpose: the weight fragments are loop-invariant, and a plain asm is
+// hoisted out of the tile loop (the whole 96 KiB of fragments, spilled to local memory)
 DEVI uint4 lds128(uint32_t a) {
   uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a)); return v;
 }
@@ -103,8 +107,9 @@ DEVI float ex2f(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y)
 DEVI float rcpf(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 DEVI float rsqrtf_(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 
-// ---- exact GELU (erf form) and its derivative: Phi(x) = 0.5 erfc(-x / sqrt 2) with the Abramowitz-Stegun 7.1.26 erfc (max abs error 1.5e-7 on erf, far below a bf16 ulp), one ex2 and one rcp
-// per element; the derivative Phi(x) + x phi(x) shares the exponential: phi(x) = exp(-x^2 / 2) / sqrt(2 pi).
+// ---- exact GELU (erf form) and its derivative: Phi(x) = 0.5 erfc(-x / sqrt 2) with the Abramowitz-Stegun 7.1.26 erfc (max abs error
+// 1.5e-7 on erf, far below a bf16 ulp), one ex2 and one rcp per element; the derivative Phi(x) + x phi(x) shares the exponential: phi(x) =
+// exp(-x^2 / 2) / sqrt(2 pi).
 DEVI float gelu_cdf(float x, float& ex) {
   const float t = rcpf(fmaf(0.23164190f, fabsf(x), 1.0f));                      // 1 / (1 + p z), z = |x| / sqrt 2, p = 0.3275911
   ex = ex2f(-0.72134752044448170f * x * x);                                       // exp(-x^2 / 2) = 2^(-x^2 log2(e) / 2)
@@ -126,9 +131,11 @@ DEVI float gelu_with_grad(float x, float& dgelu) {
 }
 DEVI float gelu_grad(float x) { float e; const float cdf = gelu_cdf(x, e); return fmaf(x * 0.39894228040143268f, e, cdf); }
 
-// ---- the dropout draw: the murmur3 finalizer over a Weyl sequence keyed by the seed (a bijection of the 32-bit counter with full avalanche), one 32-bit word per PAIR of elements:
-// the low half-word decides the even channel, the high half-word the odd one, an element is kept when its 16 bits are below keep_probability x 65536.  A pair is addressed by
-//   counter = row * 64 + (4 a + s) * 4 + q       for the channels 32 a + 8 q + 2 s + (0, 1) of the edge tensor row (a, s, q of the f1 order above).
+// ---- the dropout draw: the murmur3 finalizer over a Weyl sequence keyed by the seed (a bijection of the 32-bit counter with full
+// avalanche), one 32-bit word per PAIR of elements: the low half-word decides the even channel, the high half-word the odd one, an element
+// is kept when its 16 bits are below keep_probability x 65536.  A pair is addressed by
+//   counter = row * 64 + (4 a + s) * 4 + q       for the channels 32 a + 8 q + 2 s + (0, 1) of the edge tensor row (a, s, q of the f1 order
+//                                                above).
 // About 8 instructions per element: the Triton path's Philox-7 draw costs four times that.
 DEVI uint32_t fmix32(uint32_t x) { x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; x ^= x >> 16; return x; }
 __host__ __device__ __forceinline__ uint32_t fmix32h(uint32_t x) { x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; x ^= x >> 16; return x; }
@@ -140,8 +147,8 @@ __host__ __device__ __forceinline__ uint32_t keep_threshold(float keep_probabili
 }
 //   counter = (row, 2 (4 a + q) + half),  output i = 2 (s % 2) + e,   for c = 32 a + 8 q + 2 s + e
 
-// ---- shared-memory layout of a weight row (256 B, 16 chunks of 16 B): the chunk index is XOR-ed with 4 on odd rows, so the 2 rows x 4 chunks a quarter warp reads per B-fragment load
-// fall in 8 different bank groups
+// ---- shared-memory layout of a weight row (256 B, 16 chunks of 16 B): the chunk index is XOR-ed with 4 on odd rows, so the 2 rows x 4
+// chunks a quarter warp reads per B-fragment load fall in 8 different bank groups
 DEVI uint32_t woff(uint32_t row, uint32_t chunk) { return row * 256u + ((chunk ^ ((row & 1u) << 2)) << 4); }
 // packed row r -> the logical channel it holds (the f1 order): r = 32 a + 8 s + 2 q + e -> 32 a + 8 q + 2 s + e
 DEVI int perm(int r) { return (r & ~31) + 8 * ((r >> 1) & 3) + 2 * ((r >> 3) & 3) + (r & 1); }

@@ -283,11 +283,16 @@ def update_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.
 
 
 # ------------------------------------------------------------------------------------------------------------- training
-# Forward: pair_fwd -> ln_v -> o = w v (cuBLAS) -> gate_out (the module's row-broadcast dropout fused: a [L, d_msa] keep-mask shared by the MSA rows), keeping w, v, o.
-# Backward: ``glue`` (the output gradient -> do, dgp, dWo, dWg; o is read, the g o / drb / y tiles never reach memory) -> dv = w^T do and dw = do v^T (cuBLAS bmm; dw in
-# fp32) -> ``dgv_bwd`` (dy = dgp Wg + dv Wv, the LayerNorm backward, the residual gradient, dWv) -> ``pair_bwd`` (softmax backward, bias projection, the pair LayerNorm backward).
-# The training tensors v, o, do, dgp, dv are head-major with the MSA rows in ns chunks ([8 ns, L, S C / ns], ``sm80.pick_split``): dw contracts over S C, a K that cuBLAS runs
-# at 125 TFLOP/s as 8 long batches and at 165 as 8 ns short ones (summed in ``pair_bwd``); w is repeated per chunk for the products.  Inference keeps the plain layout.
+# Forward: pair_fwd -> ln_v -> o = w v (cuBLAS) -> gate_out (the module's row-broadcast dropout fused: a [L, d_msa] keep-mask shared by the
+# MSA rows), keeping w, v, o.
+# Backward: ``glue`` (the output gradient -> do, dgp, dWo, dWg; o is read, the g o / drb / y tiles never reach memory) -> dv = w^T do and dw
+# = do v^T (cuBLAS bmm; dw in
+# fp32) -> ``dgv_bwd`` (dy = dgp Wg + dv Wv, the LayerNorm backward, the residual gradient, dWv) -> ``pair_bwd`` (softmax backward, bias
+# projection, the pair LayerNorm backward).
+# The training tensors v, o, do, dgp, dv are head-major with the MSA rows in ns chunks ([8 ns, L, S C / ns], ``sm80.pick_split``): dw
+# contracts over S C, a K that cuBLAS runs
+# at 125 TFLOP/s as 8 long batches and at 165 as 8 ns short ones (summed in ``pair_bwd``); w is repeated per chunk for the products.
+# Inference keeps the plain layout.
 def _expand(w: torch.Tensor, ns: int) -> torch.Tensor:
     """w [8, L, L] -> [8 ns, L, L] with every head repeated for its ns chunks of MSA rows (a small contiguous copy: the batch operand of the chunked bmm)."""
     return w if ns == 1 else w.unsqueeze(1).expand(8, ns, *w.shape[1:]).reshape(8 * ns, *w.shape[1:])
@@ -648,7 +653,8 @@ def backward(
             return [dm.unsqueeze(0), dz.unsqueeze(0), *outputs]
         dwo, dwg = cast("tuple[torch.Tensor, ...]", glued)[2:]  # (not typed: the glue returns four)
         dwb, dgz, dbz = cast("tuple[torch.Tensor, ...]", paired)[1:]  # (not typed: four)
-    # custom-op outputs may not alias each other: the small gradients are views of reduction buffers, so each leaves as its own copy in its leaf's dtype
+    # custom-op outputs may not alias each other: the small gradients are views of reduction buffers, so each leaves as its own copy in its
+    # leaf's dtype
     return [
         dm.unsqueeze(0),
         dz.unsqueeze(0),

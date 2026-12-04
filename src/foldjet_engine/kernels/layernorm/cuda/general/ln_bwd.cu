@@ -1,5 +1,5 @@
-// General LayerNorm / RMSNorm backward (RMS: mean = 0, no db): dx per row, and the affine gradients dw = sum_rows dy * xhat, db = sum_rows dy reduced without atomics
-// (per-CTA partials in a fixed order, then a column pass), so a replay is bit-identical.
+// General LayerNorm / RMSNorm backward (RMS: mean = 0, no db): dx per row, and the affine gradients dw = sum_rows dy * xhat, db = sum_rows
+// dy reduced without atomics (per-CTA partials in a fixed order, then a column pass), so a replay is bit-identical.
 #include "ln_common.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
@@ -110,7 +110,8 @@ __global__ void __launch_bounds__(cta_threads<TPR>()) ln_bwd_kernel(
   }
 }
 
-// out[col] = sum over the P partial rows, 32 columns x 8 row slices per CTA, fixed order. blockIdx.y 0: dw, 1: db (partial rows `stride` apart): one launch for both.
+// out[col] = sum over the P partial rows, 32 columns x 8 row slices per CTA, fixed
+// order. blockIdx.y 0: dw, 1: db (partial rows `stride` apart): one launch for both.
 __global__ void __launch_bounds__(256) ln_col_reduce(const float* __restrict__ part_in, int64_t stride, int P, int N, float* __restrict__ out_dw, float* __restrict__ out_db) {
   const float* part = part_in + int64_t(blockIdx.y) * stride * N;
   float* out = blockIdx.y == 0 ? out_dw : out_db;

@@ -1,16 +1,21 @@
-// ct_atom_bwd.cuh -- the backward of the ConditionedTransition tail at the atom width (d_hidden = d_cond = 128, hidden 256), bf16 rows, A100 / sm_80, in two kernels (the forward is
-// ``ct_atom_fwd.cuh``).  Forward, per row: [a | b] = xa [Wa; Wb]^T, h = rn(silu(a) b), z = h Ws^T (the forward stores rn(z)), g = cond Wsc^T + bsc, y = x + sigmoid(g) z.  With dy:
+// ct_atom_bwd.cuh -- the backward of the ConditionedTransition tail at the atom width (d_hidden = d_cond = 128, hidden 256), bf16 rows,
+// A100 / sm_80, in two kernels (the forward is ``ct_atom_fwd.cuh``).  Forward, per row: [a | b] = xa [Wa; Wb]^T, h = rn(silu(a) b), z = h
+// Ws^T (the forward stores rn(z)), g = cond Wsc^T + bsc, y = x + sigmoid(g) z.  With dy:
 //
 //   ct_atom_bwd_gate_kernel   g = sigmoid(cond Wsc^T + bsc)          recomputed (the forward's product, same instruction order)
 //                             dz = rn(g dy)           -> ``dz``       (the A operand of dh, the weight-gradient operand of Ws)
 //                             dg = rn(dy z g (1 - g)) -> ``dg``       (the weight-gradient operand of Wsc), its column sums -> d bsc
 //                             dcond2 = dg Wsc         -> ``dcond2``   (the gate's share of d cond: the cond LayerNorm backward adds it)
-//                             a, b = xa [Wa; Wb]^T recomputed in chunks of 32 hidden units (fp32, the forward's bits), dh = dz Ws, sa = sigmoid(a)
-//                             h = rn(a sa b) -> ``hh`` (the weight-gradient operand of Ws),  da = rn(dh b sa (1 + a (1 - sa))), db = rn(dh a sa)  -> ``dab`` = da | db
-//   ct_atom_bwd_dxa_kernel    dxa = rn(dab [Wa; Wb]) -> ``dxa``       (the gradient of the AdaLN's output: the AdaLN backward kernel takes it as its dy)
+//                             a, b = xa [Wa; Wb]^T recomputed in chunks of 32 hidden units (fp32, the forward's bits), dh = dz Ws, sa =
+//                             sigmoid(a)
+//                             h = rn(a sa b) -> ``hh`` (the weight-gradient operand of Ws),  da = rn(dh b sa (1 + a (1 - sa))), db = rn(dh
+//                             a sa)  -> ``dab`` = da | db
+//   ct_atom_bwd_dxa_kernel    dxa = rn(dab [Wa; Wb]) -> ``dxa``       (the gradient of the AdaLN's output: the AdaLN backward kernel takes
+//                                                                     it as its dy)
 //
-// The weight gradients dWa | dWb = dab^T xa, dWs = dz^T hh, dWsc = dg^T cond are cuBLAS GEMMs on these operands.  The gate kernel is the SWA atom DiT's FFN-backward gate kernel
-// (``kernels/swa_dit/cuda/sm80/ffn_bwd_sm80.cuh``) with this block's gate in front; the dxa kernel is its dy kernel without the adaLN epilogue.
+// The weight gradients dWa | dWb = dab^T xa, dWs = dz^T hh, dWsc = dg^T cond are cuBLAS GEMMs on these operands.  The gate kernel is the
+// SWA atom DiT's FFN-backward gate kernel (``kernels/swa_dit/cuda/sm80/ffn_bwd_sm80.cuh``) with this block's gate in front; the dxa kernel
+// is its dy kernel without the adaLN epilogue.
 #pragma once
 #include "adaln_atom_bwd.cuh"      // reduce_scatter_g8, g8_base (adaln_mma.cuh)
 
@@ -64,14 +69,16 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ct_atom_bwd_gate_kernel(cons
   load_weight128(swsct, p.wsct, tid, G::NTHR);
   cp_async_commit();                                                          // group 0: the gate's weights
 
-  uint32_t wbq[4];                                                            // B-fragment address of channel chunk kb in row g8 of a group of 8 rows
+  uint32_t wbq[4];                                                            // B-fragment address of channel chunk
+                                                                              // kb in row g8 of a group of 8 rows
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
   const long ntile_all = (p.M + 15) / 16;
   const long ngrp = (ntile_all + G::NW - 1) / G::NW;                          // groups of NW tiles (one per warp): the CTA's iterations
   const long mine = (long)blockIdx.x < ngrp ? (ngrp - (long)blockIdx.x + (long)gridDim.x - 1) / (long)gridDim.x : 0;
-  const long total = mine * G::NCH;                                           // chunks of all this CTA's iterations, one stream through the ring
+  const long total = mine * G::NCH;                                           // chunks of all this CTA's iterations,
+                                                                              // one stream through the ring
 
 #pragma unroll
   for (int s = 0; s < G::NST - 1; ++s) {
@@ -79,13 +86,15 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ct_atom_bwd_gate_kernel(cons
     cp_async_commit();
   }
 
-  float accbs[4] = {0.f, 0.f, 0.f, 0.f};                                      // d bsc: this lane's channel 32 gq + 8 q4 + g8_base(lane, 8), summed over the warp's tiles
+  float accbs[4] = {0.f, 0.f, 0.f, 0.f};                                      // d bsc: this lane's channel 32 gq + 8 q4 +
+                                                                              // g8_base(lane, 8), summed over the warp's tiles
   uint32_t ay[8][4], adz[8][4];                                               // A fragments of xa and of dz
   long rr[2] = {0, 0};
   bool rok[2] = {false, false};
   for (long ci = 0; ci < total; ++ci) {
     cp_async_wait<G::NST - 2>();
-    __syncthreads();                                                          // chunk ci (and the gate weights) are in shared memory; the stage of chunk ci - 1 is free
+    __syncthreads();                                                          // chunk ci (and the gate weights) are in shared
+                                                                              // memory; the stage of chunk ci - 1 is free
     const int j = (int)(ci % G::NCH);
     const long it = ci / G::NCH;
     {
@@ -178,7 +187,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ct_atom_bwd_gate_kernel(cons
       }
     }
 
-    // ---- chunk j: a, b = xa [Wa; Wb]^T and dh = dz Ws of hidden units 32 j .. 32 j + 31 (4 n tiles each; thread: units 32 j + 8 q4 .. + 7)
+    // ---- chunk j: a, b = xa [Wa; Wb]^T and dh = dz Ws of hidden units 32
+    // j .. 32 j + 31 (4 n tiles each; thread: units 32 j + 8 q4 .. + 7)
     const uint32_t stg = sring + (ci % G::NST) * G::STAGE, wa = stg, wb = stg + G::HC * 256, wd = stg + 2 * G::HC * 256;
     float ac[4][4], bc[4][4], dc[4][4];
 #pragma unroll
@@ -205,7 +215,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ct_atom_bwd_gate_kernel(cons
     for (int hh = 0; hh < 2; ++hh) {
       float hv[8], dav[8], dbv[8];
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {                                            // unit 8 q4 + i = 2 t + e of the quad's pair: n tile t = i / 2, column e = i & 1
+      for (int i = 0; i < 8; ++i) {                                            // unit 8 q4 + i = 2 t + e of the quad's
+                                                                               // pair: n tile t = i / 2, column e = i & 1
         const float av = ac[i >> 1][2 * hh + (i & 1)], bv = bc[i >> 1][2 * hh + (i & 1)], dh = dc[i >> 1][2 * hh + (i & 1)];
         const float sa = sigmoidf(av);
         hv[i] = (av * sa) * bv;
@@ -250,7 +261,8 @@ struct CtAtomBwdDxaCfg {
   static constexpr int NW = NW_, NTHR = NW_ * 32, MINB = 1, SMEM = 128 * 1024;
 };
 
-// byte offset of 16-byte chunk `chunk` (0 .. 63) of row `row` of the [128][1024 B] [Wa; Wb]^T tile: the chunk index is XOR-ed with 4 on odd rows (as qf_woff)
+// byte offset of 16-byte chunk `chunk` (0 .. 63) of row `row` of the [128][1024
+// B] [Wa; Wb]^T tile: the chunk index is XOR-ed with 4 on odd rows (as qf_woff)
 ADL_DEVI uint32_t wut_off(uint32_t row, uint32_t chunk) { return row * 1024u + ((chunk ^ ((row & 1u) << 2)) << 4); }
 
 template <class G>
@@ -265,7 +277,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) ct_atom_bwd_dxa_kernel(const
   cp_async_wait<0>();
   __syncthreads();
 
-  const uint32_t wlane = g8 * 1024u + q4 * 16u, gpar = g8 & 1u;               // the B fragment of hidden chunk kb (32 units) in row g8 of a group of 8 rows is at wlane + 64 (kb ^ gpar)
+  const uint32_t wlane = g8 * 1024u + q4 * 16u, gpar = g8 & 1u;               // the B fragment of hidden chunk kb (32 units) in row
+                                                                              // g8 of a group of 8 rows is at wlane + 64 (kb ^ gpar)
 
   const long ntile = (p.M + 15) / 16;
   for (long tile = (long)blockIdx.x * G::NW + warp; tile < ntile; tile += (long)gridDim.x * G::NW) {

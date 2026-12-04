@@ -1,8 +1,8 @@
 // finalize90.cu — the parameter gradients of the AF3 atom block from the weight-gradient GEMM outputs, in one launch.
 //
 // Inputs (fp32): dwgq [256,128] = [dWg; dWq], dwkv [256,128] = [dWk; dWv], dwo [128,128], dwab [512,128] = [dWa; dWb], dwd [128,256],
-// dc1 / dc2 / dckv [256,128] = d W' of the gamma-folded conditioning weights (first / second AdaLN of the attention and transition, the K / V
-// AdaLN), dwso / dwst [128,128], the column sums of the pre-activation gradients (sc1, bq, so, sc2, st, bs: [128] each), the pair-bias
+// dc1 / dc2 / dckv [256,128] = d W' of the gamma-folded conditioning weights (first / second AdaLN of the attention and transition, the K /
+// V AdaLN), dwso / dwst [128,128], the column sums of the pre-activation gradients (sc1, bq, so, sc2, st, bs: [128] each), the pair-bias
 // gradients (dgamma [16], dWb [4,16]) and the forward weights Ws1 / Wb1 / ... (for dgamma = sum_o dW' * W).
 // Outputs: one tensor per parameter in its dtype (bit i of ``bf`` set: bf16). Block y = the output index (the ``_NAMES`` order).
 // SPDX-License-Identifier: Apache-2.0
@@ -26,7 +26,8 @@ __device__ __forceinline__ void stp(void* p, int i, float v, bool bf) {
   else reinterpret_cast<float*>(p)[i] = v;
 }
 
-// dgamma[j] = sum_o dWp[o][j] W[o][j] over the 256 rows of two [128, 128] weights: threads (j = t & 127, half = t >> 7), halves added in order
+// dgamma[j] = sum_o dWp[o][j] W[o][j] over the 256 rows of two [128, 128]
+// weights: threads (j = t & 127, half = t >> 7), halves added in order
 __device__ __forceinline__ void gamma_grad(const float* dwp, const void* wa, bool wabf, const void* wb, bool wbbf, void* out, bool obf) {
   __shared__ float red[256];
   const int j = threadIdx.x & 127, hf = threadIdx.x >> 7;

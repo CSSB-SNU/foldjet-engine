@@ -4,14 +4,15 @@
 //   y = x + Ws (silu(Wa LN(x)) * (Wb LN(x)))        x, y fp32 [M][D]; LayerNorm statistics and normalisation in fp32
 //
 // The D = 256 structure of the bf16 build (transition_fwd_d256.cu) with fp32 activations: a persistent CTA per 128-row tile, two
-// warpgroups of 64 rows, the output accumulator of a warpgroup (64 x 256 fp32) held across every hidden chunk. The fp32 x tile (128 KB) does
-// not fit next to the weight ring, so the LayerNorm reads x straight from global memory (a warp per row, coalesced) and leaves xn in
+// warpgroups of 64 rows, the output accumulator of a warpgroup (64 x 256 fp32) held across every hidden chunk. The fp32 x tile (128 KB)
+// does not fit next to the weight ring, so the LayerNorm reads x straight from global memory (a warp per row, coalesced) and leaves xn in
 // shared memory as fp16 (the expand GEMM's K-major A operand); the residual re-reads x in the fragment layout at the epilogue (32-byte
 // sectors per quad) and y is stored the same way. Per hidden chunk j of HS units:
 //   [a|b] = xn [Wa_j; Wb_j]^T     SS m64n(2 HS)k16 over K = D
 //   h_j   = fp16(silu(a) b)       straight into the A fragments of the squeeze
 //   acc  += h_j Ws^T_j            RS m64n64k16 per 64-column atom
-// The weight chunks stream through an NSLOT TMA ring refilled by thread 0 once both warpgroups retired a chunk (as transition_fwd_f32io.cu).
+// The weight chunks stream through an NSLOT TMA ring refilled by thread
+// 0 once both warpgroups retired a chunk (as transition_fwd_f32io.cu).
 //
 // Numerics are those of transition_fwd_f32io.cu: fp16 tensor cores with fp32 accumulation at TF32's rounding, the four device scales
 // ``sc`` keeping every fp16 operand in range. The saved xn is the fp16 operand times s_x, rounded to nearest TF32 (exact when s_x = 1):

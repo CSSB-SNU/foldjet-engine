@@ -214,7 +214,7 @@ def pair_embed_ca_cuda(tbl, ca_xyz, mask, idx, dlim, eps, train: bool) -> torch.
     return pair_embed_ca_fwd(tbl, ca_xyz, mask, idx, dlim, eps)
 
 
-# ---- B200 (sm_100a): kernels/pair_embed_geom/cuda/sm100 round-3 launches (2026-11-17) from the module's weight and inputs ------------------
+# ---- B200 (sm_100a): kernels/pair_embed_geom/cuda/sm100 launches from the module's weight and inputs ------------------
 def _b200_fwd_fake(tbl, a, ca, cb, mask, idx, chains, dlim, alim, eps, mode, train):
     B, n = idx.shape
     return [

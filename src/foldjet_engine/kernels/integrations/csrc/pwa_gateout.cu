@@ -165,7 +165,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
   const int r_acc = wl * 16 + (lane >> 2);
   __nv_bfloat16* sOUT = sOUTb + c * 2 * TILE;
   float ov[32], gacc0[16], gacc1[16], out0[32], out1[32];
-  uint32_t yf[2][16];                                            // y tiles of this tile as RS A-fragments: [s][k-step*4 + {r, r+8, r k+8, r+8 k+8}]
+  uint32_t yf[2][16];                                            // y tiles of this tile as RS A-fragments:
+                                                                 // [s][k-step*4 + {r, r+8, r k+8, r+8 k+8}]
   const int cq = (lane & 3) * 2;
   auto load_y = [&](int T) {                                     // plain global loads straight into the fragment layout
     const int t = (int)blockIdx.x + T * (int)gridDim.x;
@@ -193,7 +194,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
     for (int q = 0; q < 32; ++q) { out0[q] = 0.f; out1[q] = 0.f; }
     for (int h = 0; h < H; ++h, ++gs) {
       const int gh = T * H + h, hb = gh & 1;
-      if (h == H / 2 && wtid == 0) {                               // residual tiles into the output staging, once the previous tile's out store
+      if (h == H / 2 && wtid == 0) {                               // residual tiles into the output staging,
+                                                                   // once the previous tile's out store
         tma::wait_read<0>();                                       // has finished reading it
         tma::expect_tx(resB + c, 2 * TILE * 2);
         for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, (s0 + si) * N + i0);
@@ -209,7 +211,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
         for (int ks = 0; ks < D / 16; ++ks)
           wg::mma_m64n32k16_rs(yf[si][ks * 4 + 0], yf[si][ks * 4 + 1], yf[si][ks * 4 + 2], yf[si][ks * 4 + 3], wg::desc(wgt + wg::off(0, ks * 2)), si == 0 ? gacc0 : gacc1, ks == 0 ? 0 : 1);
       wg::commit();
-      if (h > 0) {                                                 // the previous head's out-projection group is older than this gate group: once it
+      if (h > 0) {                                                 // the previous head's out-projection group
+                                                                   // is older than this gate group: once it
         wg::wait<1>();                                             // has retired every warp is past that head's Wo_h / Wg_h tiles
         wg_sync();
         if (wtid == 0) tma::arrive(wfree + ((gh - 1) & 1));
@@ -325,7 +328,8 @@ CUtensorMap map2d(void* base, long rows, long cols, int box_cols, int box_rows, 
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled(", what, ") failed: ", (int)r);
   return m;
 }
-CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, box (32 c, bi tok, 2 s), 64B swizzle
+CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, box
+                                                                           // (32 c, bi tok, 2 s), 64B swizzle
   alignas(64) CUtensorMap m{};
   uint64_t gdim[3] = {(uint64_t)HC, (uint64_t)N, (uint64_t)S};
   uint64_t gstride[2] = {(uint64_t)row_stride * 2, (uint64_t)N * row_stride * 2};

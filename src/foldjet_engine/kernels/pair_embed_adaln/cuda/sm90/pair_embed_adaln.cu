@@ -106,7 +106,8 @@ __global__ void __launch_bounds__(NW * 32)
 pe_fwd(const float* tbl, const float* lnw, const float* lnb, const float* gamma, const float* beta, const float* xt, const float* sc,
        int has_sc, const int* idx, const uint8_t* mask, const float* xl, int nxl, const float* cl, int ncl, __nv_bfloat16* out,
        int* bins, int B, int n, int nS, int nX, float e1, float e2, int jp) {
-  // one warp per work item = a chunk of jp (4 .. 32) pairs of one (b, i) row: finer than a row, so that the short lengths still fill the GPU
+  // one warp per work item = a chunk of jp (4 .. 32) pairs of one (b, i)
+  // row: finer than a row, so that the short lengths still fill the GPU
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int nch = (n + jp - 1) / jp;
   const long long item = (long long)blockIdx.x * NW + warp;
@@ -206,7 +207,8 @@ pe_bwd_tbl(const __nv_bfloat16* dx, const int* bins, long long P, int nS, int nX
   __syncthreads();
   float* my = acc + (size_t)w * NT * 64 + lane * 2;
   long long per = (P + NBLK - 1) / NBLK, p0 = (long long)t * per, p1 = min(P, p0 + per);
-  for (long long p = p0 + w; p < p1; p += 4 * TU) {            // TU pairs' loads in flight, then added in pair order (same sums as one at a time)
+  for (long long p = p0 + w; p < p1; p += 4 * TU) {            // TU pairs' loads in flight, then added in
+                                                               // pair order (same sums as one at a time)
     uint32_t wd[TU];
     float2 f[TU];
 #pragma unroll
@@ -236,10 +238,11 @@ pe_bwd_tbl(const __nv_bfloat16* dx, const int* bins, long long P, int nS, int nX
 }
 
 
-// ---- table gradient on the tensor cores (wgmma) --------------------------------------------------------------------------------------------------
-// dT[row] = sum over the pairs that use the row of dx[pair]  =  onehot^T @ dx.  The one-hot operand (rows x 64 pairs, bf16, 128 B rows, 16-byte chunks XOR-swizzled by
-// the row) lives in shared memory and is written ("scattered") by two extra warps, 3 entries per pair; the dx tile arrives by cp.async; one warpgroup per 64 table rows
-// issues wgmma.m64n64k16 on the two swizzled operands.  CTA (q, t) = channel quarter q of the FIXED pair slice t, tiles in order: bitwise deterministic, no atomics.
+// ---- table gradient on the tensor cores (wgmma) -----------------------------------------------------------------------------------------
+// dT[row] = sum over the pairs that use the row of dx[pair]  =  onehot^T @ dx.  The one-hot operand (rows x 64 pairs, bf16, 128 B rows,
+// 16-byte chunks XOR-swizzled by the row) lives in shared memory and is written ("scattered") by two extra warps, 3 entries per pair; the
+// dx tile arrives by cp.async; one warpgroup per 64 table rows issues wgmma.m64n64k16 on the two swizzled operands.  CTA (q, t) = channel
+// quarter q of the FIXED pair slice t, tiles in order: bitwise deterministic, no atomics.
 constexpr int TPB = 64, ST4 = 5, NWG4 = 3, SC4 = NWG4 * 128, NTH4 = SC4 + 64, NR4 = NWG4 * 64;
 
 __global__ void __launch_bounds__(NTH4, 1)
@@ -273,7 +276,8 @@ pe_bwd_tbl4(const __nv_bfloat16* dx, const int* bins, long long P, int nS, int n
       cp16(Bs + stage * (TPB * 128) + kp * 128 + ((ch8 ^ (kp & 7)) << 4), dx + (size_t)(pred ? pair : 0) * C + q * 64 + ch8 * 8, pred);
     }
   };
-  auto word = [&](int tile) -> uint32_t {                    // scatter threads: the bin word of pair (tid - SC4) of `tile` (MASKED outside the slice)
+  auto word = [&](int tile) -> uint32_t {                    // scatter threads: the bin word of pair (tid
+                                                             // - SC4) of `tile` (MASKED outside the slice)
     const long long pair = p0 + (long long)tile * TPB + (tid - SC4);
     return pair < p1 ? (uint32_t)bins[pair] : MASKED;
   };

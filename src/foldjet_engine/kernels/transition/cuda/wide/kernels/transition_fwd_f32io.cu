@@ -20,7 +20,8 @@ using namespace tmn; using namespace tmn::sm90;
 
 TMN_DEVI uint32_t pack_f16(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 TMN_DEVI float f32io_tf32(float v) { uint32_t u; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(u) : "f"(v)); return __uint_as_float(u); }   // round to nearest TF32
-TMN_DEVI float f32io_sigmoid(float a) {                // the kit's sigmoid (as transition_fwd_d64.cu): rcp.approx(1 + ex2.approx(-a log2 e))
+TMN_DEVI float f32io_sigmoid(float a) {                // the kit's sigmoid (as transition_fwd_d64.cu):
+                                                       // rcp.approx(1 + ex2.approx(-a log2 e))
   return rcpf(__fadd_rn(1.f, ex2f(__fmul_rn(-1.4426950408889634f, a))));
 }
 TMN_DEVI void f32io_store_2d(const CUtensorMap* map, const void* src, int c0, int c1) {
@@ -245,7 +246,8 @@ transition_fwd_f32io(const __grid_constant__ CUtensorMap mx, const __grid_consta
     wgmma_wait<0>();
 #pragma unroll
     for (int na = 0; na < C::NA; ++na) fence_regs(acc[na]);
-    // ---------------------------------------------------------------- y = x + acc s_out (fp32), in place over the x tile, one TMA store per half
+    // ---------------------------------------------------------------- y = x
+    // + acc s_out (fp32), in place over the x tile, one TMA store per half
 #pragma unroll
     for (int na = 0; na < C::NA; ++na)
 #pragma unroll

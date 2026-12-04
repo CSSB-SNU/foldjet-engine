@@ -1,10 +1,10 @@
 """FoldJet 5I28 confidence head (APB B > 1): ``AttentionPairBias`` on ``cuda`` serves a batch of B rows (the confidence PairformerBlock's
-single attention batched over the diffusion samples) on H100 and A100, inference and training, as one step per batch row inside each op (the A100
-fp32 composed path: its pair backward is one tensor-core launch for the batch, which computes each row as the one-row launch does).
+single attention batched over the diffusion samples) on H100 and A100, inference and training, as one step per batch row inside each op (the
+A100 fp32 composed path: its pair backward is one tensor-core launch for the batch, which computes each row as the one-row launch does).
 
 The batched call equals the B one-row calls: outputs and the input gradients bitwise (each row runs the one-row launches), the weight
-gradients as their sum over the rows (fp32 masters: summed in fp32 in row order, as autograd accumulates B calls -- bitwise; bf16 parameters:
-summed in fp32 before one rounding, where B calls round each sample's gradient and accumulate in bf16 -- close).
+gradients as their sum over the rows (fp32 masters: summed in fp32 in row order, as autograd accumulates B calls -- bitwise; bf16
+parameters: summed in fp32 before one rounding, where B calls round each sample's gradient and accumulate in bf16 -- close).
 """
 
 from __future__ import annotations
@@ -145,8 +145,8 @@ def _pair_bias_backward_fp64(z, wcm, db, mask, eps):
 @pytest.mark.skipif(not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 0)), reason="A100 (sm_80)")
 @pytest.mark.parametrize(("channels", "heads"), [(512, 16), (384, 8), (256, 16), (128, 24)])
 def test_tc_pair_backward(channels: int, heads: int) -> None:
-    """The A100 composed fp32 path's pair backward (``pair_bias_generic_backward_tc``, one launch for the batch): dz at ~fp32 accuracy (3xTF32),
-    dW' at TF32-GEMM accuracy; each batch row's result equals the one-row launch's bitwise, and a replay is bit-identical."""
+    """The A100 composed fp32 path's pair backward (``pair_bias_generic_backward_tc``, one launch for the batch): dz at ~fp32 accuracy
+    (3xTF32), dW' at TF32-GEMM accuracy; each batch row's result equals the one-row launch's bitwise, and a replay is bit-identical."""
     from foldjet_engine.kernels.augmented_attention.cuda import sm80
 
     g = torch.Generator(device="cuda").manual_seed(4)

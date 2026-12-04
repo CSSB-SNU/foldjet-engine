@@ -1,10 +1,12 @@
 // EXPERIMENTAL, opt-in (pwa_fp8.py): the PWA forward's value producer with v stored as e4m3, K-major for the e4m3 contraction (sm_90a).
 //   y[s,n,:]            = bf16(LN(m[s,n,:]))                         [S][N][64]   (the same LayerNorm code / bytes as ln_vg)
-//   vT[h][s*C + c][n]   = e4m3(vinv * (y[s,n,:] . Wv[h*C+c, :]))     [H][S*C][N]  (j = n contiguous: Hopper's e4m3 MMA wants K-major operands)
+//   vT[h][s*C + c][n]   = e4m3(vinv * (y[s,n,:] . Wv[h*C+c, :]))     [H][S*C][N]  (j = n contiguous: Hopper's e4m3 MMA wants K-major
+//                                                                    operands)
 //   amax                = max |vinv * v| over the call (atomic, the saturation guard: > 448 means the cast clipped)
 // One 128-thread block (one warpgroup) per item (s, 64 consecutive tokens), persistent over items with a NST-deep TMA load ring and Wv
 // staged once.  vT tile = Wv (A, 64 hc rows per wgmma) x y^T (B = the y tile itself: [64 n][64 d] is K-major); the accumulator rows are hc,
-// its columns n, so a thread's two consecutive-n values pack into one e4m3x2 halfword; the [8 h][32 c][64 n] tile (16 KiB) leaves by one TMA store.
+// its columns n, so a thread's two consecutive-n values pack into one e4m3x2
+// halfword; the [8 h][32 c][64 n] tile (16 KiB) leaves by one TMA store.
 // Also: w_quant (w [H,N,N] bf16 -> e4m3 of w * 256).
 // Widths: VT_D (d_msa) / VT_C (channels per head), built per width: 64 / 32 (pwa_train's MiniWorld widths, the default build) and the
 // pwa_wide widths 64 / 8 (AF3 family), 128 / 8, 128 / 16.  d_msa 128 runs as two 64-column (128-byte-swizzled) blocks per tile and Wv;
@@ -100,7 +102,7 @@ __device__ __forceinline__ uint16_t e4m3x2(float lo, float hi) {   // lo -> low 
 #endif
 // VT_NAT (the FP8 TRAINING route, pwa_fp8_train.py): also v as e4m3 in the natural head-major layout [H][N][S*C] (the dw GEMM's K-major
 // operand), staged [H][BN][C] behind the vT staging and stored by a second TMA box
-// VT_BF (round 2, backward-only FP8: pwa_fp8_train.py "dv,dw"): with VT_NAT, ALSO v as bf16 natural [H][N][S*C] (the forward contraction on
+// VT_BF (backward-only FP8: pwa_fp8_train.py "dv,dw"): with VT_NAT, ALSO v as bf16 natural [H][N][S*C] (the forward contraction on
 // cuBLAS stays bf16) and no vT (the forward is not FP8): staged [H][BN][C] bf16 behind the e4m3 natural tile, one more TMA box
 #ifndef VT_BF
 #define VT_BF 0
@@ -467,7 +469,8 @@ void launch_nat(const torch::Tensor& lnw, const torch::Tensor& lnb, double eps, 
 }
 }  // namespace
 
-// returns (vT e4m3 [H, S*C, N], v e4m3 natural [H, N, S*C], y [S, N, D] bf16); amax (fp32 [1], NOT zeroed) takes max |vinv * v|.  N % 64 == 0.
+// returns (vT e4m3 [H, S*C, N], v e4m3 natural [H, N, S*C], y [S, N, D]
+// bf16); amax (fp32 [1], NOT zeroed) takes max |vinv * v|.  N % 64 == 0.
 std::vector<torch::Tensor> ln_vt8n(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wv, double eps, torch::Tensor vinv, torch::Tensor amax,
                                    int64_t blocks_per_sm, int64_t nst) {
   TORCH_CHECK(m.is_cuda() && m.scalar_type() == torch::kBFloat16 && m.is_contiguous() && m.dim() == 3 && m.size(2) == D, "m: [S, N, d_msa] bf16 contiguous");
@@ -478,7 +481,7 @@ std::vector<torch::Tensor> ln_vt8n(torch::Tensor m, torch::Tensor lnw, torch::Te
   const int S = (int)m.size(0), N = (int)m.size(1);
   TORCH_CHECK(N % BN == 0, "N must be a multiple of 64");
   auto y = torch::empty_like(m);
-#if VT_BF   // round 2: slot "vT" = v bf16 natural [H, N, S*C]
+#if VT_BF   // slot "vT" = v bf16 natural [H, N, S*C]
   auto vt = torch::empty({H, N, (long)S * C}, m.options());
 #else
   auto vt = torch::empty({H, (long)S * C, N}, m.options().dtype(torch::kFloat8_e4m3fn));

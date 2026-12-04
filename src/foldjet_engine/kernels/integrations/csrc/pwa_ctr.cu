@@ -101,14 +101,17 @@ struct SM {
   static constexpr int B = A + NST * TA;             // [NST][TILE] V chunks   (MN-major [j][(s,c)])
   static constexpr int Y = B + (CTR ? NST * TILE : 0); // [BS][TA]  y tiles    (K-major [i][d])      (MODE 0, 1, 3)
   static constexpr int WG = Y + (MODE == 2 ? 0 : BS * TA);          // [32*64] Wg_h
-  static constexpr int WO = WG + (MODE == 2 ? 0 : 32 * 64);          // [64*32] Wo_h (MODE 0, [d][c], 64B swizzle) / [32*64] Wo^T_h (MODE 1, 3)
+  static constexpr int WO = WG + (MODE == 2 ? 0 : 32 * 64);          // [64*32] Wo_h (MODE 0, [d][c], 64B
+                                                                     // swizzle) / [32*64] Wo^T_h (MODE 1, 3)
   static constexpr int DO = WO + (MODE == 2 ? 0 : 32 * 64);          // [BS][TA] dout tiles (MODE 1, 3)
   // Output staging is DEDICATED, never an operand buffer: a TMA store reads its tile asynchronously and
   // the only wait is at the next epilogue, while an operand buffer is refilled two stages later.
   // Aliasing the two produced wrong dv/dw at the full shape and passed every small test.
-  static constexpr int OUT = DO + (MODE == 1 || MODE == 3 ? BS * TA : 0);   // MODE 1: [3][TA] do/dgp/go; MODE 3: [2][TA] dgp/go (do rides on the consumed o tile); MODE 2: [TA] out
+  static constexpr int OUT = DO + (MODE == 1 || MODE == 3 ? BS * TA : 0);   // MODE 1: [3][TA] do/dgp/go; MODE 3: [2][TA] dgp/go
+                                                                            // (do rides on the consumed o tile); MODE 2: [TA] out
   static constexpr int END = OUT + (MODE == 1 ? 3 * TA : MODE == 3 ? 2 * TA : MODE == 2 ? TA : 0);
-  static constexpr int BYTES = END * 2;              // no alignment slack: the base is checked instead (MODE 0 is at 76 KiB exactly, three per SM)
+  static constexpr int BYTES = END * 2;              // no alignment slack: the base is checked instead
+                                                     // (MODE 0 is at 76 KiB exactly, three per SM)
 };
 
 template <int MODE, int NWG>
@@ -474,7 +477,8 @@ CUtensorMap map2d(const torch::Tensor& t, long rows, long cols, int box_rows) { 
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", (int)r);
   return m;
 }
-CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16 with HC live columns at base, box (32 c, bi tok, 2 s), 64B swizzle
+CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16 with HC live columns
+                                                                           // at base, box (32 c, bi tok, 2 s), 64B swizzle
   alignas(64) CUtensorMap m{};
   uint64_t gdim[3] = {(uint64_t)HC, (uint64_t)N, (uint64_t)S};
   uint64_t gstride[2] = {(uint64_t)row_stride * 2, (uint64_t)N * row_stride * 2};

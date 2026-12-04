@@ -1,5 +1,5 @@
 // gemm_sb_tf32.cu — the transition's dh product of the fp32 path's backward with the SwiGLU backward as its epilogue (sm_100a, tcgen05
-// kind::tf32; round 3 part 11, 2026-11-18). The H100 keeps dh on chip (tr_bwd90); the B200 wrote dh [M, 256] fp32 and read it back in
+// kind::tf32). The H100 keeps dh on chip (tr_bwd90); the B200 wrote dh [M, 256] fp32 and read it back in
 // f32_swiglu_bwd (2 KB a row, ~0.5 GB at 5120 atoms x 48 samples). Here:
 //
 //   dh[M, 256] = dt[:, 0 : K] . WsT[0 : 256, 0 : K]^T     (TMEM only)
@@ -9,8 +9,8 @@
 //     db = dh silu(a)                     -> dab[:, 256 hb + 128 + jj]     (s = sigmoid(a), rcp.approx as everywhere in the fp32 path)
 //
 // f32_swiglu_bwd's arithmetic, element for element: the outputs are its bits. Everything else is gemm_rg_tf32.cu: persistent (128-row tile)
-// CTAs, TMA producer / MMA issuer / TMEM owner warps, A rounded to tf32 (RNA) in shared memory by warps 12..15, two TMEM accumulators of 256
-// columns, the epilogue (warps 4..11: row quadrant qd, warpgroup wg takes hidden chunks wg, wg + 2, ...) loads the a / b chunks of u by
+// CTAs, TMA producer / MMA issuer / TMEM owner warps, A rounded to tf32 (RNA) in shared memory by warps 12..15, two TMEM accumulators of
+// 256 columns, the epilogue (warps 4..11: row quadrant qd, warpgroup wg takes hidden chunks wg, wg + 2, ...) loads the a / b chunks of u by
 // TMA one chunk ahead and stores through a double-buffered 4 KB staging a warp.
 // smem: 2 stages of A 16 KB | B 32 KB, 8 warps x (2 x 4 KB staging + 4 KB a + 4 KB b) + barriers = 229632 B.
 // SPDX-License-Identifier: Apache-2.0

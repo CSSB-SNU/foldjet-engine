@@ -1,8 +1,8 @@
-"""H100: the experimental e4m3 D256 Transition forward (``kernels/transition/cuda/transition_fp8_d256_sm90a.cu`` through ``fp8_sm90a``, opt-in,
-docs/fp8.md): the route takes D 256 (n 4 / 2) with the expand in e4m3 (G1 = 1) or bf16 (G1 = 0, "h + squeeze"), stays inside the e4m3 storage
-error of the fp64 reference, the guard catches a saturated h scale (sync retry and lazy ``overflow_peak`` / ``rescale_all``), a CUDA-graph
-replay of a calibrated module gives the eager bytes, the row gate keeps small calls on the 2.5.12 route, and the default is untouched while the
-switch is off."""
+"""H100: the experimental e4m3 D256 Transition forward (``kernels/transition/cuda/transition_fp8_d256_sm90a.cu`` through ``fp8_sm90a``,
+opt-in, docs/fp8.md): the route takes D 256 (n 4 / 2) with the expand in e4m3 (G1 = 1) or bf16 (G1 = 0, "h + squeeze"), stays inside the
+e4m3 storage error of the fp64 reference, the guard catches a saturated h scale (sync retry and lazy ``overflow_peak`` / ``rescale_all``), a
+CUDA-graph replay of a calibrated module gives the eager bytes, the row gate keeps small calls on the 2.5.12 route, and the default is
+untouched while the switch is off."""
 
 from __future__ import annotations
 

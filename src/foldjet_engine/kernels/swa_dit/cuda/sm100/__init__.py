@@ -23,6 +23,7 @@ ValueError otherwise (no other path for it on B200). The cubins are built on fir
 sm_100a (``transition.cuda.fused_sm100a.kernel_toolchain``) and cached under ``settings.engine_jit_root``; the launches go
 through the CUDA driver (``augmented_attention.cuda.sm100.driver``) on torch's current stream, CUDA-graph capturable.
 """
+# history: docs/version_history/kernels.swa_dit.cuda.sm100.md
 
 from __future__ import annotations
 
@@ -42,10 +43,10 @@ from foldjet_engine.kernels import _capture
 C, H, D, NHID, HW = 128, 4, 32, 256, 64
 EPS = float(torch.finfo(torch.float32).eps)
 PDL = True  # programmatic dependent launch for the forward kernels
-PDL_BWD = True  # B200 (2026-11-17): the backward kernels too (each waits on griddepcontrol.wait before its first global access)
+PDL_BWD = True  # B200: the backward kernels too (each waits on griddepcontrol.wait before its first global access)
 WPRE = True  # round 3 part 8 (development switch): with the forms of master_pack_train, the backward kernels read weights before their wait
 DW_MIN_ROWS = 128  # the bf16 weight-gradient split-K on few rows: down to this many rows per CTA (more CTAs than the 512-row rule)
-DW_MAX_SPLIT = 16  # ... but at most this many partial sums per problem there (2026-11-17: 148 of them cost a 15 us reduction at 8192 rows)
+DW_MAX_SPLIT = 16  # ... but at most this many partial sums per problem there (148 of them cost a 15 us reduction at 8192 rows)
 _dir = Path(__file__).parent
 #: the fp32 inference build of the global attention forward (gattn_fwd32, round 3 part 4): 2 = q read fp32 (rounded in the kernel), K | V
 #: from the cast launch, O written fp32; 1 = q, K, V all fp32 (K | V rounded once per item: slower from L 2048, kept as a build option)
@@ -62,7 +63,8 @@ CUBINS = {
     "attn_fwd1h": ("attn_fwd1h", ()),
     # few tiles (one sample of a few thousand atoms, inference): one 32-row tile per CTA, the modulation inside, W read in place (round 3)
     "qkvg_fwd1t": ("qkvg_fwd1t", ()),
-    # round 3 part 8 (master training of one sample): the qkvg stage with its saves, the modulation kernel beside it (LATE_TRIGGER / LATE_WAIT)
+    # round 3 part 8 (master training of one sample): the qkvg stage with its saves, the modulation kernel beside it (LATE_TRIGGER /
+    # LATE_WAIT)
     "qkvg_fwd1t_tr": ("qkvg_fwd1t", ("-DSAVE=1", "-DLATE_WAIT=1")),
     "mod_fwd_lt": ("mod_fwd", ("-DLATE_TRIGGER=1",)),
     "ffn_fwd1t": ("ffn_fwd1t", ("-DPDL_EARLY=0",)),
@@ -116,7 +118,7 @@ CUBINS = {
     "gattn_fwd_c": ("gattn_fwd", ("-DSPLITB=0", "-DCSPLIT=1")),
     "gattn_fwd32_c": ("gattn_fwd", ("-DSPLITB=0", "-DCSPLIT=1", f"-DF32IO={F32IO_MODE}")),
 }
-#: B200 (2026-11-17, round 3): the modulation on many rows through cuBLAS. Forward ``silu(c) Wmod^T``: bf16 operands, fp32 accumulation
+#: B200: the modulation on many rows through cuBLAS. Forward ``silu(c) Wmod^T``: bf16 operands, fp32 accumulation
 #: and output (``torch.mm(..., out_dtype=float32)``: the same exact products as ``mod_fwd``; its fixed 128-row CTAs at one CTA per SM
 #: reach ~1.5 TB/s writing the fp32 [R, 768], cuBLAS ~4.3 TB/s: R 196608 401 -> 139 us, R 40960 82 -> 37 us). Backward from this many
 #: rows: ``dc`` and ``dWmod`` as TF32 GEMMs of the fp32 dmod (bf16-valued Wmod / silu(c) exact in TF32; dmod rounded to TF32) around one
@@ -825,7 +827,7 @@ class AttnFwd1h(AttnFwd2):
 
 
 #: :class:`GattnFwd` / :class:`GattnBwd` split mode where the busiest CTA's work of whole items exceeds the even share by this factor
-#: (the split build runs ~10 % slower a block: 2026-11-17, N 1 S 7168 1.32 -> 90.0 / 86.0 us, S 8192 1.16 -> 100.4 / 104.4)
+#: (the split build runs ~10 % slower a block: N 1 S 7168 1.32 -> 90.0 / 86.0 us, S 8192 1.16 -> 100.4 / 104.4)
 SPLIT_GAIN = 1.3
 #: ... and at least this many blocks (64 keys / 64 queries) per CTA (shorter pieces cost more than the idle SMs: forward N 1 S 2048
 #: 30.6 / 34.7 us, N 5 S 1024 20.4 / 34.8; backward N 1 S 2048 59.4 / 69.5)
@@ -867,7 +869,8 @@ class GattnFwd:
         self.cl = cl  # the build's CL: clusters of cl CTAs share (multicast) the K | V stream
         self.bn = bn  # the build's BNK: keys per block
         self.split = None  # None: automatic (:meth:`splits`); True / False: forced (development)
-        self.ws = {}  # split mode, per device: WS (partial O / row sums, [grid][2][2][128 x 33] fp32) and CNT ([items][2] int32, zero between launches)
+        # split mode, per device: WS (partial O / row sums, [grid][2][2][128 x 33] fp32) and CNT ([items][2] int32, zero between launches)
+        self.ws = {}
         self.f32io = f32io  # the build's F32IO (0: bf16 io; 1: q, K, V fp32; 2: q fp32): O fp32 [N S, C] (bf16 values) when > 0
         self.csplit_cubin = csplit_cubin  # the cluster-split build (CSPLIT=1), loaded per cluster size on first use
         self.kcs = {}
@@ -971,7 +974,8 @@ class GattnBwd:
         self.split = None  # None: automatic; True / False: forced (development)
         self.trace = trace  # a TRACE=1 build: uint64 [64 x 16] clock64 stamps of CTA 0
         self.cnt = {}  # device counters [N H S / 64] int32, zero between launches (the last adder of a block resets its counter)
-        self.ws = {}  # split mode, per device: WS (dK | dV partials, [grid][2][2][128 x 64] fp32), CNT2 ([items][2] int32, zero between launches)
+        # split mode, per device: WS (dK | dV partials, [grid][2][2][128 x 64] fp32), CNT2 ([items][2] int32, zero between launches)
+        self.ws = {}
 
     def splits(self, N: int, S: int) -> bool:
         """Split mode where whole items leave SMs idle (:func:`_split_pays`: one sample at L 3072 - 7168,
@@ -1179,7 +1183,7 @@ def _map_w64(w, n):
     return _map(w, [C, n], C * 2, [32, 128], swizzle=64)
 
 
-#: B200 (2026-11-18, round 3 part 12): qkvg_fwd1t on two CTAs per tile where 2 x tiles fit the SMs (rank r: projections r, r + 2)
+#: B200: qkvg_fwd1t on two CTAs per tile where 2 x tiles fit the SMs (rank r: projections r, r + 2)
 PAIR1T = __import__("os").environ.get("SWA_PAIR1T", "1") == "1"
 
 
@@ -1661,7 +1665,8 @@ SAVE_LATE_MAX_ROWS = int(__import__("os").environ.get("SWA_SAVE_LATE_MAX_ROWS", 
 #: ... its grid: at most this many 256-thread blocks a SM (grid-stride), so the whole grid is resident beside the gate kernel
 SAVE_LATE_BPS = int(__import__("os").environ.get("SWA_SAVE_LATE_BPS", "3"))
 #: ... where the gate kernel leaves SMs to it: at most this many gate CTAs, or at most SAVE_LATE_SMALL rows (measured, ESMFold2 master
-#: training, us before -> after: L 1024 85.8 -> 83.9, 3072 112.6 -> 108.6, 6144 163.8 -> 161.9; L 2048 (128 gate CTAs) 96.2 -> 94.4 / 98.2 in two runs, L 4096 (128 gate CTAs
+#: training, us before -> after: L 1024 85.8 -> 83.9, 3072 112.6 -> 108.6, 6144 163.8 -> 161.9; L 2048 (128 gate CTAs) 96.2 -> 94.4 / 98.2
+#: in two runs, L 4096 (128 gate CTAs
 #: and 38 MB to widen, 132.9 -> 137.0)
 SAVE_LATE_GATE_CTAS = 96
 SAVE_LATE_SMALL = 1024
@@ -1801,17 +1806,18 @@ def _native_global(Qh, native: bool = True) -> bool:
     measured YELLOW 1.10 - 1.13 x tol at L 1024 / 4096 against GREEN 0.96 / 0.95 on FA4's, with FA4's backward or the native one; the
     training forward stays FA4's, the training backward is the native gattn_bwd.cu, :func:`native_global_train`). The kernel keeps no
     running maximum: it relies on the heads' qk RMSNorm without a weight (|q . k| scale <= sqrt(32), exp2 of at most 8.2), which every
-    caller's qkvg stage applies. Measured 2026-11-17 (``_tools/gb.py``, graph timing, L2 flushed; FA4 + the zeroed O it needs): N 1 S 1024
+    caller's qkvg stage applies. Measured (``_tools/gb.py``, graph timing, L2 flushed; FA4 + the zeroed O it needs): N 1 S 1024
     20.4 against 22.5 us, N 1 S 8192 102.4 / 104.5, N 5 S 4096 149 / 160, N 48 S 1024 82 / 111, N 48 S 2048 262 / 319, N 48 S 8192
     3751 / 3955 -- never slower."""
     return native and NATIVE_GLOBAL and FA4_AVAILABLE and _fa2_fallback(Qh) and Qh.shape[2] % 128 == 0
 
 
 NATIVE_GLOBAL_BWD = True  # B200: global attention training backward on gattn_bwd.cu (development switch)
-#: B200 training forward: FlashAttention-4's (False) or the native gattn_fwd.cu (True; round 3 part 3, 2026-11-17). The S48 master
+#: B200 training forward: FlashAttention-4's (False) or the native gattn_fwd.cu (True). The S48 master
 #: gate_proj.weight gradient measures YELLOW 1.13 / 1.09 x tol at L 1024 / 4096 on it (FA4's forward GREEN 0.96 / 0.95): seed noise, not a
 #: defect -- FA4 keeps its first block's row maximum (rescale threshold 8), so its P is as rounded as the native one; at seeds 1 / 2 the
-#: native forward's worst tensor is GREEN 0.93 / 0.94 where FA4's is 0.94 / YELLOW 1.02 (L 1024) (_tools/accdiag.py). Inside the engine standard (YELLOW <= 5 tol);
+#: native forward's worst tensor is GREEN 0.93 / 0.94 where FA4's is 0.94 / YELLOW 1.02 (L 1024) (_tools/accdiag.py). Inside the engine
+#: standard (YELLOW <= 5 tol);
 #: fp16 P (-DP16, V converted in shared memory) moved L 1024 only to 1.07 and costs 2 % of the kernel: kept as a build option, not routed.
 NATIVE_TRAIN_FWD = True
 
@@ -1904,7 +1910,7 @@ def attn_global_bwd(Qh, Kh, Vh, O, dO, lse, seqused, dQh, dKh, dVh):
         dq=dQh.transpose(1, 2),
         dk=dKh.transpose(1, 2),
         dv=dVh.transpose(1, 2),
-        # B200 (2026-11-17): FA4's deterministic backward (fixed-order dQ accumulation), run to run the same bits; other cards as before
+        # B200: FA4's deterministic backward (fixed-order dQ accumulation), run to run the same bits; other cards as before
         **({"deterministic": True} if _fa2_fallback(Qh) else {}),
     )
 
@@ -2046,7 +2052,7 @@ def block_bwd(
     dev = q.device
     with torch.cuda.device(dev):
         K = kernels(dev.index if dev.index is not None else torch.cuda.current_device())
-        # A <= 8: every dmod element has one writer (the _st builds store it; B200 2026-11-17: the zero fill was 80 us at 196608 rows)
+        # A <= 8: every dmod element has one writer (the _st builds store it; B200: the zero fill was 80 us at 196608 rows)
         st = A <= 8
         kdy, kop, kqb = (K.dy_st, K.oproj_st, K.qkvgb_st) if st else (K.dy, K.oproj, K.qkvgb)
         if wb is not None:  # no torch launch precedes the first TMA map here (the forms come from the forward)

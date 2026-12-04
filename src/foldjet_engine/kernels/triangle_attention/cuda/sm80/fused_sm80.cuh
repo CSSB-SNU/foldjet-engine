@@ -1,14 +1,18 @@
-// fused_sm80.cuh -- the fused front / back kernels of the A100 (sm_80) triangle attention for d_pair 64 and 128 and 2 or 4 heads of 32 channels (hidden 64 / 128): the d_pair-128
-// kernels of f1 / f3 / b3 / b1_sm80.cuh with the widths as template parameters (the <128, 128> instantiation is the same arithmetic in the same order).
+// fused_sm80.cuh -- the fused front / back kernels of the A100 (sm_80) triangle attention for d_pair 64 and 128 and 2 or 4 heads of 32
+// channels (hidden 64 / 128): the d_pair-128 kernels of f1 / f3 / b3 / b1_sm80.cuh with the widths as template parameters (the <128, 128>
+// instantiation is the same arithmetic in the same order).
 //
-//   DIN  = d_pair (64 | 128), DH = the hidden width the core sees (64 | 128: H = DH / 32 heads of 32; a 16-channel head is zero-padded to 32 by the packed weights),
-//   NOUT = 4 DH (q | k | v | g channels), ROWS = NOUT + 8 packed rows (the bias heads fill one n tile of 8), KBI = DIN / 32, KBH = DH / 32 (groups of 32 channels).
+//   DIN  = d_pair (64 | 128), DH = the hidden width the core sees (64 | 128: H = DH / 32 heads of 32; a 16-channel head is zero-padded to
+//   32 by the packed weights),
+//   NOUT = 4 DH (q | k | v | g channels), ROWS = NOUT + 8 packed rows (the bias heads fill one n tile of 8), KBI = DIN / 32, KBH = DH / 32
+//   (groups of 32 channels).
 //
-// Every kernel is the layout of the d_pair-128 front (f1_sm80.cuh): a persistent CTA of NW warps per SM, the weights resident in shared memory, each warp walks tiles of tokens on
-// its own, the tokens go straight from global memory into the mma A fragments (the k order permuted so a thread holds 8 consecutive channels: 16-byte loads), the packed weight
-// rows follow ``f1_channel`` so the accumulators hold 8 consecutive output channels per thread (16-byte stores).  Weight rows are DIN * 2 bytes (the front, the front's backward's
-// Wp^T rows are DH * 2 ...): ``fwoff`` is f1_woff with the row pitch as a parameter (the 16-byte chunk index is XOR-ed with 4 on odd rows: conflict-free fragment loads for rows of
-// 128 B and more).
+// Every kernel is the layout of the d_pair-128 front (f1_sm80.cuh): a persistent CTA of NW warps per SM, the weights resident in shared
+// memory, each warp walks tiles of tokens on its own, the tokens go straight from global memory into the mma A fragments (the k order
+// permuted so a thread holds 8 consecutive channels: 16-byte loads), the packed weight rows follow ``f1_channel`` so the accumulators hold
+// 8 consecutive output channels per thread (16-byte stores).  Weight rows are DIN * 2 bytes (the front, the front's backward's Wp^T rows
+// are DH * 2 ...): ``fwoff`` is f1_woff with the row pitch as a parameter (the 16-byte chunk index is XOR-ed with 4 on odd rows:
+// conflict-free fragment loads for rows of 128 B and more).
 #pragma once
 #include "f3_sm80.cuh"
 #include "b3_sm80.cuh"
@@ -17,8 +21,9 @@
 
 namespace a100 {
 
-// HD = the head dim of the layout the kernels write and read: 32 (a head is 32 channels; a 16-channel head is zero-padded to it by the packed weights) or 16 (native: the heads of
-// 16 channels are adjacent, DH = H 16 -- the attention core reads them with head dim 16).  H = DH / HD is the number of heads either way.
+// HD = the head dim of the layout the kernels write and read: 32 (a head is 32 channels; a 16-channel head is zero-padded to it by the
+// packed weights) or 16 (native: the heads of 16 channels are adjacent, DH = H 16 -- the attention core reads them with head dim 16).  H =
+// DH / HD is the number of heads either way.
 template <int DIN_, int DH_, int NW_, int MINB_, int HD_ = 32>
 struct FusedCfg {
   static constexpr int DIN = DIN_, DH = DH_, HD = HD_, H = DH_ / HD_, NW = NW_, NTHR = NW_ * 32, MINB = MINB_;
@@ -38,8 +43,9 @@ struct FusedCfg {
 template <int ROWB>
 DEVI uint32_t fwoff(uint32_t row, uint32_t chunk) { return row * ROWB + ((chunk ^ ((row & 1u) << 2)) << 4); }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------------ pack
-// W'[s] = bf16(W[c(s)] diag gamma), b[c] = W[c] . beta for the 4 DH channels of Wq | Wk | Wv | Wg (head h, channel c < hd real, the rest of a head zero rows) and the bias heads.
+// -----------------------------------------------------------------------------------------------------------------------------------  pack
+// W'[s] = bf16(W[c(s)] diag gamma), b[c] = W[c] . beta for the 4 DH channels of Wq | Wk |
+// Wv | Wg (head h, channel c < hd real, the rest of a head zero rows) and the bias heads.
 struct FusedPackParams {
   const __nv_bfloat16* w[5];    // wq, wk, wv, wg [H hd][DIN]; wb [H][DIN]
   const float* gamma;
@@ -77,7 +83,8 @@ __global__ void __launch_bounds__(256) fused_pack_kernel(const FusedPackParams p
   if (lane == 0) p.bvec[c >= 0 ? c : s] = src != nullptr ? dotb : 0.f;
 }
 
-// The backward's weights in its kernels' layouts: wt[p][c][o'] = W_p[o][c] (o' = padded hidden channel, zero where padded), wbt[c][h] = Wb[h][c], wot[o'][c] = Wo[c][o], gamma32.
+// The backward's weights in its kernels' layouts: wt[p][c][o'] = W_p[o][c] (o' = padded
+// hidden channel, zero where padded), wbt[c][h] = Wb[h][c], wot[o'][c] = Wo[c][o], gamma32.
 struct FusedBwdPackParams {
   const __nv_bfloat16* w[6];    // wq, wk, wv, wg [H hd][DIN]; wb [H][DIN]; wo [DIN][H hd]
   const void* gamma;
@@ -112,7 +119,7 @@ __global__ void __launch_bounds__(256) fused_bwd_pack_kernel(const FusedBwdPackP
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------------ the front
+// ------------------------------------------------------------------------------------------------------------------------------  the front
 template <class G>
 __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f1_kernel(const F1Params p) {
   constexpr int DIN = G::DIN, KBI = G::KBI, NOUT = G::NOUT, H = G::H, ROWB = DIN * 2, CHR = DIN / 8;
@@ -241,7 +248,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f1_kernel(const F1Para
           }
     }
 
-    {                                                            // the bias heads: rows NOUT .. NOUT + 7 are one n tile (columns 2 q4, 2 q4 + 1 = heads; only H are real)
+    {                                                            // the bias heads: rows NOUT .. NOUT + 7 are one n tile
+                                                                 // (columns 2 q4, 2 q4 + 1 = heads; only H are real)
       float acc[2][4];
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {
@@ -265,7 +273,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f1_kernel(const F1Para
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
               const float v = acc[mt][2 * hh + e];
-              const unsigned r = mt * 16 + g8 + 8 * hh;   // flip: token (arow, b0 + r) is bias[z][h][b0 + r][arow] (16-bit stores at stride L; the planes stay L2-resident)
+              const unsigned r = mt * 16 + g8 + 8 * hh;   // flip: token (arow, b0 + r) is bias[z][h][b0 + r][arow]
+                                                          // (16-bit stores at stride L; the planes stay L2-resident)
               p.bias[(size_t)(z * H + 2 * q4 + e) * LL + (p.flip ? (size_t)(b0 + r) * L + arow : (size_t)rem0 + r)] =
                   keep[mt][hh] ? __float2bfloat16_rn(v) : __float2bfloat16_rn(-3.3895313892515355e38f);
             }
@@ -274,7 +283,7 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f1_kernel(const F1Para
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------------ the back
+// -------------------------------------------------------------------------------------------------------------------------------  the back
 template <class G>
 __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f3_kernel(const F3Params p) {
   constexpr int DIN = G::DIN, DH = G::DH, KBH = G::KBH, NOG = G::KBI, NTO = G::NTO, ROWB = DH * 2, CHR = DH / 8;
@@ -363,7 +372,7 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f3_kernel(const F3Para
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------------ the back's backward
+// --------------------------------------------------------------------------------------------------------------------  the back's backward
 template <class G>
 __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_b3_kernel(const B3Params p) {
   constexpr int DIN = G::DIN, DH = G::DH, H = G::H, KBI = G::KBI, KBH = G::KBH, NTH = G::NTH, ROWB = DIN * 2, CHR = DIN / 8;
@@ -481,7 +490,7 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_b3_kernel(const B3Para
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------------------------------ the front's backward
+// -------------------------------------------------------------------------------------------------------------------  the front's backward
 template <class G>
 __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_b1_kernel(const B1Params p) {
   constexpr int DIN = G::DIN, DH = G::DH, H = G::H, KBI = G::KBI, KBH = G::KBH, NTO = G::NTO, ROWB = DH * 2, CHR = DH / 8, PB = G::B1_PB, NOG = G::KBI;
@@ -563,7 +572,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_b1_kernel(const B1Para
           mma16816(acc[nt], a[2 * kb + 1], bc.z, bc.w);
         }
     }
-    {                                                            // the bias heads: one k step (k = head, H of 16 real: lanes q4 < H / 2 hold heads 2 q4, 2 q4 + 1)
+    {                                                            // the bias heads: one k step (k = head, H of 16
+                                                                 // real: lanes q4 < H / 2 hold heads 2 q4, 2 q4 + 1)
       uint32_t adb[4] = {0u, 0u, 0u, 0u};
       if (2 * q4 < H) {
 #pragma unroll

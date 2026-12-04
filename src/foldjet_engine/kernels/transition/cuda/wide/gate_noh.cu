@@ -1,6 +1,6 @@
-// D >= 384 backward, gate stage WITHOUT the h store (settings.transition_wide_save_h=1: h comes from the forward): dh = dy Ws, [a|b] = xn [Wa;Wb]^T and the SwiGLU backward in one kernel, writing only
-// [dA|dB] [M][2H]. 128 rows x 128 hidden tile, 32-wide K slabs, 4 stages, two-pass epilogue, slab released as its MMAs retire.
-// See kernels/gate_gemm2.cu.
+// D >= 384 backward, gate stage WITHOUT the h store (settings.transition_wide_save_h=1: h comes from the forward): dh = dy Ws, [a|b] = xn
+// [Wa;Wb]^T and the SwiGLU backward in one kernel, writing only [dA|dB] [M][2H]. 128 rows x 128 hidden tile, 32-wide K slabs, 4 stages,
+// two-pass epilogue, slab released as its MMAs retire. See kernels/gate_gemm2.cu.
 #if MW_GATE_SAVED_TMA && MW_SAVE_AB
 #define TBK 64                                            // 128 B swizzle, two stages: 1 % faster than 32 x 3 (D512, 384 x 384 pair)
 #define NSTAGE 2

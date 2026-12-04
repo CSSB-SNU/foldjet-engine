@@ -457,7 +457,8 @@ def qkv_views(qkvg: torch.Tensor, n_head: int = 4) -> tuple[torch.Tensor, torch.
     """q, k, v, g of the front's ``[B, L, L2, 512]`` output as ``[B, H, L, L2, D]`` views (no copies) -- the layout the module's attention takes."""
     b, length, length2, _ = qkvg.shape
     c = n_head * D
-    return tuple(qkvg[..., i * c : (i + 1) * c].view(b, length, length2, n_head, D).permute(0, 3, 1, 2, 4) for i in range(4))  # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-return-type]
+    return tuple(qkvg[..., i * c : (i + 1) * c].view(b, length, length2, n_head, D).permute(0, 3, 1, 2, 4) for i in range(4))
 
 
 # -------------------------------------------------------------------------------------------------------------------- the back
@@ -661,10 +662,14 @@ def back_bwd(
     return dov, dy, a, delta
 
 
-# ------------------------------------------------------------------------------------------------------------- the attention core's backward
-#: schedules of the two backward kernels: query side (rows per CTA, K | V ring stages, keys per tile, CTAs per SM), key side (query-tile ring stages, CTAs per SM).
-#: The query side's rows per CTA set the number of bias-gradient partials (L / rows planes that ``db_reduce`` sums): four rows halve what two rows write and
-#: read back, which pays for the one CTA per SM that four rows' shared memory leaves (dq + reduction, B = 1, A100: L256 -8 %, L384 -8 %, L768 -12 %
+# ------------------------------------------------------------------------------------------------------------- the attention core's
+# backward
+#: schedules of the two backward kernels: query side (rows per CTA, K | V ring stages, keys per tile, CTAs per SM), key side (query-tile
+#: ring stages, CTAs per SM).
+#: The query side's rows per CTA set the number of bias-gradient partials (L / rows planes that ``db_reduce`` sums): four rows halve what
+#: two rows write and
+#: read back, which pays for the one CTA per SM that four rows' shared memory leaves (dq + reduction, B = 1, A100: L256 -8 %, L384 -8 %,
+#: L768 -12 %
 #: of the time; L128 +2 %, one microsecond).
 DQ_ROWS, DQ_NKV, DQ_BN, DQ_MINB = 4, 3, 32, 1
 DKV_NST, DKV_MINB = 4, 2

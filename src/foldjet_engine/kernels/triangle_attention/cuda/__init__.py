@@ -28,7 +28,8 @@ def prebuild(target, rows):
             yield h100_sm90._core
         if needs("triangle_attention_fwd_fp16_sm90"):
             yield h100_sm90._core_h16
-            # the opt-in FP8 PV route (docs/fp8.md): the same core with the e4m3 P / V^T hi plane (TA_F8PV) or the hi + lo planes (+ TA_F8HL)
+            # the opt-in FP8 PV route (docs/fp8.md): the same core with the e4m3 P / V^T hi plane (TA_F8PV) or the hi + lo planes (+
+            # TA_F8HL)
             yield ft.partial(h100_sm90._core_h16, ("TA_F8PV=1",))
             yield ft.partial(h100_sm90._core_h16, ("TA_F8PV=1", "TA_F8HL=1"))
             # its e4m3 q / k form (TA_F8QK, the fused d_pair-128 route; the front's QK8 instances are in ``_mod``)
@@ -63,7 +64,8 @@ def prebuild(target, rows):
         if needs("triangle_attention_front_fused_sm90"):
             yield lambda: h100_sm90_generic._front_ext(cutlass_include())
             yield h100_sm90_generic._front_y16  # the fp16-exact variant (same source, MW_F3_Y16)
-            # the opt-in FP8 PV route (docs/fp8.md): the fronts that write the e4m3 V^T planes (hi: MW_F3_VTW=1, hi + lo: 2), bf16 and fp16-exact
+            # the opt-in FP8 PV route (docs/fp8.md): the fronts that write the e4m3 V^T planes (hi: MW_F3_VTW=1, hi + lo: 2), bf16 and
+            # fp16-exact
             for vtw in (1, 2):
                 yield ft.partial(h100_sm90_generic._front, (*h100_sm90_generic.FRONT_DEFS, f"MW_F3_VTW={vtw}"))
                 yield ft.partial(h100_sm90_generic._front_y16, (f"MW_F3_VTW={vtw}",))
@@ -92,10 +94,12 @@ def prebuild(target, rows):
         for rows_per_task in sorted({b200_triattn._rows_per_task(n) for n in lengths if n > b200_triattn.TOK}):
             yield ft.partial(b200_triattn._core, rows_per_task, True)
             if b200_triattn.QS_INFER:
-                yield ft.partial(b200_triattn._core, rows_per_task, True, qs=True)   # q pre-scaled by scale * log2 e (b200_triattn.QS_INFER)
+                # q pre-scaled by scale * log2 e (b200_triattn.QS_INFER)
+                yield ft.partial(b200_triattn._core, rows_per_task, True, qs=True)
             yield ft.partial(b200_triattn._core, rows_per_task, True, True)   # 16-channel heads (b200_triattn.D16_INFER)
             yield ft.partial(b200_triattn._core, rows_per_task, True, True, d16c=True)   # compact (b200_triattn.D16C_INFER)
-            if b200_triattn.QS_INFER and rows_per_task >= 3:   # the QS form of the 16-channel heads (above b200_triattn.QS_MIN_L16 = 256: three rows a task)
+            # the QS form of the 16-channel heads (above b200_triattn.QS_MIN_L16 = 256: three rows a task)
+            if b200_triattn.QS_INFER and rows_per_task >= 3:
                 yield ft.partial(b200_triattn._core, rows_per_task, True, True, d16c=False, qs=True)
                 yield ft.partial(b200_triattn._core, rows_per_task, True, True, d16c=True, qs=True)
         yield b200_triattn._mod
@@ -125,16 +129,21 @@ def prebuild(target, rows):
         yield b200_bidir.ltmm  # (N1) tuned cublasLt tall-K GEMMs of the bias-only backward
         from . import b200_fp8
 
-        yield b200_fp8._f8  # the opt-in e4m3 P / V core, head dim 32 (docs/b200/fp8.md "TriAttn"; b200_fp8.route, off unless fp8.enable_triattn)
+        # the opt-in e4m3 P / V core, head dim 32 (docs/b200/fp8.md "TriAttn"; b200_fp8.route, off unless fp8.enable_triattn)
+        yield b200_fp8._f8
         yield ft.partial(b200_fp8._f8, ("-DTF_D=64",))  # ... and its 64-channel-head build (the whitelist kind "d64")
-        yield ft.partial(b200_fp8._f8, ("-DTF_Q8=1",))  # ... and the e4m3 q / k build (docs/b200/fp8.md "TriAttn e4m3 q / k": the front-written rows; the standalone q / k pass lives in it too)
+        # ... and the e4m3 q / k build (docs/b200/fp8.md "TriAttn e4m3 q / k": the front-written rows; the standalone q / k pass lives in it
+        # too)
+        yield ft.partial(b200_fp8._f8, ("-DTF_Q8=1",))
         yield ft.partial(b200_fp8._f8, ("-DTF_D=64", "-DTF_Q8=1"))  # (the 64-channel-head form: built by the prebuild, gate closed)
     elif target.arch in ("sm80", "sm120"):  # the 5090 builds the same sources for sm_120a (sm80_arch)
         yield from _sm80(rows)
         if target.arch == "sm120":
             from . import sm120_fp8
 
-            yield sm120_fp8._ext  # the opt-in e4m3 core of the RTX 5090 (docs/fp8.md "RTX 5090": sm120_fp8.route, off unless fp8.enable_triattn): no JIT on its first call
+            # the opt-in e4m3 core of the RTX 5090 (docs/fp8.md "RTX 5090": sm120_fp8.route, off unless fp8.enable_triattn): no JIT on its
+            # first call
+            yield sm120_fp8._ext
 
 
 #: the classes whose A100 calls (some or all) take the variant path (AF3 bias orientation, projection biases, Chai-1 output layouts)

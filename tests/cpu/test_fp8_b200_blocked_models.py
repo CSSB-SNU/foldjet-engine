@@ -1,6 +1,6 @@
 """fp8.B200_BLOCKED_MODELS: on a B200 (capability (10, 0)) FP8 stays off for a blocked model, through the environment preset and through
-fp8.enable(); other models and other devices are unchanged. The device is faked (fp8.arch), no GPU needed. The list is empty since
-2026-11-24 (Chai-1 finite with the B200 PWA e4m3 route off): the mechanism is tested with a stand-in model."""
+fp8.enable(); other models and other devices are unchanged. The device is faked (fp8.arch), no GPU needed. The list is empty
+(Chai-1 finite with the B200 PWA e4m3 route off): the mechanism is tested with a stand-in model."""
 
 from types import MappingProxyType
 

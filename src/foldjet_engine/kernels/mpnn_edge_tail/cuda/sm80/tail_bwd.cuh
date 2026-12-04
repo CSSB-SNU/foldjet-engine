@@ -1,15 +1,19 @@
-// tail_bwd.cuh -- the edge tail backward on the A100 (sm_80), part 1: LayerNorm / dropout / residual backward and the three dX layers in ONE kernel.
+// tail_bwd.cuh -- the edge tail backward on the A100 (sm_80): LayerNorm
+// / dropout / residual backward and the three dX layers in ONE kernel.
 //
-// Operands of the forward (kept by the saveact policy): values, (mean, rstd) per row, the packed dropout words, the GELU derivatives d2 = gelu'(hid) and d1 = gelu'(pre) (fp16); the weight image of the backward (pack.cuh: the
-// transposed weights in the f1 row order, so that the dX products chain through registers exactly as the forward's do).  Per tile of 16 rows, in registers (the Triton path's
-// ``compute`` rounding points):
+// Operands of the forward (kept by the saveact policy): values, (mean, rstd) per row, the packed dropout words, the GELU derivatives d2 =
+// gelu'(hid) and d1 = gelu'(pre) (fp16); the weight image of the backward (pack.cuh: the transposed weights in the f1 row order, so that
+// the dX products chain through registers exactly as the forward's do).  Per tile of 16 rows, in registers (the Triton path's ``compute``
+// rounding points):
 //
-//   xhat = (values - mean) rstd         sc = go gamma          gv  = rn(rstd (sc - mean(sc) - xhat mean(sc xhat)))      the residual branch's gradient
+//   xhat = (values - mean) rstd         sc = go gamma          gv  = rn(rstd (sc - mean(sc) - xhat mean(sc xhat)))
+//     the residual branch's gradient
 //   G3   = rn(keep ? gv / (1 - p) : 0)  (the gradient of the third product's output)
 //   G2   = rn((G3 W3) d2)               G1 = rn((G2 W2) d1)                 grad_edge = rn(gv + G1 W1e)
 //
-// G3, G2 and G1 also go to global memory: the weight-gradient kernel (dw.cuh) contracts them over the rows.  dgamma = sum go xhat and dbeta = sum go accumulate in registers over the
-// CTA's tiles and leave as one [2][128] partial per CTA (summed in a fixed order afterwards: a replay is bit-identical).  Every product runs in two halves of 64 channels.
+// G3, G2 and G1 also go to global memory: the weight-gradient kernel (dw.cuh) contracts them over the rows.  dgamma = sum go xhat and dbeta
+// = sum go accumulate in registers over the CTA's tiles and leave as one [2][128] partial per CTA (summed in a fixed order afterwards: a
+// replay is bit-identical).  Every product runs in two halves of 64 channels.
 #pragma once
 #include "tail_fwd.cuh"
 
@@ -205,8 +209,9 @@ __global__ void __launch_bounds__(NW * 32, 1) tail_bwd_kernel(const TailBwdParam
     }
   }
 
-  // ---- dgamma / dbeta of this warp: the 8 lanes of a column (the g lanes) are summed by shuffles, the lanes g = 0 write the warp's [2][128] sums to shared memory (the weight tiles are
-  // dead once every warp is here), and the CTA's 256 threads add the NW warps in a fixed order: one [2][128] partial per CTA
+  // ---- dgamma / dbeta of this warp: the 8 lanes of a column (the g lanes) are summed by shuffles, the lanes g = 0 write the warp's
+  // [2][128] sums to shared memory (the weight tiles are dead once every warp is here), and the CTA's 256 threads add the NW warps in a
+  // fixed order: one [2][128] partial per CTA
 #pragma unroll
   for (int i = 0; i < 32; ++i) {
     dga[i] += __shfl_xor_sync(0xffffffffu, dga[i], 4); dba[i] += __shfl_xor_sync(0xffffffffu, dba[i], 4);

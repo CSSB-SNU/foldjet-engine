@@ -4,9 +4,9 @@
 //   dV = rn(sum_blocks rn(P^T) dO);  dK = rn(scale sum_blocks dS^T q);  dQ = rn(scale sum_keys dS K)
 //   over the keys j < seqused[n] and the queries i < seqused[n]; every other row of dQ / dK / dV is written 0.
 //
-// LSE2 [N, H, S] is MINUS the log2 of the row sums the native forward (gattn_fwd.cu, lmul = -1) writes (added, not subtracted): the forward keeps no running maximum
-// (q, k RMS-normalized without a weight: |q . k| scale <= sqrt(32)), so P = 2^(s scale log2 e + LSE2) exactly as the forward made it.
-// D [N, H, S] = sum_d dO o per head (the out-projection backward writes it from the same bf16 dO this kernel reads).
+// LSE2 [N, H, S] is MINUS the log2 of the row sums the native forward (gattn_fwd.cu, lmul = -1) writes (added, not subtracted): the forward
+// keeps no running maximum (q, k RMS-normalized without a weight: |q . k| scale <= sqrt(32)), so P = 2^(s scale log2 e + LSE2) exactly as
+// the forward made it. D [N, H, S] = sum_d dO o per head (the out-projection backward writes it from the same bf16 dO this kernel reads).
 // Qh | Kh | Vh / dQh | dKh | dVh head-major [N, 4, S, 32] bf16, dO token-major [N S, 128] bf16; S a multiple of 256.
 //
 // Key-major (FA2 / FA4 structure): an item is (sample n, head h, key pair kp): two 128-key tiles kp 256 + 128 w, one per softmax
@@ -25,9 +25,9 @@
 // Warps: 0 TMA producer, 1 MMA issuer, 2 / 3 dQ reducers (blocks of even / odd index), 4-7 / 8-11 the row threads of tile 0 / 1.
 // TMEM: S^T[w] at w 128, dP^T[w] at w 128 + 64, P^T[w] at 256 + w 64 (bf16), dQ_b[b] at 288 + b 64 (M = 64), dK[w] at 384 + w 64, dV[w] at
 // 416 + w 64.
-// SPLITB=1 (the split build, round 3 part 3): the (item, query step) sequence cut evenly across the CTAs where whole items leave SMs idle
+// SPLITB=1 (the split build): the (item, query step) sequence cut evenly across the CTAs where whole items leave SMs idle
 // (one sample at L 3072 - 7168): dK / dV of a cut item combined in CTA order, dQ adders ordered by (step in their CTA's range, CTA).
-// CSB=1 (the CLUSTER split build, r3-swa part 18): one item per cluster of CS = %cluster_nctarank CTAs (launch attribute 2 - 8), rank k
+// CSB=1 (the CLUSTER split build): one item per cluster of CS = %cluster_nctarank CTAs (launch attribute 2 - 8), rank k
 // the k-th contiguous share of the item's query blocks (its own staggered sweep inside the share); the dK | dV partials (fp32, 256 keys
 // x 64) reduce-scattered over DSMEM by st.async to the key row's owner rank (rank k owns keys ceil(256 k / CS) ..) and summed there in rank
 // order (deterministic), stored bf16 by plain stores. dQ: the counter-ordered adds as above, the adders of a block being rank k of each
@@ -44,15 +44,16 @@ DEVI void st_async4(uint32_t dst, uint32_t a, uint32_t b, uint32_t c, uint32_t d
   asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];"
                :: "r"(dst), "r"(a), "r"(b), "r"(c), "r"(d), "r"(bar) : "memory");
 }
-template <int IMM> DEVI void tmem_ld16x2_16(uint32_t taddr, uint32_t (&r)[16]) {   // threads 0-15: lanes + t, columns from taddr; 16-31: + IMM
+template <int IMM> DEVI void tmem_ld16x2_16(uint32_t taddr, uint32_t (&r)[16]) {   // threads 0-15: lanes + t, columns
+                                                                                   // from taddr; 16-31: + IMM
   asm volatile("tcgen05.ld.sync.aligned.16x32bx2.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16], %17;"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), "=r"(r[8]), "=r"(r[9]),
                  "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15])
                : "r"(taddr), "n"(IMM));
 }
 DEVI f2 sub2(f2 a, f2 b) { f2 r; asm("sub.rn.f32x2 %0, %1, %2;" : "=l"(r.v) : "l"(a.v), "l"(b.v)); return r; }
-// 2^x for a pair on the FMA pipe (FA4's technique, as augmented_attention/cuda/sm100/attn_fwd2.cu): degree-3 fit of 2^f, f = x - round(x), the
-// exponent added to the bit pattern; x in [-30, 0] here (unmasked entries only), no clamp
+// 2^x for a pair on the FMA pipe (FA4's technique, as augmented_attention/cuda/sm100/attn_fwd2.cu): degree-3 fit of 2^f, f = x - round(x),
+// the exponent added to the bit pattern; x in [-30, 0] here (unmasked entries only), no clamp
 DEVI f2 ex2_poly2(f2 x) {
   const f2 C = mk2(12582912.f, 12582912.f);
   const f2 j = add2(x, C);
@@ -63,8 +64,8 @@ DEVI f2 ex2_poly2(f2 x) {
   return mk2(__int_as_float(__float_as_int(lo2(p)) + (__float_as_int(lo2(j)) << 23)), __int_as_float(__float_as_int(hi2(p)) + (__float_as_int(hi2(j)) << 23)));
 }
 // split mode: this piece's dK | dV partial (kv | vv, 64 floats of key row r) to WS slot `mine`; the piece completing the item's counter
-// adds every piece's partial in CTA order (its own from registers) into kv | vv and returns true. Called before a piece's first block math (its registers
-// free; inline: a call spills the kernel's live registers).
+// adds every piece's partial in CTA order (its own from registers) into kv | vv and returns true. Called before a piece's first block math
+// (its registers free; inline: a call spills the kernel's live registers).
 __device__ __forceinline__ bool split_combine(float* __restrict__ WS, int* __restrict__ ctr, int* last, uint32_t (&kv)[32], uint32_t (&vv)[32], int r, int w, int cid, int c0,
                                            int c1, int ist, unsigned T, int G0) {
   constexpr int WSF = 128 * 64;
@@ -111,7 +112,8 @@ DEVI void bulk_add_f32(void* g, uint32_t s, uint32_t bytes) {
 DEVI float4 ldcg4(const float* p) { float4 v; asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory"); return v; }
 
 #ifndef PMOD
-#define PMOD 4                           // of every PMOD exponential pairs (unmasked blocks), PCNT on the FMA pipe (ex2_poly2), the rest on MUFU
+#define PMOD 4                           // of every PMOD exponential pairs (unmasked blocks),
+                                         // PCNT on the FMA pipe (ex2_poly2), the rest on MUFU
 #endif
 #ifndef PCNT
 #define PCNT 1
@@ -123,8 +125,9 @@ DEVI float4 ldcg4(const float* p) { float4 v; asm volatile("ld.global.cg.v4.f32 
 #define NSTG 4                           // dQ_b staging buffers (the reducers free one a block after its bulk add)
 #endif
 #ifndef PROBE
-#define PROBE 0                          // timing probes (bits; wrong results): 1 no counter waits, 2 no dQ global traffic, 4 no exponentials,
-                                         // 16 no dQ MMAs, 32 no dK / dV MMAs, 64 no S^T / dP^T MMAs, 128 no row math, 256 no P / dS stores
+#define PROBE 0                          // timing probes (bits; wrong results): 1 no counter waits, 2 no dQ global traffic, 4 no
+                                         // exponentials, 16 no dQ MMAs, 32 no dK / dV MMAs, 64 no S^T / dP^T MMAs, 128 no row math, 256 no
+                                         // P / dS stores
 #endif
 #ifndef ST
 #define ST 6                                                               // query-block stages (q | dO | LSE2 | D, 9 KB each)
@@ -139,7 +142,8 @@ constexpr int BLS = 2 * TQ + 1024;                                         // q 
 constexpr int O_IT = 0, O_BL = QR * IST, O_DS = O_BL + ST * BLS;          // then dS^T (2 x [128][64] bf16, SW128)
 constexpr int XS = 128 * 64;
 #ifndef MLI
-#define MLI 0                            // 1: the TMA producer's loads issued from lanes 0 - 3 (part 18: level, 59.3 / 59.2 us alone at L 2048 -- not issue-bound)
+#define MLI 0                            // 1: the TMA producer's loads issued from lanes 0 - 3
+                                         // (level, 59.3 / 59.2 us alone at L 2048 -- not issue-bound)
 #endif
 #ifndef CSB
 #define CSB 0                          // 1: the cluster split (one item per cluster, query shares, dK | dV reduce-scattered over DSMEM)
@@ -147,9 +151,11 @@ constexpr int XS = 128 * 64;
 #ifndef CSN
 #define CSN 0                            // CSB: the cluster size fixed at build time (0: %cluster_nctarank)
 #endif
-constexpr int O_X = O_DS + 2 * 16384, O_QS = O_X + (CSB ? 0 : 4 * XS);    // dK / dV staging (2 tiles x 2, SW64; CSB: none, plain stores); dQ_b staging (NSTG x [64][32] f32)
+constexpr int O_X = O_DS + 2 * 16384, O_QS = O_X + (CSB ? 0 : 4 * XS);    // dK / dV staging (2 tiles x 2, SW64; CSB: none,
+                                                                          // plain stores); dQ_b staging (NSTG x [64][32] f32)
 #ifndef SPLITB
-#define SPLITB 0                         // 1: split mode (one sample / few items: the (item, query step) sequence cut evenly across the CTAs)
+#define SPLITB 0                         // 1: split mode (one sample / few items: the (item,
+                                         // query step) sequence cut evenly across the CTAs)
 #endif
 constexpr int NMAX = 256, PMAX = 600;                                      // split mode: samples, pieces of one CTA
 constexpr int O_BAR = O_QS + NSTG * 8192, O_PF = O_BAR + 1024, O_PL = O_PF + 4 * (NMAX + 4);
@@ -193,7 +199,8 @@ swa_gattn_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
   const uint32_t su = smem_u32(sm);
   Bars& B = *reinterpret_cast<Bars*>(sm + O_BAR);
   int* PF = reinterpret_cast<int*>(sm + O_PF);                             // split: step prefix over the samples [N + 1]
-  int4* PL = reinterpret_cast<int4*>(sm + O_PL);                           // split: this CTA's pieces {n, active item of the sample, t0, len}
+  int4* PL = reinterpret_cast<int4*>(sm + O_PL);                           // split: this CTA's pieces {n, active
+                                                                           // item of the sample, t0, len}
   constexpr bool SPL = SPLITB == 1;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int P = S / (2 * KM), QB = S / BQ;                                // items per head, query blocks per head
@@ -314,7 +321,7 @@ swa_gattn_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
 
   if (warp == 0 && MLI) {
     // ------------------------------------------------------------------------------------------------ TMA producer, multi-lane issue
-    // (r3-swa part 18): one thread issues about one TMA per ~600 clocks whatever the box, so a block's four loads (q, dO, LSE2, D) from
+    // One thread issues about one TMA per ~600 clocks whatever the box, so a block's four loads (q, dO, LSE2, D) from
     // one lane cost ~2400 clocks a block; lanes 0 - 3 issue one each (lane 0 waits and arms the barrier first)
     int g = 0, ai = 0;
     for (int li = 0; li < my_items; ++li) {
@@ -449,9 +456,9 @@ swa_gattn_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
       step(c);
     }
   } else if (warp == 2 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ dQ reducers: warp 2 + b, blocks G & 1 == b
-    // A block's bulk store / add is released (counter + staging buffer) at this warp's next block, BEFORE its counter poll: a release never
-    // waits on a poll (no waits-for cycle between CTAs), and the bulk group has two blocks to complete.
+    // ------------------------------------------------------------------------------------------------ dQ reducers: warp 2 + b, blocks G &
+    // 1 == b A block's bulk store / add is released (counter + staging buffer) at this warp's next block, BEFORE its counter poll: a
+    // release never waits on a poll (no waits-for cycle between CTAs), and the bulk group has two blocks to complete.
     const int wb = warp - 2;
     int* pend = nullptr;                                                   // a counter whose release waits for this lane's bulk group
     int pend_sb = 0;
@@ -544,7 +551,8 @@ swa_gattn_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
     }
     flush();
   } else {
-    // ------------------------------------------------------------------------------------------------ P^T / dS^T of tile w, one key row per thread
+    // ------------------------------------------------------------------------------------------------
+    // P^T / dS^T of tile w, one key row per thread
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     const float SC = scale * LOG2E;
@@ -762,7 +770,8 @@ swa_gattn_bwd_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
         }
         const uint32_t RS = rcv_stride(csn), kk = (uint32_t)w * 128u + r, own = kk * csn / 256u, rr = kk - row_start(own, csn);
         const uint32_t rb = mapa_u32(smem_u32(&B.rcv), cb + own);
-        const uint32_t dd = mapa_u32(su + O_RCV + (csr * 16u * RS + rr) * 16u, cb + own);   // chunk q at + q RS 16: a warp's rows = one contiguous run
+        const uint32_t dd = mapa_u32(su + O_RCV + (csr * 16u * RS + rr) * 16u, cb + own);   // chunk q at + q RS 16: a warp's
+                                                                                            // rows = one contiguous run
 #pragma unroll
         for (int q = 0; q < 8; ++q) st_async4(dd + (uint32_t)q * RS * 16u, kv[4 * q], kv[4 * q + 1], kv[4 * q + 2], kv[4 * q + 3], rb);
 #pragma unroll

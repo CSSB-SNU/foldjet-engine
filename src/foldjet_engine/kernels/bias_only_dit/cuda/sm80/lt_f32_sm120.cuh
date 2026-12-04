@@ -1,12 +1,16 @@
-// lt_f32_sm120.cuh -- the fp32 inference block's GEMMs on the RTX 5090 (MWE_SM120 build only) through cuBLASLt with an explicit, measured algorithm.
+// lt_f32_sm120.cuh -- the fp32 inference block's GEMMs on the RTX 5090
+// (MWE_SM120 build only) through cuBLASLt with an explicit, measured algorithm.
 //
-//   lt_mm32(a, w, out, cfg)   out[b] = a[b] w[b]^T (row-major fp32, TF32 tensor cores: CUBLAS_COMPUTE_32F_FAST_TF32 -- the arithmetic of at::mm under allow_tf32),
-//                             a [B, M, K] / [M, K], w [B, N, K] / [N, K], out [B, M, N] / [M, N] (a row-major view: any leading dimension); B > 1 a strided batch.
-//   lt_algos32(...)           the heuristic's candidates for a shape: the configurations a search (integrations/bias_only_dit_sm80.py, _LT_F32) measures.
+//   lt_mm32(a, w, out, cfg)   out[b] = a[b] w[b]^T (row-major fp32, TF32 tensor cores: CUBLAS_COMPUTE_32F_FAST_TF32 -- the arithmetic of
+//                             at::mm under allow_tf32),
+//                             a [B, M, K] / [M, K], w [B, N, K] / [N, K], out [B, M, N] / [M, N] (a row-major view: any leading dimension);
+//                             B > 1 a strided batch.
+//   lt_algos32(...)           the heuristic's candidates for a shape: the configurations a search (integrations/bias_only_dit_sm80.py,
+//                             _LT_F32) measures.
 //
-// cuBLAS's own pick for these shapes leaves most of a last wave of the 170 SMs idle (M 3840 x N 768: 180 tiles of 128 x 128) or takes a 16-deep K-block where a
-// 32-deep one runs faster; the table names the (algorithm, tile, stages, split-K, reduction, swizzle, custom option) that measured fastest per shape. An algorithm
-// this cuBLAS does not accept is an error (never a silent fallback).
+// cuBLAS's own pick for these shapes leaves most of a last wave of the 170 SMs idle (M 3840 x N 768: 180 tiles of 128 x 128) or takes a
+// 16-deep K-block where a 32-deep one runs faster; the table names the (algorithm, tile, stages, split-K, reduction, swizzle, custom
+// option) that measured fastest per shape. An algorithm this cuBLAS does not accept is an error (never a silent fallback).
 #pragma once
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -30,7 +34,8 @@ struct Plan {
   size_t ws = 0;
 };
 
-// the row-major C [M, N] = A [M, K] W [N, K]^T is, column-major, C^T (N x M, ld ldc) = op(W^T) A^T with W^T (K x N, ld K) transposed and A^T (K x M, ld K) as is
+// the row-major C [M, N] = A [M, K] W [N, K]^T is, column-major, C^T (N x M, ld
+// ldc) = op(W^T) A^T with W^T (K x N, ld K) transposed and A^T (K x M, ld K) as is
 inline bool layouts(Plan& p, int64_t B, int64_t M, int64_t N, int64_t K, int64_t ldc) {
   const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
   if (cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F_FAST_TF32, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
@@ -149,9 +154,9 @@ inline std::vector<std::vector<int64_t>> algos(at::Tensor a, at::Tensor w, at::T
   return outv;
 }
 
-// ---- the general form (the bf16 / master training's GEMMs): out [M, N] (row-major, any leading dimension) = op(a) op(b), a / b contiguous 2-D of one
-// dtype (bf16: fp32 accumulation, CUBLAS_COMPUTE_32F; fp32: TF32), op = transpose when ta / tb; out bf16 or fp32 (bf16 operands) -- the arithmetic of
-// at::mm (and of an fp32-output mm of bf16 operands: one rounding of the fp32 accumulator).
+// ---- the general form (the bf16 / master training's GEMMs): out [M, N] (row-major, any leading dimension) = op(a) op(b), a / b contiguous
+// 2-D of one dtype (bf16: fp32 accumulation, CUBLAS_COMPUTE_32F; fp32: TF32), op = transpose when ta / tb; out bf16 or fp32 (bf16 operands)
+// -- the arithmetic of at::mm (and of an fp32-output mm of bf16 operands: one rounding of the fp32 accumulator).
 struct GPlan {
   bool ok = false;
   cublasLtMatmulDesc_t op = nullptr;

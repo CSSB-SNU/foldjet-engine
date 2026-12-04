@@ -1,15 +1,20 @@
-// relpos_sm80.cuh -- the backward of the ProteinMPNN relative-position embedding on A100 (sm_80): one gradient row per EDGE reduced into a [buckets, 16] table (and the same rows into the bias).
+// relpos_sm80.cuh -- the backward of the ProteinMPNN relative-position embedding on A100 (sm_80):
+// one gradient row per EDGE reduced into a [buckets, 16] table (and the same rows into the bias).
 //
 //   grad_table[b, :] = sum_{edges e: bucket[e] = b} grad[e, :]          grad_bias[:] = sum_e grad[e, :]
 //
-// At B = 16, T = 8192, K = 48 that is 6.3 M rows into 66, a third of them into the two clamp buckets: an atomic-per-element scatter (or F.embedding's sort-and-segment backward) is 5-30 ms.
-// Here the scatter is a MATMUL against the one-hot of the bucket index, on the tensor cores: per 16 edges, mma.m16n8k16 with A = onehot^T [80 bucket rows x 16 edges] (exact 0 / 1 in bf16),
-// B = the 16 x 16 gradient tile (bf16 gradients are exact operands; an fp32 gradient is split into three bf16 pieces hi + mid + lo = the fp32 value exactly: three mma), fp32 accumulation.
-// The bias gradient rides in the table's last row (row 79 of the padded 80: all-ones A), so it costs nothing extra.  Buckets 0 .. 78 are served (the shipped table is 66).
+// At B = 16, T = 8192, K = 48 that is 6.3 M rows into 66, a third of them into the two clamp buckets: an atomic-per-element scatter (or
+// F.embedding's sort-and-segment backward) is 5-30 ms. Here the scatter is a MATMUL against the one-hot of the bucket index, on the tensor
+// cores: per 16 edges, mma.m16n8k16 with A = onehot^T [80 bucket rows x 16 edges] (exact 0 / 1 in bf16), B = the 16 x 16 gradient tile
+// (bf16 gradients are exact operands; an fp32 gradient is split into three bf16 pieces hi + mid + lo = the fp32 value exactly: three mma),
+// fp32 accumulation. The bias gradient rides in the table's last row (row 79 of the padded 80:
+// all-ones A), so it costs nothing extra.  Buckets 0 .. 78 are served (the shipped table is 66).
 //
-// Deterministic by construction: every warp owns a contiguous chunk of 16-row steps and accumulates it in registers (the order inside a warp is fixed), the warps of a CTA are summed in warp order,
-// the CTAs' partial tables in CTA order by a second tiny kernel: no atomics, so the gradient is bit-for-bit reproducible (the same property of the Triton kernel's fixed-order partial sum).
-// Each warp streams its rows through a 4-stage cp.async ring (the gradient tile and the 16 int64 bucket ids per step) -- the kernel is a pure HBM stream: 40 B / edge for bf16.
+// Deterministic by construction: every warp owns a contiguous chunk of 16-row steps and accumulates it in registers (the order inside a
+// warp is fixed), the warps of a CTA are summed in warp order, the CTAs' partial tables in CTA order by a second tiny kernel: no atomics,
+// so the gradient is bit-for-bit reproducible (the same property of the Triton kernel's fixed-order partial sum). Each warp streams its
+// rows through a 4-stage cp.async ring (the gradient tile and the 16 int64
+// bucket ids per step) -- the kernel is a pure HBM stream: 40 B / edge for bf16.
 #pragma once
 #include "mpnn_common.cuh"
 
@@ -30,14 +35,16 @@ struct RelposParams {
 template <bool F32>
 struct RelposCfg {
   static constexpr int NW = 8, NTHR = NW * 32, NSTG = 4, MINB = 3;
-  static constexpr int GBYTES = F32 ? 16 * 80 : 16 * 32;           // the gradient tile of one 16-row step: fp32 rows are padded to 80 B (conflict-free fragment reads)
+  static constexpr int GBYTES = F32 ? 16 * 80 : 16 * 32;           // the gradient tile of one 16-row step: fp32 rows
+                                                                   // are padded to 80 B (conflict-free fragment reads)
   static constexpr int STAGE = GBYTES + 128;                        // + 16 int64 bucket ids
   static constexpr int RING = NW * NSTG * STAGE;
   static constexpr int TAB = NW * RP_TAB * 4;                       // the warps' tables of the CTA combine
   static constexpr int SMEM = RING > TAB ? RING : TAB;
 };
 
-// bf16 tile: 16 rows x 32 B, granule g (16 B) of row r at granule g ^ ((r >> 2) & 1) -- the eight rows of an ldmatrix matrix hit eight distinct bank groups
+// bf16 tile: 16 rows x 32 B, granule g (16 B) of row r at granule g ^ ((r >> 2)
+// & 1) -- the eight rows of an ldmatrix matrix hit eight distinct bank groups
 DEVI uint32_t rp_swz(uint32_t row, uint32_t g) { return row * 32u + ((g ^ ((row >> 2) & 1u)) << 4); }
 
 template <bool F32>
@@ -57,7 +64,8 @@ __global__ void __launch_bounds__(RelposCfg<F32>::NTHR, RelposCfg<F32>::MINB) re
   for (int mt = 0; mt < 5; ++mt)
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) { acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f; }
-  const uint32_t ones = (g8 == 7) ? 0x3F803F80u : 0u;           // row 79 of the table (m-tile 4, the upper half of the lane group g8 = 7): every edge belongs to it
+  const uint32_t ones = (g8 == 7) ? 0x3F803F80u : 0u;           // row 79 of the table (m-tile 4, the upper half of
+                                                                // the lane group g8 = 7): every edge belongs to it
 
   auto issue = [&](int64_t step, int stage) {
     const uint32_t st = ring + stage * C::STAGE;
@@ -66,7 +74,8 @@ __global__ void __launch_bounds__(RelposCfg<F32>::NTHR, RelposCfg<F32>::MINB) re
       const int r = lane >> 1, h = lane & 1;
       const bool ok = row0 + r < p.rows;
       cp_async16(st + rp_swz(r, h), reinterpret_cast<const bf*>(p.grad) + (ok ? (row0 + r) * 16 + h * 8 : 0), ok ? 16 : 0);
-    } else {                                                      // 1 KB = 64 chunks: lane and lane + 32 -> (row, quarter), rows padded to 80 B
+    } else {                                                      // 1 KB = 64 chunks: lane and lane + 32
+                                                                  // -> (row, quarter), rows padded to 80 B
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const int c = lane + 32 * i, r = c >> 2, qd = c & 3;
@@ -91,10 +100,12 @@ __global__ void __launch_bounds__(RelposCfg<F32>::NTHR, RelposCfg<F32>::MINB) re
     cp_async_wait<C::NSTG - 2>();
     __syncwarp();
     const uint32_t st = ring + (int)(i % C::NSTG) * C::STAGE;
-    // ---- consume the stage: the B fragments of the gradient tile (2 n8 tiles of 8 channels) and this lane's four bucket ids (rows 2 q4, 2 q4 + 1, 2 q4 + 8, 2 q4 + 9)
+    // ---- consume the stage: the B fragments of the gradient tile (2 n8 tiles of 8
+    // channels) and this lane's four bucket ids (rows 2 q4, 2 q4 + 1, 2 q4 + 8, 2 q4 + 9)
     uint32_t bp[3][2][2];                                         // fp32: [piece hi / mid / lo][n tile][b0, b1]; bf16 uses bfr
     uint32_t bfr[4];
-    float fv[2][4];                                               // fp32: rows 2 q4 and 2 q4 + 1 (+ 8) of channel g8 (+ 8 for the second n tile)
+    float fv[2][4];                                               // fp32: rows 2 q4 and 2 q4 + 1 (+ 8) of
+                                                                  // channel g8 (+ 8 for the second n tile)
     if constexpr (!F32) {
       const int mi = lane >> 3, row = 8 * (mi & 1) + (lane & 7);
       ldsm_x4_t(bfr, st + rp_swz(row, mi >> 1));

@@ -7,7 +7,7 @@
 // elements) with a barrier each so the products start as the data lands, runs [a | b] = xn [Wa_j; Wb_j]^T (M 128, N 2 CH) into tensor
 // memory, and writes h = silu(a) b (and, with save, a and b for the backward). The K-blocks go through a ring where the whole K does not
 // fit shared memory (D 768, fp32).
-// SK > 1 (round 3): the per-CTA operand intake bounds this kernel at a few tiles (every CTA takes the tile's whole xn beside its weight
+// SK > 1: the per-CTA operand intake bounds this kernel at a few tiles (every CTA takes the tile's whole xn beside its weight
 // chunk: 590 KB at D 768 fp32 with CH 32), so CTA k of a cluster takes K slice k and the fp32 partials of [a | b] meet in distributed
 // shared memory as tsx_squeeze.cu's: CTA o owns units [o CH / SK, (o + 1) CH / SK) of the chunk, every CTA stores the other owners'
 // columns into their shared memory (st.async completing on the owner's barrier) and each owner adds the SK partials in rank order
@@ -35,14 +35,16 @@ using namespace s100;
 #define SK 1
 #endif
 #ifndef H16
-#define H16 0                                                   // round 3 part 4: fp32 activations on the fp16 tensor cores (inference)
+#define H16 0                                                   // fp32 activations on the fp16 tensor cores (inference)
 #endif
 static_assert(!(H16 && F32), "H16 is its own operand type");
 #ifndef FOLD
-#define FOLD 0                                                  // N1: the LayerNorm folded into the expand (bf16 inference, SK 1): raw x as A, W gamma as B, K16 correction MMA, statistics in the epilogue warps
+#define FOLD 0                                                  // N1: the LayerNorm folded into the expand (bf16 inference, SK 1): raw x
+                                                                // as A, W gamma as B, K16 correction MMA, statistics in the epilogue warps
 #endif
 #ifndef CHM
-#define CHM 1                                                   // part 17: partials received chunk-major (512-B runs per warp store); 0: row-major swizzled
+#define CHM 1                                                   // partials received chunk-major (512-B
+                                                                // runs per warp store); 0: row-major swizzled
 #endif
 #if CHM
 #define RXO(i) chm16((uint32_t)(i), (uint32_t)r)
@@ -50,14 +52,20 @@ static_assert(!(H16 && F32), "H16 is its own operand type");
 #define RXO(i) swz16((uint32_t)(r * (W_ / 2) + (i)))
 #endif
 #ifndef SIGNEW
-#define SIGNEW (!F32 && !H16)                                                // N9: the epilogue's SwiGLU on packed pairs, the sigmoid's MUFU share moved to the FMA pipe (sigmoid_z2 modes per pair position)
+#define SIGNEW (!F32 && !H16)                                                // N9: the epilogue's SwiGLU on packed pairs,
+                                                                             // the sigmoid's MUFU share moved to the FMA
+                                                                             // pipe (sigmoid_z2 modes per pair position)
 #endif
 #ifndef SIGPAT
-#define SIGPAT 0xFF                                             // 2 bits per pair position (mod 4): 0 kit (2 MUFU an element), 1 Newton reciprocal, 2 polynomial exponential (both 1 MUFU, FMA pipe: A/B slower or equal), 3 one-MUFU tanh sigmoid (default: bf16 builds; the TR_SIG 1 / SIGT 1 form)
+#define SIGPAT 0xFF                                             // 2 bits per pair position (mod 4): 0 kit (2 MUFU an element),
+                                                                // 1 Newton reciprocal, 2 polynomial exponential (both 1 MUFU,
+                                                                // FMA pipe: A/B slower or equal), 3 one-MUFU tanh sigmoid
+                                                                // (default: bf16 builds; the TR_SIG 1 / SIGT 1 form)
 #endif
 template <bool SC> DEVI f2 swiglu_pair(f2 a, f2 b, f2 cz, f2 ca, f2 ch, f2 cb, int mode) {
   if (SIGPAT == 0xFF) {
-    // all pairs on the tanh sigmoid: ah = a sc / 2 is the tanh argument, a sigmoid(a sc) = ah (1 + tanh(ah)): three packed ops and the MUFU pair (cb = the scale of b)
+    // all pairs on the tanh sigmoid: ah = a sc / 2 is the tanh argument, a sigmoid(a sc)
+    // = ah (1 + tanh(ah)): three packed ops and the MUFU pair (cb = the scale of b)
     const f2 ah = mul2(a, ch);
     const f2 u = fma2(ah, mk2(tanhf_approx(lo2(ah)), tanhf_approx(hi2(ah))), ah);
     return mul2(u, SC ? mul2(b, cb) : b);
@@ -74,10 +82,13 @@ static_assert(SK == 1 || W_ == 16 || W_ == 32, "owner column groups of 16 or 32 
 constexpr int KBT = ROWS * 128;                                // one [128 rows] K-block of xn, 16 KB
 constexpr int WKB = 2 * CH * 128;                              // one K-block of [Wa_j; Wb_j]: 2 CH rows x 128 B
 constexpr int RED = SK > 1 ? SK * ROWS * 2 * W_ * 4 : 0;       // partials received from the other ranks: [SK][128][a W | b W] fp32
-constexpr int ZP = 2 * CH * 16 > 2048 ? 2 * CH * 16 : 2048;       // FOLD: the zero plane covers the B operand's 2 CH / 8 row groups (128 B each)
-constexpr int FEX = FOLD ? 2 * CH * 16 + 2048 + ZP + 512 + 2048 : 0;   // FOLD: B correction plane, A plane, zero plane, rstd, statistics exchange
+constexpr int ZP = 2 * CH * 16 > 2048 ? 2 * CH * 16 : 2048;       // FOLD: the zero plane covers the B
+                                                                  // operand's 2 CH / 8 row groups (128 B each)
+constexpr int FEX = FOLD ? 2 * CH * 16 + 2048 + ZP + 512 + 2048 : 0;   // FOLD: B correction plane, A plane,
+                                                                       // zero plane, rstd, statistics exchange
 constexpr int CAP0 = (232448 - 1024 - RED - FEX) / (KBT + WKB);
-// XD (FOLD where the K-blocks of x + weights do not fit as one ring, 128-unit chunks): the whole x tile stays resident (its K-blocks have their own barriers), the weights have a ring of their own
+// XD (FOLD where the K-blocks of x + weights do not fit as one ring, 128-unit chunks): the whole x
+// tile stays resident (its K-blocks have their own barriers), the weights have a ring of their own
 constexpr bool XD = FOLD && NKB > CAP0;
 constexpr int CAPD = (232448 - 1024 - RED - FEX - NKB * KBT) / WKB;
 constexpr int CAP = XD ? CAPD : CAP0;
@@ -120,7 +131,8 @@ template <int N> DEVI void tld(uint32_t taddr, uint32_t (&r)[N]) {
   if constexpr (N == 32) tmem_ld32(taddr, r); else tmem_ld16(taddr, r);
 }
 
-// no-swizzle K-major UMMA descriptor: core matrices of 8 rows x 16 B, LBO = distance of the K-adjacent core matrix, SBO = distance of the next 8-row group
+// no-swizzle K-major UMMA descriptor: core matrices of 8 rows x 16 B, LBO =
+// distance of the K-adjacent core matrix, SBO = distance of the next 8-row group
 DEVI uint64_t desc_none(uint32_t saddr, uint32_t lbo, uint32_t sbo) {
   return (uint64_t)((saddr >> 4) & 0x3FFFu) | ((uint64_t)((lbo >> 4) & 0x3FFFu) << 16) | ((uint64_t)((sbo >> 4) & 0x3FFFu) << 32) | ((uint64_t)1 << 46);
 }
@@ -176,7 +188,8 @@ transition_sx_expand(const __grid_constant__ CUtensorMap mxn, const __grid_const
     fence_proxy_async();
     prefetch_map(&mxn); prefetch_map(&mwa); prefetch_map(&mwb);
 #if FOLD
-    mbar_expect_tx(&B.aug_b_full, 2 * CH * 16);                // the u / v correction rows of this chunk's Wa and Wb units (a prep form, cached with the weights)
+    mbar_expect_tx(&B.aug_b_full, 2 * CH * 16);                // the u / v correction rows of this chunk's Wa and
+                                                               // Wb units (a prep form, cached with the weights)
     bulk_g2s(su + O_BP, aug + (size_t)h0 * 16, CH * 16, &B.aug_b_full);
     bulk_g2s(su + O_BP + CH * 16, aug + (size_t)(H_ + h0) * 16, CH * 16, &B.aug_b_full);
 #endif
@@ -189,7 +202,8 @@ transition_sx_expand(const __grid_constant__ CUtensorMap mxn, const __grid_const
   }
   if (warp == 2) { tmem_alloc(smem_u32(&B.tmem), TCOLS); tmem_relinquish(); }
 #if FOLD
-  if (tid < ZP / 16) *reinterpret_cast<uint4*>(sm + O_AZ + tid * 16) = make_uint4(0, 0, 0, 0);   // the zero plane (K 8 .. 15) of both operands
+  if (tid < ZP / 16) *reinterpret_cast<uint4*>(sm + O_AZ + tid * 16) = make_uint4(0, 0, 0, 0);   // the zero plane (K 8 ..
+                                                                                                 // 15) of both operands
   fence_proxy_async();
 #endif
   tc_fence_before();
@@ -263,9 +277,9 @@ transition_sx_expand(const __grid_constant__ CUtensorMap mxn, const __grid_const
     constexpr int EC = HC > 32 ? 32 : HC;                      // units per step (CH 128: two steps of 32)
     constexpr int NW = F32 ? EC : EC / 2;                      // 32-bit words of a thread's row segment
 #if FOLD
-    // statistics of row r from the raw x tile in shared memory as its K-blocks land: shifted single pass (shift = the row's first element: sum (x - s),
-    // sum (x - s)^2), the two halves of the K-blocks on warps 4-7 / 8-11, exchanged through shared memory; the first half also writes the A plane
-    // [-mean_hi -mean_hi -mean_lo q_hi q_hi q_lo 0 0] (q = 1 / rstd) and rstd
+    // statistics of row r from the raw x tile in shared memory as its K-blocks land: shifted single pass (shift = the row's first element:
+    // sum (x - s), sum (x - s)^2), the two halves of the K-blocks on warps 4-7 / 8-11, exchanged through shared memory; the first half also
+    // writes the A plane [-mean_hi -mean_hi -mean_lo q_hi q_hi q_lo 0 0] (q = 1 / rstd) and rstd
     float rs;
     {
       const uint32_t xb = su + O_X;

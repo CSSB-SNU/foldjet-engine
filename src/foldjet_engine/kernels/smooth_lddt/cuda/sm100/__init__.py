@@ -22,7 +22,7 @@ FULL_SMEM = 110 * 1024  # whole-structure kernels need N * 32 B of shared memory
 FULL_SMEM_SM120 = 98 * 1024  # RTX 5090: 99 KB a block at most, static shared memory (the CTA reduction) included (N <= 3136 atoms)
 FORCE_TILE = False  # tests set it to compare the tile kernel with the whole-structure one
 PREP4 = True  # B200: slddt_prep4 (four threads a row) while the prep grid B * NB^2 has at most PREP4_FILL CTAs per SM, else slddt_prep
-#: measured 2026-11-17 (module, A1, graphs + L2 flush; eval / train us, prep vs prep4): N1024 57.2 / 53.1, 83.8 / 79.7; N2048 53.1 / 51.1,
+#: measured (module, A1, graphs + L2 flush; eval / train us, prep vs prep4): N1024 57.2 / 53.1, 83.8 / 79.7; N2048 53.1 / 51.1,
 #: 77.7 / 74.8; N3072 equal; N4096 equal; N6144 96.1 / 104.4; N8192 129.0 / 137.1 (prep outputs bitwise equal)
 PREP4_FILL = 4
 
@@ -55,7 +55,7 @@ def _split(x: torch.Tensor, n_augment_batch: int, nb: int) -> int:
     if arch not in ("sm_90a", "sm_80", "sm_120a", "sm_100a"):
         return 1
     ctas = n_augment_batch * nb
-    # the RTX 5090 (170 SMs) and the B200 (148 SMs) take the A100's fill. B200 2026-11-16 (graph replay, A1 / A5 x N1024 - N8192, eval and
+    # the RTX 5090 (170 SMs) and the B200 (148 SMs) take the A100's fill. B200 (graph replay, A1 / A5 x N1024 - N8192, eval and
     # train): the split launches 1.6-3.6x the whole-structure / unsplit tile kernels; this KS is the best measured or within 3 %
     fill = SPLIT_FILL if arch == "sm_90a" else SPLIT_FILL_SM80
     return max(1, min(nb, -(-fill * num_sms(_dev(x)) // ctas)))

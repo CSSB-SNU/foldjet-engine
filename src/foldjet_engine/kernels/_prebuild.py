@@ -60,7 +60,7 @@ from foldjet_engine.kernels import _nvcc
 
 KERNELS = Path(__file__).resolve().parent
 
-#: Peak resident memory of one build, GB: the worst single artifact measured on the H100 prebuild (2026-11-09: 4.2 GB, a
+#: Peak resident memory of one build, GB: the worst single artifact measured on the H100 prebuild (4.2 GB, a
 #: cuBLASDx transition extension; CUTLASS triangle-attention and TriMul cubins stay under 3 GB) plus margin.
 PEAK_GB = 5.0
 
@@ -624,7 +624,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["FOLDJET_ENGINE_BUILD_ARCH"] = "sm120"
     elif t.arch == "sm100":  # B200: the sm_80 builders it reuses (ProteinMPNN) compile for sm_100a under <name>_sm100 on any build host
         os.environ["FOLDJET_ENGINE_BUILD_ARCH"] = "sm100"
-    elif t.arch in ("sm80", "sm90"):  # builders that pick a variant by the device (pair_embed_geom sm80/: the A100 vs the H100 gt2 build) plan the target on a GPU-less host
+    # builders that pick a variant by the device (pair_embed_geom sm80/: the A100 vs the H100 gt2 build) plan the target on a GPU-less host
+    elif t.arch in ("sm80", "sm90"):
         os.environ["FOLDJET_ENGINE_BUILD_ARCH"] = t.arch
     if args.cutlass:
         os.environ["CUTLASS_PATH"] = args.cutlass

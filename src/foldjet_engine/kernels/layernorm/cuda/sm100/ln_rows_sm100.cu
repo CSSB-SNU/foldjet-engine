@@ -206,7 +206,7 @@ __global__ void __launch_bounds__(WARPS * 32) fwd_direct(const T* __restrict__ x
   }
 }
 
-// The lean non-persistent forward (``ctas`` -1, 2026-11-17 round 6): one-warp CTAs of RPT rows a thread, every row load issued first,
+// The lean non-persistent forward (``ctas`` -1): one-warp CTAs of RPT rows a thread, every row load issued first,
 // the affine values read at use (one 16-byte chunk a time, L1-resident) instead of held in registers, and a launch bound asking for
 // the whole SM (2048 threads): the HBM-bound pair-stream forwards keep more bytes in flight (measured, docs/b200/transition.md round 6:
 // bf16 [4194304, 128] 349 -> 329 us, Triton 321; the plain copy of the same bytes 316).
@@ -215,7 +215,7 @@ __global__ void __launch_bounds__(LW * 32, 2048 / (LW * 32)) fwd_lean(const T* _
                                                    int bbf, T* __restrict__ y, float* __restrict__ mo, float* __restrict__ ro, int64_t M,
                                                    int N, float eps) {
   static_assert(TPR <= 32, "sub-warp rows");
-  constexpr int RPC = LW * 32 / TPR, RT = RPC * RPT;  // LW 4 (round 8): four-warp CTAs, 16 a SM (one-warp CTAs stop at 32 a SM)
+  constexpr int RPC = LW * 32 / TPR, RT = RPC * RPT;  // LW 4: four-warp CTAs, 16 a SM (one-warp CTAs stop at 32 a SM)
   const int r_in = threadIdx.x / TPR, lane = threadIdx.x % TPR;
   const float inv_n = 1.f / float(N);
   const int64_t t = blockIdx.x;
@@ -279,7 +279,7 @@ __global__ void __launch_bounds__(LW * 32, 2048 / (LW * 32)) fwd_lean(const T* _
   }
 }
 
-// PF (round 8): the next tile's x / dy / statistics in flight while the current one is reduced (Triton's two-stage schedule) -- measured
+// PF: the next tile's x / dy / statistics in flight while the current one is reduced (Triton's two-stage schedule) -- measured
 // slower on every launch of bf16 [589824 / 262144, 256] (best 300.8 / 145.3 us against 270.1 / 130.8 without), so no dispatch builds it.
 template <typename T, int TPR, int CH, int VEC, bool RMS, int RPT, int WARPS, bool PDL = false, bool FUSE = false, bool PF = false>
 __global__ void __launch_bounds__(WARPS * 32) bwd(const T* __restrict__ dy, const T* __restrict__ x, const void* __restrict__ w, int wbf,
@@ -601,7 +601,7 @@ std::vector<torch::Tensor> ln_rows_bwd(torch::Tensor dy, torch::Tensor x, torch:
   const int64_t rt = int64_t(warps) * 32 / tpr * rpt;
   const int64_t tiles = (M + rt - 1) / rt, cap = int64_t(mwln::num_sms()) * ctas;
   const int grid = int(std::max<int64_t>(1, tiles < cap ? tiles : cap));
-  // fused (round 8): column CTAs after the dx CTAs sum dw / db (mwln::col_role), no partial rows, no column-pass launch
+  // fused: column CTAs after the dx CTAs sum dw / db (mwln::col_role), no partial rows, no column-pass launch
   // fk: the cluster size of the column CTAs (0: not fused); set_fuse overrides it (A/B)
   const int64_t kt = mwln::fuse_max_rows() < 0 ? fk : M <= mwln::fuse_max_rows() ? mwln::fuse_k() : 0;
   const bool fuse = wgrad && M > 0 && kt > 0 && mwln::pdl_on(false, M * N * int64_t(x.element_size())) &&
@@ -693,7 +693,7 @@ std::vector<torch::Tensor> ln_skew_bwd(torch::Tensor dy, torch::Tensor x, torch:
   if (w.numel() && !w.is_contiguous()) w = w.contiguous();
   const int wbf = w.numel() && w.scalar_type() == torch::kBFloat16;
   const int grid = mwln::skew::grid_for(M, warps * 32 / tpr, ctas, V);
-  // fused (round 8): column CTAs after the dx CTAs sum dw / db (mwln::col_role), no partial rows, no column-pass launch
+  // fused: column CTAs after the dx CTAs sum dw / db (mwln::col_role), no partial rows, no column-pass launch
   // fk: the cluster size of the column CTAs (0: not fused); set_fuse overrides it (A/B)
   const int64_t kt = mwln::fuse_max_rows() < 0 ? fk : M <= mwln::fuse_max_rows() ? mwln::fuse_k() : 0;
   const bool fuse = wgrad && M > 0 && kt > 0 && mwln::pdl_on(false, M * N * int64_t(x.element_size()));

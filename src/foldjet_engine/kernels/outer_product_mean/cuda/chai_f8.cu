@@ -1,7 +1,8 @@
 // chai_f8.cu -- EXPERIMENTAL (engine 3.0.x line, opt-in, default off): the operand pass of Chai-1's grouped OuterProductMean on e4m3
-// (docs/fp8.md "Chai-1 grouped OPM").  a, b [G, S, W] bf16 (the prologue's group-major layout, rows s, W = N * 8) -> out [G, W, S] e4m3 = round(a * inv):
-// the K = S axis contiguous, the form torch._scaled_mm / cuBLASLt takes (TN, both operands K-major) for the batched product O[g] = a_g^T b_g.
-// A static scale (`inv`, a power of two from the weights: opm_fp8.bound_scales) -- the cast cannot saturate, the satfinite flag is a safeguard only.
+// (docs/fp8.md "Chai-1 grouped OPM").  a, b [G, S, W] bf16 (the prologue's group-major layout, rows s, W = N * 8) -> out [G, W, S] e4m3 =
+// round(a * inv): the K = S axis contiguous, the form torch._scaled_mm / cuBLASLt takes (TN, both operands K-major) for the batched product
+// O[g] = a_g^T b_g. A static scale (`inv`, a power of two from the weights: opm_fp8.bound_scales) -- the cast cannot saturate, the
+// satfinite flag is a safeguard only.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

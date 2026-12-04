@@ -1,15 +1,20 @@
-// qkvg_bwd_sm80.cuh -- the backward of the first stage of the SWA atom DiT block (adaLN-modulated RMSNorm, the projections q | k | v | g, per-head RMS norm and RoPE of q and k), A100 / sm_80:
-// the twin of the Triton ``_swa_qkvg_bwd_kernel`` with its rounding points.  For a row (rn = round to bf16, all else fp32):
+// qkvg_bwd_sm80.cuh -- the backward of the first stage of the SWA atom DiT block (adaLN-modulated RMSNorm, the projections q | k | v | g,
+// per-head RMS norm and RoPE of q and k), A100 / sm_80: the twin of the Triton ``_swa_qkvg_bwd_kernel`` with its rounding points.  For a
+// row (rn = round to bf16, all else fp32):
 //
-//   q, k:   dP_q = rn(head_rms_bwd(p_q, unrope(dQ)))      p_q = the saved rounded pre-norm projection, head_rms_bwd(p, d) = r (d - yh mean_D(d yh)), yh = p r, r = 1 / sqrt(mean_D(p^2) + qk_eps)
+//   q, k:   dP_q = rn(head_rms_bwd(p_q, unrope(dQ)))      p_q = the saved rounded pre-norm projection, head_rms_bwd(p, d) = r (d - yh
+//                                                         mean_D(d yh)), yh = p r, r = 1 / sqrt(mean_D(p^2) + qk_eps)
 //   v, g:   dP_v = dV, dP_g = dG (already bf16)
-//   dx = dP W (W = Wqkv | Wg stacked, K = 512)                                       -> dP is stored too (the dW operand of the weight-gradient GEMMs)
-//   xh = q rstd (q: the block input, rstd = 1 / sqrt(mean(q^2) + eps)):  d scale_a = dx xh, d shift_a = dx                -> dmod columns 128 .. 255 | 0 .. 127
+//   dx = dP W (W = Wqkv | Wg stacked, K = 512)                                       -> dP is stored too (the dW operand of the
+//                                                                                    weight-gradient GEMMs)
+//   xh = q rstd (q: the block input, rstd = 1 / sqrt(mean(q^2) + eps)):  d scale_a = dx xh, d shift_a = dx
+//     -> dmod columns 128 .. 255 | 0 .. 127
 //   dq = rn(dq1 + rstd (dxh - xh mean(dxh xh))),  dxh = dx (1 + scale_a)
 //
-// The structure of ``ffn_bwd_dy_kernel``: Wt = (Wqkv | Wg)^T [128 input channels][512 outputs] stays in shared memory in the f1 row order, one warp per 16-row tile (tiles dealt round-robin, see
-// ``bwd_rows_sm80.cuh`` for the two tilings), K in 16 blocks of 32 (q | k | v | g, 4 heads each) whose A fragments are produced on the registers: a thread holds the 8 channels 8 q4 .. 8 q4 + 7 of a head,
-// so the head norm is a quad reduction, the RoPE partner d +- 16 is the lane two over, and its 16-byte loads of the head-major dQ / dK / dV are contiguous.
+// The structure of ``ffn_bwd_dy_kernel``: Wt = (Wqkv | Wg)^T [128 input channels][512 outputs] stays in shared memory in the f1 row order,
+// one warp per 16-row tile (tiles dealt round-robin, see ``bwd_rows_sm80.cuh`` for the two tilings), K in 16 blocks of 32 (q | k | v | g, 4
+// heads each) whose A fragments are produced on the registers: a thread holds the 8 channels 8 q4 .. 8 q4 + 7 of a head, so the head norm
+// is a quad reduction, the RoPE partner d +- 16 is the lane two over, and its 16-byte loads of the head-major dQ / dK / dV are contiguous.
 #pragma once
 #include "adaln_bwd_sm80.cuh"
 #include "ffn_bwd_sm80.cuh"      // wut_off, qf_channel, rn
@@ -26,7 +31,8 @@ struct QkvgBwdParams {
   const float *cos, *sin;                            // [B S][16]
   const __nv_bfloat16* wt;                           // [128][512] = (Wqkv | Wg)^T
   __nv_bfloat16 *dq, *dp;                            // [M][128], [M][512]
-  float* dmod;                                       // MODE_SINGLE: [B S][768]; MODE_HOIST: [nblk][B S][768].  Columns 0 .. 255 are d shift_a | d scale_a
+  float* dmod;                                       // MODE_SINGLE: [B S][768]; MODE_HOIST: [nblk][B
+                                                     // S][768].  Columns 0 .. 255 are d shift_a | d scale_a
   int M, S, B;
   float eps, qk_eps;
 };
@@ -44,7 +50,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) qkvg_bwd_kernel(const QkvgBwdParam
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sw = smem_u32(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
-  const int slot = warp / G::NS, nsp = warp % G::NS;             // the tile of the CTA's NW and this warp's share of its n tiles (ns_gather)
+  const int slot = warp / G::NS, nsp = warp % G::NS;             // the tile of the CTA's NW and this
+                                                                 // warp's share of its n tiles (ns_gather)
   const int kb0 = G::KS ? nsp * (16 / G::NS) : 0, kb1 = G::KS ? kb0 + 16 / G::NS : 16;   // the K blocks of this warp (the K split)
 
   for (int i = tid; i < 128 * 64; i += G::NTHR) cp_async16(sw + wut_off(i >> 6, i & 63), p.wt + (size_t)qf_channel(i >> 6) * 512 + (i & 63) * 8);
@@ -52,7 +59,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) qkvg_bwd_kernel(const QkvgBwdParam
   cp_async_wait<0>();
   __syncthreads();
 
-  const uint32_t wlane = g8 * 1024u + q4 * 16u, gpar = g8 & 1u;    // the B fragment of output block kb (32 outputs) in row g8 of a group of 8 rows is at wlane + 64 (kb ^ gpar)
+  const uint32_t wlane = g8 * 1024u + q4 * 16u, gpar = g8 & 1u;    // the B fragment of output block kb (32 outputs) in row
+                                                                   // g8 of a group of 8 rows is at wlane + 64 (kb ^ gpar)
 
   const int ntile = bwd_ntile<MODE>(p.M, p.S, p.B);
   for (int base = blockIdx.x * G::NW; base < ntile; base += G::NW * gridDim.x) {
@@ -75,8 +83,9 @@ __global__ void __launch_bounds__(G::NTHR, 1) qkvg_bwd_kernel(const QkvgBwdParam
 #pragma unroll
       for (int j = 0; j < 4; ++j) { acc[gq][j][0] = acc[gq][j][1] = acc[gq][j][2] = acc[gq][j][3] = 0.f; }
 
-    // ---- dx = dP W, one block of 32 outputs (a head of q, k, v or g) at a time: its dP (8 channels per thread and row) is produced, stored and multiplied.  The loads of a block (the gradient slice
-    // and, for q and k, the saved projection) are requested one block ahead.
+    // ---- dx = dP W, one block of 32 outputs (a head of q, k, v or g) at a time: its dP (8 channels per thread and row) is produced,
+    // stored and multiplied.  The loads of a block (the gradient slice and, for q and k, the saved projection) are requested one block
+    // ahead.
     uint4 cd[2], cp_[2], nd[2], np_[2], md[2], mp_[2];
     auto load_block = [&](int kbl, uint4 (&dd)[2], uint4 (&pp)[2]) {
       const int part = kbl >> 2, h = kbl & 3;
@@ -84,7 +93,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) qkvg_bwd_kernel(const QkvgBwdParam
       for (int hh = 0; hh < 2; ++hh) {
         dd[hh] = pp[hh] = make_uint4(0u, 0u, 0u, 0u);
         if (rm.rok[hh]) {
-          const size_t hm = (((size_t)rm.nrow[hh] * 4 + h) * p.S + rm.sat[hh]) * 32 + 8 * q4;     // the head-major offset of the thread's 8 channels
+          const size_t hm = (((size_t)rm.nrow[hh] * 4 + h) * p.S + rm.sat[hh]) * 32 + 8 * q4;     // the head-major offset of
+                                                                                                  // the thread's 8 channels
           if (part < 2) {
             dd[hh] = ldg128((part == 0 ? p.dqh : p.dkh) + hm);
             pp[hh] = ldg128((part == 0 ? p.pq : p.pk) + (size_t)rm.rr[hh] * 128 + 32 * h + 8 * q4);
@@ -109,7 +119,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) qkvg_bwd_kernel(const QkvgBwdParam
           float f[8] = {bf16lo(ud.x), bf16hi(ud.x), bf16lo(ud.y), bf16hi(ud.y), bf16lo(ud.z), bf16hi(ud.z), bf16lo(ud.w), bf16hi(ud.w)};
           float t[8];
 #pragma unroll
-          for (int i = 0; i < 8; ++i) {                            // the transpose of RoPE: dx1 = dy1 c + dy2 s, dx2 = dy2 c - dy1 s (the partner d +- 16 is the lane two over)
+          for (int i = 0; i < 8; ++i) {                            // the transpose of RoPE: dx1 = dy1 c + dy2 s, dx2 = dy2
+                                                                   // c - dy1 s (the partner d +- 16 is the lane two over)
             const float o = __shfl_xor_sync(0xffffffffu, f[i], 2);
             t[i] = q4 < 2 ? fmaf(o, sn[hh][i], f[i] * cs[hh][i]) : fmaf(-o, sn[hh][i], f[i] * cs[hh][i]);
           }

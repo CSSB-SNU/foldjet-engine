@@ -1,20 +1,26 @@
-// attn_rf8_sm120.cuh -- the e4m3 variants of the register-resident triangle-attention core (attn_rf_fwd_sm80.cuh), RTX 5090 (sm_120a), OPT-IN
-// (kernels/triangle_attention/cuda/sm120_fp8.py; never reached by default).  Heads of 32 channels, bf16 q / k / bias, the gated epilogue.
+// attn_rf8_sm120.cuh -- the e4m3 variants of the register-resident triangle-attention core (attn_rf_fwd_sm80.cuh), RTX 5090 (sm_120a),
+// OPT-IN (kernels/triangle_attention/cuda/sm120_fp8.py; never reached by default).  Heads of 32 channels, bf16 q / k / bias, the gated
+// epilogue.
 //
 //   out[z, i, j, h, :] = sigmoid(g) . ( softmax_k( scale q.k + bias[z, h, j, k] ) @ v[z, i, k, h, :] )
 //
 // What differs from attn_rf_fwd_sm80.cuh:
-//   * V arrives as e4m3 bytes (quant_kernel: a standalone pass, V x vinv[h] rounded with cvt.rn.satfinite): per (pair row, head, 32-key block) a tile
-//     of [32 channels][32 keys] bytes whose key order inside the block is permuted so that one 8-byte shared load per lane IS the B fragment (b0, b1) of
-//     mma.m16n8k32 (e4m3): lane (g = lane >> 2, t = lane & 3) reads channel 8 dn + g, bytes 8 t .. 8 t + 7 = the keys {2t, 2t+1, 8+2t, 9+2t} (b0) and the
-//     same + 16 (b1).  The A fragment (P) of the same instruction is the four 8-key columns of the 32-key slot the score tiles already hold: register
+//   * V arrives as e4m3 bytes (quant_kernel: a standalone pass, V x vinv[h] rounded with cvt.rn.satfinite): per (pair row, head, 32-key
+//     block) a tile of [32 channels][32 keys] bytes whose key order inside the block is permuted so that one 8-byte shared load per lane IS
+//     the B fragment (b0, b1) of
+//     mma.m16n8k32 (e4m3): lane (g = lane >> 2, t = lane & 3) reads channel 8 dn + g, bytes 8 t .. 8 t + 7 = the keys {2t, 2t+1, 8+2t,
+//     9+2t} (b0) and the
+//     same + 16 (b1).  The A fragment (P) of the same instruction is the four 8-key columns of the 32-key slot the score tiles already
+//     hold: register
 //     0 / 1 = slice 0 rows g / g + 8, register 2 / 3 = slice 1, so no data moves between the score and the P V stage;
-//   * P = 2^(S c1 - m + 8) with m the running row max (exact, per 32-key slot, the quad agreeing by two shuffles): the largest weight is 2^8 (< 448),
-//     e4m3 bytes by cvt.rn.satfinite.e4m3x2; the row sums are an e4m3 ones-column mma over the SAME bytes (numerator and denominator share the rounding);
-//     O and the sums are rescaled in fp32 when the max rises (as attn_rf_body<SAFE = true>): no fixed-shift fast path, hence no recomputation kernel;
-//   * QK8: Q K^T as one m16n8k32 e4m3 mma per (16 queries, 8 keys) tile.  q8 = q qs[h] (converted from the bf16 fragments in registers once per CTA, the
-//     channel pairs {2t, 2t+1, 8+2t, 9+2t} / {16 + ..} of the row forming one A register), k8 = k ks[h] (quant_kernel, [key][32 permuted channels] tiles, one 8-byte
-//     shared load per lane); qs ks = 1 (powers of two), so the logits keep their size.  The bias product and C operand as in the default core;
+//   * P = 2^(S c1 - m + 8) with m the running row max (exact, per 32-key slot, the quad agreeing by two shuffles): the largest weight is
+//     2^8 (< 448), e4m3 bytes by cvt.rn.satfinite.e4m3x2; the row sums are an e4m3 ones-column mma over the SAME bytes (numerator and
+//     denominator share the rounding); O and the sums are rescaled in fp32 when the max rises (as attn_rf_body<SAFE = true>): no
+//     fixed-shift fast path, hence no recomputation kernel;
+//   * QK8: Q K^T as one m16n8k32 e4m3 mma per (16 queries, 8 keys) tile.  q8 = q qs[h] (converted from the bf16 fragments in registers once
+//     per CTA, the channel pairs {2t, 2t+1, 8+2t, 9+2t} / {16 + ..} of the row forming one A register), k8 = k ks[h] (quant_kernel,
+//     [key][32 permuted channels] tiles, one 8-byte shared load per lane); qs ks = 1 (powers of two), so the logits keep their size.  The
+//     bias product and C operand as in the default core;
 //   * the output is O x vsc[h] / l (vsc = 1 / vinv).
 // One geometry (R = 2 pair rows, 4 warps x 32 queries).
 #pragma once
@@ -61,20 +67,21 @@ struct Attn8Params {
   int* peak;                    // QK8: int32 [4] guard: [2] = 1 when some |q qs| exceeded 448
 };
 
-// ---- V (and K) -> e4m3 tiles.  One CTA = one (pair row, 32-key block): reads 32 tokens x (H 32) channels, writes H tiles of 1 KiB per operand.  peak: int32 [4]:
-// [0] the running max of |v vinv| (float bits, positive floats order as ints), [1] 1 when a value of v or k exceeded 448 (saturated by the cvt).
-// Position of index j (0..31; a key of V, a channel of K) inside a tile row: 8 (j >> 1 & 3) + 4 (j >> 4) + 2 (j >> 3 & 1) + (j & 1).
+// ---- V (and K) -> e4m3 tiles.  One CTA = one (pair row, 32-key block): reads 32 tokens x (H 32) channels, writes H tiles of 1 KiB per
+// operand.  peak: int32 [4]: [0] the running max of |v vinv| (float bits, positive floats order as ints), [1] 1 when a value of v or k
+// exceeded 448 (saturated by the cvt). Position of index j (0..31; a key of V, a channel of K) inside a tile row: 8 (j >> 1 & 3) + 4 (j >>
+// 4) + 2 (j >> 3 & 1) + (j & 1).
 DEVI int rf8_keypos(int j) { return 8 * ((j >> 1) & 3) + 4 * (j >> 4) + 2 * ((j >> 3) & 1) + (j & 1); }
-// The byte of channel c inside a key's K row (QK8).  HD 32: rf8_keypos(c) (lane t's 8 bytes at 8 t = b0 | b1 of the k32 step).  HD 64: the two k32 steps
-// (channels 0-31, 32-63) interleaved per lane, so ONE 16-byte load at 16 t is (b0, b1) of step 0 then (b0, b1) of step 1.
+// The byte of channel c inside a key's K row (QK8).  HD 32: rf8_keypos(c) (lane t's 8 bytes at 8 t = b0 | b1 of the k32 step).  HD 64: the
+// two k32 steps (channels 0-31, 32-63) interleaved per lane, so ONE 16-byte load at 16 t is (b0, b1) of step 0 then (b0, b1) of step 1.
 template <int HD>
 DEVI int rf8_kpos(int c) {
   if constexpr (HD == 32) return rf8_keypos(c);
   else { const int p = rf8_keypos(c & 31); return 16 * (p >> 3) + 8 * (c >> 5) + (p & 7); }
 }
 
-// HD = 32 or 64 channels per head: per (pair row, head, 32-key block) a V tile of [HD channels][32 permuted keys] (HD 32 bytes) and with QK8 a K tile of
-// [32 keys][HD channels at rf8_kpos] (HD 32 bytes).
+// HD = 32 or 64 channels per head: per (pair row, head, 32-key block) a V tile of [HD channels][32 permuted keys] (HD 32 bytes) and with
+// QK8 a K tile of [32 keys][HD channels at rf8_kpos] (HD 32 bytes).
 template <int H, bool QK8, int HD = 32>
 __global__ void __launch_bounds__(256) quant_kernel(const __nv_bfloat16* __restrict__ v, long long ldv, const float* __restrict__ vinv, uint8_t* __restrict__ out,
                                                   const __nv_bfloat16* __restrict__ k, long long ldk, const float* __restrict__ ks, uint8_t* __restrict__ out_k, int L, int* peak) {
@@ -111,7 +118,8 @@ __global__ void __launch_bounds__(256) quant_kernel(const __nv_bfloat16* __restr
       for (int e = 0; e < 4; ++e) {
         const float a = bf16lo(w[e]) * sk, b = bf16hi(w[e]) * sk;
         pkk = fmaxf(pkk, fmaxf(fabsf(a), fabsf(b)));
-        const int ch = (cc % GH) * 8 + 2 * e;                        // channel ch, ch + 1 of key j: bytes rf8_kpos(ch), + 1 of the key's HD-byte row
+        const int ch = (cc % GH) * 8 + 2 * e;                        // channel ch, ch + 1 of key j: bytes
+                                                                     // rf8_kpos(ch), + 1 of the key's HD-byte row
         const unsigned short pr = (unsigned short)(__nv_cvt_float_to_fp8(a, __NV_SATFINITE, __NV_E4M3) | (__nv_cvt_float_to_fp8(b, __NV_SATFINITE, __NV_E4M3) << 8));
         *reinterpret_cast<unsigned short*>(&tile[H * TB + h * TB + j * HD + rf8_kpos<HD>(ch)]) = pr;
       }
@@ -141,14 +149,16 @@ __global__ void __launch_bounds__(256) quant_kernel(const __nv_bfloat16* __restr
 }
 
 template <class G, bool QK8>
-struct F8Lay {   // G = AttnRCfg<1, 2, 4, ST, GATE, 32> (32-channel heads) or AttnRCfg<2, 1, 2, ST, GATE, 64, BCVT> (64): the slot with an HD x 32-byte e4m3 V tile (and K tile) per pair row
+struct F8Lay {   // G = AttnRCfg<1, 2, 4, ST, GATE, 32> (32-channel heads) or AttnRCfg<2, 1, 2, ST, GATE,
+                 // 64, BCVT> (64): the slot with an HD x 32-byte e4m3 V tile (and K tile) per pair row
   static constexpr int V8ROW = G::HD * 32;
   static constexpr int QV = V8ROW / 16;                  // 16-byte chunks of one tile
   static constexpr int KOFF = G::BIAS_BYTES;
   static constexpr int KB = QK8 ? G::R * V8ROW : G::R * G::KV_ROW;
   static constexpr int VOFF = KOFF + KB;
   static constexpr int SLOT_RAW = VOFF + G::R * V8ROW;
-  static constexpr int SLOT = SLOT_RAW > G::Q_BYTES ? SLOT_RAW : G::Q_BYTES;   // Q rides in through one slot; the epilogue stages O and g in the ring
+  static constexpr int SLOT = SLOT_RAW > G::Q_BYTES ? SLOT_RAW : G::Q_BYTES;   // Q rides in through one slot; the
+                                                                               // epilogue stages O and g in the ring
   static constexpr int SMEM = G::ST * SLOT;
   static constexpr int V_IT = G::R * QV / G::NTHR;
   static_assert((G::HD == 32 || G::HD == 64) && G::R * QV % G::NTHR == 0, "e4m3 core: 32- / 64-channel heads, whole 16-byte V chunk steps");
@@ -236,8 +246,8 @@ __global__ void __launch_bounds__(G::NTHR, 2) attn_rf8_kernel(const Attn8Params 
         for (int kk = 0; kk < KK; ++kk)
           ldsm_x4(qa[w][mt][kk], qs + (wr * RW + w) * G::BM * G::RB + rf_swz<HD>(qw + 16 * mt + lrow, 2 * kk + (lane >> 4)));
   }
-  // QK8: the A fragments of the k32 step(s) from the bf16 ones: register 0 / 1 (rows g / g + 8) = channels {2t, 2t+1, 8+2t, 9+2t} of k16 step 2 s, register 2 / 3 = those
-  // of k16 step 2 s + 1 (k32 step s = channels [32 s, 32 s + 32))
+  // QK8: the A fragments of the k32 step(s) from the bf16 ones: register 0 / 1 (rows g / g + 8) = channels {2t, 2t+1, 8+2t, 9+2t} of k16
+  // step 2 s, register 2 / 3 = those of k16 step 2 s + 1 (k32 step s = channels [32 s, 32 s + 32))
   uint32_t qa8[RW][2][KS][4];
   if constexpr (QK8) {
     const float qsc = __ldg(a8.qs + h);
@@ -250,7 +260,8 @@ __global__ void __launch_bounds__(G::NTHR, 2) attn_rf8_kernel(const Attn8Params 
         for (int kk = 0; kk < KK; ++kk)
 #pragma unroll
           for (int rr = 0; rr < 2; ++rr) {
-            const uint32_t lo_pair = qa[w][mt][kk][rr], hi_pair = qa[w][mt][kk][rr + 2];   // rr = row g / g + 8; the pair {2t, 2t+1}, then {8+2t, 9+2t}
+            const uint32_t lo_pair = qa[w][mt][kk][rr], hi_pair = qa[w][mt][kk][rr + 2];   // rr = row g / g + 8; the pair
+                                                                                           // {2t, 2t+1}, then {8+2t, 9+2t}
             const float x0 = bf16lo(lo_pair) * qsc, x1 = bf16hi(lo_pair) * qsc, x2 = bf16lo(hi_pair) * qsc, x3 = bf16hi(hi_pair) * qsc;
             pq = fmaxf(pq, fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
             qa8[w][mt][kk >> 1][2 * (kk & 1) + rr] = pack_e4m3x4(x0, x1, x2, x3);
@@ -335,8 +346,9 @@ __global__ void __launch_bounds__(G::NTHR, 2) attn_rf8_kernel(const Attn8Params 
   auto weights = [&](float (&sc)[RW][2][4][4], int w, uint32_t (&pa)[2][4]) {
     float off[2][2];
     if constexpr (LAZY) {
-      // 64-channel heads: the running max (and the rescale of O and the sums) moves only when some row of the warp gains more than RF8_TAU over it; the weights stay
-      // <= 2^(8 + RF8_TAU) < 448 otherwise.  A warp-uniform branch: most slots after the first few skip the 72 multiplies per row pair.
+      // 64-channel heads: the running max (and the rescale of O and the sums) moves only when some row of the warp gains more than RF8_TAU
+      // over it; the weights stay <= 2^(8 + RF8_TAU) < 448 otherwise.  A warp-uniform branch: most slots after the first few skip the 72
+      // multiplies per row pair.
       float mxs[2][2];
       bool up = false;
 #pragma unroll

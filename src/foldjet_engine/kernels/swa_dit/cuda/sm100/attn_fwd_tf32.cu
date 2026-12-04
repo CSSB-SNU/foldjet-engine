@@ -29,7 +29,8 @@
 using namespace s100;
 
 #ifndef MMA_INORDER
-#define MMA_INORDER 0                      // 1: issue item li's S MMAs right after item li - 1's PV MMAs (tcgen05.mma executes in issue order)
+#define MMA_INORDER 0                      // 1: issue item li's S MMAs right after item li -
+                                           // 1's PV MMAs (tcgen05.mma executes in issue order)
 #endif
 
 // ------------------------------------------------------------------ kind::tf32 (local: sm100.cuh is the bf16 kernels' header)
@@ -65,8 +66,10 @@ DEVI void tmem_st32(uint32_t taddr, const uint32_t (&r)[32]) {
 constexpr int DH = 32, QM = 128, H = 4, HW = 64, KR = 256;
 constexpr int TQ = QM * 128, TK = KR * 128;                                 // q tile 16 KB, K / V 256-row boxes 32 KB (fp32 rows: 128 B)
 constexpr int IST = TQ + 2 * TK;                                            // q | K | V = 80 KB
-constexpr int XS = 128 * 64;                                                // O staging tile: [128 rows][16 fp32] (64 B), SW64 (8 KB), one per warpgroup
-constexpr int O_ST = 0, O_RX = 2 * IST, O_XS = O_RX + 2 * 2 * 128 * 4, O_BAR = O_XS + 2 * XS;   // stages, rmax[2][128] | rsum[2][128], staging
+constexpr int XS = 128 * 64;                                                // O staging tile: [128 rows][16 fp32] (64
+                                                                            // B), SW64 (8 KB), one per warpgroup
+constexpr int O_ST = 0, O_RX = 2 * IST, O_XS = O_RX + 2 * 2 * 128 * 4, O_BAR = O_XS + 2 * XS;   // stages, rmax[2][128] |
+                                                                                                // rsum[2][128], staging
 constexpr int SMEM_BYTES = O_BAR + 256;
 static_assert(SMEM_BYTES <= 232448, "shared memory");
 static_assert((IST % 1024) == 0 && (TQ % 1024) == 0 && (TK % 1024) == 0, "1 KB alignment of the swizzled tiles");
@@ -114,7 +117,7 @@ swa_attn_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
 
   if (warp == 0) {
     // ------------------------------------------------------------------------------------------------ TMA producer: q, K, V of the head
-    // q, K, V of an item by lanes 0 - 2 at once (round 3 part 10: one thread issues a TMA load per ~600 clocks, _tools/t0/tmabw.py)
+    // q, K, V of an item by lanes 0 - 2 at once (one thread issues a TMA load per ~600 clocks, _tools/t0/tmabw.py)
     if (lane < 3) {
       pdl_wait();                                                          // q / K / V come from the previous kernel
       for (int li = 0; li < my_items; ++li) {
@@ -128,7 +131,8 @@ swa_attn_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
         __syncwarp(0x7u);
         const int row = (n * H + h) * S;
         if (lane == 0) tma_load_2d(st, &mq, &B.full[s], 0, row + i0);
-        if (lane == 1) tma_load_2d(st + TQ, &mk, &B.full[s], 0, row + i0 - HW);           // keys [i0 - 64, i0 + 192): rows outside the head are masked
+        if (lane == 1) tma_load_2d(st + TQ, &mk, &B.full[s], 0, row + i0 - HW);           // keys [i0 - 64, i0 + 192): rows
+                                                                                          // outside the head are masked
         if (lane == 2) tma_load_2d(st + TQ + TK, &mv, &B.full[s], 0, row + i0 - HW);      //  (or zero-filled)
       }
     }
@@ -258,8 +262,8 @@ swa_attn_fwd_tf32_sm100(const __grid_constant__ CUtensorMap mq, const __grid_con
       if (lane == 0) mbar_arrive(&B.t_free[ob]);
       const bool ok = qok && l > 0.f;
       const float inv = ok ? 1.f / l : 0.f;
-      // O leaves by a TMA store from a [128 rows][64 B] SW64 tile per warpgroup (64 B per thread stored directly were 32 half-filled sectors per
-      // instruction); rows i0 .. i0 + 127 of sample n are contiguous in O [N S, 128]
+      // O leaves by a TMA store from a [128 rows][64 B] SW64 tile per warpgroup (64 B per thread stored directly were 32 half-filled
+      // sectors per instruction); rows i0 .. i0 + 127 of sample n are contiguous in O [N S, 128]
       const uint32_t xs = su + O_XS + (uint32_t)kb * XS;
       if (((warp & 3) == 0) && lane == 0) tma_store_wait_read0();          // the previous item's store has read the tile
       named_bar_sync(2 + kb, 128);

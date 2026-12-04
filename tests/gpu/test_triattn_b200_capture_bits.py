@@ -1,4 +1,5 @@
-# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false, reportOptionalIterable=false, reportArgumentType=false, reportGeneralTypeIssues=false, reportPrivateImportUsage=false, reportAttributeAccessIssue=false
+# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false, reportOptionalIterable=false, reportArgumentType=false,
+# reportGeneralTypeIssues=false, reportPrivateImportUsage=false, reportAttributeAccessIssue=false
 """B200 TriangleAttention training: the same step gives the same bits whatever the allocator's free memory holds and across independently
 captured CUDA graphs (a kernel reading uninitialised memory would differ).  The free blocks of the caching allocator are pre-filled with
 0x00 / 0xFF / 0x7F before each run; output, dx and every parameter gradient must be bitwise equal.

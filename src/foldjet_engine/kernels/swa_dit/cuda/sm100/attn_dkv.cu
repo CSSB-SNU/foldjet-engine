@@ -83,7 +83,7 @@ swa_attn_dkv_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
   const uint32_t tmem = B.tmem;
 
@@ -117,7 +117,8 @@ swa_attn_dkv_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
       }
     }
   } else if (warp == 1 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1 + w: head 2 hp + w)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1 + w: head 2 hp + w)
     const int w = warp - 1;
     const uint32_t tS = tmem + T_S + w * 128, tDP = tS + 64;
     auto issue_s = [&](int G, int li, int qb, int lo, int hi) {
@@ -172,7 +173,8 @@ swa_attn_dkv_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant
       }
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------------------ P^T / dS^T of head 2 hp + w, one key row per thread
+    // ------------------------------------------------------------------------------------------------
+    // P^T / dS^T of head 2 hp + w, one key row per thread
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     const float SC = scale * LOG2E;

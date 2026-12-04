@@ -1,16 +1,20 @@
-// adaln_rows.cuh -- the row passes of AdaLN on A100 (sm_80), forward and backward, fp32 or bf16 rows, fp32 statistics.  The GEMMs between them are cuBLAS.
+// adaln_rows.cuh -- the row passes of AdaLN on A100 (sm_80), forward and backward,
+// fp32 or bf16 rows, fp32 statistics.  The GEMMs between them are cuBLAS.
 //
-//   y = sigmoid(scale) LN(x) + bias,   [scale | bias] = (LN(cond) w) [Ws | Wb]^T + [sb | 0]       (LN without affine on x; w = the cond norm's weight)
+//   y = sigmoid(scale) LN(x) + bias,   [scale | bias] = (LN(cond) w) [Ws | Wb]^T + [sb | 0]       (LN without affine on x; w = the cond
+//                                                                                                 norm's weight)
 //
 //   cond_ln       aff = LN(cond) w                          [P, dc]   (+ (mean, rstd) of every cond row)
-//   adaln_epi     y = sigmoid(S + sb) LN(x) + B             S | B = a row of the [P, 2 d] GEMM output (row r of x reads table row r % P: P < M is one
+//   adaln_epi     y = sigmoid(S + sb) LN(x) + B             S | B = a row of the [P, 2 d] GEMM output (row r of x reads table row r % P: P
+//                                                           < M is one
 //                                                           conditioning shared by M / P samples), (+ (mean, rstd) of every x row)
 //   adaln_bwd_x   D = [dscale | dy], dx = LN-backward(dy sigmoid) (+ dres), the column sums of dscale (d sb)
 //   cond_ln_bwd   dcond = LN-backward(dcond_aff) (+ dextra), the column sums of dcond_aff cond_hat (d w)
 //
-// One WARP owns a row (no block barriers: the row sums are shuffles): lane l holds the 4-element vectors v = 0 .. D / 128 - 1 at columns 4 (32 v + l) .. +3 (a 16-B fp32 / 8-B bf16 load,
-// 256 / 512 contiguous bytes a warp-wide load), so a row is D / 128 independent loads per tensor, all issued before the first sum.  Column sums leave a block as one row of a
-// [blocks, width] fp32 partial buffer (the block's warps added in order through shared memory; plain stores: no atomics, a fixed order); ``finish`` (adaln_finish.cuh) adds the rows.
+// One WARP owns a row (no block barriers: the row sums are shuffles): lane l holds the 4-element vectors v = 0 .. D / 128 - 1 at columns 4
+// (32 v + l) .. +3 (a 16-B fp32 / 8-B bf16 load, 256 / 512 contiguous bytes a warp-wide load), so a row is D / 128 independent loads per
+// tensor, all issued before the first sum.  Column sums leave a block as one row of a [blocks, width] fp32 partial buffer (the block's
+// warps added in order through shared memory; plain stores: no atomics, a fixed order); ``finish`` (adaln_finish.cuh) adds the rows.
 #pragma once
 #include "adaln_common.cuh"
 
@@ -41,7 +45,8 @@ __global__ void __launch_bounds__(RW * 32) cond_ln_kernel(const T* __restrict__ 
   if (ST != nullptr && lane == 0) ST[row] = make_float2(mean, rstd);
 }
 
-// ID = Chai-1's IdentityAdaptiveLayerNorm: y = (1 + S) LN(x) + B (no sb, no sigmoid; SB is not read).  ID = false is the sigmoid form, unchanged.
+// ID = Chai-1's IdentityAdaptiveLayerNorm: y = (1 + S) LN(x) + B (no sb,
+// no sigmoid; SB is not read).  ID = false is the sigmoid form, unchanged.
 template <int D, typename XT, bool ID = false>
 __global__ void __launch_bounds__(RW * 32) adaln_epi_kernel(const XT* __restrict__ X, long sx, const XT* __restrict__ SBT, long ssb, const XT* __restrict__ SB, XT* __restrict__ Y,
                                                             float2* __restrict__ XST, long M, long P, float eps) {
@@ -75,7 +80,8 @@ __global__ void __launch_bounds__(RW * 32) adaln_epi_kernel(const XT* __restrict
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ backward
-// The block's warps' column sums, added in warp order, one partial row of D fp32 (cs: [RW][D / 4] float4, this warp's vectors at v * 32 + lane).
+// The block's warps' column sums, added in warp order, one partial row of
+// D fp32 (cs: [RW][D / 4] float4, this warp's vectors at v * 32 + lane).
 template <int D>
 ADL_DEVI void block_partial_row(float4 (*cs)[D / 4], const float4 (&acc)[D / 128], float* __restrict__ out) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -90,9 +96,9 @@ ADL_DEVI void block_partial_row(float4 (*cs)[D / 4], const float4 (&acc)[D / 128
   }
 }
 
-// D (row r: dscale | dy, 2 d wide, AT: the GEMM operand dtype), dx, and the column sums of dscale.  xhat = (x - mean) rstd, g = sigmoid(S + sb),
-// dscale = dy xhat g (1 - g), dxhat = dy g, dx = rstd (dxhat - mean(dxhat) - xhat mean(dxhat xhat)) + dres.  Rows are dealt to the warps of the grid round-robin;
-// gridDim.x is the number of partial rows.
+// D (row r: dscale | dy, 2 d wide, AT: the GEMM operand dtype), dx, and the column sums of dscale.  xhat = (x - mean) rstd, g = sigmoid(S +
+// sb), dscale = dy xhat g (1 - g), dxhat = dy g, dx = rstd (dxhat - mean(dxhat) - xhat mean(dxhat xhat)) + dres.  Rows are dealt to the
+// warps of the grid round-robin; gridDim.x is the number of partial rows.
 // ID (the identity AdaLN): g = 1 + S, dscale = dy xhat (the column sums in PSB are written but unused: no sb), SB is not read.
 template <int D, typename XT, bool ID = false>
 __global__ void __launch_bounds__(RW * 32) adaln_bwd_x_kernel(const XT* __restrict__ DY, const XT* __restrict__ X, const float2* __restrict__ XST, const XT* __restrict__ SBT, long ssb,
@@ -147,7 +153,8 @@ __global__ void __launch_bounds__(RW * 32) adaln_bwd_x_kernel(const XT* __restri
   block_partial_row<D>(cs, acc, PSB + (long)blockIdx.x * D);
 }
 
-// dcond = rstd (dchat - mean(dchat) - chat mean(dchat chat)) + dextra, dchat = dcond_aff w, chat = (cond - mean) rstd; the partial sums of dcond_aff chat.
+// dcond = rstd (dchat - mean(dchat) - chat mean(dchat chat)) + dextra, dchat =
+// dcond_aff w, chat = (cond - mean) rstd; the partial sums of dcond_aff chat.
 template <int D, typename CT>
 __global__ void __launch_bounds__(RW * 32) cond_ln_bwd_kernel(const float* __restrict__ DCA, const CT* __restrict__ C, const float2* __restrict__ CST, const float* __restrict__ W,
                                                               const CT* __restrict__ DEXTRA, CT* __restrict__ DC, float* __restrict__ PW, long M) {

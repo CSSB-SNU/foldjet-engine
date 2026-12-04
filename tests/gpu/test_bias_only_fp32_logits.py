@@ -1,4 +1,4 @@
-"""The bias-only token DiT's pair-bias logits ``to_bias(ln_pair(pair))`` and their softmax are fp32 (user rule 2026-11-19), training and
+"""The bias-only token DiT's pair-bias logits ``to_bias(ln_pair(pair))`` and their softmax are fp32 (user rule), training and
 inference, on every backend (PyTorch reference, Triton, H100 cuda).
 
 Why: the logits are 1e3..2e5 with a key spread of ~500; bf16 resolves 32..1024 there, the attention picks other keys, the peptide C-N
@@ -165,8 +165,9 @@ def test_block_fp32_logits(case: str, dtype: torch.dtype, backend: str, mode: st
     if hoist and backend == "triton":
         pytest.skip("the Triton backend has no hoisted-bias path of its own (pair_bias_all is the PyTorch fold)")
     if backend == "cuda" and mode == "train" and case == "huge" and torch.cuda.get_device_capability() == (10, 0):
-        # found 2026-11-21 when this file was opened to the B200: the B200 training backward's ln_pair.weight / to_bias.weight gradients on the "huge" pair are 0.03 .. 0.6 of
-        # their max off in fp32 and bf16, with the tensor-core hoist kernels on or off (the dbias of the B200 bf16 / fp32 backward cores is not the H100's fp32 one)
+        # found when this file was opened to the B200: the B200 training backward's ln_pair.weight / to_bias.weight gradients on the "huge"
+        # pair are 0.03 .. 0.6 of their max off in fp32 and bf16, with the tensor-core hoist kernels on or off (the dbias of the B200 bf16 /
+        # fp32 backward cores is not the H100's fp32 one)
         pytest.xfail("B200 training gradients of the huge-logit pair: open (not caused by the logits kernels)")
     mq, m64, ins, i64, mask, gyq, gy64 = _build(case, dtype)
     y64, _ = _run(m64, *i64, mask, gy64, "eval")
@@ -176,8 +177,8 @@ def test_block_fp32_logits(case: str, dtype: torch.dtype, backend: str, mode: st
     rms = lambda t: (((t.double() - y64) ** 2).mean().sqrt() / (y64**2).mean().sqrt()).item()
     err_y = rms(y)
     # the output's own error is the activation dtype's (the bf16 module's residual / gate rounding, the same on every backend): a backend
-    # must stay within 3x of the PyTorch reference's (the fused bf16 block is 2.1x on this data, identically on 3.0.4-final: 3.217e-2 on 1.54e-2);
-    # the logits / gradients below are what this file is about
+    # must stay within 3x of the PyTorch reference's (the fused bf16 block is 2.1x on this data, identically on 3.0.4-final: 3.217e-2 on
+    # 1.54e-2); the logits / gradients below are what this file is about
     yp, _ = _run(copy.deepcopy(mq).set_backend("pytorch"), *ins, mask, gyq, "eval")
     assert err_y <= max(Y_TOL[dtype], 3.0 * rms(yp)), f"y rms-rel {err_y:.3e} (pytorch {rms(yp):.3e})"
     if mode == "train":
@@ -237,8 +238,8 @@ def test_logits_tc_error_class_of_fma(case: str, dtype: torch.dtype, dp: int) ->
 @pytest.mark.parametrize("dtype", DTYPES, ids=IDS)
 @pytest.mark.parametrize("off", [0.0, 6.0])
 def test_hoist_bwd_tc_error_class_of_fma(dtype: torch.dtype, dp: int, off: float) -> None:
-    """``hoist.hoist_bwd_tc`` (d LN0, the LN0 backward and dW' of one block in one pass, error-compensated TF32 mma) against fp64: d pair and dW'
-    stay within 2x of the exact fp32 FMA / GEMM path's error (max-abs relative to the max)."""
+    """``hoist.hoist_bwd_tc`` (d LN0, the LN0 backward and dW' of one block in one pass, error-compensated TF32 mma) against fp64: d pair
+    and dW' stay within 2x of the exact fp32 FMA / GEMM path's error (max-abs relative to the max)."""
     from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
     from foldjet_engine.kernels.integrations.bias_only_dit_hoist import hoist_bwd_exact
 
@@ -275,8 +276,9 @@ def test_hoist_bwd_tc_error_class_of_fma(dtype: torch.dtype, dp: int, off: float
 @pytest.mark.parametrize("dtype", DTYPES, ids=IDS)
 @pytest.mark.parametrize("mean_shift", [0.0, 0.4, 3.0, 40.0], ids=["m0", "m0.4", "m3", "m40"])
 def test_logits_tc_large_row_mean(dtype: torch.dtype, dp: int, mean_shift: float) -> None:
-    """The bf16 rows' two-product logits path (``logits_tc_k``: sum W' x - mean sum W') is taken only where |mean| <= std / 2; rows with a large common offset
-    (mean_shift x std, every channel) go the LN0-first path. Either way the error against fp64 stays within 2x of the exact fp32 FMA path's (mixed tiles: half the rows shifted)."""
+    """The bf16 rows' two-product logits path (``logits_tc_k``: sum W' x - mean sum W') is taken only where |mean| <= std / 2; rows with a
+    large common offset (mean_shift x std, every channel) go the LN0-first path. Either way the error against fp64 stays within 2x of the
+    exact fp32 FMA path's (mixed tiles: half the rows shifted)."""
     from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
     g = torch.Generator(device="cuda").manual_seed(3)

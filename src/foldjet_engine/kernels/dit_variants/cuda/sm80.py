@@ -92,7 +92,8 @@ def cubin(stem: str) -> str:
         text = text.replace(stmt, "")
     from foldjet_engine.kernels._sm120 import sm80_cubin_flags
 
-    suffix, flags = sm80_cubin_flags(["-std=c++17", "-O3", "-arch=sm_80", "-cubin", "-lineinfo", f"-I{_LOCAL_DIR}"])  # sm_120a on an RTX 5090
+    # sm_120a on an RTX 5090
+    suffix, flags = sm80_cubin_flags(["-std=c++17", "-O3", "-arch=sm_80", "-cubin", "-lineinfo", f"-I{_LOCAL_DIR}"])
     return str(_nvcc.cubin(f"atom_local_mma_sm80{suffix}/{stem}", tuple(flags), text=text))
 
 

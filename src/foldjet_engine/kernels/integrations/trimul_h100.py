@@ -1,6 +1,8 @@
 """Automatic dispatch to the packaged, selected bidirectional H100 training path. The hidden width equals the pair width, or is
 twice it in one direction at D64 / D128 (``_hidden_twice``: AF3 / Protenix template blocks, pair 64, hidden 128)."""
 
+# history: docs/version_history/kernels.integrations.trimul_h100.md
+
 from __future__ import annotations
 
 import functools
@@ -38,7 +40,7 @@ def max_batch(width: int) -> int:
 #: its batch and never falls back to the PyTorch statements because of size. The chunk is a deterministic function of the call's
 #: shapes, width, direction and mode and of the device's TOTAL memory (never of live free memory), so torch.compile and CUDA-graph
 #: capture see the same split every time. Working set per pair token = coefficient x D bytes, the coefficients being the measured
-#: peaks of one batched call (inputs, outputs, saved tensors and workspace; H100 80GB, 2026-10-19) plus 5 %, which must fit
+#: peaks of one batched call (inputs, outputs, saved tensors and workspace; H100 80GB) plus 5 %, which must fit
 #: CHUNK_MEMORY_FRACTION of the device. Training that does not fit in one launch is chunked in one of two ways: when the whole batch's
 #: saved tensors (held after the forward) fit next to one chunk's backward workspace, the chunks run as plain calls; otherwise each
 #: chunk is checkpointed (its forward recomputed in its backward, so only the chunk being differentiated holds saved tensors).
@@ -61,7 +63,7 @@ _HELD_PER_CHANNEL = {(True, True): 16.1, (True, False): 20.1, (False, True): 10.
 _CALLER_PER_CHANNEL = 8.0
 #: Training cells (D, L, bidirectional) -> largest B for which per-sample launches of the preserved single-sample kernels
 #: (``_legacy_native_faster``), writing into the batch's y / dx, measured faster than the port (one launch or its chunks): CUDA
-#: graph, B 4 / 16 / 48, H100 80GB, 2026-10-19 (docs/gpus/h100/trimul "Batched samples"). Above it, or at a cell not listed, the port.
+#: graph, B 4 / 16 / 48, H100 80GB (docs/gpus/h100/trimul "Batched samples"). Above it, or at a cell not listed, the port.
 PER_SAMPLE_LEGACY_TRAINING = {
     (256, 384, True): 48,
     (256, 384, False): 0,
@@ -209,7 +211,7 @@ def _batch_ok(pair, inference=False) -> bool:
 
 
 #: Cells where the preserved native path (the one served before the port) measured faster than the B200-style port on H100
-#: (2026-10-13, bf16, FP32 masters, B1): training L384 / L768 at D256 / D384 / D512, and bidirectional inference at
+#: (bf16, FP32 masters, B1): training L384 / L768 at D256 / D384 / D512, and bidirectional inference at
 #: (D384, L768) and (D512, L384). Every other length keeps the B200-style port, which is 1.2-2.1x faster than the
 #: general path wherever the preserved path does not exist.
 _LEGACY_TRAINING_WIDTHS = (256, 384, 512)
@@ -239,7 +241,7 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         return False
     length = -(-pair.shape[1] // TRAINING_GRANULE) * TRAINING_GRANULE if padded else pair.shape[1]
     # one-sample, one-direction D256 / D384 inference at L % 128 != 0: the port's any-L form (K1 planes padded to 16, k3.cu ROWPAD),
-    # 0.81-0.84x Anthropic's time at L200-1500 where the packaged K1 / K3 ran 0.99-1.01x (2026-10-30, record
+    # 0.81-0.84x Anthropic's time at L200-1500 where the packaged K1 / K3 ran 0.99-1.01x (record
     # trimul_h100_vs_anthropic_15pct_20261030.md); D256 likewise since its port path runs ahead (record trimul_h100_d256_20261031.md).
     rowpad = (
         inference
@@ -306,7 +308,7 @@ def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
 
 
 def _native_buckets_enabled(pair=None):
-    """D64 / D128 take the native buckets at every length 128..1024 (2026-10-13: 1.2-2.4x
+    """D64 / D128 take the native buckets at every length 128..1024 (1.2-2.4x
     over the Triton fallback they otherwise get outside L384 / L768); D256+ keep the qualified cells only (the explicit
     buckets measured 2.6x slower there at L384 / L768)."""
     return pair is not None and pair.shape[-1] in (64, 128)
@@ -685,7 +687,7 @@ def _update_inference_one(module, pair, mask, *, bidirectional, out=None):
 
 #: One-direction D64 / D128 inference from these lengths on takes the port's any-L form (K1 + LN statistics, folded K3 with two
 #: residual / output tiles per warpgroup): D128 0.5-1 % faster than the packaged K1 / K3 at L768-1536, 4-7 % at L2048; D64 2-2.5 %
-#: at L1000-2048 (2026-10-31, record trimul_h100_vs_anthropic_15pct_20261030.md); the packaged path stays faster below.
+#: at L1000-2048 (record trimul_h100_vs_anthropic_15pct_20261030.md); the packaged path stays faster below.
 ROWPAD_FROM = {64: 1000, 128: 768}
 
 

@@ -4,17 +4,18 @@
 //
 // The LayerNorm affine is folded into the weights: with W' = bf16(W diag(gamma)), s = sum_k W'[:, k] and b = W beta,
 //   LN(x) . W^T = r (x . W'^T) - r mu s + b      (r = 1 / sqrt(var + eps), mu = mean of x)
-// so the MMAs read the raw bf16 X / z fragments and the normalisation is two FMAs per OUTPUT.  Because s sums the same rounded W', the mean term
-// cancels exactly and the only extra rounding is W' itself (one bf16 rounding of each weight, where the reference rounds each normalised input).
-// Both weight sets carry a factor 0.5 (exact): sigmoid(g) p = p' (1 + tanh g') with g' = g / 2, p' = p / 2 -- one MUFU and one FFMA per output.
+// so the MMAs read the raw bf16 X / z fragments and the normalisation is two FMAs per OUTPUT.  Because s sums the same rounded W', the mean
+// term cancels exactly and the only extra rounding is W' itself (one bf16 rounding of each weight, where the reference rounds each
+// normalised input). Both weight sets carry a factor 0.5 (exact): sigmoid(g) p = p' (1 + tanh g') with g' = g / 2, p' = p / 2 -- one MUFU
+// and one FFMA per output.
 //
 // Carried over from the sm_90 K3: persistent CTAs with the whole W_o | W_og resident in shared memory (loaded once), the X tile read
 // channel-major straight from the contraction planes (A operand via ldmatrix.trans) and released as soon as it sits in registers, the
 // projection finished before the z tile is touched (one raw fragment set live at a time), residual added in bf16x2.
-// sm_80 structure: the CTA's 8 warps are two independent groups (warps 0-3, 4-7) that share the resident weights but walk their own 32-token
-// tile sequences with their own X / z buffers and barriers, so one group's statistics / epilogue run under the other group's MMAs (each SM
-// sub-partition holds one warp of each group).  In a group, warp nw owns output channels [32 nw, 32 nw + 32) of the group's 32 tokens, and the
-// row statistics are split over K between the group's 4 warps and exchanged through shared memory.
+// sm_80 structure: the CTA's 8 warps are two independent groups (warps 0-3, 4-7) that share the resident weights but walk their own
+// 32-token tile sequences with their own X / z buffers and barriers, so one group's statistics / epilogue run under the other group's MMAs
+// (each SM sub-partition holds one warp of each group).  In a group, warp nw owns output channels [32 nw, 32 nw + 32) of the group's 32
+// tokens, and the row statistics are split over K between the group's 4 warps and exchanged through shared memory.
 #pragma once
 #include <type_traits>
 #include "sm80_common.cuh"
@@ -120,8 +121,9 @@ __global__ void __launch_bounds__(G::NTHR, 1) k3_kernel(const K3Params p) {
   if (n_iter > 0) { load_x(gfirst); load_z(gfirst); }
 
   // row sums and sums of squares over the k-steps [KS0, KS0 + NK) of fragment set f, on the tensor cores: sum = x . 1 (B = ones), and the
-  // squares are the diagonal of the 16 x 16 Gram block x x^T -- whose B operands ARE the A fragment's registers (a0, a2: tokens 0-7; a1, a3:
-  // tokens 8-15), so no extra loads, exact bf16 products, fp32 accumulation.  Lane q == g8 / 2 holds the diagonal of rows g8 and g8 + 8.
+  // squares are the diagonal of the 16 x 16 Gram block x x^T -- whose B operands ARE the A fragment's registers (a0, a2: tokens 0-7; a1,
+  // a3: tokens 8-15), so no extra loads, exact bf16 products, fp32 accumulation.  Lane q == g8 / 2 holds the diagonal of rows g8 and g8 +
+  // 8.
   auto partial = [&](const auto& f, auto ks0c, auto nkc, float (&ps)[2][2][2]) {
     constexpr int KS0 = decltype(ks0c)::value, NK = decltype(nkc)::value;
     constexpr uint32_t ONES = 0x3f803f80u;
@@ -176,7 +178,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) k3_kernel(const K3Params p) {
   };
 
   // per-lane fragment addresses, constant over the tiles (single X / z buffers): weights (B, row 32 nw + 16 nb + 8 (lane / 16) + lane % 8,
-  // granule 2 ks + lane / 8 % 2), X (A via .trans: k row 16 ks + 8 (mi / 2) + lane % 8, token granule 2 mt + mi % 2), z (A: row 16 mt + lane % 16)
+  // granule 2 ks + lane / 8 % 2), X (A via .trans: k row 16 ks + 8 (mi / 2)
+  // + lane % 8, token granule 2 mt + mi % 2), z (A: row 16 mt + lane % 16)
   const uint32_t b_row = (32 * nw + ((lane >> 4) & 1) * 8 + (lane & 7)) * 16 + ((lane >> 3) & 1) * 2048;
   const uint32_t wo_b = sWo_u + b_row, wg_b = sWg_u + b_row;
   const int mi = lane >> 3, kx = (mi >> 1) * 8 + (lane & 7);
@@ -268,8 +271,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) k3_kernel(const K3Params p) {
       K3P(4);                                    // 4: z wait + z frags + z stats HMMA
       stats(ps, 1, 1.f / CZ, mu, rs);
     }
-    if (p.st != nullptr) {                       // training: LN_in statistics + x_n (row 16 mt + g8 + 8 h, granule 4 nw + q: the 16 threads that
-                                                 // know a row's statistics cover its 16 granules)
+    if (p.st != nullptr) {                       // training: LN_in statistics + x_n (row 16 mt + g8 + 8 h, granule 4 nw + q: the 16 threads
+                                                 // that know a row's statistics cover its 16 granules)
       if (nw == 0 && q == 0) {
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)

@@ -105,7 +105,8 @@ def backward(
         p2 = torch.mm(dh_buf[:n].t(), act_buf[:n], out_dtype=torch.float32)
         dw1 = p1 if dw1 is None else dw1.add_(p1)
         dw2 = p2 if dw2 is None else dw2.add_(p2)
-    # the neighbour gradient: edges sorted stably by destination (ascending edge id inside a node: a fixed summation order), segment starts from the histogram (an integer scatter_add: exact, no sync)
+    # the neighbour gradient: edges sorted stably by destination (ascending edge id inside a node: a fixed summation order), segment starts
+    # from the histogram (an integer scatter_add: exact, no sync)
     perm = torch.argsort(
         idx.to(torch.int32), stable=True
     )  # int32 keys: half the radix passes of int64 (the table has far fewer than 2^31 rows)

@@ -1,5 +1,6 @@
-"""RTX 5090 (sm_120a): the fp32 SWA atom block's training stages on chunks of samples (``composed.CHUNK_ROWS_SM120``: the stage-to-stage tensors stay in the L2)
-give the output and the activation gradients of the one call over every sample to the last bits, and its weight gradients up to the order of the fp32 sums."""
+"""RTX 5090 (sm_120a): the fp32 SWA atom block's training stages on chunks of samples (``composed.CHUNK_ROWS_SM120``: the stage-to-stage
+tensors stay in the L2) give the output and the activation gradients of the one call over every sample to the last bits, and its weight
+gradients up to the order of the fp32 sums."""
 
 from __future__ import annotations
 

@@ -1,13 +1,13 @@
 // pair_embed_geom_sm100.cu -- the B200 (sm_100a) build of the backbone pair embedding (encoder pair, decoder CA pair).
 //
 // The A100 source (../sm80/pair_embed_geom_sm80.cu: sm90/pair_embed_geom.cu compiled unchanged with the mma.sync forms of its wgmma
-// helpers) is included as it is: its forwards, LayerNorm backward and table-gradient impls 0-3 are legal sm_100a code. Its module definition
-// is renamed into a function this file's module calls, which adds one entry, `backward_tc`: the table gradient on the B200 tensor cores
-// (pe_tbl_sm100.cuh: tcgen05 / TMEM / TMA, fp32 partials per fixed pair slice, summed in slice order: bitwise deterministic, no atomics).
-// sm_100a has no wgmma; the mma.sync table gradient built for it was measured 8x slower than the tcgen05 kernel (B16 x L512, 2026-10).
-// MWE_SM120 is defined for this build too: the A100 source then also compiles the RTX 5090 additions (the one-launch inference forwards
-// from the module's own inputs, gt 2; the L1-table LayerNorm backward, bound as `ln_backward` with the H100 one as `ln_backward_h100`);
-// nothing in them is sized for the 5090 but the shared-memory budget, which the B200 exceeds.
+// helpers) is included as it is: its forwards, LayerNorm backward and table-gradient impls 0-3 are legal sm_100a code. Its module
+// definition is renamed into a function this file's module calls, which adds one entry, `backward_tc`: the table gradient on the B200
+// tensor cores (pe_tbl_sm100.cuh: tcgen05 / TMEM / TMA, fp32 partials per fixed pair slice, summed in slice order: bitwise deterministic,
+// no atomics). sm_100a has no wgmma; the mma.sync table gradient built for it was measured 8x slower than the tcgen05 kernel (B16 x L512,
+// 2026-10). MWE_SM120 is defined for this build too: the A100 source then also compiles the RTX 5090 additions (the one-launch inference
+// forwards from the module's own inputs, gt 2; the L1-table LayerNorm backward, bound as `ln_backward` with the H100 one as
+// `ln_backward_h100`); nothing in them is sized for the 5090 but the shared-memory budget, which the B200 exceeds.
 #define MWE_SM120 1
 #include <torch/extension.h>
 #pragma push_macro("PYBIND11_MODULE")
@@ -20,7 +20,8 @@
 #include "pe_ca_sm100.cuh"
 
 namespace {
-// the rows of the encoder (MODE 0: 317 = two N = 160 MMAs) / decoder (MODE 1: 157, one N = 160 MMA) table a pair adds to, from its 16-byte code
+// the rows of the encoder (MODE 0: 317 = two N = 160 MMAs) / decoder (MODE
+// 1: 157, one N = 160 MMA) table a pair adds to, from its 16-byte code
 template <int MODE>
 struct GeomRows {
   static constexpr int NPADMAX = MODE == 0 ? 320 : 160, TCOLS = MODE == 0 ? 512 : 256, MAXR = MODE == 0 ? 11 : 2, CB = 16;

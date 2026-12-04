@@ -1,15 +1,16 @@
-// dw_atom.cu — the weight-gradient products of the AF3 atom block's backward in ONE launch (+ one reduction launch), sm_100a, tcgen05, fp32 sums
-// (the split-K structure of the SWA block's dw_bf16.cu / dw_tf32.cu, with a runtime problem table and the gradients written straight to the weights'
-// own buffers, in their dtypes):
+// dw_atom.cu — the weight-gradient products of the AF3 atom block's backward in ONE launch (+ one reduction launch), sm_100a, tcgen05, fp32
+// sums (the split-K structure of the SWA block's dw_bf16.cu / dw_tf32.cu, with a runtime problem table and the gradients written straight
+// to the weights' own buffers, in their dtypes):
 //
 //   D_p[m][n] = sum_r A_p[r][m] B_p[r][n]          problem p: A_p [R, 128 mb_p] (a column view of a [R, *] tensor), B_p [R, nn_p]
 //
-// Every operand is a row-major [R, cols] tensor; D = A^T B with both operands MN-major in the 128-B swizzle (bf16: TMA boxes [32 rows][64 bf16], UMMA
-// layout type 2, SBO 1024, LBO = the distance between 64-column atoms; fp32 (-DDW_F32, TF32 MMAs): boxes [16 rows][32 fp32] with 32-B atoms, "128a32").
-// A CTA takes a row slice of ONE problem (CTAs per problem proportional to its bytes), streams it by TMA through a ring of stages, accumulates the whole
-// [128 mb, nn] output in TMEM (mb accumulators of nn columns, <= 512) and writes the partial sum to a workspace; the reduction kernel adds the slices of
-// every element in slice order (deterministic) and converts it to the destination dtype / address of its 128-row block (Out table).
-// These products read ~1 GB at 196608 rows: the kernel is bound by memory, not by the tensor pipe.
+// Every operand is a row-major [R, cols] tensor; D = A^T B with both operands MN-major in the 128-B swizzle (bf16: TMA boxes [32 rows][64
+// bf16], UMMA layout type 2, SBO 1024, LBO = the distance between 64-column atoms; fp32 (-DDW_F32, TF32 MMAs): boxes [16 rows][32 fp32]
+// with 32-B atoms, "128a32"). A CTA takes a row slice of ONE problem (CTAs per problem proportional to its bytes), streams it by TMA
+// through a ring of stages, accumulates the whole [128 mb, nn] output in TMEM (mb accumulators of nn columns, <= 512) and writes the
+// partial sum to a workspace; the reduction kernel adds the slices of every element in slice order (deterministic) and converts it to the
+// destination dtype / address of its 128-row block (Out table). These products read ~1 GB at 196608 rows: the kernel is bound by memory,
+// not by the tensor pipe.
 // Warps: 0 TMA producer, 1 MMA issuer, 2 TMEM allocator, 4-7 epilogue (thread = row m = TMEM lane).
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"
@@ -147,7 +148,8 @@ atom_dw(const __grid_constant__ Maps maps, const __grid_constant__ Tab tab, floa
   if (warp == 2) { tc_fence_after(); tmem_dealloc(tmem, 512); }
 }
 
-// out of problem p, block mb, row, column group of four = sum over its slices (in order) of the workspace; fp32 or bf16 (RN) at the 128-row block's address
+// out of problem p, block mb, row, column group of four = sum over its slices
+// (in order) of the workspace; fp32 or bf16 (RN) at the 128-row block's address
 extern "C" __global__ void __launch_bounds__(256)
 atom_dw_reduce(const float* __restrict__ WS, const __grid_constant__ Tab tab, const __grid_constant__ Out out) {
   pdl_wait();                                                              // the partial sums come from the previous kernel

@@ -1,6 +1,6 @@
 // k1h.cu -- the TriMul front (k1w.cu) on M = 64 tcgen05 tiles, for small L inference (D64 / D128, [P, M] planes):
 //   xn       = bf16(fma((x - mean) * rstd, g, b))      plane[c] = bf16(sigmoid(xn Wg_c^T) * (xn Wp_c^T))      (masked pairs: 0)
-// Why (2026-11-17, round 3 sixth pass): at L128 / L256 k1w runs one 128-token tile per CTA and its time is that tile's dependency
+// Why: at L128 / L256 k1w runs one 128-token tile per CTA and its time is that tile's dependency
 // chain (load -> LayerNorm on one thread per row -> MMA -> epilogue on 32 rows per warp -> store). Here a tile is 64 tokens
 // (tcgen05.mma cta_group::1 M = 64): twice the CTAs, two per SM (<= 113 KB shared memory, 256 TMEM columns, 384 threads each),
 // the LayerNorm of a row on two threads (half the channels each, statistics combined by one shuffle) and the epilogue on 16 rows per
@@ -392,7 +392,8 @@ torch::Tensor k1h_tl() {
 #endif
 }
 
-// rf3 < 0: off; > 0 RoseTTAFold3's constant length factor on the left projection; == 0 f = bf16(1 / max(n, 1)), n the kept tokens of tokmask [L]
+// rf3 < 0: off; > 0 RoseTTAFold3's constant length factor on the left
+// projection; == 0 f = bf16(1 / max(n, 1)), n the kept tokens of tokmask [L]
 void k1h_forward(torch::Tensor x, torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor wrg, c10::optional<torch::Tensor> tokmask,
                  torch::Tensor gamma, torch::Tensor beta, torch::Tensor planes, int64_t grid, double eps) {
   k1h_forward_impl(x, wl, wlg, wr, wrg, tokmask, gamma, beta, planes, grid, eps, -1.0);

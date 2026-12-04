@@ -1,7 +1,8 @@
-// fused_tf32.cu — the fp32 (TF32) path's inference row stages fused around the attention (sm_100a, tcgen05 kind::tf32): two kernels in place
-// of the eight launches (3 AdaLNs, the gate, 4 GEMMs) atom_gemm_tf32 / rows_tf32 take, with the same arithmetic.
+// fused_tf32.cu — the fp32 (TF32) path's inference row stages fused around the attention (sm_100a, tcgen05 kind::tf32): two kernels in
+// place of the eight launches (3 AdaLNs, the gate, 4 GEMMs) atom_gemm_tf32 / rows_tf32 take, with the same arithmetic.
 //
-//   atom_pre_tf32   x1 = LN(s) s1 + b1  (cross mode: xkv = LN(x1) mks + mkb; cross = 2, AlphaFold 3's parallel K / V norm: LN(s) mks + mkb)  ->  P = [x1 | x1 | xkv | xkv] . Wp^T  (+ bq on q),
+//   atom_pre_tf32   x1 = LN(s) s1 + b1  (cross mode: xkv = LN(x1) mks + mkb; cross = 2, AlphaFold 3's parallel K / V norm: LN(s) mks + mkb)
+//                   ->  P = [x1 | x1 | xkv | xkv] . Wp^T  (+ bq on q),
 //                   P [M, 512] fp32 with the q / k / v blocks rounded to tf32 (RNA: they only feed the attention's MMAs)
 //   atom_post_tf32  gated = sigmoid(g) o;  a1 = s + so (gated Wo^T);  x2 = LN(a1) s2 + b2;  h = silu(x2 Wa^T) (x2 Wb^T);
 //                   out = a1 + st (h Ws^T)                                                              out [M, 128] fp32
@@ -9,12 +10,14 @@
 // Work units (persistent CTAs: unit blockIdx.x + i gridDim.x). The row-wise stages run on CUDA cores and write the MMA A operands straight
 // into shared memory in the K-major 128-B-swizzled layout TMA would give (four K-slices of [128 rows][32 fp32] = 16 KB each, chunk q of row
 // r at r * 128 + ((q ^ (r & 7)) << 4)), rounded to tf32 to nearest (cvt.rna; a kind::tf32 MMA truncates); the activations between the
-// products never leave the SM. Weights (tf32-rounded host packs, K-major) stream through a 3-slot ring of 32 KB K-slices by TMA, in the order
-// the MMAs take them. Work units: a CTA's unit is a serial latency chain (ncu, round 4: ~5 % issue utilisation), so the number of units
-// against the 148 SMs decides the time. The first nfull 128-row tiles are full units, the remaining tiles are split in two half units each
-// (a half unit costs ~0.7-0.8 of a full one, measured round 5): the host splits all tiles when the halves fit one wave (few tiles), and only
-// the tail beyond the full waves when ITS halves fit one wave (4096 atoms: 148 full units + 24 halves instead of 160 tiles in two rounds).
-//   pre   full: 128 rows x the 512 columns (Wp rows 0..255, then 256..511);  half: 128 rows x 256 columns (column half cb: Wp rows 256 cb ..;
+// products never leave the SM. Weights (tf32-rounded host packs, K-major) stream through a 3-slot ring of 32 KB K-slices by TMA, in the
+// order the MMAs take them. Work units: a CTA's unit is a serial latency chain (ncu: ~5 % issue utilisation), so the number of
+// units against the 148 SMs decides the time. The first nfull 128-row tiles are full units, the remaining tiles are split in two half units
+// each (a half unit costs ~0.7-0.8 of a full one, measured): the host splits all tiles when the halves fit one wave (few tiles),
+// and only the tail beyond the full waves when ITS halves fit one wave (4096 atoms: 148 full units + 24 halves instead of 160 tiles in two
+// rounds).
+//   pre   full: 128 rows x the 512 columns (Wp rows 0..255, then 256..511);  half: 128 rows x 256 columns (column half cb: Wp rows 256 cb
+//         ..;
 //         A = x1, or xkv for the cross mode's k | v half)
 //   post  full: 128 rows;  half: 64 rows (the MMAs still run M = 128, TMEM lanes / A rows 64..127 hold garbage nobody reads; the row phases
 //         do half the rows)
@@ -44,7 +47,7 @@ static_assert(O_H % 1024 == 0 && O_W % 1024 == 0 && SLOT % 1024 == 0, "1 KB alig
 static_assert(SMEM_BYTES == 229632, "keep sm100_atom.KERNELS_FUSED32 in step");
 constexpr int EPB = 4096;                                            // pre: per-warp TMA-store staging (2 x 4 KB, inside tile A)
 #ifndef KQLN
-#define KQLN 0     // B200 variant path (2026-11-17): RoseTTAFold3's affine LayerNorm of the flat q and k (pre; KQ = [wq | bq | wk | bk] fp32 [4][128])
+#define KQLN 0     // B200 variant path: RoseTTAFold3's affine LayerNorm of the flat q and k (pre; KQ = [wq | bq | wk | bk] fp32 [4][128])
 #endif
 #ifndef PARS
 #define PARS 0     // ... the parallel schedule (post: x2 = LN(s) s2 + b2; RoseTTAFold3, Chai-1)
@@ -53,14 +56,15 @@ constexpr int EPB = 4096;                                            // pre: per
 #define UP 0       // ... Boltz-2's up-gated SwiGLU (post: the hidden in four 64-wide quarters, [a | b | u] 192 accumulator columns each;
 #endif             // mwu the pack [Wa_q; Wb_q; Wu_q] for q = 0..3, [768, 128], box 32 x 192)
 #ifndef EARLY
-#define EARLY (PARS && !UP)   // B200 variant path, round 3b (2026-11-17): post, the parallel schedule: the whole transition (x2 = LN(s) s2 + b2 -> [a | b] -> h -> t) reads only s and
-#endif                        // the tables, complete when this kernel starts as the attention's dependent: it runs before the wait, under the
-                              // attention; gated -> y = gated Wo^T (Wo last in the ring) and the output phase follow the wait
+#define EARLY (PARS && !UP)   // B200 variant path: post, the parallel schedule: the whole transition (x2 = LN(s) s2 + b2 -> [a | b] -> h ->
+#endif                        // t) reads only s and the tables, complete when this kernel starts as the attention's dependent: it runs
+                              // before the wait, under the attention; gated -> y = gated Wo^T (Wo last in the ring) and the output phase
+                              // follow the wait
 static_assert(!EARLY || (PARS && !UP), "EARLY: the parallel schedule's post build");
 #ifndef PAIR
-#define PAIR 0   // post (round 3 part 6): a CTA pair (cluster of 2) per unit: CTA rank r takes hidden half r ([Wa_r; Wb_r], Ws_r: 12 weight
-#endif           // slices, not 20); both make y and x2; rank 1 hands its partial t_1 = h_1 Ws_1^T to rank 0 through DSMEM (into rank 0's tile H,
-                 // once rank 0's MMAs are done: hfree), rank 0 adds t = t_0 + t_1 (always in this order) and writes the output
+#define PAIR 0   // post: a CTA pair (cluster of 2) per unit: CTA rank r takes hidden half r ([Wa_r; Wb_r], Ws_r: 12 weight
+#endif           // slices, not 20); both make y and x2; rank 1 hands its partial t_1 = h_1 Ws_1^T to rank 0 through DSMEM (into rank 0's
+                 // tile H, once rank 0's MMAs are done: hfree), rank 0 adds t = t_0 + t_1 (always in this order) and writes the output
 static_assert(!PAIR || (!EARLY && !PARS), "PAIR: the default / RMS / UP post builds");
 #if PAIR
 #define PCID ((int)blockIdx.x >> 1)   // post: the unit loop runs over clusters
@@ -69,7 +73,7 @@ static_assert(!PAIR || (!EARLY && !PARS), "PAIR: the default / RMS / UP post bui
 #define PCID ((int)blockIdx.x)
 #define PCN ((int)gridDim.x)
 #endif
-#if PAIR   // UP on a pair (round 3 part 7): CTA rank r takes the hidden quarters 2 r, 2 r + 1
+#if PAIR   // UP on a pair: CTA rank r takes the hidden quarters 2 r, 2 r + 1
 #define NQ 2
 #define QOF(qq) (2 * (int)rk + (qq))
 #else
@@ -78,7 +82,8 @@ static_assert(!PAIR || (!EARLY && !PARS), "PAIR: the default / RMS / UP post bui
 #endif
 
 #ifndef TRACE
-#define TRACE 0  // development only (-DTRACE=1, never a shipped build): %globaltimer stamps per CTA and phase in g_tr (read by _tools' probe)
+#define TRACE 0  // development only (-DTRACE=1, never a shipped build): %globaltimer
+                 // stamps per CTA and phase in g_tr (read by _tools' probe)
 #endif
 #if TRACE
 __device__ unsigned long long g_tr[296][32];
@@ -183,8 +188,8 @@ DEVI void put_chunk(const CUtensorMap* map, uint32_t sbase, int& nst, int lane, 
 
 // the common prologue: barriers, TMEM, PDL
 // mode 2 (EARLY post): no wait here, the compute warps wait before the attention's outputs; mode 1: warp 3 (the L2 prefetcher) waits
-// itself, after prefetching the rows that are complete before the chain's last launch (round 3 part 10)
-// xn: xfull's arrival count (PAIR: 256 remote arrivals of the per-thread exchange; 1 for the bulk-copy exchange, round 3 part 14)
+// itself, after prefetching the rows that are complete before the chain's last launch
+// xn: xfull's arrival count (PAIR: 256 remote arrivals of the per-thread exchange; 1 for the bulk-copy exchange)
 DEVI uint32_t setup(Bars& B, int warp, int mode = 0, uint32_t xn = 256) {
   if (threadIdx.x == 0) {
     for (int s = 0; s < NSTMAX; ++s) { mbar_init(&B.wfull[s], 1); mbar_init(&B.wempty[s], 1); }
@@ -196,11 +201,15 @@ DEVI uint32_t setup(Bars& B, int warp, int mode = 0, uint32_t xn = 256) {
   __syncthreads();
   tc_fence_after();
 #if PAIR
-  cluster_sync();                                                    // the peer's barriers are initialised before any remote arrive -- BEFORE
-#endif                                                               // the wait (round 3 part 10: after it, the weight stream waited too)
-  if (mode != 2 && warp != 0 && !(mode == 1 && warp == 3)) {         // warp 0 streams only the constant weight packs (round 3 part 8): it starts
-    pdl_wait();                                                      // before the wait (the packs are made >= 2 launches earlier: complete by
-    pdl_launch();                                                    // PDL's wait-then-launch chain); the others wait for the previous outputs
+  cluster_sync();                                                    // the peer's barriers are initialised before any remote arrive --
+#endif                                                               // BEFORE the wait (after it, the weight stream waited
+                                                                     // too)
+  if (mode != 2 && warp != 0 && !(mode == 1 && warp == 3)) {         // warp 0 streams only the constant weight
+                                                                     // packs: it starts
+    pdl_wait();                                                      // before the wait (the packs are made
+                                                                     // >= 2 launches earlier: complete by
+    pdl_launch();                                                    // PDL's wait-then-launch chain); the
+                                                                     // others wait for the previous outputs
   }
   return B.tmem;
 }
@@ -235,13 +244,14 @@ DEVI void commit_acc(Bars& B) {
 }
 DEVI void wload(Bars& B, uint32_t su, int gi, const CUtensorMap* m, int c0, int c1, uint32_t bytes) {   // producer: weight slice gi
   const int slot = gi % NST;
-  if ((int)(threadIdx.x & 31) != slot) return;                       // lane s of warp 0 issues ring slot s (round 3 part 8: one thread issues
+  if ((int)(threadIdx.x & 31) != slot) return;                       // lane s of warp 0 issues ring slot s
+                                                                     // (one thread issues
   if (gi >= NST) mbar_wait(&B.wempty[slot], ((gi / NST) - 1) & 1);   // about one TMA load per ~600 clk, whatever the box)
   mbar_expect_tx(&B.wfull[slot], bytes);
   tma_load_2d(su + O_W + (uint32_t)slot * SLOT, m, &B.wfull[slot], c0, c1);
 }
-// post: unit u's (first row, row count), by value (by-reference outputs went through the stack: ptxas, round 7)
-// nfull = -1 (round 3 part 5, 2026-11-17): every tile as four 32-row quarter units (few tiles: the quarters fit one wave)
+// post: unit u's (first row, row count), by value (by-reference outputs went through the stack: ptxas)
+// nfull = -1: every tile as four 32-row quarter units (few tiles: the quarters fit one wave)
 DEVI int2 unit_rows(int u, int nfull) {
   return nfull < 0 ? make_int2(32 * u, 32) : u < nfull ? make_int2(128 * u, 128) : make_int2(128 * nfull + 64 * (u - nfull), 64);
 }
@@ -287,8 +297,8 @@ atom_pre_tf32(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
   const uint32_t tmem = setup(B, warp, 1);
   if (threadIdx.x == 128) TRS(1);
   auto unit = [&](int i) { return (int)blockIdx.x + i * (int)gridDim.x; };
-  // a unit's column half (a half unit), or -1 (a full unit: all 512 columns); its first row and row count. nfull = -1 (round 3 part 5,
-  // 2026-11-17): every tile as four quarter units, 64 rows x one column half (unit 4 t + 2 rh + cb)
+  // a unit's column half (a half unit), or -1 (a full unit: all 512 columns); its first row and row count. nfull = -1:
+  // every tile as four quarter units, 64 rows x one column half (unit 4 t + 2 rh + cb)
   auto half_of = [&](int u) { return nfull < 0 ? (u & 1) : u < nfull ? -1 : ((u - nfull) & 1); };
   auto row0_of = [&](int u) { return nfull < 0 ? 128 * (u >> 2) + 64 * ((u >> 1) & 1) : 128 * (u < nfull ? u : nfull + ((u - nfull) >> 1)); };
   const int rt = nfull < 0 ? 64 : 128;                              // a unit's rows
@@ -314,7 +324,7 @@ atom_pre_tf32(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
     }
   } else if (warp == 3) {
     for (int i = 0; i < my && i < 2; ++i) pf_rows(s, 128, row0_of(unit(i)), rt, lane);   // s: the block input, complete before the chain
-    pdl_wait();                                                      // (round 3 part 10: s before the wait, the tables after it)
+    pdl_wait();                                                      // (s before the wait, the tables after it)
     for (int i = 0; i < my && i < 2; ++i) {                          // the first two units' rows into L2
       const int m0 = row0_of(unit(i)), cb = half_of(unit(i)), t0 = m0 % mrows;
       pf_rows(s1, mld, t0, rt, lane); pf_rows(b1, mld, t0, rt, lane);
@@ -386,13 +396,14 @@ atom_pre_tf32(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
       fence_proxy_async();                                           // generic-proxy writes -> the MMAs' (async-proxy) reads
       __syncwarp();
       if (lane == 0) mbar_arrive(&B.afull);
-      // ---------------------------------------------------------------- lane per row: P out of TMEM (bias on q, tf32 rounding on q / k / v)
+      // ----------------------------------------------------------------
+      // lane per row: P out of TMEM (bias on q, tf32 rounding on q / k / v)
       mbar_wait(&B.accf, i & 1);
       tc_fence_after();
       const int c0 = cb < 0 ? 0 : 8 * cb, nch = cb < 0 ? 16 : 8;   // P's 32-column chunks of this unit; TMEM column 32 (c - c0)
 #if KQLN
-      // whole 128-column blocks per warpgroup (block b to warpgroup b & 1): q (0) and k (1) get the flat LayerNorm of their row (lane = row:
-      // two passes over the block's four TMEM chunks for the statistics, a third applies it), v / g leave as they are
+      // whole 128-column blocks per warpgroup (block b to warpgroup b & 1): q (0) and k (1) get the flat LayerNorm of their row (lane =
+      // row: two passes over the block's four TMEM chunks for the statistics, a third applies it), v / g leave as they are
       for (int b = c0 >> 2; b < (c0 + nch) >> 2; ++b) {
         if ((b & 1) != wg || !act) continue;
         float mean = 0.f, rstd = 1.f;
@@ -466,8 +477,9 @@ atom_pre_tf32(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
 }
 
 // ==================================================================================================================== post
-// o [M, 128] (row stride 128), g rows gld apart, s [M, 128], so / s2 / b2 / st rows mld apart (mrows rows, read at r % mrows); mwo: Wo [128, 128] (box 32 x 128), mwu: the
-// interleaved [Wa_0; Wb_0; Wa_1; Wb_1] [512, 128] (box 32 x 256), mws: Ws [128, 256] (box 32 x 128). out [M, 128]. nfull: see the header.
+// o [M, 128] (row stride 128), g rows gld apart, s [M, 128], so / s2 / b2 / st rows mld apart (mrows rows, read at r % mrows); mwo: Wo
+// [128, 128] (box 32 x 128), mwu: the interleaved [Wa_0; Wb_0; Wa_1; Wb_1] [512, 128] (box 32 x 256), mws: Ws [128, 256] (box 32 x 128).
+// out [M, 128]. nfull: see the header.
 extern "C" __global__ void __maxnreg__(168)
 atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ CUtensorMap mwu, const __grid_constant__ CUtensorMap mws,
                const float* __restrict__ o, const float* __restrict__ g, int gld, const float* __restrict__ s, const float* __restrict__ so,
@@ -480,7 +492,7 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
 #if PAIR
   const uint32_t rk = cluster_rank();                                // this CTA's hidden half
 #endif
-  // the CTA's unit count is recomputed at the top of each warp role (held across the role switch it lived on the stack: ptxas, round 7);
+  // the CTA's unit count is recomputed at the top of each warp role (held across the role switch it lived on the stack: ptxas);
   // a unit's first row and row count (unit_rows): full units are 128-row tiles, then 64-row halves of the remaining tiles
   const uint32_t sa = su + O_A, sh = su + O_H;
   const uint32_t tmem = setup(B, warp, EARLY ? 2 : 1);               // (PAIR: the cluster barrier is inside setup, before the wait)
@@ -588,8 +600,10 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
     }
   } else if (warp == 3) {
     const int my = post_units(M, nfull);
-    for (int i = 0; i < my && i < 2; ++i) {                          // the first two units' rows into L2: g, s and the tables (complete before
-      const int2 ur = unit_rows(PCID + i * PCN, nfull);              // the chain's last launch) before the wait, o after it (round 3 part 10)
+    for (int i = 0; i < my && i < 2; ++i) {                          // the first two units' rows into L2:
+                                                                     // g, s and the tables (complete before
+      const int2 ur = unit_rows(PCID + i * PCN, nfull);              // the chain's last launch) before the
+                                                                     // wait, o after it
       const int m0 = ur.x, rt = ur.y, t0 = m0 % mrows;
       pf_rows(g, gld, m0, rt, lane); pf_rows(s, 128, m0, rt, lane); pf_rows(so, mld, t0, rt, lane);
       pf_rows(s2, mld, t0, rt, lane); pf_rows(b2, mld, t0, rt, lane); pf_rows(st, mld, t0, rt, lane);
@@ -743,7 +757,8 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
         ln4x4(x, eps);
 #endif
 #pragma unroll
-        for (int h2 = 0; h2 < 4; h2 += 2) {                          // s2, b2 two rows at a time (the phase's register peak: 16 + 16 values)
+        for (int h2 = 0; h2 < 4; h2 += 2) {                          // s2, b2 two rows at a time (the phase's
+                                                                     // register peak: 16 + 16 values)
           float4 sc[2], sf[2];
 #pragma unroll
           for (int k = 0; k < 2; ++k) {
@@ -805,7 +820,8 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
         if (lane == 0) mbar_arrive(&B.hfull);
       }
 #endif  // EARLY
-      // ---------------------------------------------------------------- lane per row: y -> tile A, t -> tile H (every MMA of the unit is done)
+      // ---------------------------------------------------------------- lane
+      // per row: y -> tile A, t -> tile H (every MMA of the unit is done)
       mbar_wait(&B.accf, (nc++) & 1);
       tc_fence_after();
 #if PAIR
@@ -892,7 +908,7 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
 }
 
 // ==================================================================================================================== post, transposed
-// atom_post_tf32t (round 3 part 10, 2026-11-18): atom_post_tf32's arithmetic for quarter units (32 rows; few tiles), with every product
+// atom_post_tf32t: atom_post_tf32's arithmetic for quarter units (32 rows; few tiles), with every product
 // taken TRANSPOSED: D^T [128 features, 32 rows] = W [128 x K] . X^T, the weight slice the A operand (M = 128) and the unit's 32 activation
 // rows the B operand (N = 32). The row-major M = 128 form ran 128-row MMAs for 32 real rows: the trace had the MMA chains (Wo, [a | b],
 // Ws) at 0.8 / 1.2-1.6 / 0.8 us of a ~12.5 us post-attention chain -- the TF32 tensor rate (~3900 FLOP / clk / SM), not the weights.
@@ -907,11 +923,11 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
 // smem: X 16 KB (gated, x2, then t / t_0) | Y 16 KB (y) | H 32 KB (h: K = hidden; PAIR: h_r in the first 16 KB, rank 1's t_1 in the
 // second) | EARLY: X2 16 KB (x2) | the weight ring of 16 KB granules ([128 rows x 32 K], one A operand each).
 // TMEM: y^T 0..31, the parts (a, b[, u]) of hidden block hl at 32 + 32 (NP hl + p), t^T after them.
-// -DTU64=1 (round 3 part 11, 2026-11-18): the same kernels on 64-row units (N = 64), for the tiles whose halves fit one wave but whose
+// -DTU64=1: the same kernels on 64-row units (N = 64), for the tiles whose halves fit one wave but whose
 // quarters do not (38..74 tiles: 1024 atoms x 5 samples, 5120 - 9472 rows; 80 CTAs at 40 tiles where the 32-row form needs 160). The
-// tiles grow (X / Y 32 KB, H 64 KB; EARLY: x2 shares X -- every MMA that reads x2 is done before gated is written), the ring has 6 granules,
-// the TMEM columns are 64 a part, a thread of the TMEM phases takes 32 rows (two 16-column halves), and the row phases run 8 rows a warp in
-// two rounds of 4 (only g held from before the wait; a1 recomputed from Y for the output -- the same fmaf).
+// tiles grow (X / Y 32 KB, H 64 KB; EARLY: x2 shares X -- every MMA that reads x2 is done before gated is written), the ring has 6
+// granules, the TMEM columns are 64 a part, a thread of the TMEM phases takes 32 rows (two 16-column halves), and the row phases run 8 rows
+// a warp in two rounds of 4 (only g held from before the wait; a1 recomputed from Y for the output -- the same fmaf).
 #ifndef TU64
 #define TU64 0
 #endif
@@ -953,8 +969,9 @@ DEVI void put_col16_peer(uint32_t base, int f, int r0, const float (&v)[16], uin
 }
 #endif
 #ifndef XBULK
-#define XBULK 0   // (round 3 part 14) 1: PAIR rank 1 writes t_1 into its own smem, then ONE bulk copy moves it to rank 0 (bitwise equal, level:
-#endif            // the exchange phase 0.65-0.72 us either way, latency not stores; the F16 PAIR build always copies); 0: per-thread DSMEM stores
+#define XBULK 0   // 1: PAIR rank 1 writes t_1 into its own smem, then ONE bulk copy moves it to rank 0 (bitwise equal,
+#endif            // level: the exchange phase 0.65-0.72 us either way, latency not stores; the F16 PAIR build always copies); 0: per-thread
+                  // DSMEM stores
 // bytes at src (this CTA) -> the same-layout buffer at local offset dst in CTA `rank` of the cluster, completing on that CTA's barrier bar
 DEVI void bulk_to_peer(uint32_t dst, uint32_t src, uint32_t bytes, uint64_t* bar, uint32_t rank) {
   uint32_t d, b;
@@ -987,7 +1004,8 @@ DEVI void wload_hid(Bars& B, uint32_t wb, int& gi, const CUtensorMap* mwu, int h
 struct MmaT {
   uint32_t wb;
   int gi;
-  DEVI void one(Bars& B, uint32_t d, uint32_t bact, bool acc) {      // D^T (+)= the next weight granule [128 x 32 K] . X^T (32 rows, K-slice at bact)
+  DEVI void one(Bars& B, uint32_t d, uint32_t bact, bool acc) {      // D^T (+)= the next weight granule [128 x
+                                                                     // 32 K] . X^T (32 rows, K-slice at bact)
     constexpr uint32_t IT = idesc_tf32(128, TU);
     const int slot = gi % NGT;
     mbar_wait(&B.wfull[slot], (gi / NGT) & 1);
@@ -1092,7 +1110,8 @@ atom_post_tf32t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__
     for (int i = 0; i < my; ++i) {
       const int m0 = TU * (PCID + i * PCN);
       const size_t tsh = (size_t)(m0 - m0 % mrows);
-      float4 gv[8];                                                  // g (from pre, complete before the chain's last launch): before the wait
+      float4 gv[8];                                                  // g (from pre, complete before the
+                                                                     // chain's last launch): before the wait
 #pragma unroll
       for (int k = 0; k < 8; ++k) gv[k] = ldg4(g + (size_t)(m0 + e + 8 * k) * gld + 4 * lane);
       auto x2_phase = [&](bool from_s) {                            // x2 = LN(.) s2 + b2 -> X: of s (EARLY) or of a1 = s + so y (y in Y)
@@ -1336,7 +1355,8 @@ atom_post_tf32t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__
       }
       if (EARLY) gated_phase();
       if (warp == 4 && lane == 0) TRS(7);
-      // ---------------------------------------------------------------- feature per lane: t^T -> X (PAIR rank 1: t_1 -> rank 0's H, second half)
+      // ---------------------------------------------------------------- feature
+      // per lane: t^T -> X (PAIR rank 1: t_1 -> rank 0's H, second half)
       mbar_wait(&B.accf, (nc++) & 1);
       tc_fence_after();
       if (warp == 4 && lane == 0) TRS(8);
@@ -1348,9 +1368,12 @@ atom_post_tf32t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__
         if (rk == 1) {
           if (i > 0) mbar_wait_cl(&B.hfree, (i - 1) & 1);           // rank 0 has read the previous unit's t_1
 #if XBULK
-          put_col16(ht + 16384u, f, r16, v);                         // t_1 -> this CTA's H second half (unused here), then one 16 KB bulk copy
-          tc_fence_before();                                         // into rank 0's H second half, completing on its xfull (count 1, armed by
-          fence_proxy_async();                                       // rank 0 with the bytes): one instruction where the 256 threads issued 16
+          put_col16(ht + 16384u, f, r16, v);                         // t_1 -> this CTA's H second half (unused
+                                                                     // here), then one 16 KB bulk copy
+          tc_fence_before();                                         // into rank 0's H second half, completing
+                                                                     // on its xfull (count 1, armed by
+          fence_proxy_async();                                       // rank 0 with the bytes): one instruction
+                                                                     // where the 256 threads issued 16
           named_bar_sync(1, 256);                                    // DSMEM stores each (the copy's source is read before rank 0's xfull
           if (threadIdx.x == 128) bulk_to_peer(ht + 16384u, ht + 16384u, 16384u, &B.xfull, 0);   // completes, i.e. before its hfree)
 #else
@@ -1364,7 +1387,8 @@ atom_post_tf32t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__
         if (threadIdx.x == 128) mbar_expect_tx(&B.xfull, 16384u);   // rank 0 arms its xfull for the copy (arrival + bytes)
 #endif
 #endif
-        put_col16(xa, f, r16, v);                                    // (X: every MMA that reads X is done -- the t MMAs completed after them)
+        put_col16(xa, f, r16, v);                                    // (X: every MMA that reads X is done
+                                                                     // -- the t MMAs completed after them)
       }
       tc_fence_before();
       named_bar_sync(1, 256);
@@ -1407,11 +1431,12 @@ atom_post_tf32t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__
 
 #if !UP && !PARS && !PAIR
 // ==================================================================================================================== pre, transposed
-// atom_pre_tf32t (round 3 part 10): atom_pre_tf32's arithmetic for 32-row units over all 512 columns (few tiles: 4 units a tile, one a CTA),
-// the products transposed as in atom_post_tf32t: P^T [128 columns of block b, 32 rows] = Wp_b . X^T (block b's 128 Wp rows the A operand,
-// in 16 KB granules [128 x 32 K]; the unit's x1 / xkv rows the N = 32 B operand). The row form ran 64-row units through M = 128 MMAs of
-// N = 256 (the trace: ~1.1 us of MMA, two row-phase rounds of 4 rows a warp, 4 of 8 warps in the epilogue); here a warp normalises 4 rows in
-// one round with all its loads in flight, the MMAs do the real rows only and every warp writes P (one 32 x 32 chunk per accumulator half).
+// atom_pre_tf32t: atom_pre_tf32's arithmetic for 32-row units over all 512 columns (few tiles: 4 units a tile, one a
+// CTA), the products transposed as in atom_post_tf32t: P^T [128 columns of block b, 32 rows] = Wp_b . X^T (block b's 128 Wp rows the A
+// operand, in 16 KB granules [128 x 32 K]; the unit's x1 / xkv rows the N = 32 B operand). The row form ran 64-row units through M = 128
+// MMAs of N = 256 (the trace: ~1.1 us of MMA, two row-phase rounds of 4 rows a warp, 4 of 8 warps in the epilogue); here a warp normalises
+// 4 rows in one round with all its loads in flight, the MMAs do the real rows only and every warp writes P (one 32 x 32 chunk per
+// accumulator half).
 // smem: X1 16 KB | XKV 16 KB (cross) | the ring: 10 granules from 32 KB on (the 16 Wp granules stream through it in block order) | the
 // epilogue's stagings (4 KB a warp; blocks 0 | 1 leave while the MMAs of blocks 2 | 3 still stream through the ring).
 // TMEM: P^T block b at columns 32 b .. 32 b + 31 (lane = column of the block).
@@ -1513,7 +1538,8 @@ atom_pre_tf32t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ 
     for (int i = 0; i < my; ++i) {
       const int m0 = row0(i);
       const size_t tsh = (size_t)(m0 - m0 % mrows);
-      // ---------------------------------------------------------------- warp per row (4 rows a warp, every load in flight): AdaLN 1 (+ K / V)
+      // ---------------------------------------------------------------- warp
+      // per row (4 rows a warp, every load in flight): AdaLN 1 (+ K / V)
 #if TU64
 #pragma unroll 1
 #else
@@ -1565,7 +1591,8 @@ atom_pre_tf32t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ 
       __syncwarp();
       if (lane == 0) mbar_arrive(&B.afull);
       if (warp == 4 && lane == 0) TRS(2);
-      // ---------------------------------------------------------------- feature per lane: P^T blocks (2 h + wg) -> P (bias on q, tf32 rounding)
+      // ---------------------------------------------------------------- feature
+      // per lane: P^T blocks (2 h + wg) -> P (bias on q, tf32 rounding)
       for (int h = 0; h < 2; ++h) {
         mbar_wait(&B.accf, (2 * i + h) & 1);
         tc_fence_after();
@@ -1581,7 +1608,8 @@ atom_pre_tf32t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ 
         tld(tl + (uint32_t)(TU * b + 32 * c), v);
         float bias = b == 0 ? __ldg(bq + f) : 0.f;
 #if KQLN
-        if (b < 2) {                                                 // RoseTTAFold3: the flat LayerNorm of q (+ bq) / k over the block's 128
+        if (b < 2) {                                                 // RoseTTAFold3: the flat LayerNorm of
+                                                                     // q (+ bq) / k over the block's 128
           const uint32_t rb = su + OP_K + (uint32_t)wg * 1024u;      // columns, per row: 4 warps (this warpgroup) hold them; XKV is free
 #pragma unroll                                                       // (not cross) -- partial sums [2][4 warps][32 rows] there
           for (int j = 0; j < 32; ++j) v[j] += bias;
@@ -1637,17 +1665,20 @@ atom_pre_tf32t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ 
 }
 #endif  // !UP && !PARS && !PAIR
 
-// ==================================================================================================================== fp16-exact transposed units
-// -DF16=1 (round 3 part 14, 2026-11-18): atom_post_f16t / atom_pre_f16t -- atom_post_tf32t / atom_pre_tf32t with kind::f16 products on fp16
+// ==================================================================================================================== fp16-exact
+// transposed units -DF16=1: atom_post_f16t / atom_pre_f16t -- atom_post_tf32t / atom_pre_tf32t with kind::f16 products on fp16
 // operands that hold the tf32 operands EXACTLY: a tf32 value has 11 significant bits, as an fp16 one has, so it IS an fp16 value whenever
 // it lies in fp16's normal range [2^-14, 65504]. Every operand is scaled by a power of two first:
-//   weights (host, b200_atom._f16pack): per pack block, the largest magnitude into [2^14, 2^15); the host checks that every element then is an
+//   weights (host, b200_atom._f16pack): per pack block, the largest magnitude into [2^14, 2^15); the host checks that every element then is
+//   an
 //     fp16 value bit for bit and runs the tf32 kernels otherwise (a block spanning more than ~2^29 in magnitude);
-//   activations (here, per row): gated, x2, x1 / xkv: the row's largest magnitude (of the tf32-rounded values) into [2^14, 2^15) (warp butterfly
+//   activations (here, per row): gated, x2, x1 / xkv: the row's largest magnitude (of the tf32-rounded values) into [2^14, 2^15) (warp
+//   butterfly
 //     max in the warp-per-row phases); h (feature per lane: its rows' maxima are not at hand) from a bound, |h| <= (A1 X + 0.2785) B1 X
 //     [U1 X] times 2 (X the row's max |x2|, A1 / B1 / U1 the largest L1 norm of a Wa / Wb / Wu row, host; |silu(a)| <= max(a, 0.2785)).
 //   The accumulators are multiplied back by the exact inverse powers 2^-(e_w + e_row) (pow2 times pow2: exact in fp32's normal range).
-//   Range: no overflow (|v| 2^e < 2^15 <= 65504); an element below 2^-29 of its row's maximum (h: of the bound) lands in fp16's subnormals and
+//   Range: no overflow (|v| 2^e < 2^15 <= 65504); an element below 2^-29 of its row's maximum (h: of the bound) lands in fp16's subnormals
+//   and
 //   may lose low bits (absolute error <= 2^-25 2^-e: below 2^-39 of the row's maximum, far under the tf32 rounding of that maximum).
 // Half the MMA instructions (K = 16 a kind::f16 MMA, 8 a kind::tf32 one), half the weight bytes (granules [128 x 64 K] fp16 of 16 KB), half
 // the operand tiles; the products sum the same exact partial products in the tensor core's own K grouping (16 against 8).
@@ -1734,7 +1765,8 @@ DEVI void wloadH(Bars& B, uint32_t wb, int gi, const CUtensorMap* m, int c0, int
 struct MmaH {
   uint32_t wb;
   int gi;
-  DEVI void one(Bars& B, uint32_t d, uint32_t bact, bool acc) {      // D^T (+)= the next granule [128 x 64 K] . X^T (TU rows, K-slice at bact)
+  DEVI void one(Bars& B, uint32_t d, uint32_t bact, bool acc) {      // D^T (+)= the next granule [128 x 64
+                                                                     // K] . X^T (TU rows, K-slice at bact)
     const int slot = gi % NGH;
     mbar_wait(&B.wfull[slot], (gi / NGH) & 1);
     tc_fence_after();
@@ -1837,7 +1869,8 @@ atom_post_f16t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
     pdl_wait();
     for (int i = 0; i < my && i < 2; ++i) pf_rows(o, 128, TU * (PCID + i * PCN), TU, lane);
   } else if (warp >= 4) {
-    constexpr int RPT = TU / 2, NHH = RPT / 16, NRD = TU / 32;       // a TMEM-phase thread: one feature x RPT rows; row phases: NRD rounds of 4
+    constexpr int RPT = TU / 2, NHH = RPT / 16, NRD = TU / 32;       // a TMEM-phase thread: one feature x RPT
+                                                                     // rows; row phases: NRD rounds of 4
     const int e = warp - 4, qd = warp & 3, wg = e >> 2, f = 32 * qd + lane, rb = RPT * wg;
     const uint32_t tl = tmem + ((uint32_t)(32 * qd) << 16) + (uint32_t)rb;
     int nc = 0;
@@ -1863,13 +1896,14 @@ atom_post_f16t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
           sth[k] = ldg4(st + (row - tsh) * mld + 4 * lane);
         }
       }
-      float4 gv[TU / 8];                                             // g (from pre, complete before the chain's last launch): before the wait
+      float4 gv[TU / 8];                                             // g (from pre, complete before the
+                                                                     // chain's last launch): before the wait
 #pragma unroll
       for (int k = 0; k < TU / 8; ++k) gv[k] = ldg4(g + (size_t)(m0 + e + 8 * k) * gld + 4 * lane);
 #if TU64 && POST1R
-      // (round 3 part 15, -DPOST1R=1) the x2 phase's row inputs (s, so, s2, b2: complete before the chain) one round AHEAD: round 0's before
-      // the wait for y (non-EARLY: issued under the Wo MMAs), round rd + 1's at the start of round rd (the two dependent load rounds took
-      // ~3.3 us of the 64-row post, Protenix 1024 x 5)
+      // (-DPOST1R=1) the x2 phase's row inputs (s, so, s2, b2: complete before the chain) one round AHEAD: round 0's
+      // before the wait for y (non-EARLY: issued under the Wo MMAs), round rd + 1's at the start of round rd (the two dependent load rounds
+      // took ~3.3 us of the 64-row post, Protenix 1024 x 5)
       float4 xq[2][4][4];                                            // [buffer][s, so, s2, b2][row k]
       auto x2_ld = [&](int rd, float4 (&q)[4][4], bool from_s) {
 #pragma unroll
@@ -2053,7 +2087,8 @@ atom_post_f16t(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
       }
       if (warp == 4 && lane == 0) TRS(7);
       if (EARLY) gated_phase();
-      // ---------------------------------------------------------------- feature per lane: t^T (unscaled) -> T fp32 (PAIR rank 1: then to rank 0)
+      // ---------------------------------------------------------------- feature
+      // per lane: t^T (unscaled) -> T fp32 (PAIR rank 1: then to rank 0)
       mbar_wait(&B.accf, (nc++) & 1);
       tc_fence_after();
       if (warp == 4 && lane == 0) TRS(8);
@@ -2153,7 +2188,8 @@ atom_pre_f16t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
 
   if (warp == 0) {
     static_assert(NGQ == 8, "atom_pre_f16t: all of Wp resident");
-    if (lane < NGQ && my > 0) {                                      // all of Wp ONCE (granule 2 b + k from lane 2 b + k): resident for every
+    if (lane < NGQ && my > 0) {                                      // all of Wp ONCE (granule 2 b + k from
+                                                                     // lane 2 b + k): resident for every
       const int b = lane >> 1, k = lane & 1;                         // unit of this CTA (the persistent many-unit grids load it once)
       mbar_expect_tx(&B.wfull[lane], (uint32_t)GRT);
       tma_load_2d(wb + (uint32_t)lane * GRT, &mwp, &B.wfull[lane], 64 * k, 128 * b);
@@ -2195,8 +2231,8 @@ atom_pre_f16t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
     for (int i = 0; i < my; ++i) {
       const int m0 = row0(i);
       const size_t tsh = (size_t)(m0 - m0 % mrows);
-      // ---------------------------------------------------------------- warp per row (4 rows a warp a round): AdaLN 1 (+ K / V), row scales
-      // round rg of 4 rows from its loaded inputs (s, the AdaLN 1 table rows, the cross mode's K / V table rows)
+      // ---------------------------------------------------------------- warp per row (4 rows a warp a round): AdaLN 1 (+ K / V), row
+      // scales round rg of 4 rows from its loaded inputs (s, the AdaLN 1 table rows, the cross mode's K / V table rows)
       auto row_round = [&](int rg, const float4 (&sv)[4], const float4 (&scv)[4], const float4 (&sf)[4], const float4 (&kc)[4],
                            const float4 (&kf)[4]) {
         float x[4][4], xr[4][4], kv[4][4], m1[4], mk[4];
@@ -2253,8 +2289,9 @@ atom_pre_f16t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
         for (int k = 0; k < 4; ++k) v[k] = ldg4(p + ((size_t)(mr + e + 8 * k) - sh) * ld + 4 * lane);
       };
 #if TU64 && PRE1R
-      // (round 3 part 15, -DPRE1R=1) the 64-row unit's two rounds from ONE load round: s of both before the wait, the tables of both right
-      // after it (the two dependent rounds took 3.3 + 2.4 us of L2 / HBM latency, Protenix 1024 x 5); the cross mode keeps the per-round form
+      // (-DPRE1R=1) the 64-row unit's two rounds from ONE load round: s of both before the wait, the tables of both right
+      // after it (the two dependent rounds took 3.3 + 2.4 us of L2 / HBM
+      // latency, Protenix 1024 x 5); the cross mode keeps the per-round form
       if (!cross) {
         float4 sa[2][4], ta[2][4], fa[2][4];
 #pragma unroll
@@ -2307,7 +2344,8 @@ atom_pre_f16t(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
       if (lane == 0) mbar_arrive(&B.afull);
       named_bar_sync(1, 256);                                        // the row factors, before the epilogue reads them
       if (warp == 4 && lane == 0) TRS(2);
-      // ---------------------------------------------------------------- feature per lane: P^T blocks (2 h + wg) -> P (bias on q, tf32 rounding)
+      // ---------------------------------------------------------------- feature
+      // per lane: P^T blocks (2 h + wg) -> P (bias on q, tf32 rounding)
       for (int h = 0; h < 2; ++h) {
         mbar_wait(&B.accf, (2 * i + h) & 1);
         tc_fence_after();

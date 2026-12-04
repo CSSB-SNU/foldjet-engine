@@ -17,9 +17,10 @@ __device__ __forceinline__ uint32_t pack2h(float a, float b) {       // fp16 pai
   return r;
 }
 constexpr int NH = 4;                                     // heads (bias outputs)
-// VTW (opt-in FP8 PV route, h100_sm90.FP8_PV_FUSED): V leaves the front as two e4m3 planes of V^T (hi, and the rounding residual x16 rounded again), the
-// layout the FP8 core reads (triattn_h16_sm90.cu, TA_F8HL): [B, N, 4 heads, 2 planes, 32 channels, S keys], the keys of each group of 32 permuted by
-// vt_pos; the scale is static (VINV [4] = 1 / the per-head power of two), values past 448 saturate and set OVF.
+// VTW (opt-in FP8 PV route, h100_sm90.FP8_PV_FUSED): V leaves the front as two e4m3 planes of V^T (hi, and the rounding residual x16
+// rounded again), the layout the FP8 core reads (triattn_h16_sm90.cu, TA_F8HL): [B, N, 4 heads, 2 planes, 32 channels, S keys], the keys of
+// each group of 32 permuted by vt_pos; the scale is static (VINV [4] = 1 / the per-head power of two), values past 448 saturate and set
+// OVF.
 __device__ __forceinline__ unsigned short cvt_e4m3x2(float hi_elem, float lo_elem) {   // lo_elem -> the low byte
   unsigned short r;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(hi_elem), "f"(lo_elem));
@@ -55,10 +56,12 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace fr
 
 // NOUT: 4 (q, k, v, g), or 3 (q, k, v: the inference tail tri_tail_sm90<true> projects the gate itself from x)
-template <int NOUT, int VTW = 0, bool QK8 = false>   // VTW: 0 off, 1 = V^T hi plane, 2 = hi + lo planes; QK8 (EXPERIMENTAL, with VTW): q / k leave as e4m3 (q / sq, k * sq per head: QKINV [8] = 1 / sq | sq)
+template <int NOUT, int VTW = 0, bool QK8 = false>   // VTW: 0 off, 1 = V^T hi plane, 2 = hi + lo planes; QK8 (EXPERIMENTAL, with
+                                                     // VTW): q / k leave as e4m3 (q / sq, k * sq per head: QKINV [8] = 1 / sq | sq)
 __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
     int L, int ntiles, float eps, float inv_scale, int tr,
-    int h16,                                              // q / k / v and the bias in fp16 (the operands of the fp16 core, triattn_h16_sm90.cu); g stays bf16
+    int h16,                                              // q / k / v and the bias in fp16 (the operands of
+                                                          // the fp16 core, triattn_h16_sm90.cu); g stays bf16
     const __grid_constant__ CUtensorMap xmap,             // x [R][128] bf16, box (64, 128), 128B swizzle (tr: the 4-D transposed pair map)
     const __grid_constant__ CUtensorMap wmap,             // W4 [512][128] bf16, box (64, 256), 128B swizzle
     const __grid_constant__ CUtensorMap wbmap,            // Wb16 [16][128] bf16, box (64, 16), 128B swizzle
@@ -69,7 +72,8 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
     const __grid_constant__ CUtensorMap vmap,
     const __grid_constant__ CUtensorMap gmap,
     void* __restrict__ BIAS,                              // [B][4][L][L] bf16, or fp16 (h16)
-    unsigned char* __restrict__ VT, const float* __restrict__ VINV, int* __restrict__ OVF,   // VTW: V^T planes, 1 / scale per head, overflow flag
+    unsigned char* __restrict__ VT, const float* __restrict__ VINV, int* __restrict__ OVF,   // VTW: V^T planes, 1 / scale
+                                                                                             // per head, overflow flag
     const float* __restrict__ QKINV = nullptr) {
   using namespace fr;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -173,8 +177,8 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
         named_sync(3 + w, 128);
       }
       if (QK8 && c < 2) {
-        // EXPERIMENTAL (QK8): q (c 0) / k (c 1) as e4m3 rows of 128 bytes, staged over this warpgroup's rows of the x stage's first half (128B swizzle: chunk ^ row % 8),
-        // then one TMA store of [64 rows][128 bytes] (the host made omaps[c] a uint8 map)
+        // EXPERIMENTAL (QK8): q (c 0) / k (c 1) as e4m3 rows of 128 bytes, staged over this warpgroup's rows of the x stage's first half
+        // (128B swizzle: chunk ^ row % 8), then one TMA store of [64 rows][128 bytes] (the host made omaps[c] a uint8 map)
         unsigned char* st8 = smb + (xs - sW) + w * 8192;
         float inv[4];
 #pragma unroll
@@ -201,9 +205,10 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
         continue;
       }
       if (VTW && c == 2) {
-        // V as e4m3 hi / lo planes of V^T: this warpgroup's 64 keys, staged transposed [plane][channel][64 keys] in the two 8 KiB pieces of the x stage
-        // it owns (plane p at p * 16 KiB + w * 8 KiB; the previous chunk's TMA store has finished reading them), 64-byte rows with the words
-        // XOR-swizzled by 4 (channel / 2 mod 4) (conflict-free byte stores), then stored as 16-byte chunks: 64 contiguous keys per (head, plane, channel)
+        // V as e4m3 hi / lo planes of V^T: this warpgroup's 64 keys, staged transposed [plane][channel][64 keys] in the two 8 KiB pieces of
+        // the x stage it owns (plane p at p * 16 KiB + w * 8 KiB; the previous chunk's TMA store has finished reading them), 64-byte rows
+        // with the words XOR-swizzled by 4 (channel / 2 mod 4) (conflict-free byte stores), then stored as 16-byte chunks: 64 contiguous
+        // keys per (head, plane, channel)
         unsigned char* st8 = smb + (xs - sW) + w * 8192;
         float inv[4];
 #pragma unroll
@@ -1235,7 +1240,7 @@ __device__ __forceinline__ void l2_prefetch_pair(const void* map, int c0, int ro
 #ifndef FW_LAG
 #define FW_LAG 3      // the four producers of a group stay within this many tiles of each other (a counter per group in global memory):
 #endif                // free-running, the group's CTAs drifted apart and x left the L2 between their reads (1.44 GB of DRAM reads for
-                      // 0.54 GB of x at L1024, 2026-11-13).  0: free-running
+                      // 0.54 GB of x at L1024).  0: free-running
 __device__ __forceinline__ int ld_acquire_gpu(const int* p) {
   int v; asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
 }
@@ -1258,7 +1263,8 @@ template <int CW> struct Cfg {
 struct Outs { void* p[4]; long ldo; };                    // q, k, v, g and their row stride (elements)
 }  // namespace fw
 
-template <int CW, int VTW = 0>   // VTW: 1 = V leaves the group-2 CTA as the FP8 core's e4m3 V^T hi plane (static scale VINV [8]; overflow flag OVF), no fp16 V
+template <int CW, int VTW = 0>   // VTW: 1 = V leaves the group-2 CTA as the FP8 core's e4m3 V^T
+                                 // hi plane (static scale VINV [8]; overflow flag OVF), no fp16 V
 __global__ void __launch_bounds__(fw::THREADS, 1) tri_front_wide_sm90(
     int L, int ntiles, float eps, float inv_scale, int tr, int h16, int nh,
     const __grid_constant__ CUtensorMap xmap,             // x [R][CW] bf16, box (64, 64), 128B swizzle (tr: the 4-D transposed pair map)
@@ -1270,20 +1276,23 @@ __global__ void __launch_bounds__(fw::THREADS, 1) tri_front_wide_sm90(
     fw::Outs outs,                                        // q / k / v ([R][CW], fp16 when h16, else bf16), g ([R][CW] bf16)
     void* __restrict__ BIAS,                              // [B][nh][L][L] bf16, or fp16 (h16)
     int* __restrict__ SYNC,                               // [groups] zeroed tile counters (FW_LAG), or nullptr
-    unsigned char* __restrict__ VT, const float* __restrict__ VINV, int* __restrict__ OVF) {   // VTW: V^T planes [B][L][nh][1][32][L], 1 / scale per head, overflow flag
+    unsigned char* __restrict__ VT, const float* __restrict__ VINV, int* __restrict__ OVF) {   // VTW: V^T planes [B][L][nh][1][32][L],
+                                                                                               // 1 / scale per head, overflow flag
   using namespace fw;
   using Q = Cfg<CW>;
   constexpr int KB = Q::KB, XT = Q::XT, WT = Q::WT, WBT = Q::WBT;
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
   const uint32_t sW = sa(smb), sWb = sW + WT * 2, sX = sWb + WBT * 2, sGB = sX + 2 * XT * 2, bar0 = sGB + 3 * CW * 4;
-  float* gb = reinterpret_cast<float*>(smb + (sGB - sW));                    // this projection's S1 [CW] | S0 [CW] (+ gate bias) | the heads' S1 [8] | S0 [8]
+  float* gb = reinterpret_cast<float*>(smb + (sGB - sW));                    // this projection's S1 [CW] | S0 [CW] (+
+                                                                             // gate bias) | the heads' S1 [8] | S0 [8]
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 24 + 8 * s; };                       // count 4: every warp of the consumer holds its fragments
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   const int grp = blockIdx.x & 3, G = gridDim.x >> 2, idx = blockIdx.x >> 2;
-  constexpr int NS = 4 * CW + HB;                          // FOLD: S1 [NS] | S0 [NS]; entries = the q | k | v | g output columns, then the heads
+  constexpr int NS = 4 * CW + HB;                          // FOLD: S1 [NS] | S0 [NS]; entries = the q |
+                                                           // k | v | g output columns, then the heads
   for (int c = tid; c < 2 * CW + 2 * HB; c += THREADS)
     gb[c] = c < CW ? FOLD[grp * CW + c]
           : c < 2 * CW ? FOLD[NS + grp * CW + c - CW] + (grp == 3 && GBIAS != nullptr ? GBIAS[c - CW] : 0.f)
@@ -1435,9 +1444,10 @@ __global__ void __launch_bounds__(fw::THREADS, 1) tri_front_wide_sm90(
         }
       }
       if (VTW && grp == 2) {
-        // V as the e4m3 hi plane of V^T (static per-head scale, from the fp16-rounded V as `vt_quant` takes it).  This warpgroup's 64 keys x 128 channels of the half, staged transposed
-        // [channel][64 keys] (64-byte rows, words XOR-swizzled by 4 * ((channel / 2) mod 4)) in the 8 KiB past the kernel's smem; the lane pair (g8 even / odd) swaps
-        // bytes (one shuffle per 4 channels and half) so each lane holds the whole word of 4 channels: keys 16 wi + 4 (g8 / 2) + 2 hf + (g8 & 1) are the word's bytes.
+        // V as the e4m3 hi plane of V^T (static per-head scale, from the fp16-rounded V as `vt_quant` takes it).  This warpgroup's 64 keys
+        // x 128 channels of the half, staged transposed [channel][64 keys] (64-byte rows, words XOR-swizzled by 4 * ((channel / 2) mod 4))
+        // in the 8 KiB past the kernel's smem; the lane pair (g8 even / odd) swaps bytes (one shuffle per 4 channels and half) so each lane
+        // holds the whole word of 4 channels: keys 16 wi + 4 (g8 / 2) + 2 hf + (g8 & 1) are the word's bytes.
         unsigned char* st8 = smb + (Q::SMEM - 1024) + w * 8192;
         const int pw = 4 * wi + (g8 >> 1), odd = g8 & 1;
         bool vovf = false;
@@ -1593,8 +1603,9 @@ std::vector<torch::Tensor> tri_front(torch::Tensor x, torch::Tensor lnw, torch::
   r.resize(5);
   return r;
 }
-// The front with V written as the FP8 core's two e4m3 planes of V^T (static scale: vinv fp32 [4] = 1 / per-head power of two): -> q, k, v (empty), g (empty), bias, vt
-// (ovf: a persistent int32 [1], set to 1 when a value passed 448 after scaling and saturated).  Inference, gate in the tail (h16, three projections).
+// The front with V written as the FP8 core's two e4m3 planes of V^T (static scale: vinv fp32 [4] = 1 / per-head power of two): -> q, k, v
+// (empty), g (empty), bias, vt (ovf: a persistent int32 [1], set to 1 when a value passed 448 after scaling and saturated).  Inference,
+// gate in the tail (h16, three projections).
 std::vector<torch::Tensor> tri_front_vt(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb16,
                                         torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, torch::Tensor vinv, torch::Tensor ovf, int64_t planes,
                                         c10::optional<torch::Tensor> qkinv) {
@@ -1761,7 +1772,8 @@ std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::
   return {o8[0], o8[1], o8[2], o8[3], o8[4], o8[5], o8[6], o8[7]};
 }
 
-// one launch: [Wq; Wk; Wv; Wg] -> w4 [512, 128] bf16, Wb -> wb16 [16, 128] (rows >= 4 zero), Wo -> wo16 [128, 128] bf16 (inputs fp32 or bf16)
+// one launch: [Wq; Wk; Wv; Wg] -> w4 [512, 128] bf16, Wb -> wb16 [16, 128]
+// (rows >= 4 zero), Wo -> wo16 [128, 128] bf16 (inputs fp32 or bf16)
 __device__ __forceinline__ float to_f32(float v) { return v; }
 __device__ __forceinline__ float to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 template <typename T>
@@ -1889,8 +1901,9 @@ std::vector<torch::Tensor> tri_front_wide(torch::Tensor x, torch::Tensor fold, d
 }
 
 // the wide pack, LayerNorm folded in (y = (x - mu) r gamma + beta, so y . W^T = r (x . Wf^T - mu S1) + S0 with Wf = W diag(gamma),
-// S1 = Wf 1 (of the bf16 Wf the GEMM reads), S0 = W beta): [Wq; Wk; Wv; Wg] [C, C] each -> wpk [4 C, C] bf16 = Wf in the wide front's row order (within each 128-row half, packed row
-// n = 8 i + 2 t + e holds output row 32 (i / 4) + 8 t + 2 (i % 4) + e), Wb [nh, C] -> wb8 [8, C] = Wb diag(gamma) (rows >= nh zero), Wo -> wo16 [C, C] bf16;
+// S1 = Wf 1 (of the bf16 Wf the GEMM reads), S0 = W beta): [Wq; Wk; Wv; Wg] [C, C] each -> wpk [4 C, C] bf16 = Wf in the wide front's row
+// order (within each 128-row half, packed row n = 8 i + 2 t + e holds output row 32 (i / 4) + 8 t + 2 (i % 4) + e), Wb [nh, C] -> wb8 [8,
+// C] = Wb diag(gamma) (rows >= nh zero), Wo -> wo16 [C, C] bf16;
 // tri_fold_wide_k: fold [2][4 C + 8] fp32 = S1 | S0 per output column of q | k | v | g, then per head (sums in fp64, one thread each)
 template <typename T>
 __global__ void __launch_bounds__(256) tri_pack_wide_k(const T* __restrict__ wq, const T* __restrict__ wk, const T* __restrict__ wv,

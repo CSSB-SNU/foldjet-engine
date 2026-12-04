@@ -178,7 +178,8 @@ atom_tr_bwd_gate_sm100(const __grid_constant__ CUtensorMap mdy, const __grid_con
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     if (lane == 0) {
       if (w == 0) {
@@ -224,7 +225,8 @@ atom_tr_bwd_gate_sm100(const __grid_constant__ CUtensorMap mdy, const __grid_con
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     if (w == 0) {
       mbar_wait(&B.wfull, 0);
@@ -269,7 +271,8 @@ atom_tr_bwd_gate_sm100(const __grid_constant__ CUtensorMap mdy, const __grid_con
     const uint32_t aoff = sw128((uint32_t)ar, (uint32_t)ak);
     const uint32_t fj = (uint32_t)(8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
     auto faddr = [&](uint32_t base, uint32_t ch) { return base + (ch >> 6) * KB + fj * 128u + ((((ch & 63u) >> 3) ^ (fj & 7u)) << 4); };
-    float bsum[16];                                                        // d bts over this thread's rows: channels 8 ak + e, 64 + 8 ak + e
+    float bsum[16];                                                        // d bts over this thread's rows:
+                                                                           // channels 8 ak + e, 64 + 8 ak + e
 #pragma unroll
     for (int e = 0; e < 16; ++e) bsum[e] = 0.f;
     for (int i = 0; 2 * i + w < ntT; ++i) {

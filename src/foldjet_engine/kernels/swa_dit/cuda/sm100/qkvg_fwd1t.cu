@@ -19,21 +19,23 @@ using namespace s100;
 #define TRACE 0
 #endif
 #ifndef SAVE
-#define SAVE 0        // 1 (round 3 part 8, training): also store x, rn(p_q), rn(p_k) (qkvg_fwd2's saves) for the backward
+#define SAVE 0        // 1 (training): also store x, rn(p_q), rn(p_k) (qkvg_fwd2's saves) for the backward
 #endif
 #ifndef LATE_WAIT
-#define LATE_WAIT 0   // 1: no wait before the input loads -- the kernel before (mod_fwd LATE_TRIGGER) let this one start only after its own wait,
-                      // so every input is final; the stores still wait (this kernel ends after the modulation kernel beside it)
+#define LATE_WAIT 0   // 1: no wait before the input loads -- the kernel before (mod_fwd LATE_TRIGGER) let this one start only after its own
+                      // wait, so every input is final; the stores still wait (this kernel ends after the modulation kernel beside it)
 #endif
 #ifndef IN_FIRST
-#define IN_FIRST 1                         // the tile inputs before Wmod in the TMA queue (0: Wmod first, before the wait for the previous kernel)
+#define IN_FIRST 1                         // the tile inputs before Wmod in the TMA queue (0: Wmod
+                                           // first, before the wait for the previous kernel)
 #endif
 #define TRP(i, cond) do { if (TRACE && blockIdx.x == 0 && (cond)) TRb[i] = clock64(); } while (0)
 
 constexpr int C = 128, H = 4, D = 32, AT = 32;
 constexpr int KBLK = 4096;                                                 // [32 rows][64] bf16, SW128
 constexpr int T_ = 2 * KBLK;                                               // [32][128] row-major tile (8 KB)
-// W (4 x 32 KB) | Wmod[0:256] (2 x 32 KB; later the staging tiles Q | K | V (head-major: 4 heads x [32][32], SW64) | G) | q -> x | c -> a | cos | sin
+// W (4 x 32 KB) | Wmod[0:256] (2 x 32 KB; later the staging tiles Q | K | V
+// (head-major: 4 heads x [32][32], SW64) | G) | q -> x | c -> a | cos | sin
 constexpr int O_W = 0, O_WM = 4 * 32768, O_HQ = O_WM, O_HK = O_HQ + T_, O_HV = O_HK + T_, O_G = O_HV + T_, O_X = O_WM + 2 * 32768,
               O_CT = O_X + T_, O_CS = O_CT + T_, O_SN = O_CS + AT * 64;
 constexpr int O_PQ = O_G + T_, O_PK = O_PQ + T_;                          // SAVE staging, also over Wmod (after its MMAs)
@@ -85,7 +87,7 @@ swa_qkvg_fwd1t_sm100(const __grid_constant__ CUtensorMap mq, const __grid_consta
   const uint32_t su = smem_u32(sm);
   Bars& B = *reinterpret_cast<Bars*>(sm + O_BAR);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  // pair (B200 2026-11-18, round 3 part 12): two CTAs per tile (grid = 2 x tiles <= SMs), rank r makes the projections p = r and r + 2
+  // pair (B200): two CTAs per tile (grid = 2 x tiles <= SMs), rank r makes the projections p = r and r + 2
   // (rank 0: Q, V; rank 1: K, G) -- half of W loaded, half the MMAs, one epilogue pass per warpgroup instead of two. Both make a and x
   // (rank 0 stores the x save). No exchange between the two: the same bits as one CTA per tile.
   const int rank = pair ? (int)(blockIdx.x & 1u) : 0, tile = (int)blockIdx.x >> pair;
@@ -191,7 +193,8 @@ swa_qkvg_fwd1t_sm100(const __grid_constant__ CUtensorMap mq, const __grid_consta
     float* red = reinterpret_cast<float*>(sm + O_RED);                     // [2 wg][4 warps][16 rows]
     float* rsv = reinterpret_cast<float*>(sm + O_RS);                      // [2 wg][16 rows] rstd
     float* rrv = reinterpret_cast<float*>(sm + O_RR);                      // [2 wg][4 warps (heads)][32 rows] head-RMS factor
-    const uint32_t tl = tmem + (lb << 16) + 16 * wg;                       // this thread's lane (channel), the warpgroup's 16 columns (rows)
+    const uint32_t tl = tmem + (lb << 16) + 16 * wg;                       // this thread's lane (channel), the
+                                                                           // warpgroup's 16 columns (rows)
     mbar_wait(&B.infull, 0);
   TRP(3, tid == 128);
     // ---- a = rn(silu(c)) in place, rows 16 wg .. of channel c (the kit sigmoid, as mod_fwd.cu)
@@ -248,7 +251,8 @@ swa_qkvg_fwd1t_sm100(const __grid_constant__ CUtensorMap mq, const __grid_consta
     const uint32_t sw_l = (uint32_t)(lane & 7) * 2, ck = (uint32_t)lane >> 3;
 #pragma unroll 1
     for (int pp = 0; pp < 2 - pair; ++pp) {
-      const int p = pair ? rank + 2 * wg : wg + 2 * pp;                   // wg 0: Q (0), V (2); wg 1: K (1), G (3) (pair: rank r -> r, r + 2)
+      const int p = pair ? rank + 2 * wg : wg + 2 * pp;                   // wg 0: Q (0), V (2); wg 1: K (1),
+                                                                          // G (3) (pair: rank r -> r, r + 2)
       const uint32_t tacc = tmem + (lb << 16) + T_ACC + 32 * p;
       uint32_t av[32];
       tmem_ld32(tacc, av);

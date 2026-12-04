@@ -1,15 +1,19 @@
 // node_fwd_sm80.cuh -- the fused ProteinMPNN encoder node message on A100 (sm_80), forward and no-grad inference:
 //
-//   pre = bf16(bf16(q + bf16(E W1e^T)) + nb[idx])    act = bf16(gelu(pre))    hid = bf16(act W2^T + b2)    reduced[g, :] = sum_k mask[g, k] bf16(gelu(hid)) / scale
+//   pre = bf16(bf16(q + bf16(E W1e^T)) + nb[idx])    act = bf16(gelu(pre))    hid = bf16(act W2^T + b2)
+//     reduced[g, :] = sum_k mask[g, k] bf16(gelu(hid)) / scale
 //
-// E [G * K, 128] bf16 edge states, q [G, 128] the query projection (one row per group), nb [NN, 128] the neighbour projection TABLE gathered by idx [G * K] (int64, rows of the table), W1e / W2 [128, 128] bf16
-// [out, in], mask fp32 or bf16 [G * K], reduced [G, 128] fp32; K <= 128 (K = 48 is the shipped graph).  The rounding points are the Triton kernel's and the bf16 PyTorch module's.
+// E [G * K, 128] bf16 edge states, q [G, 128] the query projection (one row per group), nb [NN, 128] the neighbour projection TABLE
+// gathered by idx [G * K] (int64, rows of the table), W1e / W2 [128, 128] bf16 [out, in], mask fp32 or bf16 [G * K], reduced [G, 128] fp32;
+// K <= 128 (K = 48 is the shipped graph).  The rounding points are the Triton kernel's and the bf16 PyTorch module's.
 //
-// Per 16-row tile of a group, one warp, no inter-warp traffic:  GEMM 1 (E W1e^T) in the natural orientation, C[n][o] (n = g8 + 8 h, o = 8 j + 2 q4 (+1)): A = the E tile through ldmatrix, B = W1e through
-// ldmatrix; the epilogue adds q (a register row), the gathered neighbour row (cp.async-gathered into a shared tile: the table is small and lives in L2) and runs the first GELU, and its packed result IS the
-// B-fragment layout of the transposed second GEMM  C^T[o'][n] = sum_o W2[o'][o] act[n][o]  (A = W2 through ldmatrix), whose epilogue (bias, GELU, mask) sums over the columns n -- thread-local plus one quad
-// shuffle per group.  Both weights stay in shared memory (64 KB, swizzled, one copy per CTA of 8 warps).  The edge tile of the next tile is requested when GEMM 1 has consumed this one, the gathered neighbour tile
-// when the epilogue has; the next tile's indices and mask are read into registers at the start of a tile.
+// Per 16-row tile of a group, one warp, no inter-warp traffic:  GEMM 1 (E W1e^T) in the natural orientation, C[n][o] (n = g8 + 8 h, o = 8 j
+// + 2 q4 (+1)): A = the E tile through ldmatrix, B = W1e through ldmatrix; the epilogue adds q (a register row), the gathered neighbour row
+// (cp.async-gathered into a shared tile: the table is small and lives in L2) and runs the first GELU, and its packed result IS the
+// B-fragment layout of the transposed second GEMM  C^T[o'][n] = sum_o W2[o'][o] act[n][o]  (A = W2 through ldmatrix), whose epilogue (bias,
+// GELU, mask) sums over the columns n -- thread-local plus one quad shuffle per group.  Both weights stay in shared memory (64 KB,
+// swizzled, one copy per CTA of 8 warps).  The edge tile of the next tile is requested when GEMM 1 has consumed this one, the
+// gathered neighbour tile when the epilogue has; the next tile's indices and mask are read into registers at the start of a tile.
 #pragma once
 #include "mpnn_common.cuh"
 
@@ -31,7 +35,8 @@ struct NodeFwdParams {
 };
 
 #ifndef MP_NODE_FWD_HALVES
-#define MP_NODE_FWD_HALVES 1     // 1: GEMM 1 and its epilogue run in two halves of 64 output channels (32 accumulators live instead of 64): the register budget of 12 warps per SM
+#define MP_NODE_FWD_HALVES 1     // 1: GEMM 1 and its epilogue run in two halves of 64 output channels (32
+                                 // accumulators live instead of 64): the register budget of 12 warps per SM
 #endif
 #if defined(MWE_SM120) && !defined(MP_NODE_FWD_NW)
 #define MP_NODE_FWD_NW 4         // RTX 5090 (sm_120a): 99 KB of shared memory a block -- the two weights (64.5 KB) + 4 x 8 KB
@@ -73,12 +78,16 @@ __global__ void __launch_bounds__(NodeFwdCfg::NTHR, NodeFwdCfg::MINB) node_fwd_k
   const bf* sb2 = reinterpret_cast<const bf*>(smem_raw + C::W_BYTES);
 
   const int mi = lane >> 3, x7 = lane & 7;
-  const uint32_t ae = tbe + ((mi & 1) * 8 + x7) * 256;               // E tile as A fragments: matrix mi -> rows (mi & 1) * 8 + x7, granule 2 s + (mi >> 1)
+  const uint32_t ae = tbe + ((mi & 1) * 8 + x7) * 256;               // E tile as A fragments: matrix mi -> rows
+                                                                     // (mi & 1) * 8 + x7, granule 2 s + (mi >> 1)
   const int gae = mi >> 1;
-  const int gb1 = mi & 1, rb1 = mi >> 1;                              // W1e as B fragments: matrix mi -> o rows 8 (jt + (mi >> 1)) + x7, granule 2 s + (mi & 1)
-  const uint32_t aw2 = sw2 + ((mi & 1) * 8 + x7) * 256;               // W2 as A fragments: rows 16 m' + (mi & 1) * 8 + x7, granule 2 s' + (mi >> 1)
+  const int gb1 = mi & 1, rb1 = mi >> 1;                              // W1e as B fragments: matrix mi -> o rows 8 (jt
+                                                                      // + (mi >> 1)) + x7, granule 2 s + (mi & 1)
+  const uint32_t aw2 = sw2 + ((mi & 1) * 8 + x7) * 256;               // W2 as A fragments: rows 16 m' + (mi &
+                                                                      // 1) * 8 + x7, granule 2 s' + (mi >> 1)
 
-  // tile k of this warp = tile t of its group number gi: k / ntl by an invariant-divisor multiply (ntl <= 8, k < 2^29: exact; a 64-bit division by a runtime value is a subroutine call)
+  // tile k of this warp = tile t of its group number gi: k / ntl by an invariant-divisor multiply
+  // (ntl <= 8, k < 2^29: exact; a 64-bit division by a runtime value is a subroutine call)
   const uint32_t ntl_inv = ntl == 1 ? 0u : 0xFFFFFFFFu / (uint32_t)ntl + 1u;
   auto tile_info = [&](int64_t k, int64_t& row0, int& nv, int64_t& g, int& t) {
     const uint32_t ku = (uint32_t)k, giu = ntl == 1 ? ku : __umulhi(ku, ntl_inv);
@@ -161,7 +170,8 @@ __global__ void __launch_bounds__(NodeFwdCfg::NTHR, NodeFwdCfg::MINB) node_fwd_k
     cp_async_wait<0>();
     __syncwarp();
 
-    // ---- GEMM 1: C[n][o] = sum_i E[n][i] W1e[o][i]; epilogue 1: pre = bf16(bf16(q + bf16(acc)) + nb), act = bf16(gelu(pre)); act[j][h] = the pair (n = g8 + 8 h, o = 8 j + 2 q4 (+1))
+    // ---- GEMM 1: C[n][o] = sum_i E[n][i] W1e[o][i]; epilogue 1: pre = bf16(bf16(q + bf16(acc))
+    // + nb), act = bf16(gelu(pre)); act[j][h] = the pair (n = g8 + 8 h, o = 8 j + 2 q4 (+1))
     uint32_t actf[16][2];
 #if MP_NODE_FWD_HALVES
 #pragma unroll

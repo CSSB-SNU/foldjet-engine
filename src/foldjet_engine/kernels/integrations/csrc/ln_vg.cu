@@ -138,7 +138,8 @@ __device__ __forceinline__ uint32_t pack2(float a, float b) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// smem (bf16 elements from a 1 KiB-aligned base): [NST][TILE] x/y stages, [HC][64] Wv (K-major, 128B swizzle), [H][64][32] v staging (64B swizzle)
+// smem (bf16 elements from a 1 KiB-aligned base): [NST][TILE] x/y stages,
+// [HC][64] Wv (K-major, 128B swizzle), [H][64][32] v staging (64B swizzle)
 template <int NST, int NTOK> struct SMX { static constexpr int SX = 0, SW = SX + NST * NTOK * TILE, SV = SW + HC * D, SEND = SV + NTOK * H * BSR * C;
   static constexpr int BYTES = SEND * 2 + 1024 /* alignment slack */ + 64 /* barriers */; };
 

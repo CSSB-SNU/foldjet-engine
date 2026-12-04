@@ -1,11 +1,12 @@
 // rows_chunk_sm120.cu -- the RTX 5090 (sm_120a) launcher of the gated attention core over a chunk of pair rows (inference only).
 //
-// The width-generic inference forward (sm80_wide.py) materialises the front's output y [T, 4 H 32 + 8] for every token: 1040 B a token at d_pair 128,
-// 7 GiB at L 2688, which no longer fits the card's 32 GB next to an AF3 trunk.  The core needs no more than one pair row at a time (the bias [H, L, L] is
-// shared by all rows), so the chunked path (``sm80_wide._chunked_inference``) runs the front, this core and the output projection on chunks of rows:
-// q / k / v / gate / aout point at the chunk's first token, the grid covers its `rows` pair rows (the kernel's row index is blockIdx.y R), the bias is the
-// whole [1, H, L, L] plane.  The schedule is the one ``attn_fwd_gate<3>`` (``attn_fwd_gate_fast``) picks for the same L / H without out / lse, so a chunk's
-// rows are computed exactly as the monolithic call computes them.  The sm_80 sources are untouched (this file is built for sm_120a only).
+// The width-generic inference forward (sm80_wide.py) materialises the front's output y [T, 4 H 32 + 8] for every token: 1040 B a token at
+// d_pair 128, 7 GiB at L 2688, which no longer fits the card's 32 GB next to an AF3 trunk.  The core needs no more than one pair row at a
+// time (the bias [H, L, L] is shared by all rows), so the chunked path (``sm80_wide._chunked_inference``) runs the front, this core and the
+// output projection on chunks of rows: q / k / v / gate / aout point at the chunk's first token, the grid covers its `rows` pair rows (the
+// kernel's row index is blockIdx.y R), the bias is the whole [1, H, L, L] plane.  The schedule is the one ``attn_fwd_gate<3>``
+// (``attn_fwd_gate_fast``) picks for the same L / H without out / lse, so a chunk's rows are computed exactly as the monolithic call
+// computes them.  The sm_80 sources are untouched (this file is built for sm_120a only).
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
@@ -28,8 +29,8 @@ void launch_rows(const a100::AttnParams& p, int rows) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// aout [rows L, ldao] = bf16(sigmoid(gate) attention(q, k, v, bias)) for `rows` pair rows: q / k / v / gate token-major views of the chunk (row strides ld*),
-// bias [1, H, L, L] bf16 contiguous (masked keys = bf16 min).
+// aout [rows L, ldao] = bf16(sigmoid(gate) attention(q, k, v, bias)) for `rows` pair rows: q / k / v / gate token-major views of the chunk
+// (row strides ld*), bias [1, H, L, L] bf16 contiguous (masked keys = bf16 min).
 void attn_fwd_gate_rows(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor gate, torch::Tensor aout, int64_t L, int64_t H,
                         int64_t rows, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldgate, int64_t ldao, double scl) {
   for (auto* t : {&q, &k, &v, &bias, &gate, &aout}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == at::kBFloat16, "attn_fwd_gate_rows: bf16 CUDA tensors");

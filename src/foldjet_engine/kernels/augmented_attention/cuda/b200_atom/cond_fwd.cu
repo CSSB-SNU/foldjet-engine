@@ -198,7 +198,8 @@ void atom_cond_fwd_single_sm90(const __grid_constant__ CUtensorMap mc,
 // rounding points):
 //   cn_k = rn(LayerNorm_{g_k}(c))  (weight only, eps 1e-5; the attention's and the transition's AdaLN, k = 1, 2)
 //   mod = [ s1 | bi1 | so | s2 | bi2 | st ]  bf16 [M, 768]:
-//     s1 = rn(sigmoid(rn(cn1 Wsc1^T + bsc1)))   bi1 = rn(cn1 Wbi1^T)   so = rn(sigmoid(rn(c Wos^T + bos)))   (attention: AdaLN scale / shift, output gate)
+//     s1 = rn(sigmoid(rn(cn1 Wsc1^T + bsc1)))   bi1 = rn(cn1 Wbi1^T)   so = rn(sigmoid(rn(c Wos^T + bos)))
+//       (attention: AdaLN scale / shift, output gate)
 //     s2 = rn(sigmoid(rn(cn2 Wsc2^T + bsc2)))   bi2 = rn(cn2 Wbi2^T)   st = rn(sigmoid(rn(c Wts^T + bts)))   (transition: the same)
 //   The module only ever uses the four scales through their sigmoids, so they leave as rn(sigmoid) (the same rounding points, and what
 //   autograd's sigmoid backward reads); the consumers (pre_fwd, post_fwd) then need no transcendental for them.
@@ -216,17 +217,21 @@ using namespace s100;
 #define NI 4
 #endif
 #ifndef RMS
-#define RMS 0                      // ESMFold2: every table from rn(silu(c)), no sigmoid (scales identity-centred by their bias 1); gridDim.y = 3,
-#endif                             // the third half the K / V AdaLN's [scale | shift] into mout2 (its third projection is not stored)
+#define RMS 0                      // ESMFold2: every table from rn(silu(c)), no sigmoid (scales identity-centred by their bias 1);
+#endif                             // gridDim.y = 3, the third half the K / V AdaLN's [scale | shift] into mout2 (its third projection is
+                                   // not stored)
 #ifndef KV
 #define KV 0                       // Protenix / AlphaFold 3 inference (-DKV=1): gridDim.y = 3, the third half the K / V AdaLN's raw tables
-#endif                             // rn(rn(LayerNorm_{g3}(c)) [Wkv_scale; Wkv_shift]^T) into mout2 (no bias, no sigmoid; W [1152, 128], BIAS [1152])
+#endif                             // rn(rn(LayerNorm_{g3}(c)) [Wkv_scale; Wkv_shift]^T) into
+                                   // mout2 (no bias, no sigmoid; W [1152, 128], BIAS [1152])
 #ifndef PF
-#define PF 0                               // B200 variant path, round 3b (2026-11-17): warp 3 prefetches this CTA's first input tile into L2 at the
-#endif                                     // start (a hint: under the previous kernel, before griddepcontrol.wait); PFP = the tensor's base (null: off)
+#define PF 0                               // B200 variant path: warp 3 prefetches this CTA's first input tile into L2 at the
+#endif                                     // start (a hint: under the previous kernel, before
+                                           // griddepcontrol.wait); PFP = the tensor's base (null: off)
 #ifndef IDENT
-#define IDENT 0                    // Chai-1's identity AdaLN (B200 variant path, 2026-11-17): every table from the RAW c (no LayerNorm of c), the
-#endif                             // scales raw (identity-centred by their bias 1: rn(c Wsc^T + 1)), only the output gates (p = 2) as rn(sigmoid)
+#define IDENT 0                    // Chai-1's identity AdaLN (B200 variant path): every table from the RAW c (no LayerNorm of c), the
+#endif                             // scales raw (identity-centred by their bias 1: rn(c Wsc^T
+                                   // + 1)), only the output gates (p = 2) as rn(sigmoid)
 constexpr int C = 128;
 constexpr int KBLK = 4096;                                                 // [32 rows][64] bf16, SW128
 constexpr int T_ = 2 * KBLK;                                               // [32][128] row-major tile (8 KB)
@@ -375,7 +380,8 @@ atom_cond_fwd_sm100(const __grid_constant__ CUtensorMap mc, const __grid_constan
       for (int e = 0; e < 8; ++e) gk[8 * kb + e] = RMS ? 1.f : __ldg(G + 64 * kb + 8 * ak + e);
     // epilogue: lane i addresses row fj = 16 wg + 8 ((i >> 3) & 1) + (i & 7) of channel group 8 (i >> 4) of a 16-lane half
     const uint32_t fj = (uint32_t)(16 * wg + 8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
-    float bias[3][4];                                                      // channel lb + 16 L + 8 h + lane / 4 of projection p: [p][2 L + h]
+    float bias[3][4];                                                      // channel lb + 16 L + 8 h + lane /
+                                                                           // 4 of projection p: [p][2 L + h]
 #pragma unroll
     for (int p = 0; p < 3; ++p)
 #pragma unroll
@@ -470,8 +476,8 @@ atom_cond_fwd_sm100(const __grid_constant__ CUtensorMap mc, const __grid_constan
       named_bar_sync(1 + wg, 128);
       if (qw == 0 && lane == 0) { mbar_arrive(&B.accfree[ab]); mbar_arrive(&B.ofull[ob]); }
     };
-    // The two warpgroups are staggered by half an iteration: warpgroup 0 runs tile T + 1's LayerNorm and then tile T's epilogue, warpgroup 1 tile
-    // T's epilogue and then tile T + 2's LayerNorm, so one's sigmoids (MUFU) overlap the other's row work.
+    // The two warpgroups are staggered by half an iteration: warpgroup 0 runs tile T + 1's LayerNorm and then tile T's epilogue, warpgroup
+    // 1 tile T's epilogue and then tile T + 2's LayerNorm, so one's sigmoids (MUFU) overlap the other's row work.
     if (wg == 1) {
       if (ntT > 0) xphase(0);
       if (ntT > 1) xphase(1);

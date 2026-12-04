@@ -1,5 +1,6 @@
-// EXPERIMENTAL, opt-in (pwa_fp8_train.py, MINIWORLD_PWA_FP8_TRAIN_O8=1): the PWA training step's saved attention output ``o`` ([H, N, S*C] bf16, with
-// v the largest saved tensor) stored as e4m3 with a delayed per-tensor power-of-two scale, and dequantised to bf16 for the backward.
+// EXPERIMENTAL, opt-in (pwa_fp8_train.py, MINIWORLD_PWA_FP8_TRAIN_O8=1): the PWA training step's saved attention output ``o`` ([H, N, S*C]
+// bf16, with v the largest saved tensor) stored as e4m3 with a delayed per-tensor power-of-two scale, and dequantised to bf16 for the
+// backward.
 //   o8_quant(o, inv, amax)   -> e4m3(o * inv); amax (fp32 [1], NOT zeroed here) takes max |o * inv| (the next call's scale)
 //   o8_dequant(o8, scale)    -> bf16(float(o8) * scale)
 // One pass each over the tensor (8 elements per thread, 16 B loads / 8 B stores): memory-bound.

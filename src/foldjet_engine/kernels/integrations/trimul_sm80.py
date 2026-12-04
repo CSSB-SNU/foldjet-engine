@@ -42,7 +42,8 @@ def refusal(module, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None
     # the input LayerNorm's gradients are written by the kernel, in the parameters' dtype (bf16 or fp32, both alike)
     if module.ln_pair.weight.dtype != module.ln_pair.bias.dtype or module.ln_pair.weight.dtype not in (torch.bfloat16, torch.float32):
         return "the input LayerNorm's weight and bias must share one dtype, bf16 or fp32"
-    # the six weight matrices share one dtype (bf16, or fp32 masters over bf16 activations); the kernels cast them inside the op and write the
+    # the six weight matrices share one dtype (bf16, or fp32 masters over bf16 activations); the kernels cast them inside the op and write
+    # the
     # weight gradients in that dtype
     wd = module.to_left.weight.dtype
     if wd not in (torch.bfloat16, torch.float32) or any(
@@ -118,7 +119,8 @@ def update(
     kernels = sm80 if sm80.supports(pair, module.d_hidden, mask) else _wide_kernels(pair)
     lfac = getattr(module, "left_length_factor", None)
     if lfac is not None and dropscale is None and _rf3_f8(kernels, pair, module, direction):
-        # RoseTTAFold3 on the opt-in RTX 5090 e4m3 planes: the parameter W_l (not the per-call product W_l / n: a stable calibration key) and the factor
+        # RoseTTAFold3 on the opt-in RTX 5090 e4m3 planes: the parameter W_l (not the per-call product W_l / n: a stable calibration key)
+        # and the factor
         # on the contraction, as the H100 route does (docs/fp8.md "RF3 TriMul: calibration on the parameter")
         from foldjet_engine.kernels.trimul_inproj.cuda import sm80_wide
 

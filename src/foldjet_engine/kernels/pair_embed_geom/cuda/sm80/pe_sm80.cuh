@@ -29,7 +29,8 @@ __device__ __forceinline__ void wg_commit() {}
 template <int N> __device__ __forceinline__ void wg_wait() {}
 __device__ __forceinline__ void fence_async() {}
 
-// the 128-byte swizzle of a 1024-byte-aligned atom: 16-byte chunk c of 128-byte row r sits at chunk c ^ (r & 7) (address bits 4-6 ^= bits 7-9)
+// the 128-byte swizzle of a 1024-byte-aligned atom: 16-byte chunk c of
+// 128-byte row r sits at chunk c ^ (r & 7) (address bits 4-6 ^= bits 7-9)
 __device__ __forceinline__ unsigned pe80_swz(unsigned a) { return a ^ (((a >> 7) & 7u) << 4); }
 
 __device__ __forceinline__ void pe80_mma(float* c, const unsigned (&a)[4], unsigned b0, unsigned b1) {

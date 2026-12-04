@@ -1,6 +1,7 @@
-"""RTX 5090: the e4m3 Transition inference forward (``kernels/transition/cuda/fp8_sm120``, ``fp8.SM120_ROUTES["transition"]``, docs/fp8.md "RTX 5090"): error against the
-float64 module at the level of the H100 e4m3 Transition route (update rms 6.6 %, judge 4.5 % there), switched on by ``FOLDJET_ENGINE_FP8=safe`` / ``engine-fp8`` exactly as
-the H100 route, the guard (sync redo, lazy ``overflow_peak`` / ``rescale_all`` through ``fp8.check``), graph == eager, a capture before calibration runs the default,
+"""RTX 5090: the e4m3 Transition inference forward (``kernels/transition/cuda/fp8_sm120``, ``fp8.SM120_ROUTES["transition"]``, docs/fp8.md
+"RTX 5090"): error against the float64 module at the level of the H100 e4m3 Transition route (update rms 6.6 %, judge 4.5 % there), switched
+on by ``FOLDJET_ENGINE_FP8=safe`` / ``engine-fp8`` exactly as the H100 route, the guard (sync redo, lazy ``overflow_peak`` / ``rescale_all``
+through ``fp8.check``), graph == eager, a capture before calibration runs the default,
 ragged rows, and the default route untouched (bytes) while the switch is off."""
 
 from __future__ import annotations
@@ -94,10 +95,10 @@ def test_error_vs_fp64(F, d: int, n: int, rows: int) -> None:
 
 
 def test_safe_preset_leaves_it_off_explicit_variable_turns_it_on(monkeypatch) -> None:
-    """RTX 5090: the e4m3 Transition is NOT in the ``safe`` preset / ``engine-fp8`` scope (``fp8.SM120_PRESET_EXCLUDED``; owner decision 2026-11-23,
-    docs/fp8.md "RTX 5090": FoldJet end level 24 / 36 inside with it, 33 / 36 without). ``fp8.enable("safe")`` and the ``engine-fp8`` backend leave it
-    off; with ``FOLDJET_ENGINE_TRANSITION_FP8=calib`` set explicitly they turn it on; ``status()`` / ``route_stats()`` / ``enable(guard=)`` / ``disable()``
-    act on this module (the slot of ``fp8.SM120_ROUTES``)."""
+    """RTX 5090: the e4m3 Transition is NOT in the ``safe`` preset / ``engine-fp8`` scope (``fp8.SM120_PRESET_EXCLUDED``; owner decision,
+    docs/fp8.md "RTX 5090": FoldJet end level 24 / 36 inside with it, 33 / 36 without). ``fp8.enable("safe")`` and the ``engine-fp8``
+    backend leave it off; with ``FOLDJET_ENGINE_TRANSITION_FP8=calib`` set explicitly they turn it on; ``status()`` / ``route_stats()`` /
+    ``enable(guard=)`` / ``disable()`` act on this module (the slot of ``fp8.SM120_ROUTES``)."""
     _needs_5090()
     from foldjet_engine import fp8
     from foldjet_engine.kernels.transition.cuda import fp8_sm120 as F

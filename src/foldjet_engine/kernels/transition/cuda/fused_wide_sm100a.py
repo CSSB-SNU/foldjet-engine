@@ -35,6 +35,7 @@ are the three-kernel chain before round n2, current numbers in docs/gpus/b200/tr
 ``supported()`` is the whole gate; everything it rejects keeps the existing path. The reductions run in a fixed order (no
 atomics), so a replay is bit-identical.
 """
+# history: docs/version_history/kernels.transition.cuda.fused_wide_sm100a.md
 
 import functools
 import os
@@ -69,13 +70,13 @@ ROWS = 128
 #: the input role. (64, 4) = 20 measured fastest at L384 and L768 on a 148-SM B200 (w1); the n = 2 values are from round n2.
 #: Module constants (A/B runs edit them).
 REPL = {(64, 4): 19, (64, 2): 30, (128, 2): 14}
-#: (S90, 2026-11-18) {(D, n): ((first row-tile count, replicas), ...)}: more replicas at many tiles, where the role balance shifts (the counts above were
-#: tuned at 128 tiles, [16 384, D]). Step (graph, L2 flushed, us) at [65 536 / 147 456 / 262 144 / 409 600 / 589 824, 128] n 2, 14 -> new:
-#: 98.1 / 186.4 / 309.2 / 475.0 / 673.8 -> 96.1 (15) / 182.3 (15) / 292.9 (16) / 436.2 (16) / 616.2 (16); (64, 4) 20 -> 19 at [16 384 .. 589 824, 64]:
-#: 32.7 = 32.7, 65.5 / 114.7 / 194.5 / 395.3 -> 63.5 / 112.6 / 190.5 / 385.1. REPL_TILES = {}: the counts of REPL only (A/B).
+#: {(D, n): ((first row-tile count, replicas), ...)}: more replicas at many tiles, where the role balance shifts (the counts above were
+#: tuned at 128 tiles, [16 384, D]; these measured faster at [65 536 .. 589 824, 128] n 2). REPL_TILES = {}: the counts of REPL only (A/B).
 REPL_TILES: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {(128, 2): ((129, 15), (2048, 16)), (64, 2): ((129, 34),)}
-#: (S90) build flags of the D 64 two-role backward (tbwd_d64.cu) by n: XSEP the DX input stage carries x (no reload into the dead xn slot behind the
-#: producer's in-order issue), EPI2 the gate on one warpgroup and two LayerNorm-backward epilogues on alternate tiles, DXN2 the d_xn accumulator
+#: (S90) build flags of the D 64 two-role backward (tbwd_d64.cu) by n: XSEP the DX input stage carries x (no reload into the dead xn slot
+#: behind the
+#: producer's in-order issue), EPI2 the gate on one warpgroup and two LayerNorm-backward epilogues on alternate tiles, DXN2 the d_xn
+#: accumulator
 #: double-buffered, TB3 three tile buffers (n 2 only: the shared memory of n 4 holds two). Measured in docs/b200/transition.md (S90 part 5).
 D64_BWD_FLAGS: dict[int, tuple[str, ...]] = {2: ("-DEPI2", "-DDXN2", "-DXSEP", "-DTB3"), 4: ("-DXSEP",)}
 #: (round 3, training part 4) the two-role backwards (D 64, D 128 n 2) and the D 128 n 2 reduce launched as programmatic dependents: the
@@ -108,7 +109,8 @@ SMALL_FWD_TILES = 16
 #: expand + SwiGLU over (tile, CH-unit hidden chunk) CTAs -> squeeze + residual over (tile, column block, hidden split) clusters.
 #: Backward: gate + d_xn + LayerNorm backward on one cluster per tile (12 CTAs: the gate's 64-unit chunks, then 6 column blocks x
 #: the dA Wa / dB Wb halves; round sx3) -- above the resident cluster count the gate over (tile, 64-unit chunk) CTAs and d_xn as a
-#: second launch -- and dWs, dWa | dWb (fp32, or bf16 for bf16 parameters) and dgamma / dbeta over (output tile) CTAs. Every operand is read in
+#: second launch -- and dWs, dWa | dWb (fp32, or bf16 for bf16 parameters) and dgamma / dbeta over (output tile) CTAs. Every operand is read
+#: in
 #: its own layout (MN-major where needed): no transposed or concatenated weight copies per call; with fp32 masters the training
 #: forward's casts ride in the LayerNorm launch.
 #: (S90 part 9) extra build flags of the small-M chain kernels by name (gdx): A/B runs edit it
@@ -141,7 +143,8 @@ FOLD_PAIR_SQ = True
 SX_SQ_FORCE = None
 
 
-#: (N1) inference: the 64-column pair squeeze also at 7 - 12 tiles of n 2 (the old rule fell back to (32, 1) there: a hole, measured at 3 / 6 tiles only). False: the old rule (A/B)
+#: (N1) inference: the 64-column pair squeeze also at 7 - 12 tiles of n 2 (the old rule fell back to (32, 1) there: a hole, measured at 3 /
+#: 6 tiles only). False: the old rule (A/B)
 SX_SQ_PAIR_INFER = True
 
 
@@ -423,32 +426,41 @@ _FUSED_FWD = {
 #: summation order (round 3, part 9, docs/b200/transition.md): D 64 n 2 with the epilogue on its own warpgroup (`ROLES=1`, the same bits),
 #: D 256 with the LayerNorm and the epilogue on two warpgroups and the x / weight boxes issued by one lane each. The training forward
 #: (save = 1) keeps the ``fwd`` cubin the backward was built against. A module constant (A/B runs edit it).
-#: (S90 part 6) build flags of the D 64 training forward (cubin "fwd", save = 1): n 2 with ROLES 1 (one SwiGLU warpgroup, LayerNorm, epilogue each on its own
-#: warps: the LayerNorm + epilogue pair on the same four warps set the 2.1 us tile period; now 1.7 = two SwiGLU chunks on one warpgroup): [589 824 / 147 456, 64] n 2
+#: (S90 part 6) build flags of the D 64 training forward (cubin "fwd", save = 1): n 2 with ROLES 1 (one SwiGLU warpgroup, LayerNorm,
+#: epilogue each on its own
+#: warps: the LayerNorm + epilogue pair on the same four warps set the 2.1 us tile period; now 1.7 = two SwiGLU chunks on one warpgroup):
+#: [589 824 / 147 456, 64] n 2
 #: step 239.7 / 77.8 -> 227.3 / 75.8 us; n 4 is slower with it (370.7 -> 378.9). A module constant (A/B runs edit it)
 FWD_TRAIN_FLAGS: dict[tuple[int, int], tuple[str, ...]] = {(64, 2): ("-DROLES=1",)}
 
 #: Inference builds (save = 0), see above.
-#: (S90) the D 256 inference builds with two xn buffers and no x buffer (tfwd_d256.cu -DX2=1): the kernel's rstd / c1 arguments carry x / y. X2_RESID False: the 2.5.14 build.
+#: (S90) the D 256 inference builds with two xn buffers and no x buffer (tfwd_d256.cu -DX2=1): the kernel's rstd / c1 arguments carry x / y.
+#: X2_RESID False: the 2.5.14 build.
 X2_RESID = True
 FWD_X2 = {(256, 2), (256, 4)}
 #: (S90) the LayerNorm folded into the D 512 inference expand (tstat_w.cu + tswiglu_w.cu -DFOLD) from this many rows
 FOLD_LN = True
 #: (S90) the D 512 inference squeeze with the K loop per N part and a double-buffered 256-column accumulator (tgemm_nd.cu -DPARTS)
-SQ_PARTS = True   # n 2 only: row 33 master -2 to -2.5 % (L 256 190.5 -> 186.2, 512 665.4 -> 649.1, 640 1048.0 -> 1027.4); row 34 (n 4) +1 - 3 %
+# n 2 only: row 33 master -2 to -2.5 % (L 256 190.5 -> 186.2, 512 665.4 -> 649.1, 640 1048.0 -> 1027.4); row 34 (n 4) +1 - 3 %
+SQ_PARTS = True
 SQ_FLAGS: tuple[str, ...] = ()
 #: (S90) the LayerNorm folded into the fused D 384 inference kernel (tfwd_d384.cu -DFOLD, K16 correction MMA)
 FOLD_D384 = True
-#: from this many rows (in-process A/B, graph medians fold / unfolded, [M, 384]: n 2 16 384 rows 1.133, 65 536 0.967, 262 144 0.948, 589 824 0.947, 1 048 576 0.920, 2 359 296 0.927; n 4 16 384 1.141, 65 536 1.000,
+#: from this many rows (in-process A/B, graph medians fold / unfolded, [M, 384]: n 2 16 384 rows 1.133, 65 536 0.967, 262 144 0.948, 589 824
+#: 0.947, 1 048 576 0.920, 2 359 296 0.927; n 4 16 384 1.141, 65 536 1.000,
 #: 262 144 0.908, 589 824 0.938, 1 048 576 0.952, 2 359 296 0.986): below it the prep launch (4.5 us) costs more than the shorter tile saves
 FOLD_D384_MIN_ROWS = 65536
 #: the statistics pass: lanes a row (16: two rows a warp, 4 x 16-B loads a lane) and blocks an SM
-FOLD_N4 = False  # n 4 (row 34) kept on the LayerNorm launch: with the fold its expand takes 1437 us against 1328 (L 640) although the statistics pass saves 73 us (76 against 149)
+# n 4 (row 34) kept on the LayerNorm launch: with the fold its expand takes 1437 us against 1328 (L 640) although the statistics pass saves
+# 73 us (76 against 149)
+FOLD_N4 = False
 STAT_LPR = 16
 STAT_BPS = 8
 FOLD_MIN_ROWS = 1 << 16
-#: n 2 only, up to 524 288 rows: measure.speed row 33 master (us, LN + expand + squeeze -> fold) L 256 191.7 -> 186.1, 384 393.0 -> 380.7, 512 706.3 -> 673.7, 640 1105.8 -> 1067.9, 768 1602.3 -> 1603.5 (level);
-#: row 34 (n 4) +/- 3 % (L 256 317.2 -> 325.4, 512 1275.7 -> 1257.2, 640 2007.0 -> 2075.5, 768 3230.0 -> 3328.8): kept on the LayerNorm launch
+#: n 2 only, up to 524 288 rows: measure.speed row 33 master (us, LN + expand + squeeze -> fold) L 256 191.7 -> 186.1, 384 393.0 -> 380.7,
+#: 512 706.3 -> 673.7, 640 1105.8 -> 1067.9, 768 1602.3 -> 1603.5 (level);
+#: row 34 (n 4) +/- 3 % (L 256 317.2 -> 325.4, 512 1275.7 -> 1257.2, 640 2007.0 -> 2075.5, 768 3230.0 -> 3328.8): kept on the LayerNorm
+#: launch
 FOLD_MAX_ROWS = 524288
 #: (S90 part 7) the training forward at D 256 on the same X2 build (saves xn, rstd, c1 as before); False: the 2.5.14 training build
 X2_TRAIN = True
@@ -631,7 +643,8 @@ def _fwd_launch(
         return x.new_empty((1, 1))
 
     if d in _FUSED_FWD:
-        # (S90) D 256 inference: the two-xn-buffer build (X2) from the second tile of a CTA; one tile a CTA keeps the single-buffer build (the tile's own latency, no ring to overlap)
+        # (S90) D 256 inference: the two-xn-buffer build (X2) from the second tile of a CTA; one tile a CTA keeps the single-buffer build
+        # (the tile's own latency, no ring to overlap)
         x2_cell = X2_RESID and (not save or X2_TRAIN) and (d, k.n) in FWD_X2
         x2_off = x2_cell and tiles <= k.grid
         x2 = x2_cell and not x2_off
@@ -667,7 +680,9 @@ def _fwd_launch(
         hid, a, b = ((torch.empty((m, h), dtype=x.dtype, device=x.device) if save else ph()) for _ in range(3))
         mout = k.rows(out)
         fold = FOLD_D384 and not save and m >= FOLD_D384_MIN_ROWS and wa.dtype == x.dtype == torch.bfloat16
-        if fold:  # (S90) the LayerNorm folded into the expand with a K16 correction MMA: raw x as A, W gamma as B (one prep launch also makes the correction images)
+        # (S90) the LayerNorm folded into the expand with a K16 correction MMA: raw x as A, W gamma as B (one prep launch also makes the
+        # correction images)
+        if fold:
             wp = torch.empty((2 * h, d), dtype=x.dtype, device=x.device)
             u, v = (torch.empty(2 * h, **f32) for _ in range(2))
             aug = torch.zeros(h // 64 * 2 * 64 * 8, dtype=torch.bfloat16, device=x.device)
@@ -705,7 +720,8 @@ def _fwd_launch(
     mh = k.tmap(hid, h, m)
     fold = FOLD_LN and not save and d == 512 and (h == 2 * d or FOLD_N4) and FOLD_MIN_ROWS <= m <= FOLD_MAX_ROWS and wa.dtype == x.dtype == torch.bfloat16
     if fold:
-        # (S90) the LayerNorm folded into the expand: raw x as the A operand, W gamma as B, statistics (one read of x, no xn) and the folded weights in ONE launch
+        # (S90) the LayerNorm folded into the expand: raw x as the A operand, W gamma as B, statistics (one read of x, no xn) and the folded
+        # weights in ONE launch
         xn = x.new_empty((1, d))
         wp = torch.empty((2 * h, d), dtype=x.dtype, device=x.device)
         u, v = (torch.empty(2 * h, **f32) for _ in range(2))
@@ -1126,7 +1142,7 @@ def _bf16_forms(wa, wb, ws, dtype):
     return tuple(w.to(dtype).contiguous() for w in (wa, wb, ws))
 
 
-#: (round 3 part 8, 2026-11-17) training from fp32 masters at D >= 256 off the small-M chains: the bf16 forms AND the backward's Ws^T /
+#: training from fp32 masters at D >= 256 off the small-M chains: the bf16 forms AND the backward's Ws^T /
 #: [Wa; Wb]^T in ONE launch (the generic ``tg_prep``, the same round-to-nearest bf16 bits as ``.to``) in the forward, in place of the
 #: cast launch + two transposing copies + a cat per step in the backward. False: the old forms (A/B).
 T_FORMS = True
@@ -1253,10 +1269,13 @@ class _WideTransitionSM100A(torch.autograd.Function):
         )
 
 
-#: (N1) bf16 D 384 small-M inference (the ``_sx`` cells): the LayerNorm folded into the expand (``tsx_expand.cu -DFOLD``: raw x as A, Wp = bf16(W gamma)
-#: as B, one K16 correction MMA for -mean u + q v, statistics from the x tile in shared memory), no LayerNorm launch: two launches. False: A/B
+#: (N1) bf16 D 384 small-M inference (the ``_sx`` cells): the LayerNorm folded into the expand (``tsx_expand.cu -DFOLD``: raw x as A, Wp =
+#: bf16(W gamma)
+#: as B, one K16 correction MMA for -mean u + q v, statistics from the x tile in shared memory), no LayerNorm launch: two launches. False:
+#: A/B
 SX_FOLD = True
-#: fewest 128-row tiles of the folded chain by n (measured, device span fold / unfolded: n 2 2 tiles +0.08 us, 3 tiles level, 4 - 12 tiles -0.3 .. -0.8; n 4 2 / 3 tiles +0.16 / +0.16, 4 tiles -0.07, 5 / 6 tiles -0.5 / -0.3)
+#: fewest 128-row tiles of the folded chain by n (measured, device span fold / unfolded: n 2 2 tiles +0.08 us, 3 tiles level, 4 - 12 tiles
+#: -0.3 .. -0.8; n 4 2 / 3 tiles +0.16 / +0.16, 4 tiles -0.07, 5 / 6 tiles -0.5 / -0.3)
 SX_FOLD_MIN_TILES = {2: 4, 4: 5}  # n 2 3 tiles level (8.72 / 8.72), n 4 3 / 4 tiles +0.16 / -0.07 us
 
 
@@ -1289,10 +1308,12 @@ def _fwd_sxf_launch(x: torch.Tensor, wp: torch.Tensor, aug: torch.Tensor, ws: to
     return out
 
 
-#: (N1) the fused D 384 inference kernel's LayerNorm fold with its weight prep (Wp = bf16(W gamma), u / v correction images; ``tstat_w.cu`` ran it as a 4.5 us launch in
+#: (N1) the fused D 384 inference kernel's LayerNorm fold with its weight prep (Wp = bf16(W gamma), u / v correction images; ``tstat_w.cu``
+#: ran it as a 4.5 us launch in
 #: front of every call) made once per weights (``param_forms``) from this many rows; False: the per-call prep launch (A/B)
 FOLD_D384_CACHED = True
-#: by n (graph, us, L2 flushed, unfolded -> cached prep, [M, 384]: n 2 16 384 rows 41.0 -> 38.9, 32 768 69.6 -> 67.6, 65 536 124.9 -> 116.7, 147 456 227.6 -> 217.1; n 4 16 384 59.4 -> 59.4 (device span +1.1 us), 32 768 106.5 -> 102.4, 65 536 192.5 -> 185, 98 304 276.5 -> 272.4)
+#: by n (graph, us, L2 flushed, unfolded -> cached prep, [M, 384]: n 2 16 384 rows 41.0 -> 38.9, 32 768 69.6 -> 67.6, 65 536 124.9 -> 116.7,
+#: 147 456 227.6 -> 217.1; n 4 16 384 59.4 -> 59.4 (device span +1.1 us), 32 768 106.5 -> 102.4, 65 536 192.5 -> 185, 98 304 276.5 -> 272.4)
 FOLD_D384_CACHED_MIN_ROWS = {2: 16384, 4: 32768}
 
 
@@ -1330,10 +1351,15 @@ def _fwd_f384_launch(x: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor, w
     return out
 
 
-#: (N1) the D 512 n 2 inference fold with its weight prep (Wp, u, v: the 32 prep blocks of the statistics launch) made once per weights: from this many rows (0: off)
-#: (device span, us, L2 flushed, LayerNorm launch -> cached-prep fold; the per-call prep fold was 55.7 -> 63.3 at 16 384 rows) [M, 512] n 2: 16 384 rows 55.7 -> 53.6, 32 768 97.4 -> 94.7, 65 536 182.6 -> 174.9, 147 456 382.1 -> 363.4, 262 144 686.6 -> 655.1 (the prep-per-call fold 654.9)
+#: (N1) the D 512 n 2 inference fold with its weight prep (Wp, u, v: the 32 prep blocks of the statistics launch) made once per weights:
+#: from this many rows (0: off)
+#: (device span, us, L2 flushed, LayerNorm launch -> cached-prep fold; the per-call prep fold was 55.7 -> 63.3 at 16 384 rows) [M, 512] n 2:
+#: 16 384 rows 55.7 -> 53.6, 32 768 97.4 -> 94.7, 65 536 182.6 -> 174.9, 147 456 382.1 -> 363.4, 262 144 686.6 -> 655.1 (the prep-per-call
+#: fold 654.9)
 FOLD_D512_CACHED_MIN_ROWS = 16384
-#: n 4 as well (device span, us, LayerNorm launch -> cached-prep fold, [M, 512] n 4: 16 384 rows 88.09 -> 87.23, 32 768 163.0 -> 161.3, 65 536 314.2 -> 307.0, 147 456 680.1 -> 667.5, 262 144 1261 -> 1246, 409 600 1996 -> 1959; the per-call prep fold was +20 us at 16 384 rows: FOLD_N4)
+#: n 4 as well (device span, us, LayerNorm launch -> cached-prep fold, [M, 512] n 4: 16 384 rows 88.09 -> 87.23, 32 768 163.0 -> 161.3, 65
+#: 536 314.2 -> 307.0, 147 456 680.1 -> 667.5, 262 144 1261 -> 1246, 409 600 1996 -> 1959; the per-call prep fold was +20 us at 16 384 rows:
+#: FOLD_N4)
 FOLD_D512_N4_CACHED = True
 
 
@@ -1412,7 +1438,8 @@ def _sx_fold_ok(x, wa, tiles):
         and wa.shape[0] in (768, 1536)
         and _sx(384, tiles)
         and tiles >= SX_FOLD_MIN_TILES.get(wa.shape[0] // 384, 99)
-        and tiles * (wa.shape[0] // SX_FOLD_CH[-1]) <= num_sms(x.device.index)  # one wave of 128-unit CTAs at most (more tiles keep the unfolded chain)
+        # one wave of 128-unit CTAs at most (more tiles keep the unfolded chain)
+        and tiles * (wa.shape[0] // SX_FOLD_CH[-1]) <= num_sms(x.device.index)
     )
 
 

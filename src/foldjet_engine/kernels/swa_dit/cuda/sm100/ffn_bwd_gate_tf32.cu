@@ -45,9 +45,9 @@ DEVI void stg16w(float* p, const uint32_t (&v)[16]) {                       // 6
   for (int k = 0; k < 4; ++k) stg128(p + 4 * k, make_uint4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]));
 }
 
-// io16 (B200 2026-11-17, round 3 part 6): dq2 (the block's output gradient) arrives as bf16 (master training: no fp32 copy). Its
+// io16 (B200): dq2 (the block's output gradient) arrives as bf16 (master training: no fp32 copy). Its
 // k-blocks are [AT, SP] boxes of [32 bf16] rows, 64-B swizzled, in the first half of their ring slots.
-// DYF (B200 2026-11-17, round 3 part 6; the H100 fp32 block's "dy = [da | db] Wab inside the FFN backward"): the item also accumulates
+// DYF (B200; the H100 fp32 block's "dy = [da | db] Wab inside the FFN backward"): the item also accumulates
 // its chunks' share of dy = [da | db] Wab in TMEM -- [da | db] of chunk j written back over its a | b columns (the A operand), Wab[j]
 // loaded a second time as the MN-major B operand ([64 hidden rows][32 c] boxes, 128-B swizzle with 32-B atoms: four M128 N32 K8 MMA
 // columns blocks x 8 K steps) -- and stores the partial [128 rows][128] into DYP [NG, A, B, S, C]; the adaLN backward sums the NG
@@ -78,7 +78,8 @@ constexpr int SPC = 8;
 #define PH(G) (((G) >> 1) & 1)
 #endif
 constexpr uint32_t I_AB = idesc_tf32(128, 64), I_DH = idesc_tf32(128, 32), I_DY = idesc_tf32(128, 32, 0, 1);
-// MN-major operand in the 128-B swizzle with 32-B atoms (layout type 1): SBO = 512, LBO unused for one 32-element MN atom (attn_fwd_tf32.cu)
+// MN-major operand in the 128-B swizzle with 32-B atoms (layout type 1):
+// SBO = 512, LBO unused for one 32-element MN atom (attn_fwd_tf32.cu)
 DEVI uint64_t desc_mn32b(uint32_t saddr) {
   return (uint64_t)((saddr >> 4) & 0x3FFFu) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)1 << 46) | ((uint64_t)1 << 61);
 }
@@ -110,12 +111,13 @@ swa_ffn_bwd_gate_tf32_sm100(const __grid_constant__ CUtensorMap my, const __grid
                             const __grid_constant__ CUtensorMap mwab32, const __grid_constant__ CUtensorMap mdyp,
                             int S, int A, int Bn, int SP, int AT, int nab, int nag, int ntile, int NG, int io16) {
   const bool XB16 = io16 & 1;                                              // dq2 bf16
-  const bool YB16 = (io16 >> 1) & 1;                                       // y bf16 (round 3 part 8: the bf16 forward's save, read in place)
+  const bool YB16 = (io16 >> 1) & 1;                                       // y bf16 (the bf16
+                                                                           // forward's save, read in place)
   extern __shared__ __align__(1024) uint8_t sm[];
   const uint32_t su = smem_u32(sm);
   Bars& B = *reinterpret_cast<Bars*>(sm + O_BAR);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  // items (B200 2026-11-17, round 3 part 4): (tile, chunk group) -- NG = 1 / 2 / 4 / 8 groups of 8 / NG hidden chunks each, for few tiles
+  // items (B200): (tile, chunk group) -- NG = 1 / 2 / 4 / 8 groups of 8 / NG hidden chunks each, for few tiles
   // (the host picks NG so that ntile NG fills the SMs): the chunks only share y and dffn, which every item of a tile makes for itself
   // (group 0 stores DFFN); an item streams 64 KB of weights per chunk instead of the tile's 512 KB
   const int nitem = ntile * NG, nc = 8 / NG;
@@ -140,7 +142,7 @@ swa_ffn_bwd_gate_tf32_sm100(const __grid_constant__ CUtensorMap my, const __grid
   __syncthreads();
   tc_fence_after();
   const uint32_t tmem = B.tmem;
-  // io16 bit 2 (r3-swa part 19): trigger the dependents only after the wait -- the next kernel (swa_save32_lw_sm100) then reads the
+  // io16 bit 2: trigger the dependents only after the wait -- the next kernel (swa_save32_lw_sm100) then reads the
   // forward's saves without a wait of its own (every load of this kernel is after its wait anyway)
   if ((io16 >> 2) & 1) asm volatile("griddepcontrol.wait;" ::: "memory");
   pdl_launch();
@@ -298,7 +300,8 @@ swa_ffn_bwd_gate_tf32_sm100(const __grid_constant__ CUtensorMap my, const __grid
         }
         tmem_st16(trow + T_Y + 32 * kb + 16 * wg, yr);
         tmem_st16(trow + T_DF + 32 * kb + 16 * wg, fr);
-        if (NG >= 4 ? kb % NG == gi : gi == 0) {                          // the items of a tile share the DFFN stores (r3-swa part 20, NG >= 4:
+        if (NG >= 4 ? kb % NG == gi : gi == 0) {                          // the items of a tile share the DFFN
+                                                                          // stores (NG >= 4:
           // was group 0 alone, four store round trips through one staging tile on the CTA the adaLN then waits for)
           stage_wait();
           stage(0, fr);
@@ -368,7 +371,7 @@ swa_ffn_bwd_gate_tf32_sm100(const __grid_constant__ CUtensorMap my, const __grid
         uint32_t v[16];
         tmem_ld16(trow + T_DY + 64 * wg + 16 * u, v);
         tmem_wait_ld();
-        // r3-swa part 20: one item a CTA -- the activation ring is never refilled after the k-block loop (both warpgroups are past it: the
+        // one item a CTA -- the activation ring is never refilled after the k-block loop (both warpgroups are past it: the
         // dy MMAs waited for their [da | db]), the four chunks stage there without a store round trip (was one tile, a wait each)
         const bool frg = ntT == 1 && NG >= 4;                            // (NG 2 at 6144 rows: measured +0.5 %)
         const uint32_t dst = frg ? su + O_A + (uint32_t)(4 * wg + u) * SGB : stg;

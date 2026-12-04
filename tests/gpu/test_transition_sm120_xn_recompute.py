@@ -1,6 +1,6 @@
-"""RTX 5090 (sm_120a) Transition bf16 training (d 128, n 4): the forward does not save the LayerNorm output ``xn`` [T, D] (36 MiB at L 384); the backward
-launch rebuilds it from x, (mean, rstd), gamma and beta (the TriMul build's ``ln_apply``).  The saved bytes drop by one [T, D] bf16 tensor; the gradients are
-those of the saved-xn path."""
+"""RTX 5090 (sm_120a) Transition bf16 training (d 128, n 4): the forward does not save the LayerNorm output ``xn`` [T, D] (36 MiB at L 384);
+the backward launch rebuilds it from x, (mean, rstd), gamma and beta (the TriMul build's ``ln_apply``).  The saved bytes drop by one [T, D]
+bf16 tensor; the gradients are those of the saved-xn path."""
 
 import copy
 

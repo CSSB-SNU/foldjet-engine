@@ -10,6 +10,7 @@ of a Triton stage of ``dispatch.py`` with the same operands, layouts and roundin
 
 Written for sm_80 (``mma.sync.m16n8k16`` bf16, ``ldmatrix``, ``cp.async``), d_atom 128, 4 heads x 32, SwiGLU hidden 256, half window 64.  Built on first use (``load_extension``), never at import.
 """
+# history: docs/version_history/kernels.swa_dit.cuda.sm80.md
 
 from __future__ import annotations
 
@@ -231,7 +232,8 @@ def ffn_fwd(
     return out, q1s, atts, ys, ffs
 
 
-#: columns of the adaLN modulation (shift / scale / gate of the attention and of the FFN, 128 each); P of the partial sums of dWmod; rows from which the wide tiles pay off
+#: columns of the adaLN modulation (shift / scale / gate of the attention and of the FFN, 128 each); P of the partial sums of dWmod; rows
+#: from which the wide tiles pay off
 MOD_N = 6 * C
 MOD_DW_PARTS = 36
 _MOD_WIDE_ROWS = 40960
@@ -269,8 +271,10 @@ def mod_bwd(
     return dc, dw
 
 
-#: how the row-tiled backward stages tile a call and where the modulation gradient goes (``bwd_rows_sm80.cuh``): MODE_SINGLE -- every row has its own modulation row (N = b, the conditioning per sample):
-#: ``dmod`` [b S, 768]; MODE_HOIST -- the conditioning is shared by the A = N / b samples of a batch element, A a multiple of 16: ``dmod`` [A / 16, b S, 768] partial buffers that the caller adds
+#: how the row-tiled backward stages tile a call and where the modulation gradient goes (``bwd_rows_sm80.cuh``): MODE_SINGLE -- every row
+#: has its own modulation row (N = b, the conditioning per sample):
+#: ``dmod`` [b S, 768]; MODE_HOIST -- the conditioning is shared by the A = N / b samples of a batch element, A a multiple of 16: ``dmod``
+#: [A / 16, b S, 768] partial buffers that the caller adds
 MODE_SINGLE, MODE_HOIST = 0, 1
 
 
@@ -490,7 +494,8 @@ def block_fwd(
     return outputs
 
 
-#: the inference launch shapes of the bf16 qkvg / FFN stages by the row count M (rows <= the bound): ``qkvg_fwd`` keywords (``cfg``, ``nsplit``,
+#: the inference launch shapes of the bf16 qkvg / FFN stages by the row count M (rows <= the bound): ``qkvg_fwd`` keywords (``cfg``,
+#: ``nsplit``,
 #: ``max_ctas``) and the ``ffn_fwd`` cfg. A call of few row tiles splits the qkvg output blocks over more warps and runs the FFN on CTAs of
 #: fewer warps (more CTAs): the training forward keeps the defaults (its saves are written per tile).
 _INFER_CFG = ((3072, dict(cfg=1, nsplit=8), 1), (5120, dict(cfg=1, nsplit=2), 1))
@@ -502,10 +507,13 @@ def infer_cfg(m: int) -> tuple[dict, int]:
 
 
 #: the training launch shapes of the bf16 stages (``composed.SWABlockA100``: forward with saves, backward) by the row count M (rows <= the
-#: bound): keywords of ``qkvg_fwd`` / ``ffn_fwd`` / ``oproj_bwd`` / ``ffn_bwd`` / ``qkvg_bwd``, and ``mod_bwd_gemm`` (``composed._mod_bwd``: the
-#: modulation backward on cuBLAS). A call of few row tiles splits the qkvg forward's output blocks over 4 warps, the FFN gate backward's hidden
-#: chunks over 4 CTAs (hsplit), the dy / qkvg backwards' K over 4 / 2 warps per tile (the K split: another fp32 summation order) and runs the
-#: other stages on CTAs of fewer warps. A100 80GB, AtomDiTESMFold2 master train, S 1, graph timing (2026-11-12), cuda / triton: L 1024
+#: bound): keywords of ``qkvg_fwd`` / ``ffn_fwd`` / ``oproj_bwd`` / ``ffn_bwd`` / ``qkvg_bwd``, and ``mod_bwd_gemm`` (``composed._mod_bwd``:
+#: the
+#: modulation backward on cuBLAS). A call of few row tiles splits the qkvg forward's output blocks over 4 warps, the FFN gate backward's
+#: hidden
+#: chunks over 4 CTAs (hsplit), the dy / qkvg backwards' K over 4 / 2 warps per tile (the K split: another fp32 summation order) and runs
+#: the
+#: other stages on CTAs of fewer warps. A100 80GB, AtomDiTESMFold2 master train, S 1, graph timing, cuda / triton: L 1024
 #: 1.39 -> 0.96, 2048 1.23 -> 0.96, 3072 1.16 -> 0.96 (the default launches / these, with ``composed.train_forms``).
 _SMALL = dict(qkvg_fwd=dict(cfg=1, nsplit=4), ffn_fwd=dict(cfg=1), oproj_bwd=dict(cfg=1))
 _TRAIN_CFG = (
@@ -520,7 +528,8 @@ def train_cfg(m: int) -> dict:
     return next((c for top, c in _TRAIN_CFG if m <= top), {})
 
 
-# ------------------------------------------------------------------------------------------------------------- RTX 5090: the fused inference stages
+# ------------------------------------------------------------------------------------------------------------- RTX 5090: the fused
+# inference stages
 @functools.lru_cache(maxsize=1)
 def _ext_sm120():
     """The sm_120a-only extension of the fused bf16 inference stages within 99 KB (``fused_sm120.cu``: qkvg on CTA pairs, the FFN on 32-unit weight chunks)."""
@@ -544,9 +553,10 @@ def _ext_sm120():
     )
 
 
-#: RTX 5090 launch shapes of ``block_infer_sm120`` by the row count M (rows <= the bound): the qkvg kernel's (cfg, nsplit of a half's 4 blocks, max CTA pairs)
-#: and the FFN cfg (warps per CTA 8 / 4 / 2 / 1 for 0 / 1 / 2 / 3). Measured 2026-11-13 per stage, graph replays (tune sweep of every cfg x nsplit x pairs):
-#: a call of few rows takes the 4-warp FFN CTAs and splits the qkvg blocks wider; from 16k rows the 8-warp FFN.
+#: RTX 5090 launch shapes of ``block_infer_sm120`` by the row count M (rows <= the bound): the qkvg kernel's (cfg, nsplit of a half's 4
+#: blocks, max CTA pairs)
+#: and the FFN cfg (warps per CTA 8 / 4 / 2 / 1 for 0 / 1 / 2 / 3). Measured per stage, graph replays (tune sweep of every cfg x nsplit
+#: x pairs): a call of few rows takes the 4-warp FFN CTAs and splits the qkvg blocks wider; from 16k rows the 8-warp FFN.
 _INFER_CFG_SM120 = (
     (1024, dict(cfg=1, nsplit=4, max_pairs=32), 1),
     (2048, dict(cfg=2, nsplit=4), 1),
@@ -555,7 +565,8 @@ _INFER_CFG_SM120 = (
     (10240, dict(cfg=1, nsplit=1), 1),
 )
 _INFER_DEFAULT_SM120 = (dict(cfg=1, nsplit=1), 0)
-#: the bf16 block takes the fused stages from this many rows (fewer: the composed row stages, ``composed._fwd_fp32``, were as fast or faster: L 1024 S 1 38.9 vs 43.3 us)
+#: the bf16 block takes the fused stages from this many rows (fewer: the composed row stages, ``composed._fwd_fp32``, were as fast or
+#: faster: L 1024 S 1 38.9 vs 43.3 us)
 FUSED_MIN_ROWS_SM120 = 2049
 
 
@@ -611,8 +622,10 @@ def block_infer_sm120(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, eps: floa
 
 
 def _gate_launch_sm120(m: int, s: int) -> tuple[int, int]:
-    """(cfg, hsplit) of the FFN backward's gate kernel on the RTX 5090 by the row count M (graph replays of every cfg x hsplit, one sample, 2026-11-19; us): the 4-warp CTAs (cfg 1) with the hidden chunks over 8 / 4 / 2 CTAs
-    per tile group up to 5120 rows (M 1024: 6.6, 2048: 8.5, 4096: 12.8, 5120: 13.6 -- the 8-warp CTAs with the old rule 8.9 / 9.8 / 13.1 / 19.0), the 8-warp CTAs over 2 CTAs past it (6144 .. 8192: 19.4 .. 20.3)."""
+    """(cfg, hsplit) of the FFN backward's gate kernel on the RTX 5090 by the row count M (graph replays of every cfg x hsplit, one
+    sample; us): the 4-warp CTAs (cfg 1) with the hidden chunks over 8 / 4 / 2 CTAs per tile group up to 5120 rows (M 1024: 6.6, 2048:
+    8.5, 4096: 12.8, 5120: 13.6 -- the 8-warp CTAs with the old rule 8.9 / 9.8 / 13.1 / 19.0), the 8-warp CTAs over 2 CTAs past it
+    (6144 .. 8192: 19.4 .. 20.3)."""
     if m <= 1024:
         return 1, 8
     if m <= 2048:

@@ -303,7 +303,8 @@ def _inference_packs(params):
         )
 
     if not torch.is_grad_enabled():
-        # grad off: a CUDA-graph capture reads the pack its eager warm-up made (``capture_reads_eager``), so a replay runs no cast / pack kernel
+        # grad off: a CUDA-graph capture reads the pack its eager warm-up made (``capture_reads_eager``), so a replay runs no cast / pack
+        # kernel
         keyed = [t for i, t in enumerate(params) if i != 9]
         return _capture.param_forms("apb_sm80_inference", keyed, lambda: build()[:7], capture_reads_eager=True)
     key = tuple((t.data_ptr(), t._version) for i, t in enumerate(params) if i != 9)
@@ -602,17 +603,23 @@ def update_train(module, single: torch.Tensor, pair: torch.Tensor, mask: torch.T
 
 
 # ------------------------------------------------------------------------------------------------------------- the composed path
-# The calls the fused C++ step does not take -- fp32 activations (the TF32 core), a pair wider than 128 (256 / 384 / 512), a gate constant -- run composed
-# from this card's other sm_80 kernels, the H100 APB recipe (``attention_pair_bias_b200.py``: LN rows, one packed q | k | v | g GEMM, the pair LayerNorm +
+# The calls the fused C++ step does not take -- fp32 activations (the TF32 core), a pair wider than 128 (256 / 384 / 512), a gate constant
+# -- run composed
+# from this card's other sm_80 kernels, the H100 APB recipe (``attention_pair_bias_b200.py``: LN rows, one packed q | k | v | g GEMM, the
+# pair LayerNorm +
 # projection pass, the gated core, to_out onto the residual) on A100 pieces, forward and backward each one opaque op:
 #
 #   s = LN(single)                                     ATen LayerNorm, fp32 statistics
-#   [q | k | v | g] = s W^T + [bq | 0 | 0 | gate_bias]  cuBLAS, one GEMM; heads narrower than 32 (16 x 24, 24 x 16) are run 32 wide (zero weight rows)
-#   bias = LN(pair) Wf^T, head-major [H, L, L]         ``augmented_attention/cuda/sm80.pair_bias_generic`` (any width; the key mask folded in)
-#   o = attention core                                 ``sm80.pgate_forward`` / ``plain_forward`` (bf16) or ``tf32_forward`` (fp32, TF32 mma.sync)
+#   [q | k | v | g] = s W^T + [bq | 0 | 0 | gate_bias]  cuBLAS, one GEMM; heads narrower than 32 (16 x 24, 24 x 16) are run 32 wide (zero
+# weight rows)
+#   bias = LN(pair) Wf^T, head-major [H, L, L]         ``augmented_attention/cuda/sm80.pair_bias_generic`` (any width; the key mask folded
+# in)
+#   o = attention core                                 ``sm80.pgate_forward`` / ``plain_forward`` (bf16) or ``tf32_forward`` (fp32, TF32
+# mma.sync)
 #   out = single + (sigmoid(g) o) Wo^T                 cuBLAS (the residual is the GEMM's C)
 #
-# and the backward reversed (the core's backward per row; the pair side once for the batch on the fp32 tensor-core kernel ``pair_bias_generic_backward_tc``
+# and the backward reversed (the core's backward per row; the pair side once for the batch on the fp32 tensor-core kernel
+# ``pair_bias_generic_backward_tc``
 # (``_tc_pair``), else per row on ``pair_bias_generic_backward``; cuBLAS weight gradients in fp32, the LayerNorm backward).
 GENERIC_HEAD_DIMS = (16, 24, 32, 48, 64)
 
@@ -766,7 +773,8 @@ def _gpack(params, heads: int, gate_bias: float, dt: torch.dtype, save: bool = T
         return w, b, wop, wcm
 
     if not save and not torch.is_grad_enabled():
-        # inference: a CUDA-graph capture reads the pack its eager warm-up made (``capture_reads_eager``), so a replay runs none of the pack's
+        # inference: a CUDA-graph capture reads the pack its eager warm-up made (``capture_reads_eager``), so a replay runs none of the
+        # pack's
         # ~20 casts / pads / fills; a training call keeps the capture-scoped cache (a captured step repacks after an optimizer step)
         return _capture.param_forms(("apb_sm80_generic", dt, gate_bias, heads), list(params), build, capture_reads_eager=True)
     return cached(f"apb_sm80_generic_{dt}_{gate_bias}", tuple(params), build)

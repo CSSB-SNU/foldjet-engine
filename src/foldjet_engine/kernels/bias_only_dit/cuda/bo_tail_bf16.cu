@@ -167,7 +167,8 @@ __host__ __device__ constexpr int kb_h(int t, int c) {        // z's k-block t (
 }
 DEVI bool own_pos(int i) { return (i >= I_XT && i < I_XT + KX) || (OWNH && i >= I_H && i < I_H + HO); }
 // z's L2 h k-blocks load two per 32-KB TMA box into adjacent ring slots (an even position and the next; a first L2 block at an odd
-// position or a last one at an even position alone -- CL 8 with a bf16 / fp32 x); a pair split by the own blocks in the z order loads as two 16-KB boxes on one barrier
+// position or a last one at an even position alone -- CL 8 with a bf16 / fp32 x); a
+// pair split by the own blocks in the z order loads as two 16-KB boxes on one barrier
 constexpr int I_HL = I_H + (OWNH ? HO : 0);                    // the first L2 h position
 __host__ __device__ constexpr bool hpair(int i) { return i >= I_HL && i + 1 < I_G && (i % 2) == 0; }
 __host__ __device__ constexpr bool hpairs_ok() {

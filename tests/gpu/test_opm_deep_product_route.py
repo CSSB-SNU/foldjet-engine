@@ -1,8 +1,9 @@
 """OuterProductMean inference past MSA depth 4096 on the H100 ``cuda`` backend: the cuBLAS product + CUDA epilogue route
-(``opm_train._product_route_deep`` / ``_product_epilogue``; per chunk of i rows when the O workspace would pass ``_O_CHUNK_BYTES``), for the five
-module forms of the requirements rows (AF3 order, Boltz order, both with RoseTTAFold3's projection biases, AF3's ``count_offset``): inside the
-engine accuracy standard against the float64 reference (``max|x - gold| / max|gold| <= max(err_pytorch, 8e-3)``), padded tokens and masked MSA
-rows included, ragged depth, the pair residual, and bitwise the same on a second call. Depth <= 4096 keeps the fused kernel (checked too)."""
+(``opm_train._product_route_deep`` / ``_product_epilogue``; per chunk of i rows when the O workspace would pass ``_O_CHUNK_BYTES``), for the
+five module forms of the requirements rows (AF3 order, Boltz order, both with RoseTTAFold3's projection biases, AF3's ``count_offset``):
+inside the engine accuracy standard against the float64 reference (``max|x - gold| / max|gold| <= max(err_pytorch, 8e-3)``), padded tokens
+and masked MSA rows included, ragged depth, the pair residual, and bitwise the
+same on a second call. Depth <= 4096 keeps the fused kernel (checked too)."""
 
 import copy
 

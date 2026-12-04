@@ -2,18 +2,19 @@
 
 ``"fp32"`` (the default, and the only mode of training)
     LN0(pair) in fp32, the gamma-folded weights unrounded fp32, fp32 logits and an fp32 softmax; only the finished attention weights P are
-    rounded to the activation dtype. User rule 2026-11-19: the logits are 1e3 .. 2e5 with a key spread of ~500, bf16 resolves 32 .. 1024
+    rounded to the activation dtype. User rule: the logits are 1e3 .. 2e5 with a key spread of ~500, bf16 resolves 32 .. 1024
     there and broke the peptide C-N bonds. Every backend and card (H100 / A100 / 5090 ``cuda``, ``triton``, ``pytorch``) does this.
 
 ``"bf16"`` (opt-in, inference only)
     The logits are computed and stored in bf16 (LN0 output and the folded weights rounded to bf16, bf16 GEMM with fp32 accumulation, bf16
-    store: the engine's bias-only path before 2026-11-19), the softmax runs in fp32 over those bf16 values and P is rounded to bf16 as before.
+    store: the engine's earlier bias-only path), the softmax runs in fp32 over those bf16 values and P is rounded to bf16 as before.
     Half the logit bytes and one pass less over them: faster and smaller at long L (docs/release-notes/, ``benchmarks``). A model trained
-    with the fp32 logits showed no problem when its inference ran with bf16 logits (user experiment 2026-11-21); the engine does not
+    with the fp32 logits showed no problem when its inference ran with bf16 logits (user experiment); the engine does not
     re-validate that at model level.
 
-    Only bf16 activations take it (fp32 blocks keep fp32 logits), and only calls that need no gradient: with autograd on (grad enabled and an
-    input or parameter requires grad) the call runs the fp32 mode silently, so a training step is exactly the default whatever the switch.
+    Only bf16 activations take it (fp32 blocks keep fp32 logits), and only calls that need no gradient: with autograd on (grad enabled and
+    an input or parameter requires grad) the call runs the fp32 mode
+    silently, so a training step is exactly the default whatever the switch.
 
 The switch (per module, else process wide, else the environment, else ``"fp32"``)::
 
@@ -22,8 +23,8 @@ The switch (per module, else process wide, else the environment, else ``"fp32"``
     FOLDJET_ENGINE_BIAS_LOGITS=bf16 python run.py     # the environment default (read at each call)
     with foldjet_engine.bias_logits.scope("bf16"): ...   # a block of code
 
-:func:`pair_bias_all` follows the mode of its first block. The ``fp32`` mode is bit-identical to the engine before the switch existed, and the
-mode is part of every cache key that holds a P or a bias, so switching at run time never serves the other mode's tensors.
+:func:`pair_bias_all` follows the mode of its first block. The ``fp32`` mode is bit-identical to the engine before the switch existed, and
+the mode is part of every cache key that holds a P or a bias, so switching at run time never serves the other mode's tensors.
 """
 
 from __future__ import annotations
@@ -49,7 +50,8 @@ def _check(mode: str, where: str) -> str:
 
 
 def default() -> str:
-    """The process default: :func:`set_default`'s, else ``FOLDJET_ENGINE_BIAS_LOGITS`` (``fp32`` / ``bf16``; empty = unset), else ``"fp32"``."""
+    """The process default: :func:`set_default`'s, else ``FOLDJET_ENGINE_BIAS_LOGITS``
+    (``fp32`` / ``bf16``; empty = unset), else ``"fp32"``."""
     if _DEFAULT[0] is not None:
         return _DEFAULT[0]
     v = os.environ.get(ENV, "").strip()

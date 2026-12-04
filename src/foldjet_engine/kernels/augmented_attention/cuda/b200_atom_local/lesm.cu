@@ -2,26 +2,29 @@
 //
 //   local_esm_bias     bias2[h][w][i][c] = LN(z[w, i, p - start_w]) gamma . Wb[h] log2(e) at the position p = 32 w - 64 + c (c < 160); -inf
 //                      where p is not a key of query 32 w + i: outside [0, min(N, n_real)), masked, |p - (32 w + i)| > 64, or outside the
-//                      window's 192-key subset (start_w: AlphaFold 3's slide of [32 w - 80, 32 w + 112) back inside the real atoms). The real
+//                      window's 192-key subset (start_w: AlphaFold 3's slide of [32 w - 80, 32 w + 112) back inside the real atoms). The
+//                      real
 //                      atom count is the key mask's population count, taken per CTA on the device (no host read: CUDA-graph capturable).
 //                      z: the trunked pair [nwin, 32, 192, 16] bf16 or fp32; a thread per (w, i, c), the four heads at once.
 //   local_esm_qkrope   per head (4 x 32) RMSNorm of q and k (one weight [32] per tensor, eps in the denominator as torch's rms_norm), then
 //                      the rotary with per-atom tables cos / sin [n, 16] (row r is atom r % n): channel c < 16 pairs with c + 16,
-//                      (a, b) -> (a cos - b sin, b cos + a sin). A warp per row, 4 channels a lane (8 lanes a head; the partner is lane ^ 4).
+//                      (a, b) -> (a cos - b sin, b cos + a sin). A warp per row, 4 channels a lane (8 lanes a head; the partner is lane ^
+//                      4).
 //                      q, k [M, 128] (rows ld apart) bf16 -> qo, ko [M, 128] bf16.
-// Training: local_esm_qkrope_bwd (+ local_esm_qk_fin), local_esm_silu_bwd (below); the pair bias's backward is lbias.cu's local_esm_bias_bwd.
+// Training: local_esm_qkrope_bwd (+ local_esm_qk_fin), local_esm_silu_bwd
+// (below); the pair bias's backward is lbias.cu's local_esm_bias_bwd.
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda_bf16.h>
 #include <cstdint>
 #ifndef EARLY
-#define EARLY 0  // local_esm_bias as a programmatic dependent beside the projection kernel (round 3 part 12; below)
+#define EARLY 0  // local_esm_bias as a programmatic dependent beside the projection kernel (below)
 #endif
 
 #ifndef LD13_PDL
 #define LD13_PDL 1
 #endif
 #ifndef LD13_V8
-#define LD13_V8 1  // round 3 part 13: a bf16 pair row (32 B) by one 256-bit load
+#define LD13_V8 1  // a bf16 pair row (32 B) by one 256-bit load
 #endif
 #define DEVI __device__ __forceinline__
 constexpr int KEYS = 192, HALF = 64, SPAN = 160, DM = 128;
@@ -32,13 +35,15 @@ DEVI float param_f(const void* p, int i, int is_bf16) {
 }
 
 // pflags: bit 0 Wb bf16, bit 1 gamma bf16, bit 2 z bf16
-extern "C" __global__ void __launch_bounds__(256, 8)   // <= 64 registers: four CTAs (32 warps) an SM, one wave of the 4 x SMs grid (99 registers held it to two)
+extern "C" __global__ void __launch_bounds__(256, 8)   // <= 64 registers: four CTAs (32 warps) an SM, one wave
+                                                       // of the 4 x SMs grid (99 registers held it to two)
 local_esm_bias(const void* __restrict__ z, const void* __restrict__ gamma, const void* __restrict__ wb, const uint8_t* __restrict__ km,
                float* __restrict__ out, int N, int n0, float eps, int pflags) {
-#if EARLY  // round 3 part 12 (2026-11-18): the programmatic dependent of the projection kernel, beside it (lbias_tf32.cu's
-           // local_bias_fwd_f32_early contract: z / mask / parameters / out made before the chain; CTA 0 waits for the projections at the end)
+#if EARLY  // the programmatic dependent of the projection kernel, beside it (lbias_tf32.cu's
+           // local_bias_fwd_f32_early contract: z / mask / parameters / out made
+           // before the chain; CTA 0 waits for the projections at the end)
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#elif LD13_PDL  // round 3 part 13: the plain launch after the projections lets the attention (PDL) start its setup at once; the attention
+#elif LD13_PDL  // the plain launch after the projections lets the attention (PDL) start its setup at once; the attention
                 // reads the bias after its griddepcontrol.wait (this grid complete)
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
@@ -66,7 +71,7 @@ local_esm_bias(const void* __restrict__ z, const void* __restrict__ gamma, const
 #pragma unroll
     for (int i = 0; i < 8; ++i) nr += red[i];
   }
-  // 2026-11-17 (round 3 part 4): two elements per thread per trip with every load independent of the others -- the key-mask byte and the
+  // Two elements per thread per trip with every load independent of the others -- the key-mask byte and the
   // pair row (its slot clamped into the window, so the address is valid whatever the mask says) are all issued before any is used. The
   // one-element loop was a chain of two dependent global loads per element (mask byte, then the row): latency-bound (8192 atoms: 24.8 us).
   // 32-bit index arithmetic (count < 2^31).
@@ -185,12 +190,15 @@ local_esm_qkrope(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __res
 }
 
 // ------------------------------------------------------------------------------------------------ training (backward)
-//   local_esm_qkrope_bwd  the backward of local_esm_qkrope, in place: dq, dk [M, 128] bf16 (rows ldd apart; the gradients of the rotated q / k)
+//   local_esm_qkrope_bwd  the backward of local_esm_qkrope, in place: dq, dk [M, 128] bf16 (rows ldd apart; the gradients of the rotated q
+//   / k)
 //                         -> the gradients of the projections' q / k (pre-norm). Rotary transposed, (da', db') -> (da' cos + db' sin,
 //                         db' cos - da' sin); RMSNorm backward per head from the saved q / k (recomputed statistics): u = x r, g = dy w,
-//                         dx = r (g - u mean(g u)). The norm weights' gradients sum_rows dy u per channel (the 4 heads add) leave as per-block
+//                         dx = r (g - u mean(g u)). The norm weights' gradients sum_rows dy u per channel (the 4 heads add) leave as
+//                         per-block
 //                         partials [gridDim.x, 64] (q 0..31, k 32..63), summed in block order by local_esm_qk_fin (deterministic).
-//   local_esm_silu_bwd    ESMFold2's conditioning: every table is a product of sc = rn(silu(c)); g [M, 128] fp32 = the tables' gradient times their
+//   local_esm_silu_bwd    ESMFold2's conditioning: every table is a product of sc = rn(silu(c)); g [M, 128] fp32 = the tables' gradient
+//                         times their
 //                         stacked weights -> dc = rn(g silu'(c)) and sc (the weight gradients' operand), bf16.
 extern "C" __global__ void __launch_bounds__(256)
 local_esm_qkrope_bwd(__nv_bfloat16* __restrict__ dq, __nv_bfloat16* __restrict__ dk, int ldd, const __nv_bfloat16* __restrict__ q,
@@ -251,8 +259,8 @@ local_esm_qkrope_bwd(__nv_bfloat16* __restrict__ dq, __nv_bfloat16* __restrict__
   }
 }
 
-// part [nb, 64] -> out [64] (q's weight 0..31, k's 32..63): 512 threads, thread (j, e) sums the blocks j, j + 8, .. of entry e, then the eight
-// sums add in order (a fixed order: deterministic)
+// part [nb, 64] -> out [64] (q's weight 0..31, k's 32..63): 512 threads, thread (j, e) sums the blocks j, j + 8, .. of entry e, then the
+// eight sums add in order (a fixed order: deterministic)
 extern "C" __global__ void __launch_bounds__(512)
 local_esm_qk_fin(const float* __restrict__ part, int nb, float* __restrict__ out) {
   __shared__ float red[8][64];
@@ -385,9 +393,10 @@ local_esm_qkrope_bwd_f32(float* __restrict__ dq, float* __restrict__ dk, int ldd
   }
 }
 
-// local_esm_bias_scatter: the bias gradient by position dbias2 [4, nwin, 32, 160] -> by trunked-pair slot [4, nwin * 32 * 192] (natural units;
-// slot s of window w holds position start_w + s, zero where that is outside [0, 160) of the query's span), the input of lbias_tf32.cu's
-// local_bias_bwd_f32 (the fp32 pair's backward). n_real as in local_esm_bias (the mask's population count per block, or n0).
+// local_esm_bias_scatter: the bias gradient by position dbias2 [4, nwin, 32, 160] -> by trunked-pair slot [4, nwin * 32 * 192] (natural
+// units; slot s of window w holds position start_w + s, zero where that is outside [0, 160) of the query's span), the input of
+// lbias_tf32.cu's local_bias_bwd_f32 (the fp32 pair's backward). n_real as in local_esm_bias (the mask's population count per block, or
+// n0).
 extern "C" __global__ void __launch_bounds__(256)
 local_esm_bias_scatter(const float* __restrict__ dbias2, const uint8_t* __restrict__ km, float* __restrict__ out, int N, int n0) {
   __shared__ int red[8];

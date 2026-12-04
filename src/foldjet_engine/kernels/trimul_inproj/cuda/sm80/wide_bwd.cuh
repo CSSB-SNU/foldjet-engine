@@ -1,22 +1,28 @@
-// wide_bwd.cuh -- the memory-bound pieces of the A100 "wide" TriMul backward (any width D, hidden channels Hs; bf16 or fp32 storage, see wide_elt.cuh), between the
-// cuBLAS GEMMs, the contraction backward and k1wb (the data flow of the B200 wide backward, wide_bwd.cu; plain CUDA):
+// wide_bwd.cuh -- the memory-bound pieces of the A100 "wide" TriMul backward (any width D, hidden channels Hs; bf16 or fp32 storage, see
+// wide_elt.cuh), between the cuBLAS GEMMs, the contraction backward and k1wb (the data flow of the B200 wide backward, wide_bwd.cu; plain
+// CUDA):
 //   gate_bwd    from dy, the saved p' / g' (0.5-scaled units) and ds:   s = 0.5 + 0.5 tanh g',  p = 2 p'
 //                 dp = dy ds s,   dg = dy ds p s (1 - s)      ->  dpr = dp r_o  [T, D],  dg -> dcat[:, 4 Hs ..]  (row stride ldd)
-//               per token S1 = dp . sp,  S2 = dp . (p - ep)   (the LN_out backward's two row sums, from the fold identities  sum_k g_o[k] dy_o[t, k] = dp . sp
-//               and  sum_k g_o[k] dy_o[t, k] xhat[t, k] = dp . (p - ep), dy_o = dp Wo, sp = Wo g_o, ep = Wo b_o): no pass over the Hs channels
+//               per token S1 = dp . sp,  S2 = dp . (p - ep)   (the LN_out backward's two row sums, from the fold identities  sum_k g_o[k]
+//                                                             dy_o[t, k] = dp . sp
+//               and  sum_k g_o[k] dy_o[t, k] xhat[t, k] = dp . (p - ep), dy_o = dp Wo, sp = Wo g_o, ep = Wo b_o): no pass over the Hs
+//               channels
 //               per column r0 = sum_t dp, r1 = sum_t dp r_o mu_o   (dWo = g_o (dpr^T X^T - r1) + b_o r0)
-//   lnout_bwd   dor = dpr Wo = r_o dy_o [Hs, T] (channel-major, cuBLAS) and X [Hs, T]:  dX = g_o dor - r_o (S1 + xhat S2) / Hs ;  dg_o += dor (X - mu_o), db_o += dor / r_o
+//   lnout_bwd   dor = dpr Wo = r_o dy_o [Hs, T] (channel-major, cuBLAS) and X [Hs, T]:  dX = g_o dor - r_o (S1 + xhat S2) / Hs ;  dg_o +=
+//               dor (X - mu_o), db_o += dor / r_o
 //   lnin_bwd    dxn [T, D] -> dx = dy + r_i (g_i dxn - mean(g_i dxn) - xhat mean(g_i dxn xhat)) ;  dg_i += dxn xhat,  db_i += dxn
 //   ln_apply    xn = LN_in(z) with its affine (the A operand of the weight-gradient GEMM)
-//   colsum      out[c] = sum_r part[r][c] in a fixed order (every cross-block reduction here is a row of partials + this: bit-identical replays)
+//   colsum      out[c] = sum_r part[r][c] in a fixed order (every cross-block reduction here is a row of partials + this: bit-identical
+//               replays)
 #pragma once
 #include "wide_elt.cuh"
 
 namespace a100 {
 
 // ------------------------------------------------------------------------------------------------------------------------------- gate_bwd
-// Row structure of ln_stats_rows: D / VEC granules per row, LPR lanes per row, RPW rows per warp pass.  A block owns a static set of rows; its columns' r0 / r1
-// partials are kept in registers, merged over the warp's sub-rows and then over the 8 warps in a fixed order, and written as one row of ``part`` ([grid][2 D]).
+// Row structure of ln_stats_rows: D / VEC granules per row, LPR lanes per row, RPW rows per warp pass.  A block owns a static set of rows;
+// its columns' r0 / r1 partials are kept in registers, merged over the warp's sub-rows and then over the 8 warps in a fixed order, and
+// written as one row of ``part`` ([grid][2 D]).
 template <int D, class E>
 __global__ void __launch_bounds__(256) gate_bwd_kernel(const typename E::T* __restrict__ dy, const typename E::T* __restrict__ ps,
                                                         const typename E::T* __restrict__ gs, const typename E::T* __restrict__ ds,
@@ -113,8 +119,9 @@ __global__ void __launch_bounds__(256) gate_bwd_kernel(const typename E::T* __re
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ lnout_bwd
-// dor, x, dt are all channel-major [H, M]: a thread owns VEC consecutive tokens of a 32 VEC-token group (16-byte accesses, a warp covers 512 contiguous bytes of
-// a channel row), keeps their per-token terms in registers and walks the channel rows of its warp.  Block (x, y): token group x, channels [64 y, 64 y + 64).
+// dor, x, dt are all channel-major [H, M]: a thread owns VEC consecutive tokens of a 32 VEC-token group (16-byte accesses, a warp covers
+// 512 contiguous bytes of a channel row), keeps their per-token terms in registers and walks the channel rows of its warp.  Block (x, y):
+// token group x, channels [64 y, 64 y + 64).
 constexpr int LOB_CH = 64;
 template <class E>
 __global__ void __launch_bounds__(256) lnout_bwd_kernel(const typename E::T* __restrict__ dor, const typename E::T* __restrict__ x, const float2* __restrict__ sto,
@@ -186,7 +193,8 @@ __global__ void __launch_bounds__(256) colsum_kernel(const float* __restrict__ p
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------- lnin_bwd
-// LPR lanes per row (RPW rows per warp pass), RR passes in flight: every load of the RR x RPW rows (dxn, z, dy) is issued before the first reduction.
+// LPR lanes per row (RPW rows per warp pass), RR passes in flight: every load
+// of the RR x RPW rows (dxn, z, dy) is issued before the first reduction.
 template <int D, class E>
 __global__ void __launch_bounds__(256) lnin_bwd_kernel(const typename E::T* __restrict__ dxn, const typename E::T* __restrict__ z,
                                                         const typename E::T* __restrict__ dy, const float2* __restrict__ sti, const float* __restrict__ gi,

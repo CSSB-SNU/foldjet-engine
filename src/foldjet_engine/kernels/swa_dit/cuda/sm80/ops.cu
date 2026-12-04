@@ -1,4 +1,5 @@
-// ops.cu -- the torch extension of the A100 (sm_80) SWA atom DiT kernels: the stages of the fused block (kernels/swa_dit), bf16, C = 128, 4 heads x 32.
+// ops.cu -- the torch extension of the A100 (sm_80) SWA atom DiT kernels: the
+// stages of the fused block (kernels/swa_dit), bf16, C = 128, 4 heads x 32.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -39,7 +40,8 @@ void launch_qkvg(const sw80::QkvgFwdParams& p, int64_t max_ctas) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the element strides (sample, row, head) of a bf16 [N, S, 4, 32] view: any strides with contiguous channels and 16-byte aligned rows (a dimension of size 1 may carry any stride)
+// the element strides (sample, row, head) of a bf16 [N, S, 4, 32] view: any strides with
+// contiguous channels and 16-byte aligned rows (a dimension of size 1 may carry any stride)
 sw80::Str3 str3(const torch::Tensor& t, const char* what) {
   CHECK_CUDA_BF16(t);
   TORCH_CHECK(t.dim() == 4 && t.size(2) == sw80::AF_H && t.size(3) == sw80::AF_HD && t.stride(3) == 1, what, " must be a [N, S, 4, 32] view with unit channel stride");
@@ -48,7 +50,8 @@ sw80::Str3 str3(const torch::Tensor& t, const char* what) {
   return {t.stride(0), t.stride(1), t.stride(2)};
 }
 
-// window attention forward: Q, K, V viewed as [N, S, 4, 32] bf16 (any strides, see str3), seqused [N] int32 -> O [N S, C] bf16, lse [N, H, S] fp32 (preallocated outputs)
+// window attention forward: Q, K, V viewed as [N, S, 4, 32] bf16 (any strides, see
+// str3), seqused [N] int32 -> O [N S, C] bf16, lse [N, H, S] fp32 (preallocated outputs)
 void swa_attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor seqused, torch::Tensor o, torch::Tensor lse) {
   TORCH_CHECK(o.is_cuda() && (o.scalar_type() == torch::kBFloat16 || o.scalar_type() == torch::kFloat32), "o must be a CUDA bf16 or fp32 tensor");
   CHECK_CONTIG(o); CHECK_CONTIG(lse);
@@ -62,13 +65,15 @@ void swa_attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tens
   sw80::AttnFwdParams p{bptr(q), bptr(k), bptr(v), seqused.data_ptr<int>(), o32 ? nullptr : bptr_w(o), lse.numel() ? lse.data_ptr<float>() : nullptr, (int)S,
                         0.17677669529663687f, 0.17677669529663687f * 1.4426950408889634f, qs, ks, vs, o32 ? o.data_ptr<float>() : nullptr};
   const dim3 grid((unsigned)((S + sw80::AF_QT - 1) / sw80::AF_QT), (unsigned)(N * sw80::AF_H));
-  const bool hm = qs.s == sw80::AF_HD && ks.s == sw80::AF_HD && vs.s == sw80::AF_HD;       // the fused block's head-major planes: the row strides are compile-time
+  const bool hm = qs.s == sw80::AF_HD && ks.s == sw80::AF_HD && vs.s == sw80::AF_HD;       // the fused block's head-major planes:
+                                                                                           // the row strides are compile-time
   if (hm) sw80::attn_fwd_kernel<true><<<grid, sw80::AF_NW * 32, sw80::AF_SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
   else sw80::attn_fwd_kernel<false><<<grid, sw80::AF_NW * 32, sw80::AF_SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// qkvg stage: x [M, C] bf16 (M = N S), mod [B S, 6C] fp32, cos / sin [B S, 16] fp32, Wqkv [3C, C], Wg [C, C] -> Qh, Kh, Vh [N, H, S, 32], G [M, C]; with save also x, p_q, p_k [M, C]
+// qkvg stage: x [M, C] bf16 (M = N S), mod [B S, 6C] fp32, cos / sin [B S, 16] fp32, Wqkv [3C,
+// C], Wg [C, C] -> Qh, Kh, Vh [N, H, S, 32], G [M, C]; with save also x, p_q, p_k [M, C]
 void swa_qkvg_fwd(torch::Tensor x, torch::Tensor mod, torch::Tensor cos, torch::Tensor sin, torch::Tensor wqkv, torch::Tensor wg, torch::Tensor qh,
                   torch::Tensor kh, torch::Tensor vh, torch::Tensor g, torch::Tensor xs, torch::Tensor pqs, torch::Tensor pks, int64_t S, int64_t B,
                   double eps, double qk_eps, bool save, int64_t cfg, bool tm, int64_t nsplit, int64_t max_ctas) {
@@ -105,7 +110,8 @@ void launch_ffn(const sw80::FfnFwdParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// out-projection + gated residual + FFN stage: Qin, G, O [M, C] bf16, mod [B S, 6C] fp32, Wo [C, C], Wu [2 hidden, C], Wd [C, hidden] -> out [M, C]; with save also q1, att, y, ffn [M, C]
+// out-projection + gated residual + FFN stage: Qin, G, O [M, C] bf16, mod [B S, 6C] fp32, Wo [C,
+// C], Wu [2 hidden, C], Wd [C, hidden] -> out [M, C]; with save also q1, att, y, ffn [M, C]
 void swa_ffn_fwd(torch::Tensor qi, torch::Tensor g, torch::Tensor o, torch::Tensor mod, torch::Tensor wo, torch::Tensor wu, torch::Tensor wd, torch::Tensor out,
                  torch::Tensor q1s, torch::Tensor atts, torch::Tensor ys, torch::Tensor ffs, int64_t S, int64_t B, double eps, bool save, int64_t cfg,
                  torch::Tensor prof) {
@@ -164,8 +170,8 @@ void launch_mod_dw(const sw80::ModDwParams& p, int64_t parts) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// adaLN modulation forward: c [R, 128] bf16, Wmod [768, 128] bf16 -> out [R, 768] fp32 = rn(silu(c)) Wmod^T; with save also a = rn(silu(c)) [R, 128] bf16 (the backward's operand);
-// cfg 0: row-stationary kernel with tiles of 128 rows, 1: of 64; 2: weight-stationary kernel
+// adaLN modulation forward: c [R, 128] bf16, Wmod [768, 128] bf16 -> out [R, 768] fp32 = rn(silu(c)) Wmod^T; with save also a = rn(silu(c))
+// [R, 128] bf16 (the backward's operand); cfg 0: row-stationary kernel with tiles of 128 rows, 1: of 64; 2: weight-stationary kernel
 void swa_mod_fwd(torch::Tensor c, torch::Tensor w, torch::Tensor out, torch::Tensor a, bool save, int64_t cfg) {
   CHECK_CUDA_BF16(c); CHECK_CUDA_BF16(w); CHECK_CUDA_F32(out);
   CHECK_CONTIG(c); CHECK_CONTIG(w); CHECK_CONTIG(out);
@@ -189,8 +195,9 @@ void swa_mod_fwd(torch::Tensor c, torch::Tensor w, torch::Tensor out, torch::Ten
   }
 }
 
-// adaLN modulation backward: g = d mod [R, 768] fp32, c and a = rn(silu(c)) [R, 128] bf16, Wmod [768, 128] bf16 -> dc [R, 128] bf16, dWmod [768, 128] bf16; part: fp32 [P, 768, 128]
-// scratch (P partial sums of dWmod).  dc_cfg 0: tiles of 128 rows, 2 bf16 terms of g; 1: 64 rows, 2 terms; 2 / 3: the same with 1 term; 4 .. 7: 0 .. 3 with chunks of 64 channels.  dw_terms 1 or 2.
+// adaLN modulation backward: g = d mod [R, 768] fp32, c and a = rn(silu(c)) [R, 128] bf16, Wmod [768, 128] bf16 -> dc [R, 128] bf16, dWmod
+// [768, 128] bf16; part: fp32 [P, 768, 128] scratch (P partial sums of dWmod).  dc_cfg 0: tiles of 128 rows, 2 bf16 terms of g; 1: 64 rows,
+// 2 terms; 2 / 3: the same with 1 term; 4 .. 7: 0 .. 3 with chunks of 64 channels.  dw_terms 1 or 2.
 void swa_mod_bwd(torch::Tensor g, torch::Tensor c, torch::Tensor a, torch::Tensor w, torch::Tensor dc, torch::Tensor part, torch::Tensor dw, int64_t dc_cfg, int64_t dw_terms) {
   CHECK_CUDA_F32(g); CHECK_CUDA_BF16(c); CHECK_CUDA_BF16(a); CHECK_CUDA_BF16(w); CHECK_CUDA_BF16(dc); TORCH_CHECK(dw.is_cuda(), "dw must be CUDA"); CHECK_CUDA_F32(part);
   CHECK_CONTIG(g); CHECK_CONTIG(c); CHECK_CONTIG(a); CHECK_CONTIG(w); CHECK_CONTIG(dc); CHECK_CONTIG(dw); CHECK_CONTIG(part);
@@ -227,9 +234,10 @@ void swa_mod_bwd(torch::Tensor g, torch::Tensor c, torch::Tensor a, torch::Tenso
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// ================================================================== the row-tiled backward stages: two modes (``bwd_rows_sm80.cuh``): 0 every row has its own modulation row (the modulation gradient is
-// stored into dmod [B S, 768]), 1 the conditioning is shared by the A = N / B samples of a batch element, A a multiple of 16 (the modulation gradient goes into the A / 16 partial buffers
-// dmod [A / 16, B S, 768], which the caller adds)
+// ================================================================== the row-tiled backward stages: two modes (``bwd_rows_sm80.cuh``): 0
+// every row has its own modulation row (the modulation gradient is stored into dmod [B S, 768]), 1 the conditioning is shared by the A = N
+// / B samples of a batch element, A a multiple of 16 (the modulation gradient goes into the A / 16 partial buffers dmod [A / 16, B S, 768],
+// which the caller adds)
 
 // the number of 16-row tiles of a call
 inline int bwd_ntile_host(int64_t mode, int64_t M, int64_t S, int64_t B) {
@@ -265,7 +273,8 @@ void launch_oproj_bwd(const sw80::OprojBwdParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// out-projection backward: dq1, O, G, Att [M, C] bf16, mod [B S, 6C] fp32, Wo^T [C, C] bf16 -> dO, dG, datt, gated [M, C] bf16, dv [N, 4, S] fp32 and d gate_a of dmod (columns 2C .. 3C)
+// out-projection backward: dq1, O, G, Att [M, C] bf16, mod [B S, 6C] fp32, Wo^T [C, C] bf16 ->
+// dO, dG, datt, gated [M, C] bf16, dv [N, 4, S] fp32 and d gate_a of dmod (columns 2C .. 3C)
 void swa_oproj_bwd(torch::Tensor dq1, torch::Tensor o, torch::Tensor g, torch::Tensor att, torch::Tensor mod, torch::Tensor wot, torch::Tensor dO, torch::Tensor dG, torch::Tensor datt,
                    torch::Tensor gated, torch::Tensor dv, torch::Tensor dmod, int64_t S, int64_t B, int64_t mode, int64_t cfg) {
   CHECK_CUDA_BF16(dq1); CHECK_CUDA_BF16(o); CHECK_CUDA_BF16(g); CHECK_CUDA_BF16(att); CHECK_CUDA_BF16(wot); CHECK_CUDA_BF16(dO); CHECK_CUDA_BF16(dG); CHECK_CUDA_BF16(datt); CHECK_CUDA_BF16(gated);
@@ -314,9 +323,10 @@ void launch_ffn_bwd_dy(const sw80::FfnBwdDyParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// FFN backward (two kernels): dy (= dq2), q1, y, ffn [M, C] bf16, mod [B S, 6C] fp32, Wu [2 hidden, C], Wd^T [hidden, C], Wu^T [C, 2 hidden] -> dq1, dffn [M, C], hh [M, hidden], dab [M, 2 hidden] bf16
-// and d shift_f | d scale_f | d gate_f of dmod (columns 3C .. 6C).  gate_cfg 0: 8 warps x 1 CTA, 1: 4 x 2, 2: 6 x 2; hsplit (1 / 2 / 4 / 8): the hidden
-// chunks of a tile group over that many CTAs; dy_cfg 0: 16 warps, 1: 8, 4: the N split (2 warps per tile, 2 tiles per CTA), 5: the K split (4 warps per tile)
+// FFN backward (two kernels): dy (= dq2), q1, y, ffn [M, C] bf16, mod [B S, 6C] fp32, Wu [2 hidden, C], Wd^T [hidden, C], Wu^T [C, 2
+// hidden] -> dq1, dffn [M, C], hh [M, hidden], dab [M, 2 hidden] bf16 and d shift_f | d scale_f | d gate_f of dmod (columns 3C .. 6C).
+// gate_cfg 0: 8 warps x 1 CTA, 1: 4 x 2, 2: 6 x 2; hsplit (1 / 2 / 4 / 8): the hidden chunks of a tile group over that many CTAs; dy_cfg 0:
+// 16 warps, 1: 8, 4: the N split (2 warps per tile, 2 tiles per CTA), 5: the K split (4 warps per tile)
 void swa_ffn_bwd(torch::Tensor dy, torch::Tensor q1, torch::Tensor y, torch::Tensor ffn, torch::Tensor mod, torch::Tensor wu, torch::Tensor wdt, torch::Tensor wut, torch::Tensor dq1, torch::Tensor dffn,
                  torch::Tensor hh, torch::Tensor dab, torch::Tensor dmod, int64_t S, int64_t B, double eps, int64_t mode, int64_t gate_cfg, int64_t dy_cfg, int64_t hsplit) {
   TORCH_CHECK(hsplit == 1 || hsplit == 2 || hsplit == 4 || hsplit == 8, "hsplit must be 1, 2, 4 or 8");
@@ -342,8 +352,10 @@ void swa_ffn_bwd(torch::Tensor dy, torch::Tensor q1, torch::Tensor y, torch::Ten
     switch (dy_cfg) {
       case 0: launch_ffn_bwd_dy<sw80::FfnBwdDyCfg<16>, MODE>(pd); break;
       case 1: launch_ffn_bwd_dy<sw80::FfnBwdDyCfg<8>, MODE>(pd); break;
-      case 4: launch_ffn_bwd_dy<sw80::FfnBwdDyCfg<2, 2>, MODE>(pd); break;         // the N split: 2 warps per tile, 2 tiles per CTA (the same values)
-      case 5: launch_ffn_bwd_dy<sw80::FfnBwdDyCfg<1, 4, true>, MODE>(pd); break;   // the K split: 4 warps per tile (another fp32 summation order)
+      case 4: launch_ffn_bwd_dy<sw80::FfnBwdDyCfg<2, 2>, MODE>(pd); break;         // the N split: 2 warps per tile, 2
+                                                                                   // tiles per CTA (the same values)
+      case 5: launch_ffn_bwd_dy<sw80::FfnBwdDyCfg<1, 4, true>, MODE>(pd); break;   // the K split: 4 warps per tile
+                                                                                   // (another fp32 summation order)
       default: TORCH_CHECK(false, "unknown FFN backward (dy) configuration");
     }
   });
@@ -362,8 +374,8 @@ void launch_qkvg_bwd(const sw80::QkvgBwdParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// qkvg backward: qi, pq, pk, dG, dq1 [M, C] bf16, dQ / dK / dV head-major [N, 4, S, 32] bf16, mod [B S, 6C] fp32, cos / sin [B S, 16] fp32, (Wqkv | Wg)^T [C, 4 C] bf16
-// -> dq [M, C], dP [M, 4 C] bf16 and d shift_a | d scale_a of dmod (columns 0 .. 2C)
+// qkvg backward: qi, pq, pk, dG, dq1 [M, C] bf16, dQ / dK / dV head-major [N, 4, S, 32] bf16, mod [B S, 6C] fp32, cos / sin [B S, 16] fp32,
+// (Wqkv | Wg)^T [C, 4 C] bf16 -> dq [M, C], dP [M, 4 C] bf16 and d shift_a | d scale_a of dmod (columns 0 .. 2C)
 void swa_qkvg_bwd(torch::Tensor qi, torch::Tensor pq, torch::Tensor pk, torch::Tensor dqh, torch::Tensor dkh, torch::Tensor dvh, torch::Tensor dg, torch::Tensor dq1, torch::Tensor mod, torch::Tensor cos,
                   torch::Tensor sin, torch::Tensor wt, torch::Tensor dq, torch::Tensor dp, torch::Tensor dmod, int64_t S, int64_t B, double eps, double qk_eps, int64_t mode, int64_t cfg) {
   CHECK_CUDA_BF16(qi); CHECK_CUDA_BF16(pq); CHECK_CUDA_BF16(pk); CHECK_CUDA_BF16(dqh); CHECK_CUDA_BF16(dkh); CHECK_CUDA_BF16(dvh); CHECK_CUDA_BF16(dg); CHECK_CUDA_BF16(dq1);
@@ -382,7 +394,8 @@ void swa_qkvg_bwd(torch::Tensor qi, torch::Tensor pq, torch::Tensor pk, torch::T
     switch (cfg) {
       case 0: launch_qkvg_bwd<sw80::QkvgBwdCfg<8>, MODE>(p); break;
       case 1: launch_qkvg_bwd<sw80::QkvgBwdCfg<4>, MODE>(p); break;
-      // the K split (3: 4 warps per tile, 4: 2 warps per tile x 2 tiles per CTA): deterministic, the fp32 sums of the K blocks in another order
+      // the K split (3: 4 warps per tile, 4: 2 warps per tile x 2 tiles per
+      // CTA): deterministic, the fp32 sums of the K blocks in another order
       case 3: launch_qkvg_bwd<sw80::QkvgBwdCfg<1, 4, true>, MODE>(p); break;
       case 4: launch_qkvg_bwd<sw80::QkvgBwdCfg<2, 2, true>, MODE>(p); break;
       default: TORCH_CHECK(false, "unknown qkvg backward configuration");
@@ -390,7 +403,8 @@ void swa_qkvg_bwd(torch::Tensor qi, torch::Tensor pq, torch::Tensor pk, torch::T
   });
 }
 
-// window attention backward: Q, K, V and the outputs dQ, dK, dV viewed as [N, S, 4, 32] bf16 (any strides, see str3), dO [N S, C] bf16, lse and D [N, H, S] fp32, seqused [N] int32 (preallocated outputs)
+// window attention backward: Q, K, V and the outputs dQ, dK, dV viewed as [N, S, 4, 32] bf16 (any strides,
+// see str3), dO [N S, C] bf16, lse and D [N, H, S] fp32, seqused [N] int32 (preallocated outputs)
 void swa_attn_bwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d_o, torch::Tensor lse, torch::Tensor dvv, torch::Tensor seqused, torch::Tensor dq, torch::Tensor dk, torch::Tensor dvo) {
   CHECK_CUDA_BF16(d_o); CHECK_CUDA_F32(lse); CHECK_CUDA_F32(dvv);
   CHECK_CONTIG(d_o); CHECK_CONTIG(lse); CHECK_CONTIG(dvv);
@@ -440,8 +454,8 @@ void launch_qkvg_f32(const sw80f::QkvgParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// qkvg stage, fp32: q [M, C] fp32, mod [B S, 6C], cos / sin [B S, 16], w the packed [Wq; Wk; Wv; Wg] (composed.py pack_qkvg) -> Qh, Kh, Vh bf16 head-major [N, H, S, 32]
-// (hm) or token-major [M, H, 32], G [M, C] fp32. mt: rows per CTA tile / 16 (1, 2 or 4)
+// qkvg stage, fp32: q [M, C] fp32, mod [B S, 6C], cos / sin [B S, 16], w the packed [Wq; Wk; Wv; Wg] (composed.py pack_qkvg) -> Qh, Kh, Vh
+// bf16 head-major [N, H, S, 32] (hm) or token-major [M, H, 32], G [M, C] fp32. mt: rows per CTA tile / 16 (1, 2 or 4)
 void swa_qkvg_f32(torch::Tensor q, torch::Tensor mod, torch::Tensor cos, torch::Tensor sin, torch::Tensor w, torch::Tensor qh, torch::Tensor kh, torch::Tensor vh,
                   torch::Tensor g, int64_t S, int64_t B, double eps, double qk_eps, bool hm, int64_t mt) {
   CHECK_CUDA_F32(q); CHECK_CUDA_F32(mod); CHECK_CUDA_F32(cos); CHECK_CUDA_F32(sin); CHECK_CUDA_F32(w); CHECK_CUDA_F32(g);
@@ -476,7 +490,8 @@ void launch_ffn_f32(const sw80f::FfnParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// out-projection + gated residual + FFN, fp32: q, G [M, C] fp32, O [M, C] fp32 or bf16, mod [B S, 6C], the packed Wo / Wu / Wd (composed.py pack_*) -> out [M, C] fp32
+// out-projection + gated residual + FFN, fp32: q, G [M, C] fp32, O [M, C] fp32 or
+// bf16, mod [B S, 6C], the packed Wo / Wu / Wd (composed.py pack_*) -> out [M, C] fp32
 void swa_ffn_f32(torch::Tensor q, torch::Tensor g, torch::Tensor o, torch::Tensor mod, torch::Tensor wo, torch::Tensor wu, torch::Tensor wd, torch::Tensor out, int64_t S,
                  int64_t B, double eps, int64_t mt) {
   CHECK_CUDA_F32(q); CHECK_CUDA_F32(g); CHECK_CUDA_F32(mod); CHECK_CUDA_F32(wo); CHECK_CUDA_F32(wu); CHECK_CUDA_F32(wd); CHECK_CUDA_F32(out);
@@ -496,8 +511,8 @@ void swa_ffn_f32(torch::Tensor q, torch::Tensor g, torch::Tensor o, torch::Tenso
   }
 }
 
-// the variable-length layout of the global attention (sm80/composed.py ``_varlen``) in one launch: sample n is the sequences [n S, n S + u_n) and [n S + u_n, (n + 1) S),
-// the second without keys -> cu [2N + 1], used_k [2N] int32
+// the variable-length layout of the global attention (sm80/composed.py ``_varlen``) in one launch: sample n is the sequences [n S, n S +
+// u_n) and [n S + u_n, (n + 1) S), the second without keys -> cu [2N + 1], used_k [2N] int32
 __global__ void varlen_kernel(const int* __restrict__ seqused, int* cu, int* used_k, int N, int S) {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n < N) {
@@ -517,10 +532,10 @@ void swa_varlen(torch::Tensor seqused, int64_t S, torch::Tensor cu, torch::Tenso
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the weight forms of a bf16 training call in one launch (composed._prepare_train): each pair x[k] -> y[k] is a copy in y's dtype (fp32 -> bf16 rounds to nearest even, as
-// torch's cast), transposed when cols[k] > 0: element (r, c) of the row-major [n / cols, cols] x goes to y[c ld + off + r] (a transpose into a column block of a
-// wider row-major matrix: (Wqkv | Wg)^T from Wqkv and Wg).  Replaces the per-call casts of the six weights and the four transposes the backward stages read
-// (12 launches of a few microseconds at small row counts).
+// the weight forms of a bf16 training call in one launch (composed._prepare_train): each pair x[k] -> y[k] is a copy in y's dtype (fp32 ->
+// bf16 rounds to nearest even, as torch's cast), transposed when cols[k] > 0: element (r, c) of the row-major [n / cols, cols] x goes to
+// y[c ld + off + r] (a transpose into a column block of a wider row-major matrix: (Wqkv | Wg)^T from Wqkv and Wg).  Replaces the per-call
+// casts of the six weights and the four transposes the backward stages read (12 launches of a few microseconds at small row counts).
 struct FormsParams {
   const void* x[12];
   void* y[12];

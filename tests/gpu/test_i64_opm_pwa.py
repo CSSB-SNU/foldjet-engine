@@ -1,4 +1,4 @@
-"""64-bit addressing of the OuterProductMean and MSAPairWeightedAveraging Triton kernels past 2**31 elements (I64 audit, 2026-11-12).
+"""64-bit addressing of the OuterProductMean and MSAPairWeightedAveraging Triton kernels past 2**31 elements (I64 audit).
 
 Both families already form every element offset in int64 (program ids cast at the origin, ``.to(tl.int64)`` before each product with
 L / L CH / S C); these tests run them at sizes where the big operand passes 2**31 elements and check the outputs / gradients against a

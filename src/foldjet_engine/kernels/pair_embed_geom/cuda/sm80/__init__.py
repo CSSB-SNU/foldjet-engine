@@ -22,7 +22,8 @@ _dir = Path(__file__).parent
 @functools.lru_cache(maxsize=None)
 def ext():
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags
-    from foldjet_engine.kernels._sm120 import building_sm120, sm80_load_extension as load_extension  # RTX 5090: the same source for sm_120a (kernels/_sm120.py)
+    # RTX 5090: the same source for sm_120a (kernels/_sm120.py)
+    from foldjet_engine.kernels._sm120 import building_sm120, sm80_load_extension as load_extension
 
     ensure_cuda_home()
     # the H100's inference forwards: this source built for sm_90a (the training launchers stay the sm90 build). The target comes from
@@ -55,13 +56,15 @@ ln_backward = _on_this_build(_h100.ln_backward)
 #: (impl 1, here mma.sync on its swizzled operands), the decoder's (mode 1, 157 rows) on the mma.sync kernel over KS concurrent pair chunks
 #: (impl 3, pair_embed_geom_sm80.cu: the H100 grid of 132 CTAs left the A100's SMs too few warps)
 BWD_IMPL = {0: 1, 1: 3}
-#: RTX 5090 (sm_120a build): the encoder table's warpgroup kernel (impl 1) needs 126 KB of shared memory, above the card's 99 KB a block; both
+#: RTX 5090 (sm_120a build): the encoder table's warpgroup kernel (impl 1) needs 126 KB of shared memory, above the card's 99 KB a block;
+#: both
 #: tables take the packed-row mma.sync kernel pg120_bwd (pair_embed_geom_sm80.cu, sm_120a only): the encoder's at 64 channels a CTA (impl 4,
 #: 10 warps), the decoder's at 128 (impl 5, 10 warps). Measured L128-L384, L2 flushed: 1.3x / 1.5x the Triton table gradient at L384, where
 #: impl 3 (the A100's choice: pg_bwd_mma's 32-row feature groups, 416 / 160 rows, on 4 x 33 x KS CTAs) lost to it on the 170 SMs.
 BWD_IMPL_SM120 = {0: 4, 1: 5}
 KS = 2  # pair_embed_geom_sm80.cu
-#: A100 inference: the modules whose forward is the one-launch gt-2 build (a table kernel and the forward from the module's own inputs, no per-call
+#: A100 inference: the modules whose forward is the one-launch gt-2 build (a table kernel and the forward from the module's own inputs, no
+#: per-call
 #: preparation kernels; pair_embed_geom_sm80.cu -DMWE_FWD_GT2): the decoder pair (``PairEmbedCA``) and the encoder pair (``PairEmbedGeom``)
 A100_ONE_LAUNCH = frozenset({"ca", "geom"})
 #: H100 inference: the same one-launch forwards, this source built for sm_90a (``ext``); the modules (kinds) that take it
@@ -107,7 +110,8 @@ def ln_table_grad(tbl, codes, dh, mode, eps):
     return scratch[head:].view(torch.bfloat16).view(nt, 256)
 
 
-#: the modules' bin limits per (device, kind), made once outside a CUDA-graph capture (the values of modules/pair_embed.py's torch.linspace calls)
+#: the modules' bin limits per (device, kind), made once outside a CUDA-graph capture (the values of modules/pair_embed.py's torch.linspace
+#: calls)
 _LIMITS: dict = {}
 
 

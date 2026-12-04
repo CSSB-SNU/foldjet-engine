@@ -23,7 +23,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
-template <int IMM> DEVI void tmem_ld16x2_16(uint32_t taddr, uint32_t (&r)[16]) {   // threads 0-15: lanes + t, columns from taddr; 16-31: + IMM
+template <int IMM> DEVI void tmem_ld16x2_16(uint32_t taddr, uint32_t (&r)[16]) {   // threads 0-15: lanes + t, columns
+                                                                                   // from taddr; 16-31: + IMM
   asm volatile("tcgen05.ld.sync.aligned.16x32bx2.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16], %17;"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), "=r"(r[8]), "=r"(r[9]),
                  "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15])
@@ -103,7 +104,7 @@ swa_attn_dkvq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
   const uint32_t tmem = B.tmem;
 
@@ -137,7 +138,8 @@ swa_attn_dkvq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
       }
     }
   } else if (warp == 1 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1 + w: head 2 hp + w)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1 + w: head 2 hp + w)
     const int w = warp - 1;
     const uint32_t tS = tmem + T_S + w * 128, tDP = tS + 64;
     auto issue_s = [&](int G, int li, int qb, int lo, int hi) {
@@ -201,7 +203,8 @@ swa_attn_dkvq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
       }
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------------------ P^T / dS^T of head 2 hp + w, one key row per thread
+    // ------------------------------------------------------------------------------------------------
+    // P^T / dS^T of head 2 hp + w, one key row per thread
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     const float SC = scale * LOG2E;
@@ -245,7 +248,8 @@ swa_attn_dkvq_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constan
       }
     };
     // dQ_b of the previous block: TMEM (M = 64 layout; this thread: query row qr = 16 (warp % 4) + lane % 16, columns 16 (lane / 16) ..)
-    //   Q_FINAL: the only tile of the block -> dq;  Q_COUT: first of two, the next item here adds -> carry slot;  Q_CIN: carry + dQ_b -> dq;
+    //   Q_FINAL: the only tile of the block -> dq;  Q_COUT: first of two, the next item here adds -> carry slot;  Q_CIN: carry + dQ_b ->
+    //   dq;
     //   Q_BS / Q_BE: first / last item of this CTA's run, the other tile in CTA - 1 / + 1 -> global slot + counter
     enum { Q_FINAL = 0, Q_CIN = 1, Q_COUT = 2, Q_BS = 3, Q_BE = 4 };
     const uint32_t sds = su + O_DS + w * 16384, car = su + O_CAR + w * 16384;

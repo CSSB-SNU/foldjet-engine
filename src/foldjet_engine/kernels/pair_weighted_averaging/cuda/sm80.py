@@ -30,7 +30,9 @@ D_MSA = (64, 128)
 D_PAIR = (128, 256, 384)
 D_HIDDEN = (8, 16, 32)
 MAX_LEN = 1024  # training: the pair backward keeps a row of logits per head in shared memory
-MAX_LEN_INFER = 8192  # inference: pair_fwd keeps the row in shared memory as fp32 (L <= ~1.1k), as bf16 (up to 2048 at every d_pair), and past that stages the same bf16-valued logits in the output rows (global, L2; sm80/ops.cu); the bound is the A100's 80 GB (pair [L, L, d_pair] + w [8, L, L])
+# inference: pair_fwd keeps the row in shared memory as fp32 (L <= ~1.1k), as bf16 (up to 2048 at every d_pair), and past that stages the
+# same bf16-valued logits in the output rows (global, L2; sm80/ops.cu); the bound is the A100's 80 GB (pair [L, L, d_pair] + w [8, L, L])
+MAX_LEN_INFER = 8192
 
 
 def max_len(d_pair: int, training: bool) -> int:

@@ -830,8 +830,9 @@ def atom_stack_train(stack, single, cond, pair, mask, uid):
     kmask = torch.ones(n, dtype=torch.bool, device=dev) if mask is None else mask.bool()
     slide = stack.key_window in ("slide", "slide_qblock")
     # B200: the tcgen05 window attention / pair bias (``_b200_core``) for the slid window (its edge windows inside the attention launches:
-    # 1.2 - 1.5 x the sm_80 core with edge.cu) and for training; a "pad" inference call keeps the sm_80 core (level or up to 4 % faster there,
-    # 2026-11-17: Boltz-2 / Chai-1 / RoseTTAFold3 S 1 / S 5 eval)
+    # 1.2 - 1.5 x the sm_80 core with edge.cu) and for training; a "pad" inference call keeps the sm_80 core (level or up to 4 % faster
+    # there,
+    # Boltz-2 / Chai-1 / RoseTTAFold3 S 1 / S 5 eval)
     core = _b200_core(single, stack.key_window, n) and (stack.key_window == "slide" or torch.is_grad_enabled())
     j = torch.arange(ATOM_WK, device=dev)
     # the clipped window's key of slot j: 32 w - 48 + j (outside [0, N): -inf already); a padding query keeps its keys
@@ -859,7 +860,8 @@ def atom_stack_train(stack, single, cond, pair, mask, uid):
             valid = valid & ((uid[rows][:, :, None] == uid[keys][:, None, :]) | ~kmask[rows][:, :, None])
         valid = valid.expand(5, ATOM_WQ, ATOM_WK).to(torch.uint8).contiguous()
     if slide:
-        # the tail: every query window past the last real one reads the same 128 keys ([t0, s, n_real] on the device: the tail_info kernel of
+        # the tail: every query window past the last real one reads the same 128 keys ([t0, s, n_real] on the device: the tail_info kernel
+        # of
         # this sm_80 build; local_dit_h100.tail_info documents it)
         tinfo = _edge(single).tail_info(kmask.contiguous(), n, stack.key_window == "slide_qblock", single)
     z = pair.contiguous()

@@ -19,7 +19,7 @@ extern "C" __global__ void __launch_bounds__(256) bias_transpose_bf16(const __nv
   for (int k = 0; k < 32; k += 8) dst[base + (size_t)(j0 + threadIdx.y + k) * L + i0 + threadIdx.x] = t[threadIdx.x][threadIdx.y + k];
 }
 
-// bias_transpose64_bf16 (2026-11-17): the same transpose in 64 x 64 tiles, 16-byte loads and stores, a persistent grid (``grid`` blocks walk
+// bias_transpose64_bf16: the same transpose in 64 x 64 tiles, 16-byte loads and stores, a persistent grid (``grid`` blocks walk
 // the tiles): the AttentionPairBias B200 training forward runs it beside the attention core, which needs the SMs the 32 x 32 grid
 // (L / 32)^2 H blocks took. The tile sits in shared memory as 32-bit words, row stride 33 words (bank-conflict free both ways).
 extern "C" __global__ void __launch_bounds__(256) bias_transpose64_bf16(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst,

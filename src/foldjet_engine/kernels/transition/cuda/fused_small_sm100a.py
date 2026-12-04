@@ -1,4 +1,4 @@
-"""B200 (sm_100a) Transition at SMALL M for the cells the D 384 bf16 chains of ``fused_wide_sm100a`` do not take (round 3, 2026-11-17).
+"""B200 (sm_100a) Transition at SMALL M for the cells the D 384 bf16 chains of ``fused_wide_sm100a`` do not take.
 
 A single-stream activation ``[B, L, D]`` is a few 128-row tiles: a GEMM grid over (row tile, output tile) leaves most SMs idle and each
 CTA is bound by its operand intake (every CTA of a tile takes the tile's whole A operand). The small-M chains (``sm100/widths/tsx_*.cu``)
@@ -14,6 +14,7 @@ before the SwiGLU), as the squeeze's already is, so that a tile's operands are s
 
 Whole 128-row tiles only (``takes``); everything else keeps the generic kernels. Every reduction has one order: a replay is bit-identical.
 """
+# history: docs/version_history/kernels.transition.cuda.fused_small_sm100a.md
 
 from __future__ import annotations
 
@@ -43,19 +44,18 @@ SQUEEZE = ((32, 1), (64, 1), (32, 2), (64, 2), (64, 4))
 #: 1.0298 against 1.0147), and D 384 takes no 4-way squeeze ([1, 384 / 512, 384]: 1.0033 / 1.0067 against 1.0031 with the 2-way one)
 EXPAND_F32 = ((32, 1), (64, 1), (128, 1))
 SQUEEZE_F32 = {384: ((32, 1), (64, 1), (32, 2), (64, 2)), 768: (*SQUEEZE, (32, 4), (64, 8))}
-#: fp32 INFERENCE on the fp16 tensor cores (round 3 part 4, ``-DH16=1``): xn, Wa, Wb, h, Ws as fp16 under ``fused_generic_sm100a._h16_forms`` scales
+#: fp32 INFERENCE on the fp16 tensor cores (round 3 part 4, ``-DH16=1``): xn, Wa, Wb, h, Ws as fp16 under
+#: ``fused_generic_sm100a._h16_forms`` scales
 #: (fp16 = TF32's 10-bit mantissa, rounded to nearest; the H100 f32io forward's scheme and ``tg_fused_h16``'s), at half the TF32 chain's
 #: operand bytes. The training forward keeps the TF32 builds (its backward takes TF32 xn / a / b). H16 = False: the TF32 chain (A/B).
 H16 = True
 EXPAND_H16 = {384: ((32, 1), (64, 1), (128, 1), (32, 2), (64, 2)), 768: EXPAND}
 SQUEEZE_H16 = {384: SQUEEZE, 768: (*SQUEEZE, (32, 4), (64, 8))}
-#: the fp32 inference cells of the fp16 chain and their largest tile counts (measured against ``fused_generic_sm100a``'s fp16 forward).
-#: Round 3 part 7: D 768 up to 12 tiles (row 37 float32 L 1536: TF32 45.1 -> 26.6 us; above it the three-launch generic fp16
-#: forward is faster: L 2048 55.3 -> 38.9, the chain 43.0). Part 4 had kept D 768 above 8 tiles on TF32 for YELLOW 1.0054 / 1.0067 x
-#: tol, which is inside the engine standard (the accuracy rule since 2026-11-17 evening: GREEN or YELLOW pass)
+#: the fp32 inference cells of the fp16 chain and their largest tile counts (measured against ``fused_generic_sm100a``'s fp16 forward):
+#: D 768 up to 12 tiles (above it the three-launch generic fp16 forward is faster)
 CELLS_H16: dict[tuple[int, int, bool], int] = {(384, 2, True): 16, (768, 2, True): 12}
-#: the fewest tiles a cell takes the fp16 chain from. Round 3 part 7: none (fp32 [1, 128, 384]: TF32 18.0 -> 14.3 us, YELLOW 1.0014 x tol,
-#: inside the standard; part 4 had kept that one tile on the TF32 chain for it)
+#: the fewest tiles a cell takes the fp16 chain from: none (fp32 [1, 128, 384] on it measured faster than TF32, YELLOW 1.0014 x tol,
+#: inside the standard)
 H16_MIN_TILES: dict[int, int] = {}
 #: A/B overrides of the picks: None (automatic) or a build of the lists above
 EXPAND_FORCE = None
@@ -63,7 +63,8 @@ SQUEEZE_FORCE = None
 #: (round 3 part 17) the fp16 chain's squeeze on a CTA pair (``tsx_squeeze2.cu -DH16``) at {(D, n, tiles): output columns per pair};
 #: H16_PAIR_FORCE: A/B override (0 off, else the columns per pair), None automatic
 #: Measured (fine device time, L2 flushed, us, K-split chain -> pair): D 384 1 / 2 / 3 tiles 8.15 / 8.13 / 8.27 -> 7.84 / 7.94 / 8.09 (32),
-#: 8 / 12 tiles 10.65 / 11.62 -> 10.35 / 11.34 (64), 16 tiles 14.33 -> 13.78 (128), 4-6 tiles level (kept); D 768 1-3 tiles 10.02 / 11.9-12.5 /
+#: 8 / 12 tiles 10.65 / 11.62 -> 10.35 / 11.34 (64), 16 tiles 14.33 -> 13.78 (128), 4-6 tiles level (kept); D 768 1-3 tiles 10.02 /
+#: 11.9-12.5 /
 #: 13.2-13.9 -> 9.87 / 11.81 / 12.6-13.4 (32), 4-6 tiles 14.9-15.2 / 15.0 / 15.4 -> 13.9-14.2 / 14.3-14.9 / 14.7-15.4 (64), 8 / 12 tiles
 #: 19.7 / 20.9 -> 17.7 / 19.1-19.5 (128). Outputs within 6e-6 of the K-split chain (bit-identical where it was unsplit), same error vs fp64
 H16_PAIR_SQ: dict[tuple[int, int, int], int] = {
@@ -78,7 +79,8 @@ H16_PAIR_SQ: dict[tuple[int, int, int], int] = {
 H16_PAIR_NB = (32, 64, 128)
 #: the fp16 chain's expand on a CTA pair (``tsx_expand2.cu -DH16``) at {(D, n, tiles): hidden units per CTA}; H16_PAIR_EX_FORCE as above
 #: Measured (fine us, K-split / unsplit chain expand -> pair, with the pair squeezes above): D 384 1 tile 7.86 -> 7.44 (16), 3 / 6 / 8 / 12
-#: tiles 8.11 / 9.35 / 10.31 / 11.32 -> 7.85 / 9.25 / 9.75 / 11.18 (32), 16 tiles 13.75 -> 14.57 (not taken); D 768 1 tile 9.90 -> 9.55 (16),
+#: tiles 8.11 / 9.35 / 10.31 / 11.32 -> 7.85 / 9.25 / 9.75 / 11.18 (32), 16 tiles 13.75 -> 14.57 (not taken); D 768 1 tile 9.90 -> 9.55
+#: (16),
 #: 3 tiles 12.47 -> 11.70 (32), 6 tiles 14.74 -> 14.55 (64), 8 tiles 17.73 -> 20.7 (not taken)
 H16_PAIR_EX: dict[tuple[int, int, int], int] = {
     (384, 2, 1): 16,
@@ -315,7 +317,8 @@ def _pair_specs(d: int, n: int) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
     )
 
 
-#: (N5) the LayerNorm folded into the pair expand (``tsx_expand2.cu -DFOLD=1``): no ``tsx_ln`` launch, two launches. False: the three-launch pair chain (A/B)
+#: (N5) the LayerNorm folded into the pair expand (``tsx_expand2.cu -DFOLD=1``): no ``tsx_ln`` launch, two launches. False: the three-launch
+#: pair chain (A/B)
 PAIR_FOLD = True
 PAIR_FOLD_X: tuple[str, ...] = ()  # extra nvcc flags of the folded expand (probes)
 EXPAND_X: tuple[str, ...] = ()  # (N9) extra nvcc flags of the bf16 and fp32 expand (SIGNEW, SIGPAT)
@@ -343,7 +346,8 @@ def _pair_fold_forms(wa, wb, gamma, beta):
     return (*il, torch.stack((u[:h], v[:h], u[h:], v[h:]), 1).contiguous())
 
 
-#: K-blocks per stage of the folded expand by UH (the x tile and the interleaved Wp each in one 3-D box a stage; the ring holds the stages that fit)
+#: K-blocks per stage of the folded expand by UH (the x tile and the interleaved Wp each in one 3-D box a stage; the ring holds the stages
+#: that fit)
 PAIR_FOLD_KBX = {16: 4, 32: 4, 64: 2}
 
 

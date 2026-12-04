@@ -1,7 +1,8 @@
 // D = 64 forward: one fused kernel, two CTAs per SM (112 KB of shared memory each). See kernels/transition_fwd_d64.cu.
 #define NCTA (2 * WIDE_SMS)
 #define CTAS_PER_SM 2
-#define FWD_SAVE 0                                         // the xn / rstd / c1 stores behind the RUNTIME save flag (no_grad passes placeholders)
+#define FWD_SAVE 0                                         // the xn / rstd / c1 stores behind the RUNTIME
+                                                           // save flag (no_grad passes placeholders)
 #define transition_fwd_fused wide_d64_fwd_kernel
 #include "kernels/transition_fwd_d64.cu"
 #include "launch_util.cuh"

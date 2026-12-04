@@ -1,31 +1,38 @@
-"""Large-magnitude inference on the sm_80 family (A100, RTX 5090): every requirements module with a ``cuda`` backend, fed activations far beyond the usual N(0, 1).
+"""Large-magnitude inference on the sm_80 family (A100, RTX 5090): every requirements
+module with a ``cuda`` backend, fed activations far beyond the usual N(0, 1).
 
-Why: the judge and the unit tests draw random NORMAL inputs, so an intermediate that is stored or accumulated in a type with less range than bf16 (fp16: 65504;
-fp8; an fp16 accumulator initialised with the residual) is invisible to them.  AF3's MSA activations reach |x| ~ 65536 (FoldJet 5I28 n=1 on the 5090: the one-kernel
-bf16 Transition's f16 accumulator started at x and went to -inf: 'non-finite AF3 coordinates', engine 3.0.5).  This file is the audit's regression net.
+Why: the judge and the unit tests draw random NORMAL inputs, so an intermediate that is stored or accumulated in a type with less range than
+bf16 (fp16: 65504; fp8; an fp16 accumulator initialised with the residual) is invisible to them.  AF3's MSA activations reach |x| ~ 65536
+(FoldJet 5I28 n=1 on the 5090: the one-kernel bf16 Transition's f16 accumulator started at x and went to -inf: 'non-finite AF3 coordinates',
+engine 3.0.5).  This file is the audit's regression net.
 
-Per case (the requirements' eval cases of ``measure/config.py``: module x variant x dtype, smallest length / depth / samples; ``MW_LM_LENGTHS=a,b`` replaces the length sweep)
-and per input profile (every floating INPUT tensor ``x`` becomes ``1e3 x`` and, for the spike profiles, 1% of its entries are replaced by +-S):
+Per case (the requirements' eval cases of ``measure/config.py``: module x variant x dtype, smallest length / depth / samples;
+``MW_LM_LENGTHS=a,b`` replaces the length sweep) and per input profile (every floating INPUT tensor ``x`` becomes ``1e3 x`` and, for the
+spike profiles, 1% of its entries are replaced by +-S):
 
     scale1e3     whole-tensor scale 1e3                  (LayerNorm inputs; every residual stream)
     offset1e5    a constant +1e5 added (no scale): LayerNorm statistics must not cancel.  Finiteness is asserted; the accuracy is REPORTED only (known limit: the
-                 fp32 pair-bias LayerNorm of the token DiT / AttentionPairBias loses digits with a 1e5 common offset: rms 5e-6 .. 0.2 relative to the gold, no inf)
+                 fp32 pair-bias LayerNorm of the token DiT / AttentionPairBias loses digits
+                 with a 1e5 common offset: rms 5e-6 .. 0.2 relative to the gold, no inf)
     spike6.5e4   1% entries +-6.5e4  (just above the fp16 max 65504)
     spike1e5     1% entries +-1e5
     spike1e6     1% entries +-1e6
 
-the ``cuda`` backend is compared with the float64 gold (the module's ``pytorch`` backend in float64 on the same rounded inputs, as ``measure/accuracy.py``) and with the
-``pytorch`` backend at the case dtype:
+the ``cuda`` backend is compared with the float64 gold (the module's ``pytorch`` backend in float64 on the same rounded inputs, as
+``measure/accuracy.py``) and with the ``pytorch`` backend at the case dtype:
 
-* finite: no non-finite output element unless the ``pytorch`` backend is non-finite there too (the true result overflowing is then not ours to fix),
-* rms error relative to the gold rms (and max error / max |gold|, the judge's metric) within the module's usual tolerance: ``max(3 x the pytorch backend's own error, the
-  judge's fixed floor)``.
+* finite: no non-finite output element unless the ``pytorch`` backend is
+  non-finite there too (the true result overflowing is then not ours to fix),
+* rms error relative to the gold rms (and max error / max |gold|, the judge's metric) within the module's usual tolerance: ``max(3 x the
+  pytorch backend's own error, the judge's fixed floor)``.
 
-The ``cuda`` run is profiled once: a Triton kernel in a ``cuda`` forward is a bug (a CUDA hole) and fails the case; ATen kernels are printed (glue).
+The ``cuda`` run is profiled once: a Triton kernel in a ``cuda`` forward is
+a bug (a CUDA hole) and fails the case; ATen kernels are printed (glue).
 
-``MW_LM_MODULES=Transition,LayerNorm`` selects classes, ``MW_LM_PROFILES=spike1e6`` profiles, ``MW_LM_DTYPES=bfloat16`` dtypes, ``MW_LM_ALLVARIANTS=1`` every constructor variant (default: 3 per
-(module, dtype, stream)), ``MW_LM_OUT=file.jsonl`` writes one record per (case, profile, tensor).  Every ``master`` case also runs as a plain ``bfloat16`` model (no autocast): the
-requirements measure bf16 as ``master`` only, and the 5I28 failure was on the bf16-model route.
+``MW_LM_MODULES=Transition,LayerNorm`` selects classes, ``MW_LM_PROFILES=spike1e6`` profiles, ``MW_LM_DTYPES=bfloat16`` dtypes,
+``MW_LM_ALLVARIANTS=1`` every constructor variant (default: 3 per (module, dtype, stream)), ``MW_LM_OUT=file.jsonl`` writes one record per
+(case, profile, tensor).  Every ``master`` case also runs as a plain ``bfloat16`` model (no autocast): the requirements measure bf16 as
+``master`` only, and the 5I28 failure was on the bf16-model route.
 """
 
 from __future__ import annotations
@@ -56,7 +63,8 @@ PROFILES: dict[str, float | None] = {
 KEEP = ("cos", "sin", "inv_freq")
 #: conditioning inputs (the AdaLN modulation source): scaled by 1e3 in every profile, never spiked or offset
 SCALE_ONLY = ("cond", "c")
-#: classes whose floating inputs are geometry / noise / schedule values, not activations (a 1e3 coordinate or a spiked sigma is not a stress of a kernel's range, it is another model input)
+#: classes whose floating inputs are geometry / noise / schedule values, not activations (a 1e3 coordinate or a spiked sigma is not a stress
+#: of a kernel's range, it is another model input)
 NOT_ACTIVATIONS = frozenset(
     {
         "AlignEuler",
@@ -91,8 +99,9 @@ def _selected() -> list[cfgmod.Case]:
     for c in cfgmod.cases(cfg):
         if "cuda" in c.cls.backends and c.module not in NOT_ACTIVATIONS:
             seen.setdefault((c.module, json.dumps(c.kwargs, sort_keys=True, default=str), c.dtype, c.stream, c.length, c.depth), c)
-    # the requirements measure bf16 models as ``master`` (fp32 weights under autocast); a bf16 model (``module.bfloat16()``, no autocast: FoldJet's AF3 run) takes other kernel
-    # routes (the 5I28 Transition failure was one) and is not a requirements dtype: every ``master`` case also runs as ``bfloat16``
+    # the requirements measure bf16 models as ``master`` (fp32 weights under autocast); a bf16 model (``module.bfloat16()``, no autocast:
+    # FoldJet's AF3 run) takes other kernel routes (the 5I28 Transition failure was one)
+    # and is not a requirements dtype: every ``master`` case also runs as ``bfloat16``
     for key, c in list(seen.items()):
         if c.dtype == "master" and "fp32" not in c.stream:  # (an fp32-conditioning stream mixes dtypes: no bf16 model twin)
             seen.setdefault((*key[:2], "bfloat16", *key[3:]), dataclasses.replace(c, dtype="bfloat16"))
@@ -122,7 +131,8 @@ CASES = _selected()
 
 
 def _perturb(inputs: dict, spike: float | None, seed: int) -> dict:
-    """``1e3 x`` of every floating activation input, with 1% of its entries replaced by +-spike (a seeded draw, identical for every backend)."""
+    """``1e3 x`` of every floating activation input, with 1% of its entries
+    replaced by +-spike (a seeded draw, identical for every backend)."""
     g = torch.Generator(device="cuda").manual_seed(seed)
 
     def one(name: str, t: torch.Tensor) -> torch.Tensor:
@@ -130,7 +140,9 @@ def _perturb(inputs: dict, spike: float | None, seed: int) -> dict:
             return t
         if (
             name in SCALE_ONLY
-        ):  # conditioning is not a residual stream: only the whole-tensor 1e3 (a spiked raw conditioning of 1e5 makes AdaLN scales of 1e5: true outputs of 1e9 and more)
+            # conditioning is not a residual stream: only the whole-tensor 1e3 (a spiked raw conditioning of 1e5 makes AdaLN scales of 1e5: true
+            # outputs of 1e9 and more)
+        ):
             return (t.float() * 1e3).to(t.dtype)
         if spike == -1.0:  # a large common offset: LayerNorm statistics must not cancel (two-pass / shifted sums)
             return (t.float() + 1e5).to(t.dtype)
@@ -157,7 +169,8 @@ def _errors(x: torch.Tensor, gold: torch.Tensor) -> tuple[float, float]:
 
 
 def _kernel_classes(module, call: dict, autocast_dtype) -> dict[str, int]:
-    """CUDA kernels launched by one forward of ``module``, by class (profiler kernel names): triton / aten (PyTorch glue) / other (engine, cuBLAS)."""
+    """CUDA kernels launched by one forward of ``module``, by class (profiler
+    kernel names): triton / aten (PyTorch glue) / other (engine, cuBLAS)."""
     from torch.profiler import ProfilerActivity, profile
 
     ctx = torch.autocast("cuda", dtype=autocast_dtype) if autocast_dtype is not None else contextlib.nullcontext()

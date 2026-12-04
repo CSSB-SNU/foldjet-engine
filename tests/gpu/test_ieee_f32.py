@@ -1,5 +1,6 @@
-"""IEEE fp32 CUDA chain (A100 / RTX 5090): ``kernels/ieee_f32`` GEMM, the Transition built on it (fp32 with TF32 off), and the fp32 PoolAtoms.
-Accuracy standard: max|y - y64| / max|y64| against float64, tolerance max(err of PyTorch's own IEEE fp32, 8e-3); TF32 is never enabled here."""
+"""IEEE fp32 CUDA chain (A100 / RTX 5090): ``kernels/ieee_f32`` GEMM, the Transition built on it (fp32 with TF32 off), and the fp32
+PoolAtoms. Accuracy standard: max|y - y64| / max|y64| against float64, tolerance
+max(err of PyTorch's own IEEE fp32, 8e-3); TF32 is never enabled here."""
 
 import pytest
 import torch
@@ -110,7 +111,8 @@ def test_pool_atoms_fp32(length: int) -> None:
 
 @skip
 def test_torch_mm_drop_in() -> None:
-    """``ieee_f32.torch_mm`` / ``torch_addmm`` (the engine's own fp32 ``torch.mm`` / ``torch.addmm`` calls): the IEEE chain with TF32 off, ``out=`` into a column slice, the bias in the epilogue."""
+    """``ieee_f32.torch_mm`` / ``torch_addmm`` (the engine's own fp32 ``torch.mm`` / ``torch.addmm`` calls): the IEEE chain with TF32 off,
+    ``out=`` into a column slice, the bias in the epilogue."""
     from foldjet_engine.kernels import ieee_f32
 
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -147,14 +149,16 @@ def test_linear_autograd(bias: bool) -> None:
     b64 = None if b is None else b.detach().double().requires_grad_(True)
     y64 = torch.nn.functional.linear(x64, w64, b64)
     y64.backward(dy.double())
-    for got, ref in ((y, y64), (x.grad, x64.grad), (w.grad, w64.grad), *(((b.grad, b64.grad),) if bias else ())):  # pyright: ignore[reportOptionalMemberAccess]
+    # pyright: ignore[reportOptionalMemberAccess]
+    for got, ref in ((y, y64), (x.grad, x64.grad), (w.grad, w64.grad), *(((b.grad, b64.grad),) if bias else ())):
         assert _err(got, ref.detach()) < 1e-5  # pyright: ignore[reportArgumentType, reportOptionalMemberAccess]
 
 
 @skip_h100
 @pytest.mark.parametrize(("shape", "d", "h"), [((16384, 128), 128, 256), ((384, 384), 384, 768), ((3, 130, 128), 128, 512), ((17, 256), 256, 512), ((300, 768), 768, 1536)])
 def test_transition_ieee_h100_train(shape: tuple[int, ...], d: int, h: int) -> None:
-    """H100, fp32 with TF32 off: the Transition's cuda backend serves training (forward + the gradients) on the IEEE fp32 chain (it was refused to Triton)."""
+    """H100, fp32 with TF32 off: the Transition's cuda backend serves training
+    (forward + the gradients) on the IEEE fp32 chain (it was refused to Triton)."""
     m = _module(d, h)
     ref64 = Transition(d_hidden=d, n=h // d, master_weights=True, backend="pytorch").cuda().double()
     ref64.load_state_dict({k: v.double() for k, v in m.state_dict().items()})

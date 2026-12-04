@@ -246,7 +246,9 @@ def _sigmul_bwd(da_ptr, g_ptr, o_ptr, dg_ptr, do_ptr, n, BLOCK_E: tl.constexpr, 
     s = tl.sigmoid(tl.load(g_ptr + off, mask=m, other=0.0).to(tl.float32))
     o = tl.load(o_ptr + off, mask=m, other=0.0).to(tl.float32)
     dov = (da * s).to(do_ptr.dtype.element_ty)
-    if ROUND_DO:  # fp32 dout read as a pre-rounded TF32 operand by the next kernel (conditioned_transition/triton/training.py): the grid value, what a cuBLAS TF32 GEMM would round it to
+    # fp32 dout read as a pre-rounded TF32 operand by the next kernel (conditioned_transition/triton/training.py): the grid value, what a
+    # cuBLAS TF32 GEMM would round it to
+    if ROUND_DO:
         dov = tf32_grid_tile(dov)
     tl.store(do_ptr + off, dov, mask=m)
     tl.store(dg_ptr + off, (da * o * s * (1.0 - s)).to(dg_ptr.dtype.element_ty), mask=m)

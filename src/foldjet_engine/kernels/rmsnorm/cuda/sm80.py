@@ -122,7 +122,8 @@ def rmsnorm_backward(dy: Tensor, x: Tensor, weight: Tensor | None, rstd: Tensor)
     return dx.view(shape), (dw if weight is not None else None)
 
 
-# ------------------------------------------------------------------------------------------------------------------ RMSNorm + adaLN modulation
+# ------------------------------------------------------------------------------------------------------------------ RMSNorm + adaLN
+# modulation
 @functools.lru_cache(maxsize=1)
 def adamod_ext():
     """The modulation extension (``adamod_sm80``), built on first use."""

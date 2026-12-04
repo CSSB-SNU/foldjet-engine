@@ -1,7 +1,7 @@
-"""OuterProductMean inference (d_msa 64, d_pair 128) at lengths past 768 and at depths outside the TMA table on the H100 ``cuda`` backend: the
-persistent TMA (wide) prologue replaces the non-TMA native one (825 us at L 1024 against 105 us). Checks the routing table, the engine accuracy
-standard against the float64 reference (``max|x - gold| / max|gold| <= max(err_pytorch, 8e-3)``), and that the route is bitwise the explicit TMA
-prologue route (``opm_prologue_tma_hopper``) on the same inputs. Training routing is unchanged."""
+"""OuterProductMean inference (d_msa 64, d_pair 128) at lengths past 768 and at depths outside the TMA table on the H100 ``cuda`` backend:
+the persistent TMA (wide) prologue replaces the non-TMA native one (825 us at L 1024 against 105 us). Checks the routing table, the engine
+accuracy standard against the float64 reference (``max|x - gold| / max|gold| <= max(err_pytorch, 8e-3)``), and that the route is bitwise the
+explicit TMA prologue route (``opm_prologue_tma_hopper``) on the same inputs. Training routing is unchanged."""
 
 import copy
 

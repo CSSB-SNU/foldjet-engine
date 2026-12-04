@@ -1,8 +1,8 @@
 """SmoothLddtLoss gradient at the kink of |d_pred - d_gt|: the sign must be the exact one (fp64 reference), not the rounded fp32 one.
 
-Cause of the old fp32-train grad:x_pred RED at N 5120 / 7168 (error ~1e-3 against fp64): a pair with |d_pred - d_gt| below the fp32 error of the
-distances (~1e-5 A) took the wrong sign. The input here puts many pairs there on purpose: a block of atoms of x_pred is a rigid motion of the
-ground truth (d_pred == d_gt up to the rounding of the coordinates), the rest is noisy."""
+Cause of the old fp32-train grad:x_pred RED at N 5120 / 7168 (error ~1e-3 against fp64): a pair with |d_pred - d_gt| below the fp32 error of
+the distances (~1e-5 A) took the wrong sign. The input here puts many pairs there on purpose: a block of atoms of x_pred is a rigid motion
+of the ground truth (d_pred == d_gt up to the rounding of the coordinates), the rest is noisy."""
 
 import pytest
 import torch

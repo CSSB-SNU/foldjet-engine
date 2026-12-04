@@ -61,7 +61,9 @@ REQUESTED = 8  # heuristic candidates kept (algo sweeps ask for more)
 ALGO_INDEX: dict = {}  # (n, batch) -> index of the heuristic candidate used (default 0)
 FAST_ACCUM = (
     os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_FASTACC") == "1"
-)  # cuBLASLt fast accumulation (opt-in: contraction 1.07-1.08x at L>=1024, error vs fp32 +0.03% on top of the 0.17% bf16 output rounding; plans are keyed on it)
+    # cuBLASLt fast accumulation (opt-in: contraction 1.07-1.08x at L>=1024, error vs fp32 +0.03% on top of the 0.17% bf16 output rounding;
+    # plans are keyed on it)
+)
 
 
 class _Heur(ctypes.Structure):

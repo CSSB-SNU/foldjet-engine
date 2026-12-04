@@ -17,6 +17,7 @@ Numerics follow the D128 path (``sm80.py``): the same bf16 rounding points, the 
 on TF32 MMAs (``wide_gemm32.cuh``) with fp32 storage, nothing rounded to a narrower type; the folded weights are TF32-rounded, and every cuBLAS GEMM of the fp32 path is
 issued with TF32 enabled whatever ``torch.backends.cuda.matmul.allow_tf32`` says (one precision per path; the Triton path follows the global flag).
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda.sm80_wide.md
 
 import contextlib
 import functools
@@ -124,7 +125,8 @@ def _pack(wl, wlg, wr, wrg, wg, wo, gi, bi, go, bo, *, train: bool = False, adt=
     ln = [t.detach().float().contiguous() for t in (gi, bi, go, bo)]
     ws = [*(wl, wlg, wr, wrg), *(w.contiguous() for w in (wg, wo))]
     f32 = dict(dtype=torch.float32, device=dev)
-    # the folded weights are stored in the activations' dtype (bf16, or TF32-rounded fp32); ``adt`` names it when the weights are fp32 masters under
+    # the folded weights are stored in the activations' dtype (bf16, or TF32-rounded fp32); ``adt`` names it when the weights are fp32
+    # masters under
     # bf16 activations (the kernel rounds them on load)
     wd = wl.dtype if adt is None else adt
     w1 = torch.empty((4 * hs, d), dtype=wd, device=dev)
@@ -241,21 +243,24 @@ def _contract(planes, x, hs, n, direction, token=None, transposed=False):
         bmm(a[h:].transpose(1, 2), b[h:], x[h:], token)
 
 
-#: bf16 with a hidden width <= 128 (D64 both modules, D128 one direction): the statistics kernels are replaced by in-kernel two-pass statistics of k1w / k3w (see ``_run_forward``); False keeps the kernels (probe switch for A / B timings).
+#: bf16 with a hidden width <= 128 (D64 both modules, D128 one direction): the statistics kernels are replaced by in-kernel two-pass
+#: statistics of k1w / k3w (see ``_run_forward``); False keeps the kernels (probe switch for A / B timings).
 _FUSE_STATS = True
 _FUSE_STATS_WIDE = (
-    False  # in-loop input statistics in k1w at D = 256 / 384: measured 4-8 % SLOWER than ln_stats_rows (A100, 2026-10-30), kept off
+    False  # in-loop input statistics in k1w at D = 256 / 384: measured 4-8 % SLOWER than ln_stats_rows (A100), kept off
 )
-#: the RTX 5090 takes them (1-5 % faster there, 2026-11-13)
+#: the RTX 5090 takes them (1-5 % faster there)
 _FUSE_STATS_WIDE_SM120 = True
 
 
 #: D256 bf16 inference front ``k1tw`` (``wide_k1.cuh``) instead of ln_stats_rows + k1w; False keeps those (probe switch for A / B timings).
 _K1TW = True
-#: inference outgoing planes written transposed (contraction A^T B) where the front supports it; False keeps A B^T (probe switch for A / B timings).
+#: inference outgoing planes written transposed (contraction A^T B) where the front supports it; False keeps A B^T (probe switch for A / B
+#: timings).
 _TRANSPOSED = True
-#: D64: the transposed planes from this length on, per hidden width (their transposed input reads cost the k1t front about what the A^T B contraction saves
-#: below it; A100 2026-11-14, module medians: hidden 64 L 1024 / 2048 -3 / -2 %, L 768 +6 %; hidden 128 L 512 - 2048 -0.5 .. -1.7 %, L 384 +4 %)
+#: D64: the transposed planes from this length on, per hidden width (their transposed input reads cost the k1t front about what the A^T B
+#: contraction saves
+#: below it; A100 module medians: hidden 64 L 1024 / 2048 -3 / -2 %, L 768 +6 %; hidden 128 L 512 - 2048 -0.5 .. -1.7 %, L 384 +4 %)
 _TR64_MIN_L = {64: 1024, 128: 512}
 
 
@@ -264,8 +269,10 @@ def _aligned(t: torch.Tensor) -> torch.Tensor:
     return t if t.data_ptr() % 16 == 0 else t.clone()
 
 
-#: RTX 5090 inference past GROUP_TOKENS tokens: the plane pair [2 Hs, T] (two pair-sized buffers at Hs = D) is formed and contracted GROUP channels at a time
-#: (``_grouped_front``; a group's a | b rows are 4 GROUP = 128 packed rows, one k1w column tile), so the op's transient is the pair, one [64, T] plane group, X and the output (an AF3 trunk past L 3000 on 32 GB). A fixed function of the
+#: RTX 5090 inference past GROUP_TOKENS tokens: the plane pair [2 Hs, T] (two pair-sized buffers at Hs = D) is formed and contracted GROUP
+#: channels at a time
+#: (``_grouped_front``; a group's a | b rows are 4 GROUP = 128 packed rows, one k1w column tile), so the op's transient is the pair, one
+#: [64, T] plane group, X and the output (an AF3 trunk past L 3000 on 32 GB). A fixed function of the
 #: shape; per channel the same k1w rows and plane contraction as the whole call.
 GROUP_TOKENS = 2048 * 2048
 GROUP = 32
@@ -305,7 +312,8 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
     T = n * n
     zf = _aligned(z.reshape(T, d))
     ds = _aligned(ds) if ds.numel() else ds
-    # inference (no saves, grad off): the folded weights once per weight version, read by a CUDA-graph capture as its eager warm-up made them
+    # inference (no saves, grad off): the folded weights once per weight version, read by a CUDA-graph capture as its eager warm-up made
+    # them
     # (``capture_reads_eager``: no pack kernel per replay); training packs every call (a captured step must repack after an optimizer step)
     pk = (
         _capture.param_forms(
@@ -315,19 +323,23 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
         else _pack_leaves(leaves)
     )
     hs = pk["hs"]
-    # bf16, hidden width <= 128: k1w computes the input rows' statistics from its own tile and k3w the output stage's LayerNorm_out statistics -- the two statistics kernels and
+    # bf16, hidden width <= 128: k1w computes the input rows' statistics from its own tile and k3w the output stage's LayerNorm_out
+    # statistics -- the two statistics kernels and
     # their reads of z / X are gone (every k-tile of both operands is still in its ring slot when its GEMM ends)
     fuse_x = _FUSE_STATS and z.dtype is torch.bfloat16 and hs <= 128
-    # input rows: <= 4 CTAs share a token tile at hs <= 128 (the redundant per-CTA statistics are cheaper than the kernels); at D = 256 / 384 k1w accumulates them
+    # input rows: <= 4 CTAs share a token tile at hs <= 128 (the redundant per-CTA statistics are cheaper than the kernels); at D = 256 /
+    # 384 k1w accumulates them
     # while its stages go by (``K1StatHook``), so ``ln_stats_rows`` and its read of z are gone there too
     wide = _FUSE_STATS_WIDE or (_FUSE_STATS_WIDE_SM120 and _d128.on_sm120())
     fuse_z = fuse_x or (_FUSE_STATS and wide and z.dtype is torch.bfloat16 and 128 < d <= 384)
     st_in = torch.empty((T, 2), dtype=torch.float32, device=z.device)
     planes = None
     sm120 = _d128.on_sm120()
-    # D256 bf16 inference, one direction, L >= 512: k1tw (one CTA per token tile, the statistics in-kernel; below L 512 its L^2 / 128 CTAs underfill the card:
+    # D256 bf16 inference, one direction, L >= 512: k1tw (one CTA per token tile, the statistics in-kernel; below L 512 its L^2 / 128 CTAs
+    # underfill the card:
     # L 128 +23 %, L 256 / 384 +2 % on the module).  Inference outgoing at D256 / D64 (the fused k1t / k1w64 fronts):
-    # the planes are written transposed (plane (r, c) = token (c, r)) so the contraction runs as A^T B, the faster cuBLAS shape on an A100 (4-6 %).
+    # the planes are written transposed (plane (r, c) = token (c, r)) so the contraction runs as A^T B, the faster cuBLAS shape on an A100
+    # (4-6 %).
     # Not on the RTX 5090: it keeps its own k1w fronts and plane GEMM (measured there), not these A100 fronts.
     tile = not sm120 and _K1TW and not save and z.dtype is torch.bfloat16 and d == 256 and hs == d and direction != BIDIR and n >= 512
     transposed = (
@@ -363,7 +375,8 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
         x = zf.new_empty((hs, n, n))
         with _tf32(z):
             _contract(planes, x, hs, n, direction, None if save or ds.numel() else mask, transposed)
-    if lfac is not None and not f8_done:  # RoseTTAFold3 through the 5090 e4m3 entry (forward_nograd_rf3) when the e4m3 chain declined: its 1 / n on the contraction
+    # RoseTTAFold3 through the 5090 e4m3 entry (forward_nograd_rf3) when the e4m3 chain declined: its 1 / n on the contraction
+    if lfac is not None and not f8_done:
         x.mul_(lfac.reshape(()).to(x.dtype))
     saved_planes = planes if save else None
     del planes  # inference: dead once contracted -- freed before the output is allocated (peak z + planes + X, not + out)
@@ -373,7 +386,8 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
     out = torch.empty_like(zf)
     if save:
         ps = torch.empty_like(zf)
-        # RTX 5090, bf16: g' is not kept (36 MiB at L 384); the backward recomputes it from x_n (``_run_backward_body``) -- k3w skips its store when gs is empty
+        # RTX 5090, bf16: g' is not kept (36 MiB at L 384); the backward recomputes it from x_n (``_run_backward_body``) -- k3w skips its
+        # store when gs is empty
         gs = zf.new_empty((0, zf.shape[-1])) if _recompute_gate(z) else torch.empty_like(zf)
     else:
         ps = gs = zf.new_empty((0,))
@@ -488,9 +502,11 @@ def _gemm_tk(a, b):
     return torch.bmm(a.unflatten(0, (s, t // s)).transpose(1, 2), b.unflatten(0, (s, t // s))).sum(0)
 
 
-#: RTX 5090 (sm_120a): the cuBLAS call of the two weight GEMMs of the backward per (D, Hs, L).  cuBLAS's kernel choice for these tall-skinny shapes is erratic
-#: on sm_120 (the same product 1.1-1.8x apart between layouts); listed where an alternative measured >= 5 % faster (``gsweep``, 2026-11-13, L2 flushed,
-#: median, two sweeps).  ``dxn = dcat W_dx``: "t" W_dx^T contiguous (a column-major B), "b4" four batched row blocks; unlisted shapes the plain product.
+#: RTX 5090 (sm_120a): the cuBLAS call of the two weight GEMMs of the backward per (D, Hs, L).  cuBLAS's kernel choice for these tall-skinny
+#: shapes is erratic
+#: on sm_120 (the same product 1.1-1.8x apart between layouts); listed where an alternative measured >= 5 % faster (``gsweep``, L2 flushed,
+#: median, two sweeps).  ``dxn = dcat W_dx``: "t" W_dx^T contiguous (a column-major B), "b4" four batched row blocks; unlisted shapes the
+#: plain product.
 _SM120_DXN_T = ((64, 64, 128), (64, 128, 128), (64, 128, 384), (128, 128, 256), (128, 128, 512), (384, 384, 128), (384, 768, 128))
 _SM120_DXN: dict[tuple[int, int, int], str] = {
     **dict.fromkeys(_SM120_DXN_T, "t"),
@@ -560,7 +576,8 @@ def _run_backward_body(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
     dyf = _aligned(dy.reshape(T, d).to(z.dtype).contiguous())
     xcm = x.view(hs, T)
     xn = None
-    if gs.numel() == 0:  # g' (0.5-scaled gate pre-activation) was not saved: x_n W_g^T / 2 (0.5 W_g is exact in bf16), x_n = LN_in(z) with its affine
+    # g' (0.5-scaled gate pre-activation) was not saved: x_n W_g^T / 2 (0.5 W_g is exact in bf16), x_n = LN_in(z) with its affine
+    if gs.numel() == 0:
         xn = torch.empty_like(zf)
         E.ln_apply(zf, st_in, gi32, bi32, xn)
         gs = torch.mm(xn, (cw[4] * 0.5).t())

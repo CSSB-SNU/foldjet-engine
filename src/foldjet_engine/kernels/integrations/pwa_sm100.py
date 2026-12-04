@@ -18,6 +18,8 @@ The depth S and the length N are padded to 128 (pad tokens masked as keys; zero 
 their gradient); N after the pad <= 2048 (pair_fwd holds a row of logits). A batch runs one stack at a time.
 """
 
+# history: docs/version_history/kernels.integrations.pwa_sm100.md
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -118,33 +120,32 @@ def _uses_mw(args: list[torch.Tensor], train: bool) -> bool:
 
 
 # ---------------------------------------------------------------------------------------------------------------------------- forward
-#: Inference: pair_fwd on a side stream beside the MSA side's weight cast + ln_vg (two branches of the CUDA graph; B200, 2026-11-17, graph
-#: timing, side / serial: 0.96-0.98 at L 128-768). A / B switch.
+#: Inference: pair_fwd on a side stream beside the MSA side's weight cast + ln_vg (two branches of the CUDA graph; B200: 2-4 % faster at
+#: L 128-768). A / B switch.
 _PAIR_SIDE = [True]
 #: The same in training for MiniWorld's MSA side (d_msa 64, 8 x 32): pair_fwd + its fp32 softmax copy beside the weight cast + ln_vg
-#: (B200 2026-11-17, train step graph, side / serial: L128 D384 167.0 -> 162.0 us, L384 323.8 -> 319.6). The wide build loses with it
-#: (128 / 8 x 8 / 256 L128 158.8 -> 166.0 us; 64 / 8 x 8 0.99-1.004) and keeps the serial order. A / B switch.
+#: (measured faster). The wide build (128 / 8 x 8 / 256) loses with it and keeps the serial order. A / B switch.
 _PAIR_SIDE_TRAIN = [True]
 #: The SMs of the two branches, disjoint: {N up to: pair_fwd CTAs}, ln_vg takes the other SMs; past the last N each kernel asks for the
-#: whole GPU. Measured (2026-11-17, five widths, split / whole GPU each): N 128 0.94-0.97, N 256 0.94-0.98, N 384 0.94-0.98 (0.96 with
-#: 32 at 128 / 8 / 256), N 512 0.93-1.01; N 768 from 0.93 to 1.08 with the width, so not split. A pair_fwd narrower than these starves
-#: (16 CTAs at N 384: 1.2-1.3), and a narrowed pair_fwd beside a whole-GPU ln_vg queues behind it (N 128: 1.1-1.3).
+#: whole GPU. Split / whole GPU measured 0.93-1.01 up to N 512; at N 768 0.93-1.08 with the width, so not split. A pair_fwd
+#: narrower than these starves (16 CTAs at N 384: 1.2-1.3), and a narrowed pair_fwd beside a whole-GPU ln_vg queues behind it (N 128:
+#: 1.1-1.3).
 _PAIR_CTAS: dict[int, int] = {256: 32, 512: 48}
 #: Overrides `_PAIR_CTAS` when set: (pair_fwd CTAs, ln_vg CTAs), 0 = the whole GPU (A / B knob).
 _SPLIT: list[int] = []
 #: Inference on MiniWorld's kernels at d_pair 128, N <= 512 (where `_split` gives disjoint grids): pair_fwd and ln_vg as ONE launch
 #: (`pwa_dual`: CTAs [0, npair) run pair_fwd's body, the rest ln_vg's) instead of two kernels on two streams joined before the bmm.
-#: B200 2026-11-17, graph, L2 flushed, 64 / 8 x 32 / 128: L128 depth 384 44.9 -> 40.8 us, depth 1024 73.7 -> 71.6, L256 depth 384
-#: 70.6 -> 63.4 (+16), L512 depth 384 131.5 -> 122.9 (+16); the same bits. A / B switch.
-#: the e4m3 route (``pwa_fp8_b200.serves_fused``) also takes the one-launch pair_fwd + ln_vg form (``pwa_dual_f8``) where `_DUAL` applies; A / B switch
+#: Measured faster on B200 at L 128-512; the same bits. A / B switch.
+#: the e4m3 route (``pwa_fp8_b200.serves_fused``) also takes the one-launch pair_fwd + ln_vg form (``pwa_dual_f8``) where `_DUAL` applies; A
+#: / B switch
 _DUAL_F8 = [True]
 _DUAL = [True]
 #: CTAs moved from the ln_vg part to the pair part of `pwa_dual`, per N (measured: L128 +8 / +16 level, L256 / L512 +16 best).
 _DUAL_EXTRA: dict[int, int] = {128: 8, 256: 16, 384: 0, 512: 16}
 #: Inference at N 128 after `pwa_dual`: the contraction o = w . v and the gate pass in ONE launch (`pwa_ctr_gate`, a PDL dependent of
 #: `pwa_dual`: phase 0 computes the CTA's share of o on tcgen05 in place over v, a self-resetting grid counter, then the gate pass)
-#: instead of cuBLAS bmm + `pwa_gate_out`; the same bits. B200 2026-11-18, graph, L2 flushed, 64 / 8 x 32 / 128 L128: depth 128 32.6 ->
-#: 28.5 us, 256 34.8 -> 34.6, 384 42.8 -> 38.9, 1024 73.5 -> 71.4. A / B switch.
+#: instead of cuBLAS bmm + `pwa_gate_out`; the same bits; measured faster or level on B200 at L 128,
+#: depth 128-1024. A / B switch.
 _CTR_GATE = [True]
 _CTR: dict[tuple[int, int], torch.Tensor] = {}
 
@@ -282,7 +283,8 @@ def _forward(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: float
         else:
             v, y = kv.ln_vg_w(m, lnw, lnb, wv16, eps_m, bool(train), mc)
             _join(main, aux, w16)
-            o = torch.bmm(w16, v)  # the wide builds: the fused e4m3 v route above replaces the cast route (measured faster at every shape, docs/b200/fp8.md)
+            # the wide builds: the fused e4m3 v route above replaces the cast route (measured faster at every shape, docs/b200/fp8.md)
+            o = torch.bmm(w16, v)
         draw = None
         if p_drop > 0:
             draw = (torch.rand(n, d_msa, device=m.device, dtype=bf) > p_drop).to(bf)
@@ -341,7 +343,7 @@ def _mm32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def _dw(d_o: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """dw [H, N, N] = do . v^T (K = S*C) on cuBLAS, fp32 out: `pair_dw_fix` rewrites it in place for the softmax backward with the
     forward's fp32 w. (With the bf16 w and a bf16 dw, the module's own roundings plus the bf16 softmax w, the pair-side gradients dz,
-    dgamma_z, dWb were 1.0-1.5x the module's error at L 128-768: YELLOW; measured 2026-11-16, docs/b200/msa.md.)"""
+    dgamma_z, dWb were 1.0-1.5x the module's error at L 128-768: YELLOW; docs/b200/msa.md.)"""
     return torch.bmm(d_o, v.transpose(1, 2), out_dtype=torch.float32)
 
 
@@ -385,7 +387,7 @@ def _bwd_op(
         )
     else:
         kv = _value(d_msa, hc // H)
-        # the three bf16 copies in one launch (opm_cast_bf16; was three .to, 2026-11-17)
+        # the three bf16 copies in one launch (opm_cast_bf16)
         (wg16, wv16, wo16), _ = _bf16_params([wg, wv, wo])
         d_o, dgv, go, dout = kv.glue_w(o, y, dres, wg16, wo16, draw if p_drop > 0 else None, dscale)
         dv = torch.bmm(w16.transpose(1, 2), d_o)
@@ -439,8 +441,7 @@ def _pad(msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None):
 
 
 #: Inference reads bf16 forms of to_value / to_gate / to_out cast once per parameter version (no cast launch per call or per graph
-#: replay; B200 2026-11-17, graph, L128 depth 1024: 128 / 8 x 8 63.3 -> 61.2 us, 64 / 8 x 8 44.9 -> 44.8: there pair_fwd on its 32 SMs
-#: is then the longer branch). The same key as the TriMul weight forms (`modules/triangle.py`). A / B switch.
+#: replay). The same key as the TriMul weight forms (`modules/triangle.py`). A / B switch.
 _EAGER_W16 = [True]
 
 

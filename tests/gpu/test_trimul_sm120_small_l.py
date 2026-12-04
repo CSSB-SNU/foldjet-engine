@@ -1,6 +1,7 @@
-"""RTX 5090 (sm_120a) TriMul D64 inference, hidden 128, L <= 256: the front is the two-group persistent ``k1w64_kernel`` (the one-CTA-per-tile
-``k1t_kernel`` leaves the card empty at 128 / 512 token tiles) and at L 128 the output stage is the k3w ZPRE form; both give the output bits of the
-forms they replace (the same MMAs in the same k order per element, the same statistics and epilogue arithmetic)."""
+"""RTX 5090 (sm_120a) TriMul D64 inference, hidden 128, L <= 256: the front is the two-group persistent ``k1w64_kernel`` (the
+one-CTA-per-tile ``k1t_kernel`` leaves the card empty at 128 / 512 token tiles) and at L 128 the output stage is the k3w ZPRE form; both
+give the output bits of the forms they replace (the same MMAs in the same
+k order per element, the same statistics and epilogue arithmetic)."""
 
 import copy
 

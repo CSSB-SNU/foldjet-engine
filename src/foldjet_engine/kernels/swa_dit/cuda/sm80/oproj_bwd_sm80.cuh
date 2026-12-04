@@ -1,4 +1,5 @@
-// oproj_bwd_sm80.cuh -- the backward of the gated output projection of the SWA atom DiT block, A100 / sm_80: the twin of the Triton ``_swa_oproj_bwd_kernel`` with its rounding points.
+// oproj_bwd_sm80.cuh -- the backward of the gated output projection of the SWA atom DiT block,
+// A100 / sm_80: the twin of the Triton ``_swa_oproj_bwd_kernel`` with its rounding points.
 // Forward:  gated = rn(sigmoid(G) O),  att = rn(gated Wo^T),  q1 = Qin + gate_a att.  For a row (rn = round to bf16, all else fp32):
 //
 //   gated = rn(sigmoid(G) O)                    -> ``gated``  (the dWo operand)
@@ -8,8 +9,9 @@
 //   dv[head] = sum over the head's 32 channels of rn(dO) O                (the attention backward's D = rowsum(dO o), fp32 [N][4][S])
 //   d gate_a = dq1 att                          (fp32; per row, see ``bwd_rows_sm80.cuh`` for the two modes)
 //
-// Structure of the forward ``ffn_fwd_kernel``: one persistent CTA per SM of NW warps, tiles of 16 rows dealt round-robin, Wo^T (the packed [n][k] weight) resident in shared memory in
-// the f1 row order (a thread's accumulator pair over the 4 n tiles of a group is 8 consecutive channels, which are also the channels of its A fragments and of its 16-byte loads and stores).
+// Structure of the forward ``ffn_fwd_kernel``: one persistent CTA per SM of NW warps, tiles of 16 rows dealt round-robin, Wo^T (the packed
+// [n][k] weight) resident in shared memory in the f1 row order (a thread's accumulator pair over the 4 n tiles of a group is 8 consecutive
+// channels, which are also the channels of its A fragments and of its 16-byte loads and stores).
 #pragma once
 #include "bwd_rows_sm80.cuh"
 #include "qkvg_fwd_sm80.cuh"     // qf_channel / qf_woff, rn
@@ -25,7 +27,8 @@ struct OprojBwdParams {
   const __nv_bfloat16* wot;                          // [128 n][128 k] = Wo^T
   __nv_bfloat16 *dO, *dG, *datt, *gated;             // [M][128]
   float* dv;                                         // [N][4][S]
-  float* dmod;                                       // MODE_SINGLE: [B S][768]; MODE_HOIST: [nblk][B S][768].  Columns 256 .. 383 are d gate_a
+  float* dmod;                                       // MODE_SINGLE: [B S][768]; MODE_HOIST: [nblk][B
+                                                     // S][768].  Columns 256 .. 383 are d gate_a
   int M, S, B;
 };
 
@@ -51,7 +54,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) oproj_bwd_kernel(const OprojBwdPar
 #pragma unroll
   for (int kb = 0; kb < 4; ++kb) wbq[kb] = qf_woff(g8, 4 * kb + q4);
 
-  // the dq1 / att operands of a tile's first phase are requested during the previous tile (they are consumed before the products, which leave the registers free)
+  // the dq1 / att operands of a tile's first phase are requested during the previous
+  // tile (they are consumed before the products, which leave the registers free)
   uint4 cdq[2][4], cat[2][4];
   auto load_first = [&](const RowMap& r) {
 #pragma unroll
@@ -73,9 +77,11 @@ __global__ void __launch_bounds__(G::NTHR, 1) oproj_bwd_kernel(const OprojBwdPar
     const int tile = base + warp;
     const RowMap nxt = row_map<MODE>(tile + G::NW * gridDim.x, p.M, p.S, p.B, g8);      // the next tile's rows
 
-    // ---- datt = rn(dq1 rn(gate_a)) as the A fragments; d gate_a = dq1 att leaves at once (MODE_HOIST: summed over the tile's 16 rows first)
+    // ---- datt = rn(dq1 rn(gate_a)) as the A fragments; d gate_a = dq1 att
+    // leaves at once (MODE_HOIST: summed over the tile's 16 rows first)
     uint32_t a[8][4];
-    float dgr[4] = {0.f, 0.f, 0.f, 0.f};                           // MODE_HOIST: the two lanes' share of d gate_a of block kb, summed over the row halves
+    float dgr[4] = {0.f, 0.f, 0.f, 0.f};                           // MODE_HOIST: the two lanes' share of d gate_a
+                                                                   // of block kb, summed over the row halves
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
       const float* mp = p.mod + (size_t)rm.mrow[hh] * 768 + 256;
@@ -114,7 +120,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) oproj_bwd_kernel(const OprojBwdPar
       for (int kb = 0; kb < 4; ++kb) p.dmod[((size_t)rm.blk * p.B * p.S + rm.mrow[0]) * 768 + 256 + 32 * kb + 8 * q4 + i0] = dgr[kb];
     }
 
-    load_first(nxt);                                               // the next tile's first-phase operands (the registers of this tile's are free)
+    load_first(nxt);                                               // the next tile's first-phase operands
+                                                                   // (the registers of this tile's are free)
 
     // ---- G and O of the epilogue are requested before the products
     uint4 ug[2][4], uo[2][4];
@@ -157,7 +164,8 @@ __global__ void __launch_bounds__(G::NTHR, 1) oproj_bwd_kernel(const OprojBwdPar
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const float sg = sigmoidf(gv[i]);
-          const float dgt = acc[gq][i >> 1][2 * hh + (i & 1)];             // dgated of channel 32 gq + 8 q4 + i: n tile j = i / 2, column 2 q4 + (i & 1) of the quad's pair
+          const float dgt = acc[gq][i >> 1][2 * hh + (i & 1)];             // dgated of channel 32 gq + 8 q4 + i: n tile j =
+                                                                           // i / 2, column 2 q4 + (i & 1) of the quad's pair
           gt[i] = sg * ov[i];
           dov[i] = rn(dgt * sg);
           dgv[i] = ((dgt * ov[i]) * sg) * (1.f - sg);

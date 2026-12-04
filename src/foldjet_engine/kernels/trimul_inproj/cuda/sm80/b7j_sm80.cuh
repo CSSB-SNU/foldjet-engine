@@ -2,9 +2,11 @@
 //
 // One cooperative launch of G groups x (S source + C consumer) CTAs.  A group walks the token tiles g, g + G, ... (128 tokens each):
 //   source rank r (one 64-row block of the packed input weights; S = 4 CH / 64):  (g', p') = x_n . (0.5 W_r)^T, dg / dp from dA (the
-//     contraction backward) and the pair mask, dW_r^T += x_n^T . dgp in registers for the whole launch; the dgp tile [128 tok][64 rows] goes
+//     contraction backward) and the pair mask, dW_r^T += x_n^T . dgp in registers for the whole launch; the dgp tile [128 tok][64 rows]
+//     goes
 //     into the group's L2 ring slot (column block r) and a release flag says so.
-//   consumer rank c (tiles k = c, c + C, ...):  waits for the S flags of its slot, then dx_n = [ring slot | d_g] . [W_in ; W_og] (the B8 main
+//   consumer rank c (tiles k = c, c + C, ...):  waits for the S flags of its slot, then dx_n = [ring slot | d_g] . [W_in ; W_og] (the B8
+//   main
 //     loop, A streamed from the ring and from B1's d_g), LN_in backward + residual -> dz, per-CTA dgamma / dbeta partials; a consume flag
 //     frees the slot.
 // The dgp derivatives never make a DRAM round trip (the sm_90 kernel's L2 ring: TMA bulk stores + cluster barriers there; plain 16 B stores
@@ -15,10 +17,12 @@
 
 
 #ifndef B7J_DWSEG
-#define B7J_DWSEG 1                              // dW accumulated in this many consecutive token segments per source (partials summed on the host)
+#define B7J_DWSEG 1                              // dW accumulated in this many consecutive token
+                                                 // segments per source (partials summed on the host)
 #endif
 #ifndef B7J_PROF
-#define B7J_PROF 0                               // cycle counters: [0] source total, [1] source slot waits, [2] consumer total, [3] consumer flag waits
+#define B7J_PROF 0                               // cycle counters: [0] source total, [1] source slot
+                                                 // waits, [2] consumer total, [3] consumer flag waits
 #endif
 
 namespace a100 {

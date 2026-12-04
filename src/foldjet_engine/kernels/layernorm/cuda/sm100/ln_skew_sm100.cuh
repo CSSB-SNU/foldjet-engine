@@ -1,4 +1,4 @@
-// B200 (sm_100a only) LayerNorm, skewed rows (2026-11-17): bf16 / fp32 rows of an ODD width (267 / 451 / 651 / 831 / 833: a row is not
+// B200 (sm_100a only) LayerNorm, skewed rows: bf16 / fp32 rows of an ODD width (267 / 451 / 651 / 831 / 833: a row is not
 // a whole number of 16-byte vectors, so it starts at any of V = 8 (bf16) / 4 (fp32) element offsets inside a vector, with a period
 // of V rows; the comments below say 8 for V). The H100 kernels stage such rows through
 // shared memory (ln_stage_fwd_kernel) or run them element-wise (ln_small_fwd_kernel / ln_rw_bwd_kernel).
@@ -7,9 +7,9 @@
 // vector at element r N - e + 8 j, with e = (r N) mod 8 the row's phase. A CTA takes the rows of ONE phase (CTA b: rows 8 t + (b mod
 // 8)), so every thread of the CTA sees the same column in the same slot element: the affine parameters are one phase-shifted copy in
 // shared memory (read as float4), not registers -- a build that kept them in registers (168 forward / 251 backward) was resident on
-// only 384 / 256 threads a SM and measured 1.1-1.2x slower forward. The first and the last slot of a row are shared with the neighbour rows: they
-// are loaded whole and masked to the row's own elements (a fixed word mask per thread), and written element-wise (2-byte stores of
-// the row's own elements: nothing outside the row is written); every other slot is one 16-byte load and one 16-byte store. The host
+// only 384 / 256 threads a SM and measured 1.1-1.2x slower forward. The first and the last slot of a row are shared with the neighbour
+// rows: they are loaded whole and masked to the row's own elements (a fixed word mask per thread), and written element-wise (2-byte stores
+// of the row's own elements: nothing outside the row is written); every other slot is one 16-byte load and one 16-byte store. The host
 // guarantees that the 16-byte vector holding the tensor's last element is readable. Reductions are sub-warp shuffles.
 //
 //   skew::fwd  y, (mean, rstd)

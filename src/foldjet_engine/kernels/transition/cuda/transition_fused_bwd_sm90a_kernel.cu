@@ -53,7 +53,8 @@ constexpr int W_HDB = W_IN + 2 * W_INB;                        // h, dA, dB: [12
 constexpr int W_BAR = W_HDB + 3 * 16384;
 // ---- DX role shared memory
 constexpr int X_RING = 0, X_SLOT = 49152;                      // 2 slots: Ws_j 16 KB at +0, then [Wa_j; Wb_j] 32 KB at +16384
-constexpr int X_IN = 2 * X_SLOT, X_INB = 65536, X_XN = 32768;  // per buffer: dy 32 KB, xn 32 KB (the xn half is reloaded with x for the epilogue)
+constexpr int X_IN = 2 * X_SLOT, X_INB = 65536, X_XN = 32768;  // per buffer: dy 32 KB, xn 32 KB (the xn
+                                                               // half is reloaded with x for the epilogue)
 constexpr int X_DGB = X_IN + 2 * X_INB;                        // [2][128] fp32 dgamma / dbeta partials (shared-memory atomics)
 constexpr int X_GAM = X_DGB + 1024;                            // gamma, fp32 [128]
 constexpr int X_BAR = X_GAM + 512;
@@ -82,7 +83,8 @@ TMN_DEVI void mma128_rs(float (&d)[64], const uint32_t (&a)[4], uint32_t desc_lo
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(desc_lo), "r"(desc_hi), "r"(off16), "r"(accumulate));
 }
 
-struct BwdPar {                                 // the tensor maps stay in the grid-constant parameter bank; Par only carries their addresses
+struct BwdPar {                                 // the tensor maps stay in the grid-constant
+                                                // parameter bank; Par only carries their addresses
   const CUtensorMap *dy, *xn, *x, *ws, *wa, *wb;
   const float *rstd, *c1, *gamma;
   __nv_bfloat16* dx;
@@ -315,7 +317,8 @@ TMN_DEVI void input_role(const BwdPar& p, uint8_t* sm, int cta, int tid, int wg,
     wgmma_wait<0>(); fence_regs(acc2);          // the last chunk's slot is released by the next tile's j == 0 (one release per chunk)
     // ---- epilogue: LayerNorm backward + residual + dx, in the m64n128 C-fragment layout (a quad holds one whole row)
     mbar_wait(x_full, i & 1);
-    float dgp[32], dbp[32];                                      // this tile's dgamma / dbeta partials (the gate accumulators are dead here)
+    float dgp[32], dbp[32];                                      // this tile's dgamma / dbeta partials
+                                                                 // (the gate accumulators are dead here)
 #pragma unroll
     for (int e = 0; e < 32; ++e) { dgp[e] = 0.f; dbp[e] = 0.f; }
     const int lrow = wg * WGR + 16 * warp + (lane >> 2);          // row within the 128-row tile (and + 8)

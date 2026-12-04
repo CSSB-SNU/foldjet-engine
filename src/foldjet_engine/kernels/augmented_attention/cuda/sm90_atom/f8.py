@@ -23,9 +23,11 @@ _KERNELS = {
     "post_f8": ("post90_f8", 2 * (128 * 128 + 128 * 128) + 1024),
     "post_f8up": ("post90_f8up", 2 * (128 * 128 + 64 * 128 + 128 * 128) + 1024),  # + a Wu_j chunk (64 rows) per buffer
 }
-#: model options this route serves (``local_dit_h100.options`` plus RMS of ``local_dit_esm``: ESMFold2's RMSNorm AdaLNs and raw gates, built with
+#: model options this route serves (``local_dit_h100.options`` plus RMS of ``local_dit_esm``: ESMFold2's RMSNorm AdaLNs and raw gates, built
+#: with
 #: -DRMS=1 into both kernels; RF3's KQLN, the flat q / k LayerNorm, built into pre90_f8 with -DKQLN=1). UP (Boltz-2's up-gate transition) is
-#: served by ``post90_f8up.cu`` (``post_f8up``): the post kernel with a Wu_j chunk beside each [Wa_j; Wb_j]; ``pre90_f8`` does not depend on it
+#: served by ``post90_f8up.cu`` (``post_f8up``): the post kernel with a Wu_j chunk beside each [Wa_j; Wb_j]; ``pre90_f8`` does not depend on
+#: it
 OPTIONS = frozenset({"IDENT", "PARS", "NOOUT", "RMS", "KQLN", "UP"})
 #: CTAs per SM each kernel's register allocation targets (__launch_bounds__ minimum blocks), by grid size: 1 gives 236 / 253 registers
 #: (2 CTAs per SM), 3 caps them at 168 with a small spill. Measured (H100, AF3 block, A = 5, kernel times): pre90_f8 at 320 / 640 CTAs
@@ -111,7 +113,8 @@ def pack8(weights) -> dict:
             "bs": p["bs"],
         }
 
-    # inference only (the route declines a saving forward): a graph captured with grad off reads the entry its eager warm-up made (as the B200 atom DiT FP8 pack)
+    # inference only (the route declines a saving forward): a graph captured with grad off reads the entry its eager warm-up made (as the
+    # B200 atom DiT FP8 pack)
     return _capture.param_forms("sm90_atom_pack_f8", list(weights), build, capture_reads_eager=not torch.is_grad_enabled())
 
 

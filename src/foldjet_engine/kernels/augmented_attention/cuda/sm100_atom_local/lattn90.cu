@@ -127,8 +127,8 @@ extern "C" __global__ __launch_bounds__(128) void h_attn_fwd(const bf16* __restr
   extern __shared__ __align__(16) uint8_t sm[];
   float* sb = reinterpret_cast<float*>(sm);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  // G > 1: G distinct pairs (trunk_seeds), the samples laid out [A / G][G] (sample = j * G + group) and one bias [4, nwin, 32, 128] per group;
-  // a CTA walks the samples of ONE group (stride G), so its bias tile still serves its whole chunk. G = 1 is the one-bias kernel.
+  // G > 1: G distinct pairs (trunk_seeds), the samples laid out [A / G][G] (sample = j * G + group) and one bias [4, nwin, 32, 128] per
+  // group; a CTA walks the samples of ONE group (stride G), so its bias tile still serves its whole chunk. G = 1 is the one-bias kernel.
   const int grp = G > 1 ? blockIdx.z % G : 0, chunk = G > 1 ? blockIdx.z / G : blockIdx.z;
   const int Ag = A / G, j0 = chunk * spc, nj = min(Ag, j0 + spc) - j0, a0 = j0 * G + grp;
   const int q0 = 64 * blockIdx.x, h = blockIdx.y, nwin = N / 32, w0 = q0 / 32;
@@ -533,8 +533,8 @@ extern "C" __global__ __launch_bounds__(256) void h_pair_bias(const void* __rest
   }
 }
 
-// bias backward: z [rows, 16] bf16 / fp32 (zbf16), dbias [4, rows] fp32 -> dz (z's dtype) and per-block partials part[blockIdx.x][h * 16 + c] =
-// sum_r dbias[h, r] LN(z[r])[c] (local_bias_fin then gives dWb = G gamma and dgamma = sum_h G Wb). wb [4, 16], gamma [16] fp32.
+// bias backward: z [rows, 16] bf16 / fp32 (zbf16), dbias [4, rows] fp32 -> dz (z's dtype) and per-block partials part[blockIdx.x][h * 16 +
+// c] = sum_r dbias[h, r] LN(z[r])[c] (local_bias_fin then gives dWb = G gamma and dgamma = sum_h G Wb). wb [4, 16], gamma [16] fp32.
 extern "C" __global__ __launch_bounds__(256) void h_pair_bias_bwd(const void* __restrict__ z, const float* __restrict__ wb, const float* __restrict__ gamma,
                                                                    const float* __restrict__ dbias, void* __restrict__ dz, float* __restrict__ part,
                                                                    int rows, float eps, int zbf16) {

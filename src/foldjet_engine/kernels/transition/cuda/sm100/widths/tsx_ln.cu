@@ -23,11 +23,11 @@ static_assert(D_ % 128 == 0, "whole 4-column chunks per lane");
 #define H16 0
 #endif
 #ifndef LNPF
-#define LNPF (H16 || !F32)                                          // gamma / beta (and sc) loaded before griddepcontrol.wait (part 16)
+#define LNPF (H16 || !F32)                                          // gamma / beta (and sc) loaded before griddepcontrol.wait
 #endif
 
 #if H16
-// -DH16=1 (round 3 part 4): fp32 activations on the fp16 tensor cores (inference). x fp32 in; xn = fp16(LN(x) / s_x) out (sc[0] = 1 / s_x,
+// -DH16=1: fp32 activations on the fp16 tensor cores (inference). x fp32 in; xn = fp16(LN(x) / s_x) out (sc[0] = 1 / s_x,
 // fused_generic_sm100a._h16_forms): fp16 has TF32's 10-bit mantissa and rounds to nearest, at half the operand bytes of the TF32 chain.
 // The statistics are the F32 build's (tg_ln_fwd's order and arithmetic).
 constexpr int PER4 = D_ / 128;                                 // 16-byte chunks (4 fp32) per lane
@@ -36,7 +36,7 @@ transition_sx_ln(const float* __restrict__ x, const float* __restrict__ gamma, c
                  const float* __restrict__ sc, int M, float eps) {
   const int lane = threadIdx.x & 31, row = blockIdx.x * WPB + (threadIdx.x >> 5);
 #if LNPF
-  float4 gv[PER4], bv[PER4];                                   // (part 16) parameters: loaded before griddepcontrol.wait
+  float4 gv[PER4], bv[PER4];                                   // parameters: loaded before griddepcontrol.wait
 #pragma unroll
   for (int i = 0; i < PER4; ++i) {
     gv[i] = __ldg(reinterpret_cast<const float4*>(gamma) + lane + 32 * i);
@@ -118,7 +118,8 @@ transition_sx_ln(const float* __restrict__ x, const float* __restrict__ gamma, c
   for (int i = 0; i < PER4; ++i) v[i] = xr[lane + 32 * i];
   float s = 0.f;
 #pragma unroll
-  for (int i = 0; i < PER4; ++i) { s += v[i].x; s += v[i].y; s += v[i].z; s += v[i].w; }   // tg_ln_fwd's order and arithmetic: the same xn bits
+  for (int i = 0; i < PER4; ++i) { s += v[i].x; s += v[i].y; s += v[i].z; s += v[i].w; }   // tg_ln_fwd's order and
+                                                                                           // arithmetic: the same xn bits
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   const float mean = s / (float)D_;
@@ -154,7 +155,7 @@ transition_sx_ln(const __nv_bfloat16* __restrict__ x, const float* __restrict__ 
   if (threadIdx.x == 0) TSX_ST(0);
   const int lane = threadIdx.x & 31, nrb = (M + WPB - 1) / WPB, row = blockIdx.x * WPB + (threadIdx.x >> 5);
 #if LNPF
-  // (round 3 part 16) gamma / beta are parameters: their (cold, L2-flushed) loads go out before griddepcontrol.wait instead of after the
+  // gamma / beta are parameters: their (cold, L2-flushed) loads go out before griddepcontrol.wait instead of after the
   // row statistics (the compiler kept all but the first chunk behind rsqrt: a second dependent DRAM round trip on the critical path)
   float4 gv[PER], bv[PER];
   if ((int)blockIdx.x < nrb) {
@@ -231,10 +232,11 @@ transition_sx_ln(const __nv_bfloat16* __restrict__ x, const float* __restrict__ 
     outr[lane + 32 * i] = make_uint2(pack_bf16(lo2(y0), hi2(y0)), pack_bf16(lo2(y1), hi2(y1)));
   }
   if (threadIdx.x == 0) TSX_ST(3);
-  if (save == 3) {                                             // (part 19) no statistics: x copied into o0 (the cuBLAS squeeze's C = D)
+  if (save == 3) {                                             // no statistics: x copied into o0 (the cuBLAS squeeze's C = D)
     uint2* cr = reinterpret_cast<uint2*>(o0 + (size_t)row * D_);
 #pragma unroll
     for (int i = 0; i < PER; ++i) cr[lane + 32 * i] = v[i];
-  } else if (save && lane == 0) { rstd[row] = rs; c1[row] = save == 2 ? mean : cc; }   // save 2: the mean (the generic backward's statistics)
+  } else if (save && lane == 0) { rstd[row] = rs; c1[row] = save == 2 ? mean : cc; }   // save 2: the mean (the generic
+                                                                                       // backward's statistics)
 }
 #endif

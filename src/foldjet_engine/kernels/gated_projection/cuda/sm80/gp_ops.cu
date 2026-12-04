@@ -43,8 +43,9 @@ void launch_gp_dgrad(const a100::GpDgradParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// BM = 64 when 128-row tiles leave the SMs worse filled: the tiles run two CTAs per SM, so a grid of t tiles takes ceil(t / 2 SMs) waves; the 64-row tiling (twice the tiles, for
-// the same rows) wins whenever its last wave is fuller by a margin (a small M, or a grid just past a multiple of the wave size)
+// BM = 64 when 128-row tiles leave the SMs worse filled: the tiles run two CTAs per SM, so a grid of t tiles takes ceil(t / 2 SMs) waves;
+// the 64-row tiling (twice the tiles, for the same rows) wins whenever its last wave is fuller by a margin (a small M, or a grid just past
+// a multiple of the wave size)
 static inline bool small_m(int M, int ncols, int bn) {
   const int64_t slots = 2 * (int64_t)num_sms();
   auto eff = [&](int bm) { const int64_t t = (int64_t)((M + bm - 1) / bm) * (ncols / bn); return (double)t / (double)(((t + slots - 1) / slots) * slots); };

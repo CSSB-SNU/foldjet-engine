@@ -56,8 +56,8 @@ std::vector<Tensor> backward_pipeline(Tensor m,Tensor mask,std::vector<Tensor> l
   reduce_rows(dbo_parts,dbo);
   auto da=torch::empty({S,L*32},m.options()),db=torch::empty_like(da);
   TORCH_CHECK(S==1024 && L==128,"E055 validated candidate S1024L128 only");
-  // the two gradient GEMMs: cuBLASLt with the searched algorithm (opm_lt_gemm.cuh, 1.3x the default heuristic at L128, 6 % faster than the own rectangular GEMM of E055 over the step);
-  // the own GEMM stays behind OPM_NATIVE128_OWN_GEMM (compile-time)
+  // the two gradient GEMMs: cuBLASLt with the searched algorithm (opm_lt_gemm.cuh, 1.3x the default heuristic at L128, 6 % faster than the
+  // own rectangular GEMM of E055 over the step); the own GEMM stays behind OPM_NATIVE128_OWN_GEMM (compile-time)
 #ifdef OPM_NATIVE128_OWN_GEMM
   opm_rect80::run(b,dO,da,0,16,0);
   opm_rect80::run(a,dO,db,2,12,0);dO=Tensor();

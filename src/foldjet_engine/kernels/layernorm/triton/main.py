@@ -1,3 +1,4 @@
+# history: docs/version_history/kernels.layernorm.triton.main.md
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import num_sms
 
@@ -48,8 +49,8 @@ def layer_norm_fwd_fused(
     BLOCK_M1: tl.constexpr, BLOCK_K: tl.constexpr,
     shape_key, HAS_ROWSCALE: tl.constexpr, STORE_STATS: tl.constexpr = True, TF32_OUT: tl.constexpr = False,
 ):
-    # TF32_OUT (fp32 only; the B200 Transition Triton inference forward, 2026-11-17): y is stored on the TF32 grid (kernels/_tf32.py), the
-    # rounding its expand GEMM would otherwise make in a launch of its own. Off everywhere else: the same kernel as before.
+    # TF32_OUT (fp32 only; the B200 Transition Triton inference forward): y is stored on the TF32 grid (kernels/_tf32.py), the
+    # rounding its expand GEMM would otherwise make in a launch of its own. Off everywhere else.
     # STORE_STATS=False (inference: nothing will run a backward) drops the two (M,) fp32 stores. At
     # x[1, L, L, 128] bf16 that is 8 of every 520 bytes moved per row, 1.5% of a kernel that sits
     # on the HBM floor. Not part of the autotune key: it changes no tile choice.

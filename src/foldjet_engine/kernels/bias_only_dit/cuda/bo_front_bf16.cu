@@ -29,8 +29,8 @@
 //                  CL KB | own stats 1 KB | barriers (bo_front_tf32.cu's layout: the same bytes per slot)
 //   TMEM           the [128][NV] fp32 accumulator (256 or 512 columns allocated)
 // PDL: pdl_launch() after setup; the row workers pdl_wait() before reading x and before any store (VG / XA may still be read by the
-// previous kernels), the A producer before the tables; the W producer loads before the wait (weights are packed once). Bit-identical reruns: fixed-order
-// reductions, no atomics. -DTRACE: %globaltimer markers into g_trace (bo_front_tf32.cu's layout).
+// previous kernels), the A producer before the tables; the W producer loads before the wait (weights are packed once). Bit-identical
+// reruns: fixed-order reductions, no atomics. -DTRACE: %globaltimer markers into g_trace (bo_front_tf32.cu's layout).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;

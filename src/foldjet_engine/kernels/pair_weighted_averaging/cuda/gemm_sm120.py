@@ -48,7 +48,8 @@ def contract_cfg(length: int, k: int, batches: int) -> int:
     return 0 if k <= 3072 or (length <= 384 and k <= 6144) else 1
 
 
-#: dw = d v^T (M = N = L, K = S C / ns: few output tiles, a long K) on the 5090, by L: (ns > 1 batches, one batch per head). The tile that keeps
+#: dw = d v^T (M = N = L, K = S C / ns: few output tiles, a long K) on the 5090, by L: (ns > 1 batches, one batch per head). The tile that
+#: keeps
 #: the most SMs busy at that L (one CTA per SM for every tile here); -1 is cuBLAS (its split-K wins for L 128 with one batch per head).
 _DW = {128: (5, -1), 256: (0, 5), 384: (3, 4), 512: (5, 0), 640: (3, 5), 768: (3, 0), 1024: (3, 5)}
 

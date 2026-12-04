@@ -21,13 +21,10 @@ and its backward on TF32 mma.sync (``pair_bias_tc`` / ``pair_bias_bwd_tc``; one 
 (the fp32 port of the bf16 ``dpb_sm100``; it replaces ``dpb_tf32.cu``, removed for non-repeatable results) on kind::tf32 MMAs
 (``kernels/bias_only_dit/cuda/tf32.py``). A failed build of those raises ``_nvcc.KernelBuildError``.
 
-bf16 step (2026-10-08; in-process node A/B, A = 48, 16 x 48, L384 / L768): the weight pack is ONE launch (``pack16`` of the training
-rows: 49.7 / 57.2 -> 9.6 / 11.2 us); the dxt / dxa GEMMs write into
-their d-shift columns of dG, so the LayerNorm backward rows read them there instead of copying them (the fp32 path's way: 108.7 /
-208.0 -> 101.8 / 193.6 us for the two rows); the bias gradient on CTA pairs where
-256-key tiles divide L (``dpbx2_sm100.cu``, L768 61.2 -> 47.4 us; elsewhere dpb_sm100). These are fixed
-defaults (the old per-step switches are gone). fp32: the TF32 build of ``dpbx2_sm100.cu`` by the same rule (L768 148.2 -> 104.0 us;
-elsewhere dpb32_sm100).
+bf16 step: the weight pack is ONE launch (``pack16`` of the training rows); the dxt / dxa GEMMs write into their d-shift columns of
+dG, so the LayerNorm backward rows read them there instead of copying them (the fp32 path's way); the bias gradient on CTA pairs where
+256-key tiles divide L (``dpbx2_sm100.cu``; elsewhere dpb_sm100). These are fixed defaults (no per-step switches). fp32: the TF32 build
+of ``dpbx2_sm100.cu`` by the same rule (elsewhere dpb32_sm100).
 The bf16 backward runs as 11 launches instead of 23 at the defaults (12 at L768, where dbias runs on CTA pairs;
 ``kernels/bias_only_dit/cuda/bwd_fused.py``): ``bo_bwd_tail`` x 3 for d out -> do / dg / D / dx1 / the transition half of dG
 (``bwd_fused.tail_mode``, fixed at "split3"; "off" names its seven launches), ``bo_pvdpb`` for pv dV + dbias where dbias runs on single CTAs (_BWD_PVDPB),
@@ -48,6 +45,8 @@ gradient leaves the block as its input's gradient, written straight into the blo
 names one (``SINK_ATTR``), and a separate ``finalize`` launch (no dWf partials: its ln_pair / to_bias jobs see no rows) makes the
 other small gradients. ln_pair / to_bias get their gradients from the hoist.
 """
+
+# history: docs/version_history/kernels.integrations.bias_only_dit_train.md
 
 from __future__ import annotations
 
@@ -103,7 +102,7 @@ NAMES = ["attention." + n for n in ATT] + ["transition." + n for n in TRN]
 
 
 def _b200_f32_wide(single) -> bool:
-    """B200: cond 768 / pair 256 train on the fp32 (TF32) path and, since 2026-11-17, in bf16 on the per-step backward launches (the fused
+    """B200: cond 768 / pair 256 train on the fp32 (TF32) path and in bf16 on the per-step backward launches (the fused
     bf16 backward is built for cond 384 / pair 128 only: on it cond 768 was RED -- the AdaLN shift weight gradient -- and its pair-bias
     backward merge takes 128 channels only; ``_bwd_fused`` keeps those widths off it)."""
     return torch.cuda.get_device_capability(single.device) == (10, 0)
@@ -603,7 +602,7 @@ def _fwd_impl(single, cond, pair, bias, mask, params):
         P = torch.empty(H, L, L, device=dev, dtype=BF)
         if bias is None:
             p2 = pair.reshape(R, pair.shape[-1])
-            # EXACT fp32 logits (user rule 2026-11-19; bf16 operands / products here halved FoldBench lDDT and broke peptide bonds):
+            # EXACT fp32 logits (user rule; bf16 operands / products here halved FoldBench lDDT and broke peptide bonds):
             # LN(pair) in fp32 (+ the row statistics the backward's pair_bias_bwd reads), Wf = Wb diag(wp) unrounded fp32, the
             # products on the FMA pipe (cuBLAS fp32, TF32 off), the softmax in fp32; P is rounded to bf16 for the fused block only
             from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
@@ -625,8 +624,9 @@ def _fwd_impl(single, cond, pair, bias, mask, params):
         )
         return P, Pt, pst, logits
 
-    # B200, inside a CUDA-graph capture: the pair part on a side stream beside the conditioning / AdaLN / value chain, joined before the core
-    # (bias_only_dit/cuda/side.py; 2026-11-17: pair_bias + softmax_t are 13 of r104 master L128's 155 us, 55 of L768's 333)
+    # B200, inside a CUDA-graph capture: the pair part on a side stream beside the conditioning / AdaLN / value chain, joined before the
+    # core
+    # (bias_only_dit/cuda/side.py)
     from foldjet_engine.kernels.bias_only_dit.cuda import side as SD
 
     hs = SD.fork(dev)
@@ -839,7 +839,7 @@ def _bwdh(
 
 def _dbias_exact(do, v, logits, mask, A, H, L, DA, out):
     """out [H, L, L] fp32 = P o (dP - D), dP = sum_a do v^T, D = sum_j P dP: the bf16 step's bias gradient on H100 with NO bf16 rounding
-    (user rule 2026-11-19). The ``dpb`` kernel rounds dbias to bf16 and reads the saved bf16 P, which loses the zero row-sum of the softmax
+    (user rule). The ``dpb`` kernel rounds dbias to bf16 and reads the saved bf16 P, which loses the zero row-sum of the softmax
     gradient: where the logits are 1e3..2e5 (a per-head constant is invisible to the softmax) what is left in the ln_pair / to_bias
     gradients is rounding noise, 1e-1..1 off. Here P is re-formed in fp32 from the fp32 ``logits`` [H, L, L] (key mask folded in, as the
     forward's softmax), dP is one batched bf16 GEMM over the heads (do, v are bf16 values: exact products, fp32 accumulation and output),
@@ -954,7 +954,8 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
         elif logits is None:  # not saved (HK.OPT["logits"] off): re-form them (LN + exact products), as the forward made them
             from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
-            logits, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]  (p2 is set on this path)
+            # p2 is set on this path
+            logits, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]
         _dbias_exact(do, vg[:, :DA], logits, mask, A, H, L, DA, dbias)
     else:
         _op("dpb", dev, H, DA // H)(do, vg[:, :DA], P.view(H * L, L), dd, dbias, A)  # P o (dP - D); masked keys get P = 0
@@ -988,7 +989,8 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
     pwf = torch.empty(BT.partial_rows(M), H, dp, device=dev)  # dWf partials, one per block
     if exact_db:  # fp32 dbias, exact products: d LN = dbias^T Wf, the LN backward rows, dWf = dbias LN (the hoist's backward for one block)
         wf32 = (Wb.float() * wp.float()[None, :]).contiguous()
-        dpair, dwf = hoist_bwd_exact(p2, wf32, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]  (p2 is set on the exact_db path)
+        # p2 is set on the exact_db path
+        dpair, dwf = hoist_bwd_exact(p2, wf32, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
         pwf[0] = dwf  # one partial row
         nwf = 1
     else:
@@ -1142,9 +1144,10 @@ def _bwd_fused_step(
     ):
         _op("pvpdl", dev, H, DA // H)(do, Pt.view(H * L, L), dvg[:, :DA], A)
         _op("dpb", dev, H, DA // H)(do, vg[:, :DA], P.view(H * L, L), dd, dbias, A)
-    # B200, inside a CUDA-graph capture: pair_bias_bwd (d pair, the dWf partials: it reads dbias, the pair and its statistics only) on a side
+    # B200, inside a CUDA-graph capture: pair_bias_bwd (d pair, the dWf partials: it reads dbias, the pair and its statistics only) on a
+    # side
     # stream beside the rest of the step, finalize after the join -- in place of pair_bias_bwd_fin, which waits for the weight gradients
-    # (bias_only_dit/cuda/side.py; 2026-11-17: 11.7 of r104 master L128's 155 us, 103 of L768's 333)
+    # (bias_only_dit/cuda/side.py)
     from foldjet_engine.kernels.bias_only_dit.cuda import side as SD
 
     hs = SD.fork(dev) if dbias_out is None else None
@@ -1401,7 +1404,7 @@ _WGRAD32_DIRECT_ROWS = 1024
 
 
 def _small32(dev, M: int) -> bool:
-    """The fp32 backward on B200 at few rows (2026-11-17: the A = 1 requirement rows, M = L <= 768)."""
+    """The fp32 backward on B200 at few rows (the A = 1 requirement rows, M = L <= 768)."""
     return M <= _WGRAD32_DIRECT_ROWS and torch.cuda.get_device_capability(dev) == (10, 0)
 
 
@@ -1417,13 +1420,15 @@ def _wgrad32(a, b):
     if torch.cuda.get_device_capability(a.device) == (9, 0):
         S = 1  # Hopper TF32: one GEMM per weight is faster (split-4 costs +746 us a step at A = 48, L768: B200 tuning)
     if M <= _WGRAD32_DIRECT_ROWS and torch.cuda.get_device_capability(a.device) == (10, 0):
-        # B200, few rows (2026-11-17: S = 1 L128-L768): one GEMM straight into the weight's layout -- the row-chunk partials' sum and the
-        # narrow outputs' transposed copy were 11 of the 50 launches of r104 fp32 L128 (~70 us)
+        # B200, few rows (S = 1 L128-L768): one GEMM straight into the weight's layout -- no row-chunk partials' sum and no transposed
+        # copy of the narrow outputs
         return torch.mm(a.t(), b)
     if S <= 1 or M % S:
         if (
             b.shape[1] <= 384
-        ):  # narrow outputs: cuBLAS TF32 runs (b^T a)^T 1.3 - 1.5x faster than a^T b (M = 12288: dWn 228 -> 154 us, dWgg 93 -> 93 at 24576: 199 -> 148)
+            # narrow outputs: cuBLAS TF32 runs (b^T a)^T 1.3 - 1.5x faster than a^T b (M = 12288: dWn 228 -> 154 us, dWgg 93 -> 93 at 24576: 199
+            # -> 148)
+        ):
             return torch.mm(b.t(), a).t().contiguous()
         return torch.mm(a.t(), b)
     return torch.bmm(a.unflatten(0, (S, M // S)).transpose(1, 2), b.unflatten(0, (S, M // S))).sum(0)
@@ -1512,7 +1517,8 @@ def _fwd32_impl(single, cond, pair, bias, mask, params):
         xa, xst = e(M, D), e(M, 2)
         F.adaln_a_cuda(x, G, W["bs1"], xa, xst, EPS)
         if _hopper(dev):
-            # one flat buffer [M, 2 DA] holding v^T [DA, M] (the wgmma core reads K-major v, the dV / dP GEMMs of the backward feature-major v) then
+            # one flat buffer [M, 2 DA] holding v^T [DA, M] (the wgmma core reads K-major v, the dV / dP GEMMs of the backward feature-major
+            # v) then
             # the gate g [M, DA]: the two GEMMs of one v | g GEMM, no second v^T GEMM
             vg = e(M, 2 * DA)
             vt = vg.view(-1)[: M * DA].view(DA, M)
@@ -1522,7 +1528,7 @@ def _fwd32_impl(single, cond, pair, bias, mask, params):
             vg = torch.mm(xa, W["Wvg"].t())  # [M, 2 DA] v | g
         P = e(H, L, L)
         if bias is None:
-            # EXACT fp32 logits (user rule 2026-11-19): LN(pair) fp32 + the row statistics, products on the FMA pipe (TF32 off; the TF32
+            # EXACT fp32 logits (user rule): LN(pair) fp32 + the row statistics, products on the FMA pipe (TF32 off; the TF32
             # products of ``pair_bias_tc`` left 1e-3..1 absolute error on logits of 1e3..2e5: the attention picked other keys)
             from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
@@ -1658,7 +1664,8 @@ def _bwd32_impl(single, cond, pair, mask, params, saved, dout, dbias_out):
         n0 = F.res_c_bwd_cuda(dout, z, Gg, bg2, dz, dGg, part[0])
         dab = torch.empty_like(ab)
         sm = _small32(dev, M)
-        # B200 at few rows: cuBLAS + the SwiGLU rows (the tcgen05 dh + SwiGLU-backward GEMM took 24 us at M 128, its tiles under-fill the SMs)
+        # B200 at few rows: cuBLAS + the SwiGLU rows (the tcgen05 dh + SwiGLU-backward GEMM took 24 us at M 128, its tiles under-fill the
+        # SMs)
         glu = None if sm else _glu(dev, True)
         if glu is not None:  # dh = dz Wsq in the GEMM, dab from its epilogue
             WsqT = W.get("WsqT")
@@ -1685,12 +1692,13 @@ def _bwd32_impl(single, cond, pair, mask, params, saved, dout, dbias_out):
             F.gate_bwd_cuda(dog, og, vg[:, DA:], do, dvg[:, DA:], dd, L)
         dbias = e(H * L, L) if dbias_out is None else dbias_out.view(H * L, L)
         if hop:
-            # feature-major, as the portable core: dO is [H, L, (d, a)] (gate_bwd_fold), v^T [H, (d, a), L] is a view of the forward's v^T, so dV^T = dO^T P and
+            # feature-major, as the portable core: dO is [H, L, (d, a)] (gate_bwd_fold), v^T [H, (d, a), L] is a view of the forward's v^T,
+            # so dV^T = dO^T P and
             # dP = sum_(d, a) dO v^T are each ONE batched cuBLAS TF32 GEMM over the heads and need no permute copy
             dh_ = DA // H
             doP = do.view(H, L, dh_ * A)
             dvt = torch.bmm(doP.transpose(1, 2), P.view(H, L, L)).view(DA, M)  # dV^T [(h, d), (a, l)]
-            # EXACT dbias (user rule 2026-11-19: the logits' gradient must not carry TF32 noise where the logits are 1e3..2e5): dP on the
+            # EXACT dbias (user rule: the logits' gradient must not carry TF32 noise where the logits are 1e3..2e5): dP on the
             # FMA pipe, D the exact row sum P . dP (the softmax gradient sums to zero over the keys)
             from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
@@ -1727,7 +1735,8 @@ def _bwd32_impl(single, cond, pair, mask, params, saved, dout, dbias_out):
             dpair = e(R, dp)
             pwf = e(F.partial_rows(M), H, dp)  # dWf partials, one per block
             if hop:  # fp32 dbias into exact products (the hoist's backward for one block), one partial row of dWf
-                dpair, dwf = hoist_bwd_exact(p2, W["Wf"].reshape(H, -1), dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]  (p2 is set on the hop path)
+                # p2 is set on the hop path
+                dpair, dwf = hoist_bwd_exact(p2, W["Wf"].reshape(H, -1), dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
                 pwf[0] = dwf
                 nwf = 1
             else:
@@ -1784,7 +1793,8 @@ class _BlockH(torch.autograd.Function):
             if h100_enabled(single.device) and cond.stride(0) == 0:  # an expanded shared cond: materialized by the Hopper kernel
                 cond = _repeat_shared(cond, single.shape[0])
         out, *saved = (_fwd32h if f32 else _fwdh)(single, cond, bias, mask, list(params))
-        # the H100 bf16 backward re-forms P in fp32 from the (fp32) logits: dbias = P o (dP - D) with the unrounded P (a saved bf16 P loses the zero row-sum)
+        # the H100 bf16 backward re-forms P in fp32 from the (fp32) logits: dbias = P o (dP - D) with the unrounded P (a saved bf16 P loses
+        # the zero row-sum)
         ctx.save_for_backward(single, cond, bias if (not f32 and is_h100(single)) else None, *params, *saved)
         # bdt: the dtype of the bias GRADIENT (``dbias_dtype``: fp32 on H100, else the activations'); the bias itself is fp32 (exact logits)
         ctx.meta = (mask, len(params), sink, f32, tuple(bias.shape), dbias_dtype(single))

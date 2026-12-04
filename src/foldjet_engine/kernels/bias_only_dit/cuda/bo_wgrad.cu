@@ -151,7 +151,7 @@ bo_wgrad_sm100(const __grid_constant__ CUtensorMap ma0, const __grid_constant__ 
     // the two warp halves take alternate 32-column chunks: one TMEM load per chunk (bwdf4's 16-column halves took 11 us mean, 41 us for
     // the unfold tiles). fp32 outputs leave through the warp's 4 KB of the (then idle) operand stages: each thread puts its row's 32 values
     // there (16-byte chunks XOR-swizzled by row), then the warp stores 4 rows x 128 B per instruction -- whole lines, where a thread's own
-    // row (32 rows x 16 B per instruction) left the epilogue at ~17 GB/s per SM (11.5 of a 27.6 us launch at M 128; 2026-11-17)
+    // row (32 rows x 16 B per instruction) left the epilogue at ~17 GB/s per SM (11.5 of a 27.6 us launch at M 128)
     float* stg = reinterpret_cast<float*>(sm + O_OP) + ew * 1024;
     for (int q = hh; q < NC / 32; q += 2) {
       uint32_t v[32];

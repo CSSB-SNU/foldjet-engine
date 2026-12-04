@@ -1,20 +1,23 @@
-// apb_pair_bias_sm80.cuh -- the pair -> bias passes of AttentionPairBias on sm_80 (A100). Included by apb_rows.cu under -DAPB_SM80, inside its
-// anonymous namespace, in place of the sm_90+ kernels (bulk copies, TMA): the same arithmetic, the tiles move through a cp.async ring.
+// apb_pair_bias_sm80.cuh -- the pair -> bias passes of AttentionPairBias on sm_80 (A100). Included by apb_rows.cu under -DAPB_SM80, inside
+// its anonymous namespace, in place of the sm_90+ kernels (bulk copies, TMA): the same arithmetic, the tiles move through a cp.async ring.
 //
-//   pair_bias_fwd   bias[h, i, j] = Wf[h] . LN(pair[i, j])  (d_pair 128; the LN weight is folded into Wf, its bias adds a per-head constant that the
-//                   softmax cancels), head-major bf16 [NH][LP][LP], LP = L rounded up to a multiple of 128 (the attention core's tile): a key j >= L, a
+//   pair_bias_fwd   bias[h, i, j] = Wf[h] . LN(pair[i, j])  (d_pair 128; the LN weight is folded into Wf, its bias adds a per-head constant
+//                   that the
+//                   softmax cancels), head-major bf16 [NH][LP][LP], LP = L rounded up to a multiple of 128 (the attention core's tile): a
+//                   key j >= L, a
 //                   masked key and every entry of a padded query row i >= L carry `neg`. One read of the pair, nothing else of its size.
 //
 // Per tile (query row i, 128 consecutive keys j0..: 32 KB of the pair, contiguous) a warp takes 16 rows. LN folded into the projection,
 //   Wf . LN(x) = rstd (Wf . x - mean sum_c Wf),
-// so the mma (m16n8k16, bf16 -> fp32) runs on the raw bf16 words, and the row statistics come from the tensor cores as well (gram_step): the lane
-// (g = lane / 4, q = lane % 4) holds rows g and g + 8 at the columns 32 u + 8 q + e, the dot product runs over K in any order, so Wf's B fragments use the
-// same column map (apb_rows.cu's pair_bias_fwd_k explains it; this kernel only changes how the tile gets to shared memory).
+// so the mma (m16n8k16, bf16 -> fp32) runs on the raw bf16 words, and the row statistics come from the tensor cores as well (gram_step):
+// the lane (g = lane / 4, q = lane % 4) holds rows g and g + 8 at the columns 32 u + 8 q + e, the dot product runs over K in any order, so
+// Wf's B fragments use the same column map (apb_rows.cu's pair_bias_fwd_k explains it; this kernel only changes how the tile gets to shared
+// memory).
 //
-// The tile ring: 256 threads copy 16-B granules with cp.async (a granule is 8 channels of one row); a row's 16 granules are stored at chunk c ^ 4 (row & 1),
-// which makes the fragment reads (eight lanes = two rows x four granules) conflict-free. One barrier per tile: it publishes the landed tile and the
-// previous tile's staged output, and frees the stage the next tile is copied into; the staged output (fp32, head-major) is written to global memory one
-// tile later, under the next tile's loads.
+// The tile ring: 256 threads copy 16-B granules with cp.async (a granule is 8 channels of one row); a row's 16 granules are stored at chunk
+// c ^ 4 (row & 1), which makes the fragment reads (eight lanes = two rows x four granules) conflict-free. One barrier per tile: it
+// publishes the landed tile and the previous tile's staged output, and frees the stage the next tile is copied into; the staged output
+// (fp32, head-major) is written to global memory one tile later, under the next tile's loads.
 
 constexpr int NS80 = 2;                                                   // ring stages
 constexpr int T80 = 128 * DP * 2;                                         // bytes of a tile
@@ -30,8 +33,9 @@ template <int N> __device__ __forceinline__ void cp_wait80() { asm volatile("cp.
 // byte offset of granule c (8 channels) of row r in a tile
 __device__ __forceinline__ uint32_t swz80(int r, int c) { return (uint32_t)(r * (DP * 2) + ((c ^ ((r & 1) << 2)) << 4)); }
 
-// Where Wf comes from: a packed bf16 Wf [NH, 128] (``WfBf``), or -- ``WfRaw``, the training step's -- the parameters as they are, Wf = bf16(Wb[h, c] ln_pair.weight[c] ws) formed in the
-// registers (no pack kernel to wait for: the pair pass starts with the step, on a stream of its own). ``word(h, c)``: the bf16 pair (c, c + 1) of head h.
+// Where Wf comes from: a packed bf16 Wf [NH, 128] (``WfBf``), or -- ``WfRaw``, the training step's -- the parameters as they are, Wf =
+// bf16(Wb[h, c] ln_pair.weight[c] ws) formed in the registers (no pack kernel to wait for: the pair pass starts with the step, on a stream
+// of its own). ``word(h, c)``: the bf16 pair (c, c + 1) of head h.
 struct WfBf {
   const bf* W;
   __device__ __forceinline__ uint32_t word(int h, int c) const { return *reinterpret_cast<const uint32_t*>(W + h * DP + c); }
@@ -64,7 +68,8 @@ __device__ __forceinline__ void wf_frags80(const WSRC& W, uint32_t (&b)[NT8][8][
   }
 }
 
-// Persistent, two blocks per SM, 8 warps: block b walks the tiles b, b + grid, ... of the LP x (LP / 128) tile grid (query row i, key tile j0).
+// Persistent, two blocks per SM, 8 warps: block b walks the tiles b, b +
+// grid, ... of the LP x (LP / 128) tile grid (query row i, key tile j0).
 template <int NH, class WSRC>
 __global__ void __launch_bounds__(256, 2) pair_bias_fwd80_k(const bf* __restrict__ Z, const WSRC W, const bool* __restrict__ MASK,
     bf* __restrict__ OUT, int L, int LP, float eps, float neg) {
@@ -75,9 +80,10 @@ __global__ void __launch_bounds__(256, 2) pair_bias_fwd80_k(const bf* __restrict
   const int ntj = LP / 128;
   const long ntiles = (long)LP * ntj;
   const uint32_t sbase = su32_80(smem);
-  // the tiles past the last attended key (a padded tail) hold masked keys only: every warp takes the bound from the mask itself (key_len.cuh;
-  // 0: no key attended, every tile masked) while the first tile loads (no shared memory: the block's footprint is unchanged); from tile 1 on
-  // those tiles are neither loaded nor computed, the stores write them as neg (the same bits). The first tile loads unbounded.
+  // the tiles past the last attended key (a padded tail) hold masked keys
+  // only: every warp takes the bound from the mask itself (key_len.cuh;
+  // 0: no key attended, every tile masked) while the first tile loads (no shared memory: the block's footprint is unchanged); from tile 1
+  // on those tiles are neither loaded nor computed, the stores write them as neg (the same bits). The first tile loads unbounded.
   int kbound = LP;
   // tile n of this block: its query row, first key, number of real keys in it (0 for a padded query row)
   auto tile_of = [&](long n, int& i, int& j0, int& rows) -> bool {
@@ -85,10 +91,12 @@ __global__ void __launch_bounds__(256, 2) pair_bias_fwd80_k(const bf* __restrict
     if (t >= ntiles) return false;
     i = (int)(t / ntj); j0 = (int)(t % ntj) * 128;
     rows = i < L ? min(128, L - j0) : 0;
-    if (j0 >= kbound) rows = 0;                                             // every key of the tile masked: stored as neg below, not loaded or computed
+    if (j0 >= kbound) rows = 0;                                             // every key of the tile masked: stored
+                                                                            // as neg below, not loaded or computed
     return true;
   };
-  auto issue = [&](long n) {                                                // every thread: its granules of tile n into stage n % NS80 (always one group)
+  auto issue = [&](long n) {                                                // every thread: its granules of tile n
+                                                                            // into stage n % NS80 (always one group)
     int i, j0, rows;
     if (tile_of(n, i, j0, rows)) {
       const bf* src = Z + ((long)i * L + j0) * DP;
@@ -100,7 +108,8 @@ __global__ void __launch_bounds__(256, 2) pair_bias_fwd80_k(const bf* __restrict
     }
     cp_commit80();
   };
-  auto store_tile = [&](long m) {                                           // the staged output of tile m: (head, 8 keys) per task, 16-B stores
+  auto store_tile = [&](long m) {                                           // the staged output of tile m: (head,
+                                                                            // 8 keys) per task, 16-B stores
     int i, j0, rows;
     tile_of(m, i, j0, rows);
     const float (*os)[128 + 4] = out_s[m & 1];
@@ -126,7 +135,8 @@ __global__ void __launch_bounds__(256, 2) pair_bias_fwd80_k(const bf* __restrict
   for (long n = 0;; ++n) {
     int i = 0, j0 = 0, rows = 0;
     cp_wait80<0>();                                                         // tile n has landed
-    __syncthreads();                                                        // ... for every thread; the staged output of tile n - 1 is complete; stage (n + 1) % 2 is free
+    __syncthreads();                                                        // ... for every thread; the staged output of tile
+                                                                            // n - 1 is complete; stage (n + 1) % 2 is free
     if (n == 0) kbound = kl;
     const bool live = tile_of(n, i, j0, rows);
     if (live) issue(n + 1);
@@ -180,7 +190,8 @@ void pair_bias_fwd80_t(const at::Tensor& z, const WSRC& w, const c10::optional<a
       CP<bf>(z), w, mask ? CP<bool>(*mask) : nullptr, P<bf>(out), (int)L, (int)LP, (float)eps, (float)neg);
 }
 
-// z [L L, 128] bf16 (the real pair), w = Wf [NH, 128] bf16, mask [L] bool or none, out [NH, LP, LP] bf16 (LP: the padded length, a multiple of 128 >= L)
+// z [L L, 128] bf16 (the real pair), w = Wf [NH, 128] bf16, mask [L] bool or
+// none, out [NH, LP, LP] bf16 (LP: the padded length, a multiple of 128 >= L)
 void pair_bias_fwd(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, int64_t L, double eps, double neg) {
   chk(z, at::kBFloat16, "pair"); chk(w, at::kBFloat16, "wf"); chk(out, at::kBFloat16, "bias");
   const int64_t nh = w.size(0);
@@ -198,7 +209,8 @@ void pair_bias_fwd(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, a
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// pair_bias_fwd with Wf formed from the parameters: wb [NH, 128] (bf16 or fp32), lpw ln_pair.weight [128] fp32, ws the scale (Wf = bf16(wb lpw ws): what ``prep_train`` packs)
+// pair_bias_fwd with Wf formed from the parameters: wb [NH, 128] (bf16 or fp32), lpw
+// ln_pair.weight [128] fp32, ws the scale (Wf = bf16(wb lpw ws): what ``prep_train`` packs)
 void pair_bias_fwd_raw(at::Tensor z, at::Tensor wb, at::Tensor lpw, double ws, c10::optional<at::Tensor> mask, at::Tensor out, int64_t L, double eps, double neg) {
   chk(z, at::kBFloat16, "pair"); chk(out, at::kBFloat16, "bias"); chk(lpw, at::kFloat, "ln_pair.weight");
   const bool f32 = wb.scalar_type() == at::kFloat;
@@ -218,10 +230,14 @@ void pair_bias_fwd_raw(at::Tensor z, at::Tensor wb, at::Tensor lpw, double ws, c
 }
 
 // ------------------------------------------------------------------------------------------------------------- backward
-// pair_bias_bwd   dpair = LN_bwd(Wf^T dbias) and dWf = dbias^T LN(pair) (+ the per-head dbias sums), over the forward's tiles (query row i, 128 keys): one more
-//                 read of the pair, one write of dpair. The arithmetic is apb_rows.cu's pair_bias_bwd_k (its header comment derives it); what changes here is how
-//                 the tile arrives: cp.async into a ring of (pair as two 128-B-swizzled halves of 64 channels | dbias [NH][128] fp32) stages, zero rows past the
-//                 real keys (so a padded key adds exactly 0 to dWf), one barrier per tile. dbias is [NH][LP][LP] (the attention backward's, padded keys 0).
+// pair_bias_bwd   dpair = LN_bwd(Wf^T dbias) and dWf = dbias^T LN(pair) (+ the per-head dbias sums), over the forward's tiles (query row i,
+//                 128 keys): one more
+//                 read of the pair, one write of dpair. The arithmetic is apb_rows.cu's pair_bias_bwd_k (its header comment derives it);
+//                 what changes here is how
+//                 the tile arrives: cp.async into a ring of (pair as two 128-B-swizzled halves of 64 channels | dbias [NH][128] fp32)
+//                 stages, zero rows past the
+//                 real keys (so a padded key adds exactly 0 to dWf), one barrier per tile. dbias is [NH][LP][LP] (the attention backward's,
+//                 padded keys 0).
 //                 8 heads: two blocks per SM; 12 / 16 heads (64 dWf accumulator registers): one block per SM, 3 stages.
 #ifndef BWD80_STAGES
 #define BWD80_STAGES 2
@@ -236,7 +252,8 @@ template <int NH> constexpr int bwd80_stages() { return NH == 8 ? BWD80_STAGES :
 template <int NH> constexpr int bwd80_stages() { return NH == 8 ? BWD80_STAGES : 3; }
 #define BWD80_RW 8
 #endif
-// DBT: the dtype of dbias, fp32 or bf16 (the attention backward's partial, already the bias gradient when one sample: no reduction pass between)
+// DBT: the dtype of dbias, fp32 or bf16 (the attention backward's partial,
+// already the bias gradient when one sample: no reduction pass between)
 template <int NH, class DBT = float> constexpr int bwd80_tile() { return BTP80 + NH * 128 * (int)sizeof(DBT); }   // pair, then dbias
 template <int NH, class DBT = float> constexpr int bwd80_smem() {
   constexpr int red = BWD80_RW * (NH * DP + NH) * 4, ring = bwd80_stages<NH>() * bwd80_tile<NH, DBT>();    // the end reduce reuses the ring
@@ -282,7 +299,8 @@ __global__ void __launch_bounds__(256, bwd80_bps<NH>()) pair_bias_bwd80_k(const 
   const int ntj = (L + 127) / 128;
   const long ntiles = (long)L * ntj;
   const uint32_t sbase = su32_80(smem);
-  auto issue = [&](long n) {                                                // every thread: its granules of tile n into stage n % NSB (always one group)
+  auto issue = [&](long n) {                                                // every thread: its granules of tile n
+                                                                            // into stage n % NSB (always one group)
     const long t = blockIdx.x + n * (long)gridDim.x;
     if (t < ntiles) {
       const int i = (int)(t / ntj), j0 = (int)(t % ntj) * 128, rows = min(128, L - j0);
@@ -384,7 +402,8 @@ __global__ void __launch_bounds__(256, bwd80_bps<NH>()) pair_bias_bwd80_k(const 
           bw4[4 * k] = bv.x; bw4[4 * k + 1] = bv.y; bw4[4 * k + 2] = bv.z; bw4[4 * k + 3] = bv.w;
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {                                       // K = the heads: m16n8k16 per two groups, m16n8k8 for an odd one
+        for (int k = 0; k < 4; ++k) {                                       // K = the heads: m16n8k16 per two
+                                                                            // groups, m16n8k8 for an odd one
           c[k][0] = c[k][1] = c[k][2] = c[k][3] = 0.f;
 #pragma unroll
           for (int p = 0; p + 1 < NT8; p += 2)
@@ -457,8 +476,8 @@ __global__ void __launch_bounds__(256, bwd80_bps<NH>()) pair_bias_bwd80_k(const 
   constexpr int RS = NH * DP + NH;
   float* red = reinterpret_cast<float*>(smem);                              // the ring is idle now
 #ifdef MWE_SM120
-  // RTX 5090 (99 KB a block): the reduce area holds four warps' tiles (24 heads: 8 x 12.4 KB do not fit next to the ring); two passes of four
-  // warps, each thread's sums kept in registers across them, in the same order (warps 0 .. 7) as the single pass below
+  // RTX 5090 (99 KB a block): the reduce area holds four warps' tiles (24 heads: 8 x 12.4 KB do not fit next to the ring); two passes of
+  // four warps, each thread's sums kept in registers across them, in the same order (warps 0 .. 7) as the single pass below
   constexpr int NPT = (RS + 255) / 256;
   float part[NPT];
 #pragma unroll
@@ -539,8 +558,9 @@ void pair_bias_bwd80_t(const at::Tensor& z, const at::Tensor& dbias, const at::T
       CP<bf>(z), CP<DBT>(dbias), CP<bf>(w), P<bf>(dz), awf, awf + NH * DP, (int)L, (int)LP, (float)eps);
 }
 
-// z [L L, 128] bf16, dbias [NH, LP, LP] fp32 (the gradient of the NATURAL-unit bias; LP >= L the padded length), w = Wf [NH, 128] bf16 (natural units),
-// dz [L L, 128] bf16 out; acc (``acc_n`` floats, zeroed by the caller): dWf [NH, 128] and the per-head dbias sums are added at 2 d + W
+// z [L L, 128] bf16, dbias [NH, LP, LP] fp32 (the gradient of the NATURAL-unit bias; LP >= L the padded length), w = Wf [NH, 128] bf16
+// (natural units), dz [L L, 128] bf16 out; acc (``acc_n`` floats, zeroed by the caller): dWf [NH, 128] and the per-head dbias sums are
+// added at 2 d + W
 // grid: CTAs of the persistent pass (0: the full occupancy, so none is left for a kernel running next to it)
 void pair_bias_bwd_grid(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor dz, at::Tensor acc, int64_t L, double eps, int64_t d, int64_t grid) {
   chk(z, at::kBFloat16, "pair"); chk(w, at::kBFloat16, "wf"); chk(dz, at::kBFloat16, "dpair");
@@ -566,9 +586,9 @@ void pair_bias_bwd(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor dz, 
   pair_bias_bwd_grid(z, dbias, w, dz, acc, L, eps, d, 0);
 }
 
-// ---------------------------------------------------------------------------------------------------------- single-track rows, bf16 core outputs
-// The A100 attention core returns o and the gradients dq / dk / dv in bf16 (the B200 cores: fp32): the same three row passes as gate_rows / gate_bwd /
-// qkv_bwd above, over bf16 inputs. A row past M (the padded rows of the core's length) is not touched.
+// ---------------------------------------------------------------------------------------------------------- single-track rows, bf16 core
+// outputs The A100 attention core returns o and the gradients dq / dk / dv in bf16 (the B200 cores: fp32): the same three row passes as
+// gate_rows / gate_bwd / qkv_bwd above, over bf16 inputs. A row past M (the padded rows of the core's length) is not touched.
 
 // og = sigmoid(g) o over W = 128 V columns (g: the qkvg row's last quarter)
 template <int V>

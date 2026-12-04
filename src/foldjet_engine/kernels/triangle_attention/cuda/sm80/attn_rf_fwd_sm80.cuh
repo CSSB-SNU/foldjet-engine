@@ -1,13 +1,16 @@
-// attn_rf_fwd_sm80.cuh -- triangle-attention core, inference forward, A100 / sm_80, the register-resident schedule ("rf"): heads of HD = 16, 32 or 64
-// channels, bf16 operands, fp32 softmax and accumulation, bf16 out (optionally the sigmoid-gated operand of the output projection).  The same op and
-// the same AttnParams as attn_fwd_sm80.cuh (token-major q / k / v / out with row strides; bias [z][H][L][L], masked keys = the bf16 minimum):
+// attn_rf_fwd_sm80.cuh -- triangle-attention core, inference forward, A100 / sm_80, the register-resident schedule ("rf"): heads of HD =
+// 16, 32 or 64 channels, bf16 operands, fp32 softmax and accumulation, bf16 out (optionally the sigmoid-gated operand of the output
+// projection).  The same op and the same AttnParams as attn_fwd_sm80.cuh (token-major q / k / v / out with row strides; bias [z][H][L][L],
+// masked keys = the bf16 minimum):
 //
 //   out[z, i, j, h, :] = softmax_k( scale * q[z, i, j, h, :] . k[z, i, k, h, :] + bias[z, h, j, k] ) @ v[z, i, k, h, :]
 //
-// What differs from attn_fwd_sm80.cuh's schedule (16 queries per warp, Q re-read from shared memory every sub-step, bias converted per element):
-//   * one CTA = R = WR * RW pair rows x BM = 32 QG queries of one (z, head) as WR x QG warps; warp (wr, qg) owns queries [32 qg, 32 qg + 32) of
-//     the RW consecutive pair rows [RW wr, RW wr + RW).  Two m16 tiles per warp: every K / V fragment loaded by ldmatrix feeds two mma; the Q
-//     fragments of the warp's rows stay in registers for the whole key loop, as do O and the row sums (up to 255 registers, two CTAs per SM);
+// What differs from attn_fwd_sm80.cuh's schedule (16 queries per warp, Q
+// re-read from shared memory every sub-step, bias converted per element):
+//   * one CTA = R = WR * RW pair rows x BM = 32 QG queries of one (z, head) as WR x QG warps; warp (wr, qg) owns queries [32 qg, 32 qg +
+//     32) of the RW consecutive pair rows [RW wr, RW wr + RW).  Two m16 tiles per warp: every K / V fragment loaded by ldmatrix feeds two
+//     mma; the Q fragments of the warp's rows stay in registers for the whole key loop, as do O and the row sums (up to 255 registers, two
+//     CTAs per SM);
 //   * the pair bias enters the score accumulator as the C operand: S = bias / scale + Q K^T.  Default: an exact bias-scaling product
 //     A_bias B_sel (A_bias = the bf16 bias of 16 queries x 8 keys twice, by one ldmatrix with repeated lane addresses; B_sel = [diag(s_hi);
 //     diag(s_lo)], s_hi + s_lo = 1 / scale in two bf16 words; one mma per 16 x 8 tile, shared by the RW rows of the warp).  BCVT: the C
@@ -15,21 +18,21 @@
 //   * p = 2^(S scale log2 e) without a shift; the row sums from the same bf16 P by a ones-column mma.  A tile whose sums overflow, turn
 //     non-finite or vanish (< 2^-80) is appended to a fix list and recomputed by the running-max instantiation in a separate kernel
 //     (attn_rf_fix_kernel), so the hot kernel's register allocation is its own;
-//   * K | V | bias stream in 32-key slots through an ST-stage cp.async ring (one __syncthreads per slot), each slot in two 16-key slices (only
-//     the slice's scores are live); Q rides in through the last slot; the epilogue stages O (and the gate tile) in shared memory for 16-byte
-//     stores, a flagged tile stores nothing;
-//   * key_tiles (optional, rf_key_tiles from the global key mask): only the slots up to each sample's last live key are streamed (the keys past it
-//     are dead in every pair row: the same output bits);
+//   * K | V | bias stream in 32-key slots through an ST-stage cp.async ring (one __syncthreads per slot), each slot in two 16-key slices
+//     (only the slice's scores are live); Q rides in through the last slot; the epilogue stages O (and the gate tile) in shared memory for
+//     16-byte stores, a flagged tile stores nothing;
+//   * key_tiles (optional, rf_key_tiles from the global key mask): only the slots up to each sample's last live key are streamed (the keys
+//     past it are dead in every pair row: the same output bits);
 //   * with p.counts set (the dense branch of the masked density split): the CTAs of sparse batches leave at once.
 #pragma once
 #include "attn_fwd_sm80.cuh"
 
-// Ring slots of the dispatched geometries (RF_ST16 / 32 / 64: the 16- / 32- / 64-channel heads).  The A100 (163 KB of shared memory a block)
-// runs 4 slots, two CTAs an SM.  The RTX 5090 has 99 KB a block and 100 KB an SM: 4 slots of the 32- / 64-channel geometries (64 / 80 KiB)
-// leave it ONE CTA (4 warps) an SM, so its build takes 2 slots there (32 / 40 KiB: two CTAs an SM; the same arithmetic in the same order, the
-// same output bits).  Core alone, CUDA graph, interleaved, 2 slots / 4 slots: 32-channel 1.12-1.15x (128:4:32, L 512-1536), 64-channel
-// 1.15-1.17x (256:4:64, 512:8:64, L 512-1024; 3 slots, still one CTA, 0.99x); the 16-channel geometry (48 KiB: two CTAs already) keeps 4
-// (2 slots +2-3 %, 3 slots -4 %).
+// Ring slots of the dispatched geometries (RF_ST16 / 32 / 64: the 16- / 32- / 64-channel heads).  The A100 (163 KB of shared memory a
+// block) runs 4 slots, two CTAs an SM.  The RTX 5090 has 99 KB a block and 100 KB an SM: 4 slots of the 32- / 64-channel geometries (64 /
+// 80 KiB) leave it ONE CTA (4 warps) an SM, so its build takes 2 slots there (32 / 40 KiB: two CTAs an SM; the same arithmetic in the same
+// order, the same output bits).  Core alone, CUDA graph, interleaved, 2 slots / 4 slots: 32-channel 1.12-1.15x (128:4:32, L 512-1536),
+// 64-channel 1.15-1.17x (256:4:64, 512:8:64, L 512-1024; 3 slots, still one CTA, 0.99x); the 16-channel geometry (48 KiB: two CTAs already)
+// keeps 4 (2 slots +2-3 %, 3 slots -4 %).
 #ifdef TRIATTN_SM120
 #ifndef RF_ST16
 #define RF_ST16 4
@@ -85,8 +88,8 @@ DEVI void mma_c(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
       : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
 }
-// Q / K / V / O tile rows of HD channels: 64-byte rows (HD 32) swz64; 32-byte rows (HD 16): granule g of row r at g ^ ((r >> 2) & 1).  The 8 rows of one
-// ldmatrix matrix cover all 32 banks either way; the phase is periodic in 8 rows.
+// Q / K / V / O tile rows of HD channels: 64-byte rows (HD 32) swz64; 32-byte rows (HD 16): granule g of row r at g ^ ((r >> 2) & 1).  The
+// 8 rows of one ldmatrix matrix cover all 32 banks either way; the phase is periodic in 8 rows.
 template <int HD>
 DEVI uint32_t rf_swz(uint32_t row, uint32_t g) {
   if constexpr (HD == 64) return swz<128>(row, g * 16);
@@ -111,12 +114,15 @@ DEVI bool attn_rf_body(const AttnParams& p, float sinv_hi, float sinv_lo, int bx
   const int L = p.L, qt = bx, row0 = by * G::R;
   const int h = bz % p.H, z = bz / p.H;
   const long long tok0 = (long long)z * L * L;
-  const int NU = p.key_tiles ? min(L / G::KEYS, max(1, p.key_tiles[z])) : L / G::KEYS;   // slots streamed: up to the last live key of the sample
+  const int NU = p.key_tiles ? min(L / G::KEYS, max(1, p.key_tiles[z])) : L / G::KEYS;   // slots streamed: up to the
+                                                                                         // last live key of the sample
 
-  // ---- per-thread copy plan of a slot: K / V chunk i = pair row tid / CPR + i NTHR / CPR, key (tid / GR) % 32, granule tid % GR; bias chunk i =
-  // query (tid >> 2) + i NTHR / 4, granule tid & 3 (the swizzles are periodic in 8 rows, so chunk i's destination is chunk 0's + a constant)
+  // ---- per-thread copy plan of a slot: K / V chunk i = pair row tid / CPR + i NTHR / CPR, key (tid / GR) % 32, granule tid % GR; bias
+  // chunk i = query (tid >> 2) + i NTHR / 4, granule tid & 3 (the swizzles are periodic in 8 rows, so chunk i's destination is chunk 0's +
+  // a constant)
   const int ck = (tid / GR) % 32, cg = tid % GR, cr = tid / G::CPR;
-  // chunk step i: pair row (i / KV_M) KV_RS further, keys (i % KV_M) NTHR / GR further (the 128-byte swizzle is periodic in 8 rows: 16-key steps keep it)
+  // chunk step i: pair row (i / KV_M) KV_RS further, keys (i % KV_M) NTHR / GR
+  // further (the 128-byte swizzle is periodic in 8 rows: 16-key steps keep it)
   auto kv_row = [](int i) { return (i / G::KV_M) * G::KV_RS; };
   auto kv_key = [](int i) { return (i % G::KV_M) * (G::NTHR / GR); };
   const __nv_bfloat16* ksrc = p.k + (tok0 + (long long)(row0 + cr) * L + ck) * p.ldk + h * HD + cg * 8;
@@ -193,15 +199,18 @@ DEVI bool attn_rf_body(const AttnParams& p, float sinv_hi, float sinv_lo, int bx
       m[w][mt][0] = m[w][mt][1] = -INFINITY;
     }
 
-  const uint32_t a_off = swz64(qw + lrow, 0);                // bias A tile rows of mt 0 (mt 1: + 16 rows: same swizzle phase); lanes 16-31 repeat 0-15
-  const uint32_t k_off = rf_swz<HD>(lane & 7, (lane >> 3) & (GR - 1));   // K: keys 8jj + (lane & 7), granule (lane >> 3): all HD channels of one 8-key column (HD 16: lanes 0-15)
+  const uint32_t a_off = swz64(qw + lrow, 0);                // bias A tile rows of mt 0 (mt 1: + 16 rows:
+                                                             // same swizzle phase); lanes 16-31 repeat 0-15
+  const uint32_t k_off = rf_swz<HD>(lane & 7, (lane >> 3) & (GR - 1));   // K: keys 8jj + (lane & 7), granule (lane >> 3): all
+                                                                         // HD channels of one 8-key column (HD 16: lanes 0-15)
   const uint32_t k_off_hi = rf_swz<HD>(lane & 7, ((lane >> 3) + 4) & (GR - 1));   // HD 64: channels 32-63 of the column
   uint32_t v_off[GR / 2];                                    // V^T: keys 16kl + .., granule 2np + (lane >> 4)
 #pragma unroll
   for (int np = 0; np < GR / 2; ++np) v_off[np] = rf_swz<HD>(8 * ((lane >> 3) & 1) + (lane & 7), 2 * np + (lane >> 4));
 
   // ---- one slot = two 16-key slices; per slice and row only S of 16 keys is live (RW x 2 x 2 x 4 registers).
-  // S of 8-key column jj of the slot into sc[.][.][jj & 1], every row of the warp: bias / scale (one product per m tile, shared by the rows) + Q K^T
+  // S of 8-key column jj of the slot into sc[.][.][jj & 1], every row of the
+  // warp: bias / scale (one product per m tile, shared by the rows) + Q K^T
   auto s_column = [&](uint32_t sb, int jj, float (&sc)[RW][2][2][4]) {
     float cb[2][4];
     if constexpr (G::BCVT) {                                  // the C fragment read and scaled per element
@@ -214,7 +223,8 @@ DEVI bool attn_rf_body(const AttnParams& p, float sinv_hi, float sinv_lo, int bx
     } else {
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {
-        // A = the bias of 16 queries x keys 8jj..8jj+7, twice (k 0-7 and 8-15: the lanes 16-31 address the same rows), so B = [diag(s_hi); diag(s_lo)]
+        // A = the bias of 16 queries x keys 8jj..8jj+7, twice (k 0-7 and 8-15: the
+        // lanes 16-31 address the same rows), so B = [diag(s_hi); diag(s_lo)]
         uint32_t a[4];
         ldsm_x4(a, sb + mt * 16 * G::ROWB + (a_off ^ (jj << 4)));
         const float zero[4] = {0.f, 0.f, 0.f, 0.f};
@@ -239,7 +249,8 @@ DEVI bool attn_rf_body(const AttnParams& p, float sinv_hi, float sinv_lo, int bx
     }
   };
 
-  // weights of the slice in sc for row w (SAFE: after raising the running max, rescaling O and the sums), bf16 P, its row sums (ones-column mma)
+  // weights of the slice in sc for row w (SAFE: after raising the running
+  // max, rescaling O and the sums), bf16 P, its row sums (ones-column mma)
   auto weights = [&](float (&sc)[RW][2][2][4], int w, uint32_t (&pa)[2][4]) {
     float mu[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
     if constexpr (SAFE) {
@@ -366,12 +377,15 @@ DEVI bool attn_rf_body(const AttnParams& p, float sinv_hi, float sinv_lo, int bx
   return false;
 }
 
-// The hot pass over every CTA tile (with p.counts set: the tiles of the batches whose live-key count makes them dense, read on device at every replay).  A tile it cannot finish is appended to the fix list (fix[0] = count, cleared by the launcher; fix[1 + i] = the
-// tile's linear index) and recomputed by attn_rf_fix_kernel -- a separate kernel, so the hot kernel's register allocation is its own.  The list
+// The hot pass over every CTA tile (with p.counts set: the tiles of the batches whose live-key count makes them dense, read on device at
+// every replay).  A tile it cannot finish is appended to the fix list (fix[0] = count, cleared by the launcher; fix[1 + i] = the tile's
+// linear index) and recomputed by attn_rf_fix_kernel -- a separate kernel, so the hot kernel's register allocation is its own.  The list
 // order may vary; the tiles are disjoint and each is recomputed whole, so the output does not.
 template <class G>
 __global__ void __launch_bounds__(G::NTHR, 2) attn_rf_fwd_kernel(const AttnParams p, float sinv_hi, float sinv_lo, int* fix) {
-  if (p.counts != nullptr && p.counts[blockIdx.z / p.H] * 4 <= p.L * 3) return;   // the dense branch of a density split (attn_density_fwd_kernel's rule): a sparse batch is the compact core's
+  if (p.counts != nullptr && p.counts[blockIdx.z / p.H] * 4 <= p.L * 3) return;   // the dense branch of a density split
+                                                                                  // (attn_density_fwd_kernel's rule): a
+                                                                                  // sparse batch is the compact core's
   if (attn_rf_body<G, false>(p, sinv_hi, sinv_lo, blockIdx.x, blockIdx.y, blockIdx.z) && threadIdx.x == 0)
     fix[1 + atomicAdd(fix, 1)] = (int)((blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x);
 }
@@ -389,8 +403,9 @@ __global__ void __launch_bounds__(G::NTHR, 1) attn_rf_fix_kernel(const AttnParam
 
 
 namespace {
-// key_tiles[z] = the 32-key slots up to the last live key of sample z (mask [Z, L] bytes, non-zero = live), at least 1: the keys past it are dead in
-// every pair row (their bias is the bf16 minimum), so the cores stream only those slots -- the same output bits (each skipped weight is an exact 0).
+// key_tiles[z] = the 32-key slots up to the last live key of sample z (mask [Z, L] bytes, non-zero = live), at least 1: the keys past it
+// are dead in every pair row (their bias is the bf16 minimum), so the cores stream only those slots -- the same output bits (each skipped
+// weight is an exact 0).
 __global__ void rf_key_tiles_kernel(const uint8_t* mask, int* key_tiles, int L) {
   const int z = blockIdx.x;
   int last = -1;
@@ -413,13 +428,14 @@ inline cudaError_t rf_key_tiles(const uint8_t* mask, int* key_tiles, int Z, int 
 }
 }  // namespace
 
-// The host helpers have internal linkage (an anonymous namespace): the two extensions that include this header (triattn_sm80, triattn_sm80_core2) each keep
-// their own once-per-device shared-memory opt-in flag -- a shared inline static would let the second one skip its cudaFuncSetAttribute.
+// The host helpers have internal linkage (an anonymous namespace): the two extensions that include this header (triattn_sm80,
+// triattn_sm80_core2) each keep their own once-per-device shared-memory opt-in flag -- a shared inline static would let the second one skip
+// its cudaFuncSetAttribute.
 namespace {
-// Host launch (torch-free): the hot pass over the grid (L / BM, rows / R, z H), then the recomputation of the listed tiles.  rows: the pair rows of
-// the call (0 = all L; fewer: a block of one sample's rows, token (i, j) of the block at i L + j, as attn_fwd_gate_rows hands it: every tile is the
-// whole-pair call's tile of those rows, the same bits).  fix: int32 [1 + tiles] (rf_fix_ints) device scratch; its count is cleared here.
-// scl = sm_scale log2 e; the bias-scaling operand is 1 / sm_scale = log2 e / scl in two bf16 words.
+// Host launch (torch-free): the hot pass over the grid (L / BM, rows / R, z H), then the recomputation of the listed tiles.  rows: the pair
+// rows of the call (0 = all L; fewer: a block of one sample's rows, token (i, j) of the block at i L + j, as attn_fwd_gate_rows hands it:
+// every tile is the whole-pair call's tile of those rows, the same bits).  fix: int32 [1 + tiles] (rf_fix_ints) device scratch; its count
+// is cleared here. scl = sm_scale log2 e; the bias-scaling operand is 1 / sm_scale = log2 e / scl in two bf16 words.
 template <class G>
 inline long long rf_fix_ints(int L, int zh, int rows = 0) { return 1 + (long long)(L / G::BM) * ((rows > 0 ? rows : L) / G::R) * zh; }
 

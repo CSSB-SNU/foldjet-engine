@@ -1,4 +1,5 @@
 """Native K1/K3 inference, packaged with its measured tile table and CUDA sources."""
+# history: docs/version_history/kernels.trimul_inproj.cuda.h100_inference.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 import json
@@ -16,9 +17,12 @@ from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_infer_kernel as K
 
 
-#: Default on (2.5.12; FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3=0 switches it off): the bidirectional D128 inference call (L >= 160, no mask or a [B, L] token mask) runs the packaged K1 in its save-statistics l2 form (planes unchanged),
-#: the contractions, and the B200-style port's any-L K3 (LayerNorms folded into the weights, LN_in statistics from K1) instead of the packaged K3.
-#: The output is NOT bit-identical to the packaged K3 (different rounding of the folded affine); within the engine accuracy standard on every registry case (BidirectionalTriangleMultiplication backend_versions cuda:h100_sm90 6); see docs/h100/trimul.md.
+#: Default on (2.5.12; FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3=0 switches it off): the bidirectional D128 inference call (L >= 160, no mask or a
+#: [B, L] token mask) runs the packaged K1 in its save-statistics l2 form (planes unchanged),
+#: the contractions, and the B200-style port's any-L K3 (LayerNorms folded into the weights, LN_in statistics from K1) instead of the
+#: packaged K3.
+#: The output is NOT bit-identical to the packaged K3 (different rounding of the folded affine); within the engine accuracy standard on
+#: every registry case (BidirectionalTriangleMultiplication backend_versions cuda:h100_sm90 6); see docs/h100/trimul.md.
 PORT_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3", "1") != "0"
 #: below this length the fold launch (2 us) eats the K3 gain (D128 L128: 1.007 of the packaged route, L160: 0.977)
 PORT_K3_MIN_LENGTH = 160
@@ -39,7 +43,7 @@ class _Kernels(K.Kernels):
 
     def plans(self, w):
         """The launch-plan cache of one weight set (K1 / K3 argument packs, tensor maps by address), kept across calls. A fresh
-        dict per call re-encoded every descriptor and argument pack on the host (~0.2 ms of the ~0.5 ms a call took, 2026-10-30);
+        dict per call re-encoded every descriptor and argument pack on the host (~0.2 ms of the ~0.5 ms a call took);
         pointers that move between calls (z, planes, output) are re-patched by K1 / K3 themselves, so only the host work is saved."""
         key = tuple(t.data_ptr() for t in w.get("wq", ())) + tuple(
             w[k].data_ptr() for k in ("w1", "ln_in_w", "ln_in_b", "ln_out_w", "ln_out_b", "wo", "wg") if k in w
@@ -167,7 +171,7 @@ def _select_config(x, weights, mask, direction, eps):
     }
     # Without a mask (the MASK=0 cells: single direction 2.5.13, bidirectional DIR 0 2.5.12) the table only at its own (B, L). The nearest
     # cell's tiles measured up to 1.2x the module time of the length's own kernel default between the grid lengths (single direction L144 /
-    # 176 / 304 / 1104; bidirectional D64 L912 / 1104 1.08 - 1.09x, D128 L144 / 176 1.06 - 1.07x; 2026-11-17), so every other no-mask call
+    # 176 / 304 / 1104; bidirectional D64 L912 / 1104 1.08 - 1.09x, D128 L144 / 176 1.06 - 1.07x), so every other no-mask call
     # keeps the kernel default (every cell is bitwise equal to it: the same bits either way).
     near = () if mask is None else ("B", "L")
     return choose("trimul_inproj", "trimul_fwd_sm90_cuda", dims, x.dtype, grid, device=x.device, near=near, run=run)

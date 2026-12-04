@@ -193,7 +193,9 @@ def _launch_expand(x, expand_a_weight, expand_b_weight, shape_key, store_ab, hal
     w_ab = tf32_cached((expand_a_weight, expand_b_weight), lambda: tf32_grid_many(stack()), by_address=True)[0] if pre else stack()
     round_x = (
         pre and N % 64 == 0 and _round_x_in_kernel(x)
-    )  # the activation tile is rounded inside the kernel (no extra pass over x); a ragged K tile is why the other shapes round it here, in a launcher pass
+        # the activation tile is rounded inside the kernel (no extra pass over x); a ragged K tile is why the other shapes round it here, in a
+        # launcher pass
+    )
     x_op = x if round_x or not pre or x_on_grid else tf32_grid_many(x)[0]
     grid = lambda META: tile_grid(M, nd, META["BLOCK_M1"], META["BLOCK_N"])  # noqa: E731
     transition_fwd_kernel[grid](

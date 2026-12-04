@@ -19,12 +19,16 @@ _ARCH = {
     "sm80": "80",
     "sm120": "120a",
     "sm100": "100a",
-}  # sm120: the GeForce RTX 5090 (sm_120a); sm100: the B200 (sm_100a, 2026-11-16); the same source
-# A100: plain loads and stores (PR_HINT=1): the streaming-hinted ones (ld.global.cs / st.global.cs, the H100 default) run 5-8 % under the Triton kernel there (1.60 vs 1.71 TB/s of 1.94)
-# H100: read-only loads (PR_HINT=2: ld.global.nc, plain stores): the streaming-hinted ones ran 3-4 % under the Triton kernel (msa d 64 L 2048: 0.363 vs 0.350 ms;
-# pair d 256 L 2048 n 2: 2.827 vs 2.728 ms); nc loads / plain loads equal it (bit-identical outputs; 2 a hair ahead at small sizes). sm120 keeps the hinted default.
+}  # sm120: the GeForce RTX 5090 (sm_120a); sm100: the B200 (sm_100a); the same source
+# A100: plain loads and stores (PR_HINT=1): the streaming-hinted ones (ld.global.cs / st.global.cs, the H100 default) run 5-8 % under the
+# Triton kernel there (1.60 vs 1.71 TB/s of 1.94)
+# H100: read-only loads (PR_HINT=2: ld.global.nc, plain stores): the streaming-hinted ones ran 3-4 % under the Triton kernel (msa d 64 L
+# 2048: 0.363 vs 0.350 ms;
+# pair d 256 L 2048 n 2: 2.827 vs 2.728 ms); nc loads / plain loads equal it (bit-identical outputs; 2 a hair ahead at small sizes). sm120
+# keeps the hinted default.
 # sm100 (B200): its own source (parallel_residual_sm100.cu), default hints (no PR_HINT flag)
-# sm120 (RTX 5090, 2026-11-22): PR_UNROLL=4 (4 vectors a thread and tensor; the default 1 left the small calls under the Triton kernel: pair d 256 L 128, 3 branches 30.7 vs 28.7 us, 2 branches 24.9 vs 24.6 us -> 28.7 / 22.5 us)
+# sm120 (RTX 5090): PR_UNROLL=4 (4 vectors a thread and tensor; the default 1 left the small calls under the Triton kernel: pair d 256
+# L 128, 3 branches 30.7 vs 28.7 us, 2 branches 24.9 vs 24.6 us -> 28.7 / 22.5 us)
 _FLAGS = {"sm80": ("-DPR_HINT=1",), "sm90": ("-DPR_HINT=2",), "sm120": ("-DPR_UNROLL=8", "-DPR_HINT=2", "-DPR_UNROLL3=4")}
 
 

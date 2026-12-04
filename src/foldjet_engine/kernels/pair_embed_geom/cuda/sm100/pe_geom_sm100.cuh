@@ -1,12 +1,12 @@
-// pe_geom_sm100.cuh -- B200 (sm_100a) forward of the encoder backbone pair (PairEmbedGeom, 2026-11-17) and the host entry points of the round-3
+// pe_geom_sm100.cuh -- B200 (sm_100a) forward of the encoder backbone pair (PairEmbedGeom) and the host entry points of the round-3
 // kernels, included by pair_embed_geom_sm100.cu after pe_ln_sm100.cuh.
 //
-// The RTX 5090 one-launch kernels this card ran (pg120_fwd / pg120_fwd_blk: a warp a pair, every lane unpacking 8 bf16 channels of up to ten
-// table rows: ~13 instructions per 8 channels and row) were instruction bound at L384 (54 us, S1) and latency bound at L128 (15.8 us).
-// Here: the decoder pair's design (pe_ca_sm100.cuh: persistent warps over chunks of 8 / 16 / 32 consecutive pairs, lane l bins pair l of the
-// chunk with pg_fwd's arithmetic from inputs that were requested a chunk earlier, a group of G lanes a pair) on the bf16 table through the
-// L1 (pe100ln::pair8: the rows are added in pg_fwd's order: the pair's bits; an fp32 widening of the table -- half the instructions a row -- was 2x slower: 325 KB do not stay in the L1), the LayerNorm by
-// pe100ln::ln_hat. The 16-byte codes (training) are pg_fwd's.
+// The RTX 5090 one-launch kernels this card ran (pg120_fwd / pg120_fwd_blk: a warp a pair, every lane unpacking 8 bf16 channels of up to
+// ten table rows: ~13 instructions per 8 channels and row) were instruction bound at L384 (54 us, S1) and latency bound at L128 (15.8 us).
+// Here: the decoder pair's design (pe_ca_sm100.cuh: persistent warps over chunks of 8 / 16 / 32 consecutive pairs, lane l bins pair l of
+// the chunk with pg_fwd's arithmetic from inputs that were requested a chunk earlier, a group of G lanes a pair) on the bf16 table through
+// the L1 (pe100ln::pair8: the rows are added in pg_fwd's order: the pair's bits; an fp32 widening of the table -- half the instructions a
+// row -- was 2x slower: 325 KB do not stay in the L1), the LayerNorm by pe100ln::ln_hat. The 16-byte codes (training) are pg_fwd's.
 #pragma once
 
 namespace pe100g {
@@ -74,7 +74,8 @@ __device__ __forceinline__ uint4 code_of(const Raw<IdxT>& r, const float* dlim_s
   return make_uint4(w0 ^ MASKED, w1, __float_as_uint(cv), 0u);
 }
 
-// out [P][256] bf16 (its LayerNorm when LN), codes [P] (16 bytes) when CODES; tw: the bf16 table [317][256]; G lanes a pair, ch pairs a chunk
+// out [P][256] bf16 (its LayerNorm when LN), codes [P] (16 bytes) when
+// CODES; tw: the bf16 table [317][256]; G lanes a pair, ch pairs a chunk
 // MB: CTAs per SM the registers must allow (1: no cap; 6: at most 80 registers a thread, 24 warps per SM)
 template <typename IdxT, int G, bool LN, bool CODES, int MB>
 __global__ void __launch_bounds__(WARPS * 32, MB)
@@ -205,8 +206,8 @@ inline void pe100_check_ch(int64_t ch) { TORCH_CHECK(ch == 8 || ch == 16 || ch =
 }  // namespace
 
 // The encoder pair [B, n, n, 256] bf16 (its LayerNorm when ln) from the bf16 table [317, 256], bb [B, n, 4, 3] fp32, the masks as
-// bytes, idx / chains int32 or int64; codes [B, n, n, 4] int32, or empty (inference). g lanes a pair (8 / 16 / 32), ch pairs a warp chunk, at most
-// cps CTAs per SM (from 6 on: the build with the registers capped for 6 CTAs per SM).
+// bytes, idx / chains int32 or int64; codes [B, n, n, 4] int32, or empty (inference). g lanes a pair (8 / 16 / 32), ch pairs a warp chunk,
+// at most cps CTAs per SM (from 6 on: the build with the registers capped for 6 CTAs per SM).
 // A training step passes the module's [256, 317] weight: the table is made here (pg120_table) and returned (else tw itself is returned).
 torch::Tensor forward_b200(torch::Tensor tw, torch::Tensor bb, torch::Tensor ca, torch::Tensor cb, torch::Tensor mask, torch::Tensor idx, torch::Tensor chains,
                   torch::Tensor dlim, torch::Tensor alim, torch::Tensor out, torch::Tensor codes, int64_t ln, double eps, int64_t g, int64_t cps, int64_t ch) {
@@ -364,9 +365,9 @@ void ln_backward_b200(torch::Tensor tbl, torch::Tensor codes, torch::Tensor dh, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The weight gradient dw [256, NTAB] fp32 (the weight's layout; every entry the bf16 rounding of its fp32 sum, as the bf16 table gradient) from
-// d pair = g [B, n, n, 256] bf16 and the codes: the tcgen05 table gradient over nblk pair slices (tpart [nblk][NTAB][256] fp32 scratch) and
-// its reduce. mode 0: encoder (317 rows), 1: decoder (157).
+// The weight gradient dw [256, NTAB] fp32 (the weight's layout; every entry the bf16 rounding of its fp32 sum, as the bf16 table gradient)
+// from d pair = g [B, n, n, 256] bf16 and the codes: the tcgen05 table gradient over nblk pair slices (tpart [nblk][NTAB][256] fp32
+// scratch) and its reduce. mode 0: encoder (317 rows), 1: decoder (157).
 void backward_w_b200(torch::Tensor g, torch::Tensor codes, torch::Tensor tpart, torch::Tensor dw, int64_t mode, int64_t nblk, int64_t rv,
                      torch::Tensor bar) {
   const at::cuda::CUDAGuard guard(g.device());
@@ -380,7 +381,8 @@ void backward_w_b200(torch::Tensor g, torch::Tensor codes, torch::Tensor tpart, 
   auto* gp = reinterpret_cast<const __nv_bfloat16*>(g.data_ptr<at::BFloat16>());
   const uint4* cp = reinterpret_cast<const uint4*>(codes.data_ptr<int>());
   float* tp = tpart.data_ptr<float>();
-  // rv 2: the reduce inside the table-gradient launch (pe100::launch_fr; at most one CTA per SM), else a reduce launch: 0 reduce_parts_t, 1 _t2
+  // rv 2: the reduce inside the table-gradient launch (pe100::launch_fr;
+  // at most one CTA per SM), else a reduce launch: 0 reduce_parts_t, 1 _t2
   if (rv == 2 && 2 * nblk <= at::cuda::getCurrentDeviceProperties()->multiProcessorCount) {
     TORCH_CHECK(bar.numel() >= 2 && bar.scalar_type() == at::kInt, "pair_embed backward: bar, 2 zeroed int32 words");
     auto* bp = reinterpret_cast<unsigned*>(bar.data_ptr<int>());

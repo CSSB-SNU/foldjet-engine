@@ -1,7 +1,8 @@
-// kqln_bwd.cu — the backward of RoseTTAFold3's flat q / k LayerNorm (pre_fwd.cu -DKQLN=1) on the attention backward's dq | dk, in place, one
-// launch (B200 variant path, 2026-11-17; sm_100a, no tensor cores: 2 x 128 channels per row).
+// kqln_bwd.cu — the backward of RoseTTAFold3's flat q / k LayerNorm (pre_fwd.cu -DKQLN=1) on the attention backward's dq | dk, in place,
+// one launch (B200 variant path; sm_100a, no tensor cores: 2 x 128 channels per row).
 //
-//   forward (per row, p = q, k):  y_p = rn(xhat_p w_p + b_p),  xhat_p = (x_p - mean) rstd over the 128 channels (fp32, x_p the raw projection)
+//   forward (per row, p = q, k):  y_p = rn(xhat_p w_p + b_p),  xhat_p = (x_p - mean) rstd over the 128 channels (fp32, x_p the raw
+//   projection)
 //   backward:  d w_p += sum_rows dy_p xhat_p;  d b_p += sum_rows dy_p;  g = dy_p w_p;
 //              dx_p = rn(rstd (g - mean(g) - xhat_p mean(g xhat_p)))   -> written over dy_p in dP
 // dP [M][512] bf16 = [dq | dk | dv | dg] (blocks 0, 1 read and rewritten), QKR [M][256] bf16 = the raw [q | k] (pre_fwd's save),

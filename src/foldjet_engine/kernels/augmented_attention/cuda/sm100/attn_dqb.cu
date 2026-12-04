@@ -46,21 +46,24 @@ using namespace s100;
 #define DQPART 0                         // 1: each key chunk's dQ partial is STORED to its own slice DQ[chunk][a L + row] (deterministic;
 #endif                                   // the caller adds the L / 128 slices in order) instead of reduce-added into one zeroed dQ
 #ifndef DQDET
-#define DQDET 0                          // 1: a step's two dQ MMA groups in a fixed order (issuer 1's after issuer 0's of the same step, issuer 0's
-#endif                                   // after issuer 1's of the previous step, as attn_dqb_tf32 -DDET): with DQPART the whole dQ is bitwise repeatable.
-                                         // (Each issuer adds four MMAs onto the step's accumulator; unordered, the eight addends interleave: the token
-                                         // DiT at 48 samples, L 384 differed run to run -- 2026-11-17. A name of its own: AttentionPairBias's builds pass DET.)
+#define DQDET 0                          // 1: a step's two dQ MMA groups in a fixed order (issuer 1's after issuer 0's of the same step,
+#endif                                   // issuer 0's after issuer 1's of the previous step, as attn_dqb_tf32 -DDET): with DQPART the whole
+                                         // dQ is bitwise repeatable. (Each issuer adds four MMAs onto the step's accumulator; unordered,
+                                         // the eight addends interleave: the token DiT at 48 samples, L 384 differed run to run. A name
+                                         // of its own: AttentionPairBias's builds pass DET.)
 #ifndef DHP
 #define DHP 48                           // head width in memory and in the MMAs: 48 (token DiT 16 x 48), 64, 32, 16; 16 x 24: 32 (the
 #endif                                   // projection pads each head's 24 channels with 8 zero ones, so q / k / v / dO pads are exactly 0)
 #ifndef RSQDV
-#define RSQDV 0.14433756729740643f       // 1 / sqrt(real head dim): 1 / sqrt 48; 1 / sqrt 24 = 0.2041241452319315f; 1 / sqrt 16 = 0.25f; 1 / sqrt 32, 1 / sqrt 64 = 0.125f
+#define RSQDV 0.14433756729740643f       // 1 / sqrt(real head dim): 1 / sqrt 48; 1 / sqrt 24 = 0.2041241452319315f;
+                                         // 1 / sqrt 16 = 0.25f; 1 / sqrt 32, 1 / sqrt 64 = 0.125f
 #endif
 static_assert(DHP == 64 || DHP == 48 || DHP == 32 || DHP == 16, "head width 64, 48, 32 or 16");
 constexpr int BN = 64, KC = 128, DH = DHP, QM = 128, DM = NHEAD * DH;
 constexpr int T128 = 128 * 128;                                            // one [128 rows][128 B] tile
 constexpr int SA = 3 * T128;                                               // q | dO | V = 48 KB
-constexpr int O_A = 0, O_K = STA * SA, O_B = O_K + STK * T128, O_X = O_B + BSL * 2 * T128;   // bias: BSL item slots x ([128 q][64 keys] x 2)
+constexpr int O_A = 0, O_K = STA * SA, O_B = O_K + STK * T128, O_X = O_B + BSL * 2 * T128;   // bias: BSL item slots x
+                                                                                             // ([128 q][64 keys] x 2)
 constexpr int XA = 128 * 32 * 4, XB = 128 * (DH == 64 ? 32 : 16) * 4;     // dQ staging: cols 0-31 (128-B swizzle), the rest
 constexpr int O_BAR = O_X + (TRED ? 2 * (XA + XB) : 0);                    // double-buffered per warpgroup
 constexpr int SMEM_BYTES = O_BAR + 512;
@@ -71,7 +74,8 @@ constexpr uint32_t I_S = idesc_bf16(128, BN), I_DQ = idesc_bf16(128, DH, 0, 1);
 constexpr float LOG2E = 1.4426950408889634f, RSQD = RSQDV;
 
 #ifdef TRACE
-__device__ unsigned long long g_tr[12][256];   // CTA 0: 0 prod issued, 1 S(g,0) issued, 2 wg0 s_full seen, 3 wg0 S/dP loaded, 4 wg0 ds_free seen, 5 wg0 dS done, 6 wg0 epi(g-1) done, 7 dQ(g,1) issued
+__device__ unsigned long long g_tr[12][256];   // CTA 0: 0 prod issued, 1 S(g,0) issued, 2 wg0 s_full seen, 3 wg0 S/dP loaded,
+                                               // 4 wg0 ds_free seen, 5 wg0 dS done, 6 wg0 epi(g-1) done, 7 dQ(g,1) issued
 #define TR(ev, i) do { if (blockIdx.x == 0 && (i) < 256) g_tr[ev][i] = clock64(); } while (0)
 #else
 #define TR(ev, i) do { } while (0)
@@ -216,7 +220,8 @@ augattn_dqb_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
         else __nanosleep(20);
       }
       if (g >= NDQ) mbar_wait(&B.dq_free[b], ((g / NDQ) - 1) & 1);         // step g - NDQ's dQ has been read out (and zeroed)
-      if (DQDET) {                                                         // issuer 0 (g) after issuer 1 (g - 1), issuer 1 (g) after issuer 0 (g)
+      if (DQDET) {                                                         // issuer 0 (g) after issuer 1 (g - 1),
+                                                                           // issuer 1 (g) after issuer 0 (g)
         if (w == 1) mbar_wait(&B.ds_free[0], g & 1);
         else if (g >= 1) mbar_wait(&B.ds_free[1], (g - 1) & 1);
       }
@@ -246,7 +251,8 @@ augattn_dqb_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);
     const f2 CQL = mk2(RSQD * LOG2E, RSQD * LOG2E), L2E = mk2(LOG2E, LOG2E);
     if (PP && w == 1) named_bar_arrive(3, 256);                          // warpgroup 0 takes the first exp turn
-    auto epi = [&](int g, int arow, int head) {                            // dQ of step g (rows arow .. arow + 127 of DQ, head): TMEM -> reductions
+    auto epi = [&](int g, int arow, int head) {                            // dQ of step g (rows arow .. arow + 127
+                                                                           // of DQ, head): TMEM -> reductions
       const int b = g % NDQ;
       mbar_wait(&B.dq_full[b], (g / NDQ) & 1);
       if (w == 0 && r == 0) TR(8, g);

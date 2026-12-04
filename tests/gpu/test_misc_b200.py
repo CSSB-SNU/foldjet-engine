@@ -1,5 +1,5 @@
-"""B200 (sm_100a, card ``b200_sm100``): the ``"cuda"`` backends of the sampler glue, smooth lDDT, the La-Proteina pair builders, the parallel
-residual and ProteinMPNN route on the card (no refusal on their requirement inputs), and the pair builders' tcgen05 table gradient
+"""B200 (sm_100a, card ``b200_sm100``): the ``"cuda"`` backends of the sampler glue, smooth lDDT, the La-Proteina pair builders, the
+parallel residual and ProteinMPNN route on the card (no refusal on their requirement inputs), and the pair builders' tcgen05 table gradient
 (``kernels/pair_embed_geom/cuda/sm100/pe_tbl_sm100.cuh``) is bitwise reproducible and CUDA-graph capturable."""
 
 import pytest
@@ -104,8 +104,8 @@ def test_pair_embed_ca_inference_b200(ln_eps, length: int, samples: int) -> None
 
 @pytest.mark.parametrize(("length", "samples"), [(24, 5), (1024, 1), (4100, 5), (8192, 48), (16384, 5), (40000, 1)])
 def test_sampler_cluster_kernels_b200(length: int, samples: int) -> None:
-    """Round 3 (``sampler_ops_sm100.cu``): AugmentNoise / AlignEuler as one thread-block-cluster kernel match the PyTorch path, repeat bitwise;
-    sizes past the cluster contract (40000 atoms) take the H100 chain."""
+    """Round 3 (``sampler_ops_sm100.cu``): AugmentNoise / AlignEuler as one thread-block-cluster kernel match the PyTorch path, repeat
+    bitwise; sizes past the cluster contract (40000 atoms) take the H100 chain."""
     for cls, tol in ((M.AugmentNoise, 1e-3), (M.AlignEuler, 1e-2)):
         m = cls(backend="cuda").cuda()
         g = torch.Generator(device="cuda").manual_seed(length + samples)
@@ -120,8 +120,9 @@ def test_sampler_cluster_kernels_b200(length: int, samples: int) -> None:
 
 @pytest.mark.parametrize(("length", "samples", "dup"), [(1024, 1, 0), (8192, 5, 0), (512, 2, 5), (512, 2, 40)])
 def test_pool_atoms_sort_free_backward_b200(length: int, samples: int, dup: int) -> None:
-    """Round 3: the pooling backward without the sort (row buckets, slots added in slot order) gives the bits of the sorted H100 kernel -- also
-    for rows with more slots than a bucket (``dup``: every index folded onto ``dup`` rows) -- and the forward the bits of the Triton kernel."""
+    """Round 3: the pooling backward without the sort (row buckets, slots added in slot order) gives the bits of the sorted H100 kernel --
+    also for rows with more slots than a bucket (``dup``: every index folded
+    onto ``dup`` rows) -- and the forward the bits of the Triton kernel."""
     from foldjet_engine.kernels.sampler_ops.cuda import ext_sm100
 
     ext = ext_sm100()
@@ -165,7 +166,8 @@ def test_pair_embed_cached_inference_table_b200(cls) -> None:
 
 
 def _pair_step(m, inp, up):
-    """(pair, gradients of the parameters and of the floating leaves that require one) of one training step with the upstream gradient ``up``."""
+    """(pair, gradients of the parameters and of the floating leaves that
+    require one) of one training step with the upstream gradient ``up``."""
     leaves = [*m.parameters(), *(v for v in inp.values() if isinstance(v, torch.Tensor) and v.requires_grad)]
     for t in leaves:
         t.grad = None
@@ -227,9 +229,9 @@ def test_pair_embed_adaln_b200_kernels(monkeypatch, length: int, samples: int, d
 @pytest.mark.parametrize("ln_eps", [None, 1e-5])
 @pytest.mark.parametrize(("length", "samples"), [(128, 1), (384, 1), (100, 3), (33, 2)])
 def test_pair_embed_geom_ca_b200_kernels(monkeypatch, cls, ln_eps, length: int, samples: int) -> None:
-    """Round 3 (``pe_geom_sm100.cuh`` / ``pe_ln_sm100.cuh`` / the decoder forward with codes): against the earlier route, without the LayerNorm
-    the pair and the weight gradient bitwise (the same rows in the same order, the same tcgen05 partials), with it to bf16 rounding; a step
-    repeats bitwise; chains other than 0 exercise the chain row."""
+    """Round 3 (``pe_geom_sm100.cuh`` / ``pe_ln_sm100.cuh`` / the decoder forward with codes): against the earlier route, without the
+    LayerNorm the pair and the weight gradient bitwise (the same rows in the same order, the same tcgen05 partials), with it to bf16
+    rounding; a step repeats bitwise; chains other than 0 exercise the chain row."""
     from foldjet_engine.kernels.pair_embed_geom.cuda import sm100
 
     monkeypatch.setattr(sm100, "SMALL_PAIRS", 0)  # the reference's table gradient on tcgen05 at every size

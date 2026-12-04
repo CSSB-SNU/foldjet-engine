@@ -28,8 +28,9 @@
 using namespace sm90;
 
 #ifndef TA_FB
-#define TA_FB 0          // forward (measured slower, 2026-10-22: more traffic, lower clock under the 700 W cap): the bias staged once per call as fp32 in the score accumulator's register order (stage_bias): a G phase initialises
-                         // its accumulator with 16 LDS.128, no bf16 -> fp32 unpack per logit (~1 instruction per exponential of the issue-bound loop)
+#define TA_FB 0          // forward (measured slower: more traffic, lower clock under the 700 W cap): the bias staged once per call as fp32
+                         // in the score accumulator's register order (stage_bias): a G phase initialises its accumulator with 16 LDS.128,
+                         // no bf16 -> fp32 unpack per logit (~1 instruction per exponential of the issue-bound loop)
 #endif
 #ifndef TA_NKV
 #define TA_NKV (TA_FB ? 3 : 4)   // forward: K | V ring stages (one per (key tile, row)); 3 with the fp32 bias tiles (shared memory)
@@ -44,19 +45,23 @@ using namespace sm90;
 #define TA_PP 0          // forward: consumer ping-pong on the G phase
 #endif
 #ifndef TA_ORDER
-#define TA_ORDER 2       // forward: task order, fastest first: 0 = query tile, head, row group, b; 1 = query tile, row group, head, b (the CTAs running together work on ONE
-                         // head: its bias [S, S] stays L2-resident across the row groups; 0 keeps the four heads of the same K / V rows together); 2 = 1 from S >= TA_ORDER1_MINS
+#define TA_ORDER 2       // forward: task order, fastest first: 0 = query tile, head, row group, b; 1
+                         // = query tile, row group, head, b (the CTAs running together work on ONE
+                         // head: its bias [S, S] stays L2-resident across the row groups; 0 keeps the
+                         // four heads of the same K / V rows together); 2 = 1 from S >= TA_ORDER1_MINS
 #endif
 #ifndef TA_ORDER1_MINS
 #define TA_ORDER1_MINS 2048    // the bias of all heads (4 S^2 x 2 bytes) no longer fits the L2 beside the K / V rows
 #endif
 #ifndef TA_SPEC
-#define TA_SPEC 1        // forward: 1 = speculative offset: after a row's first finite tile no maximum is taken before the exponentials; the tile's row-sum increment
-                         // (from the tensor core) tells afterwards whether the offset must rise, and a tile no raise can repair (a logit more than ~110 log2 units above
-                         // the offset: non-finite sum) goes on a fix list that a second, exact launch (SAFE) recomputes.  0 = the row maximum of every tile (the SAFE form)
+#define TA_SPEC 1        // forward: 1 = speculative offset: after a row's first finite tile no maximum is taken before the exponentials;
+                         // the tile's row-sum increment (from the tensor core) tells afterwards whether the offset must rise, and a tile no
+                         // raise can repair (a logit more than ~110 log2 units above the offset: non-finite sum) goes on a fix list that a
+                         // second, exact launch (SAFE) recomputes.  0 = the row maximum of every tile (the SAFE form)
 #endif
 #ifndef TA_TS
-#define TA_TS 40.f       // TA_SPEC 1: a tile whose row-sum increment exceeds 2^TA_TS raises the row's offset (o, l scaled by the power of two)
+#define TA_TS 40.f       // TA_SPEC 1: a tile whose row-sum increment exceeds 2^TA_TS
+                         // raises the row's offset (o, l scaled by the power of two)
 #endif
 #ifndef TA_SPEC_MINS
 #define TA_SPEC_MINS 512 // TA_SPEC 1 from this sequence length on (below it the second launch costs about what the maximum pass saves)
@@ -75,7 +80,8 @@ constexpr int D = 32, BM = 128, BN = 128, R = 2, NKV = TA_NKV, NB = TA_NB;
 constexpr int QT = BM * D;                                 // Q tile [128 q][32], 64B swizzle (8 KiB)
 constexpr int KVT = BN * D;                                // K or V tile [128 k][32], 64B swizzle (8 KiB)
 constexpr int STG = 3 * KVT;                               // a K | V stage: K, V, ones (24 KiB)
-constexpr int BT = BM * BN;                                // bias tile: bf16 [2 key halves][128 q][64], 128B swizzle (32 KiB), or fp32 in register order (TA_FB, 64 KiB)
+constexpr int BT = BM * BN;                                // bias tile: bf16 [2 key halves][128 q][64], 128B swizzle
+                                                           // (32 KiB), or fp32 in register order (TA_FB, 64 KiB)
 constexpr int BTB = BT * (TA_FB ? 4 : 2);                 // its bytes
 constexpr int THREADS = 384;
 constexpr int SMEM = 1024 + NB * BTB + (R * QT + NKV * STG) * 2 + 256;
@@ -100,21 +106,27 @@ __device__ unsigned g_trace[2][256][8];
 #else
 #define TRACE(k) do {} while (0)
 #endif
-template <bool SPEC, bool ORD1>      // ORD1: the task order of TA_ORDER (query tile, row group, head); SPEC: the speculative offset (fix list written to FIX); else the exact form (row maximum of every tile), which with FIX set runs the tasks of that list (static schedule)
+template <bool SPEC, bool ORD1>      // ORD1: the task order of TA_ORDER (query tile, row group, head); SPEC: the
+                                     // speculative offset (fix list written to FIX); else the exact form (row maximum
+                                     // of every tile), which with FIX set runs the tasks of that list (static schedule)
 __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     int N, int H, int S, int ntasks, float scl,          // scl = scale * log2(e)
-    const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] bf16 (rows may sit at a wider stride), box (32, 128), 64B swizzle
+    const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] bf16 (rows may sit at a
+                                                         // wider stride), box (32, 128), 64B swizzle
     const __grid_constant__ CUtensorMap kmap,
     const __grid_constant__ CUtensorMap vmap,
     const __grid_constant__ CUtensorMap bmap,            // sbias [B*H*S][S] bf16, box (64, 128), 128B swizzle
-    const float* __restrict__ FB,                        // TA_FB: the staged bias [B H][S / 128][S / 128][2][16][128][4] fp32 (stage_bias), else unused
+    const float* __restrict__ FB,                        // TA_FB: the staged bias [B H][S / 128][S /
+                                                         // 128][2][16][128][4] fp32 (stage_bias), else unused
     __nv_bfloat16* __restrict__ OUT,                     // [B*N*S][H*32] contiguous, or nullptr (only U is wanted)
     float* __restrict__ LSE,                             // [B, N, H, S] base-2 log-sum-exp for the backward, or nullptr
     int* __restrict__ FLAGS,
-    const __nv_bfloat16* __restrict__ GATE,              // optional gate g (rows at stride ldg, columns h * 32 + c): U = sigmoid(g) o bf16(O), or nullptr
+    const __nv_bfloat16* __restrict__ GATE,              // optional gate g (rows at stride ldg, columns h
+                                                         // * 32 + c): U = sigmoid(g) o bf16(O), or nullptr
     __nv_bfloat16* __restrict__ U, long ldg,             // [B*N*S][H*32] contiguous
     int* __restrict__ SCHED,                             // zeroed task counter (dynamic schedule, see TA_DYN), or nullptr: static
-    int* __restrict__ FIX) {                             // fix list: FIX[0] = count (zeroed), FIX[1..] = task ids (written by the speculative form, read by SAFE)
+    int* __restrict__ FIX) {                             // fix list: FIX[0] = count (zeroed), FIX[1..] = task
+                                                         // ids (written by the speculative form, read by SAFE)
   const bool LISTM = !SPEC && FIX != nullptr;
   const int nt = LISTM ? *reinterpret_cast<volatile int*>(FIX) : ntasks;
   if (LISTM && blockIdx.x == 0 && threadIdx.x == 0 && nt > 0) atomicAdd(FLAGS + 1, nt);     // telemetry: tasks the exact launch recomputed
@@ -123,7 +135,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
   // shared layout: bias ring [NB][BT] | Q [R][QT] | K | V ring [NKV][K | V | ones] | barriers
   const uint32_t sB = sa(smb), sQ = sB + NB * BTB, sKV = sQ + R * QT * 2, bar0 = sKV + NKV * STG * 2;
-  const uint32_t qf = bar0, qe = bar0 + 8;                  // the task's Q tiles landed / count 8: every consumer warp holds its Q fragments
+  const uint32_t qf = bar0, qe = bar0 + 8;                  // the task's Q tiles landed / count 8:
+                                                            // every consumer warp holds its Q fragments
   auto kvf = [&](int s) { return bar0 + 16 + 8 * s; };     // [NKV]
   auto kve = [&](int s) { return bar0 + 16 + 8 * (NKV + s); };                // count 8: the stage's MMAs retired in every consumer warp
   auto bfu = [&](int s) { return bar0 + 16 + 8 * (2 * NKV + s); };            // [NB]
@@ -205,7 +218,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   const int lrow = qrow + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   const uint32_t qlane = sQ + lrow * D * 2, blane = sB + lrow * 128;
 #if TA_DOFF
-  const uint64_t kd0 = desc_k64(sKV), vd0 = desc_mn64(sKV + KVT * 2, KVT * 2);   // built once: a wgmma operand costs one 32-bit add (desc_off)
+  const uint64_t kd0 = desc_k64(sKV), vd0 = desc_mn64(sKV + KVT * 2, KVT * 2);   // built once: a wgmma operand
+                                                                                 // costs one 32-bit add (desc_off)
 #endif
 #if TA_PP
   const int mytasks = (int)blockIdx.x < nt ? (nt - 1 - (int)blockIdx.x) / (int)gridDim.x + 1 : 0;
@@ -216,7 +230,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   int gst = 0, gph = 0, bs = 0, bph = 0, xst = 0, bad = 0, xs = 0;
   uint32_t qa[R][2][4];
   float o[R][20], m[R][2];
-  float lprev[R][2];                                   // the row sums before the tile in flight (the increment test of the speculative offset)
+  float lprev[R][2];                                   // the row sums before the tile in flight (the
+                                                       // increment test of the speculative offset)
   int ovf = 0;                                      // this task: a tile the speculative offset could not absorb
   float s[64];                                      // the score accumulator, then the sub-step's probabilities (fp32)
   uint32_t p[32];                                   // the previous sub-step's P (bf16 pairs): the A fragment of its PV GEMM
@@ -225,7 +240,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     TRACE(0);
     if (r == 0) wait(bfu(bs), bph);
 #if TA_FB
-    {                                              // the staged tile holds this thread's 64 accumulator values as 16 float4, warpgroup-contiguous
+    {                                              // the staged tile holds this thread's 64 accumulator
+                                                   // values as 16 float4, warpgroup-contiguous
       const uint32_t base = sB + bs * BTB + ((w * 16) * 128 + T) * 16;
 #pragma unroll
       for (int e4 = 0; e4 < 16; ++e4) {
@@ -294,7 +310,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   // accumulators o[r] are idle here (the PV in flight belongs to the other pair row), so a rescale is a plain multiply of o[r] and l_r.
   auto X = [&](int j, int r) {
     TRACE(5);
-    if (!SPEC || __any_sync(0xffffffffu, !(m[r][0] > -INFINITY) | !(m[r][1] > -INFINITY)))      // speculative form: the tile's maximum only for a row without a finite logit yet
+    if (!SPEC || __any_sync(0xffffffffu, !(m[r][0] > -INFINITY) | !(m[r][1] > -INFINITY)))      // speculative form: the tile's maximum only
+                                                                                                // for a row without a finite logit yet
     {
     float m0 = fmaxf(s[0], s[1]), m1 = fmaxf(s[2], s[3]);
 #pragma unroll
@@ -328,9 +345,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     TRACE(7);
     ++xs;
   };
-  // after the PV of a tile of row rr retired: its row-sum increment is at least its largest probability; a tile that exceeded the offset by more than
-  // TA_TS log2 units raises it by the power of two that brings the increment back to about 1 (o and l scaled exactly); a non-finite sum (a logit more
-  // than ~110 units above the offset) cannot be repaired here: the task goes on the fix list
+  // after the PV of a tile of row rr retired: its row-sum increment is at least its largest probability; a tile that exceeded the offset by
+  // more than TA_TS log2 units raises it by the power of two that brings the increment back to about 1 (o and l scaled exactly); a
+  // non-finite sum (a logit more than ~110 units above the offset) cannot be repaired here: the task goes on the fix list
   auto check = [&](int rr) {
     const float i0 = o[rr][16] - lprev[rr][0], i1 = o[rr][18] - lprev[rr][1];
     const float lim = exp2f(TA_TS), lov = exp2f(TA_TOVF);
@@ -479,9 +496,11 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
         }
       }
     }
-    if (SPEC && !TA_NOLIST) {                      // a tile the speculative offset could not absorb: the task goes on the fix list (the exact launch recomputes it)
-      // every consumer warp adds 1 (+256 when one of its lanes overflowed) to a shared-memory counter per task parity; the warp that brings it to 8 pushes the
-      // task once and resets the counter (no warp waits: the others are at most a tile behind, so a counter is not reused before it was reset)
+    if (SPEC && !TA_NOLIST) {                      // a tile the speculative offset could not absorb: the task
+                                                   // goes on the fix list (the exact launch recomputes it)
+      // every consumer warp adds 1 (+256 when one of its lanes overflowed) to a shared-memory counter per task parity; the warp that brings
+      // it to 8 pushes the task once and resets the counter (no warp waits: the others are at most a tile behind, so a counter is not
+      // reused before it was reset)
       volatile int* cnt = reinterpret_cast<volatile int*>(smb + (bar0 - sB) + 244 + 4 * (lt & 1));
       const int mine = __any_sync(0xffffffffu, ovf) ? 256 : 0;
       if (lane == 0) {
@@ -496,9 +515,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   if (bad) atomicAdd(FLAGS, 1);
 }
 
-// TA_FB: the bias of a call in the score accumulator's register order. Per (b h, query tile, key tile) a contiguous [2][16][128][4] fp32 block:
-// consumer warpgroup w, float4 e4, thread T, element sub hold the m64n128 accumulator element s[4 e4 + sub] of thread T of warpgroup w --
-// row 64 w + 16 (T / 32) + (T % 32) / 4 + 8 (sub / 2), column 8 e4 + 2 (T % 4) + sub % 2 -- so a thread's 16 LDS.128 of one e4 are 512
+// TA_FB: the bias of a call in the score accumulator's register order. Per (b h, query tile, key tile) a contiguous [2][16][128][4] fp32
+// block: consumer warpgroup w, float4 e4, thread T, element sub hold the m64n128 accumulator element s[4 e4 + sub] of thread T of warpgroup
+// w -- row 64 w + 16 (T / 32) + (T % 32) / 4 + 8 (sub / 2), column 8 e4 + 2 (T % 4) + sub % 2 -- so a thread's 16 LDS.128 of one e4 are 512
 // contiguous bytes per warp (no bank conflict). One thread per float4: the writes are contiguous.
 __global__ void __launch_bounds__(256) stage_bias(const __nv_bfloat16* __restrict__ SB, float* __restrict__ FB, int S, long n4) {
   const int QTILES = S / BM, NKT = S / BN;
@@ -526,8 +545,10 @@ torch::Tensor& flags_for(const torch::Device& dev) {
 
 // q, k, v [B, N, S, H, 32] bf16 (the projection layout: row (b, n, s) holds all heads; rows may sit at a common wider stride);
 // sbias bf16 [B, H, S, S] contiguous = bias / scale (masked keys -inf); S % 128 == 0.
-// -> (out [B, N, S, H, 32] bf16 contiguous, lse fp32 [B, N, H, S] base 2 (empty unless want_lse), flags int32 [2], per-device counters accumulated over
-//     every call: [0] rows whose sum left (0, 3e38) -- a row with every key masked --, [1] tasks (128 queries x 2 pair rows of a head) that the
+// -> (out [B, N, S, H, 32] bf16 contiguous, lse fp32 [B, N, H, S] base 2 (empty
+// unless want_lse), flags int32 [2], per-device counters accumulated over
+//     every call: [0] rows whose sum left (0, 3e38) -- a row with every key masked --, [1] tasks (128 queries x 2 pair rows of a head) that
+//     the
 //     speculative softmax offset could not absorb and the exact launch recomputed (TA_SPEC))
 std::vector<torch::Tensor> triattn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor sbias, double scale, bool want_lse,
                                        c10::optional<torch::Tensor> gate, bool want_out) {
@@ -568,8 +589,9 @@ std::vector<torch::Tensor> triattn_fwd(torch::Tensor q, torch::Tensor k, torch::
   // the dynamic schedule's counter (a zeroed int per call); a launch of a few tasks per CTA keeps the static one
   const bool dyn = TA_DYN && !TA_PP && ntasks >= 16L * grid;
   auto sched = torch::zeros({dyn ? 1 : 0}, q.options().dtype(torch::kInt32));
-  // speculative offset (TA_SPEC): the tasks whose tiles it could not absorb (a logit ~110 log2 units above the row's offset) are listed by the
-  // first launch, and a second, exact launch (row maximum of every tile) recomputes them; an empty list costs the second launch's start and exit
+  // speculative offset (TA_SPEC): the tasks whose tiles it could not absorb (a logit ~110 log2 units above the row's offset) are listed by
+  // the first launch, and a second, exact launch (row maximum of every tile) recomputes them; an empty list costs the second launch's start
+  // and exit
   const bool spec = TA_SPEC == 1 && S >= TA_SPEC_MINS;
   auto fix = torch::empty({spec ? 1 + ntasks : 0}, q.options().dtype(torch::kInt32));
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();

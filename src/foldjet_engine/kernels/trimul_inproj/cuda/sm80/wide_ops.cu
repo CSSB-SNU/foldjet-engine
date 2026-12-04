@@ -1,5 +1,6 @@
-// wide_ops.cu -- torch bindings of the A100 "wide" TriMul kernels (any width D = 64 / 128 / 256 / 384, either direction), on the current CUDA stream.
-// bf16 tensors run the bf16 kernels, fp32 tensors the TF32 ones (wide_gemm32.cuh / wide_k32.cuh); the row kernels are templates over the element type.
+// wide_ops.cu -- torch bindings of the A100 "wide" TriMul kernels (any width D = 64 / 128 / 256 / 384, either direction), on the current
+// CUDA stream. bf16 tensors run the bf16 kernels, fp32 tensors the TF32 ones (wide_gemm32.cuh / wide_k32.cuh); the row kernels are
+// templates over the element type.
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include <climits>
@@ -40,8 +41,8 @@ template <class E> int rows_per_pass(int D) { const int g = D / E::VEC, lpr = g 
 
 }  // namespace
 
-// ------------------------------------------------------------------------------------------------------------------------------------ statistics
-// z [T, D] -> st [T, 2] fp32 (mean, rstd)
+// ------------------------------------------------------------------------------------------------------------------------------------
+// statistics z [T, D] -> st [T, 2] fp32 (mean, rstd)
 template <class E>
 void stats_rows_t(torch::Tensor z, torch::Tensor st, double eps) {
   const int T = (int)z.size(0), D = (int)z.size(1);
@@ -63,7 +64,8 @@ template <class E>
 void stats_cm_t(torch::Tensor x, torch::Tensor st, double eps) {
   const int H = (int)x.size(0), M = (int)x.size(1);
   constexpr int V = E::VEC;                                       // 16-byte vectors: 8 bf16 / 4 fp32 tokens per lane
-  constexpr int TPL4 = 4 / E::BYTES;                              // the 4-byte variant (2 bf16 / 1 fp32 tokens per lane), for short sequences
+  constexpr int TPL4 = 4 / E::BYTES;                              // the 4-byte variant (2 bf16 / 1 fp32
+                                                                  // tokens per lane), for short sequences
   const bool wide = M % (32 * V) == 0 && M / (32 * V) >= 2 * num_sms();
   float2* o = mf2(st);
 #define CM(HH) if (H == HH) { if (wide) a100::ln_stats_cm_kernel<HH, V, E><<<M / (32 * V), 256, 0, stream()>>>(cp<E>(x), o, M, (float)eps); \
@@ -79,8 +81,9 @@ void stats_cm(torch::Tensor x, torch::Tensor st, double eps) {
   if (is_f32(x)) stats_cm_t<a100::F32>(x, st, eps); else stats_cm_t<a100::Bf16>(x, st, eps);
 }
 
-// -------------------------------------------------------------------------------------------------------------------------------------- weight packs
-// wl, wlg, wr, wrg [Hs, D] (any strides), wg [D, D], wo [D, Hc]; gi, bi [D], go, bo [Hc] fp32; wdx / spx: the training outputs (empty = inference)
+// --------------------------------------------------------------------------------------------------------------------------------------
+// weight packs wl, wlg, wr, wrg [Hs, D] (any strides), wg [D, D], wo [D, Hc]; gi, bi [D], go, bo [Hc] fp32; wdx / spx: the training outputs
+// (empty = inference)
 template <class E>
 void wpack_t(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor wrg, torch::Tensor wg, torch::Tensor wo, torch::Tensor gi,
              torch::Tensor bi, torch::Tensor go, torch::Tensor bo, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, torch::Tensor wo3,
@@ -115,13 +118,14 @@ void wpack(torch::Tensor wl, torch::Tensor wlg, torch::Tensor wr, torch::Tensor 
   for (auto* t : {&wl, &wlg, &wr, &wrg}) TORCH_CHECK(t->dim() == 2 && t->sizes() == wl.sizes() && t->scalar_type() == dt, "wpack: front weights [Hs, D] of one dtype");
   for (auto* t : {&wg, &wo}) TORCH_CHECK(t->is_contiguous() && t->scalar_type() == dt, "wpack: weights of the same dtype");
   for (auto* t : {&gi, &bi, &go, &bo}) TORCH_CHECK(t->is_contiguous() && t->scalar_type() == at::kFloat, "wpack: fp32 LayerNorm affine");
-  // the folded outputs carry the activations' dtype; fp32 weights under bf16 outputs are fp32 masters, rounded inside the kernel (no cast kernels per call)
+  // the folded outputs carry the activations' dtype; fp32 weights under bf16
+  // outputs are fp32 masters, rounded inside the kernel (no cast kernels per call)
   TORCH_CHECK(is_f32(w1) == is_f32(wl) || is_f32(wl), "wpack: bf16 weights under fp32 outputs");
   if (is_f32(w1)) wpack_t<a100::F32>(wl, wlg, wr, wrg, wg, wo, gi, bi, go, bo, w1, vs, vb, wo3, so, eo, wg3, sg, eg, wdx, spx);
   else wpack_t<a100::Bf16>(wl, wlg, wr, wrg, wg, wo, gi, bi, go, bo, w1, vs, vb, wo3, so, eo, wg3, sg, eg, wdx, spx);
 }
 
-// --------------------------------------------------------------------------------------------------------------------------------------------- k1w
+// ------------------------------------------------------------------------------------------------------------------------------------  k1w
 // D64 persistent front: grid = the resident CTAs (one occupancy query and smem attribute per HS instantiation)
 static int g_k3w64 = 1;   // A / B knob: 0 = the BN 128 CTA for D 128 (A / B knob)
 void k3w64_set(int64_t v) { g_k3w64 = (int)v; }
@@ -145,7 +149,8 @@ void launch_k1w64_nz(const a100::K1wParams& p) {
 template <int HS>
 void launch_k1w64(const a100::K1wParams& p) {
 #ifdef MWE_SM120
-  // RTX 5090 (100 KB of shared memory an SM): the two-buffer form (66 KB) is one CTA an SM; the one-buffer form (49 KB) is two, so the epilogue of one runs under the other's MMAs
+  // RTX 5090 (100 KB of shared memory an SM): the two-buffer form (66 KB) is one CTA an SM;
+  // the one-buffer form (49 KB) is two, so the epilogue of one runs under the other's MMAs
   const int nz = g_k1nz > 0 ? g_k1nz : 1;
 #else
   const int nz = g_k1nz > 0 ? g_k1nz : 2;
@@ -153,8 +158,10 @@ void launch_k1w64(const a100::K1wParams& p) {
   if (nz == 1) launch_k1w64_nz<HS, 1>(p); else launch_k1w64_nz<HS, 2>(p);
 }
 
-// D64 front, one CTA per token tile with all packed rows (k1t_kernel): -1 = the measured rule (hidden 128; hidden 64 from L 640 and wherever the planes are
-// transposed: A100 2026-11-14, 1-7 % faster than k1w64 from L 640, within noise or slower at L 128 - 512), 0 = k1w64 everywhere, 1 = k1t at both widths, 3 = k1t with 3 ring slots at hidden 128 (A/B knob)
+// D64 front, one CTA per token tile with all packed rows (k1t_kernel): -1 = the
+// measured rule (hidden 128; hidden 64 from L 640 and wherever the planes are
+// transposed: A100 1-7 % faster than k1w64 from L 640, within noise or slower at L 128 - 512), 0
+// = k1w64 everywhere, 1 = k1t at both widths, 3 = k1t with 3 ring slots at hidden 128 (A/B knob)
 static int g_k1t = -1;
 void k1t_set(int64_t v) { g_k1t = (int)v; }
 template <int HS, int ST = 2>
@@ -165,8 +172,9 @@ void launch_k1t(const a100::K1wParams& p) {
   a100::k1t_kernel<HS, ST><<<p.T / 128, C::NTHR, C::SMEM + (g_pad ? 4096 : 0), stream()>>>(p);
 }
 
-// z [T, D], w1 [4 Hs, D], vs / vb [4 Hs], st [T, 2], mask [L] uint8 or empty -> planes [2 Hs, T].  fuse (bf16, D <= 128): st is an OUTPUT, the kernel computes (mean, rstd) of the rows
-// itself (eps); otherwise st holds ln_stats_rows' result.  tr (bf16 D64 fused): plane (r, c) holds token (c, r) (k1t / k1w64 read the input rows transposed)
+// z [T, D], w1 [4 Hs, D], vs / vb [4 Hs], st [T, 2], mask [L] uint8 or empty -> planes [2 Hs, T].  fuse (bf16, D <= 128): st is an OUTPUT,
+// the kernel computes (mean, rstd) of the rows itself (eps); otherwise st holds ln_stats_rows' result.  tr (bf16 D64 fused): plane (r, c)
+// holds token (c, r) (k1t / k1w64 read the input rows transposed)
 template <bool ROW_MASK>
 void k1w(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, torch::Tensor st, torch::Tensor mask, torch::Tensor planes, int64_t L, double eps, bool fuse, bool tr) {
   const int T = (int)z.size(0), D = (int)z.size(1), ncol = (int)w1.size(0);
@@ -198,14 +206,16 @@ void k1w(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, 
     return;
   }
 #ifdef MWE_SM120
-  // RTX 5090: up to L 256 hidden 128 has 128 / 512 token tiles for 170 SMs (one or three 4-warp CTAs an SM) and k1t's one weight walk per tile cannot fill the
-  // card: k1w64's two column groups run the kernel 1.4x faster at L 128 and 1.2x at L 256 (2026-11-19); from L 384 k1t is 1-2 % ahead
+  // RTX 5090: up to L 256 hidden 128 has 128 / 512 token tiles for 170 SMs (one or
+  // three 4-warp CTAs an SM) and k1t's one weight walk per tile cannot fill the
+  // card: k1w64's two column groups run the kernel 1.4x faster at L 128 and 1.2x at L 256; from L 384 k1t is 1-2 % ahead
   const bool k1t_small = ROW_MASK && ncol == 512 && L <= 256;   // inference only (k1w_row_mask): the training front is not re-measured
 #else
   const bool k1t_small = false;
 #endif
   if (fuse && D == 64 && (ncol == 256 || ncol == 512)) {   // D64: the persistent variant (same planes and statistics, bit for bit)
-    if (g_k1t > 0 || (g_k1t < 0 && !k1t_small && (tr || ncol == 512 || L >= 640))) {   // one CTA per tile with all packed rows (bit-identical to k1w64; transposed planes always)
+    if (g_k1t > 0 || (g_k1t < 0 && !k1t_small && (tr || ncol == 512 || L >= 640))) {   // one CTA per tile with all packed rows
+                                                                                       // (bit-identical to k1w64; transposed planes always)
       if (ncol == 256) launch_k1t<64>(p); else if (g_k1t == 3 || (g_k1t < 0 && L >= 1536)) launch_k1t<128, 3>(p);   // 3 ring slots from L 1536 (measured -2..-6 % of the kernel at L 2048)
       else launch_k1t<128>(p);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -217,7 +227,8 @@ void k1w(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, 
   }
   static bool set = false;
   static bool set1 = false;
-  if (fuse && D > 32 * a100::K1wTile::ST) {     // statistics accumulated while the stages go by (the ring does not hold the whole K: D <= 384)
+  if (fuse && D > 32 * a100::K1wTile::ST) {     // statistics accumulated while the stages go by
+                                                // (the ring does not hold the whole K: D <= 384)
     static bool set_in = false;
     if (!set_in) { set_smem(a100::k1w_kernel<true, false, true>, a100::K1W_STATS_SMEM); set_in = true; }
     a100::k1w_kernel<true, false, true><<<(T / 128) * (ncol / 128), 128, a100::K1W_STATS_SMEM, stream()>>>(p);
@@ -231,7 +242,8 @@ void k1w(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, 
 }
 
 #ifdef MWE_SM120  // the e4m3 conversions of E8 (cvt .e4m3x2) need sm_89+: the sm_80 (A100) build has no k1w8
-// E8 (opt-in, RTX 5090 inference): the in-kernel-statistics front of k1w with e4m3 planes: planes8 [2 Hs, T] uint8, qinv [2] float (1 / scale of a, b), peak [2] int32 (bits of max scaled |value|, zeroed by the caller)
+// E8 (opt-in, RTX 5090 inference): the in-kernel-statistics front of k1w with e4m3 planes: planes8 [2 Hs, T]
+// uint8, qinv [2] float (1 / scale of a, b), peak [2] int32 (bits of max scaled |value|, zeroed by the caller)
 void k1w8(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, torch::Tensor st, torch::Tensor mask, torch::Tensor planes8, int64_t L, double eps, torch::Tensor qinv, torch::Tensor peak, int64_t direction, bool fuse) {
   const int T = (int)z.size(0), D = (int)z.size(1), ncol = (int)w1.size(0);
   TORCH_CHECK(!is_f32(z) && T % 128 == 0 && D % 32 == 0 && (!fuse || (D > 32 * a100::K1wTile::ST && D <= 384)) && ncol % 256 == 0 && planes8.size(0) == ncol / 2 && planes8.size(1) == T &&
@@ -251,8 +263,10 @@ void k1w8(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb,
 }
 #endif
 
-// D256 bf16 inference front (k1tw_kernel): z [T, 256], w1 [4 Hs, 256], vs / vb, mask [L] uint8 or empty -> planes [2 Hs, T] and the input statistics st [T, 2] (an OUTPUT).
-// tr: the planes hold the transposed tokens (plane (r, c) = token (c, r); needs L % 128 == 0).  The weight ring has 4 slots (two CTAs per SM; 3 measured 0-2 % slower).
+// D256 bf16 inference front (k1tw_kernel): z [T, 256], w1 [4 Hs, 256], vs / vb, mask [L]
+// uint8 or empty -> planes [2 Hs, T] and the input statistics st [T, 2] (an OUTPUT).
+// tr: the planes hold the transposed tokens (plane (r, c) = token (c, r); needs L %
+// 128 == 0).  The weight ring has 4 slots (two CTAs per SM; 3 measured 0-2 % slower).
 template <int ST, bool TR>
 void launch_k1tw(const a100::K1wParams& p) {
   using C = a100::K1tw<ST>;
@@ -273,7 +287,7 @@ void k1tw(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb,
   if (tr) launch_k1tw<4, true>(p); else launch_k1tw<4, false>(p);
 }
 
-// --------------------------------------------------------------------------------------------------------------------------------------------- k3w
+// ------------------------------------------------------------------------------------------------------------------------------------  k3w
 template <int BN>
 void launch_k3w(const a100::K3wParams& p, bool fuse) {
   static bool set = false;
@@ -305,8 +319,9 @@ void launch_k3s(const a100::K3wParams& p) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// x [Hc, T], z [T, D], wo3 [D, Hc], wg3 [D, D], fold vectors [D], sto / sti [T, 2], ds [L, D] or empty -> out [T, D]; ps / gs [T, D] (training saves) or empty.  fuse (bf16, Hc <= 128 and
-// D <= 128: one CTA per token tile): sto is an OUTPUT, the kernel computes LayerNorm_out's (mean, rstd) of X itself (eps)
+// x [Hc, T], z [T, D], wo3 [D, Hc], wg3 [D, D], fold vectors [D], sto / sti [T, 2], ds [L, D] or empty -> out [T, D]; ps / gs [T, D]
+// (training saves) or empty.  fuse (bf16, Hc <= 128 and D <= 128: one CTA per token tile): sto is an OUTPUT, the kernel computes
+// LayerNorm_out's (mean, rstd) of X itself (eps)
 template <bool TUNED>
 void k3w(torch::Tensor x, torch::Tensor z, torch::Tensor wo3, torch::Tensor wg3, torch::Tensor so, torch::Tensor eo, torch::Tensor sg, torch::Tensor eg,
          torch::Tensor sto, torch::Tensor sti, torch::Tensor ds, torch::Tensor out, torch::Tensor ps, torch::Tensor gs, int64_t L, double eps, bool fuse) {
@@ -332,9 +347,9 @@ void k3w(torch::Tensor x, torch::Tensor z, torch::Tensor wo3, torch::Tensor wg3,
   p.ps = ps.numel() ? mbf(ps) : nullptr; p.gs = gs.numel() ? mbf(gs) : nullptr;
   p.T = T; p.D = D; p.Hc = Hc; p.L = (int)L;
 #ifdef MWE_SM120
-  // RTX 5090: BN 64 at two CTAs per SM (48 KB ring each in the 100 KB of an SM) unless the statistics are fused (they need the whole X in a 4-stage BN 128 ring):
-  // the epilogue of one CTA runs under the other one's mainloop -- 2-5 % faster whole-module at D 128 bidirectional .. 512 (one CTA per SM at BN 128: 128
-  // accumulator registers per thread), 2026-11-13
+  // RTX 5090: BN 64 at two CTAs per SM (48 KB ring each in the 100 KB of an SM) unless the statistics are fused (they need the whole X in a
+  // 4-stage BN 128 ring): the epilogue of one CTA runs under the other one's mainloop -- 2-5 % faster whole-module at D 128 bidirectional
+  // .. 512 (one CTA per SM at BN 128: 128 accumulator registers per thread),
   if (!fuse) { launch_k3w<64>(p, fuse); return; }
 #endif
   if (TUNED && D == 512 && !fuse && !ps.numel()) {
@@ -348,8 +363,8 @@ void k3w(torch::Tensor x, torch::Tensor z, torch::Tensor wo3, torch::Tensor wg3,
     return;
   }
 #ifdef MWE_SM120
-  // RTX 5090, hidden 128 at L 128 (16384 tokens): the 128-token ZPRE form of k3w is 1.8 us (16 %) faster than the 64-token k3s (256 CTAs of one stage); equal from L 256;
-  // hidden 64 keeps k3s (the ZPRE form is 2 us slower there; kernel / module, 2026-11-19)
+  // RTX 5090, hidden 128 at L 128 (16384 tokens): the 128-token ZPRE form of k3w is 1.8 us (16 %) faster than the 64-token k3s (256 CTAs of
+  // one stage); equal from L 256; hidden 64 keeps k3s (the ZPRE form is 2 us slower there; kernel / module)
   const bool k3s_on = g_k3s && !(Hc == 128 && T <= 128 * 128);
 #else
   const bool k3s_on = g_k3s;
@@ -360,8 +375,8 @@ void k3w(torch::Tensor x, torch::Tensor z, torch::Tensor wo3, torch::Tensor wg3,
     return;
   }
   if (TUNED && D == 64 && fuse && !ps.numel()) {
-    // D64 inference with in-kernel statistics: the gate GEMM's z tile and weights are issued before the output projection runs and the residual reads z from
-    // that resident tile (k3w_kernel ZPRE): the same MMAs and epilogue arithmetic, bit-identical outputs.
+    // D64 inference with in-kernel statistics: the gate GEMM's z tile and weights are issued before the output projection runs and the
+    // residual reads z from that resident tile (k3w_kernel ZPRE): the same MMAs and epilogue arithmetic, bit-identical outputs.
     using Cfg = a100::K3wCfg<64>;
     static bool set = false;
     if (!set) { set_smem(a100::k3w_kernel<64, true, 4, true>, Cfg::SMEM_Z); set = true; }
@@ -370,8 +385,9 @@ void k3w(torch::Tensor x, torch::Tensor z, torch::Tensor wo3, torch::Tensor wg3,
     return;
   }
 #ifdef MWE_SM120
-  // RTX 5090, D 128 inference with in-kernel statistics (Hc <= 128): two BN 64 CTAs per token tile (the statistics computed twice, equal bits) instead of one BN 128 CTA: 50176 B
-  // a CTA, two an SM (the BN 128 CTA is 67 KB, one an SM: its prologue and epilogue idled the card)
+  // RTX 5090, D 128 inference with in-kernel statistics (Hc <= 128): two BN 64 CTAs per token tile (the statistics computed twice, equal
+  // bits) instead of one BN 128 CTA: 50176 B a CTA, two an SM (the BN 128 CTA is 67 KB, one an SM: its prologue and epilogue idled the
+  // card)
   if (TUNED && fuse && D == 128 && !ps.numel() && g_k3w64) {
     using Cfg = a100::K3wCfg<64, 4, true>;
     static bool set = false;
@@ -384,8 +400,9 @@ void k3w(torch::Tensor x, torch::Tensor z, torch::Tensor wo3, torch::Tensor wg3,
   if (D % 128 == 0) launch_k3w<128>(p, fuse); else launch_k3w<64>(p, fuse);
 }
 
-// ------------------------------------------------------------------------------------------------------------------------------------ backward bindings
-// grid of the blocks that write one row of per-block partials each (gate_bwd, lnin_bwd): a fixed function of the card, so replays are bit-identical
+// ------------------------------------------------------------------------------------------------------------------------------------
+// backward bindings grid of the blocks that write one row of per-block partials each (gate_bwd, lnin_bwd): a fixed function of the card, so
+// replays are bit-identical
 int64_t gate_bwd_blocks(int64_t T, int64_t D, bool f32) {
   const int rpp = f32 ? rows_per_pass<a100::F32>((int)D) : rows_per_pass<a100::Bf16>((int)D);
   return std::max<int64_t>(1, std::min<int64_t>((T + rpp - 1) / rpp, 4 * num_sms()));
@@ -408,7 +425,8 @@ void gate_bwd_t(torch::Tensor dy, torch::Tensor ps, torch::Tensor gs, torch::Ten
 #undef GB
   TORCH_CHECK(false, "gate_bwd: unsupported width ", D);
 }
-// dy, ps, gs [T, D]; ds [L, D] or empty; spx, epx [D] fp32; sto [T, 2] -> dpr [T, D]; dg into dcat[:, col0 : col0 + D] (row stride dcat.stride(0)); s12 [T, 2]; part [blocks, 2 D]
+// dy, ps, gs [T, D]; ds [L, D] or empty; spx, epx [D] fp32; sto [T, 2] -> dpr [T, D]; dg
+// into dcat[:, col0 : col0 + D] (row stride dcat.stride(0)); s12 [T, 2]; part [blocks, 2 D]
 void gate_bwd(torch::Tensor dy, torch::Tensor ps, torch::Tensor gs, torch::Tensor ds, torch::Tensor spx, torch::Tensor epx, torch::Tensor sto, torch::Tensor dpr,
               torch::Tensor dcat, int64_t col0, torch::Tensor s12, torch::Tensor part, int64_t L) {
   const int T = (int)dy.size(0), D = (int)dy.size(1);

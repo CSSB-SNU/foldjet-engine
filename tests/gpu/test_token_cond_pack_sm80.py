@@ -1,8 +1,10 @@
-"""A100: the token DiT block's six conditioning projections as two small GEMMs on the distinct conditioning rows (``kernels/integrations/token_cond_sm80``).
+"""A100: the token DiT block's six conditioning projections as two small GEMMs on the distinct conditioning rows
+(``kernels/integrations/token_cond_sm80``).
 
-A sampler step gives every block the same conditioning rows for all of its samples (``cond`` expanded over the samples, stride 0). The pack must (a) engage for that call and not
-for a per-sample conditioning-free fp32 / training call, (b) stay as close to the fp32 PyTorch block as the unpacked sm_80 path does (the LayerNorm weight is folded into the bf16
-projection weights: another rounding of the same size), (c) be keyed on the weights (an in-place weight change is read).
+A sampler step gives every block the same conditioning rows for all of its samples (``cond`` expanded over the samples, stride 0). The pack
+must (a) engage for that call and not for a per-sample conditioning-free fp32 / training call, (b) stay as close to the fp32 PyTorch block
+as the unpacked sm_80 path does (the LayerNorm weight is folded into the bf16 projection weights: another rounding of the same size), (c) be
+keyed on the weights (an in-place weight change is read).
 """
 
 from __future__ import annotations

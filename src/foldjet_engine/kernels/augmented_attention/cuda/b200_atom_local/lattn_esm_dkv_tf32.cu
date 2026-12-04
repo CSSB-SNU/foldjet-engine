@@ -1,21 +1,22 @@
 // lattn_esm_dkv_tf32.cu — dK and dV of ESMFold2's atom attention for the fp32 path, tcgen05 kind::tf32 (sm_100a): the fp32 twin of
 // lattn_esm_dkv.cu.
 //
-//   P^T = exp2(S^T c + bias2 - LSE)   dS^T = P^T (dP^T - D)   dV = P^T dO   dK = dS^T Q / sqrt(32)        (fp32 into dkv[row, 128 / 256 + ..])
+//   P^T = exp2(S^T c + bias2 - LSE)   dS^T = P^T (dP^T - D)   dV = P^T dO   dK = dS^T Q / sqrt(32)
+//     (fp32 into dkv[row, 128 / 256 + ..])
 //
-// A CTA owns 128 keys [k0, k0 + 128) of one head and a range of samples, seen by the 256 queries [k0 - 64, k0 + 192) = eight 32-query cells;
-// TMEM lane = key, and the 32 keys of lane quadrant kq see the five cells kq .. kq + 4. In fp32 P^T / dS^T are as wide as S^T / dP^T and dV /
-// dK need their own columns, so the queries go in two phases: cells 0..6 (S^T cols 0..223, dP^T cols 224..447, dV 448..479, dK 480..511),
-// then cell 7 (seen by quadrant 3 only) over cell 0's columns once dV / dK of the first phase have read them. P^T / dS^T are written in place
-// (every warp writes exactly the cells it read; out-of-band cells zeroed). Each lane quadrant (= SM sub-partition) then has five cells in
-// phase 1 and at most one in phase 2 (a split into halves of 128 queries gave quadrants 0 and 3 four cells in one half: 8 on the critical
-// path per sample instead of 6).
+// A CTA owns 128 keys [k0, k0 + 128) of one head and a range of samples, seen by the 256 queries [k0 - 64, k0 + 192) = eight 32-query
+// cells; TMEM lane = key, and the 32 keys of lane quadrant kq see the five cells kq .. kq + 4. In fp32 P^T / dS^T are as wide as S^T / dP^T
+// and dV / dK need their own columns, so the queries go in two phases: cells 0..6 (S^T cols 0..223, dP^T cols 224..447, dV 448..479, dK
+// 480..511), then cell 7 (seen by quadrant 3 only) over cell 0's columns once dV / dK of the first phase have read them. P^T / dS^T are
+// written in place (every warp writes exactly the cells it read; out-of-band cells zeroed). Each lane quadrant (= SM sub-partition) then
+// has five cells in phase 1 and at most one in phase 2 (a split into halves of 128 queries gave quadrants 0 and 3 four cells in one half: 8
+// on the critical path per sample instead of 6).
 // q and dO are read K-major (S^T, dP^T) and MN-major (dK, dV: the 128-B swizzle with 32-B atoms), in boxes of 224 and 32 queries; every
-// operand has its own slot so the next sample's loads go out as soon as their slot is read (the control warp learns this from the barrier it
-// waits on anyway: sready after the phase's S^T, which also follows the previous dV / dK; dready after the last). K | V | LSE | D in two slots
-// by sample parity. dK / dV leave through shared memory (the phase-1 MN-major slot, read by then) with per-warp TMA stores.
-// Warp w (kq = w & 3, qt = w >> 2: cell kq + qt + 1, or the triangular cells kq and kq + 4 for qt = 3) holds the bias of its cells in registers
-// (the triangle pair merged in 32 + 1). Warp 15 (quadrant 3's triangle warp: cell 7) also issues the TMA loads and the MMAs.
+// operand has its own slot so the next sample's loads go out as soon as their slot is read (the control warp learns this from the barrier
+// it waits on anyway: sready after the phase's S^T, which also follows the previous dV / dK; dready after the last). K | V | LSE | D in two
+// slots by sample parity. dK / dV leave through shared memory (the phase-1 MN-major slot, read by then) with per-warp TMA stores.
+// Warp w (kq = w & 3, qt = w >> 2: cell kq + qt + 1, or the triangular cells kq and kq + 4 for qt = 3) holds the bias of its cells in
+// registers (the triangle pair merged in 32 + 1). Warp 15 (quadrant 3's triangle warp: cell 7) also issues the TMA loads and the MMAs.
 // Budgets: smem 196 KB; TMEM 512 columns; 512 threads (<= 128 registers).
 // SPDX-License-Identifier: Apache-2.0
 #include "../sm100/sm100.cuh"

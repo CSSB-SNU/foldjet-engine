@@ -1,9 +1,12 @@
-// token_f8_sm120.cu -- OPT-IN e4m3 row passes of the RTX 5090 (sm_120a) token DiT FP8 route (token_dit_fp8_sm120.py, docs/fp8.md "RTX 5090").
+// token_f8_sm120.cu -- OPT-IN e4m3 row passes of the RTX 5090 (sm_120a)
+// token DiT FP8 route (token_dit_fp8_sm120.py, docs/fp8.md "RTX 5090").
 //
 // The GEMMs of the route are cuBLASLt e4m3 with row-wise scales (torch._scaled_mm: fp32 accumulation, bf16 out); these passes make their
-// e4m3 operands with a DYNAMIC per-row scale (row max / 448, the H100 token DiT recipe: a row's own maximum maps to 448, nothing saturates):
+// e4m3 operands with a DYNAMIC per-row scale (row max / 448, the H100
+// token DiT recipe: a row's own maximum maps to 448, nothing saturates):
 //
-//   adaln_q8     the transition's AdaLN epilogue  y = g LN(x) + B   (g = sigmoid(S + sb), or 1 + S for the identity AdaLN), y in fp32 -> e4m3 + scale
+//   adaln_q8     the transition's AdaLN epilogue  y = g LN(x) + B   (g = sigmoid(S + sb), or 1 + S for the identity AdaLN), y in fp32 ->
+//                                                                   e4m3 + scale
 //                (the default route's adaln_epi_kernel with the e4m3 store: one pass, the bf16 xa is never written)
 //   quant_rows   any bf16 rows [M, D] (row stride) -> e4m3 + scale (the attention's qkvg input, its out-projection input og)
 //   swiglu_q8    h = silu(a) b (u) from the expand's bf16 [a | b (| u)] rows -> e4m3 + scale (the squeeze's input)

@@ -127,7 +127,8 @@ def biased_wide(module, msa, mask, token_asym_id=None, residual=None):
         module.to_right.bias,
     ]
     if cm == 64 and cz == 128 and all(t.is_contiguous() and t.dtype in (torch.float32, bf) for t in params):
-        # one packing launch for the LayerNorm affine, the bf16 weights, the rounded bias and the projection biases (was six casts and a cat),
+        # one packing launch for the LayerNorm affine, the bf16 weights, the rounded bias and the projection biases (was six casts and a
+        # cat),
         # made once while the weights are unchanged
         def packed():
             gam, bet, wa16, wb16, wo16, ob, _, _, pbias = ext.opm_native_pack(params[:6], True, params[6], params[7])

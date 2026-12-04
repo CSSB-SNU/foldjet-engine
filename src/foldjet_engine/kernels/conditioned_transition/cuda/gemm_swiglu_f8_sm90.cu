@@ -199,7 +199,8 @@ void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, torch::Tensor& 
 }  // namespace
 
 // x8 [M, K] e4m3 (row stride may exceed K), sx [M] fp32, wab8 [2H, K] e4m3 packed per 2 ht rows, sw [2H] fp32 in the same order,
-// h [M, H] bf16. M % 128, K % 128, H % ht. up (Boltz-2): wab8 [3H, K] packed per 192 rows [Wa 64 | Wb 64 | Wu 64], sw [3H], h = silu(a) b u (ht 64).
+// h [M, H] bf16. M % 128, K % 128, H % ht. up (Boltz-2): wab8 [3H, K] packed
+// per 192 rows [Wa 64 | Wb 64 | Wu 64], sw [3H], h = silu(a) b u (ht 64).
 void gemm_swiglu_f8(torch::Tensor x, torch::Tensor wab, torch::Tensor h, torch::Tensor sx, torch::Tensor sw, int64_t sms, int64_t ht, bool pdl, bool up) {
   TORCH_CHECK(x.scalar_type() == torch::kFloat8_e4m3fn && wab.scalar_type() == torch::kFloat8_e4m3fn && h.scalar_type() == torch::kBFloat16,
               "e4m3 x / wab, bf16 h");

@@ -141,8 +141,8 @@ __global__ void __launch_bounds__(256) ln_bwd128_k(const TD* __restrict__ dyln, 
   }
 }
 
-// y = LN(x) * w + b, C = 128, starting layout (the shared glue's ln_fwd_k<16>, same arithmetic order: y / mean / rstd bitwise equal): the next row
-// step's load is issued before this one's reductions, w / b are registers, a persistent grid, streaming stores.
+// y = LN(x) * w + b, C = 128, starting layout (the shared glue's ln_fwd_k<16>, same arithmetic order: y / mean / rstd bitwise equal): the
+// next row step's load is issued before this one's reductions, w / b are registers, a persistent grid, streaming stores.
 __global__ void __launch_bounds__(256) ln_fwd128_k(const bf16* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bs, bf16* __restrict__ y,
                                                    float* __restrict__ mean_o, float* __restrict__ rstd_o, long M, float eps) {
   const int lane = threadIdx.x & 31, sub = lane % LPR, grp = lane / LPR;
@@ -186,9 +186,9 @@ __global__ void __launch_bounds__(256) ln_fwd128_k(const bf16* __restrict__ x, c
   }
 }
 
-// ---- gate backward with the du GEMM (K = 128): the shared `gate_bwd_fused_k<128>` (h100_sources/triattn_bidir_sm90.cu, untouched), bitwise the same
-// arithmetic, with the gate / o planes' loads of a tile issued BEFORE its mma.sync GEMM (the shared kernel loads them after it: one exposed HBM round
-// trip a tile; 2 CTAs an SM do not cover it).
+// ---- gate backward with the du GEMM (K = 128): the shared `gate_bwd_fused_k<128>` (h100_sources/triattn_bidir_sm90.cu, untouched),
+// bitwise the same arithmetic, with the gate / o planes' loads of a tile issued BEFORE its mma.sync GEMM (the shared kernel loads them
+// after it: one exposed HBM round trip a tile; 2 CTAs an SM do not cover it).
 namespace gb {
 __device__ __forceinline__ void cp16(void* s, const void* g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g)); }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
@@ -295,8 +295,8 @@ __global__ void __launch_bounds__(256, 2) gate_bwd128_k(const bf16* __restrict__
   }
 }
 
-// d gamma | d beta = the partial rows [n, 2, 128] summed in row order, ONE launch (the shared `colsum` of bidir_sm100.cu is two): 8 CTAs of 32 columns,
-// each thread one column over every 8th row, the 8 row groups added in a fixed order.
+// d gamma | d beta = the partial rows [n, 2, 128] summed in row order, ONE launch (the shared `colsum` of bidir_sm100.cu is two): 8 CTAs of
+// 32 columns, each thread one column over every 8th row, the 8 row groups added in a fixed order.
 __global__ void __launch_bounds__(256) colsum256_k(const float* __restrict__ part, float* __restrict__ out, int n) {
   __shared__ float red[8][32];
   const int c = blockIdx.x * 32 + (threadIdx.x & 31), rg = threadIdx.x >> 5;
@@ -314,7 +314,8 @@ __global__ void __launch_bounds__(256) colsum256_k(const float* __restrict__ par
 
 }  // namespace
 
-// -> (dx bf16 [M, 128], partial sums fp32 [grid, 2, 128]) or, fold, (dx, d gamma | d beta fp32 [2, 128] summed by the last CTA); gm CTAs an SM
+// -> (dx bf16 [M, 128], partial sums fp32 [grid, 2, 128]) or, fold, (dx,
+// d gamma | d beta fp32 [2, 128] summed by the last CTA); gm CTAs an SM
 std::vector<torch::Tensor> ln_bwd128(torch::Tensor dyln, torch::Tensor x, torch::Tensor dy, torch::Tensor w, torch::Tensor mean, torch::Tensor rstd, int64_t L,
                                      bool trans, int64_t gm, bool fold) {
   const long M = x.size(0);

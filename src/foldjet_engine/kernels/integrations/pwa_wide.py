@@ -39,7 +39,9 @@ DHID = (8, 16)
 # LayerNorm backward (`ln_bwd_w`); the pair side is `pair_wide.cu` at d_pair 512
 BIG = ((256, 512, 32),)
 NMAX = 1024  # training: the pair backward stages a row of w / dw logits [H][N] fp32 on its tile ring (pair_wide.cu pair_bwd3)
-NMAX_INFER = 8192  # inference: past 2048 (where the bf16 row of logits [H][N] stops fitting next to the tiles) pair_fwd3 stages the logits in the output rows (pair_wide.cu GLOB); the bound is the H100's 80 GB (pair [N, N, d_pair] + w [8, N, N])
+# inference: past 2048 (where the bf16 row of logits [H][N] stops fitting next to the tiles) pair_fwd3 stages the logits in the output rows
+# (pair_wide.cu GLOB); the bound is the H100's 80 GB (pair [N, N, d_pair] + w [8, N, N])
+NMAX_INFER = 8192
 NMAX_INFER_SMEM = 2048  # the longest inference N whose row of logits stays in shared memory (the unchanged path; pair_wide.cu NMAX_FWD)
 _I32 = 2**31 - 1
 
@@ -113,7 +115,8 @@ def _pair(d_pair: int):
     )
 
 
-#: 3.0.1: the backward's dropout-mask application and the BIG build's dv permute-copy run in `csrc/pwa_wide_aux.cu` (one build, shape-independent);
+#: 3.0.1: the backward's dropout-mask application and the BIG build's dv permute-copy run in `csrc/pwa_wide_aux.cu` (one build,
+#: shape-independent);
 #: False = the 3.0.0 PyTorch elementwise / strided copy (bit-identical results; the A/B switch of the speed measurements)
 FUSED_BWD_AUX = True
 
@@ -181,7 +184,9 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
             return _f8.forward_wide(m, wv, lnw, lnb, wv16, wg16, wo16, eps_m, w16, kv)
     if save:
         wv16 = wv.detach().to(bf).contiguous()
-    else:  # inference: the bf16 weight forms are made while the weights are unchanged (a capture reads the entry its eager warm-up made: no cast kernels in the graph)
+    # inference: the bf16 weight forms are made while the weights are unchanged (a capture reads the entry its eager warm-up made: no cast
+    # kernels in the graph)
+    else:
         from foldjet_engine.kernels import _capture
 
         wv16, wg16, wo16 = _capture.param_forms(

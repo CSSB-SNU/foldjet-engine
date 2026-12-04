@@ -1,8 +1,8 @@
 // apb_rows_pdl_sm100.cuh -- B200 only (included by apb_rows_sm100.cu after the shared apb_rows.cu; no other build reads it).
-// The PDL forms of the shared row kernels (2026-11-17): gate_rows_k, gate_bwd_k, gate_bwd_hl_k, qkv_bwd_k and ln_bwd_k copied unchanged
-// from apb_rows.cu (the same statements, so the same bits) under a _pk name, each opening with APB_PDL_ENTRY (apb_rows_sm100.cu: griddepcontrol.wait, nothing read
-// before it) + launch_dependents. Launched plainly both are no-ops; apb_rows_sm100.cu's pdl_go starts them as programmatic dependents
-// of the previous kernel on the stream. The shared file stays byte-identical to the other cards' builds.
+// The PDL forms of the shared row kernels: gate_rows_k, gate_bwd_k, gate_bwd_hl_k, qkv_bwd_k and ln_bwd_k copied unchanged
+// from apb_rows.cu (the same statements, so the same bits) under a _pk name, each opening with APB_PDL_ENTRY (apb_rows_sm100.cu:
+// griddepcontrol.wait, nothing read before it) + launch_dependents. Launched plainly both are no-ops; apb_rows_sm100.cu's pdl_go starts
+// them as programmatic dependents of the previous kernel on the stream. The shared file stays byte-identical to the other cards' builds.
 #pragma once
 namespace {
 // og = sigmoid(g) o over W = 128 V columns (g: the qkvg row's last quarter)

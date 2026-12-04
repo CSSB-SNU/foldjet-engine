@@ -1,14 +1,15 @@
-// attn_bwd_dkv_tf32_sm80.cuh -- attention with a shared pair bias, backward, the key side, A100 / sm_80, fp32 operands on the TF32 tensor cores: dk and dv.  The twin of
-// attn_bwd_dkv_sm80.cuh (see it and attn_fwd_tf32_sm80.cuh for the structure and the fragment conventions):
+// attn_bwd_dkv_tf32_sm80.cuh -- attention with a shared pair bias, backward, the key side, A100 / sm_80, fp32 operands on the TF32 tensor
+// cores: dk and dv.  The twin of attn_bwd_dkv_sm80.cuh (see it and attn_fwd_tf32_sm80.cuh for the structure and the fragment conventions):
 //
 //   P^T  = 2^(scl k.q + bscl bias^T - lse[q])                     recomputed in the transposed (key x query) space
 //   dP^T = V . dO^T,  dS^T = P^T (dP^T - delta[q])
 //   dv = sum_q P^T dO        dk = sm_scale sum_q dS^T Q
 //
-// One CTA = (head h, 128-key tile) of ONE sample (grid.y): warp w owns the keys [16 w, 16 w + 16), K and V of the tile sit in registers as the A operands of S^T = K Q^T and
-// dP^T = V dO^T; the query tiles stream through an NST-stage cp.async ring (Q, dO, lse | delta, the transposed bias tile).  P^T / dS^T are the A operands of dv += P^T dO and
-// dk += dS^T Q straight from the accumulators (the query index of the mma permuted: slot t <-> query 2 t, t + 4 <-> 2 t + 1), dO's / Q's B fragments two scalar shared loads.
-// A masked key (KM) has dk = dv = 0: its row ran without the penalty and is replaced by 0 in the epilogue (rows never mix).
+// One CTA = (head h, 128-key tile) of ONE sample (grid.y): warp w owns the keys [16 w, 16 w + 16), K and V of the tile sit in registers as
+// the A operands of S^T = K Q^T and dP^T = V dO^T; the query tiles stream through an NST-stage cp.async ring (Q, dO, lse | delta, the
+// transposed bias tile).  P^T / dS^T are the A operands of dv += P^T dO and dk += dS^T Q straight from the accumulators (the query index of
+// the mma permuted: slot t <-> query 2 t, t + 4 <-> 2 t + 1), dO's / Q's B fragments two scalar shared loads. A masked key (KM) has dk = dv
+// = 0: its row ran without the penalty and is replaced by 0 in the epilogue (rows never mix).
 #pragma once
 #include "attn_bwd_dq_tf32_sm80.cuh"
 
@@ -37,7 +38,8 @@ struct Dkv32Cfg {
   static constexpr int BT_BYTES = BM * BN * 4;                // the transposed bias tile [128 k][BN q]
   static constexpr int STAGE = 2 * QD_BYTES + ROWT_BYTES + BT_BYTES;
 #ifdef MWE_SM120
-  // RTX 5090 (99 KB a block): K | V are read into registers once, before the ring starts -- the ring reuses their space (head dim 48 / 64 fit)
+  // RTX 5090 (99 KB a block): K | V are read into registers once, before
+  // the ring starts -- the ring reuses their space (head dim 48 / 64 fit)
   static constexpr int OFF_K = 0, OFF_V = KV_BYTES, OFF_STAGE = 0;
   static constexpr int SMEM = 2 * KV_BYTES > NST * STAGE ? 2 * KV_BYTES : NST * STAGE;
 #else
@@ -66,7 +68,8 @@ struct Qd32Loader {
       qd_ld[it] = which ? lddo : ldq;
       qd_src[it] = (which ? dov : q) + (rowtok + token) * qd_ld[it] + h * G::HD + g * 4;
     }
-    {                                                           // lse | delta of the BN queries: 2 x BN floats = 16 chunks of 16 B (threads 0-15)
+    {                                                           // lse | delta of the BN queries: 2 x BN
+                                                                // floats = 16 chunks of 16 B (threads 0-15)
       const int which = (tid >> 3) & 1, c = tid & 7;
       rt_src = (which ? delta : lse) + ahl + c * 4;
       rt_dst = 2 * G::QD_BYTES + which * (BN * 4) + c * 16;
@@ -124,7 +127,8 @@ __global__ void __launch_bounds__(256, G::MINB) attn_bwd_dkv_tf32_kernel(const D
   for (int i = 0; i < NO; ++i) dkacc[i][0] = dkacc[i][1] = dkacc[i][2] = dkacc[i][3] = dvacc[i][0] = dvacc[i][1] = dvacc[i][2] = dvacc[i][3] = 0.f;
 
   const int krow = warp * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);       // ldmatrix row of this lane in the K / V tile (A fragments)
-  const int qrow = (lane & 7) + 8 * (lane >> 4);                         // ldmatrix row of this lane in a pair of query n-tiles (B fragments)
+  const int qrow = (lane & 7) + 8 * (lane >> 4);                         // ldmatrix row of this lane in a pair
+                                                                         // of query n-tiles (B fragments)
   uint32_t kf[KS][4], vf[KS][4];
 #ifdef MWE_SM120
   cp_async_commit();                                           // K | V alone, into registers; then the ring takes their space

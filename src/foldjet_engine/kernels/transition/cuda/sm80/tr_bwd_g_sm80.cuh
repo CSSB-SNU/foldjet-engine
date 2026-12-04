@@ -1,13 +1,16 @@
-// tr_bwd_g_sm80.cuh -- the PW role of the sm_80 Transition backward (tr_bwd_pw_sm80.cuh) generalised over (D, H) for D = 64 / 128: for one hidden slice and one row replica,
-// recompute a, b, dh from xn / dy, run the SwiGLU backward, hand dA | dB to the X kernel as fragment-native 16 x 16 blocks and accumulate dWa, dWb, dWs^T in registers
-// over the replica's rows (f32 partial sums).  The slice is SU = 8192 / D hidden units (64 at D = 128, 128 at D = 64), so a slice's weights (48 KB), its phase-1 work per
-// 64-row stage (6 M D SU) and its phase-2 work (24 blocks of 16 x 64 f32 outputs, 3 per warp) are the same size at both widths:
-//   phase 1: warp w computes rows 32 (w & 1) .. + 32 x hidden steps (w >> 1) + 4 pp (16 units each; SU / 64 passes pp): [a | b] and dh with A fragments streamed from the stage
+// tr_bwd_g_sm80.cuh -- the PW role of the sm_80 Transition backward (tr_bwd_pw_sm80.cuh) generalised over (D, H) for D = 64 / 128: for one
+// hidden slice and one row replica, recompute a, b, dh from xn / dy, run the SwiGLU backward, hand dA | dB to the X kernel as
+// fragment-native 16 x 16 blocks and accumulate dWa, dWb, dWs^T in registers over the replica's rows (f32 partial sums).  The slice is SU =
+// 8192 / D hidden units (64 at D = 128, 128 at D = 64), so a slice's weights (48 KB), its phase-1 work per 64-row stage (6 M D SU) and its
+// phase-2 work (24 blocks of 16 x 64 f32 outputs, 3 per warp) are the same size at both widths:
+//   phase 1: warp w computes rows 32 (w & 1) .. + 32 x hidden steps (w >> 1) + 4 pp (16 units each; SU / 64 passes pp): [a | b] and dh with
+//   A fragments streamed from the stage
 //            by ldmatrix, the SwiGLU backward, and h | dA | dB as bf16 into a [3][64 rows][SU hidden] shared tile;
-//   phase 2: warp w owns blocks 3 w .. 3 w + 2 of the slice's [dWs^T; dWa; dWb] output (matrix, hidden m16, 64-column half): A = the transposed h | dA | dB tile
+//   phase 2: warp w owns blocks 3 w .. 3 w + 2 of the slice's [dWs^T; dWa; dWb] output (matrix, hidden m16, 64-column half): A = the
+//   transposed h | dA | dB tile
 //            (ldmatrix.trans), B = xn or dy rows (ldmatrix.trans); 96 f32 accumulators for the whole kernel.
-// Conventions of the D = 128 kernel kept: Wa is pre-scaled by 1/2 in the packed weights (the dA tile holds 2 dA, the X kernel's Wa carries the 1/2 again, dWa is summed
-// and scaled by 1/2 at the end); the LayerNorm is not recomputed (xn comes from the forward).
+// Conventions of the D = 128 kernel kept: Wa is pre-scaled by 1/2 in the packed weights (the dA tile holds 2 dA, the X kernel's Wa carries
+// the 1/2 again, dWa is summed and scaled by 1/2 at the end); the LayerNorm is not recomputed (xn comes from the forward).
 #pragma once
 #include "tr_bwd_sm80.cuh"
 #include "tr_bwd_pw_sm80.cuh"          // PWParams (and the D = 128 / H = 512 roles); everything else of the file is the generalised role
@@ -18,13 +21,16 @@ template <int D_, int H_>
 struct PwCfgT {
   static constexpr int D = D_, H = H_, NTHR = 256, NSTAGE = 2;
 #if defined(MWE_SM120)
-  // RTX 5090 (99 KB a block): 32-row stages (one m16 tile per warp in phase 1) halve the x | dy stages and the h | dA | dB tile -- 88 KB at D = 64, 92 KB at D = 128
+  // RTX 5090 (99 KB a block): 32-row stages (one m16 tile per warp in phase 1) halve
+  // the x | dy stages and the h | dA | dB tile -- 88 KB at D = 64, 92 KB at D = 128
   static constexpr int RS = 32;
 #else
   static constexpr int RS = 64;
 #endif
-  static constexpr int MT = RS / 32;                                 // m16 tiles per warp in phase 1 (the 8 warps: 2 row groups x 4 hidden steps)
-  static constexpr int NRB = RS / 16, NJP = 4 / NRB;              // copy-out: 16-row blocks per stage, warps sharing one (matrix, row block)
+  static constexpr int MT = RS / 32;                                 // m16 tiles per warp in phase 1 (the 8
+                                                                     // warps: 2 row groups x 4 hidden steps)
+  static constexpr int NRB = RS / 16, NJP = 4 / NRB;              // copy-out: 16-row blocks per stage,
+                                                                  // warps sharing one (matrix, row block)
   static constexpr int SU = 8192 / D;                              // hidden units per slice CTA
   static constexpr int NSL = H / SU;                               // slices
   static constexpr int NS = D / 16;                                // k16 steps of phase 1
@@ -45,7 +51,8 @@ struct PwCfgT {
 };
 
 template <int RB>
-DEVI uint32_t swz_rb(uint32_t r, uint32_t G) { return r * RB + ((G ^ (r & 7u)) << 4); }   // 16-byte granule G of row r of a tile with RB-byte rows
+DEVI uint32_t swz_rb(uint32_t r, uint32_t G) { return r * RB + ((G ^ (r & 7u)) << 4); }   // 16-byte granule G of row r
+                                                                                          // of a tile with RB-byte rows
 
 // phase-2 block k (0 .. 23) of a slice -> (tile matrix 0 h / 1 dA / 2 dB, 64-column half, hidden m16)
 template <int D>
@@ -218,8 +225,8 @@ DEVI void pwg_role(const PWParams& p, uint8_t* smem, int sl, int rr, int nrep) {
     }
   }
   cp_async_wait<0>();
-  // partial sums: acc[m][j] = hidden SU sl + 16 bhm + g8 (+ 8) x columns 64 bdh + 8 j + 2 q + e of tile matrix bmat; part [rep][dWa | dWb | dWs^T][H][D]:
-  // tile matrix 0 (h) -> 2, 1 (dA) -> 0, 2 (dB) -> 1
+  // partial sums: acc[m][j] = hidden SU sl + 16 bhm + g8 (+ 8) x columns 64 bdh + 8 j + 2 q + e of tile matrix bmat; part [rep][dWa | dWb |
+  // dWs^T][H][D]: tile matrix 0 (h) -> 2, 1 (dA) -> 0, 2 (dB) -> 1
 #pragma unroll
   for (int m = 0; m < 3; ++m) {
     const int pm = bmat[m] == 0 ? 2 : bmat[m] - 1;

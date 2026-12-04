@@ -47,7 +47,8 @@ using namespace s100;
 #define DHP 48                           // head width in memory and in the MMAs: 48 (token DiT 16 x 48), 64, 32, 16; 16 x 24: 32 (the
 #endif                                   // projection pads each head's 24 channels with 8 zero ones, so q / k / v / dO pads are exactly 0)
 #ifndef RSQDV
-#define RSQDV 0.14433756729740643f       // 1 / sqrt(real head dim): 1 / sqrt 48; 1 / sqrt 24 = 0.2041241452319315f; 1 / sqrt 16 = 0.25f; 1 / sqrt 32, 1 / sqrt 64 = 0.125f
+#define RSQDV 0.14433756729740643f       // 1 / sqrt(real head dim): 1 / sqrt 48; 1 / sqrt 24 = 0.2041241452319315f;
+                                         // 1 / sqrt 16 = 0.25f; 1 / sqrt 32, 1 / sqrt 64 = 0.125f
 #endif
 static_assert(DHP == 64 || DHP == 48 || DHP == 32 || DHP == 16, "head width 64, 48, 32 or 16");
 constexpr int BN = 64, DH = DHP, QM = 128, DM = 768;
@@ -55,8 +56,8 @@ constexpr int BN = 64, DH = DHP, QM = 128, DM = 768;
 #define QPAIR 0
 #endif
 // -DFOLDARG=1 (the token DiT's B trunk_seeds, FoldForge R18): one launch for NB folds -- an extra argument NB, the q | k | v | g rows are
-// [A][NB][L] (sample s = a NB + f), the bias planes [NHEAD][NB] (``apb.pair_bias_batch``'s layout); a work item is (fold, head, query tile, pair of samples of that fold), so
-// both warpgroups still read one bias plane. Default 0: NB = 1, the kernel as before (2026-11-17, part 3).
+// [A][NB][L] (sample s = a NB + f), the bias planes [NHEAD][NB] (``apb.pair_bias_batch``'s layout); a work item is (fold, head, query tile,
+// pair of samples of that fold), so both warpgroups still read one bias plane. Default 0: NB = 1, the kernel as before.
 #ifndef FOLDARG
 #define FOLDARG 0
 #endif
@@ -71,7 +72,8 @@ constexpr int BN = 64, DH = DHP, QM = 128, DM = 768;
 #define KSPLIT 0
 #endif
 #ifndef PDLW
-#define PDLW 0                           // 1: griddepcontrol.wait after the prologue (the caller launches the core as a programmatic dependent)
+#define PDLW 0                           // 1: griddepcontrol.wait after the prologue (the caller
+                                         // launches the core as a programmatic dependent)
 #endif
 static_assert(!KSPLIT || (QPAIR && DHP != 64), "the key split is built for the query-tile pairs, heads up to 48 wide");
 constexpr int TQ = QM * 128, TK = BN * 128, TB = QM * BN * 2;
@@ -82,7 +84,8 @@ __host__ __device__ constexpr int V_OFF(int w) { return QPAIR ? TK : 2 * TK + w 
 __host__ __device__ constexpr int B_OFF(int w) { return QPAIR ? 2 * TK + w * TB : 4 * TK; }
 constexpr int O_Q = 0, O_ST = QR * 2 * TQ, O_BAR = O_ST + ST * STB;        // q ring: QR slots x (q0 | q1)
 constexpr int XG = 128 * 128;                                              // per warpgroup: g tile in, gated o out (bf16, SW128, 96 B rows)
-constexpr int XA = 128 * 32 * 4, XB = 128 * 16 * 4;                        // KSPLIT: fp32 partial o staging, cols 0-31 (SW128), 32-47 (SW64)
+constexpr int XA = 128 * 32 * 4, XB = 128 * 16 * 4;                        // KSPLIT: fp32 partial o staging,
+                                                                           // cols 0-31 (SW128), 32-47 (SW64)
 constexpr int O_X = O_BAR + 1024, SMEM_BYTES = O_X + (KSPLIT ? 2 * (XA + XB) : 2 * XG);
 static_assert(SMEM_BYTES <= 232448, "shared memory");
 constexpr uint32_t T_S = 0, T_P = 256, T_O = PDB ? 384 : 320;          // P[w][b] at 256 + w * 64 + b * 32 (PDB), else 256 + w * 32
@@ -90,7 +93,8 @@ constexpr uint32_t I_QK = idesc_bf16(128, BN), I_PV = idesc_bf16(128, DH, 0, 1);
 constexpr float LOG2E = 1.4426950408889634f;
 
 #ifdef TRACE
-__device__ unsigned long long g_tr[8][256];   // CTA 0: 0 prod issued, 1 mma QK(w0) issued, 2 sm0 s_full seen, 3 sm0 max done, 4 sm0 p_free seen, 5 sm0 P done, 6 PV(w0) issued, 7 sm1 P done
+__device__ unsigned long long g_tr[8][256];   // CTA 0: 0 prod issued, 1 mma QK(w0) issued, 2 sm0 s_full seen, 3 sm0 max
+                                              // done, 4 sm0 p_free seen, 5 sm0 P done, 6 PV(w0) issued, 7 sm1 P done
 #define TR(ev, i) do { if (blockIdx.x == 0 && (i) < 256) g_tr[ev][i] = clock64(); } while (0)
 #else
 #define TR(ev, i) do { } while (0)
@@ -183,7 +187,7 @@ augattn_inf_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
 
   if (warp < 4) setmaxnreg_dec<56>();
 #if PDLW
-  asm volatile("griddepcontrol.wait;" ::: "memory");  // -DPDLW=1 (AttentionPairBias part 6): launched as a programmatic dependent; the
+  asm volatile("griddepcontrol.wait;" ::: "memory");  // -DPDLW=1 (AttentionPairBias): launched as a programmatic dependent; the
 #endif                                                 // prologue above (barriers, TMEM) overlaps the previous kernel's tail
   if (warp == 0) {
     if (lane == 0) {
@@ -248,7 +252,8 @@ augattn_inf_sm100(const __grid_constant__ CUtensorMap mq, const __grid_constant_
       if (++n == nb) { n = 0; ++li; }
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------ softmax of sample a0 + w, one query row per thread
+    // ------------------------------------------------------------------------------------
+    // softmax of sample a0 + w, one query row per thread
     setmaxnreg_inc<224>();
     const int w = (warp - 4) >> 2;
     const uint32_t lb = (uint32_t)(warp & 3) * 32, r = lb + lane, trow = tmem + (lb << 16);

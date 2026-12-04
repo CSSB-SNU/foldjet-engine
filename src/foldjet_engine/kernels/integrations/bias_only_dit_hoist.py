@@ -26,7 +26,7 @@ to fp32 accumulation; on the fp32 path Y = LN0 (fp32, the TF32 GEMM's operand). 
 Per training step that replaces, per block, the pair LayerNorm + projection (``pair_bias``), its backward (``pair_bias_bwd``) and
 the accumulation of a [L, L, 128] pair gradient, by one pass of each for all blocks.
 
-THE BIAS IS fp32 AND EXACT, whatever the pair dtype (user rule 2026-11-19: the logits are 1e3..2e5 with a key spread of ~500; bf16 resolves
+THE BIAS IS fp32 AND EXACT, whatever the pair dtype (user rule: the logits are 1e3..2e5 with a key spread of ~500; bf16 resolves
 32..1024 there and broke the peptide bonds): the forward is LN0 in fp32 (``hoist.ln0_fp32``), the unrounded fp32 W' (``_fold``'s last value)
 and one cuBLAS fp32 GEMM on the FMA pipe, TF32 off (``hoist.exact_logits``); the consumers (``bias_only_dit.py`` / ``bias_only_dit_train.py``)
 take the fp32 bias into an fp32 softmax and round only P to the block's dtype. Backward (the bias gradient is the activations' dtype, the
@@ -35,10 +35,12 @@ fp32 and rounded to bf16 for the backward GEMMs): bf16 operands, fp32 accumulati
 fp32 (pair and weights fp32, no autocast): the same structure, the backward GEMMs on TF32 tensor cores (``tf32_gemms``), every tensor fp32.
 
 ``serves()`` is the gate (B200 or H100, an engine implementation, pair [1, L, L, C] bf16 or fp32, C = 128, or 256 on H100); anything
-else (A100 included) takes the PyTorch fold of ``modules.token_dit.pair_bias_all``. H100 (2026-11-12, as engine 2.4.4 served it): the
+else (A100 included) takes the PyTorch fold of ``modules.token_dit.pair_bias_all``. H100 (as engine 2.4.4 served it): the
 PyTorch fold hands out head-major views of a [1, L, L, N] product, which the H100 block copies to [H, L, L] on every call (5.5 ms of
 9.8 ms in a 24-block L 768 stack); this op's buffer is head-major already.
 """
+
+# history: docs/version_history/kernels.integrations.bias_only_dit_hoist.md
 
 from __future__ import annotations
 
@@ -105,7 +107,7 @@ def _fwd_fake(pair2d, wf, eps):
 
 @opaque(fake=_fwd_fake, name="bias_only_dit_hoist_fwd")
 def _hoist_fwd(pair2d: torch.Tensor, wf: torch.Tensor, eps: float) -> torch.Tensor:
-    """bias_all^T [N, R] (head-major, every block's), ALWAYS fp32 and exact (user rule 2026-11-19: the bias-only DiT's logits and softmax
+    """bias_all^T [N, R] (head-major, every block's), ALWAYS fp32 and exact (user rule: the bias-only DiT's logits and softmax
     are fp32): LN0 in fp32, ``wf`` the unrounded fp32 W' = W diag(gamma), the product on the FMA pipe (TF32 off); freshly allocated."""
     from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
@@ -146,7 +148,8 @@ def hoist_bwd_exact(
     N, R = dball.shape
     dp = pair2d.shape[-1]
     if N == 16 and eps == 1e-5 and HK.hoist_bwd_tc_ok(pair2d, dball, wf32):
-        # one block's 16 heads, width 128 / 256: d LN0, the LN0 backward and dW' in ONE pass on error-compensated TF32 mma (no row statistics needed)
+        # one block's 16 heads, width 128 / 256: d LN0, the LN0 backward and dW' in ONE pass on error-compensated TF32 mma (no row
+        # statistics needed)
         return list(HK.hoist_bwd_tc(pair2d, dball, wf32))
     if (
         HK.OPT["bwd"]
@@ -330,7 +333,8 @@ def pair_bias_all(attns, pair) -> tuple[torch.Tensor, ...]:
 def pair_bias_all_bf16(attns, pair) -> tuple[torch.Tensor, ...]:
     """:func:`pair_bias_all` in the opt-in ``"bf16"`` logits mode (``foldjet_engine.bias_logits``): inference only (no autograd; the caller checked),
     bf16 ``pair``. Each bias [1, H, L, L] is BF16: LN0 rounded to bf16 (``hoist.ln0_rows``), W'_all = W diag(gamma) rounded to bf16, one bf16 GEMM with
-    fp32 accumulation stored in bf16 -- the hoist the engine ran before 2026-11-19. The consumers' softmax is fp32 and rounds only P."""
+    fp32 accumulation stored in bf16 -- the hoist the engine ran before the exact fp32 bias. The consumers' softmax is fp32
+    and rounds only P."""
     from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
     nb, H, L, dp = len(attns), attns[0].to_bias.weight.shape[0], pair.shape[1], pair.shape[-1]

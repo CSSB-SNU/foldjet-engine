@@ -96,7 +96,8 @@ template <int NST> struct SMX {
   static constexpr int SOUT = SWO + 2 * 64 * 32;                    // [2 consumers][2 s][TILE] output staging (residual in, sum out)
   static constexpr int SO = SOUT + 4 * TILE;                        // [2 consumers][TILE] o staging (natural layout tile, 64B swizzle)
   static constexpr int SEND = SO + 2 * TILE;
-  static constexpr int NBAR = 3 * NST + 2 + 2 + 2;                  // full, empty (local v), emptyW (cluster-wide, rank 0), fullW[2], wfree[2], resB[2]
+  static constexpr int NBAR = 3 * NST + 2 + 2 + 2;                  // full, empty (local v), emptyW (cluster-wide,
+                                                                    // rank 0), fullW[2], wfree[2], resB[2]
   static constexpr int BYTES = SEND * 2 + NBAR * 8 + 1024;
 };
 
@@ -177,7 +178,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
             if (st != pw) continue;
             __nv_bfloat16* stg = sRing + st * STG;
             if (gs >= NST) tma::wait(empty + st, ((gs / NST) - 1) & 1);
-            tma::expect_tx(full + st, STG * 2);                      // W (multicast from rank 0) + v (local); tx may go transiently negative
+            tma::expect_tx(full + st, STG * 2);                      // W (multicast from rank 0) + v (local);
+                                                                     // tx may go transiently negative
             if (CS > 1 && rank == 0 && gs >= NST) tma::wait_cluster(emptyW + st, ((gs / NST) - 1) & 1);   // every CTA released this slot
             for (int q = 0; q < JPS; ++q) {
               const int jc = js * JPS + q;
@@ -197,14 +199,16 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
   const int c = tid >> 7, wtid = tid & 127, wl = wtid >> 5;
   auto wg_sync = [&]() { asm volatile("bar.sync %0, 128;\n" :: "r"(1 + c) : "memory"); };
   const int r_acc = wl * 16 + (lane >> 2);
-  auto release = [&](int g) {                                    // this warp is done with stage g's slot; the wgmma group is warpgroup-wide,
+  auto release = [&](int g) {                                    // this warp is done with stage g's slot;
+                                                                 // the wgmma group is warpgroup-wide,
     if (lane == 0) tma::arrive(empty + (g % NST));               // so one remote arrive per warpgroup covers the multicast slot
     if (CS > 1 && wtid == 0) tma::arrive_remote(emptyW + (g % NST), 0);
   };
   __nv_bfloat16* sOUT = sOUTb + c * 2 * TILE;
   __nv_bfloat16* sO = sOb + c * TILE;
   float oacc[32], gacc0[16], gacc1[16], out0[32], out1[32];
-  uint32_t yf[2][16];                                            // y tiles of this tile as RS A-fragments: [s][k-step*4 + {r, r+8, r k+8, r+8 k+8}]
+  uint32_t yf[2][16];                                            // y tiles of this tile as RS A-fragments:
+                                                                 // [s][k-step*4 + {r, r+8, r k+8, r+8 k+8}]
   const int cq = (lane & 3) * 2;
   auto load_y = [&](int T) {                                     // plain global loads straight into the fragment layout
     const int t = cid + T * ncl;
@@ -234,7 +238,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
     for (int h = 0; h < H; ++h) {
       const int gh = T * H + h, hb = gh & 1;
       if (h == H / 2 && wtid == 0) {                               // residual tiles into the output staging: all but the newest bulk group
-        tma::wait_read<1>();                                       // (this head's o store) have retired, so the previous tile's out store has
+        tma::wait_read<1>();                                       // (this head's o store) have retired,
+                                                                   // so the previous tile's out store has
         tma::expect_tx(resB + c, 2 * TILE * 2);
         for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, (s0 + si) * N + i0);
       }
@@ -266,7 +271,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
         }
         wg::commit();
         if (js > 0) { wg::wait<1>(); release(gs - 1); }
-        if (js == 0 && h > 0) {                                      // the previous head's out-projection group is retired (older than this stage's
+        if (js == 0 && h > 0) {                                      // the previous head's out-projection group
+                                                                     // is retired (older than this stage's
           wg::wait<1>();                                             // group): every warp is past that head's Wo_h / Wg_h tiles
           wg_sync();
           if (wtid == 0) tma::arrive(wfree + ((gh - 1) & 1));
@@ -388,7 +394,8 @@ CUtensorMap map2d(void* base, long rows, long cols, int box_cols, int box_rows, 
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled(", what, ") failed: ", (int)r);
   return m;
 }
-CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, box (32 c, bi tok, 2 s), 64B swizzle
+CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // natural [S][N][row_stride] bf16, box
+                                                                           // (32 c, bi tok, 2 s), 64B swizzle
   alignas(64) CUtensorMap m{};
   uint64_t gdim[3] = {(uint64_t)HC, (uint64_t)N, (uint64_t)S};
   uint64_t gstride[2] = {(uint64_t)row_stride * 2, (uint64_t)N * row_stride * 2};

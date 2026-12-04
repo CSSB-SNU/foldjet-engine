@@ -25,13 +25,16 @@ from . import h100_sm90 as _hs
 
 L2E = 1.4426950408889634
 STATS = _hs.STATS  # one counter dict for both archs: fp8.route_stats()["triattn"]
-STATS.setdefault("capture_fallbacks", 0)  # a capture of an uncalibrated site takes the default route (the Transition route has the same key)
+# a capture of an uncalibrated site takes the default route (the Transition route has the same key)
+STATS.setdefault("capture_fallbacks", 0)
 #: the switches ``fp8.enable_triattn`` sets on ``h100_sm90`` (the model whitelist decides): this module reads them from there
 _DELEGATED = frozenset(
     {"FP8_PV", "FP8_PV_FUSED", "FP8_PV_UNFUSED", "FP8_PV_D64", "FP8_PV_HL", "FP8_VSCALE_AUTO", "FP8_PV_MIN_S", "FP8_PV_FRONT_MIN_S"}
 )
-#: e4m3 q / k (the H100 ``FP8_QK``, redone: ``-DTF_Q8=1`` build of the core, QK^T as one ``kind::f8f6f4`` MMA): the call-site kinds that take it, and the shortest padded S.
-#: BUILT and measured (docs/b200/fp8.md "TriAttn e4m3 q / k"); the shipped gates below say where it is served.  ``FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS``
+#: e4m3 q / k (the H100 ``FP8_QK``, redone: ``-DTF_Q8=1`` build of the core, QK^T as one ``kind::f8f6f4`` MMA): the call-site kinds that
+#: take it, and the shortest padded S.
+#: BUILT and measured (docs/b200/fp8.md "TriAttn e4m3 q / k"); the shipped gates below say where it is served.
+#: ``FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS``
 #: = ``fused=<S>,unfused=<S>,d64=<S>`` overrides (experiments); a kind that is not listed / above any S is never served.
 def _qk_mins() -> dict:
     mins = dict(QK_MINS_SHIPPED)
@@ -41,24 +44,32 @@ def _qk_mins() -> dict:
     return mins
 
 
-#: measured gates (docs/b200/fp8.md "TriAttn e4m3 q / k"): the front-written e4m3 rows win from S = 1024 (module x0.95-0.965 gap, x0.90-0.95 sustained against the P / V route);
-#: "unfused" is served only for the d_pair-64 fronts (4 x 32, 2 x 32) and only when the experiment variable FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_KINDS lists it; d64 (64-channel heads): no front, closed
+#: measured gates (docs/b200/fp8.md "TriAttn e4m3 q / k"): the front-written e4m3 rows win from S = 1024 (module x0.95-0.965 gap, x0.90-0.95
+#: sustained against the P / V route);
+#: "unfused" is served only for the d_pair-64 fronts (4 x 32, 2 x 32) and only when the experiment variable
+#: FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_KINDS lists it; d64 (64-channel heads): no front, closed
 QK_MINS_SHIPPED = {"fused": 1024, "unfused": 1024, "d64": 1 << 30}
-QK_PASS = bool(int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_PASS", "0")))  # experiment: q / k by the standalone pass where the front writes bf16 (a loss)
+# experiment: q / k by the standalone pass where the front writes bf16 (a loss)
+QK_PASS = bool(int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_PASS", "0")))
 QK_HEADROOM = 2.0  # q / k scale: |q| / sq, |k| sq <= 448 / QK_HEADROOM at the calibration absmax (the H100 FP8_QK_HEADROOM)
 
 #: measured gates (sequence length S of the call, padded): below them the bf16 core runs (docs/b200/fp8.md "TriAttn")
-MIN_S = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS", "1024"))  # head dim 32, every kind: gap x1.008-1.013, sustained x0.96-0.973, energy x0.95-0.971 at L1024 (docs/b200/fp8.md D.3)
-#: the 64-channel-head core (built, measured: module x1.04-1.12 at L512-2048, core + pass 1.01-1.25: NOT served): the gate is closed; FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64=<S> opens it (experiments)
+# head dim 32, every kind: gap x1.008-1.013, sustained x0.96-0.973, energy x0.95-0.971 at L1024 (docs/b200/fp8.md D.3)
+MIN_S = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS", "1024"))
+#: the 64-channel-head core (built, measured: module x1.04-1.12 at L512-2048, core + pass 1.01-1.25: NOT served): the gate is closed;
+#: FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64=<S> opens it (experiments)
 MIN_S64 = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64", str(1 << 30)))
-_QK_KINDS = frozenset(filter(None, os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_KINDS", "").split(",")))  # kinds besides "fused" (whose switch is the H100 module's FP8_QK) that take e4m3 q / k
+# kinds besides "fused" (whose switch is the H100 module's FP8_QK) that take e4m3 q / k
+_QK_KINDS = frozenset(filter(None, os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_KINDS", "").split(",")))
 HEADROOM = 4.0  # V scale: |v| * vinv <= 448 / HEADROOM at the calibration absmax
 
 
 def __getattr__(name):
     if name in _DELEGATED:
         return getattr(_hs, name)
-    if name == "FP8_QK":  # ``fp8.status()["triattn"]["qk"]``: the e4m3 q / k switch (the H100 module's, set by ``fp8.enable_triattn`` for the whitelisted models) AND a served gate (a closed gate = not served = False)
+    # ``fp8.status()["triattn"]["qk"]``: the e4m3 q / k switch (the H100 module's, set by ``fp8.enable_triattn`` for the whitelisted models)
+    # AND a served gate (a closed gate = not served = False)
+    if name == "FP8_QK":
         return bool(_hs.FP8_QK and min(_qk_mins().values()) < (1 << 30))
     raise AttributeError(name)
 
@@ -80,7 +91,9 @@ def _f8(defs: tuple = ()):
 def core_forward(q, k, v, bias, scale, vinv, guard, out=None, defs=(), vsc=None, qk=None):
     """e4m3 P / V core: q, k, v [B, N, S, H, 32] bf16, bias [B, H, S, S] bf16 pre-scaled by log2 e (the HB form) -> (out [B, N, S, H, 32], stat).
     vinv: fp32 [H] per-head V scale (v8 = v * vinv, a power of two), guard: int32 [2] ([0] running max of |v vinv| as float bits, [1] saturation flag)."""
-    if qk is not None:  # e4m3 q / k: qk = (qa0, ka0, qvi, lm0, qv) of the site (per-head fp32 [H]); the build with -DTF_Q8=1; q, k uint8 = the front already made them
+    # e4m3 q / k: qk = (qa0, ka0, qvi, lm0, qv) of the site (per-head fp32 [H]); the build with -DTF_Q8=1; q, k uint8 = the front already
+    # made them
+    if qk is not None:
         e = _f8(("-DTF_Q8=1",) if not defs else (*defs, "-DTF_Q8=1"))
         qa0, ka0, qvi, lm0, qv = qk
         q8, k8 = (q, k) if q.dtype == torch.uint8 else e.f8_qkq(q, k, qa0, ka0, qvi, guard)
@@ -112,7 +125,8 @@ def _guard(dev):
     g = _GUARDS.get(dev)
     if g is None:
         g = _GUARDS[dev] = torch.zeros(2, dtype=torch.int32, device=dev)
-        # the H100 module's own guard registry: ``h100_sm90.take_overflow`` (what ``fp8.check`` calls while the ``triattn`` slot is not registered) sees the
+        # the H100 module's own guard registry: ``h100_sm90.take_overflow`` (what ``fp8.check`` calls while the ``triattn`` slot is not
+        # registered) sees the
         # flag, and its ``rescale_all`` widens the scales registered below in place
         _hs._OVF[("b200_fp8", dev)] = g[1:]
     return g
@@ -138,7 +152,9 @@ def rescale_all(factor: float = 4.0) -> None:
     for s in _SITES.values():
         s.vinv.mul_(1.0 / factor)
         s.vsc.copy_(1.0 / s.vinv)
-        if s.qk:  # e4m3 q / k: q8 = q qa0 / qv, k8 = k ka0 / qv, the logit multiplier lm0 qv^2 (the product of the scales is 1 / qv^2: the logits keep their size); the same in-place form as the V scale
+        # e4m3 q / k: q8 = q qa0 / qv, k8 = k ka0 / qv, the logit multiplier lm0 qv^2 (the product of the scales is 1 / qv^2: the logits
+        # keep their size); the same in-place form as the V scale
+        if s.qk:
             s.qv.mul_(factor)
             s.qvi.copy_(1.0 / s.qv)
 
@@ -159,12 +175,14 @@ def _calibrate(dev, key, v, H, site=None):
     s.version = site._version if site is not None else 0
     if site is not None:
         weakref.finalize(site, _drop, (dev, key, H), s)
-    amax = torch.maximum(v.amax(dim=(0, 1, 2, 4)), -v.amin(dim=(0, 1, 2, 4))).float().clamp_min(1e-12)  # eager only: one sync (no fp32 / abs copy of V: 22 GB at d_pair 384 L3968)
+    # eager only: one sync (no fp32 / abs copy of V: 22 GB at d_pair 384 L3968)
+    amax = torch.maximum(v.amax(dim=(0, 1, 2, 4)), -v.amin(dim=(0, 1, 2, 4))).float().clamp_min(1e-12)
     s.vinv = torch.exp2(torch.floor(torch.log2(448.0 / (HEADROOM * amax)))).float().clamp_max(2.0**60).contiguous()
     s.vsc = (1.0 / s.vinv).contiguous()
     s.qk = None  # e4m3 q / k scales: calibrated on the first eager call that asks for them (``_calibrate_qk``)
     _SITES[(dev, key, H)] = s
-    # the H100 module's rescale_all (fp8.check()) multiplies its vscale by the factor and recomputes 1 / vscale in place: ours are registered there too
+    # the H100 module's rescale_all (fp8.check()) multiplies its vscale by the factor and recomputes 1 / vscale in place: ours are
+    # registered there too
     _hs._VS_AUTO[("b200_fp8", dev, key, H)] = s.vsc
     _hs._VINV[("b200_fp8", dev, key, H)] = s.vinv
     STATS["calibrations"] += 1
@@ -206,7 +224,8 @@ def _calibrate_qk(s, dev, key, H, q, k):
     s.qvi = torch.ones(H, dtype=torch.float32, device=q.device)
     s.lm0 = torch.ones(H, dtype=torch.float32, device=q.device)
     s.qk = True
-    _hs._VS_AUTO[("b200_fp8_qk", dev, key, H)] = s.qv  # the H100 module's rescale_all (when the slot is not registered) widens these in place as well
+    # the H100 module's rescale_all (when the slot is not registered) widens these in place as well
+    _hs._VS_AUTO[("b200_fp8_qk", dev, key, H)] = s.qv
     _hs._VINV[("b200_fp8_qk", dev, key, H)] = s.qvi
     STATS["qk_calibrations"] = STATS.get("qk_calibrations", 0) + 1
 
@@ -242,13 +261,16 @@ def route(kind, q, k, v, bias, scale, qs, site):
             return None
         s = _calibrate(q.device.index, site_key if site_key is not None else id(None), v, H, site)
     STATS["pv_fused" if kind == "fused" else "pv_d64" if kind == "d64" else "pv_front"] += 1
-    # e4m3 q / k as well (the H100 FP8_QK switch for the fused kind, the kind list of the experiment variable for the others), from the measured S gate of the kind
+    # e4m3 q / k as well (the H100 FP8_QK switch for the fused kind, the kind list of the experiment variable for the others), from the
+    # measured S gate of the kind
     qk = None
     if (kind == "fused" and hs.FP8_QK or kind in _QK_KINDS) and S >= _qk_mins()[kind]:
         if s.qk is None and not torch.cuda.is_current_stream_capturing():
             _calibrate_qk(s, q.device.index, site_key if site_key is not None else id(None), H, q, k)
-        # bf16 q / k arrive here only where the front does not write e4m3 rows (the calibration call, the wide fronts of d_pair 256 / 384, a capture of an uncalibrated site): the
-        # standalone q / k pass costs more than the e4m3 QK^T saves (docs/b200/fp8.md "TriAttn e4m3 q / k": x1.05 at L1024, x1.00 at L2048 against the P / V route), so the P / V core runs
+        # bf16 q / k arrive here only where the front does not write e4m3 rows (the calibration call, the wide fronts of d_pair 256 / 384, a
+        # capture of an uncalibrated site): the
+        # standalone q / k pass costs more than the e4m3 QK^T saves (docs/b200/fp8.md "TriAttn e4m3 q / k": x1.05 at L1024, x1.00 at L2048
+        # against the P / V route), so the P / V core runs
         # unless the experiment switch QK_PASS is on
         if s.qk and QK_PASS:
             qk = (s.qa0, s.ka0, s.qvi, s.lm0, s.qv)

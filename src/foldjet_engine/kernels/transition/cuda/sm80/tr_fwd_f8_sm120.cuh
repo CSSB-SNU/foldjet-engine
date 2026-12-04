@@ -1,18 +1,22 @@
-// tr_fwd_f8_sm120.cuh -- OPT-IN e4m3 Transition inference forward for the GeForce RTX 5090 (sm_120a), one kernel (fp8_sm120.py, docs/fp8.md "RTX 5090"):
+// tr_fwd_f8_sm120.cuh -- OPT-IN e4m3 Transition inference forward for the GeForce
+// RTX 5090 (sm_120a), one kernel (fp8_sm120.py, docs/fp8.md "RTX 5090"):
 //
-//   out = x + Ws (silu(Wa xn) * (Wb xn)),  xn = LN(x),  D = 128 / 256, H = 2 D / 4 D, bf16 in / out, both GEMMs on mma.sync.m16n8k32 e4m3 (fp32 accumulation).
+//   out = x + Ws (silu(Wa xn) * (Wb xn)),  xn = LN(x),  D = 128 / 256, H = 2 D / 4 D, bf16 in / out, both GEMMs on mma.sync.m16n8k32 e4m3
+//   (fp32 accumulation).
 //
-// The structure of tr_fwd_sm80.cuh (warp-owned rows for the whole hidden dimension, weights streaming from L2 through a cp.async ring of 32-hidden chunks with
-// FULL / EMPTY mbarriers and no CTA barrier), with e4m3 operands:
-//   * a warp owns 16 rows (one m16 tile: the fp32 output accumulator, D / 8 n8 tiles x 4, takes the registers the f16 one of the bf16 kernel gave to a second tile);
-//   * LayerNorm in fp32 straight into the GEMM1 A fragments as e4m3 (xn sx, sx = the power of two of the LayerNorm bound: cannot saturate); the thread's
-//     own 4 x 16 B of x per row are its fragments: GEMM1's K is permuted on the host (k32 step i, kernel k 4 q + j <-> column 32 i + 8 q + j, 16 + 4 q + j <->
-//     32 i + 8 q + 4 + j);
-//   * per 32 hidden units: GEMM1 (a | b, 8 n8 tiles x D / 32 k-steps) -> SwiGLU in fp32 in the C fragments -> h sh quantised in registers into the k32 A
-//     fragment of GEMM2 (the C columns {2q, 2q+1, 8+2q, 9+2q} of a thread are its 4 A bytes: Ws's K is permuted to match, fp8_sm90a._perm_k) -> GEMM2 (D / 8 MMAs);
+// The structure of tr_fwd_sm80.cuh (warp-owned rows for the whole hidden dimension, weights streaming from L2 through a cp.async ring of
+// 32-hidden chunks with FULL / EMPTY mbarriers and no CTA barrier), with e4m3 operands:
+//   * a warp owns 16 rows (one m16 tile: the fp32 output accumulator, D / 8 n8 tiles
+//     x 4, takes the registers the f16 one of the bf16 kernel gave to a second tile);
+//   * LayerNorm in fp32 straight into the GEMM1 A fragments as e4m3 (xn sx, sx = the power of two of the LayerNorm bound: cannot saturate);
+//     the thread's own 4 x 16 B of x per row are its fragments: GEMM1's K is permuted on the host (k32 step i, kernel k 4 q + j <-> column
+//     32 i + 8 q + j, 16 + 4 q + j <-> 32 i + 8 q + 4 + j);
+//   * per 32 hidden units: GEMM1 (a | b, 8 n8 tiles x D / 32 k-steps) -> SwiGLU in fp32 in the C fragments -> h sh quantised in registers
+//     into the k32 A fragment of GEMM2 (the C columns {2q, 2q+1, 8+2q, 9+2q} of a thread are its 4 A bytes: Ws's K is permuted to match,
+//     fp8_sm90a._perm_k) -> GEMM2 (D / 8 MMAs);
 //   * the output accumulator starts at x (sh s2) and ends multiplied by 1 / (sh s2) (powers of two: the residual is exact in fp32).
-// Scales sc (device, so a captured graph follows a rescale): [0] sx, [1] 0.5 / (sx s1) (a / 2 for silu(a) = a' (1 + tanh a')), [2] sh / (sx s1), [3] sh s2,
-// [4] 1 / (sh s2).  peak: atomicMax of |h sh| (float bits) before the cast -- the guard (> 448: some value saturated).
+// Scales sc (device, so a captured graph follows a rescale): [0] sx, [1] 0.5 / (sx s1) (a / 2 for silu(a) = a' (1 + tanh a')), [2] sh / (sx
+// s1), [3] sh s2, [4] 1 / (sh s2).  peak: atomicMax of |h sh| (float bits) before the cast -- the guard (> 448: some value saturated).
 #pragma once
 #include "tr_fwd_sm80.cuh"
 
@@ -36,7 +40,8 @@ struct TrF8Cfg {
 #ifndef TR8_FINE
 #define TR8_FINE (D_ >= 256)
 #endif
-  static constexpr bool FINE = TR8_FINE;                        // GEMM1 B fragments one 16-row block ahead instead of one k-step (registers)
+  static constexpr bool FINE = TR8_FINE;                        // GEMM1 B fragments one 16-row block
+                                                                // ahead instead of one k-step (registers)
 #ifndef TR8_RELOAD
 #define TR8_RELOAD (D_ >= 256)
 #endif
@@ -105,7 +110,8 @@ DEVI void tile8(const Tr8Params& p, TrWarp& w, int r0, int nr0, int nmt, float& 
   const int g8 = w.g8, q = w.q;
   const float sx = __ldg(p.sc), sa = __ldg(p.sc + 1), sb = __ldg(p.sc + 2), c2 = __ldg(p.sc + 3), ic2 = __ldg(p.sc + 4);
 
-  // ---- LayerNorm of rows r0 + 8 hr + g8 -> e4m3 A fragments fa[i] (k32 step i: words 0 / 2 row g8, 1 / 3 row g8 + 8); the accumulator starts at x c2
+  // ---- LayerNorm of rows r0 + 8 hr + g8 -> e4m3 A fragments fa[i] (k32 step
+  // i: words 0 / 2 row g8, 1 / 3 row g8 + 8); the accumulator starts at x c2
   uint32_t fa[NS][4];
   float acc2[NJ][4];
 #pragma unroll
@@ -215,7 +221,8 @@ DEVI void tile8(const Tr8Params& p, TrWarp& w, int r0, int nr0, int nmt, float& 
     }
     uint32_t bs[2][4];
     ldsm_x4(bs[0], wb + w.w2_off);
-    // SwiGLU (fp32) -> h sh as the GEMM2 A fragment: word 0 row g8 = tiles 0, 1 (c0, c1), word 1 row g8 + 8 (c2, c3), words 2 / 3 = tiles 2, 3
+    // SwiGLU (fp32) -> h sh as the GEMM2 A fragment: word 0 row g8 = tiles
+    // 0, 1 (c0, c1), word 1 row g8 + 8 (c2, c3), words 2 / 3 = tiles 2, 3
     uint32_t ha[4];
 #pragma unroll
     for (int wd = 0; wd < 4; ++wd) {

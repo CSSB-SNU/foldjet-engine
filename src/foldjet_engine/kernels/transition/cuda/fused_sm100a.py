@@ -21,6 +21,7 @@ over the pair). Measured on a B200 (1000 W cap) at the AF3 pair width, CUDA-grap
 multiple of 128. ``supported()`` is the whole gate; everything it rejects keeps the existing path. ``dgamma`` / ``dbeta`` and
 the weight gradients are summed in a fixed order (no atomics), so a replay is bit-identical.
 """
+# history: docs/version_history/kernels.transition.cuda.fused_sm100a.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 import functools
@@ -57,8 +58,8 @@ DW_REPL = 9
 #: [16 384, 128] step, graph, L2 flushed, three alternated rounds: mean 56.7-56.8 -> 56.4-56.6 us). Module constants (A/B runs edit them).
 DW_REPL_SMALL = 8
 DW_REPL_SMALL_TILES = 128
-#: (S90, 2026-11-18) from DW_REPL_LARGE_TILES row tiles: 10 replicas ([409 600 / 589 824, 128] n 4 step, graph, L2 flushed: 654.0 / 942.2 -> 647.2 /
-#: 913.4 us; 262 144 rows 426.0 -> 430.1 us, so not below; 12 is 1149 us). DW_REPL_LARGE_TILES = 1 << 30: the old counts (A/B).
+#: from DW_REPL_LARGE_TILES row tiles: 10 replicas (faster at [409 600 / 589 824, 128] n 4, not at 262 144 rows; 12 is slower).
+#: DW_REPL_LARGE_TILES = 1 << 30: the old counts (A/B).
 DW_REPL_LARGE = 10
 DW_REPL_LARGE_TILES = 3200
 

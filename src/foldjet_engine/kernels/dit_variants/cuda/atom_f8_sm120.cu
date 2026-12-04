@@ -1,14 +1,14 @@
 // atom_f8_sm120.cu -- OPT-IN e4m3 row passes of the RTX 5090 (sm_120a) atom DiT FP8 route (dit_variants/cuda/atom_fp8_sm120.py, docs/fp8.md
-// "RTX 5090"). The atom block of train.py's atom_fwd (D = 128, one warp a row, 4 values a lane) with the rows that feed a GEMM written as e4m3
-// with a DYNAMIC per-row scale (row max / 448: nothing saturates) instead of bf16; the GEMMs are cuBLASLt e4m3 with row-wise scales
+// "RTX 5090"). The atom block of train.py's atom_fwd (D = 128, one warp a row, 4 values a lane) with the rows that feed a GEMM written as
+// e4m3 with a DYNAMIC per-row scale (row max / 448: nothing saturates) instead of bf16; the GEMMs are cuBLASLt e4m3 with row-wise scales
 // (torch._scaled_mm). Inference only (no statistics saved); the conditioning table tab [T, 8 D] (row r reads tab row r % T) in bf16.
 //
 //   ln_mod_q8   xhat = LN(x);  out_i = xhat f(sc_i) + sh_i  (i < n; chain: out_1 = LN(out_0) f(sc_1) + sh_1, Protenix's K / V AdaLN)
 //   res_ln_q8   xp = x + sigmoid(gA) ya (fp32, stored for the residual-out pass; gA raw in mode bit 1);  xt = LN(xp) f(scT) + shT
 //   gate_q8     og = sigmoid(g) o
 //   glu_q8      h = silu(a) b (up: silu(a) b u),  H = 256
-// f(s) = sigmoid(s) (``mode`` bit 0) or s. ``mode`` bit 1 = ESMFold2 (AtomDiTESMFold2Pair, train_rows.cu's RMS mode): every AdaLN an affine-free
-// RMSNorm (mean 0: xhat = x rstd) and the residual gate gA raw (no sigmoid).
+// f(s) = sigmoid(s) (``mode`` bit 0) or s. ``mode`` bit 1 = ESMFold2 (AtomDiTESMFold2Pair, train_rows.cu's RMS mode): every AdaLN an
+// affine-free RMSNorm (mean 0: xhat = x rstd) and the residual gate gA raw (no sigmoid).
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>

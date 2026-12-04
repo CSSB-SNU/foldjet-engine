@@ -85,7 +85,8 @@ std::vector<torch::Tensor> bwd(torch::Tensor dy, torch::Tensor x, torch::Tensor 
   TORCH_CHECK(dy.is_contiguous() && x.is_contiguous() && xn.is_contiguous() && stats.is_contiguous(), "contiguous inputs");
   const int64_t T = x.size(0);
   TORCH_CHECK(T % 256 == 0 && dy.size(0) == T && xn.size(0) == T && stats.size(0) == T, "T % 256 and matching rows");
-  const int nsm = num_sms(), nrep = nrep_in > 0 ? (int)nrep_in : std::max(1, 2 * nsm / 8);   // PW grid: 8 slices x nrep = two waves (27: 1.4 % faster than 13 at L768)
+  const int nsm = num_sms(), nrep = nrep_in > 0 ? (int)nrep_in : std::max(1, 2 * nsm / 8);   // PW grid: 8 slices x nrep = two waves
+                                                                                             // (27: 1.4 % faster than 13 at L768)
   auto f32 = x.options().dtype(at::kFloat);
   auto ab = torch::empty({3 * T * 512}, x.options());                // [T / 16][32 K][dA | dB | (unused)][32 lanes] 16 B
   auto part = torch::empty({nrep, 3, 512, 128}, f32);
@@ -128,7 +129,8 @@ std::vector<torch::Tensor> bwd(torch::Tensor dy, torch::Tensor x, torch::Tensor 
 }
 
 // weight packing in one launch: out16[j] = cvt(scale * src[idx16[j]]), out32[j] = src32[idx32[j]].  idx16 entry: bits 0-25 element,
-// 26-27 source (Wa | Wb | Ws, bf16), 28: x 0.5, 29: f16 (else bf16), 30: x TR_RESID_SCALE (the squeeze weights); idx32: bits 0-25 element, 26: beta (else gamma), f32 sources
+// 26-27 source (Wa | Wb | Ws, bf16), 28: x 0.5, 29: f16 (else bf16), 30: x TR_RESID_SCALE
+// (the squeeze weights); idx32: bits 0-25 element, 26: beta (else gamma), f32 sources
 __global__ void pack_kernel(const __nv_bfloat16* __restrict__ wa, const __nv_bfloat16* __restrict__ wb, const __nv_bfloat16* __restrict__ ws,
                             const float* __restrict__ gamma, const float* __restrict__ beta, const int* __restrict__ idx16, int n16,
                             uint16_t* __restrict__ out16, const int* __restrict__ idx32, int n32, float* __restrict__ out32) {

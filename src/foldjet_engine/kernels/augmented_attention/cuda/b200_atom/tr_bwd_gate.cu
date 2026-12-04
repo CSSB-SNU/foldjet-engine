@@ -124,10 +124,12 @@ using namespace s100;
 #define DIAG 0                             // 1: no compute math (handshakes only), 2: no MMAs
 #endif
 #ifndef UP
-#define UP 0                               // Boltz-2 (B200 variant path, 2026-11-17): the up-gated SwiGLU h = rn(rn(rn(silu(a)) b) u), u = rn(x2 Wu^T):
-#endif                                     //   sb = rn(sl b);  dsb = rn(dh u);  du = rn(dh sb);  ds = rn(dsb b);  db = rn(dsb sl);  da as below from ds
-                                           // Wu [256][128] stays in shared memory (mwup: no TMEM columns left), a fourth accumulator u^T at 48;
-                                           // DAB = [da | db | du] [M, 768]; one input stage per warpgroup (the stage is 48 KB, Wu 64 KB)
+#define UP 0                               // Boltz-2 (B200 variant path): the up-gated SwiGLU h = rn(rn(rn(silu(a)) b) u), u = rn(x2 Wu^T):
+#endif                                     //   sb = rn(sl b);  dsb = rn(dh u);  du = rn(dh sb);  ds = rn(dsb b);  db = rn(dsb sl);  da as
+                                           //   below from ds
+                                           // Wu [256][128] stays in shared memory (mwup: no TMEM columns left), a fourth accumulator u^T at
+                                           // 48; DAB = [da | db | du] [M, 768]; one input stage per warpgroup (the stage is 48 KB, Wu 64
+                                           // KB)
 #ifndef NSW
 #define NSW (UP ? 1 : 2)                   // input stages per warpgroup
 #endif
@@ -138,7 +140,8 @@ constexpr int R = 16;
 constexpr int KB = R * 128;                                                // [16 rows][64] bf16, SW128 (2 KB)
 constexpr int T_ = 2 * KB;                                                 // [16][128] row-major tile (4 KB)
 constexpr int O_DY = 0, O_T = T_, O_ST = 2 * T_, O_X2 = 3 * T_, O_H = 4 * T_, O_DAB = 6 * T_, STG = (UP ? 12 : 10) * T_;
-constexpr int O_WU = 2 * NSW * STG;                                        // UP: Wu, hidden chunk hc at 32768 hc (K-major SW128, two 64-wide K blocks);
+constexpr int O_WU = 2 * NSW * STG;                                        // UP: Wu, hidden chunk hc at 32768 hc
+                                                                           // (K-major SW128, two 64-wide K blocks);
 constexpr int O_WEND = O_WU + (UP ? 65536 : 0);                            // under the weights' staging units: loaded once they are in TMEM
 constexpr int O_BAR = (O_WEND > 6 * 32768 ? O_WEND : 6 * 32768), O_RED = O_BAR + 512;
 constexpr int SMEM = O_RED + 8 * 128 * 4;
@@ -194,7 +197,8 @@ atom_tr_bwd_gate_sm100(const __grid_constant__ CUtensorMap mdy, const __grid_con
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     TileSched S;
     S.init(w, ntT, ntile, mrows);
@@ -249,7 +253,8 @@ atom_tr_bwd_gate_sm100(const __grid_constant__ CUtensorMap mdy, const __grid_con
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     TileSched S;
     S.init(w, ntT, ntile, mrows);
@@ -310,7 +315,8 @@ atom_tr_bwd_gate_sm100(const __grid_constant__ CUtensorMap mdy, const __grid_con
       for (int e = 0; e < 8; ++e) tacc[b][e] = 0.f;
     const uint32_t fj = (uint32_t)(8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
     auto faddr = [&](uint32_t base, uint32_t ch) { return base + (ch >> 6) * KB + fj * 128u + ((((ch & 63u) >> 3) ^ (fj & 7u)) << 4); };
-    float bsum[16];                                                        // d bts over this thread's rows: channels 8 ak + e, 64 + 8 ak + e
+    float bsum[16];                                                        // d bts over this thread's rows:
+                                                                           // channels 8 ak + e, 64 + 8 ak + e
 #pragma unroll
     for (int e = 0; e < 16; ++e) bsum[e] = 0.f;
     for (int i = 0; i < S.cnt; ++i) {

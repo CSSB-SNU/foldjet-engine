@@ -1,4 +1,6 @@
-// wgrad5_sm120.cu -- the five weight gradients of the SWA atom DiT block in one grouped split-K GEMM kernel + one reduction (the A100 research kernel wgrad_grouped5.cu with its fixed batch sizes opened to any row count K, several split / stage variants), RTX 5090 (sm_120a, 99 KB)
+// wgrad5_sm120.cu -- the five weight gradients of the SWA atom DiT block in one grouped split-K
+// GEMM kernel + one reduction (the A100 research kernel wgrad_grouped5.cu with its fixed batch
+// sizes opened to any row count K, several split / stage variants), RTX 5090 (sm_120a, 99 KB)
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -183,7 +185,8 @@ void launch(GroupParams p,float *qkv,float *gate,float *wu,float *wo,float *wd){
  grouped_kernel<C,W,Down,SQ,SW,SD,HALF><<<blocks,C::THREADS,smem,at::cuda::getCurrentCUDAStream()>>>(p);C10_CUDA_KERNEL_LAUNCH_CHECK();
  grouped_reduce_kernel<SQ,SW,SD><<<(2*512*128+128*128+128*256)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(p.partial,qkv,gate,wu,wo,wd);C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-// variant: 0: 128 x 128 tiles, 8 warps, 5 stages (80 KB), 16 splits of K for every product; 1: 3 stages (48 KB, two CTAs an SM), 32 splits; 2: 5 stages, 8 splits; 3: 4 stages (64 KB), 16 splits
+// variant: 0: 128 x 128 tiles, 8 warps, 5 stages (80 KB), 16 splits of K for every product; 1: 3
+// stages (48 KB, two CTAs an SM), 32 splits; 2: 5 stages, 8 splits; 3: 4 stages (64 KB), 16 splits
 template <class C, int SQ, int SW, int SD>
 void run_v(GroupParams p, float* pq, float* pg, float* pu, float* po, float* pd) { launch<C, C, C, SQ, SW, SD>(p, pq, pg, pu, po, pd); }
 

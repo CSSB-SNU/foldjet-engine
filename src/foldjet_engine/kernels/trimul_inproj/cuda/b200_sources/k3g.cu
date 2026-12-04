@@ -45,7 +45,8 @@ static __device__ unsigned long long g_tl[160][16];
 #define K3_LNIN1 1   // LN_in statistics in one pivot-shifted pass (0: the two-pass form)
 #endif
 #ifndef K3_ABL
-#define K3_ABL 0   // timing ablations (wrong results): 1 no LN_out affine, 2 no LN_out stats, 4 no LN_in stats, 8 no epilogue math, 16 no LN_in affine
+#define K3_ABL 0   // timing ablations (wrong results): 1 no LN_out affine, 2 no LN_out
+                   // stats, 4 no LN_in stats, 8 no epilogue math, 16 no LN_in affine
 #endif
 #ifndef K3_SIG
 #define K3_SIG 2   // epilogue sigmoid: 0 ex2 + rcp (two MUFU ops), 1 ex2 + Newton reciprocal, 2 tanh.approx (one MUFU op)
@@ -77,10 +78,12 @@ constexpr int NWP = K3_NWP;
 #define K3_EPW 16
 #endif
 #ifndef K3_LNOM
-#define K3_LNOM 1   // LN_out warp assignment at H == C (measured: -5 % there, +5 % at C64 H128): warps 8-11 take both token groups; 0 / other shapes: warps 4-7 (after LN_in) take group 1, warps 8-11 group 0
+#define K3_LNOM 1   // LN_out warp assignment at H == C (measured: -5 % there, +5 % at C64 H128): warps 8-11 take
+                    // both token groups; 0 / other shapes: warps 4-7 (after LN_in) take group 1, warps 8-11 group 0
 #endif
 #ifndef K3_NXB
-#define K3_NXB 3   // x tile ring depth (S90: the x tile's life, load -> LN_in -> products -> epilogue -> store, is ~2 tile periods at C = 64 / 128)
+#define K3_NXB 3   // x tile ring depth (S90: the x tile's life, load -> LN_in ->
+                   // products -> epilogue -> store, is ~2 tile periods at C = 64 / 128)
 #endif
 constexpr int NXB = K3_NXB;
 #ifndef K3_NAB
@@ -93,10 +96,12 @@ constexpr int NXB = K3_NXB;
 #define K3_WRES 1   // the whole Wp fits the ring (H / 64 <= NWP): loaded once per CTA and kept, not re-streamed per tile
 #endif
 #ifndef K3_EARLY
-#define K3_EARLY 0   // 1: every first load issued by thread 0 at kernel entry: with the PDL launch no faster at L128, slower at L256 (D64 eval 32.7 -> 34.7 us)
+#define K3_EARLY 0   // 1: every first load issued by thread 0 at kernel entry: with the PDL
+                     // launch no faster at L128, slower at L256 (D64 eval 32.7 -> 34.7 us)
 #endif
 #ifndef K3_PDL
-#define K3_PDL 1   // launched as a programmatic dependent of the contraction: set-up, x / weight loads and LN_in overlap its tail; t after griddepcontrol.wait
+#define K3_PDL 1   // launched as a programmatic dependent of the contraction: set-up, x /
+                   // weight loads and LN_in overlap its tail; t after griddepcontrol.wait
 #endif
 #ifndef K3_TRIG
 #define K3_TRIG 1   // launch_dependents at entry: the PDL b1s schedules its CTAs as this grid's retire
@@ -130,8 +135,9 @@ struct Geo {
   static constexpr int TT = H * TOK * 2;        // tri tile [H ch][128 tok] as 2 token halves of [H][64] SW128
   static constexpr int WPB = C * 64 * 2;        // Wp K-block [C rows][64 k]
   static constexpr int WG = C * C * 2;          // Wg [C][C] (C / 64 K-blocks of [C rows][64 k])
-  // x tile ring depth / tri slots of this shape. Inference at C = H = 128 (SV 0): K3_INF_NXB x tiles and K3_NTH_BIG tri half slots (S90 part 6: the next tile's t lands
-  // during this tile's LayerNorm); every other shape / training: K3_NXB x tiles (S90 training: the x tile's life is ~2 tile periods) where the shared memory allows, else 2
+  // x tile ring depth / tri slots of this shape. Inference at C = H = 128 (SV 0): K3_INF_NXB x tiles and K3_NTH_BIG tri half slots (S90
+  // the next tile's t lands during this tile's LayerNorm); every other shape / training: K3_NXB x tiles (S90 training: the x tile's
+  // life is ~2 tile periods) where the shared memory allows, else 2
   static constexpr int NTHG = (SV == 0 && C == 128 && H == 128) ? K3_NTH_BIG : K3_NTH;
   static constexpr int NXB0 = (NTHG > K3_NTH) ? K3_INF_NXB : K3_NXB;
   static constexpr int NXG0 = WG + NWP * WPB + NXB0 * XT + NTHG * (TT / 2) + 8 * H + (K3_GSMEM ? 8 * C : 0) + BARPAD + 1024 + (C == 64 ? NXB0 * XT : 0);
@@ -500,7 +506,8 @@ __global__ void __launch_bounds__(512, 1)
       for (int kb = 0; kb < C / 64; ++kb) tma_load_2d(sm + O_X + b * XT + kb * KBB, &mx, &B.x_full[b], kb * 64, row0, EVICT_FIRST);
 #if K3_PFX
       if (SAVE == 0)   // inference only: training keeps its validated schedule
-      if (i + 1 < n_local) {   // L2 prefetch of the next tile's x boxes (its slot frees ~one tile period later; the load then hits L2, not HBM)
+      if (i + 1 < n_local) {   // L2 prefetch of the next tile's x boxes (its slot frees
+                               // ~one tile period later; the load then hits L2, not HBM)
         const int nrow = tile_row0(i + 1);
         for (int kb = 0; kb < C / 64; ++kb)
           asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" :: "l"(reinterpret_cast<uint64_t>(&mx)), "r"(kb * 64), "r"(nrow) : "memory");
@@ -531,7 +538,8 @@ __global__ void __launch_bounds__(512, 1)
       const uint32_t xr = su + O_X + b * XT;
       auto ldx = [&](int q) { return lds128(xr + (q >> 3) * KBB + sw128(r, q & 7)); };
 #if K3_LNIN1
-      // LN_in statistics in one pass: sums of x - k and (x - k)^2 about the row's first element k (the pivot keeps the variance from cancelling)
+      // LN_in statistics in one pass: sums of x - k and (x - k)^2 about the
+      // row's first element k (the pivot keeps the variance from cancelling)
       float mean, rs;
       float2 nm;
       {
@@ -631,7 +639,7 @@ __global__ void __launch_bounds__(512, 1)
       if (LNOM) lnout_tile(i, 1, true);
     }
   }
-  // ------------------------------------------------------------------ epilogue: thread = token row; part 0: warps 12-15 (all the
+  // ------------------------------------------------------------------ epilogue: thread = token row: warps 12-15 (all the
   // channels, or the lower half when warps 4-7 take the upper half: part 1, one-tile CTAs)
   auto epilogue = [&](const int part) {
     const int r = (warp & 3) * 32 + lane;

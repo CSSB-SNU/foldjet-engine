@@ -44,6 +44,8 @@ Unlike the research stack runner (branch ``b200/token-dit``), a DiTBlock call se
 LayerNorm are computed per block rather than once per stack.
 """
 
+# history: docs/version_history/kernels.integrations.token_dit_train.md
+
 from __future__ import annotations
 
 import os
@@ -62,8 +64,11 @@ D, DC, DP, H, DH = 768, 384, 128, 16, 48  # the default layout; serves() takes L
 H100_DC = 768  # the other conditioning width the H100 training block serves (row kernels built per cond width)
 #: (heads, d_single): 16 x 48, 24 x 32, 12 x 64 and 16 x 64 (d 1024), bf16 and fp32 (the TF32 cores are built per layout too)
 LAYOUTS = ((16, 768), (24, 768), (12, 768), (16, 1024))
-SHARED_COND = True  # a conditioning shared by the samples runs its GEMMs on L rows (``_shared_cond``); False: per sample (the A / B switch of the tests)
-PAIR_APB = True  # the H100 bf16 pair bias on the AttentionPairBias tensor-core kernels (``_pair_apb``); False: the TF32 row kernels (the A / B switch of the tests)
+# a conditioning shared by the samples runs its GEMMs on L rows (``_shared_cond``); False: per sample (the A / B switch of the tests)
+SHARED_COND = True
+# the H100 bf16 pair bias on the AttentionPairBias tensor-core kernels (``_pair_apb``); False: the TF32 row kernels (the A / B switch of the
+# tests)
+PAIR_APB = True
 QM = 128  # the attention kernels' query / key tile: L is padded to a multiple of it
 EPS = 1e-5
 BF = torch.bfloat16
@@ -157,9 +162,9 @@ def serves(module, single, cond, pair, mask, compute_dtype=None, extra=None) -> 
         return False
     if opts == VARIANT_DEFAULT or cap == (9, 0):
         return True
-    # B200, a model's options (the training rows' OPT_* bits, the torch pack). 2026-11-17: the flat q / k LayerNorm (RoseTTAFold3, qknorm
-    # mode 2) leaves q unscaled for the B200 cores (they apply 1 / sqrt(head dim) themselves; the H100 exp2 scale had made it RED) and the
-    # identity AdaLN in fp32 (Chai-1) reads the fp32 cond itself as its raw conditioning: both served.
+    # B200, a model's options (the training rows' OPT_* bits, the torch pack): the flat q / k LayerNorm (RoseTTAFold3, qknorm mode 2)
+    # leaves q unscaled for the B200 cores (they apply 1 / sqrt(head dim) themselves) and the identity AdaLN in fp32 (Chai-1) reads the
+    # fp32 cond itself as its raw conditioning: both served.
     return True
 
 
@@ -187,7 +192,7 @@ def _mm32(a, b, out=None):
     tiles = -(-n // 128) * -(-k // 128)
     nsm = num_sms(a.device)
     s = 1
-    # (B200, 2026-11-17: only from 4096 rows -- below, the batched GEMM + its sum cost more than the one GEMM: 17 against ~8 us at 1024 rows)
+    # (B200: only from 4096 rows -- below, the batched GEMM + its sum cost more than the one GEMM: 17 against ~8 us at 1024 rows)
     if tiles < 128 and m >= 4096 and not _sm90(a.device) and b.is_contiguous() and a.t().is_contiguous():
         # (Hopper: the split costs ~440 us a step at A = 48, L768 -- measured dWo / dWg / dWn / dWsq 207 / 284 / 436 / 444 us as
         #  one GEMM against 319 / 321 / 548 / 627 us split in four)
@@ -203,16 +208,17 @@ _ONES: dict = {}
 
 #: B200: independent stages of a captured training step as parallel branches of the graph (FOLDJET_ENGINE_TOKEN_B200_STREAMS=0: one chain)
 _STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
-#: B200: weight gradients straight into their leaves, the rest of the final gradients beside the chain (``_final_b200``; 0: one final kernel)
+#: B200: weight gradients straight into their leaves, the rest of the final gradients beside the chain (``_final_b200``; 0: one final
+#: kernel)
 _FINAL_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FINAL", "1") != "0"
-#: B200 bf16, one sample (2026-11-17, part 7): attn_dkv reads the bias as stored (``sm100.backward(bias_nt=True)``, -DBIASNT=1) -- no
-#: bias_transpose launch on the backward chain (the same values). FOLDJET_ENGINE_TOKEN_B200_BIASNT=0: the transpose as before; 1: one
-#: sample only (part 7); 2 (part 10, default): every sample count -- the bias is shared by the samples, attn_dkv's tile does not depend on one
+#: B200 bf16: attn_dkv reads the bias as stored (``sm100.backward(bias_nt=True)``, -DBIASNT=1) -- no bias_transpose launch on the
+#: backward chain (the same values). FOLDJET_ENGINE_TOKEN_B200_BIASNT=0: the transpose; 1: one sample only; 2 (default): every sample
+#: count -- the bias is shared by the samples, attn_dkv's tile does not depend on one
 _BIASNT_B200 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_BIASNT", "2"))
-#: B200 training (part 10): both to_scale weight gradients on side stream 0 right after dWo (dGg is complete there) instead of behind
-#: the four q | k | v | g weight gradients at the end of side stream 2, the step's last branch (FOLDJET_ENGINE_TOKEN_B200_GEARLY=0: as before)
+#: B200 training: both to_scale weight gradients on side stream 0 right after dWo (dGg is complete there) instead of behind the four
+#: q | k | v | g weight gradients at the end of side stream 2, the step's last branch (FOLDJET_ENGINE_TOKEN_B200_GEARLY=0: behind them)
 _GEARLY_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_GEARLY", "1") != "0"
-#: B200 bf16 training (part 7): attn_dqb on side stream 2 beside attn_dkv (both read only their inputs; dQ / dbias joined before
+#: B200 bf16 training: attn_dqb on side stream 2 beside attn_dkv (both read only their inputs; dQ / dbias joined before
 #: qknorm_bwd / the pair backward). The two grids are heads x (L / 128)^2 and A heads L / 128 work items: 16 + 16 CTAs at L 128.
 _DQB_SIDE_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_DQB_SIDE", "1") != "0"
 
@@ -222,7 +228,7 @@ class _Side:
     the other cards never fork -- ``run`` then calls in place). A captured step on one stream is a chain; the stages that read nothing
     of the main chain run as parallel branches: forward, the gate GEMM and the pair pass (joined before the core); backward, the six
     weight-gradient GEMMs (leaves: only the final gradients read them) and the pair backward (it needs dbias only). One-sample steps
-    are launch-bound (~75 kernels of 2-8 us on a few SMs each), so a branch runs beside the chain, not behind it (2026-11-17).
+    are launch-bound (~75 kernels of 2-8 us on a few SMs each), so a branch runs beside the chain, not behind it.
 
     The rules of ``side``: ``run`` orders the side stream after everything launched so far on the current stream; every tensor a side
     kernel reads or writes stays referenced until ``join`` (the callers' locals), and the main chain reads no side result before it."""
@@ -260,8 +266,8 @@ class _Side:
 
 
 def _colsum(t):
-    """Column sums of a tall fp32 [n, k] (the row kernels' per-block partial rows) as one cuBLAS gemv with a cached ones vector: B200
-    (2026-11-17). ``t.sum(0)`` is a strided reduction per column there: 20 us for [888, 1536], 13 us for [256, 3840]; gemv ~3 us (no
+    """Column sums of a tall fp32 [n, k] (the row kernels' per-block partial rows) as one cuBLAS gemv with a cached ones vector: B200.
+    ``t.sum(0)`` is a strided reduction per column there: 20 us for [888, 1536], 13 us for [256, 3840]; gemv ~3 us (no
     tensor cores: full fp32, deterministic)."""
     key = (t.shape[0], t.device)
     o = _ONES.get(key)
@@ -301,8 +307,8 @@ def _native90(dev):
 
 def _nrows(dev):
     """The fused weight pack, conditioning prep / backward and final-gradient kernels of the native path (generic CUDA in
-    ``token_dit_train_rows.cu``): H100, and B200 since 2026-11-17 (its torch pack and per-leaf gradient copies were ~60 small kernels
-    of a training step). The attention-side native pieces (``train_bias90``, ``_native_attn_bwd90``, owned GEMMs) stay H100 only."""
+    ``token_dit_train_rows.cu``): H100 and B200 (the torch pack and per-leaf gradient copies are ~60 small kernels of a training
+    step). The attention-side native pieces (``train_bias90``, ``_native_attn_bwd90``, owned GEMMs) stay H100 only."""
     return torch.device(dev).type == "cuda" and torch.cuda.get_device_capability(dev) in ((9, 0), (10, 0))
 
 
@@ -499,8 +505,8 @@ def _pack(P, qk, dev, at, opts=None):
     ``opts``: a model's options (None: the defaults), packed by the torch branch from the block's leaves (``_leaves``): no gating
     query -> the gate rows' bias +1e4 (sigmoid = 1, its gradient 0); the up-gate transition -> Wab = [W_a; W_b; W_u]; the flat q / k
     LayerNorm -> nq / nk / nqb / nkb its [D] affine."""
-    # (B200, 2026-11-17: a model's options too -- the canonical leaves through the native pack, then ``_pack_options``; the torch pack was
-    # ~25 small kernels, ~60 us of a Boltz-2 / RoseTTAFold3 / Chai-1 training step)
+    # (B200: a model's options too -- the canonical leaves through the native pack, then ``_pack_options``; the torch pack is ~25 small
+    # kernels, ~60 us of a Boltz-2 / RoseTTAFold3 / Chai-1 training step)
     native = _nrows(dev) and (opts is None or not _sm90(dev))
     key = (native, opts, *((t.data_ptr(), t._version) for t in P.values()))
     slot = _capture.scoped((next(iter(P.values())).data_ptr(), at))
@@ -645,10 +651,9 @@ def _swiglu_gemm(xt, wab):
     return _GSW[idx]
 
 
-#: B200 bf16 training up to this many rows (round 3 part 6): dchat = dG Wn ([M, 4D] x [4D, cond]) as ONE split-K cluster launch
-#: (``tdt_epi.mm``, K split 8, the partial tiles summed in rank order over distributed shared memory) -- cuBLAS split K into a
-#: separate reduce kernel, both on the step's tail after the last row pass. Measured r101 L 128 203.9 -> 198.0 us, r144 L 256 214.2 ->
-#: 207.0, r261 L 128 186.6 -> 174-185; at 1024 rows (r286 S 8) 6 % slower, so not there. 0: cuBLAS
+#: B200 bf16 training up to this many rows: dchat = dG Wn ([M, 4D] x [4D, cond]) as ONE split-K cluster launch (``tdt_epi.mm``, K split
+#: 8, the partial tiles summed in rank order over distributed shared memory) -- cuBLAS splits K into a separate reduce kernel, both on
+#: the step's tail after the last row pass. Faster up to 256 rows; 6 % slower at 1024 rows, so not there. 0: cuBLAS
 _DC_B200_ROWS = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_DC_ROWS", "256"))
 
 
@@ -784,13 +789,12 @@ def _pair_fused(h100, fp32, dp) -> bool:
     """The H100 bf16 block builds its bias with the one-pass pair kernel (LN(pair) Wf^T on TF32 tensor cores, the extra term added in the same
     pass, no LN(pair) written) and differentiates it with its one-pass backward (dpair and the dWf partials): it keeps no LN(pair) either.
     Every pair width it serves (128; 256, Protenix-v2's diffusion pair; 512, IntelliFold2's): the kernels are built per width. B200 bf16
-    since 2026-11-17 (natural units, the key mask as -inf in the same pass): it ran the LN(pair) rows, a bias GEMM and a mask fill forward,
-    two GEMMs and the LN backward rows on the way back (r144 master L 512: 88 + 102 us of 414)."""
+    too (natural units, the key mask as -inf in the same pass)."""
     return not fp32 and dp in (128, 256, 512)
 
 
 def _pair_bwd_apb(h100, fp32, DB, p2, wf_at, dpair, H, L):
-    """B200 bf16, pair 128 (2026-11-17): AttentionPairBias's one-pass pair backward (``apb`` ``pair_bias_bwd``: TMA-fed tiles, bf16 tensor
+    """B200 bf16, pair 128: AttentionPairBias's one-pass pair backward (``apb`` ``pair_bias_bwd``: TMA-fed tiles, bf16 tensor
     cores, LN(pair) recomputed) -- 46 against 80 us at L 512 for the training rows' ``pair_bias_bwd`` (per-row TF32 tiles). dpair is
     written into ``dpair``; returns dWf [H, 128] (the blocks' partial rows added in block order: bitwise repeatable), or None where
     it does not serve (the caller's pass then)."""
@@ -831,7 +835,7 @@ def _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw):
         from foldjet_engine.kernels.augmented_attention.cuda import apb
 
         if not h100 and extra is None and p2.is_contiguous() and H in apb.PAIR_WIDTHS.get(dpw, ()):
-            # B200 bf16 (2026-11-17): AttentionPairBias's one-pass forward with the row stats (bulk-loaded tiles, the bf16 folded weight):
+            # B200 bf16: AttentionPairBias's one-pass forward with the row stats (bulk-loaded tiles, the bf16 folded weight):
             # 16 pair rows / ns against 4.6 for ``pair_bias`` below (57 us at L 512); natural units, masked keys -inf, (mean, rstd) for
             # ``pair_bias_bwd``
             apb.ext().pair_bias_fwd_stats(
@@ -948,14 +952,14 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     Mc = L if _shared_cond(single, cond) else M  # rows of the conditioning products (L: shared by the samples)
     assert Mc == M or (native and plain)
     # q / k / v copies: QK-norm (per head, or the flat q / k LayerNorm: qkm 2), or the sm_90a cores' pre-scaled q (see _saved_like). B200
-    # took the flat LayerNorm's q / k as raw column views of qkvg before 2026-11-17 (no LayerNorm at all: RoseTTAFold3 training RED)
+    # too: raw column views of qkvg would skip the flat LayerNorm of q / k
     copies = bool(qk or qkm or h100)
     c2 = None if nrows else cond.reshape(M, cond.shape[-1]).contiguous()  # native rows: cond_prep90 reads cond as given
     own_c = _own_cond(cond, fp32)
     chat = torch.empty(Mc, cond.shape[-1], device=dev, dtype=at)
     cbf = None if own_c else torch.empty_like(chat)
     # B200 inside a capture: the gate GEMM (0) and the pair pass (1) beside the chain, joined before the core; the conditioning prep (2)
-    # beside the weight pack (2026-11-17, part 3: issued first, so its few blocks are not queued behind the pack's full grid)
+    # beside the weight pack (issued first, so its few blocks are not queued behind the pack's full grid)
     sd = _Side(dev, 3)
     cst = torch.empty(Mc, 2, device=dev)
     if nrows and not h100:
@@ -1266,7 +1270,7 @@ _COND_W = (
 
 
 def _final_b200(T, sd, lf, names, qk, W, P, allp, dWn, early, D):
-    """B200 (2026-11-17, part 3): the final gradients beside the chain, into the leaves ``lf`` (the GEMMs wrote the weight leaves already):
+    """B200: the final gradients beside the chain, into the leaves ``lf`` (the GEMMs wrote the weight leaves already):
     side stream 0 after dWn -- the four cond-AdaLN weight leaves dWn diag(w) with the cond-LN partial rows (``final_lnw100``), the
     partial-row reductions (``final_reduce100``; every row kernel has written its rows: the caller issues this after the last one);
     side stream 1 after the pair backward and stream 0 -- the remaining leaves (``final_rest100``). Fixed orders throughout: bitwise
@@ -1289,7 +1293,7 @@ def _final_b200(T, sd, lf, names, qk, W, P, allp, dWn, early, D):
 
 
 def _rest_b200(T, sd, lf, names, W, P, sums, dWn, early, qkm, D, H, DH):
-    """B200 (2026-11-17, part 3), a model's options outside the fused final kernels (Chai-1's identity AdaLN, RoseTTAFold3's flat q / k
+    """B200, a model's options outside the fused final kernels (Chai-1's identity AdaLN, RoseTTAFold3's flat q / k
     LayerNorm): the weight leaves are the GEMMs' (the caller's), the sigmoid AdaLN's four cond leaves and cond-LN partial rows come from
     ``final_lnw100`` on side stream 0 after dWn (None: the identity AdaLN, whose GEMMs wrote them), the small leaves -- biases, cond-LN
     weights, the pair weights, the q / k norm affine -- one multi-tensor copy on side stream 1 after the pair backward. ``sums``: the
@@ -1478,12 +1482,12 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         pair.reshape(R, dpw),
     )  # native: cond_bwd90 reads cond as given
     dout = dout.reshape(M, D).to(sdt).contiguous()
-    # the fused final-gradient kernels: the default options; B200 (2026-11-17) also a model with the sigmoid AdaLN and no q / k norm
-    # (Boltz-2: the up-gate leaf's gradient is the third block of dWab) -- its torch tail was unfold_lnw + ~8 small kernels + the 24-leaf copy
+    # the fused final-gradient kernels: the default options; B200 also a model with the sigmoid AdaLN and no q / k norm (Boltz-2: the
+    # up-gate leaf's gradient is the third block of dWab) -- in place of a torch tail of unfold_lnw + ~8 small kernels + the 24-leaf copy
     nfinal = nrows and (plain or (not h100 and not (opt & 1) and qkm == 0))
-    # B200 (2026-11-17, part 3): the weight gradients straight into their leaves (``lf``), the rest of the final gradients beside the
-    # chain (``_final_b200``): a captured step ended in a 25 us tail (the cond-LN partials, the partial-row reductions, one copy of
-    # every weight gradient into its leaf) after the last row pass
+    # B200: the weight gradients straight into their leaves (``lf``), the rest of the final gradients beside the chain (``_final_b200``),
+    # not as a tail (the cond-LN partials, the partial-row reductions, one copy of every weight gradient into its leaf) after the last
+    # row pass
     lf = (
         {n: torch.empty(p.shape, device=dev, dtype=p.dtype) for n, p in zip(names, params, strict=True)}
         if _FINAL_B200
@@ -1552,7 +1556,7 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         gn = ["attention.to_scale.weight", "transition.to_scale.weight"]
         sd.run(k, lambda: [_mm32(dGg[:, i * D : (i + 1) * D].t(), cg, out=leaves[n]) for i, n in enumerate(gn)])
 
-    g_early = lf is not None and _GEARLY_B200  # (part 10) on stream 0 after dWo, not behind the q | k | v | g GEMMs at stream 2's end
+    g_early = lf is not None and _GEARLY_B200  # on stream 0 after dWo, not behind the q | k | v | g GEMMs at stream 2's end
     if g_early:
         g_leaves(0)
     dob = torch.empty(M, D, device=dev, dtype=at)
@@ -1635,7 +1639,8 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         pb = sums[: 5 * D].view(5, D)
         dwqk = sums[5 * D :].view(2, H, DH).sum(1).reshape(-1) if qkm == 1 else torch.zeros(2 * DH, device=dev)
     Mc = L if _shared_cond(single, cond) else M
-    if Mc != M:  # the conditioning is shared by the samples (H100 default-options block): the sum over the samples first, every product below on L rows
+    # the conditioning is shared by the samples (H100 default-options block): the sum over the samples first, every product below on L rows
+    if Mc != M:
         assert native and plain
         # the sum as two operands hi + lo ([2 L, n]: the sample sum rounded once to the operand type would add an error of the size of the
         # per-row roundings it replaces); the GEMMs run on 2 L rows and their fp32 halves are added

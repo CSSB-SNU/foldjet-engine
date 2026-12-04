@@ -4,24 +4,24 @@
 //
 // The schedule of triattn_sm90.cu: a CTA task = one (b, h, 128-query tile) x 2 pair rows; warpgroup 0 = TMA producer (one thread),
 // warpgroups 1 / 2 = consumers of queries 0-63 / 64-127 of both rows; per 128-key tile the bias tile is staged once for both rows; a
-// consumer alternates the rows (G = QK^T of one row issued, PV of the other row issued, X = the exponentials of the first while that PV runs).
-// The score GEMM accumulates in fp16 (the accumulator registers are fp16 pairs), which takes most of the per-logit work off the loop
+// consumer alternates the rows (G = QK^T of one row issued, PV of the other row issued, X = the exponentials of the first while that PV
+// runs). The score GEMM accumulates in fp16 (the accumulator registers are fp16 pairs), which takes most of the per-logit work off the loop
 // (it is issue- and latency-bound: the MUFU runs ~55 % of the time in the bf16 kernel):
 //   - the bias fragment (ldmatrix of the fp16 sbias tile) IS the accumulator's initial value: no bf16 -> fp32 unpack per logit;
 //   - x = s * scale log2(e) - m (HFMA2) and p = 2^x (MUFU.EX2 .f16x2) run on pairs;
 //   - p is already the A fragment of [O | l] += P [V | 1] (fp16 x fp16 -> fp32): no fp32 -> 16-bit pack;
-//   - the offset (TA_SPEC 2): the row maximum is taken only when needed -- a row without a finite logit yet, or a warp one of whose lanes sees a
-//     logit past its row's offset + TA_TAU log2 units (each thread's own maximum, a depth-4 tree of HMNMX2, and one warp vote); the shuffles of
-//     the full row maximum were a third of the exponential phase.  The offset rises lazily (o and l rescaled), so p <= 2^(TA_TAU + 1) always:
-//     fp16 cannot overflow.  TA_SPEC 1 (as in triattn_sm90.cu: no maximum after a row's first tile, the row-sum increment checked afterwards,
-//     a task with an fp16 overflow recomputed by a second, exact launch) is ~8 % faster on random inputs, but on Protenix trunk inputs it
-//     recomputed ~5 % of the tasks and came out level with TA_SPEC 2 (2026-10-22).
+//   - the offset (TA_SPEC 2): the row maximum is taken only when needed -- a row without a finite logit yet, or a warp one of whose lanes
+//     sees a logit past its row's offset + TA_TAU log2 units (each thread's own maximum, a depth-4 tree of HMNMX2, and one warp vote); the
+//     shuffles of the full row maximum were a third of the exponential phase.  The offset rises lazily (o and l rescaled), so p <=
+//     2^(TA_TAU + 1) always: fp16 cannot overflow.  TA_SPEC 1 (as in triattn_sm90.cu: no maximum after a row's first tile, the row-sum
+//     increment checked afterwards, a task with an fp16 overflow recomputed by a second, exact launch) is ~8 % faster on random inputs, but
+//     on Protenix trunk inputs it recomputed ~5 % of the tasks and came out level with TA_SPEC 2.
 // Precision: q / k / v in fp16 carry 3 more mantissa bits than bf16 (the module's front rounds them from fp32 either way); the score sum is
 // rounded to fp16 (11 bits) once per k16 step, P as well (bf16 P has 8); measured against an fp32 reference about a third of the bf16
-// core's error.  Range: |q . k + bias / scale| < 65504; masked keys -inf.  Offsets are fp16 values (the exponentials subtract exactly them).
-// Heads of 16 channels (DH 16): q / k / v / gate / out / u are compact [.., H, 16] in global memory; the loads read them through a 3-D map
-// [rows][H][16] whose 32-channel box zero-fills the 16 channels past the dimension, so the math is the D = 32 kernel's on zero-padded heads
-// (bit-identical results) at half the bytes through the front's stores, these loads and the out-projection.
+// core's error.  Range: |q . k + bias / scale| < 65504; masked keys -inf.  Offsets are fp16 values (the exponentials subtract exactly
+// them). Heads of 16 channels (DH 16): q / k / v / gate / out / u are compact [.., H, 16] in global memory; the loads read them through a
+// 3-D map [rows][H][16] whose 32-channel box zero-fills the 16 channels past the dimension, so the math is the D = 32 kernel's on
+// zero-padded heads (bit-identical results) at half the bytes through the front's stores, these loads and the out-projection.
 #include <torch/extension.h>
 #include <cuda_fp16.h>
 #include <type_traits>
@@ -35,28 +35,38 @@ using namespace sm90;
 #define TA_NB 2           // bias ring stages (one per key tile)
 #endif
 #ifndef TA_ORDER1_MINS
-#define TA_ORDER1_MINS 2048   // from this S on the CTAs running together work on one head (its bias stays L2-resident across the row groups)
+#define TA_ORDER1_MINS 2048   // from this S on the CTAs running together work on one
+                              // head (its bias stays L2-resident across the row groups)
 #endif
 #ifndef TA_BIAS_L2
-#define TA_BIAS_L2 (20 << 20) // below TA_ORDER1_MINS: the CTAs running together work on the largest group of heads whose bias (hg S^2 fp16) fits
-#endif                        // this many bytes (all H heads up to 4 x 1536^2: 8 heads at L 1536 thrashed the L2 -- 32 GB of DRAM reads per call)
+#define TA_BIAS_L2 (20 << 20) // below TA_ORDER1_MINS: the CTAs running together work on the largest group of heads whose bias (hg S^2 fp16)
+#endif                        // fits this many bytes (all H heads up to 4 x 1536^2: 8 heads at L 1536 thrashed the L2 -- 32 GB of DRAM
+                              // reads per call)
 #ifndef TA_HG
 #define TA_HG 0               // experiments: a fixed head group (a divisor of H) instead
 #endif
 #ifndef TA_F8PV
-#define TA_F8PV 0         // opt-in FP8 variant (2026-11-14): P and V on the e4m3 tensor-core path (see the F8PV notes below); the extension is built with -DTA_F8PV=1
+#define TA_F8PV 0         // opt-in FP8 variant: P and V on the e4m3 tensor-core path (see
+                          // the F8PV notes below); the extension is built with -DTA_F8PV=1
 #endif
 #ifndef TA_F8QK
-#define TA_F8QK 0         // F8PV only (experimental, 2026-11-17): q and k arrive as e4m3 (per-head power-of-two scales sq, 1 / sq: their product is 1, so the bias and the softmax scale are unchanged); S += Q K^T is one m64n128k32 e4m3 wgmma with the fp16 accumulator (K tile 32-byte rows, 32-byte swizzle)
+#define TA_F8QK 0         // F8PV only (experimental): q and k arrive as e4m3 (per-head power-of-two scales sq, 1 / sq:
+                          // their product is 1, so the bias and the softmax scale are unchanged); S += Q K^T is one
+                          // m64n128k32 e4m3 wgmma with the fp16 accumulator (K tile 32-byte rows, 32-byte swizzle)
 #endif
 #ifndef TA_CLAMPV
-#define TA_CLAMPV 3       // F8PV: the x <= 8.75 clamp of the e4m3 probabilities (e4m3 NaN byte guard).  3: lower clamp = RELU of the first HFMA2 (x shifted by +7) + one min: same instruction count as 0, rounding ties of the bytes differ (rms 0.5 % of the output, fp64 error unchanged); 2: clamp only for rows with |offset| >= 128 (warp vote; bit-identical on normal inputs, 2-4 % slower); 1: always (+4-6 %); 0: never (see F8conv)
+#define TA_CLAMPV 3       // F8PV: the x <= 8.75 clamp of the e4m3 probabilities (e4m3 NaN byte guard).  3: lower clamp = RELU of
+                          // the first HFMA2 (x shifted by +7) + one min: same instruction count as 0, rounding ties of the bytes
+                          // differ (rms 0.5 % of the output, fp64 error unchanged); 2: clamp only for rows with |offset| >= 128
+                          // (warp vote; bit-identical on normal inputs, 2-4 % slower); 1: always (+4-6 %); 0: never (see F8conv)
 #endif
 #ifndef TA_F8HL
-#define TA_F8HL 0         // F8PV only: V as two e4m3 planes (hi + lo/16: the rounding of the first, again in e4m3), PV on m64n72k32 -- V error ~2^-8 instead of 2^-4
+#define TA_F8HL 0         // F8PV only: V as two e4m3 planes (hi + lo/16: the rounding of the first,
+                          // again in e4m3), PV on m64n72k32 -- V error ~2^-8 instead of 2^-4
 #endif
 #if TA_F8PV
-#define TA_TAU 0.5f       // F8PV: p = 2^(logit - m + 8): the largest probability is 2^8; p = 2^(x + 8) must stay below 448 (2^8.8): the offset rises as soon as a logit exceeds it by 0.5 log2 units
+#define TA_TAU 0.5f       // F8PV: p = 2^(logit - m + 8): the largest probability is 2^8; p = 2^(x + 8) must stay
+                          // below 448 (2^8.8): the offset rises as soon as a logit exceeds it by 0.5 log2 units
 #endif
 #ifndef TA_TAU
 #define TA_TAU 8.f        // exact form: a tile raises a row's offset only when its maximum exceeds it by more than this many log2 units
@@ -71,7 +81,8 @@ using namespace sm90;
 #define TA_TS 8.f         // TA_SPEC 1: a tile whose row-sum increment exceeds 2^TA_TS raises the row's offset
 #endif
 #ifndef TA_MARGIN
-#define TA_MARGIN 8.f     // TA_SPEC 1: the offset sits this many log2 units above the largest logit seen (room before an fp16 probability overflows;
+#define TA_MARGIN 8.f     // TA_SPEC 1: the offset sits this many log2 units above the
+                          // largest logit seen (room before an fp16 probability overflows;
                          // the small ones go subnormal: 12 already lost more accuracy than bf16)
 #endif
 #ifndef TA_DYN
@@ -103,7 +114,8 @@ __device__ __forceinline__ void mma_h16_n128(uint32_t (&d)[32], const uint32_t (
                "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, p, 1, 1, 0;\n}\n"
                : H16_U8(0), H16_U8(8), H16_U8(16), H16_U8(24) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
-// F8QK: S += Q . K^T on e4m3, fp16 accumulator: m64n128k32, A = Q from registers (4 x 4 e4m3: the k16 fp16 fragment layout of the same bytes), B = K from shared (K-major, 32-byte rows)
+// F8QK: S += Q . K^T on e4m3, fp16 accumulator: m64n128k32, A = Q from registers (4 x 4 e4m3:
+// the k16 fp16 fragment layout of the same bytes), B = K from shared (K-major, 32-byte rows)
 __device__ __forceinline__ void mma_f8qk_n128(uint32_t (&d)[32], const uint32_t (&a)[4], uint64_t b) {
   asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, 1, 0;\n"
                "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
@@ -131,7 +143,8 @@ __device__ __forceinline__ void mma_h16_n32(float (&d)[20], const uint32_t (&a)[
                "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 " SM90_L16 ", {%16, %17, %18, %19}, %20, p, 1, 1, 1;\n}\n"
                : SM90_D16(0) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
-// F8PV: [O | l] += P [V | 1] on e4m3: m64n40k32, fp32 accumulation, A = P from registers (4 x 4 e4m3), B = [V^T; ones] K-major from shared (40 rows of 128 keys).
+// F8PV: [O | l] += P [V | 1] on e4m3: m64n40k32, fp32 accumulation, A = P from
+// registers (4 x 4 e4m3), B = [V^T; ones] K-major from shared (40 rows of 128 keys).
 __device__ __forceinline__ void mma_f8_n40(float (&d)[20], const uint32_t (&a)[4], uint64_t b) {
   asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, 1, 0;\n"
                "wgmma.mma_async.sync.aligned.m64n40k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, "
@@ -160,9 +173,9 @@ __device__ __forceinline__ uint32_t hmin2(uint32_t a, uint32_t b) { uint32_t r; 
 __device__ __forceinline__ uint32_t hfma2(uint32_t a, uint32_t b, uint32_t c) { uint32_t r; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 __device__ __forceinline__ uint32_t hfma2r(uint32_t a, uint32_t b, uint32_t c) { uint32_t r; asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 __device__ __forceinline__ uint32_t hex2(uint32_t a) { uint32_t r; asm("ex2.approx.f16x2 %0, %1;" : "=r"(r) : "r"(a)); return r; }
-// 2^x on f16x2 pairs without the MUFU (FMA / ALU pipes): x clamped at -15 (results below 2^-14.5 flush to 0), j = round(x) by the 1551 shift,
-// f = x - j in [-0.5, 0.5], 2^f by a degree-3 polynomial (Chebyshev-economised Taylor, ~1.2e-4 relative before the fp16 roundings), times 2^j
-// whose fp16 exponent field is the low bits of the shifted sum (15 + j for j >= -14, 0 for j = -15).
+// 2^x on f16x2 pairs without the MUFU (FMA / ALU pipes): x clamped at -15 (results below 2^-14.5 flush to 0), j = round(x) by the 1551
+// shift, f = x - j in [-0.5, 0.5], 2^f by a degree-3 polynomial (Chebyshev-economised Taylor, ~1.2e-4 relative before the fp16 roundings),
+// times 2^j whose fp16 exponent field is the low bits of the shifted sum (15 + j for j >= -14, 0 for j = -15).
 __device__ __forceinline__ uint32_t hex2_poly(uint32_t x) {
   uint32_t t, jf, f, p, s, r;
   asm("max.f16x2 %0, %1, %2;" : "=r"(x) : "r"(x), "r"(0xCB80CB80u));                 // -15
@@ -177,54 +190,68 @@ __device__ __forceinline__ uint32_t hex2_poly(uint32_t x) {
   return r;
 }
 #ifndef TA_PP
-#define TA_PP 0           // 1: FlashAttention-3 pingpong: the two consumer warpgroups issue their wgmma groups strictly alternately (named barriers 2 / 3), so one warpgroup
-                          // exponentiates while the other's tensor work runs.  Pure scheduling (bit-identical).
+#define TA_PP 0           // 1: FlashAttention-3 pingpong: the two consumer warpgroups issue their wgmma groups strictly alternately (named
+                          // barriers 2 / 3), so one warpgroup exponentiates while the other's tensor work runs.  Pure scheduling
+                          // (bit-identical).
 #endif
 #ifndef TA_ONE
 #define TA_ONE 0          // compile experiments: instantiate one kernel only
 #endif
 #ifndef TA_FR
-#define TA_FR 0           // 1: the bias stage is released after the QK^T wgmma issue instead of before it (fence.proxy + arrive off the issue path).  Scheduling only (bit-identical).
+#define TA_FR 0           // 1: the bias stage is released after the QK^T wgmma issue instead of before it
+                          // (fence.proxy + arrive off the issue path).  Scheduling only (bit-identical).
 #endif
 #ifndef TA_SW
-#define TA_SW 2           // software pipelined sub-step (step_sw: the QK^T of the next sub-step is issued right after the PV of this one retired, the exponentials of this one are all done before): 0 off, 1 all heads, 2 the 16-channel heads only (default: -4 .. -7 % on them, level on 32-channel heads, bit-identical)
+#define TA_SW 2           // software pipelined sub-step (step_sw: the QK^T of the next sub-step is issued right after the PV
+                          // of this one retired, the exponentials of this one are all done before): 0 off, 1 all heads, 2 the
+                          // 16-channel heads only (default: -4 .. -7 % on them, level on 32-channel heads, bit-identical)
 #endif
 #ifndef TA_SWF
 #define TA_SWF 1
 #endif
 #ifndef TA_SWN
-#define TA_SWN 0          // TA_SW: pairs (of 16) exponentiated before the next QK^T is issued (> 0: ptxas serialises the wgmma stage, 17-20 % slower)
+#define TA_SWN 0          // TA_SW: pairs (of 16) exponentiated before the next QK^T is
+                          // issued (> 0: ptxas serialises the wgmma stage, 17-20 % slower)
 #endif
 #ifndef TA_N24
-#define TA_N24 1          // 16-channel heads: [O | l] += P [V | 1] as m64n24 (16 value channels + one 8-column ones block, V and ones in 32-byte-swizzle MN-major atoms) instead of n40 (32 zero-padded channels + ones).  Bit-identical (the extra columns were exact zeros)
+#define TA_N24 1          // 16-channel heads: [O | l] += P [V | 1] as m64n24 (16 value channels + one 8-column
+                          // ones block, V and ones in 32-byte-swizzle MN-major atoms) instead of n40 (32
+                          // zero-padded channels + ones).  Bit-identical (the extra columns were exact zeros)
 #endif
 #ifndef TA_K16
-#define TA_K16 1          // 16-channel heads with TA_N24: K read as the 16 channels only (32-byte swizzle, 4 KiB instead of 8 KiB per stage); the k16 step reads the same values (bit-identical)
+#define TA_K16 1          // 16-channel heads with TA_N24: K read as the 16 channels only (32-byte swizzle, 4 KiB
+                          // instead of 8 KiB per stage); the k16 step reads the same values (bit-identical)
 #endif
 #ifndef TA_F8N24
-#define TA_F8N24 1        // F8PV, heads of 16 channels: PV as m64n24k32 (the 16 zero-padded channels and their MMA columns dropped: bit-identical)
+#define TA_F8N24 1        // F8PV, heads of 16 channels: PV as m64n24k32 (the 16 zero-padded
+                          // channels and their MMA columns dropped: bit-identical)
 #endif
 #ifndef TA_PVH
-#define TA_PVH 0          // TA_SW: the first TA_PVH of the 8 k16 steps of a row's PV are issued as soon as their probabilities are done (under the exponentials of the rest and the next QK^T), the others at the next sub-step. Same accumulation order (bit-identical)
+#define TA_PVH 0          // TA_SW: the first TA_PVH of the 8 k16 steps of a row's PV are issued as soon as
+                          // their probabilities are done (under the exponentials of the rest and the next
+                          // QK^T), the others at the next sub-step. Same accumulation order (bit-identical)
 #endif
 #ifndef TA_ABL
-#define TA_ABL 0         // ablation bit mask (time only, WRONG results): 1 no QK wgmma, 2 no PV wgmma (the probabilities stay live), 4 no exp, 8 no scale/offset HFMA2, 16 no max machinery, 32 no bias ldmatrix, 128 no X phase
+#define TA_ABL 0         // ablation bit mask (time only, WRONG results): 1 no QK wgmma, 2 no PV wgmma (the probabilities stay
+                         // live), 4 no exp, 8 no scale/offset HFMA2, 16 no max machinery, 32 no bias ldmatrix, 128 no X phase
 #endif
 #ifndef TA_POLY
-#define TA_POLY 8         // pairs i (of 16 per row) whose exponentials run as hex2_poly: TA_POLY of every 16 (1, 2, 4, 8 or 16), the rest on the
-                          // MUFU.  8 (every other pair; sustained, power-capped, c256 / 8 heads): L512 level, 768 / 1024 -0.5 %, 1536 -2.7 %,
-                          // 2048 -3.3 %, accuracy level; 2 / 4: level or +1.5 %; 16 (all): +12 %
+#define TA_POLY 8         // pairs i (of 16 per row) whose exponentials run as hex2_poly: TA_POLY of every 16 (1, 2, 4, 8 or 16), the rest
+                          // on the MUFU.  8 (every other pair; sustained, power-capped, c256 / 8 heads): L512 level, 768 / 1024 -0.5 %,
+                          // 1536 -2.7 %, 2048 -3.3 %, accuracy level; 2 / 4: level or +1.5 %; 16 (all): +12 %
 #endif
 #ifndef TA_POLY16
-#define TA_POLY16 8       // as TA_POLY for the heads of 16 channels (d_pair 64 x 4 heads): every other pair on the polynomial (0 = all on the MUFU).
-                          // Their score step is short, but half the pairs on the FMA pipes is -7 .. -12 % of the core at H4 L2048 (2026-11-16);
-                          // 4 / 16: level or slower
+#define TA_POLY16 8       // as TA_POLY for the heads of 16 channels (d_pair 64 x 4 heads): every other pair on the polynomial (0 = all on
+                          // the MUFU). Their score step is short, but half the pairs on the FMA pipes is -7 .. -12 % of the core at H4
+                          // L2048; 4 / 16: level or slower
 #endif
 #ifndef TA_RC
-#define TA_RC 1           // 1 (2.5.13): the last key tile peeled out of the consumer loop, the gate prefetch after the loop (see the loop).  Same
-                          // operations in the same order: bit-identical to 0 (the 2.5.12 loop).  Sustained core 64:4:16 +7-11 %, 32-channel heads 0-+5 %
+#define TA_RC 1           // 1 (2.5.13): the last key tile peeled out of the consumer loop, the gate prefetch after the loop (see the loop).
+                          // Same operations in the same order: bit-identical to 0 (the 2.5.12 loop).  Sustained core 64:4:16 +7-11 %,
+                          // 32-channel heads 0-+5 %
 #endif
-template <int NP> __device__ __forceinline__ uint32_t hexp(uint32_t a, int i) {   // NP of every 16 pairs on the polynomial (1, 2, 4, 8 or 16; 0: none)
+template <int NP> __device__ __forceinline__ uint32_t hexp(uint32_t a, int i) {   // NP of every 16 pairs on the polynomial
+                                                                                  // (1, 2, 4, 8 or 16; 0: none)
   if (TA_ABL & 4) return a;
   if (NP > 0 && i % (16 / (NP > 0 ? NP : 1)) == (16 / (NP > 0 ? NP : 1)) - 1) return hex2_poly(a);
   return hex2(a);
@@ -236,9 +263,10 @@ __device__ __forceinline__ float hround(float x) { return __half2float(__float2h
 }  // namespace
 
 #ifndef TA_CL
-#define TA_CL 0           // 1: clusters of two CTAs on adjacent query tiles of the same (b, h, row group): the K / V tiles are loaded once for both (rank 0 loads K, rank 1 loads V,
-                          // each multicast to both), the stage is released by both CTAs' consumers (remote arrive).  The data and every arithmetic op are the same (bit-identical);
-                          // only the L2 -> SM traffic of K / V halves.  32-channel heads, S % 256 == 0.
+#define TA_CL 0           // 1: clusters of two CTAs on adjacent query tiles of the same (b, h, row group): the K / V tiles are loaded once
+                          // for both (rank 0 loads K, rank 1 loads V, each multicast to both), the stage is released by both CTAs'
+                          // consumers (remote arrive).  The data and every arithmetic op are the same (bit-identical); only the L2 -> SM
+                          // traffic of K / V halves.  32-channel heads, S % 256 == 0.
 #endif
 namespace {
 __device__ __forceinline__ uint32_t cta_rank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r)); return r; }
@@ -246,13 +274,15 @@ __device__ __forceinline__ void cluster_sync_all() { asm volatile("barrier.clust
 __device__ __forceinline__ void arrive_rank(uint32_t bar, uint32_t rank) {    // arrive on the barrier at the same offset in CTA `rank`
   asm volatile("{\n.reg .b32 ra;\nmapa.shared::cluster.u32 ra, %0, %1;\nmbarrier.arrive.release.cluster.shared::cluster.b64 _, [ra];\n}\n" :: "r"(bar), "r"(rank) : "memory");
 }
-__device__ __forceinline__ void arrive_rank_cta(uint32_t bar, uint32_t rank) {   // as CUTLASS' ClusterBarrier::arrive(cta_id): the default (cta-scope release) semantics
+__device__ __forceinline__ void arrive_rank_cta(uint32_t bar, uint32_t rank) {   // as CUTLASS' ClusterBarrier::arrive(cta_id):
+                                                                                 // the default (cta-scope release) semantics
   asm volatile("{\n.reg .b32 ra;\nmapa.shared::cluster.u32 ra, %0, %1;\nmbarrier.arrive.shared::cluster.b64 _, [ra];\n}\n" :: "r"(bar), "r"(rank) : "memory");
 }
 __device__ __forceinline__ void st_remote_i32(uint32_t addr, uint32_t rank, int v) {
   asm volatile("{\n.reg .b32 ra;\nmapa.shared::cluster.u32 ra, %0, %1;\nst.shared::cluster.s32 [ra], %2;\n}\n" :: "r"(addr), "r"(rank), "r"(v) : "memory");
 }
-__device__ __forceinline__ void wait_cl(uint32_t bar, uint32_t parity) {   // acquire at cluster scope (the remote store before the remote arrive is visible)
+__device__ __forceinline__ void wait_cl(uint32_t bar, uint32_t parity) {   // acquire at cluster scope (the remote store
+                                                                           // before the remote arrive is visible)
   asm volatile("{\n.reg .pred p;\nWAITC_%=:\nmbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n@!p bra WAITC_%=;\n}\n" :: "r"(bar), "r"(parity) : "memory");
 }
 __device__ __forceinline__ void load_2d_mc(const void* map, uint32_t dst, uint32_t bar, int c0, int c1, uint16_t mask) {
@@ -261,43 +291,59 @@ __device__ __forceinline__ void load_2d_mc(const void* map, uint32_t dst, uint32
 }
 }  // namespace
 
-// SPEC: the speculative offset (fix list written to FIX); else the exact form, which with FIX set runs the tasks of that list (static schedule).
-// ORD1: task order query tile, head in its group of hg, row group, head group (the CTAs running together share the bias of hg heads; hg = 1:
-// one head), else query tile, head, row group.
-template <bool SPEC, bool ORD1, int DH, bool POLY, bool BTR, bool CL = false>   // CL: see TA_CL.  BTR: the bias stored [B, H, key, query] (AF3's ending node from the one-kernel front), read transposed; POLY: TA_POLY (32-channel heads) / TA_POLY16 (16-channel heads) of every 16 exponential pairs on the FMA pipes; DH: channels per head in q / k / v / gate / out / U: 32, or 16 (compact; the core pads to 32)
+// SPEC: the speculative offset (fix list written to FIX); else the exact
+// form, which with FIX set runs the tasks of that list (static schedule).
+// ORD1: task order query tile, head in its group of hg, row group, head group (the CTAs running together share the bias of hg heads; hg =
+// 1: one head), else query tile, head, row group.
+template <bool SPEC, bool ORD1, int DH, bool POLY, bool BTR, bool CL = false>   // CL: see TA_CL.  BTR: the bias stored [B, H, key, query]
+                                                                                // (AF3's ending node from the one-kernel front), read
+                                                                                // transposed; POLY: TA_POLY (32-channel heads) / TA_POLY16
+                                                                                // (16-channel heads) of every 16 exponential pairs on the
+                                                                                // FMA pipes; DH: channels per head in q / k / v / gate /
+                                                                                // out / U: 32, or 16 (compact; the core pads to 32)
 __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     int N, int H, int S, int ntasks, float scl,          // scl = scale * log2(e)
     int hg,                                              // ORD1: heads per group (a divisor of H)
-    const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] fp16 (rows may sit at a wider stride), box (32, 128), 64B swizzle
+    const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] fp16 (rows may sit at a
+                                                         // wider stride), box (32, 128), 64B swizzle
     const __grid_constant__ CUtensorMap kmap,
     const __grid_constant__ CUtensorMap vmap,
     const __grid_constant__ CUtensorMap bmap,            // sbias [B*H*S][S] fp16, box (64, 128), 128B swizzle
     __nv_bfloat16* __restrict__ OUT,                     // [B*N*S][H*32] contiguous, or nullptr (only U is wanted)
     float* __restrict__ LSE,                             // [B, N, H, S] base-2 log-sum-exp, or nullptr
     int* __restrict__ FLAGS,
-    const __nv_bfloat16* __restrict__ GATE,              // optional gate g (rows at stride ldg): U = sigmoid(g) o bf16(O), or nullptr; bf16, or fp16 bits
+    const __nv_bfloat16* __restrict__ GATE,              // optional gate g (rows at stride ldg): U = sigmoid(g)
+                                                         // o bf16(O), or nullptr; bf16, or fp16 bits
     int gate_h16,                                        // (gate_h16: the width-generic front's fp16 GEMM output)
     __nv_bfloat16* __restrict__ U, long ldg,
     int* __restrict__ SCHED,                             // zeroed task counter (dynamic schedule), or nullptr: static
-    int* __restrict__ FIX,                               // fix list: FIX[0] = count (zeroed), FIX[1..] = task ids (written by SPEC, read by the exact form)
-    const int* __restrict__ KT,                          // live key tiles of each batch element [B] (every key past them is masked in every row), or nullptr: all
+    int* __restrict__ FIX,                               // fix list: FIX[0] = count (zeroed), FIX[1..] = task
+                                                         // ids (written by SPEC, read by the exact form)
+    const int* __restrict__ KT,                          // live key tiles of each batch element [B] (every key
+                                                         // past them is masked in every row), or nullptr: all
     const unsigned char* __restrict__ KM
 #if TA_F8PV
-    , const __grid_constant__ CUtensorMap vtmap,        // V^T e4m3 [B*N*H*32 rows][S keys] (keys permuted inside each group of 32: see vt_perm), box (128, 32), 128B swizzle
+    , const __grid_constant__ CUtensorMap vtmap,        // V^T e4m3 [B*N*H*32 rows][S keys] (keys permuted inside each
+                                                        // group of 32: see vt_perm), box (128, 32), 128B swizzle
     const float* __restrict__ VS                         // per (batch, head) scale of V^T: V = V^T-values * VS [B*H]
 #endif
   ) {              // or the key mask itself (bool [B][S], 16-byte aligned, B <= KM_MAXB): the live key tiles
-                                                         // counted by the producer warpgroup once per CTA (no glue kernels before the launch)
+                                                         // counted by the producer warpgroup once per
+                                                         // CTA (no glue kernels before the launch)
   constexpr bool VOTE = SPEC && TA_SPEC == 2;    // TA_SPEC 2: no fix list (see X)
-  constexpr bool N24 = (DH != D) && TA_N24 && !TA_F8PV;       // PV as m64n24 (see TA_N24); the V tile is then 16 channels in the 32-byte swizzle
+  constexpr bool N24 = (DH != D) && TA_N24 && !TA_F8PV;       // PV as m64n24 (see TA_N24); the V tile is
+                                                              // then 16 channels in the 32-byte swizzle
   constexpr bool K16 = N24 && TA_K16;   // (F8PV: dh 16 keeps the zero-padded 32-channel K and the 3-D V^T box)
-  constexpr bool F8N24 = TA_F8PV && !TA_F8HL && TA_F8N24 && DH != D;   // F8PV, heads of 16: PV as m64n24 (V^T rows 0-15, ones at rows 16-23)
-  constexpr int OW = TA_F8PV ? (F8N24 ? 12 : NO) : ((DH == D || !N24) ? 20 : 12);     // accumulator registers per row: [O | l] columns, the row sums in the last two pairs
+  constexpr bool F8N24 = TA_F8PV && !TA_F8HL && TA_F8N24 && DH != D;   // F8PV, heads of 16: PV as m64n24 (V^T
+                                                                       // rows 0-15, ones at rows 16-23)
+  constexpr int OW = TA_F8PV ? (F8N24 ? 12 : NO) : ((DH == D || !N24) ? 20 : 12);     // accumulator registers per row: [O | l]
+                                                                                      // columns, the row sums in the last two pairs
   constexpr int LS = TA_F8PV ? (F8N24 ? 8 : LC) : OW - 4;                       // o[r][LS] = row g sum, o[r][LS + 2] = row g + 8
 #if TA_F8PV
   constexpr bool SWM = false;   // F8PV: no software-pipelined sub-step (tried, level or worse: docs/fp8.md); TA_SW does not apply
 #else
-  constexpr bool SWM = (TA_SW == 2) ? (DH != D) : (TA_SW == 1);   // the software-pipelined sub-step (step_sw): TA_SW 2 = the 16-channel heads only
+  constexpr bool SWM = (TA_SW == 2) ? (DH != D) : (TA_SW == 1);   // the software-pipelined sub-step (step_sw):
+                                                                  // TA_SW 2 = the 16-channel heads only
 #endif
   constexpr bool LIST = SPEC && !VOTE;
   const bool LISTM = !SPEC && FIX != nullptr;
@@ -308,7 +354,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
   // shared layout: bias ring [NB][BT] | Q [R][QT] | K | V ring [NKV][K | V | ones] | barriers
   const uint32_t sB = sa(smb), sQ = sB + NB * BT * 2, sKV = sQ + R * QT * 2, bar0 = sKV + NKV * STG * 2;
-  const uint32_t qf = bar0, qe = bar0 + 8;                  // the task's Q tiles landed / count 8: every consumer warp holds its Q fragments
+  const uint32_t qf = bar0, qe = bar0 + 8;                  // the task's Q tiles landed / count 8:
+                                                            // every consumer warp holds its Q fragments
   auto kvf = [&](int s) { return bar0 + 16 + 8 * s; };     // [NKV]
   auto kve = [&](int s) { return bar0 + 16 + 8 * (NKV + s); };                // count 8: the stage's MMAs retired in every consumer warp
   auto bfu = [&](int s) { return bar0 + 16 + 8 * (2 * NKV + s); };            // [NB]
@@ -319,7 +366,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     __syncthreads();
   }
 #if TA_F8PV
-  for (int i = tid; i < NKV * 256; i += THREADS) {          // F8PV: the 8 ones rows (e4m3 1.0 = 0x38) behind each stage's 32 V^T rows (1 KiB)
+  for (int i = tid; i < NKV * 256; i += THREADS) {          // F8PV: the 8 ones rows (e4m3 1.0 = 0x38)
+                                                            // behind each stage's 32 V^T rows (1 KiB)
     const int s = i / 256, e = i % 256;
     reinterpret_cast<uint32_t*>(smb + (sKV - sB) + (s * STG + KVT) * 2 + 128 * (F8N24 ? 16 : VROWS))[e] = 0x38383838u;
   }
@@ -351,7 +399,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
   // dynamic schedule: the producer takes each next task from the global counter and hands it to the consumers in this slot (written before
   // the Q tiles' arrive, read after its completion; -1 ends the CTA)
   volatile int* slot = reinterpret_cast<volatile int*>(smb + (bar0 - sB) + 240);
-  volatile int* nkslot = reinterpret_cast<volatile int*>(smb + (bar0 - sB) + 252);   // the task's key tiles, handed over the same way (KT: no global load on the consumers' path between tasks)
+  volatile int* nkslot = reinterpret_cast<volatile int*>(smb + (bar0 - sB) + 252);   // the task's key tiles, handed over the same way (KT:
+                                                                                     // no global load on the consumers' path between tasks)
 
   // a head's [128 rows][32 channels] tile of q / k / v: 2-D at column h * 32, or (dh 16: heads of 16 channels stored compact) the 3-D map
   // [rows][H][16] whose box of 32 channels reads the head's 16 and zero-fills the 16 past the dimension (padded channels are 0, as the
@@ -374,7 +423,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     auto issue_tile = [&](int b, int h, int qt, int g, int j) {
       wait(bem(bs), bph ^ 1);
       expect_tx(bfu(bs), (TA_ABL & 512) ? BT : BT * 2);
-      for (int hh = 0; hh < ((TA_ABL & 512) ? 1 : 2); ++hh)   // key halves [128 queries][64 keys], or (BTR) query halves [128 keys][64 queries]
+      for (int hh = 0; hh < ((TA_ABL & 512) ? 1 : 2); ++hh)   // key halves [128 queries][64 keys], or
+                                                              // (BTR) query halves [128 keys][64 queries]
         if (BTR) load_2d(&bmap, sB + (bs * BT + hh * BM * 64) * 2, bfu(bs), qt * BM + hh * 64, (b * H + h) * S + j * BN);
         else load_2d(&bmap, sB + (bs * BT + hh * BM * 64) * 2, bfu(bs), j * BN + hh * 64, (b * H + h) * S + qt * BM);
       if (++bs == NB) { bs = 0; bph ^= 1; }
@@ -419,8 +469,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
       issue_tile(b, h, qt, g, 0);
     }
     if (KM != nullptr) {
-      // what key_tiles() computes, by the 128 producer threads: 16-byte chunks of the mask, the last set byte of each, a max over the 8 lanes
-      // of a 128-key group (S % 128 == 0: one batch element), one shared atomic per group
+      // what key_tiles() computes, by the 128 producer threads: 16-byte chunks of the mask, the last set byte of each, a max over the 8
+      // lanes of a 128-key group (S % 128 == 0: one batch element), one shared atomic per group
       const int nb = ntasks / (H * NG * QTILES), chunks = nb * S / 16;
       for (int b = tid; b < nb; b += 128) kts[b] = 0;
       named_sync(1, 128);
@@ -443,7 +493,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     }
     if (tid == 0) {
       int pph = 0;
-      // next task; CL: the pair index is taken by rank 0 from the counter and handed to rank 1 (remote store + remote arrive), the pair's tasks are 2 u + rank
+      // next task; CL: the pair index is taken by rank 0 from the counter and handed
+      // to rank 1 (remote store + remote arrive), the pair's tasks are 2 u + rank
       auto next_task = [&](int t) -> int {
         if (!CL || !SCHED) return SCHED ? (int)gridDim.x + atomicAdd(SCHED, 1) : t + (int)gridDim.x;
         int u;
@@ -484,17 +535,19 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
   // ldmatrix lane geometry: matrices (rows +0 / +8) x (columns +0 / +8) of a 16 x 16 block
   const int lrow = qrow + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   const uint32_t qlane = sQ + lrow * D * QB, blane = sB + lrow * 128;
-  // BTR (the bias tile stored [key][query]: AF3's ending node, the pair-as-stored bias): query half w, key row 8 (lane / 16) + lane % 8 of a
-  // 16-key block, the 16-byte chunk of queries 16 wi + 8 ((lane / 8) % 2) (128-byte swizzle: chunk ^ row % 8)
+  // BTR (the bias tile stored [key][query]: AF3's ending node, the pair-as-stored bias): query half w, key row 8 (lane / 16) + lane % 8 of
+  // a 16-key block, the 16-byte chunk of queries 16 wi + 8 ((lane / 8) % 2) (128-byte swizzle: chunk ^ row % 8)
   const uint32_t tlane = sB + w * BM * 128 + (8 * lcol8 + x7) * 128 + (((2 * wi + ((lane >> 3) & 1)) ^ x7) << 4);
   const uint64_t kd0 = (K16 || TA_F8QK) ? gdesc(sKV, 16, 256, SW32) : desc_k64(sKV), vd0 = TA_F8PV ? desc_k128(sKV + KVT * 2) : (N24 ? gdesc(sKV + KVT * 2, KVT * 2, 256, SW32) : desc_mn64(sKV + KVT * 2, KVT * 2));   // built once: a wgmma operand costs one 32-bit add
   const uint32_t scl2 = hdup(scl);
   // cursors: the K | V stage and bias stage the next G phase reads; the stage whose PV was issued last (released once it retired)
   int gst = 0, gph = 0, bs = 0, bph = 0, xst = 0, bad = 0, ovf = 0;
   uint32_t qa[R][2][4];
-  float o[R][OW], m[R][2];                          // [O | l] per row (columns 32..39 = the row sums: o[16] row g, o[18] row g + 8); the offsets
+  float o[R][OW], m[R][2];                          // [O | l] per row (columns 32..39 = the row sums:
+                                                    // o[16] row g, o[18] row g + 8); the offsets
   float lprev[R][2];                                // the row sums before the tile in flight (the increment test of the speculative offset)
-  uint32_t sc[R][32];                               // per row: the score accumulator (fp16 pairs), then its probabilities = the A fragments of its PV
+  uint32_t sc[R][32];                               // per row: the score accumulator (fp16 pairs), then
+                                                    // its probabilities = the A fragments of its PV
   // G phase of (tile j, row r): bias fragment -> sc[r] (the fp16 pairs ldmatrix returns are the accumulator's), S += Q_r K^T issued
   auto G = [&](int r) {
     if (r == 0) wait(bfu(bs), bph);
@@ -525,14 +578,17 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     if (!TA_F8QK && !(TA_ABL & 1)) mma_h16_n128(sc[r], qa[r][0], desc_off(kd0, gst * STG * 2));
     if (!TA_F8QK && DH == D && !(TA_ABL & 1)) mma_h16_n128(sc[r], qa[r][1], desc_off(kd0, gst * STG * 2 + 32));   // (heads of 16: channels 16-31 are zeros, their k16 step adds exact zeros)
     wg_commit();
-    if (r == R - 1 && TA_FR) relb();                // TA_FR: the stage is released after the wgmma issue (the ldmatrix results were consumed by it)
+    if (r == R - 1 && TA_FR) relb();                // TA_FR: the stage is released after the wgmma
+                                                    // issue (the ldmatrix results were consumed by it)
     if (++gst == NKV) { gst = 0; gph ^= 1; }
   };
   // PV of the previous sub-step (row r, stage xst): [O_r | l_r] += P_r [V | 1], issued and committed
   auto PV = [&](int r, int lo = 0, int hi = BN / 16) {
-    if (SWM && TA_SWF) wg_fence();                          // TA_SW: the probabilities (A) were written after the last fence, with the next QK^T in flight
+    if (SWM && TA_SWF) wg_fence();                          // TA_SW: the probabilities (A) were written after
+                                                            // the last fence, with the next QK^T in flight
 #if TA_F8PV
-    // P is already e4m3 bytes (X): the A fragment of a k32 step is sc[r][4 kk .. 4 kk + 3]; V^T rows are K-major, a k32 step = +32 bytes in the 128-byte row
+    // P is already e4m3 bytes (X): the A fragment of a k32 step is sc[r][4 kk ..
+    // 4 kk + 3]; V^T rows are K-major, a k32 step = +32 bytes in the 128-byte row
 #pragma unroll
     for (int kk = 0; kk < BN / 32; ++kk) {
       const uint32_t a[4] = {sc[r][4 * kk], sc[r][4 * kk + 1], sc[r][4 * kk + 2], sc[r][4 * kk + 3]};
@@ -547,7 +603,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
 #pragma unroll
     for (int kk = lo; kk < hi; ++kk) {
       const uint32_t a[4] = {sc[r][4 * kk], sc[r][4 * kk + 1], sc[r][4 * kk + 2], sc[r][4 * kk + 3]};
-      if (TA_ABL & 2) asm volatile("" :: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]));   // PV ablated: the probabilities stay live (else ptxas drops the exponentials too)
+      if (TA_ABL & 2) asm volatile("" :: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]));   // PV ablated: the probabilities stay live
+                                                                                        // (else ptxas drops the exponentials too)
       if (!(TA_ABL & 2)) { if constexpr (N24) mma_h16_n24(o[r], a, desc_off(vd0, xst * STG * 2 + kk * 512)); else if ((TA_ABL & 1024) != 0) mma_h16_n32(o[r], a, desc_off(vd0, xst * STG * 2 + kk * 1024)); else mma_h16_n40(o[r], a, desc_off(vd0, xst * STG * 2 + kk * 1024)); }
     }
 #endif
@@ -562,15 +619,20 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
   // Exact form, and a row without a finite logit yet: the tile's row maximum (a tree of HMNMX2) raises the offset lazily.
   uint32_t nmr0 = 0, nmr1 = 0;                       // the offsets of the row in X (set by Xpre, used by Xexp)
   uint32_t nbr0 = 0, nbr1 = 0;                       // F8PV: the same, shifted by +8 (8 - m)
-  bool bigr = false;                                // F8PV, TA_CLAMPV 2: some row of the warp has |offset| >= 128: the conversion clamps x (see F8conv)
+  bool bigr = false;                                // F8PV, TA_CLAMPV 2: some row of the warp has |offset|
+                                                    // >= 128: the conversion clamps x (see F8conv)
 #if TA_F8PV
-  // F8PV: the probabilities of the k32 groups [k0, k1) of row r (4 pairs = 8 registers each) as e4m3 bytes, in place: the A fragment of that group's PV step ends up in sc[r][4 kk .. 4 kk + 3]
-  // (groups in increasing order: a group writes registers below the inputs of every later group).  p = 2^(x + 8) from the logit: see Xpre.
-  // (ablation only, TA_ABL: 4 the whole conversion, 8 the scale / offset HFMA2, 4096 the clamp, 8192 the 8 x + 56 HFMA2, 2048 the PRMT pack; the probabilities stay live)
-  // x <= 8.75 (the clamp, TA_CLAMPV): byte = 8 x + 56 <= 126 = 448; 127 is the e4m3 NaN and 128+ a negative number.  A row's x = logit - m + 8 stays below 8.5 + the roundings of m (fp16),
-  // of 8 - m and of the fp16 logit * scale + (8 - m): 3 half-ulps of |m|, 0.09 at |m| < 128 (inside the 0.375 of room up to 8.875) but 0.5 .. 1 and more at logits in the thousands.
-  // TA_CLAMPV 2: the clamp runs only for a row whose |offset| >= 128 (a warp vote in Xpre: the code is the unclamped one otherwise, so normal inputs keep their exact bytes and speed);
-  // 3 (default): x' = x + 7 in the first HFMA2 (.relu = the x >= -7 clamp), min x' <= 15.75, then 8 x' + 1024: no instruction more than 0 (module time level), the fp16 roundings of x' differ from those of x so ~5 % of the bytes flip by one step; 1: always; 0: never (the pre-2026-11-19 core: non-finite outputs at logits in the hundreds)
+  // F8PV: the probabilities of the k32 groups [k0, k1) of row r (4 pairs = 8 registers each) as e4m3 bytes, in place: the A fragment of
+  // that group's PV step ends up in sc[r][4 kk .. 4 kk + 3] (groups in increasing order: a group writes registers below the inputs of every
+  // later group).  p = 2^(x + 8) from the logit: see Xpre. (ablation only, TA_ABL: 4 the whole conversion, 8 the scale / offset HFMA2, 4096
+  // the clamp, 8192 the 8 x + 56 HFMA2, 2048 the PRMT pack; the probabilities stay live) x <= 8.75 (the clamp, TA_CLAMPV): byte = 8 x + 56
+  // <= 126 = 448; 127 is the e4m3 NaN and 128+ a negative number.  A row's x = logit - m + 8 stays below 8.5 + the roundings of m (fp16),
+  // of 8 - m and of the fp16 logit * scale + (8 - m): 3 half-ulps of |m|, 0.09 at |m| < 128 (inside the 0.375 of room up to 8.875) but 0.5
+  // .. 1 and more at logits in the thousands. TA_CLAMPV 2: the clamp runs only for a row whose |offset| >= 128 (a
+  // warp vote in Xpre: the code is the unclamped one otherwise, so normal inputs keep their exact bytes and speed);
+  // 3 (default): x' = x + 7 in the first HFMA2 (.relu = the x >= -7 clamp), min x' <= 15.75, then 8 x' + 1024: no
+  // instruction more than 0 (module time level), the fp16 roundings of x' differ from those of x so ~5 % of the
+  // bytes flip by one step; 1: always; 0: never (the pre- core: non-finite outputs at logits in the hundreds)
   auto F8conv = [&](int r, int k0, int k1, auto clampc) {
     constexpr bool CL = decltype(clampc)::value;
     if (TA_ABL & (4 | 128)) return;
@@ -578,7 +640,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     for (int kk = k0; kk < k1; ++kk) {
 #pragma unroll
       for (int i = 4 * kk; i < 4 * kk + 4; ++i) {
-        if (TA_CLAMPV == 3) {   // x' = x + 7 (nbr carries the +7): the lower clamp is the RELU of the first HFMA2, the upper one a min; 8 x' + 1024 = 8 x + 56 + 1024
+        if (TA_CLAMPV == 3) {   // x' = x + 7 (nbr carries the +7): the lower clamp is the RELU of the
+                                // first HFMA2, the upper one a min; 8 x' + 1024 = 8 x + 56 + 1024
           uint32_t x0 = hfma2r(sc[r][2 * i], scl2, nbr0), x1 = hfma2r(sc[r][2 * i + 1], scl2, nbr1);
           x0 = hmin2(x0, 0x4BE04BE0u); x1 = hmin2(x1, 0x4BE04BE0u);                                   // x' <= 15.75 (x <= 8.75)
           x0 = hfma2(x0, 0x48004800u, 0x64006400u); x1 = hfma2(x1, 0x48004800u, 0x64006400u);
@@ -615,7 +678,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     bool exact;
     if (TA_ABL & 16) exact = false;
     else if (!SPEC) { tree(); exact = true; }
-    else if (VOTE) {                               // the exact path only when a lane of the warp sees a logit past its row's offset + TA_TAU (or a row has none yet)
+    else if (VOTE) {                               // the exact path only when a lane of the warp sees a logit
+                                                   // past its row's offset + TA_TAU (or a row has none yet)
       tree();
       if (TA_ABL & 131072) { asm volatile("" :: "r"(t0[0]), "r"(t1[0])); exact = false; } else {   // ablation only: the tree alone
       const float p0 = fmaxf(hlo(t0[0]), hhi(t0[0])) * scl, p1 = fmaxf(hlo(t1[0]), hhi(t1[0])) * scl;
@@ -644,10 +708,11 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     }
     nmr0 = hdup(m[r][0] > -INFINITY ? -m[r][0] : 0.f); nmr1 = hdup(m[r][1] > -INFINITY ? -m[r][1] : 0.f);
 #if TA_F8PV
-    // p = 2^(x + 8) directly as e4m3 bits: byte = round(8 (x + 8) + 56) - 64 ... = round(8 x + 56) with x already shifted by +8 (nm = 8 - m): the exponent field is the integer part
-    // of the logit, the 3 mantissa bits the fraction (2^f ~ 1 + f, at most 6 % high mid-octave -- a smooth shape error the quantization noise already exceeds); logits below -7 give 0.
-    // The magic add leaves the integer in the low byte of each half of the fp16 pair (1024 + y): two HFMA2 and one PRMT per four probabilities, no MUFU
-    // (F8PV does the whole row here; Xexp is empty)
+    // p = 2^(x + 8) directly as e4m3 bits: byte = round(8 (x + 8) + 56) - 64 ... = round(8 x + 56) with x already shifted by +8 (nm = 8 -
+    // m): the exponent field is the integer part of the logit, the 3 mantissa bits the fraction (2^f ~ 1 + f, at most 6 % high mid-octave
+    // -- a smooth shape error the quantization noise already exceeds); logits below -7 give 0. The magic add leaves the integer in the low
+    // byte of each half of the fp16 pair (1024 + y): two HFMA2 and one PRMT per four probabilities, no MUFU (F8PV does the whole row here;
+    // Xexp is empty)
     nbr0 = hdup(m[r][0] > -INFINITY ? 8.f - m[r][0] : 0.f); nbr1 = hdup(m[r][1] > -INFINITY ? 8.f - m[r][1] : 0.f);
     if (TA_CLAMPV == 3) { nbr0 = hdup(m[r][0] > -INFINITY ? 15.f - m[r][0] : 7.f); nbr1 = hdup(m[r][1] > -INFINITY ? 15.f - m[r][1] : 7.f); }
     if (TA_CLAMPV == 2) bigr = __any_sync(0xffffffffu, (m[r][0] > -INFINITY && fabsf(m[r][0]) >= 128.f) | (m[r][1] > -INFINITY && fabsf(m[r][1]) >= 128.f));
@@ -657,7 +722,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
   auto Xexp = [&](int r, int lo, int hi) {
 #if TA_F8PV
     if constexpr (TA_CLAMPV == 2) { if (bigr) { F8conv(r, lo / 4, hi / 4, std::true_type{}); return; } }
-    F8conv(r, lo / 4, hi / 4, std::bool_constant<TA_CLAMPV == 1>{});   // F8PV: the e4m3 probabilities of the k32 groups [lo / 4, hi / 4) (the pairs are counted in 16ths of the row)
+    F8conv(r, lo / 4, hi / 4, std::bool_constant<TA_CLAMPV == 1>{});   // F8PV: the e4m3 probabilities of the k32 groups [lo /
+                                                                       // 4, hi / 4) (the pairs are counted in 16ths of the row)
     return;
 #endif
     if (TA_ABL & 128) return;
@@ -665,8 +731,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     for (int i = lo; i < hi; ++i) { sc[r][2 * i] = hexp<POLY ? (DH == D ? TA_POLY : TA_POLY16) : 0>((TA_ABL & 8) ? sc[r][2 * i] : hfma2(sc[r][2 * i], scl2, nmr0), i); sc[r][2 * i + 1] = hexp<POLY ? (DH == D ? TA_POLY : TA_POLY16) : 0>((TA_ABL & 8) ? sc[r][2 * i + 1] : hfma2(sc[r][2 * i + 1], scl2, nmr1), i); }
   };
   auto X = [&](int r) { Xpre(r); Xexp(r, 0, 16); };
-  // after the PV of a tile of row rr retired: its row-sum increment is at least its largest probability; past 2^TA_TS the offset rises by the
-  // power of two that brings it back to about 1 (o and l scaled exactly); a non-finite one (an fp16 probability overflowed) cannot be repaired
+  // after the PV of a tile of row rr retired: its row-sum increment is at least its largest probability; past 2^TA_TS the offset rises by
+  // the power of two that brings it back to about 1 (o and l scaled exactly); a non-finite one (an fp16 probability overflowed) cannot be
+  // repaired
   // here: the task goes on the fix list
   auto check = [&](int rr) {
     const float i0 = o[rr][LS] - lprev[rr][0], i1 = o[rr][LS + 2] - lprev[rr][1];
@@ -697,11 +764,12 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     if (LIST) check(1 - r);
     release();
   };
-  // TA_SW (software pipelined sub-step; scheduling only, bit-identical; EXPERIMENT, not faster -- see docs of the 2026-11-14 SOL run): on entry the QK^T of (tile,
-  // row r) has landed.  PV of the previous row is issued, the tree / vote / offsets of row r and the first TA_SWN pairs of its exponentials run while that PV
-  // executes, then (PV retired, stage released) the QK^T of the NEXT sub-step is issued into the other row's scores and the remaining pairs run under it; it is
-  // waited for at the end, before the next sub-step's PV is issued.  ptxas serialises the wgmma stage (C7515) whenever non-wgmma code writes the exponentials
-  // while a PV is in flight and the next QK^T follows it (TA_SWN > 0): 17-20 % slower; TA_SWN = 0 compiles clean and is level with the default.
+  // TA_SW (software pipelined sub-step; scheduling only, bit-identical; EXPERIMENT, not faster -- see docs of the SOL run): on entry the
+  // QK^T of (tile, row r) has landed.  PV of the previous row is issued, the tree / vote / offsets of row r and the first TA_SWN pairs of
+  // its exponentials run while that PV executes, then (PV retired, stage released) the QK^T of the NEXT sub-step is issued into the other
+  // row's scores and the remaining pairs run under it; it is waited for at the end, before the next sub-step's PV is issued.  ptxas
+  // serialises the wgmma stage (C7515) whenever non-wgmma code writes the exponentials while a PV is in flight and the next QK^T follows it
+  // (TA_SWN > 0): 17-20 % slower; TA_SWN = 0 compiles clean and is level with the default.
   auto step_sw = [&](auto FIRST, auto LAST, int r) {
     constexpr bool last = decltype(LAST)::value;
     constexpr bool first = decltype(FIRST)::value;
@@ -817,7 +885,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
       bad |= !(l0 > 0.f) || !(l0 < 3.0e38f) || !(l1 > 0.f) || !(l1 < 3.0e38f);
       ovf |= !(l0 < 3.0e38f) || !(l1 < 3.0e38f);
       #if TA_F8PV
-      const float vsc = VS[b * H + h], inv0 = vsc / l0, inv1 = vsc / l1;   // the row sum is of the e4m3 probabilities (ones rows of the PV): P V8 / l is normalised, times the V scale
+      const float vsc = VS[b * H + h], inv0 = vsc / l0, inv1 = vsc / l1;   // the row sum is of the e4m3 probabilities (ones rows
+                                                                           // of the PV): P V8 / l is normalised, times the V scale
 #else
       const float inv0 = 1.f / l0, inv1 = 1.f / l1;
 #endif
@@ -864,8 +933,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
       }
     }
     if (LIST) {                                      // a tile the speculative offset could not absorb: the task goes on the fix list
-      // every consumer warp adds 1 (+256 when one of its lanes overflowed) to a shared-memory counter per task parity; the warp that brings it
-      // to 8 pushes the task once and resets the counter (no warp waits: the others are at most a tile behind)
+      // every consumer warp adds 1 (+256 when one of its lanes overflowed) to a shared-memory counter per task parity; the warp that brings
+      // it to 8 pushes the task once and resets the counter (no warp waits: the others are at most a tile behind)
       volatile int* cnt = reinterpret_cast<volatile int*>(smb + (bar0 - sB) + 244 + 4 * (lt & 1));
       const int mine = __any_sync(0xffffffffu, ovf) ? 256 : 0;
       if (lane == 0) {
@@ -890,12 +959,12 @@ torch::Tensor& flags_for(const torch::Device& dev) {
 }
 }  // namespace
 
-// q, k, v [B, N, S, H, 32] fp16 (the projection layout; rows may sit at a common wider stride); sbias fp16 [B, H, S, S] contiguous = bias / scale
-// (masked keys -inf); S % 128 == 0.  -> (out [B, N, S, H, 32] bf16, lse fp32 [B, N, H, S] base 2 (empty unless want_lse), flags int32 [2], per-device
-// counters accumulated over every call: [0] rows whose sum left (0, 3e38) -- a row with every key masked --, [1] tasks the speculative offset
-// could not absorb and the exact launch recomputed; u = sigmoid(gate) o out when `gate` is given).  `key_tiles`: int32 [B], the 128-key tiles of
-// each batch element up to its last attended key (`key_tiles` in h100_sm90.py); the tiles past them, whose keys are masked (-inf) in every row,
-// are neither loaded nor computed: their exponentials are exact zeros, so the result is the same bits
+// q, k, v [B, N, S, H, 32] fp16 (the projection layout; rows may sit at a common wider stride); sbias fp16 [B, H, S, S] contiguous = bias /
+// scale (masked keys -inf); S % 128 == 0.  -> (out [B, N, S, H, 32] bf16, lse fp32 [B, N, H, S] base 2 (empty unless want_lse), flags int32
+// [2], per-device counters accumulated over every call: [0] rows whose sum left (0, 3e38) -- a row with every key masked --, [1] tasks the
+// speculative offset could not absorb and the exact launch recomputed; u = sigmoid(gate) o out when `gate` is given).  `key_tiles`: int32
+// [B], the 128-key tiles of each batch element up to its last attended key (`key_tiles` in h100_sm90.py); the tiles past them, whose keys
+// are masked (-inf) in every row, are neither loaded nor computed: their exponentials are exact zeros, so the result is the same bits
 // (`key_mask`, bool [B, S]: the same tiles counted inside the kernel from the mask, B <= KM_MAXB)
 // `bias_transposed`: sbias holds bias[b, h, key, query] (the transpose of the layout above), read through ldmatrix.trans
 std::vector<torch::Tensor> triattn_fwd_h16(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor sbias, double scale, bool want_lse,
@@ -1063,9 +1132,10 @@ std::vector<torch::Tensor> triattn_fwd_h16(torch::Tensor q, torch::Tensor k, tor
 
 #if TA_F8PV
 // ---- V^T e4m3 for the F8PV core (a standalone pass until the fronts write it directly) ----
-// v [B, N, S, H, 32] fp16 (rows at stride ld) -> vt [B, N, H, 32, S] e4m3 (v / vscale), the keys of each group of 32 permuted so a lane's accumulator columns
-// 2 t4 + {0, 1} of the 8-column blocks 4 s .. 4 s + 3 land on the k32 A fragment's positions 4 t4 + {0 .. 3} / 16 + 4 t4 + {0 .. 3}; vscale [B, H] = amax / 448
-// (amax over N, S and the head's 32 channels: vt_amax; or `fixed` > 0: that amax for every head, no first pass).
+// v [B, N, S, H, 32] fp16 (rows at stride ld) -> vt [B, N, H, 32, S] e4m3 (v / vscale), the keys of each group of 32 permuted so a lane's
+// accumulator columns 2 t4 + {0, 1} of the 8-column blocks 4 s .. 4 s + 3 land on the k32 A fragment's positions 4 t4 + {0 .. 3} / 16 + 4
+// t4 + {0 .. 3}; vscale [B, H] = amax / 448 (amax over N, S and the head's 32 channels: vt_amax; or `fixed` > 0: that amax for every head,
+// no first pass).
 #include <cuda_fp8.h>
 namespace {
 __device__ __forceinline__ int vt_pos(int k) {   // position (inside a group of 32) of the key k
@@ -1073,7 +1143,8 @@ __device__ __forceinline__ int vt_pos(int k) {   // position (inside a group of 
   return 16 * (blk >> 1) + 4 * (rem >> 1) + 2 * (blk & 1) + (rem & 1);
 }
 constexpr int VQ_TILE = 128;
-// grid (S / 128, N, B), blockDim = a multiple of C / 8 (<= 256: a thread's c8, hence its head, is fixed across idx); amax: fp32 [B * H] bit patterns (non-negative floats order as integers), zeroed
+// grid (S / 128, N, B), blockDim = a multiple of C / 8 (<= 256: a thread's c8, hence its head, is
+// fixed across idx); amax: fp32 [B * H] bit patterns (non-negative floats order as integers), zeroed
 __global__ void __launch_bounds__(256) vt_amax_k(const __half* __restrict__ v, long ld, int N, int S, int H, int dh, unsigned* __restrict__ amax) {
   const int C = H * dh, jt = blockIdx.x, n = blockIdx.y, b = blockIdx.z;
   const __half* base = v + ((size_t)(b * N + n) * S + jt * VQ_TILE) * ld;
@@ -1145,7 +1216,8 @@ __global__ void __launch_bounds__(256) vt_quant_k(const __half* __restrict__ v, 
 }
 }  // namespace
 
-// v: fp16 [B, N, S, H, 32] (rows at one stride), S % 128 == 0, H <= 16; fixed_amax > 0: no amax pass (every head's amax taken as that value)
+// v: fp16 [B, N, S, H, 32] (rows at one stride), S % 128 == 0, H <= 16;
+// fixed_amax > 0: no amax pass (every head's amax taken as that value)
 std::vector<torch::Tensor> vt_quant(torch::Tensor v, double fixed_amax, c10::optional<torch::Tensor> vinv, c10::optional<torch::Tensor> ovf) {
   TORCH_CHECK(v.is_cuda() && v.dim() == 5 && (v.size(4) == 32 || v.size(4) == 16 || v.size(4) == 64) && v.scalar_type() == torch::kHalf && v.stride(4) == 1 && v.stride(3) == v.size(4) && v.size(3) <= 16 &&
               v.size(2) % VQ_TILE == 0 && v.stride(2) % 8 == 0 && v.stride(1) == v.size(2) * v.stride(2) && v.stride(0) == v.size(1) * v.stride(1), "v: [B, N, S, H<=16, 32 | 16] fp16");

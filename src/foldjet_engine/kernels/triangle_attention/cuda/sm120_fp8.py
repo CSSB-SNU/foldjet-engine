@@ -47,12 +47,15 @@ GUARD = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_GUARD", "sync")
 HEADROOM = 4.0  # V scale: |v| * vinv <= 448 / HEADROOM at the calibration absmax
 QK_HEADROOM = 2.0  # q / k scales: |q| / sq, |k| sq <= 448 / QK_HEADROOM at the calibration absmax (the H100 FP8_QK_HEADROOM)
 #: smallest L the e4m3 core takes (below it the default core runs): measured same-process A-B, docs/fp8.md "RTX 5090"
-QK = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_QK", "1") != "0"  # e4m3 q / k where the model whitelist has them (the fused d_pair-128 kind)
+# e4m3 q / k where the model whitelist has them (the fused d_pair-128 kind)
+QK = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_QK", "1") != "0"
 MIN_L = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_MINL", "640"))
-#: the PV-only core (no e4m3 q / k: the unfused kinds, QK off, or a site whose q / k saturated) is 0.97-1.05x of the default on the 5090 (same-process A-B, docs/fp8.md
+#: the PV-only core (no e4m3 q / k: the unfused kinds, QK off, or a site whose q / k saturated) is 0.97-1.05x of the default on the 5090
+#: (same-process A-B, docs/fp8.md
 #: "RTX 5090"): off unless FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY=1; without it such calls run the default core
 PV_ONLY = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY", "0") == "1"
-#: 64-channel heads (kind ``d64``: Chai-1's trunk / confidence head, ``sm80_wide.variant_forward_ops``): smallest L the e4m3 core takes (same-process A-B, docs/fp8.md "RTX 5090")
+#: 64-channel heads (kind ``d64``: Chai-1's trunk / confidence head, ``sm80_wide.variant_forward_ops``): smallest L the e4m3 core takes
+#: (same-process A-B, docs/fp8.md "RTX 5090")
 D64_MIN_L = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_MINL", "256"))
 #: e4m3 q / k on the 64-channel core (the H100 d64 route keeps q / k in fp16; docs/fp8.md "RTX 5090": accuracy decides)
 D64_QK = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_QK", "0") == "1"
@@ -85,7 +88,9 @@ class _Site:
 
 
 _SITES: dict = {}  # (device, V weight address, heads) -> _Site (per-head static scales, calibrated on the first eager call)
-_GUARDS: dict = {}  # device -> int32 [4]: [0] running max of |v vinv| (float bits), [1] V saturated, [2] q saturated, [3] k saturated (> 448), written by the kernels
+# device -> int32 [4]: [0] running max of |v vinv| (float bits), [1] V saturated, [2] q saturated, [3] k saturated (> 448), written by the
+# kernels
+_GUARDS: dict = {}
 
 
 def _guard(dev: int) -> torch.Tensor:
@@ -138,7 +143,8 @@ def _calibrate_qk(s: _Site, q: torch.Tensor, k: torch.Tensor, heads: int, hd: in
     """The q / k scales of a site (eager only), once: a site whose V was calibrated while e4m3 q / k was not wanted (a model with PV only, or ``QK`` off) gets
     them on its first eager call with q / k wanted; after a saturation drop (``_drop_qk``) they are not taken again."""
     s.qk_cal = True
-    sq = _hs.qk_scale_from_amax(_absmax(q, heads, hd), _absmax(k, heads, hd), QK_HEADROOM)  # per-head power of two, q8 = q / sq, k8 = k sq (None: no room)
+    # per-head power of two, q8 = q / sq, k8 = k sq (None: no room)
+    sq = _hs.qk_scale_from_amax(_absmax(q, heads, hd), _absmax(k, heads, hd), QK_HEADROOM)
     if sq is not None:
         s.qs, s.ks, s.qk = (1.0 / sq).contiguous(), sq.contiguous(), True
         STATS["qk_calibrations"] = STATS.get("qk_calibrations", 0) + 1
@@ -208,7 +214,8 @@ def route(q, k, v, bias, g, a, mask, site, b: int, length: int, heads: int, d_pa
             return False
         s = _calibrate(dev, site, q, k, v, heads, want_qk, hd)
     elif want_qk and not s.qk_cal and not capturing:
-        _calibrate_qk(s, q, k, heads, hd)  # V calibrated before without q / k (another model's switches): the q / k scales now, as at a first call
+        # V calibrated before without q / k (another model's switches): the q / k scales now, as at a first call
+        _calibrate_qk(s, q, k, heads, hd)
     qk = want_qk and s.qk
     if not qk and not pv_ok:
         return False  # q / k dropped after a saturation (or no room at calibration): the PV-only core is no gain, the default core runs

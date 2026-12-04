@@ -1,15 +1,16 @@
-// pe_adaln_sm100.cuh -- B200 (sm_100a) forward and row backward of the La-Proteina denoiser's pair builder (PairEmbedAdaLN, 2026-11-17),
+// pe_adaln_sm100.cuh -- B200 (sm_100a) forward and row backward of the La-Proteina denoiser's pair builder (PairEmbedAdaLN),
 // included by pair_embed_adaln_sm100.cu after the A100 source (it uses that source's constants C / MASKED / HAS_SC).
 //
 //   pair[b,i,j,:] = mask_ij * ( LN(h) * gamma[b] + beta[b] ),   h = LN_affine( T[sep] + T[nS + dist_xt] + T[nS + nX + dist_sc] )
 //
-// The H100 kernels (pe_fwd: a non-persistent warp per 4-32 pairs of one row, 58 global limit loads a lane before its first store; pe_bwd_rows:
-// ONE warp per (b, i) row walking its n pairs, 8 rows a CTA = 48 CTAs for L384 on 148 SMs) ran at 1.2 TB/s forward and 500 us backward at
-// L384 on this card. Here (the decoder pair's design, pair_embed_geom/cuda/sm100/pe_ca_sm100.cuh):
-//  * persistent warps over chunks of 32 consecutive pairs (flat order); lane l bins pair 32 q + l from the module's own inputs (int32 / int64
-//    indices, the limits in shared memory) while the previous chunk is computed, the codes go to the lanes by shuffles;
+// The H100 kernels (pe_fwd: a non-persistent warp per 4-32 pairs of one row, 58 global limit loads a lane before its first store;
+// pe_bwd_rows: ONE warp per (b, i) row walking its n pairs, 8 rows a CTA = 48 CTAs for L384 on 148 SMs) ran at 1.2 TB/s forward and 500 us
+// backward at L384 on this card. Here (the decoder pair's design, pair_embed_geom/cuda/sm100/pe_ca_sm100.cuh):
+//  * persistent warps over chunks of 32 consecutive pairs (flat order); lane l bins pair 32 q + l from the module's own inputs (int32 /
+//    int64 indices, the limits in shared memory) while the previous chunk is computed, the codes go to the lanes by shuffles;
 //  * a group of G lanes owns a pair (32 / G pairs per warp step); lane g holds the 8-channel vectors (k G + g) of the pair: these are the
-//    H100 kernel's 32 lanes of 8 channels, so every sum is added in ITS order (8 channels in sequence, then the xor tree 16, 8, 4, 2, 1: the
+//    H100 kernel's 32 lanes of 8 channels, so every sum is added in ITS order (8 channels in sequence, then the xor tree 16, 8, 4, 2, 1:
+//    the
 //    upper levels in registers, the lower log2(G) by shuffles): the pair, dx and the bin codes are the H100 kernel's bits;
 //  * gamma / beta are read as they are (fp32 or bf16: the widening is exact), the elementwise arithmetic is fp32x2 (FADD2 / FMUL2 / FFMA2);
 //  * backward: every sample has its own CTAs (cps a sample), whose warps add their pairs' parameter gradients in registers in pair order;
@@ -244,7 +245,8 @@ fwd(const float* __restrict__ tbl, const float* __restrict__ lnw, const float* _
 }
 
 // backward rows: CTA (bl, r) = CTA r of the cps CTAs of sample bl of this launch's samples; bins / dout / dx / gamma / part start at the
-// launch's first sample. dx [.][256] bf16 = grad of the table sum (zeros for masked pairs); part [CTA][dgamma | dbeta | dln_w | dln_b][256].
+// launch's first sample. dx [.][256] bf16 = grad of the table sum (zeros
+// for masked pairs); part [CTA][dgamma | dbeta | dln_w | dln_b][256].
 template <typename GbT, int G>
 __global__ void __launch_bounds__(WARPS * 32)
 bwd_rows(const float* __restrict__ tbl, const float* __restrict__ lnw, const float* __restrict__ lnb, const GbT* __restrict__ gamma,
@@ -374,8 +376,9 @@ bwd_rows(const float* __restrict__ tbl, const float* __restrict__ lnw, const flo
   }
 }
 
-// dgamma / dbeta [B][256] (GbT) = the sum of the sample's cps CTA partials; dln_w / dln_b [256] fp32 = the sum of all B cps partials (block B).
-// A block is 4 groups of 256 channels: group j adds the partials j, j + 4, ... in order (8 in flight), then the 4 group sums are added in order.
+// dgamma / dbeta [B][256] (GbT) = the sum of the sample's cps CTA partials; dln_w / dln_b [256] fp32 = the sum of all B cps partials (block
+// B). A block is 4 groups of 256 channels: group j adds the partials j, j + 4, ... in order (8 in flight), then the 4 group sums are added
+// in order.
 template <typename GbT>
 __global__ void __launch_bounds__(1024)
 red_rows(const float* __restrict__ part, GbT* __restrict__ dgamma, GbT* __restrict__ dbeta, float* __restrict__ dlw, float* __restrict__ dlb, int B, int cps) {
@@ -408,9 +411,9 @@ red_rows(const float* __restrict__ part, GbT* __restrict__ dgamma, GbT* __restri
 }
 
 
-// ---- inference with the LayerNorm statistics from tables (2026-11-17) ---------------------------------------------------------------------
-// Both LayerNorms act on a sum of (at most three) table rows, so their statistics are sums of per-row and per-row-pair numbers that depend on
-// the weights only:
+// ---- inference with the LayerNorm statistics from tables ---------------------------------------------------------------------
+// Both LayerNorms act on a sum of (at most three) table rows, so their statistics are sums of per-row and per-row-pair numbers that depend
+// on the weights only:
 //   h~ = h - mean(h) = sum_k T~[r_k]                       T~[r] = T[r] - mean(T[r])
 //   var1 = (1 / C) sum_{k,l} G1[r_k][r_l]                  G1 = T~ T~^T
 //   y - mean(y) = r1 sum_k U[r_k] + b~                     U[r] = lw T~[r] - mean(lw T~[r]),  b~ = lb - mean(lb)

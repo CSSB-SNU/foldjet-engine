@@ -10,7 +10,9 @@ namespace adl {
 using bf = __nv_bfloat16;
 
 ADL_DEVI float sigm(float v) { return 1.f / (1.f + __expf(-v)); }   // exact at the tails: exp(-v) = inf -> 0
-ADL_DEVI float sigmoidf(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }   // ex2 + rcp: the IEEE division costs 10x more (the tensor-core kernels, where the pass is not the bottleneck either way)
+ADL_DEVI float sigmoidf(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }   // ex2 + rcp: the IEEE division costs 10x
+                                                                                 // more (the tensor-core kernels, where the
+                                                                                 // pass is not the bottleneck either way)
 
 ADL_DEVI float warp_sum(float v) {
 #pragma unroll

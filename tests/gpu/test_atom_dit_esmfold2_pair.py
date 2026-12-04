@@ -153,7 +153,8 @@ def _train_run(blk, a, n, real, dtype, autocast, shared, seed=1):
 @pytest.mark.parametrize(("a", "n", "real", "shared"), TRAIN_CASES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "master"])
 def test_training_matches_fp64_as_well_as_the_module(backend, a, n, real, shared, dtype):
-    """Output and every gradient within 1.5x of the module's own error (bf16 autocast, or fp32 with TF32 allowed) against the fp64 module."""
+    """Output and every gradient within 1.5x of the module's own error
+    (bf16 autocast, or fp32 with TF32 allowed) against the fp64 module."""
     blk = _block(backend).cuda()
     own = _block().cuda()
     ref = _block().cuda().double()

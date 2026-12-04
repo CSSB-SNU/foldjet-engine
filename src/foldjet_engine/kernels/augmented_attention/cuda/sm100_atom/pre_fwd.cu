@@ -166,12 +166,13 @@ void atom_pre_cross_fwd_sm90(const __grid_constant__ CUtensorMap ma,
 // stored transposed by stmatrix.trans into row-major 128-B-swizzled staging tiles; TMA stores.
 // TMEM: W_p at 64 p (256 columns); accumulator set b at 256 + 128 b, projection p at + 32 p.
 // Cross-attention mode (-DCROSS=1, ``pre_fwd_kv``): the keys and values are projected from a second AdaLN of x1,
-//   xkv = rn(LN(x1) sigmoid(mkv_pre + bs) + mkv_shift)      (mkv [M, 256] = [pre-sigmoid scale | shift]: the K / V modulation GEMM's output)
+//   xkv = rn(LN(x1) sigmoid(mkv_pre + bs) + mkv_shift)      (mkv [M, 256] = [pre-sigmoid scale | shift]: the K / V modulation GEMM's
+//                                                           output)
 //   K = rn(xkv Wk^T);  V = rn(xkv Wv^T)
-// computed from the registers that hold x1 (a second LayerNorm over the same eight threads), written to its own staging tile (the B operand of
-// the K / V projections; saved for the backward when ``save``). Q and G read the x1 tile as before. Input stages are 40 KB (a | s1 | bi1 | mkv)
-// so two (NI = 2) fit beside the x1 / xkv rings (3 tiles each) and the outputs; (NI = 3 needs a two-deep xkv ring, whose extra wait on
-// the previous tile's store cost 30 %: 167 us against 130 at 196608 rows.)
+// computed from the registers that hold x1 (a second LayerNorm over the same eight threads), written to its own staging tile (the B operand
+// of the K / V projections; saved for the backward when ``save``). Q and G read the x1 tile as before. Input stages are 40 KB (a | s1 | bi1
+// | mkv) so two (NI = 2) fit beside the x1 / xkv rings (3 tiles each) and the outputs; (NI = 3 needs a two-deep xkv ring, whose extra wait
+// on the previous tile's store cost 30 %: 167 us against 130 at 196608 rows.)
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -207,7 +208,8 @@ DEVI float sigm_x(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }       /
 DEVI float rnb(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 DEVI uint32_t bmul2(uint32_t a, uint32_t b) { uint32_t r; asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
 DEVI uint32_t badd2(uint32_t a, uint32_t b) { uint32_t r; asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
-// 16 lanes x 32 columns, the mma-accumulator fragment: r[4m + 0, 1] = lane t / 4, columns 8 m + 2 (t % 4) + {0, 1}; r[4m + 2, 3] = lane 8 + t / 4
+// 16 lanes x 32 columns, the mma-accumulator fragment: r[4m + 0, 1] = lane
+// t / 4, columns 8 m + 2 (t % 4) + {0, 1}; r[4m + 2, 3] = lane 8 + t / 4
 DEVI void tmem_ld16x256b4(uint32_t taddr, uint32_t (&r)[16]) {
   asm volatile("tcgen05.ld.sync.aligned.16x256b.x4.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), "=r"(r[8]), "=r"(r[9]), "=r"(r[10]),
@@ -336,7 +338,8 @@ atom_pre_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constant
 #pragma unroll
     for (int i = 0; i < 4; ++i) bq[i] = __ldg(BQ + lb + 8 * i + (lane >> 2));
     const uint32_t fj = (uint32_t)(16 * wg + 8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
-    float bsr[16];                                                         // the K / V AdaLN's scale bias at this thread's channels 64 kb + 8 ak + e
+    float bsr[16];                                                         // the K / V AdaLN's scale bias at this
+                                                                           // thread's channels 64 kb + 8 ak + e
 #pragma unroll
     for (int i = 0; i < 16; ++i) bsr[i] = CROSS ? __ldg(BS + 64 * (i >> 3) + 8 * ak + (i & 7)) : 0.f;
     auto xphase = [&](int T) {
@@ -384,7 +387,8 @@ atom_pre_fwd_sm100(const __grid_constant__ CUtensorMap ma, const __grid_constant
         }
         sts128(xs + kb * KBLK + aoff, make_uint4(ox[kb][0], ox[kb][1], ox[kb][2], ox[kb][3]));
       }
-      if (CROSS) {                                                         // xkv = LN(x1) sigmoid(pre + bs) + shift, from the x1 just rounded
+      if (CROSS) {                                                         // xkv = LN(x1) sigmoid(pre + bs) +
+                                                                           // shift, from the x1 just rounded
         float y[16];
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb)

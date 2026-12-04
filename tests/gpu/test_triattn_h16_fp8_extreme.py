@@ -1,9 +1,10 @@
 """Extreme-logit behaviour of the FP8-PV 32 / 16-channel TriAttn core (``triattn_h16_sm90.cu`` -DTA_F8PV=1).
 
-P is built as an e4m3 byte directly: ``byte = round(8 x + 56)`` with ``x = logit - m + 8``.  Byte 127 is the e4m3 NaN and 128+ is a negative number, so x must
-stay <= 8.75.  The row offset ``m`` is rounded to fp16 and only rises when a logit exceeds it by TA_TAU = 0.5, and the fp16 ``logit * scale + 8 - m`` rounds
-too: with logits in the hundreds / thousands x overshoots 8.875.  The core clamps x (like the 64-channel core).  This test drives large |q.k|, huge
-biases (up to the fp16 limit), -inf / -65504 masks and all-masked rows, and checks finite outputs and a bounded error against an fp64 attention.
+P is built as an e4m3 byte directly: ``byte = round(8 x + 56)`` with ``x = logit - m + 8``.  Byte 127 is the e4m3 NaN and 128+ is a negative
+number, so x must stay <= 8.75.  The row offset ``m`` is rounded to fp16 and only rises when a logit exceeds it by TA_TAU = 0.5, and the
+fp16 ``logit * scale + 8 - m`` rounds too: with logits in the hundreds / thousands x overshoots 8.875.  The core clamps x (like the
+64-channel core).  This test drives large |q.k|, huge biases (up to the fp16 limit), -inf / -65504 masks and all-masked rows, and checks
+finite outputs and a bounded error against an fp64 attention.
 """
 
 from __future__ import annotations
@@ -47,7 +48,8 @@ def _case(name, length, heads, dh, seed):
     if name.startswith("qk"):  # logit std = s^2 (fp16 q.k accumulator: keep the raw max below 65504)
         qs = ks = math.sqrt(float(name[2:]))
     elif name.startswith("bias") and name[4:].isdigit():  # huge additive bias (pair bias; the core scales q.k + bias)
-        bias = (bias * float(name[4:])).clamp(-60000.0, 60000.0)  # (no fp16 inf in the input: q.k + bias must stay inside the fp16 accumulator)
+        # (no fp16 inf in the input: q.k + bias must stay inside the fp16 accumulator)
+        bias = (bias * float(name[4:])).clamp(-60000.0, 60000.0)
     elif name == "bias_limit":  # +-65504, the fp16 limit
         bias = (bias.sign() * 65504.0).clamp(-65504.0, 65504.0)
         bias[..., :3] = 0.0
@@ -89,7 +91,8 @@ def test_f8pv_core_extreme_logits(monkeypatch, name, heads, dh, length):
     monkeypatch.setattr(hs, "FP8_PV", False)
     fp16 = hs.core_h16().triattn_fwd_h16(q, k, v, sbias, scale, False, key_mask=keep)[0].float()
     ref = _reference(q, k, v, sbias, scale)
-    ok = torch.isfinite(fp16).flatten(3).all(-1)[..., None, None] & torch.ones_like(got, dtype=torch.bool)  # rows the fp16 core itself keeps finite
+    # rows the fp16 core itself keeps finite
+    ok = torch.isfinite(fp16).flatten(3).all(-1)[..., None, None] & torch.ones_like(got, dtype=torch.bool)
     bad = (~torch.isfinite(got)) & ok
     assert not bad.any(), f"{name}: {int(bad.sum())} non-finite outputs of {got.numel()} (fp16 core finite)"
     sel = ok & torch.isfinite(ref.float())
@@ -101,4 +104,5 @@ def test_f8pv_core_extreme_logits(monkeypatch, name, heads, dh, length):
     e8, e16 = (d8.norm() / n).item(), (d16.norm() / n).item()
     print(f"[extreme] {name:13s} H{heads} dh{dh} L{length}: err_f8 {e8:.4f}  err_fp16 {e16:.4f}  max|f8-ref| {d8.abs().max().item():.3f}")
     if name != "bias_limit":  # (+-65504 biases overflow the fp16 accumulator of the default core too: finite output is all that is asked)
-        assert e8 < max(0.10, 1.5 * e16), (name, e8, e16)  # (bias20000: the fp16 sums themselves lose the keys, the default core is as far off)
+        # (bias20000: the fp16 sums themselves lose the keys, the default core is as far off)
+        assert e8 < max(0.10, 1.5 * e16), (name, e8, e16)

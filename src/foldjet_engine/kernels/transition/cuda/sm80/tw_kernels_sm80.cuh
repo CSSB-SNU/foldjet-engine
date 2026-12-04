@@ -1,16 +1,21 @@
-// tw_kernels_sm80.cuh -- the kernels of the wide-width A100 (sm_80) Transition: any D that is a multiple of 8 for the row kernels, a multiple of 64 for the GEMM
-// kernels, any hidden width H that is a multiple of 64, any row count M (tails are zero-filled / predicated).  Everything bf16 in, fp32 statistics.
+// tw_kernels_sm80.cuh -- the kernels of the wide-width A100 (sm_80) Transition: any D that is a multiple of 8 for the row kernels, a
+// multiple of 64 for the GEMM kernels, any hidden width H that is a multiple of 64, any row count M (tails are zero-filled / predicated).
+// Everything bf16 in, fp32 statistics.
 //
 //   y = x + Ws (silu(Wa xn) * (Wb xn)),  xn = LN(x) gamma + beta                    (the FFN has neither the LayerNorm nor the residual)
 //
 //   ln_fwd_kernel      x -> xn (bf16), (mean, rstd) fp32           one 16-byte chunk per lane, the two passes over the row in registers
-//   dual_swiglu_kernel xn, Wa, Wb -> h = rn(silu(a) b)             the dual-B tile GEMM (a rows | b rows of the same hidden units per warp), SwiGLU in the accumulators
-//   gate_bwd_kernel    xn, Wa, Wb, dh -> dA, dB, h                  the same GEMM, the SwiGLU backward as the epilogue (dh is prefetched into shared memory)
-//   ln_bwd_kernel      d_xn (fp32), x, (mean, rstd), gamma, dy -> dx = rstd (g - mean(g) - xhat mean(g xhat)) + dy, dgamma / dbeta partials per CTA
+//   dual_swiglu_kernel xn, Wa, Wb -> h = rn(silu(a) b)             the dual-B tile GEMM (a rows | b rows of the same hidden units per
+//                                                                  warp), SwiGLU in the accumulators
+//   gate_bwd_kernel    xn, Wa, Wb, dh -> dA, dB, h                  the same GEMM, the SwiGLU backward as the epilogue (dh is prefetched
+//                                                                   into shared memory)
+//   ln_bwd_kernel      d_xn (fp32), x, (mean, rstd), gamma, dy -> dx = rstd (g - mean(g) - xhat mean(g xhat)) + dy, dgamma / dbeta partials
+//                      per CTA
 //   ln_finalize_kernel the partials -> dgamma, dbeta in a fixed order
 // The squeeze GEMM (+ residual) and the weight / d_xn GEMMs are cuBLAS (transition_wide_sm80.cu).
-// The fp32 Transition (F16Of configs, F32IO row kernels): the same kernels on fp16 operands with device scales, gate_f16_kernel (dh and a | b in one CTA), the
-// fp16 forms (f32_forms_*), dy_absmax / dy_convert (the backward's dy in fp16) and split_res (the few-rows split-K squeeze's reduction).
+// The fp32 Transition (F16Of configs, F32IO row kernels): the same kernels on fp16 operands with device scales, gate_f16_kernel (dh and a |
+// b in one CTA), the fp16 forms (f32_forms_*), dy_absmax / dy_convert (the backward's dy in fp16) and split_res (the few-rows split-K
+// squeeze's reduction).
 #pragma once
 #include <cuda_fp16.h>
 
@@ -26,7 +31,8 @@ namespace a100 {
 
 // ===================================================================================================================== LayerNorm forward
 // F32IO (the fp32 Transition): x fp32, xn written as fp16 xn * sc[0] (the scale of the fp16 operand).
-template <int D, bool F32IO = false, bool SONLY = false>   // SONLY: (mean, rstd) only (xn is not written: the LayerNorm is applied to the dual GEMM's A fragments)
+template <int D, bool F32IO = false, bool SONLY = false>   // SONLY: (mean, rstd) only (xn is not written: the
+                                                           // LayerNorm is applied to the dual GEMM's A fragments)
 __global__ void __launch_bounds__(256) ln_fwd_kernel(const void* __restrict__ x_, const float* __restrict__ gamma, const float* __restrict__ beta,
                                                      __nv_bfloat16* __restrict__ xn, float2* __restrict__ stats, int M, float eps,
                                                      const float* __restrict__ sc = nullptr) {
@@ -100,10 +106,12 @@ __global__ void __launch_bounds__(256) ln_fwd_kernel(const void* __restrict__ x_
 }
 
 // ===================================================================================================================== LayerNorm backward
-// One row per warp (lanes spread over the chunks) or several rows per warp for D <= 128; dgamma / dbeta are summed per lane over the rows the lane's warp visits, then per CTA.
+// One row per warp (lanes spread over the chunks) or several rows per warp for D <= 128;
+// dgamma / dbeta are summed per lane over the rows the lane's warp visits, then per CTA.
 
 // F32IO (the fp32 Transition): x, dy and dx fp32.
-// DXB (bf16 rows only): d_xn is the bf16 output of the d_xn GEMM (half the bytes of the fp32 one: the GEMM's store and this kernel's load), read 8 per lane.
+// DXB (bf16 rows only): d_xn is the bf16 output of the d_xn GEMM (half the bytes
+// of the fp32 one: the GEMM's store and this kernel's load), read 8 per lane.
 DEVI void load_dxn8(const void* p, size_t off, bool bf, float4& a, float4& b) {
   if (bf) {
     const uint4 u = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(p) + off);
@@ -133,8 +141,9 @@ __global__ void __launch_bounds__(128) ln_bwd_kernel(const void* __restrict__ dx
   for (int i = 0; i < XPL; ++i)
 #pragma unroll
     for (int e = 0; e < 8; ++e) dg[i][e] = db[i][e] = 0.f;
-  // bf16 rows at D 256 .. 512 (one row per warp): RU rows of the warp's sequence in flight per step (x, d_xn, dy all loaded before the row reductions), the
-  // same rows per lane in the same order as the one-row loop below: the same dx and partial bits, more loads in flight (the kernel runs 4 warps x 2 CTAs per SM)
+  // bf16 rows at D 256 .. 512 (one row per warp): RU rows of the warp's sequence in flight per step (x, d_xn, dy all loaded before the row
+  // reductions), the same rows per lane in the same order as the one-row loop below: the same dx and partial bits, more loads in flight
+  // (the kernel runs 4 warps x 2 CTAs per SM)
   constexpr int RU = (!F32IO && RPW == 1 && D >= 256 && D <= 512) ? 2 : 1;
   if constexpr (RU > 1) {
     const int stride = gridDim.x * 4;
@@ -329,8 +338,9 @@ template <> DEVI void put<float>(float& o, float v) { o = v; }
 template <> DEVI void put<__nv_bfloat16>(__nv_bfloat16& o, float v) { o = __float2bfloat16_rn(v); }
 
 // dgamma | dbeta [2][D] = the sums over the nblk partials of ln_bwd_kernel
-// 32 columns per CTA, the partials split over 8 warps (warp g sums b = g, g + 8, ... in order; the 8 sums are added in warp order: a fixed order, no atomics)
-// The fp32 Transition also hands it the weight gradients' scaling (scale2_rows, blocks from fin_blocks on): one launch for both.
+// 32 columns per CTA, the partials split over 8 warps (warp g sums b = g, g + 8, ... in order; the 8 sums are added in warp order: a fixed
+// order, no atomics) The fp32 Transition also hands it the weight gradients' scaling (scale2_rows, blocks from fin_blocks on): one launch
+// for both.
 struct Scale2 {
   float4* a = nullptr; long long na4 = 0; const float* sa = nullptr;
   float4* b = nullptr; long long nb4 = 0; const float* sb = nullptr;
@@ -370,7 +380,8 @@ __global__ void __launch_bounds__(256) ln_finalize_kernel(const float* __restric
   }
 }
 
-// y = rn(y + res) in place on 16-byte vectors (the residual of a cuBLAS squeeze: the GEMM's own bf16 rounding comes first, as in Triton's ``mm(...).to(dtype) + residual``)
+// y = rn(y + res) in place on 16-byte vectors (the residual of a cuBLAS squeeze: the
+// GEMM's own bf16 rounding comes first, as in Triton's ``mm(...).to(dtype) + residual``)
 __global__ void __launch_bounds__(256) add_res_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ res, int64_t nvec) {
   for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < nvec; i += (int64_t)gridDim.x * blockDim.x) {
     uint4 a = reinterpret_cast<const uint4*>(y)[i];
@@ -383,7 +394,8 @@ __global__ void __launch_bounds__(256) add_res_kernel(__nv_bfloat16* __restrict_
   }
 }
 
-// ===================================================================================================================== dual-B GEMM + SwiGLU
+// =====================================================================================================================
+// dual-B GEMM + SwiGLU
 struct DualParams {
   const __nv_bfloat16* a;      // [M][K]  (xn, or x for the FFN)
   const __nv_bfloat16* wa;     // [H][K]
@@ -393,18 +405,21 @@ struct DualParams {
   __nv_bfloat16* dab;          // gate backward: [M][2H] out (dA | dB)
   __nv_bfloat16* ab;           // forward (training): [M][2H] out (a | b, rounded to bf16) or nullptr; gate_dh: [M][2H] in
   const __nv_bfloat16* wsT;    // gate_dh: Ws^T [H][K] (K = D)
-  // the fp32 Transition (fp16 operands in the 16-bit slots above: a = fp16 xn * sc[0], wa / wb = fp16 W / s_w): sc = [1 / s_x, s_x s_w, 1 / s_h, s_h s_ws]
+  // the fp32 Transition (fp16 operands in the 16-bit slots above: a = fp16 xn *
+  // sc[0], wa / wb = fp16 W / s_w): sc = [1 / s_x, s_x s_w, 1 / s_h, s_h s_ws]
   const float* sc;             // the forward / gate_f16: [8] (f32_forms_apply_kernel)
   const __nv_bfloat16* a2;     // gate_f16: dy16 [M][K] (fp16 dy / s_dy); wsT: Ws16^T [H][K]
   const float* bs;             // gate_f16: the backward scales [8] (dy_convert_kernel)
-  // forward with the LayerNorm folded into the epilogue (FOLD): ``a`` = x, wa / wb = bf16(gamma W); stats = (mean, rstd) per row; cs, bias [2][H] f32 = (sum_k of the rounded gamma W, beta W)
+  // forward with the LayerNorm folded into the epilogue (FOLD): ``a`` = x, wa / wb = bf16(gamma W);
+  // stats = (mean, rstd) per row; cs, bias [2][H] f32 = (sum_k of the rounded gamma W, beta W)
   const float2* stats;
   const float* cs;
   const float* bias;
   int M, K, H;
 };
 
-// Shared geometry of the two kernels: CTA tile BM rows x HN hidden units (B tile = HN a rows + HN b rows, per warp: its HN / WN a rows then the same b rows).
+// Shared geometry of the two kernels: CTA tile BM rows x HN hidden units (B tile
+// = HN a rows + HN b rows, per warp: its HN / WN a rows then the same b rows).
 template <int BM, int HN, int WM, int WN, int ST, int BK = 32>
 struct DualCfg : GCfg<BM, 2 * HN, BK, WM, WN, ST, false> {
   using G = GCfg<BM, 2 * HN, BK, WM, WN, ST, false>;
@@ -412,14 +427,16 @@ struct DualCfg : GCfg<BM, 2 * HN, BK, WM, WN, ST, false> {
   static_assert(HPW % 8 == 0 && G::NT == 2 * (HPW / 8), "dual tiling");
   static constexpr int CPH = HN / 8;                        // 16-byte chunks per staged output row
   static constexpr int OUT_TILE = BM * HN * 2;              // one staged bf16 [BM][HN] tile
-  static constexpr int GATE_WIN = (G::SMEM > 3 * OUT_TILE ? G::SMEM : 3 * OUT_TILE);   // gate backward: the window holding the pipeline stages, then the three staged outputs
+  static constexpr int GATE_WIN = (G::SMEM > 3 * OUT_TILE ? G::SMEM : 3 * OUT_TILE);   // gate backward: the window holding the pipeline
+                                                                                       // stages, then the three staged outputs
   static constexpr int GATE_SMEM = GATE_WIN + OUT_TILE;     // ... plus the prefetched dh tile
 };
 
 template <class C>
 DEVI void dual_mainloop(float (&acc)[C::MT][C::NT][4], uint32_t smem, const DualParams& p, int m0, int hn0, const Frag<C>& fr, int tid) {
   const int KT = p.K / C::BK;
-  if (m0 + C::BM <= p.M) {                                  // a whole tile: the lean loop (per-thread source pointers computed once, no predicates)
+  if (m0 + C::BM <= p.M) {                                  // a whole tile: the lean loop (per-thread
+                                                            // source pointers computed once, no predicates)
     using L = LeanCopies<C>;
     const char* pa[L::NJA];
     const char* pb[L::NJB];
@@ -457,7 +474,8 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) dual_swiglu_kernel(const Dua
   Frag<C> fr(wm, wn, lane);
   float acc[C::MT][C::NT][4];
   zero_acc<C>(acc);
-  // FOLD: the epilogue's per-row (mean, rstd) and per-column (cs, bias) terms, loaded before the mainloop (the staging stores below carry a memory clobber: loads left inside the loops are re-issued)
+  // FOLD: the epilogue's per-row (mean, rstd) and per-column (cs, bias) terms, loaded before the mainloop
+  // (the staging stores below carry a memory clobber: loads left inside the loops are re-issued)
   float2 fst[C::MT][2];
   float fcs[C::NT][2], fbi[C::NT][2];
   if constexpr (FOLD) {
@@ -479,8 +497,9 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) dual_swiglu_kernel(const Dua
   }
   dual_mainloop<C>(acc, smem, p, m0, hn0, fr, tid);
 
-  // SwiGLU: a = acc[mt][j], b = acc[mt][NT / 2 + j]; h = rn(silu(a) b) staged as [BM][HN] bf16 (swizzled); p.ab != nullptr (training): a and b are staged too ([h | a | b])
-  // C::F16 (the fp32 Transition): a = acc s_x s_w, b likewise, h = silu(a) b in full fp32 precision, staged as fp16 h / s_h
+  // SwiGLU: a = acc[mt][j], b = acc[mt][NT / 2 + j]; h = rn(silu(a) b) staged as [BM][HN] bf16 (swizzled); p.ab != nullptr (training): a
+  // and b are staged too ([h | a | b]) C::F16 (the fp32 Transition): a = acc s_x s_w, b likewise, h = silu(a) b in full fp32 precision,
+  // staged as fp16 h / s_h
   const bool save_ab = !C::F16 && p.ab != nullptr;
   const uint32_t sa_ = smem + C::OUT_TILE, sb_ = smem + 2 * C::OUT_TILE;
   const float s_ab = C::F16 ? __ldg(p.sc + 1) : 1.f, s_h = C::F16 ? __ldg(p.sc + 2) : 1.f;
@@ -506,14 +525,16 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) dual_swiglu_kernel(const Dua
             hv[k] = av * sigmoid_f32(av) * bv * s_h;
             continue;
           }
-          if constexpr (FOLD) {   // LN(x) W^T = rstd (x (gamma W)^T - mean sum_k (gamma W)) + beta W  (the per-column and per-row terms are hoisted above the loops)
+          if constexpr (FOLD) {   // LN(x) W^T = rstd (x (gamma W)^T - mean sum_k (gamma W)) + beta W
+                                  // (the per-column and per-row terms are hoisted above the loops)
             av = fmaf(fst[mt][hh].y, fmaf(-fst[mt][hh].x, fcs[j][k], av), fbi[j][k]);
             bv = fmaf(fst[mt][hh].y, fmaf(-fst[mt][hh].x, fcs[C::NT / 2 + j][k], bv), fbi[C::NT / 2 + j][k]);
           }
           if constexpr (TW_ROUND_SWIGLU && EPI == 0) {
             if (p.K == 256) { av = round_bf16f(av); bv = round_bf16f(bv); }
           }
-          hv[k] = EPI == 0 ? av * sigmoid(av) * bv : av * sigmoid(bv);                 // EPI 0: silu(a) b (SwiGLU);  1: a sigmoid(b) (the triangle-multiplication gate)
+          hv[k] = EPI == 0 ? av * sigmoid(av) * bv : av * sigmoid(bv);                 // EPI 0: silu(a) b (SwiGLU);  1: a sigmoid(b)
+                                                                                       // (the triangle-multiplication gate)
           if constexpr (TW_ROUND_SWIGLU && EPI == 0) {
             if (p.K == 256) hv[k] = round_bf16f(av * sigmoid(av)) * bv;
           }
@@ -585,7 +606,8 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gate_bwd_kernel(const DualPa
                 av2[k] = round_bf16f(dv[k] * bv) * fmaf(silu, 1.f - sg, sg);
               }
             }
-          } else {                                                 // out = a sigmoid(b): d_a = d sigmoid(b), d_b = d a sigmoid(b) (1 - sigmoid(b))
+          } else {                                                 // out = a sigmoid(b): d_a = d sigmoid(b),
+                                                                   // d_b = d a sigmoid(b) (1 - sigmoid(b))
             const float sg = sigmoid(bv);
             hv[k] = av * sg;
             av2[k] = dv[k] * sg;
@@ -610,11 +632,13 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gate_bwd_kernel(const DualPa
   }
 }
 
-// ===================================================================================================================== gate backward with the dh GEMM, from the saved a | b
-// dh = dy Ws is the kernel's own GEMM (A = dy [M][D], B = Ws^T [H][D], one B row per hidden unit); the saved a, b tiles are prefetched into shared memory behind the pipeline
-// window exactly like the dh tile of gate_bwd_kernel; the epilogue is the SwiGLU backward: dB = dh silu(a), dA = dh b (sig + silu (1 - sig)), both rounded to bf16 into dab [M][2H].
+// ===================================================================================================================== gate backward with
+// the dh GEMM, from the saved a | b dh = dy Ws is the kernel's own GEMM (A = dy [M][D], B = Ws^T [H][D], one B row per hidden unit); the
+// saved a, b tiles are prefetched into shared memory behind the pipeline window exactly like the dh tile of gate_bwd_kernel; the epilogue
+// is the SwiGLU backward: dB = dh silu(a), dA = dh b (sig + silu (1 - sig)), both rounded to bf16 into dab [M][2H].
 #ifndef GATE_DH_PIECES
-#define GATE_DH_PIECES 8   // gate_dh: the saved a | b tiles are prefetched in this many pieces, one per k slice (0 pieces per slice beyond the count)
+#define GATE_DH_PIECES 8   // gate_dh: the saved a | b tiles are prefetched in this many
+                           // pieces, one per k slice (0 pieces per slice beyond the count)
 #endif
 
 template <int BM, int HN, int WM, int WN, int ST, int BK = 32>
@@ -646,7 +670,8 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gate_dh_kernel(const DualPar
     for (int j = 0; j < L::NJA; ++j) pa[j] = reinterpret_cast<const char*>(p.a + (size_t)(m0 + ra + j * L::RPJA) * p.K) + ca * 16;
 #pragma unroll
     for (int j = 0; j < L::NJB; ++j) pb[j] = reinterpret_cast<const char*>(p.wsT + (size_t)(hn0 + rb + j * L::RPJB) * p.K) + cb * 16;
-    // the saved a | b tiles stream in pieces behind the mainloop (one burst in front of slice 0 stalled the first MMAs and made the CTAs' load / MMA / store phases coincide)
+    // the saved a | b tiles stream in pieces behind the mainloop (one burst in front of
+    // slice 0 stalled the first MMAs and made the CTAs' load / MMA / store phases coincide)
     constexpr int NP = GATE_DH_PIECES, PC = 2 * C::BM * C::CPH / NP;
     static_assert((2 * C::BM * C::CPH) % (NP * C::NTHR) == 0, "a | b prefetch pieces");
     auto pre = [&](int kt) {
@@ -704,9 +729,10 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gate_dh_kernel(const DualPar
   }
 }
 
-// ===================================================================================================================== gate backward, fp16 (the fp32 Transition, many rows)
-// Two fp16 GEMMs per [BM x HN] tile, one after the other on the same shared-memory ring: dh = dy16 Ws16 (A = dy16 [M][D], B = Ws16^T [H][D]; dh = acc s_dy s_ws) and
-// a | b = xn16 [Wa16; Wb16]^T (the forward's dual GEMM, a = acc s_x s_w). The SwiGLU backward in fp32, the outputs fp16 for the fp16 cuBLAS weight / d_xn GEMMs:
+// ===================================================================================================================== gate backward, fp16
+// (the fp32 Transition, many rows) Two fp16 GEMMs per [BM x HN] tile, one after the other on the same shared-memory ring: dh = dy16 Ws16 (A
+// = dy16 [M][D], B = Ws16^T [H][D]; dh = acc s_dy s_ws) and a | b = xn16 [Wa16; Wb16]^T (the forward's dual GEMM, a = acc s_x s_w). The
+// SwiGLU backward in fp32, the outputs fp16 for the fp16 cuBLAS weight / d_xn GEMMs:
 //   h16 = fp16(silu(a) b / s_h)  [M][H],  dab16 = fp16([dA | dB] / s_dab)  [M][2H]
 template <class C>
 __global__ void __launch_bounds__(C::NTHR, C::MINB) gate_f16_kernel(const DualParams p) {
@@ -774,11 +800,13 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gate_f16_kernel(const DualPa
 
 // ===================================================================================================================== GEMM + residual
 #ifndef RES_PF_LEAD
-#define RES_PF_LEAD 4    // gemm_res_kernel prefetches its residual tile into L2 behind k slice KT - RES_PF_LEAD (measured at D 256 / H 512, KT 16: lead 4 is best; earlier prefetches are partly evicted again)
+#define RES_PF_LEAD 4    // gemm_res_kernel prefetches its residual tile into L2 behind k slice KT - RES_PF_LEAD (measured
+                         // at D 256 / H 512, KT 16: lead 4 is best; earlier prefetches are partly evicted again)
 #endif
 // a 128-byte line into L2 (no register, no shared memory; a hint: nothing waits on it)
 DEVI void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
-// out = rn(rn(A W^T) + res)  (the squeeze projection with the residual folded in; res == nullptr: out = rn(A W^T)).  A [M][K], W [N][K] (the weight of an nn.Linear), N % BN == 0.
+// out = rn(rn(A W^T) + res)  (the squeeze projection with the residual folded in; res ==
+// nullptr: out = rn(A W^T)).  A [M][K], W [N][K] (the weight of an nn.Linear), N % BN == 0.
 struct ResParams {
   const __nv_bfloat16* a;      // [M][K]
   const __nv_bfloat16* w;      // [N][K]
@@ -788,7 +816,8 @@ struct ResParams {
   const float* sc;
   const float* res32;
   float* out32;
-  int kt;                      // split K (F16Of configs, grid.z splits): K tiles per split, the fp32 partial of split z into out32 + z M N (no scale, no residual); 0: all
+  int kt;                      // split K (F16Of configs, grid.z splits): K tiles per split, the fp32
+                               // partial of split z into out32 + z M N (no scale, no residual); 0: all
   int M, N, K;
 };
 
@@ -819,8 +848,8 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gemm_res_kernel(const ResPar
     for (int j = 0; j < L::NJA; ++j) pa[j] = reinterpret_cast<const char*>(p.a + (size_t)(m0 + ra + j * L::RPJA) * p.K + koff) + ca * 16;
 #pragma unroll
     for (int j = 0; j < L::NJB; ++j) pb[j] = reinterpret_cast<const char*>(p.w + (size_t)(n0 + rb + j * L::RPJB) * p.K + koff) + cb * 16;
-    // the bf16 residual tile is pulled into L2 behind slice KT - RES_PF_LEAD (prefetch.global.L2, no registers / shared memory): the epilogue's residual loads then hit L2
-    // instead of exposing a DRAM round trip after the mainloop (measured at D 256 / H 512)
+    // the bf16 residual tile is pulled into L2 behind slice KT - RES_PF_LEAD (prefetch.global.L2, no registers / shared memory): the
+    // epilogue's residual loads then hit L2 instead of exposing a DRAM round trip after the mainloop (measured at D 256 / H 512)
     auto pre = [&](int kt) {
       if constexpr (!C::F16) {
         if (kt == (KT > RES_PF_LEAD ? KT - RES_PF_LEAD : 0) && p.res != nullptr) {
@@ -839,7 +868,8 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gemm_res_kernel(const ResPar
     gemm_mainloop<C>(acc, smem, KT, load_a, load_b, fr);
   }
   if constexpr (C::F16) {
-    // the fp32 Transition: out32 = acc s_h s_ws + res32, straight from the fragments (a quad covers 8 consecutive floats of a row: whole 32-byte sectors)
+    // the fp32 Transition: out32 = acc s_h s_ws + res32, straight from the fragments
+    // (a quad covers 8 consecutive floats of a row: whole 32-byte sectors)
     const bool split = gridDim.z > 1;
     const float s_o = split ? 1.f : __ldg(p.sc + 3);
     float* out = p.out32 + (split ? (size_t)blockIdx.z * p.M * p.N : 0);
@@ -890,9 +920,10 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) gemm_res_kernel(const ResPar
   }
 }
 
-// ===================================================================================================================== fp32 Transition: fp16 weight forms and scales
-// The sm_90a f32io family's scheme (wide/f32io.cu f32_forms_*), runtime D / H (D % 32 == 0). stats (zeroed first): [0] max|gamma|, [1] max|beta|, [2] max(|Wa|, |Wb|),
-// [3] max row L1 of Wa, Wb, [4] max|Ws| -- nonnegative floats, so atomicMax on their bit patterns is the float max (order-free: deterministic).
+// ===================================================================================================================== fp32 Transition:
+// fp16 weight forms and scales The sm_90a f32io family's scheme (wide/f32io.cu f32_forms_*), runtime D / H (D % 32 == 0). stats (zeroed
+// first): [0] max|gamma|, [1] max|beta|, [2] max(|Wa|, |Wb|), [3] max row L1 of Wa, Wb, [4] max|Ws| -- nonnegative floats, so atomicMax on
+// their bit patterns is the float max (order-free: deterministic).
 constexpr float F16_BOUND = 30000.f;   // fp16 range kept by the scales (fused_wide_sm90a._F16_BOUND)
 
 __global__ void __launch_bounds__(256) f32_forms_stats_kernel(const float* __restrict__ gamma, const float* __restrict__ beta, const float* __restrict__ wa,
@@ -940,10 +971,11 @@ __global__ void __launch_bounds__(256) f32_forms_stats_kernel(const float* __res
 
 DEVI uint2 pack_f16x4(float4 v, float s) { return make_uint2(pack_f16(v.x / s, v.y / s), pack_f16(v.z / s, v.w / s)); }
 
-// sc [8] = [1 / s_x, s_x s_w, 1 / s_h, s_h s_ws, a_max, D max|Ws|, -, -]: the forward's scales and the backward's bounds (|a|, |b|, |silu(a)| <= a_max;
-// |dh| <= max|dy| D max|Ws|). Wab16 = [Wa; Wb] / s_w (fp16 [2H][D], stacked: the backward's d_xn operand), Ws16 = Ws / s_ws (fp16 [D][H]) and, when wst16 is
-// given, Ws16^T (fp16 [H][D], the backward's dh operand). Each scale is max(bound / F16_BOUND, 1): |xn| <= sqrt(D) max|gamma| + max|beta|,
-// |a|, |b| <= |xn|max max-row-L1, |h| <= |a|max |b|max. Blocks [0, nflat) cast (16-byte loads), the others transpose 32 x 32 tiles of Ws.
+// sc [8] = [1 / s_x, s_x s_w, 1 / s_h, s_h s_ws, a_max, D max|Ws|, -, -]: the forward's scales and the backward's bounds (|a|, |b|,
+// |silu(a)| <= a_max; |dh| <= max|dy| D max|Ws|). Wab16 = [Wa; Wb] / s_w (fp16 [2H][D], stacked: the backward's d_xn operand), Ws16 = Ws /
+// s_ws (fp16 [D][H]) and, when wst16 is given, Ws16^T (fp16 [H][D], the backward's dh operand). Each scale is max(bound / F16_BOUND, 1):
+// |xn| <= sqrt(D) max|gamma| + max|beta|, |a|, |b| <= |xn|max max-row-L1, |h| <= |a|max |b|max. Blocks [0, nflat) cast (16-byte loads), the
+// others transpose 32 x 32 tiles of Ws.
 __global__ void __launch_bounds__(256) f32_forms_apply_kernel(const float* __restrict__ wa, const float* __restrict__ wb, const float* __restrict__ ws,
                                                              const float* __restrict__ st, uint16_t* __restrict__ wab16, uint16_t* __restrict__ ws16,
                                                              uint16_t* __restrict__ wst16, float* __restrict__ sc, int D, int H, int nflat) {
@@ -992,9 +1024,12 @@ __global__ void __launch_bounds__(256) split_res_kernel(const float4* __restrict
   }
 }
 
-// ---------------------------------------------------------------------------------------------------------------- the backward's dy in fp16
-// dy_absmax: max|dy| into *mx (zeroed first; atomicMax on the bit patterns: deterministic). dy_convert: dy16 = fp16(dy / s_dy), s_dy = max|dy| / F16_BOUND (any
-// magnitude: tiny gradients are scaled up), and block 0 writes the backward's scale vector bs [8] (see the bindings): with s_dab = (bound of |dA|, |dB|) / F16_BOUND,
+// ----------------------------------------------------------------------------------------------------------------
+// the backward's dy in fp16
+// dy_absmax: max|dy| into *mx (zeroed first; atomicMax on the bit patterns:
+// deterministic). dy_convert: dy16 = fp16(dy / s_dy), s_dy = max|dy| / F16_BOUND (any
+// magnitude: tiny gradients are scaled up), and block 0 writes the backward's scale
+// vector bs [8] (see the bindings): with s_dab = (bound of |dA|, |dB|) / F16_BOUND,
 //   bs = [s_dy s_h (dWs), s_dab s_x ([dWa; dWb]), s_dab s_w (d_xn), 1 / s_dy, 1 / s_dab, s_dy s_ws (dh), -, -]
 __global__ void __launch_bounds__(256) dy_absmax_kernel(const float4* __restrict__ dy, long long n4, int* __restrict__ mx) {
   float m = 0.f;
@@ -1015,16 +1050,18 @@ __global__ void __launch_bounds__(256) dy_convert_kernel(const float4* __restric
   const float s_dy = pos_or_one(dymax / F16_BOUND);
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     const float s_x = 1.f / sc[0], s_w = sc[1] * sc[0], s_h = 1.f / sc[2], s_ws = sc[3] * sc[2];
-    const float s_dab = pos_or_one(dymax * sc[5] * sc[4] * 1.1f / F16_BOUND);   // |dA| <= |dh| |b| max silu' (< 1.1), |dB| <= |dh| |silu(a)|
+    const float s_dab = pos_or_one(dymax * sc[5] * sc[4] * 1.1f / F16_BOUND);   // |dA| <= |dh| |b| max silu' (<
+                                                                                // 1.1), |dB| <= |dh| |silu(a)|
     bs[0] = s_dy * s_h; bs[1] = s_dab * s_x; bs[2] = s_dab * s_w; bs[3] = 1.f / s_dy; bs[4] = 1.f / s_dab; bs[5] = s_dy * s_ws; bs[6] = 0.f; bs[7] = 0.f;
   }
   for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long)gridDim.x * blockDim.x) dy16[i] = pack_f16x4(__ldg(dy + i), s_dy);
 }
 
 
-// ---------------------------------------------------------------------------------------------------------------- the fp32 backward's weight-gradient scaling, apart
-// t *= *s, in place (16-byte vectors): the scaling pass of ``ln_finalize_kernel`` as a launch of its own, so the two weight-gradient GEMMs and their scalings can run on
-// side streams next to the d_xn GEMM and the LayerNorm backward (the few-rows step is launch- and tail-bound, not bandwidth-bound)
+// ---------------------------------------------------------------------------------------------------------------- the fp32 backward's
+// weight-gradient scaling, apart t *= *s, in place (16-byte vectors): the scaling pass of ``ln_finalize_kernel`` as a launch of its own, so
+// the two weight-gradient GEMMs and their scalings can run on side streams next to the d_xn GEMM and the LayerNorm backward (the few-rows
+// step is launch- and tail-bound, not bandwidth-bound)
 __global__ void __launch_bounds__(256) scale_inplace_kernel(float4* __restrict__ t, long long n4, const float* __restrict__ s) {
   const float f = __ldg(s);
   for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long)gridDim.x * blockDim.x) {

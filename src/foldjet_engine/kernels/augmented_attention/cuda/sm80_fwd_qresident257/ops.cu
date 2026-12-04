@@ -8,7 +8,8 @@ void check_bf16(const torch::Tensor& t, const char* name) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kBFloat16, name, ": a bf16 CUDA tensor");
 }
 
-// a token-major operand [T][ld] viewed over `t`: row stride ld (>= H hd), 16-byte aligned rows, and the whole [T][H hd] window inside the storage
+// a token-major operand [T][ld] viewed over `t`: row stride ld (>= H hd),
+// 16-byte aligned rows, and the whole [T][H hd] window inside the storage
 void check_tokens(const torch::Tensor& t, const char* name, int64_t T, int64_t ld, int64_t cols) {
   TORCH_CHECK(ld >= cols && ld % 8 == 0 && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": row stride / alignment");
   TORCH_CHECK((t.storage_offset() + (T - 1) * ld + cols) * t.element_size() <= (int64_t)t.storage().nbytes(), name, ": tensor extents");

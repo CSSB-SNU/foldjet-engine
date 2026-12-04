@@ -1,8 +1,8 @@
 """H100 single-direction TriMul inference (bf16) at D64 / D128, the two tables of 2.5.13:
 
-* the contraction (hidden = D: the packaged route and, from ``ROWPAD_FROM``, the port's row-padded form) runs through ``_h100_bmm.contract`` and
-  the measured single-direction cuBLASLt table (``_h100_bmm_lt_uni.LT_UNI``): the module output is BIT-IDENTICAL to the same call with the
-  rc/2.5.13 table (``LT_CONFIGS``), over listed and unlisted lengths, both directions, masks, B = 1 / 2;
+* the contraction (hidden = D: the packaged route and, from ``ROWPAD_FROM``, the port's row-padded form) runs through ``_h100_bmm.contract``
+  and the measured single-direction cuBLASLt table (``_h100_bmm_lt_uni.LT_UNI``): the module output is BIT-IDENTICAL to the same call with
+  the rc/2.5.13 table (``LT_CONFIGS``), over listed and unlisted lengths, both directions, masks, B = 1 / 2;
 * the launch-table cells without a mask (``trimul_fwd_sm90_cuda`` MASK=0, DIR 1 / 2, hidden D and 2 D): the selected K1 / K3 tiles give an
   output BIT-IDENTICAL to the kernel default's (what a no-mask call ran before the cells existed), at grid and off-grid lengths.
 """
@@ -57,7 +57,8 @@ def test_contraction_table_is_bit_identical(d: int, outgoing: bool, batch: int, 
 @pytest.mark.parametrize(("d", "hidden"), [(64, 64), (128, 256)])
 @pytest.mark.parametrize(("batch", "length"), [(1, 144), (1, 300), (2, 176), (3, 256)])
 def test_no_mask_off_grid_takes_the_kernel_default(d: int, hidden: int, batch: int, length: int) -> None:
-    """Between the grid lengths (and for B > 2) a no-mask single-direction call runs the length's own kernel default, not the nearest cell."""
+    """Between the grid lengths (and for B > 2) a no-mask single-direction
+    call runs the length's own kernel default, not the nearest cell."""
     m = _module(d, hidden, True)
     x = torch.empty(batch, length, length, d, device="cuda", dtype=torch.bfloat16)
     w = [m.to_left.weight.bfloat16()]

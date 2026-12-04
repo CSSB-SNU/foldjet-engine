@@ -50,7 +50,8 @@ def forward(
     return _ext().msg_fwd(p, weight, bias, mask, float(scale))
 
 
-#: groups per backward launch of the split variant: the two temporaries of the weight-gradient GEMM (a = bf16(gelu(P)) and dproj) are chunk-sized, not edge-tensor-sized (the Triton path chunks at 262144 rows)
+#: groups per backward launch of the split variant: the two temporaries of the weight-gradient GEMM (a = bf16(gelu(P)) and dproj) are
+#: chunk-sized, not edge-tensor-sized (the Triton path chunks at 262144 rows)
 CHUNK_GROUPS = 8192
 FUSED_TILES_PER_STAGE = 8  # msg_bwd_fused_sm80.cuh: MsgBwdFCfg::NW
 
@@ -72,7 +73,8 @@ def backward(
     if fused is None:
         from foldjet_engine.kernels._sm120 import is_sm120
 
-        fused = not is_sm120(p.device)  # the RTX 5090: the fused kernel's 162 KB of tiles exceed its 99 KB a block (sm_120a has the split form only)
+        # the RTX 5090: the fused kernel's 162 KB of tiles exceed its 99 KB a block (sm_120a has the split form only)
+        fused = not is_sm120(p.device)
     if fused:
         return _backward_fused(p, weight, bias, mask, grad_reduced, scale)
     return _backward_split(p, weight, bias, mask, grad_reduced, scale)

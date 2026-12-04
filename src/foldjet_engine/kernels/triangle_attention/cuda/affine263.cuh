@@ -145,7 +145,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) native_f1_kernel(const Param
           }
     }
 
-    {                                                            // the bias heads: rows NOUT .. NOUT + 7 are one n tile (columns 2 q4, 2 q4 + 1 = heads; only H are real)
+    {                                                            // the bias heads: rows NOUT .. NOUT + 7 are one n tile
+                                                                 // (columns 2 q4, 2 q4 + 1 = heads; only H are real)
       float acc[2][4];
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {

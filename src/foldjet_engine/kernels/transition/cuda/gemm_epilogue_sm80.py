@@ -23,7 +23,8 @@ def supported(x: torch.Tensor, d_out: int) -> bool:
     return _is_ampere(x.device.index if x.device.index is not None else torch.cuda.current_device()) and _wide._loads()
 
 
-# ---------------------------------------------------------------------------------------------------------------------------------- LayerNorm + Linear
+# ----------------------------------------------------------------------------------------------------------------------------------
+# LayerNorm + Linear
 def _lnl_fwd_fake(x, gamma, beta, w, eps, save):
     """(y [M, N] like x, xn like x and (mean, rstd) [M, 2] f32 when ``save`` -- empty otherwise)."""
     keep = save
@@ -122,7 +123,8 @@ def layernorm_linear_sm80(x, gamma, beta, w, eps=1e-5):
     return _LayerNormLinearSM80.apply(x, gamma, beta, w, eps)
 
 
-# ----------------------------------------------------------------------------------------------------------------------------- the gated dual-GEMM front
+# ----------------------------------------------------------------------------------------------------------------------------- the gated
+# dual-GEMM front
 def _front_fwd_fake(x, wl, wlg, wr, wrg):
     """(left, right), each [M, H] like x (H = the weights' second dimension)."""
     return x.new_empty((x.shape[0], wl.shape[1])), x.new_empty((x.shape[0], wl.shape[1]))

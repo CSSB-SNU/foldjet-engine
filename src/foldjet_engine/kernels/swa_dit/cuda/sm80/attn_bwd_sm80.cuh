@@ -1,17 +1,21 @@
-// attn_bwd_sm80.cuh -- the sliding-window attention backward of the SWA atom DiT block, A100 / sm_80 (mma.sync, ldmatrix, cp.async): the twins of the Triton ``_swa_attn_bwd_dq_kernel`` and
-// ``_swa_attn_bwd_dkv_kernel`` (same statement, padding rows included), laid out like the forward kernel (``attn_fwd_sm80.cuh``: a CTA = 8 warps x 16 rows = 128 rows of one (n, h) with the 256-row span of
-// the other operand in shared memory, 80-byte rows).  For a query i and a key j with |i - j| <= HW, i and j < seqused:
+// attn_bwd_sm80.cuh -- the sliding-window attention backward of the SWA atom DiT block, A100 / sm_80 (mma.sync, ldmatrix, cp.async): the
+// twins of the Triton ``_swa_attn_bwd_dq_kernel`` and ``_swa_attn_bwd_dkv_kernel`` (same statement, padding rows included), laid out like
+// the forward kernel (``attn_fwd_sm80.cuh``: a CTA = 8 warps x 16 rows = 128 rows of one (n, h) with the 256-row span of the other operand
+// in shared memory, 80-byte rows).  For a query i and a key j with |i - j| <= HW, i and j < seqused:
 //
-//   p_ij = exp(scale q_i . k_j - lse_i),  dp_ij = dO_i . v_j,  ds_ij = rn(p_ij (dp_ij - D_i))    (D_i = rowsum(dO_i o_i), computed by the out-projection backward)
+//   p_ij = exp(scale q_i . k_j - lse_i),  dp_ij = dO_i . v_j,  ds_ij = rn(p_ij (dp_ij - D_i))    (D_i = rowsum(dO_i o_i), computed by the
+//                                                                                                out-projection backward)
 //   dQ_i = scale sum_j ds_ij k_j,   dK_j = scale sum_i ds_ij q_i,   dV_j = sum_i rn(p_ij) dO_i
 //
 //   attn_bwd_dq_kernel    queries on the rows (K | V span in shared memory): S = Q K^T, P, dP = dO V^T, dS, dQ = dS K
-//   attn_bwd_dkv_kernel   keys on the rows (Q | dO span in shared memory, with the lse / D of the span): S^T = K Q^T, P^T, dP^T = V dO^T, dS^T, dV = P^T dO, dK = dS^T Q
+//   attn_bwd_dkv_kernel   keys on the rows (Q | dO span in shared memory, with the lse / D of the span): S^T = K Q^T, P^T, dP^T = V dO^T,
+//                         dS^T, dV = P^T dO, dK = dS^T Q
 //
-// Q, K, V, dQ, dK, dV are bf16 tensors viewed as [N][S][H][32] with any element strides (``Str3``: head-major [N][4][S][32] planes in the fused block, row-major [N][S][4][32] in the module path); dO is
-// row-major [N S][128] (head h in columns 32 h ..); lse and D [N][4][S] fp32.  A warp's 16 rows see 144 columns (18 n8 tiles): its tile of
-// scores sits in registers (72 fp32); the band mask (r <= t <= r + 128 for the row r and the column t of the warp's span) only cuts the first two and the last two tiles, and the bounds of the sequence
-// matter only for the CTAs at its ends, so inside the sequence the mask is applied to those four tiles alone.
+// Q, K, V, dQ, dK, dV are bf16 tensors viewed as [N][S][H][32] with any element strides (``Str3``: head-major [N][4][S][32] planes in the
+// fused block, row-major [N][S][4][32] in the module path); dO is row-major [N S][128] (head h in columns 32 h ..); lse and D [N][4][S]
+// fp32.  A warp's 16 rows see 144 columns (18 n8 tiles): its tile of scores sits in registers (72 fp32); the band mask (r <= t <= r + 128
+// for the row r and the column t of the warp's span) only cuts the first two and the last two tiles, and the bounds of the sequence matter
+// only for the CTAs at its ends, so inside the sequence the mask is applied to those four tiles alone.
 #pragma once
 #include "attn_fwd_sm80.cuh"
 
@@ -29,8 +33,9 @@ struct AttnBwdParams {
   Str3 qs, ks, vs, dqs, dks, dvs;                    // the strides of q, k, v and of dq, dk, dv
 };
 
-// D = rowsum(dO o) per row and head, for a caller whose out-projection backward does not make it (the module path): dO and o [M][128] bf16, D [N][4][S] fp32 (M = N S).  A thread is one (head, row) --
-// consecutive threads take consecutive rows of a head, so D is written coalesced -- and reads 2 x 64 contiguous bytes
+// D = rowsum(dO o) per row and head, for a caller whose out-projection backward does not make it (the module path): dO and o [M][128] bf16,
+// D [N][4][S] fp32 (M = N S).  A thread is one (head, row) -- consecutive threads take consecutive rows of a head, so D is written
+// coalesced -- and reads 2 x 64 contiguous bytes
 struct AttnDeltaParams {
   const __nv_bfloat16* d_o;
   const __nv_bfloat16* o;
@@ -55,11 +60,13 @@ __global__ void __launch_bounds__(256) attn_delta_kernel(const AttnDeltaParams p
   p.dvv[((size_t)(row / p.S) * AF_H + h) * p.S + row % p.S] = acc;
 }
 
-// the band mask of the warp's tiles of scores: row r = g8 + 8 (e >> 1), column t = 8 nt + 2 q4 + (e & 1); ``inside`` (the whole window lies in the sequence) leaves the interior tiles alone
-// ``lo(r)``: the first valid column of the row, ``hi(r)``: the last one (r + 128); p = 0 where invalid
+// the band mask of the warp's tiles of scores: row r = g8 + 8 (e >> 1), column t = 8 nt + 2 q4 + (e & 1); ``inside`` (the whole window lies
+// in the sequence) leaves the interior tiles alone ``lo(r)``: the first valid column of the row, ``hi(r)``: the last one (r + 128); p = 0
+// where invalid
 template <bool ROWS_ARE_QUERIES>
 DEVI bool band_valid(int r, int t, int jb, int su) {
-  // rows and columns exchange their roles in the key kernel, the band is the same: r <= t <= r + 128;  the sequence bounds apply to the column index (queries / keys of the span) and the row
+  // rows and columns exchange their roles in the key kernel, the band is the same: r <= t <= r +
+  // 128;  the sequence bounds apply to the column index (queries / keys of the span) and the row
   return t >= r && t <= r + 2 * AF_HW && jb + t >= 0 && jb + t < su;
 }
 
@@ -123,7 +130,8 @@ __global__ void __launch_bounds__(AF_NW * 32, 2) attn_bwd_dq_kernel(const AttnBw
     mma16816(s[nt], qa[1], b[2], b[3]);
   }
   const int jb = q0 - AF_HW;
-  const bool inside = jb >= 0 && jb + 16 + 2 * AF_HW <= su && q0 + 16 <= su;                 // every key of the window and every query of the warp is inside the sequence
+  const bool inside = jb >= 0 && jb + 16 + 2 * AF_HW <= su && q0 + 16 <= su;                 // every key of the window and every query
+                                                                                             // of the warp is inside the sequence
   const float l0 = lse0 * 1.4426950408889634f, l1 = lse1 * 1.4426950408889634f;
 #pragma unroll
   for (int nt = 0; nt < AF_NKT; ++nt) {

@@ -1,6 +1,6 @@
 """H100 TriMul single-direction D128 training: the on-chip B1 kernel's vectorised (bf16x2) epilogue and interleaved LN rows (``B1_VEC``,
-``B1_LNI`` of ``single_output/kernel.cu``) are BIT-IDENTICAL to the scalar one-row-at-a-time loops they replace: output, input gradient and every
-parameter gradient of the module (outgoing / incoming, B 1 and 2, fp32 masters and bf16 parameters)."""
+``B1_LNI`` of ``single_output/kernel.cu``) are BIT-IDENTICAL to the scalar one-row-at-a-time loops they replace: output, input gradient and
+every parameter gradient of the module (outgoing / incoming, B 1 and 2, fp32 masters and bf16 parameters)."""
 
 import pytest
 import torch
@@ -51,7 +51,8 @@ def test_b1_vector_epilogue_and_interleaved_ln_are_bit_identical(
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_b1_packed_gate_epilogue_is_bit_identical(outgoing: bool, batch: int, master: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``B1_PK`` (default on): one cvt.rn.bf16x2 per pair of roundings and one bf16x2 multiply for dy * dropout scale, equal to the per-element path."""
+    """``B1_PK`` (default on): one cvt.rn.bf16x2 per pair of roundings and one
+    bf16x2 multiply for dy * dropout scale, equal to the per-element path."""
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs an H100 (sm_90)")
     length = 256

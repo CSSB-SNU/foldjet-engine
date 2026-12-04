@@ -125,7 +125,7 @@ struct Args {
                             // (both summed in a fixed order by grad_reduce: deterministic)
   int tiles, n2, L;         // n2 > 0: dpl sample-major, tokens per sample (4-D map, tmap::make_chmajor); 0: [P, M]
   float eps;
-  // xg > 0 (2026-11-17 part 6): xg extra CTAs past the tile CTAs sum the output-side partials (b1u / b1v / b1s: xpf [xnf][D (D + R)],
+  // xg > 0: xg extra CTAs past the tile CTAs sum the output-side partials (b1u / b1v / b1s: xpf [xnf][D (D + R)],
   // xlo [xnl][2R]) into their regions of the gradient buffer xout (grad_reduce's layout and arithmetic, the same bits) on the SMs the
   // tile CTAs leave free; grad_reduce then sums only this kernel's partials
   const float *xpf = nullptr, *xlo = nullptr;
@@ -138,29 +138,30 @@ struct Args {
                      // 2 (part 7 probe): one thread (tid 384) when the LN warps get the last tile's dxn accumulator
 #endif
 #ifndef B7M_FRAG
-#define B7M_FRAG 1   // LN_in backward warps in the MMA fragment layout (2026-11-17 part 4); 0: one row per thread
+#define B7M_FRAG 1   // LN_in backward warps in the MMA fragment layout; 0: one row per thread
 #endif
 #ifndef B7M_DA1
-#define B7M_DA1 1   // (2026-11-18 part 11) sample-major dA: a chunk's two 64-token halves in ONE 3-D-in-token TMA box (5-D map): fewer boxes per tile
+#define B7M_DA1 1   // sample-major dA: a chunk's two 64-token halves in ONE 3-D-in-token TMA box (5-D map): fewer boxes per tile
 #endif
 #ifndef B7M_ML
-#define B7M_ML 0   // 1: the loader's TMA loads issued by several lanes (2026-11-17 part 5: D64 L256 0.0954 -> 0.0974, hidden 128 L256 0.1323 -> 0.1342 ms; L128 level; not taken)
+#define B7M_ML 0   // 1: the loader's TMA loads issued by several lanes (D64 L256 0.0954 ->
+                   // 0.0974, hidden 128 L256 0.1323 -> 0.1342 ms; L128 level; not taken)
 #endif
 #ifndef B7M_GOE
-#define B7M_GOE 0   // (2026-11-18 part 10) 1: the last chunk's dGout Wg MMAs + acc_full commit before its dW1 MMAs (bitwise; dxn 1.1 us earlier in the
+#define B7M_GOE 0   // 1: the last chunk's dGout Wg MMAs + acc_full commit before its dW1 MMAs (bitwise; dxn 1.1 us earlier in the
                     // phase trace, step level: not taken)
 #endif
 #ifndef B7M_BWL
-#define B7M_BWL 0   // (part 10) 1: the last dx store's completion waited after the dgi / dbi sums (bitwise; level: not taken)
+#define B7M_BWL 0   // 1: the last dx store's completion waited after the dgi / dbi sums (bitwise; level: not taken)
 #endif
 #ifndef B7M_XNE
-#define B7M_XNE 0   // (part 10) 1: the first tile's xn loaded before griddepcontrol.wait (bitwise; level: not taken)
+#define B7M_XNE 0   // 1: the first tile's xn loaded before griddepcontrol.wait (bitwise; level: not taken)
 #endif
 #ifndef B7M_FTS
-#define B7M_FTS 1   // (part 10) the dW1 flush by TMA stores (same values)
+#define B7M_FTS 1   // the dW1 flush by TMA stores (same values)
 #endif
 #ifndef B7M_LNH
-#define B7M_LNH 1   // (2026-11-18 part 10) the last tile's LN_in backward rows split over warps 12-15 and warps 0-3 (B7M_FRAG, NCH 4 only)
+#define B7M_LNH 1   // The last tile's LN_in backward rows split over warps 12-15 and warps 0-3 (B7M_FRAG, NCH 4 only)
 #endif
 template <int V>
 struct IC { static constexpr int value = V; };
@@ -178,7 +179,7 @@ DEV void dep_wait(const uint32_t* cnt, uint32_t need) {
   asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
-// The kernel's body as a device function (2026-11-17 part 5): b7m_kernel calls it with (blockIdx.x, gridDim.x); the fused small-L
+// The kernel's body as a device function: b7m_kernel calls it with (blockIdx.x, gridDim.x); the fused small-L
 // backward (b7f) with FU = true: a virtual CTA id, its own TMEM, and the dA dependency as a counter wait instead of griddepcontrol.wait.
 template <int NCH, int SMJ, bool FU>
 DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensorMap& mw1, const CUtensorMap& mgo, const CUtensorMap& mwg,
@@ -217,7 +218,7 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
   PROF_BEGIN
 
   // LN_in backward + residual of tile i's row blocks k = 2 H0 .. 2 (H0 + NH) - 1 of lane quarter q = warp & 3 in the MMA fragment layout
-  // (B7M_FRAG; see the LN warps below). H0 = 0, NH = 2: the whole tile (warps 12-15). (2026-11-18 part 10) On the last tile of a CTA
+  // (B7M_FRAG; see the LN warps below). H0 = 0, NH = 2: the whole tile (warps 12-15). On the last tile of a CTA
   // the rows are split: warps 12-15 take H0 = 0, warps 0-3 (their roles done) H0 = 1, NH = 1 -- each lane quarter's 32 rows by two
   // warps (the LN warps ran one warp per scheduler: latency-bound). Every row's sums stay inside one warp; only the dgi / dbi column sums
   // gain a second set of warps (added after the first, a fixed order). bar / nbar: the named barrier before the dx store.
@@ -345,10 +346,10 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
       }
     };
   };
-  const bool ln_split = !FU && B7M_FRAG && B7M_LNH && NCH == 4 && n_local > 0;   // NCH 2: measured slower (part 10)
+  const bool ln_split = !FU && B7M_FRAG && B7M_LNH && NCH == 4 && n_local > 0;   // NCH 2: measured slower
 
   if (warp == 0 && B7M_ML) {
-    // (2026-11-17 part 5) the loads issued by several lanes at once: one thread issues about one TMA per ~600 clk whatever the box
+    // The loads issued by several lanes at once: one thread issues about one TMA per ~600 clk whatever the box
     // size, and at one tile per CTA the loader's serial issue (weights 3, then 2 + 2 NCH + 1 per tile) sat on the critical path.
     // Lane 0 does every wait and expect_tx of a step, then the step's loads go out one per lane.
     if (lane == 0) mbar_expect_tx(&B.w_full, NCH * XT + 8192);
@@ -401,13 +402,14 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
       mbar_expect_tx(&B.w_full, NCH * XT + 8192);
       for (int c = 0; c < NCH; ++c) tma_load_2d(sm + G_::S_W1 + c * XT, &mw1, &B.w_full, 0, 128 * c, EVICT_LAST);
       tma_load_2d(sm + G_::S_WG, &mwg, &B.w_full, 0, 0, EVICT_LAST);
-      // (part 10, B7M_XNE) xn of the first tile before the wait: it is the forward's (k1w, complete before the cuBLAS contraction
+      // (B7M_XNE) xn of the first tile before the wait: it is the forward's (k1w, complete before the cuBLAS contraction
       // launched), so the pre-activation MMAs of the first chunks run before dA arrives and dA's loads are issued first after the wait
       if (B7M_XNE && n_local > 0) {
         mbar_expect_tx(&B.x_full[0], XT);
         tma_load_2d(sm + G_::S_X, &mxn, &B.x_full[0], 0, cta * TOK, EVICT_NORMAL);
       }
-      if constexpr (FU) dep_wait(dep, dep_n); else if (B7M_PDL) pdl_wait();   // dA is the previous kernel's output (everything else this kernel reads is older)
+      if constexpr (FU) dep_wait(dep, dep_n); else if (B7M_PDL) pdl_wait();   // dA is the previous kernel's output
+                                                                              // (everything else this kernel reads is older)
       P7(2);
       for (int i = 0; i < n_local; ++i) {
         const int row0 = (cta + G * i) * TOK, b = i & 1;
@@ -473,7 +475,7 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
 #pragma unroll
           for (int k = 0; k < 8; ++k)
             umma_ss(dacc, desc_k_sw128(sdgp + (k >> 2) * (GT / 2) + (k & 3) * 32), desc_mn_sw128(sw + k * 2048, 8192), ID_DX, (c | k) != 0);
-          // (2026-11-18 part 10, B7M_GOE) the last chunk: dxn += dGout Wg and the acc_full commit before its dW1 MMAs (the LN warps no
+          // (B7M_GOE) the last chunk: dxn += dGout Wg and the acc_full commit before its dW1 MMAs (the LN warps no
           // longer wait for them; dxn and dW1 sum the same products in the same order: bitwise)
           const bool goe = B7M_GOE && c == NCH - 1;
           if (goe) {
@@ -596,11 +598,11 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
     if (n_local > 0) PW(4, mbar_wait(&B.x_free[(n_local - 1) & 1], ((n_local - 1) >> 1) & 1));   // the last dW1 MMAs are done
     tc_fence_after();
 #ifndef B7M_OLD_FLUSH
-    // (2026-11-17 part 3) each chunk's partial (128 rows x 64, one contiguous 32 KB block of dw1) staged in the dgp tile (free: the
+    // Each chunk's partial (128 rows x 64, one contiguous 32 KB block of dw1) staged in the dgp tile (free: the
     // last MMAs are done) with a float4 XOR swizzle, then copied out with consecutive lanes on consecutive addresses (was one row per
     // lane, eight 16-byte pieces each)
     if (!FU && B7M_FTS && n_local > 0) {
-      // (2026-11-18 part 10) the partial through TMA stores: each chunk staged as two 32-column SW128 boxes (thread row, column half
+      // The partial through TMA stores: each chunk staged as two 32-column SW128 boxes (thread row, column half
       // part: box part, row r at 128 r, 16-byte piece j at j ^ (r & 7): conflict-free), chunks alternating between the dgp tile and the
       // xn tiles (both free: the last MMAs are done), one thread issues the stores -- the LSU work of the copy-out (which ran against
       // the LN warps) is gone. Same values, same places.
@@ -670,12 +672,12 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
     }
 #endif
   } else if (warp >= 12 && B7M_FRAG) {
-    // (2026-11-17, round 3 training part 4) LN_in backward + residual in the MMA fragment layout: lane t of warp quarter q holds rows
+    // LN_in backward + residual in the MMA fragment layout: lane t of warp quarter q holds rows
     // 32 q + (t >> 2) + 8 k (k = 0..3) and columns 8 j + 2 (t & 3) + {0, 1} (j = 0..7) -- x / dy by ldmatrix, dxn by tcgen05.ld
     // 16x256b, dx by stmatrix. A row's sums (mean, variance, c1, c2) are 16 columns per lane + two xor shuffles; the dgi / dbi column
     // sums stay in registers over every row and tile of the CTA (was a 32-lane shuffle tree per row and tile) and are reduced once at
     // the end. Same per-element arithmetic as the row-per-thread form below; the fp32 summation orders differ (deterministic).
-    // (ln_tile above; part 10: the last tile's row half 1 by warps 0-3 when ln_split)
+    // (ln_tile above: the last tile's row half 1 by warps 0-3 when ln_split)
     float2 agi[8], abi[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) { agi[j] = abi[j] = make_float2(0.f, 0.f); }
@@ -696,7 +698,7 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
       if (ln_split) v += ((xs[512 + c] + xs[640 + c]) + xs[768 + c]) + xs[896 + c];
       a.lnpart[(size_t)cta * 128 + c] = v;
       if (tid == 384) P7(13);
-      if (B7M_BWL && tid == 384) BULK_END();   // (part 10) the dx store completes behind the column sums
+      if (B7M_BWL && tid == 384) BULK_END();   // the dx store completes behind the column sums
     }
   } else if (warp >= 12) {
     // LN_in backward + residual, one row per thread (r = 32 (warp % 4) + lane, all 64 columns): x / dy from smem, dxn from TMEM
@@ -844,7 +846,7 @@ DEV void b7m_body(const CUtensorMap& mxn, const CUtensorMap& mda, const CUtensor
     }
   }
   if (ln_split && warp < 4) {
-    // (part 10) warps 0-3, their roles done: row half 1 of the CTA's last tile (see ln_tile), then their dgi / dbi column sums
+    // warps 0-3, their roles done: row half 1 of the CTA's last tile (see ln_tile), then their dgi / dbi column sums
     __syncwarp();
     mbar_wait(&B.ln_last, 0);
     if (tid == 0) P7(16);
@@ -996,7 +998,7 @@ torch::Tensor b7m_prof() {
 }
 
 // ================================================================================================ cgb: contraction gradients
-// (2026-11-17, round 3 training pass 2) The D64 / D128 backward's plane gradient in ONE launch: every product of the contraction
+// The D64 / D128 backward's plane gradient in ONE launch: every product of the contraction
 // backward (two one direction, four bidirectional; cuBLAS ran each as its own batched GEMM launch) as 128 x 128 output tiles of a
 // persistent tcgen05 GEMM. Operands are stacks of row-major [L, L] matrices (planes, dt, the plane gradient: [P, B, L, L] or
 // sample-major [P / 64, B, 64, L, L], both a 2-D [matrices L, L] view); a product group g reads A / B from dt or the planes, K-major
@@ -1017,16 +1019,17 @@ struct Bars { uint64_t full[NS], empty[NS], acc_full[2], acc_empty[2]; uint32_t 
 #define CGB_PDL 1
 #endif
 #ifndef CGB_MN1
-#define CGB_MN1 0   // (2026-11-18 part 11) an MN-major operand's two 64-wide M blocks in ONE TMA box (3-D map); bitwise, measured level at L128 / L256 (D64, hidden 128, bidirectional): off
+#define CGB_MN1 0   // An MN-major operand's two 64-wide M blocks in ONE TMA box (3-D map); bitwise,
+                    // measured level at L128 / L256 (D64, hidden 128, bidirectional): off
 #endif
 #ifndef CGB_ML
-#define CGB_ML 0   // 1: the loader's TMA loads issued by four lanes (2026-11-17 part 5: hidden 128 L256 0.1323 -> 0.1343 ms, the rest level; not taken)
+#define CGB_ML 0   // 1: the loader's TMA loads issued by four lanes (hidden 128 L256 0.1323 -> 0.1343 ms, the rest level; not taken)
 #endif
 #ifndef CGB_TRIG
 #define CGB_TRIG 1   // griddepcontrol.launch_dependents at entry: B7 is scheduled at once and starts on the SMs cgb leaves free
 #endif
 
-// The kernel's body as a device function (2026-11-17 part 5; b7f calls it with FU = true: virtual CTA id, its own TMEM, the dt
+// The kernel's body as a device function (b7f calls it with FU = true: virtual CTA id, its own TMEM, the dt
 // dependency as a counter wait). Warps >= 8 of a larger block take no part (they only join the block-wide barriers).
 template <bool FU>
 DEV void cgb_body(const CUtensorMap& mk0, const CUtensorMap& mk1, const CUtensorMap& mm0, const CUtensorMap& mm1, const CUtensorMap& mout,
@@ -1055,7 +1058,7 @@ DEV void cgb_body(const CUtensorMap& mk0, const CUtensorMap& mk1, const CUtensor
     tm = t / a.tpm; tn = t - tm * a.tpm;
   };
   if (warp == 0 && CGB_ML) {
-    // (2026-11-17 part 5) every K block's (up to) four loads issued by four lanes: one thread issues about one TMA per ~600 clk
+    // Every K block's (up to) four loads issued by four lanes: one thread issues about one TMA per ~600 clk
     if constexpr (FU) b7m::dep_wait(dep, dep_n); else if (CGB_PDL) pdl_wait();   // dt is the previous kernel's (b1u / b1s / b1g) output
     __syncwarp();
     int it = 0;
@@ -1209,7 +1212,8 @@ __global__ void __launch_bounds__(256, 1)
 }  // namespace cgb
 
 // planes / dpl: the training planes (any of the D64 / D128 layouts, a stack of [L, L] matrices), dt: the contraction-output gradient
-// (same layout family); direction 0 bidirectional, 1 outgoing, 2 incoming. dpl = the plane gradient (``_contract_bwd`` / ``_contract_bwd_sm``).
+// (same layout family); direction 0 bidirectional, 1 outgoing, 2 incoming.
+// dpl = the plane gradient (``_contract_bwd`` / ``_contract_bwd_sm``).
 // cgb_plan: the maps (mk0, mk1, mm0, mm1, mout), the arguments and the grid of one call (shared by cgb_backward and b7f_backward).
 static void cgb_plan(const torch::Tensor& planes, const torch::Tensor& dt, const torch::Tensor& dpl, int64_t L, int64_t direction, int nsm,
                      CUtensorMap (&m)[5], cgb::Args& a, int& grid) {

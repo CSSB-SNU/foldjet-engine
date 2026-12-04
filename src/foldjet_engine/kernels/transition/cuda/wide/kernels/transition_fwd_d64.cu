@@ -29,10 +29,12 @@ using namespace tmn; using namespace tmn::sm90;
 #define CTAS_PER_SM 1
 #endif
 #ifndef LNFRAG
-#define LNFRAG 0           // 1: LayerNorm in the wgmma A-fragment layout (ldmatrix x4, four lanes per row); xn stays in registers as the RS operand
+#define LNFRAG 0           // 1: LayerNorm in the wgmma A-fragment layout (ldmatrix x4,
+                           // four lanes per row); xn stays in registers as the RS operand
 #endif
 #ifndef HSZ
-#define HSZ 64             // hidden units per chunk: 64 (the [Wa_j; Wb_j] tile is m64n128) or 32 (m64n64: half the accumulator registers and
+#define HSZ 64             // hidden units per chunk: 64 (the [Wa_j; Wb_j] tile is
+                           // m64n128) or 32 (m64n64: half the accumulator registers and
 #endif                    // half the weight slot, so 4 - 5 CTAs fit an SM)
 #ifndef NBUF
 #define NBUF 2             // x / xn tile buffers per CTA (1: single-buffered, for 3 CTAs per SM)
@@ -46,7 +48,8 @@ using namespace tmn; using namespace tmn::sm90;
 constexpr int D_ = 64, H_ = WIDE_N * 64, HS = HSZ, NCH = H_ / HS, ROWS = 64 * NWG, WGR = 64;
 
 // ---- shared memory: a two-slot weight ring plus double-buffered x and xn tiles
-constexpr int F_WST = 2 * HS * 128;                            // slot: [Wa_j; Wb_j] (2 HS rows of 128 B) at +0, then Ws^T_j (HS rows) at F_WST
+constexpr int F_WST = 2 * HS * 128;                            // slot: [Wa_j; Wb_j] (2 HS rows of 128 B)
+                                                               // at +0, then Ws^T_j (HS rows) at F_WST
 constexpr int F_SLOT = F_WST + HS * 128, F_RING = 0;           //   HS = 64: 16 KB + 8 KB; HS = 32: 8 KB + 4 KB
 constexpr int F_X = 2 * F_SLOT, F_XB = ROWS * 128;              // x  tile [ROWS rows][64 d] bf16 (one 128-byte row each), double-buffered
 constexpr int F_XN = F_X + NBUF * F_XB;                        // xn tile, NBUF-buffered
@@ -163,10 +166,10 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
     const uint32_t xu = su + F_X + buf * F_XB, xnu = su + F_XN + buf * F_XB;
     mbar_wait(x_full + buf, (uint32_t)((i / NBUF) & 1));
 #if LNFRAG
-    // ---------------------------------------------------------------- LayerNorm in the A-fragment layout: the x tile is read with ldmatrix.x4
-    // exactly as the wgmma A operand is laid out (thread: rows lane / 4 and + 8, columns 2 (lane % 4) + {0, 1, 8, 9} of every k16 step), so the
-    // four lanes of a quad hold one row and two shuffles complete a reduction; xn is written back into the same registers and feeds the
-    // first GEMM of every hidden chunk as the RS operand -- no shared-memory store, proxy fence or barrier on the way.
+    // ---------------------------------------------------------------- LayerNorm in the A-fragment layout: the x tile is read with
+    // ldmatrix.x4 exactly as the wgmma A operand is laid out (thread: rows lane / 4 and + 8, columns 2 (lane % 4) + {0, 1, 8, 9} of every
+    // k16 step), so the four lanes of a quad hold one row and two shuffles complete a reduction; xn is written back into the same registers
+    // and feeds the first GEMM of every hidden chunk as the RS operand -- no shared-memory store, proxy fence or barrier on the way.
     uint32_t af[4][4];
     {
       const int mi = lane >> 3, mrow = wg * WGR + 16 * warp + 8 * (mi & 1) + (lane & 7);

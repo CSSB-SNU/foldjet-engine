@@ -632,8 +632,8 @@ class EncoderLayer(BackendModule):
         *,
         zero_nodes: bool = False,
     ) -> str | None:
-        """A100: the ``"triton"`` contract, with the fused node message on ``kernels/integrations/mpnn_msg_sm80.node_message_reduce`` and the
-        fused edge tail on ``kernels/integrations/mpnn_edge_sm80.edge_tail_update`` (``replay_in_backward``: the replaying backward).
+        """A100: the ``"triton"`` contract, with the fused node message on ``kernels/integrations/mpnn_msg_sm80.node_message_reduce`` and
+        the fused edge tail on ``kernels/integrations/mpnn_edge_sm80.edge_tail_update`` (``replay_in_backward``: the replaying backward).
         Without ``fused`` the layer is the reference composition whose children run their own ``"cuda"`` backends."""
         from foldjet_engine.kernels.integrations import mpnn_edge_sm80, mpnn_msg_sm80
 

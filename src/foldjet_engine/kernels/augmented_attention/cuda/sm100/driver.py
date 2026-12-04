@@ -1,6 +1,8 @@
 """Minimal CUDA driver surface (cuda.bindings): load a cubin, encode 2-D TMA descriptors, launch with by-value CUtensorMap / pointer / scalar arguments
 on torch's current stream (capture-safe).  Mirrors the argument conventions of the Anthropic esm_t16 loader (ef2_t16_nvjit)."""
 
+# history: docs/version_history/kernels.augmented_attention.cuda.sm100.driver.md
+
 import ctypes
 import struct
 import torch
@@ -178,7 +180,7 @@ class Kernel:
         arr = (ctypes.c_void_p * len(ptrs))(*ptrs)
         assert not self.cluster, "bind: no cluster launches"
         func, smem, g, b, addr = self.func, self.smem, grid, block, ctypes.addressof(arr)
-        if self.pdl:  # 2026-11-17 (AttentionPairBias part 7): a bound programmatic-dependent launch (cuLaunchKernelEx)
+        if self.pdl:  # a bound programmatic-dependent launch (cuLaunchKernelEx)
 
             def run_pdl():
                 cfg = cu.CUlaunchConfig()

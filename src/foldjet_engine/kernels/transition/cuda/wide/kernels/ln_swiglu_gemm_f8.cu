@@ -18,7 +18,8 @@ using namespace tmn; using namespace tmn::sm90;
 #include "wgmma_n.cuh"
 #include "wgmma8_n.cuh"
 #ifndef F8G1
-#define F8G1 0   // 1: the expand GEMM in e4m3 too (xn8 = e4m3(LN(x) sx) written in place over the x tile, W1p8 slabs [128 n][128 B], wgmma k32)
+#define F8G1 0   // 1: the expand GEMM in e4m3 too (xn8 = e4m3(LN(x) sx) written in
+                 // place over the x tile, W1p8 slabs [128 n][128 B], wgmma k32)
 #endif
 
 #ifndef KD

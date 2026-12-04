@@ -17,8 +17,10 @@ from .fused_fwd_sm80 import SHAPES, _o_perm, max_rows
 
 _dir = Path(__file__).parent / "sm80"
 
-#: Fewest rows for which the fused backward beats the wide chain (the PW / X tiles are sized for the whole card; CUDA graph, probes/tiny_graph.py, docs page): the kernel
-#: takes ~41 us at (64, 256) from 1 k rows on against the chain's 45 / 53 / 48 us at 3 k / 5 k / 9 k rows; the other builds' crossover is at 8 k rows.
+#: Fewest rows for which the fused backward beats the wide chain (the PW / X tiles are sized for the whole card; CUDA graph,
+#: probes/tiny_graph.py, docs page): the kernel
+#: takes ~41 us at (64, 256) from 1 k rows on against the chain's 45 / 53 / 48 us at 3 k / 5 k / 9 k rows; the other builds' crossover is at
+#: 8 k rows.
 MIN_ROWS = {(64, 128): 8192, (64, 256): 2048, (128, 256): 8192, (128, 512): 8192}
 
 
@@ -34,14 +36,16 @@ def _build(suffix: str, gencode: str):
             gencode,
             f"-I{_dir}",
             "-DPW_XN",
-            *(["-DMWE_SM120"] if suffix == "sm120" else []),  # the RTX 5090 tiles (99 KB a block): 32-row PW stages, a 5-slot X ring at D = 128
+            # the RTX 5090 tiles (99 KB a block): 32-row PW stages, a 5-slot X ring at D = 128
+            *(["-DMWE_SM120"] if suffix == "sm120" else []),
         ],
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
     )
 
 
-#: the A100 build (``transition_bwd_sm80``, unchanged) and the GeForce RTX 5090 one (``transition_bwd_sm120``: the same source for sm_120a with its tiles)
+#: the A100 build (``transition_bwd_sm80``, unchanged) and the GeForce RTX 5090 one (``transition_bwd_sm120``: the same source for sm_120a
+#: with its tiles)
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
 

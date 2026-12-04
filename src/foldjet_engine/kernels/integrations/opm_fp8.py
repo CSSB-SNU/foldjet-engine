@@ -57,7 +57,9 @@ def _gate(s: int, n: int) -> bool:
 _O_CHUNK_BYTES = 2 << 30
 
 GUARD_STATS = {"calls": 0, "retries": 0, "fallbacks": 0, "capture_fallbacks": 0}
-_CACHES: dict = {}  # per module (key: data_ptr of to_left.weight, dropped when that tensor is freed): {"s": [2] dequant scales, "q": [2] 1 / s, "sab": s as two tensors}
+# per module (key: data_ptr of to_left.weight, dropped when that tensor is freed): {"s": [2] dequant scales, "q": [2] 1 / s, "sab": s as two
+# tensors}
+_CACHES: dict = {}
 _LAZY: dict = {}
 
 

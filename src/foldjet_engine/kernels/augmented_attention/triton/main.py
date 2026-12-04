@@ -1,5 +1,6 @@
 from foldjet_engine.kernels._compile import opaque
 # vendored from team-gm origin/exp/miniworld@32e3897 : src/team_gm/modules/kernels/augmented_attention_pair_bias_compute_efficient.py
+# history: docs/version_history/kernels.augmented_attention.triton.main.md
 
 from foldjet_engine.kernels._launch_config import configured
 import functools
@@ -967,9 +968,9 @@ class TritonAugmentedAttentionFunction(torch.autograd.Function):
 
 
 class TritonAugmentedAttentionHeadMajor(TritonAugmentedAttentionFunction):
-    """The same op with dbias handed back as the head-major view on every card: the B200 token DiT blocks' Triton backend (2026-11-17 --
-    there the default, a sum over A = 1 and a transposing copy of the [1, H, L, L] accumulator, plus the ``to_bias`` backward on the
-    (B, L, L, H) copy, was the 3-5 % by which the fp32 training step trailed the PyTorch block; the values are the same)."""
+    """The same op with dbias handed back as the head-major view on every card: the B200 token DiT blocks' Triton backend (there
+    the default, a sum over A = 1 and a transposing copy of the [1, H, L, L] accumulator, plus the ``to_bias`` backward on the
+    (B, L, L, H) copy, cost the fp32 training step 3-5 % against the PyTorch block; the values are the same)."""
 
     @staticmethod
     def backward(ctx, *grad_output: torch.Tensor):

@@ -1,6 +1,6 @@
-"""A100 (sm_80) OuterProductMean's masked outer product helpers: the dead-token liveness kernel (``ogemm_sm80.live_tokens``: one launch instead of
-torch's reduction over the MSA rows) and the batched skip product of the Chai-1 groups (``ogemm_sm80.outer_batched``: one launch for the 8 groups,
-bit for bit the eight per-group launches)."""
+"""A100 (sm_80) OuterProductMean's masked outer product helpers: the dead-token liveness kernel (``ogemm_sm80.live_tokens``: one launch
+instead of torch's reduction over the MSA rows) and the batched skip product of the Chai-1 groups (``ogemm_sm80.outer_batched``: one launch
+for the 8 groups, bit for bit the eight per-group launches)."""
 
 from __future__ import annotations
 

@@ -56,7 +56,8 @@ class Cfg(NamedTuple):
     @property
     def native(
         self,
-    ) -> bool:  # 16-channel heads kept as they are (the fused kernels and the core are instantiated for them at d_pair 64, 4 heads): no padding to 32
+    # 16-channel heads kept as they are (the fused kernels and the core are instantiated for them at d_pair 64, 4 heads): no padding to 32
+    ) -> bool:
         return self.fused and self.hd == 16 and self.d == 64 and self.h == 4
 
     @property
@@ -331,7 +332,8 @@ def _pack_bwd_fused(weights, wo: torch.Tensor, ln_w: torch.Tensor, cfg: Cfg):
     return wt, wbt, wot, gamma32
 
 
-# ----------------------------------------------------------------------------------------------------------------------------------- forward
+# -----------------------------------------------------------------------------------------------------------------------------------
+# forward
 def _recompute_xh(x: torch.Tensor, fused: bool) -> bool:
     """RTX 5090, rows engine, training: the normalised input ``xh`` [T, D + 8] (38 MiB at L 384, D 128) is not kept with the other saved tensors; the backward's
     ``ln_bwd`` row kernel writes it again (``ln_bwd_xh``: (x - mean) rstd in ``ln_rows``' arithmetic, the same bits) before the weight-gradient GEMMs.  Off sm_120 (A100) the saved set is unchanged."""
@@ -357,9 +359,12 @@ def _original_forward_ops_fake(x, weights, wo, ln_w, ln_b, mask, ds, eps, transp
 
 
 # ------------------------------------------------------------------------------------------------------------- RTX 5090: chunked inference
-#: The monolithic rows-engine inference keeps the front's output ``y`` [T, N] for every token (1040 B a token at d_pair 128: 7 GiB at L 2688) next to ``xh``
-#: and the gated output: an AF3 trunk past L 2656 no longer fits the 5090's 32 GB.  Above CHUNK_TOKENS tokens per sample the 5090 runs the front, the core
-#: and the back on chunks of pair rows instead (a fixed function of the shape: the same split every call); the outputs are those of the monolithic path's
+#: The monolithic rows-engine inference keeps the front's output ``y`` [T, N] for every token (1040 B a token at d_pair 128: 7 GiB at L
+#: 2688) next to ``xh``
+#: and the gated output: an AF3 trunk past L 2656 no longer fits the 5090's 32 GB.  Above CHUNK_TOKENS tokens per sample the 5090 runs the
+#: front, the core
+#: and the back on chunks of pair rows instead (a fixed function of the shape: the same split every call); the outputs are those of the
+#: monolithic path's
 #: kernels (the bias heads come from their own GEMM over the rows, the core is the same schedule over a chunk of rows).
 CHUNK_TOKENS = 2048 * 2048
 #: the front's output of one chunk (bytes): the row count per chunk is the largest multiple of 16 that keeps y under it
@@ -420,7 +425,8 @@ def _chunked_inference(x, weights, wo, ln_w, ln_b, mask, eps, transposed, cfg: C
     )  # the padded rows stay zero
     for z in range(b):
         xz, oz = x[z], out[z]
-        # pass 1: the bias planes; P[h, i, j] = the bias head h of token (i, j) of the module's layout; the frame's plane is P (starting node) or P^T (ending node), and
+        # pass 1: the bias planes; P[h, i, j] = the bias head h of token (i, j) of the module's layout; the frame's plane is P (starting
+        # node) or P^T (ending node), and
         # transposed again by AF3's ending-node orientation (flip)
         bias = (
             torch.empty((1, h, lp, lp), dtype=BF, device=x.device)
@@ -461,7 +467,8 @@ def _chunked_inference(x, weights, wo, ln_w, ln_b, mask, eps, transposed, cfg: C
             del y
             if lp != length:
                 a = a.view(cr, lp, dhp)[:, :length].reshape(cr * length, dhp)
-            # bf16(x + a Wo^T) with the residual in the GEMM's epilogue (one rounding, as the monolithic call), in the frame's order: in place for the
+            # bf16(x + a Wo^T) with the residual in the GEMM's epilogue (one rounding, as the monolithic call), in the frame's order: in
+            # place for the
             # starting node, through a chunk buffer and a strided copy into the module's columns for the ending node
             oc = torch.empty_like(xc) if transposed else oz[r0:r1].view(-1, d)
             if not rows.out_gemm_residual(a, wo_p, xc, oc, 1, 0):
@@ -539,8 +546,10 @@ def _original_forward_ops(
             cfg.lhd,
         )
     elif _bare_front(x, cfg.d, save, length):
-        # RTX 5090 inference: xh [T, D] with no constant columns (K = D = 256 keeps cuBLAS on its fast tile: 100 us against 147 us for K = D + 8 at
-        # T = 16384, N = 1032) and the folded LayerNorm shift is the GEMM bias (addmm, bf16: the same rounding as the bf16 projection it joins)
+        # RTX 5090 inference: xh [T, D] with no constant columns (K = D = 256 keeps cuBLAS on its fast tile: 100 us against 147 us for K = D
+        # + 8 at
+        # T = 16384, N = 1032) and the folded LayerNorm shift is the GEMM bias (addmm, bf16: the same rounding as the bf16 projection it
+        # joins)
         wp, bvec = _core.eval_form(("triattn_sm80w_bare", cfg), (*weights, ln_w, ln_b), lambda: _pack_bare(weights, ln_w, ln_b, cfg), save)
         xh = torch.empty((t, d), dtype=BF, device=dev)
         rows.ln_rows(x2, xh, stats, d, length, int(transposed), float(eps))
@@ -643,7 +652,8 @@ def _original_forward_ops(
             cfg.lhd,
         )
     else:
-        # the gate is fused into the core's epilogue: a = bf16(sigmoid(g) o) is the output projection's operand, the plain output only when the backward needs it
+        # the gate is fused into the core's epilogue: a = bf16(sigmoid(g) o) is the output projection's operand, the plain output only when
+        # the backward needs it
         o = torch.empty((t, dhp), dtype=BF, device=dev) if save else x.new_empty((0,))
         a = torch.empty((t, dhp), dtype=BF, device=dev)
         if (
@@ -939,9 +949,12 @@ def forward(
     )[0]
 
 
-# ---------------------------------------------------------------------------------------------------------------------- row-blocked inference
-#: An inference call of the rows engine runs ``forward_rows`` when L is not a multiple of 128 or the whole-pair front output ``[T, 4 H 32 + Hpad]``
-#: would exceed this (FoldJet OpenDDE's structural-token refiner: d_pair 384 x 12 heads at 3968 tokens, 46 GiB); requirement sizes up to L2048
+# ---------------------------------------------------------------------------------------------------------------------- row-blocked
+# inference
+#: An inference call of the rows engine runs ``forward_rows`` when L is not a multiple of 128 or the whole-pair front output ``[T, 4 H 32 +
+#: Hpad]``
+#: would exceed this (FoldJet OpenDDE's structural-token refiner: d_pair 384 x 12 heads at 3968 tokens, 46 GiB); requirement sizes up to
+#: L2048
 #: (12 GiB at d_pair 384) keep the whole-pair call.
 ROWS_BLOCKED_BYTES = 16 << 30
 #: The pair rows of one block of ``forward_rows``: about this many bytes of front output per block.
@@ -1104,7 +1117,8 @@ def forward_rows(
     return _rows_forward(pair, list(weights), wo, ln_w, ln_b, m, float(eps), bool(transposed), cfg.h, cfg.hd, bool(flip), int(block))
 
 
-# ---------------------------------------------------------------------------------------------------------------------------------- backward
+# ----------------------------------------------------------------------------------------------------------------------------------
+# backward
 def _attention_backward(y, bias, lse, delta, dov, dqkvg, cfg: Cfg, b: int, length: int) -> torch.Tensor:
     """The core's backward on the front's output ``y`` (q | k | v columns): dq | dk | dv go into the first 3 H 32 columns of ``dqkvg`` ``[T, 4 H 32]``; returns the bias gradient
     ``[B, H, L, L]`` bf16 (the sum over the pair rows of dS, from bf16 partials over groups of ``DQ_ROWS`` rows and a fixed-order reduction)."""
@@ -1308,7 +1322,9 @@ def backward_ops(
         ln_args = (dxn, db, weights[4].contiguous(), x.view(t, d), stats, dout2, ln_w.detach().float().contiguous(), dpair.view(t, d))
         if xh.numel():
             rows.ln_bwd(*ln_args, length, cfg.h, int(transposed))
-        else:  # RTX 5090: xh was not saved (_recompute_xh): the same launch writes it too (the forward's arithmetic: (x - mean) rstd, bf16, constant columns 1, 1, 0 ...)
+        # RTX 5090: xh was not saved (_recompute_xh): the same launch writes it too (the forward's arithmetic: (x - mean) rstd, bf16,
+        # constant columns 1, 1, 0 ...)
+        else:
             xh = torch.empty((t, d + 8), dtype=BF, device=dev)
             rows.ln_bwd_xh(*ln_args, xh, length, cfg.h, int(transposed))
         del dxn
@@ -1439,12 +1455,18 @@ def trainable(
     return _Training.apply(*leaves, mk, d, float(eps), bool(transposed), cfg.h, cfg.hd, cfg.fused, bool(flip))
 
 
-# ------------------------------------------------------------------------------------------------------------------------------ the variants
-# The module variants the H100 width-generic path serves in its glue (``h100_sm90_generic._forward`` / ``train_backward``), on the rows engine: AlphaFold 3's ending-node bias
-# orientation (``flip``: the bias planes of the pair as it is, read in the transposed frame), RoseTTAFold3's gate / out-projection biases, Chai-1's untransposed (ending node) and
-# dual (confidence head) outputs, and heads of 64 channels.  The front is ``ln_rows`` and one GEMM (the gate bias in its epilogue), the core the generalised core (``sm80_core2``:
-# head dim 32 -- a 16-channel head zero-padded as above -- or 64), the back ``gate_rows`` and the out-projection GEMM(s) (the out bias in the epilogue) with the residual.
-# A 64-channel head packs as two 32-channel heads (q | k | v | g rows in their natural order; the bias heads' weight padded with zero rows), so every row kernel and the
+# ------------------------------------------------------------------------------------------------------------------------------ the
+# variants
+# The module variants the H100 width-generic path serves in its glue (``h100_sm90_generic._forward`` / ``train_backward``), on the rows
+# engine: AlphaFold 3's ending-node bias
+# orientation (``flip``: the bias planes of the pair as it is, read in the transposed frame), RoseTTAFold3's gate / out-projection biases,
+# Chai-1's untransposed (ending node) and
+# dual (confidence head) outputs, and heads of 64 channels.  The front is ``ln_rows`` and one GEMM (the gate bias in its epilogue), the core
+# the generalised core (``sm80_core2``:
+# head dim 32 -- a 16-channel head zero-padded as above -- or 64), the back ``gate_rows`` and the out-projection GEMM(s) (the out bias in
+# the epilogue) with the residual.
+# A 64-channel head packs as two 32-channel heads (q | k | v | g rows in their natural order; the bias heads' weight padded with zero rows),
+# so every row kernel and the
 # weight-gradient finalizer run unchanged; only the core and the row term (summed over the two halves) see the real heads.
 STANDARD, UNTRANSPOSED, DUAL = 0, 1, 2
 
@@ -1617,7 +1639,8 @@ def variant_forward_ops(
     else:
         y = torch.mm(xh, wp.t())
     bias = torch.empty((b, h, length, length), dtype=BF, device=dev)
-    # flip: the bias planes of the pair as it is, read in the transposed frame -- the kernel writes the planes transposed with the key mask on
+    # flip: the bias planes of the pair as it is, read in the transposed frame -- the kernel writes the planes transposed with the key mask
+    # on
     # the transposed axis (bit-identical to the unmasked planes, a transposing copy and a masked_fill, which were three more kernels)
     if pb is not None:
         rows.bias_planes(pb, mask, bias, 0, h, length, int(flip))
@@ -1627,7 +1650,8 @@ def variant_forward_ops(
     q, k, v, g = (y[:, i * dhp : (i + 1) * dhp] for i in range(4))
     a = None
     if not save and hd == 64 and _arch.on_sm120(x) and (_f8 := _sm120_f8()) is not None and _f8.serves_d64(x, h, hd, length):
-        # opt-in e4m3 core of 64-channel heads (sm120_fp8, kind d64; the switch is off by default: the branch below, bit for bit), the gate in its epilogue
+        # opt-in e4m3 core of 64-channel heads (sm120_fp8, kind d64; the switch is off by default: the branch below, bit for bit), the gate
+        # in its epilogue
         a = torch.empty((t, dhp), dtype=BF, device=dev)
         if not _f8.route(q, k, v, bias, g, a, mask, weights[2], b, length, h, d, hd):
             a = None
@@ -1669,7 +1693,9 @@ def variant_forward_ops(
             out = x + yo.view(x.shape) * _v_drop_view(ds, b, length, d, transposed)
         else:
             rows.out_rows(yo, x2, ds, out.view(t, d), length, 0)
-    else:  # Chai-1's confidence head: one projection lands untransposed, the other transposed (starting: W_o u + (W_t u)^T; ending: (W_o u)^T + W_t u)
+    # Chai-1's confidence head: one projection lands untransposed, the other transposed (starting: W_o u + (W_t u)^T; ending: (W_o u)^T +
+    # W_t u)
+    else:
         wt_p = _wo_padded(wt, pc)
         first, second = (wt_p, wo_p) if transposed else (wo_p, wt_p)
         upd = proj(first).view(x.shape) + torch.mm(a, second.t()).view(x.shape).transpose(1, 2)

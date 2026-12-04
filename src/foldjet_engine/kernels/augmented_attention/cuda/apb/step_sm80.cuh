@@ -1,13 +1,14 @@
 // step_sm80.cuh -- the A100 AttentionPairBias steps in C++: one call per inference step, per training forward and per training backward.
 // Included by apb_rows.cu under -DAPB_SM80, at the end of its anonymous namespace (everything it calls is defined above it).
 //
-// The step is ~15 launches and ~20 small tensor allocations; written in Python around the per-kernel entry points it costs ~1.2 ms of host time a training step
-// (0.2 ms of GPU time at L = 384) -- the pair passes, the attention core and the GEMMs wait for the interpreter. Here the same sequence runs as one
-// C++ function: the row kernels and the pair passes through their own host entry points, the attention core through the launchers below (the aa80:: kernels of
-// kernels/augmented_attention/cuda/sm80, built into this extension for the head dims the module uses), the GEMMs through ATen (cuBLAS).
+// The step is ~15 launches and ~20 small tensor allocations; written in Python around the per-kernel entry points it costs ~1.2 ms of host
+// time a training step (0.2 ms of GPU time at L = 384) -- the pair passes, the attention core and the GEMMs wait for the interpreter. Here
+// the same sequence runs as one C++ function: the row kernels and the pair passes through their own host entry points, the attention core
+// through the launchers below (the aa80:: kernels of kernels/augmented_attention/cuda/sm80, built into this extension for the head dims the
+// module uses), the GEMMs through ATen (cuBLAS).
 //
-// Under a CUDA-graph capture (``overlap``) the memory-bound pair passes run on streams of their own next to the small kernels around them; the fork / join events
-// are made once (the Python ``Stream.wait_stream`` makes an event per call).
+// Under a CUDA-graph capture (``overlap``) the memory-bound pair passes run on streams of their own next to the small kernels around them;
+// the fork / join events are made once (the Python ``Stream.wait_stream`` makes an event per call).
 
 constexpr float AA_L2E = 1.4426950408889634f;
 constexpr float APB_MASKED = -1e4f;                                           // masked keys of the training step (natural units)
@@ -33,7 +34,8 @@ void stream_wait(int dev, int slot, cudaStream_t waiter, cudaStream_t on) {
   C10_CUDA_CHECK(cudaStreamWaitEvent(waiter, e, 0));
 }
 
-// ------------------------------------------------------------------------------------------------------------------------ attention launchers
+// ------------------------------------------------------------------------------------------------------------------------
+// attention launchers
 template <class G>
 void sa_launch_fwd(const aa80::FwdParams& p, cudaStream_t st) {
   static bool set[64] = {};
@@ -56,7 +58,8 @@ void sa_launch_dkv(const aa80::DkvParams& p, cudaStream_t st) {
   aa80::attn_bwd_dkv_kernel<G><<<dim3(p.L / G::BK, 1, p.H), G::NTHR, G::SMEM, st>>>(p);
 }
 
-// one sample; the schedules of the Python launchers (``sm80.py``): warps 8 / 4 / 2 -> the usual (nkv 4, 2 CTAs per SM), (nkv 4, 2), (nkv 4, 4)
+// one sample; the schedules of the Python launchers (``sm80.py``): warps
+// 8 / 4 / 2 -> the usual (nkv 4, 2 CTAs per SM), (nkv 4, 2), (nkv 4, 4)
 #define SA_FWD(HD, MODE)                                                                                                                                        \
   if (nw == 8) sa_launch_fwd<aa80::FwdCfg<HD, 1, 4, 2, MODE, 0, 8>>(p, st);                                                                                     \
   else if (nw == 4) sa_launch_fwd<aa80::FwdCfg<HD, 1, 4, 2, MODE, 0, 4>>(p, st);                                                                                \
@@ -64,7 +67,8 @@ void sa_launch_dkv(const aa80::DkvParams& p, cudaStream_t st) {
 template <int MODE>
 void sa_fwd(int hd, int nw, const aa80::FwdParams& p, cudaStream_t st, int bn = 32) {
   TORCH_CHECK(nw == 2 || nw == 4 || nw == 8, "attention core: 2, 4 or 8 warps");
-  if (bn == 64 && MODE == aa80::MODE_GATE && nw < 8) {                      // 64-key tiles: two independent chains per barrier (registers allow one CTA of 2 per SM)
+  if (bn == 64 && MODE == aa80::MODE_GATE && nw < 8) {                      // 64-key tiles: two independent chains per
+                                                                            // barrier (registers allow one CTA of 2 per SM)
 #define SA_FWD64(HD) if (nw == 4) sa_launch_fwd<aa80::FwdCfg<HD, 1, 4, 2, MODE, 0, 4, 64>>(p, st); else sa_launch_fwd<aa80::FwdCfg<HD, 1, 4, 2, MODE, 0, 2, 64>>(p, st);
     if (hd == 48) { SA_FWD64(48) } else if (hd == 32) { SA_FWD64(32) } else if (hd == 16) { SA_FWD64(16) } else TORCH_CHECK(false, "head dim");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -113,7 +117,8 @@ void step_core_gate(at::Tensor& qkvg, const at::Tensor& bias, int64_t Lp, int64_
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ inference
-// wpack [4 W, D] | bvec [4 W] | wf [H, 128] | wo [D, W] (the padded Wo, or to_out.weight) | lnw, lnb fp32: the cached packs (q and its bias scaled into exp2 units, Wf in exp2 units)
+// wpack [4 W, D] | bvec [4 W] | wf [H, 128] | wo [D, W] (the padded Wo, or to_out.weight) |
+// lnw, lnb fp32: the cached packs (q and its bias scaled into exp2 units, Wf in exp2 units)
 at::Tensor apb_inference(at::Tensor single, at::Tensor pair, c10::optional<at::Tensor> mask, at::Tensor wpack, at::Tensor bvec, at::Tensor wf, at::Tensor wo, at::Tensor lnw,
                          at::Tensor lnb, double eps_s, double eps_p, bool overlap, int64_t warps, int64_t bn) {
   const int64_t L = single.size(1), D = single.size(2), H = wf.size(0), W = wo.size(1), hd = W / H, Lp = (L + 127) / 128 * 128;
@@ -122,14 +127,16 @@ at::Tensor apb_inference(at::Tensor single, at::Tensor pair, c10::optional<at::T
   const auto st = at::cuda::getCurrentCUDAStream();
   at::Tensor x = single.view({L, D});
   auto side = side_streams(dev).s[0];
-  if (overlap) stream_wait(dev, 0, side, st);                                      // fork first: the pair pass depends on nothing the step makes
+  if (overlap) stream_wait(dev, 0, side, st);                                      // fork first: the pair pass depends
+                                                                                   // on nothing the step makes
   at::Tensor xa = Lp == L ? at::empty_like(x) : at::zeros({Lp, D}, x.options());
   at::Tensor y = at::empty_like(x);                                              // the residual seed: to_out accumulates onto it
   ln_rows(x, lnw, lnb, xa, c10::nullopt, eps_s, y);
   at::Tensor qkvg = at::addmm(bvec, xa, wpack.t());
   at::Tensor bias = at::empty({H, Lp, Lp}, x.options());
   at::Tensor pair2 = pair.view({L * L, DP});
-  if (overlap) {                                                                  // the pair pass next to ln_rows and the GEMM: its own stream
+  if (overlap) {                                                                  // the pair pass next to ln_rows
+                                                                                  // and the GEMM: its own stream
     c10::cuda::CUDAStreamGuard g(side);
     pair_bias_fwd(pair2, wf, mask, bias, L, eps_p, -1e30);
     g.reset_stream(st);
@@ -151,7 +158,8 @@ std::vector<at::Tensor> apb_train_forward(at::Tensor single, at::Tensor pair, c1
                                           bool save_natural, bool overlap, int64_t warps) {
   const int64_t L = single.size(1), D = single.size(2), H = wb.size(0);
   const Geo G = geo(H, D);
-  const int64_t W = width(G), hd = G.dhp, Lp = (L + 127) / 128 * 128;   // hd: the head width in memory (24 -> 32); the softmax scale is the real head dim's
+  const int64_t W = width(G), hd = G.dhp, Lp = (L + 127) / 128 * 128;   // hd: the head width in memory (24 -> 32);
+                                                                        // the softmax scale is the real head dim's
   const double scale = std::sqrt((double)G.dh);
   const at::cuda::CUDAGuard gd(single.device());
   const int dev = single.get_device();
@@ -159,7 +167,8 @@ std::vector<at::Tensor> apb_train_forward(at::Tensor single, at::Tensor pair, c1
   at::Tensor x = single.view({L, D});
   const auto bfo = x.options();                                                   // bf16 activations
   auto side = side_streams(dev).s[0];
-  if (overlap) stream_wait(dev, 0, side, st);                                      // fork first: Wf is formed inside the pair kernel, nothing to wait for
+  if (overlap) stream_wait(dev, 0, side, st);                                      // fork first: Wf is formed inside the
+                                                                                   // pair kernel, nothing to wait for
   at::Tensor wpack = at::empty({4 * W, D}, bfo), bvec = at::empty({4 * W}, bfo), wf = at::empty({H, DP}, bfo), wop = at::empty({D, W}, bfo);
   c10::optional<at::Tensor> wf_nat;
   if (save_natural) wf_nat = at::empty({H, DP}, bfo);
@@ -199,8 +208,8 @@ std::vector<at::Tensor> apb_train_forward(at::Tensor single, at::Tensor pair, c1
 }
 
 // ----------------------------------------------------------------------------------------------------------------------- training backward
-// saved: xa, st, qkvg, bias, o, lse, og, wpack, wop, (wf_nat); refs: the 11 parameters (their dtypes and shapes are the gradients'); typed: gradients in the parameters' dtypes
-// (else fp32). Returns [dx, dz, g0 .. g10].
+// saved: xa, st, qkvg, bias, o, lse, og, wpack, wop, (wf_nat); refs: the 11 parameters (their dtypes and shapes are the gradients'); typed:
+// gradients in the parameters' dtypes (else fp32). Returns [dx, dz, g0 .. g10].
 std::vector<at::Tensor> apb_train_backward(at::Tensor single, at::Tensor pair, at::Tensor lnw, at::Tensor lnpw, at::Tensor wb, double eps_s, double eps_p,
                                            std::vector<at::Tensor> saved, at::Tensor dy, std::vector<at::Tensor> refs, bool typed, bool overlap, bool pair_stream,
                                            int64_t pair_grid, int64_t warps) {
@@ -215,7 +224,8 @@ std::vector<at::Tensor> apb_train_backward(at::Tensor single, at::Tensor pair, a
   at::Tensor x = single.view({L, D});
   at::Tensor dy2 = dy.contiguous().view({L, D});
   const auto bfo = x.options(), f32o = bfo.dtype(at::kFloat);
-  at::Tensor acc = at::empty({acc_n((int)D, (int)H, (int)W)}, f32o).zero_();       // dlnw | dlnb | dbq | dWf | head sums, added by the kernels
+  at::Tensor acc = at::empty({acc_n((int)D, (int)H, (int)W)}, f32o).zero_();       // dlnw | dlnb | dbq | dWf | head
+                                                                                   // sums, added by the kernels
   auto sideA = side_streams(dev).s[1], sideB = side_streams(dev).s[2], sideP = side_streams(dev).s[0];
   at::Tensor dwo, dwp, dz;
   if (overlap) stream_wait(dev, 2, sideA, st);                                    // the weight-gradient GEMMs run beside the critical chain
@@ -251,7 +261,8 @@ std::vector<at::Tensor> apb_train_backward(at::Tensor single, at::Tensor pair, a
     p.scl = scl_f; p.bscl = AA_L2E; p.sm_scale = sm_scale;
     sa_dq((int)hd, nw, p, st);
   }
-  // the pair gradient needs only the bias gradient: dbp[0] is it (bf16, as the kernel's partial). Its own stream from here, next to the key side and the GEMMs.
+  // the pair gradient needs only the bias gradient: dbp[0] is it (bf16, as the
+  // kernel's partial). Its own stream from here, next to the key side and the GEMMs.
   at::Tensor db = dbp.select(0, 0);
   if (pair_stream) {
     stream_wait(dev, 3, sideP, st);

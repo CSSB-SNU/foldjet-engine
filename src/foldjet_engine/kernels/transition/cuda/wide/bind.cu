@@ -113,8 +113,8 @@ const CUtensorMap& tile_map(const torch::Tensor& t, uint32_t inner, uint32_t out
   const cuuint32_t elem[2] = {1, 1};
   const CUtensorMapSwizzle sw = swizzle == 128 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
   // cuTensorMapEncodeTiled is a driver call and needs a current context. The autograd engine runs backward on its own thread, and when the
-  // caching allocator serves every tensor from its pool no runtime call has made the primary context current there: CUDA_ERROR_INVALID_CONTEXT.
-  // (cudaSetDevice binds it; cudaFree(0) would do too but is an unsafe call inside a CUDA-graph capture.)
+  // caching allocator serves every tensor from its pool no runtime call has made the primary context current there:
+  // CUDA_ERROR_INVALID_CONTEXT. (cudaSetDevice binds it; cudaFree(0) would do too but is an unsafe call inside a CUDA-graph capture.)
   if (cudaSetDevice(t.get_device()) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed before cuTensorMapEncodeTiled");
   CUresult r = encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, t.data_ptr(), dims, strides, box, elem,
                          CU_TENSOR_MAP_INTERLEAVE_NONE, sw, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
@@ -232,8 +232,8 @@ std::vector<torch::Tensor> fwd(torch::Tensor x, torch::Tensor gamma, torch::Tens
 #endif
 }
 #if WIDE_D <= 512 && !MW_SAVE_AB
-// Inference forward (save = false) of one row block, written into `out` [M,D] (a contiguous row block of a larger output: a call split past the
-// h budget joins its blocks without a copy). The same two kernels as fwd; only the squeeze's destination differs.
+// Inference forward (save = false) of one row block, written into `out` [M,D] (a contiguous row block of a larger output: a call split past
+// the h budget joins its blocks without a copy). The same two kernels as fwd; only the squeeze's destination differs.
 void fwd_into(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta, torch::Tensor w1p, torch::Tensor ws, double eps, torch::Tensor out) {
   const int64_t M = x.size(0);
   bf16_2d(x, M, D, "x must be contiguous bf16 [M, D]");

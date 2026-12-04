@@ -18,7 +18,7 @@ DEVI void load_row(const __nv_bfloat16* z, size_t r, float* x) {
     x[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
   }
 }
-// round 3 part 13 (2026-11-18, sm_100a): the forward reads a 32-B row with ONE 256-bit load (ld.global.nc.v8.b32) instead of two 128-bit
+// (sm_100a): the forward reads a 32-B row with ONE 256-bit load (ld.global.nc.v8.b32) instead of two 128-bit
 // ones; same values (LD13_V8=0: the two-load form)
 #ifndef LD13_PDL
 #define LD13_PDL 1
@@ -65,13 +65,13 @@ DEVI void load_w(float* sw, const void* wb, const void* gamma, int is_bf16) {
 #endif
 }
 
-// 2026-11-17 (round 3 part 4): eight CTAs an SM (<= 32 registers; it took 98) and a 8 x SMs grid -- a row is one dependent load -> LayerNorm ->
+// Eight CTAs an SM (<= 32 registers; it took 98) and a 8 x SMs grid -- a row is one dependent load -> LayerNorm ->
 // store chain, so the warps in flight set the rate (16384 atoms: see docs/b200/atom-dit.md)
 extern "C" __global__ void __launch_bounds__(256, 8)
 local_bias_fwd(const __nv_bfloat16* __restrict__ z, const void* __restrict__ wb, const void* __restrict__ gamma, float* __restrict__ bias,
                int rows, float eps, int is_bf16) {
 #if !defined(ATOM_HOPPER) && LD13_PDL
-  // round 3 part 13: the attention (a programmatic dependent launch) may start its setup now; it reads the bias only after its
+  // the attention (a programmatic dependent launch) may start its setup now; it reads the bias only after its
   // griddepcontrol.wait, i.e. after this grid has completed (LD13_PDL=0: no trigger, as before)
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
@@ -199,10 +199,11 @@ local_bias_bwd(const __nv_bfloat16* __restrict__ z, const void* __restrict__ wb,
   block_partials(G, red, part);
 }
 
-// ESMFold2's pair bias backward (lesm.cu ``local_esm_bias`` reads the trunked pair z [nwin, 32, 192, 16] by position): pair row r = (w, i, slot)
-// holds the bias of the key at p = start_w + slot (start_w: AlphaFold 3's slide of [32 w - 80, 32 w + 112) back inside the n_real real atoms),
-// which is dbias2[h][w][i][c] at c = p - 32 w + 64 when c lies in [0, 160) (zero where p is not a key of the query: dS is zero there), 0 otherwise.
-// dbias2 [4, nwin, 32, 160] fp32, natural units. n_real is the key mask's population count (per block, on the device), or n0 without a mask.
+// ESMFold2's pair bias backward (lesm.cu ``local_esm_bias`` reads the trunked pair z [nwin, 32, 192, 16] by position): pair row r = (w, i,
+// slot) holds the bias of the key at p = start_w + slot (start_w: AlphaFold 3's slide of [32 w - 80, 32 w + 112) back inside the n_real
+// real atoms), which is dbias2[h][w][i][c] at c = p - 32 w + 64 when c lies in [0, 160) (zero where p is not a key of the query: dS is zero
+// there), 0 otherwise. dbias2 [4, nwin, 32, 160] fp32, natural units. n_real is the key mask's population count (per block, on the device),
+// or n0 without a mask.
 extern "C" __global__ void __launch_bounds__(256)
 local_esm_bias_bwd(const __nv_bfloat16* __restrict__ z, const void* __restrict__ wb, const void* __restrict__ gamma, const float* __restrict__ dbias2,
                    const uint8_t* __restrict__ km, __nv_bfloat16* __restrict__ dz, float* __restrict__ part, int N, int n0, float eps, int is_bf16) {
@@ -251,7 +252,8 @@ local_esm_bias_bwd(const __nv_bfloat16* __restrict__ z, const void* __restrict__
   block_partials(G, red, part);
 }
 
-// the sum of the per-block partials G[h, c] -> dgamma[c] = sum_h G[h, c] Wb[h, c] (fp32 [16]) and dWb[h, c] = G[h, c] gamma[c] (fp32 [4, 16])
+// the sum of the per-block partials G[h, c] -> dgamma[c] = sum_h G[h, c]
+// Wb[h, c] (fp32 [16]) and dWb[h, c] = G[h, c] gamma[c] (fp32 [4, 16])
 extern "C" __global__ void __launch_bounds__(64)
 local_bias_fin(const float* __restrict__ part, int nb, const void* __restrict__ wb, const void* __restrict__ gamma,
                float* __restrict__ dgamma, float* __restrict__ dwb, int is_bf16) {

@@ -470,7 +470,8 @@ __global__ __launch_bounds__(128*(WGS+1),1) void pvx32(const __grid_constant__ C
  extern __shared__ __align__(1024) unsigned char sm[];
  uint64_t*full=reinterpret_cast<uint64_t*>(sm+ST*SB),*empty=full+ST;
  int tid=threadIdx.x,wg=tid/128,wtid=tid&127,warp=wtid/32,lane=tid&31,mt=L/(64*WGS),ng=(A+SG-1)/SG,KB=L/32;
- int*kb_s=reinterpret_cast<int*>(sm+ST*SB+96);              // the bound and its flag past the barriers (2 ST x 8 <= 80 bytes; the launch's 1 KB slack)
+ int*kb_s=reinterpret_cast<int*>(sm+ST*SB+96);              // the bound and its flag past the barriers (2
+                                                            // ST x 8 <= 80 bytes; the launch's 1 KB slack)
  if(!tid){for(int s=0;s<ST;++s){mbar_init(full+s,1);mbar_init(empty+s,WGS);}kb_s[1]=0;fence_barrier_init();}
  __syncthreads();
  // KMB: as pvx's (an idle producer warp reads the bound, the thread takes it once the ring is full, the consumers read it themselves)
@@ -826,10 +827,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("pv",&bo90::pv);m.def("grouped_pv"
 // TENSOR memory once (TMA in 64-key SW128 chunks, tcgen05.cp into the MMA's A-operand layout, L / 2 columns) and stays there while
 // the group's samples stream their v tiles [128 j][48 d] through the shared-memory ring: per sample the K loop is 8 x (M 128, N 48,
 // K 16) products per 128-key block, A from TMEM. Chunks are as large as a slot holds: the ring runs at a few hundred clocks per TMA
-// instruction whatever its size (32-key P chunks and 64-key v tiles made it twice as slow). The loop is sample-OUTER, so one sample's accumulator is complete while the next
-// sample's products run, and the epilogue of sample k (sigmoid(g) * o, g in by TMA, the gated tile out by TMA) hides under the
-// MMAs of sample k + 1. (With the P tile in shared memory and the samples inner, the epilogue only started once the whole item
-// was loaded and took ~40 % of the kernel.) Accumulators: two sets of 48 columns above P.
+// instruction whatever its size (32-key P chunks and 64-key v tiles made it twice as slow). The loop is sample-OUTER, so one sample's
+// accumulator is complete while the next sample's products run, and the epilogue of sample k (sigmoid(g) * o, g in by TMA, the gated tile
+// out by TMA) hides under the MMAs of sample k + 1. (With the P tile in shared memory and the samples inner, the epilogue only started once
+// the whole item was loaded and took ~40 % of the kernel.) Accumulators: two sets of 48 columns above P.
 // Warps: 0 TMA producer, 1 MMA (and the P copies), 2 TMEM allocator, 3 idle, 4-7 epilogue (one query row per thread).
 // -DPDL_INF (only the bf16 three-kernel inference step builds it: K2 between bo_front_bf16 and bo_tail_bf16 / bo_tail2_bf16):
 // programmatic dependent launch -- launch_dependents after setup, griddepcontrol.wait before the producer's first load and before

@@ -1,14 +1,19 @@
 // A100 (sm_80) RMSNorm + adaLN modulation ("rms_norm_modulation": the atom stream, d_hidden = d_cond = 128, bf16), forward and backward.
 //
-//   forward:   y = rmsnorm(q) * (1 + c Wsc^T) + c Wsh^T,   gate = c Wg^T          (rmsnorm(q) = q rstd (w), rstd = 1 / sqrt(mean(q^2) + eps), all in fp32)
-//   backward:  scale = c Wsc^T is recomputed;  dscale = dy * normed, dshift = dy, dnormed = dy (1 + scale), dq = rstd (w dnormed - xhat mean(xhat w dnormed)), dw = sum dnormed xhat
-//              and [dscale | dy | dgate] is written as ONE [M, 3 N] buffer: the weight gradients and dc are then two cuBLAS GEMMs over it (the caller's).
+//   forward:   y = rmsnorm(q) * (1 + c Wsc^T) + c Wsh^T,   gate = c Wg^T          (rmsnorm(q) = q rstd (w), rstd = 1 / sqrt(mean(q^2) +
+//                                                                                 eps), all in fp32)
+//   backward:  scale = c Wsc^T is recomputed;  dscale = dy * normed, dshift = dy, dnormed = dy (1 + scale), dq = rstd (w dnormed - xhat
+//   mean(xhat w dnormed)), dw = sum dnormed xhat
+//              and [dscale | dy | dgate] is written as ONE [M, 3 N] buffer: the weight gradients and dc are then two cuBLAS GEMMs over it
+//              (the caller's).
 //
-// Forward: a persistent CTA keeps the three weight matrices (96 KB, XOR-swizzled 256-byte rows) in shared memory (one cp.async group each, behind its first tile: the scale GEMM starts when Wsc has
-// landed and Wsh / Wg arrive under it -- every CTA fetches all 96 KB, which a small M waits for), streams 64-row tiles of c and q through a two-stage cp.async ring,
-// and runs three [64 x 128] x [128 x 128] products on the tensor cores (mma.sync m16n8k16, ldmatrix fragments, fp32 accumulate).  Warp (mi, nq): rows 32 mi .. +32, columns 32 nq .. +32,
-// so a B fragment feeds two m-tiles.  The row statistic comes from a pass over the q tile in shared memory; the epilogue works on the accumulator fragments and writes y over the q tile
-// and gate over the c tile (the same element positions: no staging buffer), which the CTA then copies out with coalesced 16-byte stores.
+// Forward: a persistent CTA keeps the three weight matrices (96 KB, XOR-swizzled 256-byte rows) in shared memory (one cp.async group each,
+// behind its first tile: the scale GEMM starts when Wsc has landed and Wsh / Wg arrive under it -- every CTA fetches all 96 KB, which a
+// small M waits for), streams 64-row tiles of c and q through a two-stage cp.async ring, and runs three [64 x 128] x [128 x 128] products
+// on the tensor cores (mma.sync m16n8k16, ldmatrix fragments, fp32 accumulate).  Warp (mi, nq): rows 32 mi .. +32, columns 32 nq .. +32, so
+// a B fragment feeds two m-tiles.  The row statistic comes from a pass over the q tile in shared memory; the epilogue works on the
+// accumulator fragments and writes y over the q tile and gate over the c tile (the same element
+// positions: no staging buffer), which the CTA then copies out with coalesced 16-byte stores.
 #include "norm_common.cuh"
 
 #include <torch/extension.h>
@@ -29,7 +34,8 @@ constexpr int W_BYTES = D * D * 2;          // one weight matrix
 constexpr int TILE_BYTES = BM * D * 2;      // one [BM, D] bf16 tile
 constexpr int FWD_SMEM = 3 * W_BYTES + 4 * TILE_BYTES + (D + BM) * 4;   // weights | two stages of (c, q) | w, rstd
 
-// byte offset of 16-byte chunk `chunk` of row `row` of a [rows, 128] bf16 tile: the low three chunk bits XOR the row (ldmatrix of 8 rows x 16 bytes is then conflict free)
+// byte offset of 16-byte chunk `chunk` of row `row` of a [rows, 128] bf16 tile: the low
+// three chunk bits XOR the row (ldmatrix of 8 rows x 16 bytes is then conflict free)
 __device__ __forceinline__ unsigned swz(int row, int chunk) { return (unsigned)(row * 256 + (((chunk & 8) | ((chunk & 7) ^ (row & 7))) << 4)); }
 
 __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], unsigned addr) {
@@ -41,7 +47,8 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], 
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// acc[mt][nt] += A(rows 32 mi + 16 mt) x W^T(columns 32 nq + 8 nt) over the 128 channels: `afr` the warp's A fragments (two m-tiles x eight k-steps), `wbase` the shared-memory matrix
+// acc[mt][nt] += A(rows 32 mi + 16 mt) x W^T(columns 32 nq + 8 nt) over the 128 channels:
+// `afr` the warp's A fragments (two m-tiles x eight k-steps), `wbase` the shared-memory matrix
 __device__ __forceinline__ void gemm_tile(float (&acc)[2][4][4], const unsigned (&afr)[2][8][4], unsigned wbase, int nq, int lane) {
   const int g8 = lane >> 3, r8 = lane & 7;
 #pragma unroll
@@ -97,8 +104,9 @@ __global__ void __launch_bounds__(NTA, 1) adamod_fwd(const bf* __restrict__ Q, c
   };
   long tile = blockIdx.x;
   int s = 0;
-  // copy groups, in order: this CTA's first tile, then the three weight matrices one group each -- a CTA with one tile (a small M) starts on the scale GEMM when the tile and Wsc
-  // have landed, and Wsh / Wg arrive under it, instead of waiting for all 96 KB (every CTA fetches them: the L2 traffic is what a small M waits for)
+  // copy groups, in order: this CTA's first tile, then the three weight matrices one group each -- a CTA with one tile (a small M) starts
+  // on the scale GEMM when the tile and Wsc have landed, and Wsh / Wg arrive under it, instead of waiting for all 96 KB (every CTA fetches
+  // them: the L2 traffic is what a small M waits for)
   if (tile < ntiles) issue(tile, 0);
 #pragma unroll
   for (int mat = 0; mat < 3; ++mat) {
@@ -205,10 +213,12 @@ __global__ void __launch_bounds__(NTA, 1) adamod_fwd(const bf* __restrict__ Q, c
 }
 
 // ------------------------------------------------------------------------------------------------------------------ backward
-// scale = c Wsc^T is recomputed on the tensor cores (the only GEMM of the stage; the weight gradients and dc are the caller's cuBLAS GEMMs over the stacked [dscale | dy | dgate]),
-// then rows are processed by whole warps: lane l holds columns 4 l .. 4 l + 3 of q, dy, dgate (loaded one tile ahead, so their latency hides behind the GEMM), the row sum of
-// xhat . w dnormed is a warp shuffle.  dscale / dq are the only new values; dy and dgate are copied into their slots of the stacked buffer.
-constexpr int SC_LD = D + 4;                // fp32 row stride of the recomputed scale tile (4 banks a row: float2 accesses of 8 rows meet at most two-way)
+// scale = c Wsc^T is recomputed on the tensor cores (the only GEMM of the stage; the weight gradients and dc are the caller's cuBLAS GEMMs
+// over the stacked [dscale | dy | dgate]), then rows are processed by whole warps: lane l holds columns 4 l .. 4 l + 3 of q, dy, dgate
+// (loaded one tile ahead, so their latency hides behind the GEMM), the row sum of xhat . w dnormed is a warp shuffle.  dscale / dq are the
+// only new values; dy and dgate are copied into their slots of the stacked buffer.
+constexpr int SC_LD = D + 4;                // fp32 row stride of the recomputed scale tile (4 banks
+                                            // a row: float2 accesses of 8 rows meet at most two-way)
 constexpr int BWD_SMEM = W_BYTES + 2 * TILE_BYTES + BM * SC_LD * 4 + D * 4;
 constexpr int RPWB = BM / 8;                // rows of a tile per warp
 
@@ -361,7 +371,8 @@ void run_fwd(const at::Tensor& q, const at::Tensor& c, const at::Tensor& wsc, co
 
 }  // namespace
 
-// y, gate [M, 128] bf16 from q, c [M, 128] bf16 and the three [128, 128] bf16 weights; w: the RMSNorm weight [128] fp32 / bf16 or None; rstd: [M] fp32 (saved for the backward) or None
+// y, gate [M, 128] bf16 from q, c [M, 128] bf16 and the three [128, 128] bf16 weights; w: the
+// RMSNorm weight [128] fp32 / bf16 or None; rstd: [M] fp32 (saved for the backward) or None
 void adamod_fwd_op(at::Tensor q, at::Tensor c, at::Tensor wsc, at::Tensor wsh, at::Tensor wg, c10::optional<at::Tensor> w, at::Tensor y, at::Tensor gate, c10::optional<at::Tensor> rstd,
                    double eps) {
   c10::cuda::CUDAGuard guard(q.device());
@@ -380,7 +391,8 @@ void adamod_fwd_op(at::Tensor q, at::Tensor c, at::Tensor wsc, at::Tensor wsh, a
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "adamod_fwd: launch failed");
 }
 
-// dq [M, 128] and dsd [M, 384] = [dscale | dy | dgate] (bf16) from dy, dgate, q, c [M, 128], wsc, the saved rstd [M] and the RMSNorm weight (dw [128] fp32, zeroed by the caller: accumulated)
+// dq [M, 128] and dsd [M, 384] = [dscale | dy | dgate] (bf16) from dy, dgate, q, c [M, 128], wsc,
+// the saved rstd [M] and the RMSNorm weight (dw [128] fp32, zeroed by the caller: accumulated)
 void adamod_bwd_op(at::Tensor dy, at::Tensor dg, at::Tensor q, at::Tensor c, at::Tensor wsc, c10::optional<at::Tensor> w, at::Tensor rstd, at::Tensor dq, at::Tensor dsd,
                    c10::optional<at::Tensor> dw) {
   c10::cuda::CUDAGuard guard(q.device());

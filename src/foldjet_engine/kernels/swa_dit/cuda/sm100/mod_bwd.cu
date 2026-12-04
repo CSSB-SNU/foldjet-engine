@@ -5,8 +5,8 @@
 // three bf16 MMAs per K step form fp32-class products (c, Wmod and silu(c) are bf16 already) with fp32 accumulation.
 // Both kernels split their reduction over the CTAs of a cluster (grid x): each CTA leaves its fp32 partial [128][128] in shared
 // memory; after a cluster barrier every CTA sends CTA k the rows k owns (one bulk shared::cta -> shared::cluster copy per peer, into
-// a receive slot per sender), and CTA k sums them in rank order (deterministic) and writes the result. Warps 0-7 split / MMA (thread 0) / reduce, warp 8 the TMA producer (three stages; the split terms go to one
-// buffer the MMA of the previous step must have read).
+// a receive slot per sender), and CTA k sums them in rank order (deterministic) and writes the result. Warps 0-7 split / MMA (thread 0) /
+// reduce, warp 8 the TMA producer (three stages; the split terms go to one buffer the MMA of the previous step must have read).
 // dc: cluster of 4 over the 768 channels (192 each, 3 K chunks of 64) for 128 rows; the split g as three K-major SW128 A tiles, Wmod
 //     as the MN-major B. Result rows: silu backward dy s (1 + x (1 - s)), s = 1 / (1 + exp(-x)), fp32 (as torch) -> bf16.
 // dW: cluster of G over the rows, CTA (row group, channel tile of 128): D = dW^T tile [128 d][128 ch] += silu(c)^T g over 64 rows at a
@@ -80,7 +80,7 @@ swa_mod_bwd_dc_sm100(const __grid_constant__ CUtensorMap mg, const __grid_consta
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
   const uint32_t tmem = *tptr;
   EVT(1);
@@ -217,7 +217,7 @@ swa_mod_bwd_dw_sm100(const __grid_constant__ CUtensorMap mg, const __grid_consta
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
   const uint32_t tmem = *tptr;
   if (warp == 8) {

@@ -37,7 +37,8 @@ def _ext():
             f"-I{_dir}",
         ],
         extra_cflags=["-std=c++17", "-O3"],
-        **({"extra_ldflags": ["-lcublasLt"]} if building_sm120() else {}),  # sm_120a: the fp32 block's explicit cuBLASLt GEMMs (lt_f32_sm120.cuh)
+        # sm_120a: the fp32 block's explicit cuBLASLt GEMMs (lt_f32_sm120.cuh)
+        **({"extra_ldflags": ["-lcublasLt"]} if building_sm120() else {}),
         verbose=False,
     )
 
@@ -76,7 +77,8 @@ def row_stats120(x: torch.Tensor, eps: float) -> torch.Tensor:
 def cond3_f32(c: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, eps: float, copy: bool = True) -> torch.Tensor:
     """RTX 5090 only (rows_f32_sm120.cuh): ``[3, M, dc]`` fp32 = (LN(c) w1, LN(c) w2, c) for c [M, dc] (dc 384 / 768): the operands of the
     fp32 block's one batched cond GEMM."""
-    out = torch.empty(3 if copy else 2, c.shape[0], c.shape[1], device=c.device, dtype=torch.float32)  # without copy: the two LayerNorms only
+    # without copy: the two LayerNorms only
+    out = torch.empty(3 if copy else 2, c.shape[0], c.shape[1], device=c.device, dtype=torch.float32)
     _ext().cond3_f32(c, w1, w2, out, float(eps))
     return out
 
@@ -251,7 +253,8 @@ class Dpb32:
         return out
 
 
-# ------------------------------------------------------------------------------------------------- head planes (the bias-only ATTENTION family, ``kernels/bias_only_attention``)
+# ------------------------------------------------------------------------------------------------- head planes (the bias-only ATTENTION
+# family, ``kernels/bias_only_attention``)
 def pv_planes(
     v: torch.Tensor,
     P: torch.Tensor,

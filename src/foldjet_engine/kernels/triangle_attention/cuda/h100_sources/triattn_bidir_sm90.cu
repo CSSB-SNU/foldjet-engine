@@ -61,8 +61,8 @@ __global__ void __launch_bounds__(256) gate_bwd_k(const bf16* __restrict__ du, c
 }
 
 // The bias planes of one sample [2 H rows (row stride ld), L L] -> the softmax logits [2 H, L, L] fp32: rows 0..H-1 (starting) as they are,
-// rows H..2H-1 (ending) transposed, [h, i, k] = bias_e[h, k, i]; masked keys k -> -inf. One pass in place of float() / cat / transpose copy /
-// masked_fill (the values are the same ones: a bf16 -> fp32 widening and a copy).
+// rows H..2H-1 (ending) transposed, [h, i, k] = bias_e[h, k, i]; masked keys k -> -inf. One pass in place of float() / cat / transpose copy
+// / masked_fill (the values are the same ones: a bf16 -> fp32 widening and a copy).
 __global__ void __launch_bounds__(256) logits_k(const bf16* __restrict__ b, const bool* __restrict__ keep, float* __restrict__ out, int nstart, int L,
                                                 long ld) {
   __shared__ float tile[32][33];
@@ -134,7 +134,8 @@ void check_rows(const torch::Tensor& t, const char* name) {
 }
 }  // namespace
 
-// p [P, L, L] bf16 (P = nplanes), dp [P, L, L] fp32, s [P, L] fp32 -> db planes [P, L L] (rows of a bf16 matrix, row stride ld); the first nstart not transposed
+// p [P, L, L] bf16 (P = nplanes), dp [P, L, L] fp32, s [P, L] fp32 -> db planes [P,
+// L L] (rows of a bf16 matrix, row stride ld); the first nstart not transposed
 void softmax_bwd_planes(torch::Tensor p, torch::Tensor dp, torch::Tensor s, torch::Tensor db, int64_t nstart) {
   TORCH_CHECK(p.is_cuda() && p.scalar_type() == torch::kBFloat16 && p.is_contiguous() && p.dim() == 3 && p.size(1) == p.size(2) &&
                   dp.scalar_type() == torch::kFloat32 && dp.is_contiguous() && dp.sizes() == p.sizes() && s.scalar_type() == torch::kFloat32 && s.is_contiguous() &&
@@ -169,7 +170,8 @@ torch::Tensor gate_bwd(torch::Tensor du, torch::Tensor g, torch::Tensor o, torch
   return dout;
 }
 
-// bias: [R rows, L L] plane rows (bf16, unit column stride; the first nstart rows starting, the rest ending) -> logits [R, L, L] fp32; keep: optional bool [L] key mask
+// bias: [R rows, L L] plane rows (bf16, unit column stride; the first nstart rows
+// starting, the rest ending) -> logits [R, L, L] fp32; keep: optional bool [L] key mask
 torch::Tensor logits(torch::Tensor bias, c10::optional<torch::Tensor> keep, int64_t nstart, int64_t L) {
   TORCH_CHECK(bias.is_cuda() && bias.scalar_type() == torch::kBFloat16 && bias.dim() == 2 && bias.size(1) == L * L && nstart >= 0 && nstart <= bias.size(0) &&
                   bias.stride(1) == 1,
@@ -191,8 +193,8 @@ torch::Tensor logits(torch::Tensor bias, c10::optional<torch::Tensor> keep, int6
 // The planes GEMM C[N, M] = w[N, K] y[M, K]^T (the module's [Wv; Wg; Wb] y^T, channel planes out) through cublasLt. torch.mm's choice is
 // not the fastest algorithm of the heuristic's list for this shape (its output is byte-bound: 4 x 2 H rows of L L tokens), and every
 // algorithm of the list that does not split K has the same arithmetic (fp32 accumulation over the one K loop, one rounding): the bits are
-// the same. The plan of a shape is calibrated once, outside a graph capture, on the call's own operands: every candidate (up to 32) is timed
-// and compared bit for bit with torch.mm, the fastest equal one is kept; none equal, or a shape not calibrated while a graph is being
+// the same. The plan of a shape is calibrated once, outside a graph capture, on the call's own operands: every candidate (up to 32) is
+// timed and compared bit for bit with torch.mm, the fastest equal one is kept; none equal, or a shape not calibrated while a graph is being
 // captured: torch.mm. The choice of algorithm may vary with timing noise; the output bits cannot (they equal torch.mm's).
 namespace {
 struct CPlan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; std::vector<cublasLtMatmulHeuristicResult_t> cands; int chosen; };
@@ -289,15 +291,16 @@ torch::Tensor cgemm(torch::Tensor w, torch::Tensor y, torch::Tensor out) {
   return out;
 }
 
-// ===================================================================================== fused tail (default on: inference, and training with u saved)
-// out = x + bf16(bf16(sigmoid(G) o O)^T Wo^T) in one pass over the planes: the gate (gate_u_k's arithmetic, u rounded to bf16) is formed in
-// shared memory and feeds mma.sync m16n8k16 straight away, so u (K x L L bf16: written by gate_u, read by the out-projection) never exists.
-// The product is rounded to bf16 and then x is added (the double rounding of torch.addmm's nvjet kernel, so the epilogue is the same); the
-// fp32 accumulation runs over the K = 2 Dh channels of one thread's k16 steps in order; the outputs equal the unfused tail's bits (tests/gpu/test_bidir_triattn_h100.py).
-// With U given (training) the kernel also writes u = bf16(sigmoid(G) o O) [K, L L] (what gate_u wrote), saved for the backward.
-// One CTA = 128 tokens x all 128 pair channels, 8 warps x 16 tokens; Wo resident in smem, the planes streamed 16 channels at a time
-// through a 4-deep cp.async ring: every thread forms u for the unit it loaded itself (no barrier for the data to arrive), one barrier per chunk
-// (before the MMAs read u), the slot refilled is the one consumed one chunk ago. Needs d_pair == 128, K in {128, 256}, L L % 128 == 0.
+// ===================================================================================== fused tail (default on: inference, and training
+// with u saved) out = x + bf16(bf16(sigmoid(G) o O)^T Wo^T) in one pass over the planes: the gate (gate_u_k's arithmetic, u rounded to
+// bf16) is formed in shared memory and feeds mma.sync m16n8k16 straight away, so u (K x L L bf16: written by gate_u, read by the
+// out-projection) never exists. The product is rounded to bf16 and then x is added (the double rounding of torch.addmm's nvjet kernel, so
+// the epilogue is the same); the fp32 accumulation runs over the K = 2 Dh channels of one thread's k16 steps in order; the outputs equal
+// the unfused tail's bits (tests/gpu/test_bidir_triattn_h100.py). With U given (training) the kernel also writes u = bf16(sigmoid(G) o O)
+// [K, L L] (what gate_u wrote), saved for the backward. One CTA = 128 tokens x all 128 pair channels, 8 warps x 16 tokens; Wo resident in
+// smem, the planes streamed 16 channels at a time through a 4-deep cp.async ring: every thread forms u for the unit it loaded itself (no
+// barrier for the data to arrive), one barrier per chunk (before the MMAs read u), the slot refilled is the one consumed one chunk ago.
+// Needs d_pair == 128, K in {128, 256}, L L % 128 == 0.
 namespace tl {
 constexpr int TM = 128, KC = 32, SP = 136;
 __device__ __forceinline__ void cp16(void* s, const void* g) {
@@ -445,16 +448,17 @@ torch::Tensor tail(torch::Tensor g, torch::Tensor o, torch::Tensor wo, torch::Te
 }
 
 // ===================================================================================== fused du GEMM + gate backward (training)
-// du = Wo^T dy^T ([K, L L], rounded to bf16: torch.mm(wo.t(), dy.t())) and gate_bwd_k's elementwise pass in one kernel: du never goes to memory.
-// One CTA = 64 tokens x all K gate channels: the GEMM runs on mma.sync (k16 steps over the 128 pair channels in order, the arithmetic of the
-// fused tail, which equals the cuBLAS bits), each warp owns K / 8 channels; the bf16 du goes through a per-warp smem staging so that
-// the planes g, o, do, dg are read / written in 128-byte row segments (16-byte units). Wo resident in smem, the dy
+// du = Wo^T dy^T ([K, L L], rounded to bf16: torch.mm(wo.t(), dy.t())) and gate_bwd_k's elementwise pass in one kernel: du never goes to
+// memory. One CTA = 64 tokens x all K gate channels: the GEMM runs on mma.sync (k16 steps over the 128 pair channels in order, the
+// arithmetic of the fused tail, which equals the cuBLAS bits), each warp owns K / 8 channels; the bf16 du goes through a per-warp smem
+// staging so that the planes g, o, do, dg are read / written in 128-byte row segments (16-byte units). Wo resident in smem, the dy
 // tile double-buffered by cp.async. Needs d_pair == 128, K in {128, 256}, L L % 64 == 0.
 template <int K>
 __global__ void __launch_bounds__(256, 2) gate_bwd_fused_k(const bf16* __restrict__ DY, const bf16* __restrict__ Wo, const bf16* __restrict__ G, const bf16* __restrict__ O,
                                                  bf16* __restrict__ dout, bf16* __restrict__ dg, long LL, long ldg, long ldo, long lddg) {
   using namespace tl;
-  constexpr int TMB = 64, SD = 136, WS = K + 8, MT = K / 128, WR = K / 8, BUF = 9216;  // BUF: one dy buffer (elements) >= 64 x 136, 8 x 16 x 72
+  constexpr int TMB = 64, SD = 136, WS = K + 8, MT = K / 128, WR = K / 8, BUF = 9216;  // BUF: one dy buffer (elements)
+                                                                                       // >= 64 x 136, 8 x 16 x 72
   extern __shared__ __align__(16) unsigned char smraw[];
   bf16* sWo = reinterpret_cast<bf16*>(smraw);  // [128 c][WS]
   bf16* sDy = sWo + 128 * WS;                  // 2 x BUF: [TMB tokens][SD] each

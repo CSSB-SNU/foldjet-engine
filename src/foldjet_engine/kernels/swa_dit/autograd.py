@@ -7,6 +7,7 @@ opaque ops (``kernels._compile``); Dynamo traces through this Function and stops
 Differentiable inputs: ``q``, ``mod`` (the hoisted modulation -- its gradient flows on to the conditioning and the adaLN
 weight through ``swa_dit_hoist_modulation``) and the five block weights. cos / sin / seqused get no gradient.
 """
+# history: docs/version_history/kernels.swa_dit.autograd.md
 
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ class SWADiTBlockFunction(torch.autograd.Function):
             and q.is_cuda
             and torch.cuda.get_device_capability(q.device) == (10, 0)
         ):
-            # B200 (2026-11-17): the bf16 forms as views of one cast buffer (two launches; the sm_100a stages then read [Wqkv; Wg] and the
+            # B200: the bf16 forms as views of one cast buffer (two launches; the sm_100a stages then read [Wqkv; Wg] and the
             # backward's transposes without per-weight copies: cuda/sm100.master_pack)
             from foldjet_engine.kernels.swa_dit.cuda.sm100 import master_pack
 
@@ -71,7 +72,8 @@ class SWADiTBlockFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         B, half_window, portable = ctx.meta
-        grads = swa_dit_block_bwd(dy.contiguous(), *ctx.saved_tensors[:-5], B, half_window, FP32_EPS, portable)  # pyright: ignore[reportCallIssue]  -- the saved tensors (save_for_backward above, without the 5 raw weights) are exactly the leading parameters
+        # the saved tensors (save_for_backward above, without the 5 raw weights) are exactly the leading parameters
+        grads = swa_dit_block_bwd(dy.contiguous(), *ctx.saved_tensors[:-5], B, half_window, FP32_EPS, portable)  # pyright: ignore[reportCallIssue]
         dq, dmod, *dw = grads
         if ctx.native_h100:
             dwqkv, dwg, dwo, dwu, dwd = native_h100_cast(dw, list(ctx.saved_tensors[-5:]))

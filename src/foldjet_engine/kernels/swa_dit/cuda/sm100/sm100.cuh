@@ -21,8 +21,9 @@ DEVI float bf16hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 DEVI float2 h2f2(uint32_t v) { float2 r; asm("{ .reg .f16 l, h; mov.b32 {l, h}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h; }" : "=f"(r.x), "=f"(r.y) : "r"(v)); return r; }
 // math::sigmoid of the Anthropic kit, exactly as the sm_90a kernels evaluate it: rcp.approx(1 + ex2.approx(-a log2 e))
 // 2^x on the FMA pipe (no MUFU): x = n + f with n = round(x), f in [-0.5, 0.5], 2^f by a degree-6 fit (max relative error 1.9e-9
-// before rounding; measured 7.9e-8 in fp32 against ex2.approx's 1.4e-7), exponent added in the integer domain. x is clamped to [-125, 125], where 1 + 2^x and its
-// reciprocal behave exactly as with ex2.approx.ftz for the sigmoid (both ends round to 1 or to a value below bf16 resolution).
+// before rounding; measured 7.9e-8 in fp32 against ex2.approx's 1.4e-7), exponent added in the integer domain. x is clamped to [-125, 125],
+// where 1 + 2^x and its reciprocal behave exactly as with ex2.approx.ftz for the sigmoid (both ends round to 1 or to a value below bf16
+// resolution).
 DEVI float ex2_poly(float x) {
   x = fminf(fmaxf(x, -125.f), 125.f);
   const float j = __fadd_rn(x, 12582912.f);                  // 1.5 * 2^23: round(x) lands in the low mantissa bits
@@ -35,8 +36,8 @@ DEVI float ex2_poly(float x) {
   p = fmaf(p, f, 1.0f);
   return __int_as_float(__float_as_int(p) + (__float_as_int(j) << 23));
 }
-// 1/d on the FMA pipe: bit-trick seed (relative error <= ~12 %) three Newton steps r <- r (2 - d r) (error squares each step) and a residual correction, for
-// the sigmoid's denominator d = 1 + 2^x in [1, 2^125]
+// 1/d on the FMA pipe: bit-trick seed (relative error <= ~12 %) three Newton steps r <- r (2 - d r) (error squares each step) and a
+// residual correction, for the sigmoid's denominator d = 1 + 2^x in [1, 2^125]
 DEVI float rcp_nr(float d) {
   float r = __int_as_float(0x7EF311C3 - __float_as_int(d));
   r = r * fmaf(-d, r, 2.f);
@@ -140,8 +141,9 @@ DEVI bool elect_one() {
 DEVI void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 // PDL_EARLY = 1 (default): launch_dependents at the top, so the dependent kernel may launch as soon as every CTA of this kernel has
 // started. PDL_EARLY = 0 drops the trigger: the dependent launches when this kernel's CTAs exit. ffn_fwd2_a1 (A = 1 - 3) is built with 0
-// (and qkvg_fwd2_a1, which is faster that way): with the early trigger a captured graph of the forward chain hung after a few dozen replays (per-sample conditioning, 48 rows,
-// ragged seqused) -- the instruction itself, not the code around it (an empty compiler barrier in its place does not hang).
+// (and qkvg_fwd2_a1, which is faster that way): with the early trigger a captured graph of the forward chain hung after a few dozen replays
+// (per-sample conditioning, 48 rows, ragged seqused) -- the instruction itself, not the code around it (an empty compiler barrier in its
+// place does not hang).
 #ifndef PDL_EARLY
 #define PDL_EARLY 1
 #endif

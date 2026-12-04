@@ -354,9 +354,10 @@ __global__ void __launch_bounds__(WPB * 32, 2) gate_bwd_k(const float* __restric
 }
 
 
-// gate_bwd_k with DO written head-major with the samples minor, [nh, L, W/nh, A] (the layout the Hopper fp32 dV / dP batched GEMMs read: dO^T_h =
-// [(d, a), l] is its transpose, no permute copy). A block is the 8 samples a0 .. a0 + 7 of ONE token l: the warps stage their rows in shared memory
-// and the block writes 8 consecutive samples of each channel as two float4 (one 32-byte sector), so the transposing store is coalesced.
+// gate_bwd_k with DO written head-major with the samples minor, [nh, L, W/nh, A] (the layout the Hopper fp32 dV / dP batched GEMMs read:
+// dO^T_h = [(d, a), l] is its transpose, no permute copy). A block is the 8 samples a0 .. a0 + 7 of ONE token l: the warps stage their rows
+// in shared memory and the block writes 8 consecutive samples of each channel as two float4 (one 32-byte sector), so the transposing store
+// is coalesced.
 template <int NCH>
 __global__ void __launch_bounds__(WPB * 32, 2) gate_bwd_fold_k(const float* __restrict__ DA, const float* __restrict__ AO,
     const float* __restrict__ G, float* __restrict__ DO, float* __restrict__ DG, float* __restrict__ DD, int L, int A, long gstride,
@@ -478,7 +479,8 @@ __global__ void __launch_bounds__(256, 2) softmax_rows_k(const float* __restrict
 }
 
 // Rows past the 3072 keys a warp keeps in registers (softmax_rows_k<24>): two passes over the row -- an online max / sum (a running maximum
-// rescales the lane's sum; the lanes combine at the end), then the weights; the row is read twice from L2, no register holds it. Same masking.
+// rescales the lane's sum; the lanes combine at the end), then the weights;
+// the row is read twice from L2, no register holds it. Same masking.
 __global__ void __launch_bounds__(256) softmax_rows_long_k(const float* __restrict__ BIAS, float* P, const bool* __restrict__ MASK, long R, int L) {
   const long row = (long)blockIdx.x * 8 + threadIdx.x / 32;
   const int lane = threadIdx.x % 32, nch = L / 4;
@@ -576,8 +578,8 @@ __device__ __forceinline__ void softmax_row2(const float* __restrict__ b0, const
 
 // softmax_rows that also writes P^T: a block takes SR = 16 query rows of one head (two per warp, softmax_row2), keeps them in shared
 // memory (row pitch L + 4 floats: 16-byte row stores without conflicts, the column gathers of the transpose at most 2-way) and
-// writes the [L keys x 16 queries] tile of P^T, 16 bytes (four queries) per thread store, 64 contiguous bytes per key. (32 rows per block, four per warp one at a time:
-// 58 us at L768 for 113 MB, latency-bound with 1.3 waves of 98 KB blocks.)
+// writes the [L keys x 16 queries] tile of P^T, 16 bytes (four queries) per thread store, 64 contiguous bytes per key. (32 rows per block,
+// four per warp one at a time: 58 us at L768 for 113 MB, latency-bound with 1.3 waves of 98 KB blocks.)
 constexpr int SR = 16;
 template <int CPL>
 __global__ void __launch_bounds__(256, 2) softmax_t_k(const float* __restrict__ BIAS, float* P, float* __restrict__ PT,
@@ -887,13 +889,14 @@ __global__ void __launch_bounds__(256, 2) pair_bias_tc_k(const float* __restrict
 }
 
 constexpr bool kLogitsFast = true;   // logits_tc_k: bf16 rows whose |mean| <= std / 2 take the two-product path (see the kernel)
-// ---- the EXACT-class fp32 pair-bias LOGITS of the inference hoist (user rule 2026-11-19), one pass, pair rows bf16 or fp32, width 128 / 256 --------------
-// logits[h, r] = sum_c W'[h, c] LN0(x[r])[c] for the 16 heads of one block: the LN0 in fp32 (two exact passes), the products on mma.sync m16n8k8
-// TF32 with the split fp32 operands (all four hi / lo products, a fresh fp32 partial per k-step added in round-to-nearest fp32: error below that of the FMA-pipe
-// GEMM it replaces, measured against fp64; the LN0 rows are never stored). Pair rows of type XT (bf16 / fp32).
-// A thread owns 8 consecutive columns of its row per 32-column chunk j (columns 32 j + 8 q .. + 7: one 16-byte bf16 load, two fp32 ones; the four
-// lanes of a row read 64 / 128 contiguous bytes). k-step (j, s) takes the slots k = q -> column 32 j + 8 q + 2 s and k = q + 4 -> + 1 (the weight
-// fragments use the same map: the reduction order is free), so the 8 values a thread holds feed 4 k-steps and every pair element is read once.
+// ---- the EXACT-class fp32 pair-bias LOGITS of the inference hoist (user rule), one pass, pair rows bf16 or fp32, width 128 / 256 --------
+// logits[h, r] = sum_c W'[h, c] LN0(x[r])[c] for the 16 heads of one block: the LN0 in fp32 (two exact passes), the products on mma.sync
+// m16n8k8 TF32 with the split fp32 operands (all four hi / lo products, a fresh fp32 partial per k-step added in round-to-nearest fp32:
+// error below that of the FMA-pipe GEMM it replaces, measured against fp64; the LN0 rows are never stored). Pair rows of type XT (bf16 /
+// fp32). A thread owns 8 consecutive columns of its row per 32-column chunk j (columns 32 j + 8 q .. + 7: one 16-byte bf16 load, two fp32
+// ones; the four lanes of a row read 64 / 128 contiguous bytes). k-step (j, s) takes the slots k = q -> column 32 j + 8 q + 2 s and k = q +
+// 4 -> + 1 (the weight fragments use the same map: the reduction order is free), so the 8 values a thread holds feed 4 k-steps and every
+// pair element is read once.
 template <typename XT> struct Chunk8;
 template <> struct Chunk8<__nv_bfloat16> {
   uint4 w;
@@ -919,7 +922,8 @@ template <int CP, typename XT, int MB, bool HD = true>
 __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z, const float* __restrict__ WF, float* __restrict__ LG, float2* __restrict__ PST, long R, float eps) {
   static_assert(CP == 128 || CP == 256, "pair width 128 or 256");
   constexpr int NT = 2, KS = CP / 8, NC = CP / 32;
-  constexpr bool HOLD = HD && (sizeof(XT) == 2 || CP == 128);   // the row chunks stay in registers between the passes (fp32 at 256 would need 128 of them)
+  constexpr bool HOLD = HD && (sizeof(XT) == 2 || CP == 128);   // the row chunks stay in registers between the
+                                                                // passes (fp32 at 256 would need 128 of them)
   extern __shared__ uint4 pbw_[];
   uint4 (*bw)[NT][32] = reinterpret_cast<uint4 (*)[NT][32]>(pbw_);
   __shared__ float wsum_[16];
@@ -976,8 +980,9 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
     for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
     bool fastp = false;
     if constexpr (kLogitsFast && sizeof(XT) == 2 && HOLD) {
-      // bf16 rows are exact TF32 operands: logits = rs (sum_c W'_c x_c - mean sum_c W'_c), two products per k-step (x exact; W' hi / lo). The cancellation of the
-      // mean term is harmless while |mean| <= std / 2; otherwise the warp's tile takes the LN0-first path below (exact LN0 values, four products).
+      // bf16 rows are exact TF32 operands: logits = rs (sum_c W'_c x_c - mean sum_c W'_c), two products per k-step (x exact; W' hi / lo).
+      // The cancellation of the mean term is harmless while |mean| <= std / 2; otherwise the warp's tile takes the LN0-first path below
+      // (exact LN0 values, four products).
       const float c0v = mean[0] * rs[0], c1v = mean[1] * rs[1];
       fastp = __all_sync(0xffffffffu, c0v * c0v <= 0.25f && c1v * c1v <= 0.25f);
       if (fastp) {
@@ -1032,12 +1037,14 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
       {
         Chunk8<XT> c0, c1;
         if constexpr (HOLD) { c0 = u[0][j]; c1 = u[1][j]; } else { c0.reload(zr[0] + 32 * j); c1.reload(zr[1] + 32 * j); }
-        c0.fence(); c1.fence();   // no conversion of a later chunk before the previous chunk's products (hoisted, the 128 converted values spilled)
+        c0.fence(); c1.fence();   // no conversion of a later chunk before the previous chunk's
+                                  // products (hoisted, the 128 converted values spilled)
         c0.get(v0); c1.get(v1);
       }
 #pragma unroll
       for (int sp = 0; sp < 2; ++sp) {
-        // two k-steps at once: 4 independent product chains (2 head tiles x 2 k-steps) in flight: the mma results are not waited for before the next chain issues
+        // two k-steps at once: 4 independent product chains (2 head tiles x 2 k-steps)
+        // in flight: the mma results are not waited for before the next chain issues
         uint32_t ah[2][4], al[2][4];
 #pragma unroll
         for (int u2 = 0; u2 < 2; ++u2) {
@@ -1050,11 +1057,12 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
 #pragma unroll
         for (int u2 = 0; u2 < 2; ++u2)
 #pragma unroll
-          for (int t = 0; t < NT; ++t)   // read where it is used (volatile): hoisted, the weight fragments of a row tile spilled at 256 channels
+          for (int t = 0; t < NT; ++t)   // read where it is used (volatile): hoisted, the weight
+                                         // fragments of a row tile spilled at 256 channels
             asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[u2][t].x), "=r"(b[u2][t].y), "=r"(b[u2][t].z), "=r"(b[u2][t].w)
                          : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&bw[4 * j + 2 * sp + u2][t][lane]))));
-        // the four split products of a k-step (smallest first) form a fresh partial d, added to the running sum in IEEE fp32 (round to nearest): the tensor
-        // core's own accumulation truncates, and over 32 k-steps that bias was 2-3x the FMA path's error
+        // the four split products of a k-step (smallest first) form a fresh partial d, added to the running sum in IEEE fp32 (round to
+        // nearest): the tensor core's own accumulation truncates, and over 32 k-steps that bias was 2-3x the FMA path's error
         float d[2][NT][4];
 #pragma unroll
         for (int u2 = 0; u2 < 2; ++u2)
@@ -1089,14 +1097,16 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
   }
 }
 
-// ---- the EXACT-class fp32 hoist BACKWARD of one block (16 heads) on error-compensated TF32 mma, one pass over the pair rows -------------------------------------
-// d LN0 = dbias^T W' (M = 16 rows, K = 16 heads, N = channels), the LN0 backward (dx = rstd (d - mean(d) - y mean(d y))) and dW' = dbias Y (M = 16 heads, K = 16
-// rows, N = channels) for width CP = 128 / 256: replaces dln_bwd_kernel + dwf_kernel (FMA pipe, 2 passes) and, at 256, ln0_bwd_rows + three cuBLAS fp32 FMA GEMMs.
-// Every product is the four-term split (hi / lo of both operands, smallest first) into a fresh fp32 partial per k-step, added in round-to-nearest fp32.
-// A PAIR of warps (adjacent, one named barrier each) takes a tile of 16 rows: warp h of the pair owns the channels [h CP / 2, (h + 1) CP / 2) -- its n-tiles of d LN0, its
-// dW' accumulators (16 x CP / 2) and its shared Y tile -- and the four row sums (mean, variance, sum d, sum d y) are added across the pair through shared memory; the
-// registers of a warp halve, so twice the warps fit an SM. Pairs deal themselves tiles round robin (fixed order, no atomics: bitwise repeatable). PART [warps, 16, CP / 2]:
-// per-warp dW' of its channel half (the caller sums the pairs' partials per half, in a fixed order). The row statistics are recomputed (two exact passes over the row).
+// ---- the EXACT-class fp32 hoist BACKWARD of one block (16 heads) on error-compensated TF32 mma, one pass over the pair rows -------------
+// d LN0 = dbias^T W' (M = 16 rows, K = 16 heads, N = channels), the LN0 backward (dx = rstd (d - mean(d) - y mean(d y))) and dW' = dbias Y
+// (M = 16 heads, K = 16 rows, N = channels) for width CP = 128 / 256: replaces dln_bwd_kernel + dwf_kernel (FMA pipe, 2 passes) and, at
+// 256, ln0_bwd_rows + three cuBLAS fp32 FMA GEMMs. Every product is the four-term split (hi / lo of both operands, smallest first) into a
+// fresh fp32 partial per k-step, added in round-to-nearest fp32. A PAIR of warps (adjacent, one named barrier each) takes a tile of 16
+// rows: warp h of the pair owns the channels [h CP / 2, (h + 1) CP / 2) -- its n-tiles of d LN0, its dW' accumulators (16 x CP / 2) and its
+// shared Y tile -- and the four row sums (mean, variance, sum d, sum d y) are added across the pair through shared memory; the registers of
+// a warp halve, so twice the warps fit an SM. Pairs deal themselves tiles round robin (fixed order, no atomics: bitwise repeatable). PART
+// [warps, 16, CP / 2]: per-warp dW' of its channel half (the caller sums the pairs' partials per
+// half, in a fixed order). The row statistics are recomputed (two exact passes over the row).
 template <int CP, typename XT, typename OT, int MB>
 __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__ X, const float* __restrict__ DB, long dbs, const float* __restrict__ WF,
     OT* __restrict__ DX, float* __restrict__ PART, long R, float eps) {
@@ -1146,7 +1156,8 @@ __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__
       const float v[4] = {dbt[(8 * ks + q) * DBP + g], dbt[(8 * ks + q) * DBP + g + 8], dbt[(8 * ks + q + 4) * DBP + g], dbt[(8 * ks + q + 4) * DBP + g + 8]};
       split_a<3>(v, ah[ks], al[ks]);
     }
-    // this warp's channel half of the 16 rows, coalesced 16-byte loads, converted to fp32 into its shared tile (the same tile later holds Y)
+    // this warp's channel half of the 16 rows, coalesced 16-byte loads,
+    // converted to fp32 into its shared tile (the same tile later holds Y)
     {
       constexpr int E = 16 / (int)sizeof(XT), VPR = CH / E;
 #pragma unroll
@@ -1192,7 +1203,8 @@ __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__
     xchg2(rs, z, 1, par, false);
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) rs[hr] = rsqrtf(rs[hr] * (1.f / CP) + eps);
-    // d LN0 of the n-tiles nt0, nt0 + 1 of this half (4 values each: rows g, g + 8, channels 8 nt + 2 q + {0, 1}); 4 independent product chains in flight
+    // d LN0 of the n-tiles nt0, nt0 + 1 of this half (4 values each: rows g, g +
+    // 8, channels 8 nt + 2 q + {0, 1}); 4 independent product chains in flight
     float cs[NTH][4];
     float sa[2] = {0.f, 0.f}, sb[2] = {0.f, 0.f};   // sum d, sum d y per row (hr)
 #pragma unroll
@@ -1362,7 +1374,8 @@ __global__ void __launch_bounds__(256, 2) pair_bias_bwd_tc_k(const float* __rest
       cp_async16(s_base + 2 * C::ZS + b * C::DS + (h * DP + 4 * c) * 4, DB + (long)h * R + b0 + 4 * c);
     }
   };
-  for (int i = threadIdx.x; i < NK * (CP / 8) * 32; i += blockDim.x) {    // B = Wf [heads (k) x channels (n)]: b0 (head 8 ks + q, channel 8 j + g)
+  for (int i = threadIdx.x; i < NK * (CP / 8) * 32; i += blockDim.x) {    // B = Wf [heads (k) x channels (n)]:
+                                                                          // b0 (head 8 ks + q, channel 8 j + g)
     const int l = i % 32, j = (i / 32) % (CP / 8), ks = i / (32 * (CP / 8)), k = 8 * ks + l % 4, c = 8 * j + l / 4;
     bw[ks][j][l] = split2(k < NH ? WF[k * CP + c] : 0.f, k + 4 < NH ? WF[(k + 4) * CP + c] : 0.f);
   }
@@ -1860,7 +1873,8 @@ template <int PWD> bool pb_fwd_attr() {
 #undef PF_ATTR
   return ok;
 }
-// one launch of the TF32 pair bias kernel (``pair_bias_tc`` / ``pair_bias_tok``): persistent warps, the weight fragments in dynamic shared memory
+// one launch of the TF32 pair bias kernel (``pair_bias_tc`` / ``pair_bias_tok``):
+// persistent warps, the weight fragments in dynamic shared memory
 void pb_fwd_launch(const at::Tensor& z, const at::Tensor& wf, float* out, float2* pst, int64_t R, int64_t nh, int64_t cp, int64_t terms, double eps,
                    const bool* mask, int64_t L, bool perm, double neg) {
   static bool attr = pb_fwd_attr<128>() && pb_fwd_attr<256>();
@@ -1884,7 +1898,8 @@ void pair_bias_tc(at::Tensor z, at::Tensor wf, at::Tensor bias, at::Tensor pst, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// lg [16, R] fp32 <- the 16 heads' exact-class logits of the pair rows z [R, 128 | 256] (bf16 or fp32) and W' [16, width] fp32 (``logits_tc_k``)
+// lg [16, R] fp32 <- the 16 heads' exact-class logits of the pair rows z
+// [R, 128 | 256] (bf16 or fp32) and W' [16, width] fp32 (``logits_tc_k``)
 template <int CP, typename XT, int MB, bool HD> void logits_tc_launch(const at::Tensor& z, const at::Tensor& wf, at::Tensor& lg, float2* pst, double eps) {
   const int64_t R = z.size(0);
   constexpr size_t smem = (size_t)(CP / 8) * 2 * 32 * 16;
@@ -1912,7 +1927,8 @@ void logits_tc(at::Tensor z, at::Tensor wf, at::Tensor lg, double eps, int64_t m
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the TF32-split hoist backward of one block (16 heads), see hoist_bwd_tc_k: x [R, CP] bf16 / fp32, dbias [16, R] (row stride dbs), W' [16, CP] fp32 -> dx (x's dtype), PART [>= warps, 16, CP]; returns the warps used
+// the TF32-split hoist backward of one block (16 heads), see hoist_bwd_tc_k: x [R, CP] bf16 / fp32, dbias [16,
+// R] (row stride dbs), W' [16, CP] fp32 -> dx (x's dtype), PART [>= warps, 16, CP]; returns the warps used
 template <int CP, typename XT, int MB> int64_t hoist_bwd_tc_launch(const at::Tensor& x, const at::Tensor& db, const at::Tensor& wf, at::Tensor& dx, at::Tensor& part, double eps) {
   const int64_t R = x.size(0);
   constexpr size_t smem = (size_t)2 * (CP / 8) * 32 * 16 + (size_t)8 * 16 * (CP / 2 + 8) * 4 + (size_t)8 * 16 * (CP / 2 + 8) * sizeof(XT) + (size_t)8 * 16 * 24 * 4;

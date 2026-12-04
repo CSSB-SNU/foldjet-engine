@@ -30,6 +30,8 @@ TF32 inside the mma, fp32 accumulation and softmax -- what the Triton kernel doe
 caller's ``allow_tf32``.
 """
 
+# history: docs/version_history/kernels.integrations.augattn_sm80.md
+
 from __future__ import annotations
 
 import functools
@@ -50,7 +52,8 @@ from foldjet_engine.kernels._nvcc import build_failed
 BF = torch.bfloat16
 F32 = torch.float32
 EPS = 1e-5
-#: a masked or padded key's bias in natural units (bf16 -9984; the core's raw units multiply it by sqrt(hd)): its weight is 2^(-9984 log2 e + ...) = 0 in fp32 for
+#: a masked or padded key's bias in natural units (bf16 -9984; the core's raw units multiply it by sqrt(hd)): its weight is 2^(-9984 log2 e
+#: + ...) = 0 in fp32 for
 #: every row with a valid key
 MASKED = -1e4
 _ATOM = (4, 32, 16)  # (heads, head dim, pair channels) of the fused pair bias
@@ -228,7 +231,8 @@ def _fused_params_ok(module, dt: torch.dtype = BF) -> bool:
     )
 
 
-# ---------------------------------------------------------------------------------------------------------------------------------- the fused op
+# ---------------------------------------------------------------------------------------------------------------------------------- the
+# fused op
 # staging: the module's [A, B, L, c] streams -> b-major [B A Lp, c] rows (zero rows after L): a view when B == 1 and L is a multiple of 128
 def _stage(t: torch.Tensor, batch: int, padded: int) -> torch.Tensor:
     a, _, length, c = t.shape
@@ -254,9 +258,11 @@ def _penalties(kmask: torch.Tensor, a: int, batch: int, length: int, padded: int
 
 
 _PACKS: dict = _capture.weight_cache("augattn_sm80.packs")
-#: (pair tensor, pair-norm / bias weights, key mask) -> the token-width pair bias [1, H, Lp, Lp] of an inference call: every step of a sampler reads the same one
+#: (pair tensor, pair-norm / bias weights, key mask) -> the token-width pair bias [1, H, Lp, Lp] of an inference call: every step of a
+#: sampler reads the same one
 _TOKEN_BIAS: dict = _capture.weight_cache("augattn_sm80.token_bias")
-#: a hoisted bias larger than this stays recomputed per call (OpenDDE's 3968 structural tokens: 24 blocks x 0.5 GiB); 2,048 tokens x 16 heads in bf16 is 128 MiB
+#: a hoisted bias larger than this stays recomputed per call (OpenDDE's 3968 structural tokens: 24 blocks x 0.5 GiB); 2,048 tokens x 16
+#: heads in bf16 is 128 MiB
 TOKEN_BIAS_HOIST_MAX_BYTES = 192 << 20
 
 
@@ -278,7 +284,7 @@ def _hoist_token_bias(save: bool, batch: int, mask_kind: int, heads: int, padded
         and not (torch.is_grad_enabled() and pair.requires_grad)
         and heads * padded * padded * dt.itemsize <= TOKEN_BIAS_HOIST_MAX_BYTES
         and os.environ.get("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1") != "0"
-        and _devcap(pair.device) in ((8, 0), (12, 0))  # A100 and RTX 5090 (same sources, sm_120a; 5090 measured 2026-11-23: cuda:5090_sm120 bumped)
+        and _devcap(pair.device) in ((8, 0), (12, 0))  # A100 and RTX 5090 (same sources, sm_120a)
     )
 
 
@@ -460,7 +466,8 @@ def _fwd(
     out_params = params[5:8]
     if save or all(p.dtype is dt for p in out_params):
         wo, ws, bs = (p.to(dt) for p in out_params)  # no copies for bf16 parameters (the autograd function hands cast ones for fp32)
-    else:  # an inference call over fp32 master weights: the three casts once per parameter version (a sampler calls the block at every step)
+    # an inference call over fp32 master weights: the three casts once per parameter version (a sampler calls the block at every step)
+    else:
         wo, ws, bs = _capture.param_forms(("augattn_sm80.out", dt), out_params, lambda: tuple(p.to(dt) for p in out_params))
     pack = _pack(params, heads, dt, save=save)
     wqkvg, bvec = pack[0], pack[1]
@@ -524,7 +531,8 @@ def _fwd(
     if bias_in is not None:
         bias = bias_in
     elif _hoist_token_bias(save, batch, mask_kind, heads, padded, dt, pair):
-        # a sampler calls the block with the SAME pair at every step (the pair bias is step-invariant): one bias per (pair, weights, key mask)
+        # a sampler calls the block with the SAME pair at every step (the pair bias is step-invariant): one bias per (pair, weights, key
+        # mask)
         def make_bias() -> torch.Tensor:
             out = torch.empty(1, heads, padded, padded, device=dev, dtype=dt)
             _bias_into(out[0], pair[0], pack, heads, hd, length, padded, cast(torch.Tensor, kmask)[0] if mask_kind == 1 else None)
@@ -553,11 +561,13 @@ def _fwd(
                 cast(torch.Tensor, kmask)[b] if mask_kind == 1 else None,
             )
     if extra is not None:
-        # the bias is in the core's raw units (bf16: natural x sqrt(hd); fp32: natural); the sum in fp32, rounded once. Masked keys stay at the fill.
+        # the bias is in the core's raw units (bf16: natural x sqrt(hd); fp32: natural); the sum in fp32, rounded once. Masked keys stay at
+        # the fill.
         if shared_bias:
             bias = bias.clone()
         view = bias[:, :, :length, :length]
-        view.add_(extra.float() * (1.0 if f32 else math.sqrt(hd)))  # one pass; extra broadcasts over B and H ([1, 1, L, L]); bf16: one rounding
+        # one pass; extra broadcasts over B and H ([1, 1, L, L]); bf16: one rounding
+        view.add_(extra.float() * (1.0 if f32 else math.sqrt(hd)))
     kpen =_penalties(cast(torch.Tensor, kmask), a, batch, length, padded) if mask_kind == 2 else None
     # inference: the key tiles past each fold's (kind 2: each sample's) last attended key are skipped by the core, which reads the mask
     # (``kernels._key_len``; the same bits)
@@ -899,7 +909,8 @@ def _bwd(
     dcond = _ieee.torch_mm(dg2, ws)  # [M, dc]
     dws = _mm32(dg2.t(), cs)  # [d, dc]
     dbs = torch.sum(dg2, dim=0, dtype=f32)
-    # the pair bias's parameter gradients: d wf (the folded weight, natural units) -> d to_bias.weight = d wf x ln_pair.weight, d ln_pair.weight = sum_h d wf x to_bias.weight
+    # the pair bias's parameter gradients: d wf (the folded weight, natural units) -> d to_bias.weight = d wf x ln_pair.weight, d
+    # ln_pair.weight = sum_h d wf x to_bias.weight
     if kind == "apb":
         o_ = 2 * 384 + _apb().width(heads, 384)
         dw_sum = cast(torch.Tensor, acc)[o_ : o_ + heads * dp].view(heads, dp)
@@ -1085,18 +1096,22 @@ def _fused_update(module, x, cond, pair, mask, res, extra=None, g2_table=None, t
     )[0]
 
 
-# ================================================================================================================================ the whole op (projected attention)
-# ``ops.augmented_attention_pair_bias(q, k, v, bias, mask)`` -- the attention core on already-projected q / k / v [A, B, H, L, D] (head-major), a natural-unit pair bias [B, H, L, L]
-# and a key mask [A, B, L] (the registry's ``projected_attention`` rows): the same sm_80 core, with the layouts staged (token-major, head dim 24 run 32 wide with zero columns,
+# ================================================================================================================================ the whole
+# op (projected attention)
+# ``ops.augmented_attention_pair_bias(q, k, v, bias, mask)`` -- the attention core on already-projected q / k / v [A, B, H, L, D]
+# (head-major), a natural-unit pair bias [B, H, L, L]
+# and a key mask [A, B, L] (the registry's ``projected_attention`` rows): the same sm_80 core, with the layouts staged (token-major, head
+# dim 24 run 32 wide with zero columns,
 # L padded to 128, b-major) and the bias packed into the core's raw units in one CUDA pass.
 def _dpad(dim: int) -> int:
     return 32 if dim == 24 else dim
 
 
-#: The whole-op path stages q / k / v / the bias / the output around the core (layout copies, a bias pack); the Triton kernel reads the head-major tensors in place. Measured on the A100 (2026-10-04,
-#: ``bench.py target=augmented_attention``, the ``projected_attention`` rows): inference is 13-71 % slower than Triton at every registry size; training is faster from A * B * H * L^2 >= 2e6
-#: (16 x 768, A = 48: 1.3-1.95x) and at head dim 24 (1.1-1.6x), slower below that at head dim 48 (8 x 384, A = 1, L <= 384: 9-13 %).  So the path serves the calls that need gradients above
-#: that size and the Triton kernel keeps the rest.
+#: The whole-op path stages q / k / v / the bias / the output around the core (layout copies, a bias pack); the Triton kernel reads the
+#: head-major tensors in place. Measured on the A100 (``bench.py target=augmented_attention``, the ``projected_attention`` rows): inference
+#: is 13-71 % slower than Triton at every registry size; training is faster from A * B * H * L^2 >= 2e6 (16 x 768, A = 48: 1.3-1.95x) and at
+#: head dim 24 (1.1-1.6x), slower below that at head dim 48 (8 x 384, A = 1, L <= 384: 9-13 %). So the path serves the calls that need
+#: gradients above that size and the Triton kernel keeps the rest.
 _OPS_MIN_WORK = 2_000_000
 
 
@@ -1352,12 +1367,18 @@ def attention_ops(query, key, value, bias, mask):
     return _ops_fwd(query, key, value, bias, kmask, a, batch, length, heads, dim, kind, False)[0]
 
 
-# ================================================================================================================================== the opt-in pair-bias cache
-# A sampling loop calls a block with the SAME pair tensor and weights at every step, and at the atom width the pair-bias pass is a third of an inference call.  The cache is
-# explicit: ``cache_pair_bias(module, pair, mask)`` computes the bias into a buffer the module owns (the same buffer on every refresh: a CUDA graph that captured a call
-# keeps reading it), and a later no-grad call with the same tensors (data pointer, shape, strides, version of ``pair``, ``mask`` and the two weights) reads it instead of
-# recomputing.  Nothing is cached unless asked.  An in-place change of ``pair`` or a weight through PyTorch bumps its version and the call recomputes; a CUDA-graph
-# REPLAY does not run this code, so after changing the graph's static ``pair`` buffer the caller refreshes the cache (one eager ``cache_pair_bias``) before replaying.
+# ================================================================================================================================== the
+# opt-in pair-bias cache
+# A sampling loop calls a block with the SAME pair tensor and weights at every step, and at the atom width the pair-bias pass is a third of
+# an inference call.  The cache is
+# explicit: ``cache_pair_bias(module, pair, mask)`` computes the bias into a buffer the module owns (the same buffer on every refresh: a
+# CUDA graph that captured a call
+# keeps reading it), and a later no-grad call with the same tensors (data pointer, shape, strides, version of ``pair``, ``mask`` and the two
+# weights) reads it instead of
+# recomputing.  Nothing is cached unless asked.  An in-place change of ``pair`` or a weight through PyTorch bumps its version and the call
+# recomputes; a CUDA-graph
+# REPLAY does not run this code, so after changing the graph's static ``pair`` buffer the caller refreshes the cache (one eager
+# ``cache_pair_bias``) before replaying.
 _CACHE = _capture.instance_cache_attr("_augattn_sm80_pair_bias")
 
 
@@ -1436,7 +1457,8 @@ def _cached_bias(module, pair, mask):
     return _capture.hold(entry[1])  # a capture reads it: a later cache_pair_bias of another length must not free it under the graph
 
 
-# ================================================================================================================================ entry points
+# ================================================================================================================================ entry
+# points
 def _adaln(module, single, cond):
     """The block's AdaLN: the engine's sm_80 AdaLN kernels (``adaln_sm80``: rows kernels + the GEMM that follows the caller's TF32 setting) where they serve the call, else the module (PyTorch).
     ``AdaptiveLayerNorm`` has no backend of its own on the sm_80 cards: running ``module.ada_ln_in(...)`` here put an AdaLN of PyTorch ops (LN, two cuBLAS Linears, a sigmoid) in the middle of every CUDA token block."""
@@ -1444,7 +1466,8 @@ def _adaln(module, single, cond):
 
     ada = module.ada_ln_in
     dt = single.dtype
-    # bf16 activations under bf16 autocast (the master layout) reach the kernels too for the identity AdaLN (Chai-1): it has no backend of its own, its Linears would run in bf16 under autocast
+    # bf16 activations under bf16 autocast (the master layout) reach the kernels too for the identity AdaLN (Chai-1): it has no backend of
+    # its own, its Linears would run in bf16 under autocast
     # as the kernels' casts of the fp32 master weights do (the sigmoid AdaLN's module dispatches to adaln_sm80 itself under autocast)
     master_identity = dt is BF and adaln_sm80.is_identity(ada) and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == BF
     if dt in (torch.float32, BF) and (not torch.is_autocast_enabled() or master_identity):

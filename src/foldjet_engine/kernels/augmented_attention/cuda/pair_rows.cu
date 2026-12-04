@@ -1,8 +1,8 @@
 // fp32 pair -> bias pass of the token DiT's TF32 inference: bias[h, i, p] = sum_c Wf[h, c] LN(pair[i L + key])[c] for a 128- or 256-wide
 // fp32 pair and 16 heads (``pair_bias_rows32``, the only entry point; ``conditioned_transition/cuda/__init__.py`` calls it for the 256-wide
-// diffusion pair). Wf carries the LayerNorm weight, the head projection and log2 e; the bias is key-permuted for the TF32 core (position p of
-// each group of 8 holds key kperm(p)); a masked key gets ``neg``. A warp owns a row at a time (lane l: channels DP / 32 l ..), the heads'
-// dot products are warp reduce-scatter sums; CUDA cores only: the step is bound by the pair read.
+// diffusion pair). Wf carries the LayerNorm weight, the head projection and log2 e; the bias is key-permuted for the TF32 core (position p
+// of each group of 8 holds key kperm(p)); a masked key gets ``neg``. A warp owns a row at a time (lane l: channels DP / 32 l ..), the
+// heads' dot products are warp reduce-scatter sums; CUDA cores only: the step is bound by the pair read.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
@@ -72,9 +72,10 @@ void chk(const at::Tensor& t, at::ScalarType dt, const char* n) {
 }  // namespace
 
 
-// fp32 pair [L L, DP] (DP = 128 or 256), 16 heads: bias[h, i, p] (key-permuted for the TF32 core: position p of each group of 8 holds key kperm(p)) =
-// sum_c Wf[h, c] LN(pair[i L + key])[c], a masked key = neg. Wf (carries the LayerNorm weight, the head projection and log2 e) lives in shared memory;
-// a warp owns a row at a time (channels q * 128 + 4 lane ..), 32 rows' results are staged so the bias is written coalesced along the key.
+// fp32 pair [L L, DP] (DP = 128 or 256), 16 heads: bias[h, i, p] (key-permuted for the TF32 core: position p of each group of 8 holds key
+// kperm(p)) = sum_c Wf[h, c] LN(pair[i L + key])[c], a masked key = neg. Wf (carries the LayerNorm weight, the head projection and log2 e)
+// lives in shared memory; a warp owns a row at a time (channels q * 128 + 4 lane ..), 32 rows' results are staged so the bias is written
+// coalesced along the key.
 template <int DP, int NW>
 __global__ void __launch_bounds__(NW * 32) bias32_k(const float* __restrict__ Z, const float* __restrict__ W, const bool* __restrict__ MASK,
                                                 float* __restrict__ OUT, long R, int L, float eps, float neg) {

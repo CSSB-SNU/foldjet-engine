@@ -121,8 +121,8 @@ __global__ void __launch_bounds__(256) ln_fwd_k(const bf16* __restrict__ x, cons
   }
 }
 
-// sbias[b, h, i, j] = T(qkvb[(b, i, j), bias_col + h] / scale), -inf where mask[b, j] is false (T = bf16, or fp16 for the fp16 inference core:
-// finite values clamped to its range).  A block = 128 consecutive j of one (b, i)
+// sbias[b, h, i, j] = T(qkvb[(b, i, j), bias_col + h] / scale), -inf where mask[b, j] is false (T = bf16, or fp16 for the fp16 inference
+// core: finite values clamped to its range).  A block = 128 consecutive j of one (b, i)
 template <typename T>
 __global__ void __launch_bounds__(256) front_bias_k(const T* __restrict__ qkvb, const bool* __restrict__ mask, T* __restrict__ sbias,
                                                     long ld, int bias_col, int H, int L, float inv_scale) {
@@ -145,8 +145,8 @@ __global__ void __launch_bounds__(256) front_bias_k(const T* __restrict__ qkvb, 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // fp16 inference front of the unfused route, two of its three kernels in one: y = LN(x) (fp16, ln_fwd_k's arithmetic for C > 128: a warp a
 // row) and the head-major scaled / masked fp16 bias sbias = front_bias_k<__half>(y Wb^T).  y Wb^T runs on mma.sync m16n8k16 (fp16 in, fp32
-// accumulate, k ascending: the bits of the cuBLAS fp16 bias GEMM, checked against it on 75 M outputs per shape) from the y tile kept in shared
-// memory, so the bias GEMM's re-read of y (and its launch) go away.  A block = 128 consecutive j of one (b, i); L % 128 == 0.
+// accumulate, k ascending: the bits of the cuBLAS fp16 bias GEMM, checked against it on 75 M outputs per shape) from the y tile kept in
+// shared memory, so the bias GEMM's re-read of y (and its launch) go away.  A block = 128 consecutive j of one (b, i); L % 128 == 0.
 __global__ void __launch_bounds__(256, 2) ln_bias_fwd_k(const bf16* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bs,
                                                         __half* __restrict__ y, const __half* __restrict__ wb, const bool* __restrict__ mask,
                                                         __half* __restrict__ sbias, int C, float eps, int L, int tr, int H, int Hp, float inv_scale, int i_off, int write_y) {
@@ -214,7 +214,8 @@ __global__ void __launch_bounds__(256, 2) ln_bias_fwd_k(const bf16* __restrict__
       }
     }
   }
-  __syncwarp();   // a warp owns its 16 rows from the LayerNorm through the MMA: no block barrier, the warps drift apart and overlap their phases
+  __syncwarp();   // a warp owns its 16 rows from the LayerNorm through the MMA: no
+                  // block barrier, the warps drift apart and overlap their phases
   const int g8 = lane >> 2, t = lane & 3;
   const long bi = row0 / L;
   const int j0 = (int)(row0 - bi * L), b = (int)(bi / L), i = (int)(bi - (long)b * L) + i_off;
@@ -305,8 +306,8 @@ __global__ void __launch_bounds__(256) gate_bwd_in_k(const bf16* __restrict__ dy
   }
 }
 
-// do = du sigmoid(g) -> do [M, HD];  dg = du o sigmoid'(g) -> dall[:, g_col ...];  delta[b, i, h, j] = sum_c do o o (the core backward's Delta;
-// the 4 lanes of a head are consecutive threads)
+// do = du sigmoid(g) -> do [M, HD];  dg = du o sigmoid'(g) -> dall[:, g_col ...];  delta[b, i, h, j] = sum_c do o o (the core backward's
+// Delta; the 4 lanes of a head are consecutive threads)
 __global__ void __launch_bounds__(256) gate_bwd_out_k(const bf16* __restrict__ du, const bf16* __restrict__ qkvb, const bf16* __restrict__ o,
                                                       bf16* __restrict__ dout, bf16* __restrict__ dall, float* __restrict__ delta, long M, int HD,
                                                       long ld, int g_col, long ld_all, int H, int L) {
@@ -344,8 +345,8 @@ __global__ void __launch_bounds__(256) gate_bwd_out_k(const bf16* __restrict__ d
   }
 }
 
-// dall[:, 4 HD + h] <- bf16(dbias[b, h, i, j]) (zero for h >= H); the first 4 HD columns are written by the core backward and the gate backward.
-// One thread per 16 bytes of a row's bias block.
+// dall[:, 4 HD + h] <- bf16(dbias[b, h, i, j]) (zero for h >= H); the first 4 HD columns are written by the core backward and the gate
+// backward. One thread per 16 bytes of a row's bias block.
 __global__ void __launch_bounds__(256) assemble_k(const float* __restrict__ dbias, bf16* __restrict__ dall, long M, int HD, long ld, int H, int Hp,
                                                   int L) {
   const int nb = Hp >> 3;
@@ -480,7 +481,8 @@ torch::Tensor g_front_bias(torch::Tensor qkvb, torch::Tensor mask, int64_t B, in
   return sbias;
 }
 
-// x [M, C] bf16, wb [Hp, C] fp16 (the packed bias rows of the fp16 weights) -> (y fp16 [M, C], sbias fp16 [B, H, L, L]); C in (128, 512], C % 16 == 0
+// x [M, C] bf16, wb [Hp, C] fp16 (the packed bias rows of the fp16 weights)
+// -> (y fp16 [M, C], sbias fp16 [B, H, L, L]); C in (128, 512], C % 16 == 0
 std::vector<torch::Tensor> g_ln_bias_fwd(torch::Tensor x, torch::Tensor w, torch::Tensor b, torch::Tensor wb, torch::Tensor mask, double eps, int64_t L,
                                          bool trans, int64_t H, double scale) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() && x.scalar_type() == torch::kBFloat16, "x [M, C] bf16 contiguous");
@@ -503,8 +505,8 @@ std::vector<torch::Tensor> g_ln_bias_fwd(torch::Tensor x, torch::Tensor w, torch
   return {y, sbias};
 }
 
-// the row-blocked inference's bias pass: rows i0 .. i0 + M / L of ONE sample (x [M, C], M % L == 0) -> their heads of sbias [1, H, L, L] fp16
-// (preallocated, whole sample); y itself is not written (the blocks' LayerNorm comes again with the q | k | v | g GEMM)
+// the row-blocked inference's bias pass: rows i0 .. i0 + M / L of ONE sample (x [M, C], M % L == 0) -> their heads of sbias [1, H, L, L]
+// fp16 (preallocated, whole sample); y itself is not written (the blocks' LayerNorm comes again with the q | k | v | g GEMM)
 void g_ln_bias_blocks(torch::Tensor x, torch::Tensor w, torch::Tensor b, torch::Tensor wb, torch::Tensor mask, torch::Tensor sbias, int64_t i0, double eps,
                       int64_t L, int64_t H, double scale) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() && x.scalar_type() == torch::kBFloat16, "x [M, C] bf16 contiguous");

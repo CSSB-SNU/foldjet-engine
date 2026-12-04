@@ -149,7 +149,8 @@ struct Args {
 };
 
 #ifndef B1U_T1
-#define B1U_T1 0   // (2026-11-18 part 11) b1u, sample-major tri: the tile's two 64-token halves in ONE TMA box (5-D map); bitwise, measured level (D64 L128 out 0.0518 / 0.0516 ms, in 0.0539 / 0.0532-0.0539, L256 level): off
+#define B1U_T1 0   // b1u, sample-major tri: the tile's two 64-token halves in ONE TMA box (5-D map); bitwise,
+                   // measured level (D64 L128 out 0.0518 / 0.0516 ms, in 0.0539 / 0.0532-0.0539, L256 level): off
 #endif
 #if B1U_T1
 #define B1U_T1_ON 1
@@ -691,7 +692,7 @@ __global__ void __launch_bounds__(512, 1)
 }  // namespace b1s
 
 // ================================================================================================ b1u: unified B1, H = 64
-// (2026-11-17, round 3 training pass) One CTA does the whole output-side backward of its tiles -- the front epilogue (P / dP / dG / S1 /
+// One CTA does the whole output-side backward of its tiles -- the front epilogue (P / dP / dG / S1 /
 // S2) AND the LN_out backward / v / s -- so dPr and (S1 | S2) stay in shared memory: no L2 ring, no flags, no cross-CTA wait and so no
 // cooperative launch. At H = 64 every operand fits one CTA: TMEM dWg 64 | A 64 | G 2 x 64 | Q 2 x 64 | dnr 2 x 64 = 512 columns;
 // shared memory Wp' | Wg | dPr x 2 | NT tri slots | NX (xn | dy -> dG) slots | (S1 | S2) x 2. Same arithmetic per element as b1s (the
@@ -724,7 +725,8 @@ static_assert(NT <= 4 && NX <= 4 && NX >= 2 && NT >= 2, "ring depths");
 #define B1U_PDL 1
 #endif
 #ifndef B1U_ML
-#define B1U_ML 1   // b1u / b1v loaders: the tile's loads issued by four lanes (2026-11-17 part 5: D64 hidden 128 L128 0.0687 -> 0.0667, D64 L256 0.0954 -> 0.0934 ms; the rest level)
+#define B1U_ML 1   // b1u / b1v loaders: the tile's loads issued by four lanes (D64 hidden 128
+                   // L128 0.0687 -> 0.0667, D64 L256 0.0954 -> 0.0934 ms; the rest level)
 #endif
 #ifndef B1U_TRIG
 #define B1U_TRIG 1   // b1u / b1v: griddepcontrol.launch_dependents at entry
@@ -741,7 +743,7 @@ __device__ unsigned long long g_pt1[160][16];
 #define P1(s) ((void)0)
 #define P1G(s) ((void)0)
 #endif
-// The kernel's body as a device function (2026-11-17 part 5): b1u_kernel calls it with (blockIdx.x, gridDim.x); the fused small-L
+// The kernel's body as a device function: b1u_kernel calls it with (blockIdx.x, gridDim.x); the fused small-L
 // backward (b7m.cu, b7f) calls it with FU = true as its first phase, with a virtual CTA id and the TMEM it allocated itself (no
 // dependent trigger, no TMEM allocation here).
 template <int SMJ, bool FU>
@@ -755,7 +757,8 @@ DEV void b1u_body(const CUtensorMap& mxn, const CUtensorMap& mtri, const CUtenso
   const int n_local = a.tiles > cta ? (a.tiles - cta + G - 1) / G : 0;
   PT_BEGIN
   if (tid == 0) P1G(0);
-  if (!FU && B1U_TRIG) pdl_trigger();   // the dependent (cgb / the contraction backward) is scheduled now: its CTAs start on SMs this grid leaves free
+  if (!FU && B1U_TRIG) pdl_trigger();   // the dependent (cgb / the contraction backward) is
+                                        // scheduled now: its CTAs start on SMs this grid leaves free
   if (tid == 0 && (su & 1023u)) asm volatile("trap;");
   if (tid == 0) {
     mbar_init(&B.wp_full, 1); mbar_init(&B.wg_full, 1); mbar_init(&B.last, 1);
@@ -826,7 +829,7 @@ DEV void b1u_body(const CUtensorMap& mxn, const CUtensorMap& mtri, const CUtenso
   PROF_BEGIN
 
   if (warp == 0 && B1U_ML) {
-    // (2026-11-17 part 5) the tile's four loads (tri halves, xn, dy) issued by four lanes (one thread issues ~one TMA per 600 clk)
+    // The tile's four loads (tri halves, xn, dy) issued by four lanes (one thread issues ~one TMA per 600 clk)
     for (int i = 0; i < n_local; ++i) {
       const int row0 = (cta + G * i) * TOK, ts = i % NT, xs = i % NX;
       if (lane == 0) {
@@ -1135,7 +1138,7 @@ DEV void b1u_body(const CUtensorMap& mxn, const CUtensorMap& mtri, const CUtenso
   __syncthreads();
   tc_fence_after();
   if (tid == 0) P1(11);
-  // ---- tail, every global store coalesced (2026-11-17 part 3; was one row per lane and 64-long column loops on 64 threads):
+  // ---- tail, every global store coalesced (was one row per lane and 64-long column loops on 64 threads):
   //   1. dWg (TMEM lanes 64..127 = o) -> smem Gs [o][i]; D = A - v (TMEM lanes 0..63 = o) -> smem Ds [o][ch]
   //   2. thread (column, 8-output group): part row cta [o][col] = dWg, [o][C + col] = g_o D + b_o s; dg_o = sum_o Wp D,
   //      db_o = sum_o Wp s per group in o order, the eight groups added in order
@@ -1199,7 +1202,7 @@ DEV void b1u_body(const CUtensorMap& mxn, const CUtensorMap& mtri, const CUtenso
 #else
   const float* vf = reinterpret_cast<const float*>(sm + S_VF);   // v [C], s [C]
   float* E = reinterpret_cast<float*>(sm);
-  float* F = E + H * G_::E_LD;   // (2026-11-17: db_o = Wp^T s from shared memory -- the column loop over Wp in global memory was
+  float* F = E + H * G_::E_LD;   // (db_o = Wp^T s from shared memory -- the column loop over Wp in global memory was
                                  // ~3 us of b1u's tail at one tile per CTA)
   if ((warp & 3) >= 2) {
     // dWg partial (TMEM lanes 64..127 = o): 8 warps, warp (q, cg) -> o = 32 (q - 2) + lane, columns 16 cg ..
@@ -1276,7 +1279,7 @@ __global__ void __launch_bounds__(512, 1)
 }  // namespace b1u
 
 // ================================================================================================ b1v: unified B1, H = 128
-// (2026-11-17, round 3 training pass 2) b1u for the contraction width H = 128 (D64 one direction with hidden 128, bidirectional D64):
+// b1u for the contraction width H = 128 (D64 one direction with hidden 128, bidirectional D64):
 // one CTA does the front epilogue AND the LN_out backward of its tiles, dPr / (S1 | S2) in shared memory -- no L2 ring, ring flags or
 // cooperative launch (the ring b1s read tri twice and moved dPr through L2). b1u's TMEM plan does not fit at H = 128 (A [64 o][128 ch]
 // and two whole-tile dnr buffers of 128 columns: 704 columns), so:

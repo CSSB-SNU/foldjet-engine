@@ -444,7 +444,9 @@ def prebuild(target, rows):
 
     if (
         target.arch in ("sm80", "sm120")
-    ):  # the A100 builds (sm120: the same ones compiled for sm_120a, kernels/_sm120.py): prebuild_sm80.py (token / atom DiT attention) and _sm80_apb (AttentionPairBias rows)
+        # the A100 builds (sm120: the same ones compiled for sm_120a, kernels/_sm120.py): prebuild_sm80.py (token / atom DiT attention) and
+        # _sm80_apb (AttentionPairBias rows)
+    ):
         from .prebuild_sm80 import prebuild_sm80
 
         yield from prebuild_sm80(rows)
@@ -541,7 +543,8 @@ def prebuild(target, rows):
         if any(k.startswith(f"{_P}apb_") for r in rows for k in r["kernels"]):
             calls.append(ft.partial(apb._ext, "90a", False))
             if any("train" in ms for ms in modes.values()):
-                # the training backward's exact fp32 pair-weight gradient on H100 (integrations/attention_pair_bias_b200._pair_weight_shadow)
+                # the training backward's exact fp32 pair-weight gradient on H100
+                # (integrations/attention_pair_bias_b200._pair_weight_shadow)
                 calls.append(ft.partial(apb._ext, "90a", True))
         if any(
             k.startswith(
@@ -587,7 +590,8 @@ def prebuild(target, rows):
             for opts in sorted(optsets):
                 for minb in (1, 3):
                     calls.append(ft.partial(atom_f8.kernel_cubin, kind, opts, minb))
-        # AtomDiTESMFold2Pair (integrations/local_dit_esm): its inference rows on the sm90_atom row kernels built with RMS, the q / k RMSNorm +
+        # AtomDiTESMFold2Pair (integrations/local_dit_esm): its inference rows on the sm90_atom row kernels built with RMS, the q / k
+        # RMSNorm +
         # rotary (qknorm_local.cu) and the 192-key rank-window attention (lattn90_esm.cu; its pair-bias backward finishes on lbias.cu)
         for tf32 in (False, True):
             if need(["atom_rms_rows_fwd"], "f32" if tf32 else "bf16"):

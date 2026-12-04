@@ -1,13 +1,15 @@
 // tsum.cuh — the 16-row tile schedule of the backward row kernels (tr_bwd_gate, post_bwd, pre_bwd) and, when the samples share one
-// conditioning (the tables have mrows < M rows; table row = r % mrows), the gradient of the tables summed over the samples inside the kernels.
+// conditioning (the tables have mrows < M rows; table row = r % mrows),
+// the gradient of the tables summed over the samples inside the kernels.
 //
-// Per-sample tables (mrows == M): the CTAs take the tiles round robin, the two warpgroups of a CTA alternating (the kernels' original schedule).
-// Shared tables: the M / 16 tiles in the sample-inner order g = t A + a (table tile t = rows 16 t .. of the tables, sample a: rows
-// a mrows + 16 t ..) are cut into contiguous ranges, one per warpgroup slot u = 2 blockIdx.x + w of the U = 2 gridDim.x: [lo(u), lo(u + 1)),
-// lo(u) = floor(ntile u / U). A slot so runs through the samples of a table tile in order; each compute thread adds its 8-column chunks of the
-// tile's table-gradient blocks (bf16 per sample, the values the per-sample path stores) into fp32 sums and, where a table tile's run ends,
-// writes them to the partial slot (t, j = u - owner(t A)) of PART [mrows / 16][J][16][C] (fp32; owner(g) = the slot whose range holds tile
-// g). sm100_atom_local's local_table_sum adds the partials of each table tile in slot order (deterministic) into the bf16 table gradient.
+// Per-sample tables (mrows == M): the CTAs take the tiles round robin, the two warpgroups of a CTA alternating (the kernels' original
+// schedule). Shared tables: the M / 16 tiles in the sample-inner order g = t A + a (table tile t = rows 16 t .. of the tables, sample a:
+// rows a mrows + 16 t ..) are cut into contiguous ranges, one per warpgroup slot u = 2 blockIdx.x + w of the U = 2 gridDim.x: [lo(u), lo(u
+// + 1)), lo(u) = floor(ntile u / U). A slot so runs through the samples of a table tile in order; each compute thread adds its 8-column
+// chunks of the tile's table-gradient blocks (bf16 per sample, the values the per-sample path stores) into fp32 sums and, where a table
+// tile's run ends, writes them to the partial slot (t, j = u - owner(t A)) of PART [mrows / 16][J][16][C] (fp32; owner(g) = the slot whose
+// range holds tile g). sm100_atom_local's local_table_sum adds the partials of each table tile in slot order (deterministic) into the bf16
+// table gradient.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 

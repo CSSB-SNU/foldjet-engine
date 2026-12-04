@@ -1,5 +1,5 @@
-// fused_tf32.cu — the fp32 (TF32) path's inference row stages fused around the attention (sm_100a, tcgen05 kind::tf32): two kernels in place
-// of the eight launches (3 AdaLNs, the gate, 4 GEMMs) atom_gemm_tf32 / rows_tf32 take, with the same arithmetic.
+// fused_tf32.cu — the fp32 (TF32) path's inference row stages fused around the attention (sm_100a, tcgen05 kind::tf32): two kernels in
+// place of the eight launches (3 AdaLNs, the gate, 4 GEMMs) atom_gemm_tf32 / rows_tf32 take, with the same arithmetic.
 //
 //   atom_pre_tf32   x1 = LN(s) s1 + b1  (cross mode: xkv = LN(x1) mks + mkb)  ->  P = [x1 | x1 | xkv | xkv] . Wp^T  (+ bq on q),
 //                   P [M, 512] fp32 with the q / k / v blocks rounded to tf32 (RNA: they only feed the attention's MMAs)
@@ -9,12 +9,14 @@
 // Work units (persistent CTAs: unit blockIdx.x + i gridDim.x). The row-wise stages run on CUDA cores and write the MMA A operands straight
 // into shared memory in the K-major 128-B-swizzled layout TMA would give (four K-slices of [128 rows][32 fp32] = 16 KB each, chunk q of row
 // r at r * 128 + ((q ^ (r & 7)) << 4)), rounded to tf32 to nearest (cvt.rna; a kind::tf32 MMA truncates); the activations between the
-// products never leave the SM. Weights (tf32-rounded host packs, K-major) stream through a 3-slot ring of 32 KB K-slices by TMA, in the order
-// the MMAs take them. Work units: a CTA's unit is a serial latency chain (ncu, round 4: ~5 % issue utilisation), so the number of units
-// against the 148 SMs decides the time. The first nfull 128-row tiles are full units, the remaining tiles are split in two half units each
-// (a half unit costs ~0.7-0.8 of a full one, measured round 5): the host splits all tiles when the halves fit one wave (few tiles), and only
-// the tail beyond the full waves when ITS halves fit one wave (4096 atoms: 148 full units + 24 halves instead of 160 tiles in two rounds).
-//   pre   full: 128 rows x the 512 columns (Wp rows 0..255, then 256..511);  half: 128 rows x 256 columns (column half cb: Wp rows 256 cb ..;
+// products never leave the SM. Weights (tf32-rounded host packs, K-major) stream through a 3-slot ring of 32 KB K-slices by TMA, in the
+// order the MMAs take them. Work units: a CTA's unit is a serial latency chain (ncu: ~5 % issue utilisation), so the number of
+// units against the 148 SMs decides the time. The first nfull 128-row tiles are full units, the remaining tiles are split in two half units
+// each (a half unit costs ~0.7-0.8 of a full one, measured): the host splits all tiles when the halves fit one wave (few tiles),
+// and only the tail beyond the full waves when ITS halves fit one wave (4096 atoms: 148 full units + 24 halves instead of 160 tiles in two
+// rounds).
+//   pre   full: 128 rows x the 512 columns (Wp rows 0..255, then 256..511);  half: 128 rows x 256 columns (column half cb: Wp rows 256 cb
+//         ..;
 //         A = x1, or xkv for the cross mode's k | v half)
 //   post  full: 128 rows;  half: 64 rows (the MMAs still run M = 128, TMEM lanes / A rows 64..127 hold garbage nobody reads; the row phases
 //         do half the rows)
@@ -183,7 +185,7 @@ DEVI void wload(Bars& B, uint32_t su, int gi, const CUtensorMap* m, int c0, int 
   mbar_expect_tx(&B.wfull[slot], bytes);
   tma_load_2d(su + O_W + (uint32_t)slot * SLOT, m, &B.wfull[slot], c0, c1);
 }
-// post: unit u's (first row, row count), by value (by-reference outputs went through the stack: ptxas, round 7)
+// post: unit u's (first row, row count), by value (by-reference outputs went through the stack: ptxas)
 DEVI int2 unit_rows(int u, int nfull) { return u < nfull ? make_int2(128 * u, 128) : make_int2(128 * nfull + 64 * (u - nfull), 64); }
 DEVI int units_of(int units) {                                       // this CTA's share of the persistent unit loop
   return (int)blockIdx.x < units ? (units - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
@@ -286,7 +288,8 @@ atom_pre_tf32(const __grid_constant__ CUtensorMap mwp, const __grid_constant__ C
       fence_proxy_async();                                           // generic-proxy writes -> the MMAs' (async-proxy) reads
       __syncwarp();
       if (lane == 0) mbar_arrive(&B.afull);
-      // ---------------------------------------------------------------- lane per row: P out of TMEM (bias on q, tf32 rounding on q / k / v)
+      // ----------------------------------------------------------------
+      // lane per row: P out of TMEM (bias on q, tf32 rounding on q / k / v)
       mbar_wait(&B.accf, i & 1);
       tc_fence_after();
       const int c0 = cb < 0 ? 0 : 8 * cb, nch = cb < 0 ? 16 : 8;   // P's 32-column chunks of this unit; TMEM column 32 (c - c0)
@@ -330,7 +333,7 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
   const uint32_t su = smem_u32(sm);
   Bars& B = *reinterpret_cast<Bars*>(sm + O_BAR);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  // the CTA's unit count is recomputed at the top of each warp role (held across the role switch it lived on the stack: ptxas, round 7);
+  // the CTA's unit count is recomputed at the top of each warp role (held across the role switch it lived on the stack: ptxas);
   // a unit's first row and row count (unit_rows): full units are 128-row tiles, then 64-row halves of the remaining tiles
   const uint32_t sa = su + O_A, sh = su + O_H;
   const uint32_t tmem = setup(B, warp);
@@ -440,7 +443,8 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
         }
         ln4x4(x, eps);
 #pragma unroll
-        for (int h2 = 0; h2 < 4; h2 += 2) {                          // s2, b2 two rows at a time (the phase's register peak: 16 + 16 values)
+        for (int h2 = 0; h2 < 4; h2 += 2) {                          // s2, b2 two rows at a time (the phase's
+                                                                     // register peak: 16 + 16 values)
           float4 sc[2], sf[2];
 #pragma unroll
           for (int k = 0; k < 2; ++k) {
@@ -478,7 +482,8 @@ atom_post_tf32(const __grid_constant__ CUtensorMap mwo, const __grid_constant__ 
         __syncwarp();
         if (lane == 0) mbar_arrive(&B.hfull);
       }
-      // ---------------------------------------------------------------- lane per row: y -> tile A, t -> tile H (every MMA of the unit is done)
+      // ---------------------------------------------------------------- lane
+      // per row: y -> tile A, t -> tile H (every MMA of the unit is done)
       mbar_wait(&B.accf, (nc++) & 1);
       tc_fence_after();
       if (act) {

@@ -1,8 +1,8 @@
-"""RTX 5090 (``5090_sm120``): the fp32 TRAINING Transition / LayerNorm Triton kernels at the rows an augment chunk of 8 / 12 / 24 samples x 384 tokens
-reaches (2048 / 4096 / 8192 launch buckets, width 384) used to find no table entry: the kernel default config (a 128 x 64 fp32 tile, three stages,
-131072 B of shared memory) then raised ``OutOfResources`` against the card's 101376 B. The tables now hold entries for those keys; this test
-runs the step with TF32 off (the diffusion head's fp32 setting, IEEE dots) and asks for no launch-config miss, no error, and the error against a
-float64 gold inside the engine standard ``max(err_pytorch, 8e-3)``."""
+"""RTX 5090 (``5090_sm120``): the fp32 TRAINING Transition / LayerNorm Triton kernels at the rows an augment chunk of 8 / 12 / 24 samples x
+384 tokens reaches (2048 / 4096 / 8192 launch buckets, width 384) used to find no table entry: the kernel default config (a 128 x 64 fp32
+tile, three stages, 131072 B of shared memory) then raised ``OutOfResources`` against the card's 101376 B. The tables now hold entries for
+those keys; this test runs the step with TF32 off (the diffusion head's fp32 setting, IEEE dots) and asks for no launch-config miss, no
+error, and the error against a float64 gold inside the engine standard ``max(err_pytorch, 8e-3)``."""
 
 from __future__ import annotations
 
@@ -83,9 +83,9 @@ def test_table_keys_for_the_chunk_rows_exist():
 
 
 def test_sampler_conditioning_transition_no_grad_7680_rows():
-    """The diffusion head's sampler conditioning runs the d 384 Transition forward under ``no_grad`` on 20 samples x 384 rows (7680 rows, the 4096
-    launch bucket, ``STORE_AB=0``): without its table key the default config needed 131072 B of shared memory and the training step graph capture
-    failed with ``OutOfResources``."""
+    """The diffusion head's sampler conditioning runs the d 384 Transition forward under ``no_grad`` on 20 samples x 384 rows (7680 rows,
+    the 4096 launch bucket, ``STORE_AB=0``): without its table key the default config needed 131072 B of shared memory and the training step
+    graph capture failed with ``OutOfResources``."""
     assert _launch_config.gpu_key() == "5090_sm120"
     torch.manual_seed(0)
     module = Transition(384, 2).cuda().float()

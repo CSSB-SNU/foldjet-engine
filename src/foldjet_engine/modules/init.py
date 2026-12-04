@@ -255,7 +255,8 @@ def _matches(cls: type, glob: str) -> bool:
 
 
 def _target_key(t: _Target) -> str:
-    """The nearest ``<Class>.<attribute path>`` naming ``t``: the closest named ancestor above the leaf (the leaf's own class at the root)."""
+    """The nearest ``<Class>.<attribute path>`` naming ``t``: the closest named ancestor above the leaf (the leaf's own class at the
+    root)."""
     for rel, classes in reversed(t.ancestors[:-1]):
         if classes:
             return f"{classes[0].__name__}.{rel}"

@@ -13,10 +13,10 @@
 #define PT_G(arr, slot) ((void)0)
 #endif
 
-// (2026-11-18 part 10) The end of a CTA's TMA stores: TM_NWC 1 waits only until the stores have READ shared memory (cp.async.bulk
+// The end of a CTA's TMA stores: TM_NWC 1 waits only until the stores have READ shared memory (cp.async.bulk
 // .wait_group.read, as CUTLASS's tma_store_wait at kernel end); the writes complete with the grid (a dependent's griddepcontrol.wait
 // and the next ordinary launch see them). 0: wait for the writes themselves (the previous form).
 #ifndef TM_NWC
-#define TM_NWC 0   // 1 measured level (part 10): not taken
+#define TM_NWC 0   // 1 measured level: not taken
 #endif
 #define BULK_END() do { if (TM_NWC) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory"); else asm volatile("cp.async.bulk.wait_group 0;" ::: "memory"); } while (0)

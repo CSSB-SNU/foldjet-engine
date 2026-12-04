@@ -4,13 +4,14 @@
 //   dP = dO . V^T,  dS = P (dP - delta)        delta[a, h, i] = sum_d o do (the backward's row term, from the gate backward)
 //   dq = sm_scale  sum_k dS K                  dbias[h, i, k] = sum_a dS_a[i, k]     (the bias is shared by every sample)
 //
-// The structure of the forward (attn_fwd_sm80.cuh): one CTA = (head h, 128-query tile) x R samples, warp w owns 16 queries of every sample, the key tiles
-// stream through an NKV-stage cp.async ring (K | V of a sample's key tile) and the bias tile of a key tile is staged once for the R samples.  Per key
-// tile and sample (a "sub-step"): S = Q K^T (mma), P, dP = dO V^T (mma), dS (fp32), dQ += dS K (mma; K via ldmatrix.trans).  The bias gradient of the R
-// samples of a CTA is summed in registers over the samples of a key tile and written once per key tile as a bf16 PARTIAL dbp[sample group][h][i][k];
-// ``db_reduce_kernel`` adds the A / R partials in a fixed order (deterministic) into the fp32 gradient.
-// Builds with OB (bf16 gradients, the attention module's core) take the bias in RAW units and start S from it through the tensor core, as the forward's MODE_PLAIN
-// (then P = 2^(scl S - lse), bscl unused); the fp32-gradient builds (the token DiT's fused training) keep the fp32 add.
+// The structure of the forward (attn_fwd_sm80.cuh): one CTA = (head h, 128-query tile) x R samples, warp w owns 16 queries of every sample,
+// the key tiles stream through an NKV-stage cp.async ring (K | V of a sample's key tile) and the bias tile of a key tile is staged once for
+// the R samples.  Per key tile and sample (a "sub-step"): S = Q K^T (mma), P, dP = dO V^T (mma), dS (fp32), dQ += dS K (mma; K via
+// ldmatrix.trans).  The bias gradient of the R samples of a CTA is summed in registers over the samples of a key tile and written once per
+// key tile as a bf16 PARTIAL dbp[sample group][h][i][k]; ``db_reduce_kernel`` adds the A / R partials in a fixed order (deterministic) into
+// the fp32 gradient. Builds with OB (bf16 gradients, the attention module's core) take the bias in RAW units and start S from it through
+// the tensor core, as the forward's MODE_PLAIN (then P = 2^(scl S - lse), bscl unused); the fp32-gradient builds (the token DiT's fused
+// training) keep the fp32 add.
 #pragma once
 #include "attn_fwd_sm80.cuh"
 
@@ -56,7 +57,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
   const int L = p.L, NJ = L / BN, NS = R * NJ;
   const int qt = blockIdx.x, gi = blockIdx.y, a0 = gi * R, h = blockIdx.z;
 
-  // ---- loads: as the forward: sub-step s = (key tile j = s / R, sample r = s % R) brings its K | V, the first sample of a key tile also its bias tile
+  // ---- loads: as the forward: sub-step s = (key tile j = s / R, sample r = s
+  // % R) brings its K | V, the first sample of a key tile also its bias tile
   const KVBiasLoader<G> loader(p.k, p.v, p.ldk, p.ldv, p.bias, L, a0, h, qt, tid, p.ss, p.kpen, p.kps);
   auto issue = [&](int s) { loader.issue(sbase, s, NS, L); };
   // Q and dO of the R samples ride in group 0
@@ -71,7 +73,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
 #pragma unroll
   for (int s = 0; s < NKV - 1; ++s) issue(s);
 
-  // OB (bf16 gradients: the module-level core) takes the bias in raw units (bias / sm_scale) and adds it into S through the tensor core, as the forward's MODE_PLAIN
+  // OB (bf16 gradients: the module-level core) takes the bias in raw units (bias /
+  // sm_scale) and adds it into S through the tensor core, as the forward's MODE_PLAIN
 #ifdef AA_NO_RAWB
   constexpr bool RAWB = false;                              // (A/B builds only)
 #else
@@ -100,7 +103,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
       cp_async_wait<NKV - 2>();
       __syncthreads();
       issue(s + NKV - 1);
-      if (r == 0) {                                              // this key tile's bias (fragments times bscl, or mma A fragments); the bias gradient restarts
+      if (r == 0) {                                              // this key tile's bias (fragments times bscl, or
+                                                                 // mma A fragments); the bias gradient restarts
         const uint32_t bb = sbase + G::OFF_B + (j % G::NB) * G::B_BYTES;
         if constexpr (RAWB) {
 #pragma unroll
@@ -152,7 +156,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
           mma16816(dpacc[2 * pp], da[ks], vb[0], vb[1]);
           mma16816(dpacc[2 * pp + 1], da[ks], vb[2], vb[3]);
         }
-      if constexpr (G::KM) {                                     // this sample's key penalties (0 / -inf): the columns 8 nt + 2 (lane % 4) + {0, 1}
+      if constexpr (G::KM) {                                     // this sample's key penalties (0 / -inf):
+                                                                 // the columns 8 nt + 2 (lane % 4) + {0, 1}
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
           const uint2 pu = lds64(kbase + G::KV_BYTES + (8 * nt + 2 * (lane & 3)) * 4);
@@ -186,7 +191,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
           mma16816(acc[r][2 * np], pa[c], kb[0], kb[1]);
           mma16816(acc[r][2 * np + 1], pa[c], kb[2], kb[3]);
         }
-      if (r == R - 1) {                                          // the bias gradient of this key tile, summed over the R samples: one bf16 partial
+      if (r == R - 1) {                                          // the bias gradient of this key tile, summed
+                                                                 // over the R samples: one bf16 partial
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
           const long long row = (((long long)gi * p.H + h) * L + qt * G::BQ + warp * 16 + g8 + 8 * hh) * L + j * BN;
@@ -213,8 +219,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) attn_bwd_dq_kernel(const DqP
   }
 }
 
-// The bias gradient: db[h][i][k] = scale * sum over the G sample groups of the partials, in a fixed order.  8 consecutive keys per thread (16-byte loads); fp32 out.
-// (scale: the gradient with respect to a bias stored in raw units is the natural-unit gradient times sm_scale.)
+// The bias gradient: db[h][i][k] = scale * sum over the G sample groups of the partials, in a fixed order.  8 consecutive keys per thread
+// (16-byte loads); fp32 out. (scale: the gradient with respect to a bias stored in raw units is the natural-unit gradient times sm_scale.)
 __global__ void __launch_bounds__(256) db_reduce_kernel(const __nv_bfloat16* __restrict__ dbp, float* __restrict__ db, int groups, long long plane8, float scale) {
   const long long i = (long long)blockIdx.x * 256 + threadIdx.x;       // 8 elements each
   if (i >= plane8) return;

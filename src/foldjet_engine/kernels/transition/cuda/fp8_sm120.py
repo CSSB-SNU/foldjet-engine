@@ -1,7 +1,7 @@
 """e4m3 Transition inference forward on the GeForce RTX 5090 (sm_120a), D 128 / 256 / 384 / 512 (n 2 / 4); docs/fp8.md "RTX 5090", Transition.
 
 The module of the ``transition`` slot of ``fp8.SM120_ROUTES`` (the H100 route ``fp8_sm90a``'s interface), but NOT part of the ``safe`` preset /
-``engine-fp8`` scope on the 5090 (owner decision 2026-11-23: FoldJet end level 24 / 36 targets inside with it, 33 / 36 without, the H100 F11
+``engine-fp8`` scope on the 5090 (owner decision: FoldJet end level 24 / 36 targets inside with it, 33 / 36 without, the H100 F11
 finding): ``FOLDJET_ENGINE_FP8=safe`` / ``engine-fp8`` / ``fp8.enable("safe")`` leave it off; it runs only when ``FOLDJET_ENGINE_TRANSITION_FP8=calib`` (or the
 alias ``FOLDJET_ENGINE_TRANSITION_FP8_SM120``) is set explicitly, or ``POLICY`` is set at run time. ``fp8.disable()`` turns it off, ``fp8.check()`` reads its
 guard, ``fp8.status()["transition"]`` is its ``POLICY`` and ``fp8.route_stats()["transition"]`` its counters on an RTX 5090::
@@ -30,6 +30,7 @@ Environment (read at import; a set ``FOLDJET_ENGINE_TRANSITION_FP8_SM120*`` alia
 ``FOLDJET_ENGINE_TRANSITION_FP8_WIDTHS`` (``_FP8_SM120_WIDTHS``)      widths routed (default ``128,256``; a width without a 5090 build is not served)
 ==============================================================  ====================================================================================
 """
+# history: docs/version_history/kernels.transition.cuda.fp8_sm120.md
 
 from __future__ import annotations
 
@@ -65,7 +66,7 @@ def _var(name: str, default: str | None = None) -> str | None:
 
 def explicit_policy() -> str | None:
     """The switch as set EXPLICITLY in the environment (``FOLDJET_ENGINE_TRANSITION_FP8_SM120``, else ``FOLDJET_ENGINE_TRANSITION_FP8``; "" = off): the RTX 5090
-    route is not in the ``safe`` preset / ``engine-fp8`` scope (owner decision 2026-11-23, docs/fp8.md "RTX 5090": FoldJet end level 24 / 36 targets
+    route is not in the ``safe`` preset / ``engine-fp8`` scope (owner decision, docs/fp8.md "RTX 5090": FoldJet end level 24 / 36 targets
     inside with it, 33 / 36 without; the H100 FoldJet F11 finding), so the preset's value never turns it on."""
     for name in ("FOLDJET_ENGINE_TRANSITION_FP8_SM120", "FOLDJET_ENGINE_TRANSITION_FP8"):
         if name in os.environ:
@@ -79,12 +80,16 @@ HEADROOM = float(_var("_HEADROOM", "16"))
 _MINROWS_ENV = _var("_MINROWS")
 MIN_ROWS: int | None = int(_MINROWS_ENV) if _MINROWS_ENV else None  # replaces ROW_GATE for every width when set (0 = no gate)
 #: smallest row count routed per width (below it the default route runs): same-process A-B, docs/fp8.md "RTX 5090" (Transition)
-ROW_GATE = {128: 12288, 256: 12288, 384: 4096, 512: 4096}  # 8192 rows: 0.91 (D 128 n 4) / 0.90 (D 256 n 4); 12288: 1.54 / 1.40; wide chain D 384 / 512: 1.25-1.29 at 4096 rows, 1.03-1.37 up to 262144 (smallest measured: the gate)
+# 8192 rows: 0.91 (D 128 n 4) / 0.90 (D 256 n 4); 12288: 1.54 / 1.40; wide chain D 384 / 512: 1.25-1.29 at 4096 rows, 1.03-1.37 up to 262144
+# (smallest measured: the gate)
+ROW_GATE = {128: 12288, 256: 12288, 384: 4096, 512: 4096}
 WIDTHS = tuple(int(w) for w in (_var("_WIDTHS", "128,256,384,512") or "").split(",") if w)
 #: (D, H) with a kernel build (transition_fwd_f8_sm120.cu)
 SHAPES = ((128, 256), (128, 512), (256, 512), (256, 1024))
-#: (D, H) of the WIDE chain (5090-int, as the H100 route's D 384 / 512 two-kernel chain): dynamic per-row e4m3 rows of the token DiT extension
-#: (``token_f8_sm120``: LayerNorm + quantisation in one pass, SwiGLU + quantisation in one pass) and two cuBLASLt e4m3 GEMMs (``torch._scaled_mm``,
+#: (D, H) of the WIDE chain (5090-int, as the H100 route's D 384 / 512 two-kernel chain): dynamic per-row e4m3 rows of the token DiT
+#: extension
+#: (``token_f8_sm120``: LayerNorm + quantisation in one pass, SwiGLU + quantisation in one pass) and two cuBLASLt e4m3 GEMMs
+#: (``torch._scaled_mm``,
 #: row-wise scales); no calibration, no guard (nothing saturates)
 WIDE_SHAPES = ((384, 768), (384, 1536), (512, 1024), (512, 2048))
 #: rows per block of the wide chain (its bf16 [a | b] of a block: 32768 x 2 H x 2 bytes = 256 MiB at D 512 n 4; A-B 1.246 at 32768 rows)
@@ -267,7 +272,8 @@ def _wide(x, gamma, beta, wa, wb, ws, eps):
     tab = cached("tr8w_tab", (gamma, beta), lambda: torch.cat([gamma.float() - 1.0, beta.float()]).to(torch.bfloat16).view(1, 2 * d).contiguous())
     wab, wsq = T.weight8("tr8w_ab", wa, wb), T.weight8("tr8w_s", ws)
     out = torch.empty_like(x2)
-    # blocks of WIDE_BLOCK rows: the bf16 [a | b] of a whole L512 D512 n4 pair stack is 2 GiB (IntelliFold2 / OpenDDE 5I28 n = 4 ran out of memory
+    # blocks of WIDE_BLOCK rows: the bf16 [a | b] of a whole L512 D512 n4 pair stack is 2 GiB (IntelliFold2 / OpenDDE 5I28 n = 4 ran out of
+    # memory
     # inside the CUDA-graph pools); rows are independent
     for r in range(0, M, WIDE_BLOCK):
         xs = x2[r : r + WIDE_BLOCK]

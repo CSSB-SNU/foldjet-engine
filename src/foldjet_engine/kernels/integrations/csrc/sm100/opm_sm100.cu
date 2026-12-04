@@ -251,7 +251,8 @@ __global__ void __launch_bounds__(pro::THREADS, pro::CTAS) opm_prologue_sm100(
     const WT* __restrict__ LNW, const WT* __restrict__ LNB,
     float2* __restrict__ STATS,                    // [N][S] (mean, rstd) or nullptr
     uint32_t* __restrict__ BITS,                   // [N][S/32]
-    float qa = 1.f, float qb = 1.f) {              // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): A2 / BT written as e4m3(value * q), amap / bmap are u8 maps (box 64 x 32, 64B swizzle)
+    float qa = 1.f, float qb = 1.f) {              // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): A2 / BT written as
+                                                   // e4m3(value * q), amap / bmap are u8 maps (box 64 x 32, 64B swizzle)
   using namespace pro;
   const int NSB = S / BS;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -443,8 +444,9 @@ __global__ void __launch_bounds__(pro::THREADS, pro::CTAS) opm_prologue_sm100(
   if (warp == 1) tmem_dealloc(tmem, TMEM_COLS);
 }
 
-// the pair divisor max(n[i,j], DMIN) + DOFF, n = sum_s mask[s,i] mask[s,j] from the prologue's bit mask (exact), fp32: (1, 0) the clamp at 1,
-// (0, count_offset) AlphaFold 3's n + offset (one fp32 rounding of the exact count plus the fp32 offset, as the cuBLAS count GEMM + add_)
+// the pair divisor max(n[i,j], DMIN) + DOFF, n = sum_s mask[s,i] mask[s,j] from the prologue's bit mask (exact), fp32: (1, 0) the clamp at
+// 1, (0, count_offset) AlphaFold 3's n + offset (one fp32 rounding of the exact count plus the fp32 offset, as the cuBLAS count GEMM +
+// add_)
 __global__ void __launch_bounds__(256) opm_norm_sm100(const uint32_t* __restrict__ BITS, float* __restrict__ NORM, int N, int W, float DMIN, float DOFF) {
   extern __shared__ uint32_t nb[];                 // [32 i][W + 1] then [32 j][W + 1]: the pad spreads a column over the banks
   const int WP = W + 1;
@@ -965,7 +967,8 @@ __device__ __forceinline__ int first_half(int p) { return (p & 1) ? 0 : 1; }
 // DB (c_z 64): the two passes in flight own disjoint TMEM halves (columns [256 (p & 1), + 256)), so a pass never waits for the drain of the
 // previous one (the 0.5-1 us pass-to-pass bubble of the three-slot rotation); each pass's projection lands in the first c_z columns of its
 // own, drained, half and the epilogue warps sum the four passes' partials in fp32 registers (no TMEM column is left for a persistent z).
-template <int CZF, bool DB, bool F8 = false>   // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): u8 A2 / BT maps, e4m3 mainloop (K = 128 per stage), the product scaled by dq in the drain; false = the default kernel
+template <int CZF, bool DB, bool F8 = false>   // F8 (EXPERIMENTAL, opt-in: opm_fp8_b200): u8 A2 / BT maps, e4m3 mainloop (K = 128
+                                               // per stage), the product scaled by dq in the drain; false = the default kernel
 __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(fz::THREADS, 1) opm_fused_sm100(
     int N, int nk, int nitems,
     const __grid_constant__ CUtensorMap amap,     // A2 as (s, c 32, i N), box (64, 8, 16), 128B swizzle
@@ -1344,11 +1347,12 @@ struct CastSegs {
   long len[CAST_MAX];
   int f32[CAST_MAX];
   int n;
-  int perm;                    // the segment written in the fused inference kernel's k order (Wo [c_z][1024]: (c, e) -> (c/8, e/8, c%8, e%8)), or -1
+  int perm;                    // the segment written in the fused inference kernel's k order
+                               // (Wo [c_z][1024]: (c, e) -> (c/8, e/8, c%8, e%8)), or -1
 };
 // 8 outputs a thread (one 16-byte store; a segment starts at a 64-element boundary, so the 8 never straddle two), the 8 loads issued
 // before any use: with the L2 flushed, the grid-stride loop of dependent single-element loads this replaced took 3-6 us for these few
-// hundred KB (B200, 2026-11-17); this is one pass of independent loads. The same values (round to nearest even).
+// hundred KB (B200); this is one pass of independent loads. The same values (round to nearest even).
 __global__ void __launch_bounds__(256) opm_cast_bf16_kernel(const __grid_constant__ CastSegs seg, __nv_bfloat16* __restrict__ OUT) {
   const long total = seg.off[seg.n];
   for (long g = (long)blockIdx.x * 256 + threadIdx.x; g * 8 < total; g += (long)gridDim.x * 256) {
@@ -1547,7 +1551,8 @@ std::vector<torch::Tensor> opm_prologue(torch::Tensor m, torch::Tensor mask, tor
   return {A2, BT, norm, stats, bits};
 }
 
-// EXPERIMENTAL (opt-in, docs/b200/fp8.md): opm_prologue with e4m3 A2 / BT: e4m3(value * qa), e4m3(value * qb) written by the drain (half the bytes, no cast pass) -> (A2q, BTq, bits)
+// EXPERIMENTAL (opt-in, docs/b200/fp8.md): opm_prologue with e4m3 A2 / BT: e4m3(value * qa),
+// e4m3(value * qb) written by the drain (half the bytes, no cast pass) -> (A2q, BTq, bits)
 std::vector<torch::Tensor> opm_prologue_f8(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, double eps,
                                            torch::Tensor wa, torch::Tensor wb, double qa, double qb) {
   using namespace pro;
@@ -1597,7 +1602,8 @@ std::vector<torch::Tensor> opm_prologue_f8(torch::Tensor m, torch::Tensor mask, 
 }
 
 // ctas > 0: the kernel's CTA budget (a multiple of NPART; it runs on a side stream beside the dA / dB GEMMs, which leave it that many
-// SMs), with the deeper ring; 0: one CTA an SM.  The split count (and so the fp32 summation order) follows the budget: deterministic per budget.
+// SMs), with the deeper ring; 0: one CTA an SM.  The split count (and so
+// the fp32 summation order) follows the budget: deterministic per budget.
 torch::Tensor opm_dwo(torch::Tensor dzp, torch::Tensor O, int64_t ni, int64_t nj, int64_t grad_bf16, int64_t ctas) {
   using namespace dw;
   TORCH_CHECK(dzp.is_contiguous() && dzp.scalar_type() == torch::kBFloat16 && dzp.numel() == ni * nj * CZ, "dzp: bf16 [ni, nj, 128]");
@@ -1812,8 +1818,9 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
                   : opm_fused_launch<128, false>(a2, bt, bits, wperm, bias, residual, after);
 }
 
-// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): opm_fused_infer on e4m3 A2 / BT (e4m3(value * q): opm_prologue_f8 / opm_wprologue_f8); the mainloop runs kind::f8f6f4 (K = 128 per stage)
-// and the drain multiplies the fp32 product by dq = sa sb before its bf16 rounding; everything after (Opair, the projection, count, bias, residual) is the bf16 kernel s.
+// EXPERIMENTAL (opt-in e4m3 route, docs/b200/fp8.md): opm_fused_infer on e4m3 A2 / BT (e4m3(value * q): opm_prologue_f8 /
+// opm_wprologue_f8); the mainloop runs kind::f8f6f4 (K = 128 per stage) and the drain multiplies the fp32 product by dq = sa sb before its
+// bf16 rounding; everything after (Opair, the projection, count, bias, residual) is the bf16 kernel s.
 torch::Tensor opm_fused_infer_f8(torch::Tensor a2, torch::Tensor bt, torch::Tensor bits, torch::Tensor wperm, torch::Tensor bias,
                                  c10::optional<torch::Tensor> residual, int64_t after, double dq) {
   TORCH_CHECK(a2.is_cuda() && a2.scalar_type() == torch::kFloat8_e4m3fn && a2.is_contiguous() && a2.dim() == 2 && bt.sizes() == a2.sizes() &&

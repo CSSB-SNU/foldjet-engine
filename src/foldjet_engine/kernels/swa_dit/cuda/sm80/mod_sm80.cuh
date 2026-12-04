@@ -1,18 +1,28 @@
-// mod_sm80.cuh -- the adaLN modulation of the SWA atom DiT block on A100 / sm_80: mod = silu(c) Wmod^T [R][768] fp32 and its backward (dc, dWmod).  The twin of the sm_100a
-// mod_fwd / mod_bwd of the B200 build; what the engine otherwise runs is ``silu(c).float() @ Wmod.float().T`` (an fp32 GEMM and three elementwise passes).
+// mod_sm80.cuh -- the adaLN modulation of the SWA atom DiT block on A100 / sm_80: mod = silu(c) Wmod^T [R][768] fp32 and its backward (dc,
+// dWmod).  The twin of the sm_100a mod_fwd / mod_bwd of the B200 build; what the engine otherwise runs is ``silu(c).float() @
+// Wmod.float().T`` (an fp32 GEMM and three elementwise passes).
 //
-//   forward   a = rn(silu(c)) (bf16, as the framework's bf16 silu), mod = a Wmod^T accumulated in fp32.  Products of two bf16 numbers are exact in fp32, so this is that fp32 GEMM
+//   forward   a = rn(silu(c)) (bf16, as the framework's bf16 silu), mod = a Wmod^T accumulated in fp32.  Products of two bf16 numbers are
+//             exact in fp32, so this is that fp32 GEMM
 //             up to the order of the sums.  ``a`` is also written out for the backward (dWmod reads it).
-//   backward  g = d mod (fp32): dA = rn(g Wmod), dc = rn(dA sigmoid(c) (1 + c (1 - sigmoid(c)))) (the framework's silu backward on the bf16 gradient), dWmod = rn(g^T a).  g goes
-//             through the tensor cores as two bf16 terms (hi = rn(g), lo = rn(g - hi): 16 significant bits where the fp32 GEMM's TF32 operand has 11) for dc; dWmod sums over every
-//             row, so the rounding of g to bf16 (unbiased) averages out and its single term is enough (TERMS = 1; the 2-term build stays selectable).
+//   backward  g = d mod (fp32): dA = rn(g Wmod), dc = rn(dA sigmoid(c) (1 + c (1 - sigmoid(c)))) (the framework's silu backward on the bf16
+//   gradient), dWmod = rn(g^T a).  g goes
+//             through the tensor cores as two bf16 terms (hi = rn(g), lo = rn(g - hi): 16 significant bits where the fp32 GEMM's TF32
+//             operand has 11) for dc; dWmod sums over every
+//             row, so the rounding of g to bf16 (unbiased) averages out and its single term is enough (TERMS = 1; the 2-term build stays
+//             selectable).
 //
-// The kernels are bound by the DRAM traffic of the [R][768] fp32 tensor (3 KB per row against 0.25 KB of c): the forward writes it once, the backward reads it twice (dc, dW).
-//   mod_fwd_kernel   row stationary: a CTA deals itself tiles of 32 NW rows; the tile's silu(c) rows go into registers as A fragments, Wmod streams through a cp.async ring in
-//                    chunks of 64 output columns (shared by the warps, 2 row blocks per warp so every B fragment feeds 2 MMAs); the next tile's rows are requested a chunk
+// The kernels are bound by the DRAM traffic of the [R][768] fp32 tensor (3 KB per row
+// against 0.25 KB of c): the forward writes it once, the backward reads it twice (dc, dW).
+//   mod_fwd_kernel   row stationary: a CTA deals itself tiles of 32 NW rows; the tile's silu(c) rows go into registers as A fragments, Wmod
+//                    streams through a cp.async ring in
+//                    chunks of 64 output columns (shared by the warps, 2 row blocks per warp so every B fragment feeds 2 MMAs); the next
+//                    tile's rows are requested a chunk
 //                    loop ahead.
-//   mod_dc_kernel    row tiles of 16 NW rows, the 768-long reduction streamed through a cp.async ring (g as fp32, Wmod rows), dA stays in registers until the epilogue.
-//   mod_dw_kernel    a CTA owns a 128-row slab of dWmod (64 accumulator registers per thread) and a contiguous range of 32-row chunks; the partial sums of the P ranges go to ``part``
+//   mod_dc_kernel    row tiles of 16 NW rows, the 768-long reduction streamed through a cp.async ring (g as fp32, Wmod rows), dA stays in
+//                    registers until the epilogue.
+//   mod_dw_kernel    a CTA owns a 128-row slab of dWmod (64 accumulator registers per thread) and a contiguous range of 32-row chunks; the
+//                    partial sums of the P ranges go to ``part``
 //                    and mod_dw_reduce_kernel adds them in a fixed order (deterministic).
 #pragma once
 #include "sm80_common.cuh"
@@ -37,7 +47,8 @@ DEVI void split2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
   hi = pack_bf16(x0, x1);
   lo = pack_bf16(x0 - bf16lo(hi), x1 - bf16hi(hi));
 }
-// rows of the fp32 g tiles (``row_bytes`` = 128 / 256 B) are read as 8-byte pairs of 4 rows x 2 neighbouring granules per half warp: the granule index is XOR-ed with 2 (row & 3)
+// rows of the fp32 g tiles (``row_bytes`` = 128 / 256 B) are read as 8-byte pairs of 4 rows
+// x 2 neighbouring granules per half warp: the granule index is XOR-ed with 2 (row & 3)
 DEVI uint32_t swg(uint32_t row, uint32_t granule, uint32_t row_bytes) { return row * row_bytes + ((granule ^ ((row & 3u) << 1)) << 4); }
 
 // ================================================================== forward
@@ -52,7 +63,8 @@ struct ModFwdParams {
 template <int NW_>
 struct ModFwdCfg {
   static constexpr int NW = NW_, NTHR = 32 * NW_, BM = 32 * NW_;           // rows per tile (a warp: 2 blocks of 16)
-  static constexpr int CC = 64, NCH = MOD_N / CC, NSTAGE = 3;              // output columns per chunk, chunks per tile, depth of the Wmod ring
+  static constexpr int CC = 64, NCH = MOD_N / CC, NSTAGE = 3;              // output columns per chunk, chunks
+                                                                           // per tile, depth of the Wmod ring
   static constexpr int A_BYTES = BM * 256, W_BYTES = CC * 256;
   static constexpr int SMEM = A_BYTES + NSTAGE * W_BYTES;
   static constexpr int MINB = 2;                                           // CTAs per SM
@@ -67,7 +79,8 @@ DEVI void mf_load_a(const ModFwdParams& p, uint32_t abuf, int tile, int tid) {  
   }
 }
 template <class G>
-DEVI void mf_load_w(const ModFwdParams& p, uint32_t stage, int j, int tid) {         // Wmod rows 64 j .. 64 j + 63 (the output columns of chunk j)
+DEVI void mf_load_w(const ModFwdParams& p, uint32_t stage, int j, int tid) {         // Wmod rows 64 j .. 64 j + 63 (the
+                                                                                     // output columns of chunk j)
 #pragma unroll
   for (int i = tid; i < G::CC * 16; i += G::NTHR) {
     const int row = i >> 4, gc = i & 15;
@@ -92,10 +105,12 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) mod_fwd_kernel(const ModFwdP
     cp_async_commit();
   }
 
-  uint32_t af[2][8][4];                                                    // the warp's 32 rows of silu(c) as A fragments (2 row blocks x 8 k steps)
+  uint32_t af[2][8][4];                                                    // the warp's 32 rows of silu(c) as A
+                                                                           // fragments (2 row blocks x 8 k steps)
   for (int ci = 0; ci < total; ++ci) {
     cp_async_wait<G::NSTAGE - 2>();
-    __syncthreads();                                                       // chunk ci (and, at a tile start, the tile's rows) are in shared memory; the stage of chunk ci - 1 is free
+    __syncthreads();                                                       // chunk ci (and, at a tile start, the tile's rows) are
+                                                                           // in shared memory; the stage of chunk ci - 1 is free
     const int j = ci % G::NCH, tl = ci / G::NCH, tile = blockIdx.x + tl * gridDim.x;
     if (j == 0) {
 #pragma unroll
@@ -111,7 +126,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) mod_fwd_kernel(const ModFwdP
       for (int rb = 0; rb < 2; ++rb)
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) ldsm_x4(af[rb][ks], abuf + sw256(32 * warp + 16 * rb + (lane & 7) + 8 * ((lane >> 3) & 1), 2 * ks + (lane >> 4)));
-      __syncthreads();                                                     // every warp has its fragments: the buffer is free for the next tile's rows
+      __syncthreads();                                                     // every warp has its fragments: the
+                                                                           // buffer is free for the next tile's rows
     }
     {
       const int cn = ci + G::NSTAGE - 1;
@@ -154,8 +170,9 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) mod_fwd_kernel(const ModFwdP
   }
 }
 
-// Weight stationary variant (small R): a CTA owns one 128-column chunk of Wmod (its B fragments sit in registers for the whole kernel) and deals itself tiles of 32 rows; the tiles'
-// raw rows stream through a 3-deep cp.async ring, silu runs in place (once per tile and CTA; the chunk-0 CTAs also write the copy the backward reads).  6 chunks x P CTAs.
+// Weight stationary variant (small R): a CTA owns one 128-column chunk of Wmod (its B fragments sit in registers for the whole kernel) and
+// deals itself tiles of 32 rows; the tiles' raw rows stream through a 3-deep cp.async ring, silu runs in place (once per tile and CTA; the
+// chunk-0 CTAs also write the copy the backward reads).  6 chunks x P CTAs.
 constexpr int MW_TR = 32, MW_THR = 128, MW_NST = 3, MW_SMEM = MW_NST * MW_TR * 256, MW_CHUNKS = MOD_N / 128;
 
 __global__ void __launch_bounds__(MW_THR, 3) mod_fwd_ws_kernel(const ModFwdParams p) {
@@ -223,7 +240,8 @@ __global__ void __launch_bounds__(MW_THR, 3) mod_fwd_ws_kernel(const ModFwdParam
     for (int ks = 0; ks < 8; ++ks)
 #pragma unroll
       for (int rb = 0; rb < 2; ++rb) {
-        uint32_t a[4];                                              // rows 16 rb + (lane & 7) + 8 ((lane >> 3) & 1), k granule 2 ks + (lane >> 4): a0 .. a3 in the A-fragment order
+        uint32_t a[4];                                              // rows 16 rb + (lane & 7) + 8 ((lane >> 3) & 1), k granule
+                                                                    // 2 ks + (lane >> 4): a0 .. a3 in the A-fragment order
         ldsm_x4(a, cur + sw256(16 * rb + (lane & 7) + 8 * ((lane >> 3) & 1), 2 * ks + (lane >> 4)));
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) mma16816(acc[rb][nt], a, bw[nt][ks][0], bw[nt][ks][1]);
@@ -250,11 +268,13 @@ struct ModDcParams {
   int R;
 };
 
-// BM = 16 NW rows per tile (a warp: 16 rows x all 128 outputs); the reduction over the 768 modulation channels in chunks of KC through a ring of NSTAGE stages
+// BM = 16 NW rows per tile (a warp: 16 rows x all 128 outputs); the reduction over
+// the 768 modulation channels in chunks of KC through a ring of NSTAGE stages
 template <int NW_, int TERMS_, int KC_ = 32, int NSTAGE_ = 4>
 struct ModDcCfg {
   static constexpr int NW = NW_, NTHR = 32 * NW_, BM = 16 * NW_, TERMS = TERMS_, KC = KC_, NSTAGE = NSTAGE_;
-  static constexpr int NCHUNK = MOD_N / KC, KSTEPS = KC / 16, GROW = KC * 4, GGRAN = GROW / 16;   // chunks per tile, k steps per chunk, bytes / granules of a g row of a stage
+  static constexpr int NCHUNK = MOD_N / KC, KSTEPS = KC / 16, GROW = KC * 4, GGRAN = GROW / 16;   // chunks per tile, k steps per chunk,
+                                                                                                  // bytes / granules of a g row of a stage
   static constexpr int G_BYTES = BM * GROW, W_BYTES = KC * 256, STAGE = G_BYTES + W_BYTES;
   static constexpr int SMEM = NSTAGE * STAGE + BM * 256;           // the ring + the dA tile of the epilogue
   static constexpr int MINB = (SMEM <= 83000) ? 2 : 1;             // CTAs per SM
@@ -312,7 +332,8 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) mod_dc_kernel(const ModDcPar
       split2(__uint_as_float(v1.x), __uint_as_float(v1.y), ahi[1], alo[1]);
       split2(__uint_as_float(v2.x), __uint_as_float(v2.y), ahi[2], alo[2]);
       split2(__uint_as_float(v3.x), __uint_as_float(v3.y), ahi[3], alo[3]);
-      uint32_t bq[8][4];                                           // the B fragments of the 16 n tiles (output channels 16 n2 .. + 15), then all hi products, then all lo ones
+      uint32_t bq[8][4];                                           // the B fragments of the 16 n tiles (output channels 16
+                                                                   // n2 .. + 15), then all hi products, then all lo ones
 #pragma unroll
       for (int n2 = 0; n2 < 8; ++n2) ldsm_x4_t(bq[n2], ws + sw256(16 * s + (lane & 7) + 8 * ((lane >> 3) & 1), 2 * n2 + (lane >> 4)));
 #pragma unroll
@@ -367,7 +388,8 @@ __global__ void __launch_bounds__(DW_THR, 2) mod_dw_kernel(const ModDwParams p) 
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t sb = smem_u32(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
-  const int wm = warp >> 1, wn = warp & 1;                         // the warp's 32 modulation channels (2 m tiles) x 64 output channels k (8 n tiles) of the slab
+  const int wm = warp >> 1, wn = warp & 1;                         // the warp's 32 modulation channels (2 m tiles)
+                                                                   // x 64 output channels k (8 n tiles) of the slab
   const int slab = blockIdx.y;
   const int nchunk = (p.R + DW_RC - 1) / DW_RC;
   const int c0 = blockIdx.x * p.cpc, c1 = min(c0 + p.cpc, nchunk);
@@ -425,7 +447,8 @@ __global__ void __launch_bounds__(DW_THR, 2) mod_dw_kernel(const ModDwParams p) 
     for (int s = 0; s < 2; ++s) {                                  // two k steps of 16 rows (the reduction runs over the rows)
       uint32_t ah[2][4], al[2][4];
 #pragma unroll
-      for (int mb = 0; mb < 2; ++mb) {                             // A = g^T: matrices (rows 0-7 | 8-15) x (channels 0-7 | 8-15), transposed on load
+      for (int mb = 0; mb < 2; ++mb) {                             // A = g^T: matrices (rows 0-7 | 8-15) x
+                                                                   // (channels 0-7 | 8-15), transposed on load
         const uint32_t ad = sw256(16 * s + (lane & 7) + 8 * (lane >> 4), 4 * wm + 2 * mb + ((lane >> 3) & 1));
         ldsm_x4_t(ah[mb], gh + ad);
         if constexpr (TERMS == 2) ldsm_x4_t(al[mb], gl + ad);

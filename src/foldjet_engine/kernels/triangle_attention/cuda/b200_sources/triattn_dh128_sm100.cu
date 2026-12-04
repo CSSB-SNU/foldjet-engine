@@ -33,7 +33,8 @@ constexpr int QT = 2 * QH;                                 // a row's Q (32 KiB)
 constexpr int KH = BN * DH;                                // a K or V half [64 k][64] (8 KiB)
 constexpr int KVS = 4 * KH;                                // a stage: K (two halves) | V (two halves), 32 KiB
 constexpr int BT = BM * BN;                                // bias tile [128 q][64 k] bf16, 128B swizzle (16 KiB)
-constexpr int NKV = 4, NB = 2, NS = 4;                     // K | V stages, bias stages, S / P TMEM buffers (NKV >= NS: QK^T runs NS - 1 ahead)
+constexpr int NKV = 4, NB = 2, NS = 4;                     // K | V stages, bias stages, S / P TMEM
+                                                           // buffers (NKV >= NS: QK^T runs NS - 1 ahead)
 constexpr int THREADS = 448;
 constexpr int SMEM = (R * QT + NKV * KVS + NB * BT) * 2 + 2 * R * BM * 4 + 512;
 constexpr int COL_S = 0, COL_O = NS * BN;                  // S/P [NS][64] | O [R rows][128]
@@ -108,7 +109,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd128_sm100(
           expect_tx(bf + bs, BT * 2);
           load_2d(&bmap, sB + bs * BT, bf + bs, j * BN, bh * S + qt * BM);
           for (int r = 0; r < R; ++r, ++x) {
-            if (j == 0) {                                // row r's Q: its buffer is free once the previous task's last QK^T of row r retired
+            if (j == 0) {                                // row r's Q: its buffer is free once the
+                                                         // previous task's last QK^T of row r retired
               if (lt >= 1) wait(qe + r, (lt - 1) & 1);
               expect_tx(qf + r, QT * 2);
               for (int hh = 0; hh < 2; ++hh)
@@ -664,7 +666,8 @@ __global__ void __launch_bounds__(QB_THREADS, 1) triattn_bwd128_q(
     const __grid_constant__ CUtensorMap bmap,            // bias bf16 [B*H*S][S], box (64, 128), 128B swizzle
     const float* __restrict__ LSE, const float* __restrict__ DELTA,
     __nv_bfloat16* __restrict__ DQ, long ldo,            // [B*N*S rows at stride ldo][H*128]
-    const __grid_constant__ CUtensorMap dbmap,           // dbias slabs fp32 [P][B*H*S][S]; box (32, 128), 128B swizzle (deterministic: see triattn_sm100.cu)
+    const __grid_constant__ CUtensorMap dbmap,           // dbias slabs fp32 [P][B*H*S][S]; box (32, 128), 128B
+                                                         // swizzle (deterministic: see triattn_sm100.cu)
     const int per, const int bhs) {                      // tasks a CTA (a contiguous range), B*H*S
   const int QTL = S / BM, NKS = S / QB_KW, SPT = NKS;
   extern __shared__ __align__(1024) unsigned char raw[];
@@ -971,7 +974,7 @@ std::vector<torch::Tensor> triattn_fwd128(torch::Tensor q, torch::Tensor k, torc
 // q / 128 has n_u slabs
 __global__ void __launch_bounds__(256) tri_db_slabs128(const float* __restrict__ SL, float* __restrict__ DB, int S, int NG, int per, long total, long n4) {
   // a block = 32 float4 columns x 8 slab lanes: lane g sums slabs g, g + 8, ... (loads in flight), lane 0 adds the lane sums in lane
-  // order -- a fixed order every run (B200 2026-11-17: a thread walking every slab in series was latency-bound, 7 us at L128)
+  // order -- a fixed order every run (B200: a thread walking every slab in series was latency-bound, 7 us at L128)
   const int col = threadIdx.x & 31, lane = threadIdx.x >> 5;
   const long i = (long)blockIdx.x * 32 + col;
   float4 a = make_float4(0.f, 0.f, 0.f, 0.f);

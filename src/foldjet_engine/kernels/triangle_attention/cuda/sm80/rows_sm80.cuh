@@ -1,13 +1,17 @@
-// rows_sm80.cuh -- the row kernels of the A100 (sm_80) triangle attention at any width: d_pair a multiple of 64 up to 512, H heads of 32 channels (a 16-channel head
-// is zero-padded to 32 inside the packed weights, as the B200 path does), bf16 activations.  They surround cuBLAS: the front is ``ln_rows`` (the input LayerNorm, writing
-// the normalised input with a constant column) + one GEMM against the packed weights + ``bias_planes``; the back is ``gate_rows`` + one GEMM + ``out_rows`` (the dropout
-// scale and the residual); the training backward adds ``dy_rows``, ``gate_bwd_rows``, ``ln_bwd_rows`` and the weight-gradient finalizer.  All are memory streams.
+// rows_sm80.cuh -- the row kernels of the A100 (sm_80) triangle attention at any width: d_pair a multiple of 64 up to 512, H heads of 32
+// channels (a 16-channel head is zero-padded to 32 inside the packed weights, as the B200 path does), bf16 activations.  They surround
+// cuBLAS: the front is ``ln_rows`` (the input LayerNorm, writing the normalised input with a constant column) + one GEMM against the packed
+// weights + ``bias_planes``; the back is ``gate_rows`` + one GEMM + ``out_rows`` (the dropout scale and the residual); the training
+// backward adds ``dy_rows``, ``gate_bwd_rows``, ``ln_bwd_rows`` and the weight-gradient finalizer.  All are memory streams.
 //
-// Frames: token t = (z L + a) L + b of the "starting" problem.  ``transposed`` (the ending node) reads / writes the module's tensors at row (b L + a).
-// Notation: D = d_pair, DHp = H * 32 (the padded hidden width), N = 4 DHp + Hpad (the GEMM's output columns: q | k | v | g, then the bias heads padded to a multiple of 8).
+// Frames: token t = (z L + a) L + b of the "starting" problem.  ``transposed``
+// (the ending node) reads / writes the module's tensors at row (b L + a).
+// Notation: D = d_pair, DHp = H * 32 (the padded hidden width), N = 4 DHp + Hpad (the
+// GEMM's output columns: q | k | v | g, then the bias heads padded to a multiple of 8).
 //
-// Folding (as f1_sm80.cuh): xh = (x - mean) rstd rounded to bf16, [q | k | v | g | bias] = [xh | 1 | 1 | 0 ...] . [W diag(gamma) | b_hi | b_lo | 0 ...]^T with b = W beta
-// split into two bf16 (hi + lo) so the shift reaches the fp32 accumulator to 16 mantissa bits: the GEMM is a plain GEMM, with K = D + 8.
+// Folding (as f1_sm80.cuh): xh = (x - mean) rstd rounded to bf16, [q | k | v | g | bias] = [xh | 1 | 1 | 0 ...] . [W diag(gamma) | b_hi |
+// b_lo | 0 ...]^T with b = W beta split into two bf16 (hi + lo) so the shift reaches the fp32 accumulator to 16 mantissa bits: the GEMM is
+// a plain GEMM, with K = D + 8.
 #pragma once
 #include "f3_sm80.cuh"
 #include "wgrad_sm80.cuh"
@@ -17,7 +21,8 @@ namespace a100 {
 DEVI float bf16_min_f() { return -3.3895313892515355e38f; }
 
 // ------------------------------------------------------------------------------------------------------------------------ weights
-// Packed row r of the GEMM's weights: r < 4 DHp: projection p = r / DHp (q, k, v, g), head h, channel c (a padded channel or head: a zero row); r >= 4 DHp: bias head r - 4 DHp.
+// Packed row r of the GEMM's weights: r < 4 DHp: projection p = r / DHp (q, k, v, g), head
+// h, channel c (a padded channel or head: a zero row); r >= 4 DHp: bias head r - 4 DHp.
 struct WPackParams {
   const __nv_bfloat16* w[5];    // wq, wk, wv, wg [H hd][D]; wb [H][D]
   const float* gamma;           // [D] fp32 (folded)
@@ -146,7 +151,8 @@ __global__ void __launch_bounds__(256) ln_rows_kernel(const LnRowsParams p) {
                                      pack_bf16((bf16lo(v[i].w) - mean) * rstd, (bf16hi(v[i].w) - mean) * rstd)));
     }
     if (tl == 0) {
-      if constexpr (PAD > 0) stg128(xo + D, make_uint4(0x3f803f80u, 0u, 0u, 0u));       // the constant columns: 1, 1, 0 ... (bf16); PAD 0: none (the shift is the GEMM's bias)
+      if constexpr (PAD > 0) stg128(xo + D, make_uint4(0x3f803f80u, 0u, 0u, 0u));       // the constant columns: 1, 1, 0 ... (bf16);
+                                                                                        // PAD 0: none (the shift is the GEMM's bias)
 #pragma unroll
       for (int pad = 8; pad < PAD; pad += 8) stg128(xo + D + pad, make_uint4(0u, 0u, 0u, 0u));
       if (p.stats != nullptr) *reinterpret_cast<float2*>(p.stats + 2 * t) = make_float2(mean, rstd);
@@ -165,8 +171,9 @@ struct BiasPlanesParams {
   int flip;                     // AlphaFold 3's ending-node orientation: token (a, b) is written to bias[z][h][b][a], masked by keep(z, a)
 };
 
-// bias[z][h][a][b] = keep(z, b) ? y[t][col0 + h] : bf16 min (the module's masked_fill); one thread per token, the stores of a warp are 64 consecutive bytes of a plane
-// (flip: bias[z][h][b][a] = keep(z, a) ? ... -- the transpose and the key mask on the transposed axis in the same pass, 16-bit stores at stride L).
+// bias[z][h][a][b] = keep(z, b) ? y[t][col0 + h] : bf16 min (the module's masked_fill); one thread per token, the stores of a warp are 64
+// consecutive bytes of a plane (flip: bias[z][h][b][a] = keep(z, a) ? ... -- the transpose and the key mask on the transposed axis in the
+// same pass, 16-bit stores at stride L).
 __global__ void __launch_bounds__(256) bias_planes_kernel(const BiasPlanesParams p) {
   const size_t t = (size_t)blockIdx.x * 256 + threadIdx.x;
   if (t >= p.T) return;
@@ -207,7 +214,8 @@ __global__ void __launch_bounds__(512) gate_rows_kernel(const GateRowsParams p) 
   stg128(p.a + t * p.DHp + c * 8, make_uint4(gate_pair(ov.x, gv.x), gate_pair(ov.y, gv.y), gate_pair(ov.z, gv.z), gate_pair(ov.w, gv.w)));
 }
 
-// out = bf16(res + bf16(y ds)): y [T][D] (the starting frame), res / out in the module's layout, ds [Z][L][D] indexed by the token's second index (or nullptr).  Block = (D / 8, 8).
+// out = bf16(res + bf16(y ds)): y [T][D] (the starting frame), res / out in the module's
+// layout, ds [Z][L][D] indexed by the token's second index (or nullptr).  Block = (D / 8, 8).
 struct OutRowsParams {
   const __nv_bfloat16* y;
   const __nv_bfloat16* res;
@@ -232,8 +240,9 @@ __global__ void __launch_bounds__(512) out_rows_kernel(const OutRowsParams p) {
   stg128(p.out + row * p.D + c * 8, make_uint4(add_bf16x2(r.x, y.x), add_bf16x2(r.y, y.y), add_bf16x2(r.z, y.z), add_bf16x2(r.w, y.w)));
 }
 
-// ------------------------------------------------------------------------------------------------------------------------ the backward's rows
-// dy = bf16(dout ds) in the starting frame: dout in the module's layout (read at the transposed position for the ending node), ds [Z][L][D] or nullptr.  Block = (D / 8, 8).
+// ------------------------------------------------------------------------------------------------------------------------ the backward's
+// rows dy = bf16(dout ds) in the starting frame: dout in the module's layout (read at the transposed position for the ending node), ds
+// [Z][L][D] or nullptr.  Block = (D / 8, 8).
 struct DyRowsParams {
   const __nv_bfloat16* dout;
   const __nv_bfloat16* ds;
@@ -255,8 +264,9 @@ __global__ void __launch_bounds__(512) dy_rows_kernel(const DyRowsParams p) {
   stg128(p.dy + t * p.D + c * 8, v);
 }
 
-// The gate's gradients (b3_sm80.cuh's epilogue) from da = bf16(dy Wo) [T][DHp], o and g:  s = sigmoid(g),  do = bf16(da s),  dg = bf16(da o s (1 - s)),  a = bf16(o s)  and
-// delta[z][h][a][b] = sum over the head's 32 channels of o do (the attention backward's row term).  Block = (DHp / 8 chunks, 8 tokens): a head is 4 consecutive threads.
+// The gate's gradients (b3_sm80.cuh's epilogue) from da = bf16(dy Wo) [T][DHp], o and g:  s = sigmoid(g),  do = bf16(da s),  dg = bf16(da o
+// s (1 - s)),  a = bf16(o s)  and delta[z][h][a][b] = sum over the head's 32 channels of o do (the attention backward's row term).  Block =
+// (DHp / 8 chunks, 8 tokens): a head is 4 consecutive threads.
 struct GateBwdParams {
   const __nv_bfloat16* da;      // [T][DHp]
   const __nv_bfloat16* o;       // [T][DHp]
@@ -301,7 +311,8 @@ __global__ void __launch_bounds__(512) gate_bwd_rows_kernel(const GateBwdParams 
     __syncthreads();
     const int n = p.H * 8;
     const int lin = threadIdx.y * blockDim.x + threadIdx.x;
-    if (lin < n) {                                               // (head, token of the block): 8 consecutive tokens of a head are one 32-byte sector
+    if (lin < n) {                                               // (head, token of the block): 8 consecutive
+                                                                 // tokens of a head are one 32-byte sector
       const int h = lin >> 3, k = lin & 7;
       const size_t tk = (size_t)blockIdx.x * 8 + k;
       if (tk < p.T) {
@@ -312,8 +323,10 @@ __global__ void __launch_bounds__(512) gate_bwd_rows_kernel(const GateBwdParams 
   }
 }
 
-// The front's input gradient: dxn = bf16(D W) [T][D] (the GEMM; D = [dq | dk | dv | dg]) plus the bias heads' term  sum_h db[h] Wb[h]  (fp32), then the LayerNorm backward and the
-// residual (f1/b1_sm80.cuh's arithmetic):  dxh = dxn gamma,  xh = (x - mean) rstd,  dx = bf16(rstd (dxh - mean(dxh) - xh mean(dxh xh))),  dpair = bf16(dout + dx).
+// The front's input gradient: dxn = bf16(D W) [T][D] (the GEMM; D = [dq | dk | dv | dg])
+// plus the bias heads' term  sum_h db[h] Wb[h]  (fp32), then the LayerNorm backward and the
+// residual (f1/b1_sm80.cuh's arithmetic):  dxh = dxn gamma,  xh = (x - mean) rstd,
+// dx = bf16(rstd (dxh - mean(dxh) - xh mean(dxh xh))),  dpair = bf16(dout + dx).
 struct LnBwdParams {
   const __nv_bfloat16* dxn;     // [T][D] the starting frame
   const __nv_bfloat16* db;      // [Z][H][L][L] the pair bias' gradient planes
@@ -324,7 +337,8 @@ struct LnBwdParams {
   const float* gamma;           // [D] fp32
   __nv_bfloat16* dpair;         // [T][D] the module's layout
 #ifdef TRIATTN_SM120
-  __nv_bfloat16* xh_out;        // RTX 5090 training: [T][D + 8] the forward's normalised input (ln_rows' bits, constant columns 1, 1, 0 ...) rebuilt here, or nullptr
+  __nv_bfloat16* xh_out;        // RTX 5090 training: [T][D + 8] the forward's normalised input (ln_rows'
+                                // bits, constant columns 1, 1, 0 ...) rebuilt here, or nullptr
 #endif
   size_t T;
   int L, H, transposed;
@@ -417,11 +431,12 @@ __global__ void __launch_bounds__(256) ln_bwd_rows_kernel(const LnBwdParams p) {
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------ parameter gradients
-// From G = D^T [xh | 1 | 1 | 0 ...] (fp32 [NG][D + 8], NG = 4 DHp + H: the four projections' padded rows, then the bias heads):
+// ------------------------------------------------------------------------------------------------------------------------ parameter
+// gradients From G = D^T [xh | 1 | 1 | 0 ...] (fp32 [NG][D + 8], NG = 4 DHp + H: the four projections' padded rows, then the bias heads):
 //   dW[o][c] = G[o][c] gamma_c + G[o][D] beta_c   (the real rows only: head h channel c < hd of projection p)
 //   dgamma_c = sum_o W[o][c] G[o][c]              dbeta_c = sum_o W[o][c] G[o][D]
-// and dWo [D][H hd] from Go [D][DHp] (the padded columns dropped).  Blocks: [0, NW) one per real weight row, then D blocks (channel), then D blocks (dWo rows).
+// and dWo [D][H hd] from Go [D][DHp] (the padded columns dropped).  Blocks: [0,
+// NW) one per real weight row, then D blocks (channel), then D blocks (dWo rows).
 struct WgradWParams {
   const float* g;               // [NG][D + 8]
   const float* go;              // [D][DHp] fp32 (dWo before the cast)
@@ -449,7 +464,8 @@ __global__ void __launch_bounds__(256) wgrad_w_kernel(const WgradWParams p) {
       p.dw[pj][(size_t)o * p.D + c] = __float2bfloat16_rn(gr[c] * ld_param(p.gamma, p.ln_bf16, c) + gr[p.D] * ld_param(p.beta, p.ln_bf16, c));
     return;
   }
-  if (b < NW + p.D) {                                            // dgamma / dbeta of channel col: the threads sum rows tid, tid + 256, ... (a fixed tree: deterministic)
+  if (b < NW + p.D) {                                            // dgamma / dbeta of channel col: the threads sum rows
+                                                                 // tid, tid + 256, ... (a fixed tree: deterministic)
     const int col = b - NW;
     __shared__ float red[2][256];
     float a = 0.f, s = 0.f;

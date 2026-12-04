@@ -1,5 +1,5 @@
-"""H100 Transition D 384 / 512 inference past the one-launch h budget: the blocks write into their rows of one output (``fwd_into``, no copy);
-the output is bitwise the one-launch output."""
+"""H100 Transition D 384 / 512 inference past the one-launch h budget: the blocks write into their rows of one output (``fwd_into``, no
+copy); the output is bitwise the one-launch output."""
 
 import pytest
 import torch

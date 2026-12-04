@@ -141,7 +141,8 @@ void atom_post_bwd_sm90(const __nv_bfloat16* dab,const __nv_bfloat16* dy,const _
 // Threads: accumulator stages in the mma-fragment layout (tcgen05.ld 16x256b; ldmatrix / stmatrix .trans against row-major tiles), the
 // row stage (LayerNorm recompute and backward, gates) eight threads per row, 16 channels each; the leader thread issues the TMA stores.
 // Stage (48 KB): dab [16][512] | dy -> gated | a2 -> da | s2 -> dsc2 | so -> dos | u -> du | sg -> dg | o -> dO | dx2.
-// TMEM: Wu^T 0 (256 columns: hidden 0-255 = Wa at 0, Wb at 128), Wo^T 256; warpgroup w's accumulators at 384 + 64 w: dxa 0, dxb 16, dgated 32.
+// TMEM: Wu^T 0 (256 columns: hidden 0-255 = Wa at 0, Wb at 128), Wo^T 256;
+// warpgroup w's accumulators at 384 + 64 w: dxa 0, dxb 16, dgated 32.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
@@ -211,7 +212,8 @@ atom_post_bwd_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_const
   pdl_launch();
 
   if (warp == 0 || warp == 2) {
-    // ------------------------------------------------------------------------------------------------ TMA producers (warp 0: warpgroup 0, 2: 1)
+    // ------------------------------------------------------------------------------------------------
+    // TMA producers (warp 0: warpgroup 0, 2: 1)
     const int w = warp >> 1;
     if (lane == 0) {
       if (w == 0) {
@@ -265,7 +267,8 @@ atom_post_bwd_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_const
       tma_store_wait0();
     }
   } else if (warp == 1 || warp == 3) {
-    // ------------------------------------------------------------------------------------------------ MMA issuers (warp 1: warpgroup 0, 3: 1)
+    // ------------------------------------------------------------------------------------------------
+    // MMA issuers (warp 1: warpgroup 0, 3: 1)
     const int w = warp >> 1;
     if (w == 0) {
       mbar_wait(&B.wfull, 0);
@@ -313,7 +316,8 @@ atom_post_bwd_sm100(const __grid_constant__ CUtensorMap mdab, const __grid_const
     const uint32_t aoff = sw128((uint32_t)ar, (uint32_t)ak);
     const uint32_t fj = (uint32_t)(8 * ((lane >> 3) & 1) + (lane & 7)), fh = (uint32_t)(lane >> 4);
     auto faddr = [&](uint32_t base, uint32_t ch) { return base + (ch >> 6) * KB + fj * 128u + ((((ch & 63u) >> 3) ^ (fj & 7u)) << 4); };
-    float bs2[16], bso[16];                                                // d bsc2, d bos over this thread's rows (channels 8 ak + e, 64 + 8 ak + e)
+    float bs2[16], bso[16];                                                // d bsc2, d bos over this thread's rows
+                                                                           // (channels 8 ak + e, 64 + 8 ak + e)
 #pragma unroll
     for (int e = 0; e < 16; ++e) { bs2[e] = 0.f; bso[e] = 0.f; }
     for (int i = 0; 2 * i + w < ntT; ++i) {

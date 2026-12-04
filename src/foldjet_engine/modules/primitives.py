@@ -166,12 +166,14 @@ class BackendModule(nn.Module):
         if missing:
             raise TypeError(f"{cls.__name__}: no _forward_{missing[0]} (backends {cls.backends}; 'pytorch' is required)")
 
-    #: True when the module was selected as ``"engine-fp8"`` (``backend`` is then ``"cuda"``; its ``_forward_cuda`` is an ``_EngineFP8Forward``).
+    #: True when the module was selected as ``"engine-fp8"`` (``backend`` is then ``"cuda"``; its ``_forward_cuda`` is an
+    #: ``_EngineFP8Forward``).
     engine_fp8: bool = False
 
     @classmethod
     def has_backend(cls, name: str) -> bool:
-        """Whether ``set_backend(name)`` takes ``name``: one of ``backends``, or ``"engine-fp8"`` / ``"engine_fp8"`` on a class with ``cuda``."""
+        """Whether ``set_backend(name)`` takes ``name``: one of ``backends``, or ``"engine-fp8"`` / ``"engine_fp8"`` on a class with
+        ``cuda``."""
         return _fp8.resolve_backend(name)[0] in cls.backends
 
     def set_backend(self, backend: str = "pytorch"):
@@ -183,7 +185,8 @@ class BackendModule(nn.Module):
             raise ValueError(f"{type(self).__name__} has no backend {backend!r}{via}; available: {', '.join(self.backends)}")
         self.backend = base
         self.engine_fp8 = fp8_on
-        # engine-fp8 lives on the instance's _forward_cuda, so a runtime that calls `_forward_<backend>` directly (FoldJet's guard) gets it too
+        # engine-fp8 lives on the instance's _forward_cuda, so a runtime that calls `_forward_<backend>` directly (FoldJet's guard) gets it
+        # too
         self.__dict__.pop(f"_forward_{_fp8.BASE_BACKEND}", None)
         if fp8_on:
             self.__dict__[f"_forward_{_fp8.BASE_BACKEND}"] = _EngineFP8Forward(self)
@@ -197,8 +200,8 @@ class BackendModule(nn.Module):
     def unsupported(self, *args, **kwargs) -> str | None:
         """Why the selected backend cannot run this call (a short reason), or ``None`` if it can.
 
-        A non-reference backend states its own range in ``_supports_<name>(*args, **kwargs) -> str | None`` (shapes, dtypes, modes, device, the
-        upstream library being importable); without one it claims every call. ``"pytorch"`` runs everything."""
+        A non-reference backend states its own range in ``_supports_<name>(*args, **kwargs) -> str | None`` (shapes, dtypes, modes, device,
+        the upstream library being importable); without one it claims every call. ``"pytorch"`` runs everything."""
         check = getattr(self, f"_supports_{self.backend}", None)
         return None if check is None else check(*args, **kwargs)
 
@@ -264,7 +267,8 @@ def random_input(shape, *, dtype: torch.dtype, device, generator: torch.Generato
 
 
 #: Suffix of a requirements stream whose conditioning is shared across the samples (FoldJet's layout): ``make_inputs`` gives ``cond`` as
-#: one base tensor ``[1, F, N, d]`` expanded (stride 0) over the S samples, and the measurers keep that input expanded (requirements/README.md).
+#: one base tensor ``[1, F, N, d]`` expanded (stride 0) over the S samples, and the measurers keep that input expanded
+#: (requirements/README.md).
 SHARED_COND_SUFFIX = "_shared_cond"
 
 
@@ -283,7 +287,7 @@ _PADDED_MASKS = [True]
 def unpadded_masks():
     """Inside: every ``key_mask`` is all True (no padding position). The speed measurer builds its inputs this way, so a timing is the
     cost of the full length: a kernel that skips padded keys (as the kits' cores do) would otherwise look faster on the L // 8 padding
-    alone (2026-11-13). The accuracy measurer keeps the padding, so the masked paths stay checked."""
+    alone. The accuracy measurer keeps the padding, so the masked paths stay checked."""
     _PADDED_MASKS.append(False)
     try:
         yield
@@ -324,8 +328,8 @@ class MasterWeights(nn.Module):
     The parameters stay fp32 (the master: what the optimizer updates and an fp32 checkpoint loads into) while the module is called with bf16
     activations; a bulk ``.bfloat16()`` / ``.to(torch.bfloat16)`` / ``.half()`` of a model that contains it no longer rounds them
     (the same pin ``LayerNorm`` has for its affine). On a CUDA device a bf16 activation next to fp32 master matrices runs the module's
-    statements under bf16 autocast (:func:`master_autocast`), or a projection as a bf16 GEMM whose weight / bias gradients come back fp32 and
-    unrounded onto the masters (:func:`master_linear`).
+    statements under bf16 autocast (:func:`master_autocast`), or a projection as a bf16 GEMM whose weight / bias gradients come back fp32
+    and unrounded onto the masters (:func:`master_linear`).
 
     ``master_weights`` is False by default: a module cast to bf16 keeps bf16 matrices. ``set_master_weights(False)`` only clears the pin (it
     does not cast down).
@@ -335,8 +339,8 @@ class MasterWeights(nn.Module):
     master_weights: bool = False
 
     def set_master_weights(self, enabled: bool = True):
-        """Pin (or unpin) the fp32 masters of this module and every :class:`MasterWeights` below it; ``True`` also upcasts parameters that are
-        not fp32 yet (in place: the same ``Parameter`` objects, an optimizer built earlier stays valid). Returns ``self``."""
+        """Pin (or unpin) the fp32 masters of this module and every :class:`MasterWeights` below it; ``True`` also upcasts parameters that
+        are not fp32 yet (in place: the same ``Parameter`` objects, an optimizer built earlier stays valid). Returns ``self``."""
         for module in self.modules():
             if isinstance(module, MasterWeights):
                 module.master_weights = bool(enabled)
@@ -359,8 +363,8 @@ class MasterWeights(nn.Module):
 
 
 def master_autocast(x: torch.Tensor, module: nn.Module):
-    """Context for a module's statements: a bf16 CUDA activation next to fp32 master matrices (the mixed-precision layout) runs them under bf16
-    autocast, as the caller's own autocast would; anything else runs as is."""
+    """Context for a module's statements: a bf16 CUDA activation next to fp32 master matrices (the mixed-precision layout) runs them under
+    bf16 autocast, as the caller's own autocast would; anything else runs as is."""
     if (
         x.is_cuda
         and x.dtype == torch.bfloat16

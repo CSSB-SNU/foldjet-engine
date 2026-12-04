@@ -1,11 +1,11 @@
 // wprep_bwd_tf32.cu — the weight forms of the fp32 SWA atom block's sm_100a BACKWARD, both in ONE launch (the forward's forms are
-// wprep_tf32.cu): the transposed weights that are K-major B operands of the backward kernels, rounded to the nearest TF32 (cvt.rna, low 13 bits
-// cleared), into one packed fp32 buffer:
+// wprep_tf32.cu): the transposed weights that are K-major B operands of the backward kernels, rounded to the nearest TF32 (cvt.rna, low 13
+// bits cleared), into one packed fp32 buffer:
 //   WdT [256, 128] = Wd^T      (ffn_bwd_gate_tf32: dh = dffn Wd)           floats      0 .. 32767
 //   WoT [128, 128] = Wo^T      (oproj_bwd_fused_tf32: dgated = datt Wo)    floats  32768 .. 49151
-// Why a kernel: the forms are cached per weight version, but inside a CUDA-graph capture the cache is scoped to the capture (every replay must
-// see the weights as they are then), so they are rebuilt in every replay; as torch ops (transpose copy + two integer ops each) they were seven
-// small kernels with launch gaps. One thread per element.
+// Why a kernel: the forms are cached per weight version, but inside a CUDA-graph capture the cache is scoped to the capture (every replay
+// must see the weights as they are then), so they are rebuilt in every replay; as torch ops (transpose copy + two integer ops each) they
+// were seven small kernels with launch gaps. One thread per element.
 // SPDX-License-Identifier: Apache-2.0
 #include <stdint.h>
 

@@ -1,5 +1,6 @@
-"""EXPERIMENTAL e4m3 grouped product of Chai-1's OuterProductMean (``kernels.outer_product_mean.chai.f8_products``, docs/fp8.md "Chai-1 grouped OPM"):
-the transpose-quantize pass, the route's error against the bf16 route, the default (gate at "never") and the switch off = default bytes."""
+"""EXPERIMENTAL e4m3 grouped product of Chai-1's OuterProductMean (``kernels.outer_product_mean.chai.f8_products``, docs/fp8.md "Chai-1
+grouped OPM"): the transpose-quantize pass, the route's error against the bf16
+route, the default (gate at "never") and the switch off = default bytes."""
 
 from __future__ import annotations
 

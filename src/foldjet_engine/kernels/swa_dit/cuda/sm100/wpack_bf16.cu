@@ -1,5 +1,5 @@
 // wpack_bf16.cu — every bf16 weight form of the SWA atom block's sm_100a MASTER training (fp32 master weights, bf16 kernels) in ONE launch
-// (round 3 part 8, B200 2026-11-17): the forward's forms (Wmod, [Wqkv; Wg] adjacent, Wo, Wu, Wd: sm100.master_pack's views) and the
+// (B200): the forward's forms (Wmod, [Wqkv; Wg] adjacent, Wo, Wu, Wd: sm100.master_pack's views) and the
 // backward's transposes (Wd^T, Wo^T, Wu^T, [Wqkv; Wg]^T: sm100._w_bwd's), all plain round-to-nearest casts of the fp32 masters (the
 // values of torch's casts). Was: six cast launches in the forward (master_pack's cat) and two cat launches at the head of the backward.
 // Made once per step at the head of the forward, so every backward kernel may read its weights BEFORE its griddepcontrol.wait (the
@@ -49,7 +49,7 @@ swa_wpack_bf16_sm100(const float* __restrict__ wmod, const float* __restrict__ w
   *reinterpret_cast<uint2*>(out + e) = make_uint2(pk(v[0], v[1]), pk(v[2], v[3]));
 }
 
-// swa_save32_sm100 (round 3 part 8): master training of one sample with the bf16 forward and the TF32 backward ("hybrid") -- the
+// swa_save32_sm100: master training of one sample with the bf16 forward and the TF32 backward ("hybrid") -- the
 // forward's bf16 saves (Qh, Kh, Vh, G, O, q1, X, PQ, PK, Att, Y, FF: twelve tensors of n elements each) widened to the fp32 tensors the
 // TF32 backward kernels read, in one launch. Exact (every bf16 value is an fp32 value). One thread per 8 elements of one tensor.
 struct Ptr12 { const __nv_bfloat16* s[12]; float* d[12]; };
@@ -71,7 +71,7 @@ swa_save32_sm100(const Ptr12 p, int n8, int nt) {
   d[0] = a; d[1] = b;
 }
 
-// swa_save32_lw_sm100 (r3-swa part 19): the same widening OFF the dependent chain -- launched in the backward right after the FFN gate
+// swa_save32_lw_sm100: the same widening OFF the dependent chain -- launched in the backward right after the FFN gate
 // kernel (which reads y in bf16 in place and triggers its dependents only after its own griddepcontrol.wait, so the forward's saves are
 // complete when this grid starts). It triggers its own dependents at once, widens (grid-stride: a bounded grid stays resident beside the
 // gate kernel), and waits for the gate kernel only at its END: the kernel after it (the FFN adaLN backward, which waits for this grid)
@@ -110,12 +110,13 @@ swa_save32_lw_sm100(const Ptr12 p, int n8, int nt) {
   asm volatile("griddepcontrol.wait;" ::: "memory");                    // completes after the gate kernel before it
 }
 
-// swa_wpack_hybrid_sm100 (round 3 part 8): the weight forms of master training with the bf16 forward and the TF32 backward in ONE launch:
+// swa_wpack_hybrid_sm100: the weight forms of master training with the bf16 forward and the TF32 backward in ONE launch:
 // the bf16 forward forms (out16: Wmod, Wqkv, Wg, Wo, Wu, Wd -- elements 0 .. E_WDT of the layout above) and, rounded to the nearest TF32
 // (cvt.rna, low 13 bits cleared), the TF32 backward's forms (out32, floats): W = [Wqkv; Wg] [512,128] 0 | WO [128,128] 65536 |
 // WAB [512,128] 81920 (rows per 32-unit hidden chunk j: [Wu[32 j ..]; Wu[256 + 32 j ..]]) | WD [128,256] 147456 (wprep_tf32.cu's pack) |
 // WdT [256,128] 180224 | WoT [128,128] 212992 (wprep_bwd_tf32.cu's) | end 229376. Was three launches (wprep_tf32, wprep_bwd_tf32,
-// swa_wpack_bf16) with ~2 us launch gaps at the head of the step. Plain launch (no early trigger: the next kernel reads Wmod before its wait).
+// swa_wpack_bf16) with ~2 us launch gaps at the head of the step. Plain
+// launch (no early trigger: the next kernel reads Wmod before its wait).
 __device__ __forceinline__ float rna32(float x) {
   uint32_t r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));

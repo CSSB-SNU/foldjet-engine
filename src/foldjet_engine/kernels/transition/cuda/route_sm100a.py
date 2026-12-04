@@ -12,6 +12,7 @@ Order (the B200 port's ``kernels/transition/whole_op.py``, branch ``b200/ladder-
 
 The weights may be bf16 or fp32 masters (cast inside, their gradients fp32). ``None`` when no build takes the call.
 """
+# history: docs/version_history/kernels.transition.cuda.route_sm100a.md
 
 from __future__ import annotations
 
@@ -32,18 +33,17 @@ GENERIC: dict[tuple[int, int, bool], tuple[int, int]] = {
     # generic 30-43 us eval (wide 59-65, Triton 55-68) and 61-76 us train (wide 168-174, Triton 129-135)
     (768, 2, False): (1, 2048),
     (768, 2, True): (1, 2048),
-    # D 384 bf16 inference from 8 row tiles at n 4 and 16 at n 2 (rows 35 / 36): the generic kernels with the cuBLAS squeeze. Round 3 part 8
-    # (2026-11-17): the small-M chain's squeeze (one 64-column block per CTA) loses there (graph, L2 flushed, us, chain -> generic:
-    # [1, 1024 / 1536 / 2048, 384] n 4 20.5-22.4 / 24.5 / 28.7 -> 18.5 / 20.4 / 24.4, [1, 2976 / 3968, 384] n 4 32.6 / 34.7 -> 28.6 / 30.6 (generic
-    # with the RESID squeeze 38.8 / 40.8, wide 59.2 / 55.2); n 2 L 2048 20.4 -> 18.4; kept on the chain: n 4 L 512-768 16.4-18.2 against
-    # 18.4, n 2 L 768-1536 14.3-16.4 against 16.4-18.4). Part 18: fused_small_sm100a.INFER_CELLS (checked before this table) takes n 4
-    # 8-12 tiles and n 2 16 tiles (and D 768 n 2 7-12 tiles) on the chain with the CTA-pair squeeze; the rest of these ranges stays here
+    # D 384 bf16 inference from 8 row tiles at n 4 and 16 at n 2 (rows 35 / 36): the generic kernels with the cuBLAS squeeze; the small-M
+    # chain's squeeze (one 64-column block per CTA) measured slower there (kept on the chain below these ranges: n 4 L 512-768, n 2
+    # L 768-1536). fused_small_sm100a.INFER_CELLS (checked before this table) takes n 4 8-12 tiles and n 2 16 tiles (and D 768 n 2 7-12
+    # tiles) on the chain with the CTA-pair squeeze; the rest of these ranges stays here
     (384, 4, False): (1024, 4096),
     (384, 2, False): (1921, 4096),
 }
 
 
-#: (N1) the folded D 384 chain of ``fused_wide_sm100a`` ahead of ``fused_small_sm100a``'s chains (n 4 8 - 12 tiles, n 2 16 tiles); False: A/B
+#: (N1) the folded D 384 chain of ``fused_wide_sm100a`` ahead of ``fused_small_sm100a``'s chains (n 4 8 - 12 tiles, n 2 16 tiles); False:
+#: A/B
 FOLD_FIRST = True
 
 
@@ -79,7 +79,8 @@ def transition_sm100a(
     """``x + W_s(silu(W_a LN(x)) * (W_b LN(x)))`` on the B200 kernels, or ``None`` when none takes the call."""
     tuned = _TUNED
     grad = _wants_grad(x, gamma, beta, wa, wb, ws)
-    if x.dtype is torch.float32 and not fused_generic_sm100a._tf32_allowed():  # fp32 with TF32 off = IEEE products: the engine's IEEE fp32 CUDA chain (kernels/ieee_f32, built for sm_100a)
+    # fp32 with TF32 off = IEEE products: the engine's IEEE fp32 CUDA chain (kernels/ieee_f32, built for sm_100a)
+    if x.dtype is torch.float32 and not fused_generic_sm100a._tf32_allowed():
         from foldjet_engine.kernels import ieee_f32
 
         f = torch.float32
@@ -87,13 +88,16 @@ def transition_sm100a(
         if not ieee_f32.supported_transition(x, w[2], w[4], hopper=True):
             return None
         return ieee_f32.transition_ieee(x, w[0].contiguous(), w[1].contiguous(), w[2].contiguous(), w[3].contiguous(), w[4].contiguous(), float(eps))
-    if _fp8 and fp8_sm100a.POLICY is not None and not grad and fp8_sm100a.serves(x, wa, ws):  # opt-in e4m3 route (docs/b200/fp8.md); POLICY is None by default
+    # opt-in e4m3 route (docs/b200/fp8.md); POLICY is None by default
+    if _fp8 and fp8_sm100a.POLICY is not None and not grad and fp8_sm100a.serves(x, wa, ws):
         return fp8_sm100a.inference(x, gamma, beta, wa, wb, ws, eps)
-    if FOLD_FIRST and not grad and fused_wide_sm100a.fold_first(x, wa, ws):  # (N1) the LayerNorm-folded D 384 chain (2 launches) before the small-M chains (3 launches)
+    # (N1) the LayerNorm-folded D 384 chain (2 launches) before the small-M chains (3 launches)
+    if FOLD_FIRST and not grad and fused_wide_sm100a.fold_first(x, wa, ws):
         return fused_wide_sm100a.transition_wide_sm100a(x, gamma, beta, wa, wb, ws, eps)
     if fused_small_sm100a.available(x, wa, ws, grad):  # the small-M chains of the cells the D 384 bf16 chains do not take
         return fused_small_sm100a.transition_small_sm100a(x, gamma, beta, wa, wb, ws, eps)
-    # (N1) the zero-row pad (two kernels, ~4 us in a graph) only where a tuned build runs: the small-M chains take a ragged row count themselves,
+    # (N1) the zero-row pad (two kernels, ~4 us in a graph) only where a tuned build runs: the small-M chains take a ragged row count
+    # themselves,
     # the generic kernels any
     rows = x.numel() // x.shape[-1]
     cell = (x.shape[-1], wa.shape[0] // x.shape[-1], grad)

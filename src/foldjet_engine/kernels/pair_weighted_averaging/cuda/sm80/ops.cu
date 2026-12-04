@@ -30,7 +30,8 @@ void check_mask(const torch::Tensor& t, int64_t n, const char* name) {
   TORCH_CHECK(t.numel() == 0 || (t.is_cuda() && t.scalar_type() == at::kByte && t.is_contiguous() && t.numel() == n), name, ": uint8 [", n, "] (or empty)");
 }
 
-// the dynamic shared-memory limit of a kernel, raised once per (kernel, device) -- keyed by the address: kernels of one signature share a pointer type
+// the dynamic shared-memory limit of a kernel, raised once per (kernel, device)
+// -- keyed by the address: kernels of one signature share a pointer type
 template <class K> void raise_smem(K kernel, int bytes) {
   static std::set<std::pair<const void*, int>> done;
   const std::pair<const void*, int> key{reinterpret_cast<const void*>(kernel), (int)at::cuda::current_device()};
@@ -55,14 +56,17 @@ template <int DZ> void launch_pair_fwd(const pwa80::PairFwdParams& p, cudaStream
   using C = pwa80::PairFwdCfg<DZ>;
   const int smem = C::FIXED + 8 * (p.L + 4) * 4;
   if (smem <= MWE_SMEM_MAX) {                                            // the row of logits in fp32
-    raise_smem(pwa80::pwa_pair_fwd_kernel<DZ>, MWE_SMEM_MAX);         // the attribute is set once: the largest dynamic size any L may ask for
+    raise_smem(pwa80::pwa_pair_fwd_kernel<DZ>, MWE_SMEM_MAX);         // the attribute is set once: the largest
+                                                                      // dynamic size any L may ask for
     pwa80::pwa_pair_fwd_kernel<DZ><<<p.L, C::NTHR, smem, st>>>(p);
-  } else {                                                               // a long row (inference, FoldForge 5I28 E3): the same bf16-valued logits stored as bf16
+  } else {                                                               // a long row (inference, FoldForge 5I28 E3):
+                                                                         // the same bf16-valued logits stored as bf16
     const int smem16 = C::FIXED + 8 * (p.L + 4) * 2;
     if (smem16 <= MWE_SMEM_MAX) {
       raise_smem(pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16>, MWE_SMEM_MAX);
       pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16><<<p.L, C::NTHR, smem16, st>>>(p);
-    } else {                                                             // longer still: the logits are staged in the output rows (global memory, L2), no shared-memory row
+    } else {                                                             // longer still: the logits are staged in the output
+                                                                         // rows (global memory, L2), no shared-memory row
       raise_smem(pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16, true>, C::FIXED);
       pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16, true><<<p.L, C::NTHR, C::FIXED, st>>>(p);
     }
@@ -86,7 +90,8 @@ template <int D, int C, bool ST> void launch_ln_v(const pwa80::LnVParams& p, cud
 }
 
 #ifdef MWE_SM120
-template <int D, int C> constexpr int go_warps() {                           // 99 KiB: the widest tile (8, 4, 3 or 2 warps of 16 rows) that fits
+template <int D, int C> constexpr int go_warps() {                           // 99 KiB: the widest tile (8, 4, 3
+                                                                             // or 2 warps of 16 rows) that fits
   return pwa80::GoCfg<D, C, 8>::SMEM <= MWE_SMEM_MAX ? 8 : pwa80::GoCfg<D, C, 4>::SMEM <= MWE_SMEM_MAX ? 4 : pwa80::GoCfg<D, C, 3>::SMEM <= MWE_SMEM_MAX ? 3 : 2;
 }
 #endif
@@ -138,8 +143,8 @@ template <int DZ, int NMINB> void launch_pair_bwd(const pwa80::PairBwdParams& p,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// block = 32 column quads x 8 row groups: thread (x, y) sums the rows y, y + 8, ... of its quad (loads in flight: R / 8 per thread), then the eight partials are summed in order
-// through shared memory: a fixed association, so the result does not depend on scheduling
+// block = 32 column quads x 8 row groups: thread (x, y) sums the rows y, y + 8, ... of its quad (loads in flight: R / 8 per thread), then
+// the eight partials are summed in order through shared memory: a fixed association, so the result does not depend on scheduling
 template <typename TOut> __global__ void __launch_bounds__(256) reduce_rows_kernel(const float* __restrict__ in, TOut* __restrict__ out, int R, long W) {
   __shared__ float4 red[8][32];
   const long c = ((long)blockIdx.x * 32 + threadIdx.x) * 4;
@@ -204,7 +209,8 @@ void ln_v(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor w
   TORCH_CHECK(false, "ln_v: unsupported (d_msa, d_hidden)");
 }
 
-// m [S, L, D], o [8, L, S C] (the contraction w v), wg [8 C, D], wo [D, 8 C], keep [L, D] bf16 (empty: no dropout) -> out [S, L, D] = m + dropout(Wo (sigmoid(y Wg^T) o))
+// m [S, L, D], o [8, L, S C] (the contraction w v), wg [8 C, D], wo [D, 8 C], keep [L,
+// D] bf16 (empty: no dropout) -> out [S, L, D] = m + dropout(Wo (sigmoid(y Wg^T) o))
 void gate_out(torch::Tensor m, torch::Tensor o, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wg, torch::Tensor wo, torch::Tensor keep, torch::Tensor out, double eps,
               double dscale) {
   check_bf16(m, "m"); check_bf16(o, "o"); check_bf16(wg, "wg"); check_bf16(wo, "wo"); check_bf16(out, "out"); check_f32(lnw, "lnw"); check_f32(lnb, "lnb");
@@ -242,7 +248,8 @@ std::vector<int64_t> bwd_grids(int64_t S, int64_t L, int64_t D, int64_t C) {
   return {};
 }
 
-// m, dres [S, L, D], o [8, L, S C], wg [8 C, D], wo [D, 8 C], keep [L, D] (or empty) -> dO, dgp [8, L, S C] bf16 and part fp32 [nbx, NG, 2 D GCH] (dWo slice | dWg slice per group)
+// m, dres [S, L, D], o [8, L, S C], wg [8 C, D], wo [D, 8 C], keep [L, D] (or empty) -> dO,
+// dgp [8, L, S C] bf16 and part fp32 [nbx, NG, 2 D GCH] (dWo slice | dWg slice per group)
 void glue(torch::Tensor m, torch::Tensor dres, torch::Tensor o, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wg, torch::Tensor wo, torch::Tensor keep, torch::Tensor dO,
           torch::Tensor dgp, torch::Tensor part, double eps, double dscale) {
   check_bf16(m, "m"); check_bf16(dres, "dres"); check_bf16(o, "o"); check_bf16(wg, "wg"); check_bf16(wo, "wo"); check_bf16(dO, "dO"); check_bf16(dgp, "dgp");
@@ -296,7 +303,8 @@ void dgv_bwd(torch::Tensor m, torch::Tensor dres, torch::Tensor dgp, torch::Tens
   TORCH_CHECK(false, "dgv_bwd: unsupported (d_msa, d_hidden)");
 }
 
-// z [L, L, DZ], w bf16 [8, L, L], dw fp32 [8, L, L], key mask uint8 [L] (or empty), lnw / lnb fp32 [DZ], wb [8, DZ] bf16 -> dz [L, L, DZ] bf16, pM fp32 [L, 8, DZ], pS fp32 [L, 8]
+// z [L, L, DZ], w bf16 [8, L, L], dw fp32 [8, L, L], key mask uint8 [L] (or empty), lnw /
+// lnb fp32 [DZ], wb [8, DZ] bf16 -> dz [L, L, DZ] bf16, pM fp32 [L, 8, DZ], pS fp32 [L, 8]
 void pair_bwd(torch::Tensor z, torch::Tensor w, torch::Tensor dw, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wb, torch::Tensor dz, torch::Tensor pM,
               torch::Tensor pS, double eps, int64_t variant) {
   check_bf16(z, "z"); check_bf16(w, "w"); check_bf16(wb, "wb"); check_bf16(dz, "dz"); check_f32(dw, "dw"); check_f32(lnw, "lnw"); check_f32(lnb, "lnb"); check_f32(pM, "pM"); check_f32(pS, "pS");
@@ -355,7 +363,8 @@ void finalize_typed(std::vector<torch::Tensor> inputs,torch::Tensor wb,std::vect
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// the batched products through cuBLASLt with the searched algorithms (pwa_lt_gemm.cuh); false: the shape is not in the table (nothing written)
+// the batched products through cuBLASLt with the searched algorithms
+// (pwa_lt_gemm.cuh); false: the shape is not in the table (nothing written)
 bool lt_bcast(torch::Tensor w, torch::Tensor v, torch::Tensor out, bool transpose) { return pwa_lt::bcast(w, v, out, transpose); }
 bool lt_dw(torch::Tensor d, torch::Tensor v, torch::Tensor out) { return pwa_lt::dw(d, v, out); }
 

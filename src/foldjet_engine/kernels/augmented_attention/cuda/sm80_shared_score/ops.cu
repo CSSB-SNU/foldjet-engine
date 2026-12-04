@@ -1,10 +1,12 @@
 // ops.cu -- torch bindings of the A100 (sm_80) attention-with-shared-bias kernels (the samples share the pair bias; head dim 32 or 48).
 //
-//   attn_fwd       attn_fwd_sm80.cuh      MODE_GATE (inference: sigmoid(g) o over q), MODE_TRAIN (fp32 o + lse), MODE_PLAIN (bf16 o, optional lse)
+//   attn_fwd       attn_fwd_sm80.cuh      MODE_GATE (inference: sigmoid(g) o over q), MODE_TRAIN (fp32 o + lse), MODE_PLAIN (bf16 o,
+//                                         optional lse)
 //   attn_bwd_dq    attn_bwd_dq_sm80.cuh   dq (fp32 or bf16) and the bf16 bias-gradient partials;  db_reduce: their fixed-order sum (fp32)
 //   attn_bwd_dkv   attn_bwd_dkv_sm80.cuh  dk, dv (fp32 or bf16);  bias_transpose: the bias transposed for it
 //   attn_delta     aux_sm80.cuh           the backward's row term sum_d dO o
-//   pair_bias_fwd / pair_bias_bwd         aux_sm80.cuh   the atom width's pair bias (LayerNorm of 16 channels + a 16 -> 4 projection) and its backward
+//   pair_bias_fwd / pair_bias_bwd         aux_sm80.cuh   the atom width's pair bias (LayerNorm of 16 channels + a 16 -> 4 projection) and
+//                                                        its backward
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -12,7 +14,8 @@
 #include "attn_bwd_dkv_sm80.cuh"
 #include "aux_sm80.cuh"
 
-// the opt-in dynamic shared memory the generic pair-bias kernels may take: 160 KB on the A100, 99 KB on the RTX 5090 (MWE_SM120: the sm_120a build)
+// the opt-in dynamic shared memory the generic pair-bias kernels may take:
+// 160 KB on the A100, 99 KB on the RTX 5090 (MWE_SM120: the sm_120a build)
 #ifdef MWE_SM120
 #define AA80_SMEM_CAP 101376
 #else
@@ -25,7 +28,8 @@ void check_bf16(const torch::Tensor& t, const char* name) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kBFloat16, name, ": a bf16 CUDA tensor");
 }
 
-// a token-major operand [T][ld] viewed over `t`: row stride ld (>= H hd), 16-byte aligned rows, and the whole [T][H hd] window inside the storage
+// a token-major operand [T][ld] viewed over `t`: row stride ld (>= H hd),
+// 16-byte aligned rows, and the whole [T][H hd] window inside the storage
 void check_tokens(const torch::Tensor& t, const char* name, int64_t T, int64_t ld, int64_t cols) {
   TORCH_CHECK(ld >= cols && ld % 8 == 0 && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, name, ": row stride / alignment");
   TORCH_CHECK((t.storage_offset() + (T - 1) * ld + cols) * t.element_size() <= (int64_t)t.storage().nbytes(), name, ": tensor extents");
@@ -80,8 +84,9 @@ void check_grad(const torch::Tensor& t, const char* name, int64_t n) {
               ": a contiguous fp32 or bf16 CUDA tensor of ", n, " elements");
 }
 
-// a gradient operand [T][ld] (a view of a wider buffer is fine: the gradient of q / k / v written straight into the columns of the projection's gradient):
-// fp32 or bf16, unit column stride, row stride ld >= cols (a multiple of 2 elements), the whole [T][cols] window inside the storage
+// a gradient operand [T][ld] (a view of a wider buffer is fine: the gradient of q / k / v written straight into the columns of the
+// projection's gradient): fp32 or bf16, unit column stride, row stride ld >= cols (a multiple of 2 elements), the whole [T][cols] window
+// inside the storage
 void check_grad_view(const torch::Tensor& t, const char* name, int64_t T, int64_t ld, int64_t cols) {
   TORCH_CHECK(t.is_cuda() && (t.scalar_type() == at::kFloat || t.scalar_type() == at::kBFloat16) && t.dim() == 2 && t.stride(1) == 1 && t.stride(0) == ld && ld >= cols &&
               ld % 2 == 0, name, ": a fp32 / bf16 CUDA view [T][ld]");
@@ -91,10 +96,13 @@ void check_grad_view(const torch::Tensor& t, const char* name, int64_t T, int64_
 
 }  // namespace
 
-// q / k / v / gate: token-major views [A L][ld] of bf16 (head h = columns [hd h, hd h + hd)), bias [H][L][L] bf16 (masked keys -inf or very negative).
-// MODE_GATE: out = the bf16 tensor the gated result is written to (the caller passes q itself: in place); MODE_TRAIN: out = float [A L][ldo = H hd],
-// lse = float [A][H][L]; MODE_PLAIN: out = bf16 [A L][ldo >= H hd], lse = float [A][H][L] or an empty tensor; MODE_PGATE: as MODE_GATE with the raw-unit bias of MODE_PLAIN.
-// ss: tokens between consecutive samples (<= 0: L); kpen: per-sample key penalties fp32 [A][L] (sample stride kps floats) or an empty tensor (see attn_fwd_sm80.cuh).
+// q / k / v / gate: token-major views [A L][ld] of bf16 (head h = columns [hd
+// h, hd h + hd)), bias [H][L][L] bf16 (masked keys -inf or very negative).
+// MODE_GATE: out = the bf16 tensor the gated result is written to (the caller passes q itself: in place); MODE_TRAIN: out = float [A L][ldo
+// = H hd], lse = float [A][H][L]; MODE_PLAIN: out = bf16 [A L][ldo >= H hd], lse = float [A][H][L] or an empty tensor; MODE_PGATE: as
+// MODE_GATE with the raw-unit bias of MODE_PLAIN.
+// ss: tokens between consecutive samples (<= 0: L); kpen: per-sample key penalties
+// fp32 [A][L] (sample stride kps floats) or an empty tensor (see attn_fwd_sm80.cuh).
 void attn_fwd_shared(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor gate, torch::Tensor out, torch::Tensor lse,
               int64_t A, int64_t L, int64_t H, int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldg, int64_t ldo,
               double scl, double bscl, int64_t mode, int64_t rows, int64_t nkv, int64_t minb, int64_t ss, torch::Tensor kpen, int64_t kps, torch::Tensor shared_mask, int64_t real_length) {
@@ -150,7 +158,8 @@ void attn_fwd_shared(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::T
   FWD_CFG(48, 1, 4, 2, 2, 0)
   FWD_CFG(32, 1, 3, 2, 2, 0) FWD_CFG(32, 2, 3, 2, 2, 0) FWD_CFG(32, 1, 4, 2, 2, 0) FWD_CFG(32, 1, 3, 2, 1, 0) FWD_CFG(32, 2, 3, 2, 1, 0) FWD_CFG(32, 1, 4, 2, 1, 0)
   FWD_CFG(32, 1, 3, 2, 0, 0) FWD_CFG(32, 2, 3, 2, 0, 0) FWD_CFG(32, 1, 4, 2, 0, 0)
-  // the module-level core: MODE_PGATE (inference) and, with a per-sample key mask, MODE_PLAIN / MODE_PGATE (the schedules of ``_fwd_schedule``)
+  // the module-level core: MODE_PGATE (inference) and, with a per-sample
+  // key mask, MODE_PLAIN / MODE_PGATE (the schedules of ``_fwd_schedule``)
   FWD_CFG(48, 1, 4, 2, 3, 0) FWD_CFG(48, 2, 3, 2, 3, 0) FWD_CFG(32, 1, 4, 2, 3, 0) FWD_CFG(32, 2, 3, 2, 3, 0)
   FWD_CFG(48, 1, 4, 2, 2, 1) FWD_CFG(48, 2, 3, 2, 2, 1) FWD_CFG(32, 1, 4, 2, 2, 1) FWD_CFG(32, 2, 3, 2, 2, 1)
   FWD_CFG(48, 1, 4, 2, 3, 1) FWD_CFG(48, 2, 3, 2, 3, 1) FWD_CFG(32, 1, 4, 2, 3, 1) FWD_CFG(32, 2, 3, 2, 3, 1)
@@ -158,9 +167,9 @@ void attn_fwd_shared(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::T
   TORCH_CHECK(false, "attn_fwd: unsupported schedule (hd, rows, nkv, minb, mode, kpen)");
 }
 
-// The backward, query side (attn_bwd_dq_sm80.cuh): q / k / v token-major bf16 views, dov [A L][lddo] bf16, bias [H][L][L] natural units (masked keys -inf),
-// lse / delta [A][H][L] fp32 -> dq [A L][lddq = H hd] fp32 or bf16 (the dtype of the tensor passed) and the partial bias gradients dbp [A / rows][H][L][L]
-// bf16 (``db_reduce`` sums them).
+// The backward, query side (attn_bwd_dq_sm80.cuh): q / k / v token-major bf16 views, dov [A L][lddo] bf16, bias [H][L][L] natural units
+// (masked keys -inf), lse / delta [A][H][L] fp32 -> dq [A L][lddq = H hd] fp32 or bf16 (the dtype of the tensor passed) and the partial
+// bias gradients dbp [A / rows][H][L][L] bf16 (``db_reduce`` sums them).
 void attn_bwd_dq(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor dov, torch::Tensor bias, torch::Tensor lse, torch::Tensor delta,
                  torch::Tensor dq, torch::Tensor dbp, int64_t A, int64_t L, int64_t H, int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t lddo,
                  int64_t lddq, double scl, double bscl, double sm_scale, int64_t rows, int64_t nkv, int64_t minb, int64_t ss, torch::Tensor kpen, int64_t kps) {
@@ -217,7 +226,8 @@ void db_reduce(torch::Tensor dbp, torch::Tensor db, int64_t groups, double scale
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// The backward, key side (attn_bwd_dkv_sm80.cuh): as attn_bwd_dq plus bias_t [H][L][L] = the bias transposed (bias_t[h][k][j]) -> dk / dv [A L][ld] fp32 or bf16.
+// The backward, key side (attn_bwd_dkv_sm80.cuh): as attn_bwd_dq plus bias_t [H][L][L]
+// = the bias transposed (bias_t[h][k][j]) -> dk / dv [A L][ld] fp32 or bf16.
 void attn_bwd_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor dov, torch::Tensor bias_t, torch::Tensor lse, torch::Tensor delta,
                   torch::Tensor dk, torch::Tensor dv, int64_t A, int64_t L, int64_t H, int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t lddo,
                   int64_t lddk, int64_t lddv, double scl, double bscl, double sm_scale, int64_t nst, int64_t minb, int64_t ss, torch::Tensor kpen, int64_t kps) {
@@ -270,7 +280,8 @@ void bias_transpose(torch::Tensor bias, torch::Tensor bias_t, int64_t L) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// delta [A, H, L] fp32 = sum_d dO o per (sample, head, query): dO bf16 [A L][lddo], o bf16 or fp32 [A L][ldo] (head h = columns [hd h, hd h + hd)).
+// delta [A, H, L] fp32 = sum_d dO o per (sample, head, query): dO bf16 [A
+// L][lddo], o bf16 or fp32 [A L][ldo] (head h = columns [hd h, hd h + hd)).
 void attn_delta(torch::Tensor dO, torch::Tensor O, torch::Tensor delta, int64_t A, int64_t L, int64_t H, int64_t hd) {
   check_bf16(dO, "attn_delta dO");
   TORCH_CHECK(O.is_cuda() && (O.scalar_type() == at::kBFloat16 || O.scalar_type() == at::kFloat) && O.dim() == 2 && dO.dim() == 2 && O.size(1) >= H * hd
@@ -302,8 +313,9 @@ const unsigned char* mask_bytes(const torch::Tensor& kv, int64_t nz, const char*
 }
 }  // namespace
 
-// bias bo [4, N, N] (head-major; bf16 for bf16 z, fp32 for fp32 z) from z [NZ, NZ, 16] (bf16 or fp32) and w = gamma * Wb [4, 16] fp32; N a multiple of 64 >= NZ
-// (the attention's length), kv a bool [NZ] key mask or an empty tensor.  A masked or padded key's column holds oscale * PB_MASKED (finite).
+// bias bo [4, N, N] (head-major; bf16 for bf16 z, fp32 for fp32 z) from z [NZ, NZ, 16] (bf16 or fp32) and w = gamma * Wb [4, 16] fp32; N a
+// multiple of 64 >= NZ (the attention's length), kv a bool [NZ] key mask or an empty tensor.  A masked or padded key's column holds oscale
+// * PB_MASKED (finite).
 void pair_bias_fwd(torch::Tensor z, torch::Tensor w, torch::Tensor bo, torch::Tensor kv, int64_t N, int64_t NZ, double eps, double oscale) {
   TORCH_CHECK(z.is_cuda() && (z.scalar_type() == at::kBFloat16 || z.scalar_type() == at::kFloat) && bo.scalar_type() == z.scalar_type() && bo.is_cuda(),
               "pair_bias_fwd: z and bo CUDA tensors of one dtype (bf16 or fp32)");
@@ -331,7 +343,8 @@ template <int H, int R, bool PAD, typename T>
 void launch_gen(const torch::Tensor& z, const torch::Tensor& wcm, torch::Tensor& bo, const unsigned char* kvp, int64_t N, int64_t NZ, int64_t C, double eps, double oscale, float fill) {
   const size_t smem = ((size_t)C * H + H) * sizeof(float);
   TORCH_CHECK(smem <= AA80_SMEM_CAP, "pair_bias_gen: C x H too large for shared memory");
-  static bool set[64] = {};                                   // the attribute is per device (and per instantiation: a static of the template)
+  static bool set[64] = {};                                   // the attribute is per device (and per
+                                                              // instantiation: a static of the template)
   const int dev = at::cuda::current_device() & 63;
   if (!set[dev]) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(aa80_shared_score::pair_bias_gen_kernel<H, R, PAD, T, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, AA80_SMEM_CAP));
@@ -359,8 +372,9 @@ void launch_gen_r(int64_t rows, int64_t H, const torch::Tensor& z, const torch::
 }
 }  // namespace
 
-// The pair bias at any pair width: bo [H, N, N] (z's dtype: bf16 or fp32) = oscale rstd (z . W' - mean sum W') from z [NZ, NZ, C] (C a multiple of 8) and wcm = W' channel-major [C, H] fp32
-// (H = 4, 8, 12, 16, 24, 32); the key mask kv, the padding N > NZ and the fill as ``pair_bias_fwd``.  ``rows`` (1, 2 or 4) is the rows a thread takes (the weights' shared-memory reads are shared by them).
+// The pair bias at any pair width: bo [H, N, N] (z's dtype: bf16 or fp32) = oscale rstd (z . W' - mean sum W') from z [NZ, NZ, C] (C a
+// multiple of 8) and wcm = W' channel-major [C, H] fp32 (H = 4, 8, 12, 16, 24, 32); the key mask kv, the padding N > NZ and the fill as
+// ``pair_bias_fwd``.  ``rows`` (1, 2 or 4) is the rows a thread takes (the weights' shared-memory reads are shared by them).
 void pair_bias_gen(torch::Tensor z, torch::Tensor wcm, torch::Tensor bo, torch::Tensor kv, int64_t N, int64_t NZ, double eps, double oscale, int64_t rows) {
   TORCH_CHECK(z.is_cuda() && (z.scalar_type() == at::kBFloat16 || z.scalar_type() == at::kFloat) && bo.is_cuda() && bo.scalar_type() == z.scalar_type() && z.is_contiguous() && bo.is_contiguous(),
               "pair_bias_gen: z and bo contiguous CUDA tensors of one dtype (bf16 or fp32)");
@@ -420,9 +434,10 @@ void launch_gen_bwd_c(int64_t C, int64_t H, const torch::Tensor& z, const torch:
 }
 }  // namespace
 
-// The backward of ``pair_bias_gen``: dz [NZ, NZ, C] (z's dtype) and the per-block partials pw [grid.x grid.y, H, C] fp32 of dW' (grid.x = ceil(NZ / TE), TE = 128 / 64 / 32 / 16 for C = 64 / 128 /
-// 256 / 512; grid.y = ceil(NZ / rows)) from z, wcm = W' channel-major [C, H] fp32 and db [H, N, N] fp32 (the bias gradient in natural units, summed over the samples); the key mask kv drops
-// dbias on masked keys.  ``rows`` rows per block (the weight gradient is accumulated across them).
+// The backward of ``pair_bias_gen``: dz [NZ, NZ, C] (z's dtype) and the per-block partials pw [grid.x grid.y, H, C] fp32 of dW' (grid.x =
+// ceil(NZ / TE), TE = 128 / 64 / 32 / 16 for C = 64 / 128 / 256 / 512; grid.y = ceil(NZ / rows)) from z, wcm = W' channel-major [C, H] fp32
+// and db [H, N, N] fp32 (the bias gradient in natural units, summed over the samples); the key mask kv drops dbias on masked keys.
+// ``rows`` rows per block (the weight gradient is accumulated across them).
 void pair_bias_gen_bwd(torch::Tensor z, torch::Tensor wcm, torch::Tensor db, torch::Tensor dz, torch::Tensor pw, torch::Tensor kv, int64_t N, int64_t NZ, double eps, int64_t rows) {
   TORCH_CHECK(z.is_cuda() && (z.scalar_type() == at::kBFloat16 || z.scalar_type() == at::kFloat) && dz.is_cuda() && dz.scalar_type() == z.scalar_type() && z.is_contiguous() && dz.is_contiguous()
               && dz.numel() == z.numel(), "pair_bias_gen_bwd: z and dz contiguous CUDA tensors of one dtype (bf16 or fp32)");
@@ -437,7 +452,8 @@ void pair_bias_gen_bwd(torch::Tensor z, torch::Tensor wcm, torch::Tensor db, tor
   else launch_gen_bwd_c<float>(C, H, z, wcm, db, dz, pw, kvp, N, NZ, rows, eps);
 }
 
-// dz [NZ, NZ, 16] (z's dtype) and the per-block partials pw [(N / 64) (N / 32), 4, 16] fp32 of d(W') from db [4, N, N] fp32 (summed over the samples).
+// dz [NZ, NZ, 16] (z's dtype) and the per-block partials pw [(N / 64) (N /
+// 32), 4, 16] fp32 of d(W') from db [4, N, N] fp32 (summed over the samples).
 void pair_bias_bwd(torch::Tensor z, torch::Tensor w, torch::Tensor db, torch::Tensor dz, torch::Tensor pw, torch::Tensor kv, int64_t N, int64_t NZ, double eps) {
   TORCH_CHECK(z.is_cuda() && (z.scalar_type() == at::kBFloat16 || z.scalar_type() == at::kFloat) && dz.scalar_type() == z.scalar_type() && dz.is_cuda(),
               "pair_bias_bwd: z and dz CUDA tensors of one dtype (bf16 or fp32)");

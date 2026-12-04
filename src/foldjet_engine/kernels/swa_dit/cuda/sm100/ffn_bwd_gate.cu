@@ -7,12 +7,13 @@
 // their tiles (K-major B). Tiles of SP augments x AT atoms = 32 rows. dffn: one channel per thread, written in place over the dq2 tile
 // (then MMA operand and TMA-store source). Gate: one hidden unit per thread (the TMEM lane), 16 rows per warpgroup; h / da / db go to
 // row-major staging tiles (2-byte stores, a warp covers 64 contiguous bytes of a row) that leave by TMA stores.
-// TMEM: Wu tiles (a 0-127, a 128-255, b 0-127, b 128-255) at 0 / 64 / 128 / 192, Wd^T tiles at 256 / 320, a^T / b^T / dh^T at 384 / 416 / 448.
+// TMEM: Wu tiles (a 0-127, a 128-255, b 0-127, b 128-255) at 0 / 64 / 128
+// / 192, Wd^T tiles at 256 / 320, a^T / b^T / dh^T at 384 / 416 / 448.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;
 #ifndef WPRE
-#define WPRE 0  // 1 (B200 round 3 part 8): the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
+#define WPRE 0  // 1: the weight forms are complete before this kernel starts -> load them before griddepcontrol.wait
 #endif
 
 constexpr int C = 128, NH = 256, NSMAX = 8, UPT = 2;
@@ -69,7 +70,7 @@ swa_ffn_bwd_gate_sm100(const __grid_constant__ CUtensorMap my, const __grid_cons
   __syncthreads();
   tc_fence_after();
 #if !WPRE
-  pdl_wait();  // programmatic dependent launch (2026-11-17): the setup above overlaps the previous kernel; every global access is below
+  pdl_wait();  // programmatic dependent launch: the setup above overlaps the previous kernel; every global access is below
   pdl_launch();
 #endif
   const uint32_t tmem = B.tmem;
@@ -92,7 +93,7 @@ swa_ffn_bwd_gate_sm100(const __grid_constant__ CUtensorMap my, const __grid_cons
   tc_fence_before();
   __syncthreads();
   tc_fence_after();
-#if WPRE  // B200 round 3 part 8: the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
+#if WPRE  // the weights (made at the head of the forward, wpack_bf16.cu) were read above, before the wait
   pdl_wait();
   pdl_launch();
 #endif
@@ -172,7 +173,8 @@ swa_ffn_bwd_gate_sm100(const __grid_constant__ CUtensorMap my, const __grid_cons
       tma_store_wait0();
     }
   } else if (warp >= 4) {
-    // ------------------------------------------------------------------------------------------------ dffn (channel per thread), gate (hidden unit per thread)
+    // ------------------------------------------------------------------------------------------------
+    // dffn (channel per thread), gate (hidden unit per thread)
     const int wg = (warp - 4) >> 2, qw = warp & 3;
     const uint32_t lb = (uint32_t)qw * 32;
     const int c = (int)lb + lane;                                          // channel (dffn) / hidden unit within the chunk (gate)

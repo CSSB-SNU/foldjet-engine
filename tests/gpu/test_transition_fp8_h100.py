@@ -1,7 +1,7 @@
-"""H100: the experimental e4m3 D128 Transition forward (``kernels/transition/cuda/fp8_sm90a``, opt-in, docs/fp8.md): the FP8 route (D 128, and D 384 / 512) stays inside
-the e4m3 storage error of the fp64 reference (about 3.5 % of the output, 8 % at most), the bf16-expand / bf16-squeeze build with the 2.5.12
-sigmoid reproduces the 2.5.12 default bytes (the same kernel structure), the guard catches a saturated h scale, and the default route is
-untouched while the switch is off (POLICY None)."""
+"""H100: the experimental e4m3 D128 Transition forward (``kernels/transition/cuda/fp8_sm90a``, opt-in, docs/fp8.md): the FP8 route (D 128,
+and D 384 / 512) stays inside the e4m3 storage error of the fp64 reference (about 3.5 % of the output, 8 % at most), the bf16-expand /
+bf16-squeeze build with the 2.5.12 sigmoid reproduces the 2.5.12 default bytes (the same kernel structure), the guard catches a saturated h
+scale, and the default route is untouched while the switch is off (POLICY None)."""
 
 from __future__ import annotations
 

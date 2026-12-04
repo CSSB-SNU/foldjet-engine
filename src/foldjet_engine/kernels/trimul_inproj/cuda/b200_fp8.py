@@ -18,6 +18,7 @@ Served: bf16, one direction or bidirectional, width D 64 / 128 / 256 / 384 / 512
 any L (L % 16 != 0: padded on the host with masked tokens as the default does; ctr8 tiles clip at L), B up to what one launch takes, mask None / bool [B, L], no live dropout; L >= MIN_L (below it the bf16
 route runs unchanged).
 """
+# history: docs/version_history/kernels.trimul_inproj.cuda.b200_fp8.md
 
 from __future__ import annotations
 
@@ -37,16 +38,21 @@ _SRC = Path(__file__).with_name("b200_sources")
 E4M3_MAX = 448.0
 SCALE_FLOOR = 2.0**-30
 
-POLICY = _fp8_env("FOLDJET_ENGINE_TRIMUL_FP8") or None  # None = off; "calib" = static scales (probe on the first eager call); "dynamic" = exact amax every call
-GUARD = os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync")  # "sync" (eager: redo an overflowing call) | "lazy" (capturable) | "off"; under capture always lazy
+# None = off; "calib" = static scales (probe on the first eager call); "dynamic" = exact amax every call
+POLICY = _fp8_env("FOLDJET_ENGINE_TRIMUL_FP8") or None
+# "sync" (eager: redo an overflowing call) | "lazy" (capturable) | "off"; under capture always lazy
+GUARD = os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync")
 HEADROOM = float(os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
 _MINL_ENV = os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
 WIDTHS = (64, 128, 256, 384, 512)
-#: smallest L the e4m3 chain takes, per (width, direction: 1 outgoing / 2 incoming / 0 bidirectional); below it the bf16 route runs unchanged
-#: (B200 measurements: docs/b200/fp8.md). ``FOLDJET_ENGINE_TRIMUL_FP8_MINL=<n>`` replaces every gate (0 = none).
-MIN_L: dict = {(64, 1): 512, (64, 2): 512, (64, 0): 384, (128, 0): 384, (128, 1): 512, (128, 2): 512, (256, 1): 384, (256, 2): 384, (384, 0): 128, (384, 1): 256, (384, 2): 256, (512, 0): 128, (512, 1): 128, (512, 2): 128}  # (width, direction); other cells: MIN_L_DEFAULT. Served only where the gap-measured FP8 / bf16 ratio is <= 0.99; re-measured on a quiet GPU 2026-11-19 (agent G): (128, 0) 512 -> 384, (384, *) 512 -> 128 / 256 / 256 (docs/b200/fp8.md)
+#: smallest L the e4m3 chain takes, per (width, direction: 1 outgoing / 2 incoming / 0 bidirectional); below it the bf16 route runs
+#: unchanged
+#: (B200 measurements: docs/b200/fp8.md); served only where the gap-measured FP8 / bf16 ratio is <= 0.99, other cells: MIN_L_DEFAULT.
+#: ``FOLDJET_ENGINE_TRIMUL_FP8_MINL=<n>`` replaces every gate (0 = none).
+MIN_L: dict = {(64, 1): 512, (64, 2): 512, (64, 0): 384, (128, 0): 384, (128, 1): 512, (128, 2): 512, (256, 1): 384, (256, 2): 384, (384, 0): 128, (384, 1): 256, (384, 2): 256, (512, 0): 128, (512, 1): 128, (512, 2): 128}
 MIN_L_DEFAULT = 256
-#: RoseTTAFold3 floor (every direction / width): quiet-GPU measurement, e4m3 / bf16 gap 1.11-1.39 at L 256-512, 1.02-1.07 at L 768, D128 0.947 at L 1024, D64 0.996 at L 1024 and 0.931 at L 1280 (docs/b200/fp8.md)
+#: RoseTTAFold3 floor (every direction / width): quiet-GPU measurement, e4m3 / bf16 gap 1.11-1.39 at L 256-512, 1.02-1.07 at L 768, D128
+#: 0.947 at L 1024, D64 0.996 at L 1024 and 0.931 at L 1280 (docs/b200/fp8.md)
 MIN_L_RF3 = {64: 1280, 128: 1024}
 GUARD_STATS = {"calls": 0, "retries": 0, "fallbacks": 0, "capture_fallbacks": 0, "calibrations": 0}
 _CACHES: dict = {}   # calibration state per module (key: data_ptr of its to_left weight; dropped when that tensor is freed)
@@ -319,7 +325,8 @@ def serves(module, pair, mask, bidirectional, rf3: bool = False) -> bool:
     from foldjet_engine.kernels.trimul_inproj.cuda import b200_infer as BI
 
     direction = 0 if bidirectional else (1 if module.outgoing else 2)
-    pad128 = (n + 127) // 128 * 128  # ctr8 tiles are 128 wide: a length far from a multiple of 128 wastes the last tile row / column (L400: +5 % slower than the bf16 route)
+    # ctr8 tiles are 128 wide: a length far from a multiple of 128 wastes the last tile row / column (L400: +5 % slower than the bf16 route)
+    pad128 = (n + 127) // 128 * 128
     if n / pad128 < 0.9:
         return False
     npad = TB._padded_length(n)  # L % 16 != 0: padded on the host with masked tokens (the default route's ``_padded_inference``)
@@ -328,7 +335,8 @@ def serves(module, pair, mask, bidirectional, rf3: bool = False) -> bool:
     if TB._plan(module, pair, True, bidirectional)[0] < bsz:  # a call the default splits into several launches: not measured here
         return False
     gate = MIN_L.get((d, direction), MIN_L_DEFAULT)
-    if rf3:  # RoseTTAFold3 (length factor, one sample, D <= 128): the e4m3 chain loses below L 768 on a quiet GPU (docs/b200/fp8.md, agent G)
+    # RoseTTAFold3 (length factor, one sample, D <= 128): the e4m3 chain loses below L 768 on a quiet GPU (docs/b200/fp8.md, agent G)
+    if rf3:
         gate = max(gate, MIN_L_RF3.get(d, 1024))
     return n >= (int(_MINL_ENV) if _MINL_ENV is not None else gate)
 
@@ -360,6 +368,7 @@ def _route_core(module, pair, token_mask, bidirectional, rf3):
     wl = module.to_left.weight
     key = wl.data_ptr()
     if POLICY != "dynamic" and key not in _CACHES and not torch.cuda.is_current_stream_capturing():
-        weakref.finalize(wl, _CACHES.pop, key, None)  # drop the state when the weight is freed (a later module at the same address calibrates its own)
+        # drop the state when the weight is freed (a later module at the same address calibrates its own)
+        weakref.finalize(wl, _CACHES.pop, key, None)
     y = inference([pair, *params], token_mask, direction, key if POLICY != "dynamic" else None, rf3)
     return y

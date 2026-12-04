@@ -49,16 +49,22 @@ def _fp8_parts(value: bool | str | Iterable[str] | None) -> frozenset:
 
 #: the e4m3 parts in force (``pre`` / ``post``; empty: the default)
 FP8_ROWS: frozenset = _fp8_parts(_fp8_env("FOLDJET_ENGINE_ATOMDIT_FP8", ""))
-#: route call counters (``fp8.route_stats()["atom_dit"]``; plain ints at Python call time): ``calls`` = block calls on e4m3, ``pre`` / ``post`` of
-#: those, ``fallbacks`` = block calls the route is on for that ran the default (``why_save``: a gradient, ``why_tf32``: fp32 activations or table,
-#: ``why_rows``: below :data:`MIN_ROWS`); ``why_opts`` / ``why_cond`` kept for the H100 keys (never counted here: every option and per-sample
+#: route call counters (``fp8.route_stats()["atom_dit"]``; plain ints at Python call time): ``calls`` = block calls on e4m3, ``pre`` /
+#: ``post`` of
+#: those, ``fallbacks`` = block calls the route is on for that ran the default (``why_save``: a gradient, ``why_tf32``: fp32 activations or
+#: table,
+#: ``why_rows``: below :data:`MIN_ROWS`); ``why_opts`` / ``why_cond`` kept for the H100 keys (never counted here: every option and
+#: per-sample
 #: conditioning tables are served).
 STATS = {"calls": 0, "pre": 0, "post": 0, "fallbacks": 0, "why_save": 0, "why_tf32": 0, "why_opts": 0, "why_cond": 0, "why_rows": 0}
-#: the fewest block rows M = A N the route takes (RTX 5090, same-process A-B, 6 rounds, docs/fp8.md "RTX 5090" atom DiT): pre + post 0.98 at 1024
+#: the fewest block rows M = A N the route takes (RTX 5090, same-process A-B, 6 rounds, docs/fp8.md "RTX 5090" atom DiT): pre + post 0.98 at
+#: 1024
 #: rows (A1 N1024, Protenix and OpenFold3), 1.08-1.13 from 4096 (A1 N4096, A5 N1024), 1.15-1.42 from 10240
 MIN_ROWS = 4096
-#: the same gate for ESMFold2's atom block (:func:`esm_block`; its 192-key window attention is cheaper, so the GEMMs are a smaller share): pre + post
-#: 0.65 at 1024 rows, 0.94 at 4096 (A1), 0.99 at 5120 (A5 N1024), 1.17-1.20 at 10240 / 16384, 1.27-1.49 from 20480 (same-process A-B, 6 rounds)
+#: the same gate for ESMFold2's atom block (:func:`esm_block`; its 192-key window attention is cheaper, so the GEMMs are a smaller share):
+#: pre + post
+#: 0.65 at 1024 rows, 0.94 at 4096 (A1), 0.99 at 5120 (A5 N1024), 1.17-1.20 at 10240 / 16384, 1.27-1.49 from 20480 (same-process A-B, 6
+#: rounds)
 ESM_MIN_ROWS = 8192
 
 

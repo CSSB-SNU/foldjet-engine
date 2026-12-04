@@ -1,6 +1,7 @@
-"""H100 bidirectional wide TriMul training (``h100_wide_training``): every frozen cuBLASLt entry of ``lt_selection.json`` is well formed and the
-dwg / dwp weight-gradient GEMMs of the served cells find their frozen algorithm in this runtime (no "not offered by this cuBLASLt" warning), with
-every gradient bit-equal to the first heuristic's (the 3.0.0 behaviour on this cuBLASLt: only bit-equal candidates are frozen)."""
+"""H100 bidirectional wide TriMul training (``h100_wide_training``): every frozen cuBLASLt entry of ``lt_selection.json`` is well formed and
+the dwg / dwp weight-gradient GEMMs of the served cells find their frozen algorithm in this runtime (no "not offered by this cuBLASLt"
+warning), with every gradient bit-equal to the first heuristic's (the 3.0.0
+behaviour on this cuBLASLt: only bit-equal candidates are frozen)."""
 
 import json
 import warnings

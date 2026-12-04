@@ -205,7 +205,8 @@ def _b200(t: torch.Tensor) -> bool:
     return t.is_cuda and _cap(t.device.index if t.device.index is not None else torch.cuda.current_device()) == (10, 0)
 
 
-#: B200 (capability 10.0), callers that pass ``by_address`` (the Triton Transition launchers): the TF32 operand forms keyed by the sources' addresses. The weights reach the launchers through the opaque
+#: B200 (capability 10.0), callers that pass ``by_address`` (the Triton Transition launchers): the TF32 operand forms keyed by the sources'
+#: addresses. The weights reach the launchers through the opaque
 #: ops (``kernels/_compile.opaque``) as fresh alias tensors every call, so the identity key of :func:`tf32_cached` never hits there and the
 #: stacked / rounded weights were rebuilt per call (Transition fp32 inference: a stack and two rounding launches, ~8 us of a 70 us call at
 #: [1, 2048, 768] n 2). The key is (address, shape, stride, offset, dtype, version) of each source; like every engine weight cache it is

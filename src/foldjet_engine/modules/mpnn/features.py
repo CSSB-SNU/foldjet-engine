@@ -100,8 +100,8 @@ class RelativePositionEmbedding(BackendModule):
         return relative_position_embed_op(bucket, self.embedding.weight, self.bias, "triton")
 
     def _supports_cuda(self, relative_offset: torch.Tensor, same_chain: torch.Tensor) -> str | None:
-        """A100: the same lookup, its backward's bucket reduction on the sm_80 one-hot matmul (``kernels/integrations/mpnn_msg_sm80.relative_position_embed``):
-        a 16-channel table of at most 79 buckets."""
+        """A100: the same lookup, its backward's bucket reduction on the sm_80 one-hot matmul
+        (``kernels/integrations/mpnn_msg_sm80.relative_position_embed``): a 16-channel table of at most 79 buckets."""
         from foldjet_engine.kernels.integrations import mpnn_msg_sm80
 
         why = mpnn_sm80_unsupported(relative_offset, mpnn_msg_sm80._relpos_loads) or self._supports_triton(relative_offset, same_chain)

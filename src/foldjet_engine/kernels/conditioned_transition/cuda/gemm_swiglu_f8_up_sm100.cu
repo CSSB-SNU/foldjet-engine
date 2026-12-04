@@ -1,12 +1,12 @@
-// gemm_swiglu_f8_up_sm100.cu -- h = bf16(silu(a) * b * u), [a | b | u] = (sx x8) (W8 sw)^T, sm_100a: Boltz-2's up-gated token DiT transition on e4m3 (agent E,
-// 2026-11-19; OPT-IN, token_dit_fp8_b200.py; gemm_swiglu_f8_sm100.cu is untouched).
+// gemm_swiglu_f8_up_sm100.cu -- h = bf16(silu(a) * b * u), [a | b | u] = (sx x8) (W8 sw)^T, sm_100a: Boltz-2's up-gated token DiT
+// transition on e4m3 (OPT-IN, token_dit_fp8_b200.py; gemm_swiglu_f8_sm100.cu is untouched).
 //
-// The 2-CTA structure of gemm_swiglu_f8_sm100.cu with 64-unit hidden chunks: W8 [3 H, D] is the H100 ``_bf16_wab64`` pack, chunk j = rows 192 j .. 192 j + 191 =
-// [Wa 64 | Wb 64 | Wu 64]; one item = (tile pair, chunk j) = M 256, N 192, K D e4m3 products (the pair's CTA c holds B rows 96 c .. 96 c + 95 of the chunk:
-// a 96-row TMA box, = Wa64 + Wb32 | Wb32 + Wu64). Accumulators [a 64 | b 64 | u 64] (192 columns) double-buffered in tensor memory; buffer s is
-// read by epilogue warpgroup s (items q = s, s + 2, ..): the three unit-scale vectors are the pack's row scales (sw[192 j + c], + 64, + 128), the row scale
-// sx[row]. h = bf16(silu(a) b u) with a = acc sx sw: one 64-unit tile [128 rows][64] per item staged for TMA stores.
-// -DDIM=<D> (multiple of 128) -DHMUL=<H / D>.
+// The 2-CTA structure of gemm_swiglu_f8_sm100.cu with 64-unit hidden chunks: W8 [3 H, D] is the H100 ``_bf16_wab64`` pack, chunk j = rows
+// 192 j .. 192 j + 191 = [Wa 64 | Wb 64 | Wu 64]; one item = (tile pair, chunk j) = M 256, N 192, K D e4m3 products (the pair's CTA c holds
+// B rows 96 c .. 96 c + 95 of the chunk: a 96-row TMA box, = Wa64 + Wb32 | Wb32 + Wu64). Accumulators [a 64 | b 64 | u 64] (192 columns)
+// double-buffered in tensor memory; buffer s is read by epilogue warpgroup s (items q = s, s + 2, ..): the three unit-scale vectors are the
+// pack's row scales (sw[192 j + c], + 64, + 128), the row scale sx[row]. h = bf16(silu(a) b u) with a = acc sx sw: one 64-unit tile [128
+// rows][64] per item staged for TMA stores. -DDIM=<D> (multiple of 128) -DHMUL=<H / D>.
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"
 using namespace s100;

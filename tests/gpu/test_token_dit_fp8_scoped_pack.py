@@ -1,6 +1,7 @@
-"""Token DiT e4m3 weight pack and the row gates of graphs captured without ``static_weights()`` (``conditioned_transition.cuda.token_dit_fp8``):
-the pack is made by one ``quant_rows`` pass and only for the placements in force, and the expand takes a captured graph whose weights are
-remade at every replay only from ``MIN_ROWS_SCOPED`` rows (the module A-B of docs/fp8.md "Token DiT FP8 in graphs captured without static weights")."""
+"""Token DiT e4m3 weight pack and the row gates of graphs captured without ``static_weights()``
+(``conditioned_transition.cuda.token_dit_fp8``): the pack is made by one ``quant_rows`` pass and only for the placements in force, and the
+expand takes a captured graph whose weights are remade at every replay only from ``MIN_ROWS_SCOPED`` rows (the module A-B of docs/fp8.md
+"Token DiT FP8 in graphs captured without static weights")."""
 
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ def test_quant_weight_matches_torch_reference(shape) -> None:
     a8, sa = F.quant_weight(w)
     r8, sr = F.quant_weight_ref(w)
     torch.testing.assert_close(sa, sr, rtol=1e-6, atol=0)
-    # multiply by the reciprocal against a divide: a rounding tie of the e4m3 cast may fall the other way (a fraction of a percent of the values)
+    # multiply by the reciprocal against a divide: a rounding tie of the e4m3
+    # cast may fall the other way (a fraction of a percent of the values)
     assert (a8.float() != r8.float()).float().mean() < 1e-2
     deq = a8.float() * sa[:, None]
     assert (
@@ -40,9 +42,9 @@ def test_quant_weight_matches_torch_reference(shape) -> None:
 
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
 def test_quant_rows_near_zero_rows_stay_finite() -> None:
-    """Rows of near-zero values (Protenix v1's expand weights have hundreds of rows with max |w| ~5e-37) and all-zero rows: finite e4m3 bytes and
-    the reference scale (clamp_min(1e-30) / 448). Before the floor the scale was subnormal, 1 / scale inf and 0 * inf NaN (F3 protenix1 FP8:
-    non-finite coordinates at every size, 2026-11-23)."""
+    """Rows of near-zero values (Protenix v1's expand weights have hundreds of rows with max |w| ~5e-37) and all-zero rows: finite e4m3
+    bytes and the reference scale (clamp_min(1e-30) / 448). Before the floor the scale was subnormal, 1 / scale inf and 0 * inf NaN (F3
+    protenix1 FP8: non-finite coordinates at every size)."""
     F = _F()
     w = (torch.randn(64, 768, device="cuda", generator=torch.Generator(device="cuda").manual_seed(2)) * 0.05).bfloat16()
     w[3] = 0
@@ -145,8 +147,8 @@ def test_scoped_capture_row_gates() -> None:
 
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
 def test_capture_reads_the_eager_pack_with_grad_off() -> None:
-    """With grad off a capture is served the e4m3 pack its eager warm-up made (no remake per replay): the eager row gates apply; with no eager pack
-    (or with grad on) the scoped gates do."""
+    """With grad off a capture is served the e4m3 pack its eager warm-up made (no remake per replay): the eager row gates apply; with no
+    eager pack (or with grad on) the scoped gates do."""
     F = _F()
     g = torch.Generator(device="cuda").manual_seed(3)
     mk = lambda n, k: (torch.randn(n, k, device="cuda", generator=g) * 0.05).bfloat16()

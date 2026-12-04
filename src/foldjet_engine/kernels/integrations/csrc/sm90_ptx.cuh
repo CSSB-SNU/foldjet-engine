@@ -241,10 +241,12 @@ __device__ __forceinline__ void load_2d_mc(const void* map, uint32_t dst, uint64
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4}], [%2], %5;\n"
                :: "r"(dst), "l"(map), "r"(sa(bar)), "r"(c0), "r"(c1), "h"(mask) : "memory");
 }
-__device__ __forceinline__ void arrive_remote(uint64_t* b, uint32_t rank) {   // arrive on the same-offset barrier of CTA `rank` in the cluster (CUTLASS ClusterBarrier::arrive form)
+__device__ __forceinline__ void arrive_remote(uint64_t* b, uint32_t rank) {   // arrive on the same-offset barrier of CTA `rank` in
+                                                                              // the cluster (CUTLASS ClusterBarrier::arrive form)
   asm volatile("{\n.reg .b32 ra;\nmapa.shared::cluster.u32 ra, %0, %1;\nmbarrier.arrive.shared::cluster.b64 _, [ra];\n}\n" :: "r"(sa(b)), "r"(rank) : "memory");
 }
-__device__ __forceinline__ void wait_cluster(uint64_t* b, uint32_t parity) {   // a barrier that receives remote arrivals: cluster-scope acquire
+__device__ __forceinline__ void wait_cluster(uint64_t* b, uint32_t parity) {   // a barrier that receives remote
+                                                                               // arrivals: cluster-scope acquire
   asm volatile("{\n.reg .pred p;\nWAITC_%=:\nmbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n@!p bra WAITC_%=;\n}\n" :: "r"(sa(b)), "r"(parity) : "memory");
 }
 __device__ __forceinline__ uint32_t cluster_rank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r)); return r; }

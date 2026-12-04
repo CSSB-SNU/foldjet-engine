@@ -1,5 +1,5 @@
-"""H100 TriMul inference (bf16) at D64 / D128, any L: the K3 built with the k3.cu pipeline macros (``h100_b200style.K3_EXTRA``: K3_XSPF, K3_XEARLY,
-K3_DESC, K3_EPI2) is BIT-IDENTICAL to the plain K3 (one direction, a key mask, L not a multiple of 64 included)."""
+"""H100 TriMul inference (bf16) at D64 / D128, any L: the K3 built with the k3.cu pipeline macros (``h100_b200style.K3_EXTRA``: K3_XSPF,
+K3_XEARLY, K3_DESC, K3_EPI2) is BIT-IDENTICAL to the plain K3 (one direction, a key mask, L not a multiple of 64 included)."""
 
 import pytest
 import torch

@@ -2,20 +2,23 @@
 //
 //   out[i, j, :] = bf16( bf16( sum_(c, e) O[(i, c), (j, e)] Wo[:, (c, e)] / n_ij + bias ) + residual[i, j, :] )
 //
-// i.e. the [i, j, c, e] -> [(i, j), (c, e)] permute, the division by the mask count n_ij (in the fp32 accumulator: the projection is linear, so
-// (O / n) Wo == (O Wo) / n, and one bf16 rounding of the module's `out / norm` goes away), the d_hidden^2 -> d_pair projection, the bias and the
-// optional pair residual in ONE pass over O (the module spends four).  normalize_before_proj = false (ESMFold2) divides after the bias.
+// i.e. the [i, j, c, e] -> [(i, j), (c, e)] permute, the division by the mask count n_ij (in the fp32 accumulator: the projection is
+// linear, so (O / n) Wo == (O Wo) / n, and one bf16 rounding of the module's `out / norm` goes away), the d_hidden^2 -> d_pair projection,
+// the bias and the optional pair residual in ONE pass over O (the module spends four).  normalize_before_proj = false (ESMFold2) divides
+// after the bias.
 //
-// A CTA owns BI i x BJ = 32 j pairs (M = BI * 32 rows) and a column tile of CZ outputs (all of them at d_pair 128); K = 1024 = (c, e) runs in 16 chunks of 64 = two c values.  The A tile
-// of a chunk is the pair-major view of O: for one (i, c) the 32 j x 32 e values are 2 KiB contiguous in O (cp.async, 16 B, one warp = 8 pairs =
-// 512 contiguous bytes), the B tile is the chunk's 64 columns of Wo (rows of 128 B, L2 resident).  Both are 128-byte rows with the XOR swizzle;
-// mma.sync m16n8k16, a multi-stage cp.async ring and one barrier per chunk.  The accumulators are staged as a bf16 [pairs][d_pair] tile in shared
-// memory and stored (with the residual) as 16-byte vectors along the pair rows: out[i, j0.., :] is contiguous.
+// A CTA owns BI i x BJ = 32 j pairs (M = BI * 32 rows) and a column tile of CZ outputs (all of them at d_pair 128); K = 1024 = (c, e) runs
+// in 16 chunks of 64 = two c values.  The A tile of a chunk is the pair-major view of O: for one (i, c) the 32 j x 32 e values are 2 KiB
+// contiguous in O (cp.async, 16 B, one warp = 8 pairs = 512 contiguous bytes), the B tile is the chunk's 64 columns of Wo (rows of 128 B,
+// L2 resident).  Both are 128-byte rows with the XOR swizzle; mma.sync m16n8k16, a multi-stage cp.async ring and one barrier per chunk.
+// The accumulators are staged as a bf16 [pairs][d_pair] tile in shared memory and stored (with the residual) as 16-byte vectors along the
+// pair rows: out[i, j0.., :] is contiguous.
 //
-// Shapes (EpCfg).  The shipped CTA is 4 i x 32 j = 128 pairs x 128 channels, 8 warps (2 x 4 grid, warp tile 64 x 32), two CTAs per SM (one's store phase hides
-// under the other's mma): d_pair 128 is one column tile; at 256 / 384 the column tiles (n0 = 0, 128, ..) are the fastest grid axis, so the 2-3 CTAs that share an A
-// tile (the 256 KiB pair-major view of O) run together and read it from L2 after the first.  Kept as variants: WIDE (16 warps in a 4 x 4 grid, warp tile 32 x d_pair / 4,
-// all channels, one CTA per SM: the Wo chunk loaded once per 128 pairs; 11-23 % slower than the column tiles) and the first version (8 warps, 64 pairs, all channels).
+// Shapes (EpCfg).  The shipped CTA is 4 i x 32 j = 128 pairs x 128 channels, 8 warps (2 x 4 grid, warp tile 64 x 32), two CTAs per SM
+// (one's store phase hides under the other's mma): d_pair 128 is one column tile; at 256 / 384 the column tiles (n0 = 0, 128, ..) are the
+// fastest grid axis, so the 2-3 CTAs that share an A tile (the 256 KiB pair-major view of O) run together and read it from L2 after the
+// first.  Kept as variants: WIDE (16 warps in a 4 x 4 grid, warp tile 32 x d_pair / 4, all channels, one CTA per SM: the Wo chunk loaded
+// once per 128 pairs; 11-23 % slower than the column tiles) and the first version (8 warps, 64 pairs, all channels).
 #pragma once
 #include "sm80_common.cuh"
 
@@ -34,7 +37,8 @@ struct EpilogueParams {
   int norm_first;                // 1: out = acc / n + bias (AF3 order), 0: (acc + bias) / n
   int cz;                        // the full d_pair (a CTA of CZ channels covers the column tile n0 = (blockIdx.x % ntile) CZ of it)
   int ntile;                     // d_pair / CZ column tiles: the fastest grid axis, so the CTAs that share an A tile run together
-  float norm_min = 1.f;          // the pair divisor max(n, norm_min) + norm_add: (1, 0) the clamped count, (0, offset) AlphaFold 3's n + count_offset
+  float norm_min = 1.f;          // the pair divisor max(n, norm_min) + norm_add: (1, 0) the
+                                 // clamped count, (0, offset) AlphaFold 3's n + count_offset
   float norm_add = 0.f;
 };
 
@@ -57,8 +61,9 @@ DEVI void ep_load_stage(const EpilogueParams& p, uint32_t sA, uint32_t sB, int k
   using C = EpCfg<CZ, NSTAGE, NMINB, WIDE>;
   const int c0 = kc * 2;
   {
-    // a warp = 8 consecutive j x 4 chunks of 16 B (512 contiguous bytes of O); consecutive lanes take consecutive rows of the tile, so the eight
-    // lanes of a shared-memory write phase fall on eight distinct swizzled bank groups.  16 warps: the c value and the i parity come from the warp index too
+    // a warp = 8 consecutive j x 4 chunks of 16 B (512 contiguous bytes of O); consecutive lanes take consecutive rows of the tile, so the
+    // eight lanes of a shared-memory write phase fall on eight distinct swizzled bank groups.  16 warps: the c value and the i parity come
+    // from the warp index too
     const int e8 = (tid >> 3) & 3, jl = (tid & 7) + 8 * ((tid >> 5) & 3), cc = (tid >> 7) & 1, il0 = WIDE ? (tid >> 8) : 0;
 #pragma unroll
     for (int il = il0; il < C::BI; il += (WIDE ? 2 : 1)) {
@@ -95,7 +100,8 @@ __global__ void __launch_bounds__(EpCfg<CZ, NSTAGE, NMINB, WIDE>::NTHR, EpCfg<CZ
     const int il = tid / C::BJ, jl = tid % C::BJ, i = i0 + il, j = j0 + jl;
     float n = p.norm_const;
     if ((i < p.L) & (j < p.L) && p.norm != nullptr) n = p.norm[(long)i * p.L + j];
-    sinv[tid] = 1.0f / (fmaxf(n, p.norm_min) + p.norm_add); // consume raw mask counts without a separate clamp pass (divisor max(n, norm_min) + norm_add)
+    sinv[tid] = 1.0f / (fmaxf(n, p.norm_min) + p.norm_add); // consume raw mask counts without a separate clamp
+                                                            // pass (divisor max(n, norm_min) + norm_add)
   }
   for (int v = tid; v < CZ; v += C::NTHR) sbias[v] = p.bias[n0 + v];
 

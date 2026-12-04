@@ -1,6 +1,7 @@
-"""RTX 5090 (sm_120a) TriMul inference: the output stages and the one-CTA-per-tile front of the D64 / D128 paths are sized for two (k3s, k3w BN 64) / three (k1t) CTAs an SM
-in the 100 KB of an SM (the statistics exchange of k3s / k3w shares one area, k1t keeps its statistics in registers), and D 128 inference with in-kernel statistics runs k3w as
-two BN 64 CTAs per token tile.  The MMAs, their k order and the epilogue arithmetic are those of the larger forms: the outputs are bitwise equal."""
+"""RTX 5090 (sm_120a) TriMul inference: the output stages and the one-CTA-per-tile front of the D64 / D128 paths are sized for two (k3s, k3w
+BN 64) / three (k1t) CTAs an SM in the 100 KB of an SM (the statistics exchange of k3s / k3w shares one area, k1t keeps its statistics in
+registers), and D 128 inference with in-kernel statistics runs k3w as two BN 64 CTAs per token tile.  The MMAs, their k order and the
+epilogue arithmetic are those of the larger forms: the outputs are bitwise equal."""
 
 import copy
 

@@ -4,11 +4,12 @@
 //   dP^T = V . dO^T,  dS^T = P^T (dP^T - delta[q])
 //   dv = sum_q P^T dO        dk = sm_scale sum_q dS^T Q
 //
-// One CTA task = (z, head h, 128-key tile) of ONE pair row i (grid.y); warp w owns the 16 keys [16 w, 16 w + 16): K and V of the tile sit in registers as the
-// A operands of S^T = K Q^T and dP^T = V dO^T, dk / dv accumulate over the query tiles of the row.  The query tiles stream through an NST-stage
-// cp.async ring: Q, dO, the row terms lse / delta and the TRANSPOSED bias tile bias^T[k][q] (the host hands the bias transposed: [z h][k][j], so its tile
-// reads like the forward's bias tile).  Per query tile (BN = 32): S^T and dP^T (mma; B operands = the Q / dO rows, ldmatrix), P^T and dS^T (fp32),
-// dv += P^T dO and dk += dS^T Q (mma; B operands = dO / Q via ldmatrix.trans).  The row terms of a thread's columns are two floats per n tile (shared memory).
+// One CTA task = (z, head h, 128-key tile) of ONE pair row i (grid.y); warp w owns the 16 keys [16 w, 16 w + 16): K and V of the tile sit
+// in registers as the A operands of S^T = K Q^T and dP^T = V dO^T, dk / dv accumulate over the query tiles of the row.  The query tiles
+// stream through an NST-stage cp.async ring: Q, dO, the row terms lse / delta and the TRANSPOSED bias tile bias^T[k][q] (the host hands the
+// bias transposed: [z h][k][j], so its tile reads like the forward's bias tile).  Per query tile (BN = 32): S^T and dP^T (mma; B operands =
+// the Q / dO rows, ldmatrix), P^T and dS^T (fp32), dv += P^T dO and dk += dS^T Q (mma; B operands = dO / Q via ldmatrix.trans).  The row
+// terms of a thread's columns are two floats per n tile (shared memory).
 #pragma once
 #include "attn_fwd_sm80.cuh"
 
@@ -40,8 +41,8 @@ struct DkvCfg {
   static constexpr int SMEM = OFF_STAGE + NST * STAGE;
 };
 
-// The cp.async work of one pipeline stage of the key side (query tile s of the pair row: Q, dO, lse | delta, the transposed bias tile) with everything that depends
-// on the thread only made once (see KVBiasLoader).
+// The cp.async work of one pipeline stage of the key side (query tile s of the pair row: Q, dO, lse | delta, the transposed bias tile) with
+// everything that depends on the thread only made once (see KVBiasLoader).
 template <class G>
 struct QdLoader {
   static constexpr int BN = G::BN, BI = BN / 16;
@@ -59,7 +60,8 @@ struct QdLoader {
     qd_dst = (is_q ? 0 : G::QD_BYTES) + swz64(token, g);
     qd_ld = is_q ? ldq : lddo;
     qd_src = (is_q ? q : dov) + (rowtok + token) * qd_ld + h * TA_D + g * 8;
-    {                                                          // lse | delta of the BN queries: 2 x BN floats = 16 chunks of 16 B (threads 0-15)
+    {                                                          // lse | delta of the BN queries: 2 x BN
+                                                               // floats = 16 chunks of 16 B (threads 0-15)
       const int which = (tid >> 3) & 1, c = tid & 7;
       rt_src = (which ? delta : lse) + (plane + row) * L + c * 4;
       rt_dst = 2 * G::QD_BYTES + which * (BN * 4) + c * 16;

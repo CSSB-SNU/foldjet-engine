@@ -230,8 +230,8 @@ extern "C" __global__ __launch_bounds__(128) void h_attn_dq_tf32(const float* __
 constexpr int BSK = 193;
 constexpr int BSW = 132;   // per-warp band: 16 keys x 128 queries (row stride 132: float2 reads)
 #ifdef MWE_SM120
-// RTX 5090 (sm_120a build, 99 KB of shared memory per block): no bias band in shared memory -- each lane reads its bias values from global memory
-// (the band is the CTA's 33 KB, L2-resident), the rest of the layout as below
+// RTX 5090 (sm_120a build, 99 KB of shared memory per block): no bias band in shared memory -- each lane reads its bias values from global
+// memory (the band is the CTA's 33 KB, L2-resident), the rest of the layout as below
 constexpr int BAND = 0;
 #else
 constexpr int BAND = 4 * 16 * BSW;
@@ -304,7 +304,8 @@ extern "C" __global__ __launch_bounds__(128) void h_attn_dkv_tf32(const float* _
       const int c0 = qr + 2 * t;
       const float2 lq = *reinterpret_cast<const float2*>(sl + c0), dq2 = *reinterpret_cast<const float2*>(sl + 192 + c0);
 #ifdef MWE_SM120
-      // the band entry (key row kr + g [+ 8], query column 8 i + 2 t [+ 1]) straight from the bias (-inf outside the window), as the band fill below would
+      // the band entry (key row kr + g [+ 8], query column 8 i + 2 t [+ 1]) straight
+      // from the bias (-inf outside the window), as the band fill below would
       auto bias_at = [&](int row, int col) -> float {
         const int qq = qs + qoff + col;
         if (qq < 0 || qq >= N) return -INFINITY;

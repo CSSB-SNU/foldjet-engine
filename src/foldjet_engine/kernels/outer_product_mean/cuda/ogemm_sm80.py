@@ -37,14 +37,16 @@ def live_tokens(mask_u8: torch.Tensor) -> torch.Tensor:
 
     if _msa_card.sm120():
         if mask_u8.is_cuda and mask_u8.dim() == 2 and mask_u8.element_size() == 1:
-            # RTX 5090: the one-launch column reduction (``gemm_sm120.live_tokens``: 3.6 us against the torch amax's 8.4 us + a copy at S 1024, L 128); 0 / 1 masks: the same bytes
+            # RTX 5090: the one-launch column reduction (``gemm_sm120.live_tokens``: 3.6 us against the torch amax's 8.4 us + a copy at S
+            # 1024, L 128); 0 / 1 masks: the same bytes
             from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
             return gemm_sm120.live_tokens(mask_u8, mask_u8.shape[0], mask_u8.shape[1])
         return mask_u8.amax(0).contiguous()
     if mask_u8.shape[0] > 2048:  # (the one-block-column kernel is latency bound at a deep MSA)
         return mask_u8.amax(0).contiguous()
-    return ext().live_tokens(mask_u8.contiguous())  # A100: one small kernel (torch's amax over the MSA rows costs 13-21 us at S <= 2048, this 8-10 us)
+    # A100: one small kernel (torch's amax over the MSA rows costs 13-21 us at S <= 2048, this 8-10 us)
+    return ext().live_tokens(mask_u8.contiguous())
 
 
 def outer(a: torch.Tensor, b: torch.Tensor, live: torch.Tensor, ch: int = 32, out: torch.Tensor | None = None) -> torch.Tensor:
