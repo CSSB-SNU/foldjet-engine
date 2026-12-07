@@ -781,3 +781,6 @@ mpnn_edge_input_fwd,mpnn_edge_input,ProteinMPNN,forward,1
 mpnn_edge_input_bwd,mpnn_edge_input,ProteinMPNN,backward,1
 mpnn_output_fwd,mpnn_output,ProteinMPNN,forward,1
 mpnn_output_bwd,mpnn_output,ProteinMPNN,backward,1
+mpnn_loss_fwd,mpnn_output,ProteinMPNN,forward_train,1
+mpnn_loss_finalize,mpnn_output,ProteinMPNN,forward_train,1
+mpnn_loss_bwd,mpnn_output,ProteinMPNN,backward,1

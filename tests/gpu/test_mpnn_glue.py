@@ -329,3 +329,43 @@ def test_model_train_dropout_runs_and_is_statistically_the_reference():
         losses[backend] = torch.tensor(values)
     spread = max(float(losses["pytorch"].std()), float(losses["triton"].std()), 1e-3)
     assert abs(float(losses["pytorch"].mean() - losses["triton"].mean())) < 4 * spread, losses
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize(("batch", "length", "smoothing"), [(1, 1, 0.0), (3, 77, 0.1), (2, 1030, 0.0), (8, 4096, 0.1)])
+def test_item_balanced_loss_triton_vs_fp64(batch, length, smoothing, dtype):
+    from foldjet_engine.modules.mpnn.loss import item_balanced_cross_entropy
+
+    g = torch.Generator(device="cuda").manual_seed(batch * length)
+    logits = (3 * torch.randn(batch, 21, length, device="cuda", generator=g)).to(dtype)
+    target = torch.randint(0, 21, (batch, length), device="cuda", generator=g)
+    target[torch.rand(batch, length, device="cuda", generator=g) < 0.1] = -100
+    loss_mask = torch.rand(batch, length, device="cuda", generator=g) < 0.8
+    residue_mask = (torch.rand(batch, length, device="cuda", generator=g) < 0.9).float()
+    if batch > 1:
+        loss_mask[1] = False  # an item without supervision
+    else:
+        loss_mask[:] = True
+        target[:] = 3
+        residue_mask[:] = 1.0
+    cotangent = torch.randn(batch, device="cuda", generator=g)
+    names = ("loss", "item_loss_sum", "per_item_loss", "per_item_supervision_weight", "active_item_count", "supervised_token_count",
+             "supervision_weight")  # fmt: skip
+
+    def run(backend, precision):
+        x = logits.to(precision).requires_grad_()
+        out = item_balanced_cross_entropy(
+            x, target, loss_mask, residue_mask=residue_mask, label_smoothing=smoothing, backend=backend
+        )
+        (out.loss + 0.5 * out.item_loss_sum + (out.per_item_loss * cotangent.to(out.per_item_loss.dtype)).sum()).backward()
+        return {n: getattr(out, n).detach() for n in names} | {"d_logits": x.grad}
+
+    reference, pytorch, ours = run("pytorch", torch.float64), run("pytorch", dtype), run("triton", dtype)
+    for name, ref in reference.items():
+        got, py = ours[name].double(), pytorch[name].double()
+        ref = ref.double()
+        assert got.shape == ref.shape and ours[name].is_floating_point() == pytorch[name].is_floating_point(), name
+        scale = float(ref.abs().max().clamp_min(1e-30))
+        mine = float((got - ref).abs().max()) / scale
+        theirs = float((py - ref).abs().max()) / scale
+        assert mine <= max(theirs, 8e-3 if dtype == torch.bfloat16 else 1e-5), (name, mine, theirs)

@@ -1,132 +1,65 @@
 {
   "gpu": "NVIDIA GeForce RTX 5090 (sm120)",
-  "source": "Swept by hand on the RTX 5090 (graph-captured step, triton.testing.do_bench, top 4 kept, fastest first) at the row buckets the ProteinMPNN requirements reach; the ms are the whole fwd+bwd step of the isolated module, reference only.",
-  "version": 1,
+  "source": "Swept by hand on the RTX 5090 (each candidate captured into a CUDA graph at its first launch in the isolated ProteinMPNN modules, median of 5 x 8 replays, top 4 kept, fastest first), L = 64..4096, B = 1 and 8, train and eval; ms is the kernel alone, reference only.",
+  "version": 3,
   "ops": {
     "mpnn_transition_fwd_triton": {
-      "float32|M=1024|DROPOUT=0,HAS_MASK=1,SAVE=0": [
+      "float32|M=4096|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
         {
           "kwargs": {
-            "BLOCK_M": 16,
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.029212
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.03096
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.034544
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
             "CHUNK": 128
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.023272
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.024041
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.024612
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.026165
+          "ms": 0.034724
         }
       ],
-      "float32|M=1024|DROPOUT=1,HAS_MASK=1,SAVE=1": [
+      "float32|M=1024|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
         {
           "kwargs": {
             "BLOCK_M": 16,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.090463
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.095891
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 128
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.096174
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.09683
-        }
-      ],
-      "float32|M=1024|DROPOUT=0,HAS_MASK=1,SAVE=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 128
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.090317
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.091198
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.091395
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
             "CHUNK": 128
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.092739
-        }
-      ],
-      "float32|M=2048|DROPOUT=0,HAS_MASK=1,SAVE=0": [
+          "ms": 0.020448
+        },
         {
           "kwargs": {
             "BLOCK_M": 16,
-            "CHUNK": 32
+            "CHUNK": 64
           },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.022919
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.020484
         },
         {
           "kwargs": {
@@ -135,54 +68,36 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.02369
+          "ms": 0.022656
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.02452
+        }
+      ],
+      "float32|M=2048|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
             "CHUNK": 128
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.025909
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.026543
-        }
-      ],
-      "float32|M=2048|DROPOUT=1,HAS_MASK=1,SAVE=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.085488
+          "ms": 0.02272
         },
         {
           "kwargs": {
             "BLOCK_M": 16,
             "CHUNK": 64
           },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.086452
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
           "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.087971
+          "num_stages": 1,
+          "ms": 0.0228
         },
         {
           "kwargs": {
@@ -191,36 +106,74 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.088138
+          "ms": 0.026576
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.02678
         }
       ],
-      "float32|M=2048|DROPOUT=0,HAS_MASK=1,SAVE=1": [
+      "float32|M=4096|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.02688
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.028704
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.02934
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.030696
+        }
+      ],
+      "float32|M=1024|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
         {
           "kwargs": {
             "BLOCK_M": 16,
-            "CHUNK": 32
+            "CHUNK": 128
           },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.079557
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018432
         },
         {
           "kwargs": {
             "BLOCK_M": 16,
             "CHUNK": 64
           },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.080263
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 128
-          },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.080597
+          "ms": 0.018464
         },
         {
           "kwargs": {
@@ -229,74 +182,7 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.080934
-        }
-      ],
-      "float32|M=4096|DROPOUT=0,HAS_MASK=1,SAVE=0": [
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 128
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.028154
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.028393
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.028775
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.030264
-        }
-      ],
-      "float32|M=4096|DROPOUT=1,HAS_MASK=1,SAVE=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.097275
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 128
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.098138
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.098493
+          "ms": 0.018652
         },
         {
           "kwargs": {
@@ -305,94 +191,56 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.099851
+          "ms": 0.020452
         }
       ],
-      "float32|M=4096|DROPOUT=0,HAS_MASK=1,SAVE=1": [
+      "float32|M=2048|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
             "CHUNK": 128
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.09139
+          "ms": 0.020748
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
             "CHUNK": 64
           },
           "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.091436
+          "num_stages": 1,
+          "ms": 0.022508
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.091611
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.093732
-        }
-      ],
-      "float32|M=8192|DROPOUT=0,HAS_MASK=1,SAVE=0": [
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.039564
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
+            "BLOCK_M": 16,
             "CHUNK": 128
           },
-          "num_warps": 8,
+          "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.040335
+          "ms": 0.022564
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
             "CHUNK": 64
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.040398
-        },
+          "ms": 0.022716
+        }
+      ],
+      "float32|M=8192|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
         {
           "kwargs": {
             "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.0484
-        }
-      ],
-      "float32|M=8192|DROPOUT=1,HAS_MASK=1,SAVE=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
             "CHUNK": 64
           },
-          "num_warps": 4,
+          "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.160746
+          "ms": 0.04096
         },
         {
           "kwargs": {
@@ -401,7 +249,7 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.164484
+          "ms": 0.04096
         },
         {
           "kwargs": {
@@ -410,19 +258,28 @@
           },
           "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.169106
+          "ms": 0.04302
         },
         {
           "kwargs": {
             "BLOCK_M": 64,
             "CHUNK": 32
           },
-          "num_warps": 4,
+          "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.176961
+          "ms": 0.049152
         }
       ],
-      "float32|M=8192|DROPOUT=0,HAS_MASK=1,SAVE=1": [
+      "float32|M=8192|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.032768
+        },
         {
           "kwargs": {
             "BLOCK_M": 64,
@@ -430,7 +287,7 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.14567
+          "ms": 0.03282
         },
         {
           "kwargs": {
@@ -439,28 +296,247 @@
           },
           "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.145714
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.145812
+          "ms": 0.035232
         },
         {
           "kwargs": {
             "BLOCK_M": 64,
             "CHUNK": 32
           },
-          "num_warps": 4,
+          "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.153176
+          "ms": 0.038928
         }
       ],
-      "float32|M=16384|DROPOUT=0,HAS_MASK=1,SAVE=0": [
+      "float32|M=128|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018576
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018588
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.02048
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.022532
+        }
+      ],
+      "float32|M=128|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.01642
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018432
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.018432
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018432
+        }
+      ],
+      "float32|M=256|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018672
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.019624
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.02064
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.022456
+        }
+      ],
+      "float32|M=256|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.016576
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018404
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018432
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018592
+        }
+      ],
+      "float32|M=512|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018668
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.020404
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.022444
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.022496
+        }
+      ],
+      "float32|M=512|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.017908
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018436
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018452
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018688
+        }
+      ],
+      "float32|M=16384|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=1": [
         {
           "kwargs": {
             "BLOCK_M": 64,
@@ -468,7 +544,16 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.064424
+          "ms": 0.130808
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.135144
         },
         {
           "kwargs": {
@@ -477,28 +562,19 @@
           },
           "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.065635
+          "ms": 0.141664
         },
         {
           "kwargs": {
             "BLOCK_M": 32,
-            "CHUNK": 64
+            "CHUNK": 128
           },
-          "num_warps": 4,
+          "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.067294
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.073725
+          "ms": 0.155656
         }
       ],
-      "float32|M=16384|DROPOUT=1,HAS_MASK=1,SAVE=1": [
+      "float32|M=16384|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
         {
           "kwargs": {
             "BLOCK_M": 64,
@@ -506,7 +582,16 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.258502
+          "ms": 0.11442
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.11618
         },
         {
           "kwargs": {
@@ -515,7 +600,45 @@
           },
           "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.260857
+          "ms": 0.126472
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 32
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.145412
+        }
+      ],
+      "float32|M=4096|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.02658
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.026624
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.026656
         },
         {
           "kwargs": {
@@ -524,19 +647,200 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.262587
+          "ms": 0.026844
+        }
+      ],
+      "float32|M=4096|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.024568
         },
         {
           "kwargs": {
             "BLOCK_M": 32,
-            "CHUNK": 32
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.024588
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
           },
           "num_warps": 4,
-          "num_stages": 3,
-          "ms": 0.272306
+          "num_stages": 1,
+          "ms": 0.024832
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.026528
         }
       ],
-      "float32|M=16384|DROPOUT=0,HAS_MASK=1,SAVE=1": [
+      "float32|M=1024|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.016408
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018432
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018436
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018676
+        }
+      ],
+      "float32|M=1024|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.01636
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.01664
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018432
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018444
+        }
+      ],
+      "float32|M=2048|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018664
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.02052
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.020736
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.022524
+        }
+      ],
+      "float32|M=2048|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.0186
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.02048
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.020496
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.020504
+        }
+      ],
+      "float32|M=8192|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
         {
           "kwargs": {
             "BLOCK_M": 64,
@@ -544,7 +848,7 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.248632
+          "ms": 0.035076
         },
         {
           "kwargs": {
@@ -552,8 +856,17 @@
             "CHUNK": 64
           },
           "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.249329
+          "num_stages": 1,
+          "ms": 0.035148
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 32
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.035584
         },
         {
           "kwargs": {
@@ -562,19 +875,28 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.254095
+          "ms": 0.036516
+        }
+      ],
+      "float32|M=8192|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 32
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.032108
         },
         {
           "kwargs": {
             "BLOCK_M": 64,
-            "CHUNK": 32
+            "CHUNK": 64
           },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.258842
-        }
-      ],
-      "float32|M=65536|DROPOUT=0,HAS_MASK=1,SAVE=0": [
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.032848
+        },
         {
           "kwargs": {
             "BLOCK_M": 64,
@@ -582,101 +904,273 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.187307
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 2,
-          "ms": 0.196092
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.206284
+          "ms": 0.033008
         },
         {
           "kwargs": {
             "BLOCK_M": 32,
             "CHUNK": 64
           },
-          "num_warps": 4,
+          "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.210185
+          "ms": 0.034956
         }
       ],
-      "float32|M=65536|DROPOUT=1,HAS_MASK=1,SAVE=1": [
+      "float32|M=128|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
         {
           "kwargs": {
-            "BLOCK_M": 64,
+            "BLOCK_M": 16,
             "CHUNK": 128
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.847562
+          "ms": 0.014556
         },
         {
           "kwargs": {
-            "BLOCK_M": 64,
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.016488
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
             "CHUNK": 64
           },
           "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.862418
+          "ms": 0.01664
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
             "CHUNK": 64
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.877686
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.881994
+          "ms": 0.018496
         }
       ],
-      "float32|M=65536|DROPOUT=0,HAS_MASK=1,SAVE=1": [
+      "float32|M=128|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
         {
           "kwargs": {
-            "BLOCK_M": 64,
+            "BLOCK_M": 16,
             "CHUNK": 128
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.828308
+          "ms": 0.01428
         },
         {
           "kwargs": {
-            "BLOCK_M": 64,
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.01638
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.016412
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
             "CHUNK": 64
           },
           "num_warps": 8,
           "num_stages": 2,
-          "ms": 0.835657
+          "ms": 0.016512
+        }
+      ],
+      "float32|M=256|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.014504
         },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.01654
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018416
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.018428
+        }
+      ],
+      "float32|M=256|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.01438
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.016312
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.0164
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.0166
+        }
+      ],
+      "float32|M=512|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.014592
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.016552
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.018384
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.018436
+        }
+      ],
+      "float32|M=512|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.0144
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.016472
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.016568
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 2,
+          "ms": 0.018388
+        }
+      ],
+      "float32|M=16384|DROPOUT=1,HAS_MASK=1,SAVE=1,UPDATE=0": [
         {
           "kwargs": {
             "BLOCK_M": 64,
             "CHUNK": 32
           },
           "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.84938
+          "num_stages": 1,
+          "ms": 0.0927
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 32
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.104172
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.111384
         },
         {
           "kwargs": {
@@ -685,12 +1179,106 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.853215
+          "ms": 0.116032
+        }
+      ],
+      "float32|M=16384|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 32
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.087848
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 32
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.0968
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.1047
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.110356
         }
       ]
     },
     "mpnn_transition_bwd_triton": {
-      "bfloat16+float32|M=1024|DROPOUT=1,HAS_MASK=1": [
+      "bfloat16+float32|M=4096|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.047256
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.051232
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.051376
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.053252
+        }
+      ],
+      "bfloat16+float32|M=1024|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.034812
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.034812
+        },
         {
           "kwargs": {
             "BLOCK_M": 16,
@@ -698,7 +1286,112 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.08931
+          "ms": 0.036856
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.036964
+        }
+      ],
+      "bfloat16+float32|M=2048|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.038384
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.038912
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.040712
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.042488
+        }
+      ],
+      "bfloat16+float32|M=8192|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.089344
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.098844
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.09964
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.099732
+        }
+      ],
+      "bfloat16+float32|M=128|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.032768
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.032776
         },
         {
           "kwargs": {
@@ -707,83 +1400,36 @@
           },
           "num_warps": 4,
           "num_stages": 2,
-          "ms": 0.09039
+          "ms": 0.034884
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
             "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.034964
+        }
+      ],
+      "bfloat16+float32|M=256|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.094412
+          "ms": 0.032776
         },
         {
           "kwargs": {
             "BLOCK_M": 16,
-            "CHUNK": 32
+            "CHUNK": 128
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.094545
-        }
-      ],
-      "bfloat16+float32|M=1024|DROPOUT=0,HAS_MASK=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.084135
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 2,
-          "ms": 0.086348
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.090185
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.090273
-        }
-      ],
-      "bfloat16+float32|M=2048|DROPOUT=1,HAS_MASK=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 16,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.083916
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.085095
+          "ms": 0.032832
         },
         {
           "kwargs": {
@@ -792,19 +1438,8 @@
           },
           "num_warps": 4,
           "num_stages": 2,
-          "ms": 0.085151
+          "ms": 0.034816
         },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.085503
-        }
-      ],
-      "bfloat16+float32|M=2048|DROPOUT=0,HAS_MASK=1": [
         {
           "kwargs": {
             "BLOCK_M": 16,
@@ -812,7 +1447,27 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.077684
+          "ms": 0.03514
+        }
+      ],
+      "bfloat16+float32|M=512|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.032776
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.032952
         },
         {
           "kwargs": {
@@ -821,36 +1476,27 @@
           },
           "num_warps": 4,
           "num_stages": 2,
-          "ms": 0.079307
+          "ms": 0.03558
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
             "CHUNK": 64
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.079545
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.079592
+          "ms": 0.036368
         }
       ],
-      "bfloat16+float32|M=4096|DROPOUT=1,HAS_MASK=1": [
+      "bfloat16+float32|M=16384|DROPOUT=1,HAS_MASK=1,UPDATE=1": [
         {
           "kwargs": {
             "BLOCK_M": 32,
-            "CHUNK": 64
+            "CHUNK": 128
           },
-          "num_warps": 4,
+          "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.09735
+          "ms": 0.307408
         },
         {
           "kwargs": {
@@ -859,7 +1505,150 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.097944
+          "ms": 0.338696
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.340484
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.363468
+        }
+      ],
+      "bfloat16+float32|M=4096|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.039184
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.04096
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.043196
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 32,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.043228
+        }
+      ],
+      "bfloat16+float32|M=1024|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.029236
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.03072
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.03138
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.032768
+        }
+      ],
+      "bfloat16+float32|M=2048|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.032952
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.033
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.035068
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.03688
+        }
+      ],
+      "bfloat16+float32|M=8192|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 64
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.057692
         },
         {
           "kwargs": {
@@ -868,7 +1657,54 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.101179
+          "ms": 0.058964
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.061184
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 64,
+            "CHUNK": 32
+          },
+          "num_warps": 4,
+          "num_stages": 2,
+          "ms": 0.063228
+        }
+      ],
+      "bfloat16+float32|M=128|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.02864
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.028672
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.03066
         },
         {
           "kwargs": {
@@ -876,37 +1712,28 @@
             "CHUNK": 32
           },
           "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.103021
+          "num_stages": 2,
+          "ms": 0.0307
         }
       ],
-      "bfloat16+float32|M=4096|DROPOUT=0,HAS_MASK=1": [
+      "bfloat16+float32|M=256|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
         {
           "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
+            "BLOCK_M": 16,
+            "CHUNK": 128
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.091504
+          "ms": 0.028676
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
+            "BLOCK_M": 16,
+            "CHUNK": 128
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.091993
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.095404
+          "ms": 0.028676
         },
         {
           "kwargs": {
@@ -914,49 +1741,58 @@
             "CHUNK": 32
           },
           "num_warps": 4,
+          "num_stages": 2,
+          "ms": 0.030716
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 64
+          },
+          "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.099439
+          "ms": 0.030744
         }
       ],
-      "bfloat16+float32|M=8192|DROPOUT=1,HAS_MASK=1": [
+      "bfloat16+float32|M=512|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
         {
           "kwargs": {
-            "BLOCK_M": 64,
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 8,
+          "num_stages": 1,
+          "ms": 0.0287
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
+            "CHUNK": 128
+          },
+          "num_warps": 4,
+          "num_stages": 1,
+          "ms": 0.028836
+        },
+        {
+          "kwargs": {
+            "BLOCK_M": 16,
             "CHUNK": 64
           },
-          "num_warps": 8,
+          "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.130353
+          "ms": 0.030756
         },
         {
           "kwargs": {
-            "BLOCK_M": 32,
+            "BLOCK_M": 16,
             "CHUNK": 32
           },
           "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.136899
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.14228
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.151452
+          "num_stages": 2,
+          "ms": 0.030892
         }
       ],
-      "bfloat16+float32|M=8192|DROPOUT=0,HAS_MASK=1": [
+      "bfloat16+float32|M=16384|DROPOUT=1,HAS_MASK=1,UPDATE=0": [
         {
           "kwargs": {
             "BLOCK_M": 64,
@@ -964,16 +1800,7 @@
           },
           "num_warps": 8,
           "num_stages": 1,
-          "ms": 0.12225
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.126514
+          "ms": 0.225336
         },
         {
           "kwargs": {
@@ -982,36 +1809,16 @@
           },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.126574
+          "ms": 0.226816
         },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.141525
-        }
-      ],
-      "bfloat16+float32|M=16384|DROPOUT=1,HAS_MASK=1": [
         {
           "kwargs": {
             "BLOCK_M": 64,
             "CHUNK": 64
           },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.21721
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
           "num_warps": 4,
           "num_stages": 1,
-          "ms": 0.228678
+          "ms": 0.235112
         },
         {
           "kwargs": {
@@ -1019,131 +1826,8 @@
             "CHUNK": 32
           },
           "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.237529
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.254816
-        }
-      ],
-      "bfloat16+float32|M=16384|DROPOUT=0,HAS_MASK=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.208706
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.216947
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.222803
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.247762
-        }
-      ],
-      "bfloat16+float32|M=65536|DROPOUT=1,HAS_MASK=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.723543
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.757403
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.775281
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.838639
-        }
-      ],
-      "bfloat16+float32|M=65536|DROPOUT=0,HAS_MASK=1": [
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.714192
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 64,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.73253
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 32
-          },
-          "num_warps": 4,
-          "num_stages": 1,
-          "ms": 0.745057
-        },
-        {
-          "kwargs": {
-            "BLOCK_M": 32,
-            "CHUNK": 64
-          },
-          "num_warps": 8,
-          "num_stages": 1,
-          "ms": 0.823066
+          "num_stages": 2,
+          "ms": 0.235148
         }
       ]
     }
