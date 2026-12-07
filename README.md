@@ -9,32 +9,32 @@ what each module must serve (requirements tables), measures accuracy against a f
 from human-managed version numbers, which results are current (the judge).
 
 Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): `import miniworld_engine` and the `MINIWORLD_*` variables still work,
-with a warning ([1.0.0 notes](docs/release-notes/RELEASE_NOTES_1.0.0.md)).
+with a warning ([1.0.0 notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md)).
 
 ## Install
 
 ```sh
+# the prebuilt kernels match torch 2.13 / CUDA 12.9 / CPython 3.12 (needs an NVIDIA driver for CUDA 12.9, R575 or newer):
+pip install "torch==2.13.*" --index-url https://download.pytorch.org/whl/cu129
 pip install foldjet-engine
-# torch for your driver's CUDA, e.g.:
-pip install --extra-index-url https://download.pytorch.org/whl/cu129 foldjet-engine
 ```
 
 Python >= 3.10, PyTorch >= 2.8, Triton >= 3.3, Linux x86-64. On CPython 3.12 with torch 2.13 / CUDA 12.9 the prebuilt kernels of all
 four cards below come as dependency wheels and nothing compiles; elsewhere a CUDA kernel is compiled on first use (needs an `nvcc`
 matching torch's CUDA). Extras: `baselines` (cuEquivariance, for the `cueq` backend), `flash` (FlashAttention-4), `dev`.
-Details, offline header setup and troubleshooting: [docs/install.md](docs/install.md).
+Details, offline header setup and troubleshooting: [docs/install.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/install.md).
 
 ## Supported cards
 
 | card | key | `cuda` backend | prebuilt kernels wheel | benchmarks |
 |---|---|---|---|---|
-| NVIDIA H100 | `h100_sm90` | sm_90a kernels (wgmma, TMA, CUTLASS / cuBLASDx where used) | `foldjet-engine-kernels-sm90-cu129` | [h100_sm90](benchmarks/h100_sm90/README.md) |
-| NVIDIA A100 | `a100_sm80` | sm_80 kernels (mma.sync) | `foldjet-engine-kernels-sm80-cu129` | [a100_sm80](benchmarks/a100_sm80/README.md) |
-| NVIDIA RTX 5090 | `5090_sm120` | the sm_80 kernels compiled for sm_120a | `foldjet-engine-kernels-sm120-cu129` | [5090_sm120](benchmarks/5090_sm120/README.md) |
-| NVIDIA B200 | `b200_sm100` | sm_100a kernels (tcgen05, TMEM, TMA) | `foldjet-engine-kernels-sm100-cu129` + `-part2` (since 3.0.12; split for PyPI's 100 MiB limit) | — (development log: [docs/b200](docs/b200/README.md)) |
+| NVIDIA H100 | `h100_sm90` | sm_90a kernels (wgmma, TMA, CUTLASS / cuBLASDx where used) | `foldjet-engine-kernels-sm90-cu129` | [h100_sm90](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md) |
+| NVIDIA A100 | `a100_sm80` | sm_80 kernels (mma.sync) | `foldjet-engine-kernels-sm80-cu129` | [a100_sm80](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md) |
+| NVIDIA RTX 5090 | `5090_sm120` | the sm_80 kernels compiled for sm_120a | `foldjet-engine-kernels-sm120-cu129` | [5090_sm120](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/5090_sm120/README.md) |
+| NVIDIA B200 | `b200_sm100` | sm_100a kernels (tcgen05, TMEM, TMA) | `foldjet-engine-kernels-sm100-cu129` + `-part2` (since 3.0.12; split for PyPI's 100 MiB limit) | — (development log: [docs/b200](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/b200/README.md)) |
 | other CUDA GPUs | — | refused (`BackendUnsupported`) | — | the `triton` and `pytorch` backends run |
 
-Every requirement case of the four cards has a current judge result (accuracy / speed owed 0 / 0 at 1.0.1).
+Every target shape of every class (the requirement tables) has a current accuracy and speed measurement on all four cards.
 
 ## Quick usage
 
@@ -61,7 +61,7 @@ with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
 
 A model's variant comes from a selector, e.g. `TriangleMultiplication(128, model="rf3")` or `TokenDiT(model="boltz2", ...)`
 builds that model's class (`TRIANGLE_MULTIPLICATION_MODELS`, `TOKEN_DIT_MODELS`; constructor arguments per class:
-[docs/module_reference.md](docs/module_reference.md)). The first call loads prebuilt kernels (or, where none is shipped, compiles them once into
+[docs/module_reference.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/module_reference.md)). The first call loads prebuilt kernels (or, where none is shipped, compiles them once into
 `~/.cache/foldjet_engine_jit`).
 
 Mixed precision as the models run it (`master` in the requirements): fp32 parameters, bf16 activations, forward under
@@ -76,16 +76,16 @@ Mixed precision as the models run it (`master` in the requirements): fp32 parame
 | `triton` | the engine's Triton kernels (no TMA), any CUDA card | binding |
 | `anthropic` | Anthropic's [uplifting-biomolecular-modeling](https://github.com/anthropics/uplifting-biomolecular-modeling) release, connected as it ships (needs the release at `third_party/anthropic/upstream` or `FOLDJET_ENGINE_ANTHROPIC_ROOT`) | informational (baseline) |
 | `cueq` | NVIDIA cuEquivariance 0.12 (`cuequivariance_torch`), connected as it ships | informational (baseline) |
-| `engine-fp8` | opt-in: the `cuda` backend with the FP8 (e4m3) inference routes on; the default stays bf16 / fp16 ([docs/fp8.md](docs/fp8.md)) | none: outside the judge |
+| `engine-fp8` | opt-in: the `cuda` backend with the FP8 (e4m3) inference routes on; the default stays bf16 / fp16 ([docs/fp8.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/fp8.md)) | none: outside the judge |
 
 A call outside a backend's range raises `BackendUnsupported` with the reason; it is never run by another backend. A kernel that fails
 to build raises `KernelBuildError`; there is no silent fallback anywhere. Which classes have which backends: the `backends` tuple of
-each class ([docs/modules.md](docs/modules.md)).
+each class ([docs/modules.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/modules.md)).
 
 ## Modules and the models that use them
 
-Every class is in `foldjet_engine.modules`. The models are the ones whose constructors produce the class's requirement rows
-(`source` column of [requirements_module.csv](src/foldjet_engine/requirements/requirements_module.csv)): AF3-family models built by
+Every class is in `foldjet_engine.modules` (`ProteinMPNN`: `foldjet_engine.modules.mpnn`). The models are the ones whose constructors produce the class's requirement rows
+(`source` column of [requirements_module.csv](https://github.com/CSSB-SNU/foldjet-engine/blob/main/src/foldjet_engine/requirements/requirements_module.csv)): AF3-family models built by
 FoldJet, and MiniWorld. `engine-own` rows are shapes the engine keeps although no current downstream constructor builds them.
 
 | group | classes | used by (requirement `source`) |
@@ -109,12 +109,14 @@ FoldJet, and MiniWorld. `engine-own` rows are shapes the engine keeps although n
 | | `AtomDiTProtenix` | OpenDDE, Protenix |
 | | `AtomDiTBoltz2`, `AtomDiTRoseTTAFold3`, `AtomDiTChai1` | Boltz-2, RoseTTAFold3, Chai-1 |
 | | `AtomDiTESMFold2` | ESMFold2 |
+| | `AtomDiTESMFold2Pair` | ESMFold2 (FoldJet's atom stack with the pair) |
 | | `SWAAtomTransformer`, `InputFeatureEmbedder` | MiniWorld |
 | diffusion sampler, loss | `AugmentNoise`, `AlignEuler`, `PoolAtoms`, `SmoothLddtLoss` | engine-own (AF3-style sampler glue and smooth-lDDT loss) |
+| residual sum | `ParallelResidual` | Chai-1 (its parallel MSA and pair stages) |
 | La-Proteina pair embeddings | `PairEmbedAdaLN`, `PairEmbedGeom`, `PairEmbedCA`, `TokenPairInit` | engine-own |
 | inverse folding | `ProteinMPNN` | engine-own |
 
-38 classes, 146 requirement rows. "MiniWorld" covers its confidence, diffusion and distogram models.
+40 classes, 289 requirement rows. "MiniWorld" covers its confidence, diffusion and distogram models.
 
 ## Results
 
@@ -122,9 +124,9 @@ Per-module speed, geometric mean over each class's requirement cases of the spee
 reference implementation, eager PyTorch kernels in the same CUDA graph, TF32 allowed, not `torch.compile`d), from the speed tokens.
 Each card's README has the full table, the AF3-only table and per-class L / D sweeps.
 
-| | H100 ([summary](benchmarks/h100_sm90/README.md)) | A100 ([summary](benchmarks/a100_sm80/README.md)) |
+| | H100 ([summary](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md)) | A100 ([summary](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md)) |
 |---|---|---|
-| all classes | ![H100 summary](benchmarks/h100_sm90/summary.svg) | ![A100 summary](benchmarks/a100_sm80/summary.svg) |
+| all classes | ![H100 summary](https://github.com/CSSB-SNU/foldjet-engine/raw/main/benchmarks/h100_sm90/summary.svg) | ![A100 summary](https://github.com/CSSB-SNU/foldjet-engine/raw/main/benchmarks/a100_sm80/summary.svg) |
 
 A few rows (eval / train, Engine CUDA vs PyTorch; in brackets the Anthropic and cuEquivariance eval speedups vs PyTorch):
 
@@ -143,17 +145,17 @@ of both cards is in `src/foldjet_engine/judge/tokens/<card>/` (`kind: accuracy`,
 
 ## Documentation
 
-[docs/README.md](docs/README.md) is the index. The main entry points:
+[docs/README.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/README.md) is the index. The main entry points:
 
 | I want to ... | read |
 |---|---|
-| install, fix a build, set up headers offline, environment variables | [docs/install.md](docs/install.md) |
-| use a module, pick a backend, initialise parameters | [docs/modules.md](docs/modules.md), [docs/module_reference.md](docs/module_reference.md) (every class), [docs/init.md](docs/init.md) |
-| turn on FP8 | [docs/fp8.md](docs/fp8.md) ("The `engine-fp8` backend"), [docs/fp8_training.md](docs/fp8_training.md) |
-| understand how the pieces fit | [docs/architecture.md](docs/architecture.md) |
-| add or change a kernel, prebuild, tune | [docs/kernels.md](docs/kernels.md) |
-| measure, issue judge tokens, know what must be re-measured | [docs/measure.md](docs/measure.md), [docs/judge.md](docs/judge.md) |
-| see what changed in a release, or how a release is made | [docs/release-notes/](docs/release-notes/README.md) |
+| install, fix a build, set up headers offline, environment variables | [docs/install.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/install.md) |
+| use a module, pick a backend, initialise parameters | [docs/modules.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/modules.md), [docs/module_reference.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/module_reference.md) (every class), [docs/init.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/init.md) |
+| turn on FP8 | [docs/fp8.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/fp8.md) ("The `engine-fp8` backend"), [docs/fp8_training.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/fp8_training.md) |
+| understand how the pieces fit | [docs/architecture.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/architecture.md) |
+| add or change a kernel, prebuild, tune | [docs/kernels.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/kernels.md) |
+| measure, issue judge tokens, know what must be re-measured | [docs/measure.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/measure.md), [docs/judge.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/judge.md) |
+| see what changed in a release, or how a release is made | [docs/release-notes/](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/README.md) |
 
 Developing the engine (not needed to use it). On a cluster every Python step runs on a compute node: the measurers need a GPU of the card, the prebuilder and the judge
 a CPU. Short form:
@@ -171,11 +173,11 @@ tools/check.sh                                                      # the gate: 
 |---|---|
 | `src/foldjet_engine/` | the package: `modules/` (the `BackendModule` classes), `kernels/` (kernel families, per-card integrations, build / prebuild / pretune), `requirements/` (what to serve), `measure/` (measurers, plotter), `judge/` (judge, tokens per card) |
 | `src/miniworld_engine/` | the pre-1.0.0 import name: an alias of `foldjet_engine` that warns |
-| `docs/` | documentation ([index](docs/README.md)); `h100/` design notes, `b200/` B200 development log, `release-notes/` |
-| `benchmarks/` | generated per-card speed figures and tables, the paper's data, experiment records ([README](benchmarks/README.md)) |
+| `docs/` | documentation ([index](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/README.md)); `h100/` design notes, `b200/` B200 development log, `release-notes/` |
+| `benchmarks/` | generated per-card speed figures and tables, the paper's data, experiment records ([README](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/README.md)) |
 | `tests/` | `cpu/` (anywhere) and `gpu/` (per card) pytest suites |
-| `tools/` | the gate, the Slurm judge cycle, benchmark helpers ([README](tools/README.md)) |
-| `third_party/` | pins and fetch scripts of the external baselines (upstream trees are not in git) ([README](third_party/README.md)) |
+| `tools/` | the gate, the Slurm judge cycle, benchmark helpers ([README](https://github.com/CSSB-SNU/foldjet-engine/blob/main/tools/README.md)) |
+| `third_party/` | pins and fetch scripts of the external baselines (upstream trees are not in git) ([README](https://github.com/CSSB-SNU/foldjet-engine/blob/main/third_party/README.md)) |
 | `licenses/` | third-party licence texts and notices |
 
 ## License
@@ -184,7 +186,7 @@ tools/check.sh                                                      # the gate: 
 from Anthropic's uplifting-biomolecular-modeling release, and any file whose header says `SPDX-License-Identifier: Apache-2.0`, is
 Apache-2.0 (with Anthropic's `NOTICE`), and the FlashAttention-3 portions and the
 CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause. Details, per-file attributions and the licence texts are in
-[`licenses/THIRD_PARTY_NOTICES.md`](licenses/THIRD_PARTY_NOTICES.md). The external release used by the `anthropic` backends is cloned
+[`licenses/THIRD_PARTY_NOTICES.md`](https://github.com/CSSB-SNU/foldjet-engine/blob/main/licenses/THIRD_PARTY_NOTICES.md). The external release used by the `anthropic` backends is cloned
 locally under `third_party/anthropic/upstream/` (git-ignored, not redistributed).
 
 ## Citation

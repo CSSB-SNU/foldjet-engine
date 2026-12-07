@@ -29,6 +29,12 @@ class Transition(BackendModule, MasterWeights):
   Classes keep the parameter / buffer names of the engine's earlier modules, so older state dicts load.
 - `make_inputs` returns the forward kwargs of one measurement call (random activations in `dtype`, key masks with padding via
   `key_mask`, structural inputs). It is the only module-specific part of the measurers and never changes the forward math.
+- Calling conventions shared by the classes: activations are channel-last (`[B, L, d]`, pairs `[B, L, L, d]`); masks are `bool`
+  with **True = a real token / key** (False = padding); the `cuda` and `triton` backends serve the dtypes of the class's requirement
+  rows (mostly bf16 activations under the `master` regime: fp32 parameters + `torch.autocast(bfloat16)`; e.g. TriangleMultiplication
+  refuses fp32 input on `cuda`) and say so in the `BackendUnsupported` reason otherwise. `Transition`'s `d_hidden` is its input /
+  output width (the hidden width is `n * d_hidden`), unlike the attention classes' per-head `d_hidden`. Per-class signatures and
+  shapes: [module_reference.md](module_reference.md).
 - `wide(*refs)` is the "at least fp32" compute dtype: fp32 for bf16 / fp16 / fp32 operands, fp64 when any operand is fp64. Statements
   pinned to fp32 use it, so the fp64 gold run of the accuracy measurer stays fp64 end to end.
 
@@ -37,7 +43,7 @@ class Transition(BackendModule, MasterWeights):
 | backend | what | judged by the accuracy rule |
 |---|---|---|
 | `pytorch` | the reference: the single source of truth of the op's math | it is the reference |
-| `cuda` | the engine's hand-written kernels for the card of the input tensor: H100 (sm_90a) or A100 (sm_80), through `kernels/<family>/cuda` and `kernels/integrations`; any other card is refused by `_supports_cuda` | yes |
+| `cuda` | the engine's hand-written kernels for the card of the input tensor: H100 (sm_90a), A100 (sm_80), RTX 5090 (sm_120a) and B200 (sm_100a), through `kernels/<family>/cuda` and `kernels/integrations`; any other card is refused by `_supports_cuda` | yes |
 | `triton` | the engine's Triton kernels (no TMA, any CUDA card), launch configs from `kernels/<family>/configs/<card>.json` | yes |
 | `anthropic` | Anthropic's uplifting-biomolecular-modeling release in `third_party/anthropic/upstream`, loaded by `modules/_anthropic.py` (revision and file checksums checked against `third_party/anthropic/UPSTREAM.json`; the release itself is not in git; `FOLDJET_ENGINE_ANTHROPIC_ROOT` overrides the root) | no: informational |
 | `cueq` | NVIDIA cuEquivariance 0.12 (`cuequivariance_torch`), loaded by `modules/_cueq.py`; `_supports_cueq` refuses exactly the calls the library would run in its own PyTorch formula | no: informational |
@@ -49,7 +55,7 @@ A `cuda` backend picks the card's path from the input tensor's device capability
 (see [architecture.md](architecture.md#how-a-call-reaches-the-cards-kernels)). A kernel that fails to build or load raises
 `kernels._nvcc.KernelBuildError`; it is an error, never a reason to run another kernel or backend.
 
-Which classes have which backends is the `backends` tuple of each class; the per-family H100 notes in [h100/](README.md#h100-kernel-notes)
+Which classes have which backends is the `backends` tuple of each class; the per-family H100 notes in [h100/](README.md#h100-design-notes-h100)
 describe the `cuda` / `triton` ranges.
 
 ## Selectors

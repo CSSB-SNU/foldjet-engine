@@ -12,7 +12,7 @@ not a stable interface, may change or disappear in any release, and a result mea
 
 | variable | default | card | documented in | first read at |
 |---|---|---|---|---|
-| `FOLDJET_ENGINE_ANTHROPIC_ROOT` | — | — | [modules.md](modules.md) | `src/foldjet_engine/modules/_anthropic.py:9` |
+| `FOLDJET_ENGINE_ANTHROPIC_ROOT` | — | — | [install.md](install.md) | `src/foldjet_engine/modules/_anthropic.py:9` |
 | `FOLDJET_ENGINE_APB_B200_BIASNT` | — | B200 | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:520` |
 | `FOLDJET_ENGINE_APB_B200_DQB_SMALL` | — | B200 | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:464` |
 | `FOLDJET_ENGINE_APB_B200_DXA_FIRST` | — | B200 | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:459` |

@@ -115,7 +115,7 @@ tables and the pretuner's `candidates.json`). The `_*.py` files next to the fami
 | any CUDA card | — | — | the `triton` backend; launch-config tables only for the four cards above | `kernels/<family>/triton/` |
 
 Families and the module classes they serve are listed in [kernels.md](kernels.md#families). The H100 design notes are in
-[h100/](README.md#h100-kernel-notes).
+[h100/](README.md#h100-design-notes-h100).
 
 ## 4. Prebuilder and pretuner
 

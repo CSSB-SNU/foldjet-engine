@@ -26,9 +26,9 @@ The PyPI default torch wheel may target a newer CUDA than your driver supports; 
 pip install --extra-index-url https://download.pytorch.org/whl/cu129 foldjet-engine
 ```
 
-Extras: `baselines` (cuEquivariance and Anthropic's kit dependencies, for the external comparison backends `cueq` / `anthropic`),
-`flash` (FlashAttention-4, the global-attention path of the SWA atom transformer's `cuda` backend; prerelease:
-`pip install --prerelease=allow "flash-attn-4[cu13]"`), `dev` (ruff, pyright, matplotlib).
+Extras: `baselines` (cuEquivariance, for the external comparison backend `cueq`; the `anthropic` backend needs Anthropic's release
+checked out at `third_party/anthropic/upstream` or `FOLDJET_ENGINE_ANTHROPIC_ROOT`), `flash` (FlashAttention-4, the global-attention
+path of the SWA atom transformer's `cuda` backend; a prerelease: `pip install --pre flash-attn-4`), `dev` (ruff, pyright, matplotlib).
 Anthropic's esmfold2 kit also needs a transformers fork, which PyPI metadata cannot carry (a git dependency); pip users install it
 by hand: `pip install "transformers @ git+https://github.com/huggingface/transformers.git@ef32577f55da19a4989cd7b22e004dc43a4998cb"`
 (the pixi environment pins it already).
@@ -44,9 +44,9 @@ Python versions, the CUTLASS / MathDx release; `kernels/_codegraph.py`). An arti
    (RTX 5090) and `-sm100-cu129` + `-sm100-cu129-part2` (B200; split in two for PyPI's 100 MiB per-file limit) wheels, which `pip`
    installs automatically on Linux x86_64 with CPython 3.12 (the versions are pinned to the engine's). They hold the builds for
    torch 2.13 / CUDA 12.9 (one directory, content-keyed paths: no per-arch subdirectory). Before 1.0.0 these wheels were
-   `foldjet-engine-kernels-*`.
-2. the JIT cache, `$XDG_CACHE_HOME/foldjet_engine_jit` (default `~/.cache/foldjet_engine_jit`; the cache and `FOLDJET_ENGINE_*` names were kept
-   by the 1.0.0 rename so existing caches stay valid).
+   `miniworld-engine-kernels-*`.
+2. the JIT cache, `$XDG_CACHE_HOME/foldjet_engine_jit` (default `~/.cache/foldjet_engine_jit`; an existing pre-1.0.0 `miniworld_engine_jit` cache keeps being used
+   while the new one does not exist).
 
 A key found in neither is compiled on first use into the JIT cache, under a file lock (one process builds, the others wait). Each build
 prints one line when it starts and one when it ends (`[foldjet-engine build] ...`); a run that prints nothing reused every artifact.

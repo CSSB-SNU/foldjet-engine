@@ -8,6 +8,17 @@ license = "MIT AND Apache-2.0 AND BSD-3-Clause"
 license-files = ["LICENSE", "licenses/THIRD_PARTY_NOTICES.md", "licenses/Anthropic-Apache-2.0.txt", "licenses/Anthropic-NOTICE",
                  "licenses/anthropic-trimul-native-v5-UPSTREAM.json",
                  "licenses/CUTLASS-LICENSE.txt", "licenses/FlashAttention-LICENSE.txt"]
+authors = [{ name = "Sanggeun Park" }]
+keywords = ["protein structure prediction", "AlphaFold3", "CUDA", "Triton", "PyTorch", "triangle attention"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+  "Environment :: GPU :: NVIDIA CUDA :: 12",
+]
+
 # The runtime: what `foldjet_engine.modules` and `foldjet_engine.kernels` import. Measurement (measure/, judge/) adds pyyaml only.
 dependencies = [
   "torch>=2.8",
@@ -31,6 +42,12 @@ dependencies = [
   'foldjet-engine-kernels-sm100-cu129-part2==1.0.0; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
 ]
 
+[project.urls]
+Homepage = "https://github.com/CSSB-SNU/foldjet-engine"
+Documentation = "https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/README.md"
+Source = "https://github.com/CSSB-SNU/foldjet-engine"
+Changelog = "https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/README.md"
+
 [project.optional-dependencies]
 # External baselines (backends "cueq" / "anthropic" connect to them; never required by the engine's own backends).
 #   (the transformers fork Anthropic's esmfold2 kit needs -- its ef2_msa / ef2_w4 levers import transformers.models.esmfold2 -- is a git
@@ -39,7 +56,7 @@ baselines = [
   "cuequivariance-torch>=0.12,<0.13",
 ]
 # FlashAttention-4 (CuTe DSL, sm90+): the global-attention path of the SWA atom transformer's cuda backend. Prerelease wheel:
-#   uv pip install --prerelease=allow "flash-attn-4[cu13]"
+#   pip install --pre flash-attn-4   (uv: uv pip install --prerelease=allow flash-attn-4)
 flash = ["flash-attn-4"]
 dev = ["ruff==0.16.9", "pyright", "matplotlib"]   # matplotlib: measure/plot.py (benchmarks/)
 

@@ -1,4 +1,8 @@
-# FP8 routes (H100, opt-in, engine 3.0.0 line)
+# FP8 routes (opt-in)
+
+> **Using FP8:** read ["The `engine-fp8` backend"](#the-engine-fp8-backend-user-facing-name-300) and
+> ["The lower-level switch"](#the-lower-level-switch-foldjet_enginefp8-process-wide); B200: [b200/fp8.md](b200/fp8.md). Everything else on
+> this page is the dated development log of the H100 and RTX 5090 routes (measurements, decisions), kept for reference.
 
 Everything here is opt-in and off by default: FP8 is the backend `engine-fp8`; the default remains the bf16 / fp16 engine. Base: engine 2.5.14 (branch `rel/3.0.0` = 2.5.14 + `fp8/3.0.0-all`; the routes were built on 2.5.12, branch `fp8/3.0.0-on-2512`). With no switch set, every route is bit-identical to 2.5.14 (see "Release line 3.0.0"; before: 169 / 169 against 2.5.12, "Verification on the 2.5.12 base").
 
