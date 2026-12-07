@@ -457,7 +457,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
       const float l0 = o[r][16], l1 = o[r][18];  // accumulator columns 32..39 = P 1: the row sums
       bad |= !(l0 > 0.f) || !(l0 < 3.0e38f) || !(l1 > 0.f) || !(l1 < 3.0e38f);
       ovf |= !(l0 < 3.0e38f) || !(l1 < 3.0e38f);
-      const float inv0 = 1.f / l0, inv1 = 1.f / l1;
+      const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;  // a fully masked row: 0, not NaN
       const int q0 = qt * BM + qrow + g8;
       if (LSE != nullptr && t4 == 0) {
         float* lp = LSE + ((size_t)(b * N + n) * H + h) * S + q0;

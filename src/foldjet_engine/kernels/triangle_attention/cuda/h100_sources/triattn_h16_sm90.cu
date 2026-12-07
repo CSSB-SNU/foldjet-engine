@@ -885,10 +885,10 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
       bad |= !(l0 > 0.f) || !(l0 < 3.0e38f) || !(l1 > 0.f) || !(l1 < 3.0e38f);
       ovf |= !(l0 < 3.0e38f) || !(l1 < 3.0e38f);
       #if TA_F8PV
-      const float vsc = VS[b * H + h], inv0 = vsc / l0, inv1 = vsc / l1;   // the row sum is of the e4m3 probabilities (ones rows
+      const float vsc = VS[b * H + h], inv0 = l0 > 0.f ? vsc / l0 : 0.f, inv1 = l1 > 0.f ? vsc / l1 : 0.f;   // the row sum is of the e4m3 probabilities (ones rows
                                                                            // of the PV): P V8 / l is normalised, times the V scale
 #else
-      const float inv0 = 1.f / l0, inv1 = 1.f / l1;
+      const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;  // a fully masked row: 0, not NaN
 #endif
       const int q0 = qt * BM + qrow + g8;
       if (LSE != nullptr && t4 == 0) {

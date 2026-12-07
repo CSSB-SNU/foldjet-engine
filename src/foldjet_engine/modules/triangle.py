@@ -120,7 +120,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 6,
-        "cuda:h100_sm90": 9,
+        "cuda:h100_sm90": 10,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 75,
         "triton": 2,
@@ -762,7 +762,7 @@ class TriangleAttention(_TriangleAttentionBase):
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 12,
+        "cuda:h100_sm90": 13,
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 77,
     }
@@ -821,7 +821,7 @@ class TriangleAttentionAF3(_TriangleAttentionBase):
         **_TriangleAttentionBase.backend_versions,
         "cuda:5090_sm120": 6,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 13,
+        "cuda:h100_sm90": 14,
     }
 
     transposed_bias = False
@@ -992,7 +992,7 @@ class TriangleAttentionChai1(_TriangleAttentionFp32Softmax):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionFp32Softmax.backend_versions,
-        "cuda:h100_sm90": 9,
+        "cuda:h100_sm90": 10,
     }
 
     untransposed_output = True

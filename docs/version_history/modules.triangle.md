@@ -50,6 +50,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   bias GEMM bits; outputs bitwise unchanged); also the dh16 core (software-pipelined sub-step, PV as m64n24, K in 16 channels: bitwise
   unchanged)
 
+- **10** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
+  fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
+  other row bitwise unchanged
+
 ### `cuda:5090_sm120`
 
 - **2**: the bias-only one-direction path on sm_120a
@@ -132,6 +136,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **12** (2026-11-18, 3.0.1): training backward, query side from L 512: two warpgroups sum their dbias partials in shared memory (half the
   TMA reduce-adds; dq bitwise unchanged, dbias within fp32 summation order)
 
+- **13** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
+  fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
+  other row bitwise unchanged
+
 ### `cuda:5090_sm120`
 
 - **5**: see the base class
@@ -183,6 +191,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **13** (2026-11-18, 3.0.1): training, d_pair 512 x 8 heads of 64 channels: the wgmma bf16 forward core (h100_dh.ext_d64t) and the
   2-row query-side backward (two pair rows a CTA sum their dS in shared memory: bf16 dbias planes S / 2; outputs change within rounding)
 
+- **14** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
+  fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
+  other row bitwise unchanged
+
 ### `cuda:5090_sm120`
 
 - **6** (2026-11-22): the ending node's training on the wide fused rows engine (flip in sm80_wide.trainable): d_pair 64 L 384 1.885 ->
@@ -230,6 +242,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5**: the d_pair 256 heads (64 channels) on the wgmma core (L a multiple of 128) (as the parent class 8)
 - **7** (2026-11-17): the fp16 wgmma core of 64-channel heads (as the parent class 12)
 - **9** (2026-11-18, 3.0.1): as the parent class 14 (training core of 64-channel heads)
+
+- **10** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
+  fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
+  other row bitwise unchanged
 
 ## TriangleAttentionChai1Confidence
 
