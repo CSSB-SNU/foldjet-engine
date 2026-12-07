@@ -14,7 +14,7 @@ dtype (the PyTorch Linear's output) before the fp32 LayerNorm, the result is ret
 bf16 under autocast anyway). The PyTorch statement adds two bf16-rounded projections in training; here the sum is accumulated in fp32
 and rounded once, which is the more accurate one.
 
-Backward (geometry is data: no gradient to the coordinates). The forward keeps its rounded projection output ``y`` (``[rows, 128]``,
+Backward (the coordinate gradient, when asked for, is ``coordinates.py``). The forward keeps its rounded projection output ``y`` (``[rows, 128]``,
 the size of the result; nothing of the ``[B, L, K, 416]`` input is stored). ``_bwd_dy_kernel`` runs the LayerNorm backward on it and
 writes ``dy`` plus per-program partials of the table gradient, ``dgamma`` and ``dbeta``; ``_bwd_dw_kernel`` recomputes the RBF per pair
 group and accumulates ``rbf^T @ dy`` per persistent program (one partial per program, summed in program order: reproducible). The
@@ -32,6 +32,7 @@ from torch.autograd.function import once_differentiable
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._launch_config import configured
 from foldjet_engine.kernels._shape_key import both_key
+from foldjet_engine.kernels.mpnn_edge_features.triton.coordinates import coordinate_grad_op
 
 NUM_PAIRS = tl.constexpr(25)
 WIDTH = 128
@@ -353,12 +354,16 @@ def _fwd_op(atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b
 
 
 def _bwd_fake(dout: _T, saved: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, gamma: _T, eps: float, lowp: bool):
-    return atoms.new_empty((25 * RBF, WIDTH), dtype=torch.float32), atoms.new_empty((130, WIDTH), dtype=torch.float32)
+    return (
+        atoms.new_empty((25 * RBF, WIDTH), dtype=torch.float32),
+        atoms.new_empty((130, WIDTH), dtype=torch.float32),
+        atoms.new_empty((idx.numel(), WIDTH), dtype=torch.bfloat16 if lowp else torch.float32),
+    )
 
 
-@opaque(fake=_bwd_fake, name="mpnn_edge_features_backward_v2")
-def _bwd_op(dout: _T, saved: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, gamma: _T, eps: float, lowp: bool) -> tuple[_T, _T]:
-    """``(d weight_radial^T [400, 128], stats [130, 128])``, both fp32; ``stats`` is laid out as in ``_bwd_dy_kernel``."""
+@opaque(fake=_bwd_fake, name="mpnn_edge_features_backward_v3")
+def _bwd_op(dout: _T, saved: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, gamma: _T, eps: float, lowp: bool) -> tuple[_T, _T, _T]:
+    """``(d weight_radial^T [400, 128], stats [130, 128], dy [rows, 128])``; the first two fp32, ``stats`` as in ``_bwd_dy_kernel``."""
     length = atoms.shape[1]
     neighbors = idx.shape[-1]
     rows = idx.numel()
@@ -391,7 +396,7 @@ def _bwd_op(dout: _T, saved: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _
     # partial layout [chunk, slots, 128] with the chunk stride `slots * 128`: view the written prefix
     written = partial.view(-1)[: programs_dw * slots * WIDTH].view(programs_dw, slots, WIDTH)
     dwt = written.sum(dim=0)[: 25 * RBF].contiguous()
-    return dwt, partial_stats[: launched[-1]].sum(dim=0)
+    return dwt, partial_stats[: launched[-1]].sum(dim=0), dy
 
 
 class _EdgeFeatures(torch.autograd.Function):
@@ -411,7 +416,8 @@ class _EdgeFeatures(torch.autograd.Function):
         beta_f = beta.detach().contiguous()
         out, saved = _fwd_op(atoms, idx, res, chain, mask, pair_a, pair_b, wt, table, gamma_f, beta_f, eps, lowp, save)
         if save:
-            ctx.save_for_backward(saved, atoms, idx, res, chain, mask, pair_a, pair_b, summed, weight_position, gamma_f)
+            weight_radial = weight[:, position_width:] if ctx.needs_input_grad[0] else weight.new_empty(0)
+            ctx.save_for_backward(saved, atoms, idx, res, chain, mask, pair_a, pair_b, summed, weight_position, gamma_f, weight_radial)
         ctx.eps, ctx.lowp = eps, lowp
         ctx.dtypes = (embedding.dtype, bias.dtype, weight.dtype, gamma.dtype, beta.dtype)
         return out
@@ -419,8 +425,11 @@ class _EdgeFeatures(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dout):
-        saved, atoms, idx, res, chain, mask, pair_a, pair_b, summed, weight_position, gamma = ctx.saved_tensors
-        dwt, stats = _bwd_op(dout, saved, atoms, idx, res, chain, mask, pair_a, pair_b, gamma, ctx.eps, ctx.lowp)
+        saved, atoms, idx, res, chain, mask, pair_a, pair_b, summed, weight_position, gamma, weight_radial = ctx.saved_tensors
+        dwt, stats, dy = _bwd_op(dout, saved, atoms, idx, res, chain, mask, pair_a, pair_b, gamma, ctx.eps, ctx.lowp)
+        d_atoms = None
+        if ctx.needs_input_grad[0]:
+            d_atoms = coordinate_grad_op(dy, weight_radial, atoms, idx, pair_a, pair_b).to(atoms.dtype)
         embedding_dtype, bias_dtype, weight_dtype, gamma_dtype, beta_dtype = ctx.dtypes
         with torch.autocast("cuda", enabled=False):
             dtable = stats[:BUCKETS]
@@ -428,7 +437,7 @@ class _EdgeFeatures(torch.autograd.Function):
             d_position = dtable.t() @ summed
             d_weight = torch.cat((d_position, dwt.t()), dim=1)
         return (
-            None, None, None, None, None, None, None,
+            d_atoms, None, None, None, None, None, None,
             d_summed.to(embedding_dtype), d_summed.sum(0).to(bias_dtype), d_weight.to(weight_dtype),
             stats[128].to(gamma_dtype), stats[129].to(beta_dtype), None, None, None,
         )  # fmt: skip
@@ -453,9 +462,9 @@ def edge_features_op(
     """``[B, L, K, 128]`` masked LayerNorm-ed edge features (bf16 when ``lowp``, else fp32).
 
     ``embedding`` ``[66, P]`` and ``bias`` ``[P]`` are the relative-position table, ``weight`` the whole ``[128, P + 400]``
-    projection; gradients flow to those three, ``gamma`` and ``beta`` only.
+    projection; gradients flow to those three, ``gamma``, ``beta`` and ``atoms``.
     """
-    save = torch.is_grad_enabled() and any(t.requires_grad for t in (embedding, bias, weight, gamma, beta))
+    save = torch.is_grad_enabled() and any(t.requires_grad for t in (atoms, embedding, bias, weight, gamma, beta))
     return _EdgeFeatures.apply(
         atoms, neighbor_indices, residue_index, chain_index, edge_mask, pair_a, pair_b, embedding, bias, weight, gamma, beta, eps, lowp, save
     )

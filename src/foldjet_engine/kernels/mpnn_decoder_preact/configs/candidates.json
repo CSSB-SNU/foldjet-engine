@@ -1,0 +1,108 @@
+{
+ "mpnn_decoder_preact_bwd_dx_triton": [
+  {"kwargs": {"GROUPS": 4}, "num_warps": 8, "num_stages": 3},
+  {"kwargs": {"GROUPS": 2}, "num_warps": 8, "num_stages": 3},
+  {"kwargs": {"GROUPS": 8}, "num_warps": 8, "num_stages": 3},
+  {"kwargs": {"GROUPS": 4}, "num_warps": 4, "num_stages": 3},
+  {"kwargs": {"GROUPS": 4}, "num_warps": 16, "num_stages": 3},
+  {"kwargs": {"GROUPS": 4}, "num_warps": 8, "num_stages": 2},
+  {"kwargs": {"GROUPS": 4}, "num_warps": 8, "num_stages": 4},
+  {"kwargs": {"GROUPS": 2}, "num_warps": 4, "num_stages": 3},
+  {"kwargs": {"GROUPS": 2}, "num_warps": 16, "num_stages": 3},
+  {"kwargs": {"GROUPS": 8}, "num_warps": 4, "num_stages": 3},
+  {"kwargs": {"GROUPS": 8}, "num_warps": 16, "num_stages": 3}
+ ],
+ "mpnn_decoder_preact_bwd_message_triton": [
+  {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 2},
+  {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1}
+ ],
+ "mpnn_decoder_preact_bwd_node_dw_triton": [
+  {"kwargs": {"BLOCK_M": 64, "PROGRAMS": 64}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "PROGRAMS": 64}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 128, "PROGRAMS": 64}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 64, "PROGRAMS": 64}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 64, "PROGRAMS": 64}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 64, "PROGRAMS": 64}, "num_warps": 4, "num_stages": 2},
+  {"kwargs": {"BLOCK_M": 32, "PROGRAMS": 64}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "PROGRAMS": 64}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 128, "PROGRAMS": 64}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 128, "PROGRAMS": 64}, "num_warps": 8, "num_stages": 1}
+ ],
+ "mpnn_decoder_preact_bwd_node_triton": [
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 8, "CHUNK": 32}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "CHUNK": 32}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 4, "num_stages": 2},
+  {"kwargs": {"BLOCK_M": 8, "CHUNK": 32}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 8, "CHUNK": 32}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "CHUNK": 32}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "CHUNK": 32}, "num_warps": 8, "num_stages": 1}
+ ],
+ "mpnn_decoder_preact_fwd_gemm_gather_triton": [
+  {"kwargs": {"GROUPS": 4}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 2}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 8}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 4}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"GROUPS": 4}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"GROUPS": 4}, "num_warps": 4, "num_stages": 2},
+  {"kwargs": {"GROUPS": 2}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"GROUPS": 2}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"GROUPS": 8}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"GROUPS": 8}, "num_warps": 8, "num_stages": 1}
+ ],
+ "mpnn_decoder_preact_fwd_gemm_gelu_reduce_triton": [
+  {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1},
+  {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2},
+  {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1},
+  {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 16, "num_stages": 1}
+ ],
+ "mpnn_decoder_preact_fwd_node_triton": [
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 8, "CHUNK": 32}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "CHUNK": 32}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 16, "CHUNK": 32}, "num_warps": 4, "num_stages": 2},
+  {"kwargs": {"BLOCK_M": 8, "CHUNK": 32}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 8, "CHUNK": 32}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "CHUNK": 32}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK_M": 32, "CHUNK": 32}, "num_warps": 8, "num_stages": 1}
+ ],
+ "mpnn_decoding_group_triton": [
+  {"kwargs": {"BLOCK": 256}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK": 128}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK": 512}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK": 256}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK": 256}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK": 256}, "num_warps": 4, "num_stages": 2},
+  {"kwargs": {"BLOCK": 128}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK": 128}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK": 512}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK": 512}, "num_warps": 8, "num_stages": 1}
+ ],
+ "mpnn_decoding_masks_triton": [
+  {"kwargs": {"BLOCK": 256}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK": 128}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK": 512}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"BLOCK": 256}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK": 256}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK": 256}, "num_warps": 4, "num_stages": 2},
+  {"kwargs": {"BLOCK": 128}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK": 128}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"BLOCK": 512}, "num_warps": 2, "num_stages": 1},
+  {"kwargs": {"BLOCK": 512}, "num_warps": 8, "num_stages": 1}
+ ]
+}

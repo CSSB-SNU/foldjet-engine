@@ -125,8 +125,8 @@ class BackboneFeatures(BackendModule):
     ``"triton"``: the KNN (exact top-k selection of the masked CA distances, one Triton kernel up to 4096 residues; ties: lowest index first)
     and, after the neighbour indices, ONE fused kernel family (``kernels/mpnn_edge_features``) per edge tile: the 25 atom-pair
     distances, the 16-centre radial basis, the 416 -> 128 projection (the relative-position block as a gather of the precomputed
-    ``(embedding + bias) @ W[:, :16].T`` rows), the LayerNorm and the edge-mask zeroing, with a backward that recomputes the radial basis for the weight gradient
-    from the stored projection output (nothing ``[B, L, K, 416]``-sized is kept). Range: a CUDA fp32 / bf16 backbone WITHOUT gradient (the geometry is data), 16 radial
+    ``(embedding + bias) @ W[:, :16].T`` rows), the LayerNorm and the edge-mask zeroing, with a backward (coordinate gradient included) that recomputes the radial basis for the weight gradient
+    from the stored projection output (nothing ``[B, L, K, 416]``-sized is kept). Range: a CUDA fp32 / bf16 backbone, 16 radial
     centres, edge width 128, no projection bias, an fp32 / bf16 projection and LayerNorm affine, fp32 inputs without autocast or bf16
     (autocast or bf16 weights). ``edge_features`` is returned in the projection's operand dtype (bf16 under bf16 autocast, where the
     PyTorch LayerNorm returns fp32 that the next projection casts to bf16 anyway).
@@ -228,6 +228,10 @@ class BackboneFeatures(BackendModule):
         """Noised, residue-masked backbone with the virtual CB appended: ``[B, L, 5, 3]`` (N, CA, C, O, CB)."""
         if self.training and self.coordinate_noise > 0:
             backbone = backbone + self.coordinate_noise * torch.randn_like(backbone)
+        return self._masked_atoms(backbone, residue_mask)
+
+    @staticmethod
+    def _masked_atoms(backbone: torch.Tensor, residue_mask: torch.Tensor) -> torch.Tensor:
         backbone = torch.where(residue_mask.bool().unsqueeze(-1).unsqueeze(-1), backbone, torch.zeros_like(backbone))
         return torch.cat((backbone, _virtual_cb(backbone).unsqueeze(2)), dim=2)
 
@@ -246,8 +250,8 @@ class BackboneFeatures(BackendModule):
             return f"backbone {tuple(backbone.shape)}: the edge-feature kernel is built for [B, L, 4, 3] backbones"
         if backbone.dtype not in {torch.float32, torch.bfloat16}:
             return f"backbone {backbone.dtype}: the edge-feature kernel takes fp32 or bf16 coordinates"
-        if torch.is_grad_enabled() and backbone.requires_grad:
-            return "the edge-feature kernel has no gradient to the coordinates (the geometry is data)"
+        if torch.is_grad_enabled() and backbone.requires_grad and torch.are_deterministic_algorithms_enabled():
+            return "the coordinate gradient scatters with fp32 atomic adds (not deterministic)"
         if self.edge_width != 128 or self.num_rbf != 16:
             return f"edge width {self.edge_width}, {self.num_rbf} radial centres: the kernel is built for 128 channels and 16 centres"
         if self.edge_projection.bias is not None:
@@ -278,8 +282,11 @@ class BackboneFeatures(BackendModule):
 
         if self.training and self.coordinate_noise > 0:
             backbone = backbone + self.coordinate_noise * torch.randn_like(backbone)
-        atoms = backbone_atoms_op(backbone.contiguous(), residue_mask.contiguous())
-        neighbor_indices, edge_mask = self._nearest_neighbors_triton(atoms[:, :, 1], residue_mask, segment_lengths)
+        if torch.is_grad_enabled() and backbone.requires_grad:
+            atoms = self._masked_atoms(backbone, residue_mask).contiguous()  # autograd carries the virtual CB and the mask
+        else:
+            atoms = backbone_atoms_op(backbone.contiguous(), residue_mask.contiguous())
+        neighbor_indices, edge_mask = self._nearest_neighbors_triton(atoms.detach()[:, :, 1], residue_mask, segment_lengths)
         weight = self.edge_projection.weight
         lowp = weight.dtype is torch.bfloat16 or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16)
         position = self.relative_position

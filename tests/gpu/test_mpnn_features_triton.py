@@ -166,9 +166,6 @@ def test_triton_features_vs_pytorch_and_fp64(length, batch, padded, segments, au
 def test_triton_features_refuses_outside_range():
     features, args = _make(64, 1, 0, False)
     features.set_backend("triton")
-    bad = args[0].clone().requires_grad_(True)
-    with torch.enable_grad():
-        assert "gradient" in features.unsupported(bad, *args[1:4])
     assert features.unsupported(args[0].double(), *args[1:4]) is not None
 
 
@@ -235,3 +232,43 @@ def test_short_chains_run(length, batch, train):
     graph_t, grads_t = _run(features, args, "triton", train, True, cot)
     assert torch.isfinite(graph_t.edge_features).all() and graph_t.edge_features.shape == graph_p.edge_features.shape
     assert all(torch.isfinite(g).all() for g in grads_t.values()) and grads_t.keys() == grads_p.keys()
+
+
+@requires_cuda
+@pytest.mark.parametrize("autocast", [True, False], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("length,batch,padded,segments", CASES[:7])
+def test_triton_features_coordinate_gradient(length, batch, padded, segments, autocast):
+    features, args = _make(length, batch, padded, segments)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        shape = features.set_backend("pytorch")(*args).edge_features.shape
+    cot = torch.randn(shape, device=dev, generator=torch.Generator(device=dev).manual_seed(1))
+    if autocast:
+        cot = cot.bfloat16().float()
+    results = {}
+    for backend in ("pytorch", "triton"):
+        backbone = args[0].clone().requires_grad_(True)
+        graph, _ = _run(features, (backbone, *args[1:]), backend, True, autocast, cot)
+        results[backend] = (graph, backbone.grad.clone())
+    errors = {}
+    for backend, (graph, grad) in results.items():
+        indices = graph.neighbor_indices
+        reference = copy.deepcopy(features).double().set_backend("pytorch").train(False)
+
+        def knn(ca, residue_mask, segment_lengths, indices=indices):
+            neighbours = torch.gather(ca[:, None].expand(-1, ca.shape[1], -1, -1), 2, indices[..., None].expand(-1, -1, -1, 3))
+            pair = (residue_mask[:, None] * residue_mask[:, :, None]).to(ca.dtype)
+            if segment_lengths is not None:
+                seg = torch.arange(segment_lengths.numel(), device=ca.device).repeat_interleave(segment_lengths)
+                pair = pair * (seg[:, None] == seg[None, :])
+            # the self edge has distance 0: vector_norm gives it a zero gradient, as cdist does
+            return torch.linalg.vector_norm(ca[:, :, None] - neighbours, dim=-1), indices, torch.gather(pair, 2, indices)
+
+        reference._nearest_neighbors = knn
+        backbone = args[0].double().clone().requires_grad_(True)
+        with torch.enable_grad():
+            out = reference(backbone, *args[1:])
+            (out.edge_features * cot.double()).sum().backward()
+        errors[backend] = _err(grad, backbone.grad)
+    (rms_p, max_p), (rms_t, max_t) = errors["pytorch"], errors["triton"]
+    assert max_t <= max(max_p, 8e-3), f"d backbone: max {max_t:.2e} vs pytorch {max_p:.2e}"
+    assert rms_t <= max(1.25 * rms_p, 2e-3), f"d backbone: rms {rms_t:.2e} vs pytorch {rms_p:.2e}"
