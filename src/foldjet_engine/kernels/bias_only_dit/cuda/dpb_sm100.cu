@@ -6,9 +6,8 @@
 // do, v: [A L, *] bf16 rows (a, token), head h in columns DH h .. DH h + DH - 1 (v is the v half of the v|g GEMM output, any row
 // stride); P, dbias: [16 L, L] bf16 (head-major, query rows). A work item is (head, 128-query tile, NJ-key tile); its K loop walks
 // the samples: per sample one do tile [128 i][DH d] (K-major) and the key tile [NJ j][DH d] in two NJ / 2 halves, products
-// M 128 x N NJ / 2 x K DH into an NJ-column TMEM accumulator (DH = 48, 32 or 64: -DNHEAD / -DDHEAD, 16 x 48, 24 x 32 or 12 x 64 heads). The
-// epilogue streams P in [128][32] pieces (SW64) through a two-slot ring loaded by its own producer warp, and each warp stores its 32 rows
-// of dbias per piece.
+// M 128 x N NJ / 2 x K DH into an NJ-column TMEM accumulator (DH = 48, 32 or 64: -DNHEAD / -DDHEAD, 16 x 48, 24 x 32 or 12 x 64 heads). The epilogue streams P in [128][32] pieces (SW64) through a
+// two-slot ring loaded by its own producer warp, and each warp stores its 32 rows of dbias per piece.
 // Warps: 0 K-loop TMA producer, 1 MMA, 2 TMEM allocator, 3 P producer, 4-7 epilogue (one query row per thread).
 // SPDX-License-Identifier: Apache-2.0
 #include "sm100.cuh"

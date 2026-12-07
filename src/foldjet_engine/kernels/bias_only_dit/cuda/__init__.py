@@ -734,7 +734,8 @@ class PvDpb:
         self.nh, self.dh = nh, dh or 768 // nh
         self.nsm = num_sms(device_index)
         self.runs = _Runs()
-        h = hashlib.sha256()  # the cubin cache hashes bo_pvdpb.cu only: the included bodies by this define
+        h = hashlib.sha256()  # the cubin cache hashes bo_pvdpb.cu only: the included bodies by this define (raw
+        # bytes: a comment edit in pv_gate_inf.cu / dpb_sm100.cu re-keys the B200 bo_pvdpb cubins)
         for f in ("pv_gate_inf.cu", "dpb_sm100.cu"):
             h.update((_dir / f).read_bytes())
         self._src = f"SRC_HASH={h.hexdigest()[:16]}"

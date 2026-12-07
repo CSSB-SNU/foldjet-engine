@@ -125,6 +125,7 @@ def prebuild_sm100(target, rows):
             if fused:
                 calls.append(_cubin("bo_bwd_tail", (f"DATT={da}", f"NHEAD={nh}"), _dir))
                 calls.append(_cubin("bo_wgrad", (f"DATT={da}", f"WMAX={bwd_fused.wgrad_plan(da, nsm)[1]}"), _dir))
+            # raw bytes: a comment edit in pv_gate_inf.cu / dpb_sm100.cu re-keys the B200 bo_pvdpb cubins
             src = hashlib.sha256()  # PvDpb's SRC_HASH (the cubin cache hashes bo_pvdpb.cu only)
             for f in ("pv_gate_inf.cu", "dpb_sm100.cu"):
                 src.update((_dir / f).read_bytes())
