@@ -264,6 +264,7 @@ class ProteinMPNN(BackendModule):
     # history: docs/version_history/modules.mpnn.module.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
+        "triton": 2,
         "cuda:5090_sm120": 1,
         "cuda:b200_sm100": 1,
     }
