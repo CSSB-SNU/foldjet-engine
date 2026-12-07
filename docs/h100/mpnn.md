@@ -19,6 +19,7 @@ This note is written from the code. Judging: [../measure.md](../measure.md); bac
 | child (`"triton"`) | family | eval | train |
 |---|---|---|---|
 | `EncoderLayer` (`fused=True`, `ProteinMPNNConfig.fused_encoder`, default) | `mpnn_node_message`, `mpnn_edge_tail` | fused node message and edge tail, nothing saved | save-activation kernels, or recompute kernels with `replay_in_backward` |
+| `DecoderLayer` (decoder) | `mpnn_decoder_preact` | `fwd_gemm_gelu_reduce`: one kernel from the encoder edge states (gathers, mask-weighted sum, edge GEMM in registers) through GELU, hidden projection, GELU, masked sum; nothing edge-sized written | `fwd_gemm_gather` writes the bf16 preactivation for `NodeMessageUpdate`; `bwd_dx`: dE, dW_edge (one atomic add per program), dq, atomic scatter of the node-side gradients (not deterministic; refused under deterministic algorithms) |
 | `NodeMessageUpdate` (decoder; encoder when not fused) | `mpnn_message` | `mpnn_message_fwd_gemm_gelu_reduce` (one-kernel no-save fusion) | `fwd_gemm` + `fwd_gelu_reduce` keeping the projection, or the replay variant |
 | `EdgeMessageUpdate` (encoder when not fused) | `mpnn_edge_mlp` | `fwd_gemm_b2b` (back-to-back GEMM, saves nothing) | `fwd_gemm` saving the projection, or `b2b` with recompute |
 | `EdgeDropout` (encoder when not fused) | `mpnn_edge_dropout` | identity (reference statement) | ATen dropout forward, mask packed to 1 bit per element, Triton backward |

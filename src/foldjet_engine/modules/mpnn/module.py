@@ -179,9 +179,13 @@ class MPNNEncoder(BackendModule):
 
 
 class MPNNDecoder(BackendModule):
-    """Stack of teacher-forced decoder layers."""
+    """Stack of teacher-forced decoder layers.
 
-    backends = ("pytorch",)
+    ``"triton"``: the composition with the layers on their own ``"triton"`` backend (:class:`~foldjet_engine.modules.mpnn.layers.DecoderLayer`);
+    the stack adds no statement of its own (the one edge-state cast to the autocast dtype is shared by the layers).
+    """
+
+    backends = ("pytorch", "triton")
 
     def __init__(self, config: ProteinMPNNConfig, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -236,6 +240,9 @@ class MPNNDecoder(BackendModule):
             )
             node_states = torch.utils.checkpoint.checkpoint(layer, *args, use_reentrant=False) if checkpoint_layers else layer(*args)
         return node_states
+
+    def _forward_triton(self, *args, **kwargs) -> torch.Tensor:
+        return self._forward_pytorch(*args, **kwargs)  # the composition; the layers run their "triton" backends
 
 
 class ProteinMPNN(BackendModule):

@@ -58,10 +58,63 @@ class PackedEncoderProjection(BackendModule, nn.Linear):
         return F.linear(edge_features, self.weight[:, start:stop], self.bias)
 
 
-class PackedDecoderProjection(BackendModule, nn.Linear):
-    """Single packed ``[query, edge, sequence, neighbor]`` projection, applied by blocks under the decoding masks."""
+def _decoder_edge_inputs(
+    projection: "PackedDecoderProjection",
+    edge_states: torch.Tensor,
+    neighbor_indices: torch.Tensor,
+    future_mask: torch.Tensor,
+    past_mask: torch.Tensor,
+    *tensors: torch.Tensor,
+) -> str | None:
+    """Why the decoder-preactivation kernels (``kernels/mpnn_decoder_preact``) cannot take these inputs, or ``None``: CUDA bf16 contiguous
+    edge states ``[B, L, 48, 128]``, int64 contiguous neighbour indices of their leading shape, constant masks with one value per edge,
+    node tensors ``[B, L, 128]`` on the same device, a packed weight of width 128 with bf16 (or, under bf16 autocast, fp32 / bf16) dtype."""
+    if not (edge_states.is_cuda and neighbor_indices.is_cuda and future_mask.is_cuda and past_mask.is_cuda):
+        return "the Triton kernels run on CUDA tensors only"
+    if edge_states.dtype is not torch.bfloat16 or edge_states.dim() != 4 or edge_states.shape[-1] != KERNEL_WIDTH:
+        return f"edge states {edge_states.dtype} {tuple(edge_states.shape)}: the decoder kernels take bf16 [B, L, 48, {KERNEL_WIDTH}]"
+    if edge_states.shape[-2] != 48:
+        return f"{edge_states.shape[-2]} neighbours: the decoder kernels are built for 48"
+    if not edge_states.is_contiguous() or not 0 < edge_states.numel() <= _INT32_MAX:
+        return "the edge states must be contiguous, non-empty and within 32-bit offsets"
+    lead = tuple(edge_states.shape[:-1])
+    if neighbor_indices.dtype is not torch.long or tuple(neighbor_indices.shape) != lead or not neighbor_indices.is_contiguous():
+        return "the neighbour indices must be contiguous int64 of the edge states' leading shape"
+    for name, mask in (("future", future_mask), ("past", past_mask)):
+        if mask.numel() != edge_states.numel() // KERNEL_WIDTH or mask.requires_grad:
+            return f"the {name} mask must be a constant with one value per edge"
+        if mask.dtype is torch.float64:
+            return f"the {name} mask is float64: the decoder kernels read fp32 / bf16 / bool masks"
+    for t in tensors:
+        if t.device != edge_states.device or t.dim() != 3 or tuple(t.shape[:2]) != lead[:2] or t.shape[-1] != KERNEL_WIDTH:
+            return f"node tensor {tuple(t.shape)}: the decoder kernels take [B, L, {KERNEL_WIDTH}] matching the edge states"
+    weight = projection.weight
+    if tuple(weight.shape) != (KERNEL_WIDTH, 4 * KERNEL_WIDTH) or projection.bias is None:
+        return "the packed decoder projection must be [128, 512] with a bias (node / edge / hidden width 128)"
+    why = bf16_projection_unsupported(weight, projection.bias)
+    if why is not None:
+        return why
+    if torch.are_deterministic_algorithms_enabled() and torch.is_grad_enabled():
+        return "the decoder preactivation backward scatters with fp32 atomic adds (not deterministic)"
+    return None
 
-    backends = ("pytorch",)
+
+def _per_edge(mask: torch.Tensor) -> torch.Tensor:
+    """A mask ``[B, L, K(, 1)]`` as the flat per-edge weight vector the kernels read (fp32 / bf16 as is, anything else as fp32)."""
+    mask = mask.reshape(-1)
+    return mask if mask.dtype in {torch.float32, torch.bfloat16} else mask.to(torch.float32)
+
+
+class PackedDecoderProjection(BackendModule, nn.Linear):
+    """Single packed ``[query, edge, sequence, neighbor]`` projection, applied by blocks under the decoding masks.
+
+    ``"triton"``: the node-side blocks (query term with the bias, the sequence + current-node block, the encoder-node block; ``[B, L, 128]``,
+    computed in fp32 under autocast) stay GEMMs; everything edge-sized is ONE kernel (``kernels/mpnn_decoder_preact``): the neighbour gathers,
+    the mask-weighted sum and the edge-block GEMM, writing the bf16 preactivation (autograd backward: ``dE``, ``dW_edge``, the node-side
+    gradients by fp32 atomic scatter-adds, not deterministic). Range: :func:`_decoder_edge_inputs`.
+    """
+
+    backends = ("pytorch", "triton")
 
     def __init__(self, node_width: int, edge_width: int, hidden_width: int, *, backend: str = "pytorch") -> None:
         self.node_width = node_width
@@ -100,6 +153,66 @@ class PackedDecoderProjection(BackendModule, nn.Linear):
         encoder_neighbors = gather_neighbors(F.linear(encoder_nodes, neighbor_weight), neighbor_indices)
         future_compute = future_mask.to(encoder_neighbors.dtype)
         return output + past_compute * current_neighbors + future_compute * encoder_neighbors
+
+    def node_side(
+        self, query_nodes: torch.Tensor, sequence_features: torch.Tensor, encoder_nodes: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The three node-sized terms of the preactivation: ``q = W_q x + b``, ``S = W_seq s + W_nbr x`` (gathered under the past mask) and
+        ``enc = W_nbr x_enc`` (gathered under the future mask), each ``[B, L, 128]``; fp32 under autocast (fewer roundings than the
+        reference's per-block bf16 GEMMs), the node dtype otherwise."""
+        node_width, edge_width = self.node_width, self.edge_width
+        weight = self.weight
+        sequence_start = node_width + edge_width
+        sequence_stop = sequence_start + node_width
+        with torch.autocast("cuda", enabled=False):
+            dtype = torch.float32 if torch.is_autocast_enabled("cuda") else query_nodes.dtype
+            query = F.linear(query_nodes.to(dtype), weight[:, :node_width].to(dtype), self.bias.to(dtype))
+            both = torch.cat([sequence_features.to(dtype), query_nodes.to(dtype)], dim=-1)
+            both_weight = torch.cat([weight[:, sequence_start:sequence_stop], weight[:, sequence_stop:]], dim=1).to(dtype)
+            sequence = F.linear(both, both_weight)
+            encoder = F.linear(encoder_nodes.to(dtype), weight[:, sequence_stop:].to(dtype))
+        return query, sequence, encoder
+
+    def _supports_triton(
+        self,
+        query_nodes: torch.Tensor,
+        edge_features: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+    ) -> str | None:
+        return _decoder_edge_inputs(
+            self, edge_features, neighbor_indices, future_mask, past_mask, query_nodes, sequence_features, encoder_nodes
+        )
+
+    def _forward_triton(
+        self,
+        query_nodes: torch.Tensor,
+        edge_features: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        from foldjet_engine.kernels.mpnn_decoder_preact.triton import triton_decoder_preact
+
+        batch, length = query_nodes.shape[:2]
+        flat_indices = neighbor_indices if batch == 1 else _flat_neighbor_indices(neighbor_indices, batch, length)
+        query, sequence, encoder = self.node_side(query_nodes, sequence_features, encoder_nodes)
+        edge_start = self.node_width
+        return triton_decoder_preact(
+            edge_features,
+            query,
+            sequence,
+            encoder,
+            flat_indices,
+            self.weight[:, edge_start : edge_start + self.edge_width],
+            _per_edge(future_mask),
+            _per_edge(past_mask),
+        )
 
 
 class EdgeDropout(BackendModule, nn.Dropout):
@@ -728,9 +841,16 @@ class EncoderLayer(BackendModule):
 
 
 class DecoderLayer(BackendModule):
-    """Teacher-forced node update for one MPNN decoder layer."""
+    """Teacher-forced node update for one MPNN decoder layer.
 
-    backends = ("pytorch",)
+    ``"triton"`` (``kernels/mpnn_decoder_preact``): evaluation / no grad: ONE kernel from the encoder edge states to the reduced hidden
+    features (the packed projection's gathers, mask-weighted sum and edge GEMM built in registers, then GELU, hidden projection, GELU,
+    masked neighbour sum; no edge-sized tensor written); the output projection, dropout, residual norm, transition and residue mask as in
+    ``"pytorch"``. Training: the packed projection's fused preactivation kernel (:class:`PackedDecoderProjection`) feeding
+    :class:`NodeMessageUpdate` on its own backend. Range: :func:`_decoder_edge_inputs` plus the hidden projection [128, 128] with a bias.
+    """
+
+    backends = ("pytorch", "triton")
 
     def __init__(
         self,
@@ -772,5 +892,76 @@ class DecoderLayer(BackendModule):
             node_states, edge_states, sequence_features, encoder_nodes, neighbor_indices, future_mask, past_mask
         )
         node_states = self.node_message(node_states, preactivation, edge_mask, self.neighbor_scale)
+        node_states = self.node_transition(node_states)
+        return residue_mask.unsqueeze(-1).to(node_states.dtype) * node_states
+
+    def _supports_triton(
+        self,
+        node_states: torch.Tensor,
+        edge_states: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+        residue_mask: torch.Tensor,
+        edge_mask: torch.Tensor,
+    ) -> str | None:
+        projection = cast(PackedDecoderProjection, self.node_message.input_projection)
+        why = _decoder_edge_inputs(
+            projection, edge_states, neighbor_indices, future_mask, past_mask, node_states, sequence_features, encoder_nodes
+        )
+        if why is not None:
+            return why
+        if edge_mask.numel() != edge_states.numel() // KERNEL_WIDTH or edge_mask.requires_grad or edge_mask.device != edge_states.device:
+            return "edge_mask must be a constant with one value per edge on the edge states' device"
+        proj = self.node_message.hidden_projection
+        if tuple(proj.weight.shape) != (KERNEL_WIDTH, KERNEL_WIDTH) or proj.bias is None:
+            return "the hidden projection must be [128, 128] with a bias"
+        return bf16_projection_unsupported(proj.weight, proj.bias, projection.weight, projection.bias)
+
+    def _forward_triton(
+        self,
+        node_states: torch.Tensor,
+        edge_states: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+        residue_mask: torch.Tensor,
+        edge_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        projection = cast(PackedDecoderProjection, self.node_message.input_projection)
+        hidden = self.node_message.hidden_projection
+        tensors = (node_states, edge_states, sequence_features, encoder_nodes, projection.weight, projection.bias, hidden.weight, hidden.bias)
+        if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+            preactivation = projection(
+                node_states, edge_states, sequence_features, encoder_nodes, neighbor_indices, future_mask, past_mask
+            )
+            node_states = self.node_message(node_states, preactivation, edge_mask, self.neighbor_scale)
+        else:
+            from foldjet_engine.kernels.mpnn_decoder_preact.triton import triton_decoder_message_reduce_inference
+
+            batch, length = node_states.shape[:2]
+            flat_indices = neighbor_indices if batch == 1 else _flat_neighbor_indices(neighbor_indices, batch, length)
+            query, sequence, encoder = projection.node_side(node_states, sequence_features, encoder_nodes)
+            edge_start = projection.node_width
+            reduced_hidden = triton_decoder_message_reduce_inference(
+                edge_states,
+                query,
+                sequence,
+                encoder,
+                flat_indices,
+                projection.weight[:, edge_start : edge_start + projection.edge_width],
+                _per_edge(future_mask),
+                _per_edge(past_mask),
+                hidden.weight,
+                hidden.bias,
+                _per_edge(edge_mask),
+                self.neighbor_scale,
+            )
+            bias_scale = edge_mask.sum(dim=-1, keepdim=True) / self.neighbor_scale
+            node_states = self.node_message.apply_reduced_hidden(node_states, reduced_hidden, bias_scale)
         node_states = self.node_transition(node_states)
         return residue_mask.unsqueeze(-1).to(node_states.dtype) * node_states
