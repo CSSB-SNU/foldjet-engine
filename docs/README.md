@@ -10,6 +10,7 @@ prebuilt kernels wheel (B200: two). Other CUDA cards run the `triton` and `pytor
 |---|---|
 | [install.md](install.md) | requirements, `pip install foldjet-engine`, prebuilt kernels vs JIT, CUTLASS / MathDx headers, environment variables, troubleshooting |
 | [modules.md](modules.md) | the `BackendModule` contract, the backends, selectors, class versions, master weights, `make_inputs` |
+| [module_reference.md](module_reference.md) | every public class (generated from the code): constructor, forward signature and shapes, backends, version, parameters |
 | [init.md](init.md) | parameter initialisation: the init vocabulary, presets (`engine`, `miniworld`, `af3`), the `init:` config block, `apply_init` / `describe_init` |
 | [fp8.md](fp8.md) | the opt-in FP8 (e4m3) inference routes: the user switch is in "The `engine-fp8` backend" and "The lower-level switch"; the rest is a long dated log of the H100 and RTX 5090 routes (B200: [b200/fp8.md](b200/fp8.md)) |
 | [fp8_training.md](fp8_training.md) | the opt-in FP8 training routes (H100; all off by default), with their measurements (a dated log) |

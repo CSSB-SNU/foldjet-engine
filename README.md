@@ -61,7 +61,7 @@ with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
 
 A model's variant comes from a selector, e.g. `TriangleMultiplication(128, model="rf3")` or `TokenDiT(model="boltz2", ...)`
 builds that model's class (`TRIANGLE_MULTIPLICATION_MODELS`, `TOKEN_DIT_MODELS`; constructor arguments per class:
-[docs/modules.md](docs/modules.md)). The first call loads prebuilt kernels (or, where none is shipped, compiles them once into
+[docs/module_reference.md](docs/module_reference.md)). The first call loads prebuilt kernels (or, where none is shipped, compiles them once into
 `~/.cache/foldjet_engine_jit`).
 
 Mixed precision as the models run it (`master` in the requirements): fp32 parameters, bf16 activations, forward under
@@ -148,7 +148,7 @@ of both cards is in `src/foldjet_engine/judge/tokens/<card>/` (`kind: accuracy`,
 | I want to ... | read |
 |---|---|
 | install, fix a build, set up headers offline, environment variables | [docs/install.md](docs/install.md) |
-| use a module, pick a backend, initialise parameters | [docs/modules.md](docs/modules.md), [docs/init.md](docs/init.md) |
+| use a module, pick a backend, initialise parameters | [docs/modules.md](docs/modules.md), [docs/module_reference.md](docs/module_reference.md) (every class), [docs/init.md](docs/init.md) |
 | turn on FP8 | [docs/fp8.md](docs/fp8.md) ("The `engine-fp8` backend"), [docs/fp8_training.md](docs/fp8_training.md) |
 | understand how the pieces fit | [docs/architecture.md](docs/architecture.md) |
 | add or change a kernel, prebuild, tune | [docs/kernels.md](docs/kernels.md) |
