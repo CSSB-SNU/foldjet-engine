@@ -27,6 +27,11 @@ from model_utils import ProteinMPNN as Original  # noqa: E402
 from foldjet_engine.modules.mpnn.ligand import LigandMPNN  # noqa: E402
 
 dev = "cuda"
+if os.environ.get("LIGAND_BENCH_NO_LIGAND_TABLES"):  # A/B: the ligand kernels at their decorator defaults (no pretuned table entries)
+    from foldjet_engine.kernels import _launch_config
+
+    _table = _launch_config.table
+    _launch_config.table = lambda family, gpu: {} if family.startswith("mpnn_ligand") else _table(family, gpu)
 
 
 def synthetic(L: int, M: int, seed: int = 0):
