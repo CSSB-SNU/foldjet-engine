@@ -1,6 +1,6 @@
 [project]
 name = "foldjet-engine"
-version = "1.0.0"
+version = "1.0.1"
 requires-python = ">=3.10"
 readme = "README.md"
 description = "CUDA / Triton kernels for AlphaFold3-style modules on H100, A100, RTX 5090 and B200 (prebuilt kernels wheels), with a PyTorch reference backend per module, FP8 routes, accuracy and speed measurers, and a version-based judge."
@@ -24,7 +24,7 @@ dependencies = [
   # foldjet_engine/_prebuilt/ (content-keyed paths; the few arch-independent artifacts, multi-arch fatbins / host-only glue, share a
   # key and are shipped by both, either copy serves both GPUs); elsewhere a kernel
   # JIT-builds on first use (needs a CUDA toolkit; the CUTLASS / MathDx headers are fetched by kernels/_headers.py, see docs/install.md).
-  'foldjet-engine-kernels-sm90-cu129==1.0.0; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
+  'foldjet-engine-kernels-sm90-cu129==1.0.1; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
   'foldjet-engine-kernels-sm80-cu129==1.0.0; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
   'foldjet-engine-kernels-sm120-cu129==1.0.0; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # RTX 5090 (sm_120a), from 2.5.8
   'foldjet-engine-kernels-sm100-cu129==1.0.0; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # B200 (sm_100a), from 3.0.12; two wheels (PyPI 100 MiB per file)

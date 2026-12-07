@@ -6,7 +6,8 @@ Dates are the tag dates (`git log -1 v<version>`). Releases before 2.5.9 have no
 
 | version | date | headline (from the file) |
 |---|---|---|
-| [foldjet-engine 1.0.0](RELEASE_NOTES_1.0.0.md) | pending | rename of miniworld-engine 3.0.12; kernels byte-identical, judge state unchanged |
+| [foldjet-engine 1.0.1](RELEASE_NOTES_1.0.1.md) | pending | H100: B > 1 for the bias-only token DiT / OuterProductMean / PWA, TriangleAttention fully-masked-row NaN fix; dead code removed |
+| [foldjet-engine 1.0.0](RELEASE_NOTES_1.0.0.md) | 2026-11-26 | rename of miniworld-engine 3.0.12; kernels byte-identical, judge state unchanged |
 | [3.0.12](RELEASE_NOTES_3.0.12.md) | 2026-11-25 | first prebuilt B200 (sm_100a) kernels, as two wheels (PyPI 100 MiB per-file limit) |
 | [3.0.11](RELEASE_NOTES_3.0.11.md) | 2026-11-25 | Python-only fixes: cached device capability in the backend gates; B200 fixes from FoldForge runs |
 | [3.0.10](RELEASE_NOTES_3.0.10.md) | 2026-11-24 | RTX 5090: token DiT speed fixes, FP8 routes, Boltz-2 |

@@ -35,7 +35,7 @@ Details, offline header setup and troubleshooting: [docs/install.md](docs/instal
 | NVIDIA B200 | `b200_sm100` | sm_100a kernels (tcgen05, TMEM, TMA) | `foldjet-engine-kernels-sm100-cu129` + `-part2` (since 3.0.12; split for PyPI's 100 MiB limit) | — (development log: [docs/b200](docs/b200/README.md)) |
 | other CUDA GPUs | — | refused (`BackendUnsupported`) | — | the `triton` and `pytorch` backends run |
 
-Every requirement case of the four cards has a current judge result (accuracy / speed owed 0 / 0 at 1.0.0).
+Every requirement case of the four cards has a current judge result (accuracy / speed owed 0 / 0 at 1.0.1).
 
 ## Quick usage
 
@@ -184,7 +184,7 @@ A paper describing the engine is in preparation. Until then, please cite the rep
   author  = {Park, Sanggeun},
   title   = {foldjet-engine: GPU kernels for AlphaFold 3-style modules},
   year    = {2026},
-  version = {1.0.0},
+  version = {1.0.1},
   note    = {TODO: replace with the paper reference}
 }
 ```
