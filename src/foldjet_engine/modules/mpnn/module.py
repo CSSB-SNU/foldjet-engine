@@ -82,6 +82,8 @@ class ProteinMPNNConfig:
     encoder_depth: int = 3
     decoder_depth: int = 3
     k_neighbors: int = 32
+    #: Divisor of the neighbour message sum; ``None`` divides by ``k_neighbors``. The released dauparas weights need 30.
+    neighbor_scale: int | None = None
     coordinate_noise: float = 0.5
     dropout: float = 0.1
     #: The `"triton"` backend: the encoder layers run the fused node-message and edge-tail kernels (the unfused children otherwise).
@@ -103,6 +105,8 @@ class ProteinMPNNConfig:
         invalid = {name: value for name, value in positive.items() if value <= 0}
         if invalid:
             raise ValueError(f"ProteinMPNN dimensions must be positive: {invalid}")
+        if self.neighbor_scale is not None and self.neighbor_scale <= 0:
+            raise ValueError("neighbor_scale must be positive")
         if self.coordinate_noise < 0:
             raise ValueError("coordinate_noise must be non-negative")
         if not 0 <= self.dropout < 1:
@@ -137,7 +141,7 @@ class MPNNEncoder(BackendModule):
                     config.edge_width,
                     config.hidden_width,
                     config.dropout,
-                    config.k_neighbors,
+                    config.neighbor_scale or config.k_neighbors,
                     fused=config.fused_encoder,
                     replay_in_backward=config.replay_in_backward,
                 )
@@ -196,7 +200,7 @@ class MPNNDecoder(BackendModule):
                     config.edge_width,
                     config.hidden_width,
                     config.dropout,
-                    config.k_neighbors,
+                    config.neighbor_scale or config.k_neighbors,
                     replay_in_backward=config.replay_in_backward,
                 )
                 for _ in range(config.decoder_depth)
@@ -249,7 +253,7 @@ class ProteinMPNN(BackendModule):
     """ProteinMPNN preserving the frozen reference mathematics.
 
     No ``"anthropic"`` backend: the release's proteinmpnn/ kit binds no kernel for the model's math (it drives the stock dauparas package in
-    fp32 under no_grad, neighbour scale 30 where this module divides by ``k_neighbors``; its one Triton kernel is the sampler's multinomial
+    fp32 under no_grad, neighbour scale 30: ``config.neighbor_scale=30`` here; its one Triton kernel is the sampler's multinomial
     draw), and cuEquivariance has no message-passing op.
 
     ``"triton"``: the composition with every child that has a ``"triton"`` backend set to it. Features: the relative-position embedding
