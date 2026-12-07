@@ -11,11 +11,11 @@ from typing import ClassVar
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from foldjet_engine.modules.mpnn._functional import lecun_normal_
 from foldjet_engine.modules.mpnn.features import BackboneFeatures
+from foldjet_engine.modules.mpnn.glue import EdgeInputProjection, OutputProjection
 from foldjet_engine.modules.mpnn.layers import DecoderLayer, EncoderLayer
 from foldjet_engine.modules.primitives import BackendModule, key_mask, random_input
 
@@ -257,8 +257,9 @@ class ProteinMPNN(BackendModule):
     (:class:`~foldjet_engine.modules.mpnn.layers.EncoderLayer`): the fused node-message and edge-tail kernels (``config.fused_encoder``,
     the default), or the unfused children -- the node message on the message-reduction kernels, the edge message on the edge-MLP kernels
     with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: the node messages on the message-reduction kernels.
-    ``config.replay_in_backward`` picks the recompute kernels over the saved-activation ones in training. Packed projections,
-    transitions, the other norms and the output projection are the PyTorch statements. Each child states its range (bf16, widths 128,
+    ``config.replay_in_backward`` picks the recompute kernels over the saved-activation ones in training. The residual transitions (with the residue mask: one fused kernel each,
+    ``kernels/mpnn_transition``), the edge input projection with its mask (``kernels/mpnn_edge_input``) and the output projection with its
+    log-softmax (``kernels/mpnn_output``) run Triton kernels; the packed projections and the other norms are the PyTorch statements. Each child states its range (bf16, widths 128,
     48 neighbours) and raises ``BackendUnsupported`` outside it.
 
     ``"cuda"`` (A100; RTX 5090 and B200 as sm_120a / sm_100a builds of the same sources): the same composition with the children's
@@ -270,6 +271,7 @@ class ProteinMPNN(BackendModule):
     # history: docs/version_history/modules.mpnn.module.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
+        "triton": 2,
         "cuda:5090_sm120": 1,
         "cuda:b200_sm100": 1,
     }
@@ -284,11 +286,11 @@ class ProteinMPNN(BackendModule):
         self.backbone_features = BackboneFeatures(
             config.edge_width, k_neighbors=config.k_neighbors, coordinate_noise=config.coordinate_noise
         )
-        self.edge_input_projection = nn.Linear(config.edge_width, config.edge_width, bias=True)
+        self.edge_input_projection = EdgeInputProjection(config.edge_width, config.edge_width, bias=True)
         self.sequence_embedding = nn.Embedding(config.sequence_vocabulary, config.node_width)
         self.encoder = MPNNEncoder(config)
         self.decoder = MPNNDecoder(config)
-        self.output_projection = nn.Linear(config.node_width, config.output_vocabulary, bias=True)
+        self.output_projection = OutputProjection(config.node_width, config.output_vocabulary, bias=True)
 
         lecun_normal_(self.edge_input_projection)
         lecun_normal_(self.sequence_embedding)
@@ -338,8 +340,7 @@ class ProteinMPNN(BackendModule):
         """Encode geometry once for reuse across parallel sequence scores."""
         batch, length = backbone.shape[:2]
         graph = self.backbone_features(backbone, residue_mask, residue_index, chain_index, segment_lengths)
-        edge_states = self.edge_input_projection(graph.edge_features)
-        edge_states = torch.where(graph.edge_mask.bool().unsqueeze(-1), edge_states, torch.zeros_like(edge_states))
+        edge_states = self.edge_input_projection(graph.edge_features, graph.edge_mask)
         node_states = edge_states.new_zeros((batch, length, self.config.node_width))
         training_messages = self.training and torch.is_grad_enabled()
         node_states, edge_states = self.encoder(
@@ -396,10 +397,7 @@ class ProteinMPNN(BackendModule):
             edge_mask,
             checkpoint_layers=checkpoint_layers,
         )
-        logits = self.output_projection(node_states)
-        if return_log_prob:
-            return F.log_softmax(logits, dim=-1)
-        return logits.permute(0, 2, 1)
+        return self.output_projection(node_states, return_log_prob)
 
     def _forward_pytorch(
         self,
