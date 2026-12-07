@@ -138,7 +138,7 @@ def main():
     fd = synthetic(L, M)
     for mode in modes:
         train = mode == "train"
-        variants = sys.argv[4].split(",") if len(sys.argv) > 4 else (
+        variants = sys.argv[4].replace("_", " ").split(",") if len(sys.argv) > 4 else (
             ["orig fp32", "orig bf16", "ours pytorch fp32", "ours pytorch bf16", "ours triton bf16"]
         )
         for variant in variants:

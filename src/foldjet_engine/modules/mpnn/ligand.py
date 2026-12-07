@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from foldjet_engine.modules.mpnn._functional import MPNNLayerNorm, lecun_normal_
+from foldjet_engine.modules.mpnn._functional import KERNEL_WIDTH, MPNNLayerNorm, bf16_projection_unsupported, lecun_normal_
 from foldjet_engine.modules.mpnn.layers import NodeMessageUpdate, ResidualTransition
 from foldjet_engine.modules.mpnn.module import EncodedMPNN, ProteinMPNN, ProteinMPNNConfig
 from foldjet_engine.modules.primitives import BackendModule
@@ -108,8 +108,9 @@ class LigandContext:
 class LigandContextFeatures(BackendModule):
     """The ligand-atom features of the original's ``ProteinFeaturesLigand`` (everything after the backbone edge features): per residue and
     ligand atom the node feature ``V [B, L, M, W]`` (radial bases of the distances from N / CA / C / O / CB, the element embedding, four
-    local-frame direction features -> projection -> LayerNorm), the atom feature ``Y_nodes [B, L, M, W]`` (element one-hot projection ->
-    LayerNorm) and the atom-pair feature ``Y_edges [B, L, M, M, W]`` (radial basis of the atom distances -> projection -> LayerNorm).
+    local-frame direction features -> projection -> LayerNorm) and the atom feature ``Y_nodes [B, L, M, W]`` (element one-hot projection ->
+    LayerNorm); :meth:`pair_features` is the atom-pair feature ``Y_edges [B, L, M, M, W]`` (radial basis of the atom distances ->
+    projection -> LayerNorm).
 
     The element one-hot (element / group / period, 147 wide) of the original's ``Linear(147, .)`` is a lookup here: the one-hot matmul with a
     fixed ``[120, 147]`` table, then a row gather (the same sums)."""
@@ -134,9 +135,15 @@ class LigandContextFeatures(BackendModule):
         table = F.linear(self.type_table.to(projection.weight.dtype), projection.weight, projection.bias)
         return F.embedding(types.long(), table)
 
+    def pair_features(self, ligand_coordinates: torch.Tensor) -> torch.Tensor:
+        """The atom-pair feature ``[B, L, M, M, W]``: radial basis of the atom distances -> projection -> LayerNorm."""
+        y = ligand_coordinates
+        pair_distances = torch.sqrt(torch.sum((y[:, :, :, None, :] - y[:, :, None, :, :]) ** 2, -1) + 1e-6)
+        return self.pair_norm(self.pair_projection(radial_basis(pair_distances, self.num_rbf)))
+
     def _forward_pytorch(
         self, backbone: torch.Tensor, ligand_coordinates: torch.Tensor, ligand_types: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         n, ca, c, o = (backbone[:, :, i] for i in range(4))
         cb = virtual_cb(n, ca, c)
         y = ligand_coordinates
@@ -157,10 +164,8 @@ class LigandContextFeatures(BackendModule):
             dim=-1,
         )
         node_features = self.node_norm(self.node_projection(features))
-        pair_distances = torch.sqrt(torch.sum((y[:, :, :, None, :] - y[:, :, None, :, :]) ** 2, -1) + 1e-6)
-        pair_features = self.pair_norm(self.pair_projection(radial_basis(pair_distances, self.num_rbf)))
         atom_features = self.atom_norm(self.type_lookup(self.atom_projection, ligand_types))
-        return node_features, atom_features, pair_features
+        return node_features, atom_features
 
 
 class PackedContextProjection(BackendModule, nn.Linear):
@@ -180,14 +185,95 @@ class PackedContextProjection(BackendModule, nn.Linear):
         return node + F.linear(edge_features, weight[:, self.node_width :])
 
 
+def _autocast_bf16() -> bool:
+    return torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+
+
+def _message_reduce_reference(x1, x2, base, mask, w1, w2, b2, scale):
+    """``reduced [G, 128]`` of ``ligand_message_reduce`` written in PyTorch (the recompute of its backward)."""
+    edge = F.linear(x1, w1[:, 128:256]) if x2 is None else F.linear(x1, w1[:, 128:256]) + F.linear(x2, w1[:, 256:384])
+    hidden = F.gelu(F.linear(F.gelu(base.unsqueeze(1) + edge), w2, b2)) * mask.unsqueeze(-1)
+    return hidden.sum(1) / scale
+
+
+class _LigandMessageReduce(torch.autograd.Function):
+    """Forward: the Triton kernel (``kernels/mpnn_ligand_message``, nothing edge-sized saved beyond the inputs). Backward: the inputs are
+    re-run through :func:`_message_reduce_reference` under autograd (a PyTorch recompute; there is no backward kernel yet)."""
+
+    @staticmethod
+    def forward(ctx, x1, x2, base, mask, w1, w2, b2, scale):
+        from foldjet_engine.kernels.mpnn_ligand_message.triton import ligand_message_reduce
+
+        ctx.save_for_backward(x1, x2, base, mask, w1, w2, b2)
+        ctx.scale, ctx.autocast = scale, _autocast_bf16()
+        return ligand_message_reduce(x1, x2, base, mask, w1, w2, b2, scale)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x1, x2, base, mask, w1, w2, b2 = ctx.saved_tensors
+        wanted = [i for i in (0, 1, 2, 4, 5, 6) if ctx.needs_input_grad[i]]
+        inputs = [x1, x2, base, mask, w1, w2, b2]
+        with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=ctx.autocast):
+            leaves = [t.detach().requires_grad_(i in wanted) if t is not None else None for i, t in enumerate(inputs)]
+            out = _message_reduce_reference(*leaves, ctx.scale)
+            grads = torch.autograd.grad(out, [leaves[i] for i in wanted], grad)
+        result = [None] * 8
+        for i, g in zip(wanted, grads):
+            result[i] = g
+        return tuple(result)
+
+
+def _pair_features_reference(coordinates, w_pair, gamma, beta, w_y, b_y, eps):
+    """The atom-pair chain of ``ligand_pair_features`` in PyTorch: ``[B, L, M, M, 128]``."""
+    d = torch.sqrt(torch.sum((coordinates[:, :, :, None, :] - coordinates[:, :, None, :, :]) ** 2, -1) + 1e-6)
+    normed = F.layer_norm(F.linear(radial_basis(d), w_pair), (w_pair.shape[0],), gamma, beta, eps)
+    return F.linear(normed, w_y, b_y)
+
+
+class _LigandPairFeatures(torch.autograd.Function):
+    """Forward: ``kernels/mpnn_ligand_pair`` (the four statements in one kernel). Backward: a PyTorch recompute under autograd (parameter
+    gradients only: the coordinates are data)."""
+
+    @staticmethod
+    def forward(ctx, coordinates, w_pair, gamma, beta, w_y, b_y, eps):
+        from foldjet_engine.kernels.mpnn_ligand_pair.triton import ligand_pair_features
+
+        ctx.save_for_backward(coordinates, w_pair, gamma, beta, w_y, b_y)
+        ctx.eps, ctx.autocast = eps, _autocast_bf16()
+        return ligand_pair_features(coordinates, w_pair, gamma, beta, w_y, b_y, eps)
+
+    @staticmethod
+    def backward(ctx, grad):
+        coordinates, *params = ctx.saved_tensors
+        wanted = [i for i in range(1, 6) if ctx.needs_input_grad[i]]
+        with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=ctx.autocast):
+            leaves = [t.detach().requires_grad_(True) for t in params]
+            out = _pair_features_reference(coordinates, *leaves, ctx.eps)
+            grads = torch.autograd.grad(out, [leaves[i - 1] for i in wanted], grad)
+        result = [None] * 7
+        for i, g in zip(wanted, grads):
+            result[i] = g
+        return tuple(result)
+
+
 class LigandMessageLayer(BackendModule):
     """One ligand layer: the original's ``DecLayerJ`` (``edge_width = hidden``: atoms <- atom pairs, masked sum over the second atom) or
     ``DecLayer(hidden, 2 * hidden)`` (``edge_width = 2 * hidden``: residue <- its ligand atoms). Both are a node message
     (:class:`NodeMessageUpdate`: ``norm(x + dropout(sum_k mask_k W_3 gelu(W_2 gelu(W_1 [x, e_k])) / scale))``) then a residual transition
-    with the row mask, the same update as the ProteinMPNN decoder layer with a dense edge set instead of a gathered one."""
+    with the row mask, the same update as the ProteinMPNN decoder layer with a dense edge set instead of a gathered one.
 
-    backends = ("pytorch",)
-    backend_versions: ClassVar[dict[str, int]] = {}
+    ``edge_features`` is one tensor ``[..., K, E]`` or, for the context layer, the pair ``(a, b)`` of its two ``[..., K, E / 2]`` halves
+    (the concatenation is only formed by the reference).
+
+    ``"triton"``: the edge GEMM, GELU, hidden projection, GELU and masked sum as one kernel (``kernels/mpnn_ligand_message``, the node-side
+    block of the first projection a GEMM beside it), then the output projection, dropout, residual norm, transition and row mask as the one
+    ``kernels/mpnn_transition`` kernel the decoder layers use. Training: the same forward, the first kernel's backward a PyTorch recompute.
+    Range: CUDA, width 128, at most 128 ligand atoms, bf16 (``master`` fp32 parameters under bf16 autocast), a 0 / 1 edge mask, no
+    determinism flag needed.
+    """
+
+    backends = ("pytorch", "triton")
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1}
 
     def __init__(self, width: int, edge_width: int, dropout: float, neighbor_scale: int, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -197,12 +283,79 @@ class LigandMessageLayer(BackendModule):
         self.set_backend(backend)
 
     def _forward_pytorch(
-        self, node_states: torch.Tensor, edge_features: torch.Tensor, row_mask: torch.Tensor, edge_mask: torch.Tensor
+        self,
+        node_states: torch.Tensor,
+        edge_features: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        row_mask: torch.Tensor,
+        edge_mask: torch.Tensor,
     ) -> torch.Tensor:
         """``node_states [..., W]``, ``edge_features [..., K, E]``, ``row_mask [...]``, ``edge_mask [..., K]`` (floats)."""
+        if isinstance(edge_features, tuple):
+            edge_features = torch.cat([edge_features[0], edge_features[1].to(edge_features[0].dtype)], -1)
         preactivation = self.node_message.input_projection(node_states, edge_features)
         node_states = self.node_message(node_states, preactivation, edge_mask, self.neighbor_scale)
         return self.node_transition(node_states, row_mask)
+
+    def _supports_triton(self, node_states, edge_features, row_mask, edge_mask) -> str | None:
+        parts = edge_features if isinstance(edge_features, tuple) else (edge_features,)
+        if not (node_states.is_cuda and all(p.is_cuda for p in parts)):
+            return "the Triton kernels run on CUDA tensors only"
+        projection, hidden = self.node_message.input_projection, self.node_message.hidden_projection
+        width = KERNEL_WIDTH
+        if projection.weight.shape != (width, width + width * len(parts)) or hidden.weight.shape != (width, width):
+            return "the ligand message kernel is built for width 128 and one 128-wide edge block per input tensor"
+        if any(p.shape[-1] != width for p in parts) or node_states.shape[-1] != width:
+            return "the ligand message kernel takes [..., 128] node and edge features"
+        atoms = parts[0].shape[-2]
+        if not 0 < atoms <= 128 or parts[0].numel() == 0 or parts[0].numel() >= 2**31 - 4096:
+            return f"{atoms} atoms per group: the ligand message kernel takes 1 to 128 within 32-bit offsets"
+        if tuple(edge_mask.shape) != tuple(parts[0].shape[:-1]) or edge_mask.requires_grad:
+            return "edge_mask must be a constant of the edge features' leading shape"
+        why = bf16_projection_unsupported(projection.weight, projection.bias, hidden.weight, hidden.bias)
+        if why is not None:
+            return why
+        return self.node_transition._supports_triton(node_states, row_mask)
+
+    def _forward_triton(self, node_states, edge_features, row_mask, edge_mask) -> torch.Tensor:
+        from foldjet_engine.kernels.mpnn_transition.triton import residual_transition
+
+        x1, x2 = edge_features if isinstance(edge_features, tuple) else (edge_features, None)
+        message, transition = self.node_message, self.node_transition
+        projection, hidden = message.input_projection, message.hidden_projection
+        lead, atoms = x1.shape[:-2], x1.shape[-2]
+        groups = x1.numel() // (atoms * KERNEL_WIDTH)
+        base = F.linear(node_states, projection.weight[:, :KERNEL_WIDTH], projection.bias)
+        reduced = _LigandMessageReduce.apply(
+            x1.reshape(groups, atoms, KERNEL_WIDTH),
+            None if x2 is None else x2.reshape(groups, atoms, KERNEL_WIDTH),
+            base.reshape(groups, KERNEL_WIDTH),
+            edge_mask.reshape(groups, atoms),
+            projection.weight,
+            hidden.weight,
+            hidden.bias,
+            float(self.neighbor_scale),
+        )
+        bias_scale = edge_mask.sum(dim=-1) / self.neighbor_scale
+        norm = transition.norm
+        return residual_transition(
+            node_states,
+            transition.expand_projection.weight,
+            transition.expand_projection.bias,
+            transition.output_projection.weight,
+            transition.output_projection.bias,
+            norm.weight,
+            norm.bias,
+            eps=norm.eps,
+            probability=transition.dropout.p if transition.training else 0.0,
+            row_mask=row_mask,
+            out_dtype=torch.float32 if _autocast_bf16() else node_states.dtype,
+            message=reduced.reshape(*lead, KERNEL_WIDTH),
+            message_weight=message.output_projection.weight,
+            message_bias=message.output_projection.bias,
+            message_scale=bias_scale,
+            message_gamma=message.norm.weight,
+            message_beta=message.norm.bias,
+        )
 
 
 class LigandMPNN(ProteinMPNN):
@@ -275,7 +428,13 @@ class LigandMPNN(ProteinMPNN):
         c = self.config
         if (c.node_width, c.edge_width, c.hidden_width) != (128, 128, 128):
             return "the message kernels are built for node / edge / hidden width 128"
-        return None
+        ligand = kwargs.get("ligand")
+        if ligand is not None and not 0 < ligand.coordinates.shape[2] <= 128:
+            return f"{ligand.coordinates.shape[2]} ligand atoms per residue: the ligand kernels take 1 to 128"
+        features = self.ligand_features
+        return bf16_projection_unsupported(
+            features.pair_projection.weight, self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.weight
+        )
 
     def _supports_cuda(self, *args, **kwargs) -> str | None:
         return "LigandMPNN has no hand-written CUDA backend (Triton only)"
@@ -288,17 +447,24 @@ class LigandMPNN(ProteinMPNN):
         dtype = encoder_nodes.dtype
         atom_mask = ligand.mask.to(dtype)
         pair_mask = atom_mask[:, :, :, None] * atom_mask[:, :, None, :]
-        residue_atom_features, atom_features, pair_features = self.ligand_features(backbone, ligand.coordinates, ligand.types)
+        residue_atom_features, atom_features = self.ligand_features(backbone, ligand.coordinates, ligand.types)
         context_edges = self.context_node_projection(residue_atom_features)  # W_v
         context_nodes = self.context_input_projection(encoder_nodes)  # W_c
         atom_nodes = self.atom_node_projection(atom_features)
-        atom_pairs = self.atom_pair_projection(pair_features)
+        if self.backend == "triton":  # the pair chain, its W_edges_y included, as one kernel
+            features = self.ligand_features
+            atom_pairs = _LigandPairFeatures.apply(
+                ligand.coordinates, features.pair_projection.weight, features.pair_norm.weight, features.pair_norm.bias,
+                self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.eps,
+            )
+        else:
+            atom_pairs = self.atom_pair_projection(self.ligand_features.pair_features(ligand.coordinates))
         row_mask = residue_mask.to(dtype)
+        triton = self.backend == "triton"
         for atom_layer, context_layer in zip(self.atom_layers, self.context_layers):
             atom_nodes = atom_layer(atom_nodes, atom_pairs, atom_mask, pair_mask)
-            context_nodes = context_layer(
-                context_nodes, torch.cat([context_edges, atom_nodes.to(context_edges.dtype)], -1), row_mask, atom_mask
-            )
+            context_edges_in = (context_edges, atom_nodes) if triton else torch.cat([context_edges, atom_nodes.to(context_edges.dtype)], -1)
+            context_nodes = context_layer(context_nodes, context_edges_in, row_mask, atom_mask)
         update = self.context_output_projection(context_nodes)
         return encoder_nodes + self.context_output_norm(self.context_dropout(update))
 
