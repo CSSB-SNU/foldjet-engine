@@ -232,7 +232,6 @@ environments:
       - pypi: https://download.pytorch.org/whl/tqdm-4.66.5-py3-none-any.whl
       - pypi: https://download.pytorch.org/whl/urllib3-1.26.13-py2.py3-none-any.whl
       - pypi: https://download.pytorch.org/whl/zipp-3.19.2-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/04/e2/52719c3e2c236585aef05976dec03422dcc846716c573a06f0f1007357e5/foldjet_engine_kernels_sm90_cu129-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/06/02/9331b011397a1c902de0b08b20a5700974594d1daf5e349325c3cb563827/foldjet_engine_kernels_sm100_cu129_part2-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/09/86/63cdd5740f566fd9de2cadc106529adee0566f2fcafe69a65767eedc1681/onnx-1.23.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/12/1c/2f7a13626af1edfefb5ad69234d47e3b212064a42ad2e6db59351b5ae002/nvidia_cutlass_dsl_libs_base-4.8.0-cp312-cp312-manylinux_2_28_x86_64.whl
@@ -249,6 +248,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/3a/5f/62d28cf019460c7f1394105b4d49d9911a9c444cb77ab0bd95a204c5a6de/numpy-2.5.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/46/c2/59c5b6cf4b762d80de04cf60f2d0deba1da2f4172a91c41eaee8933080a8/regex-2026.11.9-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/48/2d/af017f58f6f34343f989b50a812a284d6a467ce197ac0af390d853e81025/foldjet_engine_kernels_sm90_cu129-1.0.1-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/4a/22/09e9ed5e69ee0c8c955bb6ee6d81748e4384f0cd24308ff1580387d09f7c/transformer_engine-2.19.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/53/a1/1681dfa1c904d4e3e72e51b55a0ff012d50b766843ef832d584abe2113c6/nvidia_ml_py-13.615.71-py3-none-any.whl
@@ -3031,7 +3031,7 @@ packages:
   - pyyaml
   - cuda-bindings
   - ninja
-  - foldjet-engine-kernels-sm90-cu129==1.0.0 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
+  - foldjet-engine-kernels-sm90-cu129==1.0.1 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
   - foldjet-engine-kernels-sm80-cu129==1.0.0 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
   - foldjet-engine-kernels-sm120-cu129==1.0.0 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
   - foldjet-engine-kernels-sm100-cu129==1.0.0 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
@@ -3679,13 +3679,6 @@ packages:
   - jaraco-test ; extra == 'test'
   - importlib-resources ; python_full_version < '3.9' and extra == 'test'
   requires_python: '>=3.8'
-- pypi: https://files.pythonhosted.org/packages/04/e2/52719c3e2c236585aef05976dec03422dcc846716c573a06f0f1007357e5/foldjet_engine_kernels_sm90_cu129-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl
-  name: foldjet-engine-kernels-sm90-cu129
-  version: 1.0.0
-  sha256: 2d4351cd362b060dd70b3583284ef00f69ed218258c40fcaed2bbb4d7e547ccb
-  requires_dist:
-  - torch==2.13.*
-  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/06/02/9331b011397a1c902de0b08b20a5700974594d1daf5e349325c3cb563827/foldjet_engine_kernels_sm100_cu129_part2-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl
   name: foldjet-engine-kernels-sm100-cu129-part2
   version: 1.0.0
@@ -3866,6 +3859,13 @@ packages:
   version: 2026.11.9
   sha256: ab4a0c5cd3df4b93841ba4a419a5438b2a4c78a4e418682fc674e3f50d56b857
   requires_python: '>=3.11'
+- pypi: https://files.pythonhosted.org/packages/48/2d/af017f58f6f34343f989b50a812a284d6a467ce197ac0af390d853e81025/foldjet_engine_kernels_sm90_cu129-1.0.1-cp312-cp312-manylinux_2_28_x86_64.whl
+  name: foldjet-engine-kernels-sm90-cu129
+  version: 1.0.1
+  sha256: da909c8cb1843e0e4ee1a254cec3df6bc5b502ac53f1b2f89087faba7aaa0f85
+  requires_dist:
+  - torch==2.13.*
+  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
   name: typing-extensions
   version: 4.16.0
