@@ -14,6 +14,7 @@ prebuilt kernels wheel (B200: two). Other CUDA cards run the `triton` and `pytor
 | [fp8.md](fp8.md) | the opt-in FP8 (e4m3) inference routes: the user switch is in "The `engine-fp8` backend" and "The lower-level switch"; the rest is a long dated log of the H100 and RTX 5090 routes (B200: [b200/fp8.md](b200/fp8.md)) |
 | [fp8_training.md](fp8_training.md) | the opt-in FP8 training routes (H100; all off by default), with their measurements (a dated log) |
 | [bias_logits.md](bias_logits.md) | the bias-only token DiT's pair-bias logit precision: `fp32` (default, training) and the opt-in inference mode `bf16` |
+| [env_switches.md](env_switches.md) | every `FOLDJET_ENGINE_*` variable (generated): the few user ones and the development switches, which are not a stable interface |
 
 ## How the engine is built, measured and judged
 

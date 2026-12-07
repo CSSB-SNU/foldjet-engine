@@ -19,6 +19,8 @@ rc=0
 step() { echo; echo "=== $*"; }
 
 if [ "$what" = cpu ] || [ "$what" = all ]; then
+  step "docs/env_switches.md up to date"
+  tools/env_switches.sh --check || rc=1
   step "ruff check"
   ruff check src tools tests || rc=1
   step "ruff format --check (report)"

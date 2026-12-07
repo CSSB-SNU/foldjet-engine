@@ -8,9 +8,8 @@ and two external baselines (Anthropic's released kernels, NVIDIA cuEquivariance)
 what each module must serve (requirements tables), measures accuracy against a float64 gold and speed under CUDA graphs, and decides,
 from human-managed version numbers, which results are current (the judge).
 
-> **Renamed.** foldjet-engine 1.0.0 is miniworld-engine 3.0.12 under a new name: package `foldjet_engine` (`import miniworld_engine`
-> still works and warns), PyPI `foldjet-engine` and `foldjet-engine-kernels-*`; the prebuilt kernels are the 3.0.12 files, unchanged.
-> The environment variables are `FOLDJET_ENGINE_*` (the old `MINIWORLD_*` names are still read, with a warning) and the caches `~/.cache/foldjet_engine_{jit,headers}` (an existing `miniworld_engine_*` cache keeps being used). See [docs/release-notes/RELEASE_NOTES_1.0.0.md](docs/release-notes/RELEASE_NOTES_1.0.0.md).
+Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): `import miniworld_engine` and the `MINIWORLD_*` variables still work,
+with a warning ([1.0.0 notes](docs/release-notes/RELEASE_NOTES_1.0.0.md)).
 
 ## Install
 
@@ -41,16 +40,29 @@ Every requirement case of the four cards has a current judge result (accuracy / 
 
 ```python
 import torch
-from foldjet_engine.modules import TriangleMultiplication, TokenDiT
+from foldjet_engine.modules import TriangleMultiplication
 from foldjet_engine.modules.primitives import BackendUnsupported
 
-tri = TriangleMultiplication(128, backend="cuda").cuda()     # the card's kernels, picked from the input's device
-ref = TriangleMultiplication(128).cuda()                     # backend="pytorch", the reference
-ref.load_state_dict(tri.state_dict())                        # same parameter names for every backend
-tri.set_backend("triton")                                    # switch later; ValueError if the class has no such backend
+ref = TriangleMultiplication(128).cuda().eval()              # backend="pytorch": the reference (same math, eager)
+tri = TriangleMultiplication(128, backend="cuda").cuda().eval()
+tri.load_state_dict(ref.state_dict())                        # same parameter names for every backend
 
-dit = TokenDiT(model="boltz2", ...)                          # selector: builds the model's own class (TokenDiTBoltz2)
+pair = torch.randn(1, 256, 256, 128, device="cuda", dtype=torch.bfloat16)   # [B, L, L, d_pair]; TriMul kernels take bf16
+mask = torch.ones(1, 256, dtype=torch.bool, device="cuda")   # [B, L]
+with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+    try:
+        out = tri(pair, mask)                                # the card's own kernels
+    except BackendUnsupported as e:                          # other card or shape: the reason, never a silent fallback
+        print(e)
+        tri.set_backend("triton")                            # any CUDA card
+        out = tri(pair, mask)
+    print(out.shape, out.dtype)                              # [1, 256, 256, 128] bf16: pair + update
 ```
+
+A model's variant comes from a selector, e.g. `TriangleMultiplication(128, model="rf3")` or `TokenDiT(model="boltz2", ...)`
+builds that model's class (`TRIANGLE_MULTIPLICATION_MODELS`, `TOKEN_DIT_MODELS`; constructor arguments per class:
+[docs/modules.md](docs/modules.md)). The first call loads prebuilt kernels (or, where none is shipped, compiles them once into
+`~/.cache/foldjet_engine_jit`).
 
 Mixed precision as the models run it (`master` in the requirements): fp32 parameters, bf16 activations, forward under
 `torch.autocast("cuda", torch.bfloat16)`; call `set_master_weights()` on a `MasterWeights` module after a bulk bf16 cast.
@@ -135,7 +147,7 @@ of both cards is in `src/foldjet_engine/judge/tokens/<card>/` (`kind: accuracy`,
 
 | I want to ... | read |
 |---|---|
-| install, fix a build, set up headers offline | [docs/install.md](docs/install.md) |
+| install, fix a build, set up headers offline, environment variables | [docs/install.md](docs/install.md) |
 | use a module, pick a backend, initialise parameters | [docs/modules.md](docs/modules.md), [docs/init.md](docs/init.md) |
 | turn on FP8 | [docs/fp8.md](docs/fp8.md) ("The `engine-fp8` backend"), [docs/fp8_training.md](docs/fp8_training.md) |
 | understand how the pieces fit | [docs/architecture.md](docs/architecture.md) |
@@ -143,7 +155,7 @@ of both cards is in `src/foldjet_engine/judge/tokens/<card>/` (`kind: accuracy`,
 | measure, issue judge tokens, know what must be re-measured | [docs/measure.md](docs/measure.md), [docs/judge.md](docs/judge.md) |
 | see what changed in a release, or how a release is made | [docs/release-notes/](docs/release-notes/README.md) |
 
-Every Python step of the developer workflow runs on a compute node: the measurers need a GPU of the card, the prebuilder and the judge
+Developing the engine (not needed to use it). On a cluster every Python step runs on a compute node: the measurers need a GPU of the card, the prebuilder and the judge
 a CPU. Short form:
 
 ```sh

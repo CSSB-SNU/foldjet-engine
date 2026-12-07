@@ -112,6 +112,9 @@ build that needs missing headers then fails with the options above).
 | `CUDA_HOME` / `CUDA_PATH` | CUDA toolkit for builds (an `nvcc` in the Python environment's `bin/` is preferred, then this, then `PATH`, then `/usr/local/cuda*`; the one matching `torch.version.cuda` wins) |
 | `FOLDJET_ENGINE_HOST_CXX` | host compiler for nvcc (default: the first `g++` that compiles a CUDA probe) |
 
+Every other `FOLDJET_ENGINE_*` variable (about 200, mostly per-card kernel routes and experiment toggles) is listed in
+[env_switches.md](env_switches.md). None is needed to use the engine, and only the FP8 / logit-precision ones are a user interface.
+
 ## Troubleshooting
 
 - **`CutlassMissing: ... is not prebuilt, and the pinned headers could not be fetched`**: no network on this machine. Use one of the
@@ -124,6 +127,10 @@ build that needs missing headers then fails with the options above).
   `torch.version.cuda`.
 - **Host-compiler parse errors in libstdc++ headers** (`__is_array`, `0.0bf16`): GCC 14 with nvcc 12.x; install GCC <= 13 and/or set
   `FOLDJET_ENGINE_HOST_CXX`.
+- **`ImportError: ... libstdc++.so.6: version 'CXXABI_1.3.15' not found`** (or `GLIBCXX_...`) when a kernel loads: an older system
+  `libstdc++` (e.g. a cluster GCC module on `LD_LIBRARY_PATH`) shadows the Python environment's, which the kernels are built and
+  shipped against. Put the environment's `lib/` first (`export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH` for pixi / conda);
+  a GCC module is needed only as `nvcc`'s host compiler (`FOLDJET_ENGINE_HOST_CXX`), not at run time.
 - **A build seems to hang**: another process holds the build lock of the same artifact (the waiter prints a line a minute). A killed
   build leaves no lock behind.
 - **`CUDA driver version is insufficient`**: the torch build or the prebuilt kernels need a newer driver; install a torch wheel for your
