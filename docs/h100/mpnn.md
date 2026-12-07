@@ -25,6 +25,7 @@ This note is written from the code. Judging: [../measure.md](../measure.md); bac
 | `EdgeDropout` (encoder when not fused) | `mpnn_edge_dropout` | identity (reference statement) | ATen dropout forward, mask packed to 1 bit per element, Triton backward |
 | `EdgeLayerNorm` (encoder when not fused) | `mpnn_edge_layernorm` (backward on the `layernorm` family's kernel) | reference statement | native forward, a bf16 copy of the input saved for the backward |
 | `RelativePositionEmbedding` | `mpnn_relative_position` | table lookup | backward: bucket reduction of the table / bias gradient instead of ATen's sorted `embedding_dense_backward` |
+| `BackboneFeatures` | `mpnn_edge_features` | the PyTorch statement (KNN, 25 distances, RBF, cat, projection, LayerNorm, mask) | one fused kernel from the neighbour indices to the masked LayerNorm-ed edge feature (bf16 out under bf16 autocast), a recompute backward, and a Triton exact top-48 KNN (rows up to 4096 residues; longer rows rank with `mpnn_knn_adjusted` + `torch.topk`) |
 
 ## Kernels (family = directory)
 
@@ -36,6 +37,7 @@ This note is written from the code. Judging: [../measure.md](../measure.md); bac
 | `mpnn_edge_mlp` | `fwd_gemm_b2b`, `fwd_gemm` | `W_o gelu(W_h gelu(pre) + b_h) + b_o` per edge |
 | `mpnn_edge_dropout` | `fwd_packed`, `bwd_packed` | 1-bit dropout mask packing and the masked backward |
 | `mpnn_relative_position` | `bwd_reduce` | bucket reduction (a whole table privatised per program; at most 512 rows x 128 channels) |
+| `mpnn_edge_features` | `fwd`, `bwd_dy`, `bwd_dw`, `knn_select`, `knn_adjusted`, `edge_mask` | per edge tile: 25 atom-pair distances, 16-centre RBF, `tl.dot` against the packed radial weight, relative-position row gather, LayerNorm, mask; backward = LayerNorm backward with dgamma / dbeta / dTable partials (`bwd_dy`) and `rbf^T dy` partials per pair group (`bwd_dw`); the KNN selects the exact 48 smallest of a row by 31 bit-bisections plus a 48-element sort (ties: lowest index first) |
 
 All names carry the `mpnn_<family>_` prefix (e.g. `mpnn_edge_tail_fwd_gemm_gather_saveact`). `requirements_kernel.csv` lists only
 the Triton kernels the requirements row reaches (fused encoder, saved activations): `mpnn_node_message_fwd_gemm`, the six

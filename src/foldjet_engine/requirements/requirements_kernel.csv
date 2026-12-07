@@ -7,6 +7,12 @@ mpnn_edge_tail_bwd_dx_saveact,mpnn_edge_tail,ProteinMPNN,backward,1
 mpnn_edge_tail_bwd_dx_gather_saveact,mpnn_edge_tail,ProteinMPNN,backward,1
 mpnn_node_message_fwd_gemm,mpnn_node_message,ProteinMPNN,forward,2
 mpnn_relative_position_bwd_reduce,mpnn_relative_position,ProteinMPNN,backward,2
+mpnn_edge_features_fwd,mpnn_edge_features,ProteinMPNN,forward,1
+mpnn_edge_features_bwd_dy,mpnn_edge_features,ProteinMPNN,backward,1
+mpnn_edge_features_bwd_dw,mpnn_edge_features,ProteinMPNN,backward,1
+mpnn_knn_adjusted,mpnn_edge_features,ProteinMPNN,forward,1
+mpnn_knn_select,mpnn_edge_features,ProteinMPNN,forward,1
+mpnn_edge_mask,mpnn_edge_features,ProteinMPNN,forward,1
 mpnn_message_fwd_gemm,mpnn_message,ProteinMPNN,forward_train,1
 mpnn_message_fwd_gelu_reduce,mpnn_message,ProteinMPNN,forward_train,1
 mpnn_message_bwd_dx,mpnn_message,ProteinMPNN,backward,1
