@@ -147,10 +147,12 @@ class BackboneFeatures(BackendModule):
         num_rbf: int = 16,
         k_neighbors: int = 30,
         coordinate_noise: float = 0.0,
+        distance_epsilon: float = 0.0,
         *,
         backend: str = "pytorch",
     ) -> None:
         super().__init__()
+        self.distance_epsilon = distance_epsilon
         self.edge_width = edge_width
         self.position_width = position_width
         self.num_rbf = num_rbf
@@ -246,6 +248,8 @@ class BackboneFeatures(BackendModule):
         weight, norm = self.edge_projection.weight, self.edge_norm
         if backbone.device.type != "cuda" or weight.device != backbone.device or norm.weight.device != backbone.device:
             return "the Triton kernels run on CUDA tensors only"
+        if self.distance_epsilon:
+            return "the edge-feature kernel computes the exact distance norm (no distance epsilon)"
         if backbone.dim() != 4 or backbone.shape[2:] != (4, 3):
             return f"backbone {tuple(backbone.shape)}: the edge-feature kernel is built for [B, L, 4, 3] backbones"
         if backbone.dtype not in {torch.float32, torch.bfloat16}:
@@ -326,8 +330,11 @@ class BackboneFeatures(BackendModule):
         )
         source = atoms[:, :, None, self._pair_a, :]
         target = neighbor_atoms[:, :, :, self._pair_b, :]
-        pair_distances = torch.linalg.vector_norm(source - target, dim=-1)
-        pair_distances = torch.cat((ca_distances.unsqueeze(-1), pair_distances[..., 1:]), dim=-1)
+        if self.distance_epsilon:  # the original's sqrt(sum d^2 + eps) (it differs from the exact norm on the self edges, d = 0)
+            pair_distances = torch.sqrt(((source - target) ** 2).sum(-1) + self.distance_epsilon)
+        else:
+            pair_distances = torch.linalg.vector_norm(source - target, dim=-1)
+            pair_distances = torch.cat((ca_distances.unsqueeze(-1), pair_distances[..., 1:]), dim=-1)
         neighbor_residue_index = gather_neighbors(residue_index.unsqueeze(-1), neighbor_indices).squeeze(-1)
         neighbor_chain_index = gather_neighbors(chain_index.unsqueeze(-1), neighbor_indices).squeeze(-1)
         relative_offset = residue_index.unsqueeze(-1) - neighbor_residue_index
