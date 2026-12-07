@@ -18,7 +18,7 @@ and a layout or build ``tf32.inf3_ready`` refuses, run the 12-launch cuBLAS + ro
 ``serves()`` is the whole gate: no autograd, the engine's kernels (the block's ``cuda`` backend, through its kernel view), B200 or
 H100, bf16 or fp32, the
 token widths (768; the attention as 16 heads x 48, 24 x 32, 12 x 64 or 16 x 64 / cond 384, or 768 on H100 / pair 128, or 256 on H100 /
-transition n = 2), B == 1, L a multiple of 128 (up to 768; 8192 on H100: ``core_supported``, past 3072 within the device memory: ``long_refusal``), a key mask [1, L] or
+transition n = 2), B == 1 (B > 1 folds on H100: ``serves_folds``, one B == 1 call per fold), L a multiple of 128 (up to 768; 8192 on H100: ``core_supported``, past 3072 within the device memory: ``long_refusal``), a key mask [1, L] or
 none, LayerNorm eps 1e-5. The conditioning may be one per sample or one shared by the samples (sample axis 1 or stride 0).
 Anything else is refused: the block's ``cuda`` backend raises ``BackendUnsupported`` (``_supports_cuda``), never another path.
 
@@ -76,6 +76,8 @@ WEIGHTS = (
 )
 #: Packed runners keyed by the weights' (pointer, version): see ``_infer``.
 _RUNNERS: dict = _capture.weight_cache("bias_only_dit.runners")
+#: P cache entries kept per runner (one per pair): a call of B > 1 folds keeps every fold's P while it is up to this many folds
+_P_SLOTS = 8
 
 
 def serves(module, single, cond, pair, mask=None, bias=None) -> bool:
@@ -136,6 +138,37 @@ def serves(module, single, cond, pair, mask=None, bias=None) -> bool:
 
     idx = single.device.index if single.device.index is not None else torch.cuda.current_device()
     return core_supported(single.dtype, L, da, at.n_head, idx) and long_refusal(module, single, bias) is None
+
+
+def _folds(single, cond, pair, mask, bias) -> int | None:
+    """B of a B > 1 fold call whose per-fold inputs line up (``cond`` [A | 1, B | 1, L, dc], ``pair`` [B | 1, L, L, dp], ``bias``
+    [B | 1, H, L, L], ``mask`` [B | 1, L]), else None. Metadata only."""
+    if single.ndim != 4 or single.shape[1] <= 1:
+        return None
+    B = single.shape[1]
+    if cond.ndim != 4 or cond.shape[1] not in (1, B):
+        return None
+    for t in (pair, bias, mask):
+        if t is not None and (t.ndim < 2 or t.shape[0] not in (1, B)):
+            return None
+    return B
+
+
+def fold(b: int, single, cond, pair, mask, bias):
+    """Fold ``b`` of a B > 1 call as a B == 1 call (views; an input of fold axis 1 is shared by every fold)."""
+
+    def pick(t, dim):
+        return t if t is None or t.shape[dim] == 1 else t.narrow(dim, b, 1)
+
+    return pick(single, 1), pick(cond, 1), pick(pair, 0), pick(mask, 0), pick(bias, 0)
+
+
+def serves_folds(module, single, cond, pair, mask=None, bias=None) -> bool:
+    """A B > 1 fold call (H100): every fold a call ``serves`` takes, run one fold at a time by ``update`` -- each fold's output is
+    its B == 1 call's. The folds have the same shapes, so fold 0 answers for all."""
+    if _folds(single, cond, pair, mask, bias) is None or torch.cuda.get_device_capability(single.device) != (9, 0):
+        return False
+    return serves(module, *fold(0, single, cond, pair, mask, bias))
 
 
 def long_refusal(module, single, bias=None) -> str | None:
@@ -218,8 +251,10 @@ def _infer(
                 logits_bf16,  # the pair-bias logits mode is part of the P cache key (foldjet_engine.bias_logits)
             )
         )
-        hit = runner.__dict__.get("_p_cache")
-        if pkey is not None and hit is not None and hit[0] == pkey:
+        # one entry per pair: a call of B > 1 folds runs each fold's pair in turn (``update``), so the cache keeps the last _P_SLOTS
+        caches = runner.__dict__.setdefault("_p_cache", [])
+        hit = next((c for c in caches if c[0] == pkey), None) if pkey is not None else None
+        if hit is not None:
             P = hit[1]
             _capture.hold(hit, pkey[0] is None)  # a capture reads it: the next pair replacing the entry must not free it under the graph
             if pkey[0] is None and not hit[3] and torch.cuda.is_current_stream_capturing():
@@ -234,8 +269,10 @@ def _infer(
                 capturing = torch.cuda.is_current_stream_capturing()
                 # the entry keeps its key tensors alive: a freed address cannot alias another tensor; [3]: made inside a capture (its
                 # kernels are recorded: a replay remakes it)
-                runner.__dict__["_p_cache"] = (pkey, P, (pair, mask), capturing)  # (an attribute of this cache, not of the runner class)
-                _capture.hold(runner.__dict__["_p_cache"], False)
+                entry = (pkey, P, (pair, mask), capturing)  # (an attribute of this cache, not of the runner class)
+                caches.append(entry)
+                del caches[:-_P_SLOTS]
+                _capture.hold(entry, False)
         # the core skips the key blocks past the mask's last attended key (P = 0 there; it reads the mask itself: ``kernels._key_len``)
         return runner.step(single, cond, P, kmask=kernel_mask(mask, single.shape[2]))
 
@@ -273,6 +310,13 @@ _ALL_TRUE: dict = {}
 
 
 def update(module, single, cond, pair, mask, bias=None, logits_bf16=False):
+    B = _folds(single, cond, pair, mask, bias)
+    if B is not None:  # B > 1 folds (serves_folds): fold by fold, each its B == 1 call (its own pair's P in the P cache)
+        outs = []
+        for b in range(B):
+            s, c, p, m, bb = fold(b, single, cond, pair, mask, bias)
+            outs.append(update(module, s, c.contiguous() if cond.shape[1] > 1 else c, p, m, bb, logits_bf16))
+        return torch.cat(outs, dim=1)
     if mask is None:  # one all-true mask per (L, device), so the P cache key stays stable
         k = (single.shape[2], single.device)
         mask = _ALL_TRUE.get(k)
@@ -284,4 +328,4 @@ def update(module, single, cond, pair, mask, bias=None, logits_bf16=False):
     return _infer(single.contiguous(), cond, pair, mask, weights, logits_bf16)
 
 
-__all__ = ["WEIGHTS", "serves", "update"]
+__all__ = ["WEIGHTS", "fold", "serves", "serves_folds", "update"]

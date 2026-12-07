@@ -20,6 +20,19 @@ _AF3T_KERNELS = "af3_torch/opt/forward/af3t/kernels/third_party"  # af3t_opm.py:
 _EF2_DRIVER = "esmfold2/opt/forward/fast_inference/driver"  # ef2_msa_v2.py: torch + triton only
 
 
+def _h100_batch(msa: torch.Tensor) -> int:
+    """B of a B > 1 MSA call on an H100, else 0: the H100 OPM / PWA kernels take one MSA stack per call, so the ``"cuda"`` backend runs
+    such a call one sample at a time (each sample's output is its B == 1 call's)."""
+    if msa.dim() != 4 or msa.shape[0] <= 1 or not msa.is_cuda or torch.cuda.get_device_capability(msa.device) != (9, 0):
+        return 0
+    return msa.shape[0]
+
+
+def _sample(b: int, *tensors: torch.Tensor | None) -> tuple:
+    """Sample ``b`` of each batched tensor (a view [1, ...]); a tensor of batch 1 is shared by every sample; None stays None."""
+    return tuple(t if t is None or t.shape[0] == 1 else t[b : b + 1] for t in tensors)
+
+
 class OuterProduct(BackendModule):
     """Outer product single representation to pair representation.
 
@@ -193,7 +206,7 @@ class OuterProductMean(BackendModule, MasterWeights):
     backends = ("pytorch", "anthropic", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 5,  # Chai-1 products as the per-group skip launches where cuBLAS bmm / the batched launch are slower
-        "cuda:h100_sm90": 6,  # the Chai-1 grouped backward computes dy = dz W' inside the LayerNorm-backward pass
+        "cuda:h100_sm90": 7,  # a B > 1 call no path takes whole runs one sample at a time
         "triton": 2,
         "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
         "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
@@ -407,6 +420,14 @@ class OuterProductMean(BackendModule, MasterWeights):
         return None
 
     def _cuda_route(self, msa, mask, token_asym_id, residual):
+        """``(kernel name, None)`` for the path that serves the call, or ``(None, why not)``. A B > 1 call on an H100 that no path
+        takes whole runs one sample at a time (``"per_sample"``) when sample 0 is served (the samples have the same shapes)."""
+        route, why = self._cuda_route_one(msa, mask, token_asym_id, residual)
+        if route is None and _h100_batch(msa) and self._cuda_route_one(*_sample(0, msa, mask, token_asym_id, residual))[0] is not None:
+            return "per_sample", None
+        return route, why
+
+    def _cuda_route_one(self, msa, mask, token_asym_id, residual):
         """``(kernel name, None)`` for the H100 path that serves the call, or ``(None, why not)``."""
         why = self._common_refusal(msa, mask, residual)
         if why is not None:
@@ -490,6 +511,8 @@ class OuterProductMean(BackendModule, MasterWeights):
         from foldjet_engine.kernels.outer_product_mean import chai, composed
 
         route, _ = self._cuda_route(msa, mask, token_asym_id, residual)
+        if route == "per_sample":
+            return torch.cat([self._forward_cuda(*_sample(b, msa, mask, token_asym_id, residual)) for b in range(msa.shape[0])])
         if route == "sm80":
             from foldjet_engine.kernels.integrations import opm_sm80
 
@@ -598,7 +621,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 3,  # inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
-        "cuda:h100_sm90": 6,  # BIG width gate_w / out_w: o / residual prefetched into registers, a third tile buffer
+        "cuda:h100_sm90": 7,  # B > 1 runs one sample at a time (the kernels take one MSA stack)
         "cuda:5090_sm120": 4,  # inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
     }
@@ -910,7 +933,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         """``kernels.integrations.pwa_train`` (d_msa 64, d_pair 128, 8 heads x 32: N % 128, S even, N <= 8192 inference / 1024 training;
         d_pair 256 / 384 / 512 with pwa_wide's pair kernels: N <= 1024 training / 8192 inference) and ``pwa_wide`` (d_msa 64 / 128, d_pair
         128 / 256 / 384, 8 heads x 8 / 16, or d_msa 256, d_pair 512, 8 heads x 32 (the BIG build); N <= 1024 training / 8192 inference):
-        bf16 activations, batch 1, sm_90a, forward + backward (the residual and the row dropout in the kernels)."""
+        bf16 activations, batch 1 per kernel call (B > 1 runs one sample at a time), sm_90a, forward + backward (the residual and the row
+        dropout in the kernels)."""
         why = self._common_refusal(msa, pair, mask)
         if why is not None:
             return why
@@ -930,6 +954,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             return "the cuda backend is the H100 (sm_90a) kernels"
         from foldjet_engine.kernels.integrations import pwa_train
 
+        if _h100_batch(msa):  # B > 1: one sample at a time (forward_cuda), each as its B == 1 call
+            return pwa_train.refusal(*_sample(0, msa, pair), *self._widths())
         return pwa_train.refusal(msa, pair, *self._widths())
 
     def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
@@ -945,6 +971,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             from foldjet_engine.kernels.integrations import pwa_sm100
 
             return pwa_sm100.pair_weighted_averaging(self, msa, pair, mask, train=self._trains())
+        if _h100_batch(msa):  # the H100 kernels take one MSA stack per call
+            return torch.cat([self._forward_cuda(*_sample(b, msa, pair, mask)) for b in range(msa.shape[0])])
         from foldjet_engine.kernels.integrations import pwa_train
 
         if self._trains():

@@ -60,6 +60,10 @@ def _enabled() -> bool:
 _CUDA_PROLOGUE_FOR_LEGACY = True
 
 
+#: training depths of the TMA prologue (any multiple of 128); every other training depth runs the native prologue (a multiple of 256)
+_TMA_TRAIN_DEPTHS = (384, 512, 1024, 2048, 4096)
+
+
 def _h100_path(s: int, n: int, *, training: bool, wide: bool = False) -> str:
     """Only stable paired wins below the eligible historical timing are promoted."""
     if wide:  # d_msa / d_pair other than MiniWorld's: the wide composition (persistent TMA prologue at that d_msa)
@@ -67,7 +71,7 @@ def _h100_path(s: int, n: int, *, training: bool, wide: bool = False) -> str:
     # depth 512 (Boltz-2 / MiniWorld's depth 384, padded to 512): the TMA prologue beats the native one (inference 0.067 / 0.111 ms,
     # training 0.254 / 0.298 ms at L 128; H100)
     if training:
-        return "tma" if s in (384, 512, 1024, 2048, 4096) else "native"
+        return "tma" if s in _TMA_TRAIN_DEPTHS else "native"
     if s == 512:
         return "tma"
     if (s, n) in (
@@ -1076,6 +1080,8 @@ def outer_product_mean(
         else 256
     )
     pn, ps = -n0 % 64, -msa.shape[1] % s_mult
+    if s_mult == 128 and (msa.shape[1] + ps) % 256 and msa.shape[1] + ps not in _TMA_TRAIN_DEPTHS:
+        ps += 128  # the native prologue (every training depth outside the TMA set) takes a multiple of 256
     if pn or ps:
         msa = torch.nn.functional.pad(msa, (0, 0, 0, pn, 0, ps))
         mask = torch.nn.functional.pad(mask, (0, pn, 0, ps))

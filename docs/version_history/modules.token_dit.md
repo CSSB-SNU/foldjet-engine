@@ -211,6 +211,9 @@ to TokenDiTProtenix and the classes deriving from it.
   registers; pv_cta / pv_cta_tf32 bound 3072 -> 8192; a call past 3072 must fit the device memory, else a refusal) and the bf16 hoist
   takes softmax_rows past 1024 (softmax_t held 1024: bf16 / master inference at 1024 < L <= 3072 raised); L <= 3072 outputs
   bit-identical (fp32; bf16 at L <= 1024), logits and softmax stay fp32.
+- **10** (2026-12-07, inference range): B > 1 folds ([A, B, L, 768], pair / bias / mask per fold or shared) as one B == 1 call
+  per fold (bias_only_dit.serves_folds / update); the P cache keeps up to 8 pairs per runner. B == 1 calls unchanged; each fold equals
+  its own B == 1 call bitwise.
 
 ### cuda:a100_sm80
 - **3** (2026-11-12): the generic sm_80 pair-bias backward (pair_bias_gen_bwd: padded W' pitch, next row prefetched; same values) 2.1x

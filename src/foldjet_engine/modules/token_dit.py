@@ -1041,10 +1041,16 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
 
     backends = ("pytorch", "cuda", "triton")
     # history: docs/version_history/modules.token_dit.md
-    # On every card the pair-bias logits LN0(pair) W' and their softmax are exact fp32 (user rule). cuda:h100_sm90 9: inference up to
-    # L 8192; cuda:a100_sm80 6: the training pair-bias backward on TF32 tensor cores; cuda:5090_sm120 8: as the A100, plus the cached
-    # out-projection casts of fp32 masters (sm_80 token attention); cuda:b200_sm100 4: the exact fp32 logits on the B200
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:a100_sm80": 6, "cuda:h100_sm90": 9, "cuda:5090_sm120": 8, "triton:5090_sm120": 2, "cuda:b200_sm100": 4}
+    # On every card the pair-bias logits LN0(pair) W' and their softmax are exact fp32 (user rule). cuda:h100_sm90 10: inference up to
+    # L 8192 and B > 1 folds; cuda:a100_sm80 6: the training pair-bias backward on TF32 tensor cores; cuda:5090_sm120 8: as the A100,
+    # plus the cached out-projection casts of fp32 masters (sm_80 token attention); cuda:b200_sm100 4: the exact fp32 logits on the B200
+    backend_versions: ClassVar[dict[str, int]] = {
+        "cuda:a100_sm80": 6,
+        "cuda:h100_sm90": 10,
+        "cuda:5090_sm120": 8,
+        "triton:5090_sm120": 2,
+        "cuda:b200_sm100": 4,
+    }
 
     def __init__(
         self,
@@ -1115,7 +1121,8 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
     # H100: no gradient -> kernels/integrations/bias_only_dit (the fused inference block: P = softmax(pair bias) once per pair, the
     # pv_gate core, CUDA rows, cuBLAS); a gradient -> kernels/integrations/bias_only_dit_train (one autograd Function on the CUDA rows,
     # cuBLAS and the bias-only cores). Range = the two gates: bf16 / fp32 (fp32 = fp32 weights, no autocast), [A, 1, L, 768] with L a
-    # multiple of 128 (training L <= 768), 16 heads x 48, cond 384 or 768, pair 128 / 256, n = 2, eps 1e-5,
+    # multiple of 128 (training L <= 768; inference B > 1 folds one B == 1 call per fold), 16 heads x 48, cond 384 or 768, pair 128 /
+    # 256, n = 2, eps 1e-5,
     # key mask [1, L] or none, the pair or the block's hoisted bias [1, H, L, L].
     # A100 (sm_80): kernels/integrations/bias_only_dit_sm80 (the AdaLN and ConditionedTransition sm_80 paths around one autograd
     # Function for the attention: cuBLAS, the generic sm_80 pair bias, the row softmax, the sm_80 bias-only cores PvGate / Dpb; bf16 /
@@ -1145,8 +1152,10 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
             )
         from foldjet_engine.kernels.integrations import bias_only_dit
 
-        if bias_only_dit.serves(view, single, cond, pair, mask, bias=bias):
-            return "infer", None
+        if bias_only_dit.serves(view, single, cond, pair, mask, bias=bias) or bias_only_dit.serves_folds(
+            view, single, cond, pair, mask, bias=bias
+        ):
+            return "infer", None  # B > 1 folds: one B == 1 call per fold (bias_only_dit.update)
         if single.ndim == 4 and single.shape[2] > 3072 and single.shape[2] % 128 == 0:
             from foldjet_engine.kernels.bias_only_dit.cuda import H100_MAX_L
 
@@ -1157,7 +1166,7 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
                 return None, f"inference: {why_long}"
         return None, (
             "inference: outside the fused H100 bias-only inference block's range (bf16 / fp32 weights without autocast, "
-            "[A, 1, L, 768] with L a multiple of 128, heads x head width 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond 384 or 768, "
+            "[A, 1, L, 768] (B > 1 folds: [A, B, L, 768], pair / bias / mask per fold or shared) with L a multiple of 128, heads x head width 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond 384 or 768, "
             "pair 128 / 256, n = 2, key mask [1, L], eps 1e-5)"
         )
 

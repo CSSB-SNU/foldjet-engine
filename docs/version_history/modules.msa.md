@@ -39,6 +39,10 @@ Each entry: `- **N** (date): text`.
 - **5** (2026-11-22): training depth 384 (Boltz-2 / MiniWorld) runs unpadded (prologue backward at 4 s blocks a CTA; was padded to 512),
   the Chai-1 grouped path: weight forms in one launch, dx not cloned, one dgamma / dbeta reduction.
 - **6** (2026-11-23): the Chai-1 grouped backward computes dy = dz W' inside the LayerNorm-backward pass (no [N N, 512] dy tensor).
+- **7** (2026-12-07, range): a B > 1 call no H100 path takes whole (training; the Chai-1 grouped OPM, inference too) runs one
+  sample at a time, each sample its B == 1 call bitwise; B == 1 and the batched composed inference unchanged. Training at a depth
+  that pads to neither a TMA depth (384 / 512 / 1024 / 2048 / 4096) nor a multiple of 256 (e.g. 128, 640) pads to a multiple of 256
+  (it raised the native prologue's shape check).
 
 ### cuda:5090_sm120
 
@@ -93,6 +97,8 @@ Each entry: `- **N** (date): text`.
   tile streams in under the epilogue; was one warpgroup, no LayerNorm / epilogue overlap): r54 L128 depth 1024 471 -> 455 us (Triton 472);
   bit-identical outputs.
 - **6** (2026-11-23): the BIG width gate_w / out_w read o / the residual into registers (coalesced prefetch) and take a third tile buffer.
+- **7** (2026-12-07, range): B > 1 runs one sample at a time (forward and training; the kernels take one MSA stack per call);
+  each sample equals its B == 1 call bitwise, B == 1 unchanged.
 
 ### cuda:5090_sm120
 
