@@ -7,6 +7,9 @@ Each entry: `- **N** (date): text`.
 
 ### triton
 
+- **4** (2026-12-07): no-grad evaluation of the encoder on the RTX 5090: the edge update is one no-save kernel (`kernels/mpnn_edge_tail/triton/inference.py`), the node message's
+  output projection, residual norm and the transition one kernel (the decoder layers' form), the KNN above 4096 residues a chunked two-kernel selection
+  (`knn_chunked`); retuned evaluation launch tables. Other cards keep the saved-activation kernels and the ranking-matrix `topk` until their tables carry the new ops.
 - **3** (2026-12-07): the decoder layers run a fused message kernel family and one node-update + transition kernel; the edge features keep their
   projection output for the backward and round it before the LayerNorm; the backbone atoms, the decoding masks and the sequence-embedding
   backward are Triton kernels.

@@ -16,6 +16,7 @@ mpnn_knn_adjusted,mpnn_edge_features,ProteinMPNN,forward,1
 mpnn_knn_select,mpnn_edge_features,ProteinMPNN,forward,1
 mpnn_knn_select_chunk,mpnn_edge_features,ProteinMPNN,forward,1
 mpnn_knn_select_merge,mpnn_edge_features,ProteinMPNN,forward,1
+mpnn_node_message_fwd_project,mpnn_node_message,ProteinMPNN,forward,1
 mpnn_edge_mask,mpnn_edge_features,ProteinMPNN,forward,1
 mpnn_backbone_atoms,mpnn_edge_features,ProteinMPNN,forward,1
 mpnn_message_fwd_gemm,mpnn_message,ProteinMPNN,forward_train,1

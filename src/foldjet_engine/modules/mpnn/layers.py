@@ -739,8 +739,25 @@ class EncoderLayer(BackendModule):
             return "the message norm affine must be contiguous"
         if message.norm.weight.dtype not in {torch.float32, torch.bfloat16} or message.norm.bias.dtype != message.norm.weight.dtype:
             return "the message norm affine must be fp32 or bf16 of one dtype"
+        for projection in (message.input_projection, self.edge_message.input_projection):
+            if tuple(projection.weight.shape) != (KERNEL_WIDTH, 3 * KERNEL_WIDTH) or projection.bias is None or not projection.weight.is_contiguous():
+                return "the node-side projection kernel takes a contiguous packed [128, 384] weight with a bias"
         autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
         return transition._supports_triton(node_states.float() if autocast_bf16 else node_states, residue_mask)
+
+    @staticmethod
+    def _node_side_projection_inference(
+        projection: PackedEncoderProjection, node_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """:meth:`_node_side_projection` in ONE kernel (``kernels/mpnn_node_message/triton/projection.py``: both blocks, bf16 results as the autocast
+        ``F.linear`` pair gives them, no weight-cast kernels)."""
+        from foldjet_engine.kernels.mpnn_node_message.triton.projection import triton_node_projection
+
+        node_width, edge_width = projection.node_width, projection.edge_width
+        query, neighbor = triton_node_projection(
+            node_states.reshape(-1, node_width).contiguous(), projection.weight, projection.bias, node_width + edge_width
+        )
+        return query.view(node_states.shape), neighbor.view(node_states.shape), projection.weight[:, node_width : node_width + edge_width]
 
     def _forward_triton_inference(
         self,
@@ -758,7 +775,7 @@ class EncoderLayer(BackendModule):
 
         autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
         message, transition = self.node_message, self.node_transition
-        query, neighbor, edge_weight = self._node_side_projection(cast(PackedEncoderProjection, message.input_projection), node_states)
+        query, neighbor, edge_weight = self._node_side_projection_inference(cast(PackedEncoderProjection, message.input_projection), node_states)
         hidden = message.hidden_projection
         reduced_hidden = triton_node_message_reduce_compute(
             edge_states, query, neighbor, flat_indices, edge_weight, hidden.weight, hidden.bias, neighbor_mask, self.neighbor_scale
@@ -785,7 +802,7 @@ class EncoderLayer(BackendModule):
             message_beta=message.norm.bias,
         )
 
-        query, neighbor, edge_weight = self._node_side_projection(cast(PackedEncoderProjection, self.edge_message.input_projection), node_states)
+        query, neighbor, edge_weight = self._node_side_projection_inference(cast(PackedEncoderProjection, self.edge_message.input_projection), node_states)
         edge_message = self.edge_message
         width = edge_states.shape[-1]
         edge_states = triton_edge_tail_inference(

@@ -266,3 +266,35 @@ def test_encoder_evaluation_path_equals_the_saved_activation_path():
             model.eval()
     keep = d["residue_mask"] > 0
     assert (fast[keep] - slow[keep]).abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("rows", [1, 7, 130, 1030])
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
+def test_node_projection_matches_the_autocast_linear_pair(rows, weight_dtype):
+    from foldjet_engine.kernels.mpnn_node_message.triton.projection import triton_node_projection
+
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn(rows, WIDTH, device="cuda", generator=gen)
+    weight = (torch.randn(WIDTH, 3 * WIDTH, device="cuda", generator=gen) * 0.1).to(weight_dtype)
+    bias = (torch.randn(WIDTH, device="cuda", generator=gen) * 0.1).to(weight_dtype)
+    query, neighbor = triton_node_projection(x, weight, bias, 2 * WIDTH)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        want_q = F.linear(x, weight[:, :WIDTH], bias)
+        want_n = F.linear(x, weight[:, 2 * WIDTH :])
+    assert query.dtype == neighbor.dtype == torch.bfloat16
+    ref_q = x.double() @ weight[:, :WIDTH].double().T + bias.double()
+    ref_n = x.double() @ weight[:, 2 * WIDTH :].double().T
+    for got, want, ref in ((query, want_q, ref_q), (neighbor, want_n, ref_n)):
+        assert _errors(got, ref)[0] <= max(2 * _errors(want, ref)[0], 1e-2)
+        assert _errors(got, want)[1] <= FIXED_BF16 * 2
+
+
+def test_node_projection_graph_replay_equals_eager():
+    from foldjet_engine.kernels.mpnn_node_message.triton.projection import triton_node_projection
+
+    x = torch.randn(300, WIDTH, device="cuda")
+    weight = torch.randn(WIDTH, 3 * WIDTH, device="cuda") * 0.1
+    bias = torch.randn(WIDTH, device="cuda")
+    eager = triton_node_projection(x, weight, bias, 2 * WIDTH)
+    replayed = _replayed(lambda: torch.stack(triton_node_projection(x, weight, bias, 2 * WIDTH)))
+    assert torch.equal(replayed, torch.stack(eager))

@@ -2,7 +2,7 @@
 
 The single-kernel selection keeps a whole ranking row in registers, which stops at 4096 keys; above it the ranking matrix
 ``[B, L, L]`` was written and ATen's ``topk`` ran over it (at L = 8192: 16 % of an inference step). This route cuts the key axis into
-chunks of ``CHUNK`` keys instead and needs no matrix:
+chunks of ``CHUNK`` (1024) keys instead and needs no matrix:
 
 1. ``_chunk_select_kernel`` (grid rows x chunks): the same exact selection as ``knn._select_kernel`` -- the ``K`` smallest ranking values
    of the chunk by 31 count bisections over the order-preserving fp32 bits, ties lowest key index first -- written as ``(bits << 32 |
@@ -26,11 +26,17 @@ from foldjet_engine.kernels._launch_config import configured, gpu_key, table
 from foldjet_engine.kernels._shape_key import both_key
 
 #: keys per program of the first stage (a power of two): the row's chunk lives in registers
-CHUNK = 2048
+CHUNK = 1024
 #: the scratch holds one slot per winner, padded to this (>= every supported K)
 SLOTS = 64
-#: longest chain the scratch may serve: rows x chunks x 64 slots x 8 B stays below 2 GiB up to length 32768 at batch 1
+#: the scratch (rows x chunks x 64 slots x 8 B) stays within 2 GiB: length 32768 at batch 1, 8192 at batch 8
 MAX_CHUNKED_LENGTH = 32768
+_MAX_SCRATCH_BYTES = 2**31
+
+
+def fits(batch: int, length: int, k: int) -> bool:
+    """Whether this route serves a ``[batch, length]`` selection of ``k`` neighbours (scratch size, slots)."""
+    return length <= MAX_CHUNKED_LENGTH and k <= SLOTS and batch * length * triton.cdiv(length, CHUNK) * SLOTS * 8 <= _MAX_SCRATCH_BYTES
 #: a ranking value no distance reaches (finite: below the +inf of the padding)
 _INVALID = tl.constexpr(3.0e38)
 OP = "mpnn_knn_select_chunk_triton"
@@ -135,4 +141,4 @@ def tuned_for_this_card() -> bool:
     return OP in table("mpnn_edge_features", gpu_key())
 
 
-__all__ = ["MAX_CHUNKED_LENGTH", "knn_select_chunked_op", "tuned_for_this_card"]
+__all__ = ["fits", "knn_select_chunked_op", "tuned_for_this_card"]

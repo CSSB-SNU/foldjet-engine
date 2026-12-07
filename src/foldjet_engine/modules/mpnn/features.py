@@ -214,14 +214,9 @@ class BackboneFeatures(BackendModule):
             neighbor_indices = knn_select_op(alpha_carbon.contiguous(), mask, segment, has_segment, k)
             edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
             return neighbor_indices, edge_mask
-        from foldjet_engine.kernels.mpnn_edge_features.triton.knn_chunked import (
-            MAX_CHUNKED_LENGTH,
-            SLOTS,
-            knn_select_chunked_op,
-            tuned_for_this_card,
-        )
+        from foldjet_engine.kernels.mpnn_edge_features.triton.knn_chunked import fits, knn_select_chunked_op, tuned_for_this_card
 
-        if length <= MAX_CHUNKED_LENGTH and k <= SLOTS and tuned_for_this_card():
+        if fits(alpha_carbon.shape[0], length, k) and tuned_for_this_card():
             neighbor_indices = knn_select_chunked_op(alpha_carbon.contiguous(), mask, segment, has_segment, k)
             edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
             return neighbor_indices, edge_mask
