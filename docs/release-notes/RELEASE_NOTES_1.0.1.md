@@ -46,7 +46,19 @@ wheels stay at 1.0.0 (the engine pins `foldjet-engine-kernels-sm90-cu129==1.0.1`
 ## Verification
 
 ```
-SHA256SUMS_PLACEHOLDER
+1340fb4091cf60165a6a4e34f8abd4183dba163bacc331e130bfdd49ce15e947  foldjet_engine-1.0.1-py3-none-any.whl
+da909c8cb1843e0e4ee1a254cec3df6bc5b502ac53f1b2f89087faba7aaa0f85  foldjet_engine_kernels_sm90_cu129-1.0.1-cp312-cp312-manylinux_2_28_x86_64.whl
+74433f2c9890df0798e060b3f6d3a8943c2c7d57ccc8a26e6a1c547d5d45f5d9  foldjet_engine-1.0.1.tar.gz
 ```
 
-VERIFICATION_PLACEHOLDER
+- Built from `de8f5862e` in a clean worktree (no uncommitted file); `twine check` 3 of 3 PASSED. The engine wheel holds every file of
+  `src/foldjet_engine` in git except the judge tokens / `judge/answers.jsonl`, `requirements/README.md` and the two `swa_dit/cuda/gen`
+  generators (as in 1.0.0); against the 1.0.0 wheel it lacks exactly the 108 deleted source files.
+- H100, installed wheels (engine 1.0.1 + kernels sm90 1.0.1 in an empty site directory, no nvcc, empty JIT cache): 581 / 581 sm90
+  artifacts of the 1.0.1 index resolved from `foldjet_engine/_prebuilt` by the runtime loaders, 0 compiled, JIT cache empty; on the
+  installed package `test_h100_batch_folds.py` and `test_triattn_h100_fully_masked.py`: 24 passed, still nothing compiled.
+- CPU tests on this tree, one file at a time: all 31 files of `tests/cpu` passed (e.g. requirements 1194, imports 930, modules 500,
+  supports_signature 312, init 261 passed / 2 skipped).
+- H100 GPU tests of the changed modules (node02): bias-only mask_skip / mid_inference / logit_modes, TriAttn variants_infer / f8pv /
+  key_tiles, OPM count_offset, and the new tests above: all passed.
+- The A100 / RTX 5090 / B200 kernels wheels are not rebuilt or re-uploaded: 1.0.1 pins their 1.0.0 files.
