@@ -76,13 +76,14 @@ def _md(text: str) -> str:
 
 
 def _sig(fn: object, name: str) -> str:
+    """The call signature without ``self``, keeping the ``*`` / ``/`` markers (a keyword-only parameter stays keyword-only)."""
     try:
         sig = inspect.signature(fn)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return f"{name}(...)"
     params = [p for p in sig.parameters.values() if p.name != "self"]
-    text = ", ".join(re.sub(r": '([^']*)'", r": \1", str(p)) for p in params)
-    return f"{name}({text})"
+    sig = sig.replace(parameters=params, return_annotation=inspect.Signature.empty)
+    return name + re.sub(r": '([^']*)'", r": \1", str(sig))
 
 
 def render() -> str:
@@ -99,6 +100,8 @@ def render() -> str:
         backend = issubclass(cls, BackendModule)
         backends = ", ".join(f"`{b}`" for b in getattr(cls, "backends", ())) if backend else "—"
         first = _md(_summary(cls.__doc__).split("\n\n")[0]).replace("\n", " ").replace("|", "\\|")
+        if first.endswith(":"):  # the sentence introduces a formula block (on the class's section): end it as a sentence
+            first = first[:-1].rstrip() + "."
         rows.append(f"| [`{name}`](#{name.lower()}) | {backends} | {first} |")
         out = [f"## {name}", ""]
         if backend:

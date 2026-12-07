@@ -6,69 +6,69 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 
 | class | backends | summary |
 |---|---|---|
-| [`AdaptiveLayerNorm`](#adaptivelayernorm) | `pytorch`, `triton` | Adaptive LayerNorm: |
-| [`AdaptiveRMSNorm`](#adaptivermsnorm) | `pytorch`, `triton` | ESMFold2's atom AdaLN: an affine-free RMSNorm of the activation, SiLU (not a LayerNorm) of the conditioning, and the identity-centred scale with no bias on either projection: |
-| [`AlignEuler`](#aligneuler) | `pytorch`, `anthropic`, `cuda`, `triton` | The post-denoiser part of one sampler step: the Euler update from `noisy` Kabsch-aligned onto the denoiser's `denoised` (weights `mask`): |
+| [`AdaptiveLayerNorm`](#adaptivelayernorm) | `pytorch`, `triton` | Adaptive LayerNorm. |
+| [`AdaptiveRMSNorm`](#adaptivermsnorm) | `pytorch`, `triton` | ESMFold2's atom AdaLN: an affine-free RMSNorm of the activation, SiLU (not a LayerNorm) of the conditioning, and the identity-centred scale with no bias on either projection. |
+| [`AlignEuler`](#aligneuler) | `pytorch`, `anthropic`, `cuda`, `triton` | The post-denoiser part of one sampler step: the Euler update from `noisy` Kabsch-aligned onto the denoiser's `denoised` (weights `mask`). |
 | [`AtomDiT`](#atomdit) | — | `AtomDiT(model=..., *args, **kwargs)`: builds `ATOM_DIT_MODELS[model](*args, **kwargs)` (the model's own class, not a wrapper: its state dict has the model class's keys). |
 | [`AtomDiTBoltz2`](#atomditboltz2) | `pytorch`, `anthropic`, `cuda`, `triton` | Boltz-2's atom transformer block: ONE AdaLN for the queries and the keys / values (`DiffusionTransformerLayer`: `b = adaln(a, s)`, `k_in = to_keys(b)`; no `attention.ada_ln_kv`), the up-gate transition `silu(W_a h) (W_b h) (W_u h)` (`transition.up`) and the clipped window (`get_indexing_matrix`: keys `[32 w - 48, 32 w + 80)` of zero-padded halves; `key_window="pad"`, the default). |
 | [`AtomDiTChai1`](#atomditchai1) | `pytorch`, `cuda`, `triton` | Chai-1's atom transformer block (its TorchScript `diffusion_module.pt`): ONE identity AdaLN `(1 + W_s c) LN(a) + W_b c` for the queries and the keys / values (`single_layer_norm`; no `attention.ada_ln_kv`) and another for the transition (`transition.ada_ln_in`), both LayerNorms of the atoms at `adaln_eps` (the release: 0.1, the default), no gating query and no output projection (`attention.to_out` is the identity), the parallel schedule, the clipped window (`get_qkv_indices_for_blocks`: the wrapped keys are masked; `key_window="pad"`, the default) and `forward(..., uid=uid)` [B, N]: a real query sees only the keys of its own conformer (`get_blocked_atom_pair_dists` ANDs the same-`ref_space_uid` mask into the block mask in place). No `"anthropic"` backend: Chai-1's release keeps its stock atom attention (no kernel). |
 | [`AtomDiTESMFold2`](#atomditesmfold2) | `pytorch`, `anthropic`, `cuda`, `triton` | ESMFold2's release atom block (Biohub transformers `modeling_esmfold2_common.py` `SWAAtomBlock`, the block of its `SWAAtomTransformer` in the atom encoder and decoder): pair-free, `adaln_modulation = Sequential(SiLU, Linear(no bias))` giving shift / scale / raw gate for the attention and the FFN, an affine-free RMSNorm of the atoms, `SWA3DRoPEAttention` (`Wqkv` without bias, an affine-free q / k RMSNorm, the 3D rotary, the band `\|rank_i - rank_j\| <= 64` among the valid atoms, `sigmoid(gate_proj)` of the normalised input, `out_proj`) and `SwiGLUFFN`. It is `AtomDiTMiniWorld` (MiniWorld adopted this block), under ESMFold2's constructor: `forward(x [A * B, S, d_single], cond [A * B, S, d_cond], attention_params)` (`build_attention_params`). `backend="anthropic"`: ESMFold2's own band core. |
-| [`AtomDiTESMFold2Pair`](#atomditesmfold2pair) | `pytorch`, `triton`, `cuda` | FoldJet's ESMFold2 / ESMFold2-fast atom block (FoldJet R6; `dense/diffusion_transformer.py` `CrossAttention` + `DiffusionTransition` under `spec.ESMFOLD2`): AlphaFold 3's atom block -- parallel K / V AdaLN of the raw atoms, the slid key window, a pair bias from the trunked atom pair, the sequential schedule -- with four changes: |
+| [`AtomDiTESMFold2Pair`](#atomditesmfold2pair) | `pytorch`, `triton`, `cuda` | FoldJet's ESMFold2 / ESMFold2-fast atom block (FoldJet R6; `dense/diffusion_transformer.py` `CrossAttention` + `DiffusionTransition` under `spec.ESMFOLD2`): AlphaFold 3's atom block -- parallel K / V AdaLN of the raw atoms, the slid key window, a pair bias from the trunked atom pair, the sequential schedule -- with four changes. |
 | [`AtomDiTMiniWorld`](#atomditminiworld) | `pytorch`, `anthropic`, `cuda`, `triton` | MiniWorld's ESMFold2-style SWA atom block (`block_style="esmfold2"`; ESMFold2 Algorithm 8): adaLN-Zero, sliding-window 3D RoPE attention and SwiGLU, no atom-pair representation. |
 | [`AtomDiTOpenFold3`](#atomditopenfold3) | `pytorch`, `anthropic`, `cuda`, `triton` | AlphaFold 3's atom transformer block in the engine layout (registered as `"af3"`, `"openfold3"`, `"openfold3_preview2"`, `"intellifold2"`): the K / V AdaLN of the raw atoms next to the query one (parallel: AF3 `cross_attention`'s 'q' / 'k' adaptive layernorms, OF3 `CrossAttentionPairBias.layer_norm_a_q` / `_k`), the slid 128-key window (AF3 `features.py`; IntelliFold2's JAX release runs this code). `key_window="slide_qblock"`: IntelliFold2's torch release; `"pad"`: the clipped window. |
 | [`AtomDiTProtenix`](#atomditprotenix) | `pytorch`, `anthropic`, `cuda`, `triton` | Protenix's / OpenDDE's atom transformer block: the K / V AdaLN of the atoms the first AdaLN has already normalised (chained: Protenix `AttentionPairBias.forward`, `kv = layernorm_kv(a=layernorm_a(a, s), s)`). |
 | [`AtomDiTRoseTTAFold3`](#atomditrosettafold3) | `pytorch`, `cuda`, `triton` | RoseTTAFold3's atom transformer block (`AttentionPairBiasDiffusion.atom_attention`): ONE AdaLN for the queries and the keys / values (`ada_ln_1`; no `attention.ada_ln_kv`), a bias-free query and an affine LayerNorm of the flat q / k (`kq_norm`: `attention.norm_query` / `attention.norm_key`, over all heads; `FlatQKNormAugmentedAttention`), the parallel schedule (`no_residual_connection_between_attention_and_transition: true`) and the clipped window (`indicesK`/`maskK`; `key_window="pad"`, the default). No `"anthropic"` backend: RoseTTAFold3's release keeps its stock atom attention (no kernel). |
 | [`AtomDiTStack`](#atomditstack) | — | `n_blocks` `AtomDiT(model, ...)` blocks with the trunked atom pair, run in order (the pair-free ESMFold2 / MiniWorld atom blocks have their own stack, `SWAAtomTransformer`). |
-| [`AttentionPairBias`](#attentionpairbias) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Attention with pair bias: |
-| [`AugmentedAttentionPairBias`](#augmentedattentionpairbias) | `pytorch`, `triton` | Augmented attention with pair bias and adaptive conditioning (AlphaFold 3 Algorithm 24), with the residual: |
-| [`AugmentNoise`](#augmentnoise) | `pytorch`, `cuda`, `triton` | The pre-denoiser part of one EDM / AlphaFold 3 sampler step (Algorithm 18 lines 2-5, with the random draws made by the caller): |
+| [`AttentionPairBias`](#attentionpairbias) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Attention with pair bias. |
+| [`AugmentedAttentionPairBias`](#augmentedattentionpairbias) | `pytorch`, `triton` | Augmented attention with pair bias and adaptive conditioning (AlphaFold 3 Algorithm 24), with the residual. |
+| [`AugmentNoise`](#augmentnoise) | `pytorch`, `cuda`, `triton` | The pre-denoiser part of one EDM / AlphaFold 3 sampler step (Algorithm 18 lines 2-5, with the random draws made by the caller). |
 | [`BackendModule`](#backendmodule) | `pytorch` | A module with one forward per backend (see the module docstring): `forward` calls `self._forward_<self.backend>`. |
 | [`BiasOnlyAttention`](#biasonlyattention) | `pytorch`, `triton` | Pair-bias attention without queries and keys, with adaptive conditioning (the bias-only token DiT's attention). |
 | [`BidirectionalTriangleAttention`](#bidirectionaltriangleattention) | `pytorch`, `cuda` | Triangular gated attention computing starting + ending in one block; returns `pair + update`. |
 | [`BidirectionalTriangleMultiplication`](#bidirectionaltrianglemultiplication) | `pytorch`, `cuda`, `triton` | Triangular multiplicative update computing outgoing + incoming in one block; returns `pair + drop_row(update)`. |
-| [`ConditionedTransition`](#conditionedtransition) | `pytorch`, `triton` | AdaLN + SwiGLU transition + sigmoid conditioning gate. Given the RAW activation `x` and conditioning `cond`: |
+| [`ConditionedTransition`](#conditionedtransition) | `pytorch`, `triton` | AdaLN + SwiGLU transition + sigmoid conditioning gate. Given the RAW activation `x` and conditioning `cond`. |
 | [`Dropout`](#dropout) | — | Dropout layer that can drop entire rows or columns. |
 | [`FlatQKNormAugmentedAttention`](#flatqknormaugmentedattention) | `pytorch`, `triton` | RoseTTAFold3's DiT attention: `AugmentedAttentionPairBias` with an affine LayerNorm of the flat q / k, over all heads at once (`norm_query` / `norm_key`, each `LayerNorm(n_head * d)`, computed in fp32) in place of the per-head RMSNorm, and a bias-free query projection (RF3 `AttentionPairBiasDiffusion.to_q`: `MultiDimLinear(..., bias=False)`). |
-| [`IdentityAdaptiveLayerNorm`](#identityadaptivelayernorm) | `pytorch` | Chai-1's AdaLN: the identity-centred scale of the RAW conditioning, no LayerNorm of it and no biases: |
+| [`IdentityAdaptiveLayerNorm`](#identityadaptivelayernorm) | `pytorch` | Chai-1's AdaLN: the identity-centred scale of the RAW conditioning, no LayerNorm of it and no biases. |
 | [`InputFeatureEmbedder`](#inputfeatureembedder) | `pytorch`, `anthropic`, `cuda`, `triton` | Atom features -> per-token single (ESMFold2-style input atom encoder). |
 | [`LayerNorm`](#layernorm) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | A LayerNorm with an fp32-pinned affine (see `_Fp32ParamsMixin`), computed in fp32 and returned in the input dtype. |
 | [`Linear`](#linear) | — | A Linear layer with built-in nonstandard initializations. |
 | [`MasterWeights`](#masterweights) | — | fp32 master weights under bf16 compute: `module.set_master_weights()` (or the constructor's `master_weights=True`). |
 | [`MPLinear`](#mplinear) | — | Magnitude-preserving Linear with EDM2 forced weight normalization. |
-| [`MSAPairWeightedAveraging`](#msapairweightedaveraging) | `pytorch`, `anthropic`, `cuda`, `triton` | MSA pair-weighted averaging: |
+| [`MSAPairWeightedAveraging`](#msapairweightedaveraging) | `pytorch`, `anthropic`, `cuda`, `triton` | MSA pair-weighted averaging. |
 | [`OuterProduct`](#outerproduct) | `pytorch` | Outer product single representation to pair representation. |
-| [`OuterProductMean`](#outerproductmean) | `pytorch`, `anthropic`, `cuda`, `triton` | Outer product mean of MSA representation to pair representation: |
-| [`PairEmbedAdaLN`](#pairembedadaln) | `pytorch`, `cuda`, `triton` | La-Proteina's initial pair representation (the `PairReprBuilder` of its denoiser): |
-| [`PairEmbedCA`](#pairembedca) | `pytorch`, `cuda`, `triton` | La-Proteina's autoencoder-decoder pair embedding: |
-| [`PairEmbedGeom`](#pairembedgeom) | `pytorch`, `cuda`, `triton` | La-Proteina's autoencoder-encoder backbone pair embedding: |
+| [`OuterProductMean`](#outerproductmean) | `pytorch`, `anthropic`, `cuda`, `triton` | Outer product mean of MSA representation to pair representation. |
+| [`PairEmbedAdaLN`](#pairembedadaln) | `pytorch`, `cuda`, `triton` | La-Proteina's initial pair representation (the `PairReprBuilder` of its denoiser). |
+| [`PairEmbedCA`](#pairembedca) | `pytorch`, `cuda`, `triton` | La-Proteina's autoencoder-decoder pair embedding. |
+| [`PairEmbedGeom`](#pairembedgeom) | `pytorch`, `cuda`, `triton` | La-Proteina's autoencoder-encoder backbone pair embedding. |
 | [`Pairformer`](#pairformer) | `pytorch`, `anthropic`, `cuda`, `triton` | The Pairformer stack: `config.n_block` `PairformerBlock` in sequence. |
 | [`PairformerBlock`](#pairformerblock) | `pytorch`, `anthropic`, `cuda`, `triton` | One Pairformer block: triangle multiplication outgoing / incoming (or one bidirectional update), triangle attention starting / ending, the pair transition; with `config.d_single` the single track after it. |
 | [`PairformerConfig`](#pairformerconfig) | — | Pairformer hyper-parameters (AF3 defaults). |
 | [`ParallelResidual`](#parallelresidual) | `pytorch`, `cuda`, `triton` | `parallel_residual` as a module (no parameters): `forward(x, y0, y1=None, y2=None, y3=None)` -> `x + sum_i (y_i - x)` over the given branches. `d` (the channel width) and `branches` (the branch count) shape the measurement inputs only. |
-| [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass: |
+| [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass. |
 | [`RMSNorm`](#rmsnorm) | `pytorch`, `cuda`, `triton` | `torch.nn.RMSNorm` (state-dict compatible), with `effective_eps`. |
-| [`SmoothLddtLoss`](#smoothlddtloss) | `pytorch`, `cuda`, `triton` | `mean_{augment a, batch b} (1 - smooth_lddt_ab)` of AlphaFold 3 Algorithm 27: |
+| [`SmoothLddtLoss`](#smoothlddtloss) | `pytorch`, `cuda`, `triton` | `mean_{augment a, batch b} (1 - smooth_lddt_ab)` of AlphaFold 3 Algorithm 27. |
 | [`SWA3DRoPEAttention`](#swa3dropeattention) | `pytorch`, `anthropic` | Sliding-window self-attention with 3D RoPE -- ESMFold2 Algorithm 8 (the attention of `AtomDiTMiniWorld`). |
 | [`SWAAtomTransformer`](#swaatomtransformer) | `pytorch`, `anthropic`, `cuda`, `triton` | Stack of `AtomDiTMiniWorld` blocks (ESMFold2 Algorithm 8; MiniWorld's atom transformer and the stack `InputFeatureEmbedder` holds). Each block is a canonical DiT adaLN-Zero block (Peebles & Xie, arXiv:2212.09748), not the AF3 conditioning (`sigmoid`-scale AdaLN + `bias=-2` output gate): ESMFold2 reverts the atom transformer to the original DiT block while keeping AF3's attention with pair bias only at the token level. `backend="anthropic"` sets every block's (their attention on ESMFold2's release band core). |
 | [`TokenDiT`](#tokendit) | — | `TokenDiT(model=..., *args, **kwargs)`: builds `TOKEN_DIT_MODELS[model](*args, **kwargs)` (the model's own class, not a wrapper: its state dict has the model class's keys). |
 | [`TokenDiTBoltz2`](#tokenditboltz2) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Boltz-2's token DiT block: `TokenDiTProtenix` with the up-gate transition `silu(W_a h) (W_b h) (W_u h)` (`transition.up`); the conditioning is 768 wide. |
 | [`TokenDiTChai1`](#tokenditchai1) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Chai-1's token DiT block: the parallel schedule, the identity AdaLN `(1 + W_s s) LN(a) + W_b s` in both parts (`attention.ada_ln_in`, `transition.ada_ln_in`), no gating query; the pair is 256 wide. `adaln_eps`: the epsilon of both AdaLNs' LayerNorm of `a` (Chai-1's release, its traced `layer_norm(x, None, None, 0.1)`: 0.1, the default). |
 | [`TokenDiTMiniWorld`](#tokenditminiworld) | `pytorch`, `cuda`, `triton` | MiniWorld's token DiT block: `TokenDiTProtenix` with the per-head q / k RMSNorm (`attention.norm_query` / `attention.norm_key`). No `"anthropic"` backend: no release folder has the QK-RMSNorm token DiT. |
-| [`TokenDiTMiniWorldBiasOnly`](#tokenditminiworldbiasonly) | `pytorch`, `cuda`, `triton` | MiniWorld's bias-only token DiT block: AF3 Alg. 23 with the attention's query-key half removed: |
-| [`TokenDiTProtenix`](#tokenditprotenix) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | AF3 Alg. 23 in the engine layout: pair-bias attention, then the conditioned transition: |
+| [`TokenDiTMiniWorldBiasOnly`](#tokenditminiworldbiasonly) | `pytorch`, `cuda`, `triton` | MiniWorld's bias-only token DiT block: AF3 Alg. 23 with the attention's query-key half removed. |
+| [`TokenDiTProtenix`](#tokenditprotenix) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | AF3 Alg. 23 in the engine layout: pair-bias attention, then the conditioned transition. |
 | [`TokenDiTRoseTTAFold3`](#tokenditrosettafold3) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | RoseTTAFold3's token DiT block (`af3_diffusion_transformer.py`): the parallel schedule `a + dA(a) + dT(a)` (`no_residual_connection_between_attention_and_transition: true`), a bias-free query (`to_q`: `bias=False`) and an affine LayerNorm of the flat q / k (`kq_norm`: `attention.norm_query` / `attention.norm_key`, over all heads). |
 | [`TokenDiTStack`](#tokenditstack) | — | `n_blocks` `TokenDiT(model, ...)` blocks run in order. |
-| [`TokenPairInit`](#tokenpairinit) | `pytorch`, `cuda`, `triton` | The pair stream before the trunk: |
-| [`Transition`](#transition) | `pytorch`, `anthropic`, `cuda`, `triton` | Transition layer with SwiGLU activation: |
-| [`TriangleAttention`](#triangleattention) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Triangular gated self-attention (AF3 Algorithms 14 / 15) on the supplementary-information / OpenFold bias orientation: |
+| [`TokenPairInit`](#tokenpairinit) | `pytorch`, `cuda`, `triton` | The pair stream before the trunk. |
+| [`Transition`](#transition) | `pytorch`, `anthropic`, `cuda`, `triton` | Transition layer with SwiGLU activation. |
+| [`TriangleAttention`](#triangleattention) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Triangular gated self-attention (AF3 Algorithms 14 / 15) on the supplementary-information / OpenFold bias orientation. |
 | [`TriangleAttentionAF3`](#triangleattentionaf3) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | `TriangleAttention` on AlphaFold 3's released bias orientation: the ending node projects its pair bias from the pair as it is and reads it in the transposed frame (the transpose of `TriangleAttention`'s bias). The starting node is the same as `TriangleAttention`'s. Models: AlphaFold 3, OpenFold3 v0.5 (OpenBind; preview-2 is `TriangleAttention`), IntelliFold2. |
 | [`TriangleAttentionChai1`](#triangleattentionchai1) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Chai-1's trunk / template triangle attention: `TriangleAttentionAF3`'s bias orientation, the softmax in fp32 (masked keys -inf), and the ending node returns its update as the transposed pair has it (not transposed back). |
 | [`TriangleAttentionChai1Confidence`](#triangleattentionchai1confidence) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Chai-1's confidence-head triangle attention: as `TriangleAttentionChai1` with a second out-projection `to_out_t` whose update lands transposed (starting: `W_o u + (W_t u)^T`; ending: `(W_o u)^T + W_t u`). |
-| [`TriangleAttentionRF3`](#triangleattentionrf3) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | RoseTTAFold3's triangle attention: `TriangleAttentionAF3`'s bias orientation, the gate and the out-projection with a bias, logits / softmax / PV in fp32 (masked keys -inf): |
-| [`TriangleMultiplication`](#trianglemultiplication) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Triangular multiplicative update (AF3 Algorithms 12 / 13): |
+| [`TriangleAttentionRF3`](#triangleattentionrf3) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | RoseTTAFold3's triangle attention: `TriangleAttentionAF3`'s bias orientation, the gate and the out-projection with a bias, logits / softmax / PV in fp32 (masked keys -inf). |
+| [`TriangleMultiplication`](#trianglemultiplication) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Triangular multiplicative update (AF3 Algorithms 12 / 13). |
 | [`TriangleMultiplicationRF3`](#trianglemultiplicationrf3) | `pytorch`, `anthropic`, `cuda`, `triton` | RoseTTAFold3's triangle multiplicative update: `TriangleMultiplication` with the contraction multiplied by `1 / (number of unmasked residues)` of its sample (`1 / L` without a mask, `inverse_length`) before `ln_out`. |
 | [`UngatedAugmentedAttention`](#ungatedaugmentedattention) | `pytorch`, `triton` | Chai-1's DiT attention: `AugmentedAttentionPairBias` without the gating query (no `to_gate`): `W_o out`. |
-| [`UpGatedConditionedTransition`](#upgatedconditionedtransition) | `pytorch`, `triton` | Boltz-2's conditioned transition: `ConditionedTransition` whose SwiGLU hidden is gated once more by a third projection of the normalised input (`up`, no bias): |
+| [`UpGatedConditionedTransition`](#upgatedconditionedtransition) | `pytorch`, `triton` | Boltz-2's conditioned transition: `ConditionedTransition` whose SwiGLU hidden is gated once more by a third projection of the normalised input (`up`, no bias). |
 | [`ProteinMPNN`](#proteinmpnn) | `pytorch`, `triton`, `cuda` | ProteinMPNN preserving the frozen reference mathematics. |
 
 ## AdaptiveLayerNorm
@@ -76,7 +76,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-AdaptiveLayerNorm(d_hidden: int, d_cond: int, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
+AdaptiveLayerNorm(d_hidden: int, d_cond: int, *, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
 forward(x: torch.Tensor, cond: torch.Tensor)
 ```
 
@@ -101,7 +101,7 @@ Forward: `x` `[..., d_hidden]` conditioned on `cond` `[..., d_cond]`.
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-AdaptiveRMSNorm(d_hidden: int, d_cond: int, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
+AdaptiveRMSNorm(d_hidden: int, d_cond: int, *, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
 forward(x: torch.Tensor, cond: torch.Tensor)
 ```
 
@@ -122,7 +122,7 @@ row builds this class on its own (MiniWorld / ESMFold2 run it inside the fused S
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-AlignEuler(step_scale: float = 1.5, backend: str = 'pytorch')
+AlignEuler(*, step_scale: float = 1.5, backend: str = 'pytorch')
 forward(noisy, denoised, mask, sc, sigma_next)
 ```
 
@@ -162,7 +162,7 @@ its state dict has the model class's keys).
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 2.
 
 ```python
-AtomDiTBoltz2(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, key_window: str | None = None, backend: str = 'pytorch')
+AtomDiTBoltz2(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, *, key_window: str | None = None, backend: str = 'pytorch')
 forward(single, cond, pair, mask=None)
 ```
 
@@ -190,7 +190,7 @@ Forward: `single` [A, B, N, d_single], `cond` [A, B, N, d_cond], trunked `pair` 
 Backends: `pytorch`, `cuda`, `triton`. Version: 2.
 
 ```python
-AtomDiTChai1(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, key_window: str | None = None, adaln_eps: float = 0.1, backend: str = 'pytorch')
+AtomDiTChai1(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, *, key_window: str | None = None, adaln_eps: float = 0.1, backend: str = 'pytorch')
 forward(single, cond, pair, mask=None, uid=None)
 ```
 
@@ -217,7 +217,7 @@ Forward: As `AtomDiTOpenFold3`'s, with the conformer ids `uid` [B, N] (None: no 
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-AtomDiTESMFold2(d_single: int = 128, d_cond: int = 128, n_head: int = 4, n: int = 2, backend: str = 'pytorch')
+AtomDiTESMFold2(d_single: int = 128, d_cond: int = 128, n_head: int = 4, n: int = 2, *, backend: str = 'pytorch')
 forward(x: torch.Tensor, cond: torch.Tensor, attention_params: tuple)
 ```
 
@@ -239,7 +239,7 @@ Forward: `x` [N, S, d_atom], `cond` [N, S, d_cond], `attention_params` from `bui
 Backends: `pytorch`, `triton`, `cuda`. Version: 1.
 
 ```python
-AtomDiTESMFold2Pair(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, backend: str = 'pytorch')
+AtomDiTESMFold2Pair(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, *, backend: str = 'pytorch')
 forward(single, cond, pair, mask=None, rope=None)
 ```
 
@@ -273,7 +273,7 @@ Forward: `single` [A, B, N, d_single], `cond` [A, B, N, d_cond], trunked `pair` 
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-AtomDiTMiniWorld(d_atom: int = 128, d_cond: int = 128, n_head: int = 4, n: int = 2, half_window: int = 64, backend: str = 'pytorch')
+AtomDiTMiniWorld(d_atom: int = 128, d_cond: int = 128, n_head: int = 4, n: int = 2, half_window: int = 64, *, backend: str = 'pytorch')
 forward(x: torch.Tensor, cond: torch.Tensor, attention_params: tuple)
 ```
 
@@ -302,7 +302,7 @@ Forward: `x` [N, S, d_atom], `cond` [N, S, d_cond], `attention_params` from `bui
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 3.
 
 ```python
-AtomDiTOpenFold3(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, key_window: str | None = None, mask_form: str = 'keys', backend: str = 'pytorch')
+AtomDiTOpenFold3(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, *, key_window: str | None = None, mask_form: str = 'keys', backend: str = 'pytorch')
 forward(single, cond, pair, mask=None)
 ```
 
@@ -328,7 +328,7 @@ before the next block.
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 2.
 
 ```python
-AtomDiTProtenix(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, key_window: str | None = None, backend: str = 'pytorch')
+AtomDiTProtenix(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, *, key_window: str | None = None, backend: str = 'pytorch')
 forward(single, cond, pair, mask=None)
 ```
 
@@ -348,7 +348,7 @@ Forward: `single` [A, B, N, d_single], `cond` [A, B, N, d_cond], trunked `pair` 
 Backends: `pytorch`, `cuda`, `triton`. Version: 2.
 
 ```python
-AtomDiTRoseTTAFold3(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, key_window: str | None = None, backend: str = 'pytorch')
+AtomDiTRoseTTAFold3(d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, *, key_window: str | None = None, backend: str = 'pytorch')
 forward(single, cond, pair, mask=None)
 ```
 
@@ -369,7 +369,7 @@ Forward: `single` [A, B, N, d_single], `cond` [A, B, N, d_cond], trunked `pair` 
 ## AtomDiTStack
 
 ```python
-AtomDiTStack(model: str, n_blocks: int, d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, backend: str = 'pytorch', **block_kwargs: Any)
+AtomDiTStack(model: str, n_blocks: int, d_single: int = 128, d_cond: int = 128, d_pair: int = 16, n_head: int = 4, n: int = 2, *, backend: str = 'pytorch', **block_kwargs: Any)
 forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, uid: torch.Tensor | None = None)
 ```
 
@@ -386,7 +386,7 @@ hoists its windowed pair bias once per pair). `key_window` and the model options
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
-AttentionPairBias(d_single: int = 384, d_pair: int = 128, n_head: int = 8, d_hidden: int | None = None, use_qk_norm: bool = False, gate_bias: float = 0.0, master_weights: bool = False, backend: str = 'pytorch')
+AttentionPairBias(d_single: int = 384, d_pair: int = 128, n_head: int = 8, d_hidden: int | None = None, *, use_qk_norm: bool = False, gate_bias: float = 0.0, master_weights: bool = False, backend: str = 'pytorch')
 forward(single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
@@ -430,8 +430,8 @@ Forward: `single` `[B, L, d_single]`, `pair` `[B, L, L, d_pair]`, `mask` `[B, L]
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-AugmentedAttentionPairBias(d_single: int, d_cond: int, d_pair: int, n_head: int, use_qk_norm: bool = False, query_bias: bool = True, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+AugmentedAttentionPairBias(d_single: int, d_cond: int, d_pair: int, n_head: int, *, use_qk_norm: bool = False, query_bias: bool = True, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 Augmented attention with pair bias and adaptive conditioning (AlphaFold 3 Algorithm 24), with the residual:
@@ -473,7 +473,7 @@ Forward: `single` `[A, B, L, d_single]`, `cond` `[A, B, L, d_cond]`, `pair` `[B,
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-AugmentNoise(window: bool = False, gamma: float = 0.8, gamma_min: float = 1.0, sigma_min: float = 0.0, sigma_max: float = inf, noise_scale: float = 1.003, variance_floor: float = 0.0, clamp: bool = False, backend: str = 'pytorch')
+AugmentNoise(*, window: bool = False, gamma: float = 0.8, gamma_min: float = 1.0, sigma_min: float = 0.0, sigma_max: float = inf, noise_scale: float = 1.003, variance_floor: float = 0.0, clamp: bool = False, backend: str = 'pytorch')
 forward(coords, mask, rv, tr, noise, sigma, sigma_next)
 ```
 
@@ -525,8 +525,8 @@ and calls `set_backend` with its constructor's `backend` argument.
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-BiasOnlyAttention(d_single: int, d_cond: int, d_pair: int, n_head: int, d_head: int | None = None, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor | None = None, mask: torch.Tensor | None = None, bias: torch.Tensor | None = None)
+BiasOnlyAttention(d_single: int, d_cond: int, d_pair: int, n_head: int, d_head: int | None = None, *, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor | None = None, mask: torch.Tensor | None = None, *, bias: torch.Tensor | None = None)
 ```
 
 Pair-bias attention without queries and keys, with adaptive conditioning (the bias-only token DiT's attention).
@@ -556,7 +556,7 @@ Forward: `single` `[A, B, L, d_single]`, `cond` `[A, B, L, d_cond]`, `pair` `[B,
 Backends: `pytorch`, `cuda`. Version: 1.
 
 ```python
-BidirectionalTriangleAttention(d_pair: int = 128, n_head: int = 4, d_hidden: int | None = None, use_self_attention: bool = False, master_weights: bool = False, backend: str = 'pytorch')
+BidirectionalTriangleAttention(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, use_self_attention: bool = False, master_weights: bool = False, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
 ```
 
@@ -588,7 +588,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-BidirectionalTriangleMultiplication(d_pair: int = 128, d_hidden: int | None = None, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+BidirectionalTriangleMultiplication(d_pair: int = 128, d_hidden: int | None = None, *, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None)
 ```
 
@@ -611,7 +611,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-ConditionedTransition(d_hidden: int = 128, d_cond: int = 128, n: int = 2, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
+ConditionedTransition(d_hidden: int = 128, d_cond: int = 128, n: int = 2, dtype: torch.dtype = torch.float32, *, backend: str = 'pytorch')
 forward(x: torch.Tensor, cond: torch.Tensor)
 ```
 
@@ -675,8 +675,8 @@ Forward: Forward pass.
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-FlatQKNormAugmentedAttention(d_single: int, d_cond: int, d_pair: int, n_head: int, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+FlatQKNormAugmentedAttention(d_single: int, d_cond: int, d_pair: int, n_head: int, *, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 RoseTTAFold3's DiT attention: `AugmentedAttentionPairBias` with an affine LayerNorm of the flat q / k, over all heads at once
@@ -694,7 +694,7 @@ Forward: `single` `[A, B, L, d_single]`, `cond` `[A, B, L, d_cond]`, `pair` `[B,
 Backends: `pytorch`. Version: 1.
 
 ```python
-IdentityAdaptiveLayerNorm(d_hidden: int, d_cond: int, eps: float = 1e-05, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
+IdentityAdaptiveLayerNorm(d_hidden: int, d_cond: int, *, eps: float = 1e-05, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
 forward(x: torch.Tensor, cond: torch.Tensor)
 ```
 
@@ -715,7 +715,7 @@ Forward: `x` `[..., d_hidden]` conditioned on `cond` `[..., d_cond]`.
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-InputFeatureEmbedder(d_atom: int, d_token: int, n_head: int, n_block: int, swa_window_size: int = 128, expansion_ratio: int = 2, n_spatial_rope_pairs_per_axis: int = 2, n_uid_rope_pairs: int = 10, spatial_rope_base_frequency: float = 20.0, uid_rope_base_frequency: float = 10000.0, features: AtomFeatures = 'legacy', token_pool: TokenPool = 'relu', backend: str = 'pytorch')
+InputFeatureEmbedder(d_atom: int, d_token: int, n_head: int, n_block: int, *, swa_window_size: int = 128, expansion_ratio: int = 2, n_spatial_rope_pairs_per_axis: int = 2, n_uid_rope_pairs: int = 10, spatial_rope_base_frequency: float = 20.0, uid_rope_base_frequency: float = 10000.0, features: AtomFeatures = 'legacy', token_pool: TokenPool = 'relu', backend: str = 'pytorch')
 forward(pos: torch.Tensor, ref_mask: torch.Tensor, element: torch.Tensor, charge: torch.Tensor, space_uid: torch.Tensor, atom_mask: torch.Tensor, atom_to_token: torch.Tensor, n_token: int)
 ```
 
@@ -738,7 +738,7 @@ does not have.
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 1.
 
 ```python
-LayerNorm(normalized_shape: int | list[int] | torch.Size, eps: float = 1e-05, elementwise_affine: bool = True, bias: bool = True, device=None, dtype=None, backend: str = 'pytorch')
+LayerNorm(normalized_shape: int | list[int] | torch.Size, eps: float = 1e-05, elementwise_affine: bool = True, bias: bool = True, device=None, dtype=None, *, backend: str = 'pytorch')
 forward(input: torch.Tensor)
 ```
 
@@ -762,7 +762,7 @@ Forward: Normalise in at least fp32 (a fp32-pinned affine never dtype-mismatches
 ## Linear
 
 ```python
-Linear(in_features: int, out_features: int, bias: bool = True, dtype: torch.dtype | None = None, init: Literal['default', 'relu', 'normal', 'glorot', 'gating', 'zero', 'one'] = 'default', bias_init: Union[Literal['zero', 'one', 'default'], float, NoneType] = None)
+Linear(in_features: int, out_features: int, *, bias: bool = True, dtype: torch.dtype | None = None, init: Literal['default', 'relu', 'normal', 'glorot', 'gating', 'zero', 'one'] = 'default', bias_init: Union[Literal['zero', 'one', 'default'], float, NoneType] = None)
 forward(input: torch.Tensor)
 ```
 
@@ -821,7 +821,7 @@ Forward: Define the computation performed at every call.
 ## MPLinear
 
 ```python
-MPLinear(in_features: int, out_features: int, bias: bool = True, dtype: torch.dtype | None = None, init: Literal['default', 'relu', 'normal', 'glorot', 'one'] = 'normal')
+MPLinear(in_features: int, out_features: int, *, bias: bool = True, dtype: torch.dtype | None = None, init: Literal['default', 'relu', 'normal', 'glorot', 'one'] = 'normal')
 forward(x: torch.Tensor)
 ```
 
@@ -847,7 +847,7 @@ Forward: Forward with forced + on-use weight normalization.
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 2.
 
 ```python
-MSAPairWeightedAveraging(d_msa: int, d_pair: int, n_head: int = 8, d_hidden: int | None = None, p_drop: float = 0.0, master_weights: bool = False, backend: str = 'pytorch')
+MSAPairWeightedAveraging(d_msa: int, d_pair: int, n_head: int = 8, d_hidden: int | None = None, *, p_drop: float = 0.0, master_weights: bool = False, backend: str = 'pytorch')
 forward(msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None)
 ```
 
@@ -885,7 +885,7 @@ Forward: `msa` `[B, M, L, d_msa]`, `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (
 Backends: `pytorch`. Version: 1.
 
 ```python
-OuterProduct(d_single: int, d_pair: int, d_hidden: int = 32, backend: str = 'pytorch')
+OuterProduct(d_single: int, d_pair: int, d_hidden: int = 32, *, backend: str = 'pytorch')
 forward(single: torch.Tensor)
 ```
 
@@ -909,7 +909,7 @@ Forward: `single` `[B, L, d_single]` -> `[B, L, L, d_pair]`.
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 4.
 
 ```python
-OuterProductMean(d_msa: int, d_pair: int, d_hidden: int = 32, mask_interchain: bool = False, normalize_before_proj: bool = True, projection_bias: bool = False, groups: int = 1, product_norm_eps: float = 0.1, count_offset: float | None = None, master_weights: bool = False, backend: str = 'pytorch')
+OuterProductMean(d_msa: int, d_pair: int, d_hidden: int = 32, *, mask_interchain: bool = False, normalize_before_proj: bool = True, projection_bias: bool = False, groups: int = 1, product_norm_eps: float = 0.1, count_offset: float | None = None, master_weights: bool = False, backend: str = 'pytorch')
 forward(msa: torch.Tensor, mask: torch.Tensor | None = None, token_asym_id: torch.Tensor | None = None, residual: torch.Tensor | None = None)
 ```
 
@@ -950,7 +950,7 @@ Forward: `msa` `[B, M, L, d_msa]`, `mask` `[B, M, L]` (bool), `token_asym_id` `[
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-PairEmbedAdaLN(n_sep: int = 127, n_xt: int = 30, n_sc: int = 30, xt_range: tuple[float, float] = (0.1, 3.0), sc_range: tuple[float, float] = (0.1, 3.0), eps1: float = 1e-05, eps2: float = 1e-05, backend: str = 'pytorch')
+PairEmbedAdaLN(*, n_sep: int = 127, n_xt: int = 30, n_sc: int = 30, xt_range: tuple[float, float] = (0.1, 3.0), sc_range: tuple[float, float] = (0.1, 3.0), eps1: float = 1e-05, eps2: float = 1e-05, backend: str = 'pytorch')
 forward(xt, sc, residue_idx, mask, gamma, beta)
 ```
 
@@ -990,7 +990,7 @@ backend : str
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-PairEmbedCA(ln_eps: float | None = None, backend: str = 'pytorch')
+PairEmbedCA(*, ln_eps: float | None = None, backend: str = 'pytorch')
 forward(ca, mask, residue_idx=None)
 ```
 
@@ -1022,7 +1022,7 @@ backend : str
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-PairEmbedGeom(ln_eps: float | None = None, backend: str = 'pytorch')
+PairEmbedGeom(*, ln_eps: float | None = None, backend: str = 'pytorch')
 forward(bb, ca_mask, has_cb, mask, residue_idx, chains)
 ```
 
@@ -1061,7 +1061,7 @@ backend : str
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-Pairformer(config: PairformerConfig | None = None, master_weights: bool = False, backend: str = 'pytorch')
+Pairformer(config: PairformerConfig | None = None, master_weights: bool = False, *, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None, single: torch.Tensor | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
@@ -1074,7 +1074,7 @@ Forward: Run the pair representation (and the single, with `config.d_single`) th
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-PairformerBlock(config: PairformerConfig, master_weights: bool = False, backend: str = 'pytorch')
+PairformerBlock(config: PairformerConfig, master_weights: bool = False, *, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None, single: torch.Tensor | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
@@ -1096,7 +1096,7 @@ Pairformer hyper-parameters (AF3 defaults).
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-ParallelResidual(d: int = 256, branches: int = 2, backend: str = 'pytorch')
+ParallelResidual(d: int = 256, branches: int = 2, *, backend: str = 'pytorch')
 forward(x, y0, y1=None, y2=None, y3=None)
 ```
 
@@ -1108,7 +1108,7 @@ the given branches. `d` (the channel width) and `branches` (the branch count) sh
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-PoolAtoms(backend: str = 'pytorch')
+PoolAtoms(*, backend: str = 'pytorch')
 forward(x, idx, gather_mask, atom_mask)
 ```
 
@@ -1137,7 +1137,7 @@ backend : str
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-RMSNorm(normalized_shape: int | list[int] | torch.Size, eps: float | None = None, elementwise_affine: bool = True, device=None, dtype=None, backend: str = 'pytorch')
+RMSNorm(normalized_shape: int | list[int] | torch.Size, eps: float | None = None, elementwise_affine: bool = True, device=None, dtype=None, *, backend: str = 'pytorch')
 forward(x: torch.Tensor)
 ```
 
@@ -1155,7 +1155,7 @@ activations, fp32 statistics, the result in the input dtype, the epsilon `effect
 Backends: `pytorch`, `cuda`, `triton`. Version: 2.
 
 ```python
-SmoothLddtLoss(backend: str = 'pytorch')
+SmoothLddtLoss(*, backend: str = 'pytorch')
 forward(x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor)
 ```
 
@@ -1192,7 +1192,7 @@ backend : str
 Backends: `pytorch`, `anthropic`. Version: 1.
 
 ```python
-SWA3DRoPEAttention(d_model: int, n_heads: int, half_window: int = 64, magnitude_preserving: bool = False, mp_full: bool = False, backend: str = 'pytorch')
+SWA3DRoPEAttention(d_model: int, n_heads: int, half_window: int = 64, *, magnitude_preserving: bool = False, mp_full: bool = False, backend: str = 'pytorch')
 forward(x: torch.Tensor, attention_params: tuple)
 ```
 
@@ -1222,7 +1222,7 @@ Forward: `x` [N, S, d]; `attention_params` = (cos, sin, seqused, cu_seqlens, max
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-SWAAtomTransformer(config: Config, backend: str = 'pytorch')
+SWAAtomTransformer(config: Config, *, backend: str = 'pytorch')
 forward(q: torch.Tensor, c: torch.Tensor, attention_params: tuple, c_base: torch.Tensor | None = None)
 ```
 
@@ -1247,8 +1247,8 @@ wrapper: its state dict has the model class's keys).
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
-TokenDiTBoltz2(d_single: int = 768, d_cond: int = 768, d_pair: int = 128, n_head: int = 16, n: int = 2, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+TokenDiTBoltz2(d_single: int = 768, d_cond: int = 768, d_pair: int = 128, n_head: int = 16, n: int = 2, *, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 Boltz-2's token DiT block: `TokenDiTProtenix` with the up-gate transition `silu(W_a h) (W_b h) (W_u h)`
@@ -1261,8 +1261,8 @@ Forward: AF3 Alg. 23; each part returns its residual output (stream in, stream o
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
-TokenDiTChai1(d_single: int = 768, d_cond: int = 384, d_pair: int = 256, n_head: int = 16, n: int = 2, adaln_eps: float = 0.1, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+TokenDiTChai1(d_single: int = 768, d_cond: int = 384, d_pair: int = 256, n_head: int = 16, n: int = 2, *, adaln_eps: float = 0.1, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 Chai-1's token DiT block: the parallel schedule, the identity AdaLN `(1 + W_s s) LN(a) + W_b s` in both parts
@@ -1276,8 +1276,8 @@ Forward: AF3 Alg. 23; each part returns its residual output (stream in, stream o
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-TokenDiTMiniWorld(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+TokenDiTMiniWorld(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, *, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 MiniWorld's token DiT block: `TokenDiTProtenix` with the per-head q / k RMSNorm (`attention.norm_query` /
@@ -1290,8 +1290,8 @@ Forward: AF3 Alg. 23; each part returns its residual output (stream in, stream o
 Backends: `pytorch`, `cuda`, `triton`. Version: 3.
 
 ```python
-TokenDiTMiniWorldBiasOnly(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, d_head: int | None = None, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor | None = None, mask: torch.Tensor | None = None, bias: torch.Tensor | None = None)
+TokenDiTMiniWorldBiasOnly(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, *, d_head: int | None = None, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor | None = None, mask: torch.Tensor | None = None, *, bias: torch.Tensor | None = None)
 ```
 
 MiniWorld's bias-only token DiT block: AF3 Alg. 23 with the attention's query-key half removed:
@@ -1314,8 +1314,8 @@ Forward: Each part returns its residual output (stream in, stream out). `bias`: 
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
-TokenDiTProtenix(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+TokenDiTProtenix(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, *, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 AF3 Alg. 23 in the engine layout: pair-bias attention, then the conditioned transition:
@@ -1344,8 +1344,8 @@ Forward: AF3 Alg. 23; each part returns its residual output (stream in, stream o
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
-TokenDiTRoseTTAFold3(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+TokenDiTRoseTTAFold3(d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, *, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 RoseTTAFold3's token DiT block (`af3_diffusion_transformer.py`): the parallel schedule `a + dA(a) + dT(a)`
@@ -1357,8 +1357,8 @@ Forward: AF3 Alg. 23; each part returns its residual output (stream in, stream o
 ## TokenDiTStack
 
 ```python
-TokenDiTStack(model: str, n_blocks: int, d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, backend: str = 'pytorch', **block_kwargs: Any)
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, extra_pair_bias: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None)
+TokenDiTStack(model: str, n_blocks: int, d_single: int = 768, d_cond: int = 384, d_pair: int = 128, n_head: int = 16, n: int = 2, *, backend: str = 'pytorch', **block_kwargs: Any)
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, extra_pair_bias: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None)
 ```
 
 `n_blocks` `TokenDiT(model, ...)` blocks run in order.
@@ -1372,7 +1372,7 @@ has not). Every block reads the same `pair` / `cond` / `mask` objects (its pair 
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-TokenPairInit(r_max: int = 32, s_max: int = 2, backend: str = 'pytorch')
+TokenPairInit(*, r_max: int = 32, s_max: int = 2, backend: str = 'pytorch')
 forward(left, right, asym_id, residue_idx, token_idx, entity_id, sym_id, bond)
 ```
 
@@ -1410,7 +1410,7 @@ backend : str
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 2.
 
 ```python
-Transition(d_hidden: int = 128, n: int = 4, master_weights: bool = False, backend: str = 'pytorch')
+Transition(d_hidden: int = 128, n: int = 4, master_weights: bool = False, *, backend: str = 'pytorch')
 forward(x: torch.Tensor)
 ```
 
@@ -1455,7 +1455,7 @@ Forward: ALWAYS returns the residual output `y = x + transition(x)` (the residua
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
-TriangleAttention(d_pair: int = 128, n_head: int = 4, d_hidden: int | None = None, starting: bool = True, use_self_attention: bool = True, use_qk_norm: bool = False, p_drop: float = 0.25, master_weights: bool = False, model: str | None = None, backend: str = 'pytorch')
+TriangleAttention(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, use_self_attention: bool = True, use_qk_norm: bool = False, p_drop: float = 0.25, master_weights: bool = False, model: str | None = None, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
 ```
 
@@ -1502,7 +1502,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
-TriangleAttentionAF3(d_pair: int = 128, n_head: int = 4, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+TriangleAttentionAF3(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
 ```
 
@@ -1519,7 +1519,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
-TriangleAttentionChai1(d_pair: int = 128, n_head: int = 4, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+TriangleAttentionChai1(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
 ```
 
@@ -1535,7 +1535,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
-TriangleAttentionChai1Confidence(d_pair: int = 128, n_head: int = 4, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+TriangleAttentionChai1Confidence(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
 ```
 
@@ -1551,7 +1551,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
-TriangleAttentionRF3(d_pair: int = 128, n_head: int = 4, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+TriangleAttentionRF3(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
 ```
 
@@ -1572,7 +1572,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 1.
 
 ```python
-TriangleMultiplication(d_pair: int = 128, d_hidden: int | None = None, outgoing: bool = True, p_drop: float = 0.25, master_weights: bool = False, model: str | None = None, backend: str = 'pytorch')
+TriangleMultiplication(d_pair: int = 128, *, d_hidden: int | None = None, outgoing: bool = True, p_drop: float = 0.25, master_weights: bool = False, model: str | None = None, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None)
 ```
 
@@ -1614,7 +1614,7 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
 
 ```python
-TriangleMultiplicationRF3(d_pair: int = 128, d_hidden: int | None = None, outgoing: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+TriangleMultiplicationRF3(d_pair: int = 128, *, d_hidden: int | None = None, outgoing: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
 forward(pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None)
 ```
 
@@ -1631,8 +1631,8 @@ Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the 
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-UngatedAugmentedAttention(d_single: int, d_cond: int, d_pair: int, n_head: int, backend: str = 'pytorch')
-forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
+UngatedAugmentedAttention(d_single: int, d_cond: int, d_pair: int, n_head: int, *, backend: str = 'pytorch')
+forward(single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None, *, compute_dtype: torch.dtype | None = None, extra_pair_bias: torch.Tensor | None = None)
 ```
 
 Chai-1's DiT attention: `AugmentedAttentionPairBias` without the gating query (no `to_gate`): `W_o out`.
@@ -1644,7 +1644,7 @@ Forward: `single` `[A, B, L, d_single]`, `cond` `[A, B, L, d_cond]`, `pair` `[B,
 Backends: `pytorch`, `triton`. Version: 1.
 
 ```python
-UpGatedConditionedTransition(d_hidden: int = 128, d_cond: int = 128, n: int = 2, dtype: torch.dtype = torch.float32, backend: str = 'pytorch')
+UpGatedConditionedTransition(d_hidden: int = 128, d_cond: int = 128, n: int = 2, dtype: torch.dtype = torch.float32, *, backend: str = 'pytorch')
 forward(x: torch.Tensor, cond: torch.Tensor)
 ```
 
@@ -1662,8 +1662,8 @@ Forward: ALWAYS returns the residual output `x + delta(x, cond)` (the residual i
 Backends: `pytorch`, `triton`, `cuda`. Version: 1.
 
 ```python
-ProteinMPNN(config: ProteinMPNNConfig | None = None, backend: str = 'pytorch')
-forward(backbone: torch.Tensor, sequence: torch.Tensor, residue_mask: torch.Tensor, residue_index: torch.Tensor, chain_index: torch.Tensor, decoding_order: torch.Tensor, patch_index: torch.Tensor, segment_lengths: torch.Tensor | None = None, fixed_decoding_order_length: int | torch.Tensor = 0, checkpoint_layers: bool = False, return_log_prob: bool = False)
+ProteinMPNN(config: ProteinMPNNConfig | None = None, *, backend: str = 'pytorch')
+forward(backbone: torch.Tensor, sequence: torch.Tensor, residue_mask: torch.Tensor, residue_index: torch.Tensor, chain_index: torch.Tensor, decoding_order: torch.Tensor, patch_index: torch.Tensor, segment_lengths: torch.Tensor | None = None, *, fixed_decoding_order_length: int | torch.Tensor = 0, checkpoint_layers: bool = False, return_log_prob: bool = False)
 ```
 
 ProteinMPNN preserving the frozen reference mathematics.

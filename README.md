@@ -79,7 +79,9 @@ Mixed precision as the models run it (`master` in the requirements): fp32 parame
 | `engine-fp8` | opt-in: the `cuda` backend with the FP8 (e4m3) inference routes on; the default stays bf16 / fp16 ([docs/fp8.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/fp8.md)) | none: outside the judge |
 
 A call outside a backend's range raises `BackendUnsupported` with the reason; it is never run by another backend. A kernel that fails
-to build raises `KernelBuildError`; there is no silent fallback anywhere. Which classes have which backends: the `backends` tuple of
+to build raises `KernelBuildError`; no backend you select is silently replaced. (One internal fusion is optional by design:
+`PairformerBlock`'s fused sum of its parallel updates runs only where its kernel's range allows and otherwise the block's own
+reference statements, with the same math; [docs/modules.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/modules.md).) Which classes have which backends: the `backends` tuple of
 each class ([docs/modules.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/modules.md)).
 
 ## Modules and the models that use them
