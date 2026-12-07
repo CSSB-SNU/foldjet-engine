@@ -759,3 +759,9 @@ layernorm_linear_fwd,layernorm_linear,TriangleAttention,forward,1
 layernorm_fwd_recompute,layernorm_linear,TriangleAttention,backward,1
 gated_projection_gate_gemm,bias_only_attention,TriangleAttention,forward,1
 gated_projection_bwd_dx,bias_only_attention,TriangleAttention,backward,1
+mpnn_transition_fwd,mpnn_transition,ProteinMPNN,forward,1
+mpnn_transition_bwd,mpnn_transition,ProteinMPNN,backward,1
+mpnn_edge_input_fwd,mpnn_edge_input,ProteinMPNN,forward,1
+mpnn_edge_input_bwd,mpnn_edge_input,ProteinMPNN,backward,1
+mpnn_output_fwd,mpnn_output,ProteinMPNN,forward,1
+mpnn_output_bwd,mpnn_output,ProteinMPNN,backward,1
