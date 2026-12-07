@@ -122,7 +122,7 @@ class RelativePositionEmbedding(BackendModule):
 class BackboneFeatures(BackendModule):
     """KNN-first geometric features with O(B*L*K) atom-pair work: the backbone -> the neighbour graph (:class:`NeighborGraph`).
 
-    ``"triton"``: the KNN (exact top-k selection of the masked CA distances, one Triton kernel up to 4096 residues; ties: lowest index first)
+    ``"triton"``: the KNN (exact top-k selection of the masked CA distances, one Triton kernel up to 4096 residues, a chunked two-kernel route beyond it on cards whose tables carry it (``knn_chunked``), else the ranking matrix and ATen's ``topk``; ties: lowest index first)
     and, after the neighbour indices, ONE fused kernel family (``kernels/mpnn_edge_features``) per edge tile: the 25 atom-pair
     distances, the 16-centre radial basis, the 416 -> 128 projection (the relative-position block as a gather of the precomputed
     ``(embedding + bias) @ W[:, :16].T`` rows), the LayerNorm and the edge-mask zeroing, with a backward (coordinate gradient included) that recomputes the radial basis for the weight gradient
@@ -212,6 +212,17 @@ class BackboneFeatures(BackendModule):
         k = min(self.k_neighbors, length)
         if length <= MAX_SELECT_LENGTH and 16 <= length:
             neighbor_indices = knn_select_op(alpha_carbon.contiguous(), mask, segment, has_segment, k)
+            edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
+            return neighbor_indices, edge_mask
+        from foldjet_engine.kernels.mpnn_edge_features.triton.knn_chunked import (
+            MAX_CHUNKED_LENGTH,
+            SLOTS,
+            knn_select_chunked_op,
+            tuned_for_this_card,
+        )
+
+        if length <= MAX_CHUNKED_LENGTH and k <= SLOTS and tuned_for_this_card():
+            neighbor_indices = knn_select_chunked_op(alpha_carbon.contiguous(), mask, segment, has_segment, k)
             edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
             return neighbor_indices, edge_mask
         adjusted = adjusted_distances_op(alpha_carbon.contiguous(), mask, segment, has_segment)

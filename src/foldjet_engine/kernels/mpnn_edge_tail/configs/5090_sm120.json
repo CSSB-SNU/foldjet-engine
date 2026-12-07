@@ -153,6 +153,26 @@
     {"kwargs": {"BLOCK_M1": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.02176}
    ]
   },
+  "mpnn_edge_tail_fwd_fused_nosave_triton": {
+   "bfloat16+float32|M=147456,NEIGHBORS=48": [
+    {"kwargs": {"BLOCK_M1": 64, "TILES": 1}, "num_warps": 8, "num_stages": 1, "ms": 0.0}
+   ],
+   "bfloat16+float32|M=16384,NEIGHBORS=48": [
+    {"kwargs": {"BLOCK_M1": 64, "TILES": 1}, "num_warps": 8, "num_stages": 1, "ms": 0.0}
+   ],
+   "bfloat16+float32|M=262144,NEIGHBORS=48": [
+    {"kwargs": {"BLOCK_M1": 64, "TILES": 1}, "num_warps": 8, "num_stages": 1, "ms": 0.0}
+   ],
+   "bfloat16+float32|M=4096,NEIGHBORS=48": [
+    {"kwargs": {"BLOCK_M1": 64, "TILES": 1}, "num_warps": 8, "num_stages": 1, "ms": 0.0}
+   ],
+   "bfloat16+float32|M=65536,NEIGHBORS=48": [
+    {"kwargs": {"BLOCK_M1": 64, "TILES": 1}, "num_warps": 8, "num_stages": 1, "ms": 0.0}
+   ],
+   "bfloat16+float32|M=8192,NEIGHBORS=48": [
+    {"kwargs": {"BLOCK_M1": 64, "TILES": 1}, "num_warps": 8, "num_stages": 1, "ms": 0.0}
+   ]
+  },
   "mpnn_edge_tail_fwd_gemm_b2b_saveact_triton": {
    "bfloat16+float32|M=147456": [
     {"kwargs": {"BLOCK_K": 64, "BLOCK_M1": 64, "BLOCK_N": 64, "GROUP_M": 1}, "num_warps": 8, "num_stages": 3, "ms": 0.104416},
