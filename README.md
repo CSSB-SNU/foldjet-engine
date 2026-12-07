@@ -164,7 +164,6 @@ tools/check.sh                                                      # the gate: 
 | `tests/` | `cpu/` (anywhere) and `gpu/` (per card) pytest suites |
 | `tools/` | the gate, the Slurm judge cycle, benchmark helpers ([README](tools/README.md)) |
 | `third_party/` | pins and fetch scripts of the external baselines (upstream trees are not in git) ([README](third_party/README.md)) |
-| `legacy/b200/` | B200 code removed by the 2.5.0 redesign, kept for reference; not imported |
 | `licenses/` | third-party licence texts and notices |
 
 ## License

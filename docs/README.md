@@ -81,7 +81,6 @@ The RTX 5090 and A100 have no separate note folders: the A100 paths are named in
 | [../src/foldjet_engine/requirements/README.md](../src/foldjet_engine/requirements/README.md) | the rules of the requirement tables |
 | [../third_party/README.md](../third_party/README.md) | the external baselines (fetch scripts and pins; upstream trees not in git) |
 | [../licenses/THIRD_PARTY_NOTICES.md](../licenses/THIRD_PARTY_NOTICES.md) | licences and per-file attributions |
-| `../legacy/b200/` | B200 code removed by the 2.5.0 redesign, restored for reference; not imported |
 
 The documentation from before the 2.5.0 redesign (dispatch, autotune, registry, pass tokens, other GPUs, dated records) described
 systems that no longer exist; it is in git history (`git show 65f37dc3c^:docs/...`, the parent of the commit that removed it). Source

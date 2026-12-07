@@ -164,7 +164,6 @@ benchmarks/<card>/                       generated speed figures and tables (h10
 tools/                                   check.sh (the gate), slurm/cycle.sh (one judge cycle), bench/ and fp8_train/ helpers (tools/README.md)
 tests/cpu, tests/gpu                     pytest suites (CPU anywhere; GPU per card)
 third_party/                             metadata and fetch scripts of the external baselines (upstream trees not in git)
-legacy/b200/                             pre-2.5.0 B200 code, kept for reference (not imported)
 src/miniworld_engine/                    the pre-1.0.0 import name: an alias of foldjet_engine that warns
 third_party/anthropic/                   UPSTREAM.json / INVENTORY.md of the Anthropic release; the release itself goes in upstream/ (not in git)
 src/foldjet_engine/
