@@ -41,7 +41,7 @@ Every target shape of every class (the requirement tables) has a current accurac
 ```python
 import torch
 from foldjet_engine.modules import TriangleMultiplication
-from foldjet_engine.modules.primitives import BackendUnsupported
+from foldjet_engine.modules import BackendUnsupported
 
 ref = TriangleMultiplication(128).cuda().eval()              # backend="pytorch": the reference (same math, eager)
 tri = TriangleMultiplication(128, backend="cuda").cuda().eval()

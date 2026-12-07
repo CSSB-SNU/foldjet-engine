@@ -29,7 +29,7 @@ dependencies = [
   "scipy",          # modules/primitives.py: truncated-normal parameter init
   "pydantic",       # modules/atom_dit.py: SWA atom block configs
   "pyyaml",         # measure/config.py: measurement configs
-  "cuda-bindings",  # kernels/trimul_inproj/cuda: the H100 TriMul driver API
+  "cuda-bindings",  # kernels/trimul_inproj/cuda: the H100 TriMul driver API (torch 2.13 cu129 already pins it to 12.x: >=12.9.4,<13)
   "ninja",          # torch.utils.cpp_extension: every JIT build of a CUDA kernel (A100, or a Python / torch without prebuilt kernels)
   # The prebuilt H100 (sm90), A100 (sm80), RTX 5090 (sm120) and B200 (sm100, two wheels) kernels (CUDA 12.9 / torch 2.13 / CPython 3.12), all installed into
   # foldjet_engine/_prebuilt/ (content-keyed paths; the few arch-independent artifacts, multi-arch fatbins / host-only glue, share a

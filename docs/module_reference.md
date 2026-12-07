@@ -69,6 +69,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`TriangleMultiplicationRF3`](#trianglemultiplicationrf3) | `pytorch`, `anthropic`, `cuda`, `triton` | RoseTTAFold3's triangle multiplicative update: `TriangleMultiplication` with the contraction multiplied by `1 / (number of unmasked residues)` of its sample (`1 / L` without a mask, `inverse_length`) before `ln_out`. |
 | [`UngatedAugmentedAttention`](#ungatedaugmentedattention) | `pytorch`, `triton` | Chai-1's DiT attention: `AugmentedAttentionPairBias` without the gating query (no `to_gate`): `W_o out`. |
 | [`UpGatedConditionedTransition`](#upgatedconditionedtransition) | `pytorch`, `triton` | Boltz-2's conditioned transition: `ConditionedTransition` whose SwiGLU hidden is gated once more by a third projection of the normalised input (`up`, no bias): |
+| [`ProteinMPNN`](#proteinmpnn) | `pytorch`, `triton`, `cuda` | ProteinMPNN preserving the frozen reference mathematics. |
 
 ## AdaptiveLayerNorm
 
@@ -1655,3 +1656,35 @@ hidden = silu(W_a h) * (W_b h) * (W_u h)
 ```
 
 Forward: ALWAYS returns the residual output `x + delta(x, cond)` (the residual is this module's own input). A caller that composes the update some other way (a magnitude-preserving sum, a released checkpoint's own residual) takes `delta`.
+
+## ProteinMPNN
+
+Backends: `pytorch`, `triton`, `cuda`. Version: 1.
+
+```python
+ProteinMPNN(config: ProteinMPNNConfig | None = None, backend: str = 'pytorch')
+forward(backbone: torch.Tensor, sequence: torch.Tensor, residue_mask: torch.Tensor, residue_index: torch.Tensor, chain_index: torch.Tensor, decoding_order: torch.Tensor, patch_index: torch.Tensor, segment_lengths: torch.Tensor | None = None, fixed_decoding_order_length: int | torch.Tensor = 0, checkpoint_layers: bool = False, return_log_prob: bool = False)
+```
+
+ProteinMPNN preserving the frozen reference mathematics.
+
+No `"anthropic"` backend: the release's proteinmpnn/ kit binds no kernel for the model's math (it drives the stock dauparas package in
+fp32 under no_grad, neighbour scale 30 where this module divides by `k_neighbors`; its one Triton kernel is the sampler's multinomial
+draw), and cuEquivariance has no message-passing op.
+
+`"triton"`: the composition with every child that has a `"triton"` backend set to it. Features: the relative-position embedding
+(`RelativePositionEmbedding`, its bucket-reduction backward). Encoder layers
+(`EncoderLayer`): the fused node-message and edge-tail kernels (`config.fused_encoder`,
+the default), or the unfused children -- the node message on the message-reduction kernels, the edge message on the edge-MLP kernels
+with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: the node messages on the message-reduction kernels.
+`config.replay_in_backward` picks the recompute kernels over the saved-activation ones in training. Packed projections,
+transitions, the other norms and the output projection are the PyTorch statements. Each child states its range (bf16, widths 128,
+48 neighbours) and raises `BackendUnsupported` outside it.
+
+`"cuda"` (A100; RTX 5090 and B200 as sm_120a / sm_100a builds of the same sources): the same composition with the children's
+`"cuda"` backends, the sm_80 kernels of `kernels/mpnn_*/cuda/sm80` (`kernels/integrations/mpnn_msg_sm80.py`: the hidden-message
+reduction, the fused node message, the relative-position backward; `mpnn_edge_sm80.py`: the fused edge tail, the edge MLP, the edge
+LayerNorm backward, the packed-mask dropout). Other cards have no hand-written CUDA of these families (the H100 runs the Triton
+kernels), so the backend refuses there.
+
+Forward: Logits `[B, output_vocabulary, L]` (or log-probabilities `[B, L, output_vocabulary]` with `return_log_prob`).

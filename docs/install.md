@@ -50,7 +50,7 @@ Python versions, the CUTLASS / MathDx release; `kernels/_codegraph.py`). An arti
 
 A key found in neither is compiled on first use into the JIT cache, under a file lock (one process builds, the others wait). Each build
 prints one line when it starts and one when it ends (`[foldjet-engine build] ...`); a run that prints nothing reused every artifact.
-A build failure raises `foldjet_engine.kernels._nvcc.KernelBuildError`; nothing falls back to another backend silently.
+A build failure raises `KernelBuildError` (`from foldjet_engine.modules import KernelBuildError`, like `BackendUnsupported`); nothing falls back to another backend silently.
 
 What that means in practice:
 

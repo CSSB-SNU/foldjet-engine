@@ -90,7 +90,10 @@ def render() -> str:
     from foldjet_engine.modules.primitives import BackendModule
 
     names = sorted(modules.__all__, key=str.lower)
-    classes = [(n, getattr(modules, n)) for n in names if inspect.isclass(getattr(modules, n, None))]
+    classes = [(n, c) for n in names if inspect.isclass(c := getattr(modules, n, None)) and not issubclass(c, BaseException)]
+    from foldjet_engine.modules import mpnn
+
+    classes.append(("ProteinMPNN", mpnn.ProteinMPNN))  # its own subpackage: foldjet_engine.modules.mpnn
     rows, sections = [], []
     for name, cls in classes:
         backend = issubclass(cls, BackendModule)

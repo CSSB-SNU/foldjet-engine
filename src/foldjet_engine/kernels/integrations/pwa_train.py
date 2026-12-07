@@ -26,6 +26,7 @@ module's row-broadcast dropout on the update are applied inside the kernel: the 
 
 from __future__ import annotations
 
+import warnings
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, cast
@@ -38,6 +39,10 @@ from foldjet_engine.kernels import _cast_cuda
 from foldjet_engine.kernels._wide import needs_wide, wide
 from foldjet_engine.kernels.integrations import pwa_fp8_train as _f8t
 from foldjet_engine.kernels.integrations import pwa_wide as _wide
+
+# The six csrc kernels below print their occupancy once per process ("<kernel><...>: N B smem -> k blocks/SM") through
+# TORCH_WARN, a developer diagnostic. Silenced here rather than in the .cu files: editing those re-keys their prebuilt artifacts.
+warnings.filterwarnings("ignore", message=r"(ln_vg|dgv_bwd|pwa_ctr|pwa_fwd2|pwa_fwd3|pwa_glue3)_kernel<.* blocks/SM", category=UserWarning)
 
 H, C, D, DZ = 8, 32, 64, 128
 HC = H * C

@@ -53,7 +53,7 @@ External backends are connected as they are: they state in `_supports_<name>` wh
 
 A `cuda` backend picks the card's path from the input tensor's device capability inside `_supports_cuda` / `_forward_cuda`
 (see [architecture.md](architecture.md#how-a-call-reaches-the-cards-kernels)). A kernel that fails to build or load raises
-`kernels._nvcc.KernelBuildError`; it is an error, never a reason to run another kernel or backend.
+`KernelBuildError` (`from foldjet_engine.modules import KernelBuildError`); it is an error, never a reason to run another kernel or backend.
 
 Which classes have which backends is the `backends` tuple of each class; the per-family H100 notes in [h100/](README.md#h100-design-notes-h100)
 describe the `cuda` / `triton` ranges.

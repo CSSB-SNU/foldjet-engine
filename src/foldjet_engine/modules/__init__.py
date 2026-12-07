@@ -29,6 +29,7 @@ One file per op family; a folder only where a family needs several files:
     init.py        apply_init / describe_init: parameter initialisation from presets (init_presets/*.yaml) and config (docs/init.md)
 """
 
+from foldjet_engine.kernels._nvcc import KernelBuildError
 from foldjet_engine.modules.atom_dit import (
     AtomDiT,
     AtomDiTBoltz2,
@@ -56,7 +57,7 @@ from foldjet_engine.modules.msa import MSAPairWeightedAveraging, OuterProduct, O
 from foldjet_engine.modules.norm import AdaptiveLayerNorm, AdaptiveRMSNorm, IdentityAdaptiveLayerNorm, LayerNorm, RMSNorm
 from foldjet_engine.modules.pair_embed import PairEmbedAdaLN, PairEmbedCA, PairEmbedGeom
 from foldjet_engine.modules.pairformer import Pairformer, PairformerBlock, PairformerConfig
-from foldjet_engine.modules.primitives import BackendModule, Dropout, Linear, MasterWeights, MPLinear
+from foldjet_engine.modules.primitives import BackendModule, BackendUnsupported, Dropout, Linear, MasterWeights, MPLinear
 from foldjet_engine.modules.residual import ParallelResidual, parallel_residual
 from foldjet_engine.modules.sampler_ops import AlignEuler, AugmentNoise, PoolAtoms
 from foldjet_engine.modules.smooth_lddt import SmoothLddtLoss
@@ -101,6 +102,7 @@ __all__ = [
     "AugmentNoise",
     "AugmentedAttentionPairBias",
     "BackendModule",
+    "BackendUnsupported",
     "BiasOnlyAttention",
     "BidirectionalTriangleAttention",
     "BidirectionalTriangleMultiplication",
@@ -109,6 +111,7 @@ __all__ = [
     "FlatQKNormAugmentedAttention",
     "IdentityAdaptiveLayerNorm",
     "InputFeatureEmbedder",
+    "KernelBuildError",
     "LayerNorm",
     "Linear",
     "MPLinear",
