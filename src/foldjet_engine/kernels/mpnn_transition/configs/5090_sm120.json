@@ -273,8 +273,8 @@
     {"kwargs": {"BLOCK_M": 32, "CHUNK": 128}, "num_warps": 4, "num_stages": 1, "ms": 0.026528}
    ],
    "float32|M=4096|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
+    {"kwargs": {"BLOCK_M": 32, "CHUNK": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"BLOCK_M": 32, "CHUNK": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.02688},
-    {"kwargs": {"BLOCK_M": 32, "CHUNK": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.028704},
     {"kwargs": {"BLOCK_M": 32, "CHUNK": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.02934},
     {"kwargs": {"BLOCK_M": 32, "CHUNK": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.030696}
    ],
@@ -345,8 +345,8 @@
     {"kwargs": {"BLOCK_M": 32, "CHUNK": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.034956}
    ],
    "float32|M=8192|DROPOUT=0,HAS_MASK=1,SAVE=0,UPDATE=1": [
+    {"kwargs": {"BLOCK_M": 64, "CHUNK": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"BLOCK_M": 64, "CHUNK": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.032768},
-    {"kwargs": {"BLOCK_M": 64, "CHUNK": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.03282},
     {"kwargs": {"BLOCK_M": 64, "CHUNK": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.035232},
     {"kwargs": {"BLOCK_M": 64, "CHUNK": 32}, "num_warps": 8, "num_stages": 2, "ms": 0.038928}
    ],

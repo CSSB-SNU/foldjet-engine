@@ -5,6 +5,7 @@
  "ops": {
   "mpnn_node_message_fwd_gemm_triton": {
    "bfloat16+float32|M=1024,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 8}, "num_warps": 16, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.085824},
     {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.124928},
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 0.708576}
@@ -16,6 +17,7 @@
     {"kwargs": {"GROUPS": 8}, "num_warps": 4, "num_stages": 1, "ms": 0.069952}
    ],
    "bfloat16+float32|M=128,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 1}, "num_warps": 16, "num_stages": 2, "ms": 0.0},
     {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.020448},
     {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.11264},
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 0.70656}
@@ -33,6 +35,7 @@
     {"kwargs": {"GROUPS": 2}, "num_warps": 8, "num_stages": 1, "ms": 1.426432}
    ],
    "bfloat16+float32|M=2048,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 8}, "num_warps": 16, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.129024},
     {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.147456},
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 0.697328}
@@ -44,6 +47,7 @@
     {"kwargs": {"GROUPS": 4}, "num_warps": 8, "num_stages": 1, "ms": 0.116704}
    ],
    "bfloat16+float32|M=256,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 2}, "num_warps": 16, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.03072},
     {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.100352},
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 0.649248}
@@ -65,6 +69,7 @@
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 1.010688}
    ],
    "bfloat16+float32|M=4096,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 4}, "num_warps": 16, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.23344},
     {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.256},
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 1.28512}
@@ -76,6 +81,7 @@
     {"kwargs": {"GROUPS": 8}, "num_warps": 4, "num_stages": 1, "ms": 0.30704}
    ],
    "bfloat16+float32|M=512,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 4}, "num_warps": 8, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.047104},
     {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.100352},
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 0.647168}
@@ -98,6 +104,7 @@
     {"kwargs": {"GROUPS": 1}, "num_warps": 8, "num_stages": 1, "ms": 0.06144}
    ],
    "bfloat16+float32|M=8192,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 4}, "num_warps": 16, "num_stages": 1, "ms": 0.0},
     {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.442368},
     {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.493568},
     {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 2.389024}

@@ -263,9 +263,9 @@
     {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.049152}
    ],
    "bfloat16+float32|M=4096,NEIGHBORS=48|SAVE=0": [
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.0},
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.17826},
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.181972},
-    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.182824},
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 3, "ms": 0.183692}
    ],
    "bfloat16+float32|M=4096,NEIGHBORS=48|SAVE=1": [
