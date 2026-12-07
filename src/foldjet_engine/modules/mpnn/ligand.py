@@ -12,6 +12,7 @@ Each module is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_f
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -188,6 +189,12 @@ class PackedContextProjection(BackendModule, nn.Linear):
         return node + F.linear(edge_features, weight[:, self.node_width :])
 
 
+#: Backward of the ligand kernels: the Triton kernels (True) or the PyTorch recompute under autograd (False; the A/B reference).
+_BACKWARD_KERNELS = os.environ.get("FOLDJET_LIGAND_BACKWARD", "triton") != "pytorch"
+#: Which ligand kernels run at all (the A/B switch of the step benchmark): a subset of {"message", "pair", "node"}.
+_KERNELS = set(os.environ.get("FOLDJET_LIGAND_KERNELS", "message,pair,node").split(","))
+
+
 def _autocast_bf16() -> bool:
     return torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
 
@@ -214,6 +221,11 @@ class _LigandMessageReduce(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x1, x2, base, mask, w1, w2, b2 = ctx.saved_tensors
+        if _BACKWARD_KERNELS:
+            from foldjet_engine.kernels.mpnn_ligand_message.triton import ligand_message_backward
+
+            dx1, dx2, dbase, dw1, dw2, db2 = ligand_message_backward(x1, x2, base, mask, w1, w2, b2, grad, ctx.scale)
+            return dx1, dx2, dbase, None, dw1.to(w1.dtype), dw2.to(w2.dtype), db2.to(b2.dtype), None
         wanted = [i for i in (0, 1, 2, 4, 5, 6) if ctx.needs_input_grad[i]]
         inputs = [x1, x2, base, mask, w1, w2, b2]
         with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=ctx.autocast):
@@ -248,6 +260,11 @@ class _LigandPairFeatures(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         coordinates, *params = ctx.saved_tensors
+        if _BACKWARD_KERNELS:
+            from foldjet_engine.kernels.mpnn_ligand_pair.triton import ligand_pair_features_backward
+
+            dw_pair, dgamma, dbeta, dw_y, db_y = ligand_pair_features_backward(coordinates, *params[:3], params[3], grad, ctx.eps)
+            return None, dw_pair.to(params[0].dtype), dgamma.to(params[1].dtype), dbeta.to(params[2].dtype), dw_y.to(params[3].dtype), db_y.to(params[4].dtype), None
         wanted = [i for i in range(1, 6) if ctx.needs_input_grad[i]]
         with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=ctx.autocast):
             leaves = [t.detach().requires_grad_(True) for t in params]
@@ -362,6 +379,8 @@ class LigandMessageLayer(BackendModule):
     def _forward_triton(self, node_states, edge_features, row_mask, edge_mask) -> torch.Tensor:
         from foldjet_engine.kernels.mpnn_transition.triton import residual_transition
 
+        if "message" not in _KERNELS:
+            return self._forward_pytorch(node_states, edge_features, row_mask, edge_mask)
         x1, x2 = edge_features if isinstance(edge_features, tuple) else (edge_features, None)
         message, transition = self.node_message, self.node_transition
         projection, hidden = message.input_projection, message.hidden_projection
@@ -492,10 +511,13 @@ class LigandMPNN(ProteinMPNN):
     ) -> torch.Tensor:
         """The ligand-context update of the encoder's node states: ``h + norm(V_C(context layers))``."""
         ligand = ligand or self._no_ligand(backbone)
+        if self.backend == "triton":  # the ligand kernels give parameter gradients only: coordinates, types and the mask are data (no coordinate gradient through the ligand features)
+            ligand = LigandContext(ligand.coordinates.detach(), ligand.types, ligand.mask.detach())
+            backbone = backbone.detach()
         dtype = encoder_nodes.dtype
         atom_mask = ligand.mask.to(dtype)
         pair_mask = atom_mask[:, :, :, None] * atom_mask[:, :, None, :]
-        if self.backend == "triton":
+        if self.backend == "triton" and "node" in _KERNELS:
             features = self.ligand_features
             type_table = features.type_lookup_table(features.type_projection)
             context_edges = _LigandNodeFeatures.apply(
@@ -511,7 +533,7 @@ class LigandMPNN(ProteinMPNN):
             context_edges = self.context_node_projection(residue_atom_features)  # W_v
             atom_nodes = self.atom_node_projection(atom_features)
         context_nodes = self.context_input_projection(encoder_nodes)  # W_c
-        if self.backend == "triton":  # the pair chain, its W_edges_y included, as one kernel
+        if self.backend == "triton" and "pair" in _KERNELS:  # the pair chain, its W_edges_y included, as one kernel
             features = self.ligand_features
             atom_pairs = _LigandPairFeatures.apply(
                 ligand.coordinates, features.pair_projection.weight, features.pair_norm.weight, features.pair_norm.bias,

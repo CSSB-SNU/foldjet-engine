@@ -1,14 +1,26 @@
 {
  "gpu": "NVIDIA GeForce RTX 5090 (sm120)",
  "source": "Pretuned by kernels/_pretune.py (PRETUNE_VERSION 1): every candidate timed at the launches the requirements reach (triton.testing.do_bench, L2 flushed, median), top 4 kept, fastest first. Keys not re-tuned: converted from the old autotune/data/<op>/*sm90*.json (git HEAD). Keys: '<dtypes>|<shape bucket>[|<flags>]'. Shape: M = row bucket, L = length bucket, other names = exact width axes.",
- "version": 6,
+ "version": 7,
  "ops": {
   "mpnn_decoder_preact_bwd_message_triton": {
+   "bfloat16+float32|M=1024,NEIGHBORS=32|NEED_DE=1": [
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.081664},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.091904},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.128768},
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.16768}
+   ],
    "bfloat16+float32|M=1024,NEIGHBORS=48|NEED_DE=1": [
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.084516},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.084624},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.085388},
     {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.098564}
+   ],
+   "bfloat16+float32|M=128,NEIGHBORS=32|NEED_DE=1": [
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.020224},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.028416},
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.036608},
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.040704}
    ],
    "bfloat16+float32|M=128,NEIGHBORS=48|NEED_DE=1": [
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.016356},
@@ -22,11 +34,23 @@
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 2.376396},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 3, "ms": 2.378196}
    ],
+   "bfloat16+float32|M=2048,NEIGHBORS=32|NEED_DE=1": [
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.145152},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.155392},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.220208},
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.294448}
+   ],
    "bfloat16+float32|M=2048,NEIGHBORS=48|NEED_DE=1": [
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.16966},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.169952},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.169968},
     {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.187844}
+   ],
+   "bfloat16+float32|M=256,NEIGHBORS=32|NEED_DE=1": [
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.030464},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.030464},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.0448},
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.061184}
    ],
    "bfloat16+float32|M=256,NEIGHBORS=48|NEED_DE=1": [
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.03072},
@@ -40,11 +64,23 @@
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.10048},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.102144}
    ],
+   "bfloat16+float32|M=4096,NEIGHBORS=32|NEED_DE=1": [
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.278272},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.288512},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.4032},
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.553056}
+   ],
    "bfloat16+float32|M=4096,NEIGHBORS=48|NEED_DE=1": [
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.325336},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.325852},
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.326144},
     {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.348684}
+   ],
+   "bfloat16+float32|M=512,NEIGHBORS=32|NEED_DE=1": [
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.048896},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.050944},
+    {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.07552},
+    {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.104544}
    ],
    "bfloat16+float32|M=512,NEIGHBORS=48|NEED_DE=1": [
     {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.050952},
@@ -192,9 +228,15 @@
   "mpnn_decoder_preact_fwd_gemm_gelu_reduce_triton": {
    "bfloat16+float32|M=1024,NEIGHBORS=32|SAVE=0": [
     {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.0512},
-    {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.059392},
-    {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.059392},
-    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.059424}
+    {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.057344},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.059392},
+    {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.059392}
+   ],
+   "bfloat16+float32|M=1024,NEIGHBORS=32|SAVE=1": [
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.0512},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.065536},
+    {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.065536},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.067584}
    ],
    "bfloat16+float32|M=1024,NEIGHBORS=48|SAVE=0": [
     {"kwargs": {"GROUPS": 8, "SUB": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.0553},
@@ -209,9 +251,15 @@
     {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.065536}
    ],
    "bfloat16+float32|M=128,NEIGHBORS=32|SAVE=0": [
-    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.018432},
-    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.018784},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.02048},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.02048},
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.022528},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.028672}
+   ],
+   "bfloat16+float32|M=128,NEIGHBORS=32|SAVE=1": [
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.022528},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.022528},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.024576},
     {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.026624}
    ],
    "bfloat16+float32|M=128,NEIGHBORS=48|SAVE=0": [
@@ -240,9 +288,15 @@
    ],
    "bfloat16+float32|M=2048,NEIGHBORS=32|SAVE=0": [
     {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.09216},
-    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.104416},
-    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.104448},
-    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.106176}
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.1024},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.103424},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.104448}
+   ],
+   "bfloat16+float32|M=2048,NEIGHBORS=32|SAVE=1": [
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.091104},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.11264},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.116736},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.118784}
    ],
    "bfloat16+float32|M=2048,NEIGHBORS=48|SAVE=0": [
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.112},
@@ -260,7 +314,13 @@
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.02048},
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.02048},
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.022528},
-    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.02832}
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.027648}
+   ],
+   "bfloat16+float32|M=256,NEIGHBORS=32|SAVE=1": [
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.022528},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.022528},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.024576},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.026624}
    ],
    "bfloat16+float32|M=256,NEIGHBORS=48|SAVE=0": [
     {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.018724},
@@ -290,7 +350,13 @@
     {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.157696},
     {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.180224},
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.182272},
-    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.183296}
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.18432}
+   ],
+   "bfloat16+float32|M=4096,NEIGHBORS=32|SAVE=1": [
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.155648},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.202752},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.2048},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.210944}
    ],
    "bfloat16+float32|M=4096,NEIGHBORS=48|SAVE=0": [
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.17826},
@@ -305,10 +371,16 @@
     {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.246984}
    ],
    "bfloat16+float32|M=512,NEIGHBORS=32|SAVE=0": [
-    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.0292},
-    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.0328},
-    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.034816},
-    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.036832}
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.028672},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.032768},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.032768},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.034816}
+   ],
+   "bfloat16+float32|M=512,NEIGHBORS=32|SAVE=1": [
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.028672},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.036864},
+    {"kwargs": {"GROUPS": 4, "SUB": 16}, "num_warps": 16, "num_stages": 1, "ms": 0.036896},
+    {"kwargs": {"GROUPS": 2, "SUB": 16}, "num_warps": 8, "num_stages": 1, "ms": 0.038912}
    ],
    "bfloat16+float32|M=512,NEIGHBORS=48|SAVE=0": [
     {"kwargs": {"GROUPS": 4, "SUB": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.033024},

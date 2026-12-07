@@ -788,3 +788,5 @@ mpnn_loss_bwd,mpnn_output,ProteinMPNN|LigandMPNN,backward,1
 mpnn_ligand_message_fwd,mpnn_ligand_message,LigandMPNN,forward,1
 mpnn_ligand_pair_features_fwd,mpnn_ligand_pair,LigandMPNN,forward,1
 mpnn_ligand_node_features_fwd,mpnn_ligand_node,LigandMPNN,forward,1
+mpnn_ligand_message_bwd,mpnn_ligand_message,LigandMPNN,backward,1
+mpnn_ligand_pair_features_bwd,mpnn_ligand_pair,LigandMPNN,backward,1

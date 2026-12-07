@@ -45,5 +45,26 @@
     {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 1},
     {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2},
     {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 3}
+  ],
+  "mpnn_ligand_pair_features_bwd_triton": [
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 4, "num_stages": 1},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 4, "num_stages": 2},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 4, "num_stages": 3},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 8, "num_stages": 1},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 8, "num_stages": 2},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 8, "num_stages": 3},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 3},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 3},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 4, "num_stages": 1},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 4, "num_stages": 2},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 4, "num_stages": 3},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3}
+
   ]
 }

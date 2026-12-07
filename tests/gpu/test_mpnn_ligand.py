@@ -162,3 +162,100 @@ def test_gradients_against_fp64(atoms, length):
         assert set(grads) == set(reference), "the same parameters receive gradients"
     for name, error in errors["triton"].items():
         assert error < max(2.0 * errors["pytorch"][name], 5e-2), (name, error, errors["pytorch"][name])
+
+
+def _relative_errors(grads, reference):
+    return {n: ((grads[n] - reference[n]).norm() / reference[n].norm().clamp_min(1e-12)).item() for n in reference}
+
+
+def _check_kernel_backward(run, reference, tensors, monkeypatch):
+    """``run(use_kernel)`` -> dict of gradients of the ligand Function; the kernel backward is no worse than twice the PyTorch bf16
+    recompute's error to the fp64 ``reference`` (plus the 5e-2 slack both bf16 paths share)."""
+    from foldjet_engine.modules.mpnn import ligand as lg
+
+    errors = {}
+    for kernel in (False, True):
+        monkeypatch.setattr(lg, "_BACKWARD_KERNELS", kernel)
+        grads = run()
+        assert set(grads) == set(reference)
+        errors[kernel] = _relative_errors(grads, reference)
+    for name, error in errors[True].items():
+        assert error < max(2.0 * errors[False][name], 5e-2), (name, error, errors[False][name])
+
+
+@pytest.mark.parametrize("context", [False, True])
+@pytest.mark.parametrize("atoms,groups", [(25, 40), (16, 33), (1, 50), (64, 9), (3, 77)])
+def test_message_backward_kernel(atoms, groups, context, monkeypatch):
+    """``_LigandMessageReduce`` (atom-pair layer: one edge tensor; context layer: two) gradients against fp64 autograd of the reference."""
+    from foldjet_engine.modules.mpnn import ligand as lg
+
+    g = torch.Generator(device="cuda")
+    g.manual_seed(1)
+    r = lambda *s, sc=0.5: sc * torch.randn(*s, device="cuda", generator=g)  # noqa: E731
+    edge_w = 384 if context else 256
+    values = dict(x1=r(groups, atoms, 128), base=r(groups, 128), w1=r(128, edge_w, sc=0.05), w2=r(128, 128, sc=0.05), b2=r(128))
+    if context:
+        values["x2"] = r(groups, atoms, 128)
+    mask = (torch.rand(groups, atoms, device="cuda", generator=g) < 0.8).float()
+    mask[:, 0] = 1.0
+    cotangent = r(groups, 128)
+    names = list(values)
+
+    def grads_of(function, dtype, autocast):
+        leaves = {n: v.to(dtype).clone().requires_grad_(True) for n, v in values.items()}
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            out = function(leaves)
+        (out.double() * cotangent.double()).sum().backward()
+        return {n: leaves[n].grad.double() for n in names}
+
+    reference = grads_of(
+        lambda t: lg._message_reduce_reference(t["x1"], t.get("x2"), t["base"], mask.double(), t["w1"], t["w2"], t["b2"], 30.0), torch.float64, False
+    )
+    reference["w1"][:, :128] = 0.0  # the node-side block's gradient is not the Function's (it enters through ``base``)
+    run = lambda: grads_of(  # noqa: E731
+        lambda t: lg._LigandMessageReduce.apply(t["x1"].bfloat16(), t.get("x2") if "x2" not in t else t["x2"].bfloat16(), t["base"], mask, t["w1"], t["w2"], t["b2"], 30.0),
+        torch.float32, True,
+    )
+    _check_kernel_backward(run, reference, names, monkeypatch)
+
+
+@pytest.mark.parametrize("atoms,residues", [(25, 12), (16, 20), (1, 30), (7, 15), (64, 3)])
+def test_pair_backward_kernel(atoms, residues, monkeypatch):
+    """``_LigandPairFeatures`` parameter gradients against fp64 autograd of the reference."""
+    from foldjet_engine.modules.mpnn import ligand as lg
+
+    g = torch.Generator(device="cuda")
+    g.manual_seed(2)
+    r = lambda *s, sc=0.5: sc * torch.randn(*s, device="cuda", generator=g)  # noqa: E731
+    coords = 4.0 * r(1, residues, atoms, 3)
+    values = dict(w_pair=r(128, 16, sc=0.3), gamma=1.0 + r(128, sc=0.1), beta=r(128, sc=0.1), w_y=r(128, 128, sc=0.05), b_y=r(128))
+    cotangent = r(1, residues, atoms, atoms, 128)
+
+    def grads_of(function, dtype, autocast):
+        leaves = {n: v.to(dtype).clone().requires_grad_(True) for n, v in values.items()}
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            out = function(leaves)
+        (out.double() * cotangent.double()).sum().backward()
+        return {n: leaves[n].grad.double() for n in values}
+
+    reference = grads_of(lambda t: lg._pair_features_reference(coords.double(), t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5), torch.float64, False)
+    run = lambda: grads_of(  # noqa: E731
+        lambda t: lg._LigandPairFeatures.apply(coords, t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5), torch.float32, True
+    )
+    _check_kernel_backward(run, reference, list(values), monkeypatch)
+
+
+def test_triton_train_step_with_grad_inputs():
+    """The measurers mark every floating input of a training step ``requires_grad``: the Triton backend still runs (the ligand features
+    give parameter gradients only; the coordinates and the mask are data) and the parameter gradients are finite."""
+    model = _random_model("triton").train()
+    inputs = _inputs(model, 80)
+    for value in inputs.values():
+        if torch.is_floating_point(value):
+            value.requires_grad_(True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert model.unsupported(**inputs) is None
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = model(**inputs, return_log_prob=True).float().mean()
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
