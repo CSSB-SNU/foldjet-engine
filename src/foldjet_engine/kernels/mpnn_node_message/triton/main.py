@@ -111,7 +111,7 @@ def _shape_key(groups: int, **axes: int) -> int:
     return both_key(groups, **axes)
 
 
-@configured("mpnn_node_message_fwd_gemm_triton", key=["shape_key", "SAVE_PREACT"], default=dict(GROUPS=16, num_warps=4, num_stages=2))
+@configured("mpnn_node_message_fwd_gemm_triton", key=["shape_key", "SAVE_PREACT"], default=dict(GROUPS=16, num_warps=4, num_stages=1))
 @triton.jit
 def _node_message_fwd_kernel(
     edge_ptr,
@@ -180,7 +180,7 @@ def _node_message_fwd_kernel(
 @configured(
     "mpnn_node_message_bwd_recompute_triton",
     key=["shape_key"],
-    default=dict(GROUPS=16, num_warps=4, num_stages=2),
+    default=dict(GROUPS=16, num_warps=4, num_stages=1),
     reset_to_zero=["grad_hidden_bias_ptr"],
 )
 @triton.jit
@@ -268,7 +268,7 @@ def _node_message_replay_kernel(
 @configured(
     "mpnn_node_message_bwd_dx_triton",
     key=["shape_key"],
-    default=dict(GROUPS=16, num_warps=4, num_stages=2),
+    default=dict(GROUPS=16, num_warps=4, num_stages=1),
     reset_to_zero=["grad_neighbor_ptr"],
 )
 @triton.jit
