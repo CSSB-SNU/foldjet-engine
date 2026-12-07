@@ -205,3 +205,33 @@ def test_triton_features_torch_compile():
         eager = features(*args).edge_features
         compiled = torch.compile(features, fullgraph=False)(*args).edge_features
     assert torch.allclose(compiled.float(), eager.float(), atol=2e-2, rtol=2e-2)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize(("batch", "length"), [(1, 1), (3, 5), (2, 300)])
+def test_backbone_atoms_kernel(batch, length, dtype):
+    from foldjet_engine.kernels.mpnn_edge_features.triton import backbone_atoms_op
+    from foldjet_engine.modules.mpnn.features import _virtual_cb
+
+    g = torch.Generator(device=dev).manual_seed(length)
+    backbone = (10 * torch.randn(batch, length, 4, 3, device=dev, generator=g)).to(dtype)
+    mask = (torch.rand(batch, length, device=dev, generator=g) > 0.3).float()
+    got = backbone_atoms_op(backbone, mask)
+    masked = backbone.double() * mask[:, :, None, None]
+    want = torch.cat((masked, _virtual_cb(masked).unsqueeze(2)), dim=2)
+    assert torch.equal(got[:, :, :4], masked.to(dtype))
+    tolerance = 1e-5 if dtype == torch.float32 else 8e-3
+    assert float((got.double() - want).abs().max() / want.abs().max().clamp_min(1)) <= tolerance
+
+
+@requires_cuda
+@pytest.mark.parametrize("train", [False, True], ids=["eval", "train"])
+@pytest.mark.parametrize(("length", "batch"), [(1, 1), (2, 3), (7, 1), (20, 2)])
+def test_short_chains_run(length, batch, train):
+    features, args = _make(length, batch, 0, False)
+    cot = torch.randn(batch, length, min(features.k_neighbors, length), 128, device=dev)
+    graph_p, grads_p = _run(features, args, "pytorch", train, True, cot)
+    graph_t, grads_t = _run(features, args, "triton", train, True, cot)
+    assert torch.isfinite(graph_t.edge_features).all() and graph_t.edge_features.shape == graph_p.edge_features.shape
+    assert all(torch.isfinite(g).all() for g in grads_t.values()) and grads_t.keys() == grads_p.keys()

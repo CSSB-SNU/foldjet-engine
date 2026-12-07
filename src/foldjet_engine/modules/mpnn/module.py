@@ -256,7 +256,9 @@ class ProteinMPNN(BackendModule):
     (:class:`~foldjet_engine.modules.mpnn.features.RelativePositionEmbedding`, its bucket-reduction backward). Encoder layers
     (:class:`~foldjet_engine.modules.mpnn.layers.EncoderLayer`): the fused node-message and edge-tail kernels (``config.fused_encoder``,
     the default), or the unfused children -- the node message on the message-reduction kernels, the edge message on the edge-MLP kernels
-    with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: the node messages on the message-reduction kernels.
+    with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: one fused message kernel family per
+    layer and the message update fused with the transition (``kernels/mpnn_decoder_preact``, ``kernels/mpnn_transition``); the decoding
+    masks and the sequence embedding's backward are kernels too.
     ``config.replay_in_backward`` picks the recompute kernels over the saved-activation ones in training. The residual transitions (with the residue mask: one fused kernel each,
     ``kernels/mpnn_transition``), the edge input projection with its mask (``kernels/mpnn_edge_input``) and the output projection with its
     log-softmax (``kernels/mpnn_output``) run Triton kernels; the packed projections and the other norms are the PyTorch statements. Each child states its range (bf16, widths 128,
@@ -271,7 +273,7 @@ class ProteinMPNN(BackendModule):
     # history: docs/version_history/modules.mpnn.module.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
-        "triton": 2,
+        "triton": 3,
         "cuda:5090_sm120": 1,
         "cuda:b200_sm100": 1,
     }
@@ -363,6 +365,49 @@ class ProteinMPNN(BackendModule):
             _training_messages=training_messages,
         )
 
+    def _sequence_features(self, sequence: torch.Tensor) -> torch.Tensor:
+        weight = self.sequence_embedding.weight
+        if self.backend != "triton" or not sequence.is_cuda or sequence.numel() == 0 or weight.shape[0] > 512 or weight.shape[1] > 128:
+            return self.sequence_embedding(sequence)
+        from foldjet_engine.kernels.mpnn_relative_position.triton import bucket_embed_op
+
+        return bucket_embed_op(sequence.contiguous(), weight)
+
+    def _decoding_masks(
+        self,
+        encoded: EncodedMPNN,
+        decoding_order: torch.Tensor,
+        patch_index: torch.Tensor,
+        fixed_decoding_order_length: int | torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        neighbor_indices, edge_mask = encoded.neighbor_indices, encoded.edge_mask
+        batch = decoding_order.shape[0]
+        if (
+            self.backend != "triton"
+            or not neighbor_indices.is_cuda
+            or edge_mask.shape != neighbor_indices.shape
+            or decoding_order.shape != patch_index.shape
+            or decoding_order.dtype != torch.int64
+            or patch_index.dtype != torch.int64
+        ):
+            return build_decoding_masks(
+                neighbor_indices, encoded.residue_mask, decoding_order, patch_index, fixed_decoding_order_length, edge_mask
+            )
+        from foldjet_engine.kernels.mpnn_decoder_preact.triton import decoding_masks_op
+
+        if isinstance(fixed_decoding_order_length, torch.Tensor):
+            fixed = fixed_decoding_order_length.to(device=neighbor_indices.device, dtype=torch.int64)
+            if fixed.ndim == 0:
+                fixed = fixed.expand(batch)
+            if fixed.shape != (batch,):
+                raise ValueError("fixed_decoding_order_length must be a scalar or have shape [batch]")
+            fixed = fixed.contiguous()
+        else:
+            fixed = torch.full((batch,), int(fixed_decoding_order_length), device=neighbor_indices.device, dtype=torch.int64)
+        return decoding_masks_op(
+            neighbor_indices.contiguous(), edge_mask.contiguous(), decoding_order.contiguous(), patch_index.contiguous(), fixed
+        )
+
     def score_sequence(
         self,
         encoded: EncodedMPNN,
@@ -382,10 +427,8 @@ class ProteinMPNN(BackendModule):
             raise ValueError("encoded backbone was created in a different model mode")
 
         edge_mask = encoded.edge_mask
-        sequence_features = self.sequence_embedding(sequence)
-        future_mask, past_mask = build_decoding_masks(
-            encoded.neighbor_indices, encoded.residue_mask, decoding_order, patch_index, fixed_decoding_order_length, edge_mask
-        )
+        sequence_features = self._sequence_features(sequence)
+        future_mask, past_mask = self._decoding_masks(encoded, decoding_order, patch_index, fixed_decoding_order_length)
         node_states = self.decoder(
             encoded.node_states,
             encoded.edge_states,

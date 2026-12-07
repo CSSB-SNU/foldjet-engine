@@ -119,36 +119,14 @@ class RelativePositionEmbedding(BackendModule):
         return mpnn_msg_sm80.relative_position_embed(bucket, self.embedding.weight, self.bias)
 
 
-class _PositionTable(torch.autograd.Function):
-    """``T = (embedding + bias) @ W_pos^T`` in fp32 with an fp32 backward: a plain matmul would run its backward under the caller's bf16
-    autocast (the engine's ``backward()`` is called inside it), rounding the table / bias / position-weight gradients to bf16 operands."""
-
-    @staticmethod
-    def forward(ctx, embedding, bias, weight_position):
-        with torch.autocast("cuda", enabled=False):
-            summed = embedding.float() + bias.float()
-            ctx.save_for_backward(summed, weight_position)
-            ctx.dtypes = (embedding.dtype, bias.dtype, weight_position.dtype)
-            return summed @ weight_position.float().t()
-
-    @staticmethod
-    def backward(ctx, grad):
-        summed, weight_position = ctx.saved_tensors
-        with torch.autocast("cuda", enabled=False):
-            grad = grad.float()
-            d_summed = grad @ weight_position.float()
-            d_weight = grad.t() @ summed
-        return d_summed.to(ctx.dtypes[0]), d_summed.sum(0).to(ctx.dtypes[1]), d_weight.to(ctx.dtypes[2])
-
-
 class BackboneFeatures(BackendModule):
     """KNN-first geometric features with O(B*L*K) atom-pair work: the backbone -> the neighbour graph (:class:`NeighborGraph`).
 
     ``"triton"``: the KNN (exact top-k selection of the masked CA distances, one Triton kernel up to 4096 residues; ties: lowest index first)
     and, after the neighbour indices, ONE fused kernel family (``kernels/mpnn_edge_features``) per edge tile: the 25 atom-pair
     distances, the 16-centre radial basis, the 416 -> 128 projection (the relative-position block as a gather of the precomputed
-    ``(embedding + bias) @ W[:, :16].T`` rows), the LayerNorm and the edge-mask zeroing, with a backward that recomputes the radial basis
-    (nothing ``[B, L, K, 416]``-sized is stored). Range: a CUDA fp32 / bf16 backbone WITHOUT gradient (the geometry is data), 16 radial
+    ``(embedding + bias) @ W[:, :16].T`` rows), the LayerNorm and the edge-mask zeroing, with a backward that recomputes the radial basis for the weight gradient
+    from the stored projection output (nothing ``[B, L, K, 416]``-sized is kept). Range: a CUDA fp32 / bf16 backbone WITHOUT gradient (the geometry is data), 16 radial
     centres, edge width 128, no projection bias, an fp32 / bf16 projection and LayerNorm affine, fp32 inputs without autocast or bf16
     (autocast or bf16 weights). ``edge_features`` is returned in the projection's operand dtype (bf16 under bf16 autocast, where the
     PyTorch LayerNorm returns fp32 that the next projection casts to bf16 anyway).
@@ -296,16 +274,15 @@ class BackboneFeatures(BackendModule):
         chain_index: torch.Tensor,
         segment_lengths: torch.Tensor | None = None,
     ) -> NeighborGraph:
-        from foldjet_engine.kernels.mpnn_edge_features.triton import edge_features_op
+        from foldjet_engine.kernels.mpnn_edge_features.triton import backbone_atoms_op, edge_features_op
 
-        atoms = self._atoms(backbone, residue_mask).contiguous()
+        if self.training and self.coordinate_noise > 0:
+            backbone = backbone + self.coordinate_noise * torch.randn_like(backbone)
+        atoms = backbone_atoms_op(backbone.contiguous(), residue_mask.contiguous())
         neighbor_indices, edge_mask = self._nearest_neighbors_triton(atoms[:, :, 1], residue_mask, segment_lengths)
         weight = self.edge_projection.weight
         lowp = weight.dtype is torch.bfloat16 or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16)
-        # row b of the table is the position block's projection of bucket b: the embedding / bias / position-weight gradients come from
-        # autograd through this small (66 x 128) fp32 product, the kernel returns only dTable.
         position = self.relative_position
-        table = _PositionTable.apply(position.embedding.weight, position.bias, weight[:, : self.position_width])
         edge_features = edge_features_op(
             atoms,
             neighbor_indices.contiguous(),
@@ -314,8 +291,9 @@ class BackboneFeatures(BackendModule):
             edge_mask.contiguous(),
             self._pair_a,
             self._pair_b,
-            table,
-            weight[:, self.position_width :],
+            position.embedding.weight,
+            position.bias,
+            weight,
             self.edge_norm.weight,
             self.edge_norm.bias,
             self.edge_norm.eps,

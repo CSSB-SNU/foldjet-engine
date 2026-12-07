@@ -1,4 +1,4 @@
-"""ProteinMPNN decoder preactivation: gather + mask-weighted sum + the edge GEMM in one kernel, its backward, and (eval) its fusion
+"""ProteinMPNN decoder preactivation: gather + mask-weighted sum + the edge GEMM in one kernel, its backward, and its fusion
 into the message reduction.
 
 The decoder layer's packed projection is, per edge ``(l, k)`` with neighbour ``n = idx[l, k]``::
@@ -11,8 +11,8 @@ the sequence-term gather and the current-node gather of the reference share the 
 states (the one edge-sized read).  The reference materialises nine edge-sized tensors for this; here the tile is built in registers.
 
 * ``mpnn_decoder_preact_fwd_gemm_gather``: writes ``pre`` (bf16, the contract of the message training kernels).
-* ``mpnn_decoder_preact_fwd_gemm_gelu_reduce``: eval, forward only: the same tile feeds ``sum_k w_k gelu(W_h gelu(pre) + b_h) / K``
-  directly (the body of ``mpnn_message_fwd_gemm_gelu_reduce``), so ``pre`` is neither written nor read.
+* ``mpnn_decoder_preact_fwd_gemm_gelu_reduce``: the layer's message forward (``message.py``): the same tile feeds ``sum_k w_k gelu(W_h gelu(pre) + b_h) / K``
+  directly (the body of ``mpnn_message_fwd_gemm_gelu_reduce``); in training it keeps ``pre`` and the hidden projection (bf16) for the backward.
 * ``mpnn_decoder_preact_bwd_dx``: from ``dpre``: ``dE = ((f+p) dpre) We``, ``dWe = ((f+p) dpre)^T E`` (one fp32 partial per program, one
   atomic add of it), ``dq = sum_k dpre`` (exact per-group sums, no atomics), and the scatters ``dS[n] += p dpre``, ``denc[n] += f dpre``.
   The mask gradient is zero (non-differentiable).
@@ -118,7 +118,7 @@ def _preact_fwd_kernel(
 
 
 @configured(
-    "mpnn_decoder_preact_fwd_gemm_gelu_reduce_triton", key=["shape_key"], default=dict(GROUPS=4, num_warps=8, num_stages=1)
+    "mpnn_decoder_preact_fwd_gemm_gelu_reduce_triton", key=["shape_key", "SAVE"], default=dict(GROUPS=4, SUB=16, num_warps=8, num_stages=1)
 )
 @triton.jit
 def _message_fused_kernel(
@@ -134,35 +134,50 @@ def _message_fused_kernel(
     hidden_bias_ptr,
     mask_ptr,
     reduced_ptr,
+    scale_ptr,
+    pre_save_ptr,
+    hidden_save_ptr,
     groups_total,
     shape_key,
     neighbor_scale,
     EDGE_WEIGHT_STRIDE: tl.constexpr,
     NEIGHBORS: tl.constexpr,
     WIDTH: tl.constexpr,
-    BLOCK_M1: tl.constexpr,
+    SUB: tl.constexpr,
     GROUPS: tl.constexpr,
+    SAVE: tl.constexpr,
 ):
+    """``GROUPS`` nodes per program, each node's neighbours in tiles of ``SUB`` edges (16-edge tiles: no padded rows for 48 neighbours)."""
     columns = tl.arange(0, WIDTH)
-    window = tl.arange(0, BLOCK_M1)
-    window_valid = window < NEIGHBORS
+    sub = tl.arange(0, SUB)
     edge_weight = tl.load(edge_weight_ptr + columns[:, None] + columns[None, :] * EDGE_WEIGHT_STRIDE).to(tl.bfloat16)
     hidden_weight = tl.load(hidden_weight_ptr + columns[:, None] + columns[None, :] * WIDTH).to(tl.bfloat16)
     hidden_bias = tl.load(hidden_bias_ptr + columns).to(tl.bfloat16)
     for slot in range(GROUPS):
         group = tl.program_id(0).to(tl.int64) * GROUPS + slot
         alive = group < groups_total
-        valid = window_valid & alive
-        row0 = group * NEIGHBORS
-        pre = _preact_tile(
-            edge_ptr, q_ptr, seq_ptr, enc_ptr, index_ptr, future_ptr, past_ptr, edge_weight, group, alive, row0, window, valid, columns, WIDTH
-        )
-        activated = _gelu(pre.to(tl.float32)).to(tl.bfloat16)
-        hidden = (tl.dot(activated, hidden_weight) + hidden_bias[None, :]).to(tl.bfloat16)
-        gated = _gelu(hidden.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-        weights = tl.load(mask_ptr + row0 + window, mask=valid, other=0.0).to(tl.float32)
-        reduced = tl.sum(tl.where(valid[:, None], gated * weights[:, None], 0.0), axis=0)
+        reduced = tl.zeros((WIDTH,), tl.float32)
+        total = tl.zeros((SUB,), tl.float32)
+        for first in range(0, NEIGHBORS, SUB):
+            window = first + sub
+            valid = (window < NEIGHBORS) & alive
+            row0 = group * NEIGHBORS
+            pre = _preact_tile(
+                edge_ptr, q_ptr, seq_ptr, enc_ptr, index_ptr, future_ptr, past_ptr, edge_weight, group, alive, row0, window, valid,
+                columns, WIDTH
+            )  # fmt: skip
+            activated = _gelu(pre.to(tl.float32)).to(tl.bfloat16)
+            hidden = (tl.dot(activated, hidden_weight) + hidden_bias[None, :]).to(tl.bfloat16)
+            gated = _gelu(hidden.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            if SAVE:
+                offset = row0 * WIDTH + window[:, None] * WIDTH + columns[None, :]
+                tl.store(pre_save_ptr + offset, pre, mask=valid[:, None])
+                tl.store(hidden_save_ptr + offset, hidden, mask=valid[:, None])
+            weights = tl.load(mask_ptr + row0 + window, mask=valid, other=0.0).to(tl.float32)
+            reduced += tl.sum(tl.where(valid[:, None], gated * weights[:, None], 0.0), axis=0)
+            total += weights
         tl.store(reduced_ptr + group * WIDTH + columns, reduced / neighbor_scale, mask=alive & (columns < WIDTH))
+        tl.store(scale_ptr + group, tl.sum(total, axis=0) / neighbor_scale, mask=alive)
 
 
 @configured(
@@ -224,11 +239,13 @@ def _preact_bwd_kernel(
             grad_seq_ptr + rows[:, None] * WIDTH + columns[None, :],
             grad_pre * past[:, None],
             mask=(valid & (past != 0.0))[:, None],
+            sem="relaxed",
         )
         tl.atomic_add(
             grad_enc_ptr + rows[:, None] * WIDTH + columns[None, :],
             grad_pre * future[:, None],
             mask=(valid & (future != 0.0))[:, None],
+            sem="relaxed",
         )
     if NEED_DW:
         tl.atomic_add(grad_weight_ptr + columns[:, None] * WIDTH + columns[None, :], grad_weight)
@@ -385,71 +402,4 @@ def triton_decoder_preact(
     return _DecoderPreact.apply(edge_states, query, sequence, encoder, flat_indices, edge_weight, future, past)
 
 
-# ---------------------------------------------------------------------------------------------------------------- eval fusion
-def _reduce_fake(edge_states, query, sequence, encoder, flat_indices, edge_weight, future, past, hidden_weight, hidden_bias, mask, scale):
-    return query.new_empty(*query.shape[:-1], edge_states.shape[-1], dtype=torch.float32)
-
-
-@opaque(fake=_reduce_fake, name="mpnn_decoder_message_inference_v1")
-def _reduce_op(
-    edge_states: torch.Tensor,
-    query: torch.Tensor,
-    sequence: torch.Tensor,
-    encoder: torch.Tensor,
-    flat_indices: torch.Tensor,
-    edge_weight: torch.Tensor,
-    future: torch.Tensor,
-    past: torch.Tensor,
-    hidden_weight: torch.Tensor,
-    hidden_bias: torch.Tensor,
-    mask: torch.Tensor,
-    neighbor_scale: int,
-) -> torch.Tensor:
-    width, neighbors, groups = _dims(edge_states)
-    reduced = torch.empty(*query.shape[:-1], width, device=query.device, dtype=torch.float32)
-    _message_fused_kernel[_grid(groups)](
-        edge_states,
-        query,
-        sequence,
-        encoder,
-        flat_indices,
-        edge_weight,
-        future,
-        past,
-        hidden_weight,
-        hidden_bias,
-        mask,
-        reduced,
-        groups,
-        _key(groups, neighbors),
-        neighbor_scale,
-        EDGE_WEIGHT_STRIDE=edge_weight.stride(0),
-        NEIGHBORS=neighbors,
-        WIDTH=width,
-        BLOCK_M1=_block_rows(neighbors),
-    )
-    return reduced
-
-
-def triton_decoder_message_reduce_inference(
-    edge_states: torch.Tensor,
-    query: torch.Tensor,
-    sequence: torch.Tensor,
-    encoder: torch.Tensor,
-    flat_indices: torch.Tensor,
-    edge_weight: torch.Tensor,
-    future: torch.Tensor,
-    past: torch.Tensor,
-    hidden_weight: torch.Tensor,
-    hidden_bias: torch.Tensor,
-    edge_mask: torch.Tensor,
-    neighbor_scale: int,
-) -> torch.Tensor:
-    """Forward only: ``sum_k w_k gelu(W_h gelu(pre_k) + b_h) / neighbor_scale`` (fp32 ``[B, L, 128]``) with ``pre`` built in registers
-    (see :func:`triton_decoder_preact` for the arguments; ``edge_mask`` the float per-edge weights ``[B*L*K]``)."""
-    return _reduce_op(
-        edge_states, query, sequence, encoder, flat_indices, edge_weight, future, past, hidden_weight, hidden_bias, edge_mask, neighbor_scale
-    )
-
-
-__all__ = ["triton_decoder_message_reduce_inference", "triton_decoder_preact"]
+__all__ = ["triton_decoder_preact"]

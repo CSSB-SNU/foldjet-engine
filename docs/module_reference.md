@@ -1676,7 +1676,9 @@ draw), and cuEquivariance has no message-passing op.
 (`RelativePositionEmbedding`, its bucket-reduction backward). Encoder layers
 (`EncoderLayer`): the fused node-message and edge-tail kernels (`config.fused_encoder`,
 the default), or the unfused children -- the node message on the message-reduction kernels, the edge message on the edge-MLP kernels
-with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: the node messages on the message-reduction kernels.
+with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: one fused message kernel family per
+layer and the message update fused with the transition (`kernels/mpnn_decoder_preact`, `kernels/mpnn_transition`); the decoding
+masks and the sequence embedding's backward are kernels too.
 `config.replay_in_backward` picks the recompute kernels over the saved-activation ones in training. The residual transitions (with the residue mask: one fused kernel each,
 `kernels/mpnn_transition`), the edge input projection with its mask (`kernels/mpnn_edge_input`) and the output projection with its
 log-softmax (`kernels/mpnn_output`) run Triton kernels; the packed projections and the other norms are the PyTorch statements. Each child states its range (bf16, widths 128,

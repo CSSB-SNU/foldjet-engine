@@ -32,13 +32,13 @@ def _randomize(module: torch.nn.Module, seed: int) -> None:
             p.add_((noise * (0.5 / max(p.shape[-1], 1) ** 0.5 if p.dim() > 1 else 0.1)).to(p.device, p.dtype))
 
 
-def _graph(batch, length, fixed, groups, seed):
+def _graph(batch, length, fixed, groups, seed, k=K):
     g = torch.Generator(device="cuda").manual_seed(seed)
     residue_mask = torch.ones(batch, length, device="cuda")
-    residue_mask[:, length - 3 :] = 0.0
+    residue_mask[:, max(length - 3, 1) :] = 0.0
     if batch > 1:
         residue_mask[1, length // 2 :] = 0.0
-    neighbor_indices = torch.randint(0, length, (batch, length, K), device="cuda", generator=g)
+    neighbor_indices = torch.randint(0, length, (batch, length, k), device="cuda", generator=g)
     neighbor_indices[:, :, 0] = torch.arange(length, device="cuda")  # a self edge, as the KNN graph has
     neighbor_mask = residue_mask.unsqueeze(-1) * torch.gather(
         residue_mask.unsqueeze(1).expand(-1, length, -1), 2, neighbor_indices
@@ -55,10 +55,10 @@ def _graph(batch, length, fixed, groups, seed):
     return neighbor_indices, residue_mask, neighbor_mask, future, past
 
 
-def _inputs(batch, length, seed):
+def _inputs(batch, length, seed, k=K):
     g = torch.Generator(device="cuda").manual_seed(seed + 1)
     node = torch.randn(batch, length, WIDTH, device="cuda", generator=g)
-    edge = torch.randn(batch, length, K, WIDTH, device="cuda", generator=g).to(torch.bfloat16)
+    edge = torch.randn(batch, length, k, WIDTH, device="cuda", generator=g).to(torch.bfloat16)
     sequence = torch.randn(batch, length, WIDTH, device="cuda", generator=g)
     encoder = torch.randn(batch, length, WIDTH, device="cuda", generator=g)
     return node, edge, sequence, encoder
@@ -103,10 +103,10 @@ def _run(layer, inputs, graph, grad, autocast, dtype):
     return out.detach(), grads
 
 
-def _check(batch, length, fixed, groups, grad):
+def _check(batch, length, fixed, groups, grad, k=K):
     seed = 3 * length + batch
-    graph = _graph(batch, length, fixed, groups, seed)
-    inputs = _inputs(batch, length, seed)
+    graph = _graph(batch, length, fixed, groups, seed, k)
+    inputs = _inputs(batch, length, seed, k)
     reference = _layer("pytorch", seed, torch.float64)
     ref_out, ref_grads = _run(reference, inputs, graph, grad, False, torch.float64)
     torch_layer = _layer("pytorch", seed)
@@ -268,3 +268,114 @@ def test_preactivation_stage_is_at_least_as_accurate_as_pytorch(batch, length, f
         print(f"preact stage B={batch} L={length} fixed={fixed} {key}: rms triton {tri_rms:.3e} torch {py_rms:.3e}; max triton {tri_max:.3e} torch {py_max:.3e}")
         assert tri_rms <= py_rms * 1.0 + 1e-9, key
         assert tri_max <= py_max * 1.0 + 1e-9, key
+
+
+@pytest.mark.parametrize(("batch", "length"), [(1, 1), (3, 2), (1, 7), (2, 20), (1, 33)])
+@pytest.mark.parametrize("grad", [False, True], ids=["eval", "train"])
+def test_decoder_layer_short_chains(batch, length, grad):
+    """Chains shorter than the 48 neighbours: the graph has K = L edges per node."""
+    _check(batch, length, 0, groups=1, grad=grad, k=min(K, length))
+
+
+@pytest.mark.parametrize(("batch", "length", "k"), [(1, 1, 1), (3, 77, 48), (2, 1030, 48)])
+@pytest.mark.parametrize("fixed", [0, "scalar", "tensor"])
+def test_decoding_masks_kernel_equals_the_reference(batch, length, k, fixed):
+    from foldjet_engine.kernels.mpnn_decoder_preact.triton import decoding_masks_op
+
+    g = torch.Generator(device="cuda").manual_seed(length + batch)
+    indices = torch.randint(0, length, (batch, length, k), device="cuda", generator=g)
+    indices[:, :, 0] = torch.arange(length, device="cuda")
+    edge_mask = (torch.rand(batch, length, k, device="cuda", generator=g) > 0.2).float()
+    order = torch.argsort(torch.rand(batch, length, device="cuda", generator=g), dim=-1)
+    patch = (torch.arange(length, device="cuda").expand(batch, length) // 2).contiguous()
+    if fixed == "tensor":
+        lengths = torch.randint(0, length + 1, (batch,), device="cuda", generator=g)
+    else:
+        lengths = torch.full((batch,), 0 if fixed == 0 else length // 3, device="cuda")
+    argument = lengths if fixed == "tensor" else int(lengths[0])
+    want = build_decoding_masks(indices, edge_mask[..., 0], order, patch, argument, edge_mask)
+    got = decoding_masks_op(indices, edge_mask, order, patch, lengths.contiguous())
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
+@pytest.mark.parametrize("rows", [1, 77, 1030])
+def test_node_update_with_dropout_vs_fp64(rows):
+    """The fused message update + transition with dropout: the reference redraws the kernels' Philox masks, so output and every
+    gradient are comparable element by element."""
+    import triton
+    import triton.language as tl
+
+    from foldjet_engine.kernels.mpnn_transition.triton.main import residual_transition
+
+    @triton.jit
+    def draw(seed_ptr, out_ptr, count, BLOCK: tl.constexpr):
+        offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        tl.store(out_ptr + offset, tl.rand(tl.load(seed_ptr), offset, n_rounds=7), mask=offset < count)
+
+    probability, eps = 0.1, 1e-5
+    g = torch.Generator(device="cuda").manual_seed(rows)
+
+    def randn(*shape, scale=1.0):
+        return torch.randn(*shape, device="cuda", generator=g) * scale
+
+    seed = torch.tensor([1234567, 7654321], device="cuda", dtype=torch.int64)
+    masks = []
+    for index in range(2):
+        uniform = torch.empty(rows * WIDTH, device="cuda")
+        draw[(triton.cdiv(rows * WIDTH, 1024),)](seed[index : index + 1], uniform, rows * WIDTH, BLOCK=1024)
+        masks.append((uniform.view(rows, WIDTH) < 1.0 - probability).float() / (1.0 - probability))
+    values = {
+        "x": randn(rows, WIDTH), "w1": randn(4 * WIDTH, WIDTH, scale=WIDTH**-0.5), "b1": randn(4 * WIDTH, scale=0.1),
+        "w2": randn(WIDTH, 4 * WIDTH, scale=(4 * WIDTH) ** -0.5), "b2": randn(WIDTH, scale=0.1), "gamma": 1 + randn(WIDTH, scale=0.1),
+        "beta": randn(WIDTH, scale=0.1), "r": randn(rows, WIDTH), "wo": randn(WIDTH, WIDTH, scale=WIDTH**-0.5),
+        "bo": randn(WIDTH, scale=0.1), "gamma0": 1 + randn(WIDTH, scale=0.1), "beta0": randn(WIDTH, scale=0.1),
+    }  # fmt: skip
+    scale = torch.rand(rows, device="cuda", generator=g)
+    row_mask = (torch.rand(rows, device="cuda", generator=g) > 0.2).float() if rows > 1 else torch.ones(1, device="cuda")
+    cotangent = randn(rows, WIDTH)
+
+    def run(mode):
+        dtype = torch.float64 if mode == "ref" else torch.float32
+        v = {n: t.detach().to(dtype).requires_grad_() for n, t in values.items()}
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=mode != "ref"):
+            if mode == "triton":
+                out = residual_transition(
+                    v["x"], v["w1"], v["b1"], v["w2"], v["b2"], v["gamma"], v["beta"], eps=eps, probability=probability,
+                    row_mask=row_mask, seed=seed, message=v["r"], message_weight=v["wo"], message_bias=v["bo"],
+                    message_scale=scale, message_gamma=v["gamma0"], message_beta=v["beta0"],
+                )  # fmt: skip
+            else:
+                F = torch.nn.functional
+                message = F.linear(v["r"], v["wo"]) + scale.to(dtype)[:, None] * v["bo"]
+                x = F.layer_norm(v["x"] + message * masks[1].to(dtype), (WIDTH,), v["gamma0"], v["beta0"], eps)
+                hidden = F.gelu(F.linear(x, v["w1"], v["b1"]))
+                update = F.linear(hidden, v["w2"], v["b2"])
+                out = F.layer_norm(x + update * masks[0].to(dtype), (WIDTH,), v["gamma"], v["beta"], eps) * row_mask.to(dtype)[:, None]
+        out.backward(cotangent.to(out.dtype))
+        return {"out": out.detach()} | {f"d_{n}": t.grad for n, t in v.items()}
+
+    reference, pytorch, ours = run("ref"), run("pytorch"), run("triton")
+    for name, ref in reference.items():
+        tri_rms, tri_max = _errors(ours[name], ref)
+        py_rms, py_max = _errors(pytorch[name], ref)
+        print(f"node update rows={rows} {name}: rms triton {tri_rms:.3e} torch {py_rms:.3e}; max {tri_max:.3e} {py_max:.3e}")
+        assert tri_rms <= py_rms * 1.25 + 1e-6, name
+        assert tri_max <= max(py_max, FIXED_BF16), name
+
+
+@pytest.mark.parametrize(("batch", "length"), [(1, 1), (3, 77), (2, 1030)])
+def test_bucket_embedding_matches_the_reference(batch, length):
+    from foldjet_engine.kernels.mpnn_relative_position.triton import bucket_embed_op
+
+    g = torch.Generator(device="cuda").manual_seed(length)
+    index = torch.randint(0, 21, (batch, length), device="cuda", generator=g)
+    table = torch.randn(21, WIDTH, device="cuda", generator=g)
+    cotangent = torch.randn(batch, length, WIDTH, device="cuda", generator=g)
+    reference = table.double().requires_grad_()
+    torch.nn.functional.embedding(index, reference).backward(cotangent.double())
+    ours = table.clone().requires_grad_()
+    out = bucket_embed_op(index, ours)
+    assert torch.equal(out, torch.nn.functional.embedding(index, table))
+    out.backward(cotangent)
+    rms, mx = _errors(ours.grad, reference.grad)
+    assert mx <= 1e-5 and rms <= 1e-5

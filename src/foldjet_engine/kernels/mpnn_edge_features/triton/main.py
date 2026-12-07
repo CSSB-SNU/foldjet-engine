@@ -5,8 +5,8 @@ The PyTorch statement writes, per edge ``(b, l, k)``, 25 atom-pair distances, a 
 embedding, the 416 -> 128 projection, the LayerNorm and the edge-mask zeroing. Here one program owns a tile of edges and keeps all of it
 in registers: for each group of ``GROUP`` atom pairs it builds the ``[BLOCK_M, 16 * GROUP]`` radial-basis tile (fp32), casts it to the
 projection's operand dtype and ``tl.dot``s it against the matching rows of the (packed, transposed) weight; the relative-position part is
-one row of ``T = (embedding + bias) @ W[:, :16].T`` (66 x 128, built by the caller with ordinary autograd torch ops, so the embedding / bias /
-position-weight gradients come out of autograd from ``dT``) gathered by the edge's bucket; then the LayerNorm epilogue and the mask.
+one row of ``T = (embedding + bias) @ W[:, :16].T`` (66 x 128, a small fp32 matmul) gathered by the edge's bucket; then the LayerNorm
+epilogue and the mask.
 
 Numerics (the contract against the PyTorch backend): the distances and the RBF are fp32, the projection operands bf16 (under bf16
 autocast or a bf16 weight; fp32 with ``ieee`` dots otherwise) with an fp32 accumulation, the projection output is rounded to the operand
@@ -14,18 +14,20 @@ dtype (the PyTorch Linear's output) before the fp32 LayerNorm, the result is ret
 bf16 under autocast anyway). The PyTorch statement adds two bf16-rounded projections in training; here the sum is accumulated in fp32
 and rounded once, which is the more accurate one.
 
-Backward (geometry is data: no gradient to the coordinates). ``_bwd_dy_kernel`` recomputes the pre-LayerNorm activation (nothing of
-the ``[B, L, K, 416]`` input is stored), runs the LayerNorm backward and writes ``dy`` ([rows, 128], the one tensor of the gradient that
-is edge-sized) plus per-program partial ``dgamma`` / ``dbeta``; ``_bwd_dw_kernel`` recomputes the RBF per pair group and accumulates
-``rbf^T @ dy`` per persistent program (one partial per program, summed in program order: reproducible); the relative-position table
-gradient is the existing bucket reduction (``kernels/mpnn_relative_position``) of ``dy``.
+Backward (geometry is data: no gradient to the coordinates). The forward keeps its rounded projection output ``y`` (``[rows, 128]``,
+the size of the result; nothing of the ``[B, L, K, 416]`` input is stored). ``_bwd_dy_kernel`` runs the LayerNorm backward on it and
+writes ``dy`` plus per-program partials of the table gradient, ``dgamma`` and ``dbeta``; ``_bwd_dw_kernel`` recomputes the RBF per pair
+group and accumulates ``rbf^T @ dy`` per persistent program (one partial per program, summed in program order: reproducible). The
+embedding, bias and position-weight gradients are two small fp32 matmuls of the table gradient.
 """
 
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._launch_config import configured
@@ -115,7 +117,7 @@ def _fwd_shape_key(rows: int) -> int:
 
 @configured(
     "mpnn_edge_features_fwd_triton",
-    key=["shape_key"],
+    key=["shape_key", "SAVE"],
     default=dict(BLOCK_M=32, GROUP=1, num_warps=4, num_stages=1),
 )
 @triton.jit
@@ -132,6 +134,7 @@ def _fwd_kernel(
     gamma_ptr,
     beta_ptr,
     out_ptr,
+    saved_ptr,
     rows,
     L,
     K,
@@ -141,6 +144,7 @@ def _fwd_kernel(
     BLOCK_M: tl.constexpr,
     GROUP: tl.constexpr,
     LOWP: tl.constexpr,
+    SAVE: tl.constexpr,
 ):
     # 64-bit addressing: the tile's first edge is an int64 scalar; in-tile offsets stay int32.
     first = tl.program_id(0).to(tl.int64) * BLOCK_M
@@ -150,6 +154,15 @@ def _fwd_kernel(
         atoms_ptr, idx_ptr, res_ptr, chain_ptr, mask_ptr, pair_a_ptr, pair_b_ptr, wt_ptr, table_ptr, row, in_range, L, K, N, GROUP, LOWP
     )
     n = tl.arange(0, N)
+    # the projection output in the operand dtype: what the backward reads, and what the LayerNorm normalises in both passes
+    if LOWP:
+        rounded = y.to(tl.bfloat16)
+        if SAVE:
+            tl.store(saved_ptr + row[:, None] * N + n[None, :], rounded, mask=in_range[:, None])
+        y = rounded.to(tl.float32)
+    else:
+        if SAVE:
+            tl.store(saved_ptr + row[:, None] * N + n[None, :], y, mask=in_range[:, None])
     mean = tl.sum(y, axis=1) / N
     centred = y - mean[:, None]
     rstd = 1.0 / tl.sqrt_rn(tl.sum(centred * centred, axis=1) / N + eps)
@@ -163,34 +176,23 @@ def _fwd_kernel(
         tl.store(out_ptr + row[:, None] * N + n[None, :], result, mask=in_range[:, None])
 
 
-def _bwd_dy_prune(configs, nargs, **meta):
-    return configs
-
-
 @configured(
     "mpnn_edge_features_bwd_dy_triton",
     key=["shape_key"],
-    default=dict(BLOCK_M=64, GROUP=1, PROGRAMS=256, num_warps=4, num_stages=1),
-    scratch=("partial_gamma_ptr", "partial_beta_ptr", "partial_table_ptr"),
+    default=dict(BLOCK_M=64, PROGRAMS=170, num_warps=4, num_stages=1),
+    scratch=("partial_ptr",),
 )
 @triton.jit
 def _bwd_dy_kernel(
     dout_ptr,
-    atoms_ptr,
+    saved_ptr,
     idx_ptr,
     res_ptr,
     chain_ptr,
     mask_ptr,
-    pair_a_ptr,
-    pair_b_ptr,
-    wt_ptr,
-    table_ptr,
     gamma_ptr,
-    beta_ptr,
     dy_ptr,
-    partial_table_ptr,
-    partial_gamma_ptr,
-    partial_beta_ptr,
+    partial_ptr,
     rows,
     L,
     K,
@@ -198,10 +200,11 @@ def _bwd_dy_kernel(
     shape_key,
     N: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    GROUP: tl.constexpr,
     PROGRAMS: tl.constexpr,
     LOWP: tl.constexpr,
 ):
+    """The LayerNorm backward of the saved projection output: ``dy`` plus one partial ``[130, N]`` per persistent program (rows
+    0..65 the relative-position table gradient, 128 ``dgamma``, 129 ``dbeta``)."""
     n = tl.arange(0, N)
     gamma = tl.load(gamma_ptr + n).to(tl.float32)
     dgamma = tl.zeros((N,), tl.float32)
@@ -213,9 +216,16 @@ def _bwd_dy_kernel(
     for tile in range(tl.program_id(0), tiles, PROGRAMS):
         row = tile.to(tl.int64) * BLOCK_M + local
         in_range = row < rows
-        y, bucket, valid = _preactivation(
-            atoms_ptr, idx_ptr, res_ptr, chain_ptr, mask_ptr, pair_a_ptr, pair_b_ptr, wt_ptr, table_ptr, row, in_range, L, K, N, GROUP, LOWP
-        )
+        bl = row // K
+        tgt = (bl // L) * L + tl.load(idx_ptr + row, mask=in_range, other=0).to(tl.int64)
+        res_s = tl.load(res_ptr + bl, mask=in_range, other=0).to(tl.int64)
+        res_t = tl.load(res_ptr + tgt, mask=in_range, other=0).to(tl.int64)
+        same = tl.load(chain_ptr + bl, mask=in_range, other=0) == tl.load(chain_ptr + tgt, mask=in_range, other=0)
+        offset = tl.minimum(tl.maximum(res_s - res_t + 32, 0), 64)
+        bucket = tl.where(same, offset, 65).to(tl.int32)
+        valid = in_range & (tl.load(mask_ptr + row, mask=in_range, other=0.0) != 0.0)
+
+        y = tl.load(saved_ptr + row[:, None] * N + n[None, :], mask=in_range[:, None], other=0.0).to(tl.float32)
         mean = tl.sum(y, axis=1) / N
         centred = y - mean[:, None]
         rstd = 1.0 / tl.sqrt_rn(tl.sum(centred * centred, axis=1) / N + eps)
@@ -240,10 +250,10 @@ def _bwd_dy_kernel(
         else:
             dtable = tl.dot(onehot, dy, dtable, input_precision="ieee")
             tl.store(dy_ptr + row[:, None] * N + n[None, :], dy, mask=in_range[:, None])
-    slot = tl.program_id(0).to(tl.int64)
-    tl.store(partial_gamma_ptr + slot * N + n, dgamma)
-    tl.store(partial_beta_ptr + slot * N + n, dbeta)
-    tl.store(partial_table_ptr + slot * (128 * N) + buckets[:, None] * N + n[None, :], dtable)
+    base = partial_ptr + tl.program_id(0).to(tl.int64) * (130 * N)
+    tl.store(base + buckets[:, None] * N + n[None, :], dtable)
+    tl.store(base + 128 * N + n, dgamma)
+    tl.store(base + 129 * N + n, dbeta)
 
 
 @configured(
@@ -311,57 +321,50 @@ def _bwd_dw_kernel(
     tl.store(partial_ptr + base + rows_out[:, None] * N + n[None, :], accumulator)
 
 
-
-
-
-
 def _pack_weight(weight_radial: torch.Tensor, lowp: bool) -> torch.Tensor:
     """``[128, 400]`` -> ``[512, 128]`` (operand dtype, K-major, zero rows for the unused pair slots)."""
-    packed = torch.zeros(_WT_ROWS, WIDTH, device=weight_radial.device, dtype=torch.bfloat16 if lowp else torch.float32)
-    packed[: weight_radial.shape[1]] = weight_radial.t().to(packed.dtype)
-    return packed
+    transposed = weight_radial.t()
+    return F.pad(transposed, (0, 0, 0, _WT_ROWS - transposed.shape[0])).to(torch.bfloat16 if lowp else torch.float32).contiguous()
 
 
-def _fwd_fake(atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, wt: _T, table: _T, gamma: _T, beta: _T, eps: float, lowp: bool) -> torch.Tensor:
-    return atoms.new_empty((*idx.shape, WIDTH), dtype=torch.bfloat16 if lowp else torch.float32)
-
-
-@opaque(fake=_fwd_fake, name="mpnn_edge_features_forward")
-def _fwd_op(atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, wt: _T, table: _T, gamma: _T, beta: _T, eps: float, lowp: bool) -> torch.Tensor:
-    batch, length = atoms.shape[:2]
-    neighbors = idx.shape[-1]
-    rows = idx.numel()
-    out = torch.empty(*idx.shape, WIDTH, device=atoms.device, dtype=torch.bfloat16 if lowp else torch.float32)
-    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_M"]),)  # noqa: E731
-    _fwd_kernel[grid](
-        atoms, idx, res, chain, mask, pair_a, pair_b, wt, table, gamma, beta, out, rows, length, neighbors, eps,
-        shape_key=_fwd_shape_key(rows), N=WIDTH, LOWP=lowp,
-    )  # fmt: skip
-    return out
-
-
-def _bwd_fake(dout: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, wt: _T, table: _T, gamma: _T, beta: _T, eps: float, lowp: bool):
-    f = dict(dtype=torch.float32)
+def _fwd_fake(atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, wt: _T, table: _T, gamma: _T, beta: _T, eps: float, lowp: bool, save: bool):
+    dtype = torch.bfloat16 if lowp else torch.float32
     return (
-        atoms.new_empty((25 * RBF, WIDTH), **f),
-        atoms.new_empty((BUCKETS, WIDTH), **f),
-        atoms.new_empty((WIDTH,), **f),
-        atoms.new_empty((WIDTH,), **f),
+        atoms.new_empty((*idx.shape, WIDTH), dtype=dtype),
+        atoms.new_empty((idx.numel() if save else 0, WIDTH), dtype=dtype),
     )
 
 
-@opaque(fake=_bwd_fake, name="mpnn_edge_features_backward")
-def _bwd_op(dout: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, wt: _T, table: _T, gamma: _T, beta: _T, eps: float, lowp: bool) -> tuple[_T, _T, _T, _T]:
-    """``(d weight_radial^T [400, 128], d table [66, 128], d gamma, d beta)``, all fp32."""
+@opaque(fake=_fwd_fake, name="mpnn_edge_features_forward_v2")
+def _fwd_op(atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, wt: _T, table: _T, gamma: _T, beta: _T, eps: float, lowp: bool, save: bool) -> tuple[_T, _T]:
+    """``(edge features, projection output)``; the second is empty unless ``save``."""
+    length = atoms.shape[1]
+    neighbors = idx.shape[-1]
+    rows = idx.numel()
+    dtype = torch.bfloat16 if lowp else torch.float32
+    out = torch.empty(*idx.shape, WIDTH, device=atoms.device, dtype=dtype)
+    saved = torch.empty(rows if save else 0, WIDTH, device=atoms.device, dtype=dtype)
+    grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_M"]),)  # noqa: E731
+    _fwd_kernel[grid](
+        atoms, idx, res, chain, mask, pair_a, pair_b, wt, table, gamma, beta, out, saved, rows, length, neighbors, eps,
+        shape_key=_fwd_shape_key(rows), N=WIDTH, LOWP=lowp, SAVE=save,
+    )  # fmt: skip
+    return out, saved
 
-    batch, length = atoms.shape[:2]
+
+def _bwd_fake(dout: _T, saved: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, gamma: _T, eps: float, lowp: bool):
+    return atoms.new_empty((25 * RBF, WIDTH), dtype=torch.float32), atoms.new_empty((130, WIDTH), dtype=torch.float32)
+
+
+@opaque(fake=_bwd_fake, name="mpnn_edge_features_backward_v2")
+def _bwd_op(dout: _T, saved: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: _T, pair_b: _T, gamma: _T, eps: float, lowp: bool) -> tuple[_T, _T]:
+    """``(d weight_radial^T [400, 128], stats [130, 128])``, both fp32; ``stats`` is laid out as in ``_bwd_dy_kernel``."""
+    length = atoms.shape[1]
     neighbors = idx.shape[-1]
     rows = idx.numel()
     device = atoms.device
     dy = torch.empty(rows, WIDTH, device=device, dtype=torch.bfloat16 if lowp else torch.float32)
-    partial_table = torch.empty(_MAX_PROGRAMS, 128, WIDTH, device=device, dtype=torch.float32)
-    partial_gamma = torch.empty(_MAX_PROGRAMS, WIDTH, device=device, dtype=torch.float32)
-    partial_beta = torch.empty(_MAX_PROGRAMS, WIDTH, device=device, dtype=torch.float32)
+    partial_stats = torch.empty(_MAX_PROGRAMS, 130, WIDTH, device=device, dtype=torch.float32)
     launched: list[int] = []
 
     def grid_dy(meta):
@@ -369,12 +372,9 @@ def _bwd_op(dout: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: 
         return (meta["PROGRAMS"],)
 
     _bwd_dy_kernel[grid_dy](
-        dout.contiguous(), atoms, idx, res, chain, mask, pair_a, pair_b, wt, table, gamma, beta, dy, partial_table, partial_gamma, partial_beta,
-        rows, length, neighbors, eps, shape_key=_fwd_shape_key(rows), N=WIDTH, LOWP=lowp,
+        dout.contiguous(), saved, idx, res, chain, mask, gamma, dy, partial_stats, rows, length, neighbors, eps,
+        shape_key=_fwd_shape_key(rows), N=WIDTH, LOWP=lowp,
     )  # fmt: skip
-    programs = launched[-1]
-    dgamma = partial_gamma[:programs].sum(dim=0)
-    dbeta = partial_beta[:programs].sum(dim=0)
 
     partial = torch.empty(_MAX_PROGRAMS_DW, _WT_ROWS, WIDTH, device=device, dtype=torch.float32)
     launched_dw: list[tuple[int, int]] = []
@@ -390,32 +390,47 @@ def _bwd_op(dout: _T, atoms: _T, idx: _T, res: _T, chain: _T, mask: _T, pair_a: 
     programs_dw, slots = launched_dw[-1]
     # partial layout [chunk, slots, 128] with the chunk stride `slots * 128`: view the written prefix
     written = partial.view(-1)[: programs_dw * slots * WIDTH].view(programs_dw, slots, WIDTH)
-    dwt = written.sum(dim=0)[: 25 * RBF]
-    dtable = partial_table[:programs].sum(dim=0)[:BUCKETS]
-    return dwt, dtable, dgamma, dbeta
+    dwt = written.sum(dim=0)[: 25 * RBF].contiguous()
+    return dwt, partial_stats[: launched[-1]].sum(dim=0)
 
 
 class _EdgeFeatures(torch.autograd.Function):
+    """The kernels plus the two small fp32 matmuls around them (autocast off): the relative-position table
+    ``(embedding + bias) @ W[:, :16].T`` and its backward. One node, so the projection weight gets its gradient once, not as two
+    zero-filled slice gradients added up."""
+
     @staticmethod
-    def forward(ctx, atoms, idx, res, chain, mask, pair_a, pair_b, table, weight_radial, gamma, beta, eps, lowp):
-        wt = _pack_weight(weight_radial.detach(), lowp)
-        table_f = table.detach().float().contiguous()
+    def forward(ctx, atoms, idx, res, chain, mask, pair_a, pair_b, embedding, bias, weight, gamma, beta, eps, lowp, save):
+        position_width = embedding.shape[1]
+        with torch.autocast("cuda", enabled=False):
+            summed = embedding.float() + bias.float()
+            weight_position = weight[:, :position_width].float().contiguous()
+            table = summed @ weight_position.t()
+        wt = _pack_weight(weight[:, position_width:], lowp)
         gamma_f = gamma.detach().contiguous()
         beta_f = beta.detach().contiguous()
-        out = _fwd_op(atoms, idx, res, chain, mask, pair_a, pair_b, wt, table_f, gamma_f, beta_f, eps, lowp)
-        ctx.save_for_backward(atoms, idx, res, chain, mask, pair_a, pair_b, wt, table_f, gamma_f, beta_f)
+        out, saved = _fwd_op(atoms, idx, res, chain, mask, pair_a, pair_b, wt, table, gamma_f, beta_f, eps, lowp, save)
+        if save:
+            ctx.save_for_backward(saved, atoms, idx, res, chain, mask, pair_a, pair_b, summed, weight_position, gamma_f)
         ctx.eps, ctx.lowp = eps, lowp
-        ctx.dtypes = (table.dtype, weight_radial.dtype, gamma.dtype, beta.dtype)
+        ctx.dtypes = (embedding.dtype, bias.dtype, weight.dtype, gamma.dtype, beta.dtype)
         return out
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, dout):
-        atoms, idx, res, chain, mask, pair_a, pair_b, wt, table, gamma, beta = ctx.saved_tensors
-        dwt, dtable, dgamma, dbeta = _bwd_op(dout, atoms, idx, res, chain, mask, pair_a, pair_b, wt, table, gamma, beta, ctx.eps, ctx.lowp)
-        table_dtype, weight_dtype, gamma_dtype, beta_dtype = ctx.dtypes
+        saved, atoms, idx, res, chain, mask, pair_a, pair_b, summed, weight_position, gamma = ctx.saved_tensors
+        dwt, stats = _bwd_op(dout, saved, atoms, idx, res, chain, mask, pair_a, pair_b, gamma, ctx.eps, ctx.lowp)
+        embedding_dtype, bias_dtype, weight_dtype, gamma_dtype, beta_dtype = ctx.dtypes
+        with torch.autocast("cuda", enabled=False):
+            dtable = stats[:BUCKETS]
+            d_summed = dtable @ weight_position
+            d_position = dtable.t() @ summed
+            d_weight = torch.cat((d_position, dwt.t()), dim=1)
         return (
             None, None, None, None, None, None, None,
-            dtable.to(table_dtype), dwt.t().to(weight_dtype), dgamma.to(gamma_dtype), dbeta.to(beta_dtype), None, None,
+            d_summed.to(embedding_dtype), d_summed.sum(0).to(bias_dtype), d_weight.to(weight_dtype),
+            stats[128].to(gamma_dtype), stats[129].to(beta_dtype), None, None, None,
         )  # fmt: skip
 
 
@@ -427,8 +442,9 @@ def edge_features_op(
     edge_mask: torch.Tensor,
     pair_a: torch.Tensor,
     pair_b: torch.Tensor,
-    table: torch.Tensor,
-    weight_radial: torch.Tensor,
+    embedding: torch.Tensor,
+    bias: torch.Tensor,
+    weight: torch.Tensor,
     gamma: torch.Tensor,
     beta: torch.Tensor,
     eps: float,
@@ -436,11 +452,12 @@ def edge_features_op(
 ) -> torch.Tensor:
     """``[B, L, K, 128]`` masked LayerNorm-ed edge features (bf16 when ``lowp``, else fp32).
 
-    ``table`` is ``(embedding + bias) @ W[:, :16].T`` ([66, 128]; the caller builds it with differentiable torch ops), ``weight_radial``
-    the ``[128, 400]`` radial block of the projection; gradients flow to ``table``, ``weight_radial``, ``gamma`` and ``beta`` only.
+    ``embedding`` ``[66, P]`` and ``bias`` ``[P]`` are the relative-position table, ``weight`` the whole ``[128, P + 400]``
+    projection; gradients flow to those three, ``gamma`` and ``beta`` only.
     """
+    save = torch.is_grad_enabled() and any(t.requires_grad for t in (embedding, bias, weight, gamma, beta))
     return _EdgeFeatures.apply(
-        atoms, neighbor_indices, residue_index, chain_index, edge_mask, pair_a, pair_b, table, weight_radial, gamma, beta, eps, lowp
+        atoms, neighbor_indices, residue_index, chain_index, edge_mask, pair_a, pair_b, embedding, bias, weight, gamma, beta, eps, lowp, save
     )
 
 

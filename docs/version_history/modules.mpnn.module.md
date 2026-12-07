@@ -7,6 +7,9 @@ Each entry: `- **N** (date): text`.
 
 ### triton
 
+- **3** (2026-12-07): the decoder layers run a fused message kernel family and one node-update + transition kernel; the edge features keep their
+  projection output for the backward and round it before the LayerNorm; the backbone atoms, the decoding masks and the sequence-embedding
+  backward are Triton kernels.
 - **2** (2026-12-07): the residual transitions (with the residue mask), the edge input projection (with the structural mask) and the output projection
   (with its log-softmax) run Triton kernels (`kernels/mpnn_transition`, `mpnn_edge_input`, `mpnn_output`); version 1 ran them as PyTorch statements.
 
