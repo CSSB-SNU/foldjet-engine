@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, os.path.dirname(__file__))
 from ligand_reference import load_original, make_features  # noqa: E402
 
-from foldjet_engine.modules.mpnn.ligand import LigandContext, LigandMPNN  # noqa: E402
+from foldjet_engine.modules.mpnn.ligand import LigandMPNN  # noqa: E402
 from foldjet_engine.modules.mpnn.ligand_dauparas import ligand_config_from_checkpoint, load_ligand_state_dict  # noqa: E402
 
 
@@ -22,7 +22,7 @@ def ours_inputs(fd, order, dtype):
         backbone=fd["X"].to(dtype), sequence=fd["S"].long(), residue_mask=fd["mask"].bool(), residue_index=fd["R_idx"].long(),
         chain_index=fd["chain_labels"].long(), decoding_order=order.long(),
         patch_index=torch.arange(L, device=dev)[None].contiguous(),
-        ligand=LigandContext(fd["Y"].to(dtype), fd["Y_t"].long(), fd["Y_m"].to(dtype)),
+        ligand_coordinates=fd["Y"].to(dtype), ligand_types=fd["Y_t"].long(), ligand_mask=fd["Y_m"].to(dtype),
     )
 
 

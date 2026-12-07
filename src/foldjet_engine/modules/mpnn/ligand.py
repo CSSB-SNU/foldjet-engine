@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from foldjet_engine.modules.mpnn._functional import KERNEL_WIDTH, MPNNLayerNorm, bf16_projection_unsupported, lecun_normal_
 from foldjet_engine.modules.mpnn.layers import NodeMessageUpdate, ResidualTransition
 from foldjet_engine.modules.mpnn.module import EncodedMPNN, ProteinMPNN, ProteinMPNNConfig
-from foldjet_engine.modules.primitives import BackendModule
+from foldjet_engine.modules.primitives import BackendModule, random_input
 
 #: Groups (19 categories incl. 0) and periods (8 incl. 0) of the elements 0 (unknown) .. 118: the original's ``periodic_table_features``.
 _ELEMENT_GROUP = (
@@ -130,10 +130,13 @@ class LigandContextFeatures(BackendModule):
         self.register_buffer("type_table", _type_one_hot_table(), persistent=False)
         self.set_backend(backend)
 
+    def type_lookup_table(self, projection: nn.Linear) -> torch.Tensor:
+        """``[120, out]``: ``projection(one_hot_147(element))`` of every element."""
+        return F.linear(self.type_table.to(projection.weight.dtype), projection.weight, projection.bias)
+
     def type_lookup(self, projection: nn.Linear, types: torch.Tensor) -> torch.Tensor:
         """``projection(one_hot_147(types))`` as a table lookup."""
-        table = F.linear(self.type_table.to(projection.weight.dtype), projection.weight, projection.bias)
-        return F.embedding(types.long(), table)
+        return F.embedding(types.long(), self.type_lookup_table(projection))
 
     def pair_features(self, ligand_coordinates: torch.Tensor) -> torch.Tensor:
         """The atom-pair feature ``[B, L, M, M, W]``: radial basis of the atom distances -> projection -> LayerNorm."""
@@ -256,6 +259,46 @@ class _LigandPairFeatures(torch.autograd.Function):
         return tuple(result)
 
 
+def _node_features_reference(backbone, coordinates, types, type_table, w_node, b_node, gamma, beta, w_ctx, b_ctx, eps):
+    """The residue / ligand-atom feature chain of ``ligand_node_features`` in PyTorch: ``[B, L, M, 128]``."""
+    n, ca, c, o = (backbone[:, :, i] for i in range(4))
+    cb = virtual_cb(n, ca, c)
+
+    def rbf(a):
+        return radial_basis(torch.sqrt(torch.sum((a[:, :, None, :] - coordinates) ** 2, -1) + 1e-6))
+
+    features = torch.cat(
+        (rbf(n), rbf(ca), rbf(c), rbf(o), rbf(cb), F.embedding(types.long(), type_table), local_frame_angles(n, ca, c, coordinates)), dim=-1
+    )
+    normed = F.layer_norm(F.linear(features, w_node, b_node), (w_node.shape[0],), gamma, beta, eps)
+    return F.linear(normed, w_ctx, b_ctx)
+
+
+class _LigandNodeFeatures(torch.autograd.Function):
+    """Forward: ``kernels/mpnn_ligand_node``. Backward: a PyTorch recompute under autograd (parameter / table gradients only)."""
+
+    @staticmethod
+    def forward(ctx, backbone, coordinates, types, type_table, w_node, b_node, gamma, beta, w_ctx, b_ctx, eps):
+        from foldjet_engine.kernels.mpnn_ligand_node.triton import ligand_node_features
+
+        ctx.save_for_backward(backbone, coordinates, types, type_table, w_node, b_node, gamma, beta, w_ctx, b_ctx)
+        ctx.eps, ctx.autocast = eps, _autocast_bf16()
+        return ligand_node_features(backbone, coordinates, types, type_table, w_node, b_node, gamma, beta, w_ctx, b_ctx, eps)
+
+    @staticmethod
+    def backward(ctx, grad):
+        backbone, coordinates, types, *params = ctx.saved_tensors
+        wanted = [i for i in range(3, 10) if ctx.needs_input_grad[i]]
+        with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=ctx.autocast):
+            leaves = [t.detach().requires_grad_(True) for t in params]
+            out = _node_features_reference(backbone, coordinates, types, *leaves, ctx.eps)
+            grads = torch.autograd.grad(out, [leaves[i - 3] for i in wanted], grad)
+        result = [None] * 11
+        for i, g in zip(wanted, grads):
+            result[i] = g
+        return tuple(result)
+
+
 class LigandMessageLayer(BackendModule):
     """One ligand layer: the original's ``DecLayerJ`` (``edge_width = hidden``: atoms <- atom pairs, masked sum over the second atom) or
     ``DecLayer(hidden, 2 * hidden)`` (``edge_width = 2 * hidden``: residue <- its ligand atoms). Both are a node message
@@ -366,8 +409,9 @@ class LigandMPNN(ProteinMPNN):
     reference; the shared encoder / decoder layers keep their own ``"triton"`` backends.
     """
 
-    version = 1
-    backend_versions: ClassVar[dict[str, int]] = {}
+    # history: docs/version_history/modules.mpnn.ligand.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1}
 
     def __init__(self, config: LigandMPNNConfig | None = None, *, backend: str = "pytorch") -> None:
         config = config or LigandMPNNConfig()
@@ -428,12 +472,16 @@ class LigandMPNN(ProteinMPNN):
         c = self.config
         if (c.node_width, c.edge_width, c.hidden_width) != (128, 128, 128):
             return "the message kernels are built for node / edge / hidden width 128"
-        ligand = kwargs.get("ligand")
-        if ligand is not None and not 0 < ligand.coordinates.shape[2] <= 128:
-            return f"{ligand.coordinates.shape[2]} ligand atoms per residue: the ligand kernels take 1 to 128"
+        coordinates = kwargs.get("ligand_coordinates")
+        if coordinates is not None and not 0 < coordinates.shape[2] <= 128:
+            return f"{coordinates.shape[2]} ligand atoms per residue: the ligand kernels take 1 to 128"
         features = self.ligand_features
+        if features.node_projection.weight.shape != (128, 5 * features.num_rbf + features.type_width + 4) or features.num_rbf != 16:
+            return "the ligand node kernel is built for 16 radial centres and 64 type channels"
         return bf16_projection_unsupported(
-            features.pair_projection.weight, self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.weight
+            features.pair_projection.weight, self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.weight,
+            features.node_projection.weight, features.node_projection.bias, features.node_norm.weight, features.type_projection.weight,
+            self.context_node_projection.weight, self.context_node_projection.bias,
         )
 
     def _supports_cuda(self, *args, **kwargs) -> str | None:
@@ -447,10 +495,22 @@ class LigandMPNN(ProteinMPNN):
         dtype = encoder_nodes.dtype
         atom_mask = ligand.mask.to(dtype)
         pair_mask = atom_mask[:, :, :, None] * atom_mask[:, :, None, :]
-        residue_atom_features, atom_features = self.ligand_features(backbone, ligand.coordinates, ligand.types)
-        context_edges = self.context_node_projection(residue_atom_features)  # W_v
+        if self.backend == "triton":
+            features = self.ligand_features
+            type_table = features.type_lookup_table(features.type_projection)
+            context_edges = _LigandNodeFeatures.apply(
+                backbone, ligand.coordinates, ligand.types, type_table, features.node_projection.weight, features.node_projection.bias,
+                features.node_norm.weight, features.node_norm.bias, self.context_node_projection.weight, self.context_node_projection.bias,
+                features.node_norm.eps,
+            )
+            # the atom feature depends on the element only: the chain on the 120 elements, then a row gather
+            atom_table = self.atom_node_projection(features.atom_norm(features.type_lookup_table(features.atom_projection)))
+            atom_nodes = F.embedding(ligand.types.long(), atom_table)
+        else:
+            residue_atom_features, atom_features = self.ligand_features(backbone, ligand.coordinates, ligand.types)
+            context_edges = self.context_node_projection(residue_atom_features)  # W_v
+            atom_nodes = self.atom_node_projection(atom_features)
         context_nodes = self.context_input_projection(encoder_nodes)  # W_c
-        atom_nodes = self.atom_node_projection(atom_features)
         if self.backend == "triton":  # the pair chain, its W_edges_y included, as one kernel
             features = self.ligand_features
             atom_pairs = _LigandPairFeatures.apply(
@@ -476,9 +536,14 @@ class LigandMPNN(ProteinMPNN):
         chain_index: torch.Tensor,
         segment_lengths: torch.Tensor | None = None,
         *,
-        ligand: LigandContext | None = None,
+        ligand_coordinates: torch.Tensor | None = None,
+        ligand_types: torch.Tensor | None = None,
+        ligand_mask: torch.Tensor | None = None,
         checkpoint_layers: bool = False,
     ) -> EncodedMPNN:
+        """``ligand_coordinates [B, L, M, 3]``, ``ligand_types [B, L, M]`` (element index 0 .. 118) and ``ligand_mask [B, L, M]`` of the
+        ``M`` nearest ligand atoms of every residue; all ``None``: no ligand."""
+        ligand = None if ligand_coordinates is None else LigandContext(ligand_coordinates, ligand_types, ligand_mask)
         if self.training and self.config.coordinate_noise > 0:  # the original perturbs X and Y alike
             noise = self.config.coordinate_noise
             backbone = backbone + noise * torch.randn_like(backbone)
@@ -510,7 +575,9 @@ class LigandMPNN(ProteinMPNN):
         patch_index: torch.Tensor,
         segment_lengths: torch.Tensor | None = None,
         *,
-        ligand: LigandContext | None = None,
+        ligand_coordinates: torch.Tensor | None = None,
+        ligand_types: torch.Tensor | None = None,
+        ligand_mask: torch.Tensor | None = None,
         fixed_decoding_order_length: int | torch.Tensor = 0,
         checkpoint_layers: bool = False,
         return_log_prob: bool = False,
@@ -518,7 +585,8 @@ class LigandMPNN(ProteinMPNN):
         """Logits ``[B, 21, L]`` (or log-probabilities ``[B, L, 21]``) of the teacher-forced scoring path (the original's ``score`` with
         ``use_sequence=True``)."""
         encoded = self.encode_backbone(
-            backbone, residue_mask, residue_index, chain_index, segment_lengths, ligand=ligand, checkpoint_layers=checkpoint_layers
+            backbone, residue_mask, residue_index, chain_index, segment_lengths, ligand_coordinates=ligand_coordinates, ligand_types=ligand_types,
+            ligand_mask=ligand_mask, checkpoint_layers=checkpoint_layers,
         )
         return self.score_sequence(
             encoded,
@@ -529,3 +597,16 @@ class LigandMPNN(ProteinMPNN):
             checkpoint_layers=checkpoint_layers,
             return_log_prob=return_log_prob,
         )
+
+    def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
+        """:meth:`ProteinMPNN.make_inputs` plus ``atom_context_num`` ligand atoms per residue: random points within ~6 A of the residue's CA,
+        random element indices 1 .. 118, about a fifth of the slots masked (the first slot of every residue is valid)."""
+        inputs = super().make_inputs(length=length, samples=samples, depth=depth, dtype=dtype, device=device, generator=generator, stream=stream)
+        atoms = self.config.atom_context_num
+        offsets = random_input((samples, length, atoms, 3), dtype=torch.float32, device=device, generator=generator)
+        inputs["ligand_coordinates"] = (inputs["backbone"][:, :, 1:2].float() + 6.0 * offsets).to(dtype)
+        inputs["ligand_types"] = torch.randint(1, 119, (samples, length, atoms), device=device, generator=generator)
+        mask = (torch.rand((samples, length, atoms), device=device, generator=generator) < 0.8).to(dtype)
+        mask[:, :, 0] = 1.0
+        inputs["ligand_mask"] = mask
+        return inputs

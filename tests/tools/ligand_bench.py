@@ -24,7 +24,7 @@ sys.path.insert(0, UP)
 from data_utils import get_nearest_neighbours  # noqa: E402
 from model_utils import ProteinMPNN as Original  # noqa: E402
 
-from foldjet_engine.modules.mpnn.ligand import LigandContext, LigandMPNN, LigandMPNNConfig  # noqa: E402
+from foldjet_engine.modules.mpnn.ligand import LigandMPNN  # noqa: E402
 
 dev = "cuda"
 
@@ -88,14 +88,17 @@ def build(variant: str, ck, fd, train: bool):
                      augment_eps=0.2 if train else 0.0, dropout=0.1 if train else 0.0)
         m.load_state_dict(ck["model_state_dict"])
         m = m.to(dev).train(train)
-        amp = torch.bfloat16 if variant.endswith("bf16") else None
+        amp = torch.bfloat16 if "bf16" in variant else None
 
         def fwd():
             lp = m.score(fd, use_sequence=True)["log_probs"]
             return lp
+
+        if "compile" in variant:  # torch.compile of the original (the capture below is the CUDA graph around it)
+            fwd = torch.compile(fwd, dynamic=False)
     else:
         backend = variant.split()[1]
-        amp = torch.bfloat16 if variant.endswith("bf16") else None
+        amp = torch.bfloat16 if "bf16" in variant else None
         from foldjet_engine.modules.mpnn.ligand_dauparas import ligand_config_from_checkpoint, load_ligand_state_dict
 
         cfg = ligand_config_from_checkpoint(ck, dropout=0.1 if train else 0.0, coordinate_noise=0.2 if train else 0.0)
@@ -107,7 +110,7 @@ def build(variant: str, ck, fd, train: bool):
         inputs = dict(
             backbone=fd["X"], sequence=fd["S"].long(), residue_mask=fd["mask"].bool(), residue_index=fd["R_idx"].long(),
             chain_index=fd["chain_labels"].long(), decoding_order=order, patch_index=torch.arange(L, device=dev)[None],
-            ligand=LigandContext(fd["Y"], fd["Y_t"].long(), fd["Y_m"].float()),
+            ligand_coordinates=fd["Y"], ligand_types=fd["Y_t"].long(), ligand_mask=fd["Y_m"].float(),
         )
 
         def fwd():
