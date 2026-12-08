@@ -35,6 +35,9 @@ _dir = Path(__file__).parent / "sm80"
 
 WIDTHS = (64, 128, 256, 384, 512)
 BIDIR, OUTGOING, INCOMING = _d128.BIDIR, _d128.OUTGOING, _d128.INCOMING
+#: One-direction ``(d_pair, d_hidden)`` shapes with d_hidden != d_pair the RTX 5090 build also serves (the kernels take D and the hidden
+#: channels separately; verified shape by shape): RFD4-Proteina's TriMul. bf16 only; not on the A100.
+HIDDEN_NE_SM120 = frozenset({(384, 256)})
 
 
 @functools.lru_cache(maxsize=1)
@@ -53,14 +56,16 @@ def _lib():
     return _ext120() if _d128.on_sm120() else _ext()
 
 
-def shape_ok(shape, dtype, d_hidden: int, hs: int | None = None, mask_shape=None, mask_dtype=None) -> bool:
+def shape_ok(shape, dtype, d_hidden: int, hs: int | None = None, mask_shape=None, mask_dtype=None, *, sm120: bool = False) -> bool:
     """The kernels' shape / dtype requirements, device-free (the CPU tests of the gate call this): bf16 or fp32 (TF32), width in WIDTHS with hidden channels ``hs`` = D
-    (one direction) or 2 D (bidirectional), a square plane with L % 16 == 0, and a [B, L] bool token mask if any."""
+    (one direction) or 2 D (bidirectional), a square plane with L % 16 == 0, and a [B, L] bool token mask if any.
+    ``sm120``: also the one-direction bf16 shapes of ``HIDDEN_NE_SM120``."""
     if dtype not in (torch.bfloat16, torch.float32) or len(shape) != 4 or shape[0] < 1 or shape[1] != shape[2]:
         return False
     d, n = shape[-1], shape[1]
     hs = d_hidden if hs is None else hs
-    if d not in WIDTHS or hs not in (d, 2 * d) or n <= 0 or n % 16 != 0:
+    hidden_ne = sm120 and dtype is torch.bfloat16 and d_hidden == hs and (d, hs) in HIDDEN_NE_SM120
+    if d not in WIDTHS or (hs not in (d, 2 * d) and not hidden_ne) or n <= 0 or n % 16 != 0:
         return False
     if d == 512 and dtype is not torch.bfloat16:
         return False
@@ -87,6 +92,7 @@ def supports(
         hs,
         None if mask is None else tuple(mask.shape),
         None if mask is None else mask.dtype,
+        sm120=_d128.on_sm120(),
     ):
         return False
     return _d128._is_ampere(pair.device.index if pair.device.index is not None else torch.cuda.current_device())
@@ -353,7 +359,7 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
     if sm120 and not save and not tile:  # opt-in e4m3 planes (sm120_fp8; POLICY None = off: the default route below, bit for bit)
         from . import sm120_fp8 as _f8
 
-        if _f8.POLICY is not None and _f8.serves(z, hs, n, _grouped(z, hs, direction, save)):
+        if _f8.POLICY is not None and hs >= d and _f8.serves(z, hs, n, _grouped(z, hs, direction, save)):
             x = zf.new_empty((hs, n, n))
             f8_done = _f8.run(E, zf, pk, st_in, mask, x, hs, n, direction, eps_in, _f8.register_key(leaves[1]), fuse_z, lfac)
     if f8_done:
@@ -514,6 +520,8 @@ _SM120_DXN: dict[tuple[int, int, int], str] = {
     **dict.fromkeys(((256, 256, 256), (256, 512, 256), (512, 512, 128), (512, 512, 256), (512, 1024, 128)), "b4"),
     **dict.fromkeys(((384, 384, n) for n in (256, 384, 512, 640, 768)), "b4"),
     **dict.fromkeys(((384, 768, n) for n in (384, 512, 640, 768)), "b4"),
+    # hidden != pair (HIDDEN_NE_SM120): L 256 / 384 / 512 measured 0.54 / 1.07 / 1.89 ms plain, 0.40 / 0.87 / 1.49 ms b4
+    **dict.fromkeys(((384, 256, n) for n in (256, 384, 512)), "b4"),
 }
 #: ``dor = W_o^T dpr^T``: shapes where the strided W_o^T view (the A100 call) beats the contiguous copy on sm_120 (D64)
 _SM120_DOR_VIEW = frozenset({(64, 64, n) for n in (384, 512, 640, 768)} | {(64, 128, n) for n in (256, 384, 512, 640)})
