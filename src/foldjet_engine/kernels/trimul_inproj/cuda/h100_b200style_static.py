@@ -59,3 +59,31 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
         raise ValueError("K3 resources")
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
+
+
+#: hidden != pair (``K.HIDDEN_NE_WIDTH``): (D, h) -> (BN, stages) of the software-pipelined K3 (k3pipe.cu), which serves both the
+#: inference call and the training forward (``save``: + LN_out statistics, P, G) at that pair. Absent: k3.cu / k3d384_tmasave.cu.
+#: Release shape D384 / h256, B4 L256 (H100): inference K3 290 -> 274 us, training-forward K3 484 -> 433 us; same y as k3.cu
+#: bitwise, every gradient of a training step within 1e-7.
+PIPELINED = {(384, 256): (192, 4)}
+#: k3pipe inference builds with K3OV_FOLD (P / 2, G / 2 carried: y = x + tanh(G / 2) (P / 2) + P / 2)
+K3_FOLD = True
+
+
+@T.device_cache
+def pipelined_kernel(d, h, cfg, save=False, extra=()):
+    """k3pipe.cu: the products of k3.cu with the previous work item's epilogue under the gate MMAs of the next (bf16 P / G
+    carried in registers); ``save``: the training form; ``extra``: measurement-only -D flags (K3_DIAG, K3OV_HINT=0, ...)."""
+    bn, stages = cfg
+    flags = [
+        "-std=c++17", "-O3", "-arch=sm_90a", "--cubin", "-lineinfo",
+        f"-I{K._headers()}", f"-I{T.SOURCES / 'wide_forward'}",
+        f"-DWIDTH={d}", f"-DHIDDEN={h}", f"-DBLOCKN={bn}", f"-DSTAGES={stages}",
+        "-DGFOLD=1", "-DTMN_SIGMOID_TANH=1", "-DMW_MINB=1", "-DMW_K1_STREAM=1",
+        *(["-DK3OV_SAVE=1"] if save else []),
+        *extra,
+    ]
+    kernel = T.load_unit(str(T.compile(K.R / "k3pipe.cu", flags)), "b200style_k3pipe").kernel("mw_b200style_k3pipe")
+    smem = BI._k3_smem(d, bn, stages)   # the k3.cu layout: ring, x / y tiles, fold vectors, LN partials, barriers
+    kernel.set_max_dynamic_smem(smem)
+    return kernel, smem

@@ -218,8 +218,18 @@ _LEGACY_TRAINING_WIDTHS = (256, 384, 512)
 _LEGACY_BIDIR_INFERENCE_CELLS = ((384, 768), (512, 384))
 
 
+def _hidden_ne_width(module, pair) -> bool:
+    """A one-direction module whose hidden width differs from the pair width at a pair the B200-style port serves
+    (``h100_b200style.HIDDEN_NE_WIDTH``); only the port runs it (the preserved native paths are hidden = pair)."""
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_b200style import HIDDEN_NE_WIDTH
+
+    return hasattr(module, "outgoing") and (pair.shape[-1], module.d_hidden) in HIDDEN_NE_WIDTH
+
+
 def _legacy_native_faster(module, pair, inference):
     n, d = pair.shape[1], pair.shape[-1]
+    if getattr(module, "d_hidden", d) != d:
+        return False   # the preserved native paths take hidden = pair only
     if inference:
         if hasattr(module, "outgoing"):
             # single direction D256 / D384: the port at every L (L % 128 != 0 through its any-L form): D384 17 % faster than the packaged
@@ -263,7 +273,7 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         or pair.shape[-1] not in (256, 384, 512)
         or not (_training_length(length) or rowpad)
         or not pair.is_contiguous()
-        or module.d_hidden != pair.shape[-1]
+        or (module.d_hidden != pair.shape[-1] and not _hidden_ne_width(module, pair))
         or module.ln_pair.eps != 1e-5
         or module.ln_out.eps != 1e-5
         or torch.cuda.get_device_capability(pair.device) != (9, 0)
@@ -283,7 +293,7 @@ def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
 
     n, d = pair.shape[1], pair.shape[-1]
     scale = (
-        (training_unit_scale(pair) if torch.is_grad_enabled() else None)
+        (training_unit_scale(pair) if torch.is_grad_enabled() and not _hidden_ne_width(module, pair) else None)
         if dropscale is None
         else dropscale.reshape(pair.shape[0] * n, d).contiguous()
     )
@@ -302,9 +312,12 @@ def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
         module.ln_out.bias,
     ]
     direction = 0 if bidirectional else 1 if module.outgoing else 2
+    # skip_masked_rows: a caller-set module flag (the RFD4 adapter: no biases, LayerNorm biases frozen at zero) -> exact masked-row tile
+    # skipping (kernels/trimul_inproj/cuda/h100_b200style_mskip); default off
+    skip = bool(getattr(module, "skip_masked_rows", False))
     if out is None:
-        return trimul(leaves, token, scale, direction)
-    return trimul(leaves, token, scale, direction, out=out)
+        return trimul(leaves, token, scale, direction, skip_masked_rows=skip)
+    return trimul(leaves, token, scale, direction, out=out, skip_masked_rows=skip)
 
 
 def _native_buckets_enabled(pair=None):

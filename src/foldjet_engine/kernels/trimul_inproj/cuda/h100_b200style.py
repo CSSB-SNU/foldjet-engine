@@ -8,6 +8,7 @@ instructions are imported: the shared B200 auxiliary sources are plain CUDA.
 """
 # history: docs/version_history/kernels.trimul_inproj.cuda.h100_b200style.md
 
+import functools
 from functools import lru_cache
 
 import torch
@@ -23,6 +24,58 @@ from ._h100_pack import owned_bf16_mask, pack_into_cuda, cast_training_weights
 
 R = T.SOURCES / "b200style"
 WIDTHS = (256, 384, 512)
+#: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
+#: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
+#: flow model: pair 384, tri_mult_c 256.
+HIDDEN_NE_WIDTH = ((384, 256),)
+#: Hidden != pair forward K1 through ``h100_b200style_k1_uring`` (False: the direct K1, ``h100_b200style_direct``)
+K1_URING = True
+#: Masked-row skipping (``h100_b200style_mskip``) rides on the direction argument of the ops: direction | SKIP (one direction, hidden != pair)
+SKIP = 4
+#: Training at a pipelined-K3 pair (``h100_b200style_static.PIPELINED``, pair 384 / hidden 256): the forward does not keep the K3 outputs
+#: P / G ([M, D] bf16 each, ~26 % of the trunk's saved bytes); the backward regenerates them bitwise (``regen_pg``: the same k3pipe save
+#: kernel on the same saved inputs and folded weights, no y stores) just before the gate backward. Rides on the direction argument
+#: (direction | REGEN); the saved slots of P / G hold the folded weights (wpf, wgf) instead. False: keep P / G (the previous path).
+REGEN_PG = True
+REGEN = 8
+#: The fused gate backward (h100_b200style_k3gate): under the masked-row skip contract the training path keeps no P / G (as REGEN_PG) and
+#: the backward runs K3 with the gate backward in its epilogue instead of regenerating P / G for gate_bwd
+GATE_FUSED = True
+
+
+def regen_pg(x, tri, wpf, wgf, vec, xs, plan, n):
+    """The training forward's bf16 P / G [M, D] (k3pipe.cu K3OV_SAVE, bitwise: same kernel arithmetic, same operands) without y / mu / rs
+    (K3OV_NOY). x: the K3 residual input [.., D] (the pair-write path: z1); plan: the forward's skip plan or None (masked items: P / G not
+    written, as the forward)."""
+    from . import h100_b200style_static as S
+
+    d, h = wpf.shape
+    m = x.numel() // d
+    cfg = S.PIPELINED[(d, h)]
+    kernel, smem = S.pipelined_kernel(d, h, cfg, True, (*(("-DK3OV_SKIP=1",) if plan is not None else ()), "-DK3OV_NOY=1"))
+    pv, gv = x.new_empty((m, d)), x.new_empty((m, d))
+    bn, _ = cfg
+    xm = I._map(x, [64, 64], [d, m], [d * 2])
+    fields = [
+        I._map(tri, [64, 64], [m, h], [m * 2]),
+        I._map(x, [64, 128], [d, m], [d * 2]),
+        I._map(wpf, [64, bn], [h, d], [h * 2]),
+        I._map(wgf, [64, bn], [d, d], [d * 2]),
+        xm,
+        xm,   # ym: never stored (K3OV_NOY)
+        vec, xs, m, m // 128, None, pv, gv, None, None, n,
+    ]
+    if plan is not None:
+        from .h100_b200style_mskip import k3_fields
+
+        fields += k3_fields(plan, n, x, x)   # yg: never written (K3OV_NOY)
+    kernel.launch((min(m // 128, num_sms(x.device.index)), 1, 1), (384, 1, 1), [T._launch_module().Struct(fields)], smem)
+    return pv, gv
+
+
+def _per_direction(h, direction):
+    """The hidden width of one direction: the planes the contraction pairs up (h = wp.shape[1]: both directions' hidden at direction 0)."""
+    return h // 2 if direction == 0 else h
 
 
 @lru_cache(None)
@@ -125,8 +178,17 @@ K3_PIPE = ("-DK3_XSPF=1", "-DK3_XEARLY=1", "-DK3_DESC=1", "-DK3_EPI2=1")
 K3_EXTRA: dict = {64: K3_PIPE, 128: K3_PIPE}
 
 
+#: (pair, hidden) whose backward K1 keeps a dedicated dplane tile (h100_b200style_dpl_pipeline, as the D256 front): the next dplane
+#: TMA load overlaps the epilogue
+K1WB_DPLPIPE = {(384, 256)}
+#: (pair, hidden) whose gate / LN_in backward run the warp-per-row kernels of h100_b200style_bwd_rows
+BWD_ROWS = {(384, 256)}
+#: (pair, hidden) whose dt GEMM runs with the LN_out backward in its epilogue (h100_b200style_dtl)
+BWD_DTL = {(384, 256)}
+
+
 @T.device_cache
-def _front_kernel(d, h, backward, cfg):
+def _front_kernel(d, h, backward, cfg, pipe=False, skip=False):
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
     name = "mw_b200style_k1wb" if backward else "mw_b200style_k1"
@@ -136,9 +198,17 @@ def _front_kernel(d, h, backward, cfg):
 
         name = "mw_b200style_k1wb_emitxn_tma"
         headers = prefetch_headers(headers)
+        if pipe:
+            from .h100_b200style_dpl_pipeline import headers as pipe384_headers
+
+            name = "mw_b200style_k1wb_d384_dplpipe"
+            headers = pipe384_headers(headers)
         from .h100_b200style_emitxn_tma import headers as emit_headers
 
         headers = emit_headers(headers)
+        if skip:   # masked-row skipping (TMN_K1_SKIP 2): masked row-pair tiles write zero dcat front columns and zero xn only
+            from .h100_b200style_mskip import headers as skip_headers
+            headers = skip_headers(headers)
     if backward and d == 256:
         name = "mw_b200style_k1wb_d256_dplpipe"
         from .h100_b200style_k1_prefetch import headers as prefetch256_headers
@@ -171,15 +241,18 @@ def _front_kernel(d, h, backward, cfg):
         "-DTMN_WSKIP=1",
         f"-DTMN_K1_BULK_STORE={int(not backward)}",
     ]
+    if skip:
+        assert backward and d == 384
+        flags.append("-DTMN_K1_SKIP=2")
     smem = I._k1_smem(d, (*cfg[:5], 2))
-    if backward and d == 256:
+    if backward and (d == 256 or pipe):
         smem += a * b // 64 * 4096
     kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1").kernel(name)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
 
 
-def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False):
+def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False, plan=None):
     if x.shape[-1] == 512:
         if dcat is not None and not normalized:
             from .h100_b200style_ss import front
@@ -189,10 +262,10 @@ def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized
             from .h100_b200style_ss_regtune import front
 
         return front(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn)
-    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn)
+    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn, plan)
 
 
-def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
+def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None):
     # Batched samples (x [B, n, n, d], B > 1): K1 takes the samples stacked along the slow token axis (K1Params.rows = B n; planes
     # [2 h, B n, n], the pair mask [B n, n]); the token-major saves (xs, xn, dpl, dcat) are [B n n, .] b-major.
     rows, n, d, h = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1], ab.shape[0] // 2
@@ -201,7 +274,8 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
         raise ValueError("D256/D384 backward K1 requires its normalized-input output")
     cfg = _config(d, dcat is not None)
     a, b, _, _, mb = cfg[:5]
-    kernel, smem = _front_kernel(d, h, dcat is not None, cfg)
+    bwd = dcat is not None
+    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None)
     tj = n // b
     tiles = (rows // a) * tj
     fields = [
@@ -234,6 +308,8 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
             fields.insert(5, I._map(xn, [64, 64], [d, m], [d * 2]))
         fields += [dpl, dcat, dcat.shape[1]]
     fields.append(0 if rows == n else rows)  # K1Params.rows (batched samples; 0 = one sample)
+    if plan is not None:  # K1Params stats_t + skip fields (TMN_K1_SKIP builds): stats_t, plan, z1, dcat, xn, ldcat
+        fields += [0, plan, None, dcat, xn, dcat.shape[1]]
     kernel.launch(
         (min(tiles, mb * num_sms(x.device.index)), 1, 1),
         (128 * (a * b // 64 + 1), 1, 1),
@@ -290,7 +366,8 @@ def _output_kernel(d, h, cfg, save=False):
 
 def _contract(ab, d, direction, out=None, table=None):
     """B200's contraction (``b200_infer._contract``) for both directions; one direction through ``_h100_bmm.contract`` (the measured
-    cuBLASLt configuration where ``table``, default ``LT_CONFIGS``, lists one)."""
+    cuBLASLt configuration where ``table``, default ``LT_CONFIGS``, lists one). ``d``: the hidden width of one direction
+    (``_per_direction``)."""
     from . import _h100_fp8
 
     if _h100_fp8.CONFIG is not None and out is None and direction != 0:  # experimental opt-in FP8 planes; unset = the bf16 route
@@ -343,9 +420,10 @@ def _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow, np_, d
     return tri
 
 
-def _saved(x, direction):
+def _saved(x, direction, h=None):
     rows, n, d = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1]  # batched samples: planes [c, B n, n], token saves [B n n, .]
-    m, h = rows * n, d * (2 if direction == 0 else 1)
+    m = rows * n
+    h = d * (2 if direction == 0 else 1) if h is None else h  # h: wp.shape[1] (both directions' hidden at direction 0)
     return [
         x.new_empty((2 * h, rows, n)),
         x.new_empty((h, rows, n)),
@@ -360,7 +438,12 @@ def _saved(x, direction):
 
 def _forward_fake(leaves, mask, ds, direction):
     """[y, *saved activations]: y like x, the saves as ``_saved`` lays them out."""
-    return [torch.empty_like(leaves[0]), *_saved(leaves[0], direction)]
+    x = leaves[0]
+    plan = ([x.new_empty((2 + 3 * x.shape[0] * x.shape[1] // 2,), dtype=torch.int32)] if direction & SKIP else [])   # the skip plan
+    saved = _saved(x, direction & ~(SKIP | REGEN), leaves[6].shape[1])
+    if direction & REGEN:   # the P / G slots hold the folded weights
+        saved[6:8] = [torch.empty_like(leaves[6]), torch.empty_like(leaves[5])]
+    return [torch.empty_like(x), *saved, *plan]
 
 
 def rowpad_serves(x, direction):
@@ -442,19 +525,24 @@ def _run_rowpad(leaves, mask, direction, out=None):
         from .h100_b200style_direct import front
 
         prow_ = rows if bsz > 1 else npad
-        if _split_planes(h, prow_, npad, direction, False):
+        # (the halves split serves hidden == pair only: hidden != pair keeps one K1 call)
+        if h == d and _split_planes(h, prow_, npad, direction, False):
             tri = _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow_, npad, direction)
         else:
             ab = x.new_empty((2 * h, prow_, npad))
             front(x, weights, token, gi, bi, ab, xs)
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
-            tri = _contract(ab, d, direction, table=LT_UNI if d in (64, 128) else None)  # [h, (B,) np, np]
+            tri = _contract(ab, _per_direction(h, direction), direction, table=LT_UNI if d in (64, 128) and h == d else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
         return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out)]
 
 
 def _run_forward(leaves, mask, ds, direction, save, out=None):
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
+    skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
+    # the fused gate backward (h100_b200style_k3gate): t with the extra mean rows, K3OV_MUB
+    gatef = GATE_FUSED and save and regen and skip and K1_URING and (x.shape[-1], leaves[6].shape[1]) in HIDDEN_NE_WIDTH
+    tout = None
     if not save and ds is None and rowpad_serves(x, direction):
         return _run_rowpad(leaves, mask, direction, out)
     # Batched samples (x [B, n, n, d], B > 1): tokens b-major (M = B n n). K1 stacks the samples along its slow token axis, the
@@ -468,10 +556,15 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         vec = x.new_empty((4, d), dtype=torch.float32)
         mu = x.new_empty((m,), dtype=torch.float32) if save else None
         rs = torch.empty_like(mu) if save else None
-        pv, gv = (x.new_empty((m, d)), x.new_empty((m, d))) if save else (None, None)
+        pv, gv = (x.new_empty((m, d)), x.new_empty((m, d))) if save and not regen else (None, None)   # regen: K3 skips the P / G stores
         # Emit the D512 normalized input here; backward reuses it directly.
         saved_xn = x.new_empty((m, d)) if save and d == 512 else None
         weights = (wl, wlg, wr, wrg)
+        plan = None
+        if skip:   # masked-row skipping: the row / row-pair order of the token mask (trimul checked the contract)
+            from .h100_b200style_mskip import plan as skip_plan
+
+            plan = skip_plan(mask)
         if not save and mask.numel() == 0 and d in (256, 384):
             # no mask at inference: the direct K1 on an all-true token mask (L bytes) instead of packing the weights and building and
             # reading a bf16 [L, L] pair mask (same products: every mask factor is 1). No-mask calls vs Anthropic: D384 L128 1.07 -> 0.84x,
@@ -484,22 +577,35 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             and mask.is_contiguous()
             and all(w.dtype == torch.bfloat16 and w.is_contiguous() for w in weights)
         ):
-            from .h100_b200style_direct import front
+            if K1_URING and (d, h) in HIDDEN_NE_WIDTH:
+                from .h100_b200style_k1_uring import front  # the unified-ring schedule-0 K1 (bit-identical planes, ~12 % faster at D384 / h256)
 
-            if _split_planes(h, rows, n, direction, save) and ds is None:
-                ab = None
-                tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
-            else:
                 ab = x.new_empty((2 * h, rows, n))
-                front(x, weights, mask, gi, bi, ab, xs)
-                tri = _contract(ab, d, direction)
+                front(x, weights, mask, gi, bi, ab, xs, plan=plan)
+                if gatef:   # the fused gate backward's dwp GEMM reads the LN_out mean as extra rows of t
+                    from .h100_b200style_k3gate import contract_out
+
+                    tout = contract_out(ab, h, rows, n)
+                tri = _contract(ab, _per_direction(h, direction), direction, out=tout)
+            else:
+                assert plan is None
+                from .h100_b200style_direct import front
+
+                # (the halves split serves hidden == pair only: hidden != pair keeps one K1 call, as before the split existed)
+                if h == d and _split_planes(h, rows, n, direction, save) and ds is None:
+                    ab = None
+                    tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
+                else:
+                    ab = x.new_empty((2 * h, rows, n))
+                    front(x, weights, mask, gi, bi, ab, xs)
+                    tri = _contract(ab, _per_direction(h, direction), direction)
         else:
             ab = x.new_empty((2 * h, rows, n))
             w1 = x.new_empty((4 * h, d))
             pack_into_cuda(w1, wl, wlg, wr, wrg)
             pm = owned_bf16_mask(mask, n, x.device, bsz)
             _front(x, w1, pm, gi, bi, ab, xs, xn=saved_xn)
-            tri = _contract(ab, d, direction)
+            tri = _contract(ab, _per_direction(h, direction), direction)
         # inference: the planes are dead once contracted; free them before y is allocated, so the peak is x + planes + tri (not
         # + y): at D384 L3968 (FoldJet 5I28 OpenDDE n=16, the structural-token refiner) that is 45 GiB instead of 56 GiB
         planes = ab if save else None
@@ -508,10 +614,19 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
         y = T.take_output(x) if out is None else out  # out: a caller-owned [B, n, n, d] buffer (chunked batches)
         cfg = _output_config(d)
-        if not save and ds is None:
-            from .h100_b200style_static import output_kernel
+        from . import h100_b200style_static as S
 
-            kernel, smem = output_kernel(d, h, _inference_output_config(d))
+        pipe = ds is None and (d, h) in S.PIPELINED  # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training
+        assert plan is None or pipe
+        assert not regen or (pipe and save)
+        if pipe:
+            cfg = S.PIPELINED[(d, h)]
+            kernel, smem = S.pipelined_kernel(
+                d, h, cfg, save, (("-DK3OV_SKIP=1",) if plan is not None else ()) + (("-DK3OV_FOLD=1",) if S.K3_FOLD and not save else ())
+                + (("-DK3OV_MUB=1",) if tout is not None else ())
+            )
+        elif not save and ds is None:
+            kernel, smem = S.output_kernel(d, h, _inference_output_config(d))
         else:
             kernel, smem = _output_kernel(d, h, cfg, save)
         bn = cfg[0]
@@ -527,7 +642,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     I._map(pv, [64, 64], [d, m], [d * 2]),
                     I._map(gv, [64, 64], [d, m], [d * 2]),
                 ]
-                if save and d in (256, 384, 512)
+                if save and d in (256, 384, 512) and not pipe   # (k3pipe stores P / G from registers: no maps)
                 else []
             ),
             vec,
@@ -541,17 +656,33 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             rs,
             n,
         ]
+        if tout is not None:   # K3OV_MUB: the LN_out mean (hi, lo) into t's extra rows
+            from .h100_b200style_k3gate import mub
+
+            fields.append(mub(tri, h, m))
+        if plan is not None:
+            from .h100_b200style_mskip import k3_fields
+
+            fields += k3_fields(plan, n, x, y)
         kernel.launch(
             (min(m // 128, num_sms(x.device.index)), 1, 1),
             (384, 1, 1),
             [T._launch_module().Struct(fields)],
             smem,
         )
-        return ([y, planes, tri, xs, mu, rs, vec, pv, gv] + ([saved_xn] if d == 512 else [])) if save else [y]
+        return (
+            (
+                [y, planes, tri, xs, mu, rs, vec, *((wpf, wgf) if regen else (pv, gv))]
+                + ([saved_xn] if d == 512 else [])
+                + ([plan] if plan is not None else [])
+            )
+            if save
+            else [y]
+        )
 
 
 @opaque(fake=_forward_fake, name="trimul_h100_schedule256_forward")
-def forward(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, direction: int) -> list[torch.Tensor]:
+def forward(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor | None, direction: int) -> list[torch.Tensor]:
     """B200-style TriMul training forward on sm_90a: [y, *saved activations for the backward]."""
     return _run_forward(leaves, mask, ds, direction, True)
 
@@ -601,7 +732,7 @@ def _backward_fake(leaves, mask, ds, direction, saved, dy, master_mask):
 def backward(
     leaves: list[torch.Tensor],
     mask: torch.Tensor,
-    ds: torch.Tensor,
+    ds: torch.Tensor | None,
     direction: int,
     saved: list[torch.Tensor],
     dy: torch.Tensor,
@@ -613,13 +744,14 @@ def backward(
 
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
     ab, tri, xs, mu, rs, vec, pv, gv = saved[:8]
+    skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
     n, d, h = x.shape[1], x.shape[-1], wp.shape[1]
     m, p = x.shape[0] * n * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
     with T.native_context(x.device):
         E = _aux()
         workspace = (
             x.new_empty(G.WORKSPACE, dtype=torch.uint8)
-            if any(G._selection(d, h, n, role) is not None for role in ("dt", "dwp", "dw", "dxn"))
+            if any(G._selection(d, h, n, role, m) is not None for role in ("dt", "dwp", "dw", "dxn"))
             else None
         )
         dy2 = dy.contiguous().view(m, d)
@@ -627,26 +759,64 @@ def backward(
         dcat = x.new_empty((m, 2 * p + d))
         s1, s2 = torch.empty_like(mu), torch.empty_like(mu)
         acc = x.new_empty((4 * d + 2 * h,), dtype=torch.float32)
-        E.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n)
+        rows = (d, h) in BWD_ROWS
+        assert rows or not skip
+        plan = None
+        if skip:   # masked-row skipping (see h100_b200style_mskip): the forward's plan (the last saved tensor)
+            plan = saved[-1]
+        tok = mask if skip else None
+        from . import h100_b200style_k3gate as KG
+
+        fused = regen and rows and skip and KG.has_rows(tri, h, m)   # the fused gate backward (the forward allocated t's extra rows)
+        if fused:   # K3 with the gate backward in its epilogue: dP, dG, s1 / s2 (P / G never written); r0 / r1 with the dwp GEMM below
+            assert ds is None
+            KG.gate(x, tri, pv, gv, vec, xs, plan, n, dy2, dpr, dcat[:, 2 * p :], s1, s2)
+            del pv, gv
+        elif regen:   # the saved P / G slots hold (wpf, wgf): regenerate P / G for the gate backward, freed right after it
+            assert ds is None
+            pv, gv = regen_pg(x, tri, pv, gv, vec, xs, plan, n)
+        if fused:
+            from . import h100_b200style_bwd_rows as RW
+        elif rows:
+            from . import h100_b200style_bwd_rows as RW
+
+            RW.gate_bwd(E, dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, tok)
+            del pv, gv
+        else:
+            E.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n)
         dt = torch.empty_like(tri)
-        E.lnout_bwd(
-            G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"),
-            tri,
-            mu,
-            rs,
-            s1,
-            s2,
-            go,
-            dt,
-            acc[4 * d :],
-        )
-        dwp = (
-            go[None, :] * (G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True) - acc[d : 2 * d, None])
-            + acc[:d, None] * bo[None, :]
-        )
-        dpl = _contract_bwd(ab, dt, d, direction)
-        w1 = x.new_empty((2 * p, d))
-        pack_into_cuda(w1, wl, wlg, wr, wrg)
+        dtl = False
+        if (d, h) in BWD_DTL:
+            from . import h100_b200style_dtl as DL
+
+            dtl = DL.serves(dpr, tri, wp)
+        if dtl:   # the dt GEMM with the LN_out backward in its epilogue (no dor round trip)
+            from .h100_b200style_mskip import SKIP_DTL
+
+            DL.dt_lnout(E, wp, dpr, tri, mu, rs, s1, s2, go, dt, acc[4 * d :], *((plan, n) if SKIP_DTL else ()))
+        else:
+            (functools.partial(RW.lnout_bwd, E) if rows else E.lnout_bwd)(
+                G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"),
+                tri,
+                mu,
+                rs,
+                s1,
+                s2,
+                go,
+                dt,
+                acc[4 * d :],
+            )
+        mwp = KG.dwp_r1(dpr, tri, h, m, acc, d) if fused else G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True)
+        # glue (hidden != pair rows path): the dwp affine, the gradient unpacking and the dtype casts in grads_out; the K1 weight stream
+        # and the dxn operand [w1; wg] packed together (no torch.cat)
+        dwp = None if rows else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
+        dpl = _contract_bwd(ab, dt, _per_direction(h, direction), direction)
+        wcat = RW.pack_cat(wl, wlg, wr, wrg, wg) if rows else None
+        if wcat is not None:
+            w1 = wcat[: 2 * p]
+        else:
+            w1 = x.new_empty((2 * p, d))
+            pack_into_cuda(w1, wl, wlg, wr, wrg)
         pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
         if d == 512:
             xn = saved[8]
@@ -654,14 +824,20 @@ def backward(
             emitted = True
         else:
             xn = x.new_empty((m, d))
-            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn)
-        mean, rstd = xs[:, 0].contiguous(), xs[:, 1].contiguous()
+            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan)
         if not emitted:
-            E.ln_apply(x.view(m, d), mean, rstd, gi, bi, xn)
+            E.ln_apply(x.view(m, d), xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, bi, xn)
         dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True)
-        dxn = G.mm(dcat, torch.cat((w1, wg)), workspace, d, h, n, "dxn")
+        dxn = G.mm(dcat, torch.cat((w1, wg)) if wcat is None else wcat, workspace, d, h, n, "dxn", m=m)
         dx = T.take_input_grad(x)
-        E.lnin_bwd(dxn, x.view(m, d), dy2, mean, rstd, gi, dx.view(m, d), acc[2 * d : 4 * d])
+        if rows:
+            RW.lnin_bwd(E, dxn, x.view(m, d), dy2, xs, gi, dx.view(m, d), acc[2 * d : 4 * d], tok, n)
+        else:
+            E.lnin_bwd(
+                dxn, x.view(m, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(m, d), acc[2 * d : 4 * d]
+            )
+        if rows:
+            return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d)]
         packed = dw[: 2 * p].reshape(p // 32, 2, 32, d)
         dg = packed[:, 0].reshape(p, d)
         dv = packed[:, 1].reshape(p, d)
@@ -725,9 +901,10 @@ class _Training(torch.autograd.Function):
         )
 
 
-def trimul(leaves, mask, ds, direction=0, out=None):
+def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
     """Explicit H=D Hopper candidate; direction 0=bidi, 1=outgoing, 2=incoming. x [B, n, n, d]: B > 1 runs the samples in the same
-    launches (tokens b-major; mask a token mask [B n] / pair mask [B n n] or empty, ds [B n, d])."""
+    launches (tokens b-major; mask a token mask [B n] / pair mask [B n n] or empty, ds [B n, d]). skip_masked_rows: exact masked-row tile
+    skipping (``h100_b200style_mskip``; the CALLER guarantees ln_out bias == 0 and not trained), used where its contract holds."""
     x = leaves[0]
     bsz = x.shape[0] if x.ndim == 4 else 0
     rowpad = (
@@ -751,9 +928,12 @@ def trimul(leaves, mask, ds, direction=0, out=None):
         raise ValueError(
             "B200-style Hopper TriMul requires BF16, D256/384/512, L a multiple of 128 (any L for one-sample, one-direction D256 / D384 inference)"
         )
-    h = x.shape[-1] * (2 if direction == 0 else 1)
+    h = leaves[6].shape[1] if leaves[6].ndim == 2 else -1
+    same = h == x.shape[-1] * (2 if direction == 0 else 1)
+    if not (same or (direction in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH)):
+        raise ValueError(f"B200-style Hopper TriMul requires hidden=D per direction, or one direction at (D, hidden) in {HIDDEN_NE_WIDTH}")
     if leaves[1].shape != (h, x.shape[-1]) or leaves[6].shape != (x.shape[-1], h):
-        raise ValueError("B200-style Hopper TriMul requires hidden=D per direction")
+        raise ValueError("B200-style Hopper TriMul: the projection shapes do not match the hidden width")
     expected = [(h, x.shape[-1])] * 4 + [(x.shape[-1], x.shape[-1]), (x.shape[-1], h)]
     if (
         len(leaves) != 11
@@ -777,6 +957,11 @@ def trimul(leaves, mask, ds, direction=0, out=None):
         or mask.numel() not in (0, bsz * x.shape[1], bsz * x.shape[1] ** 2)
     ):
         raise ValueError("invalid B200-style Hopper weights, norm affines, mask or dropout scale")
+    if skip_masked_rows:
+        from .h100_b200style_mskip import serves as skip_serves
+
+        if skip_serves(x, mask, ds, direction, h):
+            direction |= SKIP
     if not torch.is_grad_enabled():
         # fp32 masters: the bf16 casts once per parameter version, not per call (FoldJet: thousands of copy launches per trunk)
         mats = list(leaves[1:7])
@@ -797,8 +982,15 @@ def trimul(leaves, mask, ds, direction=0, out=None):
             inference_into(kernel_leaves, mask, ds, direction, out)
             return out
         return inference(kernel_leaves, mask, ds, direction)
-    if ds is None:
+    if ds is None and not ((direction & ~SKIP) in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH):
+        # (hidden != pair: no dropout scale at all -- K3 and the gate backward skip their per-element ds loads when it is absent, the
+        # same products as a unit scale; the long-scoreboard stall of the training K3 epilogue)
         from ._h100_pack import training_unit_scale
 
         ds = training_unit_scale(x)
+    from .h100_b200style_static import PIPELINED
+
+    # the k3pipe training forward: P / G regenerated in the backward (REGEN_PG), or not needed at all (GATE_FUSED under the skip contract)
+    if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED:
+        direction |= REGEN
     return _Training.apply(direction, mask, ds, *leaves)
