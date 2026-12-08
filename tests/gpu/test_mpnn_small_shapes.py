@@ -36,7 +36,7 @@ def test_small_shapes_launch(length, samples, train, replay, request):
 
 @pytest.mark.parametrize("tabled", [True, False])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("rows", [64, 4096, 8192, 12288])
+@pytest.mark.parametrize("rows", [64, 4096, 8192, 12288, 460800])
 def test_edge_input_backward_launches(rows, dtype, tabled, monkeypatch):
     """Table entries and defaults both have to fit the card's shared memory: the key does not tell an fp32 input from a bf16 one."""
     from foldjet_engine.kernels import _launch_config

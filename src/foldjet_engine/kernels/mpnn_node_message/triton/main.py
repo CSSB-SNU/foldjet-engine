@@ -37,6 +37,7 @@ import triton
 from foldjet_engine.kernels._shape_key import both_key
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._launch_config import configured
+from foldjet_engine.kernels.mpnn_decoder_preact.triton import message_bwd_fused
 import triton.language as tl
 
 
@@ -738,11 +739,46 @@ def _compute_forward_op(
     return reduced, preactivation, hidden
 
 
+def _fused_backward_fake(grad_reduced, preactivation, hidden, edge_states, index, edge_weight, hidden_weight, mask, neighbor_scale: int, incoming):
+    width = edge_states.shape[-1]
+    nodes = edge_states.numel() // (edge_states.shape[-2] * width)
+    f = dict(dtype=torch.float32)
+    return (
+        torch.empty_like(edge_states),
+        grad_reduced.new_empty((nodes, width), **f),
+        grad_reduced.new_empty((nodes, width), **f),
+        grad_reduced.new_empty((width, width), **f),
+        grad_reduced.new_empty((width, width), **f),
+        grad_reduced.new_empty(width, **f),
+    )
+
+
+@opaque(fake=_fused_backward_fake, name="mpnn_node_message_compute_bwd_fused_v1")
+def _fused_backward_op(
+    grad_reduced: torch.Tensor,
+    preactivation: torch.Tensor,
+    hidden: torch.Tensor,
+    edge_states: torch.Tensor,
+    index: torch.Tensor,
+    edge_weight: torch.Tensor,
+    hidden_weight: torch.Tensor,
+    mask: torch.Tensor,
+    neighbor_scale: int,
+    incoming: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(dE, dq, dneighbor, dWe, dWh, dbh)`` from one split-K kernel (``kernels/mpnn_decoder_preact/triton/message_bwd_fused.py``)."""
+    grad_edge, grad_query, grad_neighbor, _, grad_edge_weight, grad_hidden_weight, grad_bias = message_bwd_fused.fused_message_backward(
+        grad_reduced, preactivation, hidden, edge_states, index, edge_weight, hidden_weight, mask, None, None, neighbor_scale, True, incoming
+    )
+    return grad_edge, grad_query, grad_neighbor, grad_edge_weight, grad_hidden_weight, grad_bias
+
+
 class _NodeMessageCompute(torch.autograd.Function):
-    """Save two projection results and expose native backward operations to AOTAutograd."""
+    """Save two projection results and expose native backward operations to AOTAutograd (or, where the card's launch table carries it,
+    run the whole edge-sized backward as one kernel)."""
 
     @staticmethod
-    def forward(ctx, edge, query, neighbor, index, w1, w2, bias, mask, scale):
+    def forward(ctx, edge, query, neighbor, index, w1, w2, bias, mask, scale, pass_edge):
         reduced, preactivation, hidden = _compute_forward_op(
             edge,
             query,
@@ -758,13 +794,34 @@ class _NodeMessageCompute(torch.autograd.Function):
         ctx.neighbor_shape = neighbor.shape
         ctx.query_dtype, ctx.neighbor_dtype, ctx.bias_dtype = query.dtype, neighbor.dtype, bias.dtype
         ctx.scale = scale
-        return reduced
+        if not pass_edge:
+            return reduced
+        ctx.set_materialize_grads(False)  # no consumer of the edge handle: its gradient arrives as None, not as zeros
+        return reduced, edge
 
     @staticmethod
-    def backward(ctx, grad_reduced):
+    def backward(ctx, grad_reduced, grad_pass=None):
         from foldjet_engine.kernels.mpnn_message.triton.main import _backward_from_projected
 
         edge, index, w1, w2, mask, preactivation, hidden = ctx.saved_tensors
+        nodes = ctx.neighbor_shape[0] * ctx.neighbor_shape[1]
+        if message_bwd_fused.enabled(nodes, edge.shape[-2], False) and not torch.are_deterministic_algorithms_enabled():
+            grad_edge, grad_query, grad_neighbor, grad_w1, grad_w2, grad_bias = _fused_backward_op(
+                grad_reduced.contiguous(), preactivation, hidden, edge, index, w1, w2, mask, ctx.scale,
+                None if grad_pass is None else grad_pass.contiguous(),
+            )
+            return (
+                grad_edge,
+                grad_query.view(ctx.neighbor_shape).to(ctx.query_dtype),
+                grad_neighbor.view(ctx.neighbor_shape).to(ctx.neighbor_dtype),
+                None,
+                grad_w1.to(w1.dtype),
+                grad_w2.to(w2.dtype),
+                grad_bias.to(ctx.bias_dtype),
+                None,
+                None,
+                None,
+            )
         grad_preactivation, grad_w2, grad_bias, _, _ = _backward_from_projected(
             preactivation,
             w2,
@@ -790,7 +847,9 @@ class _NodeMessageCompute(torch.autograd.Function):
             .view(ctx.neighbor_shape)
             .to(ctx.neighbor_dtype)
         )
-        return (grad_edge, grad_query, grad_neighbor, None, grad_w1, grad_w2, grad_bias.to(ctx.bias_dtype), None, None)
+        if grad_pass is not None:
+            grad_edge = grad_edge + grad_pass
+        return (grad_edge, grad_query, grad_neighbor, None, grad_w1, grad_w2, grad_bias.to(ctx.bias_dtype), None, None, None)
 
 
 def triton_node_message_reduce_compute(
@@ -803,10 +862,15 @@ def triton_node_message_reduce_compute(
     hidden_bias: torch.Tensor,
     edge_mask: torch.Tensor,
     neighbor_scale: int,
-) -> torch.Tensor:
-    """Use the saved-projection training policy, sharing no-save inference with memory."""
+    pass_edge_states: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Use the saved-projection training policy, sharing no-save inference with memory.
+
+    ``pass_edge_states``: return ``(reduced, edges)`` where ``edges`` is the edge states for the NEXT consumer of the same tensor. Where the
+    one-kernel backward is enabled, that consumer's edge gradient then arrives here and is added in the kernel's pass instead of by
+    autograd's separate edge-sized add; everywhere else ``edges`` is the input tensor itself."""
     if not torch.is_grad_enabled():
-        return _forward_op(
+        reduced = _forward_op(
             edge_states,
             query_projection,
             neighbor_projection,
@@ -817,7 +881,14 @@ def triton_node_message_reduce_compute(
             edge_mask,
             neighbor_scale,
         )
-    return _NodeMessageCompute.apply(
+        return (reduced, edge_states) if pass_edge_states else reduced
+    nodes = edge_states.numel() // (edge_states.shape[-2] * edge_states.shape[-1])
+    pass_edge = (
+        pass_edge_states
+        and message_bwd_fused.enabled(nodes, edge_states.shape[-2], False)
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+    result = _NodeMessageCompute.apply(
         edge_states,
         query_projection,
         neighbor_projection,
@@ -827,4 +898,8 @@ def triton_node_message_reduce_compute(
         hidden_bias,
         edge_mask,
         neighbor_scale,
+        pass_edge,
     )
+    if pass_edge or not pass_edge_states:
+        return result
+    return result, edge_states

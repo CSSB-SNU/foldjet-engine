@@ -44,3 +44,6 @@ Each entry: `- **N** (date): text`.
   RTX 5090, triton bf16, compile + CUDA graph, M = 25 (without -> with sharing, plus the helper's own 0.10 - 0.25 ms on the GPU):
   4GYT 1.13 -> 0.68 ms, 2GFB 6.59 -> 2.60 ms, a 20-atom ligand at L = 256 / 1024 / 4096: 0.84 -> 0.53, 2.27 -> 0.94, 7.17 -> 2.61 ms
   (`tests/tools/ligand_share_bench.py`).
+
+- **3** (2026-12-08): training on the RTX 5090: the shared encoder and decoder layers (K = 32) run the one-kernel node-message backward
+  (ProteinMPNN triton 6) where its launch table carries the node bucket.
