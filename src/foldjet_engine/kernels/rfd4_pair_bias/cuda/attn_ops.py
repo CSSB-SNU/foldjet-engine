@@ -3,8 +3,8 @@
     bias[b, h, i, j] = m_i m_j ? (W @ rms_norm(z, w, eps))[b, i, j, h] : (m_i ? -1e4 : 0)
 
 the upstream ``to_bias(pair_norm(z))`` + ``masked_fill(~pair_mask, -1e4)`` + ``masked_fill(row without a valid key, 0)``, as the [B, H, N, N]
-bf16 ``attn_mask`` SDPA takes. z [B, N, N, C] bf16 (C 256 / 384), m [B, N] bool, w [C] (RMSNorm weight), W [H, C] (H 12 / 16). The
-backward reads SDPA's bf16 bias gradient and returns dz (bf16) and the per-CTA Gz = g^T (z rstd) partials (summed in order: bitwise repeatable), from which dW = Gz diag(w) and dw = colsum(W * Gz).
+``attn_mask`` SDPA takes, bf16 (inference, as upstream under bf16 autocast) or fp32 (training: the logits are not rounded). z [B, N, N, C] bf16 (C 256 / 384), m [B, N] bool, w [C] (RMSNorm weight), W [H, C] (H 12 / 16). The
+backward reads the bias gradient (cast to bf16) and returns dz (bf16) and the per-CTA Gz = g^T (z rstd) partials (summed in order: bitwise repeatable), from which dW = Gz diag(w) and dw = colsum(W * Gz).
 """
 
 from __future__ import annotations
@@ -42,13 +42,13 @@ def _hp(ht: int) -> int:
     return 16 if ht <= 16 else 32
 
 
-def _fwd_fake(z, m, wp, hg, g, eps):
-    return z.new_empty((g, z.shape[0], hg, z.shape[1], z.shape[1]))
+def _fwd_fake(z, m, wp, hg, g, eps, fp32):
+    return z.new_empty((g, z.shape[0], hg, z.shape[1], z.shape[1]), dtype=torch.float32 if fp32 else z.dtype)
 
 
 @opaque(fake=_fwd_fake, name="rfd4_attn_bias_tc_fwd")
-def _fwd(z: torch.Tensor, m: torch.Tensor, wp: torch.Tensor, hg: int, g: int, eps: float) -> torch.Tensor:
-    out = z.new_empty((g, z.shape[0], hg, z.shape[1], z.shape[1]))
+def _fwd(z: torch.Tensor, m: torch.Tensor, wp: torch.Tensor, hg: int, g: int, eps: float, fp32: bool) -> torch.Tensor:
+    out = z.new_empty((g, z.shape[0], hg, z.shape[1], z.shape[1]), dtype=torch.float32 if fp32 else z.dtype)
     _ext().fwd(z, m, wp, out, int(hg), int(g), float(eps))
     return out
 
@@ -103,31 +103,31 @@ def _folded(ws, Ws):
 
 
 class _SharedBias(torch.autograd.Function):
-    """(z, m, eps, w_1, W_1[, w_2, W_2]) -> (bias_1[, bias_2], z): the masked SDPA biases of 1 or 2 attention blocks that read the same z,
-    and z itself, whose gradient (from z's other consumers) the backward kernel adds into dz."""
+    """(z, m, eps, fp32, w_1, W_1[, w_2, W_2]) -> (bias_1[, bias_2], z): the masked SDPA biases of 1 or 2 attention blocks that read the same
+    z, and z itself, whose gradient (from z's other consumers) the backward kernel adds into dz."""
 
     @staticmethod
-    def forward(ctx, z, m, eps, *params):
+    def forward(ctx, z, m, eps, fp32, *params):
         ws, Ws = params[0::2], params[1::2]
         g, hg = len(ws), Ws[0].shape[0]
         zc = z.contiguous()
         mb = m.bool().contiguous()
         wp = _folded(ws, Ws)
-        out = _fwd(zc, mb, wp.to(torch.bfloat16).contiguous(), hg, g, eps)
+        out = _fwd(zc, mb, wp.to(torch.bfloat16).contiguous(), hg, g, eps, fp32)
         ctx.save_for_backward(zc, mb, wp, *params)
-        ctx.eps, ctx.g, ctx.hg = eps, g, hg
+        ctx.eps, ctx.g, ctx.hg, ctx.bias_dtype = eps, g, hg, out.dtype
         return (*out.unbind(0), z.view_as(z))
 
     @staticmethod
     def backward(ctx, *grads):
         zc, mb, wp, *params = ctx.saved_tensors
         g, hg = ctx.g, ctx.hg
-        dT = torch.stack([gr if gr is not None else zc.new_zeros((zc.shape[0], hg, zc.shape[1], zc.shape[1]))
+        dT = torch.stack([gr if gr is not None else zc.new_zeros((zc.shape[0], hg, zc.shape[1], zc.shape[1]), dtype=ctx.bias_dtype)
                           for gr in grads[:g]]).to(torch.bfloat16).contiguous()
         dpass = grads[g]
         dpass = dpass.to(torch.bfloat16).contiguous() if dpass is not None else zc.new_empty((0,))
         dz, gz = (_bwd2 if BWD2 else _bwd)(zc, mb, wp.t().to(torch.bfloat16).contiguous(), dT, dpass, hg, g, ctx.eps)
-        out = [dz, None, None]
+        out = [dz, None, None, None]
         for k in range(g):
             w, W = params[2 * k], params[2 * k + 1]
             gk = gz[k * hg:(k + 1) * hg]
@@ -135,13 +135,14 @@ class _SharedBias(torch.autograd.Function):
         return tuple(out)
 
 
-def shared_bias(z: torch.Tensor, m: torch.Tensor, eps: float, norms_and_projs) -> tuple:
+def shared_bias(z: torch.Tensor, m: torch.Tensor, eps: float, norms_and_projs, fp32: bool) -> tuple:
     """``norms_and_projs``: [(w, W), ...] of 1 or 2 attention blocks reading this z (w: the pair RMSNorm weight [C], W: to_bias [H, C]).
-    Returns (bias per block [B, H, N, N] bf16 ..., z) -- use the returned z downstream so its gradient joins dz in one kernel."""
+    Returns (bias per block [B, H, N, N] ..., z) -- use the returned z downstream so its gradient joins dz in one kernel. ``fp32``: the bias
+    (the pair-bias logits) in fp32, unrounded -- every training pass, with or without autograd; False: bf16, as upstream's inference."""
     flat = [t for wW in norms_and_projs for t in wW]
-    return _SharedBias.apply(z, m, eps, *flat)
+    return _SharedBias.apply(z, m, eps, bool(fp32), *flat)
 
 
-def attn_bias(z: torch.Tensor, m: torch.Tensor, w: torch.Tensor, W: torch.Tensor, eps: float) -> torch.Tensor:
-    """One block's [B, H, N, N] bf16 masked SDPA bias (module docstring); N % 128 == 0 (``supported``)."""
-    return _SharedBias.apply(z, m, eps, w, W)[0]
+def attn_bias(z: torch.Tensor, m: torch.Tensor, w: torch.Tensor, W: torch.Tensor, eps: float, fp32: bool) -> torch.Tensor:
+    """One block's [B, H, N, N] masked SDPA bias (module docstring; ``fp32`` as in :func:`shared_bias`); N % 128 == 0 (``supported``)."""
+    return _SharedBias.apply(z, m, eps, bool(fp32), w, W)[0]

@@ -54,12 +54,18 @@ DEVI void ldb_kn(uint32_t* b, uint32_t s, int k0, int n0) {
   ldsm4t(b[0], b[1], b[2], b[3], s + swz(k0 + (l & 7) + ((l >> 3) & 1) * 8, n0 + (l >> 4) * 8));
 }
 
+// BT: the pair-bias element type, bf16 (inference) or float (training: fp32 logits into the softmax).
+template <class BT> struct BiasPair { using type = uint32_t; };
+template <> struct BiasPair<float> { using type = float2; };
+DEVI float2 bias2(uint32_t v) { return unpack2(v); }
+DEVI float2 bias2(float2 v) { return v; }
+
 // grid (N / 64, H, B), 128 threads: 64 query rows (16 per warp) against all N keys, online softmax over 64-key blocks.
 // QK [M, 2D] (qn | kn), P [M, 4D] (v at 2D, g at 3D), bias [B, H, N, N]. Writes OG = sigmoid(g) O (bf16 [M, D]); with SAVE also
 // O (bf16) and lse [B, H, N] (log2 units of the scaled logits).
 // KS = 2: 8 warps, warp w takes query rows (w & 3) * 16 and the key blocks j with j % 2 == w / 4; the two halves merge (m, l, acc) in smem.
-template <int NB, bool SAVE, int KS>
-__global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ QK, const bf16* __restrict__ P, const bf16* __restrict__ bias,
+template <int NB, bool SAVE, int KS, class BT>
+__global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ QK, const bf16* __restrict__ P, const BT* __restrict__ bias,
                                                   bf16* __restrict__ O, bf16* __restrict__ OG, float* __restrict__ lse, int H, float sl2) {
   constexpr int N = NB * 64;
   const int qt = blockIdx.x, h = blockIdx.y, b = blockIdx.z, D = H * 64;
@@ -76,7 +82,7 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
     cp_commit();
   }
   const int q0 = qt * 64 + w * 16 + (l >> 2);            // this thread's rows q0, q0 + 8
-  const bf16* brow = bias + (((size_t)b * H + h) * N + q0) * N + (l & 3) * 2;
+  const BT* brow = bias + (((size_t)b * H + h) * N + q0) * N + (l & 3) * 2;
   float mx[2] = {-1e30f, -1e30f}, ls[2] = {0.f, 0.f}, acc[8][4];
 #pragma unroll
   for (int i = 0; i < 8; i++) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
@@ -84,11 +90,12 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
 #pragma unroll
   for (int it = 0; it < NB / KS; it++) {
     const int j = it * KS + kh;
-    uint32_t bb[8][2];
+    using BP = typename BiasPair<BT>::type;
+    BP bb[8][2];
 #pragma unroll
     for (int nt = 0; nt < 8; nt++) {
-      bb[nt][0] = __ldg(reinterpret_cast<const unsigned int*>(brow + j * 64 + nt * 8));
-      bb[nt][1] = __ldg(reinterpret_cast<const unsigned int*>(brow + 8 * N + j * 64 + nt * 8));
+      bb[nt][0] = __ldg(reinterpret_cast<const BP*>(brow + j * 64 + nt * 8));
+      bb[nt][1] = __ldg(reinterpret_cast<const BP*>(brow + 8 * N + j * 64 + nt * 8));
     }
     cp_wait_dyn(NB - KS * (it + 1));
     __syncthreads();
@@ -111,7 +118,7 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
     float bm[2] = {-1e30f, -1e30f};
 #pragma unroll
     for (int nt = 0; nt < 8; nt++) {
-      float2 b0 = unpack2(bb[nt][0]), b1 = unpack2(bb[nt][1]);
+      float2 b0 = bias2(bb[nt][0]), b1 = bias2(bb[nt][1]);
       s[nt][0] = s[nt][0] * sl2 + b0.x * LOG2E; s[nt][1] = s[nt][1] * sl2 + b0.y * LOG2E;
       s[nt][2] = s[nt][2] * sl2 + b1.x * LOG2E; s[nt][3] = s[nt][3] * sl2 + b1.y * LOG2E;
       bm[0] = fmaxf(bm[0], fmaxf(s[nt][0], s[nt][1])); bm[1] = fmaxf(bm[1], fmaxf(s[nt][2], s[nt][3]));
@@ -192,10 +199,10 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
 // grid (N / 64, H, B), 128 threads: 64 keys (16 per warp) against all N queries (64-query blocks, 2-stage cp.async ring).
 // dK (fp32 [M, D]) and dV (bf16 into dP[:, 2D:3D]) complete per CTA; dQ as NB fp32 partials dqp[kt] [M, D]; dbias [B, H, N, N] bf16.
 // QS > 1: the queries are split over QS CTAs per key tile (blocks i = qs, qs + QS, ...); dK / dV leave as QS fp32 partials.
-template <int NB, int QS>
+template <int NB, int QS, class BT>
 __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, const bf16* __restrict__ P, const bf16* __restrict__ dO,
-                                                  const bf16* __restrict__ bias, const float* __restrict__ lse, const float* __restrict__ Dd,
-                                                  bf16* __restrict__ dbias, float* __restrict__ dqp, float* __restrict__ dkf, float* __restrict__ dvf,
+                                                  const BT* __restrict__ bias, const float* __restrict__ lse, const float* __restrict__ Dd,
+                                                  BT* __restrict__ dbias, float* __restrict__ dqp, float* __restrict__ dkf, float* __restrict__ dvf,
                                                   int H, float sl2, float scale) {
   constexpr int N = NB * 64, NI = NB / QS;
   static_assert(NB % QS == 0, "query split");
@@ -203,17 +210,23 @@ __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, c
   const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
   extern __shared__ __align__(1024) uint8_t sm[];
   // K | V | 2 x (Q | dO | bias) | dS | 2 x (lse | Dd)
-  const uint32_t sK = smem_u32(sm), sV = sK + 8192, sR = sV + 8192, sS = sR + 2 * 24576;
-  float* sL = reinterpret_cast<float*>(sm + 16384 + 2 * 24576 + 8192);
+  constexpr bool B32 = sizeof(BT) == 4;                 // fp32 bias tile: plain row-major [q][key] floats (16 KB)
+  constexpr int STAGE = 16384 + 4096 * sizeof(BT);
+  const uint32_t sK = smem_u32(sm), sV = sK + 8192, sR = sV + 8192, sS = sR + 2 * STAGE;
+  float* sL = reinterpret_cast<float*>(sm + 16384 + 2 * STAGE + 8192);
   const size_t rb = (size_t)b * N, bh = (size_t)b * H + h;
   load_tile(sK, QK + (rb + kt * 64) * 2 * D + D + h * 64, 2 * D);
   load_tile(sV, P + (rb + kt * 64) * 4 * D + 2 * D + h * 64, 4 * D);
   auto issue = [&](int it) {
     const int i = qs + it * QS;
-    const uint32_t st = sR + (it & 1) * 24576;
+    const uint32_t st = sR + (it & 1) * STAGE;
     load_tile(st, QK + (rb + i * 64) * 2 * D + h * 64, 2 * D);
     load_tile(st + 8192, dO + (rb + i * 64) * D + h * 64, D);
-    load_tile(st + 16384, bias + (bh * N + i * 64) * N + kt * 64, N);
+    if constexpr (B32) {
+      for (int c = threadIdx.x; c < 1024; c += 128) cp16(st + 16384 + c * 16, bias + (bh * N + i * 64 + (c >> 4)) * N + kt * 64 + (c & 15) * 4);
+    } else {
+      load_tile(st + 16384, bias + (bh * N + i * 64) * N + kt * 64, N);
+    }
     if (threadIdx.x < 32) {
       const int t = threadIdx.x;      // 16 chunks of lse, 16 of Dd
       const float* src = (t < 16 ? lse : Dd) + bh * N + i * 64 + (t & 15) * 4;
@@ -237,7 +250,7 @@ __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, c
 #pragma unroll
       for (int kk = 0; kk < 4; kk++) { lda(kf[kk], sK, w * 16, kk * 16); lda(vf[kk], sV, w * 16, kk * 16); }
     }
-    const uint32_t sQ = sR + (it & 1) * 24576, sO = sQ + 8192, sB = sQ + 16384;
+    const uint32_t sQ = sR + (it & 1) * STAGE, sO = sQ + 8192, sB = sQ + 16384;
     const float* L = sL + (it & 1) * 128;
     float s[8][4], dp[8][4];
 #pragma unroll
@@ -263,7 +276,9 @@ __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, c
 #pragma unroll
       for (int k = 0; k < 4; k++) {
         const int q = qc + (k & 1), key = kr + (k >> 1) * 8;
-        const float bv = __bfloat162float(*reinterpret_cast<const bf16*>(sm + (sB - sK) + swz(q, key)));
+        float bv;
+        if constexpr (B32) bv = reinterpret_cast<const float*>(sm + (sB - sK))[q * 64 + key];
+        else bv = __bfloat162float(*reinterpret_cast<const bf16*>(sm + (sB - sK) + swz(q, key)));
         const float p = ex2(s[nt][k] * sl2 + bv * LOG2E - L[q]);
         s[nt][k] = p;
         dp[nt][k] = p * (dp[nt][k] - L[64 + q]);
@@ -295,6 +310,7 @@ __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, c
       for (int k = 0; k < 4; k++) {
         const int q = qc + (k & 1), key = kr + (k >> 1) * 8;
         *reinterpret_cast<bf16*>(sm + (sS - sK) + swz(q, key)) = __float2bfloat16(dp[nt][k]);
+        if constexpr (B32) dbias[(bh * N + i * 64 + q) * N + kt * 64 + key] = dp[nt][k];   // (one key per lane: the warp coalesces)
       }
     }
     __syncthreads();
@@ -323,11 +339,13 @@ __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, c
         for (int nt = 0; nt < 8; nt++) *reinterpret_cast<float2*>(dst + nt * 8) = make_float2(dq[nt][2 * r] * scale, dq[nt][2 * r + 1] * scale);
       }
     }
-    // dbias tile store (coalesced 16-B chunks)
+    // dbias tile store (coalesced 16-B chunks); the fp32 form was written from the registers above
+    if constexpr (!B32) {
 #pragma unroll
-    for (int c = 0; c < 4; c++) {
-      const int id = threadIdx.x + 128 * c, r = id >> 3, ch = id & 7;
-      *reinterpret_cast<uint4*>(dbias + (bh * N + i * 64 + r) * N + kt * 64 + ch * 8) = *reinterpret_cast<const uint4*>(sm + (sS - sK) + swz(r, ch * 8));
+      for (int c = 0; c < 4; c++) {
+        const int id = threadIdx.x + 128 * c, r = id >> 3, ch = id & 7;
+        *reinterpret_cast<uint4*>(dbias + (bh * N + i * 64 + r) * N + kt * 64 + ch * 8) = *reinterpret_cast<const uint4*>(sm + (sS - sK) + swz(r, ch * 8));
+      }
     }
     __syncthreads();
   }

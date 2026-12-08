@@ -265,10 +265,11 @@ __global__ void __launch_bounds__(128) k_qk_bwd(const float* __restrict__ dqp, i
 }
 
 // ------------------------------------------------------------------------------------------------ R3: output scale + residual + AdaLN 2
-// x1 = bf16(m (y1 sigmoid(ps1) + m x));  t = m (x1 r3 sigmoid(pg2) + b2)
-template <int CH>
+// x1 = bf16(m (y1 sigmoid(ps1) + m x));  t = m (x1 r3 sigmoid(pg2) + b2).  XT = float (calls without autograd): x1 is not rounded, as the
+// compiled upstream block keeps its attention residual in fp32 up to the block output.
+template <int CH, class XT>
 __global__ void __launch_bounds__(128) k_r3_fwd(const bf16* __restrict__ y1, const bf16* __restrict__ x, const uint8_t* __restrict__ mask,
-                                                const bf16* __restrict__ yb, int ldyb, const float* __restrict__ bgb, const bf16* __restrict__ ys, int ldys, bf16* __restrict__ x1o,
+                                                const bf16* __restrict__ yb, int ldyb, const float* __restrict__ bgb, const bf16* __restrict__ ys, int ldys, XT* __restrict__ x1o,
                                                 bf16* __restrict__ t, float* __restrict__ r3o, float eps) {
   constexpr int D = CH * 256;
   ROW;
@@ -283,10 +284,12 @@ __global__ void __launch_bounds__(128) k_r3_fwd(const bf16* __restrict__ y1, con
     cvt8(Y[c], y); cvt8(X[c], xx); cvt8(S1[c], s);
 #pragma unroll
     for (int k = 0; k < 8; k++) {
-      v[c][k] = __bfloat162float(__float2bfloat16(m * (y[k] * sigm(s[k]) + m * xx[k])));
+      v[c][k] = m * (y[k] * sigm(s[k]) + m * xx[k]);
+      if constexpr (sizeof(XT) == 2) v[c][k] = __bfloat162float(__float2bfloat16(v[c][k]));
       ss += v[c][k] * v[c][k];
     }
-    st8(x1o + (size_t)row * D + COL(c), v[c]);
+    if constexpr (sizeof(XT) == 2) st8(x1o + (size_t)row * D + COL(c), v[c]);
+    else st8f(x1o + (size_t)row * D + COL(c), v[c]);
   }
   const float r3 = rsqrtf(wsum(ss) / D + eps);
 #pragma unroll
@@ -353,18 +356,20 @@ __global__ void __launch_bounds__(128) k_r3_bwd(const bf16* __restrict__ dt, con
 
 // ------------------------------------------------------------------------------------------------ R4: output scale + residual
 // out = m (y2 sigmoid(ps2) + x1)
-template <int CH>
-__global__ void __launch_bounds__(128) k_r4_fwd(const bf16* __restrict__ y2, const bf16* __restrict__ x1, const bf16* __restrict__ ys, int ldys,
+template <int CH, class XT>
+__global__ void __launch_bounds__(128) k_r4_fwd(const bf16* __restrict__ y2, const XT* __restrict__ x1, const bf16* __restrict__ ys, int ldys,
                                                 const uint8_t* __restrict__ mask, bf16* __restrict__ out) {
   constexpr int D = CH * 256;
   ROW;
-  uint4 Y[CH], X[CH], S[CH];
-  ldrow<CH>(Y, y2 + (size_t)row * D); ldrow<CH>(X, x1 + (size_t)row * D); ldrow<CH>(S, ys + (size_t)row * ldys + D);
+  uint4 Y[CH], S[CH];
+  ldrow<CH>(Y, y2 + (size_t)row * D); ldrow<CH>(S, ys + (size_t)row * ldys + D);
   const float m = mask[row] ? 1.f : 0.f;
 #pragma unroll
   for (int c = 0; c < CH; c++) {
     float y[8], xx[8], s[8], o[8];
-    cvt8(Y[c], y); cvt8(X[c], xx); cvt8(S[c], s);
+    cvt8(Y[c], y); cvt8(S[c], s);
+    if constexpr (sizeof(XT) == 2) ld8(x1 + (size_t)row * D + COL(c), xx);
+    else ld8f(x1 + (size_t)row * D + COL(c), xx);
 #pragma unroll
     for (int k = 0; k < 8; k++) o[k] = m * (y[k] * sigm(s[k]) + xx[k]);
     st8(out + (size_t)row * D + COL(c), o);
@@ -652,7 +657,10 @@ void qk_bwd(at::Tensor dqp, at::Tensor dk, at::Tensor dv, at::Tensor P, at::Tens
 }
 void r3_fwd(at::Tensor y1, at::Tensor x, at::Tensor mask, at::Tensor yb, at::Tensor bgb, at::Tensor ys, at::Tensor x1, at::Tensor t, at::Tensor r3, double eps) {
   int M = x.size(0); CHK(M, x.size(1));
-  k_r3_fwd<3><<<RGRID(M), 128, 0, S()>>>(CBF(y1), CBF(x), U8(mask), CBF(yb), yb.stride(0), F32(bgb), CBF(ys), ys.stride(0), BF(x1), BF(t), F32(r3), (float)eps);
+  if (x1.scalar_type() == at::kFloat)
+    k_r3_fwd<3, float><<<RGRID(M), 128, 0, S()>>>(CBF(y1), CBF(x), U8(mask), CBF(yb), yb.stride(0), F32(bgb), CBF(ys), ys.stride(0), F32(x1), BF(t), F32(r3), (float)eps);
+  else
+    k_r3_fwd<3, bf16><<<RGRID(M), 128, 0, S()>>>(CBF(y1), CBF(x), U8(mask), CBF(yb), yb.stride(0), F32(bgb), CBF(ys), ys.stride(0), BF(x1), BF(t), F32(r3), (float)eps);
 }
 void r3_bwd(at::Tensor dt, at::Tensor dout, at::Tensor x1, at::Tensor r3, at::Tensor yb, at::Tensor bgb, at::Tensor ys, at::Tensor y1, at::Tensor mask,
             at::Tensor dy1, at::Tensor dyb, at::Tensor dys, at::Tensor dx0p, at::Tensor part) {
@@ -662,7 +670,8 @@ void r3_bwd(at::Tensor dt, at::Tensor dout, at::Tensor x1, at::Tensor r3, at::Te
 }
 void r4_fwd(at::Tensor y2, at::Tensor x1, at::Tensor ys, at::Tensor mask, at::Tensor out) {
   int M = x1.size(0); CHK(M, x1.size(1));
-  k_r4_fwd<3><<<RGRID(M), 128, 0, S()>>>(CBF(y2), CBF(x1), CBF(ys), ys.stride(0), U8(mask), BF(out));
+  if (x1.scalar_type() == at::kFloat) k_r4_fwd<3, float><<<RGRID(M), 128, 0, S()>>>(CBF(y2), F32(x1), CBF(ys), ys.stride(0), U8(mask), BF(out));
+  else k_r4_fwd<3, bf16><<<RGRID(M), 128, 0, S()>>>(CBF(y2), CBF(x1), CBF(ys), ys.stride(0), U8(mask), BF(out));
 }
 void r4_bwd(at::Tensor dout, at::Tensor y2, at::Tensor ys, at::Tensor mask, at::Tensor dy2, at::Tensor dys) {
   int M = y2.size(0); CHK(M, y2.size(1));
@@ -737,13 +746,18 @@ void cast_seg(std::vector<c10::optional<at::Tensor>> src, std::vector<int64_t> n
   k_cast<<<dim3((mx + 4095) / 4096, n), 256, 0, S()>>>(a, BF(dst));
 }
 
+template <int NB, bool SAVE, int KS, class BT>
+static void fwd_launch_t(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Tensor OG, at::Tensor lse, int B, int H) {
+  const int smem = 8192 + 2 * NB * 8192 + (KS == 2 ? 4 * 32 * 36 * 4 : 0);
+  auto k = k_attn_fwd<NB, SAVE, KS, BT>;
+  cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  k<<<dim3(NB, H, B), 128 * KS, smem, S()>>>(CBF(QK), CBF(P), reinterpret_cast<const BT*>(bias.data_ptr()), SAVE ? BF(O) : nullptr, BF(OG),
+                                             SAVE ? F32(lse) : nullptr, H, 0.125f * LOG2E);
+}
 template <int NB, bool SAVE, int KS>
 static void fwd_launch(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Tensor OG, at::Tensor lse, int B, int H) {
-  const int smem = 8192 + 2 * NB * 8192 + (KS == 2 ? 4 * 32 * 36 * 4 : 0);
-  auto k = k_attn_fwd<NB, SAVE, KS>;
-  cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  k<<<dim3(NB, H, B), 128 * KS, smem, S()>>>(CBF(QK), CBF(P), CBF(bias), SAVE ? BF(O) : nullptr, BF(OG), SAVE ? F32(lse) : nullptr, H,
-                                             0.125f * LOG2E);
+  if (bias.scalar_type() == at::kFloat) fwd_launch_t<NB, SAVE, KS, float>(QK, P, bias, O, OG, lse, B, H);
+  else fwd_launch_t<NB, SAVE, KS, bf16>(QK, P, bias, O, OG, lse, B, H);
 }
 template <int NB>
 static void fwd_nb(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Tensor OG, at::Tensor lse, int B, int H, bool save, int ks) {
@@ -763,14 +777,20 @@ void attn_fwd(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Te
   switch (N / 64) { FW(1) FW(2) FW(3) FW(4) FW(5) FW(6) FW(7) FW(8) default: TORCH_CHECK(false, "attention: N up to 512"); }
 #undef FW
 }
+template <int NB, int QS, class BT>
+static void bwd_launch_t(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias,
+                       at::Tensor dqp, at::Tensor dk, at::Tensor dv, int B, int H) {
+  const int smem = 16384 + 2 * (16384 + 4096 * sizeof(BT)) + 8192 + 2 * 128 * 4;
+  auto k = k_attn_bwd<NB, QS, BT>;
+  cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  k<<<dim3(NB, H, B * QS), 128, smem, S()>>>(CBF(QK), CBF(P), CBF(dO), reinterpret_cast<const BT*>(bias.data_ptr()), F32(lse), F32(Dd), reinterpret_cast<BT*>(dbias.data_ptr()),
+                                             F32(dqp), F32(dk), F32(dv), H, 0.125f * LOG2E, 0.125f);
+}
 template <int NB, int QS>
 static void bwd_launch(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias,
                        at::Tensor dqp, at::Tensor dk, at::Tensor dv, int B, int H) {
-  const int smem = 16384 + 2 * 24576 + 8192 + 2 * 128 * 4;
-  auto k = k_attn_bwd<NB, QS>;
-  cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  k<<<dim3(NB, H, B * QS), 128, smem, S()>>>(CBF(QK), CBF(P), CBF(dO), CBF(bias), F32(lse), F32(Dd), BF(dbias), F32(dqp), F32(dk), F32(dv), H,
-                                             0.125f * LOG2E, 0.125f);
+  if (bias.scalar_type() == at::kFloat) bwd_launch_t<NB, QS, float>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+  else bwd_launch_t<NB, QS, bf16>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
 }
 // the query split QS of the backward core = dk.size(0) = dv.size(0) (1, or 2 when N / 64 is even)
 void attn_bwd(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias, at::Tensor dqp,

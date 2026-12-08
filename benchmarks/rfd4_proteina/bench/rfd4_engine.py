@@ -204,12 +204,14 @@ def _pba_forward(self, node_feats, pair_feats, mask):
     g = self.to_g(node_feats)
     q, k, v, g = (rearrange(t, "b n (h d) -> b h n d", h=h) for t in (q, k, v, g))
     if bias_in:   # the trunk computed this block's bias already (shared_trunk_biases)
-        attn_bias_t = pair_feats.to(target_dtype)
+        attn_bias_t = pair_feats
     else:
         tok = torch.diagonal(mask, dim1=-2, dim2=-1) > 0          # pair_mask = m_i m_j: its diagonal is the token mask
-        attn_bias_t = attn_bias(pair_feats, tok, self.pair_norm.weight, self.to_bias.weight, _eps(self, pair_feats)).to(target_dtype)
-    o = F.scaled_dot_product_attention(q.contiguous().to(target_dtype), k.contiguous().to(target_dtype), v.contiguous().to(target_dtype),
-                                       attn_mask=attn_bias_t)
+        attn_bias_t = attn_bias(pair_feats, tok, self.pair_norm.weight, self.to_bias.weight, _eps(self, pair_feats), self.training)
+    attn_dtype = torch.float32 if attn_bias_t.dtype == torch.float32 else target_dtype   # training: fp32 logits and softmax
+    with torch.autocast("cuda", enabled=False):
+        o = F.scaled_dot_product_attention(q.contiguous().to(attn_dtype), k.contiguous().to(attn_dtype), v.contiguous().to(attn_dtype),
+                                           attn_mask=attn_bias_t.to(attn_dtype)).to(target_dtype)
     o_gated = torch.sigmoid(g) * o
     out = rearrange(o_gated, "b h n d -> b n (h d)", h=h)
     return self.to_out_node(out)
@@ -251,7 +253,8 @@ def shared_biases(z, seq_mask, blocks):
     from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import shared_bias
 
     pbas = [_pba_of(b) for b in blocks]
-    *biases, z = shared_bias(z, seq_mask.bool(), _eps(pbas[0], z), [(p.pair_norm.weight, p.to_bias.weight) for p in pbas])
+    *biases, z = shared_bias(z, seq_mask.bool(), _eps(pbas[0], z), [(p.pair_norm.weight, p.to_bias.weight) for p in pbas],
+                             pbas[0].training)
     return biases, z
 
 

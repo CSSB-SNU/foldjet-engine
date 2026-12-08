@@ -73,9 +73,10 @@ constexpr int FW = 8;                  // warps per CTA (one CTA per SM: 8 priva
 template <int C, int HP>
 constexpr int fwd_smem() { return HP * (C + 8) * 2 + FW * 2 * 16 * C * 2; }
 
-template <int C, int HG, int G>
+// OT: __nv_bfloat16 (inference) or float (training: the logits are not rounded before the softmax).
+template <int C, int HG, int G, class OT>
 __global__ void __launch_bounds__(FW * 32, 1) fwd_tc(const __nv_bfloat16* __restrict__ z, const bool* __restrict__ m,
-                                                     const __nv_bfloat16* __restrict__ wp, __nv_bfloat16* __restrict__ out, int B,
+                                                     const __nv_bfloat16* __restrict__ wp, OT* __restrict__ out, int B,
                                                      int N, float eps) {
   constexpr int HT = Heads<HG, G>::HT, HP = Heads<HG, G>::HP;
   extern __shared__ __align__(128) uint8_t smem[];
@@ -105,13 +106,18 @@ __global__ void __launch_bounds__(FW * 32, 1) fwd_tc(const __nv_bfloat16* __rest
     }
     cp_commit();
   };
-  auto store_tile = [&](const __nv_bfloat16* stage, int b, int i, int j0, bool zero) {
-    for (int q = lane; q < 2 * HT; q += 32) {
-      const int hh = q >> 1, half = q & 1, gi = hh / HG, hl = hh % HG;
+  constexpr int PV = 16 / sizeof(OT), PR = 16 / PV;   // values per 16-byte store (8 bf16 | 4 fp32), stores per 16-value head row
+  auto store_tile = [&](const OT* stage, int b, int i, int j0, bool zero) {
+    for (int q = lane; q < PR * HT; q += 32) {
+      const int hh = q / PR, part = q % PR, gi = hh / HG, hl = hh % HG;
       uint4 v = make_uint4(0, 0, 0, 0);
-      if (!zero) v = *reinterpret_cast<const uint4*>(stage + hh * 16 + half * 8);
-      *reinterpret_cast<uint4*>(out + ((static_cast<long long>(gi) * B + b) * HG + hl) * plane + static_cast<long long>(i) * N + j0 + half * 8) = v;
+      if (!zero) v = *reinterpret_cast<const uint4*>(stage + hh * 16 + part * PV);
+      *reinterpret_cast<uint4*>(out + ((static_cast<long long>(gi) * B + b) * HG + hl) * plane + static_cast<long long>(i) * N + j0 + part * PV) = v;
     }
+  };
+  auto cvt = [](float x) {
+    if constexpr (sizeof(OT) == 4) return x;
+    else return __float2bfloat16_rn(x);
   };
   long long ch = static_cast<long long>(blockIdx.x) * FW + warp;
   if (ch < chunks) issue(ch, 0); else cp_commit();
@@ -149,14 +155,14 @@ __global__ void __launch_bounds__(FW * 32, 1) fwd_tc(const __nv_bfloat16* __rest
       const bool ol = m[static_cast<long long>(b) * N + j0 + g], oh = m[static_cast<long long>(b) * N + j0 + g + 8];
       const float rl = rsqrtf(sl * (1.f / C) + eps), rh = rsqrtf(sh * (1.f / C) + eps);
       __syncwarp();   // every lane's ldmatrix of the chunk is done: its buffer becomes the [HP][16] stage
-      __nv_bfloat16* stage = reinterpret_cast<__nv_bfloat16*>(cur);
+      OT* stage = reinterpret_cast<OT*>(cur);
 #pragma unroll
       for (int nt = 0; nt < HP / 8; ++nt) {
         const int h = nt * 8 + 2 * t;
-        stage[h * 16 + g] = __float2bfloat16_rn(ol ? acc[nt][0] * rl : NEG);
-        stage[(h + 1) * 16 + g] = __float2bfloat16_rn(ol ? acc[nt][1] * rl : NEG);
-        stage[h * 16 + g + 8] = __float2bfloat16_rn(oh ? acc[nt][2] * rh : NEG);
-        stage[(h + 1) * 16 + g + 8] = __float2bfloat16_rn(oh ? acc[nt][3] * rh : NEG);
+        stage[h * 16 + g] = cvt(ol ? acc[nt][0] * rl : NEG);
+        stage[(h + 1) * 16 + g] = cvt(ol ? acc[nt][1] * rl : NEG);
+        stage[h * 16 + g + 8] = cvt(oh ? acc[nt][2] * rh : NEG);
+        stage[(h + 1) * 16 + g + 8] = cvt(oh ? acc[nt][3] * rh : NEG);
       }
       __syncwarp();
       store_tile(stage, b, i, j0, false);
@@ -1888,7 +1894,7 @@ int sm_count() {
 
 }  // namespace
 
-// wp: [HP, C] bf16 (W' rows of all blocks, zero padded); out: [G, B, HG, N, N] bf16
+// wp: [HP, C] bf16 (W' rows of all blocks, zero padded); out: [G, B, HG, N, N] bf16 or fp32
 void fwd(torch::Tensor z, torch::Tensor m, torch::Tensor wp, torch::Tensor out, int64_t HG, int64_t G, double eps) {
   TORCH_CHECK(z.is_cuda() && z.scalar_type() == torch::kBFloat16 && z.is_contiguous() && z.dim() == 4, "z: contiguous bf16 [B, N, N, C]");
   const int B = z.size(0), N = z.size(1), C = z.size(3);
@@ -1896,21 +1902,25 @@ void fwd(torch::Tensor z, torch::Tensor m, torch::Tensor wp, torch::Tensor out, 
   TORCH_CHECK(m.scalar_type() == torch::kBool && m.is_contiguous() && m.numel() == (long long)B * N, "m: bool [B, N]");
   const int HP = HG * G <= 16 ? 16 : 32;
   TORCH_CHECK(wp.scalar_type() == torch::kBFloat16 && wp.is_contiguous() && wp.size(0) == HP && wp.size(1) == C, "wp: bf16 [HP, C]");
-  TORCH_CHECK(out.scalar_type() == torch::kBFloat16 && out.is_contiguous() && out.numel() == (long long)G * B * HG * N * N, "out: bf16 [G, B, HG, N, N]");
+  const bool f32 = out.scalar_type() == torch::kFloat;
+  TORCH_CHECK((f32 || out.scalar_type() == torch::kBFloat16) && out.is_contiguous() && out.numel() == (long long)G * B * HG * N * N,
+              "out: bf16 | fp32 [G, B, HG, N, N]");
   const at::cuda::CUDAGuard guard(z.device());
   auto stream = at::cuda::getCurrentCUDAStream();
   const long long chunks = (long long)B * N * (N / 16);
   DISPATCH(C, (int)HG, (int)G, {
     constexpr int bytes = fwd_smem<C, Heads<HG, G>::HP>();
-    static bool attr = false;
-    if (!attr) {
-      C10_CUDA_CHECK(cudaFuncSetAttribute(fwd_tc<C, HG, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-      attr = true;
-    }
     const int grid = (int)std::min<long long>((chunks + FW - 1) / FW, (long long)sm_count());
-    fwd_tc<C, HG, G><<<grid, FW * 32, bytes, stream>>>(reinterpret_cast<const __nv_bfloat16*>(z.data_ptr()), m.data_ptr<bool>(),
-                                                       reinterpret_cast<const __nv_bfloat16*>(wp.data_ptr()),
-                                                       reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), B, N, (float)eps);
+    auto zp = reinterpret_cast<const __nv_bfloat16*>(z.data_ptr());
+    auto wpp = reinterpret_cast<const __nv_bfloat16*>(wp.data_ptr());
+    if (f32) {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(fwd_tc<C, HG, G, float>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+      fwd_tc<C, HG, G, float><<<grid, FW * 32, bytes, stream>>>(zp, m.data_ptr<bool>(), wpp, out.data_ptr<float>(), B, N, (float)eps);
+    } else {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(fwd_tc<C, HG, G, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+      fwd_tc<C, HG, G, __nv_bfloat16><<<grid, FW * 32, bytes, stream>>>(zp, m.data_ptr<bool>(), wpp,
+                                                                        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), B, N, (float)eps);
+    }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

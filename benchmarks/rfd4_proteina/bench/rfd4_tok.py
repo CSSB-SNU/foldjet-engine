@@ -4,7 +4,7 @@
 q / k norm, rmsnorm_torch_fused) a forward that runs the whole block -- both AdaLNs, the node / q / k RMSNorms, the fused q|k|v|g projection,
 the pair-bias attention core with its gate, the output projection, both adaptive output scales, the SwiGLU transition, both residuals and every
 mask -- as one autograd Function (``ops.TokBlock``: 8 row / attention kernels + 4 cuBLAS GEMMs forward). Call after
-``rfd4_engine.use_engine_attn_bias`` + ``use_trunk_shared_bias``: the block takes its precomputed bias [B, H, N, N] bf16 in place of the pair::
+``rfd4_engine.use_engine_attn_bias`` + ``use_trunk_shared_bias``: the block takes its precomputed bias [B, H, N, N] (fp32 in training, bf16 in eval) in place of the pair::
 
     s = block(s, bias, cond, mask)              # cond [B, N, C]: the block runs its own cond GEMMs
     s = block(s, bias, mods[i], mask)           # mods = cond_mods(blocks, cond): every block's cond-only factors in two GEMMs

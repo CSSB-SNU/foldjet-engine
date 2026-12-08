@@ -58,8 +58,8 @@ def supported(x: torch.Tensor, bias: torch.Tensor, heads: int, dim_head: int) ->
         return "token width 768 only (row kernels)"
     if heads * dim_head != x.shape[-1] or dim_head != 64:
         return "head width 64"
-    if bias.dim() != 4 or tuple(bias.shape) != (x.shape[0], heads, x.shape[1], x.shape[1]) or bias.dtype != torch.bfloat16:
-        return "bias [B, H, N, N] bf16"
+    if bias.dim() != 4 or tuple(bias.shape) != (x.shape[0], heads, x.shape[1], x.shape[1]) or bias.dtype not in (torch.bfloat16, torch.float32):
+        return "bias [B, H, N, N] bf16 / fp32"
     if x.shape[1] % 64 or x.shape[1] > 512:
         return "N a multiple of 64, <= 512"
     return None
@@ -201,7 +201,7 @@ class TokBlock(torch.autograd.Function):
         if csd is not None:
             csd.join()                       # Wo / Win / Wout cast on the side stream meanwhile
         y1 = torch.addmm(bo16, OG, Wo16.t())
-        x1 = torch.empty_like(h); t = torch.empty_like(h)
+        x1 = torch.empty_like(h, dtype=torch.bfloat16 if train else torch.float32); t = torch.empty_like(h)   # no autograd: x1 unrounded
         E.r3_fwd(y1, x2, m8, yb2, bgb, ys2, x1, t, r3, eps)
         U = torch.mm(t, Win16.t())                                    # [M, 2F]
         hs = torch.empty(M, F2 // 2, device=dev, dtype=torch.bfloat16)
@@ -267,7 +267,8 @@ class TokBlock(torch.autograd.Function):
 
 
 def tok_block(x, bias, ya, yb, ys, bga, bgb, mask, wn, wq, wk, Wqkv, bqkv, Wg, bg, Wo, bo, Win, Wout, eps=1e-5):
-    """See :class:`TokBlock`; x / ya / yb / ys bf16 (cast here if not), bias [B, H, N, N] bf16, mask [B, N] bool."""
+    """See :class:`TokBlock`; x / ya / yb / ys bf16 (cast here if not), bias [B, H, N, N] bf16 or fp32 (training: the logits unrounded;
+    its gradient comes back in the same dtype), mask [B, N] bool."""
     bf = torch.bfloat16
     train = torch.is_grad_enabled() and any(t.requires_grad for t in (x, bias, ya, yb, ys, wn, Wqkv, Wo, Win, Wout))
     return TokBlock.apply(x.to(bf), bias, ya.to(bf), yb.to(bf), ys.to(bf), bga, bgb, mask, wn, wq, wk, Wqkv, bqkv, Wg, bg, Wo, bo, Win, Wout,

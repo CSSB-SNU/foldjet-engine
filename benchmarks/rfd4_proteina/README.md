@@ -1,51 +1,62 @@
 # RFD4-Proteina on the engine (H100)
 
-RosettaCommons/RFD4-Proteina's flow-model training step (release recipe `configs/releases/flow/2026_10_19_hero_pretrain.yaml`) with
-its trunk on engine CUDA kernels. Branch `rfd4-proteina-2` (on main 2.5.11, fe5dbb5a4). Not in any registry / requirements row, no
-judge tokens: an opt-in adapter layer (`bench/rfd4_engine.py`, `bench/rfd4_tok.py`, `bench/rfd4_ae.py`, `bench/rfd4_graph.py`) that
-patches the upstream modules in place; state-dict keys and parameters stay the upstream ones.
+RosettaCommons/RFD4-Proteina's flow-model trunk (release recipe `configs/releases/flow/2026_10_19_hero_pretrain.yaml`: pair 384,
+TriMul hidden 256, 14 token blocks, 7 pair updates) on engine CUDA kernels, training and inference. Not in any registry /
+requirements row, no judge tokens: an opt-in adapter layer (`bench/rfd4_engine.py`, `bench/rfd4_tok.py`, `bench/rfd4_ae.py`,
+`bench/rfd4_graph.py`) that patches the upstream modules in place; state-dict keys and parameters stay the upstream ones.
 
-The scripts here are snapshots; they run from the scratch layout `~/miniworld-engine-scratch/rfd4-proteina/{bench,gap}` next to `wt`
-and `upstream` (an upstream clone at 6805869). Every script imports `bench/_isolate.py` first (the env's editable install would load
-the main checkout's `foldjet_engine` otherwise). Jobs: `bench/e2e2.sbatch`, `gap/run.sbatch` (`SCRIPT=... ARGS=...`), 1 H100, 10 min.
+Running: `run.sbatch` (1 H100, 10 min) with `SCRIPT=bench/... ARGS=...`; an upstream clone (6805869) must sit at `./upstream`
+(a symlink, ignored by git). The environment is only read.
 
 ## Engine pieces (src/foldjet_engine/kernels)
 
 | piece | where | what |
 |---|---|---|
-| TriMul pair 384 / hidden 256, one direction | `trimul_inproj/cuda/h100_b200style*.py`, `h100_sources/b200style/k3pipe.cu` | hidden != pair on the B200-style sm90 family (main serves hidden != pair only on portable Triton). K1 unified ring + one-FMA gate (`k1_uring`), fused hadamard pair write into the outgoing K1 (`pairwrite`), software-pipelined K3 (`k3pipe`), backward: k1wb dpl pipeline, warp-per-row gate / LN_in, dt GEMM + LN_out backward (`dtl`), gate backward fused into a K3 build (`GATE_FUSED`, `k3gate`: P / G not kept), masked-row tile skipping (`mskip`, adapter flag `skip_masked_rows`, exact because the adapter freezes the LN biases at 0), P / G regeneration (`REGEN_PG`, only used when the fused gate is off) |
-| attention pair bias | `rfd4_pair_bias/cuda/attn_bias_tc.cu`, `attn_ops.py` | RMSNorm + projection + both masked fills in one pass (mma.sync); the two blocks between pair updates share one pass over z; the z gradient of the other consumers is added in the backward store |
-| attention token side | `rfd4_token/cuda` | AdaLN / q-k norm / gates / residual row kernels, mma.sync pair-bias attention, cond-only Linears of all blocks (`CondMods`), bf16 weight cache per parameter version |
-| PairTransition | `rfd4_pair_transition/cuda` | LN folded into GEMM1, dxn GEMM + LN backward (`lnb`), masked-tile skip with zeroing inside the kernels |
-| frozen AE encoder | `rfd4_ae/cuda` | the 12 LayerNorm token blocks, inference only |
+| TriMul pair 384 / hidden 256, one direction | `trimul_inproj/cuda/h100_b200style*.py`, `h100_sources/b200style/k3pipe.cu` | hidden != pair on the B200-style sm90 family: unified-ring K1, hadamard pair write inside the outgoing K1, pipelined K3, fused gate backward, masked-row tile skipping (adapter flag `skip_masked_rows`, exact because the adapter freezes the LN biases at 0) |
+| attention pair bias | `rfd4_pair_bias/cuda` | RMSNorm + projection + masked fills in one pass over z, shared by the two blocks between pair updates; **fp32 logits in training (module.training), bf16 in eval** |
+| attention token side | `rfd4_token/cuda` | AdaLN / q-k norm / gates / residual row kernels, pair-bias attention (bf16 or fp32 bias), cond-only Linears of all blocks; calls without autograd keep the attention residual in fp32 |
+| PairTransition | `rfd4_pair_transition/cuda` | LN folded into GEMM1, dxn GEMM + LN backward, masked-tile skip |
+| frozen AE encoder | `rfd4_ae/cuda` | the 12 LayerNorm token blocks, no grad |
 
-Fused optimizers do not bump `param._version` (the key of every weight cache): `rfd4_engine.install_fused_optimizer_hook()` (installed
+Fused optimizers do not bump `param._version` (the key of the weight caches): `rfd4_engine.install_fused_optimizer_hook()` (installed
 by the adapters) calls the engine's `weights_changed` after a fused step.
 
-## Numbers (B 4, N 256 with 240 real tokens, bf16-mixed, H100 80 GB, one GPU)
+## Numbers (H100 80 GB, bf16-mixed, 2026-12-08)
 
-Training step = AE encoder + features (stand-in) + 2.05 no-grad trunk passes + 1 grad trunk pass + heads + optimizer (`bench/e2e_engine.py`):
+Release = upstream modules, per-block torch.compile, TriMul cuEquivariance 0.12 where it runs.
 
-| | step | vs release |
-|---|---|---|
-| release (upstream modules, per-block torch.compile, TriMul cuEquivariance 0.12) | 222.0 ms | 1.00x |
-| engine | 129.5 ms | 1.72x |
-| engine + CUDA graphs (`rfd4_graph.GraphedTrunk`) | 124.2 ms | 1.79x |
+Training step, B 4, N 256 (240 real):
 
-- Real recycle loop (`gap/loop_speed.py`: upstream `_run_trunk` verbatim, Poisson(3) recycles, AE + heads, Muon + Adam + clip + EMA):
-  release 234.7 ms, engine + graphs 138.5 ms (1.69x, 2026-11-11, before the last TriMul round).
-- Inference trunk pass, B 1: 2.5x (N 256, graphs) to 3.0x (N 512).
-- Largest training batch at N 256 on 80 GB: release 8, engine 14 (16 with P / G not kept: `GATE_FUSED` / `REGEN_PG`).
-  Gradient accumulation 8 x 2 runs at the same speed per sample as a single batch of 16 with 23 GiB less memory.
-- Accuracy: whole trunk vs an fp64 gold (`gap/trunk_acc.py`): engine / upstream-bf16 error ratio worst 1.4-1.8 over 54 tensors; the
-  worst ratio moves between runs because the upstream compiled bf16 path itself is not run-to-run deterministic. The engine path is.
-- CUDA graphs of the real recycle loop (`gap/graph_trunk_check.py`): s / z bitwise equal to eager on every step (n_recycle 1..9,
-  optimizer steps between), 539 / 540 parameter gradients bitwise, `z_cycle_norm.weight` within 2e-7 (fp32 reduction order).
+| | release | engine + CUDA graphs | |
+|---|---|---|---|
+| `bench/e2e_engine.py` (AE + features + 2.05 no-grad passes + grad pass + heads + fused AdamW) | 223.7 ms | 125.3 ms (eager engine 133.6) | 1.79x |
+| `gap/loop_speed.py` (upstream `_run_trunk`, Poisson recycles, Muon + Adam + clip + EMA) | 227.0 ms | 137.0 ms | 1.66x |
+| its peak memory | 38.6 GiB | 20.5 GiB | |
+
+Inference trunk pass (`bench/infer_trunk.py`):
+
+| B x N | release (compile) | release + graph | engine + graph | vs release |
+|---|---|---|---|---|
+| 1 x 256 | 13.1 ms (cuEq) | 10.7 ms | 6.6 ms | 2.0x |
+| 2 x 256 | 21.2 ms (torch) | 20.0 ms | 11.1 ms | 1.9x |
+| 4 x 256 | 38.2 ms (torch) | 36.7 ms | 19.9 ms | 1.9x |
+| 1 x 384 | 32.5 ms (torch) | 31.0 ms | 12.3 ms | 2.6x |
+| 1 x 512 | 60.6 ms (torch) | 59.1 ms | 19.7 ms | 3.1x |
+
+cuEquivariance 0.12 inference TriMul segfaults at 384 / 256 on every shape here but B1 N256, so the other release rows use upstream's
+torch TriMul. Graph replays equal the eager calls bitwise.
+
+## Accuracy vs an fp64 gold (`gap/trunk_acc.py`, whole trunk, B 1, N 256; `SEED`, `EVAL=1`)
+
+- Inference (s), 5 seeds: engine / release rms error 0.99-1.00.
+- Training (54 gradient tensors), 6 seeds: rms-error ratio median 0.94-0.98, worst tensor 1.05-1.27. Max-error ratio median
+  0.93-1.02, worst tensor 1.37-1.85 (a different tensor from seed to seed).
+- Real recycle loop on graphs (`gap/graph_trunk_check.py`): s / z bitwise equal to eager, 539 / 540 parameter gradients bitwise,
+  `z_cycle_norm.weight` within 1.1e-7.
 
 ## Open
 
 - Multi-GPU DDP with the graphed trunk: not verified.
-- The paper's 16,000 H200 GPU-hours imply ~352 ms per GPU step; the single-GPU step above lacks DDP communication, real featurization,
-  data loading, losses, validation: on a cluster the engine's gain is estimated at ~1.4x, not 1.8x.
-- No requirements rows / judge tokens; the release baseline uses cuEquivariance 0.12 (its inference TriMul segfaults at 384 / 256, so
-  the release no-grad passes run the torch TriMul).
+- Training needs N a multiple of 128 (TriMul); the token kernels take N a multiple of 64 up to 512, the bias kernel a multiple of 128.
+- The harness's features, heads and losses are stand-ins; data loading and DDP communication are not in the step.
+- The engine's own RMSNorm was checked for the recycle norms: same time as upstream's compiled one, not used.
