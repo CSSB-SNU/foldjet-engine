@@ -32,3 +32,21 @@ def test_small_shapes_launch(length, samples, train, replay, request):
     if train:
         output.float().mean().backward()
         assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+@pytest.mark.parametrize("tabled", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("rows", [64, 4096, 8192, 12288])
+def test_edge_input_backward_launches(rows, dtype, tabled, monkeypatch):
+    """Table entries and defaults both have to fit the card's shared memory: the key does not tell an fp32 input from a bf16 one."""
+    from foldjet_engine.kernels import _launch_config
+    from foldjet_engine.kernels.mpnn_edge_input.triton import masked_edge_projection
+
+    table = _launch_config.table
+    if not tabled:
+        monkeypatch.setattr(_launch_config, "table", lambda family, gpu: {} if family == "mpnn_edge_input" else table(family, gpu))
+    x = torch.randn(rows, 128, device="cuda", dtype=dtype, requires_grad=True)
+    weight = torch.randn(128, 128, device="cuda", requires_grad=True)
+    bias = torch.randn(128, device="cuda", requires_grad=True)
+    masked_edge_projection(x, weight, bias, torch.ones(rows, device="cuda")).float().sum().backward()
+    assert all(torch.isfinite(t.grad).all() for t in (x, weight, bias))
