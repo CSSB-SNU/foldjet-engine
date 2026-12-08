@@ -44,18 +44,21 @@ def packed_backward(grad: torch.Tensor, left: torch.Tensor, right: torch.Tensor,
 #: multiple of 16 (the MMA tile) inside this box. Outside it the module refuses (``KernelRefusedWarning``) and runs the PyTorch reference.
 HIDDEN_NE_PAIR_MAX_PAIR = 256
 HIDDEN_NE_PAIR_MAX_HIDDEN = 512
+#: Single ``(d_pair, d_hidden)`` shapes served outside the box, each verified against the fp64 gold on its own (inference and training):
+#: (384, 256) is the pair TriMul of RFD4-Proteina.
+HIDDEN_NE_PAIR_EXTRA = frozenset({(384, 256)})
 
 
 def hidden_refusal(d_pair: int, d_hidden: int) -> str | None:
     """None if the portable TriMul serves ``d_hidden != d_pair`` (the per-direction hidden width of a unidirectional or a bidirectional
     module), else why not. ``d_hidden == d_pair`` is the family's own contract and is not judged here."""
-    if d_hidden == d_pair:
+    if d_hidden == d_pair or (d_pair, d_hidden) in HIDDEN_NE_PAIR_EXTRA:
         return None
     if d_pair % 16 or d_hidden % 16:
         return f"d_hidden ({d_hidden}) and d_pair ({d_pair}) must both be multiples of 16 when they differ"
     if d_pair > HIDDEN_NE_PAIR_MAX_PAIR or d_hidden > HIDDEN_NE_PAIR_MAX_HIDDEN:
         return (
             f"d_hidden ({d_hidden}) != d_pair ({d_pair}) is served up to d_pair {HIDDEN_NE_PAIR_MAX_PAIR} / "
-            f"d_hidden {HIDDEN_NE_PAIR_MAX_HIDDEN}"
+            f"d_hidden {HIDDEN_NE_PAIR_MAX_HIDDEN} and at {sorted(HIDDEN_NE_PAIR_EXTRA)}"
         )
     return None
