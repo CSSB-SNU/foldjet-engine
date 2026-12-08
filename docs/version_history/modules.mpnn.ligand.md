@@ -29,3 +29,5 @@ Each entry: `- **N** (date): text`.
   whole groups and carries the sum of a group cut by a tile boundary; whole-group tiles padded 14 of 64 rows at M = 25) and no longer writes
   the edge-input gradient; the new `_message_edge_bwd_kernel` takes `d_pre` to the input gradient and the first projection's weight gradient
   (fp32 accumulators; before: a separate bf16 cuBLAS GEMM). One kernel with both weight accumulators spills, hence two.
+  The atom-pair features are handed to the two atom layers as two handles of one tensor, and `_pair_bwd_kernel` sums the two gradients as it
+  reads them (before: autograd wrote their `[B, L, M, M, 128]` sum in a pass of its own).

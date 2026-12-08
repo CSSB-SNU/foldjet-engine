@@ -169,6 +169,10 @@ def _relative_errors(grads, reference):
     return {n: ((grads[n] - reference[n]).norm() / reference[n].norm().clamp_min(1e-12)).item() for n in reference}
 
 
+def _weighted_sum(handles, weights):
+    return sum(weight * handle.double() for weight, handle in zip(weights, handles, strict=True))
+
+
 def _check_kernel_backward(run, reference, tensors, monkeypatch):
     """``run(use_kernel)`` -> dict of gradients of the ligand Function; the kernel backward is no worse than twice the PyTorch bf16
     recompute's error to the fp64 ``reference`` (plus the 5e-2 slack both bf16 paths share)."""
@@ -221,9 +225,11 @@ def test_message_backward_kernel(atoms, groups, context, monkeypatch):
     _check_kernel_backward(run, reference, names, monkeypatch)
 
 
+@pytest.mark.parametrize("consumers", [1, 2, 3])
 @pytest.mark.parametrize("atoms,residues", [(25, 12), (16, 20), (1, 30), (7, 15), (64, 3)])
-def test_pair_backward_kernel(atoms, residues, monkeypatch):
-    """``_LigandPairFeatures`` parameter gradients against fp64 autograd of the reference."""
+def test_pair_backward_kernel(atoms, residues, consumers, monkeypatch):
+    """``_LigandPairFeatures`` parameter gradients against fp64 autograd of the reference, with one, two (the two atom layers) and three
+    consumers of the output (the backward sums their gradients)."""
     from foldjet_engine.modules.mpnn import ligand as lg
 
     g = torch.Generator(device="cuda")
@@ -240,9 +246,12 @@ def test_pair_backward_kernel(atoms, residues, monkeypatch):
         (out.double() * cotangent.double()).sum().backward()
         return {n: leaves[n].grad.double() for n in values}
 
-    reference = grads_of(lambda t: lg._pair_features_reference(coords.double(), t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5), torch.float64, False)
+    weights = [1.0, -0.5, 0.25][:consumers]
+    reference = grads_of(
+        lambda t: sum(weights) * lg._pair_features_reference(coords.double(), t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5), torch.float64, False
+    )
     run = lambda: grads_of(  # noqa: E731
-        lambda t: lg._LigandPairFeatures.apply(coords, t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5), torch.float32, True
+        lambda t: _weighted_sum(lg._LigandPairFeatures.apply(coords, t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5, consumers), weights), torch.float32, True
     )
     _check_kernel_backward(run, reference, list(values), monkeypatch)
 

@@ -7,7 +7,7 @@
     out  = y @ W_y^T + b_y                              # bf16 [rows, 128]
 
 so the ``[B, L, M, M, 128]`` intermediates of the pair projection and the LayerNorm are never written (the original and the PyTorch backend
-write and re-read each of them). Forward only (no gradient to the coordinates or the parameters).
+write and re-read each of them). No gradient to the coordinates; the parameter gradients are the backward kernel below.
 """
 
 from __future__ import annotations
@@ -148,6 +148,7 @@ def _pair_bwd_kernel(
     beta_ptr,
     w_y_ptr,
     dy_ptr,
+    dy2_ptr,
     dw_pair_ptr,
     dgamma_ptr,
     dbeta_ptr,
@@ -157,9 +158,11 @@ def _pair_bwd_kernel(
     eps,
     shape_key,
     M: tl.constexpr,
+    HAS_DY2: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
-    """Parameter gradients of the chain above for the output gradient ``dy [rows, 128]``: a persistent program recomputes the forward of each
+    """Parameter gradients of the chain above for the output gradient ``dy [rows, 128]`` (+ ``dy2``, the gradient from a second consumer
+    of the output, summed here instead of by a pass of its own): a persistent program recomputes the forward of each
     tile (radial basis, projection, LayerNorm) and keeps the five gradients as register accumulators, one partial per program."""
     tiles = tl.cdiv(rows, BLOCK_M)
     cols = tl.arange(0, WIDTH)
@@ -196,6 +199,9 @@ def _pair_bwd_kernel(
         normed = (xhat * gamma[None, :] + beta[None, :]).to(tl.bfloat16)
 
         dy = tl.load(dy_ptr + row[:, None] * WIDTH + cols[None, :], mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        if HAS_DY2:
+            dy2 = tl.load(dy2_ptr + row[:, None] * WIDTH + cols[None, :], mask=valid[:, None], other=0.0)
+            dy = (dy.to(tl.float32) + dy2.to(tl.float32)).to(tl.bfloat16)  # as the bf16 sum of the two gradients rounds
         dw_y += tl.dot(tl.trans(dy), normed)
         db_y += tl.sum(dy.to(tl.float32), axis=0)
         w_y = tl.load(w_y_ptr + cols[:, None] * WIDTH + cols[None, :]).to(tl.bfloat16)  # [n, k] = W_y[n, k]
@@ -215,7 +221,7 @@ def _pair_bwd_kernel(
     tl.store(db_y_ptr + program * WIDTH + cols, db_y)
 
 
-def _backward_fake(coords, w_pair, gamma, beta, w_y, dy, atoms, eps):
+def _backward_fake(coords, w_pair, gamma, beta, w_y, dy, dy2, atoms, eps):
     f = lambda *s: coords.new_empty(*s, dtype=torch.float32)  # noqa: E731
     return f(WIDTH, NUM_RBF), f(WIDTH), f(WIDTH), f(WIDTH, WIDTH), f(WIDTH)
 
@@ -228,10 +234,12 @@ def _pair_backward_op(
     beta: torch.Tensor,
     w_y: torch.Tensor,
     dy: torch.Tensor,
+    dy2: torch.Tensor,
     atoms: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(dw_pair [128, 16], dgamma, dbeta, dw_y [128, 128], db_y)`` fp32 for ``coords [R, atoms * 3]`` and ``dy [R * atoms * atoms, 128]``."""
+    """``(dw_pair [128, 16], dgamma, dbeta, dw_y [128, 128], db_y)`` fp32 for ``coords [R, atoms * 3]`` and ``dy [R * atoms * atoms, 128]``
+    (``dy2``: a second output gradient of that shape, or a 1-element dummy)."""
     rows = dy.shape[0]
     device = coords.device
     programs = 2 * torch.cuda.get_device_properties(device).multi_processor_count
@@ -239,7 +247,8 @@ def _pair_backward_op(
     dw_pair, dgamma, dbeta, dw_y, db_y = z(WIDTH, NUM_RBF), z(WIDTH), z(WIDTH), z(WIDTH, WIDTH), z(WIDTH)
     grid = lambda meta: (min(programs, triton.cdiv(rows, meta["BLOCK_M"])),)  # noqa: E731
     _pair_bwd_kernel[grid](
-        coords, w_pair, gamma, beta, w_y, dy, dw_pair, dgamma, dbeta, dw_y, db_y, rows, float(eps), shape_key=both_key(rows), M=atoms
+        coords, w_pair, gamma, beta, w_y, dy, dy2, dw_pair, dgamma, dbeta, dw_y, db_y, rows, float(eps), shape_key=both_key(rows), M=atoms,
+        HAS_DY2=dy2.numel() > 1,
     )
     return dw_pair.sum(0), dgamma.sum(0), dbeta.sum(0), dw_y.sum(0), db_y.sum(0)
 
@@ -250,18 +259,24 @@ def ligand_pair_features_backward(
     gamma: torch.Tensor,
     beta: torch.Tensor,
     w_y: torch.Tensor,
-    grad: torch.Tensor,
+    grads: tuple[torch.Tensor, ...],
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Parameter gradients ``(dw_pair, dgamma, dbeta, dw_y, db_y)`` (fp32) of :func:`ligand_pair_features` for ``grad [B, L, M, M, 128]``."""
+    """Parameter gradients ``(dw_pair, dgamma, dbeta, dw_y, db_y)`` (fp32) of :func:`ligand_pair_features` for the output gradients ``grads``
+    (``[B, L, M, M, 128]`` each, one per consumer of the output; their sum is the gradient)."""
     batch, length, atoms = coordinates.shape[:3]
+    first = grads[0]
+    for extra in grads[1:-1]:
+        first = first + extra
+    second = grads[-1] if len(grads) > 1 else None
     return _pair_backward_op(
         coordinates.reshape(batch * length, atoms * 3).float().contiguous(),
         w_pair.contiguous(),
         gamma.contiguous(),
         beta.contiguous(),
         w_y.contiguous(),
-        grad.reshape(-1, WIDTH).to(torch.bfloat16).contiguous(),
+        first.reshape(-1, WIDTH).to(torch.bfloat16).contiguous(),
+        second.reshape(-1, WIDTH).to(torch.bfloat16).contiguous() if second is not None else coordinates.new_empty(1, dtype=torch.bfloat16),
         atoms,
         eps,
     )

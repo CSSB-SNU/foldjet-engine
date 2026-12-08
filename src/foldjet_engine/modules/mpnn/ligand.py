@@ -246,31 +246,34 @@ def _pair_features_reference(coordinates, w_pair, gamma, beta, w_y, b_y, eps):
 
 
 class _LigandPairFeatures(torch.autograd.Function):
-    """Forward: ``kernels/mpnn_ligand_pair`` (the four statements in one kernel). Backward: a PyTorch recompute under autograd (parameter
-    gradients only: the coordinates are data)."""
+    """Forward: ``kernels/mpnn_ligand_pair`` (the four statements in one kernel), returned as ``consumers`` handles of the one tensor, so that
+    the backward receives each consumer's gradient apart and the backward kernel sums them as it reads (autograd would write their sum first).
+    Backward: that kernel, or a PyTorch recompute under autograd (parameter gradients only: the coordinates are data)."""
 
     @staticmethod
-    def forward(ctx, coordinates, w_pair, gamma, beta, w_y, b_y, eps):
+    def forward(ctx, coordinates, w_pair, gamma, beta, w_y, b_y, eps, consumers):
         from foldjet_engine.kernels.mpnn_ligand_pair.triton import ligand_pair_features
 
         ctx.save_for_backward(coordinates, w_pair, gamma, beta, w_y, b_y)
         ctx.eps, ctx.autocast = eps, _autocast_bf16()
-        return ligand_pair_features(coordinates, w_pair, gamma, beta, w_y, b_y, eps)
+        out = ligand_pair_features(coordinates, w_pair, gamma, beta, w_y, b_y, eps)
+        return tuple(out.view(out.shape) for _ in range(consumers))
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx, *grads_out):
         coordinates, *params = ctx.saved_tensors
         if _BACKWARD_KERNELS:
             from foldjet_engine.kernels.mpnn_ligand_pair.triton import ligand_pair_features_backward
 
-            dw_pair, dgamma, dbeta, dw_y, db_y = ligand_pair_features_backward(coordinates, *params[:3], params[3], grad, ctx.eps)
-            return None, dw_pair.to(params[0].dtype), dgamma.to(params[1].dtype), dbeta.to(params[2].dtype), dw_y.to(params[3].dtype), db_y.to(params[4].dtype), None
+            dw_pair, dgamma, dbeta, dw_y, db_y = ligand_pair_features_backward(coordinates, *params[:3], params[3], grads_out, ctx.eps)
+            return None, dw_pair.to(params[0].dtype), dgamma.to(params[1].dtype), dbeta.to(params[2].dtype), dw_y.to(params[3].dtype), db_y.to(params[4].dtype), None, None
         wanted = [i for i in range(1, 6) if ctx.needs_input_grad[i]]
+        grad = sum(grads_out[1:], grads_out[0])
         with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=ctx.autocast):
             leaves = [t.detach().requires_grad_(True) for t in params]
             out = _pair_features_reference(coordinates, *leaves, ctx.eps)
             grads = torch.autograd.grad(out, [leaves[i - 1] for i in wanted], grad)
-        result = [None] * 7
+        result = [None] * 8
         for i, g in zip(wanted, grads):
             result[i] = g
         return tuple(result)
@@ -552,18 +555,19 @@ class LigandMPNN(ProteinMPNN):
             context_edges = self.context_node_projection(residue_atom_features)  # W_v
             atom_nodes = self.atom_node_projection(atom_features)
         context_nodes = self.context_input_projection(encoder_nodes)  # W_c
+        depth = len(self.atom_layers)
         if self.backend == "triton" and "pair" in _KERNELS:  # the pair chain, its W_edges_y included, as one kernel
             features = self.ligand_features
             atom_pairs = _LigandPairFeatures.apply(
                 ligand.coordinates, features.pair_projection.weight, features.pair_norm.weight, features.pair_norm.bias,
-                self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.eps,
+                self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.eps, depth,
             )
         else:
-            atom_pairs = self.atom_pair_projection(self.ligand_features.pair_features(ligand.coordinates))
+            atom_pairs = (self.atom_pair_projection(self.ligand_features.pair_features(ligand.coordinates)),) * depth
         row_mask = residue_mask.to(dtype)
         triton = self.backend == "triton"
-        for atom_layer, context_layer in zip(self.atom_layers, self.context_layers):
-            atom_nodes = atom_layer(atom_nodes, atom_pairs, atom_mask, pair_mask)
+        for atom_layer, context_layer, pairs in zip(self.atom_layers, self.context_layers, atom_pairs):
+            atom_nodes = atom_layer(atom_nodes, pairs, atom_mask, pair_mask)
             context_edges_in = (context_edges, atom_nodes) if triton else torch.cat([context_edges, atom_nodes.to(context_edges.dtype)], -1)
             context_nodes = context_layer(context_nodes, context_edges_in, row_mask, atom_mask)
         update = self.context_output_projection(context_nodes)
