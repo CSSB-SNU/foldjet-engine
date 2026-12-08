@@ -530,16 +530,35 @@ class LigandMPNN(ProteinMPNN):
         return "LigandMPNN has no hand-written CUDA backend (Triton only)"
 
     def ligand_context(
-        self, encoder_nodes: torch.Tensor, backbone: torch.Tensor, residue_mask: torch.Tensor, ligand: LigandContext | None
+        self, encoder_nodes: torch.Tensor, backbone: torch.Tensor, residue_mask: torch.Tensor, ligand: LigandContext | None,
+        shared: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """The ligand-context update of the encoder's node states: ``h + norm(V_C(context layers))``."""
+        """The ligand-context update of the encoder's node states: ``h + norm(V_C(context layers))``.
+
+        ``shared`` = ``(set_atoms [U, M], atom_index [B, L, M])`` of :func:`~foldjet_engine.modules.mpnn.ligand_share.share_ligand_context`:
+        the atom-pair features and atom layers run on the ``U`` distinct atom sets (shape ``[1, U, M]``) instead of every residue, and each
+        context layer reads a residue's atom states through ``atom_index``."""
         ligand = ligand or self._no_ligand(backbone)
         if self.backend == "triton":  # the ligand kernels give parameter gradients only: coordinates, types and the mask are data (no coordinate gradient through the ligand features)
             ligand = LigandContext(ligand.coordinates.detach(), ligand.types, ligand.mask.detach())
             backbone = backbone.detach()
         dtype = encoder_nodes.dtype
         atom_mask = ligand.mask.to(dtype)
-        pair_mask = atom_mask[:, :, :, None] * atom_mask[:, :, None, :]
+        # the atom side: what the atom-pair features and the atom layers see -- every residue's atoms, or one representative per distinct set
+        atom_side, atom_side_mask = ligand, atom_mask
+        if shared is not None:
+            set_atoms, atom_index = shared
+            atoms = ligand.mask.shape[-1]
+            if set_atoms.ndim != 2 or set_atoms.shape[1] != atoms or atom_index.shape != ligand.mask.shape:
+                raise ValueError("ligand_set_atoms [U, M] / ligand_atom_index [B, L, M] do not match the ligand inputs")
+            sets, slots = set_atoms.shape[0], set_atoms.flatten()
+            atom_side = LigandContext(
+                ligand.coordinates.reshape(-1, 3).index_select(0, slots).reshape(1, sets, atoms, 3),
+                ligand.types.reshape(-1).index_select(0, slots).reshape(1, sets, atoms),
+                ligand.mask.reshape(-1).index_select(0, slots).reshape(1, sets, atoms),
+            )
+            atom_side_mask = atom_side.mask.to(dtype)
+        pair_mask = atom_side_mask[:, :, :, None] * atom_side_mask[:, :, None, :]
         if self.backend == "triton" and "node" in _KERNELS:
             features = self.ligand_features
             type_table = features.type_lookup_table(features.type_projection)
@@ -550,29 +569,35 @@ class LigandMPNN(ProteinMPNN):
             )
             # the atom feature depends on the element only: the chain on the 120 elements, then a row gather
             atom_table = self.atom_node_projection(features.atom_norm(features.type_lookup_table(features.atom_projection)))
-            atom_nodes = F.embedding(ligand.types.long(), atom_table)
+            atom_nodes = F.embedding(atom_side.types.long(), atom_table)
         else:
             residue_atom_features, atom_features = self.ligand_features(backbone, ligand.coordinates, ligand.types)
             context_edges = self.context_node_projection(residue_atom_features)  # W_v
+            if shared is not None:
+                atom_features = atom_features.flatten(0, 2).index_select(0, slots).reshape(1, sets, atoms, -1)
             atom_nodes = self.atom_node_projection(atom_features)
         context_nodes = self.context_input_projection(encoder_nodes)  # W_c
         depth = len(self.atom_layers)
         if self.backend == "triton" and "pair" in _KERNELS:  # the pair chain, its W_edges_y included, as one kernel
             features = self.ligand_features
             atom_pairs = _LigandPairFeatures.apply(
-                ligand.coordinates, features.pair_projection.weight, features.pair_norm.weight, features.pair_norm.bias,
+                atom_side.coordinates, features.pair_projection.weight, features.pair_norm.weight, features.pair_norm.bias,
                 self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.eps,
                 depth if torch.is_grad_enabled() else 1,  # one handle per layer only for a backward: compile copies the extra handles
             )
         else:
-            atom_pairs = (self.atom_pair_projection(self.ligand_features.pair_features(ligand.coordinates)),) * depth
+            atom_pairs = (self.atom_pair_projection(self.ligand_features.pair_features(atom_side.coordinates)),) * depth
         row_mask = residue_mask.to(dtype)
         triton = self.backend == "triton"
         if len(atom_pairs) < depth:
             atom_pairs = atom_pairs * depth
         for atom_layer, context_layer, pairs in zip(self.atom_layers, self.context_layers, atom_pairs):
-            atom_nodes = atom_layer(atom_nodes, pairs, atom_mask, pair_mask)
-            context_edges_in = (context_edges, atom_nodes) if triton else torch.cat([context_edges, atom_nodes.to(context_edges.dtype)], -1)
+            atom_nodes = atom_layer(atom_nodes, pairs, atom_side_mask, pair_mask)
+            residue_atoms = atom_nodes
+            if shared is not None:  # each residue's slot takes its atom's state (a masked slot takes a masked, zero, one)
+                residue_atoms = atom_nodes.to(context_edges.dtype).flatten(0, 2).index_select(0, atom_index.flatten())
+                residue_atoms = residue_atoms.reshape(*atom_index.shape, atom_nodes.shape[-1])
+            context_edges_in = (context_edges, residue_atoms) if triton else torch.cat([context_edges, residue_atoms.to(context_edges.dtype)], -1)
             context_nodes = context_layer(context_nodes, context_edges_in, row_mask, atom_mask)
         update = self.context_output_projection(context_nodes)
         return encoder_nodes + self.context_output_norm(self.context_dropout(update))
@@ -588,10 +613,22 @@ class LigandMPNN(ProteinMPNN):
         ligand_coordinates: torch.Tensor | None = None,
         ligand_types: torch.Tensor | None = None,
         ligand_mask: torch.Tensor | None = None,
+        ligand_set_atoms: torch.Tensor | None = None,
+        ligand_atom_index: torch.Tensor | None = None,
         checkpoint_layers: bool = False,
     ) -> EncodedMPNN:
         """``ligand_coordinates [B, L, M, 3]``, ``ligand_types [B, L, M]`` (element index 0 .. 118) and ``ligand_mask [B, L, M]`` of the
-        ``M`` nearest ligand atoms of every residue; all ``None``: no ligand."""
+        ``M`` nearest ligand atoms of every residue; all ``None``: no ligand.
+
+        ``ligand_set_atoms`` / ``ligand_atom_index`` (:func:`~foldjet_engine.modules.mpnn.ligand_share.share_ligand_context`, of these very
+        ligand tensors) share the atom-atom stack between residues with the same atoms. Used in inference only (eval mode, grad disabled);
+        otherwise ignored: in training every residue has its own coordinate noise and dropout, and a gradient through the representative
+        would not reach the other residues' coordinates."""
+        if (ligand_set_atoms is None) != (ligand_atom_index is None):
+            raise ValueError("pass ligand_set_atoms and ligand_atom_index together")
+        shared = None
+        if ligand_set_atoms is not None and ligand_coordinates is not None and not self.training and not torch.is_grad_enabled():
+            shared = (ligand_set_atoms, ligand_atom_index)
         ligand = None if ligand_coordinates is None else LigandContext(ligand_coordinates, ligand_types, ligand_mask)
         if self.training and self.config.coordinate_noise > 0:  # the original perturbs X and Y alike
             noise = self.config.coordinate_noise
@@ -601,7 +638,7 @@ class LigandMPNN(ProteinMPNN):
         encoded = super().encode_backbone(
             backbone, residue_mask, residue_index, chain_index, segment_lengths, checkpoint_layers=checkpoint_layers
         )
-        node_states = self.ligand_context(encoded.node_states, backbone, residue_mask, ligand)
+        node_states = self.ligand_context(encoded.node_states, backbone, residue_mask, ligand, shared)
         return EncodedMPNN(
             node_states=node_states,
             edge_states=encoded.edge_states,
@@ -627,6 +664,8 @@ class LigandMPNN(ProteinMPNN):
         ligand_coordinates: torch.Tensor | None = None,
         ligand_types: torch.Tensor | None = None,
         ligand_mask: torch.Tensor | None = None,
+        ligand_set_atoms: torch.Tensor | None = None,
+        ligand_atom_index: torch.Tensor | None = None,
         fixed_decoding_order_length: int | torch.Tensor = 0,
         checkpoint_layers: bool = False,
         return_log_prob: bool = False,
@@ -635,7 +674,7 @@ class LigandMPNN(ProteinMPNN):
         ``use_sequence=True``)."""
         encoded = self.encode_backbone(
             backbone, residue_mask, residue_index, chain_index, segment_lengths, ligand_coordinates=ligand_coordinates, ligand_types=ligand_types,
-            ligand_mask=ligand_mask, checkpoint_layers=checkpoint_layers,
+            ligand_mask=ligand_mask, ligand_set_atoms=ligand_set_atoms, ligand_atom_index=ligand_atom_index, checkpoint_layers=checkpoint_layers,
         )
         return self.score_sequence(
             encoded,

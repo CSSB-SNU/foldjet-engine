@@ -304,3 +304,165 @@ def test_compiled_training_matches_fp64(rows_limit, monkeypatch):
     baseline = (gradients("pytorch", torch.float32, False) - exact).norm() / exact.norm()
     error = (gradients("triton", torch.float32, True) - exact).norm() / exact.norm()
     assert error <= 1.5 * baseline, (float(error), float(baseline))
+
+
+# --- sharing the atom-atom stack between residues with the same context atoms (inference) ---
+
+
+def _shared_ligand(inputs, case, seed=0):
+    """Ligand inputs where residues pick their atoms from a few sets, every residue in its own slot order; masked slots hold garbage."""
+    batch, length, atoms = inputs["ligand_mask"].shape
+    if case == "different":
+        return inputs, batch * length
+    g = torch.Generator(device="cuda").manual_seed(seed + 1)
+    count = {"one": 1, "several": 5, "none": 1}[case]
+    pool = inputs["backbone"].float().mean((0, 1, 2)) + 5.0 * torch.randn(count, atoms, 3, device="cuda", generator=g)
+    types = torch.randint(1, 119, (count, atoms), device="cuda", generator=g)
+    valid = torch.zeros(count, atoms, device="cuda", dtype=torch.bool)
+    for i in range(count):
+        valid[i, : 0 if case == "none" else max(1, atoms - 4 * i)] = True  # different numbers of atoms, some with none masked
+    group = torch.randint(0, count, (batch * length,), device="cuda", generator=g)
+    group[:count] = torch.arange(count, device="cuda")
+    order = torch.argsort(torch.rand(batch * length, atoms, device="cuda", generator=g), dim=1)
+    coordinates = torch.gather(pool[group], 1, order[..., None].expand(-1, -1, 3))
+    element = torch.gather(types[group], 1, order)
+    mask = torch.gather(valid[group], 1, order)
+    coordinates = torch.where(mask[..., None], coordinates, 7.0 * torch.randn_like(coordinates))
+    element = torch.where(mask, element, torch.randint_like(element, 0, 119))
+    out = dict(
+        inputs, ligand_coordinates=coordinates.reshape(batch, length, atoms, 3).contiguous(),
+        ligand_types=element.reshape(batch, length, atoms).contiguous(), ligand_mask=mask.reshape(batch, length, atoms).float(),
+    )
+    return out, count
+
+
+def _share(inputs, **kwargs):
+    from foldjet_engine.modules.mpnn import share_ligand_context
+
+    return share_ligand_context(inputs["ligand_coordinates"], inputs["ligand_types"], inputs["ligand_mask"], **kwargs)
+
+
+def _score(model, inputs, autocast):
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        return model(**inputs, return_log_prob=True).double()
+
+
+def _doubled(inputs):
+    return {k: v.double() if v.is_floating_point() else v for k, v in inputs.items()}
+
+
+@pytest.mark.parametrize("case", ["one", "several", "different", "none"])
+@pytest.mark.parametrize("atoms,length,samples", [(25, 96, 1), (16, 40, 3), (1, 64, 1)])
+def test_shared_atom_stack(atoms, length, samples, case):
+    """Sharing equals the per-residue path in fp64, and in bf16 both backends' error to fp64 is no worse than the PyTorch backend's."""
+    reference = _random_model("pytorch", atoms).eval().double()
+    inputs, count = _shared_ligand(_inputs(reference, length, samples), case)
+    share = _share(inputs, max_fraction=100.0)
+    sets, index = share["ligand_set_atoms"], share["ligand_atom_index"]
+    if case != "different" and not (case == "several" and atoms == 1):  # (one atom: the five sets have one atom each, still five)
+        assert sets.shape[0] == max(8, 1 << (count - 1).bit_length())
+    mask = inputs["ligand_mask"]
+    for name in ("ligand_coordinates", "ligand_types", "ligand_mask"):  # every residue's valid atoms come back through the two indices
+        tensor = inputs[name]
+        flat = tensor.reshape(-1, *tensor.shape[3:])
+        back = flat[sets.flatten()][index.flatten()].reshape(tensor.shape)
+        keep = mask > 0 if name != "ligand_mask" else torch.ones_like(mask, dtype=torch.bool)
+        assert torch.equal(back[keep], tensor[keep])
+    exact = _score(reference, _doubled(inputs), False)
+    shared64 = _score(reference, dict(_doubled(inputs), **share), False)
+    assert (shared64 - exact).abs().max().item() < 1e-10
+    errors = {}
+    for backend in ("pytorch", "triton"):
+        model = _random_model(backend, atoms).eval()
+        for shared in (False, True):
+            output = _score(model, dict(inputs, **(share if shared else {})), True)
+            errors[backend, shared] = (output - exact).abs().mean().item()
+    for key, error in errors.items():
+        assert error <= max(1.3 * errors["pytorch", False], 1e-4), (key, errors)
+
+
+def test_share_groups_exactly():
+    """Sets, not sequences: slot order and the content of masked slots do not matter; a moved atom, another element or one atom fewer do."""
+    model = _random_model("pytorch")
+    inputs, _ = _shared_ligand(_inputs(model, 64), "one")
+    assert _share(inputs)["ligand_set_atoms"].shape == (8, 25)
+    inputs["ligand_coordinates"][0, 3] += 1e-3
+    inputs["ligand_types"][0, 7] = (inputs["ligand_types"][0, 7] % 118) + 1
+    inputs["ligand_mask"][0, 11, int(inputs["ligand_mask"][0, 11].argmax())] = 0.0
+    share = _share(inputs)
+    group = share["ligand_atom_index"][0, :, 0] // 25
+    assert group.unique().numel() == 4
+    assert len({int(group[i]) for i in (0, 3, 7, 11)}) == 4
+    # all different: not worth it
+    assert _share(_inputs(model, 64)) == {}
+
+
+def test_sharing_ignored_outside_inference():
+    """Training mode, and eval with grad enabled, run the per-residue path whatever indices are passed."""
+    model = _random_model("pytorch")
+    inputs, _ = _shared_ligand(_inputs(model, 48), "several")
+    wrong = {"ligand_set_atoms": torch.zeros(8, 25, dtype=torch.long, device="cuda"),
+             "ligand_atom_index": torch.zeros_like(inputs["ligand_types"])}
+    for training, grad in ((True, True), (True, False), (False, True)):
+        model.train(training)
+        with torch.set_grad_enabled(grad):
+            assert torch.equal(model(**inputs), model(**inputs, **wrong))
+    model.eval()
+    with torch.no_grad():
+        assert not torch.equal(model(**inputs), model(**inputs, **wrong))
+        with pytest.raises(ValueError):
+            model(**inputs, ligand_set_atoms=wrong["ligand_set_atoms"])
+
+
+def test_shared_compiled_cuda_graph():
+    """torch.compile + CUDA graph: the indices are inputs of the captured graph, so new ligands (same shapes) replay correctly."""
+    model = _random_model("triton").eval()
+    base = _inputs(model, 128)
+    first, _ = _shared_ligand(base, "several", seed=0)
+    second, _ = _shared_ligand(base, "several", seed=5)
+    live = {k: v.clone() for k, v in dict(first, **_share(first)).items()}
+    forward = torch.compile(model, dynamic=False)
+
+    def run():
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            return forward(**live, return_log_prob=True)
+
+    for _ in range(2):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = run()
+    for ligand in (first, second, first):
+        for name, value in dict(ligand, **_share(ligand)).items():
+            live[name].copy_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        reference = _score(model, ligand, True)
+        assert (output.double() - reference).abs().mean().item() < 1e-2
+
+
+@needs_original
+@pytest.mark.parametrize("pdb", ["1BC8.pdb", "4GYT.pdb", "2GFB.pdb"])
+@pytest.mark.parametrize("checkpoint", ["ligandmpnn_v_32_010_25.pt", "ligandmpnn_v_32_020_16.pt"])
+def test_shared_released_weights(pdb, checkpoint):
+    """Released weights on the original's structures: sharing equals the per-residue path in fp64; bf16 error to fp64 no worse than
+    1.2 x the PyTorch backend's without sharing."""
+    _, ck, features = _original(pdb, checkpoint)
+    order = torch.argsort((features["mask"].float() + 1e-4) * features["randn"].abs())
+    inputs = _ours_inputs(features, order)
+    share = _share(inputs, max_fraction=100.0)  # force the shared path on 1BC8 too
+    cfg = ligand_config_from_checkpoint(ck, dropout=0.0)
+    models = {}
+    for backend in ("pytorch", "triton"):
+        models[backend] = LigandMPNN(cfg, backend=backend)
+        load_ligand_state_dict(models[backend], ck["model_state_dict"])
+        models[backend] = models[backend].cuda().eval()
+    reference = copy.deepcopy(models["pytorch"]).double()
+    exact = _score(reference, _doubled(inputs), False)
+    assert (_score(reference, dict(_doubled(inputs), **share), False) - exact).abs().max().item() < 1e-9
+    errors = {
+        (backend, shared): (_score(model, dict(inputs, **(share if shared else {})), True) - exact).abs().mean().item()
+        for backend, model in models.items() for shared in (False, True)
+    }
+    for key, error in errors.items():
+        assert error <= max(1.2 * errors["pytorch", False], 1e-4), (key, errors)

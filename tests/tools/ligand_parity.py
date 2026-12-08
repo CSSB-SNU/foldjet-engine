@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from ligand_reference import load_original, make_features  # noqa: E402
 
 from foldjet_engine.modules.mpnn.ligand import LigandMPNN  # noqa: E402
+from foldjet_engine.modules.mpnn import share_ligand_context  # noqa: E402
 from foldjet_engine.modules.mpnn.ligand_dauparas import ligand_config_from_checkpoint, load_ligand_state_dict  # noqa: E402
 
 
@@ -70,10 +71,15 @@ def run(pdb, ckpt, backends=("pytorch", "triton"), seed=0, dev="cuda"):
             inputs = ours_inputs(fd, order, dtype)
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
                 lp = model(**inputs, return_log_prob=True)
-            lp = lp.detach()
-            results[(backend, label)] = lp
-            print(f"  ours {backend:7s} {label:8s}: vs orig fp64 dlogp {err(lp, lp64)} | vs orig fp32 {err(lp, ref32['log_probs'])}"
-                  f" | argmax agree w/ fp64 {(lp.argmax(-1) == lp64.argmax(-1)).float().mean().item():.4f}")
+            # the shared atom-atom stack, forced even where share_ligand_context would not return it
+            share = share_ligand_context(inputs["ligand_coordinates"], inputs["ligand_types"], inputs["ligand_mask"], max_fraction=float("inf"))
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                lp_shared = model(**inputs, **share, return_log_prob=True)
+            for name, value in ((label, lp.detach()), (f"{label} shared", lp_shared)):
+                results[(backend, name)] = value
+                print(f"  ours {backend:7s} {name:15s}: vs orig fp64 dlogp {err(value, lp64)} | vs orig fp32 {err(value, ref32['log_probs'])}"
+                      f" | argmax agree w/ fp64 {(value.argmax(-1) == lp64.argmax(-1)).float().mean().item():.4f}")
+            print(f"  {'':23s} shared vs not shared: {err(lp_shared, lp)}")
     return results
 
 

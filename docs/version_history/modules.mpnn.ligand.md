@@ -33,3 +33,14 @@ Each entry: `- **N** (date): text`.
   reads them (before: autograd wrote their `[B, L, M, M, 128]` sum in a pass of its own).
   RTX 5090 launch tables of the two message backward kernels re-tuned. Compiled training step under a CUDA graph, M = 25 (before -> after):
   86.8 -> 74.1 ms at L = 640, B = 15; 18.8 -> 16.7 ms at L = 2048; 36.0 -> 30.6 ms at L = 4096; gradient error against fp64 unchanged.
+
+- Inference, opt-in (`share_ligand_context`, `modules/mpnn/ligand_share.py`): the atom-atom stack (atom-pair features, the two atom layers)
+  runs once per distinct SET of context atoms instead of once per residue, and each context layer reads a residue's atom states through an
+  index. The atom layers read no residue state and are permutation-equivariant, and a masked slot sends no message and keeps no state, so
+  the result is the per-residue one (equal in fp64). `model(**inputs, **share_ligand_context(coordinates, types, mask))`; the helper runs
+  outside the compiled / captured region, pads the number of sets to a power of two (at least 8) and returns `{}` when the padded number
+  exceeds 0.75 of the residue rows. Ignored in training mode and with grad enabled. No new kernel; without the indices the model runs the
+  same operations as before, so no version is bumped.
+  RTX 5090, triton bf16, compile + CUDA graph, M = 25 (without -> with sharing, plus the helper's own 0.10 - 0.25 ms on the GPU):
+  4GYT 1.13 -> 0.68 ms, 2GFB 6.59 -> 2.60 ms, a 20-atom ligand at L = 256 / 1024 / 4096: 0.84 -> 0.53, 2.27 -> 0.94, 7.17 -> 2.61 ms
+  (`tests/tools/ligand_share_bench.py`).
