@@ -24,3 +24,8 @@ Each entry: `- **N** (date): text`.
 - triton, compiled training: `torch.compile` of the training step runs (the atom-pair op's fake declared `R * M` rows instead of `R * M * M`),
   and up to `TRITON_COMPILED_TRAIN_ROWS` = 1024 residue rows it takes the reference composition under inductor (RTX 5090, CUDA graph,
   M = 25: 2.15 / 3.62 / 11.41 ms at L = 64 / 256 / 1024 against 3.08 / 4.62 / 12.17 ms with the kernels; about twice the peak memory).
+
+- **2** (2026-12-08): faster training backward of the ligand-layer message. `_message_bwd_kernel` tiles the flat edge rows (a program owns
+  whole groups and carries the sum of a group cut by a tile boundary; whole-group tiles padded 14 of 64 rows at M = 25) and no longer writes
+  the edge-input gradient; the new `_message_edge_bwd_kernel` takes `d_pre` to the input gradient and the first projection's weight gradient
+  (fp32 accumulators; before: a separate bf16 cuBLAS GEMM). One kernel with both weight accumulators spills, hence two.

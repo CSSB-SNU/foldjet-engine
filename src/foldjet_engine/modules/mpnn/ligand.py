@@ -207,8 +207,8 @@ def _message_reduce_reference(x1, x2, base, mask, w1, w2, b2, scale):
 
 
 class _LigandMessageReduce(torch.autograd.Function):
-    """Forward: the Triton kernel (``kernels/mpnn_ligand_message``, nothing edge-sized saved beyond the inputs). Backward: the inputs are
-    re-run through :func:`_message_reduce_reference` under autograd (a PyTorch recompute; there is no backward kernel yet)."""
+    """Forward: the Triton kernel (``kernels/mpnn_ligand_message``, nothing edge-sized saved beyond the inputs). Backward: the two backward
+    kernels of that family, which recompute the forward; with ``FOLDJET_LIGAND_BACKWARD=pytorch`` :func:`_message_reduce_reference` under autograd."""
 
     @staticmethod
     def forward(ctx, x1, x2, base, mask, w1, w2, b2, scale):
@@ -327,13 +327,13 @@ class LigandMessageLayer(BackendModule):
 
     ``"triton"``: the edge GEMM, GELU, hidden projection, GELU and masked sum as one kernel (``kernels/mpnn_ligand_message``, the node-side
     block of the first projection a GEMM beside it), then the output projection, dropout, residual norm, transition and row mask as the one
-    ``kernels/mpnn_transition`` kernel the decoder layers use. Training: the same forward, the first kernel's backward a PyTorch recompute.
+    ``kernels/mpnn_transition`` kernel the decoder layers use. Training: the same forward, the first kernel's backward as two kernels.
     Range: CUDA, width 128, at most 128 ligand atoms, bf16 (``master`` fp32 parameters under bf16 autocast), a 0 / 1 edge mask, no
     determinism flag needed.
     """
 
     backends = ("pytorch", "triton")
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 2}
 
     def __init__(self, width: int, edge_width: int, dropout: float, neighbor_scale: int, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -434,7 +434,7 @@ class LigandMPNN(ProteinMPNN):
 
     # history: docs/version_history/modules.mpnn.ligand.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 2}
 
     def __init__(self, config: LigandMPNNConfig | None = None, *, backend: str = "pytorch") -> None:
         config = config or LigandMPNNConfig()

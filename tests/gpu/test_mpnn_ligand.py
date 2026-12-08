@@ -185,7 +185,8 @@ def _check_kernel_backward(run, reference, tensors, monkeypatch):
 
 
 @pytest.mark.parametrize("context", [False, True])
-@pytest.mark.parametrize("atoms,groups", [(25, 40), (16, 33), (1, 50), (64, 9), (3, 77)])
+# the large cases give a program several tiles, so groups are cut by tile boundaries (the backward carries their sums)
+@pytest.mark.parametrize("atoms,groups", [(25, 40), (16, 33), (1, 50), (64, 9), (3, 77), (25, 2000), (7, 3000), (100, 700), (128, 5), (1, 1)])
 def test_message_backward_kernel(atoms, groups, context, monkeypatch):
     """``_LigandMessageReduce`` (atom-pair layer: one edge tensor; context layer: two) gradients against fp64 autograd of the reference."""
     from foldjet_engine.modules.mpnn import ligand as lg
