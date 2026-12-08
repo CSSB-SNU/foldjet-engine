@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from foldjet_engine.kernels._launch_config import gpu_key
 from foldjet_engine.kernels.mpnn_decoder_preact.triton import decoder_message, message_bwd_fused
 from foldjet_engine.kernels.mpnn_node_message.triton import triton_node_message_reduce_compute
+from foldjet_engine.modules.mpnn.module import ProteinMPNN, ProteinMPNNConfig
 
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")]
 
@@ -181,3 +182,66 @@ def test_fused_backward_is_gated_by_the_launch_table():
         assert not message_bwd_fused.enabled(200, neighbors, True)  # the shortest decoder inputs keep the older kernels
     assert message_bwd_fused.enabled(40000, 48, True)  # above the last measured rung: clamped to it
     assert not message_bwd_fused.enabled(4096, 64, False)  # another neighbour count has no entry
+
+
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("consumed", [True, False])
+def test_edge_handle_returns_the_next_consumers_gradient(monkeypatch, fused, consumed):
+    """``pass_edge_states``: a second use of the edge states through the returned handle gives the same edge gradient as a second use of
+    the tensor itself (added inside the one-kernel backward where it is enabled)."""
+    x = _inputs(700, 48, 9, torch.float32)
+    _force(monkeypatch, fused)
+    other = torch.randn_like(x["edge"].float()).to(torch.bfloat16)
+    results = []
+    for through_handle in (False, True):
+        p = _leaves(x, ENCODER_LEAVES)
+        out, handle = triton_node_message_reduce_compute(
+            p["edge"], p["query"], p["table"], x["index"], p["packed"][:, WIDTH : 2 * WIDTH], p["w2"], p["b2"],
+            x["mask"].view(x["index"].shape), SCALE, pass_edge_states=True,
+        )  # fmt: skip
+        total = (out * x["cotangent"]).sum()
+        if consumed:
+            total = total + ((handle if through_handle else p["edge"]) * other).float().sum() * 1e-2
+        results.append(torch.autograd.grad(total, p["edge"])[0])
+    assert _errors(results[1], results[0])[0] <= 5e-3
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_decoder_edge_handle_returns_the_next_consumers_gradient(monkeypatch, fused):
+    x = _inputs(700, 48, 11, torch.float32)
+    _force(monkeypatch, fused)
+    other = torch.randn_like(x["edge"].float()).to(torch.bfloat16)
+    results = []
+    for through_handle in (False, True):
+        p = _leaves(x, DECODER_LEAVES)
+        out, _, handle = decoder_message(
+            p["x"], p["edge"], p["s"], p["x_enc"], x["index"], p["weight"], p["bias"], x["future"], x["past"], p["w2"], p["b2"], x["mask"],
+            SCALE, pass_edge_states=True,
+        )  # fmt: skip
+        total = (out * x["cotangent"]).sum() + ((handle if through_handle else p["edge"]) * other).float().sum() * 1e-2
+        results.append(torch.autograd.grad(total, p["edge"])[0])
+    assert _errors(results[1], results[0])[0] <= 5e-3
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_model_gradients_with_and_without_the_fused_backward(monkeypatch, checkpoint):
+    """The layer composition with the edge handles (and under activation checkpointing): every parameter gradient as with the older path."""
+    torch.manual_seed(0)
+    model = ProteinMPNN(ProteinMPNNConfig(k_neighbors=48, neighbor_scale=30, coordinate_noise=0.0, dropout=0.0), backend="triton").cuda().train()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0.0, 0.05)
+    inputs = model.make_inputs(
+        length=600, samples=2, depth=None, dtype=torch.float32, device="cuda", generator=torch.Generator(device="cuda").manual_seed(0)
+    )
+    grads = []
+    for fused in (False, True):
+        _force(monkeypatch, fused)
+        model.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = model(**inputs, return_log_prob=True, checkpoint_layers=checkpoint and fused)
+        out.float().gather(-1, inputs["sequence"][..., None]).sum().backward()
+        grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+    assert grads[0].keys() == grads[1].keys()
+    for name in grads[0]:
+        assert _errors(grads[1][name], grads[0][name])[0] <= 6e-2, name

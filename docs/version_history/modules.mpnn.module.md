@@ -9,7 +9,9 @@ Each entry: `- **N** (date): text`.
 
 - **6** (2026-12-08): training on the RTX 5090: the edge-sized backward of the node message of the encoder and decoder layers is one split-K kernel
   (`kernels/mpnn_decoder_preact/triton/message_bwd_fused.py`: both weight gradients, the edge gradient and the node scatters; it stores only the edge gradient),
-  in place of the stored-operand kernel and library GEMMs (decoder) and of the reduction / dX / GEMM / scatter chain (encoder). Enabled per node bucket where
+  in place of the stored-operand kernel and library GEMMs (decoder) and of the reduction / dX / GEMM / scatter chain (encoder). The edge gradient of the next
+  consumer of the same edge states (the next decoder layer; the edge update of an encoder layer) is added in the same pass, through an edge handle
+  (`pass_edge_states`) instead of autograd's edge-sized add. Enabled per node bucket where
   the launch table carries it (from 256 residue rows for the decoder; also the shortest bucket for the encoder). Other cards and inference are unchanged.
   The node- and weight-sized gradients are fp32 atomic sums: not bit-deterministic (the older kernels run under `torch.use_deterministic_algorithms`).
 - **5** (2026-12-08): the encoder edge update in training on the RTX 5090, K = 48, from 16384 edge rows (about 340 residues): one forward kernel and one

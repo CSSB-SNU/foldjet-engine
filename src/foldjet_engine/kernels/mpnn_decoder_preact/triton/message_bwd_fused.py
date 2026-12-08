@@ -74,6 +74,7 @@ def _message_bwd_fused_kernel(
     grad_edge_weight_ptr,
     grad_hidden_weight_ptr,
     grad_hidden_bias_ptr,
+    incoming_ptr,
     rows,
     shape_key,
     neighbor_scale,
@@ -83,6 +84,7 @@ def _message_bwd_fused_kernel(
     PARTS: tl.constexpr,
     MASKED: tl.constexpr,
     NEED_DE: tl.constexpr,
+    INCOMING: tl.constexpr,
 ):
     """``grad_table`` takes the neighbour scatter: ``p dpre`` with ``MASKED`` (and ``grad_table2`` takes ``f dpre``), else ``dpre``."""
     columns = tl.arange(0, WIDTH)
@@ -121,7 +123,10 @@ def _message_bwd_fused_kernel(
         edge = tl.load(edge_ptr + offset, mask=live, other=0.0)
         d_edge_weight = tl.dot(tl.trans(scaled), edge, d_edge_weight)
         if NEED_DE:
-            tl.store(grad_edge_ptr + offset, tl.dot(scaled, tl.load(edge_out_in)), mask=live)
+            grad_edge = tl.dot(scaled, tl.load(edge_out_in))
+            if INCOMING:
+                grad_edge += tl.load(incoming_ptr + offset, mask=live, other=0.0).to(tl.float32)
+            tl.store(grad_edge_ptr + offset, grad_edge, mask=live)
 
         neighbor = tl.load(index_ptr + row, mask=valid, other=0).to(tl.int64)
         node_offsets = neighbor[:, None] * WIDTH + columns[None, :]
@@ -173,13 +178,15 @@ def fused_message_backward(
     past: torch.Tensor | None,
     neighbor_scale: int,
     need_de: bool,
+    incoming: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """``(dE, dq, dA, dB, dWe, dWh, dbh)``: ``dE`` shaped like ``edge_states`` (empty without ``need_de``), everything else fp32.
 
     ``pre`` / ``hidden`` / ``edge_states`` contiguous bf16 ``[B, L, K, 128]``; ``grad_reduced`` ``[B, L, 128]``; ``index`` int64 per edge into the
     flattened node axis; ``edge_weight`` ``[128, 128]`` (any stride) and ``hidden_weight``; ``mask`` the per-edge reduction weight. With
     ``future`` / ``past`` (decoder): ``dA = sum p dpre``, ``dB = sum f dpre`` over the neighbours; without (encoder): ``dA = sum dpre`` and
-    ``dB`` is empty. Both ``[B*L, 128]``."""
+    ``dB`` is empty. Both ``[B*L, 128]``. ``incoming`` (bf16, shaped like ``edge_states``): another gradient of the edge states, added to ``dE``
+    in the same pass (needs ``need_de``)."""
     neighbors = edge_states.shape[-2]
     rows = edge_states.numel() // WIDTH
     nodes = rows // neighbors
@@ -208,6 +215,7 @@ def fused_message_backward(
         grad_edge_weight,
         grad_hidden_weight,
         grad_hidden_bias,
+        grad_edge if incoming is None else incoming,
         rows,
         both_key(nodes, NEIGHBORS=neighbors),
         neighbor_scale,
@@ -215,6 +223,7 @@ def fused_message_backward(
         WIDTH=WIDTH,
         MASKED=masked,
         NEED_DE=need_de,
+        INCOMING=incoming is not None,
     )
     return grad_edge, grad_query, grad_table, grad_table2, grad_edge_weight, grad_hidden_weight, grad_hidden_bias
 

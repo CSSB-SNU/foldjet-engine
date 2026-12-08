@@ -242,7 +242,17 @@ class MPNNDecoder(BackendModule):
                 residue_mask,
                 edge_mask,
             )
-            node_states = torch.utils.checkpoint.checkpoint(layer, *args, use_reentrant=False) if checkpoint_layers else layer(*args)
+            # On "triton" each layer hands the edge states on, so the next layer's edge gradient is added inside this layer's backward.
+            chained = {"pass_edge_states": True} if layer.backend == "triton" else {}
+            result = (
+                torch.utils.checkpoint.checkpoint(layer, *args, use_reentrant=False, **chained)
+                if checkpoint_layers
+                else layer(*args, **chained)
+            )
+            if chained:
+                node_states, edge_states = result
+            else:
+                node_states = result
         return node_states
 
     def _forward_triton(self, *args, **kwargs) -> torch.Tensor:

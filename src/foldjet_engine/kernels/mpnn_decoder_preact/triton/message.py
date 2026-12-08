@@ -404,7 +404,7 @@ def _message_backward_stored(grad_reduced, pre, hidden, edge_states, flat_indice
 
 def _backward_fake(
     grad_reduced, x, edge_states, s, x_enc, pre, hidden, flat_indices, weight, future, past, hidden_weight, mask, scale: int,
-    need_de: bool,
+    need_de: bool, incoming,
 ):  # fmt: skip
     f = dict(dtype=torch.float32)
     return (
@@ -436,6 +436,7 @@ def _backward_op(
     mask: torch.Tensor,
     scale: int,
     need_de: bool,
+    incoming: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(dE, dx, ds, dx_enc, dW ``[128, 512]``, db, dWh, dbh); everything but ``dE`` in fp32."""
     neighbors = edge_states.shape[-2]
@@ -446,12 +447,14 @@ def _backward_op(
     if fused:
         grad_edge, grad_q, grad_seq, grad_enc, grad_edge_weight, grad_hidden_weight, grad_hidden_bias = message_bwd_fused.fused_message_backward(
             grad_reduced, pre, hidden, edge_states, flat_indices, weight[:, WIDTH : 2 * WIDTH], hidden_weight, mask, future, past,
-            scale, need_de,
+            scale, need_de, incoming,
         )  # fmt: skip
     else:
         grad_edge, grad_q, grad_seq, grad_enc, operands, grad_hidden_bias = _message_backward_stored(
             grad_reduced, pre, hidden, edge_states, flat_indices, weight, future, past, hidden_weight, mask, scale, need_de
         )
+        if incoming is not None:
+            grad_edge += incoming
     dx = torch.empty(x.shape, device=device, dtype=torch.float32)
     ds = torch.empty_like(dx)
     de = torch.empty_like(dx)
@@ -487,7 +490,7 @@ def _backward_op(
 
 class _DecoderMessage(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, edge_states, s, x_enc, flat_indices, weight, bias, future, past, hidden_weight, hidden_bias, mask, scale, save):
+    def forward(ctx, x, edge_states, s, x_enc, flat_indices, weight, bias, future, past, hidden_weight, hidden_bias, mask, scale, save, pass_edge):
         reduced, bias_scale, _, _, _, pre, hidden = _forward_op(
             x, edge_states, s, x_enc, flat_indices, weight, bias, future, past, hidden_weight, hidden_bias, mask, scale, save
         )
@@ -496,16 +499,19 @@ class _DecoderMessage(torch.autograd.Function):
             ctx.save_for_backward(x, edge_states, s, x_enc, pre, hidden, flat_indices, weight, future, past, hidden_weight, mask)
             ctx.scale = scale
             ctx.dtypes = (x.dtype, s.dtype, x_enc.dtype, weight.dtype, bias.dtype, hidden_weight.dtype, hidden_bias.dtype)
-        return reduced, bias_scale
+        if not pass_edge:
+            return reduced, bias_scale
+        ctx.set_materialize_grads(False)  # no consumer of the edge handle: its gradient arrives as None, not as zeros
+        return reduced, bias_scale, edge_states
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_reduced, _grad_scale):
+    def backward(ctx, grad_reduced, _grad_scale, grad_pass=None):
         x, edge_states, s, x_enc, pre, hidden, flat_indices, weight, future, past, hidden_weight, mask = ctx.saved_tensors
         need = ctx.needs_input_grad
         grad_edge, dx, ds, de, dw, db, dwh, dbh = _backward_op(
             grad_reduced.contiguous(), x, edge_states, s, x_enc, pre, hidden, flat_indices, weight, future, past, hidden_weight,
-            mask, ctx.scale, bool(need[1]),
+            mask, ctx.scale, bool(need[1]), None if grad_pass is None else grad_pass.contiguous(),
         )  # fmt: skip
         x_dtype, s_dtype, e_dtype, w_dtype, b_dtype, hw_dtype, hb_dtype = ctx.dtypes
         return (
@@ -520,6 +526,7 @@ class _DecoderMessage(torch.autograd.Function):
             None,
             dwh.to(hw_dtype) if need[9] else None,
             dbh.to(hb_dtype) if need[10] else None,
+            None,
             None,
             None,
             None,
@@ -540,16 +547,30 @@ def decoder_message(
     hidden_bias: torch.Tensor,
     edge_mask: torch.Tensor,
     neighbor_scale: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    pass_edge_states: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """``(r, scale)``: the reduced hidden features ``[B, L, 128]`` (fp32) and ``sum_k w_k / K`` ``[B*L]`` of one decoder layer.
 
     ``x`` / ``s`` / ``x_enc`` ``[B, L, 128]`` contiguous fp32 / bf16; ``edge_states`` bf16 ``[B, L, K, 128]``; ``flat_indices`` int64 into the
     flattened ``B*L`` node axis; ``weight`` the packed ``[128, 512]`` projection (query, edge, sequence, neighbour blocks) with ``bias``;
-    ``future`` / ``past`` / ``edge_mask`` per-edge float weights ``[B*L*K]``."""
+    ``future`` / ``past`` / ``edge_mask`` per-edge float weights ``[B*L*K]``.
+
+    ``pass_edge_states``: a third result, the edge states for the NEXT consumer of the same tensor. Where the one-kernel backward is enabled,
+    that consumer's edge gradient then arrives here and is added in the kernel's pass; everywhere else it is ``edge_states`` itself."""
     save = torch.is_grad_enabled() and any(t.requires_grad for t in (x, edge_states, s, x_enc, weight, bias, hidden_weight, hidden_bias))
-    return _DecoderMessage.apply(
-        x, edge_states, s, x_enc, flat_indices, weight, bias, future, past, hidden_weight, hidden_bias, edge_mask, neighbor_scale, save
+    neighbors = edge_states.shape[-2]
+    pass_edge = (
+        pass_edge_states
+        and save
+        and message_bwd_fused.enabled(edge_states.numel() // (neighbors * WIDTH), neighbors, True)
+        and not torch.are_deterministic_algorithms_enabled()
     )
+    result = _DecoderMessage.apply(
+        x, edge_states, s, x_enc, flat_indices, weight, bias, future, past, hidden_weight, hidden_bias, edge_mask, neighbor_scale, save, pass_edge
+    )
+    if pass_edge or not pass_edge_states:
+        return result
+    return (*result, edge_states)
 
 
 __all__ = ["decoder_message"]

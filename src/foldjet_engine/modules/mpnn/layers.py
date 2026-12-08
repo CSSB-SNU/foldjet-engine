@@ -853,10 +853,14 @@ class EncoderLayer(BackendModule):
             cast(PackedEncoderProjection, self.node_message.input_projection), node_states
         )
         hidden = self.node_message.hidden_projection
-        node_reduce = triton_node_message_reduce if self.replay_in_backward else triton_node_message_reduce_compute
-        reduced_hidden = node_reduce(
+        message_arguments = (
             edge_states, query, neighbor, flat_indices, edge_weight, hidden.weight, hidden.bias, neighbor_mask, self.neighbor_scale
-        )
+        )  # fmt: skip
+        if self.replay_in_backward:
+            reduced_hidden = triton_node_message_reduce(*message_arguments)
+        else:
+            # the edge update reads the edge states through this handle: its edge gradient returns to the node message's backward
+            reduced_hidden, edge_states = triton_node_message_reduce_compute(*message_arguments, pass_edge_states=True)
         bias_scale = neighbor_mask.sum(dim=-1, keepdim=True) / self.neighbor_scale
         node_states = self.node_message.apply_reduced_hidden(node_states, reduced_hidden, bias_scale)
         node_states = self.node_transition(node_states, residue_mask)
@@ -1010,6 +1014,9 @@ class DecoderLayer(BackendModule):
     mask-weighted sum, edge GEMM, GELU, hidden projection, GELU, masked neighbour sum, nothing edge-sized written or saved; its backward
     recomputes), then the message's output projection, dropout, residual norm, the transition and the residue mask as ONE kernel
     (``kernels/mpnn_transition`` with its update prologue). The child modules only hold the parameters (their forwards are not called).
+    ``pass_edge_states`` (every backend): return ``(node_states, edges)``, the edge states for the next layer, which reads the same tensor. On
+    ``"triton"`` that handle returns the next layer's edge gradient to this layer's backward, where the one-kernel backward adds it in its own
+    pass; on ``"pytorch"`` it is the input tensor.
     Dropout draws from the kernels' Philox stream. Range: :func:`_decoder_edge_inputs`, the hidden and output projections [128, 128] with a
     bias, and :class:`ResidualTransition`'s range.
     """
@@ -1051,13 +1058,16 @@ class DecoderLayer(BackendModule):
         past_mask: torch.Tensor,
         residue_mask: torch.Tensor,
         edge_mask: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        pass_edge_states: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         input_projection = cast(PackedDecoderProjection, self.node_message.input_projection)
         preactivation = input_projection(
             node_states, edge_states, sequence_features, encoder_nodes, neighbor_indices, future_mask, past_mask
         )
         node_states = self.node_message(node_states, preactivation, edge_mask, self.neighbor_scale)
-        return self.node_transition(node_states, residue_mask)
+        node_states = self.node_transition(node_states, residue_mask)
+        return (node_states, edge_states) if pass_edge_states else node_states
 
     def _supports_triton(
         self,
@@ -1070,6 +1080,8 @@ class DecoderLayer(BackendModule):
         past_mask: torch.Tensor,
         residue_mask: torch.Tensor,
         edge_mask: torch.Tensor,
+        *,
+        pass_edge_states: bool = False,
     ) -> str | None:
         projection = cast(PackedDecoderProjection, self.node_message.input_projection)
         why = _decoder_edge_inputs(
@@ -1105,7 +1117,9 @@ class DecoderLayer(BackendModule):
         past_mask: torch.Tensor,
         residue_mask: torch.Tensor,
         edge_mask: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        pass_edge_states: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         from foldjet_engine.kernels.mpnn_decoder_preact.triton import decoder_message
         from foldjet_engine.kernels.mpnn_transition.triton import residual_transition
 
@@ -1114,7 +1128,7 @@ class DecoderLayer(BackendModule):
         hidden = message.hidden_projection
         batch, length = node_states.shape[:2]
         flat_indices = neighbor_indices if batch == 1 else _flat_neighbor_indices(neighbor_indices, batch, length)
-        reduced, bias_scale = decoder_message(
+        reduced, bias_scale, *handle = decoder_message(
             node_states.contiguous(),
             edge_states,
             sequence_features.contiguous(),
@@ -1128,11 +1142,12 @@ class DecoderLayer(BackendModule):
             hidden.bias,
             _per_edge(edge_mask),
             self.neighbor_scale,
+            pass_edge_states=pass_edge_states,
         )
         # the message's output projection, dropout, residual and norm, then the transition and the residue mask: one kernel
         autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
         norm = transition.norm
-        return residual_transition(
+        node_states = residual_transition(
             node_states,
             transition.expand_projection.weight,
             transition.expand_projection.bias,
@@ -1151,3 +1166,4 @@ class DecoderLayer(BackendModule):
             message_gamma=message.norm.weight,
             message_beta=message.norm.bias,
         )
+        return (node_states, handle[0]) if pass_edge_states else node_states
