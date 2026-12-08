@@ -47,3 +47,6 @@ Each entry: `- **N** (date): text`.
 
 - **3** (2026-12-08): training on the RTX 5090: the shared encoder and decoder layers (K = 32) run the one-kernel node-message backward
   (ProteinMPNN triton 6) where its launch table carries the node bucket.
+
+- **4** (2026-12-08): training: the atom-pair feature backward is two kernels (the `[128, 128]` weight gradient apart: together they spill).
+  RTX 5090, the kernel pair alone, 1e4 - 6e6 pair rows: 0.80 - 0.87 of the one-kernel time.
