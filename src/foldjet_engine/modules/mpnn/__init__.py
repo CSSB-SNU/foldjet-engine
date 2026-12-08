@@ -4,10 +4,12 @@ _functional.py  initialiser, MPNNLayerNorm, neighbour gathers, the packed projec
 features.py     RelativePositionEmbedding, BackboneFeatures (the KNN graph and its edge features)
 layers.py       packed projections, node / edge message updates, the residual transition, encoder and decoder layers
 module.py       the decoding masks, MPNNEncoder, MPNNDecoder, ProteinMPNN
+ligand.py       LigandMPNN: the ligand-atom features, the ligand message layers, the scoring model (ligand_dauparas.py: released weights)
 loss.py         the item-balanced cross entropy
 """
 
 from foldjet_engine.modules.mpnn.features import BackboneFeatures, NeighborGraph
+from foldjet_engine.modules.mpnn.ligand import LigandContextFeatures, LigandMessageLayer, LigandMPNN, LigandMPNNConfig
 from foldjet_engine.modules.mpnn.loss import ItemBalancedLoss, ItemBalancedLossStatistics, item_balanced_cross_entropy
 from foldjet_engine.modules.mpnn.module import EncodedMPNN, ProteinMPNN, ProteinMPNNConfig, build_decoding_masks
 
@@ -15,6 +17,10 @@ __all__ = [
     "BackboneFeatures",
     "EncodedMPNN",
     "ItemBalancedLoss",
+    "LigandContextFeatures",
+    "LigandMPNN",
+    "LigandMPNNConfig",
+    "LigandMessageLayer",
     "ItemBalancedLossStatistics",
     "NeighborGraph",
     "ProteinMPNN",
