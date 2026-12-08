@@ -80,7 +80,7 @@ def _pair_kernel(
 
 
 def _fake(coords, w_pair, gamma, beta, w_y, b_y, atoms, eps):
-    return coords.new_empty(coords.shape[0] * atoms, WIDTH, dtype=torch.bfloat16)
+    return coords.new_empty(coords.shape[0] * atoms * atoms, WIDTH, dtype=torch.bfloat16)
 
 
 @opaque(fake=_fake, name="mpnn_ligand_pair_features")

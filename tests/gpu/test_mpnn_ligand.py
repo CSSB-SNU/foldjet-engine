@@ -5,6 +5,7 @@ directory of the released ``ligandmpnn_v_32_*_{25,16}.pt`` named by ``FOLDJET_LI
 gradient tests need only a GPU.
 """
 
+import copy
 import os
 import sys
 
@@ -259,3 +260,37 @@ def test_triton_train_step_with_grad_inputs():
         loss = model(**inputs, return_log_prob=True).float().mean()
     loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+@pytest.mark.parametrize("rows_limit", [10**9, 0])  # the compiled reference composition, and the compiled kernels
+def test_compiled_training_matches_fp64(rows_limit, monkeypatch):
+    """torch.compile of the triton training step runs, under both sides of TRITON_COMPILED_TRAIN_ROWS, with gradients as close to fp64 as
+    the uncompiled PyTorch bf16 reference (the atom-pair op's fake once declared M rows instead of M * M, which only compile reads)."""
+    from foldjet_engine.modules.mpnn import ligand
+
+    monkeypatch.setattr(ligand, "TRITON_COMPILED_TRAIN_ROWS", rows_limit)
+    torch.manual_seed(0)
+    config = ligand.LigandMPNNConfig(dropout=0.0, coordinate_noise=0.0)
+    reference = ligand.LigandMPNN(config, backend="pytorch").cuda()
+    with torch.no_grad():
+        for parameter in reference.parameters():
+            parameter.normal_(0.0, 0.05)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    inputs = reference.make_inputs(length=96, samples=1, depth=None, dtype=torch.float32, device="cuda", generator=generator)
+
+    def gradients(backend, dtype, compiled):
+        model = copy.deepcopy(reference).to(dtype).set_backend(backend)
+        model.train()
+        forward = torch.compile(model, dynamic=False) if compiled else model
+        selected = [module.backend for module in model.modules() if hasattr(module, "backend")]
+        call = {k: v.to(dtype) if v.is_floating_point() else v for k, v in inputs.items()}
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dtype == torch.float32):
+            output = forward(**call)
+        output.float().square().mean().backward()
+        assert selected == [module.backend for module in model.modules() if hasattr(module, "backend")]  # the switch is undone
+        return torch.cat([p.grad.double().flatten() for p in model.parameters() if p.grad is not None])
+
+    exact = gradients("pytorch", torch.float64, False)
+    baseline = (gradients("pytorch", torch.float32, False) - exact).norm() / exact.norm()
+    error = (gradients("triton", torch.float32, True) - exact).norm() / exact.norm()
+    assert error <= 1.5 * baseline, (float(error), float(baseline))

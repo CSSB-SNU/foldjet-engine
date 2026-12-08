@@ -20,3 +20,7 @@ Each entry: `- **N** (date): text`.
   the message kernel). The node-feature kernel's backward stays a PyTorch recompute (about 1.3 ms at L=4096). Coordinates, element types
   and the ligand mask are data on the Triton backend: no coordinate gradient flows through the ligand features (the PyTorch backend has it).
   Environment switches for A/B runs: `FOLDJET_LIGAND_KERNELS` (subset of `message,pair,node`) and `FOLDJET_LIGAND_BACKWARD=pytorch`.
+
+- triton, compiled training: `torch.compile` of the training step runs (the atom-pair op's fake declared `R * M` rows instead of `R * M * M`),
+  and up to `TRITON_COMPILED_TRAIN_ROWS` = 1024 residue rows it takes the reference composition under inductor (RTX 5090, CUDA graph,
+  M = 25: 2.15 / 3.62 / 11.41 ms at L = 64 / 256 / 1024 against 3.08 / 4.62 / 12.17 ms with the kernels; about twice the peak memory).

@@ -121,6 +121,9 @@ def build(variant: str, ck, fd, train: bool):
         def fwd():
             return m(**inputs, return_log_prob=True)
 
+        if "compile" in variant:
+            fwd = torch.compile(fwd, dynamic=False)
+
     S = fd["S"].long()
 
     def step():

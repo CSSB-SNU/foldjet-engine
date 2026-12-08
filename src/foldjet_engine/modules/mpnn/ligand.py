@@ -420,6 +420,10 @@ class LigandMessageLayer(BackendModule):
         )
 
 
+#: Under torch.compile with grad enabled, the "triton" backend runs the reference composition up to this many residue rows (batch * length).
+TRITON_COMPILED_TRAIN_ROWS = 1024
+
+
 class LigandMPNN(ProteinMPNN):
     """LigandMPNN scoring: :class:`ProteinMPNN` (backbone features, 3 encoder layers, decoder, output) plus the ligand context.
 
@@ -502,6 +506,21 @@ class LigandMPNN(ProteinMPNN):
             features.node_projection.weight, features.node_projection.bias, features.node_norm.weight, features.type_projection.weight,
             self.context_node_projection.weight, self.context_node_projection.bias,
         )
+
+    def _forward_triton(self, backbone: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        # compiled training of short inputs: the reference composition under inductor beats the kernels up to TRITON_COMPILED_TRAIN_ROWS
+        # residue rows (RTX 5090, CUDA graph: 2.0 vs 3.1 ms at 64, 10.9 vs 12.2 ms at 1024, 39.6 vs 37.7 ms at 4096), at about twice the memory
+        rows = backbone.shape[0] * backbone.shape[1]
+        if not (torch.compiler.is_compiling() and torch.is_grad_enabled() and rows <= TRITON_COMPILED_TRAIN_ROWS):
+            return self._forward_pytorch(backbone, *args, **kwargs)  # the composition; the children run their "triton" backends
+        switched = [(module, module.backend) for module in self.modules() if isinstance(module, BackendModule)]
+        for module, _ in switched:
+            module.backend = "pytorch"
+        try:
+            return self._forward_pytorch(backbone, *args, **kwargs)
+        finally:
+            for module, backend in switched:
+                module.backend = backend
 
     def _supports_cuda(self, *args, **kwargs) -> str | None:
         return "LigandMPNN has no hand-written CUDA backend (Triton only)"
