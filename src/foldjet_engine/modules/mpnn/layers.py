@@ -596,7 +596,8 @@ class EncoderLayer(BackendModule):
     gather folded in, GELU, hidden projection, GELU, masked neighbour sum / K); the edge update on the fused edge-tail kernel
     (``kernels/mpnn_edge_tail``: the same projection, both MLP projections, dropout, residual, LayerNorm). The node-side blocks of the
     packed projections ([B, L, 128]) stay GEMMs; the output projection, residual norm and transition of the node message are the
-    reference statements. Train keeps the GEMM outputs for backward (``edge_tail_compute`` / ``triton_node_message_reduce_compute``), or
+    reference statements. Train keeps the GEMM outputs for backward (``edge_tail_compute`` / ``triton_node_message_reduce_compute``;
+    the former runs fused kernels, ``kernels/mpnn_edge_tail/triton/train_fused.py``, where the card's launch tables carry the row bucket), or
     with ``replay_in_backward`` recomputes them (``triton_edge_tail_update`` / ``triton_node_message_reduce``). Evaluation under ``no_grad`` keeps nothing
     and, on a card whose launch tables carry the kernel (the RTX 5090), runs the node message's output projection, residual norm and the transition
     as one kernel and the edge update as ONE no-save kernel (``kernels/mpnn_edge_tail/triton/inference.py``: one edge-sized read and write instead of

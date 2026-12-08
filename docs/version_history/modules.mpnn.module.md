@@ -7,6 +7,10 @@ Each entry: `- **N** (date): text`.
 
 ### triton
 
+- **5** (2026-12-08): the encoder edge update in training on the RTX 5090, K = 48, from 16384 edge rows (about 340 residues): one forward kernel and one
+  backward dX kernel in place of the seven saved-activation kernels, and the three weight gradients on a split-K Triton kernel that recomputes the GELU
+  outputs from the saved pre-activations (`kernels/mpnn_edge_tail/triton/train_fused.py`); the [128, 128] weights are converted to bf16 once per launch.
+  Shorter inputs, other K and other cards keep the saved-activation kernels. The weight gradients are fp32 atomic sums: not bit-deterministic.
 - **4** (2026-12-07): no-grad evaluation of the encoder on the RTX 5090: the edge update is one no-save kernel (`kernels/mpnn_edge_tail/triton/inference.py`), the node message's
   output projection, residual norm and the transition one kernel (the decoder layers' form), the KNN above 4096 residues a chunked two-kernel selection
   (`knn_chunked`); retuned evaluation launch tables. Other cards keep the saved-activation kernels and the ranking-matrix `topk` until their tables carry the new ops.
