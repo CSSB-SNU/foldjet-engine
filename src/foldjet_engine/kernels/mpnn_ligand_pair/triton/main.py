@@ -132,7 +132,7 @@ def ligand_pair_features(
 @configured(
     "mpnn_ligand_pair_features_bwd_triton",
     key=["shape_key", "M"],
-    scratch=("dw_pair_ptr", "dgamma_ptr", "dbeta_ptr", "dw_y_ptr", "db_y_ptr"),
+    scratch=("dw_pair_ptr", "dgamma_ptr", "dbeta_ptr", "db_y_ptr"),
     default=[
         dict(BLOCK_M=64, num_warps=8, num_stages=1),
         dict(BLOCK_M=32, num_warps=4, num_stages=1),
@@ -152,7 +152,6 @@ def _pair_bwd_kernel(
     dw_pair_ptr,
     dgamma_ptr,
     dbeta_ptr,
-    dw_y_ptr,
     db_y_ptr,
     rows,
     eps,
@@ -163,14 +162,13 @@ def _pair_bwd_kernel(
 ):
     """Parameter gradients of the chain above for the output gradient ``dy [rows, 128]`` (+ ``dy2``, the gradient from a second consumer
     of the output, summed here instead of by a pass of its own): a persistent program recomputes the forward of each
-    tile (radial basis, projection, LayerNorm) and keeps the five gradients as register accumulators, one partial per program."""
+    tile (radial basis, projection, LayerNorm) and keeps four gradients as register accumulators, one partial per program; ``dW_y`` is :func:`_pair_dwy_kernel`."""
     tiles = tl.cdiv(rows, BLOCK_M)
     cols = tl.arange(0, WIDTH)
     k = tl.arange(0, NUM_RBF)
     centre = 2.0 + k.to(tl.float32) * (20.0 / (NUM_RBF - 1))
     gamma = tl.load(gamma_ptr + cols).to(tl.float32)
     beta = tl.load(beta_ptr + cols).to(tl.float32)
-    dw_y = tl.zeros((WIDTH, WIDTH), tl.float32)
     dw_pair = tl.zeros((WIDTH, NUM_RBF), tl.float32)
     dgamma = tl.zeros((WIDTH,), tl.float32)
     dbeta = tl.zeros((WIDTH,), tl.float32)
@@ -196,13 +194,11 @@ def _pair_bwd_kernel(
         centred = projected - mean[:, None]
         rstd = 1.0 / tl.sqrt_rn(tl.sum(centred * centred, axis=1) / WIDTH + eps)
         xhat = centred * rstd[:, None]
-        normed = (xhat * gamma[None, :] + beta[None, :]).to(tl.bfloat16)
 
         dy = tl.load(dy_ptr + row[:, None] * WIDTH + cols[None, :], mask=valid[:, None], other=0.0).to(tl.bfloat16)
         if HAS_DY2:
             dy2 = tl.load(dy2_ptr + row[:, None] * WIDTH + cols[None, :], mask=valid[:, None], other=0.0)
             dy = (dy.to(tl.float32) + dy2.to(tl.float32)).to(tl.bfloat16)  # as the bf16 sum of the two gradients rounds
-        dw_y += tl.dot(tl.trans(dy), normed)
         db_y += tl.sum(dy.to(tl.float32), axis=0)
         w_y = tl.load(w_y_ptr + cols[:, None] * WIDTH + cols[None, :]).to(tl.bfloat16)  # [n, k] = W_y[n, k]
         d_normed = tl.dot(dy, w_y)
@@ -214,11 +210,76 @@ def _pair_bwd_kernel(
         )
         dw_pair += tl.dot(tl.trans(d_projected.to(tl.bfloat16)), rbf)
     program = tl.program_id(0)
-    tl.store(dw_y_ptr + program * WIDTH * WIDTH + cols[:, None] * WIDTH + cols[None, :], dw_y)
     tl.store(dw_pair_ptr + program * WIDTH * NUM_RBF + cols[:, None] * NUM_RBF + k[None, :], dw_pair)
     tl.store(dgamma_ptr + program * WIDTH + cols, dgamma)
     tl.store(dbeta_ptr + program * WIDTH + cols, dbeta)
     tl.store(db_y_ptr + program * WIDTH + cols, db_y)
+
+
+# A kernel of its own: with the [128, 128] accumulator inside the kernel above, the two together spill (RTX 5090, 6e6 rows: 354 spill slots,
+# 8.1 ms; split 6.6 ms). The second recompute of the pair chain and the second read of ``dy`` cost less than that.
+@configured(
+    "mpnn_ligand_pair_features_dwy_bwd_triton",
+    key=["shape_key", "M"],
+    scratch=("dw_y_ptr",),
+    default=[
+        dict(BLOCK_M=128, num_warps=8, num_stages=1),
+        dict(BLOCK_M=64, num_warps=8, num_stages=1),
+        dict(BLOCK_M=32, num_warps=4, num_stages=1),
+    ],
+)
+@triton.jit
+def _pair_dwy_kernel(
+    coords_ptr,
+    w_pair_ptr,
+    gamma_ptr,
+    beta_ptr,
+    dy_ptr,
+    dy2_ptr,
+    dw_y_ptr,
+    rows,
+    eps,
+    shape_key,
+    M: tl.constexpr,
+    HAS_DY2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """``dW_y = dy^T y`` with ``y`` (the normalised pair projection) recomputed per tile; one partial per program."""
+    tiles = tl.cdiv(rows, BLOCK_M)
+    cols = tl.arange(0, WIDTH)
+    k = tl.arange(0, NUM_RBF)
+    centre = 2.0 + k.to(tl.float32) * (20.0 / (NUM_RBF - 1))
+    gamma = tl.load(gamma_ptr + cols).to(tl.float32)
+    beta = tl.load(beta_ptr + cols).to(tl.float32)
+    dw_y = tl.zeros((WIDTH, WIDTH), tl.float32)
+    for tile in range(tl.program_id(0), tiles, tl.num_programs(0)):
+        row = tile.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        valid = row < rows
+        residue = row // (M * M)
+        pair = row - residue * (M * M)
+        atom_i = pair // M
+        atom_j = pair - atom_i * M
+        pi = (residue * M + atom_i) * 3
+        pj = (residue * M + atom_j) * 3
+        dx = tl.load(coords_ptr + pi, mask=valid, other=0.0) - tl.load(coords_ptr + pj, mask=valid, other=0.0)
+        dyy = tl.load(coords_ptr + pi + 1, mask=valid, other=0.0) - tl.load(coords_ptr + pj + 1, mask=valid, other=0.0)
+        dz = tl.load(coords_ptr + pi + 2, mask=valid, other=0.0) - tl.load(coords_ptr + pj + 2, mask=valid, other=0.0)
+        distance = tl.sqrt_rn(dx * dx + dyy * dyy + dz * dz + 1e-6)
+        z = (distance[:, None] - centre[None, :]) * (NUM_RBF / 20.0)
+        rbf = tl.exp(-z * z).to(tl.bfloat16)
+        w_pair = tl.load(w_pair_ptr + cols[None, :] * NUM_RBF + k[:, None]).to(tl.bfloat16)  # [16, 128]
+        projected = tl.dot(rbf, w_pair).to(tl.bfloat16).to(tl.float32)
+        mean = tl.sum(projected, axis=1) / WIDTH
+        centred = projected - mean[:, None]
+        rstd = 1.0 / tl.sqrt_rn(tl.sum(centred * centred, axis=1) / WIDTH + eps)
+        normed = (centred * rstd[:, None] * gamma[None, :] + beta[None, :]).to(tl.bfloat16)
+
+        dy = tl.load(dy_ptr + row[:, None] * WIDTH + cols[None, :], mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        if HAS_DY2:
+            dy2 = tl.load(dy2_ptr + row[:, None] * WIDTH + cols[None, :], mask=valid[:, None], other=0.0)
+            dy = (dy.to(tl.float32) + dy2.to(tl.float32)).to(tl.bfloat16)  # as in the kernel above
+        dw_y = tl.dot(tl.trans(dy), normed, dw_y)
+    tl.store(dw_y_ptr + tl.program_id(0) * WIDTH * WIDTH + cols[:, None] * WIDTH + cols[None, :], dw_y)
 
 
 def _backward_fake(coords, w_pair, gamma, beta, w_y, dy, dy2, atoms, eps):
@@ -247,8 +308,12 @@ def _pair_backward_op(
     dw_pair, dgamma, dbeta, dw_y, db_y = z(WIDTH, NUM_RBF), z(WIDTH), z(WIDTH), z(WIDTH, WIDTH), z(WIDTH)
     grid = lambda meta: (min(programs, triton.cdiv(rows, meta["BLOCK_M"])),)  # noqa: E731
     _pair_bwd_kernel[grid](
-        coords, w_pair, gamma, beta, w_y, dy, dy2, dw_pair, dgamma, dbeta, dw_y, db_y, rows, float(eps), shape_key=both_key(rows), M=atoms,
+        coords, w_pair, gamma, beta, w_y, dy, dy2, dw_pair, dgamma, dbeta, db_y, rows, float(eps), shape_key=both_key(rows), M=atoms,
         HAS_DY2=dy2.numel() > 1,
+    )
+    grid_y = lambda meta: (min(programs, triton.cdiv(rows, meta["BLOCK_M"])),)  # noqa: E731
+    _pair_dwy_kernel[grid_y](
+        coords, w_pair, gamma, beta, dy, dy2, dw_y, rows, float(eps), shape_key=both_key(rows), M=atoms, HAS_DY2=dy2.numel() > 1
     )
     return dw_pair.sum(0), dgamma.sum(0), dbeta.sum(0), dw_y.sum(0), db_y.sum(0)
 

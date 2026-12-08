@@ -437,7 +437,7 @@ class LigandMPNN(ProteinMPNN):
 
     # history: docs/version_history/modules.mpnn.ligand.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 3}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 4}
 
     def __init__(self, config: LigandMPNNConfig | None = None, *, backend: str = "pytorch") -> None:
         config = config or LigandMPNNConfig()
