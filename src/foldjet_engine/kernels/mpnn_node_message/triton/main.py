@@ -37,6 +37,7 @@ import triton
 from foldjet_engine.kernels._shape_key import both_key
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._launch_config import configured
+from foldjet_engine.kernels.mpnn_decoder_preact.triton import message_bwd_fused
 import triton.language as tl
 
 
@@ -738,8 +739,42 @@ def _compute_forward_op(
     return reduced, preactivation, hidden
 
 
+def _fused_backward_fake(grad_reduced, preactivation, hidden, edge_states, index, edge_weight, hidden_weight, mask, neighbor_scale: int):
+    width = edge_states.shape[-1]
+    nodes = edge_states.numel() // (edge_states.shape[-2] * width)
+    f = dict(dtype=torch.float32)
+    return (
+        torch.empty_like(edge_states),
+        grad_reduced.new_empty((nodes, width), **f),
+        grad_reduced.new_empty((nodes, width), **f),
+        grad_reduced.new_empty((width, width), **f),
+        grad_reduced.new_empty((width, width), **f),
+        grad_reduced.new_empty(width, **f),
+    )
+
+
+@opaque(fake=_fused_backward_fake, name="mpnn_node_message_compute_bwd_fused_v1")
+def _fused_backward_op(
+    grad_reduced: torch.Tensor,
+    preactivation: torch.Tensor,
+    hidden: torch.Tensor,
+    edge_states: torch.Tensor,
+    index: torch.Tensor,
+    edge_weight: torch.Tensor,
+    hidden_weight: torch.Tensor,
+    mask: torch.Tensor,
+    neighbor_scale: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(dE, dq, dneighbor, dWe, dWh, dbh)`` from one split-K kernel (``kernels/mpnn_decoder_preact/triton/message_bwd_fused.py``)."""
+    grad_edge, grad_query, grad_neighbor, _, grad_edge_weight, grad_hidden_weight, grad_bias = message_bwd_fused.fused_message_backward(
+        grad_reduced, preactivation, hidden, edge_states, index, edge_weight, hidden_weight, mask, None, None, neighbor_scale, True
+    )
+    return grad_edge, grad_query, grad_neighbor, grad_edge_weight, grad_hidden_weight, grad_bias
+
+
 class _NodeMessageCompute(torch.autograd.Function):
-    """Save two projection results and expose native backward operations to AOTAutograd."""
+    """Save two projection results and expose native backward operations to AOTAutograd (or, where the card's launch table carries it,
+    run the whole edge-sized backward as one kernel)."""
 
     @staticmethod
     def forward(ctx, edge, query, neighbor, index, w1, w2, bias, mask, scale):
@@ -765,6 +800,22 @@ class _NodeMessageCompute(torch.autograd.Function):
         from foldjet_engine.kernels.mpnn_message.triton.main import _backward_from_projected
 
         edge, index, w1, w2, mask, preactivation, hidden = ctx.saved_tensors
+        nodes = ctx.neighbor_shape[0] * ctx.neighbor_shape[1]
+        if message_bwd_fused.enabled(nodes, edge.shape[-2], False) and not torch.are_deterministic_algorithms_enabled():
+            grad_edge, grad_query, grad_neighbor, grad_w1, grad_w2, grad_bias = _fused_backward_op(
+                grad_reduced.contiguous(), preactivation, hidden, edge, index, w1, w2, mask, ctx.scale
+            )
+            return (
+                grad_edge,
+                grad_query.view(ctx.neighbor_shape).to(ctx.query_dtype),
+                grad_neighbor.view(ctx.neighbor_shape).to(ctx.neighbor_dtype),
+                None,
+                grad_w1.to(w1.dtype),
+                grad_w2.to(w2.dtype),
+                grad_bias.to(ctx.bias_dtype),
+                None,
+                None,
+            )
         grad_preactivation, grad_w2, grad_bias, _, _ = _backward_from_projected(
             preactivation,
             w2,

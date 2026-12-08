@@ -1015,7 +1015,7 @@ class DecoderLayer(BackendModule):
     """
 
     backends = ("pytorch", "triton")
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 2}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 3}
 
     def __init__(
         self,

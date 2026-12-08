@@ -25,6 +25,7 @@ import triton.language as tl
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._launch_config import configured
 from foldjet_engine.kernels._shape_key import both_key
+from foldjet_engine.kernels.mpnn_decoder_preact.triton import message_bwd_fused
 from foldjet_engine.kernels.mpnn_decoder_preact.triton.main import _message_fused_kernel
 
 WIDTH = 128
@@ -350,6 +351,57 @@ def _forward_op(
     return reduced, bias_scale, query, sequence, encoder, pre, hidden
 
 
+def _message_backward_stored(grad_reduced, pre, hidden, edge_states, flat_indices, weight, future, past, hidden_weight, mask, scale, need_de):
+    """The message kernel that stores the operands of the two weight gradients (``mpnn_decoder_preact_bwd_message``):
+    ``(dE, dq, dS, denc, (dh, gelu(pre), (f + p) dpre), dbh)``. Used where ``message_bwd_fused`` is not enabled."""
+    neighbors = edge_states.shape[-2]
+    rows = edge_states.numel() // (WIDTH * neighbors)
+    edges = rows * neighbors
+    device = edge_states.device
+    grad_edge = torch.empty_like(edge_states) if need_de else edge_states.new_empty(0)
+    grad_hidden = torch.empty((edges, WIDTH), device=device, dtype=torch.bfloat16)
+    activated = torch.empty_like(grad_hidden)
+    scaled = torch.empty_like(grad_hidden)
+    grad_q = torch.empty((rows, WIDTH), device=device, dtype=torch.float32)
+    grad_seq = torch.zeros((rows, WIDTH), device=device, dtype=torch.float32)
+    grad_enc = torch.zeros((rows, WIDTH), device=device, dtype=torch.float32)
+    partial = torch.empty((rows, WIDTH), device=device, dtype=torch.float32)
+    launched = [0]
+
+    def message_grid(meta):
+        launched[0] = triton.cdiv(rows, meta["GROUPS"])
+        return (launched[0],)
+
+    _message_bwd_kernel[message_grid](
+        grad_reduced,
+        pre,
+        hidden,
+        flat_indices,
+        weight,
+        future,
+        past,
+        hidden_weight,
+        mask,
+        grad_hidden,
+        activated,
+        scaled,
+        grad_edge,
+        grad_q,
+        grad_seq,
+        grad_enc,
+        partial,
+        rows,
+        both_key(rows, NEIGHBORS=neighbors),
+        scale,
+        NEIGHBORS=neighbors,
+        WIDTH=WIDTH,
+        NEED_DE=need_de,
+    )
+    with torch.autocast("cuda", enabled=False):
+        grad_hidden_bias = partial[: launched[0]].sum(dim=0)
+    return grad_edge, grad_q, grad_seq, grad_enc, (grad_hidden, activated, scaled), grad_hidden_bias
+
+
 def _backward_fake(
     grad_reduced, x, edge_states, s, x_enc, pre, hidden, flat_indices, weight, future, past, hidden_weight, mask, scale: int,
     need_de: bool,
@@ -390,46 +442,16 @@ def _backward_op(
     rows = edge_states.numel() // (WIDTH * neighbors)
     edges = rows * neighbors
     device = x.device
-    grad_edge = torch.empty_like(edge_states) if need_de else edge_states.new_empty(0)
-    grad_hidden = torch.empty((edges, WIDTH), device=device, dtype=torch.bfloat16)
-    activated = torch.empty_like(grad_hidden)
-    scaled = torch.empty_like(grad_hidden)
-    grad_q = torch.empty((rows, WIDTH), device=device, dtype=torch.float32)
-    grad_seq = torch.zeros((rows, WIDTH), device=device, dtype=torch.float32)
-    grad_enc = torch.zeros((rows, WIDTH), device=device, dtype=torch.float32)
-    partial = torch.empty((rows, WIDTH), device=device, dtype=torch.float32)
-    launched = [0]
-
-    def message_grid(meta):
-        launched[0] = triton.cdiv(rows, meta["GROUPS"])
-        return (launched[0],)
-
-    _message_bwd_kernel[message_grid](
-        grad_reduced,
-        pre,
-        hidden,
-        flat_indices,
-        weight,
-        future,
-        past,
-        hidden_weight,
-        mask,
-        grad_hidden,
-        activated,
-        scaled,
-        grad_edge,
-        grad_q,
-        grad_seq,
-        grad_enc,
-        partial,
-        rows,
-        both_key(rows, NEIGHBORS=neighbors),
-        scale,
-        NEIGHBORS=neighbors,
-        WIDTH=WIDTH,
-        NEED_DE=need_de,
-    )
-
+    fused = message_bwd_fused.enabled(rows, neighbors, True) and not torch.are_deterministic_algorithms_enabled()
+    if fused:
+        grad_edge, grad_q, grad_seq, grad_enc, grad_edge_weight, grad_hidden_weight, grad_hidden_bias = message_bwd_fused.fused_message_backward(
+            grad_reduced, pre, hidden, edge_states, flat_indices, weight[:, WIDTH : 2 * WIDTH], hidden_weight, mask, future, past,
+            scale, need_de,
+        )  # fmt: skip
+    else:
+        grad_edge, grad_q, grad_seq, grad_enc, operands, grad_hidden_bias = _message_backward_stored(
+            grad_reduced, pre, hidden, edge_states, flat_indices, weight, future, past, hidden_weight, mask, scale, need_de
+        )
     dx = torch.empty(x.shape, device=device, dtype=torch.float32)
     ds = torch.empty_like(dx)
     de = torch.empty_like(dx)
@@ -453,9 +475,10 @@ def _backward_op(
 
     _node_dw_kernel[dw_grid](grad_q, grad_seq, grad_enc, x, s, x_enc, dw_partial, rows, both_key(rows), WIDTH=WIDTH)
     with torch.autocast("cuda", enabled=False):
-        grad_edge_weight = torch.mm(scaled.t(), edge_states.reshape(edges, WIDTH), out_dtype=torch.float32)
-        grad_hidden_weight = torch.mm(grad_hidden.t(), activated, out_dtype=torch.float32)
-        grad_hidden_bias = partial[: launched[0]].sum(dim=0)
+        if not fused:
+            grad_hidden, activated, scaled = operands
+            grad_edge_weight = torch.mm(scaled.t(), edge_states.reshape(edges, WIDTH), out_dtype=torch.float32)
+            grad_hidden_weight = torch.mm(grad_hidden.t(), activated, out_dtype=torch.float32)
         blocks = dw_partial[: dw_programs[0]].sum(dim=0)
         grad_weight = torch.cat((blocks[0], grad_edge_weight, blocks[1], blocks[2]), dim=1)
         grad_bias = db_partial[: launched_node[0]].sum(dim=0)

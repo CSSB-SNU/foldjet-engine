@@ -12,6 +12,18 @@
   {"kwargs": {"GROUPS": 8}, "num_warps": 4, "num_stages": 3},
   {"kwargs": {"GROUPS": 8}, "num_warps": 16, "num_stages": 3}
  ],
+ "mpnn_decoder_preact_bwd_message_fused_triton": [
+  {"kwargs": {"SUB": 32, "PARTS": 170}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"SUB": 16, "PARTS": 170}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"SUB": 64, "PARTS": 170}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"SUB": 32, "PARTS": 340}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"SUB": 32, "PARTS": 680}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"SUB": 32, "PARTS": 1360}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"SUB": 32, "PARTS": 85}, "num_warps": 8, "num_stages": 1},
+  {"kwargs": {"SUB": 32, "PARTS": 170}, "num_warps": 4, "num_stages": 1},
+  {"kwargs": {"SUB": 32, "PARTS": 170}, "num_warps": 8, "num_stages": 2},
+  {"kwargs": {"SUB": 16, "PARTS": 340}, "num_warps": 8, "num_stages": 1}
+ ],
  "mpnn_decoder_preact_bwd_message_triton": [
   {"kwargs": {"GROUPS": 1, "SUB": 64}, "num_warps": 4, "num_stages": 1},
   {"kwargs": {"GROUPS": 2, "SUB": 64}, "num_warps": 4, "num_stages": 1},

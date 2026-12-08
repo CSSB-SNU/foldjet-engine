@@ -33,3 +33,5 @@ Each entry: `- **N** (date): text`.
   reads them (before: autograd wrote their `[B, L, M, M, 128]` sum in a pass of its own).
   RTX 5090 launch tables of the two message backward kernels re-tuned. Compiled training step under a CUDA graph, M = 25 (before -> after):
   86.8 -> 74.1 ms at L = 640, B = 15; 18.8 -> 16.7 ms at L = 2048; 36.0 -> 30.6 ms at L = 4096; gradient error against fp64 unchanged.
+- **3** (2026-12-08): training on the RTX 5090: the shared encoder and decoder layers (K = 32) run the one-kernel node-message backward
+  (ProteinMPNN triton 6) where its launch table carries the node bucket.
