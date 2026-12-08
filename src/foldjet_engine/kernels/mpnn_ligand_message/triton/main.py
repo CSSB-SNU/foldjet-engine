@@ -280,7 +280,7 @@ def _message_bwd_kernel(
 
 @configured(
     "mpnn_ligand_message_edge_bwd_triton",
-    key=["shape_key", "FP32_X"],  # an fp32 input block (the atom nodes) takes twice the load buffer: its own table keys
+    key=["shape_key", "FP32_X"],  # x may be fp32 (the atom nodes); the dtype field of a key reads the same, so this keeps the two apart
     scratch=("dw1_ptr",),
     default=[
         dict(BLOCK_M=64, BLOCK_K=64, num_warps=8, num_stages=2),
