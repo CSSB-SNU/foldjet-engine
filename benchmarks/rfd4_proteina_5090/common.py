@@ -6,6 +6,8 @@ triangle-multiplication hidden 256, 12 heads, 14 attention blocks, a pair update
 
 ``use_engine_trimul`` swaps the two upstream TriMuls of every ``PairReprUpdate`` for the engine's ``TriangleMultiplication`` on the same
 weights (state-dict keys stay the upstream ones; the engine's LayerNorm biases are frozen at zero: the release is bias-free).
+``apply_arm`` adds the engine PairTransition and pair-bias attention (``kernels/rfd4_pair_transition/triton``, ``kernels/rfd4_pair_bias/triton``;
+launch tables from ``sweep.py``). Neither keeps a weight cache.
 
 In a training loop with the engine TriMul: a fused optimizer does not bump ``_version``, so call
 ``foldjet_engine.capture.weights_changed(optimizer)`` after its step; a ``cuda`` no-grad pass (the recycles) captured in a CUDA graph needs
@@ -159,6 +161,13 @@ def _pair_update_forward(self, x, pair_rep, mask):
     # t = 0, LN_out(0) = 0 and y = x = 0 there
     pair_rep = self.tri_mult_out.residual(pair_rep, mask.bool())
     pair_rep = self.tri_mult_in.residual(pair_rep, mask.bool())
+    if getattr(self, "_engine_pair_transition", False) and pair_rep.dtype == torch.bfloat16:
+        # mask * (z + PairTransition(z)) on the engine's Triton kernels
+        from foldjet_engine.kernels.rfd4_pair_transition.triton.main import pair_transition
+
+        t = self.transition_out
+        return pair_transition(pair_rep, pair_mask, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,
+                               t.linear_2.weight, t.linear_2.bias, t.layer_norm.eps)  # fmt: skip
     pair_rep = pair_rep + self.transition_out(pair_rep, pair_mask)
     return self._apply_mask(pair_rep, pair_mask)
 
@@ -173,6 +182,65 @@ def use_engine_trimul(model: nn.Module, backend: str) -> int:
             module.forward = types.MethodType(_pair_update_forward, module)
             n += 1
     return n
+
+
+# ------------------------------------------------------------------------------------------------------------------- pair-bias attention
+def _pair_bias_attention_forward(self, node_feats, pair_feats, mask):
+    """``PairBiasAttention.forward`` with the pair bias (``pair_norm`` + ``to_bias``) on one Triton pass over the pair and the attention on
+    the engine's Triton pair-bias core; the token path is the upstream statements. The bias is fp32 in every training pass (``self.training``:
+    the logits and the softmax are not rounded), bf16 in eval as upstream. The core masks the keys; a masked query row's output differs
+    from upstream's and is multiplied by the token mask right after this module."""
+    from foldjet_engine.kernels.augmented_attention.triton.main import triton_augmented_attention_pair_bias_head_major as core
+    from foldjet_engine.kernels.rfd4_pair_bias.triton.main import pair_bias, supported
+
+    if pair_feats is None or self.to_bias is None or mask is None or not supported(pair_feats, self.heads):
+        return self._upstream_forward(node_feats, pair_feats, mask)
+    dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else node_feats.dtype
+    node_feats = self.node_norm(node_feats)
+    q, k, v = self.to_qkv(node_feats).chunk(3, dim=-1)
+    q = self.q_layer_norm(q)
+    k = self.k_layer_norm(k)
+    g = self.to_g(node_feats)
+    b, n = q.shape[:2]
+    q, k, v = (t.contiguous().view(1, b, n, self.heads, self.dim_head).to(dtype) for t in (q, k, v))
+    eps = self.pair_norm.eps if self.pair_norm.eps is not None else torch.finfo(pair_feats.dtype).eps
+    bias = pair_bias(pair_feats, self.pair_norm.weight, self.to_bias.weight, eps, self.training)
+    tokens = torch.diagonal(mask, dim1=-2, dim2=-1).bool()  # pair mask m_i m_j: its diagonal is the token mask
+    with torch.autocast("cuda", enabled=False):
+        o = core(q, k, v, bias.permute(0, 2, 3, 1), tokens[None])
+    out = torch.sigmoid(g) * o.reshape(b, n, -1)
+    return self.to_out_node(out)
+
+
+def use_engine_pair_bias(model: nn.Module) -> int:
+    """Every upstream ``PairBiasAttention`` of ``model`` with a pair bias; parameters and state-dict keys unchanged."""
+    count = 0
+    for module in list(model.modules()):
+        if type(module).__name__ == "PairBiasAttention" and module.to_bias is not None:
+            if not hasattr(module, "_upstream_forward"):
+                module._upstream_forward = module.forward
+            module.forward = types.MethodType(_pair_bias_attention_forward, module)
+            count += 1
+    return count
+
+
+def apply_arm(arm: str, attn, pairs) -> None:
+    """``arm``: ``release``, or the engine TriMul backend followed by the other engine pieces: ``cuda``, ``cuda+pt`` (PairTransition),
+    ``cuda+pt+bias`` (the attention pair bias and the pair-biased attention core)."""
+    backend, *extras = arm.split("+")
+    if backend == "release":
+        return
+    unknown = set(extras) - {"pt", "bias"}
+    if unknown:
+        raise ValueError(f"arm {arm}: unknown {unknown}")
+    if "bias" in extras:
+        for m in attn:
+            use_engine_pair_bias(m)
+    for m in pairs:
+        use_engine_trimul(m, backend)
+        if "pt" in extras:
+            for p in (x for x in m.modules() if type(x).__name__ == "PairReprUpdate"):
+                p._engine_pair_transition = True
 
 
 def trunk(s, z, cond, mask, attn, pairs):

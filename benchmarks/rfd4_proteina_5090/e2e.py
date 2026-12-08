@@ -5,12 +5,14 @@ Arms (``--arm``):
             SDPA attention, per-block torch.compile
   triton    the same with the engine TriMul (portable Triton)
   cuda      the same with the engine TriMul (RTX 5090 CUDA)
+  +pt       (suffix of an engine arm) the PairTransition on the Triton kernels
+  +bias     (suffix) the attention pair bias on one Triton pass and the engine pair-bias attention core (fp32 logits in training)
 ``--timing compile`` runs the compiled blocks; ``--timing graph`` replays each whole pass from one CUDA graph.
 
 ``--mode train``: the step of the prior H100 harness (tag archive/rfd4-proteina-2, bench/e2e_engine.py), B ``--batch`` N ``--length``
 (15/16 of the tokens real): AE encoder (12 blocks, no grad) + features (fwd + bwd, stand-in Linears) + 2.05 x no-grad trunk pass + grad
 trunk pass (recycle projections + 14 attention + 7 pair updates, fwd + bwd) + heads (fwd + bwd) + fused AdamW.
-``--mode infer``: the no-grad trunk pass at B ``--batch``, every ``--length``.
+``--mode infer``: the no-grad trunk pass at B ``--batch``, every ``--length``, modules in eval mode.
 """
 
 from __future__ import annotations
@@ -79,9 +81,7 @@ class Trunk:
         mk = common.upnorm.make_norm
         self.recycle = common.randomise(
             torch.nn.ModuleDict({"sn": mk(D), "sp": torch.nn.Linear(D, D, bias=False), "zn": mk(DP), "zp": torch.nn.Linear(DP, DP, bias=False)}).to(dev), g)  # fmt: skip
-        if arm != "release":
-            for m in self.pairs:
-                common.use_engine_trimul(m, arm)
+        common.apply_arm(arm, self.attn, self.pairs)
         self.A = [torch.compile(m, dynamic=False) for m in self.attn]
         self.P = [torch.compile(m, dynamic=False) for m in self.pairs]
         self.params = [p for m in (*self.attn, *self.pairs, self.recycle) for p in m.parameters() if p.requires_grad]
@@ -166,7 +166,7 @@ def shared_parts(batch: int, n: int, dev, timing: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arm", required=True, choices=["release", "triton", "cuda"])
+    ap.add_argument("--arm", required=True, help="release | triton | cuda, plus engine pieces: cuda+pt")
     ap.add_argument("--mode", required=True, choices=["train", "infer"])
     ap.add_argument("--timing", default="graph", choices=["compile", "graph"])
     ap.add_argument("--batch", type=int, default=1)
@@ -192,6 +192,8 @@ def main():
         torch.cuda.reset_peak_memory_stats()
         if a.mode == "infer":
             tr = Trunk(a.arm, a.batch, n, dev)
+            for m in (*tr.attn, *tr.pairs):
+                m.eval()  # the engine pair bias is fp32 in training passes and bf16, as release, in inference
             ms = timed(wrap(tr.no_grad_pass))
             emit(length=n, part="trunk", ms=ms, peak_gb=torch.cuda.max_memory_allocated() / 2**30)
             del tr
