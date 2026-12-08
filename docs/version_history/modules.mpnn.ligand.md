@@ -31,3 +31,5 @@ Each entry: `- **N** (date): text`.
   (fp32 accumulators; before: a separate bf16 cuBLAS GEMM). One kernel with both weight accumulators spills, hence two.
   The atom-pair features are handed to the two atom layers as two handles of one tensor, and `_pair_bwd_kernel` sums the two gradients as it
   reads them (before: autograd wrote their `[B, L, M, M, 128]` sum in a pass of its own).
+  RTX 5090 launch tables of the two message backward kernels re-tuned. Compiled training step under a CUDA graph, M = 25 (before -> after):
+  86.8 -> 74.1 ms at L = 640, B = 15; 18.8 -> 16.7 ms at L = 2048; 36.0 -> 30.6 ms at L = 4096; gradient error against fp64 unchanged.

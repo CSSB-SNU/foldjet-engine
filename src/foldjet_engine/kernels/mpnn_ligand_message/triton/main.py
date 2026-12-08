@@ -174,7 +174,7 @@ def _gelu_grad(x):
 
 
 # The backward is two kernels, because both weight-gradient accumulators ([128, 128] fp32 each) in one kernel spill (RTX 5090: 16.3 ms
-# against 12.9 ms for the pair at 6e6 edge rows):
+# against 13.0 ms for the pair at 6e6 edge rows):
 #   1. _message_bwd_kernel       forward recompute -> d_pre, the per-group dbase, dW2 / db2
 #   2. _message_edge_bwd_kernel  d_pre -> the input gradient and the weight gradient of one edge block of the first projection
 # Kernel 1 tiles the flat edge rows (group boundaries inside a tile): whole groups per tile pad 14 of 64 rows at M = 25. A program owns
@@ -280,7 +280,7 @@ def _message_bwd_kernel(
 
 @configured(
     "mpnn_ligand_message_edge_bwd_triton",
-    key=["shape_key"],
+    key=["shape_key", "FP32_X"],  # an fp32 input block (the atom nodes) takes twice the load buffer: its own table keys
     scratch=("dw1_ptr",),
     default=[
         dict(BLOCK_M=64, BLOCK_K=64, num_warps=8, num_stages=2),
@@ -299,6 +299,7 @@ def _message_edge_bwd_kernel(
     column,
     shape_key,
     W1_STRIDE: tl.constexpr,
+    FP32_X: tl.constexpr,  # table key only
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -373,7 +374,9 @@ def _message_backward_op(
         dx = torch.empty(rows, WIDTH, device=device, dtype=torch.bfloat16)
         partial = torch.zeros(programs, WIDTH, WIDTH, device=device, dtype=torch.float32)
         grid = lambda meta: (min(programs, triton.cdiv(rows, meta["BLOCK_M"])),)  # noqa: E731
-        _message_edge_bwd_kernel[grid](dpre, x, w1, dx, partial, rows, column, shape_key=both_key(rows), W1_STRIDE=w1.shape[1])
+        _message_edge_bwd_kernel[grid](
+            dpre, x, w1, dx, partial, rows, column, shape_key=both_key(rows), W1_STRIDE=w1.shape[1], FP32_X=x.dtype == torch.float32
+        )
         dw1[:, column : column + WIDTH] = partial.sum(0)
         gradients.append(dx)
     dx2 = gradients[1] if has_x2 else torch.empty(1, device=device, dtype=torch.bfloat16)

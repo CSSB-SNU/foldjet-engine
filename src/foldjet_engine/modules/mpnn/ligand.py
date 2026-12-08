@@ -257,7 +257,7 @@ class _LigandPairFeatures(torch.autograd.Function):
         ctx.save_for_backward(coordinates, w_pair, gamma, beta, w_y, b_y)
         ctx.eps, ctx.autocast = eps, _autocast_bf16()
         out = ligand_pair_features(coordinates, w_pair, gamma, beta, w_y, b_y, eps)
-        return tuple(out.view(out.shape) for _ in range(consumers))
+        return (out,) if consumers == 1 else tuple(out.view(out.shape) for _ in range(consumers))
 
     @staticmethod
     def backward(ctx, *grads_out):
@@ -512,7 +512,8 @@ class LigandMPNN(ProteinMPNN):
 
     def _forward_triton(self, backbone: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         # compiled training of short inputs: the reference composition under inductor beats the kernels up to TRITON_COMPILED_TRAIN_ROWS
-        # residue rows (RTX 5090, CUDA graph: 2.0 vs 3.1 ms at 64, 10.9 vs 12.2 ms at 1024, 39.6 vs 37.7 ms at 4096), at about twice the memory
+        # residue rows (RTX 5090, CUDA graph: 2.0 vs 3.1 ms at 64, 10.9 vs 12.2 ms at 1024, 39.6 vs 37.7 ms at 4096), at about twice the memory.
+        # Those are triton backend 1; with backend 2 the kernels are ahead at 1024 (10.0 vs 10.4 ms) and still behind at 512 (6.4 vs 5.4 ms).
         rows = backbone.shape[0] * backbone.shape[1]
         if not (torch.compiler.is_compiling() and torch.is_grad_enabled() and rows <= TRITON_COMPILED_TRAIN_ROWS):
             return self._forward_pytorch(backbone, *args, **kwargs)  # the composition; the children run their "triton" backends
@@ -560,12 +561,15 @@ class LigandMPNN(ProteinMPNN):
             features = self.ligand_features
             atom_pairs = _LigandPairFeatures.apply(
                 ligand.coordinates, features.pair_projection.weight, features.pair_norm.weight, features.pair_norm.bias,
-                self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.eps, depth,
+                self.atom_pair_projection.weight, self.atom_pair_projection.bias, features.pair_norm.eps,
+                depth if torch.is_grad_enabled() else 1,  # one handle per layer only for a backward: compile copies the extra handles
             )
         else:
             atom_pairs = (self.atom_pair_projection(self.ligand_features.pair_features(ligand.coordinates)),) * depth
         row_mask = residue_mask.to(dtype)
         triton = self.backend == "triton"
+        if len(atom_pairs) < depth:
+            atom_pairs = atom_pairs * depth
         for atom_layer, context_layer, pairs in zip(self.atom_layers, self.context_layers, atom_pairs):
             atom_nodes = atom_layer(atom_nodes, pairs, atom_mask, pair_mask)
             context_edges_in = (context_edges, atom_nodes) if triton else torch.cat([context_edges, atom_nodes.to(context_edges.dtype)], -1)
