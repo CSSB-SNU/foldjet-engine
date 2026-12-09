@@ -6,7 +6,7 @@ Dates are the tag dates (`git log -1 v<version>`). Releases before 2.5.9 have no
 
 | version | date | headline (from the file) |
 |---|---|---|
-| [foldjet-engine 1.0.2](RELEASE_NOTES_1.0.2.md) | pending | licence / credit notices (ProteinMPNN and Triton MIT texts in every wheel), public exceptions, docs; no kernel changes |
+| [foldjet-engine 1.0.2](RELEASE_NOTES_1.0.2.md) | 2026-12-09 | licence / credit notices (ProteinMPNN and Triton MIT texts in every wheel), public exceptions, docs; no kernel changes |
 | [foldjet-engine 1.0.1](RELEASE_NOTES_1.0.1.md) | 2026-12-07 | H100: B > 1 for the bias-only token DiT / OuterProductMean / PWA, TriangleAttention fully-masked-row NaN fix; dead code removed |
 | [foldjet-engine 1.0.0](RELEASE_NOTES_1.0.0.md) | 2026-11-26 | rename of miniworld-engine 3.0.12; kernels byte-identical, judge state unchanged |
 | [3.0.12](RELEASE_NOTES_3.0.12.md) | 2026-11-25 | first prebuilt B200 (sm_100a) kernels, as two wheels (PyPI 100 MiB per-file limit) |
