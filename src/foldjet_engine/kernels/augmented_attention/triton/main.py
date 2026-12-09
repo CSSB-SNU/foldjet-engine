@@ -104,7 +104,18 @@ def _attn_fwd_inner(
 # for two integer ops. What does set the work shape is folded into shape_key -- HEAD_DIM (and with it
 # HEAD_DIM_PAD = next_power_of_2(HEAD_DIM)), H (also the q/k/v row-stride multiplier H*D), and
 # shape_key (the L bucket).
-@configured("augmented_attention_fwd_triton", key=["shape_key"], default=dict(BLOCK_M1=64, BLOCK_M2=64, num_warps=4, num_stages=2))
+def _fits_fp32_bias(configs, named_args, **kw):
+    """``early_config_prune``: a bf16 call with an fp32 bias (RFD4-Proteina's training logits) shares the table key of the all-bf16 one,
+    whose 64 x 128 tiles ask for more shared memory with the wider bias than an SM has (RTX 5090: 104 KB of 99). A launchability exclusion
+    only; every other dtype combination keeps its configs."""
+    args = {**named_args, **kw}
+    if args["Q"].dtype != torch.bfloat16 or args["Bias"].dtype != torch.float32:
+        return list(configs)
+    return [c for c in configs if c.kwargs["BLOCK_M1"] * c.kwargs["BLOCK_M2"] < 8192]
+
+
+@configured("augmented_attention_fwd_triton", key=["shape_key"], default=dict(BLOCK_M1=64, BLOCK_M2=64, num_warps=4, num_stages=2),
+            prune=_fits_fp32_bias)
 @triton.jit
 def _attn_fwd(
     Q,

@@ -1,0 +1,53 @@
+{
+ "gpu": "NVIDIA GeForce RTX 5090 (5090_sm120)",
+ "source": "benchmarks/rfd4_proteina_5090/sweep.py: every candidate of candidates.json timed (do_bench, median), top 4",
+ "version": 1,
+ "ops": {
+  "rfd4_pair_bias_bwd_triton": {
+   "bfloat16+float32|C=384,M=147456,N=12": [
+    {"kwargs": {"BR": 32}, "num_warps": 8, "num_stages": 3, "ms": 0.172032},
+    {"kwargs": {"BR": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.178176},
+    {"kwargs": {"BR": 32}, "num_warps": 8, "num_stages": 2, "ms": 0.17824},
+    {"kwargs": {"BR": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.188416}
+   ],
+   "bfloat16+float32|C=384,M=262144,N=12": [
+    {"kwargs": {"BR": 32}, "num_warps": 8, "num_stages": 3, "ms": 0.294976},
+    {"kwargs": {"BR": 32}, "num_warps": 8, "num_stages": 2, "ms": 0.302336},
+    {"kwargs": {"BR": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.304128},
+    {"kwargs": {"BR": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.313344}
+   ],
+   "bfloat16+float32|C=384,M=65536,N=12": [
+    {"kwargs": {"BR": 32}, "num_warps": 8, "num_stages": 3, "ms": 0.081856},
+    {"kwargs": {"BR": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.081888},
+    {"kwargs": {"BR": 32}, "num_warps": 8, "num_stages": 2, "ms": 0.084032},
+    {"kwargs": {"BR": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.096256}
+   ]
+  },
+  "rfd4_pair_bias_fwd_triton": {
+   "bfloat16+float32|C=384,M=147456,N=12": [
+    {"kwargs": {"BR": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.086016},
+    {"kwargs": {"BR": 32}, "num_warps": 4, "num_stages": 3, "ms": 0.086048},
+    {"kwargs": {"BR": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.088064},
+    {"kwargs": {"BR": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.088064}
+   ],
+   "bfloat16+float32|C=384,M=262144,N=12": [
+    {"kwargs": {"BR": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.145696},
+    {"kwargs": {"BR": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.147456},
+    {"kwargs": {"BR": 16}, "num_warps": 2, "num_stages": 2, "ms": 0.147456},
+    {"kwargs": {"BR": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.147472}
+   ],
+   "bfloat16+float32|C=384,M=589824,N=12": [
+    {"kwargs": {"BR": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.304192},
+    {"kwargs": {"BR": 16}, "num_warps": 2, "num_stages": 2, "ms": 0.305152},
+    {"kwargs": {"BR": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.309536},
+    {"kwargs": {"BR": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.311296}
+   ],
+   "bfloat16+float32|C=384,M=65536,N=12": [
+    {"kwargs": {"BR": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.043008},
+    {"kwargs": {"BR": 32}, "num_warps": 4, "num_stages": 3, "ms": 0.04304},
+    {"kwargs": {"BR": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.043328},
+    {"kwargs": {"BR": 16}, "num_warps": 2, "num_stages": 2, "ms": 0.045056}
+   ]
+  }
+ }
+}

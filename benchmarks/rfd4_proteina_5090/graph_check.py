@@ -18,7 +18,7 @@ def diff(a, b):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arm", required=True, choices=["triton", "cuda"])
+    ap.add_argument("--arm", required=True, help="triton | cuda, plus engine pieces: cuda+pt")
     ap.add_argument("--batch", type=int, default=2)
     ap.add_argument("--length", type=int, default=256)
     ap.add_argument("--steps", type=int, default=3)

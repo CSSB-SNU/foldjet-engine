@@ -16,7 +16,7 @@ from e2e import ac, graphed, timed
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arm", required=True, choices=["release", "triton", "cuda"])
+    ap.add_argument("--arm", required=True, help="release | triton | cuda, plus engine pieces: cuda+pt")
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--length", type=int, default=256)
     ap.add_argument("--profile", action="store_true")
@@ -29,8 +29,7 @@ def main():
     g = torch.Generator(device=dev).manual_seed(0)
     pu = common.randomise(common.pair_update(dev), g)
     att = common.randomise(common.attention_block(dev), g)
-    if a.arm != "release":
-        common.use_engine_trimul(pu, a.arm)
+    common.apply_arm(a.arm, [att], [pu])
     mask = (torch.arange(n, device=dev) < n - n // 16).expand(b, n).contiguous()
     pm = mask[:, :, None] & mask[:, None, :]
     s = (torch.randn(b, n, D, device=dev, generator=g) * mask[..., None]).bfloat16()
@@ -38,6 +37,15 @@ def main():
     cond = torch.randn(b, n, DC, device=dev, generator=g).bfloat16()
     dz = torch.randn_like(z)
     ds = torch.randn_like(s)
+
+    def transition():
+        if "pt" in a.arm.split("+"):
+            from foldjet_engine.kernels.rfd4_pair_transition.triton.main import pair_transition
+
+            t = pu.transition_out
+            return torch.compile(lambda x: pair_transition(x, pm, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,
+                                                           t.linear_2.weight, t.linear_2.bias, t.layer_norm.eps), dynamic=False)  # fmt: skip
+        return torch.compile(lambda x: x + pu.transition_out(x, pm), dynamic=False)
 
     def trimul(m):
         if a.arm == "release":
@@ -47,7 +55,7 @@ def main():
     cases = {
         "trimul_out": (*trimul(pu.tri_mult_out), dz, pu.tri_mult_out),
         "trimul_in": (*trimul(pu.tri_mult_in), dz, pu.tri_mult_in),
-        "pair_transition": (torch.compile(lambda x: x + pu.transition_out(x, pm), dynamic=False), (z,), dz, pu.transition_out),
+        "pair_transition": (transition(), (z,), dz, pu.transition_out),
         "pair_update": (torch.compile(pu, dynamic=False), (s, z, mask), dz, pu),
         "attention": (torch.compile(att, dynamic=False), (s, z, cond, mask), ds, att),
     }
@@ -69,6 +77,7 @@ def main():
             y.backward(grad.to(y.dtype))
 
         for mode, f in (("eval", ev), ("train", tr)):
+            mod.train(mode == "train")
             replay = graphed(f)
             print(json.dumps(dict(arm=a.arm, part=name, mode=mode, batch=b, length=n, ms=round(timed(replay), 3))), flush=True)
             if a.profile:
