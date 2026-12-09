@@ -17,3 +17,5 @@ Each entry: `- **N** (date): text`.
 
 - **1** (2026-12-09): first version: the H100 kernels of `benchmarks/rfd4_proteina` (token block, conditioning Linears, shared pair bias,
   PairTransition, TriangleMultiplication with the single-to-pair write).
+
+2026-12-09 (no version change: new shapes only): `cuda:h100_sm90` takes N in steps of 64 without autograd (training: 128, as before).

@@ -150,3 +150,20 @@ def test_graph_replay_follows_inputs_and_mask(backend):
         assert torch.equal(out[0] * mask[..., None], eager[0] * mask[..., None]), ("s", real)
         pair = (mask[:, :, None] & mask[:, None, :])[..., None]
         assert torch.equal(out[1] * pair, eager[1] * pair), ("z", real)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="the H100 backend")
+def test_h100_inference_takes_steps_of_64_and_training_does_not():
+    """N = 192: without autograd the kernels match the reference as at 128; with it the call is refused."""
+    model = _randomised(RFD4Trunk(CONFIG), 0).cuda().eval()
+    fast = RFD4Trunk(CONFIG, backend="cuda").cuda().eval()
+    fast.load_state_dict(model.state_dict())
+    inputs = _inputs(CONFIG, 192, "cuda")
+    gold = _run(model, inputs, train=False, amp=False)
+    rounded = (inputs[0].bfloat16(), inputs[1].bfloat16(), *inputs[2:])
+    base = _run(model, rounded, train=False, amp=True)
+    ours = _run(fast, rounded, train=False, amp=True)
+    for index in (0, 1):  # s, z (masked by _run)
+        assert _error(ours[index], gold[index]) <= 1.2 * _error(base[index], gold[index])
+    with torch.autocast("cuda", dtype=torch.bfloat16), pytest.raises(BackendUnsupported, match="multiple of 128"):
+        fast(*rounded)

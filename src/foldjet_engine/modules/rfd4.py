@@ -13,7 +13,7 @@ Backends (``"pytorch"`` is the reference: upstream's statements; kernel backends
   their CUDA kernels instead (faster on that card; N a multiple of 16).
 * ``"cuda"`` (H100 only): every piece on hand-written kernels. The two blocks between pair updates share one pass over ``z``, all blocks'
   conditioning Linears run together, and in training the single-to-pair write runs inside the outgoing TriangleMultiplication. N a
-  multiple of 128, at most 512.
+  multiple of 64 without autograd and of 128 with it, at most 512.
 
 Attention logits (pair bias) are fp32 whenever the module is in training mode, bf16 under autocast in eval, as upstream.
 
@@ -244,8 +244,10 @@ class RFD4AttentionBlock(BackendModule):
         if c.token_dim != 768 or c.token_dim != 64 * c.heads or c.heads not in (12, 16) or c.pair_dim not in (256, 384):
             return "token 768, head width 64, 12 or 16 heads, pair 256 or 384"
         n = s.shape[1]
-        if n % 128 or n > 512:
-            return f"N {n}: a multiple of 128, at most 512"
+        # the token and pair-bias forwards take N in steps of 64; the pair-bias backward only in steps of 128
+        step = 128 if torch.is_grad_enabled() else 64
+        if n % step or n > 512:
+            return f"N {n}: a multiple of {step} (training 128, inference 64), at most 512"
         return None
 
     def cuda_cond_params(self):
