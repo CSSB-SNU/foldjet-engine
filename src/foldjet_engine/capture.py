@@ -13,6 +13,11 @@ the package root; this module is the public home of what a caller that captures 
     optimizer.step()                             # a fused optimizer (fused=True) does not bump the parameters' _version
     weights_changed(optimizer)                   # ... so tell the engine: its weight packs are keyed on (data_ptr, _version)
 
+``mutable_weights()``
+    A capture inside it is never served the eager forms that inference-only routes hold for good (``capture_reads_eager``): they are built in
+    the graph and every replay reads the weights as they are then. For the graph of a training step, whose optimizer updates the weights
+    between replays. Call ``weights_changed(optimizer)`` after a fused optimizer step as usual.
+
 ``static_weights()``
     Weights stay fixed between graph replays (inference graphs only): a capture inside it serves from, and fills, the eager weight-pack
     caches, so a replay runs none of the packing / casting kernels. An in-place weight update after the capture is then NOT seen by
@@ -100,6 +105,7 @@ from foldjet_engine.kernels._capture import (
     StaleStaticInputs,
     StaticTables,
     clear_weight_caches,
+    mutable_weights,
     refresh_static_inputs,
     release_static_inputs,
     signature,
@@ -113,6 +119,7 @@ __all__ = [
     "StaleStaticInputs",
     "StaticTables",
     "clear_weight_caches",
+    "mutable_weights",
     "refresh_static_inputs",
     "release_static_inputs",
     "signature",
