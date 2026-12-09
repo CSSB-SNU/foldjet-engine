@@ -137,6 +137,11 @@ def real(args, device) -> None:
     upstream.eval()
     calls = torch.load(args.inputs, weights_only=True)
     models = {arm: engine(upstream, args, arm, device).eval() for arm in args.arms.split(",")}
+    if args.compile:  # the engine arms per block, as FoldJet's generate command compiles them
+        for model in models.values():
+            for module in (*model.transformer_layers, *model.pair_update_layers):
+                if module is not None:
+                    module.compile(dynamic=False)
     rows = {arm: [] for arm in models}
     for s, z, c, mask in (tuple(t.to(device) for t in call) for call in calls):
         pair = mask[:, :, None] & mask[:, None, :]
