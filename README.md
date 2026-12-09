@@ -225,7 +225,7 @@ A paper describing the engine is in preparation. Until then, please cite the rep
   author  = {Park, Sanggeun},
   title   = {foldjet-engine: GPU kernels for AlphaFold 3-style modules},
   year    = {2026},
-  version = {1.0.1},
+  version = {1.0.2},
   note    = {TODO: replace with the paper reference}
 }
 ```
