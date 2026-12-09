@@ -127,6 +127,33 @@ def accuracy(args, device) -> None:
             print(f"  {name:12s} {line}")
 
 
+def real(args, device) -> None:
+    """Released weights (``--weights model.safetensors``) on trunk inputs of the real pipeline (``--inputs``, pipeline.py FJ_DUMP)."""
+    from safetensors.torch import load_file
+
+    released = {k[3:]: v for k, v in load_file(args.weights).items() if k.startswith(("nn.transformer_layers.", "nn.pair_update_layers."))}
+    upstream = build(args, device)
+    upstream.load_state_dict(released, strict=True)
+    upstream.eval()
+    calls = torch.load(args.inputs, weights_only=True)
+    models = {arm: engine(upstream, args, arm, device).eval() for arm in args.arms.split(",")}
+    rows = {arm: [] for arm in models}
+    for s, z, c, mask in (tuple(t.to(device) for t in call) for call in calls):
+        pair = mask[:, :, None] & mask[:, None, :]
+        with torch.no_grad():
+            gold = upstream(s.float(), z.float(), c.float(), mask)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                base = upstream(s, z, c, mask)
+                outs = {arm: model(s, z, c, mask) for arm, model in models.items()}
+        keep = (mask, pair)
+        for arm, out in outs.items():
+            rows[arm].append([relative(o.double()[k], g.double()[k]) / relative(b.double()[k], g.double()[k]) for o, g, b, k in zip(out, gold, base, keep, strict=True)])
+    for arm, v in rows.items():
+        for i, name in enumerate(("s", "z")):
+            r = [row[i] for row in v]
+            print(f"{arm:12s} {name}: {len(r)} real calls, rms error / upstream bf16: {min(r):.2f}..{max(r):.2f}")
+
+
 def speed(args, device) -> None:
     upstream = build(args, device)
     for arm in args.arms.split(","):
@@ -188,7 +215,9 @@ def speed(args, device) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["parity", "accuracy", "speed"])
+    ap.add_argument("mode", choices=["parity", "accuracy", "speed", "real"])
+    ap.add_argument("--weights")
+    ap.add_argument("--inputs")
     ap.add_argument("--arms", default="triton,triton+cuda")
     ap.add_argument("--length", type=int, default=256)
     ap.add_argument("--batch", type=int, default=1)
@@ -199,4 +228,4 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
     torch._dynamo.config.recompile_limit = 1024
-    {"parity": parity, "accuracy": accuracy, "speed": speed}[args.mode](args, torch.device(args.device))
+    {"parity": parity, "accuracy": accuracy, "speed": speed, "real": real}[args.mode](args, torch.device(args.device))

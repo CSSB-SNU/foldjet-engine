@@ -76,8 +76,9 @@ def bf16_flat(segs, split=None):
     tensors' identities + version counters (not under graph capture)."""
     ts = [s for s in segs if torch.is_tensor(s)]
     key = tuple((id(t), t.data_ptr()) for t in ts) + tuple(s for s in segs if not torch.is_tensor(s))
-    ver = tuple(t._version for t in ts)
-    use = CACHE_WEIGHTS and not torch.cuda.is_current_stream_capturing()
+    # inference tensors have no version counter: a change in place could not be seen, so their casts are never cached
+    use = CACHE_WEIGHTS and not torch.cuda.is_current_stream_capturing() and not any(t.is_inference() for t in ts)
+    ver = tuple(t._version for t in ts) if use else None
     if use:
         hit = _WCACHE.get(key)
         if hit is not None and hit[0] == ver:

@@ -99,3 +99,18 @@ def test_unsupported_call_raises():
     model = RFD4Trunk(CONFIG, backend="triton").cuda()
     with pytest.raises(BackendUnsupported, match="autocast"):
         model(*_inputs(CONFIG, 128, "cuda"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("backend", ["triton", "cuda"])
+def test_built_under_inference_mode(backend):
+    """A model made inside ``torch.inference_mode`` has no version counters; the kernel backends must still run it."""
+    if backend == "cuda" and torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("the cuda backend is the H100's")
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        model = _randomised(RFD4Trunk(CONFIG, backend=backend).cuda(), 0).eval()
+        inputs = _inputs(CONFIG, 128, "cuda")
+        first = model(*inputs)[0].clone()
+        assert torch.isfinite(first.float()).all()
+        model.transformer_layers[0].mhba.mha.to_qkv.weight.mul_(1.5)  # a change in place is picked up
+        assert not torch.equal(model(*inputs)[0], first)
