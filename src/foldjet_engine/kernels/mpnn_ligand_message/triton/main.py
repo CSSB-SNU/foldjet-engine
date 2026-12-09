@@ -52,6 +52,8 @@ def _message_kernel(
     w2_ptr,
     b2_ptr,
     out_ptr,
+    pre_ptr,
+    projected_ptr,
     groups,
     scale,
     shape_key,
@@ -61,6 +63,7 @@ def _message_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GPT_PAD: tl.constexpr,
+    SAVE: tl.constexpr,  # also write ``pre`` and ``projected`` (bf16, [rows, 128]) for a backward that does not recompute them
 ):
     GPT: tl.constexpr = BLOCK_M // M
     group0 = tl.program_id(0).to(tl.int64) * GPT
@@ -88,6 +91,9 @@ def _message_kernel(
     projected = tl.dot(activated, w2)
     projected = (projected + tl.load(b2_ptr + cols).to(tl.bfloat16).to(tl.float32)[None, :]).to(tl.bfloat16)
     hidden = _gelu(projected.to(tl.float32)).to(tl.bfloat16)
+    if SAVE:
+        tl.store(pre_ptr + flat_row[:, None] * WIDTH + cols[None, :], pre, mask=row_valid[:, None])
+        tl.store(projected_ptr + flat_row[:, None] * WIDTH + cols[None, :], projected, mask=row_valid[:, None])
 
     weight = tl.load(mask_ptr + flat_row, mask=row_valid, other=0.0).to(tl.float32)
     segment = tl.arange(0, GPT_PAD)
@@ -100,6 +106,50 @@ def _message_kernel(
 
 def _fake(x1, x2, base, mask, w1, w2, b2, scale):
     return base.new_empty(base.shape[0], WIDTH, dtype=torch.float32)
+
+
+def _fake_save(x1, x2, base, mask, w1, w2, b2, scale):
+    return (
+        base.new_empty(base.shape[0], WIDTH, dtype=torch.float32),
+        x1.new_empty(x1.shape[0], WIDTH, dtype=torch.bfloat16),
+        x1.new_empty(x1.shape[0], WIDTH, dtype=torch.bfloat16),
+    )
+
+
+def _launch_forward(x1, x2, base, mask, w1, w2, b2, scale, *, save):
+    groups = base.shape[0]
+    rows = x1.shape[0]
+    atoms = rows // groups
+    has_x2 = x2.numel() > 1
+    out = torch.empty(groups, WIDTH, device=base.device, dtype=torch.float32)
+    if save:
+        pre = torch.empty(rows, WIDTH, device=base.device, dtype=torch.bfloat16)
+        projected = torch.empty(rows, WIDTH, device=base.device, dtype=torch.bfloat16)
+    else:
+        pre = projected = x1.new_empty(1)
+    gpt_pad = max(16, triton.next_power_of_2(max(1, 128 // atoms)))
+    grid = lambda meta: (triton.cdiv(groups, meta["BLOCK_M"] // atoms),)  # noqa: E731
+    _message_kernel[grid](
+        x1,
+        x2,
+        base,
+        mask,
+        w1,
+        w2,
+        b2,
+        out,
+        pre,
+        projected,
+        groups,
+        float(scale),
+        shape_key=both_key(rows),
+        M=atoms,
+        HAS_X2=has_x2,
+        W1_STRIDE=w1.shape[1],
+        GPT_PAD=gpt_pad,
+        SAVE=save,
+    )
+    return out, pre, projected
 
 
 @opaque(fake=_fake, name="mpnn_ligand_message")
@@ -115,31 +165,22 @@ def _message_op(
 ) -> torch.Tensor:
     """``reduced [G, 128]`` fp32. ``x1`` / ``x2`` ``[G * M, 128]`` (``x2`` a 1-element dummy when the first projection has one edge block),
     ``base`` ``[G, 128]``, ``mask`` ``[G * M]``, ``w1`` the packed first projection ``[128, 128 + 128 (* 2)]``, ``w2`` / ``b2`` the hidden projection."""
-    groups = base.shape[0]
-    rows = x1.shape[0]
-    atoms = rows // groups
-    has_x2 = x2.numel() > 1
-    out = torch.empty(groups, WIDTH, device=base.device, dtype=torch.float32)
-    gpt_pad = max(16, triton.next_power_of_2(max(1, 128 // atoms)))
-    grid = lambda meta: (triton.cdiv(groups, meta["BLOCK_M"] // atoms),)  # noqa: E731
-    _message_kernel[grid](
-        x1,
-        x2,
-        base,
-        mask,
-        w1,
-        w2,
-        b2,
-        out,
-        groups,
-        float(scale),
-        shape_key=both_key(rows),
-        M=atoms,
-        HAS_X2=has_x2,
-        W1_STRIDE=w1.shape[1],
-        GPT_PAD=gpt_pad,
-    )
-    return out
+    return _launch_forward(x1, x2, base, mask, w1, w2, b2, scale, save=False)[0]
+
+
+@opaque(fake=_fake_save, name="mpnn_ligand_message_save")
+def _message_save_op(
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+    base: torch.Tensor,
+    mask: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    b2: torch.Tensor,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`_message_op` that also returns ``pre`` and ``projected`` (``[G * M, 128]`` bf16, the backward's saved activations)."""
+    return _launch_forward(x1, x2, base, mask, w1, w2, b2, scale, save=True)
 
 
 def ligand_message_reduce(
@@ -205,6 +246,8 @@ def _message_bwd_kernel(
     dbase_ptr,
     dw2_ptr,
     db2_ptr,
+    pre_ptr,
+    projected_ptr,
     groups,
     groups_per_program,
     scale,
@@ -214,6 +257,7 @@ def _message_bwd_kernel(
     W1_STRIDE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SAVED: tl.constexpr,  # ``pre`` / ``projected`` come from the forward (``mpnn_ligand_message_save``) instead of being recomputed
 ):
     """Recompute the forward (``pre``, ``activated``, ``projected``) of ``BLOCK_M`` edge rows, then the chain rule through the masked sum,
     GELU, hidden projection and GELU. Writes ``d_pre`` and ``dbase`` (its per-group sum); the hidden projection's weight / bias gradients are
@@ -237,22 +281,27 @@ def _message_bwd_kernel(
         flat_row = row0 + rows
         row_valid = flat_row < row_end
         group = flat_row // M
-        acc = tl.zeros((BLOCK_M, WIDTH), tl.float32)
-        for k0 in range(0, WIDTH, BLOCK_K):
-            k = k0 + tl.arange(0, BLOCK_K)
-            x = tl.load(x1_ptr + flat_row[:, None] * WIDTH + k[None, :], mask=row_valid[:, None], other=0.0).to(tl.bfloat16)
-            w = tl.load(w1_ptr + cols[None, :] * W1_STRIDE + (WIDTH + k)[:, None]).to(tl.bfloat16)
-            acc += tl.dot(x, w)
-            if HAS_X2:
-                x = tl.load(x2_ptr + flat_row[:, None] * WIDTH + k[None, :], mask=row_valid[:, None], other=0.0).to(tl.bfloat16)
-                w = tl.load(w1_ptr + cols[None, :] * W1_STRIDE + (2 * WIDTH + k)[:, None]).to(tl.bfloat16)
+        if SAVED:  # the forward kept ``pre`` and ``projected``: no recompute
+            pre = tl.load(pre_ptr + flat_row[:, None] * WIDTH + cols[None, :], mask=row_valid[:, None], other=0.0)
+            projected = tl.load(projected_ptr + flat_row[:, None] * WIDTH + cols[None, :], mask=row_valid[:, None], other=0.0)
+            activated = _gelu(pre.to(tl.float32)).to(tl.bfloat16)
+        else:
+            acc = tl.zeros((BLOCK_M, WIDTH), tl.float32)
+            for k0 in range(0, WIDTH, BLOCK_K):
+                k = k0 + tl.arange(0, BLOCK_K)
+                x = tl.load(x1_ptr + flat_row[:, None] * WIDTH + k[None, :], mask=row_valid[:, None], other=0.0).to(tl.bfloat16)
+                w = tl.load(w1_ptr + cols[None, :] * W1_STRIDE + (WIDTH + k)[:, None]).to(tl.bfloat16)
                 acc += tl.dot(x, w)
-        base = tl.load(base_ptr + group[:, None] * WIDTH + cols[None, :], mask=row_valid[:, None], other=0.0).to(tl.float32)
-        pre = (acc + base).to(tl.bfloat16)
-        activated = _gelu(pre.to(tl.float32)).to(tl.bfloat16)
-        w2_in_out = tl.load(w2_ptr + cols[None, :] * WIDTH + tl.arange(0, WIDTH)[:, None]).to(tl.bfloat16)
-        projected = tl.dot(activated, w2_in_out)
-        projected = (projected + tl.load(b2_ptr + cols).to(tl.bfloat16).to(tl.float32)[None, :]).to(tl.bfloat16)
+                if HAS_X2:
+                    x = tl.load(x2_ptr + flat_row[:, None] * WIDTH + k[None, :], mask=row_valid[:, None], other=0.0).to(tl.bfloat16)
+                    w = tl.load(w1_ptr + cols[None, :] * W1_STRIDE + (2 * WIDTH + k)[:, None]).to(tl.bfloat16)
+                    acc += tl.dot(x, w)
+            base = tl.load(base_ptr + group[:, None] * WIDTH + cols[None, :], mask=row_valid[:, None], other=0.0).to(tl.float32)
+            pre = (acc + base).to(tl.bfloat16)
+            activated = _gelu(pre.to(tl.float32)).to(tl.bfloat16)
+            w2_in_out = tl.load(w2_ptr + cols[None, :] * WIDTH + tl.arange(0, WIDTH)[:, None]).to(tl.bfloat16)
+            projected = tl.dot(activated, w2_in_out)
+            projected = (projected + tl.load(b2_ptr + cols).to(tl.bfloat16).to(tl.float32)[None, :]).to(tl.bfloat16)
 
         weight = tl.load(mask_ptr + flat_row, mask=row_valid, other=0.0).to(tl.float32)
         gout = tl.load(gout_ptr + group[:, None] * WIDTH + cols[None, :], mask=row_valid[:, None], other=0.0)
@@ -322,7 +371,35 @@ def _message_edge_bwd_kernel(
     tl.store(dw1_ptr + tl.program_id(0) * WIDTH * WIDTH + cols[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :], dw1)
 
 
-def _backward_fake(x1, x2, base, mask, w1, w2, b2, gout, scale):
+def ligand_message_reduce_saving(
+    x1: torch.Tensor,
+    x2: torch.Tensor | None,
+    base: torch.Tensor,
+    mask: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    b2: torch.Tensor,
+    scale: float,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """:func:`ligand_message_reduce` that also returns ``(pre, projected)`` (``[G * M, 128]`` bf16) for ``ligand_message_backward(saved=)``,
+    which then skips the forward recompute."""
+    groups, atoms = x1.shape[:2]
+    if x2 is None:
+        x2 = x1.new_empty(1)
+    reduced, pre, projected = _message_save_op(
+        x1.reshape(groups * atoms, WIDTH).contiguous(),
+        x2.reshape(-1, WIDTH).contiguous() if x2.numel() > 1 else x2,
+        base.contiguous(),
+        mask.reshape(-1).to(torch.float32).contiguous(),
+        w1.contiguous(),
+        w2.contiguous(),
+        b2.contiguous(),
+        scale,
+    )
+    return reduced, (pre, projected)
+
+
+def _backward_fake(x1, x2, base, mask, w1, w2, b2, gout, pre, projected, scale):
     return (
         x1.new_empty(x1.shape, dtype=torch.bfloat16),
         x1.new_empty(x2.shape if x2.numel() > 1 else (1,), dtype=torch.bfloat16),
@@ -347,6 +424,8 @@ def _message_backward_op(
     w2: torch.Tensor,
     b2: torch.Tensor,
     gout: torch.Tensor,
+    pre: torch.Tensor,
+    projected: torch.Tensor,
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(dx1, dx2 [G*M, 128] bf16, dbase [G, 128], dw1 (the shape of w1, node block zero), dw2 [128, 128], db2 [128])``, the last four fp32."""
@@ -363,8 +442,8 @@ def _message_backward_op(
     # whole groups per program; at least about one tile of rows each
     per_program = triton.cdiv(groups, min(programs, triton.cdiv(rows, 64)))
     _message_bwd_kernel[(triton.cdiv(groups, per_program),)](
-        x1, x2, base, mask, w1, w2, b2, gout, dpre, dbase, dw2, db2, groups, per_program, float(scale),
-        shape_key=both_key(rows), M=atoms, HAS_X2=has_x2, W1_STRIDE=w1.shape[1],
+        x1, x2, base, mask, w1, w2, b2, gout, dpre, dbase, dw2, db2, pre, projected, groups, per_program, float(scale),
+        shape_key=both_key(rows), M=atoms, HAS_X2=has_x2, W1_STRIDE=w1.shape[1], SAVED=pre.numel() > 1,
     )
     dw1 = torch.zeros_like(w1, dtype=torch.float32)
     inputs = [x1, x2] if has_x2 else [x1]
@@ -393,6 +472,7 @@ def ligand_message_backward(
     b2: torch.Tensor,
     gout: torch.Tensor,
     scale: float,
+    saved: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gradients of :func:`ligand_message_reduce` for ``gout [G, 128]``: ``(dx1, dx2, dbase, dw1, dw2, db2)`` (``dw1`` holds the edge blocks'
     gradients; the node-side block's is the caller's, it enters through ``base``), shaped like the inputs, fp32 for the parameters."""
@@ -402,7 +482,7 @@ def ligand_message_backward(
     x2f = x2.reshape(-1, WIDTH).contiguous() if has_x2 else x1.new_empty(1)
     dx1, dx2, dbase, dw1, dw2, db2 = _message_backward_op(
         x1f, x2f, base.contiguous(), mask.reshape(-1).to(torch.float32).contiguous(), w1.contiguous(), w2.contiguous(), b2.contiguous(),
-        gout.to(torch.float32).contiguous(), scale,
+        gout.to(torch.float32).contiguous(), *(saved if saved is not None else (x1.new_empty(1), x1.new_empty(1))), scale,
     )
     return (
         dx1.reshape(x1.shape).to(x1.dtype),
@@ -414,4 +494,4 @@ def ligand_message_backward(
     )
 
 
-__all__ = ["ligand_message_reduce", "ligand_message_backward"]
+__all__ = ["ligand_message_reduce", "ligand_message_reduce_saving", "ligand_message_backward"]

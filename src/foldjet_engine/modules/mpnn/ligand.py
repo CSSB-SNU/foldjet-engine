@@ -193,6 +193,18 @@ class PackedContextProjection(BackendModule, nn.Linear):
 _BACKWARD_KERNELS = os.environ.get("FOLDJET_LIGAND_BACKWARD", "triton") != "pytorch"
 #: Which ligand kernels run at all (the A/B switch of the step benchmark): a subset of {"message", "pair", "node"}.
 _KERNELS = set(os.environ.get("FOLDJET_LIGAND_KERNELS", "message,pair,node").split(","))
+#: Training keeps the message kernel's ``pre`` / ``projected`` (2 x 2 bytes x 128 per edge row) so its backward does not recompute them:
+#: "1" always, "0" never (default: 3% faster, 5 GiB more at 10k tokens on an H100), "auto" on sm90 and when they fit ``_SAVE_BYTES`` (the other cards' tables were tuned without it).
+_SAVE_ACTIVATIONS = os.environ.get("FOLDJET_LIGAND_SAVE", "0")
+_SAVE_BYTES = 6 << 30
+
+
+def _save_activations(x1: torch.Tensor) -> bool:
+    if _SAVE_ACTIVATIONS == "0":
+        return False
+    if _SAVE_ACTIVATIONS == "1":
+        return True
+    return torch.cuda.get_device_capability(x1.device) == (9, 0) and x1.numel() * 4 <= _SAVE_BYTES
 
 
 def _autocast_bf16() -> bool:
@@ -214,17 +226,25 @@ class _LigandMessageReduce(torch.autograd.Function):
     def forward(ctx, x1, x2, base, mask, w1, w2, b2, scale):
         from foldjet_engine.kernels.mpnn_ligand_message.triton import ligand_message_reduce
 
-        ctx.save_for_backward(x1, x2, base, mask, w1, w2, b2)
         ctx.scale, ctx.autocast = scale, _autocast_bf16()
+        if _BACKWARD_KERNELS and any(ctx.needs_input_grad) and _save_activations(x1):
+            from foldjet_engine.kernels.mpnn_ligand_message.triton import ligand_message_reduce_saving
+
+            reduced, (pre, projected) = ligand_message_reduce_saving(x1, x2, base, mask, w1, w2, b2, scale)
+            ctx.save_for_backward(x1, x2, base, mask, w1, w2, b2, pre, projected)
+            return reduced
+        ctx.save_for_backward(x1, x2, base, mask, w1, w2, b2)
         return ligand_message_reduce(x1, x2, base, mask, w1, w2, b2, scale)
 
     @staticmethod
     def backward(ctx, grad):
-        x1, x2, base, mask, w1, w2, b2 = ctx.saved_tensors
+        x1, x2, base, mask, w1, w2, b2, *saved = ctx.saved_tensors
         if _BACKWARD_KERNELS:
             from foldjet_engine.kernels.mpnn_ligand_message.triton import ligand_message_backward
 
-            dx1, dx2, dbase, dw1, dw2, db2 = ligand_message_backward(x1, x2, base, mask, w1, w2, b2, grad, ctx.scale)
+            dx1, dx2, dbase, dw1, dw2, db2 = ligand_message_backward(
+                x1, x2, base, mask, w1, w2, b2, grad, ctx.scale, saved=tuple(saved) if saved else None
+            )
             return dx1, dx2, dbase, None, dw1.to(w1.dtype), dw2.to(w2.dtype), db2.to(b2.dtype), None
         wanted = [i for i in (0, 1, 2, 4, 5, 6) if ctx.needs_input_grad[i]]
         inputs = [x1, x2, base, mask, w1, w2, b2]
