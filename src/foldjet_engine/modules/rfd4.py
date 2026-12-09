@@ -358,7 +358,7 @@ class RFD4PairUpdate(BackendModule):
 
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 2, "cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 3, "cuda:h100_sm90": 1}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:
@@ -439,7 +439,7 @@ class RFD4Trunk(BackendModule):
 
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 2, "cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 3, "cuda:h100_sm90": 1}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:

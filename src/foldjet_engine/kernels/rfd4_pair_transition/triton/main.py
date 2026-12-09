@@ -6,8 +6,8 @@
 
 (upstream ``PairReprUpdate``: ``z = mask(z + PairTransition(z, mask))``; the same value for a 0 / 1 mask.)
 
-    no grad     expand with the LayerNorm folded into its GEMM (LN(z) W1^T + b1 = rstd (z W'^T - mean sum_k W') + W1 beta + b1 with
-                W' = bf16(W1 gamma); the row statistics are merged over the K tiles) -> squeeze (bias, residual, mask in its epilogue)
+    no grad     row statistics -> expand with the LayerNorm folded into its GEMM (LN(z) W1^T + b1 = rstd (z W'^T - mean sum_k W')
+                + W1 beta + b1 with W' = bf16(W1 gamma)) -> squeeze (bias, residual, mask in its epilogue)
     grad        LN (saves xn, rstd, c1) -> expand -> squeeze
     backward    drelu: dpre = (dy W2) (r > 0), db1 = its column sums;  dW2 = dy^T r and dW1 = dpre^T xn (cuBLAS, fp32 out);
                 lnbwd: dxn = dpre W1 with the LayerNorm backward and the residual m dy in its epilogue, dgamma / dbeta / db2
@@ -55,11 +55,39 @@ def supported(z: torch.Tensor, w1: torch.Tensor) -> str | None:
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- forward
+@configured("rfd4_pt_stats_triton", key=["shape_key"], default=dict(BLOCK_M=16, num_warps=4, num_stages=1))
+@triton.jit
+def _stats_kernel(
+    x_ptr, stats_ptr,
+    M, D: tl.constexpr, DA: tl.constexpr, DB: tl.constexpr, shape_key, eps, BLOCK_M: tl.constexpr,
+):  # fmt: skip
+    """stats [M, 2] f32 = (mean, rstd) of every row, once per call (not once per column tile of the GEMM, and no reductions inside its
+    pipelined loop: Triton 3.7.1 on sm90 returned wrong, run-to-run varying rows there)."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rm = rows < M
+    row_off = rows.to(tl.int64)
+    ja = tl.arange(0, DA)
+    xa = tl.load(x_ptr + row_off[:, None] * D + ja[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+    total = tl.sum(xa, axis=1)
+    if DB:
+        jb = DA + tl.arange(0, DB)
+        xb = tl.load(x_ptr + row_off[:, None] * D + jb[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        total += tl.sum(xb, axis=1)
+    mean = total / D
+    ca = xa - mean[:, None]
+    ss = tl.sum(ca * ca, axis=1)
+    if DB:
+        cb = xb - mean[:, None]
+        ss += tl.sum(cb * cb, axis=1)
+    tl.store(stats_ptr + 2 * rows, mean, mask=rm)
+    tl.store(stats_ptr + 2 * rows + 1, tl.math.rsqrt(ss / D + eps), mask=rm)
+
+
 @configured("rfd4_pt_expand_triton", key=["shape_key", "FOLD"], default=_DEFAULT)
 @triton.jit
 def _expand_kernel(
-    x_ptr, w_ptr, b_ptr, cs_ptr, m_ptr, out_ptr,
-    M, D: tl.constexpr, H: tl.constexpr, shape_key, eps,
+    x_ptr, w_ptr, b_ptr, cs_ptr, stats_ptr, m_ptr, out_ptr,
+    M, D: tl.constexpr, H: tl.constexpr, shape_key,
     FOLD: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr,
 ):  # fmt: skip
     pid_m, pid_n = tile_order(tl.program_id(0), tl.cdiv(M, BLOCK_M), H // BLOCK_N, GROUP_M)
@@ -68,27 +96,14 @@ def _expand_kernel(
     rm = rows < M
     row_off = rows.to(tl.int64)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
-    mean = tl.zeros((BLOCK_M,), tl.float32)
-    m2 = tl.zeros((BLOCK_M,), tl.float32)
-    if FOLD:  # the row's mean / sum of squares, merged over K tiles (no E[x^2] - E[x]^2 cancellation)
-        # A loop of its own: with these reductions inside the pipelined GEMM loop, Triton 3.7.1 on sm90 returns wrong,
-        # run-to-run varying rows (BLOCK_K 64, num_stages >= 2).
-        for k1 in range(0, D, BLOCK_K):
-            xs = k1 + tl.arange(0, BLOCK_K)
-            xf = tl.load(x_ptr + row_off[:, None] * D + xs[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
-            mk = tl.sum(xf, axis=1) / BLOCK_K
-            c = xf - mk[:, None]
-            delta = mk - mean
-            share = BLOCK_K / (k1 + BLOCK_K)
-            mean = mean + delta * share
-            m2 = m2 + tl.sum(c * c, axis=1) + delta * delta * (k1 * share)
     for k0 in range(0, D, BLOCK_K):
         ks = k0 + tl.arange(0, BLOCK_K)
         x = tl.load(x_ptr + row_off[:, None] * D + ks[None, :], mask=rm[:, None], other=0.0)
         w = tl.load(w_ptr + cols[None, :] * D + ks[:, None])
         acc = tl.dot(x, w, acc)
     if FOLD:
-        rstd = tl.math.rsqrt(m2 / D + eps)
+        mean = tl.load(stats_ptr + 2 * rows, mask=rm, other=0.0)
+        rstd = tl.load(stats_ptr + 2 * rows + 1, mask=rm, other=0.0)
         cs = tl.load(cs_ptr + cols)
         acc = rstd[:, None] * (acc - mean[:, None] * cs[None, :])
     h = acc + tl.load(b_ptr + cols)[None, :]
@@ -252,7 +267,12 @@ def _expand(x2, w, b, cs, m, eps, fold):
     M, D = x2.shape
     H = w.shape[0]
     r = x2.new_empty((M, H))
-    _expand_kernel[_grid(M, H)](x2, w, b, cs, m, r, M, D, H, _key(x2, H), eps, FOLD=fold)
+    stats = cs  # unused without FOLD
+    if fold:
+        DA, DB = _split(D)
+        stats = x2.new_empty((M, 2), dtype=torch.float32)
+        _stats_kernel[lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)](x2, stats, M, D, DA, DB, both_key(M, K=D), eps)
+    _expand_kernel[_grid(M, H)](x2, w, b, cs, stats, m, r, M, D, H, _key(x2, H), FOLD=fold)
     return r
 
 

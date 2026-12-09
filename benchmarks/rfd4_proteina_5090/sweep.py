@@ -2,7 +2,9 @@
 the kernels are called at the model's shapes with ``_launch_config.PRETUNE`` set, every candidate of the family's ``candidates.json`` is
 timed at every launch (``do_bench``, L2 flushed, median) and the four fastest are written to ``configs/<gpu>.json``.
 
-    python sweep.py --family rfd4_pair_transition [--out-dir <kernels dir>]
+    python sweep.py --family rfd4_pair_transition [--eval-only]
+
+``--eval-only`` leaves the training entries as they are.
 """
 
 from __future__ import annotations
@@ -17,7 +19,8 @@ import torch
 from foldjet_engine.kernels import _launch_config as LC
 from foldjet_engine.kernels._pretune import _dump_table, candidates_of, install_shape_recorder, table_key
 
-LENGTHS_EVAL, LENGTHS_TRAIN = (256, 384, 512, 768), (256, 384, 512)
+# one inference length per row bucket of the shape key (other lengths use the bucket below)
+LENGTHS_EVAL, LENGTHS_TRAIN = (128, 256, 384, 512, 768), (256, 384, 512)
 
 
 class Sweep:
@@ -56,7 +59,7 @@ def drive_pair_transition(dev):
         m = torch.ones(1, n, n, device=dev)
         with torch.no_grad():
             pair_transition(z, m, gamma, beta, *params[2:])
-        if n in LENGTHS_TRAIN:
+        if n in TRAIN:
             ps = [p.clone().requires_grad_() for p in (gamma, beta, *params[2:])]
             x = z.clone().requires_grad_()
             pair_transition(x, m, *ps).backward(torch.ones_like(x))
@@ -73,10 +76,13 @@ def drive_pair_bias(dev):
         z = torch.randn(1, n, n, c, device=dev, generator=g).bfloat16()
         with torch.no_grad():
             pair_bias(z, w, W, 1e-5, False)
-        if n in LENGTHS_TRAIN:
+        if n in TRAIN:
             x = z.clone().requires_grad_()
             out = pair_bias(x, w.requires_grad_(), W.requires_grad_(), 1e-5, True)
             out.backward(torch.ones_like(out))
+
+
+TRAIN: tuple[int, ...] = LENGTHS_TRAIN
 
 
 DRIVERS = {"rfd4_pair_transition": drive_pair_transition, "rfd4_pair_bias": drive_pair_bias}
@@ -85,7 +91,11 @@ DRIVERS = {"rfd4_pair_transition": drive_pair_transition, "rfd4_pair_bias": driv
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--family", required=True, choices=sorted(DRIVERS))
+    ap.add_argument("--eval-only", action="store_true")
     a = ap.parse_args()
+    if a.eval_only:
+        global TRAIN
+        TRAIN = ()
     dev = torch.device("cuda")
     importlib.import_module(f"foldjet_engine.kernels.{a.family}.triton.main")  # before the recorder wraps the key functions
 
