@@ -1,66 +1,174 @@
 {
  "gpu": "NVIDIA RTX A5000 (sm86)",
  "source": "Pretuned by kernels/_pretune.py (PRETUNE_VERSION 1): every candidate timed at the launches the requirements reach (triton.testing.do_bench, L2 flushed, median), top 4 kept, fastest first. Keys not re-tuned: converted from the old autotune/data/<op>/*sm90*.json (git HEAD). Keys: '<dtypes>|<shape bucket>[|<flags>]'. Shape: M = row bucket, L = length bucket, other names = exact width axes.",
- "version": 1,
+ "version": 2,
  "ops": {
   "mpnn_ligand_pair_features_bwd_triton": {
+   "bfloat16+float32|M=147456|M=25": [
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 0.463872},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.464896},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.468992},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.4864}
+   ],
+   "bfloat16+float32|M=16384|M=16": [
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 0.100352},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.1024},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.105472},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.11776}
+   ],
    "bfloat16+float32|M=262144|M=16": [
-    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 0.698368},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.72192},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.7424},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.766976}
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 0.717824},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.734208},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.763904},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.771072}
+   ],
+   "bfloat16+float32|M=262144|M=25": [
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 0.909312},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.922624},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.936448},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.950272}
+   ],
+   "bfloat16+float32|M=409600|M=16": [
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 1.449984},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 1.47968},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.521664},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 1.57184}
    ],
    "bfloat16+float32|M=589824|M=16": [
-    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 2.845696},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 2.889728},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 3.011584},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 3.037184}
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 2.946048},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 2.99008},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 3.076096},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 3.16672}
    ],
    "bfloat16+float32|M=589824|M=25": [
-    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 1.744896},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 1.759744},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 1.804288},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.840128}
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 3.687424},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 3.738624},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 3.810304},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 3.878912}
+   ],
+   "bfloat16+float32|M=65536|M=16": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.369664},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 0.369664},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.384},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.39424}
+   ],
+   "bfloat16+float32|M=65536|M=25": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 1, "ms": 0.229376},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 4, "num_stages": 2, "ms": 0.229376},
+    {"kwargs": {"BLOCK_M": 32}, "num_warps": 2, "num_stages": 1, "ms": 0.234496},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.252928}
    ]
   },
   "mpnn_ligand_pair_features_dwy_bwd_triton": {
+   "bfloat16+float32|M=147456|M=25": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.17408},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.193536},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.202752},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.210944}
+   ],
+   "bfloat16+float32|M=16384|M=16": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.045056},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.058368},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.058368},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.059392}
+   ],
    "bfloat16+float32|M=262144|M=16": [
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.244736},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.257024},
     {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.299008},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.30208},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.319488}
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.304128},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.3328}
+   ],
+   "bfloat16+float32|M=262144|M=25": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.3328},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.369152},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.382976},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.420864}
+   ],
+   "bfloat16+float32|M=409600|M=16": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.516096},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.571392},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.605184},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.656384}
    ],
    "bfloat16+float32|M=589824|M=16": [
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 1.040384},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.116672},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 1.191424},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 1.288192}
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 1.087488},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.166336},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 1.217024},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 1.333248}
    ],
    "bfloat16+float32|M=589824|M=25": [
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.659456},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.720896},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.749568},
-    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.79872}
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 1.420288},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.504256},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 1.563648},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 1.705984}
+   ],
+   "bfloat16+float32|M=65536|M=16": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.131072},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.162816},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.16384},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.177152}
+   ],
+   "bfloat16+float32|M=65536|M=25": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.090112},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.111616},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.114688},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.118784}
    ]
   },
   "mpnn_ligand_pair_features_fwd_triton": {
+   "bfloat16+float32|M=147456|M=25": [
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.167936},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.195584},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.195584},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.198656}
+   ],
+   "bfloat16+float32|M=16384|M=16": [
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.041984},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.04608},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.04608},
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 0.04608}
+   ],
    "bfloat16+float32|M=262144|M=16": [
-    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.257024},
-    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 0.292352},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.305152},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.306176}
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.28672},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.323584},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.32768},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.330752}
+   ],
+   "bfloat16+float32|M=262144|M=25": [
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.319488},
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 0.382976},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.383488},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.390144}
+   ],
+   "bfloat16+float32|M=409600|M=16": [
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.522752},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.62208},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.62464},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.625664}
    ],
    "bfloat16+float32|M=589824|M=16": [
-    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 1.041408},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 1.2544},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 1.254912},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.256448}
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 1.061888},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.277952},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 1.278976},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 1.278976}
    ],
    "bfloat16+float32|M=589824|M=25": [
-    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.636416},
-    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 0.726016},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.786432},
-    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.793088}
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 1.289216},
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 1.478656},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 1.609728},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 1.611776}
+   ],
+   "bfloat16+float32|M=65536|M=16": [
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.075776},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.084992},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.086016},
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 0.086016}
+   ],
+   "bfloat16+float32|M=65536|M=25": [
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.09216},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.103424},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.104448},
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 0.104448}
    ]
   }
  }
