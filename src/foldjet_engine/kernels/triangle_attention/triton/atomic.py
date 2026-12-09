@@ -1,4 +1,6 @@
-# vendored from team-gm origin/miniworld@7c3c67e : src/team_gm/modules/kernels/triangle_attention_pair_bias.py
+# Attention structure after the Triton fused-attention tutorial (python/tutorials/06-fused-attention.py,
+# https://github.com/triton-lang/triton, MIT, Copyright 2018-2020 Philippe Tillet, 2020-2022 OpenAI).
+# Licence: licenses/Triton-LICENSE.txt; notice: licenses/THIRD_PARTY_NOTICES.md.
 from foldjet_engine.kernels._launch_config import configured
 import torch
 

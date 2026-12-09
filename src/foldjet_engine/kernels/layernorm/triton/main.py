@@ -2,7 +2,6 @@
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import num_sms
 
-# vendored from team-gm psk/benchmark@e085d6d : src/team_gm/modules/kernels/layernorm.py
 from foldjet_engine.kernels._launch_config import configured
 import torch
 import triton

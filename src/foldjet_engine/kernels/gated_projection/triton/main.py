@@ -1,4 +1,3 @@
-# vendored from team-gm origin/miniworld@7c3c67e : src/team_gm/modules/kernels/gated_projection.py
 from foldjet_engine.kernels._launch_config import configured
 import os
 

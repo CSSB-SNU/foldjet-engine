@@ -193,8 +193,9 @@ The engine builds on other people's work:
   FA2's split backward; FA3's warpgroup ping-pong, scheduler barriers and intra-warpgroup GEMM/softmax overlap; FA4's ping-pong
   exponentials and lazy rescaling); FlashAttention-4 is an optional backend, and PyTorch's bundled FlashAttention-2 serves the
   B200 global attention when FlashAttention-4 is absent.
-- **[quack](https://github.com/Dao-AILab/quack)** (Dao-AILab; Apache-2.0): the CuTe-DSL backend of earlier versions was built on
-  its kernels, and the persistent LayerNorm backward follows its algorithm.
+- **[Triton](https://github.com/triton-lang/triton)**'s fused-attention tutorial (Philippe Tillet, OpenAI; MIT): the portable Triton
+  attention kernels follow its structure.
+- **[quack](https://github.com/Dao-AILab/quack)** (Dao-AILab; Apache-2.0): the persistent LayerNorm backward follows its algorithm.
 - **NVIDIA [CUTLASS / CuTe](https://github.com/NVIDIA/cutlass)** (BSD-3-Clause): the GEMMs and tensor layouts of several CUDA kernels.
 - **[ProteinMPNN](https://github.com/dauparas/ProteinMPNN)** (Justas Dauparas et al., Science 2022; MIT): `modules.mpnn` implements
   its model (features, encoder, decoder, decoding order) and keeps its parameter names.
@@ -206,8 +207,8 @@ The engine builds on other people's work:
 `MIT AND Apache-2.0 AND BSD-3-Clause`. The engine's own code is MIT (copyright 2026 Sanggeun Park, `LICENSE`); the code derived
 from Anthropic's uplifting-biomolecular-modeling release, and any file whose header says `SPDX-License-Identifier: Apache-2.0`, is
 Apache-2.0 (with Anthropic's `NOTICE`), and the FlashAttention-3 portions and the
-CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause; the ProteinMPNN implementation carries ProteinMPNN's MIT
-notice. Details, per-file attributions and the licence texts are in
+CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause; the ProteinMPNN implementation and the Triton attention kernels carry the MIT notices of ProteinMPNN and Triton's tutorial.
+Details, per-file attributions and the licence texts are in
 [`licenses/THIRD_PARTY_NOTICES.md`](https://github.com/CSSB-SNU/foldjet-engine/blob/main/licenses/THIRD_PARTY_NOTICES.md). The external release used by the `anthropic` backends is cloned
 locally under `third_party/anthropic/upstream/` (git-ignored, not redistributed).
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// tmn_ptx.cuh — device-side PTX wrappers for the trimul_native kernels: mbarrier, TMA bulk-tensor loads, ldmatrix/stmatrix, vector
-// shared/global memory, wgmma (bf16 -> fp32, A from registers, B from a shared-memory descriptor), setmaxnreg, named barriers.  Device code
-// only: no host symbols, no CUDA runtime, no framework headers (the host side encodes tensor maps and launches through the CUDA driver from
-// Python). Derived from trimul_tx 1.2 (tx_ptx.h).  The sm_90a-specific pieces (TMA, wgmma, setmaxnreg, mbarrier tx-count) are used only by
-// the sm_90a mainloop/staging layer of tmn_kernels.cuh; the math helpers (bf16 packing, LayerNorm fragments) are architecture-neutral.
+// tmn_ptx.cuh — device-side PTX wrappers for the trimul_native kernels: mbarrier, TMA bulk-tensor loads, ldmatrix/stmatrix, vector shared/global
+// memory, wgmma (bf16 -> fp32, A from registers, B from a shared-memory descriptor), setmaxnreg, named barriers.  Device code only: no host
+// symbols, no CUDA runtime, no framework headers (the host side encodes tensor maps and launches through the CUDA driver from Python).
+// Derived from trimul_tx 1.2 (tx_ptx.h).  The sm_90a-specific pieces (TMA, wgmma, setmaxnreg, mbarrier tx-count) are used only by the sm_90a
+// mainloop/staging layer of tmn_kernels.cuh; the math helpers (bf16 packing, LayerNorm fragments) are architecture-neutral.
 #pragma once
 #include <cuda.h>          // CUtensorMap (opaque 128-byte descriptor type; passed by value inside the kernel parameter struct)
 #include <cuda_bf16.h>
@@ -54,8 +54,8 @@ TMN_DEVI uint32_t pack_bf16(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2
 TMN_DEVI float bf16lo(uint32_t v) { return __uint_as_float(v << 16); }
 TMN_DEVI float bf16hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 
-// 8 bf16 (one 16-byte granule in registers) -> global, first n elements only, as predicated 2-byte stores in ONE asm block (no
-// lane-divergent branches): unpadded planes whose row length is not a multiple of 8.
+// 8 bf16 (one 16-byte granule in registers) -> global, first n elements only, as predicated 2-byte stores in ONE asm block (no lane-divergent
+// branches): unpadded planes whose row length is not a multiple of 8.
 TMN_DEVI void stg_ragged(__nv_bfloat16* p, uint4 v, int n) {
   asm volatile(
     "{\n"
@@ -103,9 +103,8 @@ TMN_DEVI void tma_prefetch_desc(const CUtensorMap* map) { asm volatile("prefetch
 
 // SWIZZLE_64B pattern of a [rows][64 B] tile (16-byte granule ^= bits 7..8 of the offset); base 512-byte aligned
 TMN_DEVI uint32_t sw64(uint32_t off) { return off ^ (((off >> 7) & 3u) << 4); }
-// == 0 at run time for any dep, opaque to ptxas (the dynamic smem size is a launch parameter < 1 MB): makes an mbarrier arrive
-// data-dependent on registers an asynchronous-proxy consumer must not overtake (ldmatrix destinations), i.e. the release is issued only
-// after the reads returned.
+// == 0 at run time for any dep, opaque to ptxas (the dynamic smem size is a launch parameter < 1 MB): makes an mbarrier arrive data-dependent on
+// registers an asynchronous-proxy consumer must not overtake (ldmatrix destinations), i.e. the release is issued only after the reads returned.
 TMN_DEVI uint32_t zero_dep(uint32_t dep) { return dep & (dyn_smem_size() >> 20); }
 TMN_DEVI void mbar_arrive_dep(uint64_t* bar, uint32_t dep_zero) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(smem_u32(bar) + dep_zero) : "memory"); }
 // TMA bulk-tensor STORE smem -> global (elements outside the tensor bounds are not written) + bulk-group tracking
@@ -126,8 +125,8 @@ template <int N> TMN_DEVI void setmaxnreg_dec() { asm volatile("setmaxnreg.dec.s
 TMN_DEVI void named_bar_sync(int id, int nthreads) { __syncwarp(); asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(nthreads) : "memory"); }
 
 // ---------------------------------------------------------------- wgmma (sm_90a)
-// Shared-memory matrix descriptor (PTX ISA, "matrix descriptor"): start address >> 4 in bits [0,14), leading-dim byte offset >> 4 in
-// [16,30), stride-dim byte offset >> 4 in [32,46), base offset [49,52) = 0, swizzle mode in [62,64): 0 none, 1 128B, 2 64B, 3 32B.
+// Shared-memory matrix descriptor (PTX ISA, "matrix descriptor"): start address >> 4 in bits [0,14), leading-dim byte offset >> 4 in [16,30),
+// stride-dim byte offset >> 4 in [32,46), base offset [49,52) = 0, swizzle mode in [62,64): 0 none, 1 128B, 2 64B, 3 32B.
 TMN_DEVI uint64_t smem_desc(uint32_t saddr, uint32_t lbo_bytes, uint32_t sbo_bytes, uint32_t layout) {
   uint64_t d = 0;
   d |= (uint64_t)((saddr >> 4) & 0x3fffu);
@@ -152,9 +151,9 @@ template <int N> TMN_DEVI void fence_regs(uint32_t (&a)[N]) {
 }
 
 // D[64x64 f32] = A[64x16 bf16, registers] * B[16x64 bf16 via smem desc, K-major] + (scale_d ? D : 0).  The descriptor is given as (lo, hi)
-// 32-bit halves plus an IMMEDIATE byte offset added to the start-address field inside the asm block: a chain of k-steps over one smem slot
-// then keeps two registers live for the descriptor instead of one 64-bit descriptor per k-step (register pressure: the K3 consumer holds
-// two full operand tiles + two accumulators).
+// 32-bit halves plus an IMMEDIATE byte offset added to the start-address field inside the asm block: a chain of k-steps over one smem slot then
+// keeps two registers live for the descriptor instead of one 64-bit descriptor per k-step (register pressure: the K3 consumer holds two full
+// operand tiles + two accumulators).
 template <int OFF_BYTES>
 TMN_DEVI void wgmma_m64n64k16_rs_off(float (&d)[32], const uint32_t (&a)[4], uint32_t desc_lo, uint32_t desc_hi, int scale_d) {
   asm volatile(
@@ -177,9 +176,8 @@ TMN_DEVI void wgmma_m64n64k16_rs_off(float (&d)[32], const uint32_t (&a)[4], uin
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(desc_lo), "r"(desc_hi), "r"(scale_d), "n"(OFF_BYTES >> 4));
 }
 
-// A full K chain (KS k-steps of 16) of one m64n64 product: k-step ks reads the 64-wide weight k-chunk ks/4, which lives in ring slot
-// (ks/4)/SKCH at byte offset ((ks/4) % SKCH) * 8192, k sub-step (ks%4) * 32 bytes into the 128-byte rows; dlo/dhi hold one descriptor per
-// slot.
+// A full K chain (KS k-steps of 16) of one m64n64 product: k-step ks reads the 64-wide weight k-chunk ks/4, which lives in ring slot (ks/4)/SKCH at byte
+// offset ((ks/4) % SKCH) * 8192, k sub-step (ks%4) * 32 bytes into the 128-byte rows; dlo/dhi hold one descriptor per slot.
 template <int SKCH, int KS, int NS, int... Is>
 TMN_DEVI void mma_chain_(float (&acc)[32], const uint32_t (&f)[KS][4], const uint32_t (&dlo)[NS], const uint32_t (&dhi)[NS], std::integer_sequence<int, Is...>) {
   (wgmma_m64n64k16_rs_off<(((Is >> 2) % SKCH) * 8192 + (Is & 3) * 32)>(acc, f[Is], dlo[(Is >> 2) / SKCH], dhi[(Is >> 2) / SKCH], Is > 0 ? 1 : 0), ...);
@@ -189,8 +187,8 @@ TMN_DEVI void mma_chain(float (&acc)[32], const uint32_t (&f)[KS][4], const uint
   static_assert(NS * SKCH * 4 == KS, "one descriptor per slot, SKCH chunks of 4 k-steps per slot");
   mma_chain_<SKCH>(acc, f, dlo, dhi, std::make_integer_sequence<int, KS>{});
 }
-// The part of that K chain living in ONE ring slot: group J of a block = k-steps [4 SKCH J, 4 SKCH (J+1)) reading the slot's SKCH k-chunks
-// (8 KB apart) through one descriptor — a block issued slot by slot starts its MMAs when the FIRST slot has landed instead of the last.
+// The part of that K chain living in ONE ring slot: group J of a block = k-steps [4 SKCH J, 4 SKCH (J+1)) reading the slot's SKCH k-chunks (8 KB
+// apart) through one descriptor — a block issued slot by slot starts its MMAs when the FIRST slot has landed instead of the last.
 template <int SKCH, int KS, int J, int... Is>
 TMN_DEVI void mma_group_(float (&acc)[32], const uint32_t (&f)[KS][4], uint32_t dlo, uint32_t dhi, std::integer_sequence<int, Is...>) {
   (wgmma_m64n64k16_rs_off<((Is >> 2) * 8192 + (Is & 3) * 32)>(acc, f[4 * SKCH * J + Is], dlo, dhi, (4 * SKCH * J + Is) > 0 ? 1 : 0), ...);

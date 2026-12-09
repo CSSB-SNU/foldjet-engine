@@ -9,7 +9,19 @@ licence texts in `licenses/`. The package licence expression is `MIT AND Apache-
   is distributed under the Apache License, Version 2.0 ([text](Anthropic-Apache-2.0.txt)); a file's own licence line takes
   precedence over the root MIT default.
 - **BSD-3-Clause**: the FlashAttention-3 portions and the object code instantiated from NVIDIA CUTLASS / CuTe below.
-- **MIT (ProteinMPNN)**: the ProteinMPNN implementation, which carries ProteinMPNN's MIT notice (below).
+- **MIT (ProteinMPNN, Triton tutorial)**: the ProteinMPNN implementation and the Triton attention kernels that follow the Triton
+  fused-attention tutorial, which carry those projects' MIT notices (below).
+
+## Triton fused-attention tutorial (MIT)
+
+Upstream: `python/tutorials/06-fused-attention.py` of https://github.com/triton-lang/triton (Copyright 2018-2020 Philippe Tillet,
+2020-2022 OpenAI; the tutorial credits the OpenAI kernel team). Licence: [`Triton-LICENSE.txt`](Triton-LICENSE.txt).
+
+The portable Triton attention kernels follow the tutorial's structure (the forward inner loop over key blocks with an online
+softmax in base 2, the backward split into a preprocessing pass and separate dK / dV and dQ kernels, its block-size names) and
+carry some of its lines: `kernels/augmented_attention/triton/main.py`, `kernels/bias_only_attention/triton/main.py`,
+`kernels/triangle_attention/triton/main.py`, `kernels/triangle_attention/triton/atomic.py`. Each file names the tutorial in its
+header.
 
 ## ProteinMPNN (MIT)
 
@@ -18,10 +30,9 @@ learning-based protein sequence design using ProteinMPNN", Science 378, 49-56 (2
 [`ProteinMPNN-LICENSE.txt`](ProteinMPNN-LICENSE.txt).
 
 `src/foldjet_engine/modules/mpnn/` implements the ProteinMPNN model: the backbone features and k-nearest-neighbour graph, the
-message-passing encoder and decoder, the decoding-order masks, the initialisation and the output projection. It was ported
-through the CSSB lab's fork of the ProteinMPNN code (an oracle kept verbatim from it and a weight converter were in the tree
-from `009bb4616`, 2026-07-27, until 2.5.0) and keeps ProteinMPNN's parameter names, so the released ProteinMPNN weights load
-into it. The engine's kernels for it (fused CUDA / Triton paths) are its own.
+message-passing encoder and decoder, the decoding-order masks, the initialisation and the output projection, and keeps
+ProteinMPNN's parameter names, so the released ProteinMPNN weights load into it. The engine's kernels for it (fused CUDA / Triton
+paths) are its own.
 
 ## Algorithms adapted from other projects
 
@@ -32,8 +43,7 @@ These projects' designs are followed in the engine's own kernels; where code was
   (scheduler) barriers and its intra-warpgroup GEMM / softmax overlap in the H100 triangle-attention and augmented-attention
   kernels; FA4's ping-pong exponentials (B200 attention kernels) and lazy rescaling (augmented attention).
 - **quack** (https://github.com/Dao-AILab/quack, Dao-AILab, Apache-2.0): the persistent LayerNorm backward
-  (`kernels/layernorm/triton/persistent.py`) is a Triton implementation of quack's backward algorithm. Versions before 2.2.0
-  had a CuTe-DSL backend built on quack's GEMM and LayerNorm kernels (installed as a dependency, not carried).
+  (`kernels/layernorm/triton/persistent.py`) is a Triton implementation of quack's backward algorithm.
 - **NVIDIA CUTLASS / CuTe** (https://github.com/NVIDIA/cutlass, BSD-3-Clause): the GEMM templates and layouts the CUTLASS-based
   kernels instantiate (listed under "Compiled kernels" below).
 
@@ -70,14 +80,7 @@ or restate parts of them): the H100 TriMul kernels under `trimul_inproj/cuda/h10
 under `transition/cuda/`, and other kernel families that include the `anthropic_v5` headers (among them the augmented-attention
 kernels and the B200 TriMul kernels). Those that copy or restate upstream code carry the `SPDX-License-Identifier: Apache-2.0`
 line; whether or not a file carries it, the parts of these sources that come from the Anthropic release are Apache-2.0 under
-this notice. The Anthropic v5 research capsules that once vendored the upstream snapshot were removed
-from the tree in 2.2.0 and remain at tag `archive/experiments-20260928`. Original notices in source files remain in place.
-
-## Code from team-gm (MIT, root licence)
-
-Several Triton kernels and the SWA atom-transformer CUDA/Triton path were moved from the team-gm repository
-(github.com/CSSB-SNU/team-gm, not public); each such file names its team-gm source path and commit in its header
-(`vendored from team-gm ...` / `Moved from team-gm ...`). They are distributed under the root MIT licence.
+this notice. Original notices in source files remain in place.
 
 ## Compiled kernels in the `foldjet-engine-kernels-*` wheels
 
