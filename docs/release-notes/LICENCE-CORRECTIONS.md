@@ -13,6 +13,11 @@ Apache-2.0 code of Protenix (Copyright 2024 ByteDance) and OpenDDE (Copyright 20
 `miniworld_engine/architecture/tensor_layout.py` Apache-2.0 Protenix code; neither was listed in the bundled notices.
 The code was removed in 2.4.2: use 2.4.2 or later, or foldjet-engine.
 
+DeepMind re-licensed the AlphaFold 3 code from CC BY-NC-SA 4.0 to Apache-2.0 in commit `7b197fe` (2026-06-09, first tag
+v3.0.3; the weights' terms are unchanged). The AlphaFold 3 source of this part, `random_rotation` and `random_augmentation` in
+`src/alphafold3/model/network/diffusion_head.py`, is unchanged from v3.0.1 to v3.0.5, so the same code is now available under
+Apache-2.0 from v3.0.3. The copies in these releases came from v3.0.1 and carry its CC BY-NC-SA header.
+
 ## miniworld-engine and foldjet-engine 1.0.0 - 1.0.1: notices not bundled
 
 - From miniworld-engine 2.5.0, `modules/mpnn/` implements ProteinMPNN (https://github.com/dauparas/ProteinMPNN, MIT, Copyright (c) 2022 Justas Dauparas).
