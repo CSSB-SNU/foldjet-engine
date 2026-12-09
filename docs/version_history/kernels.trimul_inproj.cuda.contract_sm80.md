@@ -11,3 +11,7 @@
   edges do not divide (zero-filled partial tiles; the exactly dividing lengths keep their code). Contraction 1.14-2.6x faster than cuBLAS
   bmm (L2 flushed, median of 15; n 352 incoming 346 -> 148 us), outputs bit-identical to it; RFD4 trunk in a CUDA graph, ms: n 288
   18.30 -> 17.22, 352 27.35 -> 25.01, 448 44.55 -> 39.92. Other channel counts are not listed at these lengths yet.
+- (2026-12-09): the same lengths for 64 / 128 / 384 / 512 channels. All 84 shapes 1.10-2.71x faster than cuBLAS bmm, every config's output
+  bit-identical to it. TriangleMultiplication in a CUDA graph (inference, n 448, outgoing / incoming): D64 1.34 / 1.63x, D128 1.23 / 1.50x,
+  D384 1.16 / 1.29x, D512 1.15 / 1.22x, bidirectional D128 1.42x; training step (n 352) 1.11-1.21x. No shape slower, outputs and input
+  gradients unchanged bit for bit.

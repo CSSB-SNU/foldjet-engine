@@ -12,8 +12,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize("length", [160, 192, 224, 288, 320, 352, 448])
 @pytest.mark.parametrize("mode", [0, 1, 2])
-def test_listed_tile_matches_the_exact_product(mode: int, length: int) -> None:
-    channels, guard = 256, 4096
+@pytest.mark.parametrize("channels", [64, 128, 256, 384, 512])
+def test_listed_tile_matches_the_exact_product(channels: int, mode: int, length: int) -> None:
+    guard = 4096
     torch.manual_seed(length + mode)
     a = torch.randn(channels, length, length, device="cuda").bfloat16()
     b = torch.randn_like(a)
