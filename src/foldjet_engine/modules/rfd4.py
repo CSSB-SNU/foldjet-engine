@@ -186,22 +186,34 @@ class RFD4AttentionBlock(BackendModule):
         self.transition = _ConditionedTransition(self.config)
         self.set_backend(backend)
 
-    def _compose(self, s, cond, mask, attention) -> torch.Tensor:
-        """Upstream ``MultiheadAttnAndTransition.forward``; ``attention(x)`` is the pair-biased attention."""
+    def _compose(self, s, cond, mask, attention, mods=None) -> torch.Tensor:
+        """Upstream ``MultiheadAttnAndTransition.forward``; ``attention(x)`` is the pair-biased attention. ``mods``: this block's six
+        conditioning pre-activations where the trunk has computed them for all blocks at once (``RFD4Trunk._cond_all``)."""
         m = mask[..., None]
         s = s * m
         mh, tr = self.mhba, self.transition
-        a = attention(mh.adaln(s, cond, mask))
-        s = (mh.scale_output(a, cond, mask) * m + s) * m
+
+        def adaln(x, part, k):
+            if mods is None:
+                return part.adaln(x, cond, mask)
+            return (part.adaln.norm(x) * torch.sigmoid(mods[k]) + mods[k + 1]) * m
+
+        def scale(x, part, k):
+            if mods is None:
+                return part.scale_output(x, cond, mask)
+            return x * torch.sigmoid(mods[k]) * m
+
+        a = attention(adaln(s, mh, 0))
+        s = (scale(a, mh, 2) * m + s) * m
         t = tr.transition
-        h = t.linear_out(t.swish_linear(tr.adaln(s, cond, mask))) * m
-        s = (tr.scale_output(h, cond, mask) * m + s) * m
+        h = t.linear_out(t.swish_linear(adaln(s, tr, 3))) * m
+        s = (scale(h, tr, 5) * m + s) * m
         return s * m
 
     def _forward_pytorch(self, s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         return self._compose(s, cond, mask, lambda x: self.mhba.mha.reference(x, z, mask))
 
-    def _supports_triton(self, s, z, cond, mask) -> str | None:
+    def _supports_triton(self, s, z, cond, mask, mods=None) -> str | None:
         from foldjet_engine.kernels.rfd4_pair_bias.triton.main import supported
 
         why = _kernel_unsupported(s)
@@ -213,7 +225,7 @@ class RFD4AttentionBlock(BackendModule):
             return f"pair bias kernel: pair {tuple(z.shape)}, {self.config.heads} heads"
         return None
 
-    def _forward_triton(self, s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def _forward_triton(self, s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor, mods=None) -> torch.Tensor:
         from foldjet_engine.kernels.augmented_attention.triton.main import triton_augmented_attention_pair_bias_head_major as core
         from foldjet_engine.kernels.rfd4_pair_bias.triton.main import pair_bias
 
@@ -230,7 +242,7 @@ class RFD4AttentionBlock(BackendModule):
             # the core masks keys only; a masked query row differs from upstream and is zeroed by the block's token mask
             return mha.to_out_node(torch.sigmoid(g) * o.reshape(b, n, -1))
 
-        return self._compose(s.to(torch.bfloat16), cond, mask, attention)
+        return self._compose(s.to(torch.bfloat16), cond, mask, attention, mods)
 
     def _supports_cuda(self, s, z, cond, mask) -> str | None:
         why = _kernel_unsupported(s)
@@ -439,7 +451,7 @@ class RFD4Trunk(BackendModule):
 
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 3, "cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 4, "cuda:h100_sm90": 1}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:
@@ -473,8 +485,47 @@ class RFD4Trunk(BackendModule):
     def _supports_triton(self, s, z, cond, mask) -> str | None:
         return self.transformer_layers[0]._supports_triton(s, z, cond, mask)
 
+    def _cond_all(self, cond: torch.Tensor) -> list[tuple[torch.Tensor, ...]]:
+        """The conditioning Linears of every block as two matrix products: all blocks read the same ``cond``. Each block's conditioning
+        RMSNorm weight is folded into its two Linears, so the norm itself is shared too. Per block: (gamma, beta, scale) pre-activations
+        of the attention, then of the transition."""
+        from foldjet_engine.kernels._capture import param_forms
+
+        parts = [part for block in self.transformer_layers for part in (block.mhba, block.transition)]
+        params = []
+        for part in parts:
+            ada, linear = part.adaln, part.scale_output.to_adaln_zero_gamma[0]
+            params += (ada.norm_cond.weight, ada.to_gamma[0].weight, ada.to_gamma[0].bias, ada.to_beta.weight, linear.weight, linear.bias)
+
+        def build():
+            norm, gamma, gamma_b, beta, scale, scale_b = (params[k::6] for k in range(6))
+            return (
+                torch.cat([torch.cat((g, b)) * w for w, g, b in zip(norm, gamma, beta, strict=True)]).to(torch.bfloat16),
+                torch.cat([torch.cat((b, torch.zeros_like(b))) for b in gamma_b]).to(torch.bfloat16),
+                torch.cat(scale).to(torch.bfloat16),
+                torch.cat(scale_b).to(torch.bfloat16),
+            )
+
+        weight, bias, scale_weight, scale_bias = param_forms("rfd4_trunk_cond", params, build, capture_reads_eager=True)
+        c = self.config
+        normed = F.rms_norm(cond, (c.cond_dim,), None, c.eps).to(cond.dtype)
+        adaln = F.linear(normed, weight, bias).split(c.token_dim, dim=-1)
+        scales = F.linear(cond, scale_weight, scale_bias).split(c.token_dim, dim=-1)
+        return [
+            (adaln[4 * i], adaln[4 * i + 1], scales[2 * i], adaln[4 * i + 2], adaln[4 * i + 3], scales[2 * i + 1])
+            for i in range(len(self.transformer_layers))
+        ]
+
     def _forward_triton(self, s, z, cond, mask):
-        return self._forward_pytorch(s.to(torch.bfloat16), z.to(torch.bfloat16), cond, mask)
+        s, z = s.to(torch.bfloat16), z.to(torch.bfloat16)
+        if torch.is_grad_enabled():
+            return self._forward_pytorch(s, z, cond, mask)
+        for i, (block, mods) in enumerate(zip(self.transformer_layers, self._cond_all(cond), strict=True)):
+            s = block(s, z, cond, mask, mods=mods)
+            pair = self._pair_after(i)
+            if pair is not None:
+                z = pair(s, z, mask)
+        return s, z
 
     def _supports_cuda(self, s, z, cond, mask) -> str | None:
         return self.transformer_layers[0]._supports_cuda(s, z, cond, mask)

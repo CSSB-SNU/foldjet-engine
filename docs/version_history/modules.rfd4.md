@@ -6,6 +6,12 @@ Each entry: `- **N** (date): text`.
 
 ### triton
 
+- **4** (2026-12-09, RFD4Trunk): without autograd the conditioning Linears of all blocks run as two matrix products (all blocks read the
+  same cond; each conditioning RMSNorm weight is folded into its Linears), the stacked weights cached (`param_forms`). RTX 5090, compiled
+  blocks in a CUDA graph, ms: N 128 4.46 -> 4.07, 192 7.40 -> 6.97, 256 12.40 -> 12.13, 384 26.43 -> 26.15, 512 47.52 -> 47.25. Released
+  weights, 5 real calls, rms error / upstream bf16: s mean 0.793 -> 0.807, z 0.883 -> 0.890 (worst call 0.91 -> 0.96). A capture reuses
+  the stack only if an eager call made it after the last `clear_weight_caches` (otherwise every replay restacks).
+
 - **3** (2026-12-09, RFD4PairUpdate and RFD4Trunk): PairTransition takes its row statistics in one small kernel instead of once per
   column tile of the expand GEMM; launch table retuned (inference keys). RTX 5090, kernel alone 0.584 -> 0.474 ms at N 256, the trunk
   13.9 -> 13.0 ms (N 384 28.1 -> 26.8, N 512 50.3 -> 47.9, N 192 unchanged); same accuracy (rms vs fp64 2.0e-3). Also correct on the

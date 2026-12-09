@@ -167,3 +167,36 @@ def test_h100_inference_takes_steps_of_64_and_training_does_not():
         assert _error(ours[index], gold[index]) <= 1.2 * _error(base[index], gold[index])
     with torch.autocast("cuda", dtype=torch.bfloat16), pytest.raises(BackendUnsupported, match="multiple of 128"):
         fast(*rounded)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_triton_stacked_conditioning_weights():
+    """The Triton backend keeps all blocks' conditioning weights stacked: an in-place change of one of them is picked up, and a graph
+    captured after an eager call (it reads that stack) still replays after the engine's caches are cleared and the stack is rebuilt."""
+    from foldjet_engine.capture import clear_weight_caches
+
+    model = _randomised(RFD4Trunk(CONFIG, backend="triton").cuda(), 0).eval()
+    s, z, cond, mask = _inputs(CONFIG, 128, "cuda")
+    static = (s.bfloat16(), z.bfloat16(), cond, mask)
+
+    def run():
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            return model(*static)
+
+    first = run()[0].clone()
+    weight = model.transformer_layers[1].mhba.adaln.to_beta.weight
+    with torch.no_grad():
+        weight.mul_(1.5)
+    changed = run()[0].clone()
+    assert not torch.equal(changed, first)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    with torch.no_grad():
+        weight.mul_(0.5)
+    clear_weight_caches()
+    run()
+    filler = [torch.full((4_000_000,), float("nan"), device="cuda") for _ in range(16)]
+    graph.replay()
+    # the graph holds the weights of its capture
+    assert torch.equal(out[0], changed), len(filler)
