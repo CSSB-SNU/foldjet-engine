@@ -1,0 +1,519 @@
+"""RFD4-Proteina's flow-model trunk (RosettaCommons/RFD4-Proteina, 6805869; BSD-3-Clause): pair-biased token blocks with a pair update
+after every even block but the last.
+
+Parameter names are the upstream ``LocalLatentsTransformer``'s (``transformer_layers.*`` / ``pair_update_layers.*``), so a released
+checkpoint loads through :func:`load_rfd4_trunk_state_dict` with nothing converted. Features, conditioning, recycling and output heads
+stay with the caller. Release recipe only: RMSNorm, q / k norm, hadamard single-to-pair write, bias-free triangle multiplication.
+
+Backends (``"pytorch"`` is the reference: upstream's statements; kernel backends take CUDA bf16 autocast with fp32 parameters, and cast
+``s`` / ``z`` to bf16 on entry):
+
+* ``"triton"`` (tuned for the RTX 5090): the pair bias (one pass over ``z``) with the pair-biased attention core, PairTransition and
+  TriangleMultiplication. The rest of the token path is the reference's. ``trimul_backend="cuda"`` runs the triangle multiplications on
+  their CUDA kernels instead (faster on that card; N a multiple of 16).
+* ``"cuda"`` (H100 only): every piece on hand-written kernels. The two blocks between pair updates share one pass over ``z``, all blocks'
+  conditioning Linears run together, and in training the single-to-pair write runs inside the outgoing TriangleMultiplication. N a
+  multiple of 128, at most 512.
+
+Attention logits (pair bias) are fp32 whenever the module is in training mode, bf16 under autocast in eval, as upstream.
+
+With a fused optimizer call ``foldjet_engine.capture.weights_changed(optimizer)`` after each step; before capturing a no-grad pass of a
+``cuda`` backend in a CUDA graph, after an eager warm-up, call ``foldjet_engine.capture.clear_weight_caches()``. Either omission leaves the
+kernels reading old weights.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import ClassVar
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from foldjet_engine.modules.primitives import BackendModule
+from foldjet_engine.modules.triangle import TriangleMultiplication
+
+_NEG_INF = -1e4  # upstream's additive mask value
+
+
+@dataclass(frozen=True)
+class RFD4TrunkConfig:
+    """The release recipe (``configs/releases/flow/2026_10_19_hero_pretrain.yaml``)."""
+
+    token_dim: int = 768
+    pair_dim: int = 384
+    tri_hidden: int = 256
+    heads: int = 12
+    cond_dim: int = 256
+    layers: int = 14
+    pair_every: int = 2
+    eps: float = 1e-5
+
+    def __post_init__(self) -> None:
+        if self.token_dim % self.heads:
+            raise ValueError("token_dim must be a multiple of heads")
+
+
+def _autocast_bf16() -> bool:
+    return torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+
+
+def _kernel_unsupported(s: torch.Tensor) -> str | None:
+    if not s.is_cuda:
+        return "CUDA only"
+    if not _autocast_bf16():
+        return "the kernels run under bf16 autocast (fp32 parameters)"
+    return None
+
+
+def _is_h100(x: torch.Tensor) -> bool:
+    return x.is_cuda and torch.cuda.get_device_capability(x.device) == (9, 0)
+
+
+class _RMSNorm(nn.RMSNorm):
+    """RMSNorm returning the input's dtype (upstream ``CompiledRMSNorm``)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps).to(x.dtype)
+
+
+class _AdaLN(nn.Module):
+    def __init__(self, dim: int, cond_dim: int, eps: float) -> None:
+        super().__init__()
+        self.norm = _RMSNorm(dim, eps=eps, elementwise_affine=False)
+        self.norm_cond = _RMSNorm(cond_dim, eps=eps)
+        self.to_gamma = nn.Sequential(nn.Linear(cond_dim, dim), nn.Sigmoid())
+        self.to_beta = nn.Linear(cond_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        cond = self.norm_cond(cond)
+        return (self.norm(x) * self.to_gamma(cond) + self.to_beta(cond)) * mask[..., None]
+
+
+class _OutputScale(nn.Module):
+    def __init__(self, dim: int, cond_dim: int) -> None:
+        super().__init__()
+        linear = nn.Linear(cond_dim, dim)
+        nn.init.zeros_(linear.weight)
+        nn.init.constant_(linear.bias, -2.0)
+        self.to_adaln_zero_gamma = nn.Sequential(linear, nn.Sigmoid())
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return x * self.to_adaln_zero_gamma(cond) * mask[..., None]
+
+
+class _PairBiasAttention(nn.Module):
+    def __init__(self, config: RFD4TrunkConfig) -> None:
+        super().__init__()
+        dim, eps = config.token_dim, config.eps
+        self.heads, self.dim_head = config.heads, dim // config.heads
+        self.node_norm = _RMSNorm(dim, eps=eps)
+        self.to_qkv = nn.Linear(dim, 3 * dim)
+        self.to_g = nn.Linear(dim, dim)
+        self.q_layer_norm = _RMSNorm(dim, eps=eps)
+        self.k_layer_norm = _RMSNorm(dim, eps=eps)
+        self.to_out_node = nn.Linear(dim, dim)
+        self.to_bias = nn.Linear(config.pair_dim, config.heads, bias=False)
+        self.pair_norm = _RMSNorm(config.pair_dim, eps=eps)
+
+    def qkvg(self, x: torch.Tensor):
+        x = self.node_norm(x)
+        q, k, v = self.to_qkv(x).chunk(3, dim=-1)
+        return self.q_layer_norm(q), self.k_layer_norm(k), v, self.to_g(x)
+
+    def reference(self, x: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
+        q, k, v, g = (t.unflatten(-1, (self.heads, self.dim_head)).transpose(1, 2) for t in self.qkvg(x))
+        if self.training:  # fp32 logits and softmax
+            attn_dtype = torch.float64 if z.dtype == torch.float64 else torch.float32  # (an fp64 run stays fp64)
+            with torch.autocast(x.device.type, enabled=False):
+                normed = F.rms_norm(z.to(attn_dtype), (z.shape[-1],), self.pair_norm.weight.to(attn_dtype), self.pair_norm.eps)
+                bias = F.linear(normed, self.to_bias.weight.to(attn_dtype))
+        else:
+            attn_dtype = dtype
+            bias = self.to_bias(self.pair_norm(z))
+        pair_mask = (mask[:, :, None] & mask[:, None, :])[:, None]
+        bias = bias.permute(0, 3, 1, 2).to(attn_dtype).masked_fill(~pair_mask, _NEG_INF)
+        bias = bias.masked_fill(~pair_mask.any(-1, keepdim=True), 0.0)  # no crash on a fully masked row
+        with torch.autocast(x.device.type, enabled=False):
+            o = F.scaled_dot_product_attention(*(t.contiguous().to(attn_dtype) for t in (q, k, v)), attn_mask=bias.contiguous())
+        o = torch.sigmoid(g) * o.to(dtype)
+        return self.to_out_node(o.transpose(1, 2).flatten(-2))
+
+
+class _ConditionedAttention(nn.Module):
+    def __init__(self, config: RFD4TrunkConfig) -> None:
+        super().__init__()
+        self.adaln = _AdaLN(config.token_dim, config.cond_dim, config.eps)
+        self.mha = _PairBiasAttention(config)
+        self.scale_output = _OutputScale(config.token_dim, config.cond_dim)
+
+
+class _SwiGLU(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x, gate = x.chunk(2, dim=-1)
+        return F.silu(gate) * x
+
+
+class _SwiGLUTransition(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.swish_linear = nn.Sequential(nn.Linear(dim, 8 * dim, bias=False), _SwiGLU())
+        self.linear_out = nn.Linear(4 * dim, dim, bias=False)
+
+
+class _ConditionedTransition(nn.Module):
+    def __init__(self, config: RFD4TrunkConfig) -> None:
+        super().__init__()
+        self.adaln = _AdaLN(config.token_dim, config.cond_dim, config.eps)
+        self.transition = _SwiGLUTransition(config.token_dim)
+        self.scale_output = _OutputScale(config.token_dim, config.cond_dim)
+
+
+class RFD4AttentionBlock(BackendModule):
+    """``forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> s``."""
+
+    # history: docs/version_history/modules.rfd4.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1, "cuda:h100_sm90": 1}
+    backends = ("pytorch", "triton", "cuda")
+
+    def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch") -> None:
+        super().__init__()
+        self.config = config or RFD4TrunkConfig()
+        self.mhba = _ConditionedAttention(self.config)
+        self.transition = _ConditionedTransition(self.config)
+        self.set_backend(backend)
+
+    def _compose(self, s, cond, mask, attention) -> torch.Tensor:
+        """Upstream ``MultiheadAttnAndTransition.forward``; ``attention(x)`` is the pair-biased attention."""
+        m = mask[..., None]
+        s = s * m
+        mh, tr = self.mhba, self.transition
+        a = attention(mh.adaln(s, cond, mask))
+        s = (mh.scale_output(a, cond, mask) * m + s) * m
+        t = tr.transition
+        h = t.linear_out(t.swish_linear(tr.adaln(s, cond, mask))) * m
+        s = (tr.scale_output(h, cond, mask) * m + s) * m
+        return s * m
+
+    def _forward_pytorch(self, s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return self._compose(s, cond, mask, lambda x: self.mhba.mha.reference(x, z, mask))
+
+    def _supports_triton(self, s, z, cond, mask) -> str | None:
+        from foldjet_engine.kernels.rfd4_pair_bias.triton.main import supported
+
+        why = _kernel_unsupported(s)
+        if why is not None:
+            return why
+        if mask.dtype != torch.bool:
+            return "mask must be bool"
+        if not supported(z.to(torch.bfloat16) if z.dtype != torch.bfloat16 else z, self.config.heads):
+            return f"pair bias kernel: pair {tuple(z.shape)}, {self.config.heads} heads"
+        return None
+
+    def _forward_triton(self, s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        from foldjet_engine.kernels.augmented_attention.triton.main import triton_augmented_attention_pair_bias_head_major as core
+        from foldjet_engine.kernels.rfd4_pair_bias.triton.main import pair_bias
+
+        mha = self.mhba.mha
+        z = z.to(torch.bfloat16)
+
+        def attention(x: torch.Tensor) -> torch.Tensor:
+            q, k, v, g = mha.qkvg(x)
+            b, n = q.shape[:2]
+            q, k, v = (t.contiguous().view(1, b, n, mha.heads, mha.dim_head).to(torch.bfloat16) for t in (q, k, v))
+            bias = pair_bias(z, mha.pair_norm.weight, mha.to_bias.weight, mha.pair_norm.eps, self.training)
+            with torch.autocast("cuda", enabled=False):
+                o = core(q, k, v, bias.permute(0, 2, 3, 1), mask[None])
+            # the core masks keys only; a masked query row differs from upstream and is zeroed by the block's token mask
+            return mha.to_out_node(torch.sigmoid(g) * o.reshape(b, n, -1))
+
+        return self._compose(s.to(torch.bfloat16), cond, mask, attention)
+
+    def _supports_cuda(self, s, z, cond, mask) -> str | None:
+        why = _kernel_unsupported(s)
+        if why is not None:
+            return why
+        if not _is_h100(s):
+            return "the token and pair-bias kernels are built for the H100 (sm_90a)"
+        c = self.config
+        if mask.dtype != torch.bool:
+            return "mask must be bool"
+        if c.token_dim != 768 or c.token_dim != 64 * c.heads or c.heads not in (12, 16) or c.pair_dim not in (256, 384):
+            return "token 768, head width 64, 12 or 16 heads, pair 256 or 384"
+        n = s.shape[1]
+        if n % 128 or n > 512:
+            return f"N {n}: a multiple of 128, at most 512"
+        return None
+
+    def cuda_cond_params(self):
+        out = []
+        for part in (self.mhba, self.transition):
+            ada, linear = part.adaln, part.scale_output.to_adaln_zero_gamma[0]
+            out.append((ada.norm_cond.weight, ada.to_gamma[0].weight, ada.to_gamma[0].bias, ada.to_beta.weight, linear.weight, linear.bias))
+        return out
+
+    def cuda_block(self, s: torch.Tensor, bias: torch.Tensor, mods, mask: torch.Tensor) -> torch.Tensor:
+        """The whole block as one autograd function, from this block's pair bias ``[B, H, N, N]`` and conditioning pre-activations."""
+        from foldjet_engine.kernels.rfd4_token.cuda import ops
+
+        mha, tr = self.mhba.mha, self.transition
+        why = ops.supported(s, bias, mha.heads, mha.dim_head)
+        if why is not None:
+            raise RuntimeError(f"RFD4AttentionBlock cuda: {why}")
+        ya, yb, ys = mods
+        return ops.tok_block(
+            s, bias, ya, yb, ys, self.mhba.adaln.to_gamma[0].bias, tr.adaln.to_gamma[0].bias, mask,
+            mha.node_norm.weight, mha.q_layer_norm.weight, mha.k_layer_norm.weight, mha.to_qkv.weight, mha.to_qkv.bias,
+            mha.to_g.weight, mha.to_g.bias, mha.to_out_node.weight, mha.to_out_node.bias,
+            tr.transition.swish_linear[0].weight, tr.transition.linear_out.weight, self.config.eps,
+        )  # fmt: skip
+
+    def _forward_cuda(self, s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import attn_bias
+        from foldjet_engine.kernels.rfd4_token.cuda import ops
+
+        mha = self.mhba.mha
+        bias = attn_bias(z.to(torch.bfloat16), mask, mha.pair_norm.weight, mha.to_bias.weight, mha.pair_norm.eps, self.training)
+        mods = ops.cond_mods([self.cuda_cond_params()], cond, self.config.eps)[0]
+        return self.cuda_block(s.to(torch.bfloat16), bias, mods, mask)
+
+
+#: upstream triangle-multiplication parameter name -> the engine module's
+_TRIMUL_NAMES = {
+    "linear_a_p.weight": "to_left.weight",
+    "linear_a_g.weight": "to_left_gate.weight",
+    "linear_b_p.weight": "to_right.weight",
+    "linear_b_g.weight": "to_right_gate.weight",
+    "linear_g.weight": "to_gate.weight",
+    "linear_z.weight": "to_out.weight",
+    "layer_norm_in.weight": "ln_pair.weight",
+    "layer_norm_out.weight": "ln_out.weight",
+}
+_ZERO_BIASES = ("ln_pair.bias", "ln_out.bias")
+
+
+class _TriangleMultiplication(nn.Module):
+    """The engine :class:`TriangleMultiplication` under the upstream module's state-dict keys; returns ``z + update``.
+
+    The upstream LayerNorms have no bias: the engine's are zero and frozen, which also makes a padded row's update exactly zero (the
+    property the masked-row skipping of the H100 kernels relies on, and why no mask pass follows)."""
+
+    def __init__(self, config: RFD4TrunkConfig, outgoing: bool) -> None:
+        super().__init__()
+        engine = TriangleMultiplication(config.pair_dim, d_hidden=config.tri_hidden, outgoing=outgoing, p_drop=0.0)
+        engine.set_master_weights()
+        with torch.no_grad():
+            engine.to_out.weight.zero_()
+            for name in _ZERO_BIASES:
+                engine.get_parameter(name).zero_().requires_grad_(False)
+        engine.skip_masked_rows = True
+        self.engine = engine
+        self._register_state_dict_hook(_TriangleMultiplication._save_upstream_keys)
+        self._register_load_state_dict_pre_hook(_TriangleMultiplication._load_upstream_keys, with_module=True)
+
+    @staticmethod
+    def _save_upstream_keys(module, state_dict, prefix, local_metadata):
+        for upstream, ours in _TRIMUL_NAMES.items():
+            state_dict[prefix + upstream] = state_dict.pop(prefix + "engine." + ours)
+        for name in _ZERO_BIASES:
+            state_dict.pop(prefix + "engine." + name, None)
+        return state_dict
+
+    @staticmethod
+    def _load_upstream_keys(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        for upstream, ours in _TRIMUL_NAMES.items():
+            if prefix + upstream in state_dict:
+                state_dict[prefix + "engine." + ours] = state_dict.pop(prefix + upstream)
+        for name in _ZERO_BIASES:
+            state_dict.setdefault(prefix + "engine." + name, torch.zeros_like(module.engine.get_parameter(name)))
+
+    def forward(self, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        if torch.is_autocast_enabled(z.device.type) and z.dtype == torch.float32:
+            z = z.to(torch.get_autocast_dtype(z.device.type))
+        return self.engine(z, mask)
+
+
+class _PairTransition(nn.Module):
+    def __init__(self, config: RFD4TrunkConfig) -> None:
+        super().__init__()
+        dim = config.pair_dim
+        self.layer_norm = nn.LayerNorm(dim, eps=config.eps)
+        self.linear_1 = nn.Linear(dim, 2 * dim)
+        self.linear_2 = nn.Linear(2 * dim, dim)
+        nn.init.kaiming_normal_(self.linear_1.weight, nonlinearity="relu")
+        nn.init.zeros_(self.linear_2.weight)
+
+    def forward(self, z: torch.Tensor, pair_mask: torch.Tensor) -> torch.Tensor:
+        return self.linear_2(F.relu(self.linear_1(self.layer_norm(z)))) * pair_mask[..., None]
+
+
+class RFD4PairUpdate(BackendModule):
+    """``forward(s [B, N, D], z [B, N, N, P], mask [B, N] bool) -> z``: the hadamard single-to-pair write, both triangle
+    multiplications and the pair transition."""
+
+    # history: docs/version_history/modules.rfd4.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1, "cuda:h100_sm90": 1}
+    backends = ("pytorch", "triton", "cuda")
+
+    def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:
+        super().__init__()
+        self.config = config or RFD4TrunkConfig()
+        self.layer_norm_in = nn.LayerNorm(self.config.token_dim, eps=self.config.eps)
+        self.linear_x = nn.Linear(self.config.token_dim, 2 * self.config.pair_dim, bias=False)
+        self.tri_mult_out = _TriangleMultiplication(self.config, outgoing=True)
+        self.tri_mult_in = _TriangleMultiplication(self.config, outgoing=False)
+        self.transition_out = _PairTransition(self.config)
+        self.trimul_backend = trimul_backend
+        self.set_backend(backend)
+
+    def set_backend(self, backend: str = "pytorch"):
+        super().set_backend(backend)
+        for tri in (self.tri_mult_out, self.tri_mult_in):
+            tri.engine.set_backend(self.trimul_backend or backend)
+        return self
+
+    def _write(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor):
+        pi, pj = self.linear_x(self.layer_norm_in(s * mask[..., None])).chunk(2, dim=-1)
+        pair_mask = mask[:, None, :] & mask[:, :, None]
+        return (z + pi[:, None, :, :] * pj[:, :, None, :]) * pair_mask[..., None], pair_mask
+
+    def _forward_pytorch(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        z, pair_mask = self._write(s, z, mask)
+        z = self.tri_mult_in(self.tri_mult_out(z, mask), mask)
+        return (z + self.transition_out(z, pair_mask)) * pair_mask[..., None]
+
+    def _supports_triton(self, s, z, mask) -> str | None:
+        why = _kernel_unsupported(s)
+        if why is not None:
+            return why
+        return None if mask.dtype == torch.bool else "mask must be bool"
+
+    def _forward_triton(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        from foldjet_engine.kernels.rfd4_pair_transition.triton.main import pair_transition
+
+        z, pair_mask = self._write(s, z.to(torch.bfloat16), mask)
+        z = self.tri_mult_in(self.tri_mult_out(z.to(torch.bfloat16), mask), mask)
+        t = self.transition_out
+        return pair_transition(z, pair_mask, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,
+                               t.linear_2.weight, t.linear_2.bias, t.layer_norm.eps)  # fmt: skip
+
+    def _supports_cuda(self, s, z, mask) -> str | None:
+        why = self._supports_triton(s, z, mask)
+        if why is not None:
+            return why
+        if not _is_h100(s):
+            return "the PairTransition kernels are built for the H100 (sm_90a)"
+        if z.shape[-1] % 128 or z.shape[-1] > 512:
+            return f"pair width {z.shape[-1]}"
+        return None
+
+    def _forward_cuda(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        from foldjet_engine.kernels.rfd4_pair_transition.cuda.ops import pair_transition
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_pairwrite as pairwrite
+
+        z = z.to(torch.bfloat16)
+        out = None
+        # in training only: without autograd the fused write costs what it saves
+        if torch.is_grad_enabled() and self.tri_mult_out.engine.backend == "cuda":
+            pp = self.linear_x(self.layer_norm_in(s * mask[..., None]))
+            if pairwrite.serves(self.tri_mult_out.engine, z, pp, mask):
+                out = pairwrite.trimul_pair_write(self.tri_mult_out.engine, z, pp, mask)
+                pair_mask = mask[:, None, :] & mask[:, :, None]
+        if out is None:
+            z, pair_mask = self._write(s, z, mask)
+            out = self.tri_mult_out(z.to(torch.bfloat16), mask)
+        z = self.tri_mult_in(out, mask)
+        t = self.transition_out
+        return pair_transition(z, pair_mask, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,
+                               t.linear_2.weight, t.linear_2.bias, t.layer_norm.eps)  # fmt: skip
+
+
+class RFD4Trunk(BackendModule):
+    """``forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> (s, z)``: one trunk pass (see the module docstring)."""
+
+    # history: docs/version_history/modules.rfd4.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1, "cuda:h100_sm90": 1}
+    backends = ("pytorch", "triton", "cuda")
+
+    def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:
+        super().__init__()
+        self.config = c = config or RFD4TrunkConfig()
+        self.transformer_layers = nn.ModuleList([RFD4AttentionBlock(c) for _ in range(c.layers)])
+        # upstream's list has a None where no pair update follows the block (the state-dict indices depend on it)
+        self.pair_update_layers = nn.ModuleList(
+            [RFD4PairUpdate(c, trimul_backend=trimul_backend) if i % c.pair_every == 0 else None for i in range(c.layers - 1)]
+        )
+        self.set_backend(backend)
+
+    def set_backend(self, backend: str = "pytorch"):
+        super().set_backend(backend)
+        for module in (*self.transformer_layers, *self.pair_update_layers):
+            if module is not None:
+                module.set_backend(backend)
+        return self
+
+    def _pair_after(self, index: int):
+        return self.pair_update_layers[index] if index < len(self.pair_update_layers) else None
+
+    def _forward_pytorch(self, s, z, cond, mask):
+        for i, block in enumerate(self.transformer_layers):
+            s = block(s, z, cond, mask)
+            pair = self._pair_after(i)
+            if pair is not None:
+                z = pair(s, z, mask)
+        return s, z
+
+    def _supports_triton(self, s, z, cond, mask) -> str | None:
+        return self.transformer_layers[0]._supports_triton(s, z, cond, mask)
+
+    def _forward_triton(self, s, z, cond, mask):
+        return self._forward_pytorch(s.to(torch.bfloat16), z.to(torch.bfloat16), cond, mask)
+
+    def _supports_cuda(self, s, z, cond, mask) -> str | None:
+        return self.transformer_layers[0]._supports_cuda(s, z, cond, mask)
+
+    def _forward_cuda(self, s, z, cond, mask):
+        from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import shared_bias
+        from foldjet_engine.kernels.rfd4_token.cuda import ops
+
+        blocks = list(self.transformer_layers)
+        s, z = s.to(torch.bfloat16), z.to(torch.bfloat16)
+        mods = ops.cond_mods([b.cuda_cond_params() for b in blocks], cond, self.config.eps)
+        group: list[int] = []
+        for i in range(len(blocks)):
+            group.append(i)
+            pair = self._pair_after(i)
+            if pair is None and i < len(blocks) - 1:
+                continue
+            # the blocks of a group read the same z: their biases come from one pass, and the returned z carries the later consumers'
+            # gradient into that pass's backward
+            weights = [(blocks[j].mhba.mha.pair_norm.weight, blocks[j].mhba.mha.to_bias.weight) for j in group]
+            chunks = [group[k : k + 2] for k in range(0, len(group), 2)]
+            biases = []
+            for chunk in chunks:
+                *part, z = shared_bias(z, mask, self.config.eps, weights[len(biases) : len(biases) + len(chunk)], self.training)
+                biases += part
+            for j, bias in zip(group, biases, strict=True):
+                s = blocks[j].cuda_block(s, bias, mods[j], mask)
+            if pair is not None:
+                z = pair(s, z, mask)
+            group = []
+        return s, z
+
+
+def load_rfd4_trunk_state_dict(model: RFD4Trunk, state_dict: dict[str, torch.Tensor]) -> str:
+    """Strict load of the trunk's parameters out of an upstream state dict (any prefix, e.g. a Lightning checkpoint's); returns that
+    prefix. Keys outside ``transformer_layers.`` / ``pair_update_layers.`` are the caller's."""
+    marker = "transformer_layers.0.mhba.mha.to_qkv.weight"
+    prefixes = {k[: -len(marker)] for k in state_dict if k.endswith(marker)}
+    if len(prefixes) != 1:
+        raise ValueError(f"expected one RFD4 trunk in the state dict, found prefixes {sorted(prefixes)}")
+    prefix = prefixes.pop()
+    heads = (prefix + "transformer_layers.", prefix + "pair_update_layers.")
+    model.load_state_dict({k[len(prefix) :]: v for k, v in state_dict.items() if k.startswith(heads)}, strict=True)
+    return prefix
