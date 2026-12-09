@@ -1,5 +1,9 @@
 """ProteinMPNN (backbone features, encoder, teacher-forced decoder, output projection) and its training objective.
 
+The model of ProteinMPNN (J. Dauparas et al., Science 378, 49-56, 2022; https://github.com/dauparas/ProteinMPNN,
+MIT, Copyright (c) 2022 Justas Dauparas), with its parameter names; the engine adds the kernels. Notice and licence:
+``licenses/THIRD_PARTY_NOTICES.md``, ``licenses/ProteinMPNN-LICENSE.txt``.
+
 _functional.py  initialiser, MPNNLayerNorm, neighbour gathers, the packed projection by blocks
 features.py     RelativePositionEmbedding, BackboneFeatures (the KNN graph and its edge features)
 layers.py       packed projections, node / edge message updates, the residual transition, encoder and decoder layers

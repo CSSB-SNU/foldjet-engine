@@ -21,6 +21,9 @@ final reduce is tiny. Each tile is a vectorized ``[BLOCK_M1, BLOCK_N]`` load (li
 the atomic kernel) — no per-row loop, no atomics.
 
 Forward is unchanged (reuses ``layer_norm_fwd_fused``); only the backward differs.
+
+Algorithm after quack (Dao-AILab, https://github.com/Dao-AILab/quack, Apache-2.0); no quack
+code is carried. Notice: ``licenses/THIRD_PARTY_NOTICES.md``.
 """
 
 from __future__ import annotations

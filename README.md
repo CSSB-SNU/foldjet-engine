@@ -28,7 +28,7 @@ Details, offline header setup and troubleshooting: [docs/install.md](https://git
 
 | card | key | `cuda` backend | prebuilt kernels wheel | benchmarks |
 |---|---|---|---|---|
-| NVIDIA H100 | `h100_sm90` | sm_90a kernels (wgmma, TMA, CUTLASS / cuBLASDx where used) | `foldjet-engine-kernels-sm90-cu129` | [h100_sm90](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md) |
+| NVIDIA H100 | `h100_sm90` | sm_90a kernels (wgmma, TMA, CUTLASS where used) | `foldjet-engine-kernels-sm90-cu129` | [h100_sm90](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md) |
 | NVIDIA A100 | `a100_sm80` | sm_80 kernels (mma.sync) | `foldjet-engine-kernels-sm80-cu129` | [a100_sm80](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md) |
 | NVIDIA RTX 5090 | `5090_sm120` | the sm_80 kernels compiled for sm_120a | `foldjet-engine-kernels-sm120-cu129` | [5090_sm120](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/5090_sm120/README.md) |
 | NVIDIA B200 | `b200_sm100` | sm_100a kernels (tcgen05, TMEM, TMA) | `foldjet-engine-kernels-sm100-cu129` + `-part2` (since 3.0.12; split for PyPI's 100 MiB limit) | — (development log: [docs/b200](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/b200/README.md)) |
@@ -116,7 +116,7 @@ FoldJet, and MiniWorld. `engine-own` rows are shapes the engine keeps although n
 | diffusion sampler, loss | `AugmentNoise`, `AlignEuler`, `PoolAtoms`, `SmoothLddtLoss` | engine-own (AF3-style sampler glue and smooth-lDDT loss) |
 | residual sum | `ParallelResidual` | Chai-1 (its parallel MSA and pair stages) |
 | La-Proteina pair embeddings | `PairEmbedAdaLN`, `PairEmbedGeom`, `PairEmbedCA`, `TokenPairInit` | engine-own |
-| inverse folding | `ProteinMPNN` | engine-own |
+| inverse folding | `ProteinMPNN` | ProteinMPNN (Dauparas et al., Science 2022; github.com/dauparas/ProteinMPNN, MIT) |
 
 40 classes, 289 requirement rows. "MiniWorld" covers its confidence, diffusion and distogram models.
 
@@ -182,12 +182,32 @@ tools/check.sh                                                      # the gate: 
 | `third_party/` | pins and fetch scripts of the external baselines (upstream trees are not in git) ([README](https://github.com/CSSB-SNU/foldjet-engine/blob/main/third_party/README.md)) |
 | `licenses/` | third-party licence texts and notices |
 
+## Acknowledgements
+
+The engine builds on other people's work:
+
+- **Anthropic's [uplifting-biomolecular-modeling](https://github.com/anthropics/uplifting-biomolecular-modeling)** (Apache-2.0):
+  the TriMul and Transition device code, the H100 TriMul driver and the `anthropic` baseline backends.
+- **[FlashAttention](https://github.com/Dao-AILab/flash-attention)** 2/3/4 (Tri Dao and contributors; BSD-3-Clause): FlashAttention-3
+  helpers carried in the H100 triangle-attention kernel, and the designs the attention kernels follow (the online softmax;
+  FA2's split backward; FA3's warpgroup ping-pong, scheduler barriers and intra-warpgroup GEMM/softmax overlap; FA4's ping-pong
+  exponentials and lazy rescaling); FlashAttention-4 is an optional backend, and PyTorch's bundled FlashAttention-2 serves the
+  B200 global attention when FlashAttention-4 is absent.
+- **[quack](https://github.com/Dao-AILab/quack)** (Dao-AILab; Apache-2.0): the CuTe-DSL backend of earlier versions was built on
+  its kernels, and the persistent LayerNorm backward follows its algorithm.
+- **NVIDIA [CUTLASS / CuTe](https://github.com/NVIDIA/cutlass)** (BSD-3-Clause): the GEMMs and tensor layouts of several CUDA kernels.
+- **[ProteinMPNN](https://github.com/dauparas/ProteinMPNN)** (Justas Dauparas et al., Science 2022; MIT): `modules.mpnn` implements
+  its model (features, encoder, decoder, decoding order) and keeps its parameter names.
+- **AlphaFold 3** (Abramson et al., Nature 2024) and **AlphaFold 2** (Jumper et al., Nature 2021), which defined the modules the
+  engine accelerates; **NVIDIA cuEquivariance**, a comparison backend.
+
 ## License
 
 `MIT AND Apache-2.0 AND BSD-3-Clause`. The engine's own code is MIT (copyright 2026 Sanggeun Park, `LICENSE`); the code derived
 from Anthropic's uplifting-biomolecular-modeling release, and any file whose header says `SPDX-License-Identifier: Apache-2.0`, is
 Apache-2.0 (with Anthropic's `NOTICE`), and the FlashAttention-3 portions and the
-CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause. Details, per-file attributions and the licence texts are in
+CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause; the ProteinMPNN implementation carries ProteinMPNN's MIT
+notice. Details, per-file attributions and the licence texts are in
 [`licenses/THIRD_PARTY_NOTICES.md`](https://github.com/CSSB-SNU/foldjet-engine/blob/main/licenses/THIRD_PARTY_NOTICES.md). The external release used by the `anthropic` backends is cloned
 locally under `third_party/anthropic/upstream/` (git-ignored, not redistributed).
 

@@ -9,6 +9,33 @@ licence texts in `licenses/`. The package licence expression is `MIT AND Apache-
   is distributed under the Apache License, Version 2.0 ([text](Anthropic-Apache-2.0.txt)); a file's own licence line takes
   precedence over the root MIT default.
 - **BSD-3-Clause**: the FlashAttention-3 portions and the object code instantiated from NVIDIA CUTLASS / CuTe below.
+- **MIT (ProteinMPNN)**: the ProteinMPNN implementation, which carries ProteinMPNN's MIT notice (below).
+
+## ProteinMPNN (MIT)
+
+Upstream: https://github.com/dauparas/ProteinMPNN (Copyright (c) 2022 Justas Dauparas; J. Dauparas et al., "Robust deep
+learning-based protein sequence design using ProteinMPNN", Science 378, 49-56 (2022)). Licence:
+[`ProteinMPNN-LICENSE.txt`](ProteinMPNN-LICENSE.txt).
+
+`src/foldjet_engine/modules/mpnn/` implements the ProteinMPNN model: the backbone features and k-nearest-neighbour graph, the
+message-passing encoder and decoder, the decoding-order masks, the initialisation and the output projection. It was ported
+through the CSSB lab's fork of the ProteinMPNN code (an oracle kept verbatim from it and a weight converter were in the tree
+from `009bb4616`, 2026-07-27, until 2.5.0) and keeps ProteinMPNN's parameter names, so the released ProteinMPNN weights load
+into it. The engine's kernels for it (fused CUDA / Triton paths) are its own.
+
+## Algorithms adapted from other projects
+
+These projects' designs are followed in the engine's own kernels; where code was carried, it is listed in the sections below.
+
+- **FlashAttention 2/3/4** (https://github.com/Dao-AILab/flash-attention, Tri Dao and contributors, BSD-3-Clause): the online
+  softmax and FA2's split backward in the Triton attention paths; FA3's ping-pong of consumer warpgroups with named
+  (scheduler) barriers and its intra-warpgroup GEMM / softmax overlap in the H100 triangle-attention and augmented-attention
+  kernels; FA4's ping-pong exponentials (B200 attention kernels) and lazy rescaling (augmented attention).
+- **quack** (https://github.com/Dao-AILab/quack, Dao-AILab, Apache-2.0): the persistent LayerNorm backward
+  (`kernels/layernorm/triton/persistent.py`) is a Triton implementation of quack's backward algorithm. Versions before 2.2.0
+  had a CuTe-DSL backend built on quack's GEMM and LayerNorm kernels (installed as a dependency, not carried).
+- **NVIDIA CUTLASS / CuTe** (https://github.com/NVIDIA/cutlass, BSD-3-Clause): the GEMM templates and layouts the CUTLASS-based
+  kernels instantiate (listed under "Compiled kernels" below).
 
 ## Anthropic: uplifting-biomolecular-modeling (Apache-2.0)
 
@@ -17,7 +44,7 @@ published biomolecular modeling implementation achieved substantially better
 results on the workloads we studied. Version 2 builds on that work with explicit
 attribution; our contribution is its integration, measured adaptations, and
 training forward/backward kernels. We do not claim the upstream inference
-implementation as independent MiniWorld work, or universal superiority over it.
+implementation as independent FoldJet Engine work, or universal superiority over it.
 
 Upstream: https://github.com/anthropics/uplifting-biomolecular-modeling, revision
 `f4f62fa6592ae4938d49b1757bea0cfeff9f468e` (Copyright 2026 Anthropic, PBC). Licence: [Apache-2.0](Anthropic-Apache-2.0.txt);
@@ -30,7 +57,7 @@ only its pin (`UPSTREAM.json`), a source inventory and local build records.
 What FoldJet Engine carries from it (all paths under `src/foldjet_engine/kernels/`; upstream paths under
 `common/opt_core/opt_core/kernels/`):
 
-| MiniWorld file(s) | Upstream file(s) | Changes |
+| FoldJet Engine file(s) | Upstream file(s) | Changes |
 |---|---|---|
 | `transition/cuda/anthropic_v5/tmn_kernels.cuh`, `tmn_ptx.cuh`, `common/tmn_math.cuh` | `trimul/native/pkg/v5/csrc/` (same names) | none (byte-identical) |
 | `trimul_inproj/cuda/h100_sources/upstream/csrc/tmn_kernels.cuh` | `trimul/native/pkg/v5/csrc/tmn_kernels.cuh` | modified: K1 token-mask mode, batched-sample row count (marked in the file) |
@@ -38,10 +65,12 @@ What FoldJet Engine carries from it (all paths under `src/foldjet_engine/kernels
 | `trimul_inproj/cuda/_h100_launch.py`, `_h100_driver.py`, `_h100_manifest.py`, `_h100_infer_kernel.py` | `trimul/native/pkg/v5/python/trimul_native/launch.py`, `_driver.py`, `manifest.py`, `kernel.py` | modified: adapted to the engine's build cache, prebuilt bundle and launch paths (header line in each file) |
 | `triangle_attention/cuda/fa3_utils.h` | `triattn/triattn_native/pkg/v11/triattn_pkg/cuda/csrc/fa3_utils.h` | none (byte-identical; itself trimmed FlashAttention-3 source, see below) |
 
-Further MiniWorld sources build on these device primitives (they include `tmn_ptx.cuh` / `tmn_kernels.cuh` / `tmn_math.cuh`,
-or restate parts of them) and carry the `SPDX-License-Identifier: Apache-2.0` line: the H100 TriMul kernels under
-`trimul_inproj/cuda/h100_sources/`, the sm_90a Transition kernels under `transition/cuda/`, and other kernel families that
-include the `anthropic_v5` headers. The Anthropic v5 research capsules that once vendored the upstream snapshot were removed
+Further FoldJet Engine sources build on these device primitives (they include `tmn_ptx.cuh` / `tmn_kernels.cuh` / `tmn_math.cuh`,
+or restate parts of them): the H100 TriMul kernels under `trimul_inproj/cuda/h100_sources/`, the sm_90a Transition kernels
+under `transition/cuda/`, and other kernel families that include the `anthropic_v5` headers (among them the augmented-attention
+kernels and the B200 TriMul kernels). Those that copy or restate upstream code carry the `SPDX-License-Identifier: Apache-2.0`
+line; whether or not a file carries it, the parts of these sources that come from the Anthropic release are Apache-2.0 under
+this notice. The Anthropic v5 research capsules that once vendored the upstream snapshot were removed
 from the tree in 2.2.0 and remain at tag `archive/experiments-20260928`. Original notices in source files remain in place.
 
 ## Code from team-gm (MIT, root licence)
@@ -59,7 +88,9 @@ above, the binaries contain object code compiled from:
 - **NVIDIA CUTLASS / CuTe 4.2** headers (BSD-3-Clause, Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES): the H100
   triangle-attention front kernel (`triangle_attention/cuda/h100_sources/front_fused3_sm90.cu`, via `fa3_utils.h`; prebuilt
   `triattn_h100_front3_sm90_v1`) includes `cute/` / `cutlass/` (built with `CUTLASS_PATH`); the A100 outer-product-mean GEMM
-  (`outer_product_mean/cuda/sm80/ogemm_cutlass.cu`) does as well when built. Licence: [`CUTLASS-LICENSE.txt`](CUTLASS-LICENSE.txt).
+  (`outer_product_mean/cuda/sm80/ogemm_cutlass.cu`), the RTX 5090 batched GEMM (`pair_weighted_averaging/cuda/sm80/gemm_sm120.cu`)
+  and the A100 TriMul contraction (`trimul_inproj/cuda/sm80/contract_bounded.cu`) do as well when built. Licence:
+  [`CUTLASS-LICENSE.txt`](CUTLASS-LICENSE.txt).
   The CUTLASS headers themselves are not shipped. CUTLASS pulls in NVIDIA CCCL (libcu++) headers from the CUDA toolkit
   (Apache-2.0 WITH LLVM-exception, whose exception covers portions embedded in object code).
 - **FlashAttention-3** helpers (`hopper/utils.h`, `hopper/softmax.h`; BSD-3-Clause, Copyright (c) 2022, the respective
@@ -73,9 +104,6 @@ above, the binaries contain object code compiled from:
   `libtorch*.so`, `libc10*.so`); the wheel carries none of those libraries (they come with torch).
 - **PyTorch** C++ extension headers (BSD-3-Clause, https://github.com/pytorch/pytorch/blob/main/LICENSE): every torch
   extension is compiled against them; libtorch is not bundled.
-
-No shipped artifact compiles NVIDIA MathDx / cuBLASDx: no source in the tree includes it. The build helpers that locate a
-MathDx install (`kernels/_nvcc.py`) remain; a binary built with it would fall under NVIDIA's MathDx SDK licence agreement.
 
 ## Runtime dependencies and optional extras (installed, not redistributed)
 
@@ -91,5 +119,5 @@ Anthropic clone.
 ## Model weights and data
 
 No model weights, checkpoints, structures (PDB / mmCIF), alignments (MSA / A3M) or other datasets are distributed in the
-repository, the sdist or the wheels. Benchmark tables and plots under `benchmarks/` (repository only) are MiniWorld
+repository, the sdist or the wheels. Benchmark tables and plots under `benchmarks/` (repository only) are FoldJet Engine
 measurements.
