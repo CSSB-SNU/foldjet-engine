@@ -27,8 +27,14 @@ MAX_ATOMS = 128  # rows per group: a group's rows fit one tile
 
 
 @triton.jit
+def _tanh(x):
+    return tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=r,r", [x], dtype=tl.float32, is_pure=True, pack=1)
+
+
+@triton.jit
 def _gelu(x):
-    return 0.5 * x * (1.0 + tl.erf(x * 0.7071067811865476))
+    return 0.5 * x * (1.0 + _tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
+
 
 
 @configured(
@@ -211,7 +217,9 @@ def ligand_message_reduce(
 
 @triton.jit
 def _gelu_grad(x):
-    return 0.5 * (1.0 + tl.erf(x * 0.7071067811865476)) + x * tl.exp(-0.5 * x * x) * 0.3989422804014327
+    u = 0.7978845608 * (x + 0.044715 * x * x * x)
+    t = _tanh(u)
+    return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * 0.7978845608 * (1.0 + 0.134145 * x * x)
 
 
 # The backward is two kernels, because both weight-gradient accumulators ([128, 128] fp32 each) in one kernel spill (RTX 5090: 16.3 ms
