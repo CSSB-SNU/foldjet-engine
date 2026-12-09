@@ -1,0 +1,30 @@
+"""The RTX 5090 plane GEMM of the wide TriMul (``contract_sm80``) at lengths its tiles do not divide: error at the bf16
+rounding of the exact product, nothing written outside the output."""
+
+import pytest
+import torch
+from foldjet_engine.kernels.trimul_inproj.cuda import contract_sm80
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0), reason="RTX 5090 kernel"
+)
+
+
+@pytest.mark.parametrize("length", [160, 192, 224, 288, 320, 352, 448])
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_listed_tile_matches_the_exact_product(mode: int, length: int) -> None:
+    channels, guard = 256, 4096
+    torch.manual_seed(length + mode)
+    a = torch.randn(channels, length, length, device="cuda").bfloat16()
+    b = torch.randn_like(a)
+    flat = torch.full((channels * length * length + 2 * guard,), 7.0, dtype=torch.bfloat16, device="cuda")
+    out = flat[guard:-guard].view(channels, length, length)
+    out.fill_(float("nan"))
+    assert (mode, channels, length) in contract_sm80.SM120_TILES
+    contract_sm80.planes(mode, a, b, out)
+    left = a.float().transpose(1, 2) if mode == 1 else a.float()
+    right = b.float().transpose(1, 2) if mode == 0 else b.float()
+    exact = torch.bmm(left, right)
+    rounding = (exact.bfloat16().float() - exact).norm()
+    assert (out.float() - exact).norm() < 1.2 * rounding
+    assert bool((flat[:guard] == 7.0).all()) and bool((flat[-guard:] == 7.0).all())
