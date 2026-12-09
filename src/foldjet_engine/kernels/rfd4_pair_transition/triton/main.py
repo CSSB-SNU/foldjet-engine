@@ -70,19 +70,23 @@ def _expand_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     mean = tl.zeros((BLOCK_M,), tl.float32)
     m2 = tl.zeros((BLOCK_M,), tl.float32)
+    if FOLD:  # the row's mean / sum of squares, merged over K tiles (no E[x^2] - E[x]^2 cancellation)
+        # A loop of its own: with these reductions inside the pipelined GEMM loop, Triton 3.7.1 on sm90 returns wrong,
+        # run-to-run varying rows (BLOCK_K 64, num_stages >= 2).
+        for k1 in range(0, D, BLOCK_K):
+            xs = k1 + tl.arange(0, BLOCK_K)
+            xf = tl.load(x_ptr + row_off[:, None] * D + xs[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+            mk = tl.sum(xf, axis=1) / BLOCK_K
+            c = xf - mk[:, None]
+            delta = mk - mean
+            share = BLOCK_K / (k1 + BLOCK_K)
+            mean = mean + delta * share
+            m2 = m2 + tl.sum(c * c, axis=1) + delta * delta * (k1 * share)
     for k0 in range(0, D, BLOCK_K):
         ks = k0 + tl.arange(0, BLOCK_K)
         x = tl.load(x_ptr + row_off[:, None] * D + ks[None, :], mask=rm[:, None], other=0.0)
         w = tl.load(w_ptr + cols[None, :] * D + ks[:, None])
         acc = tl.dot(x, w, acc)
-        if FOLD:  # merge the tile's mean / sum of squares into the row's (no E[x^2] - E[x]^2 cancellation)
-            xf = x.to(tl.float32)
-            mk = tl.sum(xf, axis=1) / BLOCK_K
-            c = xf - mk[:, None]
-            delta = mk - mean
-            share = BLOCK_K / (k0 + BLOCK_K)
-            mean = mean + delta * share
-            m2 = m2 + tl.sum(c * c, axis=1) + delta * delta * (k0 * share)
     if FOLD:
         rstd = tl.math.rsqrt(m2 / D + eps)
         cs = tl.load(cs_ptr + cols)

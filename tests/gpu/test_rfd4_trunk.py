@@ -73,13 +73,9 @@ def _error(a, b):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 @pytest.mark.parametrize("backend", ["triton", "cuda"])
 @pytest.mark.parametrize("train", [False, True])
-def test_kernel_backend_matches_reference(backend, train, request):
+def test_kernel_backend_matches_reference(backend, train):
     if backend == "cuda" and torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("the cuda backend is the H100's")
-    if backend == "triton" and not train and torch.cuda.get_device_capability() == (9, 0):
-        # known: the Triton PairTransition inference path (LayerNorm folded into the first product) has 1.2-1.35x the original's z error
-        # on the H100 only (0.97x on the RTX 5090); the H100 backend is "cuda"
-        request.applymarker(pytest.mark.xfail(reason="Triton PairTransition eval accuracy on the H100", strict=False))
     model = _randomised(RFD4Trunk(CONFIG), 0).cuda()
     inputs = _inputs(CONFIG, 128, "cuda")
     gold = _run(model, inputs, train=train, amp=False)
@@ -114,3 +110,43 @@ def test_built_under_inference_mode(backend):
         assert torch.isfinite(first.float()).all()
         model.transformer_layers[0].mhba.mha.to_qkv.weight.mul_(1.5)  # a change in place is picked up
         assert not torch.equal(model(*inputs)[0], first)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("backend", ["triton", "cuda"])
+def test_graph_replay_follows_inputs_and_mask(backend):
+    """A no-grad pass captured with one padding mask and replayed with others equals the eager call: nothing the kernels derive from the
+    mask (the rows they skip) or from the inputs may be fixed at capture."""
+    if backend == "cuda" and torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("the cuda backend is the H100's")
+    from foldjet_engine.capture import clear_weight_caches
+
+    length = 256
+    model = _randomised(RFD4Trunk(CONFIG, backend=backend).cuda(), 0).eval()
+
+    def case(real: int, seed: int):
+        s, z, cond, mask = _inputs(CONFIG, length, "cuda", seed=seed)
+        mask = torch.arange(length, device="cuda")[None] < real
+        return s.bfloat16(), z.bfloat16(), cond, mask
+
+    def run(inputs):
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            return model(*inputs)
+
+    static = [t.clone() for t in case(length, 1)]
+    for _ in range(2):
+        run(static)
+    clear_weight_caches()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run(static)
+    for real, seed in ((150, 2), (length, 3), (67, 4), (200, 5)):
+        inputs = case(real, seed)
+        eager = run(inputs)
+        for buffer, value in zip(static, inputs, strict=True):
+            buffer.copy_(value)
+        graph.replay()
+        mask = inputs[3]
+        assert torch.equal(out[0] * mask[..., None], eager[0] * mask[..., None]), ("s", real)
+        pair = (mask[:, :, None] & mask[:, None, :])[..., None]
+        assert torch.equal(out[1] * pair, eager[1] * pair), ("z", real)
