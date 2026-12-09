@@ -3,7 +3,8 @@
 usage: python tools/release/repack_kernels_wheel.py OLD_WHEEL OUT_DIR   (on a compute node; any python with the standard library)
 
 Every payload file keeps its bytes; only its top directory moves (miniworld_engine/_prebuilt/... -> foldjet_engine/_prebuilt/...).
-The licenses are copied from the old wheel's dist-info; METADATA / WHEEL / RECORD are written for the new name and version.
+The licence files are the repository's current ones (pyproject `license-files`), not the old wheel's; METADATA / WHEEL / RECORD are
+written for the new name and version.
 """
 
 import base64
@@ -11,6 +12,8 @@ import hashlib
 import sys
 import zipfile
 from pathlib import Path
+
+import tomllib
 
 old, out = Path(sys.argv[1]), Path(sys.argv[2])
 OLD_TOP, NEW_TOP = "miniworld_engine/", "foldjet_engine/"
@@ -27,8 +30,14 @@ norm = dist.replace("-", "_")
 info = f"{norm}-{VERSION}.dist-info"
 tag = next(line.split(": ", 1)[1] for line in old_wheel.splitlines() if line.startswith("Tag: "))
 
+LICENSE_FILES = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text())["project"]["license-files"]
+
 meta_lines = []
 for line in old_meta.splitlines():
+    if line.startswith("License-File: "):
+        if not any(m.startswith("License-File: ") for m in meta_lines):
+            meta_lines.extend(f"License-File: {rel}" for rel in LICENSE_FILES)
+        continue
     if line.startswith("Name: "):
         line = f"Name: {dist}"
     elif line.startswith("Version: "):
@@ -36,8 +45,12 @@ for line in old_meta.splitlines():
     meta_lines.append(line)
 meta = "\n".join(meta_lines) + "\n"
 meta = meta.replace("miniworld-engine==3.0.12", f"foldjet-engine=={VERSION}").replace(" 3.0.12 ", f" {VERSION} ")
-meta = meta.replace("[miniworld-engine](https://pypi.org/project/miniworld-engine/)", "[foldjet-engine](https://pypi.org/project/foldjet-engine/)")
-meta = meta.replace("`pip install foldjet-engine==", "`pip install foldjet-engine==").replace("miniworld-engine prebuilt kernels", "foldjet-engine prebuilt kernels")
+meta = meta.replace(
+    "[miniworld-engine](https://pypi.org/project/miniworld-engine/)", "[foldjet-engine](https://pypi.org/project/foldjet-engine/)"
+)
+meta = meta.replace("`pip install foldjet-engine==", "`pip install foldjet-engine==").replace(
+    "miniworld-engine prebuilt kernels", "foldjet-engine prebuilt kernels"
+)
 assert "miniworld-engine" not in meta.split("\n\n", 1)[0], meta  # the header part names only the new dist
 meta += "\nRenamed from miniworld-engine-kernels (3.0.12); the kernel files are the 3.0.12 files, unchanged.\n"
 
@@ -63,12 +76,12 @@ with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=
         record.append(f"{new_name},{h(data)},{len(data)}")
         n += 1
         moved_bytes += len(data)
-    for name in z_old.namelist():
-        if name.startswith(f"{old_info}/licenses/"):
-            data = z_old.read(name)
-            new_name = f"{info}/licenses/" + name[len(f"{old_info}/licenses/") :]
-            z.writestr(new_name, data)
-            record.append(f"{new_name},{h(data)},{len(data)}")
+    root = Path(__file__).resolve().parents[2]
+    for rel in LICENSE_FILES:
+        data = (root / rel).read_bytes()
+        new_name = f"{info}/licenses/{rel}"
+        z.writestr(new_name, data)
+        record.append(f"{new_name},{h(data)},{len(data)}")
     for fname, text in (("METADATA", meta), ("WHEEL", old_wheel)):
         z.writestr(f"{info}/{fname}", text.encode())
         record.append(f"{info}/{fname},{h(text.encode())},{len(text.encode())}")

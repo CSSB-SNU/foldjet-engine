@@ -1,6 +1,6 @@
 # Release notes
 
-One file per release, newest first. The files are historical records and are kept as written: every release before 1.0.0
+One file per release, newest first. Licence corrections to published releases: [LICENCE-CORRECTIONS.md](LICENCE-CORRECTIONS.md). The files are historical records and are kept as written: every release before 1.0.0
 was published as **miniworld-engine** (package `miniworld_engine`), and its notes use that name, its paths and its branch names.
 Dates are the tag dates (`git log -1 v<version>`). Releases before 2.5.9 have no notes file; their history is in git (`git tag -l 'v*'`).
 

@@ -1,6 +1,9 @@
 """La-Proteina's pair embeddings: ``PairEmbedAdaLN`` (the denoiser's initial pair builder), ``PairEmbedGeom`` (the autoencoder encoder's
 backbone pair embedding) and ``PairEmbedCA`` (the autoencoder decoder's pair embedding).
 
+The features and their binning follow La-Proteina (NVIDIA, https://github.com/NVIDIA-BioNeMo/la-proteina, Apache-2.0); notice in
+``licenses/THIRD_PARTY_NOTICES.md``.
+
 Each is a :class:`~foldjet_engine.modules.primitives.BackendModule` that owns its bias-free Linear (``weight``): the Linear acts on a
 concatenation of binned one-hots, so a kernel never builds the one-hots (127 + 30 + 30 or 316 fp32 channels per pair): a one-hot times a
 matrix is a gather of table rows. ``_forward_pytorch`` (the dense references below) is the source of truth. The kernels live in

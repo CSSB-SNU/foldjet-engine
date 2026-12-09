@@ -12,7 +12,7 @@ licence texts in `licenses/`. The package licence expression is `MIT AND Apache-
 - **MIT (ProteinMPNN, Triton tutorial)**: the ProteinMPNN implementation and the Triton attention kernels that follow the Triton
   fused-attention tutorial, which carry those projects' MIT notices (below).
 
-## Triton fused-attention tutorial (MIT)
+## Triton tutorials (MIT)
 
 Upstream: `python/tutorials/06-fused-attention.py` of https://github.com/triton-lang/triton (Copyright 2018-2020 Philippe Tillet,
 2020-2022 OpenAI; the tutorial credits the OpenAI kernel team). Licence: [`Triton-LICENSE.txt`](Triton-LICENSE.txt).
@@ -20,8 +20,9 @@ Upstream: `python/tutorials/06-fused-attention.py` of https://github.com/triton-
 The portable Triton attention kernels follow the tutorial's structure (the forward inner loop over key blocks with an online
 softmax in base 2, the backward split into a preprocessing pass and separate dK / dV and dQ kernels, its block-size names) and
 carry some of its lines: `kernels/augmented_attention/triton/main.py`, `kernels/bias_only_attention/triton/main.py`,
-`kernels/triangle_attention/triton/main.py`, `kernels/triangle_attention/triton/atomic.py`. Each file names the tutorial in its
-header.
+`kernels/triangle_attention/triton/main.py`, `kernels/triangle_attention/triton/atomic.py`. The layer-norm forward and
+backward-dx kernels of `kernels/layernorm/triton/main.py` follow `python/tutorials/05-layer-norm.py` of the same repository. Each
+file names its tutorial in its header.
 
 ## ProteinMPNN (MIT)
 
@@ -44,6 +45,10 @@ These projects' designs are followed in the engine's own kernels; where code was
   kernels; FA4's ping-pong exponentials (B200 attention kernels) and lazy rescaling (augmented attention).
 - **quack** (https://github.com/Dao-AILab/quack, Dao-AILab, Apache-2.0): the persistent LayerNorm backward
   (`kernels/layernorm/triton/persistent.py`) is a Triton implementation of quack's backward algorithm.
+- **La-Proteina** (https://github.com/NVIDIA-BioNeMo/la-proteina, NVIDIA, Apache-2.0): `modules/pair_embed.py` implements its pair
+  embeddings (binned sequence separations, distances, bond angles and signed dihedrals, in its order of operations).
+- **ESMFold2** (Biohub): the sliding-window atom block of `modules/atom_dit.py` / `modules/embedder.py` follows the release's
+  `SWAAtomBlock` and keeps its configuration names.
 - **NVIDIA CUTLASS / CuTe** (https://github.com/NVIDIA/cutlass, BSD-3-Clause): the GEMM templates and layouts the CUTLASS-based
   kernels instantiate (listed under "Compiled kernels" below).
 
@@ -74,6 +79,7 @@ What FoldJet Engine carries from it (all paths under `src/foldjet_engine/kernels
 | `trimul_inproj/cuda/h100_sources/inference/tmn_kernels.cuh`, `tmn_k3_wide.cuh`, `tmn_sm90_unit.cuh`, `common/tmn_math.cuh` | `trimul/native/pkg/v5/csrc/` (same names) | modified: batched samples, schedules and instantiation lists of the packaged H100 inference (header line in each file) |
 | `trimul_inproj/cuda/_h100_launch.py`, `_h100_driver.py`, `_h100_manifest.py`, `_h100_infer_kernel.py` | `trimul/native/pkg/v5/python/trimul_native/launch.py`, `_driver.py`, `manifest.py`, `kernel.py` | modified: adapted to the engine's build cache, prebuilt bundle and launch paths (header line in each file) |
 | `triangle_attention/cuda/fa3_utils.h` | `triattn/triattn_native/pkg/v11/triattn_pkg/cuda/csrc/fa3_utils.h` | none (byte-identical; itself trimmed FlashAttention-3 source, see below) |
+| `integrations/opm_train.py` (the fused Triton prologue, marked in the file) | `common/opt_core/opt_core/ops/msa_opm/__init__.py` (full path) | modified: the LayerNorm statistics are kept for the backward |
 
 Further FoldJet Engine sources build on these device primitives (they include `tmn_ptx.cuh` / `tmn_kernels.cuh` / `tmn_math.cuh`,
 or restate parts of them): the H100 TriMul kernels under `trimul_inproj/cuda/h100_sources/`, the sm_90a Transition kernels

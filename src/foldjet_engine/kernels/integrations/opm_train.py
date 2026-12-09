@@ -415,7 +415,9 @@ def _ext(
     return _EXT[key]
 
 
-# ---- the fused prologue (vendored from the upstream msa_opm cell, with the LayerNorm statistics kept) ----
+# ---- the fused prologue, modified from the msa_opm cell of Anthropic's uplifting-biomolecular-modeling
+# (common/opt_core/opt_core/ops/msa_opm/__init__.py @ f4f62fa6, Apache-2.0,
+# Copyright 2026 Anthropic, PBC; see licenses/THIRD_PARTY_NOTICES.md): the LayerNorm statistics are kept ----
 @triton.jit(
     do_not_specialize=["S"]
     # the MSA depth (row count) enters as a loop bound / mask only: one compiled class per config, no re-JIT when S mod 16 flips between inputs

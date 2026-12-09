@@ -1,3 +1,6 @@
+# The forward / backward-dx kernels follow the Triton layer-norm tutorial (python/tutorials/05-layer-norm.py,
+# https://github.com/triton-lang/triton, MIT, Copyright 2018-2020 Philippe Tillet, 2020-2022 OpenAI).
+# Licence: licenses/Triton-LICENSE.txt; notice: licenses/THIRD_PARTY_NOTICES.md.
 # history: docs/version_history/kernels.layernorm.triton.main.md
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import num_sms

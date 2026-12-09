@@ -115,7 +115,7 @@ FoldJet, and MiniWorld. `engine-own` rows are shapes the engine keeps although n
 | | `SWAAtomTransformer`, `InputFeatureEmbedder` | MiniWorld |
 | diffusion sampler, loss | `AugmentNoise`, `AlignEuler`, `PoolAtoms`, `SmoothLddtLoss` | engine-own (AF3-style sampler glue and smooth-lDDT loss) |
 | residual sum | `ParallelResidual` | Chai-1 (its parallel MSA and pair stages) |
-| La-Proteina pair embeddings | `PairEmbedAdaLN`, `PairEmbedGeom`, `PairEmbedCA`, `TokenPairInit` | engine-own |
+| La-Proteina pair embeddings | `PairEmbedAdaLN`, `PairEmbedGeom`, `PairEmbedCA`, `TokenPairInit` | La-Proteina (NVIDIA, Apache-2.0) |
 | inverse folding | `ProteinMPNN` | ProteinMPNN (Dauparas et al., Science 2022; github.com/dauparas/ProteinMPNN, MIT) |
 
 40 classes, 289 requirement rows. "MiniWorld" covers its confidence, diffusion and distogram models.
@@ -193,14 +193,18 @@ The engine builds on other people's work:
   FA2's split backward; FA3's warpgroup ping-pong, scheduler barriers and intra-warpgroup GEMM/softmax overlap; FA4's ping-pong
   exponentials and lazy rescaling); FlashAttention-4 is an optional backend, and PyTorch's bundled FlashAttention-2 serves the
   B200 global attention when FlashAttention-4 is absent.
-- **[Triton](https://github.com/triton-lang/triton)**'s fused-attention tutorial (Philippe Tillet, OpenAI; MIT): the portable Triton
-  attention kernels follow its structure.
+- **[Triton](https://github.com/triton-lang/triton)**'s fused-attention and layer-norm tutorials (Philippe Tillet, OpenAI; MIT): the
+  portable Triton attention kernels and the Triton LayerNorm follow them.
 - **[quack](https://github.com/Dao-AILab/quack)** (Dao-AILab; Apache-2.0): the persistent LayerNorm backward follows its algorithm.
 - **NVIDIA [CUTLASS / CuTe](https://github.com/NVIDIA/cutlass)** (BSD-3-Clause): the GEMMs and tensor layouts of several CUDA kernels.
 - **[ProteinMPNN](https://github.com/dauparas/ProteinMPNN)** (Justas Dauparas et al., Science 2022; MIT): `modules.mpnn` implements
   its model (features, encoder, decoder, decoding order) and keeps its parameter names.
-- **AlphaFold 3** (Abramson et al., Nature 2024) and **AlphaFold 2** (Jumper et al., Nature 2021), which defined the modules the
-  engine accelerates; **NVIDIA cuEquivariance**, a comparison backend.
+- **[La-Proteina](https://github.com/NVIDIA-BioNeMo/la-proteina)** (NVIDIA; Apache-2.0): `modules.pair_embed` implements its pair
+  embeddings (binned sequence separations, distances, bond angles and dihedrals).
+- The models whose modules the engine serves, as the README's module table lists them: **AlphaFold 3** (Abramson et al., Nature
+  2024) and **AlphaFold 2** (Jumper et al., Nature 2021), which defined these modules, and Protenix, Boltz-2, Chai-1, OpenFold3,
+  RoseTTAFold3, ESMFold2 (whose sliding-window atom block the SWA atom transformer follows) and IntelliFold2.
+- **NVIDIA cuEquivariance**, a comparison backend.
 
 ## License
 
