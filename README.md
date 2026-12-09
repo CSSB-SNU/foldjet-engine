@@ -204,6 +204,11 @@ The engine builds on other people's work:
 - The models whose modules the engine serves, as the README's module table lists them: **AlphaFold 3** (Abramson et al., Nature
   2024) and **AlphaFold 2** (Jumper et al., Nature 2021), which defined these modules, and Protenix, Boltz-2, Chai-1, OpenFold3,
   RoseTTAFold3, ESMFold2 (whose sliding-window atom block the SWA atom transformer follows) and IntelliFold2.
+- **[af3-any-model](https://github.com/sokrypton/alphafold3/tree/af3-any-model)** (Sergey Ovchinnikov and contributors; now
+  [sokrypton/colabfold-jax](https://github.com/sokrypton/colabfold-jax); Apache-2.0): the per-release module variants (the
+  RoseTTAFold3 and Chai-1 triangle modules, the bidirectional triangle classes) serve
+  [FoldJet](https://github.com/CSSB-SNU/foldjet)'s AF3-family port, whose per-model conventions and Chai-1 reconstruction come
+  from af3-any-model.
 - **NVIDIA cuEquivariance**, a comparison backend.
 
 ## License
