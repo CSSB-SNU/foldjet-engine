@@ -7,7 +7,7 @@ q / k LayerNorm, sequential, both residuals) and returns a callable running all 
 
 Every block's cond-only factors come from one LayerNorm pass + two GEMMs for the whole list; each block is 7 row / attention kernels +
 4 cuBLAS GEMMs. The weights are cast to bf16 once and kept (the AE is frozen; a changed parameter is picked up by its version counter).
-In ``EncoderTransformer.forward`` (no pair track) the trunk loop ``for i in range(self.nlayers): seqs = self.transformer_layers[i](seqs,
+``connect(encoder)`` does that wiring on a built upstream ``EncoderTransformer``. In ``EncoderTransformer.forward`` (no pair track) the trunk loop ``for i in range(self.nlayers): seqs = self.transformer_layers[i](seqs,
 pair_rep, c, attn_mask)`` becomes ``seqs = self._engine_ae(seqs, c, attn_mask)`` with ``self._engine_ae = use_engine_ae(self.transformer_layers)``
 built once after the weights are loaded.
 """
@@ -75,4 +75,32 @@ class EngineAE:
 
 def use_engine_ae(blocks) -> EngineAE:
     return EngineAE(blocks)
+
+
+def connect(encoder: torch.nn.Module) -> bool:
+    """Run an upstream ``EncoderTransformer``'s block loop on :class:`EngineAE`; False if its blocks are not served.
+
+    The first block's ``forward`` runs the whole list and the encoder's loop is cut to that one block, so no module or parameter
+    moves. A call the kernels do not serve (not an H100, a length that is no multiple of 64, grad through the frozen encoder)
+    runs the upstream blocks."""
+    blocks = list(encoder.transformer_layers)
+    if getattr(encoder, "pair_rep_factory", None) is not None or getattr(encoder, "update_pair_repr", False):
+        return False
+    try:
+        engine = use_engine_ae(blocks)
+    except (AssertionError, AttributeError):
+        return False
+    upstream = [block.forward for block in blocks]
+
+    def run(seqs, pair_rep, cond, mask):
+        grad = torch.is_grad_enabled() and (seqs.requires_grad or cond.requires_grad)
+        if pair_rep is None and not grad and _ops().supported(seqs, cond, 12, 64) is None:
+            return engine(seqs, cond, mask)
+        for forward in upstream:
+            seqs = forward(seqs, pair_rep, cond, mask)
+        return seqs
+
+    blocks[0].forward = run
+    encoder.nlayers = 1
+    return True
 
