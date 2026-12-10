@@ -9,12 +9,18 @@ from . import h100_wide_training as W
 WORKSPACE = W.WORKSPACE
 
 
-def _selection(d, h, n, role):
-    return None
+#: Measured cuBLASLt heuristic indices (``W._lt_problem``'s list for the role's exact layout), keyed by (pair, hidden, L, role, tokens M):
+#: only where one beat torch.mm in-process. (384, 256, L256, B4) dxn: index 4, 421 vs 457 us standalone (bitwise equal products, no
+#: workspace); dt / dwp / dw: every candidate slower than torch.mm (2026-11-10).
+SELECTION = {(384, 256, 256, "dxn", 262144): 4}
 
 
-def mm(a, b, workspace, d, h, n, role, fp32=False):
-    choice = _selection(d, h, n, role)
+def _selection(d, h, n, role, m=None):
+    return SELECTION.get((d, h, n, role, m))
+
+
+def mm(a, b, workspace, d, h, n, role, fp32=False, m=None):
+    choice = _selection(d, h, n, role, m)
     if choice is None:
         return torch.mm(a, b, out_dtype=torch.float32) if fp32 else torch.mm(a, b)
     out = torch.empty(

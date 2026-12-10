@@ -120,9 +120,19 @@ class RelativePositionEmbedding(BackendModule):
 
 
 class BackboneFeatures(BackendModule):
-    """KNN-first geometric features with O(B*L*K) atom-pair work: the backbone -> the neighbour graph (:class:`NeighborGraph`)."""
+    """KNN-first geometric features with O(B*L*K) atom-pair work: the backbone -> the neighbour graph (:class:`NeighborGraph`).
 
-    backends = ("pytorch",)
+    ``"triton"``: the KNN (exact top-k selection of the masked CA distances, one Triton kernel up to 4096 residues, a chunked two-kernel route beyond it on cards whose tables carry it (``knn_chunked``), else the ranking matrix and ATen's ``topk``; ties: lowest index first)
+    and, after the neighbour indices, ONE fused kernel family (``kernels/mpnn_edge_features``) per edge tile: the 25 atom-pair
+    distances, the 16-centre radial basis, the 416 -> 128 projection (the relative-position block as a gather of the precomputed
+    ``(embedding + bias) @ W[:, :16].T`` rows), the LayerNorm and the edge-mask zeroing, with a backward (coordinate gradient included) that recomputes the radial basis for the weight gradient
+    from the stored projection output (nothing ``[B, L, K, 416]``-sized is kept). Range: a CUDA fp32 / bf16 backbone, 16 radial
+    centres, edge width 128, no projection bias, an fp32 / bf16 projection and LayerNorm affine, fp32 inputs without autocast or bf16
+    (autocast or bf16 weights). ``edge_features`` is returned in the projection's operand dtype (bf16 under bf16 autocast, where the
+    PyTorch LayerNorm returns fp32 that the next projection casts to bf16 anyway).
+    """
+
+    backends = ("pytorch", "triton")
 
     _pair_a: torch.Tensor
     _pair_b: torch.Tensor
@@ -137,10 +147,12 @@ class BackboneFeatures(BackendModule):
         num_rbf: int = 16,
         k_neighbors: int = 30,
         coordinate_noise: float = 0.0,
+        distance_epsilon: float = 0.0,
         *,
         backend: str = "pytorch",
     ) -> None:
         super().__init__()
+        self.distance_epsilon = distance_epsilon
         self.edge_width = edge_width
         self.position_width = position_width
         self.num_rbf = num_rbf
@@ -182,10 +194,129 @@ class BackboneFeatures(BackendModule):
         edge_mask = torch.gather(pair_mask, 2, neighbor_indices)
         return distances, neighbor_indices, edge_mask
 
+    def _nearest_neighbors_triton(
+        self,
+        alpha_carbon: torch.Tensor,
+        residue_mask: torch.Tensor,
+        segment_lengths: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The same k nearest CA neighbours (``neighbor_indices``, ``edge_mask``): the ranking matrix from one Triton pass, ATen's exact
+        ``topk`` on it, the mask gathered by a second small kernel. Distances are the direct fp32 ones (the reference's ``cdist`` is a
+        matmul form at this size), so a selection can differ from it only between neighbours whose distances agree to ~1e-3 A; ties
+        among equal distances are ``torch.topk``'s, among the always-last masked pairs they are arbitrary as in the reference."""
+        from foldjet_engine.kernels.mpnn_edge_features.triton.knn import MAX_SELECT_LENGTH, adjusted_distances_op, edge_mask_op, knn_select_op
+
+        length = alpha_carbon.shape[1]
+        segment = self._segment_ids(alpha_carbon, segment_lengths)
+        has_segment = segment is not None
+        segment = segment.to(torch.int32) if has_segment else residue_mask.new_zeros(1, dtype=torch.int32)
+        mask = residue_mask.to(torch.float32).contiguous()
+        k = min(self.k_neighbors, length)
+        if length <= MAX_SELECT_LENGTH and 16 <= length:
+            neighbor_indices = knn_select_op(alpha_carbon.contiguous(), mask, segment, has_segment, k)
+            edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
+            return neighbor_indices, edge_mask
+        from foldjet_engine.kernels.mpnn_edge_features.triton.knn_chunked import fits, knn_select_chunked_op, tuned_for_this_card
+
+        if fits(alpha_carbon.shape[0], length, k) and tuned_for_this_card():
+            neighbor_indices = knn_select_chunked_op(alpha_carbon.contiguous(), mask, segment, has_segment, k)
+            edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
+            return neighbor_indices, edge_mask
+        adjusted = adjusted_distances_op(alpha_carbon.contiguous(), mask, segment, has_segment)
+        neighbor_indices = torch.topk(adjusted, min(self.k_neighbors, length), dim=-1, largest=False).indices
+        edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
+        return neighbor_indices, edge_mask
+
     def _radial_basis(self, distances: torch.Tensor) -> torch.Tensor:
         centers = torch.linspace(2.0, 22.0, self.num_rbf, device=distances.device, dtype=wide(distances)).view(1, 1, 1, 1, -1)
         sigma = 20.0 / self.num_rbf
         return torch.exp(-(((distances.unsqueeze(-1) - centers) / sigma) ** 2))
+
+    def _atoms(self, backbone: torch.Tensor, residue_mask: torch.Tensor) -> torch.Tensor:
+        """Noised, residue-masked backbone with the virtual CB appended: ``[B, L, 5, 3]`` (N, CA, C, O, CB)."""
+        if self.training and self.coordinate_noise > 0:
+            backbone = backbone + self.coordinate_noise * torch.randn_like(backbone)
+        return self._masked_atoms(backbone, residue_mask)
+
+    @staticmethod
+    def _masked_atoms(backbone: torch.Tensor, residue_mask: torch.Tensor) -> torch.Tensor:
+        backbone = torch.where(residue_mask.bool().unsqueeze(-1).unsqueeze(-1), backbone, torch.zeros_like(backbone))
+        return torch.cat((backbone, _virtual_cb(backbone).unsqueeze(2)), dim=2)
+
+    def _supports_triton(
+        self,
+        backbone: torch.Tensor,
+        residue_mask: torch.Tensor,
+        residue_index: torch.Tensor,
+        chain_index: torch.Tensor,
+        segment_lengths: torch.Tensor | None = None,
+    ) -> str | None:
+        weight, norm = self.edge_projection.weight, self.edge_norm
+        if backbone.device.type != "cuda" or weight.device != backbone.device or norm.weight.device != backbone.device:
+            return "the Triton kernels run on CUDA tensors only"
+        if self.distance_epsilon:
+            return "the edge-feature kernel computes the exact distance norm (no distance epsilon)"
+        if backbone.dim() != 4 or backbone.shape[2:] != (4, 3):
+            return f"backbone {tuple(backbone.shape)}: the edge-feature kernel is built for [B, L, 4, 3] backbones"
+        if backbone.dtype not in {torch.float32, torch.bfloat16}:
+            return f"backbone {backbone.dtype}: the edge-feature kernel takes fp32 or bf16 coordinates"
+        if torch.is_grad_enabled() and backbone.requires_grad and torch.are_deterministic_algorithms_enabled():
+            return "the coordinate gradient scatters with fp32 atomic adds (not deterministic)"
+        if self.edge_width != 128 or self.num_rbf != 16:
+            return f"edge width {self.edge_width}, {self.num_rbf} radial centres: the kernel is built for 128 channels and 16 centres"
+        if self.edge_projection.bias is not None:
+            return "the edge projection of the kernel has no bias"
+        if weight.dtype not in {torch.float32, torch.bfloat16} or norm.weight is None or norm.bias is None:
+            return f"projection {weight.dtype}: the kernel takes an fp32 or bf16 projection and a LayerNorm with its affine"
+        if norm.weight.dtype != norm.bias.dtype or norm.weight.dtype not in {torch.float32, torch.bfloat16}:
+            return "the LayerNorm affine must be fp32 or bf16, weight and bias alike"
+        if not (weight.is_contiguous() and norm.weight.is_contiguous() and norm.bias.is_contiguous()):
+            return "the projection and the LayerNorm affine must be contiguous"
+        if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != torch.bfloat16:
+            return f"autocast {torch.get_autocast_dtype('cuda')}: the kernel takes bf16 autocast or none"
+        if backbone.shape[0] * backbone.shape[1] * 15 >= 2**31 - 1:
+            return "the kernel indexes atoms with 32-bit offsets (B * L * 15 < 2^31)"
+        if residue_index.dtype.is_floating_point or chain_index.dtype.is_floating_point:
+            return "residue_index and chain_index must be integer tensors"
+        return None
+
+    def _forward_triton(
+        self,
+        backbone: torch.Tensor,
+        residue_mask: torch.Tensor,
+        residue_index: torch.Tensor,
+        chain_index: torch.Tensor,
+        segment_lengths: torch.Tensor | None = None,
+    ) -> NeighborGraph:
+        from foldjet_engine.kernels.mpnn_edge_features.triton import backbone_atoms_op, edge_features_op
+
+        if self.training and self.coordinate_noise > 0:
+            backbone = backbone + self.coordinate_noise * torch.randn_like(backbone)
+        if torch.is_grad_enabled() and backbone.requires_grad:
+            atoms = self._masked_atoms(backbone, residue_mask).contiguous()  # autograd carries the virtual CB and the mask
+        else:
+            atoms = backbone_atoms_op(backbone.contiguous(), residue_mask.contiguous())
+        neighbor_indices, edge_mask = self._nearest_neighbors_triton(atoms.detach()[:, :, 1], residue_mask, segment_lengths)
+        weight = self.edge_projection.weight
+        lowp = weight.dtype is torch.bfloat16 or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16)
+        position = self.relative_position
+        edge_features = edge_features_op(
+            atoms,
+            neighbor_indices.contiguous(),
+            residue_index.contiguous(),
+            chain_index.contiguous(),
+            edge_mask.contiguous(),
+            self._pair_a,
+            self._pair_b,
+            position.embedding.weight,
+            position.bias,
+            weight,
+            self.edge_norm.weight,
+            self.edge_norm.bias,
+            self.edge_norm.eps,
+            lowp,
+        )
+        return NeighborGraph(edge_features=edge_features, neighbor_indices=neighbor_indices, edge_mask=edge_mask)
 
     def _forward_pytorch(
         self,
@@ -196,12 +327,7 @@ class BackboneFeatures(BackendModule):
         segment_lengths: torch.Tensor | None = None,
     ) -> NeighborGraph:
         """Build edge features and validity metadata for the backbone KNN graph."""
-        if self.training and self.coordinate_noise > 0:
-            backbone = backbone + self.coordinate_noise * torch.randn_like(backbone)
-        backbone = torch.where(residue_mask.bool().unsqueeze(-1).unsqueeze(-1), backbone, torch.zeros_like(backbone))
-
-        virtual_cb = _virtual_cb(backbone)
-        atoms = torch.cat((backbone, virtual_cb.unsqueeze(2)), dim=2)
+        atoms = self._atoms(backbone, residue_mask)
         ca_distances, neighbor_indices, edge_mask = self._nearest_neighbors(atoms[:, :, 1], residue_mask, segment_lengths)
 
         batch, length = atoms.shape[:2]
@@ -210,8 +336,11 @@ class BackboneFeatures(BackendModule):
         )
         source = atoms[:, :, None, self._pair_a, :]
         target = neighbor_atoms[:, :, :, self._pair_b, :]
-        pair_distances = torch.linalg.vector_norm(source - target, dim=-1)
-        pair_distances = torch.cat((ca_distances.unsqueeze(-1), pair_distances[..., 1:]), dim=-1)
+        if self.distance_epsilon:  # the original's sqrt(sum d^2 + eps) (it differs from the exact norm on the self edges, d = 0)
+            pair_distances = torch.sqrt(((source - target) ** 2).sum(-1) + self.distance_epsilon)
+        else:
+            pair_distances = torch.linalg.vector_norm(source - target, dim=-1)
+            pair_distances = torch.cat((ca_distances.unsqueeze(-1), pair_distances[..., 1:]), dim=-1)
         neighbor_residue_index = gather_neighbors(residue_index.unsqueeze(-1), neighbor_indices).squeeze(-1)
         neighbor_chain_index = gather_neighbors(chain_index.unsqueeze(-1), neighbor_indices).squeeze(-1)
         relative_offset = residue_index.unsqueeze(-1) - neighbor_residue_index

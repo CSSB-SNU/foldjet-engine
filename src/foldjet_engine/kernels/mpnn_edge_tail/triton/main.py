@@ -139,7 +139,7 @@ def _shape_key(rows: int, **axes: int) -> int:
     return both_key(rows, **axes)
 
 
-@configured("mpnn_edge_tail_fwd_gemm_recompute_triton", key=["shape_key"], default=dict(BLOCK_M1=64, TILES=4, num_warps=4, num_stages=2))
+@configured("mpnn_edge_tail_fwd_gemm_recompute_triton", key=["shape_key"], default=dict(BLOCK_M1=64, TILES=4, num_warps=4, num_stages=1))
 @triton.jit
 def _edge_tail_project_kernel(
     edge_ptr,
@@ -205,7 +205,7 @@ def _edge_tail_project_kernel(
 @configured(
     "mpnn_edge_tail_fwd_gemm_layernorm_recompute_triton",
     key=["shape_key", "DROPOUT"],
-    default=dict(BLOCK_M1=64, BLOCK_K=32, TILES=4, num_warps=4, num_stages=2),
+    default=dict(BLOCK_M1=64, BLOCK_K=32, TILES=4, num_warps=4, num_stages=1),
 )
 @triton.jit
 def _edge_tail_norm_kernel(
@@ -298,7 +298,7 @@ def _edge_tail_norm_kernel(
 @configured(
     "mpnn_edge_tail_bwd_recompute_triton",
     key=["shape_key", "DROPOUT"],
-    default=dict(BLOCK_M1=64, TILES=4, num_warps=4, num_stages=2),
+    default=dict(BLOCK_M1=64, TILES=4, num_warps=4, num_stages=1),
     reset_to_zero=[
         "grad_output_bias_ptr",
         "grad_norm_weight_ptr",
@@ -451,7 +451,7 @@ def _edge_tail_replay_kernel(
 @configured(
     "mpnn_edge_tail_bwd_dx_recompute_triton",
     key=["shape_key"],
-    default=dict(BLOCK_M1=64, TILES=4, num_warps=4, num_stages=2),
+    default=dict(BLOCK_M1=64, TILES=4, num_warps=4, num_stages=1),
     reset_to_zero=["grad_query_ptr", "grad_neighbor_ptr", "grad_hidden_bias_ptr"],
 )
 @triton.jit

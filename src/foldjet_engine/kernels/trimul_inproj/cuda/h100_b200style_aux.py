@@ -133,6 +133,9 @@ class DriverAux:
         _launch(f"mw_b200style_lnin_{d}", (nb, 1, 1), [dxn, x, dy, mu, rs, gi, dx, part, m])
         _launch("mw_b200style_colsum", ((2 * d + 31) // 32, 1, 1), [part, dgb, nb, 2 * d])
 
+    def colsum(self, part, out, rows, cols):
+        _launch("mw_b200style_colsum", ((cols + 31) // 32, 1, 1), [part, out, rows, cols])
+
     def ln_apply(self, x, mu, rs, gi, bi, xn):
         m, d = x.shape
         _launch(f"mw_b200style_apply_{d}", (148 * 8, 1, 1), [x, mu, rs, gi, bi, xn, m])

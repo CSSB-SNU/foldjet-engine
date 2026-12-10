@@ -6,7 +6,7 @@
 output projection. Backends: `pytorch`, `triton` and `cuda`. `"cuda"` is the A100 (sm_80) kernels only (`kernels/mpnn_*/cuda/sm80`,
 `kernels/integrations/mpnn_msg_sm80.py`, `mpnn_edge_sm80.py`): on H100 `_supports_cuda` refuses (`mpnn_sm80_unsupported`) and the
 Triton kernels below serve the model. There is no `"anthropic"` backend (the release kit binds no kernel for the model's math). `"triton"` (or `"cuda"`) sets every child that has that
-backend; projections, transitions, the other norms and the output projection stay PyTorch statements.
+backend; the packed projections of the encoder and the other norms stay PyTorch statements.
 
 Requirements row: `ProteinMPNN`, protein_node stream, lengths 1024-8192, node / edge / hidden width 128, `k_neighbors=48`, encoder
 and decoder depth 3, `dropout=0.1`, dtype `master` only (fp32 parameters, bf16 activations under autocast), `eval | train`.
@@ -19,11 +19,14 @@ This note is written from the code. Judging: [../measure.md](../measure.md); bac
 | child (`"triton"`) | family | eval | train |
 |---|---|---|---|
 | `EncoderLayer` (`fused=True`, `ProteinMPNNConfig.fused_encoder`, default) | `mpnn_node_message`, `mpnn_edge_tail` | fused node message and edge tail, nothing saved | save-activation kernels, or recompute kernels with `replay_in_backward` |
+| `DecoderLayer` (decoder) | `mpnn_decoder_preact`, `mpnn_transition` | `fwd_node` (node-side projections), `fwd_gemm_gelu_reduce` (one kernel from the encoder edge states through GELU, hidden projection, GELU, masked sum; nothing edge-sized written), then the transition kernel with the message update in front | the same forward keeping the bf16 preactivation and hidden projection; `bwd_message` (dE, dq, atomic scatters of the node-side gradients, dbh, and the operands of dWe / dWh, two library matmuls), `bwd_node`, `bwd_node_dw`; not deterministic (refused under deterministic algorithms) |
 | `NodeMessageUpdate` (decoder; encoder when not fused) | `mpnn_message` | `mpnn_message_fwd_gemm_gelu_reduce` (one-kernel no-save fusion) | `fwd_gemm` + `fwd_gelu_reduce` keeping the projection, or the replay variant |
 | `EdgeMessageUpdate` (encoder when not fused) | `mpnn_edge_mlp` | `fwd_gemm_b2b` (back-to-back GEMM, saves nothing) | `fwd_gemm` saving the projection, or `b2b` with recompute |
 | `EdgeDropout` (encoder when not fused) | `mpnn_edge_dropout` | identity (reference statement) | ATen dropout forward, mask packed to 1 bit per element, Triton backward |
 | `EdgeLayerNorm` (encoder when not fused) | `mpnn_edge_layernorm` (backward on the `layernorm` family's kernel) | reference statement | native forward, a bf16 copy of the input saved for the backward |
 | `RelativePositionEmbedding` | `mpnn_relative_position` | table lookup | backward: bucket reduction of the table / bias gradient instead of ATen's sorted `embedding_dense_backward` |
+| `BackboneFeatures` | `mpnn_edge_features` | the same forward kernels, nothing saved | `backbone_atoms` (masked atoms + virtual CB), one fused kernel from the neighbour indices to the masked LayerNorm-ed edge feature (bf16 out under bf16 autocast), a backward from the saved projection output, and a Triton exact top-48 KNN (rows up to 4096 residues; longer rows rank with `mpnn_knn_adjusted` + `torch.topk`) |
+| `ProteinMPNN` glue | `mpnn_decoder_preact`, `mpnn_relative_position`, `mpnn_edge_input`, `mpnn_output` | `decoding_group` + `decoding_masks`; edge input projection; output projection | the same, and the sequence embedding's backward on the bucket reduction |
 
 ## Kernels (family = directory)
 
@@ -32,9 +35,12 @@ This note is written from the code. Judging: [../measure.md](../measure.md); bac
 | `mpnn_node_message` | `fwd_gemm`, `bwd_recompute`, `bwd_dx` | the edge block of the packed encoder projection with the two node-side blocks added and the neighbour gather folded in, GELU, hidden projection, GELU, masked neighbour sum / K; one neighbour group (K <= 128) held in registers |
 | `mpnn_edge_tail` | `fwd_gemm_{gather,b2b,layernorm}_saveact`, `fwd_gemm{,_layernorm}_recompute`, `bwd_{layernorm_saveact,dx_saveact,dx_gather_saveact,recompute,dx_recompute}` | the encoder edge update `layer_norm(edge + dropout(W3 gelu(W2 gelu(query + edge W1e^T + neighbor[index]))))` with every link in registers; the recompute variants replay the chain in backward from the input, so none of the three GEMM activations is stored |
 | `mpnn_message` | `fwd_gemm`, `fwd_gelu_reduce`, `fwd_gemm_gelu_reduce` (eval), `bwd_dx`, `bwd_reduce_dbias`, `bwd_zero_dbias` | `sum_k mask_k gelu(W_h gelu(pre_k) + b_h) / K` for 48 neighbours, and its backward |
+| `mpnn_decoder_preact` | `fwd_node`, `fwd_gemm_gelu_reduce`, `bwd_message`, `bwd_node`, `bwd_node_dw`, `fwd_gemm_gather`, `bwd_dx` (the last two: `PackedDecoderProjection` alone), `decoding_group`, `decoding_masks` | the decoder layer's message `sum_k w_k gelu(W_h gelu(pre_k) + b_h) / K` with `pre` built from the edge states and the gathered node tables, its backward, and the decoding masks |
+| `mpnn_transition` | `fwd`, `bwd` | residual transition, optionally with the message update (projection, dropout, residual, LayerNorm) in front |
 | `mpnn_edge_mlp` | `fwd_gemm_b2b`, `fwd_gemm` | `W_o gelu(W_h gelu(pre) + b_h) + b_o` per edge |
 | `mpnn_edge_dropout` | `fwd_packed`, `bwd_packed` | 1-bit dropout mask packing and the masked backward |
 | `mpnn_relative_position` | `bwd_reduce` | bucket reduction (a whole table privatised per program; at most 512 rows x 128 channels) |
+| `mpnn_edge_features` | `backbone_atoms`, `fwd`, `bwd_dy`, `bwd_dw`, `knn_select`, `knn_adjusted`, `edge_mask` | per edge tile: 25 atom-pair distances, 16-centre RBF, `tl.dot` against the packed radial weight, relative-position row gather, LayerNorm, mask; backward = LayerNorm backward of the saved projection output with dgamma / dbeta / dTable partials (`bwd_dy`) and `rbf^T dy` partials per pair group (`bwd_dw`); the KNN selects the exact 48 smallest of a row by 31 bit-bisections plus a 48-element sort (ties: lowest index first) |
 
 All names carry the `mpnn_<family>_` prefix (e.g. `mpnn_edge_tail_fwd_gemm_gather_saveact`). `requirements_kernel.csv` lists only
 the Triton kernels the requirements row reaches (fused encoder, saved activations): `mpnn_node_message_fwd_gemm`, the six

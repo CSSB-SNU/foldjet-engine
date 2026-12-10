@@ -82,6 +82,41 @@ class ItemBalancedLoss:
         )
 
 
+def _item_balanced_cross_entropy_triton(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    loss_mask: torch.Tensor,
+    residue_mask: torch.Tensor | None,
+    ignore_index: int,
+    label_smoothing: float,
+) -> ItemBalancedLoss:
+    if not logits.is_cuda or logits.dtype not in (torch.float32, torch.bfloat16) or not 0 < logits.shape[1] <= 128:
+        raise ValueError(f"backend='triton' takes CUDA fp32 / bf16 logits of at most 128 classes, got {logits.dtype} {tuple(logits.shape)}")
+    if logits.numel() == 0 or logits.numel() >= 2**31:
+        raise ValueError(f"backend='triton' takes non-empty logits within 32-bit offsets, got {tuple(logits.shape)}")
+    if not 0.0 <= label_smoothing <= 1.0:
+        raise ValueError(f"label_smoothing must lie in [0, 1], got {label_smoothing}")
+    from foldjet_engine.kernels.mpnn_output.triton import item_cross_entropy
+
+    loss, item_loss_sum, per_item_loss, per_item_weight, active, supervised, weight = item_cross_entropy(
+        logits.contiguous(),
+        target.contiguous(),
+        loss_mask.contiguous(),
+        None if residue_mask is None else residue_mask.contiguous(),
+        ignore_index,
+        label_smoothing,
+    )
+    return ItemBalancedLoss(
+        loss=loss,
+        item_loss_sum=item_loss_sum,
+        per_item_loss=per_item_loss,
+        per_item_supervision_weight=per_item_weight,
+        active_item_count=active.long(),
+        supervised_token_count=supervised.long(),
+        supervision_weight=weight,
+    )
+
+
 def item_balanced_cross_entropy(
     logits: torch.Tensor,
     target: torch.Tensor,
@@ -90,6 +125,7 @@ def item_balanced_cross_entropy(
     residue_mask: torch.Tensor | None = None,
     ignore_index: int = -100,
     label_smoothing: float = 0.0,
+    backend: str = "pytorch",
 ) -> ItemBalancedLoss:
     """Average masked token CE within each item, then average active items.
 
@@ -97,6 +133,10 @@ def item_balanced_cross_entropy(
     An item with no supervised residues is excluded from the item denominator;
     its per-item loss is zero. Reduction is accumulated in FP32 for half and
     bfloat16 model outputs.
+
+    ``backend="triton"``: the same statement and its gradient as fused kernels
+    (``kernels/mpnn_output/triton/loss.py``), for CUDA fp32 / bf16 logits of at
+    most 128 classes; ``ValueError`` outside that range.
     """
     if logits.ndim != 3:
         raise ValueError(f"logits must have shape [B, C, L], got {logits.shape}")
@@ -112,6 +152,11 @@ def item_balanced_cross_entropy(
         raise ValueError(f"loss_mask must have shape {expected}, got {tuple(loss_mask.shape)}")
     if residue_mask is not None and residue_mask.shape != expected:
         raise ValueError(f"residue_mask must have shape {expected}, got {tuple(residue_mask.shape)}")
+
+    if backend == "triton":
+        return _item_balanced_cross_entropy_triton(logits, target, loss_mask, residue_mask, ignore_index, label_smoothing)
+    if backend != "pytorch":
+        raise ValueError(f"backend must be 'pytorch' or 'triton', got {backend!r}")
 
     loss_logits = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
     token_loss = F.cross_entropy(

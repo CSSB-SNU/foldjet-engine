@@ -1,0 +1,3 @@
+module,model,stream,lengths,depths,dims,options,dtypes,modes,eval_samples,train_samples,source
+TriangleMultiplication,,token_pair,256|384|512|768,,d_pair=384;d_hidden=256,outgoing=False|True;p_drop=0.0,master,eval,1,1,RFD4-Proteina inference trunk (private pretune row)
+TriangleMultiplication,,token_pair,256|384,,d_pair=384;d_hidden=256,outgoing=False|True;p_drop=0.0,master,train,1,1,RFD4-Proteina training crop (private pretune row)

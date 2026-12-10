@@ -22,7 +22,9 @@ DEVI uint32_t offset(int row, int chunk) {
 }
 struct Params { const __nv_bfloat16 *a,*b; __nv_bfloat16 *out; int n,ch,h,mode; };
 
-template<class C,bool AM,bool BMN>
+// EDGE: the length is a multiple of BK but not of BM / BN. The tiles past the plane's end load zeros (a cp.async of 0 source bytes fills
+// zeros, its source pointer stays inside the plane) and store only the granules inside the plane.
+template<class C,bool AM,bool BMN,bool EDGE>
 DEVI void tile(const Params &p,int channel,int ti,int tj,uint8_t *storage) {
   constexpr int CA=AM ? C::BM/8 : C::BK/8, CB=BMN ? C::BN/8 : C::BK/8;
   constexpr int NA=C::BM*C::BK/8/C::THREADS, NB=C::BN*C::BK/8/C::THREADS;
@@ -31,26 +33,30 @@ DEVI void tile(const Params &p,int channel,int ti,int tj,uint8_t *storage) {
   const size_t plane=(size_t)channel*n*n;
   const uint32_t s0=smem_u32(storage);
   const __nv_bfloat16 *pa[NA],*pb[NB];
-  uint32_t sa[NA],sb[NB];
+  uint32_t sa[NA],sb[NB],za[NA],zb[NB];
 #pragma unroll
   for(int q=0;q<NA;++q) {
     const int idx=tid+q*C::THREADS,r=idx/CA,c=idx%CA;
-    pa[q]=p.a+plane+(AM ? (size_t)r*n+i0+c*8 : (size_t)(i0+r)*n+c*8);
+    const bool in=!EDGE || (AM ? i0+c*8 : i0+r)<n;
+    za[q]=in ? 16u : 0u;
+    pa[q]=p.a+plane+(AM ? (size_t)r*n+(in ? i0+c*8 : 0) : (size_t)(in ? i0+r : 0)*n+c*8);
     sa[q]=offset<CA>(r,c);
   }
 #pragma unroll
   for(int q=0;q<NB;++q) {
     const int idx=tid+q*C::THREADS,r=idx/CB,c=idx%CB;
-    pb[q]=p.b+plane+(BMN ? (size_t)r*n+j0+c*8 : (size_t)(j0+r)*n+c*8);
+    const bool in=!EDGE || (BMN ? j0+c*8 : j0+r)<n;
+    zb[q]=in ? 16u : 0u;
+    pb[q]=p.b+plane+(BMN ? (size_t)r*n+(in ? j0+c*8 : 0) : (size_t)(in ? j0+r : 0)*n+c*8);
     sb[q]=C::AS+offset<CB>(r,c);
   }
   auto issue=[&](int kt,int slot) {
     const uint32_t base=s0+slot*C::STAGE;
     const size_t ka=(size_t)kt*C::BK*(AM ? n : 1),kb=(size_t)kt*C::BK*(BMN ? n : 1);
 #pragma unroll
-    for(int q=0;q<NA;++q)cp_async16(base+sa[q],pa[q]+ka);
+    for(int q=0;q<NA;++q)cp_async16(base+sa[q],pa[q]+ka,EDGE ? za[q] : 16u);
 #pragma unroll
-    for(int q=0;q<NB;++q)cp_async16(base+sb[q],pb[q]+kb);
+    for(int q=0;q<NB;++q)cp_async16(base+sb[q],pb[q]+kb,EDGE ? zb[q] : 16u);
   };
   float acc[C::MT][C::NT][4];
 #pragma unroll
@@ -126,32 +132,37 @@ DEVI void tile(const Params &p,int channel,int ti,int tj,uint8_t *storage) {
 #pragma unroll
   for(int q=0;q<C::BM*CO/C::THREADS;++q) {
     const int idx=tid+q*C::THREADS,r=idx/CO,c=idx%CO;
-    stg128(p.out+plane+(size_t)(i0+r)*n+j0+c*8,lds128(s0+offset<CO>(r,c)));
+    if(!EDGE || (i0+r<n && j0+c*8<n))stg128(p.out+plane+(size_t)(i0+r)*n+j0+c*8,lds128(s0+offset<CO>(r,c)));
   }
   __syncthreads();
 }
-template<class C,int MODE>
+template<class C,int MODE,bool EDGE>
 __global__ void __launch_bounds__(C::THREADS,C::MINB) kernel(Params p) {
   extern __shared__ __align__(128) uint8_t storage[];
-  const int cols=p.n/C::BN,tpc=(p.n/C::BM)*cols;
+  const int cols=(p.n+C::BN-1)/C::BN,tpc=((p.n+C::BM-1)/C::BM)*cols;
   for(int idx=blockIdx.x;idx<tpc*p.ch;idx+=gridDim.x) {
     const int c=idx/tpc,rc=idx-c*tpc,ti=rc/cols,tj=rc-ti*cols;
     if constexpr(MODE<0) {
-      if(c<p.h)tile<C,false,false>(p,c,ti,tj,storage);
-      else tile<C,true,true>(p,c,ti,tj,storage);
-    } else if constexpr(MODE==0)tile<C,false,false>(p,c,ti,tj,storage);
-    else if constexpr(MODE==1)tile<C,true,true>(p,c,ti,tj,storage);
-    else if constexpr(MODE==2)tile<C,false,true>(p,c,ti,tj,storage);
-    else tile<C,true,false>(p,c,ti,tj,storage);
+      if(c<p.h)tile<C,false,false,EDGE>(p,c,ti,tj,storage);
+      else tile<C,true,true,EDGE>(p,c,ti,tj,storage);
+    } else if constexpr(MODE==0)tile<C,false,false,EDGE>(p,c,ti,tj,storage);
+    else if constexpr(MODE==1)tile<C,true,true,EDGE>(p,c,ti,tj,storage);
+    else if constexpr(MODE==2)tile<C,false,true,EDGE>(p,c,ti,tj,storage);
+    else tile<C,true,false,EDGE>(p,c,ti,tj,storage);
   }
+}
+template<class C,int MODE,bool EDGE>
+void launch_edge(const Params&p,int grid) {
+  static bool configured=false;
+  if(!configured) {C10_CUDA_CHECK(cudaFuncSetAttribute(kernel<C,MODE,EDGE>,cudaFuncAttributeMaxDynamicSharedMemorySize,C::SMEM));configured=true;}
+  const int blocks=grid>0 ? grid : ((p.n+C::BM-1)/C::BM)*((p.n+C::BN-1)/C::BN)*p.ch;
+  kernel<C,MODE,EDGE><<<blocks,C::THREADS,C::SMEM,at::cuda::getCurrentCUDAStream()>>>(p);
 }
 template<class C,int MODE>
 void launch_mode(const Params&p,int grid) {
-  static bool configured=false;
-  if(!configured) {C10_CUDA_CHECK(cudaFuncSetAttribute(kernel<C,MODE>,cudaFuncAttributeMaxDynamicSharedMemorySize,C::SMEM));configured=true;}
-  TORCH_CHECK(p.n%C::BM==0 && p.n%C::BN==0 && p.n%C::BK==0,"plane GEMM tile divisibility");
-  const int blocks=grid>0 ? grid : (p.n/C::BM)*(p.n/C::BN)*p.ch;
-  kernel<C,MODE><<<blocks,C::THREADS,C::SMEM,at::cuda::getCurrentCUDAStream()>>>(p);
+  TORCH_CHECK(p.n%C::BK==0,"plane GEMM tile divisibility");
+  if(p.n%C::BM==0 && p.n%C::BN==0)launch_edge<C,MODE,false>(p,grid);
+  else launch_edge<C,MODE,true>(p,grid);
 }
 template<class C>
 void launch(const Params&p,int grid) {

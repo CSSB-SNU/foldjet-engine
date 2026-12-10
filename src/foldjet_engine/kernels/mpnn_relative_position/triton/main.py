@@ -342,4 +342,25 @@ def relative_position_embed_op(
     return _RelativePositionEmbed.apply(bucket, table, bias, backend == "triton")
 
 
-__all__ = ["relative_position_embed_op", "triton_bucket_reduce"]
+class _BucketEmbed(torch.autograd.Function):
+    """``F.embedding(index, table)`` with the backward on the bucket reduction (no sort, no reordered copy of the gradient)."""
+
+    @staticmethod
+    def forward(ctx, index, table):
+        ctx.save_for_backward(index)
+        ctx.buckets, ctx.dtype = table.shape[0], table.dtype
+        return torch.nn.functional.embedding(index, table)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        grad_table, _ = triton_bucket_reduce(grad_output, index, ctx.buckets)
+        return None, grad_table.to(ctx.dtype)
+
+
+def bucket_embed_op(index: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    """One row of ``table`` (at most 512 rows, 128 channels) per entry of ``index``; gradient to ``table`` only."""
+    return _BucketEmbed.apply(index, table)
+
+
+__all__ = ["bucket_embed_op", "relative_position_embed_op", "triton_bucket_reduce"]

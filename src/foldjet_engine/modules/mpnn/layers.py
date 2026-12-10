@@ -5,7 +5,7 @@ Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_
 
 from __future__ import annotations
 
-from typing import cast
+from typing import ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -58,10 +58,64 @@ class PackedEncoderProjection(BackendModule, nn.Linear):
         return F.linear(edge_features, self.weight[:, start:stop], self.bias)
 
 
-class PackedDecoderProjection(BackendModule, nn.Linear):
-    """Single packed ``[query, edge, sequence, neighbor]`` projection, applied by blocks under the decoding masks."""
+def _decoder_edge_inputs(
+    projection: "PackedDecoderProjection",
+    edge_states: torch.Tensor,
+    neighbor_indices: torch.Tensor,
+    future_mask: torch.Tensor,
+    past_mask: torch.Tensor,
+    *tensors: torch.Tensor,
+) -> str | None:
+    """Why the decoder-preactivation kernels (``kernels/mpnn_decoder_preact``) cannot take these inputs, or ``None``: CUDA bf16 contiguous
+    edge states ``[B, L, K, 128]`` with K <= 128 (48 neighbours, or L of a shorter chain), int64 contiguous neighbour indices of their
+    leading shape, constant masks with one value per edge,
+    node tensors ``[B, L, 128]`` on the same device, a packed weight of width 128 with bf16 (or, under bf16 autocast, fp32 / bf16) dtype."""
+    if not (edge_states.is_cuda and neighbor_indices.is_cuda and future_mask.is_cuda and past_mask.is_cuda):
+        return "the Triton kernels run on CUDA tensors only"
+    if edge_states.dtype is not torch.bfloat16 or edge_states.dim() != 4 or edge_states.shape[-1] != KERNEL_WIDTH:
+        return f"edge states {edge_states.dtype} {tuple(edge_states.shape)}: the decoder kernels take bf16 [B, L, K, {KERNEL_WIDTH}]"
+    if not 0 < edge_states.shape[-2] <= 128:
+        return f"{edge_states.shape[-2]} neighbours: the decoder kernels are built for 1 to 128"
+    if not edge_states.is_contiguous() or not 0 < edge_states.numel() <= _INT32_MAX:
+        return "the edge states must be contiguous, non-empty and within 32-bit offsets"
+    lead = tuple(edge_states.shape[:-1])
+    if neighbor_indices.dtype is not torch.long or tuple(neighbor_indices.shape) != lead or not neighbor_indices.is_contiguous():
+        return "the neighbour indices must be contiguous int64 of the edge states' leading shape"
+    for name, mask in (("future", future_mask), ("past", past_mask)):
+        if mask.numel() != edge_states.numel() // KERNEL_WIDTH or mask.requires_grad:
+            return f"the {name} mask must be a constant with one value per edge"
+        if mask.dtype is torch.float64:
+            return f"the {name} mask is float64: the decoder kernels read fp32 / bf16 / bool masks"
+    for t in tensors:
+        if t.device != edge_states.device or t.dim() != 3 or tuple(t.shape[:2]) != lead[:2] or t.shape[-1] != KERNEL_WIDTH:
+            return f"node tensor {tuple(t.shape)}: the decoder kernels take [B, L, {KERNEL_WIDTH}] matching the edge states"
+    weight = projection.weight
+    if tuple(weight.shape) != (KERNEL_WIDTH, 4 * KERNEL_WIDTH) or projection.bias is None:
+        return "the packed decoder projection must be [128, 512] with a bias (node / edge / hidden width 128)"
+    why = bf16_projection_unsupported(weight, projection.bias)
+    if why is not None:
+        return why
+    if torch.are_deterministic_algorithms_enabled() and torch.is_grad_enabled():
+        return "the decoder preactivation backward scatters with fp32 atomic adds (not deterministic)"
+    return None
 
-    backends = ("pytorch",)
+
+def _per_edge(mask: torch.Tensor) -> torch.Tensor:
+    """A mask ``[B, L, K(, 1)]`` as the flat per-edge weight vector the kernels read (fp32 / bf16 as is, anything else as fp32)."""
+    mask = mask.reshape(-1)
+    return mask if mask.dtype in {torch.float32, torch.bfloat16} else mask.to(torch.float32)
+
+
+class PackedDecoderProjection(BackendModule, nn.Linear):
+    """Single packed ``[query, edge, sequence, neighbor]`` projection, applied by blocks under the decoding masks.
+
+    ``"triton"``: the node-side blocks (query term with the bias, the sequence + current-node block, the encoder-node block; ``[B, L, 128]``,
+    computed in fp32 under autocast) stay GEMMs; everything edge-sized is ONE kernel (``kernels/mpnn_decoder_preact``): the neighbour gathers,
+    the mask-weighted sum and the edge-block GEMM, writing the bf16 preactivation (autograd backward: ``dE``, ``dW_edge``, the node-side
+    gradients by fp32 atomic scatter-adds, not deterministic). Range: :func:`_decoder_edge_inputs`.
+    """
+
+    backends = ("pytorch", "triton")
 
     def __init__(self, node_width: int, edge_width: int, hidden_width: int, *, backend: str = "pytorch") -> None:
         self.node_width = node_width
@@ -100,6 +154,66 @@ class PackedDecoderProjection(BackendModule, nn.Linear):
         encoder_neighbors = gather_neighbors(F.linear(encoder_nodes, neighbor_weight), neighbor_indices)
         future_compute = future_mask.to(encoder_neighbors.dtype)
         return output + past_compute * current_neighbors + future_compute * encoder_neighbors
+
+    def node_side(
+        self, query_nodes: torch.Tensor, sequence_features: torch.Tensor, encoder_nodes: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The three node-sized terms of the preactivation: ``q = W_q x + b``, ``S = W_seq s + W_nbr x`` (gathered under the past mask) and
+        ``enc = W_nbr x_enc`` (gathered under the future mask), each ``[B, L, 128]``; fp32 under autocast (fewer roundings than the
+        reference's per-block bf16 GEMMs), the node dtype otherwise."""
+        node_width, edge_width = self.node_width, self.edge_width
+        weight = self.weight
+        sequence_start = node_width + edge_width
+        sequence_stop = sequence_start + node_width
+        with torch.autocast("cuda", enabled=False):
+            dtype = torch.float32 if torch.is_autocast_enabled("cuda") else query_nodes.dtype
+            query = F.linear(query_nodes.to(dtype), weight[:, :node_width].to(dtype), self.bias.to(dtype))
+            both = torch.cat([sequence_features.to(dtype), query_nodes.to(dtype)], dim=-1)
+            both_weight = torch.cat([weight[:, sequence_start:sequence_stop], weight[:, sequence_stop:]], dim=1).to(dtype)
+            sequence = F.linear(both, both_weight)
+            encoder = F.linear(encoder_nodes.to(dtype), weight[:, sequence_stop:].to(dtype))
+        return query, sequence, encoder
+
+    def _supports_triton(
+        self,
+        query_nodes: torch.Tensor,
+        edge_features: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+    ) -> str | None:
+        return _decoder_edge_inputs(
+            self, edge_features, neighbor_indices, future_mask, past_mask, query_nodes, sequence_features, encoder_nodes
+        )
+
+    def _forward_triton(
+        self,
+        query_nodes: torch.Tensor,
+        edge_features: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        from foldjet_engine.kernels.mpnn_decoder_preact.triton import triton_decoder_preact
+
+        batch, length = query_nodes.shape[:2]
+        flat_indices = neighbor_indices if batch == 1 else _flat_neighbor_indices(neighbor_indices, batch, length)
+        query, sequence, encoder = self.node_side(query_nodes, sequence_features, encoder_nodes)
+        edge_start = self.node_width
+        return triton_decoder_preact(
+            edge_features,
+            query,
+            sequence,
+            encoder,
+            flat_indices,
+            self.weight[:, edge_start : edge_start + self.edge_width],
+            _per_edge(future_mask),
+            _per_edge(past_mask),
+        )
 
 
 class EdgeDropout(BackendModule, nn.Dropout):
@@ -392,9 +506,18 @@ class EdgeMessageUpdate(BackendModule, _MessageUpdate):
 
 
 class ResidualTransition(BackendModule):
-    """Position-wise feed-forward transition with residual normalization: ``norm(x + dropout(W_2 gelu(W_1 x + b_1) + b_2))``."""
+    """Position-wise feed-forward transition with residual normalization: ``norm(x + dropout(W_2 gelu(W_1 x + b_1) + b_2))``, times the
+    per-residue mask when ``row_mask`` is given.
 
-    backends = ("pytorch",)
+    ``"triton"`` (``kernels/mpnn_transition``): the whole expression in one kernel (both projections, the GELU, dropout, the residual,
+    the LayerNorm and the mask; the 512-wide hidden stays in registers), and in backward one kernel that recomputes the hidden. Dropout
+    draws from its own Philox stream (the ``mpnn_edge_tail`` convention: an explicit seed, the mask redrawn in backward). Range: CUDA
+    ``[..., width 128]`` fp32 or bf16 states, projections ``128 -> 512 -> 128`` and the norm affine fp32 or bf16, contiguous; the GEMMs
+    are bf16 with fp32 accumulation, so under bf16 autocast, or with bf16 states and bf16 parameters (not fp32 outside autocast).
+    """
+
+    backends = ("pytorch", "triton")
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1}
 
     def __init__(self, width: int, dropout: float, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -409,9 +532,60 @@ class ResidualTransition(BackendModule):
         nn.init.zeros_(self.output_projection.bias)
         self.set_backend(backend)
 
-    def _forward_pytorch(self, states: torch.Tensor) -> torch.Tensor:
+    def _forward_pytorch(self, states: torch.Tensor, row_mask: torch.Tensor | None = None) -> torch.Tensor:
         update = self.output_projection(self.activation(self.expand_projection(states)))
-        return self.norm(states + self.dropout(update))
+        output = self.norm(states + self.dropout(update))
+        if row_mask is None:
+            return output
+        return row_mask.unsqueeze(-1).to(output.dtype) * output
+
+    def _supports_triton(self, states: torch.Tensor, row_mask: torch.Tensor | None = None) -> str | None:
+        if states.device.type != "cuda":
+            return "the Triton kernels run on CUDA tensors only"
+        if states.dtype not in {torch.float32, torch.bfloat16}:
+            return f"states {states.dtype}: the transition kernel takes fp32 or bf16 states"
+        width = self.expand_projection.in_features
+        if width != KERNEL_WIDTH or self.expand_projection.out_features != 4 * KERNEL_WIDTH:
+            return f"width {width}: the transition kernel is built for 128 -> 512 -> 128"
+        if states.dim() < 2 or states.shape[-1] != KERNEL_WIDTH or states.numel() == 0 or states.numel() > _INT32_MAX:
+            return f"states {tuple(states.shape)}: the kernel is built for non-empty [..., {KERNEL_WIDTH}] within 32-bit offsets"
+        params = (
+            self.expand_projection.weight,
+            self.expand_projection.bias,
+            self.output_projection.weight,
+            self.output_projection.bias,
+            self.norm.weight,
+            self.norm.bias,
+        )
+        if any(p is None or p.device != states.device or p.dtype not in {torch.float32, torch.bfloat16} for p in params):
+            return "the transition kernel takes fp32 / bf16 parameters on the states' device"
+        if not all(p.is_contiguous() for p in params):
+            return "the transition parameters must be contiguous"
+        autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        if not autocast_bf16 and not (states.dtype is torch.bfloat16 and params[0].dtype is torch.bfloat16 and params[2].dtype is torch.bfloat16):
+            return "the transition kernel's GEMMs are bf16: run it under bf16 autocast or with bf16 states and bf16 projections"
+        if row_mask is not None and (tuple(row_mask.shape) != tuple(states.shape[:-1]) or row_mask.device != states.device or row_mask.requires_grad):
+            return "row_mask must be a constant [...] tensor of the states' leading shape on their device"
+        return None
+
+    def _forward_triton(self, states: torch.Tensor, row_mask: torch.Tensor | None = None) -> torch.Tensor:
+        from foldjet_engine.kernels.mpnn_transition.triton import residual_transition
+
+        autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        norm = self.norm
+        return residual_transition(
+            states,
+            self.expand_projection.weight,
+            self.expand_projection.bias,
+            self.output_projection.weight,
+            self.output_projection.bias,
+            norm.weight,
+            norm.bias,
+            eps=norm.eps,
+            probability=self.dropout.p if self.training else 0.0,
+            row_mask=row_mask,
+            out_dtype=torch.float32 if autocast_bf16 else states.dtype,
+        )
 
 
 class EncoderLayer(BackendModule):
@@ -422,8 +596,12 @@ class EncoderLayer(BackendModule):
     gather folded in, GELU, hidden projection, GELU, masked neighbour sum / K); the edge update on the fused edge-tail kernel
     (``kernels/mpnn_edge_tail``: the same projection, both MLP projections, dropout, residual, LayerNorm). The node-side blocks of the
     packed projections ([B, L, 128]) stay GEMMs; the output projection, residual norm and transition of the node message are the
-    reference statements. Train keeps the GEMM outputs for backward (``edge_tail_compute`` / ``triton_node_message_reduce_compute``), or
-    with ``replay_in_backward`` recomputes them (``triton_edge_tail_update`` / ``triton_node_message_reduce``); eval keeps nothing.
+    reference statements. Train keeps the GEMM outputs for backward (``edge_tail_compute`` / ``triton_node_message_reduce_compute``;
+    the former runs fused kernels, ``kernels/mpnn_edge_tail/triton/train_fused.py``, where the card's launch tables carry the row bucket), or
+    with ``replay_in_backward`` recomputes them (``triton_edge_tail_update`` / ``triton_node_message_reduce``). Evaluation under ``no_grad`` keeps nothing
+    and, on a card whose launch tables carry the kernel (the RTX 5090), runs the node message's output projection, residual norm and the transition
+    as one kernel and the edge update as ONE no-save kernel (``kernels/mpnn_edge_tail/triton/inference.py``: one edge-sized read and write instead of
+    the three saved-activation kernels' eight); other cards keep the saved-activation kernels.
     The fused edge tail draws its dropout from its own Philox stream and keeps the residual in bf16, the module's ``dropout`` / ``norm``
     contribute only their probability and parameters. Range (``_supports_triton``): bf16 CUDA edge states [B, L, K, 128] with K <= 128
     within 32-bit offsets, bf16 node states (fp32 under bf16 autocast), bf16 projection parameters (fp32 masters under bf16 autocast),
@@ -548,6 +726,102 @@ class EncoderLayer(BackendModule):
         neighbor = F.linear(node_states, weight[:, node_width + edge_width :])
         return query, neighbor, weight[:, node_width : node_width + edge_width]
 
+    def _inference_unsupported(self, node_states: torch.Tensor, residue_mask: torch.Tensor) -> str | None:
+        """Why the no-grad evaluation path (:meth:`_forward_triton_inference`) cannot take this layer, or ``None``: the node message's
+        output projection and norm run inside the transition kernel (one eps for both norms), whose own range applies to the states
+        (fp32 under bf16 autocast, as the layers after the first have them)."""
+        message, transition = self.node_message, self.node_transition
+        if message.norm.eps != transition.norm.eps or message.norm.weight is None or message.norm.bias is None:
+            return "the fused node update takes one norm eps and the message norm's affine"
+        out = message.output_projection
+        if tuple(out.weight.shape) != (KERNEL_WIDTH, KERNEL_WIDTH) or out.bias is None or not (out.weight.is_contiguous() and out.bias.is_contiguous()):
+            return "the message output projection must be a contiguous [128, 128] with a bias"
+        if not (message.norm.weight.is_contiguous() and message.norm.bias.is_contiguous()):
+            return "the message norm affine must be contiguous"
+        if message.norm.weight.dtype not in {torch.float32, torch.bfloat16} or message.norm.bias.dtype != message.norm.weight.dtype:
+            return "the message norm affine must be fp32 or bf16 of one dtype"
+        for projection in (message.input_projection, self.edge_message.input_projection):
+            if tuple(projection.weight.shape) != (KERNEL_WIDTH, 3 * KERNEL_WIDTH) or projection.bias is None or not projection.weight.is_contiguous():
+                return "the node-side projection kernel takes a contiguous packed [128, 384] weight with a bias"
+        autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        return transition._supports_triton(node_states.float() if autocast_bf16 else node_states, residue_mask)
+
+    @staticmethod
+    def _node_side_projection_inference(
+        projection: PackedEncoderProjection, node_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """:meth:`_node_side_projection` in ONE kernel (``kernels/mpnn_node_message/triton/projection.py``: both blocks, bf16 results as the autocast
+        ``F.linear`` pair gives them, no weight-cast kernels)."""
+        from foldjet_engine.kernels.mpnn_node_message.triton.projection import triton_node_projection
+
+        node_width, edge_width = projection.node_width, projection.edge_width
+        query, neighbor = triton_node_projection(
+            node_states.reshape(-1, node_width).contiguous(), projection.weight, projection.bias, node_width + edge_width
+        )
+        return query.view(node_states.shape), neighbor.view(node_states.shape), projection.weight[:, node_width : node_width + edge_width]
+
+    def _forward_triton_inference(
+        self,
+        node_states: torch.Tensor,
+        edge_states: torch.Tensor,
+        flat_indices: torch.Tensor,
+        residue_mask: torch.Tensor,
+        neighbor_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """No-grad evaluation: the node message's output projection, residual norm and the transition in ONE kernel (as the decoder layers
+        have it), and the edge update on the no-save one-kernel edge tail (``kernels/mpnn_edge_tail/triton/inference.py``)."""
+        from foldjet_engine.kernels.mpnn_edge_tail.triton.inference import triton_edge_tail_inference
+        from foldjet_engine.kernels.mpnn_node_message.triton import triton_node_message_reduce_compute
+        from foldjet_engine.kernels.mpnn_transition.triton import residual_transition
+
+        autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        message, transition = self.node_message, self.node_transition
+        query, neighbor, edge_weight = self._node_side_projection_inference(cast(PackedEncoderProjection, message.input_projection), node_states)
+        hidden = message.hidden_projection
+        reduced_hidden = triton_node_message_reduce_compute(
+            edge_states, query, neighbor, flat_indices, edge_weight, hidden.weight, hidden.bias, neighbor_mask, self.neighbor_scale
+        )
+        bias_scale = neighbor_mask.sum(dim=-1, keepdim=True) / self.neighbor_scale
+        norm = transition.norm
+        node_states = residual_transition(
+            node_states.float() if autocast_bf16 else node_states,  # the reference adds the fp32 update to the (bf16) zero node states
+            transition.expand_projection.weight,
+            transition.expand_projection.bias,
+            transition.output_projection.weight,
+            transition.output_projection.bias,
+            norm.weight,
+            norm.bias,
+            eps=norm.eps,
+            probability=0.0,
+            row_mask=residue_mask,
+            out_dtype=torch.float32 if autocast_bf16 else node_states.dtype,
+            message=reduced_hidden,
+            message_weight=message.output_projection.weight,
+            message_bias=message.output_projection.bias,
+            message_scale=bias_scale,
+            message_gamma=message.norm.weight,
+            message_beta=message.norm.bias,
+        )
+
+        query, neighbor, edge_weight = self._node_side_projection_inference(cast(PackedEncoderProjection, self.edge_message.input_projection), node_states)
+        edge_message = self.edge_message
+        width = edge_states.shape[-1]
+        edge_states = triton_edge_tail_inference(
+            edge_states.reshape(-1, width),
+            query.reshape(-1, width),
+            neighbor.reshape(-1, width),
+            flat_indices.reshape(-1),
+            edge_weight,
+            edge_message.hidden_projection.weight,
+            edge_message.hidden_projection.bias,
+            edge_message.output_projection.weight,
+            edge_message.output_projection.bias,
+            edge_message.norm.weight,
+            edge_message.norm.bias,
+            edge_message.norm.eps,
+        ).reshape(edge_states.shape)
+        return node_states, edge_states
+
     def _forward_triton(
         self,
         node_states: torch.Tensor,
@@ -562,6 +836,7 @@ class EncoderLayer(BackendModule):
             return self._forward_pytorch(node_states, edge_states, neighbor_indices, residue_mask, neighbor_mask, zero_nodes=zero_nodes)
         from foldjet_engine.kernels.mpnn_edge_tail.triton import triton_edge_tail_update
         from foldjet_engine.kernels.mpnn_edge_tail.triton.compute import edge_tail_compute
+        from foldjet_engine.kernels.mpnn_edge_tail.triton.inference import tuned_for_this_card
         from foldjet_engine.kernels.mpnn_node_message.triton import (
             triton_node_message_reduce,
             triton_node_message_reduce_compute,
@@ -570,19 +845,25 @@ class EncoderLayer(BackendModule):
         batch, length = node_states.shape[:2]
         flat_indices = neighbor_indices if batch == 1 else _flat_neighbor_indices(neighbor_indices, batch, length)
 
+        if not torch.is_grad_enabled() and not self.training and tuned_for_this_card() and self._inference_unsupported(node_states, residue_mask) is None:
+            return self._forward_triton_inference(node_states, edge_states, flat_indices, residue_mask, neighbor_mask)
+
         # The node message. A zero node state needs no special case here: its query block reduces to the bias, its neighbour block to zero.
         query, neighbor, edge_weight = self._node_side_projection(
             cast(PackedEncoderProjection, self.node_message.input_projection), node_states
         )
         hidden = self.node_message.hidden_projection
-        node_reduce = triton_node_message_reduce if self.replay_in_backward else triton_node_message_reduce_compute
-        reduced_hidden = node_reduce(
+        message_arguments = (
             edge_states, query, neighbor, flat_indices, edge_weight, hidden.weight, hidden.bias, neighbor_mask, self.neighbor_scale
-        )
+        )  # fmt: skip
+        if self.replay_in_backward:
+            reduced_hidden = triton_node_message_reduce(*message_arguments)
+        else:
+            # the edge update reads the edge states through this handle: its edge gradient returns to the node message's backward
+            reduced_hidden, edge_states = triton_node_message_reduce_compute(*message_arguments, pass_edge_states=True)
         bias_scale = neighbor_mask.sum(dim=-1, keepdim=True) / self.neighbor_scale
         node_states = self.node_message.apply_reduced_hidden(node_states, reduced_hidden, bias_scale)
-        node_states = self.node_transition(node_states)
-        node_states = residue_mask.unsqueeze(-1).to(node_states.dtype) * node_states
+        node_states = self.node_transition(node_states, residue_mask)
 
         # The edge update: projection, both MLP projections, dropout, residual and LayerNorm in one kernel.
         query, neighbor, edge_weight = self._node_side_projection(
@@ -668,8 +949,7 @@ class EncoderLayer(BackendModule):
         )
         bias_scale = neighbor_mask.sum(dim=-1, keepdim=True) / self.neighbor_scale
         node_states = self.node_message.apply_reduced_hidden(node_states, reduced_hidden, bias_scale)
-        node_states = self.node_transition(node_states)
-        node_states = residue_mask.unsqueeze(-1).to(node_states.dtype) * node_states
+        node_states = self.node_transition(node_states, residue_mask)
 
         query, neighbor, edge_weight = self._node_side_projection(
             cast(PackedEncoderProjection, self.edge_message.input_projection), node_states
@@ -718,8 +998,7 @@ class EncoderLayer(BackendModule):
         else:
             preactivation = input_projection(node_states, edge_states, node_states, neighbor_indices)
         node_states = self.node_message(node_states, preactivation, neighbor_mask, self.neighbor_scale)
-        node_states = self.node_transition(node_states)
-        node_states = residue_mask.unsqueeze(-1).to(node_states.dtype) * node_states
+        node_states = self.node_transition(node_states, residue_mask)
 
         edge_projection = cast(PackedEncoderProjection, self.edge_message.input_projection)
         edge_preactivation = edge_projection(node_states, edge_states, node_states, neighbor_indices)
@@ -728,9 +1007,22 @@ class EncoderLayer(BackendModule):
 
 
 class DecoderLayer(BackendModule):
-    """Teacher-forced node update for one MPNN decoder layer."""
+    """Teacher-forced node update for one MPNN decoder layer.
 
-    backends = ("pytorch",)
+    ``"triton"``, training and evaluation alike: the decoder message (``kernels/mpnn_decoder_preact/triton/message``: the node-side blocks of
+    the packed projection in one kernel; then ONE kernel from the encoder edge states to the reduced hidden features -- gathers,
+    mask-weighted sum, edge GEMM, GELU, hidden projection, GELU, masked neighbour sum, nothing edge-sized written or saved; its backward
+    recomputes), then the message's output projection, dropout, residual norm, the transition and the residue mask as ONE kernel
+    (``kernels/mpnn_transition`` with its update prologue). The child modules only hold the parameters (their forwards are not called).
+    ``pass_edge_states`` (every backend): return ``(node_states, edges)``, the edge states for the next layer, which reads the same tensor. On
+    ``"triton"`` that handle returns the next layer's edge gradient to this layer's backward, where the one-kernel backward adds it in its own
+    pass; on ``"pytorch"`` it is the input tensor.
+    Dropout draws from the kernels' Philox stream. Range: :func:`_decoder_edge_inputs`, the hidden and output projections [128, 128] with a
+    bias, and :class:`ResidualTransition`'s range.
+    """
+
+    backends = ("pytorch", "triton")
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 3}
 
     def __init__(
         self,
@@ -766,11 +1058,112 @@ class DecoderLayer(BackendModule):
         past_mask: torch.Tensor,
         residue_mask: torch.Tensor,
         edge_mask: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        pass_edge_states: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         input_projection = cast(PackedDecoderProjection, self.node_message.input_projection)
         preactivation = input_projection(
             node_states, edge_states, sequence_features, encoder_nodes, neighbor_indices, future_mask, past_mask
         )
         node_states = self.node_message(node_states, preactivation, edge_mask, self.neighbor_scale)
-        node_states = self.node_transition(node_states)
-        return residue_mask.unsqueeze(-1).to(node_states.dtype) * node_states
+        node_states = self.node_transition(node_states, residue_mask)
+        return (node_states, edge_states) if pass_edge_states else node_states
+
+    def _supports_triton(
+        self,
+        node_states: torch.Tensor,
+        edge_states: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+        residue_mask: torch.Tensor,
+        edge_mask: torch.Tensor,
+        *,
+        pass_edge_states: bool = False,
+    ) -> str | None:
+        projection = cast(PackedDecoderProjection, self.node_message.input_projection)
+        why = _decoder_edge_inputs(
+            projection, edge_states, neighbor_indices, future_mask, past_mask, node_states, sequence_features, encoder_nodes
+        )
+        if why is not None:
+            return why
+        if edge_mask.numel() != edge_states.numel() // KERNEL_WIDTH or edge_mask.requires_grad or edge_mask.device != edge_states.device:
+            return "edge_mask must be a constant with one value per edge on the edge states' device"
+        proj = self.node_message.hidden_projection
+        if tuple(proj.weight.shape) != (KERNEL_WIDTH, KERNEL_WIDTH) or proj.bias is None:
+            return "the hidden projection must be [128, 128] with a bias"
+        why = self.node_transition._supports_triton(node_states, residue_mask)
+        if why is not None:
+            return why
+        out, norm = self.node_message.output_projection, self.node_message.norm
+        if tuple(out.weight.shape) != (KERNEL_WIDTH, KERNEL_WIDTH) or out.bias is None or norm.weight is None or norm.bias is None:
+            return "the message output projection must be [128, 128] with a bias, its norm affine"
+        if norm.eps != self.node_transition.norm.eps or self.node_message.dropout.p != self.node_transition.dropout.p:
+            return "the fused node update takes one norm eps and one dropout probability for the message and the transition"
+        if not all(p.is_contiguous() and p.device == node_states.device for p in (out.weight, out.bias, norm.weight, norm.bias)):
+            return "the message output projection and norm parameters must be contiguous on the states' device"
+        return bf16_projection_unsupported(proj.weight, proj.bias, projection.weight, projection.bias, out.weight, out.bias)
+
+    def _forward_triton(
+        self,
+        node_states: torch.Tensor,
+        edge_states: torch.Tensor,
+        sequence_features: torch.Tensor,
+        encoder_nodes: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+        residue_mask: torch.Tensor,
+        edge_mask: torch.Tensor,
+        *,
+        pass_edge_states: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        from foldjet_engine.kernels.mpnn_decoder_preact.triton import decoder_message
+        from foldjet_engine.kernels.mpnn_transition.triton import residual_transition
+
+        message, transition = self.node_message, self.node_transition
+        projection = cast(PackedDecoderProjection, message.input_projection)
+        hidden = message.hidden_projection
+        batch, length = node_states.shape[:2]
+        flat_indices = neighbor_indices if batch == 1 else _flat_neighbor_indices(neighbor_indices, batch, length)
+        reduced, bias_scale, *handle = decoder_message(
+            node_states.contiguous(),
+            edge_states,
+            sequence_features.contiguous(),
+            encoder_nodes.contiguous(),
+            flat_indices,
+            projection.weight,
+            projection.bias,
+            _per_edge(future_mask),
+            _per_edge(past_mask),
+            hidden.weight,
+            hidden.bias,
+            _per_edge(edge_mask),
+            self.neighbor_scale,
+            pass_edge_states=pass_edge_states,
+        )
+        # the message's output projection, dropout, residual and norm, then the transition and the residue mask: one kernel
+        autocast_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        norm = transition.norm
+        node_states = residual_transition(
+            node_states,
+            transition.expand_projection.weight,
+            transition.expand_projection.bias,
+            transition.output_projection.weight,
+            transition.output_projection.bias,
+            norm.weight,
+            norm.bias,
+            eps=norm.eps,
+            probability=transition.dropout.p if transition.training else 0.0,
+            row_mask=residue_mask,
+            out_dtype=torch.float32 if autocast_bf16 else node_states.dtype,
+            message=reduced,
+            message_weight=message.output_projection.weight,
+            message_bias=message.output_projection.bias,
+            message_scale=bias_scale,
+            message_gamma=message.norm.weight,
+            message_beta=message.norm.bias,
+        )
+        return (node_states, handle[0]) if pass_edge_states else node_states

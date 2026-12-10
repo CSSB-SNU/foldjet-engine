@@ -11,11 +11,11 @@ from typing import ClassVar
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from foldjet_engine.modules.mpnn._functional import lecun_normal_
 from foldjet_engine.modules.mpnn.features import BackboneFeatures
+from foldjet_engine.modules.mpnn.glue import EdgeInputProjection, OutputProjection
 from foldjet_engine.modules.mpnn.layers import DecoderLayer, EncoderLayer
 from foldjet_engine.modules.primitives import BackendModule, key_mask, random_input
 
@@ -82,6 +82,8 @@ class ProteinMPNNConfig:
     encoder_depth: int = 3
     decoder_depth: int = 3
     k_neighbors: int = 32
+    #: Divisor of the neighbour message sum; ``None`` divides by ``k_neighbors``. The released dauparas weights need 30.
+    neighbor_scale: int | None = None
     coordinate_noise: float = 0.5
     dropout: float = 0.1
     #: The `"triton"` backend: the encoder layers run the fused node-message and edge-tail kernels (the unfused children otherwise).
@@ -103,6 +105,8 @@ class ProteinMPNNConfig:
         invalid = {name: value for name, value in positive.items() if value <= 0}
         if invalid:
             raise ValueError(f"ProteinMPNN dimensions must be positive: {invalid}")
+        if self.neighbor_scale is not None and self.neighbor_scale <= 0:
+            raise ValueError("neighbor_scale must be positive")
         if self.coordinate_noise < 0:
             raise ValueError("coordinate_noise must be non-negative")
         if not 0 <= self.dropout < 1:
@@ -137,7 +141,7 @@ class MPNNEncoder(BackendModule):
                     config.edge_width,
                     config.hidden_width,
                     config.dropout,
-                    config.k_neighbors,
+                    config.neighbor_scale or config.k_neighbors,
                     fused=config.fused_encoder,
                     replay_in_backward=config.replay_in_backward,
                 )
@@ -179,9 +183,13 @@ class MPNNEncoder(BackendModule):
 
 
 class MPNNDecoder(BackendModule):
-    """Stack of teacher-forced decoder layers."""
+    """Stack of teacher-forced decoder layers.
 
-    backends = ("pytorch",)
+    ``"triton"``: the composition with the layers on their own ``"triton"`` backend (:class:`~foldjet_engine.modules.mpnn.layers.DecoderLayer`);
+    the stack adds no statement of its own (the one edge-state cast to the autocast dtype is shared by the layers).
+    """
+
+    backends = ("pytorch", "triton")
 
     def __init__(self, config: ProteinMPNNConfig, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -192,7 +200,7 @@ class MPNNDecoder(BackendModule):
                     config.edge_width,
                     config.hidden_width,
                     config.dropout,
-                    config.k_neighbors,
+                    config.neighbor_scale or config.k_neighbors,
                     replay_in_backward=config.replay_in_backward,
                 )
                 for _ in range(config.decoder_depth)
@@ -234,24 +242,40 @@ class MPNNDecoder(BackendModule):
                 residue_mask,
                 edge_mask,
             )
-            node_states = torch.utils.checkpoint.checkpoint(layer, *args, use_reentrant=False) if checkpoint_layers else layer(*args)
+            # On "triton" each layer hands the edge states on, so the next layer's edge gradient is added inside this layer's backward.
+            chained = {"pass_edge_states": True} if layer.backend == "triton" else {}
+            result = (
+                torch.utils.checkpoint.checkpoint(layer, *args, use_reentrant=False, **chained)
+                if checkpoint_layers
+                else layer(*args, **chained)
+            )
+            if chained:
+                node_states, edge_states = result
+            else:
+                node_states = result
         return node_states
+
+    def _forward_triton(self, *args, **kwargs) -> torch.Tensor:
+        return self._forward_pytorch(*args, **kwargs)  # the composition; the layers run their "triton" backends
 
 
 class ProteinMPNN(BackendModule):
     """ProteinMPNN preserving the frozen reference mathematics.
 
     No ``"anthropic"`` backend: the release's proteinmpnn/ kit binds no kernel for the model's math (it drives the stock dauparas package in
-    fp32 under no_grad, neighbour scale 30 where this module divides by ``k_neighbors``; its one Triton kernel is the sampler's multinomial
+    fp32 under no_grad, neighbour scale 30: ``config.neighbor_scale=30`` here; its one Triton kernel is the sampler's multinomial
     draw), and cuEquivariance has no message-passing op.
 
     ``"triton"``: the composition with every child that has a ``"triton"`` backend set to it. Features: the relative-position embedding
     (:class:`~foldjet_engine.modules.mpnn.features.RelativePositionEmbedding`, its bucket-reduction backward). Encoder layers
     (:class:`~foldjet_engine.modules.mpnn.layers.EncoderLayer`): the fused node-message and edge-tail kernels (``config.fused_encoder``,
     the default), or the unfused children -- the node message on the message-reduction kernels, the edge message on the edge-MLP kernels
-    with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: the node messages on the message-reduction kernels.
-    ``config.replay_in_backward`` picks the recompute kernels over the saved-activation ones in training. Packed projections,
-    transitions, the other norms and the output projection are the PyTorch statements. Each child states its range (bf16, widths 128,
+    with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: one fused message kernel family per
+    layer and the message update fused with the transition (``kernels/mpnn_decoder_preact``, ``kernels/mpnn_transition``); the decoding
+    masks and the sequence embedding's backward are kernels too.
+    ``config.replay_in_backward`` picks the recompute kernels over the saved-activation ones in training. The residual transitions (with the residue mask: one fused kernel each,
+    ``kernels/mpnn_transition``), the edge input projection with its mask (``kernels/mpnn_edge_input``) and the output projection with its
+    log-softmax (``kernels/mpnn_output``) run Triton kernels; the packed projections and the other norms are the PyTorch statements. Each child states its range (bf16, widths 128,
     48 neighbours) and raises ``BackendUnsupported`` outside it.
 
     ``"cuda"`` (A100; RTX 5090 and B200 as sm_120a / sm_100a builds of the same sources): the same composition with the children's
@@ -263,6 +287,7 @@ class ProteinMPNN(BackendModule):
     # history: docs/version_history/modules.mpnn.module.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
+        "triton": 6,
         "cuda:5090_sm120": 1,
         "cuda:b200_sm100": 1,
     }
@@ -277,11 +302,11 @@ class ProteinMPNN(BackendModule):
         self.backbone_features = BackboneFeatures(
             config.edge_width, k_neighbors=config.k_neighbors, coordinate_noise=config.coordinate_noise
         )
-        self.edge_input_projection = nn.Linear(config.edge_width, config.edge_width, bias=True)
+        self.edge_input_projection = EdgeInputProjection(config.edge_width, config.edge_width, bias=True)
         self.sequence_embedding = nn.Embedding(config.sequence_vocabulary, config.node_width)
         self.encoder = MPNNEncoder(config)
         self.decoder = MPNNDecoder(config)
-        self.output_projection = nn.Linear(config.node_width, config.output_vocabulary, bias=True)
+        self.output_projection = OutputProjection(config.node_width, config.output_vocabulary, bias=True)
 
         lecun_normal_(self.edge_input_projection)
         lecun_normal_(self.sequence_embedding)
@@ -331,8 +356,7 @@ class ProteinMPNN(BackendModule):
         """Encode geometry once for reuse across parallel sequence scores."""
         batch, length = backbone.shape[:2]
         graph = self.backbone_features(backbone, residue_mask, residue_index, chain_index, segment_lengths)
-        edge_states = self.edge_input_projection(graph.edge_features)
-        edge_states = torch.where(graph.edge_mask.bool().unsqueeze(-1), edge_states, torch.zeros_like(edge_states))
+        edge_states = self.edge_input_projection(graph.edge_features, graph.edge_mask)
         node_states = edge_states.new_zeros((batch, length, self.config.node_width))
         training_messages = self.training and torch.is_grad_enabled()
         node_states, edge_states = self.encoder(
@@ -355,6 +379,49 @@ class ProteinMPNN(BackendModule):
             _training_messages=training_messages,
         )
 
+    def _sequence_features(self, sequence: torch.Tensor) -> torch.Tensor:
+        weight = self.sequence_embedding.weight
+        if self.backend != "triton" or not sequence.is_cuda or sequence.numel() == 0 or weight.shape[0] > 512 or weight.shape[1] > 128:
+            return self.sequence_embedding(sequence)
+        from foldjet_engine.kernels.mpnn_relative_position.triton import bucket_embed_op
+
+        return bucket_embed_op(sequence.contiguous(), weight)
+
+    def _decoding_masks(
+        self,
+        encoded: EncodedMPNN,
+        decoding_order: torch.Tensor,
+        patch_index: torch.Tensor,
+        fixed_decoding_order_length: int | torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        neighbor_indices, edge_mask = encoded.neighbor_indices, encoded.edge_mask
+        batch = decoding_order.shape[0]
+        if (
+            self.backend != "triton"
+            or not neighbor_indices.is_cuda
+            or edge_mask.shape != neighbor_indices.shape
+            or decoding_order.shape != patch_index.shape
+            or decoding_order.dtype != torch.int64
+            or patch_index.dtype != torch.int64
+        ):
+            return build_decoding_masks(
+                neighbor_indices, encoded.residue_mask, decoding_order, patch_index, fixed_decoding_order_length, edge_mask
+            )
+        from foldjet_engine.kernels.mpnn_decoder_preact.triton import decoding_masks_op
+
+        if isinstance(fixed_decoding_order_length, torch.Tensor):
+            fixed = fixed_decoding_order_length.to(device=neighbor_indices.device, dtype=torch.int64)
+            if fixed.ndim == 0:
+                fixed = fixed.expand(batch)
+            if fixed.shape != (batch,):
+                raise ValueError("fixed_decoding_order_length must be a scalar or have shape [batch]")
+            fixed = fixed.contiguous()
+        else:
+            fixed = torch.full((batch,), int(fixed_decoding_order_length), device=neighbor_indices.device, dtype=torch.int64)
+        return decoding_masks_op(
+            neighbor_indices.contiguous(), edge_mask.contiguous(), decoding_order.contiguous(), patch_index.contiguous(), fixed
+        )
+
     def score_sequence(
         self,
         encoded: EncodedMPNN,
@@ -374,10 +441,8 @@ class ProteinMPNN(BackendModule):
             raise ValueError("encoded backbone was created in a different model mode")
 
         edge_mask = encoded.edge_mask
-        sequence_features = self.sequence_embedding(sequence)
-        future_mask, past_mask = build_decoding_masks(
-            encoded.neighbor_indices, encoded.residue_mask, decoding_order, patch_index, fixed_decoding_order_length, edge_mask
-        )
+        sequence_features = self._sequence_features(sequence)
+        future_mask, past_mask = self._decoding_masks(encoded, decoding_order, patch_index, fixed_decoding_order_length)
         node_states = self.decoder(
             encoded.node_states,
             encoded.edge_states,
@@ -389,10 +454,7 @@ class ProteinMPNN(BackendModule):
             edge_mask,
             checkpoint_layers=checkpoint_layers,
         )
-        logits = self.output_projection(node_states)
-        if return_log_prob:
-            return F.log_softmax(logits, dim=-1)
-        return logits.permute(0, 2, 1)
+        return self.output_projection(node_states, return_log_prob)
 
     def _forward_pytorch(
         self,

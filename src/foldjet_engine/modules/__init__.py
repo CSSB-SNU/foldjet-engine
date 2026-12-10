@@ -19,6 +19,7 @@ One file per op family; a folder only where a family needs several files:
     dit_stack.py   TokenDiTStack / AtomDiTStack (n blocks of one model, run in order), from_shared_pair (a released stack's shared pair
                    norm)
     residual.py    ParallelResidual / parallel_residual (the fused residual add of parallel branches: x + sum_i (y_i - x))
+    rfd4.py        RFD4Trunk, RFD4AttentionBlock, RFD4PairUpdate (RFD4-Proteina's flow-model trunk, upstream parameter names)
     embedder.py    InputFeatureEmbedder
     smooth_lddt.py SmoothLddtLoss (the diffusion loss, AF3 Algorithm 27)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
@@ -59,6 +60,7 @@ from foldjet_engine.modules.pair_embed import PairEmbedAdaLN, PairEmbedCA, PairE
 from foldjet_engine.modules.pairformer import Pairformer, PairformerBlock, PairformerConfig
 from foldjet_engine.modules.primitives import BackendModule, BackendUnsupported, Dropout, Linear, MasterWeights, MPLinear
 from foldjet_engine.modules.residual import ParallelResidual, parallel_residual
+from foldjet_engine.modules.rfd4 import RFD4AttentionBlock, RFD4PairUpdate, RFD4Trunk, RFD4TrunkConfig, load_rfd4_trunk_state_dict
 from foldjet_engine.modules.sampler_ops import AlignEuler, AugmentNoise, PoolAtoms
 from foldjet_engine.modules.smooth_lddt import SmoothLddtLoss
 from foldjet_engine.modules.token_dit import (
@@ -127,6 +129,10 @@ __all__ = [
     "PairformerConfig",
     "ParallelResidual",
     "PoolAtoms",
+    "RFD4AttentionBlock",
+    "RFD4PairUpdate",
+    "RFD4Trunk",
+    "RFD4TrunkConfig",
     "RMSNorm",
     "SWA3DRoPEAttention",
     "SWAAtomTransformer",
@@ -153,5 +159,6 @@ __all__ = [
     "apply_init",
     "describe_init",
     "from_shared_pair",
+    "load_rfd4_trunk_state_dict",
     "parallel_residual",
 ]

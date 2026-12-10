@@ -94,6 +94,22 @@ def static_inputs(on: bool = True):
         set_static_inputs(prev)
 
 
+_MUTABLE = [False]
+
+
+@contextlib.contextmanager
+def mutable_weights(on: bool = True):
+    """Within the block, a capture is never served the eager forms that ``capture_reads_eager`` holds for good: they are built inside the graph
+    and every replay casts the weights as they are then. For the graph of a training step, whose optimizer changes the weights between replays
+    (its recycles without grad would otherwise read the forms of capture time). Not with ``static_weights()``, which says the opposite."""
+    prev = _MUTABLE[0]
+    _MUTABLE[0] = on
+    try:
+        yield
+    finally:
+        _MUTABLE[0] = prev
+
+
 @contextlib.contextmanager
 def static_weights(on: bool = True):
     """Within the block, weight-pack caches ignore the capture scope (see the module docstring). Inference graphs only."""
@@ -191,7 +207,7 @@ def lookup(store: dict, key, build, limit: int = 64, capture_reads_eager: bool =
     """``build()``, cached in ``store`` under ``key`` within the current scope (see the module docstring). ``capture_reads_eager``: with grad
     off a capture is served the eager entry its warm-up made, without ``static_weights()`` (the contract of ``param_forms(capture_reads_eager=True)``:
     for forms of an inference-only route; the entry is held for good). Without an eager entry, or with grad on, the scoped rule above."""
-    if capture_reads_eager and not torch.is_grad_enabled() and _graph_capture_id() is not None:
+    if capture_reads_eager and not _MUTABLE[0] and not torch.is_grad_enabled() and _graph_capture_id() is not None:
         eager = store.get((None, key))
         if eager is not None:
             _HELD_BY_CAPTURES[id(eager)] = eager
@@ -469,7 +485,7 @@ def param_forms(tag, params, build, *, inputs_scope: bool = False, capture_reads
         key = (tag, tuple((p.data_ptr(), p._version, p.dtype, tuple(p.shape)) for p in params))
     except RuntimeError:
         return build()
-    if capture_reads_eager and _graph_capture_id() is not None:
+    if capture_reads_eager and not _MUTABLE[0] and _graph_capture_id() is not None:
         eager = _FORMS.get((None, key))
         if eager is not None and all(r() is p for r, p in zip(eager[0], params, strict=True)):
             _HELD_BY_CAPTURES[id(eager[1])] = eager[1]  # the graph reads it from now on: never freed under it

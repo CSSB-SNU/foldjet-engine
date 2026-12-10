@@ -76,6 +76,7 @@ import triton.language as tl
 #: disabled, which is every inference launch and every training launch at p=0.
 from ..._tiles import tile_grid, tile_order
 from ..._compile import opaque
+from . import train_fused
 from .main import _shape_key
 
 
@@ -703,6 +704,11 @@ def _launch_forward(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns ``out`` and the four tensors backward reads back, in that order."""
     rows, width = edge.shape
+    if train_fused.enabled(rows, _neighbors_of(rows, query.shape[0]), edge.device):
+        return train_fused.forward(
+            edge, query, table, index, w1, w2, b2, w3, b3, gamma, beta, seed, eps, dropout_probability,
+            _neighbors_of(rows, query.shape[0]),
+        )  # fmt: skip
     dropout = dropout_probability > 0.0
     empty = lambda: torch.empty_like(edge)
     out, preactivation, activated = empty(), empty(), empty()
@@ -862,6 +868,11 @@ def _launch_backward(
 ]:
     """The ten gradients of :data:`_GRADIENTS`, in that order."""
     rows, width = edge.shape
+    if train_fused.enabled(rows, _neighbors_of(rows, nodes), edge.device):
+        return train_fused.backward(
+            grad_out, preactivation, hidden, values, keep, edge, index, w1, w2, w3, gamma, nodes, eps, dropout_probability,
+            _neighbors_of(rows, nodes),
+        )  # fmt: skip
     dropout = dropout_probability > 0.0
     scale = 1.0 / (1.0 - dropout_probability) if dropout else 1.0
     empty = lambda: torch.empty_like(edge)
