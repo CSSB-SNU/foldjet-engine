@@ -50,3 +50,8 @@ Each entry: `- **N** (date): text`.
 
 - **4** (2026-12-08): training: the atom-pair feature backward is two kernels (the `[128, 128]` weight gradient apart: together they spill).
   RTX 5090, the kernel pair alone, 1e4 - 6e6 pair rows: 0.80 - 0.87 of the one-kernel time.
+
+- **5** (2026-12-10): the ligand-layer message kernels use the `tanh.approx` GELU in forward and backward (RTX A5000: forward -24 %,
+  error against fp64 unchanged). Opt-in `FOLDJET_LIGAND_SAVE=1|auto` (default off): the forward keeps `pre` / `projected` and the
+  backward does not recompute them (6,000-token training step on an A5000: 133 -> 122 ms, 4.9 -> 8.0 GiB). RTX A5000 launch tables of
+  the `mpnn_*` families re-tuned for the training cases (264 keys; 10,000-token step 301 -> 241 ms).
