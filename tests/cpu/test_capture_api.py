@@ -228,10 +228,12 @@ def test_public_names():
     assert capture.static_inputs is _capture.static_inputs
     assert capture.clear_weight_caches is _capture.clear_weight_caches
     assert capture.refresh_static_inputs is _capture.refresh_static_inputs
+    assert capture.mutable_weights is _capture.mutable_weights
     assert set(capture.__all__) == {
         "StaleStaticInputs",
         "StaticTables",
         "clear_weight_caches",
+        "mutable_weights",
         "refresh_static_inputs",
         "release_static_inputs",
         "signature",
