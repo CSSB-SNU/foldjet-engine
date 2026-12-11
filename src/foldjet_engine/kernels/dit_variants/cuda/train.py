@@ -819,21 +819,40 @@ def _atom_tables(blk, c):
     return torch.cat([p.to(dt) for p in parts], dim=-1).contiguous()
 
 
-def atom_stack_train(stack, single, cond, pair, mask, uid):
-    """The atom stack's forward under autograd on the H100 training kernels: x [A, N, 128] -> [A, N, 128]."""
-    blocks = list(stack.blocks)
-    a, n, d = single.shape
-    if cond.ndim == 3:  # one conditioning per sample (A100): per-row tables [A N, 8 d], which the row kernels index by row
-        cond = cond.reshape(a * n, cond.shape[-1])
+#: The inference path's per-item tables (``_capture.hoisted_table``): per stack, the window geometry and every block's pair biases (from the
+#: trunked pair, the key mask and the conformer ids); per block, the AdaLN tables (from the conditioning). A sampler's steps read the same
+#: pair and conditioning, so these are made once per fold instead of at every step (FoldJet A100 OpenFold3 5I28 x4: 9,600 table GEMMs, 3,600
+#: fp32 LayerNorms and ~31,000 casts per seed's sampling).
+_INFER_TABLES: dict = {}
+
+
+def _wkey(*params) -> tuple:
+    """The weights a table is made from, for its key: address, in-place version, dtype."""
+    return tuple((p.data_ptr(), p._version, p.dtype) for p in params)
+
+
+def _tkey(t) -> tuple | None:
+    return None if t is None else (t.data_ptr(), t._version, tuple(t.shape), t.dtype)
+
+
+def _autocast_build(fn):
+    """``fn`` run under the autocast of the call that made the entry: a refresh (``refresh_static_inputs``) calls the build outside it, and the
+    rebuilt table must have the captured one's dtype."""
+    on, dt = torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda")
+
+    def build():
+        with torch.no_grad(), torch.autocast("cuda", enabled=on, dtype=dt):
+            return fn()
+
+    return build
+
+
+def _geometry(stack, z, n, mask, uid, slide, core):
+    """The window geometry of a call (``kmask``, the uid ``same`` mask, the edge windows ``widx`` / ``keys`` / ``valid``, the tail ``tinfo``) from
+    the key mask and the conformer ids: the same for every step of a fold."""
     nwin = n // ATOM_WQ
-    dev = single.device
+    dev = z.device
     kmask = torch.ones(n, dtype=torch.bool, device=dev) if mask is None else mask.bool()
-    slide = stack.key_window in ("slide", "slide_qblock")
-    # B200: the tcgen05 window attention / pair bias (``_b200_core``) for the slid window (its edge windows inside the attention launches:
-    # 1.2 - 1.5 x the sm_80 core with edge.cu) and for training; a "pad" inference call keeps the sm_80 core (level or up to 4 % faster
-    # there,
-    # Boltz-2 / Chai-1 / RoseTTAFold3 S 1 / S 5 eval)
-    core = _b200_core(single, stack.key_window, n) and (stack.key_window == "slide" or torch.is_grad_enabled())
     j = torch.arange(ATOM_WK, device=dev)
     # the clipped window's key of slot j: 32 w - 48 + j (outside [0, N): -inf already); a padding query keeps its keys
     same = None
@@ -863,15 +882,25 @@ def atom_stack_train(stack, single, cond, pair, mask, uid):
         # the tail: every query window past the last real one reads the same 128 keys ([t0, s, n_real] on the device: the tail_info kernel
         # of
         # this sm_80 build; local_dit_h100.tail_info documents it)
-        tinfo = _edge(single).tail_info(kmask.contiguous(), n, stack.key_window == "slide_qblock", single)
-    z = pair.contiguous()
-    x = single.reshape(a * n, d).contiguous()
-    empty = single.new_empty(0, dtype=torch.float32)
+        tinfo = _edge(z).tail_info(kmask.contiguous(), n, stack.key_window == "slide_qblock", z)
     if core:  # the key mask the tcgen05 kernels read (in the ``widx`` slot: the B200 core has no edge windows); none: every key valid
-        widx = kmask.contiguous() if mask is not None else empty
+        widx = kmask.contiguous() if mask is not None else z.new_empty(0, dtype=torch.float32)
+    return kmask, same, widx, keys, valid, tinfo
+
+
+def _pair_norm_bias(stack, i, blk):
+    norm = blk.pair_norm if stack.per_block_pair_norm else stack.pair_norm
+    wb = blk.to_pair_bias.weight if stack.per_block_pair_norm else stack.to_pair_bias.weight[ATOM_H * i : ATOM_H * (i + 1)]
+    return norm, wb
+
+
+def _block_biases(stack, blocks, z, n, geo, slide, core):
+    """Every block's (main window bias ``bias2``, edge window bias, tail bias) from the trunked pair z and the geometry ``geo``."""
+    kmask, same, widx, _keys, valid, tinfo = geo
+    empty = z.new_empty(0, dtype=torch.float32)
+    out = []
     for i, blk in enumerate(blocks):
-        norm = blk.pair_norm if stack.per_block_pair_norm else stack.pair_norm
-        wb = blk.to_pair_bias.weight if stack.per_block_pair_norm else stack.to_pair_bias.weight[ATOM_H * i : ATOM_H * (i + 1)]
+        norm, wb = _pair_norm_bias(stack, i, blk)
         if core:
             bias2 = _AtomPairBiasB200.apply(z, norm.weight, wb, norm.eps)
         else:
@@ -883,7 +912,80 @@ def atom_stack_train(stack, single, cond, pair, mask, uid):
             tb = _TailBias.apply(z, norm.weight, wb, tinfo, norm.eps)
         else:
             ebias = tb = empty
-        tab = _atom_tables(blk, cond)
+        out.append((bias2, ebias, tb))
+    return out
+
+
+def _fold_tables(stack, blocks, z, n, mask, uid, slide, core):
+    """Inference: ``(geometry, block biases)`` once per (pair, key mask, conformer ids, weights): a sampler's later steps are served the
+    first step's tables, and a captured step reads them without running their kernels (``hoisted_table``; refreshed with the fold)."""
+    weights = []
+    for i, blk in enumerate(blocks):
+        norm, wb = _pair_norm_bias(stack, i, blk)
+        weights += [norm.weight, wb]
+    key = ("atom_fold", id(stack), n, slide, core, stack.key_window, _tkey(mask), _tkey(uid), _wkey(*weights))
+
+    def build():
+        geo = _geometry(stack, z, n, mask, uid, slide, core)
+        return geo, _block_biases(stack, blocks, z, n, geo, slide, core)
+
+    from foldjet_engine.kernels import _capture
+
+    also = tuple(t for t in (mask, uid) if t is not None)
+    return _capture.hoisted_table(_INFER_TABLES, z, key, _autocast_build(build), limit=_capture.BLOCK_CACHE_LIMIT, also=also)
+
+
+def _block_tables(blk, cond):
+    """Inference: the block's AdaLN tables (``_atom_tables``) once per (conditioning, weights)."""
+    from foldjet_engine.kernels import _capture
+
+    weights = []
+    for norm in (blk.q_adaln, blk.k_adaln, blk.trans_adaln):  # the block view's AdaLNs (``dit_variant_cuda._AdaLN``: weights as properties)
+        if not norm.identity_scale:
+            weights.append(norm.cond_norm_weight)
+        weights += list(norm.to_scale.parameters()) + list(norm.to_shift.parameters())
+    weights += list(blk.attn_zero.parameters()) + list(blk.trans_zero.parameters())
+    key = ("atom_tab", id(blk), _wkey(*weights))
+    return _capture.hoisted_table(
+        _INFER_TABLES, cond, key, _autocast_build(lambda: _atom_tables(blk, cond)), limit=_capture.BLOCK_CACHE_LIMIT
+    )
+
+
+def _block_wexp(blk):
+    """The transition's stacked expand (+ up) weight; inference: cast once per weight version (``param_forms``)."""
+    params = (blk.expand.weight, *((blk.up.weight,) if blk.up_gate else ()))
+    if torch.is_grad_enabled():
+        return torch.cat(params)
+    from foldjet_engine.kernels import _capture
+
+    return _capture.param_forms("atom_wexp", params, lambda: torch.cat(params), capture_reads_eager=True)
+
+
+def atom_stack_train(stack, single, cond, pair, mask, uid):
+    """The atom stack's forward on the A100 kernels (with or without autograd): x [A, N, 128] -> [A, N, 128]. Without grad (inference) the
+    tables made from the pair and the conditioning are hoisted out of the sampler's steps (``_fold_tables`` / ``_block_tables``)."""
+    blocks = list(stack.blocks)
+    a, n, d = single.shape
+    if cond.ndim == 3:  # one conditioning per sample (A100): per-row tables [A N, 8 d], which the row kernels index by row
+        cond = cond.reshape(a * n, cond.shape[-1])
+    slide = stack.key_window in ("slide", "slide_qblock")
+    # B200: the tcgen05 window attention / pair bias (``_b200_core``) for the slid window (its edge windows inside the attention launches:
+    # 1.2 - 1.5 x the sm_80 core with edge.cu) and for training; a "pad" inference call keeps the sm_80 core (level or up to 4 % faster
+    # there, Boltz-2 / Chai-1 / RoseTTAFold3 S 1 / S 5 eval)
+    core = _b200_core(single, stack.key_window, n) and (stack.key_window == "slide" or torch.is_grad_enabled())
+    infer = not torch.is_grad_enabled()
+    z = pair.contiguous()
+    x = single.reshape(a * n, d).contiguous()
+    empty = single.new_empty(0, dtype=torch.float32)
+    if infer:
+        geo, biases = _fold_tables(stack, blocks, z, n, mask, uid, slide, core)
+    else:
+        geo = _geometry(stack, z, n, mask, uid, slide, core)
+        biases = _block_biases(stack, blocks, z, n, geo, slide, core)
+    _kmask, _same, widx, keys, _valid, tinfo = geo
+    for i, blk in enumerate(blocks):
+        bias2, ebias, tb = biases[i]
+        tab = _block_tables(blk, cond) if infer else _atom_tables(blk, cond)
         qk = (blk.q_norm.weight, blk.q_norm.bias, blk.k_norm.weight, blk.k_norm.bias) if blk.kq_norm else (empty,) * 4
         cfg = (
             stack.parallel,
@@ -927,7 +1029,7 @@ def atom_stack_train(stack, single, cond, pair, mask, uid):
                 use,
             )
             continue
-        wexp = torch.cat([blk.expand.weight, *((blk.up.weight,) if blk.up_gate else ())])
+        wexp = _block_wexp(blk)
         x = _AtomBlock.apply(
             x,
             tab,
