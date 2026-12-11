@@ -906,8 +906,15 @@ class AtomDiTOpenFold3(_LocalAtomDiT):
         below 128 real atoms -- a prefix still, so the slid window stays [0, 128); from 128 real atoms on it is the caller's mask."""
         if self.mask_form == "keys" or mask is None:
             return mask
-        keep = mask.bool()
-        return keep | (torch.arange(keep.shape[-1], device=keep.device) < KEYS)
+        from foldjet_engine.kernels import shared_forms
+
+        def widen():
+            keep = mask.bool()
+            return keep | (torch.arange(keep.shape[-1], device=keep.device) < KEYS)
+
+        # once per caller mask (``shared_forms.hoisted``): a new tensor at every call missed every table keyed on the mask (the pair biases of
+        # every card's atom path), so a sampler remade them at every step and a captured step recorded their kernels
+        return shared_forms.hoisted(mask, ("af3_mask", KEYS), widen)
 
     # each backend's entry (the measurers call them directly) takes the form's mask
     def _forward_pytorch(self, single, cond, pair, mask=None):
