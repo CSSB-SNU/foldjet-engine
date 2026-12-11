@@ -1,44 +1,94 @@
-// Fused GroupedMuon step pieces for the RFD4 optimizer graph (H100). Same arithmetic as upstream's ``GroupedMuon.step`` in the
-// graph of foldjet.design.rfd4_optim, in two passes instead of ~14:
-//   muon_prep : g = keep ? grad * clip_factor : 0 ; momentum += (g - momentum) * (on (1-m)) ; update = lerp(g, momentum, m) ->
-//               bf16 into the stacked Newton-Schulz input ; grad = 0   (the NaN select, the clip, the momentum, the stack, the cast, the zeroing)
+// Fused optimizer passes for the RFD4 optimizer graph (H100). Same arithmetic as upstream's ``GroupedMuon.step`` / ``torch.optim.Adam`` in the graph
+// of foldjet.design.rfd4_optim, in a few passes instead of dozens. Every product and sum is a separate IEEE operation (no contraction), in the
+// order of the torch ops they replace.
+//
+//   muon_prep : g = keep ? grad * clip_factor : 0 ; momentum += (g - momentum) * (on (1-m)) ; update = lerp(g, momentum, m) -> bf16 into the
+//               stacked Newton-Schulz input, with a partial sum of squares per block ; grad = 0
+//   ns_norm   : the Newton-Schulz start, ``updates / updates.norm(dim=(-2, -1)).clamp(min=eps)`` in bf16 (one block per matrix sums the partials
+//               in a fixed order, then every element is divided)
 //   muon_apply: p = p * (1 - rate wd on) ; p += orthogonalized * (-rate ratio on)   (reads the Newton-Schulz output as it is, transposed or not)
-// Every product and sum is a separate IEEE operation (no contraction), in the order of the torch ops they replace.
+//   adam      : clip + NaN select + Adam over a list of tensors (a block = a 4096-element chunk of one tensor) ; grad = 0
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-__global__ void k_prep(const int64_t* __restrict__ gp, const int64_t* __restrict__ bp, __nv_bfloat16* __restrict__ out, long n4,
-                       float m, float omm, int nesterov, const float* __restrict__ on_p, const float* __restrict__ fac_p, int zero) {
+__device__ __forceinline__ float bf16r(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+__global__ void k_prep(const int64_t* __restrict__ gp, const int64_t* __restrict__ bp, __nv_bfloat16* __restrict__ out,
+                       float* __restrict__ part, long n4, float m, float omm, int nesterov, const float* __restrict__ on_p,
+                       const float* __restrict__ fac_p, int zero) {
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  const int t = blockIdx.y;
+  float sq = 0.f;
+  if (i < n4) {
+    float4* g4 = reinterpret_cast<float4*>(gp[t]);
+    float4* b4 = reinterpret_cast<float4*>(bp[t]);
+    const float on = *on_p, fac = *fac_p, c1 = __fmul_rn(on, omm);
+    const bool keep = on != 0.f;
+    float4 g = g4[i], b = b4[i];
+    float gv[4] = {g.x, g.y, g.z, g.w}, bv[4] = {b.x, b.y, b.z, b.w}, u[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float gg = keep ? __fmul_rn(gv[k], fac) : 0.f;
+      const float change = __fmul_rn(__fsub_rn(gg, bv[k]), c1);
+      const float nb = __fadd_rn(bv[k], change);
+      bv[k] = nb;
+      if (nesterov) {
+        const float d = __fsub_rn(nb, gg);
+        u[k] = (m < 0.5f) ? __fadd_rn(gg, __fmul_rn(m, d)) : __fsub_rn(nb, __fmul_rn(d, __fsub_rn(1.f, m)));
+      } else {
+        u[k] = nb;
+      }
+    }
+    b4[i] = make_float4(bv[0], bv[1], bv[2], bv[3]);
+    if (zero) g4[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(out + (long)t * n4 * 4 + i * 4);
+    const __nv_bfloat162 a = __floats2bfloat162_rn(u[0], u[1]), c = __floats2bfloat162_rn(u[2], u[3]);
+    o2[0] = a;
+    o2[1] = c;
+    const float2 fa = __bfloat1622float2(a), fc = __bfloat1622float2(c);
+    sq = __fadd_rn(__fadd_rn(__fmul_rn(fa.x, fa.x), __fmul_rn(fa.y, fa.y)), __fadd_rn(__fmul_rn(fc.x, fc.x), __fmul_rn(fc.y, fc.y)));
+  }
+  // fixed-order block sum -> one partial per block
+  for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+  __shared__ float w[8];
+  if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = sq;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float s = 0.f;
+    for (int k = 0; k < (int)(blockDim.x >> 5); ++k) s += w[k];
+    part[(long)t * gridDim.x + blockIdx.x] = s;
+  }
+}
+
+// the bf16 norm of every matrix: sum the partials in a fixed order, round to bf16, clamp, round again (torch: norm -> bf16, clamp(min) -> bf16)
+__global__ void k_norm(const float* __restrict__ part, int np, float eps, float* __restrict__ scale) {
+  const int t = blockIdx.x;
+  float s = 0.f;
+  for (int k = threadIdx.x; k < np; k += blockDim.x) s += part[(long)t * np + k];
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  __shared__ float w[32];
+  if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float tot = 0.f;
+    for (int k = 0; k < (int)(blockDim.x >> 5); ++k) tot += w[k];
+    const float nrm = bf16r(sqrtf(tot));
+    scale[t] = bf16r(fmaxf(nrm, eps));
+  }
+}
+
+__global__ void k_scale(__nv_bfloat16* __restrict__ x, const float* __restrict__ scale, long n4) {
   const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n4) return;
   const int t = blockIdx.y;
-  float4* g4 = reinterpret_cast<float4*>(gp[t]);
-  float4* b4 = reinterpret_cast<float4*>(bp[t]);
-  const float on = *on_p, fac = *fac_p, c1 = __fmul_rn(on, omm);
-  const bool keep = on != 0.f;
-  float4 g = g4[i], b = b4[i];
-  float gv[4] = {g.x, g.y, g.z, g.w}, bv[4] = {b.x, b.y, b.z, b.w}, u[4];
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const float gg = keep ? __fmul_rn(gv[k], fac) : 0.f;
-    const float change = __fmul_rn(__fsub_rn(gg, bv[k]), c1);
-    const float nb = __fadd_rn(bv[k], change);
-    bv[k] = nb;
-    if (nesterov) {
-      const float d = __fsub_rn(nb, gg);
-      u[k] = (m < 0.5f) ? __fadd_rn(gg, __fmul_rn(m, d)) : __fsub_rn(nb, __fmul_rn(d, __fsub_rn(1.f, m)));
-    } else {
-      u[k] = nb;
-    }
-  }
-  b4[i] = make_float4(bv[0], bv[1], bv[2], bv[3]);
-  if (zero) g4[i] = make_float4(0.f, 0.f, 0.f, 0.f);
-  __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(out + (long)t * n4 * 4 + i * 4);
-  o2[0] = __floats2bfloat162_rn(u[0], u[1]);
-  o2[1] = __floats2bfloat162_rn(u[2], u[3]);
+  const float s = scale[t];
+  __nv_bfloat162* x2 = reinterpret_cast<__nv_bfloat162*>(x + (long)t * n4 * 4 + i * 4);
+  const float2 a = __bfloat1622float2(x2[0]), c = __bfloat1622float2(x2[1]);
+  x2[0] = __floats2bfloat162_rn(__fdiv_rn(a.x, s), __fdiv_rn(a.y, s));
+  x2[1] = __floats2bfloat162_rn(__fdiv_rn(c.x, s), __fdiv_rn(c.y, s));
 }
 
 // 32 x 32 tile of one [M, N] parameter; `orth` is [N, M] row-major when tr (the transposed Newton-Schulz result), else [M, N].
@@ -70,14 +120,65 @@ __global__ void k_apply(const int64_t* __restrict__ pp, const __nv_bfloat16* __r
   }
 }
 
-void muon_prep(torch::Tensor gp, torch::Tensor bp, torch::Tensor out, double m, double omm, bool nesterov, torch::Tensor on,
-               torch::Tensor fac, bool zero) {
+// Adam over tensors that share one step count. starts[T + 1]: the first block of every tensor.
+#define ADAM_CHUNK 4096
+__global__ void k_adam(const int64_t* __restrict__ pp, const int64_t* __restrict__ gp, const int64_t* __restrict__ mp,
+                       const int64_t* __restrict__ vp, const int64_t* __restrict__ sizes, const int* __restrict__ starts, int T,
+                       const float* __restrict__ on_p, const float* __restrict__ fac_p, const float* __restrict__ rate_p,
+                       const double* __restrict__ count_p, float c1f, float c2f, double b1, double b2, float eps) {
+  int lo = 0, hi = T;  // the tensor of this block: last t with starts[t] <= blockIdx.x
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) >> 1;
+    if (starts[mid] <= (int)blockIdx.x) lo = mid; else hi = mid;
+  }
+  const int t = lo;
+  float* p = reinterpret_cast<float*>(pp[t]);
+  float* g = reinterpret_cast<float*>(gp[t]);
+  float* m = reinterpret_cast<float*>(mp[t]);
+  float* v = reinterpret_cast<float*>(vp[t]);
+  const long n = sizes[t];
+  const float on = *on_p, fac = *fac_p, rate = *rate_p;
+  const bool keep = on != 0.f;
+  const double count = *count_p;
+  const float correct1 = (float)(1.0 - pow(b1, count)), correct2 = (float)(1.0 - pow(b2, count));
+  const float sq2 = sqrtf(correct2);
+  const float k1 = __fmul_rn(on, c1f), k2 = __fmul_rn(on, c2f);
+  const float coef = __fmul_rn(__fdiv_rn(-rate, correct1), on);
+  const long base = (long)(blockIdx.x - starts[t]) * ADAM_CHUNK;
+  for (long e = base + threadIdx.x; e < base + ADAM_CHUNK && e < n; e += blockDim.x) {
+    const float gg = keep ? __fmul_rn(g[e], fac) : 0.f;
+    const float m0 = m[e], v0 = v[e];
+    const float m1 = __fadd_rn(m0, __fmul_rn(__fsub_rn(gg, m0), k1));
+    const float v1 = __fadd_rn(v0, __fmul_rn(__fsub_rn(__fmul_rn(gg, gg), v0), k2));
+    const float den = __fadd_rn(__fdiv_rn(sqrtf(v1), sq2), eps);
+    const float upd = __fmul_rn(__fdiv_rn(m1, den), coef);
+    m[e] = m1;
+    v[e] = v1;
+    p[e] = __fadd_rn(p[e], upd);
+    g[e] = 0.f;
+  }
+}
+
+void muon_prep(torch::Tensor gp, torch::Tensor bp, torch::Tensor out, torch::Tensor part, double m, double omm, bool nesterov,
+               torch::Tensor on, torch::Tensor fac, bool zero) {
   const long B = out.size(0), n = out.numel() / B, n4 = n / 4;
   TORCH_CHECK(n % 4 == 0 && out.is_contiguous() && gp.size(0) == B && bp.size(0) == B);
-  dim3 grid((unsigned)((n4 + 255) / 256), (unsigned)B);
+  const unsigned gx = (unsigned)((n4 + 255) / 256);
+  TORCH_CHECK(part.numel() == (long)gx * B && part.scalar_type() == torch::kFloat32);
+  dim3 grid(gx, (unsigned)B);
   k_prep<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(gp.data_ptr<int64_t>(), bp.data_ptr<int64_t>(),
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), n4, (float)m, (float)omm, (int)nesterov, on.data_ptr<float>(),
-      fac.data_ptr<float>(), (int)zero);
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), part.data_ptr<float>(), n4, (float)m, (float)omm, (int)nesterov,
+      on.data_ptr<float>(), fac.data_ptr<float>(), (int)zero);
+}
+
+// divide every matrix of the stack by its clamped bf16 norm (the partials come from muon_prep)
+void ns_norm(torch::Tensor out, torch::Tensor part, torch::Tensor scale, double eps) {
+  const long B = out.size(0), n = out.numel() / B, n4 = n / 4;
+  const int np = (int)(part.numel() / B);
+  k_norm<<<(unsigned)B, 256, 0, at::cuda::getCurrentCUDAStream()>>>(part.data_ptr<float>(), np, (float)eps, scale.data_ptr<float>());
+  dim3 grid((unsigned)((n4 + 255) / 256), (unsigned)B);
+  k_scale<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+                                                               scale.data_ptr<float>(), n4);
 }
 
 void muon_apply(torch::Tensor pp, torch::Tensor orth, int64_t M, int64_t N, bool tr, torch::Tensor on, torch::Tensor rate, double wd,
@@ -90,7 +191,19 @@ void muon_apply(torch::Tensor pp, torch::Tensor orth, int64_t M, int64_t N, bool
       rate.data_ptr<float>(), (float)wd, (float)ratio);
 }
 
+void adam(torch::Tensor pp, torch::Tensor gp, torch::Tensor mp, torch::Tensor vp, torch::Tensor sizes, torch::Tensor starts, int64_t blocks,
+          torch::Tensor on, torch::Tensor fac, torch::Tensor rate, torch::Tensor count, double b1, double b2, double eps) {
+  const int T = (int)sizes.numel();
+  TORCH_CHECK(starts.numel() == T + 1 && count.scalar_type() == torch::kFloat64);
+  k_adam<<<(unsigned)blocks, 256, 0, at::cuda::getCurrentCUDAStream()>>>(pp.data_ptr<int64_t>(), gp.data_ptr<int64_t>(),
+      mp.data_ptr<int64_t>(), vp.data_ptr<int64_t>(), sizes.data_ptr<int64_t>(), starts.data_ptr<int>(), T, on.data_ptr<float>(),
+      fac.data_ptr<float>(), rate.data_ptr<float>(), count.data_ptr<double>(), (float)(1 - b1), (float)(1 - b2), b1, b2,
+      (float)eps);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("muon_prep", &muon_prep);
+  m.def("ns_norm", &ns_norm);
   m.def("muon_apply", &muon_apply);
+  m.def("adam", &adam);
 }

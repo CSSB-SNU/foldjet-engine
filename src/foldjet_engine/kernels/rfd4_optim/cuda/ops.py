@@ -1,4 +1,4 @@
-"""Fused GroupedMuon step pieces on H100 (``optim.cu``): see the file header for the arithmetic."""
+"""Fused optimizer passes on H100 (``optim.cu``): see the file header for the arithmetic."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 _dir = Path(__file__).parent
+CHUNK = 4096  # elements per block of the Adam kernel (ADAM_CHUNK in optim.cu)
 
 
 @functools.lru_cache(maxsize=None)
@@ -32,14 +33,53 @@ def supported(parameters: list[torch.Tensor]) -> str | None:
     return None
 
 
+def adam_supported(tensors: list[torch.Tensor]) -> str | None:
+    """None when :func:`adam` serves these tensors (fp32, contiguous, on an H100)."""
+    if not (tensors[0].is_cuda and torch.cuda.get_device_capability(tensors[0].device) == (9, 0)):
+        return "H100 (sm_90) only"
+    if any(t.dtype != torch.float32 or not t.is_contiguous() for t in tensors):
+        return "fp32 contiguous tensors only"
+    return None
+
+
 def pointers(tensors: list[torch.Tensor]) -> torch.Tensor:
     """The device table of the tensors' addresses (their storage must stay where it is)."""
     return torch.tensor([t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device)
 
 
-def muon_prep(grads, buffers, out, momentum, nesterov, on, factor, zero=True):
-    ext().muon_prep(grads, buffers, out, float(momentum), float(1 - momentum), bool(nesterov), on, factor, bool(zero))
+def muon_prep(grads, buffers, out, part, momentum, nesterov, on, factor, zero=True):
+    ext().muon_prep(grads, buffers, out, part, float(momentum), float(1 - momentum), bool(nesterov), on, factor, bool(zero))
+
+
+def partials(out: torch.Tensor) -> torch.Tensor:
+    """The buffer of ``muon_prep``'s per-block sums of squares for the stack ``out`` [B, M, N]."""
+    n4 = out[0].numel() // 4
+    return torch.empty(out.shape[0], (n4 + 255) // 256, device=out.device, dtype=torch.float32)
+
+
+def ns_norm(out, part, eps):
+    ext().ns_norm(out, part, torch.empty(out.shape[0], device=out.device, dtype=torch.float32), float(eps))
 
 
 def muon_apply(params, orth, shape, transposed, on, rate, weight_decay, ratio):
     ext().muon_apply(params, orth, shape[0], shape[1], bool(transposed), on, rate, float(weight_decay), float(ratio))
+
+
+class AdamTable:
+    """Address and chunk tables of one Adam bucket (tensors with one step count)."""
+
+    def __init__(self, params, grads, firsts, seconds):
+        dev = params[0].device
+        self.p, self.g, self.m, self.v = (pointers(t) for t in (params, grads, firsts, seconds))
+        sizes = [p.numel() for p in params]
+        self.sizes = torch.tensor(sizes, dtype=torch.int64, device=dev)
+        starts = [0]
+        for n in sizes:
+            starts.append(starts[-1] + -(-n // CHUNK))
+        self.starts = torch.tensor(starts, dtype=torch.int32, device=dev)
+        self.blocks = starts[-1]
+
+
+def adam(table: AdamTable, on, factor, rate, count, beta1, beta2, eps):
+    ext().adam(table.p, table.g, table.m, table.v, table.sizes, table.starts, table.blocks, on, factor, rate, count, float(beta1), float(beta2),
+               float(eps))
