@@ -104,3 +104,45 @@ def connect(encoder: torch.nn.Module) -> bool:
     encoder.nlayers = 1
     return True
 
+
+
+def _trunk_parameters(blocks) -> list[dict]:
+    return [_block_params(b) for b in blocks]
+
+
+def connect_trainable(module: torch.nn.Module) -> bool:
+    """Run an upstream AE ``EncoderTransformer`` / ``DecoderTransformer``'s block loop on the engine, forward and backward.
+
+    ``module.transformer_layers`` is the same ``MultiheadAttnAndTransition`` list in both (no pair track). The first block's
+    ``forward`` runs the whole list and the loop is cut to that one block; no module or parameter moves, and the gradients land in
+    upstream's own parameters. A call with gradients runs :func:`~foldjet_engine.kernels.rfd4_ae.cuda.train_ops.ae_trunk`, one without
+    runs :class:`EngineAE`, and one the kernels do not serve (not an H100, a length that is no multiple of 64) the upstream blocks.
+    False if the blocks are not served at all."""
+    from foldjet_engine.kernels.rfd4_ae.cuda import train_ops
+
+    blocks = list(module.transformer_layers)
+    if getattr(module, "pair_rep_factory", None) is not None or getattr(module, "update_pair_repr", False):
+        return False
+    try:
+        engine = use_engine_ae(blocks)
+    except (AssertionError, AttributeError):
+        return False
+    eps = _check(blocks[0])
+    parameters = _trunk_parameters(blocks)
+    flat = [p for block in parameters for p in block.values()]
+    upstream = [block.forward for block in blocks]
+
+    def run(seqs, pair_rep, cond, mask):
+        if pair_rep is None and train_ops.supported(seqs, cond, 12, 64) is None:
+            if torch.is_grad_enabled() and (seqs.requires_grad or cond.requires_grad or any(p.requires_grad for p in flat)):
+                out = train_ops.ae_trunk(parameters, seqs, cond, mask, eps)
+                return out if seqs.dtype == torch.bfloat16 else out.to(seqs.dtype)
+            if not torch.is_grad_enabled():
+                return engine(seqs, cond, mask)
+        for forward in upstream:
+            seqs = forward(seqs, pair_rep, cond, mask)
+        return seqs
+
+    blocks[0].forward = run
+    module.nlayers = 1
+    return True
