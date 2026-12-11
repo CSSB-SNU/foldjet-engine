@@ -27,6 +27,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels import _capture
+from foldjet_engine.kernels import shared_forms as _shared
 from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels.integrations.local_dit import (
@@ -261,25 +262,11 @@ _HOIST_COND: dict = _capture.weight_cache(
 _HOIST_BIAS: dict = _capture.weight_cache("local_dit_sm80_block.hoist_bias")  # (pair tensor, LN / bias weights) -> the windowed pair bias
 
 
-def _tkey(t):
-    """A tensor's identity for a cache key: storage address, in-place version, shape, dtype, device."""
-    return (t.data_ptr(), t._version, tuple(t.shape), t.dtype, t.device)
-
-
 def _hoisted(store, tensor, key, build):
-    """The table ``build()`` makes from ``tensor``, once per tensor (pointer, version, ``key``): the entry keeps a weak reference to the tensor, so a new tensor that reuses a freed
-    address is not served the old one's table, and entries of freed tensors are dropped (``kernels._capture.lookup_inputs``: under ``static_inputs()`` a capture serves from the eager
-    entries and a replay runs none of the kernels that make them; otherwise the entry is scoped to the capture)."""
-    entry = _capture.lookup_inputs(
-        store,
-        (_tkey(tensor), key),
-        lambda: (weakref.ref(tensor), build()),
-        limit=64,
-        valid=lambda e: e[0]() is tensor,
-        alive=lambda e: e[0]() is not None,
-        inputs=(tensor,),
-    )
-    return entry[1]
+    """The table ``build()`` makes from ``tensor``, once per tensor (pointer, version, ``key``): ``shared_forms.hoisted`` (a sample-expanded
+    stride-0 conditioning -- a new view object at every sampler step -- is held, not weakly referenced, so its table is not remade at every
+    step; a view is named by the tensor it views)."""
+    return _shared.hoisted(tensor, key, build, store=store)
 
 
 def _keys(mask, n, device):
