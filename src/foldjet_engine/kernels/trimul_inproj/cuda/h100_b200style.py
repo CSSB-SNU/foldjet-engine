@@ -16,6 +16,7 @@ from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels._device import num_sms
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._grad_into import accumulate
 from . import _h100_runtime as T
 from . import h100_uni_wide_inference as I
 from . import h100_wide_inference as BI
@@ -877,6 +878,7 @@ class _Training(torch.autograd.Function):
         ]
         y, *saved = forward(kernel_leaves, mask, ds, direction)
         ctx.save_for_backward(mask, ds, *kernel_leaves, *saved)
+        ctx.params = leaves[1:]
         return y
 
     @staticmethod
@@ -892,12 +894,15 @@ class _Training(torch.autograd.Function):
             dy,
             ctx.master_mask,
         )
+        # the leaf gradients: added into the parameters' .grad in one multi-tensor launch where they take it (_grad_into)
+        weights = ctx.params
+        ctx.params = None
         return (
             None,
             None,
             None,
             grads[0],
-            *grads[1:],
+            *accumulate(weights, grads[1:]),
         )
 
 

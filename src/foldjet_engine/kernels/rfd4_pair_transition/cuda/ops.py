@@ -33,6 +33,7 @@ from pathlib import Path
 import torch
 
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._grad_into import accumulate
 from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
 _dir = Path(__file__).parent
@@ -291,6 +292,7 @@ class _PairTransition3(torch.autograd.Function):
         out, r, rstd, c1, wpt, w2t, live, dead = _fwd3(z2, gf, bf, w1c, b1.float().contiguous(), w2c, b2.float().contiguous(), m1, eps)
         ctx.save_for_backward(z2, m1, rstd, c1, r, wpt, w2t, w1c, gf, bf, live, dead)
         ctx.shape, ctx.dtypes = shape, (gamma.dtype, beta.dtype, w1.dtype, b1.dtype, w2.dtype, b2.dtype)
+        ctx.params = (gamma, beta, w1, b1, w2, b2)
         return out.view(shape)
 
     @staticmethod
@@ -298,8 +300,11 @@ class _PairTransition3(torch.autograd.Function):
         z2, m1, rstd, c1, r, wpt, w2t, w1c, gf, bf, live, dead = ctx.saved_tensors
         dy2 = dy.reshape(-1, z2.shape[1]).to(torch.bfloat16).contiguous()
         dz, dw2, dw1, db1, dgamma, dbeta, db2 = _bwd3(dy2, w2t, r, rstd, z2, wpt, m1, c1, gf, bf, w1c, live, dead)
-        tg, tb, t1, tb1, t2, tb2 = ctx.dtypes
-        return (dz.view(ctx.shape), None, dgamma.to(tg), dbeta.to(tb), dw1.to(t1), db1.to(tb1), dw2.to(t2), db2.to(tb2), None)
+        # added into the parameters' .grad in one multi-tensor launch where they take it (_grad_into)
+        grads = accumulate(ctx.params, [dgamma, dbeta, dw1, db1, dw2, db2])
+        ctx.params = None
+        grads = [None if g is None else g.to(t) for g, t in zip(grads, ctx.dtypes)]
+        return (dz.view(ctx.shape), None, *grads, None)
 
 
 def pair_transition(z, m, gamma, beta, w1, b1, w2, b2, eps=1e-5):

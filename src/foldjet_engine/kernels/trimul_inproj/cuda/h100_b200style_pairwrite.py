@@ -24,6 +24,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._grad_into import accumulate
 from foldjet_engine.kernels._device import num_sms
 from . import _h100_runtime as T
 from . import h100_b200style as K
@@ -604,6 +605,7 @@ class _Training(torch.autograd.Function):
         y, *saved = forward(kernel_leaves, pp, mask, skip)
         kernel_leaves[0] = saved[0]   # z1 in z's place (only its shape is read): the caller's z is not kept alive
         ctx.save_for_backward(mask, pp, *kernel_leaves, *saved)
+        ctx.params = weights
         return y
 
     @staticmethod
@@ -612,7 +614,9 @@ class _Training(torch.autograd.Function):
         vals = ctx.saved_tensors
         mask, pp, leaves, saved = vals[0], vals[1], list(vals[2:13]), list(vals[13:])
         grads = backward(leaves, pp, mask, saved, dy, ctx.master_mask, ctx.skip)
-        return (None, None, *grads)
+        weights = ctx.params  # leaf gradients added into .grad in one multi-tensor launch where they take it (_grad_into)
+        ctx.params = None
+        return (None, None, grads[0], grads[1], *accumulate(weights, grads[2:]))
 
 
 def serves(module, z, pp, mask):

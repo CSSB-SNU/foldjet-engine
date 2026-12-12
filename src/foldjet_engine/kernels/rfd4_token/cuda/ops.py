@@ -33,6 +33,7 @@ from pathlib import Path
 import torch
 
 from foldjet_engine.kernels._capture import weight_cache
+from foldjet_engine.kernels._grad_into import accumulate, fresh, target
 
 _dir = Path(__file__).parent
 
@@ -142,7 +143,20 @@ class _Side:
         self.side.wait_stream(self.main)
         with torch.cuda.stream(self.side):
             r = f(*a)
-        r.record_stream(self.main)      # allocated on the side stream, consumed on the main one
+        if r is not None:
+            r.record_stream(self.main)  # allocated on the side stream, consumed on the main one
+        return r
+
+    def call(self, f, *a):
+        """``run`` for an f returning a list of tensors / None."""
+        if self.side is None:
+            return f(*a)
+        self.side.wait_stream(self.main)
+        with torch.cuda.stream(self.side):
+            r = f(*a)
+        for t in r:
+            if t is not None:
+                t.record_stream(self.main)
         return r
 
     def join(self):
@@ -152,6 +166,17 @@ class _Side:
 
 def _wg(a, b):
     return torch.mm(a.t(), b, out_dtype=torch.float32)
+
+
+def _wgf(p, a, b):
+    """_wg written straight into p.grad when it is zero and nothing else wrote it (_grad_into.fresh): None; else returned."""
+    g = fresh(p)
+    if g is None:
+        return _wg(a, b)
+    torch.mm(a.t(), b, out_dtype=torch.float32, out=g)
+    return None
+
+
 _TICKETS: dict = {}
 
 
@@ -214,6 +239,7 @@ class TokBlock(torch.autograd.Function):
             ctx.save_for_backward(x2, bias, ya2, yb2, ys2, bga, bgb, m8, wn, wq, wk, Wcat, Wo16, Win16, Wout16, h, P, QK, O, OG, lse, y1, x1, t, U, hs, y2,
                                   r1, r2, r3, rq, rk)
             ctx.meta = (B, N, D, H, ya.shape, yb.shape, ys.shape, nq, [_key(v) for v in (ya, yb, ys)])
+            ctx.params = (wn, wq, wk, Wqkv, bqkv, Wg, bg, Wo, bo, Win, Wout)   # gradients added into their .grad (_grad_into)
         return out.view(B, N, D)
 
     @staticmethod
@@ -235,16 +261,17 @@ class TokBlock(torch.autograd.Function):
         assert all(a.data_ptr() == b.data_ptr() for a, b in zip((dya2, dyb2, dys2), gs))
         dy2 = torch.empty(M, D, **bfl)
         E.r4_bwd(do2, y2, ys2, m8, dy2, dys2)
-        dWout = sd.run(_wg, dy2, hs)
+        pwn, pwq, pwk, pWqkv, pbqkv, pWg, pbg, pWo, pbo, pWin, pWout = ctx.params
+        dWout = sd.run(_wgf, pWout, dy2, hs)
         dhs = torch.mm(dy2, Wout16)
         dU = torch.empty_like(U)
         E.swiglu_bwd(dhs, U, dU)
-        dWin = sd.run(_wg, dU, t)
+        dWin = sd.run(_wgf, pWin, dU, t)
         dt = torch.mm(dU, Win16)
         dy1 = torch.empty(M, D, **bfl); dx0p = torch.empty(M, D, **f32)
         bpart = torch.empty(M // 4, D, **f32)
         E.r3_bwd(dt, do2, x1, r3, yb2, bgb, ys2, y1, m8, dy1, dyb2, dys2, dx0p, bpart)
-        dWo = sd.run(_wg, dy1, OG)
+        dWo = sd.run(_wgf, pWo, dy1, OG)
         dog = torch.mm(dy1, Wo16)
         dO = torch.empty(M, D, **bfl); Dd = torch.empty(B, H, N, **f32)
         dP = torch.empty(M, 4 * D, **bfl)
@@ -256,15 +283,27 @@ class TokBlock(torch.autograd.Function):
         E.attn_bwd(QK, P, dO, bias, lse, Dd, dbias, dqp, dkf, dvf)
         qkpart = torch.empty(M // 4, 2 * D, **f32)
         E.qk_bwd(dqp, dkf, dvf, P, wq.detach().float().contiguous(), wk.detach().float().contiguous(), rq, rk, dP, qkpart)
-        dWcat = sd.run(_wg, dP, h)
+        gq, gg = fresh(pWqkv), fresh(pWg)
+        if gq is not None and gg is not None:     # zero .grad: both written by their GEMMs
+            sd.run(lambda: (torch.mm(dP[:, :nq].t(), h, out_dtype=torch.float32, out=gq), torch.mm(dP[:, nq:].t(), h, out_dtype=torch.float32, out=gg), None)[-1])
+            dWqkv = dWg = None
+        else:
+            dWcat = sd.run(_wg, dP, h)
+            dWqkv, dWg = dWcat[:nq], dWcat[nq:]
         dh = torch.mm(dP, Wcat)
         dx = torch.empty(M, D, **bfl); npart = torch.empty(M // 4, D, **f32)
         E.r1_bwd(dh, x2, m8, ya2, bga, wn.detach().float().contiguous(), r1, r2, dx0p, dx, dya2, npart)
-        dbcat, dbo, dqk, dwn = (torch.empty(n, **f32) for n in (4 * D, D, 2 * D, D))
-        E.colsum_multi([dP, bpart, qkpart, npart], [dbcat, dbo, dqk, dwn], _tickets(dev))
+        # the small gradients: column sums, written into (or added to, in place) their outputs in one launch
+        segs = [(dP[:, :nq], pbqkv), (dP[:, nq:], pbg), (bpart, pbo), (qkpart[:, :D], pwq), (qkpart[:, D:], pwk), (npart, pwn)]
+        outs = [target(p) for _, p in segs]
+        res = [o if o is not None else torch.empty(s.shape[1], **f32) for (s, _), o in zip(segs, outs)]
+        E.colsum_multi_acc([s for s, _ in segs], res, [int(o is not None) for o in outs], _tickets(dev))
+        dbqkv, dbg, dbo, dwq, dwk, dwn = (None if o is not None else r for o, r in zip(outs, res))
+        # the weight matrices: one multi-tensor add into their .grad, on the side stream after their GEMMs (_grad_into)
+        dWqkv, dWg, dWo, dWin, dWout = sd.call(accumulate, [pWqkv, pWg, pWo, pWin, pWout], [dWqkv, dWg, dWo, dWin, dWout])
         sd.join()
-        return (dx.view(B, N, D), dbias, dya, dyb, dys, None, None, None, dwn, dqk[:D], dqk[D:],
-                dWcat[:nq], dbcat[:nq], dWcat[nq:], dbcat[nq:], dWo, dbo, dWin, dWout, None, None)
+        return (dx.view(B, N, D), dbias, dya, dyb, dys, None, None, None, dwn, dwq, dwk,
+                dWqkv, dbqkv, dWg, dbg, dWo, dbo, dWin, dWout, None, None)
 
 
 def tok_block(x, bias, ya, yb, ys, bga, bgb, mask, wn, wq, wk, Wqkv, bqkv, Wg, bg, Wo, bo, Win, Wout, eps=1e-5):
@@ -324,6 +363,7 @@ class CondMods(torch.autograd.Function):
             ctx.gbuf = (gab, gsb)
             ctx.save_for_backward(c16, chs, rs, wc, Wab, Ws)
             ctx.meta = (B, N, C, D, L, cond.dtype)
+            ctx.params = params
         return tuple(outs)
 
     @staticmethod
@@ -348,18 +388,29 @@ class CondMods(torch.autograd.Function):
         gs2 = gsb.view(M, K * D)
         dWs = sd.run(_wg, gs2, c16)                                           # [K D, C]
         dcs = torch.mm(gs2, Ws, out_dtype=torch.float32)                      # [M, C]
-        dbab = torch.empty(K, D, device=gab.device, dtype=torch.float32)
-        dbs = torch.empty(K * D, device=gab.device, dtype=torch.float32)
-        E.colsum_multi([gab[k, :, :D] for k in range(K)] + [gs2], list(dbab.unbind(0)) + [dbs], _tickets(gab.device))
-        dcond = torch.empty(M, C, device=gab.device, dtype=torch.float32)
-        dwc = torch.empty(K, C, device=gab.device, dtype=torch.float32)
-        E.cond_bwd(dchs, c16, rs, wc, dcs, dcond, dwc)
+        dev = gab.device
+        P6 = [ctx.params[6 * k: 6 * k + 6] for k in range(K)]
+        ctx.params = None
+        # biases: column sums into (or added to, in place) their outputs, one launch
+        segs = [(gab[k, :, :D], P6[k][2]) for k in range(K)] + [(gs2[:, k * D:(k + 1) * D], P6[k][5]) for k in range(K)]
+        tg = [target(p) for _, p in segs]
+        res = [t if t is not None else torch.empty(D, device=dev, dtype=torch.float32) for t in tg]
+        E.colsum_multi_acc([s for s, _ in segs], res, [int(t is not None) for t in tg], _tickets(dev))
+        dbab = [None if t is not None else r for t, r in zip(tg[:K], res[:K])]
+        dbs2 = [None if t is not None else r for t, r in zip(tg[K:], res[K:])]
+        dcond = torch.empty(M, C, device=dev, dtype=torch.float32)
+        tw = [target(p[0]) for p in P6]
+        rows = [t if t is not None else torch.empty(C, device=dev, dtype=torch.float32) for t in tw]
+        E.cond_bwd_acc(dchs, c16, rs, wc, dcs, dcond, rows, [int(t is not None) for t in tw])
+        dwc = [None if t is not None else r for t, r in zip(tw, rows)]
+        dWs3 = dWs.view(K, D, C)
+        # the weight matrices: one multi-tensor add into the .grad tensors that take it, on the side stream after their GEMMs
+        big = sd.call(accumulate, [p for p6 in P6 for p in (p6[1], p6[3], p6[4])],
+                      [g for k in range(K) for g in (dWab[k, :D], dWab[k, D:], dWs3[k])])
         sd.join()
         out = [dcond.view(B, N, C).to(cdt), None, None, None]
-        dWs3 = dWs.view(K, D, C)
-        dbs2 = dbs.view(K, D)
         for k in range(K):
-            out += [dwc[k], dWab[k, :D], dbab[k], dWab[k, D:], dWs3[k], dbs2[k]]
+            out += [dwc[k], big[3 * k], dbab[k], big[3 * k + 1], big[3 * k + 2], dbs2[k]]
         return tuple(out)
 
 

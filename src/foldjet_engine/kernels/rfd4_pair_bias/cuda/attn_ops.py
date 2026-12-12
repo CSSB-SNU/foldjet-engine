@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._grad_into import accumulate
 from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
 _dir = Path(__file__).parent
@@ -116,6 +117,7 @@ class _SharedBias(torch.autograd.Function):
         out = _fwd(zc, mb, wp.to(torch.bfloat16).contiguous(), hg, g, eps, fp32)
         ctx.save_for_backward(zc, mb, wp, *params)
         ctx.eps, ctx.g, ctx.hg, ctx.bias_dtype = eps, g, hg, out.dtype
+        ctx.params = params
         return (*out.unbind(0), z.view_as(z))
 
     @staticmethod
@@ -127,12 +129,15 @@ class _SharedBias(torch.autograd.Function):
         dpass = grads[g]
         dpass = dpass.to(torch.bfloat16).contiguous() if dpass is not None else zc.new_empty((0,))
         dz, gz = (_bwd2 if BWD2 else _bwd)(zc, mb, wp.t().to(torch.bfloat16).contiguous(), dT, dpass, hg, g, ctx.eps)
-        out = [dz, None, None, None]
+        grads = []
         for k in range(g):
             w, W = params[2 * k], params[2 * k + 1]
             gk = gz[k * hg:(k + 1) * hg]
-            out += [(W.float() * gk).sum(0).to(w.dtype), (gk * w.float()[None]).to(W.dtype)]
-        return tuple(out)
+            grads += [(W.float() * gk).sum(0), gk * w.float()[None]]
+        # added into the parameters' .grad in one multi-tensor launch where they take it (_grad_into)
+        grads = accumulate(ctx.params, grads)
+        ctx.params = None
+        return (dz, None, None, None, *(None if gr is None else gr.to(p.dtype) for gr, p in zip(grads, params)))
 
 
 def shared_bias(z: torch.Tensor, m: torch.Tensor, eps: float, norms_and_projs, fp32: bool) -> tuple:
