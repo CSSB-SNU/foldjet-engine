@@ -23,7 +23,7 @@ import torch
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.kernels._nvcc import build_failed
-from foldjet_engine.kernels.conditioned_transition.cuda import gemm_swiglu_sm80 as _gs
+from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge
 from foldjet_engine.kernels.integrations.adaln_sm80 import (
     WIDTHS,
     Branch,
@@ -250,9 +250,13 @@ def inference(
         else:
             aff, _ = ka.cond_ln(cond, lnw, x.dtype, eps_c)
             xa, _ = ka.epilogue(x, _mm_op(aff, wcat.t()), sb1, eps_x)
-        h = _gs.swiglu_expand(xa, wab, lambda a, w: kt.swiglu_fwd(_mm_op(a, w.t())))  # bf16 A100: one fused GEMM
-        z = _mm_op(h, ws.t())
+        # bf16 A100: the expand with the SwiGLU, the squeeze with the gated residual, each one GEMM (``gemm_epi_sm80``)
+        h = _ge.swiglu_expand(xa, wab, lambda a, w: kt.swiglu_fwd(_mm_op(a, w.t())))
+        cfg = _ge.gated_residual_cfg(h, ws, x, g) if residual else None  # (layouts only: g is still being made on the branch)
+        z = None if cfg is not None else _mm_op(h, ws.t())  # unfused: the squeeze beside the branch's gate GEMM, as before
         br.join()
+        if cfg is not None:
+            return _ge.gated_residual(h, ws, x, g, lambda: kt.gate_res_fwd(x, _mm_op(h, ws.t()), g), cfg)
         return kt.gate_res_fwd(x if residual else None, z, g)
 
 

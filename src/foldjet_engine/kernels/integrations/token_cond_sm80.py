@@ -25,7 +25,7 @@ import torch
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import capability as _devcap
-from foldjet_engine.kernels.conditioned_transition.cuda import gemm_swiglu_sm80 as _gs
+from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge
 from foldjet_engine.kernels.integrations import adaln_sm80 as _ad
 from foldjet_engine.kernels.integrations import augattn_sm80 as _aa
 from foldjet_engine.kernels.integrations import conditioned_transition_sm80 as _ct
@@ -118,9 +118,9 @@ def _tail(
         wa, wb, ws, sb = _ad.cast_params((wa, wb, ws, t_sb), BF, True)
         wab = _ad.cached("token_cond_wab", (wa, wb), lambda: torch.cat([wa, wb]))
         xb, _ = ka.epilogue(x, table[:, 2 * d :], sb, eps_x)
-        h = _gs.swiglu_expand(xb, wab, lambda a, w: kt.swiglu_fwd(torch.mm(a, w.t())))  # bf16 A100: one fused GEMM
-        z = torch.mm(h, ws.t())
-        return kt.gate_res_fwd(x, z, gate[1])
+        # bf16 A100: the expand with the SwiGLU, the squeeze with the gated residual, each one GEMM (``gemm_epi_sm80``)
+        h = _ge.swiglu_expand(xb, wab, lambda a, w: kt.swiglu_fwd(torch.mm(a, w.t())))
+        return _ge.gated_residual(h, ws, x, gate[1], lambda: kt.gate_res_fwd(x, torch.mm(h, ws.t()), gate[1]))
 
 
 def forward(block, single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask, extra=None) -> torch.Tensor:
