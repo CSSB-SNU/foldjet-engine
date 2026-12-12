@@ -167,6 +167,7 @@ class _SharedBias(torch.autograd.Function):
         out = _fwd(zc, mb, wpb, hg, g, eps, fp32)
         biases = out.unbind(0)
         ctx.slots = None
+        ctx.set_materialize_grads(False)   # a TokBlock that wrote its bias gradient into the holder returns None: no zero tensor to add
         if train:
             ctx.slots = _LAST[0] = _Holder(tuple(out.shape), out.device)
         ctx.save_for_backward(zc, mb, wp, wpt if wpt is not None else wp.new_empty(0), *params)
