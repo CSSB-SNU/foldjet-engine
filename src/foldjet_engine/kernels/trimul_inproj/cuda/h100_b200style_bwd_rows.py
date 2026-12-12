@@ -298,13 +298,13 @@ extern "C" __global__ void mw_b200style_pack_cat(bf* __restrict__ dst, const bf*
 // grads_out: every leaf gradient after dx from the fp32 GEMM results and the affine sums, in its own fresh tensor and dtype.
 // blockIdx.y = gradient k: 0..3 wl, wlg, wr, wrg (rows of dw: dv / dg interleaved in 32-row blocks), 4 wg (dw rows 4 h ..), 5 wp
 // (go (dwp_mm - r1) + r0 bo, torch's operation order, no contraction), 6..9 gi, bi, go, bo (acc slices).
-struct GradsOut { const float *dw, *mwp, *acc, *go, *bo; void *o0, *o1, *o2, *o3, *o4, *o5, *o6, *o7, *o8, *o9; int f32, h, d; };
+struct GradsOut { const float *dw, *mwp, *acc, *go, *bo; void *o0, *o1, *o2, *o3, *o4, *o5, *o6, *o7, *o8, *o9; int f32, h, d, add; };
 __device__ __forceinline__ void put(void* o, size_t i, float v, bool f32) {
   if (f32) static_cast<float*>(o)[i] = v; else static_cast<bf*>(o)[i] = __float2bfloat16_rn(v);
 }
 extern "C" __global__ void mw_b200style_grads_out(const GradsOut p) {
   const int k = blockIdx.y, h = p.h, d = p.d;
-  const bool f32 = (p.f32 >> k) & 1;
+  const bool f32 = (p.f32 >> k) & 1, add = (p.add >> k) & 1;   // add: o += value (fp32 only: a .grad written in place)
   void* o = k == 0 ? p.o0 : k == 1 ? p.o1 : k == 2 ? p.o2 : k == 3 ? p.o3 : k == 4 ? p.o4 : k == 5 ? p.o5 : k == 6 ? p.o6
           : k == 7 ? p.o7 : k == 8 ? p.o8 : p.o9;
   const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;   // k < 6: four consecutive elements of one row
@@ -315,7 +315,8 @@ extern "C" __global__ void mw_b200style_grads_out(const GradsOut p) {
     int srow;
     if (k < 4) { const int rr = (k >= 2 ? h : 0) + r; srow = (rr / 32) * 64 + (k % 2 == 0 ? 32 : 0) + rr % 32; }
     else srow = 4 * h + r;
-    const float4 v = reinterpret_cast<const float4*>(p.dw)[(size_t)srow * c4 + c];
+    float4 v = reinterpret_cast<const float4*>(p.dw)[(size_t)srow * c4 + c];
+    if (f32 && add) { const float4 u = reinterpret_cast<float4*>(o)[i]; v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w; }
     if (f32) reinterpret_cast<float4*>(o)[i] = v;
     else reinterpret_cast<uint2*>(o)[i] = make_uint2(rows::pack(v.x, v.y), rows::pack(v.z, v.w));
   } else if (k == 5) {
@@ -328,12 +329,13 @@ extern "C" __global__ void mw_b200style_grads_out(const GradsOut p) {
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __fadd_rn(__fmul_rn(p.go[c + j], __fsub_rn(m4[j], r1)), __fmul_rn(r0, p.bo[c + j]));
+    if (f32 && add) { const float4 u = reinterpret_cast<float4*>(o)[i]; v[0] += u.x; v[1] += u.y; v[2] += u.z; v[3] += u.w; }
     if (f32) reinterpret_cast<float4*>(o)[i] = make_float4(v[0], v[1], v[2], v[3]);
     else reinterpret_cast<uint2*>(o)[i] = make_uint2(rows::pack(v[0], v[1]), rows::pack(v[2], v[3]));
   } else {
     const int len = k < 8 ? d : h, off = k == 6 ? 2 * d : k == 7 ? 3 * d : k == 8 ? 4 * d : 4 * d + h;
     if (i >= (size_t)len) return;
-    put(o, i, p.acc[off + i], f32);
+    put(o, i, p.acc[off + i] + (f32 && add ? static_cast<const float*>(o)[i] : 0.f), f32);
   }
 }
 """
@@ -391,9 +393,25 @@ def pack_cat(wl, wlg, wr, wrg, wg):
     return out
 
 
-def grads_out(dw, mwp, acc, go, bo, master_mask, h, d):
-    """The ten leaf gradients after dx (wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo), each fresh, fp32 where master_mask has its bit."""
+def grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into=(), into_mask=0, add_mask=0):
+    """The ten leaf gradients after dx (wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo), fp32 where master_mask has its bit.
+
+    Leaves with an ``into_mask`` bit (fp32 only) go into the next tensor of ``into`` (their ``.grad``): written, or added where
+    ``add_mask`` has the bit; their slot in the result is an empty placeholder. The others are fresh tensors."""
     shapes = [(h, d)] * 4 + [(d, d), (d, h), (d,), (d,), (h,), (h,)]
-    outs = [dw.new_empty(s, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16) for i, s in enumerate(shapes)]
-    _launch("mw_b200style_grads_out", ((max(d * d, d * h) // 4 + 255) // 256, 10, 1), [dw, mwp, acc, go, bo, *outs, master_mask, h, d])
+    targets = iter(into)
+    outs, dst = [], []
+    for i, s in enumerate(shapes):
+        if into_mask & (1 << i):
+            assert master_mask & (1 << i)
+            t = next(targets)
+            assert t.dtype == torch.float32 and tuple(t.shape) == s and t.is_contiguous()
+            dst.append(t)
+            outs.append(dw.new_empty(0, dtype=torch.float32))
+        else:
+            t = dw.new_empty(s, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16)
+            dst.append(t)
+            outs.append(t)
+    _launch("mw_b200style_grads_out", ((max(d * d, d * h) // 4 + 255) // 256, 10, 1),
+            [dw, mwp, acc, go, bo, *dst, master_mask, h, d, add_mask & into_mask])
     return outs

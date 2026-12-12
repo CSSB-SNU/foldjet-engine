@@ -72,3 +72,22 @@ def accumulate(parameters: Sequence[object], grads: Sequence[torch.Tensor | None
     if dst:
         torch._foreach_add_(dst, src)  # noqa: SLF001
     return out
+
+
+def grad_slots(parameters: Sequence[object], fp32_mask: int = -1) -> tuple[list[torch.Tensor], int, int]:
+    """For a kernel that writes or adds its gradients into ``.grad`` itself: (the ``.grad`` tensors it may use, in order; a bitmask of
+    the parameters they belong to; a bitmask of those it must add into, not write). Only parameters with a ``fp32_mask`` bit."""
+    into, into_mask, add_mask = [], 0, 0
+    for i, parameter in enumerate(parameters):
+        if not fp32_mask & (1 << i):
+            continue
+        slot = fresh(parameter)
+        add = slot is None
+        if add:
+            slot = target(parameter)
+        if slot is None:
+            continue
+        into.append(slot)
+        into_mask |= 1 << i
+        add_mask |= int(add) << i
+    return into, into_mask, add_mask

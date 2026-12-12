@@ -16,7 +16,7 @@ from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels._device import num_sms
 from foldjet_engine.kernels._compile import opaque
-from foldjet_engine.kernels._grad_into import accumulate
+from foldjet_engine.kernels._grad_into import grad_slots
 from . import _h100_runtime as T
 from . import h100_uni_wide_inference as I
 from . import h100_wide_inference as BI
@@ -721,15 +721,20 @@ def inference_into(
     _run_forward(leaves, mask, ds, direction, False, out)
 
 
-def _backward_fake(leaves, mask, ds, direction, saved, dy, master_mask):
-    """[dx, one gradient per leaf after x]: fp32 where the master_mask bit is set, bf16 otherwise."""
+def _backward_fake(leaves, mask, ds, direction, saved, dy, master_mask, into, into_mask, add_mask):
+    """[dx, one gradient per leaf after x]: fp32 where the master_mask bit is set, bf16 otherwise; an into_mask leaf: an empty
+    placeholder (its gradient went into its tensor of ``into``, added where add_mask has the bit)."""
     return [
         torch.empty_like(leaves[0]),
-        *(torch.empty_like(w, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16) for i, w in enumerate(leaves[1:])),
+        *(
+            leaves[0].new_empty(0, dtype=torch.float32) if into_mask & (1 << i)
+            else torch.empty_like(w, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16)
+            for i, w in enumerate(leaves[1:])
+        ),
     ]
 
 
-@opaque(fake=_backward_fake, name="trimul_h100_schedule256_backward")
+@opaque(fake=_backward_fake, name="trimul_h100_schedule256_backward", mutates_args=("into",))
 def backward(
     leaves: list[torch.Tensor],
     mask: torch.Tensor,
@@ -738,6 +743,9 @@ def backward(
     saved: list[torch.Tensor],
     dy: torch.Tensor,
     master_mask: int,
+    into: list[torch.Tensor],
+    into_mask: int,
+    add_mask: int,
 ) -> list[torch.Tensor]:
     """B200-style TriMul training backward on sm_90a: [dx, *leaf gradients]; see ``_backward_fake``."""
     from .b200_train import _contract_bwd
@@ -838,7 +846,7 @@ def backward(
                 dxn, x.view(m, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(m, d), acc[2 * d : 4 * d]
             )
         if rows:
-            return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d)]
+            return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask)]
         packed = dw[: 2 * p].reshape(p // 32, 2, 32, d)
         dg = packed[:, 0].reshape(p, d)
         dv = packed[:, 1].reshape(p, d)
@@ -854,16 +862,16 @@ def backward(
             acc[4 * d : 4 * d + h],
             acc[4 * d + h :],
         ]
-        return [
-            dx,
-            *(
-                g.to(
-                    torch.float32 if master_mask & (1 << i) else torch.bfloat16,
-                    copy=True,
-                )
-                for i, g in enumerate(grads)
-            ),
-        ]
+        targets = iter(into)
+        out = [dx]
+        for i, g in enumerate(grads):
+            if into_mask & (1 << i):   # into its .grad (this glue path has no in-kernel form)
+                t = next(targets)
+                t.add_(g) if add_mask & (1 << i) else t.copy_(g)
+                out.append(x.new_empty(0, dtype=torch.float32))
+            else:
+                out.append(g.to(torch.float32 if master_mask & (1 << i) else torch.bfloat16, copy=True))
+        return out
 
 
 class _Training(torch.autograd.Function):
@@ -885,6 +893,9 @@ class _Training(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dy):
         vals = ctx.saved_tensors
+        weights = ctx.params
+        ctx.params = None
+        into, into_mask, add_mask = grad_slots(weights, ctx.master_mask)
         grads = backward(
             list(vals[2:13]),
             vals[0],
@@ -893,16 +904,17 @@ class _Training(torch.autograd.Function):
             list(vals[13:]),
             dy,
             ctx.master_mask,
+            into,
+            into_mask,
+            add_mask,
         )
-        # the leaf gradients: added into the parameters' .grad in one multi-tensor launch where they take it (_grad_into)
-        weights = ctx.params
-        ctx.params = None
+        # the leaf gradients: written / added into the parameters' .grad by the gradient kernel where they take it (_grad_into)
         return (
             None,
             None,
             None,
             grads[0],
-            *accumulate(weights, grads[1:]),
+            *(None if into_mask & (1 << i) else g for i, g in enumerate(grads[1:])),
         )
 
 

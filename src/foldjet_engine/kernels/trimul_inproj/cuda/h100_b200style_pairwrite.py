@@ -24,7 +24,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels._compile import opaque
-from foldjet_engine.kernels._grad_into import accumulate
+from foldjet_engine.kernels._grad_into import grad_slots
 from foldjet_engine.kernels._device import num_sms
 from . import _h100_runtime as T
 from . import h100_b200style as K
@@ -533,14 +533,15 @@ def inference(leaves: list[torch.Tensor], pp: torch.Tensor, mask: torch.Tensor, 
     return _run_forward(leaves, pp, mask, False, skip)[0]
 
 
-def _backward_fake(leaves, pp, mask, saved, dy, master_mask, skip=0):
+def _backward_fake(leaves, pp, mask, saved, dy, master_mask, into, into_mask, add_mask, skip=0):
     return [torch.empty_like(leaves[0]), torch.empty_like(pp),
-            *(torch.empty_like(w, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16) for i, w in enumerate(leaves[1:]))]
+            *(leaves[0].new_empty(0, dtype=torch.float32) if into_mask & (1 << i)
+              else torch.empty_like(w, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16) for i, w in enumerate(leaves[1:]))]
 
 
-@opaque(fake=_backward_fake, name="trimul_h100_pairwrite_backward")
+@opaque(fake=_backward_fake, name="trimul_h100_pairwrite_backward", mutates_args=("into",))
 def backward(leaves: list[torch.Tensor], pp: torch.Tensor, mask: torch.Tensor, saved: list[torch.Tensor], dy: torch.Tensor,
-             master_mask: int, skip: int = 0) -> list[torch.Tensor]:
+             master_mask: int, into: list[torch.Tensor], into_mask: int, add_mask: int, skip: int = 0) -> list[torch.Tensor]:
     """[dz, dpp, *leaf gradients]: ``h100_b200style.backward``'s rows path (hidden != pair) with the pair-write LN_in backward."""
     from .b200_train import _contract_bwd
     from . import h100_b200style_bwd_rows as RW
@@ -593,7 +594,7 @@ def backward(leaves: list[torch.Tensor], pp: torch.Tensor, mask: torch.Tensor, s
         dz = T.take_input_grad(z)
         dpp = torch.empty_like(pp)
         lnin_bwd(E, dxn, x.view(m, d), dy2, xs, gi, dz.view(m, d), acc[2 * d: 4 * d], pp, mask, dpp, bool(skip))
-        return [dz, dpp, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d)]
+        return [dz, dpp, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask)]
 
 
 class _Training(torch.autograd.Function):
@@ -613,10 +614,11 @@ class _Training(torch.autograd.Function):
     def backward(ctx, dy):
         vals = ctx.saved_tensors
         mask, pp, leaves, saved = vals[0], vals[1], list(vals[2:13]), list(vals[13:])
-        grads = backward(leaves, pp, mask, saved, dy, ctx.master_mask, ctx.skip)
-        weights = ctx.params  # leaf gradients added into .grad in one multi-tensor launch where they take it (_grad_into)
+        weights = ctx.params  # leaf gradients written / added into .grad by the gradient kernel where they take it (_grad_into)
         ctx.params = None
-        return (None, None, grads[0], grads[1], *accumulate(weights, grads[2:]))
+        into, into_mask, add_mask = grad_slots(weights, ctx.master_mask)
+        grads = backward(leaves, pp, mask, saved, dy, ctx.master_mask, into, into_mask, add_mask, ctx.skip)
+        return (None, None, grads[0], grads[1], *(None if into_mask & (1 << i) else g for i, g in enumerate(grads[2:])))
 
 
 def serves(module, z, pp, mask):

@@ -46,8 +46,8 @@ def supported(weight: torch.Tensor, mask: torch.Tensor) -> str | None:
     h, k = weight.shape
     if h not in (128, 256, 384):
         return f"pair width {h}: 128, 256 or 384"
-    # the backward keeps the [K, H] fp32 weight-gradient sum and a 24-row tile in shared memory
-    if k * h * 4 + 24 * h * 4 + 24 * 16 * 8 + 96 > 227 * 1024:
+    # the kernels keep the [K, H] bf16 weight in shared memory (the backward also an [8, H] fp32 reduce tile)
+    if k > 128 or k * h * 2 + 8 * h * 4 + 16 > 227 * 1024:
         return f"{k} feature channels at width {h}"
     if weight.dtype != torch.float32 or mask.dtype != torch.bool:
         return "fp32 weight, bool mask"
@@ -70,9 +70,13 @@ class _PairEmbed(torch.autograd.Function):
     def backward(ctx, dz):  # noqa: ANN001, ANN205
         wt, ln_weight, gamma, mask, *sources = ctx.saved_tensors
         kinds, columns, widths, limits, eps1, eps2, gdt, bdt = ctx.meta
-        dw, dln, dg, db = ext().pair_bwd(sources, kinds, columns, widths, limits, wt, ln_weight.contiguous(), gamma.contiguous(), mask,
-                                         dz.to(torch.bfloat16).contiguous(), eps1, eps2)
+        dy, x, dln, dg, db = ext().pair_bwd(sources, kinds, columns, widths, limits, wt, ln_weight.contiguous(), gamma.contiguous(), mask,
+                                            dz.to(torch.bfloat16).contiguous(), eps1, eps2)
+        k = wt.shape[0]
+        dw = torch.mm(dy.view(-1, dy.shape[-1]).t(), x, out_dtype=torch.float32)   # [H, Kp]: the Linear's weight gradient, fp32 sums
+        dw = dw[:, :k]  # a view: added into .grad as it is, made contiguous only when returned
         dw, dln = accumulate(ctx.params, [dw, dln])  # into .grad where it takes them (_grad_into)
+        dw = dw.contiguous() if dw is not None else None
         ctx.params = None
         return dw, dln, dg.to(gdt), db.to(bdt), None, None, None, None
 

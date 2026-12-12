@@ -1,0 +1,181 @@
+"""RFD4 per-token feature rows and conditioning Transition (``kernels/rfd4_seqfeat``) against fp64, with upstream's bf16 recipe as the
+error yardstick.
+
+Feature rows: host columns (bf16 values), a per-token and a per-example dense source, two embedding tables (one with a padding
+row, rows -1 = zeros), a time embedding and a recycle one-hot; masked rows are zero. The reference concatenates the fp64 columns and
+projects them; the recipe is upstream's (each column cast to bf16, the bf16 Linear). Output and gradients (weight, tables) must stay
+within a small multiple of the recipe's error. Transition: x W1^T, silu(gate) * x, W2^T, masked; same yardstick."""
+
+import math
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="H100 only"
+)
+
+
+def _err(x, ref):
+    d = x.double() - ref
+    return (d.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item(), d.abs().max().item()
+
+
+def _check(name, eng, rec, ref, factor=2.0):
+    er, em = _err(eng, ref)
+    rr, rm = _err(rec, ref)
+    assert er <= factor * rr + 1e-6, f"{name}: rms {er:.3e} vs recipe {rr:.3e}"
+    assert em <= factor * rm + 1e-5, f"{name}: max {em:.3e} vs recipe {rm:.3e}"
+
+
+def _time(t, w, maxpos=2000):
+    half = w // 2
+    e = torch.exp(torch.arange(half, dtype=t.dtype, device=t.device) * -(math.log(maxpos) / (half - 1)))
+    a = (t * maxpos)[:, None] * e[None]
+    return torch.cat([torch.sin(a), torch.cos(a)], dim=1)
+
+
+@pytest.mark.parametrize("b,n,h", [(2, 64, 256), (3, 100, 768)])
+def test_feature_rows(b, n, h):
+    from foldjet_engine.kernels.rfd4_seqfeat.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    dev = "cuda"
+    rows = b * n
+    # columns: host 40 | dense 3 | emb A 32 | host 37 | emb S 16 | per-example 5 | time 64 | one 2
+    widths = {"h1": 40, "d": 3, "a": 32, "h2": 37, "s": 16, "e": 5, "t": 64, "o": 2}
+    cols, c = {}, 0
+    for k, w in widths.items():
+        cols[k] = c
+        c += w
+    k_in = c
+    kp = ops.padded(k_in)
+    mask = torch.rand(b, n, device=dev, generator=g) > 0.2
+    host = torch.zeros(b, n, kp, device=dev, dtype=torch.float64)
+    host[..., cols["h1"]:cols["h1"] + 40] = torch.randn(b, n, 40, device=dev, generator=g, dtype=torch.float64)
+    host[..., cols["h2"]:cols["h2"] + 37] = (torch.rand(b, n, 37, device=dev, generator=g) > 0.5).double()
+    host = host.to(torch.bfloat16).double()  # the host columns are bf16 values
+    dense = torch.randn(b, n, 3, device=dev, generator=g)
+    per_ex = torch.randn(b, 5, device=dev, generator=g)
+    ta = torch.randn(7, 32, device=dev, generator=g, requires_grad=True)
+    ts = torch.randn(4, 16, device=dev, generator=g, requires_grad=True)
+    ia = torch.randint(0, 7, (b, n), device=dev, generator=g)
+    is_ = torch.randint(-1, 4, (b, n), device=dev, generator=g)
+    t = torch.rand(b, device=dev, generator=g)
+    w = (torch.randn(h, k_in, device=dev, generator=g) / math.sqrt(k_in)).requires_grad_(True)
+    hot = 1
+    idx = torch.stack([ia, is_], dim=-1)
+    idx = torch.where(mask[..., None], idx, -1).to(torch.int32)
+    gout = torch.randn(b, n, h, device=dev, generator=g)
+
+    def columns(dt, tab_a, tab_s):
+        parts = host[..., :k_in].to(dt).clone()
+        parts[..., cols["d"]:cols["d"] + 3] = dense.to(dt)
+        parts[..., cols["a"]:cols["a"] + 32] = tab_a.to(dt)[ia]
+        parts[..., cols["s"]:cols["s"] + 16] = tab_s.to(dt)[is_.clamp(min=0)] * (is_ >= 0)[..., None].to(dt)
+        parts[..., cols["e"]:cols["e"] + 5] = per_ex.to(dt)[:, None, :]
+        parts[..., cols["t"]:cols["t"] + 64] = _time(t.to(dt), 64)[:, None, :]
+        parts[..., cols["o"] + hot] = 1
+        return parts * mask[..., None]
+
+    # fp64 reference
+    ta64, ts64, w64 = (x.detach().double().requires_grad_(True) for x in (ta, ts, w))
+    y64 = columns(torch.float64, ta64, ts64) @ w64.t()
+    (y64 * gout.double()).sum().backward()
+    # upstream's bf16 recipe: each column cast to bf16, bf16 Linear
+    tar, tsr, wr = (x.detach().clone().requires_grad_(True) for x in (ta, ts, w))
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        xr = columns(torch.float32, tar, tsr).to(torch.bfloat16)
+        yr = torch.nn.functional.linear(xr, wr)
+    (yr.float() * gout).sum().backward()
+    # engine
+    segs = ops.Segments(
+        sources=[dense.reshape(rows, 3).contiguous(), None, None, per_ex.contiguous(), t.contiguous(), None],
+        kinds=[ops.DENSE, ops.EMB, ops.EMB, ops.DENSE, ops.TIME, ops.ONE],
+        columns=[cols["d"], cols["a"], cols["s"], cols["e"], cols["t"], cols["o"]],
+        widths=[3, 32, 16, 5, 64, 2],
+        aux=[0, 0, 1, 0, 0, hot],
+        divs=[1, 1, 1, n, n, 1],
+        fs=[0.0, 0.0, 0.0, 0.0, 2000.0, 0.0],
+        gs=[0.0, 0.0, 0.0, 0.0, -float(torch.tensor(math.log(2000) / 31, dtype=torch.float32)), 0.0],
+    )
+    base = host.to(torch.bfloat16).reshape(rows, kp).contiguous()
+    ye = ops.feature_rows(w, base, mask.reshape(rows), idx.reshape(rows, 2), segs, ((1, -1), (2, 0)), [ta, ts])
+    # the padding row of table S gets no gradient: the references must agree
+    ts64.grad[0] = 0
+    tsr.grad[0] = 0
+    (ye.view(b, n, h).float() * gout).sum().backward()
+    _check("y", ye.view(b, n, h), yr, y64.detach())
+    _check("dW", w.grad, wr.grad, w64.grad)
+    _check("dA", ta.grad, tar.grad, ta64.grad)
+    _check("dS", ts.grad, tsr.grad, ts64.grad)
+    assert ye.view(b, n, h)[~mask].abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("zeroed", [False, True])
+def test_feature_rows_grads_in_place(zeroed):
+    from foldjet_engine.kernels._grad_into import grads_in_place
+    from foldjet_engine.kernels.rfd4_seqfeat.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(1)
+    rows, k_in, h = 96, 24, 128
+    kp = ops.padded(k_in)
+    w = torch.randn(h, k_in, device="cuda", generator=g, requires_grad=True)
+    tab = torch.randn(5, 16, device="cuda", generator=g, requires_grad=True)
+    mask = torch.ones(rows, dtype=torch.bool, device="cuda")
+    idx = torch.randint(0, 5, (rows, 1), device="cuda", generator=g, dtype=torch.int32)
+    base = torch.randn(rows, kp, device="cuda", generator=g).to(torch.bfloat16)
+    base[:, 4:20] = 0
+    segs = ops.Segments([None], [ops.EMB], [4], [16], [0], [1], [0.0], [0.0])
+    gout = torch.randn(rows, h, device="cuda", generator=g)
+
+    def run():
+        y = ops.feature_rows(w, base, mask, idx, segs, ((0, -1),), [tab])
+        return (y.float() * gout).sum()
+
+    run().backward()
+    ref_w, ref_t = w.grad.clone(), tab.grad.clone()
+    w.grad.zero_(); tab.grad.zero_()
+    if not zeroed:  # accumulation onto what is there
+        w.grad.add_(1.0); tab.grad.add_(1.0)
+    with grads_in_place(zeroed=zeroed):
+        run().backward()
+    shift = 0.0 if zeroed else 1.0
+    torch.testing.assert_close(w.grad - shift, ref_w, rtol=0, atol=1e-5)
+    torch.testing.assert_close(tab.grad - shift, ref_t, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("rows,d", [(200, 256), (1024, 128)])
+def test_transition(rows, d):
+    from foldjet_engine.kernels.rfd4_seqfeat.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(2)
+    inner = 2 * d
+    x = torch.randn(rows, d, device="cuda", generator=g).to(torch.bfloat16)
+    mask = torch.rand(rows, device="cuda", generator=g) > 0.2
+    w1 = (torch.randn(2 * inner, d, device="cuda", generator=g) / math.sqrt(d)).requires_grad_(True)
+    w2 = (torch.randn(d, inner, device="cuda", generator=g) / math.sqrt(inner)).requires_grad_(True)
+    gout = torch.randn(rows, d, device="cuda", generator=g)
+
+    def upstream(xx, a, b):
+        u = xx @ a.t()
+        xh, gate = u.chunk(2, dim=-1)
+        return (torch.nn.functional.silu(gate) * xh) @ b.t() * mask[:, None]
+
+    x64 = x.double().requires_grad_(True)
+    a64, b64 = (p.detach().double().requires_grad_(True) for p in (w1, w2))
+    y64 = upstream(x64, a64, b64)
+    (y64 * gout.double()).sum().backward()
+    xr = x.clone().requires_grad_(True)
+    ar, br = (p.detach().clone().requires_grad_(True) for p in (w1, w2))
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        yr = upstream(xr, ar, br)
+    (yr.float() * gout).sum().backward()
+    xe = x.clone().requires_grad_(True)
+    ye = ops.transition(xe, mask, w1, w2)
+    (ye.float() * gout).sum().backward()
+    _check("y", ye, yr, y64.detach())
+    _check("dx", xe.grad, xr.grad, x64.grad)
+    _check("dW1", w1.grad, ar.grad, a64.grad)
+    _check("dW2", w2.grad, br.grad, b64.grad)
+    assert ye[~mask].abs().max().item() == 0.0
