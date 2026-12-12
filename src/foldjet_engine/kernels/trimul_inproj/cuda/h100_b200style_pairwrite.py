@@ -581,7 +581,8 @@ def backward(leaves: list[torch.Tensor], pp: torch.Tensor, mask: torch.Tensor, s
             DL.dt_lnout(E, wp, dpr, tri, mu, rs, s1, s2, go, dt, acc[4 * d:], *((plan, n) if plan is not None and SKIP_DTL else ()))
         else:
             RW.lnout_bwd(E, G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"), tri, mu, rs, s1, s2, go, dt, acc[4 * d:])
-        mwp = KG.dwp_r1(dpr, tri, h, m, acc, d) if fused else G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True)
+        mwp = KG.dwp_ext(dpr, tri, h, m) if fused else G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True)
+        mwp_ld = mwp.shape[1] if fused else 0
         dpl = _contract_bwd(ab, dt, K._per_direction(h, 1), 1)
         wcat = RW.pack_cat(wl, wlg, wr, wrg, wg)
         w1 = wcat[: 2 * p]
@@ -594,7 +595,7 @@ def backward(leaves: list[torch.Tensor], pp: torch.Tensor, mask: torch.Tensor, s
         dz = T.take_input_grad(z)
         dpp = torch.empty_like(pp)
         lnin_bwd(E, dxn, x.view(m, d), dy2, xs, gi, dz.view(m, d), acc[2 * d: 4 * d], pp, mask, dpp, bool(skip))
-        return [dz, dpp, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask)]
+        return [dz, dpp, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask, mwp_ld)]
 
 
 class _Training(torch.autograd.Function):

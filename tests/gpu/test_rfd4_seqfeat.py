@@ -179,3 +179,38 @@ def test_transition(rows, d):
     _check("dW1", w1.grad, ar.grad, a64.grad)
     _check("dW2", w2.grad, br.grad, b64.grad)
     assert ye[~mask].abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize(("rows", "d", "out"), [(384, 768, 512), (130, 256, 256)])
+def test_ln_linear(rows, d, out):
+    """RFD4PairUpdate's ``linear_x(layer_norm_in(s * mask))``: the engine's row kernel + GEMM vs upstream under bf16 autocast vs fp64."""
+    from foldjet_engine.kernels.rfd4_seqfeat.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(3)
+    s = torch.randn(rows, d, device="cuda", generator=g).to(torch.bfloat16)
+    mask = torch.rand(rows, device="cuda", generator=g) > 0.2
+    lw = (1 + 0.1 * torch.randn(d, device="cuda", generator=g)).requires_grad_(True)
+    lb = (0.1 * torch.randn(d, device="cuda", generator=g)).requires_grad_(True)
+    W = (torch.randn(out, d, device="cuda", generator=g) / math.sqrt(d)).requires_grad_(True)
+    gout = torch.randn(rows, out, device="cuda", generator=g)
+
+    def upstream(ss, a, b, w):
+        return torch.nn.functional.linear(torch.nn.functional.layer_norm(ss * mask[:, None], (d,), a, b, 1e-5), w)
+
+    s64 = s.double().requires_grad_(True)
+    p64 = [p.detach().double().requires_grad_(True) for p in (lw, lb, W)]
+    y64 = upstream(s64, *p64)
+    (y64 * gout.double()).sum().backward()
+    sr = s.clone().requires_grad_(True)
+    pr = [p.detach().clone().requires_grad_(True) for p in (lw, lb, W)]
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        yr = upstream(sr, *pr)
+    (yr.float() * gout).sum().backward()
+    se = s.clone().requires_grad_(True)
+    ye = ops.ln_linear(se, mask, lw, lb, W, 1e-5)
+    (ye.float() * gout).sum().backward()
+    _check("y", ye, yr, y64.detach())
+    _check("ds", se.grad, sr.grad, s64.grad)
+    for name, pe, pu, p6 in zip(("d ln w", "d ln b", "dW"), (lw, lb, W), pr, p64, strict=True):
+        _check(name, pe.grad, pu.grad, p6.grad)
+    assert se.grad[~mask].abs().max().item() == 0.0

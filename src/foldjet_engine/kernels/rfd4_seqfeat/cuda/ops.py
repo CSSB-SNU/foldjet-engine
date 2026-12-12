@@ -149,3 +149,49 @@ class _Transition(torch.autograd.Function):
 def transition(x: torch.Tensor, mask: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
     """Upstream's ``Transition`` (no LayerNorm): ``mask * (swiglu(x W1^T) W2^T)`` for x [rows, D] bf16, mask [rows] bool."""
     return _Transition.apply(x, mask, w1, w2)
+
+
+def _slot(param: torch.Tensor) -> tuple[torch.Tensor, int, bool]:
+    """Where a gradient of ``param`` goes: (tensor, add?, returned?)."""
+    g = fresh(param)
+    if g is not None:
+        return g, 0, False
+    g = target(param)
+    if g is not None:
+        return g, 1, False
+    return torch.empty_like(param, dtype=torch.float32), 0, True
+
+
+class _LnLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, s, mask, lw, lb, W, eps):  # noqa: ANN001, ANN205
+        e = ext()
+        d = s.shape[-1]
+        s2 = s.reshape(-1, d).contiguous()
+        m1 = mask.reshape(-1).contiguous()
+        x, mean, rstd = e.ln_fwd(s2, m1, lw.contiguous(), lb.contiguous(), eps)
+        (wb,) = e.cast_pad([W.contiguous()], [W.shape[1]])
+        y = torch.mm(x, wb.t())
+        ctx.save_for_backward(s2, m1, x, mean, rstd, wb)
+        ctx.params, ctx.shape = (lw, lb, W), s.shape
+        return y.view(*s.shape[:-1], y.shape[-1])
+
+    @staticmethod
+    def backward(ctx, dy):  # noqa: ANN001, ANN205
+        s2, m1, x, mean, rstd, wb = ctx.saved_tensors
+        lw, lb, W = ctx.params
+        ctx.params = None
+        dy2 = dy.reshape(-1, dy.shape[-1]).to(torch.bfloat16).contiguous()
+        dW = _wgrad(W, dy2, x) if ctx.needs_input_grad[4] else None
+        (dW,) = accumulate([W], [dW]) if dW is not None else (None,)
+        dx = torch.mm(dy2, wb, out_dtype=torch.float32)
+        (gw, aw, rw), (gb, ab, rb) = _slot(lw), _slot(lb)
+        ds = ext().ln_bwd(dx, s2, m1, lw.float().contiguous(), mean, rstd, gw, gb, aw | (ab << 1))
+        return ds.view(ctx.shape), None, gw if rw else None, gb if rb else None, dW, None
+
+
+def ln_linear(s: torch.Tensor, mask: torch.Tensor, lw: torch.Tensor, lb: torch.Tensor, W: torch.Tensor, eps: float) -> torch.Tensor:
+    """``LayerNorm(s * mask) @ W^T`` (bf16) for s [..., D] bf16, mask [...] bool, the LayerNorm weight / bias and a bias-free Linear's
+    weight (all fp32): one row kernel and one GEMM forward; backward two GEMMs, one row kernel and the column sums, the parameter
+    gradients straight into ``.grad`` where they may be (_grad_into)."""
+    return _LnLinear.apply(s, mask, lw, lb, W, float(eps))

@@ -48,7 +48,7 @@ def ext():
                 extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "--expt-relaxed-constexpr",
                                                 "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_BFLOAT16_OPERATORS__",
                                                 "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-lineinfo", f"-I{_dir}"]),
-                extra_cflags=["-std=c++17", "-O3"])
+                extra_cflags=["-std=c++17", "-O3"], extra_ldflags=["-lcublas"])
 
 
 def supported(x: torch.Tensor, bias: torch.Tensor, heads: int, dim_head: int) -> str | None:
@@ -187,6 +187,33 @@ def _tickets(dev):
     return t
 
 
+def _wg_group(As, Bs, params):
+    """A_i^T B_i (fp32) for each parameter: written / added straight into its .grad (_grad_into) by grouped cuBLAS GEMMs (one per
+    write / add kind and 96 entries; all A_i one shape and row stride, all B_i too), else into a new tensor returned in its place."""
+    ret, groups = [], {0: ([], [], []), 1: ([], [], [])}
+    for a, b, p in zip(As, Bs, params, strict=True):
+        g, add = fresh(p), 0
+        if g is None:
+            g, add = target(p), 1
+        if g is None:
+            g, add = torch.empty(p.shape, device=a.device, dtype=torch.float32), 0
+            ret.append(g)
+        else:
+            ret.append(None)
+        for lst, v in zip(groups[add], (a, b, g)):
+            lst.append(v)
+    for add, (A, B, O) in groups.items():
+        for i in range(0, len(A), 96):
+            ext().wgrad_group(A[i:i + 96], B[i:i + 96], O[i:i + 96], add)
+    return ret
+
+
+def _dbias_slot(bias):
+    from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import dbias_slot
+
+    return dbias_slot(bias)
+
+
 # grad slots: (data_ptr, shape, stride) of a CondMods output -> the view of CondMods' gradient buffer its gradient goes to
 _SLOTS: dict = {}
 
@@ -207,6 +234,7 @@ class TokBlock(torch.autograd.Function):
         assert ya2.stride(1) == 1 and yb2.stride(1) == 1 and ys2.stride(1) == 1
         m8 = mask.reshape(M).contiguous()
         m8 = m8.view(torch.uint8) if m8.dtype == torch.bool else m8.to(torch.uint8)   # bool is one byte: no conversion kernel
+        dslot = _dbias_slot(bias) if train and bias.dtype == torch.float32 else None   # its gradient: bf16 into the bias pass's buffer
         bias = bias.contiguous()
         nq, ng, F2 = Wqkv.shape[0], Wg.shape[0], Win.shape[0]
         flat, csd = bf16_flat([Wqkv, Wg, bqkv, bg, bo, Wo, Win, Wout], split=5)
@@ -240,6 +268,7 @@ class TokBlock(torch.autograd.Function):
                                   r1, r2, r3, rq, rk)
             ctx.meta = (B, N, D, H, ya.shape, yb.shape, ys.shape, nq, [_key(v) for v in (ya, yb, ys)])
             ctx.params = (wn, wq, wk, Wqkv, bqkv, Wg, bg, Wo, bo, Win, Wout)   # gradients added into their .grad (_grad_into)
+            ctx.dslot = dslot
         return out.view(B, N, D)
 
     @staticmethod
@@ -278,9 +307,14 @@ class TokBlock(torch.autograd.Function):
         E.attn_prep(dog, O, P, dO, dP, Dd, N, H)
         NT = N // 64
         QS = BWD_QS if NT % 2 == 0 else 1     # the backward core splits the queries over QS CTAs per key tile
-        dbias = torch.empty_like(bias); dqp = torch.empty(NT, M, D, **f32)
+        dslot, ctx.dslot = ctx.dslot, None
+        dbias = dslot[0].buffer()[dslot[1]] if dslot is not None else torch.empty_like(bias)
+        dqp = torch.empty(NT, M, D, **f32)
         dkf = torch.empty(QS, M, D, **f32); dvf = torch.empty(QS, M, D, **f32)
         E.attn_bwd(QK, P, dO, bias, lse, Dd, dbias, dqp, dkf, dvf)
+        if dslot is not None:
+            dslot[0].written[dslot[1]] = True
+            dbias = None
         qkpart = torch.empty(M // 4, 2 * D, **f32)
         E.qk_bwd(dqp, dkf, dvf, P, wq.detach().float().contiguous(), wk.detach().float().contiguous(), rq, rk, dP, qkpart)
         gq, gg = fresh(pWqkv), fresh(pWg)
@@ -383,13 +417,15 @@ class CondMods(torch.autograd.Function):
                 slot.copy_(g)
         ctx.slots = ctx.gbuf = None
         sd = _Side(gab.device)
-        dWab = sd.run(lambda a, b: torch.bmm(a.transpose(1, 2), b, torch.float32), gab, chs)   # [K, 2D, C]
-        dchs = torch.bmm(gab, Wab, torch.float32)                             # [K, M, C]
         gs2 = gsb.view(M, K * D)
-        dWs = sd.run(_wg, gs2, c16)                                           # [K D, C]
+        P6 = [ctx.params[6 * k: 6 * k + 6] for k in range(K)]
+        # the weight matrices [D, C]: grouped GEMMs straight into their .grad, on the side stream meanwhile
+        gab_w = sd.call(_wg_group, [gab[k, :, h * D:(h + 1) * D] for k in range(K) for h in (0, 1)], [chs[k] for k in range(K) for _ in (0, 1)],
+                        [P6[k][1 + 2 * h] for k in range(K) for h in (0, 1)])
+        s_w = sd.call(_wg_group, [gs2[:, k * D:(k + 1) * D] for k in range(K)], [c16] * K, [P6[k][4] for k in range(K)])
+        dchs = torch.bmm(gab, Wab, torch.float32)                             # [K, M, C]
         dcs = torch.mm(gs2, Ws, out_dtype=torch.float32)                      # [M, C]
         dev = gab.device
-        P6 = [ctx.params[6 * k: 6 * k + 6] for k in range(K)]
         ctx.params = None
         # biases: column sums into (or added to, in place) their outputs, one launch
         segs = [(gab[k, :, :D], P6[k][2]) for k in range(K)] + [(gs2[:, k * D:(k + 1) * D], P6[k][5]) for k in range(K)]
@@ -398,17 +434,14 @@ class CondMods(torch.autograd.Function):
         E.colsum_multi_acc([s for s, _ in segs], res, [int(t is not None) for t in tg], _tickets(dev))
         dbab = [None if t is not None else r for t, r in zip(tg[:K], res[:K])]
         dbs2 = [None if t is not None else r for t, r in zip(tg[K:], res[K:])]
-        dcond = torch.empty(M, C, device=dev, dtype=torch.float32)
+        dcond = torch.empty(M, C, device=dev, dtype=cdt if cdt in (torch.float32, torch.bfloat16) else torch.float32)
         tw = [target(p[0]) for p in P6]
         rows = [t if t is not None else torch.empty(C, device=dev, dtype=torch.float32) for t in tw]
         E.cond_bwd_acc(dchs, c16, rs, wc, dcs, dcond, rows, [int(t is not None) for t in tw])
         dwc = [None if t is not None else r for t, r in zip(tw, rows)]
-        dWs3 = dWs.view(K, D, C)
-        # the weight matrices: one multi-tensor add into the .grad tensors that take it, on the side stream after their GEMMs
-        big = sd.call(accumulate, [p for p6 in P6 for p in (p6[1], p6[3], p6[4])],
-                      [g for k in range(K) for g in (dWab[k, :D], dWab[k, D:], dWs3[k])])
+        big = [g for k in range(K) for g in (gab_w[2 * k], gab_w[2 * k + 1], s_w[k])]
         sd.join()
-        out = [dcond.view(B, N, C).to(cdt), None, None, None]
+        out = [dcond.view(B, N, C).to(cdt), None, None, None]   # (no-op for an fp32 / bf16 cond)
         for k in range(K):
             out += [dwc[k], big[3 * k], dbab[k], big[3 * k + 1], big[3 * k + 2], dbs2[k]]
         return tuple(out)

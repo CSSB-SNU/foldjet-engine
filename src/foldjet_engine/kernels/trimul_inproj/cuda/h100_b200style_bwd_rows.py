@@ -298,7 +298,9 @@ extern "C" __global__ void mw_b200style_pack_cat(bf* __restrict__ dst, const bf*
 // grads_out: every leaf gradient after dx from the fp32 GEMM results and the affine sums, in its own fresh tensor and dtype.
 // blockIdx.y = gradient k: 0..3 wl, wlg, wr, wrg (rows of dw: dv / dg interleaved in 32-row blocks), 4 wg (dw rows 4 h ..), 5 wp
 // (go (dwp_mm - r1) + r0 bo, torch's operation order, no contraction), 6..9 gi, bi, go, bo (acc slices).
-struct GradsOut { const float *dw, *mwp, *acc, *go, *bo; void *o0, *o1, *o2, *o3, *o4, *o5, *o6, *o7, *o8, *o9; int f32, h, d, add; };
+// ldm > 0: mwp is the dwp GEMM's whole [d, ldm >= h + 2] output (r1 = the sum of its two mean columns h, h + 1; r0 = 0), else [d, h]
+// contiguous with r0, r1 in acc[0 : 2 d].
+struct GradsOut { const float *dw, *mwp, *acc, *go, *bo; void *o0, *o1, *o2, *o3, *o4, *o5, *o6, *o7, *o8, *o9; int f32, h, d, add, ldm; };
 __device__ __forceinline__ void put(void* o, size_t i, float v, bool f32) {
   if (f32) static_cast<float*>(o)[i] = v; else static_cast<bf*>(o)[i] = __float2bfloat16_rn(v);
 }
@@ -323,9 +325,17 @@ extern "C" __global__ void mw_b200style_grads_out(const GradsOut p) {
     const int c4 = h / 4;
     if (i >= (size_t)d * c4) return;
     const int r = (int)(i / c4), c = (int)(i % c4) * 4;
-    const float4 mv = reinterpret_cast<const float4*>(p.mwp)[i];
-    const float m4[4] = {mv.x, mv.y, mv.z, mv.w};
-    const float r1 = p.acc[d + r], r0 = p.acc[r];
+    float m4[4], r1, r0;
+    if (p.ldm > 0) {
+      const float* row = p.mwp + (size_t)r * p.ldm;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) m4[j] = row[c + j];
+      r1 = __fadd_rn(row[h], row[h + 1]); r0 = 0.f;
+    } else {
+      const float4 mv = reinterpret_cast<const float4*>(p.mwp)[i];
+      m4[0] = mv.x; m4[1] = mv.y; m4[2] = mv.z; m4[3] = mv.w;
+      r1 = p.acc[d + r]; r0 = p.acc[r];
+    }
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __fadd_rn(__fmul_rn(p.go[c + j], __fsub_rn(m4[j], r1)), __fmul_rn(r0, p.bo[c + j]));
@@ -393,8 +403,10 @@ def pack_cat(wl, wlg, wr, wrg, wg):
     return out
 
 
-def grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into=(), into_mask=0, add_mask=0):
-    """The ten leaf gradients after dx (wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo), fp32 where master_mask has its bit.
+def grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into=(), into_mask=0, add_mask=0, mwp_ld=0):
+    """The ten leaf gradients after dx (wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo), fp32 where master_mask has its bit. mwp_ld > 0: mwp is
+    the dwp GEMM's whole [d, mwp_ld] output (``h100_b200style_k3gate.dwp_ext``; r1 from its mean columns, r0 = 0), else [d, h] with r0, r1
+    in acc[: 2 d].
 
     Leaves with an ``into_mask`` bit (fp32 only) go into the next tensor of ``into`` (their ``.grad``): written, or added where
     ``add_mask`` has the bit; their slot in the result is an empty placeholder. The others are fresh tensors."""
@@ -413,5 +425,5 @@ def grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into=(), into_mask=0, add
             dst.append(t)
             outs.append(t)
     _launch("mw_b200style_grads_out", ((max(d * d, d * h) // 4 + 255) // 256, 10, 1),
-            [dw, mwp, acc, go, bo, *dst, master_mask, h, d, add_mask & into_mask])
+            [dw, mwp, acc, go, bo, *dst, master_mask, h, d, add_mask & into_mask, mwp_ld])
     return outs

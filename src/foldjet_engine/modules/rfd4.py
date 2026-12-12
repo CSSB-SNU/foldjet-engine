@@ -425,6 +425,17 @@ class RFD4PairUpdate(BackendModule):
             return f"pair width {z.shape[-1]}"
         return None
 
+    def _pair_projection(self, s: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """``linear_x(layer_norm_in(s * mask))``: in training on the engine's row kernel + GEMM (no autocast casts, gradients into .grad)."""
+        ln, lin = self.layer_norm_in, self.linear_x
+        params = (ln.weight, ln.bias, lin.weight)
+        if (torch.is_grad_enabled() and s.dtype == torch.bfloat16 and mask.dtype == torch.bool and lin.bias is None
+                and all(p is not None and p.dtype == torch.float32 for p in params) and s.shape[-1] % 8 == 0 and s.shape[-1] <= 2048):
+            from foldjet_engine.kernels.rfd4_seqfeat.cuda.ops import ln_linear
+
+            return ln_linear(s, mask, ln.weight, ln.bias, lin.weight, ln.eps)
+        return lin(ln(s * mask[..., None]))
+
     def _forward_cuda(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         from foldjet_engine.kernels.rfd4_pair_transition.cuda.ops import pair_transition
         from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_pairwrite as pairwrite
@@ -433,7 +444,7 @@ class RFD4PairUpdate(BackendModule):
         out = None
         # in training only: without autograd the fused write costs what it saves
         if torch.is_grad_enabled() and self.tri_mult_out.engine.backend == "cuda":
-            pp = self.linear_x(self.layer_norm_in(s * mask[..., None]))
+            pp = self._pair_projection(s, mask)
             if pairwrite.serves(self.tri_mult_out.engine, z, pp, mask):
                 out = pairwrite.trimul_pair_write(self.tri_mult_out.engine, z, pp, mask)
                 pair_mask = mask[:, None, :] & mask[:, :, None]

@@ -9,6 +9,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <stdint.h>
 
 typedef __nv_bfloat16 bf16;
@@ -478,8 +479,9 @@ __global__ void __launch_bounds__(128) k_cond_fwd(const bf16* __restrict__ cond,
   if (LANE == 0) rs[row] = r;
 }
 // dcond = RMS backward of dchat = sum_k dchs[k] wc[k], plus dcs (the output-scale Linears' input gradient, fp32)
+template <class OT>   // dcond fp32 or bf16 (the cond dtype: no cast kernel after)
 __global__ void __launch_bounds__(128) k_cond_bwd(const float* __restrict__ dchs, const bf16* __restrict__ cond, const float* __restrict__ rs,
-                                                  const float* __restrict__ wc, int K, const float* __restrict__ dcs, float* __restrict__ dcond, int M) {
+                                                  const float* __restrict__ wc, int K, const float* __restrict__ dcs, OT* __restrict__ dcond, int M) {
   ROW;
   float v[8], d[8], dot = 0.f;
   ld8(cond + (size_t)row * 256 + COL(0), v);
@@ -497,7 +499,8 @@ __global__ void __launch_bounds__(128) k_cond_bwd(const float* __restrict__ dchs
   dot = wsum(dot) / 256;
 #pragma unroll
   for (int k = 0; k < 8; k++) d[k] += r * (g[k] - v[k] * dot);
-  st8f(dcond + (size_t)row * 256 + COL(0), d);
+  if constexpr (sizeof(OT) == 4) st8f(dcond + (size_t)row * 256 + COL(0), d);
+  else st8(dcond + (size_t)row * 256 + COL(0), d);
 }
 // dwc[k][c] = sum_m dchs[k][m][c] cond[m][c] rs[m]: grid (C / 32, K), 256 threads = 32 columns x 8 row groups, fixed order
 struct RowOut { float* p[64]; int acc[64]; };   // per AdaLN k: its [256] output (accumulated into when acc[k])
@@ -705,7 +708,11 @@ void cond_bwd_acc(at::Tensor dchs, at::Tensor cond, at::Tensor rs, at::Tensor wc
     TORCH_CHECK(dwcs[k].scalar_type() == at::kFloat && dwcs[k].is_contiguous() && dwcs[k].numel() == 256);
     ro.p[k] = F32(dwcs[k]); ro.acc[k] = acc.empty() ? 0 : (int)(acc[k] != 0);
   }
-  k_cond_bwd<<<M / 4, 128, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), F32(wc), K, F32(dcs), F32(dcond), M);
+  if (dcond.scalar_type() == at::kFloat) k_cond_bwd<float><<<M / 4, 128, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), F32(wc), K, F32(dcs), F32(dcond), M);
+  else {
+    TORCH_CHECK(dcond.scalar_type() == at::kBFloat16, "dcond: fp32 or bf16");
+    k_cond_bwd<bf16><<<M / 4, 128, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), F32(wc), K, F32(dcs), BF(dcond), M);
+  }
   k_cond_dw<<<dim3(256 / 32, K), 256, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), ro, M);
 }
 void cond_bwd(at::Tensor dchs, at::Tensor cond, at::Tensor rs, at::Tensor wc, at::Tensor dcs, at::Tensor dcond, at::Tensor dwc) {
@@ -793,20 +800,27 @@ void attn_fwd(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Te
   switch (N / 64) { FW(1) FW(2) FW(3) FW(4) FW(5) FW(6) FW(7) FW(8) default: TORCH_CHECK(false, "attention: N up to 512"); }
 #undef FW
 }
-template <int NB, int QS, class BT>
+template <int NB, int QS, class BT, class DT>
 static void bwd_launch_t(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias,
                        at::Tensor dqp, at::Tensor dk, at::Tensor dv, int B, int H) {
   const int smem = 16384 + 2 * (16384 + 4096 * sizeof(BT)) + 8192 + 2 * 128 * 4;
-  auto k = k_attn_bwd<NB, QS, BT>;
+  auto k = k_attn_bwd<NB, QS, BT, DT>;
   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  k<<<dim3(NB, H, B * QS), 128, smem, S()>>>(CBF(QK), CBF(P), CBF(dO), reinterpret_cast<const BT*>(bias.data_ptr()), F32(lse), F32(Dd), reinterpret_cast<BT*>(dbias.data_ptr()),
+  k<<<dim3(NB, H, B * QS), 128, smem, S()>>>(CBF(QK), CBF(P), CBF(dO), reinterpret_cast<const BT*>(bias.data_ptr()), F32(lse), F32(Dd), reinterpret_cast<DT*>(dbias.data_ptr()),
                                              F32(dqp), F32(dk), F32(dv), H, 0.125f * LOG2E, 0.125f);
 }
 template <int NB, int QS>
 static void bwd_launch(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias,
                        at::Tensor dqp, at::Tensor dk, at::Tensor dv, int B, int H) {
-  if (bias.scalar_type() == at::kFloat) bwd_launch_t<NB, QS, float>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
-  else bwd_launch_t<NB, QS, bf16>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+  const bool d32 = dbias.scalar_type() == at::kFloat;
+  TORCH_CHECK(d32 || dbias.scalar_type() == at::kBFloat16, "dbias: fp32 or bf16");
+  if (bias.scalar_type() == at::kFloat) {
+    if (d32) bwd_launch_t<NB, QS, float, float>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+    else bwd_launch_t<NB, QS, float, bf16>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+  } else {
+    TORCH_CHECK(!d32, "a bf16 bias takes a bf16 dbias");
+    bwd_launch_t<NB, QS, bf16, bf16>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+  }
 }
 // the query split QS of the backward core = dk.size(0) = dv.size(0) (1, or 2 when N / 64 is even)
 void attn_bwd(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias, at::Tensor dqp,
@@ -819,7 +833,44 @@ void attn_bwd(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::T
 #undef BW
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Grouped weight gradients: out_i [R, C] fp32 (row-major, contiguous) = A_i^T B_i for A_i [M, R] bf16 (row stride lda, the same for all i)
+// and B_i [M, C] bf16 (row stride ldb), as ONE cuBLAS pointer-array batched GEMM (beta 0: write; 1: add). The pointer arrays are written
+// on the device by a small kernel from its arguments (CUDA-graph safe: no host copy).
+#define WG_MAX 96
+struct WgPtrs { const void* a[WG_MAX]; const void* b[WG_MAX]; void* c[WG_MAX]; int n; };
+__global__ void k_wg_ptrs(WgPtrs p, const void** pa, const void** pb, void** pc) {
+  const int i = threadIdx.x;
+  if (i < p.n) { pa[i] = p.b[i]; pb[i] = p.a[i]; pc[i] = p.c[i]; }   // column-major: out^T [C, R] = B^T A
+}
+void wgrad_group(std::vector<at::Tensor> As, std::vector<at::Tensor> Bs, std::vector<at::Tensor> outs, int64_t add) {
+  const int n = (int)As.size();
+  TORCH_CHECK(n >= 1 && n <= WG_MAX && (int)Bs.size() == n && (int)outs.size() == n);
+  const int64_t M = As[0].size(0), R = As[0].size(1), C = Bs[0].size(1), lda = As[0].stride(0), ldb = Bs[0].stride(0);
+  WgPtrs p{};
+  p.n = n;
+  for (int i = 0; i < n; i++) {
+    TORCH_CHECK(As[i].scalar_type() == at::kBFloat16 && Bs[i].scalar_type() == at::kBFloat16 && outs[i].scalar_type() == at::kFloat);
+    TORCH_CHECK(As[i].size(0) == M && As[i].size(1) == R && As[i].stride(1) == 1 && As[i].stride(0) == lda, "A ", i);
+    TORCH_CHECK(Bs[i].size(0) == M && Bs[i].size(1) == C && Bs[i].stride(1) == 1 && Bs[i].stride(0) == ldb, "B ", i);
+    TORCH_CHECK(outs[i].is_contiguous() && outs[i].numel() == R * C, "out ", i);
+    p.a[i] = As[i].data_ptr(); p.b[i] = Bs[i].data_ptr(); p.c[i] = outs[i].data_ptr();
+  }
+  auto arr = at::empty({3 * n}, As[0].options().dtype(at::kLong));
+  void** base = reinterpret_cast<void**>(arr.data_ptr());
+  const void** pa = const_cast<const void**>(base);
+  const void** pb = const_cast<const void**>(base + n);
+  void** pc = base + 2 * n;
+  k_wg_ptrs<<<1, WG_MAX, 0, S()>>>(p, pa, pb, pc);
+  cublasHandle_t h = at::cuda::getCurrentCUDABlasHandle();   // on the current stream, with PyTorch's workspace
+  const float alpha = 1.f, beta = add ? 1.f : 0.f;
+  const cublasStatus_t st = cublasGemmBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_T, (int)C, (int)R, (int)M, &alpha, pa, CUDA_R_16BF, (int)ldb, pb,
+                                                CUDA_R_16BF, (int)lda, &beta, pc, CUDA_R_32F, (int)C, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+  TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "cublasGemmBatchedEx: ", (int)st);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("wgrad_group", &wgrad_group);
   m.def("r1_fwd", &r1_fwd); m.def("r1_bwd", &r1_bwd); m.def("qk_fwd", &qk_fwd); m.def("qk_bwd", &qk_bwd);
   m.def("r3_fwd", &r3_fwd); m.def("r3_bwd", &r3_bwd); m.def("r4_fwd", &r4_fwd); m.def("r4_bwd", &r4_bwd);
   m.def("swiglu_fwd", &swiglu_fwd); m.def("swiglu_bwd", &swiglu_bwd); m.def("attn_prep", &attn_prep);

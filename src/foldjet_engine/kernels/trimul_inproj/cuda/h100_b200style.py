@@ -815,7 +815,12 @@ def backward(
                 dt,
                 acc[4 * d :],
             )
-        mwp = KG.dwp_r1(dpr, tri, h, m, acc, d) if fused else G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True)
+        if fused and rows:   # grads_out reads the GEMM output as it is
+            mwp = KG.dwp_ext(dpr, tri, h, m)
+            mwp_ld = mwp.shape[1]
+        else:
+            mwp = KG.dwp_r1(dpr, tri, h, m, acc, d) if fused else G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True)
+            mwp_ld = 0
         # glue (hidden != pair rows path): the dwp affine, the gradient unpacking and the dtype casts in grads_out; the K1 weight stream
         # and the dxn operand [w1; wg] packed together (no torch.cat)
         dwp = None if rows else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
@@ -846,7 +851,7 @@ def backward(
                 dxn, x.view(m, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(m, d), acc[2 * d : 4 * d]
             )
         if rows:
-            return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask)]
+            return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask, mwp_ld)]
         packed = dw[: 2 * p].reshape(p // 32, 2, 32, d)
         dg = packed[:, 0].reshape(p, d)
         dv = packed[:, 1].reshape(p, d)

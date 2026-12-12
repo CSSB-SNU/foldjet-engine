@@ -313,7 +313,157 @@ at::Tensor swiglu_bwd(at::Tensor dh, at::Tensor U, at::Tensor mask) {
   return dU;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// y = LayerNorm(s * mask) (weight, bias; fp32 inside, bf16 out: what autocast's fp32 layer_norm then the bf16 cast of the following
+// Linear give), block per row; backward: ds = mask * rstd (g - mean(g) - xhat mean(g xhat)), g = dy w (dy fp32), and the weight / bias
+// gradients as column sums over the rows in a fixed order (row splits, then a final pass that writes or adds into the given tensors).
+#define LNC 2   // up to 2 x 8 x 128 = 2048 channels
+DEVI float bsum128(float v, float* sh) {
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+  __syncthreads();
+  return (sh[0] + sh[1]) + (sh[2] + sh[3]);
+}
+__global__ void __launch_bounds__(128) k_ln_fwd(const bf16* __restrict__ s, const uint8_t* __restrict__ mask, const float* __restrict__ w,
+                                                const float* __restrict__ b, int D, float eps, bf16* __restrict__ y, float* __restrict__ mean_o,
+                                                float* __restrict__ rstd_o) {
+  __shared__ float sh[4];
+  const long row = blockIdx.x;
+  const int nch = D / 8;
+  const float m = mask[row] ? 1.f : 0.f;
+  float v[LNC][8];
+  float sum = 0.f;
+#pragma unroll
+  for (int i = 0; i < LNC; i++) {
+    const int ch = threadIdx.x + 128 * i;
+    if (ch < nch) {
+      ld8(s + row * D + ch * 8, v[i]);
+#pragma unroll
+      for (int k = 0; k < 8; k++) { v[i][k] *= m; sum += v[i][k]; }
+    }
+  }
+  const float mu = bsum128(sum, sh) / (float)D;
+  float sq = 0.f;
+#pragma unroll
+  for (int i = 0; i < LNC; i++)
+    if (threadIdx.x + 128 * i < nch)
+#pragma unroll
+      for (int k = 0; k < 8; k++) { const float d = v[i][k] - mu; sq += d * d; }
+  const float r = rsqrtf(bsum128(sq, sh) / (float)D + eps);
+#pragma unroll
+  for (int i = 0; i < LNC; i++) {
+    const int ch = threadIdx.x + 128 * i;
+    if (ch < nch) {
+      float o[8];
+#pragma unroll
+      for (int k = 0; k < 8; k++) o[k] = (v[i][k] - mu) * r * w[ch * 8 + k] + b[ch * 8 + k];
+      st8(y + row * D + ch * 8, o);
+    }
+  }
+  if (threadIdx.x == 0) { mean_o[row] = mu; rstd_o[row] = r; }
+}
+__global__ void __launch_bounds__(128) k_ln_bwd(const float* __restrict__ dy, const bf16* __restrict__ s, const uint8_t* __restrict__ mask,
+                                                const float* __restrict__ w, const float* __restrict__ mean, const float* __restrict__ rstd, int D,
+                                                bf16* __restrict__ ds) {
+  __shared__ float sh[4];
+  const long row = blockIdx.x;
+  const int nch = D / 8;
+  const float m = mask[row] ? 1.f : 0.f, mu = mean[row], r = rstd[row];
+  float g[LNC][8], xh[LNC][8];
+  float a = 0.f, c = 0.f;
+#pragma unroll
+  for (int i = 0; i < LNC; i++) {
+    const int ch = threadIdx.x + 128 * i;
+    if (ch < nch) {
+      ld8(s + row * D + ch * 8, xh[i]);
+#pragma unroll
+      for (int k = 0; k < 8; k++) {
+        xh[i][k] = (xh[i][k] * m - mu) * r;
+        g[i][k] = dy[row * D + ch * 8 + k] * w[ch * 8 + k];
+        a += g[i][k]; c += g[i][k] * xh[i][k];
+      }
+    }
+  }
+  a = bsum128(a, sh) / (float)D;
+  c = bsum128(c, sh) / (float)D;
+#pragma unroll
+  for (int i = 0; i < LNC; i++) {
+    const int ch = threadIdx.x + 128 * i;
+    if (ch < nch) {
+      float o[8];
+#pragma unroll
+      for (int k = 0; k < 8; k++) o[k] = m * r * (g[i][k] - a - xh[i][k] * c);
+      st8(ds + row * D + ch * 8, o);
+    }
+  }
+}
+// grid (D / 32, RS), 256 threads = 32 columns x 8 row lanes; part [RS][2][D]: (dw, db) of the row split
+__global__ void __launch_bounds__(256) k_ln_cols(const float* __restrict__ dy, const bf16* __restrict__ s, const uint8_t* __restrict__ mask,
+                                                 const float* __restrict__ mean, const float* __restrict__ rstd, long M, int D, float* __restrict__ part) {
+  __shared__ float red[2][8][33];
+  const int cx = threadIdx.x & 31, ry = threadIdx.x >> 5, c = blockIdx.x * 32 + cx, rs = blockIdx.y, RS = gridDim.y;
+  const long per = (M + RS - 1) / RS, r0 = rs * per, r1 = min(M, r0 + per);
+  float sw = 0.f, sb = 0.f;
+  if (c < D)
+    for (long row = r0 + ry; row < r1; row += 8) {
+      const float d = dy[row * D + c];
+      const float xh = (__bfloat162float(s[row * D + c]) * (mask[row] ? 1.f : 0.f) - mean[row]) * rstd[row];
+      sw += d * xh; sb += d;
+    }
+  red[0][ry][cx] = sw; red[1][ry][cx] = sb;
+  __syncthreads();
+  if (ry < 2 && c < D) {
+    float t = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) t += red[ry][j][cx];
+    part[((long)rs * 2 + ry) * D + c] = t;
+  }
+}
+__global__ void k_ln_cols_fin(const float* __restrict__ part, int RS, int D, float* __restrict__ dw, float* __restrict__ db, int add) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= D) return;
+  float a = 0.f, b = 0.f;
+  for (int i = 0; i < RS; i++) { a += part[((long)i * 2) * D + c]; b += part[((long)i * 2 + 1) * D + c]; }
+  dw[c] = (add & 1) ? dw[c] + a : a;
+  db[c] = (add & 2) ? db[c] + b : b;
+}
+// -> {y bf16 [M, D], mean [M], rstd [M]}
+std::vector<at::Tensor> ln_fwd(at::Tensor s, at::Tensor mask, at::Tensor w, at::Tensor b, double eps) {
+  TORCH_CHECK(s.scalar_type() == at::kBFloat16 && s.is_contiguous() && s.dim() == 2 && s.size(1) % 8 == 0 && s.size(1) <= 8 * 128 * LNC);
+  const long M = s.size(0); const int D = (int)s.size(1);
+  TORCH_CHECK(mask.scalar_type() == at::kBool && mask.is_contiguous() && mask.numel() == M);
+  TORCH_CHECK(w.scalar_type() == at::kFloat && b.scalar_type() == at::kFloat && w.numel() == D && b.numel() == D && w.is_contiguous() && b.is_contiguous());
+  auto y = at::empty_like(s);
+  auto mean = at::empty({M}, w.options()), rstd = at::empty({M}, w.options());
+  if (M > 0)
+    k_ln_fwd<<<(unsigned)M, 128, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const bf16*>(s.data_ptr()),
+        reinterpret_cast<const uint8_t*>(mask.data_ptr()), w.data_ptr<float>(), b.data_ptr<float>(), D, (float)eps,
+        reinterpret_cast<bf16*>(y.data_ptr()), mean.data_ptr<float>(), rstd.data_ptr<float>());
+  return {y, mean, rstd};
+}
+// dy fp32 [M, D]; dw / db: fp32 [D] to write (add bit 0 / 1: add into); -> ds bf16 [M, D]
+at::Tensor ln_bwd(at::Tensor dy, at::Tensor s, at::Tensor mask, at::Tensor w, at::Tensor mean, at::Tensor rstd, at::Tensor dw, at::Tensor db,
+                  int64_t add) {
+  const long M = s.size(0); const int D = (int)s.size(1);
+  TORCH_CHECK(dy.scalar_type() == at::kFloat && dy.is_contiguous() && dy.numel() == M * D);
+  TORCH_CHECK(dw.scalar_type() == at::kFloat && db.scalar_type() == at::kFloat && dw.is_contiguous() && db.is_contiguous() && dw.numel() == D && db.numel() == D);
+  auto ds = at::empty_like(s);
+  auto st = at::cuda::getCurrentCUDAStream();
+  const int RS = 32;
+  auto part = at::empty({RS, 2, D}, dy.options());
+  if (M > 0)
+    k_ln_bwd<<<(unsigned)M, 128, 0, st>>>(dy.data_ptr<float>(), reinterpret_cast<const bf16*>(s.data_ptr()), reinterpret_cast<const uint8_t*>(mask.data_ptr()),
+                                         w.data_ptr<float>(), mean.data_ptr<float>(), rstd.data_ptr<float>(), D, reinterpret_cast<bf16*>(ds.data_ptr()));
+  k_ln_cols<<<dim3((unsigned)((D + 31) / 32), RS), 256, 0, st>>>(dy.data_ptr<float>(), reinterpret_cast<const bf16*>(s.data_ptr()),
+      reinterpret_cast<const uint8_t*>(mask.data_ptr()), mean.data_ptr<float>(), rstd.data_ptr<float>(), M, D, part.data_ptr<float>());
+  k_ln_cols_fin<<<(D + 127) / 128, 128, 0, st>>>(part.data_ptr<float>(), RS, D, dw.data_ptr<float>(), db.data_ptr<float>(), (int)add);
+  return ds;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("ln_fwd", &ln_fwd);
+  m.def("ln_bwd", &ln_bwd);
   m.def("assemble", &assemble);
   m.def("emb_grad", &emb_grad);
   m.def("cast_pad", &cast_pad);
