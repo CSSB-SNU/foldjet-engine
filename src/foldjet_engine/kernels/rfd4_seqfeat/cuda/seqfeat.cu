@@ -461,7 +461,122 @@ at::Tensor ln_bwd(at::Tensor dy, at::Tensor s, at::Tensor mask, at::Tensor w, at
   return ds;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Upstream ``align_chirality`` (the packed chirality vectors oriented / moved to the noisy CA state) without its host round trips: one
+// thread per vector slot (b, n, s). A slot with owner o >= 0 (o = anchor token * S + source block) whose owner frame is active
+// (frames[b, o / S, o % S, 0] >= 0 and the anchor token real) is turned by that frame's proper rotation (rotate) and moved by its noisy
+// origin (translate); other slots keep their vector; padding is zero. The frame's rotation, as upstream: origin = mean of the noisy CA of
+// its two origin atoms, per neighbour k (frames[..., 2 + k], -1: absent) the supplied vector of that neighbour's slot and the unit noisy
+// direction from the origin; H = sum_k supplied_k^T noisy_k; R maximises tr(R^T H) over proper rotations. Upstream takes R from an SVD of
+// H (fp32); here from Horn's quaternion (the top eigenvector of the 4x4 symmetric form of H, fp64 Jacobi): the same R wherever the optimum
+// is unique (upstream: "an arbitrary optimum when non-unique"). Upstream's input checks (frames on padding, non-finite vectors) read the
+// device back; they are not made here.
+#define CHIR_K 6
+DEVI long wrap(long i, long n) { return i < 0 ? i + n : i; }
+__device__ void horn_rotation(const double H[3][3], float R[3][3]) {
+  const double Sxx = H[0][0], Sxy = H[0][1], Sxz = H[0][2], Syx = H[1][0], Syy = H[1][1], Syz = H[1][2], Szx = H[2][0], Szy = H[2][1], Szz = H[2][2];
+  double A[4][4] = {{Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx},
+                    {Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz},
+                    {Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy},
+                    {Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz}};
+  double V[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+  for (int sweep = 0; sweep < 30; sweep++) {
+    double off = 0.0;
+    for (int p = 0; p < 4; p++) for (int q = p + 1; q < 4; q++) off += A[p][q] * A[p][q];
+    if (off < 1e-30) break;
+    for (int p = 0; p < 4; p++) {
+      for (int q = p + 1; q < 4; q++) {
+        if (fabs(A[p][q]) < 1e-300) continue;
+        const double theta = (A[q][q] - A[p][p]) / (2.0 * A[p][q]);
+        const double t = (theta >= 0 ? 1.0 : -1.0) / (fabs(theta) + sqrt(theta * theta + 1.0));
+        const double c = 1.0 / sqrt(t * t + 1.0), s = t * c;
+        for (int k = 0; k < 4; k++) {   // A <- J^T A J
+          const double akp = A[k][p], akq = A[k][q];
+          A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq;
+        }
+        for (int k = 0; k < 4; k++) {
+          const double apk = A[p][k], aqk = A[q][k];
+          A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk;
+        }
+        for (int k = 0; k < 4; k++) {
+          const double vkp = V[k][p], vkq = V[k][q];
+          V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq;
+        }
+      }
+    }
+  }
+  int best = 0;
+  for (int i = 1; i < 4; i++) if (A[i][i] > A[best][best]) best = i;
+  double q0 = V[0][best], q1 = V[1][best], q2 = V[2][best], q3 = V[3][best];
+  const double nq = sqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+  q0 /= nq; q1 /= nq; q2 /= nq; q3 /= nq;
+  // column-vector rotation M (maximises sum q_k^T M p_k = tr(M H)); upstream's row-vector rotation is R = M^T
+  const double M[3][3] = {{q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3, 2 * (q1 * q2 - q0 * q3), 2 * (q1 * q3 + q0 * q2)},
+                          {2 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2 * (q2 * q3 - q0 * q1)},
+                          {2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3}};
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i][j] = (float)M[j][i];
+}
+__global__ void k_align_chirality(const float* __restrict__ chir, const float* __restrict__ xt, const uint8_t* __restrict__ valid,
+                                  const int64_t* __restrict__ frames, const int64_t* __restrict__ owners, int B, int N, int S, int FW,
+                                  int rotate, int translate, float* __restrict__ out) {
+  const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (long)B * N * S) return;
+  const int s = (int)(t % S);
+  const long bn = t / S;
+  const int b = (int)(bn / N);
+  const float* v = chir + t * 3;
+  float o[3] = {v[0], v[1], v[2]};
+  const int64_t own = owners[t];
+  if (own >= 0) {
+    const long ci = own / S, blk = own % S;
+    const int64_t* f = frames + (((long)b * N + ci) * S + blk) * FW;
+    if (ci < N && f[0] >= 0 && valid[(long)b * N + ci]) {
+      const float* xb = xt + (long)b * N * 3;
+      const long o0 = wrap(f[0], N), o1 = wrap(f[1], N);
+      float org[3];
+      for (int i = 0; i < 3; i++) org[i] = (xb[o0 * 3 + i] + xb[o1 * 3 + i]) / 2.f;
+      if (rotate) {
+        double H[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+        for (int k = 0; k < FW - 2 && k < CHIR_K; k++) {
+          const int64_t nb = f[2 + k];
+          if (nb < 0) continue;
+          const float* sv = chir + (((long)b * N + nb) * S + blk) * 3;
+          float d[3], nrm = 0.f;
+          for (int i = 0; i < 3; i++) { d[i] = xb[nb * 3 + i] - org[i]; nrm += d[i] * d[i]; }
+          nrm = fmaxf(sqrtf(nrm), 1e-8f);
+          for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) H[i][j] += (double)sv[i] * (double)(d[j] / nrm);
+        }
+        float R[3][3];
+        horn_rotation(H, R);
+        float y[3];
+        for (int j = 0; j < 3; j++) y[j] = v[0] * R[0][j] + v[1] * R[1][j] + v[2] * R[2][j];
+        o[0] = y[0]; o[1] = y[1]; o[2] = y[2];
+      }
+      if (translate) for (int i = 0; i < 3; i++) o[i] += org[i];
+    }
+  }
+  const float keep = valid[bn] ? 1.f : 0.f;
+  float* w = out + t * 3;
+  for (int i = 0; i < 3; i++) w[i] = o[i] * keep;
+}
+// chir [B, N, 3 S] fp32, xt [B, N, 3] fp32, valid [B, N] bool, frames [B, N, S, FW] int64, owners [B, N, S] int64 -> [B, N, 3 S] fp32
+at::Tensor align_chirality(at::Tensor chir, at::Tensor xt, at::Tensor valid, at::Tensor frames, at::Tensor owners, bool rotate, bool translate) {
+  TORCH_CHECK(chir.scalar_type() == at::kFloat && xt.scalar_type() == at::kFloat && chir.is_contiguous() && xt.is_contiguous());
+  TORCH_CHECK(valid.scalar_type() == at::kBool && valid.is_contiguous() && frames.scalar_type() == at::kLong && owners.scalar_type() == at::kLong);
+  TORCH_CHECK(frames.is_contiguous() && owners.is_contiguous() && frames.dim() == 4 && frames.size(-1) <= CHIR_K + 2);
+  const int B = (int)chir.size(0), N = (int)chir.size(1), S = (int)(chir.size(2) / 3), FW = (int)frames.size(-1);
+  TORCH_CHECK(chir.size(2) == 3 * S && frames.size(2) == S && owners.numel() == (long)B * N * S && xt.numel() == (long)B * N * 3);
+  auto out = at::empty_like(chir);
+  const long n = (long)B * N * S;
+  if (n > 0)
+    k_align_chirality<<<(unsigned)((n + 127) / 128), 128, 0, at::cuda::getCurrentCUDAStream()>>>(chir.data_ptr<float>(), xt.data_ptr<float>(),
+        reinterpret_cast<const uint8_t*>(valid.data_ptr()), frames.data_ptr<int64_t>(), owners.data_ptr<int64_t>(), B, N, S, FW,
+        (int)rotate, (int)translate, out.data_ptr<float>());
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("align_chirality", &align_chirality);
   m.def("ln_fwd", &ln_fwd);
   m.def("ln_bwd", &ln_bwd);
   m.def("assemble", &assemble);

@@ -15,8 +15,6 @@ from pathlib import Path
 import torch
 
 from foldjet_engine.kernels._compile import opaque
-import weakref
-
 from foldjet_engine.kernels._grad_into import accumulate, fresh, target
 from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
@@ -105,10 +103,11 @@ def _folded(ws, Ws):
     return torch.cat((wp, wp.new_zeros((hp - wp.shape[0], wp.shape[1])))) if wp.shape[0] < hp else wp
 
 
-#: training: id(bias tensor) -> (weakref to it, the pass's holder, its index k): a TokBlock reading this very bias writes its gradient
-#: (bf16, = its dS tile) straight into holder.dT[k] (made at the first such write: no memory held between forward and backward), sets
-#: holder.written[k] and returns None for it
-_DBIAS: dict = {}
+#: training: the holder of the bias gradients of the pass just run (picked up by the wrapper right after apply, which hands each returned
+#: bias tensor its (holder, k) as ``_foldjet_dslot``): a TokBlock reading that bias writes its gradient (bf16, = its dS tile) straight into
+#: holder.buffer()[k] (made at the first such write: no memory held between forward and backward), sets holder.written[k] and returns
+#: None for it
+_LAST: list = [None]
 
 
 class _Holder:
@@ -122,16 +121,16 @@ class _Holder:
 
 
 def dbias_slot(bias: torch.Tensor):
-    """(holder, k) of a bias made by :class:`_SharedBias` in a training pass, else None: ``holder.buffer()[k]`` takes its bf16 gradient,
-    then ``holder.written[k] = True``."""
-    ent = _DBIAS.get(id(bias))
-    if ent is None or ent[0]() is not bias:
-        return None
-    return ent[1], ent[2]
+    """(holder, k) of a bias made by :class:`_SharedBias` in a training pass, else None."""
+    return getattr(bias, "_foldjet_dslot", None)
 
 
-def _forget(key):
-    return lambda _ref: _DBIAS.pop(key, None)
+def _hand_out(outs, g: int, train: bool):
+    holder, _LAST[0] = _LAST[0], None
+    if train and holder is not None:
+        for k in range(g):
+            outs[k]._foldjet_dslot = (holder, k)
+    return outs
 
 
 def _slot(param: torch.Tensor) -> tuple[torch.Tensor, int, bool]:
@@ -169,9 +168,7 @@ class _SharedBias(torch.autograd.Function):
         biases = out.unbind(0)
         ctx.slots = None
         if train:
-            ctx.slots = _Holder(tuple(out.shape), out.device)
-            for k, b in enumerate(biases):
-                _DBIAS[id(b)] = (weakref.ref(b, _forget(id(b))), ctx.slots, k)
+            ctx.slots = _LAST[0] = _Holder(tuple(out.shape), out.device)
         ctx.save_for_backward(zc, mb, wp, wpt if wpt is not None else wp.new_empty(0), *params)
         ctx.eps, ctx.g, ctx.hg, ctx.bias_dtype, ctx.fast = eps, g, hg, out.dtype, fast
         ctx.params = params
@@ -230,9 +227,11 @@ def shared_bias(z: torch.Tensor, m: torch.Tensor, eps: float, norms_and_projs, f
     Returns (bias per block [B, H, N, N] ..., z) -- use the returned z downstream so its gradient joins dz in one kernel. ``fp32``: the bias
     (the pair-bias logits) in fp32, unrounded -- every training pass, with or without autograd; False: bf16, as upstream's inference."""
     flat = [t for wW in norms_and_projs for t in wW]
-    return _SharedBias.apply(z, m, eps, bool(fp32), _train(z, flat), *flat)
+    train = _train(z, flat)
+    return _hand_out(_SharedBias.apply(z, m, eps, bool(fp32), train, *flat), len(norms_and_projs), train)
 
 
 def attn_bias(z: torch.Tensor, m: torch.Tensor, w: torch.Tensor, W: torch.Tensor, eps: float, fp32: bool) -> torch.Tensor:
     """One block's [B, H, N, N] masked SDPA bias (module docstring; ``fp32`` as in :func:`shared_bias`); N % 128 == 0 (``supported``)."""
-    return _SharedBias.apply(z, m, eps, bool(fp32), _train(z, (w, W)), w, W)[0]
+    train = _train(z, (w, W))
+    return _hand_out(_SharedBias.apply(z, m, eps, bool(fp32), train, w, W), 1, train)[0]

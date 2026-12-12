@@ -195,3 +195,10 @@ def ln_linear(s: torch.Tensor, mask: torch.Tensor, lw: torch.Tensor, lb: torch.T
     weight (all fp32): one row kernel and one GEMM forward; backward two GEMMs, one row kernel and the column sums, the parameter
     gradients straight into ``.grad`` where they may be (_grad_into)."""
     return _LnLinear.apply(s, mask, lw, lb, W, float(eps))
+
+
+def align_chirality(chir: torch.Tensor, xt: torch.Tensor, valid: torch.Tensor, frames: torch.Tensor, owners: torch.Tensor, rotate: bool,
+                    translate: bool) -> torch.Tensor:
+    """Upstream ``align_chirality`` in one kernel, no host round trip (``seqfeat.cu``): chir [B, N, 3 S] fp32, xt (noisy CA) [B, N, 3]
+    fp32, valid [B, N] bool, frames [B, N, S, 2 + K] int64 (K <= 6), owners [B, N, S] int64."""
+    return ext().align_chirality(chir, xt, valid, frames, owners, bool(rotate), bool(translate))

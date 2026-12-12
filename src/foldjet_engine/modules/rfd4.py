@@ -425,6 +425,13 @@ class RFD4PairUpdate(BackendModule):
             return f"pair width {z.shape[-1]}"
         return None
 
+    def _pair_mask(self, mask: torch.Tensor) -> torch.Tensor:
+        """The [B, N, N] pair mask: the fp32 one the trunk made once for this pass (``_shared_pair_mask``), else built here (bool)."""
+        shared = getattr(self, "_shared_pair_mask", None)
+        if shared is not None and shared[0] is mask:
+            return shared[1]
+        return mask[:, None, :] & mask[:, :, None]
+
     def _pair_projection(self, s: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """``linear_x(layer_norm_in(s * mask))``: in training on the engine's row kernel + GEMM (no autocast casts, gradients into .grad)."""
         ln, lin = self.layer_norm_in, self.linear_x
@@ -447,7 +454,7 @@ class RFD4PairUpdate(BackendModule):
             pp = self._pair_projection(s, mask)
             if pairwrite.serves(self.tri_mult_out.engine, z, pp, mask):
                 out = pairwrite.trimul_pair_write(self.tri_mult_out.engine, z, pp, mask)
-                pair_mask = mask[:, None, :] & mask[:, :, None]
+                pair_mask = self._pair_mask(mask)
         if out is None:
             z, pair_mask = self._write(s, z, mask)
             out = self.tri_mult_out(z.to(torch.bfloat16), mask)
@@ -547,6 +554,11 @@ class RFD4Trunk(BackendModule):
 
         blocks = list(self.transformer_layers)
         s, z = s.to(torch.bfloat16), z.to(torch.bfloat16)
+        # one fp32 pair mask for every pair update of this pass (the pair transitions read fp32): not one bool and one fp32 per update
+        pair_mask = (mask[:, None, :] & mask[:, :, None]).float() if mask.dtype == torch.bool else None
+        pairs = [p for p in self.pair_update_layers if p is not None]
+        for p in pairs:
+            p._shared_pair_mask = (mask, pair_mask) if pair_mask is not None else None
         mods = ops.cond_mods([b.cuda_cond_params() for b in blocks], cond, self.config.eps)
         group: list[int] = []
         for i in range(len(blocks)):
@@ -567,6 +579,8 @@ class RFD4Trunk(BackendModule):
             if pair is not None:
                 z = pair(s, z, mask)
             group = []
+        for p in pairs:
+            p._shared_pair_mask = None
         return s, z
 
 

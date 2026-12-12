@@ -214,3 +214,70 @@ def test_ln_linear(rows, d, out):
     for name, pe, pu, p6 in zip(("d ln w", "d ln b", "dW"), (lw, lb, W), pr, p64, strict=True):
         _check(name, pe.grad, pu.grad, p6.grad)
     assert se.grad[~mask].abs().max().item() == 0.0
+
+
+def _align_reference(chir, xt, valid, frames, owners, rotate, translate, dtype):
+    """Upstream ``align_chirality`` slot by slot (SVD proper rotation), in ``dtype``."""
+    B, N, W = chir.shape
+    S = W // 3
+    packed = chir.to(dtype).reshape(B, N, S, 3)
+    x = xt.to(dtype)
+    out = packed.clone()
+    for b in range(B):
+        for n in range(N):
+            for s in range(S):
+                o = int(owners[b, n, s])
+                if o < 0:
+                    continue
+                ci, blk = o // S, o % S
+                f = frames[b, ci, blk]
+                if int(f[0]) < 0 or not bool(valid[b, ci]):
+                    continue
+                org = (x[b, int(f[0])] + x[b, int(f[1])]) / 2
+                v = packed[b, n, s]
+                if rotate:
+                    sup, noi = [], []
+                    for nb in f[2:].tolist():
+                        if nb < 0:
+                            continue
+                        d = x[b, nb] - org
+                        sup.append(packed[b, nb, blk])
+                        noi.append(d / d.norm().clamp_min(1e-8))
+                    H = torch.stack(sup).T @ torch.stack(noi) if sup else torch.zeros(3, 3, dtype=dtype, device=chir.device)
+                    u, _, vh = torch.linalg.svd(H)
+                    sign = torch.linalg.det(u @ vh).sign()
+                    R = (u * torch.tensor([1.0, 1.0, float(sign)], dtype=dtype, device=chir.device)) @ vh
+                    v = v @ R
+                if translate:
+                    v = v + org
+                out[b, n, s] = v
+    return out.reshape(B, N, W) * valid[..., None].to(dtype)
+
+
+@pytest.mark.parametrize(("rotate", "translate"), [(True, False), (True, True), (False, True)])
+def test_align_chirality(rotate, translate):
+    from foldjet_engine.kernels.rfd4_seqfeat.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(4)
+    B, N, S, K = 2, 24, 4, 6
+    chir = torch.randn(B, N, 3 * S, device="cuda", generator=g)
+    xt = torch.randn(B, N, 3, device="cuda", generator=g)
+    valid = torch.ones(B, N, dtype=torch.bool, device="cuda")
+    valid[1, N - 4:] = False
+    frames = torch.full((B, N, S, 2 + K), -1, dtype=torch.int64, device="cuda")
+    owners = torch.full((B, N, S), -1, dtype=torch.int64, device="cuda")
+    real = [N, N - 4]
+    for b in range(B):
+        for n in range(0, real[b], 3):   # a frame every third token, block n % S, 3 or 4 neighbours among the real tokens
+            blk = n % S
+            pick = torch.randperm(real[b], device="cuda", generator=g)[:6]
+            frames[b, n, blk, 0], frames[b, n, blk, 1] = pick[0], pick[1]
+            frames[b, n, blk, 2:2 + 3 + (n % 2)] = pick[2:5 + (n % 2)]
+            owners[b, n, blk] = n * S + blk
+        for n in range(1, real[b], 4):   # copied slots owned by a frame, some by a position without one
+            owners[b, n, (n + 1) % S] = ((n - 1) // 3 * 3) * S + ((n - 1) // 3 * 3) % S if n % 8 else (n * S + 1)
+    eng = ops.align_chirality(chir, xt, valid, frames, owners, rotate, translate)
+    ref = _align_reference(chir, xt, valid, frames, owners, rotate, translate, torch.float64)
+    rec = _align_reference(chir, xt, valid, frames, owners, rotate, translate, torch.float32)
+    _check("aligned", eng, rec, ref)
+    assert eng[1, N - 4:].abs().max().item() == 0.0

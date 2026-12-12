@@ -238,7 +238,35 @@ def connect(factory: torch.nn.Module, name: str) -> bool:
     for kind, _c, _w, creator in entries:
         if kind == "host":
             creator._foldjet_on_host = True  # noqa: SLF001 - FoldJet's graph runner then leaves it to the host
+        elif kind == "dense" and type(creator).__name__ == "ChiralitySeqFeat":
+            _connect_chirality(creator)
     return True
+
+
+def _connect_chirality(creator: torch.nn.Module) -> None:
+    """An aligned ``ChiralitySeqFeat`` on the engine's ``align_chirality`` kernel (no host round trip: it may run inside a CUDA graph,
+    ``_foldjet_graph_safe``); upstream's code for a batch the kernel does not serve."""
+    if getattr(creator, "_foldjet_graph_safe", False):
+        return
+    upstream = creator.forward
+    rotate, translate = bool(getattr(creator, "noise_align", False)), bool(getattr(creator, "translate", False))
+
+    def forward(batch: dict) -> torch.Tensor:
+        def get(d, key):  # noqa: ANN001, ANN202 - the batch may be a dict-like dataclass without .get
+            return d[key] if d is not None and key in d else None
+
+        chir, frames, owners = get(batch, "chirality"), get(batch, "chiral_frame_atoms"), get(batch, "chiral_slot_owner")
+        valid, xt = get(batch, "padding_mask"), get(get(batch, "x_t"), "bb_ca")
+        if (chir is None or frames is None or owners is None or valid is None or xt is None or not chir.is_cuda or _ops().supported(chir.device)
+                or frames.dtype != torch.int64 or owners.dtype != torch.int64 or valid.dtype != torch.bool or frames.dim() != 4
+                or frames.shape[-1] > 8 or chir.dim() != 3 or chir.shape[-1] != 3 * frames.shape[2]):
+            return upstream(batch)
+        return _ops().align_chirality(chir.float().contiguous(), xt.float().contiguous(), valid.contiguous(), frames.contiguous(),
+                                      owners.contiguous(), rotate, translate)
+
+    creator.forward = forward
+    creator._foldjet_upstream_forward = upstream  # noqa: SLF001
+    creator._foldjet_graph_safe = True  # noqa: SLF001 - FoldJet's graph runner may then leave it inside the graph
 
 
 def connect_transition(module: torch.nn.Module) -> bool:
