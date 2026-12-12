@@ -109,6 +109,42 @@ def why_not(builder: torch.nn.Module) -> str | None:
     return None
 
 
+def _cond_times(builder: torch.nn.Module, batch_nn: dict):  # noqa: ANN202
+    """The per-example conditioning as the kernels' ``CondTimes`` (time embeddings only, RMSNorms with weights, fp32 parameters), else
+    None (upstream's modules then make gamma and beta)."""
+    import math
+
+    cf, ada = builder.cond_factory, builder.adaln
+    if getattr(cf, "ret_zero", True) or not cf.compact:
+        return None
+    lin, ln, nc = cf.linear_out, cf.ln_out, ada.norm_cond
+    tg = ada.to_gamma
+    if not (_rms(ln) and ln.weight is not None and _rms(nc) and nc.weight is not None and isinstance(tg, torch.nn.Sequential)
+            and len(tg) == 2 and isinstance(tg[0], torch.nn.Linear) and tg[0].bias is not None and isinstance(tg[1], torch.nn.Sigmoid)
+            and isinstance(ada.to_beta, torch.nn.Linear) and ada.to_beta.bias is None and lin.bias is None):
+        return None
+    params = [lin.weight, ln.weight, nc.weight, tg[0].weight, tg[0].bias, ada.to_beta.weight]
+    if any(p.dtype != torch.float32 or not p.is_cuda for p in params):
+        return None
+    ts, cols, widths, gs, col = [], [], [], [], 0
+    for creator in cf.feat_creators:
+        if type(creator).__name__ != "TimeEmbeddingBatchFeat":
+            return None
+        width = int(creator.get_dim())
+        t = batch_nn["t"][creator.data_mode_use]
+        if t.dim() != 1:
+            return None
+        half = width // 2
+        ts.append(t.float().contiguous())
+        cols.append(col)
+        widths.append(width)
+        gs.append(-float(torch.tensor(math.log(2000) / (half - 1), dtype=torch.float32)) if half > 1 else 0.0)
+        col += width
+    if not ts or len(ts) > 4 or col != lin.weight.shape[1]:
+        return None
+    return _ops().CondTimes(ts, cols, widths, gs, 2000.0, col, (_eps(ln), _eps(nc)))
+
+
 def connect(builder: torch.nn.Module) -> bool:
     """Compute an upstream ``PairReprBuilder``'s pair tensor on the engine kernels; False if it is not served at all."""
     if why_not(builder) is not None:
@@ -137,6 +173,13 @@ def connect(builder: torch.nn.Module) -> bool:
             return fallback(batch_nn, str(e))
         if isinstance(features, str):
             return fallback(batch_nn, f"pair feature {features}")
+        cond = _cond_times(builder, batch_nn)
+        if cond is not None:
+            builder._foldjet_fallback = None  # noqa: SLF001
+            cf = builder.cond_factory
+            params = [cf.linear_out.weight, cf.ln_out.weight, ada.norm_cond.weight, ada.to_gamma[0].weight, ada.to_gamma[0].bias,
+                      ada.to_beta.weight]
+            return ops.pair_embed_cond(mask, features, cond, _eps(factory.ln_out), _eps(ada.norm), weight, factory.ln_out.weight, params)
         normed = ada.norm_cond(builder.cond_factory(batch_nn))
         gamma, beta = ada.to_gamma(normed), ada.to_beta(normed)
         if gamma.dim() != 2 or gamma.dtype != torch.bfloat16 or beta.dtype != torch.bfloat16:

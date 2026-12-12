@@ -122,3 +122,76 @@ def test_pair_embed_against_fp64(shape):
         assert er <= 2 * ur + 1e-6 and em <= 4 * um + 1e-6, f"{name}: engine rms {er:.2e} max {em:.2e}, bf16 recipe rms {ur:.2e} max {um:.2e}"
     pm = (x["mask"][:, :, None] & x["mask"][:, None, :])
     assert (out[~pm] == 0).all()
+
+
+TW, C = 128, 256
+
+
+def _time_emb(t, recipe):
+    half = TW // 2
+    e = torch.exp(torch.arange(half, device=t.device, dtype=torch.float64) * -(torch.log(torch.tensor(2000.0, dtype=torch.float64))
+                                                                                 / (half - 1)))
+    a = (t.double() * 2000)[:, None] * e[None, :]
+    f = torch.cat([torch.sin(a), torch.cos(a)], dim=1)
+    return f if recipe == "fp64" else f.to(torch.bfloat16)
+
+
+def _cond_reference(ts, mask, w_lin, w_ln, w_nc, wg, bg, wb, eps, recipe):
+    """gamma, beta of upstream's compact cond FeatureFactory (time embeddings) and AdaLN ``norm_cond``, ``to_gamma``, ``to_beta``."""
+    anym = mask.any(-1, keepdim=True)
+    f = torch.cat([_time_emb(t, recipe) for t in ts], dim=1) * anym
+    if recipe == "fp64":
+        p = f @ w_lin.T
+        x1 = p * torch.rsqrt(p.pow(2).mean(-1, keepdim=True) + eps) * w_ln * anym
+        x2 = x1 * torch.rsqrt(x1.pow(2).mean(-1, keepdim=True) + eps) * w_nc
+        return torch.sigmoid(x2 @ wg.T + bg), x2 @ wb.T
+    bf = torch.bfloat16
+    p = f @ w_lin.to(bf).T
+    x1 = torch.nn.functional.rms_norm(p.float(), (C,), w_ln, eps).to(bf) * anym
+    x2 = torch.nn.functional.rms_norm(x1.float(), (C,), w_nc, eps).to(bf)
+    return torch.sigmoid(torch.nn.functional.linear(x2, wg.to(bf), bg.to(bf))), x2 @ wb.to(bf).T
+
+
+@pytest.mark.parametrize("shape", [(2, 64), (3, 40)])
+def test_pair_embed_cond_against_fp64(shape):
+    from foldjet_engine.kernels.rfd4_embed.cuda import ops
+
+    b, n = shape
+    g = torch.Generator(device="cuda").manual_seed(1)
+    x = _batch(b, n, g)
+    if b > 2:
+        x["mask"][-1] = False   # one example without tokens (its cond rows are masked)
+    limits = torch.linspace(0.1, 3.0, DIST - 1, device="cuda")
+    feats = _dense(x, limits)
+    k = feats.shape[-1]
+    ts = [torch.rand(b, device="cuda", generator=g), torch.rand(b, device="cuda", generator=g)]
+
+    def p(*s, scale=0.1, one=False):
+        v = torch.randn(*s, device="cuda", generator=g) * scale
+        return (v + 1 if one else v).requires_grad_()
+
+    w, lnw = p(H, k), p(H, one=True)
+    cps = [p(C, 2 * TW, scale=0.06), p(C, one=True), p(C, one=True), p(H, C, scale=0.06), p(H), p(H, C, scale=0.06)]
+    eps = 1e-5
+    rng = torch.randn(b, n, n, H, device="cuda", generator=g, dtype=torch.float64)
+    leaves = [w, lnw, *cps]
+    spec = ops.CondTimes(ts, [0, TW], [TW, TW], [-float(torch.log(torch.tensor(2000.0)) / (TW // 2 - 1))] * 2, 2000.0,
+                         2 * TW, (eps, eps))
+    out = ops.pair_embed_cond(x["mask"], _spec(x, limits), spec, eps, eps, w, lnw, cps)
+    (out.double() * rng).sum().backward()
+    eng = [out.detach()] + [t.grad.clone() for t in leaves]
+
+    def run(recipe, dtype):
+        lv = [t.detach().to(dtype).requires_grad_() for t in leaves]
+        gamma, beta = _cond_reference(ts, x["mask"], *lv[2:], eps, recipe)
+        z = _reference(feats, x["mask"], lv[0], lv[1], gamma, beta, eps, recipe)
+        (z.double() * rng).sum().backward()
+        return [z.detach()] + [t.grad for t in lv]
+
+    exact = run("fp64", torch.float64)
+    upstream = run("bf16", torch.float32)
+    names = ["z", "dW", "d ln weight", "d cond W", "d cond ln", "d norm_cond", "d to_gamma W", "d to_gamma b", "d to_beta W"]
+    for name, e, u, r in zip(names, eng, upstream, exact, strict=True):
+        er, em = _err(e, r)
+        ur, um = _err(u, r)
+        assert er <= 2 * ur + 1e-6 and em <= 4 * um + 1e-6, f"{name}: engine rms {er:.2e} max {em:.2e}, bf16 recipe rms {ur:.2e} max {um:.2e}"

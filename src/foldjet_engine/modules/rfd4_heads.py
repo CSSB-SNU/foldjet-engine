@@ -172,3 +172,15 @@ def connect_loss(fm: object, network: torch.nn.Module) -> bool:
     fm._foldjet_upstream_compute_loss = upstream  # noqa: SLF001
     fm._foldjet_loss = True  # noqa: SLF001
     return True
+
+
+def norm_linear(norm: torch.nn.Module, lin: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """``lin(norm(x))`` for an RMSNorm with weight and a bias-free Linear (the recycle projections): the heads' kernels (row norm,
+    one GEMM) where they serve x, else upstream's modules."""
+    ops = _ops()
+    if (isinstance(norm, torch.nn.RMSNorm) and norm.weight is not None and norm.eps is not None and isinstance(lin, torch.nn.Linear)
+            and lin.bias is None and x.is_cuda and x.dtype == torch.bfloat16 and _bf16_autocast() and ops.supported(x.device) is None):
+        shape = x.shape
+        (y,) = ops.heads(x.reshape(-1, shape[-1]).contiguous(), float(norm.eps), [norm.weight], [lin.weight], 1)
+        return y.reshape(*shape[:-1], y.shape[-1])
+    return lin(norm(x))

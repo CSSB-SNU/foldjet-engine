@@ -474,7 +474,265 @@ std::vector<at::Tensor> pair_bwd(std::vector<at::Tensor> srcs, std::vector<int64
   return {dy, x, dw, dg, db};
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The per-example conditioning of the AdaLN ([B, ...] rows, one block per example), upstream ::
+//   f  = bf16(cat(time embeddings of t[b])) * any(mask[b])            (the compact cond FeatureFactory's features)
+//   p  = bf16(f W1^T)                                                  (its bias-free Linear)
+//   x1 = bf16(p r1 w1) * any(mask[b])                                  (its ln_out RMSNorm, then the padding mask)
+//   x2 = bf16(x1 r2 w2)                                                (the AdaLN's norm_cond)
+//   gamma = bf16(sigmoid(bf16(x2 Wg^T + bf16(bg)))),  beta = bf16(x2 Wb^T)
+// with the weights rounded to bf16 as autocast feeds them to the GEMMs and fp32 sums. Backward (fp32, from the fp32 dgamma, dbeta of
+// pair_bwd): dpre = dgamma g (1 - g); dx2 = dpre Wg + dbeta Wb; through the two RMSNorms (and the mask) to dp; then every weight
+// gradient is a sum over the B examples, made by one kernel that owns each output element (no atomics: schedule-independent) and
+// writes or adds it straight into the parameter's .grad.
+#define MAXT 4
+struct CondT {
+  const float* t[MAXT];  // [B] fp32
+  int col[MAXT], width[MAXT];
+  float g[MAXT];  // -log(max_positions) / (half - 1)
+  int n;
+  float f;  // max_positions
+};
+
+DEVI float bfr(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+// block sum of v over 256 threads (sh: >= 8 floats); every thread gets the result
+DEVI float block_sum256(float v, float* sh) {
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  __syncthreads();
+  if (l == 0) sh[w] = v;
+  __syncthreads();
+  float s = 0.f;
+  for (int i = 0; i < 8; i++) s += sh[i];
+  return s;
+}
+
+// save: per example [f (F) | p (C) | x1 masked (C) | x2 (C)] fp32; rs: per example [r1, r2, any]
+__global__ void __launch_bounds__(256) k_cond_fwd(CondT T, int F, const uint8_t* __restrict__ mask, int N, const float* __restrict__ W1,
+    int C, const float* __restrict__ w1, const float* __restrict__ w2, const float* __restrict__ Wg, const float* __restrict__ bg,
+    const float* __restrict__ Wb, int H, float eps1, float eps2, bf16* __restrict__ gamma, bf16* __restrict__ beta,
+    float* __restrict__ save, float* __restrict__ rs) {
+  extern __shared__ float sm[];
+  float* f = sm;            // [F]
+  float* x2 = sm + F;       // [C]
+  __shared__ float red[8];
+  __shared__ int anyf;
+  const int b = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  float* sv = save + (long)b * (F + 3 * C);
+  if (tid == 0) anyf = 0;
+  __syncthreads();
+  int a = 0;
+  for (int i = tid; i < N; i += 256) a |= mask[(long)b * N + i] != 0;
+  if (a) anyf = 1;
+  __syncthreads();
+  const float any = anyf ? 1.f : 0.f;
+  for (int k = tid; k < F; k += 256) {
+    float v = 0.f;
+    for (int s = 0; s < T.n; s++) {
+      const int j = k - T.col[s];
+      if (j < 0 || j >= T.width[s]) continue;
+      const int half = T.width[s] / 2;
+      if (j < 2 * half) {
+        const float tt = T.t[s][b] * T.f;
+        const int q = j < half ? j : j - half;
+        const float ang = tt * expf((float)q * T.g[s]);
+        v = j < half ? sinf(ang) : cosf(ang);
+      }
+    }
+    v = bfr(v) * any;
+    f[k] = v;
+    sv[k] = v;
+  }
+  __syncthreads();
+  // p = f W1^T: a warp per output, lanes along the (contiguous) row of W1
+  for (int c = warp; c < C; c += 8) {
+    float acc = 0.f;
+    for (int k = lane; k < F; k += 32) acc += bfr(W1[(long)c * F + k]) * f[k];
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) sv[F + c] = bfr(acc);
+  }
+  __syncthreads();
+  float ss = 0.f;
+  for (int c = tid; c < C; c += 256) { const float p = sv[F + c]; ss += p * p; }
+  const float r1 = rsqrtf(block_sum256(ss, red) / (float)C + eps1);
+  ss = 0.f;
+  for (int c = tid; c < C; c += 256) {
+    const float x = bfr(sv[F + c] * r1 * w1[c]) * any;
+    sv[F + C + c] = x;
+    ss += x * x;
+  }
+  const float r2 = rsqrtf(block_sum256(ss, red) / (float)C + eps2);
+  for (int c = tid; c < C; c += 256) {
+    const float x = bfr(sv[F + C + c] * r2 * w2[c]);
+    sv[F + 2 * C + c] = x;
+    x2[c] = x;
+  }
+  if (tid == 0) { rs[b * 3] = r1; rs[b * 3 + 1] = r2; rs[b * 3 + 2] = any; }
+  __syncthreads();
+  for (int h = warp; h < H; h += 8) {
+    float ag = 0.f, ab = 0.f;
+    for (int c = lane; c < C; c += 32) {
+      ag += bfr(Wg[(long)h * C + c]) * x2[c];
+      ab += bfr(Wb[(long)h * C + c]) * x2[c];
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+      ag += __shfl_xor_sync(0xffffffffu, ag, o);
+      ab += __shfl_xor_sync(0xffffffffu, ab, o);
+    }
+    if (lane == 0) {
+      const float pre = bfr(ag + bfr(bg[h]));
+      gamma[(long)b * H + h] = __float2bfloat16_rn(1.f / (1.f + expf(-pre)));
+      beta[(long)b * H + h] = __float2bfloat16_rn(ab);
+    }
+  }
+}
+
+// per example: dpre [B, H]; dp, cw1 = dx1 n1^, cw2 = dx2 n2^ [B, 3, C]
+__global__ void __launch_bounds__(256) k_cond_bwd(const float* __restrict__ dg, const float* __restrict__ db, const bf16* __restrict__ gamma,
+    const float* __restrict__ save, const float* __restrict__ rs, int F, int C, int H, const float* __restrict__ w1,
+    const float* __restrict__ w2, const float* __restrict__ Wg, const float* __restrict__ Wb, float* __restrict__ dpre,
+    float* __restrict__ dc) {
+  extern __shared__ float sm[];
+  float* sp = sm;          // [H] dpre
+  float* sb = sm + H;      // [H] dbeta
+  float* dx = sm + 2 * H;  // [C]
+  __shared__ float red[8];
+  const int b = blockIdx.x, tid = threadIdx.x;
+  for (int h = tid; h < H; h += 256) {
+    const float g = __bfloat162float(gamma[(long)b * H + h]);
+    const float d = dg[(long)b * H + h] * g * (1.f - g);
+    sp[h] = d;
+    dpre[(long)b * H + h] = d;
+    sb[h] = db[(long)b * H + h];
+  }
+  __syncthreads();
+  const float* sv = save + (long)b * (F + 3 * C);
+  const float r1 = rs[b * 3], r2 = rs[b * 3 + 1], any = rs[b * 3 + 2];
+  float dot = 0.f;
+  for (int c = tid; c < C; c += 256) {
+    float acc = 0.f;
+    for (int h = 0; h < H; h++) acc += sp[h] * bfr(Wg[(long)h * C + c]) + sb[h] * bfr(Wb[(long)h * C + c]);
+    dx[c] = acc;
+    const float n2 = sv[F + C + c] * r2;
+    dot += acc * w2[c] * n2;
+  }
+  const float m2 = block_sum256(dot, red) / (float)C;
+  float* o = dc + (long)b * 3 * C;
+  dot = 0.f;
+  for (int c = tid; c < C; c += 256) {
+    const float n2 = sv[F + C + c] * r2;
+    o[2 * C + c] = dx[c] * n2;
+    const float d1 = r2 * (dx[c] * w2[c] - n2 * m2) * any;
+    dx[c] = d1;
+    dot += d1 * w1[c] * sv[F + c] * r1;
+  }
+  const float m1 = block_sum256(dot, red) / (float)C;
+  for (int c = tid; c < C; c += 256) {
+    const float n1 = sv[F + c] * r1;
+    o[C + c] = dx[c] * n1;
+    o[c] = r1 * (dx[c] * w1[c] - n1 * m1);
+  }
+}
+
+struct CondG {
+  float* out[7];  // dW1 [C, F], dw1 [C], dw2 [C], dWg [H, C], dbg [H], dWb [H, C]; out[6] unused
+  int add;        // bit i: add into out[i]
+};
+
+// every weight-gradient element: a sum over the examples in order
+__global__ void k_cond_wgrad(CondG G, const float* __restrict__ save, const float* __restrict__ dpre, const float* __restrict__ db,
+                             const float* __restrict__ dc, int B, int F, int C, int H) {
+  const long n0 = (long)C * F, n1 = n0 + C, n2 = n1 + C, n3 = n2 + (long)H * C, n4 = n3 + H, n5 = n4 + (long)H * C;
+  const long S = F + 3 * C;
+  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n5; i += (long)gridDim.x * blockDim.x) {
+    float acc = 0.f;
+    int which;
+    long e;
+    if (i < n0) {
+      which = 0; e = i;
+      const long c = e / F, k = e % F;
+      for (int b = 0; b < B; b++) acc += dc[(long)b * 3 * C + c] * save[b * S + k];
+    } else if (i < n1) {
+      which = 1; e = i - n0;
+      for (int b = 0; b < B; b++) acc += dc[(long)b * 3 * C + C + e];
+    } else if (i < n2) {
+      which = 2; e = i - n1;
+      for (int b = 0; b < B; b++) acc += dc[(long)b * 3 * C + 2 * C + e];
+    } else if (i < n3) {
+      which = 3; e = i - n2;
+      const long h = e / C, c = e % C;
+      for (int b = 0; b < B; b++) acc += dpre[(long)b * H + h] * save[b * S + F + 2 * C + c];
+    } else if (i < n4) {
+      which = 4; e = i - n3;
+      for (int b = 0; b < B; b++) acc += dpre[(long)b * H + e];
+    } else {
+      which = 5; e = i - n4;
+      const long h = e / C, c = e % C;
+      for (int b = 0; b < B; b++) acc += db[(long)b * H + h] * save[b * S + F + 2 * C + c];
+    }
+    float* o = G.out[which];
+    o[e] = ((G.add >> which) & 1) ? o[e] + acc : acc;
+  }
+}
+
+// -> {gamma [B, H] bf16, beta [B, H] bf16, save [B, F + 3C] fp32, rs [B, 3] fp32}
+std::vector<at::Tensor> cond_fwd(std::vector<at::Tensor> ts, std::vector<int64_t> cols, std::vector<int64_t> widths, std::vector<double> gs,
+                                 double maxpos, int64_t F, at::Tensor mask, at::Tensor W1, at::Tensor w1, at::Tensor w2, at::Tensor Wg,
+                                 at::Tensor bg, at::Tensor Wb, double eps1, double eps2) {
+  const int64_t B = mask.size(0), N = mask.size(1), C = W1.size(0), H = Wg.size(0);
+  TORCH_CHECK((int)ts.size() <= MAXT && ts.size() == cols.size() && ts.size() == widths.size() && ts.size() == gs.size());
+  TORCH_CHECK(W1.size(1) == F && Wg.size(1) == C && Wb.size(0) == H && Wb.size(1) == C && w1.numel() == C && w2.numel() == C && bg.numel() == H);
+  for (auto* t : {&W1, &w1, &w2, &Wg, &bg, &Wb}) TORCH_CHECK(t->scalar_type() == at::kFloat && t->is_contiguous() && t->is_cuda());
+  TORCH_CHECK(mask.scalar_type() == at::kBool && mask.is_contiguous());
+  CondT T{};
+  T.n = (int)ts.size(); T.f = (float)maxpos;
+  for (int s = 0; s < T.n; s++) {
+    TORCH_CHECK(ts[s].scalar_type() == at::kFloat && ts[s].is_contiguous() && ts[s].numel() == B);
+    T.t[s] = ts[s].data_ptr<float>(); T.col[s] = (int)cols[s]; T.width[s] = (int)widths[s]; T.g[s] = (float)gs[s];
+  }
+  auto bo = W1.options().dtype(at::kBFloat16);
+  auto gamma = at::empty({B, H}, bo), beta = at::empty({B, H}, bo);
+  auto save = at::empty({B, F + 3 * C}, W1.options()), rs = at::empty({B, 3}, W1.options());
+  const size_t smem = (size_t)(F + C) * 4;
+  TORCH_CHECK(smem <= 200 * 1024);
+  auto s = at::cuda::getCurrentCUDAStream();
+  cudaFuncSetAttribute(k_cond_fwd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+  k_cond_fwd<<<(unsigned)B, 256, smem, s>>>(T, (int)F, reinterpret_cast<const uint8_t*>(mask.data_ptr()), (int)N, W1.data_ptr<float>(),
+      (int)C, w1.data_ptr<float>(), w2.data_ptr<float>(), Wg.data_ptr<float>(), bg.data_ptr<float>(), Wb.data_ptr<float>(), (int)H,
+      (float)eps1, (float)eps2, reinterpret_cast<bf16*>(gamma.data_ptr()), reinterpret_cast<bf16*>(beta.data_ptr()),
+      save.data_ptr<float>(), rs.data_ptr<float>());
+  return {gamma, beta, save, rs};
+}
+
+// outs: the six gradient tensors (fp32, contiguous: dW1, dw1, dw2, dWg, dbg, dWb); add: bit i adds into outs[i]
+void cond_bwd(at::Tensor dg, at::Tensor db, at::Tensor gamma, at::Tensor save, at::Tensor rs, at::Tensor w1, at::Tensor w2, at::Tensor Wg,
+              at::Tensor Wb, std::vector<at::Tensor> outs, int64_t add) {
+  const int64_t B = gamma.size(0), H = gamma.size(1), C = w1.numel(), F = save.size(1) - 3 * C;
+  TORCH_CHECK(dg.scalar_type() == at::kFloat && db.scalar_type() == at::kFloat && dg.is_contiguous() && db.is_contiguous());
+  TORCH_CHECK(dg.numel() == B * H && db.numel() == B * H && outs.size() == 6);
+  const int64_t sizes[6] = {C * F, C, C, H * C, H, H * C};
+  CondG G{};
+  for (int i = 0; i < 6; i++) {
+    TORCH_CHECK(outs[i].scalar_type() == at::kFloat && outs[i].is_contiguous() && outs[i].numel() == sizes[i], "cond gradient ", i);
+    G.out[i] = outs[i].data_ptr<float>();
+  }
+  G.add = (int)add;
+  auto dpre = at::empty({B, H}, dg.options()), dc = at::empty({B, 3, C}, dg.options());
+  auto s = at::cuda::getCurrentCUDAStream();
+  const size_t smem = (size_t)(2 * H + C) * 4;
+  cudaFuncSetAttribute(k_cond_bwd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+  k_cond_bwd<<<(unsigned)B, 256, smem, s>>>(dg.data_ptr<float>(), db.data_ptr<float>(), reinterpret_cast<const bf16*>(gamma.data_ptr()),
+      save.data_ptr<float>(), rs.data_ptr<float>(), (int)F, (int)C, (int)H, w1.data_ptr<float>(), w2.data_ptr<float>(),
+      Wg.data_ptr<float>(), Wb.data_ptr<float>(), dpre.data_ptr<float>(), dc.data_ptr<float>());
+  const long total = C * F + 2 * C + 2 * H * C + H;
+  k_cond_wgrad<<<(int)std::min<long>((total + 255) / 256, 2048), 256, 0, s>>>(G, save.data_ptr<float>(), dpre.data_ptr<float>(),
+      db.data_ptr<float>(), dc.data_ptr<float>(), (int)B, (int)F, (int)C, (int)H);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pair_fwd", &pair_fwd);
   m.def("pair_bwd", &pair_bwd);
+  m.def("cond_fwd", &cond_fwd);
+  m.def("cond_bwd", &cond_bwd);
 }

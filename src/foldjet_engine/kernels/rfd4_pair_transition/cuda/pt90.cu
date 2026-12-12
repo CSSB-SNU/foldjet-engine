@@ -331,7 +331,7 @@ __global__ void __launch_bounds__(128) lnf_prep_kernel(const TW* __restrict__ w1
 // Fixed summation orders: deterministic.
 __global__ void __launch_bounds__(128) fin_rows_kernel(const float* __restrict__ gx, const float* __restrict__ p1, int np1, int nt,
                                                        const float* __restrict__ gamma, const float* __restrict__ beta, float* __restrict__ dw1,
-                                                       float* __restrict__ db1, float* __restrict__ gmean, int D) {
+                                                       float* __restrict__ db1, float* __restrict__ gmean, int D, float* __restrict__ odb1, int add) {
   __shared__ float red[4];
   __shared__ float sh[2];
   const int h = blockIdx.x, t = threadIdx.x;
@@ -348,13 +348,19 @@ __global__ void __launch_bounds__(128) fin_rows_kernel(const float* __restrict__
   if ((t & 31) == 0) red[t >> 5] = s;
   __syncthreads();
   const float mean = ((red[0] + red[1]) + (red[2] + red[3])) / (float)D, d1 = sh[0];
-  for (int k = t; k < D; k += 128) dw1[(size_t)h * D + k] = __fmaf_rn(gx[(size_t)h * D + k] - mean, gamma[k], d1 * beta[k]);
-  if (t == 0) { gmean[h] = mean; db1[h] = d1; }
+  for (int k = t; k < D; k += 128) {
+    const float v = __fmaf_rn(gx[(size_t)h * D + k] - mean, gamma[k], d1 * beta[k]);
+    dw1[(size_t)h * D + k] = (add & 1) ? dw1[(size_t)h * D + k] + v : v;
+  }
+  if (t == 0) {
+    gmean[h] = mean; db1[h] = d1;
+    if (odb1 != nullptr) odb1[h] = (add & 2) ? odb1[h] + d1 : d1;
+  }
 }
 template <typename TW>
 __global__ void __launch_bounds__(256) fin_cols_kernel(const float* __restrict__ gx, const float* __restrict__ gmean, const float* __restrict__ db1,
                                                        const TW* __restrict__ w1, const float* __restrict__ p2, int np2, int H, int D,
-                                                       float* __restrict__ dgamma, float* __restrict__ dbeta, float* __restrict__ db2) {
+                                                       float* __restrict__ dgamma, float* __restrict__ dbeta, float* __restrict__ db2, int add) {
   __shared__ float red[3][8][33];
   const int cx = threadIdx.x & 31, hg = threadIdx.x >> 5, k = blockIdx.x * 32 + cx;
   float sg = 0.f, sbt = 0.f, s2 = 0.f;
@@ -372,7 +378,8 @@ __global__ void __launch_bounds__(256) fin_cols_kernel(const float* __restrict__
     float s = 0.f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) s += red[hg][w][cx];
-    (hg == 0 ? dgamma : hg == 1 ? dbeta : db2)[k] = s;
+    float* o = hg == 0 ? dgamma : hg == 1 ? dbeta : db2;
+    o[k] = ((add >> (2 + hg)) & 1) ? o[k] + s : s;
   }
 }
 // ---- masked-tile skipping.  live_kernel: warp per 128-row block -> flag; the last CTA to finish (atomic ticket; the lists' order is
@@ -821,7 +828,10 @@ torch::Tensor res_wide(torch::Tensor r, torch::Tensor w2, torch::Tensor b2, torc
 
 // v3 weight gradients: (dW1, db1, dgamma, dbeta, db2) fp32 from gx = dps^T x [H, D], p1 = drelu db1 partials [np1][128] (nt = H / 128
 // tiles per row), p2 = lnb db2 partials [np2][D], gamma / beta fp32 [D], w1 [H, D] (fp32 or bf16).
-std::vector<torch::Tensor> fin(torch::Tensor gx, torch::Tensor p1, torch::Tensor p2, torch::Tensor gamma, torch::Tensor beta, torch::Tensor w1) {
+// outs: (dW1, db1, dgamma, dbeta, db2) tensors to write (or, with the add bit i, add) into, numel 0: a new tensor; returned in their
+// place: an empty placeholder.
+std::vector<torch::Tensor> fin(torch::Tensor gx, torch::Tensor p1, torch::Tensor p2, torch::Tensor gamma, torch::Tensor beta, torch::Tensor w1,
+                               std::vector<torch::Tensor> outs, int64_t add) {
   const int64_t H = gx.size(0), D = gx.size(1);
   expect(gx.is_cuda() && gx.scalar_type() == torch::kFloat32 && gx.is_contiguous() && H % 128 == 0, "gx: fp32 [H, D], H % 128 == 0");
   expect(p1.scalar_type() == torch::kFloat32 && p1.is_contiguous() && p1.dim() == 2 && p1.size(1) == 128 && p1.size(0) % (H / 128) == 0, "p1");
@@ -829,24 +839,40 @@ std::vector<torch::Tensor> fin(torch::Tensor gx, torch::Tensor p1, torch::Tensor
   check_f32(gamma, D, "gamma"); check_f32(beta, D, "beta");
   expect(w1.is_contiguous() && w1.size(0) == H && w1.size(1) == D, "w1 [H, D]");
   auto f32 = gx.options();
-  auto dw1 = torch::empty({H, D}, f32), db1 = torch::empty({H}, f32), gmean = torch::empty({H}, f32);
-  auto dgamma = torch::empty({D}, f32), dbeta = torch::empty({D}, f32), db2 = torch::empty({D}, f32);
+  expect(outs.size() == 5, "fin: five output slots");
+  const int64_t sizes[5] = {H * D, H, D, D, D};
+  bool into[5];
+  std::vector<torch::Tensor> res(5);
+  for (int i = 0; i < 5; ++i) {
+    into[i] = outs[i].numel() > 0;
+    if (into[i]) {
+      expect(outs[i].is_cuda() && outs[i].scalar_type() == torch::kFloat32 && outs[i].is_contiguous() && outs[i].numel() == sizes[i], "fin out");
+      res[i] = gx.new_empty({0});
+    } else {
+      res[i] = i == 0 ? torch::empty({H, D}, f32) : torch::empty({sizes[i]}, f32);
+      add &= ~(int64_t(1) << i);
+    }
+  }
+  auto pick = [&](int i) { return into[i] ? outs[i] : res[i]; };
+  auto dw1 = pick(0), db1 = torch::empty({H}, f32), gmean = torch::empty({H}, f32);
+  auto dgamma = pick(2), dbeta = pick(3), db2 = pick(4);
+  float* odb1 = pick(1).data_ptr<float>();
   auto st = at::cuda::getCurrentCUDAStream();
   pt90::fin_rows_kernel<<<(int)H, 128, 0, st>>>(gx.data_ptr<float>(), p1.data_ptr<float>(), (int)p1.size(0), (int)(H / 128),
                                                 gamma.data_ptr<float>(), beta.data_ptr<float>(), dw1.data_ptr<float>(), db1.data_ptr<float>(),
-                                                gmean.data_ptr<float>(), (int)D);
+                                                gmean.data_ptr<float>(), (int)D, odb1, (int)add);
   const int gc = (int)((D + 31) / 32);
   if (w1.scalar_type() == torch::kFloat32)
     pt90::fin_cols_kernel<float><<<gc, 256, 0, st>>>(gx.data_ptr<float>(), gmean.data_ptr<float>(), db1.data_ptr<float>(), w1.data_ptr<float>(),
                                                      p2.data_ptr<float>(), (int)p2.size(0), (int)H, (int)D, dgamma.data_ptr<float>(),
-                                                     dbeta.data_ptr<float>(), db2.data_ptr<float>());
+                                                     dbeta.data_ptr<float>(), db2.data_ptr<float>(), (int)add);
   else if (w1.scalar_type() == torch::kBFloat16)
     pt90::fin_cols_kernel<__nv_bfloat16><<<gc, 256, 0, st>>>(gx.data_ptr<float>(), gmean.data_ptr<float>(), db1.data_ptr<float>(),
                                                              reinterpret_cast<const __nv_bfloat16*>(w1.data_ptr()), p2.data_ptr<float>(),
                                                              (int)p2.size(0), (int)H, (int)D, dgamma.data_ptr<float>(), dbeta.data_ptr<float>(),
-                                                             db2.data_ptr<float>());
+                                                             db2.data_ptr<float>(), (int)add);
   else expect(false, "w1: fp32 or bf16");
-  return {dw1, db1, dgamma, dbeta, db2};
+  return res;
 }
 
 // (live, dead) int32 [MT + 1] each: the 128-row blocks of the row mask m (fp32 [M]) with any unmasked row / with none
