@@ -35,6 +35,8 @@ _L2E = 1.4426950408889634
 _MODE_GATE, _MODE_TRAIN = 0, 1
 #: no per-sample key penalties (the kernels read ``kpen.numel() > 0`` as "a per-sample key mask")
 _NOPEN = torch.empty(0)
+#: no key mask (``attn_fwd_km`` reads ``kmask.numel() > 0`` as "skip the key tiles past the last attended key")
+_NOKMASK = torch.empty(0, dtype=torch.bool)
 
 
 def _fwd_schedule(samples: int) -> tuple[int, int, int]:
@@ -512,7 +514,7 @@ def plain_forward(
     )
     if kmask is not None:
         assert warps == 8 or (samples == 1 and kpen is None and warps in (2, 4)), (samples, warps)
-        _ext().attn_fwd_km(*args, warps, kmask)
+        _ext().attn_fwd_km(*args, warps, kmask, 32)
     elif warps < 8:
         assert samples == 1 and kpen is None and warps in (2, 4), (samples, warps)
         _ext().attn_fwd_nw(*args, warps)
@@ -537,13 +539,20 @@ def pgate_forward(
     kps: int = 0,
     out: torch.Tensor | None = None,
     kmask: torch.Tensor | None = None,
+    key_tile: int = 32,
 ) -> torch.Tensor:
     """The module-level inference core: ``sigmoid(g) softmax(q k^T / sqrt(hd) + bias) v`` bf16 ``[A L, H hd]`` (the operands, the raw-unit bias, ``kpen`` and ``out`` as for
-    :func:`plain_forward`; ``g`` token-major like q).  ``out`` may be ``q`` itself (the result is written over it: q is dead once its tile is loaded). ``kmask``: as :func:`plain_forward`'s."""
+    :func:`plain_forward`; ``g`` token-major like q).  ``out`` may be ``q`` itself (the result is written over it: q is dead once its tile is loaded). ``kmask``: as :func:`plain_forward`'s.
+    ``key_tile`` 64: 64-key tiles where a schedule has them (head dim 48, one sample per CTA, no ``kpen``: ``FwdCfg<48, 1, 2, 2, MODE_PGATE, 0, 8, 64>``, 4-10 % over
+    32-key tiles at 5 samples x 16 heads, L 384-1024), else 32."""
     assert head_dim in HEAD_DIMS, head_dim
     sm_scale = 1.0 / math.sqrt(head_dim) if sm_scale is None else sm_scale
     o = torch.empty(samples * length, heads * head_dim, device=q.device, dtype=torch.bfloat16) if out is None else out
     pen, kps = _penalty(kpen, kps, length)
+    rows, nkv, minb = _fwd_schedule(samples)
+    bn = 32
+    if key_tile == 64 and head_dim == 48 and rows == 1 and kpen is None:
+        nkv, bn = 2, 64
     args = (
         q,
         k,
@@ -564,15 +573,14 @@ def pgate_forward(
         _L2E * sm_scale,
         _L2E,
         _MODE_PGATE,
-        *_fwd_schedule(samples),
+        rows,
+        nkv,
+        minb,
         0,
         pen,
         kps,
     )
-    if kmask is None:
-        _ext().attn_fwd(*args)
-    else:
-        _ext().attn_fwd_km(*args, 8, kmask)
+    _ext().attn_fwd_km(*args, 8, _NOKMASK if kmask is None else kmask, bn)
     return o
 
 

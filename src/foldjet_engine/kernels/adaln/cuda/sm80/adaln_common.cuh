@@ -9,10 +9,9 @@ namespace adl {
 
 using bf = __nv_bfloat16;
 
-ADL_DEVI float sigm(float v) { return 1.f / (1.f + __expf(-v)); }   // exact at the tails: exp(-v) = inf -> 0
-ADL_DEVI float sigmoidf(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }   // ex2 + rcp: the IEEE division costs 10x
-                                                                                 // more (the tensor-core kernels, where the
-                                                                                 // pass is not the bottleneck either way)
+ADL_DEVI float sigmoidf(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }   // ex2 + rcp (exp(-v) = inf -> 0): the IEEE division
+                                                                                 // costs 10x more and halved the row passes
+                                                                                 // (the build has no --use_fast_math)
 
 ADL_DEVI float warp_sum(float v) {
 #pragma unroll
@@ -46,7 +45,7 @@ ADL_DEVI float4 add4(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b
 ADL_DEVI float4 sub4(float4 a, float4 b) { return make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
 ADL_DEVI float4 mul4(float4 a, float4 b) { return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
 ADL_DEVI float4 scale4(float4 a, float s) { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
-ADL_DEVI float4 sig4(float4 a) { return make_float4(sigm(a.x), sigm(a.y), sigm(a.z), sigm(a.w)); }
+ADL_DEVI float4 sig4(float4 a) { return make_float4(sigmoidf(a.x), sigmoidf(a.y), sigmoidf(a.z), sigmoidf(a.w)); }
 ADL_DEVI float sum4(float4 a) { return a.x + a.y + a.z + a.w; }
 ADL_DEVI float4 zero4() { return make_float4(0.f, 0.f, 0.f, 0.f); }
 

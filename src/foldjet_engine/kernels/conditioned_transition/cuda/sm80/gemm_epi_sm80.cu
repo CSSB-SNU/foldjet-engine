@@ -34,8 +34,9 @@ struct EpiParams {
   int M, N, K;
 };
 
-DEVI float silu_mul(float a, float b) { return a / (1.f + __expf(-a)) * b; }
-DEVI float sigmoidf_(float g) { return 1.f / (1.f + __expf(-g)); }
+// ex2 + rcp (__fdividef): the IEEE division of a build without --use_fast_math costs 10x more
+DEVI float silu_mul(float a, float b) { return __fdividef(a, 1.f + __expf(-a)) * b; }
+DEVI float sigmoidf_(float g) { return __fdividef(1.f, 1.f + __expf(-g)); }
 
 template <int BM, int BN, int WM, int WN, int ST, int EPI>
 struct EpiCfg {

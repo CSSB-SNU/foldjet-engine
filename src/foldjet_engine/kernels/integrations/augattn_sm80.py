@@ -667,6 +667,7 @@ def _fwd(
                 kpen=kp,
                 out=q[rows],
                 kmask=km,
+                key_tile=64 if _devcap(q.device) == (8, 0) else 32,  # A100: 64-key tiles (measured there; the RTX 5090 keeps 32)
             )
         if mask_kind == 1 and dt is BF and d == 128 and hd == 32:
             from foldjet_engine.kernels.augmented_attention.cuda import (
