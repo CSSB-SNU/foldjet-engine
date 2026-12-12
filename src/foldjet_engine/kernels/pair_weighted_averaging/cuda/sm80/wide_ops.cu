@@ -48,7 +48,7 @@ __device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
   return v;
 }
 __device__ __forceinline__ float bfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
-__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+__device__ __forceinline__ float sigm(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
 
 // natural row (s, j) chunk k (16 bytes: head k / 4, channels 8 (k % 4)..) <-> head-major element offset
 __device__ __forceinline__ long hm_off(int s, int j, int k, int S, int L) { return (((long)(k >> 2) * L + j) * S + s) * C + (k & 3) * 8; }

@@ -665,10 +665,10 @@ swiglu_f32_kernel(const float* __restrict__ ab, float* __restrict__ h, long long
     const float4 a = *reinterpret_cast<const float4*>(ab + row * 2 * HID + c);
     const float4 b = *reinterpret_cast<const float4*>(ab + row * 2 * HID + HID + c);
     float4 o;
-    o.x = a.x / (1.f + __expf(-a.x)) * b.x;
-    o.y = a.y / (1.f + __expf(-a.y)) * b.y;
-    o.z = a.z / (1.f + __expf(-a.z)) * b.z;
-    o.w = a.w / (1.f + __expf(-a.w)) * b.w;
+    o.x = __fdividef(a.x, 1.f + __expf(-a.x)) * b.x;
+    o.y = __fdividef(a.y, 1.f + __expf(-a.y)) * b.y;
+    o.z = __fdividef(a.z, 1.f + __expf(-a.z)) * b.z;
+    o.w = __fdividef(a.w, 1.f + __expf(-a.w)) * b.w;
     *reinterpret_cast<float4*>(h + row * HID + c) = o;
   }
 }
@@ -687,7 +687,7 @@ swiglu_bwd_f32_kernel(const float* __restrict__ dh, const float* __restrict__ ab
     float da[4], db[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-      const float sg = 1.f / (1.f + __expf(-aa[e]));
+      const float sg = __fdividef(1.f, 1.f + __expf(-aa[e]));
       da[e] = dd[e] * bb[e] * sg * (1.f + aa[e] * (1.f - sg));
       db[e] = dd[e] * aa[e] * sg;
     }

@@ -106,7 +106,7 @@ DEVI void xchg16(uint4& keep, uint4& give, bool up, int m) {     // (tsx_store.c
   t.z = __shfl_xor_sync(0xffffffffu, t.z, m); t.w = __shfl_xor_sync(0xffffffffu, t.w, m);
   if (up) keep = t; else give = t;
 }
-DEVI float sigm(float v) { return 1.f / (1.f + __expf(-v)); }
+DEVI float sigm(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
 template <int N> DEVI void tld(uint32_t taddr, uint32_t (&r)[N]) {
   if constexpr (N == 32) tmem_ld32(taddr, r); else tmem_ld16(taddr, r);
 }

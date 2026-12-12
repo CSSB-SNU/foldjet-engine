@@ -1,7 +1,7 @@
 // row_math.cuh -- the elementary pieces every AdaLN-shaped row pass of
-// the engine shares (one definition, behaviour of each user unchanged):
+// the engine shares (one definition shared by every user):
 //   warp_sum    xor-butterfly sum over the 32 lanes (all lanes get the total)
-//   sigmoid     1 / (1 + exp(-v)) with __expf: the exact-division form (the gate of the row kernels)
+//   sigmoid     1 / (1 + exp(-v)) with __expf and __fdividef (ex2 + rcp: the builds have no --use_fast_math, the IEEE division cost 10x)
 //   sigmoid_fast  ex2.approx + rcp.approx form (~1 ulp, no division)
 //   modulate    y = gate * ((x - mean) * rstd) + shift: the adaptive LayerNorm output
 // Users: conditioned_transition/cuda/token_dit_common.cuh (hence the token DiT, bias-only DiT,
@@ -17,7 +17,7 @@ __device__ __forceinline__ float warp_sum(float v) {
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
 }
-__device__ __forceinline__ float sigmoid(float v) { return 1.f / (1.f + __expf(-v)); }
+__device__ __forceinline__ float sigmoid(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
 __device__ __forceinline__ float sigmoid_fast(float v) {
   float e, r;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-v * 1.4426950408889634f));

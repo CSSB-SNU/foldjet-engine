@@ -287,7 +287,7 @@ local_esm_silu_bwd(const __nv_bfloat16* __restrict__ c, const float* __restrict_
     float d[4], s[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-      const float sg = 1.f / (1.f + __expf(-xs[e]));
+      const float sg = __fdividef(1.f, 1.f + __expf(-xs[e]));
       s[e] = xs[e] * sg;
       d[e] = gs[e] * sg * (1.f + xs[e] * (1.f - sg));
     }

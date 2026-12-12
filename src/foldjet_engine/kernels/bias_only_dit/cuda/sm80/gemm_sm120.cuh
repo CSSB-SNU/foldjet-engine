@@ -65,7 +65,7 @@ __device__ __forceinline__ void store2(__nv_bfloat16* p, float x, float y) { *re
 __device__ __forceinline__ void store2(float* p, float x, float y) { *reinterpret_cast<float2*>(p) = make_float2(x, y); }
 __device__ __forceinline__ float2 load2(const __nv_bfloat16* p) { return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p)); }
 __device__ __forceinline__ float2 load2(const float* p) { return *reinterpret_cast<const float2*>(p); }
-__device__ __forceinline__ float sig(float x) { return 1.f / (1.f + __expf(-x)); }
+__device__ __forceinline__ float sig(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
 
 template <int BM, int BN, int ST, int RB> constexpr int smem_bytes() { return ST * (BM + BN) * RB; }
 

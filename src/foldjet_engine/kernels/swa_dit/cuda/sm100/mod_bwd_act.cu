@@ -22,7 +22,7 @@ swa_mod_bwd_act_sm100(const float* __restrict__ PRE, const uint16_t* __restrict_
       float dx[2];
 #pragma unroll
       for (int t = 0; t < 2; ++t) {
-        const float x = t ? bf16hi(cw[e]) : bf16lo(cw[e]), sg = 1.f / (1.f + expf(-x));
+        const float x = t ? bf16hi(cw[e]) : bf16lo(cw[e]), sg = __fdividef(1.f, 1.f + expf(-x));
         dx[t] = pv[2 * e + t] * sg * (1.f + x * (1.f - sg));
         s[2 * e + t] = x * sigmoid_kit(x);
       }

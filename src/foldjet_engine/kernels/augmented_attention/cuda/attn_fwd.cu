@@ -90,7 +90,7 @@ TMN_DEVI float sigmoid_t(float a) {
   float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * a));
   return fmaf(0.5f, t, 0.5f);
 }
-TMN_DEVI float sigmoid_e(float a) { return 1.f / (1.f + __expf(-a)); }   // the training block's gate: as its backward recomputes it
+TMN_DEVI float sigmoid_e(float a) { return __fdividef(1.f, 1.f + __expf(-a)); }   // the training block's gate: as its backward recomputes it
 
 TMN_DEVI void mma_s_rs(float* d, const uint32_t (&a)[4], uint64_t b, int accumulate) {
   asm volatile("{ .reg .pred p; setp.ne.b32 p, %37, 0; wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, %36, p, 1, 1, 0; }"

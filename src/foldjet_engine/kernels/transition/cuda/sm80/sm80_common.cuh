@@ -101,8 +101,8 @@ DEVI uint32_t pack_f16(float lo, float hi) {
 // ---- arithmetic statement
 DEVI float tanh_approx(float x) { float y; asm("tanh.approx.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 DEVI float sigmoid(float g) { return fmaf(tanh_approx(0.5f * g), 0.5f, 0.5f); }   // one MUFU op
-DEVI float sigmoid_f32(float g) { return 1.f / (1.f + __expf(-g)); }   // the fp32 paths: __expf (a few ulp
-                                                                       // of fp32), not tanh.approx (2^-11)
+DEVI float sigmoid_f32(float g) { return __fdividef(1.f, 1.f + __expf(-g)); }   // the fp32 paths: __expf (a few ulp
+                                                                                // of fp32), not tanh.approx (2^-11)
 DEVI float quad_sum(float v) {
   v += __shfl_xor_sync(0xffffffffu, v, 1);
   v += __shfl_xor_sync(0xffffffffu, v, 2);

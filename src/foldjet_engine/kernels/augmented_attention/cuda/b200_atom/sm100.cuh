@@ -411,7 +411,7 @@ DEVI int off(int r,int c) { return (c>>6)*8192 + r*128 + ((((c&63)>>3)^(r&7))<<4
 DEVI uint32_t pack(float a,float b) { return s100::pack_bf16(a,b); }
 DEVI float2 unpack(uint32_t v) { return make_float2(s100::bf16lo(v),s100::bf16hi(v)); }
 DEVI float rn(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
-DEVI float sig(float x) { return 1.f/(1.f+__expf(-x)); }
+DEVI float sig(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
 DEVI float sum4(float v) { v+=__shfl_xor_sync(~0u,v,1); return v+__shfl_xor_sync(~0u,v,2); }
 DEVI float max4(float v) { v=fmaxf(v,__shfl_xor_sync(~0u,v,1)); return fmaxf(v,__shfl_xor_sync(~0u,v,2)); }
 DEVI void pv(float* d, const uint32_t* a, uint64_t b) {

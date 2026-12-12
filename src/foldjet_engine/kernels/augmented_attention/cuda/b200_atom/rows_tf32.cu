@@ -412,7 +412,7 @@ f32_silu(const float* __restrict__ c, float* __restrict__ out, int M) {
   float x[4];
   ld4(c + (size_t)row * C + ch, x);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) x[i] = x[i] / (1.f + __expf(-x[i]));
+  for (int i = 0; i < 4; ++i) x[i] = __fdividef(x[i], 1.f + __expf(-x[i]));
   st4(out + (size_t)row * C + ch, x);
 }
 
@@ -424,7 +424,7 @@ f32_silu_bwd(const float* __restrict__ c, const float* __restrict__ g, float* __
   ld4(g + (size_t)row * C + ch, gv);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float s = 1.f / (1.f + __expf(-x[i]));
+    const float s = __fdividef(1.f, 1.f + __expf(-x[i]));
     x[i] = gv[i] * s * (1.f + x[i] * (1.f - s));
   }
   st4(dc + (size_t)row * C + ch, x);

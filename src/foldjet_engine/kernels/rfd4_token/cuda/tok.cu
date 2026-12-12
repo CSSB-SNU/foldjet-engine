@@ -42,7 +42,7 @@ DEVI float wsum(float v) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
 }
-DEVI float sigm(float a) { return 1.f / (1.f + __expf(-a)); }
+DEVI float sigm(float a) { return __fdividef(1.f, 1.f + __expf(-a)); }
 
 // one warp per row (grid M / 4, 128 threads); lane owns CH chunks of 8 columns: chunk c covers columns (c * 32 + lane) * 8 .. +7
 #define ROW const int row = blockIdx.x * 4 + (threadIdx.x >> 5)

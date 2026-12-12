@@ -498,7 +498,7 @@ attn_tf32_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_consta
         float2 o = make_float2(acc[4 * j + 2 * h] * inv, acc[4 * j + 2 * h + 1] * inv);
         if (grow != nullptr) {
           const float2 gg = *reinterpret_cast<const float2*>(grow + 8 * j + 2 * t);
-          o.x *= 1.f / (1.f + __expf(-gg.x)); o.y *= 1.f / (1.f + __expf(-gg.y));
+          o.x *= __fdividef(1.f, 1.f + __expf(-gg.x)); o.y *= __fdividef(1.f, 1.f + __expf(-gg.y));
         }
         *reinterpret_cast<float2*>(orow + 8 * j + 2 * t) = o;
       }
@@ -741,7 +741,7 @@ attn_tf32_fwd_mc_kernel(const __grid_constant__ CUtensorMap mq, const __grid_con
         float2 o = make_float2(acc[4 * j + 2 * h] * inv, acc[4 * j + 2 * h + 1] * inv);
         if (grow != nullptr) {
           const float2 gg = *reinterpret_cast<const float2*>(grow + 8 * j + 2 * t);
-          o.x *= 1.f / (1.f + __expf(-gg.x)); o.y *= 1.f / (1.f + __expf(-gg.y));
+          o.x *= __fdividef(1.f, 1.f + __expf(-gg.x)); o.y *= __fdividef(1.f, 1.f + __expf(-gg.y));
         }
         *reinterpret_cast<float2*>(orow + 8 * j + 2 * t) = o;
       }
@@ -943,7 +943,7 @@ attn_tf32_fwd_pipe_kernel(const __grid_constant__ CUtensorMap mq, const __grid_c
         float2 o = make_float2(acc[4 * j + 2 * h] * inv, acc[4 * j + 2 * h + 1] * inv);
         if (grow != nullptr) {
           const float2 gg = *reinterpret_cast<const float2*>(grow + 8 * j + 2 * t);
-          o.x *= 1.f / (1.f + __expf(-gg.x)); o.y *= 1.f / (1.f + __expf(-gg.y));
+          o.x *= __fdividef(1.f, 1.f + __expf(-gg.x)); o.y *= __fdividef(1.f, 1.f + __expf(-gg.y));
         }
         *reinterpret_cast<float2*>(orow + 8 * j + 2 * t) = o;
       }

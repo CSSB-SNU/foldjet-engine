@@ -176,7 +176,7 @@ swa_mod_bwd_dc_sm100(const __grid_constant__ CUtensorMap mg, const __grid_consta
       float dx[2];
 #pragma unroll
       for (int t = 0; t < 2; ++t) {
-        const float x = t ? bf16hi(cw) : bf16lo(cw), dy = f[2 * e + t], sg = 1.f / (1.f + expf(-x));
+        const float x = t ? bf16hi(cw) : bf16lo(cw), dy = f[2 * e + t], sg = __fdividef(1.f, 1.f + expf(-x));
         dx[t] = dy * sg * (1.f + x * (1.f - sg));
       }
       o[e] = pack_bf16(dx[0], dx[1]);

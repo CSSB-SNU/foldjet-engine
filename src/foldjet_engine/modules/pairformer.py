@@ -72,10 +72,10 @@ class PairformerBlock(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
         "anthropic:a100_sm80": 3,
-        "cuda:a100_sm80": 10,
-        "cuda:h100_sm90": 9,
-        "cuda:5090_sm120": 3,
-        "cuda:b200_sm100": 2,
+        "cuda:a100_sm80": 11,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (AttentionPairBias, Transition)
+        "cuda:h100_sm90": 10,
+        "cuda:5090_sm120": 4,
+        "cuda:b200_sm100": 3,
     }
 
     def __init__(self, config: PairformerConfig, master_weights: bool = False, *, backend: str = "pytorch") -> None:

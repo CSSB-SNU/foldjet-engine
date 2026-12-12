@@ -31,7 +31,7 @@ DEVI void umma_ts_tf32(uint32_t d_tmem, uint32_t a_tmem, uint64_t b, uint32_t id
 }
 DEVI uint32_t tf32r(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return r; }
 DEVI float rtf(float x) { return __uint_as_float(tf32r(x)); }
-DEVI float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+DEVI float sigm(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
 DEVI float4 u2f4(uint4 u) { return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)); }
 
 constexpr int C = 128, H = 4;

@@ -197,7 +197,7 @@ DEVI float wnorm128(float* x, float eps) {                            // x -> (x
   for (int i = 0; i < 4; ++i) x[i] *= rstd;
   return rstd;
 }
-DEVI float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+DEVI float sigm(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
 
 // xkv = LN(x1) * sigmoid(mkv[:, :128] + bs) + mkv[:, 128:]
 extern "C" __global__ void __launch_bounds__(256)

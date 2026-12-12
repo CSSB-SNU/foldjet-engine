@@ -58,7 +58,7 @@ static_assert(EPI != 3 || (TRB == 0 && BN % 16 == 0), "swiglu forward: two K-maj
 constexpr uint32_t IDESC = idesc_bf16(BM, BN, 0, TRB);
 constexpr int TCOLS = BN <= 32 ? 32 : BN <= 64 ? 64 : BN <= 128 ? 128 : 256;
 
-DEVI float sigm(float v) { return 1.f / (1.f + __expf(-v)); }
+DEVI float sigm(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
 DEVI float rbf(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 DEVI uint32_t peer_addr(uint32_t addr, uint32_t rank) {
   uint32_t r;

@@ -405,11 +405,11 @@ class InputFeatureEmbedder(BackendModule):
     # cuda:b200_sm100: inference versions are even, training versions odd
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
-        "cuda:a100_sm80": 8,
+        "cuda:a100_sm80": 9,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
         "cuda:h100_sm90": 4,
         "triton": 2,
-        "cuda:5090_sm120": 5,
-        "cuda:b200_sm100": 34,
+        "cuda:5090_sm120": 6,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
+        "cuda:b200_sm100": 35,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (training)
     }
     #: The engine backends this composition hands to its children.
     _ENGINE_BACKENDS = ("cuda", "triton")

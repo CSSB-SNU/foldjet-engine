@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_q8_k(const __nv_bfloat16* __r
     ld8(AB + r * 2 * N + N + i * 256 + lane * 8, b);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const float s = 1.f / (1.f + __expf(-a[j]));
+      const float s = __fdividef(1.f, 1.f + __expf(-a[j]));
       h[8 * i + j] = a[j] * s * b[j];
       am = fmaxf(am, fabsf(h[8 * i + j]));
     }
@@ -131,7 +131,7 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
     ld8(AB + r * 2 * N + N + c, b);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const float s = 1.f / (1.f + __expf(-a[j]));
+      const float s = __fdividef(1.f, 1.f + __expf(-a[j]));
       const float as = a[j] * s;
       h[j] = as * b[j];
       da[8 * i + j] = dh[j] * b[j] * s * (1.f + a[j] * (1.f - s));

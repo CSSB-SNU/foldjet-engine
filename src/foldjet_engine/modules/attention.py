@@ -192,10 +192,10 @@ class AttentionPairBias(BackendModule, MasterWeights):
     backends = ("pytorch", "anthropic", "cueq", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
-        "cuda:a100_sm80": 9,  # the fused update's fp32 GEMMs follow the caller's TF32 setting (IEEE fp32: kernels/ieee_f32)
-        "cuda:h100_sm90": 6,  # the fp32 TF32 training backward's gate / dO / dd glue in one kernel
-        "cuda:b200_sm100": 29,
-        "cuda:5090_sm120": 4,
+        "cuda:a100_sm80": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the fused update's fp32 GEMMs follow the caller's TF32 setting (IEEE fp32: kernels/ieee_f32)
+        "cuda:h100_sm90": 7,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the fp32 TF32 training backward's gate / dO / dd glue in one kernel
+        "cuda:b200_sm100": 30,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
+        "cuda:5090_sm120": 5,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
         "triton:a100_sm80": 2,
         "triton:h100_sm90": 2,
     }
