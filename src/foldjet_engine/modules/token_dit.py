@@ -483,7 +483,7 @@ class TokenDiTProtenix(BackendModule):
     # history: docs/version_history/modules.token_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
-        "cuda:a100_sm80": 9,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; A100 only (sm_80 capability gate): the hoisted token pair bias, the shared conditioning's packed GEMMs
+        "cuda:a100_sm80": 10,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; A100 only (sm_80 capability gate): the hoisted token pair bias, the shared conditioning's packed GEMMs, one stack of them per sampler step (token_cond_sm80: every block's tables in two GEMMs)
         "cuda:5090_sm120": 5,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); the token pair bias hoisted per (pair, weights, mask) at inference
         "triton:a100_sm80": 2,
         "triton:h100_sm90": 2,
@@ -794,7 +794,7 @@ class TokenDiTMiniWorld(TokenDiTProtenix):
     # history: docs/version_history/modules.token_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         **TokenDiTProtenix.backend_versions,
-        "cuda:a100_sm80": 10,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; as the base class (the hoisted token pair bias)
+        "cuda:a100_sm80": 11,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; as the base class (the hoisted token pair bias, the per-step conditioning stack)
         "cuda:5090_sm120": 5,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); as the base class (the hoisted token pair bias)
     }
 

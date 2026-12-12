@@ -19,6 +19,7 @@ Numerics: the LayerNorm weight is multiplied into the projection weight before t
 from __future__ import annotations
 
 import os
+import weakref
 
 import torch
 
@@ -96,7 +97,7 @@ def _front(
     return [xa, table, gate]
 
 
-def _tail_fake(x, table, gate, t_sb, wa, wb, ws, eps_x):
+def _tail_fake(x, table, gate_t, t_sb, wa, wb, ws, eps_x):
     return torch.empty_like(x)
 
 
@@ -104,14 +105,14 @@ def _tail_fake(x, table, gate, t_sb, wa, wb, ws, eps_x):
 def _tail(
     x: torch.Tensor,
     table: torch.Tensor,
-    gate: torch.Tensor,
+    gate_t: torch.Tensor,
     t_sb: torch.Tensor,
     wa: torch.Tensor,
     wb: torch.Tensor,
     ws: torch.Tensor,
     eps_x: float,
 ) -> torch.Tensor:
-    """The transition on the table: x [M, d] -> x + sigmoid(g_t) (swiglu(AdaLN(x) [Wa; Wb]^T) Ws^T)."""
+    """The transition on the table: x [M, d] -> x + sigmoid(gate_t) (swiglu(AdaLN(x) [Wa; Wb]^T) Ws^T)."""
     ka, kt = _ct._adaln(), _ct._tail()
     d = x.shape[-1]
     with torch.cuda.device(x.device):
@@ -120,7 +121,89 @@ def _tail(
         xb, _ = ka.epilogue(x, table[:, 2 * d :], sb, eps_x)
         # bf16 A100: the expand with the SwiGLU, the squeeze with the gated residual, each one GEMM (``gemm_epi_sm80``)
         h = _ge.swiglu_expand(xb, wab, lambda a, w: kt.swiglu_fwd(torch.mm(a, w.t())))
-        return _ge.gated_residual(h, ws, x, gate[1], lambda: kt.gate_res_fwd(x, torch.mm(h, ws.t()), gate[1]))
+        return _ge.gated_residual(h, ws, x, gate_t, lambda: kt.gate_res_fwd(x, torch.mm(h, ws.t()), gate_t))
+
+
+# ---- the step's blocks as one stack --------------------------------------------------------------------------------------------------------------------------------------------------------------
+# A sampler step runs every token block on the SAME conditioning tensor (the stack expands the per-token single conditioning once and hands that one object to each block), so the per-block
+# tables are slices of two GEMMs over the stack's packed weights: hat = LN(cond) once, [tables of every block] = hat W_a^T, [gate logits of every block] = cond W_g^T + b_g (cuBLASLt's bias epilogue,
+# no broadcast copy of the bias).  The stack is learned from the calls: the blocks that ran in order on one conditioning object (same ``_version``) are recorded, and when the first of them is
+# called on a new object, the tables of all of them are made at once; a block called out of that order takes the per-block path.  Inside a capture the Python below runs once, the two GEMMs are
+# recorded in front of the first block.  Eager / capture only (not under torch.compile: weak references and ids).
+
+_REC = {"cond": None, "ver": -1, "order": [], "stack": None, "tables": None}
+_STACKS: dict[int, tuple] = {}  # id(first block) -> the blocks (weak references) in call order
+
+
+def _close() -> None:
+    order = _REC["order"]
+    blocks = [r() for r in order]
+    if len(blocks) >= 2 and all(b is not None for b in blocks) and len({id(b) for b in blocks}) == len(blocks):  # distinct blocks only
+        if len(_STACKS) >= 64:
+            _STACKS.clear()
+        _STACKS[id(blocks[0])] = tuple(order)
+
+
+def _params(b) -> tuple:
+    att, tr = b.attention, b.transition
+    ada_a, ada_t = att.ada_ln_in, tr.ada_ln_in
+    return (ada_a.ln_cond.weight, ada_a.to_scale.weight, ada_a.to_bias.weight, ada_t.ln_cond.weight, ada_t.to_scale.weight, ada_t.to_bias.weight,
+            att.to_scale.weight, att.to_scale.bias, tr.to_scale.weight, tr.to_scale.bias)  # fmt: skip
+
+
+def _stack_tables(blocks: list, cs: torch.Tensor, eps_c: float) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """(tables [P, n 4 d], gate logits [P, n 2 d]) of the ``blocks`` (block i: columns i 4 d .. and i 2 d ..), or None when they are not one family of widths / epsilons."""
+    d = blocks[0].attention.ada_ln_in.to_scale.weight.shape[0]
+    for b in blocks:
+        ada_a, ada_t = b.attention.ada_ln_in, b.transition.ada_ln_in
+        if ada_a.to_scale.weight.shape != (d, cs.shape[1]) or float(ada_a.ln_cond.eps) != eps_c or float(ada_t.ln_cond.eps) != eps_c:
+            return None
+    params = tuple(t for b in blocks for t in _params(b))
+
+    def build():
+        wa, wg, bg = [], [], []
+        for i in range(len(blocks)):
+            a_lnw, a_ws, a_wb, t_lnw, t_ws, t_wb, a_gw, a_gb, t_gw, t_gb = (t.float() for t in params[10 * i : 10 * i + 10])
+            wa += [a_ws * a_lnw[None], a_wb * a_lnw[None], t_ws * t_lnw[None], t_wb * t_lnw[None]]
+            wg += [a_gw, t_gw]
+            bg += [a_gb, t_gb]
+        return (
+            torch.cat(wa).to(BF),
+            torch.cat(wg).to(BF),
+            torch.cat(bg).to(BF),
+            torch.ones(cs.shape[1], device=cs.device, dtype=torch.float32),
+        )
+
+    with torch.cuda.device(cs.device):
+        wa, wg, bg, ones = _ad.cached("token_cond_stack", params, build)
+        hat, _ = _ct._adaln().cond_ln(cs, ones, BF, eps_c)
+        return torch.mm(hat, wa.t()), torch.addmm(bg, cs, wg.t())
+
+
+def _from_stack(block, cond: torch.Tensor, cs: torch.Tensor, eps_c: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """(table [P, 4 d], attention gate [P, d], transition gate [P, d]) of ``block`` from its stack's tables, or None (the per-block path)."""
+    if torch.compiler.is_compiling() or os.environ.get("FOLDJET_ENGINE_TOKEN_COND_STACK", "1") == "0":
+        return None
+    rec = _REC
+    if rec["cond"] is None or rec["cond"]() is not cond or rec["ver"] != cond._version:
+        _close()
+        rec.update(cond=weakref.ref(cond), ver=cond._version, order=[], stack=None, tables=None)
+        st = _STACKS.get(id(block))
+        if st is not None and st[0]() is block:
+            blocks = [r() for r in st]
+            if all(b is not None for b in blocks):
+                rec["stack"], rec["tables"] = st, _stack_tables(blocks, cs, eps_c)
+    i = len(rec["order"])
+    rec["order"].append(weakref.ref(block))
+    st, tb = rec["stack"], rec["tables"]
+    if st is None or tb is None or i >= len(st) or st[i]() is not block:
+        rec["tables"] = None
+        return None
+    d = block.attention.ada_ln_in.to_scale.weight.shape[0]
+    table, gate = tb
+    if i == len(st) - 1:
+        rec["tables"] = None  # the last block holds the only references from here: freed after it
+    return table[:, 4 * d * i : 4 * d * (i + 1)], gate[:, 2 * d * i : 2 * d * i + d], gate[:, 2 * d * i + d : 2 * d * (i + 1)]
 
 
 def forward(block, single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor, mask, extra=None) -> torch.Tensor:
@@ -132,29 +215,37 @@ def forward(block, single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor,
     p = _ad._period(single, cond, False)
     cs = (cond if p == m else cond[0]).reshape(-1, cond.shape[-1]).contiguous()
     res = single.contiguous()
-    xa, table, gate = _front(
-        res.view(m, d),
-        cs,
-        ada_a.ln_cond.weight,
-        ada_a.to_scale.weight,
-        ada_a.to_scale.bias,
-        ada_a.to_bias.weight,
-        att.to_scale.weight,
-        att.to_scale.bias,
-        ada_t.ln_cond.weight,
-        ada_t.to_scale.weight,
-        ada_t.to_scale.bias,
-        ada_t.to_bias.weight,
-        tr.to_scale.weight,
-        tr.to_scale.bias,
-        float(ada_a.ln_in.eps),
-        float(ada_a.ln_cond.eps),
-    )
-    mid = _aa._fused_update(att, xa.view(a, 1, length, d), cond, pair, mask, res, extra, gate[0])
+    stacked = _from_stack(block, cond, cs, float(ada_a.ln_cond.eps))
+    if stacked is not None:
+        table, gate_a, gate_t = stacked
+        with torch.cuda.device(res.device):
+            (sb_a,) = _ad.cast_params((ada_a.to_scale.bias,), BF, True)
+            xa, _ = _ct._adaln().epilogue(res.view(m, d), table[:, : 2 * d], sb_a, float(ada_a.ln_in.eps))
+    else:
+        xa, table, gate = _front(
+            res.view(m, d),
+            cs,
+            ada_a.ln_cond.weight,
+            ada_a.to_scale.weight,
+            ada_a.to_scale.bias,
+            ada_a.to_bias.weight,
+            att.to_scale.weight,
+            att.to_scale.bias,
+            ada_t.ln_cond.weight,
+            ada_t.to_scale.weight,
+            ada_t.to_scale.bias,
+            ada_t.to_bias.weight,
+            tr.to_scale.weight,
+            tr.to_scale.bias,
+            float(ada_a.ln_in.eps),
+            float(ada_a.ln_cond.eps),
+        )
+        gate_a, gate_t = gate[0], gate[1]
+    mid = _aa._fused_update(att, xa.view(a, 1, length, d), cond, pair, mask, res, extra, gate_a)
     out = _tail(
         mid.reshape(m, d),
         table,
-        gate,
+        gate_t,
         ada_t.to_scale.bias,
         tr.expand_a.weight,
         tr.expand_b.weight,

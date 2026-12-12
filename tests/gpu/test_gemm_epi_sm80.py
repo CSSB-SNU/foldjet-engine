@@ -74,6 +74,31 @@ def test_gated_residual_matches_fp64(m, k, n, p, cfg, strided):
 
 
 @requires_a100
+@pytest.mark.parametrize(("m", "k", "n", "p"), [(20480, 256, 128, 4096), (1000, 256, 128, 500), (2560, 768, 768, 512), (96, 64, 192, 32)])
+@pytest.mark.parametrize("cfg", [0, 1, 2])
+def test_gated_residual_fp32_stream_matches_fp64(m, k, n, p, cfg):
+    """The atom block's squeeze: an fp32 residual stream, the gate a column slice of a wider bf16 table (row stride > N)."""
+    from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as ge
+
+    if n % ge._TILE_N[cfg]:
+        pytest.skip("tile width does not divide N")
+    g = torch.Generator(device="cuda").manual_seed(m + k + n)
+    x = torch.randn(m, k, device="cuda", generator=g).bfloat16()
+    w = (torch.randn(n, k, device="cuda", generator=g) / k**0.5).bfloat16()
+    res = 4 * torch.randn(m, n, device="cuda", generator=g)
+    table = torch.randn(p, 3 * n, device="cuda", generator=g).bfloat16()
+    gate = table[:, n : 2 * n]
+    with torch.no_grad():
+        ref = res.double() + torch.sigmoid(gate.double()[torch.arange(m, device="cuda") % p]) * (x.double() @ w.double().t())
+        y = ge.gated_residual_f32(x, w, res, gate, lambda: pytest.fail("unfused"), cfg)
+        un = (res + torch.sigmoid(gate.float()[torch.arange(m, device="cuda") % p]) * torch.mm(x, w.t()).float()).bfloat16()
+    assert y.dtype is torch.bfloat16
+    rms, mx = _rel(y, ref)
+    rms_u, mx_u = _rel(un, ref)
+    assert rms <= rms_u * 1.05 and mx <= mx_u * 1.05, ((rms, mx), (rms_u, mx_u))
+
+
+@requires_a100
 def test_interleave8_layout():
     from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as ge
 

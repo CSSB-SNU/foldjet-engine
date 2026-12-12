@@ -35,7 +35,7 @@ from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 _dir = Path(__file__).parent / "sm80"
 _tile_dir = Path(__file__).resolve().parents[2] / "trimul_inproj" / "cuda" / "sm80"  # wide_gemm.cuh, sm80_common.cuh
 
-GATE_RES, SWIGLU = 2, 3
+GATE_RES, SWIGLU, GATE_RES_F32X = 2, 3, 4
 #: the tiles (``gemm_epi_sm80.cu``): 0 = 128 x 128, 1 = 128 x 64, 2 = 64 x 96
 _TILE_N = (128, 64, 96)
 
@@ -126,7 +126,7 @@ def gated_residual_cfg(x: torch.Tensor, w: torch.Tensor, res: torch.Tensor, gate
     m, n = x.shape[0], w.shape[0]
     if res.shape != (m, n) or gate.dim() != 2 or gate.shape[1] != n or gate.shape[0] == 0 or m % gate.shape[0]:
         return None
-    if not gate.is_contiguous() or not serves(x, w, res, gate):
+    if gate.stride(1) != 1 or not serves(x, w, res, gate):  # serves: 16-byte aligned rows (a row slice of a wider table is fine)
         return None
     cfg = 1 if (x.shape[1] >= 1536 and m >= 4096) else 2  # measured: 128 x 64 for the squeeze at M 5120, else 64 x 96
     return cfg if n % _TILE_N[cfg] == 0 else None
@@ -144,3 +144,27 @@ def gated_residual(
     else ``unfused()``."""
     cfg = gated_residual_cfg(x, w, res, gate) if cfg is None else cfg
     return unfused() if cfg is None else _gemm(x, w, GATE_RES, cfg, res, gate)
+
+
+def gated_residual_f32(
+    x: torch.Tensor, w: torch.Tensor, res: torch.Tensor, gate: torch.Tensor, unfused: Callable[[], torch.Tensor], cfg: int = 1
+) -> torch.Tensor:
+    """``bf16(res + sigmoid(gate[r % P]) (x w^T))`` on an fp32 residual stream ``res`` [M, N] (gate [P, N] bf16, P | M, any row stride):
+    fused where the kernel takes the call (A100, bf16 x / w, 16-byte aligned rows), else ``unfused()``."""
+    m, n = x.shape[0], w.shape[0]
+    ok = (
+        res.is_cuda
+        and res.dtype is torch.float32
+        and res.shape == (m, n)
+        and res.stride(1) == 1
+        and res.stride(0) % 4 == 0
+        and res.data_ptr() % 16 == 0
+        and gate.dim() == 2
+        and gate.shape[1] == n
+        and gate.shape[0] > 0
+        and m % gate.shape[0] == 0
+        and gate.stride(1) == 1
+        and n % _TILE_N[cfg] == 0
+        and serves(x, w, gate)
+    )
+    return _gemm(x, w, GATE_RES_F32X, cfg, res, gate) if ok else unfused()

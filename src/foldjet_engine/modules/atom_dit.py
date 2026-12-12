@@ -259,7 +259,7 @@ class _LocalAtomDiT(BackendModule):
     # history: docs/version_history/modules.atom_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
-        "cuda:a100_sm80": 5,  # fp32 with TF32 off is IEEE (kernels/ieee_f32)
+        "cuda:a100_sm80": 6,  # fp32 with TF32 off is IEEE (kernels/ieee_f32); bf16 inference on the dit_variants path: expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
         "cuda:5090_sm120": 2,
         "cuda:b200_sm100": 2,  # Protenix / OpenFold3 on the tcgen05 local DiT, the dit_variants path on the tcgen05 attention
     }
@@ -970,11 +970,12 @@ class AtomDiTBoltz2(VariantAtomCuda, _LocalAtomDiT):
     transition_part = UpGatedConditionedTransition
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 29 / cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows)
+    # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
         "cuda:h100_sm90": 5,
         "cuda:b200_sm100": 29,
-        "cuda:a100_sm80": 6,
+        "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
     }
     _release_module = "boltz_atom_kernels"
@@ -1055,11 +1056,12 @@ class AtomDiTRoseTTAFold3(VariantAtomCuda, _LocalAtomDiT):
     attention_part = FlatQKNormAugmentedAttention
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 29 / cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows)
+    # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
         "cuda:h100_sm90": 5,
         "cuda:b200_sm100": 29,
-        "cuda:a100_sm80": 6,
+        "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
     }
 
@@ -1090,11 +1092,12 @@ class AtomDiTChai1(MasterEntryCast, VariantAtomCuda, _LocalAtomDiT):
     attention_part = UngatedAugmentedAttention
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 4: as AtomDiTProtenix 4; cuda:b200_sm100 29 / cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows)
+    # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
         "cuda:h100_sm90": 4,
         "cuda:b200_sm100": 29,
-        "cuda:a100_sm80": 6,
+        "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
     }
 

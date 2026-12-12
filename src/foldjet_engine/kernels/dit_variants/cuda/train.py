@@ -372,15 +372,49 @@ def atom_fwd_infer(
     """``atom_fwd``'s output alone, on weight forms made once (``_atom_forms``, cached by the caller): inference keeps no saved tensors, so
     the block's weights are not recast at every call. The same launches as ``atom_fwd``."""
     forms = (w_q, b_q, w_gq, w_kv, w_o, w_exp, w_sq)
-    return _atom_fwd_body(
-        x, tab, bias2, widx, keys, ebias, tinfo, tb, forms, qkw, par, sig, gating, proj, kq, up, slide, length, eps, eps_qk, chain, core
-    )["out"]
+    fw = (x, tab, bias2, widx, keys, ebias, tinfo, tb, forms, qkw, par, sig, gating, proj, kq, up, slide, length, eps, eps_qk, chain, core)
+    return _atom_fwd_body(*fw, infer=True)["out"]
+
+
+def _expand_glu(ext, xt, w_exp, ab, h, up, infer):
+    """``h = silu(a) b`` with ``[a | b] = xt w_exp^T``.  Inference on an A100 (bf16): one GEMM with the SwiGLU in its epilogue
+    (``gemm_epi_sm80``; the [M, 2 H] pre-activation is never stored, one rounding instead of two); else the GEMM into ``ab`` (saved
+    for the backward) and ``glu_fwd``."""
+
+    def unfused(a, w):
+        _ieee.torch_mm(a, w.t(), out=ab)
+        ext.glu_fwd(ab, h, up)
+        return h
+
+    if infer and not up and xt.dtype is torch.bfloat16:
+        from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge
+
+        return _ge.swiglu_expand(xt, w_exp, unfused)
+    return unfused(xt, w_exp)
+
+
+def _squeeze_res(ext, h, w_sq, xp, tab, gcol, y2, out, T, infer):
+    """``out = xp + sigmoid(tab[r % T, gcol:]) (h w_sq^T)``.  Inference on an A100 (bf16 out and table, fp32 residual stream): one GEMM
+    with the gated residual in its epilogue (``gemm_epi_sm80.gated_residual_f32``); else the GEMM into ``y2`` and ``res_out_fwd``."""
+
+    def unfused():
+        _ieee.torch_mm(h, w_sq.t(), out=y2)
+        ext.res_out_fwd(xp, y2, tab, gcol, None, 0, out, T, False)
+        return out
+
+    if infer and out.dtype is torch.bfloat16 and tab.dtype is torch.bfloat16:
+        from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge
+
+        return _ge.gated_residual_f32(h, w_sq, xp, tab[:, gcol : gcol + out.shape[1]], unfused)
+    return unfused()
 
 
 def _atom_fwd_body(
-    x, tab, bias2, widx, keys, ebias, tinfo, tb, forms, qkw, par, sig, gating, proj, kq, up, slide, length, eps, eps_qk, chain, core
+    x, tab, bias2, widx, keys, ebias, tinfo, tb, forms, qkw, par, sig, gating, proj, kq, up, slide, length, eps, eps_qk, chain, core, **kw
 ):
-    """The launches of one atom block's forward on the weight forms ``forms`` (``_atom_forms``): every ``_ANAMES`` tensor by name."""
+    """The launches of one atom block's forward on the weight forms ``forms`` (``_atom_forms``): every ``_ANAMES`` tensor by name
+    (``infer=True``: only the output is read, see ``_expand_glu``)."""
+    infer = kw.get("infer", False)
     ext = _atom_ext(x)
     local = _local(x)
     M, D = x.shape
@@ -403,8 +437,13 @@ def _atom_fwd_body(
     else:
         ext.ln_mod_fwd(x, tab, [cols(A_SC_Q), cols(A_SC_K)], [cols(A_SH_Q), cols(A_SH_K)], [xq, xk], st1, T, eps, sig)
     q = _ieee.torch_addmm(b_q, xq, w_q.t())
-    _ieee.torch_mm(xk, w_kv[:D].t(), out=k)
-    _ieee.torch_mm(xk, w_kv[D:].t(), out=v)
+    if infer and xk.dtype is torch.bfloat16 and _devcap(xk.device) == (8, 0):
+        # A100 inference: k and v in one batched GEMM over the shared input (no saves: the two views of one buffer)
+        kv = torch.bmm(xk.unsqueeze(0).expand(2, -1, -1), w_kv.view(2, D, D).transpose(1, 2))
+        k, v = kv[0], kv[1]
+    else:
+        _ieee.torch_mm(xk, w_kv[:D].t(), out=k)
+        _ieee.torch_mm(xk, w_kv[D:].t(), out=v)
     g = buf["g"]
     if gating:
         _ieee.torch_mm(xq, w_gq[:D].t(), out=g)
@@ -442,17 +481,14 @@ def _atom_fwd_body(
     out, y2 = buf["out"], buf["y2"]
     ab, h = buf["ab"], buf["h"]
     if par:
-        _ieee.torch_mm(xt, w_exp.t(), out=ab)
-        ext.glu_fwd(ab, h, up)
+        h = _expand_glu(ext, xt, w_exp, ab, h, up, infer)
         _ieee.torch_mm(h, w_sq.t(), out=y2)
         ext.res_out_fwd(x, ya, tab, cols(A_G_A), y2, cols(A_G_T), out, T, False)
     else:
         ext.res_ln_fwd(x, ya, tab, cols(A_G_A), cols(A_SC_T), cols(A_SH_T), buf["xp"], xt, buf["st2"], T, eps, sig)
-        _ieee.torch_mm(xt, w_exp.t(), out=ab)
-        ext.glu_fwd(ab, h, up)
-        _ieee.torch_mm(h, w_sq.t(), out=y2)
-        ext.res_out_fwd(buf["xp"], y2, tab, cols(A_G_T), None, 0, out, T, False)
-    res = dict(buf, q=q, og=og, lse=lse, ya=ya if proj else ya.new_empty(0), w_gq=w_gq, w_kv=w_kv, w_o=w_o, w_exp=w_exp, w_sq=w_sq)
+        h = _expand_glu(ext, xt, w_exp, ab, h, up, infer)
+        out = _squeeze_res(ext, h, w_sq, buf["xp"], tab, cols(A_G_T), y2, out, T, infer)
+    res = dict(buf, out=out, q=q, og=og, lse=lse, ya=ya if proj else ya.new_empty(0), w_gq=w_gq, w_kv=w_kv, w_o=w_o, w_exp=w_exp, w_sq=w_sq)
     return res
 
 
