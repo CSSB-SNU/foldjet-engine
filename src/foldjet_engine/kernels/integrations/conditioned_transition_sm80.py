@@ -23,6 +23,7 @@ import torch
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.kernels._nvcc import build_failed
+from foldjet_engine.kernels.conditioned_transition.cuda import gemm_swiglu_sm80 as _gs
 from foldjet_engine.kernels.integrations.adaln_sm80 import (
     WIDTHS,
     Branch,
@@ -249,7 +250,7 @@ def inference(
         else:
             aff, _ = ka.cond_ln(cond, lnw, x.dtype, eps_c)
             xa, _ = ka.epilogue(x, _mm_op(aff, wcat.t()), sb1, eps_x)
-        h = kt.swiglu_fwd(_mm_op(xa, wab.t()))
+        h = _gs.swiglu_expand(xa, wab, lambda a, w: kt.swiglu_fwd(_mm_op(a, w.t())))  # bf16 A100: one fused GEMM
         z = _mm_op(h, ws.t())
         br.join()
         return kt.gate_res_fwd(x if residual else None, z, g)
