@@ -403,6 +403,162 @@ extern "C" __global__ void __launch_bounds__(256, 1) mw_pw_lnin_384(const PwIn p
   }
 }
 
+// mw_pw_lnin_384 with the loads one column ahead: per warp a two-stage shared ring (cp.async, each lane copies exactly the bytes it
+// reads back, the xs pairs aside) holds the column's dxn / x / dy rows, its pi row and the rows' (mu, rs); the arithmetic and the
+// partials' order are mw_pw_lnin_384's (bitwise the same outputs). The old loop waited for a column's loads before its math and
+// issued nothing during it (long scoreboard; 1 CTA / SM at 255 registers).
+namespace pw {
+constexpr int ROWB = 768, STG = (RK * 3 + 1) * ROWB + 64;   // per warp and stage: 12 rows, the pi row, 4 (mu, rs) pairs
+constexpr int JSP = 2;                                      // dpi columns per reduction (red [2][JSP][8][384] fp32)
+__device__ __forceinline__ void cp16(void* s, const void* g, uint64_t pol) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((uint32_t)__cvta_generic_to_shared(s)), "l"(g) : "memory");
+}
+__device__ __forceinline__ void cp8(void* s, const void* g, uint64_t pol) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"((uint32_t)__cvta_generic_to_shared(s)), "l"(g) : "memory");
+}
+__device__ __forceinline__ void cp_row(char* s, const bf* g, int lane, uint64_t pol) {
+  cp16(s + 16 * lane, g + 8 * lane, pol);
+  cp8(s + 512 + 8 * lane, g + 256 + 4 * lane, pol);
+}
+__device__ __forceinline__ V12 lds12(const char* s, int lane) {
+  V12 v;
+  v.a = *reinterpret_cast<const uint4*>(s + 16 * lane);
+  v.b = *reinterpret_cast<const uint2*>(s + 512 + 8 * lane);
+  return v;
+}
+}  // namespace pw
+extern "C" __global__ void __launch_bounds__(256, 1) mw_pw_lnin_384p(const PwIn p) {
+  using namespace pw;
+  extern __shared__ __align__(16) float smf[];
+  float (*red)[JSP][8][384] = reinterpret_cast<float (*)[JSP][8][384]>(smf);
+  float (*cs)[8][384] = reinterpret_cast<float (*)[8][384]>(smf);
+  char* ring = reinterpret_cast<char*>(smf) + 2 * JSP * 8 * 384 * 4;   // [2 stages][8 warps][STG]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int nj = p.N / TJ, ni = p.N / TI;
+  const int jb = blockIdx.x % nj, ib = (blockIdx.x / nj) % ni, b = blockIdx.x / (nj * ni);
+  const int i0 = ib * TI, j0 = jb * TJ;
+  uint64_t first, last;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(first));
+  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(last));
+  float gg[12], c0[12], c1[12], dpj[RK][12];
+#pragma unroll
+  for (int c = 0; c < 12; ++c) { gg[c] = p.gi[chan(lane, c)]; c0[c] = 0.f; c1[c] = 0.f; }
+  V12 vpj[RK];
+  float mi[RK];
+#pragma unroll
+  for (int k = 0; k < RK; ++k) {
+    const int i = i0 + warp + 8 * k;
+    vpj[k] = ld12(p.pp + (size_t)(b * p.N + i) * 768 + 384, lane);
+    mi[k] = (float)p.tok[b * p.N + i];
+#pragma unroll
+    for (int c = 0; c < 12; ++c) dpj[k][c] = 0.f;
+  }
+  auto issue = [&](int jj) {
+    char* st = ring + ((jj & 1) * 8 + warp) * STG;
+    const int j = j0 + jj;
+#pragma unroll
+    for (int k = 0; k < RK; ++k) {
+      if (p.skip && mi[k] == 0.f) continue;
+      const size_t row = ((size_t)(b * p.N + i0 + warp + 8 * k)) * p.N + j;
+      cp_row(st + (3 * k + 0) * ROWB, p.dxn + row * 384, lane, first);
+      cp_row(st + (3 * k + 1) * ROWB, p.x + row * 384, lane, first);
+      cp_row(st + (3 * k + 2) * ROWB, p.dy + row * 384, lane, first);
+      if (lane == k) cp8(st + 13 * ROWB + 8 * k, p.xs + 2 * row, first);
+    }
+    cp_row(st + 12 * ROWB, p.pp + (size_t)(b * p.N + j) * 768, lane, last);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+  issue(0);
+  for (int jj = 0; jj < TJ; ++jj) {
+    const int j = j0 + jj;
+    const float mj = (float)p.tok[b * p.N + j];
+    if (jj + 1 < TJ) {
+      issue(jj + 1);
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    }
+    __syncwarp();
+    const char* st = ring + ((jj & 1) * 8 + warp) * STG;
+    float fpi[12];
+    { const V12 v = lds12(st + 12 * ROWB, lane); unpack12(v, fpi); }
+    float dpi[12];
+#pragma unroll
+    for (int c = 0; c < 12; ++c) dpi[c] = 0.f;
+#pragma unroll
+    for (int k = 0; k < RK; ++k) {
+      const size_t row = ((size_t)(b * p.N + i0 + warp + 8 * k)) * p.N + j;
+      if (p.skip && mi[k] == 0.f) {   // dz = dz1 m = 0 (the live path: bf16(dz1) * 0); dpi / dpj / LN_in partials: + 0
+        bf* r = p.dz + row * 384;
+        *(reinterpret_cast<uint4*>(r) + lane) = make_uint4(0u, 0u, 0u, 0u);
+        *(reinterpret_cast<uint2*>(r + 256) + lane) = make_uint2(0u, 0u);
+        continue;
+      }
+      const float2 sv = *reinterpret_cast<const float2*>(st + 13 * ROWB + 8 * k);
+      const float mu = sv.x, rs = sv.y;
+      float fd[12], fx[12], fy[12], a = 0.f, bb = 0.f;
+      unpack12(lds12(st + (3 * k + 0) * ROWB, lane), fd); unpack12(lds12(st + (3 * k + 1) * ROWB, lane), fx);
+#pragma unroll
+      for (int c = 0; c < 12; ++c) {
+        const float xh = (fx[c] - mu) * rs, gd = gg[c] * fd[c];
+        a += gd; bb = fmaf(gd, xh, bb);
+        c0[c] = fmaf(fd[c], xh, c0[c]);
+        c1[c] += fd[c];
+      }
+      a = warp_sum(a) * (1.f / 384); bb = warp_sum(bb) * (1.f / 384);
+      unpack12(lds12(st + (3 * k + 2) * ROWB, lane), fy);
+      const float m = mi[k] * mj;
+      float fq[12];
+      unpack12(vpj[k], fq);
+      uint32_t o[6];
+#pragma unroll
+      for (int c = 0; c < 12; c += 2) {
+        const float o0 = fy[c] + rs * (gg[c] * fd[c] - a - (fx[c] - mu) * rs * bb);
+        const float o1 = fy[c + 1] + rs * (gg[c + 1] * fd[c + 1] - a - (fx[c + 1] - mu) * rs * bb);
+        const uint32_t w = pack(o0, o1);
+        const float d0 = bf_lo(w) * m, d1 = bf_hi(w) * m;      // dz (exact: m is 0 or 1)
+        o[c / 2] = pack(d0, d1);
+        dpj[k][c] = fmaf(d0, fpi[c], dpj[k][c]); dpj[k][c + 1] = fmaf(d1, fpi[c + 1], dpj[k][c + 1]);
+        dpi[c] = fmaf(d0, fq[c], dpi[c]); dpi[c + 1] = fmaf(d1, fq[c + 1], dpi[c + 1]);
+      }
+      bf* r = p.dz + row * 384;
+      *(reinterpret_cast<uint4*>(r) + lane) = make_uint4(o[0], o[1], o[2], o[3]);
+      *(reinterpret_cast<uint2*>(r + 256) + lane) = make_uint2(o[4], o[5]);
+    }
+    __syncwarp();   // the stage is refilled by the next iteration's issue (the (mu, rs) pairs are read across lanes)
+    const int buf = (jj / JSP) & 1, js = jj % JSP;
+#pragma unroll
+    for (int c = 0; c < 12; ++c) red[buf][js][warp][chan(lane, c)] = dpi[c];
+    if (js == JSP - 1) {
+      __syncthreads();
+      for (int e = threadIdx.x; e < JSP * 384; e += 256) {
+        const int q = e / 384, c = e % 384;
+        float s = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s += red[buf][q][w][c];
+        p.dpi[(((size_t)b * ni + ib) * p.N + (j0 + jj - (JSP - 1) + q)) * 384 + c] = s;
+      }
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < RK; ++k) {
+    float* r = p.dpj + (((size_t)(b * p.N + i0 + warp + 8 * k)) * nj + jb) * 384;
+#pragma unroll
+    for (int c = 0; c < 12; ++c) r[chan(lane, c)] = dpj[k][c];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int c = 0; c < 12; ++c) { cs[0][warp][chan(lane, c)] = c0[c]; cs[1][warp][chan(lane, c)] = c1[c]; }
+  __syncthreads();
+  for (int c = threadIdx.x; c < 384; c += blockDim.x) {
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) { s0 += cs[0][w][c]; s1 += cs[1][w][c]; }
+    p.part[(size_t)blockIdx.x * 768 + c] = s0;
+    p.part[(size_t)blockIdx.x * 768 + 384 + c] = s1;
+  }
+}
+
 // dpp [B N][768] bf16: (sum_ib dpi_part ; sum_jb dpj_part), fixed order
 extern "C" __global__ void mw_pw_dpp(const float* __restrict__ dpi, const float* __restrict__ dpj, bf* __restrict__ dpp, int N, int rows) {
   const int idx = blockIdx.x * 256 + threadIdx.x;        // one bf16 pair
@@ -433,6 +589,9 @@ def _bwd_unit():
 
 
 BWD_SMEM = 2 * 4 * 8 * 384 * 4   # red [2][JS 4][8 warps][384] fp32
+#: LN_in backward with its loads one column ahead (mw_pw_lnin_384p; bitwise mw_pw_lnin_384's outputs)
+LNIN_PIPE = True
+BWD_SMEM_PIPE = 2 * 2 * 8 * 384 * 4 + 2 * 8 * (13 * 768 + 64)   # red [2][JSP 2][8][384] fp32 + the [2][8 warps] load ring
 
 
 def lnin_bwd(aux, dxn, x, dy, xs, gi, dz, dgb, pp, token_mask, dpp, skip=False):
@@ -447,9 +606,10 @@ def lnin_bwd(aux, dxn, x, dy, xs, gi, dz, dgb, pp, token_mask, dpp, skip=False):
     dpj = x.new_empty((bsz * n * nb * D,), dtype=torch.float32)
     M = T._launch_module()
     unit = _bwd_unit()
-    k = unit.kernel("mw_pw_lnin_384")
-    k.set_max_dynamic_smem(BWD_SMEM)
-    k.launch((grid, 1, 1), (256, 1, 1), [M.Struct([dxn, x, dy, xs, gi, dz, part, pp, token_mask, dpi, dpj, n, int(skip)])], BWD_SMEM)
+    name, smem = ("mw_pw_lnin_384p", BWD_SMEM_PIPE) if LNIN_PIPE else ("mw_pw_lnin_384", BWD_SMEM)
+    k = unit.kernel(name)
+    k.set_max_dynamic_smem(smem)
+    k.launch((grid, 1, 1), (256, 1, 1), [M.Struct([dxn, x, dy, xs, gi, dz, part, pp, token_mask, dpi, dpj, n, int(skip)])], smem)
     aux.colsum(part, dgb, grid, 2 * D)
     unit.kernel("mw_pw_dpp").launch(((bsz * n * D + 255) // 256, 1, 1), (256, 1, 1), [dpi, dpj, dpp, n, bsz * n])
 
