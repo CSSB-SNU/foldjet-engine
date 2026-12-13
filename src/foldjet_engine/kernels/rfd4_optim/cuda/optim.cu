@@ -8,6 +8,8 @@
 //               in a fixed order, then every element is divided)
 //   muon_apply: p = p * (1 - rate wd on) ; p += orthogonalized * (-rate ratio on)   (reads the Newton-Schulz output as it is, transposed or not)
 //   adam      : clip + NaN select + Adam over a list of tensors (a block = a 4096-element chunk of one tensor) ; grad = 0
+//   ema (optional, muon_apply and adam): average = lerp(average, new p, 1 - decay), torch's formula -- the EMA callback's update, done while p
+//               is in registers (it runs whether the step was skipped or not, as the callback does)
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
@@ -15,6 +17,12 @@
 #include <stdint.h>
 
 __device__ __forceinline__ float bf16r(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+// torch's lerp (``torch._foreach_lerp_(average, current, w)`` of the EMA callback): small weights from the average, large from the end
+__device__ __forceinline__ float lerp_torch(float e, float v, float w) {
+  const float diff = __fsub_rn(v, e);
+  return fabsf(w) < 0.5f ? __fmaf_rn(w, diff, e) : __fsub_rn(v, __fmul_rn(diff, __fsub_rn(1.f, w)));
+}
 
 __global__ void k_prep(const int64_t* __restrict__ gp, const int64_t* __restrict__ bp, __nv_bfloat16* __restrict__ out,
                        float* __restrict__ part, long n4, float m, float omm, int nesterov, const float* __restrict__ on_p,
@@ -93,10 +101,12 @@ __global__ void k_scale(__nv_bfloat16* __restrict__ x, const float* __restrict__
 
 // 32 x 32 tile of one [M, N] parameter; `orth` is [N, M] row-major when tr (the transposed Newton-Schulz result), else [M, N].
 __global__ void k_apply(const int64_t* __restrict__ pp, const __nv_bfloat16* __restrict__ orth, int M, int N, int tr,
-                        const float* __restrict__ on_p, const float* __restrict__ rate_p, float wd, float ratio) {
+                        const float* __restrict__ on_p, const float* __restrict__ rate_p, float wd, float ratio,
+                        const int64_t* __restrict__ ep, float ew) {
   __shared__ float tile[32][33];
   const int t = blockIdx.z;
   float* p = reinterpret_cast<float*>(pp[t]);
+  float* ema = ep ? reinterpret_cast<float*>(ep[t]) : nullptr;
   const __nv_bfloat16* o = orth + (long)t * M * N;
   const int j0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
   const float on = *on_p, rate = *rate_p;
@@ -116,6 +126,7 @@ __global__ void k_apply(const int64_t* __restrict__ pp, const __nv_bfloat16* __r
       float v = __fmul_rn(p[(long)i * N + j], decay);
       v = __fadd_rn(v, __fmul_rn(u, coef));
       p[(long)i * N + j] = v;
+      if (ema) ema[(long)i * N + j] = lerp_torch(ema[(long)i * N + j], v, ew);
     }
   }
 }
@@ -125,7 +136,8 @@ __global__ void k_apply(const int64_t* __restrict__ pp, const __nv_bfloat16* __r
 __global__ void k_adam(const int64_t* __restrict__ pp, const int64_t* __restrict__ gp, const int64_t* __restrict__ mp,
                        const int64_t* __restrict__ vp, const int64_t* __restrict__ sizes, const int* __restrict__ starts, int T,
                        const float* __restrict__ on_p, const float* __restrict__ fac_p, const float* __restrict__ rate_p,
-                       const double* __restrict__ count_p, float c1f, float c2f, double b1, double b2, float eps) {
+                       const double* __restrict__ count_p, float c1f, float c2f, double b1, double b2, float eps,
+                       const int64_t* __restrict__ ep, float ew) {
   int lo = 0, hi = T;  // the tensor of this block: last t with starts[t] <= blockIdx.x
   while (hi - lo > 1) {
     const int mid = (lo + hi) >> 1;
@@ -136,6 +148,7 @@ __global__ void k_adam(const int64_t* __restrict__ pp, const int64_t* __restrict
   float* g = reinterpret_cast<float*>(gp[t]);
   float* m = reinterpret_cast<float*>(mp[t]);
   float* v = reinterpret_cast<float*>(vp[t]);
+  float* ema = ep ? reinterpret_cast<float*>(ep[t]) : nullptr;
   const long n = sizes[t];
   const float on = *on_p, fac = *fac_p, rate = *rate_p;
   const bool keep = on != 0.f;
@@ -154,7 +167,9 @@ __global__ void k_adam(const int64_t* __restrict__ pp, const int64_t* __restrict
     const float upd = __fmul_rn(__fdiv_rn(m1, den), coef);
     m[e] = m1;
     v[e] = v1;
-    p[e] = __fadd_rn(p[e], upd);
+    const float p1 = __fadd_rn(p[e], upd);
+    p[e] = p1;
+    if (ema) ema[e] = lerp_torch(ema[e], p1, ew);
     g[e] = 0.f;
   }
 }
@@ -182,23 +197,24 @@ void ns_norm(torch::Tensor out, torch::Tensor part, torch::Tensor scale, double 
 }
 
 void muon_apply(torch::Tensor pp, torch::Tensor orth, int64_t M, int64_t N, bool tr, torch::Tensor on, torch::Tensor rate, double wd,
-                double ratio) {
+                double ratio, torch::Tensor ep, double ew) {
   const long B = pp.size(0);
   TORCH_CHECK(orth.is_contiguous() && orth.numel() == B * M * N);
   dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32), (unsigned)B), block(32, 8);
   k_apply<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(pp.data_ptr<int64_t>(),
       reinterpret_cast<const __nv_bfloat16*>(orth.data_ptr<at::BFloat16>()), (int)M, (int)N, (int)tr, on.data_ptr<float>(),
-      rate.data_ptr<float>(), (float)wd, (float)ratio);
+      rate.data_ptr<float>(), (float)wd, (float)ratio, ep.numel() ? ep.data_ptr<int64_t>() : nullptr, (float)ew);
 }
 
 void adam(torch::Tensor pp, torch::Tensor gp, torch::Tensor mp, torch::Tensor vp, torch::Tensor sizes, torch::Tensor starts, int64_t blocks,
-          torch::Tensor on, torch::Tensor fac, torch::Tensor rate, torch::Tensor count, double b1, double b2, double eps) {
+          torch::Tensor on, torch::Tensor fac, torch::Tensor rate, torch::Tensor count, double b1, double b2, double eps,
+          torch::Tensor ep, double ew) {
   const int T = (int)sizes.numel();
   TORCH_CHECK(starts.numel() == T + 1 && count.scalar_type() == torch::kFloat64);
   k_adam<<<(unsigned)blocks, 256, 0, at::cuda::getCurrentCUDAStream()>>>(pp.data_ptr<int64_t>(), gp.data_ptr<int64_t>(),
       mp.data_ptr<int64_t>(), vp.data_ptr<int64_t>(), sizes.data_ptr<int64_t>(), starts.data_ptr<int>(), T, on.data_ptr<float>(),
       fac.data_ptr<float>(), rate.data_ptr<float>(), count.data_ptr<double>(), (float)(1 - b1), (float)(1 - b2), b1, b2,
-      (float)eps);
+      (float)eps, ep.numel() ? ep.data_ptr<int64_t>() : nullptr, (float)ew);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

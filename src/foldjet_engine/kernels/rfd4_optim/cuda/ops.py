@@ -61,14 +61,16 @@ def ns_norm(out, part, eps):
     ext().ns_norm(out, part, torch.empty(out.shape[0], device=out.device, dtype=torch.float32), float(eps))
 
 
-def muon_apply(params, orth, shape, transposed, on, rate, weight_decay, ratio):
-    ext().muon_apply(params, orth, shape[0], shape[1], bool(transposed), on, rate, float(weight_decay), float(ratio))
+def muon_apply(params, orth, shape, transposed, on, rate, weight_decay, ratio, ema=None, ema_weight=0.0):
+    """``ema``: the address table of the parameters' EMA averages (same order), updated as lerp(average, new p, ema_weight)."""
+    ext().muon_apply(params, orth, shape[0], shape[1], bool(transposed), on, rate, float(weight_decay), float(ratio), _table(ema, params),
+                     float(ema_weight))
 
 
 class AdamTable:
     """Address and chunk tables of one Adam bucket (tensors with one step count)."""
 
-    def __init__(self, params, grads, firsts, seconds):
+    def __init__(self, params, grads, firsts, seconds, emas=None):
         dev = params[0].device
         self.p, self.g, self.m, self.v = (pointers(t) for t in (params, grads, firsts, seconds))
         sizes = [p.numel() for p in params]
@@ -78,8 +80,20 @@ class AdamTable:
             starts.append(starts[-1] + -(-n // CHUNK))
         self.starts = torch.tensor(starts, dtype=torch.int32, device=dev)
         self.blocks = starts[-1]
+        #: the EMA averages of the parameters (same order), updated by adam(..., ema_weight)
+        self.e = pointers(emas) if emas else torch.empty(0, dtype=torch.int64, device=dev)
 
 
-def adam(table: AdamTable, on, factor, rate, count, beta1, beta2, eps):
+def adam(table: AdamTable, on, factor, rate, count, beta1, beta2, eps, ema_weight=0.0):
     ext().adam(table.p, table.g, table.m, table.v, table.sizes, table.starts, table.blocks, on, factor, rate, count, float(beta1), float(beta2),
-               float(eps))
+               float(eps), table.e, float(ema_weight))
+
+
+def _table(ema, params: torch.Tensor) -> torch.Tensor:
+    """An EMA address table (a tensor from :func:`pointers`), or the empty table: no EMA."""
+    if ema is None:
+        return torch.empty(0, dtype=torch.int64, device=params.device)
+    if ema.numel() != params.numel():
+        msg = "one EMA average per parameter"
+        raise ValueError(msg)
+    return ema
