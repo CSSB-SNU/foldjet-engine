@@ -117,8 +117,9 @@ FoldJet, and MiniWorld. `engine-own` rows are shapes the engine keeps although n
 | residual sum | `ParallelResidual` | Chai-1 (its parallel MSA and pair stages) |
 | La-Proteina pair embeddings | `PairEmbedAdaLN`, `PairEmbedGeom`, `PairEmbedCA`, `TokenPairInit` | La-Proteina (NVIDIA, Apache-2.0) |
 | inverse folding | `ProteinMPNN` | ProteinMPNN (Dauparas et al., Science 2022; github.com/dauparas/ProteinMPNN, MIT) |
+| | `LigandMPNN` | LigandMPNN (Dauparas et al., Nature Methods 2025; github.com/dauparas/LigandMPNN, MIT) |
 
-40 classes, 289 requirement rows. "MiniWorld" covers its confidence, diffusion and distogram models.
+41 classes, 290 requirement rows. "MiniWorld" covers its confidence, diffusion and distogram models.
 
 ## Results
 
@@ -199,8 +200,13 @@ The engine builds on other people's work:
 - **NVIDIA [CUTLASS / CuTe](https://github.com/NVIDIA/cutlass)** (BSD-3-Clause): the GEMMs and tensor layouts of several CUDA kernels.
 - **[ProteinMPNN](https://github.com/dauparas/ProteinMPNN)** (Justas Dauparas et al., Science 2022; MIT): `modules.mpnn` implements
   its model (features, encoder, decoder, decoding order) and keeps its parameter names.
+- **[LigandMPNN](https://github.com/dauparas/LigandMPNN)** (Justas Dauparas et al., Nature Methods 2025; MIT): `modules.mpnn.ligand`
+  implements its ligand-context model (teacher-forced scoring path) and keeps its parameter names.
 - **[La-Proteina](https://github.com/NVIDIA-BioNeMo/la-proteina)** (NVIDIA; Apache-2.0): `modules.pair_embed` implements its pair
   embeddings (binned sequence separations, distances, bond angles and dihedrals).
+- **[RFD4-Proteina](https://github.com/RosettaCommons/RFD4-Proteina)** (Institute for Protein Design, University of Washington;
+  BSD-3-Clause): `modules.rfd4` implements its flow-model trunk and keeps its parameter names; the trunk restates RFD4-Proteina's
+  `PairBiasAttention` (MattMcPartlon; MIT) and its OpenFold modules (AlQuraishi Laboratory and DeepMind; Apache-2.0).
 - The models whose modules the engine serves, as the README's module table lists them: **AlphaFold 3** (Abramson et al., Nature
   2024) and **AlphaFold 2** (Jumper et al., Nature 2021), which defined these modules, and Protenix, Boltz-2, Chai-1, OpenFold3,
   RoseTTAFold3, ESMFold2 (whose sliding-window atom block the SWA atom transformer follows) and IntelliFold2.
@@ -216,7 +222,9 @@ The engine builds on other people's work:
 `MIT AND Apache-2.0 AND BSD-3-Clause`. The engine's own code is MIT (copyright 2026 Sanggeun Park, `LICENSE`); the code derived
 from Anthropic's uplifting-biomolecular-modeling release, and any file whose header says `SPDX-License-Identifier: Apache-2.0`, is
 Apache-2.0 (with Anthropic's `NOTICE`), and the FlashAttention-3 portions and the
-CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause; the ProteinMPNN implementation and the Triton attention kernels carry the MIT notices of ProteinMPNN and Triton's tutorial.
+CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause; the ProteinMPNN and LigandMPNN implementations and the Triton attention kernels carry the MIT notices of ProteinMPNN,
+LigandMPNN and Triton's tutorial; the RFD4-Proteina trunk is BSD-3-Clause, with the MIT and Apache-2.0 notices of the upstream
+modules it restates.
 Details, per-file attributions and the licence texts are in
 [`licenses/THIRD_PARTY_NOTICES.md`](https://github.com/CSSB-SNU/foldjet-engine/blob/main/licenses/THIRD_PARTY_NOTICES.md). The external release used by the `anthropic` backends is cloned
 locally under `third_party/anthropic/upstream/` (git-ignored, not redistributed).

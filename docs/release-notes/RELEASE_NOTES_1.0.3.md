@@ -39,7 +39,11 @@ the RFD4-Proteina trunk, on top of 1.0.2. Base: `foldjet-engine-v1.0.2` (`63e4ff
 - **`capture.mutable_weights()`** for CUDA graphs of training steps.
 - **Licence correction**: AlphaFold 3 derived code is Apache-2.0 from v3.0.3 (`LICENCE-CORRECTIONS.md`).
 - **Licence notices** for the merged code: LigandMPNN (MIT, `licenses/LigandMPNN-LICENSE.txt`) and RFD4-Proteina (BSD-3-Clause,
-  `licenses/RFD4-Proteina-LICENSE.txt`), in `THIRD_PARTY_NOTICES.md` and in every distribution (engine and kernels wheels, sdist).
+  `licenses/RFD4-Proteina-LICENSE.txt`, with the MIT notice of its `PairBiasAttention` (MattMcPartlon) and the Apache-2.0 OpenFold
+  modules the trunk restates), in `THIRD_PARTY_NOTICES.md`, the README and every distribution (engine and kernels wheels, sdist).
+  Sources that carry modified Anthropic code now say so in an `SPDX-License-Identifier: Apache-2.0` header: the TriMul Python
+  modules that patch `tmn_kernels.cuh` text (`trimul_inproj/cuda/h100_*.py`) and the RFD4 PairTransition kernels
+  (`rfd4_pair_transition/cuda/`); the prebuilt kernel keys are unchanged.
 
 `backend_versions` were bumped per card for the changed CUDA paths (`cuda:a100_sm80`, `cuda:h100_sm90`, `cuda:5090_sm120`); the
 `cuda:b200_sm100` values are those of 1.0.2.

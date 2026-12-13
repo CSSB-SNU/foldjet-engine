@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """Exact masked-row tile skipping for the one-direction hidden != pair Hopper TriMul (pair 384 / hidden 256: RFD4-Proteina's release).
 
 Enabled only by an explicit caller flag (``TriangleMultiplication.skip_masked_rows = True``, set by the RFD4 adapter, whose engine TriMul

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """Hopper port of the B200 wide TriMul fusion algorithm (selected by ``kernels.integrations.trimul_h100`` wherever it is faster).
 
 K1 writes gated planes and LN_in statistics; folded K3 writes y, projection,

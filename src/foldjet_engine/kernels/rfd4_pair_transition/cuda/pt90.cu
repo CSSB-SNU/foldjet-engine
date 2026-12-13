@@ -1,4 +1,6 @@
 // RFD4-Proteina's PairTransition (openfold PairTransition, n = 2) on sm_90a, the two GEMMs with their epilogues:
+// SPDX-License-Identifier: Apache-2.0
+// Built on the Anthropic-derived sm_90a Transition kernels and tmn_ptx.cuh (modified); see licenses/THIRD_PARTY_NOTICES.md.
 //
 //   relu_bias   r   = relu(xn W1^T + b1)                       xn [M, D] (the LayerNorm output), W1 [HID, D], b1 fp32 [HID]
 //   res_mask    out = m * (x + r W2^T + b2)                     W2 [D, HID], b2 fp32 [D], x [M, D] the residual, m fp32 [M] row mask

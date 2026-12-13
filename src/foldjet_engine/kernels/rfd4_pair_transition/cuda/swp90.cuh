@@ -1,4 +1,6 @@
 // swp90.cuh -- the PairTransition's second-GEMM-shaped kernels with a software-pipelined epilogue (sm_90a):
+// SPDX-License-Identifier: Apache-2.0
+// Built on the Anthropic-derived sm_90a Transition kernels and tmn_ptx.cuh (modified); see licenses/THIRD_PARTY_NOTICES.md.
 //   RES     out  = m * (x + A B^T + bias)          A = r [M][HID], B = W2 [D][HID], x [M][D] (the residual), m fp32 [M]
 //   DRELU   dpre = (A B^T) * (r > 0)               A = dy [M][D], B = W2^T [HID][D], r [M][HID]; + per-CTA column sums (db1)
 // The pt90 GEMM (the generic tr90 skeleton) runs a tile's epilogue after its mainloop on the same two consumer warpgroups, which leaves

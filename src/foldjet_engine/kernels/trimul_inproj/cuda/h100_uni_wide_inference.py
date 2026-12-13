@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """Single-direction wide (D512) TriMul inference: LN, K1, one contraction, gate GEMM, K3.
 
 Hidden width = pair width (H = D = 512), outgoing or incoming.
