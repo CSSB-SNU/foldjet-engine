@@ -92,8 +92,11 @@ BWD4 = True
 #: G 2 + dpass: 437 -> 356 us (job 46252); slower than bwd4 at G 1 / C 256.
 BWD6 = True
 #: bwd6 variant 3 (12 heads): also the dot channel-owned (312 us) -- the dot's fp32 order changes: dz differs from bwd_tc in ~4e-7 of
-#: its elements by 1 bf16 ulp; off (not bitwise)
-BWD6_DOT = False
+#: its elements by 1 bf16 ulp. On since 2026-12-13 (accuracy, not bit identity, is the standard): B4 N256 dz against fp64 rms 1.527e-3,
+#: max 1.758e-2 for both variants; 339 -> 294 us (dpass), 264 -> 231 us (none). (Tried: the dzh of a row part kept in registers from the
+#: partial dots to dz, one dzh MMA pass instead of two: bitwise variant 3 but 298 / 379 us with quarters / halves -- the kernel is not
+#: MMA-bound; ~/rfd4-testdata/tm/bwd6_var7.patch)
+BWD6_DOT = True
 
 
 def _folded(ws, Ws):
