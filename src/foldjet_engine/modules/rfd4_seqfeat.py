@@ -17,7 +17,9 @@ The gradients land in upstream's own parameters.
 
 from __future__ import annotations
 
+import contextlib
 import math
+from collections.abc import Iterator
 
 import torch
 
@@ -25,12 +27,21 @@ import torch
 _HOST = frozenset({
     "SequenceProbabilitiesSeqFeat", "ConditionalAtom37NanometersCoorsSeqFeat", "RasaBinnedSeqFeat", "ModernizedHydrogenBondSeqFeat",
     "PiStackingSeqFeat", "PiCationSeqFeat", "SaltBridgeSeqFeat", "HydrophobicSeqFeat", "MetalCoordinationSeqFeat",
-    "HotspotSeqFeat", "NucleicSecondaryStructureStateSeqFeat", "CoordGroupSeqFeat", "ChainCentroidXyzSeqFeat",
+    "HotspotSeqFeat", "NucleicSecondaryStructureStateSeqFeat", "ChainCentroidXyzSeqFeat",
 })
 #: creators returning a GPU tensor at call time (no kernel of their own when read from the batch or hosted)
-_DENSE = frozenset({"XtBBCASeqFeat", "XtLocalLatentsSeqFeat"})
+#: ``CoordGroupSeqFeat`` relabels the coordinate groups by a ``torch.randperm`` on the GPU at every step: made on the host, it would
+#: draw from the CPU generator and leave the CUDA one where upstream does not (every later noise draw would differ). The host gives
+#: its group ranks and group count (:func:`host_inputs`, :func:`group_counts`); the GPU draws upstream's permutation
+_DENSE = frozenset({"XtBBCASeqFeat", "XtLocalLatentsSeqFeat", "CoordGroupSeqFeat"})
 #: per factory name: the batch keys of its host tensors
 _KEYS = {}
+#: batch key of the coordinate-group ranks (int32 [B, N, 37], -1: unknown coordinates) and of its group count (an int, never moved to
+#: the GPU: see group_counts)
+_GROUP_RANKS = "_foldjet_seqfeat_coord_group_ranks"
+_GROUP_COUNT = "_foldjet_count_coord_groups"
+#: the group counts of the batch being run (group_counts)
+_COUNTS: list = [None]
 
 
 def _ops():
@@ -126,16 +137,74 @@ def host_inputs(network: torch.nn.Module, batch: dict) -> dict:
     """The host tensors of the connected factories of ``network`` for a host (CPU) ``batch``: {key: tensor}; {} when there are none
     (or a creator cannot run on the host batch: the factory then runs upstream's forward on the GPU)."""
     out = {}
+    groups = False
     for factory in network.modules():
         spec = factory.__dict__.get("_foldjet_seqfeat")
         if spec is None:
             continue
         name, entries, kp = spec
+        groups |= any(type(creator).__name__ == "CoordGroupSeqFeat" for *_, creator in entries)
         try:
             out.update(_host(name, entries, kp, batch))
         except (KeyError, LookupError, OSError):
             continue
+    if groups:
+        out.update(_group_ranks(batch))
     return out
+
+
+@torch.no_grad()
+def _group_ranks(batch: dict) -> dict:
+    """Upstream ``CoordGroupSeqFeat``'s ``torch.unique(..., return_inverse=True)`` on the host batch: {ranks key: int32 ranks (-1 where
+    the coordinates are unknown), count key: number of groups (an int)}; {} without coordinate groups."""
+    from rfproteina.nn import feature_factory as ff
+
+    key = ff.C_CRDGRP.full_name
+    if key not in batch or not isinstance(batch[key], torch.Tensor) or batch[key].is_cuda:
+        return {}
+    group = batch[key].long()
+    known = group != ff.C_CRDGRP.UNKNOWN_COORDS
+    unique, inverse = torch.unique(group[known], return_inverse=True)
+    ranks = torch.full(group.shape, -1, dtype=torch.int32)
+    ranks[known] = inverse.to(torch.int32)
+    return {_GROUP_RANKS: ranks, _GROUP_COUNT: int(unique.numel())}
+
+
+@contextlib.contextmanager
+def group_counts(counts: dict | None) -> Iterator[None]:
+    """While the network runs one batch: the ints :func:`host_inputs` returned for it (the caller keeps them on the host: moved to the
+    GPU, a count would cost a synchronization to read)."""
+    previous, _COUNTS[0] = _COUNTS[0], counts
+    try:
+        yield
+    finally:
+        _COUNTS[0] = previous
+
+
+def _connect_coord_group(creator: torch.nn.Module) -> None:
+    """``CoordGroupSeqFeat`` from the host's group ranks: upstream's ``torch.randperm`` (same generator, same length: same draw, same
+    values) and one gather, without the ``unique`` and the masked writes that wait for the GPU. Upstream's code without the ranks."""
+    if getattr(creator, "_foldjet_upstream_forward", None) is not None:
+        return
+    from rfproteina.nn import feature_factory as ff
+
+    upstream, unknown = creator.forward, float(ff.C_CRDGRP.UNKNOWN_COORDS)
+
+    def forward(batch: dict) -> torch.Tensor:
+        counts = _COUNTS[0]
+        ranks = batch[_GROUP_RANKS] if _GROUP_RANKS in batch else None
+        if counts is None or _GROUP_COUNT not in counts or ranks is None or not ranks.is_cuda:
+            return upstream(batch)
+        k = counts[_GROUP_COUNT]
+        if k == 0:
+            torch.randperm(0, device=ranks.device)  # upstream's (empty) draw
+            return torch.full(ranks.shape, unknown, device=ranks.device)
+        perm = torch.randperm(k, device=ranks.device)
+        known = ranks >= 0
+        return torch.where(known, perm[ranks.clamp_min(0).long()].float(), unknown)
+
+    creator.forward = forward
+    creator._foldjet_upstream_forward = upstream  # noqa: SLF001
 
 
 @torch.no_grad()
@@ -240,6 +309,8 @@ def connect(factory: torch.nn.Module, name: str) -> bool:
             creator._foldjet_on_host = True  # noqa: SLF001 - FoldJet's graph runner then leaves it to the host
         elif kind == "dense" and type(creator).__name__ == "ChiralitySeqFeat":
             _connect_chirality(creator)
+        elif kind == "dense" and type(creator).__name__ == "CoordGroupSeqFeat":
+            _connect_coord_group(creator)
     return True
 
 
