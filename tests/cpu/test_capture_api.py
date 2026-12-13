@@ -233,6 +233,7 @@ def test_public_names():
         "StaleStaticInputs",
         "StaticTables",
         "clear_weight_caches",
+        "mutable_weights",
         "refresh_static_inputs",
         "release_static_inputs",
         "signature",
