@@ -38,6 +38,8 @@ the RFD4-Proteina trunk, on top of 1.0.2. Base: `foldjet-engine-v1.0.2` (`63e4ff
 - **TriMul on the RTX 5090**: plane GEMM tiles for 64 / 128 / 384 / 512 channels at the 32-step lengths (256 leaves cuBLAS).
 - **`capture.mutable_weights()`** for CUDA graphs of training steps.
 - **Licence correction**: AlphaFold 3 derived code is Apache-2.0 from v3.0.3 (`LICENCE-CORRECTIONS.md`).
+- **Licence notices** for the merged code: LigandMPNN (MIT, `licenses/LigandMPNN-LICENSE.txt`) and RFD4-Proteina (BSD-3-Clause,
+  `licenses/RFD4-Proteina-LICENSE.txt`), in `THIRD_PARTY_NOTICES.md` and in every distribution (engine and kernels wheels, sdist).
 
 `backend_versions` were bumped per card for the changed CUDA paths (`cuda:a100_sm80`, `cuda:h100_sm90`, `cuda:5090_sm120`); the
 `cuda:b200_sm100` values are those of 1.0.2.
@@ -52,17 +54,21 @@ files), CPU node:
 | sm90 | `foldjet-engine-kernels-sm90-cu129` | 581 | 502 | 79 | 79 |
 | sm80 | `-sm80-cu129` | 76 | 54 | 22 (incl. the new `gemm_epi_sm80`) | 21 |
 | sm120 | `-sm120-cu129` | 73 | 51 | 22 | 22 |
-| sm100 | `-sm100-cu129` + `-part2` | 841 | 708 | 133 | 133 |
+| sm100 | `-sm100-cu129` + `-part2` | 841 | 709 | 132 | 132 |
 
 - Built incrementally into a copy of the 1.0.1 release cache (GCC 12.4 host compiler): 0 failed, 0 absent on every arch.
 - The sm100 rebuilds are re-keys only: the B200 statements are the 1.0.2 ones, the source text around them changed (the arch guard).
+  Their sm_100 SASS against the 1.0.2 builds (cuobjdump, comments and offsets removed): 130 identical, `swa_dit_sm100/mod_bwd`
+  identical up to register numbering, `bias_only_dit_f32_rows_cuda` identical in its sm_100 code (its sm_80 / sm_90 code, which a B200
+  does not run, takes the new division). The A100 single-stage atom window attention forward is gated on the sm_80 build itself, so
+  the B200's `atom_local_mma_sm80_sm100/lattn90` is the 1.0.2 artifact (same key).
 - The sm90 wheel also carries, as before, 227 artifacts beyond its index (older carried builds such as
-  `triattn_h100_core_h16_v2`), byte-identical. Wheel sizes: sm90 102.8 MB, sm80 34.2, sm120 36.2, sm100 54.7 + 51.4 (PyPI limit
+  `triattn_h100_core_h16_v2`), byte-identical. Wheel sizes: sm90 102.8 MB, sm80 34.2, sm120 36.2, sm100 54.9 + 51.2 (PyPI limit
   104.9 MB).
 - `_prebuild --check`, new findings against 1.0.2: the H100 cuda extensions of RFD4 (`rfd4_ae`, `rfd4_pair_bias`,
   `rfd4_pair_transition`, `rfd4_token`) and the H100 TriMul training variants (`h100_b200style_*`) have no
-  `requirements_module.csv` rows, so they are not planned and **compile on first use** (nvcc needed); `gemm_epi_sm80` is planned
-  for sm80 only (its one user).
+  `requirements_module.csv` rows, so they are not planned and **compile on first use** (nvcc and ninja needed): `RFD4Trunk` on the H100
+  `cuda` backend (FoldJet `design generate`) does not run from the wheels alone. `gemm_epi_sm80` is planned for sm80 only (its one user).
 
 ## Verification
 
@@ -80,15 +86,18 @@ files), CPU node:
   - A100 (cssb3): sm80 76 / 76; 20 cases.
   - RTX 5090 (cssb-rtx): sm120 73 / 73; 20 cases.
   - B200: not run (both nodes busy); its kernels are the 1.0.2 statements rebuilt.
+- FoldJet main (`a8ab2b1`, its pin set to 1.0.3) on the installed wheels, H100, no nvcc: `test_released_conversions` 17,
+  `test_engine_policy` 7, `test_sampler_graph` 11, `test_mpnn_score` 3, `test_esmfold2_atom_pair` 5 passed; `test_rfd4_generate` fails at
+  the first-use build of `rfd4_tok_sm90` (above).
 
 ## Distributions (sha256)
 
 ```
-c8bdd10902d57484666a6219c8c2e24dca7af8784d4cdf38a6f655b46bdd5751  foldjet_engine-1.0.3-py3-none-any.whl
-333d6b54e7d0ad90b102f0b6691424a406b75a6c44eabe19cb90cdab87074c8a  foldjet_engine-1.0.3.tar.gz
-9576b442210ce40996a6ee812676b0af6cf76bb48cd890c604cbc228985be729  foldjet_engine_kernels_sm90_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-4e56f5c9f7f0c59faf036f5baa3a044a3ef6f9ec1378dedb42ee42d4a9937ef0  foldjet_engine_kernels_sm80_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-3b1cfd74f34fc92e6dcda407ea21b2910c73c16a77a43af21014e0525569366c  foldjet_engine_kernels_sm120_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-66bb9ba6d209f36f3c44a593cb8f416e94939ee608c7094fb33410b0f34e5daf  foldjet_engine_kernels_sm100_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-cad4d3dda310637a9d169087ca510ddd3400ecd26f11b4976211d21cd1b676bd  foldjet_engine_kernels_sm100_cu129_part2-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+8fafd852e44bf811a214ed86bde1d8985a1bb95570ce556c2000bb7591fee634  foldjet_engine-1.0.3-py3-none-any.whl
+215806cf39d1cda5169e658ad157a7d1be7dd8dd25382fdb6dac499d1a2c87da  foldjet_engine-1.0.3.tar.gz
+b7b94615dff08581d584fad5f3615d1c8f268293bf80be6456e03307c71c35a7  foldjet_engine_kernels_sm100_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+4e4506661db354cb516d07feac80f6406da01239f1243c3af03597c75b63d63a  foldjet_engine_kernels_sm100_cu129_part2-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+d90c723c8e1bc7f482ada42ca0a9ac8b6a0dc77b2fcb1f861d31b81fa9027687  foldjet_engine_kernels_sm120_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+8081f5f146812c4cf3e73508261bceede68fe7b6e2802e618062370721b38703  foldjet_engine_kernels_sm80_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+ca896ced09d437896b6340af35759cddca44be1ec59b83559bd5ab5bb8875e04  foldjet_engine_kernels_sm90_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
 ```
