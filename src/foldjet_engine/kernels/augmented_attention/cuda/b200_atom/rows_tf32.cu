@@ -412,7 +412,11 @@ f32_silu(const float* __restrict__ c, float* __restrict__ out, int M) {
   float x[4];
   ld4(c + (size_t)row * C + ch, x);
 #pragma unroll
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+  for (int i = 0; i < 4; ++i) x[i] = x[i] / (1.f + __expf(-x[i]));
+#else
   for (int i = 0; i < 4; ++i) x[i] = __fdividef(x[i], 1.f + __expf(-x[i]));
+#endif
   st4(out + (size_t)row * C + ch, x);
 }
 
@@ -424,7 +428,11 @@ f32_silu_bwd(const float* __restrict__ c, const float* __restrict__ g, float* __
   ld4(g + (size_t)row * C + ch, gv);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+    const float s = 1.f / (1.f + __expf(-x[i]));
+#else
     const float s = __fdividef(1.f, 1.f + __expf(-x[i]));
+#endif
     x[i] = gv[i] * s * (1.f + x[i] * (1.f - s));
   }
   st4(dc + (size_t)row * C + ch, x);

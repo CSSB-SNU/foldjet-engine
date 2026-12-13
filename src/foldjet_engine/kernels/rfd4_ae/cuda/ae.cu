@@ -39,7 +39,11 @@ DEVI float wsum(float v) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+DEVI float sigm(float a) { return 1.f / (1.f + __expf(-a)); }
+#else
 DEVI float sigm(float a) { return __fdividef(1.f, 1.f + __expf(-a)); }
+#endif
 
 #define ROW const int row = blockIdx.x * 4 + (threadIdx.x >> 5)
 #define LANE (threadIdx.x & 31)

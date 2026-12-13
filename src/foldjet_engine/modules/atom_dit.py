@@ -969,12 +969,12 @@ class AtomDiTBoltz2(VariantAtomCuda, _LocalAtomDiT):
     kv_norm = "shared"
     transition_part = UpGatedConditionedTransition
     # history: docs/version_history/modules.atom_dit.md
-    # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 29 / cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows)
+    # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 28: as AtomDiTProtenix 28 (reached with key_window='slide'); cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows; not on the B200)
     # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
         "cuda:h100_sm90": 5,
-        "cuda:b200_sm100": 29,
+        "cuda:b200_sm100": 28,
         "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
     }
@@ -1055,12 +1055,12 @@ class AtomDiTRoseTTAFold3(VariantAtomCuda, _LocalAtomDiT):
     parallel = True
     attention_part = FlatQKNormAugmentedAttention
     # history: docs/version_history/modules.atom_dit.md
-    # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 29 / cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows)
+    # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 28: as AtomDiTProtenix 28 (reached with key_window='slide'); cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows; not on the B200)
     # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
         "cuda:h100_sm90": 5,
-        "cuda:b200_sm100": 29,
+        "cuda:b200_sm100": 28,
         "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
     }
@@ -1091,12 +1091,12 @@ class AtomDiTChai1(MasterEntryCast, VariantAtomCuda, _LocalAtomDiT):
     parallel = True
     attention_part = UngatedAugmentedAttention
     # history: docs/version_history/modules.atom_dit.md
-    # cuda:h100_sm90 4: as AtomDiTProtenix 4; cuda:b200_sm100 29 / cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows)
+    # cuda:h100_sm90 4: as AtomDiTProtenix 4; cuda:b200_sm100 28: as AtomDiTProtenix 28 (reached with key_window='slide'); cuda:a100_sm80 6 / cuda:5090_sm120 3: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the dit_variants rows; not on the B200)
     # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
         "cuda:h100_sm90": 4,
-        "cuda:b200_sm100": 29,
+        "cuda:b200_sm100": 28,
         "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
     }
@@ -1612,7 +1612,7 @@ class AtomDiTMiniWorld(BackendModule):
         "cuda:a100_sm80": 8,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the sm_80 window attention exits on a tile past seqused
         "cuda:h100_sm90": 3,  # bf16 training: a bf16 modulation table
         "cuda:5090_sm120": 8,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); fp32 window inference: fp16 weight packs, 32-row tiles past one wave
-        "cuda:b200_sm100": 23,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); training: dWmod on the cluster dW kernel (training versions are odd)
+        "cuda:b200_sm100": 21,  # training: dWmod on the cluster dW kernel (training versions are odd)
     }
 
     def __init__(
@@ -2180,7 +2180,7 @@ class SWAAtomTransformer(BackendModule):
         "cuda:h100_sm90": 4,  # as AtomDiTMiniWorld 3 (bf16 training modulation table)
         "triton": 2,  # global attention served on the window kernels with every key in reach
         "cuda:5090_sm120": 8,  # as AtomDiTMiniWorld 8 (the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef))
-        "cuda:b200_sm100": 33,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the split native global attention forward combines its partials in shared memory (30: inference)
+        "cuda:b200_sm100": 31,  # the split native global attention forward combines its partials in shared memory (30: inference)
     }
 
     class Config(BaseModel):
@@ -2487,7 +2487,7 @@ class AtomDiTESMFold2Pair(BackendModule):
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 3,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the inference block packs its weights once per parameter version, no saved activations
         "cuda:5090_sm120": 2,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the sm_80 paths built for sm_120a (bias tile / band read from global memory)
-        "cuda:b200_sm100": 30,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
+        "cuda:b200_sm100": 29,
         "cuda:h100_sm90": 2,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (the sm90a train rows)
     }
 

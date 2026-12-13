@@ -51,7 +51,11 @@ __device__ __forceinline__ uint32_t q4(float4 v) {
 
 __device__ __forceinline__ float amax4(float4 v) { return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))); }
 __device__ __forceinline__ float4 mul4(float4 v, float s) { return make_float4(v.x * s, v.y * s, v.z * s, v.w * s); }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+__device__ __forceinline__ float sig(float v) { return 1.f / (1.f + __expf(-v)); }
+#else
 __device__ __forceinline__ float sig(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
+#endif
 
 // Store the row's NV float4 (column vcol = v * 128 + 4 lane) as e4m3 with the row scale amax / 448.
 template <int NV>

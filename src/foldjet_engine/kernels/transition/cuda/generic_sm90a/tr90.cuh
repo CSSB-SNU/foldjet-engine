@@ -665,10 +665,17 @@ swiglu_f32_kernel(const float* __restrict__ ab, float* __restrict__ h, long long
     const float4 a = *reinterpret_cast<const float4*>(ab + row * 2 * HID + c);
     const float4 b = *reinterpret_cast<const float4*>(ab + row * 2 * HID + HID + c);
     float4 o;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+    o.x = a.x / (1.f + __expf(-a.x)) * b.x;
+    o.y = a.y / (1.f + __expf(-a.y)) * b.y;
+    o.z = a.z / (1.f + __expf(-a.z)) * b.z;
+    o.w = a.w / (1.f + __expf(-a.w)) * b.w;
+#else
     o.x = __fdividef(a.x, 1.f + __expf(-a.x)) * b.x;
     o.y = __fdividef(a.y, 1.f + __expf(-a.y)) * b.y;
     o.z = __fdividef(a.z, 1.f + __expf(-a.z)) * b.z;
     o.w = __fdividef(a.w, 1.f + __expf(-a.w)) * b.w;
+#endif
     *reinterpret_cast<float4*>(h + row * HID + c) = o;
   }
 }
@@ -687,7 +694,11 @@ swiglu_bwd_f32_kernel(const float* __restrict__ dh, const float* __restrict__ ab
     float da[4], db[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+      const float sg = 1.f / (1.f + __expf(-aa[e]));
+#else
       const float sg = __fdividef(1.f, 1.f + __expf(-aa[e]));
+#endif
       da[e] = dd[e] * bb[e] * sg * (1.f + aa[e] * (1.f - sg));
       db[e] = dd[e] * aa[e] * sg;
     }

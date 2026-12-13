@@ -22,7 +22,11 @@ swa_mod_bwd_act_sm100(const float* __restrict__ PRE, const uint16_t* __restrict_
       float dx[2];
 #pragma unroll
       for (int t = 0; t < 2; ++t) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+        const float x = t ? bf16hi(cw[e]) : bf16lo(cw[e]), sg = 1.f / (1.f + expf(-x));
+#else
         const float x = t ? bf16hi(cw[e]) : bf16lo(cw[e]), sg = __fdividef(1.f, 1.f + expf(-x));
+#endif
         dx[t] = pv[2 * e + t] * sg * (1.f + x * (1.f - sg));
         s[2 * e + t] = x * sigmoid_kit(x);
       }

@@ -409,7 +409,7 @@ class InputFeatureEmbedder(BackendModule):
         "cuda:h100_sm90": 4,
         "triton": 2,
         "cuda:5090_sm120": 6,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
-        "cuda:b200_sm100": 35,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (training)
+        "cuda:b200_sm100": 34,
     }
     #: The engine backends this composition hands to its children.
     _ENGINE_BACKENDS = ("cuda", "triton")

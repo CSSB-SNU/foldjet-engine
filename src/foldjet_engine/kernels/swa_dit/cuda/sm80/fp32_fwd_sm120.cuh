@@ -27,7 +27,11 @@ DEVI void mma1688(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b
 }
 DEVI float4 ldg4(const float* p) { return __ldg(reinterpret_cast<const float4*>(p)); }
 DEVI float2 ldg2(const float* p) { return __ldg(reinterpret_cast<const float2*>(p)); }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+DEVI float sig(float v) { return 1.f / (1.f + expf(-v)); }      // rows_sm80.cuh's sigmoid
+#else
 DEVI float sig(float v) { return __fdividef(1.f, 1.f + expf(-v)); }      // rows_sm80.cuh's sigmoid
+#endif
 
 // The B operand stream of one warp: its slices of the packed weights, 4 KB chunks copied by cp.async into a private ring of NS slots
 // in shared memory, NS - 1 chunks ahead of the products (no registers held, no CTA barrier: a chunk's 32 lanes meet at __syncwarp).

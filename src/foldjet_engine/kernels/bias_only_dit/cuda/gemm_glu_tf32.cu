@@ -52,7 +52,11 @@ DEVI void umma_ss2_tf32(uint32_t d_tmem, uint64_t a, uint64_t b, uint32_t idesc,
 }
 DEVI void tma_store_wait_read1() { asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory"); }
 // the fp32 rows' sigmoid (bias_only_dit_f32_rows.cu sg): the same bits as the swiglu / swiglu_bwd row passes these replace
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+DEVI float sgf(float v) { return 1.f / (1.f + __expf(-v)); }
+#else
 DEVI float sgf(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
+#endif
 DEVI uint32_t u4el(const uint4& v, int e) { return e == 0 ? v.x : e == 1 ? v.y : e == 2 ? v.z : v.w; }   // e a constant after unrolling
 
 struct Bars {

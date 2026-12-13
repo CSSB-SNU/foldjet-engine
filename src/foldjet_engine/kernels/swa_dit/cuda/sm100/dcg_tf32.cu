@@ -28,7 +28,11 @@ DEVI void mma(uint32_t d, uint64_t a, uint64_t b, uint32_t id, uint32_t acc) {
   asm volatile("{ .reg .pred p; setp.ne.b32 p, %4, 0; tcgen05.mma.cta_group::1.kind::tf32 [%0], %1, %2, %3, p; }"
                :: "r"(d), "l"(a), "l"(b), "r"(id), "r"(acc) : "memory");
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+DEVI float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+#else
 DEVI float sigm(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
+#endif
 DEVI float4 ld4b(const uint16_t* p) {
   const uint2 u = *reinterpret_cast<const uint2*>(p);
   return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));

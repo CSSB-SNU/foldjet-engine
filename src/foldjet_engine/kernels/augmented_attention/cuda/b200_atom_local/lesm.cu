@@ -287,7 +287,11 @@ local_esm_silu_bwd(const __nv_bfloat16* __restrict__ c, const float* __restrict_
     float d[4], s[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+      const float sg = 1.f / (1.f + __expf(-xs[e]));
+#else
       const float sg = __fdividef(1.f, 1.f + __expf(-xs[e]));
+#endif
       s[e] = xs[e] * sg;
       d[e] = gs[e] * sg * (1.f + xs[e] * (1.f - sg));
     }

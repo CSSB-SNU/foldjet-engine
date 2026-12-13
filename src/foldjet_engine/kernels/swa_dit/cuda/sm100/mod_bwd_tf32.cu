@@ -8,7 +8,11 @@
 constexpr int C = 128, NWARP = 8;
 
 __device__ __forceinline__ uint32_t tf32r(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return r & 0xffffe000u; }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
+__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+#else
 __device__ __forceinline__ float sigm(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
+#endif
 // acc = the sum of np partials ps floats apart, in partial order (g Wmod as a K-split batched GEMM; np = 1: acc itself)
 __device__ __forceinline__ float4 acc_sum(const float* __restrict__ p, int np, int ps) {
   float4 g = *reinterpret_cast<const float4*>(p);

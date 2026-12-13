@@ -6,7 +6,8 @@
                                                                  GEMM output is never stored before the gate
 
 fp32 accumulators, one rounding at the store (the unfused paths -- cuBLAS writing bf16, then a row pass -- round twice). bf16 inference on
-the A100 only (``serves``); everything else takes the caller's unfused function. Built on first use, never at import. The H100 / B200
+the A100 only (``serves``); everything else takes the caller's unfused function. Prebuilt for sm_80 (the conditioned_transition and
+dit_variants recipes), never built at import. The H100 / B200
 token blocks have their own fused kernels.
 
 A100 timings (CUDA graph, K 768 / H 1536 / d 768; unfused = cuBLAS + the row pass):
@@ -14,7 +15,7 @@ A100 timings (CUDA graph, K 768 / H 1536 / d 768; unfused = cuBLAS + the row pas
 =================  ========  ==========  ========  ==========
 GEMM               M 2560              M 5120
 -----------------  --------------------  --------------------
-\                  unfused   fused       unfused   fused
+pass               unfused   fused       unfused   fused
 =================  ========  ==========  ========  ==========
 expand + SwiGLU    84.2 us   68.2 us     149.5 us  133.8 us
 to_out + gate      32.8 us   27.6 us     74.6 us   53.0 us

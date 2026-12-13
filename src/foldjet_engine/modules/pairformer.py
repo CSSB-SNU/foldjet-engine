@@ -75,7 +75,7 @@ class PairformerBlock(BackendModule, MasterWeights):
         "cuda:a100_sm80": 11,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (AttentionPairBias, Transition)
         "cuda:h100_sm90": 10,
         "cuda:5090_sm120": 4,
-        "cuda:b200_sm100": 3,
+        "cuda:b200_sm100": 2,
     }
 
     def __init__(self, config: PairformerConfig, master_weights: bool = False, *, backend: str = "pytorch") -> None:
