@@ -491,6 +491,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **4** (2026-11-13): deterministic training backward at D256-512 (W_o column sums and the wide LayerNorm dgamma / dbeta by per-block
   partials reduced in block order, no atomics)
 - **6** (2026-11-16): D128 inference L >= 160 through the port K3 (h100_inference.PORT_K3; not bit-identical, within the standard)
+- **7** (2026-12-13): D384 bidirectional training (h100_b200style.BIDIR_TUNED, pair 384 / h 768) on the hidden != pair kernels: no unit
+  dropout scale, unified-ring K1, dplane-pipelined backward K1, row backward; with `skip_masked_rows` (RFD4-Proteina-psk) masked-row skipping
+  and the pipelined K3. B4 N256 fwd + bwd kernels 8.64 -> 7.42 ms (24 % masked rows), 7.77 ms without skipping; fp64 errors unchanged
 
 ### `cuda:5090_sm120`
 

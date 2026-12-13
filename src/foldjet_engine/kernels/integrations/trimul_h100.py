@@ -226,6 +226,13 @@ def _hidden_ne_width(module, pair) -> bool:
     return hasattr(module, "outgoing") and (pair.shape[-1], module.d_hidden) in HIDDEN_NE_WIDTH
 
 
+def _unscaled_bidir(module, pair) -> bool:
+    """A bidirectional module at a (pair, 2 x hidden) of ``h100_b200style.BIDIR_TUNED``: trained without the unit dropout scale."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as K
+
+    return not hasattr(module, "outgoing") and (pair.shape[-1], 2 * module.d_hidden) in K.BIDIR_TUNED
+
+
 def _legacy_native_faster(module, pair, inference):
     n, d = pair.shape[1], pair.shape[-1]
     if getattr(module, "d_hidden", d) != d:
@@ -293,7 +300,7 @@ def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
 
     n, d = pair.shape[1], pair.shape[-1]
     scale = (
-        (training_unit_scale(pair) if torch.is_grad_enabled() and not _hidden_ne_width(module, pair) else None)
+        (training_unit_scale(pair) if torch.is_grad_enabled() and not _hidden_ne_width(module, pair) and not _unscaled_bidir(module, pair) else None)
         if dropscale is None
         else dropscale.reshape(pair.shape[0] * n, d).contiguous()
     )

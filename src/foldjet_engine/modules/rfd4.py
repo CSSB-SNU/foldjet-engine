@@ -468,7 +468,13 @@ class RFD4PairUpdate(BackendModule):
         z = z.to(torch.bfloat16)
         out = None
         if self.config.bidir_trimul:
-            z, pair_mask = self._write(s, z, mask)
+            from foldjet_engine.kernels.rfd4_pair_write.cuda import ops as write
+
+            pp = self._pair_projection(s, mask)
+            if write.serves(z, pp, mask):  # the write as two kernels (forward, backward) instead of broadcast elementwise passes
+                z, pair_mask = write.pair_write(z, pp, mask), self._pair_mask(mask)
+            else:
+                z, pair_mask = self._write(s, z, mask)
             z = self.tri_mult(z.to(torch.bfloat16), mask)
             t = self.transition_out
             return pair_transition(z, pair_mask, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,

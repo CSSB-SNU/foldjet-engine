@@ -29,6 +29,12 @@ WIDTHS = (256, 384, 512)
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
 #: flow model: pair 384, tri_mult_c 256.
 HIDDEN_NE_WIDTH = ((384, 256),)
+#: Bidirectional (D, h = 2D) pairs run on the hidden != pair kernels: no unit dropout scale in training (K3 and the gate backward skip the
+#: per-element ds loads), the unified-ring K1, the dplane-pipelined backward K1 (K1WB_DPLPIPE), the row backward (BWD_ROWS) and, under the caller's
+#: skip_masked_rows contract, masked-row skipping (the update of a masked pair row is zero in both directions) with the software-pipelined
+#: K3 (static.PIPELINED). RFD4-Proteina-psk (pair 384, one bidirectional TriMul, hidden 384 per direction), B4 N256 training fwd + bwd
+#: kernels: 8.64 -> 7.36 ms at 24 % masked rows, 8.17 -> ~6.9 ms at 45 %; same accuracy against fp64 as before.
+BIDIR_TUNED = ((384, 768),)
 #: Hidden != pair forward K1 through ``h100_b200style_k1_uring`` (False: the direct K1, ``h100_b200style_direct``)
 K1_URING = True
 #: Masked-row skipping (``h100_b200style_mskip``) rides on the direction argument of the ops: direction | SKIP (one direction, hidden != pair)
@@ -181,9 +187,9 @@ K3_EXTRA: dict = {64: K3_PIPE, 128: K3_PIPE}
 
 #: (pair, hidden) whose backward K1 keeps a dedicated dplane tile (h100_b200style_dpl_pipeline, as the D256 front): the next dplane
 #: TMA load overlaps the epilogue
-K1WB_DPLPIPE = {(384, 256)}
+K1WB_DPLPIPE = {(384, 256), (384, 768)}
 #: (pair, hidden) whose gate / LN_in backward run the warp-per-row kernels of h100_b200style_bwd_rows
-BWD_ROWS = {(384, 256)}
+BWD_ROWS = {(384, 256), (384, 768)}
 #: (pair, hidden) whose dt GEMM runs with the LN_out backward in its epilogue (h100_b200style_dtl)
 BWD_DTL = {(384, 256)}
 
@@ -542,7 +548,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
     skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
     # the fused gate backward (h100_b200style_k3gate): t with the extra mean rows, K3OV_MUB
-    gatef = GATE_FUSED and save and regen and skip and K1_URING and (x.shape[-1], leaves[6].shape[1]) in HIDDEN_NE_WIDTH
+    gatef = GATE_FUSED and save and regen and skip and K1_URING and direction in (1, 2) and (x.shape[-1], leaves[6].shape[1]) in HIDDEN_NE_WIDTH
     tout = None
     if not save and ds is None and rowpad_serves(x, direction):
         return _run_rowpad(leaves, mask, direction, out)
@@ -578,7 +584,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             and mask.is_contiguous()
             and all(w.dtype == torch.bfloat16 and w.is_contiguous() for w in weights)
         ):
-            if K1_URING and (d, h) in HIDDEN_NE_WIDTH:
+            if K1_URING and ((d, h) in HIDDEN_NE_WIDTH or (direction == 0 and (d, h) in BIDIR_TUNED)):
                 from .h100_b200style_k1_uring import front  # the unified-ring schedule-0 K1 (bit-identical planes, ~12 % faster at D384 / h256)
 
                 ab = x.new_empty((2 * h, rows, n))
@@ -617,7 +623,9 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         cfg = _output_config(d)
         from . import h100_b200style_static as S
 
-        pipe = ds is None and (d, h) in S.PIPELINED  # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training
+        # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training; a BIDIR_TUNED pair only when skipping masked rows
+        # (without skipping, k3d384_tmasave is faster there: 694 vs 1029 us at B4 N256)
+        pipe = ds is None and (d, h) in S.PIPELINED and (direction != 0 or plan is not None)
         assert plan is None or pipe
         assert not regen or (pipe and save)
         if pipe:
@@ -1004,7 +1012,9 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
             inference_into(kernel_leaves, mask, ds, direction, out)
             return out
         return inference(kernel_leaves, mask, ds, direction)
-    if ds is None and not ((direction & ~SKIP) in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH):
+    if ds is None and not ((direction & ~SKIP) in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH) and not (
+        (direction & ~SKIP) == 0 and (x.shape[-1], h) in BIDIR_TUNED
+    ):
         # (hidden != pair: no dropout scale at all -- K3 and the gate backward skip their per-element ds loads when it is absent, the
         # same products as a unit scale; the long-scoreboard stall of the training K3 epilogue)
         from ._h100_pack import training_unit_scale
@@ -1013,6 +1023,6 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
     from .h100_b200style_static import PIPELINED
 
     # the k3pipe training forward: P / G regenerated in the backward (REGEN_PG), or not needed at all (GATE_FUSED under the skip contract)
-    if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED:
+    if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED and direction != 0:
         direction |= REGEN
     return _Training.apply(direction, mask, ds, *leaves)

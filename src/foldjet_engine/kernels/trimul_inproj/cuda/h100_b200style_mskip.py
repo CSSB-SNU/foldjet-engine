@@ -82,11 +82,12 @@ def plan(token_mask):
 
 
 def serves(x, mask, ds, direction, h):
-    """The skip contract: one direction at a (pair, hidden) of ``h100_b200style.HIDDEN_NE_WIDTH``, a contiguous bool token mask [B N], no
+    """The skip contract: one direction at a (pair, hidden) of ``h100_b200style.HIDDEN_NE_WIDTH`` or both at one of ``BIDIR_TUNED``, a contiguous bool token mask [B N], no
     dropout scale, N a multiple of 128."""
-    from .h100_b200style import HIDDEN_NE_WIDTH
+    from .h100_b200style import BIDIR_TUNED, HIDDEN_NE_WIDTH
 
-    return (direction in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH and ds is None and mask.dtype == torch.bool
+    shape = (x.shape[-1], h)
+    return ((direction in (1, 2) and shape in HIDDEN_NE_WIDTH or direction == 0 and shape in BIDIR_TUNED) and ds is None and mask.dtype == torch.bool
             and mask.is_contiguous() and mask.numel() == x.shape[0] * x.shape[1] and x.shape[1] % 128 == 0)
 
 

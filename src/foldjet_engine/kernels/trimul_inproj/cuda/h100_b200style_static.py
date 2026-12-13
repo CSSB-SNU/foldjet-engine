@@ -65,7 +65,7 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
 #: inference call and the training forward (``save``: + LN_out statistics, P, G) at that pair. Absent: k3.cu / k3d384_tmasave.cu.
 #: Release shape D384 / h256, B4 L256 (H100): inference K3 290 -> 274 us, training-forward K3 484 -> 433 us; same y as k3.cu
 #: bitwise, every gradient of a training step within 1e-7.
-PIPELINED = {(384, 256): (192, 4)}
+PIPELINED = {(384, 256): (192, 4), (384, 768): (192, 4)}  # (384, 768): the bidirectional pair of K.BIDIR_TUNED
 #: k3pipe inference builds with K3OV_FOLD (P / 2, G / 2 carried: y = x + tanh(G / 2) (P / 2) + P / 2)
 K3_FOLD = True
 

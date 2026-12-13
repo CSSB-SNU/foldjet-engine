@@ -30,3 +30,7 @@ Each entry: `- **N** (date): text`.
   PairTransition, TriangleMultiplication with the single-to-pair write).
 
 2026-12-09 (no version change: new shapes only): `cuda:h100_sm90` takes N in steps of 64 without autograd (training: 128, as before).
+2026-12-13 (no version change: the release configuration is unchanged): `RFD4TrunkConfig.bidir_trimul` (the rfd4-proteina-psk
+architecture variant) runs one BidirectionalTriangleMultiplication per pair update; `cuda:h100_sm90` writes its single-to-pair product
+with `kernels/rfd4_pair_write` (one forward and one backward kernel instead of the broadcast elementwise passes: B4 N256 D384 ~1.9 ms ->
+0.37 ms per pair update, fp64 errors at or below PyTorch bf16).

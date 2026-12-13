@@ -1843,7 +1843,7 @@ class BidirectionalTriangleMultiplication(BackendModule, MasterWeights):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,
-        "cuda:h100_sm90": 6,
+        "cuda:h100_sm90": 7,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }
