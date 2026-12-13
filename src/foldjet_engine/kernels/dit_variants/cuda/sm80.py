@@ -90,10 +90,10 @@ def cubin(stem: str) -> str:
         raise RuntimeError(f"{stem}.cu: no dependent-launch statement found (the sm_80 build empties them)")
     for stmt in _PDL:
         text = text.replace(stmt, "")
-    if stem == "lattn90" and not _sm120.building_sm120():
+    if stem == "lattn90" and _sm120._target() is None:  # the sm_80 build only (A100): the sm_120a and sm_100a builds keep two stages
         # A100: h_attn_fwd with ONE K | V stage (64 KB a block, two blocks an SM; the double-buffered 94 KB block runs alone on an SM and its
         # four warps leave the SM idle between loads): 23 % at 4096 atoms, the same bits. The sm_120a build keeps two stages (99 KB a
-        # block either way: one block an SM).
+        # block either way: one block an SM), and so does the sm_100a build (the B200 runs its 1.0.2 kernel).
         if _FSTG2 not in text:
             raise RuntimeError(f"{stem}.cu: {_FSTG2!r} not found (the sm_80 build makes the forward single-stage)")
         text = text.replace(_FSTG2, "constexpr int FSTG = 1, QSTG = 1;")
@@ -126,8 +126,8 @@ def _load(name: str, device_index: int):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
     stem, func, smem = _KERNELS[name]
-    if name == "h_fwd" and not _sm120.building_sm120():
-        smem -= _F_STAGE  # single-stage on sm_80 (cubin)
+    if name == "h_fwd" and _sm120._target() is None:
+        smem -= _F_STAGE  # single-stage on sm_80 only (cubin)
     if name == "h_dkv32" and _sm120.building_sm120():
         smem -= 4 * 16 * 132 * 4  # the sm_120a build reads the bias band from global memory (lattn90_tf32.cu, MWE_SM120): 99 KB per block
     with torch.cuda.device(device_index):
@@ -218,7 +218,7 @@ def attn_fwd_mma(q, k, v, bias2):
     o = torch.empty_like(q)
     lse = torch.empty(A, NH, N, device=q.device, dtype=torch.float32)
     tiles = (N // 64) * NH
-    spc = _chunk(A, tiles, _sms(d)) if _sm120.building_sm120() else _chunk_fwd(A, tiles, _sms(d))
+    spc = _chunk(A, tiles, _sms(d)) if _sm120._target() is not None else _chunk_fwd(A, tiles, _sms(d))
     _load("h_fwd", d)((N // 64, NH, (A + spc - 1) // spc), (128, 1, 1), q, k, v, bias2, o, lse, int(N), int(A), int(spc), 1)
     return o, lse
 
