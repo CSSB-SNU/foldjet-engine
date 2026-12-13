@@ -8,9 +8,10 @@ licence texts in `licenses/`. The package licence expression is `MIT AND Apache-
 - **Apache-2.0**: the Anthropic-derived code below. A source file whose header carries `SPDX-License-Identifier: Apache-2.0`
   is distributed under the Apache License, Version 2.0 ([text](Anthropic-Apache-2.0.txt)); a file's own licence line takes
   precedence over the root MIT default.
-- **BSD-3-Clause**: the FlashAttention-3 portions and the object code instantiated from NVIDIA CUTLASS / CuTe below.
-- **MIT (ProteinMPNN, Triton tutorial)**: the ProteinMPNN implementation and the Triton attention kernels that follow the Triton
-  fused-attention tutorial, which carry those projects' MIT notices (below).
+- **BSD-3-Clause**: the FlashAttention-3 portions and the object code instantiated from NVIDIA CUTLASS / CuTe below, and the
+  RFD4-Proteina trunk (below).
+- **MIT (ProteinMPNN, LigandMPNN, Triton tutorial)**: the ProteinMPNN and LigandMPNN implementations and the Triton attention
+  kernels that follow the Triton fused-attention tutorial, which carry those projects' MIT notices (below).
 
 ## Triton tutorials (MIT)
 
@@ -34,6 +35,24 @@ learning-based protein sequence design using ProteinMPNN", Science 378, 49-56 (2
 message-passing encoder and decoder, the decoding-order masks, the initialisation and the output projection, and keeps
 ProteinMPNN's parameter names, so the released ProteinMPNN weights load into it. The engine's kernels for it (fused CUDA / Triton
 paths) are its own.
+
+## LigandMPNN (MIT)
+
+Upstream: https://github.com/dauparas/LigandMPNN (Copyright (c) 2024 Justas Dauparas; J. Dauparas et al., "Atomic context-conditioned
+protein sequence design using LigandMPNN", Nature Methods (2025)). Licence: [`LigandMPNN-LICENSE.txt`](LigandMPNN-LICENSE.txt).
+
+`src/foldjet_engine/modules/mpnn/ligand.py`, `ligand_share.py` and `ligand_dauparas.py` implement LigandMPNN's teacher-forced scoring
+model (the ligand-atom graph and the residue <- ligand-atom message layers on the shared ProteinMPNN encoder / decoder) and keep its
+parameter names, so the released LigandMPNN weights load into it. The engine's Triton kernels for it are its own.
+
+## RFD4-Proteina (BSD-3-Clause)
+
+Upstream: https://github.com/RosettaCommons/RFD4-Proteina (commit 6805869; Copyright (c) 2026, Institute for Protein Design, University of
+Washington). Licence: [`RFD4-Proteina-LICENSE.txt`](RFD4-Proteina-LICENSE.txt).
+
+`src/foldjet_engine/modules/rfd4.py` implements its flow-model trunk (`LocalLatentsTransformer`: pair-biased token blocks with a pair
+update); the `pytorch` backend follows upstream's statements and the module keeps upstream's parameter names, so released weights load
+into it. The Triton and CUDA kernels of `kernels/rfd4_*` are the engine's own.
 
 ## Algorithms adapted from other projects
 
