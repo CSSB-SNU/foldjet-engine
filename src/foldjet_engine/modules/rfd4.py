@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from foldjet_engine.modules.primitives import BackendModule
-from foldjet_engine.modules.triangle import TriangleMultiplication
+from foldjet_engine.modules.triangle import BidirectionalTriangleMultiplication, TriangleMultiplication
 
 _NEG_INF = -1e4  # upstream's additive mask value
 
@@ -49,6 +49,9 @@ class RFD4TrunkConfig:
     layers: int = 14
     pair_every: int = 2
     eps: float = 1e-5
+    #: an architecture variant, not the release: one bidirectional TriMul (outgoing and incoming on split hidden channels,
+    #: ``tri_hidden`` each) in place of the outgoing-then-incoming pair; its upstream keys are ``tri_mult.*``
+    bidir_trimul: bool = False
 
     def __post_init__(self) -> None:
         if self.token_dim % self.heads:
@@ -315,9 +318,13 @@ class _TriangleMultiplication(nn.Module):
     The upstream LayerNorms have no bias: the engine's are zero and frozen, which also makes a padded row's update exactly zero (the
     property the masked-row skipping of the H100 kernels relies on, and why no mask pass follows)."""
 
-    def __init__(self, config: RFD4TrunkConfig, outgoing: bool) -> None:
+    def __init__(self, config: RFD4TrunkConfig, outgoing: bool | None) -> None:
+        """``outgoing=None``: the :class:`BidirectionalTriangleMultiplication` (``config.bidir_trimul``)."""
         super().__init__()
-        engine = TriangleMultiplication(config.pair_dim, d_hidden=config.tri_hidden, outgoing=outgoing, p_drop=0.0)
+        if outgoing is None:
+            engine = BidirectionalTriangleMultiplication(config.pair_dim, d_hidden=config.tri_hidden, p_drop=0.0)
+        else:
+            engine = TriangleMultiplication(config.pair_dim, d_hidden=config.tri_hidden, outgoing=outgoing, p_drop=0.0)
         engine.set_master_weights()
         with torch.no_grad():
             engine.to_out.weight.zero_()
@@ -378,15 +385,26 @@ class RFD4PairUpdate(BackendModule):
         self.config = config or RFD4TrunkConfig()
         self.layer_norm_in = nn.LayerNorm(self.config.token_dim, eps=self.config.eps)
         self.linear_x = nn.Linear(self.config.token_dim, 2 * self.config.pair_dim, bias=False)
-        self.tri_mult_out = _TriangleMultiplication(self.config, outgoing=True)
-        self.tri_mult_in = _TriangleMultiplication(self.config, outgoing=False)
+        if self.config.bidir_trimul:
+            self.tri_mult = _TriangleMultiplication(self.config, outgoing=None)
+        else:
+            self.tri_mult_out = _TriangleMultiplication(self.config, outgoing=True)
+            self.tri_mult_in = _TriangleMultiplication(self.config, outgoing=False)
         self.transition_out = _PairTransition(self.config)
         self.trimul_backend = trimul_backend
         self.set_backend(backend)
 
+    def _trimuls(self) -> tuple[_TriangleMultiplication, ...]:
+        return (self.tri_mult,) if self.config.bidir_trimul else (self.tri_mult_out, self.tri_mult_in)
+
+    def _both_trimuls(self, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        if self.config.bidir_trimul:
+            return self.tri_mult(z, mask)
+        return self.tri_mult_in(self.tri_mult_out(z, mask), mask)
+
     def set_backend(self, backend: str = "pytorch"):
         super().set_backend(backend)
-        for tri in (self.tri_mult_out, self.tri_mult_in):
+        for tri in self._trimuls():
             tri.engine.set_backend(self.trimul_backend or backend)
         return self
 
@@ -397,7 +415,7 @@ class RFD4PairUpdate(BackendModule):
 
     def _forward_pytorch(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         z, pair_mask = self._write(s, z, mask)
-        z = self.tri_mult_in(self.tri_mult_out(z, mask), mask)
+        z = self._both_trimuls(z, mask)
         return (z + self.transition_out(z, pair_mask)) * pair_mask[..., None]
 
     def _supports_triton(self, s, z, mask) -> str | None:
@@ -410,7 +428,7 @@ class RFD4PairUpdate(BackendModule):
         from foldjet_engine.kernels.rfd4_pair_transition.triton.main import pair_transition
 
         z, pair_mask = self._write(s, z.to(torch.bfloat16), mask)
-        z = self.tri_mult_in(self.tri_mult_out(z.to(torch.bfloat16), mask), mask)
+        z = self._both_trimuls(z.to(torch.bfloat16), mask)
         t = self.transition_out
         return pair_transition(z, pair_mask, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,
                                t.linear_2.weight, t.linear_2.bias, t.layer_norm.eps)  # fmt: skip
@@ -449,6 +467,12 @@ class RFD4PairUpdate(BackendModule):
 
         z = z.to(torch.bfloat16)
         out = None
+        if self.config.bidir_trimul:
+            z, pair_mask = self._write(s, z, mask)
+            z = self.tri_mult(z.to(torch.bfloat16), mask)
+            t = self.transition_out
+            return pair_transition(z, pair_mask, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,
+                                   t.linear_2.weight, t.linear_2.bias, t.layer_norm.eps)  # fmt: skip
         # in training only: without autograd the fused write costs what it saves
         if torch.is_grad_enabled() and self.tri_mult_out.engine.backend == "cuda":
             pp = self._pair_projection(s, mask)
