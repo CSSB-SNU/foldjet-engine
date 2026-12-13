@@ -136,6 +136,32 @@ __global__ void k_apply(const int64_t* __restrict__ pp, const __nv_bfloat16* __r
   }
 }
 
+// k_apply for orth in the parameter's orientation, 4 elements per thread (float4 p / EMA, 8-byte orth): the same statements per element
+__global__ void k_apply4(const int64_t* __restrict__ pp, const __nv_bfloat16* __restrict__ orth, long n4,
+                         const float* __restrict__ on_p, const float* __restrict__ rate_p, float wd, float ratio,
+                         const int64_t* __restrict__ ep, float ew) {
+  const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n4) return;
+  const int t = blockIdx.y;
+  float4* p4 = reinterpret_cast<float4*>(pp[t]);
+  const uint2 ov = reinterpret_cast<const uint2*>(orth + (long)t * n4 * 4)[i];
+  const float on = *on_p, rate = *rate_p;
+  const float decay = __fsub_rn(1.f, __fmul_rn(__fmul_rn(rate, wd), on));
+  const float coef = __fmul_rn(__fmul_rn(-rate, ratio), on);
+  const float u[4] = {__uint_as_float(ov.x << 16), __uint_as_float(ov.x & 0xffff0000u), __uint_as_float(ov.y << 16),
+                      __uint_as_float(ov.y & 0xffff0000u)};
+  float4 pv = p4[i];
+  float v[4] = {pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+  for (int k = 0; k < 4; ++k) v[k] = __fadd_rn(__fmul_rn(v[k], decay), __fmul_rn(u[k], coef));
+  p4[i] = make_float4(v[0], v[1], v[2], v[3]);
+  if (ep) {
+    float4* e4 = reinterpret_cast<float4*>(ep[t]);
+    const float4 e = e4[i];
+    e4[i] = make_float4(lerp_torch(e.x, v[0], ew), lerp_torch(e.y, v[1], ew), lerp_torch(e.z, v[2], ew), lerp_torch(e.w, v[3], ew));
+  }
+}
+
 // Adam over tensors that share one step count. starts[T + 1]: the first block of every tensor.
 #define ADAM_CHUNK 4096
 __global__ void k_adam(const int64_t* __restrict__ pp, const int64_t* __restrict__ gp, const int64_t* __restrict__ mp,
@@ -205,6 +231,13 @@ void muon_apply(torch::Tensor pp, torch::Tensor orth, int64_t M, int64_t N, bool
                 double ratio, torch::Tensor ep, double ew) {
   const long B = pp.size(0);
   TORCH_CHECK(orth.is_contiguous() && orth.numel() == B * M * N);
+  if (!tr && (M * N) % 4 == 0) {   // parameters are 16-byte aligned (ops.supported)
+    const long n4 = M * N / 4;
+    k_apply4<<<dim3((unsigned)((n4 + 255) / 256), (unsigned)B), 256, 0, at::cuda::getCurrentCUDAStream()>>>(pp.data_ptr<int64_t>(),
+        reinterpret_cast<const __nv_bfloat16*>(orth.data_ptr<at::BFloat16>()), n4, on.data_ptr<float>(), rate.data_ptr<float>(), (float)wd,
+        (float)ratio, ep.numel() ? ep.data_ptr<int64_t>() : nullptr, (float)ew);
+    return;
+  }
   dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32), (unsigned)B), block(32, 8);
   k_apply<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(pp.data_ptr<int64_t>(),
       reinterpret_cast<const __nv_bfloat16*>(orth.data_ptr<at::BFloat16>()), (int)M, (int)N, (int)tr, on.data_ptr<float>(),
