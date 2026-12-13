@@ -90,12 +90,23 @@ def cubin(stem: str) -> str:
         raise RuntimeError(f"{stem}.cu: no dependent-launch statement found (the sm_80 build empties them)")
     for stmt in _PDL:
         text = text.replace(stmt, "")
+    if stem == "lattn90" and not _sm120.building_sm120():
+        # A100: h_attn_fwd with ONE K | V stage (64 KB a block, two blocks an SM; the double-buffered 94 KB block runs alone on an SM and its
+        # four warps leave the SM idle between loads): 23 % at 4096 atoms, the same bits. The sm_120a build keeps two stages (99 KB a
+        # block either way: one block an SM).
+        if _FSTG2 not in text:
+            raise RuntimeError(f"{stem}.cu: {_FSTG2!r} not found (the sm_80 build makes the forward single-stage)")
+        text = text.replace(_FSTG2, "constexpr int FSTG = 1, QSTG = 1;")
     from foldjet_engine.kernels._sm120 import sm80_cubin_flags
 
     # sm_120a on an RTX 5090
     suffix, flags = sm80_cubin_flags(["-std=c++17", "-O3", "-arch=sm_80", "-cubin", "-lineinfo", f"-I{_LOCAL_DIR}"])
     return str(_nvcc.cubin(f"atom_local_mma_sm80{suffix}/{stem}", tuple(flags), text=text))
 
+
+_FSTG2 = "constexpr int FSTG = 2, QSTG = 1;"
+#: one K | V stage of h_attn_fwd (Q [64] + K, V [160] rows of 40 bf16)
+_F_STAGE = (64 + 160 + 160) * 40 * 2
 
 #: name -> (stem, function, dynamic shared memory): the lattn90*.cu kernels of the H100 wrappers (``sm100_atom_local._MMA_KERNELS*``)
 _KERNELS = {
@@ -115,6 +126,8 @@ def _load(name: str, device_index: int):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
     stem, func, smem = _KERNELS[name]
+    if name == "h_fwd" and not _sm120.building_sm120():
+        smem -= _F_STAGE  # single-stage on sm_80 (cubin)
     if name == "h_dkv32" and _sm120.building_sm120():
         smem -= 4 * 16 * 132 * 4  # the sm_120a build reads the bias band from global memory (lattn90_tf32.cu, MWE_SM120): 99 KB per block
     with torch.cuda.device(device_index):
@@ -147,6 +160,15 @@ def _chunk(A: int, tiles: int, sms: int) -> int:
     while want > 1 and tiles * -(-A // want) < sms:
         want = (want + 1) // 2
     return -(-A // -(-A // want))
+
+
+def _chunk_fwd(A: int, tiles: int, sms: int) -> int:
+    """Samples per CTA of the single-stage sm_80 forward (two blocks an SM): the most that still gives about three blocks per SM (two
+    resident, the next wave queued), balanced over the chunks. 5 samples: 3 at 4096 atoms, 5 at 8192, 2 at 2048."""
+    spc = min(A, 16)
+    while spc > 1 and tiles * -(-A // spc) < 3 * sms:
+        spc -= 1
+    return -(-A // -(-A // spc))
 
 
 def _u8(kmask):
@@ -195,7 +217,8 @@ def attn_fwd_mma(q, k, v, bias2):
     d = _dev(q)
     o = torch.empty_like(q)
     lse = torch.empty(A, NH, N, device=q.device, dtype=torch.float32)
-    spc = _chunk(A, (N // 64) * NH, _sms(d))
+    tiles = (N // 64) * NH
+    spc = _chunk(A, tiles, _sms(d)) if _sm120.building_sm120() else _chunk_fwd(A, tiles, _sms(d))
     _load("h_fwd", d)((N // 64, NH, (A + spc - 1) // spc), (128, 1, 1), q, k, v, bias2, o, lse, int(N), int(A), int(spc), 1)
     return o, lse
 
