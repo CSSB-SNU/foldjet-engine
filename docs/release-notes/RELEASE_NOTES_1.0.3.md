@@ -43,7 +43,8 @@ the RFD4-Proteina trunk, on top of 1.0.2. Base: `foldjet-engine-v1.0.2` (`63e4ff
   modules the trunk restates), in `THIRD_PARTY_NOTICES.md`, the README and every distribution (engine and kernels wheels, sdist).
   Sources that carry modified Anthropic code now say so in an `SPDX-License-Identifier: Apache-2.0` header: the TriMul Python
   modules that patch `tmn_kernels.cuh` text (`trimul_inproj/cuda/h100_*.py`) and the RFD4 PairTransition kernels
-  (`rfd4_pair_transition/cuda/`); the prebuilt kernel keys are unchanged.
+  (`rfd4_pair_transition/cuda/`); `modules/rfd4.py` states its BSD-3-Clause / MIT / Apache-2.0 origins and changes in its header.
+  The upstream sources were checked against RFD4-Proteina commit 6805869. The prebuilt kernel keys are unchanged.
 
 `backend_versions` were bumped per card for the changed CUDA paths (`cuda:a100_sm80`, `cuda:h100_sm90`, `cuda:5090_sm120`); the
 `cuda:b200_sm100` values are those of 1.0.2.
@@ -97,11 +98,11 @@ files), CPU node:
 ## Distributions (sha256)
 
 ```
-8985e3e494a588dac35627cc7d5e9269671de0dc6b957a84382c2492477dfe50  foldjet_engine-1.0.3-py3-none-any.whl
-edf12bf92db717f79a58303c7c00954deb775bbe445fe41d205d9b7fba6e0869  foldjet_engine-1.0.3.tar.gz
-fe110db361cc643bfd0f6b9ca1ff82f1e858e77a9eb207b62ea4da865a677cb6  foldjet_engine_kernels_sm100_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-2be20cf491651e1e71e36e409d81da8eb6ed5daba111b58110769db48c0062e4  foldjet_engine_kernels_sm100_cu129_part2-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-6b11fad8aa2ae68825c6defe1f668e21755c9df5af81a2094a13fda09a335e41  foldjet_engine_kernels_sm120_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-5d7a170bafcb6881b46abb7f236c1b999067c2e1015f61044fc66106b26c7f02  foldjet_engine_kernels_sm80_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-eb99fa91071bf2bba303eb370634e49f19d77bca714edd8dfcf393554201fc76  foldjet_engine_kernels_sm90_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+60dc5ea332f64e7daa1d925debcace871e78b8fad44e8ec98fda72d86b77ca01  foldjet_engine-1.0.3-py3-none-any.whl
+029279358537c3b98e031f1fc66e9ae243a6167ec78873623cbc932fd14cae4a  foldjet_engine-1.0.3.tar.gz
+667fd85553e5797421d49ec70e4b0989938a6fef7fd10bf6e055fb37a73a23cc  foldjet_engine_kernels_sm100_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+8da88fda9bca8d148cfaec603c3482335626a6210ceeed1f1b747fd977820bda  foldjet_engine_kernels_sm100_cu129_part2-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+698f13bef0965db01e8c5a66ad94b59c31b8f8f814875e1e2ce15c438f1e7be8  foldjet_engine_kernels_sm120_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+b59e5c0d63cd1d01fb1d0a5ed4e65e4a4217ac2b1804cd579a62342c81bcaef6  foldjet_engine_kernels_sm80_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
+6c9eea3f401575cbead4f809fe832030ab4a1e6d7c7face0ff885e3805672393  foldjet_engine_kernels_sm90_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
 ```

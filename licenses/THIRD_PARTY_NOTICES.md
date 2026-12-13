@@ -64,7 +64,8 @@ corresponding parts of `modules/rfd4.py`:
   `TriangleMultiplicationIncoming` that `_PairTransition` and the state-dict mapping of `_TriangleMultiplication` keep), from OpenFold
   (https://github.com/aqlaboratory/openfold): Copyright 2021 AlQuraishi Laboratory, Copyright 2021 DeepMind Technologies Limited,
   Apache License 2.0 (text: [`Anthropic-Apache-2.0.txt`](Anthropic-Apache-2.0.txt), the same licence). The engine restates these
-  modules (modified); the triangle multiplication itself runs on the engine's own `TriangleMultiplication`.
+  modules (modified); the triangle multiplication itself runs on the engine's own `TriangleMultiplication`. `modules/rfd4.py` states
+these licences and its changes in its header.
 
 ```
 MIT License
