@@ -10,11 +10,16 @@
 //   adam      : clip + NaN select + Adam over a list of tensors (a block = a 4096-element chunk of one tensor) ; grad = 0
 //   ema (optional, muon_apply and adam): average = lerp(average, new p, 1 - decay), torch's formula -- the EMA callback's update, done while p
 //               is in registers (it runs whether the step was skipped or not, as the callback does)
+//   gemm_beta : out = alpha a b + beta c for bf16 stacks (cuBLASLt, fp32 accumulation and epilogue) with c and out distinct: the
+//               Newton-Schulz baddbmm without the copy of c into the result that torch.baddbmm makes first
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <cublasLt.h>
+#include <map>
+#include <vector>
 
 __device__ __forceinline__ float bf16r(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 
@@ -217,7 +222,71 @@ void adam(torch::Tensor pp, torch::Tensor gp, torch::Tensor mp, torch::Tensor vp
       (float)eps, ep.numel() ? ep.data_ptr<int64_t>() : nullptr, (float)ew);
 }
 
+#define LT_CHECK(x) TORCH_CHECK((x) == CUBLAS_STATUS_SUCCESS, "cuBLASLt: " #x)
+
+// (op transposed?, leading dimension) of a [B, R, C] operand with unit-stride rows or columns
+static void lt_operand(const torch::Tensor& t, bool& tr, int64_t& ld) {
+  if (t.stride(2) == 1 && t.stride(1) >= t.size(2)) { tr = false; ld = t.stride(1); return; }
+  TORCH_CHECK(t.stride(1) == 1 && t.stride(2) >= t.size(1), "gemm_beta: operands need a unit-stride row or column");
+  tr = true; ld = t.stride(2);
+}
+
+static cublasLtMatrixLayout_t lt_layout(int64_t rows, int64_t cols, int64_t ld, int64_t batch, int64_t bstride) {
+  cublasLtMatrixLayout_t l;
+  LT_CHECK(cublasLtMatrixLayoutCreate(&l, CUDA_R_16BF, (uint64_t)rows, (uint64_t)cols, ld));
+  const int32_t count = (int32_t)batch;
+  LT_CHECK(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof(count)));
+  LT_CHECK(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &bstride, sizeof(bstride)));
+  return l;
+}
+
+struct LtPlan { cublasLtMatmulDesc_t desc; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; };
+
+// out [B, M, N] = alpha a [B, M, K] b [B, K, N] + beta c [B, M, N]; c and out contiguous and distinct; no workspace (graph-safe)
+void gemm_beta(torch::Tensor a, torch::Tensor b, torch::Tensor c, torch::Tensor out, double alpha, double beta) {
+  TORCH_CHECK(a.scalar_type() == torch::kBFloat16 && b.scalar_type() == torch::kBFloat16 && c.scalar_type() == torch::kBFloat16 &&
+              out.scalar_type() == torch::kBFloat16 && a.dim() == 3 && b.dim() == 3 && c.dim() == 3 && out.dim() == 3);
+  const int64_t B = a.size(0), M = a.size(1), K = a.size(2), N = b.size(2);
+  TORCH_CHECK(b.size(0) == B && b.size(1) == K && c.sizes() == out.sizes() && out.size(0) == B && out.size(1) == M && out.size(2) == N);
+  TORCH_CHECK(c.is_contiguous() && out.is_contiguous() && c.data_ptr() != out.data_ptr(), "gemm_beta: c, out contiguous and distinct");
+  bool ta, tb;
+  int64_t lda, ldb;
+  lt_operand(a, ta, lda);
+  lt_operand(b, tb, ldb);
+  // column-major: out^T (N x M) = b^T (N x K) a^T (K x M): cuBLAS's first operand is b's memory, the second a's
+  static std::map<std::vector<int64_t>, LtPlan> plans;
+  const std::vector<int64_t> key{B, M, K, N, ta, tb, lda, ldb, a.stride(0), b.stride(0), (int64_t)a.get_device()};
+  auto it = plans.find(key);
+  cublasLtHandle_t handle = at::cuda::getCurrentCUDABlasLtHandle();
+  if (it == plans.end()) {
+    LtPlan p;
+    LT_CHECK(cublasLtMatmulDescCreate(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t opa = tb ? CUBLAS_OP_T : CUBLAS_OP_N, opb = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
+    LT_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opa, sizeof(opa)));
+    LT_CHECK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opb, sizeof(opb)));
+    p.la = tb ? lt_layout(K, N, ldb, B, b.stride(0)) : lt_layout(N, K, ldb, B, b.stride(0));
+    p.lb = ta ? lt_layout(M, K, lda, B, a.stride(0)) : lt_layout(K, M, lda, B, a.stride(0));
+    p.lc = lt_layout(N, M, N, B, M * N);
+    cublasLtMatmulPreference_t pref;
+    LT_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+    const uint64_t ws = 0;
+    LT_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res;
+    int found = 0;
+    LT_CHECK(cublasLtMatmulAlgoGetHeuristic(handle, p.desc, p.la, p.lb, p.lc, p.lc, pref, 1, &res, &found));
+    cublasLtMatmulPreferenceDestroy(pref);
+    TORCH_CHECK(found > 0, "gemm_beta: no cuBLASLt algorithm without workspace");
+    p.algo = res.algo;
+    it = plans.emplace(key, p).first;
+  }
+  const LtPlan& p = it->second;
+  const float fa = (float)alpha, fb = (float)beta;
+  LT_CHECK(cublasLtMatmul(handle, p.desc, &fa, b.data_ptr(), p.la, a.data_ptr(), p.lb, &fb, c.data_ptr(), p.lc, out.data_ptr(), p.lc,
+                          &p.algo, nullptr, 0, at::cuda::getCurrentCUDAStream()));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("gemm_beta", &gemm_beta);
   m.def("muon_prep", &muon_prep);
   m.def("ns_norm", &ns_norm);
   m.def("muon_apply", &muon_apply);

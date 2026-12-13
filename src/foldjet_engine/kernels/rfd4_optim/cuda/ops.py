@@ -19,7 +19,7 @@ def ext():
     return load_extension(name="rfd4_optim_sm90", sources=[str(_dir / "optim.cu")], verbose=False,
                           extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "-fmad=false",
                                                           "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-lineinfo"]),
-                          extra_cflags=["-std=c++17", "-O3"])
+                          extra_cflags=["-std=c++17", "-O3"], extra_ldflags=["-lcublasLt"])
 
 
 def supported(parameters: list[torch.Tensor]) -> str | None:
@@ -97,3 +97,11 @@ def _table(ema, params: torch.Tensor) -> torch.Tensor:
         msg = "one EMA average per parameter"
         raise ValueError(msg)
     return ema
+
+
+def gemm_beta(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, alpha: float = 1.0, beta: float = 1.0) -> torch.Tensor:
+    """``torch.baddbmm(c, a, b, beta=beta, alpha=alpha)`` (bf16 stacks, fp32 accumulation and epilogue) into a new tensor, reading c in
+    place of the copy of c into the result that ``torch.baddbmm`` makes before its GEMM. a / b: views with unit-stride rows or columns."""
+    out = torch.empty((a.shape[0], a.shape[1], b.shape[2]), dtype=torch.bfloat16, device=a.device)
+    ext().gemm_beta(a, b, c.contiguous(), out, float(alpha), float(beta))
+    return out
