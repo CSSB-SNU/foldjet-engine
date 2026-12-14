@@ -1334,6 +1334,8 @@ __global__ void __launch_bounds__(256) tri_param_finish(const float* __restrict_
     }
     st_out(O.gamma + c, g);
     st_out(O.beta + c, b);
+  }
+}
 
 // dy, g, o [R, 128] bf16 (rows (b, i, j)), wo [128, 128] bf16, drop [B, L, 128] bf16 or empty
 // -> (do, dg [R, 128] bf16, delta fp32 [B, L, 4, L], seed [R, 128] bf16 = dy, dWo partials fp32 [grid, 128 * 128] for tri_wgrad)

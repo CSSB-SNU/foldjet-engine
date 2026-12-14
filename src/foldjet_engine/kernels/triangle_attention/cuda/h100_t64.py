@@ -189,3 +189,31 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
         dwb.to(wb.dtype),
         dwo.to(wo.dtype),
     )
+
+
+@functools.lru_cache(maxsize=None)
+def front3(defs: tuple[str, ...] = (), y16: bool = False):
+    """The one-kernel front (LN + q | k | v | g | bias; ``front_fused3_t64_sm90.cu`` = ``front_fused3_sm90.cu`` with the length check relaxed to
+    L % 64 == 0: its tiles are 64-row warpgroup blocks inside one pair row); ``y16``: the fp16-exact variant (``MW_F3_Y16``).  The bias comes out
+    [B, H, L, L]: :func:`pad_bias` makes the core's key tail."""
+    from foldjet_engine.kernels._nvcc import cutlass_include, gencodes, host_flags
+
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_h100_front3" + ("y16" if y16 else "") + "".join(f"_{d.replace(chr(61), chr(95)).lower()}" for d in defs) + "_t64_sm90_v1",
+        sources=[str(_SRC / "front_fused3_t64_sm90.cu")],
+        extra_include_paths=[str(_SRC), str(_SRC.parent), str(cutlass_include())],
+        extra_cflags=["-O3"],
+        extra_cuda_cflags=[
+            *host_flags(),
+            *gencodes("90a"),
+            "-O3",
+            "-std=c++17",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+            *(["--use_fast_math", "-DMW_F3_Y16"] if y16 else []),
+            *(f"-D{d}" for d in defs),
+            "-lineinfo",
+        ],
+        verbose=False,
+    )

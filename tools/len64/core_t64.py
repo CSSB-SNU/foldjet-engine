@@ -6,7 +6,8 @@ from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs, h100
 
 
 def ref(q, k, v, bias, scale):
-    s = torch.einsum("bnqhd,bnkhd->bnhqk", q.double(), k.double()) * scale + bias.double()[:, None]
+    s = torch.einsum("bnqhd,bnkhd->bnhqk", q.double(), k.double()) + bias.double()[:, None]
+    s = s * scale
     p = torch.softmax(s, -1)
     return torch.einsum("bnhqk,bnkhd->bnqhd", p, v.double())
 

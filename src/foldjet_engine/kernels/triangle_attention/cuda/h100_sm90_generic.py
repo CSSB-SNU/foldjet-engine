@@ -512,8 +512,7 @@ def _forward(
         (not need)
         and (C, HD) in _FRONT_L
         and L <= max(_FRONT_L[(C, HD)], compact_l)
-        and not t64
-        and _front(FRONT_DEFS) is not None
+        and (_t64.front3(FRONT_DEFS) if t64 else _front(FRONT_DEFS)) is not None
         and tuple(wcat.shape) == (4 * HD + _hp(H), C)
     )
     if FRONT_Y16_SHORT and FRONT_Y16 and fused and head_dim == D and (C, HD) in _FRONT_Y16_KEYS and L > 256 and _core_mod.INFERENCE_FP16:
@@ -533,7 +532,6 @@ def _forward(
         and h16
         and not fused
         and (not need)
-        and not t64
         and head_dim == D
         and (C, HD) in _FRONT_Y16_KEYS
         and L > 256
@@ -559,7 +557,7 @@ def _forward(
         y = mean = rstd = None
         # opt-in FP8 PV route (h100_sm90.FP8_PV, unfused sites): the front makes the e4m3 V^T planes itself (MW_F3_VTW build) instead of the
         # standalone pass
-        vtargs = _core_mod.front_vt_args(pair.device, L, H, dq, B, C) if h16 and not need and head_dim in (D, COMPACT) else None
+        vtargs = _core_mod.front_vt_args(pair.device, L, H, dq, B, C) if h16 and not need and not t64 and head_dim in (D, COMPACT) else None
         calib = (
             vtargs == _core_mod.CALIBRATE
         )  # the site's static V scale is not taken yet: the front runs as it is, the scale comes from this call's V
@@ -568,6 +566,8 @@ def _forward(
         if vtargs is not None:
             vdefs = (f"MW_F3_VTW={vtargs[2]}",)
             front_ext = _front_y16(vdefs) if y16 else _front((*FRONT_DEFS, *vdefs))
+        elif t64:  # the length check relaxed to a multiple of 64 (the bias comes out [B, H, L, L]: padded below)
+            front_ext = _t64.front3((), True) if y16 else _t64.front3(FRONT_DEFS)
         else:
             front_ext = _front_y16() if y16 else _front(FRONT_DEFS)
         fkw = {"vinv": vtargs[0], "ovf": vtargs[1]} if vtargs is not None else {}
@@ -576,7 +576,7 @@ def _forward(
             lnw.float().contiguous(),
             lnb.float().contiguous(),
             _wall_h(wcat, HD) if y16 else _wall16(wcat, H) if compact else _wall(wcat, HD),
-            mask if flip and mask is not None else front_mask,
+            mask if flip and mask is not None and not t64 else front_mask,
             L,
             H,
             H * dq,
@@ -584,14 +584,14 @@ def _forward(
             1.0 / scale,
             trans,
             h16,
-            flip,
+            flip and not t64,  # (t64: the flip is torch statements after the front)
             **fkw,
         )
         proj, sbias = res[0], res[1]
         vt = res[3] if vtargs is not None else None
         vs = vtargs[3] if vtargs is not None else None
-        btr = flip  # AF3's ending node: the front stored the bias as its rows have it; the core reads its tiles transposed
-        flip = False
+        btr = flip and not t64  # AF3's ending node: the front stored the bias as its rows have it; the core reads its tiles transposed
+        flip = flip and t64
         qkvg = None
         q, k, v, gt = ((proj[i].view(torch.float16) if h16 and (i < 3 or y16) else proj[i]).view(B, L, L, H, dq) for i in range(4))
         if calib:
@@ -637,8 +637,8 @@ def _forward(
         q, k, v, gt = _views(qkvg, B, L, HD, H, dc)
     if flip:
         sbias = _core_mod.flip_bias(sbias, mask)
-        if t64:
-            sbias = _t64.pad_bias(sbias)
+    if t64:  # the key tail of the tail-tile core: the bias rows padded to a key tile, -inf past L (a no-op on a padded bias)
+        sbias = _t64.pad_bias(sbias)
     if gate_bias is not None and not need:  # RoseTTAFold3's gate bias, laid out like the gate's (heads padded to its channels)
         hd = gate_bias.numel() // H
         gt.add_(F.pad(gate_bias.view(H, hd), (0, dq - hd)).to(gt.dtype))
