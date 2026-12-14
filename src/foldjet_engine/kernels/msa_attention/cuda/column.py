@@ -27,8 +27,12 @@ from foldjet_engine.kernels._device import capability as _devcap
 ENABLED = False
 #: How many calls this kernel has served since import -- a module may print it to say which path a call took.
 CALLS = 0
-#: Head widths built here (the Evoformer's 8 heads of 32; the extra-MSA stack's 8 of 8 pad to 16).
-HEAD_DIMS = (16, 32, 48, 64)
+#: Head widths this core serves. The requirements table has exactly ONE ``MSAColumnAttention`` row and it is ``d_hidden=32`` (the
+#: Evoformer's 8 heads of 32); the extra-MSA stack's column attention is :class:`MSAColumnGlobalAttention`, a different module with no
+#: kernel here. Widths this module cannot reach were listed for a while, which meant shipping code (``col_delta_vec<16>``,
+#: ``col_delta_vec<64>``, the scalar fallback for 48) that no test could run and no row could call. A width is added back the day a row
+#: needs it, together with the test that drives it; the kernel's templates are general, so that is an edit of this tuple.
+HEAD_DIMS = (32,)
 #: Queries (and keys) a CTA owns: the kernel's tiles. L must be a multiple of this.
 QUERY_TILE = 64
 
@@ -37,19 +41,40 @@ QUERY_TILE = 64
 #: key tile. Measured, not guessed -- `docs/h100/msa_attention.md` carries the sweeps. ``BN_DQ`` is separate from ``BN_B`` because the
 #: first sweep moved them together and so could not say which kernel wanted which.
 NW, BN_F, BN_B, BN_DQ = 4, 64, 32, 32
+#: CTAs a multiprocessor must be able to hold (``__launch_bounds__``'s second argument): a FLOOR on residency that the register allocator
+#: enforces, not a cap. These kernels are latency bound (24 % of their memory roofline, 45 % of their compute one), so what they want is
+#: work in flight. Swept on the timeline of the real call, 4 is worth 147 us over 2 across the four kernels; 3 changes nothing and 6 is
+#: past the cliff. ``cuobjdump -res-usage`` on the builds says what the knob actually did (registers a thread / spill bytes):
+#:
+#:     COL_OCC      col_fwd      col_dkv       col_dq
+#:           2      121 / 0      150 / 0      115 / 0
+#:           4      123 / 0      128 / 0      109 / 0
+#:           6      80 / 64     80 / 104      80 / 16
+#:
+#: At 6 the allocator is squeezed to 80 registers and SPILLS, which is dK/dV going to 644 us. At 4 nothing spills and dK/dV drops from
+#: 150 registers to 128, taking it from three resident CTAs an SM to four (65536 registers / (128 threads x REG)).
+#:
+#: The honest verdict on this knob is SMALL, and it is the graph-timed module cell that says so, not the trace. The sweep credited the
+#: forward with 341 -> 227 us, which would have been worth ~110 us to every eval cell; re-running the gate on COL_OCC 4 moved those cells
+#: by nothing at all (512 eval 1.425 ms against 1.424 at COL_OCC 2, 256 eval 0.662 against 0.662). So that 227 us was an artefact of a
+#: sweep that rebuilt the extension between measurements, and the forward did not get faster. What survives is one cell: 512-row train,
+#: 4.473 -> 4.439 ms, just outside its spread. 4 is kept because it costs nothing and spills nothing, not because it won anything.
+#:
+#: The standing lesson, now paid for twice: a per-kernel CUPTI trace LOCATES a cost, and only the graph-timed module cell CREDITS a fix.
+OCC = 4
 
 
 @functools.lru_cache(maxsize=None)
-def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0, bn_dq: int = 0):
+def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0, bn_dq: int = 0, occ: int = 0):
     from pathlib import Path
 
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     nw, bn_f, bn_b = nw or NW, bn_f or BN_F, bn_b or BN_B
-    bn_dq = bn_dq or BN_DQ
+    bn_dq, occ = bn_dq or BN_DQ, occ or OCC
     ensure_cuda_home()
     return load_extension(
-        name=f"msacol_sm90_d{d_head}_w{nw}_f{bn_f}_b{bn_b}_q{bn_dq}",
+        name=f"msacol_sm90_d{d_head}_w{nw}_f{bn_f}_b{bn_b}_q{bn_dq}_o{occ}",
         sources=[str(Path(__file__).parent / "col_attn_sm90.cu")],
         extra_cuda_cflags=[
             *host_flags(),
@@ -65,6 +90,7 @@ def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0, bn_dq: int = 0)
             f"-DCOL_BN_F={bn_f}",
             f"-DCOL_BN_B={bn_b}",
             f"-DCOL_BN_DQ={bn_dq}",
+            f"-DCOL_OCC={occ}",
         ],
         extra_cflags=["-std=c++17"],
         verbose=False,
