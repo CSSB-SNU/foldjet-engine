@@ -54,9 +54,9 @@ def _build(suffix: str, gencode: str):
 #: loads the current card's
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
-#: Extra widths (Mol-1: c_m 192, pair 320 / 448), A100 inference only (bf16 activations, no gradient): the LayerNorm row pass of
-#: ``transition_xw_sm80.cu`` (a chunk count per row that is not a power of two), then the wide extension's dual GEMM + SwiGLU and its
-#: squeeze on the 64-column tiles (``_tiles``). Not built for the RTX 5090.
+#: Extra widths (Mol-1: c_m 192, pair 320 / 448), A100 only (bf16 activations; forward and backward): the LayerNorm row passes of
+#: ``transition_xw_sm80.cu`` (a chunk count per row that is not a power of two: ``ln_fwd_xw`` / ``ln_bwd_xw``), around the wide extension's
+#: dual GEMM + SwiGLU, its gate backward, its squeeze on the 64-column tiles (``_tiles``) and the cuBLAS GEMMs. Not built for the RTX 5090.
 XWIDTHS = (192, 320, 448)
 
 
@@ -85,11 +85,18 @@ def xw_supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
 
 
 def _ln_fwd(ext, x, gamma, beta, eps, save):
-    """(xn, stats) of the chain's LayerNorm: the wide extension's row pass, the extra widths' (no statistics: inference only)."""
+    """(xn, stats) of the chain's LayerNorm: the wide extension's row pass, or at the extra widths ``transition_xw_sm80``'s."""
     if x.shape[1] in XWIDTHS:
-        assert not save, "the extra Transition widths are inference only"
-        return _ext_xw().ln_fwd_xw(x, gamma, beta, eps), torch.empty((0, 2), dtype=torch.float32, device=x.device)
+        xn, stats = _ext_xw().ln_fwd_xw(x, gamma, beta, eps, save)
+        return xn, stats
     return ext.ln_fwd(x, gamma, beta, eps, save)
+
+
+def _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt):
+    """(dx, dgamma, dbeta) of the chain's LayerNorm backward: the wide extension's, or at the extra widths ``transition_xw_sm80``'s."""
+    if x.shape[1] in XWIDTHS:
+        return _ext_xw().ln_bwd_xw(dxn, x, stats, gamma, dy, gdt)
+    return ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
 
 
 @torch.compiler.assume_constant_result
@@ -332,6 +339,23 @@ def _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual):
     return hid
 
 
+#: A100 inference at the extra widths: the LayerNorm folded into the dual GEMM (``transition_xw_sm80.cu``'s ``ln_stats_xw`` +
+#: ``dual_swiglu_ln_xw``, the RTX 5090 fold of ``_dual_ln`` built for the A100), so xn is never written or re-read. ``XW_FOLD_WIDTHS``: the
+#: widths that take it (measured: docs page / version history).
+XW_FOLD_WIDTHS: tuple[int, ...] = (192, 320, 448)
+XW_FOLD_MIN_ROWS = 0
+
+
+def _xw_fold(m: int, d: int, x: torch.Tensor) -> bool:
+    return d in XW_FOLD_WIDTHS and m >= XW_FOLD_MIN_ROWS and not is_sm120(x.device) and not torch.is_grad_enabled()
+
+
+def _xw_dual_ln(x, gamma, beta, wa, wb, eps, dual):
+    wa_, wb_, cs, bias = _ln_fold(gamma, beta, wa, wb)
+    xe = _ext_xw()
+    return xe.dual_swiglu_ln_xw(x, xe.ln_stats_xw(x, eps), cs, bias, wa_, wb_, dual)
+
+
 def _gate_tile(m: int, d: int, h: int, sm120: bool) -> int:
     """Tile config of ``gate_bwd`` (the dual GEMM with the SwiGLU backward): the forward's dual config of ``_tiles`` (A100), config 13 at few rows on the RTX 5090."""
     if sm120 and m <= SM120_SMALL_ROWS:
@@ -522,6 +546,15 @@ def _fwd_launch(
             # the training forward takes the 128-row tiles as well (interleaved A-B-A-B vs Triton, train D 256 .. 512 at 65 k .. 590 k rows: 18
             # -> 35 of 42 cells <= 1.00; same bits)
         )
+    if ln and not save and _xw_fold(m, d, x):
+        hid = _xw_dual_ln(x, gamma, beta, wa, wb, eps, dual)
+        return (
+            _squeeze(ext, hid, ws, x, ln, res),
+            x.new_empty((0,)),
+            torch.empty((0, 2), dtype=torch.float32, device=x.device),
+            x.new_empty((0,)),
+            x.new_empty((0,)),
+        )
     if ln and not save and _fused_ln(m, d, dual, x):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
@@ -584,7 +617,9 @@ def forward_into(
     dual, res = (_tiles_sm120 if is_sm120(x.device) else _tiles)(
         m, d, wa.shape[0]
     )  # the RTX 5090 takes its own tile table (the A100 one is 20-30 % slower there)
-    if _fused_ln(m, d, dual, x):
+    if _xw_fold(m, d, x):
+        hid = _xw_dual_ln(x, gamma, beta, wa, wb, eps, dual)
+    elif _fused_ln(m, d, dual, x):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
     else:
@@ -654,7 +689,7 @@ def _bwd_launch(
     wab = _wab(wa, wb)  # [2H, D]
     if ln:
         dxn = _dxn_gemm(dab, wab)  # [M, D] bf16 or f32
-        dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+        dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
     else:
         dx = torch.mm(dab, wab)
         dgam, dbeta = (
@@ -708,7 +743,7 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
         with torch.cuda.stream(side):
             side.wait_event(ready)
             dxn = _dxn_gemm(dab, _wab(wa, wb))
-            dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+            dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
         dwab = mm_w(dab.t(), xn)  # [2H, D] = [dWa; dWb]
         main.wait_stream(side)
         for t in (dws, dx, dgam, dbeta):
@@ -720,7 +755,7 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
         side.wait_event(ready)
         dwab = mm_w(dab.t(), xn)  # [2H, D] = [dWa; dWb]
     dxn = _dxn_gemm(dab, _wab(wa, wb))  # [M, D] bf16 or f32
-    dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+    dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
     main.wait_stream(side)
     # the side stream's outputs are used (and freed) on the main stream, its operands were read on the side stream
     for t in (dws, dwab):
@@ -759,7 +794,7 @@ def _bwd_dx(
     wab = _wab(wa, wb)
     if not ln:
         return torch.mm(dab, wab)
-    dx, _, _ = ext.ln_bwd(_dxn_gemm(dab, wab), x, stats, _f32(gamma, False), dy, gamma.dtype)
+    dx, _, _ = _ln_bwd(ext, _dxn_gemm(dab, wab), x, stats, _f32(gamma, False), dy, gamma.dtype)
     return dx
 
 

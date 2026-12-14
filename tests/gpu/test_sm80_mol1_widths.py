@@ -1,7 +1,7 @@
 """A100 (sm_80) inference at the Mol-1 widths: Transition D 192 / 320 / 448 (``fused_wide_sm80.XWIDTHS``: the LayerNorm row pass of
 ``transition_xw_sm80.cu``, the wide chain's dual GEMM and its 64-column squeeze) and OuterProductMean d_msa 192 / d_pair 448
 (``sm80/ops_x.cu``), with and without a mask and ``count_offset``, against the float64 reference (at least as accurate as the pytorch
-backend, or within the fixed bf16 standard 8e-3); a gradient is refused with a reason."""
+backend, or within the fixed bf16 standard 8e-3); Transition training at these widths; an OPM gradient is refused with a reason."""
 
 from __future__ import annotations
 
@@ -58,14 +58,34 @@ def test_transition_xw_inference(d: int, shape: tuple[int, int]) -> None:
 
 
 @pytest.mark.skipif(not _a100(), reason="A100 (sm_80)")
-def test_transition_xw_gradient_refused() -> None:
-    m = _master(Transition(d_hidden=448, n=4)).train()
-    m.set_backend("cuda")
-    x = torch.randn(64, 64, 448, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        why = m.unsupported(x)
-    assert isinstance(why, str) and "inference only" in why
+@pytest.mark.parametrize(("d", "shape"), [(448, (160, 160)), (320, (130, 130)), (192, (128, 96))])
+def test_transition_xw_training(d: int, shape: tuple[int, int]) -> None:
+    """Forward + backward at the extra widths: the output and every gradient (x and the parameters, fp32 masters) vs the float64 reference."""
+    m = _master(Transition(d_hidden=d, n=4)).train()
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    x = torch.randn(*shape, d, device="cuda", generator=gen).bfloat16()
+    gout = torch.randn(*shape, d, device="cuda", generator=gen).bfloat16()
 
+    def run(mod, xin, cast):
+        mod.zero_grad(set_to_none=True)
+        xi = xin.detach().clone().requires_grad_(True)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cast):
+            y = mod(xi)
+        y.backward(gout.to(y.dtype))
+        return [y.detach().double(), xi.grad.double()] + [p.grad.double() for p in mod.parameters()]
+
+    gold_m = copy.deepcopy(m).double()
+    gold_m.set_backend("pytorch")
+    gold = run(gold_m, x.double(), False)
+    out = {}
+    for be in ("pytorch", "cuda"):
+        m.set_backend(be)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            assert m.unsupported(x.requires_grad_(True)) is None
+        out[be] = run(m, x, True)
+    for g, a, r in zip(gold, out["cuda"], out["pytorch"], strict=True):
+        assert bool(torch.isfinite(a).all())
+        assert _err(a, g) <= max(_err(r, g), FIXED), (_err(a, g), _err(r, g))
 
 @pytest.mark.skipif(not _a100(), reason="A100 (sm_80)")
 @pytest.mark.parametrize("count_offset", [None, 1e-3])

@@ -316,8 +316,8 @@ def prebuild(target, rows):
         # parameters, the AF3 bf16 model) reaches it at 256-row multiples from FUSED_MIN_ROWS
         if half.get((128, 4)):
             yield fused_sm80._ext
-        # the extra widths (D 192 / 320 / 448, bf16 eval): their LayerNorm row pass and the wide extension's dual GEMM / squeeze
-        xw = any("eval" in v for (d, _n), v in half.items() if d in fused_wide_sm80.XWIDTHS)
+        # the extra widths (D 192 / 320 / 448, bf16 eval and train): their LayerNorm row passes and the wide extension (dual GEMM, squeeze, gate backward)
+        xw = any(v for (d, _n), v in half.items() if d in fused_wide_sm80.XWIDTHS)
         if xw:
             yield fused_wide_sm80._ext_xw
         if served or f32 or xw:

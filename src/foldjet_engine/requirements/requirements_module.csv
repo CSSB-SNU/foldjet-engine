@@ -306,3 +306,18 @@ PairformerBlock,chai1,token_pair,128|256|384|512|640|768,,d_pair=256;d_hidden_tr
 LigandMPNN,,protein_node,128|256|512|1024|2048|4096,,node_width=128;edge_width=128;hidden_width=128;k_neighbors=32;atom_context_num=25|16;encoder_depth=3;decoder_depth=3,dropout=0.1,master,eval|train,1,1,engine (released dauparas/LigandMPNN ligandmpnn_v_32_*_{25 16} weights; the teacher-forced scoring path)
 Transition,,token_pair,128|256|384|512|640|768,,d_hidden=512;n=2,,float32|master,train,,1,FoldForge intellifold2
 Transition,,token_pair,128|256|384|512|640|768,,d_hidden=512;n=4,,master,train,,1,FoldForge intellifold2
+LayerNorm,,token_pair,128|256|384|512|640|768,,normalized_shape=320,bias=False|True;elementwise_affine=True,float32|master,train,,1,FoldJet mol1 (pair 320: the 40 Pairformer blocks; training)
+LayerNorm,,token_pair,128|256|384|512|640|768,,normalized_shape=448,bias=False|True;elementwise_affine=True,float32|master,train,,1,FoldJet mol1 (resident pair 448; training)
+LayerNorm,,token_single,128|256|384|512|640|768,,normalized_shape=512,bias=False|True;elementwise_affine=True,float32|master,train,,1,FoldJet opendde-v2 (c_s = 512: the single norms; training)
+LayerNorm,,msa_token,128|256|384|512|640|768,1024,normalized_shape=192,bias=False|True;elementwise_affine=True,float32|master,train,,1,FoldJet mol1 (c_m = 192: the MSA norms; training)
+Transition,,token_pair,128|256|384|512|640|768,,d_hidden=320;n=4,,master,train,,1,FoldJet mol1 (pair 320: the 40 Pairformer blocks' pair transition; training)
+Transition,,token_pair,128|256|384|512|640|768,,d_hidden=448;n=4,,master,train,,1,FoldJet mol1 (resident pair 448: pair transition; training)
+Transition,,token_single,128|256|384|512|640|768,,d_hidden=512;n=4,,master,train,,1,FoldJet opendde-v2 (c_s = 512: single transition; training)
+Transition,,msa_token,128|256|384|512|640|768,1024,d_hidden=192;n=4,,master,train,,1,FoldJet mol1 (c_m = 192: MSA transition; training)
+OuterProductMean,,msa_token,128|256|384|512|640|768,1024,d_msa=128;d_pair=512;d_hidden=32,normalize_before_proj=False,master,train,,1,FoldJet opendde-v2 (c_m = 128 -> c_z = 512; training)
+OuterProductMean,,msa_token,128|256|384|512|640|768,1024,d_msa=192;d_pair=448;d_hidden=32,normalize_before_proj=False,master,train,,1,FoldJet mol1 (c_m = 192 -> pair 448; training)
+OuterProductMean,,msa_token,128|256|384|512|640|768,1024,d_msa=128;d_pair=512;d_hidden=32,normalize_before_proj=False;count_offset=0.001,master,train,,1,FoldJet R2 opendde-v2 (OPM_COUNT_OFFSET = 1e-3; training)
+OuterProductMean,,msa_token,128|256|384|512|640|768,1024,d_msa=192;d_pair=448;d_hidden=32,normalize_before_proj=False;count_offset=0.001,master,train,,1,FoldJet R2 mol1 (OPM_COUNT_OFFSET = 1e-3; training)
+TriangleAttention,protenix,token_pair,128|256|384|512|640|768,,d_pair=320;n_head=10,starting=False|True;p_drop=0.25,master,train,,1,FoldJet mol1 (pair 320: the 40 Pairformer blocks; training)
+TriangleAttention,protenix,token_pair,128|256|384|512|640|768,,d_pair=448;n_head=14,starting=False|True;p_drop=0.25,master,train,,1,FoldJet mol1 (pair 448: the confidence head; training)
+TriangleAttention,opendde,token_pair,128|256|384|512|640|768,,d_pair=512;n_head=16,starting=False|True;p_drop=0.25,master,train,,1,FoldJet opendde-v2 (c_z = 512; training)

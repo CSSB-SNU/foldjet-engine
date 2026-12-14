@@ -87,6 +87,30 @@ def ext_x():
     )
 
 
+@functools.lru_cache(maxsize=1)
+def ext_x_sm90():
+    """The H100 (sm_90a) build of the same ``sm80/ops_x.cu`` (mma.sync kernels; ``integrations/opm_x_h100.py`` runs it at d_msa 192 /
+    d_pair 448, where the sm_90a OuterProductMean kernels have no build)."""
+    ensure_cuda_home()
+    return load_extension(
+        name="opm_x_sm90",
+        sources=[str(_dir / "ops_x.cu")],
+        extra_include_paths=[str(_dir)],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-O3",
+            "-std=c++17",
+            "-lineinfo",
+            *gencodes("90a"),
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
 def extra(d_msa: int, d_hidden: int, d_pair: int) -> bool:
     """The shape needs the extra widths' extension (A100 inference only)."""
     return d_hidden == CH and (d_msa in X_MSA or d_pair in X_PAIR) and d_msa in D_MSA + X_MSA and d_pair in D_PAIR + X_PAIR
@@ -126,7 +150,7 @@ def prologue(
     if m.shape[-1] in X_MSA:  # d_msa 192 (A100 inference): ops_x.cu
         assert not save_stats, "the extra OuterProductMean widths are inference only"
         v = X_PROLOGUE_VARIANT if X_PROLOGUE_VARIANT is not None else 0
-        ext_x().prologue_x(
+        _x().prologue_x(
             m,
             _none(m, torch.uint8) if mask is None else mask,
             lnw,
@@ -181,7 +205,7 @@ def epilogue(
         # variant 2 (64 pairs x all 448 channels, 8 warps): A100, L 256 / 512 / 1024, CUDA graph: 1.02 / 3.96 / 15.8 ms vs 1.05 / 4.26 / 16.8
         # (variant 0, 7 column tiles of 64) and 1.06 / 4.27 / 16.9 (variant 1, 128 pairs, 16 warps); the same bits
         v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else 2
-        ext_x().epilogue_x(
+        _x().epilogue_x(
             o,
             _none(o, torch.float32) if norm is None else norm,
             norm_const,
@@ -391,3 +415,8 @@ def epilogue_rows(
         )
         del o
     return out
+
+
+def _x():
+    """The extra widths' extension of the current card: the H100 build (capability 9.0) or the A100 one."""
+    return ext_x_sm90() if torch.cuda.get_device_capability() == (9, 0) else ext_x()
