@@ -243,7 +243,18 @@ class _MSAAttentionCore(torch.autograd.Function):
 
 
 def attention(q, k, v, bias, kmask, n_head: int, d_head: int) -> torch.Tensor:
-    """The core on ``[A, L, n_head, d_head]`` bf16 operands (see :class:`_MSAAttentionCore`)."""
+    """The core on ``[A, L, n_head, d_head]`` bf16 operands (see :class:`_MSAAttentionCore`).
+
+    With NO bias and ``column.ENABLED``, the call goes to the column attention's own kernel (:mod:`.column`) when that kernel serves
+    the shape: the pair-bias core below is built for long sequences and few rows, and loses this shape to a portable Triton core
+    (``docs/h100/msa_attention.md``, "Where the column attention stands"). ``ENABLED`` is OFF until that kernel's module-level accuracy
+    and speed are measured and landed, so the default path is the one every measured cell was taken on.
+    """
+    if bias is None:
+        from . import column
+
+        if column.ENABLED and column.refusal(q, rows=q.shape[0], length=q.shape[1], n_head=n_head, d_head=d_head) is None:
+            return column.attention(q, k, v, kmask)
     pad = padded_head(d_head)
     if pad is None:
         raise ValueError(f"head width {d_head}: outside the sm_90a core")

@@ -1209,6 +1209,19 @@ class _AF2MSAAttentionBase(BackendModule, MasterWeights):
                 bias = F.pad(bias, (0, Kp - K, 0, Kp - K))
         query, key, value = (proj(x).view(B, R, Kp, H, D) for proj in (self.to_query, self.to_key, self.to_value))
 
+        if bias is None:
+            # No bias, no reason to take the samples one at a time: the column kernel's row axis is just "independent attentions", so
+            # B and R fold into it and the call is ONE, on views. Indexing a sample out (``query[b]``) would cost its gradient a zero
+            # tensor of the whole operand and a scatter into it, three times -- which is what put this path behind `triton` at the
+            # module level while its core was ahead of Triton's at every depth.
+            from foldjet_engine.kernels.msa_attention.cuda import column
+
+            if column.ENABLED and column.refusal(x, rows=B * R, length=Kp, n_head=H, d_head=D) is None:
+                km = None if mask is None else h100.key_bias(mask.reshape(B * R, Kp), B * R, Kp, x.device)
+                flat = column.attention(*(t.reshape(B * R, Kp, H, D) for t in (query, key, value)), km)
+                out = self.to_out(sigmoid_gate(self.to_gate(x), flat.reshape(B, R, Kp, H * D)))
+                return out[:, :, :K] if Kp != K else out
+
         def one(b):
             km = h100.key_bias(None if mask is None else mask[b], R, Kp, x.device)
             return h100.attention(query[b], key[b], value[b], None if bias is None else bias[b], km, H, D)
