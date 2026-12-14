@@ -103,7 +103,7 @@ def _training_default_shape(s: int, n: int) -> bool:
     NATIVE_ANY_SHAPE, every shape the refusal admits (N % 128 == 0, N <= 1024, S even)."""
     if s in (1024, 2048, 4096) and n in (384, 768):
         return True
-    return NATIVE_ANY_SHAPE and s > 0 and s % 2 == 0 and 0 < n <= 1024 and n % 128 == 0
+    return NATIVE_ANY_SHAPE and s > 0 and s % 2 == 0 and 0 < n <= 1024 and n % 64 == 0
 
 
 #: The CUDA pair backward (`pair_bwd3`) only at the six qualified shapes: its dgamma_z / dWb differ from the Triton kernel's by a few 1e-3
@@ -219,8 +219,8 @@ def refusal(
                 f"d_pair {d_pair}: the pair side is pwa_wide's sm_90a kernels (N <= {_wide.NMAX} in training, {_wide.NMAX_INFER} in inference), "
                 f"got N={n} on sm_{cap[0]}{cap[1]}, grad {torch.is_grad_enabled()}"
             )
-        if n % 128 or s % 2:
-            return f"N must be a multiple of 128 and S even, got N={n}, S={s}"
+        if n % (64 if cap == (9, 0) else 128) or s % 2:  # H100: the MSA-side kernels take 64-row tiles (an odd 64-multiple has one idle half-tile)
+            return f"N must be a multiple of {64 if cap == (9, 0) else 128} and S even, got N={n}, S={s}"
         if cap == (10, 0) and (s % 128 or n > 1024):  # ln_vg / dv_bwd tiles are 128 MSA rows; pair_fwd holds a row of N
             return f"the sm_100a kernels need S a multiple of 128 and N <= 1024, got N={n}, S={s}"
         return None
