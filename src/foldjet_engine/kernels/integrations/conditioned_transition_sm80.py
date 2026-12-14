@@ -26,6 +26,7 @@ from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge
 from foldjet_engine.kernels.integrations.adaln_sm80 import (
     WIDTHS,
+    cond_width_ok,
     Branch,
     _mm,
     _mm_op,
@@ -74,7 +75,7 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
     casts x / cond / the weights to, ``grad`` its ``needs_backward``."""
     if not x.is_cuda or not cond.is_cuda or compute_dtype not in (BF, torch.float32):
         return False
-    if x.shape[-1] not in WIDTHS or cond.shape[-1] not in WIDTHS or x.numel() == 0:
+    if x.shape[-1] not in WIDTHS or not cond_width_ok(x, cond, grad) or x.numel() == 0:
         return False
     ada = module.ada_ln_in
     # IdentityAdaptiveLayerNorm (Chai-1): (1 + W_s c) LN(x) + W_b c on the raw conditioning, bias-free; the generic row passes + cuBLAS (no

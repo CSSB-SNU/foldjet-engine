@@ -562,7 +562,8 @@ class TokenDiTProtenix(BackendModule):
     # H100: no gradient -> kernels/integrations/token_dit (the fused inference block: hoisted pair bias, CUDA rows, cuBLAS, the sm_90a
     # gated attention core); a gradient -> kernels/integrations/token_dit_train (one autograd Function, forward + backward on CUDA rows,
     # cuBLAS and the sm_90a cores). Range = the two gates: bf16 / fp32, [A, 1, L, 768] (B > 1 trunk_seeds: bf16 inference only, one
-    # pair per trunk_seed, the key mask expanded over B), 16 heads x 48, cond 384 or 768, pair 128 / 256 / 512 (the fused blocks' row
+    # pair per trunk_seed, the key mask expanded over B), 16 heads x 48, cond 384 or 768, pair 128 / 256 / 512 (inference also cond 512 and
+    # pair 448: kernels/conditioned_transition/cuda/token_dit_wide.cu) (the fused blocks' row
     # kernels and weight packs are built per cond / pair width), transition n = 2, LayerNorm eps 1e-5,
     # a key mask shared by the samples; inference L a multiple of 128, training any L (padded to 128).
     def _apply(self, fn, *args, **kwargs):
@@ -614,7 +615,7 @@ class TokenDiTProtenix(BackendModule):
             return "infer", km
         return None, (
             "inference: outside the fused H100 inference block's range (bf16 / fp32, [A, 1, L, d] with L a multiple of 128 and "
-            "heads x head width 16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 or 768, pair 128 / 256 / 512, n = 2, eps 1e-5)"
+            "heads x head width 16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 / 512 / 768, pair 128 / 256 / 448 / 512, n = 2, eps 1e-5)"
         )
 
     def _supports_cuda(self, single, cond, pair, mask=None, *, compute_dtype=None, extra_pair_bias=None) -> str | None:
