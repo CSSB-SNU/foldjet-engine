@@ -62,19 +62,30 @@ NW, BN_F, BN_B, BN_DQ = 4, 64, 32, 32
 #:
 #: The standing lesson, now paid for twice: a per-kernel CUPTI trace LOCATES a cost, and only the graph-timed module cell CREDITS a fix.
 OCC = 4
+#: Issue the forward's two GEMMs as sm_90a warpgroup MMA (``wgmma``) instead of per-warp ``mma.sync``. The layout it needs (64-byte pitch,
+#: 64-byte swizzle, descriptor k-steps, which operand is transposed) was read out of Triton's own compiled kernel for this op rather than
+#: guessed -- ``docs/h100/msa_attention.md`` carries the decode.
+#:
+#: 1, not 0, because it is MEASURED (job 81026): identical to the ``mma.sync`` build against fp64 (rms 1.662e-03, 1.00x the bf16
+#: input-rounding floor, to the printed digit) and faster on the graph-timed eval cells -- 512 rows 1.424 -> 1.360 ms, 256 rows 0.663 ->
+#: 0.652, 128 rows unchanged. The ``mma.sync`` path stays in the file as the fallback and as the reference the next port is judged
+#: against; ``WGMMA = 0`` selects it. The wgmma build serves ``COL_HD`` 32 with the 64-key forward tile only -- any other tile fails the
+#: kernel's ``static_assert`` at build time, loudly, rather than computing something wrong.
+WGMMA = 1
 
 
 @functools.lru_cache(maxsize=None)
-def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0, bn_dq: int = 0, occ: int = 0):
+def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0, bn_dq: int = 0, occ: int = 0, wgmma: int = -1):
     from pathlib import Path
 
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     nw, bn_f, bn_b = nw or NW, bn_f or BN_F, bn_b or BN_B
     bn_dq, occ = bn_dq or BN_DQ, occ or OCC
+    wgmma = WGMMA if wgmma < 0 else wgmma
     ensure_cuda_home()
     return load_extension(
-        name=f"msacol_sm90_d{d_head}_w{nw}_f{bn_f}_b{bn_b}_q{bn_dq}_o{occ}",
+        name=f"msacol_sm90_d{d_head}_w{nw}_f{bn_f}_b{bn_b}_q{bn_dq}_o{occ}_g{wgmma}",
         sources=[str(Path(__file__).parent / "col_attn_sm90.cu")],
         extra_cuda_cflags=[
             *host_flags(),
@@ -91,6 +102,7 @@ def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0, bn_dq: int = 0,
             f"-DCOL_BN_B={bn_b}",
             f"-DCOL_BN_DQ={bn_dq}",
             f"-DCOL_OCC={occ}",
+            f"-DCOL_WGMMA={wgmma}",
         ],
         extra_cflags=["-std=c++17"],
         verbose=False,

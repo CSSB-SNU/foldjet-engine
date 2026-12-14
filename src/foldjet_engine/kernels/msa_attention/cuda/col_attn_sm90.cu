@@ -96,6 +96,120 @@ DEVI float quad_sum(float v) {
   return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
+// ------------------------------------------------------------------------------------------------ wgmma (sm_90a warpgroup MMA)
+// Why this path exists: Triton's kernel for this exact op was dumped (docs/h100/msa_attention.md, "What the competitor does") and it runs
+// the SAME tile, the same 128 threads and the same cp.async data path as this file -- and issues `wgmma.mma_async` exclusively, no
+// `mma.sync` at all, at 95 registers a thread and 20.5 KB of shared memory against this kernel's 121-123 and ~37 KB. The gain wgmma
+// brings here is NOT throughput (neither kernel is anywhere near its tensor-core ceiling): it is that the B operand is read straight out
+// of shared memory through a descriptor, so the registers `ldmatrix` needs to stage it, and the padded pitch it needs to avoid bank
+// conflicts, both go away. That is the residency a `__launch_bounds__` hint could not buy (COL_OCC's sweep: the allocator simply spilled).
+//
+// A stays in REGISTERS, in exactly the fragment layout `ldmatrix.x4` already produces -- wgmma's A-from-registers layout for m64nNk16 is
+// the m16n8k16 A fragment tiled over the warpgroup's four warps, which is this kernel's existing "warp owns 16 rows" mapping. So the Q
+// staging, the online softmax and the epilogue are untouched; only the B side and the issue change.
+struct Desc {
+  uint64_t v;
+};
+
+// The descriptor layout is NOT guessed. It is read out of Triton's own compiled kernel for this op, which is in
+// ~/.triton/cache/<hash>/_fwd_kernel.ptx on this machine; the decode is in docs/h100/msa_attention.md. What its PTX does:
+//
+//   bfe.u32 %r159, %r157, 4, 14          -> start address = (smem >> 4), 14 bits, in bits 0-13
+//   or.b64  %rd33, %rd46, 0x8000002000000000
+//            bit 63 set, bit 62 clear    -> swizzle field (bits 62-63) = 2 = 64-BYTE SWIZZLE
+//            bit 37 set                  -> stride byte offset >> 4 = 32, i.e. SBO = 512 B = 8 rows x 64 B
+//            bits 16-29 zero             -> leading byte offset = 0
+//   add.s64 %rd35, %rd46, <same + 2>     -> the next k = 16 step just adds 2 to the start field, i.e. +32 bytes
+//
+// So the tile is [rows][32] bf16 with a pitch of exactly 64 BYTES -- no padding, unlike this file's ldmatrix Tile<HD> -- held in
+// 64-byte-swizzled order, and a k-step walks the descriptor's base forward by 32 B.
+DEVI Desc make_desc_sw64(uint32_t addr) {
+  uint64_t d = (uint64_t)((addr >> 4) & 0x3FFFu);
+  d |= ((uint64_t)(512u >> 4)) << 32;  // SBO = 512 B
+  d |= (uint64_t)2 << 62;              // 64-byte swizzle
+  return Desc{d};
+}
+// One k = 16 step is an increment of the START field, and how big depends on which axis the contraction runs along. Both values are read
+// off Triton's PTX rather than reasoned about:
+//   Q, K (contraction over CHANNELS, trans 0): the descriptors step by +2  -> 32 bytes, 16 bf16 along a row.
+//     `add.s64 %rd35, %rd46, <base + 2>`
+//   V    (contraction over KEYS,     trans_b 1): the descriptors step by +64 -> 1024 bytes, 16 rows x 64 B.
+//     `%rd38 = base`, `%rd39 = base + 64`, `%rd40 = base + 128`, `%rd41 = base + 192`
+DEVI Desc desc_add(Desc d, int units) { return Desc{d.v + (uint64_t)units}; }
+[[maybe_unused]] constexpr int DESC_K_CHAN = 2;  // a k-step when the contraction is the channel axis
+[[maybe_unused]] constexpr int DESC_K_ROW = 64;  // a k-step when the contraction is the row (key) axis, for a 64-byte pitch
+
+// The 64-byte swizzle Triton writes with, decoded from the same PTX (%r2 is the thread id, 128 of them, 16 B a thread):
+//
+//   %r51 = tid << 4 ; %r52 = %r51 & 2032      -> linear byte offset inside a 2048 B block (32 rows x 64 B)
+//   %r9  = tid & 24 ; %r53 = %r9 << 1         -> ((tid >> 3) & 3) * 16
+//   %r10 = %r52 ^ %r53                        -> the granule index is XORed
+//
+// With tid = 4 r + g (row r, 16-byte granule g in [0, 4)), tid >> 3 = r >> 1, so the rule is simply:
+//
+//     physical granule = g ^ ((r >> 1) & 3)
+//
+// which is what makes the 8 rows of a core matrix land in 8 different bank groups without any padding.
+template <int HD>
+struct TileSw {
+  static constexpr int HG = HD / 8;        // 16-byte granules a row
+  static constexpr int PITCH = HD * 2;     // bytes: NO padding, the descriptor cannot express any
+  static DEVI uint32_t off(uint32_t row, uint32_t g) { return row * PITCH + ((g ^ ((row >> 1) & 3)) * 16); }
+};
+
+DEVI void wg_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+DEVI void wg_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+template <int N>
+DEVI void wg_wait() {
+  asm volatile("wgmma.wait_group.sync.aligned %0;\n" ::"n"(N) : "memory");
+}
+// Everything a warpgroup wrote to shared memory before its wgmma reads it needs this between the write and the fence.
+DEVI void wg_fence_operand() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
+
+// D = A B + (SCALE_D ? D : 0), A from registers (4 x b16x2 a thread), B from a shared-memory descriptor, n = 32, k = 16.
+// TRANS_B selects whether the descriptor's tile is read K-major or N-major. Both flags are template parameters, not runtime values: the
+// instruction wants them as immediates, and making SCALE_D one removes the predicate register a runtime flag would need.
+//
+// Operand numbering, because getting it wrong here is silent: %0-%15 are the accumulators (in AND out), %16-%19 the A fragment,
+// %20 the descriptor. imm-scale-a and imm-scale-b are literal 1; there is no imm-trans-a in the A-from-registers form.
+template <int TRANS_B, int SCALE_D>
+DEVI void wgmma_m64n32k16_rs(float (&d)[16], const uint32_t (&a)[4], Desc b) {
+  asm volatile("{\n"
+               ".reg .pred p;\n"
+               "setp.ne.b32 p, %21, 0;\n"
+               "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, "
+               "{%16,%17,%18,%19}, %20, p, 1, 1, %22;\n"
+               "}\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]),
+                 "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b.v), "n"(SCALE_D), "n"(TRANS_B));
+}
+
+// D = A B + (SCALE_D ? D : 0) with BOTH operands from shared-memory descriptors, n = 64, k = 16 -> 32 accumulators a thread.
+// This is the form Triton uses for S = Q K^T (its PTX: `..., %rd32, %rd33, 0, 1, 1, 0, 0`), with trans_a = trans_b = 0.
+//
+// Why both operands are k-contiguous with trans 0: wgmma's default wants A as M x K and B as N x K, both with K contiguous. For
+// S = Q K^T the contraction is over channels, and Q is [query][chan] and K is [key][chan] -- both already channel-contiguous, so neither
+// needs a transpose. For O += P V the contraction is over keys while V is [key][chan], i.e. N-contiguous, which is why that one takes
+// trans_b = 1.
+template <int SCALE_D>
+DEVI void wgmma_m64n64k16_ss(float (&d)[32], Desc a, Desc b) {
+  asm volatile("{\n"
+               ".reg .pred p;\n"
+               "setp.ne.b32 p, %34, 0;\n"
+               "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+               "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
+               "%32, %33, p, 1, 1, 0, 0;\n"
+               "}\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]),
+                 "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]),
+                 "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
+                 "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+               : "l"(a.v), "l"(b.v), "n"(SCALE_D));
+}
+
 // How many CTAs a multiprocessor must be able to hold, as a hint to the register allocator. It is not a cap on residency, it is a floor
 // on it: the compiler keeps registers low enough that this many of these CTAs fit. At 2 it may spend ~128 registers a thread, which
 // leaves 8 warps an SM -- 12.5 % occupancy on kernels the roofline says are LATENCY bound (col_dq sits at 24 % of its memory roofline
@@ -103,6 +217,12 @@ DEVI float quad_sum(float v) {
 // stand in the way: col_dq's 26 KB would let eight CTAs sit on an SM's 228 KB.
 #ifndef COL_OCC
 #define COL_OCC 2
+#endif
+
+// Issue the forward's two GEMMs with sm_90a's warpgroup MMA instead of per-warp mma.sync. OFF by default: the mma.sync path is the one
+// every measured cell was taken on, and it stays the fallback for any shape or card the wgmma path does not serve.
+#ifndef COL_WGMMA
+#define COL_WGMMA 0
 #endif
 
 // [rows][HD] bf16 tile: HD / 8 granules of 16 B in a row of an ODD number of granules, so the 8 rows of an ldmatrix matrix fall into 8
@@ -128,6 +248,41 @@ struct FwdCfg {
   static constexpr int STAGE = KV_BYTES + PEN_BYTES;
   static constexpr int SMEM = Q_BYTES + NKV * STAGE;
   static constexpr int NC = 2 * BN * HG;            // K | V chunks of 16 B
+  static constexpr int KVN = (NC + NTHR - 1) / NTHR;
+};
+
+// ------------------------------------------------------------------------------------------------ forward, warpgroup MMA
+// The same op, the same 64 x 64 tile and the same cp.async stream as col_fwd below, with the two GEMMs issued as wgmma. What changes:
+//   * the tiles are TileSw (64-byte pitch, 64-byte swizzle) instead of Tile (80-byte padded pitch), because a descriptor cannot express
+//     padding -- this is also 4 KB a stage less shared memory;
+//   * S = Q K^T takes BOTH operands from shared memory, so the Q fragment registers that ldmatrix needed are gone;
+//   * O += P V keeps A in registers, because P has just been computed there, and `pa` is ALREADY in wgmma's A-from-registers layout
+//     (a[0] = (row, c..c+1), a[1] = (row+8, c..c+1), a[2] = (row, c+8..c+9), a[3] = (row+8, c+8..c+9)) -- the same packing the mma.sync
+//     path builds, unchanged;
+//   * the accumulator fragment of wgmma.m64nNk16 is the m16n8k16 D fragment tiled over the warpgroup's four warps, which is exactly this
+//     kernel's existing "warp owns 16 rows, lane>>2 picks the row, lane&3 picks the column pair" mapping, so the online softmax and the
+//     epilogue are reused verbatim.
+template <int HD_, int BN_, int NKV_>
+struct FwdWgCfg {
+  static constexpr int HD = HD_, BN = BN_, NKV = NKV_;
+  static constexpr int NW = 4, NTHR = 128, BQ = 64;  // one warpgroup, and wgmma's m is 64
+  static constexpr int NT = BN / 8;                  // column groups of S
+  static constexpr int KS = HD / 16;                 // k-steps of S (over channels)
+  static constexpr int KV = BN / 16;                 // k-steps of O (over keys)
+  static constexpr int NO = HD / 8;                  // column groups of O
+  static constexpr int KB = BN / 16;
+  using T = TileSw<HD>;
+  static constexpr int HG = T::HG;
+  static constexpr int Q_BYTES = BQ * T::PITCH;
+  static constexpr int KV_BYTES = 2 * BN * T::PITCH;
+  static constexpr int PEN_BYTES = BN * 4;
+  // The stage is rounded to 1024 B so that every stage's K and V tile starts on the swizzle period. The descriptor has a base-offset
+  // field for starts that do not, but Triton leaves it zero and so does this: it is cheaper to pad 768 bytes a stage than to get that
+  // field wrong. Q_BYTES is already a multiple of 1024.
+  static constexpr int STAGE = ((KV_BYTES + PEN_BYTES + 1023) / 1024) * 1024;
+  //: + 1024 so the kernel can round the dynamic base up to the swizzle period and still have room for the whole ring.
+  static constexpr int SMEM = Q_BYTES + NKV * STAGE + 1024;
+  static constexpr int NC = 2 * BN * HG;
   static constexpr int KVN = (NC + NTHR - 1) / NTHR;
 };
 
@@ -268,6 +423,151 @@ __global__ void __launch_bounds__(G::NTHR, COL_OCC) col_fwd(const FwdParams p) {
       }
   }
   // ---- epilogue
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const float lt = quad_sum(l[hh]);
+    const float inv = lt > 0.f ? 1.f / lt : 1.f;
+    const int query = qt * G::BQ + warp * 16 + (lane >> 2) + 8 * hh;
+    const long long tok = rowtok + query;
+#pragma unroll
+    for (int nt = 0; nt < NO; ++nt)
+      stg32(p.o + tok * p.ld + h * HD + 8 * nt + 2 * (lane & 3), pack_bf16(acc[nt][2 * hh] * inv, acc[nt][2 * hh + 1] * inv));
+    if ((lane & 3) == 0 && p.lse != nullptr)
+      p.lse[((long long)a * p.H + h) * p.L + query] = lt > 0.f ? m[hh] + __log2f(lt) : -1e38f;
+  }
+}
+
+template <class G>
+__global__ void __launch_bounds__(G::NTHR, COL_OCC) col_fwd_wg(const FwdParams p) {
+  constexpr int HD = G::HD, NO = G::NO, NT = G::NT, KS = G::KS, KV = G::KV, HG = G::HG, BN = G::BN, NKV = G::NKV, KB = G::KB;
+  using T = typename G::T;
+  static_assert(HD == 32, "the swizzle here is written for a 64-byte row, i.e. HD 32");
+  static_assert(BN == 64, "S is issued as n = 64, so the key tile is 64");
+  static_assert(G::NTHR == 128, "wgmma is a warpgroup instruction: one CTA is one warpgroup");
+  // One `extern __shared__` array is shared by every kernel in the translation unit, so an __align__ here does not win: the other
+  // kernels declare 16 and 16 is what all of them get (nvcc prints both declarations and takes the first). The swizzle needs the tile
+  // base on a 1024-byte boundary, so it is rounded up HERE and SMEM carries 1024 bytes of slack for the rounding.
+  extern __shared__ __align__(16) uint8_t smem_raw[];
+  const uint32_t sbase = (smem_u32(smem_raw) + 1023u) & ~1023u;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int qt = blockIdx.x, a = blockIdx.y, h = blockIdx.z;
+  const int L = p.L, NJ = L / BN;
+  const long long rowtok = (long long)a * p.ss;
+
+  auto issue = [&](int j) {
+    if (j < NJ) {
+      const uint32_t st = sbase + G::Q_BYTES + (j % NKV) * G::STAGE;
+#pragma unroll
+      for (int it = 0; it < G::KVN; ++it) {
+        const int c = tid + it * G::NTHR;
+        if (G::NC % G::NTHR == 0 || c < G::NC) {
+          const int which = c / (BN * HG), w = c - which * BN * HG, token = w / HG, g = w - token * HG;
+          const __nv_bfloat16* src = (which ? p.v : p.k) + (rowtok + j * BN + token) * p.ld + h * HD + g * 8;
+          cp_async16(st + which * (G::KV_BYTES / 2) + T::off(token, g), src);
+        }
+      }
+      if (p.kpen != nullptr && tid < BN / 4) cp_async16(st + G::KV_BYTES + tid * 16, p.kpen + (long long)a * p.L + j * BN + tid * 4);
+    }
+    cp_async_commit();
+  };
+
+  for (int c = tid; c < G::BQ * HG; c += G::NTHR) {
+    const int token = c / HG, g = c - token * HG;
+    cp_async16(sbase + T::off(token, g), p.q + (rowtok + qt * G::BQ + token) * p.ld + h * HD + g * 8);
+  }
+#pragma unroll
+  for (int j = 0; j < NKV - 1; ++j) issue(j);
+
+  float acc[NO][4], m[2], l[2];
+#pragma unroll
+  for (int i = 0; i < NO; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+  m[0] = m[1] = -INFINITY;
+  l[0] = l[1] = 0.f;
+
+  const Desc dq0 = make_desc_sw64(sbase);  // Q stays put for the whole kernel
+
+  for (int j = 0; j < NJ; ++j) {
+    cp_async_wait<NKV - 2>();
+    __syncthreads();
+    issue(j + NKV - 1);
+    const uint32_t kbase = sbase + G::Q_BYTES + (j % NKV) * G::STAGE, vbase = kbase + G::KV_BYTES / 2;
+
+    // ---- S = Q K^T, both operands straight out of shared memory
+    float sacc[NT][4];
+    wg_fence_operand();  // the cp.async writes become visible to the async proxy wgmma reads through
+    wg_fence();
+    {
+      const Desc dk0 = make_desc_sw64(kbase);
+      float(&s32)[32] = reinterpret_cast<float(&)[32]>(sacc);
+      wgmma_m64n64k16_ss<0>(s32, dq0, dk0);
+#pragma unroll
+      for (int ks = 1; ks < KS; ++ks)
+        wgmma_m64n64k16_ss<1>(s32, desc_add(dq0, ks * DESC_K_CHAN), desc_add(dk0, ks * DESC_K_CHAN));
+    }
+    wg_commit();
+    wg_wait<0>();
+
+    // ---- the online softmax, the key penalties and the P packing: identical to the mma.sync path above
+    float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      float p0 = 0.f, p1 = 0.f;
+      if (p.kpen != nullptr) {
+        const uint2 pu = lds64(kbase + G::KV_BYTES + (8 * nt + 2 * (lane & 3)) * 4);
+        p0 = __uint_as_float(pu.x);
+        p1 = __uint_as_float(pu.y);
+      }
+      sacc[nt][0] = fmaf(sacc[nt][0], p.scl, p0);
+      sacc[nt][1] = fmaf(sacc[nt][1], p.scl, p1);
+      sacc[nt][2] = fmaf(sacc[nt][2], p.scl, p0);
+      sacc[nt][3] = fmaf(sacc[nt][3], p.scl, p1);
+      mx[0] = fmaxf(mx[0], fmaxf(sacc[nt][0], sacc[nt][1]));
+      mx[1] = fmaxf(mx[1], fmaxf(sacc[nt][2], sacc[nt][3]));
+    }
+    float mu[2], alpha[2];
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      mx[hh] = quad_max(mx[hh]);
+      const float mnew = fmaxf(m[hh], mx[hh]);
+      mu[hh] = mnew == -INFINITY ? 0.f : mnew;
+      alpha[hh] = ex2f(m[hh] - mu[hh]);
+      m[hh] = mnew;
+    }
+    uint32_t pa[KB][4];
+    float rs[2] = {0.f, 0.f};
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      const float q0 = ex2f(sacc[nt][0] - mu[0]), q1 = ex2f(sacc[nt][1] - mu[0]);
+      const float q2 = ex2f(sacc[nt][2] - mu[1]), q3 = ex2f(sacc[nt][3] - mu[1]);
+      rs[0] += q0 + q1;
+      rs[1] += q2 + q3;
+      pa[nt >> 1][(nt & 1) * 2] = pack_bf16(q0, q1);
+      pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16(q2, q3);
+    }
+    l[0] = fmaf(l[0], alpha[0], rs[0]);
+    l[1] = fmaf(l[1], alpha[1], rs[1]);
+#pragma unroll
+    for (int nt = 0; nt < NO; ++nt) {
+      acc[nt][0] *= alpha[0];
+      acc[nt][1] *= alpha[0];
+      acc[nt][2] *= alpha[1];
+      acc[nt][3] *= alpha[1];
+    }
+
+    // ---- O += P V. A is P, already in registers and already in wgmma's A layout; V comes from the descriptor, transposed (the
+    //      contraction is the key axis while V is [key][chan]), so the k-step walks whole rows.
+    wg_fence();  // the accumulators were just scaled by alpha with ordinary instructions
+    {
+      const Desc dv0 = make_desc_sw64(vbase);
+      float(&o16)[16] = reinterpret_cast<float(&)[16]>(acc);
+#pragma unroll
+      for (int c = 0; c < KV; ++c) wgmma_m64n32k16_rs<1, 1>(o16, pa[c], desc_add(dv0, c * DESC_K_ROW));
+    }
+    wg_commit();
+    wg_wait<0>();
+  }
+
+  // ---- epilogue: identical to the mma.sync path
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     const float lt = quad_sum(l[hh]);
@@ -662,6 +962,9 @@ __global__ void __launch_bounds__(G::NTHR, COL_OCC) col_dq(const BwdParams p) {
 
 namespace {
 using FwdG = msacol::FwdCfg<COL_HD, COL_BN_F, COL_NW, 3>;
+// Two stages, not three: with a 64-byte pitch instead of the padded 80 the ring is 4 KB a stage cheaper, and Triton reaches 307 us on
+// this op with two. 4096 + 2 * 9216 = 22 528 B against the mma.sync path's 36 608.
+using FwdWgG = msacol::FwdWgCfg<COL_HD, COL_BN_F, 2>;
 using DkvG = msacol::DkvCfg<COL_HD, COL_BN_B, COL_NW, 3>;
 using DqG = msacol::DqCfg<COL_HD, COL_BN_DQ, COL_NW, 3>;
 
@@ -713,10 +1016,18 @@ void col_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, c10::optional<to
                       L,
                       H,
                       LOG2E / sqrtf((float)D)};
+#if COL_WGMMA
+  TORCH_CHECK(L % FwdWgG::BQ == 0 && L % FwdWgG::BN == 0, "L ", L, ": a multiple of ", FwdWgG::BQ, " and ", FwdWgG::BN, " expected");
+  if (FwdWgG::SMEM > 48 * 1024)
+    cudaFuncSetAttribute(msacol::col_fwd_wg<FwdWgG>, cudaFuncAttributeMaxDynamicSharedMemorySize, FwdWgG::SMEM);
+  msacol::col_fwd_wg<FwdWgG><<<dim3(L / FwdWgG::BQ, A, H), FwdWgG::NTHR, FwdWgG::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "col_fwd_wg launch failed");
+#else
   if (FwdG::SMEM > 48 * 1024)
     cudaFuncSetAttribute(msacol::col_fwd<FwdG>, cudaFuncAttributeMaxDynamicSharedMemorySize, FwdG::SMEM);
   msacol::col_fwd<FwdG><<<dim3(L / FwdG::BQ, A, H), FwdG::NTHR, FwdG::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "col_fwd launch failed");
+#endif
 }
 
 // delta[a, h, i] = sum_d o do, fp32 accumulation over bf16 operands.

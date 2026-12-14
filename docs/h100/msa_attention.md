@@ -269,6 +269,79 @@ residual) are IDENTICAL in both paths. An infinitely fast attention would still 
 and reaching 1.05x on the training step needs the four kernels at 999 us, i.e. 17 % faster than Triton's 1 200, which `mma.sync` cannot
 deliver.
 
+### What the competitor does (`_fwd_kernel`, read off its own PTX)
+
+Guessing at why `triton` is ahead was expensive twice over, so the third attempt asked the kernel itself. Triton caches what it compiled
+in `~/.triton/cache/<hash>/`, and the entry for this op (left by the measurement job that timed it) holds `_fwd_kernel.ptx` and its
+`.json`. Read with `grep` and `cuobjdump` -- no GPU, no Python:
+
+| | `triton` `_fwd_kernel` | this file's `col_fwd` |
+|---|---|---|
+| query x key tile | 64 x 64 | 64 x 64 (the same) |
+| threads | 128 (`num_warps` 4: one warpgroup) | 128 (the same) |
+| data path | `cp.async.cg` x8, commit x4, wait x2 -- NO TMA, NO mbarrier | `cp.async` (the same family) |
+| tensor-core op | **`wgmma.mma_async.m64n32k16` x4, `m64n64k16` x2; `mma.sync` ZERO** | `mma.sync.m16n8k16` throughout |
+| `ldmatrix` | 2 in the whole kernel | one per operand per iteration |
+| pipeline stages | 2 | 3 |
+| shared memory | **20 480 B** | ~37 000 B |
+| registers a thread | **95** | 121-123 |
+| measured | 307 us | 341 us |
+
+The tile, the thread count and the data path are the same. **The instruction is the difference, and the resources it frees are the
+reason it matters** -- not its rate: Triton sits at 19 % of its own wgmma roofline and this kernel at 51 % of its `mma.sync` one, so
+neither is throughput-bound. What wgmma buys is that B (and optionally A) is read straight from shared memory through a descriptor, so
+the registers `ldmatrix` needs to stage an operand, and the padded pitch it needs to dodge bank conflicts, both disappear. That is also
+why `COL_OCC` could not help: those registers are structurally required by `ldmatrix`, so the allocator could only spill.
+
+The layouts below are DECODED, not derived -- the constants are Triton's:
+
+* `bfe.u32 %r159, %r157, 4, 14` -- start address = `smem >> 4`, 14 bits, in bits 0-13.
+* `or.b64 %rd33, %rd46, 0x8000002000000000` -- bit 63 set and 62 clear is swizzle field **2 = 64-byte swizzle**; bit 37 set is stride
+  byte offset `>> 4` = 32, so **SBO = 512 B** (8 rows x 64 B); bits 16-29 zero, so **LBO = 0**.
+* the tile is therefore `[rows][32]` bf16 at a pitch of exactly **64 bytes** -- no padding, which a descriptor cannot express.
+* the store swizzle, from the address math (`%r2` is the thread id, 16 B a thread):
+  `%r52 = (tid << 4) & 2032`, `%r53 = (tid & 24) << 1`, `%r10 = %r52 ^ %r53`. With `tid = 4 r + g`,
+  **physical granule = `g ^ ((r >> 1) & 3)`**.
+* k-steps are increments of the start field: **+2 (32 B)** when the contraction runs along channels (Q, K; `trans` 0), and
+  **+64 (1024 B)** when it runs along rows (V; `trans_b` 1). Both read off the four `%rd38..41` descriptors.
+* `S = Q K^T` takes BOTH operands from descriptors at `m64n64k16`, `trans_a = trans_b = 0` -- Q is `[query][chan]` and K is
+  `[key][chan]`, both already channel-contiguous, and wgmma's default wants A as M x K and B as N x K with K contiguous.
+  `O += P V` takes A from REGISTERS at `m64n32k16` with `trans_b = 1`, because the contraction is the key axis while V is `[key][chan]`.
+
+`col_fwd_wg` in `col_attn_sm90.cu` reproduces exactly that, behind `COL_WGMMA` (default 0, the `mma.sync` path staying the fallback).
+Two things carried over unchanged and are worth naming, because they are why this was a contained change rather than a rewrite: wgmma's
+accumulator fragment for `m64nNk16` IS the `m16n8k16` D fragment tiled over the warpgroup's four warps, which is already this kernel's
+"warp owns 16 rows, `lane>>2` picks the row, `lane&3` picks the column pair" mapping; and the `pa` packing the `mma.sync` path builds for
+P is already in wgmma's A-from-registers order. So the online softmax, the key-penalty handling and the epilogue are reused verbatim.
+
+#### What the port is worth (job 81026, and the decode was right)
+
+Correctness first, because a wrong descriptor or a wrong swizzle does not fault -- it returns plausible numbers. Against an fp64
+reference of the module's own statements at `M 256 x L 256`, the bf16 input-rounding floor being rms 1.662e-03:
+
+| build | rms | x floor | max |
+|---|---|---|---|
+| `COL_WGMMA=0` (`mma.sync`) | 1.662e-03 | 1.00 | 1.561e-02 |
+| `COL_WGMMA=1` (wgmma) | 1.662e-03 | 1.00 | 1.561e-02 |
+
+Identical to the printed digit, at the floor. The decoded layout is therefore right, which is the result this round was really after:
+every later port rests on it.
+
+Then the eval cells, which run `col_fwd` and no other kernel of this file (CUDA graph, the engine's own measurer, median with p10-p90):
+
+| MSA rows | `cuda` `mma.sync` | `cuda` wgmma | `triton` | wgmma vs `triton` |
+|---|---|---|---|---|
+| 128 | 0.317 (0.316-0.318) | 0.316 (0.315-0.317) | 0.315 (0.314-0.317) | 0.997x, spreads overlap |
+| 256 | 0.663 (0.661-0.664) | 0.652 (0.650-0.654) | 0.655 (0.652-0.657) | 1.005x, spreads overlap |
+| 512 | 1.424 (1.422-1.426) | **1.360** (1.357-1.362) | 1.381 (1.379-1.384) | **1.015x**, separated |
+
+A real gain and the first time any column cell is ahead of `triton` with its spread clear of it: 64 us at 512 rows, 11 at 256, nothing at
+128 (where the kernel is 4 key tiles and the module's wiring is almost all of the cell). It does NOT pass the gate's 1.05x, and what the
+numbers now bound is how much room is left in the eval cell at all: the cell is 1.360 ms of which `col_fwd` is ~0.29, so the module's
+shared remainder -- LayerNorm, the four projections, the gate, the residual, identical in both paths -- is ~1.07 ms. An attention of zero
+cost would still cost 1.072 against `triton`'s 1.381, i.e. **at most 1.29x**, and 1.05x needs `col_fwd` at 243 us against Triton's 309 --
+21 % faster than the Triton kernel now that both issue the same instruction over the same tile with the same pipeline.
+
 ### The extra-MSA stack's 8-wide heads, and why there is no 8-wide core
 
 The extra-MSA stack runs AlphaFold-Multimer's Evoformer config against `extra_msa_channel` 64 with `num_head` 8 -- **8 heads of 8** --
