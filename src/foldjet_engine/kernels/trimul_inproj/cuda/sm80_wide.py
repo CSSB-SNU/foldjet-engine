@@ -105,7 +105,7 @@ def supports(
     if not pair.is_cuda or not pair.is_contiguous():
         return False
     # D512 extends the BF16 inference path only; its backward keeps the general path.
-    if pair.ndim == 4 and pair.shape[-1] in (512, *ODD_WIDTHS) and torch.is_grad_enabled():
+    if pair.ndim == 4 and pair.shape[-1] == 512 and torch.is_grad_enabled():
         return False
     if not shape_ok(
         tuple(pair.shape),
@@ -590,6 +590,7 @@ def _run_backward(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
 
 def _run_backward_body(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
     E = _lib()
+    R = _stats(E, leaves[0].shape[-1])   # the row kernels at the pair width (the odd-width extension at ODD_WIDTHS)
     z, wl, wlg, wr, wrg, wg, wo, gi, bi, go, bo = leaves
     planes, x, st_in, st_out, ps, gs = saved
     n, d = z.shape[1], z.shape[-1]
@@ -609,15 +610,15 @@ def _run_backward_body(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
     # g' (0.5-scaled gate pre-activation) was not saved: x_n W_g^T / 2 (0.5 W_g is exact in bf16), x_n = LN_in(z) with its affine
     if gs.numel() == 0:
         xn = torch.empty_like(zf)
-        E.ln_apply(zf, st_in, gi32, bi32, xn)
+        R.ln_apply(zf, st_in, gi32, bi32, xn)
         gs = torch.mm(xn, (cw[4] * 0.5).t())
     # ---- output side: gate gradients, LayerNorm_out backward
-    nb = E.gate_bwd_blocks(T, d, is32)
+    nb = R.gate_bwd_blocks(T, d, is32)
     dcat = zf.new_empty((T, 4 * hs + d))  # [dpre (k1w packed order) | dg of the output gate]
     dpr = torch.empty_like(zf)
     s12 = torch.empty((T, 2), **f32)
     part = torch.empty((nb, 2 * d), **f32)
-    E.gate_bwd(
+    R.gate_bwd(
         dyf,
         ps,
         gs,
@@ -652,15 +653,15 @@ def _run_backward_body(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
     del dplanes
     if xn is None:
         xn = torch.empty_like(zf)
-        E.ln_apply(zf, st_in, gi32, bi32, xn)
+        R.ln_apply(zf, st_in, gi32, bi32, xn)
     dw1 = _gemm_tk(dcat, xn)  # [4 Hs + D, D] fp32, k1w packed order then W_g
     del xn
     dxn = _dxn(dcat, pk["wdx"], hs, n)  # [T, D]
     del dcat
     dx = torch.empty_like(zf)
-    nbi = E.lnin_bwd_blocks(T, d, is32)
+    nbi = R.lnin_bwd_blocks(T, d, is32)
     part_i = torch.empty((nbi, 2 * d), **f32)
-    E.lnin_bwd(dxn, zf, dyf, st_in, gi32, dx, part_i)
+    R.lnin_bwd(dxn, zf, dyf, st_in, gi32, dx, part_i)
     gin = torch.empty(2 * d, **f32)
     E.colsum(part_i, gin)
     # ---- the parameters' gradients, in their dtypes and strides

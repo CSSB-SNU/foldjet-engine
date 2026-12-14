@@ -47,9 +47,9 @@ extern "C" __global__ void mw_b200style_colsum(const Sum p) {
 
 
 @T.device_cache
-def _unit():
+def _unit(widths=(256, 384, 512)):
     body = "#include <stdint.h>\n" + _device_source("wide_aux.cu", "wide") + "\n" + _device_source("wide_bwd.cu", "wbwd") + _STRUCTS
-    for d in (256, 384, 512):
+    for d in widths:
         body += f"""
 extern "C" __global__ void mw_b200style_gate_{d}(const Gate p) {{
   wbwd::gate_bwd_kernel<{d}, true>(p.dy,p.pv,p.gv,p.ds,p.vec,p.mu,p.rs,p.dpr,p.dg,p.ldg,p.s1,p.s2,p.part,p.M,p.L);
@@ -70,10 +70,14 @@ extern "C" __global__ void mw_b200style_apply_{d}(const Apply p) {{
 # atomics, now one row of 2 D partials) dominates, so two CTAs per SM (measured on H100, D256-512, L128-768: L128 93 -> 34 us at D256).
 GATE_BLOCKS = 132 * 8
 GATE_BLOCKS_SMALL = 132 * 2
+#: The inference-only widths of the port (h100_b200style.INFER_WIDTHS) in training: their gate / LN_in / apply instances live in a unit of
+#: their own (``_unit(ODD_WIDTHS)``), so the D256 / 384 / 512 unit keeps its text
+ODD_WIDTHS = (320, 448)
 
 
 def _launch(name, grid, fields):
-    _unit().kernel(name).launch(grid, (256, 1, 1), [T._launch_module().Struct(fields)])
+    unit = _unit(ODD_WIDTHS) if name.endswith(tuple(f"_{d}" for d in ODD_WIDTHS)) else _unit()
+    unit.kernel(name).launch(grid, (256, 1, 1), [T._launch_module().Struct(fields)])
 
 
 class DriverAux:
@@ -91,6 +95,9 @@ class DriverAux:
         s1.zero_()
         s2.zero_()
         blocks = GATE_BLOCKS_SMALL if m < 384 * 384 else GATE_BLOCKS
+        if d in ODD_WIDTHS:   # gate_bwd_kernel: every thread keeps one 8-channel group, so blocks x 256 must be a multiple of D / 8
+            g = d // 8 // 8
+            blocks = -(-blocks // g) * g
         part = torch.empty((blocks * 2 * d,), device=dy.device, dtype=torch.float32)
         _launch(
             f"mw_b200style_gate_{d}",

@@ -94,12 +94,14 @@ def test_hidden_halves(d, monkeypatch):
 
 @pytest.mark.skipif(not H100, reason="the H100 (sm_90a) TriMul port")
 @pytest.mark.parametrize("d", BS.INFER_WIDTHS)
-def test_training_and_other_hidden_refused(d):
+def test_training_lengths_and_other_hidden(d):
+    """Training: L % 128 == 0 served (the port), other lengths refused; a hidden width other than D is refused in either mode."""
     ref, g = _module(d, True, 3)
     pair = torch.randn(1, 128, 128, d, device="cuda", generator=g).bfloat16()
-    kern = copy.deepcopy(ref).set_backend("cuda")
+    kern = copy.deepcopy(ref).set_backend("cuda").train()
     with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        assert kern.unsupported(pair, None) is not None
+        assert kern.unsupported(pair, None) is None
+        assert kern.unsupported(pair[:, :120, :120].contiguous(), None) is not None
     other = TriangleMultiplication(d, d_hidden=d // 2 + 32, outgoing=True).cuda().eval()
     other.set_master_weights()
     other.set_backend("cuda")
@@ -119,11 +121,53 @@ def test_a100_accuracy_against_fp64(d, outgoing, length):
     _check(d, length, outgoing)
 
 
-@pytest.mark.skipif(not A100, reason="the A100 (sm_80) wide TriMul")
-@pytest.mark.parametrize("d", (320, 448))
-def test_a100_training_refused(d):
-    ref, g = _module(d, True, 3)
-    pair = torch.randn(1, 128, 128, d, device="cuda", generator=g).bfloat16()
+
+def _train_run(module, pair, mask, dy, seed=None):
+    for p in module.parameters():
+        p.grad = None
+    x = pair.clone().requires_grad_(True)
+    if seed is not None:
+        torch.manual_seed(seed)
+    with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=pair.dtype == torch.bfloat16):
+        y = module(x, mask)
+    y.backward(dy.to(y.dtype))
+    return {"y": y.detach(), "dpair": x.grad, **{k: p.grad.clone() for k, p in module.named_parameters()}}
+
+
+@pytest.mark.skipif(not (H100 or A100), reason="the H100 port / the A100 wide TriMul")
+@pytest.mark.parametrize("d", BS.INFER_WIDTHS)
+@pytest.mark.parametrize("outgoing", [True, False], ids=["outgoing", "incoming"])
+def test_training_gradients_against_fp64(d, outgoing):
+    """Training (p_drop 0): the output and every gradient (input and parameters) against an fp64 gold, not worse than the PyTorch bf16
+    path (per tensor, 5 % slack)."""
+    ref, g = _module(d, outgoing, 4)
+    ref.p_drop = 0.0
+    ref.train()
+    length = 256
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 13 :] = False
+    pair = torch.randn(1, length, length, d, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, length, length, d, device="cuda", generator=g).bfloat16()
     kern = copy.deepcopy(ref).set_backend("cuda")
-    with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        assert kern.unsupported(pair, None) is not None
+    gold_module = copy.deepcopy(ref)
+    gold_module.set_master_weights(False)
+    gold = _train_run(gold_module.double(), pair.double(), mask, dy.double())
+    base, got = _train_run(ref, pair, mask, dy), _train_run(kern, pair, mask, dy)
+    for key in gold:
+        e_kern, e_base = _error(got[key], gold[key]), _error(base[key], gold[key])
+        assert e_kern <= 1.05 * e_base, (key, e_kern, e_base)
+
+
+@pytest.mark.skipif(not (H100 or A100), reason="the H100 port / the A100 wide TriMul")
+@pytest.mark.parametrize("d", BS.INFER_WIDTHS)
+def test_training_row_dropout_matches_pytorch(d):
+    """p_drop 0.25 in training: the cuda path folds the same row dropout draw (same seed) as the PyTorch statements: output and gradients
+    agree to bf16 noise, far from the no-dropout result."""
+    ref, g = _module(d, True, 5)
+    ref.train()
+    pair = torch.randn(1, 128, 128, d, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, 128, 128, d, device="cuda", generator=g).bfloat16()
+    kern = copy.deepcopy(ref).set_backend("cuda")
+    base, got = _train_run(ref, pair, None, dy, seed=7), _train_run(kern, pair, None, dy, seed=7)
+    for key in ("y", "dpair", "to_out.weight", "to_left.weight", "ln_pair.weight"):
+        assert _error(got[key], base[key].double()) < 0.02, key

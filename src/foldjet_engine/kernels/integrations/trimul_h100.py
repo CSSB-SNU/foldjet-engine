@@ -18,8 +18,8 @@ _POLICY_TRAINING_WIDTHS = (64, 128, 256, 384, 512)
 #: Widths with a single-direction CUDA training path (D64: port of the bidirectional D64 kernels; D128: B1/B7;
 #: D256/384: the wide sources at hidden D).$
 SINGLE_TRAINING_WIDTHS = (64, 128, 256, 384, 512)
-#: Single-direction widths served for inference only (Mol-1: pair = hidden = 448 / 320; ``h100_b200style.INFER_WIDTHS``): the B200-style
-#: port's direct K1 and static K3, no training build.
+#: Single-direction widths served only by the B200-style port (Mol-1: pair = hidden = 448 / 320; ``h100_b200style.INFER_WIDTHS``),
+#: inference and training (L % 128 == 0 for training); no preserved native path.
 _INFER_WIDTHS = (320, 448)
 
 #: Samples ONE LAUNCH takes at each pair width (tokens b-major, one launch per stage; MiniWorld folds templates, structures or
@@ -273,7 +273,7 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         or not 1 <= pair.shape[0] <= max_batch(pair.shape[-1])
         or pair.shape[0] * length * length >= 2**31
         or pair.shape[1] != pair.shape[2]
-        or pair.shape[-1] not in ((256, 384, 512, *_INFER_WIDTHS) if inference else (256, 384, 512))
+        or pair.shape[-1] not in (256, 384, 512, *_INFER_WIDTHS)
         or (pair.shape[-1] in _INFER_WIDTHS and not hasattr(module, "outgoing"))  # (one direction only)
         or not (_training_length(length) or rowpad)
         or not pair.is_contiguous()
@@ -366,7 +366,7 @@ def serves(module, pair: torch.Tensor) -> bool:
 def _serves_one(module, pair: torch.Tensor) -> bool:
     # the caller (the module's "cuda" backend) chose this path; the old settings default of the training widths is inlined
     if _b200style_serves(module, pair):
-        return pair.shape[-1] in _POLICY_TRAINING_WIDTHS
+        return pair.shape[-1] in _POLICY_TRAINING_WIDTHS or pair.shape[-1] in _INFER_WIDTHS
     if pair.shape[-1] not in _POLICY_TRAINING_WIDTHS or pair.shape[-1] not in TRAINING_WIDTHS:
         return False
     if not pair.is_cuda or pair.dtype != torch.bfloat16 or not pair.is_contiguous():
@@ -860,7 +860,7 @@ def serves_single(module, pair: torch.Tensor) -> bool:
     """Qualified single-direction native training contract; inference is separate. B samples: one launch's chunk (``_plan``)."""
     one = _one_chunk(module, pair, False)
     return (
-        one.shape[-1] in SINGLE_TRAINING_WIDTHS
+        (one.shape[-1] in SINGLE_TRAINING_WIDTHS or one.shape[-1] in _INFER_WIDTHS)
         and (
             one.shape[-1] != 512 or _native_buckets_enabled(one) or _selected_native_training(module, one) or _b200style_serves(module, one)
         )
