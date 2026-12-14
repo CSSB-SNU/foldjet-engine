@@ -40,7 +40,7 @@ _TREES = ("compiler", "backends", "language")
 
 
 def _triton_root() -> Path:
-    import triton.runtime.cache as cache  # noqa: PLC0415 - triton is the thing measured
+    import triton.runtime.cache as cache  # triton is the thing measured
 
     return Path(cache.__file__).resolve().parent.parent
 
@@ -100,14 +100,14 @@ def cache_dir() -> str:
     if from_env:
         return from_env
     try:
-        from triton import knobs  # noqa: PLC0415
+        from triton import knobs
 
         if knobs.cache.dir:
             return str(knobs.cache.dir)
     except (ImportError, AttributeError):
         pass
     try:
-        from triton.runtime.cache import default_cache_dir  # noqa: PLC0415
+        from triton.runtime.cache import default_cache_dir
 
         return str(default_cache_dir())
     except (ImportError, AttributeError):
@@ -132,7 +132,7 @@ def install() -> str | None:
     if os.environ.get("FOLDJET_TRITON_KEY_CACHE", "1") == "0":
         return None
     try:
-        import triton.runtime.cache as cache  # noqa: PLC0415
+        import triton.runtime.cache as cache
 
         root = _triton_root()
         mark = fingerprint(root)
@@ -151,6 +151,6 @@ def install() -> str | None:
             temporary.write_text(json.dumps({"fingerprint": mark, "key": stored}))
             temporary.replace(path)  # atomic: a half-written memo is never read
         cache.triton_key = lambda: stored
-    except Exception:  # noqa: BLE001 - a memo must never be the reason a launch fails
+    except Exception:  # a memo must never be the reason a launch fails
         return None
     return stored

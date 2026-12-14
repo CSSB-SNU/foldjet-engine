@@ -15,7 +15,7 @@ import pytest
 
 triton = pytest.importorskip("triton")
 
-from foldjet_engine.kernels import _triton_key  # noqa: E402
+from foldjet_engine.kernels import _triton_key
 
 
 @pytest.fixture(autouse=True)
