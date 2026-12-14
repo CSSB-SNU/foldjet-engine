@@ -31,6 +31,13 @@ import torch
 import triton
 
 from foldjet_engine.kernels._shape_key import BASE_NAMES, pack
+from foldjet_engine.kernels._triton_key import install as _install_triton_key
+
+# Triton re-derives the hash of its own installation in every process, by reading
+# libtriton.so and every compiler / language source: 185 ms before the first kernel of a
+# process can be looked up in a warm cache. The memo makes it a few hundred stat calls
+# (kernels/_triton_key.py); it changes no key, and failing it only costs the 185 ms.
+_install_triton_key()
 
 _ROOT, _META = Path(__file__).parent, ("num_warps", "num_stages", "maxnreg")
 _TUNE, _WON, _WARNED = [False], {}, set()
