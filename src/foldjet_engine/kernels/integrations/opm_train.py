@@ -46,7 +46,7 @@ CM, CH, CZ = 64, 32, 128
 # other than MiniWorld's run the wide composition: persistent TMA prologue at d_msa 64 / 128 / 256, cuBLAS contraction, the
 # c_z-sliced epilogue.  TRAIN_ONLY: widths served in training only (their inference would stay on `outer_product_mean.composed`);
 # IntelliFold2's (256, 512) inference runs here too (2-4x faster than the composed path at L 128-768).
-SHAPES = ((64, 128), (128, 256), (128, 384), (256, 512))
+SHAPES = ((64, 128), (128, 256), (128, 384), (256, 512), (128, 512))
 TRAIN_ONLY: tuple = ()
 _EXT: dict[str, Any] = {}
 

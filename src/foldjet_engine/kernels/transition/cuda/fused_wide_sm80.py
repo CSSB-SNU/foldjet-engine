@@ -13,6 +13,7 @@ fixed order (no atomics), so a replay is bit-identical.
 """
 # history: docs/version_history/kernels.transition.cuda.fused_wide_sm80.md
 
+import functools
 from pathlib import Path
 
 import torch
@@ -53,6 +54,50 @@ def _build(suffix: str, gencode: str):
 #: loads the current card's
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
+#: Extra widths (Mol-1: c_m 192, pair 320 / 448), A100 only (bf16 activations; forward and backward): the LayerNorm row passes of
+#: ``transition_xw_sm80.cu`` (a chunk count per row that is not a power of two: ``ln_fwd_xw`` / ``ln_bwd_xw``), around the wide extension's
+#: dual GEMM + SwiGLU, its gate backward, its squeeze on the 64-column tiles (``_tiles``) and the cuBLAS GEMMs. Not built for the RTX 5090.
+XWIDTHS = (192, 320, 448)
+
+
+@functools.lru_cache(maxsize=1)
+def _ext_xw():
+    """The A100 build of ``transition_xw_sm80.cu`` (``ln_fwd_xw``)."""
+    ensure_cuda_home()
+    return load_extension(
+        name="transition_xw_sm80",
+        sources=[str(_dir / "transition_xw_sm80.cu")],
+        extra_cuda_cflags=[*host_flags(), "-std=c++17", "-O3", "-gencode=arch=compute_80,code=sm_80", f"-I{_dir}"],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
+def xw_supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
+    """The extra widths' requirements: the A100, bf16 activations, D in ``XWIDTHS``, H % 64 == 0, any row count (inference only: the caller
+    refuses a gradient)."""
+    if not x.is_cuda or x.dtype is not torch.bfloat16 or wa.dtype not in _WEIGHT_DTYPES or ws.dtype not in _WEIGHT_DTYPES:
+        return False
+    if not served(x.device) or is_sm120(x.device):
+        return False
+    d, h = x.shape[-1], wa.shape[0]
+    return d in XWIDTHS and wa.shape == (h, d) and ws.shape == (d, h) and h % 64 == 0 and x.numel() > 0
+
+
+def _ln_fwd(ext, x, gamma, beta, eps, save):
+    """(xn, stats) of the chain's LayerNorm: the wide extension's row pass, or at the extra widths ``transition_xw_sm80``'s."""
+    if x.shape[1] in XWIDTHS:
+        xn, stats = _ext_xw().ln_fwd_xw(x, gamma, beta, eps, save)
+        return xn, stats
+    return ext.ln_fwd(x, gamma, beta, eps, save)
+
+
+def _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt):
+    """(dx, dgamma, dbeta) of the chain's LayerNorm backward: the wide extension's, or at the extra widths ``transition_xw_sm80``'s."""
+    if x.shape[1] in XWIDTHS:
+        return _ext_xw().ln_bwd_xw(dxn, x, stats, gamma, dy, gdt)
+    return ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+
 
 @torch.compiler.assume_constant_result
 def _loads() -> bool:
@@ -62,6 +107,17 @@ def _loads() -> bool:
     except Exception as exc:  # a build / load failure is an error, never a fallback
         build_failed("wide sm80 Transition", exc)
         return False  # reached only while planning (build_failed returns there)
+    return True
+
+
+@torch.compiler.assume_constant_result
+def _loads_xw() -> bool:
+    """``transition_xw_sm80`` builds / loads (a failure raises ``_nvcc.KernelBuildError``, never a fallback)."""
+    try:
+        _ext_xw()
+    except Exception as exc:
+        build_failed("sm80 Transition extra widths", exc)
+        return False
     return True
 
 
@@ -75,6 +131,8 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     if not served(x.device):
         return False
     d, h = x.shape[-1], wa.shape[0]
+    if d in XWIDTHS:
+        return xw_supported(x, wa, ws)
     if d not in WIDTHS or wa.shape != (h, d) or ws.shape != (d, h) or h % 64:
         return False
     return x.numel() > 0
@@ -82,7 +140,7 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
 
 def available(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     """``supported()`` plus a successful (cached) build."""
-    return supported(x, wa, ws) and _loads()
+    return supported(x, wa, ws) and _loads() and (x.shape[-1] not in XWIDTHS or _loads_xw())
 
 
 #: Fewest rows for which ``fused_sm80`` (the D = 128 / n = 4 forward and backward kernels, 256-row tiles) beats this module's path: a tile
@@ -105,9 +163,25 @@ def route(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> str | None:
 
 
 # ----------------------------------------------------------------------------------------------------------------------- tile choice
+#: (dual, squeeze) tile configs of the extra widths (``XWIDTHS``) by row bucket; ``XW_OVERRIDE`` (experiments) replaces them
+XW_OVERRIDE: tuple[int, int] | None = None
+
+
+def xw_tiles(m: int, d: int) -> tuple[int, int]:
+    if XW_OVERRIDE is not None:
+        return XW_OVERRIDE
+    if d == 192 and m > 4096:
+        # the full-width N = 192 squeeze tile (XR3: 128 x 192, 8 warps, 4 slices), A100, CUDA graph, L2 flushed, msa rows S 1024 x L 256 / 512 /
+        # 768 / 1024: 1.640 / 3.387 / 5.212 / 6.871 ms vs 1.654 / 3.479 / 5.302 / 7.001 on the 128 x 64 tile (config 3); the same bits
+        return 0, XW_RES_BASE + 3
+    return (0 if m > 4096 else 2), 3
+
+
 def _tiles(m: int, d: int, h: int) -> tuple[int, int]:
     """(dual-GEMM tile config, residual-GEMM tile config) of the extension for an M-row call (measured: docs page)."""
     dual = 0 if m > 4096 else 2
+    if d in XWIDTHS:  # D 192 / 320 / 448: N = D is not a multiple of 128, so the squeeze takes a 64-column tile
+        return xw_tiles(m, d)
     if d <= 128:
         res = 3  # 128 x 64 tile: the best at D <= 128
     elif d == 256 and m < 32768:
@@ -339,10 +413,21 @@ def _hand_squeeze(m: int, d: int, ln: bool, sm120: bool = False) -> bool:
     return ln and m >= (SM120_HAND_SQUEEZE_MIN_ROWS if sm120 else HAND_SQUEEZE_MIN_ROWS)
 
 
+#: squeeze tile codes from ``XW_RES_BASE`` on are ``transition_xw_sm80.cu``'s full-width N = 192 tiles (``gemm_res_xw`` config code - base)
+XW_RES_BASE = 100
+
+
+def _gemm_res(ext, hid, ws, x, res_cfg, out=None):
+    """The hand squeeze with the residual: the wide extension's tiles, or (code >= ``XW_RES_BASE``) the extra widths' N = 192 tiles."""
+    if res_cfg >= XW_RES_BASE:
+        return _ext_xw().gemm_res_xw(hid, ws, x, res_cfg - XW_RES_BASE, out)
+    return ext.gemm_res(hid, ws, x, res_cfg) if out is None else ext.gemm_res(hid, ws, x, res_cfg, out)
+
+
 def _squeeze(ext, hid: torch.Tensor, ws: torch.Tensor, x: torch.Tensor, ln: bool, res_cfg: int) -> torch.Tensor:
     """h Ws^T (+ x): the hand GEMM with the residual folded in where ``_hand_squeeze``, else cuBLAS and ``add_res``."""
     if _hand_squeeze(hid.shape[0], ws.shape[0], ln, is_sm120(x.device)):
-        return ext.gemm_res(hid, ws, x, res_cfg)
+        return _gemm_res(ext, hid, ws, x, res_cfg)
     out = torch.mm(hid, ws.t())
     if ln:
         ext.add_res(out, x)
@@ -470,7 +555,7 @@ def _fwd_launch(
             x.new_empty((0,)),
         )
     if ln:
-        xn, stats = ext.ln_fwd(x, gamma, beta, eps, save)
+        xn, stats = _ln_fwd(ext, x, gamma, beta, eps, save)
     else:
         xn, stats = x, torch.empty((0, 2), dtype=torch.float32, device=x.device)
     if _save_ab(m, d, wa.shape[0], save, x.device):
@@ -525,10 +610,10 @@ def forward_into(
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
     else:
-        xn, _ = ext.ln_fwd(x, gamma, beta, eps, False)
+        xn, _ = _ln_fwd(ext, x, gamma, beta, eps, False)
         hid = ext.dual_swiglu(xn, wa, wb, dual)
         del xn
-    ext.gemm_res(hid, ws, x, res, out)
+    _gemm_res(ext, hid, ws, x, res, out)
 
 
 def _bwd_launch_fake(dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, ln, gdt, wdt):
@@ -591,7 +676,7 @@ def _bwd_launch(
     wab = _wab(wa, wb)  # [2H, D]
     if ln:
         dxn = _dxn_gemm(dab, wab)  # [M, D] bf16 or f32
-        dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+        dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
     else:
         dx = torch.mm(dab, wab)
         dgam, dbeta = (
@@ -645,7 +730,7 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
         with torch.cuda.stream(side):
             side.wait_event(ready)
             dxn = _dxn_gemm(dab, _wab(wa, wb))
-            dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+            dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
         dwab = mm_w(dab.t(), xn)  # [2H, D] = [dWa; dWb]
         main.wait_stream(side)
         for t in (dws, dx, dgam, dbeta):
@@ -657,7 +742,7 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
         side.wait_event(ready)
         dwab = mm_w(dab.t(), xn)  # [2H, D] = [dWa; dWb]
     dxn = _dxn_gemm(dab, _wab(wa, wb))  # [M, D] bf16 or f32
-    dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+    dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
     main.wait_stream(side)
     # the side stream's outputs are used (and freed) on the main stream, its operands were read on the side stream
     for t in (dws, dwab):
@@ -696,7 +781,7 @@ def _bwd_dx(
     wab = _wab(wa, wb)
     if not ln:
         return torch.mm(dab, wab)
-    dx, _, _ = ext.ln_bwd(_dxn_gemm(dab, wab), x, stats, _f32(gamma, False), dy, gamma.dtype)
+    dx, _, _ = _ln_bwd(ext, _dxn_gemm(dab, wab), x, stats, _f32(gamma, False), dy, gamma.dtype)
     return dx
 
 

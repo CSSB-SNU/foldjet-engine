@@ -468,7 +468,7 @@ class Transition(BackendModule, MasterWeights):
         if not fused_wide_sm80.supported(x, wa, ws):
             return (
                 f"d_hidden {self.d_hidden}, hidden {wa.shape[0]}: no sm_80 build takes it (D in {fused_wide_sm80.WIDTHS}, hidden a "
-                "multiple of 64)"
+                f"multiple of 64; on the A100 also D in {fused_wide_sm80.XWIDTHS})"
             )
         if fused_wide_sm80.route(x, wa, ws) is None:
             return "the sm_80 Transition extension failed to build"

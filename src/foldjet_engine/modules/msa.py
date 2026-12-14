@@ -480,6 +480,10 @@ class OuterProductMean(BackendModule, MasterWeights):
                 f"grouped OPM (groups {self.groups} x {self.group_width}, d_msa {msa.shape[-1]}, N {msa.shape[2]}, batch {msa.shape[0]}"
                 f", grad {grad}): the Chai-1 kernels take 8 x 8 groups, d_msa 64, N % 64, batch 1 (training without interchain)"
             )
+        from foldjet_engine.kernels.integrations import opm_x_h100
+
+        if opm_x_h100.refusal(self, msa, mask, token_asym_id, residual) is None:  # d_msa 192 / d_pair 448 (Mol-1)
+            return "x_h100", None
         why = opm_train.refusal(
             msa,
             *dims,
@@ -513,6 +517,12 @@ class OuterProductMean(BackendModule, MasterWeights):
         route, _ = self._cuda_route(msa, mask, token_asym_id, residual)
         if route == "per_sample":
             return torch.cat([self._forward_cuda(*_sample(b, msa, mask, token_asym_id, residual)) for b in range(msa.shape[0])])
+        if route == "x_h100":
+            from foldjet_engine.kernels.integrations import opm_x_h100
+
+            if torch.is_grad_enabled():
+                return opm_x_h100.update_train(self, msa, mask, residual)
+            return opm_x_h100.update_inference(self, msa, mask, residual)
         if route == "sm80":
             from foldjet_engine.kernels.integrations import opm_sm80
 

@@ -52,6 +52,15 @@ def prebuild(target, _rows):
 
     base = (opm_train.CM, opm_train.CZ)
     opm_f8 = False
+    # d_msa 192 / d_pair 448 (opm_x_h100, eval and train): the sm_90a build of the A100 extra-widths kernels
+    from foldjet_engine.kernels.outer_product_mean.cuda import sm80 as _opm80
+
+    if any(
+        r["dtype"] != "float32" and "groups" not in _kv(r["options"])
+        and _opm80.extra(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
+        for r in family_rows("outer_product_mean")
+    ):
+        yield _opm80.ext_x_sm90
     for r in family_rows("outer_product_mean"):
         d, o = _kv(r["dims"]), _kv(r["options"])
         cm, cz = int(d["d_msa"]), int(d["d_pair"])
@@ -175,7 +184,16 @@ def _prebuild_sm80():
         and plain(_kv(r["options"]))
         and opm.supported(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
     ]
-    if opm_rows:
+    # the extra widths (d_msa 192 / d_pair 448, eval and train): ops_x.cu beside the shipped extension (its products, mask counts)
+    opm_x = any(
+        r["dtype"] in ("bfloat16", "master")
+        and plain(_kv(r["options"]))
+        and opm.extra(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
+        for r in family_rows("outer_product_mean")
+    )
+    if opm_x:
+        yield opm.ext_x
+    if opm_rows or opm_x:
         yield opm.ext
         from foldjet_engine.kernels.outer_product_mean.cuda import ogemm_sm80
 
