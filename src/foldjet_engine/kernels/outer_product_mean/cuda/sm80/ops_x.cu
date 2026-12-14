@@ -19,6 +19,7 @@
 #include "opm_dgrad_sm80.cuh"
 #include "opm_dwo_sm80.cuh"
 #include "opm_epilogue_sm80.cuh"
+#include "opm_prologue_bwd_sm80.cuh"
 #include "opm_prologue_sm80.cuh"
 #include "../../../_sm_count.cuh"
 
