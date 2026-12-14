@@ -1399,11 +1399,14 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
     # history: docs/version_history/modules.msa.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda", "triton")
-    #: 3: the ``cuda`` path now takes this module's OWN H100 kernel (``kernels/msa_attention/cuda/col_attn_sm90.cu``, warpgroup-MMA
-    #: build) instead of the shared pair-bias core's bias-free build. Accuracy is identical -- the same worst ratio to the bf16
-    #: input-rounding floor, forward and every gradient -- so only the speed cells of THIS backend are owed; the values and every
-    #: downstream result carry. 2 was the bias-free build of the shared core, which measured 0.82-0.98x of `triton` on this module.
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
+    #: 4: ``ln_msa`` runs on the engine's own H100 LayerNorm inside this path (:meth:`_ln_cuda`) instead of ``F.layer_norm`` on an fp32
+    #: upcast of a bf16 operand -- the same statement, 408 us -> 45 us at 512 MSA rows. The forward's accuracy is unchanged to four
+    #: digits (1.697e-03, 1.00x the bf16 input-rounding floor) but the values are the LayerNorm kernel's rounding, not ``F.layer_norm``'s,
+    #: so this backend's accuracy cells are owed again with it.
+    #: 3: the ``cuda`` path took this module's OWN H100 attention kernel (``kernels/msa_attention/cuda/col_attn_sm90.cu``, warpgroup-MMA
+    #: build) instead of the shared pair-bias core's bias-free build -- accuracy identical, so only speed was owed.
+    #: 2: the bias-free build of the shared core, which measured 0.82-0.98x of `triton` on this module.
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 4}
 
     orientation: ClassVar[str] = "per_column"
 
@@ -1438,10 +1441,26 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
         }
 
     # --------------------------------------------------------------------------------------------------------------- engine kernels
-    def _frame(self, msa: torch.Tensor, mask: torch.Tensor | None):
-        """AlphaFold 2's ``swapaxes(-2, -3)``: the normalised ``[B, L, M, d_msa]`` and its ``[B, L, M]`` key mask over the MSA rows."""
+    def _frame(self, msa: torch.Tensor, mask: torch.Tensor | None, ln=None):
+        """AlphaFold 2's ``swapaxes(-2, -3)``: the normalised ``[B, L, M, d_msa]`` and its ``[B, L, M]`` key mask over the MSA rows.
+
+        ``ln`` overrides which implementation of ``ln_msa`` normalises (the ``cuda`` path hands its own; see :meth:`_ln_cuda`)."""
         m = _msa_mask(mask, msa)
-        return self.ln_msa(msa.transpose(1, 2)), None if m is None else m.transpose(1, 2)
+        return (ln or self.ln_msa)(msa.transpose(1, 2)), None if m is None else m.transpose(1, 2)
+
+    def _ln_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        """``ln_msa`` on the ENGINE'S OWN H100 LayerNorm kernel when it serves the row, and the reference statement otherwise.
+
+        Why this exists. :class:`LayerNorm` is a :class:`BackendModule` in its own right and ``set_backend`` does not propagate to
+        children, so ``ln_msa`` stayed on ``pytorch`` inside a ``cuda`` call: ``F.layer_norm`` on an fp32 UPCAST of a bf16 operand, then
+        the cast back. On the 512-row cell the CUPTI timeline charges that 105 us of bf16 -> fp32 copy, 236 us of fp32 LayerNorm and
+        67 us of the cast down -- 408 us for a statement whose operands are 33.5 MB, where the engine's kernel reads bf16 and writes
+        bf16 with the same fp32 statistics. The affine is fp32-pinned in both, so this is the same statement, not a cheaper one.
+
+        The child's SELECTED backend is deliberately not changed: ``triton`` and ``pytorch`` must keep running the statement their cells
+        were measured on, and mutating ``ln_msa.backend`` here would follow the module into those paths.
+        """
+        return self.ln_msa._forward_cuda(x) if self.ln_msa._supports_cuda(x) is None else self.ln_msa(x)
 
     def _supports_cuda(self, msa, mask=None) -> str | None:
         """``kernels.msa_attention.cuda.h100``: the attention core (forward + backward) over the MSA rows of each residue, every other
@@ -1461,7 +1480,7 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return msa
         with master_autocast(msa, self):
-            x, m = self._frame(msa, mask)
+            x, m = self._frame(msa, mask, self._ln_cuda)
             return self._residual(msa, self._cuda_core(x, m, None).transpose(1, 2))
 
     def _supports_triton(self, msa, mask=None) -> str | None:
