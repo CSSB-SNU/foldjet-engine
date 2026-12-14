@@ -34,10 +34,12 @@ Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernel
 | module | pytorch | cuda (H100) | triton |
 |---|---|---|---|
 | `MSARowAttentionWithPairBias` | reference | the core on `kernels/augmented_attention/cuda` (`attn_fwd` / `attn_dq` / `attn_dkv`), wired by `kernels/msa_attention/cuda/h100.py` | `kernels/msa_attention/triton/main.py` |
-| `MSAColumnAttention` | reference | the same core in its BIAS-FREE build (`BIAS_FREE=1`) over the MSA rows (MSA depth >= 128: the core's query tile) | the same Triton core, no bias |
+| `MSAColumnAttention` | reference | the pair-bias core's BIAS-FREE build (MSA depth >= 128); its own kernel `col_attn_sm90.cu` is built and correct but ships OFF (`column.ENABLED`) | the same Triton core, no bias |
 | `MSAColumnGlobalAttention` | reference | -- | -- |
 
-### Why there is no new CUDA kernel
+### Why the ROW attention needs no kernel of its own
+
+(The column attention did, and has one: `The column attention's own kernel` below. This section is the row attention's.)
 
 The op is `softmax_k(q . k / sqrt(D) + bias[h, q, k] + keymask[row, k]) v` over A INDEPENDENT ROWS that share ONE head-major bias plane,
 with a per-row additive key mask. That is exactly the shape of the engine's own sm_90a pair-bias core, written for the token DiT's A
@@ -129,8 +131,88 @@ What is left is the design point. The sm_90a core is a 288-thread CTA holding ~1
 64), written for the token DiT's L 768-2048, where one CTA streams 12-32 key blocks and the TMA pipeline runs in steady state. A column
 attention hands it L = the MSA depth -- 2 to 8 key blocks -- over 215 independent residue columns, which is a latency-bound regime: the
 Triton core's 128-thread programs reach several times that occupancy and win it. Closing this is a kernel of a different shape (small
-tiles, many warps, one CTA per few rows), not a flag on this one. Until then `cuda` is the H100 backend of record for the module and
-`triton` is measurably faster on this one op -- stated here rather than hidden.
+tiles, many warps, one CTA per few rows), not a flag on this one -- which is the next section.
+
+### The column attention's own kernel (`col_attn_sm90.cu`)
+
+The measurement above says the shared pair-bias core is the wrong SHAPE of kernel for this op, not the wrong build of it. So
+`MSAColumnAttention` has one of its own: `kernels/msa_attention/cuda/col_attn_sm90.cu`, wired by
+`kernels/msa_attention/cuda/column.py`, which `h100.attention` dispatches to whenever there is no bias and the shape fits. The
+pair-bias core keeps the row attention, and the shared `augmented_attention` family is not edited at all.
+
+The two design points, side by side:
+
+| | the shared pair-bias core | this kernel |
+|---|---|---|
+| CTA | 288 threads (2 consumer warpgroups + a producer warp) | 128 threads, 4 warps of 16 queries |
+| shared memory | ~100 KB, 2 CTAs an SM | ~37 KB |
+| data path | TMA + mbarrier, `wgmma.m64n64k16`, q parked in the bias slot | `cp.async` ring, `ldmatrix`, `mma.sync.m16n8k16` |
+| written for | L 768-2048, samples sharing one bias plane | L = the MSA depth (2-8 key tiles), hundreds of rows |
+| bias | a mandatory tile (`BIAS_FREE=1` skips its traffic, not the design) | none anywhere in it |
+
+Four kernels, FlashAttention-2 as the engine's own A100 attention family lays it out (`augmented_attention/cuda/sm80`, whose PTX
+helpers this family copies -- that header says every kernel family owns its own), with the bias machinery removed and the per-row key
+mask kept:
+
+* `col_fwd` -- one CTA per (row, head, 64-query tile); K | V stream through a 3-stage `cp.async` ring with the key tile's penalties;
+  per tile S = Q K^T, online softmax in base 2, O += P V. Writes O bf16 and the row log-sum-exp.
+* `col_delta` -- `delta[a, h, i] = sum_d o dO`, fp32 accumulation over bf16 operands.
+* `col_dkv` -- one CTA per (row, head, 64-key tile); K and V sit in registers as the A operands while the query tiles stream;
+  `dv += P^T dO`, `dk += dS^T Q`. A masked key's gradients are exactly zero, so its penalty is applied once in the epilogue rather
+  than inside the loop.
+* `col_dq` -- one CTA per (row, head, 64-query tile), key tiles streaming; `dq += dS K`, with the penalties INSIDE the loop (dq sums
+  over the keys, so a masked key's dS has to be zero there).
+
+Operands are the module's own `[A, L, H, D]` bf16, taken as they are: nothing is reshaped, q is not pre-scaled (`log2(e) / sqrt(D)` is
+applied inside), and the gradients come back bf16 -- the conversion passes that cost the pair-bias wiring 0.024-0.071 ms a call do not
+exist here. Every layout the kernels rely on is checked at the ENTRY POINT, not at the call site: they read raw pointers, and this
+family has already paid once for a transposed view being read as its own transpose.
+
+**The kernel is faster than the Triton core at every depth, in both directions.** Core against core, A 215 rows, no bias, ms forward /
+forward+backward, over the tiles that change the CTA's shape (`COL_NW` warps, `COL_BN_F` the forward's key tile, `COL_BN_B` the
+backward's streamed tile):
+
+| build | L 128 | L 256 | L 512 |
+|---|---|---|---|
+| the `triton` core | 0.094 / 0.353 | 0.153 / 0.600 | 0.369 / 1.516 |
+| **`4 / 64 / 32` (shipped)** | **0.041 / 0.174** | **0.107 / 0.440** | **0.347 / 1.344** |
+| | 2.30x / 2.03x | 1.43x / 1.36x | 1.06x / 1.13x |
+| `4 / 64 / 64` | 0.041 / 0.180 | 0.107 / 0.459 | 0.345 / 1.430 |
+| `8 / 64 / 32` | 0.042 / 0.173 | 0.109 / 0.437 | 0.353 / 1.363 |
+| `8 / 64 / 64` | 0.042 / 0.169 | 0.109 / 0.426 | 0.357 / 1.353 |
+| `4 / 128 / 64` | 0.054 / 0.193 | 0.127 / 0.478 | 0.427 / 1.508 |
+
+The shipped tile is the best of them or within 3 % at every depth (summed over the three depths its backward is 1.958 ms against
+1.948 for `8 / 64 / 64`: a dead heat), so the tile is not a lever here.
+
+**The module call is not, yet, and the difference is outside the kernel.** `MSAColumnAttention` at L 215, ms forward /
+forward+backward, measured in BOTH backend orders because whichever is timed last sees the warmest clocks:
+
+| MSA rows | `pytorch` | `cuda` | `triton` | cuda vs triton |
+|---|---|---|---|---|
+| 128 | 0.876 / 2.353 | 0.331 / 1.306 | 0.347 / 1.312 | **1.05x / 1.00x** |
+| 256 | 2.268 / 5.956 | 0.609 / 2.231 | 0.598 / 2.173 | 0.98x / 0.97x |
+| 512 | 6.687 / 16.715 | 1.273 / 4.244 | 1.234 / 4.088 | 0.97x / 0.96x |
+| 128 (order swapped) | 0.878 / 2.332 | 0.329 / 1.262 | 0.344 / 1.259 | 1.04x / 1.00x |
+| 256 (order swapped) | 2.254 / 5.895 | 0.610 / 2.240 | 0.598 / 2.180 | 0.98x / 0.97x |
+| 512 (order swapped) | 6.648 / 16.716 | 1.282 / 4.245 | 1.236 / 4.054 | 0.96x / 0.96x |
+
+The swap changes nothing, so the 2-4 % is real and not an artifact of the measurement order. Two things were found and fixed on the way
+there, both worth their own line:
+
+* `_cuda_core` took the samples ONE AT A TIME (`query[b]`), because the pair-bias core needs one bias plane a call. `select`'s gradient
+  is a zero tensor of the whole operand plus a scatter into it -- three times, for q, k and v, 28 MB each at 256 rows and 56 at 512.
+  With no bias there is no reason for it: the column kernel's row axis is just "independent attentions", so B and R fold into it and the
+  call is ONE, on views. That took the backward from 0.93x / 0.92x to 0.97x / 0.96x at 256 / 512 rows.
+* subtracting the cores, what remains is ~295 us of non-core backward at 512 rows that the `cuda` path pays and the `triton` path does
+  not, against a core that is 150 us faster. That residue is what is left to find, and it is not in this kernel.
+
+So **`column.ENABLED` ships as False**: the kernel is here, correct and faster core for core, but the module call it serves is 2-4 %
+behind `triton` at 256 and 512 rows, and a path that loses is not made the default on the strength of its kernel alone. The next lever
+is NOT a faster kernel: the deficit is already outside the kernel, so making the core faster cannot reach it. (Fusing `col_dq` into
+`col_dkv` to drop its recompute of S is a real optimisation of the core and is parked for exactly that reason -- the core is the half
+that already wins.) What remains is to find those microseconds by looking at them: a CUDA timeline of the module's forward+backward,
+`cuda` against `triton`, same inputs, and a diff of the two kernel lists -- the residue has to be sitting in it as concrete passes.
 
 ### The extra-MSA stack's 8-wide heads, and why there is no 8-wide core
 

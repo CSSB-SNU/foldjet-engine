@@ -138,3 +138,30 @@ def test_batch_equals_per_sample_calls():
         both = module(msa, pair, mask)
         one = torch.cat([module(msa[b : b + 1], pair[b : b + 1], mask[b : b + 1]) for b in range(3)])
     assert torch.equal(both, one)
+
+
+def test_column_kernel_takes_its_layouts_at_the_entry_point():
+    """The column attention's own kernel reads raw pointers and checks nothing itself, so its ENTRY POINT does.
+
+    The mask the module hands it is a transposed view of the MSA mask, and an elementwise op over one may hand back a permuted output:
+    read as a row-major plane, that is the mask's own transpose, silently. ``column.attention`` makes it contiguous; the extension
+    refuses one that is not, with a reason.
+    """
+    from foldjet_engine.kernels.msa_attention.cuda import column
+
+    A, L, H, D = 8, 128, 8, 32
+    q, k, v = (torch.randn(A, L, H, D, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    pen = torch.zeros(L, A, device="cuda").t()  # a transposed view, as the module's frame produces
+    assert not pen.is_contiguous()
+    with torch.no_grad():
+        got = column.attention(q, k, v, pen)  # the entry point makes it contiguous
+        want = column.attention(q, k, v, pen.contiguous())
+    assert torch.equal(got, want)
+
+    o = torch.empty_like(q)
+    lse = torch.empty(A, H, L, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        column._ext(D).col_fwd(q, k, v, pen, o, lse)
+    wide = torch.randn(A, L, H, 2 * D, device="cuda", dtype=torch.bfloat16)[..., :D]  # the right shape, not the right strides
+    with pytest.raises(RuntimeError, match="contiguous"):
+        column._ext(D).col_fwd(wide, k, v, None, o, lse)

@@ -43,8 +43,13 @@ def prebuild(target, rows):
         biased = r["module"] == "MSARowAttentionWithPairBias"
         layouts.setdefault((n_head, pad, d_head, biased), set()).add(r["mode"])
 
+    from . import column
+
     for (n_head, pad, d_head, biased), modes in sorted(layouts.items()):
         free = not biased
+        # the column attention's own kernel (col_attn_sm90.cu): one build per head width it serves, forward and backward in one extension
+        if free and d_head in column.HEAD_DIMS:
+            yield ft.partial(column._ext, d_head)
         yield ft.partial(h100._ext, "attn_fwd", h100._defs(n_head, pad, d_head, bias_free=free))
         if "train" in modes:
             yield ft.partial(h100._ext, "attn_dq", h100._defs(n_head, pad, d_head, dq=True, bias_free=free, extra=("BWD_BF16=1",)))
