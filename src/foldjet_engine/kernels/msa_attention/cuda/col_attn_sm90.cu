@@ -210,6 +210,22 @@ DEVI void wgmma_m64n64k16_ss(float (&d)[32], Desc a, Desc b) {
                : "l"(a.v), "l"(b.v), "n"(SCALE_D));
 }
 
+// D = A B + (SCALE_D ? D : 0) with BOTH operands from descriptors, n = 32 -> 16 accumulators a thread. The n = 64 form above and this one
+// differ only in the accumulator count; the operand numbering shifts with it, which is why they are written out rather than generated.
+template <int SCALE_D>
+DEVI void wgmma_m64n32k16_ss(float (&d)[16], Desc a, Desc b) {
+  asm volatile("{\n"
+               ".reg .pred p;\n"
+               "setp.ne.b32 p, %18, 0;\n"
+               "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, "
+               "%16, %17, p, 1, 1, 0, 0;\n"
+               "}\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]),
+                 "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+               : "l"(a.v), "l"(b.v), "n"(SCALE_D));
+}
+
 // How many CTAs a multiprocessor must be able to hold, as a hint to the register allocator. It is not a cap on residency, it is a floor
 // on it: the compiler keeps registers low enough that this many of these CTAs fit. At 2 it may spend ~128 registers a thread, which
 // leaves 8 warps an SM -- 12.5 % occupancy on kernels the roofline says are LATENCY bound (col_dq sits at 24 % of its memory roofline
@@ -219,11 +235,19 @@ DEVI void wgmma_m64n64k16_ss(float (&d)[32], Desc a, Desc b) {
 #define COL_OCC 2
 #endif
 
-// Issue the forward's two GEMMs with sm_90a's warpgroup MMA instead of per-warp mma.sync. OFF by default: the mma.sync path is the one
-// every measured cell was taken on, and it stays the fallback for any shape or card the wgmma path does not serve.
+// Which kernels issue their GEMMs with sm_90a's warpgroup MMA instead of per-warp mma.sync. A BITMASK, one bit a kernel, so that each
+// port can be measured against the mma.sync build of the other two rather than all three at once:
+//
+//   bit 0 (1) = col_fwd    bit 1 (2) = col_dq    bit 2 (4) = col_dkv
+//
+// 0 by default: the mma.sync path is the one every measured cell was taken on, and it stays the fallback for any shape or card the wgmma
+// path does not serve (it serves HD 32 with the 64 / 32-key tiles only -- the swizzle is written for a 64-byte row).
 #ifndef COL_WGMMA
 #define COL_WGMMA 0
 #endif
+#define COL_WG_FWD (COL_WGMMA & 1)
+#define COL_WG_DQ (COL_WGMMA & 2)
+#define COL_WG_DKV (COL_WGMMA & 4)
 
 // [rows][HD] bf16 tile: HD / 8 granules of 16 B in a row of an ODD number of granules, so the 8 rows of an ldmatrix matrix fall into 8
 // different bank groups with no swizzle.
@@ -801,6 +825,169 @@ __global__ void __launch_bounds__(G::NTHR, COL_OCC) col_dkv(const BwdParams p) {
   }
 }
 
+// ------------------------------------------------------------------------------------------------ dK / dV, warpgroup MMA
+// The same pass as col_dkv above with its FOUR GEMMs issued as wgmma, all of them m64n32k16 at HD 32 with a 32-query tile:
+//
+//   S^T  = K  Q^T    both from shared memory, contraction over CHANNELS -> trans 0, k-step +2
+//   dP^T = V  dO^T   both from shared memory, contraction over CHANNELS -> trans 0, k-step +2
+//   dV  += P^T dO    A = P^T  from registers, B = dO, contraction over QUERIES -> trans_b 1, k-step +64
+//   dK  += dS^T Q    A = dS^T from registers, B = Q,  contraction over QUERIES -> trans_b 1, k-step +64
+//
+// This is the kernel the port should help most: the mma.sync version holds the K and V tiles as `kf[KS][4]` and `vf[KS][4]` for its whole
+// life -- 16 registers that exist only because mma.sync cannot read A out of shared memory -- and it was already the kernel nearest its
+// register ceiling (150 a thread at COL_OCC 2). With both tiles addressed by a descriptor those registers are simply gone.
+//
+// dV and dK are issued in ONE group off two register sets, which costs 8 registers for the second packing and saves a round trip: the
+// mma.sync path has to finish dV before it may overwrite `pa` with dS, and here the two GEMMs are in flight together.
+template <int HD_, int BN_, int NST_>
+struct DkvWgCfg {
+  static constexpr int HD = HD_, BN = BN_, NST = NST_;
+  static constexpr int NW = 4, NTHR = 128, BK = 64;  // one warpgroup; wgmma's m is 64 keys
+  static constexpr int NT = BN / 8;                  // column groups of S^T and dP^T (the columns are QUERIES here)
+  static constexpr int KS = HD / 16;                 // k-steps over channels
+  static constexpr int KQ = BN / 16;                 // k-steps over queries
+  static constexpr int NO = HD / 8;                  // column groups of dK / dV
+  static constexpr int KB = BN / 16;
+  using T = TileSw<HD>;
+  static constexpr int HG = T::HG;
+  static constexpr int KV_BYTES = BK * T::PITCH;  // the K tile; the V tile is the same size
+  static constexpr int QD_BYTES = BN * T::PITCH;
+  static constexpr int ROWT_BYTES = 2 * BN * 4;  // lse | delta for the query tile
+  static constexpr int OFF_K = 0, OFF_V = KV_BYTES, OFF_STAGE = 2 * KV_BYTES;
+  static constexpr int STAGE = ((2 * QD_BYTES + ROWT_BYTES + 1023) / 1024) * 1024;
+  static constexpr int SMEM = OFF_STAGE + NST * STAGE + 1024;  //: slack to round the dynamic base up
+  static constexpr int NC = 2 * BN * HG;
+  static constexpr int QDN = (NC + NTHR - 1) / NTHR;
+};
+
+template <class G>
+__global__ void __launch_bounds__(G::NTHR, COL_OCC) col_dkv_wg(const BwdParams p) {
+  constexpr int HD = G::HD, NO = G::NO, NT = G::NT, KS = G::KS, KQ = G::KQ, HG = G::HG, BN = G::BN, NST = G::NST, KB = G::KB;
+  using T = typename G::T;
+  static_assert(HD == 32, "the swizzle here is written for a 64-byte row, i.e. HD 32");
+  static_assert(BN == 32, "S^T and dP^T are issued as n = 32, so the query tile is 32");
+  static_assert(G::NTHR == 128 && G::BK == 64, "wgmma is a warpgroup instruction: one CTA is one warpgroup of 64 keys");
+  extern __shared__ __align__(16) uint8_t smem_raw[];
+  const uint32_t sbase = (smem_u32(smem_raw) + 1023u) & ~1023u;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int kt = blockIdx.x, a = blockIdx.y, h = blockIdx.z;
+  const int L = p.L, NJ = L / BN;
+  const long long rowtok = (long long)a * p.ss;
+  const int g8 = lane >> 2, q4 = lane & 3;
+
+  auto issue = [&](int s) {
+    if (s < NJ) {
+      const uint32_t st = sbase + G::OFF_STAGE + (s % NST) * G::STAGE;
+#pragma unroll
+      for (int it = 0; it < G::QDN; ++it) {
+        const int c = tid + it * G::NTHR;
+        if (G::NC % G::NTHR == 0 || c < G::NC) {
+          const int which = c / (BN * HG), w = c - which * BN * HG, token = w / HG, g = w - token * HG;
+          const __nv_bfloat16* src = (which ? p.dov : p.q) + (rowtok + s * BN + token) * p.ld + h * HD + g * 8;
+          cp_async16(st + which * G::QD_BYTES + T::off(token, g), src);
+        }
+      }
+      if (tid < BN / 4) {
+        const long long ri = ((long long)a * p.H + h) * p.L + s * BN + tid * 4;
+        cp_async16(st + 2 * G::QD_BYTES + tid * 16, p.lse + ri);
+        cp_async16(st + 2 * G::QD_BYTES + BN * 4 + tid * 16, p.delta + ri);
+      }
+    }
+    cp_async_commit();
+  };
+
+  for (int c = tid; c < G::BK * HG; c += G::NTHR) {
+    const int token = c / HG, g = c - token * HG;
+    cp_async16(sbase + G::OFF_K + T::off(token, g), p.k + (rowtok + kt * G::BK + token) * p.ld + h * HD + g * 8);
+    cp_async16(sbase + G::OFF_V + T::off(token, g), p.v + (rowtok + kt * G::BK + token) * p.ld + h * HD + g * 8);
+  }
+#pragma unroll
+  for (int s = 0; s < NST - 1; ++s) issue(s);
+
+  float dkacc[NO][4], dvacc[NO][4];
+#pragma unroll
+  for (int i = 0; i < NO; ++i) {
+    dkacc[i][0] = dkacc[i][1] = dkacc[i][2] = dkacc[i][3] = 0.f;
+    dvacc[i][0] = dvacc[i][1] = dvacc[i][2] = dvacc[i][3] = 0.f;
+  }
+  // The K and V tiles are the A operand of every GEMM and they never move -- in the mma.sync path they are 16 registers of ldmatrix
+  // fragments, here two descriptors.
+  const Desc dkd = make_desc_sw64(sbase + G::OFF_K), dvd = make_desc_sw64(sbase + G::OFF_V);
+
+  for (int s = 0; s < NJ; ++s) {
+    cp_async_wait<NST - 2>();
+    __syncthreads();
+    issue(s + NST - 1);
+    const uint32_t st = sbase + G::OFF_STAGE + (s % NST) * G::STAGE;
+    const uint32_t qbase = st, dobase = st + G::QD_BYTES, rowt = st + 2 * G::QD_BYTES;
+    const Desc dqd = make_desc_sw64(qbase), ddod = make_desc_sw64(dobase);
+
+    float sacc[NT][4], dpacc[NT][4];
+    wg_fence_operand();
+    wg_fence();
+    {
+      float(&s16)[16] = reinterpret_cast<float(&)[16]>(sacc);
+      float(&d16)[16] = reinterpret_cast<float(&)[16]>(dpacc);
+      wgmma_m64n32k16_ss<0>(s16, dkd, dqd);
+      wgmma_m64n32k16_ss<0>(d16, dvd, ddod);
+#pragma unroll
+      for (int ks = 1; ks < KS; ++ks) {
+        wgmma_m64n32k16_ss<1>(s16, desc_add(dkd, ks * DESC_K_CHAN), desc_add(dqd, ks * DESC_K_CHAN));
+        wgmma_m64n32k16_ss<1>(d16, desc_add(dvd, ks * DESC_K_CHAN), desc_add(ddod, ks * DESC_K_CHAN));
+      }
+    }
+    wg_commit();
+    wg_wait<0>();
+
+    // P^T = 2^(scl k.q - lse[q]); the key penalty is NOT needed here (a masked key's dk / dv are zeroed in the epilogue)
+    uint32_t pv[KB][4], pk[KB][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      const uint2 lu = lds64(rowt + (8 * nt + 2 * q4) * 4);
+      const float l0 = __uint_as_float(lu.x), l1 = __uint_as_float(lu.y);
+      sacc[nt][0] = ex2f(fmaf(sacc[nt][0], p.scl, -l0));
+      sacc[nt][1] = ex2f(fmaf(sacc[nt][1], p.scl, -l1));
+      sacc[nt][2] = ex2f(fmaf(sacc[nt][2], p.scl, -l0));
+      sacc[nt][3] = ex2f(fmaf(sacc[nt][3], p.scl, -l1));
+      pv[nt >> 1][(nt & 1) * 2] = pack_bf16(sacc[nt][0], sacc[nt][1]);
+      pv[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16(sacc[nt][2], sacc[nt][3]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      const uint2 du = lds64(rowt + BN * 4 + (8 * nt + 2 * q4) * 4);
+      const float d0 = __uint_as_float(du.x), d1 = __uint_as_float(du.y);
+      pk[nt >> 1][(nt & 1) * 2] = pack_bf16(sacc[nt][0] * (dpacc[nt][0] - d0), sacc[nt][1] * (dpacc[nt][1] - d1));
+      pk[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16(sacc[nt][2] * (dpacc[nt][2] - d0), sacc[nt][3] * (dpacc[nt][3] - d1));
+    }
+
+    wg_fence();  // `pv` and `pk` were written by ordinary instructions and are about to be read as A operands
+    {
+      float(&v16)[16] = reinterpret_cast<float(&)[16]>(dvacc);
+      float(&k16)[16] = reinterpret_cast<float(&)[16]>(dkacc);
+#pragma unroll
+      for (int c = 0; c < KQ; ++c) {
+        wgmma_m64n32k16_rs<1, 1>(v16, pv[c], desc_add(ddod, c * DESC_K_ROW));
+        wgmma_m64n32k16_rs<1, 1>(k16, pk[c], desc_add(dqd, c * DESC_K_ROW));
+      }
+    }
+    wg_commit();
+    wg_wait<0>();
+  }
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int key = kt * G::BK + warp * 16 + g8 + 8 * hh;
+    const long long tok = rowtok + key;
+    const bool ok = p.kpen == nullptr || __ldg(p.kpen + (long long)a * p.L + key) == 0.f;
+#pragma unroll
+    for (int nt = 0; nt < NO; ++nt) {
+      const float k0 = ok ? dkacc[nt][2 * hh] * p.sm_scale : 0.f, k1 = ok ? dkacc[nt][2 * hh + 1] * p.sm_scale : 0.f;
+      const float v0 = ok ? dvacc[nt][2 * hh] : 0.f, v1 = ok ? dvacc[nt][2 * hh + 1] : 0.f;
+      stg32(p.dk + tok * p.ld + h * HD + 8 * nt + 2 * q4, pack_bf16(k0, k1));
+      stg32(p.dv + tok * p.ld + h * HD + 8 * nt + 2 * q4, pack_bf16(v0, v1));
+    }
+  }
+}
+
 // ------------------------------------------------------------------------------------------------ backward, query side
 template <int HD_, int BN_, int NW_, int NKV_>
 struct DqCfg {
@@ -934,6 +1121,162 @@ __global__ void __launch_bounds__(G::NTHR, COL_OCC) col_dq(const BwdParams p) {
   }
 }
 
+// ------------------------------------------------------------------------------------------------ dQ, warpgroup MMA
+// The same pass as col_dq above, with its THREE GEMMs issued as wgmma. All three are m64n32k16 at HD 32 with a 32-key tile, which is the
+// shape the dQ tile sweep already picked (64 and 128 keys both lost; docs/h100/msa_attention.md), so n = 32 is not a restriction this port
+// introduces:
+//
+//   S  = Q  K^T   both operands from shared memory, contraction over CHANNELS  -> trans 0, k-step +2
+//   dP = dO V^T   both operands from shared memory, contraction over CHANNELS  -> trans 0, k-step +2
+//   dQ += dS K    A = dS from REGISTERS (it was just computed there), B = K,   contraction over KEYS while K is [key][chan]
+//                 -> trans_b 1, k-step +64 (a whole 16 rows of a 64-byte pitch)
+//
+// What the port removes is the ldmatrix staging of Q and dO -- in the mma.sync path those are `qa[KS][4]` and `da[KS][4]`, 16 registers
+// held for the kernel's whole life, plus the two K / V `ldsm_x4` pairs every inner step. The accumulators, the online softmax inputs
+// (lse, delta), the key penalties and the epilogue are untouched: wgmma's accumulator fragment for m64nNk16 IS the m16n8k16 D fragment
+// tiled over the warpgroup's four warps, so "warp owns 16 rows, lane>>2 the row, lane&3 the column pair" still holds.
+template <int HD_, int BN_, int NKV_>
+struct DqWgCfg {
+  static constexpr int HD = HD_, BN = BN_, NKV = NKV_;
+  static constexpr int NW = 4, NTHR = 128, BQ = 64;  // one warpgroup; wgmma's m is 64
+  static constexpr int NT = BN / 8;                  // column groups of S and dP
+  static constexpr int KS = HD / 16;                 // k-steps over channels
+  static constexpr int KV = BN / 16;                 // k-steps over keys
+  static constexpr int NO = HD / 8;                  // column groups of dQ
+  static constexpr int KB = BN / 16;
+  using T = TileSw<HD>;
+  static constexpr int HG = T::HG;
+  static constexpr int Q_BYTES = BQ * T::PITCH;
+  static constexpr int KV_BYTES = 2 * BN * T::PITCH;
+  static constexpr int PEN_BYTES = BN * 4;
+  static constexpr int OFF_Q = 0, OFF_DO = Q_BYTES, OFF_KV = 2 * Q_BYTES;
+  // Every tile base has to sit on the swizzle period (8 rows x 64 B = 512 B). Q_BYTES is 4096 and the stage is rounded to 1024, so Q, dO,
+  // each stage, and the V tile inside a stage (at + KV_BYTES / 2) are all on it.
+  static constexpr int STAGE = ((KV_BYTES + PEN_BYTES + 1023) / 1024) * 1024;
+  static constexpr int SMEM = OFF_KV + NKV * STAGE + 1024;  //: slack to round the dynamic base up
+  static constexpr int NC = 2 * BN * HG;
+  static constexpr int KVN = (NC + NTHR - 1) / NTHR;
+};
+
+template <class G>
+__global__ void __launch_bounds__(G::NTHR, COL_OCC) col_dq_wg(const BwdParams p) {
+  constexpr int HD = G::HD, NO = G::NO, NT = G::NT, KS = G::KS, KV = G::KV, HG = G::HG, BN = G::BN, NKV = G::NKV, KB = G::KB;
+  using T = typename G::T;
+  static_assert(HD == 32, "the swizzle here is written for a 64-byte row, i.e. HD 32");
+  static_assert(BN == 32, "S and dP are issued as n = 32, so the key tile is 32");
+  static_assert(G::NTHR == 128, "wgmma is a warpgroup instruction: one CTA is one warpgroup");
+  // The translation unit's one `extern __shared__` array is declared 16-byte aligned by the other kernels and 16 is what every
+  // declaration gets, so the swizzle's alignment is taken HERE and SMEM carries the slack for it.
+  extern __shared__ __align__(16) uint8_t smem_raw[];
+  const uint32_t sbase = (smem_u32(smem_raw) + 1023u) & ~1023u;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int qt = blockIdx.x, a = blockIdx.y, h = blockIdx.z;
+  const int L = p.L, NJ = L / BN;
+  const long long rowtok = (long long)a * p.ss;
+  const int g8 = lane >> 2, q4 = lane & 3;
+
+  auto issue = [&](int j) {
+    if (j < NJ) {
+      const uint32_t st = sbase + G::OFF_KV + (j % NKV) * G::STAGE;
+#pragma unroll
+      for (int it = 0; it < G::KVN; ++it) {
+        const int c = tid + it * G::NTHR;
+        if (G::NC % G::NTHR == 0 || c < G::NC) {
+          const int which = c / (BN * HG), w = c - which * BN * HG, token = w / HG, g = w - token * HG;
+          const __nv_bfloat16* src = (which ? p.v : p.k) + (rowtok + j * BN + token) * p.ld + h * HD + g * 8;
+          cp_async16(st + which * (G::KV_BYTES / 2) + T::off(token, g), src);
+        }
+      }
+      if (p.kpen != nullptr && tid < BN / 4) cp_async16(st + G::KV_BYTES + tid * 16, p.kpen + (long long)a * p.L + j * BN + tid * 4);
+    }
+    cp_async_commit();
+  };
+
+  for (int c = tid; c < G::BQ * HG; c += G::NTHR) {
+    const int token = c / HG, g = c - token * HG;
+    cp_async16(sbase + G::OFF_Q + T::off(token, g), p.q + (rowtok + qt * G::BQ + token) * p.ld + h * HD + g * 8);
+    cp_async16(sbase + G::OFF_DO + T::off(token, g), p.dov + (rowtok + qt * G::BQ + token) * p.ld + h * HD + g * 8);
+  }
+#pragma unroll
+  for (int j = 0; j < NKV - 1; ++j) issue(j);
+
+  float acc[NO][4];
+#pragma unroll
+  for (int i = 0; i < NO; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+  float lsev[2], dlt[2];
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const long long ri = ((long long)a * p.H + h) * p.L + qt * G::BQ + warp * 16 + g8 + 8 * hh;
+    lsev[hh] = __ldg(p.lse + ri);
+    dlt[hh] = __ldg(p.delta + ri);
+  }
+
+  const Desc dqd = make_desc_sw64(sbase + G::OFF_Q);    // Q and dO stay put for the whole kernel
+  const Desc ddod = make_desc_sw64(sbase + G::OFF_DO);
+
+  for (int j = 0; j < NJ; ++j) {
+    cp_async_wait<NKV - 2>();
+    __syncthreads();
+    issue(j + NKV - 1);
+    const uint32_t kbase = sbase + G::OFF_KV + (j % NKV) * G::STAGE, vbase = kbase + G::KV_BYTES / 2;
+    const Desc dkd = make_desc_sw64(kbase), dvd = make_desc_sw64(vbase);
+
+    // ---- S = Q K^T and dP = dO V^T, in ONE group: four independent wgmma into two accumulator sets, so the warpgroup has both GEMMs in
+    //      flight at once instead of one at a time.
+    float sacc[NT][4], dpacc[NT][4];
+    wg_fence_operand();  // the cp.async writes become visible to the async proxy wgmma reads through
+    wg_fence();
+    {
+      float(&s16)[16] = reinterpret_cast<float(&)[16]>(sacc);
+      float(&d16)[16] = reinterpret_cast<float(&)[16]>(dpacc);
+      wgmma_m64n32k16_ss<0>(s16, dqd, dkd);
+      wgmma_m64n32k16_ss<0>(d16, ddod, dvd);
+#pragma unroll
+      for (int ks = 1; ks < KS; ++ks) {
+        wgmma_m64n32k16_ss<1>(s16, desc_add(dqd, ks * DESC_K_CHAN), desc_add(dkd, ks * DESC_K_CHAN));
+        wgmma_m64n32k16_ss<1>(d16, desc_add(ddod, ks * DESC_K_CHAN), desc_add(dvd, ks * DESC_K_CHAN));
+      }
+    }
+    wg_commit();
+    wg_wait<0>();
+
+    // ---- dS = P (dP - delta), the key penalties and the packing: identical to the mma.sync path above
+    uint32_t pa[KB][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+      float p0 = 0.f, p1 = 0.f;
+      if (p.kpen != nullptr) {
+        const uint2 pu = lds64(kbase + G::KV_BYTES + (8 * nt + 2 * q4) * 4);
+        p0 = __uint_as_float(pu.x);
+        p1 = __uint_as_float(pu.y);
+      }
+      const float s0 = ex2f(fmaf(sacc[nt][0], p.scl, p0) - lsev[0]), s1 = ex2f(fmaf(sacc[nt][1], p.scl, p1) - lsev[0]);
+      const float s2 = ex2f(fmaf(sacc[nt][2], p.scl, p0) - lsev[1]), s3 = ex2f(fmaf(sacc[nt][3], p.scl, p1) - lsev[1]);
+      pa[nt >> 1][(nt & 1) * 2] = pack_bf16(s0 * (dpacc[nt][0] - dlt[0]), s1 * (dpacc[nt][1] - dlt[0]));
+      pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16(s2 * (dpacc[nt][2] - dlt[1]), s3 * (dpacc[nt][3] - dlt[1]));
+    }
+
+    // ---- dQ += dS K. A is dS, in registers and already in wgmma's A-from-registers layout; K comes from the descriptor, transposed,
+    //      because the contraction is the key axis while K is [key][chan].
+    wg_fence();  // `pa` was written by ordinary instructions and is about to be read as an A operand
+    {
+      float(&o16)[16] = reinterpret_cast<float(&)[16]>(acc);
+#pragma unroll
+      for (int c = 0; c < KV; ++c) wgmma_m64n32k16_rs<1, 1>(o16, pa[c], desc_add(dkd, c * DESC_K_ROW));
+    }
+    wg_commit();
+    wg_wait<0>();
+  }
+
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const long long tok = rowtok + qt * G::BQ + warp * 16 + g8 + 8 * hh;
+#pragma unroll
+    for (int nt = 0; nt < NO; ++nt)
+      stg32(p.dq + tok * p.ld + h * HD + 8 * nt + 2 * q4, pack_bf16(acc[nt][2 * hh] * p.sm_scale, acc[nt][2 * hh + 1] * p.sm_scale));
+  }
+}
+
 }  // namespace msacol
 
 // ------------------------------------------------------------------------------------------------ host
@@ -967,6 +1310,10 @@ using FwdG = msacol::FwdCfg<COL_HD, COL_BN_F, COL_NW, 3>;
 using FwdWgG = msacol::FwdWgCfg<COL_HD, COL_BN_F, 2>;
 using DkvG = msacol::DkvCfg<COL_HD, COL_BN_B, COL_NW, 3>;
 using DqG = msacol::DqCfg<COL_HD, COL_BN_DQ, COL_NW, 3>;
+// THREE stages, as the mma.sync dQ has, deliberately: the forward's wgmma port changed the pipeline depth at the same time as the MMA and
+// that confounds the two, which a 5 120-byte stage makes unnecessary here (8 192 + 3 x 5 120 = 24 576 B, against the mma.sync 25 984).
+using DqWgG = msacol::DqWgCfg<COL_HD, COL_BN_DQ, 3>;
+using DkvWgG = msacol::DkvWgCfg<COL_HD, COL_BN_B, 3>;
 
 constexpr float LOG2E = 1.4426950408889634f;
 
@@ -1016,7 +1363,7 @@ void col_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, c10::optional<to
                       L,
                       H,
                       LOG2E / sqrtf((float)D)};
-#if COL_WGMMA
+#if COL_WG_FWD
   TORCH_CHECK(L % FwdWgG::BQ == 0 && L % FwdWgG::BN == 0, "L ", L, ": a multiple of ", FwdWgG::BQ, " and ", FwdWgG::BN, " expected");
   if (FwdWgG::SMEM > 48 * 1024)
     cudaFuncSetAttribute(msacol::col_fwd_wg<FwdWgG>, cudaFuncAttributeMaxDynamicSharedMemorySize, FwdWgG::SMEM);
@@ -1091,12 +1438,26 @@ void col_bwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor do
                       LOG2E / sqrtf((float)D),
                       1.0f / sqrtf((float)D)};
   auto stream = at::cuda::getCurrentCUDAStream();
+#if COL_WG_DKV
+  TORCH_CHECK(L % DkvWgG::BK == 0 && L % DkvWgG::BN == 0, "L ", L, ": a multiple of ", DkvWgG::BK, " and ", DkvWgG::BN, " expected");
+  if (DkvWgG::SMEM > 48 * 1024)
+    cudaFuncSetAttribute(msacol::col_dkv_wg<DkvWgG>, cudaFuncAttributeMaxDynamicSharedMemorySize, DkvWgG::SMEM);
+  msacol::col_dkv_wg<DkvWgG><<<dim3(L / DkvWgG::BK, A, H), DkvWgG::NTHR, DkvWgG::SMEM, stream>>>(p);
+#else
   if (DkvG::SMEM > 48 * 1024)
     cudaFuncSetAttribute(msacol::col_dkv<DkvG>, cudaFuncAttributeMaxDynamicSharedMemorySize, DkvG::SMEM);
+  msacol::col_dkv<DkvG><<<dim3(L / DkvG::BK, A, H), DkvG::NTHR, DkvG::SMEM, stream>>>(p);
+#endif
+#if COL_WG_DQ
+  TORCH_CHECK(L % DqWgG::BQ == 0 && L % DqWgG::BN == 0, "L ", L, ": a multiple of ", DqWgG::BQ, " and ", DqWgG::BN, " expected");
+  if (DqWgG::SMEM > 48 * 1024)
+    cudaFuncSetAttribute(msacol::col_dq_wg<DqWgG>, cudaFuncAttributeMaxDynamicSharedMemorySize, DqWgG::SMEM);
+  msacol::col_dq_wg<DqWgG><<<dim3(L / DqWgG::BQ, A, H), DqWgG::NTHR, DqWgG::SMEM, stream>>>(p);
+#else
   if (DqG::SMEM > 48 * 1024)
     cudaFuncSetAttribute(msacol::col_dq<DqG>, cudaFuncAttributeMaxDynamicSharedMemorySize, DqG::SMEM);
-  msacol::col_dkv<DkvG><<<dim3(L / DkvG::BK, A, H), DkvG::NTHR, DkvG::SMEM, stream>>>(p);
   msacol::col_dq<DqG><<<dim3(L / DqG::BQ, A, H), DqG::NTHR, DqG::SMEM, stream>>>(p);
+#endif
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "col_bwd launch failed");
 }
 
