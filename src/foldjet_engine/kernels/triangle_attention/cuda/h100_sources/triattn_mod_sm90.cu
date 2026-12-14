@@ -336,7 +336,9 @@ __device__ __forceinline__ float sigmoid_t(float x) {   // 0.5 + 0.5 tanh(x / 2)
   return fmaf(0.5f, t, 0.5f);
 }
 
-template <bool GLN>
+// RES: the residual add of the epilogue (out = x + drop o update); RES = false is the update-only form (out = drop o update, the
+// bias on the fp32 accumulator and ONE rounding, to the update's own magnitude).  x is still staged when GLN (the LayerNorm reads it).
+template <bool GLN, bool RES = true>
 __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
     // tr: the ending node.  1: the tiles are rows of the transposed pair (x / out through the 4-D maps, g / o as stored); 2: the tiles
     // are rows of the pair as stored (x / out plain) and o is read transposed through its 4-D map -- one strided stream instead of two
@@ -501,7 +503,7 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
     for (int kb = 0; kb < 8; ++kb) mma_rs_n128<0>(acc, ua[kb], desc_k128(sW + (kb >> 2) * C * 128 + (kb & 3) * 32), kb ? 1u : 0u);
     wg_commit();
     // the residual and the dropout scale meanwhile
-    if constexpr (!GLN) {
+    if constexpr (!GLN && RES) {
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) ldsm_x4(chunk(xs, 2 * kb + lcol8), xa[kb]);
     }
@@ -513,7 +515,8 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
     for (int i = 0; i < 16; ++i)
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
-        const float2 xv = bf2f(xa[i >> 1][2 * (i & 1) + hf]);
+        float2 xv = make_float2(0.f, 0.f);                 // (RES: the residual operand, loaded where it always was)
+        if constexpr (RES) xv = bf2f(xa[i >> 1][2 * (i & 1) + hf]);
         float2 dv = make_float2(1.f, 1.f);
         if (DROP != nullptr) dv = bf2f(dfr[i][hf]);
         if (BO != nullptr) {                              // columns 8 i + 2 t4, + 1 of the accumulator block
@@ -521,8 +524,13 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
           acc[4 * i + 2 * hf] += bv.x;
           acc[4 * i + 2 * hf + 1] += bv.y;
         }
-        acc[4 * i + 2 * hf] = fmaf(acc[4 * i + 2 * hf], dv.x, xv.x);
-        acc[4 * i + 2 * hf + 1] = fmaf(acc[4 * i + 2 * hf + 1], dv.y, xv.y);
+        if constexpr (RES) {
+          acc[4 * i + 2 * hf] = fmaf(acc[4 * i + 2 * hf], dv.x, xv.x);
+          acc[4 * i + 2 * hf + 1] = fmaf(acc[4 * i + 2 * hf + 1], dv.y, xv.y);
+        } else {                                          // the update alone: no carrier to round against
+          acc[4 * i + 2 * hf] *= dv.x;
+          acc[4 * i + 2 * hf + 1] *= dv.y;
+        }
       }
     // stage over this warp's rows of the stage's first tile (its own rows: no other warp reads them) and store
 #pragma unroll
@@ -1618,7 +1626,7 @@ std::vector<torch::Tensor> tri_front_vt(torch::Tensor x, torch::Tensor lnw, torc
 // LayerNorm (`lnw` / `lnb` fp32 [128], `eps`): g = LN(x) . Wg^T is projected here (fp32, never stored) and `g` is not read (may be empty)
 torch::Tensor tri_tail(torch::Tensor g, torch::Tensor o, torch::Tensor x, torch::Tensor wo, torch::Tensor drop, int64_t L, bool trans,
                        c10::optional<torch::Tensor> out_into, c10::optional<torch::Tensor> bo, c10::optional<torch::Tensor> gb,
-                       c10::optional<torch::Tensor> wg, c10::optional<torch::Tensor> lnw, c10::optional<torch::Tensor> lnb, double eps) {
+                       c10::optional<torch::Tensor> wg, c10::optional<torch::Tensor> lnw, c10::optional<torch::Tensor> lnb, double eps, bool update) {
   for (const auto* b : {&bo, &gb, &lnw, &lnb})
     if (b->has_value())
       TORCH_CHECK((*b)->is_cuda() && (*b)->scalar_type() == torch::kFloat32 && (*b)->is_contiguous() && (*b)->numel() == C,
@@ -1650,12 +1658,15 @@ torch::Tensor tri_tail(torch::Tensor g, torch::Tensor o, torch::Tensor x, torch:
   if (!attr) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(tri_tail_sm90<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, tl::Cfg<false>::SMEM));
     C10_CUDA_CHECK(cudaFuncSetAttribute(tri_tail_sm90<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, tl::Cfg<true>::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tri_tail_sm90<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, tl::Cfg<false>::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tri_tail_sm90<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, tl::Cfg<true>::SMEM));
     attr = true;
   }
   const int ntiles = (int)(R / tl::BM);
   const int jb = (int)(L / tl::BM), grid = std::max(jb, std::min(ntiles, num_sms(x.device().index())) / jb * jb);   // a multiple of the j blocks
-  (gln ? tri_tail_sm90<true> : tri_tail_sm90<false>)<<<grid, tl::THREADS, gln ? tl::Cfg<true>::SMEM : tl::Cfg<false>::SMEM,
-                                                       at::cuda::getCurrentCUDAStream()>>>(
+  // the update-only form is its own instantiation: the residual form (RES = true) is the kernel it always was
+  auto tail = update ? (gln ? tri_tail_sm90<true, false> : tri_tail_sm90<false, false>) : (gln ? tri_tail_sm90<true, true> : tri_tail_sm90<false, true>);
+  tail<<<grid, tl::THREADS, gln ? tl::Cfg<true>::SMEM : tl::Cfg<false>::SMEM, at::cuda::getCurrentCUDAStream()>>>(
       (int)L, ntiles, dr ? reinterpret_cast<const __nv_bfloat16*>(drop.data_ptr<at::BFloat16>()) : nullptr, tr,
       bo.has_value() ? bo->data_ptr<float>() : nullptr, gb.has_value() ? gb->data_ptr<float>() : nullptr, gm, om, xm, wm, ym, wgm,
       gln ? lnw->data_ptr<float>() : nullptr, gln ? lnb->data_ptr<float>() : nullptr, (float)eps);
@@ -1997,7 +2008,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("tri_tail", &tri_tail, "sm90 TriangleAttention tail: x + drop o ((sigmoid(g [+ gb]) o o) . Wo^T [+ bo])", py::arg("g"),
         py::arg("o"), py::arg("x"), py::arg("wo"), py::arg("drop"), py::arg("L"), py::arg("trans") = false, py::arg("out") = py::none(),
         py::arg("bo") = py::none(), py::arg("gb") = py::none(), py::arg("wg") = py::none(), py::arg("lnw") = py::none(),
-        py::arg("lnb") = py::none(), py::arg("eps") = 1e-5);
+        py::arg("lnb") = py::none(), py::arg("eps") = 1e-5, py::arg("update") = false);
   m.def("tri_front_vt", &tri_front_vt, "sm90 TriangleAttention front with V as e4m3 hi / lo V^T planes (static per-head scale)",
         py::arg("x"), py::arg("lnw"), py::arg("lnb"), py::arg("eps"), py::arg("w4"), py::arg("wb16"), py::arg("mask"), py::arg("B"), py::arg("L"), py::arg("scale"),
         py::arg("trans"), py::arg("vinv"), py::arg("ovf"), py::arg("planes") = 2, py::arg("qkinv") = py::none());

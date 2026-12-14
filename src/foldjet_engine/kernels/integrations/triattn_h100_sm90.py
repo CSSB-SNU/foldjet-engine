@@ -25,6 +25,8 @@ from foldjet_engine.kernels._compile import device_constant, opaque
 FUSED, GENERIC = 0, 1
 #: variant bits of the training ops (``_variant``)
 FLIP, UNTRANSPOSED, DUAL = 1, 2, 4
+#: not a module property: the call asks for the update alone (``residual=False``, no residual add); OR-ed into the ops' ``variant``
+UPDATE = 8
 
 
 def _fused_shape(module, pair) -> bool:
@@ -45,15 +47,16 @@ def _trains(module, pair) -> bool:
     return torch.is_grad_enabled() and (pair.requires_grad or any(p.requires_grad for p in module.parameters()))
 
 
-def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | None:
-    """FUSED, GENERIC or None (not served): the mathematical and resource contract, before touching the CUDA builder."""
+def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool = False) -> int | None:
+    """FUSED, GENERIC or None (not served): the mathematical and resource contract, before touching the CUDA builder.  ``update``: the
+    call returns the update alone (no residual add): every path but Chai-1's output layouts has that form."""
     # The caller (the module's "cuda" backend, modules/triangle.py) chose this path; `_h100_cuda = False` still opts a module out.
     if not getattr(module, "_h100_cuda", True):
         return None
     if not module.use_self_attention or module.use_qk_norm:
         return None
     if _trains(module, pair):  # grad or live dropout: the training kernels
-        return _train_kind(module, pair, mask)
+        return _train_kind(module, pair, mask, update)
     if not pair.is_cuda or pair.dtype != torch.bfloat16:
         return None
     if pair.ndim != 4 or pair.shape[1] != pair.shape[2]:
@@ -72,6 +75,8 @@ def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | None:
     if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1], any_length=getattr(module, "sm90_any_length", False)):
         return None
     if _variant(module) & (UNTRANSPOSED | DUAL):
+        if update:
+            return None  # the update-only form is the standard layout's
         # Chai-1's output layouts: the width-generic kernels (the fused fronts / tails write the standard layout), one block of rows
         # (the row-blocked path writes the standard layout too; past it the h100_dh core serves them)
         if getattr(module, "dual_output", False) and module.to_out_t.bias is not None:
@@ -97,7 +102,7 @@ def _out_mode(variant: int) -> int:
     return gen.DUAL if variant & DUAL else gen.UNTRANSPOSED if variant & UNTRANSPOSED else gen.STANDARD
 
 
-def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | None:
+def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool = False) -> int | None:
     """Training (grad or live dropout): FUSED for the standard module at d_pair = d_hidden = 128 x 4 heads (no projection biases, the
     standard bias orientation and output); every other served shape / variant on the width-generic kernels (heads of 16 / 32 channels on
     the wgmma core, 64 on the h100_dh core; the variants' bias flip, projection biases and output layouts in the glue)."""
@@ -112,6 +117,8 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | 
     d_hidden, d_pair = module.to_query.weight.shape
     if pair.shape[-1] != d_pair:
         return None
+    if update and _variant(module) & (UNTRANSPOSED | DUAL):
+        return None  # the update-only form is the standard layout's
     if getattr(module, "dual_output", False) and module.to_out_t.bias is not None:
         return None  # no class has a biased second out-projection
     from foldjet_engine.kernels.triangle_attention.cuda import (
@@ -121,13 +128,13 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | 
     if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1], train=True):
         return None
     plain = _variant(module) == 0 and all(b is None for b in _biases(module))
-    if plain and module.n_head == 4 and d_pair == 128 and d_hidden == 128:
+    if plain and not update and module.n_head == 4 and d_pair == 128 and d_hidden == 128:  # (the fused backward seeds dpair with dy: the residual)
         return FUSED
     return GENERIC
 
 
-def serves(module, pair: torch.Tensor, mask: torch.Tensor | None = None) -> bool:
-    return _kind(module, pair, mask) is not None
+def serves(module, pair: torch.Tensor, mask: torch.Tensor | None = None, update: bool = False) -> bool:
+    return _kind(module, pair, mask, update) is not None
 
 
 # ---------------------------------------------------------------- weight packs (``kernels._capture.param_forms``: cached while the
@@ -194,17 +201,20 @@ def _infer_body(kind, args, eps, n_head, head_dim, trans, out=None, flip=False, 
     mask = args[9]
     gate_bias, out_bias = (t if t.numel() else None for t in args[11:13]) if len(args) > 11 else (None, None)
     mask = mask if mask.numel() else None
+    update = bool(variant & UPDATE)  # the update alone: the kernels' own no-residual forms
     blocks = _rows_blocks(kind, pair, n_head)
     if blocks > 1:
         wcat, wo_p = _packed(GENERIC, tuple(weights))
-        return _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks)
+        return _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks, update)
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import inference
 
         # the wide pack (d_pair 256) folds the LayerNorm in: its parameters are part of the pack's key
         wide = pair.shape[-1] != 128
         w4, wb16, wo16, *fold = _packed(kind, (*weights, lnw, lnb) if wide else tuple(weights))
-        return inference(pair, lnw.float(), lnb.float(), w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias, *fold)
+        return inference(
+            pair, lnw.float(), lnb.float(), w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias, *fold, update=update
+        )
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
     )
@@ -218,7 +228,9 @@ def _infer_body(kind, args, eps, n_head, head_dim, trans, out=None, flip=False, 
         return gen.inference(
             pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, None, flip, gate_bias, out_bias, _out_mode(variant), wt_p
         )
-    return gen.inference(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias)
+    return gen.inference(
+        pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, update=update
+    )
 
 
 def _rows_blocks(kind: int, pair: torch.Tensor, n_head: int) -> int:
@@ -245,7 +257,7 @@ ROWS_BLOCK_BYTES = 2 << 30
 
 @torch.autocast("cuda", enabled=False)  # the fp16 core takes the fp16 projections as made: an enclosing bf16 autocast turned the
 # q | k | v | g GEMM bf16 and the core raised (FoldJet's 5I28 run, OpenDDE at 2048 tokens: the first call split into row blocks)
-def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks):
+def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks, update=False):
     """Inference of one sample at a time in ``blocks`` blocks of its pair rows, on the width-generic kernels (``_rows_blocks``).
 
     Rows of triangle attention are independent but share the bias, so the bias comes first: LayerNorm and the bias projection block by
@@ -253,7 +265,7 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
     q | k | v | g, the core on the block's rows against every key (it takes N rows != S keys), the gate and the out-projection with the
     residual, written into the block's rows of the output.  The ending node's rows are the pair's columns: its blocks are copied into
     row order and their results copied back (only in this path).  The kernels and the arithmetic per row are the one-launch path's; the
-    GEMMs of fewer rows may pick other cuBLAS algorithms."""
+    GEMMs of fewer rows may pick other cuBLAS algorithms.  ``update``: the out-projection without the residual operand (the update alone)."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as core_mod
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
@@ -320,10 +332,10 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
             u = core(q, k, v, sbias, scale, False, gt, False, **kw)[3]
             del qkvg, q, k, v, gt
             if trans:
-                res = lt.lt_mm(u.view(R * L, HD), wo_p, x, L, False, None, bo)
+                res = lt.lt_mm(u.view(R * L, HD), wo_p, None if update else x, L, False, None, bo)
                 out[b, :, i0:i1] = res.view(R, L, C).transpose(0, 1)
             else:
-                lt.lt_mm(u.view(R * L, HD), wo_p, x, L, False, out[b, i0:i1], bo)
+                lt.lt_mm(u.view(R * L, HD), wo_p, None if update else x, L, False, out[b, i0:i1], bo)
     return out
 
 
@@ -406,6 +418,7 @@ def _fwd_op(
         _opt(bo),
         _opt(wt),
         _out_mode(variant),
+        bool(variant & UPDATE),
     )
     return [out, *saved]
 
@@ -459,6 +472,7 @@ def _bwd_op(
         _opt(bo),
         _opt(wt),
         _out_mode(variant),
+        bool(variant & UPDATE),
     )
     return [
         g if g is not None else t.new_empty(0) for g, t in zip(grads, (pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gb, bo, wt), strict=True)
@@ -629,10 +643,10 @@ def _total_memory(index: int) -> int:
     return torch.cuda.get_device_properties(index).total_memory
 
 
-def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    """pair + drop o TriangleAttention(pair) for B samples: one launch per kernel, or launches of ``plan``'s chunk run one after
+def forward(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool = False) -> torch.Tensor:
+    """pair + drop o TriangleAttention(pair) for B samples (``update``: drop o TriangleAttention(pair), no residual add): one launch per kernel, or launches of ``plan``'s chunk run one after
     another when the call has more samples than one launch takes or would not fit in memory."""
-    kind = _kind(module, pair, mask)
+    kind = _kind(module, pair, mask, update)
     assert kind is not None  # the caller (serves) checked it
     B, L, _, C = pair.shape
     drop = None
@@ -661,7 +675,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
     )
     params = _params(module)
     if chunk >= B:
-        return _forward_one(module, kind, params, pair, mask, drop, needs_grad)
+        return _forward_one(module, kind, params, pair, mask, drop, needs_grad, update)
     sizes = _split(B, chunk)
     if not needs_grad:
         # inference chunks write their rows of one output (eager, L a multiple of 128 and no dropout: the tail / out-projection
@@ -690,6 +704,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
                     not module.starting,
                     out[sl],
                     (not module.starting) and not module.transposed_bias,
+                    UPDATE if update else 0,
                 )
             else:
                 out[sl] = _forward_one(
@@ -700,6 +715,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
                     m,
                     None if drop is None else drop[sl],
                     False,
+                    update,
                 )
             start += n
         return out
@@ -709,7 +725,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
         module.n_head,
         head_dim,
         not module.starting,
-        _variant(module),
+        _variant(module) | (UPDATE if update else 0),
         tuple(sizes),
         checkpoint,
         pair,
@@ -838,6 +854,7 @@ def _forward_one(
     mask: torch.Tensor | None,
     drop: torch.Tensor | None,
     needs_grad: bool,
+    update: bool = False,
 ) -> torch.Tensor:
     """One launch of every kernel for the samples of ``pair``.  A length that is not a multiple of 128 is zero-padded (the padded
     keys are masked, the padded rows and columns are dropped from the result).  Without grad or dropout: the forward kernels on cached
@@ -869,7 +886,7 @@ def _forward_one(
             head_dim,
             trans,
             flip,
-            _variant(module) & (UNTRANSPOSED | DUAL),
+            (_variant(module) & (UNTRANSPOSED | DUAL)) | (UPDATE if update else 0),
         )
     else:
         out = _TriAttnFn.apply(
@@ -878,7 +895,7 @@ def _forward_one(
             module.n_head,
             head_dim,
             trans,
-            _variant(module),
+            _variant(module) | (UPDATE if update else 0),
             pair,
             *_train_params(module, pair),
             mask_t,

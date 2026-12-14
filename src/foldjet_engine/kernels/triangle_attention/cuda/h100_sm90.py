@@ -567,15 +567,16 @@ def wide(d_pair: int, d_hidden: int, n_head: int) -> bool:
 
 
 def inference(
-    pair, lnw, lnb, w4, wb16, wo16, mask=None, eps=1e-5, trans=False, out=None, flip=False, gate_bias=None, out_bias=None, fold=None
+    pair, lnw, lnb, w4, wb16, wo16, mask=None, eps=1e-5, trans=False, out=None, flip=False, gate_bias=None, out_bias=None, fold=None, update=False
 ):
     """pair + TriangleAttention(pair) for the starting node, no grad: front (LN + projections + bias) -> core -> tail (gate +
     out-projection + residual).  w4, wb16 = pack_front(...); wo16 = Wo in bf16; `out`: a contiguous tensor like pair to write into.  ``flip``: the ending node (``trans``) takes its
     bias from the pair as it is (:func:`flip_bias`). ``gate_bias`` [128] / ``out_bias`` [C]: biases of the gate / out-projection
     (RoseTTAFold3), added to the front's gate and to the result.  At a ``WIDE`` width (w4, wb16, wo16, fold = ``_pack_params(..., lnw, lnb)``,
-    the wide pack) the call runs :func:`inference_wide`."""
+    the wide pack) the call runs :func:`inference_wide`.  ``update``: return the update alone (the
+    tail without the residual add: the biases on the fp32 accumulator, one rounding to the update's own magnitude), not ``pair + update``."""
     if pair.shape[-1] != C:
-        return inference_wide(pair, fold, w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias)
+        return inference_wide(pair, fold, w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias, update)
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
     m = _mod()
@@ -670,13 +671,15 @@ def inference(
     if INFERENCE_TAIL_GATE:  # w4 = [Wq; Wk; Wv; Wg]: rows 3C.. are Wg (contiguous)
         gate = dict(wg=w4[3 * C :], lnw=lnw, lnb=lnb, eps=eps)
         return m.tri_tail(
-            empty.bfloat16(), o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias), **gate
+            empty.bfloat16(), o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias), update=update, **gate
         ).view(B, L, L, C)
-    return m.tri_tail(g, o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias)).view(B, L, L, C)
+    return m.tri_tail(g, o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias), update=update).view(B, L, L, C)
 
 
 @torch.autocast("cuda", enabled=False)
-def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False, out=None, flip=False, gate_bias=None, out_bias=None):
+def inference_wide(
+    pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False, out=None, flip=False, gate_bias=None, out_bias=None, update=False
+):
     """``inference`` at a ``WIDE`` width (d_pair 256, 8 heads x 32): the wide front (LN + q | k | v | g + head-major bias in one kernel,
     ``tri_front_wide``) -> the core with the gate in its epilogue (u = sigmoid(g) o O, as the width-generic path) -> x + u Wo^T [+ bo]
     (cublasLt, the residual in its epilogue: the generic path's out-projection).  wpk, wb8, wo16, fold = ``_pack_params(..., lnw, lnb)``:
@@ -742,7 +745,7 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
     else:
         u = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, g.view(shp), False)[3]
     bo = None if out_bias is None else out_bias.to(torch.bfloat16).contiguous()
-    return gen._lt().lt_mm(u.view(M, cw), wo16, x, L, trans, out, bo).view(B, L, L, cw)
+    return gen._lt().lt_mm(u.view(M, cw), wo16, None if update else x, L, trans, out, bo).view(B, L, L, cw)
 
 
 @functools.lru_cache(maxsize=None)

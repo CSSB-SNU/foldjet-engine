@@ -498,6 +498,7 @@ def _forward(
     out_bias=None,
     out_mode=STANDARD,
     wt_p=None,
+    update=False,
 ):
     B, L, _, C = pair.shape
     H = n_head
@@ -666,6 +667,7 @@ def _forward(
     bo = None if out_bias is None else out_bias.to(torch.bfloat16).contiguous()
     lt = _lt()
     u2 = u.view(M, H * dq)
+    assert not update or out_mode == STANDARD, "the update-only form is the standard layout's"
     if out_mode != STANDARD:
         # Chai-1's layouts (training): the update in the pair's own row order -- untransposed: u Wo^T as it is; dual: the projection
         # that lands untransposed, then the other one's rows transposed onto it (cublasLt's strided batch over i, the residual operand
@@ -681,13 +683,19 @@ def _forward(
                 t = lt.lt_mm(u2, second, t, L, True, None, None)
             out = torch.addcmul(x.view(B, L, L, C), t.view(B, L, L, C), _drop_view(drop, B, L, C, trans))
     elif drop is None:
-        out = lt.lt_mm(u2, wo_use, x, L, trans, out, bo)  # x + u Wo^T [+ bo]: the residual in the GEMM epilogue (D != C, no staging copy)
+        # x + u Wo^T [+ bo]: the residual in the GEMM epilogue (D != C, no staging copy); the update alone: no C operand (beta 0), the
+        # bias on the fp32 accumulator and one rounding to the update's own magnitude (the ending node's rows land transposed all the same)
+        out = lt.lt_mm(u2, wo_use, None if update else x, L, trans, out, bo)
     else:
         if bo is None:
             t = torch.matmul(u2, wo_p.t())
         else:
             t = lt.lt_mm(u2, wo_p, None, 0, False, None, bo)  # u Wo^T + bo, one rounding
-        out = g.residual(x, t, drop, L, trans)
+        if update:  # drop o update, rounded once; the ending node's update laid in the pair's own (transposed) order
+            t = (t.view(B, L, L, C) * drop.view(B, 1, L, C)).to(pair.dtype)
+            out = (t.transpose(1, 2) if trans else t).contiguous().view(M, C)
+        else:
+            out = g.residual(x, t, drop, L, trans)
     out = out.view(B, L, L, C)
     return out, (y, mean, rstd, qkvg, sbias, o, lse, u)
 
@@ -712,12 +720,14 @@ def inference(
     out_bias=None,
     out_mode=STANDARD,
     wt_p=None,
+    update=False,
 ):
     """pair + TriangleAttention(pair), no grad; wcat, wo_p = pack_weights(...); L a multiple of 128; `out`: a contiguous tensor like pair
     to write into (the standard output only). ``out_mode`` UNTRANSPOSED / DUAL: Chai-1's layouts as in training (``wt_p`` = pack_out of
-    the second out-projection), a fresh output."""
+    the second out-projection), a fresh output.  ``update``: the
+    update alone (no residual add), the standard layout only."""
     return _forward(
-        pair, lnw, lnb, wcat, wo_p, mask, eps, None, n_head, head_dim, False, trans, out, flip, gate_bias, out_bias, out_mode, wt_p
+        pair, lnw, lnb, wcat, wo_p, mask, eps, None, n_head, head_dim, False, trans, out, flip, gate_bias, out_bias, out_mode, wt_p, update
     )[0]
 
 
@@ -747,16 +757,18 @@ def train_forward(
     out_bias=None,
     wo_t=None,
     out_mode=STANDARD,
+    update=False,
 ):
     """-> (out [B, L, L, C], (y, mean, rstd, qkvg, sbias, o, lse, u)): the tensors the backward reads (o, u as [B, N, S, H, dc]).  Every
     returned tensor is a fresh allocation (none aliases an argument), so it can be an output of a custom op.
 
     The module variants: ``flip`` (the ending node's bias from the pair as it is, AF3 / RF3 / Chai-1), ``gate_bias`` / ``out_bias``
-    (RF3), ``out_mode`` UNTRANSPOSED (Chai-1's ending node) / DUAL (Chai-1's confidence head, second out-projection ``wo_t``)."""
+    (RF3), ``out_mode`` UNTRANSPOSED (Chai-1's ending node) / DUAL (Chai-1's confidence head, second out-projection ``wo_t``).  ``update``: the update alone
+    (no residual add; ``train_backward`` takes the same flag)."""
     wcat, wo_p = pack_weights(wq, wk, wv, wg, wb, wo)
     wt_p = None if wo_t is None else pack_out(wo_t, n_head, core_width(head_dim))
     return _forward(
-        pair, lnw, lnb, wcat, wo_p, mask, eps, drop, n_head, head_dim, True, trans, None, flip, gate_bias, out_bias, out_mode, wt_p
+        pair, lnw, lnb, wcat, wo_p, mask, eps, drop, n_head, head_dim, True, trans, None, flip, gate_bias, out_bias, out_mode, wt_p, update
     )
 
 
@@ -782,9 +794,11 @@ def train_backward(
     out_bias=None,
     wo_t=None,
     out_mode=STANDARD,
+    update=False,
 ):
     """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gate_bias, out_bias, wo_t) of `train_forward`, each in its input's dtype (None
-    for an absent one)."""
+    for an absent one).  ``update``: the gradient of the update alone -- the pair's gradient without the residual's cotangent
+    (the caller adds that), the parameter gradients as they are."""
     y, mean, rstd, qkvg, sbias, o, lse, u = saved
     B, L, _, C = pair.shape
     H, hd = n_head, head_dim
@@ -846,7 +860,7 @@ def train_backward(
     # fp32 into the LN backward (their LN-parameter gradients sat at the tolerance with the bf16 rounding)
     plain = out_mode == STANDARD and not flip and gate_bias is None and out_bias is None and not dh
     dyln = torch.matmul(dall, wcat) if plain else _mm_f32(dall, wcat)
-    dx, part = g.ln_bwd(dyln, x, dy, lw, mean, rstd, L, trans)
+    dx, part = g.ln_bwd(dyln, x, dy, lw, mean, rstd, L, trans, update)
     dg_db = part.sum(0)
     dw = _mm_f32(dall.t(), y)  # [4 HD + Hp, C]
 
