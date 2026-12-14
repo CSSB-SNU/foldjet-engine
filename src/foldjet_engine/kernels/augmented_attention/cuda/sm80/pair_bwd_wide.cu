@@ -6,6 +6,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include "attn_bwd_dkv_sm80.cuh"  // (sm80_common.cuh and the helpers aux_sm80.cuh reads, as ops.cu includes them)
 #include "aux_sm80.cuh"
 
 #define AA80_SMEM_CAP (160 * 1024)
