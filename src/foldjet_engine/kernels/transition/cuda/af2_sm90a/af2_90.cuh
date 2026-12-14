@@ -26,9 +26,14 @@
 namespace tr90 {
 namespace af2 {
 
-//: A_RELU / A_DXN write the accumulator (the first with bias + ReLU); A_RES and A_GATE combine it with a second [M, N] input tile
-//: (the residual x, the saved h) that TMA stages into the same buffer the output is stored from.
-enum AMode { A_RELU = 0, A_RES = 1, A_GATE = 2, A_DXN = 3 };
+//: A_RELU / A_BIAS / A_DXN write the accumulator (the first two with a bias, A_RELU also with the ReLU); A_RES and A_GATE combine it
+//: with a second [M, N] input tile (the residual x, the saved h) that TMA stages into the same buffer the output is stored from.
+//:
+//: A_BIAS is A_RES without the residual: y = acc + b2, the transition's UPDATE on its own.  The pair stream of an AlphaFold 2 trunk is
+//: a residual stream, so writing x + update back as bf16 resolves the update only to ulp(|x|); a caller that keeps the stream in fp32
+//: and adds there wants the update, rounded once to its own magnitude.  Same epilogue, same single rounding, no residual tile -- so
+//: the mode does not stage one either, and A_RES itself is untouched.
+enum AMode { A_RELU = 0, A_RES = 1, A_GATE = 2, A_DXN = 3, A_BIAS = 4 };
 
 template <int BN, int MODE, bool COLSUM = false>
 struct Af2Cfg {
@@ -178,9 +183,10 @@ af2_gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ 
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
           float v0 = acc[4 * g + 2 * hf], v1 = acc[4 * g + 2 * hf + 1];
-          if (MODE == A_RELU) {
-            const float2 b1 = *reinterpret_cast<const float2*>(BIAS + n0 + 8 * g + c0);
-            v0 = fmaxf(v0 + b1.x, 0.f); v1 = fmaxf(v1 + b1.y, 0.f);
+          if (MODE == A_RELU || MODE == A_BIAS) {
+            const float2 b = *reinterpret_cast<const float2*>(BIAS + n0 + 8 * g + c0);
+            v0 += b.x; v1 += b.y;
+            if (MODE == A_RELU) { v0 = fmaxf(v0, 0.f); v1 = fmaxf(v1, 0.f); }
           }
           sts32(stg_addr(stg, g >> 3, rl + 8 * hf, (8 * g + c0) & 63), pack_bf16(v0, v1));
         }
@@ -203,6 +209,76 @@ af2_gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ 
     }
   }
   if (wtid == 0) tma_store_wait_all();
+}
+
+// LayerNorm backward WITHOUT the residual: `tr90::ln_bwd_kernel` with the `+ dy` term and its operand dropped, for a forward that
+// returned the update alone (A_BIAS).  dx is then d(update)/dx, and the caller -- which holds the residual stream itself -- adds the
+// cotangent on its own side.  tr90.cuh is included, never edited, so the residual form keeps running tr90's own kernel, untouched and
+// bit-identical; this is a separate `__global__` serving only the opt-in path.  Everything else (the statistics, the fixed-order
+// per-block dgamma / dbeta partials, the 8-warp block reduction) is as there.
+template <typename T, int PER>
+__global__ void __launch_bounds__(256)
+ln_bwd_update_kernel(const T* __restrict__ dxn, const T* __restrict__ x, const float* __restrict__ rstd,
+                     const float* __restrict__ c1, const float* __restrict__ gamma, T* __restrict__ dx, float* __restrict__ pdg,
+                     float* __restrict__ pdb, int M, int D) {
+  __shared__ float red[8][PER * 32];
+  pdl_trigger();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float g[PER], dg[PER], db[PER];
+#pragma unroll
+  for (int i = 0; i < PER / 2; ++i) {
+    const float2 p = *reinterpret_cast<const float2*>(gamma + 2 * (lane + 32 * i));
+    g[2 * i] = p.x; g[2 * i + 1] = p.y;
+  }
+#pragma unroll
+  for (int i = 0; i < PER; ++i) { dg[i] = 0.f; db[i] = 0.f; }
+  for (int row = blockIdx.x * 8 + warp; row < M; row += gridDim.x * 8) {
+    const float rs = rstd[row], cc = c1[row];
+    float xh[PER], wd[PER], dn[PER];
+    float sa = 0.f, sb = 0.f;
+#pragma unroll
+    for (int i = 0; i < PER / 2; ++i) {
+      const int c = 2 * (lane + 32 * i);
+      const float2 d2 = Tt<T>::ld2(dxn + (size_t)row * D + c);
+      const float2 x2 = Tt<T>::ld2(x + (size_t)row * D + c);
+      dn[2 * i] = d2.x; dn[2 * i + 1] = d2.y;
+      xh[2 * i] = x2.x * rs - cc; xh[2 * i + 1] = x2.y * rs - cc;
+      wd[2 * i] = g[2 * i] * d2.x; wd[2 * i + 1] = g[2 * i + 1] * d2.y;
+      sa += wd[2 * i] * xh[2 * i] + wd[2 * i + 1] * xh[2 * i + 1];
+      sb += wd[2 * i] + wd[2 * i + 1];
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { sa += __shfl_xor_sync(0xffffffffu, sa, o); sb += __shfl_xor_sync(0xffffffffu, sb, o); }
+    sa /= D; sb /= D;
+#pragma unroll
+    for (int i = 0; i < PER / 2; ++i) {
+      const int c = 2 * (lane + 32 * i);
+      Tt<T>::st2(dx + (size_t)row * D + c, (wd[2 * i] - xh[2 * i] * sa - sb) * rs,
+                 (wd[2 * i + 1] - xh[2 * i + 1] * sa - sb) * rs);
+      dg[2 * i] += dn[2 * i] * xh[2 * i]; dg[2 * i + 1] += dn[2 * i + 1] * xh[2 * i + 1];
+      db[2 * i] += dn[2 * i]; db[2 * i + 1] += dn[2 * i + 1];
+    }
+  }
+  // block reduction of the 8 warps (fixed order: deterministic)
+#pragma unroll
+  for (int i = 0; i < PER / 2; ++i) *reinterpret_cast<float2*>(&red[warp][2 * (lane + 32 * i)]) = make_float2(dg[2 * i], dg[2 * i + 1]);
+  __syncthreads();
+  for (int c = threadIdx.x; c < D; c += 256) {
+    float s = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += red[w][c];
+    pdg[(size_t)blockIdx.x * D + c] = s;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < PER / 2; ++i) *reinterpret_cast<float2*>(&red[warp][2 * (lane + 32 * i)]) = make_float2(db[2 * i], db[2 * i + 1]);
+  __syncthreads();
+  for (int c = threadIdx.x; c < D; c += 256) {
+    float s = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += red[w][c];
+    pdb[(size_t)blockIdx.x * D + c] = s;
+  }
 }
 
 // Column sums of a bf16 [M][N] tensor (N a multiple of 8, at most 2048), per-CTA partials [G][N] (fixed order inside a CTA: a replay

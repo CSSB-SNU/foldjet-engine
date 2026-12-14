@@ -569,6 +569,15 @@ class TransitionAF2(BackendModule, MasterWeights):
 
     The reference ``pytorch`` statements are five eager kernels (LayerNorm, GEMM + bias, ReLU, GEMM + bias, residual).
 
+    ``forward(x, residual=False)`` returns the **update** ``transition(x)`` instead of ``x + transition(x)``, on every backend. An
+    AlphaFold 2 trunk's pair activations are a residual stream: writing ``x + update`` back in bf16 resolves the update only to
+    ``ulp(|x|)``, so over the 48 evoformer blocks a small update is quantised against a large carrier and the design gradient
+    ``d(pLDDT)/d(sequence)`` loses its direction (cosine against the JAX reference 0.998 -> 0.837, where JAX against itself at the
+    other matmul precision is 0.988). A caller that keeps the stream in fp32 and adds the update there does not pay that; this flag
+    is how it gets the update. The update is still rounded once, from the squeeze's own fp32 accumulator with the bias on it.
+    ``residual=True`` (the default, and every requirements row) is bit-identical to the same call before the flag existed: it runs
+    the same kernels, down to the same template instantiations.
+
     Parameters as :class:`Transition`.
     """
 
@@ -604,21 +613,23 @@ class TransitionAF2(BackendModule, MasterWeights):
             self.set_master_weights()
         self.set_backend(backend)
 
-    def _forward_pytorch(self, x: torch.Tensor) -> torch.Tensor:
-        """ALWAYS returns the residual output ``y = x + transition(x)`` (the residual is this module's own input ``x``)."""
+    def _forward_pytorch(self, x: torch.Tensor, residual: bool = True) -> torch.Tensor:
+        """``y = x + transition(x)``; with ``residual=False`` the update ``transition(x)`` alone (the residual is this module's own
+        input ``x``, so the caller adds it)."""
         if self.dead and not (self.training or torch.is_grad_enabled()):
-            return x
+            return x if residual else torch.zeros_like(x)
         # The norm affine is fp32-pinned and the projections may be fp32 masters: every parameter is cast to the activation dtype.
         h = F.layer_norm(x, (self.d_hidden,), self.ln_in.weight.to(x.dtype), self.ln_in.bias.to(x.dtype), self.ln_in.eps)
         h = F.relu(F.linear(h, self.expand.weight.to(x.dtype), self.expand.bias.to(x.dtype)))
-        return F.linear(h, self.squeeze.weight.to(x.dtype), self.squeeze.bias.to(x.dtype)) + x
+        out = F.linear(h, self.squeeze.weight.to(x.dtype), self.squeeze.bias.to(x.dtype))
+        return out + x if residual else out
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=self.d_hidden)
         return {"x": random_input(shape, dtype=dtype, device=device, generator=generator)}
 
     # ------------------------------------------------------------------------------------------------------------- engine kernels
-    def _supports_engine(self, x: torch.Tensor) -> str | None:
+    def _supports_engine(self, x: torch.Tensor, residual: bool = True) -> str | None:
         if x.dim() < 2 or x.shape[-1] != self.d_hidden:
             return f"x must be [..., {self.d_hidden}]"
         if x.numel() == 0:
@@ -628,10 +639,10 @@ class TransitionAF2(BackendModule, MasterWeights):
                 return "the kernels take the affine LayerNorm and both linear biases"
         return None
 
-    def _supports_cuda(self, x: torch.Tensor) -> str | None:
+    def _supports_cuda(self, x: torch.Tensor, residual: bool = True) -> str | None:
         from foldjet_engine.kernels.transition.cuda import af2_sm90a
 
-        why = h100_unsupported(x) or self._supports_engine(x)
+        why = h100_unsupported(x) or self._supports_engine(x, residual)
         if why is not None:
             return why
         if x.dtype is not torch.bfloat16:
@@ -648,9 +659,9 @@ class TransitionAF2(BackendModule, MasterWeights):
             return "the sm_90a AF2 transition extension failed to build"
         return None
 
-    def _forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_cuda(self, x: torch.Tensor, residual: bool = True) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
-            return x
+            return x if residual else torch.zeros_like(x)
         from foldjet_engine.kernels.transition.cuda.af2_sm90a import transition_af2_sm90a
 
         return transition_af2_sm90a(
@@ -662,19 +673,20 @@ class TransitionAF2(BackendModule, MasterWeights):
             self.squeeze.weight,
             self.squeeze.bias,
             self.ln_in.eps,
+            residual,
         )
 
-    def _supports_triton(self, x: torch.Tensor) -> str | None:
-        why = triton_unsupported(x) or self._supports_engine(x)
+    def _supports_triton(self, x: torch.Tensor, residual: bool = True) -> str | None:
+        why = triton_unsupported(x) or self._supports_engine(x, residual)
         if why is not None:
             return why
         if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
             return f"dtype {x.dtype}: the Triton kernels take bfloat16 / float16 / float32 activations"
         return None
 
-    def _forward_triton(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_triton(self, x: torch.Tensor, residual: bool = True) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
-            return x
+            return x if residual else torch.zeros_like(x)
         from foldjet_engine.kernels.transition.triton.af2 import transition_af2_triton
 
         return transition_af2_triton(
@@ -686,6 +698,7 @@ class TransitionAF2(BackendModule, MasterWeights):
             self.squeeze.weight,
             self.squeeze.bias,
             self.ln_in.eps,
+            residual,
         )
 
 

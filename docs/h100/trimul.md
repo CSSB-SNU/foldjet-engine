@@ -115,8 +115,30 @@ rank's 64 packed rows (`+ 32` for the projection half).
   the warpgroup reduces them by column **in a fixed thread order** through the CTA's spent weight tile (no shared atomics, so the sum
   is the same every run) into `partb`; the cooperative grid reduction then sums over the clusters into `dbiasf [4 C_H]`.
 
+B7's own constants are **register-resident** (2026-12-14): the sixteen a lane ever adds -- its 8 gate and 8 projection columns of its
+source's 64 packed W1 rows -- are a function of `(source rank, lane)` and of nothing the tile loop changes, so `FrontBias<BIAS>` reads
+them once per CTA and carries them, instead of the first form's one `__ldg` per value per `pair_glu` (eight `float2` per call, every
+tile). `FrontBias<false>` is an empty struct, so the bias-free member asks for not one register, and the arithmetic is identical --
+the same adds in the same order, hence the same bits. `B7_BIAS_LDG=1` (`h100_single_b7.BIAS_LDG`, an ablation macro, 0 in every
+served build) compiles the first form back, so the two can be A / B'd in one process. Measured that way -- the B7 kernel ALONE, CUDA
+events around `h100_single.Plan.front_back`, 50 replays, one process, one set of inputs (`af2engine/scripts/r5_b7ab.py`):
+
+| L | bias-free `b7_joint` | `_c1`, constants in registers | `_c1`, one `__ldg` per value per `pair_glu` |
+|---|---|---|---|
+| 256 | 0.1069 ms | **0.1094 ms (+2.35 %)** | 0.1117 ms (+4.52 %) |
+| 512 | 0.3555 ms | **0.3637 ms (+2.31 %)** | 0.3687 ms (+3.70 %) |
+
+The registers take 2.1 % off B7 at L256 and 1.3 % at L512, and halve what the constants cost inside it (+4.5 % -> +2.3 %). The
+answer to "is B7 the residual 8.6 % of the backward" is **no**: with the constants read per call B7 carried 3.7-4.5 % of its own
+time, and it now carries 2.3 %, so B7 never held more than about a quarter of that figure. The rest is B1's (its two extra column
+sums and the longer per-CTA partial, which also lengthens `single_reduce_c1`) and the forward's K1 / save-K3. At the module level the
+change is inside the run-to-run noise of a graph replay (L215 forward + backward 0.4735 -> 0.4716 ms, where the bias-free control
+moved 0.4350 -> 0.4359 between the same two processes), which is why it was measured on the kernel.
+
 **Separate instantiations, never a runtime flag.** `BIAS` is a template parameter of `k1_body`, `k3_body`, `infer_k3_body`, B1's
-`body` and B7's `b7_body` (D128) and of `b1_body`, `b2_body`, `fin_body` and the D64 `infer_k3_body` (D64), and the biased members
+`body` and B7's `b7_body` (D128) and `AF2BIAS` of `b1_body`, `b2_body`, `fin_body` and the D64 `infer_k3_body` (D64 -- named
+`AF2BIAS` there and not `BIAS`, which in that file is `b1::BIAS`, the shared-memory offset of B1's staged constants; a template
+parameter of that name shadows it and `smem + BIAS` becomes `smem + (int)false` / `+ (int)true`), and the biased members
 carry the name field `_c1` (`tmn_k1_..._c1`, `tmn_k3_..._c1`, `save_k3_c1`, `single_b1_c1`, `single_output_c1`, `single_reduce_c1`,
 `b7_joint_c1`; `uni64_b1w_b7gate_c1`, `uni64_b2w_affinereg_c1` and its two siblings, `uni64_finw_b7gate_c1`). The bias-free kernels
 keep their instruction stream byte for byte, and a bias of exactly zero reproduces their output and every gradient bit for bit
@@ -167,6 +189,21 @@ three more `_c1` members, and two of them cost nothing in the tile loop:
 
 The biased D64 training call takes **B = 1**: its preparation builds the fp32 pair mask from one sample's tokens. Every AlphaFold 2
 caller of that width is B = 1; a larger batch keeps the pytorch reference.
+
+**What it is worth at D64.** CUDA-graph replay against AlphaFold 2's own jitted XLA at bf16, the template pair stack's
+`triangle_multiplication_outgoing` / `incoming` (`num_intermediate_channel` 64), one sample, forward and forward + backward:
+
+| L | direction | AF2 / XLA bf16 | engine BEFORE (the pytorch reference) | engine NOW (`_c1`) | bias-free D64 kernel |
+|---|---|---|---|---|---|
+| 215 | outgoing | 0.235 / 0.653 ms | 0.371 (0.63x) / 1.455 (0.45x) | **0.042 (5.6x) / 0.212 (3.1x)** | 0.038 / 0.189 |
+| 215 | incoming | 0.159 / 0.478 ms | 0.372 (0.43x) / 1.454 (0.33x) | **0.042 (3.8x) / 0.212 (2.3x)** | 0.038 / 0.188 |
+| 256 | outgoing | 0.287 / 0.729 ms | 0.470 (0.61x) / 1.942 (0.38x) | **0.046 (6.3x) / 0.160 (4.6x)** | 0.043 / 0.136 |
+| 256 | incoming | 0.189 / 0.534 ms | 0.470 (0.40x) / 1.939 (0.28x) | **0.046 (4.1x) / 0.159 (3.4x)** | 0.044 / 0.135 |
+
+So at this width the engine was **slower than AlphaFold 2 itself** on both passes, and is now 3.8-6.3x on the forward and 2.3-4.6x on
+the forward + backward. The constants cost 5.5-10.7 % of the forward and 12.3-17.9 % of the forward + backward against the bias-free
+kernel of the same shape -- a larger share than at D128, because at D64 the kernels are small enough that a per-CTA prologue and
+B2's extra `m64n8k16` per block are a visible fraction.
 
 **Checked at D64** (`tests/gpu/test_trimul_af2_bias_h100.py`, both directions, L256 `train` and L215 `train_padded`): with every bias
 exactly zero the `_c1` kernels reproduce the bias-free D64 kernels BIT FOR BIT -- the inference output, the training output, the input

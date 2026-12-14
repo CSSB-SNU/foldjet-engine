@@ -214,10 +214,10 @@ stack) and d 64 with n 2 (the template pair stack), `master` dtype, modes eval a
 
 | name | role | what it does |
 |---|---|---|
-| `transition_af2_gemm_sm90` | forward | `af2_gemm_kernel<BN, A_RELU>`: `h = relu(xn W_1^T + b_1)`, and `<BN, A_RES>`: `y = h W_2^T + b_2 + x` (the residual tile TMA-staged into the output buffer) |
+| `transition_af2_gemm_sm90` | forward | `af2_gemm_kernel<BN, A_RELU>`: `h = relu(xn W_1^T + b_1)`; `<BN, A_RES>`: `y = h W_2^T + b_2 + x` (the residual tile TMA-staged into the output buffer); `<BN, A_BIAS>`: `y = h W_2^T + b_2`, the update alone (`residual=False`, no residual tile) |
 | `transition_af2_gemm_bwd_sm90` | backward | `af2_gemm_kernel<BN, A_GATE, BT, COLSUM>`: `dpre = (dy W_2) * (h > 0)` and, in the same epilogue, `db_1`'s per-CTA column partials; and `<BN, A_DXN, BT>`: `d_xn = dpre W_1` -- both read the weight as stored (MN-major wgmma operand, no transposed copy) |
 | `transition_af2_layernorm_fwd_sm90` | forward | `tr90::ln_fwd_kernel` (the generic Transition's row kernel): xn and, when training, rstd / c1 |
-| `transition_af2_layernorm_bwd_sm90` | backward | `tr90::ln_bwd_kernel` + `reduce_cols_kernel`: LayerNorm backward with the residual, per-CTA dgamma / dbeta partials, fixed-order sum |
+| `transition_af2_layernorm_bwd_sm90` | backward | `tr90::ln_bwd_kernel` + `reduce_cols_kernel`: LayerNorm backward with the residual, per-CTA dgamma / dbeta partials, fixed-order sum; `af2::ln_bwd_update_kernel` is the same without the residual term (`residual=False`) |
 | `transition_af2_colsum_sm90`, `transition_af2_colsum_reduce_sm90` | backward | `colsum_kernel` / `colsum_reduce_kernel`: `db_2 = colsum(dy)` as per-CTA partials and a fixed-order sum; the reduce also closes `db_1` over the `A_GATE` epilogue's partials |
 | `transition_af2_gemm_triton`, `transition_af2_layernorm_triton` | forward | the portable `_af2_gemm` / `_ln_fwd_kernel` (`triton/af2.py`) |
 
@@ -256,6 +256,30 @@ critical path now, and both are 2 - 3x their own HBM traffic (`ln_bwd` moves 4 x
 no longer critical, so it does not show in the step). The forward is left as it is -- `ln_fwd` 10.4 us of a 70 us forward that is
 already 2.4x AlphaFold 2's, and the generic Transition measured LayerNorm-inside-the-expand-GEMM 5 - 25 % slower -- and so is the tile
 width, which `pick_bn`'s wave-cost rule chooses without a launch-config table.
+
+### `residual=False`: the update on its own
+
+`forward(x, residual=False)` returns the **update** `transition(x)` rather than `x + transition(x)`, on all three backends. The pair
+activations of an AlphaFold 2 trunk are a **residual stream**: writing `x + update` back as bf16 resolves the update only to
+`ulp(|x|)`, not to its own magnitude, so a small update is quantised against a large carrier. Over the 48 evoformer blocks that is
+`sqrt(48) * 2^-9 ~ 1.4 %` predicted and 2.3 % measured, and it is enough to take the design gradient `d(mean pLDDT)/d(soft sequence)`
+from cosine 0.998 against the JAX reference to 0.837 -- where the control, JAX against itself at the other matmul precision, is 0.988.
+It is not the seam and not the kernels' arithmetic (on the `pytorch` backend the connected gradient is the port's to 12 digits, and
+every kernel is at or below its own bf16 reference). A caller that keeps the stream in fp32 and adds the update there does not pay it.
+
+- Forward: `A_BIAS`, `A_RES`'s epilogue without the residual add (`squeeze_bias`). The bias still lands on the fp32 accumulator, so
+  the update is rounded once, to its own magnitude. It needs no residual tile and so does not stage one -- it is a non-`SECOND` mode,
+  and `A_RES` is untouched.
+- Backward: `af2::ln_bwd_update_kernel` (`ln_bwd_update`), `tr90::ln_bwd_kernel` with the `+ dy` residual term and its operand
+  dropped; `dx` is then the LayerNorm backward's own term and the caller adds the cotangent on its side. `tr90.cuh` is included,
+  never edited, so the residual form keeps running tr90's kernel. The gate, `d_xn` and all four parameter gradients are the same
+  either way (the parameter gradients never see the residual).
+- `residual=True` -- the default, and every requirements row -- is **bit-identical** to the same call before the flag existed, by
+  construction and not only by measurement: it reaches the same `af2_gemm_kernel<BN, A_RES, false, false>` and the same
+  `tr90::ln_bwd_kernel`, and the new code is a different template instantiation and a different `__global__` that path cannot enter.
+  The one edit inside shared code is `fmaxf(v0 + b1.x, 0.f)` written as an add then an `fmaxf` (no FMA to fuse), so `A_RELU` is
+  unchanged. On the Triton backend `MODE_BIAS` is a new branch of an existing constexpr chain and `RESIDUAL` is a `tl.constexpr` that
+  folds away.
 
 Widths: `d_hidden` a multiple of 64 up to 1024, hidden a multiple of 64, any row count (the ragged tail of the last 128-row tile is
 zero-filled by TMA on load and clipped on store, so L = 215 needs no caller padding). bf16 activations; bf16 or fp32-master parameters

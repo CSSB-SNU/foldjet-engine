@@ -8,6 +8,12 @@ gradients fp32).  Widths: ``D`` a multiple of 64 up to 1024 and a hidden width a
 are (D 128, n 4) in the evoformer and the extra-MSA stack and (D 64, n 2) in the template pair stack; any row count (the tail of the
 last 128-row tile is zero-filled by TMA on the way in and clipped on the way out).
 
+``residual=False`` returns the update ``af2_transition(x)`` instead of ``x + af2_transition(x)``: the squeeze drops the residual add
+(``squeeze_bias``, the ``A_BIAS`` epilogue) and the LayerNorm backward drops its ``+ dy`` term (``ln_bwd_update``).  The pair stream of
+an AlphaFold 2 trunk is a residual stream, so writing ``x + update`` back as bf16 resolves the update only to ``ulp(|x|)``; a caller
+that holds the stream in fp32 wants the update, rounded once to its own magnitude.  ``residual=True`` runs exactly the kernels it ran
+before the flag existed -- a different instantiation and a different ``__global__`` serve the new path.
+
 Forward: ``ln_fwd`` (shared with the generic Transition: xn and, when training, the statistics) -> ``expand_relu`` (wgmma GEMM, bias and
 ReLU in the epilogue, h [M, HID]) -> ``squeeze_res`` (wgmma GEMM, bias and residual in the epilogue).  Backward: ``gate_relu``
 (dh = dy W2 with the ReLU mask read off the saved h, one pass -> dpre [M, HID], and db1's per-CTA column partials in the same
@@ -121,7 +127,7 @@ def _bias(b: torch.Tensor) -> torch.Tensor:
     return b.float().contiguous()
 
 
-def _fwd_launch_fake(x, gamma, beta, w1, b1, w2, b2, eps, save):
+def _fwd_launch_fake(x, gamma, beta, w1, b1, w2, b2, eps, save, residual=True):
     rows = x.shape[0] if save else 1
     f32 = dict(dtype=torch.float32, device=x.device)
     return (
@@ -144,19 +150,22 @@ def _fwd_launch(
     b2: torch.Tensor,
     eps: float,
     save: bool,
+    residual: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """x [M, D]; returns (out, xn, rstd, c1, h), out = x + transition(x).  rstd / c1 are 1-element placeholders and h is not kept
-    unless ``save`` (training: h carries the ReLU mask and is the dW2 operand)."""
+    """x [M, D]; returns (out, xn, rstd, c1, h).  ``out`` is ``x + transition(x)``, or the update ``transition(x)`` alone when
+    ``residual`` is False -- the squeeze's own epilogue either way, so the bias lands on the fp32 accumulator and the result is
+    rounded once.  rstd / c1 are 1-element placeholders and h is not kept unless ``save`` (training: h carries the ReLU mask and is
+    the dW2 operand)."""
     if _is_fake(x, w1):
-        return _fwd_launch_fake(x, gamma, beta, w1, b1, w2, b2, eps, save)
+        return _fwd_launch_fake(x, gamma, beta, w1, b1, w2, b2, eps, save, residual)
     ext = _ext()
     xn, rstd, c1 = ext.ln_fwd(x, gamma, beta, float(eps), bool(save))
     h = ext.expand_relu(xn, w1, b1)
-    out = ext.squeeze_res(h, w2, b2, x)
+    out = ext.squeeze_res(h, w2, b2, x) if residual else ext.squeeze_bias(h, w2, b2)
     return out, xn, rstd, c1, (h if save else x.new_empty((1, 1)))
 
 
-def _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32=False):
+def _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32=False, residual=True):
     wdt = torch.float32 if dw_fp32 else w1.dtype
     f32 = dict(dtype=torch.float32, device=x.device)
     return (
@@ -182,11 +191,14 @@ def _bwd_launch(
     w1: torch.Tensor,
     w2: torch.Tensor,
     dw_fp32: bool = False,
+    residual: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns (dx, dgamma, dbeta, dW1, db1, dW2, db2); ``dx`` already carries the residual branch.  The matrix gradients come out of
-    cuBLAS (fp32 accumulation, one rounding to the parameter dtype), the bias gradients out of the fixed-order column sums."""
+    """Returns (dx, dgamma, dbeta, dW1, db1, dW2, db2).  ``dx`` carries the residual branch when ``residual``; without it the forward
+    returned the update alone, so ``dx`` is the LayerNorm backward's own term and the caller adds the cotangent on its side.  The
+    matrix gradients come out of cuBLAS (fp32 accumulation, one rounding to the parameter dtype), the bias gradients out of the
+    fixed-order column sums."""
     if _is_fake(dy, x):
-        return _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32)
+        return _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32, residual)
     ext = _ext()
     # (dy W2) * (h > 0) with the ReLU mask off the saved h, and db1's per-CTA column partials in the same epilogue: dpre is written
     # once and read once (by the dW1 GEMM), not three times.
@@ -205,14 +217,14 @@ def _bwd_launch(
         db1 = ext.bias_grad_reduce(db1_part)
     dxn = ext.dxn_gemm(dpre, w1)
     del dpre
-    dx, dgam, dbeta = ext.ln_bwd(dxn, x, dy, rstd, c1, gamma)
+    dx, dgam, dbeta = ext.ln_bwd(dxn, x, dy, rstd, c1, gamma) if residual else ext.ln_bwd_update(dxn, x, rstd, c1, gamma)
     torch.cuda.current_stream().wait_stream(side)  # join: the parameter gradients are ready
     return dx, dgam, dbeta, dw1, db1, dw2, db2
 
 
 class _AF2TransitionSM90A(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gamma, beta, w1, b1, w2, b2, eps):
+    def forward(ctx, x, gamma, beta, w1, b1, w2, b2, eps, residual=True):
         shape = x.shape
         flat = x.reshape(-1, shape[-1]).contiguous()
         gf, bf = gamma.float().contiguous(), beta.float().contiguous()
@@ -220,9 +232,10 @@ class _AF2TransitionSM90A(torch.autograd.Function):
         masters = (w1, b1, w2, b2)  # saved too: an in-place update of a parameter before backward must raise, as for any autograd op
         kw1, kw2 = _kernel_weights(flat, w1, w2)
         kb1, kb2 = _bias(b1), _bias(b2)
-        out, xn, rstd, c1, h = _fwd_launch(flat, gf, bf, kw1, kb1, kw2, kb2, float(eps), True)
+        out, xn, rstd, c1, h = _fwd_launch(flat, gf, bf, kw1, kb1, kw2, kb2, float(eps), True, bool(residual))
         ctx.save_for_backward(flat, xn, rstd, c1, h, gf, kw1, kw2, *masters)
         ctx.shape = shape
+        ctx.residual = bool(residual)
         return out.reshape(shape)
 
     @staticmethod
@@ -240,6 +253,7 @@ class _AF2TransitionSM90A(torch.autograd.Function):
             kw1,
             kw2,
             w1dt is torch.float32 and flat.dtype is torch.bfloat16,
+            ctx.residual,
         )
         return (
             dx.reshape(ctx.shape),
@@ -250,12 +264,13 @@ class _AF2TransitionSM90A(torch.autograd.Function):
             dw2.to(w2dt),
             db2.to(b2dt),
             None,
+            None,
         )
 
 
-def transition_af2_sm90a(x, gamma, beta, w1, b1, w2, b2, eps):
-    """Module-facing entry: ``x + af2_transition(x)``.  Call ``supported()`` / ``available()`` first.  Inference (grad off, or nothing
-    requiring grad) runs the forward without the saves."""
+def transition_af2_sm90a(x, gamma, beta, w1, b1, w2, b2, eps, residual=True):
+    """Module-facing entry: ``x + af2_transition(x)``, or ``af2_transition(x)`` alone with ``residual=False``.  Call ``supported()`` /
+    ``available()`` first.  Inference (grad off, or nothing requiring grad) runs the forward without the saves."""
     params = (gamma, beta, w1, b1, w2, b2)
     if not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, *params))):
         shape = x.shape
@@ -281,6 +296,7 @@ def transition_af2_sm90a(x, gamma, beta, w1, b1, w2, b2, eps):
             _bias(b2),
             float(eps),
             False,
+            bool(residual),
         )
         return out.reshape(shape)
-    return _AF2TransitionSM90A.apply(x, gamma, beta, w1, b1, w2, b2, eps)
+    return _AF2TransitionSM90A.apply(x, gamma, beta, w1, b1, w2, b2, eps, bool(residual))

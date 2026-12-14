@@ -27,7 +27,7 @@ from foldjet_engine.kernels._dot_precision import dot_precision
 
 #: ``_af2_gemm``'s ``MODE``: bias + ReLU, bias + residual, the ReLU mask off the saved h, nothing.  The kernel compares ``MODE``
 #: against the literals (a Triton kernel may read a global only as a ``tl.constexpr`` object, which a launcher cannot pass on).
-MODE_RELU, MODE_RES, MODE_GATE, MODE_PLAIN = 0, 1, 2, 3
+MODE_RELU, MODE_RES, MODE_GATE, MODE_PLAIN, MODE_BIAS = 0, 1, 2, 3, 4
 
 
 @triton.jit
@@ -93,14 +93,20 @@ def _af2_gemm(
     elif MODE == 2:  # MODE_GATE
         h = tl.load(X + m[:, None].to(tl.int64) * N + n[None, :], mask=om, other=0.0).to(tl.float32)
         acc = tl.where(h > 0.0, acc, 0.0)
+    elif MODE == 4:  # MODE_BIAS: MODE_RES without the residual -- the update alone, rounded once
+        bias = tl.load(BIAS + n, mask=n < N, other=0.0).to(tl.float32)
+        acc = acc + bias[None, :]
     tl.store(O + m[:, None].to(tl.int64) * N + n[None, :], acc.to(O.dtype.element_ty), mask=om)
 
 
 @triton.jit
 def _ln_bwd_kernel(
-    DXN, X, DY, MEAN, RSTD, G, DX, PDG, PDB, M, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
+    DXN, X, DY, MEAN, RSTD, G, DX, PDG, PDB, M, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    RESIDUAL: tl.constexpr = True,
 ):
-    """``xhat = (x - mean) rstd``; ``dx = rstd (wdy - mean(wdy) - xhat mean(wdy xhat)) + dy``; per-program dgamma / dbeta partials."""
+    """``xhat = (x - mean) rstd``; ``dx = rstd (wdy - mean(wdy) - xhat mean(wdy xhat)) + dy``; per-program dgamma / dbeta partials.
+    Without ``RESIDUAL`` (a forward that returned the update alone) the ``+ dy`` term and its load are gone; the constexpr folds, so
+    the residual form compiles to what it compiled to before."""
     pid = tl.program_id(0)
     c = tl.arange(0, BLOCK_N)
     cm = c < N
@@ -121,8 +127,11 @@ def _ln_bwd_kernel(
         wd = tl.where(msk, g * dn, 0.0)
         sa = tl.sum(wd * xh, axis=0) / N
         sb = tl.sum(wd, axis=0) / N
-        dy = tl.load(DY + off, mask=msk, other=0.0).to(tl.float32)
-        tl.store(DX + off, ((wd - xh * sa - sb) * rstd + dy).to(DX.dtype.element_ty), mask=msk)
+        if RESIDUAL:
+            dy = tl.load(DY + off, mask=msk, other=0.0).to(tl.float32)
+            tl.store(DX + off, ((wd - xh * sa - sb) * rstd + dy).to(DX.dtype.element_ty), mask=msk)
+        else:
+            tl.store(DX + off, ((wd - xh * sa - sb) * rstd).to(DX.dtype.element_ty), mask=msk)
         dg += dn * xh
         db += dn
     tl.store(PDG + pid * N + c, dg, mask=cm)
@@ -144,7 +153,7 @@ def _gemm(a, b, out, bias, xtra, m, n, k, mode, bt, prec):
     )
 
 
-def _fwd_fake(x, gamma, beta, w1, b1, w2, b2, eps, save):
+def _fwd_fake(x, gamma, beta, w1, b1, w2, b2, eps, save, residual=True):
     rows = x.shape[0] if save else 1
     f32 = dict(dtype=torch.float32, device=x.device)
     return (
@@ -167,12 +176,13 @@ def _fwd(
     b2: torch.Tensor,
     eps: float,
     save: bool,
+    residual: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """x [M, D] -> (y = x + transition(x), xn, mean, rstd, h)."""
+    """x [M, D] -> (y, xn, mean, rstd, h); y = x + transition(x), or the update alone without ``residual``."""
     from torch._subclasses.fake_tensor import FakeTensor
 
     if isinstance(x, FakeTensor):
-        return _fwd_fake(x, gamma, beta, w1, b1, w2, b2, eps, save)
+        return _fwd_fake(x, gamma, beta, w1, b1, w2, b2, eps, save, residual)
     m, d = x.shape
     hid = w1.shape[0]
     prec = dot_precision(x.dtype)
@@ -184,11 +194,14 @@ def _fwd(
     h = torch.empty((m, hid), dtype=x.dtype, device=x.device)
     _gemm(xn, w1, h, b1, None, m, hid, d, MODE_RELU, False, prec)
     y = torch.empty_like(x)
-    _gemm(h, w2, y, b2, x, m, d, hid, MODE_RES, False, prec)
+    if residual:
+        _gemm(h, w2, y, b2, x, m, d, hid, MODE_RES, False, prec)
+    else:
+        _gemm(h, w2, y, b2, None, m, d, hid, MODE_BIAS, False, prec)
     return y, xn, mean, rstd, h
 
 
-def _bwd_fake(dy, x, xn, mean, rstd, h, gamma, w1, w2, dw_fp32=False):
+def _bwd_fake(dy, x, xn, mean, rstd, h, gamma, w1, w2, dw_fp32=False, residual=True):
     wdt = torch.float32 if dw_fp32 else w1.dtype
     f32 = dict(dtype=torch.float32, device=x.device)
     return (
@@ -214,12 +227,13 @@ def _bwd(
     w1: torch.Tensor,
     w2: torch.Tensor,
     dw_fp32: bool = False,
+    residual: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """-> (dx with the residual, dgamma, dbeta, dW1, db1, dW2, db2)."""
+    """-> (dx, dgamma, dbeta, dW1, db1, dW2, db2); dx carries the residual branch only when ``residual``."""
     from torch._subclasses.fake_tensor import FakeTensor
 
     if isinstance(dy, FakeTensor):
-        return _bwd_fake(dy, x, xn, mean, rstd, h, gamma, w1, w2, dw_fp32)
+        return _bwd_fake(dy, x, xn, mean, rstd, h, gamma, w1, w2, dw_fp32, residual)
     m, d = x.shape
     hid = w1.shape[0]
     prec = dot_precision(x.dtype)
@@ -238,23 +252,26 @@ def _bwd(
     pdg = torch.empty((blocks, d), **f32)
     pdb = torch.empty((blocks, d), **f32)
     _ln_bwd_kernel[(blocks,)](
-        dxn, x, dy, mean, rstd, gamma, dx, pdg, pdb, m, d, BLOCK_M=_LN_ROWS, BLOCK_N=_next_pow2(d), num_warps=4
+        dxn, x, dy, mean, rstd, gamma, dx, pdg, pdb, m, d, BLOCK_M=_LN_ROWS, BLOCK_N=_next_pow2(d), RESIDUAL=residual, num_warps=4
     )
     return dx, pdg.sum(0), pdb.sum(0), dw1, db1, dw2, db2
 
 
 class _AF2TransitionTriton(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gamma, beta, w1, b1, w2, b2, eps):
+    def forward(ctx, x, gamma, beta, w1, b1, w2, b2, eps, residual=True):
         shape = x.shape
         flat = x.reshape(-1, shape[-1]).contiguous()
         gf, bf = gamma.float().contiguous(), beta.float().contiguous()
         ctx.param_dtypes = (gamma.dtype, beta.dtype, w1.dtype, b1.dtype, w2.dtype, b2.dtype)
         kw1 = w1.to(flat.dtype).contiguous()
         kw2 = w2.to(flat.dtype).contiguous()
-        y, xn, mean, rstd, h = _fwd(flat, gf, bf, kw1, b1.float().contiguous(), kw2, b2.float().contiguous(), float(eps), True)
+        y, xn, mean, rstd, h = _fwd(
+            flat, gf, bf, kw1, b1.float().contiguous(), kw2, b2.float().contiguous(), float(eps), True, bool(residual)
+        )
         ctx.save_for_backward(flat, xn, mean, rstd, h, gf, kw1, kw2, w1, b1, w2, b2)
         ctx.shape = shape
+        ctx.residual = bool(residual)
         return y.reshape(shape)
 
     @staticmethod
@@ -272,6 +289,7 @@ class _AF2TransitionTriton(torch.autograd.Function):
             kw1,
             kw2,
             w1dt is torch.float32 and flat.dtype is not torch.float32,
+            ctx.residual,
         )
         return (
             dx.reshape(ctx.shape),
@@ -282,11 +300,13 @@ class _AF2TransitionTriton(torch.autograd.Function):
             dw2.to(w2dt),
             db2.to(b2dt),
             None,
+            None,
         )
 
 
-def transition_af2_triton(x, gamma, beta, w1, b1, w2, b2, eps):
-    """Module-facing entry: ``x + af2_transition(x)``.  Inference (grad off, or nothing requiring grad) runs the forward only."""
+def transition_af2_triton(x, gamma, beta, w1, b1, w2, b2, eps, residual=True):
+    """Module-facing entry: ``x + af2_transition(x)``, or the update alone with ``residual=False``.  Inference (grad off, or nothing
+    requiring grad) runs the forward only."""
     params = (gamma, beta, w1, b1, w2, b2)
     if not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, *params))):
         shape = x.shape
@@ -300,6 +320,7 @@ def transition_af2_triton(x, gamma, beta, w1, b1, w2, b2, eps):
             b2.float().contiguous(),
             float(eps),
             False,
+            bool(residual),
         )
         return y.reshape(shape)
-    return _AF2TransitionTriton.apply(x, gamma, beta, w1, b1, w2, b2, eps)
+    return _AF2TransitionTriton.apply(x, gamma, beta, w1, b1, w2, b2, eps, bool(residual))

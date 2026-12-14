@@ -172,6 +172,15 @@ void run_ln_bwd(const torch::Tensor& dxn, const torch::Tensor& x, const torch::T
       pdg.data_ptr<float>(), pdb.data_ptr<float>(), (int)x.size(0), (int)x.size(1));
 }
 
+// The same, for a forward that returned the update alone: no residual term, so no dy operand.
+template <typename T, int PER>
+void run_ln_bwd_update(const torch::Tensor& dxn, const torch::Tensor& x, const torch::Tensor& rstd, const torch::Tensor& c1,
+                       const torch::Tensor& g, torch::Tensor& dx, torch::Tensor& pdg, torch::Tensor& pdb, int grid) {
+  ln_bwd_update_kernel<T, PER><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      cp<T>(dxn), cp<T>(x), rstd.data_ptr<float>(), c1.data_ptr<float>(), g.data_ptr<float>(), mp<T>(dx),
+      pdg.data_ptr<float>(), pdb.data_ptr<float>(), (int)x.size(0), (int)x.size(1));
+}
+
 #define PER_SWITCH(PER_EXPR, FN, ...)                                                                   \
   switch (PER_EXPR) {                                                                                   \
     case 2: FN<__nv_bfloat16, 2>(__VA_ARGS__); break;                                                   \
@@ -249,6 +258,19 @@ torch::Tensor squeeze_res(torch::Tensor h, torch::Tensor w2, torch::Tensor b2, t
   return out;
 }
 
+// update = h W2^T + b2, the squeeze WITHOUT the residual (the opt-in `residual=False` forward): same epilogue as `squeeze_res`, same
+// single rounding of the fp32 accumulator, no residual tile.  The caller holds the pair's residual stream itself, in fp32.
+torch::Tensor squeeze_bias(torch::Tensor h, torch::Tensor w2, torch::Tensor b2) {
+  const int64_t M = h.size(0), HID = h.size(1), D = w2.size(0);
+  check_act(h, HID, "h"); check_act(w2, HID, "w2");
+  expect(b2.scalar_type() == torch::kFloat32 && b2.numel() == D && b2.is_contiguous(), "b2 must be fp32 [D]");
+  expect(HID % 64 == 0 && D % 64 == 0, "shapes");
+  auto out = torch::empty({M, D}, h.options());
+  if (M == 0) return out;
+  af2_bn<A_BIAS, false>(pick_bn(M, D), h, w2, nullptr, out, M, D, HID, b2.data_ptr<float>());
+  return out;
+}
+
 // dpre = (dy W2) * (h > 0); dy [M, D], w2 [D, HID] read as stored, h [M, HID] the forward's output.  Returns dpre [M, HID] and the
 // [2 * grid, HID] fp32 column-sum partials of dpre -- db1 up to the caller's `reduce` -- which the epilogue accumulates as it goes,
 // so dpre is never read back for the bias gradient.
@@ -296,6 +318,23 @@ std::vector<torch::Tensor> ln_bwd(torch::Tensor dxn, torch::Tensor x, torch::Ten
   return {dx, dg, db};
 }
 
+// LayerNorm backward WITHOUT the residual (the `residual=False` forward's): returns (dx, dgamma, dbeta), dx = d(update)/dx.
+std::vector<torch::Tensor> ln_bwd_update(torch::Tensor dxn, torch::Tensor x, torch::Tensor rstd, torch::Tensor c1,
+                                         torch::Tensor gamma) {
+  const int64_t M = x.size(0), D = x.size(1);
+  check_act(x, D, "x"); check_act(dxn, D, "dxn");
+  expect(dxn.size(0) == M && rstd.numel() == M && c1.numel() == M && gamma.numel() == D && D % 64 == 0 && D <= 1024, "shapes");
+  auto dx = torch::empty_like(x);
+  const int grid = (int)std::max<int64_t>(1, std::min<int64_t>(2 * (int64_t)sm_count(), (M + 7) / 8));   // two CTAs per SM
+  auto f32 = x.options().dtype(torch::kFloat32);
+  auto pdg = torch::empty({grid, D}, f32), pdb = torch::empty({grid, D}, f32);
+  PER_SWITCH((int)(D / 32), run_ln_bwd_update, dxn, x, rstd, c1, gamma, dx, pdg, pdb, grid);
+  auto dg = torch::empty({D}, f32), db = torch::empty({D}, f32);
+  reduce_cols_kernel<<<(unsigned)((D + 31) / 32), 1024, 0, at::cuda::getCurrentCUDAStream()>>>(   // plain stream order, as above
+      pdg.data_ptr<float>(), pdb.data_ptr<float>(), dg.data_ptr<float>(), db.data_ptr<float>(), grid, (int)D);
+  return {dx, dg, db};
+}
+
 // Column sum of a bf16 [M, N] tensor -> fp32 [N] (db2 = colsum(dy); db1 comes out of `gate_relu`'s partials).
 torch::Tensor bias_grad(torch::Tensor src) {
   check_act(src, src.size(1), "src must be contiguous bf16 [M, N]");
@@ -313,9 +352,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ln_fwd", &ln_fwd);
   m.def("expand_relu", &expand_relu);
   m.def("squeeze_res", &squeeze_res);
+  m.def("squeeze_bias", &squeeze_bias);
   m.def("gate_relu", &gate_relu);
   m.def("dxn_gemm", &dxn_gemm);
   m.def("ln_bwd", &ln_bwd);
+  m.def("ln_bwd_update", &ln_bwd_update);
   m.def("bias_grad", &bias_grad);
   m.def("bias_grad_reduce", &bias_grad_reduce);
 }

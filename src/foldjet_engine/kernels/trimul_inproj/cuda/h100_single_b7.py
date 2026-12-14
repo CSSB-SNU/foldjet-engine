@@ -5,9 +5,14 @@ import ctypes
 import torch
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
+#: Ablation switch, 0 in every served build and never set by the engine: 1 makes the AlphaFold 2 (``_c1``) B7 read its four constants
+#: with one ``__ldg`` per value per ``pair_glu`` (the first form) instead of holding a lane's sixteen in registers, so the two can be
+#: A / B'd in one process.  Set it from a benchmark, not from code.
+BIAS_LDG = 0
+
 
 @T.device_cache
-def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters, bias=False):
+def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters, bias=False, bias_ldg=0):
     """The cubin of the joint B7 kernel for one configuration, its kernel handle (smem opt-in done) and the cooperative-launch occupancy
     check: once per process and configuration (the flags, the source and header hashing of ``T.compile`` and the occupancy query cost
     ~1 ms of host time per backward when repeated)."""
@@ -31,6 +36,9 @@ def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters
         "-DB7_PREFETCH=" + str(mode & 3),
         "-DB7_CONSUMERS=" + str(consumers),
         "-DB7_REUSE_DP=" + str(1),
+        # ablation only (0 in every served build): 1 restores the first form of the AlphaFold 2 constants, one __ldg per value per
+        # ``pair_glu``, so the register-resident form can be A / B'd against it in one process
+        "-DB7_BIAS_LDG=" + str(int(bias_ldg)),
         "-std=c++17",
         "-O3",
         "-arch=sm_90a",
@@ -78,6 +86,7 @@ class Plan:
         consumers=10,
         rings=12,
         bias=None,
+        bias_ldg=None,
     ):
         """``bias`` (AlphaFold 2): the front's four constants as one [4 x 128] fp32 vector in the PACKED W1 row order (the same pack
         the weights take); the kernel adds each row's constant to the recomputed preactivation and reduces the gradients' column sums
@@ -102,6 +111,7 @@ class Plan:
             mode,
             clusters,
             bias is not None,
+            BIAS_LDG if bias_ldg is None else bias_ldg,   # ablation only: 0 in every served call
         )
         x = d["x"]
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the pair mask is [B n, n])

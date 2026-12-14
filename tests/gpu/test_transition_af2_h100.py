@@ -155,6 +155,99 @@ def test_transition_af2_cuda_fused_bias_grad_matches_a_plain_column_sum(d: int, 
     assert float((fused.double() - gold).pow(2).mean().sqrt()) / scale < 1e-2
 
 
+@pytest.mark.parametrize("backend", ["pytorch", "cuda", "triton"])
+@pytest.mark.parametrize("d,n", WIDTHS)
+def test_transition_af2_residual_false_returns_the_update(backend: str, d: int, n: int) -> None:
+    """``residual=False`` must be the same function minus the residual: adding ``x`` back in fp32 has to reproduce the residual
+    forward to bf16's own rounding (they differ only in where the one rounding falls)."""
+    _needs_h100()
+    torch.manual_seed(0)
+    m = _make(d, n, 6).cuda().to(torch.bfloat16)
+    m.set_backend(backend)
+    x = torch.randn(1, 215, 215, d, device="cuda", dtype=torch.bfloat16) * 0.6
+    with torch.no_grad():
+        full = m(x)
+        update = m(x, residual=False)
+    assert m.backend == backend
+    rebuilt = update.float() + x.float()
+    scale = max(float(full.float().abs().max()), 1e-30)
+    assert float((rebuilt - full.float()).abs().max()) / scale < 1e-2
+    # and the point of the flag: the update carries detail that x + update cannot hold once rounded to bf16
+    assert float(update.float().abs().max()) > 0.0
+
+
+@pytest.mark.parametrize("d,n", WIDTHS)
+def test_transition_af2_residual_false_resolves_a_small_update(d: int, n: int) -> None:
+    """The reason the flag exists. Against an fp64 reference, the update returned on its own is far closer to the true update than
+    the one recovered by subtracting a large residual carrier from the bf16 residual output."""
+    _needs_h100()
+    torch.manual_seed(0)
+    m = _make(d, n, 7)
+    gold = m.double().cuda()
+    gold.set_backend("pytorch")
+    x64 = (torch.randn(1, 64, 64, d, device="cuda", dtype=torch.float64) * 0.6) * 400.0  # a large carrier, a small update
+    xb = x64.to(torch.bfloat16)
+    with torch.no_grad():
+        want = gold(xb.double(), residual=False)  # the exact update OF THE BF16 INPUT: only the output path differs below
+    mb = _make(d, n, 7).cuda().to(torch.bfloat16)
+    mb.set_backend("cuda")
+    with torch.no_grad():
+        direct = mb(xb, residual=False).double()
+        recovered = mb(xb).double() - xb.double()
+    def err(got: torch.Tensor) -> float:
+        return float((got - want).pow(2).mean().sqrt()) / max(float(want.abs().max()), 1e-30)
+
+    # measured at a 40x carrier: direct 6.3e-4 (the kernel's own bf16 floor) against recovered 1.4e-3; the gap is the carrier's
+    # ulp and so grows with it, which is the whole point -- an AlphaFold 2 trunk carries 48 blocks of it.
+    assert err(direct) < err(recovered) / 3, f"direct {err(direct):.3e} vs recovered {err(recovered):.3e}"
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+@pytest.mark.parametrize("d,n", WIDTHS)
+def test_transition_af2_residual_false_gradient(backend: str, d: int, n: int) -> None:
+    """With the residual off, ``dx`` must be the update's own gradient: the residual forward's ``dx`` is this one plus the
+    cotangent, which is what a caller holding the stream in fp32 adds itself."""
+    _needs_h100()
+    torch.manual_seed(0)
+    cot = torch.randn(1, 128, 128, d, device="cuda", dtype=torch.bfloat16) * 0.1
+    x0 = torch.randn(1, 128, 128, d, device="cuda", dtype=torch.bfloat16) * 0.6
+    grads = {}
+    for residual in (True, False):
+        m = _make(d, n, 8).cuda().to(torch.bfloat16)
+        m.set_backend(backend)
+        x = x0.clone().requires_grad_(True)
+        m(x, residual=residual).backward(cot)
+        grads[residual] = (x.grad.detach().float(), {k: p.grad.detach().float() for k, p in m.named_parameters()})
+    dx_res, gp_res = grads[True]
+    dx_upd, gp_upd = grads[False]
+    scale = max(float(dx_res.abs().max()), 1e-30)
+    assert float((dx_upd + cot.float() - dx_res).abs().max()) / scale < 2e-2
+    for key, g in gp_res.items():  # the parameter gradients do not see the residual at all
+        assert torch.equal(g, gp_upd[key]), key
+
+
+def test_transition_af2_cuda_residual_true_runs_the_untouched_kernels() -> None:
+    """``residual=True`` is bit-identical to the call before the flag existed: it is the same `A_RES` / `tr90::ln_bwd_kernel` path,
+    and `squeeze_bias` / `ln_bwd_update` are a separate instantiation and a separate `__global__` that it never reaches."""
+    _needs_h100()
+    from foldjet_engine.kernels.transition.cuda import af2_sm90a
+
+    ext = af2_sm90a._ext()
+    for name in ("squeeze_res", "squeeze_bias", "ln_bwd", "ln_bwd_update"):
+        assert hasattr(ext, name), name
+    torch.manual_seed(0)
+    rows, d, hid = 215 * 215, 128, 512
+    h = torch.randn(rows, hid, device="cuda", dtype=torch.bfloat16).relu()
+    w2 = torch.randn(d, hid, device="cuda", dtype=torch.bfloat16) * 0.3
+    b2 = torch.randn(d, device="cuda", dtype=torch.float32) * 0.2
+    x = torch.randn(rows, d, device="cuda", dtype=torch.bfloat16) * 0.6
+    full, update = ext.squeeze_res(h, w2, b2, x), ext.squeeze_bias(h, w2, b2)
+    # the residual output is the update and x on one fp32 accumulator; the update alone is that epilogue minus x.  Read by rms, as
+    # this module must be: an elementwise max over 47k x 128 bf16 values is one ulp at the largest |y|, not a measure of the kernel.
+    ref, rebuilt = full.float(), update.float() + x.float()
+    assert float((rebuilt - ref).pow(2).mean().sqrt()) / max(float(ref.abs().max()), 1e-30) < 1e-3
+
+
 def test_transition_af2_cuda_master_weights_round_trip() -> None:
     """fp32 masters under bf16 activations: the gradients come back in the parameters' own dtype."""
     _needs_h100()

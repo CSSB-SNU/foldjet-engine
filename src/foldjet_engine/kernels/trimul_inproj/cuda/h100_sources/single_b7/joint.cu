@@ -53,13 +53,25 @@ TMN_DEVI void pair_gp(float (&a)[32],uint32_t (&xn)[8][4],uint64_t desc){
 // BIAS (AlphaFold 2): the 16 constants a lane ever adds -- the 8 gate and the 8 projection columns of its source's 64 packed W1 rows
 // -- depend on (source rank, lane) and on nothing the tile loop changes, so they are read ONCE into registers and carried, instead of
 // one ``__ldg`` per value per ``pair_glu``.  ``FrontBias<false>`` is empty, so the bias-free member asks for not one register.
+#ifndef B7_BIAS_LDG
+#define B7_BIAS_LDG 0   // ablation only (never a served build): 1 restores the first form, one __ldg per value per pair_glu
+#endif
 template<bool BIAS> struct FrontBias {
+#if B7_BIAS_LDG
+ const float* b;int ln;
+ TMN_DEVI void load(const float* biasf,int lane){b=biasf;ln=lane;}
+ TMN_DEVI float gv(int i)const{return __ldg(b+((i>>1)*8+2*(ln&3))+(i&1));}
+ TMN_DEVI float pv(int i)const{return __ldg(b+32+((i>>1)*8+2*(ln&3))+(i&1));}
+#else
  float g[8],p[8];
  TMN_DEVI void load(const float* biasf,int lane){
 #pragma unroll
   for(int k=0;k<4;++k){const int c=8*k+2*(lane&3);
    g[2*k]=__ldg(biasf+c);g[2*k+1]=__ldg(biasf+c+1);p[2*k]=__ldg(biasf+32+c);p[2*k+1]=__ldg(biasf+32+c+1);}
  }
+ TMN_DEVI float gv(int i)const{return g[i];}
+ TMN_DEVI float pv(int i)const{return p[i];}
+#endif
 };
 template<> struct FrontBias<false> { TMN_DEVI void load(const float*,int){} };
 // BIAS (AlphaFold 2): the recomputed gate / projection preactivations carry their channel's constant before the bf16 rounding the
@@ -74,7 +86,7 @@ TMN_DEVI void pair_glu(float (&a)[32],uint8_t* s,uint8_t* sg,uint32_t ma,uint32_
   for(int j=0;j<4;++j){uint32_t masked,m=(j&1)?mb:ma;asm("mul.rn.bf16x2 %0,%1,%2;":"=r"(masked):"r"(dy[j]),"r"(m));
    uint32_t gr,pr;
    if constexpr(BIAS){const int g=2*q+(j>>1);
-    gr=pack_bf16(a[q*8+j*2]+fb.g[2*g],a[q*8+j*2+1]+fb.g[2*g+1]);pr=pack_bf16(a[(q+2)*8+j*2]+fb.p[2*g],a[(q+2)*8+j*2+1]+fb.p[2*g+1]);
+    gr=pack_bf16(a[q*8+j*2]+fb.gv(2*g),a[q*8+j*2+1]+fb.gv(2*g+1));pr=pack_bf16(a[(q+2)*8+j*2]+fb.pv(2*g),a[(q+2)*8+j*2+1]+fb.pv(2*g+1));
    } else {
     gr=pack_bf16(a[q*8+j*2],a[q*8+j*2+1]);pr=pack_bf16(a[(q+2)*8+j*2],a[(q+2)*8+j*2+1]);
    }
