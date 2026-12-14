@@ -84,18 +84,18 @@ replays it per residue; without the graph the kernels lose to upstream ProteinMP
 and 80 ms of CPU against 41 ms of GPU for 8 sequences x 68 residues on a 5090).
 
 Measured per decoding step (one preactivation of 8 sequences, K = 48, bf16 autocast, no grad; CUDA-graph replay, median of 7 x 200
-replays; both paths on tuned launch configs on the 5090, on the A5000 only the step's own key is tuned). `module-full` is the only way
-to reach the preactivation without the step form: the teacher-forced forward over the whole `[B, L, K, 128]` tensor, once per step.
+replays, BOTH paths on tuned launch configs). `module-full` is the only way to reach the preactivation without the step form: the
+teacher-forced forward over the whole `[B, L, K, 128]` tensor, once per step.
 
 | us / step (graph replay) | 5090 L=68 | 5090 L=256 | A5000 L=68 | A5000 L=256 |
 |---|---|---|---|---|
-| `module-full`, triton | 36.86 | 73.55 | 83.09 | 190.38 |
-| `decode_step()`, triton | **10.25** | **10.25** | **12.27** | **12.24** |
-| raw kernel call (FoldJet's workaround) | 10.24 | 10.24 | 10.73 | 10.69 |
-| `module-full`, pytorch | 110.72 | 388.91 | 334.13 | 1097.69 |
-| `decode_step()`, pytorch | 28.67 | 28.67 | 33.29 | 33.23 |
+| `module-full`, triton | 36.86 | 73.55 | 73.66 | 189.08 |
+| `decode_step()`, triton | **10.25** | **10.25** | **12.22** | **12.41** |
+| raw kernel call (FoldJet's workaround) | 10.24 | 10.24 | 10.71 | 10.81 |
+| `module-full`, pytorch | 110.72 | 388.91 | 330.23 | 1087.23 |
+| `decode_step()`, pytorch | 28.67 | 28.67 | 32.66 | 32.91 |
 
-3.6x / 7.2x over the full forward on the 5090 and 6.8x / 15.5x on the A5000, and FLAT in L where the full forward is linear in it --
+3.6x / 7.2x over the full forward on the 5090 and 6.0x / 15.2x on the A5000, and FLAT in L where the full forward is linear in it --
 which is the O(B K) of a step against the O(B L) of a forward. Reaching the kernel through the class rather than by hand costs at most
 the one index-offset kernel a `B > 1` call adds (5090: 0.01 us; A5000: 1.5 us).
 
@@ -118,10 +118,22 @@ H100 tables (`configs/h100_sm90.json`, top 4 per dtype / row bucket, rank 1 by d
 `mpnn_decoder_preact_fwd_gemm_gather` (the preactivation alone: `PackedDecoderProjection` and `DecoderStepProjection`) is reached by no
 requirements row, so `_pretune`'s own work list never gets to it and it ran the decorator default (`GROUPS=4`, 4 warps) everywhere. It
 is now tuned on the two cards the MPNN family runs on, at the decoding step's row bucket and at the full forward's:
-`configs/5090_sm120.json` 8 keys (`M=128 | 512 | 2048 | 4096` x `NEIGHBORS=48 | 32`, version 10) and `configs/a5000_sm86.json` 2 keys
-(`M=128` x `NEIGHBORS=48 | 32`, version 5). `GROUPS=2` wins everywhere. The step's own bucket is where it matters -- a step launches
+`configs/5090_sm120.json` 8 keys (`M=128 | 512 | 2048 | 4096` x `NEIGHBORS=48 | 32`, version 10) and `configs/a5000_sm86.json` the
+same 8 (version 6). `GROUPS=2` wins almost everywhere. The step's own bucket is where it matters -- a step launches
 `B` neighbour groups, and the default packed four of them into one program: 1.80x (5090, K=48), 1.74x (5090, K=32), 2.09x (A5000,
-K=48), 1.78x (A5000, K=32) on the kernel, 1.60x / 1.74x on the whole captured step. The full forward's buckets gain 1.10x.
+K=48), 1.78x (A5000, K=32) on the kernel, 1.60x / 1.74x on the whole captured step. The full forward's buckets gain 1.00-1.14x.
+
+`mpnn_output_fwd` is keyed on `(dtypes, row bucket, LOG_PROB)`, and that flag is what keeps the decoding step clear of the measured
+rows: a step calls the head with `return_log_prob=True` on fp32 states (`float32|M=128|LOG_PROB=1`), while every requirements row goes
+through `ProteinMPNN.forward`, whose `return_log_prob` defaults to False, on bf16 activations (`bfloat16+float32|M=...|LOG_PROB=0`).
+The step's key existed on neither card and is now tuned on both (`BLOCK_M=32`, 8 warps, 2 stages; 5090 version 9, A5000 version 5), a
+pure addition: no stored entry changed, and the LigandMPNN row shapes time the same either side of the merge. Worth 4.32 -> 3.41 us a
+call on the A5000; on the 5090 the call is launch-bound at 4.10 us and the tuning buys nothing (1.02x on the kernel).
+
+The LigandMPNN context kernels (`mpnn_ligand_node`, `mpnn_ligand_pair`, `mpnn_ligand_message`) are NOT in that position and were left
+alone: all seven of their ops have full tables on both cards, and a decoding step never launches them -- `LigandMPNN` subclasses
+`ProteinMPNN` and its ligand context enters through `encode_backbone`, which runs once per structure, before the per-residue loop.
+Re-tuning them would move measured LigandMPNN cells for no decode gain.
 
 ## Limits
 
