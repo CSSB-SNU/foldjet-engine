@@ -553,9 +553,20 @@ class TransitionAF2(BackendModule, MasterWeights):
     256 for the MSA) and 2 in the template pair stack (``d_hidden`` 64). The released biases are not small (mean |b_1| ~ 0.18-0.22,
     mean |b_2| ~ 0.15-0.20), so they are real parameters.
 
-    ``Transition(..., model="af2")`` builds this class. Backends: ``pytorch`` only -- the engine's H100 / A100 Transition kernels
-    (``kernels/transition``) fuse a SwiGLU with bias-free projections and have no ReLU form and no bias slot; the reference's statements
-    are five eager kernels (LayerNorm, GEMM + bias, ReLU, GEMM + bias, residual).
+    ``Transition(..., model="af2")`` builds this class. The engine's own ``Transition`` kernels cannot serve it (they fuse a SwiGLU over
+    bias-free projections and have no ReLU form and no bias slot), so this class has its own:
+
+    ``"cuda"`` (H100): ``kernels/transition/cuda/af2_sm90a.transition_af2_sm90a`` -- ``ln_fwd`` (the generic Transition's LayerNorm row
+    kernel) then two wgmma GEMMs with the bias and the ReLU, and the bias and the residual, in their epilogues; the backward reads the
+    ReLU mask off the saved ``h`` (``gate_relu``), takes ``d_xn`` through the second GEMM against ``W_1`` as stored and finishes in
+    ``ln_bwd`` (residual included, per-CTA affine partials), with the two matrix gradients by cuBLAS and the two bias gradients by
+    fixed-order column sums. bf16 activations, ``d_hidden`` a multiple of 64 up to 1024 and a hidden width a multiple of 64, any row
+    count; bf16 or fp32-master parameters (cast inside, their gradients fp32).
+
+    ``"triton"``: ``kernels/transition/triton/af2.transition_af2_triton`` -- the same five steps as portable Triton kernels (the weight
+    gradients cuBLAS), any width, bf16 / fp16 / fp32 (fp32 dots IEEE unless torch allows TF32).
+
+    The reference ``pytorch`` statements are five eager kernels (LayerNorm, GEMM + bias, ReLU, GEMM + bias, residual).
 
     Parameters as :class:`Transition`.
     """
@@ -563,7 +574,11 @@ class TransitionAF2(BackendModule, MasterWeights):
     # history: docs/version_history/modules.transition.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
-    backends = ("pytorch",)
+    backends = ("pytorch", "cuda", "triton")
+    backend_versions: ClassVar[dict[str, int]] = {
+        "cuda:h100_sm90": 1,  # new: the sm_90a AF2 transition kernels (kernels/transition/cuda/af2_sm90a)
+        "triton:h100_sm90": 1,
+    }
 
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
     dead: bool = False
@@ -598,6 +613,77 @@ class TransitionAF2(BackendModule, MasterWeights):
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=self.d_hidden)
         return {"x": random_input(shape, dtype=dtype, device=device, generator=generator)}
+
+    # ------------------------------------------------------------------------------------------------------------- engine kernels
+    def _supports_engine(self, x: torch.Tensor) -> str | None:
+        if x.dim() < 2 or x.shape[-1] != self.d_hidden:
+            return f"x must be [..., {self.d_hidden}]"
+        if x.numel() == 0:
+            return "empty input"
+        for p in (self.ln_in.weight, self.ln_in.bias, self.expand.bias, self.squeeze.bias):
+            if p is None:
+                return "the kernels take the affine LayerNorm and both linear biases"
+        return None
+
+    def _supports_cuda(self, x: torch.Tensor) -> str | None:
+        from foldjet_engine.kernels.transition.cuda import af2_sm90a
+
+        why = h100_unsupported(x) or self._supports_engine(x)
+        if why is not None:
+            return why
+        if x.dtype is not torch.bfloat16:
+            return f"dtype {x.dtype}: the sm_90a AF2 transition kernels take bfloat16 activations"
+        w1, w2 = self.expand.weight, self.squeeze.weight
+        if any(p.dtype not in (torch.bfloat16, torch.float32) for p in (w1, w2)) or w1.dtype != w2.dtype:
+            return "the projections must share one dtype, bfloat16 or float32"
+        if not af2_sm90a.supported(x, w1, w2):
+            return (
+                f"d_hidden {self.d_hidden}, hidden {w1.shape[0]}: no sm_90a AF2 build takes it (d a multiple of 64 up to "
+                f"{af2_sm90a.MAX_D}, hidden a multiple of 64)"
+            )
+        if not af2_sm90a.available(x, w1, w2):
+            return "the sm_90a AF2 transition extension failed to build"
+        return None
+
+    def _forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return x
+        from foldjet_engine.kernels.transition.cuda.af2_sm90a import transition_af2_sm90a
+
+        return transition_af2_sm90a(
+            x,
+            self.ln_in.weight,
+            self.ln_in.bias,
+            self.expand.weight,
+            self.expand.bias,
+            self.squeeze.weight,
+            self.squeeze.bias,
+            self.ln_in.eps,
+        )
+
+    def _supports_triton(self, x: torch.Tensor) -> str | None:
+        why = triton_unsupported(x) or self._supports_engine(x)
+        if why is not None:
+            return why
+        if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            return f"dtype {x.dtype}: the Triton kernels take bfloat16 / float16 / float32 activations"
+        return None
+
+    def _forward_triton(self, x: torch.Tensor) -> torch.Tensor:
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return x
+        from foldjet_engine.kernels.transition.triton.af2 import transition_af2_triton
+
+        return transition_af2_triton(
+            x,
+            self.ln_in.weight,
+            self.ln_in.bias,
+            self.expand.weight,
+            self.expand.bias,
+            self.squeeze.weight,
+            self.squeeze.bias,
+            self.ln_in.eps,
+        )
 
 
 #: ``Transition(model=name)`` -> the class it builds (``None`` / an unlisted key: :class:`Transition`).

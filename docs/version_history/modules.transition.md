@@ -12,6 +12,23 @@ Each entry: `- **N** (date): text`. Entries recorded before the per-card keys ex
   the extra-MSA stack, 2 in the template pair stack; AlphaFold 2's `mask` argument is expanded and never used, so the class takes
   none. `pytorch` only: the engine's Transition kernels fuse a SwiGLU over bias-free projections.
 
+### `cuda:h100_sm90`
+
+- **1** (2026-12-14, af2-transition-kernel): new backend. `kernels/transition/cuda/af2_sm90a`: the generic Transition's persistent
+  wgmma skeleton (`generic_sm90a/tr90.cuh`, untouched) with four AlphaFold 2 epilogues -- bias + ReLU, bias + residual, the ReLU mask
+  read off the saved `h`, and the plain `d_xn` -- around the shared `ln_fwd` / `ln_bwd` row kernels; `dW_1` / `dW_2` by cuBLAS, `db_1` /
+  `db_2` by fixed-order column sums (on a second stream next to the `d_xn` -> `ln_bwd` chain; the same values). bf16 activations,
+  `d_hidden` a multiple of 64 up to 1024, hidden a multiple of 64, any row count. Against AlphaFold 2's jitted XLA at bf16 (H100, CUDA
+  graph replay, forward / forward+backward): L 215 d 128 n 4 0.171 / 0.397 -> 0.070 / 0.373 ms, d 64 n 2 0.105 / 0.202 -> 0.031 / 0.120;
+  L 256 d 128 n 4 0.201 / 0.465 -> 0.095 / 0.517, d 64 n 2 0.108 / 0.285 -> 0.040 / 0.159. Accuracy with the released multimer v3
+  weights is at or below the `pytorch` reference's own bf16 error on every output and gradient (read by rms: the `d pair` max is the
+  ReLU kink, 1.19e-1 here and 1.23e-1 in AlphaFold 2's own fp32 run).
+
+### `triton:h100_sm90`
+
+- **1** (2026-12-14, af2-transition-kernel): new backend. `kernels/transition/triton/af2`: the same five steps as portable Triton
+  kernels (fixed 64x64x64 tiles, no tuning table), the two weight-gradient products cuBLAS; any width, bf16 / fp16 / fp32.
+
 ## Transition
 
 ### version

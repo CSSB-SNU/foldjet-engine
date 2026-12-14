@@ -142,6 +142,8 @@ def _shapes(rows):
 
     out = {}
     for r in rows:
+        if r["module"] == "TransitionAF2":
+            continue  # AlphaFold 2's ReLU-with-biases transition: its own build (af2_sm90a), not the SwiGLU ones
         dims = _kv(r["dims"])
         d = dims.get("d_hidden") or dims.get("d_single") or dims.get("d_pair")
         if d is None:  # a row of a module that builds no hand-CUDA Transition (atom blocks: d_atom)
@@ -166,6 +168,12 @@ def prebuild(target, rows):
     half = {k: {m for (dt, m) in v if dt in ("bfloat16", "master")} for k, v in shapes.items()}  # modes served on bf16 activations
     if target.arch == "sm90":
         from . import fused_generic_sm90a, fused_sm90a, fused_wide_sm90a
+
+        # AlphaFold 2's pair transition (TransitionAF2): one extension, shape-independent (D / hidden are run-time arguments)
+        if any(r["module"] == "TransitionAF2" for r in rows):
+            from . import af2_sm90a
+
+            yield af2_sm90a._ext
 
         fused = {n: half[(128, n)] for n in fused_sm90a.NS if (128, n) in half}
         wide = {(d, n): half[(d, n)] for d, ns in fused_wide_sm90a.NS.items() for n in ns if (d, n) in half}

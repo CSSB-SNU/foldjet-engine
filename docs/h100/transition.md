@@ -200,6 +200,82 @@ derived from the same bound as the CUDA h16 path, `residual.half_scale`); the
 backward kernel reads them, computes dh and the gate, and writes [dA|dB] so dx and [dWa; dWb] are single stacked cuBLAS GEMMs. Any width;
 bf16 / fp16 / fp32 activations; parameters cast to the activation dtype.
 
+## `TransitionAF2` (AlphaFold 2's pair transition)
+
+`modules.TransitionAF2` (`Transition(model="af2")`) is a different function, not a parameter of the above:
+
+    h = LN(x)                                   # ln_in (input_layer_norm), affine, fp32-pinned
+    y = x + (relu(h W_1^T + b_1) W_2^T + b_2)   # expand (transition1), squeeze (transition2); n = 4 or 2
+
+One expand projection, a plain ReLU, a bias on each linear layer. The SwiGLU builds above have no ReLU form and no bias slot, so the
+class has its own `cuda` (sm_90a) and `triton` kernels: `kernels/transition/cuda/af2_sm90a.py` (sources `af2_sm90a/af2_90.cuh`,
+`af2_sm90a/bind.cu`) and `kernels/transition/triton/af2.py`. Requirements rows: pair d 128 with n 4 (the evoformer and the extra-MSA
+stack) and d 64 with n 2 (the template pair stack), `master` dtype, modes eval and train, lengths 128 .. 768 (row counts L^2).
+
+| name | role | what it does |
+|---|---|---|
+| `transition_af2_gemm_sm90` | forward | `af2_gemm_kernel<BN, A_RELU>`: `h = relu(xn W_1^T + b_1)`, and `<BN, A_RES>`: `y = h W_2^T + b_2 + x` (the residual tile TMA-staged into the output buffer) |
+| `transition_af2_gemm_bwd_sm90` | backward | `af2_gemm_kernel<BN, A_GATE, BT>`: `dpre = (dy W_2) * (h > 0)`, and `<BN, A_DXN, BT>`: `d_xn = dpre W_1` -- both read the weight as stored (MN-major wgmma operand, no transposed copy) |
+| `transition_af2_layernorm_fwd_sm90` | forward | `tr90::ln_fwd_kernel` (the generic Transition's row kernel): xn and, when training, rstd / c1 |
+| `transition_af2_layernorm_bwd_sm90` | backward | `tr90::ln_bwd_kernel` + `reduce_cols_kernel`: LayerNorm backward with the residual, per-CTA dgamma / dbeta partials, fixed-order sum |
+| `transition_af2_colsum_sm90`, `transition_af2_colsum_reduce_sm90` | backward | `colsum_kernel` / `colsum_reduce_kernel`: `db_1 = colsum(dpre)`, `db_2 = colsum(dy)` as per-CTA partials and a fixed-order sum |
+| `transition_af2_gemm_triton`, `transition_af2_layernorm_triton` | forward | the portable `_af2_gemm` / `_ln_fwd_kernel` (`triton/af2.py`) |
+
+`dW_1 = dpre^T xn` and `dW_2 = dy^T h` are cuBLAS (fp32 accumulation, one rounding to the parameter dtype), as the SwiGLU backward's
+are.
+
+Design. The GEMM skeleton is `tr90.cuh`'s, trimmed to bf16 and to the four AF2 epilogues, so the LayerNorm row kernels and the tile /
+staging machinery are shared and the generic Transition's own instantiations are untouched. **The ReLU mask is not saved**: `h` is zero
+exactly where the pre-activation was non-positive and keeps its sign elsewhere, so the backward reads the mask off the forward's own
+output and the step writes only one `[M, HID]` tensor. The two bias vectors are read in fp32 (as the LayerNorm affine is) and added to
+the fp32 accumulator, so `y` and `h` are rounded once; the reference's `addmm` + residual rounds twice.
+
+Widths: `d_hidden` a multiple of 64 up to 1024, hidden a multiple of 64, any row count (the ragged tail of the last 128-row tile is
+zero-filled by TMA on load and clipped on store, so L = 215 needs no caller padding). bf16 activations; bf16 or fp32-master parameters
+(cast inside, their gradients fp32). `triton/af2.py` is the portable fallback (any width, bf16 / fp16 / fp32, fixed 64x64x64 tiles, no
+tuning table): on an H100 the `cuda` backend takes the call.
+
+The backward's four parameter gradients (two row-reduction cuBLAS GEMMs and the two column sums) run on a second stream next to the
+`dxn` -> `ln_bwd` chain that `dx` needs; inside a CUDA graph that is a parallel branch. The kernels and their inputs are the same, so
+the values do not change: at L 215 / d 128 it took the step from 0.410 to 0.373 ms, at d 64 from 0.144 to 0.120 ms.
+
+Read this module by rms, not by max. One hidden unit in a few thousand has a pre-activation within a bf16 ulp of zero and flips sides
+of the ReLU kink; that element alone moves by O(1) in `d pair`, in every implementation including AlphaFold 2's own fp32 run against
+float64.
+
+### Accuracy (released AlphaFold-Multimer v3 weights, L = 215, relative rms against a float64 reference)
+
+| | `y` | `d pair` | `d expand.weight` | `d expand.bias` | `d squeeze.weight` | `d squeeze.bias` | `d ln_in.weight` | `d ln_in.bias` |
+|---|---|---|---|---|---|---|---|---|
+| d 128, n 4, AF2 / XLA fp32 | 1.97e-4 | 2.94e-3 | 5.35e-3 | 8.24e-3 | 3.02e-4 | 8.6e-9 | 8.17e-3 | 7.89e-3 |
+| d 128, n 4, AF2 / XLA bf16 | 5.74e-4 | 3.80e-3 | 6.95e-3 | 1.15e-2 | 9.68e-4 | 7.99e-4 | 9.24e-3 | 9.78e-3 |
+| d 128, n 4, `pytorch` | 4.87e-4 | 3.80e-3 | 6.94e-3 | 1.12e-2 | 7.19e-4 | 7.99e-4 | 9.13e-3 | 9.54e-3 |
+| d 128, n 4, `cuda` | 3.76e-4 | 3.43e-3 | 6.23e-3 | 9.97e-3 | 5.80e-4 | 5.54e-4 | 9.26e-3 | 1.04e-2 |
+| d 128, n 4, `triton` | 3.76e-4 | 3.43e-3 | 6.24e-3 | 9.98e-3 | 5.80e-4 | 5.54e-4 | 9.22e-3 | 1.05e-2 |
+| d 64, n 2, AF2 / XLA bf16 | 3.24e-4 | 2.23e-3 | 1.01e-2 | 1.87e-2 | 9.18e-4 | 9.31e-4 | 8.98e-3 | 1.54e-2 |
+| d 64, n 2, `pytorch` | 2.82e-4 | 2.22e-3 | 1.01e-2 | 1.73e-2 | 7.78e-4 | 9.31e-4 | 8.72e-3 | 1.37e-2 |
+| d 64, n 2, `cuda` | 2.25e-4 | 2.09e-3 | 9.34e-3 | 1.69e-2 | 6.72e-4 | 6.89e-4 | 7.73e-3 | 1.46e-2 |
+| d 64, n 2, `triton` | 2.25e-4 | 2.09e-3 | 9.34e-3 | 1.69e-2 | 6.72e-4 | 6.89e-4 | 7.73e-3 | 1.46e-2 |
+
+The kernels are at or below the `pytorch` reference's own bf16 error everywhere, and below AlphaFold 2's bf16 run; the forward and the
+squeeze gradients gain from the single rounding of the bias-and-residual epilogue. The `d pair` **max** reads 1.19e-1 (`cuda`),
+1.19e-1 (`pytorch`) and 1.23e-1 for AF2's own **fp32** run: the ReLU kink, not the kernel.
+
+### Speed (H100, CUDA graph replay against AlphaFold 2's jitted XLA at bf16 -- what BindCraft runs; forward / forward+backward, ms)
+
+| | AF2 / XLA bf16 | `pytorch` | `cuda` | `triton` |
+|---|---|---|---|---|
+| L 215, d 128, n 4 | 0.171 / 0.397 | 0.158 / 0.650 | **0.070 / 0.373** | 0.127 / 0.446 |
+| L 215, d 64, n 2 | 0.105 / 0.202 | 0.095 / 0.418 | **0.031 / 0.120** | 0.059 / 0.238 |
+| L 256, d 128, n 4 | 0.201 / 0.465 | 0.228 / 0.920 | **0.095 / 0.517** | 0.170 / 0.590 |
+| L 256, d 64, n 2 | 0.108 / 0.285 | 0.128 / 0.562 | **0.040 / 0.159** | 0.077 / 0.288 |
+
+The forward is 2.1 - 3.4x AlphaFold 2's own and 2.2 - 3.2x the reference; the step is 1.7 - 3.5x the reference and 0.90 - 1.79x
+AlphaFold 2's, the one loss being d 128 / n 4 at L 256. The backward is where the width-128 gap sits: it moves 3 x [M, HID] through
+HBM (the gate writes `dpre`, the `d_xn` GEMM and the `dW_1` GEMM each read it, and the `db_1` column sum reads it a third time), where
+the forward moves one. XLA's own backward is not helped by the all-ones cotangent this harness differentiates: AF2's module measured
+0.385 ms with a random cotangent against 0.388 ms with `jax.grad(sum(...))` at L 215 / d 128, so the comparison stands as it is.
+
 ## Numerics
 
 - LayerNorm statistics in fp32; the engine kernels round xn to the activation dtype before the GEMMs (as the reference).
@@ -237,6 +313,9 @@ their schedules are compile-time constants and the shape rules above.
   multiple of 128, and fp32 needs TF32 allowed.
 - `triton`: CUDA tensors, bf16 / fp16 / fp32, same affine / shape checks; any width.
 - A `dead` instance returns the input in inference on every backend.
+- `TransitionAF2.cuda`: H100 (sm_90) CUDA tensors, bf16 activations, affine LayerNorm and both linear biases present, `d_hidden` a
+  multiple of 64 up to 1024, hidden a multiple of 64, the two matrices sharing one dtype (bf16 or fp32); any row count. Other cards and
+  other activation dtypes run `TransitionAF2.triton` (CUDA tensors, bf16 / fp16 / fp32, any width).
 
 ## ConditionedTransition kernels (family `conditioned_transition`)
 
