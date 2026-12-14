@@ -160,6 +160,7 @@ NOT_WEIGHT_DERIVED = {
     "kernels/integrations/pwa_wide_sm80.py:_SIDE": "side streams",
     "kernels/trimul_inproj/cuda/sm80.py:_SIDE": "side streams",
     "kernels/transition/cuda/fused_generic_sm90a.py:_SIDE_STREAMS": "side streams",
+    "kernels/transition/cuda/af2_sm90a.py:_SIDE_STREAMS": "side streams",
     "kernels/transition/cuda/fused_fwd_sm80.py:_SMS": "SM count per device",
     "kernels/transition/cuda/fused_wide_sm80.py:_weight_streams": "side streams",
     "kernels/transition/cuda/fused_wide_sm80.py:_weight_streams2": "side streams",

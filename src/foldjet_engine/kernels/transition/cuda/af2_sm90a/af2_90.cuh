@@ -241,9 +241,10 @@ colsum_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ part, i
 }
 
 // Sums per-CTA column partials [G][N] in a fixed order -> out [N]: the `colsum_kernel` partials of db2, and the A_GATE epilogue's of
-// db1.  Open: a column per thread walks all G rows, so at G 264 / N 512 this is 264 loads on 512 threads and measures 23.5 us of the
-// step -- `tr90::reduce_cols_kernel`'s 32 row groups x 32 columns would be ten loads a thread.  It sits on the parameter-gradient
-// stream, whose branch is no longer the critical path, so it is a next step, not this one.
+// db1.  Open: a column per thread walks all G rows, so at G 264 / N 512 this is 264 dependent loads on 512 threads and measures
+// 23.5 us -- `tr90::reduce_cols_kernel`'s 32 row groups x 32 columns (group g sums rows g, g + 32, ...; the groups summed 0 .. 31,
+// so still a fixed order) would be ceil(G / 32) each, with the launch at <<<(N + 31) / 32, 1024>>>.  It sits on the
+// parameter-gradient stream, whose branch is no longer the critical path, so it does not show in the step.
 __global__ void __launch_bounds__(256)
 colsum_reduce_kernel(const float* __restrict__ part, float* __restrict__ out, int G, int N) {
   const int c = blockIdx.x * 256 + threadIdx.x;
