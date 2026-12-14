@@ -50,6 +50,33 @@ def _build(suffix: str, gencode: str):
 #: card's
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
+#: conditioning widths only ``sm80/cond_ln_wide.cu`` takes (its own extension: ops.cu keeps its builds): 512, OpenDDE-v2's token DiT (A100)
+WIDE_COND = (512,)
+
+
+@functools.lru_cache(maxsize=1)
+def _wide_ext_sm80():
+    """The A100 build of ``sm80/cond_ln_wide.cu`` (``cond_ln`` at d_cond 512)."""
+    from ..._sm120_builds import SM80
+
+    ensure_cuda_home()
+    return load_extension(
+        name="adaln_cond_wide_sm80",
+        sources=[str(_dir / "cond_ln_wide.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+            SM80,
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
 
 def available() -> bool:
     """The extension builds (a failure is the caller's to report once)."""
@@ -91,6 +118,9 @@ def cond_ln(
     p, dc = cond.shape
     aff = torch.empty(p, dc, device=cond.device, dtype=out_dtype)
     st = torch.empty(p, 2, device=cond.device, dtype=torch.float32) if stats else None
+    if dc in WIDE_COND and not is_sm120(cond.device):
+        _wide_ext_sm80().cond_ln(cond, lnw, aff, st, float(eps))
+        return aff, st
     _ext().cond_ln(cond, lnw, aff, st, float(eps))
     return aff, st
 
