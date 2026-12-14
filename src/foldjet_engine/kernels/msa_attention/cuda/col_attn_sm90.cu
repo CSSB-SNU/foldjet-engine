@@ -274,7 +274,39 @@ __global__ void __launch_bounds__(G::NTHR, 2) col_fwd(const FwdParams p) {
 }
 
 // ------------------------------------------------------------------------------------------------ delta = rowsum(dO o)
-// one warp per (row, head, query): 32 lanes over D <= 64 channels
+// This is a pure streaming kernel -- it reads o and dO once and writes one float a row -- so it belongs AT the memory roofline, and the
+// only thing that decides whether it gets there is how many bytes each thread has in flight. The shape of the operand decides the shape
+// of the kernel: in [A, L, H, D] the channels of one (row, head, query) are contiguous and 2 D bytes long, while consecutive queries are
+// a whole `ld` apart, so a coalesced access can only be built along D. D / 8 lanes, each with ONE 16-byte load, cover a row exactly;
+// a warp then covers 32 / (D / 8) rows, and the dot product is reduced over the D / 8 lanes that share a row. That is 8 bf16 a thread an
+// operand instead of one, which is what the first version got wrong (a 2-byte load a thread cannot keep the memory system busy: measured
+// 134.6 us against a portable Triton kernel's 42.6 and a 39 us roofline at 113 MB and 3.0 TB/s).
+template <int D_>
+__global__ void __launch_bounds__(128) col_delta_vec(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ dov,
+                                                     float* __restrict__ delta, int L, int H, long long ld, long long ss) {
+  constexpr int LPR = D_ / 8;          // lanes a row: one 16-byte load each
+  constexpr int RPW = 32 / LPR;        // rows a warp
+  constexpr int RPB = 4 * RPW;         // rows a block (4 warps)
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int a = blockIdx.y, h = blockIdx.z;
+  const int query = blockIdx.x * RPB + warp * RPW + lane / LPR;
+  if (query >= L) return;
+  const int chunk = lane % LPR;
+  const long long base = ((long long)a * ss + query) * ld + (long long)h * D_ + chunk * 8;
+  const uint4 ov = *reinterpret_cast<const uint4*>(o + base);
+  const uint4 dv = *reinterpret_cast<const uint4*>(dov + base);
+  const __nv_bfloat16* ob = reinterpret_cast<const __nv_bfloat16*>(&ov);
+  const __nv_bfloat16* db = reinterpret_cast<const __nv_bfloat16*>(&dv);
+  float s = 0.f;
+#pragma unroll
+  for (int c = 0; c < 8; ++c) s += __bfloat162float(ob[c]) * __bfloat162float(db[c]);
+  // the LPR lanes of one row are consecutive and LPR-aligned, so a shuffle down inside the group stays inside the row
+#pragma unroll
+  for (int off = LPR / 2; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+  if (chunk == 0) delta[((long long)a * H + h) * L + query] = s;
+}
+
+// The general fallback (any D <= 64, a head width of 48 included): one warp a query, a lane a channel.
 __global__ void __launch_bounds__(128) col_delta(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ dov, float* __restrict__ delta, int L,
                                                  int H, int D, long long ld, long long ss) {
   const int lane = threadIdx.x & 31;
@@ -610,13 +642,19 @@ __global__ void __launch_bounds__(G::NTHR, 2) col_dq(const BwdParams p) {
 #define COL_BN_F 64  // forward: keys a tile
 #endif
 #ifndef COL_BN_B
-#define COL_BN_B 32  // backward: the streamed tile (queries in dK / dV, keys in dQ)
+#define COL_BN_B 32  // dK / dV: the streamed QUERY tile
+#endif
+// dQ streams KEY tiles, and it is a different kernel with a different reuse pattern, so it gets its own knob: the first sweep moved the
+// two together and 32 won on their SUM, which says nothing about either alone. The timeline ranks dQ at +68 us against Triton's, the
+// largest remaining cell, and 16 iterations of a 32-key tile is the first thing to suspect.
+#ifndef COL_BN_DQ
+#define COL_BN_DQ COL_BN_B
 #endif
 
 namespace {
 using FwdG = msacol::FwdCfg<COL_HD, COL_BN_F, COL_NW, 3>;
 using DkvG = msacol::DkvCfg<COL_HD, COL_BN_B, COL_NW, 3>;
-using DqG = msacol::DqCfg<COL_HD, COL_BN_B, COL_NW, 3>;
+using DqG = msacol::DqCfg<COL_HD, COL_BN_DQ, COL_NW, 3>;
 
 constexpr float LOG2E = 1.4426950408889634f;
 
@@ -678,9 +716,26 @@ void col_delta(torch::Tensor o, torch::Tensor dov, torch::Tensor delta) {
   check_bf16(o, "o", A, L, H, D);
   check_bf16(dov, "dO", A, L, H, D);
   check_rows(delta, "delta", A, H, L);
-  msacol::col_delta<<<dim3((L + 3) / 4, A, H), 128, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(o.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(dov.data_ptr()), delta.data_ptr<float>(),
-      L, H, D, (long long)H * D, (long long)L);
+  const auto* op = reinterpret_cast<const __nv_bfloat16*>(o.data_ptr());
+  const auto* dp = reinterpret_cast<const __nv_bfloat16*>(dov.data_ptr());
+  float* dl = delta.data_ptr<float>();
+  const long long ld = (long long)H * D, ss = (long long)L;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  // The vectorised build where D / 8 is a power of two (the widths these modules actually run: 32 for the Evoformer, 16 for the
+  // extra-MSA stack's 8-wide heads padded up, 64 at the top of the range). D = 48 keeps the scalar fallback: its 6 lanes a row do not
+  // reduce by shuffle.
+  const int rpb = 4 * (32 / (D / 8));
+#define COL_DELTA_VEC(DD)                                                                                                                  \
+  msacol::col_delta_vec<DD><<<dim3((L + rpb - 1) / rpb, A, H), 128, 0, stream>>>(op, dp, dl, L, H, ld, ss)
+  if (D == 16)
+    COL_DELTA_VEC(16);
+  else if (D == 32)
+    COL_DELTA_VEC(32);
+  else if (D == 64)
+    COL_DELTA_VEC(64);
+  else
+    msacol::col_delta<<<dim3((L + 3) / 4, A, H), 128, 0, stream>>>(op, dp, dl, L, H, D, ld, ss);
+#undef COL_DELTA_VEC
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "col_delta launch failed");
 }
 

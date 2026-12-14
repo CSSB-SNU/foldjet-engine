@@ -168,9 +168,11 @@ applied inside), and the gradients come back bf16 -- the conversion passes that 
 exist here. Every layout the kernels rely on is checked at the ENTRY POINT, not at the call site: they read raw pointers, and this
 family has already paid once for a transposed view being read as its own transpose.
 
-**The kernel is faster than the Triton core at every depth, in both directions.** Core against core, A 215 rows, no bias, ms forward /
-forward+backward, over the tiles that change the CTA's shape (`COL_NW` warps, `COL_BN_F` the forward's key tile, `COL_BN_B` the
-backward's streamed tile):
+**A STANDALONE harness says the kernel beats the Triton core at every depth. Do not believe it: in the module's own call it does not.**
+The table below is kept because the tile sweep in it is still the tile sweep, but its ratios are an artefact of timing a core on its own
+operands, apart from the module -- a CUDA timeline of the real call says the opposite (see "Where the deficit actually is" below). A core
+timed outside the call it serves is not evidence about that call. Core against core, A 215 rows, no bias, ms forward / forward+backward,
+over the tiles that change the CTA's shape (`COL_NW` warps, `COL_BN_F` the forward's key tile, `COL_BN_B` the backward's streamed tile):
 
 | build | L 128 | L 256 | L 512 |
 |---|---|---|---|
@@ -185,8 +187,8 @@ backward's streamed tile):
 The shipped tile is the best of them or within 3 % at every depth (summed over the three depths its backward is 1.958 ms against
 1.948 for `8 / 64 / 64`: a dead heat), so the tile is not a lever here.
 
-**The module call is not, yet, and the difference is outside the kernel.** `MSAColumnAttention` at L 215, ms forward /
-forward+backward, measured in BOTH backend orders because whichever is timed last sees the warmest clocks:
+**The module call is not, yet.** `MSAColumnAttention` at L 215, ms forward / forward+backward, measured in BOTH backend orders because
+whichever is timed last sees the warmest clocks:
 
 | MSA rows | `pytorch` | `cuda` | `triton` | cuda vs triton |
 |---|---|---|---|---|
@@ -204,15 +206,68 @@ there, both worth their own line:
   is a zero tensor of the whole operand plus a scatter into it -- three times, for q, k and v, 28 MB each at 256 rows and 56 at 512.
   With no bias there is no reason for it: the column kernel's row axis is just "independent attentions", so B and R fold into it and the
   call is ONE, on views. That took the backward from 0.93x / 0.92x to 0.97x / 0.96x at 256 / 512 rows.
-* subtracting the cores, what remains is ~295 us of non-core backward at 512 rows that the `cuda` path pays and the `triton` path does
-  not, against a core that is 150 us faster. That residue is what is left to find, and it is not in this kernel.
+* subtracting the standalone core times from the module times left ~295 us of apparent "non-core backward". **That number was wrong, and
+  the method that produced it was wrong.** Subtracting a time measured in one harness from a time measured in another compares two
+  different launch conditions, L2 states and degrees of concurrency; the difference it leaves is an artefact, not a cost. It was taken
+  apart by the only instrument that can settle it -- a timeline of the call itself.
 
-So **`column.ENABLED` ships as False**: the kernel is here, correct and faster core for core, but the module call it serves is 2-4 %
-behind `triton` at 256 and 512 rows, and a path that loses is not made the default on the strength of its kernel alone. The next lever
-is NOT a faster kernel: the deficit is already outside the kernel, so making the core faster cannot reach it. (Fusing `col_dq` into
-`col_dkv` to drop its recompute of S is a real optimisation of the core and is parked for exactly that reason -- the core is the half
-that already wins.) What remains is to find those microseconds by looking at them: a CUDA timeline of the module's forward+backward,
-`cuda` against `triton`, same inputs, and a diff of the two kernel lists -- the residue has to be sitting in it as concrete passes.
+### Where the deficit actually is
+
+A CUPTI timeline of one forward+backward at 512 MSA rows, L 215, `cuda` against `triton` on the same inputs, diffed kernel by kernel.
+**Of the 24 glue kernels present in both paths, not one differs by more than 10 us** (`direct_copy` 267.9 against 267.3 us, the CUTLASS
+projection GEMM 252.5 against 252.4, LayerNorm 199.0 against 197.6, 15 memsets 13.9 against 14.2). There is no extra copy, no transpose,
+no memset, no cast. The whole difference is the four attention kernels (us, one call each):
+
+| | `cuda` | `triton` | |
+|---|---|---|---|
+| forward | 347.6 (`col_fwd`) | 309.5 (`_fwd_kernel`) | +38.1 |
+| dk, dv | 483.4 (`col_dkv`) | 517.5 (`_dkdv_kernel`) | **-34.1** |
+| dq | 395.7 (`col_dq`) | 327.7 (`_dq_kernel`) | +68.0 |
+| delta | 134.6 (`col_delta`) | 42.6 (`_delta_kernel`) | +92.0 |
+| **sum** | **1361.3** | **1197.3** | **+164.0** |
+
+So the module's 2-4 % is this kernel's own 164 us, in the call that matters. `col_delta` is the single worst cell and the diagnosis is
+arithmetic: it streams 116.2 MB (o and dO once, one float a row), which at the H100's 3.0 TB/s is a **38.7 us** floor -- Triton's 42.6 us
+is 91 % of it, and 134.6 us is **29 %**. The cause was one line: `for (c = lane; c < D; c += 32)` gives each lane a SINGLE bf16, two
+bytes, so there are never enough bytes in flight to hide the latency however well they coalesce. In `[A, L, H, D]` only D is contiguous
+(consecutive queries are a whole `ld` apart), so the shape that fits is `D / 8` lanes a row with one 16-byte load each, `32 / (D / 8)`
+rows a warp, and a shuffle reduction across the lanes that share a row: `col_delta_vec<D>`, eight times the bytes a thread.
+
+With `col_delta_vec` in, the same timeline says **54.8 us** -- 2.46x the old kernel, 71 % of the roofline against Triton's 90 % -- and the
+four kernels stand at **1 273.9 us against 1 200.5**, so the fix took the deficit from +164.0 to **+73.4 us**.
+
+`col_dq`'s key tile, swept the same way (rebuilt per candidate, read off the trace of the real call, 512 rows, L 215, us a call):
+
+| `COL_BN_DQ` | `col_fwd` | `col_dkv` | `col_dq` | `col_delta` | four kernels |
+|---|---|---|---|---|---|
+| the `triton` kernels | 311.1 | 517.1 | 329.2 | 43.1 | 1 200.5 |
+| **32 (shipped)** | 345.0 | 481.5 | **392.7** | 54.8 | **1 273.9** |
+| 64 | 342.2 | 477.2 | 402.7 | 54.8 | 1 276.9 |
+| 128 | 342.6 | 476.8 | 450.8 | 54.8 | 1 325.1 |
+
+**A clean negative: the tile is not dQ's lever.** 32 is already the best of the three and widening it only costs more, so the knob that
+was added to tell dQ's tile apart from dK/dV's has answered that dQ wants the same 32 -- worth knowing, and worth not pretending
+otherwise. (The whole-step column of that sweep drifted by ~180 us between runs whose kernels differ by 50, so only the per-kernel
+columns of a trace are quoted here; a step total from this harness is not a measurement.)
+
+So **`column.ENABLED` ships as False** while the kernels are still behind in the real call, and what is left is not a tile:
+
+| kernel | measured | roofline | of roofline | Triton |
+|---|---|---|---|---|
+| `col_delta` | 54.8 | 38.7 (116 MB, memory) | 71 % | 43.1 (90 %) |
+| `col_dq` | 392.7 | ~175 (86.5 GFLOP at the `mma.sync` rate) | 45 % | 329.2 (53 %) |
+| `col_fwd` | 345.0 | ~75 (225 MB) / ~117 (compute) | -- | 311.1 |
+
+`col_dq` and `col_fwd` are COMPUTE bound, and that is where the design point bites: this kernel issues
+`mma.sync.aligned.m16n8k16`, the Ampere instruction, which on Hopper reaches roughly half the tensor-core rate of the `wgmma` the Triton
+compiler emits for the same shape -- and that the engine's own pair-bias core uses (`wgmma.m64n64k16`). Matching Triton here is therefore
+not a matter of tiles or of fusion but of the instruction: a `wgmma` version of these three GEMM loops. The CTA is already exactly one
+warpgroup of 128 threads, so `wgmma.m64n32k16` fits the 64-query tile without reshaping the kernel.
+
+One structural number bounds how much that is worth: the module's other 2 760 us (LayerNorm, the four projections, the gate, the
+residual) are IDENTICAL in both paths. An infinitely fast attention would still cost 2 764 us against Triton's 3 951 -- at most 1.43x --
+and reaching 1.05x on the training step needs the four kernels at 999 us, i.e. 17 % faster than Triton's 1 200, which `mma.sync` cannot
+deliver.
 
 ### The extra-MSA stack's 8-wide heads, and why there is no 8-wide core
 
