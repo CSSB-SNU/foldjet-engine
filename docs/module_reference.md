@@ -46,6 +46,10 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`PairformerConfig`](#pairformerconfig) | — | Pairformer hyper-parameters (AF3 defaults). |
 | [`ParallelResidual`](#parallelresidual) | `pytorch`, `cuda`, `triton` | `parallel_residual` as a module (no parameters): `forward(x, y0, y1=None, y2=None, y3=None)` -> `x + sum_i (y_i - x)` over the given branches. `d` (the channel width) and `branches` (the branch count) shape the measurement inputs only. |
 | [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass. |
+| [`RFD4AttentionBlock`](#rfd4attentionblock) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> s`. |
+| [`RFD4PairUpdate`](#rfd4pairupdate) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], mask [B, N] bool) -> z`: the hadamard single-to-pair write, both triangle multiplications and the pair transition. |
+| [`RFD4Trunk`](#rfd4trunk) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> (s, z)`: one trunk pass (see the module docstring). |
+| [`RFD4TrunkConfig`](#rfd4trunkconfig) | — | The release recipe (`configs/releases/flow/2026_10_19_hero_pretrain.yaml`). |
 | [`RMSNorm`](#rmsnorm) | `pytorch`, `cuda`, `triton` | `torch.nn.RMSNorm` (state-dict compatible), with `effective_eps`. |
 | [`SmoothLddtLoss`](#smoothlddtloss) | `pytorch`, `cuda`, `triton` | `mean_{augment a, batch b} (1 - smooth_lddt_ab)` of AlphaFold 3 Algorithm 27. |
 | [`SWA3DRoPEAttention`](#swa3dropeattention) | `pytorch`, `anthropic` | Sliding-window self-attention with 3D RoPE -- ESMFold2 Algorithm 8 (the attention of `AtomDiTMiniWorld`). |
@@ -1132,6 +1136,48 @@ backend : str
     kernel (any CUDA card). Both need bf16 ``x`` on CUDA and int32 / int64 ``idx``.
 ```
 
+## RFD4AttentionBlock
+
+Backends: `pytorch`, `triton`, `cuda`. Version: 1.
+
+```python
+RFD4AttentionBlock(config: RFD4TrunkConfig | None = None, *, backend: str = 'pytorch')
+forward(s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor)
+```
+
+`forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> s`.
+
+## RFD4PairUpdate
+
+Backends: `pytorch`, `triton`, `cuda`. Version: 1.
+
+```python
+RFD4PairUpdate(config: RFD4TrunkConfig | None = None, *, backend: str = 'pytorch', trimul_backend: str | None = None)
+forward(s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor)
+```
+
+`forward(s [B, N, D], z [B, N, N, P], mask [B, N] bool) -> z`: the hadamard single-to-pair write, both triangle
+multiplications and the pair transition.
+
+## RFD4Trunk
+
+Backends: `pytorch`, `triton`, `cuda`. Version: 1.
+
+```python
+RFD4Trunk(config: RFD4TrunkConfig | None = None, *, backend: str = 'pytorch', trimul_backend: str | None = None)
+forward(s, z, cond, mask)
+```
+
+`forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> (s, z)`: one trunk pass (see the module docstring).
+
+## RFD4TrunkConfig
+
+```python
+RFD4TrunkConfig(token_dim: int = 768, pair_dim: int = 384, tri_hidden: int = 256, heads: int = 12, cond_dim: int = 256, layers: int = 14, pair_every: int = 2, eps: float = 1e-05)
+```
+
+The release recipe (`configs/releases/flow/2026_10_19_hero_pretrain.yaml`).
+
 ## RMSNorm
 
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
@@ -1669,7 +1715,7 @@ forward(backbone: torch.Tensor, sequence: torch.Tensor, residue_mask: torch.Tens
 ProteinMPNN preserving the frozen reference mathematics.
 
 No `"anthropic"` backend: the release's proteinmpnn/ kit binds no kernel for the model's math (it drives the stock dauparas package in
-fp32 under no_grad, neighbour scale 30 where this module divides by `k_neighbors`; its one Triton kernel is the sampler's multinomial
+fp32 under no_grad, neighbour scale 30: `config.neighbor_scale=30` here; its one Triton kernel is the sampler's multinomial
 draw), and cuEquivariance has no message-passing op.
 
 `"triton"`: the composition with every child that has a `"triton"` backend set to it. Features: the relative-position embedding
