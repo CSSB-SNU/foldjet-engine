@@ -49,6 +49,29 @@ def prebuild(target, rows):
             yield h100_sm90._mod
         if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90", "triangle_attention_generic_assemble_bwd_sm90"):
             yield h100_sm90._bwd
+        # the len64 tail-tile copies (lengths that are multiples of 64, not of 128: h100_t64): the same loaders the dispatch calls
+        if needs(like="_t64_sm90"):
+            from . import h100_t64
+
+            if needs("triangle_attention_fwd_fp16_t64_sm90"):
+                yield h100_t64._core_h16
+            if needs("triangle_attention_fwd_t64_sm90"):
+                yield h100_t64._core_bf16
+            if needs(
+                "triangle_attention_front_t64_sm90",
+                "triangle_attention_tail_t64_sm90",
+                "triangle_attention_gate_bwd_t64_sm90",
+                "triangle_attention_head_bwd_t64_sm90",
+                "triangle_attention_wgrad_t64_sm90",
+            ):
+                yield h100_t64._front_tail
+            if needs("triangle_attention_bwd_t64_sm90"):
+                yield h100_t64._bwd
+            if needs("triangle_attention_generic_front_bias_t64_sm90"):
+                yield h100_t64._glue
+            if needs("triangle_attention_front_fused_t64_sm90"):
+                yield ft.partial(h100_t64.front3, h100_sm90_generic.FRONT_DEFS)
+                yield ft.partial(h100_t64.front3, (), True)
         if needs(like="triangle_attention_generic_"):
             yield h100_sm90_generic._glue
             yield h100_sm90_generic._lt

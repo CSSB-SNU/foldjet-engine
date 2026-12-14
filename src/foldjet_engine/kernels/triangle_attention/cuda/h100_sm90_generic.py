@@ -492,6 +492,12 @@ def _forward(
     assert need or not dh, "64-channel heads: the width-generic path is the training core"
     HD = H * dc
     M = B * L * L
+    # a length that is a multiple of 64 but not of 128 (inference): no padded pair; the unfused fp16 route (LayerNorm kernel, cuBLAS fp16 GEMMs,
+    # the 64-token bias kernel, the tail-tile fp16 core); the fused fronts and the LN + bias kernel are tiled at 128 tokens of a row
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as _t64
+
+    t64 = _t64.odd64(L) and not dh and ((not need and _core_mod.INFERENCE_FP16 and head_dim in (D, COMPACT)) or (need and head_dim in (D, COMPACT)))
+    t64inf = t64 and not need
     g = _glue()
     x = pair.contiguous().view(M, C)
     scale = head_dim**-0.5
@@ -506,14 +512,14 @@ def _forward(
         (not need)
         and (C, HD) in _FRONT_L
         and L <= max(_FRONT_L[(C, HD)], compact_l)
-        and _front(FRONT_DEFS) is not None
+        and (_t64.front3(FRONT_DEFS) if t64 else _front(FRONT_DEFS)) is not None
         and tuple(wcat.shape) == (4 * HD + _hp(H), C)
     )
     if FRONT_Y16_SHORT and FRONT_Y16 and fused and head_dim == D and (C, HD) in _FRONT_Y16_KEYS and L > 256 and _core_mod.INFERENCE_FP16:
         # LABELED (default off): the fp16-route front also below ``_FRONT_L`` (the bf16 front's bits change; see FRONT_Y16_SHORT)
         fused = False
     # inference on the fp16 core (h100_sm90.INFERENCE_FP16): q / k / v and the bias in fp16, from the fused front or (L > 256) fp16 GEMMs
-    h16 = (not need) and _core_mod.INFERENCE_FP16 and (fused or L > 256)
+    h16 = (not need) and _core_mod.INFERENCE_FP16 and (fused or L > 256 or t64inf)
     # heads of 16 channels on the fused front + fp16 core: q / k / v / g / u stay compact (16 channels a head; the core's loads zero-pad
     # them to 32), half the bytes of the padded layout through the front's stores, the core's loads and the out-projection
     compact = fused and h16 and compact_ok and L <= compact_l
@@ -551,7 +557,7 @@ def _forward(
         y = mean = rstd = None
         # opt-in FP8 PV route (h100_sm90.FP8_PV, unfused sites): the front makes the e4m3 V^T planes itself (MW_F3_VTW build) instead of the
         # standalone pass
-        vtargs = _core_mod.front_vt_args(pair.device, L, H, dq, B, C) if h16 and not need and head_dim in (D, COMPACT) else None
+        vtargs = _core_mod.front_vt_args(pair.device, L, H, dq, B, C) if h16 and not need and not t64 and head_dim in (D, COMPACT) else None
         calib = (
             vtargs == _core_mod.CALIBRATE
         )  # the site's static V scale is not taken yet: the front runs as it is, the scale comes from this call's V
@@ -560,6 +566,8 @@ def _forward(
         if vtargs is not None:
             vdefs = (f"MW_F3_VTW={vtargs[2]}",)
             front_ext = _front_y16(vdefs) if y16 else _front((*FRONT_DEFS, *vdefs))
+        elif t64:  # the length check relaxed to a multiple of 64 (the bias comes out [B, H, L, L]: padded below)
+            front_ext = _t64.front3((), True) if y16 else _t64.front3(FRONT_DEFS)
         else:
             front_ext = _front_y16() if y16 else _front(FRONT_DEFS)
         fkw = {"vinv": vtargs[0], "ovf": vtargs[1]} if vtargs is not None else {}
@@ -568,7 +576,7 @@ def _forward(
             lnw.float().contiguous(),
             lnb.float().contiguous(),
             _wall_h(wcat, HD) if y16 else _wall16(wcat, H) if compact else _wall(wcat, HD),
-            mask if flip and mask is not None else front_mask,
+            mask if flip and mask is not None and not t64 else front_mask,
             L,
             H,
             H * dq,
@@ -576,14 +584,14 @@ def _forward(
             1.0 / scale,
             trans,
             h16,
-            flip,
+            flip and not t64,  # (t64: the flip is torch statements after the front)
             **fkw,
         )
         proj, sbias = res[0], res[1]
         vt = res[3] if vtargs is not None else None
         vs = vtargs[3] if vtargs is not None else None
-        btr = flip  # AF3's ending node: the front stored the bias as its rows have it; the core reads its tiles transposed
-        flip = False
+        btr = flip and not t64  # AF3's ending node: the front stored the bias as its rows have it; the core reads its tiles transposed
+        flip = flip and t64
         qkvg = None
         q, k, v, gt = ((proj[i].view(torch.float16) if h16 and (i < 3 or y16) else proj[i]).view(B, L, L, H, dq) for i in range(4))
         if calib:
@@ -604,7 +612,7 @@ def _forward(
         )
     if fused or y16:
         pass
-    elif need or L > 256:
+    elif need or L > 256 or t64:
         ww = _half(wcat) if h16 else wcat
         if need and gate_bias is not None:
             # training with RoseTTAFold3's gate bias: in the GEMM's epilogue (one rounding, as the reference's biased projection)
@@ -616,7 +624,11 @@ def _forward(
         if not lnbias:  # (lnbias: the bias came out of the LayerNorm kernel)
             bias = torch.matmul(y, ww[4 * HD :].t())  # [M, Hp]
             # the dh core takes the bias in natural units, the wgmma core pre-divided by the scale
-            sbias = g.front_bias(bias, front_mask, B, L, H, 0, 1.0 if dh else scale)
+            sbias = (
+                _t64.front_bias(bias, front_mask, B, L, H, 0, scale, not flip)
+                if t64
+                else g.front_bias(bias, front_mask, B, L, H, 0, 1.0 if dh else scale)
+            )
     else:
         # short inference calls: one GEMM for q | k | v | g | bias (a launch less); beyond L 256 the extra tile column costs more
         qkvg = _lt().lt_mm(y, wcat, None, 0, False, None, None)  # [M, 4 HD + Hp]
@@ -625,6 +637,8 @@ def _forward(
         q, k, v, gt = _views(qkvg, B, L, HD, H, dc)
     if flip:
         sbias = _core_mod.flip_bias(sbias, mask)
+    if t64:  # the key tail of the tail-tile core: the bias rows padded to a key tile, -inf past L (a no-op on a padded bias)
+        sbias = _t64.pad_bias(sbias)
     if gate_bias is not None and not need:  # RoseTTAFold3's gate bias, laid out like the gate's (heads padded to its channels)
         hd = gate_bias.numel() // H
         gt.add_(F.pad(gate_bias.view(H, hd), (0, dq - hd)).to(gt.dtype))
@@ -638,6 +652,10 @@ def _forward(
             o, lse, _, u = _core_mod._core_f8pv().triattn_fwd_h16(
                 q, k, k, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr, vt=vt, vscale=vs
             )
+        elif t64 and need:  # training: the bf16 tail-tile core (saved sbias padded to a key tile)
+            o, lse, _, u = _t64._core_bf16().triattn_fwd(q, k, v, sbias, scale, need, gt, need)
+        elif t64:  # the tail-tile core (the bias rows padded to a key tile, -inf past L)
+            o, lse, _, u = _t64.core_h16().triattn_fwd_h16(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L))
         elif h16:  # inference: the dead trailing key tiles skipped
             o, lse, _, u = _core_mod.core_h16().triattn_fwd_h16(
                 q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr
@@ -814,7 +832,10 @@ def train_backward(
 
         dbias = h100_dh.backward(qkvg, sbias, do, lse, delta, dall, H, dc, scale)
     else:
-        e = _core_mod._bwd()
+        from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as _t64
+
+        t64 = _t64.odd64(L)  # a multiple of 64, not of 128: the tail-tile backward (the saved bias is padded to a key tile)
+        e = _t64._bwd() if t64 else _core_mod._bwd()
         q, k, v, _ = _views(qkvg, B, L, HD, H)
         do5 = do.view(shp)
         dall5 = dall.view(-1).as_strided(shp, (L * L * dall.shape[1], L * dall.shape[1], dall.shape[1], D, 1), 0)
@@ -824,7 +845,10 @@ def train_backward(
 
         e.triattn_bwd_kv(q, k, v, sbias, do5, lse, delta, scale, slot(1), slot(2))
         dbias = torch.zeros(B, H, L, L, device=x.device, dtype=torch.float32)
-        _core_mod.bwd_q(e, q, k, v, sbias, do5, lse, delta, scale, dbias, slot(0))
+        if t64:
+            e.triattn_bwd_q(q, k, v, sbias, do5, lse, delta, scale, dbias, slot(0))
+        else:
+            _core_mod.bwd_q(e, q, k, v, sbias, do5, lse, delta, scale, dbias, slot(0))
     if flip:  # the core's bias was the transpose of the projected one
         dbias = dbias.transpose(-1, -2).contiguous()
     g.assemble(dbias, dall, H, L, HD)
