@@ -212,7 +212,8 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         """``pair`` ``[B, L, L, d_pair]``, ``mask`` ``[B, L]`` (bool). Returns the residual output ``pair + drop(update(pair))``; with
         ``residual=False`` the update ``drop(update(pair))`` alone (the reference statements without the add: the control of the update-only
         backends)."""
-        return self._residual(pair, mask, None, residual)
+        with master_autocast(pair, self):  # fp32 master matrices under a bf16 activation: the projections run bf16, as every other backend's do
+            return self._residual(pair, mask, None, residual)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         return pair_inputs(

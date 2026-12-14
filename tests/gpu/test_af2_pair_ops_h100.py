@@ -134,3 +134,27 @@ def test_trimul_trains_at_215_through_the_padded_route(d_pair: int) -> None:
     yr, dxr, _ = _grads(ref, pair.float(), cot.float(), mask)
     assert _err(y, yr) < 2e-2 * yr.abs().max().item()
     assert _err(dx, dxr) < 5e-2 * dxr.abs().max().item()
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("residual", [True, False])
+def test_af2_triangle_attention_reference_takes_a_bf16_pair_next_to_fp32_masters(starting: bool, residual: bool) -> None:
+    """The ``pytorch`` backend is the control every update-only measurement is compared against, and with fp32 master matrices under a
+    bf16 pair it used to raise ``expected mat1 and mat2 to have the same dtype: BFloat16 != float`` -- it was the one backend of the
+    class not wrapped in :func:`master_autocast`. It must run, and run the projections in bf16 exactly as an explicit autocast does
+    (so it is the same statements as the other backends', not a different computation)."""
+    _needs_h100()
+    L, C = 64, 128
+    torch.manual_seed(0)
+    m = TriangleAttention(C, 4, d_hidden=C, starting=starting, p_drop=0.0, model="af2", master_weights=True, backend="pytorch").cuda()
+    with torch.no_grad():
+        randomize(m, torch.Generator(device="cuda").manual_seed(1))
+    pair = torch.randn(1, L, L, C, device="cuda", dtype=torch.bfloat16) * 0.5
+    mask = torch.ones(1, L, dtype=torch.bool, device="cuda")
+
+    y = m(pair, mask, residual=residual)
+    assert y.dtype == torch.bfloat16 and y.shape == pair.shape
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):  # what master_autocast is meant to supply, written out
+        expected = m._residual(pair, mask, None, residual)
+    assert torch.equal(y, expected)
