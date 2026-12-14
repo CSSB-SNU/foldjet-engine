@@ -605,7 +605,7 @@ def _run_rowpad(leaves, mask, direction, out=None):
             ab = x.new_empty((2 * h, prow_, npad))
             front(x, weights, token, gi, bi, ab, xs)
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
-            tri = _contract(ab, _per_direction(h, direction), direction, table=LT_UNI if d in (64, 128) and h == d else None)  # [h, (B,) np, np]
+            tri = _contract(ab, _per_direction(h, direction), direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
         return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out)]
 

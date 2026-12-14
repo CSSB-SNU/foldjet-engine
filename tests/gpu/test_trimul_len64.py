@@ -26,7 +26,12 @@ _CFG = C.from_dict({"modules": ["all"], "backends": ["pytorch", "cuda"], "length
 
 def _case(module, mode, length, **kwargs):
     for case in C.cases(_CFG):
-        if case.module == module and case.mode == mode and all(case.kwargs.get(k) == v for k, v in kwargs.items()):
+        if (
+            case.module == module
+            and case.mode == mode
+            and case.kwargs.get("d_hidden") == kwargs.get("d_hidden")  # d_pair=64 has a hidden-64 row and the protenix hidden-128 row
+            and all(case.kwargs.get(k) == v for k, v in kwargs.items())
+        ):
             return dataclasses.replace(case, length=length)
     raise LookupError((module, mode, kwargs))
 

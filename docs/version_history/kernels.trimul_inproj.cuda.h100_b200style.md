@@ -22,3 +22,5 @@
 
 - (2026-12-15): ``trimul`` takes L % 64 == 0 (was 128); ``rowpad_serves`` also serves direction 0 and D512 at an L % 128 != 0 that is not a multiple of 64 (any-L row
   form; at L % 128 == 64 the token-flat kernels run unless ``ROWPAD_ODD64``).
+
+- (2026-12-15, len64): the D64 / hidden-128 contraction (pair 64, hidden 128) takes the single-direction table ``LT_UNI`` (planes 128) with the D128 route, not the default pick: its L832 incoming contraction ran 1.7x slower than the measured configuration.
