@@ -57,7 +57,7 @@ kernel's `LO` argument: the plane row length), and `apb.pair_bias_padded` fills 
 the `[:L, :L]` block of the planes (no padded copy of it either). Not changed: fp32 activations (TF32 path), B200, A100 (own paths), training
 (L % 128 refused).
 
-**Mol-1 / OpenDDE-v2 layouts (inference only, `apb.X_CASES`).** d_pair 448 / 320 with 16 x 24 heads at d_single 384 (FoldJet Mol-1) and
+**Mol-1 / OpenDDE-v2 layouts (inference and training, `apb.X_CASES`).** d_pair 448 / 320 with 16 x 24 heads at d_single 384 (FoldJet Mol-1) and
 8 x 64 at d_single 512 with d_pair 512 (OpenDDE-v2's structural refiner, `extra_pair_bias`) run on their own H100 extension
 `apb_rows_cuda_sm90a_x` (`apb/apb_rows_x_sm90.cu`: the shared `apb_rows.cu` included unchanged, its module body kept, plus three entry
 points), so the shared extensions' sources and keys stay as they were:
@@ -130,7 +130,7 @@ by default.
 | `single` not one contiguous `[1, L, d]` row (B > 1) | refused |
 | (heads, d_single) not in 8 x 384, 12 x 384, 16 x 384, 24 x 384, 16 x 512, or `n_head * d_hidden != d_single` | refused (but `X_CASES`, below) |
 | d_pair not in 128 / 256 / 384 / 512; heads other than 8 / 16 at d_pair 256 / 384, other than 16 at 512 (`PAIR_WIDTHS`) | refused (but `X_CASES`, below) |
-| (heads, d_single, d_pair) in `apb.X_CASES` = (16, 384, 448), (16, 384, 320), (8, 512, 512) | served for inference (bf16 and fp32 activations, any B, ragged L); a gradient or a B200 refused |
+| (heads, d_single, d_pair) in `apb.X_CASES` = (16, 384, 448), (16, 384, 320), (8, 512, 512) | served for inference (bf16 and fp32 activations, any B, ragged L) and training (L a multiple of 128), extra_pair_bias with a gradient included; B200 refused |
 | affine-free single or pair LayerNorm | refused |
 | L not a multiple of 128 in training (inference: served, bf16 on H100: the pair is read unpadded, see "Ragged L"); pair not contiguous `[B, L, L, d_pair]`; mask not bool `[B, L]` | refused |
 | `extra_pair_bias` | refused (the bias is made inside the pass) |

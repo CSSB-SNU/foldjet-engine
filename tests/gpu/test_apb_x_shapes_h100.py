@@ -1,4 +1,4 @@
-"""H100 (and A100: its composed path) AttentionPairBias inference at the layouts of ``apb.X_CASES`` (``apb_rows_x_sm90.cu``): Mol-1's d_pair 448 / 320 (16 heads x 24 at
+"""H100 / A100 AttentionPairBias at the layouts of ``apb.X_CASES`` (H100: ``apb_rows_x_sm90.cu``; A100: its composed path): Mol-1's
 d_single 384) and OpenDDE-v2's structural refiner (8 heads x 64 at d_single 512, d_pair 512, extra_pair_bias), plus OpenDDE-v2's
 16 x 32 at d_single 512 with d_pair 512 (served by the shared kernels).
 
@@ -101,11 +101,10 @@ def test_x_batched_equals_rows(d_single: int, d_pair: int, heads: int, extra: bo
     torch.testing.assert_close(y, torch.cat(rows), rtol=0, atol=0)
 
 
-
 def _train_grads(m, inp, dtype: str, w: torch.Tensor, double: bool = False):
     """(y, {name: grad}) of sum(y * w) with every floating input and every parameter a leaf (as the accuracy measurer runs train)."""
     m.zero_grad(set_to_none=True)
-    cast = lambda v: v.double() if double and v.is_floating_point() else v  # noqa: E731
+    cast = lambda v: v.double() if double and v.is_floating_point() else v
     leaves = {k: cast(v).detach().clone().requires_grad_(v.is_floating_point()) for k, v in inp.items()}
     with _autocast("float32" if double else dtype):
         y = m(**leaves)
