@@ -605,7 +605,7 @@ class TokenDiTProtenix(BackendModule):
                 return "train", km
             return None, (
                 "training: outside the fused H100 training block's range (bf16 / fp32, [A, 1, L, d] with heads x head width "
-                "16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 or 768, pair 128 / 256 / 512, n = 2, key mask [1, L], eps 1e-5)"
+                "16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 / 512 / 768, pair 128 / 256 / 448 / 512, n = 2, key mask [1, L], eps 1e-5)"
             )
         if single.shape[1] > 1 and km is not None and km.stride(0) != 0:
             return None, "B > 1 trunk_seeds take one key mask expanded over B (stride 0)"

@@ -46,8 +46,9 @@ def rows_ext(
 
     assert (d, hd) in ((768, 48), (768, 32), (768, 64), (1024, 64)), (d, hd)
     assert rpb in (1, 2, 4, 8), rpb
-    assert dc in (128, 256, 384, 768), dc
-    assert n in (2, 4) and dp in (128, 256, 512), (n, dp)
+    assert dc in (128, 256, 384, 512, 768), dc  # 512: OpenDDE-v2 (H100 training, a build of its own)
+    assert n in (2, 4) and dp in (128, 256, 448, 512), (n, dp)  # 448: Mol-1 (H100, token_dit_train_rows_wide.cu)
+    assert not (sm100 and (dc == 512 or dp == 448)), "the B200 build keeps its widths"
     ensure_cuda_home()
     base = "token_dit_train_rows_sm100" if sm100 else "token_dit_train_rows_cuda"
     name = base if (d, hd) == (768, 48) else f"{base}_{d}_{hd}"
@@ -63,7 +64,20 @@ def rows_ext(
         name += "_empty_uniform"
     return load_extension(
         name=name,
-        sources=[str(_dir / ("token_dit_train_rows_sm100.cu" if sm100 else "token_dit_train_rows.cu"))],
+        # a pair width that is not a multiple of 128 (448): the wide copy of the row kernels (its lanes past the row masked); every other
+        # build reads token_dit_train_rows.cu unchanged
+        sources=[
+            str(
+                _dir
+                / (
+                    "token_dit_train_rows_sm100.cu"
+                    if sm100
+                    else "token_dit_train_rows_wide.cu"
+                    if dp % 128
+                    else "token_dit_train_rows.cu"
+                )
+            )
+        ],
         extra_cuda_cflags=[
             *host_flags(),
             "-O3",
