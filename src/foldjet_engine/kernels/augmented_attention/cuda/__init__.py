@@ -543,11 +543,22 @@ def prebuild(target, rows):
             if r["module"] == "AttentionPairBias" and r["dtype"] == "float32":
                 d = _kv(r["dims"])
                 f32_modes.setdefault((int(d["n_head"]), int(d["d_single"])), set()).add(r["mode"])
+        f32_odd = {  # the layouts with a row at an odd 64-multiple length: the same cores built one warpgroup per CTA (``_odd64``)
+            (int(_kv(r["dims"])["n_head"]), int(_kv(r["dims"])["d_single"]))
+            for r in rows
+            if r["module"] == "AttentionPairBias"
+            and r["dtype"] == "float32"
+            and any(int(x) % 128 == 64 for x in str(r["lengths"]).split("|") if x.strip().isdigit())
+        }
         for (heads, d), ms in sorted(f32_modes.items()):
             dhp = d // heads if d // heads in (48, 64) else 32
             ext("attn_tf32", tf32_fwd_defs(heads, dhp))
             if "train" in ms:
                 ext("attn_tf32", tf32_defs(heads, dhp))
+            if (heads, d) in f32_odd:
+                ext("attn_tf32", (*tf32_fwd_defs(heads, dhp), *_odd64(64)))
+                if "train" in ms:
+                    ext("attn_tf32", (*tf32_defs(heads, dhp), *_odd64(64)))
         if any(k.startswith(f"{_P}apb_") for r in rows for k in r["kernels"]):
             calls.append(ft.partial(apb._ext, "90a", False))
             if any("train" in ms for ms in modes.values()):
