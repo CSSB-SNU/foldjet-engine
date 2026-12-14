@@ -178,7 +178,9 @@ def epilogue(
     length = o.shape[0] // CH
     out = o.new_empty((length, length, wo.shape[0]))
     if wo.shape[0] in X_PAIR:  # d_pair 448 (A100 inference): ops_x.cu
-        v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else 0
+        # variant 2 (64 pairs x all 448 channels, 8 warps): A100, L 256 / 512 / 1024, CUDA graph: 1.02 / 3.96 / 15.8 ms vs 1.05 / 4.26 / 16.8
+        # (variant 0, 7 column tiles of 64) and 1.06 / 4.27 / 16.9 (variant 1, 128 pairs, 16 warps); the same bits
+        v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else 2
         ext_x().epilogue_x(
             o,
             _none(o, torch.float32) if norm is None else norm,

@@ -3,7 +3,8 @@
 //   prologue_x   opm_prologue_sm80.cuh at d_msa 192 (a PrologueCfg of its own: 24 chunks of 16 B per MSA row, 128 tokens x 2 tile buffers
 //                or 64 tokens x 3 so that the tiles fit one CTA's shared memory)
 //   epilogue_x   opm_epilogue_sm80.cuh at d_pair 448 (= 7 x 64, not a multiple of the shipped 128-channel column tile): 7 column tiles of
-//                64 channels (variant 0), all 448 channels on 128 pairs and 16 warps (1) or on 64 pairs and 8 warps (2)
+//                64 channels (variant 0), all 448 channels on 128 pairs and 16 warps (1) or on 64 pairs and 8 warps (2: the one sm80.py
+//                launches, measured fastest)
 // The kernels are the shipped ones (same headers, same arithmetic per output element); only their template arguments are new. The
 // grouped outer product between them is the same cuBLAS / CUTLASS product (``integrations/opm_sm80.py``).
 #include <torch/extension.h>
