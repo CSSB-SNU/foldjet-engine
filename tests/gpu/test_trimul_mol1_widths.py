@@ -1,4 +1,4 @@
-"""TriMul at pair = hidden 448 / 320 (Mol-1) on H100: inference through the B200-style port (direct K1, the static K3 with a narrower
+"""TriMul at pair = hidden 448 / 320 (Mol-1): on H100 inference through the B200-style port (direct K1, the static K3 with a narrower
 last column block), one direction; the output against an fp64 gold is not worse than the PyTorch bf16 path. Covers the token-flat K3
 (L % 128 == 0), the any-L row-padded K3 (one sample), B > 1 (b-major; padded to 128 at L % 128 != 0), the hidden-halves K1 and a
 key mask. Training is refused at these widths (no training build)."""
@@ -105,3 +105,25 @@ def test_training_and_other_hidden_refused(d):
     other.set_backend("cuda")
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         assert other.unsupported(pair, None) is not None
+
+
+A100 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 0)
+
+
+@pytest.mark.skipif(not A100, reason="the A100 (sm_80) wide TriMul")
+@pytest.mark.parametrize("d", (320, 448))
+@pytest.mark.parametrize("outgoing", [True, False], ids=["outgoing", "incoming"])
+@pytest.mark.parametrize("length", [256, 208])
+def test_a100_accuracy_against_fp64(d, outgoing, length):
+    """A100: the width-generic k1w / k3w with the odd-width statistics kernels (``sm80_wide.ODD_WIDTHS``), L % 16 == 0."""
+    _check(d, length, outgoing)
+
+
+@pytest.mark.skipif(not A100, reason="the A100 (sm_80) wide TriMul")
+@pytest.mark.parametrize("d", (320, 448))
+def test_a100_training_refused(d):
+    ref, g = _module(d, True, 3)
+    pair = torch.randn(1, 128, 128, d, device="cuda", generator=g).bfloat16()
+    kern = copy.deepcopy(ref).set_backend("cuda")
+    with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        assert kern.unsupported(pair, None) is not None
