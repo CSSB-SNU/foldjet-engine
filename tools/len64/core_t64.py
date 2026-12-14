@@ -38,7 +38,7 @@ VARIANTS = [("skip", ()), *([("noskip", ("T64_SKIPK=0", "T64_SKIPQ=0"))] if os.e
 torch.manual_seed(0)
 for S in map(int, sys.argv[1:]):
     for B, masked in ((1, False), (2, True)):
-        N = S
+        N = int(os.environ.get("NROWS", S))
         H, D = 4, 32
         q, k, v = (torch.randn(B, N, S, H, D, device=dev).half() for _ in range(3))
         bias = (torch.randn(B, H, S, S, device=dev) * 2).half()
