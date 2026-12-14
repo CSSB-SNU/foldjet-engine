@@ -6,9 +6,11 @@ One file per op family; a folder only where a family needs several files:
     primitives.py  the backend mechanism and the layers the ops compose (Linear, Dropout, MPLinear, MasterWeights, master_linear, ...)
     functional.py  pure functions of the model math (gates, rotary, the sampler's Kabsch / churn / Euler glue, smooth LDDT)
     norm.py        LayerNorm, RMSNorm, AdaptiveLayerNorm, IdentityAdaptiveLayerNorm, AdaptiveRMSNorm
-    transition.py  Transition, ConditionedTransition, UpGatedConditionedTransition
-    msa.py         OuterProduct, OuterProductMean, MSAPairWeightedAveraging
-    triangle.py    TriangleAttention (+ AF3 / RF3 / Chai1 / Chai1Confidence), TriangleMultiplication (+ RF3), the bidirectional blocks
+    transition.py  Transition (+ AF2: the ReLU MLP), ConditionedTransition, UpGatedConditionedTransition
+    msa.py         OuterProduct, OuterProductMean, MSAPairWeightedAveraging, and AlphaFold 2's MSA attentions:
+                   MSARowAttentionWithPairBias, MSAColumnAttention, MSAColumnGlobalAttention
+    triangle.py    TriangleAttention (+ AF2 / AF3 / RF3 / Chai1 / Chai1Confidence), TriangleMultiplication (+ AF2 / RF3), the
+                   bidirectional blocks
     pairformer.py  PairformerBlock, Pairformer, PairformerConfig
     mpnn/          ProteinMPNN (features, layers, model, loss)
     attention.py   AttentionPairBias, AugmentedAttentionPairBias (+ FlatQKNorm / Ungated variants), BiasOnlyAttention
@@ -27,6 +29,7 @@ One file per op family; a folder only where a family needs several files:
                    autoencoder's encoder / decoder pair)
     token_pair_init.py  TokenPairInit (the input feature embedder's token-pair initialisation: left + right + relative-position and
                    bond Linears)
+    ipa.py         InvariantPointAttention (AlphaFold 2 / AlphaFold-Multimer structure module: the point attention with the frames)
     init.py        apply_init / describe_init: parameter initialisation from presets (init_presets/*.yaml) and config (docs/init.md)
 """
 
@@ -54,7 +57,16 @@ from foldjet_engine.modules.attention import (
 from foldjet_engine.modules.dit_stack import AtomDiTStack, TokenDiTStack, from_shared_pair
 from foldjet_engine.modules.embedder import InputFeatureEmbedder
 from foldjet_engine.modules.init import apply_init, describe_init
-from foldjet_engine.modules.msa import MSAPairWeightedAveraging, OuterProduct, OuterProductMean
+from foldjet_engine.modules.ipa import InvariantPointAttention, load_af2_multimer_state_dict
+from foldjet_engine.modules.msa import (
+    MSAColumnAttention,
+    MSAColumnGlobalAttention,
+    MSAPairWeightedAveraging,
+    MSARowAttentionWithPairBias,
+    OuterProduct,
+    OuterProductMean,
+    load_af2_msa_attention_state_dict,
+)
 from foldjet_engine.modules.norm import AdaptiveLayerNorm, AdaptiveRMSNorm, IdentityAdaptiveLayerNorm, LayerNorm, RMSNorm
 from foldjet_engine.modules.pair_embed import PairEmbedAdaLN, PairEmbedCA, PairEmbedGeom
 from foldjet_engine.modules.pairformer import Pairformer, PairformerBlock, PairformerConfig
@@ -73,16 +85,18 @@ from foldjet_engine.modules.token_dit import (
     TokenDiTRoseTTAFold3,
 )
 from foldjet_engine.modules.token_pair_init import TokenPairInit
-from foldjet_engine.modules.transition import ConditionedTransition, Transition, UpGatedConditionedTransition
+from foldjet_engine.modules.transition import ConditionedTransition, Transition, TransitionAF2, UpGatedConditionedTransition
 from foldjet_engine.modules.triangle import (
     BidirectionalTriangleAttention,
     BidirectionalTriangleMultiplication,
     TriangleAttention,
+    TriangleAttentionAF2,
     TriangleAttentionAF3,
     TriangleAttentionChai1,
     TriangleAttentionChai1Confidence,
     TriangleAttentionRF3,
     TriangleMultiplication,
+    TriangleMultiplicationAF2,
     TriangleMultiplicationRF3,
 )
 
@@ -113,11 +127,15 @@ __all__ = [
     "FlatQKNormAugmentedAttention",
     "IdentityAdaptiveLayerNorm",
     "InputFeatureEmbedder",
+    "InvariantPointAttention",
     "KernelBuildError",
     "LayerNorm",
     "Linear",
     "MPLinear",
+    "MSAColumnAttention",
+    "MSAColumnGlobalAttention",
     "MSAPairWeightedAveraging",
+    "MSARowAttentionWithPairBias",
     "MasterWeights",
     "OuterProduct",
     "OuterProductMean",
@@ -147,18 +165,23 @@ __all__ = [
     "TokenDiTStack",
     "TokenPairInit",
     "Transition",
+    "TransitionAF2",
     "TriangleAttention",
+    "TriangleAttentionAF2",
     "TriangleAttentionAF3",
     "TriangleAttentionChai1",
     "TriangleAttentionChai1Confidence",
     "TriangleAttentionRF3",
     "TriangleMultiplication",
+    "TriangleMultiplicationAF2",
     "TriangleMultiplicationRF3",
     "UngatedAugmentedAttention",
     "UpGatedConditionedTransition",
     "apply_init",
     "describe_init",
     "from_shared_pair",
+    "load_af2_msa_attention_state_dict",
+    "load_af2_multimer_state_dict",
     "load_rfd4_trunk_state_dict",
     "parallel_residual",
 ]

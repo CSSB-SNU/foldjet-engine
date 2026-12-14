@@ -41,9 +41,10 @@ not measured by the current measurer.
 |---|---|
 | TriangleAttention (+ AF3 / RF3 / Chai1 / Chai1Confidence) | [h100/triangle_attention.md](h100/triangle_attention.md) |
 | TriangleMultiplication, BidirectionalTriangleMultiplication | [h100/trimul.md](h100/trimul.md) |
-| Transition, ConditionedTransition | [h100/transition.md](h100/transition.md) |
+| Transition, TransitionAF2, ConditionedTransition | [h100/transition.md](h100/transition.md) |
 | OuterProductMean | [h100/outer_product_mean.md](h100/outer_product_mean.md) |
 | MSAPairWeightedAveraging | [h100/pair_weighted_averaging.md](h100/pair_weighted_averaging.md) |
+| MSARowAttentionWithPairBias, MSAColumnAttention, MSAColumnGlobalAttention (AlphaFold 2's MSA track) | [h100/msa_attention.md](h100/msa_attention.md) |
 | LayerNorm, LayerNormLinear, RMSNorm | [h100/layernorm.md](h100/layernorm.md) |
 | AttentionPairBias | [h100/attention_pair_bias.md](h100/attention_pair_bias.md) |
 | TokenDiTProtenix / MiniWorld (and the Boltz-2 / RoseTTAFold3 / Chai-1 token blocks on the same algorithm) | [h100/token_dit.md](h100/token_dit.md) |
@@ -53,6 +54,7 @@ not measured by the current measurer.
 | AtomDiTMiniWorld / AtomDiTESMFold2 / SWAAtomTransformer | [h100/swa_atom_dit.md](h100/swa_atom_dit.md) |
 | AugmentNoise, AlignEuler, PoolAtoms | [h100/sampler_ops.md](h100/sampler_ops.md) |
 | SmoothLddtLoss | [h100/smooth_lddt.md](h100/smooth_lddt.md) |
+| InvariantPointAttention | [h100/ipa.md](h100/ipa.md) |
 | PairEmbedAdaLN / PairEmbedGeom / PairEmbedCA, TokenPairInit | [h100/pair_embed.md](h100/pair_embed.md) |
 | ProteinMPNN | [h100/mpnn.md](h100/mpnn.md) |
 

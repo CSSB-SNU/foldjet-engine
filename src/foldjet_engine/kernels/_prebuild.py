@@ -103,6 +103,7 @@ RECIPES: dict[str, str] = {
     "pair_embed_geom": "foldjet_engine.kernels.pair_embed_geom.cuda:prebuild",
     "token_pair_init": "foldjet_engine.kernels.token_pair_init.cuda:prebuild",
     "parallel_residual": "foldjet_engine.kernels.parallel_residual.cuda:prebuild",
+    "ipa": "foldjet_engine.kernels.ipa.cuda:prebuild",
 }
 
 

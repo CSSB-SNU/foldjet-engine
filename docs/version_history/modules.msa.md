@@ -125,3 +125,20 @@ Each entry: `- **N** (date): text`.
   fork / join graph edges; the same bits); L128 depth 384 graph 44.9 -> 40.8 us.
 - **21** (2026-11-18): inference at that width, N 128: o = w . v (tcgen05, in place over v) and the gate pass in ONE launch (pwa_ctr_gate,
   PDL dependent of pwa_dual, grid counter) instead of cuBLAS bmm + pwa_gate_out; the same bits; L128 depth 384 graph 42.8 -> 38.9 us.
+
+## MSARowAttentionWithPairBias
+
+- **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 7, new. Backends `pytorch`, `cuda` (the sm_90a pair-bias core of
+  `kernels/augmented_attention/cuda` wired by `kernels/msa_attention/cuda/h100.py`: forward and backward) and `triton`
+  (`kernels/msa_attention/triton/main.py`). AlphaFold 2's additive `1e9 (mask - 1)` key mask, per MSA row; its statement order (q scaled
+  after its projection, the key mask added to the raw products, the pair bias after it); gate and out-projection biases.
+
+## MSAColumnAttention
+
+- **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 8, new. Same backends; the `cuda` one attends over the MSA rows and
+  refuses a stack below 128 rows (the core's query tile is the MSA depth).
+
+## MSAColumnGlobalAttention
+
+- **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 19 (the extra-MSA stack's column attention), new. `pytorch` only: the
+  attention is a matvec per (residue, head) around two cuBLAS GEMMs, so there is nothing for a kernel to fuse.
