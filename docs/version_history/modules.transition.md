@@ -14,6 +14,15 @@ Each entry: `- **N** (date): text`. Entries recorded before the per-card keys ex
 
 ### `cuda:h100_sm90`
 
+- **2** (2026-12-14, af2-transition-colsum): `db_1` is summed inside the `A_GATE` epilogue as per-CTA partials (a `__shfl_xor`
+  butterfly over the eight lanes of a column, the four warps through a `[4][NW]` shared scratch, one `[2 * grid][HID]` row per
+  consumer warpgroup, a fixed-order reduce on the parameter-gradient stream), so `dpre` is written once and read once instead of
+  three times; `colsum_kernel`, now `db_2` alone, reads 16 bytes a thread. The backward's values move by the one rounding the fused
+  sum no longer takes (`db_1` is summed from the fp32 accumulator). The parameter-gradient branch was the step's critical path --
+  `colsum` alone was 37-39 % of the backward's kernel time -- and is no longer. Against AlphaFold 2's jitted XLA at bf16 (H100, CUDA
+  graph replay, forward / forward+backward, ms): L 215 d 128 n 4 0.169 / 0.395 vs 0.070 / 0.245 (was 0.373), d 64 n 2 0.106 / 0.208
+  vs 0.031 / 0.117 (was 0.120); L 256 d 128 n 4 0.206 / 0.475 vs 0.095 / 0.318 (was 0.517, the one case that lost), d 64 n 2 0.110 /
+  0.301 vs 0.040 / 0.144 (was 0.159). The step is now 1.49 - 2.09x AlphaFold 2's at every width and length.
 - **1** (2026-12-14, af2-transition-kernel): new backend. `kernels/transition/cuda/af2_sm90a`: the generic Transition's persistent
   wgmma skeleton (`generic_sm90a/tr90.cuh`, untouched) with four AlphaFold 2 epilogues -- bias + ReLU, bias + residual, the ReLU mask
   read off the saved `h`, and the plain `d_xn` -- around the shared `ln_fwd` / `ln_bwd` row kernels; `dW_1` / `dW_2` by cuBLAS, `db_1` /

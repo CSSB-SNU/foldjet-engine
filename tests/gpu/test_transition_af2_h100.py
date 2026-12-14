@@ -109,6 +109,52 @@ def test_transition_af2_cuda_inference_matches_training_forward(d: int, n: int) 
     assert torch.equal(infer, train.detach())
 
 
+@pytest.mark.parametrize("length", [215, 256])
+@pytest.mark.parametrize("d,n", WIDTHS)
+def test_transition_af2_cuda_gradients_are_bit_identical(length: int, d: int, n: int) -> None:
+    """``db_1`` is summed as per-CTA partials inside the ``A_GATE`` epilogue, reduced in a fixed warp / CTA order with no atomics:
+    every gradient must come back bit-identical run to run, or the accuracy tables are not reproducible."""
+    _needs_h100()
+    torch.manual_seed(0)
+    m = _make(d, n, 5).cuda().to(torch.bfloat16)
+    m.set_backend("cuda")
+    x = (torch.randn(1, length, length, d, device="cuda", dtype=torch.bfloat16) * 0.6).requires_grad_(True)
+    cot = torch.randn(1, length, length, d, device="cuda", dtype=torch.bfloat16) * 0.1
+    runs = []
+    for _ in range(3):
+        m(x).backward(cot)
+        runs.append({k: p.grad.detach().clone() for k, p in m.named_parameters()} | {"d_pair": x.grad.detach().clone()})
+        for p in m.parameters():
+            p.grad = None
+        x.grad = None
+    for later in runs[1:]:
+        for key, first in runs[0].items():
+            assert torch.equal(first, later[key]), key
+
+
+@pytest.mark.parametrize("d,n", WIDTHS)
+def test_transition_af2_cuda_fused_bias_grad_matches_a_plain_column_sum(d: int, n: int) -> None:
+    """The epilogue's partials sum the fp32 pre-rounding value of ``dpre``; a column sum of the stored bf16 ``dpre`` is the same
+    gradient one rounding later, so the two must agree to bf16's own accumulation error."""
+    _needs_h100()
+    from foldjet_engine.kernels.transition.cuda import af2_sm90a
+
+    ext = af2_sm90a._ext()
+    torch.manual_seed(0)
+    rows, hid = 215 * 215, d * n
+    dy = torch.randn(rows, d, device="cuda", dtype=torch.bfloat16) * 0.1
+    w2 = torch.randn(d, hid, device="cuda", dtype=torch.bfloat16) * 0.3
+    h = (torch.randn(rows, hid, device="cuda", dtype=torch.bfloat16) * 0.5).relu()
+    dpre, part = ext.gate_relu(dy, w2, h)
+    fused = ext.bias_grad_reduce(part)
+    plain = ext.bias_grad(dpre)
+    gold = dpre.double().sum(0)
+    scale = max(float(gold.abs().max()), 1e-30)
+    assert fused.shape == (hid,) and torch.isfinite(fused).all()
+    assert float((fused.double() - plain.double()).abs().max()) / scale < 1e-2
+    assert float((fused.double() - gold).pow(2).mean().sqrt()) / scale < 1e-2
+
+
 def test_transition_af2_cuda_master_weights_round_trip() -> None:
     """fp32 masters under bf16 activations: the gradients come back in the parameters' own dtype."""
     _needs_h100()

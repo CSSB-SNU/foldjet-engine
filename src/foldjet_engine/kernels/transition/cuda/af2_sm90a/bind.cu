@@ -124,27 +124,33 @@ int pick_bn(int64_t M, int64_t N) {
   return best;
 }
 
-template <int BN, int MODE, bool BT>
+template <int BN, int MODE, bool BT, bool COLSUM = false>
 void run_af2(const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor* X, torch::Tensor& O, int64_t M, int64_t N, int64_t K,
-             const float* bias) {
-  using C = Af2Cfg<BN, MODE>;
-  static const bool ready = (optin(af2_gemm_kernel<BN, MODE, BT>, C::SMEM), true);
+             const float* bias, float* part = nullptr) {
+  using C = Af2Cfg<BN, MODE, COLSUM>;
+  static const bool ready = (optin(af2_gemm_kernel<BN, MODE, BT, COLSUM>, C::SMEM), true);
   (void)ready;
   const int64_t mtiles = (M + BM - 1) / BM, nt = N / C::NW;
   const int grid = (int)std::min<int64_t>(mtiles * nt, (int64_t)sm_count());
   const CUtensorMap& mx = slab_map(X ? *X : O, 64);
-  launch_gemm_kernel(af2_gemm_kernel<BN, MODE, BT>, grid, C::SMEM, slab_map(A, BM), slab_map(B, BT ? 64 : BN), mx, slab_map(O, 64),
-                     (int)M, (int)N, (int)K, bias);
+  launch_gemm_kernel(af2_gemm_kernel<BN, MODE, BT, COLSUM>, grid, C::SMEM, slab_map(A, BM), slab_map(B, BT ? 64 : BN), mx,
+                     slab_map(O, 64), (int)M, (int)N, (int)K, bias, part);
 }
 
-template <int MODE, bool BT>
+// The persistent grid of `run_af2`: the caller needs it to size the column-sum partials ([2 * grid][N], one row per consumer
+// warpgroup).
+int af2_grid(int bn, int64_t M, int64_t N) {
+  return (int)std::min<int64_t>(((M + BM - 1) / BM) * (N / bn), (int64_t)sm_count());
+}
+
+template <int MODE, bool BT, bool COLSUM = false>
 void af2_bn(int bn, const torch::Tensor& A, const torch::Tensor& B, const torch::Tensor* X, torch::Tensor& O, int64_t M, int64_t N,
-            int64_t K, const float* bias) {
+            int64_t K, const float* bias, float* part = nullptr) {
   switch (bn) {
-    case 64: run_af2<64, MODE, BT>(A, B, X, O, M, N, K, bias); break;
-    case 128: run_af2<128, MODE, BT>(A, B, X, O, M, N, K, bias); break;
-    case 192: run_af2<192, MODE, BT>(A, B, X, O, M, N, K, bias); break;
-    case 256: run_af2<256, MODE, BT>(A, B, X, O, M, N, K, bias); break;
+    case 64: run_af2<64, MODE, BT, COLSUM>(A, B, X, O, M, N, K, bias, part); break;
+    case 128: run_af2<128, MODE, BT, COLSUM>(A, B, X, O, M, N, K, bias, part); break;
+    case 192: run_af2<192, MODE, BT, COLSUM>(A, B, X, O, M, N, K, bias, part); break;
+    case 256: run_af2<256, MODE, BT, COLSUM>(A, B, X, O, M, N, K, bias, part); break;
     default: throw std::invalid_argument("transition af2 sm90a: unsupported tile width");
   }
 }
@@ -179,18 +185,28 @@ void run_ln_bwd(const torch::Tensor& dxn, const torch::Tensor& x, const torch::T
     default: throw std::invalid_argument("transition af2 sm90a: unsupported width for the row kernels"); \
   }
 
-// Column sums of a bf16 [M, N] tensor, fp32 [N] (per-CTA partials then a fixed-order reduce: a replay is bit-identical).
+// Fixed-order sum of [G, N] fp32 partials -> fp32 [N].
+torch::Tensor reduce_partials(const torch::Tensor& part) {
+  const int64_t G = part.size(0), N = part.size(1);
+  auto out = torch::empty({N}, part.options());
+  colsum_reduce_kernel<<<(unsigned)((N + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      part.data_ptr<float>(), out.data_ptr<float>(), (int)G, (int)N);
+  return out;
+}
+
+// Column sums of a bf16 [M, N] tensor, fp32 [N] (per-CTA partials then a fixed-order reduce: a replay is bit-identical).  The pass
+// is latency bound, so it takes four CTAs per SM: every thread holds 8 columns and reads them 16 bytes at a time.
 torch::Tensor colsum(const torch::Tensor& src) {
   const int64_t M = src.size(0), N = src.size(1);
   auto out = torch::empty({N}, src.options().dtype(torch::kFloat32));
   if (M == 0) return out.zero_();
-  const int ny = (int)((N + 31) / 32);
-  const int gx = (int)std::max<int64_t>(1, std::min<int64_t>((M + 7) / 8, std::max(1, 2 * sm_count() / ny)));
+  expect(N % 8 == 0 && N <= 2048, "a column sum needs a width that is a multiple of 8, at most 2048");
+  const int slots = 256 / (int)(N / 8);
+  const int gx = (int)std::max<int64_t>(1, std::min<int64_t>((M + slots - 1) / slots, 4 * sm_count()));
   auto part = torch::empty({gx, N}, out.options());
-  auto stream = at::cuda::getCurrentCUDAStream();
-  colsum_kernel<<<dim3(gx, ny), 256, 0, stream>>>(cp<__nv_bfloat16>(src), part.data_ptr<float>(), (int)M, (int)N);
-  colsum_reduce_kernel<<<(unsigned)((N + 255) / 256), 256, 0, stream>>>(part.data_ptr<float>(), out.data_ptr<float>(), gx, (int)N);
-  return out;
+  colsum_kernel<<<(unsigned)gx, 256, 0, at::cuda::getCurrentCUDAStream()>>>(cp<__nv_bfloat16>(src), part.data_ptr<float>(), (int)M,
+                                                                           (int)N);
+  return reduce_partials(part);
 }
 
 }  // namespace
@@ -233,15 +249,20 @@ torch::Tensor squeeze_res(torch::Tensor h, torch::Tensor w2, torch::Tensor b2, t
   return out;
 }
 
-// dpre = (dy W2) * (h > 0); dy [M, D], w2 [D, HID] read as stored, h [M, HID] the forward's output.  Returns dpre [M, HID].
-torch::Tensor gate_relu(torch::Tensor dy, torch::Tensor w2, torch::Tensor h) {
+// dpre = (dy W2) * (h > 0); dy [M, D], w2 [D, HID] read as stored, h [M, HID] the forward's output.  Returns dpre [M, HID] and the
+// [2 * grid, HID] fp32 column-sum partials of dpre -- db1 up to the caller's `reduce` -- which the epilogue accumulates as it goes,
+// so dpre is never read back for the bias gradient.
+std::vector<torch::Tensor> gate_relu(torch::Tensor dy, torch::Tensor w2, torch::Tensor h) {
   const int64_t M = dy.size(0), D = dy.size(1), HID = w2.size(1);
   check_act(dy, D, "dy"); check_act(w2, HID, "w2"); check_act(h, HID, "h");
   expect(w2.size(0) == D && h.size(0) == M && HID % 64 == 0 && D % 64 == 0, "shapes");
   auto dpre = torch::empty({M, HID}, dy.options());
-  if (M == 0) return dpre;
-  af2_bn<A_GATE, true>(pick_bn(M, HID), dy, w2, &h, dpre, M, HID, D, nullptr);
-  return dpre;
+  auto f32 = dy.options().dtype(torch::kFloat32);
+  if (M == 0) return {dpre, torch::zeros({1, HID}, f32)};
+  const int bn = pick_bn(M, HID);
+  auto part = torch::empty({2 * af2_grid(bn, M, HID), HID}, f32);
+  af2_bn<A_GATE, true, true>(bn, dy, w2, &h, dpre, M, HID, D, nullptr, part.data_ptr<float>());
+  return {dpre, part};
 }
 
 // dxn = dpre W1 with W1 [HID, D] read as stored (MN-major operand); dpre [M, HID].  Returns dxn [M, D] (bf16, what ln_bwd reads).
@@ -275,10 +296,17 @@ std::vector<torch::Tensor> ln_bwd(torch::Tensor dxn, torch::Tensor x, torch::Ten
   return {dx, dg, db};
 }
 
-// Column sum of a bf16 [M, N] tensor -> fp32 [N] (the bias gradients).
+// Column sum of a bf16 [M, N] tensor -> fp32 [N] (db2 = colsum(dy); db1 comes out of `gate_relu`'s partials).
 torch::Tensor bias_grad(torch::Tensor src) {
   check_act(src, src.size(1), "src must be contiguous bf16 [M, N]");
   return colsum(src);
+}
+
+// db1 from `gate_relu`'s per-CTA partials: a fixed-order sum, so a replay is bit-identical.
+torch::Tensor bias_grad_reduce(torch::Tensor part) {
+  expect(part.is_cuda() && part.dim() == 2 && part.is_contiguous() && part.scalar_type() == torch::kFloat32,
+         "the partials must be contiguous fp32 [G, N]");
+  return reduce_partials(part);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -289,4 +317,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dxn_gemm", &dxn_gemm);
   m.def("ln_bwd", &ln_bwd);
   m.def("bias_grad", &bias_grad);
+  m.def("bias_grad_reduce", &bias_grad_reduce);
 }

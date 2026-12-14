@@ -215,10 +215,10 @@ stack) and d 64 with n 2 (the template pair stack), `master` dtype, modes eval a
 | name | role | what it does |
 |---|---|---|
 | `transition_af2_gemm_sm90` | forward | `af2_gemm_kernel<BN, A_RELU>`: `h = relu(xn W_1^T + b_1)`, and `<BN, A_RES>`: `y = h W_2^T + b_2 + x` (the residual tile TMA-staged into the output buffer) |
-| `transition_af2_gemm_bwd_sm90` | backward | `af2_gemm_kernel<BN, A_GATE, BT>`: `dpre = (dy W_2) * (h > 0)`, and `<BN, A_DXN, BT>`: `d_xn = dpre W_1` -- both read the weight as stored (MN-major wgmma operand, no transposed copy) |
+| `transition_af2_gemm_bwd_sm90` | backward | `af2_gemm_kernel<BN, A_GATE, BT, COLSUM>`: `dpre = (dy W_2) * (h > 0)` and, in the same epilogue, `db_1`'s per-CTA column partials; and `<BN, A_DXN, BT>`: `d_xn = dpre W_1` -- both read the weight as stored (MN-major wgmma operand, no transposed copy) |
 | `transition_af2_layernorm_fwd_sm90` | forward | `tr90::ln_fwd_kernel` (the generic Transition's row kernel): xn and, when training, rstd / c1 |
 | `transition_af2_layernorm_bwd_sm90` | backward | `tr90::ln_bwd_kernel` + `reduce_cols_kernel`: LayerNorm backward with the residual, per-CTA dgamma / dbeta partials, fixed-order sum |
-| `transition_af2_colsum_sm90`, `transition_af2_colsum_reduce_sm90` | backward | `colsum_kernel` / `colsum_reduce_kernel`: `db_1 = colsum(dpre)`, `db_2 = colsum(dy)` as per-CTA partials and a fixed-order sum |
+| `transition_af2_colsum_sm90`, `transition_af2_colsum_reduce_sm90` | backward | `colsum_kernel` / `colsum_reduce_kernel`: `db_2 = colsum(dy)` as per-CTA partials and a fixed-order sum; the reduce also closes `db_1` over the `A_GATE` epilogue's partials |
 | `transition_af2_gemm_triton`, `transition_af2_layernorm_triton` | forward | the portable `_af2_gemm` / `_ln_fwd_kernel` (`triton/af2.py`) |
 
 `dW_1 = dpre^T xn` and `dW_2 = dy^T h` are cuBLAS (fp32 accumulation, one rounding to the parameter dtype), as the SwiGLU backward's
@@ -230,14 +230,43 @@ exactly where the pre-activation was non-positive and keeps its sign elsewhere, 
 output and the step writes only one `[M, HID]` tensor. The two bias vectors are read in fp32 (as the LayerNorm affine is) and added to
 the fp32 accumulator, so `y` and `h` are rounded once; the reference's `addmm` + residual rounds twice.
 
+**`db_1` rides the `A_GATE` epilogue** (`COLSUM`), so `dpre` is written once and read once (by the `dW_1` GEMM) rather than three times.
+The epilogue already holds the tile's `dpre` in the wgmma accumulators: each thread adds its two rows of a column pair, the eight lanes
+of a column (`lane >> 2`) meet in a butterfly over lanes 4 / 8 / 16, the four warps meet in a `[4][NW]` fp32 shared scratch, and the
+warpgroup accumulates the tile's column sums into its own row of a `[2 * grid][HID]` fp32 buffer -- one row per consumer warpgroup,
+zeroed by the CTA itself at entry, so there is no memset launch and no atomic. `colsum_reduce_kernel` sums the `2 * grid` rows in a
+fixed order on the parameter-gradient stream. Every step of that tree is fixed (the lane butterfly, the warp order, the CTA's own tile
+order, the final row order), so a replay is bit-identical, which `tests/gpu/test_transition_af2_h100.py` asserts on every gradient.
+The partials come out of the operand ring's shared-memory budget, which costs the `BN` 128 gate one of its six stages (`K` is one
+`BK` block wide there: not measurable). The sum takes the fp32 accumulator value, before the bf16 rounding `dpre` itself takes, so
+`db_1` is if anything a rounding better than the column sum it replaces.
+
+What it cost and bought, per kernel (CUDA graph replay, `self_device_time` per replay, L 215 / d 128 n 4): the gate pays 46.3 -> 53.6
+us for the epilogue's extra work, and `colsum` falls 167.5 -> 8.7 us (it now serves `db_2` alone); the step is 0.373 -> 0.245 ms. At
+L 256 / d 128 n 4 `colsum` falls 245.8 -> 12.3 us and the step 0.517 -> 0.318 ms. The parameter-gradient branch (111 us at L 215) is
+no longer the critical path: the `gate` -> `dxn` -> `ln_bwd` chain is (144 us).
+
+`db_2 = colsum(dy)` has no epilogue to ride (`dy` is an input, and the gate reads its tile once per hidden tile), so it stays a pass of
+its own -- but a latency-bound one, so `colsum_kernel` now gives a thread 8 consecutive columns read as one 16-byte load and takes four
+CTAs per SM, where it used to give a thread one column and 2 bytes a row.
+
+Open, in the order the profile ranks them (L 215 / d 128 n 4, us per replay): `ln_bwd` 47.2 and the `d_xn` GEMM 40.2 are the step's
+critical path now, and both are 2 - 3x their own HBM traffic (`ln_bwd` moves 4 x [M, D] in 47 us where the DRAM bound is ~16);
+`colsum_reduce_kernel` is 23.5 us of the parameter-gradient branch for want of `reduce_cols_kernel`'s row-group shape (that branch is
+no longer critical, so it does not show in the step). The forward is left as it is -- `ln_fwd` 10.4 us of a 70 us forward that is
+already 2.4x AlphaFold 2's, and the generic Transition measured LayerNorm-inside-the-expand-GEMM 5 - 25 % slower -- and so is the tile
+width, which `pick_bn`'s wave-cost rule chooses without a launch-config table.
+
 Widths: `d_hidden` a multiple of 64 up to 1024, hidden a multiple of 64, any row count (the ragged tail of the last 128-row tile is
 zero-filled by TMA on load and clipped on store, so L = 215 needs no caller padding). bf16 activations; bf16 or fp32-master parameters
 (cast inside, their gradients fp32). `triton/af2.py` is the portable fallback (any width, bf16 / fp16 / fp32, fixed 64x64x64 tiles, no
 tuning table): on an H100 the `cuda` backend takes the call.
 
-The backward's four parameter gradients (two row-reduction cuBLAS GEMMs and the two column sums) run on a second stream next to the
-`dxn` -> `ln_bwd` chain that `dx` needs; inside a CUDA graph that is a parallel branch. The kernels and their inputs are the same, so
-the values do not change: at L 215 / d 128 it took the step from 0.410 to 0.373 ms, at d 64 from 0.144 to 0.120 ms.
+The backward's four parameter gradients (two row-reduction cuBLAS GEMMs, the `db_2` column sum and the `db_1` partial reduce) run on a
+second stream next to the `dxn` -> `ln_bwd` chain that `dx` needs; inside a CUDA graph that is a parallel branch. The kernels and their
+inputs are the same, so the values do not change: at L 215 / d 128 it took the step from 0.410 to 0.373 ms, at d 64 from 0.144 to
+0.120 ms. That branch was then the step's critical path -- `colsum` alone was 37-39 % of the backward's kernel time against the
+`dxn` -> `ln_bwd` chain's 30 % -- which is what the fused `db_1` removed.
 
 Read this module by rms, not by max. One hidden unit in a few thousand has a pre-activation within a bf16 ulp of zero and flips sides
 of the ReLU kink; that element alone moves by O(1) in `d pair`, in every implementation including AlphaFold 2's own fp32 run against
@@ -250,7 +279,7 @@ float64.
 | d 128, n 4, AF2 / XLA fp32 | 1.97e-4 | 2.94e-3 | 5.35e-3 | 8.24e-3 | 3.02e-4 | 8.6e-9 | 8.17e-3 | 7.89e-3 |
 | d 128, n 4, AF2 / XLA bf16 | 5.74e-4 | 3.80e-3 | 6.95e-3 | 1.15e-2 | 9.68e-4 | 7.99e-4 | 9.24e-3 | 9.78e-3 |
 | d 128, n 4, `pytorch` | 4.87e-4 | 3.80e-3 | 6.94e-3 | 1.12e-2 | 7.19e-4 | 7.99e-4 | 9.13e-3 | 9.54e-3 |
-| d 128, n 4, `cuda` | 3.76e-4 | 3.43e-3 | 6.23e-3 | 9.97e-3 | 5.80e-4 | 5.54e-4 | 9.26e-3 | 1.04e-2 |
+| d 128, n 4, `cuda` | 3.76e-4 | 3.43e-3 | 6.23e-3 | 9.94e-3 | 5.80e-4 | 5.54e-4 | 9.26e-3 | 1.04e-2 |
 | d 128, n 4, `triton` | 3.76e-4 | 3.43e-3 | 6.24e-3 | 9.98e-3 | 5.80e-4 | 5.54e-4 | 9.22e-3 | 1.05e-2 |
 | d 64, n 2, AF2 / XLA bf16 | 3.24e-4 | 2.23e-3 | 1.01e-2 | 1.87e-2 | 9.18e-4 | 9.31e-4 | 8.98e-3 | 1.54e-2 |
 | d 64, n 2, `pytorch` | 2.82e-4 | 2.22e-3 | 1.01e-2 | 1.73e-2 | 7.78e-4 | 9.31e-4 | 8.72e-3 | 1.37e-2 |
@@ -265,16 +294,17 @@ squeeze gradients gain from the single rounding of the bias-and-residual epilogu
 
 | | AF2 / XLA bf16 | `pytorch` | `cuda` | `triton` |
 |---|---|---|---|---|
-| L 215, d 128, n 4 | 0.171 / 0.397 | 0.158 / 0.650 | **0.070 / 0.373** | 0.127 / 0.446 |
-| L 215, d 64, n 2 | 0.105 / 0.202 | 0.095 / 0.418 | **0.031 / 0.120** | 0.059 / 0.238 |
-| L 256, d 128, n 4 | 0.201 / 0.465 | 0.228 / 0.920 | **0.095 / 0.517** | 0.170 / 0.590 |
-| L 256, d 64, n 2 | 0.108 / 0.285 | 0.128 / 0.562 | **0.040 / 0.159** | 0.077 / 0.288 |
+| L 215, d 128, n 4 | 0.169 / 0.395 | 0.164 / 0.653 | **0.070 / 0.245** | 0.128 / 0.449 |
+| L 215, d 64, n 2 | 0.106 / 0.208 | 0.095 / 0.419 | **0.031 / 0.117** | 0.058 / 0.239 |
+| L 256, d 128, n 4 | 0.206 / 0.475 | 0.228 / 0.923 | **0.095 / 0.318** | 0.171 / 0.598 |
+| L 256, d 64, n 2 | 0.110 / 0.301 | 0.133 / 0.564 | **0.040 / 0.144** | 0.078 / 0.285 |
 
-The forward is 2.1 - 3.4x AlphaFold 2's own and 2.2 - 3.2x the reference; the step is 1.7 - 3.5x the reference and 0.90 - 1.79x
-AlphaFold 2's, the one loss being d 128 / n 4 at L 256. The backward is where the width-128 gap sits: it moves 3 x [M, HID] through
-HBM (the gate writes `dpre`, the `d_xn` GEMM and the `dW_1` GEMM each read it, and the `db_1` column sum reads it a third time), where
-the forward moves one. XLA's own backward is not helped by the all-ones cotangent this harness differentiates: AF2's module measured
-0.385 ms with a random cotangent against 0.388 ms with `jax.grad(sum(...))` at L 215 / d 128, so the comparison stands as it is.
+The forward is 2.4 - 3.4x AlphaFold 2's own and 2.3 - 3.3x the reference; the step is 1.6 - 3.9x the reference and 1.49 - 2.09x
+AlphaFold 2's. There is no longer a width or a length where the step loses: with `db_1` folded into the `A_GATE` epilogue the backward
+moves `dpre` twice (the gate writes it, the `d_xn` GEMM and the `dW_1` GEMM read it) rather than four times, and d 128 / n 4 at L 256 --
+the one case that read 0.90x AlphaFold 2 -- is 1.49x it. XLA's own backward is not helped by the all-ones cotangent this harness
+differentiates: AF2's module measured 0.385 ms with a random cotangent against 0.388 ms with `jax.grad(sum(...))` at L 215 / d 128, so
+the comparison stands as it is.
 
 ## Numerics
 

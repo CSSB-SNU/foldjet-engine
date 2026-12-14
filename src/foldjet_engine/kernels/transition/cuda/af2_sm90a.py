@@ -10,8 +10,9 @@ last 128-row tile is zero-filled by TMA on the way in and clipped on the way out
 
 Forward: ``ln_fwd`` (shared with the generic Transition: xn and, when training, the statistics) -> ``expand_relu`` (wgmma GEMM, bias and
 ReLU in the epilogue, h [M, HID]) -> ``squeeze_res`` (wgmma GEMM, bias and residual in the epilogue).  Backward: ``gate_relu``
-(dh = dy W2 with the ReLU mask read off the saved h, one pass -> dpre [M, HID]) -> ``dxn_gemm`` -> ``ln_bwd`` (+ residual, per-CTA
-dgamma / dbeta partials); dW1 / dW2 are cuBLAS GEMMs with fp32 output and db1 / db2 the ``bias_grad`` column sums.  Sources in
+(dh = dy W2 with the ReLU mask read off the saved h, one pass -> dpre [M, HID], and db1's per-CTA column partials in the same
+epilogue) -> ``dxn_gemm`` -> ``ln_bwd`` (+ residual, per-CTA dgamma / dbeta partials); dW1 / dW2 are cuBLAS GEMMs with fp32 output,
+db1 the ``bias_grad_reduce`` of the gate's partials and db2 the ``bias_grad`` column sum of dy.  Sources in
 ``af2_sm90a/`` (``af2_90.cuh`` the kernels, ``bind.cu`` the bindings); the GEMM skeleton is the generic Transition's
 (``generic_sm90a/tr90.cuh``), which this build includes for the LayerNorm row kernels too.
 
@@ -187,19 +188,21 @@ def _bwd_launch(
     if _is_fake(dy, x):
         return _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32)
     ext = _ext()
-    dpre = ext.gate_relu(dy, w2, h)  # (dy W2) * (h > 0): the ReLU mask off the saved h
-    # The parameter gradients run on a second stream next to the dxn -> ln_bwd chain that dx needs: four reduction passes
-    # (two K-heavy cuBLAS GEMMs over the rows and two column sums) that leave the SMs half idle on their own.  Inside a CUDA graph
-    # this is a parallel branch; the kernels and their inputs are the same, so the values are bit-identical either way.
+    # (dy W2) * (h > 0) with the ReLU mask off the saved h, and db1's per-CTA column partials in the same epilogue: dpre is written
+    # once and read once (by the dW1 GEMM), not three times.
+    dpre, db1_part = ext.gate_relu(dy, w2, h)
+    # The parameter gradients run on a second stream next to the dxn -> ln_bwd chain that dx needs: two K-heavy cuBLAS GEMMs over the
+    # rows, one column sum and the partial reduce, all of which leave the SMs half idle on their own.  Inside a CUDA graph this is a
+    # parallel branch; the kernels and their inputs are the same, so the values are bit-identical either way.
     side = _side_stream(dy.device)
     side.wait_stream(torch.cuda.current_stream())
-    for t in (dy, h, dpre, xn):
+    for t in (dy, h, dpre, xn, db1_part):
         t.record_stream(side)  # the allocator must not hand these out again while the branch reads them
     with torch.cuda.stream(side):
         dw2 = torch.mm(dy.t(), h, out_dtype=torch.float32) if dw_fp32 else torch.mm(dy.t(), h)  # [D, HID]
         db2 = ext.bias_grad(dy)
         dw1 = torch.mm(dpre.t(), xn, out_dtype=torch.float32) if dw_fp32 else torch.mm(dpre.t(), xn)  # [HID, D]
-        db1 = ext.bias_grad(dpre)
+        db1 = ext.bias_grad_reduce(db1_part)
     dxn = ext.dxn_gemm(dpre, w1)
     del dpre
     dx, dgam, dbeta = ext.ln_bwd(dxn, x, dy, rstd, c1, gamma)

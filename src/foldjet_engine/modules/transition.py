@@ -558,10 +558,11 @@ class TransitionAF2(BackendModule, MasterWeights):
 
     ``"cuda"`` (H100): ``kernels/transition/cuda/af2_sm90a.transition_af2_sm90a`` -- ``ln_fwd`` (the generic Transition's LayerNorm row
     kernel) then two wgmma GEMMs with the bias and the ReLU, and the bias and the residual, in their epilogues; the backward reads the
-    ReLU mask off the saved ``h`` (``gate_relu``), takes ``d_xn`` through the second GEMM against ``W_1`` as stored and finishes in
-    ``ln_bwd`` (residual included, per-CTA affine partials), with the two matrix gradients by cuBLAS and the two bias gradients by
-    fixed-order column sums. bf16 activations, ``d_hidden`` a multiple of 64 up to 1024 and a hidden width a multiple of 64, any row
-    count; bf16 or fp32-master parameters (cast inside, their gradients fp32).
+    ReLU mask off the saved ``h`` (``gate_relu``, whose epilogue also sums ``dpre``'s columns as per-CTA partials -- ``db_1`` without a
+    pass of its own), takes ``d_xn`` through the second GEMM against ``W_1`` as stored and finishes in ``ln_bwd`` (residual included,
+    per-CTA affine partials), with the two matrix gradients by cuBLAS and both bias gradients by fixed-order reductions. bf16
+    activations, ``d_hidden`` a multiple of 64 up to 1024 and a hidden width a multiple of 64, any row count; bf16 or fp32-master
+    parameters (cast inside, their gradients fp32).
 
     ``"triton"``: ``kernels/transition/triton/af2.transition_af2_triton`` -- the same five steps as portable Triton kernels (the weight
     gradients cuBLAS), any width, bf16 / fp16 / fp32 (fp32 dots IEEE unless torch allows TF32).
@@ -576,7 +577,9 @@ class TransitionAF2(BackendModule, MasterWeights):
 
     backends = ("pytorch", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
-        "cuda:h100_sm90": 1,  # new: the sm_90a AF2 transition kernels (kernels/transition/cuda/af2_sm90a)
+        # 2: db_1 is summed inside the A_GATE epilogue as per-CTA partials (dpre is no longer read a third time) and the db_2 column
+        #    sum reads 16 bytes a thread -- the backward's values move by the one rounding the fused sum no longer takes
+        "cuda:h100_sm90": 2,
         "triton:h100_sm90": 1,
     }
 

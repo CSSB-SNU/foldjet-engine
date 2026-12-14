@@ -9,9 +9,10 @@
 //              af2<A_RELU>          h = relu(xn W1^T + b1)                 B = W1 [HID][D] as an nn.Linear weight
 //              af2<A_RES>           y = h W2^T + b2 + x                    B = W2 [D][HID], residual tile staged by TMA
 //   backward   af2<A_GATE>          dpre = (dy W2) * (h > 0)               B = W2 read as stored (MN-major), h staged by TMA
+//                                   db1 = colsum(dpre) in the same epilogue, as per-CTA partials (COLSUM)
 //              af2<A_DXN>           dxn = dpre W1                          B = W1 read as stored (MN-major)
 //              tr90::ln_bwd         dxn, x, stats -> dx (+ dy residual), per-CTA dgamma / dbeta partials
-//              (dW1 = dpre^T xn, dW2 = dy^T h are cuBLAS GEMMs and db1 / db2 column sums, both issued by the caller)
+//              (dW1 = dpre^T xn, dW2 = dy^T h are cuBLAS GEMMs and db2 = colsum(dy) a column sum, issued by the caller)
 //
 // The ReLU mask is read back off the saved h: h = 0 exactly wherever the pre-activation was <= 0 and keeps its sign otherwise, so no
 // separate mask is saved and the expand's output is the only [M, HID] tensor the step writes.
@@ -29,29 +30,35 @@ namespace af2 {
 //: (the residual x, the saved h) that TMA stages into the same buffer the output is stored from.
 enum AMode { A_RELU = 0, A_RES = 1, A_GATE = 2, A_DXN = 3 };
 
-template <int BN, int MODE>
+template <int BN, int MODE, bool COLSUM = false>
 struct Af2Cfg {
   static constexpr bool SECOND = MODE == A_RES || MODE == A_GATE;   // a second input tile, staged by TMA into the output buffer
   static constexpr int NW = BN;                                     // output columns per tile
   static constexpr int STG = 64 * NW * 2;                           // staging bytes per consumer warpgroup (bf16 output)
+  //: COLSUM (A_GATE): the epilogue also sums its tile's columns.  [4 warps][NW] fp32 per consumer warpgroup is the scratch the four
+  //: warps' partials meet in; it comes out of the operand ring's budget, so at BN 128 the ring loses one of its six stages.
+  static constexpr int CSB = COLSUM ? 4 * NW * 4 : 0;
   static constexpr int A_BYTES = BM * 128, B_BYTES = BN * 128, STAGE = A_BYTES + B_BYTES;
-  static constexpr int NS0 = (SMEM_LIMIT - 1024 - 2 * STG - 256) / STAGE;
+  static constexpr int NS0 = (SMEM_LIMIT - 1024 - 2 * STG - 2 * CSB - 256) / STAGE;
   static constexpr int NSTAGE = NS0 > 6 ? 6 : NS0;
   static constexpr int F_STG = NSTAGE * STAGE, F_BAR = F_STG + 2 * STG;
-  static constexpr int SMEM = F_BAR + (2 * NSTAGE + 2) * 8 + 64;
+  static constexpr int F_CS = F_BAR + (2 * NSTAGE + 2) * 8 + 64;    // 16-byte aligned: F_BAR is a multiple of 8192
+  static constexpr int SMEM = F_CS + 2 * CSB;
   static_assert(SMEM <= 231424, "shared memory budget");
   static_assert(NSTAGE >= 2, "the operand ring needs two stages");
+  static_assert(!COLSUM || MODE == A_GATE, "the column sum rides the A_GATE epilogue");
 };
 
 // out = A B^T (+ epilogue).  A [M][K] row-major; B [N][K] (nn.Linear layout, BT = false) or [K][N] (the weight read as stored, an
-// MN-major wgmma operand, BT = true -- no transposed copy).  BIAS is fp32 [N] (A_RELU / A_RES only).
-template <int BN, int MODE, bool BT>
+// MN-major wgmma operand, BT = true -- no transposed copy).  BIAS is fp32 [N] (A_RELU / A_RES only); PART is the [2 * gridDim.x][N]
+// fp32 column-sum partials (COLSUM only, nullptr otherwise).
+template <int BN, int MODE, bool BT, bool COLSUM = false>
 __global__ void __launch_bounds__(384, 1)
 af2_gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ CUtensorMap mB,
                 const __grid_constant__ CUtensorMap mX, const __grid_constant__ CUtensorMap mO, int M, int N, int K,
-                const float* __restrict__ BIAS) {
+                const float* __restrict__ BIAS, float* __restrict__ PART) {
   using T = __nv_bfloat16;
-  using C = Af2Cfg<BN, MODE>;
+  using C = Af2Cfg<BN, MODE, COLSUM>;
   constexpr int BK = Tt<T>::BK, NSTAGE = C::NSTAGE, NACC = BN / 2, NW = C::NW;
   extern __shared__ __align__(1024) uint8_t sm[];
   const uint32_t su = smem_u32(sm);
@@ -69,6 +76,10 @@ af2_gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ 
   __syncthreads();
   pdl_trigger();
   pdl_wait();                                                        // everything below reads the predecessor's output
+  if constexpr (COLSUM) {                                            // this CTA's two partial rows start at zero: no memset launch,
+    for (int i = tid; i < 2 * N; i += 384) PART[(size_t)2 * blockIdx.x * N + i] = 0.f;   // no atomics, and the accumulating thread
+    __syncthreads();                                                 // of a column is the same one in every tile of this CTA
+  }
   if (wg == 0) {                                                     // ---------------------------------------- producer
     setmaxnreg_dec<40>();
     if (tid != 0) return;
@@ -128,10 +139,12 @@ af2_gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ 
     if (wtid == 0) mbar_arrive(empty + prev);
     // ------------------------------------------------------------------------------------------------ epilogue
     const int rl = 16 * warp + (lane >> 2), c0 = 2 * (lane & 3);
+    float* const cs = reinterpret_cast<float*>(sm + (COLSUM ? C::F_CS + cw * C::CSB : 0));   // [4 warps][NW], COLSUM only
     if (C::SECOND) {
       mbar_wait(xfull + cw, tl & 1u);
 #pragma unroll
-      for (int g = 0; g < BN / 8; ++g)
+      for (int g = 0; g < BN / 8; ++g) {
+        float s0 = 0.f, s1 = 0.f;                                    // this thread's two columns, over the two rows it holds
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
           const uint32_t ad = stg_addr(stg, g >> 3, rl + 8 * hf, (8 * g + c0) & 63);
@@ -141,9 +154,22 @@ af2_gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ 
             const float2 b2 = *reinterpret_cast<const float2*>(BIAS + n0 + 8 * g + c0);
             sts32(ad, pack_bf16(bf16lo(xr) + b2.x + v0, bf16hi(xr) + b2.y + v1));
           } else {                                                   // A_GATE: dpre = dh where the pre-activation was positive
-            sts32(ad, pack_bf16(bf16lo(xr) > 0.f ? v0 : 0.f, bf16hi(xr) > 0.f ? v1 : 0.f));
+            const float d0 = bf16lo(xr) > 0.f ? v0 : 0.f, d1 = bf16hi(xr) > 0.f ? v1 : 0.f;
+            sts32(ad, pack_bf16(d0, d1));
+            s0 += d0; s1 += d1;                                      // the fp32 value, before the bf16 rounding of dpre
           }
         }
+        if constexpr (COLSUM) {
+          // The 8 lanes of a column (lane >> 2) meet in a butterfly over lanes 4 / 8 / 16, then the 4 warps meet in `cs`: one
+          // reduction tree, the same every run.
+#pragma unroll
+          for (int x = 4; x <= 16; x <<= 1) {
+            s0 += __shfl_xor_sync(0xffffffffu, s0, x);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, x);
+          }
+          if (lane < 4) { cs[warp * NW + 8 * g + c0] = s0; cs[warp * NW + 8 * g + c0 + 1] = s1; }
+        }
+      }
     } else {
       if (wtid == 0 && tl > 0) tma_store_wait_read<0>();
       named_bar_sync(1 + cw, 128);
@@ -160,37 +186,64 @@ af2_gemm_kernel(const __grid_constant__ CUtensorMap mA, const __grid_constant__ 
         }
     }
     fence_proxy_async();
-    named_bar_sync(1 + cw, 128);
+    named_bar_sync(1 + cw, 128);                                     // also publishes `cs`
     if (wtid == 0) {
       for (int q = 0; q < NW / 64; ++q) tma_store_2d(&mO, stg + q * 8192, n0 + 64 * q, m0 + 64 * cw);
       tma_store_commit();
+    }
+    if constexpr (COLSUM) {                                          // the four warps' partials, in warp order, into this CTA's row
+      float* const dst = PART + (size_t)(2 * blockIdx.x + cw) * N + n0;
+      for (int c = wtid; c < NW; c += 128) {
+        float s = cs[c];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) s += cs[w * NW + c];
+        dst[c] += s;
+      }
+      named_bar_sync(1 + cw, 128);                                   // the next tile's epilogue overwrites `cs`
     }
   }
   if (wtid == 0) tma_store_wait_all();
 }
 
-// Column sums of a bf16 [M][N] tensor, per-CTA partials [G][N] (fixed order inside a CTA: a replay is bit-identical).  One warp per
-// 32 columns; `reduce_cols_kernel` (tr90) sums the partials.  db1 = colsum(dpre), db2 = colsum(dy).
+// Column sums of a bf16 [M][N] tensor (N a multiple of 8, at most 2048), per-CTA partials [G][N] (fixed order inside a CTA: a replay
+// is bit-identical); `reduce_cols_kernel` (tr90) sums the partials.  db2 = colsum(dy) -- db1 rides the A_GATE epilogue instead.
+//
+// A thread owns 8 consecutive columns and reads them as one 16-byte load, so the CTA's `slots` rows are 16 B per thread per step
+// rather than the 2 B of a column-per-thread pass; the whole launch is latency bound, which is why the caller spends CTAs on it.
 __global__ void __launch_bounds__(256)
 colsum_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ part, int M, int N) {
   pdl_trigger();
-  const int c = blockIdx.y * 32 + (threadIdx.x & 31), grp = threadIdx.x >> 5;        // 8 row groups x 32 columns
-  float s = 0.f;
-  if (c < N) {
-    for (int r = blockIdx.x * 8 + grp; r < M; r += gridDim.x * 8) s += Tt<__nv_bfloat16>::to_f(src[(size_t)r * N + c]);
-  }
-  __shared__ float red[8][32];
-  red[grp][threadIdx.x & 31] = s;
-  __syncthreads();
-  if (grp == 0 && c < N) {
-    float o = 0.f;
+  __shared__ float red[2048];                                                       // slots * N = 8 * blockDim.x floats at most
+  const int per = N / 8, slots = 256 / per;                                         // threads per row, rows per CTA step
+  const int col = (int)(threadIdx.x % (unsigned)per) * 8, slot = (int)(threadIdx.x / (unsigned)per);
+  float s[8];
 #pragma unroll
-    for (int w = 0; w < 8; ++w) o += red[w][threadIdx.x & 31];
-    part[(size_t)blockIdx.x * N + c] = o;
+  for (int k = 0; k < 8; ++k) s[k] = 0.f;
+  if (slot < slots) {
+    for (int r = blockIdx.x * slots + slot; r < M; r += gridDim.x * slots) {
+      const float4 v = *reinterpret_cast<const float4*>(src + (size_t)r * N + col);
+      const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&v);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) s[k] += Tt<__nv_bfloat16>::to_f(e[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) red[slot * N + col + k] = s[k];
+  }
+  __syncthreads();
+  if (slot == 0) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float o = red[col + k];
+      for (int w = 1; w < slots; ++w) o += red[w * N + col + k];
+      part[(size_t)blockIdx.x * N + col + k] = o;
+    }
   }
 }
 
-// Sums the `colsum_kernel` partials [G][N] in a fixed order -> out [N].
+// Sums per-CTA column partials [G][N] in a fixed order -> out [N]: the `colsum_kernel` partials of db2, and the A_GATE epilogue's of
+// db1.  Open: a column per thread walks all G rows, so at G 264 / N 512 this is 264 loads on 512 threads and measures 23.5 us of the
+// step -- `tr90::reduce_cols_kernel`'s 32 row groups x 32 columns would be ten loads a thread.  It sits on the parameter-gradient
+// stream, whose branch is no longer the critical path, so it is a next step, not this one.
 __global__ void __launch_bounds__(256)
 colsum_reduce_kernel(const float* __restrict__ part, float* __restrict__ out, int G, int N) {
   const int c = blockIdx.x * 256 + threadIdx.x;
