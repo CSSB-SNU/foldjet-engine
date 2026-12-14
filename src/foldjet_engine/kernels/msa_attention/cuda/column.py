@@ -33,21 +33,23 @@ HEAD_DIMS = (16, 32, 48, 64)
 QUERY_TILE = 64
 
 
-#: Tiles the shipped build uses: warps a CTA (16 queries each), the forward's key tile, the backward's streamed tile. Measured, not
-#: guessed -- `docs/h100/msa_attention.md` carries the sweep.
-NW, BN_F, BN_B = 4, 64, 32
+#: Tiles the shipped build uses: warps a CTA (16 queries each), the forward's key tile, dK / dV's streamed query tile, and dQ's streamed
+#: key tile. Measured, not guessed -- `docs/h100/msa_attention.md` carries the sweeps. ``BN_DQ`` is separate from ``BN_B`` because the
+#: first sweep moved them together and so could not say which kernel wanted which.
+NW, BN_F, BN_B, BN_DQ = 4, 64, 32, 32
 
 
 @functools.lru_cache(maxsize=None)
-def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0):
+def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0, bn_dq: int = 0):
     from pathlib import Path
 
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     nw, bn_f, bn_b = nw or NW, bn_f or BN_F, bn_b or BN_B
+    bn_dq = bn_dq or BN_DQ
     ensure_cuda_home()
     return load_extension(
-        name=f"msacol_sm90_d{d_head}_w{nw}_f{bn_f}_b{bn_b}",
+        name=f"msacol_sm90_d{d_head}_w{nw}_f{bn_f}_b{bn_b}_q{bn_dq}",
         sources=[str(Path(__file__).parent / "col_attn_sm90.cu")],
         extra_cuda_cflags=[
             *host_flags(),
@@ -62,6 +64,7 @@ def _ext(d_head: int, nw: int = 0, bn_f: int = 0, bn_b: int = 0):
             f"-DCOL_NW={nw}",
             f"-DCOL_BN_F={bn_f}",
             f"-DCOL_BN_B={bn_b}",
+            f"-DCOL_BN_DQ={bn_dq}",
         ],
         extra_cflags=["-std=c++17"],
         verbose=False,
