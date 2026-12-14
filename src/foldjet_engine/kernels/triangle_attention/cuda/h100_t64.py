@@ -88,7 +88,20 @@ def inference(pair, lnw, lnb, w4, wb16, wo16, mask=None, eps=1e-5, trans=False, 
     o = core_h16().triattn_fwd_h16(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, **hs.key_args(mask, L))[0]
     fp32 = lambda t: None if t is None else t.float().contiguous()  # noqa: E731
     return m.tri_tail(
-        empty.bfloat16(), o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias), wg=w4[3 * C :], lnw=lnw, lnb=lnb, eps=eps
+        empty.bfloat16(),
+        o.view(-1, C),
+        x,
+        wo16,
+        empty.bfloat16(),
+        L,
+        trans,
+        out,
+        bo=fp32(out_bias),
+        gb=fp32(gate_bias),
+        wg=w4[3 * C :],
+        lnw=lnw,
+        lnb=lnb,
+        eps=eps,
     ).view(B, L, L, C)
 
 
@@ -146,7 +159,9 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     w4, wb16, wo16 = hs._pack_params(wq, wk, wv, wg, wb, wo)
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
-    q, k, v, g, sbias = m.tri_front(x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True)
+    q, k, v, g, sbias = m.tri_front(
+        x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True
+    )
     shp = (B, L, L, hs.H, D)
     o, lse, _, _ = _core_bf16().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
@@ -200,7 +215,10 @@ def front3(defs: tuple[str, ...] = (), y16: bool = False):
 
     ensure_cuda_home()
     return load_extension(
-        name="triattn_h100_front3" + ("y16" if y16 else "") + "".join(f"_{d.replace(chr(61), chr(95)).lower()}" for d in defs) + "_t64_sm90_v1",
+        name="triattn_h100_front3"
+        + ("y16" if y16 else "")
+        + "".join(f"_{d.replace(chr(61), chr(95)).lower()}" for d in defs)
+        + "_t64_sm90_v1",
         sources=[str(_SRC / "front_fused3_t64_sm90.cu")],
         extra_include_paths=[str(_SRC), str(_SRC.parent), str(cutlass_include())],
         extra_cflags=["-O3"],

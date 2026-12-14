@@ -69,6 +69,9 @@ def prebuild(target, rows):
                 yield h100_t64._bwd
             if needs("triangle_attention_generic_front_bias_t64_sm90"):
                 yield h100_t64._glue
+            if needs("triangle_attention_front_fused_t64_sm90"):
+                yield ft.partial(h100_t64.front3, h100_sm90_generic.FRONT_DEFS)
+                yield ft.partial(h100_t64.front3, (), True)
         if needs(like="triangle_attention_generic_"):
             yield h100_sm90_generic._glue
             yield h100_sm90_generic._lt
