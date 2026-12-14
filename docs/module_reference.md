@@ -56,6 +56,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`RFD4TrunkConfig`](#rfd4trunkconfig) | — | The release recipe (`configs/releases/flow/2026_10_19_hero_pretrain.yaml`). |
 | [`RMSNorm`](#rmsnorm) | `pytorch`, `cuda`, `triton` | `torch.nn.RMSNorm` (state-dict compatible), with `effective_eps`. |
 | [`SmoothLddtLoss`](#smoothlddtloss) | `pytorch`, `cuda`, `triton` | `mean_{augment a, batch b} (1 - smooth_lddt_ab)` of AlphaFold 3 Algorithm 27. |
+| [`StreamAddCast`](#streamaddcast) | `pytorch`, `cuda`, `triton` | `stream_add_cast` as a module (no parameters): `forward(chain, update, keep=None, want_cast=True)` -> `(new, cast)`. |
 | [`SWA3DRoPEAttention`](#swa3dropeattention) | `pytorch`, `anthropic` | Sliding-window self-attention with 3D RoPE -- ESMFold2 Algorithm 8 (the attention of `AtomDiTMiniWorld`). |
 | [`SWAAtomTransformer`](#swaatomtransformer) | `pytorch`, `anthropic`, `cuda`, `triton` | Stack of `AtomDiTMiniWorld` blocks (ESMFold2 Algorithm 8; MiniWorld's atom transformer and the stack `InputFeatureEmbedder` holds). Each block is a canonical DiT adaLN-Zero block (Peebles & Xie, arXiv:2212.09748), not the AF3 conditioning (`sigmoid`-scale AdaLN + `bias=-2` output gate): ESMFold2 reverts the atom transformer to the original DiT block while keeping AF3's attention with pair bias only at the token level. `backend="anthropic"` sets every block's (their attention on ESMFold2's release band core). |
 | [`TokenDiT`](#tokendit) | — | `TokenDiT(model=..., *args, **kwargs)`: builds `TOKEN_DIT_MODELS[model](*args, **kwargs)` (the model's own class, not a wrapper: its state dict has the model class's keys). |
@@ -1402,6 +1403,17 @@ backend : str
     bf16. Both pad ``N`` to a multiple of 128 themselves (padded atoms are unresolved).
 ```
 
+## StreamAddCast
+
+Backends: `pytorch`, `cuda`, `triton`. Version: 1.
+
+```python
+StreamAddCast(d: int = 128, *, backend: str = 'pytorch')
+forward(chain, update, keep=None, want_cast: bool = True)
+```
+
+`stream_add_cast` as a module (no parameters): `forward(chain, update, keep=None, want_cast=True)` -> `(new, cast)`.
+
 ## SWA3DRoPEAttention
 
 Backends: `pytorch`, `anthropic`. Version: 1.
@@ -1671,7 +1683,7 @@ Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
 TransitionAF2(d_hidden: int = 128, n: int = 4, master_weights: bool = False, *, backend: str = 'pytorch')
-forward(x: torch.Tensor)
+forward(x: torch.Tensor, residual: bool = True)
 ```
 
 AlphaFold 2 / AlphaFold-Multimer's transition (Jumper et al. 2021 Suppl. Alg. 9 / 15, `modules.Transition`) -- **not** a
@@ -1693,19 +1705,29 @@ bias-free projections and have no ReLU form and no bias slot), so this class has
 
 `"cuda"` (H100): `kernels/transition/cuda/af2_sm90a.transition_af2_sm90a` -- `ln_fwd` (the generic Transition's LayerNorm row
 kernel) then two wgmma GEMMs with the bias and the ReLU, and the bias and the residual, in their epilogues; the backward reads the
-ReLU mask off the saved `h` (`gate_relu`), takes `d_xn` through the second GEMM against `W_1` as stored and finishes in
-`ln_bwd` (residual included, per-CTA affine partials), with the two matrix gradients by cuBLAS and the two bias gradients by
-fixed-order column sums. bf16 activations, `d_hidden` a multiple of 64 up to 1024 and a hidden width a multiple of 64, any row
-count; bf16 or fp32-master parameters (cast inside, their gradients fp32).
+ReLU mask off the saved `h` (`gate_relu`, whose epilogue also sums `dpre`'s columns as per-CTA partials -- `db_1` without a
+pass of its own), takes `d_xn` through the second GEMM against `W_1` as stored and finishes in `ln_bwd` (residual included,
+per-CTA affine partials), with the two matrix gradients by cuBLAS and both bias gradients by fixed-order reductions. bf16
+activations, `d_hidden` a multiple of 64 up to 1024 and a hidden width a multiple of 64, any row count; bf16 or fp32-master
+parameters (cast inside, their gradients fp32).
 
 `"triton"`: `kernels/transition/triton/af2.transition_af2_triton` -- the same five steps as portable Triton kernels (the weight
 gradients cuBLAS), any width, bf16 / fp16 / fp32 (fp32 dots IEEE unless torch allows TF32).
 
 The reference `pytorch` statements are five eager kernels (LayerNorm, GEMM + bias, ReLU, GEMM + bias, residual).
 
+`forward(x, residual=False)` returns the **update** `transition(x)` instead of `x + transition(x)`, on every backend. An
+AlphaFold 2 trunk's pair activations are a residual stream: writing `x + update` back in bf16 resolves the update only to
+`ulp(|x|)`, so over the 48 evoformer blocks a small update is quantised against a large carrier and the design gradient
+`d(pLDDT)/d(sequence)` loses its direction (cosine against the JAX reference 0.998 -> 0.837, where JAX against itself at the
+other matmul precision is 0.988). A caller that keeps the stream in fp32 and adds the update there does not pay that; this flag
+is how it gets the update. The update is still rounded once, from the squeeze's own fp32 accumulator with the bias on it.
+`residual=True` (the default, and every requirements row) is bit-identical to the same call before the flag existed: it runs
+the same kernels, down to the same template instantiations.
+
 Parameters as `Transition`.
 
-Forward: ALWAYS returns the residual output `y = x + transition(x)` (the residual is this module's own input `x`).
+Forward: `y = x + transition(x)`; with `residual=False` the update `transition(x)` alone (the residual is this module's own input `x`, so the caller adds it).
 
 ## TriangleAttention
 
@@ -1713,7 +1735,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
 TriangleAttention(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, use_self_attention: bool = True, use_qk_norm: bool = False, p_drop: float = 0.25, master_weights: bool = False, model: str | None = None, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 Triangular gated self-attention (AF3 Algorithms 14 / 15) on the supplementary-information / OpenFold bias orientation:
@@ -1752,7 +1774,7 @@ backend : str
     See :class:`BackendModule`.
 ```
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionAF2
 
@@ -1760,7 +1782,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 1.
 
 ```python
 TriangleAttentionAF2(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 AlphaFold 2 / AlphaFold-Multimer's triangle attention (Jumper et al. 2021 Suppl. Alg. 13 / 14, `modules.TriangleAttention` +
@@ -1784,9 +1806,21 @@ Widths of the release (`model/embeddings_and_evoformer`): the evoformer and the 
 of 32 channels; the template pair stack runs 64 channels with 4 heads of 16. Both are inside the H100 kernels' range (heads of 16 / 32),
 forward and backward.
 
+`forward(pair, mask, residual=False)` returns the **update** `drop(update(pair))` instead of `pair + drop(update(pair))`, on every
+backend (a keyword of `forward`: no constructor argument, no module state). An AlphaFold 2 trunk's pair is a residual stream:
+writing `pair + update` back in bf16 resolves the update only to `ulp(|pair|)`, so over 48 blocks a small update is quantised
+against a large carrier (the design gradient d(pLDDT)/d(sequence) loses its direction); a caller that keeps the stream in fp32 and
+adds `update.float()` there does not pay that. The update is in the activation dtype and rounded ONCE, from the out-projection's
+fp32 accumulator with its bias on it -- to its own magnitude. `cuda`: the H100 kernels' own no-residual epilogues (the tail
+without the add; the out-projection without its C operand; the LayerNorm backward without the cotangent term), so the backward
+gives `dpair` of the update alone -- the residual's cotangent is the caller's to add, the parameter gradients are the same
+either way. A dead instance returns zeros. `residual=True` (the default, every requirements row) is bit-identical to the call
+before the flag existed: it reaches the same kernels, down to the same template instantiations. Backends without the form
+refuse it through `unsupported` -- none answers it with `pair + update`.
+
 Parameters as `TriangleAttention` (always self-attention, no q / k norm).
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionAF3
 
@@ -1794,7 +1828,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
 TriangleAttentionAF3(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 `TriangleAttention` on AlphaFold 3's released bias orientation: the ending node projects its pair bias from the pair as it is
@@ -1803,7 +1837,7 @@ and reads it in the transposed frame (the transpose of `TriangleAttention`'s bia
 
 Parameters as `TriangleAttention` (always self-attention, no q / k norm).
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionChai1
 
@@ -1811,7 +1845,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
 TriangleAttentionChai1(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 Chai-1's trunk / template triangle attention: `TriangleAttentionAF3`'s bias orientation, the softmax in fp32 (masked keys
@@ -1819,7 +1853,7 @@ Chai-1's trunk / template triangle attention: `TriangleAttentionAF3`'s bias orie
 
 Parameters as `TriangleAttentionAF3`.
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionChai1Confidence
 
@@ -1827,7 +1861,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
 TriangleAttentionChai1Confidence(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 Chai-1's confidence-head triangle attention: as `TriangleAttentionChai1` with a second out-projection `to_out_t` whose update
@@ -1835,7 +1869,7 @@ lands transposed (starting: `W_o u + (W_t u)^T`; ending: `(W_o u)^T + W_t u`).
 
 Parameters as `TriangleAttentionAF3`.
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionRF3
 
@@ -1843,7 +1877,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
 TriangleAttentionRF3(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 RoseTTAFold3's triangle attention: `TriangleAttentionAF3`'s bias orientation, the gate and the out-projection with a bias,
@@ -1856,7 +1890,7 @@ return pair + drop(W_o (sigmoid(W_g x + b_g) * o) + b_o)
 
 Parameters as `TriangleAttentionAF3`.
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleMultiplication
 
@@ -1906,7 +1940,7 @@ Backends: `pytorch`, `cuda`. Version: 1.
 
 ```python
 TriangleMultiplicationAF2(d_pair: int = 128, *, d_hidden: int | None = None, outgoing: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None, residual: bool = True)
 ```
 
 AlphaFold 2 / AlphaFold-Multimer's triangle multiplicative update (Jumper et al. 2021 Suppl. Alg. 11 / 12;
@@ -1941,15 +1975,29 @@ packaged K1 / K3 `_c1` kernels for inference (`kernels/trimul_inproj/cuda/h100_s
 `K1Params.bias_g` / `bias_p` per plane channel, `K3Params.bias_og` / `bias_o` per output channel, added to the fp32 wgmma
 accumulators before `sigmoid(g) p m`), and for training the native K1, the save-K3, the fused B1 and the streamed B7, which also
 reduce the four column sums the bias gradients are. A separate instantiation per kernel, so the bias-free TriMul is unchanged, byte
-for byte. d_pair = d_hidden = 128 (AlphaFold-Multimer's own width), bf16, sm_90a; `kernels/integrations/trimul_h100.af2_route`.
+for byte. Two widths, bf16, sm_90a (`kernels/integrations/trimul_h100.af2_route`): d_pair = d_hidden = 128, the evoformer's and
+the extra-MSA stack's, trained by `h100_single`; and 64, the TEMPLATE PAIR STACK's, trained by the other single-direction D64
+family `h100_uni_d64_b200gate` (the packaged K1, `save_k3_d64`, and B1 / B2 / finish, each with a `_c1` member of its own --
+B1 folds the two output constants into the per-output-channel constants it already stages, and B2 reduces the front's four with
+one `m64n8k16` per weight block).
 No fold reaches the vectors: they sit inside `sigmoid(...)` and inside the gated product, and the only exact weight-space fold uses
 `sum_c zhat_c = 0` (`W' = W + b v^T`, `v_c = 1 / (gamma_c sum_c beta_c / gamma_c)`), whose rank-one term is ~10x the weight it
 corrects, so in bf16 it cancels away ~7 bits. The Triton pipeline, cuEquivariance's `triangle_multiplicative_update` and the shared
 core's TriMul provider take bias-free weights, so they do not serve this class.
 
+`forward(pair, mask, dropout_p, residual=False)` returns the **update** `drop_row(trimul(pair))` instead of
+`pair + drop_row(trimul(pair))`, on both backends. An AlphaFold 2 trunk's pair activations are a residual stream: writing
+`pair + update` back in bf16 resolves the update only to `ulp(|pair|)`, so over the 48 evoformer blocks a small update is
+quantised against a large carrier and the design gradient `d(pLDDT)/d(sequence)` loses its direction (cosine against the JAX
+reference 0.998 -> 0.837, where JAX against itself at the other matmul precision is 0.988). A caller that keeps the stream in
+fp32 and adds the update there does not pay that; this flag is how it gets the update. The update is still rounded once, from
+K3's own fp32 accumulator with the output bias on it, and the backward's `dx` is the update's own gradient -- the identity
+term belongs to the caller's add, so B7 (D128) / B2 (D64) drop it. `residual=True` (the default, and every requirements row)
+is bit-identical to the same call before the flag existed: it runs the same kernels, down to the same template instantiations.
+
 Parameters as `TriangleMultiplication`.
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop_row(trimul(pair))`. `dropout_p` overrides `p_drop` for this call (None: `p_drop`); the dropout acts in training only.
+Forward: `pair + drop_row(trimul(pair))`; with `residual=False` the update `drop_row(trimul(pair))` alone (the residual is this module's own input `pair`, so the caller adds it).
 
 ## TriangleMultiplicationRF3
 

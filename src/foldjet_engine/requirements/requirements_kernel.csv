@@ -808,3 +808,7 @@ transition_af2_colsum_sm90,transition,TransitionAF2,backward,1
 transition_af2_colsum_reduce_sm90,transition,TransitionAF2,backward,1
 transition_af2_gemm_triton,transition,TransitionAF2,forward,1
 transition_af2_layernorm_triton,transition,TransitionAF2,forward,1
+stream_add_fwd_sm90,stream_add,StreamAddCast,forward,1
+stream_add_bwd_sm90,stream_add,StreamAddCast,backward,1
+stream_add_fwd_triton,stream_add,StreamAddCast,forward,1
+stream_add_bwd_triton,stream_add,StreamAddCast,backward,1

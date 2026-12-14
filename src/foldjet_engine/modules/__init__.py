@@ -24,6 +24,7 @@ One file per op family; a folder only where a family needs several files:
     rfd4.py        RFD4Trunk, RFD4AttentionBlock, RFD4PairUpdate (RFD4-Proteina's flow-model trunk, upstream parameter names)
     embedder.py    InputFeatureEmbedder
     smooth_lddt.py SmoothLddtLoss (the diffusion loss, AF3 Algorithm 27)
+    stream.py      StreamAddCast / stream_add_cast (an fp32 residual stream's add fused with the next operation's bf16 cast)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
     pair_embed.py  PairEmbedAdaLN, PairEmbedGeom, PairEmbedCA (La-Proteina's pair embeddings: the denoiser's pair builder, the
                    autoencoder's encoder / decoder pair)
@@ -75,6 +76,7 @@ from foldjet_engine.modules.residual import ParallelResidual, parallel_residual
 from foldjet_engine.modules.rfd4 import RFD4AttentionBlock, RFD4PairUpdate, RFD4Trunk, RFD4TrunkConfig, load_rfd4_trunk_state_dict
 from foldjet_engine.modules.sampler_ops import AlignEuler, AugmentNoise, PoolAtoms
 from foldjet_engine.modules.smooth_lddt import SmoothLddtLoss
+from foldjet_engine.modules.stream import StreamAddCast, stream_add_cast
 from foldjet_engine.modules.token_dit import (
     TokenDiT,
     TokenDiTBoltz2,
@@ -155,6 +157,7 @@ __all__ = [
     "SWA3DRoPEAttention",
     "SWAAtomTransformer",
     "SmoothLddtLoss",
+    "StreamAddCast",
     "TokenDiT",
     "TokenDiTBoltz2",
     "TokenDiTChai1",
@@ -184,4 +187,5 @@ __all__ = [
     "load_af2_multimer_state_dict",
     "load_rfd4_trunk_state_dict",
     "parallel_residual",
+    "stream_add_cast",
 ]
