@@ -26,6 +26,44 @@ def selection(n):
     return cfg[str(n) if str(n) in cfg else "384" if n <= 384 else "768"]
 
 
+def af2_bias_forms(bias):
+    """The three forms AlphaFold 2's six bias parameters take in the kernels, from ``(b_left, b_left_gate, b_right, b_right_gate,
+    b_gate, b_out)``:
+
+    * K1 ``(gate, projection)``, ``[2 D]`` fp32 per plane channel -- ``[0, D)`` the left plane, ``[D, 2 D)`` the right, which is how
+      both the packed and the in-place weight streams order the blocks;
+    * K3 / B1 ``(gating linear, output projection)``, ``[D]`` fp32 per output channel;
+    * B7 ``[4 D]`` fp32 in the PACKED W1 row order (``_h100_pack._pack_blocks``: a 64-row block is 32 gate rows then the 32
+      projection rows of the same channels), because B7's sources read the packed matrix row-wise.
+
+    Cached per parameter version, as the weight casts are: no concatenation or pack runs per call."""
+    from foldjet_engine.kernels import _capture
+    from ._h100_pack import _pack_blocks
+
+    def build():
+        b_l, b_lg, b_r, b_rg, b_g, b_o = (t.detach().to(torch.float32).contiguous() for t in bias)
+        packed = torch.empty((4 * b_l.numel(), 1), device=b_l.device, dtype=torch.float32)
+        _pack_blocks(packed, b_l.view(-1, 1), b_lg.view(-1, 1), b_r.view(-1, 1), b_rg.view(-1, 1))
+        # torch.cat always owns its storage: never hand the cache an alias of a live parameter
+        return [torch.cat((b_lg, b_rg)), torch.cat((b_l, b_r)), torch.cat((b_g,)), torch.cat((b_o,)), packed.view(-1)]
+
+    return _capture.param_forms(("trimul_h100_single_af2_bias",), tuple(bias), build)
+
+
+def af2_unpack_front_bias(dbiasf):
+    """The four front bias gradients from B7's packed ``[4 D]`` reduction, the inverse of ``_pack_blocks``'s row order:
+    ``(d b_left, d b_left_gate, d b_right, d b_right_gate)``."""
+    d = dbiasf.numel() // 4
+    v = dbiasf.view(2 * (d // 32), 2, 32)
+    half = d // 32
+    return (
+        v[:half, 1].reshape(d),
+        v[:half, 0].reshape(d),
+        v[half:, 1].reshape(d),
+        v[half:, 0].reshape(d),
+    )
+
+
 class Plan:
     def __init__(
         self,
@@ -46,12 +84,16 @@ class Plan:
         saved=None,
         outgoing=True,
         master=False,
+        bias=None,
     ):
+        """``bias`` (AlphaFold 2): the six raw bias parameters ``(b_left, b_left_gate, b_right, b_right_gate, b_gate, b_out)``; the
+        biased K1, save-K3, B1 and B7 members then run, and the backward also returns the six bias gradients."""
         self.x = x
         self.n = x.shape[1]
         self.outgoing = outgoing
         self.master = master
         self.dy = dy
+        self.bias = None if bias is None else af2_bias_forms(bias)
         n = self.n
         # Batched samples (x [B, n, n, 128], B > 1): tokens b-major, rows = B n of the slow token axis; the pair mask [B n, n], the
         # dropout scale [B n, 128] and the planes [c, B n, n] carry one block per sample, the contractions batch over c x B.
@@ -76,6 +118,7 @@ class Plan:
                 bi,
                 tuple(self.config["k1"]),
                 hidden=128,
+                bias=None if self.bias is None else (self.bias[0], self.bias[1]),
             )
             self.ab = self.front.ab
             self.xn = self.front.xn
@@ -90,6 +133,7 @@ class Plan:
                 bo,
                 self.ds,
                 cfg=tuple(self.config["k3"]),
+                bias=None if self.bias is None else (self.bias[2], self.bias[3]),
             )
         else:
             self.ab = saved[0]
@@ -134,8 +178,13 @@ class Plan:
             self.dy,
             **self.config["b1"],
             master=self.master,
+            bias=None if self.bias is None else (self.bias[2], self.bias[3]),
         )
-        dg, dwg, dt, dgo, dbo, dwp = self.back.backward()
+        if self.bias is None:
+            dg, dwg, dt, dgo, dbo, dwp = self.back.backward()
+            dbias_og = dbias_o = None
+        else:
+            dg, dwg, dt, dgo, dbo, dwp, dbias_og, dbias_o = self.back.backward()
         dl = torch.empty_like(dt)
         dr = torch.empty_like(dt)
         f = self._fold  # batched samples: every sample in the same two cuBLAS calls
@@ -165,8 +214,14 @@ class Plan:
             gi=self.gi,
             bi=self.bi,
         )
-        self.front_back = FrontBack(d, self.dy, dl, dr, dg, xn=self.xn, **self.config["b7"])
-        dx, *_, dgi, dbi = self.front_back()
+        self.front_back = FrontBack(
+            d, self.dy, dl, dr, dg, xn=self.xn, **self.config["b7"], bias=None if self.bias is None else self.bias[4]
+        )
+        res = self.front_back()
+        if self.bias is None:
+            dx, *_, dgi, dbi = res
+        else:
+            dx, _w0, _w1, _w2, _w3, dgi, dbi, dbiasf = res
         self.outputs = (
             dx.reshape_as(self.x),
             self.front_back.dw,
@@ -177,6 +232,9 @@ class Plan:
             dgo,
             dbo,
         )
+        if self.bias is not None:
+            # the four front bias gradients (B7's packed reduction unpacked) then the two output ones (B1's column sums)
+            self.outputs = (*self.outputs, *af2_unpack_front_bias(dbiasf), dbias_og, dbias_o)
         return self.outputs
 
 
@@ -272,3 +330,98 @@ class _Training(torch.autograd.Function):
 
 def single_trimul(outgoing, *args):
     return _Training.apply(outgoing, *args)
+
+
+# ------------------------------------------------------------------------------------------- AlphaFold 2 (the six bias parameters)
+def _forward_af2_fake(leaves, mask, ds, outgoing):
+    return _forward_fake(leaves[:11], mask, ds, outgoing)
+
+
+@opaque(fake=_forward_af2_fake, name="trimul_h100_single_af2_train_fwd")
+def forward_af2(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool) -> list[torch.Tensor]:
+    """``forward`` with AlphaFold 2's six bias parameters appended to ``leaves`` (positions 11..16): the biased K1 and save-K3."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(T.d128_training(x, outgoing)):
+        T._launch_module()._make_context_current(x.device.index)
+        plan = Plan(*leaves[:11], mask, ds, x, outgoing=outgoing, bias=leaves[11:17])
+        y = plan.forward()
+        return [y, plan.ab, plan.tri, plan.xn.reshape_as(x), plan.w1]
+
+
+def _backward_af2_fake(leaves, mask, ds, saved, dy, outgoing, master=False, native=False):
+    """dx, the packed front-weight gradient [4, 128, 128], then one gradient like each remaining leaf (weights, LN affine, biases)."""
+    return [
+        torch.empty_like(leaves[0]),
+        leaves[0].new_empty((4, 128, 128), dtype=torch.float32 if master else leaves[0].dtype),
+        *[torch.empty_like(v, dtype=torch.float32 if master and i < 2 else v.dtype) for i, v in enumerate(leaves[5:11])],
+        *[torch.empty(v.shape, device=v.device, dtype=torch.float32) for v in leaves[11:17]],
+    ]
+
+
+@opaque(fake=_backward_af2_fake, name="trimul_h100_single_af2_train_bwd")
+def backward_af2(
+    leaves: list[torch.Tensor],
+    mask: torch.Tensor,
+    ds: torch.Tensor,
+    saved: list[torch.Tensor],
+    dy: torch.Tensor,
+    outgoing: bool,
+    master: bool = False,
+    native: bool = False,
+) -> list[torch.Tensor]:
+    """Backward of ``forward_af2``: dx, the packed front-weight gradient, the other leaves' gradients, then the six bias gradients
+    (the four front ones from B7's packed column sums, the two output ones from B1's)."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(native):
+        T._launch_module()._make_context_current(x.device.index)
+        plan = Plan(
+            *leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, master=master, bias=leaves[11:17]
+        )
+        return list(plan.backward())
+
+
+class _TrainingAF2(torch.autograd.Function):
+    """``_Training`` with the six bias parameters as leaves of their own: 17 leaves, then the pair mask and the dropout scale."""
+
+    @staticmethod
+    def forward(ctx, outgoing, *args):
+        leaves = list(args[:17])
+        ctx.master = any(w.dtype == torch.float32 for w in leaves[1:7])
+        ctx.native = T.d128_training(leaves[0], outgoing)
+        if ctx.native:
+            from ._h100_pack import cast_training_weights
+
+            weights = cast_training_weights(leaves[1:7])
+        else:
+            weights = [torch.empty_like(w, dtype=leaves[0].dtype) for w in leaves[1:7]] if ctx.master else leaves[1:7]
+        if ctx.master and not ctx.native:
+            torch._foreach_copy_(weights, leaves[1:7])
+        leaves = [leaves[0], *weights, *leaves[7:17]]
+        y, *saved = forward_af2(leaves, args[17], args[18], outgoing)
+        ctx.outgoing = outgoing
+        ctx.saved_count = len(saved)
+        ctx.save_for_backward(*args, *saved, *weights)
+        return y
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        v = ctx.saved_tensors
+        leaves = [v[0], *v[-6:], *v[7:17]]
+        grads = backward_af2(leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.master, ctx.native)
+        grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
+        front, bias = grads[:11], grads[11:]
+        if ctx.native:
+            from ._h100_pack import native_training_grads
+
+            front = native_training_grads(front, list(v[:11]))
+        else:
+            front = [g.to(t.dtype) for g, t in zip(front, v[:11], strict=True)]
+        bias = [g.to(t.dtype) for g, t in zip(bias, v[11:17], strict=True)]
+        return (None, *front, *bias, None, None)
+
+
+def single_trimul_af2(outgoing, *args):
+    """``single_trimul`` for ``TriangleMultiplicationAF2``: ``(pair, W_l, W_lg, W_r, W_rg, W_g, W_o, gamma_in, beta_in, gamma_out,
+    beta_out, b_l, b_lg, b_r, b_rg, b_g, b_o, pair_mask, dropout_scale)``."""
+    return _TrainingAF2.apply(outgoing, *args)

@@ -25,7 +25,11 @@ TMN_DEVI float master_value(float v){return v;}
 using MasterDW=__nv_bfloat16;
 TMN_DEVI __nv_bfloat16 master_value(float v){return __float2bfloat16_rn(v);}
 #endif
-struct Params{CUtensorMap xn,wp,dl,dr,dg,wgate,x,res,dx,wt[4],ringstore;const __nv_bfloat16* mask;const float *gamma,*beta;__nv_bfloat16 *dxptr;MasterDW *dw;float *dgam,*dbeta,*partw,*partln;unsigned int* counts;int M,tiles;uint8_t *ring,*xring;unsigned* flags;};
+struct Params{CUtensorMap xn,wp,dl,dr,dg,wgate,x,res,dx,wt[4],ringstore;const __nv_bfloat16* mask;const float *gamma,*beta;__nv_bfloat16 *dxptr;MasterDW *dw;float *dgam,*dbeta,*partw,*partln;unsigned int* counts;int M,tiles;uint8_t *ring,*xring;unsigned* flags;
+ // AlphaFold 2 (_c1 kernels only; null elsewhere): the front's four constants [4 x 128] fp32 in the PACKED W1 row order (a block of 64
+ // rows is 32 gate rows then the 32 projection rows of the same plane channels), the per-(cluster, source) column sums of the gate /
+ // projection preactivation gradients, and the [4 x 128] gradient they reduce to.
+ const float* biasf;float *partb,*dbiasf;};
 #include "single_wg.inc"
 TMN_DEVI void store2d(const CUtensorMap* map,const void* src,int c,int r){asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0,{%2,%3}],[%1];"::"l"(map),"r"(smem_u32(src)),"r"(c),"r"(r):"memory");}
 TMN_DEVI void multicast_xn(void* dst,const CUtensorMap* map,uint64_t* bar,int c,int row){asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0],[%1,{%3,%4}],[%2],%5;"::"r"(smem_u32(dst)),"l"(map),"r"(smem_u32(bar)),"r"(c),"r"(row),"h"(uint16_t((1<<B7_HW_CLUSTER)-1)):"memory");}
@@ -46,14 +50,28 @@ TMN_DEVI void pair_gp(float (&a)[32],uint32_t (&xn)[8][4],uint64_t desc){
  uint32_t lo=desc,hi=desc>>32;fence_regs(a);wgmma_fence();
  static_for<8>([&](auto kk){constexpr int k=decltype(kk)::value;wgmma_m64n64k16_rs_off<(k/4)*8192+(k%4)*32>(a,xn[k],lo,hi,k>0);});wgmma_commit();
 }
-TMN_DEVI void pair_glu(float (&a)[32],uint8_t* s,uint8_t* sg,uint32_t ma,uint32_t mb){
+// BIAS (AlphaFold 2): the recomputed gate / projection preactivations carry their channel's constant before the bf16 rounding the
+// saved forward used, and this thread's running column sums of dG / dP -- which ARE the two bias gradients -- are accumulated in
+// ``dbg`` / ``dbp``, indexed by (n-group g, column parity e) = the only 8 gate and 8 projection columns a lane ever holds.
+template<bool BIAS=false>
+TMN_DEVI void pair_glu(float (&a)[32],uint8_t* s,uint8_t* sg,uint32_t ma,uint32_t mb,const float* biasf=nullptr,float* dbg=nullptr,float* dbp=nullptr){
  int lane=threadIdx.x%32,w=(threadIdx.x/32)%4,mat=lane/8;
  #pragma unroll
  for(int q=0;q<2;++q){uint32_t dy[4],dg[4],dp[4];ldsm_x4_t(dy,smem_u32(s+16384)+swz128(q*16+lane%8+8*(mat>>1),(w*16+8*(mat&1))*2));
   #pragma unroll
   for(int j=0;j<4;++j){uint32_t masked,m=(j&1)?mb:ma;asm("mul.rn.bf16x2 %0,%1,%2;":"=r"(masked):"r"(dy[j]),"r"(m));
-   uint32_t gr=pack_bf16(a[q*8+j*2],a[q*8+j*2+1]),pr=pack_bf16(a[(q+2)*8+j*2],a[(q+2)*8+j*2+1]);float ga=math::sigmoid(bf16lo(gr)),gb=math::sigmoid(bf16hi(gr)),pa=bf16lo(pr),pb=bf16hi(pr);
-   float dpa=bf16lo(masked)*ga,dpb=bf16hi(masked)*gb;dg[j]=pack_bf16(((bf16lo(masked)*pa)*ga)*(1.f-ga),((bf16hi(masked)*pb)*gb)*(1.f-gb));dp[j]=pack_bf16(dpa,dpb);
+   uint32_t gr,pr;
+   if constexpr(BIAS){const int g=2*q+(j>>1),c=8*g+2*(lane&3);
+    const float bg0=__ldg(biasf+c),bg1=__ldg(biasf+c+1),bp0=__ldg(biasf+32+c),bp1=__ldg(biasf+32+c+1);
+    gr=pack_bf16(a[q*8+j*2]+bg0,a[q*8+j*2+1]+bg1);pr=pack_bf16(a[(q+2)*8+j*2]+bp0,a[(q+2)*8+j*2+1]+bp1);
+   } else {
+    gr=pack_bf16(a[q*8+j*2],a[q*8+j*2+1]);pr=pack_bf16(a[(q+2)*8+j*2],a[(q+2)*8+j*2+1]);
+   }
+   float ga=math::sigmoid(bf16lo(gr)),gb=math::sigmoid(bf16hi(gr)),pa=bf16lo(pr),pb=bf16hi(pr);
+   float dpa=bf16lo(masked)*ga,dpb=bf16hi(masked)*gb;
+   const float dga=((bf16lo(masked)*pa)*ga)*(1.f-ga),dgb=((bf16hi(masked)*pb)*gb)*(1.f-gb);
+   if constexpr(BIAS){const int g=2*q+(j>>1);dbg[g*2]+=dga;dbg[g*2+1]+=dgb;dbp[g*2]+=dpa;dbp[g*2+1]+=dpb;}
+   dg[j]=pack_bf16(dga,dgb);dp[j]=pack_bf16(dpa,dpb);
   }
   uint32_t addr=swz128(q*16+lane%8+8*(mat>>1),(w*16+8*(mat&1))*2);stsm_x4_t(smem_u32(sg)+addr,dg[0],dg[1],dg[2],dg[3]);stsm_x4_t(smem_u32(sg+4096)+addr,dp[0],dp[1],dp[2],dp[3]);
  }
@@ -115,10 +133,12 @@ TMN_DEVI void store_pair_dw(const Params& p,float (&v)[64],int part,int rank,uin
  static_for<16>([&](auto qq){constexpr int q=decltype(qq)::value;int row=w*16+lane/4,c=q*8+2*(lane%4);stg64f(dst+row*128+c,v[q*4],v[q*4+1]);stg64f(dst+(row+8)*128+c,v[q*4+2],v[q*4+3]);});
 }
 #endif
+template<bool BIAS=false>
 TMN_DEVI void source_compute(const Params& p,uint8_t* sm,uint64_t* bar){
  int rank=blockIdx.x%GROUP,cid=blockIdx.x/GROUP,groups=gridDim.x/GROUP,tid=threadIdx.x%128,lane=tid%32,w=tid/32;
  int rounds=(p.tiles-1-cid)/groups+1,splitpoint=((rounds+3)/4)*2;
  float dw[64]={};uint64_t desc=smem_desc(smem_u32(sm+81920),16,1024,1);
+ float dbg[BIAS?8:1]={},dbp[BIAS?8:1]={};const float* biasf=BIAS?p.biasf+rank*64:nullptr;   // this source's 64 packed W1 rows
  for(int round=0;round<rounds;round+=2){int slot=round%4,tile=cid+round*groups;bool second=round+1<rounds;
   
   uint8_t* s0=sm+slot*20480;uint8_t* s1=sm+((slot+1)%4)*20480;uint8_t* sg0=sm+98304;uint8_t* sg1=sm+106496;
@@ -127,8 +147,8 @@ TMN_DEVI void source_compute(const Params& p,uint8_t* sm,uint64_t* bar){
   float a0[32]={},a1[32]={};pair_gp(a0,xn,desc);wgmma_wait<0>();fence_regs(a0);
   if(second){mbar_wait(bar+slot+1,(round/4)&1);load_frag_bf16<8,8192>(xn,smem_u32(s1),w*16,lane);pair_gp(a1,xn,desc);}
   if(round>0)mbar_wait(bar+20,((round/2)-1)&1);
-  pair_glu(a0,s0,sg0,ma,mb);
-  if(second){wgmma_wait<0>();fence_regs(a1);ma=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra]))*0x10001u;mb=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra+8]))*0x10001u;pair_glu(a1,s1,sg1,ma,mb);}
+  pair_glu<BIAS>(a0,s0,sg0,ma,mb,biasf,dbg,dbp);
+  if(second){wgmma_wait<0>();fence_regs(a1);ma=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra]))*0x10001u;mb=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra+8]))*0x10001u;pair_glu<BIAS>(a1,s1,sg1,ma,mb,biasf,dbg,dbp);}
   fence_proxy_async();allsync();
   // Both consumers use the same derivatives. Publish while local dW executes.
   if(tid==0)mbar_arrive(bar+19);
@@ -139,6 +159,19 @@ TMN_DEVI void source_compute(const Params& p,uint8_t* sm,uint64_t* bar){
   
   wgmma_wait<0>();fence_regs(dw);
   allsync();if(tid==0){mbar_arrive(bar+4+slot);if(second)mbar_arrive(bar+4+slot+1);}
+ }
+ if constexpr(BIAS){
+  // The CTA's weight tile (sm + 81920, 16 KB) is free once the last round's MMAs have retired -- unlike the derivative staging
+  // buffers, whose last publish the ring producer may still be reading. 128 threads x 16 fp32 partials go there and are reduced by
+  // column in a fixed thread order (no atomics, so the sum is the same every run).
+  float* bs=reinterpret_cast<float*>(sm+81920);
+  #pragma unroll
+  for(int k=0;k<8;++k){bs[tid*16+k]=dbg[k];bs[tid*16+8+k]=dbp[k];}
+  allsync();
+  if(tid<64){const int cc0=tid&31,half=tid>>5,g=cc0>>3,rem=cc0&7,q3=rem>>1,e=rem&1,k=(half?8:0)+g*2+e;
+   float s=0.f;for(int t=q3;t<128;t+=4)s+=bs[t*16+k];
+   p.partb[((size_t)cid*SOURCES+rank)*64+tid]=s;}
+  allsync();
  }
  store_pair_dw(p,dw,cid,rank,sm);
 }
@@ -263,8 +296,8 @@ TMN_DEVI void consumer_compute(const Params& p,uint8_t* sm,uint64_t* bar,const f
  }
  p.partln[(cid*CONSUMERS+rank)*256+tid]=run_g;p.partln[(cid*CONSUMERS+rank)*256+128+tid]=run_b;
 }
-extern "C" __global__ __launch_bounds__(256,2) __cluster_dims__(B7_HW_CLUSTER,1,1)
-void b7_joint(__grid_constant__ const Params p){
+template<bool BIAS=false>
+TMN_DEVI void b7_body(const Params& p){
  extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[40];__shared__ float gamma[128],beta[128];
  int wi=threadIdx.x/128,rank=blockIdx.x%GROUP,cid=blockIdx.x/GROUP,groups=gridDim.x/GROUP;
  if(threadIdx.x<128){gamma[threadIdx.x]=p.gamma[threadIdx.x];beta[threadIdx.x]=p.beta[threadIdx.x];}
@@ -275,13 +308,17 @@ void b7_joint(__grid_constant__ const Params p){
  if(rank<SOURCES){
   if(threadIdx.x==0){mbar_arrive_expect_tx(bar+18,16384);for(int k=0;k<2;++k)tma_load_2d(sm+81920+k*8192,&p.wp,bar+18,k*64,rank*64);}
   mbar_wait(bar+18,0);__syncthreads();
-  if(wi==0){setmaxnreg_dec<B7_PRODUCER_REGS>();source_producer(p,sm,bar);}else{setmaxnreg_inc<256-B7_PRODUCER_REGS>();source_compute(p,sm,bar);}
+  if(wi==0){setmaxnreg_dec<B7_PRODUCER_REGS>();source_producer(p,sm,bar);}else{setmaxnreg_inc<256-B7_PRODUCER_REGS>();source_compute<BIAS>(p,sm,bar);}
  }else{
   if(wi==0){setmaxnreg_dec<B7_PRODUCER_REGS>();consumer_producer(p,sm,bar);}else{setmaxnreg_inc<256-B7_PRODUCER_REGS>();consumer_compute(p,sm,bar,gamma,beta);}
  }
  cooperative_groups::this_grid().sync();
- for(int i=blockIdx.x*THREADS+threadIdx.x;i<65792;i+=gridDim.x*THREADS){float v=0;
-  if(i<65536){
+ constexpr int REDUCE_END=BIAS?66304:65792;   // + the 4 x 128 packed front-bias rows
+ for(int i=blockIdx.x*THREADS+threadIdx.x;i<REDUCE_END;i+=gridDim.x*THREADS){float v=0;
+  if(BIAS&&i>=65792){const int c=i-65792;
+   for(int a=0;a<groups;++a)v+=reinterpret_cast<volatile float*>(p.partb)[((size_t)a*SOURCES+c/64)*64+c%64];
+   p.dbiasf[c]=v;
+  }else if(i<65536){
 #if B7_REDUCE_NATIVE
    int rk=i/8192,j=i%8192;
 #if B7_TRANSPOSE_PART
@@ -304,3 +341,8 @@ void b7_joint(__grid_constant__ const Params p){
  for(int i=blockIdx.x*THREADS+threadIdx.x;i<groups*RINGS*(SOURCES+2);i+=gridDim.x*THREADS)p.flags[i]=0;
  // Cooperative grid barrier has no software counters to reset.
 }
+extern "C" __global__ __launch_bounds__(256,2) __cluster_dims__(B7_HW_CLUSTER,1,1)
+void b7_joint(__grid_constant__ const Params p){b7_body<false>(p);}
+// AlphaFold 2 (_c1): the front's four constants on the recomputed projections / gates, and their column sums as the bias gradients.
+extern "C" __global__ __launch_bounds__(256,2) __cluster_dims__(B7_HW_CLUSTER,1,1)
+void b7_joint_c1(__grid_constant__ const Params p){b7_body<true>(p);}

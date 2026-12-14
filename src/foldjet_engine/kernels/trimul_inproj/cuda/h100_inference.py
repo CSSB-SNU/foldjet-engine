@@ -153,6 +153,19 @@ def unpack_trimul(config):
 
 
 def _select_config(x, weights, mask, direction, eps):
+    if len(weights) > 10:
+        # AlphaFold 2 (the four bias vectors): the _c1 instantiations exist for the table's own defaults only, and the pretuned cells rank
+        # the bias-free kernels, so the biased call takes the deterministic lookup -- no A/B, no candidate grid.
+        ent = K.lookup(
+            "sm_90a",
+            x.shape[-1],
+            weights[0].shape[0],
+            "b",
+            x.shape[1],
+            "incoming" if direction == 2 else "outgoing",
+            True,
+        )
+        return {**{f"k1_{i}": v for i, v in enumerate(ent["k1"])}, **{f"k3_{i}": v for i, v in enumerate(ent["k3"])}}
     grid = trimul_candidates(x.shape[-1], weights[0].shape[0], x.shape[1], direction)
     if x.shape[-1] == 128 and weights[0].shape[0] == 256 and x.shape[1] == 128 and direction == 0:
         # L128: 128-token CTAs cover 128 of the 132 SMs, versus 86 CTAs
@@ -178,8 +191,12 @@ def _select_config(x, weights, mask, direction, eps):
 
 
 def _run_inference(x, weights, mask, direction, eps, config, dest=None):
-    # weights: left, left gate, right, right gate, output gate, output, four LN affine tensors.
-    wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = weights
+    # weights: left, left gate, right, right gate, output gate, output, four LN affine tensors; AlphaFold 2 appends four fp32 bias
+    # vectors -- the front gate [2 ch] and projection [2 ch] in plane-channel order (left | right), then the output gate [cz] and the
+    # output projection [cz] (``TriangleMultiplicationAF2``; the _c1 K1 / K3 add them to the accumulators).
+    wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = weights[:10]
+    k1_bias = tuple(weights[10:12]) or None
+    k3_bias = tuple(weights[12:14]) or None
     # Batched samples (x [B, N, N, cz], B > 1): tokens b-major, the B samples stacked along the slow token axis (rows = B N) of one K1 / K3
     # launch each, planes [c, B N, N] so the contraction batches over c x B; the mask is a token mask [B N]. Needs N % 16 == 0 (no pad).
     bsz = x.shape[0]
@@ -237,6 +254,7 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
         cache = kk.plans(w)
         port_k3 = (
             PORT_K3
+            and k3_bias is None  # the port's folded K3 has no slot for AlphaFold 2's output biases
             and direction == 0
             and cz == 128
             and n >= PORT_K3_MIN_LENGTH
@@ -261,6 +279,7 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             token_mask=mask is not None and mask.ndim == 1,
             stats=xs,
             rows=None if bsz == 1 else rows,  # one sample: N rows, planes padded to Np
+            bias=k1_bias,
         )
         # [c, B N, N] -> [c B, N, N]: the samples join the channel planes in cuBLAS's batch dim (a view; B = 1 is the same shape as before)
         fold = lambda t: t.view(-1, npad, npad)
@@ -296,5 +315,6 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             eps=eps,
             cache=cache,
             rows=None if bsz == 1 else rows,
+            bias=k3_bias,
         )
         return out.unsqueeze(0) if bsz == 1 else out.view(x.shape)

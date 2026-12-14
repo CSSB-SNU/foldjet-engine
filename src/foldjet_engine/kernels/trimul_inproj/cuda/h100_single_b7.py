@@ -7,7 +7,7 @@ from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
 
 @T.device_cache
-def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters):
+def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters, bias=False):
     """The cubin of the joint B7 kernel for one configuration, its kernel handle (smem opt-in done) and the cooperative-launch occupancy
     check: once per process and configuration (the flags, the source and header hashing of ``T.compile`` and the occupancy query cost
     ~1 ms of host time per backward when repeated)."""
@@ -45,7 +45,7 @@ def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters
     ]
     out = T.compile(R / "joint.cu", flags)
     unit = T.load_unit(str(out), "joint")
-    k = unit.kernel("b7_joint")
+    k = unit.kernel("b7_joint_c1" if bias else "b7_joint")
     k.set_max_dynamic_smem(114688)
     assert clusters > 0 and (8 + consumers) % hwcluster == 0
     dd = unit.drv.d
@@ -77,9 +77,14 @@ class Plan:
         debug=None,
         consumers=10,
         rings=12,
+        bias=None,
     ):
+        """``bias`` (AlphaFold 2): the front's four constants as one [4 x 128] fp32 vector in the PACKED W1 row order (the same pack
+        the weights take); the kernel adds each row's constant to the recomputed preactivation and reduces the gradients' column sums
+        into ``dbiasf`` [4 x 128], which the caller unpacks."""
         self.d = d
         self.xn = xn
+        self.bias = bias
         self.hwcluster = 2
         self.multicast = 0
         self.rings = rings
@@ -88,7 +93,15 @@ class Plan:
         self.reuse_dp = 1
         self.count = clusters * (8 + self.consumers)
         self.k = _build(
-            bool(d.get("master_weights", False)), debug is not None, self.hwcluster, self.multicast, rings, consumers, mode, clusters
+            bool(d.get("master_weights", False)),
+            debug is not None,
+            self.hwcluster,
+            self.multicast,
+            rings,
+            consumers,
+            mode,
+            clusters,
+            bias is not None,
         )
         x = d["x"]
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the pair mask is [B n, n])
@@ -106,7 +119,12 @@ class Plan:
         self.ring = torch.empty((self.clusters, self.rings, 65536), device=x.device, dtype=torch.uint8)
         self.xring = debug
         self.flags = zeros((self.clusters, self.rings, 10), device=x.device, dtype=torch.int32)
+        # AlphaFold 2: one fp32 column-sum partial per (cluster, source rank) over the source's 64 packed W1 rows, reduced to [4, 128]
+        self.partb = None if bias is None else torch.empty((self.clusters, 8, 64), device=x.device)
+        self.dbiasf = None if bias is None else torch.empty(512, device=x.device)
         self.outputs = (self.dx, *self.dw.unbind(), self.dgam, self.dbeta)
+        if bias is not None:
+            self.outputs = (*self.outputs, self.dbiasf)
         self.bind(dl, dr, dg, dy, xn)
 
     def bind(self, dl, dr, dg, dy, xn=None):
@@ -152,6 +170,10 @@ class Plan:
                 self.ring,
                 self.xring,
                 self.flags,
+                # Params.biasf / partb / dbiasf (AlphaFold 2; null pointers on the bias-free call)
+                self.bias,
+                self.partb,
+                self.dbiasf,
             ]
         )
         self.inputs = (dl, dr, dg, dy, d["w1"], self.xn, wg)

@@ -407,6 +407,16 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   the weights or into LN_in's affine survives bf16 (see the class docstring). ``load_af2_fused`` takes the released
   ``[d_pair, 2 * d_hidden]`` matrices and exchanges the halves for the incoming direction (AlphaFold 2's ``kjc,kic->ijc``).
 
+### `cuda:h100_sm90`
+
+- **1** (2026-12-14, trimul-bias): first cuda backend. The H100 K1 / K3 and B1 / B7 carry the four vectors in their ``BIAS``
+  instantiations (name field ``_c1``): ``K1Params.bias_g`` / ``bias_p`` per plane channel and ``K3Params.bias_og`` / ``bias_o`` per
+  output channel are added to the fp32 wgmma accumulators before ``sigmoid(g) p m``, and the backward's two extra column sums (B1's
+  over the output preactivation gradients, B7's over the front's) ARE the bias gradients. A separate instantiation per kernel, so
+  every bias-free TriMul is unchanged byte for byte. d_pair = d_hidden = 128 (AlphaFold-Multimer's own width), bf16, inference and
+  training; the biased inference always takes the packaged K1 / K3, since neither the port's row-padded form nor its folded K3 has a
+  slot for a constant.
+
 ## TriangleMultiplicationRF3
 
 ### Unattributed notes

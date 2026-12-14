@@ -33,6 +33,13 @@
   tmn_k1_z##CZ##_h##CH##_f_t##BI##x##BJ##_s##NS##k##SK##_m##M##_l1_v0_x1(const __grid_constant__ tmn::K1ParamsQ p) {           \
     tmn::sm90::k1_body<tmn::K1Cfg<CZ, CH, true, BI, BJ, NS, SK>, (M) != 0, 1, false, true, 0, tmn::K1ParamsQ>(p);                                    \
   }
+// AlphaFold 2 bias variants (name field _c1): the same tile, the four per-channel constants added to the accumulators (K1Params.bias_g /
+// bias_p, K3Params.bias_og / bias_o).  Separate instantiations, so the bias-free kernels are byte for byte what they were.
+#define TMN_K1C(CZ, CH, BI, BJ, NS, SK, M, L)                                                                                        \
+  extern "C" __global__ void TMN_K1_LB(BI, BJ)                                                                                   \
+  tmn_k1_z##CZ##_h##CH##_b_t##BI##x##BJ##_s##NS##k##SK##_m##M##_l##L##_v0_c1(const __grid_constant__ tmn::K1ParamsQ p) {        \
+    tmn::sm90::k1_body<tmn::K1Cfg<CZ, CH, false, BI, BJ, NS, SK>, (M) != 0, TMN_K1_LNM_OF(L), false, false, TMN_K1_MT(M), tmn::K1ParamsQ, true>(p); \
+  }
 #define TMN_MODE_b 0
 #define TMN_MODE_f 1
 #define TMN_MODE_p 2
@@ -50,6 +57,12 @@
   extern "C" __global__ void TMN_K3_LB(BI, BJ)                                                                 \
   tmn_k3_z##CZ##_h##CH##_##ZC##_t##BI##x##BJ##_s##NS##a##NA##_l##L##_u(const __grid_constant__ tmn::K3Params p) {                \
     tmn::sm90::k3_body<tmn::K3Cfg<CZ, CH, TMN_MODE_##ZC, BI, BJ, NS, NA>, L, true>(p);                                             \
+  }
+
+#define TMN_K3C(CZ, CH, BI, BJ, NS, NA, L)                                                                                           \
+  extern "C" __global__ void TMN_K3_LB(BI, BJ)                                                                 \
+  tmn_k3_z##CZ##_h##CH##_b_t##BI##x##BJ##_s##NS##a##NA##_l##L##_c1(const __grid_constant__ tmn::K3Params p) {                    \
+    tmn::sm90::k3_body<tmn::K3Cfg<CZ, CH, TMN_MODE_b, BI, BJ, NS, NA>, L, false, true>(p);                                         \
   }
 
 #define TMN_K3W(CZ, CH, ZF, ZC, BI, BJ, NS, NA, L)                                                                                   \
@@ -123,6 +136,11 @@ TMN_K3_SET_BF16(128, 128, 2, 64, 4, 1)          // streamed ring variant
 TMN_K3_SET_BF16(128, 128, 1, 64, 8, 1)          // split-N
 TMN_K3_SET_F32(128, 128, 2, 64, 8, 1)
 TMN_K3_SET_F32(128, 128, 1, 64, 8, 1)
+// AlphaFold 2 bias variants (_c1) of the tiles the D128 table's defaults select: K1 (6, 32, 8, 2) l2 with and without a token mask, K3
+// (3, 64, 8, 1) for N <= 1536 and (2, 64, 8, 1) above.  The biased call takes the table default, not the pretuned cell, so these are all
+// it ever launches at this width.
+TMN_K1C(128, 128, 6, 32, 8, 2, 0, 2) TMN_K1C(128, 128, 6, 32, 8, 2, 1, 2)
+TMN_K3C(128, 128, 3, 64, 8, 1, 1) TMN_K3C(128, 128, 2, 64, 8, 1, 1)
 #elif TMN_CZ == 64 && TMN_CH == 256
 TMN_K1_SET_BF16(64, 256, 2, 64, 16, 1)          // 16 x 4 KB slots = the whole [1024 x 64] weight stream resident
 TMN_K1_SET_F32(64, 256, 2, 64, 16, 1)

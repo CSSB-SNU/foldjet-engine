@@ -214,17 +214,20 @@ def k1_shape(bi, bj):
     return ncwg, 128 * (ncwg + 1), (2 if ncwg == 1 else 1)
 
 
-def k1_smem(cz, ch, zf32, bi, bj, nslot, skch):
-    """== K1Cfg::SMEM (csrc/tmn_kernels.cuh)."""
+def k1_smem(cz, ch, zf32, bi, bj, nslot, skch, bias=False):
+    """== K1Cfg::SMEM (csrc/tmn_kernels.cuh), + the AlphaFold 2 staging area the ``_c1`` kernels read their two [2 c_hidden] fp32
+    constants from (past ::SMEM, so no existing offset moves and a bias-free launch asks for no extra byte)."""
     ncwg = k1_shape(bi, bj)[0]
     esz = 4 if zf32 else 2
     nkca = cz // (128 // esz)
     nbar = 2 + 2 * nslot
-    return nkca * bi * bj * 128 + nslot * skch * 8192 + ncwg * 8192 + 2 * cz * 4 + ((nbar * 8 + 127) // 128) * 128
+    base = nkca * bi * bj * 128 + nslot * skch * 8192 + ncwg * 8192 + 2 * cz * 4 + ((nbar * 8 + 127) // 128) * 128
+    return base + (4 * ch * 4 if bias else 0)
 
 
-def k3_smem(cz, ch, mode, bi, bj, nslot, nacc=1, packed=False):
-    """== K3Cfg::SMEM (mode 'b' | 'f' | 'p'; bool accepted: True = 'f')."""
+def k3_smem(cz, ch, mode, bi, bj, nslot, nacc=1, packed=False, bias=False):
+    """== K3Cfg::SMEM (mode 'b' | 'f' | 'p'; bool accepted: True = 'f'), + the AlphaFold 2 staging area the ``_c1`` kernels read
+    their two [c_z] fp32 output constants from (past ::SMEM; a bias-free launch asks for no extra byte)."""
     if isinstance(mode, bool):
         mode = "f" if mode else "b"
     esz = 4 if mode in ("f", "g") else 2  # g: fp32 tile (staging is sized in the tile dtype), bf16 update out
@@ -238,7 +241,10 @@ def k3_smem(cz, ch, mode, bi, bj, nslot, nacc=1, packed=False):
     ob = 16 * 64 * esz
     nbar = 2 * nkcz + 2 + 2 * nslot
     ncwg = 2 if bmt == 64 else bmt // 64  # consumer warpgroups (== K3Cfg::NCWG)
-    return (bmt // 64) * ch * 128 + nkcz * bmt * 128 + smem_w + 4 * ncwg * ob + (2 * cz + 2 * ch) * 4 + ((nbar * 8 + 127) // 128) * 128
+    base = (
+        (bmt // 64) * ch * 128 + nkcz * bmt * 128 + smem_w + 4 * ncwg * ob + (2 * cz + 2 * ch) * 4 + ((nbar * 8 + 127) // 128) * 128
+    )
+    return base + (2 * cz * 4 if bias else 0)
 
 
 def k3w_smem(cz, ch, mode, bi, bj, nslot, nacc=1):
@@ -261,8 +267,9 @@ def k3_is_wide(cfg):
     return len(cfg) > 4 and cfg[4] == "w"
 
 
-def k1_name(cz, ch, zf32, bi, bj, nslot, skch, mask, lnm, save, emitx=False):
-    return "tmn_k1_z%d_h%d_%s_t%dx%d_s%dk%d_m%d_l%d_v%d%s" % (
+def k1_name(cz, ch, zf32, bi, bj, nslot, skch, mask, lnm, save, emitx=False, bias=False):
+    """``bias``: the AlphaFold 2 variant (name field ``_c1``), which adds the projection / gate constants to the accumulators."""
+    return "tmn_k1_z%d_h%d_%s_t%dx%d_s%dk%d_m%d_l%d_v%d%s%s" % (
         cz,
         ch,
         "f" if zf32 else "b",
@@ -274,15 +281,18 @@ def k1_name(cz, ch, zf32, bi, bj, nslot, skch, mask, lnm, save, emitx=False):
         lnm,
         int(save),
         "_x1" if emitx else "",
+        "_c1" if bias else "",
     )
 
 
-def k3_name(cz, ch, mode, bi, bj, nslot, nacc, *rest):
-    """k3_name(cz, ch, mode, *cfg, lnm) for both K3 config shapes: (BI, BJ, NSLOT, NACC) -> tmn_k3_..., (BI, BJ, NSLOT, NACC, "w") -> tmn_k3w_..."""
+def k3_name(cz, ch, mode, bi, bj, nslot, nacc, *rest, bias=False):
+    """k3_name(cz, ch, mode, *cfg, lnm) for both K3 config shapes: (BI, BJ, NSLOT, NACC) -> tmn_k3_..., (BI, BJ, NSLOT, NACC, "w") -> tmn_k3w_...
+
+    ``bias``: the AlphaFold 2 variant (name field ``_c1``), which adds the output projection / output gate constants."""
     if isinstance(mode, bool):
         mode = "f" if mode else "b"
     assert len(rest) in (1, 2) and (len(rest) == 1 or rest[0] == "w"), "k3_name(cz, ch, mode, BI, BJ, NSLOT, NACC[, 'w'], lnm)"
-    return "tmn_k3%s_z%d_h%d_%s_t%dx%d_s%da%d_l%d" % (
+    return "tmn_k3%s_z%d_h%d_%s_t%dx%d_s%da%d_l%d%s" % (
         "w" if len(rest) == 2 else "",
         cz,
         ch,
@@ -292,6 +302,7 @@ def k3_name(cz, ch, mode, bi, bj, nslot, nacc, *rest):
         nslot,
         nacc,
         rest[-1],
+        "_c1" if bias else "",
     )
 
 
@@ -551,9 +562,10 @@ class Kernels:
         return zero_tm, maps
 
     @staticmethod
-    def _k1_weight_sig(w):
+    def _k1_weight_sig(w, bias=None):
         ws = tuple(t.data_ptr() for t in w["wq"]) if "wq" in w else (w["w1"].data_ptr(),)
-        return ws + (w["ln_in_w"].data_ptr(), w["ln_in_b"].data_ptr())
+        ws += (w["ln_in_w"].data_ptr(), w["ln_in_b"].data_ptr())
+        return ws if bias is None else ws + tuple(t.data_ptr() for t in bias)
 
     def k1(
         self,
@@ -577,6 +589,7 @@ class Kernels:
         grid_limit=0,
         token_mask=False,
         rows=None,
+        bias=None,
     ):
         """z [N, N, cz] contiguous (bf16 or fp32); mask None or fp32 [N, N] contiguous; w = packed weights (ops.pack_weights); ab = planes
         [2 ch, Np, Np] bf16 (fully written incl. zero pads).  transpose=True reads z (and mask) with the token axes swapped: the planes then hold
@@ -584,8 +597,15 @@ class Kernels:
         bf16(LN_in(z)) in z's own layout (the _x1 kernels) for a mode-p K3.  token_mask=True: mask is a bool / uint8 TOKEN mask [N] and K1
         applies m[i] & m[j] itself (K1Params.pad1 = 1), so no [N, N] pair mask is built.
         rows (MiniWorld batched samples): B N for B samples stacked b-major -- z [B N, N, cz], planes [2 ch, B N, N] (Np == N), a token mask
-        [B N] or a pair mask [B N, N]; None = N (one sample)."""
+        [B N] or a pair mask [B N, N]; None = N (one sample).
+        bias (AlphaFold 2): ``(gate, projection)`` fp32 [2 ch] constants per plane channel, which the ``_c1`` instantiation adds to the
+        accumulators before sigmoid(g) p m; None = the bias-free kernel."""
         rows = N if rows is None else int(rows)
+        if bias is not None and (
+            len(bias) != 2
+            or any(t.dtype != torch.float32 or not t.is_contiguous() or t.numel() != 2 * ch for t in bias)
+        ):
+            raise ValueError("K1 bias needs two contiguous fp32 [2 ch] vectors (gate, projection)")
         if rows != N and (Np != N or transpose or rows % N):
             raise ValueError("batched K1 needs unpadded planes (Np == N), no transpose and rows = B N")
         zf32 = z.dtype == torch.float32
@@ -609,6 +629,7 @@ class Kernels:
             lnm,
             stats is not None,
             xz is not None,
+            bias=bias is not None,
         ) not in self.kernel_names(cz, ch):
             mask = mask.to(torch.float32)
             mcode = 1  # no native-mask instantiation of this configuration: the fp32 contract (one cast pass)
@@ -624,6 +645,7 @@ class Kernels:
             lnm,
             stats is not None,
             xz is not None,
+            bias=bias is not None,
         )
         # w["wq"] = (W_l, W_lg, W_r, W_rg), row-major bf16 [ch, cz]: K1 reads them in place (K1ParamsQ.tm_wq, pad0 = 1) and no
         # packed w1 exists; otherwise w["w1"] is the host-packed [4 ch, cz] block-interleaved matrix.
@@ -634,7 +656,7 @@ class Kernels:
         )  # every scalar baked into the plan is part of its key (N, Np, transpose -> mask strides / vec, eps, weight mode, rows);
         # pointers / maps / the weight set are re-patched per call below
         if ent is None:
-            smem = k1_smem(cz, ch, zf32, bi, bj, nslot, skch)
+            smem = k1_smem(cz, ch, zf32, bi, bj, nslot, skch, bias=bias is not None)
             k = self.kernel(cz, ch, name, smem)
             tiles_i, tiles_j = -(-(Np if rows == N else rows) // bi), -(-Np // bj)
             num_tiles = tiles_i * tiles_j
@@ -665,6 +687,10 @@ class Kernels:
                     int(wmode),
                     int(bool(token_mask)),
                     int(0 if rows == N else rows),  # K1Params.rows (batched samples; 0 = one sample)
+                    # K1Params.bias_g / bias_p (AlphaFold 2, the _c1 kernels): in the padding after rows / stats_t, so sizeof stays 512 and
+                    # a bias-free call packs two null pointers
+                    None,
+                    None,
                     *tm_wq,
                 ]
             )
@@ -693,15 +719,19 @@ class Kernels:
             ]  # + last-patched (z map, mask ptr, ab ptr, stats ptr, xz ptr, weight signature), block
             cache[plan_key] = ent
         pack, k, grid, smem, block = ent[0], ent[1], ent[2], ent[3], ent[10]
-        wsig = self._k1_weight_sig(w)
+        # the bias pointers join the weight signature: a biased plan is built with two null pointers, so its first call always re-points
+        wsig = self._k1_weight_sig(w, bias)
         if ent[9] != wsig:  # another weight set through the same cache (one cache serving every layer): re-point the weight
             # stream(s) and the LN_in affine
             tm_w, tm_wq = self._k1_weight_maps(cache, w, cz, ch, L.TensorMap(b"\0" * 128))
             pack.set_tensor_map(0, tm_w, field=1)
             for q, tm in enumerate(tm_wq):
-                pack.set_tensor_map(0, tm, field=22 + q)
+                pack.set_tensor_map(0, tm, field=24 + q)  # 22 / 23: the AlphaFold 2 bias pointers
             pack.set_ptr(0, w["ln_in_w"].data_ptr(), field=4)
             pack.set_ptr(0, w["ln_in_b"].data_ptr(), field=5)
+            if bias is not None:
+                pack.set_ptr(0, bias[0].data_ptr(), field=22)
+                pack.set_ptr(0, bias[1].data_ptr(), field=23)
             ent[9] = wsig
         s_fast, s_slow = cz * esz, N * cz * esz
         if transpose:
@@ -786,12 +816,19 @@ class Kernels:
         prenorm=True,
         stats=None,
         rows=None,
+        bias=None,
     ):
         """x = contraction planes [ch, Np, Np] bf16 contiguous (Np % 8 == 0); z = the gate operand rows [N, N, cz] contiguous: the bf16 or fp32 pair
         tensor itself (modes b / f: LN_in applied here; out has z's dtype), or bf16(LN_in(z)) rows from K1's _x1 kernel with zres = the fp32 pair
         tensor (mode p: fp32 residual + fp32 out; prenorm=False = mode c: z holds a bf16 cast of zres and LN_in is applied here).
-        rows (MiniWorld batched samples): B N for B samples stacked b-major -- x [ch, B N, N] (Np == N), z / out [B N, N, cz]; None = N."""
+        rows (MiniWorld batched samples): B N for B samples stacked b-major -- x [ch, B N, N] (Np == N), z / out [B N, N, cz]; None = N.
+        bias (AlphaFold 2): ``(output gate, output projection)`` fp32 [cz] constants, which the ``_c1`` instantiation adds to the
+        accumulators before sigmoid(g) p; None = the bias-free kernel."""
         rows = N if rows is None else int(rows)
+        if bias is not None and (
+            len(bias) != 2 or any(t.dtype != torch.float32 or not t.is_contiguous() or t.numel() != cz for t in bias)
+        ):
+            raise ValueError("K3 bias needs two contiguous fp32 [cz] vectors (output gate, output projection)")
         mode = (
             ("g" if out.dtype == torch.bfloat16 else "f")
             if z.dtype == torch.float32
@@ -806,7 +843,7 @@ class Kernels:
         ent_tt = TILE_TABLE[(self.arch, cz, ch, "b" if mode == "b" else "f")]
         cfg = _k3cfg(cfg or ent_tt["k3"])
         bi, bj, nslot, nacc = cfg[:4]
-        name = k3_name(cz, ch, mode, *cfg, lnm)
+        name = k3_name(cz, ch, mode, *cfg, lnm, bias=bias is not None)
         upd = False
         if not residual and not k3_is_wide(
             cfg
@@ -825,7 +862,7 @@ class Kernels:
             smem = (
                 k3w_smem(cz, ch, mode, bi, bj, nslot, nacc)
                 if k3_is_wide(cfg)
-                else k3_smem(cz, ch, mode, bi, bj, nslot, nacc, packed=self.packed_ring(cz, ch))
+                else k3_smem(cz, ch, mode, bi, bj, nslot, nacc, packed=self.packed_ring(cz, ch), bias=bias is not None)
             )
             k = self.kernel(cz, ch, name, smem)
             tiles_i, tiles_j = -(-rows // bi), -(-N // bj)
@@ -866,6 +903,9 @@ class Kernels:
                     float(eps),
                     0,
                     int(0 if rows == N else rows),  # K3Params.rows (batched samples; 0 = one sample)
+                    # fields 22 / 23: K3Params.bias_og / bias_o (AlphaFold 2, the _c1 kernels) in the padding after rows -- sizeof stays 768
+                    None,
+                    None,
                 ]
             )  # field 12: K1-saved LN_in statistics (experiment)
             pack = L.ArgPack([st])
@@ -890,7 +930,10 @@ class Kernels:
             ]  # + last-patched (z map, x map, residual flag, prof ptr, weight signature, out map)
             cache[("tmn.k3", name, N, Np, float(eps), rows)] = ent
         pack, k, grid, smem = ent[0], ent[1], ent[2], ent[3]
-        wsig = tuple(w[n].data_ptr() for n in ("wg", "wo", "ln_in_w", "ln_in_b", "ln_out_w", "ln_out_b"))
+        # the bias pointers join the weight signature: a biased plan is built with two null pointers, so its first call always re-points
+        wsig = tuple(w[n].data_ptr() for n in ("wg", "wo", "ln_in_w", "ln_in_b", "ln_out_w", "ln_out_b")) + (
+            () if bias is None else tuple(t.data_ptr() for t in bias)
+        )
         if ent[8] != wsig:  # another weight set through the same cache: re-point W_og / W_o streams and the four LN affines
             tm_wg = self.tmap(cache, ("wg", cz), w["wg"], [64, 32], [cz, cz], [cz * 2], "128B", "256B")
             tm_wo = self.tmap(
@@ -905,8 +948,11 @@ class Kernels:
             )
             pack.set_tensor_map(0, tm_wg, field=2)
             pack.set_tensor_map(0, tm_wo, field=3)
-            for f, p in zip((5, 6, 7, 8), wsig[2:]):
+            for f, p in zip((5, 6, 7, 8), wsig[2:6]):
                 pack.set_ptr(0, p, field=f)
+            if bias is not None:
+                pack.set_ptr(0, bias[0].data_ptr(), field=22)
+                pack.set_ptr(0, bias[1].data_ptr(), field=23)
             ent[8] = wsig
         tm_z = self.tmap(
             cache,

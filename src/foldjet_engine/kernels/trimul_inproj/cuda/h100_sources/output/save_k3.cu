@@ -135,7 +135,9 @@ TMN_DEVI void emit_ln(const uint32_t (&f)[KS][4],const CUtensorMap* map,
  }
 #endif
 }
-template <class G, int LNM, bool UPD = false>
+// BIAS: AlphaFold 2's output projection / gate constants (K3Params.bias_o / bias_og) on the fp32 accumulators; a separate
+// instantiation, so the bias-free save-K3 is unchanged.
+template <class G, int LNM, bool UPD = false, bool BIAS = false>
 TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
   const K3Params& p=tp.base;
   const int NI = tp.rows > 0 ? tp.rows : p.N;           // batched samples: B N rows of i
@@ -419,10 +421,14 @@ TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
 #pragma unroll
         for (int r=0;r<2;++r) {
           const int jr=jw+16*wiw+gq+8*r, c=BN*(b0+h)+8*j+q2;
-          const float p0=math::round_bf16(accP[4*j+2*r]);
-          const float p1=math::round_bf16(accP[4*j+2*r+1]);
-          const float g0=math::sigmoid(math::round_bf16(accG[4*j+2*r]));
-          const float g1=math::sigmoid(math::round_bf16(accG[4*j+2*r+1]));
+          // BIAS (AlphaFold 2): the output projection / gate constants of channels c, c + 1 on the fp32 accumulators, before the
+          // bf16 rounding the saved planes carry (the backward recomputes the same statement).
+          const float bo0=BIAS?__ldg(p.bias_o+c):0.f, bo1=BIAS?__ldg(p.bias_o+c+1):0.f;
+          const float bg0=BIAS?__ldg(p.bias_og+c):0.f, bg1=BIAS?__ldg(p.bias_og+c+1):0.f;
+          const float p0=math::round_bf16(BIAS?accP[4*j+2*r]+bo0:accP[4*j+2*r]);
+          const float p1=math::round_bf16(BIAS?accP[4*j+2*r+1]+bo1:accP[4*j+2*r+1]);
+          const float g0=math::sigmoid(math::round_bf16(BIAS?accG[4*j+2*r]+bg0:accG[4*j+2*r]));
+          const float g1=math::sigmoid(math::round_bf16(BIAS?accG[4*j+2*r+1]+bg1:accG[4*j+2*r+1]));
 #if MW_SAVE_PG
 #if MW_PG_METHOD==0
           pp[j>>1][2*(j&1)+r]=pack_bf16(p0,p1);gg[j>>1][2*(j&1)+r]=pack_bf16(g0,g1);
@@ -582,3 +588,6 @@ TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
 }}}
 extern "C" __global__ __launch_bounds__(384,1)
 void save_k3(__grid_constant__ const tmn::sm90::RecomputeParams p){tmn::sm90::infer_k3_body<tmn::sm90::Cfg,1>(p);}
+// AlphaFold 2 (_c1): the same kernel with the two output constants on the accumulators.
+extern "C" __global__ __launch_bounds__(384,1)
+void save_k3_c1(__grid_constant__ const tmn::sm90::RecomputeParams p){tmn::sm90::infer_k3_body<tmn::sm90::Cfg,1,false,true>(p);}

@@ -175,6 +175,10 @@ def _h100(cells):
         for n in sorted(m.lengths):
             cfg = sel[str(n) if str(n) in sel else str(_bucket(n))]
             yield _call(h100_native.kernel, "k1", 128, tuple(cfg["k1"]), True, True, 128)
+            # AlphaFold 2 (TriangleMultiplicationAF2): the biased K1 is its own cubin (the template argument is in the generated
+            # source). The biased save-K3, B1 / reduce and B7 are extra kernels of the cubins above, so those builds already carry
+            # them, and the biased packaged K1 / K3 are extra instantiations of the (128, 128) inference unit.
+            yield _call(h100_native.kernel, "k1", 128, tuple(cfg["k1"]), True, True, 128, True)
             yield _call(h100_single_output.k3_build, tuple(cfg["k3"]))
             for master in sorted(m.masters):
                 b7 = cfg["b7"]  # planned through the per-process cached build, undecorated like every device-cached loader

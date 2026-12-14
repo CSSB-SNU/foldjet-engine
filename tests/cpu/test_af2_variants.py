@@ -48,7 +48,8 @@ def test_af2_trimul_carries_the_four_bias_vectors() -> None:
     # projection / output_projection biases start at 0, the two gates at 1 (AlphaFold 2's bias_init=1.)
     assert torch.equal(m.to_left.bias, torch.zeros(128)) and torch.equal(m.to_out.bias, torch.zeros(128))
     assert torch.equal(m.to_left_gate.bias, torch.ones(128)) and torch.equal(m.to_gate.bias, torch.ones(128))
-    assert m.backends == ("pytorch",)  # no engine kernel carries them
+    # the H100 K1 / K3 and B1 / B7 carry them in their _c1 instantiations (d_pair = d_hidden = 128)
+    assert m.backends == ("pytorch", "cuda")
 
 
 def test_the_bias_free_trimul_is_unchanged() -> None:

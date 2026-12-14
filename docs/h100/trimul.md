@@ -78,29 +78,87 @@ cotangent on every padded entry, so no input or parameter gradient sees one. The
 the real pair, zero-extended. The cost is that length's area (L 210 and L 215 both run L 256: 1.49x / 1.42x the pair area, and the
 contraction's own `L^3` term 1.81x / 1.69x).
 
-### AlphaFold 2's four bias vectors: what a kernel would need (open, 2026-12-14)
+### AlphaFold 2's four bias vectors: the `_c1` kernels (D128, 2026-12-14)
 
-`TriangleMultiplicationAF2` is `pytorch` only because no TriMul kernel of any card carries a per-channel constant on the four
-projections (`projection/bias` and `gate/bias`, each `[2 * d_hidden]`, `output_projection/bias` and `gating_linear/bias`, each
-`[d_pair]`). No fold reaches them: the biases sit inside `sigmoid(...)` and inside the gated product, and the only exact
-weight-space fold uses `sum_c zhat_c = 0` (`W' = W + b v^T`, `v_c = 1 / (gamma_c sum_c beta_c / gamma_c)`), whose rank-one term is
-about 10x the weight it corrects, so bf16 loses about 7 bits to the cancellation.
+AlphaFold 2 carries a bias on every linear layer of the update: `projection/bias` and `gate/bias`, each `[2 * d_hidden]`, and
+`output_projection/bias` and `gating_linear/bias`, each `[d_pair]`. No fold reaches them: they sit inside `sigmoid(...)` and inside
+the gated product, and the only exact weight-space fold uses `sum_c zhat_c = 0` (`W' = W + b v^T`,
+`v_c = 1 / (gamma_c sum_c beta_c / gamma_c)`), whose rank-one term is about 10x the weight it corrects, so bf16 loses about 7 bits to
+the cancellation. So the vectors are **in the kernels**, at d_pair = d_hidden = 128 -- AlphaFold-Multimer's own width.
 
-What it costs: measured on an H100 at the binder-design shape (L 215, d_pair = d_hidden = 128, one sample, CUDA-graph replay of the
-module), a bias-free `TriangleMultiplication` is 0.069 ms forward and 0.439 ms forward+backward where the reference statements of
-the biased class are 0.570 / 2.360 ms. Over an evoformer iteration's pair ops that is the whole win: 3.13 ms against 6.98 ms
-forward+backward, i.e. 1.74x against 0.78x of AlphaFold-Multimer's own bf16 XLA.
+**The contract.** Four fp32 vectors, nullable, in the parameter blocks' alignment padding, so `sizeof` does not move (K1Params 512,
+K3Params 768) and every caller that leaves them out packs null pointers:
 
-Where the slots are, if it is taken up:
+- `K1Params.bias_g` / `bias_p`, `[2 C_H]` fp32 **per plane channel** (`[0, C_H)` the left plane, `[C_H, 2 C_H)` the right -- the
+  order both the host-packed and the in-place weight streams give the blocks, since block `b` covers plane channels `CPB b ..`).
+- `K3Params.bias_og` / `bias_o`, `[C_Z]` fp32 per output channel.
+- B7 reads the front's four as ONE `[4 C_H]` vector in the **packed W1 row order** (`_h100_pack._pack_blocks`: a 64-row block is 32
+  gate rows then the 32 projection rows of the same channels), because its sources read the packed matrix row-wise; the host builds it
+  with the same pack the weights take (`h100_single.af2_bias_forms`) and unpacks the gradient with `af2_unpack_front_bias`.
 
-- **B200-style port** (D256 / D384 / D512, so not AlphaFold 2's width, but the cheapest place to prove it): the epilogue already
-  adds a per-output-channel fp32 constant, `vec[D + n] = sum_c W_nc beta_c` and `vec[3 D + n]` for the gate, written by
-  `b200_sources/wide_aux.cu` `fold_prep_kernel`. A projection bias is `vec[D + n] += b_n` in the glue (`_h100_pack.fold_into`) --
-  no kernel change at all for the forward. The backward needs `db = sum_t dp_t` over the preactivation gradients `contract_gp_*`
-  already materialises, one column-sum (`lnpart_sum_kernel` is that reduction).
-- **Packaged K1 / K3** (D64 / D128, which is AlphaFold 2's): no slot. K1 applies LN_in in registers and goes straight into the
-  wgmma gate epilogue (`inference/tmn_kernels.cuh`, `math::gate(g, p, m)`), so a bias means two per-channel vectors loaded into the
-  epilogue's registers; K3 the same for `b_o` / `b_og`; and the training B1 / B7 need the four column sums.
+**Where the constant lands.** On the fp32 wgmma accumulator, before the gate -- so the engine rounds once where AlphaFold 2 rounds the
+linear's output to bf16 first. The lane -> channel map is the wgmma n layout and nothing else: in K1's epilogue this lane's channels of
+block `b` are `CPB b + 8 q + 2 (lane & 3) + {0, 1}` (`q < BW/16` the block's gate columns, `q + BW/16` the projection columns of the
+same channel); in K3's `stage` they are `BN (b0 + h) + 8 j + 2 (lane & 3) + {0, 1}`; in B1 element `j` sits at `wi 64 + cc(j)`, the
+same expression its dG / dP stores already use; in B7's `pair_glu`, at `8 (2 q + (j >> 1)) + 2 (lane & 3) + {0, 1}` of the source
+rank's 64 packed rows (`+ 32` for the projection half).
+
+**The gradients come free.** `db = sum_t dp_t` over the preactivation gradient, which both backward kernels already materialise:
+
+- B1 (`single_output/kernel.cu`): the column sums of the staged dG / dP planes -- the same bf16 bytes `dW_og` / `dW_o` contract --
+  two threads per column, 32 of the tile's 64 rows each, into the per-CTA partial (which grows 33024 -> 33280 floats, hence a
+  `single_reduce_c1` of its own).
+- B7 (`single_b7/joint.cu`): `pair_glu` accumulates the 8 gate and 8 projection columns a lane ever holds, and after the tile loop
+  the warpgroup reduces them by column **in a fixed thread order** through the CTA's spent weight tile (no shared atomics, so the sum
+  is the same every run) into `partb`; the cooperative grid reduction then sums over the clusters into `dbiasf [4 C_H]`.
+
+**Separate instantiations, never a runtime flag.** `BIAS` is a template parameter of `k1_body`, `k3_body`, `infer_k3_body`, B1's
+`body` and B7's `b7_body`, and the biased members carry the name field `_c1` (`tmn_k1_..._c1`, `tmn_k3_..._c1`, `save_k3_c1`,
+`single_b1_c1`, `single_output_c1`, `single_reduce_c1`, `b7_joint_c1`). The bias-free kernels keep their instruction stream byte for
+byte, and a bias of exactly zero reproduces their output and every gradient bit for bit (checked on the GPU).
+
+**Routes.** `integrations/trimul_h100.af2_route`: `infer` (packaged K1 / K3), `train` (native K1 + contraction + save-K3 forward; B1 +
+contractions + B7 backward) and `train_padded` at a length that is not a multiple of 128, exactly as the bias-free call. The biased
+inference always takes the **packaged** K1 / K3: neither the port's any-L row-padded form (`ROWPAD_FROM`, D64 / D128 from L768 /
+L1000) nor its folded K3 has a slot for a per-channel constant, so above those lengths this costs the packaged path's speed, not a
+route. The B200-style port is untouched -- its epilogue already adds `vec[D + n] = sum_c W_nc beta_c` and a projection bias would be
+`vec[D + n] += b_n` in `_h100_pack.fold_into`, but its widths (D256 / D384 / D512) are not AlphaFold 2's, and its backward would still
+need the `sum_t dp_t` reduction `lnpart_sum_kernel` is.
+
+The biased tiles exist for the table's own defaults at (128, 128): K1 `(6, 32, 8, 2)` l2 with and without a token mask, K3
+`(3, 64, 8, 1)` (N <= 1536) and `(2, 64, 8, 1)`. A biased call therefore takes the deterministic `lookup`, not the pretuned cell --
+those cells ranked the bias-free kernels. (Measured: that choice costs nothing. The bias-free module runs 0.0692 ms at L215 through
+the pretuned `choose` and 0.0691 ms pinned to the same table default, so the whole gap below is the constants, not the tile.)
+
+**What the constants cost, and where they are read from.** First written as one `__ldg` per value per weight block, the bias cost
+24 % of the K1 + K3 forward (L215 0.0859 vs the bias-free 0.0691 ms). K1, K3 and B1 now stage their vectors in shared memory once per
+CTA, **past** the configuration's own `::SMEM` -- the host adds the bytes for a `_c1` launch and for nothing else (`k1_smem` /
+`k3_smem` / `h100_single_output.SMEM_BIAS`), so no existing offset moves, no bias-free launch asks for a byte more, and the arithmetic
+is unchanged (the accuracy table below is identical before and after). That leaves:
+
+| L | TriMul (graph) | forward | forward + backward |
+|---|---|---|---|
+| 215 | AlphaFold 2 bias (`_c1`) | 0.0733 ms | 0.472 ms |
+| 215 | bias-free kernel, same shape | 0.0693 ms (+5.8 %) | 0.435 ms (+8.6 %) |
+| 215 | the class's own bf16 statements | 0.568 ms | 2.360 ms |
+| 256 | AlphaFold 2 bias (`_c1`) | 0.0822 ms | 0.380 ms |
+| 256 | bias-free kernel, same shape | 0.0767 ms (+7.2 %) | 0.343 ms (+10.8 %) |
+
+**Against AlphaFold-Multimer's own jitted XLA at bf16** (what BindCraft runs; CUDA-graph replay against jit, one sample, one
+evoformer iteration's pair operations = 2 TriMul + 2 TriAttn + 1 Transition, the transition still the pytorch reference):
+
+| | AF2 / XLA bf16 | engine before (TriMul = reference) | engine with the bias kernels |
+|---|---|---|---|
+| L215 forward | 2.123 ms | 1.597 ms (1.32x) | **0.605 ms (3.51x)** |
+| L215 forward + backward | 5.460 ms | 6.975 ms (0.78x) | **3.198 ms (1.71x)** |
+| L256 forward | 2.143 ms | - | **0.615 ms (3.49x)** |
+| L256 forward + backward | 5.984 ms | - | **3.135 ms (1.91x)** |
+
+The triangle multiplication alone at L215 goes 0.412 -> 0.0733 ms forward (5.6x XLA) and 1.061 -> 0.472 ms forward+backward (2.25x).
+
+**Accuracy** with the RELEASED AlphaFold-Multimer v3 parameters against an fp64 gold, both directions, L256 (`train`) and L215
+(`train_padded`): the forward and every gradient -- the input, the six weights, the four LayerNorm affine tensors and the six biases --
+land at rms 0.0026-0.0091, closer to fp64 than the class's own bf16 pytorch statements (0.0031-0.0133) on nearly every quantity.
 
 The `(pair.shape[-1] > 128 and pair.shape[1] > 1024)` line of `_serves_one` is **not** a cap on D256 training: `_serves_one` returns
 through `_b200style_serves` before reaching it at D256 / D384 / D512, so those widths train at every multiple of 128 up to

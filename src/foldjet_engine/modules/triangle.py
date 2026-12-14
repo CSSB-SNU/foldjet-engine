@@ -1931,14 +1931,16 @@ class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
     **Direction.** AlphaFold 2's incoming equation is ``kjc,kic->ijc`` = ``sum_k left_kj right_ki``, i.e. the engine's
     ``sum_k left_ki right_kj`` with the two halves EXCHANGED. ``load_af2_fused`` swaps them for ``outgoing=False``.
 
-    **Backends.** ``pytorch`` only. The four bias vectors have no slot in any engine TriMul kernel: the H100 packaged K1 / K3
-    (``kernels/trimul_inproj/cuda/h100_sources/inference/tmn_kernels.cuh``) apply LN_in in registers and go straight into the wgmma gate
-    epilogue with no per-channel constant, the B200-style port carries one (``fold_prep_kernel``'s ``vec[D + n] = sum_c W_nc beta_c``,
-    which a projection bias would simply be added to) but serves d_pair 256 / 384 / 512 only and its backward has no ``sum_t dp_t``
-    reduction, and the Triton pipeline, cuEquivariance's ``triangle_multiplicative_update`` and the shared core's TriMul provider all take
-    bias-free weights. A bias cannot be folded into the weights or into LN_in's affine: the only exact fold uses ``sum_c zhat_c = 0``
-    (``W' = W + b v^T``, ``v_c = 1 / (gamma_c sum_c beta_c / gamma_c)``) and that rank-one term is ~10x the weight it corrects, so in bf16
-    it cancels away ~7 bits. Until a kernel carries the vectors this class is the reference.
+    **Backends.** ``"cuda"``: the H100 K1 / K3 and B1 / B7 carry the four vectors themselves, in their ``BIAS`` instantiations -- the
+    packaged K1 / K3 ``_c1`` kernels for inference (``kernels/trimul_inproj/cuda/h100_sources/inference/tmn_kernels.cuh``:
+    ``K1Params.bias_g`` / ``bias_p`` per plane channel, ``K3Params.bias_og`` / ``bias_o`` per output channel, added to the fp32 wgmma
+    accumulators before ``sigmoid(g) p m``), and for training the native K1, the save-K3, the fused B1 and the streamed B7, which also
+    reduce the four column sums the bias gradients are. A separate instantiation per kernel, so the bias-free TriMul is unchanged, byte
+    for byte. d_pair = d_hidden = 128 (AlphaFold-Multimer's own width), bf16, sm_90a; ``kernels/integrations/trimul_h100.af2_route``.
+    No fold reaches the vectors: they sit inside ``sigmoid(...)`` and inside the gated product, and the only exact weight-space fold uses
+    ``sum_c zhat_c = 0`` (``W' = W + b v^T``, ``v_c = 1 / (gamma_c sum_c beta_c / gamma_c)``), whose rank-one term is ~10x the weight it
+    corrects, so in bf16 it cancels away ~7 bits. The Triton pipeline, cuEquivariance's ``triangle_multiplicative_update`` and the shared
+    core's TriMul provider take bias-free weights, so they do not serve this class.
 
     Parameters as :class:`TriangleMultiplication`.
     """
@@ -1946,7 +1948,21 @@ class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     projection_biases = True
-    backends = ("pytorch",)
+    backends = ("pytorch", "cuda")
+    # history: docs/version_history/modules.triangle.md
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+
+    def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:
+        from foldjet_engine.kernels.integrations import trimul_h100
+
+        return trimul_h100.af2_route(self, pair, mask, dropout_p)[1]
+
+    def _forward_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> torch.Tensor:
+        from foldjet_engine.kernels.integrations import trimul_h100
+
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return pair
+        return trimul_h100.af2_forward(self, pair, mask, dropout_p)
 
     @torch.no_grad()
     def load_af2_fused(

@@ -6,6 +6,8 @@ from foldjet_engine.kernels._device import num_sms
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
 SMEM = 230400  # 181248 + the second (prefetched) input set 49152
+#: the AlphaFold 2 (_c1) members stage their two [128] fp32 constants past the kernel's own shared memory
+SMEM_BIAS = SMEM + 1024
 
 
 @T.device_cache
@@ -27,16 +29,28 @@ def build(debug=False, master=False, extra=()):
     ]
     path = T.compile(T.SOURCES / "single_output/kernel.cu", flags)
     u = T.load_unit(str(path), "single_output")
-    ks = {name: u.kernel("single_" + name) for name in ("output", "b1", "reduce")}
+    # the _c1 members are AlphaFold 2's: the gating-linear / output-projection constants on the recomputed preactivations and the two
+    # column sums their gradients are (``PART_BIAS`` = a longer per-CTA partial, so the reduction has its own member too)
+    ks = {name: u.kernel("single_" + name) for name in ("output", "b1", "reduce", "output_c1", "b1_c1", "reduce_c1")}
     for name in ("output", "b1"):
         ks[name].set_max_dynamic_smem(SMEM)
+    for name in ("output_c1", "b1_c1"):
+        ks[name].set_max_dynamic_smem(SMEM_BIAS)
     return ks, path
 
 
+#: Per-CTA partial of the B1 kernel: dW_og, dW_o, dgamma_out, dbeta_out; the AlphaFold 2 member appends db_og and db_o
+#: (``PART_PLAIN`` / ``PART_BIAS`` of ``single_output/kernel.cu``).
+PARTIAL, PARTIAL_BIAS = 33024, 33280
+
+
 class Plan:
-    def __init__(self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False):
+    def __init__(self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False, bias=None):
+        """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants; the kernel adds them to the recomputed
+        preactivations and reduces their gradients' column sums into ``dbias_og`` / ``dbias_o``."""
         self.ks, self.path = build(debug, master)
         self.count = count
+        self.bias = bias
         n = x.shape[1]
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the kernels read row s n + j of ds [B n, 128])
         self.y = torch.empty_like(x)
@@ -46,7 +60,9 @@ class Plan:
         self.dwp = torch.empty_like(wp, dtype=torch.float32 if master else wp.dtype)
         self.dgamma = torch.empty_like(gamma)
         self.dbeta = torch.empty_like(beta)
-        self.partial = torch.empty((count, 33024), device=x.device, dtype=torch.float32)
+        self.dbias_og = None if bias is None else torch.empty_like(bias[0])
+        self.dbias_o = None if bias is None else torch.empty_like(bias[1])
+        self.partial = torch.empty((count, PARTIAL if bias is None else PARTIAL_BIAS), device=x.device, dtype=torch.float32)
         U = T._launch_module()
 
         def tm(t, box, dims, stride):
@@ -77,22 +93,35 @@ class Plan:
                 self.partial,
                 m,
                 n,
+                # Params.bias_og / bias_o / dbias_og / dbias_o (AlphaFold 2; null pointers on the bias-free call)
+                None if bias is None else bias[0],
+                None if bias is None else bias[1],
+                self.dbias_og,
+                self.dbias_o,
             ]
         )
         self.inputs = (x, xn, tri, wp, wg, gamma, beta, ds, dy)
 
+    def _n(self, name):
+        return name + "_c1" if self.bias is not None else name
+
     def forward(self):
-        self.ks["output"].launch((self.count, 1, 1), (256, 1, 1), [self.params], SMEM)
+        smem = SMEM if self.bias is None else SMEM_BIAS
+        self.ks[self._n("output")].launch((self.count, 1, 1), (256, 1, 1), [self.params], smem)
         return self.y
 
     def backward(self):
-        self.ks["b1"].launch((self.count, 1, 1), (256, 1, 1), [self.params], SMEM)
-        self.ks["reduce"].launch((129, 1, 1), (256, 1, 1), [self.params, self.count], 0)
-        return self.dg, self.dwg, self.dt, self.dgamma, self.dbeta, self.dwp
+        part = PARTIAL if self.bias is None else PARTIAL_BIAS
+        smem = SMEM if self.bias is None else SMEM_BIAS
+        self.ks[self._n("b1")].launch((self.count, 1, 1), (256, 1, 1), [self.params], smem)
+        self.ks[self._n("reduce")].launch(((part + 255) // 256, 1, 1), (256, 1, 1), [self.params, self.count], 0)
+        if self.bias is None:
+            return self.dg, self.dwg, self.dt, self.dgamma, self.dbeta, self.dwp
+        return self.dg, self.dwg, self.dt, self.dgamma, self.dbeta, self.dwp, self.dbias_og, self.dbias_o
 
 
 @T.device_cache
-def k3_build(cfg=(2, 64, 4, 1)):
+def k3_build(cfg=(2, 64, 4, 1), bias=False):
     bi, bj, slots, acc = cfg
     defs = dict(
         MW_HIDDEN=128,
@@ -123,19 +152,20 @@ def k3_build(cfg=(2, 64, 4, 1)):
         "-I" + str(T.ANTHROPIC_V5),
     ] + ["-D%s=%s" % v for v in defs.items()]
     path = T.compile(T.SOURCES / "output/save_k3.cu", flags)
-    k = T.load_unit(str(path), "single_k3").kernel("save_k3")
+    k = T.load_unit(str(path), "single_k3").kernel("save_k3_c1" if bias else "save_k3")
     smem = bi * bj * 128 * 4 + slots * 128 * 64 + 16384 + 8 * 256 + ((6 + 2 * slots) * 8 + 127) // 128 * 128
     k.set_max_dynamic_smem(smem)
     return k, smem
 
 
 class Output:
-    def __init__(self, x, tri, wp, wg, gi, bi, go, bo, ds, cfg=(2, 64, 4, 1)):
+    def __init__(self, x, tri, wp, wg, gi, bi, go, bo, ds, cfg=(2, 64, 4, 1), bias=None):
+        """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants on the fp32 accumulators."""
         U = T._launch_module()
         n = x.shape[1]
         rows = x.shape[0] * n  # batched samples: the B samples stacked along the slow token axis (B = 1: rows = n)
         m = rows * n
-        self.k, self.smem = k3_build(cfg)
+        self.k, self.smem = k3_build(cfg, bias is not None)
         self.y = T.take_output(x)
         tm = lambda t, box, dims, strides: U.tensor_map(t, box, dims=dims, strides_bytes=strides, swizzle="128B", l2="128B")
         bi0, bj, _, _ = cfg
@@ -148,7 +178,29 @@ class Output:
         ]
         tj = (n + bj - 1) // bj
         tiles = ((rows + bi0 - 1) // bi0) * tj
-        base = U.Struct([*maps, gi, bi, go, bo, x, self.y, None, n, n, tj, tiles, 1, 0, 1e-5, 0])
+        base = U.Struct(
+            [
+                *maps,
+                gi,
+                bi,
+                go,
+                bo,
+                x,
+                self.y,
+                None,
+                n,
+                n,
+                tj,
+                tiles,
+                1,
+                0,
+                1e-5,
+                0,
+                # K3Params.bias_og / bias_o (AlphaFold 2): in the struct's padding, null on the bias-free call
+                None if bias is None else bias[0],
+                None if bias is None else bias[1],
+            ]
+        )
         self.params = U.Struct(
             [
                 base,
