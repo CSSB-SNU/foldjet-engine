@@ -128,9 +128,9 @@ def test_training_with_row_dropout_matches_pytorch_on_the_same_draw(d, bidirecti
                 y = m(x, mask)
             y.backward(dy)
             res[backend] = (y.detach().float(), x.grad.float())
-        errors[n] = [((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item() for a, b in zip(res["cuda"], res["pytorch"])]
+        errors[n] = [((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item() for a, b in zip(res["cuda"], res["pytorch"], strict=True)]
     odd, even = errors[length], errors[128 * (length // 128 + 1)]
-    assert all(o <= 2.0 * e + 1e-2 for o, e in zip(odd, even)), (odd, even)
+    assert all(o <= 2.0 * e + 1e-2 for o, e in zip(odd, even, strict=True)), (odd, even)
 
 
 @needs_h100
