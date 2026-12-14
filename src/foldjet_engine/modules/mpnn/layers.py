@@ -59,7 +59,7 @@ class PackedEncoderProjection(BackendModule, nn.Linear):
 
 
 def _decoder_edge_inputs(
-    projection: "PackedDecoderProjection",
+    projection: PackedDecoderProjection,
     edge_states: torch.Tensor,
     neighbor_indices: torch.Tensor,
     future_mask: torch.Tensor,
@@ -210,6 +210,221 @@ class PackedDecoderProjection(BackendModule, nn.Linear):
             sequence,
             encoder,
             flat_indices,
+            self.weight[:, edge_start : edge_start + self.edge_width],
+            _per_edge(future_mask),
+            _per_edge(past_mask),
+        )
+
+    def decode_step(self, *, backend: str | None = None) -> DecoderStepProjection:
+        """This projection's decoding-step form (:class:`DecoderStepProjection`), sharing its ``weight`` and ``bias`` (no copy, no draw
+        from any generator): the autoregressive step's entry point, where the query row and the neighbour tables are separate inputs.
+        ``backend`` defaults to this projection's own."""
+        return DecoderStepProjection.from_projection(self, backend=backend)
+
+
+def _decode_step_inputs(
+    projection: DecoderStepProjection,
+    edge_states: torch.Tensor,
+    neighbor_indices: torch.Tensor,
+    future_mask: torch.Tensor,
+    past_mask: torch.Tensor,
+    query_nodes: torch.Tensor,
+    sequence_table: torch.Tensor,
+    encoder_table: torch.Tensor,
+) -> str | None:
+    """Why the decoding step cannot run on the preactivation kernel, or ``None``: :func:`_decoder_edge_inputs` for the step's own
+    ``[B, S, K, 128]`` edge states, its indices, masks and query rows, plus two node TABLES ``[B, L, 128]`` (L the positions the
+    neighbours span, free of S), contiguous, of one floating dtype, on the edge states' device."""
+    why = _decoder_edge_inputs(projection, edge_states, neighbor_indices, future_mask, past_mask, query_nodes)
+    if why is not None:
+        return why
+    batch = edge_states.shape[0]
+    for name, table in (("sequence", sequence_table), ("encoder", encoder_table)):
+        if table.dim() != 3 or table.shape[0] != batch or table.shape[-1] != KERNEL_WIDTH:
+            return f"{name} table {tuple(table.shape)}: the step reads node tables [{batch}, L, {KERNEL_WIDTH}]"
+        if not table.is_contiguous() or table.device != edge_states.device or not table.is_floating_point():
+            return f"the {name} table must be a contiguous floating tensor on the edge states' device"
+    if sequence_table.shape[1] != encoder_table.shape[1]:
+        return f"the sequence table spans {sequence_table.shape[1]} positions and the encoder table {encoder_table.shape[1]}"
+    return None
+
+
+class DecoderStepProjection(BackendModule, nn.Linear):
+    """The packed decoder projection at the positions of ONE autoregressive decoding step: the query row and the neighbour tables apart.
+
+    Same parameters as :class:`PackedDecoderProjection` (same names, same ``[hidden, 3 * node + edge]`` shape, so a state dict loads into
+    either; :meth:`PackedDecoderProjection.decode_step` builds one that SHARES the projection's ``weight`` and ``bias``). What differs is
+    the forward: the teacher-forced one derives the query term and both neighbour tables from a single node tensor, so at decoding step
+    ``t`` -- where only the decoded row is a query while the neighbours are read from tables spanning every position -- it cannot be
+    called at all. Here::
+
+        pre[b, s, k] = q[b, s] + (f + p) E[b, s, k] We^T + p S[n] + f enc[n],   n = neighbor_indices[b, s, k]
+
+    with ``q = W_q x + b`` built from the step's own ``query_nodes`` ``[B, S, 128]`` and ``S`` / ``enc`` given as node TABLES
+    ``[B, L, 128]`` (:meth:`sequence_term`, :meth:`encoder_term`): the same three node-sized terms as
+    :meth:`PackedDecoderProjection.node_side`, in the same precision, which is why the step form applied position by position reproduces
+    that projection's own forward over the full tensor (tests/gpu/test_mpnn_decode_step.py).
+
+    A decoding step rewrites ONE row of the sequence table (the position just decoded, whose sequence embedding and node state are final)
+    and reads the tables whole, so a step costs O(B K), not O(B L); the arguments are the same, in the same order, as
+    ``PackedDecoderProjection.forward``, with ``sequence_features`` / ``encoder_nodes`` replaced by their tables.
+
+    ``"triton"``: the node-side query GEMM, then ONE kernel for everything edge-sized (``kernels/mpnn_decoder_preact``
+    ``mpnn_decoder_preact_fwd_gemm_gather``: the neighbour gathers, the mask-weighted sum and the edge-block GEMM, one fp32 accumulation
+    rounded once to bf16). Range: :func:`_decode_step_inputs`. Nothing here synchronises, allocates by a host-read value or changes shape
+    with the step index, so a step built on it is CUDA-graph capturable; the per-row index offsets of a ``B > 1`` call are cached on the
+    instance (built eagerly, computed inline under capture).
+    """
+
+    backends = ("pytorch", "triton")
+
+    def __init__(
+        self,
+        node_width: int,
+        edge_width: int,
+        hidden_width: int,
+        *,
+        backend: str = "pytorch",
+        device=None,
+        dtype=None,
+    ) -> None:
+        self.node_width = node_width
+        self.edge_width = edge_width
+        super().__init__(3 * node_width + edge_width, hidden_width, bias=True, device=device, dtype=dtype)
+        self._row_offsets: torch.Tensor | None = None
+        self._row_offsets_key: tuple | None = None
+        self._sequence_block_cache: torch.Tensor | None = None
+        self._sequence_block_key: tuple | None = None
+        self.set_backend(backend)
+
+    @classmethod
+    def from_projection(cls, projection: PackedDecoderProjection, *, backend: str | None = None) -> DecoderStepProjection:
+        """A step form over ``projection``'s own ``weight`` and ``bias`` tensors (shared, not copied): the projection is built on the meta
+        device, so nothing is allocated and no generator is drawn from (a decode must not shift the sampling stream)."""
+        step = cls(
+            projection.node_width,
+            projection.edge_width,
+            projection.out_features,
+            backend=projection.backend if backend is None else backend,
+            device="meta",
+        )
+        step.weight = projection.weight
+        step.bias = projection.bias
+        return step
+
+    # ------------------------------------------------------------------------------------------------- the node-sized tables
+    @staticmethod
+    def _node_dtype(reference: torch.Tensor) -> torch.dtype:
+        """The dtype the node-sized terms are computed in: the node tensor's own, outside autocast, which is what
+        :meth:`PackedDecoderProjection.node_side` computes them in (the decoder's node states reach a step in fp32 under bf16 autocast,
+        so the three GEMMs are fp32 there). The two must agree exactly: that is what makes a step the projection's own forward."""
+        return reference.dtype
+
+    def query_term(self, query_nodes: torch.Tensor) -> torch.Tensor:
+        """``q = W_q x + b`` of the decoded rows: ``[B, S, 128]`` (``node_side``'s first term, at S positions instead of L)."""
+        dtype = self._node_dtype(query_nodes)
+        with torch.autocast(query_nodes.device.type, enabled=False):
+            return F.linear(query_nodes.to(dtype), self.weight[:, : self.node_width].to(dtype), self.bias.to(dtype))
+
+    def _sequence_block(self) -> torch.Tensor:
+        """The packed weight's adjacent sequence and neighbour blocks as one contiguous ``[128, 2 * 128]`` (``node_side``'s concatenation
+        of the two, which is this slice). Cached on the weight's ``(data_ptr, _version)``, the key the engine's weight caches use
+        (`capture.weights_changed`): a decoding step would otherwise copy it once per layer per step, inside the captured graph. Not
+        cached when the first call is a capture, so a replay never reads a tensor of the graph's own pool."""
+        weight = self.weight
+        key = (weight.data_ptr(), weight._version)
+        if self._sequence_block_key != key or self._sequence_block_cache is None:
+            block = weight[:, self.node_width + self.edge_width :].contiguous()
+            if weight.is_cuda and torch.cuda.is_current_stream_capturing():
+                return block
+            self._sequence_block_cache, self._sequence_block_key = block, key
+        return self._sequence_block_cache
+
+    def sequence_term(self, sequence_features: torch.Tensor, node_states: torch.Tensor) -> torch.Tensor:
+        """``S = W_seq s + W_nbr x`` as ONE GEMM over the packed weight's adjacent sequence and neighbour blocks (``node_side``'s second
+        term): the whole table from ``[B, L, *]`` inputs, or the single row a finished position writes from ``[B, 1, *]`` ones."""
+        dtype = self._node_dtype(node_states)
+        with torch.autocast(node_states.device.type, enabled=False):
+            both = torch.cat([sequence_features.to(dtype), node_states.to(dtype)], dim=-1)
+            return F.linear(both, self._sequence_block().to(dtype))
+
+    def encoder_term(self, encoder_nodes: torch.Tensor) -> torch.Tensor:
+        """``enc = W_nbr x_enc``, the table the future-masked neighbours are read from (``node_side``'s third term): ``[B, L, 128]``."""
+        dtype = self._node_dtype(encoder_nodes)
+        start = 2 * self.node_width + self.edge_width
+        with torch.autocast(encoder_nodes.device.type, enabled=False):
+            return F.linear(encoder_nodes.to(dtype), self.weight[:, start:].to(dtype))
+
+    # ------------------------------------------------------------------------------------------------------------- the step
+    def _forward_pytorch(
+        self,
+        query_nodes: torch.Tensor,
+        edge_states: torch.Tensor,
+        sequence_table: torch.Tensor,
+        encoder_table: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Statement for statement :meth:`PackedDecoderProjection._forward_pytorch`, with its two past-masked gathers merged into the one
+        the sequence table already holds: so this reference rounds where that one rounds (bf16 under bf16 autocast) and the ``"triton"``
+        kernel's single fp32 accumulation stays the more accurate of the two."""
+        node_width, edge_width = self.node_width, self.edge_width
+        weight = self.weight
+        output = F.linear(query_nodes, weight[:, :node_width], self.bias).unsqueeze(2)
+        edge_projection = F.linear(edge_states, weight[:, node_width : node_width + edge_width])
+        dtype = edge_projection.dtype
+        output = output + (future_mask + past_mask).to(dtype) * edge_projection
+        output = output + past_mask.to(dtype) * gather_neighbors(sequence_table, neighbor_indices).to(dtype)
+        return output + future_mask.to(dtype) * gather_neighbors(encoder_table, neighbor_indices).to(dtype)
+
+    def _supports_triton(
+        self,
+        query_nodes: torch.Tensor,
+        edge_states: torch.Tensor,
+        sequence_table: torch.Tensor,
+        encoder_table: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+    ) -> str | None:
+        return _decode_step_inputs(
+            self, edge_states, neighbor_indices, future_mask, past_mask, query_nodes, sequence_table, encoder_table
+        )
+
+    def _flat_indices(self, neighbor_indices: torch.Tensor, batch: int, length: int) -> torch.Tensor:
+        """``neighbor_indices`` shifted into the tables' flattened ``[B*L]`` node axis (the identity at ``B == 1``). The offsets are
+        cached per ``(B, L, device)``; a capture with no cache yet computes them inline, so the replay rebuilds them rather than reading
+        a tensor of the graph's own pool."""
+        if batch == 1:
+            return neighbor_indices
+        key = (batch, length, neighbor_indices.device)
+        offsets = self._row_offsets if self._row_offsets_key == key else None
+        if offsets is None:
+            offsets = (torch.arange(batch, device=neighbor_indices.device) * length).view(batch, 1, 1)
+            if not torch.cuda.is_current_stream_capturing():
+                self._row_offsets, self._row_offsets_key = offsets, key
+        return neighbor_indices + offsets
+
+    def _forward_triton(
+        self,
+        query_nodes: torch.Tensor,
+        edge_states: torch.Tensor,
+        sequence_table: torch.Tensor,
+        encoder_table: torch.Tensor,
+        neighbor_indices: torch.Tensor,
+        future_mask: torch.Tensor,
+        past_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        from foldjet_engine.kernels.mpnn_decoder_preact.triton import triton_decoder_preact
+
+        edge_start = self.node_width
+        return triton_decoder_preact(
+            edge_states,
+            self.query_term(query_nodes),
+            sequence_table,
+            encoder_table,
+            self._flat_indices(neighbor_indices, edge_states.shape[0], sequence_table.shape[1]),
             self.weight[:, edge_start : edge_start + self.edge_width],
             _per_edge(future_mask),
             _per_edge(past_mask),

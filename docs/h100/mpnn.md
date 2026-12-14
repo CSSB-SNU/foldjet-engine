@@ -35,7 +35,7 @@ This note is written from the code. Judging: [../measure.md](../measure.md); bac
 | `mpnn_node_message` | `fwd_gemm`, `bwd_recompute`, `bwd_dx` | the edge block of the packed encoder projection with the two node-side blocks added and the neighbour gather folded in, GELU, hidden projection, GELU, masked neighbour sum / K; one neighbour group (K <= 128) held in registers |
 | `mpnn_edge_tail` | `fwd_gemm_{gather,b2b,layernorm}_saveact`, `fwd_gemm{,_layernorm}_recompute`, `bwd_{layernorm_saveact,dx_saveact,dx_gather_saveact,recompute,dx_recompute}` | the encoder edge update `layer_norm(edge + dropout(W3 gelu(W2 gelu(query + edge W1e^T + neighbor[index]))))` with every link in registers; the recompute variants replay the chain in backward from the input, so none of the three GEMM activations is stored |
 | `mpnn_message` | `fwd_gemm`, `fwd_gelu_reduce`, `fwd_gemm_gelu_reduce` (eval), `bwd_dx`, `bwd_reduce_dbias`, `bwd_zero_dbias` | `sum_k mask_k gelu(W_h gelu(pre_k) + b_h) / K` for 48 neighbours, and its backward |
-| `mpnn_decoder_preact` | `fwd_node`, `fwd_gemm_gelu_reduce`, `bwd_message`, `bwd_node`, `bwd_node_dw`, `fwd_gemm_gather`, `bwd_dx` (the last two: `PackedDecoderProjection` alone), `decoding_group`, `decoding_masks` | the decoder layer's message `sum_k w_k gelu(W_h gelu(pre_k) + b_h) / K` with `pre` built from the edge states and the gathered node tables, its backward, and the decoding masks |
+| `mpnn_decoder_preact` | `fwd_node`, `fwd_gemm_gelu_reduce`, `bwd_message`, `bwd_node`, `bwd_node_dw`, `fwd_gemm_gather`, `bwd_dx` (the last two: `PackedDecoderProjection` and its `decode_step()` form alone), `decoding_group`, `decoding_masks` | the decoder layer's message `sum_k w_k gelu(W_h gelu(pre_k) + b_h) / K` with `pre` built from the edge states and the gathered node tables, its backward, and the decoding masks |
 | `mpnn_transition` | `fwd`, `bwd` | residual transition, optionally with the message update (projection, dropout, residual, LayerNorm) in front |
 | `mpnn_edge_mlp` | `fwd_gemm_b2b`, `fwd_gemm` | `W_o gelu(W_h gelu(pre) + b_h) + b_o` per edge |
 | `mpnn_edge_dropout` | `fwd_packed`, `bwd_packed` | 1-bit dropout mask packing and the masked backward |
@@ -47,6 +47,57 @@ the Triton kernels the requirements row reaches (fused encoder, saved activation
 `mpnn_edge_tail_*_saveact`, the six `mpnn_message_*` and `mpnn_relative_position_bwd_reduce`; the recompute variants, the node-message
 backward kernels, `mpnn_edge_mlp_*` and `mpnn_edge_dropout_*` are in the code but in no row. The CSV's `*_sm80` rows are the A100
 kernels.
+
+## Autoregressive decoding: the step form of the decoder projection
+
+The decoder classes above are TEACHER-FORCED: one call over the whole chain, every position a query. Sampling is the other shape --
+one position of every sequence per step, in a decoding order, the sequence embedding of a choice entering only the neighbour tables --
+and `PackedDecoderProjection.forward` cannot express it at all, because it derives the query term AND both neighbour tables from one
+node tensor, while a step has one query row and tables spanning every position. `PackedDecoderProjection.decode_step()` returns that
+step form, `DecoderStepProjection` (same parameters, shared, a state dict loads into either):
+
+```python
+step = layer.node_message.input_projection.decode_step()      # the layer's own weight and bias, no copy
+encoder_table = step.encoder_term(encoder_nodes)              # [B, L, 128], W_nbr x_enc: built once per decode
+sequence_table = torch.zeros_like(encoder_table)              # [B, L, 128], W_seq s + W_nbr x: ONE row per step
+pre = step(node_row, edge_row, sequence_table, encoder_table, neighbor_row, future_row, past_row)   # [B, 1, K, 128]
+sequence_table[rows, at] = step.sequence_term(embedding_row, node_row)[:, 0]   # the position just decoded
+```
+
+The arguments are `PackedDecoderProjection.forward`'s, in the same order, with `sequence_features` / `encoder_nodes` replaced by their
+tables; `query_term` / `sequence_term` / `encoder_term` are `node_side`'s three terms, split so the query one can be taken at the
+decoded rows alone. The step is O(B K), not O(B L): the tables only ever change at the position just decoded. Both backends; on
+`"triton"` it is the same `mpnn_decoder_preact_fwd_gemm_gather` kernel the full forward runs, which already took the query and the
+tables as separate pointers -- the class is what lets a caller reach it through a module.
+
+Equality (`tests/gpu/test_mpnn_decode_step.py`): the step applied position by position reproduces `PackedDecoderProjection`'s own
+forward over the full tensor -- in fp64 to rms 1e-16, and under bf16 autocast within one bf16 ulp everywhere on `"triton"` (the step's
+query GEMM runs at M = S rows where the full one runs at M = L, and cuBLAS promises no reduction order across M). Against an fp64 run
+of the same math the step is no further than the full forward is, in rms and in max.
+
+Capture: a step allocates nothing from a host-read value, synchronises nowhere and has no step-dependent shape, so it captures and
+replays; the `B > 1` row offsets of the flattened node axis are cached on the instance (built eagerly, recomputed inline if the first
+call is itself inside a capture, so a replay never reads a tensor of the graph's own pool).
+
+FoldJet's `design/mpnn_generate.py` builds its whole step -- three layers, output head, draw and state writes -- into one graph and
+replays it per residue; without the graph the kernels lose to upstream ProteinMPNN's `sample`, which is host-bound (24 800 launches
+and 80 ms of CPU against 41 ms of GPU for 8 sequences x 68 residues on a 5090).
+
+Measured per decoding step (one preactivation of 8 sequences, K = 48, bf16 autocast, no grad; CUDA-graph replay, median of 7 x 200
+replays; both paths on tuned launch configs on the 5090, on the A5000 only the step's own key is tuned). `module-full` is the only way
+to reach the preactivation without the step form: the teacher-forced forward over the whole `[B, L, K, 128]` tensor, once per step.
+
+| us / step (graph replay) | 5090 L=68 | 5090 L=256 | A5000 L=68 | A5000 L=256 |
+|---|---|---|---|---|
+| `module-full`, triton | 36.86 | 73.55 | 83.09 | 190.38 |
+| `decode_step()`, triton | **10.25** | **10.25** | **12.27** | **12.24** |
+| raw kernel call (FoldJet's workaround) | 10.24 | 10.24 | 10.73 | 10.69 |
+| `module-full`, pytorch | 110.72 | 388.91 | 334.13 | 1097.69 |
+| `decode_step()`, pytorch | 28.67 | 28.67 | 33.29 | 33.23 |
+
+3.6x / 7.2x over the full forward on the 5090 and 6.8x / 15.5x on the A5000, and FLAT in L where the full forward is linear in it --
+which is the O(B K) of a step against the O(B L) of a forward. Reaching the kernel through the class rather than by hand costs at most
+the one index-offset kernel a `B > 1` call adds (5090: 0.01 us; A5000: 1.5 us).
 
 ## Numerics
 
@@ -64,6 +115,14 @@ H100 tables (`configs/h100_sm90.json`, top 4 per dtype / row bucket, rank 1 by d
 `mpnn_message` (its five forward / backward kernels), `mpnn_edge_tail` (the six `*_saveact`), `mpnn_node_message_fwd_gemm`,
 `mpnn_relative_position_bwd_reduce`. Every other `@configured` MPNN kernel has no H100 entry and launches its default.
 
+`mpnn_decoder_preact_fwd_gemm_gather` (the preactivation alone: `PackedDecoderProjection` and `DecoderStepProjection`) is reached by no
+requirements row, so `_pretune`'s own work list never gets to it and it ran the decorator default (`GROUPS=4`, 4 warps) everywhere. It
+is now tuned on the two cards the MPNN family runs on, at the decoding step's row bucket and at the full forward's:
+`configs/5090_sm120.json` 8 keys (`M=128 | 512 | 2048 | 4096` x `NEIGHBORS=48 | 32`, version 10) and `configs/a5000_sm86.json` 2 keys
+(`M=128` x `NEIGHBORS=48 | 32`, version 5). `GROUPS=2` wins everywhere. The step's own bucket is where it matters -- a step launches
+`B` neighbour groups, and the default packed four of them into one program: 1.80x (5090, K=48), 1.74x (5090, K=32), 2.09x (A5000,
+K=48), 1.78x (A5000, K=32) on the kernel, 1.60x / 1.74x on the whole captured step. The full forward's buckets gain 1.10x.
+
 ## Limits
 
 - `ProteinMPNN._supports_triton`: CUDA tensors; node / edge / hidden width 128; `k_neighbors == 48`.
@@ -74,6 +133,9 @@ H100 tables (`configs/h100_sm90.json`, top 4 per dtype / row bucket, rank 1 by d
 - `EdgeMessageUpdate`: both projections `[128, 128]` with bias.
 - Fused `EncoderLayer`: bf16 edge states `[B, L, K, 128]` (K <= 128, contiguous), node states `[B, L, 128]` bf16 (fp32 only under
   bf16 autocast), int64 neighbour indices of the edge shape, a float edge mask.
+- `DecoderStepProjection` (`_decode_step_inputs`): `PackedDecoderProjection`'s own range for the step's `[B, S, K, 128]` edge states,
+  its `[B, S, K]` indices, masks and `[B, S, 128]` query rows, plus two node tables `[B, L, 128]` of one length, contiguous, floating,
+  on the edge states' device.
 - `EdgeDropout`: training with gradient, `0 < p < 1`, not in place, not under deterministic algorithms, contiguous fp32 / bf16.
 - `RelativePositionEmbedding`: table <= 512 rows and <= 128 channels, fp32 or bf16, bias of the same dtype.
 

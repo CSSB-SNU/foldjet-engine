@@ -6,7 +6,9 @@ MIT, Copyright (c) 2022 Justas Dauparas), with its parameter names; the engine a
 
 _functional.py  initialiser, MPNNLayerNorm, neighbour gathers, the packed projection by blocks
 features.py     RelativePositionEmbedding, BackboneFeatures (the KNN graph and its edge features)
-layers.py       packed projections, node / edge message updates, the residual transition, encoder and decoder layers
+layers.py       packed projections (PackedDecoderProjection.decode_step(): the autoregressive decoding step's own form of the decoder
+                projection, query row and neighbour tables apart), node / edge message updates, the residual transition, encoder and
+                decoder layers
 module.py       the decoding masks, MPNNEncoder, MPNNDecoder, ProteinMPNN
 ligand.py       LigandMPNN: the ligand-atom features, the ligand message layers, the scoring model (ligand_dauparas.py: released weights)
 ligand_share.py inference: run the atom-atom stack once per distinct set of context atoms (share_ligand_context)
@@ -23,11 +25,11 @@ __all__ = [
     "BackboneFeatures",
     "EncodedMPNN",
     "ItemBalancedLoss",
+    "ItemBalancedLossStatistics",
     "LigandContextFeatures",
     "LigandMPNN",
     "LigandMPNNConfig",
     "LigandMessageLayer",
-    "ItemBalancedLossStatistics",
     "NeighborGraph",
     "ProteinMPNN",
     "ProteinMPNNConfig",
