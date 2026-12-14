@@ -1,5 +1,6 @@
 """MSAPairWeightedAveraging on sm_90a for the shapes the MiniWorld kernels (`pwa_train.py`) do not cover: d_msa 64 / 128,
-d_pair 128 / 256 / 384, 8 heads x 8 / 16 value channels (Protenix-v2, ESMFold2, OpenDDE), any MSA depth, any length up to
+d_pair 128 / 256 / 384, 8 heads x 8 / 16 value channels (Protenix-v2, ESMFold2, OpenDDE), the BIG build (256 / 512 / 8 x 32) and, inference
+only, (128 / 512 / 8 x 8) (OpenDDE-v2) and (192 / 448 / 8 x 8) (Mol-1) (``EXTRA``), any MSA depth, any length up to
 1024 in training, 2048 in inference (a length that is not a multiple of 16 is padded with masked tokens), inference and training, bf16.
 
 The structure is the B200 one (`csrc/sm100/pwa_sm100.cu`), written for wgmma instead of tcgen05:
@@ -38,6 +39,10 @@ DHID = (8, 16)
 # backward with the forward's sigmoid gate saved (`gate_bwd_big_w`), and dy = [dgp | dv] [Wg; Wv] on cuBLAS ahead of the
 # LayerNorm backward (`ln_bwd_w`); the pair side is `pair_wide.cu` at d_pair 512
 BIG = ((256, 512, 32),)
+# (d_msa, d_pair, d_hidden) outside the DMSA x DPAIR x DHID grid, 8 heads, inference only (the backward kernels of these widths are not
+# verified): OpenDDE-v2 (d_msa 128 on the d_pair 512 pair kernels) and Mol-1 (d_msa 192 -- the LayerNorm at 24 channels a lane,
+# csrc/pwa_wide.cu LCOL -- on the d_pair 448 pair kernels)
+EXTRA = ((128, 512, 8), (192, 448, 8))
 NMAX = 1024  # training: the pair backward stages a row of w / dw logits [H][N] fp32 on its tile ring (pair_wide.cu pair_bwd3)
 # inference: past 2048 (where the bf16 row of logits [H][N] stops fitting next to the tiles) pair_fwd3 stages the logits in the output rows
 # (pair_wide.cu GLOB); the bound is the H100's 80 GB (pair [N, N, d_pair] + w [8, N, N])
@@ -69,7 +74,14 @@ _EXT: dict[str, Any] = {}
 
 
 def supported(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
-    return n_head == H and ((d_msa in DMSA and d_pair in DPAIR and d_hidden in DHID) or (d_msa, d_pair, d_hidden) in BIG)
+    return n_head == H and (
+        (d_msa in DMSA and d_pair in DPAIR and d_hidden in DHID) or (d_msa, d_pair, d_hidden) in BIG or (d_msa, d_pair, d_hidden) in EXTRA
+    )
+
+
+def inference_only(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
+    """The EXTRA widths: served without grad only."""
+    return n_head == H and (d_msa, d_pair, d_hidden) in EXTRA
 
 
 def is_big(d_msa: int, d_hidden: int) -> bool:
@@ -78,7 +90,10 @@ def is_big(d_msa: int, d_hidden: int) -> bool:
 
 
 def describe() -> str:
-    return f"d_msa in {DMSA}, d_pair in {DPAIR}, {H} heads x d_hidden in {DHID}, or (d_msa, d_pair, d_hidden) in {BIG} with {H} heads"
+    return (
+        f"d_msa in {DMSA}, d_pair in {DPAIR}, {H} heads x d_hidden in {DHID}, or (d_msa, d_pair, d_hidden) in {BIG} with {H} heads, "
+        f"or (inference only) in {EXTRA} with {H} heads"
+    )
 
 
 def _load(name: str, src: str, flags: list[str]):
@@ -102,8 +117,9 @@ def _load(name: str, src: str, flags: list[str]):
     return _EXT[name]
 
 
-# d_pair -> (warps per CTA, CTAs per SM) of the pair kernels
-PAIR_CFG: dict[int, tuple[int, int]] = {128: (8, 2), 256: (4, 3), 384: (6, 1), 512: (4, 1)}  # 512: two 16 KiB tiles per warp
+# d_pair -> (warps per CTA, CTAs per SM) of the pair kernels; 448: the fastest of 2 x 1, 2 x 2, 4 x 1, 6 x 1 (8 x 1 exceeds the shared memory) at
+# every N of 256 .. 2048 (H100, pair_fwd3 under a CUDA graph: 41 / 133 / 461 / 1008 / 1754 us at N 256 / 512 / 1024 / 1536 / 2048)
+PAIR_CFG: dict[int, tuple[int, int]] = {128: (8, 2), 256: (4, 3), 384: (6, 1), 448: (4, 1), 512: (4, 1)}  # 512: two 16 KiB tiles per warp
 
 
 def _pair(d_pair: int):

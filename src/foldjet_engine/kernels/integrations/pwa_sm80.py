@@ -24,6 +24,7 @@ from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels import _msa_card as _card
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._nvcc import build_failed
+from foldjet_engine.kernels.integrations import pwa_extra_sm80
 from foldjet_engine.kernels.integrations import pwa_wide_sm80
 
 #: Opt-in experiments of the port, off: the searched cuBLASLt algorithms (``sm80.lt_bcast`` / ``lt_dw``) and the early-dw kernel.
@@ -79,6 +80,8 @@ def refusal(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | 
     sm = _sm80()
     if pwa_wide_sm80.supported(d_msa, d_pair, module.n_head, d_hidden):  # the BIG width: its own composition (pwa_wide_sm80)
         return _wide_refusal(module, msa, pair, mask)
+    if pwa_extra_sm80.supported(d_msa, d_pair, module.n_head, d_hidden):  # 8 x 8, 128 / 512 and 192 / 448 (pwa_extra_sm80)
+        return pwa_extra_sm80.refusal(module, msa, pair, mask)
     if not sm.supported(d_msa, d_pair, module.n_head, d_hidden) or module.to_value.weight.shape != (module.n_head * d_hidden, d_msa):
         return (
             f"d_msa {d_msa}, d_pair {d_pair}, {module.n_head} heads x {d_hidden}: not an sm_80 build (8 heads of 8 / 16 / 32, d_msa {sm.D_MSA}, "
@@ -119,6 +122,12 @@ def _wide_refusal(module, msa, pair, mask) -> str | None:
 
 def _wide(module) -> bool:
     return pwa_wide_sm80.supported(
+        module.to_value.weight.shape[1], module.to_bias.weight.shape[1], module.n_head, module.to_value.weight.shape[0] // module.n_head
+    )
+
+
+def _extra(module) -> bool:
+    return pwa_extra_sm80.supported(
         module.to_value.weight.shape[1], module.to_bias.weight.shape[1], module.n_head, module.to_value.weight.shape[0] // module.n_head
     )
 
@@ -268,6 +277,8 @@ def inference(
 
 
 def update_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    if _extra(module):
+        return pwa_extra_sm80.update_inference(module, msa, pair, mask)
     if _wide(module):
         return pwa_wide_sm80.update_inference(
             _leaves(module), msa.contiguous(), pair.contiguous(), mask, float(module.ln_msa.eps), float(module.ln_pair.eps)

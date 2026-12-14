@@ -932,7 +932,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     def _supports_cuda(self, msa, pair, mask=None) -> str | None:
         """``kernels.integrations.pwa_train`` (d_msa 64, d_pair 128, 8 heads x 32: N % 128, S even, N <= 8192 inference / 1024 training;
         d_pair 256 / 384 / 512 with pwa_wide's pair kernels: N <= 1024 training / 8192 inference) and ``pwa_wide`` (d_msa 64 / 128, d_pair
-        128 / 256 / 384, 8 heads x 8 / 16, or d_msa 256, d_pair 512, 8 heads x 32 (the BIG build); N <= 1024 training / 8192 inference):
+        128 / 256 / 384, 8 heads x 8 / 16, or d_msa 256, d_pair 512, 8 heads x 32 (the BIG build); N <= 1024 training / 8192 inference;
+        inference only: (d_msa, d_pair, 8 x d_hidden) = (128, 512, 8 x 8), (192, 448, 8 x 8), pwa_wide.EXTRA):
         bf16 activations, batch 1 per kernel call (B > 1 runs one sample at a time), sm_90a, forward + backward (the residual and the row
         dropout in the kernels)."""
         why = self._common_refusal(msa, pair, mask)
@@ -954,9 +955,10 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             return "the cuda backend is the H100 (sm_90a) kernels"
         from foldjet_engine.kernels.integrations import pwa_train
 
+        drop = self.training and self.drop_msa.p_drop > 0  # the live row dropout (pwa_wide.EXTRA widths: inference only)
         if _h100_batch(msa):  # B > 1: one sample at a time (forward_cuda), each as its B == 1 call
-            return pwa_train.refusal(*_sample(0, msa, pair), *self._widths())
-        return pwa_train.refusal(msa, pair, *self._widths())
+            return pwa_train.refusal(*_sample(0, msa, pair), *self._widths(), dropout=drop)
+        return pwa_train.refusal(msa, pair, *self._widths(), dropout=drop)
 
     def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):

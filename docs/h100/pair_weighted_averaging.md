@@ -9,10 +9,11 @@ Scope. `modules.MSAPairWeightedAveraging` (`modules/msa.py`):
 
 `ln_pair` has no bias (a per-head constant on the logits cancels in the softmax; a checkpoint's `ln_pair.bias` is dropped on load).
 Backends: `pytorch` (reference), `cuda` (H100 kernels in `kernels/integrations/pwa_train.py` and `pwa_wide.py`; A100 (sm_80):
-`integrations/pwa_sm80.py`, `pwa_wide_sm80.py`), `triton` (`kernels/pair_weighted_averaging/triton/main.py`), `anthropic` (external
+`integrations/pwa_sm80.py`, `pwa_wide_sm80.py`, and for the 8 x 8 widths 128 / 512 and 192 / 448 `pwa_extra_sm80.py`: inference only, cuBLAS
+GEMMs + `sm80/extra_ops.cu` layout / gate / pair-logit kernels, not built for the RTX 5090), `triton` (`kernels/pair_weighted_averaging/triton/main.py`), `anthropic` (external
 baseline, inference only, not described here). Requirements rows: MSA stream, L 128 .. 768, depth 1024 (one row also 384 / 512 /
 2048), 8 heads; (d_msa, d_pair, C) = (64, 128, 8), (64, 128, 32), (64, 256, 32), (128, 256, 8), (128, 256, 16), (128, 384, 8),
-(256, 512, 32); dtype `master` only; eval and train (p_drop 0.15 / 0.25). Every path below applies the residual and the row dropout
+(256, 512, 32); eval only: (128, 512, 8) (OpenDDE-v2) and (192, 448, 8) (Mol-1); dtype `master` only; eval and train (p_drop 0.15 / 0.25). Every path below applies the residual and the row dropout
 itself.
 
 Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernels.md).
@@ -36,7 +37,7 @@ Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernel
 | `pair_weighted_averaging_bwd_pair_sm90`, `..._bwd_pair_reduce1_sm90`, `..._bwd_pair_reduce2_sm90` | backward | `pair_bwd_kernel` (pair3) + `pwa_pair_reduce1/2`: softmax backward -> proj_z backward -> LN_z backward -> dz, dWb, dgamma_z |
 | `pair_weighted_averaging_transpose_sm90`, `..._wgv_pack_sm90` | backward | `pwa_transpose_kernel` (Wo^T, w^T), `pwa_wgv_kernel` ([Wg; Wv]^T) |
 | `pair_weighted_averaging_bwd_pair` | forward_train / backward | Triton `_pair_fwd_kernel` / `_pair_bwd_kernel` inside `pwa_train.py` |
-| `pair_weighted_averaging_pair_softmax_wide_sm90`, `..._bwd_pair_wide_sm90` | forward / backward | `pair_wide.cu`: the pair kernels with d_pair a compile-time width (128 / 256 / 384) |
+| `pair_weighted_averaging_pair_softmax_wide_sm90`, `..._bwd_pair_wide_sm90` | forward / backward | `pair_wide.cu`: the pair kernels with d_pair a compile-time width (128 / 256 / 384 / 448 / 512) |
 | `pair_weighted_averaging_layernorm_value_wide_sm90` | forward | `ln_vg_w` (`pwa_wide.cu`): y = LN(m) + statistics, v head-major |
 | `pair_weighted_averaging_gate_out_wide_sm90` | forward | `gate_out_w`: gate, o * sigmoid(gate) from registers into the out projection, dropout, residual |
 | `pair_weighted_averaging_bwd_gate_wide_sm90` | backward | `gate_bwd_w`: do' = dout Wo, gate recomputed: go, do (head-major), dgp |
@@ -87,8 +88,14 @@ training, N > 2048 in inference), which the refusal already excludes on H100.
 
 d_msa 64 / 128, d_pair 128 / 256 / 384, 8 heads x C 8 / 16, and the BIG build (d_msa 256, d_pair 512, 8 x 32), any depth, N <= 1024 (padded to a multiple of 16 with masked tokens),
 inference and training. Kernels are built per (d_msa, C) and per d_pair; pair-kernel warps / CTAs per SM: `PAIR_CFG` (128: 8 x 2,
-256: 4 x 3, 384: 6 x 1, 512: 4 x 1). BIG: `gate_out_w` is split into `gate_w` + `out_w` (one 128 KiB weight resident each),
+256: 4 x 3, 384: 6 x 1, 448: 4 x 1, 512: 4 x 1). BIG: `gate_out_w` is split into `gate_w` + `out_w` (one 128 KiB weight resident each),
 the backward uses `gate_bwd_big_w` with the saved gate and `ln_bwd_w` after a cuBLAS dy.
+
+EXTRA (`pwa_wide.EXTRA`, inference only: grad and the live row dropout are refused): (128, 512, 8 x 8) for OpenDDE-v2 (the d_msa 128 MSA
+kernels with the d_pair 512 pair kernels the BIG build uses) and (192, 448, 8 x 8) for Mol-1. d_msa 192 is the one width whose D / 32
+LayerNorm threads a row is not a power of two: `pwa_wide.cu` `ln_tile` takes `LCOL` channels a lane (32 at d_msa 64 / 128 / 256 -- the
+unchanged code, SASS-identical -- and 24 at 192: 8 threads a row, three 16-byte chunks each). d_pair 448 is a new `pair_wide.cu`
+instantiation (`PAIR_CFG` 448 from an H100 sweep of warps x CTAs per SM).
 
 - Forward: `pair_fwd3` (wide) -> `ln_vg_w` -> cuBLAS `o = w v` -> `gate_out_w`. Inference keeps no y: `gate_out_w` normalises m again.
 - Backward: `gate_bwd_w` -> cuBLAS dWo, `dv = w^T do`, `dw = do v^T` -> `dm_bwd_w` -> cuBLAS `[dWg; dWv] = dgv^T y` -> `pair_bwd3`
@@ -160,7 +167,8 @@ without an entry runs the decorator default (warned once). The CUDA kernels have
 
 - `cuda`: CUDA, sm_90, bf16 msa and pair, 4-D shapes, bool `[B, L]` mask, batch 1. MiniWorld width: N % 128, S even, N <= 1024
   (training) / 2048 (inference); with d_pair 256 / 384 / 512 (wide pair kernels) N <= 1024. Wide: d_msa in {64, 128}, d_pair in
-  {128, 256, 384}, 8 heads, C in {8, 16}, or (256, 512, 8 x 32) (BIG); 0 < N <= 1024. Every requirements row has a CUDA path.
+  {128, 256, 384}, 8 heads, C in {8, 16}, or (256, 512, 8 x 32) (BIG), or (inference only) (128, 512, 8 x 8) / (192, 448, 8 x 8); 0 < N <= 1024
+  (training) / 8192 (inference). Every requirements row has a CUDA path.
 - `triton`: bf16, d_msa a power of two >= 16, 1 <= C <= 128, n_head * C % 16 == 0, d_pair >= 16.
 - A `dead` instance returns msa in inference.
 

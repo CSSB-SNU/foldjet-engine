@@ -206,6 +206,23 @@ def _prebuild_sm80():
 
         yield sm80_bidir.glue  # its row LayerNorm (forward and backward)
         yield h100_sm90_generic._lt  # the residual out-projection (host-only cublasLt glue)
+    from foldjet_engine.kernels import _msa_card
+    from foldjet_engine.kernels.integrations import pwa_extra_sm80
+
+    def extra(r):
+        d = _kv(r["dims"])
+        return pwa_extra_sm80.supported(int(d["d_msa"]), int(d["d_pair"]), int(d.get("n_head", 8)), int(d.get("d_hidden", 0)))
+
+    # the 8 x 8 extra widths (OpenDDE-v2, Mol-1): inference on the A100 only (no sm_120a build of this path)
+    extra_rows = [r for r in family_rows("pair_weighted_averaging") if r["dtype"] in ("bfloat16", "master") and r["mode"] == "eval" and extra(r)]
+    if extra_rows and not _msa_card.sm120():
+        from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80, wide_sm80
+        from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90_generic, sm80_bidir
+
+        yield extra_sm80.ext
+        yield wide_sm80.ext  # softmax_keys
+        yield sm80_bidir.glue  # the row LayerNorm
+        yield h100_sm90_generic._lt  # the projections (host-only cublasLt glue)
     if pwa_rows:
         yield pwa.ext
         yield pwa._bmm_ext
