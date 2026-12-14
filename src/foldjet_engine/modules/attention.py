@@ -352,15 +352,16 @@ class AttentionPairBias(BackendModule, MasterWeights):
     # or float32 activations with float32 parameters (the TF32 path: attn_tf32 core, fp32 row / pair kernels, fp32 GEMMs), any batch B (the
     # one-row step per batch row inside each op, the weight packs made once; FoldJet 5I28 confidence head: its samples as B), 8 x 48 / 12 x
     # 32 / 16 x 24 / 24 x 16 heads at d_single 384 or 16 x 32 at 512, d_pair 128, 256 / 384 (8 or 16 heads) or 512 (16 heads), gate_bias, no
-    # QK-norm, L a multiple of 128; and, inference only (``kernels.augmented_attention.cuda.apb.X_CASES``, apb_rows_x_sm90.cu), 16 x 24 at
-    # d_single 384 with d_pair 448 / 320 (FoldJet Mol-1) and 8 x 64 at d_single 512 with d_pair 512 (FoldJet OpenDDE-v2's refiner), bf16 and
-    # fp32 activations; everything else is refused, never run elsewhere. extra_pair_bias (eval only, FoldJet R3: OpenDDE's
-    # refiner): added to the bias planes the pair pass writes, before the core, in the core's units (exp2; the fp32 core's key order). A100
+    # QK-norm, L a multiple of 128; and (``kernels.augmented_attention.cuda.apb.X_CASES``, apb_rows_x_sm90.cu; inference and training)
+    # 16 x 24 at d_single 384 with d_pair 448 / 320 (FoldJet Mol-1) and 8 x 64 at d_single 512 with d_pair 512 (FoldJet OpenDDE-v2's
+    # refiner), bf16 and fp32 activations; everything else is refused, never run elsewhere. extra_pair_bias (eval; with a gradient at
+    # X_CASES, FoldJet R3: OpenDDE's refiner): added to the bias planes the pair pass writes, before the core, in the core's units (exp2;
+    # the fp32 core's key order); its gradient is the core's dbias. A100
     # (sm_80): kernels/integrations/attention_pair_bias_sm80.py -- the fused C++ step (bf16 activations, any B, the same head layouts,
     # d_pair 128, any L, no gate_bias) and, for fp32 (TF32 core), the wider pairs (256 - 512) and gate_bias, the path composed from
     # the sm_80 attention kernels (any B, L a multiple of 128, head dims 16-64; both one step per batch row); no QK-norm; inference and
-    # training (the weight gradients summed over B). extra_pair_bias (eval only): the composed path, its planes added to the bias tensor it
-    # makes. Its ``refusal`` is the range there.
+    # training (the weight gradients summed over B). extra_pair_bias (eval; with a gradient at X_CASES): the composed path, its planes
+    # added to the bias tensor it makes. Its ``refusal`` is the range there.
     def _supports_cuda(self, single, pair, mask=None, extra_pair_bias=None) -> str | None:
         from foldjet_engine.kernels.integrations import attention_pair_bias_b200 as native
 
@@ -368,18 +369,30 @@ class AttentionPairBias(BackendModule, MasterWeights):
         if why is not None:
             return why
         grad = self._cuda_grad(single, pair, extra_pair_bias)
-        if extra_pair_bias is not None and grad:
-            # the training Functions keep the bias inside their passes and return no gradient for an additive logit term ("triton" does)
-            return "extra_pair_bias with a gradient: the cuda backend folds it into the inference ops' bias planes only (eval)"
+        if extra_pair_bias is not None and grad and not self._extra_grad_served(single):
+            # an additive logit term with a gradient (its gradient: the core's dbias) is served at the layouts of apb.X_CASES only
+            # (OpenDDE-v2's refiner): H100 training Functions, the A100 composed path
+            return (
+                "extra_pair_bias with a gradient: the cuda backend folds it into the inference ops' bias planes only (eval), but for "
+                "the H100 / A100 layouts of kernels.augmented_attention.cuda.apb.X_CASES"
+            )
         padded = not grad and single.shape[1] % 128 != 0  # inference pads L to a multiple of 128 (``_forward_cuda``)
         if single.is_cuda and _devcap(single.device) in _SM80_BUILDS:  # A100, or the RTX 5090 (sm_120a build)
             from foldjet_engine.kernels.integrations import attention_pair_bias_sm80 as sm80
 
             if extra_pair_bias is not None:  # the fused C++ step makes its bias inside the step: the composed path, whose bias is a tensor
-                generic = sm80._generic_refusal(self, single, pair, mask, False, padded)
+                generic = sm80._generic_refusal(self, single, pair, mask, grad, padded)
                 return None if generic is None else f"extra_pair_bias (A100: the composed path only): {generic}"
             return sm80.refusal(self, single, pair, mask, grad, padded)
         return native.refusal(self, single, pair, mask, grad, padded)
+
+    def _extra_grad_served(self, single) -> bool:
+        """extra_pair_bias with a gradient: H100 or A100, (heads, d_single, d_pair) in ``apb.X_CASES`` (the H100 training Functions / the
+        A100 composed path add the planes to the bias and hand out the core's dbias as their gradient)."""
+        from foldjet_engine.kernels.augmented_attention.cuda.apb import X_CASES
+
+        dp = self.to_bias.weight.shape[1]
+        return single.is_cuda and _devcap(single.device) in ((9, 0), (8, 0)) and (self.n_head, single.shape[-1], dp) in X_CASES
 
     def _pads(self, single, pair, mask, extra_pair_bias) -> bool:
         """Whether a ``cuda`` inference call at L % 128 != 0 runs padded: H100 always (its kernels take whole 128-token tiles); A100 on the
@@ -450,12 +463,12 @@ class AttentionPairBias(BackendModule, MasterWeights):
             from foldjet_engine.kernels.integrations import attention_pair_bias_sm80 as sm80
 
             if extra is not None:
-                return sm80.update_generic(self, single, pair, mask, False, extra=extra)
+                return sm80.update_generic(self, single, pair, mask, self._cuda_grad(single, pair, extra_pair_bias), extra=extra)
             if self._cuda_grad(single, pair):
                 return sm80.update_train(self, single, pair, mask)
             return sm80.update_inference(self, single, pair, mask)
-        if self._cuda_grad(single, pair):
-            return native.update_train(self, single, pair, mask)
+        if self._cuda_grad(single, pair, extra_pair_bias):
+            return native.update_train(self, single, pair, mask, extra=extra)
         return native.update_inference(self, single, pair, mask, extra=extra)
 
     # ------------------------------------------------------------------------------------------------------------- library backends

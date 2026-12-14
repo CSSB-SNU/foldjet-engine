@@ -873,7 +873,7 @@ def _gfwd(
     extra: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     """single [B, L, D], pair [B, L, L, dp], mask [B, L] or None -> [single + APB(single, pair)], with ``save`` also, per batch row,
-    s, the LN statistics, qkvg, bias, o, lse, og. ``extra`` [B, H, L, L] (inference, ``save`` False): an additive logit term
+    s, the LN statistics, qkvg, bias, o, lse, og. ``extra`` [B, H, L, L]: an additive logit term
     (``extra_pair_bias``) added to the bias in the core's units. B > 1: the one-row composition per batch row, the packs made once,
     each row's output copied into its slice of the one output."""
     packs = _gpack(params, heads, gate_bias, single.dtype, save)
@@ -905,11 +905,13 @@ def _gfwd(
     return [out, *saved]
 
 
-def _gbwd_fake(dout, single, pair, mask, params, saved, heads, gate_bias, eps_p):
-    return [torch.empty_like(single), torch.empty_like(pair), *(torch.empty_like(p) for p in params)]
+def _gbwd_fake(dout, single, pair, mask, params, saved, heads, gate_bias, eps_p, extra_grad=False):
+    B, L = single.shape[:2]
+    ex = [single.new_empty((B, heads, L, L), dtype=torch.float32)] if extra_grad else []
+    return [torch.empty_like(single), torch.empty_like(pair), *(torch.empty_like(p) for p in params), *ex]
 
 
-def _gbwd_row(dout, single, pair, mask, params, saved, heads, gate_bias, eps_p, packs, dz_out=None, db_out=None) -> list:
+def _gbwd_row(dout, single, pair, mask, params, saved, heads, gate_bias, eps_p, packs, dz_out=None, db_out=None, dex_out=None) -> list:
     """One batch row of ``_gbwd``: [d single (its dtype), d pair, *d params (fp32)]; ``dz_out`` (B > 1): the row of the batch's pair
     gradient that d pair is written into (no copy of the pair-sized gradient). ``db_out`` (``_tc_pair``): the row of the batch's fp32
     bias gradient [H, L, L] the core writes; the pair side is then the caller's (one launch for the batch) and d pair and the two
@@ -943,6 +945,8 @@ def _gbwd_row(dout, single, pair, mask, params, saved, heads, gate_bias, eps_p, 
             _, _, _, db = sm80.plain_backward(
                 q, k, v, dob, bias, o, lse.view(1, heads, L), 1, L, heads, hdp, db_natural=True, sm_scale=scale, dq=dq, dk=dk, dv=dv
             )
+        if dex_out is not None:  # extra_pair_bias (FoldJet OpenDDE-v2 refiner): its gradient is the logits' (natural units)
+            dex_out.copy_(db.view(dex_out.shape))
         m = None if mask is None else mask.reshape(L)
         dz, dwf = (
             (None, None)
@@ -986,8 +990,10 @@ def _gbwd(
     heads: int,
     gate_bias: float,
     eps_p: float,
+    extra_grad: bool = False,
 ) -> list[torch.Tensor]:
-    """The backward of ``_gfwd`` (``save=True``): [d single, d pair, *d params] (each in its input's dtype). The single side and the
+    """The backward of ``_gfwd`` (``save=True``): [d single, d pair, *d params] (each in its input's dtype); ``extra_grad``: also the
+    extra_pair_bias gradient [B, H, L, L] fp32 last (each row's natural-unit bias gradient). The single side and the
     attention core run per batch row (d single copied into its row). The pair side either runs once for the batch (``_tc_pair``: the
     core writes each row's bias gradient into one [B, H, L, L] tensor, then one tensor-core launch writes the batch's d pair and each
     row's folded-weight gradient) or per row on the one-pass kernel (d pair written into its row). The parameter gradients are summed in
@@ -1000,6 +1006,7 @@ def _gbwd(
     dx = None if B == 1 else torch.empty_like(single)
     dz = None if B == 1 or tc else torch.empty_like(pair)
     db = torch.empty(B, heads, L, L, device=single.device, dtype=torch.float32) if tc else None
+    dex = torch.empty(B, heads, L, L, device=single.device, dtype=torch.float32) if extra_grad else None
     rows: list[list] = []
     for b in range(B):
         dxb, dzb, *grads = _gbwd_row(
@@ -1015,6 +1022,7 @@ def _gbwd(
             packs,
             None if dz is None else dz[b : b + 1],
             None if db is None else db[b],
+            None if dex is None else dex[b],
         )
         if B == 1:
             dx, dz = dxb, (dz if dzb is None else dzb)
@@ -1036,15 +1044,16 @@ def _gbwd(
     assert dx is not None and dz is not None
     outs = [torch.empty(p.shape, device=p.device, dtype=p.dtype) for p in params]
     torch._foreach_copy_(outs, total)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
-    return [dx, dz, *outs]
+    return [dx, dz, *outs, *([dex] if dex is not None else [])]
 
 
 class _Generic(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, single, pair, mask, heads, gate_bias, eps_s, eps_p, *params):
-        out, *saved = _gfwd(single, pair, mask, list(params), heads, gate_bias, eps_s, eps_p, True)
+    def forward(ctx, single, pair, mask, heads, gate_bias, eps_s, eps_p, extra, *params):
+        out, *saved = _gfwd(single, pair, mask, list(params), heads, gate_bias, eps_s, eps_p, True, extra)
         ctx.save_for_backward(single, pair, *params, *saved)
         ctx.meta = (mask, heads, gate_bias, eps_p, len(params))
+        ctx.extra = None if extra is None else extra.dtype
         return out
 
     @staticmethod
@@ -1053,7 +1062,8 @@ class _Generic(torch.autograd.Function):
         mask, heads, gate_bias, eps_p, npar = ctx.meta
         v = ctx.saved_tensors
         single, pair, params, saved = v[0], v[1], list(v[2 : 2 + npar]), list(v[2 + npar :])
-        ds, dz, *pg = _gbwd(dout.contiguous(), single, pair, mask, params, saved, heads, gate_bias, eps_p)
+        ds, dz, *pg = _gbwd(dout.contiguous(), single, pair, mask, params, saved, heads, gate_bias, eps_p, ctx.extra is not None)
+        dex = pg.pop().to(ctx.extra) if ctx.extra is not None else None
         need = ctx.needs_input_grad
         return (
             ds if need[0] else None,
@@ -1063,7 +1073,8 @@ class _Generic(torch.autograd.Function):
             None,
             None,
             None,
-            *(g if need[7 + i] else None for i, g in enumerate(pg)),
+            dex if need[7] else None,
+            *(g if need[8 + i] else None for i, g in enumerate(pg)),
         )
 
 
@@ -1071,13 +1082,12 @@ def update_generic(
     module, single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None, grad: bool, extra: torch.Tensor | None = None
 ) -> torch.Tensor:
     """The composed path (``_generic_refusal`` must have returned None): single + APB(single, pair), B >= 1 rows. ``extra``: [B, H, L, L]
-    logit planes (``extra_pair_bias``), inference only."""
-    if extra is not None and grad:
-        raise ValueError("extra_pair_bias: the composed path takes it at inference only")
+    logit planes (``extra_pair_bias``), added to the bias; with ``grad`` its gradient is the core's bias gradient (FoldJet OpenDDE-v2's
+    refiner)."""
     args = (module.n_head, float(module.gate_bias), float(module.ln_single.eps), float(module.ln_pair.eps))
     m = None if mask is None else mask.contiguous()
     with torch.autocast("cuda", enabled=False):
         single, pair = single.contiguous(), pair.contiguous()
         if grad:
-            return _Generic.apply(single, pair, m, *args, *_gparams(module))
+            return _Generic.apply(single, pair, m, *args, extra, *_gparams(module))
         return _gfwd(single, pair, m, _gparams(module), *args, False, extra)[0]
