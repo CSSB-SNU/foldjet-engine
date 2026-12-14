@@ -212,6 +212,8 @@ def _h100(cells):
         else:
             if ev:
                 yield _call(h100_b200style_ss_regtune._kernel, d, h, False, h100_b200style_ss_regtune._config(d, False))
+                if h == d:  # the plane-halved inference of a long L (h100_b200style._run_forward: front + contraction per half of the channels)
+                    yield _call(h100_b200style_ss_regtune._kernel, d, h // 2, False, h100_b200style_ss_regtune._config(d, False))
             if tr:
                 for backward in (False, True):
                     yield _call(h100_b200style_ss_saved._kernel, d, h, backward, h100_b200style_ss_saved._config(d, backward))
