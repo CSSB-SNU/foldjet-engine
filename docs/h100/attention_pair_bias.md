@@ -69,7 +69,10 @@ points), so the shared extensions' sources and keys stay as they were:
   shapes form Wf in torch).
 - `pair_bias32_fwd_x` (TF32 path): (8, 512) is the shared `pair_bias32_fwd_k`; 448 / 320 run `pair_bias32x_fwd_k`, the shared kernel with
   a partial last 128-channel chunk (only the lanes below (d_pair % 128) / 4 load it; the others hold zeros, which add nothing to the row
-  statistics or the head dots).
+  statistics or the head dots), written into planes of row length LO >= L.
+- fp32 at a ragged L with L % 32 == 0 (OpenDDE-v2's refiner at 2976 tokens): `_inference32_x` runs the TF32 core at L rounded up to 128
+  with only single / mask padded; the pass writes the real [L, L] block of the padded planes from the unpadded pair (a padded copy of the
+  fp32 [2976, 2976, 512] pair was 18 GB and made the call slower than the reference).
 
 The cores are the family's: the gated `attn_fwd.cu` at `DHP=64 ROW_WIDTH=512` for 8 x 64 (new build), the existing 16 x 24 (32 wide) build
 for Mol-1; TF32: `attn_tf32.cu NHP=8 DHP=64` (new build) and `NHP=16 DHP=32`.

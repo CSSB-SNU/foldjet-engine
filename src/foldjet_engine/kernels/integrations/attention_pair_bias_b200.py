@@ -1880,6 +1880,8 @@ def inference32(
     E = _rows().ext()
     if torch.cuda.get_device_capability(single.device) == (10, 0):
         return _inference32_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra, lp)
+    if _rows().is_x(H, dp):  # H100 inference (apb.X_CASES): its own pair pass, any L % 32 == 0 read as it is
+        return _inference32_x(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra)
     with torch.cuda.device(single.device):
         w3, b3, wv, wo, wf = _inference32_packs(leaves, gate_bias)
         out = torch.empty_like(single)
@@ -1891,15 +1893,52 @@ def inference32(
             qkg = torch.addmm(b3, xa, w3.t())
             vt = torch.mm(wv, xa.t())
             bias = x.new_empty((H, L, L))
-            if _rows().is_x(H, dp):  # H100 inference (apb.X_CASES): d_pair 448 / 320 (16 heads) or 512 with 8 heads
-                _rows().ext_x().pair_bias32_fwd_x(pair[b].view(L * L, dp), wf, _row(mask, b), bias, L, eps_p, -math.inf)
-            else:
-                E.pair_bias32_fwd(pair[b].view(L * L, dp), wf, _row(mask, b), bias, None, None, L, eps_p, -math.inf)
+            E.pair_bias32_fwd(pair[b].view(L * L, dp), wf, _row(mask, b), bias, None, None, L, eps_p, -math.inf)
             if extra is not None:
                 bias.add_(extra[b].to(bias.dtype)[:, :, _key_perm32(L, single.device)[0]], alpha=LOG2E)
             _sm90().tf32_gated_inference(qkg, vt, bias, 0, 1, 2 * W, nh=H, dh=dhp, kmask=None if km is None else km[b : b + 1])
             y.addmm_(qkg[:, :W], wo.t())
         return out
+
+
+def _inference32_x(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra):
+    """``inference32`` at the H100-inference-only layouts (``apb.X_CASES``): the same packs, LN rows, GEMMs and TF32 core, the pair pass
+    ``pair_bias32_fwd_x`` (apb_rows_x_sm90.cu). L % 128 != 0 (L % 32 == 0: OpenDDE-v2's refiner at 2976 structural tokens): the core runs
+    at ``lq`` = L rounded up to 128 -- single rows zero-padded, the pad keys masked (-inf), the pad query rows dropped -- and the PAIR is
+    read as it is: the pass writes the real [L, L] block of the [H, lq, lq] planes (row length lq; a whole group of 8 keys per 8 columns,
+    so the key order of the real block is the unpadded one), the rest filled here (pad keys -inf, the real keys of the pad query rows 0).
+    No padded copy of the [L, L, d_pair] fp32 pair (18 GB at L 2976 x 512)."""
+    B, L = single.shape[:2]
+    H, _, dhp, W, D, dp = _geometry32(leaves)
+    E, X = _rows().ext(), _rows().ext_x()
+    lq = -(-L // 128) * 128
+    dev = single.device
+    with torch.cuda.device(dev):
+        w3, b3, wv, wo, wf = _inference32_packs(leaves, gate_bias)
+        if lq != L:
+            single = torch.nn.functional.pad(single, (0, 0, 0, lq - L))
+            keys = torch.zeros((B, lq), dtype=torch.bool, device=dev)
+            keys[:, :L] = True if mask is None else mask
+            km = kernel_mask(keys, lq)
+        else:
+            km = kernel_mask(mask, L)
+        out = torch.empty_like(single)
+        xa = single.new_empty((lq, D))
+        for b in range(B):
+            x, y = single[b], out[b]
+            E.ln_rows(x, leaves[0], leaves[1], xa, None, eps_s, y)
+            qkg = torch.addmm(b3, xa, w3.t())
+            vt = torch.mm(wv, xa.t())
+            bias = x.new_empty((H, lq, lq))
+            X.pair_bias32_fwd_x(pair[b].view(L * L, dp), wf, _row(mask, b), bias, L, lq, eps_p, -math.inf)
+            if lq != L:
+                bias[:, L:, :L] = 0
+                bias[:, :, L:] = -math.inf
+            if extra is not None:
+                bias[:, :L, :L].add_(extra[b].to(bias.dtype)[:, :, _key_perm32(L, dev)[0]], alpha=LOG2E)
+            _sm90().tf32_gated_inference(qkg, vt, bias, 0, 1, 2 * W, nh=H, dh=dhp, kmask=None if km is None else km[b : b + 1])
+            y.addmm_(qkg[:, :W], wo.t())
+        return out if lq == L else out[:, :L].contiguous()
 
 
 _B200_TF32_CORES: dict = {}

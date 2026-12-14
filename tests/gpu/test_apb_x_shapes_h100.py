@@ -4,8 +4,9 @@ d_single 384) and OpenDDE-v2's structural refiner (8 heads x 64 at d_single 512,
 
 Against the float64 PyTorch gold (``module.double()``, inputs cast up): the ``cuda`` output is within the accuracy measurer's GREEN bound
 ``max(err_pytorch, fixed)`` for master and within the family's float32 level (not RED, <= 3e-4) for float32 (``fixed`` 8e-3 master,
-1e-5 float32; TF32 products allowed in float32, as the measurer runs), at L a multiple of 128 and ragged (the padded / ragged-pair
-paths), B = 1 and B = 3; a batched call equals its one-row calls bitwise; a call with a gradient refuses the ``X_CASES`` layouts.
+1e-5 float32; TF32 products allowed in float32, as the measurer runs), at L a multiple of 128 and ragged (200; 224 = 7 x 32 also takes
+the fp32 ragged-pair path), B = 1, 2, 3; a batched call equals its one-row calls bitwise; a call with a gradient refuses the
+``X_CASES`` layouts.
 """
 
 from __future__ import annotations
@@ -66,7 +67,7 @@ def _err(x: torch.Tensor, gold: torch.Tensor) -> float:
 
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90)")
 @pytest.mark.parametrize("dtype", ["master", "float32"])
-@pytest.mark.parametrize(("samples", "length"), [(1, 256), (3, 128), (1, 200)])
+@pytest.mark.parametrize(("samples", "length"), [(1, 256), (3, 128), (1, 200), (2, 224)])
 @pytest.mark.parametrize(("d_single", "d_pair", "heads", "extra"), LAYOUTS)
 def test_x_inference_vs_fp64(d_single: int, d_pair: int, heads: int, extra: bool, samples: int, length: int, dtype: str) -> None:
     m = _built(d_single, d_pair, heads, dtype)

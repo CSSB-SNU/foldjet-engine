@@ -11,13 +11,13 @@
 //   prep_x             ``prep`` for any (heads, head dim, d_pair) in ONE launch: W q | k | v | g, its bias, Wo, and Wf over all d_pair
 //                      columns (the shared ``prep`` writes Wf over 128 columns; its callers then form a wide Wf in torch). The same
 //                      arithmetic per element (each parameter rounded to bf16 first, then scaled).
-//   pair_bias32_fwd_x  the fp32 pair -> bias pass of the TF32 path: (8, 512) is the shared pair_bias32_fwd_k; 448 / 320 run
-//                      pair_bias32x_fwd_k below, the shared kernel with its last 128-column chunk partial (lane l holds channels
+//   pair_bias32_fwd_x  the fp32 pair -> bias pass of the TF32 path at (16, 448), (16, 320), (8, 512): pair_bias32x_fwd_k below, the
+//                      shared pair_bias32_fwd_k with a partial last 128-column chunk when d_pair % 128 != 0 (lane l holds channels
 //                      4 l + 128 v; in the last chunk only the lanes below (d_pair % 128) / 4 load, the others hold zeros that add
-//                      nothing to the row sums or the head dots).
+//                      nothing to the row sums or the head dots) and a plane row length LO >= L (a ragged L: the pair read as it is).
 // SPDX-License-Identifier: Apache-2.0
 // Modified from apb_rows.cu's pair_bias32_fwd_k (see licenses/THIRD_PARTY_NOTICES.md): partial last channel chunk; inference only (no
-// row stats, no transposed copy).
+// row stats, no transposed copy), output planes of row length LO.
 #include <torch/extension.h>
 #pragma push_macro("PYBIND11_MODULE")
 #undef PYBIND11_MODULE
@@ -122,15 +122,16 @@ void prep_x(at::Tensor wq, at::Tensor bq, at::Tensor wk, at::Tensor wv, at::Tens
 }
 
 // ------------------------------------------------------------------------------------------------ fp32 pair -> bias (TF32 path)
-// pair_bias32_fwd_k (apb_rows.cu) for a pair width that is a multiple of 64 but not of 128: V = ceil(DPW / 128) chunks of 128 channels,
+// pair_bias32_fwd_k (apb_rows.cu) for a pair width that is a multiple of 64: V = ceil(DPW / 128) chunks of 128 channels,
 // the last one live on the lanes below VT = (DPW % 128) / 4. Dead slots load nothing and are zero (also after the mean is taken off), so
-// the row sums and the head dots are those of the DPW real channels. Inference only: no ST, no TP.
+// the row sums and the head dots are those of the DPW real channels (DPW % 128 == 0: every slot live, the shared kernel's arithmetic).
+// Inference only: no ST, no TP; OUT planes [NH, LO, LO] (the real [L, L] block written).
 template <int NH, int DPW>
 __global__ void __launch_bounds__(32 * fw32<NH>()) pair_bias32x_fwd_k(const float* __restrict__ Z, const float* __restrict__ WF,
-    const bool* __restrict__ MASK, float* __restrict__ OUT, int L, float eps, float neg) {
+    const bool* __restrict__ MASK, float* __restrict__ OUT, int L, int LO, float eps, float neg) {
   constexpr int NHP = nhp32<NH>(), R = r32<NH>(), V = (DPW + 127) / 128, VF = DPW / 128, VT = (DPW % 128) / 4, FW = fw32<NH>(),
                 NTH = 32 * FW, IT = 32 / R / FW;
-  static_assert(DPW % 64 == 0 && VT > 0, "a pair width that is a multiple of 64 but not of 128");
+  static_assert(DPW % 64 == 0, "a pair width that is a multiple of 64");
   extern __shared__ __align__(16) float sm32[];
   float* wsm = sm32;                                                        // [NH][DPW]
   float* ts = sm32 + NH * DPW;                                              // [NHP][33]
@@ -217,36 +218,35 @@ __global__ void __launch_bounds__(32 * fw32<NH>()) pair_bias32x_fwd_k(const floa
     __syncthreads();
     for (int e = threadIdx.x; e < NH * 32; e += NTH) {                       // position j0 + l holds key j0 + kperm8(l)
       const int h = e >> 5, l = e & 31, key = kperm8(l);
-      OUT[((long)h * L + i) * L + j0 + l] = (MASK == nullptr || MASK[j0 + key]) ? ts[h * 33 + key] : neg;
+      OUT[((long)h * LO + i) * LO + j0 + l] = (MASK == nullptr || MASK[j0 + key]) ? ts[h * 33 + key] : neg;
     }
     __syncthreads();
   }
 }
 
-template <int NH, int DPW, typename K>
-void pair32x_launch(K k, const at::Tensor& z, const at::Tensor& wf, const c10::optional<at::Tensor>& mask, at::Tensor& out, int64_t L,
+template <int NH, int DPW>
+void pair32x_launch(const at::Tensor& z, const at::Tensor& wf, const c10::optional<at::Tensor>& mask, at::Tensor& out, int64_t L, int64_t LO,
                     float eps, float neg) {
+  auto k = pair_bias32x_fwd_k<NH, DPW>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem32f<NH, DPW>()));
   const long ntile = L * (L / 32);
   const unsigned grid = (unsigned)std::min<long>((long)(2048 / (32 * fw32<NH>())) * nsm_of(z), ntile);
-  if constexpr (DPW % 128 == 0)
-    k<<<grid, 32 * fw32<NH>(), smem32f<NH, DPW>(), S()>>>(CP<float>(z), CP<float>(wf), mask ? CP<bool>(*mask) : nullptr, P<float>(out),
-                                                       nullptr, nullptr, (int)L, eps, neg);
-  else
-    k<<<grid, 32 * fw32<NH>(), smem32f<NH, DPW>(), S()>>>(CP<float>(z), CP<float>(wf), mask ? CP<bool>(*mask) : nullptr, P<float>(out),
-                                                       (int)L, eps, neg);
+  k<<<grid, 32 * fw32<NH>(), smem32f<NH, DPW>(), S()>>>(CP<float>(z), CP<float>(wf), mask ? CP<bool>(*mask) : nullptr, P<float>(out), (int)L,
+                                                     (int)LO, eps, neg);
 }
-// z [L L, dp] fp32, wf [nh, dp] fp32 (scaled by the caller), mask [L] bool or None -> out [nh, L, L] fp32 in the TF32 core's key order
-void pair_bias32_fwd_x(at::Tensor z, at::Tensor wf, c10::optional<at::Tensor> mask, at::Tensor out, int64_t L, double eps, double neg) {
+// z [L L, dp] fp32, wf [nh, dp] fp32 (scaled by the caller), mask [L] bool or None -> out [nh, lo, lo] fp32 in the TF32 core's key order:
+// the real [L, L] block of planes of row length lo = LO > 0 ? LO : L (a ragged L read as it is; the caller fills the pad)
+void pair_bias32_fwd_x(at::Tensor z, at::Tensor wf, c10::optional<at::Tensor> mask, at::Tensor out, int64_t L, int64_t LO, double eps,
+                       double neg) {
   chk(z, at::kFloat, "pair"); chk(wf, at::kFloat, "wf"); chk(out, at::kFloat, "bias");
-  const int64_t nh = wf.size(0), dp = wf.size(1);
+  const int64_t nh = wf.size(0), dp = wf.size(1), lo = LO > 0 ? LO : L;
   TORCH_CHECK((nh == 16 && (dp == 448 || dp == 320)) || (nh == 8 && dp == 512), "pair_bias32_fwd_x: (16, 448), (16, 320) or (8, 512)");
-  TORCH_CHECK(L % 32 == 0 && z.numel() == L * L * dp && out.numel() == nh * L * L, "pair_bias32_fwd_x shapes");
+  TORCH_CHECK(L % 32 == 0 && lo >= L && z.numel() == L * L * dp && out.numel() == nh * lo * lo, "pair_bias32_fwd_x shapes");
   if (mask) { chk(*mask, at::kBool, "mask"); TORCH_CHECK(mask->numel() == L, "mask [L]"); }
   const at::cuda::CUDAGuard gd(z.device());
-  if (dp == 448) pair32x_launch<16, 448>(pair_bias32x_fwd_k<16, 448>, z, wf, mask, out, L, (float)eps, (float)neg);
-  else if (dp == 320) pair32x_launch<16, 320>(pair_bias32x_fwd_k<16, 320>, z, wf, mask, out, L, (float)eps, (float)neg);
-  else pair32x_launch<8, 512>(pair_bias32_fwd_k<8, 512>, z, wf, mask, out, L, (float)eps, (float)neg);
+  if (dp == 448) pair32x_launch<16, 448>(z, wf, mask, out, L, lo, (float)eps, (float)neg);
+  else if (dp == 320) pair32x_launch<16, 320>(z, wf, mask, out, L, lo, (float)eps, (float)neg);
+  else pair32x_launch<8, 512>(z, wf, mask, out, L, lo, (float)eps, (float)neg);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
