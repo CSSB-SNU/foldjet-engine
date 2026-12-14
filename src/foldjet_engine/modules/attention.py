@@ -357,7 +357,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
     # fp32 activations; everything else is refused, never run elsewhere. extra_pair_bias (eval only, FoldJet R3: OpenDDE's
     # refiner): added to the bias planes the pair pass writes, before the core, in the core's units (exp2; the fp32 core's key order). A100
     # (sm_80): kernels/integrations/attention_pair_bias_sm80.py -- the fused C++ step (bf16 activations, any B, the same head layouts,
-    # d_pair 128, any L, no gate_bias) and, for fp32 (TF32 core), the wider pairs (256 / 384 / 512) and gate_bias, the path composed from
+    # d_pair 128, any L, no gate_bias) and, for fp32 (TF32 core), the wider pairs (256 - 512) and gate_bias, the path composed from
     # the sm_80 attention kernels (any B, L a multiple of 128, head dims 16-64; both one step per batch row); no QK-norm; inference and
     # training (the weight gradients summed over B). extra_pair_bias (eval only): the composed path, its planes added to the bias tensor it
     # makes. Its ``refusal`` is the range there.
