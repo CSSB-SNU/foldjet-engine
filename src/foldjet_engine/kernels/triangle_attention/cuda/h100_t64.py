@@ -17,6 +17,13 @@ import torch
 from foldjet_engine.kernels._nvcc import ensure_cuda_home, load_extension
 from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import _flags
 
+import os
+
+
+def _skipdefs() -> tuple[str, ...]:
+    """FJE_T64_NOSKIP=1 (experiments): the tail-tile skips off (T64_SKIPK / T64_SKIPQ)."""
+    return ("T64_SKIPK=0", "T64_SKIPQ=0") if os.environ.get("FJE_T64_NOSKIP") == "1" else ()
+
 _SRC = Path(__file__).with_name("h100_sources")
 
 
@@ -42,6 +49,7 @@ def pad_bias(sbias: torch.Tensor) -> torch.Tensor:
 
 @functools.lru_cache(maxsize=None)
 def _core_h16(defs: tuple[str, ...] = ()):
+    defs = (*defs, *_skipdefs())
     """The inference core on fp16 operands for any S % 64 == 0 (``triattn_h16_t64_sm90.cu``); sbias [B, H, S, Sp]."""
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
@@ -123,6 +131,7 @@ def front_bias(qkvb, mask, B, L, H, bias_col, scale, pad=True):
 
 @functools.lru_cache(maxsize=None)
 def _core_bf16(defs: tuple[str, ...] = ()):
+    defs = (*defs, *_skipdefs())
     """The bf16 training forward core for any S % 64 == 0 (``triattn_t64_sm90.cu``); sbias [B, H, S, Sp]."""
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)

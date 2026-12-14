@@ -93,10 +93,10 @@ using namespace sm90;
 #define TA_DYN 1          // dynamic task schedule (a global counter)
 #endif
 #ifndef T64_SKIPK
-#define T64_SKIPK 1       // len64: the 64-key tail tile of an S that is not a multiple of 128 exponentiates / accumulates its 64 live keys only
+#define T64_SKIPK 0       // len64: 1: the 64-key tail tile exponentiates / accumulates its 64 live keys only (measured 8-17 % SLOWER than computing the dead half: off)
 #endif
 #ifndef T64_SKIPQ
-#define T64_SKIPQ 1       // len64: a warpgroup whose 64 queries of the tail query tile are past S does no attention work (ring bookkeeping only)
+#define T64_SKIPQ 0       // len64: 1: a warpgroup whose 64 queries of the tail query tile are past S does no attention work (measured slower: off)
 #endif
 #ifndef KM_MAXB
 #define KM_MAXB 64        // the most batch elements whose live key tiles the kernel counts from the key mask itself (KM)
