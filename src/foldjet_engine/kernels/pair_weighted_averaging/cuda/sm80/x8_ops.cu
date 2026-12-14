@@ -1,6 +1,9 @@
-// x192_ops.cu -- the A100 (sm_80) fused MSA-side kernels of ops.cu (ln_v, gate_out, glue, dgv_bwd) instantiated at d_msa 192, 8 heads x 8
-// (Mol-1; integrations/pwa_extra_sm80.py). The kernels are the headers' own templates (the shapes ops.cu builds are unchanged); this file holds
-// their launchers for the one width, as ops.cu's at the others:
+// x8_ops.cu -- the A100 (sm_80) fused kernels of ops.cu at the 8 x 8 widths it does not build (OpenDDE-v2 d_msa 128 / d_pair 512, Mol-1
+// d_msa 192 / d_pair 448; integrations/pwa_extra_sm80.py). The kernels are the headers' own templates (the shapes ops.cu builds are
+// unchanged); this file holds their launchers, as ops.cu's at the other widths:
+//   pair_fwd  d_pair 448 / 512 (8 warps, one tile each; the row of logits fp32, bf16 or in the output rows as ops.cu)
+//   pair_bwd  d_pair 448 / 512 (8 warps, one tile buffer each)
+// and, at d_msa 192:
 //   ln_v      tiles of 128 MSA rows (137 KiB of shared memory)
 //   gate_out  GO_NW warps (16 rows each): the 8-warp tile of ops.cu needs 170 KiB at d_msa 192, past the A100's 163 KiB
 //   glue      4 warps (the d_msa 128 grid)
@@ -15,6 +18,8 @@
 #include "pwa_gate_out_sm80.cuh"
 #include "pwa_glue_sm80.cuh"
 #include "pwa_ln_v_sm80.cuh"
+#include "pwa_pair_bwd_sm80.cuh"
+#include "pwa_pair_fwd_sm80.cuh"
 #include "../../../_sm_count.cuh"
 
 #ifndef GO_NW
@@ -45,9 +50,77 @@ int num_sms() { return mw::sm_count(); }
 void check_shapes(const torch::Tensor& m, const torch::Tensor& w8c, const char* name) {
   TORCH_CHECK(m.dim() == 3 && m.size(2) == D && w8c.dim() == 2 && w8c.size(0) == 8 * C && w8c.size(1) == D, name, ": d_msa 192, 8 x 8");
 }
+void check_mask(const torch::Tensor& t, int64_t n, const char* name) {
+  TORCH_CHECK(t.numel() == 0 || (t.is_cuda() && t.scalar_type() == at::kByte && t.is_contiguous() && t.numel() == n), name, ": uint8 [", n, "] (or empty)");
+}
+
+// ops.cu's launch_pair_fwd / launch_pair_bwd
+template <int DZ> void launch_pair_fwd(const pwa80::PairFwdParams& p, cudaStream_t st) {
+  using G = pwa80::PairFwdCfg<DZ>;
+  const int smem = G::FIXED + 8 * (p.L + 4) * 4;
+  if (smem <= MWE_SMEM_MAX) {
+    raise_smem(pwa80::pwa_pair_fwd_kernel<DZ>, MWE_SMEM_MAX);
+    pwa80::pwa_pair_fwd_kernel<DZ><<<p.L, G::NTHR, smem, st>>>(p);
+  } else {
+    const int smem16 = G::FIXED + 8 * (p.L + 4) * 2;
+    if (smem16 <= MWE_SMEM_MAX) {
+      raise_smem(pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16>, MWE_SMEM_MAX);
+      pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16><<<p.L, G::NTHR, smem16, st>>>(p);
+    } else {
+      raise_smem(pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16, true>, G::FIXED);
+      pwa80::pwa_pair_fwd_kernel<DZ, __nv_bfloat16, true><<<p.L, G::NTHR, G::FIXED, st>>>(p);
+    }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+template <int DZ> void launch_pair_bwd(const pwa80::PairBwdParams& p, cudaStream_t st) {
+  using G = pwa80::PairBwdCfg<DZ>;
+  const int smem = G::TILES + G::PREP + 16 * p.L;
+  TORCH_CHECK(smem <= MWE_SMEM_MAX, "pair_bwd: L too long for shared memory");
+  raise_smem(pwa80::pwa_pair_bwd_kernel<DZ, 1>, MWE_SMEM_MAX);
+  pwa80::pwa_pair_bwd_kernel<DZ, 1><<<p.L, G::NTHR, smem, st>>>(p);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 int glue_ctas(int ntile) { return std::max(1, std::min(ntile, num_sms() * 2 / pwa80::GlueCfg<D, C>::NG)); }
 int dgv_ctas(int ntile) { return std::min(ntile, num_sms()); }
 }  // namespace
+
+// z [L, L, DZ] bf16 (DZ 448 / 512), key mask uint8 [L] (empty: all valid), lnw / lnb fp32 [DZ], wb [8, DZ] bf16 -> w [8, L, L] bf16
+void pair_fwd(torch::Tensor z, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wb, torch::Tensor w, double eps) {
+  check_bf16(z, "z"); check_bf16(wb, "wb"); check_bf16(w, "w"); check_f32(lnw, "lnw"); check_f32(lnb, "lnb");
+  const int L = (int)z.size(0), DZ = (int)z.size(2);
+  TORCH_CHECK(z.dim() == 3 && z.size(1) == L && L % 16 == 0 && wb.sizes() == torch::IntArrayRef({8, DZ}) && w.sizes() == torch::IntArrayRef({8, L, L}), "pair_fwd shapes");
+  check_mask(mask, L, "mask");
+  const at::cuda::CUDAGuard guard(z.device());
+  pwa80::PairFwdParams p;
+  p.z = ptr<__nv_bfloat16>(z); p.mask = mask.numel() ? reinterpret_cast<const uint8_t*>(mask.data_ptr()) : nullptr; p.lnw = lnw.data_ptr<float>(); p.lnb = lnb.data_ptr<float>();
+  p.wb = ptr<__nv_bfloat16>(wb); p.w = reinterpret_cast<__nv_bfloat16*>(w.data_ptr()); p.L = L; p.eps = (float)eps;
+  auto st = at::cuda::getCurrentCUDAStream();
+  if (DZ == 448) launch_pair_fwd<448>(p, st);
+  else if (DZ == 512) launch_pair_fwd<512>(p, st);
+  else TORCH_CHECK(false, "pair_fwd: d_pair must be 448 or 512");
+}
+
+// ops.cu's pair_bwd at d_pair 448 / 512: dw fp32 [8 ns, L, L] -> dz bf16, pM fp32 [L, 8, DZ], pS fp32 [L, 8]
+void pair_bwd(torch::Tensor z, torch::Tensor w, torch::Tensor dw, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wb, torch::Tensor dz, torch::Tensor pM,
+              torch::Tensor pS, double eps) {
+  check_bf16(z, "z"); check_bf16(w, "w"); check_bf16(wb, "wb"); check_bf16(dz, "dz"); check_f32(dw, "dw"); check_f32(lnw, "lnw"); check_f32(lnb, "lnb"); check_f32(pM, "pM"); check_f32(pS, "pS");
+  const int L = (int)z.size(0), DZ = (int)z.size(2);
+  TORCH_CHECK(z.dim() == 3 && z.size(1) == L && L % 16 == 0 && w.sizes() == torch::IntArrayRef({8, L, L}) && dw.dim() == 3 && dw.size(0) % 8 == 0 && dw.size(0) >= 8 &&
+              dw.size(1) == L && dw.size(2) == L && dz.sizes() == z.sizes() && pM.numel() == (int64_t)L * 8 * DZ && pS.numel() == (int64_t)L * 8 &&
+              wb.sizes() == torch::IntArrayRef({8, DZ}), "pair_bwd shapes");
+  check_mask(mask, L, "mask");
+  const at::cuda::CUDAGuard guard(z.device());
+  pwa80::PairBwdParams p;
+  p.z = ptr<__nv_bfloat16>(z); p.w = ptr<__nv_bfloat16>(w); p.dw = dw.data_ptr<float>(); p.mask = mask.numel() ? reinterpret_cast<const uint8_t*>(mask.data_ptr()) : nullptr;
+  p.lnw = lnw.data_ptr<float>(); p.lnb = lnb.data_ptr<float>(); p.wb = ptr<__nv_bfloat16>(wb); p.dz = reinterpret_cast<__nv_bfloat16*>(dz.data_ptr()); p.pM = pM.data_ptr<float>();
+  p.pS = pS.data_ptr<float>(); p.L = L; p.ns = (int)(dw.size(0) / 8); p.eps = (float)eps;
+  auto st = at::cuda::getCurrentCUDAStream();
+  if (DZ == 448) launch_pair_bwd<448>(p, st);
+  else if (DZ == 512) launch_pair_bwd<512>(p, st);
+  else TORCH_CHECK(false, "pair_bwd: d_pair must be 448 or 512");
+}
 
 void ln_v(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wv, torch::Tensor v, torch::Tensor stats, double eps) {
   check_bf16(m, "m"); check_bf16(wv, "wv"); check_bf16(v, "v"); check_f32(lnw, "lnw"); check_f32(lnb, "lnb"); check_shapes(m, wv, "ln_v");
@@ -140,6 +213,8 @@ void dgv_bwd(torch::Tensor m, torch::Tensor dres, torch::Tensor dgp, torch::Tens
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
+  mod.def("pair_fwd", &pair_fwd);
+  mod.def("pair_bwd", &pair_bwd);
   mod.def("ln_v", &ln_v);
   mod.def("gate_out", &gate_out);
   mod.def("bwd_grids", &bwd_grids);

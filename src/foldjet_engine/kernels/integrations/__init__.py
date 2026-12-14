@@ -216,18 +216,11 @@ def _prebuild_sm80():
     # the 8 x 8 extra widths (OpenDDE-v2, Mol-1): inference and training on the A100 only (no sm_120a build of this path)
     extra_rows = [r for r in family_rows("pair_weighted_averaging") if r["dtype"] in ("bfloat16", "master") and extra(r)]
     if extra_rows and not _msa_card.sm120():
-        import functools
-
         from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80
 
         yield pwa.ext  # the d_msa 128 MSA-side kernels, reduce_rows
         yield pwa._bmm_ext  # the broadcast key contraction
-        if any(int(_kv(r["dims"])["d_msa"]) == 192 for r in extra_rows):
-            yield extra_sm80.x192
-        for dz in sorted({int(_kv(r["dims"])["d_pair"]) for r in extra_rows}):
-            yield functools.partial(extra_sm80.pair, dz, *extra_sm80.pair_cfg(dz, False))
-            if any(r["mode"] == "train" and int(_kv(r["dims"])["d_pair"]) == dz for r in extra_rows):
-                yield functools.partial(extra_sm80.pair, dz, *extra_sm80.pair_cfg(dz, True))
+        yield extra_sm80.x8  # pair_fwd / pair_bwd at d_pair 448 / 512, the d_msa 192 MSA-side kernels
     if pwa_rows:
         yield pwa.ext
         yield pwa._bmm_ext
