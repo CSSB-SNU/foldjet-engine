@@ -548,7 +548,7 @@ def prebuild(target, rows):
             for r in rows
             if r["module"] == "AttentionPairBias"
             and r["dtype"] == "float32"
-            and any(int(x) % 128 == 64 for x in str(r["lengths"]).split("|") if x.strip().isdigit())
+            and any(int(x) % 128 == 64 for x in r["lengths"])
         }
         for (heads, d), ms in sorted(f32_modes.items()):
             dhp = d // heads if d // heads in (48, 64) else 32
