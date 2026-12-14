@@ -1,8 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# Patches b200style/k3.cu (Apache-2.0; built on tmn_kernels.cuh, Anthropic, uplifting-biomolecular-modeling) into the build source;
+# modified 2026-12-14: ``narrow_last_block`` (widths that are not a multiple of the column block). See licenses/THIRD_PARTY_NOTICES.md.
 """Compile the inference-only K3 branch without saved activations or scale loads."""
 
 from . import _h100_runtime as T
 from . import h100_b200style as K
 from . import h100_wide_inference as BI
+
+
+def narrow_last_block(body, d, bn):
+    """k3.cu at a width D that BN does not divide (the inference-only widths, ``K.INFER_WIDTHS``): NCB = ceil(D / BN) column blocks, the
+    last one BNL = D - (NCB - 1) BN wide (448 = 256 + 192, 320 = 192 + 128). The consumer's column-block loop is unrolled, so the last
+    block's wgmma is the n = BNL instruction on the first BNL / 2 accumulators (no runtime branch around a wgmma) and its gate fold /
+    epilogue stop at BNL columns. The producer loads the last block's weight chunks with the BN-row box: TMA zero-fills the rows past D
+    (the transaction byte count is the full box either way); the residual tile's 64-column boxes past D are zero-filled on load and
+    dropped on store by TMA, and the epilogue never writes them. Every column < D gets exactly the products of a divisible width."""
+    bnl = d - (d // bn) * bn
+    assert bnl in (64, 128, 192) and bnl < bn, (d, bn)
+
+    def sub(old, new, count=1):
+        nonlocal body
+        assert body.count(old) == count, (old, body.count(old))
+        body = body.replace(old, new)
+
+    sub("constexpr int NCB = D / BN, KG = D / 64, KP = H / 64;", "constexpr int NCB = (D + BN - 1) / BN, KG = D / 64, KP = H / 64;\nconstexpr int BNL = D - (NCB - 1) * BN;")
+    sub("static_assert(D % BN == 0 && (BN == 64", "static_assert(NCB >= 2 && (BNL == 64 || BNL == 128 || BNL == 192) && BNL < BN && (BN == 64")
+    sub(
+        "TMN_DEVI void tma_store_2d(",
+        "template <int TA> TMN_DEVI void mma_cb(int cb, float (&d)[NACC], uint64_t a, uint64_t b, int acc) {\n"
+        "  if constexpr ((K3_DIAG & 2) != 0) return;\n"
+        "  if (cb != NCB - 1) { mma_n<TA>(d, a, b, acc); return; }\n"
+        "  if constexpr (BNL == 64) mw_mma64<TA>(*reinterpret_cast<float(*)[32]>(&d[0]), a, b, acc);\n"
+        "  else if constexpr (BNL == 128) mw_mma128<TA>(*reinterpret_cast<float(*)[64]>(&d[0]), a, b, acc);\n"
+        "  else mw_mma192<TA>(*reinterpret_cast<float(*)[96]>(&d[0]), a, b, acc);\n"
+        "}\n"
+        "TMN_DEVI void tma_store_2d(",
+    )
+    for ta in (0, 1):
+        sub(f"mma_n<{ta}>(acc, ", f"mma_cb<{ta}>(cb, acc, ", 2)
+    # the consumer's column-block loop (the one with the residual tile index): unrolled, so cb is a constant in every block
+    sub("    for (int cb = 0; cb < NCB; ++cb) {\n      const int xbi", "#pragma unroll\n    for (int cb = 0; cb < NCB; ++cb) {\n      const int xbi")
+    sub(
+        "          const int c = cb * BN + 8 * g + q2;\n",
+        "          if (cb == NCB - 1 && 8 * g >= BNL) break;\n          const int c = cb * BN + 8 * g + q2;\n",
+    )
+    sub(
+        "        const int cc = 8 * g + q2, c = cb * BN + cc;\n",
+        "        if (cb == NCB - 1 && 8 * g >= BNL) break;\n        const int cc = 8 * g + q2, c = cb * BN + cc;\n",
+    )
+    return body
 
 
 @T.device_cache
@@ -24,6 +70,8 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
     name = "mw_b200style_k3_static"
     assert old in body
     body = body.replace(old, name)
+    if d % bn:
+        body = narrow_last_block(body, d, bn)
     flags = [
         "-std=c++17",
         "-O3",

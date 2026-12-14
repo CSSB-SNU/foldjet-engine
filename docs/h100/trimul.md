@@ -123,6 +123,33 @@ epilogue) at D64 / D128 (`h100_b200style.K3_EXTRA`; D256 / D384 build the plain 
 accumulation: the output is bit-identical to the plain K3 (`tests/gpu/test_trimul_h100_k3_pipe.py`, real Protenix / Boltz-2 / AF3 dumps). Measured on the
 module (warm, CUDA events, 2026-11-15): D64 L1024-2048 +2.4..3.3 %, D128 L768-1024 +2.5..2.9 %, D128 L1536-2048 within noise (K3 alone 1.04-1.13x). `backend_versions["cuda:h100_sm90"]` +1 on the three TriMul classes.
 
+#### Mol-1 widths: pair = hidden = 448 / 320, inference only (`h100_b200style.INFER_WIDTHS`, 2026-12-14)
+
+One direction, no grad (rows `mol1`, eval; L 128-2048, 2976, 3968). Same chain as D384 inference: the direct K1 (`K1Cfg<D, D>`, tile
+`K1_DIRECT_INFER`), the one-direction contraction (`_h100_bmm.contract`, cuBLAS heuristic: no measured cuBLASLt entry at 320 / 448 channels),
+the static K3 (`K3_INFER`). 448 = 7 x 64 and 320 = 5 x 64 are not multiples of a K3 column block: `h100_b200style_static.narrow_last_block`
+patches the k3.cu build text for these widths only (existing K3 builds keep their text and keys) so the last column block is narrower
+(448 = 256 + 192, 320 = 192 + 128): the consumer's column-block loop is unrolled and the last block issues the n = 192 / 128 wgmma; the producer
+loads its weights with the full box (TMA zero-fills rows past D) and its residual boxes past D are zero-filled on load and dropped on store.
+Any L: the row-padded K3 (one sample, L % 128 != 0); B > 1 at L % 128 != 0 pads to 128 (`_padded_inference`); planes past
+`SPLIT_PLANES_BYTES` (L 2976 / 3968): K1 at h / 2 (tile `K1_DIRECT_INFER[(D, D // 2)]`). No training build (`serves` / `serves_single`
+refuse these widths). Tiles measured on the module (CUDA graph, L512): K1 448 (2, 64, 4, 1, 1, 1, 128, 1) and 320 (2, 64, 6, 1, 1, 1, 128, 1): n128 weight blocks (the TMN_K1_FOLD tanh gate) streamed one 16 KB k chunk per slot, each slot released as soon as its MMA group retires (`TMN_K1_EARLY_REL`, a patched copy of tmn_kernels.cuh used only by these builds: `_headers_k1_release`), so a ring shorter than one block streams (448: n64 / 10 slots 1.03 ms, n128 / 4 slots 0.81 ms at L512); hidden halves n64 (2, 64, 10, 1, 1) / (2, 64, 2, 5, 1) (the D384 form
+(SKCH = D / 64, two slots) does not fit beside the 112 KB z tile at 448), K3 448 (256, 3),
+K3 320 (192, 4).
+
+Per kernel at L512, B1 (profiler device time; bytes = the minimum DRAM traffic of the kernel's operands, TFLOP/s on dense bf16):
+
+| D | K1 ms | K1 TFLOP/s | K1 GB/s | K3 ms | K3 TFLOP/s | K3 GB/s (x twice, tri, y) | contraction ms | module ms |
+|---|---|---|---|---|---|---|---|---|
+| 256 | 0.224 | 613 | 1800 | 0.178 | 386 | 2260 | 0.145 | 0.554 |
+| 320 | 0.372 | 578 | 1350 | 0.274 | 391 | 2450 | 0.187 | 0.861 |
+| 384 | 0.533 | 580 | 1130 | 0.336 | 460 | 2400 | 0.224 | 1.118 |
+| 448 | 0.814 | 517 | 870 | 0.495 | 424 | 1900 | 0.268 | 1.582 |
+| 512 | 1.053 (k1ss) | 522 | 760 | 0.600 | 458 | 1790 | 0.305 | 1.952 |
+
+Module (all three kernels) 256 / 320 / 384 / 448 / 512: 433 / 424 / 484 / 475 / 493 TFLOP/s. The 448 K1 is the weakest stage: the n128 blocks
+stream through a 4-slot ring (no shared memory for two whole weight blocks next to its 112 KB z tile; a fifth 16 KB slot misses by 640 B).
+
 ### Wide inference (`h100_wide_inference.py`, `h100_uni_wide_inference.py`)
 
 Bidirectional: K1 (the native K1 extended to H = 2D) writes the packed planes and per-token LN_in statistics (at D512 a separate
@@ -287,8 +314,8 @@ any L >= 16; B > 1 at L % 16 != 0 is padded on the host to 16 (D256+: 128) with 
 
 ## Limits / unsupported calls
 
-`cuda`: bf16 pair only; capability (9, 0) (capability (8, 0) goes to `_trimul_cuda_route_sm80`); square pair and bool `[B, L]` mask; LN eps 1e-5 and fp32 LN affine; d_hidden = d_pair,
-or 2 d_pair in one direction at D64 / D128 (other hidden widths, and every width outside 64 / 128 / 256 / 384 / 512, are refused);
+`cuda`: bf16 pair only; capability (9, 0) (capability (8, 0) goes to `_trimul_cuda_route_sm80`; it takes 320 / 448 one direction, bf16 inference, `sm80_wide.ODD_WIDTHS`); square pair and bool `[B, L]` mask; LN eps 1e-5 and fp32 LN affine; d_hidden = d_pair,
+or 2 d_pair in one direction at D64 / D128 (other hidden widths, and every width outside 64 / 128 / 256 / 384 / 512, are refused; 320 / 448: one direction, inference only);
 training lengths L % 128 == 0 up to 10240; D128 training only on a 132-SM device. `triton`: bf16 pair, `contract.hidden_refusal`.
 `cueq` / `anthropic`: single direction only. `TriangleMultiplicationRF3` has no `cueq` backend
 (the library op has no 1 / L); its `cuda` takes one sample's contract (`pair[:1]`) when the samples' masks may differ. Any refusal is a reason string (`BackendUnsupported`), never a fallback.
