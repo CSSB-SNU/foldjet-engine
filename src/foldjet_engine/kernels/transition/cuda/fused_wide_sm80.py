@@ -339,23 +339,6 @@ def _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual):
     return hid
 
 
-#: A100 inference at the extra widths: the LayerNorm folded into the dual GEMM (``transition_xw_sm80.cu``'s ``ln_stats_xw`` +
-#: ``dual_swiglu_ln_xw``, the RTX 5090 fold of ``_dual_ln`` built for the A100), so xn is never written or re-read. ``XW_FOLD_WIDTHS``: the
-#: widths that take it (measured: docs page / version history).
-XW_FOLD_WIDTHS: tuple[int, ...] = (192, 320, 448)
-XW_FOLD_MIN_ROWS = 0
-
-
-def _xw_fold(m: int, d: int, x: torch.Tensor) -> bool:
-    return d in XW_FOLD_WIDTHS and m >= XW_FOLD_MIN_ROWS and not is_sm120(x.device) and not torch.is_grad_enabled()
-
-
-def _xw_dual_ln(x, gamma, beta, wa, wb, eps, dual):
-    wa_, wb_, cs, bias = _ln_fold(gamma, beta, wa, wb)
-    xe = _ext_xw()
-    return xe.dual_swiglu_ln_xw(x, xe.ln_stats_xw(x, eps), cs, bias, wa_, wb_, dual)
-
-
 def _gate_tile(m: int, d: int, h: int, sm120: bool) -> int:
     """Tile config of ``gate_bwd`` (the dual GEMM with the SwiGLU backward): the forward's dual config of ``_tiles`` (A100), config 13 at few rows on the RTX 5090."""
     if sm120 and m <= SM120_SMALL_ROWS:
@@ -426,10 +409,21 @@ def _hand_squeeze(m: int, d: int, ln: bool, sm120: bool = False) -> bool:
     return ln and m >= (SM120_HAND_SQUEEZE_MIN_ROWS if sm120 else HAND_SQUEEZE_MIN_ROWS)
 
 
+#: squeeze tile codes from ``XW_RES_BASE`` on are ``transition_xw_sm80.cu``'s full-width N = 192 tiles (``gemm_res_xw`` config code - base)
+XW_RES_BASE = 100
+
+
+def _gemm_res(ext, hid, ws, x, res_cfg, out=None):
+    """The hand squeeze with the residual: the wide extension's tiles, or (code >= ``XW_RES_BASE``) the extra widths' N = 192 tiles."""
+    if res_cfg >= XW_RES_BASE:
+        return _ext_xw().gemm_res_xw(hid, ws, x, res_cfg - XW_RES_BASE, out)
+    return ext.gemm_res(hid, ws, x, res_cfg) if out is None else ext.gemm_res(hid, ws, x, res_cfg, out)
+
+
 def _squeeze(ext, hid: torch.Tensor, ws: torch.Tensor, x: torch.Tensor, ln: bool, res_cfg: int) -> torch.Tensor:
     """h Ws^T (+ x): the hand GEMM with the residual folded in where ``_hand_squeeze``, else cuBLAS and ``add_res``."""
     if _hand_squeeze(hid.shape[0], ws.shape[0], ln, is_sm120(x.device)):
-        return ext.gemm_res(hid, ws, x, res_cfg)
+        return _gemm_res(ext, hid, ws, x, res_cfg)
     out = torch.mm(hid, ws.t())
     if ln:
         ext.add_res(out, x)
@@ -546,15 +540,6 @@ def _fwd_launch(
             # the training forward takes the 128-row tiles as well (interleaved A-B-A-B vs Triton, train D 256 .. 512 at 65 k .. 590 k rows: 18
             # -> 35 of 42 cells <= 1.00; same bits)
         )
-    if ln and not save and _xw_fold(m, d, x):
-        hid = _xw_dual_ln(x, gamma, beta, wa, wb, eps, dual)
-        return (
-            _squeeze(ext, hid, ws, x, ln, res),
-            x.new_empty((0,)),
-            torch.empty((0, 2), dtype=torch.float32, device=x.device),
-            x.new_empty((0,)),
-            x.new_empty((0,)),
-        )
     if ln and not save and _fused_ln(m, d, dual, x):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
@@ -617,16 +602,14 @@ def forward_into(
     dual, res = (_tiles_sm120 if is_sm120(x.device) else _tiles)(
         m, d, wa.shape[0]
     )  # the RTX 5090 takes its own tile table (the A100 one is 20-30 % slower there)
-    if _xw_fold(m, d, x):
-        hid = _xw_dual_ln(x, gamma, beta, wa, wb, eps, dual)
-    elif _fused_ln(m, d, dual, x):
+    if _fused_ln(m, d, dual, x):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
     else:
         xn, _ = _ln_fwd(ext, x, gamma, beta, eps, False)
         hid = ext.dual_swiglu(xn, wa, wb, dual)
         del xn
-    ext.gemm_res(hid, ws, x, res, out)
+    _gemm_res(ext, hid, ws, x, res, out)
 
 
 def _bwd_launch_fake(dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, ln, gdt, wdt):

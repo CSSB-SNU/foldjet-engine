@@ -3,6 +3,7 @@
 //   ln_fwd_xw   x [M, D] bf16, gamma / beta fp32 [D] -> xn [M, D] bf16 = bf16((x - mean) rstd gamma + beta), (mean, rstd) [M, 2] f32 (save)
 //   ln_bwd_xw   d_xn [M, D] (bf16 or f32), x, (mean, rstd), gamma, dy -> dx = rstd (g - mean(g) - xhat mean(g xhat)) + dy (bf16), dgamma /
 //               dbeta (fp32 or bf16): per-CTA partials summed in a fixed order by tw_kernels_sm80.cuh's ln_finalize_kernel (no atomics)
+//   gemm_res_xw out = rn(rn(h Ws^T) + x) at N = 192 on tiles spanning all 192 columns (tw_kernels_sm80.cuh's gemm_res_kernel)
 // One warp per row, lane l owns chunks l, l + 32 (8 channels each); fp32 statistics, two passes in registers: the arithmetic of
 // tw_kernels_sm80.cuh's ln_fwd_kernel / ln_bwd_kernel, whose lane groups need a power-of-two chunk count. The dual GEMM + SwiGLU, its
 // backward and the weight / d_xn GEMMs are the wide extension's (transition_wide_sm80.cu) and cuBLAS.
@@ -18,7 +19,7 @@ using a100::bf16hi;
 using a100::bf16lo;
 using a100::pack_bf16;
 
-template <int D, bool SAVE, bool WRITE = true>
+template <int D, bool SAVE>
 __global__ void __launch_bounds__(256) ln_fwd_xw_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ gamma,
                                                        const float* __restrict__ beta, __nv_bfloat16* __restrict__ xn, float2* __restrict__ stats,
                                                        int M, float eps) {
@@ -51,7 +52,6 @@ __global__ void __launch_bounds__(256) ln_fwd_xw_kernel(const __nv_bfloat16* __r
     for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
     const float rstd = rsqrtf(q * (1.f / D) + eps);
     if (SAVE && lane == 0) stats[row] = make_float2(mean, rstd);
-    if constexpr (!WRITE) continue;
 #pragma unroll
     for (int i = 0; i < XPL; ++i) {
       const int c = lane + 32 * i;
@@ -236,73 +236,50 @@ std::vector<torch::Tensor> ln_bwd_xw(torch::Tensor dxn, torch::Tensor x, torch::
 }
 
 
-// (mean, rstd) per row only (xn is not written): the statistics of the folded-LayerNorm forward below
-torch::Tensor ln_stats_xw(torch::Tensor x, double eps) {
-  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2 && x.scalar_type() == at::kBFloat16, "x: [M, D] bf16");
-  const int64_t M = x.size(0);
-  const int D = (int)x.size(1);
-  TORCH_CHECK(M <= INT32_MAX, "rows");
-  auto stats = torch::empty({M, 2}, x.options().dtype(at::kFloat));
-  if (M == 0) return stats;
-  const int blocks = (int)std::max<int64_t>(1, std::min<int64_t>((M + 7) / 8, 8 * (int64_t)num_sms()));
-  auto st = at::cuda::getCurrentCUDAStream();
-  switch (D) {
-    case 192: ln_fwd_xw_kernel<192, true, false><<<blocks, 256, 0, st>>>(cptr<__nv_bfloat16>(x), nullptr, nullptr, nullptr, mptr<float2>(stats), (int)M, (float)eps); break;
-    case 320: ln_fwd_xw_kernel<320, true, false><<<blocks, 256, 0, st>>>(cptr<__nv_bfloat16>(x), nullptr, nullptr, nullptr, mptr<float2>(stats), (int)M, (float)eps); break;
-    case 448: ln_fwd_xw_kernel<448, true, false><<<blocks, 256, 0, st>>>(cptr<__nv_bfloat16>(x), nullptr, nullptr, nullptr, mptr<float2>(stats), (int)M, (float)eps); break;
-    default: TORCH_CHECK(false, "ln_stats_xw: width ", D);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return stats;
-}
-
 namespace {
-// the dual-B tile configs of transition_wide_sm80.cu (same numbering): <BM, HN, WM, WN, stages[, BK]>
-using XCfg0 = a100::DualCfg<128, 64, 2, 2, 4>;
-using XCfg2 = a100::DualCfg<64, 64, 2, 2, 4>;
-using XCfg9 = a100::DualCfg<128, 64, 2, 2, 5>;
-using XCfg14 = a100::DualCfg<128, 64, 2, 2, 3>;
+// squeeze tiles that span all N = 192 output columns (A = h read once per row tile instead of once per 64-column tile):
+// <BM, BN, BK, WM, WN, stages>
+using XR0 = a100::GCfg<128, 192, 32, 2, 4, 3>;   // 8 warps of 64 x 48
+using XR1 = a100::GCfg<128, 192, 32, 4, 2, 3>;   // 8 warps of 32 x 96
+using XR2 = a100::GCfg<64, 192, 32, 2, 2, 4>;    // 4 warps of 32 x 96
+using XR3 = a100::GCfg<128, 192, 32, 2, 4, 4>;   // XR0 with a 4-slice ring
 template <class C>
-void launch_dual_ln(const a100::DualParams& p, cudaStream_t st) {
-  const int hn = C::HPW * C::WN;
-  TORCH_CHECK(p.H % hn == 0 && p.K % 32 == 0, "dual tiling: H % hidden per tile, K % 32");
-  const dim3 grid((unsigned)(p.H / hn), (unsigned)((p.M + C::BM - 1) / C::BM));
+void launch_res(const a100::ResParams& p, cudaStream_t st) {
+  TORCH_CHECK(p.N % C::BN == 0 && p.K % C::BK == 0, "res tiling: N % BN, K % BK");
   static bool done = false;
-  if (!done) { C10_CUDA_CHECK(cudaFuncSetAttribute(a100::dual_swiglu_kernel<C, 0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM)); done = true; }
-  a100::dual_swiglu_kernel<C, 0, true><<<grid, C::NTHR, C::SMEM, st>>>(p);
+  if (!done) { C10_CUDA_CHECK(cudaFuncSetAttribute(a100::gemm_res_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM)); done = true; }
+  const dim3 grid((unsigned)(p.N / C::BN), (unsigned)((p.M + C::BM - 1) / C::BM));
+  a100::gemm_res_kernel<C><<<grid, C::NTHR, C::SMEM, st>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
 
-// h = SwiGLU(LN(x) [Wa; Wb]^T) with the LayerNorm folded into the epilogue (tw_kernels_sm80.cuh's dual_swiglu_kernel FOLD, the RTX 5090
-// form of transition_wide_sm80.cu built for the A100 here): wa / wb = bf16(gamma W), cs / bias [2, H] f32, stats from ln_stats_xw
-torch::Tensor dual_swiglu_ln_xw(torch::Tensor x, torch::Tensor stats, torch::Tensor cs, torch::Tensor bias, torch::Tensor wa, torch::Tensor wb, int64_t cfg,
-                                c10::optional<torch::Tensor> out_buf) {
-  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2 && x.scalar_type() == at::kBFloat16, "x: [M, K] bf16");
-  TORCH_CHECK(wa.is_contiguous() && wb.is_contiguous() && wa.sizes() == wb.sizes() && wa.size(1) == x.size(1), "wa / wb: [H, K]");
-  TORCH_CHECK(stats.is_contiguous() && stats.scalar_type() == at::kFloat && stats.size(0) == x.size(0), "stats [M, 2] f32");
-  TORCH_CHECK(cs.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat && cs.is_contiguous() && bias.is_contiguous() && cs.numel() == 2 * wa.size(0) && bias.numel() == 2 * wa.size(0), "cs / bias: [2, H] f32");
-  const int64_t M = x.size(0), K = x.size(1), H = wa.size(0);
-  torch::Tensor h = out_buf.has_value() ? *out_buf : torch::empty({M, H}, x.options());
-  if (out_buf.has_value()) TORCH_CHECK(h.is_cuda() && h.is_contiguous() && h.scalar_type() == at::kBFloat16 && h.size(0) == M && h.size(1) == H, "out: [M, H] bf16");
-  if (M == 0) return h;
-  a100::DualParams p{};
-  p.a = cptr<__nv_bfloat16>(x); p.wa = cptr<__nv_bfloat16>(wa); p.wb = cptr<__nv_bfloat16>(wb); p.h = mptr<__nv_bfloat16>(h);
-  p.stats = cptr<float2>(stats); p.cs = cptr<float>(cs); p.bias = cptr<float>(bias);
-  p.M = (int)M; p.K = (int)K; p.H = (int)H;
+// out = rn(rn(a w^T) + res) at N = 192 (transition_wide_sm80.cu's gemm_res with the full-width tiles above); out: optional [M, N] buffer
+torch::Tensor gemm_res_xw(torch::Tensor a, torch::Tensor w, torch::Tensor res, int64_t cfg, c10::optional<torch::Tensor> out_buf) {
+  TORCH_CHECK(a.is_cuda() && a.is_contiguous() && a.dim() == 2 && a.scalar_type() == at::kBFloat16, "a: [M, K] bf16");
+  TORCH_CHECK(w.is_contiguous() && w.dim() == 2 && w.size(1) == a.size(1) && w.scalar_type() == at::kBFloat16 && w.size(0) == 192, "w: [192, K] bf16");
+  const int64_t M = a.size(0), K = a.size(1), N = w.size(0);
+  TORCH_CHECK(res.is_contiguous() && res.scalar_type() == at::kBFloat16 && res.size(0) == M && res.size(1) == N, "res: [M, N] bf16");
+  if (out_buf.has_value())
+    TORCH_CHECK(out_buf->is_cuda() && out_buf->is_contiguous() && out_buf->size(0) == M && out_buf->size(1) == N && out_buf->scalar_type() == at::kBFloat16 &&
+                    reinterpret_cast<uintptr_t>(out_buf->data_ptr()) % 16 == 0, "out: contiguous [M, N] bf16, 16-byte aligned");
+  auto out = out_buf.has_value() ? *out_buf : torch::empty({M, N}, a.options());
+  if (M == 0) return out;
+  a100::ResParams p{};
+  p.a = cptr<__nv_bfloat16>(a); p.w = cptr<__nv_bfloat16>(w); p.res = cptr<__nv_bfloat16>(res); p.out = mptr<__nv_bfloat16>(out);
+  p.M = (int)M; p.N = (int)N; p.K = (int)K;
   auto st = at::cuda::getCurrentCUDAStream();
-  switch (cfg) {
-    case 0: launch_dual_ln<XCfg0>(p, st); break;
-    case 2: launch_dual_ln<XCfg2>(p, st); break;
-    case 9: launch_dual_ln<XCfg9>(p, st); break;
-    case 14: launch_dual_ln<XCfg14>(p, st); break;
-    default: TORCH_CHECK(false, "dual_swiglu_ln_xw: tile config ", cfg, " (0 / 2 / 9 / 14)");
+  switch ((int)cfg) {
+    case 0: launch_res<XR0>(p, st); break;
+    case 1: launch_res<XR1>(p, st); break;
+    case 2: launch_res<XR2>(p, st); break;
+    case 3: launch_res<XR3>(p, st); break;
+    default: TORCH_CHECK(false, "gemm_res_xw: tile config ", cfg);
   }
-  return h;
+  return out;
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ln_fwd_xw", &ln_fwd_xw);
   m.def("ln_bwd_xw", &ln_bwd_xw);
-  m.def("ln_stats_xw", &ln_stats_xw);
-  m.def("dual_swiglu_ln_xw", &dual_swiglu_ln_xw, pybind11::arg("x"), pybind11::arg("stats"), pybind11::arg("cs"), pybind11::arg("bias"), pybind11::arg("wa"), pybind11::arg("wb"), pybind11::arg("cfg"), pybind11::arg("out") = pybind11::none());
+  m.def("gemm_res_xw", &gemm_res_xw, pybind11::arg("a"), pybind11::arg("w"), pybind11::arg("res"), pybind11::arg("cfg"), pybind11::arg("out") = pybind11::none());
 }
