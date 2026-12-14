@@ -94,14 +94,29 @@ def refusal(module, single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor
         return "single must be one contiguous [B, L, d_single] tensor (B >= 1)"
     B = single.shape[0]
     H, D = module.n_head, single.shape[2]
-    if (H, D) not in SHAPES or tuple(module.to_query.weight.shape) != (D, D):
-        return f"{H} heads x d_single {D}: the kernels are built for (heads, d_single) in {SHAPES} with n_head * d_hidden == d_single"
     dp = module.to_bias.weight.shape[1]
-    widths = _rows().PAIR_WIDTHS
-    if dp not in widths:
-        return f"d_pair {dp}: the pair kernels take {tuple(widths)}"
-    if H not in widths[dp]:
-        return f"d_pair {dp} with {H} heads: the pair kernels take {widths[dp]} heads at that width"
+    rows = _rows()
+    widths = rows.PAIR_WIDTHS
+    # H100 inference only (apb.X_CASES on apb.ext_x): 16 x 24 at d_single 384 with d_pair 448 / 320 (Mol-1), 8 x 64 at 512 with 512
+    # (OpenDDE-v2's refiner)
+    if (H, D, dp) in rows.X_CASES:
+        if cap != (9, 0) or grad:
+            return (
+                f"{H} heads x d_single {D}, d_pair {dp}: H100 inference only (the B200 kernels and the training passes are built for "
+                f"(heads, d_single) in {SHAPES} with d_pair in {widths})"
+            )
+    else:
+        if (H, D) not in SHAPES:
+            return (
+                f"{H} heads x d_single {D}: the kernels are built for (heads, d_single) in {SHAPES} with n_head * d_hidden == d_single "
+                f"(H100 inference also (heads, d_single, d_pair) in {rows.X_CASES})"
+            )
+        if dp not in widths:
+            return f"d_pair {dp}: the pair kernels take {tuple(widths)} (H100 inference also (heads, d_single, d_pair) in {rows.X_CASES})"
+        if H not in widths[dp]:
+            return f"d_pair {dp} with {H} heads: the pair kernels take {widths[dp]} heads at that width"
+    if tuple(module.to_query.weight.shape) != (D, D):
+        return f"to_query {tuple(module.to_query.weight.shape)}: n_head * d_hidden == d_single ({D}) only"
     if module.ln_single.weight is None or module.ln_pair.weight is None:
         return "the kernels take the affine LayerNorms"
     L = single.shape[1]
@@ -243,6 +258,17 @@ def _prep(
         return wpack, bvec, wf, wop, wbo
     hopper = torch.cuda.get_device_capability(wq.device) == (9, 0)
     bf = torch.bfloat16
+    if hopper and (H, D, wb.shape[1]) in _rows().X_CASES:
+        # H100 inference (apb.X_CASES): every form in ONE launch over all d_pair columns (apb_rows_x_sm90.cu prep_x; the arithmetic of
+        # ``prep``), no Wb copy (no backward)
+        dp = wb.shape[1]
+        dh, dhp = _rows().GEOMETRY[(H, D)]
+        wpack, bvec = wq.new_empty((4 * W, D), dtype=bf), wq.new_empty((4 * W,), dtype=bf)
+        wf, wop = wq.new_empty((H, dp), dtype=bf), wq.new_empty((D, W), dtype=bf)
+        _rows().ext_x().prep_x(wq, bq, wk, wv, wg, wo, wb, lnpw, wpack, bvec, wop, wf, qs, ws, None, dh, dhp)
+        if gate_bias:
+            bvec[3 * W :] += gate_bias
+        return wpack, bvec, wf, wop, None
     wpack = wq.new_empty((4 * W, D), dtype=bf)
     bvec = wq.new_empty((4 * W,), dtype=bf)
     wf = wq.new_empty((H, DP), dtype=bf)
@@ -1702,7 +1728,7 @@ def _geometry32(leaves):
     """(heads, real head dim, core head width 32 / 48, row width W, d_single, d_pair) of the fp32 path."""
     H, D, dp = leaves[9].shape[0], leaves[0].numel(), leaves[9].shape[1]
     dh = D // H
-    dhp = 48 if dh == 48 else 32
+    dhp = dh if dh in (48, 64) else 32  # 64: 8 x 64 at d_single 512 (H100 inference, apb.X_CASES)
     return H, dh, dhp, H * dhp, D, dp
 
 
@@ -1865,7 +1891,10 @@ def inference32(
             qkg = torch.addmm(b3, xa, w3.t())
             vt = torch.mm(wv, xa.t())
             bias = x.new_empty((H, L, L))
-            E.pair_bias32_fwd(pair[b].view(L * L, dp), wf, _row(mask, b), bias, None, None, L, eps_p, -math.inf)
+            if _rows().is_x(H, dp):  # H100 inference (apb.X_CASES): d_pair 448 / 320 (16 heads) or 512 with 8 heads
+                _rows().ext_x().pair_bias32_fwd_x(pair[b].view(L * L, dp), wf, _row(mask, b), bias, L, eps_p, -math.inf)
+            else:
+                E.pair_bias32_fwd(pair[b].view(L * L, dp), wf, _row(mask, b), bias, None, None, L, eps_p, -math.inf)
             if extra is not None:
                 bias.add_(extra[b].to(bias.dtype)[:, :, _key_perm32(L, single.device)[0]], alpha=LOG2E)
             _sm90().tf32_gated_inference(qkg, vt, bias, 0, 1, 2 * W, nh=H, dh=dhp, kmask=None if km is None else km[b : b + 1])
