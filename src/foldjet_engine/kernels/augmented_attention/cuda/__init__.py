@@ -273,6 +273,11 @@ def tf32_defs(nh: int = H, dh: int = D) -> tuple[str, ...]:
 TF32_LAYOUTS = ((16, 48), (24, 32), (12, 64), (16, 64))
 
 
+def _odd64(L: int) -> tuple[str, ...]:
+    """The TF32 core at L % 128 != 0 (an odd multiple of 64): one warpgroup per CTA (64 query rows), whole 64-key blocks. ``L`` 0: the default build."""
+    return ("NWG=1",) if L % 128 else ()
+
+
 def tf32_fwd_defs(nh: int = H, dh: int = D) -> tuple[str, ...]:
     """The forward's build: ``tf32_defs`` plus the tuning of the layout (the backward keeps ``tf32_defs``: one warpgroup per CTA and a
     128-key block are forward-only). Width 32 (24 x 32): 128-key blocks, one warpgroup per CTA, 3 CTAs / SM, p written back into the
@@ -291,7 +296,7 @@ def tf32_gated_inference(qkg, vt, bias_all, block, S, goff, nh=H, dh=D, kmask=No
     in exp2 units) and g at ``goff``; vt = v^T [768, S L]; bias_all [nb 16, L, L] fp32 in log2 units with its key columns in
     ``conditioned_transition.cuda.key_perm`` order (masked keys -inf). Writes sigmoid(g) softmax(q k^T + bias) v over q.
     ``kmask`` the bool key mask [L] or None: as ``gated_inference``'s."""
-    _ext("attn_tf32", tf32_fwd_defs(nh, dh)).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
+    _ext("attn_tf32", (*tf32_fwd_defs(nh, dh), *_odd64(bias_all.shape[-1]))).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
 
 
 def tf32_forward(q, k, vt, bias, km, A, L, qkvg=None, nh=H, dh=D):
@@ -300,7 +305,7 @@ def tf32_forward(q, k, vt, bias, km, A, L, qkvg=None, nh=H, dh=D):
     ``qkvg`` [A L, 3072] og = sigmoid(g) O instead of O (as ``forward``)."""
     o = torch.empty(A * L, nh * dh, device=q.device, dtype=torch.float32)
     lse = torch.empty(A, nh, L, device=q.device, dtype=torch.float32)
-    ext = _ext("attn_tf32", tf32_fwd_defs(nh, dh))
+    ext = _ext("attn_tf32", (*tf32_fwd_defs(nh, dh), *_odd64(L)))
     if qkvg is not None:
         ext.attn_tf32_fwd_og(q, k, vt, bias, km, qkvg, o, lse)
     else:
@@ -315,7 +320,7 @@ def tf32_backward(qs, k, v, dob, qt, kt, dot, bias_p, bias_tp, lse, dd, lse_p, d
     natural / permuted additive key masks (or None). Returns dQ (for the unscaled q), dK, dV [A L, 768] fp32 and dbias
     [16, L, L] fp32 with its key columns still permuted (``key_perm`` order). ``dpack`` [A L, >= 3 nh dh]: dQ, dK, dV are written into its first three column blocks
     (and returned as views of it) instead of three fresh tensors."""
-    ext = _ext("attn_tf32", tf32_defs(nh, dh))
+    ext = _ext("attn_tf32", (*tf32_defs(nh, dh), *_odd64(L)))
     n = nh * dh
     if dpack is None:
         dq, dk, dv = (torch.empty_like(qs) for _ in range(3))

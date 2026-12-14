@@ -120,8 +120,9 @@ def refusal(module, single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor
     if module.ln_single.weight is None or module.ln_pair.weight is None:
         return "the kernels take the affine LayerNorms"
     L = single.shape[1]
-    if L % 128 and not padded:
-        return f"L {L}: a multiple of 128 only (inference pads it: AttentionPairBias._forward_cuda)"
+    step = 64 if cap == (9, 0) else 128  # H100: the cores take 64-token query tiles / key blocks; B200 whole 128-token tiles
+    if L % step and not padded:
+        return f"L {L}: a multiple of {step} only (inference pads it: AttentionPairBias._forward_cuda)"
     if tuple(pair.shape) != (B, L, L, dp) or not pair.is_contiguous():
         return f"pair must be one contiguous [{B}, {L}, {L}, {dp}] tensor"
     if mask is not None and (tuple(mask.shape) != (B, L) or mask.dtype != torch.bool):
@@ -342,8 +343,8 @@ def inference(
     # H100, L % 128 != 0 (FoldJet OpenDDE n = 12: 2976 tokens): the core takes whole 128-token tiles, so it runs at ``lq`` (single rows
     # zero, the
     # pad keys masked, the pad query rows dropped); the PAIR is read as it is -- the pair pass writes the real [L, L] block of the [lq, lq]
-    # bias planes (``pair_bias_padded``), so the call costs the unpadded pair read, not a padded copy of the whole pair
-    lq = -(-L // 128) * 128 if (L % 128 and hopper) else L
+    # bias planes (``pair_bias_padded``), so the call costs the unpadded pair read, not a padded copy of the whole pair. L % 64 == 0: no padding
+    lq = L if (L % 64 == 0 or not hopper) else -(-L // 128) * 128
     params = leaves
     leaves = _capture.param_forms("apb_leaves", params, lambda: tuple(_kernel_leaves(params)))
     lnw, lnb = leaves[0], leaves[1]
@@ -1948,7 +1949,7 @@ def _inference32_x(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra):
     B, L = single.shape[:2]
     H, _, dhp, W, D, dp = _geometry32(leaves)
     E, X = _rows().ext(), _rows().ext_x()
-    lq = -(-L // 128) * 128
+    lq = L if L % 64 == 0 else -(-L // 128) * 128  # H100: an odd 64-multiple runs as it is (the core: 64-row tiles)
     dev = single.device
     with torch.cuda.device(dev):
         w3, b3, wv, wo, wf = _inference32_packs(leaves, gate_bias)

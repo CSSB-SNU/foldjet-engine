@@ -432,6 +432,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
         L = single.shape[1]
         if (
             L % 128
+            and not (_devcap(single.device) == (9, 0) and L % 64 == 0)  # H100: the cores take 64-token tiles, an odd 64-multiple runs as it is
             and not self._cuda_grad(single, pair, extra_pair_bias)
             and self._pads(single, pair, mask, extra_pair_bias)
             and not self._reads_ragged(single, pair)
