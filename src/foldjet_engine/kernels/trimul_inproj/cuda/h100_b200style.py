@@ -27,6 +27,10 @@ from ._h100_pack import owned_bf16_mask, pack_into_cuda, cast_training_weights
 
 R = T.SOURCES / "b200style"
 WIDTHS = (256, 384, 512)
+#: Inference-only widths (Mol-1: pair = hidden = 448 / 320, 7 x 64 and 5 x 64): one direction, no grad. The direct K1 (K1Cfg<D, D>) and the
+#: static K3 whose last column block is narrower than the others (``h100_b200style_static``: 448 = 256 + 192, 320 = 192 + 128); no
+#: training build exists for them (``integrations.trimul_h100`` serves them for inference only).
+INFER_WIDTHS = (320, 448)
 #: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
 #: flow model: pair 384, tri_mult_c 256.
@@ -129,7 +133,9 @@ def _headers(backward=False):
     return dest
 
 
-def _config(d, backward=False, n=None, direct=False):
+def _config(d, backward=False, n=None, direct=False, h=None):
+    if d in INFER_WIDTHS and not backward:
+        return K1_DIRECT_INFER[(d, d if h is None else h)]
     if d == 256 and direct and not backward:
         return K1_DIRECT_256
     if d == 256 and not backward:
@@ -142,6 +148,8 @@ def _config(d, backward=False, n=None, direct=False):
 
 
 def _output_config(d):
+    if d in K3_INFER:
+        return K3_INFER[d]
     if d == 128:
         return (128, K3_STAGES_128)
     if d == 64:
@@ -155,6 +163,17 @@ def _output_config(d):
 #: TMA issue rate bounded the old stream: 72 loads per tile, now 12); the gate is tanh(g / 2) (p / 2) + p / 2 in one FMA and the mask
 #: zeroes A rows. K1 at L1024 0.99 -> 0.90 ms, L1536 2.14 -> 1.90, L2048 3.75 -> 3.34; planes within 1 bf16 ulp of before
 K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
+#: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
+#: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
+K1_DIRECT_INFER = {
+    (448, 448): (2, 64, 10, 1, 1),
+    (448, 224): (2, 64, 10, 1, 1),
+    (320, 320): (2, 64, 2, 5, 1),
+    (320, 160): (2, 64, 2, 5, 1),
+}
+#: The static K3 tile at the inference-only widths, D -> (BN, stages): the last column block is D - (NCB - 1) BN wide
+#: (``h100_b200style_static.output_kernel``)
+K3_INFER = {448: (256, 3), 320: (192, 4)}
 #: Inference K3 weight-ring depth (k3.cu WSTAGES: the weight chunks in a ring of their own beside the operand ring) by width; 0 = one ring
 K3_WSTAGES = {256: 3}
 
@@ -458,7 +477,7 @@ def rowpad_serves(x, direction):
         and x.shape[1] == x.shape[2]
         and x.shape[1] >= 16
         and (x.shape[0] == 1 or (x.shape[1] % 16 == 0 and x.shape[-1] in (64, 128)))
-        and (x.shape[-1] in (64, 128) or (x.shape[-1] in (256, 384) and x.shape[1] % 128 != 0))
+        and (x.shape[-1] in (64, 128) or (x.shape[-1] in (256, 384, *INFER_WIDTHS) and x.shape[1] % 128 != 0))
     )
 
 
@@ -568,13 +587,13 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             from .h100_b200style_mskip import plan as skip_plan
 
             plan = skip_plan(mask)
-        if not save and mask.numel() == 0 and d in (256, 384):
+        if not save and mask.numel() == 0 and d in (256, 384, *INFER_WIDTHS):
             # no mask at inference: the direct K1 on an all-true token mask (L bytes) instead of packing the weights and building and
             # reading a bf16 [L, L] pair mask (same products: every mask factor is 1). No-mask calls vs Anthropic: D384 L128 1.07 -> 0.84x,
             # D256 L384 1.01 -> 0.97x
             mask = torch.ones(rows, device=x.device, dtype=torch.bool)
         if (
-            d in (256, 384)
+            d in (256, 384, *INFER_WIDTHS)
             and mask.dtype == torch.bool
             and mask.numel() == rows
             and mask.is_contiguous()
@@ -922,7 +941,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or x.ndim != 4
         or bsz < 1
         or x.shape[1] != x.shape[2]
-        or (x.shape[-1] not in WIDTHS and not rowpad)
+        or (x.shape[-1] not in WIDTHS and not rowpad and not (x.shape[-1] in INFER_WIDTHS and not torch.is_grad_enabled()))
         or ((x.shape[1] % 128 or x.shape[1] < 128) and not rowpad)
         or not x.is_contiguous()
         or direction not in (0, 1, 2)

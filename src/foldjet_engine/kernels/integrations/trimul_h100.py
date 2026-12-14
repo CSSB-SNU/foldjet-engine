@@ -18,6 +18,9 @@ _POLICY_TRAINING_WIDTHS = (64, 128, 256, 384, 512)
 #: Widths with a single-direction CUDA training path (D64: port of the bidirectional D64 kernels; D128: B1/B7;
 #: D256/384: the wide sources at hidden D).$
 SINGLE_TRAINING_WIDTHS = (64, 128, 256, 384, 512)
+#: Single-direction widths served for inference only (Mol-1: pair = hidden = 448 / 320; ``h100_b200style.INFER_WIDTHS``): the B200-style
+#: port's direct K1 and static K3, no training build.
+_INFER_WIDTHS = (320, 448)
 
 #: Samples ONE LAUNCH takes at each pair width (tokens b-major, one launch per stage; MiniWorld folds templates, structures or
 #: augments into the batch of one pair stack). The MiniWorld-facing name is ``max_batch(width)``; ``MAX_BATCH`` keeps its D64 meaning
@@ -25,7 +28,7 @@ SINGLE_TRAINING_WIDTHS = (64, 128, 256, 384, 512)
 #: any B is served. The bound is what was validated (B up to 48 against B one-sample calls and the FP32 statement); the kernels' only
 #: index bound is the int32 token index B L^2 < 2^31 (``_index_ok``). D64 / D128: the native K1 / K3 (inference) and B1 / B2 / B7
 #: (training) paths. D256 / D384 / D512: the B200-style port (planes [c, B L, L], its K3 / backward token-flat).
-MAX_BATCH_BY_WIDTH = {64: 48, 128: 48, 256: 48, 384: 48, 512: 48}
+MAX_BATCH_BY_WIDTH = {64: 48, 128: 48, 256: 48, 384: 48, 512: 48, 320: 48, 448: 48}
 MAX_BATCH = MAX_BATCH_BY_WIDTH[64]
 
 
@@ -259,7 +262,7 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         and pair.ndim == 4
         and pair.shape[0] == 1
         and hasattr(module, "outgoing")
-        and pair.shape[-1] in (256, 384)
+        and pair.shape[-1] in (256, 384, *_INFER_WIDTHS)
         and 16 <= pair.shape[1] <= MAX_TRAINING_LENGTH
         and pair.shape[1] % TRAINING_GRANULE != 0
     )
@@ -270,7 +273,8 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         or not 1 <= pair.shape[0] <= max_batch(pair.shape[-1])
         or pair.shape[0] * length * length >= 2**31
         or pair.shape[1] != pair.shape[2]
-        or pair.shape[-1] not in (256, 384, 512)
+        or pair.shape[-1] not in ((256, 384, 512, *_INFER_WIDTHS) if inference else (256, 384, 512))
+        or (pair.shape[-1] in _INFER_WIDTHS and not hasattr(module, "outgoing"))  # (one direction only)
         or not (_training_length(length) or rowpad)
         or not pair.is_contiguous()
         or (module.d_hidden != pair.shape[-1] and not _hidden_ne_width(module, pair))

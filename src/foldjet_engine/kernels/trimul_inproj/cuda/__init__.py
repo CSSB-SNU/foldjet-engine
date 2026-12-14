@@ -246,6 +246,19 @@ def _h100(cells):
                 BS.K3_EXTRA.get(c.d, ()),
             )
 
+    # inference-only widths (BS.INFER_WIDTHS, Mol-1 pair = hidden 448 / 320, one direction): the direct K1, its hidden halves where a length's
+    # planes pass SPLIT_PLANES_BYTES, the static token-flat K3 (L % 128 == 0, and B > 1 padded to 128) and the any-L row-padded K3
+    for c, m in infer:
+        if c.d not in BS.INFER_WIDTHS or c.bidir or c.ch != c.d:
+            continue
+        d = c.d
+        yield _call(h100_b200style_direct._kernel, d, d, BS._config(d, direct=True))
+        if any(BS._split_planes(d, n, -(-n // 16) * 16, 1, False) for n in m.lengths):
+            yield _call(h100_b200style_direct._kernel, d, d // 2, BS._config(d, direct=True, h=d // 2))
+        yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d))
+        if any(n % 128 for n in m.lengths):  # (the port's token-flat tiles: L % 128 == 0)
+            yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()))
+
     # the opt-in FP8-plane route (docs/fp8.md, h100_b200style_fp8; hidden = pair at a width of ``WIDTHS``, one direction or both, bf16): per
     # width the FP8-plane K1 of one direction (TMN_K1_F8; the ``F8_CFG`` tile: D128, D64 / D384 n64 blocks; else the direct K1's tile of the
     # length), the bf16 K1 of the calibration pre-pass (``dynamic_scales``: the direct K1 of the length, one direction) and the K3 with the
