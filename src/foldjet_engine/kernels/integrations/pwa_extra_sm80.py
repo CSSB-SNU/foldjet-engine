@@ -49,15 +49,6 @@ def refusal(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | 
     return None
 
 
-_SIDE: dict = {}
-
-
-def _side_stream(device) -> torch.cuda.Stream:
-    if device not in _SIDE:
-        _SIDE[device] = torch.cuda.Stream(device=device)
-    return _SIDE[device]
-
-
 def _weights(module):
     from foldjet_engine.kernels import _capture
 
@@ -93,10 +84,11 @@ def update_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.
         d_pair = pair.shape[-1]
         zf = pair[0].reshape(L * L, d_pair)
         key = zf.new_empty((0,), dtype=torch.uint8) if mask is None else mask[0].contiguous().view(torch.uint8)
-        main, side = torch.cuda.current_stream(), _side_stream(msa.device)
+        main, side = torch.cuda.current_stream(), pwa_wide_sm80._side_stream(msa.device)
         side.wait_stream(main)
         with torch.cuda.stream(side):  # the pair side beside the MSA side's LayerNorm and projection
-            w = e.softmax_keys(x.pair_logits(zf, lnz_w, lnz_b, wb, float(module.ln_pair.eps), PAIR_VARIANT.get(d_pair, 0)), key, L)
+            variant = PAIR_VARIANT_448 if d_pair == 448 else PAIR_VARIANT_512
+            w = e.softmax_keys(x.pair_logits(zf, lnz_w, lnz_b, wb, float(module.ln_pair.eps), variant), key, L)
         _record_stream(w, main)
         mf = msa[0].reshape(S * L, d_msa)
         y, _, _ = g.ln_fwd(mf, lnm_w, lnm_b, float(module.ln_msa.eps), L, False)
@@ -111,5 +103,7 @@ def update_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.
     return out.view(1, S, L, d_msa)
 
 
-#: d_pair -> pair_logits variant (rows in flight per warp, CTAs per SM: 0 = (2, 2), 1 = (1, 3), 2 = (3, 2), 3 = (2, 1)); A100 sweep
-PAIR_VARIANT: dict[int, int] = {448: 0, 512: 0}
+#: pair_logits variant per d_pair (rows in flight per warp, CTAs per SM: 0 = (2, 2), 1 = (1, 3), 2 = (3, 2), 3 = (2, 1)); A100 sweep
+#: (graph, N 256 / 512 / 1024): 448 -- 124 / 434 / 1651 us at 0, the fastest at N <= 512 (3: 144 / 447 / 1602); 512 -- 0 and 3 within 1 %
+PAIR_VARIANT_448 = 0
+PAIR_VARIANT_512 = 0
