@@ -390,6 +390,52 @@ Then the gate's cells, `COL_WGMMA = 7`, against `triton` in the same run (CUDA g
 Five of the six are now at or ahead of `triton`, and what is missing is 46 us at 512 train, 63 at 256 train, 44 at 512 eval, and 17 at
 128 eval -- that last on a cell whose attention is a few tens of microseconds in total, which is the subject of the floor below.
 
+#### The floor: why the 1.05x gate cannot be met on these cells (job 81081)
+
+The gate compares two paths that differ ONLY in the attention kernels -- the LayerNorm, the four projections, the gate and the residual
+are the same code in both -- so the cell splits into `attention + shared wiring`, and a CUPTI timeline of both backends at the gate's own
+shapes measures the split. That the wiring really is shared is not assumed, it is checked: the two backends' non-attention totals agree
+to **0.0-0.9 %** at every one of the six cells.
+
+| MSA rows | mode | attention `cuda` / `triton` (us) | shared wiring `cuda` / `triton` (us) | apart |
+|---|---|---|---|---|
+| 128 | eval | 44.0 / 44.1 | 265.7 / 263.3 | 0.9 % |
+| 256 | eval | 111.4 / 115.6 | 529.9 / 526.5 | 0.6 % |
+| 512 | eval | 344.0 / 369.2 | 1018.8 / 1017.6 | 0.1 % |
+| 128 | train | 170.2 / 169.2 | 1003.4 / 999.8 | 0.4 % |
+| 256 | train | 439.7 / 450.9 | 1962.2 / 1962.2 | 0.0 % |
+| 512 | train | 1391.5 / 1416.3 | 3235.6 / 3228.1 | 0.2 % |
+
+From that split: a zero-cost attention would score `triton cell / remainder`, and 1.05x needs the kernels at
+`triton cell / 1.05 - remainder`. Against the compulsory-traffic roofline of the same shape (q, k, v in, o out, plus lse / delta and the
+gradients; 3.0 TB/s):
+
+| MSA rows | mode | ceiling | needs kernels at | `triton`'s kernels | ours | roofline | what the requirement IS, as a fraction of roofline |
+|---|---|---|---|---|---|---|---|
+| 128 | eval | 1.161x | 28.9 us | 44.1 | 44.0 | 22.7 us | **78 %** |
+| 256 | eval | 1.215x | 84.5 us | 115.6 | 111.4 | 45.4 us | 54 % |
+| 512 | eval | 1.365x | 303.4 us | 369.2 | 344.0 | 90.9 us | 30 % |
+| 128 | train | 1.179x | 116.1 us | 169.2 | 170.2 | 62.6 us | **54 %** |
+| 256 | train | 1.245x | 341.6 us | 450.9 | 439.7 | 125.1 us | 37 % |
+| 512 | train | 1.476x | 1207.0 us | 1416.3 | 1391.5 | 250.3 us | 21 % |
+
+The gate is reachable in principle at the two 512-row cells (21-30 % of roofline is not a wall) and it is **not** reachable at 128 rows
+eval. That cell asks for an attention kernel at **78 % of the memory roofline** -- while it also runs a softmax, two GEMMs and an
+eight-tile key loop. The ceiling this file has actually demonstrated for *pure streaming*, with no compute in it at all, is
+`col_delta_vec`: 54.8 us against a 38.7 us roofline, **71 %**, and that kernel does nothing but read two operands and write one float a
+row. Triton's own `_fwd_kernel` reaches 51 % on this cell (22.7 / 44.1) and this file's 52 %. A kernel that must beat the file's
+best streaming efficiency while doing all of the attention's work is not a kernel that exists.
+
+What binds is therefore not the instruction mix -- that is now Triton's own, and measured identical in accuracy and ahead in five of six
+cells -- but that **79-86 % of every eval cell and 70-85 % of every training cell is module wiring both paths share**. Making the
+attention infinitely fast moves the 128-row eval cell to 1.161x and no further; the gate asks for 1.05x of a quantity that is 14 % of
+the cell.
+
+The largest honest lever left is named rather than guessed: `col_delta` is 55 us of the four backward kernels and every query it reduces
+belongs to exactly ONE `col_dq` CTA, so it can be folded into that kernel's prologue with no duplicated work -- provided `col_dq` runs
+first and writes `delta` for `col_dkv`, which is a launch-order change in `col_bwd`. That is worth up to 55 us of the 184 the 512-row
+training cell still needs, i.e. a third of the remaining gap on the one cell nearest the gate.
+
 ### The extra-MSA stack's 8-wide heads, and why there is no 8-wide core
 
 The extra-MSA stack runs AlphaFold-Multimer's Evoformer config against `extra_msa_channel` 64 with `num_head` 8 -- **8 heads of 8** --
