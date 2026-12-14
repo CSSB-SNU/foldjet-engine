@@ -21,6 +21,5 @@ while read -r kind module cfg; do
   timeout $left $RUN python -m foldjet_engine.measure.$kind "$cfg" --out "$L/out/$kind.$module.jsonl" > "$L/logs/$kind.$module.log" 2>&1
   echo "=== rc=$? $(date +%T)"
 done < $L/GM
-cp $L/out/*.jsonl $P/records/ 2>/dev/null
 for f in $L/out/*.jsonl; do [ -e "$f" ] && mv "$f" "$P/records/link$N.$(basename $f)"; done 2>/dev/null
 echo "link $N finished"
