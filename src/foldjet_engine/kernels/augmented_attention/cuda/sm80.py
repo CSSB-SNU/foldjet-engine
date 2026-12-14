@@ -65,6 +65,26 @@ def _ext():
 
 
 @functools.lru_cache(maxsize=1)
+def _ext_x():
+    """A100 only: ``sm80/ops_x_sm80.cu`` -- the shared ``ops.cu`` module plus the generic pair-bias backward at d_pair 320 / 448 (16 heads:
+    FoldJet Mol-1; ``pair_bias_gen_bwd_x``). Its own extension, so ``_ext`` (and the RTX 5090's sm_120a build of ops.cu) keep their keys."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_sm80_x",
+        sources=[str(_dir / "ops_x_sm80.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            "-gencode=arch=compute_80,code=sm_80",
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
+@functools.lru_cache(maxsize=1)
 def _glue_ext():
     """The gates of the module path (``glue_sm80.cuh``): a second, small extension of the family."""
     ensure_cuda_home()
@@ -793,7 +813,9 @@ def pair_bias_generic(
 
 
 #: pair-bias backward at any width (``pair_bias_gen_bwd``): the widths (-> elements per tile) and head counts it is instantiated for
-_GEN_BWD_TE = {64: 128, 128: 64, 256: 32, 384: 16, 512: 16}
+_GEN_BWD_TE = {64: 128, 128: 64, 256: 32, 384: 16, 512: 16, 320: 16, 448: 16}  # 320 / 448: A100, 16 heads (``_ext_x``)
+#: the widths only ``_ext_x`` instantiates (A100, 16 heads)
+GEN_BWD_X_WIDTHS = (320, 448)
 GEN_BWD_HEADS = (8, 12, 16, 24)
 
 
@@ -809,6 +831,8 @@ def _gen_bwd_te(dp: int, heads: int) -> int | None:
 def pair_bias_generic_bwd_supported(dp: int, heads: int, dtype: torch.dtype) -> bool:
     """The generic pair-bias backward's requirements: bf16 / fp32 pair, a width of 64 / 128 / 256 / 384 / 512, 8 / 12 / 16 / 24 heads, the tile in shared memory."""
     te = _gen_bwd_te(dp, heads)
+    if dp in GEN_BWD_X_WIDTHS and (heads != 16 or _sm120_build()):
+        return False
     return (
         te is not None
         and dtype in (torch.bfloat16, torch.float32)
@@ -837,7 +861,7 @@ def pair_bias_generic_backward(
     rows = max(1, min(8, nz * tiles // 864))  # about four waves of two blocks per SM
     pw = torch.empty(tiles * -(-nz // rows), heads, c, device=z.device, dtype=torch.float32)
     dz = torch.empty_like(z) if out is None else out
-    _ext().pair_bias_gen_bwd(
+    (_ext_x().pair_bias_gen_bwd_x if c in GEN_BWD_X_WIDTHS else _ext().pair_bias_gen_bwd)(
         z.reshape(nz, nz, c),
         wcm,
         db,

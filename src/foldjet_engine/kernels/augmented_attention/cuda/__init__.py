@@ -451,6 +451,8 @@ def prebuild(target, rows):
 
         yield from prebuild_sm80(rows)
         yield from _sm80_apb(rows)
+        if target.arch == "sm80":  # A100 only (the RTX 5090 does not serve them): the pair backward at d_pair 320 / 448 (sm80._ext_x)
+            yield from _sm80_apb_x(rows)
         return
     if target.arch == "sm100":  # B200: prebuild_sm100.py (augattn_sm100 cores, b200_atom / b200_atom_local)
         from .prebuild_sm100 import prebuild_sm100
@@ -626,6 +628,18 @@ def prebuild(target, rows):
             if need(names, "f32" if stem.endswith("tf32") else None):
                 calls.append(ft.partial(sm100_atom_local.cubin, stem, True))
     yield from calls
+
+
+def _sm80_apb_x(rows):
+    """``sm80._ext_x`` (the generic pair-bias backward at d_pair 320 / 448, 16 heads) when an AttentionPairBias train row has that width."""
+    from foldjet_engine.kernels._prebuild import _kv
+
+    from . import sm80
+
+    for r in rows:
+        if r["module"] == "AttentionPairBias" and r["mode"] == "train" and int(_kv(r["dims"])["d_pair"]) in sm80.GEN_BWD_X_WIDTHS:
+            return [sm80._ext_x]
+    return []
 
 
 def _sm80_apb(rows):
