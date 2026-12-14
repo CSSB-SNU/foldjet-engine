@@ -352,10 +352,12 @@ class AttentionPairBias(BackendModule, MasterWeights):
     # or float32 activations with float32 parameters (the TF32 path: attn_tf32 core, fp32 row / pair kernels, fp32 GEMMs), any batch B (the
     # one-row step per batch row inside each op, the weight packs made once; FoldJet 5I28 confidence head: its samples as B), 8 x 48 / 12 x
     # 32 / 16 x 24 / 24 x 16 heads at d_single 384 or 16 x 32 at 512, d_pair 128, 256 / 384 (8 or 16 heads) or 512 (16 heads), gate_bias, no
-    # QK-norm, L a multiple of 128; everything else is refused, never run elsewhere. extra_pair_bias (eval only, FoldJet R3: OpenDDE's
+    # QK-norm, L a multiple of 128; and, inference only (``kernels.augmented_attention.cuda.apb.X_CASES``, apb_rows_x_sm90.cu), 16 x 24 at
+    # d_single 384 with d_pair 448 / 320 (FoldJet Mol-1) and 8 x 64 at d_single 512 with d_pair 512 (FoldJet OpenDDE-v2's refiner), bf16 and
+    # fp32 activations; everything else is refused, never run elsewhere. extra_pair_bias (eval only, FoldJet R3: OpenDDE's
     # refiner): added to the bias planes the pair pass writes, before the core, in the core's units (exp2; the fp32 core's key order). A100
     # (sm_80): kernels/integrations/attention_pair_bias_sm80.py -- the fused C++ step (bf16 activations, any B, the same head layouts,
-    # d_pair 128, any L, no gate_bias) and, for fp32 (TF32 core), the wider pairs (256 / 384 / 512) and gate_bias, the path composed from
+    # d_pair 128, any L, no gate_bias) and, for fp32 (TF32 core), the wider pairs (256 - 512) and gate_bias, the path composed from
     # the sm_80 attention kernels (any B, L a multiple of 128, head dims 16-64; both one step per batch row); no QK-norm; inference and
     # training (the weight gradients summed over B). extra_pair_bias (eval only): the composed path, its planes added to the bias tensor it
     # makes. Its ``refusal`` is the range there.
@@ -388,12 +390,18 @@ class AttentionPairBias(BackendModule, MasterWeights):
 
         return extra_pair_bias is not None or sm80._step_refusal(self, single, pair, mask, False) is not None
 
-    @staticmethod
-    def _reads_ragged(single) -> bool:
+    def _reads_ragged(self, single, pair) -> bool:
         """H100 bf16 inference takes a ragged L (L % 128 != 0) as it is: the pair pass writes the real block of the padded bias planes
         (``kernels.augmented_attention.cuda.apb.pair_bias_padded``), so the call pads only single / mask -- never the [L, L, d_pair]
-        pair."""
-        return single.dtype != torch.float32 and _devcap(single.device) == (9, 0)
+        pair. fp32 does so at the H100-inference-only layouts (``apb.X_CASES``) with L % 32 == 0
+        (``attention_pair_bias_b200._inference32_x``)."""
+        if _devcap(single.device) != (9, 0):
+            return False
+        if single.dtype != torch.float32:
+            return True
+        from foldjet_engine.kernels.augmented_attention.cuda.apb import X_CASES
+
+        return single.shape[1] % 32 == 0 and (self.n_head, single.shape[-1], pair.shape[-1]) in X_CASES
 
     def _cuda_grad(self, single, pair, extra_pair_bias=None) -> bool:
         return torch.is_grad_enabled() and (
@@ -413,7 +421,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
             L % 128
             and not self._cuda_grad(single, pair, extra_pair_bias)
             and self._pads(single, pair, mask, extra_pair_bias)
-            and not self._reads_ragged(single)
+            and not self._reads_ragged(single, pair)
         ):
             # inference at L % 128 != 0 (FoldJet OpenDDE n = 12: 2976 structural tokens): the kernels take whole 128-token tiles, so the
             # call runs at the next multiple of 128 -- zero single rows and pair entries, the pad keys masked (-inf: no weight), the pad

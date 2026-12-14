@@ -57,6 +57,26 @@ kernel's `LO` argument: the plane row length), and `apb.pair_bias_padded` fills 
 the `[:L, :L]` block of the planes (no padded copy of it either). Not changed: fp32 activations (TF32 path), B200, A100 (own paths), training
 (L % 128 refused).
 
+**Mol-1 / OpenDDE-v2 layouts (inference only, `apb.X_CASES`).** d_pair 448 / 320 with 16 x 24 heads at d_single 384 (FoldJet Mol-1) and
+8 x 64 at d_single 512 with d_pair 512 (OpenDDE-v2's structural refiner, `extra_pair_bias`) run on their own H100 extension
+`apb_rows_cuda_sm90a_x` (`apb/apb_rows_x_sm90.cu`: the shared `apb_rows.cu` included unchanged, its module body kept, plus three entry
+points), so the shared extensions' sources and keys stay as they were:
+
+- `pair_bias_fwd_x`: the shared bf16 pair pass `pair_bias_fwd_k` instantiated at (16, 448), (16, 320), (8, 512). Its K loop steps over the
+  pair width 32 columns at a time (14 steps at 448, 10 at 320): a width that is a multiple of 32 but not of 128 runs exactly, with no
+  padded columns read, stored or multiplied; past 256 it is the 64-key tile (4 warps, 3-stage TMA ring: 3 x 56 KB at 448).
+- `prep_x`: `prep` over any d_pair in one launch (Wf / Wb over every pair column; the shared `prep` writes 128 columns and the wide
+  shapes form Wf in torch).
+- `pair_bias32_fwd_x` (TF32 path): (8, 512) is the shared `pair_bias32_fwd_k`; 448 / 320 run `pair_bias32x_fwd_k`, the shared kernel with
+  a partial last 128-channel chunk (only the lanes below (d_pair % 128) / 4 load it; the others hold zeros, which add nothing to the row
+  statistics or the head dots), written into planes of row length LO >= L.
+- fp32 at a ragged L with L % 32 == 0 (OpenDDE-v2's refiner at 2976 tokens): `_inference32_x` runs the TF32 core at L rounded up to 128
+  with only single / mask padded; the pass writes the real [L, L] block of the padded planes from the unpadded pair (a padded copy of the
+  fp32 [2976, 2976, 512] pair was 18 GB and made the call slower than the reference).
+
+The cores are the family's: the gated `attn_fwd.cu` at `DHP=64 ROW_WIDTH=512` for 8 x 64 (new build), the existing 16 x 24 (32 wide) build
+for Mol-1; TF32: `attn_tf32.cu NHP=8 DHP=64` (new build) and `NHP=16 DHP=32`.
+
 ## Training (autograd Function, opaque forward / backward)
 
 Forward: `prep` (natural units) -> `ln_rows` -> q\|k\|v\|g GEMM -> `pair_bias` -> `attn_fwd_o_og` (gate in the epilogue: O fp32 for the
@@ -108,8 +128,9 @@ by default.
 | `use_qk_norm` | refused (no norm between the packed GEMM and the core) |
 | activations neither bf16 nor fp32; fp32 under autocast or with non-fp32 parameters | refused |
 | `single` not one contiguous `[1, L, d]` row (B > 1) | refused |
-| (heads, d_single) not in 8 x 384, 12 x 384, 16 x 384, 24 x 384, 16 x 512, or `n_head * d_hidden != d_single` | refused |
-| d_pair not in 128 / 256 / 384 / 512; heads other than 8 / 16 at d_pair 256 / 384, other than 16 at 512 (`PAIR_WIDTHS`) | refused |
+| (heads, d_single) not in 8 x 384, 12 x 384, 16 x 384, 24 x 384, 16 x 512, or `n_head * d_hidden != d_single` | refused (but `X_CASES`, below) |
+| d_pair not in 128 / 256 / 384 / 512; heads other than 8 / 16 at d_pair 256 / 384, other than 16 at 512 (`PAIR_WIDTHS`) | refused (but `X_CASES`, below) |
+| (heads, d_single, d_pair) in `apb.X_CASES` = (16, 384, 448), (16, 384, 320), (8, 512, 512) | served for inference (bf16 and fp32 activations, any B, ragged L); a gradient or a B200 refused |
 | affine-free single or pair LayerNorm | refused |
 | L not a multiple of 128 in training (inference: served, bf16 on H100: the pair is read unpadded, see "Ragged L"); pair not contiguous `[B, L, L, d_pair]`; mask not bool `[B, L]` | refused |
 | `extra_pair_bias` | refused (the bias is made inside the pass) |

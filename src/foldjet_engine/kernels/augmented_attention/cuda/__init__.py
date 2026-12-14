@@ -529,23 +529,31 @@ def prebuild(target, rows):
                 ext("attn_dq", (*td, f"APB_KS={_APB_KS['dq']}"))
                 ext("attn_dkv", (*td, "DBIAS=0", f"APB_KS={_APB_KS['dkv']}"))
         # AttentionPairBias with float32 activations: the TF32 core (attn_tf32.cu) at the padded layout of each head shape (head width 48
-        # stays 48, every other width pads to 32), forward / inference and backward builds
-        for heads, d in sorted(
-            {
-                (int(_kv(r["dims"])["n_head"]), int(_kv(r["dims"])["d_single"]))
-                for r in rows
-                if r["module"] == "AttentionPairBias" and r["dtype"] == "float32"
-            }
-        ):
-            dhp = 48 if d // heads == 48 else 32
+        # / 64 stay, every other width pads to 32): the forward / inference build, and the backward build for a layout some train row has
+        # (every layout but the H100-inference-only apb.X_CASES 8 x 64 has train rows)
+        f32_modes: dict[tuple[int, int], set[str]] = {}
+        for r in rows:
+            if r["module"] == "AttentionPairBias" and r["dtype"] == "float32":
+                d = _kv(r["dims"])
+                f32_modes.setdefault((int(d["n_head"]), int(d["d_single"])), set()).add(r["mode"])
+        for (heads, d), ms in sorted(f32_modes.items()):
+            dhp = d // heads if d // heads in (48, 64) else 32
             ext("attn_tf32", tf32_fwd_defs(heads, dhp))
-            ext("attn_tf32", tf32_defs(heads, dhp))
+            if "train" in ms:
+                ext("attn_tf32", tf32_defs(heads, dhp))
         if any(k.startswith(f"{_P}apb_") for r in rows for k in r["kernels"]):
             calls.append(ft.partial(apb._ext, "90a", False))
             if any("train" in ms for ms in modes.values()):
                 # the training backward's exact fp32 pair-weight gradient on H100
                 # (integrations/attention_pair_bias_b200._pair_weight_shadow)
                 calls.append(ft.partial(apb._ext, "90a", True))
+            if any(
+                r["module"] == "AttentionPairBias"
+                and r["mode"] == "eval"
+                and (int(_kv(r["dims"])["n_head"]), int(_kv(r["dims"])["d_single"]), int(_kv(r["dims"])["d_pair"])) in apb.X_CASES
+                for r in rows
+            ):
+                calls.append(apb.ext_x)  # the H100 inference passes of apb.X_CASES (apb_rows_x_sm90.cu)
         if any(
             k.startswith(
                 (

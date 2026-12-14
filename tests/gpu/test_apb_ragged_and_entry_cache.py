@@ -44,7 +44,7 @@ def _run(m, inp: dict, old: bool) -> torch.Tensor:
     """One call; ``old``: the 3.0.0 flow (the pair padded to a multiple of 128 by the module)."""
     keep = AttentionPairBias.__dict__["_reads_ragged"]
     if old:
-        AttentionPairBias._reads_ragged = staticmethod(lambda s: False)  # pyright: ignore[reportAttributeAccessIssue]
+        AttentionPairBias._reads_ragged = staticmethod(lambda *a: False)  # pyright: ignore[reportAttributeAccessIssue]
     try:
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             assert m.unsupported(**inp) is None
