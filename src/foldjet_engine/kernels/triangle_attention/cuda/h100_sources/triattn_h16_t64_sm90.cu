@@ -742,7 +742,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
   };
   // T64_SKIPK: the last key tile of an S that is not a multiple of 128 holds 64 keys: its exponentials (pairs 0 - 7 of 16) and PV steps (k16 steps 0 - 3 of 8) only
   bool hr[R] = {false, false};      // the tile of the sub-step whose scores / probabilities sc[r] hold is a 64-key tail tile
-  auto tailhalf = [&](int j) { return T64_SKIPK && !SWM && (S & 127) != 0 && j == NK - 1; };
+  auto tailhalf = [&](int j) { return T64_SKIPK && !(SWM && TA_PVH > 0) && (S & 127) != 0 && j == NK - 1; };
   auto X = [&](int r) { Xpre(r); if (hr[r]) Xexp(r, 0, 8); else Xexp(r, 0, 16); };
   // after the PV of a tile of row rr retired: its row-sum increment is at least its largest probability; past 2^TA_TS the offset rises by
   // the power of two that brings it back to about 1 (o and l scaled exactly); a non-finite one (an fp16 probability overflowed) cannot be
@@ -788,7 +788,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     constexpr bool first = decltype(FIRST)::value;
     constexpr int PVH = (SWM && TA_PVH > 0 && TA_PVH < BN / 16) ? TA_PVH : 0;
     constexpr int SWNP = TA_SWN;
-    if (!first) PV(1 - r, PVH);
+    if (!first) { if (hr[1 - r]) PV(1 - r, 0, 4); else PV(1 - r, PVH); }
     Xpre(r);
     Xexp(r, 0, SWNP);
     if (!first) {
@@ -804,7 +804,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
       Xexp(r, 2 * PVH, 16);
       wg_wait<1>(); fence_regs(sc[1 - r]);               // the QK^T retired (groups retire in order)
     } else {
-      Xexp(r, SWNP, 16);
+      Xexp(r, SWNP, hr[r] ? 8 : 16);
       if (!last) { wg_wait<0>(); fence_regs(sc[1 - r]); }
     }
   };
@@ -851,6 +851,16 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
           if (lane == 0) { arrive(kve(xst)); if (CL) arrive_rank_cta(kve(xst), crank ^ 1u); }
           if (++xst == NKV) xst = 0;
         }
+      if (LIST) {   // no overflow to report from this warpgroup, but its four warps are part of the count of 8
+        volatile int* cnt = reinterpret_cast<volatile int*>(smb + (bar0 - sB) + 244 + 4 * (lt & 1));
+        if (lane == 0) {
+          const int old = atomicAdd(const_cast<int*>(cnt), 1);
+          if ((old & 255) == 7) {
+            if (((old + 1) >> 8) != 0) { const int i = atomicAdd(FIX, 1); FIX[1 + i] = t; }
+            *cnt = 0;
+          }
+        }
+      }
       continue;
     }
 #pragma unroll
@@ -865,7 +875,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     if (TA_PP) named_arrive(2 + (w ^ 1), 256);
     wg_wait<0>();
     fence_regs(sc[0]);
-    hr[0] = (T64_SKIPK && !SWM && (S & 127) != 0 && NK == 1);   // tile 0 is the tail tile
+    hr[0] = tailhalf(0) ;   // tile 0 is the tail tile
     hr[1] = false;
     if (!SWM) X(0);
     uint4 gpre[R][2];                               // the gate's values of this lane's output columns, loaded under the last key tile
@@ -887,12 +897,14 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
       // had retired stayed live through the exponentials of the other, 32 registers), and the gate prefetch is defined after the loop
       // (it was loop-carried: 16 registers live through every sub-step).  Same operations in the same order (bit-identical).  nk >= 1.
       for (int j = 0; j + 1 < nk; ++j) {
-        if (SWM) { step_sw(std::false_type{}, std::false_type{}, 1); step_sw(std::false_type{}, std::false_type{}, 0); }
-        else { hr[1] = tailhalf(j); step(1); hr[0] = tailhalf(j + 1); step(0); }
+        hr[1] = tailhalf(j);
+        if (SWM) step_sw(std::false_type{}, std::false_type{}, 1); else step(1);
+        hr[0] = tailhalf(j + 1);
+        if (SWM) step_sw(std::false_type{}, std::false_type{}, 0); else step(0);
       }
       gate_pre();
-      if (SWM) step_sw(std::false_type{}, std::true_type{}, 1);
-      else { hr[1] = tailhalf(nk - 1); step(1); }
+      hr[1] = tailhalf(nk - 1);
+      if (SWM) step_sw(std::false_type{}, std::true_type{}, 1); else step(1);
     } else
     for (int j = 0; j < nk; ++j) {
       if (j == nk - 1) gate_pre();

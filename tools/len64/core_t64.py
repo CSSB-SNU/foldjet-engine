@@ -54,11 +54,7 @@ for S in map(int, sys.argv[1:]):
             o = t64._core_h16(vd).triattn_fwd_h16(q, k, v, t64.pad_bias(bias), scale, False, **kw)[0]
             torch.cuda.synchronize()
             e = err(o, r)
-            line += f"         else:
-            kw2 = {} if mask is None else hs.key_args(mask, S)
-            old = hs.core_h16().triattn_fwd_h16(q, k, v, bias, scale, False, **kw2)[0]
-            line += f" | orig (S % 128 == 0) max abs diff to t64: {(old.double() - o.double()).abs().max().item():.2e}"
-{vn} vs fp64: rms {e[0]:.2e} max {e[1]:.2e}"
+            line += f" {vn} vs fp64: rms {e[0]:.2e} max {e[1]:.2e}"
         # the original core on the 128-padded problem (N rows, Sp keys, pad keys -inf)
         Sp = t64.padded_cols(S)
         if Sp != S:

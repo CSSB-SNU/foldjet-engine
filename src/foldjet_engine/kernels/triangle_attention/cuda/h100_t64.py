@@ -106,3 +106,86 @@ def _glue():
 
 def front_bias(qkvb, mask, B, L, H, bias_col, scale, pad=True):
     return _glue().front_bias(qkvb, mask, B, L, H, bias_col, scale, pad)
+
+
+@functools.lru_cache(maxsize=None)
+def _core_bf16(defs: tuple[str, ...] = ()):
+    """The bf16 training forward core for any S % 64 == 0 (``triattn_t64_sm90.cu``); sbias [B, H, S, Sp]."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_t64{tag}_v1",
+        sources=[str(_SRC / "triattn_t64_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _bwd(defs: tuple[str, ...] = ()):
+    """The core backward kernels for any S % 64 == 0 (``triattn_bwd_t64_sm90.cu``): delta, key side, query side; sbias [B, H, S, Sp]."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_bwd_t64{tag}_v1",
+        sources=[str(_SRC / "triattn_bwd_t64_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=True, trans=False):
+    """``h100_sm90.train_forward`` (d_pair 128, 4 heads x 32) for any L % 64 == 0, nothing padded -> (out, (q, k, v, g, sbias, o, lse));
+    sbias is [B, 4, L, Lp] (the columns past L -inf)."""
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+
+    B, L, _, C = pair.shape
+    D = hs.D
+    x = pair.contiguous().view(-1, C)
+    m = _front_tail()
+    w4, wb16, wo16 = hs._pack_params(wq, wk, wv, wg, wb, wo)
+    lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
+    empty = torch.empty(0, device=pair.device)
+    q, k, v, g, sbias = m.tri_front(x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True)
+    shp = (B, L, L, hs.H, D)
+    o, lse, _, _ = _core_bf16().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
+    drop = drop if drop is not None else empty.bfloat16()
+    out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
+    return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
+
+
+def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False):
+    """``h100_sm90.train_backward`` for any L % 64 == 0 (the saved tensors are ``train_forward``'s here)."""
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+
+    q, k, v, g, sbias, o, lse = saved
+    B, L, _, C = pair.shape
+    D = hs.D
+    x = pair.contiguous().view(-1, C)
+    m, bw = _front_tail(), _bwd()
+    w4, _, wo16 = hs._pack_params(wq, wk, wv, wg, wb, wo)
+    lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
+    empty = torch.empty(0, device=pair.device)
+    drop = drop if drop is not None else empty.bfloat16()
+    dbias = torch.zeros(B, hs.H, L, L, device=x.device, dtype=torch.float32)
+    dy = dy.contiguous().view(-1, C)
+    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
+    shp = (B, L, L, hs.H, D)
+    q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
+    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
+    dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
+    dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
+    m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
+    fp32 = wq.dtype == torch.float32 or lnw.dtype == torch.float32
+    dwq, dwk, dwv, dwg, dgamma, dbeta, dwb, dwo = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
+    return (
+        dpair.view(B, L, L, C),
+        dgamma.to(lnw.dtype),
+        dbeta.to(lnb.dtype),
+        dwq.to(wq.dtype),
+        dwk.to(wk.dtype),
+        dwv.to(wv.dtype),
+        dwg.to(wg.dtype),
+        dwb.to(wb.dtype),
+        dwo.to(wo.dtype),
+    )
