@@ -133,8 +133,8 @@ patches the k3.cu build text for these widths only (existing K3 builds keep thei
 loads its weights with the full box (TMA zero-fills rows past D) and its residual boxes past D are zero-filled on load and dropped on store.
 Any L: the row-padded K3 (one sample, L % 128 != 0); B > 1 at L % 128 != 0 pads to 128 (`_padded_inference`); planes past
 `SPLIT_PLANES_BYTES` (L 2976 / 3968): K1 at h / 2 (tile `K1_DIRECT_INFER[(D, D // 2)]`). No training build (`serves` / `serves_single`
-refuse these widths). Tiles measured on the module (CUDA graph, L512): K1 448 (2, 64, 10, 1, 1) (n64 blocks, 10 single-chunk slots; the D384 form
-(SKCH = D / 64, two slots) does not fit beside the 112 KB z tile, the n128 ring needs 14 slots), K1 320 (2, 64, 2, 5, 1), K3 448 (256, 3),
+refuse these widths). Tiles measured on the module (CUDA graph, L512): K1 448 (2, 64, 4, 1, 1, 1, 128, 1) and 320 (2, 64, 6, 1, 1, 1, 128, 1): n128 weight blocks (the TMN_K1_FOLD tanh gate) streamed one 16 KB k chunk per slot, each slot released as soon as its MMA group retires (`TMN_K1_EARLY_REL`, a patched copy of tmn_kernels.cuh used only by these builds: `_headers_k1_release`), so a ring shorter than one block streams (448: n64 / 10 slots 1.03 ms, n128 / 4 slots 0.81 ms at L512); hidden halves n64 (2, 64, 10, 1, 1) / (2, 64, 2, 5, 1) (the D384 form
+(SKCH = D / 64, two slots) does not fit beside the 112 KB z tile at 448), K3 448 (256, 3),
 K3 320 (192, 4).
 
 Per kernel at L512, B1 (profiler device time; bytes = the minimum DRAM traffic of the kernel's operands, TFLOP/s on dense bf16):
@@ -142,13 +142,13 @@ Per kernel at L512, B1 (profiler device time; bytes = the minimum DRAM traffic o
 | D | K1 ms | K1 TFLOP/s | K1 GB/s | K3 ms | K3 TFLOP/s | K3 GB/s (x twice, tri, y) | contraction ms | module ms |
 |---|---|---|---|---|---|---|---|---|
 | 256 | 0.224 | 613 | 1800 | 0.178 | 386 | 2260 | 0.145 | 0.554 |
-| 320 | 0.422 | 511 | 1190 | 0.280 | 384 | 2400 | 0.190 | 0.886 |
+| 320 | 0.372 | 578 | 1350 | 0.274 | 391 | 2450 | 0.187 | 0.861 |
 | 384 | 0.533 | 580 | 1130 | 0.336 | 460 | 2400 | 0.224 | 1.118 |
-| 448 | 1.033 | 408 | 680 | 0.501 | 420 | 1880 | 0.271 | 1.808 |
+| 448 | 0.814 | 517 | 870 | 0.495 | 424 | 1900 | 0.268 | 1.582 |
 | 512 | 1.053 (k1ss) | 522 | 760 | 0.600 | 458 | 1790 | 0.305 | 1.952 |
 
-Module (all three kernels) 256 / 320 / 384 / 448 / 512: 433 / 412 / 484 / 417 / 493 TFLOP/s. The 448 K1 is the weakest stage: its weight
-stream runs in 8 KB chunks with a wait per chunk (no shared memory for two whole 56 KB weight blocks next to the z tile).
+Module (all three kernels) 256 / 320 / 384 / 448 / 512: 433 / 424 / 484 / 475 / 493 TFLOP/s. The 448 K1 is the weakest stage: the n128 blocks
+stream through a 4-slot ring (no shared memory for two whole weight blocks next to its 112 KB z tile; a fifth 16 KB slot misses by 640 B).
 
 ### Wide inference (`h100_wide_inference.py`, `h100_uni_wide_inference.py`)
 

@@ -12,4 +12,5 @@
 
 - (2026-12-14): pair = hidden = 448 / 320, one direction, inference: direct K1 (`K1_DIRECT_INFER`) and the static K3 with a narrower last
   column block (`h100_b200style_static.narrow_last_block`, 448 = 256 + 192, 320 = 192 + 128); existing builds unchanged (prebuild plan:
-  only new artifacts on sm90a, no change on sm80 / sm120a / sm100a). Module vs pytorch (CUDA graph, L256-2048): 448 4.9-8.7x, 320 7.3-12.4x.
+  only new artifacts on sm90a, no change on sm80 / sm120a / sm100a). K1: n128 blocks with per-slot ring release (`TMN_K1_EARLY_REL`).
+  Module vs pytorch (CUDA graph, L256-2048): 448 5.6-9.9x, 320 7.5-12.7x.
