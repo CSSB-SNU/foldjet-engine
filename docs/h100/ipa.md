@@ -120,3 +120,21 @@ AlphaFold-Multimer v3, released weights), one design step is 134.3 ms forward an
 is 2.19 ms / 9.55 ms of that (1.6 % / 2.4 %), and IPA is 1.09 ms / 5.84 ms (0.8 % / 1.5 % of the step; 50 % / 61 % of the structure
 module). The structure module is a small share of a design step -- the Evoformer's pair operations are 82 % of an Evoformer iteration
 and there are 48 of them -- so IPA is built because the step must run in PyTorch at all, not because it is the hot spot.
+
+## The fused `cuda` path (2026-12-14)
+
+The first release fused only the logits and softmax; a CUPTI timeline at L = 215 showed the attention kernel at 30 us of a 281 us forward and
+10 us of a 973 us forward+backward (196 kernels), the rest being the read-out and projections as separate torch ops (and AF2/XLA's own
+program at 132 / 505 us of kernel time, 27 / 101 kernels). `kernels/ipa/cuda/ipa_fused.cu` (`ipa_fused_sm90`) replaces that for
+AF2-Multimer's widths (12 heads x 16 scalar, 4 / 8 points, d_pair 128; the 4-head / d_pair 32 test shape; fp32; L <= 700):
+
+* forward: one cuBLAS GEMM (six projections), a prep kernel (frame transform, packed global-frame features), one block per (b, query)
+  holding all heads (pair bias from the pair row, logits, softmax, value / point / pair aggregation, R^T (x - t), norms, written as the
+  output projection's input row), one GEMM;
+* backward: a per-query kernel (d attn, softmax backward, d pair, pair-bias partials, query-side gradients, frame gradient through the
+  read-out), a key-side kernel, a fixed-order reduction (no atomics: bitwise reproducible), a per-token kernel (local-frame gradients,
+  grad into R and t), and the GEMMs.
+
+`InvariantPointAttention.fused = False` restores the first release's path. Median CUDA-graph replay, ms, forward / forward+backward
+(static gradient buffers, as before), against AF2/XLA: L=64 0.053/0.174 vs 0.137/0.406; L=128 0.076/0.253 vs 0.162/0.498; L=215
+0.130/0.440 vs 0.195/0.688; L=384 0.238/0.811 vs 0.303/0.999. Accuracy against fp64 is that of the reference (see the table above).
