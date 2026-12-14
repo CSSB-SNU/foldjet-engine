@@ -13,3 +13,7 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   K1 / K3 ran 0.99-1.01x (record trimul_h100_vs_anthropic_15pct_20261030.md).
 - (2026-10-31): ``ROWPAD_FROM`` measurements (record trimul_h100_vs_anthropic_15pct_20261030.md); D256 record
   trimul_h100_d256_20261031.md.
+
+## inference-only widths 448 / 320 (Mol-1)
+
+- (2026-12-14): `_b200style_serves(inference=True)` takes pair = hidden = 448 / 320 in one direction (`_INFER_WIDTHS`); training refuses them.

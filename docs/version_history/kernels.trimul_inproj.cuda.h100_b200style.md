@@ -7,3 +7,9 @@
 ## no-mask inference (direct K1 on an all-true token mask)
 
 - (2026-10-31): no-mask calls vs Anthropic: D384 L128 1.07 -> 0.84x, D256 L384 1.01 -> 0.97x.
+
+## inference-only widths 448 / 320 (Mol-1)
+
+- (2026-12-14): pair = hidden = 448 / 320, one direction, inference: direct K1 (`K1_DIRECT_INFER`) and the static K3 with a narrower last
+  column block (`h100_b200style_static.narrow_last_block`, 448 = 256 + 192, 320 = 192 + 128); existing builds unchanged (prebuild plan:
+  only new artifacts on sm90a, no change on sm80 / sm120a / sm100a). Module vs pytorch (CUDA graph, L256-2048): 448 4.9-8.7x, 320 7.3-12.4x.
