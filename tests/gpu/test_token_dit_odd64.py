@@ -77,12 +77,10 @@ def test_training_odd64_grads_accurate(dtype: str, act: torch.dtype) -> None:
             gens.append((y, args, m))
         (yc, ac, mc), (yr, ar, mr) = gens
         e = [_rel(yc, yr)]
-        for k in ("single", "cond", "pair"):
-            if k in ac and ac[k].grad is not None:
-                e.append(_rel(ac[k].grad, ar[k].grad))
-        for (n, p), (_, q) in zip(mc.named_parameters(), mr.named_parameters(), strict=True):
-            if p.grad is not None and q.grad is not None:
-                e.append(_rel(p.grad, q.grad))
+        e.extend(_rel(ac[k].grad, ar[k].grad) for k in ("single", "cond", "pair") if k in ac and ac[k].grad is not None)
+        e.extend(
+            _rel(p.grad, q.grad) for p, q in zip(mc.parameters(), mr.parameters(), strict=True) if p.grad is not None and q.grad is not None
+        )
         errs[L] = max(e)
     neighbours = max(errs[128], errs[256])
     for L in (192, 320):

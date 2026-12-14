@@ -2,6 +2,7 @@
 (a new key), dump `cuobjdump -sass` per function (addresses and encodings stripped) and compare each function with the same-named function
 of the OLD_ROOT artifacts. Prints per new artifact: functions identical to an old one, functions new, functions that differ.
 usage: python -I sass_cmp.py OLD_ROOT NEW_ROOT [name-regex]   (CPU only)"""
+
 import hashlib
 import os
 import re

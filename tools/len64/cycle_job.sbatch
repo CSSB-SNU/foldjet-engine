@@ -7,6 +7,6 @@ W=/home/psk6950/fje-wt/len64-dit
 export PATH=$R/.pixi/envs/default/bin:/usr/bin:/bin LD_LIBRARY_PATH=$R/.pixi/envs/default/lib PYTHONPATH=$W/src PYTHONUNBUFFERED=1
 export XDG_CACHE_HOME=/home/psk6950/fje-wt/len64-dit-xdg FOLDJET_ENGINE_HOST_CXX=/opt/ohpc/pub/compiler/gcc/12.4.0/bin/g++
 export CUTLASS_PATH=/home/psk6950/MiniWorld/runs/anthropic_adoption_20260919/cutlass-4.2 MATHDX_HOME=/home/psk6950/mathdx_dl/extracted/nvidia/mathdx
-export MAX_JOBS=4 CYCLE_REPO=$W CARD=h100_sm90
+export MAX_JOBS=4 CYCLE_REPO=$W CARD=h100_sm90 MINIWORLD_ANTHROPIC_ROOT=/home/psk6950/foldjet-engine/third_party/anthropic/upstream
 mkdir -p "$1/logs"
 bash $W/tools/slurm/cycle.sh --job "$1" "$2"
