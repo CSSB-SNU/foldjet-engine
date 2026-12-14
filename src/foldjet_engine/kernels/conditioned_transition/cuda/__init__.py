@@ -1479,9 +1479,9 @@ def _prebuild_sm80(rows):
     yield adaln_sm80._ext_sm80
     from foldjet_engine.kernels._prebuild import _kv
 
-    # the A100 conditioning rows at d_cond 512 (inference only: ``adaln/cuda/sm80/cond_ln_wide.cu``)
+    # the A100 conditioning rows at d_cond 512 (inference and training: ``adaln/cuda/sm80/cond_ln_wide.cu``)
     if any(
-        r["module"] in _SM80_TOKEN and r["mode"] == "eval" and int(_kv(r["dims"]).get("d_cond", 0)) in adaln_sm80.WIDE_COND for r in rows
+        r["module"] in _SM80_TOKEN and int(_kv(r["dims"]).get("d_cond", 0)) in adaln_sm80.WIDE_COND for r in rows
     ):
         yield adaln_sm80._wide_ext_sm80
     yield gemm_epi_sm80._ext  # the fused-epilogue GEMMs of the token block, its transition and conditioning (width-independent)
