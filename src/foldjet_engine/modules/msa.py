@@ -1399,9 +1399,11 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
     # history: docs/version_history/modules.msa.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda", "triton")
-    #: the H100 core's BIAS-FREE build (``BIAS_FREE=1``: no bias tile loaded, read or allocated) and the wiring's own speed, as
-    #: :class:`MSARowAttentionWithPairBias`. The values are unchanged (adding a zeroed bias was exact); the times are owed again.
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
+    #: 3: the ``cuda`` path now takes this module's OWN H100 kernel (``kernels/msa_attention/cuda/col_attn_sm90.cu``, warpgroup-MMA
+    #: build) instead of the shared pair-bias core's bias-free build. Accuracy is identical -- the same worst ratio to the bf16
+    #: input-rounding floor, forward and every gradient -- so only the speed cells of THIS backend are owed; the values and every
+    #: downstream result carry. 2 was the bias-free build of the shared core, which measured 0.82-0.98x of `triton` on this module.
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
 
     orientation: ClassVar[str] = "per_column"
 
