@@ -248,12 +248,12 @@ def _legacy_native_faster(module, pair, inference):
     return n in (384, 768) and d in _LEGACY_TRAINING_WIDTHS
 
 
-def _b200style_serves(module, pair, inference=False, padded=False):
+def _b200style_serves(module, pair, inference=False, padded=False, rect=False):
     """The Hopper port of the B200 algorithm, except the cells where the preserved native path measured faster. B samples
     (B <= ``max_batch``) always take the port: the preserved paths run one sample. padded=True: B > 1 inference at an L the port
     does not take (L % 128 != 0), which ``update_inference`` pads to the next multiple of 128 (``_padded_inference``)."""
-    if pair.ndim == 4 and pair.shape[0] == 1 and _legacy_native_faster(module, pair, inference):
-        return False
+    if not rect and pair.ndim == 4 and pair.shape[0] == 1 and _legacy_native_faster(module, pair, inference):
+        return False   # (rect: the row-padded training form has no preserved-native counterpart; ``rowpad_training_serves`` judges the length)
     if padded and (not inference or pair.ndim != 4 or pair.shape[0] == 1 or pair.shape[1] % TRAINING_GRANULE == 0):
         return False
     length = -(-pair.shape[1] // TRAINING_GRANULE) * TRAINING_GRANULE if padded else pair.shape[1]
@@ -298,8 +298,9 @@ def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
     )
     from foldjet_engine.kernels.trimul_inproj.cuda.h100_b200style import trimul
 
-    n, d = pair.shape[1], pair.shape[-1]
-    scale = (
+    n, d = pair.shape[2], pair.shape[-1]
+    rect = pair.shape[1] != pair.shape[2]   # row-padded planes (``update_rowpadded``): trimul builds the unit scale over the Lp key tokens
+    scale = None if rect else (
         (training_unit_scale(pair) if torch.is_grad_enabled() and not _hidden_ne_width(module, pair) and not _unscaled_bidir(module, pair) else None)
         if dropscale is None
         else dropscale.reshape(pair.shape[0] * n, d).contiguous()
@@ -908,6 +909,46 @@ def training_pad_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> i
     return lp if ok else None
 
 
+#: Row-padded training (D256, one direction, one sample; ``update_rowpadded``): a length that is not a multiple of the granule pads
+#: the KEY axis only, to ``[1, R, Lp, D]`` (R the rows rounded up to even, Lp the next multiple of ``TRAINING_GRANULE``), so it costs
+#: R x Lp and not Lp x Lp. False: every such length runs padded on both axes (``update_padded``'s square form).
+ROWPAD_TRAINING = True
+
+
+def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
+    """The padded key length ``Lp`` of the row-padded training form for this call, else ``None`` (the square padding serves it, or
+    nothing does). One sample, one direction, d_pair = d_hidden = 256 bf16, L not a multiple of the granule, the port's contract at Lp."""
+    if not ROWPAD_TRAINING or bidirectional or not hasattr(module, "outgoing"):
+        return None
+    if pair.ndim != 4 or pair.shape[0] != 1 or pair.shape[1] != pair.shape[2] or pair.shape[-1] != 256 or module.d_hidden != 256:
+        return None
+    length = pair.shape[1]
+    lp = training_pad(length)
+    rows = length + length % 2
+    if lp == length or rows > 0.9 * lp or length < 16:   # (measured: no gain from R x Lp planes past R = 0.9 Lp, L250 +4 % device time)
+        return None
+    view = _PaddedShape(pair, lp)
+    return lp if _b200style_serves(module, view, rect=True) and _hidden_ok(module, pair) else None
+
+
+def update_rowpadded(module, pair, mask, lp: int) -> torch.Tensor:
+    """``update`` on the key-axis-padded plane ``[1, R, Lp, D]``: the padded key tokens (and the one padded row of an odd length)
+    masked out of every contraction, and cut off the result. Exact for the real block for ``update_padded``'s reasons; the work is R x Lp
+    tokens and a contraction over the real R x R block, where the square padding does Lp x Lp and Lp^3."""
+    import torch.nn.functional as F
+
+    from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
+
+    length = pair.shape[1]
+    rows = length + length % 2
+    x = F.pad(pair, (0, 0, 0, lp - length, 0, rows - length)).contiguous()
+    keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
+    keep[:, :length] = True if mask is None else mask
+    out = _b200style_update(module, x, keep, None, False)
+    out = _native_caller_output(out, x, *module.parameters(), force=True)
+    return out[:, :length, :length].contiguous()
+
+
 def update_padded(module, pair, mask, dropscale, lp: int, *, bidirectional: bool) -> torch.Tensor:
     """``update`` at the padded length ``lp``: the pair zero-padded, the padded tokens masked out and the padded rows / columns cut
     off the result.
@@ -917,6 +958,8 @@ def update_padded(module, pair, mask, dropscale, lp: int, *, bidirectional: bool
     padded entry, so no input or parameter gradient sees one. The dropout scale is the caller's draw on the REAL pair (the reference's
     bits), zero-extended.
     """
+    if dropscale is None and rowpad_training_serves(module, pair, bidirectional=bidirectional) == lp:
+        return update_rowpadded(module, pair, mask, lp)
     import torch.nn.functional as F
 
     length = pair.shape[1]

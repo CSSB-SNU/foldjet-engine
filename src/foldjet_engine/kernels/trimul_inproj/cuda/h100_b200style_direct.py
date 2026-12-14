@@ -190,7 +190,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
     """x [B, n, n, d]; B > 1: the samples stacked along K1's slow token axis (K1Params.rows = B n, planes [2 h, B n, n]), the token
     mask [B n] read per sample. One sample may take planes padded past n (ab [2 h, np, np], np = ab.shape[-1] >= n, a multiple of 16):
     K1 writes zeros into the pad rows and columns, as the packaged K1 does."""
-    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1], ab.shape[0] // 2
+    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1], ab.shape[0] // 2
     np_ = ab.shape[-1]
     if np_ != n and rows != n:
         raise ValueError("padded planes take one sample")
