@@ -5,8 +5,8 @@ d_single 384) and OpenDDE-v2's structural refiner (8 heads x 64 at d_single 512,
 Against the float64 PyTorch gold (``module.double()``, inputs cast up): the ``cuda`` output is within the accuracy measurer's GREEN bound
 ``max(err_pytorch, fixed)`` for master and within the family's float32 level (not RED, <= 3e-4) for float32 (``fixed`` 8e-3 master,
 1e-5 float32; TF32 products allowed in float32, as the measurer runs), at L a multiple of 128 and ragged (200; 224 = 7 x 32 also takes
-the fp32 ragged-pair path), B = 1, 2, 3; a batched call equals its one-row calls bitwise; a call with a gradient refuses the
-``X_CASES`` layouts.
+the fp32 ragged-pair path), B = 1, 2, 3; a batched call equals its one-row calls bitwise; training: every
+gradient against the float64 gold (not RED).
 """
 
 from __future__ import annotations
@@ -101,11 +101,44 @@ def test_x_batched_equals_rows(d_single: int, d_pair: int, heads: int, extra: bo
     torch.testing.assert_close(y, torch.cat(rows), rtol=0, atol=0)
 
 
+
+def _train_grads(m, inp, dtype: str, w: torch.Tensor, double: bool = False):
+    """(y, {name: grad}) of sum(y * w) with every floating input and every parameter a leaf (as the accuracy measurer runs train)."""
+    m.zero_grad(set_to_none=True)
+    cast = lambda v: v.double() if double and v.is_floating_point() else v  # noqa: E731
+    leaves = {k: cast(v).detach().clone().requires_grad_(v.is_floating_point()) for k, v in inp.items()}
+    with _autocast("float32" if double else dtype):
+        y = m(**leaves)
+        (y.double() * w.double()).sum().backward()
+    grads = {f"d_{k}": v.grad for k, v in leaves.items() if v.is_floating_point()}
+    grads.update({n: p.grad for n, p in m.named_parameters()})
+    return y.detach(), grads
+
+
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90)")
-@pytest.mark.parametrize(("d_single", "d_pair", "heads", "extra"), LAYOUTS[:3])
-def test_x_training_refused(d_single: int, d_pair: int, heads: int, extra: bool) -> None:
-    m = _built(d_single, d_pair, heads, "master").set_backend("cuda").train()
-    inp = _inputs(m, 1, 128, "master", False)
-    with _autocast("master"):
-        why = m.unsupported(**inp)
-    assert why is not None and "H100 inference only" in why
+@pytest.mark.parametrize("dtype", ["master", "float32"])
+@pytest.mark.parametrize(("samples", "length"), [(1, 128), (2, 256)])
+@pytest.mark.parametrize(("d_single", "d_pair", "heads", "extra"), LAYOUTS)
+def test_x_training_vs_fp64(d_single: int, d_pair: int, heads: int, extra: bool, samples: int, length: int, dtype: str) -> None:
+    """Training (forward + backward) at the X layouts: the output and every gradient (single, pair, extra_pair_bias for the refiner, the
+    ten parameters) against the float64 gold, at the measurer's light rule: not RED (<= 5 max(err_pytorch, fixed)) -- the family's
+    existing training tokens sit GREEN / YELLOW in the same way."""
+    base = _built(d_single, d_pair, heads, dtype).train()
+    inp = _inputs(base, samples, length, dtype, extra)
+    if extra:
+        inp["extra_pair_bias"] = inp["extra_pair_bias"].contiguous()  # the measurer copies inputs densely (a leaf of its own)
+    w = torch.randn(inp["single"].shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(3))
+    kern = copy.deepcopy(base).set_backend("cuda")
+    with _autocast(dtype):
+        assert kern.unsupported(**inp) is None
+    y, gk = _train_grads(kern, inp, dtype, w)
+    yr, gr = _train_grads(copy.deepcopy(base).set_backend("pytorch"), inp, dtype, w)
+    yg, gg = _train_grads(copy.deepcopy(base).double().set_backend("pytorch"), inp, dtype, w, double=True)
+    worst = []
+    for name, gold in [("out", yg), *gg.items()]:
+        k, r = (y, yr) if name == "out" else (gk[name], gr[name])
+        e_k, e_r = _err(k, gold), _err(r, gold)
+        tol = max(e_r, FIXED[dtype])
+        worst.append((e_k / tol, name, e_k, e_r))
+    worst.sort(reverse=True)
+    assert worst[0][0] <= 5, f"RED: {worst[:3]}"

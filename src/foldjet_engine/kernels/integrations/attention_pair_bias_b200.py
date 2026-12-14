@@ -97,13 +97,13 @@ def refusal(module, single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor
     dp = module.to_bias.weight.shape[1]
     rows = _rows()
     widths = rows.PAIR_WIDTHS
-    # H100 inference only (apb.X_CASES on apb.ext_x): 16 x 24 at d_single 384 with d_pair 448 / 320 (Mol-1), 8 x 64 at 512 with 512
-    # (OpenDDE-v2's refiner)
+    # H100 only (apb.X_CASES on apb.ext_x; inference and training): 16 x 24 at d_single 384 with d_pair 448 / 320 (Mol-1), 8 x 64 at 512
+    # with 512 (OpenDDE-v2)
     if (H, D, dp) in rows.X_CASES:
-        if cap != (9, 0) or grad:
+        if cap != (9, 0):
             return (
-                f"{H} heads x d_single {D}, d_pair {dp}: H100 inference only (the B200 kernels and the training passes are built for "
-                f"(heads, d_single) in {SHAPES} with d_pair in {widths})"
+                f"{H} heads x d_single {D}, d_pair {dp}: H100 only (the B200 kernels are built for (heads, d_single) in {SHAPES} with "
+                f"d_pair in {widths})"
             )
     else:
         if (H, D) not in SHAPES:
@@ -259,16 +259,16 @@ def _prep(
     hopper = torch.cuda.get_device_capability(wq.device) == (9, 0)
     bf = torch.bfloat16
     if hopper and (H, D, wb.shape[1]) in _rows().X_CASES:
-        # H100 inference (apb.X_CASES): every form in ONE launch over all d_pair columns (apb_rows_x_sm90.cu prep_x; the arithmetic of
-        # ``prep``), no Wb copy (no backward)
+        # H100 (apb.X_CASES): every form in ONE launch over all d_pair columns (apb_rows_x_sm90.cu prep_x; the arithmetic of
+        # ``prep``; Wb as bf16 for the training backward's finalize)
         dp = wb.shape[1]
         dh, dhp = _rows().GEOMETRY[(H, D)]
         wpack, bvec = wq.new_empty((4 * W, D), dtype=bf), wq.new_empty((4 * W,), dtype=bf)
-        wf, wop = wq.new_empty((H, dp), dtype=bf), wq.new_empty((D, W), dtype=bf)
-        _rows().ext_x().prep_x(wq, bq, wk, wv, wg, wo, wb, lnpw, wpack, bvec, wop, wf, qs, ws, None, dh, dhp)
+        wf, wop, wbo = wq.new_empty((H, dp), dtype=bf), wq.new_empty((D, W), dtype=bf), wq.new_empty((H, dp), dtype=bf)
+        _rows().ext_x().prep_x(wq, bq, wk, wv, wg, wo, wb, lnpw, wpack, bvec, wop, wf, qs, ws, wbo, dh, dhp)
         if gate_bias:
             bvec[3 * W :] += gate_bias
-        return wpack, bvec, wf, wop, None
+        return wpack, bvec, wf, wop, wbo
     wpack = wq.new_empty((4 * W, D), dtype=bf)
     bvec = wq.new_empty((4 * W,), dtype=bf)
     wf = wq.new_empty((H, DP), dtype=bf)
@@ -929,7 +929,7 @@ def _row_saved(dp: int, b200: bool = False) -> int:
     return 7 + (2 if dp != DP else 0) + (1 if b200 else 0)
 
 
-def _forward_fake(single, pair, mask, leaves, eps_s, eps_p, gate_bias=0.0):
+def _forward_fake(single, pair, mask, leaves, eps_s, eps_p, gate_bias=0.0, extra=None):
     """y and the saved set: the packs Wf, W q | k | v | g (and the padded Wo for 16 x 24 / Hopper, Wb bf16 on Hopper), then per batch
     row xa, (mean, rstd), qkvg, bias, O, LSE, og (a wide pair: its row stats and unmasked bias)."""
     B, L = single.shape[:2]
@@ -964,9 +964,11 @@ def forward(
     eps_s: float,
     eps_p: float,
     gate_bias: float = 0.0,
+    extra: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     """single [B, L, D], pair [B, L, L, dp] -> [y, *packs, *row 0's saved, *row 1's saved, ...] (``_forward_fake``): the one-row
-    forward per batch row, the packs made once."""
+    forward per batch row, the packs made once. ``extra`` [B, H, L, L] (H100, ``apb.X_CASES``: OpenDDE-v2's refiner): an additive logit
+    term added to each row's bias planes (natural units) after the pair pass, before the core; its gradient is the core's dbias."""
     if torch.cuda.get_device_capability(single.device) == (10, 0):
         return _forward_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias)
     B, L = single.shape[:2]
@@ -993,6 +995,8 @@ def forward(
                 bias = rows.pair_bias(pair[b].view(L * L, DP), wf, m, L, eps_p, neg)
             else:
                 bias, *wide = rows.pair_bias(pair[b].view(L * L, dp), wf, m, L, eps_p, neg, saved=True)
+            if extra is not None:  # natural units; a masked key stays -inf (the unmasked fp32 bias the pair backward reads: pair only)
+                bias.add_(extra[b].to(bias.dtype))
             if hopper:
                 # The gate is the attention epilogue: O (fp32, for the backward's D) and og = sigmoid(g) O in one pass.
                 O, og, LSE = core.apb_forward_gated(qkvg, bias, L, H, D)
@@ -1006,12 +1010,15 @@ def forward(
     return [out, *packs, *saved]
 
 
-def _backward_fake(single, pair, mask, leaves, eps_s, eps_p, saved, dy):
-    """One gradient per input (its dtype) and per leaf (fp32), contiguous."""
+def _backward_fake(single, pair, mask, leaves, eps_s, eps_p, saved, dy, extra_grad=False):
+    """One gradient per input (its dtype) and per leaf (fp32), contiguous; ``extra_grad``: the [B, H, L, L] fp32 extra_pair_bias gradient
+    last."""
+    B, L = single.shape[:2]
     return [
         torch.empty_like(single),
         torch.empty_like(pair),
         *(torch.empty(t.shape, dtype=torch.float32, device=t.device) for t in leaves),
+        *([single.new_empty((B, leaves[9].shape[0], L, L), dtype=torch.float32)] if extra_grad else []),
     ]
 
 
@@ -1078,9 +1085,11 @@ def backward(
     eps_p: float,
     saved: list[torch.Tensor],
     dy: torch.Tensor,
+    extra_grad: bool = False,
 ) -> list[torch.Tensor]:
     """The one-row backward per batch row (``saved`` as ``forward`` returns it after y): dx / dpair written into their rows of one
-    gradient each, the parameter gradients (fp32) summed over the rows in row order (what accumulating per-sample calls gives)."""
+    gradient each, the parameter gradients (fp32) summed over the rows in row order (what accumulating per-sample calls gives).
+    ``extra_grad`` (H100, ``apb.X_CASES``): also the extra_pair_bias gradient [B, H, L, L] fp32 last -- each row's core dbias."""
     if torch.cuda.get_device_capability(single.device) == (10, 0):
         return _backward_b200(single, pair, mask, leaves, eps_p, saved, dy)
     B, L = single.shape[:2]
@@ -1097,10 +1106,13 @@ def backward(
     wb = packs[3] if len(packs) > 3 else leaves[9]
     f32 = torch.float32
     hopper = torch.cuda.get_device_capability(single.device) == (9, 0)
+    xc = hopper and (H, D, dp) in rows.X_CASES  # apb_rows_x_sm90.cu: the wide pair backward, the 8 x 64 gate, finalize at its geometry
+    dh, dhp = rows.GEOMETRY[(H, D)]
     with torch.cuda.device(single.device):
         dyc = dy.contiguous()
         dx_all = torch.empty_like(single)
         dz_all = torch.empty_like(pair)
+        dex = single.new_empty((B, H, L, L), dtype=f32) if extra_grad else None
         outs: list[torch.Tensor] = []
         for b in range(B):
             xa, st, qkvg, bias, O, LSE, og, *rest = saved[len(packs) + b * r : len(packs) + (b + 1) * r]
@@ -1120,7 +1132,7 @@ def backward(
             dob = x.new_empty((L, W))
             dd = x.new_empty((H, L), dtype=f32)
             dqkvg = torch.empty_like(qkvg)
-            E.gate_bwd(dog, O, qkvg, dob, dd, dqkvg)
+            (rows.ext_x().gate_bwd_x if xc and (H, D) == (8, 512) else E.gate_bwd)(dog, O, qkvg, dob, dd, dqkvg)
             DQ, DK, DV, DB = _training_core(single.device).apb_backward(
                 qkvg[:, :W],
                 qkvg[:, W : 2 * W],
@@ -1134,19 +1146,29 @@ def backward(
                 D,
             )
             E.qkv_bwd(DQ, DK, DV, dqkvg, acc, D)
+            if dex is not None:  # d extra_pair_bias = d logits (natural units; 0 at a masked key)
+                dex[b].copy_(DB)
             del DQ, DK, DV
             dxa = dqkvg @ wpack
             dwp = torch.mm(dqkvg.t(), xa, out_dtype=f32)
             E.ln_bwd(dxa, x, st, lnw, dy2, dx_all[b], acc)
-            rows.pair_bias_bwd(pair[b].view(L * L, dp), DB, wf, L, eps_p, acc, D, saved=wide, out=dz_all[b].view(L * L, dp))
+            if xc:
+                rows.ext_x().pair_bias_bwd_wide_x(
+                    pair[b].view(L * L, dp), DB, wf, wide[0], wide[1], dz_all[b].view(L * L, dp), acc, L, D, dh, dhp
+                )
+            else:
+                rows.pair_bias_bwd(pair[b].view(L * L, dp), DB, wf, L, eps_p, acc, D, saved=wide, out=dz_all[b].view(L * L, dp))
             # custom-op outputs may not alias: every parameter gradient leaves as its own tensor, written by one kernel
             row_outs = [torch.empty(t.shape, dtype=f32, device=t.device) for t in leaves]
-            E.finalize(dwp, dwo, acc, wb, lnpw, row_outs, rows_a, rows_b)
+            if xc:
+                rows.ext_x().finalize_x(dwp, dwo, acc, wb, lnpw, row_outs, rows_a, rows_b, dh, dhp)
+            else:
+                E.finalize(dwp, dwo, acc, wb, lnpw, row_outs, rows_a, rows_b)
             if b == 0:
                 outs = row_outs
             else:
                 torch._foreach_add_(outs, row_outs)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
-    return [dx_all, dz_all, *outs]
+    return [dx_all, dz_all, *outs, *([dex] if dex is not None else [])]
 
 
 #: The bf16 training forward at L 128 (d_pair 128) as ONE launch for the core, the gate and to_out (``small_core_train``,
@@ -1625,7 +1647,9 @@ def _pair_weight_shadow(
 
 class _Training(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, eps_s, eps_p, gate_bias, mask, single, pair, *leaves):
+    def forward(ctx, eps_s, eps_p, gate_bias, mask, single, pair, extra, *leaves):
+        # H100 apb.X_CASES (OpenDDE-v2 refiner): extra_pair_bias planes [B, H, L, L], their gradient the logits' (its dtype)
+        ctx.extra = None if extra is None else extra.dtype
         ctx.param_dtypes = [t.dtype for t in leaves]
         params = leaves
         ctx.beta_shadow = torch.cuda.get_device_capability(single.device) == (9, 0)
@@ -1639,7 +1663,7 @@ class _Training(torch.autograd.Function):
         # recompute has neither).
         ctx.exact_dwb = EXACT_DWB and ctx.beta_shadow and qualified_exact_dwb and leaves[-1].shape[1] == DP and not gate_bias
         leaves = _kernel_leaves(leaves)
-        y, *saved = forward(single, pair, mask, leaves, eps_s, eps_p, gate_bias)
+        y, *saved = forward(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra)
         ctx.eps = (eps_s, eps_p)
         ctx.saved_count = len(saved)
         ctx.save_for_backward(mask, single, pair, *leaves, *saved, *(params if ctx.exact_dwb else ()))
@@ -1661,7 +1685,8 @@ class _Training(torch.autograd.Function):
             dx, dz, dwp, dwo, *small = backward_nc(single, pair, mask, leaves, eps_s, eps_p, saved, dy)
             grads = _nc_grads(dwp, dwo, small)
         else:
-            dx, dz, *grads = backward(single, pair, mask, leaves, eps_s, eps_p, saved, dy)
+            dx, dz, *grads = backward(single, pair, mask, leaves, eps_s, eps_p, saved, dy, ctx.extra is not None)
+        dex = grads.pop().to(ctx.extra) if ctx.extra is not None else None
         if ctx.exact_dwb:  # per batch row (the shadow is a one-row recompute), summed in row order
             params = list(v[13 + ctx.saved_count :])
             dyc = dy.contiguous()
@@ -1678,7 +1703,7 @@ class _Training(torch.autograd.Function):
             )
 
             _activate_native_caller(force=True)
-            return (None, None, None, None, dx, dz, *grads)
+            return (None, None, None, None, dx, dz, dex, *grads)
         return (
             None,
             None,
@@ -1686,14 +1711,25 @@ class _Training(torch.autograd.Function):
             None,
             dx,
             dz,
+            dex,
             *(g.to(dt) for g, dt in zip(grads, ctx.param_dtypes, strict=True)),
         )
 
 
-def update_train(module, single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+def update_train(
+    module, single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None, extra: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``extra`` (H100, ``apb.X_CASES``): extra_pair_bias planes [B, H, L, L] (``modules.attention._extra_planes``), with a gradient."""
     if single.dtype == torch.float32:  # the TF32 path: plain autograd accumulation
         return _Training32.apply(
-            module.ln_single.eps, module.ln_pair.eps, float(module.gate_bias), _mask(mask, single.shape[1]), single, pair, *_leaves(module)
+            module.ln_single.eps,
+            module.ln_pair.eps,
+            float(module.gate_bias),
+            _mask(mask, single.shape[1]),
+            single,
+            pair,
+            extra,
+            *_leaves(module),
         )
     out = _Training.apply(
         module.ln_single.eps,
@@ -1702,6 +1738,7 @@ def update_train(module, single: torch.Tensor, pair: torch.Tensor, mask: torch.T
         _mask(mask, single.shape[1]),
         single,
         pair,
+        extra,
         *_leaves(module),
     )
     if torch.cuda.get_device_capability(single.device) == (9, 0):
@@ -2087,7 +2124,7 @@ def _inference32_b200(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra
         return out if L == L0 else out[:, :L0].contiguous()
 
 
-def _forward32_fake(single, pair, mask, leaves, eps_s, eps_p, gate_bias=0.0):
+def _forward32_fake(single, pair, mask, leaves, eps_s, eps_p, gate_bias=0.0, extra=None):
     """y and the saved set, per batch row: xa, (mean, rstd), qkvg, qs, k, v, O, og, LSE, bias (key-permuted) and its query-permuted
     transpose, pair stats (the packs are remade by the backward)."""
     B, L = single.shape[:2]
@@ -2110,8 +2147,10 @@ def forward32(
     eps_s: float,
     eps_p: float,
     gate_bias: float = 0.0,
+    extra: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
-    """single [B, L, D], pair [B, L, L, dp] fp32 -> [y, *row 0's saved, *row 1's saved, ...]: the one-row forward per batch row."""
+    """single [B, L, D], pair [B, L, L, dp] fp32 -> [y, *row 0's saved, *row 1's saved, ...]: the one-row forward per batch row. ``extra``
+    [B, H, L, L] (H100, ``apb.X_CASES``): added to the bias in its log2 units and key order."""
     B, L = single.shape[:2]
     H, dh, dhp, W, _, dp = _geometry32(leaves)
     E = _rows().ext()
@@ -2130,7 +2169,17 @@ def forward32(
             v = qkvg[:, 2 * W : 3 * W].contiguous()
             bias, bias_tp = x.new_empty((H, L, L)), x.new_empty((H, L, L))
             stp = x.new_empty((L * L, 2))
-            E.pair_bias32_fwd(pair[b].view(L * L, dp), wf * LOG2E, _row(mask, b), bias, stp, bias_tp, L, eps_p, -math.inf)
+            if _rows().is_x(H, dp):  # H100 apb.X_CASES (apb_rows_x_sm90.cu)
+                _rows().ext_x().pair_bias32_fwd_train_x(
+                    pair[b].view(L * L, dp), wf * LOG2E, _row(mask, b), bias, stp, bias_tp, L, eps_p, -math.inf
+                )
+            else:
+                E.pair_bias32_fwd(pair[b].view(L * L, dp), wf * LOG2E, _row(mask, b), bias, stp, bias_tp, L, eps_p, -math.inf)
+            if extra is not None:  # log2 units, the core's key order; bias_tp (the dK / dV operand: bias transposed, queries permuted) too
+                ex = extra[b].to(bias.dtype) * LOG2E
+                perm = _key_perm32(L, single.device)[0]
+                bias.add_(ex[:, :, perm])
+                bias_tp.add_(ex.transpose(1, 2)[:, :, perm])
             O, lse = _sm90().tf32_forward(qs, k, v.t().contiguous(), bias, None, 1, L, nh=H, dh=dhp)
             og = qkvg[:, 3 * W :].sigmoid_() * O  # the g columns keep s = sigmoid(g) for the backward (q | k | v are saved separately)
             y.addmm_(og, wop.t())
@@ -2138,8 +2187,10 @@ def forward32(
     return [out, *saved]
 
 
-def _backward32_fake(single, pair, mask, leaves, eps_s, eps_p, saved, dy, gate_bias=0.0):
-    return [torch.empty_like(single), torch.empty_like(pair), *(torch.empty_like(t) for t in leaves)]
+def _backward32_fake(single, pair, mask, leaves, eps_s, eps_p, saved, dy, gate_bias=0.0, extra_grad=False):
+    B, L = single.shape[:2]
+    ex = [single.new_empty((B, leaves[9].shape[0], L, L))] if extra_grad else []
+    return [torch.empty_like(single), torch.empty_like(pair), *(torch.empty_like(t) for t in leaves), *ex]
 
 
 @opaque(fake=_backward32_fake, name="apb_h100_train_bwd_fp32")
@@ -2153,8 +2204,10 @@ def backward32(
     saved: list[torch.Tensor],
     dy: torch.Tensor,
     gate_bias: float = 0.0,
+    extra_grad: bool = False,
 ) -> list[torch.Tensor]:
-    """The one-row backward per batch row: dx / dpair into their rows, the parameter gradients summed over the rows in row order."""
+    """The one-row backward per batch row: dx / dpair into their rows, the parameter gradients summed over the rows in row order.
+    ``extra_grad`` (H100, ``apb.X_CASES``): the extra_pair_bias gradient [B, H, L, L] last (natural units and key order)."""
     B, L = single.shape[:2]
     H, dh, dhp, W, D, dp = _geometry32(leaves)
     rows = _rows()
@@ -2166,6 +2219,8 @@ def backward32(
         dyc = dy.contiguous()
         dx_all, dz_all = torch.empty_like(single), torch.empty_like(pair)
         perm, inv = _key_perm32(L, single.device)
+        xc = _rows().is_x(H, dp)  # H100 apb.X_CASES: the fp32 pair backward of apb_rows_x_sm90.cu
+        dex = single.new_empty((B, H, L, L)) if extra_grad else None
         for b in range(B):
             xa, st, qkvg, qs, k, v, O, og, lse, bias, bias_tp, stp = saved[b * _ROW_SAVED32 : (b + 1) * _ROW_SAVED32]
             x = single[b]
@@ -2208,7 +2263,9 @@ def backward32(
             E.ln_bwd(dxa, x, st, lnw, dy2, dx_all[b], acc)
             acc = acc.sum(0)
             db = db_p[..., inv].contiguous()
-            E.pair_bias32_bwd(z, stp, db, wf, dz_all[b].view(L * L, dp), L)
+            if dex is not None:
+                dex[b].copy_(db)
+            (_rows().ext_x().pair_bias32_bwd_x if xc else E.pair_bias32_bwd)(z, stp, db, wf, dz_all[b].view(L * L, dp), L)
             a = db.view(H, L * L) * stp[:, 1]
             dwf = a @ z - (a @ stp[:, 0])[:, None]
             grads = [
@@ -2229,7 +2286,7 @@ def backward32(
                 total = grads
             else:
                 torch._foreach_add_(total, grads)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
-    return [dx_all, dz_all, *total]
+    return [dx_all, dz_all, *total, *([dex] if dex is not None else [])]
 
 
 # ---------------------------------------------------------------------------------------------- B200 float32 activations (TF32)
@@ -2419,10 +2476,13 @@ def backward32_b200(
 
 class _Training32(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, eps_s, eps_p, gate_bias, mask, single, pair, *leaves):
+    def forward(ctx, eps_s, eps_p, gate_bias, mask, single, pair, extra, *leaves):
         ctx.b200 = torch.cuda.get_device_capability(single.device) == (10, 0)
-        fwd = forward32_b200 if ctx.b200 else forward32
-        y, *saved = fwd(single, pair, mask, list(leaves), eps_s, eps_p, gate_bias)
+        ctx.extra = extra is not None  # H100 apb.X_CASES only (the B200 path refuses extra_pair_bias with a gradient)
+        if ctx.b200:
+            y, *saved = forward32_b200(single, pair, mask, list(leaves), eps_s, eps_p, gate_bias)
+        else:
+            y, *saved = forward32(single, pair, mask, list(leaves), eps_s, eps_p, gate_bias, extra)
         ctx.eps, ctx.gate_bias = (eps_s, eps_p), gate_bias
         ctx.n = len(leaves)
         ctx.save_for_backward(mask, single, pair, *leaves, *saved)
@@ -2435,6 +2495,9 @@ class _Training32(torch.autograd.Function):
         mask, single, pair = v[0], v[1], v[2]
         leaves, saved = list(v[3 : 3 + ctx.n]), list(v[3 + ctx.n :])
         eps_s, eps_p = ctx.eps
-        bwd = backward32_b200 if ctx.b200 else backward32
-        dx, dz, *grads = bwd(single, pair, mask, leaves, eps_s, eps_p, saved, dy, ctx.gate_bias)
-        return (None, None, None, None, dx, dz, *grads)
+        if ctx.b200:
+            dx, dz, *grads = backward32_b200(single, pair, mask, leaves, eps_s, eps_p, saved, dy, ctx.gate_bias)
+        else:
+            dx, dz, *grads = backward32(single, pair, mask, leaves, eps_s, eps_p, saved, dy, ctx.gate_bias, ctx.extra)
+        dex = grads.pop() if ctx.extra else None
+        return (None, None, None, None, dx, dz, dex, *grads)

@@ -368,9 +368,13 @@ class AttentionPairBias(BackendModule, MasterWeights):
         if why is not None:
             return why
         grad = self._cuda_grad(single, pair, extra_pair_bias)
-        if extra_pair_bias is not None and grad:
-            # the training Functions keep the bias inside their passes and return no gradient for an additive logit term ("triton" does)
-            return "extra_pair_bias with a gradient: the cuda backend folds it into the inference ops' bias planes only (eval)"
+        if extra_pair_bias is not None and grad and not self._extra_grad_served(single):
+            # the training Functions keep the bias inside their passes; an additive logit term with a gradient is served at the H100
+            # layouts of apb.X_CASES only (OpenDDE-v2's refiner: its gradient is the core's dbias)
+            return (
+                "extra_pair_bias with a gradient: the cuda backend folds it into the inference ops' bias planes only (eval), but for "
+                "the H100 layouts of kernels.augmented_attention.cuda.apb.X_CASES"
+            )
         padded = not grad and single.shape[1] % 128 != 0  # inference pads L to a multiple of 128 (``_forward_cuda``)
         if single.is_cuda and _devcap(single.device) in _SM80_BUILDS:  # A100, or the RTX 5090 (sm_120a build)
             from foldjet_engine.kernels.integrations import attention_pair_bias_sm80 as sm80
@@ -380,6 +384,14 @@ class AttentionPairBias(BackendModule, MasterWeights):
                 return None if generic is None else f"extra_pair_bias (A100: the composed path only): {generic}"
             return sm80.refusal(self, single, pair, mask, grad, padded)
         return native.refusal(self, single, pair, mask, grad, padded)
+
+    def _extra_grad_served(self, single) -> bool:
+        """extra_pair_bias with a gradient: H100, (heads, d_single, d_pair) in ``apb.X_CASES`` (the training Functions add the planes to the
+        bias and hand out the core's dbias as their gradient)."""
+        from foldjet_engine.kernels.augmented_attention.cuda.apb import X_CASES
+
+        dp = self.to_bias.weight.shape[1]
+        return single.is_cuda and _devcap(single.device) == (9, 0) and (self.n_head, single.shape[-1], dp) in X_CASES
 
     def _pads(self, single, pair, mask, extra_pair_bias) -> bool:
         """Whether a ``cuda`` inference call at L % 128 != 0 runs padded: H100 always (its kernels take whole 128-token tiles); A100 on the
@@ -454,8 +466,8 @@ class AttentionPairBias(BackendModule, MasterWeights):
             if self._cuda_grad(single, pair):
                 return sm80.update_train(self, single, pair, mask)
             return sm80.update_inference(self, single, pair, mask)
-        if self._cuda_grad(single, pair):
-            return native.update_train(self, single, pair, mask)
+        if self._cuda_grad(single, pair, extra_pair_bias):
+            return native.update_train(self, single, pair, mask, extra=extra)
         return native.update_inference(self, single, pair, mask, extra=extra)
 
     # ------------------------------------------------------------------------------------------------------------- library backends

@@ -168,7 +168,10 @@ def pair_bias(
         return out
     st = torch.empty(L * L, 2, device=pair2d.device, dtype=torch.float32)
     bu = torch.empty(wf.shape[0], L, L, device=pair2d.device, dtype=torch.float32)
-    ext().pair_bias_fwd_train(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
+    if is_x(*wf.shape):  # H100 (``X_CASES``)
+        ext_x().pair_bias_fwd_train_x(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
+    else:
+        ext().pair_bias_fwd_train(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
     return out, st, bu
 
 
