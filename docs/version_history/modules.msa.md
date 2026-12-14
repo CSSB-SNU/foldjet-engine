@@ -29,7 +29,9 @@ Each entry: `- **N** (date): text`.
   (deep MSA x long pair: S 1024 L >= 1536, S 2048 L >= 768, S >= 4096 L >= 640; L 2048 S 1024 37.9 -> 32.2 ms; bit-identical outputs).
 - (no bump, 2026-12-14, Mol-1): d_msa 192 / d_pair 448 inference (any pairing with the shipped widths) on `sm80/ops_x.cu` (`opm_x_sm80`:
   the shipped prologue / epilogue kernels at these template arguments; the epilogue on 64 pairs x all 448 channels). A pure addition:
-  `ops.cu` and its cases are unchanged; training at these widths and the RTX 5090 are refused.
+  `ops.cu` and its cases are unchanged; the RTX 5090 is refused. Training (same day): the prologue with saved statistics, dgrad at 448
+  (the shipped kernel, 64-pair CTA), dWo at 448 (the shipped kernel on z 0..383 + a 64-row tail kernel), the prologue backward at 192 (its
+  own copy with one tile buffer and a one-token-per-pass LayerNorm recompute), reduce_rows; tests/gpu/test_sm80_mol1_widths.py.
 
 ### cuda:h100_sm90
 
@@ -46,6 +48,11 @@ Each entry: `- **N** (date): text`.
   sample at a time, each sample its B == 1 call bitwise; B == 1 and the batched composed inference unchanged. Training at a depth
   that pads to neither a TMA depth (384 / 512 / 1024 / 2048 / 4096) nor a multiple of 256 (e.g. 128, 640) pads to a multiple of 256
   (it raised the native prologue's shape check).
+
+- (no bump, 2026-12-14, OpenDDE-v2 / Mol-1): (d_msa, d_pair) = (128, 512) joins `opm_train.SHAPES` (the existing wide composition, a new
+  cm128 / cz512 build; inference and training); d_msa 192 / d_pair 448 run `integrations/opm_x_h100` (the A100 extra-widths kernels of
+  `sm80/ops_x.cu` built for sm_90a, cuBLAS products; inference and training). Both were the composed path before (about 1x pytorch). Pure
+  additions: no existing width changes route.
 
 ### cuda:5090_sm120
 
