@@ -427,9 +427,54 @@ row. Triton's own `_fwd_kernel` reaches 51 % on this cell (22.7 / 44.1) and this
 best streaming efficiency while doing all of the attention's work is not a kernel that exists.
 
 What binds is therefore not the instruction mix -- that is now Triton's own, and measured identical in accuracy and ahead in five of six
-cells -- but that **79-86 % of every eval cell and 70-85 % of every training cell is module wiring both paths share**. Making the
-attention infinitely fast moves the 128-row eval cell to 1.161x and no further; the gate asks for 1.05x of a quantity that is 14 % of
-the cell.
+cells -- but that **79-86 % of every eval cell and 70-85 % of every training cell is module wiring both paths share**.
+
+> **RETRACTED, and the retraction is the point.** Everything above is arithmetic on a measurement, and the measurement was right: with
+> the plumbing *as it then stood*, a zero-cost attention scored 1.161x at 128 rows eval. The sentence that followed it -- that the cell
+> "cannot be made to pass" -- was wrong, because it treated the plumbing as a constant. It was not: 408 us of that 265 us-a-cell wiring
+> was `ln_msa` running `F.layer_norm` on an fp32 **upcast of a bf16 operand**, because a `LayerNorm` child is a `BackendModule` of its
+> own and `set_backend` does not propagate to children. Wiring the engine's own H100 LayerNorm into this path (`_ln_cuda`) takes the
+> 128-row eval cell to **1.432x**. The ceiling was real; "and therefore it is impossible" was a conclusion the ceiling did not license.
+> Keep the numbers, read the next section.
+
+#### The plumbing was not a constant: `ln_msa` on the engine's own LayerNorm (job 81104)
+
+`MSAColumnAttention` builds `self.ln_msa = LayerNorm(d_msa, eps=1e-5)`, the engine's own `BackendModule` LayerNorm, and nothing ever
+selected a backend on it -- `set_backend` does not reach children. So a `cuda` call ran its `_forward_pytorch`, which upcasts the
+activation to match the fp32-pinned affine. On the 512-row eval cell the timeline charged that:
+
+| | us |
+|---|---|
+| bf16 -> fp32 copy of the activation | 105.1 |
+| `vectorized_layer_norm_kernel<float, float>` | 236.4 |
+| the cast back to bf16 | 66.8 |
+| **together** | **408.3**, for a statement whose operands are 33.5 MB |
+
+`_ln_cuda` calls `ln_msa._forward_cuda` when `ln_msa._supports_cuda` says the row is served (512-byte bf16 rows are, on the pipelined
+H100 kernels) and the reference statement otherwise. It deliberately does NOT change the child's selected backend: `triton` and
+`pytorch` have to keep running the statement their cells were measured on. Measured: `mwpipe::direct3_fwd` at **44.7 us** forward and
+`pipe_bwd` + `pipe_reduce_h100` at **77.3 us** backward, with the casts gone; the eval cell's plumbing falls 1018.7 -> 630.6 us and the
+training cell's 3240.6 -> 2343.2.
+
+**The gate passes, every cell** (CUDA graph, the engine's own measurer, median with p10-p90):
+
+| MSA rows | mode | `pytorch` | `triton` | `cuda` | vs `triton` | vs `pytorch` |
+|---|---|---|---|---|---|---|
+| 128 | eval | 0.965 | 0.317 (0.316-0.318) | **0.221** (0.220-0.223) | **1.432x** | 4.36x |
+| 128 | train | 2.503 | 1.105 (1.102-1.106) | **0.777** (0.774-0.779) | **1.422x** | 3.22x |
+| 256 | eval | 2.633 | 0.654 (0.653-0.655) | **0.463** (0.461-0.465) | **1.413x** | 5.69x |
+| 256 | train | 6.657 | 2.291 (2.287-2.296) | **1.599** (1.594-1.603) | **1.433x** | 4.16x |
+| 512 | eval | 8.192 | 1.379 (1.377-1.383) | **0.985** (0.982-0.987) | **1.400x** | 8.32x |
+| 512 | train | 19.603 | 4.391 (4.384-4.397) | **3.345** (3.339-3.352) | **1.313x** | 5.86x |
+
+Spreads separated at every cell. Accuracy is unmoved -- core `o` / `dq` / `dk` / `dv` at 1.07 / 1.08 / 1.08 / 1.11 of the bf16
+input-rounding floor and the module's forward at 1.00 (rms 1.697e-03), the worst parameter gradient still `d to_key.weight` at 2.10,
+which the `mma.sync` build shows too. The values are the LayerNorm kernel's rounding rather than `F.layer_norm`'s, so they are not
+bit-identical to version 3's: `backend_versions["cuda:h100_sm90"]` goes 3 -> 4 and this backend's accuracy cells are owed with it.
+
+The same shape of defect -- a `LayerNorm` child left on `pytorch` inside a `cuda` path -- is worth auditing in the other modules that
+build one (`attention.py`, `triangle.py`, `atom_dit.py`, `token_dit.py`, `embedder.py`, `rfd4.py`). `transition.py` has its own fused
+LayerNorm kernels so it is likely already covered; the rest are unchecked here and are not this file's to change.
 
 #### What ships, and on what grounds
 
@@ -443,6 +488,9 @@ decides what a user gets:
 | 256 rows eval / train | 0.662 / 2.292 | 0.654 / 2.250 |
 | 512 rows eval / train | 1.425 / 4.439 | **1.360 / 4.225** |
 | against `triton` | **0.82-0.98x** | 0.993-1.039x |
+
+(Those are the kernel's numbers with the plumbing as it then stood. The LayerNorm wiring below takes the same six cells to
+0.221 / 0.777, 0.463 / 1.599, 0.985 / 3.345 ms, i.e. 1.31-1.43x `triton`.)
 
 A `triton` selection on an H100 is a defect in this project, and the old path was behind the portable backend on every depth. The new
 one is accuracy-identical, 1.13-1.32x faster than what shipped, and at or ahead of `triton` on five of the six cells. `backend_versions`
