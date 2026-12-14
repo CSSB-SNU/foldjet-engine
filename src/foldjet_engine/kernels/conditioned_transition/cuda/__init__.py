@@ -125,10 +125,11 @@ _TOKEN_STREAMS: dict = {}
 
 
 @functools.lru_cache(maxsize=8)
-def _token_swiglu(device_index):
+def _token_swiglu(device_index, M=None):
+    """The sm_90a SwiGLU GEMM; ``M`` the activation rows: a multiple of 64 that is not of 128 takes the ragged-tile build."""
     from .gemm_swiglu import GemmSwigluSm90
 
-    return GemmSwigluSm90(device_index)
+    return GemmSwigluSm90(device_index, ragged=M is not None and M % 128 != 0)
 
 
 #: Hopper fp32 token inference: the expand GEMM with the SwiGLU in its epilogue on TF32 wgmma (False: cuBLAS + ``swiglu_rows``)
@@ -143,7 +144,7 @@ _PAIR_BIAS: dict = _capture.weight_cache(
 def _swiglu_gemm_ok(xa, wab) -> bool:
     return (
         torch.cuda.get_device_capability(xa.device) == (9, 0)
-        and xa.shape[0] % 128 == 0
+        and xa.shape[0] % 64 == 0
         and xa.shape[1] % 32 == 0
         and (wab.shape[0] // 2) % 128 == 0
         and wab.shape[1] == xa.shape[1]
@@ -155,7 +156,7 @@ def _swiglu_ht(M: int, H: int, nsm: int, bf16: bool = False) -> int:
     persistent grid is fuller (ties: 128, the larger tile); fp32: 128."""
 
     def eff(ht):
-        tiles = (M // 128) * (H // ht)
+        tiles = (-(-M // 128)) * (H // ht)
         return tiles / (-(-tiles // nsm) * nsm)
 
     # fp32, measured: HT = 64 raises the last wave's fill (M = 1920: 68 -> 91 %; M = 3200: 76 -> 91 %) but loses at both (24 x 32 L384
@@ -498,7 +499,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         or pair.dtype != single.dtype
         or (B != 1 and single.dtype is not torch.bfloat16)  # B trunk_seeds: bf16 only (the TF32 core keeps one shared bias)
         or (heads, D) not in ((16, 768), (24, 768), (12, 768), (16, 1024))
-        or L % 128
+        or L % (128 if b200 else 64)
         or not (
             cond.shape[-1] in (384, 768)  # 768: ESMFold2's token DiT, conditioned at its own width
             or (cond.shape[-1] in WIDE_COND and not b200)  # 512: OpenDDE-v2 (H100, token_dit_wide.cu)
@@ -930,7 +931,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         elif up and not fp32 and not b200:
             # silu(a) b u in the SwiGLU GEMM's epilogue (128 x 192 tiles, [Wa 64 | Wb 64 | Wu 64]): [a | b | u] never reaches HBM.
             # H100 graph replay, K 768, H 1536: M = 640 8.3 against 12.1 us for cuBLAS + the row pass, 1920 20.6 / 30.0, 5120 55.6 / 87.8
-            op = _token_swiglu(single.device.index)
+            op = _token_swiglu(single.device.index, M)
             op.ext.gemm_swiglu(xt, _bf16_wab64(vpack["wab3"], up=True), h, op.nsm, 64, True, _PDL)
         elif up and b200 and p32 is not None and _B200_PAIR32 & 4 and p32[2] is not None and ws.shape[1] % 32 == 0:
             # B200 fp32, several samples (part 9): the CTA-pair expand with silu(a) b u in its epilogue ([a | b | u] never reaches HBM)
@@ -944,7 +945,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         elif fused_expand:
             # expand + SwiGLU as one TF32 wgmma GEMM: xt is TF32-rounded by its row kernel and the weights once per pack, so the
             # TMA-fed (truncating) operands carry cuBLAS's rounding; [a | b] never reaches HBM
-            op = _token_swiglu(single.device.index)
+            op = _token_swiglu(single.device.index, M)
             ht = _swiglu_ht(M, ws.shape[1], op.nsm)
             op.ext.gemm_swiglu(xt, _tf32_wab(wab_fp32, ht), h, op.nsm, ht)
         elif fp32:
@@ -963,7 +964,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
                 swiglu_rows(ab, h)
                 keep.append(ab)
         else:
-            op = _token_swiglu(single.device.index)
+            op = _token_swiglu(single.device.index, M)
             ht = _swiglu_ht(M, ws.shape[1], op.nsm, bf16=True)
             op.ext.gemm_swiglu(xt, wab if ht == 128 else _bf16_wab64(wab), h, op.nsm, ht, False, _PDL)
         if f8 and "squeeze" in f8:
@@ -1326,6 +1327,7 @@ def prebuild(target, rows):
         yield _wide_ext
     if holds("cond_transition_gemm_swiglu"):
         yield functools.partial(GemmSwigluSm90, 0)
+        yield functools.partial(GemmSwigluSm90, 0, True)  # the ragged-tile build: M a multiple of 64 that is not of 128 (the odd multiples of 64)
     # the opt-in FP8 route (docs/fp8.md, token_dit_fp8.active: bf16 inference at width 768): its e4m3 rows + expand / SwiGLU build
     if any(
         r["mode"] == "eval"

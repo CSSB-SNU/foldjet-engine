@@ -29,9 +29,8 @@ bf16 and fp32 alike), B == 1, a key mask of [B, L] or none (``DiTBlock`` hands a
 over as its [B, L] row), LayerNorm eps 1e-5. Anything else is refused: the block's ``cuda`` backend
 raises ``BackendUnsupported``, never another path.
 
-Any A and L: the kernels tile L by 128 (and the sm_100a forward pairs the samples), so ``block`` pads L to the next multiple of
-128 and, on B200, A to an even count -- zero single / cond rows and samples, zero pair rows and columns, the padded keys masked
-out -- and returns the first A samples' first L rows. The H100 cores take any A. The padding is computed and dropped; it adds
+Any A and L: the H100 kernels tile L by 64 (128-row tiles at the 128-multiples, 64-row ones at the odd multiples of 64) and the B200 ones by 128 (and the sm_100a forward pairs the samples), so ``block`` pads L to the next multiple of 64 / 128 and, on B200, A to an even count -- zero single / cond rows and samples, zero pair rows and columns, the padded keys masked
+out -- and returns the first A samples' first L rows. The H100 cores take any A. A multiple of 64 needs no padding on H100. The padding is computed and dropped; it adds
 nothing to any gradient.
 
 The precision follows the tensors, not an enclosing autocast: the forward and backward run with autocast off (bf16-mixed
@@ -73,7 +72,8 @@ SHARED_COND = True
 # the H100 bf16 pair bias on the AttentionPairBias tensor-core kernels (``_pair_apb``); False: the TF32 row kernels (the A / B switch of the
 # tests)
 PAIR_APB = True
-QM = 128  # the attention kernels' query / key tile: L is padded to a multiple of it
+QM = 128  # the B200 attention kernels' query / key tile: L is padded to a multiple of it
+QM_H100 = 64  # H100: the 128-row tile cores take the 128-multiples, the 64-row-tile builds (``sm90.ODD_*_DEFS``) the odd multiples of 64
 EPS = 1e-5
 BF = torch.bfloat16
 
@@ -1186,8 +1186,10 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
 
     H = bias.shape[0]  # this layout's heads (the module-level H is the default 16)
     DH = qs.shape[1] // H
-    tf32_defs = sm90.tf32_defs(H, DH)
-    bf_defs = sm90.fwd_defs(H, DH)  # attn_fwd / dq / dkv / dqb build defines of this layout (none at 16 x 48)
+    # (L an odd multiple of 64: the 64-row-tile builds of the TF32 core and of attn_dkv, ``sm90.ODD_*_DEFS``; attn_dqb takes any multiple of 64)
+    tf32_defs = sm90.tf32_defs(H, DH) + (sm90.ODD_TF32_DEFS if sm90.odd_length(L) else ())
+    dqb_defs = sm90.fwd_defs(H, DH)
+    bf_defs = dqb_defs + (sm90.ODD_FWD_DEFS if sm90.odd_length(L) else ())  # attn_fwd / dkv build defines of this layout (none at 16 x 48, 128-multiples)
 
     dq, dk, dv = (torch.empty_like(qs, dtype=torch.float32) for _ in range(3))
     db = None if (not fp32 and A % 3 == 0) else torch.empty((A, H, L, L), device=qs.device, dtype=torch.float32)
@@ -1211,12 +1213,12 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
         # in a fixed order (bitwise repeatable). The per-sample variant below writes an [A, H, L, L] fp32 buffer (1.8 GB at A48
         # L768), takes 1.4 ms in dK / dV for the atomics and 0.6 ms in the reduce: 2.6 ms against 1.6 ms for this pass.
         dbc = torch.zeros(sm90.dqb_chunks(A), H, L, L, device=qs.device, dtype=torch.float32)
-        sm90._ext("attn_dqb", (*bf_defs, *empty_defs)).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
+        sm90._ext("attn_dqb", (*dqb_defs, *empty_defs)).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
         dbn = dbc.sum(0)  # the chunk buffers summed in order: bitwise repeatable
         sm90._ext("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs)).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
         return dq, dk, dv, (dbn.mul_(1.0 / LOG2E) if dbf32 else dbn.to(torch.bfloat16))
     else:
-        sm90._ext("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs)).attn_dq(
+        sm90._ext("attn_dq", (*sm90.dq_nwg(L), *sm90.dq_defs(H, DH), *empty_defs)).attn_dq(
             qs, k, v, dob, bias, km, lse, dd, dq
         )
         sm90._ext("attn_dkv", ("DB_PER_SAMPLE=1", *bf_defs, *empty_defs)).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
@@ -1893,7 +1895,8 @@ def block(module, single, cond, pair, mask=None, compute_dtype=None, extra=None)
     # (B200 bf16 at A = 1: the -DQPAIR forward pairs query tiles instead, no padded sample -- sm100.forward)
     # (B200 fp32: the TF32 cores take an odd A themselves -- the last pair's missing partner is clamped and not stored)
     Ap = A if _sm90(single.device) or fp32 or A == 1 else A + A % 2
-    Lp = -(-L // QM) * QM
+    qm = QM_H100 if _sm90(single.device) else QM
+    Lp = -(-L // qm) * qm
     padded = (Ap, Lp) != (A, L)
     from foldjet_engine.kernels.conditioned_transition.cuda import VARIANT_DEFAULT
     from foldjet_engine.kernels.integrations import token_dit

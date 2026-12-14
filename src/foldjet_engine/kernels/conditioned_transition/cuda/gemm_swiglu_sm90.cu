@@ -25,6 +25,9 @@ TMN_DEVI void mma_n128_tf32(float (&d)[64], uint64_t a, uint64_t b) {
 }
 
 constexpr int TBM = 128;
+#ifndef RAGGED_M
+#define RAGGED_M 0   // 1: M a multiple of 64 (not 128): the last tile of 64 rows loads zeros past M (TMA out-of-bounds fill), its store clips
+#endif
 // HT: hidden units (h columns) per tile; the tile's B rows are HT of Wa then the same HT of Wb (TBN = 2 HT). HT = 64 doubles the tile
 // count: fp32 at M = 1920 / 3200 the 128 x 256 form fills 68 % / 76 % of its last wave, this one 91 %; bf16 at a small M (S L rows of a
 // sampler step: 640 at L 128, S 5) the 128 x 256 form leaves half the SMs idle.
@@ -57,7 +60,7 @@ gemm_swiglu_sm90(const __grid_constant__ CUtensorMap mA, const __grid_constant__
   const int tid = threadIdx.x, wg = tid >> 7, wtid = tid & 127, warp = wtid >> 5, lane = tid & 31;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + C::BAR);
   uint64_t* empty = full + NSTAGE;
-  const int MT = M / TBM, NT = H / HT, KB = K / TBK, ntiles = MT * NT;
+  const int MT = RAGGED_M ? (M + TBM - 1) / TBM : M / TBM, NT = H / HT, KB = K / TBK, ntiles = MT * NT;
   if (tid == 0) {
     for (int s = 0; s < NSTAGE; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 2); }
     fence_barrier_init();
@@ -186,10 +189,10 @@ template <bool F32, int HTW, bool UP = false>
 void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, int64_t sms, bool pdl = false) {
   using C = Cfg<F32, HTW, UP>;
   const int64_t M = x.size(0), K = x.size(1), H = h.size(1);
-  TORCH_CHECK(M % TBM == 0 && K % C::TBK == 0 && H % C::HT == 0, "shapes: M % 128, K % (64 bf16 / 32 fp32), H % HT");
+  TORCH_CHECK(M % (RAGGED_M ? 64 : TBM) == 0 && K % C::TBK == 0 && H % C::HT == 0, "shapes: M % 128 (64 with -DRAGGED_M=1), K % (64 bf16 / 32 fp32), H % HT");
   const auto mA = map2d(x.data_ptr(), F32, M, K, x.stride(0), C::TBK, TBM), mB = map2d(wab.data_ptr(), F32, (UP ? 3 : 2) * H, K, K, C::TBK, C::TBN),
              mH = map2d(h.data_ptr(), F32, M, H, H, F32 ? 32 : 64, 64);
-  const int tiles = (int)((M / TBM) * (H / C::HT));
+  const int tiles = (int)(((RAGGED_M ? (M + TBM - 1) / TBM : M / TBM)) * (H / C::HT));
   cudaFuncSetAttribute(gemm_swiglu_sm90<F32, HTW, UP>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM + 1024);
   // pdl: a programmatic dependent launch (every thread waits on griddepcontrol.wait before touching global memory)
   cudaLaunchConfig_t cfg{};

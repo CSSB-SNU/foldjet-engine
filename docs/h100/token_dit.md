@@ -97,7 +97,7 @@ No autograd, one opaque op per block call (`token_dit_h100_infer`), autocast off
 
 One `autograd.Function` per block whose forward and backward are each one opaque op (torch.compile keeps them as single nodes); autocast
 off inside, precision from the tensors: bf16 operands when `single` (or `compute_dtype`) is bf16, else fp32 operands on TF32 tensor cores.
-L is padded to a multiple of 128 inside (zero rows, padded keys masked) and the result sliced; any A.
+L is padded to a multiple of 64 inside on H100 (128 on B200) (zero rows, padded keys masked) and the result sliced; any A.
 
 - Forward: cond LN + two GEMMs (every in-block LayerNorm of cond shares its statistics, so its weight folds into the projection) ->
   `adaln_a` -> q\|k\|v\|g GEMM -> QK-norm rows -> pair bias -> core (writes `og = sigmoid(g) o`; O is not kept) -> out GEMM ->
@@ -227,7 +227,7 @@ backend's core reads `kernels/augmented_attention/configs/h100_sm90.json` (`augm
 | key mask that differs across samples (`[A, B, L]` not stride-0) | refused |
 | block outside `token_dit.options` (mixed AdaLN forms / epsilons, sigmoid-form conditioning LayerNorm eps != 1e-5, flat q / k LayerNorms of different eps or without bias) or pair LayerNorm eps != 1e-5 | refused |
 | training: outside bf16 / fp32, `[A, 1, L, d]`, `(heads, d)` in 16 x 768, 24 x 768, 12 x 768, 16 x 1024, cond 384 / 768, pair 128 / 256 / 512, n = 2, key mask `[1, L]` | refused |
-| inference: the same, plus L a multiple of 128; B > 1 only bf16 with one pair per trunk_seed and a stride-0 mask; fp32 needs fp32 parameters and a bool `[1, L]` mask | refused |
+| inference: the same, plus L a multiple of 64; B > 1 only bf16 with one pair per trunk_seed and a stride-0 mask; fp32 needs fp32 parameters and a bool `[1, L]` mask | refused |
 | `"anthropic"`: grad, `compute_dtype`, QK-norm, head dim > 64, a fully masked row (plus each model's own: Boltz-2 head dim 48 only and one mask for the samples; RF3 / Chai-1 no key mask) | refused |
 | `"cueq"`: `compute_dtype`, QK-norm, L at or below cuEquivariance's fallback threshold | refused |
 | `"triton"`: head dim > 64, dtype other than bf16 / fp32 | refused |
