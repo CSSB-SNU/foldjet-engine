@@ -170,6 +170,10 @@ XW_OVERRIDE: tuple[int, int] | None = None
 def xw_tiles(m: int, d: int) -> tuple[int, int]:
     if XW_OVERRIDE is not None:
         return XW_OVERRIDE
+    if d == 192 and m > 4096:
+        # the full-width N = 192 squeeze tile (XR3: 128 x 192, 8 warps, 4 slices), A100, CUDA graph, L2 flushed, msa rows S 1024 x L 256 / 512 /
+        # 768 / 1024: 1.640 / 3.387 / 5.212 / 6.871 ms vs 1.654 / 3.479 / 5.302 / 7.001 on the 128 x 64 tile (config 3); the same bits
+        return 0, XW_RES_BASE + 3
     return (0 if m > 4096 else 2), 3
 
 
