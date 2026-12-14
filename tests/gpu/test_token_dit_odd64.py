@@ -1,0 +1,87 @@
+"""The H100 token DiT served natively at the odd multiples of 64 (192, 320, ...): inference and training, bf16 (master) and fp32, against the
+pytorch backend; the error at an odd length is as small as at the 128-multiples beside it, and the call is served (not refused)."""
+
+from __future__ import annotations
+
+import copy
+import typing
+
+import pytest
+import torch
+
+from foldjet_engine.measure import config as C
+from foldjet_engine.modules.token_dit import TokenDiTProtenix
+
+pytestmark = [pytest.mark.gpu, pytest.mark.h100]
+
+LENGTHS = (128, 192, 256, 320)
+
+
+def _h100() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
+def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.double(), b.double()
+    return float(((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item())
+
+
+def _module(dtype: str, d_pair: int):
+    module = TokenDiTProtenix(d_single=768, d_cond=384, d_pair=d_pair, n_head=16, n=2).cuda().float()
+    C.randomize(module, torch.Generator(device="cuda").manual_seed(0))
+    out: typing.Any = C.cast(module, dtype)
+    return out
+
+
+def _inputs(m, length: int, dtype: torch.dtype, samples: int = 5):
+    g = torch.Generator(device="cuda").manual_seed(1)
+    return m.make_inputs(length=length, samples=samples, depth=None, dtype=dtype, device="cuda", generator=g)
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
+@pytest.mark.parametrize("dtype,act", [("master", torch.bfloat16), ("float32", torch.float32)])
+@pytest.mark.parametrize("d_pair", [128, 256])
+def test_inference_odd64_served_and_accurate(dtype: str, act: torch.dtype, d_pair: int) -> None:
+    base = _module(dtype, d_pair).eval()
+    errs = {}
+    for L in LENGTHS:
+        cuda, ref = copy.deepcopy(base).set_backend("cuda"), copy.deepcopy(base).set_backend("pytorch")
+        inp = _inputs(cuda, L, act)
+        ctx = torch.autocast("cuda", dtype=torch.bfloat16) if dtype == "master" else torch.autocast("cuda", enabled=False)
+        with torch.no_grad(), ctx:
+            assert cuda.unsupported(**inp) is None, f"L={L}: {cuda.unsupported(**inp)}"
+            y, y0 = cuda(**inp), ref(**inp)
+        assert y.shape == y0.shape and torch.isfinite(y).all()
+        errs[L] = _rel(y, y0)
+    neighbours = max(errs[128], errs[256])
+    for L in (192, 320):
+        assert errs[L] <= 2.0 * neighbours + 1e-4, errs
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
+@pytest.mark.parametrize("dtype,act", [("master", torch.bfloat16), ("float32", torch.float32)])
+def test_training_odd64_grads_accurate(dtype: str, act: torch.dtype) -> None:
+    base = _module(dtype, 128).train()
+    errs = {}
+    for L in LENGTHS:
+        cuda, ref = copy.deepcopy(base).set_backend("cuda"), copy.deepcopy(base).set_backend("pytorch")
+        inp = _inputs(cuda, L, act, samples=2)
+        gens = []
+        for m in (cuda, ref):
+            args = {k: (v.detach().clone().requires_grad_(v.is_floating_point()) if torch.is_tensor(v) else v) for k, v in inp.items()}
+            ctx = torch.autocast("cuda", dtype=torch.bfloat16) if dtype == "master" else torch.autocast("cuda", enabled=False)
+            with ctx:
+                y = m(**args)
+            g = torch.Generator(device="cuda").manual_seed(2)
+            y.backward(torch.randn(y.shape, device="cuda", dtype=y.dtype, generator=g))
+            gens.append((y, args, m))
+        (yc, ac, mc), (yr, ar, mr) = gens
+        e = [_rel(yc, yr)]
+        e.extend(_rel(ac[k].grad, ar[k].grad) for k in ("single", "cond", "pair") if k in ac and ac[k].grad is not None)
+        e.extend(
+            _rel(p.grad, q.grad) for p, q in zip(mc.parameters(), mr.parameters(), strict=True) if p.grad is not None and q.grad is not None
+        )
+        errs[L] = max(e)
+    neighbours = max(errs[128], errs[256])
+    for L in (192, 320):
+        assert errs[L] <= 2.0 * neighbours + 1e-3, errs

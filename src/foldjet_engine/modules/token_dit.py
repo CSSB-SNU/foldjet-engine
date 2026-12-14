@@ -614,7 +614,7 @@ class TokenDiTProtenix(BackendModule):
         if token_dit.serves(view, single, cond, pair, compute_dtype, extra_pair_bias):
             return "infer", km
         return None, (
-            "inference: outside the fused H100 inference block's range (bf16 / fp32, [A, 1, L, d] with L a multiple of 128 and "
+            "inference: outside the fused H100 inference block's range (bf16 / fp32, [A, 1, L, d] with L a multiple of 64 and "
             "heads x head width 16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 / 512 / 768, pair 128 / 256 / 448 / 512, n = 2, eps 1e-5)"
         )
 
@@ -1167,7 +1167,7 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
                 return None, f"inference: {why_long}"
         return None, (
             "inference: outside the fused H100 bias-only inference block's range (bf16 / fp32 weights without autocast, "
-            "[A, 1, L, 768] (B > 1 folds: [A, B, L, 768], pair / bias / mask per fold or shared) with L a multiple of 128, heads x head width 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond 384 or 768, "
+            "[A, 1, L, 768] (B > 1 folds: [A, B, L, 768], pair / bias / mask per fold or shared) with L a multiple of 64, heads x head width 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond 384 or 768, "
             "pair 128 / 256, n = 2, key mask [1, L], eps 1e-5)"
         )
 

@@ -70,7 +70,7 @@ class FusedTokenDiTComposed(FusedTokenDiT):
                     op = (
                         gemm_swiglu.GemmSwiglu(idx, K=wab.shape[1], H=wab.shape[0] // 2)
                         if torch.cuda.get_device_capability(device) == (10, 0)
-                        else gemm_swiglu.GemmSwigluSm90(idx)
+                        else gemm_swiglu.GemmSwigluSm90(idx, ragged=xa.shape[0] % 128 != 0)
                     )
                 except Exception as exc:  # a build / load failure is an error, never a fallback
                     build_failed("SwiGLU GEMM", exc)
@@ -98,7 +98,7 @@ class FusedTokenDiTComposed(FusedTokenDiT):
                     build_failed("CUDA token DiT core", exc)
             cores[idx] = core
         core = cores[idx]
-        multiple = 128 if torch.cuda.get_device_capability(device) == (9, 0) else 8
+        multiple = 64 if torch.cuda.get_device_capability(device) == (9, 0) else 8
         return core if core is not None and L % multiple == 0 else None
 
     def _tf32_core(self, device, L):
@@ -110,7 +110,7 @@ class FusedTokenDiTComposed(FusedTokenDiT):
             or self.core != "gated2"
             or not self.prescale
             or not hasattr(self.K, "key_perm")
-            or L % 128
+            or L % 64
             or torch.compiler.is_compiling()
         ):
             return None

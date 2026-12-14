@@ -103,10 +103,20 @@ def main():
     ap.add_argument("--case-timeout", type=int, default=300)
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--only", default="", help="substring filter on module name")
+    ap.add_argument("--tokens", default="", help="comma list of token lengths")
+    ap.add_argument("--mode", default="", help="eval or train")
+    ap.add_argument("--stream", default="", help="substring filter on stream")
     a = ap.parse_args()
     jobs = plan()
     if a.only:
         jobs = [j for j in jobs if a.only in j[1][0]]
+    if a.tokens:
+        keep = {int(x) for x in a.tokens.split(",")}
+        jobs = [j for j in jobs if j[0] in keep]
+    if a.mode:
+        jobs = [j for j in jobs if j[1][4] == a.mode]
+    if a.stream:
+        jobs = [j for j in jobs if a.stream in j[1][1]]
     if a.list:
         print(len(jobs), "cases;", len({j[1] for j in jobs}), "configs")
         return
