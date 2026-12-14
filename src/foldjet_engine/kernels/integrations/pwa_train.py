@@ -89,7 +89,7 @@ def _split_contraction(n: int) -> bool:
     """N >= 512: the contraction runs on cuBLAS (head-major o) and the gate / out pass in pwa_gateout; below, the fused kernel wins
     (the o round trip and the extra launch cost more than the faster contraction saves). o is rounded to bf16 BEFORE the gate here, as in
     the module's bf16 statements and the sm_100a path, so the forward output is not bit-identical to the fused kernel's; the gradients are."""
-    return n >= _SPLIT_MIN_N or n % 128 != 0  # an odd 64-multiple: the fused kernel walks j-chunks in pairs, the split path has no such tile
+    return n >= _SPLIT_MIN_N
 
 
 #: 3.0.1: every training call this path serves (N a multiple of 128 up to 1024, S even) runs the native builds -- fixed-order partial sums

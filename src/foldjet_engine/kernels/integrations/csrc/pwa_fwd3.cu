@@ -21,6 +21,7 @@ constexpr int BS = 2, BJ = 64, NB = BS * C;
 constexpr int TILE = 64 * 64;                            // 8 KiB bf16 tile
 constexpr int THREADS = 384;
 constexpr int JPS = 2;                                   // j-chunks per stage (N % 128 == 0 -> an even number of j-chunks per head)
+constexpr int ROW_OOB = 1 << 30;                       // a TMA row coordinate past every tensor: loads fill zeros, stores are dropped (N % 128 == 64: the idle half of the last i-pair)
 constexpr int STG = JPS * 3 * TILE;                        // stage: [JPS][W c0 | W c1 | v] = 48 KiB
 
 namespace wg {
@@ -134,8 +135,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
   uint64_t* wfree = fullW + 2;           // [2], count 2
   uint64_t* resB = wfree + 2;            // [2] per consumer: residual tiles landed
   const int tid = threadIdx.x, lane = tid & 31;
-  const int NI2 = N / 128;                                       // i-pairs
-  const int NSPH = N / (64 * JPS);                               // stages per head
+  const int NI2 = (N + 127) / 128;                               // i-pairs (N % 128 == 64: the last pair has one live 64-row tile)
+  const int NSPH = (N / 64 + JPS - 1) / JPS;                     // stages per head (an odd chunk count: the last stage's second chunk lies past N, its w columns load as zeros)
   const uint32_t rank = CS > 1 ? tma::cluster_rank() : 0;
   const int ncl = gridDim.x / CS, cid = blockIdx.x / CS;         // cluster count / id: the cluster walks tiles cid, cid + ncl, ...
   // cluster tile ct -> (i-pair, s-pair group); this CTA's s-pair = group * CS + rank
@@ -216,7 +217,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
     const int sp = tile_sp(t), ip = tile_ip(t), i0 = ip * 128 + c * 64, s0 = sp * BS;
 #pragma unroll
     for (int si = 0; si < BS; ++si) {
-      const uint32_t* base = reinterpret_cast<const uint32_t*>(Yg + ((long)(s0 + si) * N + i0) * D);
+      const uint32_t* base = reinterpret_cast<const uint32_t*>(Yg + ((long)(s0 + si) * N + min(i0, N - 64)) * D);
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         yf[si][ks * 4 + 0] = __ldg(base + (r_acc * D + ks * 16 + cq) / 2);
@@ -232,6 +233,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
     const int t = cid + T * ncl;
     if (t >= ntile) break;
     const int sp = tile_sp(t), ip = tile_ip(t), i0 = ip * 128 + c * 64, s0 = sp * BS;
+    const bool live = i0 < N;                                    // N % 128 == 64: the second consumer of the last i-pair is idle (zero inputs, nothing stored)
+    const int i0c = live ? i0 : N - 64;
     // (the residual tiles are fetched into the output staging mid-tile, once the previous tile's store has surely retired)
 #pragma unroll
     for (int q = 0; q < 32; ++q) { out0[q] = 0.f; out1[q] = 0.f; }
@@ -241,7 +244,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
         tma::wait_read<1>();                                       // (this head's o store) have retired,
                                                                    // so the previous tile's out store has
         tma::expect_tx(resB + c, 2 * TILE * 2);
-        for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, (s0 + si) * N + i0);
+        for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, live ? (s0 + si) * N + i0 : ROW_OOB);
       }
       // ---- the gate GEMMs of this head (both s): independent of the contraction, issued ahead of it (h > 0) so they overlap;
       //      at h == 0 the y tiles of this tile may still be landing, so they run after chunk 2 instead ----
@@ -292,7 +295,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
         }
         wg::proxy_fence();
         wg_sync();
-        if (wtid == 0) { tma::store_3d(&savemap, tma::sa(sO), h * C, i0, s0); tma::commit(); }
+        if (wtid == 0) { tma::store_3d(&savemap, tma::sa(sO), h * C, live ? i0 : ROW_OOB, s0); tma::commit(); }
       }
       // ---- multiply by the gate and out-project, one s at a time (the gate accumulators are complete: wait<0> above) ----
       wg::fence();
@@ -328,8 +331,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
     for (int nt = 0; nt < 8; ++nt) {
       const int cc = nt * 8 + (lane & 3) * 2;
       if (DMASK != nullptr) {
-        const float2 m0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0 + r_acc) * D + cc));
-        const float2 m1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0 + r_acc + 8) * D + cc));
+        const float2 m0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0c + r_acc) * D + cc));
+        const float2 m1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0c + r_acc + 8) * D + cc));
         dm[nt * 2][0] = m0.x * dscale; dm[nt * 2][1] = m0.y * dscale; dm[nt * 2 + 1][0] = m1.x * dscale; dm[nt * 2 + 1][1] = m1.y * dscale;
       } else {
         dm[nt * 2][0] = dm[nt * 2][1] = dm[nt * 2 + 1][0] = dm[nt * 2 + 1][1] = 1.f;
@@ -358,7 +361,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
     wg::proxy_fence();
     wg_sync();
     if (wtid == 0) {
-      for (int si = 0; si < BS; ++si) tma::store_2d(&outmap, tma::sa(sOUT + si * TILE), 0, (s0 + si) * N + i0);
+      for (int si = 0; si < BS; ++si) tma::store_2d(&outmap, tma::sa(sOUT + si * TILE), 0, live ? (s0 + si) * N + i0 : ROW_OOB);
       tma::commit();
     }
   }
@@ -435,7 +438,7 @@ std::vector<torch::Tensor> pwa_fwd3(torch::Tensor w16, torch::Tensor vhm, torch:
   const int N = (int)w16.size(1);
   TORCH_CHECK(vhm.is_contiguous() && vhm.dim() == 3 && vhm.size(0) == H && vhm.size(1) == N && vhm.size(2) % C == 0, "vhm: [H, N, S*C]");
   const int S = (int)(vhm.size(2) / C);
-  TORCH_CHECK(N % 128 == 0 && S % BS == 0, "N must be a multiple of 128 (i-pairs, two j-chunks per stage) and S even");
+  TORCH_CHECK(N % 64 == 0 && S % BS == 0, "N must be a multiple of 64 and S even");
   TORCH_CHECK(y.is_contiguous() && y.sizes() == torch::IntArrayRef({S, N, D}), "y: [S, N, D]");
   TORCH_CHECK(msa.is_contiguous() && msa.sizes() == torch::IntArrayRef({S, N, D}), "msa: [S, N, D]");
   TORCH_CHECK(wgw.is_contiguous() && wgw.sizes() == torch::IntArrayRef({HC, D}), "wg: [HC, D]");
@@ -453,7 +456,7 @@ std::vector<torch::Tensor> pwa_fwd3(torch::Tensor w16, torch::Tensor vhm, torch:
   static int sms = 0;
   if (sms == 0) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, y.device().index());
   TORCH_CHECK((S / BS) % cs == 0 && (cs == 1 || cs == 2 || cs == 4), "cluster size must be 1, 2 or 4 and divide S/2");
-  const int ntile = (S / BS / (int)cs) * (N / 128);                 // cluster tiles
+  const int ntile = (S / BS / (int)cs) * ((N + 127) / 128);                 // cluster tiles
   int nclus = (int)std::min<long>(ntile, (long)(sms / cs) * blocks_per_sm);
   if (max_clusters > 0 && max_clusters < nclus) nclus = (int)max_clusters;
   const int grid = nclus * (int)cs;
