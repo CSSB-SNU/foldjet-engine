@@ -334,6 +334,8 @@ def _sm80(cells):
         calls[sm80_wide._ext] = None
         if c.d == 512 and "train" in c.modes:
             calls[sm80_wide512._ext] = None
+        if c.d in sm80_wide.ODD_WIDTHS and c.ch == c.d and not c.bidir and "eval" in c.modes:
+            calls[sm80_wide._ext_odd] = None   # the statistics kernels at 320 / 448 (wide_stats_odd.cu)
     if any("eval" in c.modes for c in cells):  # the bounded contraction of the inference paths (_bounded.CELLS)
         from . import _bounded
 

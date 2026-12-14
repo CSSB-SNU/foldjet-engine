@@ -38,6 +38,9 @@ BIDIR, OUTGOING, INCOMING = _d128.BIDIR, _d128.OUTGOING, _d128.INCOMING
 #: One-direction ``(d_pair, d_hidden)`` shapes with d_hidden != d_pair the RTX 5090 build also serves (the kernels take D and the hidden
 #: channels separately; verified shape by shape): RFD4-Proteina's TriMul. bf16 only; not on the A100.
 HIDDEN_NE_SM120 = frozenset({(384, 256)})
+#: Widths served for bf16 inference only, one direction, hidden = D (Mol-1: 448 / 320; A100 and RTX 5090): the width-generic k1w / k3w
+#: (D % 32 / D % 64) with the statistics kernels of ``_ext_odd`` (wide_ops.cu has no instantiation at these widths).
+ODD_WIDTHS = (320, 448)
 
 
 @functools.lru_cache(maxsize=1)
@@ -56,6 +59,24 @@ def _lib():
     return _ext120() if _d128.on_sm120() else _ext()
 
 
+@functools.lru_cache(maxsize=1)
+def _ext_odd():
+    """The LayerNorm statistics kernels at ``ODD_WIDTHS`` (``sm80/wide_stats_odd.cu``; the rest of the forward is wide_ops' width-generic k1w / k3w)."""
+    return _d128._build("trimul_sm80_wide_odd", "wide_stats_odd.cu", 80)
+
+
+@functools.lru_cache(maxsize=1)
+def _ext_odd120():
+    return _d128._build("trimul_sm80_wide_odd", "wide_stats_odd.cu", 120)
+
+
+def _stats(lib, width):
+    """The extension whose stats_rows / stats_cm take ``width``: wide_ops (``lib``), or the odd-width build at ``ODD_WIDTHS``."""
+    if width in ODD_WIDTHS:
+        return _ext_odd120() if _d128.on_sm120() else _ext_odd()
+    return lib
+
+
 def shape_ok(shape, dtype, d_hidden: int, hs: int | None = None, mask_shape=None, mask_dtype=None, *, sm120: bool = False) -> bool:
     """The kernels' shape / dtype requirements, device-free (the CPU tests of the gate call this): bf16 or fp32 (TF32), width in WIDTHS with hidden channels ``hs`` = D
     (one direction) or 2 D (bidirectional), a square plane with L % 16 == 0, and a [B, L] bool token mask if any.
@@ -65,7 +86,8 @@ def shape_ok(shape, dtype, d_hidden: int, hs: int | None = None, mask_shape=None
     d, n = shape[-1], shape[1]
     hs = d_hidden if hs is None else hs
     hidden_ne = sm120 and dtype is torch.bfloat16 and d_hidden == hs and (d, hs) in HIDDEN_NE_SM120
-    if d not in WIDTHS or (hs not in (d, 2 * d) and not hidden_ne) or n <= 0 or n % 16 != 0:
+    odd = not sm120 and dtype is torch.bfloat16 and d in ODD_WIDTHS and d_hidden == hs == d   # (A100 only so far)
+    if (d not in WIDTHS and not odd) or (hs not in (d, 2 * d) and not hidden_ne) or n <= 0 or n % 16 != 0:
         return False
     if d == 512 and dtype is not torch.bfloat16:
         return False
@@ -83,7 +105,7 @@ def supports(
     if not pair.is_cuda or not pair.is_contiguous():
         return False
     # D512 extends the BF16 inference path only; its backward keeps the general path.
-    if pair.ndim == 4 and pair.shape[-1] == 512 and torch.is_grad_enabled():
+    if pair.ndim == 4 and pair.shape[-1] in (512, *ODD_WIDTHS) and torch.is_grad_enabled():
         return False
     if not shape_ok(
         tuple(pair.shape),
@@ -366,7 +388,7 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
         pass
     elif _grouped(z, hs, direction, save):  # RTX 5090 inference only (save=False): no plane pair is kept
         if not fuse_z:
-            E.stats_rows(zf, st_in, eps_in)
+            _stats(E, d).stats_rows(zf, st_in, eps_in)
         x = zf.new_empty((hs, n, n))
         _grouped_front(E.k1w_row_mask, zf, pk, st_in, mask, x, hs, n, direction, eps_in, fuse_z)
     else:
@@ -375,7 +397,7 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
             E.k1tw(zf, pk["w1"], pk["vs"], pk["vb"], st_in, mask, planes, n, eps_in, transposed)
         else:
             if not fuse_z:
-                E.stats_rows(zf, st_in, eps_in)
+                _stats(E, d).stats_rows(zf, st_in, eps_in)
             k1 = E.k1w if save else E.k1w_row_mask
             k1(zf, pk["w1"], pk["vs"], pk["vb"], st_in, mask, planes, n, eps_in, fuse_z, transposed)
         x = zf.new_empty((hs, n, n))
@@ -388,7 +410,7 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
     del planes  # inference: dead once contracted -- freed before the output is allocated (peak z + planes + X, not + out)
     st_out = torch.empty((T, 2), dtype=torch.float32, device=z.device)
     if not fuse_x:
-        E.stats_cm(x.view(hs, T), st_out, eps_out)
+        _stats(E, hs).stats_cm(x.view(hs, T), st_out, eps_out)
     out = torch.empty_like(zf)
     if save:
         ps = torch.empty_like(zf)
