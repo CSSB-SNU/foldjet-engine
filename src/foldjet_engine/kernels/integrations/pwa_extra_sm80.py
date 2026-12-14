@@ -1,19 +1,18 @@
-"""A100 (sm_80) MSAPairWeightedAveraging at 8 heads x 8 outside ``pwa_sm80``'s fused builds: OpenDDE-v2 (d_msa 128,
-d_pair 512) and Mol-1 (d_msa 192, d_pair 448). The structure of ``pwa_wide_sm80``'s inference path (every product a cuBLAS GEMM, the
-engine's row LayerNorm between them) with the 8-channel heads' layout / gate kernels and a d_pair-templated pair-logit pass
-(``pair_weighted_averaging/cuda/sm80/extra_ops.cu``)::
+"""A100 (sm_80) MSAPairWeightedAveraging at 8 heads x 8 outside ``pwa_sm80``'s own builds: OpenDDE-v2 (d_msa 128, d_pair 512) and Mol-1
+(d_msa 192, d_pair 448), inference and training. The structure of ``pwa_sm80`` (fused kernels around the cuBLAS key contractions)::
 
-    pair   logits = bf16(LN(z)) Wb^T      pair_logits (one pass over the pair; d_pair 448 / 512)   [L L, 8]   (side stream)
-           w = masked softmax over keys   softmax_keys (pwa_wide_sm80's extension)                [8, L, L] bf16
-    msa    y = LN(m)                      glue ln_fwd                                             [S L, d_msa]
-           vg = y [Wv; Wg]^T              cublasLt                                                [S L, 128] = [v | g]
-           v_hm                           to_hm                                                   [8, L, S 8]
-           o_hm = w v_hm                  batched GEMM (M = L, N = S 8, K = L)
-           u = bf16(sigmoid(g)) o         gate_fwd                                                [S L, 64]
-           out = m + u Wo^T               cublasLt with the residual as C
+    forward   pair_fwd  (LayerNorm(d_pair) -> proj_z -> key mask -> softmax, one CTA a pair row)    -> w [8, L, L] bf16
+              ln_v      (LN(m) . Wv, head-major v [8 ns, L, S 8 / ns])
+              o = w v   (cuBLAS, the MSA rows in ns chunks: pwa_sm80's broadcast product)
+              gate_out  (LN(m) . Wg recomputed, sigmoid, o * g into the out projection, dropout, residual)
+    backward  glue      (do, the gate's pre-activation gradient, dWo, dWg)
+              dv = w^T do, dw = do v^T (cuBLAS; dw fp32 per chunk, summed by pair_bwd)
+              dgv_bwd   (dy = dgp Wg + dv Wv, LayerNorm backward, residual gradient, dWv, dgamma, dbeta)
+              pair_bwd  (softmax backward -> proj_z backward -> pair LayerNorm backward: dz, dWb, dgamma_z)
 
-Contract (``refusal``): capability 8.0 (the RTX 5090 is not served by this path), bf16 msa [1, S, L, d_msa] and pair [1, L, L, d_pair],
-an optional bool key mask [1, L]; training (grad, the live row dropout) up to L 1024.
+Every kernel is one of ops.cu's templates: the MSA side at d_msa 128 from ``pwa_sm80``'s own extension (its (128, 8) builds); the pair
+side at d_pair 448 / 512 and the MSA side at 192 launched by ``sm80/x8_ops.cu``. Contract (``refusal``): capability 8.0 (the RTX 5090 is not served by this path), bf16 msa [1, S, L, d_msa]
+and pair [1, L, L, d_pair], L a multiple of 16, an optional bool key mask [1, L]; training up to L 1024, inference up to 8192.
 """
 
 from __future__ import annotations
@@ -23,7 +22,8 @@ import torch
 from foldjet_engine.kernels._streams import record_stream as _record_stream
 
 HEADS, D_HIDDEN, HC = 8, 8, 64
-TRAIN_MAX_LEN = 1024  # training keeps LN(z) [L L, d_pair] and the fp32 dw [8, L, L]
+TRAIN_MAX_LEN = 1024  # pair_bwd keeps a row of logits per head in shared memory (sm80.MAX_LEN)
+INFER_MAX_LEN = 8192  # pair_fwd stages the logits in its output rows past the shared-memory row (sm80.MAX_LEN_INFER)
 WIDTHS = ((128, 512), (192, 448))  # (d_msa, d_pair)
 
 
@@ -34,36 +34,108 @@ def supported(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
 def refusal(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
     if torch.cuda.get_device_capability(msa.device) != (8, 0):
         return "the 8 x 8 extra widths (128 / 512, 192 / 448) are served on the A100 (capability 8.0) only"
-    if (torch.is_grad_enabled() or (module.training and module.drop_msa.p_drop > 0)) and msa.shape[2] > TRAIN_MAX_LEN:
-        return f"training past {TRAIN_MAX_LEN} tokens (the requirements train <= 768): got L {msa.shape[2]}"
+    training = torch.is_grad_enabled() or (module.training and module.drop_msa.p_drop > 0)
     if module.ln_msa.weight is None or module.ln_pair.weight is None or module.to_bias.weight.shape != (HEADS, pair.shape[-1]):
         return "the kernels take the affine msa / pair LayerNorms and a bias-free [n_head, d_pair] logit projection"
     if msa.shape[0] != 1 or msa.shape[1] < 1:
         return f"batch {msa.shape[0]}: one sample (batch 1) with at least one MSA row"
     length = msa.shape[2]
-    if tuple(pair.shape) != (1, length, length, pair.shape[-1]):
-        return "pair must be [1, L, L, d_pair]"
+    longest = TRAIN_MAX_LEN if training else INFER_MAX_LEN
+    if length % 16 or length > longest or tuple(pair.shape) != (1, length, length, pair.shape[-1]):
+        return (
+            f"L {length}: the kernels take L a multiple of 16 up to {longest} in {'training' if training else 'inference'} and a [1, L, L, d_pair] "
+            "pair"
+        )
     if mask is not None and (tuple(mask.shape) != (1, length) or mask.dtype != torch.bool):
         return "mask must be a bool [1, L] key mask"
-    if 8 * msa.shape[1] * length >= 2**31 or length * length * 8 >= 2**31:
-        return f"S {msa.shape[1]} x L {length}: the kernels' 32-bit row indices"
+    if 8 * msa.shape[1] * length >= 2**31:
+        return f"S {msa.shape[1]} x L {length}: the head-major row index (8 S L) must fit 32 bits"
     return None
 
 
-def _weights(module):
+# ------------------------------------------------------------------------------------------------------------- kernels
+def _sm():
+    from foldjet_engine.kernels.pair_weighted_averaging.cuda import sm80
+
+    return sm80
+
+
+def _msa_ext(d_msa: int):
+    """The extension with the MSA-side kernels of the width: pwa_sm80's own at 128, x8_ops at 192."""
+    if d_msa == 128:
+        return _sm().ext()
+    return _x8()
+
+
+def _x8():
+    from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80
+
+    return extra_sm80.x8()
+
+
+def _none(like: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    return like.new_empty((0,), dtype=dtype)
+
+
+def _ln_v(m, lnw, lnb, wv, eps, ns):
+    depth, length, _ = m.shape
+    v = m.new_empty((HEADS * ns, length, depth // ns * D_HIDDEN))
+    _msa_ext(m.shape[2]).ln_v(m, lnw, lnb, wv, v, _none(m, torch.float32), eps)
+    return v
+
+
+def _gate_out(m, o, lnw, lnb, wg, wo, keep, eps, dscale):
+    out = torch.empty_like(m)
+    _msa_ext(m.shape[2]).gate_out(m, o, lnw, lnb, wg, wo, _none(m, torch.bfloat16) if keep is None else keep, out, eps, dscale)
+    return out
+
+
+def _glue(m, dres, o, lnw, lnb, wg, wo, keep, eps, dscale):
+    """pwa_sm80's glue at 8 x 8 (one channel group of 64): -> do, dgp [8 ns, L, S 8 / ns], dWo [D, 64], dWg [64, D] (fp32)."""
+    depth, length, d = m.shape
+    e = _msa_ext(d)
+    nbx = e.bwd_grids(depth, length, d, D_HIDDEN)[0] if d == 128 else e.bwd_grids(depth, length)[0]
+    do, dgp = torch.empty_like(o), torch.empty_like(o)
+    part = m.new_empty((nbx, 1, 2 * d * HC), dtype=torch.float32)
+    e.glue(m, dres, o, lnw, lnb, wg, wo, _none(m, torch.bfloat16) if keep is None else keep, do, dgp, part, eps, dscale)
+    total = _sm().reduce_rows(part.view(nbx, -1), torch.float32)
+    return do, dgp, total[: d * HC].view(d, HC), total[d * HC :].view(HC, d)
+
+
+def _dgv(m, dres, dgp, dv, lnw, lnb, wg, wv, eps):
+    depth, length, d = m.shape
+    e = _msa_ext(d)
+    nb = e.bwd_grids(depth, length, d, D_HIDDEN)[1] if d == 128 else e.bwd_grids(depth, length)[1]
+    dm = torch.empty_like(m)
+    part = m.new_empty((nb, HC * d + 2 * d), dtype=torch.float32)
+    e.dgv_bwd(m, dres, dgp, dv, lnw, lnb, wg, wv, dm, part, eps)
+    total = _sm().reduce_rows(part, torch.float32)
+    return dm, total[: HC * d].view(HC, d), total[HC * d : HC * d + d], total[HC * d + d :]
+
+
+def _expand(w: torch.Tensor, ns: int) -> torch.Tensor:
+    return w if ns == 1 else w.unsqueeze(1).expand(HEADS, ns, *w.shape[1:]).reshape(HEADS * ns, *w.shape[1:])
+
+
+def _contract(w: torch.Tensor, v: torch.Tensor, ns: int) -> torch.Tensor:
+    """o = w v on the chunked head-major layout ([8 ns, L, S 8 / ns]): pwa_sm80's broadcast product (w shared by the chunks of a head)."""
+    return _sm().broadcast_bmm(w, v) if ns > 1 else torch.bmm(w, v)
+
+
+def _weights(leaves):
     from foldjet_engine.kernels import _capture
 
+    lnm_w, lnm_b, wv, wg, lnz_w, _, wb, wo = leaves
     bf, f32 = torch.bfloat16, torch.float32
-    m = module
-    params = (m.ln_msa.weight, m.ln_msa.bias, m.to_value.weight, m.to_gate.weight, m.ln_pair.weight, m.to_bias.weight, m.to_out.weight)
-    lnm_w, lnm_b, wv, wg, lnz_w, wb, wo = params
+    params = (lnm_w, lnm_b, wv, wg, lnz_w, wb, wo)
     return _capture.param_forms(
         "pwa_extra_sm80",
-        list(params),
+        params,
         lambda: (
             lnm_w.detach().to(f32).contiguous(),
             lnm_b.detach().to(f32).contiguous(),
-            torch.cat([wv.detach(), wg.detach()]).to(bf).contiguous(),
+            wv.detach().to(bf).contiguous(),
+            wg.detach().to(bf).contiguous(),
             lnz_w.detach().to(f32).contiguous(),
             torch.zeros(lnz_w.shape, dtype=f32, device=lnz_w.device),
             wb.detach().to(bf).contiguous(),
@@ -73,135 +145,71 @@ def _weights(module):
     )
 
 
-def update_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+def _key(mask: torch.Tensor | None, like: torch.Tensor) -> torch.Tensor:
+    """The pair kernels' key mask: uint8 [L] (empty: every key valid)."""
+    return _none(like, torch.uint8) if mask is None else mask[0].contiguous().view(torch.uint8)
+
+
+
+def _forward(msa, pair, mask, leaves, eps_m, eps_z, keep, dscale, save):
     from foldjet_engine.kernels.integrations import pwa_wide_sm80
-    from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80
 
-    msa, pair = msa.contiguous(), pair.contiguous()
+    lnm_w, lnm_b, wv, wg, lnz_w, lnz_b, wb, wo = _weights(leaves)
+    m, z = msa[0], pair[0]
+    _, length, _ = m.shape
+    ns = _sm().pick_split(m.shape[0])
+    main, side = torch.cuda.current_stream(), pwa_wide_sm80._side_stream(msa.device)
+    side.wait_stream(main)
+    with torch.cuda.stream(side):  # the pair side beside ln_v
+        w = z.new_empty((HEADS, length, length))
+        _x8().pair_fwd(z, _key(mask, z), lnz_w, lnz_b, wb, w, eps_z)
+    _record_stream(w, main)
+    v = _ln_v(m, lnm_w, lnm_b, wv, eps_m, ns)
+    main.wait_stream(side)
+    o = _contract(w, v, ns)
+    out = _gate_out(m, o, lnm_w, lnm_b, wg, wo, keep, eps_m, dscale)
+    return out.unsqueeze(0), ((w, v, o, ns) if save else None)
+
+
+def update_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    from foldjet_engine.kernels.integrations import pwa_sm80
+
     with torch.cuda.device(msa.device), torch.autocast("cuda", enabled=False):
-        g, e, x, lt = pwa_wide_sm80._glue(), pwa_wide_sm80._ext(), extra_sm80.ext(), pwa_wide_sm80._lt()
-        lnm_w, lnm_b, wvg, lnz_w, lnz_b, wb, wo = _weights(module)
-        _, S, L, d_msa = msa.shape
-        d_pair = pair.shape[-1]
-        zf = pair[0].reshape(L * L, d_pair)
-        key = zf.new_empty((0,), dtype=torch.uint8) if mask is None else mask[0].contiguous().view(torch.uint8)
-        main, side = torch.cuda.current_stream(), pwa_wide_sm80._side_stream(msa.device)
-        side.wait_stream(main)
-        with torch.cuda.stream(side):  # the pair side beside the MSA side's LayerNorm and projection
-            variant = PAIR_VARIANT_448 if d_pair == 448 else PAIR_VARIANT_512
-            w = e.softmax_keys(x.pair_logits(zf, lnz_w, lnz_b, wb, float(module.ln_pair.eps), variant), key, L)
-        _record_stream(w, main)
-        mf = msa[0].reshape(S * L, d_msa)
-        y, _, _ = g.ln_fwd(mf, lnm_w, lnm_b, float(module.ln_msa.eps), L, False)
-        vg = lt.lt_mm(y, wvg, None, 0, False, None, None)  # [S L, 128] = [v | g]
-        v_hm = torch.empty(HEADS, L, S * D_HIDDEN, device=msa.device, dtype=torch.bfloat16)
-        x.to_hm(vg, v_hm, S, L)
-        main.wait_stream(side)
-        o_hm = torch.bmm(w, v_hm)
-        u = torch.empty(S * L, HC, device=msa.device, dtype=torch.bfloat16)
-        x.gate_fwd(o_hm, vg, HC, u, S, L)
-        out = lt.lt_mm(u, wo, mf, 0, False, None, None)  # m + u Wo^T
-    return out.view(1, S, L, d_msa)
-
-
-#: pair_logits variant per d_pair (rows in flight per warp, CTAs per SM: 0 = (2, 2), 1 = (1, 3), 2 = (3, 2), 3 = (2, 1)); A100 sweep
-#: (graph, N 256 / 512 / 1024): 448 -- 124 / 434 / 1651 us at 0, the fastest at N <= 512 (3: 144 / 447 / 1602); 512 -- 0 and 3 within 1 %
-PAIR_VARIANT_448 = 0
-PAIR_VARIANT_512 = 0
+        return _forward(
+            msa.contiguous(), pair.contiguous(), mask, pwa_sm80._leaves(module), float(module.ln_msa.eps), float(module.ln_pair.eps), None, 1.0, False
+        )[0]
 
 
 # ------------------------------------------------------------------------------------------------------------- training
-# pwa_wide_sm80's training structure at 8 heads x 8 (A100): forward with LN(z) and both LayerNorms' statistics kept, the logits as a cuBLAS
-# GEMM, v / o / do head-major (to_hm, gate_bwd, from_hm of extra_ops.cu); the backward's products on cuBLAS, the LayerNorm backwards on the
-# glue, the softmax backward in fp32.
-def _kleaves(leaves):
-    from foldjet_engine.kernels import _capture
-
-    lnm_w, lnm_b, wv, wg, lnz_w, _, wb, wo = leaves
-    bf, f32 = torch.bfloat16, torch.float32
-    params = (lnm_w, lnm_b, wv, wg, lnz_w, wb, wo)
-    return _capture.param_forms(
-        "pwa_extra_sm80_train",
-        params,
-        lambda: (
-            lnm_w.to(f32).contiguous(),
-            lnm_b.to(f32).contiguous(),
-            torch.cat([wv, wg]).to(bf).contiguous(),
-            lnz_w.to(f32).contiguous(),
-            torch.zeros(lnz_w.shape, dtype=f32, device=lnz_w.device),
-            wb.to(bf).contiguous(),
-            wo.to(bf).contiguous(),
-        ),
-    )
-
-
-def _forward_train(msa, pair, mask, leaves, eps_m, eps_z, keep, dscale):
-    from foldjet_engine.kernels.integrations import pwa_wide_sm80
-    from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80
-
-    g, e, x, lt = pwa_wide_sm80._glue(), pwa_wide_sm80._ext(), extra_sm80.ext(), pwa_wide_sm80._lt()
-    lnm_w, lnm_b, wvg, lnz_w, lnz_b, wb, wo = _kleaves(leaves)
-    _, S, L, d_msa = msa.shape
-    d_pair = pair.shape[-1]
-    zf = pair[0].reshape(L * L, d_pair)
-    zn, zmean, zrstd = g.ln_fwd(zf, lnz_w, lnz_b, eps_z, L, False)
-    key = zf.new_empty((0,), dtype=torch.uint8) if mask is None else mask[0].contiguous().view(torch.uint8)
-    w = e.softmax_keys(torch.mm(zn, wb.t()), key, L)  # [8, L, L] bf16
-    mf = msa[0].reshape(S * L, d_msa)
-    y, mmean, mrstd = g.ln_fwd(mf, lnm_w, lnm_b, eps_m, L, False)
-    vg = lt.lt_mm(y, wvg, None, 0, False, None, None)  # [S L, 128] = [v | g]
-    v_hm = torch.empty(HEADS, L, S * D_HIDDEN, device=msa.device, dtype=torch.bfloat16)
-    x.to_hm(vg, v_hm, S, L)
-    o_hm = torch.bmm(w, v_hm)
-    u = torch.empty(S * L, HC, device=msa.device, dtype=torch.bfloat16)
-    x.gate_fwd(o_hm, vg, HC, u, S, L)
-    if keep is None:
-        out = lt.lt_mm(u, wo, mf, 0, False, None, None)
-    else:  # keep [L, d_msa] shared by the MSA rows
-        out = torch.addcmul(mf.view(S, L, d_msa), torch.mm(u, wo.t()).view(S, L, d_msa), keep * dscale)
-    return out.view(1, S, L, d_msa), (zn, zmean, zrstd, w, y, mmean, mrstd, vg, v_hm, o_hm, u)
+def _pair_bwd(z, w, dw, mask, lnw, lnb, wb, eps):
+    """sm80.pair_bwd at d_pair 448 / 512: -> dz bf16, dWb [8, DZ], dgamma, dbeta [DZ] (fp32)."""
+    length, _, dz_ = z.shape
+    dz = torch.empty_like(z)
+    pm = z.new_empty((length, HEADS * dz_), dtype=torch.float32)
+    ps = z.new_empty((length, HEADS), dtype=torch.float32)
+    _x8().pair_bwd(z, w, dw, _key(mask, z), lnw, lnb, wb, dz, pm, ps, eps)
+    big_m = _sm().reduce_rows(pm, torch.float32).view(HEADS, dz_)
+    s = _sm().reduce_rows(ps, torch.float32)
+    wbf = wb.float()
+    return dz, lnw[None, :] * big_m + lnb[None, :] * s[:, None], (wbf * big_m).sum(0), (wbf * s[:, None]).sum(0)
 
 
 def _backward(dy, msa, pair, mask, leaves, eps_m, eps_z, keep, dscale, saved):
-    from foldjet_engine.kernels.integrations import pwa_wide_sm80
-    from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80
-
-    g, x = pwa_wide_sm80._glue(), extra_sm80.ext()
-    lnm_w, _, wvg, lnz_w, _, wb, wo = _kleaves(leaves)
-    zn, zmean, zrstd, w, y, mmean, mrstd, vg, v_hm, o_hm, u = saved
-    _, S, L, d_msa = msa.shape
-    d_pair = pair.shape[-1]
-    f32 = torch.float32
-    mf = msa[0].reshape(S * L, d_msa)
-    dres = dy[0].reshape(S * L, d_msa)
-    dt = dres if keep is None else (dres.view(S, L, d_msa) * (keep * dscale)).view(S * L, d_msa)
-    dwo = torch.mm(dt.t(), u, out_dtype=f32)
-    du = torch.mm(dt, wo)
-    del dt, u
-    do_hm = torch.empty_like(o_hm)
-    dvg = torch.empty(S * L, 2 * HC, device=msa.device, dtype=torch.bfloat16)  # [dv | dg]
-    x.gate_bwd(du, vg, HC, o_hm, do_hm, dvg, S, L)
-    del du
-    x.from_hm(torch.bmm(w.transpose(1, 2), do_hm), dvg, S, L)
-    dw = torch.bmm(do_hm, v_hm.transpose(1, 2), out_dtype=f32)  # [8, L, L]
-    del do_hm
-    dyln = torch.mm(dvg, wvg)
-    dwvg = torch.mm(dvg.t(), y, out_dtype=f32)
-    del dvg
-    dm, mpart = g.ln_bwd(dyln, mf, dres, lnm_w, mmean, mrstd, L, False)  # + the residual's gradient
-    del dyln
-    mgb = mpart.sum(0)
-    wf = w.float()
-    dl = wf * (dw - (wf * dw).sum(-1, keepdim=True))
-    if mask is not None:
-        dl = dl.masked_fill(~mask[0][None, None, :], 0.0)
-    dlog = dl.permute(1, 2, 0).reshape(L * L, HEADS).to(torch.bfloat16)
-    dwb = torch.mm(dlog.t(), zn, out_dtype=f32)
-    zf = pair[0].reshape(L * L, d_pair)
-    dz, zpart = g.ln_bwd(torch.mm(dlog, wb), zf, torch.zeros_like(zf), lnz_w, zmean, zrstd, L, False)
-    zgb = zpart.sum(0)
-    grads = (mgb[0], mgb[1], dwvg[:HC], dwvg[HC:], zgb[0], zgb[1], dwb, dwo)
-    return dm.view_as(msa), dz.view_as(pair), [t.to(p.dtype) for t, p in zip(grads, leaves, strict=True)]
+    lnm_w, lnm_b, wv, wg, lnz_w, lnz_b, wb, wo = _weights(leaves)
+    w, v, o, ns = saved
+    m, z = msa[0], pair[0]
+    length = m.shape[1]
+    dres = dy[0].contiguous()
+    do, dgp, dwo, dwg = _glue(m, dres, o, lnm_w, lnm_b, wg, wo, keep, eps_m, dscale)
+    del o
+    dv = torch.bmm(_expand(w, ns).transpose(1, 2), do)  # [8 ns, L(j), S 8 / ns]
+    dw = torch.bmm(do, v.transpose(1, 2), out_dtype=torch.float32)  # [8 ns, L, L]: the chunks' partial products (summed by pair_bwd)
+    del do, v
+    dm, dwv, dgm, dbm = _dgv(m, dres, dgp, dv, lnm_w, lnm_b, wg, wv, eps_m)
+    del dgp, dv
+    dz, dwb, dgz, dbz = _pair_bwd(z, w, dw, mask, lnz_w, lnz_b, wb, eps_z)
+    grads = (dgm, dbm, dwv, dwg, dgz, dbz, dwb, dwo)
+    return dm.unsqueeze(0), dz.unsqueeze(0), [t.to(p.dtype) for t, p in zip(grads, leaves, strict=True)]
 
 
 class _Training(torch.autograd.Function):
@@ -212,7 +220,7 @@ class _Training(torch.autograd.Function):
             keep = (torch.rand(msa.shape[2], msa.shape[3], device=msa.device) > p_drop).to(torch.bfloat16)
             dscale = 1.0 / (1.0 - p_drop)
         with torch.autocast("cuda", enabled=False):
-            out, saved = _forward_train(msa, pair, mask, list(leaves), eps_m, eps_z, keep, dscale)
+            out, saved = _forward(msa, pair, mask, list(leaves), eps_m, eps_z, keep, dscale, True)
         ctx.args, ctx.saved = (eps_m, eps_z, keep, dscale), saved
         ctx.save_for_backward(msa, pair, mask, *leaves)
         return out
