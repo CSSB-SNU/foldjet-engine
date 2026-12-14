@@ -74,7 +74,44 @@ def available() -> bool:
     return True
 
 
+#: H100 token inference widths served by ``token_dit_wide.cu`` (its own extension: token_dit_rows.cu / apb_rows.cu keep their builds):
+#: the conditioning width 512 (OpenDDE-v2) and the pair width 448 (Mol-1)
+WIDE_COND = (512,)
+WIDE_PAIR = (448,)
+
+
+@functools.lru_cache(maxsize=None)
+def _wide_ext():
+    """The H100 (sm_90a) build of ``token_dit_wide.cu``: the weight pack at cond 512 / pair 448, the 512-wide conditioning rows, the
+    448-wide LayerNorm rows and the one-pass 448-wide pair bias."""
+    from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="token_dit_wide_cuda_sm90a",
+        sources=[str(_dir / "token_dit_wide.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-O3",
+            "-std=c++17",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+            *gencodes("90a"),
+        ],
+        extra_cflags=["-std=c++17"],
+        verbose=False,
+    )
+
+
+def _wide_leaves(weights) -> bool:
+    """A leaf list at a width only ``token_dit_wide.cu`` packs (cond: leaf 6, ln_cond.weight; pair: leaf 12, ln_pair.weight)."""
+    return weights[6].numel() in WIDE_COND or weights[12].numel() in WIDE_PAIR
+
+
 def token_pack(weights, heads, qk, qs, dtype=torch.bfloat16):
+    if _wide_leaves(weights) and torch.cuda.get_device_capability(weights[0].device) == (9, 0):
+        return _wide_ext().token_pack_vector(weights, int(heads), bool(qk), float(qs), dtype is torch.float32)
     if dtype is torch.float32 or torch.cuda.get_device_capability(weights[0].device) == (9, 0):
         return _ext().token_pack_vector(weights, int(heads), bool(qk), float(qs), dtype is torch.float32)
     return _ext().token_pack(weights, int(heads), bool(qk), float(qs))
@@ -193,6 +230,20 @@ def _pair_bias_wide(z2d, wf, mask, L):
     """The pair bias of a pair wider than 128 channels at a head count ``apb.pair_bias`` is not built for (it serves 256 with 8 / 16 heads and
     512 with 16, the registry's rows): the CUDA LayerNorm rows, one cuBLAS GEMM, the masked keys at -1e30. Built once per trajectory (the
     hoisted bias), so the two passes and the mask fill cost nothing a solver step."""
+    if (
+        z2d.shape[1] in WIDE_PAIR
+        and wf.shape[0] == 16
+        and L % 16 == 0
+        and z2d.dtype is torch.bfloat16
+        and z2d.is_contiguous()
+        and _capability(z2d.device) == (9, 0)
+    ):
+        # 448 channels, 16 heads (Mol-1): ONE pass over the pair (``token_dit_wide.cu`` pair_bias448: LN + the projection on the tensor
+        # cores + the mask), as AttentionPairBias's pass does for 256 / 512
+        bias = torch.empty(16, L, L, device=z2d.device, dtype=torch.bfloat16)
+        m = None if mask is None else mask.reshape(L).to(torch.bool).contiguous()
+        _wide_ext().pair_bias448(z2d, wf if wf.is_contiguous() else wf.contiguous(), m, bias, int(L), 1e-5, -1e30)
+        return bias
     zh = torch.empty_like(z2d)
     layernorm_rows(z2d, zh)
     bias = torch.mm(wf, zh.t()).view(wf.shape[0], L, L)
@@ -448,14 +499,21 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         or (B != 1 and single.dtype is not torch.bfloat16)  # B trunk_seeds: bf16 only (the TF32 core keeps one shared bias)
         or (heads, D) not in ((16, 768), (24, 768), (12, 768), (16, 1024))
         or L % 128
-        or cond.shape[-1] not in (384, 768)  # 768: ESMFold2's token DiT, conditioned at its own width
+        or not (
+            cond.shape[-1] in (384, 768)  # 768: ESMFold2's token DiT, conditioned at its own width
+            or (cond.shape[-1] in WIDE_COND and not b200)  # 512: OpenDDE-v2 (H100, token_dit_wide.cu)
+        )
         or tuple(pair.shape[:3]) != (B, L, L)
-        or pair.shape[3] not in (128, 256, 512)  # 256: Protenix-v2's diffusion pair; 512: IntelliFold2's
+        or not (
+            pair.shape[3] in (128, 256, 512)  # 256: Protenix-v2's diffusion pair; 512: IntelliFold2's
+            or (pair.shape[3] in WIDE_PAIR and not b200)  # 448: Mol-1 (H100, token_dit_wide.cu)
+        )
         or not pair.is_contiguous()
         or _capability(single.device) not in ((9, 0), (10, 0))
     ):
         raise ValueError(
-            "Hopper token CUDA candidate requires inference BF16/FP32 bucketed 768 (12 / 16 / 24 heads) or 1024 (16 heads) / cond 384 or 768 / pair 128, 256 or 512"
+            "Hopper token CUDA candidate requires inference BF16/FP32 bucketed 768 (12 / 16 / 24 heads) or 1024 (16 heads) / cond 384 or 768 "
+            "(H100 also 512) / pair 128, 256 or 512 (H100 also 448)"
         )
     if extra is not None and tuple(extra.shape) != (L, L):
         raise ValueError("Hopper token extra pair bias requires an [L, L] bias")
@@ -657,7 +715,10 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             else:
                 # LayerNorm rows written in the TF32 core's key order, one cuBLAS GEMM, the mask (128, 256 or 512 channels)
                 zh = single.new_empty((L * L, dp))
-                _ext().layernorm128_rows(pair.view(L * L, dp), zh, 1e-5, True)
+                if dp in WIDE_PAIR:  # 448 (Mol-1): the wide extension's rows, written in the same key order
+                    _wide_ext().layernorm448_rows(pair.view(L * L, dp), zh, 1e-5, True)
+                else:
+                    _ext().layernorm128_rows(pair.view(L * L, dp), zh, 1e-5, True)
                 bias = torch.mm(wf, zh.t()).view(heads, L, L)
                 if mask is not None:  # the masked keys in key_perm order
                     bias.masked_fill_(~mask[key_perm(L, single.device)], -1e30)
@@ -1125,11 +1186,17 @@ def rna_rows(t, cols):
 def layernorm_rows(z, out, eps=1e-5):
     """out = LN(z) over 128, 256, 384 or 512 columns, no affine (the conditioning rows, the DiT variants' pair rows), z / out fp32
     or bf16."""
+    if z.shape[1] in WIDE_PAIR and _capability(z.device) == (9, 0):  # 448 (Mol-1's pair, H100): token_dit_wide.cu
+        _wide_ext().layernorm448_rows(z, out, float(eps), False)
+        return
     _ext().layernorm_rows_cuda(z, out, float(eps))
 
 
 def cond_rows(c, cn, cc, eps=1e-5):
     """cn = LN(c), cc = c, both in the GEMM dtype, in one warp-per-row pass over the 384 or 768 conditioning columns."""
+    if c.shape[1] in WIDE_COND and _capability(c.device) == (9, 0):  # 512 (OpenDDE-v2, H100): token_dit_wide.cu
+        _wide_ext().cond_rows_cuda(c, cn, cc, float(eps))
+        return
     _ext().cond_rows_cuda(c, cn, cc, float(eps))
 
 
@@ -1249,6 +1316,14 @@ def prebuild(target, rows):
     train_rows = holds(*_TOKEN_ROWS_KERNELS)
     if any(k.startswith("cond_transition_token_") and "_train_" not in k and "transpose" not in k for k in needed):
         yield functools.partial(_arch_ext, "90a")
+    # the widths only token_dit_wide.cu serves (inference rows at cond 512 / pair 448)
+    if any(
+        r["mode"] == "eval"
+        and any(k.startswith("cond_transition_token_wide_") for k in r["kernels"])
+        and (int(_kv(r["dims"]).get("d_cond", 0)) in WIDE_COND or int(_kv(r["dims"]).get("d_pair", 0)) in WIDE_PAIR)
+        for r in rows
+    ):
+        yield _wide_ext
     if holds("cond_transition_gemm_swiglu"):
         yield functools.partial(GemmSwigluSm90, 0)
     # the opt-in FP8 route (docs/fp8.md, token_dit_fp8.active: bf16 inference at width 768): its e4m3 rows + expand / SwiGLU build
