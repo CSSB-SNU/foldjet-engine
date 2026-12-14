@@ -95,15 +95,18 @@ def serves(x, mask, ds, direction, h):
 # TMN_K1_SKIP 1: the forward K1 (masked row-pair tile: zero planes, zero LN_in statistics, zero z1 when skip_z1 is set -- the pair-write K1);
 # 2: the backward K1 (masked tile: zero dcat front columns [0, 4 C_H) and zero normalized input xn). K1Params gains the skip fields at its
 # end (skip builds only). The producer and consumer loops see the CTA's unmasked items only (n_iter), mapped through the row-pair order.
-_K1_FIELDS = """  int stats_t;
-#if TMN_K1_SKIP
+#: Inserted directly after ``K1Params``'s ``stats_t``, which is where the host packs them:
+#: ``h100_b200style_k1_uring.front`` emits ``[0, plan, None, None, None, 0]`` -- ``stats_t`` and then
+#: these five, in this order -- so they must stay the fields that follow it, ahead of anything added
+#: to the struct later (AlphaFold 2's ``bias_g`` / ``bias_p``, which that caller leaves unset).
+_K1_FIELDS = """#if TMN_K1_SKIP
   const int* skip_plan;            // h100_b200style_mskip.plan
   __nv_bfloat16* skip_z1;          // nullable: the pair-write K1's z1 [M][C_Z]
   __nv_bfloat16* skip_dcat;        // backward: dcat [M][ldcat]
   __nv_bfloat16* skip_xn;          // backward: xn [M][C_Z]
   int skip_ldcat;
 #endif
-};"""
+"""
 
 _K1_HELPERS = r"""
 #ifndef TMN_K1_SKIP
@@ -160,8 +163,9 @@ def _n_iter_skip(m):
 def patch_k1(source):
     """Add TMN_K1_SKIP to a (patched) tmn_kernels.cuh text; default builds (TMN_K1_SKIP 0) compile the unchanged K1 code. Apply after
     every other patch of the K1 body (its anchors are the final text). Cluster multicast (TMN_K1_MC > 1) is not supported."""
-    assert source.count("  int stats_t;\n};") == 1
-    source = source.replace("  int stats_t;\n};", _K1_FIELDS, 1)
+    stats = "  int stats_t;\n"
+    assert source.count(stats) == 1
+    source = source.replace(stats, stats + _K1_FIELDS, 1)
     anchor = "// Rows of the slow token axis and the first token of row i's sample"
     assert source.count(anchor) == 1
     source = source.replace(anchor, "TMN_DEVI int k1_skip_rows(const K1Params& p) { return p.rows > 0 ? p.rows : p.N; }\n"

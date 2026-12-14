@@ -186,18 +186,28 @@ def _patch_fold64(body):
                 "#endif\n")
     body = _sub(body, "    if constexpr (TMN_K1_FOLD != 0) {                   // masked / invalid rows",
                 "    if constexpr (TMN_K1_FOLD != 0 || TMN_K1_FOLD64 != 0) {   // masked / invalid rows")
-    old = ("        float vA0 = math::gate(ac[4 * q + 0], ac[4 * (q + 4) + 0], mA), vA1 = math::gate(ac[4 * q + 1], ac[4 * (q + 4) + 1], mA);   // sigmoid(g) p m, fp32\n"
-           "        float vB0 = math::gate(ac[4 * q + 2], ac[4 * (q + 4) + 2], mB), vB1 = math::gate(ac[4 * q + 3], ac[4 * (q + 4) + 3], mB);\n"
+    # The gate lines now sit in the `else` of the BIAS `if constexpr`, so the fold replaces that branch
+    # and closes it itself; the biased branch is unreachable here (the static_assert below).
+    old = ("        vA0 = math::gate(ac[4 * q + 0], ac[4 * (q + 4) + 0], mA); vA1 = math::gate(ac[4 * q + 1], ac[4 * (q + 4) + 1], mA);   // sigmoid(g) p m, fp32\n"
+           "        vB0 = math::gate(ac[4 * q + 2], ac[4 * (q + 4) + 2], mB); vB1 = math::gate(ac[4 * q + 3], ac[4 * (q + 4) + 3], mB);\n"
+           "        }\n"
            "        if ((TMN_K1_DIAG & 2) != 0) { vA0 = ac[4 * q]; vA1 = ac[4 * q + 1]; vB0 = ac[4 * q + 2]; vB1 = ac[4 * q + 3]; }\n"
            "        if (TMN_K1_NO_VSEL == 0) {")
     new = ("#if TMN_K1_FOLD64\n"
-           "        float vA0 = __fmaf_rn(math::tanh_approx(ac[4 * q + 0]), ac[4 * (q + 4) + 0], ac[4 * (q + 4) + 0]);\n"
-           "        float vA1 = __fmaf_rn(math::tanh_approx(ac[4 * q + 1]), ac[4 * (q + 4) + 1], ac[4 * (q + 4) + 1]);\n"
-           "        float vB0 = __fmaf_rn(math::tanh_approx(ac[4 * q + 2]), ac[4 * (q + 4) + 2], ac[4 * (q + 4) + 2]);\n"
-           "        float vB1 = __fmaf_rn(math::tanh_approx(ac[4 * q + 3]), ac[4 * (q + 4) + 3], ac[4 * (q + 4) + 3]);\n"
+           "        vA0 = __fmaf_rn(math::tanh_approx(ac[4 * q + 0]), ac[4 * (q + 4) + 0], ac[4 * (q + 4) + 0]);\n"
+           "        vA1 = __fmaf_rn(math::tanh_approx(ac[4 * q + 1]), ac[4 * (q + 4) + 1], ac[4 * (q + 4) + 1]);\n"
+           "        vB0 = __fmaf_rn(math::tanh_approx(ac[4 * q + 2]), ac[4 * (q + 4) + 2], ac[4 * (q + 4) + 2]);\n"
+           "        vB1 = __fmaf_rn(math::tanh_approx(ac[4 * q + 3]), ac[4 * (q + 4) + 3], ac[4 * (q + 4) + 3]);\n"
+           "        }\n"
            "        if (false) {\n"
            "#else\n" + old + "\n#endif\n")
-    return _sub(body, old, new)
+    body = _sub(body, old, new)
+    # Halving the affine halves both preactivations, which a projection bias added at full scale would not follow.
+    return _sub(body, "      uint32_t pk[4][2];\n",
+                "      uint32_t pk[4][2];\n"
+                "#if TMN_K1_FOLD64\n"
+                "      static_assert(!BIAS, \"FOLD64 halves the LayerNorm affine and cannot carry the projection biases\");\n"
+                "#endif\n")
 
 
 def _patch(source):
