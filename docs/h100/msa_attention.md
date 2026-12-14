@@ -342,6 +342,54 @@ shared remainder -- LayerNorm, the four projections, the gate, the residual, ide
 cost would still cost 1.072 against `triton`'s 1.381, i.e. **at most 1.29x**, and 1.05x needs `col_fwd` at 243 us against Triton's 309 --
 21 % faster than the Triton kernel now that both issue the same instruction over the same tile with the same pipeline.
 
+#### The backward ports (`col_dq_wg`, `col_dkv_wg`), job 81062
+
+The same decode, applied to the other two kernels. All seven GEMMs of the backward are `m64n32k16` at head width 32 with the 32-wide
+streamed tile the sweeps already picked, so n = 32 is not a restriction the port introduces:
+
+| kernel | GEMMs | A | B | contraction |
+|---|---|---|---|---|
+| `col_dq_wg` | `S = Q K^T`, `dP = dO V^T` | descriptor | descriptor | channels, `trans` 0, k-step +2 |
+| | `dQ += dS K` | registers | descriptor | keys, `trans_b` 1, k-step +64 |
+| `col_dkv_wg` | `S^T = K Q^T`, `dP^T = V dO^T` | descriptor | descriptor | channels, `trans` 0, k-step +2 |
+| | `dV += P^T dO`, `dK += dS^T Q` | registers | descriptor | queries, `trans_b` 1, k-step +64 |
+
+What the port is for shows up in the register counts, off `cuobjdump -res-usage` of the real build (`COL_OCC` 4, nothing spilling
+anywhere). `mma.sync` has to stage its A operand through `ldmatrix`; a descriptor does not:
+
+| kernel | `mma.sync` | wgmma | CTAs an SM (65536 / (128 x REG)) |
+|---|---|---|---|
+| `col_fwd` | 123 | 117 | 4 -> 4 |
+| `col_dq` | 109 | **80** | 4 -> **6** |
+| `col_dkv` | 128 | **99** | 4 -> **5** |
+
+That is the residency `COL_OCC` could not buy by asking for it: at 6 the allocator could only reach 80 registers by spilling, and here
+80 is what the kernel actually needs.
+
+Correctness, against fp64 at the bf16 input-rounding floor, for `COL_WGMMA` 3 (fwd+dQ), 5 (fwd+dK/dV) and 7 (all three) -- every build
+agreeing with every other to four digits, which is what identical accumulation order over identical operands gives:
+
+| quantity | rms | x floor |
+|---|---|---|
+| core `o` / `dq` / `dk` / `dv` | 4.10e-04 / 5.03e-04 / 5.00e-04 / 4.23e-04 | 1.07 / 1.08 / 1.08 / 1.11 |
+| module forward, `d msa` | 1.697e-03 / 1.102e-03 | 1.00 / 1.00 |
+| worst module gradient (`d to_key.weight`) | 9.24e-05 | 2.10 |
+
+Then the gate's cells, `COL_WGMMA = 7`, against `triton` in the same run (CUDA graph, median with p10-p90):
+
+| MSA rows | mode | `triton` | `cuda` wgmma | ratio | `cuda` `mma.sync` (job 80990) |
+|---|---|---|---|---|---|
+| 128 | eval | 0.317 (0.316-0.319) | 0.319 (0.318-0.321) | 0.993x, overlap | 0.318 |
+| 128 | train | 1.115 (1.112-1.117) | 1.107 (1.104-1.110) | 1.007x | 1.112 |
+| 256 | eval | 0.656 (0.653-0.659) | 0.654 (0.651-0.656) | 1.003x, overlap | 0.662 |
+| 256 | train | 2.296 (2.294-2.300) | 2.250 (2.240-2.255) | 1.021x | 2.292 |
+| 512 | eval | 1.382 (1.381-1.391) | 1.360 (1.357-1.363) | 1.016x | 1.425 |
+| 512 | train | 4.388 (4.381-4.395) | **4.225** (4.201-4.233) | **1.039x** | 4.439 |
+
+214 us off the 512-row training step and 42 off the 256-row one. **Every cell FAILS the gate's 1.05x**, so `column.ENABLED` stays False.
+Five of the six are now at or ahead of `triton`, and what is missing is 46 us at 512 train, 63 at 256 train, 44 at 512 eval, and 17 at
+128 eval -- that last on a cell whose attention is a few tens of microseconds in total, which is the subject of the floor below.
+
 ### The extra-MSA stack's 8-wide heads, and why there is no 8-wide core
 
 The extra-MSA stack runs AlphaFold-Multimer's Evoformer config against `extra_msa_channel` 64 with `num_head` 8 -- **8 heads of 8** --
