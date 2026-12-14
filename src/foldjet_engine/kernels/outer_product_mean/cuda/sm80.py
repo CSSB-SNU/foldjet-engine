@@ -31,6 +31,13 @@ CH = 32  # d_hidden
 D_MSA = (64, 128, 256)
 D_PAIR = (128, 256, 384, 512)
 SPLITS = {128: 24, 256: 12, 384: 8, 512: 6}  # dWo: splits over rows of i (CTAs ~ 192 per card)
+#: Extra widths (Mol-1: d_msa 192, d_pair 448): A100 inference only, ``sm80/ops_x.cu`` (the shipped prologue / epilogue kernels at these
+#: template arguments); any pairing with the widths above
+X_MSA = (192,)
+X_PAIR = (448,)
+#: schedules of the extra widths (``ops_x.cu`` variants; ``None``: the measured choice in ``prologue`` / ``epilogue``)
+X_PROLOGUE_VARIANT: int | None = None
+X_EPILOGUE_VARIANT: int | None = None
 
 
 @functools.lru_cache(maxsize=1)
@@ -55,6 +62,34 @@ def ext():
         extra_ldflags=["-lcublasLt"],  # the searched explicit GEMM algorithms (opm_lt_gemm.cuh)
         verbose=False,
     )
+
+
+@functools.lru_cache(maxsize=1)
+def ext_x():
+    """The A100 extension of the extra widths (``sm80/ops_x.cu``), built on first use."""
+    ensure_cuda_home()
+    return load_extension(
+        name="opm_x_sm80",
+        sources=[str(_dir / "ops_x.cu")],
+        extra_include_paths=[str(_dir)],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-O3",
+            "-std=c++17",
+            "-lineinfo",
+            *gencodes("80"),
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
+def extra(d_msa: int, d_hidden: int, d_pair: int) -> bool:
+    """The shape needs the extra widths' extension (A100 inference only)."""
+    return d_hidden == CH and (d_msa in X_MSA or d_pair in X_PAIR) and d_msa in D_MSA + X_MSA and d_pair in D_PAIR + X_PAIR
 
 
 def lt_mm(a: torch.Tensor, b: torch.Tensor, trans_a: bool, trans_b: bool) -> torch.Tensor:
@@ -88,6 +123,24 @@ def prologue(
     a = m.new_empty((S, L * CH))
     b = m.new_empty((S, L * CH))
     stats = m.new_empty((S, L, 2), dtype=torch.float32) if save_stats else _none(m, torch.float32)
+    if m.shape[-1] in X_MSA:  # d_msa 192 (A100 inference): ops_x.cu
+        assert not save_stats, "the extra OuterProductMean widths are inference only"
+        v = X_PROLOGUE_VARIANT if X_PROLOGUE_VARIANT is not None else 0
+        ext_x().prologue_x(
+            m,
+            _none(m, torch.uint8) if mask is None else mask,
+            lnw,
+            lnb,
+            wl,
+            wr,
+            a,
+            b,
+            eps,
+            v,
+            _none(m, torch.float32) if bl is None else bl,
+            _none(m, torch.float32) if br is None else br,
+        )
+        return a, b, stats
     if variant is None:
         variant = 0  # schedule experiments (tile buffers); 0 is the shipped one
     ext().prologue(
@@ -124,6 +177,22 @@ def epilogue(
     The pair divisor is ``max(n, dmin) + doff`` (``opm_train.divisor_params``)."""
     length = o.shape[0] // CH
     out = o.new_empty((length, length, wo.shape[0]))
+    if wo.shape[0] in X_PAIR:  # d_pair 448 (A100 inference): ops_x.cu
+        v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else 0
+        ext_x().epilogue_x(
+            o,
+            _none(o, torch.float32) if norm is None else norm,
+            norm_const,
+            wo,
+            bias,
+            _none(o, torch.bfloat16) if residual is None else residual,
+            out,
+            int(norm_first),
+            v,
+            float(dmin),
+            float(doff),
+        )
+        return out
     if variant is None:
         # schedule experiments (ring depth / CTAs per SM); 0 is the shipped one.  The RTX 5090 at d_pair 256 from L 512: the wide CTA (16
         # warps,

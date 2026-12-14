@@ -465,10 +465,14 @@ class Transition(BackendModule, MasterWeights):
             if not fused_wide_sm80.f32_available(x, wa, ws):
                 return "the sm_80 Transition extension failed to build"
             return None
+        if x.shape[-1] in fused_wide_sm80.XWIDTHS and torch.is_grad_enabled() and (
+            x.requires_grad or any(p.requires_grad for p in self.parameters())
+        ):
+            return f"d_hidden {self.d_hidden} with a gradient: the sm_80 extra widths {fused_wide_sm80.XWIDTHS} are inference only"
         if not fused_wide_sm80.supported(x, wa, ws):
             return (
                 f"d_hidden {self.d_hidden}, hidden {wa.shape[0]}: no sm_80 build takes it (D in {fused_wide_sm80.WIDTHS}, hidden a "
-                "multiple of 64)"
+                f"multiple of 64; A100 inference also D in {fused_wide_sm80.XWIDTHS})"
             )
         if fused_wide_sm80.route(x, wa, ws) is None:
             return "the sm_80 Transition extension failed to build"

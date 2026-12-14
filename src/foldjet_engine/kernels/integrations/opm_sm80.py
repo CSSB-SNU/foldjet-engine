@@ -48,6 +48,17 @@ def _loads() -> bool:
     return True
 
 
+@torch.compiler.assume_constant_result
+def _loads_x() -> bool:
+    """Builds (first call) or loads the extra widths' A100 extension (``ops_x.cu``); a failure raises ``_nvcc.KernelBuildError``."""
+    try:
+        _sm80().ext_x()
+    except Exception as exc:  # a build / load failure is an error, never a fallback
+        build_failed("sm_80 OuterProductMean extra widths", exc)
+        return False
+    return True
+
+
 def _sm80():
     from foldjet_engine.kernels.outer_product_mean.cuda import sm80
 
@@ -70,7 +81,14 @@ def refusal(
         return "the interchain mask: no sm_80 build"
     ch, d_msa = module.to_left.weight.shape
     cz = module.to_out.weight.shape[0]
-    if (
+    extra = _sm80().extra(d_msa, ch, cz)
+    if extra and module.ln_msa.weight is not None and module.ln_msa.bias is not None and module.to_out.weight.shape[1] == ch * ch:
+        # the extra widths (d_msa 192 / d_pair 448): the A100 inference forward only
+        if _card.sm120():
+            return f"d_msa {d_msa}, d_pair {cz}: the extra sm_80 widths are A100 builds (not the RTX 5090)"
+        if torch.is_grad_enabled():
+            return f"d_msa {d_msa}, d_pair {cz} with a gradient: the extra sm_80 widths (d_msa {_sm80().X_MSA}, d_pair {_sm80().X_PAIR}) are inference only"
+    elif (
         module.ln_msa.weight is None
         or module.ln_msa.bias is None
         or not _sm80().supported(d_msa, ch, cz)
@@ -91,6 +109,8 @@ def refusal(
         return "mask must be a bool [1, S, L] mask"
     if not _loads():
         return "the sm_80 OuterProductMean extension failed to build"
+    if extra and not _loads_x():
+        return "the sm_80 OuterProductMean extra-widths extension failed to build"
     return None
 
 

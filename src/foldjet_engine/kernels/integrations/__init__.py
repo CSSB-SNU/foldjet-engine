@@ -175,7 +175,17 @@ def _prebuild_sm80():
         and plain(_kv(r["options"]))
         and opm.supported(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
     ]
-    if opm_rows:
+    # the extra widths (d_msa 192 / d_pair 448, eval): ops_x.cu beside the shipped extension (its products, mask counts)
+    opm_x = any(
+        r["dtype"] in ("bfloat16", "master")
+        and r["mode"] == "eval"
+        and plain(_kv(r["options"]))
+        and opm.extra(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
+        for r in family_rows("outer_product_mean")
+    )
+    if opm_x:
+        yield opm.ext_x
+    if opm_rows or opm_x:
         yield opm.ext
         from foldjet_engine.kernels.outer_product_mean.cuda import ogemm_sm80
 
