@@ -258,6 +258,16 @@ def _h100(cells):
         yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d))
         if any(n % 128 for n in m.lengths):  # (the port's token-flat tiles: L % 128 == 0)
             yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()))
+    # ... and their training: the forward's direct K1 (as inference), the TMA-saving K3 (k3d384_tmasave.cu, last column block narrower), the backward K1
+    # (k1wb) and the odd-width gate / LN_in / apply unit
+    for c, m in train:
+        if c.d not in BS.INFER_WIDTHS or c.bidir or c.ch != c.d:
+            continue
+        d = c.d
+        yield _call(h100_b200style_direct._kernel, d, d, BS._config(d, direct=True))
+        yield _call(h100_b200style_d384_tmasave.output_kernel, d, d, BS._output_config(d))
+        yield _call(BS._front_kernel, d, d, True, BS._config(d, True))
+        yield _call(h100_b200style_aux._unit, h100_b200style_aux.ODD_WIDTHS)
 
     # the opt-in FP8-plane route (docs/fp8.md, h100_b200style_fp8; hidden = pair at a width of ``WIDTHS``, one direction or both, bf16): per
     # width the FP8-plane K1 of one direction (TMN_K1_F8; the ``F8_CFG`` tile: D128, D64 / D384 n64 blocks; else the direct K1's tile of the
@@ -334,8 +344,8 @@ def _sm80(cells):
         calls[sm80_wide._ext] = None
         if c.d == 512 and "train" in c.modes:
             calls[sm80_wide512._ext] = None
-        if c.d in sm80_wide.ODD_WIDTHS and c.ch == c.d and not c.bidir and "eval" in c.modes:
-            calls[sm80_wide._ext_odd] = None   # the statistics kernels at 320 / 448 (wide_stats_odd.cu)
+        if c.d in sm80_wide.ODD_WIDTHS and c.ch == c.d and not c.bidir:
+            calls[sm80_wide._ext_odd] = None   # the row kernels at 320 / 448 (wide_stats_odd.cu: LN statistics, gate / LN_in / apply backward)
     if any("eval" in c.modes for c in cells):  # the bounded contraction of the inference paths (_bounded.CELLS)
         from . import _bounded
 

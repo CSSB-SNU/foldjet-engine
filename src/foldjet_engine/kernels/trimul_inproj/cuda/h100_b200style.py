@@ -175,7 +175,7 @@ def _config(d, backward=False, n=None, direct=False, h=None):
         return (6, 32, 8, 2, 1)  # the packaged D128 K1 tile (192-token CTA, three consumer warpgroups), inference only
     if d == 64 and not backward:  # inference only: 192-token CTAs (6, 32) up to L1536, (3, 64) beyond (as the packaged D64 K1)
         return K1_TILE_64 if n is None or n <= 1536 else K1_TILE_64_LONG
-    return {256: (2, 64, 4, 4, 1), 384: (2, 64, 2, 6, 1), 512: (2, 64, 4, 2, 1)}[d]
+    return {256: (2, 64, 4, 4, 1), 384: (2, 64, 2, 6, 1), 512: (2, 64, 4, 2, 1), **K1_BWD_INFER}[d]
 
 
 def _output_config(d):
@@ -205,6 +205,8 @@ K1_DIRECT_INFER = {
 #: The static K3 tile at the inference-only widths, D -> (BN, stages): the last column block is D - (NCB - 1) BN wide
 #: (``h100_b200style_static.output_kernel``)
 K3_INFER = {448: (256, 3), 320: (192, 4)}
+#: The backward K1 (k1wb: dplane epilogue, no normalised-input emission; ``ln_apply`` writes xn) at the inference-only widths' training
+K1_BWD_INFER = {448: (2, 64, 10, 1, 1), 320: (2, 64, 2, 5, 1)}
 #: Inference K3 weight-ring depth (k3.cu WSTAGES: the weight chunks in a ring of their own beside the operand ring) by width; 0 = one ring
 K3_WSTAGES = {256: 3}
 
@@ -393,7 +395,13 @@ def _output_kernel_standard(d, h, cfg):
         "-DMW_MINB=1",
         "-DMW_K1_STREAM=1",
     ]
-    kernel = T.load_unit(str(T.compile(R / "k3.cu", flags)), "b200style_k3").kernel("mw_b200style_k3")
+    if d % bn:   # the inference-only widths' training forward: the last column block narrower (static.narrow_last_block)
+        from .h100_b200style_static import narrow_last_block
+
+        text = narrow_last_block((R / "k3.cu").read_text(), d, bn)
+        kernel = T.load_unit(str(T.compile_text(text, flags)), "b200style_k3").kernel("mw_b200style_k3")
+    else:
+        kernel = T.load_unit(str(T.compile(R / "k3.cu", flags)), "b200style_k3").kernel("mw_b200style_k3")
     smem = BI._k3_smem(d, bn, stages)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
@@ -406,7 +414,7 @@ def _output_kernel(d, h, cfg, save=False):
         else:
             from .h100_b200style_reorder import output_kernel
         return output_kernel(d, h, cfg)
-    if d == 384 and save:
+    if (d == 384 or d in INFER_WIDTHS) and save:   # (the inference-only widths: the last column block narrower)
         from .h100_b200style_d384_tmasave import output_kernel
 
         return output_kernel(d, h, cfg)
@@ -618,7 +626,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             from .h100_b200style_mskip import plan as skip_plan
 
             plan = skip_plan(mask)
-        if not save and mask.numel() == 0 and d in (256, 384, *INFER_WIDTHS):
+        if mask.numel() == 0 and (d in INFER_WIDTHS or (not save and d in (256, 384))):
             # no mask at inference: the direct K1 on an all-true token mask (L bytes) instead of packing the weights and building and
             # reading a bf16 [L, L] pair mask (same products: every mask factor is 1). No-mask calls vs Anthropic: D384 L128 1.07 -> 0.84x,
             # D256 L384 1.01 -> 0.97x
@@ -695,7 +703,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     I._map(pv, [64, 64], [d, m], [d * 2]),
                     I._map(gv, [64, 64], [d, m], [d * 2]),
                 ]
-                if save and d in (256, 384, 512) and not pipe   # (k3pipe stores P / G from registers: no maps)
+                if save and d in (256, 384, 512, *INFER_WIDTHS) and not pipe   # (k3pipe stores P / G from registers: no maps)
                 else []
             ),
             vec,
@@ -972,7 +980,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or x.ndim != 4
         or bsz < 1
         or x.shape[1] != x.shape[2]
-        or (x.shape[-1] not in WIDTHS and not rowpad and not (x.shape[-1] in INFER_WIDTHS and not torch.is_grad_enabled()))
+        or (x.shape[-1] not in WIDTHS and not rowpad and x.shape[-1] not in INFER_WIDTHS)
         or ((x.shape[1] % 128 or x.shape[1] < 128) and not rowpad)
         or not x.is_contiguous()
         or direction not in (0, 1, 2)
