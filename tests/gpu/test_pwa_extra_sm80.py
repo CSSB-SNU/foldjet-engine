@@ -1,7 +1,6 @@
-"""A100 ``pwa_extra_sm80`` (inference only): OpenDDE-v2 (d_msa 128, d_pair 512, 8 x 8) and Mol-1 (d_msa 192, d_pair 448, 8 x 8). The cuda
-backend must serve them under no_grad and match the float64 module math as closely as the ``pytorch`` backend does (the engine accuracy
-standard, not bit-identity); a length that is not a multiple of 16, masked keys and an S that is not a multiple of 64 are covered. Grad and
-the live row dropout are refused."""
+"""A100 ``pwa_extra_sm80``: OpenDDE-v2 (d_msa 128, d_pair 512, 8 x 8) and Mol-1 (d_msa 192, d_pair 448, 8 x 8), inference and training. The
+cuda backend must match the float64 module math as closely as the ``pytorch`` backend does (the engine accuracy standard, not bit-identity):
+the output (a length that is not a multiple of 16, masked keys, an S that is not a multiple of 64) and every gradient of the training path."""
 
 import copy
 import gc
@@ -75,11 +74,28 @@ def test_extra_widths_match_f64(d_msa, d_pair, d_hidden, length, depth, masked):
 
 @pytest.mark.skipif(_card() != (8, 0), reason="A100")
 @pytest.mark.parametrize(("d_msa", "d_pair", "d_hidden"), WIDTHS)
-def test_extra_widths_inference_only(d_msa, d_pair, d_hidden):
-    base, inp = _setup(d_msa, d_pair, d_hidden, 64, 8)
-    kern = copy.deepcopy(base).set_backend("cuda")
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        assert "inference only" in (kern.unsupported(**inp) or "")  # grad recording
-        kern.train()
-        with torch.no_grad():
-            assert "inference only" in (kern.unsupported(**inp) or "")  # the live row dropout
+@pytest.mark.parametrize(("length", "depth"), [(200, 37), (256, 64)])
+def test_extra_widths_grads_match_f64(d_msa, d_pair, d_hidden, length, depth):
+    """Every gradient (msa, pair, the seven parameters) of the training path against the float64 module, as close as pytorch's."""
+    base, inp = _setup(d_msa, d_pair, d_hidden, length, depth)
+    inp["mask"] = inp["mask"].clone()
+    inp["mask"][:, length - length // 8 :] = False
+    gout = torch.randn(inp["msa"].shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1))
+    ref = copy.deepcopy(base).double()
+    m64, z64 = inp["msa"].double().requires_grad_(), inp["pair"].double().requires_grad_()
+    (ref(m64, z64, inp["mask"]) * gout.double()).sum().backward()
+    gold = [m64.grad, z64.grad, *[p.grad for p in ref.parameters()]]
+    errs = {}
+    for be in ("cuda", "pytorch"):
+        mod = copy.deepcopy(base).set_backend(be)
+        m, z = inp["msa"].clone().requires_grad_(), inp["pair"].clone().requires_grad_()
+        if be == "cuda":
+            assert mod.unsupported(m, z, inp["mask"]) is None
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = mod(m, z, inp["mask"])
+        (out.float() * gout).sum().backward()
+        errs[be] = [_errs(g.float(), g0) for g, g0 in zip([m.grad, z.grad, *[p.grad for p in mod.parameters()]], gold, strict=True)]
+    for (mx, rms), (mx_ref, rms_ref) in zip(errs["cuda"], errs["pytorch"], strict=True):
+        # max: one bf16 element of dz (the pair LayerNorm backward) reaches 2.2e-2 at 128 / 512, L 200 (pytorch 1.0e-2; pytorch itself 1.7e-2
+        # at 128 / 384 and 192 / 448); rms below pytorch's everywhere
+        assert mx <= max(1.5 * mx_ref, 3e-2) and rms <= max(1.25 * rms_ref, 1e-2), (errs["cuda"], errs["pytorch"])
