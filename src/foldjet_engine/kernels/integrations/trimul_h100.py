@@ -1002,11 +1002,11 @@ def af2_serves_inference(module, pair: torch.Tensor) -> bool:
     return _serves_inference_one(module, _one_chunk(module, pair, True), bidirectional=False)
 
 
-def af2_update_inference(module, pair, mask):
+def af2_update_inference(module, pair, mask, residual=True):
     """``update_inference`` for the biased single direction: the packaged K1 / K3 with the four bias vectors appended to the weight
     list (``h100_inference._run_inference`` reads positions 10..13)."""
     from foldjet_engine.kernels.trimul_inproj.cuda._h100_pack import cast_weights
-    from foldjet_engine.kernels.trimul_inproj.cuda.h100_inference import inference
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_inference import inference, inference_update
 
     chunk, _ = _plan(module, pair, True)
     if chunk < pair.shape[0]:
@@ -1014,7 +1014,7 @@ def af2_update_inference(module, pair, mask):
         start = 0
         for size in _split(pair.shape[0], chunk):
             stop = start + size
-            out[start:stop] = af2_update_inference(module, pair[start:stop], None if mask is None else mask[start:stop])
+            out[start:stop] = af2_update_inference(module, pair[start:stop], None if mask is None else mask[start:stop], residual)
             start = stop
         return out
     bsz, n = pair.shape[0], pair.shape[1]
@@ -1049,7 +1049,8 @@ def af2_update_inference(module, pair, mask):
         module.ln_out.bias.float().contiguous(),
         *af2_bias(module),
     ]
-    return inference(pair, weights, token, 1 if module.outgoing else 2, module.ln_pair.eps)
+    call = inference if residual else inference_update
+    return call(pair, weights, token, 1 if module.outgoing else 2, module.ln_pair.eps)
 
 
 def af2_serves_training(module, pair: torch.Tensor) -> bool:
@@ -1075,7 +1076,7 @@ def af2_training_pad_serves(module, pair: torch.Tensor) -> int | None:
     return lp if af2_serves_training(module, _PaddedShape(pair, lp)) else None
 
 
-def af2_update(module, pair, mask, dropscale):
+def af2_update(module, pair, mask, dropscale, residual=True):
     """The biased single-direction D128 training update (K1 + contraction + save-K3 forward; B1 + contractions + B7 backward), the four
     bias vectors as autograd leaves of their own."""
     chunk, _ = _plan(module, pair, False)
@@ -1090,6 +1091,7 @@ def af2_update(module, pair, mask, dropscale):
                     pair[start:stop],
                     None if mask is None else mask[start:stop],
                     None if dropscale is None else dropscale[start:stop],
+                    residual,
                 )
             )
             start = stop
@@ -1120,7 +1122,7 @@ def af2_update(module, pair, mask, dropscale):
     from foldjet_engine.kernels.trimul_inproj.cuda._h100_runtime import preserved_d64_context
 
     with preserved_d64_context(_selected_d64_training(module, pair)):
-        out = _af2_single(module, pair, pair_mask, scale)
+        out = _af2_single(module, pair, pair_mask, scale, residual)
     if (
         _native_buckets_enabled(pair)
         or _selected_native_training(module, pair)
@@ -1133,7 +1135,7 @@ def af2_update(module, pair, mask, dropscale):
     return out
 
 
-def _af2_single(module, pair, pair_mask, scale):
+def _af2_single(module, pair, pair_mask, scale, residual=True):
     if pair.shape[-1] == 64:
         from foldjet_engine.kernels.trimul_inproj.cuda.h100_uni_d64_b200gate import single_trimul_af2
     else:
@@ -1160,10 +1162,11 @@ def _af2_single(module, pair, pair_mask, scale):
         module.to_out.bias,
         pair_mask,
         scale,
+        residual=residual,
     )
 
 
-def af2_update_padded(module, pair, mask, dropscale, lp: int):
+def af2_update_padded(module, pair, mask, dropscale, lp: int, residual=True):
     """``af2_update`` at the padded length ``lp``, the padded tokens masked out and the padded rows / columns cut off -- exactly as
     ``update_padded`` does for the bias-free call, and exact for the real block for the same reasons."""
     import torch.nn.functional as F
@@ -1173,12 +1176,15 @@ def af2_update_padded(module, pair, mask, dropscale, lp: int):
     keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
     keep[:, :length] = True if mask is None else mask
     ds = None if dropscale is None else F.pad(dropscale, (0, 0, 0, lp - length))
-    return af2_update(module, x, keep, ds)[:, :length, :length].contiguous()
+    return af2_update(module, x, keep, ds, residual)[:, :length, :length].contiguous()
 
 
-def af2_route(module, pair, mask, dropout_p):
+def af2_route(module, pair, mask, dropout_p, residual=True):
     """``("infer" | "train", None)`` for ``TriangleMultiplicationAF2``'s cuda backend, else ``(None, reason)``. The biased kernels are
-    H100 sm_90a, bf16, d_pair = d_hidden = 128."""
+    H100 sm_90a, bf16, d_pair = d_hidden = 128 or 64.
+
+    ``residual=False`` asks for the block's UPDATE instead of ``pair + update``: the same routes, through the ``_c1u`` members
+    (K3's ``_u`` for inference, the save-K3's for the training forward, B7's / B2's for ``dx``)."""
     if not pair.is_cuda:
         return None, "the kernels run on CUDA tensors only"
     if torch.cuda.get_device_capability(pair.device) != (9, 0):
@@ -1210,18 +1216,19 @@ def af2_route(module, pair, mask, dropout_p):
     )
 
 
-def af2_forward(module, pair, mask, dropout_p):
-    """``TriangleMultiplicationAF2._forward_cuda``: the residual output, through the route ``af2_route`` chose."""
-    route, why = af2_route(module, pair, mask, dropout_p)
+def af2_forward(module, pair, mask, dropout_p, residual=True):
+    """``TriangleMultiplicationAF2._forward_cuda``: the residual output -- or, with ``residual=False``, the block's UPDATE alone --
+    through the route ``af2_route`` chose."""
+    route, why = af2_route(module, pair, mask, dropout_p, residual)
     if route is None:
         raise ValueError(why)
     if route == "infer":
-        return af2_update_inference(module, pair, mask)
+        return af2_update_inference(module, pair, mask, residual)
     dropout_p = module.p_drop if dropout_p is None else dropout_p
     scale = dropout_scale(pair, dropout_p) if dropout_p and dropout_p > 0.0 and module.training else None
     if route == "train_padded":
-        return af2_update_padded(module, pair, mask, scale, af2_training_pad_serves(module, pair))
-    return af2_update(module, pair, mask, scale)
+        return af2_update_padded(module, pair, mask, scale, af2_training_pad_serves(module, pair), residual)
+    return af2_update(module, pair, mask, scale, residual)
 
 
 def dropout_scale(pair: torch.Tensor, p: float) -> torch.Tensor:

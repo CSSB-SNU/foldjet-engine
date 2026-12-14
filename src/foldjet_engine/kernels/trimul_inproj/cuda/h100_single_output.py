@@ -31,10 +31,13 @@ def build(debug=False, master=False, extra=()):
     u = T.load_unit(str(path), "single_output")
     # the _c1 members are AlphaFold 2's: the gating-linear / output-projection constants on the recomputed preactivations and the two
     # column sums their gradients are (``PART_BIAS`` = a longer per-CTA partial, so the reduction has its own member too)
-    ks = {name: u.kernel("single_" + name) for name in ("output", "b1", "reduce", "output_c1", "b1_c1", "reduce_c1")}
+    ks = {
+        name: u.kernel("single_" + name)
+        for name in ("output", "b1", "reduce", "output_c1", "b1_c1", "reduce_c1", "output_c1u")
+    }
     for name in ("output", "b1"):
         ks[name].set_max_dynamic_smem(SMEM)
-    for name in ("output_c1", "b1_c1"):
+    for name in ("output_c1", "b1_c1", "output_c1u"):
         ks[name].set_max_dynamic_smem(SMEM_BIAS)
     return ks, path
 
@@ -45,12 +48,13 @@ PARTIAL, PARTIAL_BIAS = 33024, 33280
 
 
 class Plan:
-    def __init__(self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False, bias=None):
+    def __init__(self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False, bias=None, residual=True):
         """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants; the kernel adds them to the recomputed
         preactivations and reduces their gradients' column sums into ``dbias_og`` / ``dbias_o``."""
         self.ks, self.path = build(debug, master)
         self.count = count
         self.bias = bias
+        self.residual = residual
         n = x.shape[1]
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the kernels read row s n + j of ds [B n, 128])
         self.y = torch.empty_like(x)
@@ -103,7 +107,11 @@ class Plan:
         self.inputs = (x, xn, tri, wp, wg, gamma, beta, ds, dy)
 
     def _n(self, name):
-        return name + "_c1" if self.bias is not None else name
+        if self.bias is None:
+            return name
+        # ``residual=False`` (AlphaFold 2): only the forward output kernel differs -- it writes the UPDATE, with no residual read
+        # and no residual add.  B1 and the reduction are the same members either way.
+        return name + ("_c1u" if name == "output" and not self.residual else "_c1")
 
     def forward(self):
         smem = SMEM if self.bias is None else SMEM_BIAS
@@ -121,7 +129,7 @@ class Plan:
 
 
 @T.device_cache
-def k3_build(cfg=(2, 64, 4, 1), bias=False):
+def k3_build(cfg=(2, 64, 4, 1), bias=False, residual=True):
     bi, bj, slots, acc = cfg
     defs = dict(
         MW_HIDDEN=128,
@@ -152,20 +160,21 @@ def k3_build(cfg=(2, 64, 4, 1), bias=False):
         "-I" + str(T.ANTHROPIC_V5),
     ] + ["-D%s=%s" % v for v in defs.items()]
     path = T.compile(T.SOURCES / "output/save_k3.cu", flags)
-    k = T.load_unit(str(path), "single_k3").kernel("save_k3_c1" if bias else "save_k3")
+    # residual=False (AlphaFold 2): the UPD member writes the UPDATE, so it is rounded once to its own magnitude
+    k = T.load_unit(str(path), "single_k3").kernel(("save_k3_c1u" if not residual else "save_k3_c1") if bias else "save_k3")
     smem = bi * bj * 128 * 4 + slots * 128 * 64 + 16384 + 8 * 256 + ((6 + 2 * slots) * 8 + 127) // 128 * 128
     k.set_max_dynamic_smem(smem)
     return k, smem
 
 
 class Output:
-    def __init__(self, x, tri, wp, wg, gi, bi, go, bo, ds, cfg=(2, 64, 4, 1), bias=None):
+    def __init__(self, x, tri, wp, wg, gi, bi, go, bo, ds, cfg=(2, 64, 4, 1), bias=None, residual=True):
         """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants on the fp32 accumulators."""
         U = T._launch_module()
         n = x.shape[1]
         rows = x.shape[0] * n  # batched samples: the B samples stacked along the slow token axis (B = 1: rows = n)
         m = rows * n
-        self.k, self.smem = k3_build(cfg, bias is not None)
+        self.k, self.smem = k3_build(cfg, bias is not None, residual)
         self.y = T.take_output(x)
         tm = lambda t, box, dims, strides: U.tensor_map(t, box, dims=dims, strides_bytes=strides, swizzle="128B", l2="128B")
         bi0, bj, _, _ = cfg

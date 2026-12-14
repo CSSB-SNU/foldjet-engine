@@ -462,8 +462,9 @@ DEVI int unperm(int r) { return ((r >> 4) & 1) * 32 + (r >> 5) * 16 + (r & 15); 
 #else
 #define UNI_B2W uni64_b2w_b7gate
 #endif
-// AF2BIAS: AlphaFold 2's four front constants.  A separate instantiation, never a runtime flag.
-template <bool AF2BIAS>
+// AF2BIAS: AlphaFold 2's four front constants.  NORES: the module returned the UPDATE (``residual=False``), so dx drops the identity
+// term -- the caller owns the residual and its cotangent.  Separate instantiations, never runtime flags.
+template <bool AF2BIAS, bool NORES = false>
 DEVI void b2_body(const B2Params& P) {
   using namespace b2;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -700,7 +701,10 @@ DEVI void b2_body(const B2Params& P) {
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
           const int i = 2 * j + e;
-          o[e] = fmaf(rs, fmaf(d[i], e ? g2.y : g2.x, -fmaf(xh[i], s2, s1)), e ? hi(dyv) : lo(dyv));
+          // NORES (residual=False): the caller owns the residual, so the module's output is the UPDATE and dx is the update's own
+          // gradient -- the identity term (+ dy, the fma's addend) belongs to the caller's add, not here.
+          const float ln_ = fmaf(d[i], e ? g2.y : g2.x, -fmaf(xh[i], s2, s1));
+          o[e] = NORES ? __fmul_rn(rs, ln_) : fmaf(rs, ln_, e ? hi(dyv) : lo(dyv));
         }
         sts32(s + XS + off, pack(o[0], o[1]));
       }
@@ -834,7 +838,11 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
 // AlphaFold 2 (_c1): the front constants on the recomputed preactivations, and their column sums as the four bias gradients.
 #define UNI_B2W_C1_(N) N##_c1
 #define UNI_B2W_C1(N) UNI_B2W_C1_(N)
+#define UNI_B2W_C1U_(N) N##_c1u
+#define UNI_B2W_C1U(N) UNI_B2W_C1U_(N)
 extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W_C1(UNI_B2W)(const __grid_constant__ B2Params P) { b2_body<true>(P); }
+// AlphaFold 2, update only (_c1u): dx without the identity term, for a caller that owns the residual.
+extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W_C1U(UNI_B2W)(const __grid_constant__ B2Params P) { b2_body<true, true>(P); }
 
 // =====================================================================================================================
 // Partial reduction (fixed order).  Outputs: [0, 16384) dW1 packed rows -> dWl / dWlg / dWr / dWrg; [16384, 16512)

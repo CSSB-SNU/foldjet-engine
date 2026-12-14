@@ -423,6 +423,17 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   existing ``dpsum`` / ``dglsum`` column sums ARE the two output bias gradients; B2 stages the front's four permuted and gate-halved
   with W1 and reduces their column sums with one extra ``m64n8k16`` per weight block against a resident ones tile, past
   ``b2::SMEM``. B = 1 (the preparation builds the fp32 pair mask from one sample). No bias-free kernel of either width changes.
+- **3** (2026-12-14, trimul-update-only): ``forward(..., residual=False)`` returns the block's UPDATE instead of
+  ``pair + update``, on both backends. The pair is a residual stream and ``bf16(pair + update)`` resolves the update only to
+  ``ulp(|pair|)``; over 48 evoformer blocks that costs the design gradient its direction (cosine 0.998 -> 0.837 against JAX, control
+  0.988). The update leaves K3's own fp32 accumulator with the output bias on it, rounded once to its own magnitude. Update-only
+  members of the same cubins: ``tmn_k3_..._c1_u`` (inference, both widths, the existing ``UPD`` parameter), ``save_k3_c1u`` (both
+  training forwards -- ``NORESID``, not ``UPD``: the save-K3's bulk-store training epilogue asserts ``!UPD``, so only the residual
+  READ is dropped and the staged ``zr`` stays zero) and, for ``dx`` without the identity term, ``b7_joint_c1u`` (D128) /
+  ``uni64_b2w_*_c1u`` (D64). Every parameter gradient is ``torch.equal`` either way; ``residual=True`` runs the same members it ran
+  at 2, proved by a SASS diff of every touched compilation unit against HEAD (``af2engine/scripts/r10_sass.py``), so no existing
+  cell moves. The update-only K3 lookup refuses loudly rather than falling back to the residual form
+  (``k3(..., require_update=True)``).
 
 ## TriangleMultiplicationRF3
 

@@ -132,3 +132,74 @@ def test_zero_bias_reproduces_the_bias_free_kernels_bit_for_bit(outgoing: bool, 
     assert torch.equal(a_y, b_y)
     for name, a, b in zip(("dpair", *SHARED_NAMES), a_g[: 1 + len(SHARED_NAMES)], b_g, strict=True):
         assert torch.equal(a, b), name
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("length", [256, 215])
+@pytest.mark.parametrize("outgoing", [True, False])
+def test_residual_false_returns_the_update_and_leaves_every_parameter_gradient_alone(
+    outgoing: bool, length: int, width: int
+) -> None:
+    """``residual=False`` is the same block through the ``_c1u`` members: the output is the update (``pytorch`` says so exactly),
+    and the PARAMETER gradients are ``torch.equal`` either way -- only ``dx`` differs, by the identity term the caller now owns."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("needs an H100 (sm_90)")
+    names = SHARED_NAMES + BIAS_NAMES
+    g = torch.Generator(device="cpu").manual_seed(11)
+    pair = torch.randn(1, length, length, width, generator=g).cuda().bfloat16()
+    cot = (torch.randn(1, length, length, width, generator=g).cuda() * 0.1).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+
+    # the reference says what "the update" means, exactly: y = update + pair, in fp64
+    ref = _af2(outgoing, "pytorch", torch.float64, width)
+    with torch.no_grad():
+        y64 = ref(pair.double(), mask)
+        u64 = ref(pair.double(), mask, None, residual=False)
+    assert torch.equal(y64, u64 + pair.double())
+
+    cu = _af2(outgoing, "cuda", width=width)
+    for route_residual in (True, False):
+        route, why = trimul_h100.af2_route(cu, pair, mask, 0.0, route_residual)
+        assert route in ("train", "train_padded"), (route_residual, why)
+
+    d = dict(cu.named_parameters())
+    want = [d[n] for n in names]
+    x_r = pair.clone().requires_grad_(True)
+    y_r = cu(x_r, mask)
+    g_r = torch.autograd.grad(y_r, [x_r, *want], cot)
+    x_u = pair.clone().requires_grad_(True)
+    y_u = cu(x_u, mask, None, residual=False)
+    g_u = torch.autograd.grad(y_u, [x_u, *want], cot)
+
+    # the update is the update: it tracks the fp64 update, not the fp64 residual output
+    assert _rel(y_u, u64) < 0.05 and _rel(y_u, y64) > _rel(y_u, u64)
+    # every parameter gradient is the same number, bit for bit: the residual contributes to dx alone
+    for name, a, b in zip(names, g_r[1:], g_u[1:], strict=True):
+        assert torch.equal(a, b), name
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("carrier", [1.0, 64.0, 4096.0])
+def test_the_update_resolves_against_a_carrier_the_residual_form_quantises_away(width: int, carrier: float) -> None:
+    """The defect, as a test. The pair is a residual stream: a block that returns ``bf16(pair + update)`` resolves the update only
+    to ``ulp(|pair|)``, so a caller who recovers it as ``(pair + update) - pair`` loses it as the carrier grows. ``residual=False``
+    returns the update from K3's own fp32 accumulator, rounded once to the update's own magnitude. LayerNorm is scale-invariant, so
+    scaling the pair leaves the update itself where it was and moves only the carrier."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("needs an H100 (sm_90)")
+    length = 256
+    g = torch.Generator(device="cpu").manual_seed(13)
+    pair = (torch.randn(1, length, length, width, generator=g).cuda() * carrier).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+
+    with torch.no_grad():
+        gold = _af2(True, "pytorch", torch.float64, width)(pair.double(), mask, None, residual=False)
+        cu = _af2(True, "cuda", width=width)
+        direct = cu(pair, mask, None, residual=False)
+        recovered = cu(pair, mask).float() - pair.float()   # what a caller without the flag can do, in fp32
+
+    e_direct, e_recovered = _rel(direct, gold), _rel(recovered, gold)
+    # at carrier 1 the two are comparable (the carrier is the update's own size); the gap opens as the carrier grows
+    assert e_direct <= e_recovered * 1.05, (carrier, e_direct, e_recovered)
+    if carrier >= 64.0:
+        assert e_recovered > e_direct * 4.0, (carrier, e_direct, e_recovered, "the carrier should have quantised it away")

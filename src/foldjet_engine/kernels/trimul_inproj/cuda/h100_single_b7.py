@@ -12,7 +12,7 @@ BIAS_LDG = 0
 
 
 @T.device_cache
-def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters, bias=False, bias_ldg=0):
+def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters, bias=False, bias_ldg=0, nores=False):
     """The cubin of the joint B7 kernel for one configuration, its kernel handle (smem opt-in done) and the cooperative-launch occupancy
     check: once per process and configuration (the flags, the source and header hashing of ``T.compile`` and the occupancy query cost
     ~1 ms of host time per backward when repeated)."""
@@ -53,7 +53,7 @@ def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters
     ]
     out = T.compile(R / "joint.cu", flags)
     unit = T.load_unit(str(out), "joint")
-    k = unit.kernel("b7_joint_c1" if bias else "b7_joint")
+    k = unit.kernel(("b7_joint_c1u" if nores else "b7_joint_c1") if bias else "b7_joint")
     k.set_max_dynamic_smem(114688)
     assert clusters > 0 and (8 + consumers) % hwcluster == 0
     dd = unit.drv.d
@@ -87,6 +87,7 @@ class Plan:
         rings=12,
         bias=None,
         bias_ldg=None,
+        nores=False,
     ):
         """``bias`` (AlphaFold 2): the front's four constants as one [4 x 128] fp32 vector in the PACKED W1 row order (the same pack
         the weights take); the kernel adds each row's constant to the recomputed preactivation and reduces the gradients' column sums
@@ -112,6 +113,7 @@ class Plan:
             clusters,
             bias is not None,
             BIAS_LDG if bias_ldg is None else bias_ldg,   # ablation only: 0 in every served call
+            nores,   # AlphaFold 2 residual=False: dx without the identity term
         )
         x = d["x"]
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the pair mask is [B n, n])

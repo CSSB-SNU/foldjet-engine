@@ -205,6 +205,69 @@ the forward + backward. The constants cost 5.5-10.7 % of the forward and 12.3-17
 kernel of the same shape -- a larger share than at D128, because at D64 the kernels are small enough that a per-CTA prologue and
 B2's extra `m64n8k16` per block are a visible fraction.
 
+#### The update without the residual: `forward(..., residual=False)` and the `_c1u` members (2026-12-14)
+
+An AlphaFold 2 trunk's pair activations are a **residual stream**. A block that writes `bf16(pair + update)` resolves the update only
+to `ulp(|pair|)`, so over the 48 evoformer blocks a small update is quantised against a large carrier: wiring the engine's bf16 pair
+kernels into the PyTorch AlphaFold 2 port drops the design gradient `d(pLDDT)/d(sequence)` from cosine **0.99788 to 0.837** against
+the JAX reference, where JAX against itself at the other matmul precision is 0.98820. It is not the kernels -- each is at or below its
+own bf16 reference, and on the engine's `pytorch` backend the connected gradient is the port's to 12 digits -- it is the rounding of
+the sum.
+
+`TriangleMultiplicationAF2.forward(pair, mask, dropout_p, residual=False)` returns the **update** instead, so a caller can keep the
+stream in fp32 and add there. The update comes out of K3's own fp32 accumulator with the output bias on it, rounded **once, to its
+own magnitude**. The route is the same at every width and on every path; only the final member changes:
+
+| path | residual member | update-only member |
+|---|---|---|
+| inference, both widths | `tmn_k3_..._c1` (`TMN_K3C`) | `tmn_k3_..._c1_u` (`TMN_K3CU`): the existing `UPD` parameter of `k3_body` |
+| D128 training forward | `save_k3_c1` (`output/save_k3.cu`) | `save_k3_c1u` (`NORESID`) |
+| D64 training forward | `save_k3_c1` (`d64_train/save_k3_d64.cu`) | `save_k3_c1u` (`NORESID`) |
+| D128 backward `dx` | `b7_joint_c1` | `b7_joint_c1u` (`NORES`: the identity term dropped) |
+| D64 backward `dx` | `uni64_b2w_*_c1` | `uni64_b2w_*_c1u` (`NORES`) |
+
+**Why the training forwards do not take `UPD`.** `infer_k3_body` has an update-only parameter already, but the save-K3's bulk-store
+training epilogue asserts `!UPD` (`static_assert(K3ST && MW_FUSED && !UPD, ...)`) -- it is the store path the saved activations need --
+and `UPD` also changes the z-chunk release schedule, which the producer's barriers are built around. So the update-only member takes a
+flag of its own, `NORESID`, which drops **only the residual read**: `zr` stays the zero it is initialised to, `residual_bf16x2(0, ov)`
+is `ov`, and every barrier, every save and the whole release schedule are the residual path's, instruction for instruction.
+
+**The backward.** With `residual=False` the module's output IS the update, so `dx` is the update's own gradient: the identity term --
+B7's `+ res` on the dx store, B2's `dy` addend in `fmaf(rs, ..., dy)` -- belongs to the caller's own add and is compiled out. B1, the
+contractions and the finish are the same members either way, and so is every **parameter** gradient: the residual touches `dx` alone
+(checked, `torch.equal`, both widths).
+
+**Never a silent fallback.** `_h100_infer_kernel.k3` already fell back to the residual kernel when a unit carried no `_u` member --
+harmless for its other callers, whose output is the same number either way, and a defect here: the caller would believe it held the
+update and add the residual a second time. `require_update=True` (set by `h100_inference.inference_update` alone) makes that case
+raise.
+
+**What it buys, measured** (`af2engine/scripts/r11_carrier.py`, L256, rms of the update against an fp64 reference; "recovered" is what a
+caller without the flag can do, `(pair + update) - pair` differenced in fp32; LayerNorm is scale-invariant, so the carrier moves and
+the update does not):
+
+| carrier | D128 direct | D128 recovered | ratio | D64 direct | D64 recovered | ratio |
+|---|---|---|---|---|---|---|
+| 1 | 0.00403 | 0.00537 | 1.33x | 0.00451 | 0.00603 | 1.34x |
+| 4 | 0.00402 | 0.01250 | 3.11x | 0.00451 | 0.01451 | 3.22x |
+| **17.7** (the design path's incoming median) | 0.00403 | 0.05133 | **12.75x** | 0.00451 | 0.06010 | **13.33x** |
+| **20.4** (its outgoing median) | 0.00402 | 0.05894 | **14.64x** | 0.00450 | 0.06906 | **15.33x** |
+| 64 | 0.00402 | 0.17924 | 44.6x | 0.00451 | 0.20967 | 46.5x |
+| 256 | 0.00402 | 0.53906 | 134x | 0.00451 | 0.59410 | 132x |
+| 4096 | 0.00402 | 0.96648 | 240x | 0.00451 | 0.97223 | 215x |
+
+The direct form is **flat** -- 0.0040 at D128, 0.0045 at D64, the kernel's own bf16 floor, whatever the carrier -- while the recovered
+form degrades in proportion to it, until at carrier 4096 the recovered update is noise (rms 0.97 of the signal itself). Both
+directions agree to the third digit. The honest headline is the middle of that table: at the carrier the AlphaFold 2 trunk actually
+runs, the update is resolved about **13-15x** better, and the ratio is bounded below by the kernel's own error, not by the flag.
+
+**`residual=True` is unchanged**, down to the SASS. Every member the residual path takes is a different instantiation in the same
+cubin, and that was proved without a GPU: `af2engine/scripts/r10_sass.py` compiles HEAD's version and the new version of each touched
+source with the flags its own builder passes, and `cuobjdump -sass` them -- `single_b7/joint.cu`, `single_output/kernel.cu`,
+`output/save_k3.cu`, `d64_train/save_k3_d64.cu`, `d64_train/uni_bwd_wg.cu` (both its builds) and the packaged (128, 128) and (64, 64)
+units: **every pre-existing kernel byte-identical**, with exactly the new `_c1u` member added (two per inference unit). That check is
+what caught the `UPD` static assertion above, before any of it reached a GPU or another agent's job.
+
 **Checked at D64** (`tests/gpu/test_trimul_af2_bias_h100.py`, both directions, L256 `train` and L215 `train_padded`): with every bias
 exactly zero the `_c1` kernels reproduce the bias-free D64 kernels BIT FOR BIT -- the inference output, the training output, the input
 gradient and all ten shared parameter gradients (`torch.equal`, 4 cells x 13 comparisons). Against an fp64 gold with the RELEASED

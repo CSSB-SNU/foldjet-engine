@@ -64,6 +64,13 @@
   tmn_k3_z##CZ##_h##CH##_b_t##BI##x##BJ##_s##NS##a##NA##_l##L##_c1(const __grid_constant__ tmn::K3Params p) {                    \
     tmn::sm90::k3_body<tmn::K3Cfg<CZ, CH, TMN_MODE_b, BI, BJ, NS, NA>, L, false, true>(p);                                         \
   }
+// the UPDATE-ONLY biased K3 (name + "_u", the residual add compiled out): the AlphaFold 2 caller that keeps the pair stream in fp32
+// and adds the update there (``TriangleMultiplicationAF2.forward(..., residual=False)``)
+#define TMN_K3CU(CZ, CH, BI, BJ, NS, NA, L)                                                                                          \
+  extern "C" __global__ void TMN_K3_LB(BI, BJ)                                                                 \
+  tmn_k3_z##CZ##_h##CH##_b_t##BI##x##BJ##_s##NS##a##NA##_l##L##_c1_u(const __grid_constant__ tmn::K3Params p) {                  \
+    tmn::sm90::k3_body<tmn::K3Cfg<CZ, CH, TMN_MODE_b, BI, BJ, NS, NA>, L, true, true>(p);                                          \
+  }
 
 #define TMN_K3W(CZ, CH, ZF, ZC, BI, BJ, NS, NA, L)                                                                                   \
   extern "C" __global__ void __launch_bounds__(tmn::NTHREADS, 1)                                                                 \
@@ -141,6 +148,8 @@ TMN_K3_SET_F32(128, 128, 1, 64, 8, 1)
 // it ever launches at this width.
 TMN_K1C(128, 128, 6, 32, 8, 2, 0, 2) TMN_K1C(128, 128, 6, 32, 8, 2, 1, 2)
 TMN_K3C(128, 128, 3, 64, 8, 1, 1) TMN_K3C(128, 128, 2, 64, 8, 1, 1)
+// and their update-only members (residual=False: the caller keeps the pair stream in fp32 and adds the update there)
+TMN_K3CU(128, 128, 3, 64, 8, 1, 1) TMN_K3CU(128, 128, 2, 64, 8, 1, 1)
 #elif TMN_CZ == 64 && TMN_CH == 256
 TMN_K1_SET_BF16(64, 256, 2, 64, 16, 1)          // 16 x 4 KB slots = the whole [1024 x 64] weight stream resident
 TMN_K1_SET_F32(64, 256, 2, 64, 16, 1)
@@ -222,6 +231,7 @@ TMN_K3(64, 64, false, b, 2, 64, 4, 2, 1) TMN_K3U(64, 64, false, b, 2, 64, 4, 2, 
 TMN_K1C(64, 64, 6, 32, 4, 1, 0, 2) TMN_K1C(64, 64, 6, 32, 4, 1, 1, 2)
 TMN_K1C(64, 64, 3, 64, 4, 1, 0, 2) TMN_K1C(64, 64, 3, 64, 4, 1, 1, 2)
 TMN_K3C(64, 64, 2, 64, 4, 2, 1) TMN_K3C(64, 64, 2, 64, 4, 1, 1)
+TMN_K3CU(64, 64, 2, 64, 4, 2, 1) TMN_K3CU(64, 64, 2, 64, 4, 1, 1)
 #elif TMN_CZ == 64 && TMN_CH == 128
 TMN_K1_SET_BF16(64, 128, 3, 64, 8, 1)           // 192-token tile = three consumer warpgroups; 8 blocks x 1 slot: resident
 TMN_K1_SET_BF16(64, 128, 2, 64, 8, 1)

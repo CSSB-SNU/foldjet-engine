@@ -64,7 +64,9 @@ TMN_DEVI void weight(float (&v)[64],uint8_t* a,uint8_t* b,bool add){
 TMN_DEVI void stmap(const CUtensorMap* map,const void* src,int c,int r){asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0,{%2,%3}],[%1];"::"l"(map),"r"(smem_u32(src)),"r"(c),"r"(r):"memory");}
 // BIAS: AlphaFold 2's gating-linear / output-projection constants on the recomputed preactivations, and (backward) their column sums.
 // A separate instantiation, so the bias-free kernels keep their instruction stream.
-template<bool FWD,bool BIAS=false,int PART=PART_PLAIN> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar){
+// RES=false (``residual=False``): the forward writes the UPDATE, not x + update, so it is rounded once to its own magnitude; the
+// caller keeps the pair stream in fp32 and adds there.  A separate instantiation, so the residual member is unchanged.
+template<bool FWD,bool BIAS=false,int PART=PART_PLAIN,bool RES=true> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar){
  int tid=threadIdx.x,wi=tid/128,lane=tid%32,warp=tid/32;
  float* mu=reinterpret_cast<float*>(sm+180224);float* rs=mu+64;
  float dwg[64]={},dwp[64]={},gg[4]={},bb[4]={};
@@ -159,7 +161,7 @@ template<bool FWD,bool BIAS=false,int PART=PART_PLAIN> TMN_DEVI void body(const 
   {
   #pragma unroll
   for(int j=0;j<32;++j){int r=rr(j),c=wi*64+cc(j);float g=math::sigmoid(math::round_bf16(gate[j])),v=math::round_bf16(proj[j]);float ds=__bfloat162float(ds_rows[(r)*128+(c)]);
-   if constexpr(FWD){size_t ix=size_t(row+r)*128+c;p.y[ix]=__float2bfloat16_rn(__bfloat162float(p.x[ix])+v*g*ds);}
+   if constexpr(FWD){size_t ix=size_t(row+r)*128+c;p.y[ix]=__float2bfloat16_rn(RES?__bfloat162float(p.x[ix])+v*g*ds:v*g*ds);}
    else {float dy=math::round_bf16(val(sDY,r,c)*ds);set(sm+DP,r,c,dy*g);set(sm+DG,r,c,((dy*v)*g)*(1-g));}
   }}
   __syncthreads();
@@ -234,6 +236,8 @@ extern "C" __global__ __launch_bounds__(256,1) void single_b1(__grid_constant__ 
 // AlphaFold 2 (_c1): the same kernels with the two output constants on the recomputed preactivations and their column sums appended
 // to the partial.
 extern "C" __global__ __launch_bounds__(256,1) void single_output_c1(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<true,true,PART_BIAS>(p,sm,bar);}
+// AlphaFold 2, update only (_c1u): y is the UPDATE, with no residual read and no residual add.
+extern "C" __global__ __launch_bounds__(256,1) void single_output_c1u(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<true,true,PART_BIAS,false>(p,sm,bar);}
 extern "C" __global__ __launch_bounds__(256,1) void single_b1_c1(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<false,true,PART_BIAS>(p,sm,bar);}
 template<int PART,bool BIAS> TMN_DEVI void reduce_body(const Params& p,int count){
  int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=PART)return;float s=0;for(int c=0;c<count;++c)s+=p.partial[(size_t)c*PART+i];

@@ -81,7 +81,9 @@ class _Kernels(K.Kernels):
             u = T.load_unit(str(path), "inference_%d_%d" % (cz, ch))
             u.entry = {
                 "flags": flags,
-                "kernels": {n: {} for n in K.serve_names("sm_90a", cz, ch, "b")},
+                # the served bias-free names, and AlphaFold 2's ``_c1`` members where this width carries them (including each
+                # biased K3's update-only ``_c1_u``, which ``k3(..., require_update=True)`` looks for by name)
+                "kernels": {n: {} for n in [*K.serve_names("sm_90a", cz, ch, "b"), *K.af2_names("sm_90a", cz, ch)]},
             }
             self._units[cz, ch] = u
         return self._units[cz, ch]
@@ -190,7 +192,28 @@ def _select_config(x, weights, mask, direction, eps):
     return choose("trimul_inproj", "trimul_fwd_sm90_cuda", dims, x.dtype, grid, device=x.device, near=near, run=run)
 
 
-def _run_inference(x, weights, mask, direction, eps, config, dest=None):
+def _inference_update_fake(x, weights, mask, direction, eps):
+    """Return the input shape and dtype, including its batch axis."""
+    return torch.empty_like(x)
+
+
+@opaque(fake=_inference_update_fake, name="trimul_h100_infer_update")
+def inference_update(
+    x: torch.Tensor,
+    weights: list[torch.Tensor],
+    mask: torch.Tensor | None,
+    direction: int,
+    eps: float,
+) -> torch.Tensor:
+    """``inference`` returning the block's UPDATE alone, without the residual add: K3's ``_u`` member (``TMN_K3CU`` at the AlphaFold 2
+    widths), so the update is rounded once to ITS own magnitude instead of to ``ulp(|z|)``.  A caller that keeps the pair stream in
+    fp32 and adds there (``TriangleMultiplicationAF2.forward(..., residual=False)``) does not pay the residual stream's quantisation.
+    Raises -- never falls back to the residual form -- if the unit carries no update-only member for the selected tile."""
+    config = _select_config(x, weights, mask, direction, eps)
+    return _run_inference(x, weights, mask, direction, eps, config, residual=False)
+
+
+def _run_inference(x, weights, mask, direction, eps, config, dest=None, residual=True):
     # weights: left, left gate, right, right gate, output gate, output, four LN affine tensors; AlphaFold 2 appends four fp32 bias
     # vectors -- the front gate [2 ch] and projection [2 ch] in plane-channel order (left | right), then the output gate [cz] and the
     # output projection [cz] (``TriangleMultiplicationAF2``; the _c1 K1 / K3 add them to the accumulators).
@@ -309,12 +332,15 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             Np=npad,
             cz=cz,
             ch=ch,
-            residual=True,
+            residual=residual,
             cfg=cfg["k3"],
             lnm=1,
             eps=eps,
             cache=cache,
             rows=None if bsz == 1 else rows,
             bias=k3_bias,
+            # residual=False here means "return the update", not "release the z chunks differently": refuse loudly rather than hand
+            # the caller z + update
+            require_update=not residual,
         )
         return out.unsqueeze(0) if bsz == 1 else out.view(x.shape)

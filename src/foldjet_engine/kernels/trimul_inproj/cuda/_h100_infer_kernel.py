@@ -359,6 +359,32 @@ def lookup(arch, cz, ch, form, N=None, direction=None, residual=None, exact=Fals
     return out
 
 
+#: the widths whose unit carries AlphaFold 2's ``_c1`` members (``tmn_sm90_unit.cuh``): d_pair = d_hidden = 128 and 64
+AF2_C1_WIDTHS = (64, 128)
+
+
+def af2_names(arch, cz, ch):
+    """The AlphaFold 2 (``_c1``) members the unit carries at this width, by the same rule the instantiations follow: the biased K1
+    (both mask forms, l2) and the biased K3 (l1) of the entry default and of every bucket override, plus each K3's UPDATE-ONLY
+    ``_c1_u`` member. ``kernel_names`` is a DECLARED list, so a name missing here is a name the lookup will not use -- which is what
+    ``k3(..., require_update=True)`` refuses on."""
+    if arch != "sm_90a" or cz != ch or cz not in AF2_C1_WIDTHS:
+        return []
+    ent = TILE_TABLE.get((arch, cz, ch, "b"))
+    if ent is None or not ent.get("k1") or not ent.get("k3"):
+        return []
+    names = []
+    for k1c in _cfgs(ent, "k1"):
+        names += [k1_name(cz, ch, False, *k1c, m, 2, False, bias=True) for m in (False, True)]
+    for k3c in _cfgs(ent, "k3"):
+        cfg = _k3cfg(k3c)
+        if k3_is_wide(cfg):
+            continue
+        base = k3_name(cz, ch, "b", *cfg, 1, bias=True)
+        names += [base, base + "_u"]
+    return list(dict.fromkeys(names))
+
+
 def serve_names(arch, cz, ch, form, exact=False):
     """The kernel names the op launches for (c_z, c_hidden, form 'b' | 'f') with the table defaults and default numerics -- the list a sealed unit
     must contain (the package face derives its 'serves' records from this; kernel.py stays the single naming authority).
@@ -817,6 +843,7 @@ class Kernels:
         stats=None,
         rows=None,
         bias=None,
+        require_update=False,
     ):
         """x = contraction planes [ch, Np, Np] bf16 contiguous (Np % 8 == 0); z = the gate operand rows [N, N, cz] contiguous: the bf16 or fp32 pair
         tensor itself (modes b / f: LN_in applied here; out has z's dtype), or bf16(LN_in(z)) rows from K1's _x1 kernel with zres = the fp32 pair
@@ -855,6 +882,14 @@ class Kernels:
                 self._hasname[(cz, ch, nu)] = hk
             if hk:
                 name, upd = nu, True
+        if require_update and not upd:
+            # LOUD, never a fallback: a caller that asked for the UPDATE and silently got ``z + update`` would believe it holds the
+            # update and add the residual a second time. The other callers keep the silent fallback (their contract is "residual=False
+            # is a release-schedule hint, the output is the same number either way").
+            raise ValueError(
+                f"no update-only K3 for {cz}x{ch} {name}: the unit carries no '_u' member for this tile, and the residual form "
+                "would return z + update, not the update"
+            )
         if rows != N and (Np != N or k3_is_wide(cfg) or rows % N):
             raise ValueError("batched K3 needs unpadded planes (Np == N), the register-resident K3 and rows = B N")
         ent = cache.get(("tmn.k3", name, N, Np, float(eps), rows))

@@ -1451,8 +1451,20 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
         ``dropout_p`` overrides ``p_drop`` for this call (None: ``p_drop``); the dropout acts in training only."""
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return pair
+        return self._update_pytorch(pair, mask, dropout_p) + pair
+
+    def _update_pytorch(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+    ) -> torch.Tensor:
+        """The block's UPDATE ``drop_row(trimul(pair))``, WITHOUT the residual add: the statements of :meth:`_forward_pytorch` up to
+        its last line, which is ``update + pair``.  :class:`TriangleMultiplicationAF2` exposes it as ``forward(..., residual=False)``
+        so a caller can keep the pair stream in fp32 and add there; the bias-free classes do not, and their forward is unchanged."""
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return torch.zeros_like(pair)
         dropout_p = self.p_drop if dropout_p is None else dropout_p
-        pair_in = pair  # the residual
         scale = dropout_scale(pair, dropout_p, 1) if dropout_p and dropout_p > 0.0 and self.training else None
         with master_autocast(pair, self):
             pair = self.ln_pair(pair)
@@ -1472,7 +1484,7 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
             out = sigmoid_gate(self.to_gate(pair), self.to_out(out))
             if scale is not None:
                 out = out * scale
-            return out + pair_in
+            return out
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         return pair_inputs(
@@ -1976,6 +1988,16 @@ class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
     corrects, so in bf16 it cancels away ~7 bits. The Triton pipeline, cuEquivariance's ``triangle_multiplicative_update`` and the shared
     core's TriMul provider take bias-free weights, so they do not serve this class.
 
+    ``forward(pair, mask, dropout_p, residual=False)`` returns the **update** ``drop_row(trimul(pair))`` instead of
+    ``pair + drop_row(trimul(pair))``, on both backends. An AlphaFold 2 trunk's pair activations are a residual stream: writing
+    ``pair + update`` back in bf16 resolves the update only to ``ulp(|pair|)``, so over the 48 evoformer blocks a small update is
+    quantised against a large carrier and the design gradient ``d(pLDDT)/d(sequence)`` loses its direction (cosine against the JAX
+    reference 0.998 -> 0.837, where JAX against itself at the other matmul precision is 0.988). A caller that keeps the stream in
+    fp32 and adds the update there does not pay that; this flag is how it gets the update. The update is still rounded once, from
+    K3's own fp32 accumulator with the output bias on it, and the backward's ``dx`` is the update's own gradient -- the identity
+    term belongs to the caller's add, so B7 (D128) / B2 (D64) drop it. ``residual=True`` (the default, and every requirements row)
+    is bit-identical to the same call before the flag existed: it runs the same kernels, down to the same template instantiations.
+
     Parameters as :class:`TriangleMultiplication`.
     """
 
@@ -1984,19 +2006,44 @@ class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
     projection_biases = True
     backends = ("pytorch", "cuda")
     # history: docs/version_history/modules.triangle.md
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
 
-    def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:
+    def _forward_pytorch(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+        residual: bool = True,
+    ) -> torch.Tensor:
+        """``pair + drop_row(trimul(pair))``; with ``residual=False`` the update ``drop_row(trimul(pair))`` alone (the residual is
+        this module's own input ``pair``, so the caller adds it)."""
+        if residual:
+            return super()._forward_pytorch(pair, mask, dropout_p)
+        return self._update_pytorch(pair, mask, dropout_p)
+
+    def _supports_cuda(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+        residual: bool = True,
+    ) -> str | None:
         from foldjet_engine.kernels.integrations import trimul_h100
 
-        return trimul_h100.af2_route(self, pair, mask, dropout_p)[1]
+        return trimul_h100.af2_route(self, pair, mask, dropout_p, residual)[1]
 
-    def _forward_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> torch.Tensor:
+    def _forward_cuda(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+        residual: bool = True,
+    ) -> torch.Tensor:
         from foldjet_engine.kernels.integrations import trimul_h100
 
         if self.dead and not (self.training or torch.is_grad_enabled()):
-            return pair
-        return trimul_h100.af2_forward(self, pair, mask, dropout_p)
+            return pair if residual else torch.zeros_like(pair)
+        return trimul_h100.af2_forward(self, pair, mask, dropout_p, residual)
 
     @torch.no_grad()
     def load_af2_fused(

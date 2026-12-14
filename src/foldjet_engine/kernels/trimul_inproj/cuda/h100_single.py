@@ -85,6 +85,7 @@ class Plan:
         outgoing=True,
         master=False,
         bias=None,
+        residual=True,
     ):
         """``bias`` (AlphaFold 2): the six raw bias parameters ``(b_left, b_left_gate, b_right, b_right_gate, b_gate, b_out)``; the
         biased K1, save-K3, B1 and B7 members then run, and the backward also returns the six bias gradients."""
@@ -92,6 +93,7 @@ class Plan:
         self.n = x.shape[1]
         self.outgoing = outgoing
         self.master = master
+        self.residual = residual
         self.dy = dy
         self.bias = None if bias is None else af2_bias_forms(bias)
         n = self.n
@@ -134,6 +136,7 @@ class Plan:
                 self.ds,
                 cfg=tuple(self.config["k3"]),
                 bias=None if self.bias is None else (self.bias[2], self.bias[3]),
+                residual=residual,
             )
         else:
             self.ab = saved[0]
@@ -215,7 +218,15 @@ class Plan:
             bi=self.bi,
         )
         self.front_back = FrontBack(
-            d, self.dy, dl, dr, dg, xn=self.xn, **self.config["b7"], bias=None if self.bias is None else self.bias[4]
+            d,
+            self.dy,
+            dl,
+            dr,
+            dg,
+            xn=self.xn,
+            **self.config["b7"],
+            bias=None if self.bias is None else self.bias[4],
+            nores=not self.residual,   # residual=False: the caller owns the residual, so dx drops the identity term
         )
         res = self.front_back()
         if self.bias is None:
@@ -333,22 +344,24 @@ def single_trimul(outgoing, *args):
 
 
 # ------------------------------------------------------------------------------------------- AlphaFold 2 (the six bias parameters)
-def _forward_af2_fake(leaves, mask, ds, outgoing):
+def _forward_af2_fake(leaves, mask, ds, outgoing, residual=True):
     return _forward_fake(leaves[:11], mask, ds, outgoing)
 
 
 @opaque(fake=_forward_af2_fake, name="trimul_h100_single_af2_train_fwd")
-def forward_af2(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool) -> list[torch.Tensor]:
+def forward_af2(
+    leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool, residual: bool = True
+) -> list[torch.Tensor]:
     """``forward`` with AlphaFold 2's six bias parameters appended to ``leaves`` (positions 11..16): the biased K1 and save-K3."""
     x = leaves[0]
     with torch.cuda.device(x.device), T.preserved_d128_context(T.d128_training(x, outgoing)):
         T._launch_module()._make_context_current(x.device.index)
-        plan = Plan(*leaves[:11], mask, ds, x, outgoing=outgoing, bias=leaves[11:17])
+        plan = Plan(*leaves[:11], mask, ds, x, outgoing=outgoing, bias=leaves[11:17], residual=residual)
         y = plan.forward()
         return [y, plan.ab, plan.tri, plan.xn.reshape_as(x), plan.w1]
 
 
-def _backward_af2_fake(leaves, mask, ds, saved, dy, outgoing, master=False, native=False):
+def _backward_af2_fake(leaves, mask, ds, saved, dy, outgoing, master=False, native=False, residual=True):
     """dx, the packed front-weight gradient [4, 128, 128], then one gradient like each remaining leaf (weights, LN affine, biases)."""
     return [
         torch.empty_like(leaves[0]),
@@ -368,23 +381,31 @@ def backward_af2(
     outgoing: bool,
     master: bool = False,
     native: bool = False,
+    residual: bool = True,
 ) -> list[torch.Tensor]:
     """Backward of ``forward_af2``: dx, the packed front-weight gradient, the other leaves' gradients, then the six bias gradients
-    (the four front ones from B7's packed column sums, the two output ones from B1's)."""
+    (the four front ones from B7's packed column sums, the two output ones from B1's).
+
+    ``residual=False``: the forward returned the UPDATE, so ``dx`` is the update's own gradient -- B7's ``_c1u`` member drops the
+    identity term, which belongs to the caller's own add."""
     x = leaves[0]
     with torch.cuda.device(x.device), T.preserved_d128_context(native):
         T._launch_module()._make_context_current(x.device.index)
         plan = Plan(
-            *leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, master=master, bias=leaves[11:17]
+            *leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, master=master, bias=leaves[11:17],
+            residual=residual,
         )
         return list(plan.backward())
 
 
 class _TrainingAF2(torch.autograd.Function):
-    """``_Training`` with the six bias parameters as leaves of their own: 17 leaves, then the pair mask and the dropout scale."""
+    """``_Training`` with the six bias parameters as leaves of their own: 17 leaves, then the pair mask and the dropout scale.
+
+    ``residual`` (the last argument, a bool, not a tensor): False returns the block's UPDATE, and the backward then gives the
+    update's own ``dx`` -- the identity term belongs to the caller's own add."""
 
     @staticmethod
-    def forward(ctx, outgoing, *args):
+    def forward(ctx, outgoing, residual, *args):
         leaves = list(args[:17])
         ctx.master = any(w.dtype == torch.float32 for w in leaves[1:7])
         ctx.native = T.d128_training(leaves[0], outgoing)
@@ -397,8 +418,9 @@ class _TrainingAF2(torch.autograd.Function):
         if ctx.master and not ctx.native:
             torch._foreach_copy_(weights, leaves[1:7])
         leaves = [leaves[0], *weights, *leaves[7:17]]
-        y, *saved = forward_af2(leaves, args[17], args[18], outgoing)
+        y, *saved = forward_af2(leaves, args[17], args[18], outgoing, residual)
         ctx.outgoing = outgoing
+        ctx.residual = residual
         ctx.saved_count = len(saved)
         ctx.save_for_backward(*args, *saved, *weights)
         return y
@@ -408,7 +430,9 @@ class _TrainingAF2(torch.autograd.Function):
     def backward(ctx, dy):
         v = ctx.saved_tensors
         leaves = [v[0], *v[-6:], *v[7:17]]
-        grads = backward_af2(leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.master, ctx.native)
+        grads = backward_af2(
+            leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.master, ctx.native, ctx.residual
+        )
         grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
         front, bias = grads[:11], grads[11:]
         if ctx.native:
@@ -418,10 +442,14 @@ class _TrainingAF2(torch.autograd.Function):
         else:
             front = [g.to(t.dtype) for g, t in zip(front, v[:11], strict=True)]
         bias = [g.to(t.dtype) for g, t in zip(bias, v[11:17], strict=True)]
-        return (None, *front, *bias, None, None)
+        return (None, None, *front, *bias, None, None)
 
 
-def single_trimul_af2(outgoing, *args):
+def single_trimul_af2(outgoing, *args, residual=True):
     """``single_trimul`` for ``TriangleMultiplicationAF2``: ``(pair, W_l, W_lg, W_r, W_rg, W_g, W_o, gamma_in, beta_in, gamma_out,
-    beta_out, b_l, b_lg, b_r, b_rg, b_g, b_o, pair_mask, dropout_scale)``."""
-    return _TrainingAF2.apply(outgoing, *args)
+    beta_out, b_l, b_lg, b_r, b_rg, b_g, b_o, pair_mask, dropout_scale)``.
+
+    ``residual=False`` returns the block's UPDATE instead of ``pair + update``: the save-K3's ``_c1u`` member writes it with no
+    residual read and no residual add, so it is rounded once to its own magnitude, and B7's ``_c1u`` member gives the matching
+    ``dx``."""
+    return _TrainingAF2.apply(outgoing, residual, *args)

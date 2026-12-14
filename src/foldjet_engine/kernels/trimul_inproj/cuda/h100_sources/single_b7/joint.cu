@@ -245,6 +245,8 @@ TMN_DEVI void wide_gate(float (&a)[64],uint32_t (&xn)[8][4],uint8_t* wb,uint8_t*
  });wgmma_commit();wgmma_wait<0>();fence_regs(a);
 }
 
+// NORES: the module returned the UPDATE (residual=False), so dx carries no identity term.
+template<bool NORES=false>
 TMN_DEVI void consumer_compute(const Params& p,uint8_t* sm,uint64_t* bar,const float* gamma,const float* beta){
  int rank=blockIdx.x%GROUP-SOURCES,cid=blockIdx.x/GROUP,clusters=gridDim.x/GROUP,round=0,tid=threadIdx.x%128,lane=tid%32,w=tid/32,ra=w*16+lane/4,rb=ra+8;float run_g=0,run_b=0;
  for(int tile=cid+rank*clusters;tile<p.tiles;tile+=CONSUMERS*clusters,++round){int row=tile*64;
@@ -305,9 +307,11 @@ TMN_DEVI void consumer_compute(const Params& p,uint8_t* sm,uint64_t* bar,const f
     uint32_t oa=pack_bf16((__fmul_rn(da,ga)-fmaf(xaa,c1[0],c2[0]))*rs[0],(__fmul_rn(db,gb)-fmaf(xab,c1[0],c2[0]))*rs[0]);
     uint32_t ob=pack_bf16((__fmul_rn(dc,ga)-fmaf(xba,c1[1],c2[1]))*rs[1],(__fmul_rn(dd,gb)-fmaf(xbb,c1[1],c2[1]))*rs[1]);
     uint8_t* out=sm+98304+(q/4)*8192;uint8_t* res=lnsm+16384+(q/4)*8192;
-    uint32_t resa=pair_get(res,ra,c%64),resb=pair_get(res,rb,c%64);
-    *reinterpret_cast<uint32_t*>(out+swz128(ra,(c%64)*2))=pack_bf16(bf16lo(oa)+bf16lo(resa),bf16hi(oa)+bf16hi(resa));
-    *reinterpret_cast<uint32_t*>(out+swz128(rb,(c%64)*2))=pack_bf16(bf16lo(ob)+bf16lo(resb),bf16hi(ob)+bf16hi(resb));
+    // NORES (``residual=False``): the module returned the UPDATE, so dx is the update's own gradient and the identity term -- dy,
+    // read here as ``res`` -- belongs to the caller's own add, not to this kernel.
+    uint32_t resa=NORES?0u:pair_get(res,ra,c%64),resb=NORES?0u:pair_get(res,rb,c%64);
+    *reinterpret_cast<uint32_t*>(out+swz128(ra,(c%64)*2))=NORES?oa:pack_bf16(bf16lo(oa)+bf16lo(resa),bf16hi(oa)+bf16hi(resa));
+    *reinterpret_cast<uint32_t*>(out+swz128(rb,(c%64)*2))=NORES?ob:pack_bf16(bf16lo(ob)+bf16lo(resb),bf16hi(ob)+bf16hi(resb));
     float dga=da*xaa+dc*xba,dgb=db*xab+dd*xbb,dba=da+dc,dbb=db+dd;
     for(int sh=4;sh<32;sh*=2){dga+=__shfl_xor_sync(0xffffffff,dga,sh);dgb+=__shfl_xor_sync(0xffffffff,dgb,sh);dba+=__shfl_xor_sync(0xffffffff,dba,sh);dbb+=__shfl_xor_sync(0xffffffff,dbb,sh);}
     if(lane<4){tmp[w*256+c]=dga;tmp[w*256+c+1]=dgb;tmp[w*256+128+c]=dba;tmp[w*256+128+c+1]=dbb;}
@@ -320,7 +324,7 @@ TMN_DEVI void consumer_compute(const Params& p,uint8_t* sm,uint64_t* bar,const f
  }
  p.partln[(cid*CONSUMERS+rank)*256+tid]=run_g;p.partln[(cid*CONSUMERS+rank)*256+128+tid]=run_b;
 }
-template<bool BIAS=false>
+template<bool BIAS=false,bool NORES=false>
 TMN_DEVI void b7_body(const Params& p){
  extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[40];__shared__ float gamma[128],beta[128];
  int wi=threadIdx.x/128,rank=blockIdx.x%GROUP,cid=blockIdx.x/GROUP,groups=gridDim.x/GROUP;
@@ -334,7 +338,7 @@ TMN_DEVI void b7_body(const Params& p){
   mbar_wait(bar+18,0);__syncthreads();
   if(wi==0){setmaxnreg_dec<B7_PRODUCER_REGS>();source_producer(p,sm,bar);}else{setmaxnreg_inc<256-B7_PRODUCER_REGS>();source_compute<BIAS>(p,sm,bar);}
  }else{
-  if(wi==0){setmaxnreg_dec<B7_PRODUCER_REGS>();consumer_producer(p,sm,bar);}else{setmaxnreg_inc<256-B7_PRODUCER_REGS>();consumer_compute(p,sm,bar,gamma,beta);}
+  if(wi==0){setmaxnreg_dec<B7_PRODUCER_REGS>();consumer_producer(p,sm,bar);}else{setmaxnreg_inc<256-B7_PRODUCER_REGS>();consumer_compute<NORES>(p,sm,bar,gamma,beta);}
  }
  cooperative_groups::this_grid().sync();
  constexpr int REDUCE_END=BIAS?66304:65792;   // + the 4 x 128 packed front-bias rows
@@ -370,3 +374,6 @@ void b7_joint(__grid_constant__ const Params p){b7_body<false>(p);}
 // AlphaFold 2 (_c1): the front's four constants on the recomputed projections / gates, and their column sums as the bias gradients.
 extern "C" __global__ __launch_bounds__(256,2) __cluster_dims__(B7_HW_CLUSTER,1,1)
 void b7_joint_c1(__grid_constant__ const Params p){b7_body<true>(p);}
+// AlphaFold 2, update only (_c1u): dx without the identity term, for a caller that owns the residual.
+extern "C" __global__ __launch_bounds__(256,2) __cluster_dims__(B7_HW_CLUSTER,1,1)
+void b7_joint_c1u(__grid_constant__ const Params p){b7_body<true,true>(p);}
