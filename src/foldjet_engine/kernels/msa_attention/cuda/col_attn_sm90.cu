@@ -96,6 +96,15 @@ DEVI float quad_sum(float v) {
   return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
+// How many CTAs a multiprocessor must be able to hold, as a hint to the register allocator. It is not a cap on residency, it is a floor
+// on it: the compiler keeps registers low enough that this many of these CTAs fit. At 2 it may spend ~128 registers a thread, which
+// leaves 8 warps an SM -- 12.5 % occupancy on kernels the roofline says are LATENCY bound (col_dq sits at 24 % of its memory roofline
+// and 45 % of its compute roofline, so neither pipe is the constraint and what is missing is work in flight). Shared memory does not
+// stand in the way: col_dq's 26 KB would let eight CTAs sit on an SM's 228 KB.
+#ifndef COL_OCC
+#define COL_OCC 2
+#endif
+
 // [rows][HD] bf16 tile: HD / 8 granules of 16 B in a row of an ODD number of granules, so the 8 rows of an ldmatrix matrix fall into 8
 // different bank groups with no swizzle.
 template <int HD>
@@ -133,7 +142,7 @@ struct FwdParams {
 };
 
 template <class G>
-__global__ void __launch_bounds__(G::NTHR, 2) col_fwd(const FwdParams p) {
+__global__ void __launch_bounds__(G::NTHR, COL_OCC) col_fwd(const FwdParams p) {
   constexpr int HD = G::HD, NO = G::NO, NT = G::NT, KB = G::KB, KS = G::KS, HG = G::HG, BN = G::BN, NKV = G::NKV;
   using T = typename G::T;
   extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -351,7 +360,7 @@ struct BwdParams {
 };
 
 template <class G>
-__global__ void __launch_bounds__(G::NTHR, 2) col_dkv(const BwdParams p) {
+__global__ void __launch_bounds__(G::NTHR, COL_OCC) col_dkv(const BwdParams p) {
   constexpr int HD = G::HD, NO = G::NO, NT = G::NT, KB = G::KB, KS = G::KS, HG = G::HG, BN = G::BN, NST = G::NST;
   using T = typename G::T;
   extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -510,7 +519,7 @@ struct DqCfg {
 };
 
 template <class G>
-__global__ void __launch_bounds__(G::NTHR, 2) col_dq(const BwdParams p) {
+__global__ void __launch_bounds__(G::NTHR, COL_OCC) col_dq(const BwdParams p) {
   constexpr int HD = G::HD, NO = G::NO, NT = G::NT, KB = G::KB, KS = G::KS, HG = G::HG, BN = G::BN, NKV = G::NKV;
   using T = typename G::T;
   extern __shared__ __align__(16) uint8_t smem_raw[];
