@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Builds b200style/k3d384_tmasave.cu (Apache-2.0; built on tmn_kernels.cuh, Anthropic, uplifting-biomolecular-modeling); modified
+# 2026-12-14: at the inference-only widths (448 / 320) the build text gets h100_b200style_static.narrow_last_block. See
+# licenses/THIRD_PARTY_NOTICES.md.
 from . import _h100_runtime as T
 from . import h100_b200style as K
 from . import h100_wide_inference as BI
@@ -23,9 +27,14 @@ def output_kernel(d, h, cfg):
         "-DMW_MINB=1",
         "-DMW_K1_STREAM=1",
     ]
-    kernel = T.load_unit(str(T.compile(K.R / "k3d384_tmasave.cu", flags)), "b200style_k3_d384_tmasave").kernel(
-        "mw_b200style_k3_d384_tmasave"
-    )
+    if d % bn:   # the inference-only widths' training forward: the last column block narrower
+        from .h100_b200style_static import narrow_last_block
+
+        text = narrow_last_block((K.R / "k3d384_tmasave.cu").read_text(), d, bn)
+        unit = T.load_unit(str(T.compile_text(text, flags)), "b200style_k3_d384_tmasave")
+    else:
+        unit = T.load_unit(str(T.compile(K.R / "k3d384_tmasave.cu", flags)), "b200style_k3_d384_tmasave")
+    kernel = unit.kernel("mw_b200style_k3_d384_tmasave")
     smem = BI._k3_smem(d, bn, stages)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem

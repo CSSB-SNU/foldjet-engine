@@ -414,7 +414,7 @@ def _output_kernel(d, h, cfg, save=False):
         else:
             from .h100_b200style_reorder import output_kernel
         return output_kernel(d, h, cfg)
-    if d == 384 and save:
+    if (d == 384 or d in INFER_WIDTHS) and save:   # (the inference-only widths: the last column block narrower)
         from .h100_b200style_d384_tmasave import output_kernel
 
         return output_kernel(d, h, cfg)
@@ -703,7 +703,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     I._map(pv, [64, 64], [d, m], [d * 2]),
                     I._map(gv, [64, 64], [d, m], [d * 2]),
                 ]
-                if save and d in (256, 384, 512) and not pipe   # (k3pipe stores P / G from registers: no maps)
+                if save and d in (256, 384, 512, *INFER_WIDTHS) and not pipe   # (k3pipe stores P / G from registers: no maps)
                 else []
             ),
             vec,

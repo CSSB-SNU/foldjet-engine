@@ -258,14 +258,14 @@ def _h100(cells):
         yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d))
         if any(n % 128 for n in m.lengths):  # (the port's token-flat tiles: L % 128 == 0)
             yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()))
-    # ... and their training: the forward's direct K1 (as inference), the saving K3 (k3.cu, last column block narrower), the backward K1
+    # ... and their training: the forward's direct K1 (as inference), the TMA-saving K3 (k3d384_tmasave.cu, last column block narrower), the backward K1
     # (k1wb) and the odd-width gate / LN_in / apply unit
     for c, m in train:
         if c.d not in BS.INFER_WIDTHS or c.bidir or c.ch != c.d:
             continue
         d = c.d
         yield _call(h100_b200style_direct._kernel, d, d, BS._config(d, direct=True))
-        yield _call(BS._output_kernel_standard, d, d, BS._output_config(d))
+        yield _call(h100_b200style_d384_tmasave.output_kernel, d, d, BS._output_config(d))
         yield _call(BS._front_kernel, d, d, True, BS._config(d, True))
         yield _call(h100_b200style_aux._unit, h100_b200style_aux.ODD_WIDTHS)
 

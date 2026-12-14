@@ -23,13 +23,15 @@ def narrow_last_block(body, d, bn):
         assert body.count(old) == count, (old, body.count(old))
         body = body.replace(old, new)
 
+    # (k3.cu, the inference K3 and the standard saving K3; k3d384_tmasave.cu, the TMA-saving K3 of the training forward)
     sub("constexpr int NCB = D / BN, KG = D / 64, KP = H / 64;", "constexpr int NCB = (D + BN - 1) / BN, KG = D / 64, KP = H / 64;\nconstexpr int BNL = D - (NCB - 1) * BN;")
-    sub("static_assert(D % BN == 0 && (BN == 64", "static_assert(NCB >= 2 && (BNL == 64 || BNL == 128 || BNL == 192) && BNL < BN && (BN == 64")
+    first = "64" if "static_assert(D % BN == 0 && (BN == 64" in body else "128"
+    sub(f"static_assert(D % BN == 0 && (BN == {first}", f"static_assert(NCB >= 2 && (BNL == 64 || BNL == 128 || BNL == 192) && BNL < BN && (BN == {first}")
     sub(
         "TMN_DEVI void tma_store_2d(",
         "template <int TA> TMN_DEVI void mma_cb(int cb, float (&d)[NACC], uint64_t a, uint64_t b, int acc) {\n"
-        "  if constexpr ((K3_DIAG & 2) != 0) return;\n"
-        "  if (cb != NCB - 1) { mma_n<TA>(d, a, b, acc); return; }\n"
+        + ("  if constexpr ((K3_DIAG & 2) != 0) return;\n" if "K3_DIAG" in body else "")
+        + "  if (cb != NCB - 1) { mma_n<TA>(d, a, b, acc); return; }\n"
         "  if constexpr (BNL == 64) mw_mma64<TA>(*reinterpret_cast<float(*)[32]>(&d[0]), a, b, acc);\n"
         "  else if constexpr (BNL == 128) mw_mma128<TA>(*reinterpret_cast<float(*)[64]>(&d[0]), a, b, acc);\n"
         "  else mw_mma192<TA>(*reinterpret_cast<float(*)[96]>(&d[0]), a, b, acc);\n"
@@ -37,9 +39,12 @@ def narrow_last_block(body, d, bn):
         "TMN_DEVI void tma_store_2d(",
     )
     for ta in (0, 1):
-        sub(f"mma_n<{ta}>(acc, ", f"mma_cb<{ta}>(cb, acc, ", 2)
-    # the consumer's column-block loop (the one with the residual tile index): unrolled, so cb is a constant in every block
-    sub("    for (int cb = 0; cb < NCB; ++cb) {\n      const int xbi", "#pragma unroll\n    for (int cb = 0; cb < NCB; ++cb) {\n      const int xbi")
+        old = f"mma_n<{ta}>(acc, "
+        assert body.count(old) >= 1
+        sub(old, f"mma_cb<{ta}>(cb, acc, ", body.count(old))
+    # the consumer's column-block loop (4-space indent; the producer's loops are deeper): unrolled, so cb is a constant in every block
+    loop = "    for (int cb = 0; cb < NCB; ++cb) {\n      const int xbi" if "      const int xbi" in body else "\n    for (int cb = 0; cb < NCB; ++cb) {\n"
+    sub(loop, loop.replace("    for (int cb", "#pragma unroll\n    for (int cb", 1))
     sub(
         "          const int c = cb * BN + 8 * g + q2;\n",
         "          if (cb == NCB - 1 && 8 * g >= BNL) break;\n          const int c = cb * BN + 8 * g + q2;\n",
