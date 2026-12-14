@@ -198,7 +198,6 @@ def _backward(dy, msa, pair, mask, leaves, eps_m, eps_z, keep, dscale, saved):
     lnm_w, lnm_b, wv, wg, lnz_w, lnz_b, wb, wo = _weights(leaves)
     w, v, o, ns = saved
     m, z = msa[0], pair[0]
-    length = m.shape[1]
     dres = dy[0].contiguous()
     do, dgp, dwo, dwg = _glue(m, dres, o, lnm_w, lnm_b, wg, wo, keep, eps_m, dscale)
     del o

@@ -24,8 +24,7 @@ from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels import _msa_card as _card
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._nvcc import build_failed
-from foldjet_engine.kernels.integrations import pwa_extra_sm80
-from foldjet_engine.kernels.integrations import pwa_wide_sm80
+from foldjet_engine.kernels.integrations import pwa_extra_sm80, pwa_wide_sm80
 
 #: Opt-in experiments of the port, off: the searched cuBLASLt algorithms (``sm80.lt_bcast`` / ``lt_dw``) and the early-dw kernel.
 _LT = False

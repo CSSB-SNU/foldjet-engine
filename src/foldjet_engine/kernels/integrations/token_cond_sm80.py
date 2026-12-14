@@ -44,7 +44,7 @@ def serves(block, single: torch.Tensor, cond: torch.Tensor, grad: bool) -> bool:
         return False
     if single.dtype is not BF or cond.dtype is not BF or single.ndim != 4 or single.shape[1] != 1 or cond.ndim != 4:
         return False
-    d, dc = single.shape[-1], cond.shape[-1]
+    d = single.shape[-1]
     if single.shape[2] % 128 or _aa._pad(single.shape[2]) != single.shape[2] or d not in _ad.WIDTHS or not _ad.cond_width_ok(single, cond, grad):
         return False
     ada_a, ada_t = block.attention.ada_ln_in, block.transition.ada_ln_in

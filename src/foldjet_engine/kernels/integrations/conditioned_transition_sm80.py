@@ -26,7 +26,6 @@ from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge
 from foldjet_engine.kernels.integrations.adaln_sm80 import (
     WIDTHS,
-    cond_width_ok,
     Branch,
     _mm,
     _mm_op,
@@ -34,6 +33,7 @@ from foldjet_engine.kernels.integrations.adaln_sm80 import (
     _wgrad,
     cached,
     cast_params,
+    cond_width_ok,
     is_identity,
     like,
     master,

@@ -15,8 +15,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 SHAPES = {
-    "opendde_v2": dict(d_single=768, d_cond=512, d_pair=256, n_head=16, n=2),
-    "mol1": dict(d_single=768, d_cond=384, d_pair=448, n_head=16, n=2),
+    "opendde_v2": {"d_single": 768, "d_cond": 512, "d_pair": 256, "n_head": 16, "n": 2},
+    "mol1": {"d_single": 768, "d_cond": 384, "d_pair": 448, "n_head": 16, "n": 2},
 }
 #: max |x - gold| / max |gold| bounds: master (bf16) as the bf16 standard, float32 the TF32 core's (the neighbouring rows measure ~4e-4)
 BOUND = {"master": 8e-3, "float32": 2e-3}
