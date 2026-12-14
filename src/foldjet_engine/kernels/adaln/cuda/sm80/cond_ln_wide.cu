@@ -39,6 +39,38 @@ void cond_ln(at::Tensor cond, at::Tensor w, at::Tensor aff, c10::optional<at::Te
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+// the training backward of cond_ln at width 512 (ops.cu's cond_ln_bwd): dcond [M, 512] (+ dextra), pw [blocks, 512] fp32 = the column sums of
+// dcond_aff cond_hat, one row per block
+void cond_ln_bwd(at::Tensor dca, at::Tensor cond, at::Tensor cst, at::Tensor w, c10::optional<at::Tensor> dextra, at::Tensor dcond, at::Tensor pw) {
+  constexpr int D = 512;
+  const int64_t M = cond.size(0);
+  check_rows(cond, "cond_ln_bwd cond", D);
+  TORCH_CHECK(cond.is_contiguous(), "cond_ln_bwd: contiguous cond");
+  TORCH_CHECK(dca.is_cuda() && dca.is_contiguous() && dca.scalar_type() == at::kFloat && dca.size(0) == M && dca.size(1) == D, "cond_ln_bwd: dca [M, 512] fp32");
+  TORCH_CHECK(cst.is_cuda() && cst.is_contiguous() && cst.scalar_type() == at::kFloat && cst.numel() == 2 * M, "cond_ln_bwd: cst [M, 2] fp32");
+  TORCH_CHECK(w.is_cuda() && w.is_contiguous() && w.numel() == D && w.scalar_type() == at::kFloat && reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
+              "cond_ln_bwd w: a 16-byte aligned contiguous fp32 vector of 512");
+  TORCH_CHECK(dcond.is_cuda() && dcond.is_contiguous() && dcond.size(0) == M && dcond.size(1) == D && dcond.scalar_type() == cond.scalar_type(),
+              "cond_ln_bwd: dcond like cond");
+  if (dextra) TORCH_CHECK(dextra->is_cuda() && dextra->is_contiguous() && dextra->scalar_type() == cond.scalar_type() && dextra->size(0) == M,
+                          "cond_ln_bwd: dextra like cond");
+  TORCH_CHECK(pw.is_cuda() && pw.is_contiguous() && pw.scalar_type() == at::kFloat && pw.dim() == 2 && pw.size(1) == D, "cond_ln_bwd: pw [blocks, 512] fp32");
+  const at::cuda::CUDAGuard g(cond.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const float2* cs = reinterpret_cast<const float2*>(cst.data_ptr());
+  if (cond.scalar_type() == at::kFloat) {
+    cond_ln_bwd_kernel<D, float><<<(unsigned)pw.size(0), RW * 32, 0, stream>>>(dca.data_ptr<float>(), cond.data_ptr<float>(), cs, w.data_ptr<float>(),
+        dextra ? dextra->data_ptr<float>() : nullptr, dcond.data_ptr<float>(), pw.data_ptr<float>(), M);
+  } else {
+    TORCH_CHECK(cond.scalar_type() == at::kBFloat16, "cond_ln_bwd: fp32 or bf16 rows");
+    cond_ln_bwd_kernel<D, bf><<<(unsigned)pw.size(0), RW * 32, 0, stream>>>(dca.data_ptr<float>(), reinterpret_cast<const bf*>(cond.data_ptr()), cs, w.data_ptr<float>(),
+        dextra ? reinterpret_cast<const bf*>(dextra->data_ptr()) : nullptr, reinterpret_cast<bf*>(dcond.data_ptr()), pw.data_ptr<float>(), M);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 }  // namespace
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("cond_ln", &cond_ln); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("cond_ln", &cond_ln);
+  m.def("cond_ln_bwd", &cond_ln_bwd);
+}

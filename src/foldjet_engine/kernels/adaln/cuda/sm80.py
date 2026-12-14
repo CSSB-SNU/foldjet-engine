@@ -200,6 +200,9 @@ def cond_bwd(
     m, dc = cond.shape
     dcond = torch.empty(m, dc, device=cond.device, dtype=cond.dtype)
     pw = torch.empty(warp_blocks_for(m, cond.device), dc, device=cond.device, dtype=torch.float32)
+    if dc in WIDE_COND and not is_sm120(cond.device):
+        _wide_ext_sm80().cond_ln_bwd(dca, cond, cst, lnw, dextra, dcond, pw)
+        return dcond, pw
     _ext().cond_ln_bwd(dca, cond, cst, lnw, dextra, dcond, pw)
     return dcond, pw
 

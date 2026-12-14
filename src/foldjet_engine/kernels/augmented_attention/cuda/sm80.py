@@ -792,6 +792,23 @@ def pair_bias_generic(
     return bo
 
 
+#: pair widths whose backward is the A100-only extension ``sm80/pair_bwd_wide.cu`` (ops.cu and its sm_80 / sm_120a builds unchanged)
+WIDE_BWD_C = (448,)
+
+
+@functools.lru_cache(maxsize=1)
+def _wide_bwd_ext():
+    """The A100 build of ``sm80/pair_bwd_wide.cu``: ``pair_bias_gen_bwd`` at d_pair 448."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_pair_bwd_wide_sm80",
+        sources=[str(_dir / "pair_bwd_wide.cu")],
+        extra_cuda_cflags=[*host_flags(), "-std=c++17", "-O3", "-gencode=arch=compute_80,code=sm_80", f"-I{_dir}"],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
 #: pair-bias backward at any width (``pair_bias_gen_bwd``): the widths (-> elements per tile) and head counts it is instantiated for
 _GEN_BWD_TE = {64: 128, 128: 64, 256: 32, 384: 16, 512: 16}
 GEN_BWD_HEADS = (8, 12, 16, 24)
@@ -800,6 +817,8 @@ GEN_BWD_HEADS = (8, 12, 16, 24)
 def _gen_bwd_te(dp: int, heads: int) -> int | None:
     """Elements per tile of ``pair_bias_gen_bwd`` (``aux_sm80.cuh``'s ``PbBwdCfg``): :data:`_GEN_BWD_TE`, except d_pair 512 with more than 12 heads on
     the RTX 5090 (sm_120a build): 8 (16 elements need 108 / 125 KB of shared memory at 16 / 24 heads, over its 99 KB)."""
+    if dp in WIDE_BWD_C and not _sm120_build():  # 448 (Mol-1, A100): ``sm80/pair_bwd_wide.cu``, the 16-element tile
+        return 16
     te = _GEN_BWD_TE.get(dp)
     if te is not None and dp == 512 and heads > 12 and _sm120_build():
         return 8
@@ -837,7 +856,7 @@ def pair_bias_generic_backward(
     rows = max(1, min(8, nz * tiles // 864))  # about four waves of two blocks per SM
     pw = torch.empty(tiles * -(-nz // rows), heads, c, device=z.device, dtype=torch.float32)
     dz = torch.empty_like(z) if out is None else out
-    _ext().pair_bias_gen_bwd(
+    (_wide_bwd_ext() if c in WIDE_BWD_C else _ext()).pair_bias_gen_bwd(
         z.reshape(nz, nz, c),
         wcm,
         db,

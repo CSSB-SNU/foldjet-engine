@@ -1362,9 +1362,9 @@ def prebuild(target, rows):
         dc, dp, n = int(dims["d_cond"]), int(dims["d_pair"]), int(dims.get("n", 2))
         if (
             (d, d // h) in ((768, 48), (768, 32), (768, 64), (1024, 64))
-            and dc in (128, 256, 384, 768)
+            and (dc in (128, 256, 384, 768) or (dc == 512 and n == 2))  # 512: OpenDDE-v2 (H100 only)
             and n in (2, 4)
-            and dp in (128, 256, 512)
+            and (dp in (128, 256, 512) or (dp == 448 and n == 2))  # 448: Mol-1 (H100 only, token_dit_train_rows_wide.cu)
         ):
             layouts.add((d, d // h, dc, n, dp))
     for (d, hd, dc, n, dp), empty in itertools.product(sorted(layouts), (False, True)):
@@ -1479,9 +1479,9 @@ def _prebuild_sm80(rows):
     yield adaln_sm80._ext_sm80
     from foldjet_engine.kernels._prebuild import _kv
 
-    # the A100 conditioning rows at d_cond 512 (inference only: ``adaln/cuda/sm80/cond_ln_wide.cu``)
+    # the A100 conditioning rows at d_cond 512 (inference and training: ``adaln/cuda/sm80/cond_ln_wide.cu``)
     if any(
-        r["module"] in _SM80_TOKEN and r["mode"] == "eval" and int(_kv(r["dims"]).get("d_cond", 0)) in adaln_sm80.WIDE_COND for r in rows
+        r["module"] in _SM80_TOKEN and int(_kv(r["dims"]).get("d_cond", 0)) in adaln_sm80.WIDE_COND for r in rows
     ):
         yield adaln_sm80._wide_ext_sm80
     yield gemm_epi_sm80._ext  # the fused-epilogue GEMMs of the token block, its transition and conditioning (width-independent)
