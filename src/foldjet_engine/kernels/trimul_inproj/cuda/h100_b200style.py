@@ -133,6 +133,37 @@ def _headers(backward=False):
     return dest
 
 
+@lru_cache(None)
+def _headers_k1_release():
+    """The forward headers with ``TMN_K1_EARLY_REL`` (modified tmn_kernels.cuh, Apache-2.0, Anthropic; 2026-12-14): in the K1 schedule 1 every
+    ring slot goes back to the producer as soon as the MMA group that read it has retired (``wgmma_wait<1>`` after the next slot's group),
+    not after the whole weight block, so a ring longer than one block streams the next block while this one runs. Used only by the
+    inference-only widths' K1 (``K1_DIRECT_INFER`` tiles with the release field); the same MMAs in the same order (planes bit-identical)."""
+    base = _headers(False)
+    dest = T.cache_dir() / ("b200style_headers_" + T._source_digest().hex()[:16] + "_k1rel")
+    for name in ("tmn_kernels.cuh", "tmn_ptx.cuh", "common/tmn_math.cuh"):
+        source = T.read_header(base / name)
+        if name == "tmn_kernels.cuh":
+            anchor = "          wgmma_commit();                                // a group per slot: the wait for the next slot\n"
+            assert source.count(anchor) == 1
+            source = source.replace(
+                anchor,
+                anchor + "          if constexpr (TMN_K1_EARLY_REL != 0 && J > 0 && !G::W_RESIDENT) {   // slot J - 1's group has retired\n"
+                "            wgmma_wait<1>(); __syncwarp(); if (lane == 0) mbar_arrive(barW_empty + slot_of(w_iter + J - 1));\n"
+                "          }\n",
+            )
+            anchor = "          for (int j = 0; j < SPB; ++j) { __syncwarp(); if (lane == 0) mbar_arrive(barW_empty + slot_of(w_iter + j)); }"
+            assert source.count(anchor) == 1
+            source = source.replace(anchor, anchor.replace("int j = 0;", "int j = TMN_K1_EARLY_REL != 0 ? SPB - 1 : 0;"))
+            anchor = "struct K1Cfg {"
+            assert source.count(anchor) == 1
+            pos = source.index(anchor)
+            pos = source.rindex("template", 0, pos)
+            source = source[:pos] + "#ifndef TMN_K1_EARLY_REL\n#define TMN_K1_EARLY_REL 0\n#endif\n" + source[pos:]
+        T.publish_header(dest / name, source)
+    return dest
+
+
 def _config(d, backward=False, n=None, direct=False, h=None):
     if d in INFER_WIDTHS and not backward:
         return K1_DIRECT_INFER[(d, d if h is None else h)]
@@ -166,9 +197,9 @@ K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
 #: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
 #: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
 K1_DIRECT_INFER = {
-    (448, 448): (2, 64, 10, 1, 1),
+    (448, 448): (2, 64, 4, 1, 1, 1, 128, 1),
     (448, 224): (2, 64, 10, 1, 1),
-    (320, 320): (2, 64, 2, 5, 1),
+    (320, 320): (2, 64, 6, 1, 1, 1, 128, 1),
     (320, 160): (2, 64, 2, 5, 1),
 }
 #: The static K3 tile at the inference-only widths, D -> (BN, stages): the last column block is D - (NCB - 1) BN wide

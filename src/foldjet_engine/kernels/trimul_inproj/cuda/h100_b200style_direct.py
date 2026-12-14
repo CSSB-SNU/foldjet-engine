@@ -69,7 +69,7 @@ def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False):
         "-arch=sm_90a",
         "--cubin",
         "-lineinfo",
-        f"-I{K._headers(False)}",
+        f"-I{K._headers_k1_release() if _release(cfg) else K._headers(False)}",
         f"-DMW_MINB={mb}",
         "-DMW_K1_STREAM=1",
         "-DTMN_MASK_TEMPLATE=1",
@@ -84,11 +84,17 @@ def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False):
             ["-DTMN_K1_START_OFFSET=0"] if a == 3 and _ring(cfg) else []
         ),  # three warpgroups: no start offset (a 4-slot ring would deadlock on it)
         *extra,
+        *(["-DTMN_K1_EARLY_REL=1"] if _release(cfg) else []),
     ]
     smem = _smem(d, cfg)
     kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1_direct").kernel(name)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
+
+
+def _release(cfg):
+    """cfg[7] (the inference-only widths' tiles): each ring slot released when its MMA group retires (``K._headers_k1_release``)."""
+    return len(cfg) > 7 and bool(cfg[7])
 
 
 def _ring(cfg):
