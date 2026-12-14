@@ -46,31 +46,45 @@ def _triton_root() -> Path:
 
 
 def fingerprint(root: Path) -> str:
-    """Identity of the files ``triton_key`` hashes: path, size and mtime of each.
+    """Identity of the files ``triton_key`` hashes.
 
-    ``os.walk`` over three directories plus two ``stat`` calls -- no module imports and
-    no file contents read, which is what makes this cheaper than the hash it stands in
-    for. Any edit moves a modification time and any addition or removal moves the set.
+    The Python sources are hashed by CONTENT and everything else by path, size and
+    modification time. Size and mtime alone are not enough for a source file: a
+    filesystem whose mtime granularity is a second (an NFS home, for one) gives a
+    same-size rewrite the same stat, and the memo would then keep a key that no longer
+    describes the installation. The sources are the files anyone edits in place and they
+    are a couple of megabytes; ``libtriton`` and the shipped binaries (``ptxas``,
+    ``libdevice``) are hundreds, are replaced by an installer rather than edited, and are
+    the cost this exists to avoid -- so those keep the stat.
+
+    ``triton_key`` itself hashes the modules ``pkgutil`` finds, which is the same set of
+    sources; the walk here is plain ``os.walk``, so nothing is imported to enumerate it.
     """
     digest = hashlib.sha256()
     extension = (sysconfig.get_config_var("EXT_SUFFIX") or ".so").split(".")[-1]
-    singles = [root / "runtime" / "cache.py", root / "_C" / f"libtriton.{extension}"]
-    for path in singles:
+
+    def by_stat(path: Path) -> None:
         try:
             stat = path.stat()
         except OSError:
             digest.update(f"{path}|missing".encode())
         else:
             digest.update(f"{path}|{stat.st_size}|{stat.st_mtime_ns}".encode())
+
+    def by_content(path: Path) -> None:
+        digest.update(f"{path}|".encode())
+        try:
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        except OSError:
+            digest.update(b"missing")
+
+    by_stat(root / "_C" / f"libtriton.{extension}")
+    by_content(root / "runtime" / "cache.py")
     for tree in _TREES:
         for folder, _, names in sorted(os.walk(root / tree)):
             for name in sorted(names):
                 path = Path(folder) / name
-                try:
-                    stat = path.stat()
-                except OSError:  # pragma: no cover - a file removed mid-walk
-                    continue
-                digest.update(f"{path}|{stat.st_size}|{stat.st_mtime_ns}".encode())
+                (by_content if name.endswith(".py") else by_stat)(path)
     return digest.hexdigest()
 
 

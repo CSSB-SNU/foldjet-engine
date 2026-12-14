@@ -130,10 +130,35 @@ The step's key existed on neither card and is now tuned on both (`BLOCK_M=32`, 8
 pure addition: no stored entry changed, and the LigandMPNN row shapes time the same either side of the merge. Worth 4.32 -> 3.41 us a
 call on the A5000; on the 5090 the call is launch-bound at 4.10 us and the tuning buys nothing (1.02x on the kernel).
 
+Three more keys of the sampling path were in the same position -- reached by `foldjet design sample` and by no requirements row, so
+`_pretune`'s work list never got to them, and each one warned on stderr on every user-visible run. They are tuned on both cards now,
+driven by `generate` itself rather than by rebuilt shapes, so the keys tuned are the keys the command looks up:
+
+| key | where | 5090 | A5000 |
+|---|---|---|---|
+| `mpnn_message_fwd_gemm_gelu_reduce` `bfloat16+float32\|G=1,M=128 \| 384 \| 768` | the decoding step's message reduction | 3 added | 3 added |
+| `mpnn_output_fwd` `float32\|M=512\|LOG_PROB=1` | the step's head at 16 sequences | 1 added | 1 added |
+| `mpnn_edge_tail_fwd_fused_nosave` `bfloat16+float32\|M=2048,NEIGHBORS=48` | the encoder of a short chain, inference | 1 added | 1 added |
+
+A pure addition on both cards, and that is the point rather than a hope: driving the pretuner over a whole `generate` reaches 56 keys,
+51 of which the tables already hold from earlier rounds against requirements rows, and merging those would move measured cells for
+nothing. The shard is filtered to the records whose `(gpu, family, op, key)` the table does not have, so the merge reports **5 added,
+0 changed, 182 kept** (5090: `mpnn_edge_tail` 6 -> 7, `mpnn_message` 4 -> 5, `mpnn_output` 9 -> 10).
+
 The LigandMPNN context kernels (`mpnn_ligand_node`, `mpnn_ligand_pair`, `mpnn_ligand_message`) are NOT in that position and were left
 alone: all seven of their ops have full tables on both cards, and a decoding step never launches them -- `LigandMPNN` subclasses
 `ProteinMPNN` and its ligand context enters through `encode_backbone`, which runs once per structure, before the per-residue loop.
 Re-tuning them would move measured LigandMPNN cells for no decode gain.
+
+## The first Triton launch of a process
+
+A warm `TRITON_CACHE_DIR` does not make the first launch cheap: `triton.runtime.cache.triton_key()` SHA-256s `libtriton.so` and every
+compiler / backend / language source to build the first half of the cache key, which is **183.5 ms** on the 5090 box, once per process
+(Triton `lru_cache`s it). Profiled on an MPNN encoder pass, of the first call's 0.406 s under cProfile, `jit.run` is 0.264 s,
+`compile` 0.207 s, `get_cache_key` 0.201 s and `triton_key` 0.185 s of that; the second call of the same kernel is 2.7 ms.
+`kernels/_triton_key.py` keeps that value between processes under a fingerprint of the files it hashes (path, size, mtime: 1.8 ms
+instead of 183.5), hands back exactly what Triton derives, and falls back to Triton's own path for anything it cannot vouch for
+(`FOLDJET_TRITON_KEY_CACHE=0` to turn it off).
 
 ## Limits
 
