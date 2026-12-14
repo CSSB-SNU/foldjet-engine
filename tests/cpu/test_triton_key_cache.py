@@ -63,7 +63,12 @@ def test_the_cache_directory_is_found_without_the_environment(monkeypatch):
 
 
 def test_a_touched_file_changes_the_fingerprint(tmp_path):
-    """The whole safety argument: a changed file must not keep a stored key alive."""
+    """The whole safety argument: a changed file must not keep a stored key alive.
+
+    The rewrite here is the same length as what it replaces and lands in the same
+    modification-time tick, which is what a one-second mtime granularity gives a source
+    edited in place -- it is why the sources are hashed by content and not by stat.
+    """
     for tree in _triton_key._TREES:
         (tmp_path / tree).mkdir()
         (tmp_path / tree / "mod.py").write_text("x = 1\n")
