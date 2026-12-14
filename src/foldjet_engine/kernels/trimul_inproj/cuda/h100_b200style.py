@@ -660,6 +660,22 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     ab = x.new_empty((2 * h, rows, n))
                     front(x, weights, mask, gi, bi, ab, xs)
                     tri = _contract(ab, _per_direction(h, direction), direction)
+        elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
+            # the generic K1 (D512: OpenDDE-v2) in two halves of the hidden channels, as the direct K1's ``_front_contract_halves``: the
+            # planes are 2 h rows of [rows, n] bf16 (30 GiB at L3968, the structural-token refiner of FoldJet 5I28 OpenDDE-v2 n = 16, where
+            # they were the largest block next to x, tri and the previous update); a half is 15 GiB. Each channel's planes and contraction
+            # are independent of the others', so the result equals the one-call route's.
+            ab = None
+            hc = h // 2
+            pm = owned_bf16_mask(mask, n, x.device, bsz)
+            tri = x.new_empty((h, rows, n))
+            for c0 in (0, hc):
+                w1 = x.new_empty((4 * hc, d))
+                pack_into_cuda(w1, *(w[c0 : c0 + hc] for w in weights))
+                half = x.new_empty((2 * hc, rows, n))
+                _front(x, w1, pm, gi, bi, half, xs)
+                _contract(half, hc, direction, out=tri[c0 : c0 + hc])
+                del half, w1
         else:
             ab = x.new_empty((2 * h, rows, n))
             w1 = x.new_empty((4 * h, d))
