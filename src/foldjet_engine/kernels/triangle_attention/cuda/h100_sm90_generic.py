@@ -492,6 +492,11 @@ def _forward(
     assert need or not dh, "64-channel heads: the width-generic path is the training core"
     HD = H * dc
     M = B * L * L
+    # a length that is a multiple of 64 but not of 128 (inference): no padded pair; the unfused fp16 route (LayerNorm kernel, cuBLAS fp16 GEMMs,
+    # the 64-token bias kernel, the tail-tile fp16 core); the fused fronts and the LN + bias kernel are tiled at 128 tokens of a row
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as _t64
+
+    t64 = (not need) and _t64.odd64(L) and _core_mod.INFERENCE_FP16 and head_dim in (D, COMPACT)
     g = _glue()
     x = pair.contiguous().view(M, C)
     scale = head_dim**-0.5
@@ -506,6 +511,7 @@ def _forward(
         (not need)
         and (C, HD) in _FRONT_L
         and L <= max(_FRONT_L[(C, HD)], compact_l)
+        and not t64
         and _front(FRONT_DEFS) is not None
         and tuple(wcat.shape) == (4 * HD + _hp(H), C)
     )
@@ -513,7 +519,7 @@ def _forward(
         # LABELED (default off): the fp16-route front also below ``_FRONT_L`` (the bf16 front's bits change; see FRONT_Y16_SHORT)
         fused = False
     # inference on the fp16 core (h100_sm90.INFERENCE_FP16): q / k / v and the bias in fp16, from the fused front or (L > 256) fp16 GEMMs
-    h16 = (not need) and _core_mod.INFERENCE_FP16 and (fused or L > 256)
+    h16 = (not need) and _core_mod.INFERENCE_FP16 and (fused or L > 256 or t64)
     # heads of 16 channels on the fused front + fp16 core: q / k / v / g / u stay compact (16 channels a head; the core's loads zero-pad
     # them to 32), half the bytes of the padded layout through the front's stores, the core's loads and the out-projection
     compact = fused and h16 and compact_ok and L <= compact_l
@@ -526,6 +532,7 @@ def _forward(
         and h16
         and not fused
         and (not need)
+        and not t64
         and head_dim == D
         and (C, HD) in _FRONT_Y16_KEYS
         and L > 256
@@ -604,7 +611,7 @@ def _forward(
         )
     if fused or y16:
         pass
-    elif need or L > 256:
+    elif need or L > 256 or t64:
         ww = _half(wcat) if h16 else wcat
         if need and gate_bias is not None:
             # training with RoseTTAFold3's gate bias: in the GEMM's epilogue (one rounding, as the reference's biased projection)
@@ -616,7 +623,11 @@ def _forward(
         if not lnbias:  # (lnbias: the bias came out of the LayerNorm kernel)
             bias = torch.matmul(y, ww[4 * HD :].t())  # [M, Hp]
             # the dh core takes the bias in natural units, the wgmma core pre-divided by the scale
-            sbias = g.front_bias(bias, front_mask, B, L, H, 0, 1.0 if dh else scale)
+            sbias = (
+                _t64.front_bias(bias, front_mask, B, L, H, 0, scale, not flip)
+                if t64
+                else g.front_bias(bias, front_mask, B, L, H, 0, 1.0 if dh else scale)
+            )
     else:
         # short inference calls: one GEMM for q | k | v | g | bias (a launch less); beyond L 256 the extra tile column costs more
         qkvg = _lt().lt_mm(y, wcat, None, 0, False, None, None)  # [M, 4 HD + Hp]
@@ -625,6 +636,8 @@ def _forward(
         q, k, v, gt = _views(qkvg, B, L, HD, H, dc)
     if flip:
         sbias = _core_mod.flip_bias(sbias, mask)
+        if t64:
+            sbias = _t64.pad_bias(sbias)
     if gate_bias is not None and not need:  # RoseTTAFold3's gate bias, laid out like the gate's (heads padded to its channels)
         hd = gate_bias.numel() // H
         gt.add_(F.pad(gate_bias.view(H, hd), (0, dq - hd)).to(gt.dtype))
@@ -638,6 +651,8 @@ def _forward(
             o, lse, _, u = _core_mod._core_f8pv().triattn_fwd_h16(
                 q, k, k, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr, vt=vt, vscale=vs
             )
+        elif t64:  # the tail-tile core (the bias rows padded to a key tile, -inf past L)
+            o, lse, _, u = _t64.core_h16().triattn_fwd_h16(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L))
         elif h16:  # inference: the dead trailing key tiles skipped
             o, lse, _, u = _core_mod.core_h16().triattn_fwd_h16(
                 q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr

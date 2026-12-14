@@ -194,6 +194,10 @@ def _infer_body(kind, args, eps, n_head, head_dim, trans, out=None, flip=False, 
     mask = args[9]
     gate_bias, out_bias = (t if t.numel() else None for t in args[11:13]) if len(args) > 11 else (None, None)
     mask = mask if mask.numel() else None
+    if kind == FUSED and pair.shape[-1] == 128 and _t64().odd64(pair.shape[1]) and _rows_blocks(kind, pair, n_head) == 1:
+        # a length that is a multiple of 64 but not of 128 (``_native``): the tail-tile kernels, no padded pair
+        wq4, wb16, wo16 = _packed(kind, tuple(weights))
+        return _t64().inference(pair, lnw.float(), lnb.float(), wq4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias)
     blocks = _rows_blocks(kind, pair, n_head)
     if blocks > 1:
         wcat, wo_p = _packed(GENERIC, tuple(weights))
@@ -490,6 +494,26 @@ class _TriAttnFn(torch.autograd.Function):
         grads = _bwd_op(kind, [dy, pair, *params[:8], drop, *params[8:]], saved, eps, n_head, head_dim, trans, variant)
         grads = [g if g.numel() else None for g in grads]  # empty: an absent variant parameter
         return (None, None, None, None, None, None, *grads, None, None)
+
+
+def _t64():
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
+
+    return h100_t64
+
+
+def _native(module, kind: int, pair: torch.Tensor, needs_grad: bool, drop) -> bool:
+    """The call runs on the tail-tile kernels at its own length (a multiple of 64, not of 128; no padded copy): inference of the fused
+    d_pair-128 path and of the width-generic path on the fp16 core (heads of 32 / 16 channels)."""
+    if needs_grad or drop is not None or not _t64().odd64(pair.shape[1]):
+        return False
+    if _rows_blocks(kind, pair, module.n_head) != 1:
+        return False
+    if kind == FUSED:
+        return pair.shape[-1] == 128
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as core_mod
+
+    return core_mod.INFERENCE_FP16 and module.to_query.weight.shape[0] // module.n_head in (32, 16)
 
 
 def _padded(length: int) -> int:
@@ -843,7 +867,7 @@ def _forward_one(
     keys are masked, the padded rows and columns are dropped from the result).  Without grad or dropout: the forward kernels on cached
     bf16 weight packs; otherwise the autograd function (the parameters go in as they are and get gradients in their dtype)."""
     B, L = pair.shape[:2]
-    Lp = _padded(L)
+    Lp = L if _native(module, kind, pair, needs_grad, drop) else _padded(L)
     # the ending node reads and writes its pair through the transposed row map (4-D tensor maps / a row index), without copies
     trans = not module.starting
     # AF3's ending-node bias: transposed between the front and the core (inference; see ``_kind``)

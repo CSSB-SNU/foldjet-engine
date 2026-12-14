@@ -718,6 +718,9 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
     vt, vs = (res[5], vtargs[3]) if vtargs is not None else (None, None)
     if calib:
         vt, vs = quantize_v_static(v.view(B, L, L, nh, D), _SITE)
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
+
+    odd = h100_t64.odd64(L) and INFERENCE_FP16  # a multiple of 64, not of 128: the tail-tile core, no padded pair (the wide front tiles 64 rows)
     if flip:
         sbias = flip_bias(sbias, mask)
     shp = (B, L, L, nh, D)
@@ -734,6 +737,10 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
             **key_args(mask, L),
             vt=vt,
             vscale=vs,
+        )[3]
+    elif odd:
+        u = h100_t64.core_h16().triattn_fwd_h16(
+            q.view(shp), k.view(shp), v.view(shp), h100_t64.pad_bias(sbias), D**-0.5, False, g.view(shp), False, **key_args(mask, L)
         )[3]
     elif INFERENCE_FP16:  # the dead trailing key tiles skipped
         u = core_h16().triattn_fwd_h16(
