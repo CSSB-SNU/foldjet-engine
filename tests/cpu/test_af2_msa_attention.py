@@ -187,3 +187,25 @@ def test_af2_state_dict_loader_shapes():
     assert sd["to_out.weight"].shape == (C, H * D)
     assert sd["to_bias.weight"].shape == (H, Z)
     assert sd["to_gate.bias"].shape == (H * D,)
+
+
+def test_bias_free_build_is_a_build_and_leaves_the_biased_one_alone():
+    """``BIAS_FREE=1`` is a compile-time parameter of the sm_90a core, not a runtime flag: the biased define set -- which the token DiT
+    and AttentionPairBias also build with -- must be exactly what it was, or their artifacts would be rebuilt and their cells move."""
+    from foldjet_engine.kernels.msa_attention.cuda import h100
+
+    assert h100._defs(8, 32, 32) == ("DHP=32", "ROW_WIDTH=256", "NWG=2")
+    assert h100._defs(8, 32, 32, dq=True) == ("DHP=32", "ROW_WIDTH=256", "NWG=2", f"RSQDV={32**-0.5!r}f")
+    assert h100._defs(8, 32, 32, bias_free=True) == ("DHP=32", "ROW_WIDTH=256", "NWG=2", "BIAS_FREE=1")
+    # the backward's dK / dV pass of a bias-free attention has no bias gradient to write (the kernel's own static_assert)
+    assert h100._defs(8, 32, 32, bias_free=True, extra=("DBIAS=0",))[-2:] == ("BIAS_FREE=1", "DBIAS=0")
+
+
+def test_column_attention_cuda_floor_is_a_reason():
+    """The H100 core attends over the MSA ROWS in tiles of 128, so a shallower stack is refused -- with a reason, never an exception
+    (``modules/primitives.BackendModule``), and the module runs on ``pytorch`` / ``triton`` there."""
+    from foldjet_engine.modules.msa import COLUMN_CUDA_MIN_DEPTH
+
+    m = MSAColumnAttention(32, 4, p_drop=0.0)
+    why = m._supports_cuda(torch.zeros(1, COLUMN_CUDA_MIN_DEPTH - 1, 8, 32))
+    assert why and "MSA depth" in why and str(COLUMN_CUDA_MIN_DEPTH) in why

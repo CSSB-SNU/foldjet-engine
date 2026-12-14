@@ -37,6 +37,13 @@ using namespace tmn; using namespace tmn::sm90;
 #ifndef NOBIAS
 #define NOBIAS 0                 // FLOOR diagnostics only: skip the bias tile (K / V traffic alone)
 #endif
+#ifndef BIAS_FREE
+#define BIAS_FREE 0              // 1: the attention has NO bias term -- the bias tiles are neither loaded nor read and S^T is seeded
+#endif                           // with (key mask - LSE)^T alone (AlphaFold 2's MSA column attention:
+                                 // kernels/msa_attention/cuda/h100.py). There is no bias gradient, so DBIAS must be 0. The caller
+                                 // still passes a bias tensor, for the shapes and a valid tensor map; not one of its bytes is read,
+                                 // and its per-stage shared-memory tiles are not allocated. The biased build (0) is untouched: every
+                                 // difference is inside `if constexpr (BIAS_FREE)` or an offset the build fixes.
 #ifndef LAZY
 #define LAZY 8.0f                // running-max slack in log2 units (0: exact running max)
 #endif
@@ -59,6 +66,7 @@ using namespace tmn; using namespace tmn::sm90;
 #define DB_PER_SAMPLE 0          // own [sample, head, key, query] slice; caller reduces samples in fixed order
 #endif
 static_assert(!DB_PER_SAMPLE || (DBIAS && DBC == 1 && !RV4), "per-sample dBias requires the direct one-sample writer");
+static_assert(!BIAS_FREE || (!DBIAS && !PSB && DBC == 1), "a bias-free build has no bias and no bias gradient");
 #ifndef DHP
 #define DHP 48
 #endif
@@ -167,7 +175,9 @@ TMN_DEVI void red_v4(float* p, float a, float b, float c, float d) {
 
 // stage: Q (64 queries, 64 wide), dO (same), the bias tile of each warpgroup (64 queries x 64 keys), LSE and D (64 each)
 constexpr int QB = 64, SQT = QB * 128, SBT = QB * 128;
-constexpr int OFF_QT = 0, OFF_DOT = SQT, OFF_BT = 2 * SQT, OFF_LD = OFF_BT + NWG * SBT;
+// BIAS_FREE: the warpgroups' bias tiles are not allocated, so a stage is 16 KB narrower and two CTAs of this kernel fit one SM's
+// shared memory where one did before.
+constexpr int OFF_QT = 0, OFF_DOT = SQT, OFF_BT = 2 * SQT, OFF_LD = OFF_BT + (BIAS_FREE ? 0 : NWG * SBT);
 constexpr int ST_BYTES = (OFF_LD + 2 * QB * 4 + 1023) / 1024 * 1024;   // 128-B swizzled tiles need 1 KB slots
 constexpr int OFF_KV = STAGES * ST_BYTES;                            // K and V tiles (64 NWG keys each), read once
 constexpr int SKV = 64 * NWG * 128;
@@ -221,11 +231,12 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         const int nb = QROT ? (n + rot) % nblocks : n;               // the query block this stage carries
         mbar_wait(&empty[s], ((n / STAGES) & 1) ^ 1);
         uint8_t* slot = sm + s * ST_BYTES;
-        mbar_arrive_expect_tx(&full[s], 2 * QB * QW * 2 + NWG * SBT + 2 * QB * 4);
+        mbar_arrive_expect_tx(&full[s], 2 * QB * QW * 2 + (BIAS_FREE ? 0 : NWG * SBT) + 2 * QB * 4);
         tma_load_2d(slot + OFF_QT, &mq, &full[s], qcol, samp * L + nb * QB);
         tma_load_2d(slot + OFF_DOT, &mdo, &full[s], qcol, samp * L + nb * QB);
-        for (int w = 0; w < NWG; ++w)
-          tma_load_2d(slot + OFF_BT + w * SBT, &mbias, &full[s], k0 + 64 * w, (PSB ? head * A + samp : head) * L + nb * QB);
+        if constexpr (!BIAS_FREE)
+          for (int w = 0; w < NWG; ++w)
+            tma_load_2d(slot + OFF_BT + w * SBT, &mbias, &full[s], k0 + 64 * w, (PSB ? head * A + samp : head) * L + nb * QB);
         const size_t li = ((size_t)samp * H + head) * L + nb * QB;
         asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                      :: "r"(smem_u32(slot + OFF_LD)), "l"(LSE + li), "r"(QB * 4), "r"(smem_u32(&full[s])) : "memory");
@@ -279,6 +290,20 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         lse[2 * j] = a.x; lse[2 * j + 1] = a.y; dd[2 * j] = d.x; dd[2 * j + 1] = d.y;
       }
       // seed S^T with (bias - LSE)^T: ldmatrix.trans of the [query, key] tile gives each thread its (key, query pair)
+      if constexpr (BIAS_FREE) {                                     // no bias term: seed (key mask - LSE)^T
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            sc[4 * j + 2 * h] = kmv[h] - lse[2 * j];
+            sc[4 * j + 2 * h + 1] = kmv[h] - lse[2 * j + 1];
+            if constexpr (APB_NATURAL) {
+              sc[4 * j + 2 * h] = (-lse[2 * j] * LN2F) * IRSQDV;
+              sc[4 * j + 2 * h + 1] = (-lse[2 * j + 1] * LN2F) * IRSQDV;
+            }
+          }
+        }
+      } else {
       const uint32_t sbt = slot + OFF_BT + wg * SBT;
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -296,6 +321,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
             sc[4 * j + 2 * h + 1] = (b.y - lse[2 * j + 1] * LN2F) * IRSQDV;
           }
         }
+      }
       }
       wgmma_fence();
 #pragma unroll

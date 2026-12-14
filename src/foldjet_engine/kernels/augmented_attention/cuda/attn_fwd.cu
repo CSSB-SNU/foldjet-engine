@@ -44,6 +44,12 @@ using namespace tmn; using namespace tmn::sm90;
 #ifndef NOBIAS
 #define NOBIAS 0                 // FLOOR diagnostics only: skip the bias tile (K / V traffic alone)
 #endif
+#ifndef BIAS_FREE
+#define BIAS_FREE 0              // 1: the attention has NO bias term -- the bias tile is neither loaded nor read and the score
+#endif                           // accumulator is seeded with the key mask alone (AlphaFold 2's MSA COLUMN attention, which carries
+                                 // no pair bias: kernels/msa_attention/cuda/h100.py). The caller still passes a bias tensor, for the
+                                 // shapes and a valid tensor map; not one of its bytes is read. The biased build (0) is untouched:
+                                 // every difference is inside `if constexpr (BIAS_FREE)`, so its instruction stream is unchanged.
 #ifndef LAZY
 #define LAZY 8.0f                // running-max slack in log2 units (0: exact running max)
 #endif
@@ -77,6 +83,7 @@ static_assert(APB_KS == 1 || FCLS == 1, "key splits do not combine with clusters
 static_assert(!PSB || FCLS == 1, "a per-sample bias tile is not shared, so there is nothing to multicast");
 static_assert(DH == 16 || DH == 32 || DH == 48 || DH == 64, "unsupported head width");
 static_assert(DM % DH == 0, "row width must contain complete heads");
+static_assert(!BIAS_FREE || (!PSB && FCLS == 1), "a bias-free build has no bias tile to make per sample or to multicast");
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2F = 0.6931471805599453f;
 constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float
@@ -228,7 +235,7 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
           mbar_arrive_expect_tx(&full[s], BN * QW * 2);
           tma_load_2d(slot + SKV, &mv, &full[s], qcol, samp * L + n * BN);
         } else {
-          if (NOBIAS) { mbar_arrive(&full[s]); continue; }
+          if (NOBIAS || BIAS_FREE) { mbar_arrive(&full[s]); continue; }   // no bias tile: a plain arrive, no transaction bytes
           mbar_arrive_expect_tx(&full[s], SB);
           if (FCLS == 1) tma_load_2d(slot + 2 * SKV, &mbias, &full[s], n * BN, brow);
           else if (rank == (uint32_t)(n % FCLS))                     // one rank per block issues, rotating
@@ -286,6 +293,20 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         if (HASM) { const float2 t = *reinterpret_cast<const float2*>(kmr + n * BN + j * 8 + cb); mk[2 * j] = t.x; mk[2 * j + 1] = t.y; }
         else { mk[2 * j] = 0.f; mk[2 * j + 1] = 0.f; }
       }
+      if constexpr (BIAS_FREE) {                                    // no bias term: the seed is the key mask alone (or zero)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            sc[4 * j + 2 * h] = HASM ? mk[2 * j] : 0.f;
+            sc[4 * j + 2 * h + 1] = HASM ? mk[2 * j + 1] : 0.f;
+            if constexpr (APB_NATURAL) {
+              sc[4 * j + 2 * h] *= IRSQDV;
+              sc[4 * j + 2 * h + 1] *= IRSQDV;
+            }
+          }
+        }
+      } else {
       const uint32_t sbn = slot + 2 * SKV + wg * 8192;
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -303,6 +324,7 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
             sc[4 * j + 2 * h + 1] *= IRSQDV;
           }
         }
+      }
       }
       wgmma_fence();
 #pragma unroll

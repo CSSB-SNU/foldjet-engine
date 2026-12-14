@@ -34,7 +34,7 @@ Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernel
 | module | pytorch | cuda (H100) | triton |
 |---|---|---|---|
 | `MSARowAttentionWithPairBias` | reference | the core on `kernels/augmented_attention/cuda` (`attn_fwd` / `attn_dq` / `attn_dkv`), wired by `kernels/msa_attention/cuda/h100.py` | `kernels/msa_attention/triton/main.py` |
-| `MSAColumnAttention` | reference | the same core over the MSA rows (MSA depth >= 128: the core's query tile) | the same Triton core, no bias |
+| `MSAColumnAttention` | reference | the same core in its BIAS-FREE build (`BIAS_FREE=1`) over the MSA rows (MSA depth >= 128: the core's query tile) | the same Triton core, no bias |
 | `MSAColumnGlobalAttention` | reference | -- | -- |
 
 ### Why there is no new CUDA kernel
@@ -53,6 +53,128 @@ plane with `DB_PER_SAMPLE=1`; the rows run in chunks whose partial sums are adde
 Everything else is the module's own statements: the two LayerNorms, the q / k / v / gate projections, the pair-bias plane, the gate, the
 out-projection with its bias, the residual and the shared dropout.
 
+### The bias-free build (`BIAS_FREE=1`)
+
+`MSAColumnAttention` has no pair bias. The sm_90a core had no bias-free build, so the wiring handed it a ZEROED `[H, M, M]` plane and
+every CTA streamed it: a key block costs 4 KB of K, 4 KB of V and **16 KB of bias**, two thirds of the core's TMA bytes spent on a tile
+of zeros, plus the allocation and the zero fill of the plane on every call.
+
+`BIAS_FREE=1` is the bias-free build of all three kernels. It is a BUILD (a compile-time parameter), not a runtime flag, so the biased
+instantiation keeps its own instruction stream: every difference is inside an `if constexpr (BIAS_FREE)`, and the biased builds of
+`attn_fwd` / `attn_dq` / `attn_dkv` -- the token DiT's and AttentionPairBias's, a shared and measured model -- compile to SASS that is
+identical instruction for instruction to the pre-change sources. Checked, not asserted: **12 define sets** (the token DiT's forward and
+its `FWD_BF16` variant, its dQ, its three dK/dV builds; AttentionPairBias's `NWG=1` inference core and its natural-unit dQ; the `PSB`
+and `PSB_DB` per-sample builds; the MSA biased forward and dbias builds) compiled from the pre-change sources and from these, then
+`cuobjdump -sass` compared line for line -- 12 identical, 0 differing (job 80403). What the build changes:
+
+* the producer warp does not issue the bias tile and expects no transaction bytes for it (a plain `mbar_arrive` keeps the barrier's
+  arrival count), so the K / V stream is all a key block costs;
+* the consumer does not `ldmatrix` the tile: the score accumulator is seeded with the key mask alone (`attn_fwd`), with
+  `mask - LSE` (`attn_dq`) or with `(mask - LSE)^T` (`attn_dkv`);
+* `attn_dkv` does not ALLOCATE its per-stage bias tiles either (`OFF_LD`), which takes 16 KB off every stage -- 48 KB off the kernel --
+  so two CTAs of the dK / dV pass fit one SM's shared memory where one did before;
+* there is no bias gradient: the build is paired with `DBIAS=0` and a one-element stand-in for the dbias output (a `static_assert` in
+  each kernel refuses the combinations that would need one).
+
+The call still hands the kernels a (zeroed) `[H, M, M]` bias tensor: the host code reads it for the shapes H and L and builds a tensor
+map from it, and not one of its bytes is read. One plane per (heads, length) serves every call (`h100._zero_bias`, an `lru_cache`), so
+it is not an allocation and a fill per call either; it is kept zeroed rather than uninitialised so that a build which somehow kept its
+bias tile would still compute the right answer.
+
+**What it bought, measured: nothing on the clock.** At L 215 and 256 MSA rows the column attention's `cuda` call was 0.823 / 2.980 ms
+with the zeroed plane and is 0.826 / 2.987 without it; at 512 rows 1.702 / 5.878 against 1.695 / 5.784. The bias tile is a TMA load that overlaps the K / V stream
+in the same pipeline, and the plane itself is 1-4 MB, so the 215 CTAs of a residue column re-read it from L2. It was never on the
+critical path, and **it was not why `triton` was faster** (that is `Where the column attention stands` below). The build stays, because
+reading a megabyte of zeros per call to add zero to every logit is not something a kernel should do, and because it is what pays for
+`attn_dkv`'s shared-memory halving -- but the gap it was supposed to close, it did not close.
+
+### Where the column attention stands (why `triton` was faster, and still is)
+
+The bias plane was not it. The attention CORE on its own, over A = 215 independent rows of M keys with no bias, 8 heads of 32, bf16,
+H100, ms forward / forward+backward -- each backend's core as its module calls it, the same operands for both:
+
+| keys (the MSA depth) | engine `cuda` core | `triton` core | one fp32 -> bf16 pass of `[A M, H d]` |
+|---|---|---|---|
+| 128 | 0.095 / 0.469 | 0.094 / 0.392 | 0.024 |
+| 256 | 0.202 / 0.992 | 0.159 / 0.606 | 0.042 |
+| 512 | 0.567 / 2.588 | 0.375 / 1.567 | 0.071 |
+
+The `cuda` figure is the kernel PLUS the wiring the kernel's conventions ask for: q pre-multiplied into log2 units, the key mask as an
+fp32 plane, and the fp32 `O` the backward's `delta = rowsum(dO o)` reads, which the module's gate then wants in bf16. At 256 rows the
+kernel itself is **0.138 ms of that 0.202 ms** (`attn_fwd` timed on its own operands), and the last column says what one of those
+conversion passes costs. The wiring is as thin as it goes now -- the q scale is one bf16 pass (not an fp32 round trip), the key mask is
+one `where`, the zero plane is cached, `delta` is two kernels into the core's own `[A, H, L]` layout, and `BWD_BF16=1` has dQ / dK / dV
+come back bf16 (the kernels round the same fp32 accumulator the caller used to round afterwards), which took three full conversion
+passes out of every backward.
+
+Nor is it the build. The forward KERNEL alone (no wiring on either side), over the knobs that change the CTA's shape and its pipeline:
+
+| build | L 256 | L 512 |
+|---|---|---|
+| `NWG=2 STAGES=3` (shipped) | **0.138** | **0.455** |
+| `NWG=2 STAGES=2` | 0.134 | 0.444 |
+| `NWG=1 STAGES=3` (64-query tile) | 0.176 | 0.678 |
+| `NWG=2 STAGES=4` | 0.200 | 0.687 |
+| `NWG=1 STAGES=4` | -- | 0.680 |
+| the whole `triton` core path, same shape | 0.159 | 0.371 |
+
+(`APB_KS=2` does not build with `NWG=2`. The Triton figures are its core CALL -- kernel plus its own two-kernel key mask -- so the
+comparison is generous to it by those few microseconds.) The shipped build is the best of them to within 3 %, where the gap to close is
+30-60 %. And it says where the gap is: at L 256 the engine's KERNEL is already the faster of the two (0.138 against a 0.159 call) and
+the call loses on the 0.064 ms of wiring around it -- 0.042 of which is the one fp32 -> bf16 pass over `O`; at L 512 the kernel itself is 1.2x the Triton one
+and the wiring adds the rest. On the BACKWARD the two dQ / dK-dV passes are 1.5-1.7x the Triton ones at every depth (0.79 against 0.45
+ms at 256 keys, after `BWD_BF16` took every conversion out), and no flag moves that.
+
+What is left is the design point. The sm_90a core is a 288-thread CTA holding ~100 KB of shared memory, two CTAs an SM (18 warps of
+64), written for the token DiT's L 768-2048, where one CTA streams 12-32 key blocks and the TMA pipeline runs in steady state. A column
+attention hands it L = the MSA depth -- 2 to 8 key blocks -- over 215 independent residue columns, which is a latency-bound regime: the
+Triton core's 128-thread programs reach several times that occupancy and win it. Closing this is a kernel of a different shape (small
+tiles, many warps, one CTA per few rows), not a flag on this one. Until then `cuda` is the H100 backend of record for the module and
+`triton` is measurably faster on this one op -- stated here rather than hidden.
+
+### The extra-MSA stack's 8-wide heads, and why there is no 8-wide core
+
+The extra-MSA stack runs AlphaFold-Multimer's Evoformer config against `extra_msa_channel` 64 with `num_head` 8 -- **8 heads of 8** --
+against the same pair width 128, four blocks. The core is built for heads of 16 / 32 / 48 / 64 (the 128-byte TMA swizzle its shared
+tiles are laid out in cannot address a 16-byte box), so those heads are zero-padded to 16 and the tensor cores do twice the QK and PV
+work they need. What that costs, measured (A = 215 rows of 256 keys, 8 heads, the core on its own, ms forward / forward+backward):
+
+| head width | build | core |
+|---|---|---|
+| 8 | `DHP=16` | 0.263 / 1.252 |
+| 16 | `DHP=16` | 0.212 / 1.193 |
+| 32 | `DHP=32` | 0.314 / 1.577 |
+
+Head widths 8 and 16 are the SAME build and the same kernel work: the 0.051 ms between them is the caller's zero-padding of q / k / v
+(and the slice back), not the tensor cores. The tensor-core half is bounded by the step from 16 to 32 channels a head, 0.102 / 0.385 ms
+for a DOUBLING, so an exact 8-wide core could take at most half of that -- **0.051 ms forward, 0.192 ms forward+backward** -- off the
+padded one.
+
+Against the module that would use it, the extra-MSA row attention at L 215 (ms forward / forward+backward):
+
+| MSA rows | `pytorch` | `cuda` | `triton` |
+|---|---|---|---|
+| 256 | 1.867 / 4.554 | 0.687 / 2.942 | 1.226 / 3.129 |
+| 512 | 3.486 / 8.303 | 1.207 / 4.654 | 2.218 / 5.006 |
+
+So the whole prize is **7.4 % of the forward and 6.5 % of forward+backward** at 256 rows (and the padding of q / k / v, another 7 % of
+the forward, is the caller's to remove if it is ever worth it) -- on a call where `cuda` is already 1.8x `triton` and 2.7x `pytorch`.
+An 8-wide core is not a template parameter on this one: a 16-byte TMA box needs a different swizzle, the `ldmatrix` fragment layout and
+the `m64n8k16` MMA path change with it, and the dQ pass's `RSQDV` geometry goes with them -- a kernel of its own, for at most that.
+**Not worth building**, and the number is here so the next person does not have to guess.
+
+### Prebuild (the wheel ships these builds)
+
+The core's layouts are the MSA ones -- `(DHP, ROW_WIDTH, NWG)` no TokenDiT or AttentionPairBias row asks for -- so they need requirement
+rows and a recipe of their own, or they would JIT on the first call of an installed engine (~2 minutes each) instead of shipping in the
+kernels wheel. `requirements/requirements_kernel.csv` carries family `msa_attention` (`msa_attention_attn_fwd_sm90`,
+`..._attn_dq_sm90`, `..._attn_dkv_sm90`, and the Triton passes), and `kernels/msa_attention/cuda/__init__.py:prebuild` expands them into
+calls of the runtime's own loader, so a planned artifact has the key the runtime computes. Per layout (`n_head` heads of `d_hidden`,
+padded to 16 / 32 / 48 / 64): `attn_fwd`; for a train row `attn_dq` (whose `RSQDV` is the REAL head width's) and `attn_dkv` with
+`DBIAS=0`; `attn_dkv` with `DB_PER_SAMPLE=1` only where there is a bias to differentiate; and the `BIAS_FREE=1` build of each where the
+attention has no bias term (`MSAColumnAttention`). The family's files live under `kernels/augmented_attention/cuda`, which
+`_prebuild.lives_in` records.
+
 `MSAColumnGlobalAttention` has no kernel backend and should not get one: its attention is a MATVEC per (residue, head) -- one averaged
 query against M keys of 8 channels -- while the work of the op is the gate and out-projection GEMMs over `[B L M, 64]`, which are cuBLAS
 whatever the backend. It belongs to the extra-MSA stack (4 blocks), and colabdesign's AlphaFold-Multimer design config runs that stack
@@ -66,10 +188,20 @@ MSA stack per core call (B > 1 runs one sample at a time, each sample's output e
 additionally refuses an MSA below 128 rows -- its queries ARE the rows, so a design run's two rows would pad 2 -> 128; it runs on
 `pytorch` / `triton` there.
 
+One hazard of the core worth knowing: it takes `kmask` as a raw pointer and reads it as a row-major `[rows, length]` plane, with no
+check of its layout. The column attention's mask arrives as a transposed view (`[B, M, L]` attended as `[B, L, M]`), and an elementwise
+op over a permuted input may hand back a permuted OUTPUT -- which the kernel would then read as its own transpose, silently and with no
+error anywhere. `h100.key_bias` ends in `.contiguous()` and `h100.attention` re-checks; both are free when the input already is.
+
+The 128-row floor is where the measurement puts it, not a kernel limit: below it the padding is most of the call (two rows pad to 128)
+and `pytorch` and `triton` are both ahead; at 128 rows and above `cuda` is ahead of `pytorch` (2.0x / 2.8x / 3.9x forward at
+128 / 256 / 512 rows) and the padding is zero, since 128 divides each of them. The bias-free build did not move it.
+
 The `triton` core (`kernels/msa_attention/triton/main.py`) is the portable fallback and takes the per-row additive key mask inside the
 kernel; four passes (flash forward with the row LSE, `delta = rowsum(dO o)`, dK / dV, dQ) plus a dbias pass of its own over the
 (query block, key block) tiles that sums the rows inside the program -- no atomics, no per-row buffer. On an H100 a `triton` selection in
-a real run is a bug.
+a real run is a bug -- and on `MSAColumnAttention` it is also, today, the faster of the two: see
+`Where the column attention stands` above, which says by how much and why.
 
 ## Accuracy
 
@@ -145,22 +277,46 @@ two, and `subbatch_size` 4, AlphaFold-Multimer's stock `global_config`. The engi
 
 L 215 (PD-L1 plus a 100-residue binder), 8 heads of 32, ms forward / forward+backward:
 
-| MSA rows | AF2/XLA (sub None) | AF2/XLA (sub 4) | engine pytorch | engine cuda | cuda vs AF2's best |
-|---|---|---|---|---|---|
+| MSA rows | AF2/XLA (sub None) | AF2/XLA (sub 4) | engine pytorch | engine cuda | engine triton | cuda vs AF2's best |
+|---|---|---|---|---|---|---|
 | **MSARowAttentionWithPairBias** |
-| 2 (design) | 0.147 / 0.395 | 0.144 / 0.379 | 0.496 / 1.693 | 0.501 / 1.704 | 0.29x / 0.22x |
-| 8 | 0.180 / 0.540 | 0.228 / 0.915 | 0.499 / 1.782 | 0.477 / 1.726 | 0.38x / 0.31x |
-| 32 | 0.328 / 1.190 | 0.584 / 2.790 | 0.572 / 1.999 | 0.492 / 1.940 | 0.67x / 0.61x |
-| 64 | 0.529 / 1.943 | 1.063 / 5.369 | 0.829 / 2.247 | 0.492 / 1.899 | 1.08x / 1.02x |
-| 128 | 0.941 / 3.428 | 2.007 / 11.397 | 1.420 / 3.572 | 0.632 / 2.445 | 1.49x / 1.40x |
-| 256 | 1.770 / 6.432 | 3.907 / 23.422 | 2.587 / 6.426 | 1.059 / 4.152 | 1.67x / 1.55x |
-| 512 | 3.388 / 12.296 | 7.668 / 51.212 | 4.899 / 11.605 | 1.850 / 7.040 | 1.83x / 1.75x |
+| 2 (design) | 0.158 / 0.407 | 0.159 / 0.432 | 0.552 / 2.079 | 0.529 / 1.871 | 0.368 / 1.589 | 0.30x / 0.22x |
+| 8 | 0.189 / 0.531 | 0.217 / 0.866 | 0.514 / 1.910 | 0.494 / 1.817 | 0.370 / 1.515 | 0.38x / 0.29x |
+| 32 | 0.331 / 1.194 | 0.574 / 2.806 | 0.576 / 1.818 | 1.237 / 2.219 | 0.483 / 2.043 | 0.27x / 0.54x |
+| 64 | 0.532 / 1.932 | 1.071 / 5.374 | 0.829 / 2.310 | 0.520 / 2.110 | 0.558 / 1.811 | 1.02x / 0.92x |
+| 128 | 0.940 / 3.437 | 1.997 / 11.450 | 1.425 / 3.599 | 0.631 / 2.553 | 0.852 / 2.391 | 1.49x / 1.35x |
+| 256 | 1.788 / 6.449 | 3.930 / 23.687 | 2.590 / 6.587 | 1.055 / 4.275 | 1.489 / 4.050 | 1.69x / 1.51x |
+| 512 | 3.394 / 12.421 | 7.660 / 51.582 | 4.913 / 11.722 | 1.850 / 7.091 | 2.727 / 6.848 | 1.83x / 1.75x |
+| **MSAColumnAttention** (no pair bias: the `BIAS_FREE` build) |
+| 2 (design) | 0.102 / 0.201 | 1.446 / 5.284 | 0.433 / 1.497 | refused (< 128 rows) | 0.307 / 1.176 | -- |
+| 32 | 0.276 / 0.946 | 1.847 / 7.424 | 0.442 / 1.435 | refused | 0.330 / 1.649 | -- |
+| 128 | 0.581 / 1.668 | 2.280 / 12.024 | 0.904 / 2.387 | 0.428 / 1.622 | 0.357 / 1.344 | 1.36x / 1.03x |
+| 256 | 1.368 / 4.245 | 2.796 / 17.084 | 2.281 / 5.947 | 0.803 / 2.991 | 0.756 / 2.337 | 1.70x / 1.42x |
+| 512 | 3.852 / 12.462 | 5.318 / 39.928 | 6.676 / 16.792 | 1.688 / 5.803 | 1.240 / 4.116 | 2.28x / 2.15x |
+
+(One run, one axis; the engine columns are eager, so the 32-row row-attention `cuda` cell is launch noise -- its neighbours at 8 and 64
+rows bracket it. `triton` is in the table because on `MSAColumnAttention` it is the faster backend at every depth, which is the subject
+of `Where the column attention stands`.)
+
+That table is the `cuda` backend as the bias-free build left it. Cutting the wiring around the core -- the q scale to one bf16 pass, the
+key mask to one kernel, the zero plane to one cached tensor, `delta` to two kernels, and `BWD_BF16=1` for dQ / dK / dV -- is what it
+ships as (same run, same axis; `pytorch` and `triton` are unchanged code, so their columns are the run-to-run spread, about 3 %):
+
+| MSA rows | engine pytorch | engine cuda | engine triton | cuda vs triton |
+|---|---|---|---|---|
+| **MSARowAttentionWithPairBias** |
+| 2 (design) | 0.470 / 1.649 | 0.461 / 1.580 | 0.341 / 1.358 | 0.74x / 0.86x |
+| 64 | 0.822 / 2.178 | 0.464 / 1.762 | 0.529 / 1.573 | 1.14x / 0.89x |
+| 256 | 2.583 / 6.347 | 0.931 / 3.864 | 1.472 / 3.888 | **1.58x / 1.01x** |
+| 512 | 4.903 / 11.563 | 1.619 / 6.541 | 2.731 / 6.644 | **1.69x / 1.02x** |
 | **MSAColumnAttention** |
-| 2 (design) | 0.104 / 0.213 | 1.593 / 5.764 | 0.442 / 1.419 | refused (< 128 rows) | -- |
-| 32 | 0.184 / 0.475 | 1.853 / 7.425 | 0.449 / 1.466 | refused | -- |
-| 128 | 0.582 / 1.672 | 2.117 / 10.975 | 0.883 / 2.354 | 0.426 / 1.626 | 1.37x / 1.03x |
-| 256 | 1.389 / 4.197 | 2.966 / 18.064 | 2.271 / 5.899 | 0.812 / 2.976 | 1.71x / 1.41x |
-| 512 | 3.860 / 12.236 | 5.330 / 39.762 | 6.635 / 16.629 | 1.702 / 5.878 | 2.27x / 2.08x |
+| 128 | 0.881 / 2.321 | 0.370 / 1.455 | 0.340 / 1.268 | 0.92x / 0.87x |
+| 256 | 2.260 / 5.889 | 0.694 / 2.725 | 0.603 / 2.195 | 0.87x / 0.81x |
+| 512 | 6.658 / 16.604 | 1.486 / 5.330 | 1.229 / 4.058 | 0.83x / 0.76x |
+
+On the ROW attention that settles it: `cuda` was 0.94x `triton` on the deep-MSA backward and is now 1.01-1.02x, so it leads both
+directions at 256 and 512 rows (1.58-1.69x forward). On the COLUMN attention it closes the forward gap from 1.15-1.4x to 1.09-1.21x and
+the backward from 1.3-1.4x to 1.15-1.3x, and that is as far as the wiring goes -- the rest is the core, above.
 
 What the two modules are a share OF (AlphaFold 2's own `EvoformerIteration` on XLA at the same shapes, differentiating through BOTH its
 outputs; `subbatch_size` None):
@@ -180,6 +336,7 @@ For a design run (2 MSA rows) that is the whole story: these two modules are abo
 the engine is 3-4x SLOWER than AlphaFold 2 on them. They are worth having for the deep-MSA regime (a folding run, and the extra-MSA
 stack), not for BindCraft.
 
-On the column attention the `triton` core is FASTER than the `cuda` one (at 256 rows 0.599 / 2.174 against 0.823 / 2.980): the sm_90a
-core has no no-bias build, so a bias-free attention still reads a zeroed `[H, M, M]` bias plane. `cuda` stays the H100 backend (the
-engine's rule), and this is a known gap of the wiring, not of the module.
+On the column attention `triton` is still FASTER than `cuda` at every depth (at 256 rows 0.756 / 2.337 against 0.803 / 2.991), and on
+the row attention's BACKWARD above 128 rows (4.050 against 4.275 at 256 rows). The bias-free build was the first suspect and is not the
+answer -- `Where the column attention stands` has the core-against-core measurement, the build sweep and the reason, which is the
+core's design point and not a flag. `cuda` stays the H100 backend of record.

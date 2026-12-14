@@ -10,9 +10,22 @@ one pair bias):
     ``attn_dkv``   dK, dV and, with ``DB_PER_SAMPLE=1``, each row's own dbias plane (the caller sums them in order: repeatable)
 
 so the whole family is served without a kernel of its own. What this module adds is the MSA wiring: the row axis is the MSA depth (row
-attention) or the residue count (column attention), the bias plane is the pair bias (or zero), the key mask is AlphaFold 2's additive one
-in the core's log2 units, and a head narrower than the core's widths is zero-padded into the next one (the ``GEOMETRY`` trick of
-``augmented_attention/cuda/apb``: the padded columns contribute nothing to q . k, and ``RSQDV`` keeps dQ's scale the real head's).
+attention) or the residue count (column attention), the bias plane is the pair bias (or none at all), the key mask is AlphaFold 2's
+additive one in the core's log2 units, and a head narrower than the core's widths is zero-padded into the next one (the ``GEOMETRY``
+trick of ``augmented_attention/cuda/apb``: the padded columns contribute nothing to q . k, and ``RSQDV`` keeps dQ's scale the real
+head's).
+
+**The bias-free build.** :class:`~foldjet_engine.modules.msa.MSAColumnAttention` has no pair bias, and the sm_90a core had no bias-free
+build, so a bias-free attention read a zeroed ``[H, M, M]`` plane -- two thirds of the bytes a key block costs (16 KB of bias against
+4 KB of K and 4 KB of V), for nothing. ``BIAS_FREE=1`` is that build (:func:`_defs`): a COMPILE-TIME parameter, so the biased
+instantiation keeps its own instruction stream, bit for bit. The bias tile is not issued, not waited for and not read; the score
+accumulator is seeded with the key mask alone; and ``attn_dkv`` does not allocate its per-stage bias tiles, which halves that pass's
+shared memory and lets two CTAs share an SM where one did before. The call still hands the kernels a (zeroed) bias tensor: it is read
+for the shapes H and L and for a valid tensor map, never for its bytes (one cached plane per shape, :func:`_zero_bias`).
+
+On the clock it bought nothing -- the tile was a TMA load overlapping the K / V stream, out of an L2-resident plane -- and it is not
+why ``triton`` is faster on the column attention; ``docs/h100/msa_attention.md`` has the measurement and the reason. It stays because a
+kernel should not read a megabyte of zeros per call to add zero to every logit.
 
 Units: the core's score accumulator holds log2-unit logits, so the caller hands q pre-multiplied by ``log2(e) / sqrt(D)``, the bias times
 ``log2(e)`` and the additive key mask times ``log2(e)``; dQ comes back with respect to the unscaled q and dbias in natural units.
@@ -23,6 +36,8 @@ multiple of 128 -- the caller pads below that (``kernels/msa_attention/cuda/h100
 """
 
 from __future__ import annotations
+
+import functools
 
 import torch
 import torch.nn.functional as F
@@ -90,21 +105,51 @@ def _ext(name: str, defs: tuple[str, ...]):
     return sm90._ext(name, defs)
 
 
-def _defs(n_head: int, d_pad: int, d_real: int, *, dq: bool = False, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
-    """Build defines of one of the three kernels for this head layout (``NWG=2``: a 128-query tile in all three)."""
+def _defs(
+    n_head: int, d_pad: int, d_real: int, *, dq: bool = False, bias_free: bool = False, extra: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    """Build defines of one of the three kernels for this head layout (``NWG=2``: a 128-query tile in all three).
+
+    ``bias_free``: the BIAS-FREE build of the core (``BIAS_FREE=1``), for an attention with no bias term at all --
+    :class:`~foldjet_engine.modules.msa.MSAColumnAttention`, which carries no pair bias. It is a build (a compile-time parameter), not a
+    runtime flag, so the biased instantiation keeps its own instruction stream: the bias tile is neither loaded nor read, the score
+    accumulator is seeded with the key mask alone, and in ``attn_dkv`` the per-stage bias tiles are not even allocated (two CTAs of the
+    dK / dV pass then fit one SM's shared memory where one did before). Without it a bias-free attention reads a zeroed ``[H, M, M]``
+    plane -- two thirds of the core's TMA traffic for nothing.
+    """
     base = (f"DHP={d_pad}", f"ROW_WIDTH={n_head * d_pad}", "NWG=2")
     if dq:
         base += (f"RSQDV={d_real**-0.5!r}f",)
+    if bias_free:
+        base += ("BIAS_FREE=1",)
     return base + extra
 
 
 def key_bias(mask: torch.Tensor | None, rows: int, length: int, device) -> torch.Tensor | None:
-    """AlphaFold 2's additive key mask as the core's ``kmask``: fp32 ``[rows, length]`` in LOG2 units, or ``None`` for no mask."""
+    """AlphaFold 2's additive key mask as the core's ``kmask``: fp32 ``[rows, length]`` in LOG2 units, or ``None`` for no mask.
+
+    One kernel (``where`` of two scalars) rather than a zero fill, a negation and a masked scatter: at the shapes these modules run, a
+    call of either backend is launch-bound as much as it is bandwidth-bound, so every avoidable launch counts.
+
+    ``.contiguous()`` is not decoration. The column attention's mask is a transposed view (``[B, M, L]`` read as ``[B, L, M]``), and an
+    elementwise op over a permuted input may hand back a permuted OUTPUT -- which the kernels read as a row-major ``[rows, length]``
+    plane with no check of their own, so the mask would silently be the transpose of itself. It is free when the input is contiguous.
+    """
     if mask is None:
         return None
-    out = torch.zeros(rows, length, device=device, dtype=torch.float32)
-    out.masked_fill_(~mask, -MASK_BIAS * LOG2E)
-    return out
+    _ = rows, length
+    return torch.where(mask, 0.0, -MASK_BIAS * LOG2E).to(torch.float32).contiguous()
+
+
+@functools.lru_cache(maxsize=16)
+def _zero_bias(n_head: int, length: int, device_index: int) -> torch.Tensor:
+    """The ``[H, L, L]`` bf16 plane a BIAS-FREE build is handed for its shapes and its tensor map.
+
+    Not one of its bytes is read (and none is ever written), so one plane per shape serves every call -- allocating and zeroing it per
+    call would be a kernel and up to a few MB of writes for nothing. It is zeroed, not left uninitialised, so that a build which somehow
+    kept its bias tile would still compute the right answer.
+    """
+    return torch.zeros(n_head, length, length, device=torch.device("cuda", device_index), dtype=torch.bfloat16)
 
 
 class _MSAAttentionCore(torch.autograd.Function):
@@ -124,17 +169,16 @@ class _MSAAttentionCore(torch.autograd.Function):
             t = t if d_pad == d_real else F.pad(t, (0, d_pad - d_real))
             t = t.reshape(A * L, W)
             if scale is not None:
-                t = (t.float() * scale).to(bf)
+                t = t * scale  # bf16 x float: torch rounds once through an fp32 accumulator, in ONE pass (not float() then back)
             return t.contiguous().to(bf)
 
         qs = rows(q, LOG2E * d_real**-0.5)
         kb, vb = rows(k), rows(v)
-        bias_l = (
-            torch.zeros(n_head, L, L, device=q.device, dtype=bf) if bias is None else (bias.float() * LOG2E).to(bf).contiguous()
-        )
+        free = bias is None  # the BIAS-FREE build: no bias term at all (the MSA column attention)
+        bias_l = _zero_bias(n_head, L, q.device.index) if free else (bias.float() * LOG2E).to(bf).contiguous()
         o = torch.empty(A * L, W, device=q.device, dtype=torch.float32)
         lse = torch.empty(A, n_head, L, device=q.device, dtype=torch.float32)
-        _ext("attn_fwd", _defs(n_head, d_pad, d_real)).attn_fwd(qs, kb, vb, bias_l, kmask, o, lse)
+        _ext("attn_fwd", _defs(n_head, d_pad, d_real, bias_free=free)).attn_fwd(qs, kb, vb, bias_l, kmask, o, lse)
         ctx.save_for_backward(qs, kb, vb, bias_l, o, lse, kmask if kmask is not None else q.new_empty(0))
         ctx.dims = (A, L, n_head, d_real, d_pad, bias is not None)
         return o.view(A, L, n_head, d_pad)[..., :d_real].to(bf)
@@ -147,11 +191,16 @@ class _MSAAttentionCore(torch.autograd.Function):
         kmask = km if km.numel() else None
         dob = do if d_pad == d_real else F.pad(do, (0, d_pad - d_real))
         dob = dob.reshape(A * L, W).contiguous().to(torch.bfloat16)
-        delta = (dob.float() * o).view(A, L, H, d_pad).sum(-1).transpose(1, 2).contiguous()  # [A, H, L] fp32
+        # [A, H, L] fp32, in two kernels: bf16 x fp32 promotes to fp32 without a cast pass of its own, and the reduction over the
+        # permuted head axis writes the core's layout directly (no transpose copy).
+        delta = (dob.view(A, L, H, d_pad) * o.view(A, L, H, d_pad)).permute(0, 2, 1, 3).sum(-1).contiguous()
 
-        dq = torch.empty(A * L, W, device=qs.device, dtype=torch.float32)
+        # BWD_BF16: the three gradients come back bf16. The kernels round the same fp32 accumulator (times the same RSQDV / ln 2) that
+        # the caller used to round afterwards, so the values are the ones the fp32 builds gave -- with a third of the bytes written and
+        # no conversion pass at all (these tensors are [A L, H d]: tens to hundreds of MB at a real MSA depth).
+        dq = torch.empty(A * L, W, device=qs.device, dtype=torch.bfloat16)
         dk, dv = torch.empty_like(dq), torch.empty_like(dq)
-        dq_defs = _defs(H, d_pad, d_real, dq=True)
+        dq_defs = _defs(H, d_pad, d_real, dq=True, bias_free=not has_bias, extra=("BWD_BF16=1",))
         _ext("attn_dq", dq_defs).attn_dq(qs, kb, vb, dob, bias_l, kmask, lse, delta, dq)
 
         dbias = None
@@ -159,7 +208,7 @@ class _MSAAttentionCore(torch.autograd.Function):
             # each row writes its own dbias^T plane; the rows run in chunks whose partial sums are added in order (repeatable)
             per_row = H * L * L * 4
             chunk = max(1, min(A, DBIAS_CHUNK_BYTES // max(per_row, 1)))
-            defs = _defs(H, d_pad, d_real, extra=("DB_PER_SAMPLE=1",))
+            defs = _defs(H, d_pad, d_real, extra=("DB_PER_SAMPLE=1", "BWD_BF16=1"))
             acc = torch.zeros(H, L, L, device=qs.device, dtype=torch.float32)
             for a0 in range(0, A, chunk):
                 a1 = min(a0 + chunk, A)
@@ -180,13 +229,15 @@ class _MSAAttentionCore(torch.autograd.Function):
                 acc += buf.sum(0)
             dbias = acc.transpose(1, 2).contiguous()  # the kernel writes [H, key, query]
         else:
-            placeholder = torch.zeros(H, L, L, device=qs.device, dtype=torch.float32)
-            _ext("attn_dkv", _defs(H, d_pad, d_real, extra=("DBIAS=0",))).attn_dkv(
+            # DBIAS=0: no dbias is written, so the output tensor is a one-element stand-in, never read and never written (the host
+            # checks its dtype, not its shape) -- uninitialised, so it is not even a fill kernel.
+            placeholder = torch.empty(1, device=qs.device, dtype=torch.float32)
+            _ext("attn_dkv", _defs(H, d_pad, d_real, bias_free=not has_bias, extra=("DBIAS=0", "BWD_BF16=1"))).attn_dkv(
                 qs, kb, vb, dob, bias_l, kmask, lse, delta, dk, dv, placeholder
             )
 
         def back(t):
-            return t.view(A, L, H, d_pad)[..., :d_real].to(torch.bfloat16)
+            return t.view(A, L, H, d_pad)[..., :d_real]  # already bf16 (BWD_BF16), and a real head's slice of a padded one is a view
 
         return back(dq), back(dk), back(dv), dbias, None, None, None, None
 
@@ -196,4 +247,8 @@ def attention(q, k, v, bias, kmask, n_head: int, d_head: int) -> torch.Tensor:
     pad = padded_head(d_head)
     if pad is None:
         raise ValueError(f"head width {d_head}: outside the sm_90a core")
+    # the kernels read ``kmask`` as a row-major [A, L] plane from a raw pointer and check nothing: a permuted one would be read as its
+    # own transpose, silently (free when it is already contiguous, which is every call that comes through this module)
+    if kmask is not None and not kmask.is_contiguous():
+        kmask = kmask.contiguous()
     return _MSAAttentionCore.apply(q, k, v, bias, kmask, n_head, d_head, pad)

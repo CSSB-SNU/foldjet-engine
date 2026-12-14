@@ -133,10 +133,24 @@ Each entry: `- **N** (date): text`.
   (`kernels/msa_attention/triton/main.py`). AlphaFold 2's additive `1e9 (mask - 1)` key mask, per MSA row; its statement order (q scaled
   after its projection, the key mask added to the raw products, the pair bias after it); gate and out-projection biases.
 
+### cuda:h100_sm90
+
+- **2** (2026-12-14): the wiring's own speed, same values: dQ / dK / dV come back bf16 from the kernels (`BWD_BF16=1`, which rounds the
+  same fp32 accumulator the caller used to round afterwards) instead of fp32 plus three conversion passes; q is scaled in one bf16 pass
+  instead of an fp32 round trip; the key mask is one `where`; `delta = rowsum(dO o)` is two kernels straight into the core's `[A, H, L]`
+  layout.
+
 ## MSAColumnAttention
 
 - **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 8, new. Same backends; the `cuda` one attends over the MSA rows and
   refuses a stack below 128 rows (the core's query tile is the MSA depth).
+
+### cuda:h100_sm90
+
+- **2** (2026-12-14): the core's BIAS-FREE build (`BIAS_FREE=1`): with no pair bias the bias tile is not issued, not read and, in
+  `attn_dkv`, not allocated (two CTAs an SM where one fit before). Values unchanged -- adding a zeroed bias was exact -- and, measured,
+  times unchanged too: the tile was a TMA load overlapping the K / V stream out of an L2-resident plane. Plus the same wiring reductions
+  as `MSARowAttentionWithPairBias`.
 
 ## MSAColumnGlobalAttention
 

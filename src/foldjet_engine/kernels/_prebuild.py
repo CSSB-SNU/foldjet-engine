@@ -104,6 +104,7 @@ RECIPES: dict[str, str] = {
     "token_pair_init": "foldjet_engine.kernels.token_pair_init.cuda:prebuild",
     "parallel_residual": "foldjet_engine.kernels.parallel_residual.cuda:prebuild",
     "ipa": "foldjet_engine.kernels.ipa.cuda:prebuild",
+    "msa_attention": "foldjet_engine.kernels.msa_attention.cuda:prebuild",
 }
 
 
@@ -572,8 +573,9 @@ def _requirements(specs: list[_nvcc.Spec]) -> int:
         for p in s.files:
             fam = Path(p).resolve().relative_to(KERNELS).parts[0]
             per_family[fam] = per_family.get(fam, 0) + 1
-    #: requirements families whose files live under another kernels/ directory (the training glue of PWA / OPM: kernels/integrations/csrc)
-    lives_in = {"pair_weighted_averaging": "integrations", "outer_product_mean": "integrations"}
+    #: requirements families whose files live under another kernels/ directory (the training glue of PWA / OPM:
+    #: kernels/integrations/csrc; the AlphaFold 2 MSA attentions' core: kernels/augmented_attention/cuda)
+    lives_in = {"pair_weighted_averaging": "integrations", "outer_product_mean": "integrations", "msa_attention": "augmented_attention"}
     findings.extend(
         f"family {fam}: has *_sm90 rows but no planned artifact compiles a file of kernels/{fam}/"
         for fam in sorted({r["family"] for r in rows if r["name"].endswith("_sm90")})

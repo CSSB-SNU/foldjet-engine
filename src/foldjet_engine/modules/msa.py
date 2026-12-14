@@ -1273,7 +1273,9 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     # history: docs/version_history/modules.msa.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda", "triton")
-    backend_versions: ClassVar[dict[str, int]] = {}
+    #: the H100 wiring's own speed: dQ / dK / dV come back bf16 (``BWD_BF16=1``, no conversion pass), q is scaled in one bf16 pass, the
+    #: key mask is one kernel and ``delta`` two. The values are the ones the fp32 builds gave; the TIMES move, so the cases are owed.
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
 
     orientation: ClassVar[str] = "per_row"
 
@@ -1384,7 +1386,9 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
     # history: docs/version_history/modules.msa.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda", "triton")
-    backend_versions: ClassVar[dict[str, int]] = {}
+    #: the H100 core's BIAS-FREE build (``BIAS_FREE=1``: no bias tile loaded, read or allocated) and the wiring's own speed, as
+    #: :class:`MSARowAttentionWithPairBias`. The values are unchanged (adding a zeroed bias was exact); the times are owed again.
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
 
     orientation: ClassVar[str] = "per_column"
 
