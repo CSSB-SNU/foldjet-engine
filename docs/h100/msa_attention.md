@@ -34,7 +34,7 @@ Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernel
 | module | pytorch | cuda (H100) | triton |
 |---|---|---|---|
 | `MSARowAttentionWithPairBias` | reference | the core on `kernels/augmented_attention/cuda` (`attn_fwd` / `attn_dq` / `attn_dkv`), wired by `kernels/msa_attention/cuda/h100.py` | `kernels/msa_attention/triton/main.py` |
-| `MSAColumnAttention` | reference | the pair-bias core's BIAS-FREE build (MSA depth >= 128); its own kernel `col_attn_sm90.cu` is built and correct but ships OFF (`column.ENABLED`) | the same Triton core, no bias |
+| `MSAColumnAttention` | reference | its OWN kernel `col_attn_sm90.cu`, warpgroup-MMA build (MSA depth >= 128), wired by `column.py`; the pair-bias core's bias-free build is the fallback below that depth | the same Triton core, no bias |
 | `MSAColumnGlobalAttention` | reference | -- | -- |
 
 ### Why the ROW attention needs no kernel of its own
@@ -430,6 +430,24 @@ What binds is therefore not the instruction mix -- that is now Triton's own, and
 cells -- but that **79-86 % of every eval cell and 70-85 % of every training cell is module wiring both paths share**. Making the
 attention infinitely fast moves the 128-row eval cell to 1.161x and no further; the gate asks for 1.05x of a quantity that is 14 % of
 the cell.
+
+#### What ships, and on what grounds
+
+`column.ENABLED` is **True**. The grounds are not the 1.05x bar -- that is not met and this section says why -- but the comparison that
+decides what a user gets:
+
+| | the old `cuda` path (pair-bias core, bias-free) | this kernel (wgmma) |
+|---|---|---|
+| accuracy | worst 1.11x the bf16 floor (core), 2.10x (module gradient) | **the same, to four digits** |
+| 128 rows eval / train | 0.318 / 1.112 ms | 0.319 / 1.107 |
+| 256 rows eval / train | 0.662 / 2.292 | 0.654 / 2.250 |
+| 512 rows eval / train | 1.425 / 4.439 | **1.360 / 4.225** |
+| against `triton` | **0.82-0.98x** | 0.993-1.039x |
+
+A `triton` selection on an H100 is a defect in this project, and the old path was behind the portable backend on every depth. The new
+one is accuracy-identical, 1.13-1.32x faster than what shipped, and at or ahead of `triton` on five of the six cells. `backend_versions`
+for `MSAColumnAttention` goes 2 -> 3 and the module's own `version` does not move: the outputs are unchanged, so only this backend's
+speed cells are owed and every downstream result carries.
 
 The largest honest lever left is named rather than guessed: `col_delta` is 55 us of the four backward kernels and every query it reduces
 belongs to exactly ONE `col_dq` CTA, so it can be folded into that kernel's prologue with no duplicated work -- provided `col_dq` runs

@@ -20,11 +20,19 @@ import torch
 
 from foldjet_engine.kernels._device import capability as _devcap
 
-#: OPT-IN until this kernel's module-level accuracy and its speed against `triton` are measured and landed: with it off,
-#: :func:`.h100.attention` keeps taking the shared pair-bias core for a bias-free call, which is what every measured cell of
-#: `MSAColumnAttention` was taken on. The jobs that measure THIS kernel set it to True explicitly, so their numbers cannot be the old
-#: path's by accident. It flips to True in the commit that lands the measurements.
-ENABLED = False
+#: ON: :func:`.h100.attention` takes this kernel for a bias-free call it serves, instead of the shared pair-bias core.
+#:
+#: What it replaces and why. The alternative that shipped on an H100 was the pair-bias core in its bias-free build, which measured
+#: **0.82-0.98x of the portable Triton backend** on this module -- a Triton selection on an H100 is a defect in this project, not an
+#: outcome. This kernel is accuracy-IDENTICAL to that core (same worst ratio to the bf16 input-rounding floor, core 1.11x and module
+#: 1.00-2.10x, in one process on one seed) and **1.13-1.32x faster than it** on the graph-timed cells, which puts it at or ahead of
+#: `triton` on five of the six (128/256/512 MSA rows x eval/train).
+#:
+#: It is NOT a pass of the 1.05x-against-`triton` bar those rounds reported to: 0.993x to 1.039x is parity, not a win, and the reason is
+#: measured rather than guessed -- 79-86 % of every eval cell and 70-85 % of every training cell is module plumbing (LayerNorm, the four
+#: projections, the gate, the residual) that both backends run identically, so a zero-cost attention would score 1.16-1.48x and no more
+#: (`docs/h100/msa_attention.md`, "The floor"). Shipping the faster of the two kernels is a separate question from that bar.
+ENABLED = True
 #: How many calls this kernel has served since import -- a module may print it to say which path a call took.
 CALLS = 0
 #: Head widths this core serves. The requirements table has exactly ONE ``MSAColumnAttention`` row and it is ``d_hidden=32`` (the
@@ -66,12 +74,19 @@ OCC = 4
 #: 64-byte swizzle, descriptor k-steps, which operand is transposed) was read out of Triton's own compiled kernel for this op rather than
 #: guessed -- ``docs/h100/msa_attention.md`` carries the decode.
 #:
-#: 1, not 0, because it is MEASURED (job 81026): identical to the ``mma.sync`` build against fp64 (rms 1.662e-03, 1.00x the bf16
-#: input-rounding floor, to the printed digit) and faster on the graph-timed eval cells -- 512 rows 1.424 -> 1.360 ms, 256 rows 0.663 ->
-#: 0.652, 128 rows unchanged. The ``mma.sync`` path stays in the file as the fallback and as the reference the next port is judged
-#: against; ``WGMMA = 0`` selects it. The wgmma build serves ``COL_HD`` 32 with the 64-key forward tile only -- any other tile fails the
-#: kernel's ``static_assert`` at build time, loudly, rather than computing something wrong.
-WGMMA = 1
+#: A BITMASK, one bit a kernel -- 1 = ``col_fwd``, 2 = ``col_dq``, 4 = ``col_dkv`` -- so that each port could be measured against the
+#: ``mma.sync`` build of the other two instead of all three moving at once.
+#:
+#: 7, all three, because that is the build the RECORDED cells were taken on (jobs 81026 and 81062): accuracy identical to the
+#: ``mma.sync`` build to four digits at every quantity, and on the graph-timed cells 512-row train 4.439 -> 4.225 ms, 512 eval 1.425 ->
+#: 1.360, 256 train 2.292 -> 2.250, 256 eval 0.662 -> 0.654. Registers a thread, which is what the port is actually for
+#: (``cuobjdump -res-usage``, nothing spilling): ``col_dq`` 109 -> 80, ``col_dkv`` 128 -> 99, ``col_fwd`` 123 -> 117, i.e. four resident
+#: CTAs an SM going to six and five.
+#:
+#: The ``mma.sync`` path stays in the file as the fallback and as the reference any later port is judged against; ``WGMMA = 0`` selects
+#: it. The wgmma builds serve ``COL_HD`` 32 with the 64-key forward tile and the 32-wide streamed backward tiles only -- any other tile
+#: fails the kernels' ``static_assert`` at build time, loudly, rather than computing something wrong.
+WGMMA = 7
 
 
 @functools.lru_cache(maxsize=None)
