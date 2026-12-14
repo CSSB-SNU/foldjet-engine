@@ -69,7 +69,7 @@ def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | None:
         h100_sm90_generic as gen,
     )
 
-    if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1]):
+    if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1], any_length=getattr(module, "sm90_any_length", False)):
         return None
     if _variant(module) & (UNTRANSPOSED | DUAL):
         # Chai-1's output layouts: the width-generic kernels (the fused fronts / tails write the standard layout), one block of rows

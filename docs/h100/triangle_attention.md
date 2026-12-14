@@ -1,8 +1,11 @@
 # Triangle attention on H100 (sm90)
 
-Scope: the triangular gated self-attention classes of `modules/triangle.py` — `TriangleAttention`, `TriangleAttentionAF3`,
+Scope: the triangular gated self-attention classes of `modules/triangle.py` — `TriangleAttention`, `TriangleAttentionAF2`,
+`TriangleAttentionAF3`,
 `TriangleAttentionRF3`, `TriangleAttentionChai1`, `TriangleAttentionChai1Confidence` (backends `pytorch`, `cuda`, `triton`, `cueq`,
-`anthropic`) and `BidirectionalTriangleAttention` (`pytorch`, `cuda`). The requirement rows (`requirements/requirements_module.csv`)
+`anthropic`) and `BidirectionalTriangleAttention` (`pytorch`, `cuda`). `TriangleAttentionAF2` is `TriangleAttention`'s update with
+RoseTTAFold3's two projection biases, which the kernels already carry, so it needs no kernel of its own; its rows are
+(d_pair, heads) = (128, 4) and (64, 4) at L 128 / 215 / 256-768. The requirement rows (`requirements/requirements_module.csv`)
 ask for L 128-768 (multiples of 128), starting and ending node, `p_drop=0.25`, dtype `master` (bf16 activations, fp32 master
 parameters), modes `eval` and `train`, at (d_pair, heads[, d_hidden]) = (64, 2), (64, 4), (64, 4, 128), (128, 4), (256, 8),
 (384, 12) for `TriangleAttention`; (64, 4), (128, 4), (256, 8), (512, 8) for AF3; (64, 4, 256), (128, 4) for RF3; (64, 4, 128),
@@ -276,7 +279,11 @@ more samples, or whose working set exceeds `CHUNK_MEMORY_FRACTION = 0.85` of the
 under torch.compile and CUDA-graph capture). Training chunks are one autograd node (`_Chunked`): chunks keep their saved tensors
 when they fit, else the backward reruns each chunk's forward; parameter gradients are summed in fp32 in chunk order and rounded once.
 One inference sample above the cap runs in blocks of pair rows (`_generic_rows`). L that is not a multiple of 128 is padded to the
-next one (pad keys masked, pad rows cut), so L = 144 costs an L = 256 call. The launches are `opaque` custom ops
+next one (pad keys masked, pad rows cut), so L = 144 costs an L = 256 call. Because that padding is unconditional, the **training**
+path takes any `L >= 1` (2026-12-14): the real block's output, input gradient and every parameter gradient are bit-identical to the
+same call padded to 128 by the caller (the padded rows carry a zero cotangent, so no gradient sees them), and the kernels never see
+another shape. Inference keeps `L % 16 == 0` on this route -- `h100_dh` already serves the other lengths with its own 64-token pad,
+and widening the rule there would move those calls onto a different kernel for no gain. The launches are `opaque` custom ops
 (`triattn_h100_infer`, `triattn_h100_fwd`, `triattn_h100_bwd`): one op forward and one backward per autograd node.
 
 ## Triton core
@@ -315,8 +322,8 @@ runs the kernel's default config (warned once). The CUDA kernels take no table: 
 ## Limits / unsupported calls
 
 `cuda` (`_cuda_route`): CUDA tensor on capability (9, 0) (capability (8, 0) goes to `_cuda_route_sm80`, the A100 path); bf16 pair (no fp32 kernel); self-attention, no q / k RMSNorm; square
-pair, bool `[B, L]` mask. sm90 route: d_pair = to_query in-features, multiple of 8, <= 512; head width 16 / 32; <= 16 heads; L % 16
-== 0 (training: head width 16 / 32 / 64). Training (grad or live dropout) runs on the sm90 route for every class and variant (fused for
+pair, bool `[B, L]` mask. sm90 route: d_pair = to_query in-features, multiple of 8, <= 512; head width 16 / 32; <= 16 heads;
+inference L % 16 == 0, training any L (head width 16 / 32 / 64). Training (grad or live dropout) runs on the sm90 route for every class and variant (fused for
 the standard module at d128 x 4 heads, else width-generic). dh route (inference only): head width 32 / 64, d_pair % 8 == 0 and <=
 512. Everything else returns a reason (`BackendUnsupported`). `triton`: bf16 pair only; the bias-only form
 (`use_self_attention=False`) is refused by every library / engine backend of the single-direction classes. Heads of 96 / 128 channels have no engine kernel.

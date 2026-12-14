@@ -376,13 +376,27 @@ def _half(wcat):
     return w
 
 
-def supports(d_pair: int, d_hidden: int, n_head: int, length: int, train: bool = False) -> bool:
+def supports(d_pair: int, d_hidden: int, n_head: int, length: int, train: bool = False, any_length: bool = False) -> bool:
     """Shapes the generic path takes: d_pair a multiple of 8 up to 512, heads of 16 or 32 channels (training: also 64) and at most 16
-    heads, L a multiple of 16 (padded to a multiple of 128 by the caller)."""
+    heads.
+
+    Length: the caller (``integrations/triattn_h100_sm90._forward_one`` / ``_chunk_inputs``) zero-pads the pair to a multiple of 128,
+    masks the padded keys and cuts the padded rows and columns off the result, so the kernels only ever see a multiple of 128 and the
+    arithmetic of the real block is exact at ANY L -- the padded rows take no part in the real rows' softmax (masked keys) and carry a
+    zero output gradient, so no parameter gradient sees them. TRAINING therefore takes any ``L >= 1``: it had no route at all below a
+    multiple of 16, while the alternative (the caller padding to 16 first) runs the same L128 bucket for the same money.
+    INFERENCE keeps ``L % 16 == 0`` unless the class asks otherwise (``any_length``, from
+    ``_TriangleAttentionBase.sm90_any_length``). Another length is already served by ``h100_dh`` (its own 64-token pad), and widening
+    the rule for every class would move those calls onto a different kernel -- a result change at lengths no requirement row names,
+    which no one is owed a measurement for. sm90 IS the faster kernel there (H100, d_pair 128 x 4 heads of 32, L 215, both pad to
+    256: 0.218 ms against dh's 0.398 ms warm forward), so a class with no measurements yet opts in and the measured ones keep their
+    route. 16-channel heads have no ``dh`` core at all, so without the opt-in their inference at L % 16 != 0 is unserved."""
     if d_pair % 8 or not 8 <= d_pair <= MAX_C or n_head < 1 or n_head > MAX_HEADS or d_hidden % n_head:
         return False
     widths = TRAIN_HEAD_DIMS if train else HEAD_DIMS
-    return d_hidden // n_head in widths and length >= 16 and length % 16 == 0
+    if d_hidden // n_head not in widths:
+        return False
+    return length >= 1 if (train or any_length) else (length >= 16 and length % 16 == 0)
 
 
 def _hp(n_head: int) -> int:

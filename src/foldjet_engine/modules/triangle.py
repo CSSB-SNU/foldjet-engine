@@ -16,12 +16,16 @@ class                                  models (``model=``)
 TriangleAttention                      miniworld, boltz2, protenix, protenix_v2, opendde, esmfold2, openfold3_preview2: the ending node's
                                        bias from the transposed pair (``protenix_v2`` is an alias of ``protenix``: Protenix-v2 runs
                                        Protenix's triangle attention and multiplication unchanged; TriangleMultiplication takes it too)
+TriangleAttentionAF2                   af2: TriangleAttention's bias orientation with the gate (``gating_b``) and out-projection
+                                       (``output_b``) biases AlphaFold 2 / AlphaFold-Multimer carry
 TriangleAttentionAF3                   af3, openfold3 (v0.5), intellifold2: the ending node's bias from the pair as it is (AF3's code)
 TriangleAttentionRF3                   rf3: gate / out-projection biases, AF3's bias orientation, fp32 softmax
 TriangleAttentionChai1                 chai1: AF3's bias orientation, the ending node's update in the transposed orientation, fp32 softmax
 TriangleAttentionChai1Confidence       chai1_confidence: a second, transposed out-projection (Chai-1's confidence head), fp32 softmax
 BidirectionalTriangleAttention         MiniWorld: starting + ending node in one block
-TriangleMultiplication                 every model but rf3 (RoseTTAFold3's fast mode: ``PairformerConfig(model="rf3", trimul_model="miniworld")``)
+TriangleMultiplication                 every model but af2 / rf3 (RoseTTAFold3's fast mode: ``PairformerConfig(model="rf3", trimul_model="miniworld")``)
+TriangleMultiplicationAF2              af2: the projection / gate / output-projection / output-gate biases of AlphaFold 2 (reference only:
+                                       no engine kernel carries them, see the class)
 TriangleMultiplicationRF3              rf3: the contraction divided by the real sequence length
 BidirectionalTriangleMultiplication    MiniWorld: outgoing + incoming in one block
 =====================================  ====================================================================================================
@@ -136,6 +140,11 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
     untransposed_output: bool = False
     #: Chai-1 confidence head: a second out-projection (``to_out_t``) whose update lands transposed.
     dual_output: bool = False
+    #: INFERENCE at a length that is not a multiple of 16 on the H100 width-generic sm90 kernels (which pad to 128 anyway) instead of the
+    #: ``h100_dh`` core. Opt-in per class: sm90 measured 1.8x faster there (see ``h100_sm90_generic.supports``), but switching a class whose
+    #: requirement cells are already measured would change which kernel serves lengths no row names, so only a class with no measurements
+    #: owed takes it. Training takes any length on every class (the integration's pad is unconditional).
+    sm90_any_length: bool = False
 
     def __init__(
         self,
@@ -432,7 +441,8 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
                 return "sm90", None
             return None, (
                 "training: the H100 kernels take d_pair = to_query in-features <= 512 (multiple of 8), heads of 16 / 32 / 64 "
-                f"channels, <= 16 heads, L % 16 == 0 (got d_pair {c}, head width {d}, {self.n_head} heads, L {pair.shape[1]})"
+                f"channels, <= 16 heads, any L (padded to 128 in the integration) (got d_pair {c}, head width {d}, "
+                f"{self.n_head} heads, L {pair.shape[1]})"
             )
         if triattn_h100_sm90.serves(self, pair, mask):  # Chai-1's output layouts too (heads of 16 / 32, one block of rows)
             return "sm90", None
@@ -807,6 +817,66 @@ class TriangleAttention(_TriangleAttentionBase):
         return self._attention(pair, mask, core)
 
 
+class TriangleAttentionAF2(_TriangleAttentionBase):
+    """AlphaFold 2 / AlphaFold-Multimer's triangle attention (Jumper et al. 2021 Suppl. Alg. 13 / 14, ``modules.TriangleAttention`` +
+    ``modules.Attention``): :class:`TriangleAttention`'s update with a bias on the gate and on the out-projection::
+
+        x = LN(pair)            (ending node: LN(pair^T), its bias projected from the SAME transposed frame)
+        o = softmax_k(q_ij . k_ik / sqrt(d) + b_jk) v_ik                            per head
+        return pair + drop(W_o (sigmoid(W_g x + b_g) * o) + b_o)                    (ending node: transposed back)
+
+    Read off the release: ``triangle_attention_{starting,ending}_node`` is ``orientation`` ``per_row`` / ``per_column``, which swaps the
+    pair BEFORE the LayerNorm, so the ending node's ``feat_2d_weights`` bias comes from the transposed pair -- the engine's default
+    orientation (:attr:`transposed_bias` ``True``), not AlphaFold 3's. Query / key / value (``query_w`` / ``key_w`` / ``value_w``) and the
+    bias projection (``feat_2d_weights``) are bias-free; the gate carries ``attention/gating_b`` ``[n_head, d_head]`` (initialised to 1,
+    the engine's ``gating`` init) and the out-projection ``attention/output_b`` ``[d_pair]`` (initialised to 0). The released
+    AlphaFold-Multimer v3 parameters have both biases everywhere and they are not small (mean |gating_b| ~ 0.4-0.6, mean |output_b| ~
+    0.04-0.13), so they are real parameters, not a formality.
+
+    Widths of the release (``model/embeddings_and_evoformer``): the evoformer and the extra-MSA stack run ``pair_channel`` 128 with 4 heads
+    of 32 channels; the template pair stack runs 64 channels with 4 heads of 16. Both are inside the H100 kernels' range (heads of 16 / 32),
+    forward and backward.
+
+    Parameters as :class:`TriangleAttention` (always self-attention, no q / k norm).
+    """
+
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backend_versions: ClassVar[dict[str, int]] = dict(_TriangleAttentionBase.backend_versions)
+
+    # AlphaFold 2's orientation: the ending node reads and biases the transposed pair (``transposed_bias`` True, the default).
+    _anthropic_block = True
+    # A design loop runs 215 tokens; the class is new, so its inference takes the faster sm90 kernels at every length.
+    sm90_any_length = True
+
+    def __init__(
+        self,
+        d_pair: int = 128,
+        n_head: int = 4,
+        *,
+        d_hidden: int | None = None,
+        starting: bool = True,
+        p_drop: float = 0.25,
+        master_weights: bool = False,
+        backend: str = "pytorch",
+    ) -> None:
+        super().__init__(
+            d_pair,
+            n_head,
+            d_hidden=d_hidden,
+            starting=starting,
+            use_self_attention=True,
+            use_qk_norm=False,
+            p_drop=p_drop,
+            gate_bias=True,
+            out_bias=True,
+            master_weights=master_weights,
+            backend=backend,
+        )
+
+    def _update(self, pair: torch.Tensor, mask: torch.Tensor | None = None, core=None) -> torch.Tensor:
+        return self._attention(pair, mask, core)
+
+
 class TriangleAttentionAF3(_TriangleAttentionBase):
     """:class:`TriangleAttention` on AlphaFold 3's released bias orientation: the ending node projects its pair bias from the pair as it is
     and reads it in the transposed frame (the transpose of :class:`TriangleAttention`'s bias). The starting node is the same as
@@ -1018,6 +1088,7 @@ class TriangleAttentionChai1Confidence(_TriangleAttentionFp32Softmax):
 #: ``TriangleAttention(model=name)`` -> the class it builds.
 TRIANGLE_ATTENTION_MODELS: dict[str, type[_TriangleAttentionBase]] = {
     **dict.fromkeys(("miniworld", "boltz2", "protenix", "protenix_v2", "opendde", "esmfold2", "openfold3_preview2"), TriangleAttention),
+    "af2": TriangleAttentionAF2,
     **dict.fromkeys(("af3", "openfold3", "intellifold2"), TriangleAttentionAF3),
     "rf3": TriangleAttentionRF3,
     "chai1": TriangleAttentionChai1,
@@ -1225,6 +1296,11 @@ def _trimul_cuda_route(module, pair, mask, dropout_p, *, bidirectional: bool) ->
     train_ok = trimul_h100.serves(module, pair) if bidirectional else trimul_h100.serves_single(module, pair)
     if train_ok:
         return "train", None
+    # A training length that is not a multiple of the kernels' flat-row tile runs at the next multiple, the padded tokens masked out
+    # and the padded rows / columns cut off (``trimul_h100.update_padded``: exact for the real block, the caller's dropout draw kept).
+    # It costs that length's area -- the tile tables cannot do better, see ``trimul_h100.training_pad``.
+    if trimul_h100.training_pad_serves(module, pair, bidirectional=bidirectional) is not None:
+        return "train_padded", None
     return None, (
         f"d_pair {pair.shape[-1]}, d_hidden {module.d_hidden}, L {pair.shape[1]}, grad {torch.is_grad_enabled()}, dropout "
         f"{live_drop}: outside the H100 TriMul contract (trimul_h100.serves_inference / serves"
@@ -1267,6 +1343,9 @@ def _trimul_cuda_forward(module, pair, mask, dropout_p, *, bidirectional: bool) 
     # the reference's row dropout draw ([B, 1, L, D], drop_row; one H100 Philox launch, the same bits); the kernels fold it with the
     # residual into their epilogue
     scale = trimul_h100.dropout_scale(pair, dropout_p) if dropout_p and dropout_p > 0.0 and module.training else None
+    if route == "train_padded":
+        lp = trimul_h100.training_pad(pair.shape[1])
+        return trimul_h100.update_padded(module, pair, mask, scale, lp, bidirectional=bidirectional)
     return trimul_h100.update(module, pair, mask, scale, bidirectional=bidirectional)
 
 
@@ -1292,6 +1371,9 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
     #: RoseTTAFold3: the contraction is multiplied by ``1 / (number of unmasked residues)`` of its sample (``1 / L`` without a mask) before
     #: ``ln_out``.
     divide_by_length: bool = False
+    #: AlphaFold 2: every linear layer of the update carries a bias (``projection`` / ``gate`` / ``output_projection`` /
+    #: ``gating_linear``). The gates take the ``gating`` init (weights 0, bias 1), as AlphaFold 2's ``bias_init=1.`` does.
+    projection_biases: bool = False
 
     def __init__(
         self,
@@ -1313,16 +1395,18 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
 
         # The front projects d_pair -> d_hidden, ``to_out`` projects d_hidden -> d_pair (AF3 Alg. 12).
         self.d_hidden = d_hidden
+        b = self.projection_biases  # AlphaFold 2 carries a bias on every linear layer of the update
+        gate_init = "gating" if b else "zero"  # "gating": weights 0, bias 1 (AF2's ``bias_init=1.``); without a bias the same weights
         self.ln_pair = LayerNorm(d_pair)
-        self.to_left = Linear(d_pair, d_hidden, bias=False, init="default")
-        self.to_left_gate = Linear(d_pair, d_hidden, bias=False, init="zero")
-        self.to_right = Linear(d_pair, d_hidden, bias=False, init="default")
-        self.to_right_gate = Linear(d_pair, d_hidden, bias=False, init="zero")
+        self.to_left = Linear(d_pair, d_hidden, bias=b, init="default", bias_init="zero" if b else None)
+        self.to_left_gate = Linear(d_pair, d_hidden, bias=b, init=gate_init)
+        self.to_right = Linear(d_pair, d_hidden, bias=b, init="default", bias_init="zero" if b else None)
+        self.to_right_gate = Linear(d_pair, d_hidden, bias=b, init=gate_init)
 
         # LN_out normalises the CONTRACTION output, whose width is d_hidden, not d_pair.
         self.ln_out = LayerNorm(d_hidden)
-        self.to_gate = Linear(d_pair, d_pair, bias=False, init="zero")
-        self.to_out = Linear(d_hidden, d_pair, bias=False, init="zero")
+        self.to_gate = Linear(d_pair, d_pair, bias=b, init=gate_init)
+        self.to_out = Linear(d_hidden, d_pair, bias=b, init="zero")
         if master_weights:
             self.set_master_weights()
         self.set_backend(backend)
@@ -1703,6 +1787,11 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
                 outs.append(trimul_sm80.update(view, x, m, None if drop is None else drop[b : b + 1], bidirectional=False))
             elif route == "infer":
                 outs.append(trimul_h100.update_inference(view, x, m, bidirectional=False))
+            elif route == "train_padded":  # L not a multiple of the training granule: padded, masked and cut
+                lp = trimul_h100.training_pad(x.shape[1])
+                outs.append(
+                    trimul_h100.update_padded(view, x, m, None if drop is None else drop[b : b + 1], lp, bidirectional=False)
+                )
             else:
                 outs.append(trimul_h100.update(view, x, m, None if drop is None else drop[b : b + 1], bidirectional=False))
         return torch.cat(outs)
@@ -1816,9 +1905,96 @@ class _LeftScaled:
         return getattr(self._module, name)
 
 
+class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
+    """AlphaFold 2 / AlphaFold-Multimer's triangle multiplicative update (Jumper et al. 2021 Suppl. Alg. 11 / 12;
+    ``modules.TriangleMultiplication._fused_triangle_multiplication``, the form ``fuse_projection_weights=True`` selects, which is every
+    AlphaFold-Multimer v3 block): :class:`TriangleMultiplication`'s statements with a bias on every linear layer::
+
+        x = LN_in(pair)                                                      # left_norm_input
+        a = sigmoid(x W_ag + b_ag) o (x W_a + b_a),  b = ... (masked by m_i & m_j)   # gate / projection
+        t = sum_k a_ik b_jk  (outgoing) | sum_k a_ki b_kj  (incoming)
+        return pair + drop_row(sigmoid(x W_og + b_og) o (LN_out(t) W_o + b_o))       # gating_linear / output_projection
+
+    AlphaFold 2 applies the pair mask to the projection before the gate product (``proj_act = mask * projection(x)``, then
+    ``proj_act *= sigmoid(gate)``); the reference masks after the product, which is the same number.
+
+    One numerical difference, not a parameter: the fused form's two LayerNorms are built by ``modules._layer_norm``, which sets
+    ``use_fast_variance=True`` (``E[x^2] - E[x]^2``), while every other AlphaFold 2 LayerNorm -- and the engine's -- takes the two-pass
+    variance. Both are computed in fp32 on a bf16 input (AlphaFold 2 upcasts inside the LayerNorm, as the engine's fp32-pinned affine
+    does), so the two differ only in the last fp32 bits of the statistics.
+
+    **Released layout.** ``projection/weights`` and ``gate/weights`` are ``[d_pair, 2 * d_hidden]`` = ``[left | right]`` and their biases
+    ``[2 * d_hidden]``; the engine keeps the halves as separate parameters (``to_left`` / ``to_right``, ``to_left_gate`` /
+    ``to_right_gate``), as every other variant and as FoldJet's own Boltz-2 -> AlphaFold-2-naming converter already does. The caller
+    splits; :meth:`load_af2_fused` does it (and the direction swap below) in one call.
+
+    **Direction.** AlphaFold 2's incoming equation is ``kjc,kic->ijc`` = ``sum_k left_kj right_ki``, i.e. the engine's
+    ``sum_k left_ki right_kj`` with the two halves EXCHANGED. ``load_af2_fused`` swaps them for ``outgoing=False``.
+
+    **Backends.** ``pytorch`` only. The four bias vectors have no slot in any engine TriMul kernel: the H100 packaged K1 / K3
+    (``kernels/trimul_inproj/cuda/h100_sources/inference/tmn_kernels.cuh``) apply LN_in in registers and go straight into the wgmma gate
+    epilogue with no per-channel constant, the B200-style port carries one (``fold_prep_kernel``'s ``vec[D + n] = sum_c W_nc beta_c``,
+    which a projection bias would simply be added to) but serves d_pair 256 / 384 / 512 only and its backward has no ``sum_t dp_t``
+    reduction, and the Triton pipeline, cuEquivariance's ``triangle_multiplicative_update`` and the shared core's TriMul provider all take
+    bias-free weights. A bias cannot be folded into the weights or into LN_in's affine: the only exact fold uses ``sum_c zhat_c = 0``
+    (``W' = W + b v^T``, ``v_c = 1 / (gamma_c sum_c beta_c / gamma_c)``) and that rank-one term is ~10x the weight it corrects, so in bf16
+    it cancels away ~7 bits. Until a kernel carries the vectors this class is the reference.
+
+    Parameters as :class:`TriangleMultiplication`.
+    """
+
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+
+    projection_biases = True
+    backends = ("pytorch",)
+
+    @torch.no_grad()
+    def load_af2_fused(
+        self,
+        *,
+        projection_weights: torch.Tensor,
+        projection_bias: torch.Tensor,
+        gate_weights: torch.Tensor,
+        gate_bias: torch.Tensor,
+        norm_in: tuple[torch.Tensor, torch.Tensor],
+        norm_out: tuple[torch.Tensor, torch.Tensor],
+        output_projection: tuple[torch.Tensor, torch.Tensor],
+        gating_linear: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        """Copy one AlphaFold 2 block's released parameters in, as haiku stores them.
+
+        ``projection_weights`` / ``gate_weights`` ``[d_pair, 2 * d_hidden]`` (haiku's ``...c,ch->...h`` layout, so the transpose of
+        ``nn.Linear``), their biases ``[2 * d_hidden]``; ``norm_in`` / ``norm_out`` ``(scale, offset)``; ``output_projection`` /
+        ``gating_linear`` ``(weights [d_in, d_out], bias [d_out])``. The ``[left | right]`` halves are exchanged for the incoming
+        direction (see the class docstring)."""
+        d = self.d_hidden
+
+        def halves(w, bias):
+            first, second = w[:, :d].T.contiguous(), w[:, d:].T.contiguous()
+            b1, b2 = bias[:d].contiguous(), bias[d:].contiguous()
+            return ((first, b1), (second, b2)) if self.outgoing else ((second, b2), (first, b1))
+
+        (wl, bl), (wr, br) = halves(projection_weights, projection_bias)
+        (wlg, blg), (wrg, brg) = halves(gate_weights, gate_bias)
+        for lin, (w, b) in (
+            (self.to_left, (wl, bl)),
+            (self.to_right, (wr, br)),
+            (self.to_left_gate, (wlg, blg)),
+            (self.to_right_gate, (wrg, brg)),
+            (self.to_out, (output_projection[0].T.contiguous(), output_projection[1])),
+            (self.to_gate, (gating_linear[0].T.contiguous(), gating_linear[1])),
+        ):
+            lin.weight.copy_(w.to(lin.weight.dtype))
+            lin.bias.copy_(b.to(lin.bias.dtype))
+        for norm, (scale, offset) in ((self.ln_pair, norm_in), (self.ln_out, norm_out)):
+            norm.weight.copy_(scale.to(norm.weight.dtype))
+            norm.bias.copy_(offset.to(norm.bias.dtype))
+
+
 #: ``TriangleMultiplication(model=name)`` -> the class it builds.
 TRIANGLE_MULTIPLICATION_MODELS: dict[str, type[_TriangleMultiplicationBase]] = {
     **dict.fromkeys(TRIANGLE_ATTENTION_MODELS, TriangleMultiplication),
+    "af2": TriangleMultiplicationAF2,
     "rf3": TriangleMultiplicationRF3,
 }
 

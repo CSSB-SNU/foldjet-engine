@@ -3,6 +3,15 @@
 Moved out of the source comments of `src/foldjet_engine/modules/transition.py` (de-duplicated, otherwise as written).
 Each entry: `- **N** (date): text`. Entries recorded before the per-card keys existed are listed under the key with the card in brackets.
 
+## TransitionAF2
+
+### `version`
+
+- **1** (2026-12-14, af2-pair-ops): new class, `Transition(model="af2")`. AlphaFold 2's transition is LayerNorm -> Linear(+bias) ->
+  ReLU -> Linear(+bias) with the residual, not a SwiGLU: a separate class, not a flag on `Transition`. `n` is 4 in the evoformer and
+  the extra-MSA stack, 2 in the template pair stack; AlphaFold 2's `mask` argument is expanded and never used, so the class takes
+  none. `pytorch` only: the engine's Transition kernels fuse a SwiGLU over bias-free projections.
+
 ## Transition
 
 ### version

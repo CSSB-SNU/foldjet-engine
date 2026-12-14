@@ -859,6 +859,74 @@ def _wide_inference_ok(module, pair: torch.Tensor) -> bool:
     )
 
 
+class _PaddedShape:
+    """``pair`` as the training contract would see it at the padded length ``lp``: the tensor's dtype / device / layout with a square
+    ``lp`` token axis. Shapes only -- nothing allocates, so it is cheap enough for ``_supports_cuda``."""
+
+    __slots__ = ("_t", "ndim", "shape")
+
+    def __init__(self, pair: torch.Tensor, lp: int) -> None:
+        self._t = pair
+        self.shape = (pair.shape[0], lp, lp, pair.shape[3])
+        self.ndim = 4
+
+    def __getattr__(self, name):
+        return getattr(self._t, name)
+
+    def __getitem__(self, key):  # ``_one_chunk``'s batch slice, kept a shape view
+        return _PaddedShape(self._t[key], self.shape[1])
+
+    def is_contiguous(self) -> bool:
+        return True
+
+
+def training_pad(length: int) -> int:
+    """The length a training call of ``length`` tokens runs at: the next multiple of ``TRAINING_GRANULE``.
+
+    The granule is the kernels' flat-row tiling, not a safety margin: every training kernel walks the pair token-flat (rows
+    ``(b, i, j)``) in tiles of 64 rows (the native D64 / D128 B1 / B2 / B7) or 128 (the B200-style port's output and backward tiles),
+    a tile may not straddle a pair row, and the native D128 path picks its tiles from per-length buckets built for multiples of 128.
+    Both families refuse a shorter granule inside the launcher, measured (2026-12-14, the gate relaxed and every length tried): D128
+    raises "single H100 training requires BF16 D128 and a supported multiple of 128" at L 144 .. 240 -- 192 included, so not even a
+    multiple of 64 -- and D256 raises the port's "L a multiple of 128" at the same lengths. 128 is the floor at both widths; making an
+    arbitrary L cost its own area needs an asymmetric plane (``[B, L, Lp, D]``: pad only the key axis), which no kernel takes.
+    """
+    return -(-length // TRAINING_GRANULE) * TRAINING_GRANULE
+
+
+def training_pad_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
+    """The padded length a training call at this pair's L would run at (``None``: L is already a multiple of the granule, or the
+    padded shape is not served either)."""
+    if pair.ndim != 4 or pair.shape[1] != pair.shape[2]:
+        return None
+    length = pair.shape[1]
+    lp = training_pad(length)
+    if lp == length:
+        return None
+    view = _PaddedShape(pair, lp)
+    ok = serves(module, view) if bidirectional else serves_single(module, view)
+    return lp if ok else None
+
+
+def update_padded(module, pair, mask, dropscale, lp: int, *, bidirectional: bool) -> torch.Tensor:
+    """``update`` at the padded length ``lp``: the pair zero-padded, the padded tokens masked out and the padded rows / columns cut
+    off the result.
+
+    Exact for the real block. A padded token's ``a`` / ``b`` are zeroed by the mask, so it adds nothing to a real pair's contraction;
+    LN_in / LN_out are per (i, j) over channels, so a real entry's statistics are its own; and the cut puts a zero cotangent on every
+    padded entry, so no input or parameter gradient sees one. The dropout scale is the caller's draw on the REAL pair (the reference's
+    bits), zero-extended.
+    """
+    import torch.nn.functional as F
+
+    length = pair.shape[1]
+    x = F.pad(pair, (0, 0, 0, lp - length, 0, lp - length)).contiguous()
+    keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
+    keep[:, :length] = True if mask is None else mask
+    ds = None if dropscale is None else F.pad(dropscale, (0, 0, 0, lp - length))
+    return update(module, x, keep, ds, bidirectional=bidirectional)[:, :length, :length].contiguous()
+
+
 def serves_single(module, pair: torch.Tensor) -> bool:
     """Qualified single-direction native training contract; inference is separate. B samples: one launch's chunk (``_plan``)."""
     one = _one_chunk(module, pair, False)

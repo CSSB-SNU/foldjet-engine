@@ -1,5 +1,6 @@
-"""Transitions: ``Transition`` (LayerNorm + SwiGLU expand / squeeze + residual), ``ConditionedTransition`` (AlphaFold 3 Algorithm 25:
-AdaLN + SwiGLU + sigmoid conditioning gate + residual) and Boltz-2's ``UpGatedConditionedTransition`` (a third, up-gate projection).
+"""Transitions: ``Transition`` (LayerNorm + SwiGLU expand / squeeze + residual), ``TransitionAF2`` (AlphaFold 2's LayerNorm + ReLU MLP with
+biases, ``Transition(model="af2")``), ``ConditionedTransition`` (AlphaFold 3 Algorithm 25: AdaLN + SwiGLU + sigmoid conditioning gate +
+residual) and Boltz-2's ``UpGatedConditionedTransition`` (a third, up-gate projection).
 
 Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_pytorch`` is the reference.
 """
@@ -79,12 +80,19 @@ class Transition(BackendModule, MasterWeights):
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
     dead: bool = False
 
+    def __new__(cls, *args, model: str | None = None, **kwargs):
+        target = cls if model is None else TRANSITION_MODELS.get(model, Transition)
+        if cls is Transition and target is not Transition:
+            return target(*args, **kwargs)  # not a Transition: Python does not call __init__ on it again
+        return super().__new__(cls)
+
     def __init__(
         self,
         d_hidden: int = 128,
         n: int = 4,
         master_weights: bool = False,
         *,
+        model: str | None = None,
         backend: str = "pytorch",
     ) -> None:
         super().__init__()
@@ -530,6 +538,70 @@ class Transition(BackendModule, MasterWeights):
             self.ln_in.eps,
         )
         return y.reshape(x.shape)
+
+
+class TransitionAF2(BackendModule, MasterWeights):
+    """AlphaFold 2 / AlphaFold-Multimer's transition (Jumper et al. 2021 Suppl. Alg. 9 / 15, ``modules.Transition``) -- **not** a
+    SwiGLU::
+
+        h = LN(x)                                      # ln_in (input_layer_norm)
+        y = x + (relu(W_1 h + b_1) W_2^T + b_2)        # expand (transition1, "relu" init), squeeze (transition2, zero init)
+
+    Read off the release: one expand projection with a bias and a plain ReLU, not the two bias-free projections and the SiLU gate of
+    :class:`Transition`; the ``mask`` argument of AlphaFold 2's ``Transition.__call__`` is expanded and then never used, so the module
+    takes none either. ``n`` (``num_intermediate_factor``) is 4 in the evoformer and the extra-MSA stack (``d_hidden`` 128 for the pair,
+    256 for the MSA) and 2 in the template pair stack (``d_hidden`` 64). The released biases are not small (mean |b_1| ~ 0.18-0.22,
+    mean |b_2| ~ 0.15-0.20), so they are real parameters.
+
+    ``Transition(..., model="af2")`` builds this class. Backends: ``pytorch`` only -- the engine's H100 / A100 Transition kernels
+    (``kernels/transition``) fuse a SwiGLU with bias-free projections and have no ReLU form and no bias slot; the reference's statements
+    are five eager kernels (LayerNorm, GEMM + bias, ReLU, GEMM + bias, residual).
+
+    Parameters as :class:`Transition`.
+    """
+
+    # history: docs/version_history/modules.transition.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+
+    backends = ("pytorch",)
+
+    #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
+    dead: bool = False
+
+    def __init__(
+        self,
+        d_hidden: int = 128,
+        n: int = 4,
+        master_weights: bool = False,
+        *,
+        backend: str = "pytorch",
+    ) -> None:
+        super().__init__()
+        self.d_hidden = d_hidden
+        self.n = n
+        self.ln_in = LayerNorm(d_hidden, dtype=torch.bfloat16)
+        self.expand = Linear(d_hidden, d_hidden * n, bias=True, init="relu", bias_init="zero", dtype=torch.bfloat16)
+        self.squeeze = Linear(d_hidden * n, d_hidden, bias=True, init="zero", dtype=torch.bfloat16)
+        if master_weights:
+            self.set_master_weights()
+        self.set_backend(backend)
+
+    def _forward_pytorch(self, x: torch.Tensor) -> torch.Tensor:
+        """ALWAYS returns the residual output ``y = x + transition(x)`` (the residual is this module's own input ``x``)."""
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return x
+        # The norm affine is fp32-pinned and the projections may be fp32 masters: every parameter is cast to the activation dtype.
+        h = F.layer_norm(x, (self.d_hidden,), self.ln_in.weight.to(x.dtype), self.ln_in.bias.to(x.dtype), self.ln_in.eps)
+        h = F.relu(F.linear(h, self.expand.weight.to(x.dtype), self.expand.bias.to(x.dtype)))
+        return F.linear(h, self.squeeze.weight.to(x.dtype), self.squeeze.bias.to(x.dtype)) + x
+
+    def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
+        shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=self.d_hidden)
+        return {"x": random_input(shape, dtype=dtype, device=device, generator=generator)}
+
+
+#: ``Transition(model=name)`` -> the class it builds (``None`` / an unlisted key: :class:`Transition`).
+TRANSITION_MODELS: dict[str, type[BackendModule]] = {"af2": TransitionAF2}
 
 
 class ConditionedTransition(BackendModule):

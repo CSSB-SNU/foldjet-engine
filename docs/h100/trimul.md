@@ -57,6 +57,56 @@ Names from `requirements/requirements_kernel.csv` (family `trimul_inproj`, 97 na
 Common contract: LN epsilon 1e-5 for both LayerNorms, fp32 LN affine (the `master` rows), contiguous pair, `B L^2 < 2^31`. D128
 training needs a full 132-SM H100 (its B1 / B7 grids synchronise through global counters; not served on MIG slices).
 
+### Training length: the granule, and what a length between two multiples costs (2026-12-14)
+
+Every training kernel of both families walks the pair **token-flat** (rows `(b, i, j)`) in tiles of 64 rows (the native D64 / D128
+B1 / B2 / B7) or 128 (the B200-style port's output and backward tiles), and a tile may not straddle a pair row, so the row length
+must be a multiple of the tile; on top of that the native D128 path selects per-length tiles from buckets built for multiples of 128
+(`b1/configs.json`, `single_output/selection.json`). Both families refuse a shorter granule **in the launcher**, not only in the
+gate, and that was measured (2026-12-14, `_training_length` relaxed to 16 / 8 / 1 and every length tried): D128 single-direction
+training raises `single H100 training requires BF16 D128 and a supported multiple of 128` at L 144 / 160 / 176 / **192** / 208 / 224
+/ 240 — so not even a multiple of 64 is taken — and D256 raises `B200-style Hopper TriMul requires ... L a multiple of 128` at the
+same lengths (its any-`L` row-padded form is gated on `not torch.is_grad_enabled()`). **128 is the floor of the present tile tables
+at both widths.** Making an arbitrary `L` cost its own area needs an asymmetric plane (`[B, L, Lp, D]`: pad only the key axis),
+which no kernel of either family takes.
+
+A training call at another length is therefore **served by padding, not refused** (route `train_padded`,
+`trimul_h100.training_pad_serves` / `update_padded`): the pair is zero-padded to the next multiple, the padded tokens are masked out
+and the padded rows and columns are cut off the result. Exact for the real block — a padded token's `a` / `b` are zeroed by the
+mask so it adds nothing to a real pair's contraction, LN_in / LN_out are per `(i, j)` over channels, and the cut puts a zero
+cotangent on every padded entry, so no input or parameter gradient sees one. The caller's dropout draw stays the reference's draw on
+the real pair, zero-extended. The cost is that length's area (L 210 and L 215 both run L 256: 1.49x / 1.42x the pair area, and the
+contraction's own `L^3` term 1.81x / 1.69x).
+
+### AlphaFold 2's four bias vectors: what a kernel would need (open, 2026-12-14)
+
+`TriangleMultiplicationAF2` is `pytorch` only because no TriMul kernel of any card carries a per-channel constant on the four
+projections (`projection/bias` and `gate/bias`, each `[2 * d_hidden]`, `output_projection/bias` and `gating_linear/bias`, each
+`[d_pair]`). No fold reaches them: the biases sit inside `sigmoid(...)` and inside the gated product, and the only exact
+weight-space fold uses `sum_c zhat_c = 0` (`W' = W + b v^T`, `v_c = 1 / (gamma_c sum_c beta_c / gamma_c)`), whose rank-one term is
+about 10x the weight it corrects, so bf16 loses about 7 bits to the cancellation.
+
+What it costs: measured on an H100 at the binder-design shape (L 215, d_pair = d_hidden = 128, one sample, CUDA-graph replay of the
+module), a bias-free `TriangleMultiplication` is 0.069 ms forward and 0.439 ms forward+backward where the reference statements of
+the biased class are 0.570 / 2.360 ms. Over an evoformer iteration's pair ops that is the whole win: 3.13 ms against 6.98 ms
+forward+backward, i.e. 1.74x against 0.78x of AlphaFold-Multimer's own bf16 XLA.
+
+Where the slots are, if it is taken up:
+
+- **B200-style port** (D256 / D384 / D512, so not AlphaFold 2's width, but the cheapest place to prove it): the epilogue already
+  adds a per-output-channel fp32 constant, `vec[D + n] = sum_c W_nc beta_c` and `vec[3 D + n]` for the gate, written by
+  `b200_sources/wide_aux.cu` `fold_prep_kernel`. A projection bias is `vec[D + n] += b_n` in the glue (`_h100_pack.fold_into`) --
+  no kernel change at all for the forward. The backward needs `db = sum_t dp_t` over the preactivation gradients `contract_gp_*`
+  already materialises, one column-sum (`lnpart_sum_kernel` is that reduction).
+- **Packaged K1 / K3** (D64 / D128, which is AlphaFold 2's): no slot. K1 applies LN_in in registers and goes straight into the
+  wgmma gate epilogue (`inference/tmn_kernels.cuh`, `math::gate(g, p, m)`), so a bias means two per-channel vectors loaded into the
+  epilogue's registers; K3 the same for `b_o` / `b_og`; and the training B1 / B7 need the four column sums.
+
+The `(pair.shape[-1] > 128 and pair.shape[1] > 1024)` line of `_serves_one` is **not** a cap on D256 training: `_serves_one` returns
+through `_b200style_serves` before reaching it at D256 / D384 / D512, so those widths train at every multiple of 128 up to
+`MAX_TRAINING_LENGTH` (measured: D256 grad at L 1152 and L 1280 both route `train`). The line only binds a D256+ module that the port
+refuses for another reason.
+
 ### Packaged K1 / K3 (inference, D64 / D128, single D256 at short L)
 
 `h100_inference.py`, `_h100_infer_kernel.py`, `inference/tmn_kernels.cuh`: one kernel family parameterised over C_Z x C_H in

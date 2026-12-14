@@ -169,6 +169,16 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   2.0 -> 1.2 ms; same bits as before at the other lengths where a candidate passed)
 - **77** (2026-11-22, b200-nan-fix): the base entry 75 (ex2_poly2 upper clamp)
 
+## TriangleAttentionAF2
+
+### `version`
+
+- **1** (2026-12-14, af2-pair-ops): new class. AlphaFold 2 / AlphaFold-Multimer's triangle attention: :class:`TriangleAttention`'s
+  update (the ending node's bias from the transposed pair, which is what ``orientation: per_column`` gives -- the swap happens before
+  the LayerNorm) with ``attention/gating_b`` on the gate and ``attention/output_b`` on the out-projection. Both are carried by the H100
+  kernels already (they are RoseTTAFold3's biases), inference and training, on the width-generic sm90 path. Widths of the release:
+  evoformer and extra-MSA stack d_pair 128 x 4 heads of 32, template pair stack 64 x 4 heads of 16.
+
 ## TriangleAttentionAF3
 
 ### `version`
@@ -385,6 +395,17 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **76** (2026-11-19, n1-trimul, inference): ctr contraction also in the (L256, hidden 128) and (L256, bidirectional, 128) cells (D64 hidden 128 L256 -5 %, bidirectional D128 L256 -5.8 %), bitwise the cuBLAS products
 - **77** (2026-11-19, n1-trimul, training): b7g source EW warps split by tile parity at L256 / L512 (bitwise the same results), k3g LN_in statistics in one pivot-shifted pass (training and inference; sustained step -0.25..-0.5 % at the power cap); D128 one-direction backward on the unified b1w up to L256 (B1W_MAX_L 128 -> 256; L256 step -4.3 %), same kernel, bits of the L256 step differ in the order of the per-CTA sums
 - **78** (2026-11-18, n2-trimul, inference): k3w epilogue without the constant dropout-scale multiply when there is no dropout (the same bits; k3w body D256 L128 -8 %); k3w (D256 one direction): the next item's per-channel vectors and mu_i / rs_i prefetched, the output store issued by the residual-loader warp, two residual / output tiles (L128 -0.4 us, L256 -3 %, L384-L1024 -4..-6 %), ctr at L128 with 384 or more items (D384 / D512 / bidirectional D256) as two CTAs an SM (single-stage ring: D512 L128 -2 %), results bitwise the same as 77
+
+## TriangleMultiplicationAF2
+
+### `version`
+
+- **1** (2026-12-14, af2-pair-ops): new class. AlphaFold 2 / AlphaFold-Multimer's triangle multiplicative update in its fused form
+  (``fuse_projection_weights=True``, which every Multimer v3 block selects): the bias-free statements of
+  :class:`TriangleMultiplication` with ``projection/bias``, ``gate/bias``, ``output_projection/bias`` and ``gating_linear/bias``.
+  ``pytorch`` only: no engine TriMul kernel of any card carries a per-channel constant on the four projections, and no exact fold into
+  the weights or into LN_in's affine survives bf16 (see the class docstring). ``load_af2_fused`` takes the released
+  ``[d_pair, 2 * d_hidden]`` matrices and exchanges the halves for the incoming direction (AlphaFold 2's ``kjc,kic->ijc``).
 
 ## TriangleMultiplicationRF3
 
