@@ -172,6 +172,11 @@ def refusal(
                 f"the kernels serve (d_msa={D}, n_head={H}, d_hidden={C}) with d_pair in {(DZ, *PAIR_WIDE)} and, wide, "
                 f"{_wide.describe()}; got ({d_msa}, {d_pair}, {n_head}, {d_hidden})"
             )
+        if wide and (torch.is_grad_enabled() or dropout) and _wide.inference_only(d_msa, d_pair, n_head, d_hidden):
+            return (
+                f"(d_msa, d_pair, d_hidden) = ({d_msa}, {d_pair}, {d_hidden}): the wide kernels serve these widths in inference only "
+                "(no grad, no live row dropout)"
+            )
         if msa.dtype != torch.bfloat16 or pair.dtype != torch.bfloat16:
             return f"the kernels are bf16, got {msa.dtype} / {pair.dtype}"
         if not msa.is_cuda:
