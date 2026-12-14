@@ -30,7 +30,7 @@ _dir = Path(__file__).parent / "sm80"
 CH = 32  # d_hidden
 D_MSA = (64, 128, 256)
 D_PAIR = (128, 256, 384, 512)
-SPLITS = {128: 24, 256: 12, 384: 8, 512: 6}  # dWo: splits over rows of i (CTAs ~ 192 per card)
+SPLITS = {128: 24, 256: 12, 384: 8, 448: 7, 512: 6}  # dWo: splits over rows of i (CTAs ~ 192 per card)
 #: Extra widths (Mol-1: d_msa 192, d_pair 448): A100 inference only, ``sm80/ops_x.cu`` (the shipped prologue / epilogue kernels at these
 #: template arguments); any pairing with the widths above
 X_MSA = (192,)
@@ -148,7 +148,6 @@ def prologue(
     b = m.new_empty((S, L * CH))
     stats = m.new_empty((S, L, 2), dtype=torch.float32) if save_stats else _none(m, torch.float32)
     if m.shape[-1] in X_MSA:  # d_msa 192 (A100 inference): ops_x.cu
-        assert not save_stats, "the extra OuterProductMean widths are inference only"
         v = X_PROLOGUE_VARIANT if X_PROLOGUE_VARIANT is not None else 0
         _x().prologue_x(
             m,
@@ -159,6 +158,7 @@ def prologue(
             wr,
             a,
             b,
+            stats,
             eps,
             v,
             _none(m, torch.float32) if bl is None else bl,
@@ -254,6 +254,10 @@ def dgrad(
     length, _, cz = dz.shape
     dO = dz.new_empty((length * CH, length * CH))
     dzn = torch.empty_like(dz)
+    if cz in X_PAIR:  # d_pair 448: ops_x.cu (the 64-pair CTA)
+        parts = dz.new_empty((-(-length // 32) * -(-length // 2), cz), dtype=torch.float32)
+        _x().dgrad_x(dz, _none(dz, torch.float32) if norm is None else norm, norm_const, wo, dO, dzn, parts, int(norm_first), float(dmin), float(doff))
+        return dO, dzn, reduce_rows(parts, torch.float32)
     if variant is None:
         variant = 3 if _card.sm120() and cz in (256, 384) else 0  # RTX 5090 (99 KiB): the 64-pair CTA; else the shipped schedule
     bi = (
@@ -282,7 +286,10 @@ def dwo(dzn: torch.Tensor, o: torch.Tensor, out_dtype: torch.dtype, variant: int
     i_per = -(-length // SPLITS[cz])
     splits = -(-length // i_per)
     part = dzn.new_empty((splits, cz, CH * CH), dtype=torch.float32)
-    ext().dwo(dzn, o, part, i_per, variant)
+    if cz in X_PAIR:
+        _x().dwo_x(dzn, o, part, i_per)
+    else:
+        ext().dwo(dzn, o, part, i_per, variant)
     return reduce_rows(part.view(splits, -1), out_dtype).view(cz, CH * CH)
 
 
@@ -300,6 +307,13 @@ def prologue_bwd(
 ):
     """dA, dB [S, 32 L] bf16 (the cuBLAS products dA = B dO^T, dB = A dO), m [S, L, CM], stats [S, L, 2], ... -> (dm bf16, dWl, dWr [32, CM], dgamma, dbeta [CM]) all fp32 but dm."""
     S, L, cm = m.shape
+    if cm in X_MSA:  # d_msa 192: ops_x.cu (one tile buffer, one CTA per SM)
+        nblk = min(-(-S // 64) * -(-L // 2), torch.cuda.get_device_properties(m.device).multi_processor_count)
+        dm = torch.empty_like(m)
+        part = m.new_empty((nblk, 66 * cm), dtype=torch.float32)
+        _x().prologue_bwd_x(da, db, m, stats, _none(m, torch.uint8) if mask is None else mask, lnw, lnb, wl, wr, dm, part)
+        total = reduce_rows(part, torch.float32)
+        return dm, total[: 32 * cm].view(32, cm), total[32 * cm : 64 * cm].view(32, cm), total[64 * cm : 65 * cm], total[65 * cm :]
     if variant is None:
         variant = 0  # schedule experiments (buffers / CTAs per SM); 0 is the shipped one
     ntile = -(-S // (32 if cm == 256 else 64)) * -(-L // 2)  # d_msa 256: the wide kernel's tiles of 32 rows x 2 tokens
@@ -336,7 +350,10 @@ def prologue_bwd(
 def reduce_rows(part: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """The rows of an fp32 [R, W] partial buffer summed in order (W a multiple of 4) -> [W] in ``dtype`` (fp32 or bf16)."""
     out = part.new_empty((part.shape[1],), dtype=dtype)
-    ext().reduce_rows(part, out)
+    if torch.cuda.get_device_capability(part.device) == (9, 0):  # the H100 extra-widths path: the sm_90a build of ops_x.cu
+        ext_x_sm90().reduce_rows_x(part, out)
+    else:
+        ext().reduce_rows(part, out)
     return out
 
 

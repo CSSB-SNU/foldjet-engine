@@ -482,7 +482,7 @@ class OuterProductMean(BackendModule, MasterWeights):
             )
         from foldjet_engine.kernels.integrations import opm_x_h100
 
-        if opm_x_h100.refusal(self, msa, mask, token_asym_id, residual) is None:  # d_msa 192 / d_pair 448 inference (Mol-1)
+        if opm_x_h100.refusal(self, msa, mask, token_asym_id, residual) is None:  # d_msa 192 / d_pair 448 (Mol-1)
             return "x_h100", None
         why = opm_train.refusal(
             msa,
@@ -520,6 +520,8 @@ class OuterProductMean(BackendModule, MasterWeights):
         if route == "x_h100":
             from foldjet_engine.kernels.integrations import opm_x_h100
 
+            if torch.is_grad_enabled():
+                return opm_x_h100.update_train(self, msa, mask, residual)
             return opm_x_h100.update_inference(self, msa, mask, residual)
         if route == "sm80":
             from foldjet_engine.kernels.integrations import opm_sm80

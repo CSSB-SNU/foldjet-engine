@@ -83,11 +83,9 @@ def refusal(
     cz = module.to_out.weight.shape[0]
     extra = _sm80().extra(d_msa, ch, cz)
     if extra and module.ln_msa.weight is not None and module.ln_msa.bias is not None and module.to_out.weight.shape[1] == ch * ch:
-        # the extra widths (d_msa 192 / d_pair 448): the A100 inference forward only
+        # the extra widths (d_msa 192 / d_pair 448): A100 forward and backward (sm80/ops_x.cu)
         if _card.sm120():
             return f"d_msa {d_msa}, d_pair {cz}: the extra sm_80 widths are A100 builds (not the RTX 5090)"
-        if torch.is_grad_enabled():
-            return f"d_msa {d_msa}, d_pair {cz} with a gradient: the extra sm_80 widths (d_msa {_sm80().X_MSA}, d_pair {_sm80().X_PAIR}) are inference only"
     elif (
         module.ln_msa.weight is None
         or module.ln_msa.bias is None
@@ -254,10 +252,17 @@ def _f8_sm120():
 
     return opm_fp8_sm120
 
+def _h100(t: torch.Tensor) -> bool:
+    """The tensor is on an H100 (capability 9.0): the extra widths' training there (integrations/opm_x_h100) runs this module's statements
+    on the sm_90a build of ops_x.cu, with cuBLAS for the products."""
+    return torch.cuda.get_device_capability(t.device) == (9, 0)
+
 
 def _outer(sm, a, b, mk):
     """O = A^T B: with a mask the CUTLASS product that skips the tokens masked in every MSA row (``ogemm_sm80``: their O blocks are exactly 0;
     padding is the common case), else cuBLAS (``sm.lt_mm``)."""
+    if _h100(a):  # the H100 extra-widths path (integrations/opm_x_h100): cuBLAS (the A100 builds do not run there)
+        return torch.mm(a.t(), b)
     if mk is None:
         return sm.lt_mm(a, b, True, False)
     from foldjet_engine.kernels.outer_product_mean.cuda import ogemm_sm80
@@ -282,6 +287,8 @@ def _bwd_cfg(rows: int, length: int) -> int:
 def _bwd_mm(sm, x: torch.Tensor, d_o: torch.Tensor, trans: bool) -> torch.Tensor:
     """x dO^T (``trans``) or x dO: the backward's [S, 32 L] products. The RTX 5090: CUTLASS tiles (``_bwd_cfg``; cuBLASLt's picks trail them up to
     1.5x at L 128..512); the A100: cuBLASLt with the searched algorithm."""
+    if _h100(x):
+        return torch.mm(x, d_o.t() if trans else d_o)
     if _card.sm120():
         from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 

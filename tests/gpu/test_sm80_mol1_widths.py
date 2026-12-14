@@ -103,10 +103,34 @@ def test_opm_x_inference(d_msa: int, d_pair: int, length: int, masked: bool, cou
 
 
 @pytest.mark.skipif(not _a100(), reason="A100 (sm_80)")
-def test_opm_x_gradient_refused() -> None:
-    m = _master(OuterProductMean(192, 448, 32, normalize_before_proj=False)).train()
-    m.set_backend("cuda")
-    msa = torch.randn(1, 16, 64, 192, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        why = m.unsupported(msa, None)
-    assert isinstance(why, str) and "inference only" in why
+@pytest.mark.parametrize("count_offset", [None, 1e-3])
+@pytest.mark.parametrize(("d_msa", "d_pair", "length"), [(192, 448, 96), (192, 256, 64), (128, 448, 64)])
+def test_opm_x_training(d_msa: int, d_pair: int, length: int, count_offset: float | None) -> None:
+    """Forward + backward at the extra widths (masked, padded tokens included): the output and every gradient vs the float64 reference."""
+    m = _master(OuterProductMean(d_msa, d_pair, 32, normalize_before_proj=False, count_offset=count_offset)).train()
+    gen = torch.Generator(device="cuda").manual_seed(4)
+    msa = torch.randn(1, 64, length, d_msa, device="cuda", generator=gen).bfloat16()
+    mask = torch.rand(1, 64, length, device="cuda", generator=gen) > 0.2
+    mask[..., -5:] = False
+    gout = torch.randn(1, length, length, d_pair, device="cuda", generator=gen).bfloat16()
+
+    def run(mod, x, cast):
+        mod.zero_grad(set_to_none=True)
+        xi = x.detach().clone().requires_grad_(True)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cast):
+            y = mod(xi, mask)
+        y.backward(gout.to(y.dtype))
+        return [y.detach().double(), xi.grad.double()] + [p.grad.double() for p in mod.parameters()]
+
+    gold_m = copy.deepcopy(m).double()
+    gold_m.set_backend("pytorch")
+    gold = run(gold_m, msa.double(), False)
+    out = {}
+    for be in ("pytorch", "cuda"):
+        m.set_backend(be)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            assert m.unsupported(msa.detach().requires_grad_(True), mask) is None
+        out[be] = run(m, msa, True)
+    for g, a, r in zip(gold, out["cuda"], out["pytorch"], strict=True):
+        assert bool(torch.isfinite(a).all())
+        assert _err(a, g) <= max(_err(r, g), FIXED), (_err(a, g), _err(r, g))

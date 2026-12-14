@@ -1,5 +1,5 @@
 """H100 (sm_90a) OuterProductMean at the widths the sm_90a kernels (``opm_train``) have no build for: d_msa 192 / d_pair 448 (Mol-1, any
-pairing with the shipped widths), inference.
+pairing with the shipped widths), forward and backward.
 
 The A100 extra-widths kernels (``outer_product_mean/cuda/sm80/ops_x.cu``, mma.sync) built for sm_90a (``sm80.ext_x_sm90``): prologue
 (LayerNorm + both projections + mask -> A, B [S, 32 L], s-major) -> O = A^T B (cuBLAS) -> mask counts n = mask^T mask (a bf16 GEMM with fp32
@@ -45,8 +45,6 @@ def refusal(module, msa: torch.Tensor, mask: torch.Tensor | None, token_asym_id:
     sm = _sm80()
     if not sm.extra(d_msa, ch, cz) or module.ln_msa.weight is None or module.ln_msa.bias is None or module.to_out.weight.shape[1] != ch * ch:
         return f"d_msa {d_msa}, d_hidden {ch}, d_pair {cz}: not an extra width (d_hidden 32, d_msa {sm.X_MSA} or d_pair {sm.X_PAIR})"
-    if torch.is_grad_enabled():
-        return f"d_msa {d_msa}, d_pair {cz} with a gradient: the H100 extra-widths path is inference only"
     if msa.dtype != torch.bfloat16 or msa.ndim != 4 or msa.shape[3] != d_msa or msa.shape[0] != 1 or msa.shape[1] < 1:
         return "msa must be a bfloat16 [1, S, L, d_msa]"
     length = msa.shape[2]
@@ -102,3 +100,11 @@ def update_inference(module, msa: torch.Tensor, mask: torch.Tensor | None, resid
         msa.contiguous(), mask, residual, opm_sm80._leaves(module), float(module.ln_msa.eps), bool(module.normalize_before_proj),
         *opm_sm80._divisor(module),
     )
+
+
+def update_train(module, msa: torch.Tensor, mask: torch.Tensor | None, residual: torch.Tensor | None) -> torch.Tensor:
+    """Training: ``integrations/opm_sm80``'s autograd composition (prologue with the LayerNorm statistics, cuBLAS products, epilogue; dgrad,
+    dWo, prologue backward) on the sm_90a build of ops_x.cu."""
+    from foldjet_engine.kernels.integrations import opm_sm80
+
+    return opm_sm80.update_train(module, msa, mask, residual)
