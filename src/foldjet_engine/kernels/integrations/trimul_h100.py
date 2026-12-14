@@ -6,6 +6,7 @@ twice it in one direction at D64 / D128 (``_hidden_twice``: AF3 / Protenix templ
 from __future__ import annotations
 
 import functools
+import os
 
 import torch
 
@@ -181,6 +182,12 @@ def _one_chunk(module, pair, inference):
 #: first on an 80 GB card: the training step needs ~4.3 kB per pair at D128 bidirectional (L2560: 28 GB, so up to ~L4300) and
 #: ~2.1 kB at D64 (L2560: 13.5 GB per sample).
 TRAINING_GRANULE = 128
+#: The token counts the kernels take natively (len64: the 64-token bucket ladder): the K1 / K3 / backward tiles run 64-token chunks of
+#: one pair row, so any multiple of 64 is a whole number of them; the 128-token output tiles of the token-flat kernels are whole too
+#: (L^2 % 128 == 0). ``TRAINING_GRANULE`` stays the pad length of ``_padded_inference`` (B samples at an L the kernels do not take).
+LENGTH_GRANULE = 64
+#: Inference of one sample at L % 128 == 64: the any-L row form (``rowpad``) instead of the token-flat path (A/B measurement switch)
+ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
 MAX_TRAINING_LENGTH = 10240
 #: Inference takes any L >= MIN_INFERENCE_LENGTH: one sample pads to 16 inside K1 / K3 (planes [c, Np, Np], zero pad rows),
 #: B samples (whose K1 / K3 stack the samples without a pad) are padded to a multiple of 16 on the host when L is not one.
@@ -194,7 +201,7 @@ def _index_ok(pair) -> bool:
 
 
 def _training_length(n) -> bool:
-    return n % TRAINING_GRANULE == 0 and TRAINING_GRANULE <= n <= MAX_TRAINING_LENGTH
+    return n % LENGTH_GRANULE == 0 and LENGTH_GRANULE <= n <= MAX_TRAINING_LENGTH
 
 
 def _batch_ok(pair, inference=False) -> bool:
@@ -250,7 +257,7 @@ def _b200style_serves(module, pair, inference=False, padded=False):
     does not take (L % 128 != 0), which ``update_inference`` pads to the next multiple of 128 (``_padded_inference``)."""
     if pair.ndim == 4 and pair.shape[0] == 1 and _legacy_native_faster(module, pair, inference):
         return False
-    if padded and (not inference or pair.ndim != 4 or pair.shape[0] == 1 or pair.shape[1] % TRAINING_GRANULE == 0):
+    if padded and (not inference or pair.ndim != 4 or pair.shape[0] == 1 or pair.shape[1] % LENGTH_GRANULE == 0):
         return False
     length = -(-pair.shape[1] // TRAINING_GRANULE) * TRAINING_GRANULE if padded else pair.shape[1]
     # one-sample, one-direction D256 / D384 inference at L % 128 != 0: the port's any-L form (K1 planes padded to 16, k3.cu ROWPAD),
@@ -261,10 +268,11 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         and not padded
         and pair.ndim == 4
         and pair.shape[0] == 1
-        and hasattr(module, "outgoing")
-        and pair.shape[-1] in (256, 384, *_INFER_WIDTHS)
+        and (hasattr(module, "outgoing") or pair.shape[-1] in (256, 384, 512))
+        and pair.shape[-1] in (256, 384, 512, *_INFER_WIDTHS)
         and 16 <= pair.shape[1] <= MAX_TRAINING_LENGTH
         and pair.shape[1] % TRAINING_GRANULE != 0
+        and (ROWPAD_ODD64 or pair.shape[1] % LENGTH_GRANULE != 0)
     )
     if (
         not pair.is_cuda

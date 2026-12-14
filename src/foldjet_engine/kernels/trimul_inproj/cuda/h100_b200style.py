@@ -12,6 +12,7 @@ instructions are imported: the shared B200 auxiliary sources are plain CUDA.
 # history: docs/version_history/kernels.trimul_inproj.cuda.h100_b200style.md
 
 import functools
+import os
 from functools import lru_cache
 
 import torch
@@ -27,6 +28,8 @@ from ._h100_pack import owned_bf16_mask, pack_into_cuda, cast_training_weights
 
 R = T.SOURCES / "b200style"
 WIDTHS = (256, 384, 512)
+#: Inference at L % 128 == 64 on the any-L row form instead of the token-flat kernels (``integrations.trimul_h100.ROWPAD_ODD64``)
+ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
 #: Inference-only widths (Mol-1: pair = hidden = 448 / 320, 7 x 64 and 5 x 64): one direction, no grad. The direct K1 (K1Cfg<D, D>) and the
 #: static K3 whose last column block is narrower than the others (``h100_b200style_static``: 448 = 256 + 192, 320 = 192 + 128); no
 #: training build exists for them (``integrations.trimul_h100`` serves them for inference only).
@@ -512,11 +515,20 @@ def rowpad_serves(x, direction):
     token-flat port has no D128 build). One sample at any L >= 16; B samples (stacked b-major, as K1 takes them) at L % 16 == 0."""
     return (
         x.ndim == 4
-        and direction in (1, 2)
+        and direction in (0, 1, 2)
         and x.shape[1] == x.shape[2]
         and x.shape[1] >= 16
         and (x.shape[0] == 1 or (x.shape[1] % 16 == 0 and x.shape[-1] in (64, 128)))
-        and (x.shape[-1] in (64, 128) or (x.shape[-1] in (256, 384, *INFER_WIDTHS) and x.shape[1] % 128 != 0))
+        and (
+            (direction in (1, 2) and x.shape[-1] in (64, 128))
+            # D512 and the bidirectional wide widths: the any-L form at the odd 64-multiples (len64); the token-flat path keeps L % 128 == 0
+            or (
+                x.shape[-1] in (256, 384, 512, *INFER_WIDTHS)
+                and x.shape[1] % 128 != 0
+                and (ROWPAD_ODD64 or x.shape[1] % 64 != 0)
+                and (direction != 0 or x.shape[-1] in (256, 384, 512))
+            )
+        )
     )
 
 
@@ -997,7 +1009,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or bsz < 1
         or x.shape[1] != x.shape[2]
         or (x.shape[-1] not in WIDTHS and not rowpad and x.shape[-1] not in INFER_WIDTHS)
-        or ((x.shape[1] % 128 or x.shape[1] < 128) and not rowpad)
+        or ((x.shape[1] % 64 or x.shape[1] < 64) and not rowpad)
         or not x.is_contiguous()
         or direction not in (0, 1, 2)
         or torch.cuda.get_device_capability(x.device) != (9, 0)

@@ -85,8 +85,8 @@ class Plan(T.CooperativePlan):
             raise ValueError("invalid dTri store tile")
         self.xhat, self.rstd = xhat, rstd
         if (
-            d["n"] % 128
-            or d["n"] < 128
+            d["n"] % 64
+            or d["n"] < 64
             or d["x"].dtype != torch.bfloat16
             or d["x"].numel() % (d["n"] ** 2 * 128)  # B samples (tokens b-major): M = B n n
         ):

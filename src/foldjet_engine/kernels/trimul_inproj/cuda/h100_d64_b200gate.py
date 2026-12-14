@@ -31,7 +31,7 @@ K3_TILE = (2, 64, 4, 1)  # BI, BJ, ring slots, accumulator sets (K3Cfg: 128-toke
 
 def supports(width, length) -> bool:
     """Qualified cells (tuple membership works for symbolic sizes under Dynamo)."""
-    return width == WIDTH and ((length % 128 == 0 and length >= 128) if T.cuda_training_aux_enabled() else length in (384, 768))
+    return width == WIDTH and ((length % 64 == 0 and length >= 64) if T.cuda_training_aux_enabled() else length in (384, 768))
 
 
 # --------------------------------------------------------------------------- build
