@@ -710,6 +710,10 @@ class _Training(torch.autograd.Function):
 
 def update_train(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
     p_drop = float(module.drop_msa.p_drop) if module.training else 0.0
+    if _extra(module):
+        return pwa_extra_sm80.update_train(
+            _leaves(module), msa.contiguous(), pair.contiguous(), mask, float(module.ln_msa.eps), float(module.ln_pair.eps), p_drop
+        )
     if _wide(module):
         return pwa_wide_sm80.update_train(
             _leaves(module), msa.contiguous(), pair.contiguous(), mask, float(module.ln_msa.eps), float(module.ln_pair.eps), p_drop

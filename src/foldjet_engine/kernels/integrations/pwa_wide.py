@@ -1,6 +1,6 @@
 """MSAPairWeightedAveraging on sm_90a for the shapes the MiniWorld kernels (`pwa_train.py`) do not cover: d_msa 64 / 128,
-d_pair 128 / 256 / 384, 8 heads x 8 / 16 value channels (Protenix-v2, ESMFold2, OpenDDE), the BIG build (256 / 512 / 8 x 32) and, inference
-only, (128 / 512 / 8 x 8) (OpenDDE-v2) and (192 / 448 / 8 x 8) (Mol-1) (``EXTRA``), any MSA depth, any length up to
+d_pair 128 / 256 / 384, 8 heads x 8 / 16 value channels (Protenix-v2, ESMFold2, OpenDDE), the BIG build (256 / 512 / 8 x 32) and
+(128 / 512 / 8 x 8) (OpenDDE-v2) and (192 / 448 / 8 x 8) (Mol-1) (``EXTRA``), any MSA depth, any length up to
 1024 in training, 2048 in inference (a length that is not a multiple of 16 is padded with masked tokens), inference and training, bf16.
 
 The structure is the B200 one (`csrc/sm100/pwa_sm100.cu`), written for wgmma instead of tcgen05:
@@ -39,8 +39,7 @@ DHID = (8, 16)
 # backward with the forward's sigmoid gate saved (`gate_bwd_big_w`), and dy = [dgp | dv] [Wg; Wv] on cuBLAS ahead of the
 # LayerNorm backward (`ln_bwd_w`); the pair side is `pair_wide.cu` at d_pair 512
 BIG = ((256, 512, 32),)
-# (d_msa, d_pair, d_hidden) outside the DMSA x DPAIR x DHID grid, 8 heads, inference only (the backward kernels of these widths are not
-# verified): OpenDDE-v2 (d_msa 128 on the d_pair 512 pair kernels) and Mol-1 (d_msa 192 -- the LayerNorm at 24 channels a lane,
+# (d_msa, d_pair, d_hidden) outside the DMSA x DPAIR x DHID grid, 8 heads, inference and training: OpenDDE-v2 (d_msa 128 on the d_pair 512 pair kernels) and Mol-1 (d_msa 192 -- the LayerNorm at 24 channels a lane,
 # csrc/pwa_wide.cu LCOL -- on the d_pair 448 pair kernels)
 EXTRA = ((128, 512, 8), (192, 448, 8))
 NMAX = 1024  # training: the pair backward stages a row of w / dw logits [H][N] fp32 on its tile ring (pair_wide.cu pair_bwd3)
@@ -79,11 +78,6 @@ def supported(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
     )
 
 
-def inference_only(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
-    """The EXTRA widths: served without grad only."""
-    return n_head == H and (d_msa, d_pair, d_hidden) in EXTRA
-
-
 def is_big(d_msa: int, d_hidden: int) -> bool:
     """The value / gate widths that the BIG build serves (H * d_hidden > 128 or d_msa * H * d_hidden > 16384)."""
     return H * d_hidden > 128 or d_msa * H * d_hidden > 16384
@@ -92,7 +86,7 @@ def is_big(d_msa: int, d_hidden: int) -> bool:
 def describe() -> str:
     return (
         f"d_msa in {DMSA}, d_pair in {DPAIR}, {H} heads x d_hidden in {DHID}, or (d_msa, d_pair, d_hidden) in {BIG} with {H} heads, "
-        f"or (inference only) in {EXTRA} with {H} heads"
+        f"or in {EXTRA} with {H} heads"
     )
 
 

@@ -73,6 +73,56 @@ __global__ void __launch_bounds__(256) gate_fwd_k(const bf16* __restrict__ o, co
   }
 }
 
+// from_hm: dv head-major [8, L, S 8] -> natural columns 0..63 of dst [S L, ld] (the [dv | dg] buffer of the training backward)
+__global__ void __launch_bounds__(256) from_hm_k(const bf16* __restrict__ src, bf16* __restrict__ dst, long ld, int S, int L, int nst) {
+  __shared__ uint4 t[H][TS + 1];
+  const int j = blockIdx.x / nst, s0 = (blockIdx.x - j * nst) * TS;
+  for (int v = threadIdx.x; v < TS * H; v += 256) {
+    const int h = v / TS, r = v - h * TS;
+    if (s0 + r < S) t[h][r] = reinterpret_cast<const uint4*>(src)[((long)h * L + j) * S + s0 + r];
+  }
+  __syncthreads();
+  for (int v = threadIdx.x; v < TS * H; v += 256) {
+    const int r = v >> 3, h = v & 7;
+    if (s0 + r < S) *reinterpret_cast<uint4*>(dst + ((long)(s0 + r) * L + j) * ld + h * C) = t[h][r];
+  }
+}
+
+// gate_bwd (training): du natural [S L, 64], g natural (vg columns gcol..), o head-major -> do = du bf16(sigmoid(g)) head-major,
+// dg = du o sigmoid(g) (1 - sigmoid(g)) natural (dvg columns gcol..); the arithmetic of wide_ops.cu gate_bwd_k
+__global__ void __launch_bounds__(256) gate_bwd_k(const bf16* __restrict__ du, const bf16* __restrict__ vg, long ld, int gcol, const bf16* __restrict__ o,
+                                                  bf16* __restrict__ dout, bf16* __restrict__ dvg, long ldd, int S, int L, int nst) {
+  __shared__ uint4 to[H][TS + 1], td[H][TS + 1];
+  const int j = blockIdx.x / nst, s0 = (blockIdx.x - j * nst) * TS;
+  for (int v = threadIdx.x; v < TS * H; v += 256) {
+    const int h = v / TS, r = v - h * TS;
+    if (s0 + r < S) to[h][r] = reinterpret_cast<const uint4*>(o)[((long)h * L + j) * S + s0 + r];
+  }
+  __syncthreads();
+  for (int v = threadIdx.x; v < TS * H; v += 256) {
+    const int r = v >> 3, h = v & 7;
+    if (s0 + r >= S) continue;
+    const long row = (long)(s0 + r) * L + j;
+    float d[8], g[8], ov[8], a[8], b[8];
+    unpack8(*reinterpret_cast<const uint4*>(du + row * HC + h * C), d);
+    unpack8(*reinterpret_cast<const uint4*>(vg + row * ld + gcol + h * C), g);
+    unpack8(to[h][r], ov);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float sg = sigm(g[e]);
+      a[e] = d[e] * bfr(sg);
+      b[e] = d[e] * ov[e] * sg * (1.f - sg);
+    }
+    td[h][r] = pack8(a);
+    *reinterpret_cast<uint4*>(dvg + row * ldd + gcol + h * C) = pack8(b);
+  }
+  __syncthreads();
+  for (int v = threadIdx.x; v < TS * H; v += 256) {
+    const int h = v / TS, r = v - h * TS;
+    if (s0 + r < S) reinterpret_cast<uint4*>(dout)[((long)h * L + j) * S + s0 + r] = td[h][r];
+  }
+}
+
 // The pair side in one pass (inference): one warp per pair row of DZ channels, the lane's chunks c = 32 a + lane (8 channels each,
 // c < DZ / 8), two-pass statistics, the normalised values rounded to bf16 as the module's LayerNorm output, the 8 dot products in fp32.
 template <int DZ>
@@ -235,6 +285,29 @@ void gate_fwd(torch::Tensor o, torch::Tensor vg, int64_t gcol, torch::Tensor u, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// src [8, L, S 8] -> dst [S L, ld] columns 0..63
+void from_hm(torch::Tensor src, torch::Tensor dst, int64_t S, int64_t L) {
+  check_hm(src, (int)S, (int)L, "from_hm src");
+  check_nat(dst, S * L, HC, "from_hm dst");
+  const int nst = (int)((S + TS - 1) / TS);
+  from_hm_k<<<(unsigned)(L * nst), 256, 0, st()>>>(cp(src), mp(dst), dst.stride(0), (int)S, (int)L, nst);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// du [S L, 64], vg (g at gcol), o [8, L, S 8] -> dout [8, L, S 8]; dg into dvg [S L, ldd] columns gcol..
+void gate_bwd(torch::Tensor du, torch::Tensor vg, int64_t gcol, torch::Tensor o, torch::Tensor dout, torch::Tensor dvg, int64_t S, int64_t L) {
+  TORCH_CHECK(du.is_contiguous(), "gate_bwd: du contiguous");
+  check_nat(du, S * L, HC, "gate_bwd du");
+  check_nat(vg, S * L, (int)gcol + HC, "gate_bwd vg");
+  check_nat(dvg, S * L, (int)gcol + HC, "gate_bwd dvg");
+  check_hm(o, (int)S, (int)L, "gate_bwd o");
+  check_hm(dout, (int)S, (int)L, "gate_bwd dout");
+  TORCH_CHECK(gcol % 8 == 0, "gate_bwd: gcol % 8");
+  const int nst = (int)((S + TS - 1) / TS);
+  gate_bwd_k<<<(unsigned)(L * nst), 256, 0, st()>>>(cp(du), cp(vg), vg.stride(0), (int)gcol, cp(o), mp(dout), mp(dvg), dvg.stride(0), (int)S, (int)L, nst);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <int DZ>
 torch::Tensor pair_logits_t(torch::Tensor z, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wb, double eps, int64_t variant) {
   const long R = z.size(0);
@@ -266,5 +339,7 @@ torch::Tensor pair_logits(torch::Tensor z, torch::Tensor lnw, torch::Tensor lnb,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("to_hm", &to_hm);
   m.def("gate_fwd", &gate_fwd);
+  m.def("from_hm", &from_hm);
+  m.def("gate_bwd", &gate_bwd);
   m.def("pair_logits", &pair_logits);
 }

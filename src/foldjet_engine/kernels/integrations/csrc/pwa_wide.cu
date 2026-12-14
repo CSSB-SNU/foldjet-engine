@@ -37,6 +37,9 @@ namespace {
 using bf16 = __nv_bfloat16;
 constexpr int H = 8, C = PW_C, D = PW_D, HC = H * C, TS = 64, NWG = PW_NWG, NT = 128 * NWG;
 constexpr int NKD = D / 64, NKH = HC / 64, NK2 = 2 * HC / 64, NCD = D / 64, NCH = HC / 64;
+// dm_bwd_kernel: 64-column blocks of one [dgp | dv] tile buffer -- it also stages the dm tile (D columns): NK2 at every width with
+// 2 HC >= D (the unchanged layout), NCD at d_msa 192 with 8 x 8 (2 HC 128 < D 192)
+constexpr int NKA = NK2 > NCD ? NK2 : NCD;
 constexpr int TILE = TS * 64;                              // elements of one [64 rows][64 cols] block
 constexpr int YB = 3;                                      // gate_big_kernel: y tile buffers (the BIG
                                                            // build: y(t + 2) in flight while tile t runs)
@@ -490,8 +493,8 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
                                                     const bf16* __restrict__ DRES, const bf16* __restrict__ WGVT, const float* __restrict__ LNW,
                                                     bf16* __restrict__ DM, float* __restrict__ PART, int N, int S, int ntile) {
   extern __shared__ unsigned char smem_raw[];
-  bf16* sA = reinterpret_cast<bf16*>(align1k(smem_raw));         // [2][NK2][TILE]  [dgp | dv]
-  bf16* sB = sA + NWG * 2 * NK2 * TILE;                         // [NK2][D][64]    [Wg | Wv]^T: rows = d, k = 2 HC
+  bf16* sA = reinterpret_cast<bf16*>(align1k(smem_raw));         // [2][NKA][TILE]  [dgp | dv], then the dm staging
+  bf16* sB = sA + NWG * 2 * NKA * TILE;                         // [NK2][D][64]    [Wg | Wv]^T: rows = d, k = 2 HC
   bf16* sX = sB + NK2 * D * 64;                                 // [2][NWG][NCD][TILE]  x tile of the same (n, s0):
                                                                 // prefetched, not read from HBM in the epilogue
   bf16* sR = sX + NWG * 2 * NCD * TILE;                         // [2][NWG][NCD][TILE]  the residual gradient tile
@@ -514,7 +517,7 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
       const bf16* src;
       if (ch < HC / 8) src = DGV + ((long)(s0 + row) * N + n) * (2 * HC) + ch * 8;
       else { const int col = (ch - HC / 8) * 8, h = col / C, c = col % C; src = DVH + ((long)h * N + n) * ((long)S * C) + (long)(s0 + row) * C + c; }
-      cp16(sa(sA + (wgi * 2 + buf) * NK2 * TILE + so(ch >> 3, TS, row, ch & 7)), ok ? src : DGV, ok);
+      cp16(sa(sA + (wgi * 2 + buf) * NKA * TILE + so(ch >> 3, TS, row, ch & 7)), ok ? src : DGV, ok);
     }
   };
   for (int v = tid; v < D * (2 * HC / 8); v += NT) {
@@ -542,7 +545,7 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
     wgw::proxy_fence();
     wg_sync(wgi);
     const int n = t % N, s0 = (t / N) * TS;
-    bf16* sa_ = sA + (wgi * 2 + buf) * NK2 * TILE;
+    bf16* sa_ = sA + (wgi * 2 + buf) * NKA * TILE;
     // dv into the natural-layout buffer (the dWv GEMM's operand): copied out of the tile that just landed
     for (int v = wtid; v < TS * (HC / 8); v += 128) {
       const int row = v / (HC / 8), ch = v % (HC / 8), a = HC / 8 + ch;
@@ -1127,7 +1130,7 @@ std::vector<torch::Tensor> dm_bwd_w(torch::Tensor dvh, torch::Tensor dgv, torch:
   TORCH_CHECK(lnw.scalar_type() == torch::kFloat && lnw.numel() == D, "lnw: fp32 [D]");
   auto dm = torch::empty_like(m);
   const int ntile = N * ((S + TS - 1) / TS);
-  const int smem = 1024 + (NWG * 2 * NK2 * TILE + NK2 * D * 64 + 2 * NWG * 2 * NCD * TILE) * 2;
+  const int smem = 1024 + (NWG * 2 * NKA * TILE + NK2 * D * 64 + 2 * NWG * 2 * NCD * TILE) * 2;
   const int grid = grid_for(dm_bwd_kernel, smem, (ntile + NWG - 1) / NWG, m.device().index());
   auto part = torch::empty({grid, 2, (long)D}, m.options().dtype(torch::kFloat));
   dm_bwd_kernel<<<grid, NT, smem, at::cuda::getCurrentCUDAStream()>>>(P(dvh), W(dgv), P(m), stats.data_ptr<float>(), P(dres), P(wgvt), lnw.data_ptr<float>(), W(dm), part.data_ptr<float>(), N, S, ntile);

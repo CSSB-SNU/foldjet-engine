@@ -213,8 +213,8 @@ def _prebuild_sm80():
         d = _kv(r["dims"])
         return pwa_extra_sm80.supported(int(d["d_msa"]), int(d["d_pair"]), int(d.get("n_head", 8)), int(d.get("d_hidden", 0)))
 
-    # the 8 x 8 extra widths (OpenDDE-v2, Mol-1): inference on the A100 only (no sm_120a build of this path)
-    extra_rows = [r for r in family_rows("pair_weighted_averaging") if r["dtype"] in ("bfloat16", "master") and r["mode"] == "eval" and extra(r)]
+    # the 8 x 8 extra widths (OpenDDE-v2, Mol-1): inference and training on the A100 only (no sm_120a build of this path)
+    extra_rows = [r for r in family_rows("pair_weighted_averaging") if r["dtype"] in ("bfloat16", "master") and extra(r)]
     if extra_rows and not _msa_card.sm120():
         from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80, wide_sm80
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90_generic, sm80_bidir
