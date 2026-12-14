@@ -215,6 +215,13 @@ TMN_K3_SET_F32(64, 64, 2, 64, 4, 1)
 TMN_K1(64, 64, false, b, 4, 32, 4, 1, 0, 2, 0) TMN_K1(64, 64, false, b, 4, 32, 4, 1, 1, 2, 0)   // tile-table data: N <= 800
 TMN_K3(64, 64, false, b, 2, 64, 4, 2, 1) TMN_K3U(64, 64, false, b, 2, 64, 4, 2, 1)          // tile-table data: two
                                                                                             // accumulator sets, N <= 400
+// AlphaFold 2 bias variants (_c1) of the tiles the D64 table's defaults select -- AlphaFold 2's TEMPLATE PAIR STACK width (pair 64,
+// hidden 64).  K1 (6, 32, 4, 1) l2 for N <= 1536 and (3, 64, 4, 1) above, each with and without a mask; K3 (2, 64, 4, 2) for N <= 400
+// and (2, 64, 4, 1) above.  The biased call takes the table default, not a pretuned cell, so these are all it ever launches here, and
+// the D64 TRAINING front is the same packaged K1 (``h100_uni_d64_b200gate._front`` -> ``lookup(..., 64, 64, "b", N)["k1"]``).
+TMN_K1C(64, 64, 6, 32, 4, 1, 0, 2) TMN_K1C(64, 64, 6, 32, 4, 1, 1, 2)
+TMN_K1C(64, 64, 3, 64, 4, 1, 0, 2) TMN_K1C(64, 64, 3, 64, 4, 1, 1, 2)
+TMN_K3C(64, 64, 2, 64, 4, 2, 1) TMN_K3C(64, 64, 2, 64, 4, 1, 1)
 #elif TMN_CZ == 64 && TMN_CH == 128
 TMN_K1_SET_BF16(64, 128, 3, 64, 8, 1)           // 192-token tile = three consumer warpgroups; 8 blocks x 1 slot: resident
 TMN_K1_SET_BF16(64, 128, 2, 64, 8, 1)

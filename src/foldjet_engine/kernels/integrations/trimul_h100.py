@@ -950,8 +950,11 @@ def _uni_wide_inference_ok(module, pair: torch.Tensor) -> bool:
 
 # --------------------------------------------------------------------------------------------- AlphaFold 2 (the four bias vectors)
 #: The H100 widths whose K1 / K3 carry AlphaFold 2's per-channel constants (the ``_c1`` instantiations of ``tmn_sm90_unit.cuh``):
-#: d_pair = d_hidden = 128, AlphaFold-Multimer's own width.
-AF2_WIDTHS = (128,)
+#: d_pair = d_hidden = 128, AlphaFold-Multimer's own evoformer width, and 64, its TEMPLATE PAIR STACK's.
+AF2_WIDTHS = (64, 128)
+#: The biased single-direction TRAINING widths.  128: ``h100_single`` (native K1, save-K3, B1, B7).  64: ``h100_uni_d64_b200gate``
+#: (the packaged K1, ``save_k3_d64``, B1 / B2 / finish) -- a different kernel family, with its own ``_c1`` members.
+AF2_TRAINING_WIDTHS = (64, 128)
 
 
 def af2_bias(module):
@@ -1050,9 +1053,14 @@ def af2_update_inference(module, pair, mask):
 
 
 def af2_serves_training(module, pair: torch.Tensor) -> bool:
-    """The biased single-direction D128 training contract: ``serves_single`` of one chunk's batch at an AlphaFold 2 width (the ``_c1``
-    K1, the biased save-K3, B1 and B7 are built for d_pair = d_hidden = 128 only)."""
-    if pair.ndim != 4 or pair.shape[-1] not in AF2_WIDTHS or module.d_hidden != pair.shape[-1]:
+    """The biased single-direction training contract: ``serves_single`` of one chunk's batch at an AlphaFold 2 width.
+
+    D128 is ``h100_single``'s ``_c1`` K1 / save-K3 / B1 / B7; D64 (the template pair stack) is ``h100_uni_d64_b200gate``'s ``_c1``
+    packaged K1 / save-K3 / B1 / B2 / finish.  The D64 preparation builds its fp32 pair mask from ONE sample's tokens, so the biased
+    D64 call takes B = 1 (every AlphaFold 2 caller of that width does; a larger batch keeps the pytorch reference)."""
+    if pair.ndim != 4 or pair.shape[-1] not in AF2_TRAINING_WIDTHS or module.d_hidden != pair.shape[-1]:
+        return False
+    if pair.shape[-1] == 64 and pair.shape[0] != 1:
         return False
     return serves_single(module, pair)
 
@@ -1093,7 +1101,11 @@ def af2_update(module, pair, mask, dropscale):
     rows = pair.shape[0] * n
     # The single-direction D128 kernels read a bf16 pair mask [B n, n] and a dropout scale [B n, d], as ``_update`` builds them.
     preserve = preserve_training(d) or _selected_native_training(module, pair)
-    if preserve:
+    if d == 64 and _native_training_enabled():
+        # D64, exactly as ``_update``: the token mask stays compact and the fused preparation inside the kernel family builds the
+        # owned fp32 pair mask, with no intermediate bf16 square.
+        pair_mask = torch.empty(0, device=pair.device, dtype=torch.bool) if mask is None else mask
+    elif preserve:
         with torch.no_grad():
             pair_mask = owned_training_mask(pair, mask)
     elif mask is None:
@@ -1101,12 +1113,20 @@ def af2_update(module, pair, mask, dropscale):
     else:
         pm = (mask.unsqueeze(-1) & mask.unsqueeze(-2)) if mask.ndim == 2 else mask
         pair_mask = pm.to(torch.bfloat16).contiguous()
-    if dropscale is None and preserve:
+    if dropscale is None and (preserve or (d == 64 and _native_training_enabled())):
         scale = training_unit_scale(pair)
     else:
         scale = pair.new_ones((rows, d)) if dropscale is None else dropscale.reshape(rows, d).contiguous()
-    out = _af2_single(module, pair, pair_mask, scale)
-    if _native_buckets_enabled(pair) or _selected_native_training(module, pair):
+    from foldjet_engine.kernels.trimul_inproj.cuda._h100_runtime import preserved_d64_context
+
+    with preserved_d64_context(_selected_d64_training(module, pair)):
+        out = _af2_single(module, pair, pair_mask, scale)
+    if (
+        _native_buckets_enabled(pair)
+        or _selected_native_training(module, pair)
+        or _selected_d64_training(module, pair)
+        or (d == 64 and _native_training_enabled())
+    ):
         from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
 
         out = _native_caller_output(out, pair, *module.parameters(), force=True)
@@ -1114,7 +1134,10 @@ def af2_update(module, pair, mask, dropscale):
 
 
 def _af2_single(module, pair, pair_mask, scale):
-    from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import single_trimul_af2
+    if pair.shape[-1] == 64:
+        from foldjet_engine.kernels.trimul_inproj.cuda.h100_uni_d64_b200gate import single_trimul_af2
+    else:
+        from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import single_trimul_af2
 
     return single_trimul_af2(
         module.outgoing,

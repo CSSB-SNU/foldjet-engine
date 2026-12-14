@@ -416,6 +416,13 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   every bias-free TriMul is unchanged byte for byte. d_pair = d_hidden = 128 (AlphaFold-Multimer's own width), bf16, inference and
   training; the biased inference always takes the packaged K1 / K3, since neither the port's row-padded form nor its folded K3 has a
   slot for a constant.
+- **2** (2026-12-14, trimul-bias-d64): d_pair = d_hidden = **64** as well -- AlphaFold 2's TEMPLATE PAIR STACK. Inference is the same
+  packaged K1 / K3 family, instantiated at (64, 64) for the tiles that width's table selects. Training is a DIFFERENT family
+  (``h100_uni_d64_b200gate``: packaged K1, ``save_k3_d64``, B1 / B2 / finish) and has its own ``_c1`` members: B1 folds the two
+  output constants into ``pb`` / ``gb``, the per-output-channel constants it already stages, so its tile loop is untouched and its
+  existing ``dpsum`` / ``dglsum`` column sums ARE the two output bias gradients; B2 stages the front's four permuted and gate-halved
+  with W1 and reduces their column sums with one extra ``m64n8k16`` per weight block against a resident ones tile, past
+  ``b2::SMEM``. B = 1 (the preparation builds the fp32 pair mask from one sample). No bias-free kernel of either width changes.
 
 ## TriangleMultiplicationRF3
 

@@ -78,13 +78,16 @@ cotangent on every padded entry, so no input or parameter gradient sees one. The
 the real pair, zero-extended. The cost is that length's area (L 210 and L 215 both run L 256: 1.49x / 1.42x the pair area, and the
 contraction's own `L^3` term 1.81x / 1.69x).
 
-### AlphaFold 2's four bias vectors: the `_c1` kernels (D128, 2026-12-14)
+### AlphaFold 2's four bias vectors: the `_c1` kernels (D128 and D64, 2026-12-14)
 
 AlphaFold 2 carries a bias on every linear layer of the update: `projection/bias` and `gate/bias`, each `[2 * d_hidden]`, and
 `output_projection/bias` and `gating_linear/bias`, each `[d_pair]`. No fold reaches them: they sit inside `sigmoid(...)` and inside
 the gated product, and the only exact weight-space fold uses `sum_c zhat_c = 0` (`W' = W + b v^T`,
 `v_c = 1 / (gamma_c sum_c beta_c / gamma_c)`), whose rank-one term is about 10x the weight it corrects, so bf16 loses about 7 bits to
-the cancellation. So the vectors are **in the kernels**, at d_pair = d_hidden = 128 -- AlphaFold-Multimer's own width.
+the cancellation. So the vectors are **in the kernels**, at both of AlphaFold-Multimer's widths: d_pair = d_hidden = **128** (the
+evoformer's 48 blocks and the extra-MSA stack's 4) and **64** (the template pair stack's 2). The two trains through different kernel
+families -- D128 `h100_single`, D64 `h100_uni_d64_b200gate` -- so each carries its own `_c1` members; inference is one family, the
+packaged K1 / K3, at both widths.
 
 **The contract.** Four fp32 vectors, nullable, in the parameter blocks' alignment padding, so `sizeof` does not move (K1Params 512,
 K3Params 768) and every caller that leaves them out packs null pointers:
@@ -113,12 +116,15 @@ rank's 64 packed rows (`+ 32` for the projection half).
   is the same every run) into `partb`; the cooperative grid reduction then sums over the clusters into `dbiasf [4 C_H]`.
 
 **Separate instantiations, never a runtime flag.** `BIAS` is a template parameter of `k1_body`, `k3_body`, `infer_k3_body`, B1's
-`body` and B7's `b7_body`, and the biased members carry the name field `_c1` (`tmn_k1_..._c1`, `tmn_k3_..._c1`, `save_k3_c1`,
-`single_b1_c1`, `single_output_c1`, `single_reduce_c1`, `b7_joint_c1`). The bias-free kernels keep their instruction stream byte for
-byte, and a bias of exactly zero reproduces their output and every gradient bit for bit (checked on the GPU).
+`body` and B7's `b7_body` (D128) and of `b1_body`, `b2_body`, `fin_body` and the D64 `infer_k3_body` (D64), and the biased members
+carry the name field `_c1` (`tmn_k1_..._c1`, `tmn_k3_..._c1`, `save_k3_c1`, `single_b1_c1`, `single_output_c1`, `single_reduce_c1`,
+`b7_joint_c1`; `uni64_b1w_b7gate_c1`, `uni64_b2w_affinereg_c1` and its two siblings, `uni64_finw_b7gate_c1`). The bias-free kernels
+keep their instruction stream byte for byte, and a bias of exactly zero reproduces their output and every gradient bit for bit
+(checked on the GPU, both widths).
 
-**Routes.** `integrations/trimul_h100.af2_route`: `infer` (packaged K1 / K3), `train` (native K1 + contraction + save-K3 forward; B1 +
-contractions + B7 backward) and `train_padded` at a length that is not a multiple of 128, exactly as the bias-free call. The biased
+**Routes.** `integrations/trimul_h100.af2_route`: `infer` (packaged K1 / K3, both widths), `train` (D128: native K1 + contraction +
+save-K3 forward, B1 + contractions + B7 backward; D64: packaged K1 + contraction + save-K3 forward, B1 + contractions + B2 + finish
+backward) and `train_padded` at a length that is not a multiple of 128, exactly as the bias-free call. The biased
 inference always takes the **packaged** K1 / K3: neither the port's any-L row-padded form (`ROWPAD_FROM`, D64 / D128 from L768 /
 L1000) nor its folded K3 has a slot for a per-channel constant, so above those lengths this costs the packaged path's speed, not a
 route. The B200-style port is untouched -- its epilogue already adds `vec[D + n] = sum_c W_nc beta_c` and a projection bias would be
@@ -126,9 +132,48 @@ route. The B200-style port is untouched -- its epilogue already adds `vec[D + n]
 need the `sum_t dp_t` reduction `lnpart_sum_kernel` is.
 
 The biased tiles exist for the table's own defaults at (128, 128): K1 `(6, 32, 8, 2)` l2 with and without a token mask, K3
-`(3, 64, 8, 1)` (N <= 1536) and `(2, 64, 8, 1)`. A biased call therefore takes the deterministic `lookup`, not the pretuned cell --
-those cells ranked the bias-free kernels. (Measured: that choice costs nothing. The bias-free module runs 0.0692 ms at L215 through
+`(3, 64, 8, 1)` (N <= 1536) and `(2, 64, 8, 1)`; and at (64, 64): K1 `(6, 32, 4, 1)` l2 (N <= 1536) and `(3, 64, 4, 1)` above, each
+with and without a mask, K3 `(2, 64, 4, 2)` (N <= 400) and `(2, 64, 4, 1)` above. A biased call therefore takes the deterministic
+`lookup`, not the pretuned cell -- those cells ranked the bias-free kernels. (Measured: that choice costs nothing. The bias-free module runs 0.0692 ms at L215 through
 the pretuned `choose` and 0.0691 ms pinned to the same table default, so the whole gap below is the constants, not the tile.)
+
+#### D64, the template pair stack: a second training family (`h100_uni_d64_b200gate`)
+
+Single-direction D64 training is **not** `h100_single` at another width -- it is the B200-style gate-gradient family: the packaged K1
+front, `save_k3_d64.cu`, then B1 (output side), two contractions, B2 (front recompute) and a fixed-order `finish`. So the D64 bias is
+three more `_c1` members, and two of them cost nothing in the tile loop:
+
+- **K1.** The same packaged `_c1` kernel the biased inference takes, at (64, 64): `h100_uni_d64_b200gate._front` already asks
+  `lookup("sm_90a", 64, 64, "b", N)` for its tile, so the biased training front *is* the biased inference front.
+- **save-K3** (`save_k3_d64.cu`, a width-parameterised copy of `output/save_k3.cu`): the same two `__ldg` of the output constants on
+  the fp32 accumulators before the bf16 rounding the saved planes carry.
+- **B1** (`uni_bwd_wg.cu`, `uni64_b1w_b7gate_c1`): **no inner-loop change at all.** The kernel already stages one fp32 constant per
+  output channel -- `pb[o] = (Wp bo)[o]` and `gb[o] = (Wg bi)[o] / 2`, the LayerNorm offsets folded through the weights -- and
+  `p = nhat Wp'^T + pb`, `g / 2 = xhat Wg'^T + gb` are exactly the preactivations AlphaFold 2's two output constants belong to. The
+  `_c1` member adds `b_o` to `pb` and `b_og` to `gb` once per CTA, 64 fp32 adds in the prologue, and nothing else moves: even the
+  output-LN backward's `pacc - pb` still recovers `nhat Wp'^T`. Its gradients are `dpsum` / `dglsum`, two `[64]` column sums the
+  kernel **already** reduces (for `dbo` / `dbi`, through one `m64n8k16` against a resident ones tile); the `_c1` member writes those
+  raw sums past its partial slot (8320 -> 8448 floats).
+- **B2** (`uni64_b2w_*_c1`): the front has no such constant to fold into -- its preactivations are `xn W1^T` with the LayerNorm
+  affine applied to `xn` -- so the `_c1` member stages the four constants as one `[256]` fp32 vector in the **permuted, gate-halved**
+  order the kernel already gives W1 itself (`unperm`, gate rows halved for `tanh(g / 2)`), reads this lane's two gate and two
+  projection values per half chunk from shared, and adds them to the recomputed accumulators. For the gradients it borrows B1's idea:
+  one extra `m64n8k16` per weight block against a resident `[8][64]` ones tile turns the bf16 scratch `dpre` the `dW1` contraction
+  already holds into its column sums, and they leave through the partial with the **same** `0.5` the `dW1` gate rows take (the
+  scratch's gate columns carry 2x the gradient, by the family's own convention). The ones tile and the `[256]` constants sit **past**
+  `b2::SMEM` (170560 -> 173056 B, still one CTA per SM), so no existing offset moves and the bias-free launch asks for no extra byte.
+- **finish**: `uni64_finw_b7gate_c1` reduces the two longer partials and writes the six bias gradients; the front's four come out
+  still packed and `h100_single.af2_unpack_front_bias` (width-generic) splits them.
+
+The biased D64 training call takes **B = 1**: its preparation builds the fp32 pair mask from one sample's tokens. Every AlphaFold 2
+caller of that width is B = 1; a larger batch keeps the pytorch reference.
+
+**Checked at D64** (`tests/gpu/test_trimul_af2_bias_h100.py`, both directions, L256 `train` and L215 `train_padded`): with every bias
+exactly zero the `_c1` kernels reproduce the bias-free D64 kernels BIT FOR BIT -- the inference output, the training output, the input
+gradient and all ten shared parameter gradients (`torch.equal`, 4 cells x 13 comparisons). Against an fp64 gold with the RELEASED
+AlphaFold-Multimer v3 **template-pair-stack** parameters, the forward and every one of the seventeen gradients land at rms
+0.0014-0.0132, against 0.0022-0.0140 for the class's own bf16 pytorch statements -- the constant lands on the fp32 accumulator here
+too.
 
 **What the constants cost, and where they are read from.** First written as one `__ldg` per value per weight block, the bias cost
 24 % of the K1 + K3 forward (L215 0.0859 vs the bias-free 0.0691 ms). K1, K3 and B1 now stage their vectors in shared memory once per

@@ -50,20 +50,31 @@ TMN_DEVI void pair_gp(float (&a)[32],uint32_t (&xn)[8][4],uint64_t desc){
  uint32_t lo=desc,hi=desc>>32;fence_regs(a);wgmma_fence();
  static_for<8>([&](auto kk){constexpr int k=decltype(kk)::value;wgmma_m64n64k16_rs_off<(k/4)*8192+(k%4)*32>(a,xn[k],lo,hi,k>0);});wgmma_commit();
 }
+// BIAS (AlphaFold 2): the 16 constants a lane ever adds -- the 8 gate and the 8 projection columns of its source's 64 packed W1 rows
+// -- depend on (source rank, lane) and on nothing the tile loop changes, so they are read ONCE into registers and carried, instead of
+// one ``__ldg`` per value per ``pair_glu``.  ``FrontBias<false>`` is empty, so the bias-free member asks for not one register.
+template<bool BIAS> struct FrontBias {
+ float g[8],p[8];
+ TMN_DEVI void load(const float* biasf,int lane){
+#pragma unroll
+  for(int k=0;k<4;++k){const int c=8*k+2*(lane&3);
+   g[2*k]=__ldg(biasf+c);g[2*k+1]=__ldg(biasf+c+1);p[2*k]=__ldg(biasf+32+c);p[2*k+1]=__ldg(biasf+32+c+1);}
+ }
+};
+template<> struct FrontBias<false> { TMN_DEVI void load(const float*,int){} };
 // BIAS (AlphaFold 2): the recomputed gate / projection preactivations carry their channel's constant before the bf16 rounding the
 // saved forward used, and this thread's running column sums of dG / dP -- which ARE the two bias gradients -- are accumulated in
 // ``dbg`` / ``dbp``, indexed by (n-group g, column parity e) = the only 8 gate and 8 projection columns a lane ever holds.
 template<bool BIAS=false>
-TMN_DEVI void pair_glu(float (&a)[32],uint8_t* s,uint8_t* sg,uint32_t ma,uint32_t mb,const float* biasf=nullptr,float* dbg=nullptr,float* dbp=nullptr){
+TMN_DEVI void pair_glu(float (&a)[32],uint8_t* s,uint8_t* sg,uint32_t ma,uint32_t mb,const FrontBias<BIAS>& fb,float* dbg=nullptr,float* dbp=nullptr){
  int lane=threadIdx.x%32,w=(threadIdx.x/32)%4,mat=lane/8;
  #pragma unroll
  for(int q=0;q<2;++q){uint32_t dy[4],dg[4],dp[4];ldsm_x4_t(dy,smem_u32(s+16384)+swz128(q*16+lane%8+8*(mat>>1),(w*16+8*(mat&1))*2));
   #pragma unroll
   for(int j=0;j<4;++j){uint32_t masked,m=(j&1)?mb:ma;asm("mul.rn.bf16x2 %0,%1,%2;":"=r"(masked):"r"(dy[j]),"r"(m));
    uint32_t gr,pr;
-   if constexpr(BIAS){const int g=2*q+(j>>1),c=8*g+2*(lane&3);
-    const float bg0=__ldg(biasf+c),bg1=__ldg(biasf+c+1),bp0=__ldg(biasf+32+c),bp1=__ldg(biasf+32+c+1);
-    gr=pack_bf16(a[q*8+j*2]+bg0,a[q*8+j*2+1]+bg1);pr=pack_bf16(a[(q+2)*8+j*2]+bp0,a[(q+2)*8+j*2+1]+bp1);
+   if constexpr(BIAS){const int g=2*q+(j>>1);
+    gr=pack_bf16(a[q*8+j*2]+fb.g[2*g],a[q*8+j*2+1]+fb.g[2*g+1]);pr=pack_bf16(a[(q+2)*8+j*2]+fb.p[2*g],a[(q+2)*8+j*2+1]+fb.p[2*g+1]);
    } else {
     gr=pack_bf16(a[q*8+j*2],a[q*8+j*2+1]);pr=pack_bf16(a[(q+2)*8+j*2],a[(q+2)*8+j*2+1]);
    }
@@ -138,7 +149,8 @@ TMN_DEVI void source_compute(const Params& p,uint8_t* sm,uint64_t* bar){
  int rank=blockIdx.x%GROUP,cid=blockIdx.x/GROUP,groups=gridDim.x/GROUP,tid=threadIdx.x%128,lane=tid%32,w=tid/32;
  int rounds=(p.tiles-1-cid)/groups+1,splitpoint=((rounds+3)/4)*2;
  float dw[64]={};uint64_t desc=smem_desc(smem_u32(sm+81920),16,1024,1);
- float dbg[BIAS?8:1]={},dbp[BIAS?8:1]={};const float* biasf=BIAS?p.biasf+rank*64:nullptr;   // this source's 64 packed W1 rows
+ float dbg[BIAS?8:1]={},dbp[BIAS?8:1]={};
+ FrontBias<BIAS> fb;if constexpr(BIAS)fb.load(p.biasf+rank*64,lane);   // once per CTA: this source's 64 packed W1 rows, this lane's 16 of them
  for(int round=0;round<rounds;round+=2){int slot=round%4,tile=cid+round*groups;bool second=round+1<rounds;
   
   uint8_t* s0=sm+slot*20480;uint8_t* s1=sm+((slot+1)%4)*20480;uint8_t* sg0=sm+98304;uint8_t* sg1=sm+106496;
@@ -147,8 +159,8 @@ TMN_DEVI void source_compute(const Params& p,uint8_t* sm,uint64_t* bar){
   float a0[32]={},a1[32]={};pair_gp(a0,xn,desc);wgmma_wait<0>();fence_regs(a0);
   if(second){mbar_wait(bar+slot+1,(round/4)&1);load_frag_bf16<8,8192>(xn,smem_u32(s1),w*16,lane);pair_gp(a1,xn,desc);}
   if(round>0)mbar_wait(bar+20,((round/2)-1)&1);
-  pair_glu<BIAS>(a0,s0,sg0,ma,mb,biasf,dbg,dbp);
-  if(second){wgmma_wait<0>();fence_regs(a1);ma=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra]))*0x10001u;mb=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra+8]))*0x10001u;pair_glu<BIAS>(a1,s1,sg1,ma,mb,biasf,dbg,dbp);}
+  pair_glu<BIAS>(a0,s0,sg0,ma,mb,fb,dbg,dbp);
+  if(second){wgmma_wait<0>();fence_regs(a1);ma=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra]))*0x10001u;mb=uint32_t(__bfloat16_as_ushort(p.mask[(tile+groups)*64+ra+8]))*0x10001u;pair_glu<BIAS>(a1,s1,sg1,ma,mb,fb,dbg,dbp);}
   fence_proxy_async();allsync();
   // Both consumers use the same derivatives. Publish while local dW executes.
   if(tid==0)mbar_arrive(bar+19);

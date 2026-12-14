@@ -38,14 +38,19 @@ struct B1Params {
   float* part;         // [grid][b1::SLOT]: dWp [64][64] | dgo [64] | dbo [64] | dWg [64][64]
   int ntiles, n;
   unsigned long long* prof;
+  // AlphaFold 2 (the _c1 member only; nullptr in every other build): the output projection / gating linear constants [64] fp32.  They
+  // FOLD into pb / gb, the per-output-channel constants the kernel already stages (pb = Wp bo, gb = Wg bi / 2), so the inner loop is
+  // untouched; their gradients are dpsum / dglsum, which the kernel already reduces for dbo / dbi, written past b1::SLOT.
+  const float *bias_o, *bias_og;
 };
 namespace b1 {
 constexpr int WP = 0;               // [64 out][64 ch] (Wp o go): K-major B of p, MN-major B of dxhat
 constexpr int WGS = WP + 8192;      // [64 out][64 in] (Wg o gi) / 2: K-major B of g / 2
 constexpr int WGU = WGS + 8192;     // [64 out][64 in] Wg: MN-major B of dxg
 constexpr int ONES = WGU; // B1 no longer needs unfolded Wg    // [8][64] ones: K-major B of the row sums
-constexpr int BIAS = ONES + 1024;   // pb[64] = Wp bo, gb[64] = Wg bi / 2, wsum[64] = rowsum(Wp o go)
-constexpr int BAR = BIAS + 1024;    // [2 wg][2 stage] full barriers
+// (named SBIAS, not BIAS: the body is a template on BIAS, AlphaFold 2's constants, and a parameter would shadow this offset)
+constexpr int SBIAS = ONES + 1024;  // pb[64] = Wp bo, gb[64] = Wg bi / 2, wsum[64] = rowsum(Wp o go)
+constexpr int BAR = SBIAS + 1024;   // [2 wg][2 stage] full barriers
 constexpr int RING = 19456;         // per-warpgroup region (1024-aligned)
 // stage: TRI [64 ch][64 tok] (-> nhat -> dt), X [64 tok][64] (-> xhat), DY [64][64] (-> dgl -> dxg), DS [64][64], ST [4][64] f32
 constexpr int TRI = 0, XS = 8192, DYS = 16384, DSS = 24576, STS = 32768, STAGE = 33792;
@@ -53,11 +58,18 @@ constexpr int DP = 2 * STAGE;       // [64 tok][64 out] dProj
 constexpr int WGSZ = DP + 8192;
 constexpr int SMEM = RING + 2 * WGSZ;
 constexpr int SLOT = 4096 + 128 + 4096;
+// AlphaFold 2 (_c1): the same partial plus dpsum [64] and dglsum [64], the raw column sums of the output projection / gate
+// preactivation gradients -- which ARE db_o and db_og.  Appended, so no existing offset moves.
+constexpr int SLOT_BIAS = SLOT + 128;
+template <bool BIAS> struct SlotOf { static constexpr int N = BIAS ? SLOT_BIAS : SLOT; };
 constexpr uint32_t TX = 8192 + 3 * 8192 + 1024;
 static_assert(BAR + 32 <= RING, "barriers inside the resident region");
 }  // namespace b1
 
-extern "C" __global__ void __launch_bounds__(256, 1) uni64_b1w_b7gate(const __grid_constant__ B1Params P) {
+// BIAS: AlphaFold 2's two output constants.  A separate instantiation, never a runtime flag, so the bias-free member keeps its
+// instruction stream.
+template <bool BIAS>
+DEVI void b1_body(const B1Params& P) {
   using namespace b1;
   extern __shared__ __align__(1024) uint8_t smem[];
   const int tid = threadIdx.x, wtid = tid & 127, w = wtid >> 5, lane = tid & 31, gq = lane >> 2, q = lane & 3;
@@ -65,7 +77,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) uni64_b1w_b7gate(const __gr
   const uint32_t sb = smem_u32(smem);
   const uint32_t ring = sb + RING + r * WGSZ;
   const uint32_t bar0 = sb + BAR + r * 16;
-  float* sBias = reinterpret_cast<float*>(smem + BIAS);
+  float* sBias = reinterpret_cast<float*>(smem + SBIAS);
   const bool leader = wtid == 0;
   PF_DECL
 
@@ -111,6 +123,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) uni64_b1w_b7gate(const __gr
         sg += __shfl_xor_sync(0xffffffffu, sg, m);
         sw += __shfl_xor_sync(0xffffffffu, sw, m);
       }
+      // BIAS (AlphaFold 2): the output projection constant folds into pb and the gating-linear constant into gb -- p = nhat Wp'^T + pb
+      // and g / 2 = xhat Wg'^T + gb are exactly the preactivations the two constants belong to, and ``pacc - pb`` (the output-LN
+      // backward's own term) still recovers nhat Wp'^T.  Nothing in the tile loop changes.
+      if constexpr (BIAS) { sp += __ldg(P.bias_o + o); sg += __ldg(P.bias_og + o); }
       if (lane == 0) { sBias[o] = sp; sBias[64 + o] = 0.5f * sg; sBias[128 + o] = sw; }
     }
   }
@@ -318,8 +334,16 @@ extern "C" __global__ void __launch_bounds__(256, 1) uni64_b1w_b7gate(const __gr
     constexpr int OG = 4096, ODP = 8192, ODG = 8256;
     const float* G0 = reinterpret_cast<const float*>(smem + RING);
     const float* G1 = reinterpret_cast<const float*>(smem + RING + WGSZ);
-    float* out = P.part + (size_t)blockIdx.x * SLOT;
+    float* out = P.part + (size_t)blockIdx.x * SlotOf<BIAS>::N;
     const int c = tid & 63;
+    // BIAS (AlphaFold 2): db_o = sum_t dp_t and db_og = sum_t dg_t, the two raw column sums the kernel already holds -- the same
+    // fp32 words dbo / dbi are built from, written past the bias-free slot.
+    if constexpr (BIAS) {
+      if (tid < 64) {
+        out[SLOT + tid] = G0[ODP + tid] + G1[ODP + tid];
+        out[SLOT + 64 + tid] = G0[ODG + tid] + G1[ODG + tid];
+      }
+    }
     {                                                      // dWp = G o go + dpsum bo^T; dWg = Gg o gi + dglsum bi^T
       const float go_ = P.go[c], bo_ = P.bo[c], gi_ = P.gi[c], bi_ = P.bi[c];
 #pragma unroll 8
@@ -349,6 +373,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) uni64_b1w_b7gate(const __gr
   PF(8);
   PF_FLUSH(P.prof);
 }
+extern "C" __global__ void __launch_bounds__(256, 1) uni64_b1w_b7gate(const __grid_constant__ B1Params P) { b1_body<false>(P); }
+// AlphaFold 2 (_c1): the two output constants folded into the staged pb / gb, and their gradients past the bias-free slot.
+extern "C" __global__ void __launch_bounds__(256, 1) uni64_b1w_b7gate_c1(const __grid_constant__ B1Params P) { b1_body<true>(P); }
 
 // =====================================================================================================================
 // B2
@@ -361,6 +388,9 @@ struct B2Params {
   float* part;         // [grid][b2::SLOT]: dW1 packed [256][64] | dgi [64] | dbi [64]
   int ntiles;
   unsigned long long* prof;
+  // AlphaFold 2 (the _c1 members only; nullptr otherwise): the four front constants as one [256] fp32 vector in the PACKED W1 row
+  // order (``_h100_pack._pack_blocks``), which the kernel stages permuted and gate-halved exactly as it stages W1 itself.
+  const float* biasf;
 };
 namespace b2 {
 // W1 resident, rows of each 64-row block permuted to [gate 0-15 | proj 0-15 | gate 16-31 | proj 16-31] so that a half
@@ -377,7 +407,15 @@ constexpr int GIB = SCR + 32768;        // gi[64] bi[64]
 constexpr int REDW = GIB + 512;         // [8 warps][dgi 64 | dbi 64] per-warp sums
 constexpr int BAR = REDW + 8 * 128 * 4;
 constexpr int SMEM = BAR + 64;
+// AlphaFold 2 (_c1): past ::SMEM, so no existing offset moves and a bias-free launch asks for no extra byte -- [8][64] bf16 ones (the
+// operand that turns a column sum into one m64n8k16, as B1's) and the [256] fp32 front constants in the permuted, gate-halved order.
+constexpr int ONESB = (SMEM + 1023) / 1024 * 1024;
+constexpr int FB = ONESB + 1024;
+constexpr int SMEM_BIAS = FB + 1024;
 constexpr int SLOT = 16384 + 128;
+// + the [256] packed-row front bias gradient
+constexpr int SLOT_BIAS = SLOT + 256;
+template <bool BIAS> struct SlotOf { static constexpr int N = BIAS ? SLOT_BIAS : SLOT; };
 constexpr uint32_t TX = 2 * 8192 + 3 * 8192 + 512 + 256;
 // permuted smem row (within a block) -> packed W1 row (packed block rows: gate 0-31, projection 32-63)
 DEVI int unperm(int r) { return ((r >> 4) & 1) * 32 + (r >> 5) * 16 + (r & 15); }
@@ -395,12 +433,19 @@ DEVI int unperm(int r) { return ((r >> 4) & 1) * 32 + (r >> 5) * 16 + (r & 15); 
     _Pragma("unroll") for (int i = 0; i < 4; ++i) { \
       const int jj = i >> 1, h = i & 1; \
       const float mk = h ? mkB : mkA; \
-      float vg[2], vp[2]; \
+      float vg[2], vp[2], bgv[2] = {0.f, 0.f}, bpv[2] = {0.f, 0.f}; \
+      /* BIAS: this lane's 2 gate + 2 projection constants; the permuted row IS the mma n index 8 jj + 2 q + e (+ 16 projection). */ \
+      if constexpr (BIAS) { \
+        const float* fb_ = sFb + 64 * (2 * side + (C)) + 32 * (HC) + 8 * jj + 2 * q; \
+        bgv[0] = fb_[0]; bgv[1] = fb_[1]; bpv[0] = fb_[16]; bpv[1] = fb_[17]; \
+      } \
       _Pragma("unroll") for (int e = 0; e < 2; ++e) { \
         const float hd = (e ? hi(d4[i]) : lo(d4[i])) * mk; \
-        const float t = tanh_approx(ACC[4 * jj + 2 * h + e]); \
+        const float ga_ = BIAS ? ACC[4 * jj + 2 * h + e] + bgv[e] : ACC[4 * jj + 2 * h + e]; \
+        const float pa_ = BIAS ? ACC[4 * (2 + jj) + 2 * h + e] + bpv[e] : ACC[4 * (2 + jj) + 2 * h + e]; \
+        const float t = tanh_approx(ga_); \
         vp[e] = fmaf(hd, t, hd); \
-        vg[e] = vp[e] * ACC[4 * (2 + jj) + 2 * h + e] * (1.f - t); \
+        vg[e] = vp[e] * pa_ * (1.f - t); \
       } \
       ag[i] = pack(vg[0], vg[1]); \
       ap[i] = pack(vp[0], vp[1]); \
@@ -415,13 +460,16 @@ DEVI int unperm(int r) { return ((r >> 4) & 1) * 32 + (r >> 5) * 16 + (r & 15); 
 #else
 #define UNI_B2W uni64_b2w_b7gate
 #endif
-extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_constant__ B2Params P) {
+// BIAS: AlphaFold 2's four front constants.  A separate instantiation, never a runtime flag.
+template <bool BIAS>
+DEVI void b2_body(const B2Params& P) {
   using namespace b2;
   extern __shared__ __align__(1024) uint8_t smem[];
   const int tid = threadIdx.x, wtid = tid & 127, w = wtid >> 5, lane = tid & 31, gq = lane >> 2, q = lane & 3;
   const int side = __shfl_sync(0xffffffffu, tid >> 7, 0);   // warp-uniform for ptxas
   const uint32_t sb = smem_u32(smem);
   float* sGi = reinterpret_cast<float*>(smem + GIB);
+  float* sFb = reinterpret_cast<float*>(smem + FB);
   float* sBi = sGi + 64;
   float* sRedW = reinterpret_cast<float*>(smem + REDW) + (tid >> 5) * 128;
   PF_DECL
@@ -440,6 +488,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
         *reinterpret_cast<const uint4*>(P.wg + row * 64 + g * 8);
   }
   if (tid < 64) { sGi[tid] = P.gi[tid]; sBi[tid] = P.bi[tid]; }
+  // BIAS (AlphaFold 2): the front constants in the same permuted, gate-halved form the W1 pass above gives the weights, so a half
+  // chunk's constants sit where its 32 rows do and the gate ones already carry the sigmoid's 1 / 2.
+  if constexpr (BIAS) {
+    const int rr = tid & 63;
+    const float v = __ldg(P.biasf + (tid >> 6) * 64 + unperm(rr));
+    sFb[tid] = ((rr >> 4) & 1) ? v : 0.5f * v;
+    if (tid < 64) reinterpret_cast<uint4*>(smem + ONESB)[tid] = make_uint4(0x3f803f80u, 0x3f803f80u, 0x3f803f80u, 0x3f803f80u);
+  }
 #if AFFINE_REG
   float affine_sum[4] = {0.f, 0.f, 0.f, 0.f};
 #else
@@ -476,6 +532,15 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
   for (int c = 0; c < 2; ++c)
 #pragma unroll
     for (int i = 0; i < 32; ++i) Gx[c][i] = 0.f;
+  // BIAS (AlphaFold 2): db = sum_t dpre_t, one m64n8k16 against the resident ones per block -- the same bf16 scratch words dW1
+  // contracts, in the same fixed order, so the sum is the same every run.
+  float bs[2][BIAS ? 4 : 1];
+  if constexpr (BIAS) {
+#pragma unroll
+    for (int c = 0; c < 2; ++c)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) bs[c][i] = 0.f;
+  }
   const int rA = 16 * w + gq, rB = rA + 8;
   const uint32_t scr0 = sb + SCR + side * 16384;
 
@@ -553,6 +618,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
 #endif
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) mma64<1, 1>(Gx[c], mdesc(scr + 2048 * ks), mdesc(sb + XN + 2048 * ks), 1);
+      if constexpr (BIAS) {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) mma8<1, 0>(bs[c], mdesc(scr + 2048 * ks), kdesc(sb + ONESB + 32 * ks), 1);
+      }
       wg_commit();
       PF(5);
     }
@@ -560,6 +629,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
     fence_acc(dxn);
 #pragma unroll
     for (int c = 0; c < 2; ++c) fence_acc(Gx[c]);
+    if constexpr (BIAS) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) fence_acc(bs[c]);
+    }
     PF(2);
 #if !GATEPIPE
     // Only side 0 adds the gate contribution; the existing exchange sums sides.
@@ -708,7 +781,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
     PF(8);
   }
   if (tid == 0) tma_wait_all();
-  float* out = P.part + (size_t)blockIdx.x * SLOT;
+  float* out = P.part + (size_t)blockIdx.x * SlotOf<BIAS>::N;
 #pragma unroll
   for (int c = 0; c < 2; ++c) {
     const int row0 = 64 * (2 * side + c);
@@ -719,6 +792,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
       const int col = 8 * j + 2 * q;
       *reinterpret_cast<float2*>(out + (row0 + pA) * 64 + col) = make_float2(fA * Gx[c][4 * j], fA * Gx[c][4 * j + 1]);
       *reinterpret_cast<float2*>(out + (row0 + pB) * 64 + col) = make_float2(fB * Gx[c][4 * j + 2], fB * Gx[c][4 * j + 3]);
+    }
+    // BIAS (AlphaFold 2): the row sums, with the same gate halving the dW1 rows take, in packed row order.  The four lanes of a quad
+    // hold the same value (the ones operand's n columns are equal), so one of them writes.
+    if constexpr (BIAS) {
+      if (q == 0) {
+        out[SLOT + row0 + pA] = fA * bs[c][0];
+        out[SLOT + row0 + pB] = fB * bs[c][2];
+      }
     }
   }
 #if AFFINE_REG
@@ -747,6 +828,11 @@ extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_consta
   PF(10);
   PF_FLUSH(P.prof);
 }
+extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W(const __grid_constant__ B2Params P) { b2_body<false>(P); }
+// AlphaFold 2 (_c1): the front constants on the recomputed preactivations, and their column sums as the four bias gradients.
+#define UNI_B2W_C1_(N) N##_c1
+#define UNI_B2W_C1(N) UNI_B2W_C1_(N)
+extern "C" __global__ void __launch_bounds__(256, 1) UNI_B2W_C1(UNI_B2W)(const __grid_constant__ B2Params P) { b2_body<true>(P); }
 
 // =====================================================================================================================
 // Partial reduction (fixed order).  Outputs: [0, 16384) dW1 packed rows -> dWl / dWlg / dWr / dWrg; [16384, 16512)
@@ -760,15 +846,19 @@ __device__ float master_value(float v) { return v; }
 using MasterDW = bf16;
 __device__ bf16 master_value(float v) { return __float2bfloat16_rn(v); }
 #endif
-extern "C" __global__ void __launch_bounds__(256)
-uni64_finw_b7gate(const float* __restrict__ p1, int g1, const float* __restrict__ p2, int g2,
+// BIAS: the same reduction over the two longer partials, plus the six AlphaFold 2 bias gradients (the front's four as one [256]
+// packed-row vector, then db_o and db_og).  A separate instantiation, so the bias-free reduction is unchanged.
+template <bool BIAS>
+DEVI void fin_body(const float* __restrict__ p1, int g1, const float* __restrict__ p2, int g2,
            MasterDW* __restrict__ dwl, MasterDW* __restrict__ dwlg, MasterDW* __restrict__ dwr, MasterDW* __restrict__ dwrg,
            MasterDW* __restrict__ dwg, MasterDW* __restrict__ dwp, float* __restrict__ dgi, float* __restrict__ dbi,
-           float* __restrict__ dgo, float* __restrict__ dbo) {
+           float* __restrict__ dgo, float* __restrict__ dbo,
+           float* __restrict__ dbiasf, float* __restrict__ dbias_o, float* __restrict__ dbias_og) {
+  constexpr int S2 = b2::SlotOf<BIAS>::N, S1 = b1::SlotOf<BIAS>::N;
   const int e = blockIdx.x * 256 + threadIdx.x;
-  if (e < b2::SLOT) {
+  if (e < S2) {
     float s = 0.f;
-    for (int g = 0; g < g2; ++g) s += p2[(size_t)g * b2::SLOT + e];
+    for (int g = 0; g < g2; ++g) s += p2[(size_t)g * S2 + e];
     if (e < 16384) {
       // packed row pr: block pr / 64 = 32 channels of cat(left, right); rows 0-31 gate, 32-63 projection
       const int pr = e >> 6, col = e & 63, blk = pr >> 6, within = pr & 63;
@@ -777,18 +867,40 @@ uni64_finw_b7gate(const float* __restrict__ p1, int g1, const float* __restrict_
       dst[h * 64 + col] = master_value(s);
     } else if (e < 16448) {
       dgi[e - 16384] = s;
+    } else if constexpr (BIAS) {
+      if (e < 16512) dbi[e - 16448] = s;
+      else dbiasf[e - 16512] = s;   // the front's four, still packed: the host unpacks with af2_unpack_front_bias
     } else {
       dbi[e - 16448] = s;
     }
-  } else if (e < FIN_OUT) {
-    const int f = e - b2::SLOT;
+  } else if (e < S2 + S1) {
+    const int f = e - S2;
     float s = 0.f;
-    for (int g = 0; g < g1; ++g) s += p1[(size_t)g * b1::SLOT + f];
+    for (int g = 0; g < g1; ++g) s += p1[(size_t)g * S1 + f];
     if (f < 4096) dwp[f] = master_value(s);
     else if (f < 4160) dgo[f - 4096] = s;
     else if (f < 4224) dbo[f - 4160] = s;
-    else dwg[f - 4224] = master_value(s);
+    else if constexpr (BIAS) {
+      if (f < 8320) dwg[f - 4224] = master_value(s);
+      else if (f < 8384) dbias_o[f - 8320] = s;
+      else dbias_og[f - 8384] = s;
+    } else dwg[f - 4224] = master_value(s);
   }
+}
+extern "C" __global__ void __launch_bounds__(256)
+uni64_finw_b7gate(const float* __restrict__ p1, int g1, const float* __restrict__ p2, int g2,
+           MasterDW* __restrict__ dwl, MasterDW* __restrict__ dwlg, MasterDW* __restrict__ dwr, MasterDW* __restrict__ dwrg,
+           MasterDW* __restrict__ dwg, MasterDW* __restrict__ dwp, float* __restrict__ dgi, float* __restrict__ dbi,
+           float* __restrict__ dgo, float* __restrict__ dbo) {
+  fin_body<false>(p1, g1, p2, g2, dwl, dwlg, dwr, dwrg, dwg, dwp, dgi, dbi, dgo, dbo, nullptr, nullptr, nullptr);
+}
+extern "C" __global__ void __launch_bounds__(256)
+uni64_finw_b7gate_c1(const float* __restrict__ p1, int g1, const float* __restrict__ p2, int g2,
+           MasterDW* __restrict__ dwl, MasterDW* __restrict__ dwlg, MasterDW* __restrict__ dwr, MasterDW* __restrict__ dwrg,
+           MasterDW* __restrict__ dwg, MasterDW* __restrict__ dwp, float* __restrict__ dgi, float* __restrict__ dbi,
+           float* __restrict__ dgo, float* __restrict__ dbo,
+           float* __restrict__ dbiasf, float* __restrict__ dbias_o, float* __restrict__ dbias_og) {
+  fin_body<true>(p1, g1, p2, g2, dwl, dwlg, dwr, dwrg, dwg, dwp, dgi, dbi, dgo, dbo, dbiasf, dbias_o, dbias_og);
 }
 
 }  // namespace uni64

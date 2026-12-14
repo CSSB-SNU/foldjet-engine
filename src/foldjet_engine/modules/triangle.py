@@ -1936,7 +1936,11 @@ class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
     ``K1Params.bias_g`` / ``bias_p`` per plane channel, ``K3Params.bias_og`` / ``bias_o`` per output channel, added to the fp32 wgmma
     accumulators before ``sigmoid(g) p m``), and for training the native K1, the save-K3, the fused B1 and the streamed B7, which also
     reduce the four column sums the bias gradients are. A separate instantiation per kernel, so the bias-free TriMul is unchanged, byte
-    for byte. d_pair = d_hidden = 128 (AlphaFold-Multimer's own width), bf16, sm_90a; ``kernels/integrations/trimul_h100.af2_route``.
+    for byte. Two widths, bf16, sm_90a (``kernels/integrations/trimul_h100.af2_route``): d_pair = d_hidden = 128, the evoformer's and
+    the extra-MSA stack's, trained by ``h100_single``; and 64, the TEMPLATE PAIR STACK's, trained by the other single-direction D64
+    family ``h100_uni_d64_b200gate`` (the packaged K1, ``save_k3_d64``, and B1 / B2 / finish, each with a ``_c1`` member of its own --
+    B1 folds the two output constants into the per-output-channel constants it already stages, and B2 reduces the front's four with
+    one ``m64n8k16`` per weight block).
     No fold reaches the vectors: they sit inside ``sigmoid(...)`` and inside the gated product, and the only exact weight-space fold uses
     ``sum_c zhat_c = 0`` (``W' = W + b v^T``, ``v_c = 1 / (gamma_c sum_c beta_c / gamma_c)``), whose rank-one term is ~10x the weight it
     corrects, so in bf16 it cancels away ~7 bits. The Triton pipeline, cuEquivariance's ``triangle_multiplicative_update`` and the shared
@@ -1950,7 +1954,7 @@ class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
     projection_biases = True
     backends = ("pytorch", "cuda")
     # history: docs/version_history/modules.triangle.md
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
 
     def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:
         from foldjet_engine.kernels.integrations import trimul_h100
