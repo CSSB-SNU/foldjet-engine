@@ -1,6 +1,9 @@
 """MSA -> pair and MSA <- pair: ``OuterProduct`` (single -> pair), ``OuterProductMean`` (MSA -> pair) and ``MSAPairWeightedAveraging``
 (AlphaFold 3 Algorithm 10: pair-weighted averaging over the MSA, with the residual and the row dropout).
 
+AlphaFold 2's own MSA attentions (Jumper et al. 2021, Suppl. Alg. 7 / 8 / 19), which AlphaFold 3's pair-weighted averaging replaced:
+``MSARowAttentionWithPairBias``, ``MSAColumnAttention`` and the extra-MSA stack's ``MSAColumnGlobalAttention``.
+
 Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_pytorch`` is the reference.
 """
 
@@ -1022,3 +1025,618 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             "pair": random_input((samples, length, length, d_pair), dtype=dtype, device=device, generator=generator),
             "mask": key_mask(samples, length, device=device),
         }
+
+
+# ================================================================================================ AlphaFold 2's MSA attentions
+#: AlphaFold 2's additive key mask: a masked key's logit gets ``1e9 * (mask - 1)`` (``alphafold/model/modules.py``:
+#: ``bias = (1e9 * (msa_mask - 1.))[:, None, None, :]``). AlphaFold 2 never fills the dtype's minimum.
+AF2_MASK_BIAS = 1.0e9
+#: :class:`MSAColumnAttention` on ``"cuda"``: the H100 core's query tile is 128 MSA rows, so a shallower stack is refused (a design
+#: run's two rows would pad 2 -> 128). It runs on ``"pytorch"`` / ``"triton"`` there.
+COLUMN_CUDA_MIN_DEPTH = 128
+
+
+def _af2_key_bias(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """AlphaFold 2's additive key mask ``1e9 * (mask - 1)`` of a bool mask, in ``dtype`` (0 at a real key)."""
+    return torch.where(mask, mask.new_zeros((), dtype=dtype), mask.new_full((), -AF2_MASK_BIAS, dtype=dtype))
+
+
+def _msa_mask(mask: torch.Tensor | None, msa: torch.Tensor) -> torch.Tensor | None:
+    """The call's MSA mask as ``[B, M, L]`` bool: ``[B, M, L]`` as it is, ``[B, L]`` broadcast over the rows, ``None`` -> ``None``."""
+    if mask is None:
+        return None
+    if mask.dim() == 2:
+        return mask[:, None, :].expand(msa.shape[0], msa.shape[1], msa.shape[2])
+    return mask
+
+
+def _msa_mask_reason(mask: torch.Tensor | None, msa: torch.Tensor) -> str | None:
+    """Why the call's mask is not an MSA mask of ``msa`` ``[B, M, L]`` (bool ``[B, M, L]`` or ``[B, L]``)."""
+    if mask is None:
+        return None
+    if mask.dtype != torch.bool:
+        return f"mask dtype {mask.dtype}: the MSA mask is bool (True = a real row / residue)"
+    B, M, L = msa.shape[:3]
+    if tuple(mask.shape) not in ((B, M, L), (B, L)):
+        return f"mask {tuple(mask.shape)}: AlphaFold 2's MSA mask is bool [B, M, L] (or [B, L], one row's mask for every row)"
+    return None
+
+
+class _AF2MSAAttentionBase(BackendModule, MasterWeights):
+    """What AlphaFold 2's two gated MSA attentions share: the parameters of ``modules.Attention`` (Jumper et al. 2021, Suppl. Alg. 7 / 8)
+    and the residual with its shared dropout.
+
+    AlphaFold 2's ``Attention`` carries a bias on the gate (``gating_b``, initialised to 1) and on the out-projection (``output_b``, 0),
+    and none on the query / key / value projections; ``Linear(..., bias=True)`` holds them, as :class:`TriangleAttentionRF3` holds
+    RoseTTAFold3's. ``key_dim`` / ``value_dim`` default to the MSA width, so a head is ``d_msa / n_head`` wide (Evoformer 256 / 8 = 32,
+    extra-MSA stack 64 / 8 = 8).
+
+    Masked keys take AlphaFold 2's additive ``1e9 * (mask - 1)``, never the dtype's minimum: a row with at least one real key gives the
+    same softmax as an ``-inf`` fill, and a fully masked row gives the weights of its unmasked logits (colabdesign's released AF2 clips
+    the logits to +/- 1e8 for jax > 0.3.25, which makes such a row exactly uniform; the clip binds on no real input and the engine does
+    not reproduce it -- see ``logit_clip``).
+
+    The forward ALWAYS returns the residual output ``msa + drop(update)``: AlphaFold 2's ``dropout_wrapper`` adds the module's output to
+    its input with a shared dropout (``broadcast_dim`` 0 for ``per_row``, 1 for ``per_column``, over the [N_seq, N_res] MSA), which is the
+    engine's ``Dropout(broadcast_dim=...)`` over ``[B, M, L, d]``.
+    """
+
+    #: AlphaFold 2's orientation word: the axis the attention runs over.
+    orientation: ClassVar[str] = "per_row"
+    #: colabdesign's released AF2 clips the logits to this before the softmax ("patch for jax > 0.3.25"); the engine keeps AlphaFold 2's
+    #: own math (no clip), which differs only on a row whose every key is masked.
+    logit_clip: ClassVar[float | None] = None
+
+    #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
+    dead: bool = False
+
+    def __init__(
+        self,
+        d_msa: int,
+        n_head: int,
+        d_hidden: int | None,
+        *,
+        p_drop: float,
+        master_weights: bool,
+        backend: str,
+    ) -> None:
+        super().__init__()
+        self.n_head = n_head
+        if d_hidden is None:
+            if d_msa % n_head != 0:
+                msg = f"d_msa ({d_msa}) must be divisible by n_head ({n_head})"
+                raise ValueError(msg)
+            d_hidden = d_msa // n_head
+        self.d_hidden = d_hidden
+        # per_row: one keep value per residue, shared by the MSA rows (broadcast_dim 1 of [B, M, L, d]); per_column: per row (dim 2)
+        self.drop_msa = Dropout(broadcast_dim=1 if self.orientation == "per_row" else 2, p_drop=p_drop)
+
+        self.ln_msa = LayerNorm(d_msa, eps=1e-5)  # AlphaFold 2 'query_norm' (scale + offset)
+        self.to_query = Linear(d_msa, d_hidden * n_head, bias=False, init="glorot")
+        self.to_key = Linear(d_msa, d_hidden * n_head, bias=False, init="glorot")
+        self.to_value = Linear(d_msa, d_hidden * n_head, bias=False, init="glorot")
+        self.to_gate = Linear(d_msa, d_hidden * n_head, bias=True, init="gating")  # gating_w zeros, gating_b ones
+        self.to_out = Linear(d_hidden * n_head, d_msa, bias=True, init="zero")  # output_w zeros (zero_init), output_b zeros
+        if master_weights:
+            self.set_master_weights()
+        self.set_backend(backend)
+
+    # ------------------------------------------------------------------------------------------------------------------ reference
+    def _logits_bias(self, pair: torch.Tensor | None, acc: torch.dtype) -> torch.Tensor | None:
+        """The ``[B, 1, H, Q, K]`` nonbatched bias of the variant (``None``: no pair bias)."""
+        return None
+
+    def _attend(
+        self,
+        msa: torch.Tensor,
+        mask: torch.Tensor | None,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """AlphaFold 2's ``Attention`` over the KEY axis of ``msa`` ``[B, R, K, d_msa]`` (R rows of K queries = K keys), with the
+        normalisation already applied; ``mask`` ``[B, R, K]`` bool, ``bias`` ``[B, 1, H, K, K]`` or None. -> ``[B, R, K, d_msa]``."""
+        B, R, K, _ = msa.shape
+        H, D = self.n_head, self.d_hidden
+        acc = wide(msa)
+        # AlphaFold 2's statement order: q is scaled right after its projection, the KEY MASK is the ``bias`` argument of
+        # ``Attention`` (added to the raw products) and the pair bias is the ``nonbatched_bias`` added after it. At the 1e9 scale of a
+        # masked key the two orders round differently, so the order is kept.
+        query = self.to_query(msa).view(B, R, K, H, D) * D**-0.5
+        key = self.to_key(msa).view(B, R, K, H, D)
+        value = self.to_value(msa).view(B, R, K, H, D)
+        logits = torch.einsum("brqhd,brkhd->brhqk", query.to(acc), key.to(acc))
+        if mask is not None:
+            logits = logits + _af2_key_bias(mask, acc)[:, :, None, None, :]
+        if bias is not None:
+            logits = logits + bias.to(acc)
+        if self.logit_clip is not None:
+            logits = logits.clamp(-self.logit_clip, self.logit_clip)
+        weights = logits.softmax(-1)
+        out = torch.einsum("brhqk,brkhd->brqhd", weights, value.to(acc)).reshape(B, R, K, H * D).to(msa.dtype)
+        return self.to_out(sigmoid_gate(self.to_gate(msa), out))
+
+    def _residual(self, msa_res: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
+        """``msa + drop(update)`` -- AlphaFold 2's ``dropout_wrapper``."""
+        return msa_res + self.drop_msa(update)
+
+    def _forward_pytorch(self, *args, **kwargs) -> torch.Tensor:
+        """The reference; each variant defines its own (the base has no call signature of its own)."""
+        raise NotImplementedError
+
+    def _widths(self) -> tuple[int, int, int]:
+        """``(d_msa, n_head, d_hidden per head)``."""
+        return self.ln_msa.normalized_shape[0], self.n_head, self.d_hidden
+
+    def _call_refusal(self, msa: torch.Tensor, mask: torch.Tensor | None) -> str | None:
+        """What every engine backend needs from the call (shapes and the mask; the kernel's own range is its backend's)."""
+        if msa.dim() != 4:
+            return f"msa must be [B, M, L, d_msa], got {tuple(msa.shape)}"
+        return _msa_mask_reason(mask, msa)
+
+    def _trains(self) -> bool:
+        """The call takes the kernels' autograd path: grad recording, or the live dropout of training mode."""
+        return torch.is_grad_enabled() or (self.training and self.drop_msa.p_drop > 0)
+
+    # ------------------------------------------------------------------------------------------------------------------ "cuda"
+    def _core_refusal(self, x: torch.Tensor, rows: int, keys: int) -> str | None:
+        """The H100 core's range for an attention of ``rows`` independent rows over ``keys`` queries = keys."""
+        from foldjet_engine.kernels.msa_attention.cuda import h100
+
+        return h100.refusal(x, rows=rows, length=h100.pad_to(keys), n_head=self.n_head, d_head=self.d_hidden, train=self._trains())
+
+    def _cuda_core(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """AlphaFold 2's ``Attention`` with the core on the H100 kernels: ``x`` the NORMALISED MSA in the attended frame
+        ``[B, R, K, d_msa]``, ``mask`` ``[B, R, K]`` bool key mask per row, ``bias`` ``[B, H, K, K]`` or None -> ``[B, R, K, d_msa]``.
+
+        The core takes one bias plane per call, so B > 1 runs one sample at a time (each sample's output is its B == 1 call's); a key
+        count below the core's 128-query tile is padded with zero keys, which the key mask drops.
+        """
+        from foldjet_engine.kernels.msa_attention.cuda import h100
+
+        B, R, K, _ = x.shape
+        H, D = self.n_head, self.d_hidden
+        Kp = h100.pad_to(K)
+        if Kp != K:
+            x = F.pad(x, (0, 0, 0, Kp - K))
+            keep = x.new_zeros((B, R, Kp), dtype=torch.bool)
+            keep[:, :, :K] = True if mask is None else mask
+            mask = keep
+            if bias is not None:
+                bias = F.pad(bias, (0, Kp - K, 0, Kp - K))
+        query, key, value = (proj(x).view(B, R, Kp, H, D) for proj in (self.to_query, self.to_key, self.to_value))
+
+        def one(b):
+            km = h100.key_bias(None if mask is None else mask[b], R, Kp, x.device)
+            return h100.attention(query[b], key[b], value[b], None if bias is None else bias[b], km, H, D)
+
+        out = one(0)[None] if B == 1 else torch.stack([one(b) for b in range(B)])
+        out = out.reshape(B, R, Kp, H * D)
+        out = self.to_out(sigmoid_gate(self.to_gate(x), out))
+        return out[:, :, :K] if Kp != K else out
+
+    # ------------------------------------------------------------------------------------------------------------------ "triton"
+    def _triton_core(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """The same composition with the core on the portable Triton kernel (``kernels/msa_attention/triton/main``)."""
+        from foldjet_engine.kernels.msa_attention.triton.main import msa_attention_core
+
+        B, R, K, _ = x.shape
+        H, D = self.n_head, self.d_hidden
+        query, key, value = (proj(x).view(B, R, K, H, D) for proj in (self.to_query, self.to_key, self.to_value))
+        out = msa_attention_core(query, key, value, bias, mask, D**-0.5).reshape(B, R, K, H * D)
+        return self.to_out(sigmoid_gate(self.to_gate(x), out))
+
+    def _triton_refusal(self, x: torch.Tensor) -> str | None:
+        from foldjet_engine.kernels.msa_attention.triton.main import refusal
+
+        return refusal(x, self.d_hidden)
+
+
+class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
+    """AlphaFold 2's MSA per-row attention biased by the pair representation (Jumper et al. 2021, Suppl. Alg. 7)::
+
+        m = LN_q(msa); z = LN_z(pair)                                  # 'query_norm' / 'feat_2d_norm' (scale + offset)
+        b[h, i, j] = sum_c z[i, j, c] W_b[c, h]                        # 'feat_2d_weights', no bias
+        logits[s, h, i, j] = q[s, i, h] . k[s, j, h] / sqrt(D) + b[h, i, j] + 1e9 (mask[s, j] - 1)
+        o[s, i, h] = sum_j softmax_j(logits) v[s, j, h]
+        return msa + drop_row(W_o (sigmoid(W_g m + b_g) * o) + b_o)
+
+    One pair bias serves every MSA row, so the cost of the bias is paid once per call however deep the MSA is.
+
+    Widths (AlphaFold 2 / AlphaFold-Multimer v3 ``config.py``): the Evoformer runs ``msa_channel`` 256, ``pair_channel`` 128,
+    ``num_head`` 8 (heads of 256 / 8 = 32; ``key_dim`` / ``value_dim`` are absent from the config, so both default to the MSA width);
+    the extra-MSA stack runs the SAME Evoformer config against ``extra_msa_channel`` 64 and the same pair width, so heads of 64 / 8 = 8.
+
+    Parameters
+    ----------
+    d_msa : int
+        Dimension of the MSA representation (``msa_channel`` 256, ``extra_msa_channel`` 64).
+    d_pair : int
+        Dimension of the pair representation (``pair_channel`` 128).
+    n_head : int
+        Number of attention heads (8).
+    d_hidden : int, optional
+        Per-head hidden dimension. Defaults to ``d_msa // n_head`` (AlphaFold 2's default ``key_dim`` / ``value_dim``).
+    p_drop : float
+        Row dropout of the update (training only; AlphaFold 2's ``dropout_rate`` 0.15 with ``shared_dropout``).
+
+    """
+
+    # history: docs/version_history/modules.msa.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backends = ("pytorch", "cuda", "triton")
+    backend_versions: ClassVar[dict[str, int]] = {}
+
+    orientation: ClassVar[str] = "per_row"
+
+    def __init__(
+        self,
+        d_msa: int = 256,
+        d_pair: int = 128,
+        n_head: int = 8,
+        d_hidden: int | None = None,
+        *,
+        p_drop: float = 0.15,
+        master_weights: bool = False,
+        backend: str = "pytorch",
+    ) -> None:
+        super().__init__(d_msa, n_head, d_hidden, p_drop=p_drop, master_weights=False, backend="pytorch")
+        self.ln_pair = LayerNorm(d_pair, eps=1e-5)  # AlphaFold 2 'feat_2d_norm' (scale AND offset; the offset is inert, see below)
+        self.to_bias = Linear(d_pair, n_head, bias=False, init="normal")  # 'feat_2d_weights', RandomNormal(1 / sqrt(d_pair))
+        if master_weights:
+            self.set_master_weights()
+        self.set_backend(backend)
+
+    # ``ln_pair``'s offset beta adds W_b . beta to every (i, j) logit of a head -- one constant per head, the same for every key j --
+    # which the softmax over j cancels exactly. The engine keeps it (AlphaFold 2 ships it, and a state dict maps 1:1), and a backend may
+    # drop it without changing the function.
+
+    def _pair_bias(self, pair: torch.Tensor) -> torch.Tensor:
+        """``[B, H, L, L]`` pair bias: ``W_b LN_z(pair)``, head-major."""
+        return self.to_bias(self.ln_pair(pair)).permute(0, 3, 1, 2)
+
+    def _forward_pytorch(
+        self,
+        msa: torch.Tensor,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``msa`` ``[B, M, L, d_msa]``, ``pair`` ``[B, L, L, d_pair]``, ``mask`` ``[B, M, L]`` (bool; ``[B, L]`` is broadcast over the
+        rows). ALWAYS returns the residual output ``msa + drop_row(update)``."""
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return msa
+        with master_autocast(msa, self):
+            bias = self._pair_bias(pair)[:, None]  # [B, 1, H, L, L]
+            update = self._attend(self.ln_msa(msa), _msa_mask(mask, msa), bias)
+            return self._residual(msa, update)
+
+    def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
+        depth = depth or 1
+        d_msa, d_pair = self.ln_msa.normalized_shape[0], self.ln_pair.normalized_shape[0]
+        return {
+            "msa": random_input((samples, depth, length, d_msa), dtype=dtype, device=device, generator=generator),
+            "pair": random_input((samples, length, length, d_pair), dtype=dtype, device=device, generator=generator),
+            "mask": key_mask(samples, length, device=device)[:, None, :].expand(samples, depth, length).contiguous(),
+        }
+
+    # --------------------------------------------------------------------------------------------------------------- engine kernels
+    def _pair_refusal(self, msa: torch.Tensor, pair: torch.Tensor) -> str | None:
+        if pair.dim() != 4 or tuple(pair.shape[:3]) != (msa.shape[0], msa.shape[2], msa.shape[2]):
+            return f"pair must be [B, L, L, d_pair] of the msa's L, got {tuple(pair.shape)} against {tuple(msa.shape)}"
+        if pair.dtype != msa.dtype:
+            return f"msa {msa.dtype} and pair {pair.dtype}: the kernels take one activation dtype"
+        return None
+
+    def _supports_cuda(self, msa, pair, mask=None) -> str | None:
+        """``kernels.msa_attention.cuda.h100``: the attention core (forward + backward) on the engine's sm_90a pair-bias kernels, every
+        other statement (the two LayerNorms, the projections, the bias plane, the gate, the out-projection, the residual and the row
+        dropout) the module's own. bf16, heads of at most 64 channels, L padded to a multiple of 128, one MSA stack per core call."""
+        why = self._call_refusal(msa, mask) or self._pair_refusal(msa, pair)
+        return why if why is not None else self._core_refusal(msa, msa.shape[1], msa.shape[2])
+
+    def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return msa
+        with master_autocast(msa, self):
+            update = self._cuda_core(self.ln_msa(msa), _msa_mask(mask, msa), self._pair_bias(pair))
+            return self._residual(msa, update)
+
+    def _supports_triton(self, msa, pair, mask=None) -> str | None:
+        """``kernels.msa_attention.triton.main`` (forward + backward; the per-row additive key mask inside the kernel), the rest the
+        module's statements."""
+        why = self._call_refusal(msa, mask) or self._pair_refusal(msa, pair)
+        return why if why is not None else self._triton_refusal(msa)
+
+    def _forward_triton(self, msa, pair, mask=None) -> torch.Tensor:
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return msa
+        with master_autocast(msa, self):
+            update = self._triton_core(self.ln_msa(msa), _msa_mask(mask, msa), self._pair_bias(pair))
+            return self._residual(msa, update)
+
+
+class MSAColumnAttention(_AF2MSAAttentionBase):
+    """AlphaFold 2's MSA per-column attention (Jumper et al. 2021, Suppl. Alg. 8): the Evoformer's gated self-attention DOWN each column
+    of the MSA, with no pair bias::
+
+        m = LN_q(msa^T)                                                # the [N_res, N_seq, c] frame AlphaFold 2 attends in
+        logits[i, h, s, t] = q[i, s, h] . k[i, t, h] / sqrt(D) + 1e9 (mask[t, i] - 1)
+        o[i, s, h] = sum_t softmax_t(logits) v[i, t, h]
+        return msa + drop_col(W_o (sigmoid(W_g m + b_g) * o) + b_o)^T
+
+    The queries and the keys are the MSA rows, so the attention is M x M per residue: in a design run (2 rows) it is almost free, in a
+    folding run with a real MSA it is the deepest contraction of the block.
+
+    Widths: ``msa_channel`` 256 with ``num_head`` 8 (heads of 32); the extra-MSA stack does NOT run this module
+    (:class:`MSAColumnGlobalAttention`).
+
+    Parameters as :class:`MSARowAttentionWithPairBias` without ``d_pair`` (``dropout_rate`` 0.0).
+    """
+
+    # history: docs/version_history/modules.msa.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backends = ("pytorch", "cuda", "triton")
+    backend_versions: ClassVar[dict[str, int]] = {}
+
+    orientation: ClassVar[str] = "per_column"
+
+    def __init__(
+        self,
+        d_msa: int = 256,
+        n_head: int = 8,
+        d_hidden: int | None = None,
+        *,
+        p_drop: float = 0.0,
+        master_weights: bool = False,
+        backend: str = "pytorch",
+    ) -> None:
+        super().__init__(d_msa, n_head, d_hidden, p_drop=p_drop, master_weights=master_weights, backend=backend)
+
+    def _forward_pytorch(self, msa: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """``msa`` ``[B, M, L, d_msa]``, ``mask`` ``[B, M, L]`` (bool; ``[B, L]`` is broadcast over the rows). ALWAYS returns the residual
+        output ``msa + drop_col(update)``."""
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return msa
+        with master_autocast(msa, self):
+            m = _msa_mask(mask, msa)
+            x = self.ln_msa(msa.transpose(1, 2))  # [B, L, M, d_msa]: AlphaFold 2's swapaxes(-2, -3)
+            update = self._attend(x, None if m is None else m.transpose(1, 2), None)
+            return self._residual(msa, update.transpose(1, 2))
+
+    def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
+        depth, d_msa = depth or 1, self.ln_msa.normalized_shape[0]
+        return {
+            "msa": random_input((samples, depth, length, d_msa), dtype=dtype, device=device, generator=generator),
+            "mask": key_mask(samples, depth, device=device)[:, :, None].expand(samples, depth, length).contiguous(),
+        }
+
+    # --------------------------------------------------------------------------------------------------------------- engine kernels
+    def _frame(self, msa: torch.Tensor, mask: torch.Tensor | None):
+        """AlphaFold 2's ``swapaxes(-2, -3)``: the normalised ``[B, L, M, d_msa]`` and its ``[B, L, M]`` key mask over the MSA rows."""
+        m = _msa_mask(mask, msa)
+        return self.ln_msa(msa.transpose(1, 2)), None if m is None else m.transpose(1, 2)
+
+    def _supports_cuda(self, msa, mask=None) -> str | None:
+        """``kernels.msa_attention.cuda.h100``: the attention core (forward + backward) over the MSA rows of each residue, every other
+        statement the module's own. The queries and the keys are the MSA rows, so the core's 128-query tile sets the padding: a shallow
+        MSA (a design run's two rows) would be almost all padding and is refused -- it runs on ``pytorch`` / ``triton``."""
+        why = self._call_refusal(msa, mask)
+        if why is not None:
+            return why
+        if msa.shape[1] < COLUMN_CUDA_MIN_DEPTH:
+            return (
+                f"MSA depth {msa.shape[1]}: the H100 core attends over the MSA rows in tiles of 128, so a stack below "
+                f"{COLUMN_CUDA_MIN_DEPTH} rows would be mostly padding"
+            )
+        return self._core_refusal(msa, msa.shape[2], msa.shape[1])
+
+    def _forward_cuda(self, msa, mask=None) -> torch.Tensor:
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return msa
+        with master_autocast(msa, self):
+            x, m = self._frame(msa, mask)
+            return self._residual(msa, self._cuda_core(x, m, None).transpose(1, 2))
+
+    def _supports_triton(self, msa, mask=None) -> str | None:
+        """``kernels.msa_attention.triton.main`` over the MSA rows (forward + backward), the rest the module's statements."""
+        why = self._call_refusal(msa, mask)
+        return why if why is not None else self._triton_refusal(msa)
+
+    def _forward_triton(self, msa, mask=None) -> torch.Tensor:
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return msa
+        with master_autocast(msa, self):
+            x, m = self._frame(msa, mask)
+            return self._residual(msa, self._triton_core(x, m, None).transpose(1, 2))
+
+
+class MSAColumnGlobalAttention(BackendModule, MasterWeights):
+    """AlphaFold 2's MSA per-column GLOBAL attention (Jumper et al. 2021, Suppl. Alg. 19): the extra-MSA stack's column attention, where
+    one averaged query per residue attends over the column's rows with a SINGLE shared key / value head::
+
+        x = LN_q(msa^T)                                                 # [B, L, M, c], AlphaFold 2's swapaxes(-2, -3)
+        q_avg[i] = sum_s mask[s, i] x[i, s] / (sum_s mask[s, i] + 1e-10)        # utils.mask_mean, eps 1e-10
+        q[i, h] = (q_avg[i] W_q)[h] / sqrt(D);  k[i, s] = x[i, s] W_k;  v[i, s] = x[i, s] W_v     # k, v have NO head axis
+        w[i, h, s] = softmax_s(q[i, h] . k[i, s] + 1e9 (mask[s, i] - 1))
+        a[i, h] = sum_s w[i, h, s] v[i, s]
+        return msa + drop_col((W_o (sigmoid(W_g x + b_g) * a[:, None]) + b_o)^T)
+
+    ``EvoformerIteration(is_extra_msa=True)`` builds this in place of :class:`MSAColumnAttention`, and AlphaFold-Multimer's extra-MSA
+    stack is exactly ``modules.EvoformerIteration(c.evoformer, gc, is_extra_msa=True)`` (``modules_multimer.py``), so the answer to
+    "does Multimer use it" is yes -- on ``extra_msa_channel`` 64 against the same ``pair_channel`` 128, with the Evoformer's own
+    ``msa_column_attention`` config (``num_head`` 8, ``gating`` True), i.e. 8 heads of 8 channels and a single 8-wide key / value.
+
+    Parameters
+    ----------
+    d_msa : int
+        Dimension of the extra-MSA representation (``extra_msa_channel`` 64).
+    n_head : int
+        Number of query heads (8).
+    d_hidden : int, optional
+        Per-head hidden dimension; also the width of the single key / value head. Defaults to ``d_msa // n_head`` (8).
+    gating : bool
+        AlphaFold 2's ``gating`` (True in every released config).
+    p_drop : float
+        Column dropout of the update (training only; 0.0 in the released configs).
+
+    """
+
+    # history: docs/version_history/modules.msa.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    #: No kernel backend: there is no contraction to fuse. The attention itself is a MATVEC per (residue, head) -- one averaged query
+    #: against M keys of 8 channels -- while the work of the op is the gate and out-projection GEMMs over [B L M, d_msa], which are
+    #: cuBLAS on any backend. The stack it belongs to is the extra-MSA stack (4 blocks), and colabdesign's AlphaFold-Multimer design
+    #: config runs it with ``num_extra_msa`` = 1 row.
+    backends = ("pytorch",)
+    backend_versions: ClassVar[dict[str, int]] = {}
+
+    #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
+    dead: bool = False
+    #: AlphaFold 2's ``utils.mask_mean`` epsilon.
+    mask_mean_eps: ClassVar[float] = 1e-10
+
+    def __init__(
+        self,
+        d_msa: int = 64,
+        n_head: int = 8,
+        d_hidden: int | None = None,
+        *,
+        gating: bool = True,
+        p_drop: float = 0.0,
+        master_weights: bool = False,
+        backend: str = "pytorch",
+    ) -> None:
+        super().__init__()
+        self.n_head = n_head
+        if d_hidden is None:
+            if d_msa % n_head != 0:
+                msg = f"d_msa ({d_msa}) must be divisible by n_head ({n_head})"
+                raise ValueError(msg)
+            d_hidden = d_msa // n_head
+        self.d_hidden = d_hidden
+        self.gating = gating
+        self.drop_msa = Dropout(broadcast_dim=2, p_drop=p_drop)  # per_column: one keep value per MSA row
+
+        self.ln_msa = LayerNorm(d_msa, eps=1e-5)
+        self.to_query = Linear(d_msa, d_hidden * n_head, bias=False, init="glorot")
+        self.to_key = Linear(d_msa, d_hidden, bias=False, init="glorot")  # one shared key head
+        self.to_value = Linear(d_msa, d_hidden, bias=False, init="glorot")  # one shared value head
+        if gating:
+            self.to_gate = Linear(d_msa, d_hidden * n_head, bias=True, init="gating")
+        self.to_out = Linear(d_hidden * n_head, d_msa, bias=True, init="zero")
+        if master_weights:
+            self.set_master_weights()
+        self.set_backend(backend)
+
+    def _core(self, x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+        """AlphaFold 2's ``GlobalAttention`` lines 2-7 on the normalised ``x`` ``[B, L, M, c]`` with ``mask`` ``[B, L, M]`` ->
+        ``a`` ``[B, L, H, D]`` (the per-head weighted average, before the gate)."""
+        B, L, M, _ = x.shape
+        H, D = self.n_head, self.d_hidden
+        acc = wide(x)
+        if mask is None:
+            q_avg = x.to(acc).sum(2) / (float(M) + self.mask_mean_eps)
+        else:
+            w = mask.to(acc)[..., None]
+            q_avg = (w * x.to(acc)).sum(2) / (w.sum(2) + self.mask_mean_eps)
+        q = self.to_query(q_avg.to(x.dtype)).view(B, L, H, D).to(acc) * D**-0.5
+        key = self.to_key(x).to(acc)  # [B, L, M, D]
+        value = self.to_value(x).to(acc)
+        logits = torch.einsum("blhd,blmd->blhm", q, key)
+        if mask is not None:
+            logits = logits + _af2_key_bias(mask, acc)[:, :, None, :]
+        return torch.einsum("blhm,blmd->blhd", logits.softmax(-1), value)
+
+    def _forward_pytorch(self, msa: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """``msa`` ``[B, M, L, d_msa]``, ``mask`` ``[B, M, L]`` (bool; ``[B, L]`` is broadcast over the rows). ALWAYS returns the residual
+        output ``msa + drop_col(update)``."""
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return msa
+        with master_autocast(msa, self):
+            m = _msa_mask(mask, msa)
+            x = self.ln_msa(msa.transpose(1, 2))  # [B, L, M, d_msa]
+            avg = self._core(x, None if m is None else m.transpose(1, 2))  # [B, L, H, D]
+            out = avg[:, :, None].to(x.dtype).expand(*x.shape[:3], self.n_head, self.d_hidden)
+            out = out.reshape(*x.shape[:3], self.n_head * self.d_hidden)
+            if self.gating:
+                out = sigmoid_gate(self.to_gate(x), out)
+            update = self.to_out(out).transpose(1, 2)
+            return msa + self.drop_msa(update)
+
+    def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
+        depth, d_msa = depth or 1, self.ln_msa.normalized_shape[0]
+        return {
+            "msa": random_input((samples, depth, length, d_msa), dtype=dtype, device=device, generator=generator),
+            "mask": key_mask(samples, depth, device=device)[:, :, None].expand(samples, depth, length).contiguous(),
+        }
+
+
+# ------------------------------------------------------------------------------------------- AlphaFold 2 / Multimer state dicts
+def _af2_linear(params: dict, path: str, key: str) -> torch.Tensor:
+    """A haiku projection ``[in, out...]`` as a torch ``Linear`` weight ``[prod(out), in]``."""
+    t = torch.as_tensor(params[path][key])
+    return t.reshape(t.shape[0], -1).t().float().contiguous().clone()
+
+
+def _af2_out_linear(params: dict, path: str, key: str) -> torch.Tensor:
+    """AlphaFold 2's ``output_w`` ``[num_head, value_dim, out]`` -- the INPUT axes are the leading ones -- as ``[out, num_head * value_dim]``."""
+    t = torch.as_tensor(params[path][key])
+    return t.reshape(-1, t.shape[-1]).t().float().contiguous().clone()
+
+
+def _af2_vec(params: dict, path: str, key: str) -> torch.Tensor:
+    return torch.as_tensor(params[path][key]).reshape(-1).float().contiguous().clone()
+
+
+def _af2_attention(params: dict, base: str, *, global_attention: bool = False) -> dict:
+    """The shared part of AlphaFold 2's ``Attention`` / ``GlobalAttention`` parameters (``<base>/attention``) as a state dict."""
+    a = f"{base}/attention"
+    out = {
+        "ln_msa.weight": _af2_vec(params, f"{base}/query_norm", "scale"),
+        "ln_msa.bias": _af2_vec(params, f"{base}/query_norm", "offset"),
+        "to_query.weight": _af2_linear(params, a, "query_w"),
+        "to_key.weight": _af2_linear(params, a, "key_w"),
+        "to_value.weight": _af2_linear(params, a, "value_w"),
+        "to_out.weight": _af2_out_linear(params, a, "output_w"),
+        "to_out.bias": _af2_vec(params, a, "output_b"),
+    }
+    if "gating_w" in params[a]:
+        out["to_gate.weight"] = _af2_linear(params, a, "gating_w")
+        out["to_gate.bias"] = _af2_vec(params, a, "gating_b")
+    _ = global_attention  # key_w / value_w are already [c_m, D] there: the same transpose
+    return out
+
+
+def load_af2_msa_attention_state_dict(params: dict, prefix: str = "", *, kind: str = "row") -> dict:
+    """A state dict for one of this module's AlphaFold 2 MSA attentions from AlphaFold-Multimer's own haiku parameters.
+
+    ``params`` maps a haiku module path to its parameter dict, as
+    ``alphafold_multimer_v3_model_1/evoformer/__layer_stack_no_state/evoformer_iteration/msa_row_attention_with_pair_bias/...``;
+    ``prefix`` is the part before the module's own name. ``kind``: ``"row"`` (:class:`MSARowAttentionWithPairBias`), ``"column"``
+    (:class:`MSAColumnAttention`) or ``"column_global"`` (:class:`MSAColumnGlobalAttention`).
+
+    Haiku's projection weight is ``[in, out...]`` and torch's is ``[out, in]``, so each is flattened over its output axes and
+    transposed; ``gating_b`` ``[H, D]`` and ``output_b`` ``[c]`` are flattened.
+    """
+    names = {
+        "row": "msa_row_attention_with_pair_bias",
+        "column": "msa_column_attention",
+        "column_global": "msa_column_global_attention",
+    }
+    if kind not in names:
+        raise ValueError(f"kind {kind!r}: one of {sorted(names)}")
+    base = f"{prefix}{names[kind]}"
+    out = _af2_attention(params, base, global_attention=kind == "column_global")
+    if kind == "row":
+        out["ln_pair.weight"] = _af2_vec(params, f"{base}/feat_2d_norm", "scale")
+        out["ln_pair.bias"] = _af2_vec(params, f"{base}/feat_2d_norm", "offset")
+        out["to_bias.weight"] = torch.as_tensor(params[base]["feat_2d_weights"]).t().contiguous().float()
+    return out
