@@ -1,4 +1,4 @@
-"""H100 AttentionPairBias inference at the layouts of ``apb.X_CASES`` (``apb_rows_x_sm90.cu``): Mol-1's d_pair 448 / 320 (16 heads x 24 at
+"""H100 (and A100: its composed path) AttentionPairBias inference at the layouts of ``apb.X_CASES`` (``apb_rows_x_sm90.cu``): Mol-1's d_pair 448 / 320 (16 heads x 24 at
 d_single 384) and OpenDDE-v2's structural refiner (8 heads x 64 at d_single 512, d_pair 512, extra_pair_bias), plus OpenDDE-v2's
 16 x 32 at d_single 512 with d_pair 512 (served by the shared kernels).
 
@@ -28,7 +28,7 @@ LAYOUTS = [(384, 448, 16, False), (384, 320, 16, False), (512, 512, 8, True), (5
 
 
 def _h100() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() in ((9, 0), (8, 0))  # H100; A100 (its composed path)
 
 
 def _built(d_single: int, d_pair: int, heads: int, dtype: str) -> typing.Any:
@@ -65,7 +65,7 @@ def _err(x: torch.Tensor, gold: torch.Tensor) -> float:
     return float((x.double() - gold).abs().max() / gold.abs().max())
 
 
-@pytest.mark.skipif(not _h100(), reason="H100 (sm_90)")
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) or A100 (sm_80)")
 @pytest.mark.parametrize("dtype", ["master", "float32"])
 @pytest.mark.parametrize(("samples", "length"), [(1, 256), (3, 128), (1, 200), (2, 224)])
 @pytest.mark.parametrize(("d_single", "d_pair", "heads", "extra"), LAYOUTS)
@@ -89,7 +89,7 @@ def test_x_inference_vs_fp64(d_single: int, d_pair: int, heads: int, extra: bool
     assert err <= bound, f"cuda {err:.3e} > bound {bound:.3e} (pytorch {err_pt:.3e})"
 
 
-@pytest.mark.skipif(not _h100(), reason="H100 (sm_90)")
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) or A100 (sm_80)")
 @pytest.mark.parametrize("dtype", ["master", "float32"])
 @pytest.mark.parametrize(("d_single", "d_pair", "heads", "extra"), LAYOUTS)
 def test_x_batched_equals_rows(d_single: int, d_pair: int, heads: int, extra: bool, dtype: str) -> None:
@@ -115,7 +115,7 @@ def _train_grads(m, inp, dtype: str, w: torch.Tensor, double: bool = False):
     return y.detach(), grads
 
 
-@pytest.mark.skipif(not _h100(), reason="H100 (sm_90)")
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) or A100 (sm_80)")
 @pytest.mark.parametrize("dtype", ["master", "float32"])
 @pytest.mark.parametrize(("samples", "length"), [(1, 128), (2, 256)])
 @pytest.mark.parametrize(("d_single", "d_pair", "heads", "extra"), LAYOUTS)
