@@ -27,6 +27,9 @@ Each entry: `- **N** (date): text`.
   (bit-identical outputs); an all-live mask (probed once per mask tensor outside a capture) takes cuBLAS instead of the skip kernel.
 - **5** (2026-11-20): the Chai-1 products as the eight per-group skip launches again where cuBLAS bmm / the batched launch are slower
   (deep MSA x long pair: S 1024 L >= 1536, S 2048 L >= 768, S >= 4096 L >= 640; L 2048 S 1024 37.9 -> 32.2 ms; bit-identical outputs).
+- (no bump, 2026-12-14, Mol-1): d_msa 192 / d_pair 448 inference (any pairing with the shipped widths) on `sm80/ops_x.cu` (`opm_x_sm80`:
+  the shipped prologue / epilogue kernels at these template arguments; the epilogue on 64 pairs x all 448 channels). A pure addition:
+  `ops.cu` and its cases are unchanged; training at these widths and the RTX 5090 are refused.
 
 ### cuda:h100_sm90
 
