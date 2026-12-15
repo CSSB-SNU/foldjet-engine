@@ -22,7 +22,7 @@ import torch
 
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels import _msa_card as _card
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels.integrations import pwa_wide_sm80
 
@@ -31,7 +31,7 @@ _LT = False
 _DW_EARLY = False
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the sm_80 extension; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).
 

@@ -83,7 +83,7 @@ def ext(device: torch.device | None = None):
     return ext_sm120() if _cc(_index(device)) == (12, 0) else ext_sm80()
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def loads() -> bool:
     """Builds (first call) or loads the extension of the current card; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).
 

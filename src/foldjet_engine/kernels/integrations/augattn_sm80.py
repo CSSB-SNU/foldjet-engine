@@ -45,7 +45,7 @@ import torch.nn.functional as F
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 from foldjet_engine.kernels import _capture, _sm120
 from foldjet_engine.kernels import ieee_f32 as _ieee
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.kernels._nvcc import build_failed
 
@@ -70,7 +70,7 @@ def _pad(length: int) -> int:
     return -(-length // 128) * 128
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the extensions of the path (the core, the gates, the AttentionPairBias pair kernels); a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).
 
@@ -85,7 +85,7 @@ def _loads() -> bool:
     return True
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads_tf32() -> bool:
     """:func:`_loads` for the fp32 path: the core's TF32 extension, the shared pair-bias / gate kernels (no AttentionPairBias kernel: its width is bf16 only)."""
     try:

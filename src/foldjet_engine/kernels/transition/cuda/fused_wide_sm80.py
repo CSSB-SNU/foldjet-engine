@@ -19,7 +19,7 @@ import torch
 from foldjet_engine.kernels._streams import record_stream as _record_stream
 
 from ... import _capture
-from ..._compile import opaque
+from ..._compile import device_constant, opaque
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 from ..._sm120_builds import is_sm120, per_arch, served
 from . import fused_bwd_sm80, fused_fwd_sm80
@@ -54,7 +54,7 @@ def _build(suffix: str, gencode: str):
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """The extension builds / loads (cached); a failed build / load raises ``_nvcc.KernelBuildError``.  Constant for dynamo: the JIT build is never traced."""
     try:
