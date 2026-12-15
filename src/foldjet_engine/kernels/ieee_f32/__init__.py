@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._nvcc import build_failed, ensure_cuda_home, gencodes, host_flags, load_extension
 from foldjet_engine.kernels._sm120_builds import _cc, _index, per_arch, served
 
@@ -85,7 +85,7 @@ def _x() -> Any:
     return _ext()
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def loads() -> bool:
     """The extension builds / loads (cached); a failed build raises ``_nvcc.KernelBuildError``."""
     try:

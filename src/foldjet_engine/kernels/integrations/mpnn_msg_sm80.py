@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._nvcc import build_failed
 
 _WIDTH = 128
@@ -51,18 +51,18 @@ def _load(name: str, module: str) -> bool:
     return True
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _message_loads() -> bool:
     """A process-level constant, so ``torch.compile`` evaluates it once at trace time instead of tracing the nvcc lookup / JIT build into the graph."""
     return _load("message", "foldjet_engine.kernels.mpnn_message.cuda.sm80")
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _node_loads() -> bool:
     return _load("node_message", "foldjet_engine.kernels.mpnn_node_message.cuda.sm80")
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _relpos_loads() -> bool:
     return _load("relative_position", "foldjet_engine.kernels.mpnn_relative_position.cuda.sm80")
 

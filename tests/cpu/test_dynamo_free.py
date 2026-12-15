@@ -137,3 +137,23 @@ def test_a_launch_does_not_import_dynamo():
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.strip().endswith("[]"), out.stdout
+
+
+def test_no_module_marks_a_constant_through_torch_itself():
+    """``torch.compiler.assume_constant_result`` imports Dynamo at decoration time (0.47 s on a CUDA-path command).
+
+    Every per-card lookup in the engine is marked with :func:`device_constant`; the only place torch's own decorator may
+    be named is ``_compile.py``, in the prose that says why it is not used. A source scan, so that a new kernel that
+    copies the old spelling fails here and not in a command's start-up time.
+    """
+    import re
+    from pathlib import Path
+
+    import foldjet_engine
+
+    root = Path(next(iter(foldjet_engine.__path__)))
+    pattern = re.compile(r"^[^#\n]*assume_constant_result", re.MULTILINE)
+    offenders = [
+        str(path.relative_to(root)) for path in root.rglob("*.py") if path.name != "_compile.py" and pattern.search(path.read_text())
+    ]
+    assert offenders == []
