@@ -99,6 +99,7 @@ def test_training_fp32_ragged_tf32_cores_bitwise(monkeypatch: pytest.MonkeyPatch
     runs = []
     for ragged in (False, True):
         monkeypatch.setattr(sm90, "TF32_RAGGED", ragged)
+        monkeypatch.setattr(sm90, "TF32_ROUTE", "rq")
         m = copy.deepcopy(base).set_backend("cuda")
         inp = _inputs(m, length, torch.float32, samples=samples)
         args = {k: (v.detach().clone().requires_grad_(v.is_floating_point()) if torch.is_tensor(v) else v) for k, v in inp.items()}

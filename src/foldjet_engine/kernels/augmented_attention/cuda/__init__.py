@@ -253,19 +253,19 @@ def odd_length(L: int) -> bool:
 TF32_RAGGED = True
 TF32_RAGGED_MIN_L = 320
 #: The native-64 TF32 cores (``attn_tf32_t64.cu``: 64-row / 64-key tiles by design at every multiple of 64, backward kernels two CTAs per SM).
-#: ``TF32_ROUTE``: "auto" -- the 128-row build at the 128-multiples, ragged / 64-row builds at the odd ones (above); "t64" -- the native-64 build at every
-#: multiple of 64; "128" -- the 128-row build at the 128-multiples, the 64-row build (``ODD_TF32_DEFS``) at the odd ones (the pre-ragged route).
+#: ``TF32_ROUTE``: "auto" -- the 128-row build at the 128-multiples, the native-64 build at the odd ones; "t64" -- the native-64 build at every
+#: multiple of 64; "rq" -- 128-row build, ragged last tile, at the odd ones from TF32_RAGGED_MIN_L (64-row build below); "128" -- the 128-row build at the 128-multiples, the 64-row build (``ODD_TF32_DEFS``) at the odd ones (the pre-ragged route).
 TF32_ROUTE = "auto"
 T64_DEFS: tuple[str, ...] = ()  # build overrides of attn_tf32_t64.cu (BSTAGES=, MINB_DKV=, MINB_DQB=, BLKSM=)
 
 
 def tf32_native64(L: int) -> bool:
-    return TF32_ROUTE == "t64"
+    return TF32_ROUTE == "t64" or (TF32_ROUTE == "auto" and odd_length(L))
 
 
 def tf32_ragged(L: int) -> bool:
     """L is an odd multiple of 64 the ragged-tile TF32 training cores serve (``TF32_RAGGED_MIN_L`` and up)."""
-    return TF32_ROUTE == "auto" and TF32_RAGGED and odd_length(L) and L >= TF32_RAGGED_MIN_L
+    return TF32_ROUTE == "rq" and TF32_RAGGED and odd_length(L) and L >= TF32_RAGGED_MIN_L
 
 
 def tf32_ext(defs: tuple[str, ...], L: int):
