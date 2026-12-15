@@ -11,6 +11,7 @@ old_even = hs.core_h16()
 old_odd = t64.core_h16()
 w64 = t64.core_w64()
 n64 = t64.core_n64() if "n64" in routes else None
+n64d = t64.core_n64d() if "n64d" in routes else None
 B, H = 1, 4
 for L in map(int, sys.argv[2:]):
     odd = L % 128 == 64
@@ -23,6 +24,8 @@ for L in map(int, sys.argv[2:]):
     fns["old128"] = (lambda: (old_odd if odd else old_even).triattn_fwd_h16(q, k, v, bp, sc, False)[0])
     for cw in (2, 3):
         fns[f"w64c{cw}"] = (lambda cw=cw: w64.triattn_fwd_w64(q, k, v, bias, sc, False, None, True, None, None, False, cw)[0])
+    if n64d is not None:
+        fns["n64d"] = lambda: n64d.triattn_fwd_n64(q, k, v, bp, sc, False)[0]
     if n64 is not None:
         fns["n64"] = lambda: n64.triattn_fwd_n64(q, k, v, bp, sc, False)[0]
     names = [r for r in routes if r in fns]
@@ -43,4 +46,4 @@ for L in map(int, sys.argv[2:]):
                 graphs[n].replay()
             torch.cuda.synchronize()
             best[n] = min(best[n], (time.perf_counter() - t) / 30 * 1e6)
-    print(f"TABLE dh={dh} L={L} " + " ".join(f"{n} {best[n]:.1f}" for n in names) + f"  | best/old128 {min(best.values())/best['old128']:.3f}", flush=True)
+    print(f"TABLE dh={dh} L={L} " + " ".join(f"{n} {best[n]:.1f}" for n in names) + f"  | best/old128 {min(best.values())/best['old128']:.3f}" + "".join(f" {n}/old128 {best[n]/best['old128']:.3f}" for n in names if n.startswith("n64")), flush=True)

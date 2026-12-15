@@ -39,7 +39,7 @@ def _inputs(B, N, L, H, dh, masked, seed):
         mask[:, 0] = True
         mask[0, L // 2 :] = False  # dead trailing key tiles in one batch element
         bias = bias.masked_fill(~mask[:, None, None, :], float("-inf"))
-        kw = dict(key_mask=mask.contiguous())
+        kw = {"key_mask": mask.contiguous()}
     return q, k, v, bias, kw
 
 

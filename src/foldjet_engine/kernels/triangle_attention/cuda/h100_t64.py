@@ -340,3 +340,17 @@ def fwd_odd(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, **k
     if infer_route(q.shape[2], q.shape[4]) == "n64":
         return core_n64().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
     return core_h16().triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
+
+
+@functools.lru_cache(maxsize=None)
+def core_n64d(defs: tuple[str, ...] = ()):
+    """The two-warpgroup-shared-stage native-64 core (``triattn_h16_n64d_sm90.cu``): 128-query pair tasks (one K | V | ones stage for both warpgroups) and, for
+    an odd number of 64-query blocks, row-split single-block tasks; same entry point as ``core_n64`` (``triattn_fwd_n64``)."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_n64d{tag}_v1",
+        sources=[str(_SRC / "triattn_h16_n64d_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
