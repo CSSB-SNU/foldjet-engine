@@ -45,6 +45,7 @@ with open(out, "a") as sink:
         rec = {"mod": mod, "kw": kwargs, "mode": mode, "L": L, "old_ms": min(t["old"]), "policy_ms": min(t["policy"]), "native_ms": min(t["native"])}
         sink.write(json.dumps(rec) + "\n")
         sink.flush()
-        print(f"{mod} {kw} L={L} old {rec['old_ms']:.4f} policy {rec["policy_ms"]:.4f} ({rec["policy_ms"]/rec["old_ms"]:.3f}) native {rec["native_ms"]:.4f}", flush=True)
+        o, p, n = rec['old_ms'], rec['policy_ms'], rec['native_ms']
+        print(f"{mod} {kw} L={L} old {o:.4f} policy {p:.4f} ({p / o:.3f}) native {n:.4f}", flush=True)
         del base
         torch.cuda.empty_cache()
