@@ -79,18 +79,22 @@ def _segments_scene(length: int, device) -> tuple[Segments, int]:
 
 
 class AtomEncoderIn(BackendModule):
-    """``forward(r, q0, wr)``: ``r`` ``[A, M, 3]`` fp32 noisy coordinates, ``q0`` ``[M, 128]`` fp32, ``wr`` ``[128, 3]`` fp32 -> ``[A, M, 128]`` bf16."""
+    """``forward(r, q0, wr)``: ``r`` ``[A, M, 3]`` fp32 noisy coordinates, ``q0`` ``[M, 128]`` fp32, ``wr`` ``[128, 3]`` fp32 -> ``[A, M, 128]`` bf16
+    (``stream="fp32"``: fp32, the atom stream of a step whose residual stays fp32 beside bf16 operands)."""
 
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}  # the fp32 stream out
 
-    def __init__(self, *, backend: str = "pytorch") -> None:
+    def __init__(self, *, stream: str = "bf16", backend: str = "pytorch") -> None:
         super().__init__()
+        if stream not in ("bf16", "fp32"):
+            raise ValueError(f"stream must be 'bf16' or 'fp32', got {stream!r}")
+        self.stream = torch.float32 if stream == "fp32" else torch.bfloat16
         self.set_backend(backend)
 
     def _forward_pytorch(self, r, q0, wr):
-        return (q0[None] + r.float() @ wr.float().T).to(torch.bfloat16)
+        return (q0[None] + r.float() @ wr.float().T).to(self.stream)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         return {
@@ -111,7 +115,7 @@ class AtomEncoderIn(BackendModule):
     def _forward_cuda(self, r, q0, wr):
         from foldjet_engine.kernels.boltz_step_rows.cuda.function import enc_in_cuda
 
-        return enc_in_cuda(r, q0, wr)
+        return enc_in_cuda(r, q0, wr, self.stream is torch.float32)
 
 
 class AtomTokenPool(BackendModule):
@@ -157,12 +161,12 @@ class AtomTokenPool(BackendModule):
 
 
 class AtomGatherAdd(BackendModule):
-    """``forward(y, segments, skip)``: ``y`` ``[A, L, 128]`` bf16 (per token), ``skip`` ``[A, M, 128]`` bf16 -> ``skip + y[:, tok]`` ``[A, M, 128]``
-    bf16 (atoms of no token: ``skip``)."""
+    """``forward(y, segments, skip)``: ``y`` ``[A, L, 128]`` bf16 (per token), ``skip`` ``[A, M, 128]`` bf16 or fp32 (the stream) -> ``skip + y[:, tok]``
+    ``[A, M, 128]`` in ``skip``'s dtype (atoms of no token: ``skip``)."""
 
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}  # an fp32 skip / out
 
     def __init__(self, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -171,7 +175,7 @@ class AtomGatherAdd(BackendModule):
     def _forward_pytorch(self, y, segments, skip):
         tok = segments.tok.long()
         g = y[:, tok.clamp(min=0)].float() * (tok >= 0)[None, :, None]
-        return (skip.float() + g).to(torch.bfloat16)
+        return (skip.float() + g).to(skip.dtype)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         segments, n_tok = _segments_scene(length, device)
@@ -184,7 +188,7 @@ class AtomGatherAdd(BackendModule):
     def _supports_cuda(self, y, segments, skip) -> str | None:
         return _first(
             _check("y", y, torch.bfloat16, 3, D_ATOM),
-            _check("skip", skip, torch.bfloat16, 3, D_ATOM),
+            _check("skip", skip, skip.dtype if skip.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16, 3, D_ATOM),
             None if segments.tok.shape[0] == skip.shape[1] and y.shape[0] == skip.shape[0] else "segments / sample count do not match",
             _h100(y.device),
         )
@@ -203,12 +207,12 @@ def fold_position_head(weight: torch.Tensor, bias: torch.Tensor, wp: torch.Tenso
 
 
 class AtomPositionHead(BackendModule):
-    """``forward(x, wg, bias)``: ``x`` ``[A, M, 128]`` bf16, ``wg`` ``[3, 128]`` / ``bias`` ``[3]`` fp32 from :func:`fold_position_head` -> ``p[a, i] =
+    """``forward(x, wg, bias)``: ``x`` ``[A, M, 128]`` bf16 or fp32 (the stream), ``wg`` ``[3, 128]`` / ``bias`` ``[3]`` fp32 from :func:`fold_position_head` -> ``p[a, i] =
     rstd(x) (x - mean(x)) . wg + bias`` = the LayerNorm(128) and ``Linear(128, 3)`` of the release, ``[A, M, 3]`` fp32."""
 
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}  # an fp32 x
 
     def __init__(self, *, eps: float = EPS, backend: str = "pytorch") -> None:
         super().__init__()
@@ -231,7 +235,7 @@ class AtomPositionHead(BackendModule):
 
     def _supports_cuda(self, x, wg, bias) -> str | None:
         return _first(
-            _check("x", x, torch.bfloat16, 3, D_ATOM),
+            _check("x", x, x.dtype if x.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16, 3, D_ATOM),
             _check("wg", wg, torch.float32, 2, D_ATOM),
             _check("bias", bias, torch.float32, 1, 3),
             None if wg.shape[0] == 3 else "wg must be [3, 128]",

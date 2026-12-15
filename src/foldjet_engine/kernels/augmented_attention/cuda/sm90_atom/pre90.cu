@@ -67,7 +67,7 @@ DEVI bool kq_ln_unit(Tile& hold, float (*v)[4], int mat, int h, const float* kq,
   return true;
 }
 
-extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv,
+extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const SX* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv,
                                                                const T* __restrict__ w /*[Wq;Wg;Wk;Wv] 512 x 128*/, const float* __restrict__ bq,
                                                                const float* __restrict__ bs, T* __restrict__ q, T* __restrict__ sg,
                                                                T* __restrict__ k, T* __restrict__ v, T* __restrict__ x1s, T* __restrict__ xkvs,
@@ -87,7 +87,7 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const T* __restr
   Tile c;
   Tile hold;   // KQLN: the q / k row of the two 64-column units
   (void)hold;
-  ld_tile(c, x + row0 * 128, 128, 0, g, t);
+  ld_tile_x(c, x + row0 * 128, 128, 0, g, t);
   float m0, r0, m1, r1;
   norm_stats(c, eps, m0, r0, m1, r1);
   // x1 = LN(x) * s1 + bi1, the modulation read in halves of the row (registers)
@@ -108,7 +108,7 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const T* __restr
 #else
       if (save) st_tile(c, x1s + row0 * 128, 128, 0, g, t);
 #endif
-      if (par) ld_tile(c, x + row0 * 128, 128, 0, g, t);  // AlphaFold 3: the K / V AdaLN reads the raw x, not x1
+      if (par) ld_tile_x(c, x + row0 * 128, 128, 0, g, t);  // AlphaFold 3: the K / V AdaLN reads the raw x, not x1
       norm_stats(c, eps, m0, r0, m1, r1);
       adaln_half<0>(c, mkv + mrow * 256, 256, 0, 128, bs, m0, r0, m1, r1, g, t);
       adaln_half<1>(c, mkv + mrow * 256, 256, 0, 128, bs, m0, r0, m1, r1, g, t);
@@ -146,7 +146,7 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const T* __restr
 // Small row counts: grid.y splits the 8 projection units (q lo / hi, g lo / hi, k lo / hi, v lo / hi) over CTAs. A CTA computes AdaLN 1
 // (and the K / V AdaLN when its units are k or v) in registers and runs its units; the saved x1 / xkv are written by the CTA of the first
 // unit that reads them. 2, 4 or 8 CTAs per tile: a CTA's units never mix x1 and xkv operands.
-extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_split(const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv,
+extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_split(const SX* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv,
                                                                 const T* __restrict__ w, const float* __restrict__ bq, const float* __restrict__ bs,
                                                                 T* __restrict__ q, T* __restrict__ sg, T* __restrict__ k, T* __restrict__ v,
                                                                 T* __restrict__ x1s, T* __restrict__ xkvs, int M, int nmod, float eps, int save, int par,
@@ -165,14 +165,14 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_split(const T* __res
   Tile c;
   Tile hold;   // KQLN: the q / k row of the two 64-column units
   (void)hold;
-  ld_tile(c, x + row0 * 128, 128, 0, g, t);
+  ld_tile_x(c, x + row0 * 128, 128, 0, g, t);
   float m0, r0, m1, r1;
   norm_stats(c, eps, m0, r0, m1, r1);
   adaln_half<0>(c, mod + mrow * 768, 768, 0, 128, nullptr, m0, r0, m1, r1, g, t);
   adaln_half<1>(c, mod + mrow * 768, 768, 0, 128, nullptr, m0, r0, m1, r1, g, t);
   if (save && u0 == 0) st_tile(c, x1s + row0 * 128, 128, 0, g, t);
   if (u0 >= 4 && par != 2) {  // k, v: xkv = LN(x1) * sigmoid(mkv pre + bs) + mkv shift (PAR: LN(x); par 2: x1 itself)
-    if (par) ld_tile(c, x + row0 * 128, 128, 0, g, t);
+    if (par) ld_tile_x(c, x + row0 * 128, 128, 0, g, t);
     norm_stats(c, eps, m0, r0, m1, r1);
     adaln_half<0>(c, mkv + mrow * 256, 256, 0, 128, bs, m0, r0, m1, r1, g, t);
     adaln_half<1>(c, mkv + mrow * 256, 256, 0, 128, bs, m0, r0, m1, r1, g, t);

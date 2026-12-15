@@ -324,8 +324,11 @@ def _fwd(
     kq_eps: float = 1e-5,
     eps: float = 1e-5,
     uid: torch.Tensor | None = None,
+    out16: bool = False,
 ) -> list[torch.Tensor]:
-    """``mask`` / ``uid``: the CALLER's bool key mask / conformer ids [1, N] (unpadded): the hoisted tables are keyed on them and pad them in
+    """``single`` fp32 with a bf16 ``cond`` is the SF32 route (bf16 operands, the residual stream in fp32: ``sm90_atom`` option SF32), the
+    output then fp32 and, with ``out16``, followed by its bf16 copy.
+    ``mask`` / ``uid``: the CALLER's bool key mask / conformer ids [1, N] (unpadded): the hoisted tables are keyed on them and pad them in
     their builds (a padded copy made per call is a new tensor every call: the tables missed at every call of an N that is not a multiple of
     128, and a captured step remade them in every replay).
     ``parallel_kv``: the K / V source (0 chained, 1 AF3 parallel, 2 one AdaLN); ``ident`` / ``pars`` / ``eps`` / ``uid``: the model options
@@ -338,10 +341,13 @@ def _fwd(
         sm100_atom_local as local,
     )
 
-    tf32 = single.dtype == F32
+    sf32 = single.dtype == F32 and cond.dtype == BF
+    tf32 = single.dtype == F32 and not sf32
     a, _n0, n, m = _dims(single)
     groups = single.shape[1]
-    if groups > 1 and (tf32 or save):
+    if sf32 and save:
+        raise ValueError("an fp32 stream beside bf16 conditioning: inference only")
+    if groups > 1 and (tf32 or sf32 or save):
         raise ValueError("G distinct pairs: bf16 inference only (the TF32 twin and the backward keep one bias)")
     attn = local.attn_fwd_mma32 if tf32 else local.attn_fwd_mma
     opts = (
@@ -351,6 +357,7 @@ def _fwd(
         + (("KQLN",) if kqln else ())
         + (("UP",) if up else ())
     )
+    sopts = (*opts, "SF32") if sf32 else opts  # pre90 / post90 read the fp32 stream
     wup = weights[_NW + (4 if kqln else 0)] if up else None  # the up-gate weight, after the flat q / k LN leaves
     kq = torch.stack([w.float() for w in weights[_NW : _NW + 4]]).contiguous() if kqln else None  # [wq | bq | wk | bk] of the flat q / k LN
     weights = weights[:_NW]
@@ -362,7 +369,7 @@ def _fwd(
         # sampler step; with per-sample tables the route measured slower: A = 1, 4096 atoms 1.09x)
         f8 = (
             FP8_ROWS
-            if (FP8_ROWS and not save and not tf32 and set(opts) <= f8mod.OPTIONS and _shared(cond) and (not up or n >= FP8_UP_MIN_N))
+            if (FP8_ROWS and not save and not tf32 and not sf32 and set(opts) <= f8mod.OPTIONS and _shared(cond) and (not up or n >= FP8_UP_MIN_N))
             else frozenset()
         )
         if f8:  # observability only (fp8.route_stats())
@@ -421,7 +428,7 @@ def _fwd(
         else:
             q, sg, k, v = cast(
                 "tuple[torch.Tensor, ...]",
-                k90.pre_fwd(s2, mod, mkv, p, tf32, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=opts, kq=kq, kq_eps=kq_eps),
+                k90.pre_fwd(s2, mod, mkv, p, tf32, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=sopts, kq=kq, kq_eps=kq_eps),
             )
         o, lse = attn(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, **({"groups": groups} if groups > 1 else {}))
         if slide:
@@ -442,6 +449,10 @@ def _fwd(
         if "post" in f8:
             out8 = f8mod.post_fwd8(s2, o, sg, mod, p8, eps=eps, nmod=nmod, options=opts)
             return [_ld._unpadded(out8.view(a // groups, groups, n, DS), single.shape)]
+        if not save and sf32:
+            res = k90.post_fwd(s2, o, sg, mod, p, tf32, eps=eps, nmod=nmod, options=sopts, out16=out16)
+            outs = res if out16 else (res,)
+            return [_ld._unpadded(t.view(a // groups, groups, n, DS), single.shape) for t in outs]
         if not save:
             return [
                 _ld._unpadded(

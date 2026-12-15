@@ -14,20 +14,20 @@ def _ext():
     return ext()
 
 
-def _enc_in_fake(r, q0, wr):
-    return torch.empty(r.shape[0], r.shape[1], 128, dtype=torch.bfloat16, device=r.device)
+def _enc_in_fake(r, q0, wr, fp32=False):
+    return torch.empty(r.shape[0], r.shape[1], 128, dtype=torch.float32 if fp32 else torch.bfloat16, device=r.device)
 
 
 @opaque(fake=_enc_in_fake, name="boltz_step_rows_enc_in_sm90")
-def _enc_in_op(r: torch.Tensor, q0: torch.Tensor, wr: torch.Tensor) -> torch.Tensor:
-    """``q[a, i] = q0[i] + r[a, i] W_r^T`` (bf16 out)."""
-    out = torch.empty(r.shape[0], r.shape[1], 128, dtype=torch.bfloat16, device=r.device)
+def _enc_in_op(r: torch.Tensor, q0: torch.Tensor, wr: torch.Tensor, fp32: bool = False) -> torch.Tensor:
+    """``q[a, i] = q0[i] + r[a, i] W_r^T`` (bf16 out, or fp32: the atom stream of the fp32-stream step)."""
+    out = torch.empty(r.shape[0], r.shape[1], 128, dtype=torch.float32 if fp32 else torch.bfloat16, device=r.device)
     _ext().enc_in(r, q0, wr, out)
     return out
 
 
-def enc_in_cuda(r, q0, wr):
-    return _enc_in_op(r.contiguous(), q0.contiguous(), wr.contiguous())
+def enc_in_cuda(r, q0, wr, fp32=False):
+    return _enc_in_op(r.contiguous(), q0.contiguous(), wr.contiguous(), bool(fp32))
 
 
 def _seg_mean_fake(h, order, off, wtok, s):
@@ -52,7 +52,7 @@ def _gather_add_fake(y, tok, skip):
 
 @opaque(fake=_gather_add_fake, name="boltz_step_rows_gather_add_sm90")
 def _gather_add_op(y: torch.Tensor, tok: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
-    """``q[a, i] = y[a, tok[i]] + skip[a, i]`` (no token: ``skip`` alone), bf16."""
+    """``q[a, i] = y[a, tok[i]] + skip[a, i]`` (no token: ``skip`` alone), in ``skip``'s dtype (bf16, or the fp32 stream)."""
     out = torch.empty_like(skip)
     _ext().gather_add(y, tok, skip, out)
     return out

@@ -25,9 +25,13 @@ __device__ __forceinline__ void st4(bf* p, float4 v) {
   u.y = *reinterpret_cast<const unsigned*>(&b);
   *reinterpret_cast<uint2*>(p) = u;
 }
+// the fp32 stream's twins
+__device__ __forceinline__ float4 ld4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ void st4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
 
-// one warp per atom row; lane owns 4 of the 128 columns
-__global__ void enc_in_k(const float* __restrict__ r, const float* __restrict__ q0, const float* __restrict__ wr, bf* __restrict__ out, long rows, int M) {
+// one warp per atom row; lane owns 4 of the 128 columns. OT: the stream's type (bf16, or fp32)
+template <typename OT>
+__global__ void enc_in_k(const float* __restrict__ r, const float* __restrict__ q0, const float* __restrict__ wr, OT* __restrict__ out, long rows, int M) {
   const long row = (long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= rows) return;
   const int lane = threadIdx.x & 31, i = row % M;
@@ -57,7 +61,9 @@ __global__ void seg_mean_k(const bf* __restrict__ h, const int* __restrict__ ord
   st4(out + ((long)a * L + t) * 768 + col, make_float4(acc.x * w + sv.x, acc.y * w + sv.y, acc.z * w + sv.z, acc.w * w + sv.w));
 }
 
-__global__ void gather_add_k(const bf* __restrict__ y, const int* __restrict__ tok, const bf* __restrict__ skip, bf* __restrict__ out, long rows, int M, int L) {
+// y bf16 (the GEMM's output), skip / out: the stream (bf16, or fp32: the sum is then not rounded)
+template <typename ST>
+__global__ void gather_add_k(const bf* __restrict__ y, const int* __restrict__ tok, const ST* __restrict__ skip, ST* __restrict__ out, long rows, int M, int L) {
   const long row = (long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= rows) return;
   const int lane = threadIdx.x & 31, a = row / M, i = row % M, t = tok[i];
@@ -69,7 +75,8 @@ __global__ void gather_add_k(const bf* __restrict__ y, const int* __restrict__ t
   st4(out + row * 128 + lane * 4, v);
 }
 
-__global__ void pos_head_k(const bf* __restrict__ x, const float* __restrict__ wg, const float* __restrict__ bw, float* __restrict__ out, long rows, float eps) {
+template <typename ST>
+__global__ void pos_head_k(const ST* __restrict__ x, const float* __restrict__ wg, const float* __restrict__ bw, float* __restrict__ out, long rows, float eps) {
   const long row = (long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -103,8 +110,12 @@ inline int blocks(long rows) { return (int)((rows + 7) / 8); }  // 8 warps (256 
 void enc_in(at::Tensor r, at::Tensor q0, at::Tensor wr, at::Tensor out) {
   const at::cuda::CUDAGuard gd(r.device());
   const long rows = r.size(0) * r.size(1);
-  enc_in_k<<<blocks(rows), 256, 0, at::cuda::getCurrentCUDAStream()>>>(r.data_ptr<float>(), q0.data_ptr<float>(), wr.data_ptr<float>(),
-                                                                       reinterpret_cast<bf*>(out.data_ptr()), rows, (int)r.size(1));
+  if (out.scalar_type() == at::kFloat)
+    enc_in_k<float><<<blocks(rows), 256, 0, at::cuda::getCurrentCUDAStream()>>>(r.data_ptr<float>(), q0.data_ptr<float>(), wr.data_ptr<float>(),
+                                                                                out.data_ptr<float>(), rows, (int)r.size(1));
+  else
+    enc_in_k<bf><<<blocks(rows), 256, 0, at::cuda::getCurrentCUDAStream()>>>(r.data_ptr<float>(), q0.data_ptr<float>(), wr.data_ptr<float>(),
+                                                                             reinterpret_cast<bf*>(out.data_ptr()), rows, (int)r.size(1));
 }
 void seg_mean(at::Tensor h, at::Tensor order, at::Tensor off, at::Tensor wtok, at::Tensor s, at::Tensor out) {
   const at::cuda::CUDAGuard gd(h.device());
@@ -115,15 +126,21 @@ void seg_mean(at::Tensor h, at::Tensor order, at::Tensor off, at::Tensor wtok, a
 void gather_add(at::Tensor y, at::Tensor tok, at::Tensor skip, at::Tensor out) {
   const at::cuda::CUDAGuard gd(y.device());
   const long rows = skip.size(0) * skip.size(1);
-  gather_add_k<<<blocks(rows), 256, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const bf*>(y.data_ptr()), tok.data_ptr<int>(),
-                                                                           reinterpret_cast<const bf*>(skip.data_ptr()), reinterpret_cast<bf*>(out.data_ptr()),
-                                                                           rows, (int)skip.size(1), (int)y.size(1));
+  auto st = at::cuda::getCurrentCUDAStream();
+  const bf* yp = reinterpret_cast<const bf*>(y.data_ptr());
+  if (skip.scalar_type() == at::kFloat)
+    gather_add_k<float><<<blocks(rows), 256, 0, st>>>(yp, tok.data_ptr<int>(), skip.data_ptr<float>(), out.data_ptr<float>(), rows, (int)skip.size(1), (int)y.size(1));
+  else
+    gather_add_k<bf><<<blocks(rows), 256, 0, st>>>(yp, tok.data_ptr<int>(), reinterpret_cast<const bf*>(skip.data_ptr()), reinterpret_cast<bf*>(out.data_ptr()), rows, (int)skip.size(1), (int)y.size(1));
 }
 void pos_head(at::Tensor x, at::Tensor wg, at::Tensor bw, at::Tensor out, double eps) {
   const at::cuda::CUDAGuard gd(x.device());
   const long rows = x.size(0) * x.size(1);
-  pos_head_k<<<blocks(rows), 256, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const bf*>(x.data_ptr()), wg.data_ptr<float>(), bw.data_ptr<float>(),
-                                                                         out.data_ptr<float>(), rows, (float)eps);
+  auto st = at::cuda::getCurrentCUDAStream();
+  if (x.scalar_type() == at::kFloat)
+    pos_head_k<float><<<blocks(rows), 256, 0, st>>>(x.data_ptr<float>(), wg.data_ptr<float>(), bw.data_ptr<float>(), out.data_ptr<float>(), rows, (float)eps);
+  else
+    pos_head_k<bf><<<blocks(rows), 256, 0, st>>>(reinterpret_cast<const bf*>(x.data_ptr()), wg.data_ptr<float>(), bw.data_ptr<float>(), out.data_ptr<float>(), rows, (float)eps);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

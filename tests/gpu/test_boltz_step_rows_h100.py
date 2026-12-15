@@ -81,3 +81,26 @@ def test_graph_replay_is_bitwise_and_refusals() -> None:
     bad = enc.make_inputs(length=64, samples=1, depth=None, dtype=torch.float32, device="cuda", generator=g)
     bad["r"] = bad["r"].double()
     assert enc.unsupported(**bad) is not None
+
+
+@pytest.mark.skipif(not H100, reason="H100 (sm_90a) kernels")
+def test_fp32_stream_variants_match_reference_and_fp64() -> None:
+    """The fp32-stream forms: ``AtomEncoderIn(stream="fp32")`` stores fp32, ``AtomGatherAdd`` / ``AtomPositionHead`` read an fp32 stream; the
+    fp32 sums are not rounded, so the result sits within fp32 round-off of fp64 (the bf16 forms are one bf16 rounding)."""
+    g = torch.Generator(device="cuda").manual_seed(7)
+    r = 10.0 * torch.randn(3, 1500, 3, device="cuda", generator=g)
+    q0, wr = torch.randn(1500, 128, device="cuda", generator=g), 0.5 * torch.randn(128, 3, device="cuda", generator=g)
+    q = AtomEncoderIn(stream="fp32", backend="cuda")(r, q0, wr)
+    assert q.dtype == torch.float32
+    assert _rel(q, q0.double()[None] + r.double() @ wr.double().T)[1] < 1e-6
+    tok = torch.arange(1500, device="cuda") // 14
+    tok[-100:] = -1
+    seg = token_segments(tok, 108)
+    y = torch.randn(3, 108, 128, device="cuda", generator=g).bfloat16()
+    want = q.double() + y.double()[:, tok.clamp(min=0)] * (tok >= 0)[None, :, None]
+    got = AtomGatherAdd(backend="cuda")(y, seg, q)
+    assert got.dtype == torch.float32 and _rel(got, want)[1] < 1e-6
+    w, b, wp = torch.randn(128, device="cuda"), torch.randn(128, device="cuda"), torch.randn(3, 128, device="cuda")
+    wg, bw = fold_position_head(w, b, wp)
+    ref = F.linear(F.layer_norm(got.double(), (128,), w.double(), b.double(), 1e-5), wp.double())
+    assert _rel(AtomPositionHead(backend="cuda")(got, wg, bw), ref)[1] < 1e-4

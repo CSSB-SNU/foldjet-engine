@@ -112,6 +112,8 @@ _KERNELS = {
 #:   KQLN   the affine LayerNorm of the flat q / k (RF3): in pre90, its backward the kqln_bwd90 row pass
 #:   RMS    ESMFold2's conditioning (AtomDiTESMFold2Pair, inference only: kernels/integrations/local_dit_esm.py): RMSNorm AdaLNs, tables of
 #:          silu(c), (1 + s) scales and raw gates (rms90.cuh)
+#:   SF32   bf16 compute with an fp32 residual stream: pre90 reads and post90 reads / writes the stream as fp32 (the block input / output), the
+#:          sums of the residual are not rounded; every other tensor (conditioning tables, q / k / v, gates, weights) is bf16
 #:   UP     the up-gate transition (Boltz-2): Wu chunks beside [Wa; Wb] in post90 / tr_bwd90, a 6-block dx2 in post_bwd90 (the pack90 jobs
 #: wu, wut)
 #: (one AdaLN for q and k / v is a runtime mode of pre90 and the pre_bwd90_sh entry.)
@@ -133,6 +135,7 @@ _OPTION_KERNELS = {
     "KQLN": ("pre", "pre_split"),
     "UP": ("post", "tr_bwd", "post_bwd", "post_bwd_s"),
     "RMS": ("cond", "cond_split", "pre", "pre_split", "post"),
+    "SF32": ("pre", "pre_split", "post"),  # bf16 operands, fp32 residual stream in / out (post: + an optional bf16 copy of the output)
 }
 
 
@@ -436,7 +439,9 @@ def pre_fwd(
     AdaLN's output (Protenix), 1 (True) of the raw x beside the first AdaLN (AlphaFold 3), 2 one AdaLN for q and k / v (xkv is x1).
     """
     M = x.shape[0]
-    new = lambda: torch.empty(M, DS, device=x.device, dtype=x.dtype)  # noqa: E731
+    sf32 = "SF32" in options  # an fp32 stream x, bf16 everything else
+    adt = torch.bfloat16 if sf32 else x.dtype
+    new = lambda: torch.empty(M, DS, device=x.device, dtype=adt)  # noqa: E731
     q, sg, k, v = new(), new(), new(), new()
     tiles = M // ROWS
     kqln = "KQLN" in options
@@ -485,11 +490,15 @@ def kqln_bwd(dp, qkr, kq, tf32: bool, eps: float):
     return colpart.sum(0)
 
 
-def post_fwd(a, o, sg, mod, p, tf32: bool, save: bool = False, eps: float = 1e-5, nmod: int = 0, options: tuple = ()):
-    """-> out [M, 128] (and u, a2, x2, t when ``save``)."""
+def post_fwd(
+    a, o, sg, mod, p, tf32: bool, save: bool = False, eps: float = 1e-5, nmod: int = 0, options: tuple = (), out16: bool = False
+):
+    """-> out [M, 128] (and u, a2, x2, t when `save`). `options` has "SF32": `a` is the fp32 stream, `out` the fp32 stream out and `out16`
+    asks for a bf16 copy of it too (returned as (out, out16))."""
     M = a.shape[0]
     new = lambda: torch.empty(M, DS, device=a.device, dtype=a.dtype)  # noqa: E731
     out = new()
+    copy = torch.empty(M, DS, device=a.device, dtype=torch.bfloat16) if (out16 and "SF32" in options) else None
     u, a2, x2, t = (new(), new(), new(), new()) if save else (None,) * 4
     kernel("post", tf32, _dev(a), options)(
         (M // ROWS, 1, 1),
@@ -511,7 +520,10 @@ def post_fwd(a, o, sg, mod, p, tf32: bool, save: bool = False, eps: float = 1e-5
         float(eps),
         int(save),
         p.get("wu"),
+        *((copy,) if "SF32" in options else ()),
     )
+    if copy is not None:
+        return out, copy
     return (out, u, a2, x2, t) if save else out
 
 

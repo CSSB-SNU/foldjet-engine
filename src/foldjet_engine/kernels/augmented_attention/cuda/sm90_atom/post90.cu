@@ -41,12 +41,16 @@ DEVI void wg_gemm2(float* d1, uint32_t w1, float* d2, uint32_t w2, const Tile& c
 #define PARS 0   // 1: the parallel block (RF3, Chai-1): x2 = LN(a) s2 + bi2 of the block input a (out = a + so u + st t either way)
 #endif
 
-extern "C" __global__ __launch_bounds__(NTHR, 1) void post90_fwd(const T* __restrict__ a, const T* __restrict__ o, const T* __restrict__ sg,
+extern "C" __global__ __launch_bounds__(NTHR, 1) void post90_fwd(const SX* __restrict__ a, const T* __restrict__ o, const T* __restrict__ sg,
                                                                 const T* __restrict__ mod, const T* __restrict__ wo /*[128,128]*/,
                                                                 const T* __restrict__ wab /*[NCH][2 HB,128]*/, const T* __restrict__ wd /*[NCH][128,HB]*/,
-                                                                T* __restrict__ out, T* __restrict__ us, T* __restrict__ a2s, T* __restrict__ x2s,
+                                                                SX* __restrict__ out, T* __restrict__ us, T* __restrict__ a2s, T* __restrict__ x2s,
                                                                 T* __restrict__ ts, int M, int nmod, float eps, int save,
-                                                                const T* __restrict__ wu /*UP: [NCH][HB,128]*/) {
+                                                                const T* __restrict__ wu /*UP: [NCH][HB,128]*/
+#if SF32
+                                                                , T* __restrict__ out16
+#endif
+                                                                ) {
   pdl_wait();
   extern __shared__ uint8_t sm_raw[];
   constexpr int NCH = 256 / HB;
@@ -107,14 +111,14 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void post90_fwd(const T* __rest
 #endif
   {  // a2 = a + so * u  (u rounded as stored)
     Tile aa, so;
-    ld_tile(aa, a + row0 * 128, 128, 0, g, t);
+    ld_tile_x(aa, a + row0 * 128, 128, 0, g, t);
     ld_tile(so, mod + mrow * 768, 768, 256, g, t);
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt)
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
-        const float u = round_store(a2.f[nt][e]);
-        a2.f[nt][e] = round_store(aa.f[nt][e] + round_store(so.f[nt][e] * u));
+        const float u = rs_x(a2.f[nt][e]);
+        a2.f[nt][e] = rs_x(aa.f[nt][e] + rs_x(so.f[nt][e] * u));
         c.f[nt][e] = u;
       }
     if (save) st_tile(c, us + row0 * 128, 128, 0, g, t);
@@ -126,7 +130,7 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void post90_fwd(const T* __rest
     ld_tile(b2, mod + mrow * 768, 768, 512, g, t);
     float m0, r0, m1, r1;
 #if PARS
-    ld_tile(c, a + row0 * 128, 128, 0, g, t);
+    ld_tile_x(c, a + row0 * 128, 128, 0, g, t);
     norm_stats(c, eps, m0, r0, m1, r1);
     const Tile& xin = c;
 #else
@@ -181,11 +185,14 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void post90_fwd(const T* __rest
     for (int nt = 0; nt < 16; ++nt)
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
-        const float tv = round_store(o4[4 * nt + e]);
+        const float tv = rs_x(o4[4 * nt + e]);
         tt.f[nt][e] = tv;
-        a2.f[nt][e] = round_store(a2.f[nt][e] + round_store(st.f[nt][e] * tv));
+        a2.f[nt][e] = rs_x(a2.f[nt][e] + rs_x(st.f[nt][e] * tv));
       }
-    st_tile(a2, out + row0 * 128, 128, 0, g, t);
+    st_tile_x(a2, out + row0 * 128, 128, 0, g, t);
+#if SF32
+    if (out16) st_tile(a2, out16 + row0 * 128, 128, 0, g, t);
+#endif
     if (save) st_tile(tt, ts + row0 * 128, 128, 0, g, t);
   }
 }
