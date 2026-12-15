@@ -72,7 +72,22 @@ Forward (3 launches, plus the mask):
    of two CTAs that hold the same i-pair and two consecutive s-pairs, the W chunk TMA-multicast to both (`ODD_CS2`, output bit-identical):
    129 -> 113 us at N 320, 190 -> 178 us at N 448 (S 384, kernel time). The odd 64-multiples 192 / 320 / 448 still cost 1.17 / 1.22 /
    1.17 times the per-token interpolation of their neighbours (module, S 384): the fused kernel's time is latency-bound per tile and the
-   dead half of the last i-pair counts as a tile. N >= 512 on the native builds (below): cuBLAS
+   dead half of the last i-pair counts as a tile.
+
+   Odd 64-multiples (`pwa_train.ODD_TAIL`): N % 128 == 64 below 512 runs `pwa_fwd_odd` (new artifact `miniworld_pwa_fwd_odd`,
+   `pwa_fwd_odd.cu`): the `pwa_fwd3` tile with the zero j-chunk of the last i-pair skipped, and the 64 tail rows as their own tile so
+   the half-empty i-pair no longer costs a full tile. Tail tile kinds: PAIR (one s-pair per consumer, all 8 heads; bit-identical to
+   `pwa_fwd3`, used at N 320) and SPLIT (one s-pair, heads 0-3 on consumer 0 and 4-7 on consumer 1, partial sums exchanged through
+   smem; the tail rows are summed (h0..h3)+(h4..h7), so they differ from `pwa_fwd3` by at most 1 bf16 ulp in a few dozen elements,
+   full rows bit-identical; used at N 192 / 448). From 512 the cuBLAS route runs `pwa_gateout_odd` (`pwa_gateout_odd.cu`: the tail
+   rows as paired tiles, bit-identical to `pwa_gateout`). Kernel time, S 384: N 192 61.4 -> 51.7 us, 320 112.1 -> 100.2 us (against
+   the cs2 base), 448 180.1 -> 170.4 us. Module cliffs (S 384, per token against the mean of the neighbours): 192 1.140 -> 1.077,
+   320 1.216 -> 1.147, 448 1.179 -> 1.145, 576 1.057 -> 1.039, 832 1.065 -> 1.061. The 1.05 target is not reached at 192 / 320 / 448
+   / 832: a tile costs ~16 us alone and 20-29 us with 132 CTAs (L2 bandwidth), the sigmoid epilogue is MUFU bound (~20 % of a tile),
+   cluster-4 multicast and a consumer start stagger did not help; closing 320 / 448 needs a different tiling of the whole kernel (or
+   a cheaper gate nonlinearity, which changes the output).
+
+   N >= 512 on the native builds (below): cuBLAS
    `bmm(w, v)` (head-major o) and
    `pwa_gateout`, the same epilogue reading o tiles; o is rounded to bf16 before the gate there, so the forward output is not
    bit-identical to the fused kernel's (the gradients are).
