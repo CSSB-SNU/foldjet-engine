@@ -1817,6 +1817,9 @@ __global__ __launch_bounds__(DG_THREADS) void opm_dgrad_kernel(
   }
 #endif
 }
+#if !defined(MINIWORLD_OPM_FP8)
+#include "opm_dgrad_st2.cuh"
+#endif
 }  // namespace
 
 
@@ -2491,10 +2494,16 @@ PFN_cuTensorMapEncodeTiled_v12000 tma_encode() {
 }
 }  // namespace
 
-std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch::Tensor bw, int64_t ni, int64_t nj, int64_t after) {
+std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch::Tensor bw, int64_t ni, int64_t nj, int64_t after, int64_t variant) {
   TORCH_CHECK(dz.is_cuda() && dz.scalar_type() == torch::kBFloat16 && dz.is_contiguous(), "dz: contiguous cuda bf16");
   TORCH_CHECK(norm.scalar_type() == torch::kFloat32 && norm.is_contiguous(), "norm: contiguous fp32");
   TORCH_CHECK(bw.numel() == CZ * NCH, "bw: Wo transposed, [NCH, CZ]");
+#if defined(MINIWORLD_OPM_FP8)
+  if (variant < 0) variant = 0;
+  TORCH_CHECK(variant == 0, "the cp.async-staged dgrad is the bf16 build's");
+#else
+  if (variant < 0) variant = 1;  // the staged kernel is bit-identical and faster at every length
+#endif
   TORCH_CHECK(ni % DG_BI == 0 && nj % DG_BJ == 0, "the kernel tiles ", DG_BI, "x", DG_BJ, " tokens");
   auto dO = torch::empty({ni * CH, nj * CH}, dz.options());
   auto dzp = torch::empty({ni, nj, (long)CZ}, dz.options());
@@ -2503,6 +2512,9 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
   static bool attr = false;                      // 256-wide chunks push past the 48 KiB static limit
   if (!attr) {
     cudaFuncSetAttribute(DG_K(false), cudaFuncAttributeMaxDynamicSharedMemorySize, 227 * 1024);
+#if !defined(MINIWORLD_OPM_FP8)
+    cudaFuncSetAttribute(opm_dgrad_st2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 227 * 1024);
+#endif
     attr = true;
   }
   // dO is [ni*CH, nj*CH]; TMA sees it as the 4-D tensor it really is, innermost first:
@@ -2523,6 +2535,16 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
     TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", (int)r);
   }
   dim3 grid(nj / DG_BJ, ni / DG_BI);
+#if !defined(MINIWORLD_OPM_FP8)
+  if (variant == 1) {
+    opm_dgrad_st2_kernel<<<grid, DG_THREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16*>(bw.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()), dbo_part.data_ptr<float>(), (int)ni, (int)nj, M, (int)after, dO_map);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {dO, dzp, reduce_partials(dbo_part)};
+  }
+#endif
   DG_K(false)<<<grid, DG_THREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
       reinterpret_cast<const __nv_bfloat16*>(bw.data_ptr<at::BFloat16>()),
@@ -3431,7 +3453,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("opm_epilogue", &opm_epilogue, "fused OPM epilogue (div-norm + proj_out + bias + optional residual)",
         py::arg("O"), py::arg("norm"), py::arg("bf"), py::arg("bias"), py::arg("ni"), py::arg("nj"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("out") = py::none(), py::arg("dmin") = 1.0, py::arg("doff") = 0.0, py::arg("i0") = 0);
   m.def("opm_dgrad", &opm_dgrad, "fused OPM dO: (dz @ Wo) / n straight into the grouped layout",
-        py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("ni"), py::arg("nj"), py::arg("after") = 0);
+        py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("ni"), py::arg("nj"), py::arg("after") = 0, py::arg("variant") = -1);
   m.def("opm_dwo", &opm_dwo, "dWo straight off the grouped outer product, no permute");
   m.def("opm_prologue_bwd", &opm_prologue_bwd, "fused OPM prologue backward: mask, both projections and the LayerNorm in one pass",
         py::arg("dA"),py::arg("dB"),py::arg("m"),py::arg("stats"),py::arg("mask"),py::arg("gamma"),py::arg("beta"),
