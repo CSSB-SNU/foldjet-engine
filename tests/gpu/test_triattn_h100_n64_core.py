@@ -94,7 +94,7 @@ def test_infer_route_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.delenv("FJE_T64_INFER", raising=False)
     assert [t64.infer_route(L) for L in (64, 128, 192, 704, 960, 1024, 1088)] == ["n64", "tail", "n64", "n64", "n64", "tail", "tail"]
-    assert [t64.infer_route(L, 16) for L in (192, 576, 704)] == ["n64", "n64", "tail"]
+    assert [t64.infer_route(L, 16) for L in (192, 576, 704, 960, 1024)] == ["n64", "n64", "n64", "n64", "tail"]
     assert t64.infer_route(192, 64) == "tail"
     monkeypatch.setenv("FJE_T64_INFER", "tail")
     assert t64.infer_route(192) == "tail"

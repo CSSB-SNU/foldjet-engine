@@ -55,7 +55,7 @@ def prebuild(target, rows):
 
             if needs("triangle_attention_fwd_fp16_t64_sm90"):
                 yield h100_t64._core_h16
-                yield h100_t64._core_n64h  # the native-64 fp16 core of the odd 64-multiples (h100_t64.fwd_odd)
+                yield h100_t64.core_n64d  # the native-64 fp16 core of the odd 64-multiples (h100_t64.fwd_odd)
             if needs("triangle_attention_fwd_t64_sm90"):
                 yield h100_t64._core_bf16
                 yield h100_t64._core_native

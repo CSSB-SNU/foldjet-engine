@@ -319,8 +319,8 @@ def _core_n64h():
 
 #: head dims the native-64 inference core is routed for (32: the d128 module; 16: the compact AF3 heads, d64)
 N64_DH = (32, 16)
-#: the native-64 core serves the odd 64-multiples up to this length per head dim (measured faster than the tail-tile core on 64..960 for dh 32, 64..576 for dh 16)
-N64_MAXL = {32: 960, 16: 576}
+#: the native-64 core serves the odd 64-multiples up to this length per head dim (measured faster than the tail-tile core on 64..960 for dh 32 and dh 16)
+N64_MAXL = {32: 960, 16: 960}
 
 
 def infer_route(length: int, dh: int = 32) -> str:
@@ -338,7 +338,7 @@ def fwd_odd(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, **k
     """The fp16 inference core call of the 64-granular lengths: ``(out, lse, flags, u)`` of ``triattn_fwd_h16`` / ``triattn_fwd_n64`` per ``infer_route``.
     q [B, N, S, H, dh]; sbias padded to a key tile (``pad_bias``) or not (the native core reads the first S columns)."""
     if infer_route(q.shape[2], q.shape[4]) == "n64":
-        return core_n64().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
+        return core_n64d().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
     return core_h16().triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
 
 
@@ -351,6 +351,19 @@ def core_n64d(defs: tuple[str, ...] = ()):
     return load_extension(
         name=f"triattn_h100_core_n64d{tag}_v1",
         sources=[str(_SRC / "triattn_h16_n64d_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def core_n64e(defs: tuple[str, ...] = ()):
+    """``core_n64d`` with every consumer thread arriving on the release barriers (no ``__syncwarp`` + lane-0 arrive)."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_n64e{tag}_v1",
+        sources=[str(_SRC / "triattn_h16_n64e_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
