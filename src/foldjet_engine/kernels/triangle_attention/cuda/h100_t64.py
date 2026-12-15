@@ -354,16 +354,3 @@ def core_n64d(defs: tuple[str, ...] = ()):
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
-
-
-@functools.lru_cache(maxsize=None)
-def core_n64e(defs: tuple[str, ...] = ()):
-    """``core_n64d`` with every consumer thread arriving on the release barriers (no ``__syncwarp`` + lane-0 arrive)."""
-    ensure_cuda_home()
-    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
-    return load_extension(
-        name=f"triattn_h100_core_n64e{tag}_v1",
-        sources=[str(_SRC / "triattn_h16_n64e_sm90.cu")],
-        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
-        verbose=True,
-    )

@@ -159,9 +159,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
   }
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sB));
-    bar_init(bars, 1); bar_init(bars + 1, 8);
-    for (int k = 0; k < CW * NKV; ++k) { bar_init(bars + 2 + k, 1); bar_init(bars + 2 + CW * NKV + k, 4); }
-    for (int k = 0; k < CW * NB; ++k) { bar_init(bars + 2 + 2 * CW * NKV + k, 1); bar_init(bars + 2 + 2 * CW * NKV + CW * NB + k, 4); }
+    bar_init(bars, 1); bar_init(bars + 1, 2 * 128);
+    for (int k = 0; k < CW * NKV; ++k) { bar_init(bars + 2 + k, 1); bar_init(bars + 2 + CW * NKV + k, 128); }
+    for (int k = 0; k < CW * NB; ++k) { bar_init(bars + 2 + 2 * CW * NKV + k, 1); bar_init(bars + 2 + 2 * CW * NKV + CW * NB + k, 128); }
     bar_init_fence();
   }
   fence_proxy_async();
@@ -300,8 +300,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     if (r == RW - 1) {
       fence_regs(sc[r]);
       fence_proxy_async();
-      __syncwarp();
-      if (lane == 0) arrive(bem(w, bs));
+      arrive(bem(w, bs));
       if (++bs == NB) { bs = 0; bph ^= 1; }
     }
     const int st = gst;
@@ -325,8 +324,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     if (r == RW - 1 && ++pst == NKV) pst = 0;
   };
   auto release = [&]() {
-    __syncwarp();
-    if (lane == 0) arrive(kve(w, xst));
+    arrive(kve(w, xst));
     if (++xst == NKV) xst = 0;
   };
   // row r's scores -> probabilities in place.  The row's offset m is kept as nm = -m (fp16 pair, what the exponentials add) and a threshold th = (m + TAU) /
@@ -430,8 +428,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     }
     sub(std::integral_constant<int, 1>{}, std::false_type{});
     sub(std::integral_constant<int, 2>{}, std::true_type{});
-    __syncwarp();
-    if (lane == 0) arrive(qe);
+    arrive(qe);
     // ---- epilogue: O_r / l_r -> bf16 -> out (a quad transposes its 4 x 4 words so each lane stores 16 contiguous bytes); LSE; the gate
     uint4 gpre[RW][2];
     if (GATE != nullptr) {
