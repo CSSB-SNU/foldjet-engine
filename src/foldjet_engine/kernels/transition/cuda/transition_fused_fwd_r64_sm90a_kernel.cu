@@ -15,7 +15,8 @@
 
 static_assert(FWD_SAVE == 0 && LNFRAG == 1 && SPLIT2 == 0 && NCH == 4 && MW_N == 2, "r64 build: n = 2 inference forward, fragment LayerNorm");
 constexpr int R_SLOT = 49152, R_X = 4 * R_SLOT, R_XB = 16384, R_BAR = R_X + 2 * R_XB;
-static_assert(R_BAR + 128 <= SMEM_BYTES, "shared memory budget");
+constexpr int R_GB = R_BAR + 128;                                  // gamma[128], beta[128] staged once per CTA
+static_assert(R_GB + 1024 <= SMEM_BYTES, "shared memory budget");
 
 extern "C" __global__ void __launch_bounds__(256, 1)
 transition_fwd_fused_r64(const __grid_constant__ CUtensorMap mx, const __grid_constant__ CUtensorMap mwa,
@@ -35,6 +36,8 @@ transition_fwd_fused_r64(const __grid_constant__ CUtensorMap mx, const __grid_co
     for (int k = 0; k < 6; ++k) mbar_init(bars + k, 1);
     fence_barrier_init();
   }
+  float* gbs = reinterpret_cast<float*>(sm + R_GB);
+  gbs[tid] = (tid < 128) ? gamma[tid] : beta[tid - 128];
   __syncthreads();
   if (wtid == 0 && n_local > 0) {                                    // x first: the LayerNorm waits on x, not on the weights
     mbar_arrive_expect_tx(bars + 4 + wg, 16384);
@@ -55,6 +58,11 @@ transition_fwd_fused_r64(const __grid_constant__ CUtensorMap mx, const __grid_co
   }
   for (int i = 0; i < n_local; ++i) {
     const int row0 = (first + i * stride) * 64;
+    if (wtid == 0 && i + 1 < n_local) {                              // pull the next unit's x into L2 now: its TMA load then hits L2, not DRAM
+#pragma unroll
+      for (int c = 0; c < 2; ++c)
+        asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];\n" :: "l"(&mx), "r"(c * 64), "r"((first + (i + 1) * stride) * 64) : "memory");
+    }
     mbar_wait(bars + 4 + wg, i & 1);
     uint32_t af[8][4];
     {
@@ -104,8 +112,8 @@ transition_fwd_fused_r64(const __grid_constant__ CUtensorMap mx, const __grid_co
         float gq[4], bq[4];
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          const float2 gg = *reinterpret_cast<const float2*>(gamma + 16 * ks + 8 * h + 2 * q);
-          const float2 bb = *reinterpret_cast<const float2*>(beta + 16 * ks + 8 * h + 2 * q);
+          const float2 gg = *reinterpret_cast<const float2*>(gbs + 16 * ks + 8 * h + 2 * q);
+          const float2 bb = *reinterpret_cast<const float2*>(gbs + 128 + 16 * ks + 8 * h + 2 * q);
           gq[2 * h] = gg.x; gq[2 * h + 1] = gg.y; bq[2 * h] = bb.x; bq[2 * h + 1] = bb.y;
         }
 #pragma unroll
