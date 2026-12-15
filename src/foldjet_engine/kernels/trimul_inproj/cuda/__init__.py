@@ -275,6 +275,20 @@ def _h100(cells):
             yield _call(h100_b200style_static.output_kernel, c.d, c.ch, BS._inference_output_config(c.d), bal=True)
             if c.ch == c.d and any(BS._split_planes(c.d, n, -(-n // 16) * 16, 1, False) for n in m.lengths):
                 yield _call(h100_b200style_direct._kernel, c.d, c.d // 2, BS._config(c.d, direct=True, h=c.d // 2), bal=True)
+    # wave-balanced training kernels (h100_b200style_balance): the TMA-saving K3 of the training forward (D320 / D384 / D448: k3d384_tmasave.cu,
+    # D512: k3tmasave.cu; the column blocks of a tail tile cut over CTAs), the backward front k1wb (D320 / D448) and the D512 fronts of the training
+    # forward and backward (k1sssave.cu); a call whose last wave is nearly full runs the plain kernel of the same cell
+    for c, m in train:
+        if c.d not in BS.BALANCE_SAVE_WIDTHS or c.ch not in (c.d, 2 * c.d):
+            continue
+        if c.d == 512:
+            yield _call(h100_b200style_tmasave.output_kernel, c.d, c.ch, BS._output_config(c.d), True)
+            for backward in (False, True):
+                yield _call(h100_b200style_ss_saved._kernel, c.d, c.ch, backward, h100_b200style_ss_saved._config(c.d, backward), True)
+        else:
+            yield _call(h100_b200style_d384_tmasave.output_kernel, c.d, c.ch, BS._output_config(c.d), True)
+        if c.d in BS.BAL_BWD_WIDTHS and not c.bidir and c.ch == c.d:
+            yield _call(BS._front_kernel, c.d, c.d, True, BS._config(c.d, True), False, False, True)
     # ... and their training: the forward's direct K1 (as inference), the TMA-saving K3 (k3d384_tmasave.cu, last column block narrower), the backward K1
     # (k1wb) and the odd-width gate / LN_in / apply unit
     for c, m in train:

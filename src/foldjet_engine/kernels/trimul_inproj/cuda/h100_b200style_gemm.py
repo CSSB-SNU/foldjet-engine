@@ -23,8 +23,57 @@ SELECTION = {
 }
 
 
+#: The odd multiples of 64 (len64: 192 / 320 / 448 / 576 / 704): the same measurement (cuBLASLt heuristic index of ``W._lt_problem``'s list vs torch.mm,
+#: standalone, the layouts of one step of the module, H100, 2026-12-15), only where an index whose product is BITWISE equal to torch.mm's was
+#: >= 6 % and >= 8 us faster. torch.mm's heuristic takes a 64 x 512 tile at N = 448 (Mol-1 D448: dxn 2.1x, dt 1.9x slower than the index
+#: below at every odd length); the 128-multiples keep their entries above (not listed: torch.mm). Key: (pair, hidden, L, role, tokens M).
+SELECTION_ODD = {
+    (256, 256, 448, "dw", None): 0,  # 248 -> 224 us
+    (256, 256, 448, "dxn", 200704): 3,  # 243 -> 223
+    (256, 256, 576, "dxn", 331776): 2,  # 387 -> 361
+    (256, 256, 704, "dxn", 495616): 2,  # 582 -> 543
+    (384, 384, 320, "dxn", 102400): 2,  # 266 -> 224
+    (384, 384, 448, "dxn", 200704): 1,  # 486 -> 439
+    (384, 384, 576, "dxn", 331776): 4,  # 806 -> 752
+    (384, 384, 704, "dxn", 495616): 4,  # 1254 -> 1098
+    (384, 768, 320, "dt", None): 4,  # 114 -> 102 (bidirectional: hidden 2 D)
+    (384, 768, 576, "dt", None): 6,  # 339 -> 317
+    (384, 768, 704, "dt", None): 6,  # 506 -> 473
+    (448, 448, 192, "dt", None): 1,  # 55 -> 33
+    (448, 448, 192, "dw", None): 4,  # 175 -> 128
+    (448, 448, 192, "dxn", 36864): 1,  # 235 -> 121
+    (448, 448, 320, "dt", None): 3,  # 154 -> 82
+    (448, 448, 320, "dwp", None): 5,  # 90 -> 81
+    (448, 448, 320, "dxn", 102400): 2,  # 667 -> 338
+    (448, 448, 448, "dt", None): 3,  # 296 -> 155
+    (448, 448, 448, "dxn", 200704): 1,  # 1258 -> 603
+    (448, 448, 576, "dt", None): 4,  # 484 -> 252
+    (448, 448, 576, "dxn", 331776): 2,  # 2092 -> 1054
+    (448, 448, 704, "dt", None): 3,  # 730 -> 369
+    (448, 448, 704, "dxn", 495616): 1,  # 3123 -> 1480
+    (512, 512, 448, "dw", None): 0,  # 798 -> 741
+    (512, 512, 576, "dxn", 331776): 3,  # 1387 -> 1249
+    (512, 512, 704, "dw", None): 0,  # 2012 -> 1820
+    (512, 512, 704, "dxn", 495616): 0,  # 2070 -> 1912
+    (512, 1024, 192, "dxn", 36864): 5,  # 261 -> 238 (bidirectional)
+    (512, 1024, 320, "dt", None): 5,  # 177 -> 160
+    (512, 1024, 576, "dt", None): 4,  # 557 -> 480
+    (512, 1024, 704, "dt", None): 4,  # 831 -> 713
+    (512, 1024, 704, "dwp", None): 1,  # 937 -> 838
+}
+#: ``False``: only ``SELECTION`` (A/B measurement switch)
+ODD_SELECTION = True
+
+
 def _selection(d, h, n, role, m=None):
-    return SELECTION.get((d, h, n, role, m))
+    key = (d, h, n, role, m)
+    choice = SELECTION.get(key)
+    return SELECTION_ODD.get(key) if choice is None and ODD_SELECTION else choice
+
+
+def needs_workspace(d, h, n, m):
+    """Whether one backward step of this cell runs a cuBLASLt selection (the roles other than dxn are keyed without the token count)."""
+    return any(_selection(d, h, n, role, m if role == "dxn" else None) is not None for role in ("dt", "dwp", "dw", "dxn"))
 
 
 def mm(a, b, workspace, d, h, n, role, fp32=False, m=None):

@@ -87,6 +87,12 @@ def patch(source):
         "    if (t_local == n_iter - 1",
     )
     body = _sub(body, "b == K1OFF - 1 && wiw == 0", "b == un.b0 + K1OFF - 1 && wiw == 0")
+    if "(t_local * NBLK + b) & 1" in head + body:   # the backward front (k1wb, h100_b200style._headers(True)): the dplane barrier parity counts the loads of this CTA
+        body = _sub(
+            body,
+            "(t_local * NBLK + b) & 1",
+            "((t_local < p.bal_full || p.bal_s == 0 ? t_local : p.bal_full) * NBLK + (b - un.b0)) & 1",
+        )
     body = _sub(
         body,
         "#pragma unroll 1\n      for (int b = 0; b < NBLK; ++b, w_iter += SPB) {",
@@ -102,11 +108,12 @@ def patch(source):
 
 
 @lru_cache(None)
-def headers(release=False):
-    """The K1 headers (``K._headers(False)``, or ``K._headers_k1_release()``) with the balanced schedule; a source directory of its own."""
+def headers(release=False, backward=False):
+    """The K1 headers (``K._headers(False)``, or ``K._headers_k1_release()``; ``backward``: ``K._headers(True)``, the dplane-epilogue front k1wb)
+    with the balanced schedule; a source directory of its own."""
     import hashlib
 
-    base = K._headers_k1_release() if release else K._headers(False)
+    base = K._headers_k1_release() if release else K._headers(backward)
     texts = {name: T.read_header(base / name) for name in _NAMES}
     texts["tmn_kernels.cuh"] = patch(texts["tmn_kernels.cuh"])
     digest = hashlib.sha256(b"".join(t.encode() for t in texts.values())).hexdigest()[:16]
@@ -152,8 +159,8 @@ TMN_DEVI void k3_unit(const Params& p, int it, int& tile, int& cb0, int& ncb) {
 def patch_k3(source):
     """k3.cu (b200style) with the balanced schedule: whole waves of token tiles, then the tail tiles cut into runs of column blocks
     (each run computes the tile's output-LN statistics in its first block). Not ROWPAD, no K3_XSPF."""
-    source = _sub(source, "  int M; int tiles;\n  const bf* ds; bf* pv; bf* gv; float* mu; float* rs; int L;\n",
-                  "  int M; int tiles;\n  const bf* ds; bf* pv; bf* gv; float* mu; float* rs; int L;\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off\n")
+    source = _sub(source, "int M; int tiles;\n  const bf* ds; bf* pv; bf* gv; float* mu; float* rs; int L;\n",
+                  "int M; int tiles;\n  const bf* ds; bf* pv; bf* gv; float* mu; float* rs; int L;\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off\n")
     source = _sub(source, "TMN_DEVI uint32_t lds32(", _K3_UNIT + "TMN_DEVI uint32_t lds32(")
     loop = "for (int tile = blockIdx.x; tile < p.tiles; tile += gridDim.x) {"
     n = source.count(loop)
@@ -223,4 +230,55 @@ def patch_ss(source):
     source = _sub(source, old, new)
     source = _sub(source, "    const int tok0 = (blockIdx.x + ti * gridDim.x) * MT;\n", "    const K1Unit un = k1u(p, ti);\n    const int tok0 = un.tile * MT;\n")
     source = _sub(source, "    for (int block = 0; block < NB; ++block) {\n", "    for (int block = un.b0; block < un.b0 + un.nb; ++block) {\n")
+    return source
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ k1sssave (D512 training)
+def patch_sssave(source):
+    """k1sssave.cu (the D512 shared-resident front of the training forward, ``BACKWARD`` 0: planes, LN_in statistics, the normalised input; and the
+    backward front, ``BACKWARD`` 1: dcat) with the balanced schedule: whole waves of 128-token tiles, then the tail tiles cut into runs of n128
+    weight blocks (each run repeats the tile's LayerNorm, the statistics and the normalised input it stores are the same bytes in every run). The
+    dplane barrier parity of the backward counts the loads of the CTA's own units."""
+    source = _sub(source, "  int M, L, tiles, emit_xn;\n};", "  int M, L, tiles, emit_xn;\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off\n};\n" + _SS_UNIT)
+    source = _sub(
+        source,
+        "  const int ni = (p.tiles - blockIdx.x + gridDim.x - 1) / gridDim.x;\n",
+        "  const int ni = p.bal_s != 0\n"
+        "      ? p.bal_full + ((int)blockIdx.x < (p.tiles - p.bal_full * (int)gridDim.x) * p.bal_s ? 1 : 0)\n"
+        "      : (p.tiles - blockIdx.x + gridDim.x - 1) / gridDim.x;\n",
+    )
+    source = _sub(source, "        const int tok = (blockIdx.x + i * gridDim.x) * MT;\n", "        const int tok = k1u(p, i).tile * MT;\n")
+    old = (
+        "      for (int i = 0; i < ni * NB * KB; ++i) {\n"
+        "        const int slot = i % NS, phase = i / NS;\n"
+        "        if (phase) mbar_wait(we + slot, (phase - 1) & 1);\n"
+        "        mbar_arrive_expect_tx(wf + slot, SLOT);\n"
+        "        tma_load_2d(sw + slot * SLOT, &p.w, wf + slot, (i % KB) * 64, ((i / KB) % NB) * BN);\n"
+        "      }\n"
+    )
+    new = (
+        "      if (p.bal_s != 0) {                               // the weight blocks of each unit, in unit order\n"
+        "        int i = 0;\n"
+        "        for (int u = 0; u < ni; ++u) {\n"
+        "          const K1Unit un = k1u(p, u);\n"
+        "          for (int b = un.b0; b < un.b0 + un.nb; ++b) {\n"
+        "            for (int k = 0; k < KB; ++k, ++i) {\n"
+        "              const int slot = i % NS, phase = i / NS;\n"
+        "              if (phase) mbar_wait(we + slot, (phase - 1) & 1);\n"
+        "              mbar_arrive_expect_tx(wf + slot, SLOT);\n"
+        "              tma_load_2d(sw + slot * SLOT, &p.w, wf + slot, k * 64, b * BN);\n"
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "      } else\n"
+    ) + old
+    source = _sub(source, old, new)
+    source = _sub(source, "    const int tok0 = (blockIdx.x + ti * gridDim.x) * MT;\n", "    const K1Unit un = k1u(p, ti);\n    const int tok0 = un.tile * MT;\n")
+    source = _sub(source, "    for (int block = 0; block < NB; ++block) {\n", "    for (int block = un.b0; block < un.b0 + un.nb; ++block) {\n")
+    source = _sub(source, "if (stelect && (block || ti)) tma_store_wait_read<0>();", "if (stelect && (block != un.b0 || ti)) tma_store_wait_read<0>();")
+    source = _sub(
+        source,
+        "mbar_wait(df+di, ((ti*NB+block)*(NP/64)+part)&1);",
+        "mbar_wait(df+di, ((((ti < p.bal_full || p.bal_s == 0) ? ti : p.bal_full)*NB+(block-un.b0))*(NP/64)+part)&1);",
+    )
     return source
