@@ -139,6 +139,7 @@ LT_UNI: dict = {
     (672, False, 128): (197, 2, 5),  # module 0.965, D64 B2 0.980
     (688, False, 128): (201, 2, 5),  # module 0.926, D64 B2 0.915
     (688, True, 128): (24, 7, 5),  # module 0.958, D64 B2 0.933
+    (704, True, 128): (31, 7, 5),  # 0.973 of the heuristic pick (module replay, bit-equal; len64 cliff round)
     (720, False, 128): (184, 2, 5),  # module 0.956, D64 B2 0.973
     (736, False, 128): (20, 1, 3),  # module 0.966, D64 B2 0.978
     (736, True, 128): (151, 0, 3),  # module 0.968, D64 B2 0.992
@@ -146,7 +147,7 @@ LT_UNI: dict = {
     (768, True, 128): (20, 1, 3),  # module 0.963, D64 B2 0.964
     (784, True, 128): (421, 7, 2),  # module 0.989, D64 B2 0.965
     (800, False, 128): (29, 3, 2),  # module 0.981, D64 B2 0.978
-    (832, True, 128): (20, 3, 2),  # module 0.794, D64 B2 0.829
+    (832, True, 128): (248, 7, 2),  # 0.951 of the earlier (20, 3, 2) (module replay, bit-equal; len64 cliff round)
     (848, False, 128): (406, 3, 5),  # module 0.942, D64 B2 0.994
     (864, False, 128): (184, 0, 3),  # module 0.960, D64 B2 0.974
     (880, False, 128): (409, 3, 2),  # module 0.975, D64 B2 0.978
