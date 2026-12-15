@@ -501,3 +501,29 @@ Measured and dropped: a side stream for the independent backward GEMMs (dwp besi
 `k1sssave` overlapped with the last weight block (per-slice barriers): 0.0 %; backward front configurations (private store, three stages, wait depth 2): 1.5-8 % slower.
 The D512 backward front runs at about 51 % of its tensor floor (563 us of 290 us at single D512 L320), the forward front at 65 %: the epilogue is serialised with the
 mainloop of both consumer warpgroups (same weight stream), the remaining gap is a ping-pong redesign of `k1sssave.cu`, not done.
+
+### Training at the 64-multiple lengths, third round: a native 64-token D512 front (2026-12-15)
+
+`k1sssave_t64.cu` (`h100_b200style_ss_t64.py`) is a second implementation of the D512 training fronts (forward `k1sssave`, backward `k1sssavewb`) with the tile as 64 tokens by
+design, no tail handling: one CTA owns one 64-token tile (the normalised input resident, 64 KB), the two consumer warpgroups take alternate 128-row weight blocks of the tile
+(warpgroup w: blocks w, w + 2, ...), each with its own weight ring (4 stages of 16 KB), so one warpgroup's epilogue overlaps the other's mainloop. Every output element is
+accumulated by the same MMAs in the same order as the 128-token front: y, dx and every parameter gradient are bit-identical (`test_native_64_token_fronts_match_the_128_token_fronts`).
+Route: `FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64` = `bwd` (default: backward front native, forward front the 128-token kernel), `1` (both native), `0` (neither).
+
+Measured in one process (step = forward + backward, B = 1, warm CUDA graph, min of 5 round medians; old = both fronts the 128-token kernels, new = both native, `T64_CLUSTER` off):
+
+| | L320 uni fwd / bwd front (us) | L448 | L512 | L704 | L960 |
+|---|---|---|---|---|---|
+| 128-token | 432 / 561 | 810 / 1096 | 1044 / 1429 | 2061 / 2699 | 3131 / 5224 |
+| native 64 | 448 / 546 | 832 / 1022 | 1080 / 1343 | 2058 / 2541 | 3183 / 4899 |
+
+The backward front is 3-8 % faster at every length from L256 up; the forward front is 0-4 % slower (the per-tile LayerNorm and the input load are not overlapped and there are twice as
+many tiles). Whole step new / old over L64..L960 stays within 0.99-1.01 (L64 1.05-1.07); the cliff column does not move (uni D512 L320 1.066 -> 1.067, L448 1.062 -> 1.052, bidirectional
+L320 1.068 -> 1.076, L448 1.061 -> 1.057, L704 1.051 -> 1.063): the legacy L384 / L768 neighbours stay cheaper per token, so the target <= 1.05 is not reached by the fronts alone.
+
+Findings that decided the design (uni D512 L320, fronts fwd / bwd, microseconds):
+- weight ring depth per warpgroup: 2 stages 757 / 848, 3 stages 535 / 621, 4 stages 444 / 542 (the stream is latency bound; smem allows at most 4 per ring);
+- a cluster of two CTAs sharing one multicast weight stream (`T64_CLUSTER=1`, two different tiles) is 2x slower (848 / 1044 at 3 stages against 535 / 621 without): the pair
+  runs in lockstep and the remote release of every slot adds a round trip;
+- the earlier in-warpgroup variant (two accumulator sets, the next block's first MMAs issued before the epilogue) is rejected by ptxas ("wgmma.mma_async instructions are serialized
+  due to non wgmma instructions reading accumulator registers"), so it cannot overlap anything.

@@ -111,6 +111,8 @@ def _ext(
     gate_saved_no_h_stage: bool = False,
     n: int = 4,
     tail: bool = False,
+    t64: bool = False,
+    t64_onecta: bool = False,
 ):
     """Build the extension for one channel width and SM count (both in the module name, so a second device with a
     different multiprocessor count gets its own build rather than a silently wrong grid)."""
@@ -124,6 +126,8 @@ def _ext(
         revision += f"_repl{d64_repl}"
     if save_ab:
         revision += "_saved_ab_v1"
+    if t64:
+        revision += "_t64_onecta_v1" if t64_onecta else "_t64_v2"
     if tail:
         revision += "_tail_v1"
     if split_fwd:
@@ -146,7 +150,7 @@ def _ext(
         revision += "_k64_v1"  # 64-wide K slabs of the saved gate (2 stages) and of the split expand GEMM (3 stages)
     return load_extension(
         name=f"transition_wide_sm90a_d{width}_c{ctas}{revision}",
-        sources=_tail_sources(width) if tail else [str(_dir / "bind.cu"), *(str(_dir / s) for s in _SOURCES[width])],
+        sources=_t64_sources(t64_onecta) if t64 else _tail_sources(width) if tail else [str(_dir / "bind.cu"), *(str(_dir / s) for s in _SOURCES[width])],
         extra_cuda_cflags=[
             *host_flags(),
             "-std=c++17",
@@ -157,6 +161,7 @@ def _ext(
             f"-I{_dir / 'kernels'}",
             f"-DWIDE_D={width}",
             f"-DWIDE_N={n}",
+            *(["-DMW_T64_ONECTA=1"] if t64_onecta else []),
             f"-DWIDE_SMS={ctas}",
             f"-DMW_D64_DW_REPL={d64_repl}",
             *(["-DMW_D64_AFFINE_PARALLEL=1"] if affine_parallel else []),
@@ -182,6 +187,26 @@ def _ext(
 #: build, selected only where the row blocks leave a part-filled last wave that the cut pieces fill. Tests and benches flip this
 #: to compare both schedules in one process.
 TAIL_BALANCE = True
+
+
+#: D256 inference forward routes. The 128-row fused kernel (d256_fwd.cu) needs whole 128-row tiles and is the faster route where it applies;
+#: the native 64-row kernel (d256_t64.cu, two CTAs per SM over 64-row tiles, valid at every multiple of 64) serves the row counts it cannot.
+#: None: native only where rows % 128 != 0; True: native at every multiple of 64; False: never. Tests and benches flip this to compare both
+#: routes in one process.
+NATIVE64_D256: bool | None = None
+#: The native route's kernel: two consumer warpgroups per CTA over 64-row tiles (False), or one warpgroup per CTA, two CTAs per SM (True).
+T64_ONECTA = False
+
+
+def native64_applies(d: int, rows: int) -> bool:
+    if NATIVE64_D256 is False or d != 256 or rows % 64:
+        return False
+    return NATIVE64_D256 is True or rows % ROWS != 0
+
+
+def _t64_sources(onecta: bool = False) -> list[str]:
+    """Sources of the D256 build with the native 64-row inference forward: bind_d256_t64.cu replaces bind.cu, d256_t64.cu joins."""
+    return [str(_dir / "bind_d256_t64.cu"), *(str(_dir / s) for s in (*_SOURCES[256], *(("d256_t64.cu",) if onecta else ())))]
 
 
 def _tail_sources(width: int) -> list[str]:
@@ -216,7 +241,7 @@ def _ext_args(d: int, rows: int, save_ab: bool, n: int, sms: int) -> tuple[tuple
     if n != 4:  # the n = 4 experiments below are tuned for hidden = 4 D; other n runs the plain build
         # D64 backward: weight CTAs = hidden slices (n) x replicas; measured best 26 replicas at n = 2 (16 at n = 4)
         repl = 26 if d == 64 else 16
-        return (d, sms, repl), {"n": n, **({"tail": True} if not save_ab and tail_applies(d, rows, sms, n) else {})}
+        return (d, sms, repl), {"n": n, **({"tail": True} if not save_ab and tail_applies(d, rows, sms, n) else {}), **({"t64": True, "t64_onecta": T64_ONECTA} if not save_ab and native64_applies(d, rows) else {})}
     # The selected L768/D512 training path retains a/b; inference passes save_ab=False.
     saved_tma = d == 512 and _d512_saved_rows(rows) and save_ab
     return (d, sms, 16, save_ab, save_ab and split_fwd_enabled(d, rows)), {
@@ -224,6 +249,7 @@ def _ext_args(d: int, rows: int, save_ab: bool, n: int, sms: int) -> tuple[tuple
         "gate_saved_tma": saved_tma,
         "gate_saved_no_h_stage": saved_tma,
         **({"tail": True} if not save_ab and tail_applies(d, rows, sms) else {}),
+        **({"t64": True, "t64_onecta": T64_ONECTA} if not save_ab and native64_applies(d, rows) else {}),
     }
 
 
@@ -244,7 +270,14 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
         return False
     if wa.shape != (wa.shape[0], d) or ws.shape != (d, wa.shape[0]) or wa.shape[0] % d:
         return False
-    return (x.numel() // d) % ROWS == 0
+    rows = x.numel() // d
+    if native64_applies(d, rows) and not _needs_grad(x, wa, ws):
+        return True  # the native 64-row inference forward
+    return rows % ROWS == 0
+
+
+def _needs_grad(*tensors: torch.Tensor) -> bool:
+    return torch.is_grad_enabled() and any(t.requires_grad for t in tensors)
 
 
 def available(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
