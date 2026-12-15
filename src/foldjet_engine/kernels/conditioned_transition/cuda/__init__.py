@@ -1151,7 +1151,17 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             _b200_core(single.device, torch.float32, heads, D // heads)(qkvg, bias, 0, A, vt=vt)
         else:
             attention.tf32_gated_inference(
-                qkvg, vt, bias, 0, A, 2 * D, heads, D // heads, kmask=kmask, native64=n64 and L <= _N64_ATTN_MAXL, t64=n64 and L <= _N64_T64_MAXL
+                qkvg,
+                vt,
+                bias,
+                0,
+                A,
+                2 * D,
+                heads,
+                D // heads,
+                kmask=kmask,
+                native64=n64 and L <= _N64_ATTN_MAXL,
+                t64=n64 and L <= _N64_T64_MAXL,
             )
     else:
         if b200:  # the masked keys are -1e30 in the bias (no key-tile skip on B200)
