@@ -115,8 +115,8 @@ def test_transition_wide_tail_is_bit_identical(d: int, n: int, length: int) -> N
             outs[tail] = [[t.clone() for t in fw._fwd_launch(x, g, b, wa, wb, ws, 1e-5, save, None)] for save in (False, True)]
     finally:
         fw.TAIL_BALANCE = saved
-    for plain, tailed in zip(outs[False], outs[True], strict=True):
-        assert all(torch.equal(p, q) for p, q in zip(plain, tailed, strict=True))
+    assert torch.equal(outs[False][0][0], outs[True][0][0])  # inference: out only (xn / rstd / c1 / h are uninitialised placeholders)
+    assert all(torch.equal(p, q) for p, q in zip(outs[False][1], outs[True][1], strict=True))  # saving: out, xn, rstd, c1, h
 
 
 @needs_h100
