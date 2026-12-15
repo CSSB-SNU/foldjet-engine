@@ -352,3 +352,72 @@ def patch_sssave(source):
         "mbar_wait(df+di, ((((ti < p.bal_full || p.bal_s == 0) ? ti : p.bal_full)*NB+(block-un.b0))*(NP/64)+part)&1);",
     )
     return source
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ K1 ring, dynamic tiles
+def patch_ring_dyn(source):
+    """The ring-schedule K1 (D256 direct, schedule 6) with a dynamic tile scheduler: the CTA's first tile is ``blockIdx.x`` and every further tile
+    is claimed from a per-launch counter (``K1Params.dyn_lo`` / ``dyn_hi``: its address, zero-initialised by the caller) by the producer, which
+    hands the tile number to the consumer warpgroups through a small shared-memory queue completed by the first z slot's barrier (tile -1: no
+    more work). The planes are the same MMAs on the same operands as the static loop's (the tile only decides which tokens a CTA computes), so
+    they are bit-identical; the CTAs that finish early take the tail tiles."""
+    source = _sub(source, "  int stats_t;\n};", "  int stats_t;\n  int dyn_lo, dyn_hi;   // dynamic tile scheduler (h100_b200style_balance.patch_ring_dyn): address of the claim counter\n};")
+    source = _sub(
+        source,
+        '  static_assert((G::NBAR + 1) * 8 <= G::SMEM_BAR, "barrier area");\n',
+        '  static_assert((G::NBAR + 1) * 8 + 32 <= G::SMEM_BAR, "barrier area");\n'
+        "  volatile int* sTile = reinterpret_cast<volatile int*>(bars + G::NBAR + 1);   // dynamic scheduler: tile queue [8]\n",
+    )
+    old_head = (
+        "        const uint32_t groups = (uint32_t)(1 + NBLK);\n"
+        "        const uint32_t per_tile_slots = (uint32_t)(G::NKCA + NBLK * SPB);\n"
+        "        const uint32_t n_g = (uint32_t)n_iter * groups;\n"
+        "        for (uint32_t g = 0; g < n_g; ++g) {\n"
+        "          const uint32_t r = g % groups;\n"
+        "          const uint32_t w0 = (g / groups) * per_tile_slots + (r == 0 ? 0u : (uint32_t)G::NKCA + (r - 1) * (uint32_t)SPB);\n"
+    )
+    new_head = (
+        "        const uint32_t groups = (uint32_t)(1 + NBLK);\n"
+        "        const uint32_t per_tile_slots = (uint32_t)(G::NKCA + NBLK * SPB);\n"
+        "        int* const dyn_ctr_ = reinterpret_cast<int*>(((unsigned long long)(unsigned)p.dyn_hi << 32) | (unsigned long long)(unsigned)p.dyn_lo);\n"
+        "        for (uint32_t it_ = 0; ; ++it_) {\n"
+        "          const int tile_ = it_ == 0 ? (int)blockIdx.x : (int)gridDim.x + atomicAdd(dyn_ctr_, 1);\n"
+        "          {\n"
+        "            const uint32_t wq = it_ * per_tile_slots; const int sq = (int)(wq % NSLOT); const uint32_t uq = wq / NSLOT;\n"
+        "            if (uq > 0) { for (int j = 0; j < G::NKCA; ++j) mbar_wait(barW_empty + sq + j, (uq - 1) & 1); }\n"
+        "            sTile[it_ & 7] = tile_ < p.num_tiles ? tile_ : -1;\n"
+        "            if (tile_ >= p.num_tiles) { mbar_arrive(barW_full + sq); break; }\n"
+        "          }\n"
+        "          for (uint32_t r = 0; r < groups; ++r) {\n"
+        "          const uint32_t w0 = it_ * per_tile_slots + (r == 0 ? 0u : (uint32_t)G::NKCA + (r - 1) * (uint32_t)SPB);\n"
+    )
+    source = _sub(source, old_head, new_head)
+    source = _sub(source, "            const int tile = (int)blockIdx.x + (int)(g / groups) * (int)gridDim.x;\n", "            const int tile = tile_;\n")
+    tail = "            for (int j = 1; j < SPB; ++j) mbar_arrive(barW_full + s0 + j);\n          }\n        }\n      } else {\n        __trap();"
+    source = _sub(source, tail, "            for (int j = 1; j < SPB; ++j) mbar_arrive(barW_full + s0 + j);\n          }\n        }\n        }\n      } else {\n        __trap();")
+    k3_at = source.index("// ============================================================================================================ K3")
+    head, k3 = source[:k3_at], source[k3_at:]
+    head = _sub(
+        head,
+        "  for (int t_local = 0; t_local < n_iter; ++t_local) {\n    const int tile = (int)blockIdx.x + t_local * (int)gridDim.x;\n",
+        "  for (int t_local = 0; ; ++t_local) {\n"
+        "    mbar_wait(barW_full + (int)(w_iter % NSLOT), (w_iter / NSLOT) & 1u);   // the tile's first z slot: its queue entry is written\n"
+        "    const int tile = sTile[t_local & 7];\n"
+        "    if (tile < 0) break;\n",
+    )
+    return head + k3
+
+
+@lru_cache(None)
+def headers_ring_dyn(release=False):
+    """The K1 headers with ``patch_ring_dyn``; a source directory of its own (the existing ``headers`` keys stay)."""
+    import hashlib
+
+    base = K._headers_k1_release() if release else K._headers(False)
+    texts = {name: T.read_header(base / name) for name in _NAMES}
+    texts["tmn_kernels.cuh"] = patch_ring_dyn(texts["tmn_kernels.cuh"])
+    digest = hashlib.sha256(b"".join(t.encode() for t in texts.values())).hexdigest()[:16]
+    dest = T.cache_dir() / ("k1_dyn_ring_" + digest)
+    for name, text in texts.items():
+        T.publish_header(dest / name, text)
+    return dest

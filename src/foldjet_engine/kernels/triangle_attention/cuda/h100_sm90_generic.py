@@ -655,7 +655,7 @@ def _forward(
         elif t64 and need:  # training: the bf16 tail-tile core (saved sbias padded to a key tile)
             o, lse, _, u = _t64.core_fwd(L).triattn_fwd(q, k, v, sbias, scale, need, gt, need)
         elif t64:  # the tail-tile core (the bias rows padded to a key tile, -inf past L)
-            o, lse, _, u = _t64.core_h16().triattn_fwd_h16(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L))
+            o, lse, _, u = _t64.fwd_odd(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L))
         elif h16:  # inference: the dead trailing key tiles skipped
             o, lse, _, u = _core_mod.core_h16().triattn_fwd_h16(
                 q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr

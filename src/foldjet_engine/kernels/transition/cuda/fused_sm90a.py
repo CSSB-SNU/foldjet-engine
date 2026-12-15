@@ -128,12 +128,49 @@ def _fwd_tuning_flags(save: bool) -> list[str]:
     return [f"-D{k}={v}" for k, v in t.items()] + ["-DRESIDENT=0", "-DSPLIT2=0"]
 
 
-def _ext(ctas: int, dw_repl: int, save: bool, n: int = 4):
-    return _build_ext(ctas, dw_repl, save, n)  # one cache key per build, however the caller spells n
+#: Wave-balanced inference forward (the ``tail`` build, transition_fused_fwd_tail_sm90a_kernel.cu): the leftover 128-row tiles of a part-filled
+#: last wave run as 64-row hidden-split pieces. OFF: measured slower than the plain schedule on H100 (L192 n4 52.5 vs 42.0 us, n2 34.7 vs
+#: 28.8; L320 97.0 vs 87.0, 64.0 vs 59.0): a piece is latency-bound (LayerNorm + a four-chunk weight fetch), as long as a whole tile. Kept for
+#: the record; tests and benches flip this to compare both schedules in one process.
+TAIL_BALANCE = False
+
+#: Native 64-row inference forwards: "t64" (``transition_fused_fwd_t64_sm90a_kernel.cu``: one 64-row tile per CTA, the warpgroups split the hidden
+#: chunks, streamed weight ring) and "r64" (``..._r64_...``: n = 2 only, resident weights, every warpgroup streams its own 64-row units).
+#: False: the 128-row kernel. "auto" (default): "r64" for n = 2 from R64_MIN_ROWS rows up (measured 0.89-0.97 of the 128-row kernel there,
+#: bit-identical output; below it the 128-row kernel is as fast or faster), else the 128-row kernel. "r64" / "t64" force a build. A row count that
+#: is a multiple of 64 but not of 128 is served only by a native build. Selectable per process.
+R64_MIN_ROWS = 90000
+T64 = "auto"
+
+
+def t64_applies(rows: int, save: bool, n: int) -> str:
+    """The native 64-row build this inference call runs ("" = the 128-row kernel)."""
+    if not T64 or save or rows % 64:
+        return ""
+    if T64 == "auto":
+        return "r64" if n == 2 and rows >= R64_MIN_ROWS else ""
+    if T64 == "t64":
+        return "t64"
+    if T64 == "s64":
+        return "s64" if n == 4 else "r64"
+    return "r64" if n == 2 else "c64"  # T64 in ("r64", "c64", True): the resident-weight native build of this width
+
+
+def tail_applies(rows: int, sms: int, ctas: int, save: bool) -> bool:
+    """Whether the tail build differs from the plain one: inference, one CTA per SM, at least one whole wave and a leftover that, cut in two, fits one wave."""
+    if not TAIL_BALANCE or save or ctas != sms or rows % ROWS:
+        return False
+    tiles = rows // ROWS
+    left = tiles % sms
+    return tiles >= sms and left > 0 and 2 * left <= sms
+
+
+def _ext(ctas: int, dw_repl: int, save: bool, n: int = 4, tail: bool = False, t64: str = ""):
+    return _build_ext(ctas, dw_repl, save, n, tail, t64)  # one cache key per build, however the caller spells n
 
 
 @functools.lru_cache(maxsize=32)
-def _build_ext(ctas: int, dw_repl: int, save: bool, n: int):
+def _build_ext(ctas: int, dw_repl: int, save: bool, n: int, tail: bool = False, t64: str = ""):
     """Build for a given SM count. ``ctas`` is in the module name, so a second device with a
     different multiprocessor count gets its own build rather than a silently wrong grid.
 
@@ -148,10 +185,10 @@ def _build_ext(ctas: int, dw_repl: int, save: bool, n: int):
     # The input-slot release now waits for all epilogue readers. Keep a distinct
     # identity so an older prebuilt kernel cannot satisfy the corrected build.
     return load_extension(
-        name=(f"transition_fused_sm90a_c{ctas}_r{dw_repl}_s{int(save)}_input_barrier_v1" + (f"_n{n}" if n != 4 else "") + "_fwdtune1"),
+        name=(f"transition_fused_sm90a_c{ctas}_r{dw_repl}_s{int(save)}_input_barrier_v1" + (f"_n{n}" if n != 4 else "") + "_fwdtune1" + ("_tail1" if tail else "") + (f"_{t64}v1" if t64 else "")),
         sources=[
             str(_dir / "transition_fused_sm90a.cu"),
-            str(_dir / "transition_fused_fwd_sm90a_kernel.cu"),
+            str(_dir / (f"transition_fused_fwd_{t64}_sm90a_kernel.cu" if t64 else "transition_fused_fwd_tail_sm90a_kernel.cu" if tail else "transition_fused_fwd_sm90a_kernel.cu")),
             str(_dir / "transition_fused_bwd_sm90a_kernel.cu"),
         ],
         extra_cuda_cflags=[
@@ -176,7 +213,8 @@ def _build_ext(ctas: int, dw_repl: int, save: bool, n: int):
 
 
 def _ext_for(x: torch.Tensor, save: bool = True, n: int = 4):
-    return _ext(num_sms(x.device), DW_REPL, save, n)
+    sms = num_sms(x.device)
+    return _ext(sms, DW_REPL, save, n, False, t64_applies(x.numel() // x.shape[-1], save, n))
 
 
 @functools.lru_cache(maxsize=8)
@@ -202,7 +240,7 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     rows = 1
     for s in x.shape[:-1]:
         rows *= s
-    return rows % ROWS == 0
+    return rows % ROWS == 0 or (not torch.is_grad_enabled() and bool(t64_applies(rows, False, wa.shape[0] // 128)))
 
 
 def available(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
@@ -273,7 +311,11 @@ def _fwd_launch(
     config = _select_schedule(args, backward=False, save=save)
     if _is_fake(x, wa):
         return _fwd_launch_fake(*args)
-    return tuple(_ext(config["ctas"], config["dw_repl"], save, wa.shape[0] // 128).transition_fused_fwd(*args))
+    tail = tail_applies(x.shape[0], num_sms(x.device), config["ctas"], save)
+    t64 = t64_applies(x.shape[0], save, wa.shape[0] // 128)
+    if t64:
+        config = {**config, "ctas": num_sms(x.device), "dw_repl": DW_REPL}   # the forward does not read dw_repl: one build per (SMs, n)
+    return tuple(_ext(config["ctas"], config["dw_repl"], save, wa.shape[0] // 128, tail, t64).transition_fused_fwd(*args))
 
 
 def _bwd_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws, fp32_dw=False):

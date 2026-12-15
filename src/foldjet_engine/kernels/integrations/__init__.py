@@ -61,6 +61,7 @@ def prebuild(target, _rows):
         for r in family_rows("outer_product_mean")
     ):
         yield _opm80.ext_x_sm90
+        yield _opm80.ext_x_wgmma  # the H100 wgmma + TMA d_pair 448 epilogue (L a multiple of 32)
     for r in family_rows("outer_product_mean"):
         d, o = _kv(r["dims"]), _kv(r["options"])
         cm, cz = int(d["d_msa"]), int(d["d_pair"])
@@ -131,6 +132,9 @@ def prebuild(target, _rows):
                 f8.add((pwa_train.D, pwa_train.C))  # the opt-in FP8 route (docs/fp8.md, pwa_fp8.forward): ln_vt8 at the 8 x 32 width
             else:
                 natives.update(pwa_train._training_default_shape(s, n) for s in r["depths"] for n in r["lengths"])
+                # the backward and a call outside the native scope ask for ``_k()`` with the scope's value (False outside it): the plain
+                # builds of pair3 / dgv_bwd / pwa_glue3 (their native twins are the ones above)
+                natives.add(False)
                 f8_train = True  # the opt-in FP8 training route (docs/fp8_training.md, pwa_fp8_train: 8 x 32 widths, d_msa 64)
         elif pwa_wide.supported(*shape):
             pair.add(shape[1])

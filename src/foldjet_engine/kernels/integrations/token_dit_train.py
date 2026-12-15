@@ -1188,6 +1188,7 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
     DH = qs.shape[1] // H
     # (L an odd multiple of 64: the 64-row-tile builds of the TF32 core and of attn_dkv, ``sm90.ODD_*_DEFS``; attn_dqb takes any multiple of 64)
     tf32_defs = sm90.tf32_defs(H, DH) + (sm90.ODD_TF32_DEFS if sm90.odd_length(L) else ())
+    rq = sm90.tf32_ragged(L)  # an odd multiple of 64 >= 320: the 128-row-tile ragged builds of the TF32 cores (attn_tf32_rq.cu, same bits)
     dqb_defs = sm90.fwd_defs(H, DH)
     bf_defs = dqb_defs + (sm90.ODD_FWD_DEFS if sm90.odd_length(L) else ())  # attn_fwd / dkv build defines of this layout (none at 16 x 48, 128-multiples)
 
@@ -1205,7 +1206,12 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
         bt, lp, dp = T.train_tf32_bwd_layout90(bias, lse, dd)
         # per-sample dbias buffer + reduce: the TF32 dQ pass with C chunk buffers is bitwise repeatable too, but measured no
         # faster (dQ 2365 us against 1766 + 613 us), so not used here
-        core = sm90._ext("attn_tf32", ("DB_PER_SAMPLE=1", *tf32_defs, *empty_defs))
+        if sm90.tf32_native64(L):
+            core = sm90._ext("attn_tf32_t64", ("DB_PER_SAMPLE=1", *sm90.tf32_defs(H, DH), *empty_defs, *sm90.T64_DEFS))
+        elif rq:
+            core = sm90._ext("attn_tf32_rq", ("DB_PER_SAMPLE=1", *sm90.tf32_defs(H, DH), *empty_defs, "RAGGED_Q=1"))
+        else:
+            core = sm90._ext("attn_tf32", ("DB_PER_SAMPLE=1", *tf32_defs, *empty_defs))
         core.attn_tf32_dqb(qs, dob, k, v, tr(k), bias, lse, dd, kmp, dq, db)
         core.attn_tf32_dkv(qs, dob, tr(qs), tr(dob), k, v, bt, lp, dp, km, dk, dv)
     elif A % 3 == 0:

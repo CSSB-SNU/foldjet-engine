@@ -74,11 +74,11 @@ def _train_step(kern, pair, mask, dy):
 
 
 @needs_h100
-@pytest.mark.parametrize("length", [192, 320])
-@pytest.mark.parametrize("d,bidirectional", [(320, False), (384, False), (384, True), (448, False), (512, False), (512, True)])
+@pytest.mark.parametrize("length", [192, 320, 448])
+@pytest.mark.parametrize("d,bidirectional", [(256, True), (320, False), (384, False), (384, True), (448, False), (512, False), (512, True)])
 def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, monkeypatch):
     """The wave-balanced training kernels (TMA-saving K3, backward K1 of D320 / D448, the D512 fronts) and the odd-length cuBLASLt GEMM
-    selections: y and the input gradient are bit-identical to the plain schedule's, every parameter gradient equal up to the fp32
+    selections (two rounds, and the plane contraction's cuBLASLt index): y and the input gradient are bit-identical to the plain schedule's, every parameter gradient equal up to the fp32
     summation order of the atomic column sums (D448's aux unit is run-to-run nondeterministic already: the two runs of the plain
     schedule differ by the same few bf16 ulps)."""
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_gemm, h100_b200style_ss_saved
@@ -95,6 +95,8 @@ def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, 
         monkeypatch.setattr(h100_b200style, "BALANCE_BWD", on)
         monkeypatch.setattr(h100_b200style_ss_saved, "BALANCE", on)
         monkeypatch.setattr(h100_b200style_gemm, "ODD_SELECTION", on)
+        monkeypatch.setattr(h100_b200style_gemm, "ODD2_SELECTION", on)   # the second GEMM round and the contraction selection
+        monkeypatch.setattr(h100_b200style_gemm, "BMM_SELECTION", on)
         out[tag] = [t.clone() for t in _train_step(kern, pair, mask, dy)]
     assert torch.equal(out["plain"][0], out["balanced"][0])
     exact = 1 if d == 448 else 2  # D448: the input gradient takes the aux unit's atomic sums too
@@ -102,3 +104,79 @@ def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, 
         assert torch.equal(a, b)
     for a, b in zip(out["plain"][exact:], out["balanced"][exact:], strict=True):
         assert (a.float() - b.float()).abs().max() <= 2**-7 * a.float().abs().max()
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [192, 320, 448])
+@pytest.mark.parametrize("kind", ["incoming", "outgoing", "bidirectional"])
+def test_dynamic_ring_k1_is_bit_identical_to_the_static_schedule(kind, length, monkeypatch):
+    """D256 ring K1 whose tiles are claimed from a per-launch counter (``h100_b200style_balance.patch_ring_dyn``): the planes are the same MMAs on
+    the same operands, so the module output equals the static tile loop's bit for bit (one and two directions, masked rows)."""
+    g = torch.Generator(device="cuda").manual_seed(3)
+    from foldjet_engine.measure import config as C
+
+    ref = (
+        BidirectionalTriangleMultiplication(256, p_drop=0.0)
+        if kind == "bidirectional"
+        else TriangleMultiplication(256, outgoing=kind == "outgoing", p_drop=0.0)
+    ).cuda().float()
+    C.randomize(ref, g)
+    ref.set_master_weights()
+    kern = ref.set_backend("cuda").eval()
+    pair = torch.randn(1, length, length, 256, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 9 :] = False
+    out = {}
+    for tag, on in (("static", False), ("dynamic", True)):
+        monkeypatch.setattr(h100_b200style, "DYN_K1", on)
+        monkeypatch.setattr(h100_b200style, "DYN_K1_N", {256: (length,)})
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            assert kern.unsupported(pair, mask) is None
+            out[tag] = kern(pair, mask).clone()
+    assert torch.equal(out["static"], out["dynamic"])
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320])
+@pytest.mark.parametrize("kind", ["incoming", "outgoing"])
+def test_native64_k1_tile_matches_the_ring_route(kind, length, monkeypatch):
+    """The selectable 64-token K1 tile (``h100_b200style.NATIVE64``: one consumer warpgroup per CTA, two CTAs per SM, n64 blocks) against
+    the 128-token ring K1: same operands, planes within a bf16 ulp (the n128 blocks fold the 0.5 into the weights), masked rows included."""
+    g = torch.Generator(device="cuda").manual_seed(5)
+    from foldjet_engine.measure import config as C
+
+    ref = TriangleMultiplication(256, outgoing=kind == "outgoing", p_drop=0.0).cuda().float()
+    C.randomize(ref, g)
+    ref.set_master_weights()
+    kern = ref.set_backend("cuda").eval()
+    pair = torch.randn(1, length, length, 256, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 9 :] = False
+    out = {}
+    for tag, on in (("ring", False), ("native64", True)):
+        monkeypatch.setattr(h100_b200style, "NATIVE64", on)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            out[tag] = kern(pair, mask).clone()
+    a, b = out["ring"].float(), out["native64"].float()
+    assert (a - b).abs().max() <= 2**-6 * a.abs().max()
+
+@pytest.mark.parametrize("length", [64, 192, 320, 448, 576])
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_native_64_token_fronts_match_the_128_token_fronts(bidirectional, length, monkeypatch):
+    """The D512 training fronts with a 64-token tile (``k1sssave_t64.cu``: backward only, the default, and both directions) give y, the input
+    gradient and every parameter gradient bit-identical to the 128-token fronts' (the same MMAs in the same order per output element)."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_ss_saved
+
+    ref, g = _module(512, bidirectional)
+    kern = ref.set_backend("cuda").train()
+    pair = torch.randn(1, length, length, 512, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, length, length, 512, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 7 :] = False
+    out = {}
+    for route in ("0", "bwd", "1"):
+        monkeypatch.setattr(h100_b200style_ss_saved, "NATIVE64", route)
+        out[route] = [t.clone() for t in _train_step(kern, pair, mask, dy)]
+    for route in ("bwd", "1"):
+        for a, b in zip(out["0"], out[route], strict=True):
+            assert torch.equal(a, b), route

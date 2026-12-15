@@ -194,3 +194,10 @@ without an entry runs the decorator default (warned once). The CUDA kernels have
 ## History
 
 The previous, longer note was deleted; see git history (speed-of-light and comparison tables for the wide widths, the open items list).
+
+## 64-token buckets: key contraction picks and the native 64-row gate / out kernel (len64 round 3)
+
+- `kernels/integrations/pwa_lt.py`: from N 512 the contraction `o = w . v` runs through a measured cuBLASLt configuration of algorithm 66 (table `LT_PWA`, key (N, S C)); bit-identical to `torch.bmm`
+  (checked per entry, 4-byte tile counter zeroed per call), 6-26 % faster than the default pick. Unlisted keys run `torch.bmm`.
+- `csrc/pwa_gate64_sm90.cu` (`pwa_gate64`, `pwa_train.GATE64`, default on): the gate / out pass with one tile = 64 rows x two s-pairs at every N % 64 == 0 (no 128-row pair, no tail tile). Bit-identical
+  to `pwa_gateout` / `pwa_gateout_odd` (dropout included); equal at 128-multiples, 5-8 % faster at the odd multiples. `GATE64 = False` selects the two older kernels.

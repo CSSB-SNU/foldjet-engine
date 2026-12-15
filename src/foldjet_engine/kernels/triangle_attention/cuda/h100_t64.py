@@ -111,7 +111,7 @@ def inference(pair, lnw, lnb, w4, wb16, wo16, mask=None, eps=1e-5, trans=False, 
     if flip:
         sbias = pad_bias(hs.flip_bias(sbias, mask))
     shp = (B, L, L, hs.H, D)
-    o = core_h16().triattn_fwd_h16(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, **hs.key_args(mask, L))[0]
+    o = fwd_odd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, **hs.key_args(mask, L))[0]
     fp32 = lambda t: None if t is None else t.float().contiguous()  # noqa: E731
     return m.tri_tail(
         empty.bfloat16(),
@@ -297,4 +297,90 @@ def front3(defs: tuple[str, ...] = (), y16: bool = False):
             "-lineinfo",
         ],
         verbose=False,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def core_w64(defs: tuple[str, ...] = ()):
+    """The inference core with 64 as the native query and key granularity (``triattn_w64_sm90.cu``): sbias [B, H, S, S], nothing padded;
+    ``triattn_fwd_w64(.., bias_transposed, cw)``, cw = consumer warpgroups per CTA."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_w64{tag}_v1",
+        sources=[str(_SRC / "triattn_w64_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def core_o64(defs: tuple[str, ...] = ()):
+    """The inference core for L % 128 == 64 (``triattn_h16_o64_sm90.cu``): the base core's task layout and ring with a 64-key tail sub-pipeline and four-row
+    tail tasks for the last 64 queries; ``triattn_fwd_o64(q, k, v, sbias, scale, want_lse, gate, want_out, key_tiles, key_mask)``, sbias [B, H, L, Lp]."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_o64{tag}_v1",
+        sources=[str(_SRC / "triattn_h16_o64_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def core_n64(defs: tuple[str, ...] = ()):
+    """The inference core with native 64-granular tiles (``triattn_h16_n64_sm90.cu``), any L % 64 == 0: no main part / tail, three-stage per-tile pipeline;
+    ``triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, key_tiles, key_mask)``, sbias [B, H, L, Lp >= L]."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_n64h{tag}_v1",
+        sources=[str(_SRC / "triattn_h16_n64_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+def _core_n64h():
+    """The prebuild plan's loader of the fp16 native-64 inference core (no arguments)."""
+    return core_n64(())
+
+
+#: head dims the native-64 inference core is routed for (32: the d128 module; 16: the compact AF3 heads, d64)
+N64_DH = (32, 16)
+#: the native-64 core serves the odd 64-multiples up to this length per head dim (measured faster than the tail-tile core on 64..960 for dh 32 and dh 16)
+N64_MAXL = {32: 960, 16: 960}
+
+
+def infer_route(length: int, dh: int = 32) -> str:
+    """'n64' or 'tail' for the fp16 inference core at a pair length that is a multiple of 64.  FJE_T64_INFER = auto (default: the native-64 core at the
+    odd 64-multiples up to N64_MAXL, the tail-tile / base core elsewhere) | n64 (native-64 at every multiple of 64) | tail."""
+    mode = os.environ.get("FJE_T64_INFER", "auto")
+    if dh not in N64_DH or mode == "tail":
+        return "tail"
+    if mode == "n64":
+        return "n64"
+    return "n64" if length % 128 == 64 and length <= N64_MAXL[dh] else "tail"
+
+
+def fwd_odd(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, **key_args):
+    """The fp16 inference core call of the 64-granular lengths: ``(out, lse, flags, u)`` of ``triattn_fwd_h16`` / ``triattn_fwd_n64`` per ``infer_route``.
+    q [B, N, S, H, dh]; sbias padded to a key tile (``pad_bias``) or not (the native core reads the first S columns)."""
+    if infer_route(q.shape[2], q.shape[4]) == "n64":
+        return core_n64d().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
+    return core_h16().triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
+
+
+@functools.lru_cache(maxsize=None)
+def core_n64d(defs: tuple[str, ...] = ()):
+    """The two-warpgroup-shared-stage native-64 core (``triattn_h16_n64d_sm90.cu``): 128-query pair tasks (one K | V | ones stage for both warpgroups) and, for
+    an odd number of 64-query blocks, row-split single-block tasks; same entry point as ``core_n64`` (``triattn_fwd_n64``)."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_n64d{tag}_v1",
+        sources=[str(_SRC / "triattn_h16_n64d_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
     )

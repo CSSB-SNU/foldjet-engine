@@ -229,7 +229,10 @@ def _worker_init(arch_list: str) -> None:
     # torch asks the GPU for the arch of a CUDA build that names none (an inline C++ extension with_cuda): there is no GPU
     # here, so name the target (every .cu of the engine passes its own -gencode / -arch, which torch then leaves alone)
     os.environ["TORCH_CUDA_ARCH_LIST"] = arch_list
-    os.environ["MAX_JOBS"] = "1"  # one compiler per worker: the pool is the parallelism
+    # one compiler per worker: the pool is the parallelism. FOLDJET_ENGINE_PREBUILD_MAX_JOBS raises it for a run that has few artifacts
+    # left: a torch extension of several .cu files (layernorm_general_cuda_v4: three, gencodes 80 / 90 / 100) compiles in series under 1
+    # and does not finish in a 10-minute job (MAX_JOBS is not part of the artifact key)
+    os.environ["MAX_JOBS"] = os.environ.get("FOLDJET_ENGINE_PREBUILD_MAX_JOBS", "1")
 
 
 def _build(spec: _nvcc.Spec) -> tuple[str, float, str | None, int]:
