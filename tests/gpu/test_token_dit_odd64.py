@@ -85,3 +85,29 @@ def test_training_odd64_grads_accurate(dtype: str, act: torch.dtype) -> None:
     neighbours = max(errs[128], errs[256])
     for L in (192, 320):
         assert errs[L] <= 2.0 * neighbours + 1e-3, errs
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
+@pytest.mark.parametrize("length", [320, 448])
+@pytest.mark.parametrize("samples", [2, 5])
+def test_training_fp32_ragged_tf32_cores_bitwise(monkeypatch: pytest.MonkeyPatch, length: int, samples: int) -> None:
+    """The fp32 training step at an odd multiple of 64 from 320 on runs the TF32 forward / dQ+dbias / dK+dV cores as 128-row tiles with the
+    half-empty last tile not stored (``attn_tf32_rq.cu``): outputs and every gradient are the bits of the 64-row-tile build."""
+    from foldjet_engine.kernels.augmented_attention import cuda as sm90
+
+    base = _module("float32", 128).train()
+    runs = []
+    for ragged in (False, True):
+        monkeypatch.setattr(sm90, "TF32_RAGGED", ragged)
+        m = copy.deepcopy(base).set_backend("cuda")
+        inp = _inputs(m, length, torch.float32, samples=samples)
+        args = {k: (v.detach().clone().requires_grad_(v.is_floating_point()) if torch.is_tensor(v) else v) for k, v in inp.items()}
+        with torch.autocast("cuda", enabled=False):
+            y = m(**args)
+        g = torch.Generator(device="cuda").manual_seed(2)
+        y.backward(torch.randn(y.shape, device="cuda", dtype=y.dtype, generator=g))
+        grads = [a.grad for a in args.values() if torch.is_tensor(a) and a.grad is not None] + [p.grad for p in m.parameters() if p.grad is not None]
+        runs.append((y.detach(), grads))
+    (y0, g0), (y1, g1) = runs
+    assert torch.equal(y0, y1) and len(g0) == len(g1)
+    assert all(torch.equal(a, b) for a, b in zip(g0, g1, strict=True))

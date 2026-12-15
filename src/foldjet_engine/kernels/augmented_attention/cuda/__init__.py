@@ -247,6 +247,25 @@ def odd_length(L: int) -> bool:
     return L % 128 != 0
 
 
+#: The TF32 training cores (forward, dQ / dbias, dK / dV) at an odd multiple of 64 from this length on take 128-row tiles with the half-empty last
+#: tile not stored (``attn_tf32_rq.cu``, ``RAGGED_Q=1``): the 64-row builds above run one consumer warpgroup per SM in the two backward kernels.
+#: Bitwise the same outputs. ``TF32_RAGGED = False`` takes the 64-row builds everywhere (the A / B reference).
+TF32_RAGGED = True
+TF32_RAGGED_MIN_L = 320
+
+
+def tf32_ragged(L: int) -> bool:
+    """L is an odd multiple of 64 the ragged-tile TF32 training cores serve (``TF32_RAGGED_MIN_L`` and up)."""
+    return TF32_RAGGED and odd_length(L) and L >= TF32_RAGGED_MIN_L
+
+
+def tf32_ext(defs: tuple[str, ...], L: int):
+    """The TF32 core's extension for ``defs`` (``tf32_defs`` / ``tf32_fwd_defs``, plus the caller's own) at length L."""
+    if tf32_ragged(L):
+        return _ext("attn_tf32_rq", (*defs, "RAGGED_Q=1"))
+    return _ext("attn_tf32", defs + (ODD_TF32_DEFS if odd_length(L) else ()))
+
+
 def dq_nwg(L: int) -> tuple[str, ...]:
     """``attn_dq``'s consumer warpgroups (192-row query tiles by default): 128-row tiles where 192 does not divide L, 64-row ones where 128 does not."""
     return () if L % 192 == 0 else ("NWG=2",) if L % 128 == 0 else ("NWG=1",)
@@ -328,7 +347,7 @@ def tf32_forward(q, k, vt, bias, km, A, L, qkvg=None, nh=H, dh=D):
     ``qkvg`` [A L, 3072] og = sigmoid(g) O instead of O (as ``forward``)."""
     o = torch.empty(A * L, nh * dh, device=q.device, dtype=torch.float32)
     lse = torch.empty(A, nh, L, device=q.device, dtype=torch.float32)
-    ext = _ext("attn_tf32", tf32_fwd_defs(nh, dh) + (ODD_TF32_DEFS if odd_length(L) else ()))
+    ext = tf32_ext(tf32_fwd_defs(nh, dh), L)
     if qkvg is not None:
         ext.attn_tf32_fwd_og(q, k, vt, bias, km, qkvg, o, lse)
     else:
@@ -343,7 +362,7 @@ def tf32_backward(qs, k, v, dob, qt, kt, dot, bias_p, bias_tp, lse, dd, lse_p, d
     natural / permuted additive key masks (or None). Returns dQ (for the unscaled q), dK, dV [A L, 768] fp32 and dbias
     [16, L, L] fp32 with its key columns still permuted (``key_perm`` order). ``dpack`` [A L, >= 3 nh dh]: dQ, dK, dV are written into its first three column blocks
     (and returned as views of it) instead of three fresh tensors."""
-    ext = _ext("attn_tf32", tf32_defs(nh, dh) + (ODD_TF32_DEFS if odd_length(L) else ()))
+    ext = tf32_ext(tf32_defs(nh, dh), L)
     n = nh * dh
     if dpack is None:
         dq, dk, dv = (torch.empty_like(qs) for _ in range(3))
@@ -542,13 +561,16 @@ def prebuild(target, rows):
         for nh, dh in layouts(_ATTN_TF32_FWD, "f32"):
             ext("attn_tf32", tf32_fwd_defs(nh, dh))  # tf32_forward / tf32_gated_inference
             ext("attn_tf32", (*tf32_fwd_defs(nh, dh), *ODD_TF32_DEFS))  # the odd multiples of 64
+            ext("attn_tf32_rq", (*tf32_fwd_defs(nh, dh), "RAGGED_Q=1"))  # the odd multiples of 64 from TF32_RAGGED_MIN_L: 128-row tiles, ragged last
         for nh, dh in layouts(_ATTN_TF32_BWD, "f32"):
             td = tf32_defs(nh, dh)
             ext("attn_tf32", td)  # tf32_backward
             ext("attn_tf32", (*td, *ODD_TF32_DEFS))
+            ext("attn_tf32_rq", (*td, "RAGGED_Q=1"))
             for e in empty:
                 ext("attn_tf32", ("DB_PER_SAMPLE=1", *td, *e))
                 ext("attn_tf32", ("DB_PER_SAMPLE=1", *td, *ODD_TF32_DEFS, *e))
+                ext("attn_tf32_rq", ("DB_PER_SAMPLE=1", *td, *e, "RAGGED_Q=1"))
         # Pairformer AttentionPairBias (integrations/attention_pair_bias_b200): the (heads, d_single) of its rows, eval -> inference
         # core, train -> training forward / backward
         modes: dict[tuple[int, int], set[str]] = {}
