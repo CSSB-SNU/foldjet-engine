@@ -131,24 +131,26 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
 
   if (wg == 0) {
     reg_dealloc<40>();
-    if (tid == 0) {
-      prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap);
-      if (ntasks > nfull) { prefetch_map(&kmapt); prefetch_map(&vmapt); }
+    if (tid < KRT) {                                       // lane r of the producer warp loads pair rows r, r + 4 (lane 0 also the bias tile and the byte counts)
+      if (tid == 0) {
+        prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap);
+        if (ntasks > nfull) { prefetch_map(&kmapt); prefetch_map(&vmapt); }
+      }
       int lt = 0, st = 0, ph = 0;
       auto prod = [&](auto TLc, int lt, int b, int h, int kt, int g) {
         constexpr bool tl = decltype(TLc)::value;
         constexpr int KRA = tl ? KRT : KR;                 // pair rows resident in the task
         wait(kve, (lt & 1) ^ 1);
-        expect_tx(kvf, KR * 2 * KT * 2);
-        for (int r = 0; r < KRA; ++r) {
+        if (tid == 0) expect_tx(kvf, KR * 2 * KT * 2);
+        for (int r = tid; r < KRA; r += KRT) {
           load_2d(tl ? &kmapt : &kmap, sK(r, tl), kvf, h * D, row0(b, g * KRA + r) + (tl ? kt : kt * BK));
           load_2d(tl ? &vmapt : &vmap, sV(r, tl), kvf, h * D, row0(b, g * KRA + r) + (tl ? kt : kt * BK));
         }
         for (int s = 0; s < QS; ++s) {
           wait(se(st), ph ^ 1);
-          expect_tx(sf(st), tl ? STGT : STGN);
-          for (int hh = 0; hh < (tl ? 1 : 2); ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), (tl ? kt : kt * BK) + hh * 64, (b * H + h) * S + s * BQ);
-          for (int r = 0; r < KRA; ++r) {
+          if (tid == 0) expect_tx(sf(st), tl ? STGT : STGN);
+          if (tid == 0) for (int hh = 0; hh < (tl ? 1 : 2); ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), (tl ? kt : kt * BK) + hh * 64, (b * H + h) * S + s * BQ);
+          for (int r = tid; r < KRA; r += KRT) {
             const int n = min(g * KRA + r, N - 1), rw = row0(b, n) + s * BQ;
             load_2d(&qmap, sQr(st, r, tl), sf(st), h * D, rw);
             load_2d(&dmap, sDr(st, r, tl), sf(st), h * D, rw);

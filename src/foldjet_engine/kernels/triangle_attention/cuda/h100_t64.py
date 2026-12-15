@@ -148,13 +148,14 @@ def front_bias(qkvb, mask, B, L, H, bias_col, scale, pad=True):
 
 
 @functools.lru_cache(maxsize=None)
-def _core_native():
+def _core_native(defs: tuple[str, ...] = ()):
     """The native-64 bf16 training forward core (``triattn_n64_sm90.cu``): every tile 64 queries x 64 keys, no tail; sbias [B, H, S, Sp]."""
     ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name="triattn_h100_core_n64_v1",
+        name=f"triattn_h100_core_n64{tag}_v1",
         sources=[str(_SRC / "triattn_n64_sm90.cu")],
-        extra_cuda_cflags=[*_flags()],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
 

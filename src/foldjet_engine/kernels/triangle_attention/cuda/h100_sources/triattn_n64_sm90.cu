@@ -80,6 +80,9 @@ using namespace sm90;
 #ifndef TA_DYN
 #define TA_DYN 1         // forward: dynamic task schedule (a global counter; the static round robin lets long launches drift apart)
 #endif
+#ifndef N64_BN
+#define N64_BN 64        // key step: 64 (every step a 64-key tile) or 128 (two 64-key tiles a step; the last step of an odd tile count is one tile: its dead half is skipped in the exponentials / PV)
+#endif
 namespace {
 #ifndef T64_SKIPK
 #define T64_SKIPK 0       // the 64-key tail tile: 1 = exponentials / PV of its live half only (measured 1-9 % slower than computing the dead half, whose bias is -inf: p = 0, bit-identical)
@@ -87,7 +90,7 @@ namespace {
 #ifndef T64_SKIPQ
 #define T64_SKIPQ 0       // a warpgroup of the tail query tile with every query past S: 1 = bookkeeping only (measured 0-5 % slower than running it on the rows past S, which are never stored)
 #endif
-constexpr int D = 32, BM = 64, BN = 64, RW = 2, RT = 4, NKVW = 4, NKV = 2 * NKVW, NB = TA_NB;   // RW rows per warpgroup, RT per task; NKVW K | V stages per warpgroup ring
+constexpr int D = 32, BM = 64, BN = N64_BN, RW = 2, RT = 4, NKVW = (N64_BN == 128 ? 3 : 4), NKV = 2 * NKVW, NB = TA_NB;   // RW rows per warpgroup, RT per task; NKVW K | V stages per warpgroup ring
 constexpr int QT = BM * D;                                 // Q tile [128 q][32], 64B swizzle (8 KiB)
 constexpr int KVT = BN * D;                                // K or V tile [128 k][32], 64B swizzle (8 KiB)
 constexpr int STG = 3 * KVT;                               // a K | V stage: K, V, ones (24 KiB)
@@ -141,7 +144,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   const bool LISTM = !SPEC && FIX != nullptr;
   const int nt = LISTM ? *reinterpret_cast<volatile int*>(FIX) : ntasks;
   if (LISTM && blockIdx.x == 0 && threadIdx.x == 0 && nt > 0) atomicAdd(FLAGS + 1, nt);     // telemetry: tasks the exact launch recomputed
-  const int QTILES = S / BM, NK = S / BN, NG = (N + RT - 1) / RT;
+  const int QTILES = S / BM, NK = (S + BN - 1) / BN, NG = (N + RT - 1) / RT;
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
   // shared layout: bias ring [NB][BT] | Q [R][QT] | K | V ring [NKV][K | V | ones] | barriers
@@ -200,7 +203,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
                          :: "r"(sB + bs * BTB), "l"(src), "r"((uint32_t)BTB), "r"(bfu(bs)) : "memory");
           }
 #else
-          load_2d(&bmap, sB + bs * BT * 2, bfu(bs), j * BN, (b * H + h) * S + qt * BM);
+          for (int hh = 0; hh < BN / 64; ++hh) load_2d(&bmap, sB + (bs * BT + hh * BM * 64) * 2, bfu(bs), j * BN + hh * 64, (b * H + h) * S + qt * BM);
 #endif
           if (++bs == NB) { bs = 0; bph ^= 1; }
           for (int r = 0; r < RT; ++r) {                    // pair row r goes to the ring of warpgroup r / 2
@@ -246,10 +249,10 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
                                                        // increment test of the speculative offset)
   bool hp = false, tl_cur = false;                  // len64: the pending PV's / X's tile is a 64-key tail tile
   bool qv0 = true, qv1 = true;                      // len64: this lane's two query rows (+0, +8) are < S
-  auto tailhalf = [&](int j) { return T64_SKIPK && (S & 127) != 0 && j == NK - 1; };
+  auto tailhalf = [&](int j) { return BN == 128 && (S & 127) != 0 && j == NK - 1; };
   int ovf = 0;                                      // this task: a tile the speculative offset could not absorb
-  float s[32];                                      // the score accumulator, then the sub-step's probabilities (fp32)
-  uint32_t p[16];                                   // the previous sub-step's P (bf16 pairs): the A fragment of its PV GEMM
+  float s[BN / 2];                                      // the score accumulator, then the sub-step's probabilities (fp32)
+  uint32_t p[BN / 4];                                   // the previous sub-step's P (bf16 pairs): the A fragment of its PV GEMM
   // G phase of (tile j, row r): bias fragment -> s, S += Q_r K^T issued and committed
   auto G = [&](int j, int r) {
     TRACE(0);
@@ -267,9 +270,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
 #else
     const uint32_t btile = blane + bs * BT * 2;
 #pragma unroll
-    for (int i2 = 0; i2 < 4; ++i2) {
+    for (int i2 = 0; i2 < BN / 16; ++i2) {
       uint32_t r4[4];
-      ldsm_x4(btile + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
+      ldsm_x4(btile + (i2 >> 2) * BM * 128 + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
       // r4 = (row g, block 2 i2), (row g + 8, block 2 i2), (row g, block 2 i2 + 1), (row g + 8, block 2 i2 + 1)
       const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
       s[8 * i2 + 0] = a0.x; s[8 * i2 + 1] = a0.y; s[8 * i2 + 2] = a1.x; s[8 * i2 + 3] = a1.y;
@@ -284,17 +287,22 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
       if (++bs == NB) { bs = 0; bph ^= 1; }
     }
     TRACE(1);
-    const int gslot = w * NKVW + (gcnt & (NKVW - 1));
+    const int gslot = w * NKVW + gcnt % NKVW;
     wait(kvf(gslot), (gcnt / NKVW) & 1);
     TRACE(2);
     wg_fence();
 #if TA_DOFF
-    mma_rs_n64<0>(s, qa[r][0], desc_off(kd0, gslot * STG * 2), 1u);
-    mma_rs_n64<0>(s, qa[r][1], desc_off(kd0, gslot * STG * 2 + 32), 1u);
+    if constexpr (BN == 128) {
+      mma_rs_n128<0>(s, qa[r][0], desc_off(kd0, gslot * STG * 2), 1u);
+      mma_rs_n128<0>(s, qa[r][1], desc_off(kd0, gslot * STG * 2 + 32), 1u);
+    } else {
+      mma_rs_n64<0>(s, qa[r][0], desc_off(kd0, gslot * STG * 2), 1u);
+      mma_rs_n64<0>(s, qa[r][1], desc_off(kd0, gslot * STG * 2 + 32), 1u);
+    }
 #else
     const uint32_t kaddr = sKV + gslot * STG * 2;
     mma_rs_n64<0>(s, qa[r][0], desc_k64(kaddr), 1u);
-    mma_rs_n64<0>(s, qa[r][1], desc_k64(kaddr + 32), 1u);
+    mma_rs_n64<0>(s, qa[r][1], desc_k64(kaddr + 32), 1u);   // (TA_DOFF 0: 64-key steps only)
 #endif
     wg_commit();
     ++gcnt;
@@ -302,7 +310,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   };
   // PV of the previous sub-step (row r, stage xst): [O_r | l_r] += P [V | 1], issued and committed
   auto PV = [&](int r, int kend = BN / 16) {
-    const int xslot = w * NKVW + (xcnt & (NKVW - 1));
+    const int xslot = w * NKVW + xcnt % NKVW;
     const uint32_t vaddr = sKV + (xslot * STG + KVT) * 2;
 #pragma unroll
     for (int kk = 0; kk < kend; ++kk) {
@@ -318,7 +326,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   // after a wait that retired the PV of stage xst: release it
   auto release = [&]() {
     __syncwarp();
-    if (lane == 0) arrive(kve(w * NKVW + (xcnt & (NKVW - 1))));
+    if (lane == 0) arrive(kve(w * NKVW + xcnt % NKVW));
     ++xcnt;
   };
   // X phase of (tile j, row r) on s (its QK^T retired): the row offset and the exponentials, in place.  The offset is the running
@@ -333,7 +341,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     {
     float m0 = fmaxf(s[0], s[1]), m1 = fmaxf(s[2], s[3]);
 #pragma unroll
-    for (int i = 1; i < 8; ++i) { m0 = fmaxf(m0, fmaxf(s[4 * i], s[4 * i + 1])); m1 = fmaxf(m1, fmaxf(s[4 * i + 2], s[4 * i + 3])); }
+    for (int i = 1; i < BN / 8; ++i) { m0 = fmaxf(m0, fmaxf(s[4 * i], s[4 * i + 1])); m1 = fmaxf(m1, fmaxf(s[4 * i + 2], s[4 * i + 3])); }
     m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
     m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
     m0 *= scl; m1 *= scl;                         // -inf when the tile's 128 keys are all masked
@@ -348,8 +356,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     }
     const float nm0 = m[r][0] > -INFINITY ? -m[r][0] : 0.f, nm1 = m[r][1] > -INFINITY ? -m[r][1] : 0.f;   // all keys masked so far: -inf - -inf would be NaN
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      if (tl_cur && i >= 8) break;              // len64: the dead half of a 64-key tail tile (bias -inf there: p = 0, unread by the PV)
+    for (int i = 0; i < BN / 8; ++i) {
+      if (tl_cur && i >= BN / 16) break;              // len64: the dead half of a 64-key tail tile (bias -inf there: p = 0, unread by the PV)
 #pragma unroll
       for (int e = 0; e < 4; ++e) {             // TA_POLY of every 16 exponentials on the FMA pipe
         const float xx = fmaf(s[4 * i + e], scl, e < 2 ? nm0 : nm1);
@@ -361,7 +369,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   auto pack = [&]() {
     hp = tl_cur;                                // the tile whose probabilities these are
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { p[2 * i] = PACKP(s[4 * i], s[4 * i + 1]); p[2 * i + 1] = PACKP(s[4 * i + 2], s[4 * i + 3]); }
+    for (int i = 0; i < BN / 8; ++i) { p[2 * i] = PACKP(s[4 * i], s[4 * i + 1]); p[2 * i + 1] = PACKP(s[4 * i + 2], s[4 * i + 3]); }
     TRACE(7);
     ++xs;
   };
@@ -394,7 +402,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     named_sync(1 + w, 256);
 #endif
     G(j, r);
-    PV(1 - r);
+    PV(1 - r, hp ? BN / 32 : BN / 16);
 #if TA_PP
     if (!(w == 1 && left == 1)) named_arrive(2 - w, 256);
     --left;
@@ -465,7 +473,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
       step(j, 1);
       if (j + 1 < NK) step(j + 1, 0);
     }
-    PV(1);                             // the last sub-step's PV
+    PV(1, hp ? BN / 32 : BN / 16);                             // the last sub-step's PV
     wg_wait<0>();
     fence_regs(o[0]); fence_regs(o[1]);
     if (SPEC) check(1);
@@ -588,7 +596,9 @@ std::vector<torch::Tensor> triattn_fwd(torch::Tensor q, torch::Tensor k, torch::
   const uint64_t rows = (uint64_t)(B * N * S);
   auto m2 = [&](const torch::Tensor& t, const char* what) {
     return make_map<2>(t.data_ptr(), {(uint64_t)(H * D), rows}, {(uint64_t)ld}, {32, 64}, CU_TENSOR_MAP_SWIZZLE_64B, what); };
-  CUtensorMap qm = m2(q, "q"), km = m2(k, "k"), vm = m2(v, "v");
+  auto m2kv = [&](const torch::Tensor& t, const char* what) {
+    return make_map<2>(t.data_ptr(), {(uint64_t)(H * D), rows}, {(uint64_t)ld}, {32, BN}, CU_TENSOR_MAP_SWIZZLE_64B, what); };
+  CUtensorMap qm = m2(q, "q"), km = m2kv(k, "k"), vm = m2kv(v, "v");
   CUtensorMap bm = make_map<2>(sbias.data_ptr(), {(uint64_t)Sp, (uint64_t)(B * H * S)}, {(uint64_t)Sp}, {64, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "sbias");
   auto fb = torch::empty({TA_FB ? (long)B * H * S * S : 0}, q.options().dtype(torch::kFloat32));   // TA_FB: the staged bias (stage_bias)
   const bool has_gate = gate.has_value();
