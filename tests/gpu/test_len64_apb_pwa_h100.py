@@ -77,3 +77,25 @@ def test_pwa_odd_64_matches_pytorch(length: int, train: bool, d_msa: int, d_pair
     b, gb = _run(m, inp, "pytorch", train)
     assert torch.isfinite(a.float()).all() and _rel(a, b) < 0.02
     assert len(ga) == len(gb) and all(_rel(x, y) < 0.08 for x, y in zip(ga, gb, strict=True))
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [320, 448])
+@pytest.mark.parametrize("depth", [4, 260])
+def test_pwa_fwd3_cluster2_is_bit_identical_at_odd_64(length: int, depth: int) -> None:
+    """the cluster-multicast instantiation the odd 64-multiples run (two CTAs share the W chunk of one i-pair): same output and o"""
+    from foldjet_engine.kernels.integrations import pwa_train as P
+
+    assert P._fwd3_cs(length, depth) == 2 and P._fwd3_cs(256, depth) == 1 and P._fwd3_cs(192, depth) == 1
+    g = torch.Generator(device="cuda").manual_seed(0)
+
+    def r(*shape):
+        return (torch.randn(*shape, device="cuda", generator=g) * 0.5).bfloat16()
+
+    w16 = torch.softmax(torch.randn(8, length, length, device="cuda", generator=g), -1).bfloat16()
+    v, y, wg, wo, m = r(8, length, depth * 32), r(depth, length, 64), r(256, 64), r(64, 256), r(depth, length, 64)
+    dm = (torch.rand(length, 64, device="cuda", generator=g) > 0.2).bfloat16()
+    f3 = P._k()["fwd3"]
+    one = f3.pwa_fwd3(w16, v, y, wg, wo, m, True, 1, 3, 1, 0, dm, 1.25)
+    two = f3.pwa_fwd3(w16, v, y, wg, wo, m, True, 1, 3, 2, 0, dm, 1.25)
+    assert all(torch.equal(a, b) for a, b in zip(one, two, strict=True))
