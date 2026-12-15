@@ -104,3 +104,26 @@ def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, 
         assert torch.equal(a, b)
     for a, b in zip(out["plain"][exact:], out["balanced"][exact:], strict=True):
         assert (a.float() - b.float()).abs().max() <= 2**-7 * a.float().abs().max()
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320, 448, 576])
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_native_64_token_fronts_match_the_128_token_fronts(bidirectional, length, monkeypatch):
+    """The D512 training fronts with a 64-token tile (``k1sssave_t64.cu``: backward only, the default, and both directions) give y, the input
+    gradient and every parameter gradient bit-identical to the 128-token fronts' (the same MMAs in the same order per output element)."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_ss_saved
+
+    ref, g = _module(512, bidirectional)
+    kern = ref.set_backend("cuda").train()
+    pair = torch.randn(1, length, length, 512, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, length, length, 512, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 7 :] = False
+    out = {}
+    for route in ("0", "bwd", "1"):
+        monkeypatch.setattr(h100_b200style_ss_saved, "NATIVE64", route)
+        out[route] = [t.clone() for t in _train_step(kern, pair, mask, dy)]
+    for route in ("bwd", "1"):
+        for a, b in zip(out["0"], out[route], strict=True):
+            assert torch.equal(a, b), route

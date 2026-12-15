@@ -119,6 +119,7 @@ def _h100(cells):
         h100_b200style_ss,
         h100_b200style_ss_regtune,
         h100_b200style_ss_saved,
+        h100_b200style_ss_t64,
         h100_b200style_static,
         h100_b200style_tmasave,
         h100_d64_b200gate,
@@ -221,6 +222,7 @@ def _h100(cells):
             if tr:
                 for backward in (False, True):
                     yield _call(h100_b200style_ss_saved._kernel, d, h, backward, h100_b200style_ss_saved._config(d, backward))
+                    yield _call(h100_b200style_ss_t64._kernel, d, h, backward, h100_b200style_ss_t64._config(d, backward))
                 yield _call(h100_b200style_ss._kernel, d, h, True, h100_b200style_ss._config(d, True))
         cfg = BS._output_config(d)
         if ev:
