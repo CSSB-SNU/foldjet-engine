@@ -1206,7 +1206,9 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
         bt, lp, dp = T.train_tf32_bwd_layout90(bias, lse, dd)
         # per-sample dbias buffer + reduce: the TF32 dQ pass with C chunk buffers is bitwise repeatable too, but measured no
         # faster (dQ 2365 us against 1766 + 613 us), so not used here
-        if rq:
+        if sm90.tf32_native64(L):
+            core = sm90._ext("attn_tf32_t64", ("DB_PER_SAMPLE=1", *sm90.tf32_defs(H, DH), *empty_defs, *sm90.T64_DEFS))
+        elif rq:
             core = sm90._ext("attn_tf32_rq", ("DB_PER_SAMPLE=1", *sm90.tf32_defs(H, DH), *empty_defs, "RAGGED_Q=1"))
         else:
             core = sm90._ext("attn_tf32", ("DB_PER_SAMPLE=1", *tf32_defs, *empty_defs))

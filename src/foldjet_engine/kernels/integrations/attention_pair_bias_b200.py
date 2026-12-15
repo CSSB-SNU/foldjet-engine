@@ -2411,7 +2411,7 @@ def backward32(
                     t.record_stream(s_d)
                 for t in (dO, dot, dd_p):
                     t.record_stream(s_d)
-            dq, dk, dv, db_p = _sm90().tf32_backward(
+            dq, _dk, _dv, db_p = _sm90().tf32_backward(
                 qs,
                 k,
                 v,

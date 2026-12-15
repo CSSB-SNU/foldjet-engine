@@ -252,15 +252,26 @@ def odd_length(L: int) -> bool:
 #: Bitwise the same outputs. ``TF32_RAGGED = False`` takes the 64-row builds everywhere (the A / B reference).
 TF32_RAGGED = True
 TF32_RAGGED_MIN_L = 320
+#: The native-64 TF32 cores (``attn_tf32_t64.cu``: 64-row / 64-key tiles by design at every multiple of 64, backward kernels two CTAs per SM).
+#: ``TF32_ROUTE``: "auto" -- the 128-row build at the 128-multiples, ragged / 64-row builds at the odd ones (above); "t64" -- the native-64 build at every
+#: multiple of 64; "128" -- the 128-row build at the 128-multiples, the 64-row build (``ODD_TF32_DEFS``) at the odd ones (the pre-ragged route).
+TF32_ROUTE = "auto"
+T64_DEFS: tuple[str, ...] = ()  # build overrides of attn_tf32_t64.cu (BSTAGES=, MINB_DKV=, MINB_DQB=, BLKSM=)
+
+
+def tf32_native64(L: int) -> bool:
+    return TF32_ROUTE == "t64"
 
 
 def tf32_ragged(L: int) -> bool:
     """L is an odd multiple of 64 the ragged-tile TF32 training cores serve (``TF32_RAGGED_MIN_L`` and up)."""
-    return TF32_RAGGED and odd_length(L) and L >= TF32_RAGGED_MIN_L
+    return TF32_ROUTE == "auto" and TF32_RAGGED and odd_length(L) and L >= TF32_RAGGED_MIN_L
 
 
 def tf32_ext(defs: tuple[str, ...], L: int):
     """The TF32 core's extension for ``defs`` (``tf32_defs`` / ``tf32_fwd_defs``, plus the caller's own) at length L."""
+    if tf32_native64(L):
+        return _ext("attn_tf32_t64", (*defs, *T64_DEFS))
     if tf32_ragged(L):
         return _ext("attn_tf32_rq", (*defs, "RAGGED_Q=1"))
     return _ext("attn_tf32", defs + (ODD_TF32_DEFS if odd_length(L) else ()))
@@ -569,15 +580,18 @@ def prebuild(target, rows):
             ext("attn_tf32", tf32_fwd_defs(nh, dh))  # tf32_forward / tf32_gated_inference
             ext("attn_tf32", (*tf32_fwd_defs(nh, dh), *ODD_TF32_DEFS))  # the odd multiples of 64
             ext("attn_tf32_rq", (*tf32_fwd_defs(nh, dh), "RAGGED_Q=1"))  # the odd multiples of 64 from TF32_RAGGED_MIN_L: 128-row tiles, ragged last
+            ext("attn_tf32_t64", (*tf32_fwd_defs(nh, dh), *T64_DEFS))  # native 64 (TF32_ROUTE "t64")
         for nh, dh in layouts(_ATTN_TF32_BWD, "f32"):
             td = tf32_defs(nh, dh)
             ext("attn_tf32", td)  # tf32_backward
             ext("attn_tf32", (*td, *ODD_TF32_DEFS))
             ext("attn_tf32_rq", (*td, "RAGGED_Q=1"))
+            ext("attn_tf32_t64", (*td, *T64_DEFS))
             for e in empty:
                 ext("attn_tf32", ("DB_PER_SAMPLE=1", *td, *e))
                 ext("attn_tf32", ("DB_PER_SAMPLE=1", *td, *ODD_TF32_DEFS, *e))
                 ext("attn_tf32_rq", ("DB_PER_SAMPLE=1", *td, *e, "RAGGED_Q=1"))
+                ext("attn_tf32_t64", ("DB_PER_SAMPLE=1", *td, *e, *T64_DEFS))
         # Pairformer AttentionPairBias (integrations/attention_pair_bias_b200): the (heads, d_single) of its rows, eval -> inference
         # core, train -> training forward / backward
         modes: dict[tuple[int, int], set[str]] = {}
