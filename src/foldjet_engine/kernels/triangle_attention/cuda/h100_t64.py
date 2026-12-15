@@ -160,13 +160,27 @@ def _core_native(defs: tuple[str, ...] = ()):
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _core_n64d():
+    """The pair-kind native-64 forward (``triattn_n64d_sm90.cu``): both warpgroups share one K / V ring; every tile 64 x 64, no dead half."""
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_h100_core_n64d_v1",
+        sources=[str(_SRC / "triattn_n64d_sm90.cu")],
+        extra_cuda_cflags=_flags(),
+        verbose=True,
+    )
+
+
 def _core_native128():
     """The native-64 forward with 128-key steps (a 64-key last step when the 64-tile count is odd)."""
     return _core_native(("N64_BN=128",))
 
 
 def core_fwd(length: int | None = None):
-    return _core_native128() if native("FWD", length) else _core_bf16()
+    if not native("FWD", length):
+        return _core_bf16()
+    return {"n64d": _core_n64d, "n64": _core_native}.get(os.environ.get("FJE_T64_FWDCORE", ""), _core_native128)()
 
 
 @functools.lru_cache(maxsize=None)
