@@ -26,6 +26,9 @@ from foldjet_engine.kernels.trimul_inproj.cuda import _h100_infer_kernel as K
 PORT_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3", "1") != "0"
 #: below this length the fold launch (2 us) eats the K3 gain (D128 L128: 1.007 of the packaged route, L160: 0.977)
 PORT_K3_MIN_LENGTH = 160
+#: Wave-balanced K1 schedule of the packaged units (h100_b200style_balance; FOLDJET_ENGINE_TRIMUL_UNIT_BALANCE=0 switches it off): bit-identical planes.
+BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_UNIT_BALANCE", "1") != "0"
+BALANCE_K3 = BALANCE and os.environ.get("FOLDJET_ENGINE_TRIMUL_UNIT_BALANCE_K3", "1") != "0"
 #: K1 tiles (BI, BJ, NSLOT, SKCH) with a save-statistics l2 instantiation in the (128, 256) unit (tmn_sm90_unit.cuh)
 # (D64: no gain, the port K3 equals the packaged K3 there and the fold launch costs 4 % at L128-192)
 _STATS_TILES = {128: {(3, 64, 8, 2), (6, 32, 8, 2), (2, 64, 8, 2), (1, 128, 8, 2), (2, 64, 4, 2)}}
@@ -60,31 +63,43 @@ class _Kernels(K.Kernels):
     def has_unit(self, cz, ch):
         return ("sm_90a", cz, ch, "b") in K.TILE_TABLE
 
+    def bal_unit(self, cz, ch):
+        """The unit built from the wave-balanced header directory (h100_b200style_balance.unit_headers): the same kernels, whose K1 takes the
+        balanced tile schedule when its K1Params carry bal_s != 0."""
+        key = ("bal", cz, ch)
+        if key not in self._units:
+            from . import h100_b200style_balance as B
+
+            self._units[key] = self._build_unit(cz, ch, B.unit_headers(), "inference_bal_%d_%d")
+        return self._units[key]
+
     def unit(self, cz, ch):
         if (cz, ch) not in self._units:
-            inc = T.SOURCES / "inference"
-            defs = json.loads((inc / "defines.json").read_text())
-            if self.native_residual:
-                defs["TMN_K3W_NATIVE_RESIDUAL"] = 1
-            source = '#include "tmn_kernels.cuh"\n#define TMN_CZ %d\n#define TMN_CH %d\n#include "tmn_sm90_unit.cuh"\n' % (cz, ch)
-            flags = [
-                "-std=c++17",
-                "--expt-relaxed-constexpr",
-                "-O3",
-                "-arch=sm_90a",
-                "--cubin",
-                "-lineinfo",
-                "-I" + str(inc),
-                "-I" + str(T.ANTHROPIC_V5),
-            ] + ["-D%s=%s" % kv for kv in defs.items()]
-            path = T.compile_text(source, flags)
-            u = T.load_unit(str(path), "inference_%d_%d" % (cz, ch))
-            u.entry = {
-                "flags": flags,
-                "kernels": {n: {} for n in K.serve_names("sm_90a", cz, ch, "b")},
-            }
-            self._units[cz, ch] = u
+            self._units[cz, ch] = self._build_unit(cz, ch, T.SOURCES / "inference", "inference_%d_%d")
         return self._units[cz, ch]
+
+    def _build_unit(self, cz, ch, inc, label):
+        defs = json.loads((T.SOURCES / "inference" / "defines.json").read_text())
+        if self.native_residual:
+            defs["TMN_K3W_NATIVE_RESIDUAL"] = 1
+        source = '#include "tmn_kernels.cuh"\n#define TMN_CZ %d\n#define TMN_CH %d\n#include "tmn_sm90_unit.cuh"\n' % (cz, ch)
+        flags = [
+            "-std=c++17",
+            "--expt-relaxed-constexpr",
+            "-O3",
+            "-arch=sm_90a",
+            "--cubin",
+            "-lineinfo",
+            "-I" + str(inc),
+            "-I" + str(T.ANTHROPIC_V5),
+        ] + ["-D%s=%s" % kv for kv in defs.items()]
+        path = T.compile_text(source, flags)
+        u = T.load_unit(str(path), label % (cz, ch))
+        u.entry = {
+            "flags": flags,
+            "kernels": {n: {} for n in K.serve_names("sm_90a", cz, ch, "b")},
+        }
+        return u
 
 
 @T.device_cache
@@ -261,6 +276,7 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             token_mask=mask is not None and mask.ndim == 1,
             stats=xs,
             rows=None if bsz == 1 else rows,  # one sample: N rows, planes padded to Np
+            bal=BALANCE,
         )
         # [c, B N, N] -> [c B, N, N]: the samples join the channel planes in cuBLAS's batch dim (a view; B = 1 is the same shape as before)
         fold = lambda t: t.view(-1, npad, npad)
@@ -296,5 +312,6 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             eps=eps,
             cache=cache,
             rows=None if bsz == 1 else rows,
+            bal=BALANCE_K3,
         )
         return out.unsqueeze(0) if bsz == 1 else out.view(x.shape)

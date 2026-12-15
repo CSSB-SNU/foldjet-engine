@@ -167,3 +167,110 @@ def patch_k3(source):
     source = _sub(source, "      if (cb == 0) {\n        float* r = red", "      if (cb == cb0) {\n        float* r = red")
     assert "#if ROWPAD\n        const int c0 = 2 * tile" in source
     return source
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ packaged units
+_UNIT_NAMES = ("tmn_kernels.cuh", "tmn_k3_wide.cuh", "tmn_sm90_unit.cuh", "common/tmn_math.cuh")
+
+
+@lru_cache(None)
+def unit_headers():
+    """The packaged unit's header directory (``h100_sources/inference``) with the balanced K1 schedule in ``tmn_kernels.cuh``: a source
+    directory of its own, put before the original on the include path of a balanced unit build (``tmn_k3_wide.cuh`` and the unit list
+    include the patched file from beside themselves). A balanced K1 launch is the same kernel as the packaged one; with ``bal_s = 0`` it is
+    the old schedule."""
+    import hashlib
+
+    inc = T.SOURCES / "inference"
+    texts = {name: T.read_header(inc / name) for name in _UNIT_NAMES}
+    texts["tmn_kernels.cuh"] = patch_unit_k3(patch(texts["tmn_kernels.cuh"]))
+    digest = hashlib.sha256(b"".join(t.encode() for t in texts.values())).hexdigest()[:16]
+    dest = T.cache_dir() / ("tmn_unit_balance_" + digest)
+    for name, text in texts.items():
+        T.publish_header(dest / name, text)
+    return dest
+
+
+_K3U_UNIT = r"""
+// ---- wave-balanced schedule (packaged K3): unit it of this CTA = (token tile, first block pair, end block pair)
+struct K3Unit { int tile, p0, p1; };
+TMN_DEVI K3Unit k3_unit(const K3Params& p, int it, int npairs) {
+  if (p.bal_s == 0 || it < p.bal_full) return K3Unit{(int)blockIdx.x + it * (int)gridDim.x, 0, npairs};
+  const int s = p.bal_s, u = (int)blockIdx.x, q = npairs / s, r = npairs % s, part = u % s;
+  const int p0 = part * q + (part < r ? part : r);
+  return K3Unit{p.bal_full * (int)gridDim.x + u / s, p0, p0 + q + (part < r ? 1 : 0)};
+}
+"""
+
+_K3U_LOAD = """\
+              if (which == 0) {
+                mbar_arrive_expect_tx(barW_full + s, G::SLOTP);
+#pragma unroll
+                for (int kc = 0; kc < NKP; ++kc) tma_load_2d(sW + G::slot_off(s) + kc * 4096, &p.tm_wo, barW_full + s, kc * 64, BN * b);
+              } else {
+                mbar_arrive_expect_tx(barW_full + s, G::SLOTG);
+#pragma unroll
+                for (int kc = 0; kc < NKG; ++kc) tma_load_2d(sW + G::slot_off(s) + kc * 4096, &p.tm_wg, barW_full + s, kc * 64, BN * b);
+              }
+"""
+
+
+def patch_unit_k3(source):
+    """The packaged register-resident K3 (``k3_body``) with the balanced schedule: whole waves of token tiles, then the tail tiles cut into runs
+    of block pairs (each run repeats the tile's LayerNorms and z / X loads). Not the split-N tile (BMT == 64: its warpgroups alternate pairs),
+    not the wide K3 (``k3w_body``); the host never sets ``bal_s`` for those. The tail unit is the CTA's last: the z chunks of the pairs it
+    skips are never released, which nothing waits for."""
+    source = _sub(
+        source,
+        "                         // Np == N); 0 = N.  In the alignment padding (sizeof stays 768).\n};",
+        "                         // Np == N); 0 = N.  In the alignment padding (sizeof stays 768).\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off\n};",
+    )
+    at = source.index("TMN_DEVI void k3_body(const K3Params& p) {")
+    at = source.rindex("template <class G, int LNM, bool UPD = false>", 0, at)
+    source = source[:at] + _K3U_UNIT + source[at:]
+    source = _sub(
+        source,
+        "  const int n_iter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;\n  for (int i = tid; i < CZ; i += G::NTHR) { sGin[i]",
+        "  const int n_iter = p.bal_s != 0\n"
+        "      ? p.bal_full + ((int)blockIdx.x < (p.num_tiles - p.bal_full * (int)gridDim.x) * p.bal_s ? 1 : 0)\n"
+        "      : (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;\n"
+        "  for (int i = tid; i < CZ; i += G::NTHR) { sGin[i]",
+    )
+    source = _sub(
+        source,
+        "        const int tile = (int)blockIdx.x + t_local * (int)gridDim.x;\n        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;\n        if (t_local > 0) mbar_wait(barX_empty",
+        "        const int tile = k3_unit(p, t_local, NB / 2).tile;\n        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;\n        if (t_local > 0) mbar_wait(barX_empty",
+    )
+    old = (
+        "      const uint32_t per_tile = 2u * NB;\n"
+        "      const uint32_t n_w = G::W_RESIDENT ? (n_iter > 0 ? per_tile : 0u) : (uint32_t)n_iter * per_tile;\n"
+    )
+    new = (
+        "      if (p.bal_s != 0 && !G::W_RESIDENT) {             // balanced schedule: the weight blocks of each unit, in unit order\n"
+        "        uint32_t seq = 0;\n"
+        "        for (int it = 0; it < n_iter; ++it) {\n"
+        "          const K3Unit un = k3_unit(p, it, NB / 2);\n"
+        "          for (int b = 2 * un.p0; b < 2 * un.p1; ++b) {\n"
+        "            for (int which = 0; which < 2; ++which, ++seq) {\n"
+        "              const int s = seq % NSLOT; const uint32_t u = seq / NSLOT;\n"
+        "              if (u > 0) mbar_wait(barW_empty + s, (u - 1) & 1);\n" + _K3U_LOAD + "            }\n          }\n        }\n      }\n"
+    ) + old.replace("const uint32_t n_w = G::W_RESIDENT ?", "const uint32_t n_w = (p.bal_s != 0 && !G::W_RESIDENT) ? 0u : G::W_RESIDENT ?")
+    source = _sub(source, old, new)
+    source = _sub(
+        source,
+        "    const int tile = (int)blockIdx.x + t_local * (int)gridDim.x;\n    const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;\n    const int iw = ",
+        "    const K3Unit un = k3_unit(p, t_local, NB / 2);\n    const int tile = un.tile;\n"
+        "    // slot sequence base of this unit: a streamed ring counts the blocks of the units in order; a resident one indexes by block\n"
+        "    const int sq_base = (G::W_RESIDENT || p.bal_s == 0 || t_local < p.bal_full) ? t_local * NB : p.bal_full * NB - 2 * un.p0;\n"
+        "    const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;\n    const int iw = ",
+    )
+    source = _sub(source, "((uint32_t)t_local * NB + (uint32_t)blk_of(qb))", "(uint32_t)(sq_base + blk_of(qb))", 2)
+    source = _sub(source, "((uint32_t)t_local * NB + (uint32_t)(2 * P + (u >> 1)))", "(uint32_t)(sq_base + 2 * P + (u >> 1))", 2)
+    source = _sub(source, "for (int P = 0; P < NB / 2; ++P) {", "for (int P = un.p0; P < un.p1; ++P) {")
+    source = _sub(
+        source,
+        "      issue(accP0, accG0, 0); PF(9);\n#pragma unroll 1\n      for (int pq = 0; pq < NBW; pq += 2) {",
+        "      issue(accP0, accG0, 2 * un.p0); PF(9);\n#pragma unroll 1\n      for (int pq = 2 * un.p0; pq < 2 * un.p1; pq += 2) {",
+    )
+    source = _sub(source, "if (pq + 2 < NBW) { issue(accP0, accG0, pq + 2);", "if (pq + 2 < 2 * un.p1) { issue(accP0, accG0, pq + 2);")
+    return source
