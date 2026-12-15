@@ -1,4 +1,7 @@
-// bind_d256_t64.cu: bind.cu whose D = 256 inference forward is the native 64-row kernel (d256_t64.cu); the saving forward keeps the 128-row kernel.
+// bind_d256_t64.cu: bind.cu whose D = 256 inference forward takes any multiple of 64 rows (dual-warpgroup 64-row tiles, or the one-warpgroup kernel of d256_t64.cu with MW_T64_ONECTA=1); the saving forward keeps whole 128-row tiles.
+#ifndef MW_T64_ONECTA
+#define MW_T64_ONECTA 0
+#endif
 // Torch bindings for the wide-width (D != 128) Transition kernels on sm_90a. One extension per channel width: WIDE_D picks
 // which launchers exist, WIDE_SMS is the device's multiprocessor count (the persistent grids are sized from it at build time).
 //
@@ -37,8 +40,10 @@ void wide_d64_bwd_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorM
                          void*, void*, void*, int, int, bool, cudaStream_t);
 #endif
 #if WIDE_D == 256
+#if MW_T64_ONECTA
 void wide_d256_t64_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const float*, const float*,
                           const __nv_bfloat16*, __nv_bfloat16*, int, float, cudaStream_t);
+#endif
 void wide_d256_fwd_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
                           const float*, const float*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, int, int, float, int, cudaStream_t);
 void wide_dxln_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
@@ -169,8 +174,15 @@ std::vector<torch::Tensor> fwd(torch::Tensor x, torch::Tensor gamma, torch::Tens
   wide_d64_fwd_launch(rm(x, 64, 64), rm(wa, 64, 64), rm(wb, 64, 64), rm(wst, 64, 64), rm(out, 64, 64), fp(gamma), fp(beta),
                       bp(xn), bp(out), fp(rstd), fp(c1), (int)M, (int)(M / ROWS), (float)eps, save ? 1 : 0, stream);
 #else
-  if (!save) {  // native 64-row inference forward (d256_t64.cu)
+  if (!save) {  // inference at any multiple of 64 rows
+#if MW_T64_ONECTA
     wide_d256_t64_launch(rm(x, 64, 64), rm(wa, 64, 16), rm(wb, 64, 16), rm(wst, 64, 16), fp(gamma), fp(beta), bp(x), bp(out), (int)(M / 64), (float)eps, stream);
+#else
+    // two consumer warpgroups per CTA, each its own 64-row tile of the pair, one weight ring between them (d256_fwd.cu); a last odd 64-row tile
+    // has its second half past the end of x: the tensor map zero-fills those rows and clips the stores, so no row is read or written out of range
+    wide_d256_fwd_launch(rm(x, 64, 64), rm(wa, 64, 32), rm(wb, 64, 32), rm(wst, 64, 32), rm(out, 64, 64), fp(gamma), fp(beta),
+                         bp(xn), bp(out), fp(rstd), fp(c1), (int)M, (int)((M + ROWS - 1) / ROWS), (float)eps, 0, stream);
+#endif
   } else {
     wide_d256_fwd_launch(rm(x, 64, 64), rm(wa, 64, 32), rm(wb, 64, 32), rm(wst, 64, 32), rm(out, 64, 64), fp(gamma), fp(beta),
                          bp(xn), bp(out), fp(rstd), fp(c1), (int)M, (int)(M / ROWS), (float)eps, 1, stream);
