@@ -224,3 +224,73 @@ def patch_ss(source):
     source = _sub(source, "    const int tok0 = (blockIdx.x + ti * gridDim.x) * MT;\n", "    const K1Unit un = k1u(p, ti);\n    const int tok0 = un.tile * MT;\n")
     source = _sub(source, "    for (int block = 0; block < NB; ++block) {\n", "    for (int block = un.b0; block < un.b0 + un.nb; ++block) {\n")
     return source
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ K1 ring (schedule 6)
+def patch_ring(source):
+    """``patch`` for the ring schedule (D256 direct K1: z chunks and weight blocks stream through one ring): the producer walks the units of
+    this CTA (a z group, then the unit's weight blocks), so a tail tile cut into runs of weight-block pairs streams only its own blocks."""
+    source = patch(source)
+    source = _sub(source, '  static_assert(G::SCHED != 6, "the balanced schedule runs the non-ring producers");\n', "")
+    old_head = (
+        "        const uint32_t groups = (uint32_t)(1 + NBLK);\n"
+        "        const uint32_t per_tile_slots = (uint32_t)(G::NKCA + NBLK * SPB);\n"
+        "        const uint32_t n_g = (uint32_t)n_iter * groups;\n"
+        "        for (uint32_t g = 0; g < n_g; ++g) {\n"
+        "          const uint32_t r = g % groups;\n"
+        "          const uint32_t w0 = (g / groups) * per_tile_slots + (r == 0 ? 0u : (uint32_t)G::NKCA + (r - 1) * (uint32_t)SPB);\n"
+    )
+    new_head = (
+        "        static_assert(G::NKCA == SPB && !TMN_K1_F8C, \"balanced ring: z groups and weight groups are the same size\");\n"
+        "        uint32_t g_all = 0;\n"
+        "        for (int it_ = 0; it_ < n_iter; ++it_) {\n"
+        "        const K1Unit un_ = k1_unit(p, it_, NBLK);\n"
+        "        for (uint32_t r = 0; r <= (uint32_t)un_.nb; ++r) {\n"
+        "          const uint32_t w0 = (g_all++) * (uint32_t)SPB;\n"
+    )
+    source = _sub(source, old_head, new_head)
+    source = _sub(source, "            const int tile = (int)blockIdx.x + (int)(g / groups) * (int)gridDim.x;\n", "            const int tile = un_.tile;\n")
+    source = _sub(source, "((int)(r - 1) * SPB + j)", "((un_.b0 + (int)r - 1) * SPB + j)", count=source.count("((int)(r - 1) * SPB + j)"))
+    # close the extra loop: the ring branch ends with the three-way if / else chain's closing brace of the for loop
+    tail = "            for (int j = 1; j < SPB; ++j) mbar_arrive(barW_full + s0 + j);\n          }\n        }\n      } else {\n        __trap();"
+    source = _sub(source, tail, "            for (int j = 1; j < SPB; ++j) mbar_arrive(barW_full + s0 + j);\n          }\n        }\n        }\n      } else {\n        __trap();")
+    return source
+
+
+@lru_cache(None)
+def headers_ring(release=False):
+    """``headers`` with the ring-schedule balanced K1 (``patch_ring``); a source directory of its own (the existing ``headers`` keys stay)."""
+    import hashlib
+
+    base = K._headers_k1_release() if release else K._headers(False)
+    texts = {name: T.read_header(base / name) for name in _NAMES}
+    texts["tmn_kernels.cuh"] = patch_ring(texts["tmn_kernels.cuh"])
+    digest = hashlib.sha256(b"".join(t.encode() for t in texts.values())).hexdigest()[:16]
+    dest = T.cache_dir() / ("k1_balance_ring_" + digest)
+    for name, text in texts.items():
+        T.publish_header(dest / name, text)
+    return dest
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ stats_t (non-FP8)
+def patch_stats_t(source):
+    """The LN_in statistics of the transposed-read K1 stored at the swapped pair token (``K1Params.stats_t``) in a non-FP8 build too
+    (``-DTMN_K1_STATS_T=1``): the single-direction incoming call reads the pair transposed (planes in the outgoing, K-major form) and K3
+    reads its statistics at its own (i, j)."""
+    return _sub(source, "#if TMN_K1_F8\n        if (p.stats_t != 0) {", "#if TMN_K1_F8 || TMN_K1_STATS_T\n        if (p.stats_t != 0) {")
+
+
+@lru_cache(None)
+def headers_st(bal=False, release=False):
+    """The K1 headers (plain, or wave-balanced when ``bal``) with ``patch_stats_t``; a source directory of its own."""
+    import hashlib
+
+    base = K._headers_k1_release() if release else K._headers(False)
+    texts = {name: T.read_header(base / name) for name in _NAMES}
+    src = texts["tmn_kernels.cuh"]
+    texts["tmn_kernels.cuh"] = patch_stats_t(patch(src) if bal else src)
+    digest = hashlib.sha256(b"".join(t.encode() for t in texts.values())).hexdigest()[:16]
+    dest = T.cache_dir() / ("k1_statst_" + digest)
+    for name, text in texts.items():
+        T.publish_header(dest / name, text)
+    return dest

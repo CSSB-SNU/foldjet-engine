@@ -188,6 +188,8 @@ TRAINING_GRANULE = 128
 LENGTH_GRANULE = 64
 #: Inference of one sample at L % 128 == 64: the any-L row form (``rowpad``) instead of the token-flat path (A/B measurement switch)
 ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+#: D256 one-direction inference at L192: the port (wave-balanced K1 / K3, ``h100_b200style.ODD64_BALANCE``) instead of the packaged K1 / K3
+D256_ODD64_PORT = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_L192_PORT", "1") != "0"
 MAX_TRAINING_LENGTH = 10240
 #: Inference takes any L >= MIN_INFERENCE_LENGTH: one sample pads to 16 inside K1 / K3 (planes [c, Np, Np], zero pad rows),
 #: B samples (whose K1 / K3 stack the samples without a pad) are padded to a multiple of 16 on the host when L is not one.
@@ -246,7 +248,7 @@ def _legacy_native_faster(module, pair, inference):
             # K1 / K3 at L1536-2560 (record trimul_h100_bigl_20261030.md); D256 2-5 % faster at L256-2048 once its contraction takes the
             # measured cuBLASLt configurations (record trimul_h100_d256_20261031.md); below L256 D256 keeps the packaged K1 / K3 (the
             # port's extra fold launch: L128 0.89 / 1.01x Anthropic with / without a mask vs 0.83 / 0.92x)
-            return d == 256 and n < 256
+            return d == 256 and n < 256 and (n % 128 == 0 or not D256_ODD64_PORT)
         return (d, n) in _LEGACY_BIDIR_INFERENCE_CELLS
     return n in (384, 768) and d in _LEGACY_TRAINING_WIDTHS
 

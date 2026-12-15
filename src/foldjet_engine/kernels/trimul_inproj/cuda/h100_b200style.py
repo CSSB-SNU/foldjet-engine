@@ -36,6 +36,15 @@ ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
 INFER_WIDTHS = (320, 448)
 #: The wave-balanced K3 schedule (h100_b200style_balance) for the inference calls whose last wave of token tiles is mostly idle
 BALANCE_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
+#: D256 one-direction inference at L192 (len64): the ring-schedule K1 on the wave-balanced schedule (h100_b200style_balance.patch_ring: 288 tiles
+#: on 132 SMs ran as 3 waves of one tile, 2.18 of work); planes bit-identical to the unbalanced ring K1. 320 / 448 / 704 measured no gain or slower.
+ODD64_BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
+ODD64_BAL_N: dict = {256: (192,)}
+#: One-direction incoming inference, one sample: pair width -> the lengths whose K1 reads the pair transposed (``front(transposed=True,
+#: stats_t=True)``: planes in the K-major, outgoing form, LN statistics at the swapped token) so the contraction runs the NT form, which
+#: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
+INCOMING_TRANSPOSED: dict = {128: (832,)}
+INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if os.environ.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
 #: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
 #: flow model: pair 384, tri_mult_c 256.
@@ -534,6 +543,21 @@ def rowpad_serves(x, direction):
     )
 
 
+def _folded(wp, go, bo, wg, gi, bi):
+    """(Wp folded with the LN_out affine, Wg folded with the LN_in affine, the fold vectors [4, D]) of an inference call: made once per parameter
+    version (``_capture.param_forms``: eager calls and captures under ``static_weights()`` share the entry, a capture without it records the
+    fold launch) instead of one launch per call (2.7 us of ~100 us at D256 L192). Same kernel, same values."""
+    from foldjet_engine.kernels import _capture
+
+    def build():
+        wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
+        vec = wp.new_empty((4, wg.shape[0]), dtype=torch.float32)
+        _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
+        return wpf, wgf, vec
+
+    return _capture.param_forms(("trimul_port_fold", wp.shape[0], wp.shape[1]), (wp, go, bo, wg, gi, bi), build, capture_reads_eager=not torch.is_grad_enabled())
+
+
 def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):
     """The any-L inference K3 of one sample (or B samples stacked b-major, L % 16 == 0): tri [h, (B) np, np] planes of the contraction, xs the
     LN_in (mean, rstd) per pair row [B n n, 2] (the port K1's, or the packaged K1's save-statistics variant), the LayerNorm affines folded
@@ -543,8 +567,7 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):
     npad = -(-n // 16) * 16
     with T.native_context(x.device):
         prow = rows if bsz > 1 else npad  # pair rows of the planes / tri
-        wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
-        _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
+        wpf, wgf, vec = _folded(wp, go, bo, wg, gi, bi)
         y = T.take_output(x) if out is None else out
         cfg = _inference_output_config(d)
         from .h100_b200style_static import output_kernel
@@ -605,9 +628,10 @@ def _run_rowpad(leaves, mask, direction, out=None):
             tri = _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow_, npad, direction)
         else:
             ab = x.new_empty((2 * h, prow_, npad))
-            front(x, weights, token, gi, bi, ab, xs)
+            tr_in = direction == 2 and bsz == 1 and h == d and n in INCOMING_TRANSPOSED_ON.get(d, ())
+            front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}))
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
-            tri = _contract(ab, _per_direction(h, direction), direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
+            tri = _contract(ab, _per_direction(h, direction), 1 if tr_in else direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
         return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out)]
 
@@ -626,6 +650,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
     rows = bsz * n
     m = rows * n
     h = wp.shape[1]
+    odd64 = ODD64_BALANCE and not save and bsz == 1 and d == h and n in ODD64_BAL_N.get(d, ())
     with T.native_context(x.device):
         xs = x.new_empty((m, 2), dtype=torch.float32)
         vec = x.new_empty((4, d), dtype=torch.float32)
@@ -672,7 +697,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
                 else:
                     ab = x.new_empty((2 * h, rows, n))
-                    front(x, weights, mask, gi, bi, ab, xs)
+                    front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64)
                     tri = _contract(ab, _per_direction(h, direction), direction)
         elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
             # the generic K1 (D512: OpenDDE-v2) in two halves of the hidden channels, as the direct K1's ``_front_contract_halves``: the
@@ -701,8 +726,11 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         # + y): at D384 L3968 (FoldJet 5I28 OpenDDE n=16, the structural-token refiner) that is 45 GiB instead of 56 GiB
         planes = ab if save else None
         del ab
-        wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
-        _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
+        if not save and ds is None:
+            wpf, wgf, vec = _folded(wp, go, bo, wg, gi, bi)
+        else:
+            wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
+            _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
         y = T.take_output(x) if out is None else out  # out: a caller-owned [B, n, n, d] buffer (chunked batches)
         cfg = _output_config(d)
         from . import h100_b200style_static as S

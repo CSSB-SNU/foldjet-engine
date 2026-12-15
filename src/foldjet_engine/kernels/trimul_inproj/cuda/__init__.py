@@ -275,6 +275,14 @@ def _h100(cells):
             yield _call(h100_b200style_static.output_kernel, c.d, c.ch, BS._inference_output_config(c.d), bal=True)
             if c.ch == c.d and any(BS._split_planes(c.d, n, -(-n // 16) * 16, 1, False) for n in m.lengths):
                 yield _call(h100_b200style_direct._kernel, c.d, c.d // 2, BS._config(c.d, direct=True, h=c.d // 2), bal=True)
+    # one direction at the odd 64-multiples (row-padded form, D128): the wave-balanced direct K1 (it ran as a JIT build) and its transposed-read
+    # builds (incoming at L832: planes in the outgoing NT form, LN statistics stored at the swapped token); D256 L192: the balanced ring K1
+    for c, m in infer:
+        if c.d == 128 and c.ch == 128 and not c.bidir and any(n % 128 == 64 for n in m.lengths):
+            for kw in ({"bal": True}, {"st": True}, {"st": True, "bal": True}):
+                yield _call(h100_b200style_direct._kernel, 128, 128, BS._config(128, direct=True, h=128), **kw)
+        if c.d == 256 and c.ch == 256 and not c.bidir and any(n in BS.ODD64_BAL_N[256] for n in m.lengths):
+            yield _call(h100_b200style_direct._kernel, 256, 256, BS._config(256, direct=True), bal=True)
     # ... and their training: the forward's direct K1 (as inference), the TMA-saving K3 (k3d384_tmasave.cu, last column block narrower), the backward K1
     # (k1wb) and the odd-width gate / LN_in / apply unit
     for c, m in train:
