@@ -353,7 +353,8 @@ def inference(
     if torch.cuda.get_device_capability(dev) == (10, 0):
         return _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias, extra, lp)
     with torch.cuda.device(dev):
-        wpack, bvec, wf, wop, _ = _inference_packs(params, leaves, gate_bias, eager=True)  # inference only (grad off): a capture reads the eager warm-up's packs
+        # inference only (grad off): a capture reads the eager warm-up's packs
+        wpack, bvec, wf, wop, _ = _inference_packs(params, leaves, gate_bias, eager=True)
         wo = leaves[7] if wop is None else wop
         neg = -math.inf if hopper else NEG
         if lq != L:
