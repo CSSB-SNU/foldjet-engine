@@ -225,6 +225,8 @@ K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
 #: Native 64-token K1 tile at D256 (measurement route): one consumer warpgroup per CTA, two CTAs per SM, n64 weight blocks
 K1_NATIVE64_256 = (1, 64, 8, 1, 2)
 NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
+#: Bidirectional contraction through ``_h100_bmm.bmm`` (no cuBLAS workspace); measurement switch
+WSFREE_BIDIR = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
 #: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
 #: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
 K1_DIRECT_INFER = {
@@ -526,6 +528,16 @@ def _contract_bf16(ab, d, direction, out=None, table=None, sel=False):
             pl = lambda a0, a1: _fold(ab[a0:a1])
             _bmm_sel(pl(0, d), pl(2 * d, 3 * d).transpose(1, 2), t[: d * samples])
             _bmm_sel(pl(d, 2 * d).transpose(1, 2), pl(3 * d, 4 * d), t[d * samples :])
+            return t.view(2 * d, *ab.shape[1:])
+        if WSFREE_BIDIR and out is None:   # the same two products through cuBLAS without its workspace (no stream-K workspace memset between the kernels)
+            from . import _h100_bmm
+
+            n = ab.shape[-1]
+            samples = ab.numel() // (ab.shape[0] * n * n)
+            t = ab.new_empty((2 * d * samples, n, n))
+            pl = lambda a0, a1: _fold(ab[a0:a1])
+            _h100_bmm.bmm(pl(0, d), pl(2 * d, 3 * d).transpose(1, 2), t[: d * samples])
+            _h100_bmm.bmm(pl(d, 2 * d).transpose(1, 2), pl(3 * d, 4 * d), t[d * samples :])
             return t.view(2 * d, *ab.shape[1:])
         return contract(ab, d, direction)
     from ._h100_bmm import contract as lt_contract
