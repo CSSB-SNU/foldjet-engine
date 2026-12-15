@@ -17,12 +17,12 @@ new_core, new_bwd = t64._core_bf16, t64._bwd
 old_core, old_bwd = abase.core, abase.bwd
 cfg = C.from_dict({"modules": ["all"], "backends": ["pytorch", "cuda"]})
 
-def step_time(case, base, variant):
+def step_time(case, base, variant, backend="cuda"):
     t64._core_bf16, t64._bwd = (old_core, old_bwd) if variant == "old" else (new_core, new_bwd)
     module = copy.deepcopy(base)
     with unpadded_masks():
         inputs = C.inputs(case, module, device=dev)
-    step = S.make_step(module, inputs, backend="cuda", train=mode == "train", autocast=C.autocast(case), seed=0, compile_mode=None,
+    step = S.make_step(module, inputs, backend=backend, train=mode == "train", autocast=C.autocast(case), seed=0, compile_mode=None,
                        keep_expanded=C.keeps_expanded(case))
     r = S.measure(step, timer, timing="graph", warmup=3, iterations=30)
     step = module = inputs = None
@@ -39,11 +39,12 @@ with open(out, "a") as sink:
             for v in ("old", "new"):
                 t[v].append(step_time(case, base, v))
         rec["old_ms"], rec["new_ms"] = min(t["old"]), min(t["new"])
+        rec["pytorch_ms"] = min(step_time(case, base, "new", "pytorch") for _ in range(2))
         if acc:
             t64._core_bf16, t64._bwd = new_core, new_bwd
             recs = A.measure_case(case, cfg, device=dev)
             rec["acc"] = [{k: r.get(k) for k in ("backend", "status", "err_backend", "err_pytorch", "tol", "light", "tensor")} for r in recs]
         sink.write(json.dumps(rec, default=str) + "\n"); sink.flush()
-        print(f"{mod} {kw} {mode} L={L} old {rec['old_ms']:.4f} new {rec['new_ms']:.4f} ({rec['new_ms']/rec['old_ms']:.3f})" + (f" acc {[(a.get('backend'), a.get('light'), a.get('err_backend'), a.get('tol')) for a in rec['acc']]}" if acc else ""), flush=True)
+        print(f"{mod} {kw} {mode} L={L} old {rec['old_ms']:.4f} new {rec['new_ms']:.4f} pytorch {rec['pytorch_ms']:.4f} ({rec['new_ms']/rec['old_ms']:.3f})" + (f" acc {[(a.get('backend'), a.get('light'), a.get('err_backend'), a.get('tol')) for a in rec['acc']]}" if acc else ""), flush=True)
         del base
         torch.cuda.empty_cache()
