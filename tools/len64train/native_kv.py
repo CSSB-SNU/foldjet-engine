@@ -19,8 +19,9 @@ for S in map(int, sys.argv[1:]):
     delta = (do.float() * o.float()).sum(-1).permute(0, 1, 3, 2).contiguous()
     fo = lambda: old.triattn_bwd_kv(q, k, v, sbo, do, lse, delta, D ** -0.5)
     fn = lambda: new.triattn_bwd_kv(q, k, v, sbn, do, lse, delta, D ** -0.5, None, None, True)
+    fl = lambda: new.triattn_bwd_kv(q, k, v, sbn, do, lse, delta, D ** -0.5)
     eq = all(torch.equal(a, b) for a, b in zip(fo(), fn()))
-    to, tn = [], []
+    to, tn, tl_ = [], [], []
     for _ in range(3):
-        to.append(bench(fo, rounds=3)); tn.append(bench(fn, rounds=3))
-    print(f"S={S} kv old {min(to):.1f} native {min(tn):.1f} ({min(tn)/min(to):.3f}) bit-equal={eq}", flush=True)
+        to.append(bench(fo, rounds=3)); tn.append(bench(fn, rounds=3)); tl_.append(bench(fl, rounds=3))
+    print(f"S={S} kv old {min(to):.1f} native {min(tn):.1f} ({min(tn)/min(to):.3f}) bit-equal={eq} same-file-128key-route {min(tl_)/min(to):.3f}", flush=True)

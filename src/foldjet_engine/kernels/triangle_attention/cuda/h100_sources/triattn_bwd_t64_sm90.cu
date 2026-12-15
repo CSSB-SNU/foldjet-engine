@@ -75,22 +75,30 @@ __device__ unsigned g_tkv[2][256][8];
 #else
 #define TRK(k) do {} while (0)
 #endif
+#ifndef KV_PL
+#define KV_PL 4                   // producer lanes: 1 = one thread issues everything (as the 128-key kernel), 4 = a lane a row slot
+#endif
 namespace kv {
-constexpr int BK = 128, BQ = 64, KR = 2, NS = 4;
+constexpr int BK = 128, BQ = 64, KR = 2;
 constexpr int BTQ = BQ * BK;                              // bias tile [2 key halves][64 q][64 k], 128B swizzle (16 KiB)
 constexpr int QT = BQ * D;                                // Q / dO step tile [64 q][32], 64B swizzle (4 KiB)
 constexpr int KT = BK * D;                                // K / V tile [128 k][32] (8 KiB)
 constexpr int ROWB = 2 * QT * 2 + 2 * BQ * 4;           // bytes of one pair row of a stage: Q | dO | lse | Delta
 constexpr int KRT = 4, BIAST = BQ * 128;                  // tail task (S % 128 == 64): 4 pair rows, 2 a warpgroup, of the last 64 keys; one bias half
 constexpr int STGN = BTQ * 2 + KR * ROWB, STGT = BIAST + KRT * ROWB;
-constexpr int STG = STGN > STGT ? STGN : STGT;           // bytes of a stage (a full task uses STGN of it: bias | per row, a tail task STGT)
+constexpr int STGP = BTQ * 2 + 2 * KR * ROWB;                    // a straddling item pair: both bias halves, 4 Q / dO row slots
+constexpr int NSA = 4, NSB = 3;                           // stages: S % 128 == 0 (a pair always shares its rows) / an odd 64-key tile count (a pair may straddle two row groups)
+constexpr int STGA = STGN > STGT ? STGN : STGT;           // bytes of a stage (a shared full task uses STGN of it: bias | per row, a tail task STGT)
+constexpr int STGB = STGP;                              // (a straddling launch has no tail tasks)
+constexpr int SMEMN = 1024 + NSA * STGN + KR * 2 * KT * 2 + 256;
 constexpr int THREADS = 384;
-constexpr int SMEM = 1024 + NS * STG + KR * 2 * KT * 2 + 256;   // K / V: 2 rows of 128 keys, or 4 rows of 64 (the same bytes)
-static_assert(SMEM <= 232448, "smem");
+constexpr int SMEMA = 1024 + NSA * STGA + KR * 2 * KT * 2 + 256, SMEMB = 1024 + NSB * STGB + KR * 2 * KT * 2 + 256;   // K / V: 4 slots of 64 keys
+static_assert(SMEMA <= 232448 && SMEMB <= 232448, "smem");
 }  // namespace kv
 
+template <bool STRAD, bool TAIL>
 __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
-    int N, int H, int S, int ntasks, int nfull, int ntk, float scl, float scale,
+    int N, int H, int S, int ntasks, int nfull, int ntk, int pm, float scl, float scale,
     const __grid_constant__ CUtensorMap qmap,             // q / dO [B*N*S][H*32] bf16, box (32, 64), 64B swizzle
     const __grid_constant__ CUtensorMap dmap,
     const __grid_constant__ CUtensorMap kmap,             // k / v [B*N*S][H*32] bf16, box (32, 128), 64B swizzle
@@ -101,16 +109,17 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     const float* __restrict__ LSE, const float* __restrict__ DELTA,   // [B, N, H, S]
     __nv_bfloat16* __restrict__ DK, __nv_bfloat16* __restrict__ DV, long ldo) {  // rows at stride ldo (H*32 when contiguous)
   using namespace kv;
+  constexpr int NS = STRAD ? NSB : NSA, STG = STRAD ? STGB : (TAIL ? STGA : STGN);   // a kernel compiles only the task kinds its launch uses (the instruction cache)
   const int KTILES = (S + BK - 1) / BK, KTF = ntasks > nfull ? S / BK : KTILES, QS = S / BQ, NG = (N + KR - 1) / KR, NG4 = (N + KRT - 1) / KRT;     // tasks >= nfull are 64-key tasks (ntk key tiles: 1 = the tail of S % 128 == 64, S / 64 = every key tile)
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
   const uint32_t sS = sa(smb), sKV = sS + NS * STG, bar0 = sKV + KR * 2 * KT * 2;
   auto sBias = [&](int s) { return sS + s * STG; };
-  auto sQr = [&](int s, int r, bool tl) { return sS + s * STG + (tl ? BIAST : BTQ * 2) + r * ROWB; };
+  auto sQr = [&](int s, int r, bool tl) { return sS + s * STG + (tl ? BIAST : BTQ * 2) + r * ROWB; };   // r: the row slot (a shared pair: 0, 1; a straddling pair or a tail task: 2 w + row)
   auto sDr = [&](int s, int r, bool tl) { return sQr(s, r, tl) + QT * 2; };
   auto sLr = [&](int s, int r, bool tl) { return sQr(s, r, tl) + 2 * QT * 2; };   // lse [64] | Delta [64]
-  auto sK = [&](int r, bool tl) { return sKV + (tl ? r * 2 * 64 * D * 2 : r * 2 * KT * 2); };   // tail: K / V of 64 keys a row slot
-  auto sV = [&](int r, bool tl) { return sK(r, tl) + (tl ? 64 * D * 2 : KT * 2); };
+  auto sK = [&](int r, bool) { return sKV + r * 2 * 64 * D * 2; };   // K / V of 64 keys a slot (2 w + row)
+  auto sV = [&](int r, bool tl) { return sK(r, tl) + 64 * D * 2; };
   const uint32_t kvf = bar0, kve = bar0 + 8;                                     // K / V landed / count 8: fragments taken
   auto sf = [&](int s) { return bar0 + 16 + 8 * s; };
   auto se = [&](int s) { return bar0 + 16 + 8 * (NS + s); };                    // count 8
@@ -122,50 +131,74 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     bar_init_fence();
   }
   __syncthreads();
-  auto decode = [&](int t, int& b, int& h, int& kt, int& g, bool& tl) {   // tl: a tail task (kt = the last key tile, g = a group of 4 pair rows)
-    tl = t >= nfull;
-    if (tl) { t -= nfull; kt = (S / 64 - ntk + t % ntk) * 64; t /= ntk; h = t % H; int r = t / H; g = r % NG4; b = r / NG4; return; }   // kt = the first key
-    kt = t % KTF; int r = t / KTF; h = r % H; r /= H; g = r % NG; b = r / NG;
+  // a task: a tail task (tl: 4 pair rows of the last 64-key tile, kt = its first key, g = the group of 4 rows), or a "pair" task: warpgroup w owns the 64 keys
+  // kk[w] of the 2 pair rows 2 gg[w], 2 gg[w] + 1 (a 128-key task of the old kernel: gg[0] == gg[1], kk[1] = kk[0] + 64; the item-pair task of the native
+  // route: two consecutive items of the per-(b, h) list (row group, 64-key tile), sharing their Q / dO stage whenever both are of one row group)
+  struct Tk { int b, h, kt, g, gg0, gg1, kk0, kk1; bool tl, sh, dup; };
+  auto decode = [&](int t) {
+    Tk d{};
+    d.tl = t >= nfull;
+    if (d.tl) { t -= nfull; d.kt = (S / 64 - ntk + t % ntk) * 64; t /= ntk; d.h = t % H; int r = t / H; d.g = r % NG4; d.b = r / NG4; return d; }
+    d.sh = true;
+    if (pm) {
+      const int K64 = S / 64, nit = NG * K64, pp = (nit + 1) / 2, h_ = t % H, p = (t / H) % pp, b_ = t / H / pp;   // the heads next to each other (as the 128-key route does)
+      d.h = h_; d.b = b_;
+      const int u0 = 2 * p, u1 = 2 * p + 1 < nit ? 2 * p + 1 : u0;
+      d.dup = u1 == u0 && 2 * p + 1 >= nit;
+      d.gg0 = u0 / K64; d.kk0 = (u0 % K64) * 64; d.gg1 = u1 / K64; d.kk1 = (u1 % K64) * 64;
+      d.sh = d.gg0 == d.gg1;
+      return d;
+    }
+    const int kt = t % KTF; int r = t / KTF; d.h = r % H; r /= H; d.gg0 = d.gg1 = r % NG; d.b = r / NG;
+    d.kk0 = kt * BK; d.kk1 = kt * BK + 64;
+    return d;
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
 
   if (wg == 0) {
     reg_dealloc<40>();
-    if (tid < KRT) {                                       // lane r of the producer warp loads pair rows r, r + 4 (lane 0 also the bias tile and the byte counts)
+    if (tid < KV_PL) {                                       // lane r of the producer warp loads pair rows r, r + 4 (lane 0 also the bias tile and the byte counts)
       if (tid == 0) {
         prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap);
-        if (ntasks > nfull) { prefetch_map(&kmapt); prefetch_map(&vmapt); }
+        prefetch_map(&kmapt); prefetch_map(&vmapt);
       }
       int lt = 0, st = 0, ph = 0;
-      auto prod = [&](auto TLc, int lt, int b, int h, int kt, int g) {
-        constexpr bool tl = decltype(TLc)::value;
-        constexpr int KRA = tl ? KRT : KR;                 // pair rows resident in the task
+      auto prod = [&](auto TLc, int lt, const Tk& d) {
+        constexpr int KD = decltype(TLc)::value;           // 0: a pair sharing its Q / dO rows, 1: a tail task, 2: a pair straddling two row groups
+        constexpr bool tl = KD == 1;
+        const int b = d.b, h = d.h;
         wait(kve, (lt & 1) ^ 1);
         if (tid == 0) expect_tx(kvf, KR * 2 * KT * 2);
-        for (int r = tid; r < KRA; r += KRT) {
-          load_2d(tl ? &kmapt : &kmap, sK(r, tl), kvf, h * D, row0(b, g * KRA + r) + (tl ? kt : kt * BK));
-          load_2d(tl ? &vmapt : &vmap, sV(r, tl), kvf, h * D, row0(b, g * KRA + r) + (tl ? kt : kt * BK));
+        for (int sl = tid; sl < 4; sl += KV_PL) {            // K / V slot (w, r): 64 keys of one pair row
+          const int w = sl >> 1, r = sl & 1;
+          const int n = tl ? d.g * KRT + sl : (w ? d.gg1 : d.gg0) * KR + r, key = tl ? d.kt : (w ? d.kk1 : d.kk0);
+          load_2d(&kmapt, sK(sl, tl), kvf, h * D, row0(b, n) + key);
+          load_2d(&vmapt, sV(sl, tl), kvf, h * D, row0(b, n) + key);
         }
+        constexpr bool sh = KD == 0;                       // the pair's two warpgroups share the Q / dO rows
+        const int nrow = sh ? KR : KRT;                    // row slots resident in the stage
         for (int s = 0; s < QS; ++s) {
           wait(se(st), ph ^ 1);
-          if (tid == 0) expect_tx(sf(st), tl ? STGT : STGN);
-          if (tid == 0) for (int hh = 0; hh < (tl ? 1 : 2); ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), (tl ? kt : kt * BK) + hh * 64, (b * H + h) * S + s * BQ);
-          for (int r = tid; r < KRA; r += KRT) {
-            const int n = min(g * KRA + r, N - 1), rw = row0(b, n) + s * BQ;
-            load_2d(&qmap, sQr(st, r, tl), sf(st), h * D, rw);
-            load_2d(&dmap, sDr(st, r, tl), sf(st), h * D, rw);
+          if (tid == 0) expect_tx(sf(st), tl ? STGT : BTQ * 2 + nrow * ROWB);
+          if (tid == 0) for (int hh = 0; hh < (tl ? 1 : 2); ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), (tl ? d.kt : (hh ? d.kk1 : d.kk0)), (b * H + h) * S + s * BQ);
+          for (int sl = tid; sl < nrow; sl += KV_PL) {
+            const int n = min(tl ? d.g * KRT + sl : ((sh || !(sl >> 1)) ? d.gg0 : d.gg1) * KR + (sl & 1), N - 1), rw = row0(b, n) + s * BQ;
+            load_2d(&qmap, sQr(st, sl, tl), sf(st), h * D, rw);
+            load_2d(&dmap, sDr(st, sl, tl), sf(st), h * D, rw);
             const long li = ((long)(b * N + n) * H + h) * S + s * BQ;
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
-                         :: "r"(sLr(st, r, tl)), "l"(LSE + li), "r"(BQ * 4), "r"(sf(st)) : "memory");
+                         :: "r"(sLr(st, sl, tl)), "l"(LSE + li), "r"(BQ * 4), "r"(sf(st)) : "memory");
             asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
-                         :: "r"(sLr(st, r, tl) + BQ * 4), "l"(DELTA + li), "r"(BQ * 4), "r"(sf(st)) : "memory");
+                         :: "r"(sLr(st, sl, tl) + BQ * 4), "l"(DELTA + li), "r"(BQ * 4), "r"(sf(st)) : "memory");
           }
           if (++st == NS) { st = 0; ph ^= 1; }
         }
       };
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x, ++lt) {
-        int b, h, kt, g; bool tl; decode(t, b, h, kt, g, tl);
-        if (tl) prod(std::true_type{}, lt, b, h, kt, g); else prod(std::false_type{}, lt, b, h, kt, g);
+        const Tk d = decode(t);
+        if (d.tl) { if constexpr (TAIL) prod(std::integral_constant<int, 1>{}, lt, d); }
+        else if (d.sh) prod(std::integral_constant<int, 0>{}, lt, d);
+        else if constexpr (STRAD) prod(std::integral_constant<int, 2>{}, lt, d);
       }
     }
     return;
@@ -203,8 +236,9 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
 #define PPA() do {} while (0)
 #endif
   auto G = [&](auto TLc, int r) {
-    constexpr bool tl = decltype(TLc)::value;
-    const int rb = tl ? 2 * w : 0;
+    constexpr int KD = decltype(TLc)::value;
+    constexpr bool tl = KD == 1;
+    const int rb = KD == 0 ? 0 : 2 * w;
     if (r == 0) wait(sf(st), ph);
     const uint32_t bt = sBias(st) + (tl ? 0 : w) * BQ * 128;   // this warpgroup's key half of the bias tile (a tail task: the one half)
 #pragma unroll
@@ -226,8 +260,9 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     wg_commit();
   };
   auto M = [&](auto TLc, int r) {                                   // dV_r += P^T dO, dK_r += dS^T Q (the pending sub-step's stage mst)
-    constexpr bool tl = decltype(TLc)::value;
-    const int rb = tl ? 2 * w : 0;
+    constexpr int KD = decltype(TLc)::value;
+    constexpr bool tl = KD == 1;
+    const int rb = KD == 0 ? 0 : 2 * w;
     const uint32_t mo = sQr(mst, rb + r, tl);
 #pragma unroll
     for (int kk = 0; kk < BQ / 16; ++kk) {
@@ -239,8 +274,9 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     wg_commit();
   };
   auto X = [&](auto TLc, int r) {
-    constexpr bool tl = decltype(TLc)::value;
-    const int rb = tl ? 2 * w : 0;
+    constexpr int KD = decltype(TLc)::value;
+    constexpr bool tl = KD == 1;
+    const int rb = KD == 0 ? 0 : 2 * w;
     const uint32_t lb = sLr(st, rb + r, tl);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {                         // query columns 8i + 2 t4, +1
@@ -265,11 +301,12 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
       if (++mst == NS) mst = 0;
     }
   };
-  auto run = [&](auto TLc, int b, int h, int kt, int g) {   // one task, compiled once for the full and once for the tail kind
-    constexpr bool tl = decltype(TLc)::value;
-    const int rb = tl ? 2 * w : 0;
-    constexpr int KRA = tl ? KRT : KR;
-    const int lrow = (tl ? 0 : 64 * w) + lrow0;
+  auto run = [&](auto TLc, const Tk& d) {   // one task, compiled once for the full and once for the tail kind
+    const int b = d.b, h = d.h;
+    constexpr int KD = decltype(TLc)::value;
+    constexpr bool tl = KD == 1;
+    const int rb = 2 * w;                                // K / V slots 2 w, 2 w + 1
+    const int lrow = lrow0;
 #pragma unroll
     for (int r = 0; r < KR; ++r)
 #pragma unroll
@@ -324,9 +361,9 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     // ---- epilogue: dK_r (x scale), dV_r -> bf16 -> [rows][H*32] (a quad transposes its words: 16 contiguous bytes a lane)
 #pragma unroll
     for (int r = 0; r < KR; ++r) {
-      const int n = g * KRA + rb + r;
-      if (n >= N) continue;                      // a padding row: nothing stored
-      const long rbase = (long)row0(b, n) + (tl ? kt : kt * BK) + (tl ? 0 : 64 * w) + 16 * wi + g8;
+      const int n = tl ? d.g * KRT + rb + r : (w ? d.gg1 : d.gg0) * KR + r;
+      if (n >= N || (!tl && d.dup && w == 1)) continue;   // a padding row, or the duplicated item of a single leftover: nothing stored
+      const long rbase = (long)row0(b, n) + (tl ? d.kt : (w ? d.kk1 : d.kk0)) + 16 * wi + g8;
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
         uint32_t ink[4], inv[4];
@@ -344,9 +381,11 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   };
   int lt = 0;
   for (int t = blockIdx.x; t < ntasks; t += gridDim.x, ++lt) {
-    int b, h, kt, g; bool tl; decode(t, b, h, kt, g, tl);
+    const Tk d = decode(t);
     wait(kvf, lt & 1);
-    if (tl) run(std::true_type{}, b, h, kt, g); else run(std::false_type{}, b, h, kt, g);
+    if (d.tl) { if constexpr (TAIL) run(std::integral_constant<int, 1>{}, d); }
+    else if (d.sh) run(std::integral_constant<int, 0>{}, d);
+    else if constexpr (STRAD) run(std::integral_constant<int, 2>{}, d);
   }
 }
 
@@ -652,17 +691,27 @@ std::vector<torch::Tensor> triattn_bwd_kv(torch::Tensor q, torch::Tensor k, torc
   CUtensorMap kmt = proj_map(k, 64, "k"), vmt = proj_map(v, 64, "v");
   CUtensorMap bm = make_map<2>(sbias.data_ptr(), {(uint64_t)Sp, (uint64_t)(B * H * S)}, {(uint64_t)Sp}, {64, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "sbias");
   static bool attr = false;
-  if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEM)); attr = true; }
-  // S % 128 == 64: the last 64-key tile is not a half-empty 128-key task but a task of 4 pair rows (2 a warpgroup) of the 64 live keys, in the same launch
-  // native: every key tile is a 64-key task of 4 pair rows (the same kernel path at every S % 64 == 0)
-  const bool tail = native || (S % kv::BK) == 64;
-  const long ntk = native ? S / 64 : 1;
-  const long nfull = native ? 0 : B * H * ((N + kv::KR - 1) / kv::KR) * (tail ? S / kv::BK : (S + kv::BK - 1) / kv::BK);
-  const long ntasks = nfull + (tail ? B * H * ((N + kv::KRT - 1) / kv::KRT) * ntk : 0);
+  if (!attr) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEMN));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEMA));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEMB));
+    attr = true;
+  }
+  // S % 128 == 64 (not native): the last 64-key tile is not a half-empty 128-key task but a task of 4 pair rows (2 a warpgroup) of the 64 live keys.
+  // native: the item-pair route, every 64-key tile an item (row group, tile) of the per-(b, h) list, two consecutive items a task, one a warpgroup
+  const bool tail = !native && (S % kv::BK) == 64;
+  const long NGr = (N + kv::KR - 1) / kv::KR, nit = NGr * (S / 64);
+  const long nfull = native ? B * H * ((nit + 1) / 2) : B * H * NGr * (tail ? S / kv::BK : (S + kv::BK - 1) / kv::BK);
+  const long ntasks = nfull + (tail ? B * H * ((N + kv::KRT - 1) / kv::KRT) : 0);
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
-  triattn_bwd_kv_sm90<<<grid, kv::THREADS, kv::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)N, (int)H, (int)S, (int)ntasks, (int)nfull, (int)ntk, (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, kmt, vmt, bm,
-      lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dk), bf16p(dv), (long)dk.stride(2));
+  const bool strad = native && (S / 64) % 2 == 1;   // a pair may span two row groups: 4 Q / dO row slots a stage
+  auto stream = at::cuda::getCurrentCUDAStream();
+#define KV_ARGS (int)N, (int)H, (int)S, (int)ntasks, (int)nfull, 1, native ? 1 : 0, (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, kmt, vmt, bm, \
+                lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dk), bf16p(dv), (long)dk.stride(2)
+  if (strad) triattn_bwd_kv_sm90<true, false><<<grid, kv::THREADS, kv::SMEMB, stream>>>(KV_ARGS);
+  else if (tail) triattn_bwd_kv_sm90<false, true><<<grid, kv::THREADS, kv::SMEMA, stream>>>(KV_ARGS);
+  else triattn_bwd_kv_sm90<false, false><<<grid, kv::THREADS, kv::SMEMN, stream>>>(KV_ARGS);
+#undef KV_ARGS
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dk, dv};
 }
