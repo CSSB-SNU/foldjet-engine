@@ -168,7 +168,8 @@ def test_training_fp32_native64_tf32_cores_bitwise(monkeypatch: pytest.MonkeyPat
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
 @pytest.mark.parametrize("rows", [2880, 3200, 3520, 3840, 4160])
 def test_squeeze_128_row_tile_accurate(rows: int) -> None:
-    """``gemm_tf32_sk``: TF32-rounded operands against the float64 product of the same operands (with and without a 64-row tail tile)."""
+    """``gemm_tf32_sk`` on TF32-rounded operands (with and without a 64-row tail tile): the error against their float64 product next to cuBLAS's on the same operands (the TF32 core's
+    fp32 accumulation is the error of both)."""
     from foldjet_engine.kernels._device import num_sms
     from foldjet_engine.kernels.conditioned_transition.cuda import gemm_tf32_sk as sk
 
@@ -176,7 +177,19 @@ def test_squeeze_128_row_tile_accurate(rows: int) -> None:
     a = sk.round_tf32(torch.randn(rows, 1536, device="cuda", generator=g))
     w = sk.round_tf32(torch.randn(768, 1536, device="cuda", generator=g))
     out = sk.mm(a, w, num_sms(torch.cuda.current_device()))
+    prev = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        cublas = a @ w.t()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
     ref = a.double() @ w.double().t()
-    err = (out.double() - ref).abs()
-    assert float(err.max() / ref.abs().max()) < 1e-5
-    assert float(err.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()) < 2e-6
+
+    def errors(x: torch.Tensor) -> tuple[float, float]:
+        e = (x.double() - ref).abs()
+        return float(e.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), float(e.max() / ref.abs().max())
+
+    (rms, mx), (rms_c, mx_c) = errors(out), errors(cublas)
+    print(f"rows {rows}: rms {rms:.3e} (cuBLAS {rms_c:.3e}), max {mx:.3e} (cuBLAS {mx_c:.3e})")
+    assert rms < 1.5 * rms_c + 1e-7
+    assert mx < 1.5 * mx_c + 1e-7
