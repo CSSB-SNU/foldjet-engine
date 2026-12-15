@@ -300,17 +300,17 @@ def serves(*a, **kw) -> bool:
 
 _SM100_TRAIN = True  # the sm_100a backward kernels (csrc/sm100/opm_sm100.cu) serve grad-enabled calls
 
-#: Route of the fused inference kernel (`opm_fused_infer`): 0 = the 128-token tile kernel, 1 / 2 = the native 64-granular kernel (csrc/opm_fused_t64.cuh;
-#: 1: 5 ring + 2 weight stages, 2: 4 + 4), -1 = per length from the measured table below. Bit-identical output on every route. A module global so one
+#: Route of the fused inference kernel (`opm_fused_infer`): 0 = the 128-token tile kernel, 1 / 2 / 3 / 4 = the native 64-granular kernel (csrc/opm_fused_t64.cuh;
+#: 1: 5 ring + 2 weight stages, 2: 4 + 4, 3 / 4: the same two as a 2-CTA cluster sharing the B and W tiles by TMA multicast), -1 = per length from the measured table below. Bit-identical output on every route. A module global so one
 #: process can compare the routes.
 FUSED_ROUTE = int(os.environ.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
-#: Lengths where the native 64 kernel (route 2) beats the 128 kernel (H100, S 1024; the 128 kernel is faster at 128-multiples >= 128 and from 448 up, where
+#: Lengths where the native 64 kernel (route 3) beats the 128 kernel (H100, S 1024; the 128 kernel is faster at 128-multiples >= 128 and from 448 up, where
 #: its wave quantization is small): 64 (55 vs 79 us), 192 (184 vs 203), 320 (420 vs 434).
 _T64_LENGTHS = (64, 192, 320)
 
 
 def _fused_route(a2) -> int:
-    return FUSED_ROUTE if FUSED_ROUTE >= 0 else (2 if a2.shape[0] // CH in _T64_LENGTHS else 0)
+    return FUSED_ROUTE if FUSED_ROUTE >= 0 else (3 if a2.shape[0] // CH in _T64_LENGTHS else 0)
 
 
 def _epilogue_tma_enabled(s: int, n: int, *, training: bool) -> bool:
