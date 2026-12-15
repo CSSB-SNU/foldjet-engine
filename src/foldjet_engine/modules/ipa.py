@@ -95,11 +95,11 @@ class InvariantPointAttention(BackendModule, MasterWeights):
 
     # history: docs/version_history/modules.ipa.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
 
     backends = ("pytorch", "cuda", "triton")
 
-    #: ``cuda`` takes the fused path (``kernels/ipa/cuda/ipa_fused.cu``) where it supports the call; ``False`` = the attention-only kernel and
+    #: ``cuda`` takes the fused path (``kernels/ipa/cuda/ipa_tc.cu``) where it supports the call; ``False`` = the attention-only kernel and
     #: torch read-out of the first release (kept for comparison, and for the widths the fused kernels do not take).
     fused: ClassVar[bool] = True
 
@@ -314,7 +314,7 @@ class InvariantPointAttention(BackendModule, MasterWeights):
         )
 
     def _fused_unsupported(self, single, pair, rotations, translations) -> str | None:
-        """Why the fused H100 path (``kernels/ipa/cuda/ipa_fused.cu``) cannot take this call, or ``None``: fp32 everywhere, AF2-Multimer's
+        """Why the fused H100 path (``kernels/ipa/cuda/ipa_tc.cu``) cannot take this call, or ``None``: fp32 everywhere, AF2-Multimer's
         per-head widths, a token axis the key-side kernel's shared memory holds."""
         from foldjet_engine.kernels.ipa.cuda.fused import supported
 

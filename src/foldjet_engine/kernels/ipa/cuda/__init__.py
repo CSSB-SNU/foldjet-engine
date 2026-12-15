@@ -65,13 +65,13 @@ def prebuild(target, rows):
 
 @functools.lru_cache(maxsize=None)
 def fused_ext(arch: str = "sm90"):
-    """The fused read-out / projection-side extension of ``arch`` (``ipa_fused.cu``; only ``"sm90"``)."""
+    """The fused read-out / projection-side extension of ``arch`` (``ipa_tc.cu``; only ``"sm90"``)."""
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
     return load_extension(
-        name=f"ipa_fused_{arch}",
-        sources=[str(_dir / "ipa_fused.cu")],
+        name=f"ipa_tc_{arch}",
+        sources=[str(_dir / "ipa_tc.cu")],
         extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes(_ARCH[arch])],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,

@@ -17,3 +17,4 @@ Each entry: `- **N** (date): text`.
 - **cuda:h100_sm90 = 1** (2026-12-14): the fused path (`kernels/ipa/cuda/ipa_fused.cu`): projections, attention, read-out and their
   backward in a handful of kernels instead of the attention-only kernel plus torch ops. Faster than AF2/XLA at L = 64 / 128 / 215 / 384
   (1.2x to 2.6x, forward and forward+backward); accuracy against fp64 unchanged. `fused = False` is the first release's path.
+- **cuda:h100_sm90 = 2** (2026-12-15): the tensor-core fused path (`kernels/ipa/cuda/ipa_tc.cu`, 3xTF32 pair-bias / aggregation / per-head GEMMs, streaming softmax); forward 1.42-2.34x and forward+backward 1.36-2.08x AF2/XLA at L=64..640; accuracy against fp64 unchanged (docs/h100/ipa.md).

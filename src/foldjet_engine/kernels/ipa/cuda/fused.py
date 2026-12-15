@@ -1,8 +1,8 @@
-"""The fused ``cuda`` path of invariant point attention: the whole module in one autograd Function (``ipa_fused.cu``).
+"""The fused ``cuda`` path of invariant point attention: the whole module in one autograd Function (``ipa_tc.cu``).
 
 Forward: ONE cuBLAS GEMM for the six projections, a prep kernel (frame transform into the global frame, packed features), the attention /
 read-out kernel (pair bias, logits, softmax, the three aggregations, the return into the query's frame, the norms, written as the output
-projection's input row), and the output projection's GEMM. Backward: the same in reverse (``ipa_fused.cu`` documents each kernel); the
+projection's input row), and the output projection's GEMM. Backward: the same in reverse (``ipa_tc.cu`` documents each kernel); the
 gradients into every parameter, ``single``, ``pair`` and the frames come out of the one Function.
 """
 

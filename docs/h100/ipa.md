@@ -138,3 +138,36 @@ AF2-Multimer's widths (12 heads x 16 scalar, 4 / 8 points, d_pair 128; the 4-hea
 `InvariantPointAttention.fused = False` restores the first release's path. Median CUDA-graph replay, ms, forward / forward+backward
 (static gradient buffers, as before), against AF2/XLA: L=64 0.053/0.174 vs 0.137/0.406; L=128 0.076/0.253 vs 0.162/0.498; L=215
 0.130/0.440 vs 0.195/0.688; L=384 0.238/0.811 vs 0.303/0.999. Accuracy against fp64 is that of the reference (see the table above).
+
+## Tensor-core path, `cuda:h100_sm90` 2 (2026-12-15)
+
+Measured first (CUPTI per-kernel traces, only to locate cost; L=512 forward): the previous fused path spent 399 of its 461 us in ONE
+CUDA-core kernel (`ipa_fwd_k`, one block per query, re-reading the packed key / value features and the pair row from L2 for every query);
+AF2/XLA runs its large GEMMs as TF32 tensor-core kernels (cutlass `s1688`, `sm90_xmma ... tf32f32`) for every term including the point term
+(hence its error, 7x the engine's). The L^2 part is therefore not tensor-core-bound but traffic- and latency-bound in the engine.
+
+`kernels/ipa/cuda/ipa_tc.cu` (`ipa_tc_sm90`) replaces the per-query kernel by streaming kernels: the pair bias (`rowdot_k`) and the pair
+aggregation (`pairagg_k`) are 3xTF32 `mma.m16n8k8` GEMMs (operands split into a TF32 head and tail, fp32 accumulation) that read the pair once
+each; the logit / softmax (`logits_k`) stays fp32 FFMA (the cancelling bilinear point form, 16 queries a block so the key features are reused);
+the per-head aggregations (`headgemm_k`) are 3xTF32 with the key axis split across a block's warps. The backward is the same split
+(`dsoft_k`, `dpair_k`, three `headgemm_k`, a W_b-partials `pairagg_k`, a per-token finish); column 28 of the packed query / key rows is 1, so
+S_q and S_k come out of the same GEMMs. No atomics: bitwise reproducible.
+
+Accuracy against fp64 (released weights, 215 tokens, rms): forward 9.51e-3, d single 0.212, d pair 1.02e-3, d rotations 1.178, d
+translations 0.1925, d point weights 1.98 (the reference 1.86; XLA: 6.8e-2 / 5.40 / 1.06e-2 / 19.0 / 4.27) -- unchanged to three figures
+except the point weights (+7 %).
+
+Speed, CUDA-graph replay, 30 repeats, median ms, forward / forward+backward (static gradient buffers; JAX timed as block_until_ready wall
+time, the established protocol), spread (min..max) under 3 % of the median on every cell:
+
+| L | AF2/XLA | engine cuda | speedup fwd / fwd+bwd |
+|---|---|---|---|
+| 64 | 0.138 / 0.405 | 0.059 / 0.195 | 2.34 / 2.08 |
+| 128 | 0.158 / 0.479 | 0.076 / 0.258 | 2.10 / 1.86 |
+| 215 | 0.190 / 0.665 | 0.106 / 0.377 | 1.79 / 1.76 |
+| 384 | 0.289 / 0.934 | 0.203 / 0.685 | 1.42 / 1.36 |
+| 512 | 0.392 / 1.339 | 0.269 / 0.937 | 1.45 / 1.43 |
+| 640 | 0.573 / 2.060 | 0.388 / 1.347 | 1.48 / 1.53 |
+
+`fused.MAX_LENGTH` stays 700. Remaining cost at L=384 (kernel us, forward): `pairagg_k` 47, `rowdot_k` 46 (each reads 75 MB of pair; the
+DRAM floor is ~23 us), two cuBLAS fp32 GEMMs 35, `logits_k` 33.
