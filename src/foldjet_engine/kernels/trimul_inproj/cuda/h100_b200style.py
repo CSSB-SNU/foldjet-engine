@@ -30,6 +30,8 @@ R = T.SOURCES / "b200style"
 WIDTHS = (256, 384, 512)
 #: Inference at L % 128 == 64 on the any-L row form instead of the token-flat kernels (``integrations.trimul_h100.ROWPAD_ODD64``)
 ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+#: A/B measurement switch (default off): the any-L form at L % 128 == 0 as well (``integrations.trimul_h100.ROWPAD_EVEN128``)
+ROWPAD_EVEN128 = os.environ.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
 #: Inference-only widths (Mol-1: pair = hidden = 448 / 320, 7 x 64 and 5 x 64): one direction, no grad. The direct K1 (K1Cfg<D, D>) and the
 #: static K3 whose last column block is narrower than the others (``h100_b200style_static``: 448 = 256 + 192, 320 = 192 + 128); no
 #: training build exists for them (``integrations.trimul_h100`` serves them for inference only).
@@ -605,8 +607,9 @@ def rowpad_serves(x, direction):
             # D512 and the bidirectional wide widths: the any-L form at the odd 64-multiples (len64); the token-flat path keeps L % 128 == 0
             or (
                 x.shape[-1] in (256, 384, 512, *INFER_WIDTHS)
-                and x.shape[1] % 128 != 0
-                and (ROWPAD_ODD64 or x.shape[1] % 64 != 0)
+                and x.shape[-1] != 512  # (k3reorder.cu, the D512 K3, has no ROWPAD form: the launch below would fault)
+                and (x.shape[1] % 128 != 0 or ROWPAD_EVEN128)
+                and (ROWPAD_ODD64 or ROWPAD_EVEN128 or x.shape[1] % 64 != 0)
                 and (direction != 0 or x.shape[-1] in (256, 384, 512))
             )
         )
