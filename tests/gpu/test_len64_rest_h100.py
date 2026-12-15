@@ -220,3 +220,25 @@ def test_transition_d128_n2_native64_is_bit_identical(length: int) -> None:
     y = _transition_ref(x[:4096], g, b, wa, wb, ws)
     e = [float((outs[k][:4096].double() - y).pow(2).mean().sqrt() / y.pow(2).mean().sqrt()) for k in (False, "t64")]
     assert e[1] <= e[0] * 1.01
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320])
+def test_transition_d128_n4_s64_is_bit_identical(length: int) -> None:
+    """The streamed per-warpgroup native 64-row forward (s64, D128 n = 4, selectable, off by default) adds the hidden chunks in the 128-row kernel's order."""
+    from foldjet_engine.kernels.transition.cuda import fused_sm90a as f1
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    g, b, wa, wb, ws = _transition_weights(128, 4, dev)
+    wst = ws.t().contiguous()
+    x = torch.randn(length * length, 128, device=dev).bfloat16()
+    saved = f1.T64
+    try:
+        f1.T64 = False
+        ref = f1._fwd_launch(x, g, b, wa, wb, wst, 1e-5, False)[0].clone()
+        f1.T64 = "s64"
+        out = f1._fwd_launch(x, g, b, wa, wb, wst, 1e-5, False)[0].clone()
+    finally:
+        f1.T64 = saved
+    assert torch.equal(ref, out)

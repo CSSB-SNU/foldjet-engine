@@ -151,6 +151,8 @@ def t64_applies(rows: int, save: bool, n: int) -> str:
         return "r64" if n == 2 and rows >= R64_MIN_ROWS else ""
     if T64 == "t64":
         return "t64"
+    if T64 == "s64":
+        return "s64" if n == 4 else "r64"
     return "r64" if n == 2 else "c64"  # T64 in ("r64", "c64", True): the resident-weight native build of this width
 
 
