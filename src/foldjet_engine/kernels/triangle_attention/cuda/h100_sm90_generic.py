@@ -653,7 +653,7 @@ def _forward(
                 q, k, k, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr, vt=vt, vscale=vs
             )
         elif t64 and need:  # training: the bf16 tail-tile core (saved sbias padded to a key tile)
-            o, lse, _, u = _t64.core_fwd().triattn_fwd(q, k, v, sbias, scale, need, gt, need)
+            o, lse, _, u = _t64.core_fwd(L).triattn_fwd(q, k, v, sbias, scale, need, gt, need)
         elif t64:  # the tail-tile core (the bias rows padded to a key tile, -inf past L)
             o, lse, _, u = _t64.core_h16().triattn_fwd_h16(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L))
         elif h16:  # inference: the dead trailing key tiles skipped
@@ -844,7 +844,7 @@ def train_backward(
             return dall5.as_strided(shp, dall5.stride(), i * HD)
 
         if t64:
-            e.triattn_bwd_kv(q, k, v, sbias, do5, lse, delta, scale, slot(1), slot(2), _t64.native("KV"))
+            e.triattn_bwd_kv(q, k, v, sbias, do5, lse, delta, scale, slot(1), slot(2), _t64.native("KV", L))
         else:
             e.triattn_bwd_kv(q, k, v, sbias, do5, lse, delta, scale, slot(1), slot(2))
         dbias = torch.zeros(B, H, L, L, device=x.device, dtype=torch.float32)
