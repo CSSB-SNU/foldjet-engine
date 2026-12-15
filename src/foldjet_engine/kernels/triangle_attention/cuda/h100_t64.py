@@ -244,3 +244,17 @@ def front3(defs: tuple[str, ...] = (), y16: bool = False):
         ],
         verbose=False,
     )
+
+
+@functools.lru_cache(maxsize=None)
+def core_w64(defs: tuple[str, ...] = ()):
+    """The inference core with 64 as the native query and key granularity (``triattn_w64_sm90.cu``): sbias [B, H, S, S], nothing padded;
+    ``triattn_fwd_w64(.., bias_transposed, cw)``, cw = consumer warpgroups per CTA."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_w64{tag}_v1",
+        sources=[str(_SRC / "triattn_w64_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
