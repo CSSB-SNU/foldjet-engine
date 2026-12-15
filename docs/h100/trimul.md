@@ -459,3 +459,17 @@ L448 / L704 1.06 / 1.07 / 1.06) come from the legacy 384 / 768 path (`h100_wide_
 D448's backward is run-to-run nondeterministic (atomic column sums of the aux unit, 7 of 12 tensors differ by a few bf16 ulps between two runs of the
 plain schedule); the A/B and `test_balanced_training_matches_the_plain_schedule` compare y and dx bit-exactly except for D448's dx and every parameter
 gradient within 2^-7 of the maximum.
+
+## D256 inference at L320: dynamic ring K1, and the 64-token K1 that lost (2026-12-15, H100)
+
+- The D256 ring K1 (schedule 6) claims its tiles from a per-launch counter at L320, one and two directions (`h100_b200style_balance.patch_ring_dyn`,
+  `DYN_K1`, `FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC=0` turns it off): the CTA's first tile is `blockIdx.x`, later ones are taken from the counter and handed to the
+  consumers through an 8-entry shared queue. K1 109.3 -> 100.5 us at L320; module 253.1 -> 248.6 us (outgoing), 252.6 -> 246.4 (incoming), bidirectional
+  415.4 -> 413.9. Planes bit-identical to the static schedule (`test_dynamic_ring_k1_is_bit_identical_to_the_static_schedule`). Other lengths (L192 110 vs 104 us,
+  L448 - L832) gain nothing, so the claim is on at L320 only. A dynamic K3 gained nothing.
+- Per-CTA tracing: a lone K1 tile takes 11 - 12 us, 16 us in a contended wave (L2 weight stream); static striding leaves a 88 - 97 us spread of CTA finish times.
+- A native 64-token K1 tile (`NATIVE64`, `FOLDJET_ENGINE_TRIMUL_K1_NATIVE64=1`, off by default: one consumer warpgroup per CTA, two CTAs per SM, n64 weight
+  blocks) streams the weights twice per token and is slower than the 128-token ring K1 from L192 on (module, same process): L192 1.03, L256 1.08, L320 1.08,
+  L384 1.11, L512 1.14, L768 1.18, L960 1.20 (L64 0.80, L128 1.01). Two warpgroups sharing one ring must run the same weight block, so independent 64-token
+  tiles need private rings (the same doubled stream); a multicast cluster is one 128 tile in two CTAs (same wave count), and the 64-granular residual of the
+  dynamic claim is about 3.5 us of 248 (100.5 us measured against 800 x 16 us / 132 = 97 us).
