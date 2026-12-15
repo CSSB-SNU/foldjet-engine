@@ -1,9 +1,16 @@
 """K1 consumes row-major projection weights and the original token mask."""
 
+import os
+
 from foldjet_engine.kernels._device import num_sms
 from . import h100_b200style as K
+from . import h100_b200style_balance as B
 from . import h100_uni_wide_inference as I
 from . import _h100_runtime as T
+
+
+#: The wave-balanced tile schedule (h100_b200style_balance) for the calls whose last wave is mostly idle
+BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
 
 
 #: FP8-plane K1 tiles (the n128 blocks the e4m3 store needs; D256 is the shipped direct tile)
@@ -51,11 +58,11 @@ def _smem(d, cfg):
 
 
 @T.device_cache
-def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False):
+def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False):
     """lnm / extra: measurement builds only (lnm 0 = no input LayerNorm, extra e.g. -DTMN_K1_DIAG=2)."""
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
-    name = "mw_b200style_k1_direct"
+    name = "mw_b200style_k1_direct" + ("_bal" if bal else "")
     body = (
         '#include "tmn_kernels.cuh"\n'
         f"using C=tmn::K1Cfg<{d},{h},false,{a},{b},{slots},{sk},{schedule}>;\n"
@@ -69,7 +76,7 @@ def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False):
         "-arch=sm_90a",
         "--cubin",
         "-lineinfo",
-        f"-I{K._headers_k1_release() if _release(cfg) else K._headers(False)}",
+        f"-I{B.headers(_release(cfg)) if bal else K._headers_k1_release() if _release(cfg) else K._headers(False)}",
         f"-DMW_MINB={mb}",
         "-DMW_K1_STREAM=1",
         "-DTMN_MASK_TEMPLATE=1",
@@ -87,7 +94,7 @@ def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False):
         *(["-DTMN_K1_EARLY_REL=1"] if _release(cfg) else []),
     ]
     smem = _smem(d, cfg)
-    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1_direct").kernel(name)
+    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1_direct" + ("_bal" if bal else "")).kernel(name)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
 
@@ -210,7 +217,10 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
         raise ValueError("FP8 planes need 64-token plane row segments (TMA stores) and planes padded to 16")
     if f8c is not None and (not f8 or _ring(cfg) is False or d % 128):
         raise ValueError("FP8 compute K1 needs the FP8 planes, the ring schedule and a width that is a multiple of 128")
-    kernel, smem = _kernel(d, h, cfg, *diag, f8=f8, f8c=f8c is not None)
+    tj = -(-np_ // b)
+    tiles = (-(-(rows if rows != n else np_) // a)) * tj
+    bal_s, bal_full = (0, 0) if (f8 or f8c is not None or _ring(cfg) or not BALANCE) else B.plan(tiles, mb * num_sms(x.device.index), 2 * h // _block(cfg))
+    kernel, smem = _kernel(d, h, cfg, *diag, f8=f8, f8c=f8c is not None, bal=bool(bal_s))
     if f8c is not None:  # e4m3 weights packed for the ring (the host built them once: static scales), the input scale in the LN affine
         weights = [f8c.wq]
         gi, bi = f8c.gs, f8c.bs
@@ -232,8 +242,6 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
             lambda: [_packed([w * 0.5 for w in weights], cpb)] if _ring(cfg) else [w * 0.5 for w in weights],
             capture_reads_eager=not torch.is_grad_enabled(),
         )
-    tj = -(-np_ // b)
-    tiles = (-(-(rows if rows != n else np_) // a)) * tj
     fields = [
         I._map(
             x, [64, b, a], [d, n, rows], [n * d * 2, d * 2] if transposed else [d * 2, n * d * 2]
@@ -272,6 +280,8 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
         1,
         0 if rows == n else rows,  # K1Params.rows (batched samples; 0 = one sample), before K1ParamsQ.tm_wq
         int(f8 and transposed),  # K1Params.stats_t (TMN_K1_F8): LN_in stats stored at the swapped pair token
+        bal_s,  # K1Params.bal_s / bal_full (h100_b200style_balance; 0 = the plain tile loop)
+        bal_full,
         *(
             (
                 [
@@ -299,7 +309,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
     param = T._launch_module().Struct(fields)
     assert len(param.pack()) == (1088 if f8 else 1024)
     kernel.launch(
-        (min(tiles, mb * num_sms(x.device.index)), 1, 1),
+        (mb * num_sms(x.device.index) if bal_s else min(tiles, mb * num_sms(x.device.index)), 1, 1),
         (128 * (a * b // 64 + 1), 1, 1),
         [param],
         smem,

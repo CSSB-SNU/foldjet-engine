@@ -34,6 +34,8 @@ ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
 #: static K3 whose last column block is narrower than the others (``h100_b200style_static``: 448 = 256 + 192, 320 = 192 + 128); no
 #: training build exists for them (``integrations.trimul_h100`` serves them for inference only).
 INFER_WIDTHS = (320, 448)
+#: The wave-balanced K3 schedule (h100_b200style_balance) for the inference calls whose last wave of token tiles is mostly idle
+BALANCE_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
 #: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
 #: flow model: pair 384, tri_mult_c 256.
@@ -705,6 +707,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         cfg = _output_config(d)
         from . import h100_b200style_static as S
 
+        bal3 = (0, 0)
         pipe = ds is None and (d, h) in S.PIPELINED  # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training
         assert plan is None or pipe
         assert not regen or (pipe and save)
@@ -715,7 +718,12 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                 + (("-DK3OV_MUB=1",) if tout is not None else ())
             )
         elif not save and ds is None:
-            kernel, smem = S.output_kernel(d, h, _inference_output_config(d))
+            icfg = _inference_output_config(d)
+            if BALANCE_K3 and m % 128 == 0 and plan is None:
+                from . import h100_b200style_balance as _B
+
+                bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // icfg[0]))
+            kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]))
         else:
             kernel, smem = _output_kernel(d, h, cfg, save)
         bn = cfg[0]
@@ -744,6 +752,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             mu,
             rs,
             n,
+            *(bal3 if bal3[0] else ()),  # K3Params.bal_s / bal_full (h100_b200style_balance)
         ]
         if tout is not None:   # K3OV_MUB: the LN_out mean (hi, lo) into t's extra rows
             from .h100_b200style_k3gate import mub
@@ -754,7 +763,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
 
             fields += k3_fields(plan, n, x, y)
         kernel.launch(
-            (min(m // 128, num_sms(x.device.index)), 1, 1),
+            (num_sms(x.device.index) if bal3[0] else min(m // 128, num_sms(x.device.index)), 1, 1),
             (384, 1, 1),
             [T._launch_module().Struct(fields)],
             smem,
