@@ -78,3 +78,67 @@ def test_odd_64_matches_pytorch(case, length: int, train: bool) -> None:
     assert all(torch.isfinite(x.float()).all() for x in a)
     assert all(_rel(x, y) < 0.03 for x, y in zip(a, b, strict=True))
     assert len(ga) == len(gb) and all(_rel(x, y) < 0.1 for x, y in zip(ga, gb, strict=True))
+
+
+def _transition_weights(d: int, n: int, dev):
+    g = torch.randn(d, device=dev).abs().add(0.5).float()
+    b = torch.randn(d, device=dev).float() * 0.1
+    h = n * d
+    wa = (torch.randn(h, d, device=dev) / d**0.5).bfloat16()
+    wb = (torch.randn(h, d, device=dev) / d**0.5).bfloat16()
+    ws = (torch.randn(d, h, device=dev) / h**0.5).bfloat16()
+    return g, b, wa, wb, ws
+
+
+def _transition_ref(x, g, b, wa, wb, ws):
+    xf = x.double()
+    xn = (xf - xf.mean(-1, keepdim=True)) / (xf.var(-1, unbiased=False, keepdim=True) + 1e-5).sqrt() * g.double() + b.double()
+    return xf + (torch.nn.functional.silu(xn @ wa.double().T) * (xn @ wb.double().T)) @ ws.double().T
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320, 704])
+@pytest.mark.parametrize("d,n", [(384, 4), (384, 2), (512, 4), (512, 2)])
+def test_transition_wide_tail_is_bit_identical(d: int, n: int, length: int) -> None:
+    """The wave-balanced D384 / D512 forward cuts only the schedule: inference and saving outputs equal the plain build's bits."""
+    from foldjet_engine.kernels.transition.cuda import fused_wide_sm90a as fw
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    g, b, wa, wb, ws = _transition_weights(d, n, dev)
+    x = torch.randn(length * length, d, device=dev).bfloat16()
+    outs = {}
+    try:
+        for tail in (False, True):
+            fw.TAIL_BALANCE = tail
+            outs[tail] = [[t.clone() for t in fw._fwd_launch(x, g, b, wa, wb, ws, 1e-5, save, None)] for save in (False, True)]
+    finally:
+        fw.TAIL_BALANCE = True
+    for plain, tailed in zip(outs[False], outs[True], strict=True):
+        assert all(torch.equal(p, q) for p, q in zip(plain, tailed, strict=True))
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [192, 320, 704])
+@pytest.mark.parametrize("n", [2, 4])
+def test_transition_d128_tail_accuracy(n: int, length: int) -> None:
+    """D128 tail pieces: whole-wave rows bit-identical to the plain build, every row as accurate as the plain build against fp64."""
+    from foldjet_engine.kernels.transition.cuda import fused_sm90a as f1
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    g, b, wa, wb, ws = _transition_weights(128, n, dev)
+    wst = ws.t().contiguous()
+    x = torch.randn(length * length, 128, device=dev).bfloat16()
+    outs = {}
+    try:
+        for tail in (False, True):
+            f1.TAIL_BALANCE = tail
+            outs[tail] = f1._fwd_launch(x, g, b, wa, wb, wst, 1e-5, False)[0].clone()
+    finally:
+        f1.TAIL_BALANCE = True
+    y = _transition_ref(x, g, b, wa, wb, ws)
+    whole = (length * length // 128) // 132 * 132 * 128
+    assert torch.equal(outs[False][:whole], outs[True][:whole])
+    err = [float((o.double() - y).pow(2).mean().sqrt() / y.pow(2).mean().sqrt()) for o in (outs[False], outs[True])]
+    assert err[1] <= err[0] * 1.01
