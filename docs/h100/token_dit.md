@@ -254,7 +254,13 @@ a native-64 route (`FOLDJET_ENGINE_TOKEN_NATIVE64`, default 1; 0 = the 128-row r
   24.4; M <= 1280 and M >= 2240 cuBLAS 11-14 / 20-37 vs 14.7 / 23-58).
 - **Attention core**: the 64-row build (one query warpgroup per CTA) at the odd multiples as before (`native64=` forces it at the even ones:
   `FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL`, default 0 -- at the even lengths the 128-row build is faster, L 704 5 samples 104 vs 82 us for 64-row).
-  A native-64 rewrite of the core itself is not done.
+- **Native-64 attention core** `attn_tf32_t64kv.cu` (`FOLDJET_ENGINE_TOKEN_T64_MAXL`, default 0 = off; bit-identical to the 128-row core): 64-row tiles, one query
+  warpgroup per CTA, K / V TMA-multicast over a cluster of 2-4 row tiles of one (head, sample) (`FOLDJET_ENGINE_KV_CS` forces the cluster size; cluster size
+  1..8 changes nothing at L 384, so it is not the L384 gap). Built BLKSM=4, STAGES=1 (the 2 x 2 build lost 48 % at L 384, 5 samples: 39.5 vs 26.4 us, because
+  its CTAs per SM x stages did not match the wave). Measured 5 samples, us, 128-row core vs native: L256 17.0 / 15.3, 320 28.4 / 25.0, 384 26.8 / 28.8,
+  512 56.3 / 53.8, 640 71.3 / 74.2, 768 91.4 / 84.4, 960 169.6 / 141.3, 1024 155.8 / 144.9. At 1 sample the native core is 5-14 % slower above L 512 (half the
+  K / V reuse per warpgroup; 2 samples: mixed), so it stays opt-in. Negative results: a ping-pong (staggered warpgroup) SwiGLU m64 was 30-40 % slower than the
+  lockstep tile (own rings per warpgroup double the smem traffic); HT 128 (2 stages) is slower everywhere. No ncu analysis of the remaining L384 / 640 / 896 gaps.
 - **H100 side stream** (the B200 fork schedule, fp32): pair bias + gate GEMM beside the chain, v^T beside the q|k|g GEMM; off at d_pair >= 256, L 256
   (costs 8-16 % there). `FOLDJET_ENGINE_TOKEN_H100_STREAMS=0` disables it.
 - Numerics: not bit-identical to the 128-row route (the 64-wide k loop is the same, but h is rounded RNA before the squeeze and the squeeze order differs

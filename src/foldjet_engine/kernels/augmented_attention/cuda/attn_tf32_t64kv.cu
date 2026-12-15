@@ -1506,6 +1506,7 @@ void attn_tf32_inf(torch::Tensor qkg, torch::Tensor vt, torch::Tensor bias_all, 
   }
   int kv = 1;                                                            // the row tiles of a (head, sample) in a cluster: the K / V tiles are loaded once, multicast
   for (int c = KV_CS_MAX; c >= 2; --c) if ((L / QM) % c == 0) { kv = c; break; }
+  if (const char* e = std::getenv("FOLDJET_ENGINE_KV_CS")) { const int c = std::atoi(e); if (c >= 1 && c <= 8 && (L / QM) % c == 0) kv = c; }   // experiments
   launch<true, false>((int)S, L, mq, mk, mvt, bias, nullptr, nullptr, nullptr, base, (long)rs, (long)goff, hk ? reinterpret_cast<const uint8_t*>(kmask->data_ptr()) : nullptr, kv);
 }
 

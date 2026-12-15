@@ -257,6 +257,8 @@ TF32_RAGGED_MIN_L = 320
 #: multiple of 64; "rq" -- 128-row build, ragged last tile, at the odd ones from TF32_RAGGED_MIN_L (64-row build below); "128" -- the 128-row build at the 128-multiples, the 64-row build (``ODD_TF32_DEFS``) at the odd ones (the pre-ragged route).
 TF32_ROUTE = "auto"
 T64_DEFS: tuple[str, ...] = ()  # build overrides of attn_tf32_t64.cu (BSTAGES=, MINB_DKV=, MINB_DQB=, BLKSM=)
+# the inference forward: four one-warpgroup CTAs per SM, one stage each (measured: wave and latency hiding at 5 samples)
+T64KV_DEFS: tuple[str, ...] = ("BLKSM=4", "STAGES=1")
 
 
 def tf32_native64(L: int) -> bool:
@@ -350,7 +352,7 @@ def tf32_gated_inference(qkg, vt, bias_all, block, S, goff, nh=H, dh=D, kmask=No
     ``kmask`` the bool key mask [L] or None: as ``gated_inference``'s. ``native64``: the 64-row-tile build (one query warpgroup per CTA, the
     grid S x 16 x L / 64) at EVERY multiple of 64 -- the build the odd multiples always used; the default keeps the 128-row build at the even ones."""
     if t64:  # ``attn_tf32_t64.cu``: 64-row / 64-key tiles by design, every multiple of 64
-        _ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64_DEFS)).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
+        _ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS)).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
         return
     defs = tf32_fwd_defs(nh, dh) + (ODD_TF32_DEFS if native64 or odd_length(bias_all.shape[-1]) else ())
     _ext("attn_tf32", defs).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
@@ -585,7 +587,7 @@ def prebuild(target, rows):
             ext("attn_tf32", (*tf32_fwd_defs(nh, dh), *ODD_TF32_DEFS))  # the odd multiples of 64
             ext("attn_tf32_rq", (*tf32_fwd_defs(nh, dh), "RAGGED_Q=1"))  # the odd multiples of 64 from TF32_RAGGED_MIN_L: 128-row tiles, ragged last
             ext("attn_tf32_t64", (*tf32_fwd_defs(nh, dh), *T64_DEFS))  # native 64 (TF32_ROUTE "t64")
-            ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64_DEFS))  # native 64 inference forward, K / V multicast over a cluster of row tiles
+            ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS))  # native 64 inference forward, K / V multicast over a cluster of row tiles
         for nh, dh in layouts(_ATTN_TF32_BWD, "f32"):
             td = tf32_defs(nh, dh)
             ext("attn_tf32", td)  # tf32_backward
