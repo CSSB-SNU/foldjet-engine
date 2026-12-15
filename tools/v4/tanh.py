@@ -42,7 +42,7 @@ for N in (128, 192, 320, 448):
     rec = dict(N=N, S=S)
     if N % 128 == 0:
         fe = lambda: f3.pwa_fwd3(w16, v, y, wg, wo, m, False, 1, 3, 1, 0, None, 1.0)
-        rec["exact_us"] = t(fe); rec["exact_rms_max"] = st(fe()[0] if isinstance(fe(), tuple) else fe(), ref)
+        rec["exact_us"] = t(fe); rec["exact_rms_max"] = st(fe()[0], ref)
     else:
         fe = lambda: fx.pwa_fwd_odd(w16, v, y, wg, wo, m, 1, False, 0)
         ftn = lambda: ft.pwa_fwd_odd(w16, v, y, wg, wo, m, 1, False, 0)
