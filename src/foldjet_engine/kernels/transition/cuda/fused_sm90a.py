@@ -128,12 +128,28 @@ def _fwd_tuning_flags(save: bool) -> list[str]:
     return [f"-D{k}={v}" for k, v in t.items()] + ["-DRESIDENT=0", "-DSPLIT2=0"]
 
 
-def _ext(ctas: int, dw_repl: int, save: bool, n: int = 4):
-    return _build_ext(ctas, dw_repl, save, n)  # one cache key per build, however the caller spells n
+#: Wave-balanced inference forward (the ``tail`` build, transition_fused_fwd_tail_sm90a_kernel.cu): the leftover 128-row tiles of a part-filled
+#: last wave run as 64-row hidden-split pieces. OFF: measured slower than the plain schedule on H100 (L192 n4 52.5 vs 42.0 us, n2 34.7 vs
+#: 28.8; L320 97.0 vs 87.0, 64.0 vs 59.0): a piece is latency-bound (LayerNorm + a four-chunk weight fetch), as long as a whole tile. Kept for
+#: the record; tests and benches flip this to compare both schedules in one process.
+TAIL_BALANCE = False
+
+
+def tail_applies(rows: int, sms: int, ctas: int, save: bool) -> bool:
+    """Whether the tail build differs from the plain one: inference, one CTA per SM, at least one whole wave and a leftover that, cut in two, fits one wave."""
+    if not TAIL_BALANCE or save or ctas != sms or rows % ROWS:
+        return False
+    tiles = rows // ROWS
+    left = tiles % sms
+    return tiles >= sms and left > 0 and 2 * left <= sms
+
+
+def _ext(ctas: int, dw_repl: int, save: bool, n: int = 4, tail: bool = False):
+    return _build_ext(ctas, dw_repl, save, n, tail)  # one cache key per build, however the caller spells n
 
 
 @functools.lru_cache(maxsize=32)
-def _build_ext(ctas: int, dw_repl: int, save: bool, n: int):
+def _build_ext(ctas: int, dw_repl: int, save: bool, n: int, tail: bool = False):
     """Build for a given SM count. ``ctas`` is in the module name, so a second device with a
     different multiprocessor count gets its own build rather than a silently wrong grid.
 
@@ -148,10 +164,10 @@ def _build_ext(ctas: int, dw_repl: int, save: bool, n: int):
     # The input-slot release now waits for all epilogue readers. Keep a distinct
     # identity so an older prebuilt kernel cannot satisfy the corrected build.
     return load_extension(
-        name=(f"transition_fused_sm90a_c{ctas}_r{dw_repl}_s{int(save)}_input_barrier_v1" + (f"_n{n}" if n != 4 else "") + "_fwdtune1"),
+        name=(f"transition_fused_sm90a_c{ctas}_r{dw_repl}_s{int(save)}_input_barrier_v1" + (f"_n{n}" if n != 4 else "") + "_fwdtune1" + ("_tail1" if tail else "")),
         sources=[
             str(_dir / "transition_fused_sm90a.cu"),
-            str(_dir / "transition_fused_fwd_sm90a_kernel.cu"),
+            str(_dir / ("transition_fused_fwd_tail_sm90a_kernel.cu" if tail else "transition_fused_fwd_sm90a_kernel.cu")),
             str(_dir / "transition_fused_bwd_sm90a_kernel.cu"),
         ],
         extra_cuda_cflags=[
@@ -273,7 +289,8 @@ def _fwd_launch(
     config = _select_schedule(args, backward=False, save=save)
     if _is_fake(x, wa):
         return _fwd_launch_fake(*args)
-    return tuple(_ext(config["ctas"], config["dw_repl"], save, wa.shape[0] // 128).transition_fused_fwd(*args))
+    tail = tail_applies(x.shape[0], num_sms(x.device), config["ctas"], save)
+    return tuple(_ext(config["ctas"], config["dw_repl"], save, wa.shape[0] // 128, tail).transition_fused_fwd(*args))
 
 
 def _bwd_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws, fp32_dw=False):
