@@ -12,7 +12,7 @@ def run(e, q, k, v, sb, do, lse, delta, S):
     dq = e.triattn_bwd_q(q, k, v, sb, do, lse, delta, D ** -0.5, db, None)
     return dk, dv, dq, db
 for S in [int(a) for a in sys.argv[1:] if a != "--noeq"]:
-    for N in ((S, S - 3, 5) if not noeq else (S,)):
+    for N in ((S - 3, 5, S) if not noeq else (S,)):
         g = torch.Generator(device=dev).manual_seed(S + N)
         mk = lambda: torch.randn(1, N, S, H, D, device=dev, generator=g).bfloat16()
         q, k, v, do = mk(), mk(), mk(), mk()

@@ -39,7 +39,7 @@ with open(out, "a") as sink:
             for v in ("old", "new"):
                 t[v].append(step_time(case, base, v))
         rec["old_ms"], rec["new_ms"] = min(t["old"]), min(t["new"])
-        rec["pytorch_ms"] = min(step_time(case, base, "new", "pytorch") for _ in range(2))
+        rec["pytorch_ms"] = 0.0 if "--nopt" in sys.argv else min(step_time(case, base, "new", "pytorch") for _ in range(2))
         if acc:
             t64._core_bf16, t64._bwd = new_core, new_bwd
             recs = A.measure_case(case, cfg, device=dev)
