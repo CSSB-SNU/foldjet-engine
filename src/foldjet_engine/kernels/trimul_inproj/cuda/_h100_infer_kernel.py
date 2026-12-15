@@ -474,14 +474,13 @@ class Kernels:
             self._units[(cz, ch)] = u
         return u
 
-    def kernel(self, cz, ch, name, smem, bal=False):
-        key = ("bal", name) if bal else name   # the wave-balanced build is a unit of its own (bal_unit)
-        k = self._kern.get(key)
+    def kernel(self, cz, ch, name, smem):
+        k = self._kern.get(name)
         if k is None:
-            k = (self.bal_unit(cz, ch) if bal else self.unit(cz, ch)).kernel(name)
+            k = self.unit(cz, ch).kernel(name)
             if k.max_dynamic_smem is None or k.max_dynamic_smem < smem:
                 k.set_max_dynamic_smem(smem)
-            self._kern[key] = k
+            self._kern[name] = k
         return k
 
     def packed_ring(self, cz, ch):
@@ -578,7 +577,6 @@ class Kernels:
         grid_limit=0,
         token_mask=False,
         rows=None,
-        bal=False,
     ):
         """z [N, N, cz] contiguous (bf16 or fp32); mask None or fp32 [N, N] contiguous; w = packed weights (ops.pack_weights); ab = planes
         [2 ch, Np, Np] bf16 (fully written incl. zero pads).  transpose=True reads z (and mask) with the token axes swapped: the planes then hold
@@ -630,22 +628,16 @@ class Kernels:
         # w["wq"] = (W_l, W_lg, W_r, W_rg), row-major bf16 [ch, cz]: K1 reads them in place (K1ParamsQ.tm_wq, pad0 = 1) and no
         # packed w1 exists; otherwise w["w1"] is the host-packed [4 ch, cz] block-interleaved matrix.
         wmode = self._k1_weight_mode(w, cz, ch)  # 0 packed w1 | 1 in place (row-major)
-        plan_key = ("tmn.k1", name, N, Np, transpose, float(eps), wmode, bool(token_mask), rows, bool(bal))
+        plan_key = ("tmn.k1", name, N, Np, transpose, float(eps), wmode, bool(token_mask), rows)
         ent = cache.get(
             plan_key
         )  # every scalar baked into the plan is part of its key (N, Np, transpose -> mask strides / vec, eps, weight mode, rows);
         # pointers / maps / the weight set are re-patched per call below
         if ent is None:
             smem = k1_smem(cz, ch, zf32, bi, bj, nslot, skch)
+            k = self.kernel(cz, ch, name, smem)
             tiles_i, tiles_j = -(-(Np if rows == N else rows) // bi), -(-Np // bj)
             num_tiles = tiles_i * tiles_j
-            ncwg_, nthr_, minb_ = k1_shape(bi, bj)
-            bal_s = bal_full = 0
-            if bal and not grid_limit and zf32 is False and hasattr(self, "bal_unit"):
-                from . import h100_b200style_balance as _BAL
-
-                bal_s, bal_full = _BAL.plan(num_tiles, self.sms * minb_, ch // 32)  # ch // 32 = the pairs of weight blocks (NBLK = ch / 16)
-            k = self.kernel(cz, ch, name, smem, bal=bool(bal_s))
             ms_i, ms_j = (1, N) if transpose else (N, 1)
             zero_tm = L.TensorMap(b"\0" * 128)
             tm_w, tm_wq = self._k1_weight_maps(cache, w, cz, ch, zero_tm)
@@ -673,9 +665,6 @@ class Kernels:
                     int(wmode),
                     int(bool(token_mask)),
                     int(0 if rows == N else rows),  # K1Params.rows (batched samples; 0 = one sample)
-                    0,  # K1Params.stats_t (F8 builds only)
-                    int(bal_s),
-                    int(bal_full),  # K1Params.bal_s / bal_full: the wave-balanced schedule (h100_b200style_balance); 0 = unbalanced
                     *tm_wq,
                 ]
             )
@@ -684,7 +673,7 @@ class Kernels:
             ncwg, nthr, minb = k1_shape(bi, bj)
             ctas = self.sms * minb  # persistent CTAs: MINB per SM
             grid = (
-                (ctas if bal_s else min(num_tiles, ctas)) if not grid_limit else min(num_tiles, ctas, grid_limit),
+                min(num_tiles, ctas) if not grid_limit else min(num_tiles, ctas, grid_limit),
                 1,
                 1,
             )
@@ -710,7 +699,7 @@ class Kernels:
             tm_w, tm_wq = self._k1_weight_maps(cache, w, cz, ch, L.TensorMap(b"\0" * 128))
             pack.set_tensor_map(0, tm_w, field=1)
             for q, tm in enumerate(tm_wq):
-                pack.set_tensor_map(0, tm, field=25 + q)
+                pack.set_tensor_map(0, tm, field=22 + q)
             pack.set_ptr(0, w["ln_in_w"].data_ptr(), field=4)
             pack.set_ptr(0, w["ln_in_b"].data_ptr(), field=5)
             ent[9] = wsig
@@ -797,7 +786,6 @@ class Kernels:
         prenorm=True,
         stats=None,
         rows=None,
-        bal=False,
     ):
         """x = contraction planes [ch, Np, Np] bf16 contiguous (Np % 8 == 0); z = the gate operand rows [N, N, cz] contiguous: the bf16 or fp32 pair
         tensor itself (modes b / f: LN_in applied here; out has z's dtype), or bf16(LN_in(z)) rows from K1's _x1 kernel with zres = the fp32 pair
@@ -832,21 +820,16 @@ class Kernels:
                 name, upd = nu, True
         if rows != N and (Np != N or k3_is_wide(cfg) or rows % N):
             raise ValueError("batched K3 needs unpadded planes (Np == N), the register-resident K3 and rows = B N")
-        ent = cache.get(("tmn.k3", name, N, Np, float(eps), rows, bool(bal)))
+        ent = cache.get(("tmn.k3", name, N, Np, float(eps), rows))
         if ent is None:
             smem = (
                 k3w_smem(cz, ch, mode, bi, bj, nslot, nacc)
                 if k3_is_wide(cfg)
                 else k3_smem(cz, ch, mode, bi, bj, nslot, nacc, packed=self.packed_ring(cz, ch))
             )
+            k = self.kernel(cz, ch, name, smem)
             tiles_i, tiles_j = -(-rows // bi), -(-N // bj)
             num_tiles = tiles_i * tiles_j
-            bal_s = bal_full = 0
-            if bal and not grid_limit and not k3_is_wide(cfg) and bi * bj != 64 and hasattr(self, "bal_unit"):
-                from . import h100_b200style_balance as _BAL
-
-                bal_s, bal_full = _BAL.plan(num_tiles, self.sms, cz // 64)  # cz // 64 = the pairs of output blocks (NB = cz / 32)
-            k = self.kernel(cz, ch, name, smem, bal=bool(bal_s))
             tm_wg = self.tmap(cache, ("wg", cz), w["wg"], [64, 32], [cz, cz], [cz * 2], "128B", "256B")
             tm_wo = self.tmap(
                 cache,
@@ -883,14 +866,12 @@ class Kernels:
                     float(eps),
                     0,
                     int(0 if rows == N else rows),  # K3Params.rows (batched samples; 0 = one sample)
-                    int(bal_s),
-                    int(bal_full),  # K3Params.bal_s / bal_full: the wave-balanced schedule; 0 = unbalanced
                 ]
             )  # field 12: K1-saved LN_in statistics (experiment)
             pack = L.ArgPack([st])
             assert pack.sizes[0] == K3_PARAMS_SIZE, pack.sizes[0]
             grid = (
-                (self.sms if bal_s else min(num_tiles, self.sms)) if not grid_limit else min(num_tiles, self.sms, grid_limit),
+                min(num_tiles, self.sms) if not grid_limit else min(num_tiles, self.sms, grid_limit),
                 1,
                 1,
             )
@@ -907,7 +888,7 @@ class Kernels:
                 wsig,
                 None,
             ]  # + last-patched (z map, x map, residual flag, prof ptr, weight signature, out map)
-            cache[("tmn.k3", name, N, Np, float(eps), rows, bool(bal))] = ent
+            cache[("tmn.k3", name, N, Np, float(eps), rows)] = ent
         pack, k, grid, smem = ent[0], ent[1], ent[2], ent[3]
         wsig = tuple(w[n].data_ptr() for n in ("wg", "wo", "ln_in_w", "ln_in_b", "ln_out_w", "ln_out_b"))
         if ent[8] != wsig:  # another weight set through the same cache: re-point W_og / W_o streams and the four LN affines
