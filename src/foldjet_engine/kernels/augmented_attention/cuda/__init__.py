@@ -355,23 +355,30 @@ def tf32_forward(q, k, vt, bias, km, A, L, qkvg=None, nh=H, dh=D):
     return o, lse
 
 
-def tf32_backward(qs, k, v, dob, qt, kt, dot, bias_p, bias_tp, lse, dd, lse_p, dd_p, km, km_p, A, L, nh=H, dh=D, dpack=None):
+def tf32_backward(qs, k, v, dob, qt, kt, dot, bias_p, bias_tp, lse, dd, lse_p, dd_p, km, km_p, A, L, nh=H, dh=D, dpack=None, dkv_stream=None):
     """The TF32 attention backward (attn_tf32.cu dqb + dkv). qs (q in exp2 units), k, v, dob = dO [A L, 768] fp32 and their
     transposes qt, kt, dot [768, A L]; bias_p the forward's key-permuted bias [16, L, L]; bias_tp [16, L(key), L] the bias
     transposed with its query columns permuted; lse, dd [A, 16, L] and lse_p, dd_p their query-permuted copies; km / km_p the
     natural / permuted additive key masks (or None). Returns dQ (for the unscaled q), dK, dV [A L, 768] fp32 and dbias
     [16, L, L] fp32 with its key columns still permuted (``key_perm`` order). ``dpack`` [A L, >= 3 nh dh]: dQ, dK, dV are written into its first three column blocks
-    (and returned as views of it) instead of three fresh tensors."""
+    (and returned as views of it) instead of three fresh tensors. ``dkv_stream``: dK / dV on that stream, beside dQ / dbias (they share no output; the
+    stream waits for the caller's current stream first and the CALLER waits for it before reading dK / dV or the operands are freed)."""
     ext = tf32_ext(tf32_defs(nh, dh), L)
     n = nh * dh
     if dpack is None:
         dq, dk, dv = (torch.empty_like(qs) for _ in range(3))
     else:
         dq, dk, dv = (dpack[:, i * n : (i + 1) * n] for i in range(3))
+    if dkv_stream is not None:
+        dkv_stream.wait_stream(torch.cuda.current_stream(qs.device))  # (before dQ / dbias is queued: dK / dV do not wait for it)
     dbc = torch.zeros(tf32_dqb_chunks(A), nh, L, L, device=qs.device, dtype=torch.float32)
     ext.attn_tf32_dqb(qs, dob, k, v, kt, bias_p, lse, dd, km_p, dq, dbc)
     db_p = dbc.sum(0)  # the chunk buffers in order: bitwise repeatable
-    ext.attn_tf32_dkv(qs, dob, qt, dot, k, v, bias_tp, lse_p, dd_p, km, dk, dv)
+    if dkv_stream is None:
+        ext.attn_tf32_dkv(qs, dob, qt, dot, k, v, bias_tp, lse_p, dd_p, km, dk, dv)
+    else:
+        with torch.cuda.stream(dkv_stream):
+            ext.attn_tf32_dkv(qs, dob, qt, dot, k, v, bias_tp, lse_p, dd_p, km, dk, dv)
     return dq, dk, dv, db_p
 
 
