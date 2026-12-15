@@ -260,6 +260,17 @@ def _h100(cells):
         yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d))
         if any(n % 128 for n in m.lengths):  # (the port's token-flat tiles: L % 128 == 0)
             yield _call(h100_b200style_static.output_kernel, d, d, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()))
+    # wave-balanced K1 / K3 (h100_b200style_balance): the balanced build of every direct K1 (inference and the training forward) and of the
+    # static token-flat K3 at the widths whose tiles are 128-token and whose K3 has more than one column block (D320 / D384 / D448; hidden =
+    # pair, or both directions = 2 pair); a call whose last wave is nearly full runs the plain kernel of the same cell
+    for c, m in infer + train:
+        if c.d not in (320, 384, *BS.INFER_WIDTHS) or c.ch not in (c.d, 2 * c.d):
+            continue
+        yield _call(h100_b200style_direct._kernel, c.d, c.ch, BS._config(c.d, direct=True, h=c.ch), bal=True)
+        if "eval" in c.modes:
+            yield _call(h100_b200style_static.output_kernel, c.d, c.ch, BS._inference_output_config(c.d), bal=True)
+            if c.ch == c.d and any(BS._split_planes(c.d, n, -(-n // 16) * 16, 1, False) for n in m.lengths):
+                yield _call(h100_b200style_direct._kernel, c.d, c.d // 2, BS._config(c.d, direct=True, h=c.d // 2), bal=True)
     # ... and their training: the forward's direct K1 (as inference), the TMA-saving K3 (k3d384_tmasave.cu, last column block narrower), the backward K1
     # (k1wb) and the odd-width gate / LN_in / apply unit
     for c, m in train:
