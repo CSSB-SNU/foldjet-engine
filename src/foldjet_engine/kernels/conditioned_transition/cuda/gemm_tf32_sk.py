@@ -1,6 +1,5 @@
-"""``gemm_tf32_sk_sm90.cu``: fp32 C = A B^T (+ bias) on the TF32 tensor cores, native 64-row tiles of 64 x NT columns (NT 64 / 96 / 128 / 192 / 256) with the tile width chosen per (M, N)
-so the tile count leaves the smallest wave remainder on the SM count. B is a TF32-rounded weight copy (``round_tf32``); A is rounded to TF32 (to nearest) in shared memory by the kernel
-(``round_a``) unless its producer has rounded it already."""
+"""``gemm_tf32_sk_sm90.cu``: fp32 C = A B^T on the TF32 tensor cores, 128-row x 192-column tiles, for the token DiT's fp32 transition squeeze where its tile count fills the waves
+cuBLAS leaves part empty. The operands are read as they are: A is TF32-rounded by the SwiGLU epilogue that wrote it, B is a TF32-rounded weight copy (``round_tf32``)."""
 
 from __future__ import annotations
 
@@ -13,9 +12,6 @@ from foldjet_engine.kernels import _capture
 
 _dir = Path(__file__).parent
 _ROUNDED: dict = _capture.weight_cache("conditioned_transition.tf32_sk_rounded_weights")  # a weight's TF32 (to nearest) copy, per version
-NTS = (64, 96, 128, 192, 256)
-#: fixed per-tile-round cost in columns of tile width (the pipeline fill and the epilogue of a round)
-FIXED = 24
 
 
 def round_tf32(w: torch.Tensor) -> torch.Tensor:
@@ -29,21 +25,6 @@ def round_tf32(w: torch.Tensor) -> torch.Tensor:
         limit=_capture.BLOCK_CACHE_LIMIT,
         capture_reads_eager=True,
     )[0]
-
-
-def pick_nt(m: int, n: int, nsm: int) -> int:
-    """The tile width minimising rounds x (width + FIXED) over the widths that divide N (0 when M is not a multiple of 64 or no width divides N)."""
-    if m % 64:
-        return 0
-    best, cost = 0, None
-    for nt in NTS:
-        if n % nt:
-            continue
-        tiles = -(-m // 128) * (n // nt)
-        c = -(-tiles // nsm) * (nt + FIXED)
-        if cost is None or c < cost:
-            best, cost = nt, c
-    return best
 
 
 @functools.lru_cache(maxsize=4)
@@ -70,19 +51,8 @@ def ext(device_index=None):
     )
 
 
-def mm(
-    a: torch.Tensor,
-    w: torch.Tensor,
-    nsm: int,
-    nt: int | None = None,
-    bias: torch.Tensor | None = None,
-    round_a: bool = True,
-    pdl: bool = False,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """``a @ w.t() (+ bias)``: a [M, K] fp32 (unit column stride), w [N, K] TF32-rounded (``round_tf32``) -> fp32 [M, N]; ``nt`` None = ``pick_nt``."""
-    nt = nt or pick_nt(a.shape[0], w.shape[0], nsm)
-    if out is None:
-        out = torch.empty((a.shape[0], w.shape[0]), device=a.device, dtype=torch.float32)
-    ext().gemm_tf32_sk(a, w, out, nsm, nt, round_a, bias, pdl)
+def mm(a: torch.Tensor, w: torch.Tensor, nsm: int) -> torch.Tensor:
+    """``a @ w.t()``: a [M, K] fp32 TF32-rounded (M % 64 == 0, K % 32 == 0), w [N, K] TF32-rounded (``round_tf32``, N % 192 == 0) -> fp32 [M, N]."""
+    out = torch.empty((a.shape[0], w.shape[0]), device=a.device, dtype=torch.float32)
+    ext().gemm_tf32_sk(a, w, out, nsm)
     return out
