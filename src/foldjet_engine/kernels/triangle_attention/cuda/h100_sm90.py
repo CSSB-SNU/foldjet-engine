@@ -739,7 +739,7 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
             vscale=vs,
         )[3]
     elif odd:
-        u = h100_t64.core_h16().triattn_fwd_h16(
+        u = h100_t64.fwd_odd(
             q.view(shp), k.view(shp), v.view(shp), h100_t64.pad_bias(sbias), D**-0.5, False, g.view(shp), False, **key_args(mask, L)
         )[3]
     elif INFERENCE_FP16:  # the dead trailing key tiles skipped

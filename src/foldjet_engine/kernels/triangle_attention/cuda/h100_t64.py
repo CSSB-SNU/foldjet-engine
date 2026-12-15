@@ -101,7 +101,7 @@ def inference(pair, lnw, lnb, w4, wb16, wo16, mask=None, eps=1e-5, trans=False, 
     if flip:
         sbias = pad_bias(hs.flip_bias(sbias, mask))
     shp = (B, L, L, hs.H, D)
-    o = core_h16().triattn_fwd_h16(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, **hs.key_args(mask, L))[0]
+    o = fwd_odd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, **hs.key_args(mask, L))[0]
     fp32 = lambda t: None if t is None else t.float().contiguous()  # noqa: E731
     return m.tri_tail(
         empty.bfloat16(),
@@ -305,8 +305,38 @@ def core_n64(defs: tuple[str, ...] = ()):
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name=f"triattn_h100_core_n64{tag}_v1",
+        name=f"triattn_h100_core_n64h{tag}_v1",
         sources=[str(_SRC / "triattn_h16_n64_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
+
+
+def _core_n64h():
+    """The prebuild plan's loader of the fp16 native-64 inference core (no arguments)."""
+    return core_n64(())
+
+
+#: head dims the native-64 inference core is routed for (32: the d128 module; 16: the compact AF3 heads, d64)
+N64_DH = (32, 16)
+#: the native-64 core serves the odd 64-multiples up to this length per head dim (measured faster than the tail-tile core on 64..960 for dh 32, 64..576 for dh 16)
+N64_MAXL = {32: 960, 16: 576}
+
+
+def infer_route(length: int, dh: int = 32) -> str:
+    """'n64' or 'tail' for the fp16 inference core at a pair length that is a multiple of 64.  FJE_T64_INFER = auto (default: the native-64 core at the
+    odd 64-multiples up to N64_MAXL, the tail-tile / base core elsewhere) | n64 (native-64 at every multiple of 64) | tail."""
+    mode = os.environ.get("FJE_T64_INFER", "auto")
+    if dh not in N64_DH or mode == "tail":
+        return "tail"
+    if mode == "n64":
+        return "n64"
+    return "n64" if length % 128 == 64 and length <= N64_MAXL[dh] else "tail"
+
+
+def fwd_odd(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, **key_args):
+    """The fp16 inference core call of the 64-granular lengths: ``(out, lse, flags, u)`` of ``triattn_fwd_h16`` / ``triattn_fwd_n64`` per ``infer_route``.
+    q [B, N, S, H, dh]; sbias padded to a key tile (``pad_bias``) or not (the native core reads the first S columns)."""
+    if infer_route(q.shape[2], q.shape[4]) == "n64":
+        return core_n64().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
+    return core_h16().triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
