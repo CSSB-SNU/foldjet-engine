@@ -714,6 +714,9 @@ def _update_inference_one(module, pair, mask, *, bidirectional, out=None):
 #: residual / output tiles per warpgroup): D128 0.5-1 % faster than the packaged K1 / K3 at L768-1536, 4-7 % at L2048; D64 2-2.5 %
 #: at L1000-2048 (record trimul_h100_vs_anthropic_15pct_20261030.md); the packaged path stays faster below.
 ROWPAD_FROM = {64: 1000, 128: 768}
+#: One sample at L % 128 == 64 takes the any-L form from these lengths on (the packaged K1 / K3 pay a half-empty last tile there).
+ROWPAD_ODD64_FROM = {128: 192}
+ROWPAD64_SMALL = True
 
 
 def _rowpad_small(module, pair, mask, bidirectional):
@@ -725,7 +728,16 @@ def _rowpad_small(module, pair, mask, bidirectional):
         and pair.shape[-1] in ROWPAD_FROM
         and module.d_hidden == pair.shape[-1]
         and pair.shape[1] == pair.shape[2]
-        and ROWPAD_FROM[pair.shape[-1]] <= pair.shape[1] <= MAX_TRAINING_LENGTH
+        and (
+            ROWPAD_FROM[pair.shape[-1]] <= pair.shape[1]
+            or (
+                ROWPAD64_SMALL
+                and pair.shape[0] == 1
+                and pair.shape[1] % TRAINING_GRANULE == LENGTH_GRANULE
+                and pair.shape[1] >= ROWPAD_ODD64_FROM.get(pair.shape[-1], MAX_TRAINING_LENGTH + 1)
+            )
+        )
+        and pair.shape[1] <= MAX_TRAINING_LENGTH
         and pair.dtype == torch.bfloat16
         and pair.is_contiguous()
         and module.ln_pair.eps == 1e-5
