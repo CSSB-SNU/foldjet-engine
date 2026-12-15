@@ -1252,6 +1252,15 @@ class _AF2MSAAttentionBase(BackendModule, MasterWeights):
 
         return refusal(x, self.d_hidden)
 
+    @staticmethod
+    def _cuda_norm(ln: LayerNorm, x: torch.Tensor) -> torch.Tensor:
+        """``ln(x)`` on the ENGINE'S OWN LayerNorm kernel when it serves ``x``, the child's own (reference) statement otherwise.
+
+        :class:`LayerNorm` is a :class:`BackendModule` and ``set_backend`` does not reach it, so a child ``LayerNorm`` stays on ``pytorch``
+        inside a ``cuda`` call: ``F.layer_norm`` on an fp32 upcast of a bf16 operand (copy up, fp32 kernel, copy down). The child's
+        SELECTED backend is deliberately left alone: ``triton`` / ``pytorch`` keep running the statement their cells were measured on."""
+        return ln._forward_cuda(x) if ln._supports_cuda(x) is None else ln(x)
+
 
 class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     """AlphaFold 2's MSA per-row attention biased by the pair representation (Jumper et al. 2021, Suppl. Alg. 7)::
@@ -1288,7 +1297,9 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     backends = ("pytorch", "cuda", "triton")
     #: the H100 wiring's own speed: dQ / dK / dV come back bf16 (``BWD_BF16=1``, no conversion pass), q is scaled in one bf16 pass, the
     #: key mask is one kernel and ``delta`` two. The values are the ones the fp32 builds gave; the TIMES move, so the cases are owed.
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
+    #: 3: ``ln_msa`` and ``ln_pair`` run on the engine's own H100 LayerNorm inside this path (:meth:`_cuda_norm`) instead of ``F.layer_norm``
+    #: on an fp32 upcast of a bf16 operand; the values are the LayerNorm kernel's rounding, so this backend's accuracy cells are owed.
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
 
     orientation: ClassVar[str] = "per_row"
 
@@ -1314,9 +1325,11 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     # which the softmax over j cancels exactly. The engine keeps it (AlphaFold 2 ships it, and a state dict maps 1:1), and a backend may
     # drop it without changing the function.
 
-    def _pair_bias(self, pair: torch.Tensor) -> torch.Tensor:
-        """``[B, H, L, L]`` pair bias: ``W_b LN_z(pair)``, head-major."""
-        return self.to_bias(self.ln_pair(pair)).permute(0, 3, 1, 2)
+    def _pair_bias(self, pair: torch.Tensor, cuda_norm: bool = False) -> torch.Tensor:
+        """``[B, H, L, L]`` pair bias: ``W_b LN_z(pair)``, head-major (``cuda_norm``: ``ln_pair`` on the engine's own LayerNorm, see
+        :meth:`_cuda_norm`)."""
+        z = self._cuda_norm(self.ln_pair, pair) if cuda_norm else self.ln_pair(pair)
+        return self.to_bias(z).permute(0, 3, 1, 2)
 
     def _forward_pytorch(
         self,
@@ -1361,7 +1374,9 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return msa
         with master_autocast(msa, self):
-            update = self._cuda_core(self.ln_msa(msa), _msa_mask(mask, msa), self._pair_bias(pair))
+            update = self._cuda_core(
+                self._cuda_norm(self.ln_msa, msa), _msa_mask(mask, msa), self._pair_bias(pair, cuda_norm=True)
+            )
             return self._residual(msa, update)
 
     def _supports_triton(self, msa, pair, mask=None) -> str | None:
@@ -1460,7 +1475,7 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
         The child's SELECTED backend is deliberately not changed: ``triton`` and ``pytorch`` must keep running the statement their cells
         were measured on, and mutating ``ln_msa.backend`` here would follow the module into those paths.
         """
-        return self.ln_msa._forward_cuda(x) if self.ln_msa._supports_cuda(x) is None else self.ln_msa(x)
+        return self._cuda_norm(self.ln_msa, x)
 
     def _supports_cuda(self, msa, mask=None) -> str | None:
         """``kernels.msa_attention.cuda.h100``: the attention core (forward + backward) over the MSA rows of each residue, every other
