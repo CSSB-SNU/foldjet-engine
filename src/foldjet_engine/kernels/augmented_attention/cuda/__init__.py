@@ -343,12 +343,15 @@ def tf32_inference_core_supported(dtype: torch.dtype, L: int, d: int, h: int, de
     return dtype is torch.float32 and h > 0 and d % h == 0 and (h, d // h) in TF32_LAYOUTS and L % 64 == 0 and _is_hopper(device_index)
 
 
-def tf32_gated_inference(qkg, vt, bias_all, block, S, goff, nh=H, dh=D, kmask=None, native64=False):
+def tf32_gated_inference(qkg, vt, bias_all, block, S, goff, nh=H, dh=D, kmask=None, native64=False, t64=False):
     """The fp32 step's inference core (attn_tf32.cu, TF32 wgmma): qkg [S L, >= 2304] fp32 with q | k at columns 0 | 768 (q
     in exp2 units) and g at ``goff``; vt = v^T [768, S L]; bias_all [nb 16, L, L] fp32 in log2 units with its key columns in
     ``conditioned_transition.cuda.key_perm`` order (masked keys -inf). Writes sigmoid(g) softmax(q k^T + bias) v over q.
     ``kmask`` the bool key mask [L] or None: as ``gated_inference``'s. ``native64``: the 64-row-tile build (one query warpgroup per CTA, the
     grid S x 16 x L / 64) at EVERY multiple of 64 -- the build the odd multiples always used; the default keeps the 128-row build at the even ones."""
+    if t64:  # ``attn_tf32_t64.cu``: 64-row / 64-key tiles by design, every multiple of 64
+        _ext("attn_tf32_t64", (*tf32_fwd_defs(nh, dh), *T64_DEFS)).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
+        return
     defs = tf32_fwd_defs(nh, dh) + (ODD_TF32_DEFS if native64 or odd_length(bias_all.shape[-1]) else ())
     _ext("attn_tf32", defs).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
 

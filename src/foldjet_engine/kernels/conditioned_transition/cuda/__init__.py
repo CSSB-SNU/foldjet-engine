@@ -476,6 +476,8 @@ _NATIVE64 = os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64", "1") != "0"
 #: the 64-row attention core serves the even lengths up to this (the odd ones always take it); above, the 128-row build is faster (L 704: 104 us against 82
 #: at five samples)
 _N64_ATTN_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL", "0"))
+#: ``attn_tf32_t64.cu`` (native 64-row / 64-key tiles): the inference core up to this length (``FOLDJET_ENGINE_TOKEN_T64_MAXL``; 0: never)
+_N64_T64_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_T64_MAXL", "0"))
 _N64_FIXED = float(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_FIXED", "16"))
 
 
@@ -1149,7 +1151,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             _b200_core(single.device, torch.float32, heads, D // heads)(qkvg, bias, 0, A, vt=vt)
         else:
             attention.tf32_gated_inference(
-                qkvg, vt, bias, 0, A, 2 * D, heads, D // heads, kmask=kmask, native64=n64 and L <= _N64_ATTN_MAXL
+                qkvg, vt, bias, 0, A, 2 * D, heads, D // heads, kmask=kmask, native64=n64 and L <= _N64_ATTN_MAXL, t64=n64 and L <= _N64_T64_MAXL
             )
     else:
         if b200:  # the masked keys are -1e30 in the bias (no key-tile skip on B200)
