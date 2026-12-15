@@ -118,6 +118,27 @@ def _odd_fwd_mode(n: int, s: int) -> tuple[int, bool]:
     return 1, n == 320 and s % 4 == 0
 
 
+#: Native 64-row forward (`pwa_fwd64.cu`): one source for every N % 64 == 0, S % 4 == 0 (row-pair tiles when N % 128 == 0 = pwa_fwd3 tile; s-pair tiles
+#: at odd multiples of 64); no padding, no tail kind.  Inference, fused path (N <= N64_MAX).  False = the previous routes (A/B).
+NATIVE64 = True
+N64_MAX = 511  # N >= 512: the split path (cuBLAS contraction + gate / out pass) is faster than the fused kernel (measured, S 384)
+#: odd multiples of 64 served natively: N 64 (no 128-row route exists) and 320 / 448 (faster than the padded pwa_fwd3 and than the tail-tile pwa_fwd_odd);
+#: N 192 stays on pwa_fwd_odd (its split tail tile: 0.089 ms vs 0.093 ms native, S 384)
+N64_ODD_MIN = 320
+#: also at the multiples of 128 (measured: row-pair tiles equal pwa_fwd3 within a few percent, not faster: pwa_fwd3 stays the default there)
+N64_EVEN = False
+
+
+def _native64(k, n: int, s: int) -> bool:
+    return (
+        NATIVE64
+        and k.get("fwd64") is not None
+        and 64 <= n <= N64_MAX
+        and s % 4 == 0
+        and ((n % 128 == 64 and (n == 64 or n >= N64_ODD_MIN)) or (N64_EVEN and n % 128 == 0))
+    )
+
+
 #: native 64-row gate / out kernel (`pwa_gate64_sm90.cu`) at every N % 64 == 0 from 512 (S % 4 == 0), instead of pwa_gateout (N % 128 == 0) / pwa_gateout_odd
 #: (N % 128 == 64); False = those two kernels (A/B)
 GATE64 = True
@@ -373,6 +394,7 @@ def _k(native: bool | None = None, fp32_logits: bool = True):
         # N % 128 == 64 (inference only): the tail rows built for 64 rows, not padded to the next 128 (pwa_fwd_odd.cu, pwa_gateout_odd.cu)
         csrc_dir = Path(__file__).with_name("csrc")
         k["fwd_odd"] = build("miniworld_pwa_fwd_odd", "pwa_fwd_odd.cu") if (csrc_dir / "pwa_fwd_odd.cu").is_file() else None
+        k["fwd64"] = build("miniworld_pwa_fwd64", "pwa_fwd64.cu") if (csrc_dir / "pwa_fwd64.cu").is_file() else None
         k["gateout_odd"] = build("miniworld_pwa_gateout_odd", "pwa_gateout_odd.cu") if (csrc_dir / "pwa_gateout_odd.cu").is_file() else None
         k["gate64"] = build("miniworld_pwa_gate64", "pwa_gate64_sm90.cu") if (csrc_dir / "pwa_gate64_sm90.cu").is_file() else None
         k["forward"] = lambda w16, v, y, wg16, wo16, m, dmask, dscale: f3.pwa_fwd3(
@@ -983,7 +1005,9 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         )
         wg16 = module.to_gate.weight.detach().to(bf).contiguous()
         wo16 = module.to_out.weight.detach().to(bf).contiguous()
-    if native and k.get("gateout") is not None and (_split_contraction(n) or _gate64(k, n, m.shape[0])):
+    if native and _native64(k, n, m.shape[0]):
+        out = k["fwd64"].pwa_fwd64(w16, v, y, wg16, wo16, m, 1, 0, True)
+    elif native and k.get("gateout") is not None and (_split_contraction(n) or _gate64(k, n, m.shape[0])):
         # contraction on cuBLAS (it runs the same FLOPs ~2x faster than the fused kernel's n=64 wgmma tiles), gate / out pass in its own
         # kernel;
         # at small N the fused kernel wins (the o round trip and the extra launch cost more than the faster contraction saves)
