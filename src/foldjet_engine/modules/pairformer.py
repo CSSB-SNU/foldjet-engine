@@ -6,6 +6,7 @@ Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -16,6 +17,17 @@ from foldjet_engine.modules.primitives import BackendModule, Dropout, MasterWeig
 from foldjet_engine.modules.residual import fused_parallel_residual
 from foldjet_engine.modules.transition import Transition
 from foldjet_engine.modules.triangle import BidirectionalTriangleMultiplication, TriangleAttention, TriangleMultiplication
+
+
+@contextlib.contextmanager
+def _tf32_matmul():
+    """TF32 for the fp32 GEMMs of the call, restored after (as ``kernels._tf32.tf32_matmul``, which imports Triton)."""
+    old = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old
 
 
 def _per_sample_call(pair: torch.Tensor) -> bool:
@@ -304,6 +316,9 @@ class PairformerBlock(BackendModule, MasterWeights):
             assert self.tri_atten_ending is not None, "tri_atten starting is set but ending is not"
             pair = self.tri_atten_starting(pair, mask)
             pair = self.tri_atten_ending(pair, mask)
+        if pair.dtype == torch.float32 and self.backend == "cuda":  # the fp32 residual stream: the pair Transition is the fp16-operand fp32-in / fp32-out kernel (the TF32 recipe, whatever the caller's allow_tf32: an IEEE fp32 chain runs it 8x slower and no better than the bf16-class pair updates)
+            with _tf32_matmul():
+                return self.transition_pair(pair)
         return self.transition_pair(pair)
 
     def _parallel_pair(self, pair_in: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:

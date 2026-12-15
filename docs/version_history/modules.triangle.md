@@ -53,6 +53,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **10** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
+- **11** (2026-12-15, eng-bgpair): an fp32 pair on the H100 (inference, no grad) is a residual stream: the update-only kernels run on a bf16 copy and the update is added in fp32 (BoltzGen's fp32 trunk pair); a bf16 pair is unchanged
 
 ### `cuda:5090_sm120`
 
@@ -334,6 +335,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   FMA per value: planes within 1 bf16 ulp of version 6 (module version unchanged: only this backend's bits move)
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
+- **9** (2026-12-15, eng-bgpair): an fp32 pair on the H100 (inference, no grad, D64 / D128, hidden = width): K1 + K3's update-only member (`trimul_h100.update_only_inference`) on a bf16 copy of the pair, the update added in fp32 (the residual is not rounded to ulp(|pair|)); a bf16 pair is unchanged
 
 ### `cuda:5090_sm120`
 

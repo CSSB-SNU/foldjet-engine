@@ -124,7 +124,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 6,
-        "cuda:h100_sm90": 10,
+        "cuda:h100_sm90": 11,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 75,
         "triton": 2,
@@ -423,6 +423,15 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         """``("sm90" | "dh", None)``: the H100 path that serves the call, else ``(None, reason)``. Shapes / dtypes / flags only."""
         if not pair.is_cuda:
             return None, "the kernels run on CUDA tensors only"
+        if pair.dtype == torch.float32 and residual:  # the fp32 residual stream: the H100 update-only kernels on a bf16 copy
+            why = _stream_refusal(self, pair)
+            if why is None and not self.use_self_attention:
+                why = "the fp32 residual stream is the self-attention form's (no bias-only form)"
+            if why is None:
+                route, why = self._cuda_route(torch.empty_like(pair, dtype=torch.bfloat16), mask, False)
+                if route == "sm90":
+                    return "stream", None
+            return None, f"dtype {pair.dtype}: {why}"
         if not residual and (not self.use_self_attention or _devcap(pair.device) != (9, 0)):
             return None, "the update-only form (residual=False) is the H100 sm_90a TriangleAttention kernels' (no other architecture, no bias-only form)"
         if not self.use_self_attention:
@@ -500,6 +509,10 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         if self.dead and not (self.untransposed_output or self.dual_output or self.training or torch.is_grad_enabled()):
             return pair if residual else torch.zeros_like(pair)
         route, _ = self._cuda_route(pair, mask, residual)
+        if route == "stream":
+            from foldjet_engine.kernels.integrations import triattn_h100_sm90
+
+            return pair + triattn_h100_sm90.forward(self, pair.to(torch.bfloat16), mask, True)
         if route == "bias_only":
             from foldjet_engine.kernels.integrations import bidir_triattn_h100
 
@@ -1303,6 +1316,8 @@ def _trimul_cuda_route(module, pair, mask, dropout_p, *, bidirectional: bool) ->
     ``(None, reason)``. bf16 only (the H100 TriMul policy: no fp32 TriMul kernel). Shapes / dtypes / flags only."""
     if not pair.is_cuda:
         return None, "the kernels run on CUDA tensors only"
+    if pair.dtype == torch.float32:
+        return _stream_route_trimul(module, pair, mask, dropout_p, bidirectional)
     cap = _devcap(pair.device)
     if cap in ((8, 0), (12, 0)):  # A100 and RTX 5090: the sm_80 sources (built for sm_120a on the 5090)
         return _trimul_cuda_route_sm80(module, pair, mask)
@@ -1339,6 +1354,31 @@ def _trimul_cuda_route(module, pair, mask, dropout_p, *, bidirectional: bool) ->
     )
 
 
+def _stream_refusal(module, pair: torch.Tensor) -> str | None:
+    """The fp32 residual stream (``pair`` fp32 on the ``cuda`` backend: the update runs in bf16 on a rounded copy of the pair and is
+    added to the fp32 pair) is the H100's, inference only: no gradient, no live dropout."""
+    if torch.is_grad_enabled() or module.training:
+        return "the fp32 residual stream (fp32 pair, bf16 updates) is inference only (no grad, eval mode)"
+    if _devcap(pair.device) != (9, 0):
+        return "the fp32 residual stream is the H100 (sm_90a) kernels' (an fp32 pair has no kernel on this architecture)"
+    return None
+
+
+def _stream_route_trimul(module, pair, mask, dropout_p, bidirectional: bool) -> tuple[str | None, str | None]:
+    """``("stream", None)``: an fp32 ``pair`` served as ``pair + update(bf16(pair))`` by the update-only K1 / K3 (single direction,
+    D64 / D128), else ``(None, reason)``."""
+    why = _stream_refusal(module, pair)
+    if why is None and bidirectional:
+        why = "the fp32 residual stream is the single-direction TriMul's"
+    if why is None and (mask is not None and (mask.dtype != torch.bool or tuple(mask.shape) != tuple(pair.shape[:2]))):
+        why = "mask must be a bool [B, L] residue mask"
+    if why is None:
+        from foldjet_engine.kernels.integrations import trimul_h100
+
+        why = trimul_h100.update_only_refusal(module, torch.empty_like(pair, dtype=torch.bfloat16))
+    return ("stream", None) if why is None else (None, f"dtype {pair.dtype}: {why}")
+
+
 def _trimul_cuda_route_sm80(module, pair, mask) -> tuple[str | None, str | None]:
     """``("sm80", None)``: the A100 TriMul (``kernels/integrations/trimul_sm80``: the D128 fused set, the wide set for D 64 / 256 / 384 / 512,
     inference and training, one plane per launch), else ``(None, reason)``. bf16 only (no fp32 TriMul, by policy)."""
@@ -1358,6 +1398,8 @@ def _trimul_cuda_forward(module, pair, mask, dropout_p, *, bidirectional: bool) 
     from foldjet_engine.kernels.integrations import trimul_h100
 
     route, _ = _trimul_cuda_route(module, pair, mask, dropout_p, bidirectional=bidirectional)
+    if route == "stream":  # fp32 pair: the update on a bf16 copy, added in fp32 (the residual is not rounded to bf16)
+        return pair + trimul_h100.update_only_inference(module, pair.to(torch.bfloat16), mask)
     if route in ("b200_infer", "b200_train"):
         from foldjet_engine.kernels.integrations import trimul_b200
 
@@ -1562,7 +1604,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 8,
+        "cuda:h100_sm90": 9,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }

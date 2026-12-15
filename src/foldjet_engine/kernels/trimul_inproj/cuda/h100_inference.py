@@ -210,6 +210,11 @@ def inference_update(
     fp32 and adds there (``TriangleMultiplicationAF2.forward(..., residual=False)``) does not pay the residual stream's quantisation.
     Raises -- never falls back to the residual form -- if the unit carries no update-only member for the selected tile."""
     config = _select_config(x, weights, mask, direction, eps)
+    if len(weights) == 10:
+        # the selected K3 tile may be a variant the unit carries without an update-only member (the autotuned grid ranks the residual
+        # kernels): the update-only member exists for the tile table's own K3 of this length, which the AF2 branch of ``_select_config`` also uses
+        ent = K.lookup("sm_90a", x.shape[-1], weights[0].shape[0], "b", x.shape[1], "incoming" if direction == 2 else "outgoing", True)
+        config = {**config, **{f"k3_{i}": v for i, v in enumerate(ent["k3"])}}
     return _run_inference(x, weights, mask, direction, eps, config, residual=False)
 
 

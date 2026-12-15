@@ -1284,3 +1284,78 @@ def dropout_scale(pair: torch.Tensor, p: float) -> torch.Tensor:
     if h100_triattn.drop_scale_serves(pair, p):
         return h100_triattn.drop_scale(pair, p, 1)
     return reference(pair, p, 1)
+
+
+# ------------------------------------------------------------------------------------------------------------ fp32 residual stream
+# A caller that keeps its pair stream in fp32 (BoltzGen's / Boltz-2's trunk: bf16 matrices, fp32 residual) hands the single-direction
+# update the pair as bf16 and adds the UPDATE back in fp32. The packaged K3's update-only member (``_u``, the residual add compiled out)
+# rounds the update to its own magnitude instead of to ``ulp(|pair|)``: at a pair of rms 20 and an update of rms 0.1 that is the
+# difference between 4e-4 and 4e-2 per block (docs/h100/trimul.md, "fp32 residual stream").
+def update_only_refusal(module, pair: torch.Tensor) -> str | None:
+    """Why :func:`update_only_inference` does not serve a bf16 ``pair`` (None: it does). Shapes / dtypes / flags only."""
+    if not hasattr(module, "outgoing") or getattr(module, "projection_biases", False) or getattr(module, "divide_by_length", False):
+        return "the update-only TriMul is the single-direction bias-free module's"
+    if not pair.is_cuda or pair.dtype != torch.bfloat16 or not pair.is_contiguous():
+        return "the update-only TriMul takes a contiguous bf16 pair on CUDA"
+    if torch.cuda.get_device_capability(pair.device) != (9, 0):
+        return "the update-only TriMul is the H100 K1 / K3 kernels' (no other architecture)"
+    if pair.ndim != 4 or pair.shape[1] != pair.shape[2] or not MIN_INFERENCE_LENGTH <= pair.shape[1] <= MAX_TRAINING_LENGTH:
+        return f"pair {tuple(pair.shape)}: a square [B, L, L, D] plane with L in [{MIN_INFERENCE_LENGTH}, {MAX_TRAINING_LENGTH}]"
+    if pair.shape[-1] not in (64, 128) or module.d_hidden != pair.shape[-1]:
+        return f"d_pair {pair.shape[-1]}, d_hidden {module.d_hidden}: the update-only TriMul is D64 / D128 with hidden = width"
+    if pair.shape[0] > 1 and pair.shape[1] % 16:
+        return "B > 1 needs L % 16 == 0"
+    if not _batch_ok(pair, inference=True):
+        return "batch outside the packaged K1 / K3 contract"
+    if module.ln_pair.eps != 1e-5 or module.ln_out.eps != 1e-5:
+        return "LayerNorm eps 1e-5 only"
+    if any(p.dtype != torch.float32 for p in (module.ln_pair.weight, module.ln_pair.bias, module.ln_out.weight, module.ln_out.bias)):
+        return "fp32 LayerNorm affine only"
+    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_infer_kernel as table
+
+    entry = table.TILE_TABLE.get(("sm_90a", pair.shape[-1], pair.shape[-1], "b"))
+    return None if entry and entry.get("k1") and entry.get("k3") else "no packaged K1 / K3 tile entry at this width"
+
+
+def update_only_inference(module, pair, mask):
+    """The single-direction TriMul update ``sigmoid(W_g x) * W_o LN_out(t)`` alone (bf16, no residual) of a bf16 ``pair``: the packaged
+    K1, the contraction and K3's update-only member. ``mask``: bool ``[B, L]`` or None. Raises (never falls back to ``pair + update``)."""
+    from foldjet_engine.kernels import _capture
+    from foldjet_engine.kernels.trimul_inproj.cuda._h100_pack import cast_weights
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_inference import inference_update
+
+    chunk, _ = _plan(module, pair, True)
+    if chunk < pair.shape[0]:
+        out = torch.empty_like(pair)
+        start = 0
+        for size in _split(pair.shape[0], chunk):
+            stop = start + size
+            out[start:stop] = update_only_inference(module, pair[start:stop], None if mask is None else mask[start:stop])
+            start = stop
+        return out
+    bsz, n = pair.shape[0], pair.shape[1]
+    token = None if mask is None else mask.reshape(bsz * n)
+    if token is not None and token.dtype != torch.bool:
+        token = token != 0
+    leaves = (
+        module.to_left.weight,
+        module.to_left_gate.weight,
+        module.to_right.weight,
+        module.to_right_gate.weight,
+        module.to_gate.weight,
+        module.to_out.weight,
+    )
+    if all(w.dtype == pair.dtype for w in leaves):
+        matrices = cast_weights(leaves)
+    else:  # fp32 masters under bf16 activations: cast once per parameter version
+        matrices = _capture.param_forms(
+            ("trimul_h100_inference_weights", "pack", pair.dtype), leaves, lambda: cast_weights(leaves), capture_reads_eager=True
+        )
+    weights = [
+        *matrices,
+        module.ln_pair.weight.float().contiguous(),
+        module.ln_pair.bias.float().contiguous(),
+        module.ln_out.weight.float().contiguous(),
+        module.ln_out.bias.float().contiguous(),
+    ]
+    return inference_update(pair, weights, token, 1 if module.outgoing else 2, module.ln_pair.eps)
