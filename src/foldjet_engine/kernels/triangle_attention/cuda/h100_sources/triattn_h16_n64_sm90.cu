@@ -60,7 +60,7 @@ constexpr int THREADS = 128 * (CW + 1);
 constexpr int NBAR = 2 + 2 * CW * NKV + 2 * NB;
 constexpr int SMEM = 1024 + (NB * BT + CW * RW * QT + CW * NKV * STG) * 2 + 8 * NBAR + 64;
 static_assert(SMEM <= 232448, "one CTA per SM");
-static_assert(RW == 2 || RW == 3, "RW");
+static_assert(RW == 3, "RW: the three-stage pipeline needs three rows");
 
 #define H16_U8(b) "+r"(d[b]), "+r"(d[b + 1]), "+r"(d[b + 2]), "+r"(d[b + 3]), "+r"(d[b + 4]), "+r"(d[b + 5]), "+r"(d[b + 6]), "+r"(d[b + 7])
 // S += Q K^T over 64 keys, fp16 accumulator, A = Q and B = K both from shared memory (K-major): m64n64k16; d[2 i + h] = row 8 h + lane / 4, columns 8 i + 2 (lane % 4) + {0, 1}
@@ -219,6 +219,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
           load_2d(&bmap, sB + bs * BT * 2, bfu(bs), j * T, (b * H + h) * S + qb * T);
           if (++bs == NB) { bs = 0; bph ^= 1; }
           for (int r = 0; r < RW; ++r)
+#pragma unroll
             for (int w = 0; w < CW; ++w) {
               const int st = pa[w] % NKV, ph = (pa[w] / NKV) & 1;
               wait(kve(w, st), ph ^ 1);
@@ -249,7 +250,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
   const uint64_t qd0 = desc_k64(sQ + w * RW * QT * 2);
   const uint32_t scl2 = hdup(scl);
   int bs = 0, bph = 0;
-  uint32_t ga = 0, xa = 0, pva = 0, abase = 0;             // absolute stage cursors: the next QK^T's stage, the oldest unreleased stage, the task's first stage
+  uint32_t ga = 0, xa = 0;            // absolute stage cursors: the next QK^T's stage, the oldest unreleased stage, the task's first stage
   float o[RW][OW], m[RW][2];
   uint32_t sc[RW][16];                              // per row: the scores of 64 keys (fp16 pairs), then its probabilities (the PV's A fragments)
   // the QK^T of the sub-step (row r, the current key block): bias fragments -> sc[r] (the accumulator's initial value), S += Q_r K^T issued
@@ -278,9 +279,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
     wg_commit();
     ++ga;
   };
-  auto PV = [&](int r) {
-    const uint32_t st = pva++ % NKV;
-    wg_fence();
+  auto PV = [&](int r, bool fence) {
+    const uint32_t st = xa % NKV;
+    if (fence) wg_fence();
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
       const uint32_t a[4] = {sc[r][4 * kk], sc[r][4 * kk + 1], sc[r][4 * kk + 2], sc[r][4 * kk + 3]};
@@ -337,19 +338,27 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
       s[2 * i + 1] = hexp<NP>(hfma2(s[2 * i + 1], scl2, nm1), i);
     }
   };
-  // sub-step (key block j, row R_): the QK^T of the next sub-step issued, the exponentials of this one under it and under the previous PV, then this
-  // PV issued; when the next QK^T and the previous PV retired, the previous sub-step's stage is released.  LAST: the final sub-step of the task.
-  auto sub = [&](auto R_, auto LAST, bool first) {
+  // sub-step s = (key block j, row r): in ONE wgmma stage the QK^T of sub-step s + 1 and the PV of sub-step s - 1 are issued (their inputs -- the
+  // bias fragments, the probabilities of s - 1 -- were defined before the stage began: ptxas serialises the wgmma otherwise, C7513), the
+  // exponentials of s run under them, then both retire and the stage of s - 1 is released.  LAST: the final sub-step (no next QK^T; its own PV
+  // follows).  The first sub-step of a task has no previous PV (peeled in the task loop).
+  auto sub = [&](auto R_, auto LAST) {
     constexpr int r = decltype(R_)::value;
-    constexpr int rn = (r + 1) % RW;
+    constexpr int rn = (r + 1) % RW, rp = (r + RW - 1) % RW;
     constexpr bool last = decltype(LAST)::value;
     if constexpr (!last) G(rn);
+    PV(rp, last);
     X(r);
-    PV(r);
-    if constexpr (!last) { wg_wait<1>(); fence_regs(sc[rn]); } else wg_wait<0>();
-    fence_regs(o[0]); fence_regs(o[1]); if (RW == 3) fence_regs(o[RW - 1]);
-    if (!first) release();
-    if constexpr (last) release();
+    wg_wait<0>();
+    if constexpr (!last) fence_regs(sc[rn]);
+    fence_regs(o[0]); fence_regs(o[1]); fence_regs(o[2]);
+    release();
+    if constexpr (last) {
+      PV(r, true);
+      wg_wait<0>();
+      fence_regs(o[0]); fence_regs(o[1]); fence_regs(o[2]);
+      release();
+    }
   };
   int lt = 0;
   for (int t = blockIdx.x;; t += SCHED ? 0 : (int)gridDim.x, ++lt) {
@@ -362,7 +371,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
     int b, h, qb, g; decode(t, b, h, qb, g);
     const int nk = *nkslot;
     // the Q tiles are read from shared by the wgmma: they are released (all consumers' qe arrivals) once the task's last QK^T has retired
-    ga = xa = pva = abase;
+    ga = xa;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
 #pragma unroll
@@ -372,21 +381,19 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
     G(0);
     wg_wait<0>();
     fence_regs(sc[0]);
+    G(1);                                    // sub-step 0 (peeled: no previous PV, nothing to release)
+    X(0);
+    wg_wait<0>();
+    fence_regs(sc[1]);
     for (int j = 0; j + 1 < nk; ++j) {
-      sub(std::integral_constant<int, 0>{}, std::false_type{}, j == 0);
-      sub(std::integral_constant<int, 1>{}, std::false_type{}, false);
-      if constexpr (RW == 3) sub(std::integral_constant<int, 2>{}, std::false_type{}, false);
+      sub(std::integral_constant<int, 1>{}, std::false_type{});
+      sub(std::integral_constant<int, 2>{}, std::false_type{});
+      sub(std::integral_constant<int, 0>{}, std::false_type{});
     }
-    sub(std::integral_constant<int, 0>{}, std::false_type{}, nk == 1);
-    if constexpr (RW == 3) {
-      sub(std::integral_constant<int, 1>{}, std::false_type{}, false);
-      sub(std::integral_constant<int, 2>{}, std::true_type{}, false);
-    } else {
-      sub(std::integral_constant<int, 1>{}, std::true_type{}, false);
-    }
+    sub(std::integral_constant<int, 1>{}, std::false_type{});
+    sub(std::integral_constant<int, 2>{}, std::true_type{});
     __syncwarp();
     if (lane == 0) arrive(qe);
-    abase += (uint32_t)(RW * nk);
     // ---- epilogue: O_r / l_r -> bf16 -> out (a quad transposes its 4 x 4 words so each lane stores 16 contiguous bytes); LSE; the gate
     uint4 gpre[RW][2];
     if (GATE != nullptr) {
