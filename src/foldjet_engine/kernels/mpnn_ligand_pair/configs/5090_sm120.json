@@ -1,7 +1,7 @@
 {
  "gpu": "NVIDIA GeForce RTX 5090 (sm120)",
  "source": "Pretuned by kernels/_pretune.py (PRETUNE_VERSION 1): every candidate timed at the launches the requirements reach (triton.testing.do_bench, L2 flushed, median), top 4 kept, fastest first. Keys not re-tuned: converted from the old autotune/data/<op>/*sm90*.json (git HEAD). Keys: '<dtypes>|<shape bucket>[|<flags>]'. Shape: M = row bucket, L = length bucket, other names = exact width axes.",
- "version": 4,
+ "version": 5,
  "ops": {
   "mpnn_ligand_pair_features_bwd_triton": {
    "bfloat16+float32|M=147456|M=25": [
@@ -145,6 +145,12 @@
     {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.178176},
     {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 1, "ms": 0.182272},
     {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.190464}
+   ],
+   "bfloat16+float32|M=409600|M=25": [
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 2, "ms": 0.155648},
+    {"kwargs": {"BLOCK_M": 256}, "num_warps": 16, "num_stages": 2, "ms": 0.170016},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.17824},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.178288}
    ],
    "bfloat16+float32|M=589824|M=16": [
     {"kwargs": {"BLOCK_M": 256}, "num_warps": 8, "num_stages": 3, "ms": 0.344064},
