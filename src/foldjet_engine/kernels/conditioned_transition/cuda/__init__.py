@@ -1434,6 +1434,7 @@ def prebuild(target, rows):
             GemmSwigluSm90, 0, True
         )  # the ragged-tile build: M a multiple of 64 that is not of 128 (the odd multiples of 64)
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
+        yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
     # the opt-in FP8 route (docs/fp8.md, token_dit_fp8.active: bf16 inference at width 768): its e4m3 rows + expand / SwiGLU build
     if any(
