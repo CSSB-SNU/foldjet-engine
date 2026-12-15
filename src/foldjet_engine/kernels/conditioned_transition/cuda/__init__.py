@@ -26,6 +26,7 @@ from foldjet_engine.kernels._key_len import kernel_mask
 
 from . import token_dit_fp8 as _fp8
 from . import gemm_tf32 as _gemm_tf32
+from . import gemm_tf32_sk as _gemm_tf32_sk
 
 _dir = Path(__file__).parent
 STAT_W = 128  # kept for the runner's buffer layout (the Triton module's statistics width)
@@ -512,6 +513,14 @@ def _n64_nt(M: int, N: int, nsm: int) -> int:
     tiles = (M // 64) * (N // 192) if N % 192 == 0 else 0
     return 192 if 3 * nsm <= 4 * tiles <= 4 * nsm else 0
 
+
+def _sk_nt(M: int, N: int, nsm: int) -> int:
+    """Columns of the 128-row projection tile (``gemm_tf32_sk``) for a TF32-rounded A, or 0 where the 64-row tile or cuBLAS keeps the call: the 192-column tile
+    wins from M 2880 to 4160 (H100 graph, N 768, K 1536; cuBLAS 30.8 .. 34.8 us, this 27.6 .. 32.4); below, the 64-row tile or cuBLAS are faster, above the
+    256-column tile's second wave loses."""
+    if N != 768 or M % 64 or not 2880 <= M <= 4160:
+        return 0
+    return 192
 
 def _nsm(device) -> int:
     from foldjet_engine.kernels._device import num_sms
@@ -1047,6 +1056,10 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             op.ext.gemm_swiglu(xt, wab if ht == 128 else _bf16_wab64(wab), h, op.nsm, ht, False, _PDL)
         if f8 and "squeeze" in f8:
             y = _fp8.mm(*_fp8.rows_q8(h), f8w["squeeze"])
+        elif sq64 and _sk_nt(M, ws.shape[0], _nsm(single.device)):
+            # h left the native expand rounded to TF32: the 128-row tile (two warpgroups x 64 rows) reads it as it is. Its 192-column tile fills the second wave
+            # that cuBLAS and the 64-row tile pay for (H100 graph, N 768, K 1536: M 2880 27.6 / 30.8 us, 3200 28.1 / 31.9, 3840 31.0 / 36.0)
+            y = _gemm_tf32_sk.mm(h, _gemm_tf32_sk.round_tf32(ws), _nsm(single.device), _sk_nt(M, ws.shape[0], _nsm(single.device)), round_a=False)
         elif sq64 and _n64_nt(M, ws.shape[0], _nsm(single.device)):
             y = _gemm_tf32.mm64(h, _gemm_tf32.round_tf32(ws), _nsm(single.device), _n64_nt(M, ws.shape[0], _nsm(single.device)))
         else:
