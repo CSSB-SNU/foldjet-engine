@@ -3336,16 +3336,17 @@ __global__ __launch_bounds__(384, 1) void opm_fused_kernel(
     }
   }
 }
+#include "opm_fused_t64.cuh"
 }  // namespace opm_fused
 
 torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor bits, torch::Tensor wperm, torch::Tensor bias,
-                              c10::optional<torch::Tensor> residual, int64_t after, double dmin = 1.0, double doff = 0.0) {
+                              c10::optional<torch::Tensor> residual, int64_t after, double dmin = 1.0, double doff = 0.0, int64_t route = 0) {   // route 1: the native 64-granular kernel (opm_fused_t64.cuh)
   using namespace opm_fused;
   TORCH_CHECK(CZ == 128 && CM_MSA == 64, "the fused kernel is written for the MiniWorld widths (c_z 128)");
   TORCH_CHECK(a2.is_cuda() && a2.scalar_type() == torch::kBFloat16 && a2.is_contiguous() && a2.dim() == 2 && bt.sizes() == a2.sizes() && bt.is_contiguous(),
               "a2 / bt: contiguous bf16 [N * 32, S]");
   const long rows = a2.size(0), S = a2.size(1), N = rows / CH;
-  TORCH_CHECK(rows % CH == 0 && N % 16 == 0 && S % BK == 0 && S >= BK, "fused OPM: N % 16, S % 64");
+  TORCH_CHECK(rows % CH == 0 && (route >= 1 ? N % 8 == 0 : N % 16 == 0) && S % BK == 0 && S >= BK, "fused OPM: N % 16 (route 1: N % 8), S % 64");
   TORCH_CHECK(bits.scalar_type() == torch::kInt32 && bits.is_contiguous() && bits.dim() == 2 && bits.size(0) == N && bits.size(1) % 4 == 0, "bits: int32 [N, S / 32]");
   TORCH_CHECK(wperm.scalar_type() == torch::kBFloat16 && wperm.is_contiguous() && wperm.numel() == 128 * 1024, "wperm: bf16 [128, 1024] (k-permuted)");
   TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.numel() == 128, "bias: fp32 [128]");
@@ -3362,7 +3363,7 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
   alignas(64) CUtensorMap amap{}, bmap{}, wmap{};
   {   // A2 as [i][c][s]: a box of BK k x 8 c x 16 i is the 128 rows (i, c) of one pass
     uint64_t dims[3] = {(uint64_t)S, 32, (uint64_t)N}, strides[2] = {(uint64_t)S * 2, (uint64_t)S * 64};
-    uint32_t box[3] = {(uint32_t)BK, 8, 16};
+    uint32_t box[3] = {(uint32_t)BK, route >= 1 ? 16u : 8u, route >= 1 ? 8u : 16u};   // route 1: 16 c x 8 i
     enc(&amap, a2.data_ptr(), 3, dims, strides, box, kswz);
   }
   {
@@ -3375,11 +3376,19 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
     uint32_t box[2] = {(uint32_t)WK, 128};
     enc(&wmap, wperm.data_ptr(), 2, dims, strides, box, CU_TENSOR_MAP_SWIZZLE_128B);
   }
-  static bool attr = false;
+  static bool attr = false, attr64 = false;
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM)); attr = true; }
+  constexpr int SMEM_A = 5 * STAGE_BYTES + OP_BYTES + 2 * W_BYTES + 2048 + 1024, SMEM_B = 4 * STAGE_BYTES + OP_BYTES + 4 * W_BYTES + 2048 + 1024;
+  static_assert(SMEM_A <= 227 * 1024 && SMEM_B <= 227 * 1024, "t64 shared memory");
+  if (!attr64) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<5, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_A));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B));
+    attr64 = true;
+  }
   const int sms = mw::sm_count();
-  const int ntiles = (int)(N / 16) * (int)(N / 8);
-  opm_fused_kernel<<<std::min(sms, ntiles), 384, SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  const int ntiles = route >= 1 ? (int)(N / 8) * (int)(N / 8) : (int)(N / 16) * (int)(N / 8);
+  auto kern = route == 1 ? opm_fused_t64_kernel<5, 2> : route == 2 ? opm_fused_t64_kernel<4, 4> : opm_fused_kernel;
+  kern<<<std::min(sms, ntiles), 384, route == 1 ? SMEM_A : route == 2 ? SMEM_B : SMEM, at::cuda::getCurrentCUDAStream()>>>(
       amap, bmap, wmap, reinterpret_cast<const unsigned*>(bits.data_ptr<int>()), (int)bits.size(1), bias.data_ptr<float>(),
       residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr,
       reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>()), (int)N, (int)(S / BK), (int)after, (float)dmin, (float)doff);
@@ -3418,6 +3427,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("opm_native_prologue",&opm_native_prologue,py::arg("m"),py::arg("mask"),py::arg("p"),py::arg("eps"),py::arg("save_stats"),py::arg("with_norm")=true,py::arg("dmin")=1.0,py::arg("doff")=0.0);
   m.def("opm_native_prologue_tma",&opm_native_prologue_tma,py::arg("m"),py::arg("mask"),py::arg("p"),py::arg("eps"),py::arg("save_stats"),py::arg("with_norm")=true,py::arg("dmin")=1.0,py::arg("doff")=0.0);
 #if defined(MINIWORLD_OPM_FUSED)
-  m.def("opm_fused_infer", &opm_fused_infer, "fused outer product + projection (inference)", py::arg("a2"), py::arg("bt"), py::arg("bits"), py::arg("wperm"), py::arg("bias"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("dmin") = 1.0, py::arg("doff") = 0.0);
+  m.def("opm_fused_infer", &opm_fused_infer, "fused outer product + projection (inference)", py::arg("a2"), py::arg("bt"), py::arg("bits"), py::arg("wperm"), py::arg("bias"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("dmin") = 1.0, py::arg("doff") = 0.0, py::arg("route") = 0);
 #endif
 }
