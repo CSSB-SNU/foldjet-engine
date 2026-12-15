@@ -330,6 +330,19 @@ training lengths L % 128 == 0 up to 10240; D128 training only on a 132-SM device
 `cueq` / `anthropic`: single direction only. `TriangleMultiplicationRF3` has no `cueq` backend
 (the library op has no 1 / L); its `cuda` takes one sample's contract (`pair[:1]`) when the samples' masks may differ. Any refusal is a reason string (`BackendUnsupported`), never a fallback.
 
+## Wave-balanced K1 / K3 at the 64-multiple lengths (single-direction D320 / D384 / D448 inference)
+
+The K1 and the static K3 of the port are persistent kernels (one CTA per SM, a 128-token tile). A call whose tile count is not near a whole number of
+waves leaves the last wave mostly idle: D384 L192 has 288 tiles on 132 SMs, 2.18 waves run as 3 (the 128-multiples sit within 3 % of a whole wave).
+`h100_b200style_balance` runs `bal_full` whole waves of whole tiles and cuts the R remaining tiles into floor(132 / R) pieces dealt to the first
+R x pieces CTAs: a K1 piece is a run of weight-block pairs (each piece repeats the LN_in and the z load), a K3 piece a run of output column blocks
+(each repeats the LN_out statistics). Planes and outputs are bit-identical to the unbalanced kernels (the same MMAs in the same order); the 128-multiples
+run the unchanged kernels (`plan` returns off when the last wave is nearly full). The patched sources are separate `_bal` builds (new artifact keys; the
+existing keys are unchanged). Switches: `FOLDJET_ENGINE_TRIMUL_K1_BALANCE=0`, `FOLDJET_ENGINE_TRIMUL_K3_BALANCE=0`. D512 (k3reorder.cu), the
+ring-schedule K1 of D256 and the packaged units are not balanced: for the packaged units a balanced build was bit-identical but gave no gain at L192 / 320
+(those kernels are per-tile latency-bound), so it was dropped. Measured cliff (time / linear interpolation of the per-pair-token cost between the
+neighbouring 128-multiples): D384 L192 1.18 -> 1.03, D448 1.20 -> 1.05, D320 1.13 -> 1.03.
+
 ## Historical numbers
 
 Historical (from the 2026-10-15 note, H100 80GB, compiled + manual CUDA graph, B = 1, fp32 masters, mask probability 0.1, L
