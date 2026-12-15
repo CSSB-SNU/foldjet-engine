@@ -144,3 +144,48 @@ def test_transition_d128_tail_accuracy(n: int, length: int) -> None:
     assert torch.equal(outs[False][:whole], outs[True][:whole])
     err = [float((o.double() - y).pow(2).mean().sqrt() / y.pow(2).mean().sqrt()) for o in (outs[False], outs[True])]
     assert err[1] <= err[0] * 1.01
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320, 448, 704])
+@pytest.mark.parametrize("n", [2, 4])
+def test_transition_d256_native64_accuracy(n: int, length: int) -> None:
+    """D256 inference forward, native 64-row kernel: finite, and as accurate against fp64 as the 128-row route (rms within 5 %)."""
+    from foldjet_engine.kernels.transition.cuda import fused_wide_sm90a as fw
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    g, b, wa, wb, ws = _transition_weights(256, n, dev)
+    wst = ws.t().contiguous()
+    x = torch.randn(length * length, 256, device=dev).bfloat16()
+    outs = {}
+    try:
+        for native in (False, True):
+            fw.NATIVE64_D256 = native
+            outs[native] = fw._fwd_launch(x, g, b, wa, wb, ws, 1e-5, False, wst)[0].clone()
+    finally:
+        fw.NATIVE64_D256 = None
+    for sel in (slice(0, 20000), slice(x.shape[0] - 20000, x.shape[0])):
+        y = _transition_ref(x[sel], g, b, wa, wb, ws)
+        err = [float((o[sel].double() - y).pow(2).mean().sqrt() / y.pow(2).mean().sqrt()) for o in (outs[False], outs[True])]
+        assert err[1] <= err[0] * 1.05
+    assert torch.isfinite(outs[True].float()).all()
+
+
+@needs_h100
+@pytest.mark.parametrize("rows", [64, 192, 320, 448, 576, 704, 960])
+@pytest.mark.parametrize("n", [2, 4])
+def test_transition_d256_token_rows_served_natively(n: int, rows: int) -> None:
+    """D256 Transition on a token-stream row count that is no multiple of 128: served by the native 64-row kernel (default route), accurate vs fp64."""
+    from foldjet_engine.kernels.transition.cuda import fused_wide_sm90a as fw
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    g, b, wa, wb, ws = _transition_weights(256, n, dev)
+    x = torch.randn(rows, 256, device=dev).bfloat16()
+    assert fw.supported(x, wa, ws)
+    assert fw.native64_applies(256, rows) == (rows % 128 != 0)
+    y = fw.transition_wide_sm90a(x, g, b, wa, wb, ws, 1e-5)
+    ref = _transition_ref(x, g, b, wa, wb, ws)
+    assert torch.isfinite(y.float()).all()
+    assert float((y.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()) < 0.01
