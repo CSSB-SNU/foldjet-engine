@@ -129,8 +129,10 @@ def _fwd_tuning_flags(save: bool) -> list[str]:
 
 
 #: Wave-balanced inference forward (the ``tail`` build, transition_fused_fwd_tail_sm90a_kernel.cu): the leftover 128-row tiles of a part-filled
-#: last wave run as 64-row hidden-split pieces. Tests and benches flip this to compare both schedules in one process.
-TAIL_BALANCE = True
+#: last wave run as 64-row hidden-split pieces. OFF: measured slower than the plain schedule on H100 (L192 n4 52.5 vs 42.0 us, n2 34.7 vs
+#: 28.8; L320 97.0 vs 87.0, 64.0 vs 59.0): a piece is latency-bound (LayerNorm + a four-chunk weight fetch), as long as a whole tile. Kept for
+#: the record; tests and benches flip this to compare both schedules in one process.
+TAIL_BALANCE = False
 
 
 def tail_applies(rows: int, sms: int, ctas: int, save: bool) -> bool:

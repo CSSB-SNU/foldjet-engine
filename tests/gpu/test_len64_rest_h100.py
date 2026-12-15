@@ -108,12 +108,13 @@ def test_transition_wide_tail_is_bit_identical(d: int, n: int, length: int) -> N
     g, b, wa, wb, ws = _transition_weights(d, n, dev)
     x = torch.randn(length * length, d, device=dev).bfloat16()
     outs = {}
+    saved = fw.TAIL_BALANCE
     try:
         for tail in (False, True):
             fw.TAIL_BALANCE = tail
             outs[tail] = [[t.clone() for t in fw._fwd_launch(x, g, b, wa, wb, ws, 1e-5, save, None)] for save in (False, True)]
     finally:
-        fw.TAIL_BALANCE = True
+        fw.TAIL_BALANCE = saved
     for plain, tailed in zip(outs[False], outs[True], strict=True):
         assert all(torch.equal(p, q) for p, q in zip(plain, tailed, strict=True))
 
@@ -131,12 +132,13 @@ def test_transition_d128_tail_accuracy(n: int, length: int) -> None:
     wst = ws.t().contiguous()
     x = torch.randn(length * length, 128, device=dev).bfloat16()
     outs = {}
+    saved = f1.TAIL_BALANCE
     try:
         for tail in (False, True):
             f1.TAIL_BALANCE = tail
             outs[tail] = f1._fwd_launch(x, g, b, wa, wb, wst, 1e-5, False)[0].clone()
     finally:
-        f1.TAIL_BALANCE = True
+        f1.TAIL_BALANCE = saved
     y = _transition_ref(x, g, b, wa, wb, ws)
     whole = (length * length // 128) // 132 * 132 * 128
     assert torch.equal(outs[False][:whole], outs[True][:whole])
