@@ -5,7 +5,7 @@ weight blocks (K1) / column blocks (K3). The outputs are bit-identical to the pl
 import pytest
 import torch
 
-from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style, h100_b200style_balance as B, h100_b200style_direct
+from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style, h100_b200style_balance as B, h100_b200style_direct, h100_b200style_ss_regtune
 from foldjet_engine.modules import BidirectionalTriangleMultiplication, TriangleMultiplication
 
 pytestmark = [pytest.mark.gpu, pytest.mark.h100]
@@ -42,7 +42,7 @@ def _module(d, bidirectional, seed=1):
 
 @needs_h100
 @pytest.mark.parametrize("length", [64, 192, 320, 448, 576])
-@pytest.mark.parametrize("d,bidirectional", [(320, False), (384, False), (384, True), (448, False)])
+@pytest.mark.parametrize("d,bidirectional", [(320, False), (384, False), (384, True), (448, False), (512, False)])
 def test_balanced_inference_is_bit_identical_to_the_plain_schedule(d, bidirectional, length, monkeypatch):
     ref, g = _module(d, bidirectional)
     kern = ref.set_backend("cuda").eval()
@@ -53,6 +53,7 @@ def test_balanced_inference_is_bit_identical_to_the_plain_schedule(d, bidirectio
     for tag, on in (("plain", False), ("balanced", True)):
         monkeypatch.setattr(h100_b200style_direct, "BALANCE", on)
         monkeypatch.setattr(h100_b200style, "BALANCE_K3", on)
+        monkeypatch.setattr(h100_b200style_ss_regtune, "BALANCE", on)
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             assert kern.unsupported(pair, mask) is None
             out[tag] = kern(pair, mask).clone()

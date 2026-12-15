@@ -719,7 +719,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             )
         elif not save and ds is None:
             icfg = _inference_output_config(d)
-            if BALANCE_K3 and d != 512 and m % 128 == 0 and plan is None:  # D512 builds k3reorder.cu (no balanced form)
+            if BALANCE_K3 and m % 128 == 0 and plan is None:
                 from . import h100_b200style_balance as _B
 
                 bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // icfg[0]))

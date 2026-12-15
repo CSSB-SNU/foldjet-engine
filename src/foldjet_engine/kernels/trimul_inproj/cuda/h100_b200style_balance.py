@@ -152,7 +152,6 @@ TMN_DEVI void k3_unit(const Params& p, int it, int& tile, int& cb0, int& ncb) {
 def patch_k3(source):
     """k3.cu (b200style) with the balanced schedule: whole waves of token tiles, then the tail tiles cut into runs of column blocks
     (each run computes the tile's output-LN statistics in its first block). Not ROWPAD, no K3_XSPF."""
-    assert "ROWPAD" in source
     source = _sub(source, "  int M; int tiles;\n  const bf* ds; bf* pv; bf* gv; float* mu; float* rs; int L;\n",
                   "  int M; int tiles;\n  const bf* ds; bf* pv; bf* gv; float* mu; float* rs; int L;\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off\n")
     source = _sub(source, "TMN_DEVI uint32_t lds32(", _K3_UNIT + "TMN_DEVI uint32_t lds32(")
@@ -163,7 +162,65 @@ def patch_k3(source):
     n = source.count("for (int cb = 0; cb < NCB; ++cb) {")
     assert n == 3 or n == 2, n
     source = source.replace("for (int cb = 0; cb < NCB; ++cb) {", "for (int cb = cb0; cb < cb0 + ncb; ++cb) {")
-    source = _sub(source, "        if (cb == 0) {                                   // warp wiw", "        if (cb == cb0) {                                 // warp wiw")
-    source = _sub(source, "      if (cb == 0) {\n        float* r = red", "      if (cb == cb0) {\n        float* r = red")
-    assert "#if ROWPAD\n        const int c0 = 2 * tile" in source
+    import re
+
+    source, n = re.subn(r"if\s*\(cb\s*==\s*0\)", "if (cb == cb0)", source)   # the tile's output-LN statistics: each run computes its own
+    assert n == 2, n
+    if "#if ROWPAD" in source:   # k3.cu: the ROWPAD branch (not compiled here) indexes by tile only
+        assert "#if ROWPAD\n        const int c0 = 2 * tile" in source
+    return source
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ k1ssregtune (D512)
+_SS_UNIT = r"""
+// ---- wave-balanced schedule: unit i of this CTA = (tile, first n-block, block count)
+struct K1Unit { int tile, b0, nb; };
+TMN_DEVI K1Unit k1u(const Params& p, int i) {
+  if (p.bal_s == 0 || i < p.bal_full) return K1Unit{(int)blockIdx.x + i * (int)gridDim.x, 0, NB};
+  const int s = p.bal_s, u = (int)blockIdx.x, q = NB / s, r = NB % s, part = u % s;
+  return K1Unit{p.bal_full * (int)gridDim.x + u / s, part * q + (part < r ? part : r), q + (part < r ? 1 : 0)};
+}
+"""
+
+
+def patch_ss(source):
+    """k1ssregtune.cu (the D512 shared-resident forward front) with the balanced schedule: whole waves of 128-token tiles, then the tail tiles
+    cut into runs of n128 weight blocks (each run repeats the tile's LayerNorm). Forward only (not BACKWARD, not F8PLANES)."""
+    source = _sub(source, "#endif\n};\nTMN_DEVI uint32_t read_word", "#endif\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off\n};\n" + _SS_UNIT + "TMN_DEVI uint32_t read_word")
+    source = _sub(
+        source,
+        "  const int ni = (p.tiles - blockIdx.x + gridDim.x - 1) / gridDim.x;\n",
+        "  static_assert(!BACKWARD && !F8PLANES, \"the balanced front is the plain forward\");\n"
+        "  const int ni = p.bal_s != 0\n"
+        "      ? p.bal_full + ((int)blockIdx.x < (p.tiles - p.bal_full * (int)gridDim.x) * p.bal_s ? 1 : 0)\n"
+        "      : (p.tiles - blockIdx.x + gridDim.x - 1) / gridDim.x;\n",
+    )
+    source = _sub(source, "        const int tok = (blockIdx.x + i * gridDim.x) * MT;\n", "        const int tok = k1u(p, i).tile * MT;\n")
+    old = (
+        "      for (int i = 0; i < ni * NB * KB; ++i) {\n"
+        "        const int slot = i % NS, phase = i / NS;\n"
+        "        if (phase) mbar_wait(we + slot, (phase - 1) & 1);\n"
+        "        mbar_arrive_expect_tx(wf + slot, SLOT);\n"
+        "        tma_load_2d(sw + slot * SLOT, &p.w, wf + slot, (i % KB) * 64, ((i / KB) % NB) * BN);\n"
+        "      }\n"
+    )
+    new = (
+        "      if (p.bal_s != 0) {                               // the weight blocks of each unit, in unit order\n"
+        "        int i = 0;\n"
+        "        for (int u = 0; u < ni; ++u) {\n"
+        "          const K1Unit un = k1u(p, u);\n"
+        "          for (int b = un.b0; b < un.b0 + un.nb; ++b) {\n"
+        "            for (int k = 0; k < KB; ++k, ++i) {\n"
+        "              const int slot = i % NS, phase = i / NS;\n"
+        "              if (phase) mbar_wait(we + slot, (phase - 1) & 1);\n"
+        "              mbar_arrive_expect_tx(wf + slot, SLOT);\n"
+        "              tma_load_2d(sw + slot * SLOT, &p.w, wf + slot, k * 64, b * BN);\n"
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "      } else\n"
+    ) + old
+    source = _sub(source, old, new)
+    source = _sub(source, "    const int tok0 = (blockIdx.x + ti * gridDim.x) * MT;\n", "    const K1Unit un = k1u(p, ti);\n    const int tok0 = un.tile * MT;\n")
+    source = _sub(source, "    for (int block = 0; block < NB; ++block) {\n", "    for (int block = un.b0; block < un.b0 + un.nb; ++block) {\n")
     return source
