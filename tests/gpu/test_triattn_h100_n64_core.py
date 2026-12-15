@@ -43,10 +43,13 @@ def _inputs(B, N, L, H, dh, masked, seed):
     return q, k, v, bias, kw
 
 
+@pytest.mark.parametrize("core_name", ["core_n64", "core_n64d"])
 @pytest.mark.parametrize("dh", [32, 16])
-@pytest.mark.parametrize("L", [64, 128, 192, 256, 320, 448, 512])
-@pytest.mark.parametrize("B,N,H,masked,seed", [(1, 96, 4, False, 0), (2, 37, 4, True, 1), (1, 5, 4, False, 2), (3, 7, 2, True, 3), (1, 1, 4, False, 4)])
-def test_n64_core_vs_fp64_and_base(dh: int, L: int, B: int, N: int, H: int, masked: bool, seed: int) -> None:
+@pytest.mark.parametrize("L", [64, 128, 192, 256, 320, 384, 448, 512, 640])
+@pytest.mark.parametrize(
+    "B,N,H,masked,seed", [(1, 96, 4, False, 0), (2, 37, 4, True, 1), (1, 5, 4, False, 2), (3, 7, 2, True, 3), (1, 1, 4, False, 4)]
+)
+def test_n64_core_vs_fp64_and_base(core_name: str, dh: int, L: int, B: int, N: int, H: int, masked: bool, seed: int) -> None:
     _needs_h100()
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
@@ -55,7 +58,7 @@ def test_n64_core_vs_fp64_and_base(dh: int, L: int, B: int, N: int, H: int, mask
     sc = dh**-0.5
     ref = _ref(q, k, v, bias, sc)
     ob = t64.core_h16().triattn_fwd_h16(q, k, v, bp, sc, False, **kw)[0]
-    core = t64.core_n64()
+    core = getattr(t64, core_name)()
     on = core.triattn_fwd_n64(q, k, v, bp, sc, False, **kw)[0]
     (rb, mb), (rn, mn) = _err(ob, ref), _err(on, ref)
     assert rn < max(1.5 * rb, 3e-3), (rn, rb)
@@ -69,9 +72,10 @@ def test_n64_core_vs_fp64_and_base(dh: int, L: int, B: int, N: int, H: int, mask
     assert (lse_n - lse_b).abs().max().item() < 5e-2
 
 
+@pytest.mark.parametrize("core_name", ["core_n64", "core_n64d"])
 @pytest.mark.parametrize("dh", [32, 16])
 @pytest.mark.parametrize("L", [192, 256])
-def test_n64_core_gate_matches_base(dh: int, L: int) -> None:
+def test_n64_core_gate_matches_base(core_name: str, dh: int, L: int) -> None:
     _needs_h100()
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
@@ -81,7 +85,7 @@ def test_n64_core_gate_matches_base(dh: int, L: int) -> None:
     bp = t64.pad_bias(bias)
     sc = dh**-0.5
     ub = t64.core_h16().triattn_fwd_h16(q, k, v, bp, sc, False, gate, False, **kw)[3]
-    un = t64.core_n64().triattn_fwd_n64(q, k, v, bp, sc, False, gate, False, **kw)[3]
+    un = getattr(t64, core_name)().triattn_fwd_n64(q, k, v, bp, sc, False, gate, False, **kw)[3]
     assert (ub.float() - un.float()).abs().max().item() < 2e-2
 
 
