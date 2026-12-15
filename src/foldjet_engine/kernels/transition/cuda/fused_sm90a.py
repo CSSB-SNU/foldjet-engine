@@ -310,7 +310,7 @@ def _fwd_launch(
     tail = tail_applies(x.shape[0], num_sms(x.device), config["ctas"], save)
     t64 = t64_applies(x.shape[0], save, wa.shape[0] // 128)
     if t64:
-        config = {**config, "ctas": num_sms(x.device)}
+        config = {**config, "ctas": num_sms(x.device), "dw_repl": DW_REPL}   # the forward does not read dw_repl: one build per (SMs, n)
     return tuple(_ext(config["ctas"], config["dw_repl"], save, wa.shape[0] // 128, tail, t64).transition_fused_fwd(*args))
 
 
