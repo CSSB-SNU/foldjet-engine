@@ -39,7 +39,7 @@ def test_t64_routes_bit_identical_and_accurate(length):
     saved = opm_train.FUSED_ROUTE
     try:
         old, inputs = _run(copy.deepcopy(base), case, 0)
-        for route in (1, 2):
+        for route in (1, 2, 3, 4):
             new, _ = _run(copy.deepcopy(base), case, route)
             assert torch.equal(new, old), f"route {route} differs from the 128 kernel at L={length}"
         ref = copy.deepcopy(base).double().to("cuda")

@@ -3376,22 +3376,52 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
     uint32_t box[2] = {(uint32_t)WK, 128};
     enc(&wmap, wperm.data_ptr(), 2, dims, strides, box, CU_TENSOR_MAP_SWIZZLE_128B);
   }
+  alignas(64) CUtensorMap bmaph{}, wmaph{};   // the halves a cluster's two CTAs multicast to each other (route 3 / 4)
+  {
+    uint64_t dims[2] = {(uint64_t)S, (uint64_t)rows}, strides[1] = {(uint64_t)S * 2};
+    uint32_t box[2] = {(uint32_t)BK, (uint32_t)(BN / 2)};
+    enc(&bmaph, bt.data_ptr(), 2, dims, strides, box, kswz);
+    uint64_t wdims[2] = {1024, 128}, wstrides[1] = {2048};
+    uint32_t wbox[2] = {(uint32_t)WK, 64};
+    enc(&wmaph, wperm.data_ptr(), 2, wdims, wstrides, wbox, CU_TENSOR_MAP_SWIZZLE_128B);
+  }
   static bool attr = false, attr64 = false;
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM)); attr = true; }
   constexpr int SMEM_A = 5 * STAGE_BYTES + OP_BYTES + 2 * W_BYTES + 2048 + 1024, SMEM_B = 4 * STAGE_BYTES + OP_BYTES + 4 * W_BYTES + 2048 + 1024;
   static_assert(SMEM_A <= 227 * 1024 && SMEM_B <= 227 * 1024, "t64 shared memory");
   if (!attr64) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<5, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_A));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<5, 2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_A));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<4, 4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<4, 4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<5, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_A));
     attr64 = true;
   }
   const int sms = mw::sm_count();
-  const int ntiles = route >= 1 ? (int)(N / 8) * (int)(N / 8) : (int)(N / 16) * (int)(N / 8);
-  auto kern = route == 1 ? opm_fused_t64_kernel<5, 2> : route == 2 ? opm_fused_t64_kernel<4, 4> : opm_fused_kernel;
-  kern<<<std::min(sms, ntiles), 384, route == 1 ? SMEM_A : route == 2 ? SMEM_B : SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      amap, bmap, wmap, reinterpret_cast<const unsigned*>(bits.data_ptr<int>()), (int)bits.size(1), bias.data_ptr<float>(),
-      residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr,
-      reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>()), (int)N, (int)(S / BK), (int)after, (float)dmin, (float)doff);
+  const bool cl = route >= 3;
+  TORCH_CHECK(!cl || N % 16 == 0, "fused OPM route 3 / 4: N % 16");
+  const int ntiles = route >= 1 && !cl ? (int)(N / 8) * (int)(N / 8) : (int)(N / 16) * (int)(N / 8);   // clusters: pairs of 8 i tiles
+  const bool bigring = route == 1 || route == 4;
+  const int smem = route >= 1 ? (bigring ? SMEM_A : SMEM_B) : SMEM;
+  const int grid = cl ? 2 * std::min(sms / 2, ntiles) : std::min(sms, ntiles);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const unsigned* bitp = reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+  const __nv_bfloat16* resp = residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr;
+  __nv_bfloat16* zp = reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>());
+  if (route == 0) {
+    opm_fused_kernel<<<grid, 384, smem, stream>>>(amap, bmap, wmap, bitp, (int)bits.size(1), bias.data_ptr<float>(), resp, zp, (int)N,
+                                                  (int)(S / BK), (int)after, (float)dmin, (float)doff);
+  } else {
+    auto kern = route == 1 ? opm_fused_t64_kernel<5, 2, 1> : route == 2 ? opm_fused_t64_kernel<4, 4, 1>
+              : route == 3 ? opm_fused_t64_kernel<4, 4, 2> : opm_fused_t64_kernel<5, 2, 2>;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(grid); cfg.blockDim = dim3(384); cfg.dynamicSmemBytes = smem; cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = cl ? 2 : 1; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kern, amap, bmap, wmap, bmaph, wmaph, bitp, (int)bits.size(1), bias.data_ptr<float>(), resp, zp, (int)N,
+                                      (int)(S / BK), (int)after, (float)dmin, (float)doff));
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return z;
 }
