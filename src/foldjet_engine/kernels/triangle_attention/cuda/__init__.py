@@ -77,6 +77,11 @@ def prebuild(target, rows):
         if needs(like="triangle_attention_generic_"):
             yield h100_sm90_generic._glue
             yield h100_sm90_generic._lt
+        if needs("triangle_attention_rows_sm90"):
+            from . import h100_rows
+
+            yield h100_rows.ext
+            yield h100_rows.lt_ext
         if needs(
             "triangle_attention_bidir_gate_bwd_sm90",
             "triangle_attention_bidir_logits_sm90",
