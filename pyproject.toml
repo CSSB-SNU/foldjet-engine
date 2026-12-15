@@ -122,6 +122,8 @@ ban-relative-imports = "all"
 "src/foldjet_engine/kernels/**/triton/*.py" = ["ALL"]
 "src/foldjet_engine/kernels/**/cuda/*.py" = ["ALL"]
 "src/foldjet_engine/kernels/**/cuda/gen/*.py" = ["ALL"]
+# One-off measurement scripts of the len64 TriangleAttention training round (kept as a record, not maintained): not linted.
+"tools/len64train/**" = ["ALL"]
 
 [tool.ruff.format]
 docstring-code-format = false

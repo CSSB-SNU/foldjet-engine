@@ -16,6 +16,9 @@ using namespace sm90;
 namespace {
 constexpr int D = 32;
 }  // namespace
+#ifndef T64_KVSKIP
+#define T64_KVSKIP 0      // the tail key tile (64 keys): 1 = the warpgroup of the dead keys only does the rings bookkeeping; 0 = it runs the tile like a full one (the dead keys bias is -inf: p = 0; their stores are guarded): 5-9 % faster, bit-identical
+#endif
 
 // ---- delta[b, n, h, s] = sum_d dout . out (fp32): one thread per (row (b, n, s), h), 64 B of each
 __global__ void __launch_bounds__(256) triattn_delta_kernel(const __nv_bfloat16* __restrict__ dout, const __nv_bfloat16* __restrict__ out,
@@ -178,15 +181,25 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   int pp_left = 0;
   {
     const int mytasks = (int)blockIdx.x < ntasks ? (ntasks - 1 - (int)blockIdx.x) / (int)gridDim.x + 1 : 0;
+#if T64_KVSKIP
     int live = 0;   // len64: a task whose tail tile has no second half keeps the ping-pong out of it (warpgroup 1 is idle there)
     for (int t = (int)blockIdx.x; t < ntasks; t += (int)gridDim.x) live += ((t % KTILES) * BK + 64 < S);
-    (void)mytasks;
     pp_left = live * (QS * KR - 1);
+#else
+    pp_left = mytasks * (QS * KR - 1);       // every task keeps the ping-pong (the dead keys' warpgroup runs the tail tile too)
+#endif
   }
+#if T64_KVSKIP
   bool ppon = true;
+#endif
   if (w == 1 && pp_left > 0) named_arrive(1, 256);
+#if T64_KVSKIP
 #define PPS() do { if (ppon) named_sync(1 + w, 256); } while (0)
 #define PPA() do { if (ppon) { if (!(w == 1 && pp_left == 1)) named_arrive(2 - w, 256); --pp_left; } } while (0)
+#else
+#define PPS() named_sync(1 + w, 256)
+#define PPA() do { if (!(w == 1 && pp_left == 1)) named_arrive(2 - w, 256); --pp_left; } while (0)
+#endif
 #else
 #define PPS() do {} while (0)
 #define PPA() do {} while (0)
@@ -252,10 +265,10 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   for (int t = blockIdx.x; t < ntasks; t += gridDim.x, ++lt) {
     int b, h, kt, g; decode(t, b, h, kt, g);
     wait(kvf, lt & 1);
-#if TB_PP
+#if TB_PP && T64_KVSKIP
     ppon = kt * BK + 64 < S;
 #endif
-    if (kt * BK + 64 * w >= S) {
+    if (T64_KVSKIP && kt * BK + 64 * w >= S) {
       // this warpgroup's 64 keys of the tail key tile are all past S: no gradients, only the rings' bookkeeping (K / V taken, every query
       // step's stage released as the active warpgroup does)
       __syncwarp();
@@ -320,11 +333,12 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     wg_wait<0>();
     fence_regs(dk[1]); fence_regs(dv[1]); fence_regs(dk[0]); fence_regs(dv[0]);
     release(true);
+    const int ndead = (!T64_KVSKIP && kt * BK + 64 * w >= S) ? (1 << 30) : 0;   // the dead keys of the tail tile (warpgroup-uniform): the padding-row test skips their stores
     // ---- epilogue: dK_r (x scale), dV_r -> bf16 -> [rows][H*32] (a quad transposes its words: 16 contiguous bytes a lane)
 #pragma unroll
     for (int r = 0; r < KR; ++r) {
-      const int n = g * KR + r;
-      if (n >= N) continue;
+      const int n = g * KR + r + ndead;
+      if (n >= N) continue;                      // a padding row, or (ndead) the dead keys of the tail tile: nothing stored
       const long rbase = (long)row0(b, n) + kt * BK + 64 * w + 16 * wi + g8;
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
