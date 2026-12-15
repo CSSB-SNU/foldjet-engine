@@ -19,7 +19,7 @@ def _needs_h100() -> None:
 
 def _inputs(S: int, N: int):
     g = torch.Generator(device="cuda").manual_seed(S + N)
-    mk = lambda: torch.randn(1, N, S, H, D, device="cuda", generator=g).bfloat16()  # noqa: E731
+    mk = lambda: torch.randn(1, N, S, H, D, device="cuda", generator=g).bfloat16()
     q, k, v, do, gate = mk(), mk(), mk(), mk(), mk()
     bias = torch.randn(1, H, S, S, device="cuda", generator=g).bfloat16() * 3
     bias[..., S - 5 :] = float("-inf")  # masked keys
