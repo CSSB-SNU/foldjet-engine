@@ -15,9 +15,11 @@ from __future__ import annotations
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import torch
 
+import foldjet_engine.kernels
 from foldjet_engine.kernels._compile import _BACKEND_FNS, _DEFAULT_DEVICE, _MARKED_CONSTANT, device_constant, opaque
 
 
@@ -137,3 +139,20 @@ def test_a_launch_does_not_import_dynamo():
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.strip().endswith("[]"), out.stdout
+
+
+def test_no_kernel_reaches_for_torchs_own_marker():
+    """No kernel module calls ``torch.compiler.assume_constant_result``; they all use :func:`device_constant`.
+
+    The two do the same thing, but torch's reaches for it through ``torch.compiler``, whose ``assume_constant_result``
+    imports Dynamo in its body -- at DECORATION time, so at import of whichever kernel module holds the call. That is
+    the cost the MPNN path was freed of; a card whose kernels live in ``cuda/sm80.py`` would otherwise pay it still.
+    A grep rather than an import check because the modules concerned build CUDA extensions when they load.
+    """
+    kernels = Path(next(iter(foldjet_engine.kernels.__path__)))  # a namespace package: no __init__.py, so no __file__
+    callers = sorted(
+        path.relative_to(kernels).as_posix()
+        for path in kernels.rglob("*.py")
+        if path.name != "_compile.py" and "assume_constant_result" in path.read_text()
+    )
+    assert callers == [], callers

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from foldjet_engine.kernels._compile import device_constant
+
 #: The block the fused kernels are built for: d_atom 128, 4 heads, SwiGLU hidden 256, window 2 x 64 + 1.
 D_ATOM = 128
 N_HEAD = 4
@@ -24,4 +26,4 @@ def _matmul_precision() -> str:
     return torch.get_float32_matmul_precision()
 
 
-_matmul_precision = torch.compiler.assume_constant_result(_matmul_precision)
+_matmul_precision = device_constant(_matmul_precision)

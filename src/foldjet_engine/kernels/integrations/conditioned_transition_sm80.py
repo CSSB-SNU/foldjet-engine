@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import torch
 
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels.integrations.adaln_sm80 import (
@@ -44,7 +44,7 @@ BF = torch.bfloat16
 _ATOM_TRAIN_ROW_THRESHOLD = 16384
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the two sm_80 extensions (the AdaLN rows and the tail's); a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback)."""
     try:

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import torch
 
-from ..._compile import opaque
+from ..._compile import device_constant, opaque
 from ..._nvcc import build_failed
 from . import contract_sm80 as _cp
 from . import sm80 as _d128
@@ -88,7 +88,7 @@ def supports(
     return _d128._is_ampere(pair.device.index if pair.device.index is not None else torch.cuda.current_device())
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the extension; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).
 

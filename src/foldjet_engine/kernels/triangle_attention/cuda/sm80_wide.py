@@ -31,7 +31,7 @@ from typing import NamedTuple
 import torch
 from torch.autograd.function import once_differentiable
 
-from ..._compile import opaque
+from ..._compile import device_constant, opaque
 from . import sm80_arch as _arch
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 from . import sm80 as _core
@@ -115,7 +115,7 @@ def _rows():
     )
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the two extensions (the row / fused kernels and the attention core); a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).
 
@@ -129,7 +129,7 @@ def _loads() -> bool:
     return True
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads_native() -> bool:
     """``_loads()`` for the native 16-channel-head geometry: the row / fused kernels and the generalised core (``sm80_core2``) instead of the d_pair-128 core."""
     try:
