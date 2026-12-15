@@ -78,7 +78,8 @@ def _smem(kind: str, tf32: bool, options: tuple = ()) -> int:
 #: warps per CTA of a kernel (default NWARP): the fp32 transition backward measured faster with two warpgroups (565 -> 492 us)
 #: CTAs per SM the register allocation targets (bf16 kernels whose shared memory allows three)
 _MINB = {(k, False): 3 for k in ("cond", "cond_bwd", "cond_bwd_s")}  # post_bwd / pre_bwd spill: 417 -> 496, 330 -> 567 us
-_NWARP = {("tr_bwd", True): 8}
+#: the forward post kernel (out projection, SwiGLU, squeeze) on two warpgroups: 420 four-warp CTAs of a step's 27 k atoms were 1.6 waves at two CTAs per SM, 210 are one
+_NWARP = {("tr_bwd", True): 8, ("post", False): 8, ("post", True): 8}
 
 
 def nwarp(kind: str, tf32: bool) -> int:
@@ -451,9 +452,10 @@ def pre_fwd(
     x1 = new() if (save or (tf32 and ns == 1)) else None
     xkv = new() if (save and int(parallel_kv) != 2) else None
     qkr = torch.empty(M, 2 * DS, device=x.device, dtype=x.dtype) if (kqln and save) else None
+    nwp = NWARP if ns > 1 else nwarp("pre", tf32)  # warps per CTA (16 rows each) of the launched kernel
     kernel("pre_split" if ns > 1 else "pre", tf32, _dev(x), options)(
-        (tiles, ns, 1),
-        (NWARP * 32, 1, 1),
+        (M // (nwp * 16), ns, 1),
+        (nwp * 32, 1, 1),
         x,
         mod,
         mkv,
@@ -500,9 +502,10 @@ def post_fwd(
     out = new()
     copy = torch.empty(M, DS, device=a.device, dtype=torch.bfloat16) if (out16 and "SF32" in options) else None
     u, a2, x2, t = (new(), new(), new(), new()) if save else (None,) * 4
+    nwq = nwarp("post", tf32)
     kernel("post", tf32, _dev(a), options)(
-        (M // ROWS, 1, 1),
-        (NWARP * 32, 1, 1),
+        (M // (nwq * 16), 1, 1),
+        (nwq * 32, 1, 1),
         a,
         o,
         sg,
