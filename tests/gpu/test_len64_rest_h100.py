@@ -189,3 +189,34 @@ def test_transition_d256_token_rows_served_natively(n: int, rows: int) -> None:
     ref = _transition_ref(x, g, b, wa, wb, ws)
     assert torch.isfinite(y.float()).all()
     assert float((y.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()) < 0.01
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320, 448, 576, 704])
+def test_transition_d128_n2_native64_is_bit_identical(length: int) -> None:
+    """The resident-weight native 64-row forward (r64, D128 n = 2) adds the hidden chunks in the 128-row kernel's order: equal bits; it also serves
+    rows that are not a multiple of 128; the hidden-split t64 build is as accurate as the 128-row kernel against fp64."""
+    from foldjet_engine.kernels.transition.cuda import fused_sm90a as f1
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    g, b, wa, wb, ws = _transition_weights(128, 2, dev)
+    wst = ws.t().contiguous()
+    x = torch.randn(length * length, 128, device=dev).bfloat16()
+    outs = {}
+    saved = f1.T64
+    try:
+        for mode in (False, "r64", "t64"):
+            f1.T64 = mode
+            outs[mode] = f1._fwd_launch(x, g, b, wa, wb, wst, 1e-5, False)[0].clone()
+        f1.T64 = "r64"
+        half = x[: 64 * 3]                                  # three 64-row units: not a multiple of 128
+        assert f1.supported(half, wa, ws) or torch.is_grad_enabled()
+        part = f1._fwd_launch(half, g, b, wa, wb, wst, 1e-5, False)[0]
+        assert torch.equal(part, outs[False][: 64 * 3])
+    finally:
+        f1.T64 = saved
+    assert torch.equal(outs[False], outs["r64"])
+    y = _transition_ref(x[:4096], g, b, wa, wb, ws)
+    e = [float((outs[k][:4096].double() - y).pow(2).mean().sqrt() / y.pow(2).mean().sqrt()) for k in (False, "t64")]
+    assert e[1] <= e[0] * 1.01
