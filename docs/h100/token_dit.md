@@ -240,3 +240,22 @@ PyTorch compiled 0.282 / 0.666; training bf16 A = 48 3.32 / 7.66 against 5.63 / 
 Rejected there: an FA2-layout mma.sync TF32 core (re-read K / V per 64-row CTA), a one-pass warp-per-row pair-bias kernel for
 training (latency-bound shuffles), per-warpgroup dbias reduces (3x the L2 reduce traffic), a SwiGLU GEMM that also stores `[a | b]`
 for training (the epilogue serialises).
+
+## Native 64-row tiles, fp32 inference (len64 round 3)
+
+Cliff = per-token time at L over the mean of the per-token times at L-64 and L+64 (warm graph replay, 5 samples). The fp32 H100 token block has
+a native-64 route (`FOLDJET_ENGINE_TOKEN_NATIVE64`, default 1; 0 = the 128-row route of before):
+
+- **SwiGLU expand** `gemm_swiglu_m64_sm90.cu`: a tile is 64 rows x 2 HT hidden units, the two consumer warpgroups share the 64 A rows and each takes HT
+  units (HT 64 / 96); tiles, waves and per-tile work are 64-granular at every multiple of 64, one build (no ragged variant). `h` leaves the epilogue rounded
+  to TF32 (the squeeze's TMA-fed operand). HT by the rounds of the persistent grid (`_n64_ht`).
+- **Squeeze** `gemm_tf32_m64_sm90.cu`: 64 x NT tiles (NT 128 / 192 / 256, warpgroups split the columns). Taken when the 64 x 192 tile count fills one wave to
+  >= 3/4 of the SMs (M 1536-2112, i.e. L 320 / 384 at five samples); elsewhere cuBLAS is faster (microbench, K 1536: M 1600 15.5 vs 21.3 us, M 1920 16.3 vs
+  24.4; M <= 1280 and M >= 2240 cuBLAS 11-14 / 20-37 vs 14.7 / 23-58).
+- **Attention core**: the 64-row build (one query warpgroup per CTA) at the odd multiples as before (`native64=` forces it at the even ones:
+  `FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL`, default 0 -- at the even lengths the 128-row build is faster, L 704 5 samples 104 vs 82 us for 64-row).
+  A native-64 rewrite of the core itself is not done.
+- **H100 side stream** (the B200 fork schedule, fp32): pair bias + gate GEMM beside the chain, v^T beside the q|k|g GEMM; off at d_pair >= 256, L 256
+  (costs 8-16 % there). `FOLDJET_ENGINE_TOKEN_H100_STREAMS=0` disables it.
+- Numerics: not bit-identical to the 128-row route (the 64-wide k loop is the same, but h is rounded RNA before the squeeze and the squeeze order differs
+  from cuBLAS); error against the pytorch backend as small as at the 128-multiples (`tests/gpu/test_token_dit_odd64.py`). Judge tokens owed for fp32 H100.

@@ -85,3 +85,26 @@ def test_training_odd64_grads_accurate(dtype: str, act: torch.dtype) -> None:
     neighbours = max(errs[128], errs[256])
     for L in (192, 320):
         assert errs[L] <= 2.0 * neighbours + 1e-3, errs
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
+@pytest.mark.parametrize("d_pair", [128, 256])
+@pytest.mark.parametrize("native64", [False, True])
+def test_inference_fp32_native64_tiles_accurate(monkeypatch, d_pair: int, native64: bool) -> None:
+    """fp32 inference on the native 64-row tiles (SwiGLU, squeeze, 64-row attention core at every length): the error against the pytorch backend at
+    the odd multiples (192, 320, 576) is as small as at the 128-multiples beside them; the route is a switch (``_NATIVE64``)."""
+    from foldjet_engine.kernels.conditioned_transition import cuda as cuda_mod
+
+    monkeypatch.setattr(cuda_mod, "_NATIVE64", native64)
+    base = _module("float32", d_pair).eval()
+    errs = {}
+    for L in (128, 192, 256, 320, 512, 576, 640):
+        cuda, ref = copy.deepcopy(base).set_backend("cuda"), copy.deepcopy(base).set_backend("pytorch")
+        inp = _inputs(cuda, L, torch.float32)
+        with torch.no_grad(), torch.autocast("cuda", enabled=False):
+            assert cuda.unsupported(**inp) is None, f"L={L}: {cuda.unsupported(**inp)}"
+            y, y0 = cuda(**inp), ref(**inp)
+        assert torch.isfinite(y).all()
+        errs[L] = _rel(y, y0)
+    for e in errs.values():
+        assert e <= 2.0 * max(errs[128], errs[256]) + 1e-4, errs
