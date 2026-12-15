@@ -459,3 +459,31 @@ L448 / L704 1.06 / 1.07 / 1.06) come from the legacy 384 / 768 path (`h100_wide_
 D448's backward is run-to-run nondeterministic (atomic column sums of the aux unit, 7 of 12 tensors differ by a few bf16 ulps between two runs of the
 plain schedule); the A/B and `test_balanced_training_matches_the_plain_schedule` compare y and dx bit-exactly except for D448's dx and every parameter
 gradient within 2^-7 of the maximum.
+
+### Training at the 64-multiple lengths, second round (2026-12-15)
+
+Same-process A/B on the cells whose cliff stayed above 1.05 (old = the round-one kernels, i.e. `ODD2_SELECTION` / `BMM_SELECTION` off; step = forward + backward,
+B = 1, p_drop 0.25, bf16 / fp32 masters, warm CUDA graph, min of 5 round medians; the neighbours L - 64 / L + 64 are the 128-multiples, L = 384 / 768 on the legacy
+`h100_wide_training` path, unchanged). Two changes, both bit-identical in y, dx and every parameter gradient (`test_balanced_training_matches_the_plain_schedule`):
+
+- `h100_b200style_gemm.SELECTION_ODD2`: 18 more cuBLASLt heuristic indices for the backward GEMMs (>= 2 % and >= 4 us over torch.mm, bit-equal).
+- `h100_b200style_gemm.SELECTION_BMM`: the plane contraction (forward and backward bmm, [P, L, L] x [P, L, L], P = 256 / 384 / 512) through a cuBLASLt index per
+  (L, P, a transposed, b transposed) instead of torch.bmm's pick (20 entries at L 320 / 448 / 576 / 704, 2-8 % per call, bit-equal; torch.bmm takes 224 x 64 tiles at
+  L448). Training only (`_contract(..., sel=save)`, `_contract_bwd_sel`); inference keeps its route.
+
+| cell | L | step old / new (ms) | cliff old -> new | pytorch (ms) |
+|---|---|---|---|---|
+| bidirectional D512 | 448 | 10.86 / 10.76 | 1.070 -> 1.061 | 40.8 |
+| bidirectional D512 | 704 | 27.11 / 27.08 | 1.057 -> 1.056 | 168.4 |
+| bidirectional D256 | 320 / 448 / 704 | 2.106 / 3.786 / 9.423 -> 2.099 / 3.758 / 9.314 | 1.052 / 1.034 / 1.028 -> 1.048 / 1.026 / 1.016 | 9.6 / 19.8 / 78.2 |
+| bidirectional D384 | 320 / 448 / 704 | 3.568 / 6.734 / 16.97 -> 3.543 / 6.670 / 16.75 | 1.051 / 1.042 / 1.029 -> 1.044 / 1.032 / 1.015 | 14.6 / 30.0 / 121.5 |
+| single D512 | 448 / 704 | 6.320 / 15.77 -> 6.317 / 15.66 | 1.050 / 1.046 -> 1.049 / 1.039 | 29.6 / 140.4 |
+
+Cliffs still above 1.05 (run-to-run spread of the metric about +-0.01): bidirectional D512 L320 1.055-1.064, L448 1.061, L704 1.056; single D512 L320 1.060-1.064;
+single D384 L320 1.050-1.051. They are not wave or tile problems: the port's cost per pair token is flat (D512 single L320 / 448 / 512: 32.8 / 31.4 / 31.5 ns) and the
+legacy L384 / L768 neighbour is 12-15 % cheaper per token (27.9 ns), so a 64-multiple at the port's efficiency lands at 1.05-1.065 whatever the schedule.
+Measured and dropped: a side stream for the independent backward GEMMs (dwp beside dt / output-LN backward / contraction backward, dw beside dxn / input-LN backward):
+0.1-0.5 % (the persistent K1 / GEMM kernels leave no resources for co-residency), +3 % at bidirectional D384 L448; the next tile's input load of
+`k1sssave` overlapped with the last weight block (per-slice barriers): 0.0 %; backward front configurations (private store, three stages, wait depth 2): 1.5-8 % slower.
+The D512 backward front runs at about 51 % of its tensor floor (563 us of 290 us at single D512 L320), the forward front at 65 %: the epilogue is serialised with the
+mainloop of both consumer warpgroups (same weight stream), the remaining gap is a ping-pong redesign of `k1sssave.cu`, not done.
