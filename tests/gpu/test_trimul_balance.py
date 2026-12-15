@@ -102,3 +102,33 @@ def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, 
         assert torch.equal(a, b)
     for a, b in zip(out["plain"][exact:], out["balanced"][exact:], strict=True):
         assert (a.float() - b.float()).abs().max() <= 2**-7 * a.float().abs().max()
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [192, 320, 448])
+@pytest.mark.parametrize("kind", ["incoming", "outgoing", "bidirectional"])
+def test_dynamic_ring_k1_is_bit_identical_to_the_static_schedule(kind, length, monkeypatch):
+    """D256 ring K1 whose tiles are claimed from a per-launch counter (``h100_b200style_balance.patch_ring_dyn``): the planes are the same MMAs on
+    the same operands, so the module output equals the static tile loop's bit for bit (one and two directions, masked rows)."""
+    g = torch.Generator(device="cuda").manual_seed(3)
+    from foldjet_engine.measure import config as C
+
+    ref = (
+        BidirectionalTriangleMultiplication(256, p_drop=0.0)
+        if kind == "bidirectional"
+        else TriangleMultiplication(256, outgoing=kind == "outgoing", p_drop=0.0)
+    ).cuda().float()
+    C.randomize(ref, g)
+    ref.set_master_weights()
+    kern = ref.set_backend("cuda").eval()
+    pair = torch.randn(1, length, length, 256, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 9 :] = False
+    out = {}
+    for tag, on in (("static", False), ("dynamic", True)):
+        monkeypatch.setattr(h100_b200style, "DYN_K1", on)
+        monkeypatch.setattr(h100_b200style, "DYN_K1_N", {256: (length,)})
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            assert kern.unsupported(pair, mask) is None
+            out[tag] = kern(pair, mask).clone()
+    assert torch.equal(out["static"], out["dynamic"])

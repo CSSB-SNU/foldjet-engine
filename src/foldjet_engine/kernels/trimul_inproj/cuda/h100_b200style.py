@@ -40,6 +40,9 @@ BALANCE_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
 #: on 132 SMs ran as 3 waves of one tile, 2.18 of work); planes bit-identical to the unbalanced ring K1. 320 / 448 / 704 measured no gain or slower.
 ODD64_BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
 ODD64_BAL_N: dict = {256: (192,)}
+#: D256 one-direction inference: the lengths whose ring K1 claims its tiles dynamically (h100_b200style_balance.patch_ring_dyn)
+DYN_K1 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC", "1") != "0"
+DYN_K1_N: dict = {256: (320,)}
 #: One-direction incoming inference, one sample: pair width -> the lengths whose K1 reads the pair transposed (``front(transposed=True,
 #: stats_t=True)``: planes in the K-major, outgoing form, LN statistics at the swapped token) so the contraction runs the NT form, which
 #: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
@@ -673,6 +676,10 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
     m = rows * n
     h = wp.shape[1]
     odd64 = ODD64_BALANCE and not save and bsz == 1 and d == h and n in ODD64_BAL_N.get(d, ())
+    dyn_k1 = DYN_K1 and not save and bsz == 1 and h in (d, 2 * d) and n in DYN_K1_N.get(d, ())
+    dyn_ctr = None
+    if dyn_k1:   # the claim counter of the K1 (zero: nothing claimed yet)
+        dyn_ctr = torch.zeros(1, dtype=torch.int32, device=x.device)
     with T.native_context(x.device):
         xs = x.new_empty((m, 2), dtype=torch.float32)
         vec = x.new_empty((4, d), dtype=torch.float32)
@@ -719,7 +726,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
                 else:
                     ab = x.new_empty((2 * h, rows, n))
-                    front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64)
+                    front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64, dynamic=dyn_k1, dyn_ctr=dyn_ctr)
                     tri = _contract(ab, _per_direction(h, direction), direction)
         elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
             # the generic K1 (D512: OpenDDE-v2) in two halves of the hidden channels, as the direct K1's ``_front_contract_halves``: the
@@ -1146,3 +1153,5 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
     if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED:
         direction |= REGEN
     return _Training.apply(direction, mask, ds, *leaves)
+
+

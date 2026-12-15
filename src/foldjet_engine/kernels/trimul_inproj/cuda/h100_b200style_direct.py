@@ -60,11 +60,11 @@ def _smem(d, cfg):
 
 
 @T.device_cache
-def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False, st=False):
+def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False, st=False, dyn=False):
     """lnm / extra: measurement builds only (lnm 0 = no input LayerNorm, extra e.g. -DTMN_K1_DIAG=2)."""
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
-    name = "mw_b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "")
+    name = "mw_b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "") + ("_dyn" if dyn else "")
     body = (
         '#include "tmn_kernels.cuh"\n'
         f"using C=tmn::K1Cfg<{d},{h},false,{a},{b},{slots},{sk},{schedule}>;\n"
@@ -78,7 +78,7 @@ def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False, st=False
         "-arch=sm_90a",
         "--cubin",
         "-lineinfo",
-        f"-I{B.headers_st(bal, _release(cfg)) if st else (B.headers_ring if _ring(cfg) else B.headers)(_release(cfg)) if bal else K._headers_k1_release() if _release(cfg) else K._headers(False)}",
+        f"-I{B.headers_ring_dyn(_release(cfg)) if dyn else B.headers_st(bal, _release(cfg)) if st else (B.headers_ring if _ring(cfg) else B.headers)(_release(cfg)) if bal else K._headers_k1_release() if _release(cfg) else K._headers(False)}",
         *(["-DTMN_K1_STATS_T=1"] if st else []),
         f"-DMW_MINB={mb}",
         "-DMW_K1_STREAM=1",
@@ -97,7 +97,7 @@ def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False, st=False
         *(["-DTMN_K1_EARLY_REL=1"] if _release(cfg) else []),
     ]
     smem = _smem(d, cfg)
-    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "")).kernel(name)
+    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "") + ("_dyn" if dyn else "")).kernel(name)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
 
@@ -202,7 +202,7 @@ def f8c_kscale(o, qinv):
     )
 
 
-def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None, balance_ring=False, stats_t=False):
+def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None, balance_ring=False, stats_t=False, dynamic=False, dyn_ctr=None):
     """x [B, n, n, d]; B > 1: the samples stacked along K1's slow token axis (K1Params.rows = B n, planes [2 h, B n, n]), the token
     mask [B n] read per sample. One sample may take planes padded past n (ab [2 h, np, np], np = ab.shape[-1] >= n, a multiple of 16):
     K1 writes zeros into the pad rows and columns, as the packaged K1 does."""
@@ -230,7 +230,14 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
     if bal_s and RING_PIECES and _ring(cfg):
         bal_s = min(bal_s, RING_PIECES)
         bal_s = bal_s if bal_s >= 2 else 0
-    kernel, smem = _kernel(d, h, cfg, *diag, f8=f8, f8c=f8c is not None, bal=bool(bal_s), st=stats_t)
+    dynamic = dynamic and _ring(cfg) and not f8 and f8c is None and not stats_t
+    if dynamic:
+        import torch
+
+        bal_s = bal_full = 0
+        ctr = torch.zeros(2, dtype=torch.int32, device=x.device) if dyn_ctr is None else dyn_ctr   # the claim counter of this launch (zero: none claimed yet)
+        ctr_lo, ctr_hi = (v - (1 << 32) if v >= (1 << 31) else v for v in (ctr.data_ptr() & 0xFFFFFFFF, ctr.data_ptr() >> 32))
+    kernel, smem = _kernel(d, h, cfg, *diag, f8=f8, f8c=f8c is not None, bal=bool(bal_s), st=stats_t, dyn=dynamic)
     if f8c is not None:  # e4m3 weights packed for the ring (the host built them once: static scales), the input scale in the LN affine
         weights = [f8c.wq]
         gi, bi = f8c.gs, f8c.bs
@@ -290,8 +297,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
         1,
         0 if rows == n else rows,  # K1Params.rows (batched samples; 0 = one sample), before K1ParamsQ.tm_wq
         int((f8 or stats_t) and transposed),  # K1Params.stats_t (TMN_K1_F8): LN_in stats stored at the swapped pair token
-        bal_s,  # K1Params.bal_s / bal_full (h100_b200style_balance; 0 = the plain tile loop)
-        bal_full,
+        *((ctr_lo, ctr_hi) if dynamic else (bal_s, bal_full)),  # K1Params.bal_s / bal_full (h100_b200style_balance; 0 = the plain tile loop) or dyn_lo / dyn_hi (the dynamic tile counter)
         *(
             (
                 [
