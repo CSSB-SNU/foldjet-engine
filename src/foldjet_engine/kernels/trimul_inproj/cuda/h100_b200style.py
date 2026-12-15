@@ -192,6 +192,8 @@ def _config(d, backward=False, n=None, direct=False, h=None):
     if d in INFER_WIDTHS and not backward:
         return K1_DIRECT_INFER[(d, d if h is None else h)]
     if d == 256 and direct and not backward:
+        if NATIVE64:
+            return K1_NATIVE64_256
         return K1_DIRECT_256
     if d == 256 and not backward:
         return (2, 64, 4, 4, 1, 0)
@@ -218,6 +220,9 @@ def _output_config(d):
 #: TMA issue rate bounded the old stream: 72 loads per tile, now 12); the gate is tanh(g / 2) (p / 2) + p / 2 in one FMA and the mask
 #: zeroes A rows. K1 at L1024 0.99 -> 0.90 ms, L1536 2.14 -> 1.90, L2048 3.75 -> 3.34; planes within 1 bf16 ulp of before
 K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
+#: Native 64-token K1 tile at D256 (measurement route): one consumer warpgroup per CTA, two CTAs per SM, n64 weight blocks
+K1_NATIVE64_256 = (1, 64, 8, 1, 2)
+NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
 #: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
 #: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
 K1_DIRECT_INFER = {
