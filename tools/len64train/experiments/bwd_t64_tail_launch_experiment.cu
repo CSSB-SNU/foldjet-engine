@@ -16,6 +16,9 @@ using namespace sm90;
 namespace {
 constexpr int D = 32;
 }  // namespace
+#ifndef T64_KVTAIL
+#define T64_KVTAIL 1      // S % 128 == 64: the 64-key tail key tile as 4-row tasks (both warpgroups, 2 rows each, the same 64 keys) in a second launch, instead of a half-empty 128-key tile
+#endif
 #ifndef T64_KVSKIP
 #define T64_KVSKIP 0      // the tail key tile (64 keys): 1 = the warpgroup of the dead keys only does the rings bookkeeping; 0 = it runs the tile like a full one (the dead keys bias is -inf: p = 0; their stores are guarded): 5-9 % faster, bit-identical
 #endif
@@ -85,10 +88,15 @@ constexpr int STG = BTQ * 2 + KR * (2 * QT * 2 + 2 * BQ * 4);   // bytes of a st
 constexpr int THREADS = 384;
 constexpr int SMEM = 1024 + NS * STG + KR * 2 * KT * 2 + 256;
 static_assert(SMEM <= 232448, "smem");
+constexpr int KRT = 4, NST = 3;                           // the tail launch: 4 pair rows a task, a ring of 3 stages
+constexpr int STGT = BTQ * 2 + KRT * (2 * QT * 2 + 2 * BQ * 4);
+constexpr int SMEMT = 1024 + NST * STGT + KRT * 2 * KT * 2 + 256;
+static_assert(SMEMT <= 232448, "smem (tail)");
 }  // namespace kv
 
+template <bool TL>   // TL: the tail launch (S % 128 == 64): tasks = (b, h, 4 pair rows) of the last 64 keys, warpgroup w taking the rows 2 w, 2 w + 1
 __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
-    int N, int H, int S, int ntasks, float scl, float scale,
+    int N, int H, int S, int ntasks, int ktiles, float scl, float scale,
     const __grid_constant__ CUtensorMap qmap,             // q / dO [B*N*S][H*32] bf16, box (32, 64), 64B swizzle
     const __grid_constant__ CUtensorMap dmap,
     const __grid_constant__ CUtensorMap kmap,             // k / v [B*N*S][H*32] bf16, box (32, 128), 64B swizzle
@@ -97,10 +105,12 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     const float* __restrict__ LSE, const float* __restrict__ DELTA,   // [B, N, H, S]
     __nv_bfloat16* __restrict__ DK, __nv_bfloat16* __restrict__ DV, long ldo) {  // rows at stride ldo (H*32 when contiguous)
   using namespace kv;
-  const int KTILES = (S + BK - 1) / BK, QS = S / BQ, NG = (N + KR - 1) / KR;
+  constexpr int KRA = TL ? KRT : KR;          // pair rows resident in a task
+  constexpr int NS = TL ? NST : kv::NS, STG = TL ? STGT : kv::STG;
+  const int KTILES = ktiles, QS = S / BQ, NG = (N + KRA - 1) / KRA;
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
-  const uint32_t sS = sa(smb), sKV = sS + NS * STG, bar0 = sKV + KR * 2 * KT * 2;
+  const uint32_t sS = sa(smb), sKV = sS + NS * STG, bar0 = sKV + KRA * 2 * KT * 2;
   auto sBias = [&](int s) { return sS + s * STG; };
   auto sQr = [&](int s, int r) { return sS + s * STG + BTQ * 2 + r * (2 * QT * 2 + 2 * BQ * 4); };
   auto sDr = [&](int s, int r) { return sQr(s, r) + QT * 2; };
@@ -119,6 +129,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   }
   __syncthreads();
   auto decode = [&](int t, int& b, int& h, int& kt, int& g) {
+    if (TL) { kt = (S + BK - 1) / BK - 1; h = t % H; int r = t / H; g = r % NG; b = r / NG; return; }
     kt = t % KTILES; int r = t / KTILES; h = r % H; r /= H; g = r % NG; b = r / NG;
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
@@ -131,17 +142,17 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x, ++lt) {
         int b, h, kt, g; decode(t, b, h, kt, g);
         wait(kve, (lt & 1) ^ 1);
-        expect_tx(kvf, KR * 2 * KT * 2);
-        for (int r = 0; r < KR; ++r) {
-          load_2d(&kmap, sK(r), kvf, h * D, row0(b, g * KR + r) + kt * BK);
-          load_2d(&vmap, sV(r), kvf, h * D, row0(b, g * KR + r) + kt * BK);
+        expect_tx(kvf, KRA * 2 * KT * 2);
+        for (int r = 0; r < KRA; ++r) {
+          load_2d(&kmap, sK(r), kvf, h * D, row0(b, g * KRA + r) + kt * BK);
+          load_2d(&vmap, sV(r), kvf, h * D, row0(b, g * KRA + r) + kt * BK);
         }
         for (int s = 0; s < QS; ++s) {
           wait(se(st), ph ^ 1);
-          expect_tx(sf(st), STG);
-          for (int hh = 0; hh < 2; ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), kt * BK + hh * 64, (b * H + h) * S + s * BQ);
-          for (int r = 0; r < KR; ++r) {
-            const int n = min(g * KR + r, N - 1), rw = row0(b, n) + s * BQ;
+          expect_tx(sf(st), TL ? STG - BTQ : STG);   // (tail: only the first key half of the bias tile: both warpgroups read it)
+          for (int hh = 0; hh < (TL ? 1 : 2); ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), kt * BK + hh * 64, (b * H + h) * S + s * BQ);
+          for (int r = 0; r < KRA; ++r) {
+            const int n = min(g * KRA + r, N - 1), rw = row0(b, n) + s * BQ;
             load_2d(&qmap, sQr(st, r), sf(st), h * D, rw);
             load_2d(&dmap, sDr(st, r), sf(st), h * D, rw);
             const long li = ((long)(b * N + n) * H + h) * S + s * BQ;
@@ -159,7 +170,8 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
 
   reg_alloc<232>();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
-  const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;   // ldmatrix: this lane's key row
+  const int rb = TL ? 2 * w : 0;                   // the first of this warpgroup's pair-row slots of the stage / K / V tiles
+  const int lrow = (TL ? 0 : 64 * w) + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;   // ldmatrix: this lane's key row
   // ldmatrix.trans of the bias tile: lane -> (q row within an 8-block pair, key chunk)
   const int tq = (lane & 7) + 8 * (lane >> 4), tch = 2 * wi + ((lane >> 3) & 1);
   // descriptors of the first stage's row-0 Q tile, moved by offsets (desc_off) for every stage / row / tile
@@ -181,22 +193,32 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   int pp_left = 0;
   {
     const int mytasks = (int)blockIdx.x < ntasks ? (ntasks - 1 - (int)blockIdx.x) / (int)gridDim.x + 1 : 0;
+#if T64_KVSKIP
     int live = 0;   // len64: a task whose tail tile has no second half keeps the ping-pong out of it (warpgroup 1 is idle there)
-    for (int t = (int)blockIdx.x; t < ntasks; t += (int)gridDim.x) live += (!T64_KVSKIP || (t % KTILES) * BK + 64 < S);
-    (void)mytasks;
+    for (int t = (int)blockIdx.x; t < ntasks; t += (int)gridDim.x) live += ((t % KTILES) * BK + 64 < S);
     pp_left = live * (QS * KR - 1);
+#else
+    pp_left = mytasks * (QS * KR - 1);       // every task keeps the ping-pong (the dead keys' warpgroup runs the tail tile too)
+#endif
   }
+#if T64_KVSKIP
   bool ppon = true;
+#endif
   if (w == 1 && pp_left > 0) named_arrive(1, 256);
+#if T64_KVSKIP
 #define PPS() do { if (ppon) named_sync(1 + w, 256); } while (0)
 #define PPA() do { if (ppon) { if (!(w == 1 && pp_left == 1)) named_arrive(2 - w, 256); --pp_left; } } while (0)
+#else
+#define PPS() named_sync(1 + w, 256)
+#define PPA() do { if (!(w == 1 && pp_left == 1)) named_arrive(2 - w, 256); --pp_left; } while (0)
+#endif
 #else
 #define PPS() do {} while (0)
 #define PPA() do {} while (0)
 #endif
   auto G = [&](int r) {
     if (r == 0) wait(sf(st), ph);
-    const uint32_t bt = sBias(st) + w * BQ * 128;        // this warpgroup's key half of the bias tile
+    const uint32_t bt = sBias(st) + (TL ? 0 : w) * BQ * 128;        // this warpgroup's key half of the bias tile (tail: both the first)
 #pragma unroll
     for (int i2 = 0; i2 < 4; ++i2) {                      // query blocks 2 i2, 2 i2 + 1
       const int qr = 16 * i2 + tq;
@@ -208,7 +230,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
       st_[8 * i2 + 4] = a2.x; st_[8 * i2 + 5] = a2.y; st_[8 * i2 + 6] = a3.x; st_[8 * i2 + 7] = a3.y;
     }
     wg_fence();
-    const uint32_t qo = sQr(st, r) - sQr(0, 0);
+    const uint32_t qo = sQr(st, rb + r) - sQr(0, 0);
     mma_rs_n64<0>(st_, ka[r][0], KDESC(qo), 1u);
     mma_rs_n64<0>(st_, ka[r][1], KDESC(qo + 32), 1u);
     mma_rs_n64<0>(dp, va[r][0], KDESC(qo + QT * 2), 0u);
@@ -216,7 +238,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     wg_commit();
   };
   auto M = [&](int r) {                                   // dV_r += P^T dO, dK_r += dS^T Q (the pending sub-step's stage mst)
-    const uint32_t mo = sQr(mst, r) - sQr(0, 0);
+    const uint32_t mo = sQr(mst, rb + r) - sQr(0, 0);
 #pragma unroll
     for (int kk = 0; kk < BQ / 16; ++kk) {
       const uint32_t a[4] = {pa[4 * kk], pa[4 * kk + 1], pa[4 * kk + 2], pa[4 * kk + 3]};
@@ -227,7 +249,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     wg_commit();
   };
   auto X = [&](int r) {
-    const uint32_t lb = sLr(st, r);
+    const uint32_t lb = sLr(st, rb + r);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {                         // query columns 8i + 2 t4, +1
       const float2 ls = lds64f(lb + (8 * i + 2 * t4) * 4), dl = lds64f(lb + BQ * 4 + (8 * i + 2 * t4) * 4);
@@ -255,10 +277,10 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   for (int t = blockIdx.x; t < ntasks; t += gridDim.x, ++lt) {
     int b, h, kt, g; decode(t, b, h, kt, g);
     wait(kvf, lt & 1);
-#if TB_PP
-    ppon = !T64_KVSKIP || kt * BK + 64 < S;
+#if TB_PP && T64_KVSKIP
+    ppon = kt * BK + 64 < S;
 #endif
-    if (T64_KVSKIP && kt * BK + 64 * w >= S) {
+    if (!TL && T64_KVSKIP && kt * BK + 64 * w >= S) {
       // this warpgroup's 64 keys of the tail key tile are all past S: no gradients, only the rings' bookkeeping (K / V taken, every query
       // step's stage released as the active warpgroup does)
       __syncwarp();
@@ -277,8 +299,8 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
         const uint32_t off = lrow * D * 2 + (((2 * ks + lcol8) ^ ((lrow >> 1) & 3)) << 4);
-        ldsm_x4(sK(r) + off, ka[r][ks]);
-        ldsm_x4(sV(r) + off, va[r][ks]);
+        ldsm_x4(sK(rb + r) + off, ka[r][ks]);
+        ldsm_x4(sV(rb + r) + off, va[r][ks]);
       }
 #pragma unroll
     for (int r = 0; r < KR; ++r) { fence_regs(ka[r][0]); fence_regs(ka[r][1]); fence_regs(va[r][0]); fence_regs(va[r][1]); }
@@ -323,15 +345,15 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     wg_wait<0>();
     fence_regs(dk[1]); fence_regs(dv[1]); fence_regs(dk[0]); fence_regs(dv[0]);
     release(true);
+    const int ndead = (!TL && !T64_KVSKIP && kt * BK + 64 * w >= S) ? (1 << 30) : 0;   // the dead keys of the tail tile (warpgroup-uniform): the padding-row test skips their stores
     // ---- epilogue: dK_r (x scale), dV_r -> bf16 -> [rows][H*32] (a quad transposes its words: 16 contiguous bytes a lane)
 #pragma unroll
     for (int r = 0; r < KR; ++r) {
-      const int n = g * KR + r;
-      if (n >= N) continue;
-      const long rbase = (long)row0(b, n) + kt * BK + 64 * w + 16 * wi + g8;
+      const int n = g * KRA + rb + r + ndead;
+      if (n >= N) continue;                      // a padding row, or (ndead) the dead keys of the tail tile: nothing stored
+      const long rbase = (long)row0(b, n) + kt * BK + (TL ? 0 : 64 * w) + 16 * wi + g8;
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
-        if (!T64_KVSKIP && kt * BK + 64 * w + 16 * wi + g8 + 8 * hf >= S) continue;   // a key past S: not stored
         uint32_t ink[4], inv[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -648,13 +670,29 @@ std::vector<torch::Tensor> triattn_bwd_kv(torch::Tensor q, torch::Tensor k, torc
   CUtensorMap qm = proj_map(q, kv::BQ, "q"), dm = proj_map(dout, kv::BQ, "dout"), km = proj_map(k, kv::BK, "k"), vm = proj_map(v, kv::BK, "v");
   CUtensorMap bm = make_map<2>(sbias.data_ptr(), {(uint64_t)Sp, (uint64_t)(B * H * S)}, {(uint64_t)Sp}, {64, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "sbias");
   static bool attr = false;
-  if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEM)); attr = true; }
-  const long ntasks = B * H * ((N + kv::KR - 1) / kv::KR) * ((S + kv::BK - 1) / kv::BK);
-  const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
-  triattn_bwd_kv_sm90<<<grid, kv::THREADS, kv::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)N, (int)H, (int)S, (int)ntasks, (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm,
-      lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dk), bf16p(dv), (long)dk.stride(2));
+  if (!attr) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEMT));
+    attr = true;
+  }
+  // S % 128 == 64: the last key tile (64 keys) is a launch of its own, 4 pair rows a task (the dead half of a 128-key tile is not computed)
+  const bool tail = T64_KVTAIL && !T64_KVSKIP && (S % kv::BK) == 64;
+  const long ktiles = tail ? S / kv::BK : (S + kv::BK - 1) / kv::BK;
+  const long ntasks = B * H * ((N + kv::KR - 1) / kv::KR) * ktiles;
+  const int sms = num_sms(q.device().index());
+  const float scl = (float)(scale * 1.4426950408889634);
+  if (ntasks > 0)
+    triattn_bwd_kv_sm90<false><<<(int)std::min<long>(ntasks, sms), kv::THREADS, kv::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+        (int)N, (int)H, (int)S, (int)ntasks, (int)ktiles, scl, (float)scale, qm, dm, km, vm, bm,
+        lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dk), bf16p(dv), (long)dk.stride(2));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (tail) {
+    const long nt = B * H * ((N + kv::KRT - 1) / kv::KRT);
+    triattn_bwd_kv_sm90<true><<<(int)std::min<long>(nt, sms), kv::THREADS, kv::SMEMT, at::cuda::getCurrentCUDAStream()>>>(
+        (int)N, (int)H, (int)S, (int)nt, (int)ktiles, scl, (float)scale, qm, dm, km, vm, bm,
+        lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dk), bf16p(dv), (long)dk.stride(2));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
   return {dk, dv};
 }
 
