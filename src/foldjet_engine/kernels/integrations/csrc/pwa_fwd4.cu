@@ -131,6 +131,12 @@ __device__ __forceinline__ Tile tile_of(const Sched& s, int t, int c) {
   return x;
 }
 constexpr int PART = 128 * 64;     // fp32 per (split, part, consumer): 128 threads x out0[32], out1[32]
+#ifdef PWA_DBG
+__device__ long long g_dbg[2][132][16];                       // consumer, CTA: clock64() at kernel start, then (segment end, tile done) pairs
+#define PWA_TS(k) do { if (wtid == 0 && g < 132 && (k) < 16) g_dbg[c][g][k] = clock64(); } while (0)
+#else
+#define PWA_TS(k) do {} while (0)
+#endif
 
 template <int NST>
 __global__ void __launch_bounds__(THREADS, 1) pwa_fwd4_kernel(int N, int S, int save_o, Sched sch,
@@ -256,7 +262,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd4_kernel(int N, int S, int 
       }
     }
   };
-  int gs = 0, gh = 0, nres = 0;
+  int gs = 0, gh = 0, nres = 0, nsg = 0;
+  PWA_TS(0);
   load_y(u0);
   for (int u = u0; u < u1;) {
     const Seg sg = seg_at(u);
@@ -353,6 +360,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd4_kernel(int N, int S, int 
         load_y(u);                                                   // the y fragments are free: prefetch the next tile's into them
       }
     }
+    PWA_TS(1 + 3 * nsg);
     // ---- a cut tile: publish this part; the second arriver sums part 0 + part 1 and finishes the tile ----
     bool finish = true;
     if (sg.h0 > 0 || sg.h1 < H) {
@@ -363,11 +371,13 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd4_kernel(int N, int S, int 
         float* mine = base + pi * 2 * PART;
 #pragma unroll
         for (int q = 0; q < 32; ++q) { mine[q] = out0[q]; mine[32 + q] = out1[q]; }
+#ifndef PWA_VAR_NOSYNC
         __threadfence();
         wg_sync();
         if (wtid == 0) second[c] = atomicAdd(cnt + split * 2 + c, 1) == 1 ? 1 : 0;
         wg_sync();
         finish = *reinterpret_cast<volatile int*>(second + c) != 0;
+#endif
         if (finish) {
           __threadfence();
 #pragma unroll
@@ -378,9 +388,12 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd4_kernel(int N, int S, int 
         }
       }
     }
+    PWA_TS(2 + 3 * nsg);
     // ---- (drop_msa) residual add and the output store ----
     tma::wait(resB + c, nres & 1);
     ++nres;
+    PWA_TS(3 + 3 * nsg);
+    ++nsg;
     if (finish && x.live) {
       // drop_msa: one keep-mask per (token, channel) shared over s: u = bf16(bf16(update) * (mask / (1 - p))) -- the stock bf16(x / (1 - p))
       float dm[16][2];
@@ -535,6 +548,16 @@ std::vector<torch::Tensor> pwa_fwd4(torch::Tensor w16, torch::Tensor vhm, torch:
   return {out, o};
 }
 
+#ifdef PWA_DBG
+torch::Tensor dbg_get() {
+  auto t = torch::empty({2 * 132 * 16}, torch::dtype(torch::kInt64).device(torch::kCPU));
+  cudaMemcpyFromSymbol(t.data_ptr<int64_t>(), g_dbg, sizeof(long long) * 2 * 132 * 16);
+  return t;
+}
+#endif
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
+#ifdef PWA_DBG
+  mod.def("dbg_get", &dbg_get);
+#endif
   mod.def("pwa_fwd4", &pwa_fwd4, "PWA forward for N % 128 == 64: head-granular static ranges, paired tail tiles", py::arg("w16"), py::arg("vhm"), py::arg("y"), py::arg("wg"), py::arg("wo"), py::arg("msa"), py::arg("save_o") = false, py::arg("nst") = 3, py::arg("max_ctas") = 0, py::arg("dmask") = py::none(), py::arg("dscale") = 1.0);
 }
