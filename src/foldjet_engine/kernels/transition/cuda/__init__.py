@@ -190,6 +190,11 @@ def prebuild(target, rows):
                     for c in configs:
                         builds.add((c["ctas"], c["dw_repl"], mode == "train", n))
                 builds.add((target.sms, fused_sm90a.DW_REPL, mode == "train", n))  # _ext_for: the fixed DW_REPL schedule
+        # the wave-balanced inference forward (tail build) at the row counts where it differs from the plain one
+        for ctas, repl, sv, n in [b for b in builds if len(b) == 4 and not b[2] and b[0] == target.sms]:
+            counts = set().union(*(c for (dt, m), c in shapes[(128, n)].items() if m == "eval" and dt != "float32"))
+            if any(fused_sm90a.tail_applies(m, target.sms, ctas, False) for m in counts):
+                builds.add((ctas, repl, sv, n, True))
         for args in sorted(builds):
             yield ft.partial(fused_sm90a._build_ext, *args)
         # the wide widths: every build _ext_for picks (the row count only selects a saved-a/b D512 cell)
