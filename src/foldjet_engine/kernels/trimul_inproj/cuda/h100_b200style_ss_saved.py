@@ -12,6 +12,11 @@ from . import h100_uni_wide_inference as I
 BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_BALANCE", "1") != "0"
 
 
+#: The native 64-token fronts (h100_b200style_ss_t64, k1sssave_t64.cu) instead of the 128-token ones: "bwd" (default: the backward front only, 5-8 %
+#: faster than the 128-token one; the forward front measures 0-4 % slower), "1" (both), "0" (neither); FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64
+NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64", "bwd")
+
+
 def _config(d, backward):
     return (128, 4, 128, 0, 1, 7)
 
@@ -59,6 +64,10 @@ def _kernel(d, h, backward, cfg, bal=False):
 
 
 def front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
+    if NATIVE64 == "1" or (NATIVE64 == "bwd" and dcat is not None):
+        from . import h100_b200style_ss_t64 as N
+
+        return N.front(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn)
     n, d, h = x.shape[1], x.shape[-1], ab.shape[0] // 2
     m = x.numel() // d  # token-flat: B n n tokens for batched samples (b-major; the pair mask is [B n, n])
     backward = dcat is not None
