@@ -9,3 +9,8 @@
   c64 (n = 4, cluster of two CTAs each holding half of the hidden chunks, DSMEM partial exchange; correct, 1.3 - 1.5x slower: the old n = 4
   kernel is compute-bound at about 50 % tensor activity and the exchange sits on every unit's critical path), weight multicast across a CTA pair
   (slower at every length), warpgroup-skewed chunk order (slower), GEMM-1 / SwiGLU software pipelining (slower).
+- (2026-12-15): s64 (n = 4, selectable with `T64 = "s64"`, not adopted): every warpgroup streams its own 64-row units through its own two-slot
+  ring over the eight hidden chunks, no cluster. Bit-identical to the 128-row kernel; 1.07 - 1.17x its time at every length from L 64 to 960
+  (L 192 1.13, L 320 1.10, L 512 1.10, L 960 1.17). ncu at L 512: L2 to SM traffic 1.68 GB against 0.88 GB (twice per row), L2 throughput 56 %
+  of peak against 27 %, gmma stall 0.73 against 0.27 per issued instruction, 244 us against 213 us. A chunk order rotated by half a unit for
+  the second warpgroup changes the accumulation order (not bit-identical) and was no faster (1.08 - 1.23x).

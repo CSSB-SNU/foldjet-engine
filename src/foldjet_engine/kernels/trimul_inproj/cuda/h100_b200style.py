@@ -42,6 +42,9 @@ BALANCE_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
 #: on 132 SMs ran as 3 waves of one tile, 2.18 of work); planes bit-identical to the unbalanced ring K1. 320 / 448 / 704 measured no gain or slower.
 ODD64_BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
 ODD64_BAL_N: dict = {256: (192,)}
+#: D256 one-direction inference: the lengths whose ring K1 claims its tiles dynamically (h100_b200style_balance.patch_ring_dyn)
+DYN_K1 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC", "1") != "0"
+DYN_K1_N: dict = {256: (320,)}
 #: One-direction incoming inference, one sample: pair width -> the lengths whose K1 reads the pair transposed (``front(transposed=True,
 #: stats_t=True)``: planes in the K-major, outgoing form, LN statistics at the swapped token) so the contraction runs the NT form, which
 #: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
@@ -191,6 +194,8 @@ def _config(d, backward=False, n=None, direct=False, h=None):
     if d in INFER_WIDTHS and not backward:
         return K1_DIRECT_INFER[(d, d if h is None else h)]
     if d == 256 and direct and not backward:
+        if NATIVE64:
+            return K1_NATIVE64_256
         return K1_DIRECT_256
     if d == 256 and not backward:
         return (2, 64, 4, 4, 1, 0)
@@ -217,6 +222,13 @@ def _output_config(d):
 #: TMA issue rate bounded the old stream: 72 loads per tile, now 12); the gate is tanh(g / 2) (p / 2) + p / 2 in one FMA and the mask
 #: zeroes A rows. K1 at L1024 0.99 -> 0.90 ms, L1536 2.14 -> 1.90, L2048 3.75 -> 3.34; planes within 1 bf16 ulp of before
 K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
+#: Native 64-token K1 tile at D256 (measurement route): one consumer warpgroup per CTA, two CTAs per SM, n64 weight blocks
+K1_NATIVE64_256 = (1, 64, 8, 1, 2)
+NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
+#: The any-L inference K3 as a 64-token tile with one consumer warpgroup (measurement route; h100_b200style_static.patch_t64)
+K3_T64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_T64", "0") != "0"
+#: Bidirectional contraction through ``_h100_bmm.bmm`` (no cuBLAS workspace); measurement switch
+WSFREE_BIDIR = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
 #: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
 #: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
 K1_DIRECT_INFER = {
@@ -519,6 +531,16 @@ def _contract_bf16(ab, d, direction, out=None, table=None, sel=False):
             _bmm_sel(pl(0, d), pl(2 * d, 3 * d).transpose(1, 2), t[: d * samples])
             _bmm_sel(pl(d, 2 * d).transpose(1, 2), pl(3 * d, 4 * d), t[d * samples :])
             return t.view(2 * d, *ab.shape[1:])
+        if WSFREE_BIDIR and out is None:   # the same two products through cuBLAS without its workspace (no stream-K workspace memset between the kernels)
+            from . import _h100_bmm
+
+            n = ab.shape[-1]
+            samples = ab.numel() // (ab.shape[0] * n * n)
+            t = ab.new_empty((2 * d * samples, n, n))
+            pl = lambda a0, a1: _fold(ab[a0:a1])
+            _h100_bmm.bmm(pl(0, d), pl(2 * d, 3 * d).transpose(1, 2), t[: d * samples])
+            _h100_bmm.bmm(pl(d, 2 * d).transpose(1, 2), pl(3 * d, 4 * d), t[d * samples :])
+            return t.view(2 * d, *ab.shape[1:])
         return contract(ab, d, direction)
     from ._h100_bmm import contract as lt_contract
 
@@ -724,6 +746,10 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
     m = rows * n
     h = wp.shape[1]
     odd64 = ODD64_BALANCE and not save and bsz == 1 and d == h and n in ODD64_BAL_N.get(d, ())
+    dyn_k1 = DYN_K1 and not save and bsz == 1 and h in (d, 2 * d) and n in DYN_K1_N.get(d, ())
+    dyn_ctr = None
+    if dyn_k1:   # the claim counter of the K1 (zero: nothing claimed yet)
+        dyn_ctr = torch.zeros(1, dtype=torch.int32, device=x.device)
     with T.native_context(x.device):
         xs = x.new_empty((m, 2), dtype=torch.float32)
         vec = x.new_empty((4, d), dtype=torch.float32)
@@ -770,7 +796,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
                 else:
                     ab = x.new_empty((2 * h, rows, n))
-                    front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64)
+                    front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64, dynamic=dyn_k1, dyn_ctr=dyn_ctr)
                     tri = _contract(ab, _per_direction(h, direction), direction, sel=save)
         elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
             # the generic K1 (D512: OpenDDE-v2) in two halves of the hidden channels, as the direct K1's ``_front_contract_halves``: the
@@ -809,6 +835,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         from . import h100_b200style_static as S
 
         bal3 = (0, 0)
+        t64 = False
         pipe = ds is None and (d, h) in S.PIPELINED  # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training
         assert plan is None or pipe
         assert not regen or (pipe and save)
@@ -820,11 +847,14 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             )
         elif not save and ds is None:
             icfg = _inference_output_config(d)
-            if BALANCE_K3 and m % 128 == 0 and plan is None:
+            if BALANCE_K3 and not K3_T64 and m % 128 == 0 and plan is None:
                 from . import h100_b200style_balance as _B
 
                 bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // icfg[0]))
-            kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]))
+            t64 = K3_T64 and d == 256 and not bal3[0] and plan is None
+            if t64:
+                icfg = (icfg[0], 2 * icfg[1], *icfg[2:])
+            kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]), t64=t64)
         else:
             if BALANCE_K3_SAVE and save and d in BALANCE_SAVE_WIDTHS and m % 128 == 0 and plan is None:
                 from . import h100_b200style_balance as _B
@@ -834,7 +864,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         bn = cfg[0]
         fields = [
             I._map(tri, [64, 64], [m, h], [m * 2]),
-            I._map(x, [64, 128], [d, m], [d * 2]),
+            I._map(x, [64, 64 if t64 else 128], [d, m], [d * 2]),
             I._map(wpf, [64, bn], [h, d], [h * 2]),
             I._map(wgf, [64, bn], [d, d], [d * 2]),
             I._map(x, [64, 64], [d, m], [d * 2]),
@@ -850,7 +880,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             vec,
             xs,
             m,
-            m // 128,
+            m // (64 if t64 else 128),
             ds,
             pv,
             gv,
@@ -868,8 +898,8 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
 
             fields += k3_fields(plan, n, x, y)
         kernel.launch(
-            (num_sms(x.device.index) if bal3[0] else min(m // 128, num_sms(x.device.index)), 1, 1),
-            (384, 1, 1),
+            (num_sms(x.device.index) if bal3[0] else min(m // (64 if t64 else 128), num_sms(x.device.index)), 1, 1),
+            (256 if t64 else 384, 1, 1),
             [T._launch_module().Struct(fields)],
             smem,
         )
@@ -1196,3 +1226,5 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
     if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED:
         direction |= REGEN
     return _Training.apply(direction, mask, ds, *leaves)
+
+

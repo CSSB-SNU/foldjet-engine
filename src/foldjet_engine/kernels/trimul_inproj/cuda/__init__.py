@@ -285,6 +285,8 @@ def _h100(cells):
                 yield _call(h100_b200style_direct._kernel, 128, 128, BS._config(128, direct=True, h=128), **kw)
         if c.d == 256 and c.ch == 256 and not c.bidir and any(n in BS.ODD64_BAL_N[256] for n in m.lengths):
             yield _call(h100_b200style_direct._kernel, 256, 256, BS._config(256, direct=True), bal=True)
+        if c.d == 256 and c.ch in (256, 512) and any(n in BS.DYN_K1_N[256] for n in m.lengths):   # the ring K1 with dynamic tiles (patch_ring_dyn)
+            yield _call(h100_b200style_direct._kernel, 256, c.ch, BS._config(256, direct=True, h=c.ch), dyn=True)
 
     # wave-balanced training kernels (h100_b200style_balance): the TMA-saving K3 of the training forward (D320 / D384 / D448: k3d384_tmasave.cu,
     # D512: k3tmasave.cu; the column blocks of a tail tile cut over CTAs), the backward front k1wb (D320 / D448) and the D512 fronts of the training

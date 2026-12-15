@@ -107,6 +107,59 @@ def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, 
 
 
 @needs_h100
+@pytest.mark.parametrize("length", [192, 320, 448])
+@pytest.mark.parametrize("kind", ["incoming", "outgoing", "bidirectional"])
+def test_dynamic_ring_k1_is_bit_identical_to_the_static_schedule(kind, length, monkeypatch):
+    """D256 ring K1 whose tiles are claimed from a per-launch counter (``h100_b200style_balance.patch_ring_dyn``): the planes are the same MMAs on
+    the same operands, so the module output equals the static tile loop's bit for bit (one and two directions, masked rows)."""
+    g = torch.Generator(device="cuda").manual_seed(3)
+    from foldjet_engine.measure import config as C
+
+    ref = (
+        BidirectionalTriangleMultiplication(256, p_drop=0.0)
+        if kind == "bidirectional"
+        else TriangleMultiplication(256, outgoing=kind == "outgoing", p_drop=0.0)
+    ).cuda().float()
+    C.randomize(ref, g)
+    ref.set_master_weights()
+    kern = ref.set_backend("cuda").eval()
+    pair = torch.randn(1, length, length, 256, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 9 :] = False
+    out = {}
+    for tag, on in (("static", False), ("dynamic", True)):
+        monkeypatch.setattr(h100_b200style, "DYN_K1", on)
+        monkeypatch.setattr(h100_b200style, "DYN_K1_N", {256: (length,)})
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            assert kern.unsupported(pair, mask) is None
+            out[tag] = kern(pair, mask).clone()
+    assert torch.equal(out["static"], out["dynamic"])
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320])
+@pytest.mark.parametrize("kind", ["incoming", "outgoing"])
+def test_native64_k1_tile_matches_the_ring_route(kind, length, monkeypatch):
+    """The selectable 64-token K1 tile (``h100_b200style.NATIVE64``: one consumer warpgroup per CTA, two CTAs per SM, n64 blocks) against
+    the 128-token ring K1: same operands, planes within a bf16 ulp (the n128 blocks fold the 0.5 into the weights), masked rows included."""
+    g = torch.Generator(device="cuda").manual_seed(5)
+    from foldjet_engine.measure import config as C
+
+    ref = TriangleMultiplication(256, outgoing=kind == "outgoing", p_drop=0.0).cuda().float()
+    C.randomize(ref, g)
+    ref.set_master_weights()
+    kern = ref.set_backend("cuda").eval()
+    pair = torch.randn(1, length, length, 256, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 9 :] = False
+    out = {}
+    for tag, on in (("ring", False), ("native64", True)):
+        monkeypatch.setattr(h100_b200style, "NATIVE64", on)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            out[tag] = kern(pair, mask).clone()
+    a, b = out["ring"].float(), out["native64"].float()
+    assert (a - b).abs().max() <= 2**-6 * a.abs().max()
+
 @pytest.mark.parametrize("length", [64, 192, 320, 448, 576])
 @pytest.mark.parametrize("bidirectional", [False, True])
 def test_native_64_token_fronts_match_the_128_token_fronts(bidirectional, length, monkeypatch):

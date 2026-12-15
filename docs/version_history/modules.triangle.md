@@ -140,6 +140,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
 
+- **14** (2026-12-15): odd 64-multiple lengths (L % 128 == 64, L <= 960) run the fp16 inference core with native 64-granular tiles
+  (triattn_h16_n64d_sm90.cu: two warpgroups share one K / V stage) instead of the tail-tile core on the padded bias: the work of L, not of L + 64
+  (outputs change within the fp16 rounding of P; 128-multiples bitwise unchanged)
+
 ### `cuda:5090_sm120`
 
 - **5**: see the base class
@@ -194,6 +198,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **14** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
+
+- **15** (2026-12-15): as TriangleAttention 14 (odd 64-multiple lengths up to 960 on the native-64 fp16 core; 16-channel heads included)
 
 ### `cuda:5090_sm120`
 
