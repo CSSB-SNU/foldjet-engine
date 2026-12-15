@@ -11,7 +11,7 @@ old_even = hs.core_h16()
 old_odd = t64.core_h16()
 w64 = t64.core_w64()
 n64 = t64.core_n64() if "n64" in routes else None
-n64d = t64.core_n64d() if "n64d" in routes else None
+n64d = (t64.load_extension(name="triattn_h100_core_n64d_altbase_v1", sources=[os.environ["ALT_SRC"]], extra_cuda_cflags=t64._flags(), verbose=True) if os.environ.get("ALT_SRC") else t64.core_n64d(tuple(x for x in os.environ.get("O64_DEFS", "").split(";") if x)) if "n64d" in routes else None)
 B, H = 1, 4
 for L in map(int, sys.argv[2:]):
     odd = L % 128 == 64

@@ -43,7 +43,7 @@ def _inputs(B, N, L, H, dh, masked, seed):
     return q, k, v, bias, kw
 
 
-@pytest.mark.parametrize("core_name", ["core_n64", "core_n64d"])
+@pytest.mark.parametrize("core_name", ["core_n64", "core_n64d", "core_n64q"])
 @pytest.mark.parametrize("dh", [32, 16])
 @pytest.mark.parametrize("L", [64, 128, 192, 256, 320, 384, 448, 512, 640])
 @pytest.mark.parametrize(
@@ -72,7 +72,7 @@ def test_n64_core_vs_fp64_and_base(core_name: str, dh: int, L: int, B: int, N: i
     assert (lse_n - lse_b).abs().max().item() < 5e-2
 
 
-@pytest.mark.parametrize("core_name", ["core_n64", "core_n64d"])
+@pytest.mark.parametrize("core_name", ["core_n64", "core_n64d", "core_n64q"])
 @pytest.mark.parametrize("dh", [32, 16])
 @pytest.mark.parametrize("L", [192, 256])
 def test_n64_core_gate_matches_base(core_name: str, dh: int, L: int) -> None:
