@@ -304,9 +304,10 @@ _SM100_TRAIN = True  # the sm_100a backward kernels (csrc/sm100/opm_sm100.cu) se
 #: 1: 5 ring + 2 weight stages, 2: 4 + 4, 3 / 4: the same two as a 2-CTA cluster sharing the B and W tiles by TMA multicast), -1 = per length from the measured table below. Bit-identical output on every route. A module global so one
 #: process can compare the routes.
 FUSED_ROUTE = int(os.environ.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
-#: Lengths where the native 64 kernel (route 3) beats the 128 kernel (H100, S 1024; the 128 kernel is faster at 128-multiples >= 128 and from 448 up, where
-#: its wave quantization is small): 64 (55 vs 79 us), 192 (184 vs 203), 320 (420 vs 434).
-_T64_LENGTHS = (64, 192, 320)
+#: Lengths where the native 64 kernel (route 3) is not slower than the 128 kernel (H100, S 1024, interleaved medians of 7: 64 0.72, 192 0.91, 320 0.95,
+#: 384 0.996, 512 0.99, 640 0.97 of the 128 kernel's time). At the other lengths it is 0.5-3 % slower (ncu at 384 / 576: tensor pipe 81 % on both, so the gap is
+#: per-tile overhead, not the projection) and the 128 kernel stays the default.
+_T64_LENGTHS = (64, 192, 320, 384, 512, 640)
 
 
 def _fused_route(a2) -> int:
