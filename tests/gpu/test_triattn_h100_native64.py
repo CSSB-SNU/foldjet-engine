@@ -1,4 +1,4 @@
-"""H100 native-64 TriangleAttention training kernels: the uniform 64-query x 64-key forward core and the 64-key-task key-side backward, at every multiple of 64
+"""H100 native-64 TriangleAttention training kernels: the uniform 64-query forward cores (64-key and 128-key steps) and the 64-key-task key-side backward, at every multiple of 64
 (128-multiples included), against fp64; the key-side native route is bit-equal to the tail-merged / original kernels."""
 
 import pytest
@@ -29,13 +29,14 @@ def _rel(a: torch.Tensor, ref: torch.Tensor) -> float:
     return ((a.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
 
 
-@pytest.mark.parametrize("S", [64, 128, 192, 256, 320, 384, 576, 704])
+@pytest.mark.parametrize("core", ["n64", "n128"])
+@pytest.mark.parametrize("S", [64, 128, 192, 256, 320, 384, 576, 704, 832, 960])
 @pytest.mark.parametrize("N", [8, 5, 3])
-def test_native_forward_matches_fp64(S: int, N: int) -> None:
+def test_native_forward_matches_fp64(core: str, S: int, N: int) -> None:
     _needs_h100()
     q, k, v, _, bias = _inputs(S, N)
     sb = t64.pad_bias(bias)
-    o, lse, _, _ = t64._core_native().triattn_fwd(q, k, v, sb, D**-0.5, True)
+    o, lse, _, _ = (t64._core_native() if core == "n64" else t64._core_native128()).triattn_fwd(q, k, v, sb, D**-0.5, True)
     s = (torch.einsum("bnqhd,bnkhd->bnhqk", q.double(), k.double()) + bias[:, None].double()) * D**-0.5
     ref = torch.einsum("bnhqk,bnkhd->bnqhd", torch.softmax(s, -1), v.double())
     assert _rel(o, ref) < 6e-3
