@@ -555,7 +555,7 @@ def backward(leaves: list[torch.Tensor], pp: torch.Tensor, mask: torch.Tensor, s
     with T.native_context(z.device):
         E = K._aux()
         workspace = (x.new_empty(G.WORKSPACE, dtype=torch.uint8)
-                     if any(G._selection(d, h, n, role, m) is not None for role in ("dt", "dwp", "dw", "dxn")) else None)
+                     if G.needs_workspace(d, h, n, m) else None)
         dy2 = dy.contiguous().view(m, d)
         dpr = x.new_empty((m, d))
         dcat = x.new_empty((m, 2 * p + d))

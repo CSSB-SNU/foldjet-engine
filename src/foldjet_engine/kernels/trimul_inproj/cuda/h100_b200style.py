@@ -45,6 +45,13 @@ ODD64_BAL_N: dict = {256: (192,)}
 #: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
 INCOMING_TRANSPOSED: dict = {128: (832,)}
 INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if os.environ.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
+
+#: ... and for the training forward's TMA-saving K3 (k3d384_tmasave.cu at D320 / D384 / D448, k3tmasave.cu at D512; one column block at D256 cannot split)
+BALANCE_K3_SAVE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE", "1") != "0"
+BALANCE_SAVE_WIDTHS = (320, 384, 448, 512)
+#: The wave-balanced backward front k1wb (the plain header; D320 / D448, whose backward K1 has no variants of its own)
+BALANCE_BWD = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE", "1") != "0"
+BAL_BWD_WIDTHS = (320, 448)
 #: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
 #: flow model: pair 384, tri_mult_c 256.
@@ -257,11 +264,17 @@ BWD_DTL = {(384, 256)}
 
 
 @T.device_cache
-def _front_kernel(d, h, backward, cfg, pipe=False, skip=False):
+def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
     name = "mw_b200style_k1wb" if backward else "mw_b200style_k1"
     headers = _headers(backward)
+    if bal:   # the wave-balanced backward front (h100_b200style_balance.headers(backward=True)): the plain k1wb of the widths without its own variants
+        assert backward and d in BAL_BWD_WIDTHS and not pipe and not skip
+        from .h100_b200style_balance import headers as bal_headers
+
+        name += "_bal"
+        headers = bal_headers(backward=True)
     if backward and d == 384:
         from .h100_b200style_k1_prefetch import headers as prefetch_headers
 
@@ -344,9 +357,14 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     cfg = _config(d, dcat is not None)
     a, b, _, _, mb = cfg[:5]
     bwd = dcat is not None
-    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None)
     tj = n // b
     tiles = (rows // a) * tj
+    bal_s, bal_full = (0, 0)
+    if bwd and BALANCE_BWD and d in BAL_BWD_WIDTHS and plan is None and (d, h) not in K1WB_DPLPIPE:
+        from . import h100_b200style_balance as _B
+
+        bal_s, bal_full = _B.plan(tiles, mb * num_sms(x.device.index), 2 * h // 64)
+    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s))
     fields = [
         I._map(x, [64, b, a], [d, n, rows], [d * 2, n * d * 2]),
         I._map(w1, [64, 64], [d, 4 * h], [d * 2]),
@@ -379,8 +397,10 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     fields.append(0 if rows == n else rows)  # K1Params.rows (batched samples; 0 = one sample)
     if plan is not None:  # K1Params stats_t + skip fields (TMN_K1_SKIP builds): stats_t, plan, z1, dcat, xn, ldcat
         fields += [0, plan, None, dcat, xn, dcat.shape[1]]
+    if bal_s:   # K1Params.stats_t, bal_s, bal_full (h100_b200style_balance)
+        fields += [0, bal_s, bal_full]
     kernel.launch(
-        (min(tiles, mb * num_sms(x.device.index)), 1, 1),
+        (mb * num_sms(x.device.index) if bal_s else min(tiles, mb * num_sms(x.device.index)), 1, 1),
         (128 * (a * b // 64 + 1), 1, 1),
         [T._launch_module().Struct(fields)],
         smem,
@@ -421,17 +441,19 @@ def _output_kernel_standard(d, h, cfg):
     return kernel, smem
 
 
-def _output_kernel(d, h, cfg, save=False):
+def _output_kernel(d, h, cfg, save=False, bal=False):
     if d == 512:
         if save:
             from .h100_b200style_tmasave import output_kernel
+
+            return output_kernel(d, h, cfg, bal)
         else:
             from .h100_b200style_reorder import output_kernel
         return output_kernel(d, h, cfg)
     if (d == 384 or d in INFER_WIDTHS) and save:   # (the inference-only widths: the last column block narrower)
         from .h100_b200style_d384_tmasave import output_kernel
 
-        return output_kernel(d, h, cfg)
+        return output_kernel(d, h, cfg, bal)
     if d == 256 and save:
         from .h100_b200style_scalar_tmasave import output_kernel
 
@@ -753,7 +775,11 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                 bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // icfg[0]))
             kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]))
         else:
-            kernel, smem = _output_kernel(d, h, cfg, save)
+            if BALANCE_K3_SAVE and save and d in BALANCE_SAVE_WIDTHS and m % 128 == 0 and plan is None:
+                from . import h100_b200style_balance as _B
+
+                bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // cfg[0]))
+            kernel, smem = _output_kernel(d, h, cfg, save, bal=bool(bal3[0]))
         bn = cfg[0]
         fields = [
             I._map(tri, [64, 64], [m, h], [m * 2]),
@@ -877,7 +903,7 @@ def backward(
         E = _aux()
         workspace = (
             x.new_empty(G.WORKSPACE, dtype=torch.uint8)
-            if any(G._selection(d, h, n, role, m) is not None for role in ("dt", "dwp", "dw", "dxn"))
+            if G.needs_workspace(d, h, n, m)
             else None
         )
         dy2 = dy.contiguous().view(m, d)

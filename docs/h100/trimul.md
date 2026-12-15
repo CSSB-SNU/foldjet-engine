@@ -439,3 +439,23 @@ weights; both sides use the folded K3 weights).
   so an own contraction kernel gains at most about 5 us). Ring balance at L320 / L448 / L704 gives nothing (L704 slower), K3 BN=128 is slower
   (98.8 vs 80.7 us at L320), a row-split cuBLAS contraction is slower, the K1 tile variants are not better. Bidirectional D128 L832 (1.057): the
   contraction costs about 80 us over the interpolation (cuBLAS 128-tile edge waste, LT_BIDIR candidates worse), K1 variants not better.
+
+## Training at the 64-multiple lengths (single direction and bidirectional, D320 - D512; 2026-12-15, H100)
+
+Training step (forward + backward, B = 1, p_drop 0.25, bf16 activations / fp32 masters, warm CUDA graph) cliffs were measured for every width. D64, D128,
+D64 with hidden 128, D320 and RF3 are within 1.05 already; D448 (1.08 - 1.13 at L192 / 320 / 448 / 576 / 704), D512 (1.05 - 1.10) and D384 / D256 / bidirectional at
+L320 (1.05 - 1.07) were not. Two causes, both fixed without changing a bit of the outputs:
+
+- Wave quantisation of the training kernels, as for the inference K1 / K3: the TMA-saving K3 (`k3d384_tmasave.cu` D320 / D384 / D448, `k3tmasave.cu` D512), the
+  backward front `k1wb` (D320 / D448) and the D512 fronts `k1sssave.cu` (forward and backward) run balanced builds (`h100_b200style_balance.patch_k3`,
+  `patch_sssave`, `headers(backward=True)`). Switches `FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE=0`, `..._K1_BWD_BALANCE=0`, `..._K1_SAVE_BALANCE=0`.
+- torch.mm's heuristic is poor for the D448 backward GEMMs at odd lengths (64 x 512 tile, N = 448: dxn 2.1x, dt 1.9x slower than the best cuBLASLt index).
+  `h100_b200style_gemm.SELECTION_ODD` holds 33 (width, role, length) entries picked from a sweep of the heuristic indices, only those that are bit-equal to
+  torch.mm and at least 6 % and 8 us faster (`ODD_SELECTION = False` turns them off).
+
+Same-process A/B (old = the unmodified len64-all kernels), step ms, cliff in brackets: D448 L192 1.50 -> 1.20 (1.12 -> 0.90), L320 3.60 -> 2.96 (1.13 -> 0.93),
+L448 6.67 -> 5.89 (1.11 -> 0.98), L576 10.97 -> 9.70, L704 17.12 -> 14.58 (1.11 -> 0.96). Remaining cliffs above 1.05 (D512 L320 1.06, bidirectional D512 L320 /
+L448 / L704 1.06 / 1.07 / 1.06) come from the legacy 384 / 768 path (`h100_wide_training`), which is faster than the port and is the neighbour in the metric.
+D448's backward is run-to-run nondeterministic (atomic column sums of the aux unit, 7 of 12 tensors differ by a few bf16 ulps between two runs of the
+plain schedule); the A/B and `test_balanced_training_matches_the_plain_schedule` compare y and dx bit-exactly except for D448's dx and every parameter
+gradient within 2^-7 of the maximum.
