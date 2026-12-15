@@ -36,6 +36,17 @@ def _sample(b: int, *tensors: torch.Tensor | None) -> tuple:
     return tuple(t if t is None or t.shape[0] == 1 else t[b : b + 1] for t in tensors)
 
 
+def _tile_shape(msa: torch.Tensor, widths: tuple) -> tuple[int, int] | None:
+    """``(S, N)`` padded to what the H100 pair-weighted-averaging kernels of the default widths take (N a multiple of 128, S even), or None
+    when ``msa`` ``[1, S, N, d]`` already has it or the widths take any length (the wide path pads itself)."""
+    if tuple(widths) != (64, 128, 8, 32) or msa.dim() != 4 or msa.shape[0] != 1:
+        return None
+    s, n = msa.shape[1], msa.shape[2]
+    if n == 0 or s == 0 or (n % 128 == 0 and s % 2 == 0):
+        return None
+    return s + s % 2, -(-n // 128) * 128
+
+
 class OuterProduct(BackendModule):
     """Outer product single representation to pair representation.
 
@@ -624,7 +635,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 3,  # inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
-        "cuda:h100_sm90": 7,  # B > 1 runs one sample at a time (the kernels take one MSA stack)
+        "cuda:h100_sm90": 8,  # a length that is not a multiple of 128 / an odd depth is padded to whole tiles (masked keys, dropped rows); B > 1 runs one sample at a time
         "cuda:5090_sm120": 4,  # inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
     }
@@ -959,6 +970,9 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
 
         if _h100_batch(msa):  # B > 1: one sample at a time (forward_cuda), each as its B == 1 call
             return pwa_train.refusal(*_sample(0, msa, pair), *self._widths())
+        tiled = _tile_shape(msa, self._widths())
+        if tiled is not None:  # padded to whole tiles by _forward_cuda: judge the padded shape
+            msa, pair = msa.new_empty((1, tiled[0], tiled[1], 1)), pair.new_empty((1, tiled[1], tiled[1], 1))
         return pwa_train.refusal(msa, pair, *self._widths())
 
     def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
@@ -978,6 +992,16 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             return torch.cat([self._forward_cuda(*_sample(b, msa, pair, mask)) for b in range(msa.shape[0])])
         from foldjet_engine.kernels.integrations import pwa_train
 
+        tiled = _tile_shape(msa, self._widths())
+        if tiled is not None:  # N a multiple of 64 (a design model's bucket) or an odd depth: padded keys are masked, padded rows dropped
+            s, n = msa.shape[1], msa.shape[2]
+            key = torch.ones((1, n), dtype=torch.bool, device=msa.device) if mask is None else mask
+            out = self._forward_cuda(
+                F.pad(msa, (0, 0, 0, tiled[1] - n, 0, tiled[0] - s)),
+                F.pad(pair, (0, 0, 0, tiled[1] - n, 0, tiled[1] - n)),
+                F.pad(key, (0, tiled[1] - n)),
+            )
+            return out[:, :s, :n]
         if self._trains():
             return pwa_train.pair_weighted_averaging(self, msa, pair, mask)
         return pwa_train.pair_weighted_averaging_inference(self, msa, pair, mask)
