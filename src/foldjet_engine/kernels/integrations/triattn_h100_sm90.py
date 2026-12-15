@@ -255,8 +255,8 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
     Rows of triangle attention are independent but share the bias, so the bias comes first: LayerNorm and the bias projection block by
     block of the pair's rows into one [L^2, Hp] tensor, then the scaled / masked head-major bias of the whole sample.  Then per block: LayerNorm again,
     q | k | v | g, the core on the block's rows against every key (it takes N rows != S keys), the gate and the out-projection with the
-    residual, written into the block's rows of the output.  The ending node's rows are the pair's columns: its blocks are copied into
-    row order and their results copied back (only in this path).  The kernels and the arithmetic per row are the one-launch path's; the
+    residual, written into the block's rows of the output.  The ending node's rows are the pair's columns: its blocks are read and written
+    in place (``h100_rows``; widths outside 128 < C <= 512: copied into row order and back).  The kernels and the arithmetic per row are the one-launch path's; the
     GEMMs of fewer rows may pick other cuBLAS algorithms."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as core_mod
     from foldjet_engine.kernels.triangle_attention.cuda import (
@@ -281,6 +281,7 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
         gb = F.pad(gate_bias.view(H, hd), (0, D - hd))
     core = core_mod.core_h16().triattn_fwd_h16 if h16 else core_mod._core().triattn_fwd
     lt = gen._lt()
+    inplace = trans and 128 < C <= 512 and C % 8 == 0 and pair.dtype == torch.bfloat16
     bounds = [L * i // blocks for i in range(blocks + 1)]
     blocks_of = list(itertools.pairwise(bounds))
     for b in range(B):
@@ -312,8 +313,12 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
             sbias = core_mod.flip_bias(sbias, m)
         for i0, i1 in blocks_of:
             R = i1 - i0
-            x = block(i0, i1)
-            y = g.ln_fwd(x, lw, lb, eps, L, False, h16)[0]
+            if inplace:  # the block's columns of the pair read where they are
+                xf = pair[b].view(L * L, C)
+                y = _rows().ext().ln_rows(xf, lw, lb, eps, L, i0, R, h16)
+            else:
+                x = block(i0, i1)
+                y = g.ln_fwd(x, lw, lb, eps, L, False, h16)[0]
             qkvg = torch.matmul(y, w4.t())  # [R L, 4 HD]
             del y
             ld = qkvg.shape[1]
@@ -323,7 +328,9 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
             kw = {"key_tiles": core_mod.key_tiles(m, L)} if h16 else {}  # the dead trailing key tiles skipped
             u = core(q, k, v, sbias, scale, False, gt, False, **kw)[3]
             del qkvg, q, k, v, gt
-            if trans:
+            if inplace:
+                _rows().lt_ext().lt_mm_rows(u.view(R * L, HD), wo_p, xf, L, out[b].view(L * L, C), bo, i0)
+            elif trans:
                 res = lt.lt_mm(u.view(R * L, HD), wo_p, x, L, False, None, bo)
                 out[b, :, i0:i1] = res.view(R, L, C).transpose(0, 1)
             else:
@@ -504,6 +511,12 @@ def _t64():
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
 
     return h100_t64
+
+
+def _rows():
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_rows
+
+    return h100_rows
 
 
 def _native(module, kind: int, pair: torch.Tensor, needs_grad: bool, drop) -> bool:
