@@ -111,6 +111,29 @@ def ext_x_sm90():
     )
 
 
+
+@functools.lru_cache(maxsize=1)
+def ext_x_wgmma():
+    """H100 only: the wgmma + TMA d_pair 448 epilogue (`sm80/ops_x_wgmma.cu`), its own extension so that `ops_x.cu` and the A100 / sm_120 builds are untouched."""
+    ensure_cuda_home()
+    return load_extension(
+        name="opm_x_wgmma_sm90",
+        sources=[str(_dir / "ops_x_wgmma.cu")],
+        extra_include_paths=[str(_dir)],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-O3",
+            "-std=c++17",
+            "-lineinfo",
+            *gencodes("90a"),
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
 def extra(d_msa: int, d_hidden: int, d_pair: int) -> bool:
     """The shape needs the extra widths' extension (A100 inference only)."""
     return d_hidden == CH and (d_msa in X_MSA or d_pair in X_PAIR) and d_msa in D_MSA + X_MSA and d_pair in D_PAIR + X_PAIR
@@ -204,7 +227,24 @@ def epilogue(
     if wo.shape[0] in X_PAIR:  # d_pair 448 (A100 inference): ops_x.cu
         # variant 2 (64 pairs x all 448 channels, 8 warps): A100, L 256 / 512 / 1024, CUDA graph: 1.02 / 3.96 / 15.8 ms vs 1.05 / 4.26 / 16.8
         # (variant 0, 7 column tiles of 64) and 1.06 / 4.27 / 16.9 (variant 1, 128 pairs, 16 warps); the same bits
-        v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else 2
+        # H100: variant 7 (wgmma + TMA, `sm80/ops_x_wgmma.cu`), bit-identical to variant 2 and 0.77 - 0.83 of its time at every L 64 .. 960 (d_msa 192, interleaved medians
+        # of 7); it needs L a multiple of 32 (every 64-bucket length is)
+        h100 = torch.cuda.get_device_capability(o.device) == (9, 0)
+        v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else (7 if h100 and length % 32 == 0 else 2)
+        if v == 7:  # H100: wgmma + TMA schedule (`sm80/ops_x_wgmma.cu`)
+            ext_x_wgmma().epilogue_x_wgmma(
+                o,
+                _none(o, torch.float32) if norm is None else norm,
+                norm_const,
+                wo,
+                bias,
+                _none(o, torch.bfloat16) if residual is None else residual,
+                out,
+                int(norm_first),
+                float(dmin),
+                float(doff),
+            )
+            return out
         _x().epilogue_x(
             o,
             _none(o, torch.float32) if norm is None else norm,
