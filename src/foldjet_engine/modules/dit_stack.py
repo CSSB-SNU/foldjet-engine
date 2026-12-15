@@ -137,9 +137,34 @@ class TokenDiTStack(_DiTStack):
             kw["extra_pair_bias"] = extra_pair_bias
         if compute_dtype is not None:
             kw["compute_dtype"] = compute_dtype
+        if len(self.blocks) > 1 and self._chains(single):
+            # bf16 H100 inference on the CUDA blocks: a block hands its output pass to the next block's first row pass (one kernel for both;
+            # kernels/conditioned_transition/cuda ``chained``). The last block writes its own output, and a ``finally`` flushes a pass a block
+            # left pending when one raised.
+            from foldjet_engine.kernels.conditioned_transition import cuda as ct
+
+            try:
+                last = len(self.blocks) - 1
+                for i, block in enumerate(self.blocks):
+                    with ct.chained(i < last):
+                        single = block(single, cond, pair, mask, **kw)
+            finally:
+                ct.flush_chain()
+            return single
         for block in self.blocks:
             single = block(single, cond, pair, mask, **kw)
         return single
+
+    def _chains(self, single: torch.Tensor) -> bool:
+        """The chained schedule applies: inference, bf16 on a CUDA device, the ``cuda`` backend, eager (a traced call keeps its own ops)."""
+        return (
+            self.backend == "cuda"
+            and single.is_cuda
+            and single.dtype is torch.bfloat16
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_device_capability(single.device) == (9, 0)
+        )
 
 
 class AtomDiTStack(_DiTStack):

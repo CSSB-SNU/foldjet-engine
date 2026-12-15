@@ -487,7 +487,7 @@ class TokenDiTProtenix(BackendModule):
         "cuda:5090_sm120": 4,  # the token pair bias hoisted per (pair, weights, mask) at inference
         "triton:a100_sm80": 2,
         "triton:h100_sm90": 2,
-        "cuda:h100_sm90": 6,
+        "cuda:h100_sm90": 7,  # the stack chains blocks (resgate_out + next adaln_in in one pass, dit_stack.TokenDiTStack)
         "cuda:b200_sm100": 26,  # bf16 inference without the side-stream fork of the pair pass (FOLDJET_ENGINE_TOKEN_B200_BF16_FORK)
         "triton:b200_sm100": 2,
     }
@@ -810,7 +810,7 @@ class TokenDiTBoltz2(VariantTokenCuda, TokenDiTProtenix):
     # history: docs/version_history/modules.token_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         **TokenDiTProtenix.backend_versions,
-        "cuda:h100_sm90": 7,  # as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
+        "cuda:h100_sm90": 8,  # as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels); chained stack passes; cuBLAS up-gate expand at <= 256 rows
         "cuda:a100_sm80": 5,  # this block refuses extra_pair_bias on the sm_80 cards
         "cuda:5090_sm120": 4,  # the hoisted token pair bias; the up-gate transition on the sm_80 transition kernels
     }
