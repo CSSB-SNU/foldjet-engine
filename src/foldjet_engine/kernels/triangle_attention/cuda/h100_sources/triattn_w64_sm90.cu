@@ -20,6 +20,19 @@
 #include <type_traits>
 #include "sm90.cuh"
 using namespace sm90;
+#ifdef W64_WD   // debug watchdog: a named hang instead of a silent one
+__device__ __forceinline__ void wdwait(uint32_t b, uint32_t parity, int line) {
+  const long long t0 = clock64();
+  uint32_t ok = 0;
+  while (true) {
+    asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+                 : "=r"(ok) : "r"(b), "r"(parity) : "memory");
+    if (ok) return;
+    if (clock64() - t0 > 1000000000LL) { printf("W64 WD hang: block %d tid %d line %d bar 0x%x parity %u\n", blockIdx.x, threadIdx.x, line, b, parity); __trap(); }
+  }
+}
+#define wait(b, p) wdwait((b), (p), __LINE__)
+#endif
 
 #ifndef W64_NKV
 #define W64_NKV 4         // K | V ring stages per consumer warpgroup (one per (key tile, row))
@@ -532,7 +545,7 @@ std::vector<torch::Tensor> triattn_fwd_w64(torch::Tensor q, torch::Tensor k, tor
     if (dh != D)
       return make_map<3>(t.data_ptr(), {(uint64_t)dh, (uint64_t)H, rows}, {(uint64_t)dh, (uint64_t)ld}, {32, 1, brows}, CU_TENSOR_MAP_SWIZZLE_64B,
                          what, CU_TENSOR_MAP_DATA_TYPE_FLOAT16);
-    return make_map<2>(t.data_ptr(), {(uint64_t)(H * D), rows}, {(uint64_t)ld}, {32, 64}, CU_TENSOR_MAP_SWIZZLE_64B, what,
+    return make_map<2>(t.data_ptr(), {(uint64_t)(H * D), rows}, {(uint64_t)ld}, {32, brows}, CU_TENSOR_MAP_SWIZZLE_64B, what,
                        CU_TENSOR_MAP_DATA_TYPE_FLOAT16); };
   auto m16 = [&](const torch::Tensor& t, const char* what) {   // the 16 channels of a compact head, 32-byte swizzle
     return make_map<3>(t.data_ptr(), {(uint64_t)dh, (uint64_t)H, rows}, {(uint64_t)dh, (uint64_t)ld}, {16, 1, 128}, CU_TENSOR_MAP_SWIZZLE_32B, what,
