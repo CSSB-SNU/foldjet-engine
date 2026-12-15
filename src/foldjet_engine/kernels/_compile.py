@@ -108,6 +108,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import sys
 from collections.abc import Callable
 from typing import Any, TypeVar, cast
 
@@ -213,4 +214,11 @@ def device_constant(fn):
     between runs is still picked up -- but one that changes DURING a run would be missed, which is
     exactly why this is not the default for anything shape-dependent.
     """
-    return torch._dynamo.assume_constant_result(fn)
+    # ``torch._dynamo.assume_constant_result`` is ``fn._dynamo_marked_constant = True; return fn``. Calling it
+    # imports torch._dynamo and with it sympy, networkx and torch._inductor (about 0.5 s of every process that
+    # imports the engine, compiling or not), so the same marker is set here and dynamo is left to whoever compiles.
+    dynamo = sys.modules.get("torch._dynamo")
+    if dynamo is not None:
+        return dynamo.assume_constant_result(fn)
+    fn._dynamo_marked_constant = True  # pyright: ignore[reportFunctionMemberAccess]  -- dynamo's own marker
+    return fn
