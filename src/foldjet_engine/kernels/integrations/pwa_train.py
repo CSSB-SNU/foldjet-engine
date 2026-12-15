@@ -79,6 +79,14 @@ _NATIVE_TRAINING_SCOPE: ContextVar[bool] = ContextVar("pwa_native_training", def
 
 _SPLIT_MIN_N = 512
 
+#: N % 128 == 64 on the fused path (192, 320, 448): `pwa_fwd4.cu` (the pwa_fwd3 arithmetic with the heads of the tiles dealt evenly over
+#: the SMs and the 64 tail rows paired over two s-pairs). False = pwa_fwd3 at those lengths (A/B).
+PWA_FWD4 = True
+
+
+def _fwd4_serves(n: int, s: int) -> bool:
+    return PWA_FWD4 and n % 128 == 64 and 192 <= n < _SPLIT_MIN_N and s % 2 == 0
+
 
 # longest sequence of the inference path (pair_fwd3: the shared-memory row of logits up to 2048, the output rows past it; the bound is the
 # 80 GB of the H100)
@@ -329,6 +337,7 @@ def _k(native: bool | None = None, fp32_logits: bool = True):
         )  # gate / out pass over a cuBLAS contraction
         # the row-broadcast dropout keep-mask (training) is applied inside the residual epilogue of the forward
         f3 = build("miniworld_pwa_fwd3", "pwa_fwd3.cu")
+        k["fwd4"] = build("miniworld_pwa_fwd4", "pwa_fwd4.cu")  # N % 128 == 64 below 512: heads dealt over the SMs
         k["fwd3"] = f3
         k["forward"] = lambda w16, v, y, wg16, wo16, m, dmask, dscale: f3.pwa_fwd3(
             w16, v, y, wg16, wo16, m, True, 1, 3, 1, 0, dmask, dscale
@@ -636,7 +645,10 @@ class _PwaMath(torch.autograd.Function):
                 o = torch.bmm(w16, vc)  # head-major o, kept for the backward (glue3 reads it as such)
                 out = k["gateout"].pwa_gateout(o, y, wg16, wo16, m, 1, 4, dmask, dscale)
             else:
-                out, o = k["forward"](w16, vc, y, wg16, wo16, m, dmask, dscale)  # residual fused; o kept for the backward
+                if "fwd4" in k and _fwd4_serves(N, m.shape[0]):
+                    out, o = k["fwd4"].pwa_fwd4(w16, vc, y, wg16, wo16, m, True, 3, 0, dmask, dscale)
+                else:
+                    out, o = k["forward"](w16, vc, y, wg16, wo16, m, dmask, dscale)  # residual fused; o kept for the backward
         if f8 and vs8 is not None and _f8t.O8 and o.dtype == torch.bfloat16 and o.dim() == 3 and o.shape[0] == H:
             o, vs8 = _f8t.quantize_saved_o(o, vs8, wv)  # round 4: o saved as e4m3 (+ scale), dequantised in the backward
         ctx.save_for_backward(
@@ -943,6 +955,8 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         # kernel;
         # at small N the fused kernel wins (the o round trip and the extra launch cost more than the faster contraction saves)
         out = k["gateout"].pwa_gateout(torch.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
+    elif "fwd4" in k and _fwd4_serves(n, m.shape[0]):
+        out, _ = k["fwd4"].pwa_fwd4(w16, v, y, wg16, wo16, m, False, 3, 0, None, 1.0)
     elif "fwd3" in k:
         out, _ = k["fwd3"].pwa_fwd3(w16, v, y, wg16, wo16, m, False, 1, 3, 1, 0, None, 1.0)
     else:
