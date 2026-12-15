@@ -61,6 +61,7 @@ def prebuild(target, _rows):
         for r in family_rows("outer_product_mean")
     ):
         yield _opm80.ext_x_sm90
+        yield _opm80.ext_x_wgmma  # the H100 wgmma + TMA d_pair 448 epilogue (L a multiple of 32)
     for r in family_rows("outer_product_mean"):
         d, o = _kv(r["dims"]), _kv(r["options"])
         cm, cz = int(d["d_msa"]), int(d["d_pair"])
