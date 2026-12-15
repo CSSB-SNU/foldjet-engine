@@ -129,7 +129,13 @@ N64_EVEN = False
 
 
 def _native64(k, n: int, s: int) -> bool:
-    return NATIVE64 and k.get("fwd64") is not None and 64 <= n <= N64_MAX and s % 4 == 0 and ((n % 128 == 64 and (n == 64 or n >= N64_ODD_MIN)) or (N64_EVEN and n % 128 == 0))
+    return (
+        NATIVE64
+        and k.get("fwd64") is not None
+        and 64 <= n <= N64_MAX
+        and s % 4 == 0
+        and ((n % 128 == 64 and (n == 64 or n >= N64_ODD_MIN)) or (N64_EVEN and n % 128 == 0))
+    )
 
 
 def _odd_gateout(k, n: int, s: int) -> bool:
