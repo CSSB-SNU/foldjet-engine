@@ -216,7 +216,7 @@ def _geometry(leaves):
 
 
 # ------------------------------------------------------------------------------------------------------------ inference
-def _inference_packs(params, leaves, gate_bias: float = 0.0, ln: list | None = None):
+def _inference_packs(params, leaves, gate_bias: float = 0.0, ln: list | None = None, eager: bool = False):
     """``_prep`` with q scaled into exp2 units and Wf in exp2 units, cached per parameter version (the step reads them every
     call; repacking costs a launch). Keyed on the parameters themselves (``params``), not on ``leaves``, their kernel-dtype casts,
     which are fresh tensors per call for fp32 parameters. Scoped to the CUDA-graph capture (``kernels._capture``): a capture packs
@@ -230,6 +230,7 @@ def _inference_packs(params, leaves, gate_bias: float = 0.0, ln: list | None = N
         (gate_bias, *((t.data_ptr(), t._version) for t in params)),
         build,
         limit=_capture.BLOCK_CACHE_LIMIT,
+        capture_reads_eager=eager,
     )[:5]
 
 
@@ -346,13 +347,14 @@ def inference(
     # bias planes (``pair_bias_padded``), so the call costs the unpadded pair read, not a padded copy of the whole pair. L % 64 == 0: no padding
     lq = L if (L % 64 == 0 or not hopper) else -(-L // 128) * 128
     params = leaves
-    leaves = _capture.param_forms("apb_leaves", params, lambda: tuple(_kernel_leaves(params)))
+    leaves = _capture.param_forms("apb_leaves", params, lambda: tuple(_kernel_leaves(params)), capture_reads_eager=hopper)
     lnw, lnb = leaves[0], leaves[1]
     H, _, W, D = _geometry(leaves)
     if torch.cuda.get_device_capability(dev) == (10, 0):
         return _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias, extra, lp)
     with torch.cuda.device(dev):
-        wpack, bvec, wf, wop, _ = _inference_packs(params, leaves, gate_bias)
+        # inference only (grad off): a capture reads the eager warm-up's packs
+        wpack, bvec, wf, wop, _ = _inference_packs(params, leaves, gate_bias, eager=True)
         wo = leaves[7] if wop is None else wop
         neg = -math.inf if hopper else NEG
         if lq != L:
@@ -984,8 +986,9 @@ def forward(
         dp = wf.shape[1]
         core = _training_core(single.device)
         out = torch.empty_like(single)
-        saved = []
-        for b in range(B):
+        fork = _RowFork(single.device, B)
+
+        def row(b):
             x, y, m = single[b], out[b], _row(mask, b)
             xa = torch.empty_like(x)
             st = x.new_empty((L, 2), dtype=torch.float32)
@@ -1006,7 +1009,11 @@ def forward(
                 og = x.new_empty((L, W))
                 rows.ext().gate_rows(O, qkvg, og)
             y.addmm_(og, wo.t())  # in place onto the residual seed: no copy of x into the output
-            saved += [xa, st, qkvg, bias, O, LSE, og, *wide]
+            return [xa, st, qkvg, bias, O, LSE, og, *wide]
+
+        rows_saved = [fork.run(b, lambda b=b: row(b)) for b in range(B)]
+        fork.join(*rows_saved)
+        saved = [t for r in rows_saved for t in r]
     packs = [wf, wpack] + ([wop] if wop is not None else []) + ([wbo] if wbo is not None else [])
     return [out, *packs, *saved]
 
@@ -1114,8 +1121,9 @@ def backward(
         dx_all = torch.empty_like(single)
         dz_all = torch.empty_like(pair)
         dex = single.new_empty((B, H, L, L), dtype=f32) if extra_grad else None
-        outs: list[torch.Tensor] = []
-        for b in range(B):
+        fork = _RowFork(single.device, B)
+
+        def row(b):
             xa, st, qkvg, bias, O, LSE, og, *rest = saved[len(packs) + b * r : len(packs) + (b + 1) * r]
             wide = (rest[0], rest[1]) if dp != DP else None  # a wide pair: its forward's row stats and unmasked bias
             x = single[b]
@@ -1165,10 +1173,13 @@ def backward(
                 rows.ext_x().finalize_x(dwp, dwo, acc, wb, lnpw, row_outs, rows_a, rows_b, dh, dhp)
             else:
                 E.finalize(dwp, dwo, acc, wb, lnpw, row_outs, rows_a, rows_b)
-            if b == 0:
-                outs = row_outs
-            else:
-                torch._foreach_add_(outs, row_outs)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
+            return row_outs
+
+        row_outs_all = [fork.run(b, lambda b=b: row(b)) for b in range(B)]
+        fork.join(*row_outs_all)
+        outs = row_outs_all[0]
+        for g in row_outs_all[1:]:
+            torch._foreach_add_(outs, g)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
     return [dx_all, dz_all, *outs, *([dex] if dex is not None else [])]
 
 
@@ -1887,8 +1898,14 @@ def _inference32_packs(params, gate_bias):
         b3 = torch.cat([b4[:W] * qs, b4[W : 2 * W], b4[3 * W :]])
         return w3, b3, w4[2 * W : 3 * W].contiguous(), wop, wf * LOG2E, params
 
+    # inference only (grad off): a capture is served the eager warm-up's packs (``capture_reads_eager``), so a replay re-runs none of the
+    # ~15 pack launches (30 of the 63 us of an L 64 step)
     return _capture.lookup(
-        _packs, ("f32", gate_bias, *((t.data_ptr(), t._version) for t in params)), build, limit=_capture.BLOCK_CACHE_LIMIT
+        _packs,
+        ("f32", gate_bias, *((t.data_ptr(), t._version) for t in params)),
+        build,
+        limit=_capture.BLOCK_CACHE_LIMIT,
+        capture_reads_eager=True,
     )[:5]
 
 
@@ -1896,6 +1913,108 @@ def _sm90():
     from foldjet_engine.kernels.augmented_attention import cuda as sm90
 
     return sm90
+
+
+#: H100 fp32 inference (TF32 core): the stages that do not depend on each other run on side streams -- per batch row the pair pass
+#: (beside LayerNorm + the q | k | g GEMM) and the v^T GEMM (beside the q | k | g GEMM), and up to ``_FORK_ROWS`` batch rows at a time.
+#: At small L each stage is a few microseconds of latency (L 64: 10 launches, 30 us of kernels, 63 us as a graph), so the critical path
+#: (LayerNorm, GEMM, core, to_out) is what the step costs. The same kernels on the same operands: the outputs are bitwise those of the
+#: one-stream order. FOLDJET_ENGINE_APB_H100_FP32_FORK=0: every stage in program order on the caller's stream.
+_FP32_FORK = os.environ.get("FOLDJET_ENGINE_APB_H100_FP32_FORK", "1") != "0"
+_FORK_ROWS = 4
+_FORKS: dict = {}
+
+
+class _Fork:
+    """The fp32 inference's stage scheduler (see ``_FP32_FORK``)."""
+
+    def __init__(self, device: torch.device, rows: int):
+        self.dev = device
+        self.nr = max(1, min(rows, _FORK_ROWS))
+
+    def _stream(self, k: int) -> torch.cuda.Stream:
+        key = (self.dev.index, k)
+        if key not in _FORKS:
+            _FORKS[key] = torch.cuda.Stream(device=self.dev)
+        return _FORKS[key]
+
+    def rows(self, B, new_xa, ln, qkg_gemm, vt_gemm, pair_pass, core, to_out):
+        """For each batch row b: xa = new_xa(b); ln(b, xa) (LayerNorm(single), the residual seed); qkg = qkg_gemm(b, xa); vt = vt_gemm(b, xa);
+        bias = pair_pass(b); core(b, qkg, vt, bias); to_out(b, qkg)."""
+        main = torch.cuda.current_stream(self.dev)
+        if not _FP32_FORK:
+            for b in range(B):
+                xa = new_xa(b)
+                ln(b, xa)
+                qkg = qkg_gemm(b, xa)
+                vt = vt_gemm(b, xa)
+                core(b, qkg, vt, pair_pass(b))
+                to_out(b, qkg)
+            return
+        rows = [main if s == 0 else self._stream(3 * s) for s in range(self.nr)]
+        pairs = [self._stream(3 * s + 1) for s in range(self.nr)]
+        vts = [self._stream(3 * s + 2) for s in range(self.nr)]
+        side = [s for s in rows + pairs + vts if s != main]
+        for s in side:
+            s.wait_stream(main)  # the inputs (and every buffer a side stream may reuse) are ready
+        for b in range(B):
+            k = b % self.nr
+            row, pair_s, vt_s = rows[k], pairs[k], vts[k]
+            with torch.cuda.stream(row):
+                xa = new_xa(b)
+                ln(b, xa)
+                ln_done = torch.cuda.Event()
+                ln_done.record(row)
+                qkg = qkg_gemm(b, xa)
+            with torch.cuda.stream(pair_s):
+                bias = pair_pass(b)
+                pair_done = torch.cuda.Event()
+                pair_done.record(pair_s)
+            with torch.cuda.stream(vt_s):
+                vt_s.wait_event(ln_done)
+                xa.record_stream(vt_s)
+                vt = vt_gemm(b, xa)
+                vt_done = torch.cuda.Event()
+                vt_done.record(vt_s)
+            with torch.cuda.stream(row):
+                row.wait_event(pair_done)
+                row.wait_event(vt_done)
+                bias.record_stream(row)
+                vt.record_stream(row)
+                core(b, qkg, vt, bias)
+                to_out(b, qkg)
+        for s in side:
+            main.wait_stream(s)
+
+
+#: H100 training (``forward`` / ``backward`` / ``forward32`` / ``backward32``): the batch rows are independent, so up to ``_FORK_ROWS`` of
+#: them run at a time on side streams (row b on stream b % n; the row on the caller's stream first). At L 64 a row is ~25 launches of a few
+#: microseconds each, so the step is the rows in series; the kernels and operands are the one-stream order's, the per-row sums are taken in
+#: row order after the join: bitwise the same outputs. FOLDJET_ENGINE_APB_H100_FP32_FORK=0 turns it off (as for the fp32 inference).
+class _RowFork:
+    def __init__(self, device: torch.device, rows: int):
+        self.main = torch.cuda.current_stream(device)
+        n = max(1, min(rows, _FORK_ROWS)) if _FP32_FORK and torch.cuda.get_device_capability(device) == (9, 0) else 1
+        fk = _Fork(device, 1)
+        self.streams = [self.main, *(fk._stream(100 + k) for k in range(1, n))]
+        for s in self.streams[1:]:
+            s.wait_stream(self.main)  # the inputs (and every buffer a side stream may reuse) are ready
+
+    def run(self, b: int, fn):
+        s = self.streams[b % len(self.streams)]
+        if s == self.main:
+            return fn()
+        with torch.cuda.stream(s):
+            return fn()
+
+    def join(self, *produced) -> None:
+        """Every side stream done, the tensors they made (``produced``: tensors or lists of them) usable on the caller's stream."""
+        for s in self.streams[1:]:
+            self.main.wait_stream(s)
+        for p in produced:
+            for t in p if isinstance(p, (list, tuple)) else (p,):
+                if isinstance(t, torch.Tensor):
+                    t.record_stream(self.main)
 
 
 @opaque(fake=_inference_fake, name="apb_h100_inference_fp32")
@@ -1924,18 +2043,28 @@ def inference32(
         w3, b3, wv, wo, wf = _inference32_packs(leaves, gate_bias)
         out = torch.empty_like(single)
         km = kernel_mask(mask, L)  # each row's key blocks past its last attended key skipped by the TF32 core (the same bits)
-        xa = single.new_empty((L, D))
-        for b in range(B):
-            x, y = single[b], out[b]
-            E.ln_rows(x, leaves[0], leaves[1], xa, None, eps_s, y)
-            qkg = torch.addmm(b3, xa, w3.t())
-            vt = torch.mm(wv, xa.t())
+        perm = None if extra is None else _key_perm32(L, single.device)[0]
+        fork = _Fork(single.device, B)
+
+        def pair_pass(b, x):
             bias = x.new_empty((H, L, L))
             E.pair_bias32_fwd(pair[b].view(L * L, dp), wf, _row(mask, b), bias, None, None, L, eps_p, -math.inf)
             if extra is not None:
-                bias.add_(extra[b].to(bias.dtype)[:, :, _key_perm32(L, single.device)[0]], alpha=LOG2E)
-            _sm90().tf32_gated_inference(qkg, vt, bias, 0, 1, 2 * W, nh=H, dh=dhp, kmask=None if km is None else km[b : b + 1])
-            y.addmm_(qkg[:, :W], wo.t())
+                bias.add_(extra[b].to(bias.dtype)[:, :, perm], alpha=LOG2E)
+            return bias
+
+        fork.rows(
+            B,
+            lambda b: single.new_empty((L, D)),
+            lambda b, xa: E.ln_rows(single[b], leaves[0], leaves[1], xa, None, eps_s, out[b]),
+            lambda b, xa: torch.addmm(b3, xa, w3.t()),
+            lambda b, xa: torch.mm(wv, xa.t()),
+            lambda b: pair_pass(b, single[b]),
+            lambda b, qkg, vt, bias: _sm90().tf32_gated_inference(
+                qkg, vt, bias, 0, 1, 2 * W, nh=H, dh=dhp, kmask=None if km is None else km[b : b + 1]
+            ),
+            lambda b, qkg: out[b].addmm_(qkg[:, :W], wo.t()),
+        )
         return out
 
 
@@ -1961,21 +2090,30 @@ def _inference32_x(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra):
         else:
             km = kernel_mask(mask, L)
         out = torch.empty_like(single)
-        xa = single.new_empty((lq, D))
-        for b in range(B):
-            x, y = single[b], out[b]
-            E.ln_rows(x, leaves[0], leaves[1], xa, None, eps_s, y)
-            qkg = torch.addmm(b3, xa, w3.t())
-            vt = torch.mm(wv, xa.t())
+        perm = None if extra is None else _key_perm32(L, dev)[0]
+
+        def pair_pass(b, x):
             bias = x.new_empty((H, lq, lq))
             X.pair_bias32_fwd_x(pair[b].view(L * L, dp), wf, _row(mask, b), bias, L, lq, eps_p, -math.inf)
             if lq != L:
                 bias[:, L:, :L] = 0
                 bias[:, :, L:] = -math.inf
             if extra is not None:
-                bias[:, :L, :L].add_(extra[b].to(bias.dtype)[:, :, _key_perm32(L, dev)[0]], alpha=LOG2E)
-            _sm90().tf32_gated_inference(qkg, vt, bias, 0, 1, 2 * W, nh=H, dh=dhp, kmask=None if km is None else km[b : b + 1])
-            y.addmm_(qkg[:, :W], wo.t())
+                bias[:, :L, :L].add_(extra[b].to(bias.dtype)[:, :, perm], alpha=LOG2E)
+            return bias
+
+        _Fork(dev, B).rows(
+            B,
+            lambda b: single.new_empty((lq, D)),
+            lambda b, xa: E.ln_rows(single[b], leaves[0], leaves[1], xa, None, eps_s, out[b]),
+            lambda b, xa: torch.addmm(b3, xa, w3.t()),
+            lambda b, xa: torch.mm(wv, xa.t()),
+            lambda b: pair_pass(b, single[b]),
+            lambda b, qkg, vt, bias: _sm90().tf32_gated_inference(
+                qkg, vt, bias, 0, 1, 2 * W, nh=H, dh=dhp, kmask=None if km is None else km[b : b + 1]
+            ),
+            lambda b, qkg: out[b].addmm_(qkg[:, :W], wo.t()),
+        )
         return out if lq == L else out[:, :L].contiguous()
 
 
@@ -2155,36 +2293,53 @@ def forward32(
     B, L = single.shape[:2]
     H, dh, dhp, W, _, dp = _geometry32(leaves)
     E = _rows().ext()
-    saved = []
     with torch.cuda.device(single.device):
         w4, b4, wop, wf = _train32_packs(leaves, gate_bias)
         out = torch.empty_like(single)
-        for b in range(B):
+        fork = _RowFork(single.device, B)
+        side = _Fork(single.device, 1)._stream
+
+        def row(b):
+            cur = torch.cuda.current_stream(single.device)
             x, y = single[b], out[b]
             xa = torch.empty_like(x)
             st = x.new_empty((L, 2))
+            bias, bias_tp = x.new_empty((H, L, L)), x.new_empty((H, L, L))
+            stp = x.new_empty((L * L, 2))
+            # the pair pass reads the pair alone: beside LayerNorm + the q | k | v | g GEMM + their copies
+            ps = side(120 + b % _FORK_ROWS) if _FP32_FORK else cur
+            if ps != cur:
+                ps.wait_stream(cur)
+            with torch.cuda.stream(ps):
+                if _rows().is_x(H, dp):  # H100 apb.X_CASES (apb_rows_x_sm90.cu)
+                    _rows().ext_x().pair_bias32_fwd_train_x(
+                        pair[b].view(L * L, dp), wf * LOG2E, _row(mask, b), bias, stp, bias_tp, L, eps_p, -math.inf
+                    )
+                else:
+                    E.pair_bias32_fwd(pair[b].view(L * L, dp), wf * LOG2E, _row(mask, b), bias, stp, bias_tp, L, eps_p, -math.inf)
+                if extra is not None:  # log2 units, the core's key order; bias_tp (the dK / dV operand: bias transposed, queries permuted) too
+                    ex = extra[b].to(bias.dtype) * LOG2E
+                    perm = _key_perm32(L, single.device)[0]
+                    bias.add_(ex[:, :, perm])
+                    bias_tp.add_(ex.transpose(1, 2)[:, :, perm])
             E.ln_rows(x, leaves[0], leaves[1], xa, st, eps_s, y)
             qkvg = torch.addmm(b4, xa, w4.t())
             qs = qkvg[:, :W] * (LOG2E / math.sqrt(dh))  # exp2 units (contiguous)
             k = qkvg[:, W : 2 * W].contiguous()
             v = qkvg[:, 2 * W : 3 * W].contiguous()
-            bias, bias_tp = x.new_empty((H, L, L)), x.new_empty((H, L, L))
-            stp = x.new_empty((L * L, 2))
-            if _rows().is_x(H, dp):  # H100 apb.X_CASES (apb_rows_x_sm90.cu)
-                _rows().ext_x().pair_bias32_fwd_train_x(
-                    pair[b].view(L * L, dp), wf * LOG2E, _row(mask, b), bias, stp, bias_tp, L, eps_p, -math.inf
-                )
-            else:
-                E.pair_bias32_fwd(pair[b].view(L * L, dp), wf * LOG2E, _row(mask, b), bias, stp, bias_tp, L, eps_p, -math.inf)
-            if extra is not None:  # log2 units, the core's key order; bias_tp (the dK / dV operand: bias transposed, queries permuted) too
-                ex = extra[b].to(bias.dtype) * LOG2E
-                perm = _key_perm32(L, single.device)[0]
-                bias.add_(ex[:, :, perm])
-                bias_tp.add_(ex.transpose(1, 2)[:, :, perm])
-            O, lse = _sm90().tf32_forward(qs, k, v.t().contiguous(), bias, None, 1, L, nh=H, dh=dhp)
+            vt = v.t().contiguous()
+            if ps != cur:
+                cur.wait_stream(ps)
+                for t in (bias, bias_tp, stp):
+                    t.record_stream(cur)
+            O, lse = _sm90().tf32_forward(qs, k, vt, bias, None, 1, L, nh=H, dh=dhp)
             og = qkvg[:, 3 * W :].sigmoid_() * O  # the g columns keep s = sigmoid(g) for the backward (q | k | v are saved separately)
             y.addmm_(og, wop.t())
-            saved += [xa, st, qkvg, qs, k, v, O, og, lse, bias, bias_tp, stp]
+            return [xa, st, qkvg, qs, k, v, O, og, lse, bias, bias_tp, stp]
+
+        rows_saved = [fork.run(b, lambda b=b: row(b)) for b in range(B)]
+        fork.join(*rows_saved)
+        saved = [t for r in rows_saved for t in r]
     return [out, *saved]
 
 
@@ -2214,7 +2369,6 @@ def backward32(
     rows = _rows()
     E = rows.ext()
     lnw, lnpw, wb = leaves[0], leaves[8], leaves[9]
-    total: list[torch.Tensor] = []
     with torch.cuda.device(single.device):
         w4, _, wop, wf = _train32_packs(leaves, gate_bias)
         dyc = dy.contiguous()
@@ -2222,32 +2376,55 @@ def backward32(
         perm, inv = _key_perm32(L, single.device)
         xc = _rows().is_x(H, dp)  # H100 apb.X_CASES: the fp32 pair backward of apb_rows_x_sm90.cu
         dex = single.new_empty((B, H, L, L)) if extra_grad else None
-        for b in range(B):
+        fork = _RowFork(single.device, B)
+        side = _Fork(single.device, 1)._stream
+
+        def row(b):
+            cur = torch.cuda.current_stream(single.device)
             xa, st, qkvg, qs, k, v, O, og, lse, bias, bias_tp, stp = saved[b * _ROW_SAVED32 : (b + 1) * _ROW_SAVED32]
             x = single[b]
             z = pair[b].view(L * L, dp)
             dy2 = dyc[b]
+            if _FP32_FORK:  # (the streams of this row: k = 3 * (b % rows) + ...)
+                s_t, s_d, s_p, s_g = (side(130 + 4 * (b % _FORK_ROWS) + i) for i in range(4))
+                for s in (s_t, s_p, s_g):
+                    s.wait_stream(cur)
+            else:
+                s_t = s_d = s_p = s_g = cur
+            fk = s_t != cur
+            # beside dO's chain: the transposes and the permuted LSE (saved operands only), and the output-weight gradient
+            with torch.cuda.stream(s_t):
+                qt, kt, lse_p = qs.t().contiguous(), k.t().contiguous(), lse[..., perm].contiguous()
+            with torch.cuda.stream(s_g):
+                dwo = dy2.t() @ og
             dog = dy2 @ wop
-            dwo = dy2.t() @ og
-            dcat =x.new_empty((L, 4 * W))  # dq | dk | dv (the core writes them in place) | dg
+            dcat = x.new_empty((L, 4 * W))  # dq | dk | dv (the core writes them in place) | dg
             # dO = dog s; dd[h] = sum_d (dog O) s; the gate gradient (dog O) s (1 - s): one kernel (was eight launches)
             dO = torch.empty_like(dog)
             dd = x.new_empty((1, H, L))
             E.gate32_bwd(dog, O, qkvg, dO, dd, dcat, dhp)
-            dq, _, _, db_p = _sm90().tf32_backward(
+            dot, dd_p = dO.t().contiguous(), dd[..., perm].contiguous()
+            if fk:
+                cur.wait_stream(s_t)
+                for t in (qt, kt, lse_p):
+                    t.record_stream(cur)
+                    t.record_stream(s_d)
+                for t in (dO, dot, dd_p):
+                    t.record_stream(s_d)
+            dq, _dk, _dv, db_p = _sm90().tf32_backward(
                 qs,
                 k,
                 v,
                 dO,
-                qs.t().contiguous(),
-                k.t().contiguous(),
-                dO.t().contiguous(),
+                qt,
+                kt,
+                dot,
                 bias,
                 bias_tp,
                 lse,
                 dd,
-                lse[..., perm].contiguous(),
-                dd[..., perm].contiguous(),
+                lse_p,
+                dd_p,
                 None,
                 None,
                 1,
@@ -2255,20 +2432,34 @@ def backward32(
                 nh=H,
                 dh=dhp,
                 dpack=dcat,
+                dkv_stream=s_d if fk else None,
             )
+            if fk:  # the pair-bias gradient needs dbias only: beside dK / dV, dxa and the LayerNorm backward
+                s_p.wait_stream(cur)
+                db_p.record_stream(s_p)
+            with torch.cuda.stream(s_p):
+                db = db_p[..., inv].contiguous()
+                if dex is not None:
+                    dex[b].copy_(db)
+                (_rows().ext_x().pair_bias32_bwd_x if xc else E.pair_bias32_bwd)(z, stp, db, wf, dz_all[b].view(L * L, dp), L)
+                a = db.view(H, L * L) * stp[:, 1]
+                dwf = a @ z - (a @ stp[:, 0])[:, None]
             if dhp != dh:  # the core's dQ carries 1 / sqrt(dhp); the logits were scaled by 1 / sqrt(dh)
                 dq.mul_(math.sqrt(dhp / dh))
+            if fk:
+                cur.wait_stream(s_d)  # dK / dV (dcat complete)
+                s_g.wait_stream(cur)
+            with torch.cuda.stream(s_g):
+                dw4 = dcat.t() @ xa
             dxa = dcat @ w4
-            dw4 = dcat.t() @ xa
             acc = x.new_empty(((L + rows.RW - 1) // rows.RW, 2 * D))
             E.ln_bwd(dxa, x, st, lnw, dy2, dx_all[b], acc)
             acc = acc.sum(0)
-            db = db_p[..., inv].contiguous()
-            if dex is not None:
-                dex[b].copy_(db)
-            (_rows().ext_x().pair_bias32_bwd_x if xc else E.pair_bias32_bwd)(z, stp, db, wf, dz_all[b].view(L * L, dp), L)
-            a = db.view(H, L * L) * stp[:, 1]
-            dwf = a @ z - (a @ stp[:, 0])[:, None]
+            if fk:
+                cur.wait_stream(s_g)
+                cur.wait_stream(s_p)
+                for t in (dwo, dw4, dwf):
+                    t.record_stream(cur)
             grads = [
                 acc[:D],
                 acc[D:],
@@ -2282,11 +2473,13 @@ def backward32(
                 dwf * lnpw,
             ]
             # custom-op outputs may not alias each other or the inputs: each gradient its own contiguous tensor
-            grads = [g.contiguous().clone() if g._base is not None else g.contiguous() for g in grads]
-            if b == 0:
-                total = grads
-            else:
-                torch._foreach_add_(total, grads)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
+            return [g.contiguous().clone() if g._base is not None else g.contiguous() for g in grads]
+
+        row_grads = [fork.run(b, lambda b=b: row(b)) for b in range(B)]
+        fork.join(*row_grads)
+        total = row_grads[0]
+        for g in row_grads[1:]:
+            torch._foreach_add_(total, g)  # pyright: ignore[reportPrivateImportUsage]  -- torch internal, on purpose
     return [dx_all, dz_all, *total, *([dex] if dex is not None else [])]
 
 

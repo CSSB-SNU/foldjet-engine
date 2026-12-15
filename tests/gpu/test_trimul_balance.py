@@ -59,3 +59,71 @@ def test_balanced_inference_is_bit_identical_to_the_plain_schedule(d, bidirectio
             assert kern.unsupported(pair, mask) is None
             out[tag] = kern(pair, mask).clone()
     assert torch.equal(out["plain"], out["balanced"])
+
+
+def _train_step(kern, pair, mask, dy):
+    pair = pair.clone().requires_grad_(True)
+    for p in kern.parameters():
+        p.grad = None
+    torch.manual_seed(11)   # the row dropout's draw
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert kern.unsupported(pair, mask) is None
+        y = kern(pair, mask)
+    y.backward(dy)
+    return [y.detach(), pair.grad, *(p.grad for p in kern.parameters() if p.grad is not None)]
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [192, 320, 448])
+@pytest.mark.parametrize("d,bidirectional", [(256, True), (320, False), (384, False), (384, True), (448, False), (512, False), (512, True)])
+def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, monkeypatch):
+    """The wave-balanced training kernels (TMA-saving K3, backward K1 of D320 / D448, the D512 fronts) and the odd-length cuBLASLt GEMM
+    selections (two rounds, and the plane contraction's cuBLASLt index): y and the input gradient are bit-identical to the plain schedule's, every parameter gradient equal up to the fp32
+    summation order of the atomic column sums (D448's aux unit is run-to-run nondeterministic already: the two runs of the plain
+    schedule differ by the same few bf16 ulps)."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_gemm, h100_b200style_ss_saved
+
+    ref, g = _module(d, bidirectional)
+    kern = ref.set_backend("cuda").train()
+    pair = torch.randn(1, length, length, d, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, length, length, d, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 7 :] = False
+    out = {}
+    for tag, on in (("plain", False), ("balanced", True)):
+        monkeypatch.setattr(h100_b200style, "BALANCE_K3_SAVE", on)
+        monkeypatch.setattr(h100_b200style, "BALANCE_BWD", on)
+        monkeypatch.setattr(h100_b200style_ss_saved, "BALANCE", on)
+        monkeypatch.setattr(h100_b200style_gemm, "ODD_SELECTION", on)
+        monkeypatch.setattr(h100_b200style_gemm, "ODD2_SELECTION", on)   # the second GEMM round and the contraction selection
+        monkeypatch.setattr(h100_b200style_gemm, "BMM_SELECTION", on)
+        out[tag] = [t.clone() for t in _train_step(kern, pair, mask, dy)]
+    assert torch.equal(out["plain"][0], out["balanced"][0])
+    exact = 1 if d == 448 else 2  # D448: the input gradient takes the aux unit's atomic sums too
+    for a, b in zip(out["plain"][1:exact], out["balanced"][1:exact], strict=True):
+        assert torch.equal(a, b)
+    for a, b in zip(out["plain"][exact:], out["balanced"][exact:], strict=True):
+        assert (a.float() - b.float()).abs().max() <= 2**-7 * a.float().abs().max()
+
+
+@needs_h100
+@pytest.mark.parametrize("length", [64, 192, 320, 448, 576])
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_native_64_token_fronts_match_the_128_token_fronts(bidirectional, length, monkeypatch):
+    """The D512 training fronts with a 64-token tile (``k1sssave_t64.cu``: backward only, the default, and both directions) give y, the input
+    gradient and every parameter gradient bit-identical to the 128-token fronts' (the same MMAs in the same order per output element)."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_ss_saved
+
+    ref, g = _module(512, bidirectional)
+    kern = ref.set_backend("cuda").train()
+    pair = torch.randn(1, length, length, 512, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, length, length, 512, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 7 :] = False
+    out = {}
+    for route in ("0", "bwd", "1"):
+        monkeypatch.setattr(h100_b200style_ss_saved, "NATIVE64", route)
+        out[route] = [t.clone() for t in _train_step(kern, pair, mask, dy)]
+    for route in ("bwd", "1"):
+        for a, b in zip(out["0"], out[route], strict=True):
+            assert torch.equal(a, b), route

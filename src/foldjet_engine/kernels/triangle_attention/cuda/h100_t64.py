@@ -28,8 +28,16 @@ _SRC = Path(__file__).with_name("h100_sources")
 
 
 def odd64(length: int) -> bool:
-    """A length served natively by the tail kernels: a multiple of 64, not of 128."""
+    """A length served by the 64-granular kernels: by default a multiple of 64 that is not a multiple of 128; with FJE_T64_ALL=1 every multiple of 64
+    (the all-64 route: the 128-multiples take the t64 front / tail / core kernels too)."""
+    if os.environ.get("FJE_T64_ALL") == "1":
+        return length > 0 and length % 64 == 0
     return length > 0 and length % 64 == 0 and length % 128 != 0
+
+
+def native(piece: str) -> bool:
+    """FJE_T64_FWD / FJE_T64_KV = native: the uniform 64-tile forward core / key-side backward (default: the tail-merged t64 kernels)."""
+    return os.environ.get(f"FJE_T64_{piece}") == "native"
 
 
 def padded_cols(length: int) -> int:
@@ -130,6 +138,22 @@ def front_bias(qkvb, mask, B, L, H, bias_col, scale, pad=True):
 
 
 @functools.lru_cache(maxsize=None)
+def _core_native():
+    """The native-64 bf16 training forward core (``triattn_n64_sm90.cu``): every tile 64 queries x 64 keys, no tail; sbias [B, H, S, Sp]."""
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_h100_core_n64_v1",
+        sources=[str(_SRC / "triattn_n64_sm90.cu")],
+        extra_cuda_cflags=[*_flags()],
+        verbose=True,
+    )
+
+
+def core_fwd():
+    return _core_native() if native("FWD") else _core_bf16()
+
+
+@functools.lru_cache(maxsize=None)
 def _core_bf16(defs: tuple[str, ...] = ()):
     defs = (*defs, *_skipdefs())
     """The bf16 training forward core for any S % 64 == 0 (``triattn_t64_sm90.cu``); sbias [B, H, S, Sp]."""
@@ -172,7 +196,7 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
         x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True
     )
     shp = (B, L, L, hs.H, D)
-    o, lse, _, _ = _core_bf16().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
+    o, lse, _, _ = core_fwd().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
     out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
     return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
@@ -196,7 +220,7 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
     shp = (B, L, L, hs.H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
-    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
+    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, None, None, native("KV"))
     dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)

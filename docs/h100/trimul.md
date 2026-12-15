@@ -415,3 +415,101 @@ default heuristic pick (1.29 PFLOPs = 65 % of the dense e4m3 peak), so the contr
   output); gates in `MIN_L` (D64 512, D384 128, bidirectional D64 2048, bidirectional D384 1024).
 - D512: served (branch `fp8c/if2-d512`, docs/fp8.md "IntelliFold2 D512: TriMul planes"): one direction, L % 128 == 0; K1 = the packed shared-resident `k1ssregtune.cu` built with `F8PLANES` (e4m3 plane store, transposed read for the incoming direction), K3 = `k3reorder.cu` with `K3_CSCALE=2`. Bidirectional D512 is not served.
 - Default route: unchanged (the header code is under `TMN_K1_F8`; sha1 of the outputs against the base tree in `docs/fp8.md`).
+
+### Length-64 round 3: D256 L192, D128 incoming L832 (branch `len64-trimul-rest`, 2026-12-15)
+
+Cliff = t(L) / (L^2 * mean of the neighbours' t / L^2), measured in one process with old and new interleaved (10 rounds, the same
+weights; both sides use the folded K3 weights).
+
+| case | cliff old | cliff new | time new / old (us) |
+|---|---|---|---|
+| D256 L192 | 1.146 | 1.052 | 103.9 / 113.2 |
+| D256 L320 | 1.074 | 1.072 | 253.5 / 253.6 |
+| D128 incoming L832 | 1.054 | 0.999 | 635.0 / 669.4 |
+| bidirectional D128 L832 | 1.068 | 1.057 | 1127.8 / 1147.8 (noise: the changes do not touch this route) |
+
+- D256 L192 leaves the packaged tmn unit for the B200-style port (`D256_ODD64_PORT`, `FOLDJET_ENGINE_TRIMUL_D256_L192_PORT`) with the wave-balanced
+  ring K1 (`h100_b200style_balance.patch_ring`: ring schedule 6 walks the (z group, weight blocks) units of the balanced schedule; output bit-identical
+  to the unbalanced K1 at L192 and L320). Output differs from the packaged unit (different route): accuracy vs fp64 0.00451 (L128 0.00481, L256 0.00465,
+  pytorch 0.00627).
+- D128 incoming L832 (rowpad form): K1 reads the pair transposed and stores the LN_in statistics at the swapped token (`stats_t`, now also outside
+  `TMN_K1_F8` through `TMN_K1_STATS_T`), so the contraction is the NT form. Output bit-identical.
+- K3 weight fold is cached per parameter version (`_capture.param_forms`), not launched per call.
+- Not reached: D256 L320 (1.072: the excess is spread K1 +10 us, contraction +5 us, K3 +4 us; the contraction is at 61 us against a DRAM floor of about 52 us,
+  so an own contraction kernel gains at most about 5 us). Ring balance at L320 / L448 / L704 gives nothing (L704 slower), K3 BN=128 is slower
+  (98.8 vs 80.7 us at L320), a row-split cuBLAS contraction is slower, the K1 tile variants are not better. Bidirectional D128 L832 (1.057): the
+  contraction costs about 80 us over the interpolation (cuBLAS 128-tile edge waste, LT_BIDIR candidates worse), K1 variants not better.
+
+## Training at the 64-multiple lengths (single direction and bidirectional, D320 - D512; 2026-12-15, H100)
+
+Training step (forward + backward, B = 1, p_drop 0.25, bf16 activations / fp32 masters, warm CUDA graph) cliffs were measured for every width. D64, D128,
+D64 with hidden 128, D320 and RF3 are within 1.05 already; D448 (1.08 - 1.13 at L192 / 320 / 448 / 576 / 704), D512 (1.05 - 1.10) and D384 / D256 / bidirectional at
+L320 (1.05 - 1.07) were not. Two causes, both fixed without changing a bit of the outputs:
+
+- Wave quantisation of the training kernels, as for the inference K1 / K3: the TMA-saving K3 (`k3d384_tmasave.cu` D320 / D384 / D448, `k3tmasave.cu` D512), the
+  backward front `k1wb` (D320 / D448) and the D512 fronts `k1sssave.cu` (forward and backward) run balanced builds (`h100_b200style_balance.patch_k3`,
+  `patch_sssave`, `headers(backward=True)`). Switches `FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE=0`, `..._K1_BWD_BALANCE=0`, `..._K1_SAVE_BALANCE=0`.
+- torch.mm's heuristic is poor for the D448 backward GEMMs at odd lengths (64 x 512 tile, N = 448: dxn 2.1x, dt 1.9x slower than the best cuBLASLt index).
+  `h100_b200style_gemm.SELECTION_ODD` holds 33 (width, role, length) entries picked from a sweep of the heuristic indices, only those that are bit-equal to
+  torch.mm and at least 6 % and 8 us faster (`ODD_SELECTION = False` turns them off).
+
+Same-process A/B (old = the unmodified len64-all kernels), step ms, cliff in brackets: D448 L192 1.50 -> 1.20 (1.12 -> 0.90), L320 3.60 -> 2.96 (1.13 -> 0.93),
+L448 6.67 -> 5.89 (1.11 -> 0.98), L576 10.97 -> 9.70, L704 17.12 -> 14.58 (1.11 -> 0.96). Remaining cliffs above 1.05 (D512 L320 1.06, bidirectional D512 L320 /
+L448 / L704 1.06 / 1.07 / 1.06) come from the legacy 384 / 768 path (`h100_wide_training`), which is faster than the port and is the neighbour in the metric.
+D448's backward is run-to-run nondeterministic (atomic column sums of the aux unit, 7 of 12 tensors differ by a few bf16 ulps between two runs of the
+plain schedule); the A/B and `test_balanced_training_matches_the_plain_schedule` compare y and dx bit-exactly except for D448's dx and every parameter
+gradient within 2^-7 of the maximum.
+
+### Training at the 64-multiple lengths, second round (2026-12-15)
+
+Same-process A/B on the cells whose cliff stayed above 1.05 (old = the round-one kernels, i.e. `ODD2_SELECTION` / `BMM_SELECTION` off; step = forward + backward,
+B = 1, p_drop 0.25, bf16 / fp32 masters, warm CUDA graph, min of 5 round medians; the neighbours L - 64 / L + 64 are the 128-multiples, L = 384 / 768 on the legacy
+`h100_wide_training` path, unchanged). Two changes, both bit-identical in y, dx and every parameter gradient (`test_balanced_training_matches_the_plain_schedule`):
+
+- `h100_b200style_gemm.SELECTION_ODD2`: 18 more cuBLASLt heuristic indices for the backward GEMMs (>= 2 % and >= 4 us over torch.mm, bit-equal).
+- `h100_b200style_gemm.SELECTION_BMM`: the plane contraction (forward and backward bmm, [P, L, L] x [P, L, L], P = 256 / 384 / 512) through a cuBLASLt index per
+  (L, P, a transposed, b transposed) instead of torch.bmm's pick (20 entries at L 320 / 448 / 576 / 704, 2-8 % per call, bit-equal; torch.bmm takes 224 x 64 tiles at
+  L448). Training only (`_contract(..., sel=save)`, `_contract_bwd_sel`); inference keeps its route.
+
+| cell | L | step old / new (ms) | cliff old -> new | pytorch (ms) |
+|---|---|---|---|---|
+| bidirectional D512 | 448 | 10.86 / 10.76 | 1.070 -> 1.061 | 40.8 |
+| bidirectional D512 | 704 | 27.11 / 27.08 | 1.057 -> 1.056 | 168.4 |
+| bidirectional D256 | 320 / 448 / 704 | 2.106 / 3.786 / 9.423 -> 2.099 / 3.758 / 9.314 | 1.052 / 1.034 / 1.028 -> 1.048 / 1.026 / 1.016 | 9.6 / 19.8 / 78.2 |
+| bidirectional D384 | 320 / 448 / 704 | 3.568 / 6.734 / 16.97 -> 3.543 / 6.670 / 16.75 | 1.051 / 1.042 / 1.029 -> 1.044 / 1.032 / 1.015 | 14.6 / 30.0 / 121.5 |
+| single D512 | 448 / 704 | 6.320 / 15.77 -> 6.317 / 15.66 | 1.050 / 1.046 -> 1.049 / 1.039 | 29.6 / 140.4 |
+
+Cliffs still above 1.05 (run-to-run spread of the metric about +-0.01): bidirectional D512 L320 1.055-1.064, L448 1.061, L704 1.056; single D512 L320 1.060-1.064;
+single D384 L320 1.050-1.051. They are not wave or tile problems: the port's cost per pair token is flat (D512 single L320 / 448 / 512: 32.8 / 31.4 / 31.5 ns) and the
+legacy L384 / L768 neighbour is 12-15 % cheaper per token (27.9 ns), so a 64-multiple at the port's efficiency lands at 1.05-1.065 whatever the schedule.
+Measured and dropped: a side stream for the independent backward GEMMs (dwp beside dt / output-LN backward / contraction backward, dw beside dxn / input-LN backward):
+0.1-0.5 % (the persistent K1 / GEMM kernels leave no resources for co-residency), +3 % at bidirectional D384 L448; the next tile's input load of
+`k1sssave` overlapped with the last weight block (per-slice barriers): 0.0 %; backward front configurations (private store, three stages, wait depth 2): 1.5-8 % slower.
+The D512 backward front runs at about 51 % of its tensor floor (563 us of 290 us at single D512 L320), the forward front at 65 %: the epilogue is serialised with the
+mainloop of both consumer warpgroups (same weight stream), the remaining gap is a ping-pong redesign of `k1sssave.cu`, not done.
+
+### Training at the 64-multiple lengths, third round: a native 64-token D512 front (2026-12-15)
+
+`k1sssave_t64.cu` (`h100_b200style_ss_t64.py`) is a second implementation of the D512 training fronts (forward `k1sssave`, backward `k1sssavewb`) with the tile as 64 tokens by
+design, no tail handling: one CTA owns one 64-token tile (the normalised input resident, 64 KB), the two consumer warpgroups take alternate 128-row weight blocks of the tile
+(warpgroup w: blocks w, w + 2, ...), each with its own weight ring (4 stages of 16 KB), so one warpgroup's epilogue overlaps the other's mainloop. Every output element is
+accumulated by the same MMAs in the same order as the 128-token front: y, dx and every parameter gradient are bit-identical (`test_native_64_token_fronts_match_the_128_token_fronts`).
+Route: `FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64` = `bwd` (default: backward front native, forward front the 128-token kernel), `1` (both native), `0` (neither).
+
+Measured in one process (step = forward + backward, B = 1, warm CUDA graph, min of 5 round medians; old = both fronts the 128-token kernels, new = both native, `T64_CLUSTER` off):
+
+| | L320 uni fwd / bwd front (us) | L448 | L512 | L704 | L960 |
+|---|---|---|---|---|---|
+| 128-token | 432 / 561 | 810 / 1096 | 1044 / 1429 | 2061 / 2699 | 3131 / 5224 |
+| native 64 | 448 / 546 | 832 / 1022 | 1080 / 1343 | 2058 / 2541 | 3183 / 4899 |
+
+The backward front is 3-8 % faster at every length from L256 up; the forward front is 0-4 % slower (the per-tile LayerNorm and the input load are not overlapped and there are twice as
+many tiles). Whole step new / old over L64..L960 stays within 0.99-1.01 (L64 1.05-1.07); the cliff column does not move (uni D512 L320 1.066 -> 1.067, L448 1.062 -> 1.052, bidirectional
+L320 1.068 -> 1.076, L448 1.061 -> 1.057, L704 1.051 -> 1.063): the legacy L384 / L768 neighbours stay cheaper per token, so the target <= 1.05 is not reached by the fronts alone.
+
+Findings that decided the design (uni D512 L320, fronts fwd / bwd, microseconds):
+- weight ring depth per warpgroup: 2 stages 757 / 848, 3 stages 535 / 621, 4 stages 444 / 542 (the stream is latency bound; smem allows at most 4 per ring);
+- a cluster of two CTAs sharing one multicast weight stream (`T64_CLUSTER=1`, two different tiles) is 2x slower (848 / 1044 at 3 stages against 535 / 621 without): the pair
+  runs in lockstep and the remote release of every slot adds a round trip;
+- the earlier in-warpgroup variant (two accumulator sets, the next block's first MMAs issued before the epilogue) is rejected by ptxas ("wgmma.mma_async instructions are serialized
+  due to non wgmma instructions reading accumulator registers"), so it cannot overlap anything.
