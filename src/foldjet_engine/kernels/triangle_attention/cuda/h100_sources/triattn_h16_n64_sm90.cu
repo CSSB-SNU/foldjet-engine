@@ -18,7 +18,7 @@
 using namespace sm90;
 
 #ifndef N64_NKV
-#define N64_NKV 6         // K | V | ones stages per consumer warpgroup (one per (tile, row))
+#define N64_NKV 3         // K | V | ones stages per consumer warpgroup (one per key block: the three rows of the block)
 #endif
 #ifndef N64_NB
 #define N64_NB 3          // bias ring stages (one per key block)
@@ -54,11 +54,11 @@ namespace {
 constexpr int D = 32, T = 64, RW = N64_RW, CW = 2, NKV = N64_NKV, NB = N64_NB;
 constexpr int QT = T * D;                                  // Q tile [64 q][32], 64B swizzle (4 KiB)
 constexpr int KVT = T * D;                                 // K or V tile [64 k][32] (4 KiB)
-constexpr int STG = 3 * KVT;                               // a stage: K, V, ones
+constexpr int STB = 7 * KVT * 2;                            // a stage in bytes: K of the 3 rows, V of the 3 rows, one ones block
 constexpr int BT = T * T;                                  // bias tile fp16 [64 q][64 k], 128B swizzle (8 KiB)
 constexpr int THREADS = 128 * (CW + 1);
 constexpr int NBAR = 2 + 2 * CW * NKV + 2 * NB;
-constexpr int SMEM = 1024 + (NB * BT + CW * RW * QT + CW * NKV * STG) * 2 + 8 * NBAR + 64;
+constexpr int SMEM = 1024 + (NB * BT + CW * RW * QT + 0) * 2 + CW * NKV * STB + 8 * NBAR + 64;
 static_assert(SMEM <= 232448, "one CTA per SM");
 static_assert(RW == 3, "RW: the three-stage pipeline needs three rows");
 
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
   // shared layout: bias ring [NB][BT] | Q [CW * RW][QT] | K | V | ones rings [CW][NKV][STG] | barriers
-  const uint32_t sB = sa(smb), sQ = sB + NB * BT * 2, sKV = sQ + CW * RW * QT * 2, bar0 = sKV + CW * NKV * STG * 2;
+  const uint32_t sB = sa(smb), sQ = sB + NB * BT * 2, sKV = sQ + CW * RW * QT * 2, bar0 = sKV + CW * NKV * STB;
   const uint32_t qf = bar0, qe = bar0 + 8;
   auto kvf = [&](int w, int s) { return bar0 + 16 + 8 * (w * NKV + s); };
   auto kve = [&](int w, int s) { return bar0 + 16 + 8 * (CW * NKV + w * NKV + s); };      // count 4: the stage's MMAs retired in the warpgroup's 4 warps
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   for (int i = tid; i < CW * NKV * KVT / 2; i += THREADS) {     // the ones blocks: fp16 pairs (1, 1)
     const int s = i / (KVT / 2), e = i % (KVT / 2);
-    reinterpret_cast<uint32_t*>(smb + (sKV - sB) + (s * STG + 2 * KVT) * 2)[e] = 0x3C003C00u;
+    reinterpret_cast<uint32_t*>(smb + (sKV - sB) + s * STB + 6 * KVT * 2)[e] = 0x3C003C00u;
   }
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sB));
@@ -218,17 +218,19 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
           expect_tx(bfu(bs), BT * 2);
           load_2d(&bmap, sB + bs * BT * 2, bfu(bs), j * T, (b * H + h) * S + qb * T);
           if (++bs == NB) { bs = 0; bph ^= 1; }
-          for (int r = 0; r < RW; ++r)
 #pragma unroll
-            for (int w = 0; w < CW; ++w) {
-              const int st = pa[w] % NKV, ph = (pa[w] / NKV) & 1;
-              wait(kve(w, st), ph ^ 1);
-              expect_tx(kvf(w, st), N24 ? (K16 ? KVT * 2 : KVT * 2 + KVT) : 2 * KVT * 2);
+          for (int w = 0; w < CW; ++w) {
+            const int st = pa[w] % NKV, ph = (pa[w] / NKV) & 1;
+            wait(kve(w, st), ph ^ 1);
+            expect_tx(kvf(w, st), RW * (N24 ? (K16 ? KVT * 2 : KVT * 2 + KVT) : 2 * KVT * 2));
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
               const int rw = row0(b, RT * g + RW * w + r) + j * T;
-              load_head(&kmap, sKV + (w * NKV + st) * STG * 2, kvf(w, st), h, rw);
-              load_head(&vmap, sKV + ((w * NKV + st) * STG + KVT) * 2, kvf(w, st), h, rw);
-              ++pa[w];
+              load_head(&kmap, sKV + (w * NKV + st) * STB + r * KVT * 2, kvf(w, st), h, rw);
+              load_head(&vmap, sKV + (w * NKV + st) * STB + (RW + r) * KVT * 2, kvf(w, st), h, rw);
             }
+            ++pa[w];
+          }
         }
       }
       if (SCHED) {
@@ -241,17 +243,19 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
   }
 
   reg_alloc<232>();
-  const int w = wg - 1, T4 = tid - 128 * wg, wi = T4 >> 5, g8 = lane >> 2, t4 = lane & 3;
+  const int w = __shfl_sync(0xffffffffu, wg, 0) - 1, T4 = tid - 128 * wg, wi = T4 >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   const uint32_t blane = sB + lrow * 128;
-  const uint32_t sKVw = sKV + w * NKV * STG * 2;
+  const uint32_t sKVw = sKV + w * NKV * STB;
   const uint64_t kd0 = K16 ? gdesc(sKVw, 16, 256, SW32) : desc_k64(sKVw);
-  const uint64_t vd0 = N24 ? gdesc(sKVw + KVT * 2, KVT * 2, 256, SW32) : desc_mn64(sKVw + KVT * 2, KVT * 2);
+  auto vdesc = [&](int r) { return N24 ? gdesc(sKVw + (RW + r) * KVT * 2, (RW - r) * KVT * 2, 256, SW32) : desc_mn64(sKVw + (RW + r) * KVT * 2, (RW - r) * KVT * 2); };   // V of row r; the stage's one ones block follows the three V blocks
   const uint64_t qd0 = desc_k64(sQ + w * RW * QT * 2);
   const uint32_t scl2 = hdup(scl);
   int bs = 0, bph = 0;
-  uint32_t ga = 0, xa = 0;            // absolute stage cursors: the next QK^T's stage, the oldest unreleased stage, the task's first stage
-  float o[RW][OW], m[RW][2];
+  int gst = 0, gph = 0, pst = 0, xst = 0;   // block stage cursors: the stage (and phase) of the next QK^T, of the next PV, the oldest unreleased stage
+  float o[RW][OW];
+  uint32_t nmr[RW][2], thr[RW][2];                  // per row half: -offset and (offset + TAU) / scale, fp16 pairs (see X)
+  const float rscl = 1.f / scl;
   uint32_t sc[RW][16];                              // per row: the scores of 64 keys (fp16 pairs), then its probabilities (the PV's A fragments)
   // the QK^T of the sub-step (row r, the current key block): bias fragments -> sc[r] (the accumulator's initial value), S += Q_r K^T issued
   auto G = [&](int r) {
@@ -271,31 +275,34 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
       if (lane == 0) arrive(bem(bs));
       if (++bs == NB) { bs = 0; bph ^= 1; }
     }
-    const uint32_t st = ga % NKV;
-    wait(kvf(w, st), (ga / NKV) & 1);
+    const int st = gst;
+    if (r == 0) wait(kvf(w, st), gph);
     wg_fence();
-    mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2), desc_off(kd0, st * STG * 2));
-    if (DH == D) mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2 + 32), desc_off(kd0, st * STG * 2 + 32));
+    mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2), desc_off(kd0, st * STB + r * KVT * 2));
+    if (DH == D) mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2 + 32), desc_off(kd0, st * STB + r * KVT * 2 + 32));
     wg_commit();
-    ++ga;
+    if (r == RW - 1 && ++gst == NKV) { gst = 0; gph ^= 1; }
   };
   auto PV = [&](int r, bool fence) {
-    const uint32_t st = xa % NKV;
+    const int st = pst;
     if (fence) wg_fence();
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
       const uint32_t a[4] = {sc[r][4 * kk], sc[r][4 * kk + 1], sc[r][4 * kk + 2], sc[r][4 * kk + 3]};
-      if constexpr (N24) mma_h16_n24(o[r], a, desc_off(vd0, st * STG * 2 + kk * 512));
-      else mma_h16_n40(o[r], a, desc_off(vd0, st * STG * 2 + kk * 1024));
+      if constexpr (N24) mma_h16_n24(o[r], a, desc_off(vdesc(r), st * STB + kk * 512));
+      else mma_h16_n40(o[r], a, desc_off(vdesc(r), st * STB + kk * 1024));
     }
     wg_commit();
+    if (r == RW - 1 && ++pst == NKV) pst = 0;
   };
   auto release = [&]() {
     __syncwarp();
-    if (lane == 0) arrive(kve(w, xa % NKV));
-    ++xa;
+    if (lane == 0) arrive(kve(w, xst));
+    if (++xst == NKV) xst = 0;
   };
-  // row r's scores -> probabilities in place: the offset is raised (o and l rescaled) when a lane of the warp sees a logit past it + TAU
+  // row r's scores -> probabilities in place.  The row's offset m is kept as nm = -m (fp16 pair, what the exponentials add) and a threshold th = (m + TAU) /
+  // scale (fp16 pair): the lanes' own maxima are compared in fp16 against th (one setp.f16x2 per row half), no float work on the common path; the offset is
+  // raised (o and l rescaled) when a lane of the warp sees a logit past it.  A row without a finite logit yet has th = -inf, nm = 0.
   auto X = [&](int r) {
     auto& s = sc[r];
     uint32_t t0, t1;
@@ -309,29 +316,26 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
         for (int i = 0; i < n; ++i) { a[i] = hmax2(a[i], a[i + n]); b2[i] = hmax2(b2[i], b2[i + n]); }
       t0 = a[0]; t1 = b2[0];
     }
-    const float p0 = fmaxf(hlo(t0), hhi(t0)) * scl, p1 = fmaxf(hlo(t1), hhi(t1)) * scl;
-    float f0 = 1.f, f1 = 1.f;
-    if (__any_sync(0xffffffffu, !(m[r][0] > -INFINITY) | !(m[r][1] > -INFINITY) | (p0 > m[r][0] + TA_TAU) | (p1 > m[r][1] + TA_TAU))) {
+    uint32_t over;
+    asm("{\n.reg .pred p, q, r, s;\nsetp.gt.f16x2 p|q, %1, %3;\nsetp.gt.f16x2 r|s, %2, %4;\nor.pred p, p, q;\nor.pred r, r, s;\nor.pred p, p, r;\nselp.u32 %0, 1, 0, p;\n}\n"
+        : "=r"(over) : "r"(t0), "r"(t1), "r"(thr[r][0]), "r"(thr[r][1]));
+    if (__any_sync(0xffffffffu, over != 0u)) {
+      const float c0 = thr[r][0] == 0xFC00FC00u ? -INFINITY : -hlo(nmr[r][0]), c1 = thr[r][1] == 0xFC00FC00u ? -INFINITY : -hlo(nmr[r][1]);
       float m0 = fmaxf(hlo(t0), hhi(t0)), m1 = fmaxf(hlo(t1), hhi(t1));
       m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1)); m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
       m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2)); m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
       m0 *= scl; m1 *= scl;
-      const bool u0 = m0 > m[r][0] + TA_TAU, u1 = m1 > m[r][1] + TA_TAU;
+      const bool u0 = m0 > c0 + TA_TAU, u1 = m1 > c1 + TA_TAU;
       if (__any_sync(0xffffffffu, u0 | u1)) {
-        const float n0 = u0 ? hround(m0) : m[r][0], n1 = u1 ? hround(m1) : m[r][1];
-        f0 = u0 ? ex2f(m[r][0] - n0) : 1.f; f1 = u1 ? ex2f(m[r][1] - n1) : 1.f;
-#if !N64_RESC
+        const float n0 = u0 ? hround(m0) : c0, n1 = u1 ? hround(m1) : c1;
+        const float f0 = u0 ? ex2f(c0 - n0) : 1.f, f1 = u1 ? ex2f(c1 - n1) : 1.f;     // 2^(-inf) = 0 scales an empty sum
 #pragma unroll
         for (int i = 0; i < OW / 4; ++i) { o[r][4 * i] *= f0; o[r][4 * i + 1] *= f0; o[r][4 * i + 2] *= f1; o[r][4 * i + 3] *= f1; }
-#endif
-        m[r][0] = n0; m[r][1] = n1;
+        if (u0) { nmr[r][0] = hdup(-n0); thr[r][0] = hdup((n0 + TA_TAU) * rscl); }
+        if (u1) { nmr[r][1] = hdup(-n1); thr[r][1] = hdup((n1 + TA_TAU) * rscl); }
       }
     }
-#if N64_RESC
-#pragma unroll
-    for (int i = 0; i < OW / 4; ++i) { o[r][4 * i] *= f0; o[r][4 * i + 1] *= f0; o[r][4 * i + 2] *= f1; o[r][4 * i + 3] *= f1; }
-#endif
-    const uint32_t nm0 = hdup(m[r][0] > -INFINITY ? -m[r][0] : 0.f), nm1 = hdup(m[r][1] > -INFINITY ? -m[r][1] : 0.f);
+    const uint32_t nm0 = nmr[r][0], nm1 = nmr[r][1];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       s[2 * i] = hexp<NP>(hfma2(s[2 * i], scl2, nm0), i);
@@ -352,7 +356,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
     wg_wait<0>();
     if constexpr (!last) fence_regs(sc[rn]);
     fence_regs(o[0]); fence_regs(o[1]); fence_regs(o[2]);
-    release();
+    if constexpr (rp == RW - 1) release();
     if constexpr (last) {
       PV(r, true);
       wg_wait<0>();
@@ -371,12 +375,11 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
     int b, h, qb, g; decode(t, b, h, qb, g);
     const int nk = *nkslot;
     // the Q tiles are read from shared by the wgmma: they are released (all consumers' qe arrivals) once the task's last QK^T has retired
-    ga = xa;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
 #pragma unroll
       for (int i = 0; i < OW; ++i) o[r][i] = 0.f;
-      m[r][0] = m[r][1] = -INFINITY;
+      nmr[r][0] = nmr[r][1] = 0u; thr[r][0] = thr[r][1] = 0xFC00FC00u;
     }
     G(0);
     wg_wait<0>();
@@ -416,8 +419,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64_sm90(
       const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
       if (LSE != nullptr && t4 == 0) {
         float* lp = LSE + ((size_t)(b * N + n) * H + h) * S + q0;
-        lp[0] = (m[r][0] > -INFINITY ? m[r][0] : 0.f) + __log2f(l0);
-        lp[8] = (m[r][1] > -INFINITY ? m[r][1] : 0.f) + __log2f(l1);
+        lp[0] = -hlo(nmr[r][0]) + __log2f(l0);
+        lp[8] = -hlo(nmr[r][1]) + __log2f(l1);
       }
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
