@@ -5,7 +5,8 @@ weight blocks (K1) / column blocks (K3). The outputs are bit-identical to the pl
 import pytest
 import torch
 
-from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style, h100_b200style_balance as B, h100_b200style_direct, h100_b200style_ss_regtune
+from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style, h100_b200style_direct, h100_b200style_ss_regtune
+from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_balance as B
 from foldjet_engine.modules import BidirectionalTriangleMultiplication, TriangleMultiplication
 
 pytestmark = [pytest.mark.gpu, pytest.mark.h100]
