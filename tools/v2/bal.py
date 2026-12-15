@@ -19,7 +19,7 @@ out = open(sys.argv[1], "a")
 
 def setflag(v):
     for m, a in mods:
-        setattr(m, a, v)
+        setattr(m, a, eval(os.environ.get("BAL_ON" if v else "BAL_OFF", str(v))))   # non-boolean switches: BAL_ON / BAL_OFF
 
 
 for spec in sys.argv[2:]:

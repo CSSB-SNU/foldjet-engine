@@ -236,11 +236,6 @@ def _hidden_ne_width(module, pair) -> bool:
     return hasattr(module, "outgoing") and (pair.shape[-1], module.d_hidden) in HIDDEN_NE_WIDTH
 
 
-#: D256 lengths below 256 that take the port (token-flat K1 / K3) although the packaged K1 / K3 serve the other short lengths: L192 (the odd
-#: 64-multiple; 288 tiles of the packaged K1 / K3 are 2.18 waves on 132 SMs; port 0.106 ms vs packaged 0.112 ms, cliff 1.124 -> 1.06)
-PORT_D256_LENGTHS = (192,)
-
-
 def _legacy_native_faster(module, pair, inference):
     n, d = pair.shape[1], pair.shape[-1]
     if getattr(module, "d_hidden", d) != d:
@@ -251,7 +246,7 @@ def _legacy_native_faster(module, pair, inference):
             # K1 / K3 at L1536-2560 (record trimul_h100_bigl_20261030.md); D256 2-5 % faster at L256-2048 once its contraction takes the
             # measured cuBLASLt configurations (record trimul_h100_d256_20261031.md); below L256 D256 keeps the packaged K1 / K3 (the
             # port's extra fold launch: L128 0.89 / 1.01x Anthropic with / without a mask vs 0.83 / 0.92x)
-            return d == 256 and n < 256 and n not in PORT_D256_LENGTHS
+            return d == 256 and n < 256
         return (d, n) in _LEGACY_BIDIR_INFERENCE_CELLS
     return n in (384, 768) and d in _LEGACY_TRAINING_WIDTHS
 
@@ -718,7 +713,7 @@ def _update_inference_one(module, pair, mask, *, bidirectional, out=None):
 #: One-direction D64 / D128 inference from these lengths on takes the port's any-L form (K1 + LN statistics, folded K3 with two
 #: residual / output tiles per warpgroup): D128 0.5-1 % faster than the packaged K1 / K3 at L768-1536, 4-7 % at L2048; D64 2-2.5 %
 #: at L1000-2048 (record trimul_h100_vs_anthropic_15pct_20261030.md); the packaged path stays faster below.
-ROWPAD_FROM = {64: int(os.environ.get("FJ_TM_ROWPAD_FROM64", "1000")), 128: int(os.environ.get("FJ_TM_ROWPAD_FROM128", "768"))}
+ROWPAD_FROM = {64: 1000, 128: 768}
 
 
 def _rowpad_small(module, pair, mask, bidirectional):

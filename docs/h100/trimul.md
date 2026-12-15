@@ -345,7 +345,8 @@ neighbouring 128-multiples): D384 L192 1.18 -> 1.03, D448 1.20 -> 1.05, D320 1.1
 
 D256 and the narrow widths at L % 128 == 64 (2026-12-15, H100):
 
-- D256 L192, one sample, one direction, runs the port (`PORT_D256_LENGTHS`): 0.106 ms vs 0.112 on the packaged K1 / K3, cliff 1.12 -> 1.06.
+- D256 L192 stays on the packaged K1 / K3 (cliff 1.12): routing it to the port gained only 1.5-2 % in a same-process A/B (0.1122 -> 0.1106 ms)
+  and changes the output bits.
 - A balanced schedule for the ring-schedule K1 of D256 was built and dropped: outputs bit-identical, no gain (K1 kernel time L320 105 vs 103 us
   plain, L640 364 vs 345).
 - cuBLASLt entries at (832, incoming, 128 planes) and (704, incoming, 128 planes): 0.95 / 0.97 of the previous pick in the module replay,
