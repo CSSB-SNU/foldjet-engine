@@ -151,7 +151,7 @@ def t64_applies(rows: int, save: bool, n: int) -> str:
         return "r64" if n == 2 and rows >= R64_MIN_ROWS else ""
     if T64 == "t64":
         return "t64"
-    return "r64" if n == 2 else "c64"   # T64 in ("r64", "c64", True): the resident-weight native build of this width
+    return "r64" if n == 2 else "c64"  # T64 in ("r64", "c64", True): the resident-weight native build of this width
 
 
 def tail_applies(rows: int, sms: int, ctas: int, save: bool) -> bool:
