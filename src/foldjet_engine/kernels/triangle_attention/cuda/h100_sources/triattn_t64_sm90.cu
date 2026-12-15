@@ -81,10 +81,10 @@ using namespace sm90;
 #endif
 namespace {
 #ifndef T64_SKIPK
-#define T64_SKIPK 1       // the 64-key tail tile: exponentials / PV of its live half only
+#define T64_SKIPK 0       // the 64-key tail tile: 1 = exponentials / PV of its live half only (measured 1-9 % slower than computing the dead half, whose bias is -inf: p = 0, bit-identical)
 #endif
 #ifndef T64_SKIPQ
-#define T64_SKIPQ 1       // a warpgroup of the tail query tile with every query past S: bookkeeping only
+#define T64_SKIPQ 0       // a warpgroup of the tail query tile with every query past S: 1 = bookkeeping only (measured 0-5 % slower than running it on the rows past S, which are never stored)
 #endif
 constexpr int D = 32, BM = 128, BN = 128, R = 2, NKV = TA_NKV, NB = TA_NB;
 constexpr int QT = BM * D;                                 // Q tile [128 q][32], 64B swizzle (8 KiB)
@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     fence_proxy_async();
     __syncwarp();
     if (lane == 0) arrive(qe);
-    qv0 = qt * BM + qrow + g8 < S; qv1 = qt * BM + qrow + g8 + 8 < S;
+    qv0 = qv1 = qt * BM + qrow < S;            // (this warp's 16 query rows are past S: warp-uniform, S % 16 == 0)
     if (T64_SKIPQ && qt * BM + 64 * w >= S) {
       // this warpgroup's 64 queries of the tail query tile are all past S: no scores, no probabilities, no output -- only the rings'
       // bookkeeping (the barriers count every consumer warp)
@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
           const int n = min(g * R + r, N - 1);
 #pragma unroll
           for (int half = 0; half < 2; ++half)
-            gpre[r][half] = (qt * BM + qrow + g8 + 8 * half < S) ? __ldg(reinterpret_cast<const uint4*>(GATE + ((size_t)row0(b, n) + qt * BM + qrow + g8 + 8 * half) * ldg + h * D + 8 * t4)) : make_uint4(0, 0, 0, 0);
+            gpre[r][half] = qv0 ? __ldg(reinterpret_cast<const uint4*>(GATE + ((size_t)row0(b, n) + qt * BM + qrow + g8 + 8 * half) * ldg + h * D + 8 * t4)) : make_uint4(0, 0, 0, 0);
         }
       }
       step(j, 1);
@@ -499,17 +499,17 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     // ---- epilogue: O_r / l_r -> bf16 -> out (a quad transposes its 4 x 4 words so each lane stores 16 contiguous bytes); LSE
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      const int n = g * R + r;
-      if (n >= N) continue;                      // a padding row: computed on row N - 1, not stored
+      const int n = g * R + r + (qv0 ? 0 : (1 << 30));
+      if (n >= N) continue;                      // a padding row (computed on row N - 1), or the rows past S of the tail query tile: not stored
       const float l0 = o[r][16], l1 = o[r][18];  // accumulator columns 32..39 = P 1: the row sums
-      bad |= (qv0 && (!(l0 > 0.f) || !(l0 < 3.0e38f))) || (qv1 && (!(l1 > 0.f) || !(l1 < 3.0e38f)));
-      ovf |= (qv0 && !(l0 < 3.0e38f)) || (qv1 && !(l1 < 3.0e38f));
+      bad |= !(l0 > 0.f) || !(l0 < 3.0e38f) || !(l1 > 0.f) || !(l1 < 3.0e38f);
+      ovf |= !(l0 < 3.0e38f) || !(l1 < 3.0e38f);
       const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;  // a fully masked row: 0, not NaN
       const int q0 = qt * BM + qrow + g8;
       if (LSE != nullptr && t4 == 0) {   // (len64: stores of rows past S dropped)
         float* lp = LSE + ((size_t)(b * N + n) * H + h) * S + q0;
-        if (qv0) lp[0] = (m[r][0] > -INFINITY ? m[r][0] : 0.f) + __log2f(l0);
-        if (qv1) lp[8] = (m[r][1] > -INFINITY ? m[r][1] : 0.f) + __log2f(l1);
+        lp[0] = (m[r][0] > -INFINITY ? m[r][0] : 0.f) + __log2f(l0);
+        lp[8] = (m[r][1] > -INFINITY ? m[r][1] : 0.f) + __log2f(l1);
       }
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
@@ -529,7 +529,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
           for (int i = 0; i < 4; ++i) if (didx == i) outw[i] = recv;
         }
         const size_t orow = (size_t)row0(b, n) + q0 + 8 * half;
-        if (OUT != nullptr && (half ? qv1 : qv0)) *reinterpret_cast<uint4*>(OUT + orow * (H * D) + h * D + 8 * t4) = make_uint4(outw[0], outw[1], outw[2], outw[3]);
+        if (OUT != nullptr) *reinterpret_cast<uint4*>(OUT + orow * (H * D) + h * D + 8 * t4) = make_uint4(outw[0], outw[1], outw[2], outw[3]);
         if (GATE != nullptr) {
           const uint4 gv = gpre[r][half];
           const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
@@ -539,7 +539,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
             const float2 gg = bf2f(gw[i]), oo = bf2f(outw[i]);
             uw[i] = pack2(oo.x / (1.f + __expf(-gg.x)), oo.y / (1.f + __expf(-gg.y)));
           }
-          if (half ? qv1 : qv0) *reinterpret_cast<uint4*>(U + orow * (H * D) + h * D + 8 * t4) = make_uint4(uw[0], uw[1], uw[2], uw[3]);
+          *reinterpret_cast<uint4*>(U + orow * (H * D) + h * D + 8 * t4) = make_uint4(uw[0], uw[1], uw[2], uw[3]);
         }
       }
     }

@@ -461,7 +461,7 @@ def _output_kernel(d, h, cfg, save=False, bal=False):
     return _output_kernel_standard(d, h, cfg)
 
 
-def _contract(ab, d, direction, out=None, table=None):
+def _contract(ab, d, direction, out=None, table=None, sel=False):
     """B200's contraction (``b200_infer._contract``) for both directions; one direction through ``_h100_bmm.contract`` (the measured
     cuBLASLt configuration where ``table``, default ``LT_CONFIGS``, lists one). ``d``: the hidden width of one direction
     (``_per_direction``)."""
@@ -469,24 +469,72 @@ def _contract(ab, d, direction, out=None, table=None):
 
     if _h100_fp8.CONFIG is not None and out is None and direction != 0:  # experimental opt-in FP8 planes; unset = the bf16 route
         return _h100_fp8.contract(ab, d, direction, lambda planes, hd, dr: _contract_bf16(planes, hd, dr, table=table))
-    return _contract_bf16(ab, d, direction, out, table)
+    return _contract_bf16(ab, d, direction, out, table, sel)
 
 
-def _contract_bf16(ab, d, direction, out=None, table=None):
+def _bmm_sel(a, b, out):
+    """The training contraction's bmm: the measured cuBLASLt index of ``h100_b200style_gemm.SELECTION_BMM`` where it lists one, else B200's ``_bmm``."""
+    from . import h100_b200style_gemm as G
+    from .b200_infer import _bmm
+
+    return out if G.bmm(a, b, out) else _bmm(a, b, out=out)
+
+
+def _contract_bwd_sel(planes, dt, d, direction):
+    """``b200_train._contract_bwd`` with the plan's bmm selection (``_bmm_sel``); the same products into the same slices."""
+    from .b200_infer import _fold as f
+
+    n = planes.shape[-1]
+    samples = planes.numel() // (planes.shape[0] * n * n)
+    dpl = torch.empty((planes.shape[0] * samples, n, n), dtype=planes.dtype, device=planes.device)
+    h, h2, h3 = d * samples, 2 * d * samples, 3 * d * samples
+    if direction == 0:
+        a_o, a_i, b_o, b_i = f(planes[:d]), f(planes[d : 2 * d]), f(planes[2 * d : 3 * d]), f(planes[3 * d :])
+        dt_o, dt_i = f(dt[:d]), f(dt[d:])
+        _bmm_sel(dt_o, b_o, dpl[:h])
+        _bmm_sel(dt_o.transpose(1, 2), a_o, dpl[h2:h3])
+        _bmm_sel(b_i, dt_i.transpose(1, 2), dpl[h:h2])
+        _bmm_sel(a_i, dt_i, dpl[h3:])
+    elif direction == 1:
+        _bmm_sel(f(dt), f(planes[d:]), dpl[:h])
+        _bmm_sel(f(dt).transpose(1, 2), f(planes[:d]), dpl[h:])
+    else:
+        _bmm_sel(f(planes[d:]), f(dt).transpose(1, 2), dpl[:h])
+        _bmm_sel(f(planes[:d]), f(dt), dpl[h:])
+    return dpl.view(planes.shape)
+
+
+def _contract_bf16(ab, d, direction, out=None, table=None, sel=False):
     from .b200_infer import _contract as contract, _fold
 
     if direction == 0:
         assert out is None
+        if sel:   # ``b200_infer._contract``'s two bmm, the plan's selection in front of B200's
+            n = ab.shape[-1]
+            samples = ab.numel() // (ab.shape[0] * n * n)
+            t = ab.new_empty((2 * d * samples, n, n))
+            pl = lambda a0, a1: _fold(ab[a0:a1])
+            _bmm_sel(pl(0, d), pl(2 * d, 3 * d).transpose(1, 2), t[: d * samples])
+            _bmm_sel(pl(d, 2 * d).transpose(1, 2), pl(3 * d, 4 * d), t[d * samples :])
+            return t.view(2 * d, *ab.shape[1:])
         return contract(ab, d, direction)
     from ._h100_bmm import contract as lt_contract
 
     n = ab.shape[-1]
     samples = ab.numel() // (ab.shape[0] * n * n)
     t = ab.new_empty((d * samples, n, n)) if out is None else out.view(d * samples, n, n)
+    from ._h100_bmm import LT_CONFIGS
+
+    def _sel_bmm(a, b, o):   # the table of h100_b200style_gemm, behind the measured LT_CONFIGS entries of the one-direction route
+        from . import h100_b200style_gemm as G
+
+        return (table is not None or (n, a.stride(1) == 1, a.shape[0]) not in LT_CONFIGS) and G.bmm(a, b, o)
+
     left, right = _fold(ab[:d]), _fold(ab[d : 2 * d])
     if direction == 1:
-        lt_contract(left, right.transpose(1, 2), t, table=table)
-    else:
+        if not (sel and _sel_bmm(left, right.transpose(1, 2), t)):
+            lt_contract(left, right.transpose(1, 2), t, table=table)
+    elif not (sel and _sel_bmm(left.transpose(1, 2), right, t)):
         lt_contract(left.transpose(1, 2), right, t, table=table)
     return t.view(d, *ab.shape[1:])
 
@@ -708,7 +756,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     from .h100_b200style_k3gate import contract_out
 
                     tout = contract_out(ab, h, rows, n)
-                tri = _contract(ab, _per_direction(h, direction), direction, out=tout)
+                tri = _contract(ab, _per_direction(h, direction), direction, out=tout, sel=save)
             else:
                 assert plan is None
                 from .h100_b200style_direct import front
@@ -720,7 +768,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                 else:
                     ab = x.new_empty((2 * h, rows, n))
                     front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64)
-                    tri = _contract(ab, _per_direction(h, direction), direction)
+                    tri = _contract(ab, _per_direction(h, direction), direction, sel=save)
         elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
             # the generic K1 (D512: OpenDDE-v2) in two halves of the hidden channels, as the direct K1's ``_front_contract_halves``: the
             # planes are 2 h rows of [rows, n] bf16 (30 GiB at L3968, the structural-token refiner of FoldJet 5I28 OpenDDE-v2 n = 16, where
@@ -743,7 +791,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             pack_into_cuda(w1, wl, wlg, wr, wrg)
             pm = owned_bf16_mask(mask, n, x.device, bsz)
             _front(x, w1, pm, gi, bi, ab, xs, xn=saved_xn)
-            tri = _contract(ab, _per_direction(h, direction), direction)
+            tri = _contract(ab, _per_direction(h, direction), direction, sel=save)
         # inference: the planes are dead once contracted; free them before y is allocated, so the peak is x + planes + tri (not
         # + y): at D384 L3968 (FoldJet 5I28 OpenDDE n=16, the structural-token refiner) that is 45 GiB instead of 56 GiB
         planes = ab if save else None
@@ -891,7 +939,6 @@ def backward(
     master_mask: int,
 ) -> list[torch.Tensor]:
     """B200-style TriMul training backward on sm_90a: [dx, *leaf gradients]; see ``_backward_fake``."""
-    from .b200_train import _contract_bwd
     from . import h100_b200style_gemm as G
 
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
@@ -962,7 +1009,7 @@ def backward(
         # glue (hidden != pair rows path): the dwp affine, the gradient unpacking and the dtype casts in grads_out; the K1 weight stream
         # and the dxn operand [w1; wg] packed together (no torch.cat)
         dwp = None if rows else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
-        dpl = _contract_bwd(ab, dt, _per_direction(h, direction), direction)
+        dpl = _contract_bwd_sel(ab, dt, _per_direction(h, direction), direction)
         wcat = RW.pack_cat(wl, wlg, wr, wrg, wg) if rows else None
         if wcat is not None:
             w1 = wcat[: 2 * p]

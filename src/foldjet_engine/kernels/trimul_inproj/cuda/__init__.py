@@ -298,6 +298,34 @@ def _h100(cells):
             yield _call(h100_b200style_d384_tmasave.output_kernel, c.d, c.ch, BS._output_config(c.d), True)
         if c.d in BS.BAL_BWD_WIDTHS and not c.bidir and c.ch == c.d:
             yield _call(BS._front_kernel, c.d, c.d, True, BS._config(c.d, True), False, False, True)
+    # the same balanced builds for every other direct K1 / static K3 the port runs at inference (D64 / D128 row-padded, D256 / D384 / D512 K3 at
+    # the lengths the rows list AND at every other multiple of 64 up to the longest row: whether a call balances depends on its tile count, which
+    # the bucketed lengths of a pipeline all take): the call's own decision (``front`` / ``_run_forward``) replayed for each length
+    from . import h100_b200style_balance as _BAL
+
+    sms = 132  # the H100 the plan is for (_nvcc / _prebuild.TARGETS["sm90"].sms)
+    for c, m in infer:
+        if not m.lengths:
+            continue
+        top = max(m.lengths)
+        for n in range(64, top + 1, 64):
+            np_ = -(-n // 16) * 16
+            # (the D320 / D448 split-plane balanced builds do not fit their weight blocks: a call never selects them)
+            if not c.bidir and c.d in (64, 128, 256, 320, 384, 448):
+                try:
+                    cfg = BS._config(c.d, n=n, direct=True, h=c.ch)
+                except KeyError:
+                    cfg = None
+                if cfg is not None and not (len(cfg) > 5 and cfg[5] == 6):  # schedule 6 (the ring) does not balance
+                    hh = c.ch // 2 if BS._split_planes(c.ch, n, np_, 1, False) else c.ch
+                    a, b, mb = cfg[0], cfg[1], cfg[4]
+                    tiles = (-(-n // a)) * (-(-np_ // b))
+                    if not (hh != c.ch and c.d in (320, 448)) and h100_b200style_direct.BALANCE and _BAL.plan(tiles, mb * sms, 2 * hh // h100_b200style_direct._block(cfg))[0]:
+                        yield _call(h100_b200style_direct._kernel, c.d, hh, cfg, bal=True)
+            if BS.BALANCE_K3 and c.d in (256, 320, 384, 448, 512) and (c.d, c.ch) not in h100_b200style_static.PIPELINED:
+                icfg = BS._inference_output_config(c.d)
+                if (n * n) % 128 == 0 and _BAL.plan(n * n // 128, sms, -(-c.d // icfg[0]))[0]:
+                    yield _call(h100_b200style_static.output_kernel, c.d, c.ch, icfg, bal=True)
     # ... and their training: the forward's direct K1 (as inference), the TMA-saving K3 (k3d384_tmasave.cu, last column block narrower), the backward K1
     # (k1wb) and the odd-width gate / LN_in / apply unit
     for c, m in train:
