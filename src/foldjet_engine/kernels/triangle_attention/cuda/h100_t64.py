@@ -272,3 +272,17 @@ def core_o64(defs: tuple[str, ...] = ()):
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
+
+
+@functools.lru_cache(maxsize=None)
+def core_n64(defs: tuple[str, ...] = ()):
+    """The inference core with native 64-granular tiles (``triattn_h16_n64_sm90.cu``), any L % 64 == 0: no main part / tail, three-stage per-tile pipeline;
+    ``triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, key_tiles, key_mask)``, sbias [B, H, L, Lp >= L]."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_n64{tag}_v1",
+        sources=[str(_SRC / "triattn_h16_n64_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )

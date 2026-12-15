@@ -233,8 +233,9 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_o64_sm90(
     if (tid == 0) {
       for (int t = blockIdx.x; t < ntasks; t = SCHED ? (int)gridDim.x + atomicAdd(SCHED, 1) : t + (int)gridDim.x, ++lt) {
         int b, h, qt, g; bool tail; decode(t, b, h, qt, g, tail);
-        const int nk = KM != nullptr ? min(NK, max(1, (kts[b] + BN - 1) / BN))
+        int nk = KM != nullptr ? min(NK, max(1, (kts[b] + BN - 1) / BN))
                      : KT != nullptr ? min(NK, max(1, __ldg(KT + b))) : NK;
+        if (O64_NOTAIL & 1) nk = max(1, nk - (partial && nk == NK ? 1 : 0));   // (experiment: no key-tail tile; the consumers read the count from the slot)
         const bool htail = partial && nk == NK;          // the 64-key tail tile is live: streamed first
         wait(qe, (lt & 1) ^ 1);
         if (SCHED) *slot = t;
@@ -354,6 +355,10 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_o64_sm90(
       if (__any_sync(0xffffffffu, u0 | u1)) {
         const float n0 = u0 ? hround(m0) : m[r][0], n1 = u1 ? hround(m1) : m[r][1];
         f0 = u0 ? ex2f(m[r][0] - n0) : 1.f; f1 = u1 ? ex2f(m[r][1] - n1) : 1.f;
+        if constexpr (WK == 128) {   // (the base's form: the rescale inside the branch)
+#pragma unroll
+          for (int i = 0; i < OW / 4; ++i) { o[r][4 * i] *= f0; o[r][4 * i + 1] *= f0; o[r][4 * i + 2] *= f1; o[r][4 * i + 3] *= f1; }
+        }
         m[r][0] = n0; m[r][1] = n1;
       }
     }
@@ -362,10 +367,6 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_o64_sm90(
     if constexpr (WK == 64) {
 #pragma unroll
       for (int i = 0; i < OW / 4; ++i) { o[r][4 * i] *= f0; o[r][4 * i + 1] *= f0; o[r][4 * i + 2] *= f1; o[r][4 * i + 3] *= f1; }
-    } else {
-      if (__any_sync(0xffffffffu, f0 != 1.f | f1 != 1.f))
-#pragma unroll
-        for (int i = 0; i < OW / 4; ++i) { o[r][4 * i] *= f0; o[r][4 * i + 1] *= f0; o[r][4 * i + 2] *= f1; o[r][4 * i + 3] *= f1; }
     }
     const uint32_t nm0 = hdup(m[r][0] > -INFINITY ? -m[r][0] : 0.f), nm1 = hdup(m[r][1] > -INFINITY ? -m[r][1] : 0.f);
 #pragma unroll
@@ -448,7 +449,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_o64_sm90(
     };
     // (the tail's tile count is 1 in every call, written so that the compiler cannot see it: with the loop of `run` removed the straight-line pipeline
     // of one tile makes ptxas serialise every wgmma)
-    if (htail && !O64_NOTAIL) run(W64{}, 1 + (nk >> 20), nm == 0);
+    if (htail) run(W64{}, 1 + (nk >> 20), nm == 0);
     if (nm > 0) run(W128{}, nm, true);
     abase += (uint32_t)(STT * nk);
     // ---- epilogue: O_r / l_r -> bf16 -> out (a quad transposes its 4 x 4 words so each lane stores 16 contiguous bytes); LSE
@@ -562,7 +563,7 @@ std::vector<torch::Tensor> triattn_fwd_o64(torch::Tensor q, torch::Tensor k, tor
   auto lse = torch::empty({want_lse ? B : 0, N, H, S}, q.options().dtype(torch::kFloat32));
   auto& flags = flags_for(q.device());
   const long ng = (N + R - 1) / R, ng2 = (N + 2 * R - 1) / (2 * R);
-  const long ntasks = B * H * (ng * (S / BM) + ng2);
+  const long ntasks = B * H * (ng * (S / BM) + ((O64_NOTAIL & 2) ? 0 : ng2));
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
   const bool dyn = TA_DYN && ntasks >= 16L * grid;
   auto sched = torch::zeros({dyn ? 1 : 0}, q.options().dtype(torch::kInt32));
