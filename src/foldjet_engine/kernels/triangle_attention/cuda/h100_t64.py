@@ -37,7 +37,7 @@ def odd64(length: int) -> bool:
 
 # Per-length route table (measured ladders, d128 and d64, H100): the lengths where the native-64 kernel beats the tail-merged t64 kernel of the same part.
 # Everything else (every 128-multiple, odd lengths not listed, lengths past the ladder) keeps the old kernel.  FJE_T64_FWD / FJE_T64_KV = native / old force a route.
-_NATIVE_FWD = frozenset(range(64, 1025, 128))   # the 128-key-step native core (N64_BN=128): faster than the tail-merged kernel at every odd 64-multiple of the ladder
+_NATIVE_FWD = frozenset({64, 192, 320, 448, 576, 704})   # the 64-key-step native core (every tile 64 x 64); the 128-key-step variant (a half-empty last tile at odd counts) is env-only
 _NATIVE_KV = frozenset({192, 320, 448, 832})
 
 
@@ -180,7 +180,7 @@ def _core_native128():
 def core_fwd(length: int | None = None):
     if not native("FWD", length):
         return _core_bf16()
-    return {"n64d": _core_n64d, "n64": _core_native}.get(os.environ.get("FJE_T64_FWDCORE", ""), _core_native128)()
+    return {"n64d": _core_n64d, "n128": _core_native128}.get(os.environ.get("FJE_T64_FWDCORE", ""), _core_native)()
 
 
 @functools.lru_cache(maxsize=None)

@@ -59,7 +59,6 @@ def prebuild(target, rows):
             if needs("triangle_attention_fwd_t64_sm90"):
                 yield h100_t64._core_bf16
                 yield h100_t64._core_native
-                yield h100_t64._core_native128
             if needs(
                 "triangle_attention_front_t64_sm90",
                 "triangle_attention_tail_t64_sm90",

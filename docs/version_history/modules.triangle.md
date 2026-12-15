@@ -172,7 +172,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   against the TF32 reference and the dW GEMM fell back to a fp32 cast + TF32 GEMM (training step d_pair 128 use_self_attention=False L768
   2.0 -> 1.2 ms; same bits as before at the other lengths where a candidate passed)
 - **77** (2026-11-22, b200-nan-fix): the base entry 75 (ex2_poly2 upper clamp)
-- **14** (2026-12-15): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query tile core with 128-key steps (triattn_n64_sm90, N64_BN=128; fp32 accumulation, rms vs fp64 as the tail-merged core), the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
+- **15** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576 / 704, the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
 
 ## TriangleAttentionAF3
 
@@ -206,7 +206,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **6** (2026-11-22): the ending node's training on the wide fused rows engine (flip in sm80_wide.trainable): d_pair 64 L 384 1.885 ->
   1.091 ms; gradients within bf16 rounding
-- **15** (2026-12-15): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query tile core with 128-key steps (triattn_n64_sm90, N64_BN=128; fp32 accumulation, rms vs fp64 as the tail-merged core), the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
+- **16** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576 / 704, the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
 
 ## _TriangleAttentionFp32Softmax
 
@@ -225,7 +225,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **13** (3.0.0 tree: training backward query side)
 - **14** (2026-11-18, 3.0.1): training: the wgmma bf16 forward core and the 2-row query-side backward of 64-channel heads (within
   rounding)
-- **15** (2026-12-15): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query tile core with 128-key steps (triattn_n64_sm90, N64_BN=128; fp32 accumulation, rms vs fp64 as the tail-merged core), the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
+- **16** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576 / 704, the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
 
 ## TriangleAttentionRF3
 
@@ -255,7 +255,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **10** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
-- **11** (2026-12-15): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query tile core with 128-key steps (triattn_n64_sm90, N64_BN=128; fp32 accumulation, rms vs fp64 as the tail-merged core), the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
+- **11** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576 / 704, the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
 
 ## TriangleAttentionChai1Confidence
 
@@ -266,7 +266,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5**: the wgmma core of 64-channel heads (as TriangleAttentionChai1 5)
 - **7** (2026-11-17): the fp16 wgmma core of 64-channel heads (as TriangleAttentionChai1 7)
 - **9** (2026-11-18, 3.0.1): as the parent class 14 (training core of 64-channel heads)
-- **10** (2026-12-15): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query tile core with 128-key steps (triattn_n64_sm90, N64_BN=128; fp32 accumulation, rms vs fp64 as the tail-merged core), the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
+- **10** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576 / 704, the key-side backward the native 64-key-task route at L 192 / 320 / 448 / 832; multiples of 128 unchanged (bitwise)
 
 ## BidirectionalTriangleAttention
 
