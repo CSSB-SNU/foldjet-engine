@@ -43,8 +43,11 @@ def token_segments(tok: torch.Tensor, n_tokens: int) -> Segments:
     tok = tok.long()
     valid = tok >= 0
     safe = torch.where(valid, tok, torch.full_like(tok, n_tokens))
-    cnt = torch.bincount(safe, minlength=n_tokens + 1)[:n_tokens]
-    order = torch.argsort(safe, stable=True)[: int(valid.sum())].to(torch.int32)
+    # bincount reads its maximum back to the host: a scatter-add does the same count without a synchronisation
+    cnt = torch.zeros(n_tokens + 1, dtype=torch.long, device=tok.device).scatter_add_(0, safe, torch.ones_like(safe))[:n_tokens]
+    # the atoms of no token sort last and stay in ``order``: ``off`` bounds every token's range, nothing reads past it (a slice to the
+    # valid count would be a host read, and make the whole batch of work queued before it wait: ``valid.sum()`` synchronises)
+    order = torch.argsort(safe, stable=True).to(torch.int32)
     off = torch.zeros(n_tokens + 1, dtype=torch.int32, device=tok.device)
     off[1:] = torch.cumsum(cnt, 0).to(torch.int32)
     wtok = (1.0 / (cnt.float() + 1e-6)).contiguous()
