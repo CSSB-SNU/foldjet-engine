@@ -165,7 +165,7 @@ def _core_n64d(defs: tuple[str, ...] = ()):
     """The pair-kind native-64 forward (``triattn_n64d_sm90.cu``): both warpgroups share one K / V ring; every tile 64 x 64, no dead half."""
     ensure_cuda_home()
     return load_extension(
-        name=f"triattn_h100_core_n64d{''.join('_' + d.replace('=', '').lower() for d in defs)}_v1",
+        name=f"triattn_h100_core_n64p{''.join('_' + d.replace('=', '').lower() for d in defs)}_v1",
         sources=[str(_SRC / "triattn_n64d_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
