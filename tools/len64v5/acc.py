@@ -6,7 +6,7 @@ from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 dev = "cuda"
 dh = int(sys.argv[1])
 from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
-new = t64.core_n64(tuple(x for x in os.environ.get("O64_DEFS", "").split(";") if x))
+new = getattr(t64, os.environ.get("N64CORE", "core_n64"))(tuple(x for x in os.environ.get("O64_DEFS", "").split(";") if x))
 
 
 def ref(q, k, v, bias, scale):

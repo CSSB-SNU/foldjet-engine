@@ -6,7 +6,7 @@ dev = "cuda"
 if which == "base":
     core = t64.core_h16(); fn = lambda q, k, v, bp, sc: core.triattn_fwd_h16(q, k, v, bp, sc, False)[0]
 elif which == "n64":
-    core = t64.core_n64(tuple(x for x in os.environ.get("O64_DEFS", "").split(";") if x)); fn = lambda q, k, v, bp, sc: core.triattn_fwd_n64(q, k, v, bp, sc, False)[0]
+    core = getattr(t64, os.environ.get("N64CORE", "core_n64"))(tuple(x for x in os.environ.get("O64_DEFS", "").split(";") if x)); fn = lambda q, k, v, bp, sc: core.triattn_fwd_n64(q, k, v, bp, sc, False)[0]
 else:
     core = t64.core_o64(tuple(x for x in os.environ.get("O64_DEFS", "").split(";") if x)); fn = lambda q, k, v, bp, sc: core.triattn_fwd_o64(q, k, v, bp, sc, False)[0]
 for L in map(int, sys.argv[3:]):
