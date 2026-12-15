@@ -68,7 +68,11 @@ Forward (3 launches, plus the mask):
 3. `pwa_fwd3` (N < 512, and every plain-build call), 384 threads: one producer thread streams per (head, j-chunk) a 24 KB stage {W chunk for each consumer, the shared
    v chunk} through a 3-deep TMA ring; two consumer warpgroups (64 rows each) run six `m64n64k16` wgmma per head, the gate GEMM against
    their y tiles, sigmoid x o packed into register-A fragments, and the out-projection as an RS wgmma accumulated over heads; the
-   residual is TMA-loaded into the output staging and added before the TMA store. N >= 512 on the native builds (below): cuBLAS
+   residual is TMA-loaded into the output staging and added before the TMA store. N = 320 and 448 (S a multiple of 4) run it as clusters
+   of two CTAs that hold the same i-pair and two consecutive s-pairs, the W chunk TMA-multicast to both (`ODD_CS2`, output bit-identical):
+   129 -> 113 us at N 320, 190 -> 178 us at N 448 (S 384, kernel time). The odd 64-multiples 192 / 320 / 448 still cost 1.17 / 1.22 /
+   1.17 times the per-token interpolation of their neighbours (module, S 384): the fused kernel's time is latency-bound per tile and the
+   dead half of the last i-pair counts as a tile. N >= 512 on the native builds (below): cuBLAS
    `bmm(w, v)` (head-major o) and
    `pwa_gateout`, the same epilogue reading o tiles; o is rounded to bf16 before the gate there, so the forward output is not
    bit-identical to the fused kernel's (the gradients are).

@@ -79,6 +79,15 @@ _NATIVE_TRAINING_SCOPE: ContextVar[bool] = ContextVar("pwa_native_training", def
 
 _SPLIT_MIN_N = 512
 
+#: N % 128 == 64 on the fused path: pwa_fwd3 runs as clusters of two CTAs that hold the same i-pair and two consecutive s-pairs (its
+#: cluster-multicast instantiation: W is read once from L2 for both), from N = 320 and for S a multiple of 4. The arithmetic, and so the
+#: output, is that of one CTA per tile. False = cluster size 1 at every length (A/B).
+ODD_CS2 = True
+
+
+def _fwd3_cs(n: int, s: int) -> int:
+    return 2 if ODD_CS2 and n % 128 == 64 and 320 <= n < _SPLIT_MIN_N and s % 4 == 0 else 1
+
 
 # longest sequence of the inference path (pair_fwd3: the shared-memory row of logits up to 2048, the output rows past it; the bound is the
 # 80 GB of the H100)
@@ -331,7 +340,7 @@ def _k(native: bool | None = None, fp32_logits: bool = True):
         f3 = build("miniworld_pwa_fwd3", "pwa_fwd3.cu")
         k["fwd3"] = f3
         k["forward"] = lambda w16, v, y, wg16, wo16, m, dmask, dscale: f3.pwa_fwd3(
-            w16, v, y, wg16, wo16, m, True, 1, 3, 1, 0, dmask, dscale
+            w16, v, y, wg16, wo16, m, True, 1, 3, _fwd3_cs(m.shape[1], m.shape[0]), 0, dmask, dscale
         )
         _EXT[key] = k
     return _EXT[key]
@@ -944,7 +953,7 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         # at small N the fused kernel wins (the o round trip and the extra launch cost more than the faster contraction saves)
         out = k["gateout"].pwa_gateout(torch.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
     elif "fwd3" in k:
-        out, _ = k["fwd3"].pwa_fwd3(w16, v, y, wg16, wo16, m, False, 1, 3, 1, 0, None, 1.0)
+        out, _ = k["fwd3"].pwa_fwd3(w16, v, y, wg16, wo16, m, False, 1, 3, _fwd3_cs(n, m.shape[0]), 0, None, 1.0)
     else:
         out, _ = k["fwd"].pwa_fwd2(w16, v, y, wg16, wo16, m, False, 1, 4, None, 1.0)
     return out[None]
