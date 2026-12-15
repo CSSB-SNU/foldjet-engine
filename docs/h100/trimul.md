@@ -415,3 +415,27 @@ default heuristic pick (1.29 PFLOPs = 65 % of the dense e4m3 peak), so the contr
   output); gates in `MIN_L` (D64 512, D384 128, bidirectional D64 2048, bidirectional D384 1024).
 - D512: served (branch `fp8c/if2-d512`, docs/fp8.md "IntelliFold2 D512: TriMul planes"): one direction, L % 128 == 0; K1 = the packed shared-resident `k1ssregtune.cu` built with `F8PLANES` (e4m3 plane store, transposed read for the incoming direction), K3 = `k3reorder.cu` with `K3_CSCALE=2`. Bidirectional D512 is not served.
 - Default route: unchanged (the header code is under `TMN_K1_F8`; sha1 of the outputs against the base tree in `docs/fp8.md`).
+
+### Length-64 round 3: D256 L192, D128 incoming L832 (branch `len64-trimul-rest`, 2026-12-15)
+
+Cliff = t(L) / (L^2 * mean of the neighbours' t / L^2), measured in one process with old and new interleaved (10 rounds, the same
+weights; both sides use the folded K3 weights).
+
+| case | cliff old | cliff new | time new / old (us) |
+|---|---|---|---|
+| D256 L192 | 1.146 | 1.052 | 103.9 / 113.2 |
+| D256 L320 | 1.074 | 1.072 | 253.5 / 253.6 |
+| D128 incoming L832 | 1.054 | 0.999 | 635.0 / 669.4 |
+| bidirectional D128 L832 | 1.068 | 1.057 | 1127.8 / 1147.8 (noise: the changes do not touch this route) |
+
+- D256 L192 leaves the packaged tmn unit for the B200-style port (`D256_ODD64_PORT`, `FOLDJET_ENGINE_TRIMUL_D256_L192_PORT`) with the wave-balanced
+  ring K1 (`h100_b200style_balance.patch_ring`: ring schedule 6 walks the (z group, weight blocks) units of the balanced schedule; output bit-identical
+  to the unbalanced K1 at L192 and L320). Output differs from the packaged unit (different route): accuracy vs fp64 0.00451 (L128 0.00481, L256 0.00465,
+  pytorch 0.00627).
+- D128 incoming L832 (rowpad form): K1 reads the pair transposed and stores the LN_in statistics at the swapped token (`stats_t`, now also outside
+  `TMN_K1_F8` through `TMN_K1_STATS_T`), so the contraction is the NT form. Output bit-identical.
+- K3 weight fold is cached per parameter version (`_capture.param_forms`), not launched per call.
+- Not reached: D256 L320 (1.072: the excess is spread K1 +10 us, contraction +5 us, K3 +4 us; the contraction is at 61 us against a DRAM floor of about 52 us,
+  so an own contraction kernel gains at most about 5 us). Ring balance at L320 / L448 / L704 gives nothing (L704 slower), K3 BN=128 is slower
+  (98.8 vs 80.7 us at L320), a row-split cuBLAS contraction is slower, the K1 tile variants are not better. Bidirectional D128 L832 (1.057): the
+  contraction costs about 80 us over the interpolation (cuBLAS 128-tile edge waste, LT_BIDIR candidates worse), K1 variants not better.
