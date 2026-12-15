@@ -61,6 +61,28 @@ SELECTION_ODD = {
     (512, 1024, 704, "dt", None): 4,  # 831 -> 713
     (512, 1024, 704, "dwp", None): 1,  # 937 -> 838
 }
+
+#: Second round (2026-12-15, same sweep, >= 2 % and >= 4 us, bit-equal): the cells whose cliff stayed above 1.05.
+SELECTION_ODD2 = {
+    (256, 512, 320, "dt", None): 1,  # 68 -> 64
+    (256, 512, 576, "dt", None): 5,  # 204 -> 197
+    (256, 512, 704, "dt", None): 4,  # 304 -> 294
+    (384, 384, 192, "dxn", 36864): 2,  # 90 -> 86
+    (384, 384, 576, "dt", None): 3,  # 206 -> 198
+    (384, 768, 320, "dxn", 102400): 2,  # 411 -> 397
+    (384, 768, 448, "dt", None): 6,  # 207 -> 197
+    (384, 768, 576, "dxn", 331776): 1,  # 1423 -> 1364
+    (384, 768, 704, "dw", None): 1,  # 2002 -> 1935
+    (384, 768, 704, "dxn", 495616): 1,  # 2005 -> 1965
+    (512, 512, 192, "dxn", 36864): 5,  # 144 -> 137
+    (512, 512, 320, "dt", None): 1,  # 98 -> 90
+    (512, 512, 576, "dt", None): 5,  # 300 -> 284
+    (512, 512, 704, "dt", None): 4,  # 444 -> 420
+    (512, 1024, 192, "dt", None): 3,  # 66 -> 60
+    (512, 1024, 320, "dwp", None): 5,  # 177 -> 171
+    (512, 1024, 448, "dt", None): 6,  # 332 -> 313
+    (512, 1024, 576, "dwp", None): 0,  # 518 -> 503
+}
 #: ``False``: only ``SELECTION`` (A/B measurement switch)
 ODD_SELECTION = True
 
@@ -68,7 +90,11 @@ ODD_SELECTION = True
 def _selection(d, h, n, role, m=None):
     key = (d, h, n, role, m)
     choice = SELECTION.get(key)
-    return SELECTION_ODD.get(key) if choice is None and ODD_SELECTION else choice
+    if choice is None and ODD_SELECTION:
+        choice = SELECTION_ODD.get(key)
+        if choice is None and ODD2_SELECTION:
+            choice = SELECTION_ODD2.get(key)
+    return choice
 
 
 def needs_workspace(d, h, n, m):
@@ -114,3 +140,74 @@ def mm(a, b, workspace, d, h, n, role, fp32=False, m=None):
         "B200-style " + role,
     )
     return out
+
+
+#: The TriMul plane contraction of the training step (strided-batch [P, L, L] x [P, L, L], every layout of the forward and backward) at the odd
+#: multiples of 64 through a cuBLASLt heuristic index instead of torch.bmm's pick: key (L, planes per launch, a transposed, b transposed) -> index of
+#: ``W._lt_problem``'s list. Measured standalone (H100, 2026-12-15, ``bmmsweep``): only where the index's product is BITWISE equal to torch.bmm's and
+#: it was >= 2 % faster (torch.bmm: 224 x 64 tiles at L448, 128 x 256 at L704, one 4-byte workspace). Anything else: the caller's own route.
+SELECTION_BMM = {
+    (320, 384, False, False): 3,  # 87.2 -> 84.7 us
+    (320, 512, False, False): 3,  # 114.7 -> 110.9
+    (448, 256, False, False): 2,  # 129.6 -> 123.1
+    (448, 256, False, True): 3,  # 118.7 -> 115.2
+    (448, 256, True, False): 2,  # 127.6 -> 124.3
+    (448, 384, False, False): 2,  # 176.8 -> 165.8
+    (448, 384, True, False): 6,  # 177.0 -> 168.4
+    (448, 512, False, False): 2,  # 232.6 -> 217.7
+    (448, 512, False, True): 3,  # 225.1 -> 218.3
+    (448, 512, True, False): 6,  # 232.9 -> 219.0
+    (576, 256, False, False): 1,  # 210.2 -> 205.6
+    (576, 256, False, True): 3,  # 199.4 -> 194.2
+    (576, 384, False, True): 0,  # 321.1 -> 309.2
+    (576, 512, False, False): 1,  # 413.2 -> 403.3
+    (704, 256, False, False): 2,  # 359.6 -> 334.6
+    (704, 256, True, False): 1,  # 354.9 -> 336.4
+    (704, 384, False, False): 1,  # 504.6 -> 477.0
+    (704, 384, True, False): 5,  # 533.5 -> 491.1
+    (704, 512, False, False): 1,  # 670.3 -> 625.6
+    (704, 512, True, False): 5,  # 682.7 -> 630.3
+}
+#: ``False``: without ``SELECTION_ODD2`` (A/B measurement switch)
+ODD2_SELECTION = True
+#: ``False``: torch.bmm (A/B measurement switch)
+BMM_SELECTION = True
+
+
+def bmm(a, b, out):
+    """``out = a @ b`` for the training contraction through ``SELECTION_BMM``; False (nothing written) where the table has no entry."""
+    if not BMM_SELECTION or a.ndim != 3:
+        return False
+    n = a.shape[-1]
+    choice = SELECTION_BMM.get((n, a.shape[0], a.stride(1) == 1, b.stride(1) == 1))
+    if choice is None or a.shape[1] != n or b.shape[1:] != a.shape[1:] or not out.is_contiguous():
+        return False
+    problem = W._lt_problem(*(W._layout_key(v) for v in (a, b, out)))
+    if choice not in problem.indices:
+        return False
+    heuristic = problem.heuristics[choice]
+    workspace = out.new_empty(max(int(heuristic.workspaceSize), 256), dtype=torch.uint8)
+    one, zero = ctypes.c_float(1), ctypes.c_float(0)
+    ad, bd, dd = problem.layouts
+    W._lt_check(
+        W._lt_library().cublasLtMatmul(
+            W._lt_handle(),
+            problem.desc,
+            ctypes.byref(one),
+            a.data_ptr(),
+            ad,
+            b.data_ptr(),
+            bd,
+            ctypes.byref(zero),
+            out.data_ptr(),
+            dd,
+            out.data_ptr(),
+            dd,
+            ctypes.byref(heuristic.algo),
+            workspace.data_ptr(),
+            workspace.numel(),
+            torch.cuda.current_stream().cuda_stream,
+        ),
+        "B200-style contraction",
+    )
+    return True

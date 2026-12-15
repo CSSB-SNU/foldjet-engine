@@ -110,6 +110,7 @@ def _ext(
     gate_saved_tma: bool = False,
     gate_saved_no_h_stage: bool = False,
     n: int = 4,
+    tail: bool = False,
 ):
     """Build the extension for one channel width and SM count (both in the module name, so a second device with a
     different multiprocessor count gets its own build rather than a silently wrong grid)."""
@@ -123,6 +124,8 @@ def _ext(
         revision += f"_repl{d64_repl}"
     if save_ab:
         revision += "_saved_ab_v1"
+    if tail:
+        revision += "_tail_v1"
     if split_fwd:
         revision += "_split_fwd_v1"
     if affine_parallel:
@@ -143,7 +146,7 @@ def _ext(
         revision += "_k64_v1"  # 64-wide K slabs of the saved gate (2 stages) and of the split expand GEMM (3 stages)
     return load_extension(
         name=f"transition_wide_sm90a_d{width}_c{ctas}{revision}",
-        sources=[str(_dir / "bind.cu"), *(str(_dir / s) for s in _SOURCES[width])],
+        sources=_tail_sources(width) if tail else [str(_dir / "bind.cu"), *(str(_dir / s) for s in _SOURCES[width])],
         extra_cuda_cflags=[
             *host_flags(),
             "-std=c++17",
@@ -175,6 +178,32 @@ def _ext(
     )
 
 
+#: Wave-balanced forward of the D384 / D512 widths (``tail`` builds, see lnsg_tail.cu / squeeze_tail.cu): bit-identical to the plain
+#: build, selected only where the row blocks leave a part-filled last wave that the cut pieces fill. Tests and benches flip this
+#: to compare both schedules in one process.
+TAIL_BALANCE = True
+
+
+def _tail_sources(width: int) -> list[str]:
+    """Sources of the wave-balanced build: the plain build's with the lnsg / squeeze / bind translation units swapped."""
+    names = {"bind.cu": "bind_tail.cu", "lnsg.cu": "lnsg_tail.cu", "squeeze.cu": "squeeze_tail.cu"}
+    return [str(_dir / names.get(s, s)) for s in ("bind.cu", *_SOURCES[width])]
+
+
+def tail_applies(d: int, rows: int, sms: int, n: int = 4) -> bool:
+    """Whether the wave-balanced forward differs from the plain one for ``rows`` rows at width ``d``: the SwiGLU kernel cuts its leftover
+    blocks when they fit at least twice into the grid, the squeeze when its leftover tiles, cut in two, fit one wave."""
+    if not TAIL_BALANCE or d not in (384, 512) or rows % ROWS:
+        return False
+    blocks = rows // ROWS
+    left = blocks % sms
+    if left and sms // left >= 2 and (n * d // 64) // 2 >= 2:
+        return True
+    big, pieces = (256, 2) if d % 256 == 0 else (192, 3)  # the squeeze output tile and its cut (256 = 2 x 128, 192 = 3 x 64)
+    left = (blocks * (d // big)) % sms
+    return bool(left) and pieces * left <= sms
+
+
 def _ext_for(x: torch.Tensor, save_ab: bool = False, n: int = 4):
     args, kwargs = _ext_args(x.shape[-1], x.shape[0], save_ab, n, num_sms(x.device))
     return _ext(*args, **kwargs)
@@ -187,13 +216,14 @@ def _ext_args(d: int, rows: int, save_ab: bool, n: int, sms: int) -> tuple[tuple
     if n != 4:  # the n = 4 experiments below are tuned for hidden = 4 D; other n runs the plain build
         # D64 backward: weight CTAs = hidden slices (n) x replicas; measured best 26 replicas at n = 2 (16 at n = 4)
         repl = 26 if d == 64 else 16
-        return (d, sms, repl), {"n": n}
+        return (d, sms, repl), {"n": n, **({"tail": True} if not save_ab and tail_applies(d, rows, sms, n) else {})}
     # The selected L768/D512 training path retains a/b; inference passes save_ab=False.
     saved_tma = d == 512 and _d512_saved_rows(rows) and save_ab
     return (d, sms, 16, save_ab, save_ab and split_fwd_enabled(d, rows)), {
         "affine_parallel": d == 64,
         "gate_saved_tma": saved_tma,
         "gate_saved_no_h_stage": saved_tma,
+        **({"tail": True} if not save_ab and tail_applies(d, rows, sms) else {}),
     }
 
 

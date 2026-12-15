@@ -39,6 +39,7 @@ from foldjet_engine.kernels import _cast_cuda
 from foldjet_engine.kernels import shared_forms as _shared
 from foldjet_engine.kernels._wide import needs_wide, wide
 from foldjet_engine.kernels.integrations import pwa_fp8_train as _f8t
+from foldjet_engine.kernels.integrations import pwa_lt as _lt
 from foldjet_engine.kernels.integrations import pwa_wide as _wide
 
 # The six csrc kernels below print their occupancy once per process ("<kernel><...>: N B smem -> k blocks/SM") through
@@ -99,6 +100,36 @@ def _split_contraction(n: int) -> bool:
     (the o round trip and the extra launch cost more than the faster contraction saves). o is rounded to bf16 BEFORE the gate here, as in
     the module's bf16 statements and the sm_100a path, so the forward output is not bit-identical to the fused kernel's; the gradients are."""
     return n >= _SPLIT_MIN_N
+
+
+#: N % 128 == 64, inference: the tail rows run in `pwa_fwd_odd.cu` (below 512) / `pwa_gateout_odd.cu` (from 512) instead of the padded
+#: pwa_fwd3 / pwa_gateout tiles.  False = the padded kernels at every length (A/B).
+ODD_TAIL = True
+
+
+def _odd_fwd(k, n: int) -> bool:
+    return ODD_TAIL and k.get("fwd_odd") is not None and n % 128 == 64 and 192 <= n < _SPLIT_MIN_N
+
+
+def _odd_fwd_mode(n: int, s: int) -> tuple[int, bool]:
+    """(cluster size, paired tail tiles) of pwa_fwd_odd at (n, s): measured on H100 (S 384): N 192 / 448 run the tail tile split over the
+    heads of its two consumers (it carries a fp32 reassociation of the tail rows), N 320 the paired tail tile (bit-identical to pwa_fwd3)
+    when S is a multiple of 4; cluster size 1 (the W multicast of two CTAs did not pay in this kernel)."""
+    return 1, n == 320 and s % 4 == 0
+
+
+#: native 64-row gate / out kernel (`pwa_gate64_sm90.cu`) at every N % 64 == 0 from 512 (S % 4 == 0), instead of pwa_gateout (N % 128 == 0) / pwa_gateout_odd
+#: (N % 128 == 64); False = those two kernels (A/B)
+GATE64 = True
+GATE64_MIN = 512  # smallest N the native route serves (below it the fused forward kernels run; lower only for A/B)
+
+
+def _gate64(k, n: int, s: int) -> bool:
+    return GATE64 and k.get("gate64") is not None and n % 64 == 0 and n >= GATE64_MIN and s % 4 == 0
+
+
+def _odd_gateout(k, n: int, s: int) -> bool:
+    return ODD_TAIL and k.get("gateout_odd") is not None and n % 128 == 64 and n >= _SPLIT_MIN_N and s % 4 == 0
 
 
 #: 3.0.1: every training call this path serves (N a multiple of 128 up to 1024, S even) runs the native builds -- fixed-order partial sums
@@ -339,6 +370,11 @@ def _k(native: bool | None = None, fp32_logits: bool = True):
         # the row-broadcast dropout keep-mask (training) is applied inside the residual epilogue of the forward
         f3 = build("miniworld_pwa_fwd3", "pwa_fwd3.cu")
         k["fwd3"] = f3
+        # N % 128 == 64 (inference only): the tail rows built for 64 rows, not padded to the next 128 (pwa_fwd_odd.cu, pwa_gateout_odd.cu)
+        csrc_dir = Path(__file__).with_name("csrc")
+        k["fwd_odd"] = build("miniworld_pwa_fwd_odd", "pwa_fwd_odd.cu") if (csrc_dir / "pwa_fwd_odd.cu").is_file() else None
+        k["gateout_odd"] = build("miniworld_pwa_gateout_odd", "pwa_gateout_odd.cu") if (csrc_dir / "pwa_gateout_odd.cu").is_file() else None
+        k["gate64"] = build("miniworld_pwa_gate64", "pwa_gate64_sm90.cu") if (csrc_dir / "pwa_gate64_sm90.cu").is_file() else None
         k["forward"] = lambda w16, v, y, wg16, wo16, m, dmask, dscale: f3.pwa_fwd3(
             w16, v, y, wg16, wo16, m, True, 1, 3, _fwd3_cs(m.shape[1], m.shape[0]), 0, dmask, dscale
         )
@@ -642,7 +678,7 @@ class _PwaMath(torch.autograd.Function):
                 torch.Tensor, v_bf if f8 else v
             )  # FP8 with "dw" alone: the bf16 contraction on the bf16 v (v, e4m3, goes to the backward)
             if native_aux_enabled() and k.get("gateout") is not None and k["glue3"] is not None and _split_contraction(N):
-                o = torch.bmm(w16, vc)  # head-major o, kept for the backward (glue3 reads it as such)
+                o = _lt.bmm(w16, vc)  # head-major o, kept for the backward (glue3 reads it as such)
                 out = k["gateout"].pwa_gateout(o, y, wg16, wo16, m, 1, 4, dmask, dscale)
             else:
                 out, o = k["forward"](w16, vc, y, wg16, wo16, m, dmask, dscale)  # residual fused; o kept for the backward
@@ -947,11 +983,18 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         )
         wg16 = module.to_gate.weight.detach().to(bf).contiguous()
         wo16 = module.to_out.weight.detach().to(bf).contiguous()
-    if native and k.get("gateout") is not None and _split_contraction(n):
+    if native and k.get("gateout") is not None and (_split_contraction(n) or _gate64(k, n, m.shape[0])):
         # contraction on cuBLAS (it runs the same FLOPs ~2x faster than the fused kernel's n=64 wgmma tiles), gate / out pass in its own
         # kernel;
         # at small N the fused kernel wins (the o round trip and the extra launch cost more than the faster contraction saves)
-        out = k["gateout"].pwa_gateout(torch.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
+        if _gate64(k, n, m.shape[0]):
+            out = k["gate64"].pwa_gate64(_lt.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
+        elif _odd_gateout(k, n, m.shape[0]):
+            out = k["gateout_odd"].pwa_gateout_odd(_lt.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
+        else:
+            out = k["gateout"].pwa_gateout(_lt.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
+    elif native and _odd_fwd(k, n):
+        out = k["fwd_odd"].pwa_fwd_odd(w16, v, y, wg16, wo16, m, *_odd_fwd_mode(n, m.shape[0]), 0)
     elif "fwd3" in k:
         out, _ = k["fwd3"].pwa_fwd3(w16, v, y, wg16, wo16, m, False, 1, 3, _fwd3_cs(n, m.shape[0]), 0, None, 1.0)
     else:

@@ -279,6 +279,10 @@ def gated_inference(qkvg, bias_all, block, S, nh=H, dh=D, groups=1, kmask=None):
     ``kmask`` the bool key mask [1, L] (or [groups, L]) or None (``kernels._key_len``): the key blocks past its last attended key are skipped
     (the same bits)."""
     L = bias_all.shape[-1]
+    # 128-row query tiles, the half-empty last one not stored (``attn_fwd_rq.cu``); at L 192 two of them lose to three 64-row ones
+    if odd_length(L) and L >= 320:
+        _ext("attn_fwd_rq", fwd_defs(nh, dh) + ("RAGGED_Q=1",)).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
+        return
     defs = fwd_defs(nh, dh) + (ODD_FWD_DEFS if odd_length(L) else ())
     _ext("attn_fwd", defs).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
 
@@ -521,6 +525,7 @@ def prebuild(target, rows):
             ext("attn_fwd", fd)
             ext("attn_fwd", (*fd, "FWD_BF16=1"))
             ext("attn_fwd", (*fd, *ODD_FWD_DEFS))  # the odd multiples of 64: 64-row query tiles
+            ext("attn_fwd_rq", (*fd, "RAGGED_Q=1"))  # the odd multiples of 64, inference core: 128-row tiles, ragged last
         for nh, dh in layouts(_ATTN_BF16_BWD, "bf16"):
             fd = fwd_defs(nh, dh)
             for e in empty:
