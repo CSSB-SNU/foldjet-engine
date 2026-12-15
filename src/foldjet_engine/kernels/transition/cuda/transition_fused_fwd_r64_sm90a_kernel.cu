@@ -14,6 +14,9 @@
 #undef transition_fused_fwd_rows
 
 static_assert(FWD_SAVE == 0 && LNFRAG == 1 && SPLIT2 == 0 && NCH == 4 && MW_N == 2, "r64 build: n = 2 inference forward, fragment LayerNorm");
+#ifndef R64_ROTATE
+#define R64_ROTATE 0   // 1: warpgroup 1 walks the hidden chunks 1, 2, 3, 0 (measured slower: 1.0-1.1x of 0)
+#endif
 constexpr int R_SLOT = 49152, R_X = 4 * R_SLOT, R_XB = 16384, R_BAR = R_X + 2 * R_XB;
 constexpr int R_GB = R_BAR + 128;                                  // gamma[128], beta[128] staged once per CTA
 static_assert(R_GB + 1024 <= SMEM_BYTES, "shared memory budget");
@@ -128,7 +131,8 @@ transition_fwd_fused_r64(const __grid_constant__ CUtensorMap mx, const __grid_co
 #pragma unroll
     for (int e = 0; e < 64; ++e) acc[e] = 0.f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int jr = 0; jr < 4; ++jr) {
+      const int j = (jr + wg * R64_ROTATE) & 3;                    // warpgroup 1 starts one chunk later: the two warpgroups hit the tensor core / MUFU out of phase
       const uint32_t slot = su + (uint32_t)j * R_SLOT;
       if (i == 0) mbar_wait(bars + j, 0);
       float AB[64];

@@ -134,20 +134,22 @@ def _fwd_tuning_flags(save: bool) -> list[str]:
 #: the record; tests and benches flip this to compare both schedules in one process.
 TAIL_BALANCE = False
 
-
-
-
 #: Native 64-row inference forwards: "t64" (``transition_fused_fwd_t64_sm90a_kernel.cu``: one 64-row tile per CTA, the warpgroups split the hidden
 #: chunks, streamed weight ring) and "r64" (``..._r64_...``: n = 2 only, resident weights, every warpgroup streams its own 64-row units).
-#: False: the 128-row kernel. Selectable per process.
-T64 = False
+#: False: the 128-row kernel. "auto" (default): "r64" for n = 2 from R64_MIN_ROWS rows up (measured 0.89-0.97 of the 128-row kernel there,
+#: bit-identical output; below it the 128-row kernel is as fast or faster), else the 128-row kernel. "r64" / "t64" force a build. A row count that
+#: is a multiple of 64 but not of 128 is served only by a native build. Selectable per process.
+R64_MIN_ROWS = 90000
+T64 = "auto"
 
 
 def t64_applies(rows: int, save: bool, n: int) -> str:
     """The native 64-row build this inference call runs ("" = the 128-row kernel)."""
     if not T64 or save or rows % 64:
         return ""
-    return "r64" if T64 == "r64" and n == 2 else ("t64" if T64 in ("t64", "r64") else "")
+    if T64 == "auto":
+        return "r64" if n == 2 and rows >= R64_MIN_ROWS else ""
+    return "r64" if T64 == "r64" and n == 2 else "t64"
 
 
 def tail_applies(rows: int, sms: int, ctas: int, save: bool) -> bool:
@@ -234,7 +236,7 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     rows = 1
     for s in x.shape[:-1]:
         rows *= s
-    return rows % ROWS == 0 or (bool(T64) and rows % 64 == 0 and not torch.is_grad_enabled())
+    return rows % ROWS == 0 or (not torch.is_grad_enabled() and bool(t64_applies(rows, False, wa.shape[0] // 128)))
 
 
 def available(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
