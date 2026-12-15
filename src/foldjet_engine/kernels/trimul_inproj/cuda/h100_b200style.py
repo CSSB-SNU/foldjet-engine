@@ -225,6 +225,8 @@ K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
 #: Native 64-token K1 tile at D256 (measurement route): one consumer warpgroup per CTA, two CTAs per SM, n64 weight blocks
 K1_NATIVE64_256 = (1, 64, 8, 1, 2)
 NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
+#: The any-L inference K3 as a 64-token tile with one consumer warpgroup (measurement route; h100_b200style_static.patch_t64)
+K3_T64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_T64", "0") != "0"
 #: Bidirectional contraction through ``_h100_bmm.bmm`` (no cuBLAS workspace); measurement switch
 WSFREE_BIDIR = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
 #: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
@@ -833,6 +835,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         from . import h100_b200style_static as S
 
         bal3 = (0, 0)
+        t64 = False
         pipe = ds is None and (d, h) in S.PIPELINED  # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training
         assert plan is None or pipe
         assert not regen or (pipe and save)
@@ -844,11 +847,14 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             )
         elif not save and ds is None:
             icfg = _inference_output_config(d)
-            if BALANCE_K3 and m % 128 == 0 and plan is None:
+            if BALANCE_K3 and not K3_T64 and m % 128 == 0 and plan is None:
                 from . import h100_b200style_balance as _B
 
                 bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // icfg[0]))
-            kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]))
+            t64 = K3_T64 and d == 256 and not bal3[0] and plan is None
+            if t64:
+                icfg = (icfg[0], 2 * icfg[1], *icfg[2:])
+            kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]), t64=t64)
         else:
             if BALANCE_K3_SAVE and save and d in BALANCE_SAVE_WIDTHS and m % 128 == 0 and plan is None:
                 from . import h100_b200style_balance as _B
@@ -858,7 +864,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         bn = cfg[0]
         fields = [
             I._map(tri, [64, 64], [m, h], [m * 2]),
-            I._map(x, [64, 128], [d, m], [d * 2]),
+            I._map(x, [64, 64 if t64 else 128], [d, m], [d * 2]),
             I._map(wpf, [64, bn], [h, d], [h * 2]),
             I._map(wgf, [64, bn], [d, d], [d * 2]),
             I._map(x, [64, 64], [d, m], [d * 2]),
@@ -874,7 +880,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             vec,
             xs,
             m,
-            m // 128,
+            m // (64 if t64 else 128),
             ds,
             pv,
             gv,
@@ -892,8 +898,8 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
 
             fields += k3_fields(plan, n, x, y)
         kernel.launch(
-            (num_sms(x.device.index) if bal3[0] else min(m // 128, num_sms(x.device.index)), 1, 1),
-            (384, 1, 1),
+            (num_sms(x.device.index) if bal3[0] else min(m // (64 if t64 else 128), num_sms(x.device.index)), 1, 1),
+            (256 if t64 else 384, 1, 1),
             [T._launch_module().Struct(fields)],
             smem,
         )
