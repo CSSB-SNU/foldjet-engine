@@ -762,7 +762,7 @@ class TriangleAttention(_TriangleAttentionBase):
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 13,
+        "cuda:h100_sm90": 14,
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 77,
     }
@@ -821,7 +821,7 @@ class TriangleAttentionAF3(_TriangleAttentionBase):
         **_TriangleAttentionBase.backend_versions,
         "cuda:5090_sm120": 6,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 14,
+        "cuda:h100_sm90": 15,
     }
 
     transposed_bias = False
@@ -863,7 +863,7 @@ class _TriangleAttentionFp32Softmax(_TriangleAttentionBase):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
-        "cuda:h100_sm90": 14,
+        "cuda:h100_sm90": 15,
     }
     #: RoseTTAFold3: the gate and the out-projection carry a bias.
     _projection_biases: bool = False
@@ -992,7 +992,7 @@ class TriangleAttentionChai1(_TriangleAttentionFp32Softmax):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionFp32Softmax.backend_versions,
-        "cuda:h100_sm90": 10,
+        "cuda:h110_sm90": 10,
     }
 
     untransposed_output = True
@@ -1009,7 +1009,7 @@ class TriangleAttentionChai1Confidence(_TriangleAttentionFp32Softmax):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionFp32Softmax.backend_versions,
-        "cuda:h100_sm90": 9,
+        "cuda:h100_sm100": 9,
     }
 
     dual_output = True
