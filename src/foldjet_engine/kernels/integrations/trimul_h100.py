@@ -188,6 +188,8 @@ TRAINING_GRANULE = 128
 LENGTH_GRANULE = 64
 #: Inference of one sample at L % 128 == 64: the any-L row form (``rowpad``) instead of the token-flat path (A/B measurement switch)
 ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+#: A/B measurement switch (default off): the any-L row form at L % 128 == 0 as well (D256 / D384 / D512 one-direction inference)
+ROWPAD_EVEN128 = os.environ.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
 #: D256 one-direction inference at L192: the port (wave-balanced K1 / K3, ``h100_b200style.ODD64_BALANCE``) instead of the packaged K1 / K3
 D256_ODD64_PORT = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_L192_PORT", "1") != "0"
 MAX_TRAINING_LENGTH = 10240
@@ -271,10 +273,11 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         and pair.ndim == 4
         and pair.shape[0] == 1
         and (hasattr(module, "outgoing") or pair.shape[-1] in (256, 384, 512))
+        and pair.shape[-1] != 512  # (no any-L K3 at D512: h100_b200style.rowpad_serves)
         and pair.shape[-1] in (256, 384, 512, *_INFER_WIDTHS)
         and 16 <= pair.shape[1] <= MAX_TRAINING_LENGTH
-        and pair.shape[1] % TRAINING_GRANULE != 0
-        and (ROWPAD_ODD64 or pair.shape[1] % LENGTH_GRANULE != 0)
+        and (pair.shape[1] % TRAINING_GRANULE != 0 or ROWPAD_EVEN128)
+        and (ROWPAD_ODD64 or ROWPAD_EVEN128 or pair.shape[1] % LENGTH_GRANULE != 0)
     )
     if (
         not pair.is_cuda
@@ -717,7 +720,12 @@ def _update_inference_one(module, pair, mask, *, bidirectional, out=None):
 #: at L1000-2048 (record trimul_h100_vs_anthropic_15pct_20261030.md); the packaged path stays faster below.
 ROWPAD_FROM = {64: 1000, 128: 768}
 #: One sample at L % 128 == 64 takes the any-L form from these lengths on (the packaged K1 / K3 pay a half-empty last tile there).
-ROWPAD_ODD64_FROM = {128: 192}
+ROWPAD_ODD64_FROM = {128: 64}
+#: One sample at these 128-multiple lengths takes the any-L form below ROWPAD_FROM too: a same-process ladder (D128, one direction, warm graph) measured it
+#: 0.94-0.97x the token-flat route at L64 / 256 / 384 / 512 / 640 and 1.06x (slower) at L128; and fp64 rms 2 % lower, max equal or lower.
+ROWPAD_B1_LENGTHS = {128: frozenset({64, 256, 384, 512, 640})}
+#: B samples (L % 16 == 0) take the any-L form from these lengths on: 0.80-0.99x the token-flat route at L64-704 (B3), same accuracy or better.
+ROWPAD_BATCH_FROM = {128: 64}
 ROWPAD64_SMALL = True
 
 
@@ -732,6 +740,8 @@ def _rowpad_small(module, pair, mask, bidirectional):
         and pair.shape[1] == pair.shape[2]
         and (
             ROWPAD_FROM[pair.shape[-1]] <= pair.shape[1]
+            or (ROWPAD64_SMALL and pair.shape[0] > 1 and ROWPAD_BATCH_FROM.get(pair.shape[-1], MAX_TRAINING_LENGTH + 1) <= pair.shape[1])
+            or (ROWPAD64_SMALL and pair.shape[0] == 1 and pair.shape[1] in ROWPAD_B1_LENGTHS.get(pair.shape[-1], ()))
             or (
                 ROWPAD64_SMALL
                 and pair.shape[0] == 1

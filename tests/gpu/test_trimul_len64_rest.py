@@ -99,3 +99,19 @@ def test_folded_weights_follow_the_parameters():
     fresh.load_state_dict(ref.state_dict())
     fresh.set_master_weights()
     assert torch.equal(second, _run(fresh.set_backend("cuda").eval(), pair, mask))
+
+
+def test_d512_any_length_is_refused_not_launched():
+    """D512's K3 (k3reorder.cu) has no row-pad form: an L that is no multiple of 64 used to launch the row-pad K3 on it (illegal instruction)."""
+    x = torch.empty((1, 200, 200, 512), dtype=torch.bfloat16, device="meta")
+    assert not h100_b200style.rowpad_serves(x, 0)
+    assert h100_b200style.rowpad_serves(torch.empty((1, 200, 200, 256), dtype=torch.bfloat16, device="meta"), 0)
+
+
+@pytest.mark.parametrize("length,batch,expected", [(64, 1, True), (128, 1, False), (256, 1, True), (384, 1, True), (512, 1, True), (640, 1, True), (704, 1, True),
+                                                   (192, 3, True), (128, 3, True), (768, 1, True)])
+def test_d128_row_pad_route_table(length, batch, expected):
+    """The measured D128 one-direction table (same-process ladder): the row-pad form where it is faster than the token-flat one."""
+    m = TriangleMultiplication(128, outgoing=True, p_drop=0.0).cuda().float()
+    pair = torch.empty((batch, length, length, 128), dtype=torch.bfloat16, device="cuda")
+    assert integration._rowpad_small(m, pair, None, False) is expected

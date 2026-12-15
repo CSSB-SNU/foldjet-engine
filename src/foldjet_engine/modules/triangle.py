@@ -1435,7 +1435,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 9,
+        "cuda:h100_sm90": 10,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }
@@ -1653,7 +1653,7 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
         "anthropic": 3,
         "anthropic:a100_sm80": 4,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 4,
+        "cuda:h100_sm90": 5,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }

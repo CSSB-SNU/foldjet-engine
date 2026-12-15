@@ -324,6 +324,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   FMA per value: planes within 1 bf16 ulp of version 6 (module version unchanged: only this backend's bits move)
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
+- **10** (2026-12-15, len64 row-pad): one-direction D128 inference takes the any-L (row-pad) form at L64 / 256 / 384 / 512 / 640 for one sample (0.94-0.97x the token-flat route; L128 stays token-flat, 1.06x there) and for B samples (L % 16 == 0) at every L from 64 (0.80-0.99x); outputs differ at bf16 level from version 9 (fp64 rms 2 % lower, max equal or lower)
 
 ### `cuda:5090_sm120`
 
@@ -413,6 +414,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **2** (2026-11-12): the training row-dropout scale by the H100 Philox kernel, the small-L inference tiles of the TriMul table
 - **3** (2026-11-13): fp32-master weight casts once per parameter version
 - **4** (2026-11-15): as TriangleMultiplication 8 (K3 pipeline macros, bitwise unchanged)
+- **5** (2026-12-15): as TriangleMultiplication 10 (D128 row-pad route table)
 
 ### `cuda:5090_sm120`
 
