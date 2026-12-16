@@ -15,8 +15,8 @@ _ROUNDED: dict = _capture.weight_cache("conditioned_transition.tf32_rounded_weig
 
 
 def round_tf32(w: torch.Tensor) -> torch.Tensor:
-    """``w`` rounded to TF32 (to nearest, ties away: cuBLAS's rounding), once per weight version (inference only: a capture reads the eager
-    warm-up's copy)."""
+    """``w`` rounded to TF32 (to nearest, ties away: cuBLAS's rounding), once per weight version (a capture outside `static_weights()`
+    makes its own copy, so a replay reads the weights as they are then)."""
     from ..._tf32 import tf32_grid
 
     return _capture.lookup(
@@ -24,7 +24,6 @@ def round_tf32(w: torch.Tensor) -> torch.Tensor:
         (w.data_ptr(), w._version, tuple(w.shape)),
         lambda: (tf32_grid(w.contiguous()), w),  # the entry holds ``w``: a freed weight's address cannot alias another while it lives
         limit=_capture.BLOCK_CACHE_LIMIT,
-        capture_reads_eager=True,
     )[0]
 
 

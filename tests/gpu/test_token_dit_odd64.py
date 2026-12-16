@@ -158,3 +158,38 @@ def test_training_fp32_native64_tf32_cores_bitwise(monkeypatch: pytest.MonkeyPat
     (y0, g0), (y1, g1) = runs
     assert torch.equal(y0, y1) and len(g0) == len(g1)
     assert all(torch.equal(a, b) for a, b in zip(g0, g1, strict=True))
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
+@pytest.mark.parametrize("length", [256, 320])
+def test_inference_fp32_capture_reads_live_weights(length: int) -> None:
+    """A capture outside ``static_weights()`` makes its own weight packs (the fp32 SwiGLU / squeeze forms included): a replay after an in-place
+    weight update is bitwise the eager call with the updated weights."""
+    from foldjet_engine.capture import clear_weight_caches
+
+    m = _module("float32", 128).eval().requires_grad_(False).set_backend("cuda")
+    inp = _inputs(m, length, torch.float32)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.no_grad(), torch.autocast("cuda", enabled=False):
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    first = m(**inp).clone()
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            with torch.cuda.graph(graph):
+                out = m(**inp)
+            for factor in (1.01, 1.02):
+                for p in m.parameters():
+                    p.mul_(factor)
+                graph.replay()
+                torch.cuda.synchronize()
+                got = out.clone()
+                ref = m(**inp)
+                assert not torch.equal(got, first)
+                assert torch.equal(got, ref), (factor, float((got - ref).abs().max()))
+    finally:
+        del graph
+        clear_weight_caches()
