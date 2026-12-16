@@ -527,3 +527,30 @@ Findings that decided the design (uni D512 L320, fronts fwd / bwd, microseconds)
   runs in lockstep and the remote release of every slot adds a round trip;
 - the earlier in-warpgroup variant (two accumulator sets, the next block's first MMAs issued before the epilogue) is rejected by ptxas ("wgmma.mma_async instructions are serialized
   due to non wgmma instructions reading accumulator registers"), so it cannot overlap anything.
+
+### Training at the 64-multiple lengths, fourth round: the preserved plan at odd multiples of 64 (2026-12-16)
+
+The cliff left after the third round was a route boundary, not a tile effect: L384 / L768 train on the preserved wide plan (forward front saves the
+gate / projection preactivations, the backward has no front recompute) and every other length on the port, which is 10-13 % dearer per pair token
+(single D512, ns per pair token: port 33.2 / 32.5 / 31.0 at L256 / 320 / 512, preserved plan 28.3 at L384). The only part of the preserved plan tied to
+128-token tiles is the fused contraction + gate backward (`contract_gp_*`, 128 x 128 tiles of a pair plane). At odd multiples of 64 that step is the
+plane contraction by cuBLAS into the output planes of W_l / W_r and `gp_epilogue_t64.cu` in place (runs of 8 pair tokens, no tile of the plane);
+all other kernels are the L384 ones (run-time token count). Cells: `trimul_h100.LEGACY_ODD64_TRAINING` (B = 1; listed where measured faster).
+
+Same-process A/B against fa8a1a5b6, step ms (forward + backward, p_drop 0.25, warm CUDA graph, median of 2), cliff = (t / L) over the mean of the
+neighbours' t / L:
+
+| cell | L192 | L320 | L448 | L576 | L704 |
+|---|---|---|---|---|---|
+| D512 outgoing, ms | 1.359 -> 1.264 | 3.362 -> 3.188 | 6.252 -> 5.960 | 10.42 -> 10.00 | 15.48 -> 15.07 |
+| D512 outgoing, cliff | 1.024 -> 0.953 | 1.089 -> 1.025 | 1.041 -> 0.985 | 1.005 -> 0.963 | 1.038 -> 1.010 |
+| D512 incoming, ms | 1.361 -> 1.267 | 3.340 -> 3.200 | 6.210 -> 5.978 | 10.38 -> 10.05 | 15.55 -> 15.04 |
+| D512 incoming, cliff | 1.026 -> 0.955 | 1.075 -> 1.033 | 1.032 -> 0.997 | 1.003 -> 0.974 | 1.042 -> 1.009 |
+| bidirectional D512, ms | 2.195 -> 2.102 | 5.544 -> 5.360 | 10.63 -> 10.06 | 17.65 -> 16.94 | 26.45 -> 25.90 |
+| bidirectional D512, cliff | 1.011 -> 0.969 | 1.080 -> 1.045 | 1.049 -> 0.993 | 1.004 -> 0.963 | 1.048 -> 1.034 |
+| bidirectional D256, ms | 0.915 -> 0.843 | 2.103 -> 1.991 | 3.758 -> 3.675 | 6.177 -> 6.046 | 9.296 -> 9.250 |
+| bidirectional D256, cliff | 1.066 -> 0.982 | 1.071 -> 1.013 | 1.028 -> 1.006 | 1.005 -> 0.983 | 1.018 -> 1.008 |
+
+At L192 also D256 outgoing / incoming (cliff 1.061 / 1.060 -> 0.991 / 0.989), D384 outgoing / incoming (1.057 / 1.059 -> 1.031 / 1.028) and bidirectional
+D384 (1.049 -> 1.038). Still above 1.05, all at L320 with the preserved plan measured no faster than the port: D256 outgoing / incoming 1.064 / 1.056,
+D384 outgoing / incoming 1.069 / 1.056, bidirectional D384 1.055. The multiples of 128 do not change route.

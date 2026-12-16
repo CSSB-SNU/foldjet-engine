@@ -229,6 +229,19 @@ def _batch_ok(pair, inference=False) -> bool:
 #: (D384, L768) and (D512, L384). Every other length keeps the B200-style port, which is 1.2-2.1x faster than the
 #: general path wherever the preserved path does not exist.
 _LEGACY_TRAINING_WIDTHS = (256, 384, 512)
+#: One-sample training at odd multiples of 64 on the preserved plan (saved preactivations, no front recompute in the backward;
+#: ``h100_wide_training.ODD64_LENGTHS``), (D, bidirectional) -> the lengths where it measured faster than the port (CUDA graph,
+#: forward + backward). The port is 10-13 % dearer per pair token than the preserved plan, so with L384 / L768 alone on it the odd
+#: lengths beside them were a length cliff (D512: L320 1.075-1.080). Not listed (port as fast or faster): D256 one direction from
+#: L320, D384 from L320.
+LEGACY_ODD64_TRAINING = {
+    (256, False): frozenset({192}),
+    (384, False): frozenset({192}),
+    (512, False): frozenset({192, 320, 448, 576, 704}),
+    (256, True): frozenset({192, 320, 448, 576, 704}),
+    (384, True): frozenset({192}),
+    (512, True): frozenset({192, 320, 448, 576, 704}),
+}
 _LEGACY_BIDIR_INFERENCE_CELLS = ((384, 768), (512, 384))
 
 
@@ -252,7 +265,11 @@ def _legacy_native_faster(module, pair, inference):
             # port's extra fold launch: L128 0.89 / 1.01x Anthropic with / without a mask vs 0.83 / 0.92x)
             return d == 256 and n < 256 and (n % 128 == 0 or not D256_ODD64_PORT)
         return (d, n) in _LEGACY_BIDIR_INFERENCE_CELLS
-    return n in (384, 768) and d in _LEGACY_TRAINING_WIDTHS
+    if n in (384, 768):
+        return d in _LEGACY_TRAINING_WIDTHS
+    if getattr(module, "skip_masked_rows", False):  # masked-row tile skipping is the port's
+        return False
+    return pair.ndim == 4 and pair.shape[0] == 1 and n in LEGACY_ODD64_TRAINING.get((d, not hasattr(module, "outgoing")), ())
 
 
 def _b200style_serves(module, pair, inference=False, padded=False):
@@ -391,7 +408,7 @@ def _serves_one(module, pair: torch.Tensor) -> bool:
         or not (
             _training_length(pair.shape[1])
             if _native_buckets_enabled(pair) or (pair.shape[-1] == 64 and _native_training_enabled())
-            else pair.shape[1] in (384, 768)
+            else pair.shape[1] in (384, 768) or _legacy_native_faster(module, pair, False)
         )
         or (pair.shape[-1] > 128 and pair.shape[1] > 1024)  # D256+ beyond L1024: the B200-style port only (above)
     ):
@@ -527,6 +544,7 @@ def _update_one(module, pair, mask, dropscale, *, bidirectional=True):
         _b200style_serves(module, pair)
         or _native_buckets_enabled(pair)
         or _selected_native_training(module, pair)
+        or (pair.shape[-1] in _LEGACY_TRAINING_WIDTHS and _legacy_native_faster(module, pair, False))
         or _selected_d64_training(module, pair)
         or (pair.shape[-1] == 64 and _native_training_enabled())
     ):
@@ -894,7 +912,11 @@ def serves_single(module, pair: torch.Tensor) -> bool:
     return (
         (one.shape[-1] in SINGLE_TRAINING_WIDTHS or one.shape[-1] in _INFER_WIDTHS)
         and (
-            one.shape[-1] != 512 or _native_buckets_enabled(one) or _selected_native_training(module, one) or _b200style_serves(module, one)
+            one.shape[-1] != 512
+            or _native_buckets_enabled(one)
+            or _selected_native_training(module, one)
+            or _b200style_serves(module, one)
+            or _legacy_native_faster(module, one, False)
         )
         and _serves_one(module, one)
     )

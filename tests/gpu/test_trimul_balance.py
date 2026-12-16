@@ -5,6 +5,7 @@ weight blocks (K1) / column blocks (K3). The outputs are bit-identical to the pl
 import pytest
 import torch
 
+from foldjet_engine.kernels.integrations import trimul_h100
 from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style, h100_b200style_direct, h100_b200style_ss_regtune
 from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_balance as B
 from foldjet_engine.modules import BidirectionalTriangleMultiplication, TriangleMultiplication
@@ -83,6 +84,7 @@ def test_balanced_training_matches_the_plain_schedule(d, bidirectional, length, 
     schedule differ by the same few bf16 ulps)."""
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_gemm, h100_b200style_ss_saved
 
+    monkeypatch.setattr(trimul_h100, "LEGACY_ODD64_TRAINING", {})  # the port's kernels (some of these cells train on the preserved plan)
     ref, g = _module(d, bidirectional)
     kern = ref.set_backend("cuda").train()
     pair = torch.randn(1, length, length, d, device="cuda", generator=g).bfloat16()
@@ -167,6 +169,7 @@ def test_native_64_token_fronts_match_the_128_token_fronts(bidirectional, length
     gradient and every parameter gradient bit-identical to the 128-token fronts' (the same MMAs in the same order per output element)."""
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_ss_saved
 
+    monkeypatch.setattr(trimul_h100, "LEGACY_ODD64_TRAINING", {})  # the port's fronts (D512 B = 1 trains on the preserved plan here)
     ref, g = _module(512, bidirectional)
     kern = ref.set_backend("cuda").train()
     pair = torch.randn(1, length, length, 512, device="cuda", generator=g).bfloat16()

@@ -64,9 +64,20 @@ def _bmm(a, b, *, out):
     return _H100_BMM.bmm(a, b, out=out)
 
 
+#: Odd multiples of 64 the wide training (bidirectional and, through ``h100_uni_wide_training``, single direction) takes besides
+#: L384 / L768. Every kernel of the plan works on runs of pair tokens or on 64-token tiles, except the fused 128 x 128
+#: contraction + gate backward (``contract_gp_*``), which is cuBLAS + ``gp_epilogue_t64.cu`` there (``_contract_gp_odd``).
+ODD64_LENGTHS = (192, 320, 448, 576, 704)
+
+
 def supports(width, length):
     # Tuple membership compares values: it also works for symbolic sizes under Dynamo.
-    return width in (256, 384, 512) and length in (384, 768)
+    return width in (256, 384, 512) and length in (384, 768, *ODD64_LENGTHS)
+
+
+def _family(length):
+    """The qualified cell whose sources and grids a length takes: an odd multiple of 64 runs the L384 set (run-time token count)."""
+    return 768 if length == 768 else 384
 
 
 # --------------------------------------------------------------------------- build
@@ -490,7 +501,7 @@ def _lt(cell, name, a, b, out, workspace, donor=None):
     """out = a @ b (per batch) with the cell's selected algorithm; returns it."""
     a, b, out = (t.unsqueeze(0) if t.ndim == 2 else t for t in (a, b, out))
     problem = _lt_problem(*(_layout_key(t) for t in (a, b, out)))
-    frozen = _frozen()[f"{cell[0]}-{cell[1]}"].get(name)
+    frozen = _frozen().get(f"{cell[0]}-{cell[1]}", {}).get(name)
     algo = problem.algorithm(f"{cell[0]}-{cell[1]} {name}", frozen, donor)
     one, zero = ctypes.c_float(1), ctypes.c_float(0)
     ad, bd, dd = problem.layouts
@@ -636,13 +647,23 @@ def _triangle(cell, ab, tri, workspace):
     """tri = [outgoing | incoming] contraction of the saved left/right planes."""
     D = cell[0]
     H = 2 * D
-    frozen = _frozen()[f"{D}-{cell[1]}"]
+    frozen = _frozen().get(f"{D}-{cell[1]}", {})
     ops = (("fw0", ab[:D], ab[H : H + D].transpose(-1, -2), tri[:D]), ("fw1", ab[D:H].transpose(-1, -2), ab[H + D :], tri[D:]))
     for name, a, b, out in ops:
         if name in frozen:
             _lt(cell, name, a, b, out, workspace)
         else:
-            _bmm(a, b, out=out)
+            _plane_bmm(a, b, out)
+
+
+def _plane_bmm(a, b, out):
+    """One plane contraction: the training cuBLASLt pick of the odd lengths where there is one, else ``_bmm``."""
+    if a.shape[-1] in ODD64_LENGTHS:
+        from .h100_b200style_gemm import bmm as selected
+
+        if selected(a, b, out):
+            return
+    _bmm(a, b, out=out)
 
 
 def _output_norm(cell, tri, norm, go, bo, mu, rs, delta):
@@ -692,7 +713,7 @@ def forward(leaves, mask, ds):
     n, D = x.shape[1], x.shape[-1]
     cell = (D, n)
     if not supports(D, n):
-        raise ValueError(f"wide TriMul training covers D256/384/512 at L384/768, not {cell}")
+        raise ValueError(f"wide TriMul training covers D256/384/512 at L384/768 and {ODD64_LENGTHS}, not {cell}")
     M, H = n * n, 2 * D
     mask = _pair_mask(mask, n)
     saved = saved_like(x)
@@ -754,8 +775,8 @@ def _output_ln(cell, tri, dt, dn, mu, rs, go, dgo, dbo, defer=False):
     minblocks = 3 if D == 256 else 2
     defines = _defines(MW_MINB=1, MW_K1_STREAM=0, WIDTH=D, LN_ROWS=rows, LN_DN_TMA=1, LN_FENCE=0, LN_MINBLOCKS=minblocks)
     defines += _defines(MW_LN_PARTIALS=1)
-    source = f"output_ln_d{D}_l{n}.cu" if n == 384 or D == 512 else "output_ln_l768.cu"
-    if n == 384:
+    source = f"output_ln_d{D}_l{_family(n)}.cu" if _family(n) == 384 or D == 512 else "output_ln_l768.cu"
+    if _family(n) == 384:
         # One 3D map per tensor: [M, 64 channels, H/64 groups] for tri/dt, rows for dn.
         swizzle = "64B" if rows == 32 else "32B"
         maps = [_map(t, [rows, 64, H // 64], [M, 64, H // 64], [M * 2, M * 128], swizzle) for t in (tri, dt)]
@@ -783,9 +804,36 @@ def _output_ln(cell, tri, dt, dn, mu, rs, go, dgo, dbo, defer=False):
     finish_affine_partials(pg, pb, dgo, dbo)
 
 
+def _contract_gp_odd(dt, ab, pre, mask, gp, direction=0):
+    """``_contract_gp`` at an odd multiple of 64: the plane gradients dl / dr from cuBLAS into the output planes of W_l / W_r,
+    then the gate/projection preactivation gradients in place (``gp_epilogue_t64.cu``). direction 0: bidirectional; 1 / 2:
+    single direction outgoing / incoming."""
+    H, n = dt.shape[0], dt.shape[1]
+    D = H if direction else H // 2
+    left, right = ab[:H], ab[H:]
+    dl, dr = gp[0].view(H, n, n), gp[2].view(H, n, n)
+    out = slice(0, H if direction == 1 else 0 if direction == 2 else D)
+    inc = slice(out.stop, H)
+    if out.stop > 0:
+        _plane_bmm(dt[out], right[out], dl[out])
+        _plane_bmm(dt[out].transpose(-1, -2), left[out], dr[out])
+    if inc.start < H:
+        _plane_bmm(right[inc], dt[inc].transpose(-1, -2), dl[inc])
+        _plane_bmm(left[inc], dt[inc], dr[inc])
+    k = _kernel("gp_epilogue_t64.cu", "mw_wide_gp_epilogue", "upstream", _gp_odd_defines(D, direction))
+    M = n * n
+    _launch(k, ((M // 8 + 255) // 256, 2 * H, 1), 256, 0, _params(f"gp_epilogue{H}", [pre, mask, *gp, M]))
+
+
+def _gp_odd_defines(D, direction):
+    return _defines(WIDTH=D, GP_DIR=1 if direction else 0)
+
+
 def _contract_gp(cell, dt, ab, pre, mask, gp):
     """Fused incoming/outgoing contraction and gate/projection gradient (D384/D512)."""
     D, n = cell
+    if n in ODD64_LENGTHS:
+        return _contract_gp_odd(dt, ab, pre, mask, gp)
     M, H = n * n, 2 * D
     defines = _defines(WIDTH=D)
     if n == 768:
@@ -843,10 +891,10 @@ def _source_d256(cell, xn, w1, dl, dr, gp, mask, partial):
     """D256 gate/projection derivatives from dl/dr and split-K input-weight partials."""
     D, n = cell
     M, H = n * n, 2 * D
-    splits = 8 if n == 384 else 16
+    splits = 8 if _family(n) == 384 else 16
     defines = _defines(WEIGHT_SPLITS=splits)
     smem = 114816 + 256
-    if n == 384 or (n == 768 and T.d256_register_source_enabled()):
+    if _family(n) == 384 or (n == 768 and T.d256_register_source_enabled()):
         # 208-register workers, 32-register producer: pool of 120 admits two CTAs.
         k = _kernel(
             "source_d256_l384.cu",
@@ -872,7 +920,7 @@ def _input_ln(cell, x, dxn, dy, dx, gi, dgi, dbi, partial, dw, dwg, cooperative,
     defines += _defines(MW_LN_PARTIALS=1)
     smem = max(3 * 16 * D * 2 + 128, 2 * 4 * D * 4) + D * 4
     maps = [_map(t, [64, 16], [D, M], [D * 2]) for t in (x, dxn, dy, dx)]
-    if n == 384:
+    if _family(n) == 384:
         source, entry = ("input_ln_d384_l384.cu" if D == 384 else "input_ln_l384.cu"), "mw_independent_input_ln"
     elif D == 512:
         source, entry = "input_reduce_d512_l768.cu", "mw_wide_joint_input_reduce"
@@ -896,7 +944,7 @@ def _split_input_dw(cell, dxin, xn, partial, workspace, joint):
     """Split-K FP32 input (and, if ``joint``, output-gate) weight partials."""
     D, n = cell
     M = n * n
-    splits = {(384, 384): 8, (384, 768): 16, (512, 384): 4, (512, 768): 16}[cell]
+    splits = {(384, 384): 8, (384, 768): 16, (512, 384): 4, (512, 768): 16}[(D, _family(n))]
     step = M // splits
     rows = 9 * D if joint else 8 * D
     first = 0 if joint else D
@@ -994,10 +1042,10 @@ def backward(leaves, mask, ds, saved, dy, master=False):
 
     if D == 512:
         donor = _lt_problem(*(_layout_key(t.unsqueeze(0)) for t in (norm, wp.t(), proj))).algorithm(
-            f"{D}-{n} proj", _frozen()[f"{D}-{n}"].get("proj")
+            f"{D}-{n} proj", _frozen().get(f"{D}-{n}", {}).get("proj")
         )
         _delta_projection(cell, saved, wp, proj, go, bo, workspace, donor)
-    affine = [dgo, dbo, dgi, dbi] if n == 384 else None
+    affine = [dgo, dbo, dgi, dbi] if _family(n) == 384 else None
     _gate(cell, proj, gate, dy, ds, dp, dxin[:D], affine)
     _lt(cell, "dn", dp, wp, dn, workspace)
     if D == 256 and n == 384:
@@ -1017,10 +1065,17 @@ def backward(leaves, mask, ds, saved, dy, master=False):
         _lt(cell, "dwg", dxin[:D], xn.reshape(M, D), dwg, workspace)
         out_affine = _output_ln(cell, tri, dt, dn, mu, rs, go, dgo, dbo, defer=fused_glue)
         dl, dr = torch.empty_like(tri), torch.empty_like(tri)
-        _lt(cell, "bc0", dt[:D], ab[H : H + D], dl[:D], workspace)
-        _lt(cell, "bc1", dt[:D].transpose(-1, -2), ab[:D], dr[:D], workspace)
-        _lt(cell, "bc2", ab[H + D :], dt[D:].transpose(-1, -2), dl[D:], workspace)
-        _lt(cell, "bc3", ab[D:H], dt[D:], dr[D:], workspace)
+        planes = (
+            ("bc0", dt[:D], ab[H : H + D], dl[:D]),
+            ("bc1", dt[:D].transpose(-1, -2), ab[:D], dr[:D]),
+            ("bc2", ab[H + D :], dt[D:].transpose(-1, -2), dl[D:]),
+            ("bc3", ab[D:H], dt[D:], dr[D:]),
+        )
+        for name, a, b, out in planes:
+            if n in ODD64_LENGTHS:
+                _plane_bmm(a, b, out)
+            else:
+                _lt(cell, name, a, b, out, workspace)
         _source_d256(cell, xn, saved[8], dl, dr, gp, mask, partial)
     else:
         pre = saved[8]
@@ -1038,7 +1093,7 @@ def backward(leaves, mask, ds, saved, dy, master=False):
             _weight_reduce_d512(cell, partial, dwp)
         else:
             _mm(dp.t(), norm, out=dwp, **({"out_dtype": torch.float32} if master else {}))
-        joint = cell in ((384, 384), (512, 768))
+        joint = (D, _family(n)) == (384, 384) or cell == (512, 768)
         if not joint:
             _lt(cell, "dwg", dxin[:D], xn.reshape(M, D), dwg, workspace)
         out_affine = _output_ln(cell, tri, dt, dn, mu, rs, go, dgo, dbo, defer=fused_glue)
@@ -1063,7 +1118,7 @@ def backward(leaves, mask, ds, saved, dy, master=False):
     _lt(cell, "dx", dxin.t(), wcat, dxn, workspace)
     if cell == (512, 768):
         main.wait_stream(side)  # the input reduction reads the side stream's partials
-    joint = cell in ((384, 384), (512, 768))
+    joint = (D, _family(n)) == (384, 384) or cell == (512, 768)
     in_affine = _input_ln(
         cell, x, dxn, dy, dx, gi, dgi, dbi, partial, dw, dwg if joint else None, cooperative=n == 768, master=master, defer=fused_glue
     )
@@ -1101,26 +1156,28 @@ def prebuild_units(D, n, masters):
             ("compact_projection_fallback_d512.cu", fw, compact, None),
         ]
     gate = _defines(MW_MINB=1, MW_K1_STREAM=0, WIDTH=D) + (_defines(TMN_SIGMOID_TANH=1) if D != 512 else ())
-    units.append(("gate_affine.cu" if n == 384 else "gate.cu", fw, gate, None))
+    units.append(("gate_affine.cu" if _family(n) == 384 else "gate.cu", fw, gate, None))
     rows = 32 if D == 256 or (D, n) == (384, 768) else 16
     out_ln = _defines(MW_MINB=1, MW_K1_STREAM=0, WIDTH=D, LN_ROWS=rows, LN_DN_TMA=1, LN_FENCE=0, LN_MINBLOCKS=3 if D == 256 else 2)
-    out_src = f"output_ln_d{D}_l{n}.cu" if n == 384 or D == 512 else "output_ln_l768.cu"
+    out_src = f"output_ln_d{D}_l{_family(n)}.cu" if _family(n) == 384 or D == 512 else "output_ln_l768.cu"
     for native in (False, True):
         units.append((out_src, up, out_ln + (_defines(MW_LN_PARTIALS=1) if native else ()), None))
     if D == 256:
         if n == 384:
             units.append(("contract_d256_l384.cu", up, _defines(ROW_GROUPS=2, GRID_ORDER=1, MIN_BLOCKS=1, CONTRACT_SLOTS=3), None))
-        splits = _defines(WEIGHT_SPLITS=8 if n == 384 else 16)
+        splits = _defines(WEIGHT_SPLITS=8 if _family(n) == 384 else 16)
         units.append(("source_d256_l384.cu", up, splits, ("mw_d256_register_budget_source", 120, 208)))
         if n == 768:
             units.append(("source_d256_l768.cu", up, splits, None))
+    elif n in ODD64_LENGTHS:
+        units.append(("gp_epilogue_t64.cu", up, _gp_odd_defines(D, 0), None))
     else:
         src = "contract_gp_l768.cu" if n == 768 else "contract_gp_d384_l384.cu" if D == 384 else "contract_gp_d512_l384.cu"
         units.append((src, up, _defines(WIDTH=D), None))
     if (D, n) == (512, 768):
         for master in masters:
             units.append(("weight_reduce_d512_l768.cu", up, _defines(MASTER_FP32=int(master), WIDTH=D, WEIGHT_SPLITS=32), None))
-    if n == 384:
+    if _family(n) == 384:
         in_src = "input_ln_d384_l384.cu" if D == 384 else "input_ln_l384.cu"
     else:
         in_src = "input_reduce_d512_l768.cu" if D == 512 else "input_reduce_l768.cu"
