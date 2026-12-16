@@ -120,11 +120,14 @@ def prebuild(target, _rows):
     from foldjet_engine.kernels.integrations import pwa_fp8
 
     natives, pair, value, f8 = set(), set(), set(), set()
+    pair_infer_448 = set()
     f8_train = False
     for r in family_rows("pair_weighted_averaging"):
         d = _kv(r["dims"])
         shape = (int(d["d_msa"]), int(d["d_pair"]), int(d["n_head"]), int(d["d_hidden"]))
         if shape == base or pwa_train.pair_only_wide(*shape):  # pair_only_wide: these MSA kernels + pwa_wide's pair kernels
+            if shape != base and r["mode"] == "eval" and shape[1] in pwa_wide.PAIR_CFG_INFER_448 and 448 in r["lengths"]:
+                pair_infer_448.add(shape[1])
             if shape != base:
                 pair.add(shape[1])
             if r["mode"] == "eval":
@@ -137,6 +140,8 @@ def prebuild(target, _rows):
                 natives.add(False)
                 f8_train = True  # the opt-in FP8 training route (docs/fp8_training.md, pwa_fp8_train: 8 x 32 widths, d_msa 64)
         elif pwa_wide.supported(*shape):
+            if r["mode"] == "eval" and shape[1] in pwa_wide.PAIR_CFG_INFER_448 and 448 in r["lengths"]:
+                pair_infer_448.add(shape[1])
             pair.add(shape[1])
             value.add((shape[0], shape[3]))
             if r["mode"] == "eval" and (shape[0], shape[3]) in pwa_fp8.WIDE:  # the opt-in FP8 route (docs/fp8.md, pwa_fp8.forward_wide)
@@ -145,6 +150,8 @@ def prebuild(target, _rows):
         yield functools.partial(pwa_train._k, native)
     for dz in sorted(pair):
         yield functools.partial(pwa_wide._pair, dz)
+    for dz in sorted(pair_infer_448):  # the inference build of the pair kernel at N 448 (pwa_wide.PAIR_CFG_INFER_448)
+        yield functools.partial(pwa_wide._pair, dz, 448)
     for dm, dh in sorted(value):
         yield functools.partial(pwa_wide._value, dm, dh)
     if value:  # the backward aux kernels of the wide widths (dropout-mask pass, BIG dv permute-copy): one shape-independent build

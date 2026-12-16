@@ -631,7 +631,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
-        "cuda:h100_sm90": 9,  # N % 128 == 64 inference: native 64-row forward at N 64 / 320 / 448 (pwa_fwd64, pwa_fwd3 arithmetic); N 192 the tail tile (pwa_fwd_odd), N >= 576 pwa_gateout_odd
+        "cuda:h100_sm90": 10,  # inference at N 192 / 320 / 448: pwa_fwd64 with a 6-slot ring, N 192 on it from S 512, N 448 on the split route from S 1024, measured cuBLASLt configurations of o at N 448, 4-warp pair softmax. Training unchanged
         "cuda:5090_sm120": 5,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
     }

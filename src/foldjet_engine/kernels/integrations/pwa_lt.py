@@ -19,6 +19,12 @@ _WS_BYTES = 256
 
 #: (N, S C) -> (tile, swizzle, custom, stages, cluster); filled from the sweeps (tools/v6/ltall.py, ltmod.py)
 LT_PWA: dict[tuple[int, int], tuple[int, int, int, int, int]] = {
+    # N 448, inference: cuBLAS's default pick (a 512-row tile) is up to 2x slower
+    (448, 8192): (403, 1, 1, 35, 5),  # sweep 0.644
+    (448, 12288): (472, 0, 5, 35, 5),  # sweep 0.744
+    (448, 16384): (403, 0, 3, 35, 5),  # sweep 0.561
+    (448, 32768): (472, 1, 7, 35, 5),  # sweep 0.504
+    (448, 65536): (472, 0, 5, 35, 5),  # sweep 0.493
     (512, 32768): (409, 0, 1, 35, 2),  # sweep 0.888
     (512, 65536): (409, 1, 3, 35, 3),  # sweep 0.886
     (576, 12288): (406, 0, 1, 35, 5),  # sweep 0.836
@@ -108,11 +114,20 @@ def _plan(lib, handle, heads, n, sc, cfg):
         if lib.cublasLtMatmulPreferenceCreate(ctypes.byref(pref)):
             return None
         _set(lib.cublasLtMatmulPreferenceSetAttribute, pref, 1, 0, ctypes.c_uint64)
-        res = (_Heur * 8)()
+        res = (_Heur * 64)()
         cnt = ctypes.c_int(0)
-        if lib.cublasLtMatmulAlgoGetHeuristic(handle, desc, a_lay, b_lay, c_lay, c_lay, pref, 8, res, ctypes.byref(cnt)) or not cnt.value:
+        if lib.cublasLtMatmulAlgoGetHeuristic(handle, desc, a_lay, b_lay, c_lay, c_lay, pref, 64, res, ctypes.byref(cnt)) or not cnt.value:
             return None
-        algo = (ctypes.c_uint64 * 8)(*res[0].algo)  # the template: algorithm 66's hidden fields come from the library
+        template = None  # algorithm 66's hidden fields come from the library (the first heuristic of that algorithm: the default pick may be another)
+        for i in range(cnt.value):
+            aid, got = ctypes.c_int32(0), ctypes.c_size_t(0)
+            lib.cublasLtMatmulAlgoConfigGetAttribute(ctypes.byref(res[i].algo), 0, ctypes.byref(aid), 4, ctypes.byref(got))
+            if aid.value == 66:
+                template = res[i].algo
+                break
+        if template is None:
+            return None
+        algo = (ctypes.c_uint64 * 8)(*template)
         tile, swz, custom, stages, cluster = cfg
         for attr, val, ct in ((1, tile, ctypes.c_uint32), (4, swz, ctypes.c_uint32), (5, custom, ctypes.c_uint32), (6, stages, ctypes.c_uint32), (8, cluster, ctypes.c_uint16)):
             x = ct(val)
