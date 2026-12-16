@@ -68,7 +68,7 @@ class Transition(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 3,
         "anthropic:a100_sm80": 4,  # the pair_c256_n4 exclusion is capability 9.0 only (A100: the provider cell serves)
-        "cuda:h100_sm90": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); fp32-master inference at D 128 / 256 reads the cast weight forms the warm-up made
+        "cuda:h100_sm90": 11,  # inference: D 256 forward on 96-row tiles and the hidden-split D 512 fp32 expand where 128-row blocks leave a part-filled last wave (192^2 rows)
         "cuda:a100_sm80": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); bf16 wide-chain training: bf16 d_xn GEMM into a bf16-reading ln_bwd on the high-priority stream
         "triton:a100_sm80": 2,
         "cuda:5090_sm120": 12,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); cuda:a100_sm80 9's backward streams; folded-LayerNorm inference tile choice by rows

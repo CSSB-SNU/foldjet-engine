@@ -20,6 +20,9 @@ Each entry: `- **N** (date): text`. Entries recorded before the per-card keys ex
 
 ### cuda (H100, before the per-card keys) / cuda:h100_sm90
 
+- **11** (2026-12-16): inference only: where 128-row blocks leave a part-filled last wave on 132 SMs (192^2 rows), the D 256 forward (bf16
+  and fp32) runs on 96-row tiles and the D 512 fp32 expand splits the hidden width over 2 work units per block (bf16 and the split are
+  bit-identical; the D 256 fp32 error against float64 is the same). Training has no such route: it runs on 128-multiple buckets.
 - **(no number)** (2026-11-10): kits; H100 d384 cuBLAS; fp32 eval f32io; fp32 fused fwd d256 / d512 + train; A100 capture forms + fp32
   (TF32) build.
 - **5** (2026-11-13): the inference forward casts fp32-master weights once per parameter version (param_forms), not per call.
