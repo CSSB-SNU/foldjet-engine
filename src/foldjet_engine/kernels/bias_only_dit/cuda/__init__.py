@@ -1086,7 +1086,6 @@ def prebuild(target, rows):
             None,
             None,
         ),  # eval too: ln0_fwd_rows, the fp32 LN0 of the exact-logits hoist (runner.hoist, every dtype)
-        (hoist.half_ext, None, train_),  # the bias gradient row pass at L = 128 KC + 64 (training)
         (h100_ext, None, None),  # pv_gate_inf.cu: the attention core (bf16 pv_cta / fp32 pv_cta_tf32), dpb, swiglu pipeline
         (h100_gemm_ext, bf16, eval_),  # one-launch conditioning tables, squeeze + out-projection (the bf16 inference step)
         (functools.partial(_rows_ext, True), bf16, None),

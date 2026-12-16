@@ -97,7 +97,8 @@ No autograd, one opaque op per block call (`token_dit_h100_infer`), autocast off
 
 One `autograd.Function` per block whose forward and backward are each one opaque op (torch.compile keeps them as single nodes); autocast
 off inside, precision from the tensors: bf16 operands when `single` (or `compute_dtype`) is bf16, else fp32 operands on TF32 tensor cores.
-L is padded to a multiple of 64 inside on H100 (128 on B200) (zero rows, padded keys masked) and the result sliced; any A.
+L is padded to a multiple of 128 inside (zero rows, padded keys masked) and the result sliced; any A. Training buckets are 128 tokens; there are no
+kernels for odd multiples of 64 in training.
 
 - Forward: cond LN + two GEMMs (every in-block LayerNorm of cond shares its statistics, so its weight folds into the projection) ->
   `adaln_a` -> q\|k\|v\|g GEMM -> QK-norm rows -> pair bias -> core (writes `og = sigmoid(g) o`; O is not kept) -> out GEMM ->

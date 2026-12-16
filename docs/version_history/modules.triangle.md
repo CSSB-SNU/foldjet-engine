@@ -172,7 +172,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   against the TF32 reference and the dW GEMM fell back to a fp32 cast + TF32 GEMM (training step d_pair 128 use_self_attention=False L768
   2.0 -> 1.2 ms; same bits as before at the other lengths where a candidate passed)
 - **77** (2026-11-22, b200-nan-fix): the base entry 75 (ex2_poly2 upper clamp)
-- **15** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
+- **15** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 
 ## TriangleAttentionAF3
 
@@ -208,7 +208,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **6** (2026-11-22): the ending node's training on the wide fused rows engine (flip in sm80_wide.trainable): d_pair 64 L 384 1.885 ->
   1.091 ms; gradients within bf16 rounding
-- **16** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
+- **16** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 
 ## _TriangleAttentionFp32Softmax
 
@@ -227,7 +227,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **13** (3.0.0 tree: training backward query side)
 - **14** (2026-11-18, 3.0.1): training: the wgmma bf16 forward core and the 2-row query-side backward of 64-channel heads (within
   rounding)
-- **16** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
+- **16** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 
 ## TriangleAttentionRF3
 
@@ -257,7 +257,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **10** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
-- **11** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
+- **11** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 - **14** (2026-12-16): as TriangleAttentionAF3 19 (bitwise)
 
 ## TriangleAttentionChai1Confidence
@@ -269,7 +269,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5**: the wgmma core of 64-channel heads (as TriangleAttentionChai1 5)
 - **7** (2026-11-17): the fp16 wgmma core of 64-channel heads (as TriangleAttentionChai1 7)
 - **9** (2026-11-18, 3.0.1): as the parent class 14 (training core of 64-channel heads)
-- **10** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
+- **10** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 - **13** (2026-12-16): as TriangleAttentionAF3 19 (bitwise)
 
 ## BidirectionalTriangleAttention
@@ -340,7 +340,6 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
 - **10** (2026-12-15, len64 row-pad): one-direction D128 inference takes the any-L (row-pad) form at L64 / 256 / 384 / 512 / 640 for one sample (0.94-0.97x the token-flat route; L128 stays token-flat, 1.06x there) and for B samples (L % 16 == 0) at every L from 64 (0.80-0.99x); outputs differ at bf16 level from version 9 (fp64 rms 2 % lower, max equal or lower)
-- **11** (2026-12-16, len64): one-sample training at odd multiples of 64 on the preserved wide plan (D512 L192-704, D256 / D384 L192 and L320; 64-tile contraction + gate backward `contract_gp_t64.cu` below L512, cuBLAS + `gp_epilogue_t64.cu` from L576): step 3-15 % faster, the L320 length cliff 1.064-1.075 -> 0.98-1.01; training peak memory +10-25 % on those cells; fp64 errors of the same class; multiples of 128 unchanged
 
 ### `cuda:5090_sm120`
 
@@ -509,7 +508,6 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **4** (2026-11-13): deterministic training backward at D256-512 (W_o column sums and the wide LayerNorm dgamma / dbeta by per-block
   partials reduced in block order, no atomics)
 - **6** (2026-11-16): D128 inference L >= 160 through the port K3 (h100_inference.PORT_K3; not bit-identical, within the standard)
-- **7** (2026-12-16, len64): one-sample training at odd multiples of 64 on the preserved wide plan (D256 / D512 L192-704, D384 L192 and L320; as TriangleMultiplication 11): cliff L320 1.094 / 1.079 / 1.066 -> 0.987 / 1.018 / 0.998 at D512 / D384 / D256; training peak memory up to +60 % on those cells; multiples of 128 unchanged
 
 ### `cuda:5090_sm120`
 

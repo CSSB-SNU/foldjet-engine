@@ -350,7 +350,7 @@ def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
         return [
             torch.empty_like(pair),
             *(torch.empty(M, 128, **kw) for _ in range(4)),
-            torch.empty(B, 4, L, _t64().padded_cols(L) if _t64().odd64(L) else L, **kw),
+            torch.empty(B, 4, L, L, **kw),
             torch.empty(B, L, L, 4, 32, **kw),
             torch.empty(B, L, 4, L, **f32),
         ]
@@ -364,7 +364,7 @@ def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
         torch.empty(M, **f32),
         torch.empty(M, **f32),
         torch.empty(M, 4 * HD, **kw),
-        torch.empty(B, n_head, L, _t64().padded_cols(L) if _t64().odd64(L) else L, **kw),
+        torch.empty(B, n_head, L, L, **kw),
         torch.empty(B, L, L, n_head, dc, **kw),
         torch.empty(B, L, n_head, L, **f32),
         torch.empty(B, L, L, n_head, dc, **kw),
@@ -390,8 +390,6 @@ def _fwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        if _t64().odd64(pair.shape[1]):  # a multiple of 64, not of 128: the tail-tile kernels, nothing padded
-            fused = _t64()
         out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans)
         return [out, *saved]
     from foldjet_engine.kernels.triangle_attention.cuda import (
@@ -444,8 +442,6 @@ def _bwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        if _t64().odd64(pair.shape[1]):
-            fused = _t64()
         grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans)
         return [*grads, *(t.new_empty(0) for t in (gb, bo, wt))]
     from foldjet_engine.kernels.triangle_attention.cuda import (
@@ -521,13 +517,12 @@ def _rows():
 
 def _native(module, kind: int, pair: torch.Tensor, needs_grad: bool, drop) -> bool:
     """The call runs on the tail-tile kernels at its own length (a multiple of 64, not of 128; no padded copy): inference of the fused
-    d_pair-128 path and of the width-generic path on the fp16 core (heads of 32 / 16 channels)."""
+    d_pair-128 path and of the width-generic path on the fp16 core (heads of 32 / 16 channels).  Never training (or a dropout draw):
+    training runs at multiples of 128, any other length is padded to the next one."""
+    if needs_grad or drop is not None:
+        return False
     if not _t64().odd64(pair.shape[1]) or _rows_blocks(kind, pair, module.n_head) != 1:
         return False
-    if needs_grad or drop is not None:  # training (and the dropout draw): the fused d_pair-128 path, the width-generic one on heads of 32 / 16
-        if kind == FUSED:
-            return pair.shape[-1] == 128
-        return module.to_query.weight.shape[0] // module.n_head in (32, 16)
     if kind == FUSED:  # the d_pair-128 fused path, and the wide (d_pair 256 x 8 heads) front: the tail-tile fp16 core
         return True
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as core_mod
@@ -758,7 +753,6 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
         _variant(module),
         tuple(sizes),
         checkpoint,
-        native,
         pair,
         *_train_params(module, pair),
         mask if mask is not None else pair.new_empty(0, dtype=torch.bool),
@@ -766,13 +760,13 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
     )
 
 
-def _chunk_inputs(pair, mask, drop, start, n, native=False):
+def _chunk_inputs(pair, mask, drop, start, n):
     """The chunk's pair, mask and dropout scale, padded to a multiple of 128 (the pad keys masked) as `_forward_one` pads."""
     x = pair[start : start + n]
     m = mask[start : start + n] if mask.numel() else mask
     d = drop[start : start + n] if drop.numel() else drop
     L = x.shape[1]
-    Lp = L if native else _padded(L)
+    Lp = _padded(L)
     if Lp != L:
         x = F.pad(x, (0, 0, 0, Lp - L, 0, Lp - L))
         keep = torch.zeros(n, Lp, dtype=torch.bool, device=x.device)
@@ -791,7 +785,7 @@ class _Chunked(torch.autograd.Function):
     fp32, add up in fp32 and are rounded to the parameters' dtype once, as inside one launch."""
 
     @staticmethod
-    def forward(ctx, kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint, native, pair, *rest):
+    def forward(ctx, kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint, pair, *rest):
         *params, mask, drop = rest
         p32 = [p.float() for p in params]
         L = pair.shape[1]
@@ -799,7 +793,7 @@ class _Chunked(torch.autograd.Function):
         saved: list[torch.Tensor] = []
         start = 0
         for n in sizes:
-            x, m, d = _chunk_inputs(pair, mask, drop, start, n, native)
+            x, m, d = _chunk_inputs(pair, mask, drop, start, n)
             o, *s = _fwd_op(kind, [x, *p32[:8], m, d, *p32[8:]], eps, n_head, head_dim, trans, variant)
             out[start : start + n] = o[:, :L, :L]
             del o
@@ -808,7 +802,7 @@ class _Chunked(torch.autograd.Function):
             del s
             start += n
         ctx.save_for_backward(pair, *params, mask, drop, *saved)
-        ctx.cfg = (kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint, native)
+        ctx.cfg = (kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint)
         return out
 
     @staticmethod
@@ -816,16 +810,16 @@ class _Chunked(torch.autograd.Function):
         pair, *rest = ctx.saved_tensors
         n_p = N_TRAIN_PARAMS
         params, (mask, drop), saved = rest[:n_p], rest[n_p : n_p + 2], rest[n_p + 2 :]
-        kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint, native = ctx.cfg
+        kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint = ctx.cfg
         p32 = [p.float() for p in params]
         L = pair.shape[1]
-        Lp = L if native else _padded(L)
+        Lp = _padded(L)
         per = len(saved) // len(sizes)
         dx = torch.empty(pair.shape, dtype=pair.dtype, device=pair.device)
         acc = [torch.zeros(p.shape, dtype=torch.float32, device=p.device) for p in params]
         start = 0
         for c, n in enumerate(sizes):
-            x, m, d = _chunk_inputs(pair, mask, drop, start, n, native)
+            x, m, d = _chunk_inputs(pair, mask, drop, start, n)
             if checkpoint:
                 _, *s = _fwd_op(kind, [x, *p32[:8], m, d, *p32[8:]], eps, n_head, head_dim, trans, variant)
             else:
@@ -841,7 +835,6 @@ class _Chunked(torch.autograd.Function):
             del grads
             start += n
         return (
-            None,
             None,
             None,
             None,

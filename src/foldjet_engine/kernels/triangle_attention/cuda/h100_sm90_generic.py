@@ -496,8 +496,8 @@ def _forward(
     # the 64-token bias kernel, the tail-tile fp16 core); the fused fronts and the LN + bias kernel are tiled at 128 tokens of a row
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as _t64
 
-    t64 = _t64.odd64(L) and not dh and ((not need and _core_mod.INFERENCE_FP16 and head_dim in (D, COMPACT)) or (need and head_dim in (D, COMPACT)))
-    t64inf = t64 and not need
+    t64 = _t64.odd64(L) and not dh and not need and _core_mod.INFERENCE_FP16 and head_dim in (D, COMPACT)  # (never training: it is padded to 128)
+    t64inf = t64
     g = _glue()
     x = pair.contiguous().view(M, C)
     scale = head_dim**-0.5
@@ -652,8 +652,6 @@ def _forward(
             o, lse, _, u = _core_mod._core_f8pv().triattn_fwd_h16(
                 q, k, k, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr, vt=vt, vscale=vs
             )
-        elif t64 and need:  # training: the bf16 tail-tile core (saved sbias padded to a key tile)
-            o, lse, _, u = _t64.core_fwd(L).triattn_fwd(q, k, v, sbias, scale, need, gt, need)
         elif t64:  # the tail-tile core (the bias rows padded to a key tile, -inf past L)
             o, lse, _, u = _t64.fwd_odd(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L))
         elif h16:  # inference: the dead trailing key tiles skipped
@@ -832,10 +830,7 @@ def train_backward(
 
         dbias = h100_dh.backward(qkvg, sbias, do, lse, delta, dall, H, dc, scale)
     else:
-        from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as _t64
-
-        t64 = _t64.odd64(L)  # a multiple of 64, not of 128: the tail-tile backward (the saved bias is padded to a key tile)
-        e = _t64._bwd() if t64 else _core_mod._bwd()
+        e = _core_mod._bwd()
         q, k, v, _ = _views(qkvg, B, L, HD, H)
         do5 = do.view(shp)
         dall5 = dall.view(-1).as_strided(shp, (L * L * dall.shape[1], L * dall.shape[1], dall.shape[1], D, 1), 0)
@@ -843,15 +838,9 @@ def train_backward(
         def slot(i):  # columns [i HD, (i + 1) HD) of dall
             return dall5.as_strided(shp, dall5.stride(), i * HD)
 
-        if t64:
-            e.triattn_bwd_kv(q, k, v, sbias, do5, lse, delta, scale, slot(1), slot(2), _t64.native("KV", L))
-        else:
-            e.triattn_bwd_kv(q, k, v, sbias, do5, lse, delta, scale, slot(1), slot(2))
+        e.triattn_bwd_kv(q, k, v, sbias, do5, lse, delta, scale, slot(1), slot(2))
         dbias = torch.zeros(B, H, L, L, device=x.device, dtype=torch.float32)
-        if t64:
-            e.triattn_bwd_q(q, k, v, sbias, do5, lse, delta, scale, dbias, slot(0))
-        else:
-            _core_mod.bwd_q(e, q, k, v, sbias, do5, lse, delta, scale, dbias, slot(0))
+        _core_mod.bwd_q(e, q, k, v, sbias, do5, lse, delta, scale, dbias, slot(0))
     if flip:  # the core's bias was the transpose of the projected one
         dbias = dbias.transpose(-1, -2).contiguous()
     g.assemble(dbias, dall, H, L, HD)

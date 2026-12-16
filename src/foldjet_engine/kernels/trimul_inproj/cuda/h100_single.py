@@ -56,7 +56,7 @@ class Plan:
         # Batched samples (x [B, n, n, 128], B > 1): tokens b-major, rows = B n of the slow token axis; the pair mask [B n, n], the
         # dropout scale [B n, 128] and the planes [c, B n, n] carry one block per sample, the contractions batch over c x B.
         self.rows = rows = x.shape[0] * n
-        if x.shape[1:] != (n, n, 128) or n % 64 or n < 64 or x.dtype != torch.bfloat16:
+        if x.shape[1:] != (n, n, 128) or n % 128 or n < 128 or x.dtype != torch.bfloat16:
             raise ValueError("single H100 training requires BF16 D128 and a supported multiple of 128")
         self.config = selection(n)
         self.weights = (wl, wlg, wr, wrg)

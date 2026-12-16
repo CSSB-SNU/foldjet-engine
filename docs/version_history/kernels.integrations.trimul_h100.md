@@ -20,9 +20,9 @@ Dates of the measurements quoted in the code comments (moved out of the code).
 
 ## 64-token buckets (len64)
 
-- (2026-12-15): ``LENGTH_GRANULE`` = 64: the port (D256-D512, D320 / D448 included), the D64 / D128 native training buckets and the B1 / B7 / single-direction
-  D128 kernels take every L % 64 == 0 (training and inference, one direction and both); ``TRAINING_GRANULE`` (128) stays the pad length of
+- (2026-12-15): ``LENGTH_GRANULE`` = 64: inference on the port (D256-D512, D320 / D448 included) and on the D64 / D128 native K1 / K3
+  takes every L % 64 == 0 (one direction and both). Training takes multiples of ``TRAINING_GRANULE`` (128); 128 is also the pad length of
   ``_padded_inference`` (B samples at an L the kernels do not take). No change at L % 128 == 0 (same dispatch, same kernels, same keys). The token-flat
-  K1 / K3 / backward kernels already tile 64-token plane chunks of one pair row (L^2 % 128 == 0 whole 128-token tiles); one-sample inference at
+  K1 / K3 kernels already tile 64-token plane chunks of one pair row (L^2 % 128 == 0 whole 128-token tiles); one-sample inference at
   L % 128 == 64 runs them (``ROWPAD_ODD64`` / env ``FJ_TM_ROWPAD64=1``: the any-L row form instead, A/B), D512 and the bidirectional wide widths
   included (previously: unsupported / padded to the next 128).

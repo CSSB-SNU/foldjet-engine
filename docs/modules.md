@@ -100,6 +100,16 @@ within its sm_80 gate and the atom block as one sm_80 call per fold (the sm_80 a
 call in fp32 or with a gradient is refused with a reason on both cards (the TF32 kernels and the backward keep one pair bias). FoldJet
 measured its grouped 5 x 5 sampler at 1.5x end to end for assemblies up to 256 tokens.
 
+## Token-length buckets
+
+- **Inference** uses 64-token buckets: callers pad a fold to the next multiple of 64, and the H100 CUDA paths serve the odd multiples of 64
+  (64, 192, 320, ...) natively. Kernel work and tuning for inference covers every multiple of 64.
+- **Training** uses 128-token buckets: callers pad a crop to a multiple of 128. There are no kernels, routes, tables, tuning or requirement
+  rows for odd multiples of 64 in training, and none are to be added: a training-path change is judged at multiples of 128 only. A training
+  call at an odd multiple of 64 gets whatever the module does with any non-bucket length (some paths pad internally, some refuse with a
+  reason).
+- In `requirements/requirements_module.csv` the odd multiples of 64 therefore appear on `eval` rows only.
+
 ## DiT stacks and the shared pair norm (`modules/dit_stack.py`)
 
 `TokenDiTStack(model, n_blocks, ...)` / `AtomDiTStack(model, n_blocks, ...)` hold `n_blocks` blocks of one model's own class in a

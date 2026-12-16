@@ -1,8 +1,8 @@
 """LayerNorm, Transition, OuterProductMean, PairformerBlock, ParallelResidual and the pair embeddings at the odd 64-multiples on H100.
 
 Each class is built from its own requirements rows (one case per distinct row, the first width of each), run at 64 / 192 / 320 / 448 tokens
-on the cuda backend (no refusal, no padding to the next 128) and compared with the pytorch backend: output, and in train mode every
-gradient, to the bf16 rounding floor.
+on the cuda backend in inference (no refusal, no padding to the next 128) and compared with the pytorch backend (training takes
+128-token buckets), to the bf16 rounding floor.
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ def _run(base, case, backend: str, train: bool):
 
 @needs_h100
 @pytest.mark.parametrize("length", [64, 192, 320, 448])
-@pytest.mark.parametrize("train", [False, True])
+@pytest.mark.parametrize("train", [False])  # inference only: training takes 128-token buckets
 @pytest.mark.parametrize("case", _cases(), ids=lambda c: f"{c.module}-{c.stream}-{c.dtype}")
 def test_odd_64_matches_pytorch(case, length: int, train: bool) -> None:
     if train and case.module in ("PairformerBlock", "ParallelResidual"):

@@ -142,7 +142,7 @@ def serves(module, single, cond, pair, mask=None, bias=None) -> bool:
         return False  # the TF32 tcgen05 path is sm_100; Hopper serves fp32 at every LAYOUTS entry (TF32 wgmma core + cuBLAS)
     if not any(t.requires_grad for t in (single, cond, src)) and not any(p.requires_grad for p in module.parameters()):
         return False
-    if single.ndim != 4 or single.shape[1] != 1 or single.shape[-1] != D or single.shape[2] % (64 if h100_enabled(single.device) else 128) or single.shape[2] > 768:
+    if single.ndim != 4 or single.shape[1] != 1 or single.shape[-1] != D or single.shape[2] % 128 or single.shape[2] > 768:
         return False
     L = single.shape[2]
     d_cond = module.attention.ada_ln_in.to_scale.weight.shape[1]

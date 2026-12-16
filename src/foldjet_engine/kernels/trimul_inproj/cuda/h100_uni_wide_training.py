@@ -31,7 +31,7 @@ _K1 = {256: (2, 64, 4, 4, 1), 384: (2, 64, 2, 6, 1), 512: (1, 64, 4, 4, 1)}
 
 
 def supports(width, length) -> bool:
-    return width in WIDTHS and length in (384, 768, *W.ODD64_LENGTHS)
+    return width in WIDTHS and length in (384, 768)
 
 
 # --------------------------------------------------------------------------- forward
@@ -102,9 +102,9 @@ def _triangle(ab, tri, outgoing):
     D = tri.shape[0]
     left, right = ab[:D], ab[D:]
     if outgoing:
-        W._plane_bmm(left, right.transpose(-1, -2), tri)
+        W._bmm(left, right.transpose(-1, -2), out=tri)
     else:
-        W._plane_bmm(left.transpose(-1, -2), right, tri)
+        W._bmm(left.transpose(-1, -2), right, out=tri)
 
 
 def _output_norm(tri, norm, go, bo, mu, rs):
@@ -147,7 +147,7 @@ def _run_forward(leaves, mask, ds, outgoing, save):
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
     n, D = x.shape[1], x.shape[-1]
     if not supports(D, n):
-        raise ValueError(f"single-direction wide TriMul training covers D256/384/512 at L384/768 and {W.ODD64_LENGTHS}, not {(D, n)}")
+        raise ValueError(f"single-direction wide TriMul training covers D256/384/512 at L384/768, not {(D, n)}")
     M = n * n
     saved = saved_like(x)
     ab, tri, xn, norm, proj, gate, mu, rs, pre, pmask = saved[:10]
@@ -274,8 +274,6 @@ def _output_ln(tri, dt, dn, mu, rs, go, dgo, dbo, defer=False):
 def _contract_gp(dt, ab, pre, mask, gp, outgoing):
     """dl / dr of one direction fused with the gate/projection preactivation gradients."""
     D, n = dt.shape[0], dt.shape[1]
-    if n in W.ODD64_LENGTHS:
-        return W._contract_gp_odd(dt, ab, pre, mask, gp, 1 if outgoing else 2)
     defines = W._defines(WIDTH=D, GP_DIR=1 if outgoing else 2)
     smem = 98304 + 128
     # L768: the fixed-length (fully unrolled K loop) kernel; L384: the staged-epilogue one (run-time N).
@@ -502,9 +500,7 @@ def prebuild_units(D, n, bidirectional):
         if D == 512 and _LN_PF:  # the prefetching output-LN loop of the partials build (``_output_ln``)
             pf = W._defines(MW_MINB=1, MW_K1_STREAM=0, WIDTH=D // 2, LN_ROWS=rows, LN_DN_TMA=1, LN_FENCE=0, LN_MINBLOCKS=minblocks)
             units.append(("output_ln_uni_pf.cu", up, pf + W._defines(MW_LN_PARTIALS=1), None))
-        if n in W.ODD64_LENGTHS:
-            units.extend(W._gp_odd_units(D, n, (1, 2)))
-        for outgoing in (True, False) if n not in W.ODD64_LENGTHS else ():
+        for outgoing in (True, False):
             units.append(
                 (
                     "contract_gp_l768.cu" if n == 768 else "contract_gp_d384_l384.cu",

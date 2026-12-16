@@ -61,21 +61,6 @@ def ext():
     )
 
 
-@functools.lru_cache(maxsize=None)
-def half_ext():
-    """``bias_only_dit_dbias_half.cu``: the bias gradient row pass for L = 128 KC + 64 (H100)."""
-    from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
-
-    ensure_cuda_home()
-    return load_extension(
-        name="bias_only_dit_dbias_half_cuda",
-        sources=[str(_dir / "bias_only_dit_dbias_half.cu")],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("90")],
-        extra_cflags=["-std=c++17"],
-        verbose=False,
-    )
-
-
 def ln0_rows(x: torch.Tensor, out: torch.Tensor, eps: float = 1e-5) -> None:
     """out = LN(x) without affine; x [R, C] (bf16 / fp32 rows, C = 128 or 256), out contiguous [R, C] (bf16 / fp32)."""
     from foldjet_engine.kernels.conditioned_transition import cuda as rows
@@ -134,15 +119,12 @@ def hoist_bwd_fused(x: torch.Tensor, dball: torch.Tensor, wf32: torch.Tensor, ps
 
 def dbias_rows(logits: torch.Tensor, dp: torch.Tensor, out: torch.Tensor, mask: torch.Tensor | None, pin: bool = False) -> bool:
     """out [H L, L] fp32 <- P o (dp - D) (``dbias_rows_kernel``; out may be dp): P = softmax(logits) re-formed in fp32 (key mask folded in), D = sum_j P dp the exact
-    fp32 row sum; one read of the logits (``pin``: of P itself) and dP, one write. False (nothing done) where L is not 128 .. 1024 in steps of 128 (H100: 64 .. 960, 64-odd lengths by ``dbias_rows_half_kernel``)."""
+    fp32 row sum; one read of the logits (``pin``: of P itself) and dP, one write. False (nothing done) where L is not 128 .. 1024 in steps of 128."""
     L = dp.shape[-1]
-    if not OPT["rows"] or L % 64 or L > 1024 or (L % 128 and (L > 960 or torch.cuda.get_device_capability(dp.device) != (9, 0))) or not dp.is_contiguous() or not out.is_contiguous() or not logits.is_contiguous():
+    if not OPT["rows"] or L % 128 or L > 1024 or not dp.is_contiguous() or not out.is_contiguous() or not logits.is_contiguous():
         return False
     m = mask.reshape(L).to(torch.bool).contiguous() if mask is not None else torch.empty(0, device=dp.device, dtype=torch.bool)
-    if L % 128 == 0:
-        ext().dbias_rows_cuda(logits.view(-1, L), dp.view(-1, L), out.view(-1, L), m, pin)
-    else:
-        half_ext().dbias_rows_half_cuda(logits.view(-1, L), dp.view(-1, L), out.view(-1, L), m, pin)
+    ext().dbias_rows_cuda(logits.view(-1, L), dp.view(-1, L), out.view(-1, L), m, pin)
     return True
 
 

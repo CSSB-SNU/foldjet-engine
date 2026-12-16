@@ -1,7 +1,7 @@
 """AttentionPairBias and MSAPairWeightedAveraging at the odd 64-multiples (64, 192, 320, 448, ...) on H100.
 
-The cuda backend serves the odd lengths natively (no padding to the next multiple of 128, no refusal), inference and training; its output
-and every gradient match the module's pytorch backend to the bf16 rounding floor.
+The cuda backend serves the odd lengths natively in inference (no padding to the next multiple of 128, no refusal); its output matches the
+module's pytorch backend to the bf16 rounding floor. Training takes 128-token buckets: a training call at an odd length is refused.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ def _run(m, inp: dict, backend: str, train: bool):
 
 @needs_h100
 @pytest.mark.parametrize("length", [64, 192, 320, 448])
-@pytest.mark.parametrize("train", [False, True])
+@pytest.mark.parametrize("train", [False])  # inference only: training takes 128-token buckets
 @pytest.mark.parametrize("d_pair,heads", [(128, 16), (128, 12), (256, 16)])
 def test_apb_odd_64_matches_pytorch(length: int, train: bool, d_pair: int, heads: int) -> None:
     m = _built(AttentionPairBias(d_single=384, d_pair=d_pair, n_head=heads))
@@ -67,7 +67,7 @@ def test_apb_odd_64_matches_pytorch(length: int, train: bool, d_pair: int, heads
 
 @needs_h100
 @pytest.mark.parametrize("length", [64, 192, 320, 448])
-@pytest.mark.parametrize("train", [False, True])
+@pytest.mark.parametrize("train", [False])  # inference only: training takes 128-token buckets
 @pytest.mark.parametrize("d_msa,d_pair,d_hidden", [(64, 128, 32), (64, 256, 32), (128, 512, 8), (192, 448, 8)])
 def test_pwa_odd_64_matches_pytorch(length: int, train: bool, d_msa: int, d_pair: int, d_hidden: int) -> None:
     m = _built(MSAPairWeightedAveraging(d_msa=d_msa, d_pair=d_pair, n_head=8, d_hidden=d_hidden, p_drop=0.0))
@@ -99,3 +99,14 @@ def test_pwa_fwd3_cluster2_is_bit_identical_at_odd_64(length: int, depth: int) -
     one = f3.pwa_fwd3(w16, v, y, wg, wo, m, True, 1, 3, 1, 0, dm, 1.25)
     two = f3.pwa_fwd3(w16, v, y, wg, wo, m, True, 1, 3, 2, 0, dm, 1.25)
     assert all(torch.equal(a, b) for a, b in zip(one, two, strict=True))
+
+
+@needs_h100
+@pytest.mark.parametrize("build,depth", [(lambda: AttentionPairBias(d_single=384, d_pair=128, n_head=16), None), (lambda: MSAPairWeightedAveraging(d_msa=64, d_pair=128, n_head=8, d_hidden=32, p_drop=0.0), 32)])
+def test_training_at_odd_64_is_refused(build, depth) -> None:
+    m = _built(build()).set_backend("cuda").train()
+    inp = m.make_inputs(length=192, samples=1, depth=depth, dtype=torch.bfloat16, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1))
+    inp = {k: (v.requires_grad_(v.is_floating_point()) if torch.is_tensor(v) else v) for k, v in inp.items()}
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        why = m.unsupported(**inp)
+    assert why is not None and "multiple of 128" in why, why
