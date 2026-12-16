@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import zlib
 
-import torch
+from foldjet_engine.kernels._compile import device_constant
 
 TOKEN_SHAPES = (128, 256, 384, 512, 640, 768)
 ATOM_SHAPES = (1024, 2048, 4096, 8192)
@@ -41,7 +41,7 @@ class ShapeKeyTooWide(ValueError):
     """An axis (or the assembled key) does not fit the int64 packing: a permanent fact about a (kernel, width)."""
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _axis_name_tag(names: tuple[str, ...]) -> int:
     return zlib.crc32(",".join(names).encode()) & (_RADIX - 1)
 

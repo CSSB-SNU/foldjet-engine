@@ -79,6 +79,37 @@ __device__ __forceinline__ float4 gate_fix(float4 g, const CondFold& cf, int j) 
   return make_float4(g.x + b.x, g.y + b.y, g.z + b.z, g.w + b.w);
 }
 
+// The tables of a folded-conditioning AdaLN (the pair ms, mb of index js and CondFold's r / b vectors), read BEFORE the row's two block
+// reductions: none of them depends on x, so their global loads overlap the reductions' barriers instead of following them (the rows are a few
+// us of latency at a sampler step's row counts, not bandwidth). The arithmetic of ``cond_fix`` + ``adaln_out``, unchanged.
+struct CfTabs { float4 m, h, rs, rb, bs, bb; };
+
+template <int NT>
+__device__ __forceinline__ CfTabs cf_prefetch(const float* ms, const float* mb, const CondFold& cf, int js) {
+  constexpr int D = NT * 4;
+  const int col = threadIdx.x * 4;
+  CfTabs t;
+  t.m = V4<float>::load(ms + col); t.h = V4<float>::load(mb + col);
+  t.rs = V4<float>::load(cf.r + js * D + col); t.rb = V4<float>::load(cf.r + (js + 1) * D + col);
+  t.bs = V4<float>::load(cf.b + js * D + col); t.bb = V4<float>::load(cf.b + (js + 1) * D + col);
+  return t;
+}
+
+// out = xhat * sigmoid(ms') + mb' with (ms', mb') = the prefetched tables corrected by the conditioning row's stats s
+template <int NT>
+__device__ __forceinline__ void cf_apply(float a, float b, float c, float d, float rstd, CfTabs t, float2 s, __nv_bfloat16* out) {
+  float4 m = t.m, h = t.h, o;
+  m.x = s.y * fmaf(-s.x, t.rs.x, m.x) + t.bs.x; m.y = s.y * fmaf(-s.x, t.rs.y, m.y) + t.bs.y;
+  m.z = s.y * fmaf(-s.x, t.rs.z, m.z) + t.bs.z; m.w = s.y * fmaf(-s.x, t.rs.w, m.w) + t.bs.w;
+  h.x = s.y * fmaf(-s.x, t.rb.x, h.x) + t.bb.x; h.y = s.y * fmaf(-s.x, t.rb.y, h.y) + t.bb.y;
+  h.z = s.y * fmaf(-s.x, t.rb.z, h.z) + t.bb.z; h.w = s.y * fmaf(-s.x, t.rb.w, h.w) + t.bb.w;
+  o.x = a * rstd * sigm(m.x) + h.x;
+  o.y = b * rstd * sigm(m.y) + h.y;
+  o.z = c * rstd * sigm(m.z) + h.z;
+  o.w = d * rstd * sigm(m.w) + h.w;
+  V4<__nv_bfloat16>::store(out + threadIdx.x * 4, o);
+}
+
 // out = xhat * f(ms) + mb for this thread's 4 columns (xhat = (x - mean) rstd); CF: the tables corrected first (CondFold, stats s)
 template <int NT, typename GT, typename OutT, bool RND = false, bool SIG = true, bool CF = false>
 __device__ __forceinline__ void adaln_out(float a, float b, float c, float d, float rstd, const GT* ms, const GT* mb, OutT* out,
@@ -210,11 +241,16 @@ __global__ void __launch_bounds__(NT) resgate_adaln_cf_kernel(const __nv_bfloat1
   const long row = blockIdx.x;
   const int tok = row % P, col = threadIdx.x * 4;
   const float* Gt = G + (long)tok * sg;
+  const CfTabs t = cf_prefetch<NT>(Gt + cf.js * NT * 4, Gt + (cf.js + 1) * NT * 4, cf, cf.js);   // (independent of x: loaded first)
+  const float2 s = cf.st[tok];
   float4 x = V4<__nv_bfloat16>::load(XIN + row * sxin + col);
   const float4 y = V4<__nv_bfloat16>::load(YA + row * sya + col), g = gate_cf<NT>(Gt, cf, 0);
   x.x += sigm(g.x) * y.x; x.y += sigm(g.y) * y.y; x.z += sigm(g.z) * y.z; x.w += sigm(g.w) * y.w;
-  adaln_store<NT, float, __nv_bfloat16, false, true, false, false, true>(x, eps, Gt + cf.js * NT * 4, Gt + (cf.js + 1) * NT * 4,
-      OUT + row * (NT * 4), red, nullptr, nullptr, nullptr, cf, cf.st[tok]);
+  constexpr int D = NT * 4;
+  const float mean = block_sum<NT>(x.x + x.y + x.z + x.w, red) / D;
+  const float a = x.x - mean, b = x.y - mean, c = x.z - mean, d = x.w - mean;
+  const float rstd = rsqrtf(block_sum<NT>(a * a + b * b + c * c + d * d, red) / D + eps);
+  cf_apply<NT>(a, b, c, d, rstd, t, s, OUT + row * D);
 }
 
 // out = (xin + sigmoid(gA) ya) + sigmoid(gT) y: the sequential block's two residuals and the parallel block's one (the same sum)
@@ -232,6 +268,41 @@ __global__ void __launch_bounds__(NT) resgate_out_cf_kernel(const __nv_bfloat16*
   const float4 y = V4<__nv_bfloat16>::load(Y + row * sy + col), gt = gate_cf<NT>(Gt, cf, 1);
   x.x += sigm(gt.x) * y.x; x.y += sigm(gt.y) * y.y; x.z += sigm(gt.z) * y.z; x.w += sigm(gt.w) * y.w;
   V4<__nv_bfloat16>::store(OUT + row * (NT * 4) + col, x);
+}
+
+// resgate_out_cf of one block and adaln_in_cf of the NEXT block in one pass over the rows (the stack's chained blocks): x = (xin + sigmoid(gA) ya)
+// + sigmoid(gT) y is rounded as the bf16 store of resgate_out_cf keeps it (OUT, the next block's input, and the value its LayerNorm reads), then
+// XA = AdaLN(x) with the next block's tables 0, 1 and its conditioning-row statistics stored at st[tok] (cfb), exactly as adaln_in_cf_kernel.
+template <int NT>
+__global__ void __launch_bounds__(NT) resgate_out_adaln_in_cf_kernel(const __nv_bfloat16* __restrict__ XIN, const __nv_bfloat16* __restrict__ YA,
+    const __nv_bfloat16* __restrict__ Y, const float* __restrict__ G, __nv_bfloat16* __restrict__ OUT, const float* __restrict__ G2,
+    __nv_bfloat16* __restrict__ XA, int P, long sxin, long sya, long sy, long sg, long sg2, float eps, CondFold cfa, CondFold cfb) {
+  constexpr int D = NT * 4;
+  __shared__ float2 red[NT / 32];
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const long row = blockIdx.x;
+  const int tok = row % P, col = threadIdx.x * 4;
+  const float* Gt = G + (long)tok * sg;
+  const float* Gt2 = G2 + (long)tok * sg2;
+  const CfTabs t = cf_prefetch<NT>(Gt2, Gt2 + D, cfb, 0);   // the next block's tables: independent of x, loaded first
+  const bool on = col < cfb.dc;
+  const float4 v = on ? V4<__nv_bfloat16>::load(cfb.c + (long)tok * cfb.sc + col) : make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 x = V4<__nv_bfloat16>::load(XIN + row * sxin + col);
+  const float4 ya = V4<__nv_bfloat16>::load(YA + row * sya + col), ga = gate_cf<NT>(Gt, cfa, 0);
+  x.x += sigm(ga.x) * ya.x; x.y += sigm(ga.y) * ya.y; x.z += sigm(ga.z) * ya.z; x.w += sigm(ga.w) * ya.w;
+  const float4 y = V4<__nv_bfloat16>::load(Y + row * sy + col), gt = gate_cf<NT>(Gt, cfa, 1);
+  x.x += sigm(gt.x) * y.x; x.y += sigm(gt.y) * y.y; x.z += sigm(gt.z) * y.z; x.w += sigm(gt.w) * y.w;
+  V4<__nv_bfloat16>::store(OUT + row * D + col, x);
+  x = rnd<__nv_bfloat16>(x);   // the value the unfused pair would read back from OUT
+  const float2 m = block_sum2<NT>(make_float2(x.x + x.y + x.z + x.w, v.x + v.y + v.z + v.w), red);
+  const float mean = m.x / D, cmean = m.y / (float)cfb.dc;
+  const float a = x.x - mean, b = x.y - mean, c = x.z - mean, d = x.w - mean;
+  const float ca = v.x - cmean, cb = v.y - cmean, cc = v.z - cmean, cd = v.w - cmean;
+  const float2 q = block_sum2<NT>(make_float2(a * a + b * b + c * c + d * d, on ? ca * ca + cb * cb + cc * cc + cd * cd : 0.f), red);
+  const float rstd = rsqrtf(q.x / D + eps);
+  const float2 s = make_float2(cmean, rsqrtf(q.y / (float)cfb.dc + cfb.eps));
+  if (row < P && threadIdx.x == 0) cfb.st[tok] = s;
+  cf_apply<NT>(a, b, c, d, rstd, t, s, XA + row * D);
 }
 
 // LayerNorm of C-wide rows (C = 128, 256 or 384), no affine: one warp per row (C / 128 float4 per lane), 8 rows per block.
@@ -624,6 +695,29 @@ void resgate_out_cf(at::Tensor xin, at::Tensor ya, at::Tensor y, at::Tensor g, a
   TDR_WIDTH(D, NT, [&] {
     launch_rows(resgate_out_cf_kernel<NT>, M, NT, pdl, ptr<const bf>(xin), ptr<const bf>(ya), ptr<const bf>(y), ptr<const float>(g),
                 ptr<bf>(out), (int)P, (long)xin.stride(0), (long)ya.stride(0), (long)y.stride(0), (long)g.stride(0), f);
+  });
+}
+
+// out = (xin + sigmoid(gA) ya) + sigmoid(gT) y (block i's output, resgate_out_cf) and xa = AdaLN(out) of the next block (adaln_in_rows_cf with the
+// next block's g2 / r2 / b1 / b2 / c / stats): one pass, the sigmoid AdaLN
+void resgate_out_adaln_in_cf(at::Tensor xin, at::Tensor ya, at::Tensor y, at::Tensor g, at::Tensor b2, at::Tensor out, at::Tensor g2, at::Tensor r2,
+                             at::Tensor b1n, at::Tensor b2n, at::Tensor c2, at::Tensor stats2, at::Tensor xa, double eps, double ceps, bool pdl) {
+  const int64_t M = xin.size(0), D = xin.size(1), P = g.size(0);
+  TORCH_CHECK(M % P == 0 && out.is_contiguous() && xa.is_contiguous() && g.scalar_type() == at::kFloat && g.size(1) == 6 * D
+              && b2.scalar_type() == at::kFloat && b2.is_contiguous() && b2.numel() == 2 * D && g2.size(0) == P,
+              "resgate_out_adaln_in_cf: fp32 G [P, 6 D], b2 [2 D], contiguous out / xa, the next block's G2 [P, 6 D]");
+  check_bf16_rows(xin, "xin", M, D); check_bf16_rows(ya, "ya", M, D); check_bf16_rows(y, "y", M, D); check_bf16_rows(out, "out", M, D);
+  check_bf16_rows(xa, "xa", M, D);
+  check_rows(g, "g", D);
+  CondFold fa;
+  fa.gb = ptr<const float>(b2);
+  const CondFold fb = make_fold(g2, r2, b1n, b2n, stats2, c2, D, ceps, 0);
+  const at::cuda::CUDAGuard gd(xin.device());
+  using bf = __nv_bfloat16;
+  TDR_WIDTH(D, NT, [&] {
+    launch_rows(resgate_out_adaln_in_cf_kernel<NT>, M, NT, pdl, ptr<const bf>(xin), ptr<const bf>(ya), ptr<const bf>(y), ptr<const float>(g),
+                ptr<bf>(out), ptr<const float>(g2), ptr<bf>(xa), (int)P, (long)xin.stride(0), (long)ya.stride(0), (long)y.stride(0),
+                (long)g.stride(0), (long)g2.stride(0), (float)eps, fa, fb);
   });
 }
 
@@ -1125,5 +1219,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("adaln_in_rows_cf_cuda", &adaln_in_rows_cf);
   m.def("resgate_adaln_cf_cuda", &resgate_adaln_cf);
   m.def("resgate_out_cf_cuda", &resgate_out_cf);
+  m.def("resgate_out_adaln_in_cf_cuda", &resgate_out_adaln_in_cf);
   m.def("layernorm_rows_cuda", &layernorm_rows);
 }

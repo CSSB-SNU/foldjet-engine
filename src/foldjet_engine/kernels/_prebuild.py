@@ -88,6 +88,7 @@ RECIPES: dict[str, str] = {
     "cast": "foldjet_engine.kernels._cast_cuda:prebuild",
     "layernorm": "foldjet_engine.kernels.layernorm.cuda:prebuild",
     "sampler_ops": "foldjet_engine.kernels.sampler_ops.cuda:prebuild",
+    "boltz_step_rows": "foldjet_engine.kernels.boltz_step_rows.cuda:prebuild",
     "outer_product_mean": "foldjet_engine.kernels.outer_product_mean.cuda:prebuild",
     "dit_variants": "foldjet_engine.kernels.dit_variants.cuda:prebuild",
     "transition": "foldjet_engine.kernels.transition.cuda:prebuild",

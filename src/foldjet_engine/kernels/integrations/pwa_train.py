@@ -109,7 +109,7 @@ def _training_default_shape(s: int, n: int) -> bool:
 #: of
 #: the fp64 gold, which at d_pair 128 turned two GREEN rows of the accuracy run YELLOW (MSAPairWeightedAveraging 8 x 32, S 384, N 512 / 768:
 #: ln_pair.weight 0.96 -> 1.03, to_bias.weight 0.89 -> 1.02 of tol). NATIVE_PAIR_ANY_SHAPE = True routes every native shape through it.
-NATIVE_PAIR_ANY_SHAPE = False
+NATIVE_PAIR_ANY_SHAPE = True  # bgtrain2: the CUDA pair backward at every native shape (the Triton _pair_bwd_kernel never runs on H100)
 GLUE3_NST = 2  # o-stage slots of pwa_glue3 (2 or 3; 3 fits the 227 KB shared memory)
 GLUE3_MASK_PF = True  # pwa_glue3 loads the dropout keep mask one tile ahead (bit-identical to the loads inside the masking loop)
 

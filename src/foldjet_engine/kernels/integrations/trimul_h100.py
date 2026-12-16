@@ -248,12 +248,12 @@ def _legacy_native_faster(module, pair, inference):
     return n in (384, 768) and d in _LEGACY_TRAINING_WIDTHS
 
 
-def _b200style_serves(module, pair, inference=False, padded=False):
+def _b200style_serves(module, pair, inference=False, padded=False, rect=False):
     """The Hopper port of the B200 algorithm, except the cells where the preserved native path measured faster. B samples
     (B <= ``max_batch``) always take the port: the preserved paths run one sample. padded=True: B > 1 inference at an L the port
     does not take (L % 128 != 0), which ``update_inference`` pads to the next multiple of 128 (``_padded_inference``)."""
-    if pair.ndim == 4 and pair.shape[0] == 1 and _legacy_native_faster(module, pair, inference):
-        return False
+    if not rect and pair.ndim == 4 and pair.shape[0] == 1 and _legacy_native_faster(module, pair, inference):
+        return False   # (rect: the row-padded training form has no preserved-native counterpart; ``rowpad_training_serves`` judges the length)
     if padded and (not inference or pair.ndim != 4 or pair.shape[0] == 1 or pair.shape[1] % TRAINING_GRANULE == 0):
         return False
     length = -(-pair.shape[1] // TRAINING_GRANULE) * TRAINING_GRANULE if padded else pair.shape[1]
@@ -298,8 +298,9 @@ def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
     )
     from foldjet_engine.kernels.trimul_inproj.cuda.h100_b200style import trimul
 
-    n, d = pair.shape[1], pair.shape[-1]
-    scale = (
+    n, d = pair.shape[2], pair.shape[-1]
+    rect = pair.shape[1] != pair.shape[2]   # row-padded planes (``update_rowpadded``): trimul builds the unit scale over the Lp key tokens
+    scale = None if rect else (
         (training_unit_scale(pair) if torch.is_grad_enabled() and not _hidden_ne_width(module, pair) and not _unscaled_bidir(module, pair) else None)
         if dropscale is None
         else dropscale.reshape(pair.shape[0] * n, d).contiguous()
@@ -908,6 +909,46 @@ def training_pad_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> i
     return lp if ok else None
 
 
+#: Row-padded training (D256, one direction, one sample; ``update_rowpadded``): a length that is not a multiple of the granule pads
+#: the KEY axis only, to ``[1, R, Lp, D]`` (R the rows rounded up to even, Lp the next multiple of ``TRAINING_GRANULE``), so it costs
+#: R x Lp and not Lp x Lp. False: every such length runs padded on both axes (``update_padded``'s square form).
+ROWPAD_TRAINING = True
+
+
+def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
+    """The padded key length ``Lp`` of the row-padded training form for this call, else ``None`` (the square padding serves it, or
+    nothing does). One sample, one direction, d_pair = d_hidden = 256 bf16, L not a multiple of the granule, the port's contract at Lp."""
+    if not ROWPAD_TRAINING or bidirectional or not hasattr(module, "outgoing"):
+        return None
+    if pair.ndim != 4 or pair.shape[0] != 1 or pair.shape[1] != pair.shape[2] or pair.shape[-1] != 256 or module.d_hidden != 256:
+        return None
+    length = pair.shape[1]
+    lp = training_pad(length)
+    rows = length + length % 2
+    if lp == length or rows > 0.9 * lp or length < 16:   # (measured: no gain from R x Lp planes past R = 0.9 Lp, L250 +4 % device time)
+        return None
+    view = _PaddedShape(pair, lp)
+    return lp if _b200style_serves(module, view, rect=True) and _hidden_ok(module, pair) else None
+
+
+def update_rowpadded(module, pair, mask, lp: int) -> torch.Tensor:
+    """``update`` on the key-axis-padded plane ``[1, R, Lp, D]``: the padded key tokens (and the one padded row of an odd length)
+    masked out of every contraction, and cut off the result. Exact for the real block for ``update_padded``'s reasons; the work is R x Lp
+    tokens and a contraction over the real R x R block, where the square padding does Lp x Lp and Lp^3."""
+    import torch.nn.functional as F
+
+    from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
+
+    length = pair.shape[1]
+    rows = length + length % 2
+    x = F.pad(pair, (0, 0, 0, lp - length, 0, rows - length)).contiguous()
+    keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
+    keep[:, :length] = True if mask is None else mask
+    out = _b200style_update(module, x, keep, None, False)
+    out = _native_caller_output(out, x, *module.parameters(), force=True)
+    return out[:, :length, :length].contiguous()
+
+
 def update_padded(module, pair, mask, dropscale, lp: int, *, bidirectional: bool) -> torch.Tensor:
     """``update`` at the padded length ``lp``: the pair zero-padded, the padded tokens masked out and the padded rows / columns cut
     off the result.
@@ -917,6 +958,8 @@ def update_padded(module, pair, mask, dropscale, lp: int, *, bidirectional: bool
     padded entry, so no input or parameter gradient sees one. The dropout scale is the caller's draw on the REAL pair (the reference's
     bits), zero-extended.
     """
+    if dropscale is None and rowpad_training_serves(module, pair, bidirectional=bidirectional) == lp:
+        return update_rowpadded(module, pair, mask, lp)
     import torch.nn.functional as F
 
     length = pair.shape[1]
@@ -1241,3 +1284,78 @@ def dropout_scale(pair: torch.Tensor, p: float) -> torch.Tensor:
     if h100_triattn.drop_scale_serves(pair, p):
         return h100_triattn.drop_scale(pair, p, 1)
     return reference(pair, p, 1)
+
+
+# ------------------------------------------------------------------------------------------------------------ fp32 residual stream
+# A caller that keeps its pair stream in fp32 (BoltzGen's / Boltz-2's trunk: bf16 matrices, fp32 residual) hands the single-direction
+# update the pair as bf16 and adds the UPDATE back in fp32. The packaged K3's update-only member (``_u``, the residual add compiled out)
+# rounds the update to its own magnitude instead of to ``ulp(|pair|)``: at a pair of rms 20 and an update of rms 0.1 that is the
+# difference between 4e-4 and 4e-2 per block (docs/h100/trimul.md, "fp32 residual stream").
+def update_only_refusal(module, pair: torch.Tensor) -> str | None:
+    """Why :func:`update_only_inference` does not serve a bf16 ``pair`` (None: it does). Shapes / dtypes / flags only."""
+    if not hasattr(module, "outgoing") or getattr(module, "projection_biases", False) or getattr(module, "divide_by_length", False):
+        return "the update-only TriMul is the single-direction bias-free module's"
+    if not pair.is_cuda or pair.dtype != torch.bfloat16 or not pair.is_contiguous():
+        return "the update-only TriMul takes a contiguous bf16 pair on CUDA"
+    if torch.cuda.get_device_capability(pair.device) != (9, 0):
+        return "the update-only TriMul is the H100 K1 / K3 kernels' (no other architecture)"
+    if pair.ndim != 4 or pair.shape[1] != pair.shape[2] or not MIN_INFERENCE_LENGTH <= pair.shape[1] <= MAX_TRAINING_LENGTH:
+        return f"pair {tuple(pair.shape)}: a square [B, L, L, D] plane with L in [{MIN_INFERENCE_LENGTH}, {MAX_TRAINING_LENGTH}]"
+    if pair.shape[-1] not in (64, 128) or module.d_hidden != pair.shape[-1]:
+        return f"d_pair {pair.shape[-1]}, d_hidden {module.d_hidden}: the update-only TriMul is D64 / D128 with hidden = width"
+    if pair.shape[0] > 1 and pair.shape[1] % 16:
+        return "B > 1 needs L % 16 == 0"
+    if not _batch_ok(pair, inference=True):
+        return "batch outside the packaged K1 / K3 contract"
+    if module.ln_pair.eps != 1e-5 or module.ln_out.eps != 1e-5:
+        return "LayerNorm eps 1e-5 only"
+    if any(p.dtype != torch.float32 for p in (module.ln_pair.weight, module.ln_pair.bias, module.ln_out.weight, module.ln_out.bias)):
+        return "fp32 LayerNorm affine only"
+    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_infer_kernel as table
+
+    entry = table.TILE_TABLE.get(("sm_90a", pair.shape[-1], pair.shape[-1], "b"))
+    return None if entry and entry.get("k1") and entry.get("k3") else "no packaged K1 / K3 tile entry at this width"
+
+
+def update_only_inference(module, pair, mask):
+    """The single-direction TriMul update ``sigmoid(W_g x) * W_o LN_out(t)`` alone (bf16, no residual) of a bf16 ``pair``: the packaged
+    K1, the contraction and K3's update-only member. ``mask``: bool ``[B, L]`` or None. Raises (never falls back to ``pair + update``)."""
+    from foldjet_engine.kernels import _capture
+    from foldjet_engine.kernels.trimul_inproj.cuda._h100_pack import cast_weights
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_inference import inference_update
+
+    chunk, _ = _plan(module, pair, True)
+    if chunk < pair.shape[0]:
+        out = torch.empty_like(pair)
+        start = 0
+        for size in _split(pair.shape[0], chunk):
+            stop = start + size
+            out[start:stop] = update_only_inference(module, pair[start:stop], None if mask is None else mask[start:stop])
+            start = stop
+        return out
+    bsz, n = pair.shape[0], pair.shape[1]
+    token = None if mask is None else mask.reshape(bsz * n)
+    if token is not None and token.dtype != torch.bool:
+        token = token != 0
+    leaves = (
+        module.to_left.weight,
+        module.to_left_gate.weight,
+        module.to_right.weight,
+        module.to_right_gate.weight,
+        module.to_gate.weight,
+        module.to_out.weight,
+    )
+    if all(w.dtype == pair.dtype for w in leaves):
+        matrices = cast_weights(leaves)
+    else:  # fp32 masters under bf16 activations: cast once per parameter version
+        matrices = _capture.param_forms(
+            ("trimul_h100_inference_weights", "pack", pair.dtype), leaves, lambda: cast_weights(leaves), capture_reads_eager=True
+        )
+    weights = [
+        *matrices,
+        module.ln_pair.weight.float().contiguous(),
+        module.ln_pair.bias.float().contiguous(),
+        module.ln_out.weight.float().contiguous(),
+        module.ln_out.bias.float().contiguous(),
+    ]
+    return inference_update(pair, weights, token, 1 if module.outgoing else 2, module.ln_pair.eps)

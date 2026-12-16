@@ -95,9 +95,13 @@ class InvariantPointAttention(BackendModule, MasterWeights):
 
     # history: docs/version_history/modules.ipa.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
 
     backends = ("pytorch", "cuda", "triton")
+
+    #: ``cuda`` takes the fused path (``kernels/ipa/cuda/ipa_tc.cu``) where it supports the call; ``False`` = the attention-only kernel and
+    #: torch read-out of the first release (kept for comparison, and for the widths the fused kernels do not take).
+    fused: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -309,7 +313,20 @@ class InvariantPointAttention(BackendModule, MasterWeights):
             float(self.logit_scale),
         )
 
+    def _fused_unsupported(self, single, pair, rotations, translations) -> str | None:
+        """Why the fused H100 path (``kernels/ipa/cuda/ipa_tc.cu``) cannot take this call, or ``None``: fp32 everywhere, AF2-Multimer's
+        per-head widths, a token axis the key-side kernel's shared memory holds."""
+        from foldjet_engine.kernels.ipa.cuda.fused import supported
+
+        if any(t.dtype is not torch.float32 for t in (single, pair, rotations, translations, self.to_out.weight)):
+            return "the fused path is fp32 only"
+        return supported(self.n_head, self.d_pair, self.d_hidden, self.d_value, self.n_point_qk, self.n_point_v, single.shape[1])
+
     def _forward_cuda(self, single, pair, mask, rotations, translations):
+        if self.fused and self._fused_unsupported(single, pair, rotations, translations) is None:
+            from foldjet_engine.kernels.ipa.cuda.fused import ipa_fused
+
+            return ipa_fused(single, pair, mask, rotations, translations, self)
         from foldjet_engine.kernels.ipa.cuda.function import ipa_attention_cuda
 
         attn = self._attention(single, pair, mask, rotations, translations, ipa_attention_cuda)

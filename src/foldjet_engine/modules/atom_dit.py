@@ -468,8 +468,13 @@ class _LocalAtomDiT(BackendModule):
         elif dts == (_BF, _BF, _BF):
             if any(p.dtype not in (_BF, _F32) for p in params):
                 return "bfloat16 activations take bfloat16 or float32 parameters"
+        elif dts == (_F32, _BF, _BF):  # the stream route: bf16 operands, the residual stream in fp32 (sm90_atom option SF32), inference
+            if any(p.dtype not in (_BF, _F32) for p in params):
+                return "a float32 stream beside bfloat16 conditioning takes bfloat16 or float32 parameters"
+            if _needs_grad(self, single, cond, pair):
+                return "a float32 stream beside bfloat16 conditioning: inference only"
         else:
-            return f"dtypes {tuple(str(t) for t in dts)} (single / cond / pair all bfloat16 or all float32)"
+            return f"dtypes {tuple(str(t) for t in dts)} (single / cond / pair all bfloat16 or all float32, or a float32 single beside bfloat16 cond / pair)"
         if single.ndim != 4 or single.shape[3] != 128 or single.shape[2] == 0:
             return f"single must be [A, B, N, 128], got {tuple(single.shape)}"
         n = single.shape[2]
@@ -852,7 +857,7 @@ class AtomDiTProtenix(_LocalAtomDiT):
     kv_norm = "chained"
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 4: the slid windows' padding-only query windows read [R - 128, R); cuda:b200_sm100 28: the slid tail on tensor cores
-    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 4, "cuda:b200_sm100": 28}
+    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 6, "cuda:b200_sm100": 28}
 
 
 class AtomDiTOpenFold3(_LocalAtomDiT):
@@ -878,7 +883,7 @@ class AtomDiTOpenFold3(_LocalAtomDiT):
     backends = ("pytorch", "anthropic", "cuda", "triton")
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 4, cuda:b200_sm100 28: as AtomDiTProtenix
-    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 4, "cuda:b200_sm100": 28}
+    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 6, "cuda:b200_sm100": 28}
     #: ``"keys"`` or ``"af3"`` (see the class docstring)
     mask_form: str = "keys"
 
@@ -963,7 +968,7 @@ class AtomDiTBoltz2(VariantAtomCuda, _LocalAtomDiT):
     transition_part = UpGatedConditionedTransition
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 28: as AtomDiTProtenix 28 (reached with key_window='slide')
-    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 5, "cuda:b200_sm100": 28}
+    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 7, "cuda:b200_sm100": 28}
     _release_module = "boltz_atom_kernels"
     _release_path = "boltz2/opt/forward/atom/src"
 
@@ -1042,7 +1047,7 @@ class AtomDiTRoseTTAFold3(VariantAtomCuda, _LocalAtomDiT):
     attention_part = FlatQKNormAugmentedAttention
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 5: as AtomDiTProtenix 4; cuda:b200_sm100 28: as AtomDiTProtenix 28 (reached with key_window='slide')
-    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 5, "cuda:b200_sm100": 28}
+    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 7, "cuda:b200_sm100": 28}
 
 
 class AtomDiTChai1(MasterEntryCast, VariantAtomCuda, _LocalAtomDiT):
@@ -1071,7 +1076,7 @@ class AtomDiTChai1(MasterEntryCast, VariantAtomCuda, _LocalAtomDiT):
     attention_part = UngatedAugmentedAttention
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 4: as AtomDiTProtenix 4; cuda:b200_sm100 28: as AtomDiTProtenix 28 (reached with key_window='slide')
-    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 4, "cuda:b200_sm100": 28}
+    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 6, "cuda:b200_sm100": 28}
 
     def __init__(
         self,

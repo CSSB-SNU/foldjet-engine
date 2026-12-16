@@ -275,7 +275,7 @@ def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized
 def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None):
     # Batched samples (x [B, n, n, d], B > 1): K1 takes the samples stacked along the slow token axis (K1Params.rows = B n; planes
     # [2 h, B n, n], the pair mask [B n, n]); the token-major saves (xs, xn, dpl, dcat) are [B n n, .] b-major.
-    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1], ab.shape[0] // 2
+    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1], ab.shape[0] // 2
     m = rows * n
     if d in (256, 384) and dcat is not None and xn is None:
         raise ValueError("D256/D384 backward K1 requires its normalized-input output")
@@ -428,7 +428,7 @@ def _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow, np_, d
 
 
 def _saved(x, direction, h=None):
-    rows, n, d = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1]  # batched samples: planes [c, B n, n], token saves [B n n, .]
+    rows, n, d = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1]  # batched samples: planes [c, B n, n], token saves [B n n, .]
     m = rows * n
     h = d * (2 if direction == 0 else 1) if h is None else h  # h: wp.shape[1] (both directions' hidden at direction 0)
     return [
@@ -554,9 +554,14 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         return _run_rowpad(leaves, mask, direction, out)
     # Batched samples (x [B, n, n, d], B > 1): tokens b-major (M = B n n). K1 stacks the samples along its slow token axis, the
     # contraction batches over channels x B, K3 is token-flat and reads the dropout-scale row s n + j of its sample.
-    bsz, n, d = x.shape[0], x.shape[1], x.shape[-1]
-    rows = bsz * n
+    # Row-padded planes (x [1, R, Lp, d], R < Lp, Lp a multiple of 128, training one direction): R pair rows of Lp tokens, so M = R Lp
+    # (``h100_b200style_rect``); the token mask and the dropout scale run over the Lp key tokens. A square x is the same code, R == Lp.
+    bsz, n, d = x.shape[0], x.shape[2], x.shape[-1]
+    rows = bsz * x.shape[1]
     m = rows * n
+    rect = x.shape[1] != x.shape[2]
+    if rect and not (save and bsz == 1 and d == 256 and direction in (1, 2) and rows % 2 == 0 and n % 128 == 0 and rows <= n and not skip):
+        raise ValueError("row-padded TriMul planes: the one-sample D256 one-direction training forward with an even row count only")
     h = wp.shape[1]
     with T.native_context(x.device):
         xs = x.new_empty((m, 2), dtype=torch.float32)
@@ -580,7 +585,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         if (
             d in (256, 384)
             and mask.dtype == torch.bool
-            and mask.numel() == rows
+            and mask.numel() == bsz * n
             and mask.is_contiguous()
             and all(w.dtype == torch.bfloat16 and w.is_contiguous() for w in weights)
         ):
@@ -605,8 +610,15 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                 else:
                     ab = x.new_empty((2 * h, rows, n))
                     front(x, weights, mask, gi, bi, ab, xs)
-                    tri = _contract(ab, _per_direction(h, direction), direction)
+                    if rect:   # row-padded planes: the contraction on the real [R, R] blocks, the pad strip zero
+                        from ._h100_bmm_rect import contract as rect_contract
+
+                        tri = rect_contract(ab, h, direction)
+                    else:
+                        tri = _contract(ab, _per_direction(h, direction), direction)
         else:
+            if rect:
+                raise ValueError("row-padded TriMul planes need the direct K1 (bf16 weights, a bool token mask)")
             ab = x.new_empty((2 * h, rows, n))
             w1 = x.new_empty((4 * h, d))
             pack_into_cuda(w1, wl, wlg, wr, wrg)
@@ -762,8 +774,9 @@ def backward(
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
     ab, tri, xs, mu, rs, vec, pv, gv = saved[:8]
     skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
-    n, d, h = x.shape[1], x.shape[-1], wp.shape[1]
-    m, p = x.shape[0] * n * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
+    n, d, h = x.shape[2], x.shape[-1], wp.shape[1]
+    rect = x.shape[1] != x.shape[2]   # row-padded planes [1, R, Lp, d] (``_run_forward``): tokens R Lp
+    m, p = x.shape[0] * x.shape[1] * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
     with T.native_context(x.device):
         E = _aux()
         workspace = (
@@ -832,14 +845,23 @@ def backward(
         # glue (hidden != pair rows path): the dwp affine, the gradient unpacking and the dtype casts in grads_out; the K1 weight stream
         # and the dxn operand [w1; wg] packed together (no torch.cat)
         dwp = None if rows else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
-        dpl = _contract_bwd(ab, dt, _per_direction(h, direction), direction)
+        if rect:
+            from ._h100_bmm_rect import contract_bwd as rect_contract_bwd
+
+            dpl = rect_contract_bwd(ab, dt, h, direction)
+        else:
+            dpl = _contract_bwd(ab, dt, _per_direction(h, direction), direction)
         wcat = RW.pack_cat(wl, wlg, wr, wrg, wg) if rows else None
         if wcat is not None:
             w1 = wcat[: 2 * p]
         else:
             w1 = x.new_empty((2 * p, d))
             pack_into_cuda(w1, wl, wlg, wr, wrg)
-        pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
+        if rect:   # [R, Lp] pair mask of the token mask over the Lp key tokens (rows are its first R)
+            tok = mask.view(-1).to(torch.bool)
+            pm = (tok[: x.shape[1], None] & tok[None, :]).to(torch.bfloat16).contiguous()
+        else:
+            pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
         if d == 512:
             xn = saved[8]
             _front(xn.view_as(x), w1, pm, gi, bi, ab, xs, dpl, dcat, normalized=True)
@@ -944,13 +966,26 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         and mask.numel() in (0, x.shape[0] * x.shape[1])
         and rowpad_serves(x, direction)
     )
+    # row-padded training planes [1, R, Lp, 256] (R < Lp, Lp a multiple of 128, R even): one sample, one direction, a bool token mask over the Lp keys
+    rect = (
+        x.ndim == 4
+        and torch.is_grad_enabled()
+        and bsz == 1
+        and x.shape[-1] == 256
+        and direction in (1, 2)
+        and x.shape[1] < x.shape[2]
+        and x.shape[1] % 2 == 0
+        and x.shape[2] % 128 == 0
+        and mask.dtype == torch.bool
+        and mask.numel() == x.shape[2]
+    )
     if (
         x.dtype != torch.bfloat16
         or x.ndim != 4
         or bsz < 1
-        or x.shape[1] != x.shape[2]
+        or (x.shape[1] != x.shape[2] and not rect)
         or (x.shape[-1] not in WIDTHS and not rowpad)
-        or ((x.shape[1] % 128 or x.shape[1] < 128) and not rowpad)
+        or ((x.shape[2] % 128 or x.shape[2] < 128) and not rowpad)
         or not x.is_contiguous()
         or direction not in (0, 1, 2)
         or torch.cuda.get_device_capability(x.device) != (9, 0)
@@ -978,13 +1013,13 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or (
             ds is not None
             and (
-                ds.device != x.device or ds.dtype != torch.bfloat16 or not ds.is_contiguous() or ds.shape != (bsz * x.shape[1], x.shape[-1])
+                ds.device != x.device or ds.dtype != torch.bfloat16 or not ds.is_contiguous() or ds.shape != (bsz * x.shape[2], x.shape[-1])
             )
         )
         or mask.device != x.device
         or not mask.is_contiguous()
         or mask.dtype not in (torch.bool, torch.bfloat16, torch.float32)
-        or mask.numel() not in (0, bsz * x.shape[1], bsz * x.shape[1] ** 2)
+        or mask.numel() not in (0, bsz * x.shape[2], bsz * x.shape[1] * x.shape[2])
     ):
         raise ValueError("invalid B200-style Hopper weights, norm affines, mask or dropout scale")
     if skip_masked_rows:
@@ -1019,7 +1054,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         # same products as a unit scale; the long-scoreboard stall of the training K3 epilogue)
         from ._h100_pack import training_unit_scale
 
-        ds = training_unit_scale(x)
+        ds = x.new_ones((bsz * x.shape[2], x.shape[-1])) if rect else training_unit_scale(x)
     from .h100_b200style_static import PIPELINED
 
     # the k3pipe training forward: P / G regenerated in the backward (REGEN_PG), or not needed at all (GATE_FUSED under the skip contract)

@@ -284,6 +284,44 @@ _COND_STREAMS: dict = {}
 #: griddepcontrol.wait before its first read, so its launch overlaps the end of the kernel before it)
 _PDL = True
 
+#: The chained blocks of a stack (``TokenDiTStack``): a bf16 inference block of the sigmoid AdaLN with the folded conditioning ends in
+#: ``resgate_out_cf`` and the next block begins in ``adaln_in_cf`` -- two passes over the same rows, 3-5 us each at a sampler step's few
+#: rows (launch and dependency, not traffic). Under ``chained(True)`` a block does not launch ``resgate_out_cf``: it records the operands in
+#: ``_CHAIN["pending"]`` and returns its (not yet written) output; the next block's first row pass is then ONE kernel,
+#: ``resgate_out_adaln_in_cf``, which writes that output and the next block's AdaLN rows (the same fp32 operations in the same order, the output
+#: rounded to bf16 before the LayerNorm reads it: the bits of the two passes). A block that is not handed the pending output flushes the
+#: pending pass first, and the stack flushes in a ``finally``. ``FOLDJET_ENGINE_TOKEN_CHAIN=0`` turns the chain off.
+CHAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_CHAIN", "1") != "0"
+#: Boltz-2's up-gate expand of a bf16 H100 step: up to this many rows (A B L) cuBLAS + the SwiGLU row pass, above it the SwiGLU GEMM with the
+#: gate in its epilogue. H100 graph replay, K 768, hidden 1536: M = 128 6.6 us cuBLAS + rows against 9.0 fused, M = 256 8.4 against 9.1 (the
+#: fused kernel's 128 x 192 tiles leave SMs idle), M = 640 12.1 against 8.3.
+_UP_CUBLAS_MAX_ROWS = int(os.environ.get("FOLDJET_ENGINE_TOKEN_UP_CUBLAS_ROWS", "256"))
+_CHAIN: dict = {"defer": False, "pending": None}
+
+
+class chained:
+    """``with chained(defer):`` the blocks called inside hand their output pass to the next call when ``defer`` (a stack's non-last blocks)."""
+
+    def __init__(self, defer: bool) -> None:
+        self.defer = bool(defer) and CHAIN
+
+    def __enter__(self):
+        self.prev = _CHAIN["defer"]
+        _CHAIN["defer"] = self.defer
+        return self
+
+    def __exit__(self, *exc):
+        _CHAIN["defer"] = self.prev
+        return False
+
+
+def flush_chain() -> None:
+    """Launch the deferred ``resgate_out_cf`` pass, if one is pending."""
+    p = _CHAIN["pending"]
+    if p is not None:
+        _CHAIN["pending"] = None
+        _ext().resgate_out_cf_cuda(p[0], p[1], p[2], p[3], p[4], p[5], _PDL)
+
 
 def _cond_gemm(c, wc, fkey, made=False):
     """G = c [W1; W2]^T in fp32 ([P, 6 D]) of the block whose fold pack key is ``fkey``: grouped and pipelined when possible
@@ -829,7 +867,23 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             else _f8_wab(wab, M, ws.shape[1], single.device.index),
             bqkvg,
         )
-    if f8 and "qkvg" in f8:
+    pend = _CHAIN["pending"]
+    if pend is not None:
+        # the previous block deferred its output pass (``chained``): ONE kernel does it and this block's first AdaLN when this block was
+        # handed that output and runs the plain folded sigmoid path; anything else launches the deferred pass first
+        _CHAIN["pending"] = None
+        if fold and not parallel and sig and not f8 and pend[5].data_ptr() == xin.data_ptr() and pend[5].shape == xin.shape and (
+            _capture.capture_id() == pend[6]
+        ):
+            xt = xa
+            _ext().resgate_out_adaln_in_cf_cuda(*pend[:6], G, r1, b1f, b2f, c, stats, xa, ada_eps, 1e-5, _PDL)
+            pend = ()
+        else:
+            _ext().resgate_out_cf_cuda(*pend[:6], _PDL)
+            pend = None
+    if pend == ():
+        pass
+    elif f8 and "qkvg" in f8:
         xt = xa
         xa8 = torch.empty((M, D), device=single.device, dtype=_fp8.E4M3)
         sxa = torch.empty((M, 1), device=single.device, dtype=torch.float32)
@@ -866,7 +920,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             # wait for the core's CTAs (Chai-1 L512 A5: 1.044 with 148 CTAs, 0.964 with 96): ``token_dit_fp8.B200_PAR_CTAS``)
             nsm_f8 = _fp8.B200_PAR_CTAS if b200 and xpar else _fp8_nsm(single.device.index)
             _fp8.ext().gemm_swiglu_f8(xt8, a8, h, sxt, sa8, nsm_f8, ht, _PDL, up)
-        elif up and not fp32 and not b200:
+        elif up and not fp32 and not b200 and M > _UP_CUBLAS_MAX_ROWS:
             # silu(a) b u in the SwiGLU GEMM's epilogue (128 x 192 tiles, [Wa 64 | Wb 64 | Wu 64]): [a | b | u] never reaches HBM.
             # H100 graph replay, K 768, H 1536: M = 640 8.3 against 12.1 us for cuBLAS + the row pass, 1920 20.6 / 30.0, 5120 55.6 / 87.8
             op = _token_swiglu(single.device.index)
@@ -1060,7 +1114,10 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     _side.join(single.device, spar)
     out = torch.empty_like(xa)
     if fold:  # out = (xin + sigmoid(gA) ya) + sigmoid(gT) y: both schedules' output
-        _ext().resgate_out_cf_cuda(xin, ya, y, G, b2f, out, _PDL)
+        if _CHAIN["defer"] and not parallel and sig and not f8 and not torch.is_grad_enabled():
+            _CHAIN["pending"] = (xin, ya, y, G, b2f, out, _capture.capture_id())  # the next block's first pass launches it (``chained``)
+        else:
+            _ext().resgate_out_cf_cuda(xin, ya, y, G, b2f, out, _PDL)
         if cond_join is not None:
             # a capture: the look-ahead GEMM this block issued joins here (it ran under this block's kernels; the next block reads it first)
             torch.cuda.current_stream(single.device).wait_event(cond_join)

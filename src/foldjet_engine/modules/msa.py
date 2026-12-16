@@ -36,6 +36,17 @@ def _sample(b: int, *tensors: torch.Tensor | None) -> tuple:
     return tuple(t if t is None or t.shape[0] == 1 else t[b : b + 1] for t in tensors)
 
 
+def _tile_shape(msa: torch.Tensor, widths: tuple) -> tuple[int, int] | None:
+    """``(S, N)`` padded to what the H100 pair-weighted-averaging kernels of the default widths take (N a multiple of 128, S even), or None
+    when ``msa`` ``[1, S, N, d]`` already has it or the widths take any length (the wide path pads itself)."""
+    if tuple(widths) != (64, 128, 8, 32) or msa.dim() != 4 or msa.shape[0] != 1:
+        return None
+    s, n = msa.shape[1], msa.shape[2]
+    if n == 0 or s == 0 or (n % 128 == 0 and s % 2 == 0):
+        return None
+    return s + s % 2, -(-n // 128) * 128
+
+
 class OuterProduct(BackendModule):
     """Outer product single representation to pair representation.
 
@@ -624,7 +635,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 3,  # inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
-        "cuda:h100_sm90": 7,  # B > 1 runs one sample at a time (the kernels take one MSA stack)
+        "cuda:h100_sm90": 9,  # 9: the CUDA pair backward at every native training shape (no Triton pair backward on H100); 8: a length that is not a multiple of 128 / an odd depth is padded to whole tiles (masked keys, dropped rows); B > 1 runs one sample at a time
         "cuda:5090_sm120": 4,  # inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
     }
@@ -959,6 +970,9 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
 
         if _h100_batch(msa):  # B > 1: one sample at a time (forward_cuda), each as its B == 1 call
             return pwa_train.refusal(*_sample(0, msa, pair), *self._widths())
+        tiled = _tile_shape(msa, self._widths())
+        if tiled is not None:  # padded to whole tiles by _forward_cuda: judge the padded shape
+            msa, pair = msa.new_empty((1, tiled[0], tiled[1], 1)), pair.new_empty((1, tiled[1], tiled[1], 1))
         return pwa_train.refusal(msa, pair, *self._widths())
 
     def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
@@ -978,6 +992,16 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             return torch.cat([self._forward_cuda(*_sample(b, msa, pair, mask)) for b in range(msa.shape[0])])
         from foldjet_engine.kernels.integrations import pwa_train
 
+        tiled = _tile_shape(msa, self._widths())
+        if tiled is not None:  # N a multiple of 64 (a design model's bucket) or an odd depth: padded keys are masked, padded rows dropped
+            s, n = msa.shape[1], msa.shape[2]
+            key = torch.ones((1, n), dtype=torch.bool, device=msa.device) if mask is None else mask
+            out = self._forward_cuda(
+                F.pad(msa, (0, 0, 0, tiled[1] - n, 0, tiled[0] - s)),
+                F.pad(pair, (0, 0, 0, tiled[1] - n, 0, tiled[1] - n)),
+                F.pad(key, (0, tiled[1] - n)),
+            )
+            return out[:, :s, :n]
         if self._trains():
             return pwa_train.pair_weighted_averaging(self, msa, pair, mask)
         return pwa_train.pair_weighted_averaging_inference(self, msa, pair, mask)
@@ -1252,6 +1276,15 @@ class _AF2MSAAttentionBase(BackendModule, MasterWeights):
 
         return refusal(x, self.d_hidden)
 
+    @staticmethod
+    def _cuda_norm(ln: LayerNorm, x: torch.Tensor) -> torch.Tensor:
+        """``ln(x)`` on the ENGINE'S OWN LayerNorm kernel when it serves ``x``, the child's own (reference) statement otherwise.
+
+        :class:`LayerNorm` is a :class:`BackendModule` and ``set_backend`` does not reach it, so a child ``LayerNorm`` stays on ``pytorch``
+        inside a ``cuda`` call: ``F.layer_norm`` on an fp32 upcast of a bf16 operand (copy up, fp32 kernel, copy down). The child's
+        SELECTED backend is deliberately left alone: ``triton`` / ``pytorch`` keep running the statement their cells were measured on."""
+        return ln._forward_cuda(x) if ln._supports_cuda(x) is None else ln(x)
+
 
 class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     """AlphaFold 2's MSA per-row attention biased by the pair representation (Jumper et al. 2021, Suppl. Alg. 7)::
@@ -1288,7 +1321,9 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     backends = ("pytorch", "cuda", "triton")
     #: the H100 wiring's own speed: dQ / dK / dV come back bf16 (``BWD_BF16=1``, no conversion pass), q is scaled in one bf16 pass, the
     #: key mask is one kernel and ``delta`` two. The values are the ones the fp32 builds gave; the TIMES move, so the cases are owed.
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
+    #: 3: ``ln_msa`` and ``ln_pair`` run on the engine's own H100 LayerNorm inside this path (:meth:`_cuda_norm`) instead of ``F.layer_norm``
+    #: on an fp32 upcast of a bf16 operand; the values are the LayerNorm kernel's rounding, so this backend's accuracy cells are owed.
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
 
     orientation: ClassVar[str] = "per_row"
 
@@ -1314,9 +1349,11 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     # which the softmax over j cancels exactly. The engine keeps it (AlphaFold 2 ships it, and a state dict maps 1:1), and a backend may
     # drop it without changing the function.
 
-    def _pair_bias(self, pair: torch.Tensor) -> torch.Tensor:
-        """``[B, H, L, L]`` pair bias: ``W_b LN_z(pair)``, head-major."""
-        return self.to_bias(self.ln_pair(pair)).permute(0, 3, 1, 2)
+    def _pair_bias(self, pair: torch.Tensor, cuda_norm: bool = False) -> torch.Tensor:
+        """``[B, H, L, L]`` pair bias: ``W_b LN_z(pair)``, head-major (``cuda_norm``: ``ln_pair`` on the engine's own LayerNorm, see
+        :meth:`_cuda_norm`)."""
+        z = self._cuda_norm(self.ln_pair, pair) if cuda_norm else self.ln_pair(pair)
+        return self.to_bias(z).permute(0, 3, 1, 2)
 
     def _forward_pytorch(
         self,
@@ -1361,7 +1398,9 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return msa
         with master_autocast(msa, self):
-            update = self._cuda_core(self.ln_msa(msa), _msa_mask(mask, msa), self._pair_bias(pair))
+            update = self._cuda_core(
+                self._cuda_norm(self.ln_msa, msa), _msa_mask(mask, msa), self._pair_bias(pair, cuda_norm=True)
+            )
             return self._residual(msa, update)
 
     def _supports_triton(self, msa, pair, mask=None) -> str | None:

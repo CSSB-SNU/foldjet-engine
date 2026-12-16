@@ -575,6 +575,8 @@ def prebuild(target, rows):
                 }
                 for opts in sorted(optsets):
                     calls.append(ft.partial(sm90_atom.kernel_cubin, kind, tf32, opts))
+                    if not tf32 and kind in ("pre", "pre_split", "post"):  # the fp32-stream twins of the bf16 inference rows (SF32: a float32 single beside bf16 cond / pair)
+                        calls.append(ft.partial(sm90_atom.kernel_cubin, kind, False, (*opts, "SF32")))
         # the opt-in FP8 route (docs/fp8.md, sm90_atom.f8: bf16 inference, the options inside f8.OPTIONS): pre90_f8 / post90_f8 at each
         # minb f8._minb can pick (1, 3)
         from .sm90_atom import f8 as atom_f8

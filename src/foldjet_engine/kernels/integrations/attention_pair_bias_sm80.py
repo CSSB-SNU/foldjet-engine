@@ -23,7 +23,7 @@ import math
 import torch
 
 from foldjet_engine.kernels import _capture
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._key_len import kernel_mask
 from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels._streams import record_stream as _record_stream
@@ -65,7 +65,7 @@ def _capability(index: int) -> tuple[int, int]:
     return major, minor
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _is_a100_index(index: int) -> bool:
     """Compute capability 8.0 (a per-device constant: cached, and a constant to ``torch.compile``)."""
     return _capability(index) in ((8, 0), (12, 0))  # 12.0: the RTX 5090 runs the sm_120a build of these sources (kernels/_sm120.py)
@@ -91,7 +91,7 @@ def _launch(op, *args):
     return getattr(op, "__wrapped__", op)(*args)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the two sm_80 extensions; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).
 
@@ -670,7 +670,7 @@ def _generic_refusal(module, single, pair, mask, grad: bool, padded: bool = Fals
     return None
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _generic_loads(dt: torch.dtype) -> bool:
     try:
         sm80 = _sm80()

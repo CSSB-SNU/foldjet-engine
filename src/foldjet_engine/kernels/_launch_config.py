@@ -252,10 +252,29 @@ def _ranked(family, gpu, op, dtype, dims, near):
     return entries[best] if best is not None and distance(best) < math.inf else None
 
 
-@torch.compiler.disable
+#: ``torch._dynamo.disable(_choose)``, built on first need. ``@torch.compiler.disable`` as a decorator would import
+#: ``torch._dynamo`` (0.395 s) and ``torch.onnx`` AT IMPORT of this module -- and this module is imported by every Triton
+#: kernel, so a process that only launches kernels paid for a compiler it never ran. Deferring is sound because
+#: "do not compile this" is only a statement about a frame Dynamo is tracing: outside a trace plain Python already does not
+#: compile, and inside one Dynamo is loaded by definition, so the import below is free exactly where it happens.
+_DISABLED: list = []
+
+
 def choose(family, op, dims, dtype, candidates, *, device=None, near=("M",), run=None):
     """A native (CUDA) kernel's config: the ranked table entry for ``dims`` (exact, else nearest, see ``_ranked``) kept where
-    it is one of ``candidates``; else ``candidates[0]``, warned once. Tune on and ``run(config)`` given: the survivors are timed."""
+    it is one of ``candidates``; else ``candidates[0]``, warned once. Tune on and ``run(config)`` given: the survivors are timed.
+
+    Under a trace the lookup runs behind ``torch._dynamo.disable`` exactly as it did when that was a decorator (the table is
+    a dict of Python objects and tracing it is what the disable was for); the graph break at this call site is the one the
+    decorator always caused."""
+    if torch.compiler.is_compiling():
+        if not _DISABLED:
+            # bound as `dynamo`, not as `torch`: `import torch._dynamo` here would make `torch` a LOCAL name for the whole
+            # function, and the `torch.compiler` test above would raise UnboundLocalError on every call
+            import torch._dynamo as dynamo  # free here: Dynamo is tracing, so it is already imported
+
+            _DISABLED.append(dynamo.disable(_choose))
+        return _DISABLED[0](family, op, dims, dtype, candidates, device=device, near=near, run=run)
     return _choose(family, op, dims, dtype, candidates, device=device, near=near, run=run)
 
 

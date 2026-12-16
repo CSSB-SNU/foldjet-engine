@@ -124,8 +124,19 @@ def test_trimul_trains_at_215_through_the_padded_route(d_pair: int) -> None:
     yp, dxp, gpp = _padded_by_the_caller(m, pair, cot, mask, trimul_h100.TRAINING_GRANULE)
     assert _err(y, yp) == 0.0
     assert _err(dx, dxp) == 0.0
+    # The parameter gradients are sums over every token of the call.  The row-padded form (d_pair 256: R x Lp planes, not
+    # Lp x Lp) sums the same terms in another order, so they are judged against the fp64 reference -- the accuracy standard --
+    # and must sit as close to it as the square padding does.  (At d_pair 128 the route is the square one and they are equal.)
+    ref64 = TriangleMultiplication(d_pair, d_hidden=d_pair, outgoing=True, p_drop=0.0, backend="pytorch").cuda().double()
+    with torch.no_grad():
+        for n, p in ref64.named_parameters():
+            p.copy_(m.get_parameter(n).double())
+    _, _, gr64 = _grads(ref64, pair.double(), cot.double(), mask)
     for k in gp:
-        assert _err(gp[k], gpp[k]) == 0.0, k
+        rms = lambda a, b: float((a.double() - b.double()).pow(2).mean().sqrt())  # noqa: E731
+        scale = float(gr64[k].pow(2).mean().sqrt())
+        assert rms(gp[k], gr64[k]) <= 1.1 * rms(gpp[k], gr64[k]) + 1e-3 * scale, k
+        assert _err(gp[k], gpp[k]) <= 1e-3 * float(gr64[k].abs().max()), k
 
     ref = TriangleMultiplication(d_pair, d_hidden=d_pair, outgoing=True, p_drop=0.0, backend="pytorch").cuda().float()
     with torch.no_grad():
