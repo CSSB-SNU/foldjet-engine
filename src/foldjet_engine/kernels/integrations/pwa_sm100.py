@@ -27,6 +27,7 @@ from typing import Any
 
 import torch
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels import _cast_cuda
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.integrations.opm_sm100 import _bf16_params, _side_stream
@@ -452,7 +453,7 @@ def _infer_weights(module) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     ps = (module.to_value.weight, module.to_gate.weight, module.to_out.weight)
     if not _EAGER_W16[0] or all(p.dtype == torch.bfloat16 for p in ps):
         return ps
-    key = tuple((p.data_ptr(), p._version, p.dtype, p.device) for p in ps)
+    key = tuple((*_capture.tensor_id(p), p.dtype, p.device) for p in ps)
     hit = module.__dict__.get("_b200_w16")
     if hit is not None and hit[0] == key:
         return hit[1]

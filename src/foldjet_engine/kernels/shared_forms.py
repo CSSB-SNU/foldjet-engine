@@ -28,13 +28,13 @@ TABLES: dict = _capture.weight_cache("shared_forms.tables")
 
 
 def tkey(t: torch.Tensor | None) -> tuple | None:
-    """A tensor's identity for a cache key: storage address, in-place version, shape, dtype, device (None for None)."""
-    return None if t is None else (t.data_ptr(), t._version, tuple(t.shape), t.dtype, t.device)
+    """A tensor's identity for a cache key: live storage, address, in-place version, shape, dtype, device (None for None)."""
+    return None if t is None else (*_capture.tensor_id(t), tuple(t.shape), t.dtype, t.device)
 
 
 def wkey(*params: torch.Tensor) -> tuple:
-    """Weights' identities for a cache key: address, in-place version, dtype."""
-    return tuple((p.data_ptr(), p._version, p.dtype) for p in params)
+    """Weights' identities for a cache key: live storage, address, in-place version (``_capture.tensor_id``), dtype."""
+    return tuple((*_capture.tensor_id(p), p.dtype) for p in params)
 
 
 def autocast_build(fn: Callable[[], Any]) -> Callable[[], Any]:

@@ -427,7 +427,7 @@ def _infer_launch(
             eq,
             ek,
             heads,
-            *((w.data_ptr(), w._version) for w in weights),
+            *_capture.tensor_ids(weights),
         )
         runner = _capture.lookup(_RUNNERS, wkey, build)
         # The pair is the trunk's output: the same at every diffusion step of a sample, so the block's pair bias (a

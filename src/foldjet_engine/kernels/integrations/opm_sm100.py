@@ -30,6 +30,7 @@ from typing import Any
 
 import torch
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels import _cast_cuda
 from foldjet_engine.kernels._compile import opaque
 
@@ -133,7 +134,7 @@ def _infer_flat(module, ps: list[torch.Tensor], mode: int) -> torch.Tensor | Non
     casts inside the graph as before: a buffer from the graph pool must not outlive it)."""
     if not _EAGER_W16[0] or all(p.dtype == torch.bfloat16 for p in ps):
         return None
-    key = (mode, tuple((p.data_ptr(), p._version, p.dtype, p.device) for p in ps))
+    key = (mode, tuple((*_capture.tensor_id(p), p.dtype, p.device) for p in ps))
     hit = module.__dict__.get("_b200_opm_w16")
     if hit is not None and hit[0] == key:
         return hit[1]

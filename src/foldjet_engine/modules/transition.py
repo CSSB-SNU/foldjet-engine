@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 import torch
 import torch.nn.functional as F
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.modules.functional import swish_gate
 from foldjet_engine.modules.norm import (
     AdaptiveLayerNorm,
@@ -211,7 +212,7 @@ class Transition(BackendModule, MasterWeights):
         from foldjet_engine.modules import _anthropic
 
         params = (self.expand_a.weight, self.expand_b.weight, self.squeeze.weight, self.ln_in.weight, self.ln_in.bias)
-        key = (x.device, *((p.data_ptr(), p._version, p.dtype) for p in params))
+        key = (x.device, *((*_capture.tensor_id(p), p.dtype) for p in params))
         if getattr(self, "_anthropic_pf_key", None) != key:
             self._anthropic_pf = _anthropic.load("opt_core.attn.pair_fused").pack_transition_weights(
                 w_out=params[2], ln_w=params[3], ln_b=params[4], w_a=params[0], w_b=params[1], eps=self.ln_in.eps, device=x.device
@@ -296,7 +297,7 @@ class Transition(BackendModule, MasterWeights):
             from foldjet_engine.modules import _anthropic
 
             kit = _anthropic.load("ef2_msa_v2", path="esmfold2/opt/forward/fast_inference/driver")
-            key = tuple((p.data_ptr(), p._version) for p in self.parameters())
+            key = tuple(_capture.tensor_id(p) for p in self.parameters())
             if getattr(self, "_anthropic_ef2_key", None) != key:  # the kit caches W12^T / W3^T on this object by the weights' identity
                 with torch.no_grad():
                     w12 = torch.cat([self.expand_a.weight, self.expand_b.weight], 0)  # [x1 | x2] rows: x1 the silu branch
@@ -318,7 +319,7 @@ class Transition(BackendModule, MasterWeights):
         ):  # the provider measured the caller's own module fastest for this cell: the release runs it
             return self._forward_pytorch(x)
         params = (self.expand_a.weight, self.expand_b.weight, self.squeeze.weight, self.ln_in.weight, self.ln_in.bias)
-        key = (x.dtype, *((p.data_ptr(), p._version, p.dtype) for p in params))
+        key = (x.dtype, *((*_capture.tensor_id(p), p.dtype) for p in params))
         if getattr(self, "_anthropic_pack_key", None) != key:
             # the reference casts every parameter to the activation dtype (fp32 masters, the fp32-pinned LayerNorm affine): the same values
             # here

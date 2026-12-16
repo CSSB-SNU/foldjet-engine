@@ -515,7 +515,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
         """fp32 contiguous LayerNorm weight / zero offset / projection the producer rows pack or cast from (the kits hand fp32 copies too),
         rebuilt only when a parameter changes (identity + version), so the provider's packed-weight cache keeps hitting."""
         w_ln, w_b = self.ln_pair.weight, self.to_bias.weight
-        key = (id(w_ln), w_ln._version, id(w_b), w_b._version)
+        key = _capture.tensor_ids((w_ln, w_b))
         held = self.__dict__.get("_anthropic_params")
         if held is None or held[0] != key:
             lnw = w_ln.detach().float().contiguous()

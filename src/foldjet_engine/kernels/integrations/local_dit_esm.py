@@ -214,7 +214,7 @@ def _infer_h100(
 
             p8 = f8mod.pack8(weights)
         nmod = n if shared else m
-        wkey = (tuple((w.data_ptr(), w._version) for w in weights), "esm")
+        wkey = (_capture.tensor_ids(weights), "esm")
 
         # the hoisted builds derive everything from the inputs they are keyed on (cond, pair) and the weights (a hit skips the padding
         # copies; kernels._capture.refresh_static_inputs remakes them in place from a new item's inputs)
@@ -617,7 +617,7 @@ def _infer_a100_hoisted(
     dt = single.dtype
     x = _ld._padded(single, n).reshape(m, DS).contiguous()
     shared = a == 1 or _shared(cond)
-    wkey = tuple((w.data_ptr(), w._version) for w in weights)
+    wkey = _capture.tensor_ids(weights)
 
     def tables():
         c = _ld._padded(cond[:1], n).reshape(n, DC) if shared else _ld._padded(cond, n).reshape(m, DC)
