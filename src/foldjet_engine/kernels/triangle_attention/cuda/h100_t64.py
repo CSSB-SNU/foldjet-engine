@@ -321,24 +321,29 @@ def _core_n64h():
 N64_DH = (32, 16)
 #: the native-64 core serves the odd 64-multiples up to this length per head dim (measured faster than the tail-tile core on 64..960 for dh 32 and dh 16)
 N64_MAXL = {32: 960, 16: 960}
+#: the 128-multiples the native-64 core serves (inclusive): it ties or beats the base core from L=256 to L=768 for both head dims (L=128: 1.08 / 1.17 of it, L=896: 1.005 / 1.008)
+N64_EVEN = (0, -1)  # route switch pending (the judge round and the module-level cliff table decide); (256, 768) once switched
 
 
 def infer_route(length: int, dh: int = 32) -> str:
     """'n64' or 'tail' for the fp16 inference core at a pair length that is a multiple of 64.  FJE_T64_INFER = auto (default: the native-64 core at the
-    odd 64-multiples up to N64_MAXL, the tail-tile / base core elsewhere) | n64 (native-64 at every multiple of 64) | tail."""
+    odd 64-multiples up to N64_MAXL and at the 128-multiples N64_EVEN, the tail-tile / base core elsewhere) | n64 (native-64 at every multiple of 64) | tail."""
     mode = os.environ.get("FJE_T64_INFER", "auto")
     if dh not in N64_DH or mode == "tail":
         return "tail"
     if mode == "n64":
         return "n64"
-    return "n64" if length % 128 == 64 and length <= N64_MAXL[dh] else "tail"
+    if length % 128 == 64:
+        return "n64" if length <= N64_MAXL[dh] else "tail"
+    return "n64" if N64_EVEN[0] <= length <= N64_EVEN[1] else "tail"
 
 
 def fwd_odd(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, **key_args):
     """The fp16 inference core call of the 64-granular lengths: ``(out, lse, flags, u)`` of ``triattn_fwd_h16`` / ``triattn_fwd_n64`` per ``infer_route``.
     q [B, N, S, H, dh]; sbias padded to a key tile (``pad_bias``) or not (the native core reads the first S columns)."""
     if infer_route(q.shape[2], q.shape[4]) == "n64":
-        return core_n64d().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
+        core = core_n64q() if q.shape[4] == 32 and q.shape[2] >= N64Q_MINL else core_n64d()
+        return core.triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
     return core_h16().triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
 
 
@@ -354,3 +359,34 @@ def core_n64d(defs: tuple[str, ...] = ()):
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
+
+
+#: the odd 64-multiples from which the double-buffered build of the native core is the faster one (32 channels per head only; bit-identical outputs)
+N64Q_MINL = 320
+
+
+@functools.lru_cache(maxsize=None)
+def core_n64q(defs: tuple[str, ...] = ()):
+    """``core_n64d`` with the pair tasks of odd block counts double-buffered and stored through stmatrix (``triattn_h16_n64q_sm90.cu``): bit-identical outputs, faster
+    at 32 channels per head from L = 320 (0.96-1.00 of ``core_n64d``), not at 16; same entry point."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_core_n64q{tag}_v1",
+        sources=[str(_SRC / "triattn_h16_n64q_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+def fwd_even(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, bias_transposed=False, **key_args):
+    """``h100_sm90.core_h16().triattn_fwd_h16`` for a pair length that is a multiple of 128: the native-64 core where ``infer_route`` says so (not with the FP8-PV stand-in
+    or a flipped bias, which only the base core serves), else the base core."""
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+
+    base = hs.core_h16()
+    if not bias_transposed and base is not hs._F8Core and infer_route(q.shape[2], q.shape[4]) == "n64":
+        return core_n64d().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
+    if bias_transposed:
+        return base.triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, bias_transposed=True, **key_args)
+    return base.triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
