@@ -13,9 +13,10 @@ kw = json.dumps(kwargs)
 dev = torch.device("cuda")
 timer = S._Timer(dev, True)
 native = {"FJE_T64_ALL": "1", "FJE_T64_FWD": "native", "FJE_T64_KV": "native"}
+OLD = {"FJE_T64_FWD": "old", "FJE_T64_KV": "old"}
 if "--fwd-only" in sys.argv: native.pop("FJE_T64_KV")
 if "--kv-only" in sys.argv: native.pop("FJE_T64_FWD")
-ROUTES = {"old": {}, "native": native}
+ROUTES = {"old": OLD, "policy": {}, "native": native}
 
 
 def step_time(case, base, route):
@@ -37,13 +38,14 @@ with open(out, "a") as sink:
     for L in lens:
         case = C.Case(row=0, module=mod, model="", stream="token_pair", kwargs=kwargs, length=L, depth=None, samples=1, dtype="master", mode=mode, seed=0)
         base = C.build(case, device=dev)
-        t = {"old": [], "native": []}
+        t = {"old": [], "policy": [], "native": []}
         for _ in range(3):
-            for v in ("old", "native"):
+            for v in ("old", "policy", "native"):
                 t[v].append(step_time(case, base, v))
-        rec = {"mod": mod, "kw": kwargs, "mode": mode, "L": L, "old_ms": min(t["old"]), "native_ms": min(t["native"])}
+        rec = {"mod": mod, "kw": kwargs, "mode": mode, "L": L, "old_ms": min(t["old"]), "policy_ms": min(t["policy"]), "native_ms": min(t["native"])}
         sink.write(json.dumps(rec) + "\n")
         sink.flush()
-        print(f"{mod} {kw} L={L} old {rec['old_ms']:.4f} native {rec['native_ms']:.4f} ({rec['native_ms']/rec['old_ms']:.3f})", flush=True)
+        o, p, n = rec['old_ms'], rec['policy_ms'], rec['native_ms']
+        print(f"{mod} {kw} L={L} old {o:.4f} policy {p:.4f} ({p / o:.3f}) native {n:.4f}", flush=True)
         del base
         torch.cuda.empty_cache()

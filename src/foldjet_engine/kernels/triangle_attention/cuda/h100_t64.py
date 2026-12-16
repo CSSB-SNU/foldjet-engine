@@ -35,9 +35,19 @@ def odd64(length: int) -> bool:
     return length > 0 and length % 64 == 0 and length % 128 != 0
 
 
-def native(piece: str) -> bool:
-    """FJE_T64_FWD / FJE_T64_KV = native: the uniform 64-tile forward core / key-side backward (default: the tail-merged t64 kernels)."""
-    return os.environ.get(f"FJE_T64_{piece}") == "native"
+# Per-length route table (measured ladders, d128 and d64, H100): the lengths where the native-64 kernel beats the tail-merged t64 kernel of the same part.
+# Everything else (every 128-multiple, odd lengths not listed, lengths past the ladder) keeps the old kernel.  FJE_T64_FWD / FJE_T64_KV = native / old force a route.
+_NATIVE_FWD = frozenset({64, 192, 320, 448, 576})   # the 64-key-step native core (every tile 64 x 64); the 128-key-step variant (a half-empty last tile at odd counts) is env-only
+_NATIVE_KV = frozenset({192, 320, 448})
+
+
+def native(piece: str, length: int | None = None) -> bool:
+    """Whether PIECE (FWD, KV) of the 64-granular route runs its native-64 kernel at LENGTH (env force, else the table)."""
+    v = os.environ.get(f"FJE_T64_{piece}")
+    if v in ("native", "old"):
+        return v == "native"
+    table = {"FWD": _NATIVE_FWD, "KV": _NATIVE_KV}[piece]
+    return length in table
 
 
 def padded_cols(length: int) -> int:
@@ -138,19 +148,39 @@ def front_bias(qkvb, mask, B, L, H, bias_col, scale, pad=True):
 
 
 @functools.lru_cache(maxsize=None)
-def _core_native():
+def _core_native(defs: tuple[str, ...] = ()):
     """The native-64 bf16 training forward core (``triattn_n64_sm90.cu``): every tile 64 queries x 64 keys, no tail; sbias [B, H, S, Sp]."""
     ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name="triattn_h100_core_n64_v1",
+        name=f"triattn_h100_core_n64{tag}_v1",
         sources=[str(_SRC / "triattn_n64_sm90.cu")],
-        extra_cuda_cflags=[*_flags()],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
 
 
-def core_fwd():
-    return _core_native() if native("FWD") else _core_bf16()
+@functools.lru_cache(maxsize=None)
+def _core_n64d(defs: tuple[str, ...] = ()):
+    """The pair-kind native-64 forward (``triattn_n64d_sm90.cu``): both warpgroups share one K / V ring; every tile 64 x 64, no dead half."""
+    ensure_cuda_home()
+    return load_extension(
+        name=f"triattn_h100_core_n64p{''.join('_' + d.replace('=', '').lower() for d in defs)}_v1",
+        sources=[str(_SRC / "triattn_n64d_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+def _core_native128():
+    """The native-64 forward with 128-key steps (a 64-key last step when the 64-tile count is odd)."""
+    return _core_native(("N64_BN=128",))
+
+
+def core_fwd(length: int | None = None):
+    if not native("FWD", length):
+        return _core_bf16()
+    return {"n64d": _core_n64d, "n128": _core_native128}.get(os.environ.get("FJE_T64_FWDCORE", ""), _core_native)()
 
 
 @functools.lru_cache(maxsize=None)
@@ -196,7 +226,7 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
         x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True
     )
     shp = (B, L, L, hs.H, D)
-    o, lse, _, _ = core_fwd().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
+    o, lse, _, _ = core_fwd(L).triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
     out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
     return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
@@ -220,7 +250,7 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
     shp = (B, L, L, hs.H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
-    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, None, None, native("KV"))
+    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, None, None, native("KV", L))
     dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)

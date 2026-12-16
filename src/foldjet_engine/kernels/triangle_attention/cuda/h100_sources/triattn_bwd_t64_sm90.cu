@@ -131,24 +131,26 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
 
   if (wg == 0) {
     reg_dealloc<40>();
-    if (tid == 0) {
-      prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap);
-      if (ntasks > nfull) { prefetch_map(&kmapt); prefetch_map(&vmapt); }
+    if (tid < KRT) {                                       // lane r of the producer warp loads pair rows r, r + 4 (lane 0 also the bias tile and the byte counts)
+      if (tid == 0) {
+        prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap);
+        if (ntasks > nfull) { prefetch_map(&kmapt); prefetch_map(&vmapt); }
+      }
       int lt = 0, st = 0, ph = 0;
       auto prod = [&](auto TLc, int lt, int b, int h, int kt, int g) {
         constexpr bool tl = decltype(TLc)::value;
         constexpr int KRA = tl ? KRT : KR;                 // pair rows resident in the task
         wait(kve, (lt & 1) ^ 1);
-        expect_tx(kvf, KR * 2 * KT * 2);
-        for (int r = 0; r < KRA; ++r) {
+        if (tid == 0) expect_tx(kvf, KR * 2 * KT * 2);
+        for (int r = tid; r < KRA; r += KRT) {
           load_2d(tl ? &kmapt : &kmap, sK(r, tl), kvf, h * D, row0(b, g * KRA + r) + (tl ? kt : kt * BK));
           load_2d(tl ? &vmapt : &vmap, sV(r, tl), kvf, h * D, row0(b, g * KRA + r) + (tl ? kt : kt * BK));
         }
         for (int s = 0; s < QS; ++s) {
           wait(se(st), ph ^ 1);
-          expect_tx(sf(st), tl ? STGT : STGN);
-          for (int hh = 0; hh < (tl ? 1 : 2); ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), (tl ? kt : kt * BK) + hh * 64, (b * H + h) * S + s * BQ);
-          for (int r = 0; r < KRA; ++r) {
+          if (tid == 0) expect_tx(sf(st), tl ? STGT : STGN);
+          if (tid == 0) for (int hh = 0; hh < (tl ? 1 : 2); ++hh) load_2d(&bmap, sBias(st) + hh * BQ * 128, sf(st), (tl ? kt : kt * BK) + hh * 64, (b * H + h) * S + s * BQ);
+          for (int r = tid; r < KRA; r += KRT) {
             const int n = min(g * KRA + r, N - 1), rw = row0(b, n) + s * BQ;
             load_2d(&qmap, sQr(st, r, tl), sf(st), h * D, rw);
             load_2d(&dmap, sDr(st, r, tl), sf(st), h * D, rw);
@@ -367,7 +369,7 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace q8
 
 __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
-    int N, int H, int S, int ntasks, int P, long slabrows, float scl, float scale,
+    int N, int H, int S, int ntasks, int P, int sk, long slabrows, float scl, float scale,
     const __grid_constant__ CUtensorMap qmap,             // q / dO [B*N*S][H*32] bf16, box (32, 64), 64B swizzle
     const __grid_constant__ CUtensorMap dmap,
     const __grid_constant__ CUtensorMap kmap,             // k / v, box (32, 64), 64B swizzle
@@ -401,10 +403,21 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     bar_init_fence();
   }
   __syncthreads();
-  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {
-    const int tile = c / P; p = c % P;
+  // sk = 0: task c = (tile, slab p), the CTAs take c = blockIdx.x, + gridDim.x, ... (group range [p NG / P, (p + 1) NG / P)).
+  // sk = 1 (stream-K): ntasks = tiles * NG units (a unit = one group of QR pair rows of a (b, h, query tile)); CTA i owns the contiguous units
+  //  [i U / C, (i + 1) U / C), cut at the tile boundaries into segments; segment k of the CTA = (tile, group range) and its slab is the CTA's ordinal among the
+  //  CTAs that touch the tile (a fixed function of the launch: every slab is added to in one order, deterministic).  Every CTA gets the same number of units +-1.
+  const int C_ = gridDim.x;
+  const int u0 = sk ? (int)((long)blockIdx.x * ntasks / C_) : 0, u1 = sk ? (int)((long)(blockIdx.x + 1) * ntasks / C_) : 0;
+  const int nseg = sk ? (u1 > u0 ? (u1 - 1) / NG - u0 / NG + 1 : 0) : ((int)blockIdx.x < ntasks ? (ntasks - 1 - (int)blockIdx.x) / C_ + 1 : 0);
+  auto decode = [&](int k, int& b, int& h, int& qt, int& g0, int& g1, int& p) {
+    int tile;
+    if (!sk) { const int c = (int)blockIdx.x + k * C_; tile = c / P; p = c % P; g0 = (int)((long)p * NG / P); g1 = (int)((long)(p + 1) * NG / P); }
+    else {
+      tile = u0 / NG + k; g0 = k == 0 ? u0 % NG : 0; g1 = min(NG, u1 - tile * NG);
+      p = (int)blockIdx.x - (int)(((long)(tile * NG + 1) * C_ - 1) / ntasks);   // minus the CTA that holds the tile's first unit
+    }
     qt = tile % QTILES; int r = tile / QTILES; h = r % H; b = r / H;
-    g0 = (int)((long)p * NG / P); g1 = (int)((long)(p + 1) * NG / P);
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
 
@@ -413,7 +426,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
       int lt = 0, st = 0, ph = 0;
-      for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
+      for (int t = 0; t < nseg; ++t) {
        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
        for (int g = g0; g < g1; ++g, ++lt) {
         wait(qe, (lt & 1) ^ 1);
@@ -436,7 +449,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
       }
     } else if (tid == 32) {                               // the storer: each step's summed dbias -> TMA reduce-adds
       int u = 0;
-      for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
+      for (int t = 0; t < nseg; ++t) {
        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
        for (int g = g0; g < g1; ++g) {
         for (int j = 0; j < KS; ++j, ++u) {
@@ -535,7 +548,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
   };
   auto release = [&]() { __syncwarp(); if (lane == 0) arrive(se(mst)); if (++mst == NS) mst = 0; };
   int lt = 0;
-  for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
+  for (int t = 0; t < nseg; ++t) {
    int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
    for (int g = g0; g < g1; ++g, ++lt) {
 #pragma unroll
@@ -697,14 +710,25 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       if (util > best + 1e-9) { best = util; P8 = pc; }
     }
   }
+  const bool sk = want <= 0 && getenv("TB_SK") != nullptr && atoi(getenv("TB_SK")) != 0;   // stream-K partition (see the kernel)
+  long grid8 = 0;
+  if (sk) {
+    const long U = tiles8 * NG8, C = std::min<long>(sms, U);
+    P8 = 1;
+    for (long tile = 0; tile < tiles8; ++tile) {   // the most CTAs that touch one tile = the slabs
+      const long x0 = tile * NG8, x1 = x0 + NG8 - 1;
+      P8 = std::max(P8, ((x1 + 1) * C - 1) / U - ((x0 + 1) * C - 1) / U + 1);
+    }
+    grid8 = C;
+  }
   torch::Tensor slab8 = P8 > 1 ? torch::zeros({P8, B, H, S, S}, dbias.options()) : dbias;
   CUtensorMap dbm8 = make_map<2>(slab8.data_ptr(), {(uint64_t)S, (uint64_t)(P8 * B * H * S)}, {(uint64_t)S}, {32, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "dbias",
                                  CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
   static bool attr8 = false;
   if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
-  const long nt8 = tiles8 * P8;
-  triattn_bwd_q8_sm90<<<(int)std::min<long>(nt8, sms), q8::THREADS, q8::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)N, (int)H, (int)S, (int)nt8, (int)P8, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
+  const long nt8 = sk ? tiles8 * NG8 : tiles8 * P8;
+  triattn_bwd_q8_sm90<<<sk ? (int)grid8 : (int)std::min<long>(nt8, sms), q8::THREADS, q8::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+      (int)N, (int)H, (int)S, (int)nt8, (int)P8, sk ? 1 : 0, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
       lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (P8 > 1) dbias.add_(slab8.sum(0));

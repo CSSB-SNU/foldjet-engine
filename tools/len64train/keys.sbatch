@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --account=cssb --partition=h100 --qos=cssb_h100 --nodelist=node01 --gres=none --cpus-per-task=6 --mem=48G --time=00:10:00 -J l64ttk
+#SBATCH --account=cssb --partition=h100 --qos=cssb_h100 --nodelist=node02 --gres=none --cpus-per-task=6 --mem=48G --time=00:10:00 -J l64ttk
 #SBATCH --output=/home/psk6950/fje-wt/logs/%x-%j.log
 # usage: sbatch keys.sbatch [BASEREV]   artifact keys of this worktree vs BASEREV (default len64-all), per arch
 R=/home/psk6950/foldjet-engine; N=/home/psk6950/fje-wt/len64-triattn-train-v2; BASE=${1:-len64-all}
