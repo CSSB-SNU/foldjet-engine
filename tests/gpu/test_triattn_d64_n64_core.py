@@ -123,3 +123,36 @@ def test_core_refuses_an_even_block_count() -> None:
     _, _, scale, proj, _, sbias, gb = _operands(256, 2, 7)
     with pytest.raises(RuntimeError, match="odd multiple"):
         h100_dh.ext_d64_n64().triattn_d64_forward(proj, sbias, gb, 2, scale, None)
+
+
+@pytest.mark.parametrize(("C", "H"), [(256, 4), (512, 8)])
+@pytest.mark.parametrize("L", [192, 576])
+@pytest.mark.parametrize(("trans", "flip"), [(False, False), (True, False), (True, True)])
+def test_front_matches_fp64(C: int, H: int, L: int, trans: bool, flip: bool) -> None:
+    """``h100_dh.ext_d64_front_n64``: y in the attention's row layout and the head-major bias (from those rows, or ``flip``: from the pair
+    as it is), two samples, masked keys."""
+    _needs_h100()
+    B, eps, scale = 2, 1e-5, 0.125
+    g = torch.Generator(device="cuda").manual_seed(L + C)
+    x = torch.randn(B * L * L, C, device="cuda", generator=g).bfloat16()
+    w = 1 + 0.2 * torch.randn(C, device="cuda", generator=g)
+    b = 0.1 * torch.randn(C, device="cuda", generator=g)
+    wb = torch.zeros(8, C, device="cuda", dtype=torch.float16)
+    wb[:H] = (torch.randn(H, C, device="cuda", generator=g) / C**0.5).half()
+    mask = torch.ones(B, L, dtype=torch.bool, device="cuda")
+    mask[1, L - 40 :] = False
+    mask[:, 5] = False
+    ext = h100_dh.ext_d64_front_n64()
+    y, sbias = ext.ln_bias(x, w, b, wb, mask, eps, L, trans, flip, H, scale)
+    y2, sbias2 = ext.ln_bias(x, w, b, wb, mask, eps, L, trans, flip, H, scale)
+    assert torch.equal(y, y2) and torch.equal(sbias, sbias2)  # deterministic
+    ln = torch.nn.functional.layer_norm(x.double(), (C,), w.double(), b.double(), eps).view(B, L, L, C)
+    rows = ln.transpose(1, 2) if trans else ln
+    err = (y.double().view(B, L, L, C) - rows).abs()
+    assert err.max() < 4e-3 and err.pow(2).mean().sqrt() < 6e-4, err.max().item()
+    src = ln if flip else rows
+    ref = torch.einsum("bijc,hc->bhij", src.half().double(), wb[:H].double()) / scale
+    keep = mask[:, None, None, :].expand_as(ref)
+    assert torch.equal(torch.isneginf(sbias), ~keep)
+    err = (sbias.double() - ref)[keep].abs()
+    assert err.max() < 7e-2 and err.pow(2).mean().sqrt() < 6e-3, err.max().item()

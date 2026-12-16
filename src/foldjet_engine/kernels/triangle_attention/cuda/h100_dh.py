@@ -83,6 +83,20 @@ def ext_d64_n64():
     return load_extension(name="triattn_h100_d64_n64", sources=[str(_SRC / "triattn_d64_n64_sm90.cu")], extra_cuda_cflags=_flags(), verbose=False)
 
 
+#: the multiples of 64 (not of 128) make y and the pair bias in one LayerNorm + bias pass over the pair (``ext_d64_front_n64``) at pair
+#: widths in (128, 512]; False: the LayerNorm(s), the cuBLAS bias GEMM and the 64-token bias kernel
+N64_FRONT = True
+
+
+@functools.lru_cache(maxsize=None)
+def ext_d64_front_n64():
+    """The 64-native LayerNorm + pair-bias kernel of the fp16 front (``triattn_dh_front_n64_sm90.cu``: a block is 64 keys of one pair row)."""
+    from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import _flags
+
+    ensure_cuda_home()
+    return load_extension(name="triattn_h100_d64_front_n64", sources=[str(_SRC / "triattn_dh_front_n64_sm90.cu")], extra_cuda_cflags=_flags(), verbose=False)
+
+
 @functools.lru_cache(maxsize=None)
 def ext_d64_f8():
     """The FP8 PV variant of the 64-channel-head wgmma core (-DTE_F8PV=1: V on e4m3 V^T planes, p as e4m3 bytes; docs/fp8.md)."""
@@ -119,8 +133,12 @@ def _front_fp16(module, pack, x, lnw, lnb, mask, B: int, L: int, H: int, trans: 
     scale = head_dim(module) ** -0.5
     flip = trans and not module.transposed_bias
     m = mask if mask is not None else x.new_empty(0, dtype=torch.bool)
-    odd = L % 128 != 0  # a multiple of 64, not of 128: the LayerNorm + bias kernels are tiled at 128 tokens of a row; the 64-token bias kernel, the padded bias
-    wide = not odd and 128 < C <= 512 and C % 16 == 0  # the LayerNorm kernel that also makes the bias (ln_bias_fwd / ln_bias_blocks)
+    odd = L % 128 != 0  # a multiple of 64, not of 128: the glue's LayerNorm + bias kernel is tiled at 128 tokens of a row
+    wide = 128 < C <= 512 and C % 16 == 0  # the LayerNorm kernel that also makes the bias (ln_bias_fwd / ln_bias_blocks; odd: ln_bias)
+    if odd and wide and N64_FRONT:  # LayerNorm, bias and (a flipped ending node) the transposed y from one read of the pair
+        y, sbias = ext_d64_front_n64().ln_bias(x, lnw, lnb, pack["wb16"], m, eps, L, trans, flip, H, scale)
+        return torch.mm(y, pack["wcat16"].t()), sbias
+    wide = wide and not odd
     if wide and not flip:
         y, sbias = g.ln_bias_fwd(x, lnw, lnb, pack["wb16"], m, eps, L, trans, H, scale)
     else:

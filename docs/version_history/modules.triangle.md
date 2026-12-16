@@ -202,6 +202,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **15** (2026-12-15): as TriangleAttention 14 (odd 64-multiple lengths up to 960 on the native-64 fp16 core; 16-channel heads included)
 
+- **19** (2026-12-16): 64-channel heads at odd multiples of 64, inference: LayerNorm and the pair bias in one 64-native pass over the pair (h100_dh.ext_d64_front_n64; outputs bitwise unchanged)
+
 ### `cuda:5090_sm120`
 
 - **6** (2026-11-22): the ending node's training on the wide fused rows engine (flip in sm80_wide.trainable): d_pair 64 L 384 1.885 ->
@@ -256,6 +258,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
 - **11** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
+- **14** (2026-12-16): as TriangleAttentionAF3 19 (bitwise)
 
 ## TriangleAttentionChai1Confidence
 
@@ -267,6 +270,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **7** (2026-11-17): the fp16 wgmma core of 64-channel heads (as TriangleAttentionChai1 7)
 - **9** (2026-11-18, 3.0.1): as the parent class 14 (training core of 64-channel heads)
 - **10** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
+- **13** (2026-12-16): as TriangleAttentionAF3 19 (bitwise)
 
 ## BidirectionalTriangleAttention
 
