@@ -21,6 +21,13 @@ Each entry: `- **N** (date): text`.
 
 - **2**: current value (no dated entry recorded).
 
+### cuda:h100_sm90
+
+- **8** (2026-12-16): the L 192 length cliff. d_msa 192: the forward prologue on a 64-token tile at two CTAs per SM
+  (`sm80/ops_x_wgmma.cu`, bit-identical; inference L 192 0.273 -> 0.262 ms, cliff 1.070 -> 1.029). d_msa 256: the prologue backward on a
+  persistent grid of one CTA per SM over (4 tokens x 32 rows) units instead of whole waves of 4 x 256 CTAs (dm bit-identical, the weight /
+  LayerNorm gradients differ in fp32 summation order; training L 192 0.989 -> 0.938 ms, cliff 1.084 -> 1.030).
+
 ### cuda:a100_sm80
 
 - **4** (2026-11-19): the dead-token liveness in one small kernel (torch amax 13-21 us), the Chai-1 products in one batched launch

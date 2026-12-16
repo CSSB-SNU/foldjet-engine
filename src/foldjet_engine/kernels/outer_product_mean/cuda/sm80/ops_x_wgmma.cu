@@ -21,6 +21,7 @@
 #include <algorithm>
 
 #include "sm80_common.cuh"
+#include "opm_prologue_sm80.cuh"
 #include "wgmma_n224.cuh"
 #include "../../../integrations/csrc/sm90_ptx.cuh"
 #include "../../../_sm_count.cuh"
@@ -205,4 +206,60 @@ void epilogue_x_wgmma(torch::Tensor O, torch::Tensor norm, double norm_const, to
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) { mod.def("epilogue_x_wgmma", &epilogue_x_wgmma); }
+// ---- the d_msa 192 prologue on a native 64-token tile: opm_prologue_sm80.cuh at PrologueCfg<192, 3> (64 tokens x 3 buffers, the configuration of
+// ops_x.cu variant 1) compiled for TWO CTAs per SM (2 x 108 KiB fit the H100's shared memory): the same bits as ops_x.cu. A 128-token tile covers an
+// odd multiple of 64 with whole tiles of which half a tile per MSA row is empty; a 64-token tile divides every bucket length.
+namespace opm80 {
+template <> struct PrologueCfg<192, 3> {
+  static constexpr int CM = 192, NB = 3;
+  static constexpr int NTOK = 64, NTHR = 2 * NTOK, NCH = CM / 8;
+  static constexpr int MB = NTOK * CM * 2, WB = 64 * CM * 2, OB = 2 * NTOK * 64;
+  static constexpr int SMEM = NB * MB + WB + OB + 2 * CM * 4;
+  static_assert(2 * (SMEM + 1024 + NTOK) <= 228 * 1024, "two CTAs per SM");
+  static_assert(NTOK * NCH % NTHR == 0 && NTOK * 4 % NTHR == 0, "tile loops");
+};
+}  // namespace opm80
+
+namespace {
+template <bool ST> void launch_prologue192_t64(opm80::PrologueParams p, cudaStream_t st) {
+  using C = opm80::PrologueCfg<192, 3>;
+  static bool attr = false;
+  if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(opm80::opm_prologue_kernel<192, 3, ST, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM)); attr = true; }
+  p.nti = (p.L + C::NTOK - 1) / C::NTOK;
+  p.ntile = p.S * p.nti;
+  opm80::opm_prologue_kernel<192, 3, ST, 2><<<std::min(p.ntile, mw::sm_count() * 2), C::NTHR, C::SMEM, st>>>(p);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}  // namespace
+
+// as ops_x.cu's prologue_x
+void prologue_x_t64(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wl, torch::Tensor wr, torch::Tensor a, torch::Tensor b, torch::Tensor stats,
+                    double eps, torch::Tensor bl, torch::Tensor br) {
+  auto ok = [](const torch::Tensor& t, at::ScalarType d) { return t.is_cuda() && t.scalar_type() == d && t.is_contiguous(); };
+  TORCH_CHECK(ok(m, at::kBFloat16) && ok(wl, at::kBFloat16) && ok(wr, at::kBFloat16) && ok(a, at::kBFloat16) && ok(b, at::kBFloat16), "m / wl / wr / a / b: contiguous bf16 CUDA tensors");
+  TORCH_CHECK(ok(lnw, at::kFloat) && ok(lnb, at::kFloat), "lnw / lnb: contiguous fp32 CUDA tensors");
+  TORCH_CHECK(m.dim() == 3 && m.size(2) == 192, "m: [S, L, 192]");
+  const int S = (int)m.size(0), L = (int)m.size(1), CM = 192;
+  TORCH_CHECK(a.dim() == 2 && a.size(0) == S && a.size(1) == (int64_t)L * 32 && b.sizes() == a.sizes(), "a / b: [S, L * 32]");
+  TORCH_CHECK(wl.sizes() == torch::IntArrayRef({32, CM}) && wr.sizes() == wl.sizes() && lnw.numel() == CM && lnb.numel() == CM, "weights");
+  TORCH_CHECK(mask.numel() == 0 || (ok(mask, at::kByte) && mask.numel() == (int64_t)S * L), "mask: uint8 [S, L]");
+  TORCH_CHECK(bl.numel() == br.numel() && (bl.numel() == 0 || (bl.numel() == 32 && ok(bl, at::kFloat) && ok(br, at::kFloat))), "bl / br: fp32 [32] or both empty");
+  TORCH_CHECK(stats.numel() == 0 || (ok(stats, at::kFloat) && stats.numel() == (int64_t)S * L * 2), "stats: fp32 [S, L, 2]");
+  const at::cuda::CUDAGuard guard(m.device());
+  opm80::PrologueParams p;
+  p.m = reinterpret_cast<const __nv_bfloat16*>(m.data_ptr()); p.mask = mask.numel() ? reinterpret_cast<const uint8_t*>(mask.data_ptr()) : nullptr;
+  p.lnw = lnw.data_ptr<float>(); p.lnb = lnb.data_ptr<float>();
+  p.wl = reinterpret_cast<const __nv_bfloat16*>(wl.data_ptr()); p.wr = reinterpret_cast<const __nv_bfloat16*>(wr.data_ptr());
+  p.a = reinterpret_cast<__nv_bfloat16*>(a.data_ptr()); p.b = reinterpret_cast<__nv_bfloat16*>(b.data_ptr());
+  p.stats = stats.numel() ? reinterpret_cast<float2*>(stats.data_ptr()) : nullptr;
+  p.bl = bl.numel() ? bl.data_ptr<float>() : nullptr; p.br = br.numel() ? br.data_ptr<float>() : nullptr;
+  p.S = S; p.L = L; p.eps = (float)eps;
+  auto st = at::cuda::getCurrentCUDAStream();
+  if (stats.numel()) launch_prologue192_t64<true>(p, st);
+  else launch_prologue192_t64<false>(p, st);
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
+  mod.def("epilogue_x_wgmma", &epilogue_x_wgmma);
+  mod.def("prologue_x_t64", &prologue_x_t64);
+}
