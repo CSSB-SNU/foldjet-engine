@@ -546,7 +546,7 @@ Measured (graph replay, interleaved, same-cubin control base2 within 1 %; sustai
 Files: `h100_sources/triattn_n64_sm90.cu` (forward, 64-key steps; `N64_BN=128` = 128-key steps with a 64-key last step when the 64-tile count is odd),
 `triattn_n64d_sm90.cu` (forward, pair kind), `triattn_bwd_t64_sm90.cu` (key side, query side). Route table and switches: `cuda/h100_t64.py`
 (`FJE_T64_FWD` / `FJE_T64_KV` = native | old, `FJE_T64_FWDCORE` = n64 | n128 | n64d, `TB_SK=1`).
-Default routes (H100 training): forward = n64 at L 64 / 192 / 320 / 448 / 576 / 704, key side = native at L 192 / 320 / 448 / 832, old kernels everywhere else; n128 and n64d are env-only.
+Default routes (H100 training): forward = n64 at L 64 / 192 / 320 / 448 / 576, key side = native at L 192 / 320 / 448, old kernels everywhere else (704 and 832 measured even or slower on the module step); n128 and n64d are env-only, n128 is not to be enabled by default at any length (user decision 2026-12-16).
 
 **n64 forward.** Task = (b, h, 64-query tile) x 4 pair rows, two rows per consumer warpgroup, a private K/V ring per warpgroup (4 stages), the bias tile
 shared. Every step is 64 keys (one m64n64 QK^T, four m64n40 PV); no tail, no dead half at any multiple of 64. Same speculative offset / fix list / LSE / gate
@@ -558,8 +558,8 @@ last block): warpgroup w takes rows 4g + 2w, 4g + 2w + 1 of that block, stages a
 loaded into both rings. Both kinds are decoded in the one kernel (A tasks first); the ring position of a sub-step is tb + f(j, r), tb = stages of the
 earlier tasks, so producer and consumers agree without a counter handshake. The 4-row `N64_BN=128` kernel is kept as the comparison.
 
-**n128 forward.** The n64 core with 128-key steps; the dead half of an odd 64-tile count is skipped in exp / PV (kept as an option, not the shipped default
-while the no-dead-half rule is open).
+**n128 forward.** The n64 core with 128-key steps; the dead half of an odd 64-tile count is skipped in exp / PV (env-only; excluded from every default route by user decision 2026-12-16
+).
 
 **Key side (bwd_kv, native).** Every 64-key tile is a task of 4 pair rows (2 per warpgroup), one persistent launch; bit-equal to the 128-key kernel. 
 ptxas: 168 regs, 8 B stack, 4 B spill store / 8 B load in the loop (the ncu local traffic is that one slot executed per sub-step); native/old 1.01-1.05 at odd

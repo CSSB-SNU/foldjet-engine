@@ -37,8 +37,8 @@ def odd64(length: int) -> bool:
 
 # Per-length route table (measured ladders, d128 and d64, H100): the lengths where the native-64 kernel beats the tail-merged t64 kernel of the same part.
 # Everything else (every 128-multiple, odd lengths not listed, lengths past the ladder) keeps the old kernel.  FJE_T64_FWD / FJE_T64_KV = native / old force a route.
-_NATIVE_FWD = frozenset({64, 192, 320, 448, 576, 704})   # the 64-key-step native core (every tile 64 x 64); the 128-key-step variant (a half-empty last tile at odd counts) is env-only
-_NATIVE_KV = frozenset({192, 320, 448, 832})
+_NATIVE_FWD = frozenset({64, 192, 320, 448, 576})   # the 64-key-step native core (every tile 64 x 64); the 128-key-step variant (a half-empty last tile at odd counts) is env-only
+_NATIVE_KV = frozenset({192, 320, 448})
 
 
 def native(piece: str, length: int | None = None) -> bool:
