@@ -22,7 +22,7 @@ The attention of the Function (no query, no key: the logits are the pair bias, o
 fp32 (single, cond, pair and the block's weights fp32, no autocast) runs the same flow on the TF32 kernels, the GEMMs on cuBLAS forced to TF32. bf16 activations also take fp32 master
 parameters (bf16 autocast, AMP's bf16-mixed): the op casts them outside autograd and hands back unrounded fp32 weight gradients.
 
-``refusal()`` is the whole gate (None = served): A100, bf16 / master / fp32, single [A, 1, L, d] with L a multiple of 128 (training: at most 1024), the heads as 12 / 16 / 24 of width
+``refusal()`` is the whole gate (None = served): A100, bf16 / master / fp32, single [A, 1, L, d] with L a multiple of 128 (RTX 5090 bf16 inference: of 64; training: at most 1024), the heads as 12 / 16 / 24 of width
 32 / 48 / 64 with 768 or 1024 attention channels, the pair [1, L, L, dp] (dp 64 / 128 / 256 / 512), a bool key mask [1, L] or none, no hoisted bias, LayerNorm eps 1e-5, and the AdaLN /
 ConditionedTransition sm_80 paths serving their parts.
 """
@@ -79,6 +79,13 @@ def _rows32():
     return tf32.rows32()
 
 
+def _native64(single: torch.Tensor, length: int, grad: bool) -> bool:
+    """RTX 5090, bf16 inference at an odd multiple of 64 tokens: the core has 64-query CTAs there, the other passes take any such length."""
+    if grad or length % 128 != 64 or single.dtype is not BF or not single.is_cuda:
+        return False
+    return torch.cuda.get_device_capability(single.device) == (12, 0)
+
+
 def refusal(module, single, cond, pair, mask, bias, grad: bool) -> str | None:
     """None when the call runs on the sm_80 path, else why not (``module`` the block, ``grad`` whether the call needs a backward)."""
     from foldjet_engine.kernels.integrations import adaln_sm80
@@ -98,8 +105,8 @@ def refusal(module, single, cond, pair, mask, bias, grad: bool) -> str | None:
     if single.ndim != 4 or single.shape[1] != 1 or cond.ndim != 4:
         return f"A100: single / cond must be [A, 1, L, d], got {tuple(single.shape)} / {tuple(cond.shape)}"
     a, _, length, _ = single.shape
-    if length % 128 or (grad and length > 1024):
-        return f"A100: L {length} (a multiple of 128; training at most 1024)"
+    if (length % 128 and not _native64(single, length, grad)) or (grad and length > 1024):
+        return f"A100: L {length} (a multiple of 128, on the RTX 5090 of 64 for bf16 inference; training at most 1024)"
     if tuple(cond.shape[1:3]) != (1, length) or cond.shape[0] not in (1, a):
         return f"A100: cond must be [A or 1, 1, L, d_cond], got {tuple(cond.shape)}"
     heads, da = at.n_head, at.to_value.weight.shape[0]
@@ -676,6 +683,15 @@ _TILE_PLAIN = {
     (3200, 1536, 768): (5, 5), (3200, 768, 384): (0, 0), (3200, 768, 768): (6, 0), (3200, 768, 1536): (0, 0),
     (3840, 1536, 768): (8, 8), (3840, 768, 384): (8, 8), (3840, 768, 768): (8, 8), (3840, 768, 1536): (8, 8),
 }
+# bf16 at 5 samples of an odd multiple of 64 tokens (L 192 .. 704: M % 128 = 64, which the fallback below gives 64 x 128 tiles of 128-byte K-blocks)
+_TILE_PAIR_ODD64 = {(5 * t, n, k): 6 for t in (192, 320, 448, 576, 704) for n, k in ((768, 384), (768, 768), (1536, 768))}
+_TILE_PLAIN_ODD64 = {
+    (960, 1536, 768): 8, (960, 768, 384): 8, (960, 768, 768): 8, (960, 768, 1536): 8,
+    (1600, 1536, 768): 6, (1600, 768, 384): 8, (1600, 768, 768): 8, (1600, 768, 1536): 1,
+    (2240, 1536, 768): 8, (2240, 768, 384): 8, (2240, 768, 768): 8, (2240, 768, 1536): 8,
+    (2880, 1536, 768): 8, (2880, 768, 384): 6, (2880, 768, 768): 6, (2880, 768, 1536): 6,
+    (3520, 1536, 768): 6, (3520, 768, 384): 6, (3520, 768, 768): 6, (3520, 768, 1536): 6,
+}
 _SMS = 170
 #: the token length from which the cond work stays on the main stream (L 640 fp32: the side stream's pair bias + softmax + cond work 330 us
 #: against the main stream's 200; at L 128 moving it to the main stream cost 3-5 %)
@@ -687,6 +703,10 @@ def _tile(paired: bool, a: torch.Tensor, n: int) -> int:
     hit = (_TILE_PAIR if paired else _TILE_PLAIN).get((m, n, k))
     if hit is not None:
         return hit[a.dtype is F32]
+    if a.dtype is BF:
+        odd = (_TILE_PAIR_ODD64 if paired else _TILE_PLAIN_ODD64).get((m, n, k))
+        if odd is not None:
+            return odd
     if m >= 3840 and m % 64 == 0:  # the training forward's rows (48 L): the 64-row RB-64 tiles, as at M = 3840
         return 6 if paired else 8
     for cfg, (bm, bn) in ((0, (128, 64 if paired else 128)), (1, (64, 64 if paired else 128)), (4, (32, 64 if paired else 128))):

@@ -181,7 +181,7 @@ def _variant_refusal(module, pair: torch.Tensor, mask: torch.Tensor | None, *, t
     if not sm80_wide.variant_supports(pair, vc, weights, wo, ln.weight, ln.bias, mask, gate_bias=gb, out_bias=bo, wo_t=wt, train=train):
         return (
             f"L {pair.shape[1]}, d_pair {d_pair}, {module.n_head} heads, {'training' if train else 'inference'}: refused by the A100 variant path's gates "
-            "(L % 128 == 0, contiguous [B, L, L, d_pair], a bool [B, L] mask, the training bias-gradient budget) or its extensions failed to build"
+            "(L % 128 == 0, RTX 5090 inference L % 64 == 0; contiguous [B, L, L, d_pair], a bool [B, L] mask, the training bias-gradient budget) or its extensions failed to build"
         )
     return None
 
@@ -239,7 +239,7 @@ def refusal(module, pair: torch.Tensor, mask: torch.Tensor | None, *, train: boo
     if not _serves_kind(module, pair, mask, train=train):
         return (
             f"L {pair.shape[1]}, d_pair {d_pair}, {module.n_head} heads, {'training' if train else 'inference'}: refused by the A100 kernels' "
-            "gates (L % 128 == 0 for training and the fused d_pair 64 / 128 geometries, L > 128 for inference of the others, contiguous "
+            "gates (L % 128 == 0 for training and the fused d_pair 64 / 128 geometries (RTX 5090 inference: L % 64 == 0), L > 128 for inference of the others, contiguous "
             "[B, L, L, d_pair], the training bias-gradient budget) or their extensions failed to build"
         )
     return None

@@ -146,6 +146,67 @@ def loads(cfg: Cfg) -> bool:
     return _loads_native() if cfg.native else _loads()
 
 
+# ----------------------------------------------------------------------------------- RTX 5090: inference at the odd multiples of 64
+@functools.lru_cache(maxsize=1)
+def _odd64_ext():
+    """The sm_120a-only core with 64-query tiles and the fused front / back launchers at L % 64 (``sm80/odd64_sm120.cu``)."""
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_odd64_sm120",
+        sources=[str(_dir / "odd64_sm120.cu")],
+        extra_cuda_cflags=[*host_flags(), "-std=c++17", "-O3", "-gencode=arch=compute_120a,code=sm_120a", "-DTRIATTN_SM120=1", f"-I{_dir}"],
+        extra_cflags=["-std=c++17", "-O3"],
+        extra_ldflags=["-lcublasLt"],  # the output projection with the residual in the epilogue
+        verbose=False,
+    )
+
+
+@torch.compiler.assume_constant_result
+def _odd64_loads() -> bool:
+    try:
+        _odd64_ext()
+    except Exception as exc:  # a build / load failure is an error, never a fallback
+        build_failed("sm120 triangle attention (odd multiples of 64)", exc)
+        return False  # reached only while planning (build_failed returns there)
+    return True
+
+
+def _odd64(x: torch.Tensor, save: bool) -> bool:
+    """The call runs the whole-pair inference path with the 64-query-tile core: the RTX 5090, inference, L an odd multiple of 64, up to
+    CHUNK_TOKENS tokens a sample (past that the chunked inference serves it)."""
+    length = x.shape[1]
+    return not save and length % 128 == 64 and length * length <= CHUNK_TOKENS and _arch.on_sm120(x)
+
+
+#: geometry of the odd-length core (``odd64_sm120.cu``'s ``sched``) by head dim: ((largest L, sched), ...), the last entry for the rest
+ODD64_SCHED = {16: ((1 << 30, 9),), 32: ((1 << 30, 0),), 64: ((1 << 30, 0),)}
+
+
+def _odd64_core(q, k, v, bias, gate, out, mask, b: int, length: int, h: int, hd: int, ldq: int, ldgate: int, ldo: int, scale: float) -> None:
+    """``out = softmax(scale q k^T + bias) v`` (``gate`` not None: ``bf16(sigmoid(gate) out)``) on token-major views with row strides ``ldq``."""
+    sched = next(s for top, s in ODD64_SCHED[hd] if length <= top)
+    _odd64_ext().attn_fwd(
+        q,
+        k,
+        v,
+        bias,
+        gate if gate is not None else out.new_empty((0,)),
+        out,
+        length,
+        h,
+        b,
+        hd,
+        ldq,
+        ldq,
+        ldq,
+        ldgate,
+        ldo,
+        _core._L2E * scale,
+        mask,
+        sched,
+    )
+
+
 def supports(
     pair: torch.Tensor,
     cfg: Cfg | None,
@@ -167,8 +228,12 @@ def supports(
     b, length, length2, d = pair.shape
     if d != cfg.d or length != length2 or b * length * length >= 2**31:
         return False
-    # inference of the rows engine pads L (``forward_rows``); the RTX 5090's chunked inference pads inside each chunk (``_chunked_length``)
-    if length % 128 and (train or cfg.fused or length < 128) and not _chunked_length(pair, train):
+    # inference of the rows engine pads L (``forward_rows``); the RTX 5090's chunked inference pads inside each chunk (``_chunked_length``),
+    # and its odd multiples of 64 run whole with a 64-query-tile core (``_odd64``)
+    odd64 = _odd64(pair, train)
+    if length % 128 and (train or cfg.fused or length < 128) and not (odd64 or _chunked_length(pair, train)):
+        return False
+    if odd64 and not _odd64_loads():
         return False
     dh = cfg.h * cfg.hd
     shapes = [(dh, d)] * 4 + [(cfg.h, d)]
@@ -334,6 +399,30 @@ def _pack_bwd_fused(weights, wo: torch.Tensor, ln_w: torch.Tensor, cfg: Cfg):
 
 # -----------------------------------------------------------------------------------------------------------------------------------
 # forward
+def _odd64_front(
+    x: torch.Tensor, x2, weights, ln_w, ln_b, mask, bias, eps, transposed, flip, d: int, h: int, hd: int, pack: Cfg, key, extra, build_weights, gate
+) -> torch.Tensor:
+    """The rows front at an odd multiple of 64: ``ln_rows`` without constant columns, one "nn" GEMM against the folded weights stored ``[D, N]``
+    (cuBLAS has no good "tn" kernel for most of these token counts) with the LayerNorm shift (and a variant's gate bias) as the GEMM bias, then
+    ``bias_planes``.  Returns ``y`` [T, N] (q | k | v | g | bias heads) and fills ``bias``."""
+
+    def build():
+        columns = -(-pack.n // 32) * 32  # q / k / v rows on 64-byte boundaries
+        g = gate() if gate is not None else None
+        if g is not None:
+            g = torch.nn.functional.pad(g, (0, columns - pack.n))
+        wp, bvec = _pack_bare(build_weights(), ln_w, ln_b, pack, columns, g)
+        return wp.t().contiguous(), bvec
+
+    wt, bvec = _core.eval_form(key, (*weights, ln_w, ln_b, *extra), build, False)
+    xh = torch.empty((x2.shape[0], d), dtype=BF, device=x.device)
+    _odd64_ext().ln_rows(x2, xh, d, x.shape[1], int(transposed), float(eps))
+    y = torch.addmm(bvec, xh, wt)
+    del xh
+    _rows().bias_planes(y, mask, bias, 4 * pack.dhp, h, x.shape[1], int(flip))
+    return y
+
+
 def _recompute_xh(x: torch.Tensor, fused: bool) -> bool:
     """RTX 5090, rows engine, training: the normalised input ``xh`` [T, D + 8] (38 MiB at L 384, D 128) is not kept with the other saved tensors; the backward's
     ``ln_bwd`` row kernel writes it again (``ln_bwd_xh``: (x - mean) rstd in ``ln_rows``' arithmetic, the same bits) before the weight-gradient GEMMs.  Off sm_120 (A100) the saved set is unchanged."""
@@ -517,6 +606,7 @@ def _original_forward_ops(
         return [_chunked_inference(x, weights, wo, ln_w, ln_b, mask, eps, transposed, cfg._replace(fused=False), flip)]
     rows, core = _rows(), (None if cfg.native else _core._ext())
     sm120 = _arch.on_sm120(x)
+    odd64 = _odd64(x, save)
     b, length = x.shape[0], x.shape[1]
     t, d, dhp, n = b * length * length, cfg.d, cfg.dhp, cfg.n
     x2 = x.view(t, d)
@@ -529,22 +619,28 @@ def _original_forward_ops(
         )
         y = torch.empty((t, n), dtype=BF, device=dev)
         xh = torch.empty((t, d + 8), dtype=BF, device=dev) if save else x.new_empty((0,))
-        rows.fused_front(
-            x2,
-            wp,
-            bvec,
-            mask,
-            y,
-            bias,
-            stats,
-            xh,
-            length,
-            int(transposed) | (int(flip) << 1),
-            float(eps),
-            d,
-            dhp,
-            cfg.lhd,
-        )
+        if odd64:
+            _odd64_ext().fused_front(x2, wp, bvec, mask, y, bias, length, int(transposed) | (int(flip) << 1), float(eps), d, dhp, cfg.lhd)
+        else:
+            rows.fused_front(
+                x2,
+                wp,
+                bvec,
+                mask,
+                y,
+                bias,
+                stats,
+                xh,
+                length,
+                int(transposed) | (int(flip) << 1),
+                float(eps),
+                d,
+                dhp,
+                cfg.lhd,
+            )
+    elif odd64:
+        y = _odd64_front(x, x2, weights, ln_w, ln_b, mask, bias, eps, transposed, flip, d, cfg.h, hd, cfg, ("triattn_odd64_front", cfg), (), lambda: weights, None)
+        n = y.shape[1]
     elif _bare_front(x, cfg.d, save, length):
         # RTX 5090 inference: xh [T, D] with no constant columns (K = D = 256 keeps cuBLAS on its fast tile: 100 us against 147 us for K = D
         # + 8 at
@@ -594,7 +690,9 @@ def _original_forward_ops(
     )
     if fused:
         o = torch.empty((t, dhp), dtype=BF, device=dev)
-        if cfg.native:  # 16-channel heads, read in place by the generalised core
+        if odd64:
+            _odd64_core(q, k, v, bias, None, o, mask, b, length, cfg.h, cfg.lhd, n, 0, dhp, 1.0 / math.sqrt(hd))
+        elif cfg.native:  # 16-channel heads, read in place by the generalised core
             lay, lay_o = (
                 _core2.token_major(length, n, 16),
                 _core2.token_major(length, dhp, 16),
@@ -638,25 +736,30 @@ def _original_forward_ops(
                 _core.MINB,
             )
         out = torch.empty_like(x)
-        rows.fused_back(
-            o,
-            g,
-            wo_p,
-            x2,
-            out.view(t, d),
-            ds,
-            length,
-            int(transposed),
-            d,
-            dhp,
-            cfg.lhd,
-        )
+        if odd64:
+            _odd64_ext().fused_back(o, g, wo_p, x2, out.view(t, d), length, int(transposed), d, dhp, cfg.lhd)
+        else:
+            rows.fused_back(
+                o,
+                g,
+                wo_p,
+                x2,
+                out.view(t, d),
+                ds,
+                length,
+                int(transposed),
+                d,
+                dhp,
+                cfg.lhd,
+            )
     else:
         # the gate is fused into the core's epilogue: a = bf16(sigmoid(g) o) is the output projection's operand, the plain output only when
         # the backward needs it
         o = torch.empty((t, dhp), dtype=BF, device=dev) if save else x.new_empty((0,))
         a = torch.empty((t, dhp), dtype=BF, device=dev)
-        if (
+        if odd64:
+            _odd64_core(q, k, v, bias, g, a, mask, b, length, cfg.h, 32, n, n, dhp, 1.0 / math.sqrt(hd))
+        elif (
             not save
             and sm120
             and (_f8 := _sm120_f8()) is not None
@@ -686,7 +789,11 @@ def _original_forward_ops(
             fwd = _core._forward_entry(core, save, gate=True, key_mask=mask)
             fwd(q, k, v, bias, o, lse, g, a, length, cfg.h, b, n, n, n, dhp, n, dhp, scl)
         out = torch.empty_like(x)
-        if not save and (d, cfg.h, hd) == (256, 8, 32) and length == 128:
+        if odd64:
+            wo_t = _core.eval_form(("triattn_odd64_wo", cfg), (wo,), lambda: _wo_padded(wo, cfg).t().contiguous(), False)
+            if ds.numel() or not _odd64_ext().out_gemm_residual(a, wo_t, x2, out.view(t, d), length, int(transposed)):
+                rows.out_rows(torch.mm(a, wo_t), x2, ds, out.view(t, d), length, int(transposed))
+        elif not save and (d, cfg.h, hd) == (256, 8, 32) and length == 128:
             from . import native_out_fused_sm80
 
             out_cfg = 4 if transposed else 14
@@ -978,6 +1085,8 @@ def rows_blocked(pair: torch.Tensor, cfg: Cfg, *, save: bool = False) -> bool:
         return False
     b, length = pair.shape[:2]
     lp = _padded_length(length)
+    if _odd64(pair, False):
+        return b * length * length * _front_padding(cfg)[1] * 2 > ROWS_BLOCKED_BYTES
     return length % 128 != 0 or b * lp * lp * _front_padding(cfg)[1] * 2 > ROWS_BLOCKED_BYTES
 
 
@@ -1508,6 +1617,11 @@ def variant_supports(
         pair, Cfg(vc.d, vc.h, vc.hd), weights, wo, ln_w, ln_b, mask
     ):  # (the train budget below, at the core's rows per partial)
         return False
+    # RTX 5090: the variant path has neither the rows engine's blocked front nor a chunked one, and its core (attn2) takes whole 128-query
+    # tiles; supports() lets another inference L % 128 through for those two, so without this the call reached the kernel and raised
+    # (the odd multiples of 64 have their own 64-query-tile core, ``_odd64``)
+    if not train and pair.shape[1] % 128 and _arch.on_sm120(pair) and not _odd64(pair, train):
+        return False
     dh = vc.h * vc.hd
     for t, shape in ((gate_bias, (dh,)), (out_bias, (vc.d,)), (wo_t, (vc.d, dh))):
         if t is not None and (t.dtype is not BF or t.device != pair.device or tuple(t.shape) != shape):
@@ -1582,11 +1696,13 @@ def variant_forward_ops(
     t, d, dhp, n = b * length * length, vc.d, pc.dhp, pc.n
     x2 = x.view(t, d)
     dev = x.device
-    bare = _bare_front(x, d, save, length, True)
-    split = _split_front(x, d, save, dhp, h, hd)
+    odd64 = _odd64(x, save)
+    bare = not odd64 and _bare_front(x, d, save, length, True)
+    split = not odd64 and _split_front(x, d, save, dhp, h, hd)
     fold_gb = (
         bool(gb.numel())
         and not save
+        and not odd64
         and not bare
         and not split
         and os.environ.get("FOLDJET_ENGINE_TRIATTN_BARE", "auto") != "0"
@@ -1600,7 +1716,9 @@ def variant_forward_ops(
         g[3 * dhp : 4 * dhp] = torch.nn.functional.pad(gb.view(h, hd).float(), (0, ch - hd)).reshape(-1)
         return g
 
-    if bare or split:  # RTX 5090 inference: no constant columns, the shift (and the gate bias) is the GEMM bias
+    if odd64:  # (its front packs its own weights, below)
+        pass
+    elif bare or split:  # RTX 5090 inference: no constant columns, the shift (and the gate bias) is the GEMM bias
         wp, bvec = _core.eval_form(
             ("triattn_sm80w_variant_split" if split else "triattn_sm80w_variant_bare", vc),
             (*weights, ln_w, ln_b, *((gb,) if gb.numel() else ())),
@@ -1618,13 +1736,23 @@ def variant_forward_ops(
         wp = _core.eval_form(
             ("triattn_sm80w_variant", vc), (*weights, ln_w, ln_b), lambda: _pack_folded(_v_weights(weights, vc), ln_w, ln_b, pc, 8, n), save
         )
-    xh = torch.empty(
-        (t, d if bare else d + 8), dtype=BF, device=dev
-    )  # split: ln_rows' padded rows, the GEMMs read the first d columns (lda d + 8)
-    stats = torch.empty((t, 2), dtype=F32, device=dev) if save else x.new_empty((0,), dtype=F32)
-    rows.ln_rows(x2, xh, stats, d, length, int(transposed), float(eps))
+    bias = torch.empty((b, h, length, length), dtype=BF, device=dev)
+    if odd64:
+        xh = stats = x.new_empty((0,))
+        y = _odd64_front(
+            x, x2, weights, ln_w, ln_b, mask, bias, eps, transposed, flip, d, h, hd, pc, ("triattn_odd64_variant", vc),
+            (gb,) if gb.numel() else (), lambda: _v_weights(weights, vc), _gate,
+        )
+    else:
+        xh = torch.empty(
+            (t, d if bare else d + 8), dtype=BF, device=dev
+        )  # split: ln_rows' padded rows, the GEMMs read the first d columns (lda d + 8)
+        stats = torch.empty((t, 2), dtype=F32, device=dev) if save else x.new_empty((0,), dtype=F32)
+        rows.ln_rows(x2, xh, stats, d, length, int(transposed), float(eps))
     pb = None
-    if split:  # q | k | v | g (N 512: cuBLAS' 64 x 64 tile at its rate) and the bias heads (N 8: one read of xh) as two GEMMs
+    if odd64:
+        pass
+    elif split:  # q | k | v | g (N 512: cuBLAS' 64 x 64 tile at its rate) and the bias heads (N 8: one read of xh) as two GEMMs
         xn = xh[:, :d]
         y = torch.addmm(bvec[: 4 * dhp], xn, wp[: 4 * dhp].t())
         pb = torch.addmm(bvec[4 * dhp :], xn, wp[4 * dhp :].t())
@@ -1638,11 +1766,12 @@ def variant_forward_ops(
         y = torch.addmm(bvec, xh, wp.t())
     else:
         y = torch.mm(xh, wp.t())
-    bias = torch.empty((b, h, length, length), dtype=BF, device=dev)
     # flip: the bias planes of the pair as it is, read in the transposed frame -- the kernel writes the planes transposed with the key mask
     # on
     # the transposed axis (bit-identical to the unmasked planes, a transposing copy and a masked_fill, which were three more kernels)
-    if pb is not None:
+    if odd64:
+        pass  # written by its front
+    elif pb is not None:
         rows.bias_planes(pb, mask, bias, 0, h, length, int(flip))
     else:
         rows.bias_planes(y, mask, bias, 4 * dhp, h, length, int(flip))
@@ -1655,6 +1784,10 @@ def variant_forward_ops(
         a = torch.empty((t, dhp), dtype=BF, device=dev)
         if not _f8.route(q, k, v, bias, g, a, mask, weights[2], b, length, h, d, hd):
             a = None
+    if a is None and odd64:  # the gate in the core's epilogue
+        a = torch.empty((t, dhp), dtype=BF, device=dev)
+        gate_ch = 32 if ch == 32 else 64
+        _odd64_core(q, k, v, bias, g, a, mask, b, length, h, gate_ch, y.shape[1], y.shape[1], dhp, 1.0 / math.sqrt(hd))
     if a is None:
         o = torch.empty((t, dhp), dtype=BF, device=dev)
         lse = torch.empty((b, h, length, length), dtype=F32, device=dev) if save else x.new_empty((0,), dtype=F32)
@@ -1682,6 +1815,9 @@ def variant_forward_ops(
     bo_ = bo if bo.numel() else None
 
     def proj(w):
+        if odd64 and w is wo_p:  # "nn", as the rows engine's output projection at these lengths
+            w_t = _core.eval_form(("triattn_odd64_variant_wo", pc), (wo,), lambda: wo_p.t().contiguous(), False)
+            return torch.mm(a, w_t) if bo_ is None else torch.addmm(bo_, a, w_t)
         return torch.mm(a, w.t()) if bo_ is None else torch.addmm(bo_, a, w.t())
 
     out = torch.empty_like(x)
