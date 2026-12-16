@@ -1508,6 +1508,10 @@ def variant_supports(
         pair, Cfg(vc.d, vc.h, vc.hd), weights, wo, ln_w, ln_b, mask
     ):  # (the train budget below, at the core's rows per partial)
         return False
+    # RTX 5090: the variant path has neither the rows engine's blocked front nor a chunked one, and its core (attn2) takes whole 128-query
+    # tiles; supports() lets an inference L % 128 through for those two, so without this the call reached the kernel and raised
+    if not train and pair.shape[1] % 128 and _arch.on_sm120(pair):
+        return False
     dh = vc.h * vc.hd
     for t, shape in ((gate_bias, (dh,)), (out_bias, (vc.d,)), (wo_t, (vc.d, dh))):
         if t is not None and (t.dtype is not BF or t.device != pair.device or tuple(t.shape) != shape):
