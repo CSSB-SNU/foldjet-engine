@@ -275,8 +275,8 @@ TOKEN_BIAS_HOIST_MAX_BYTES = 192 << 20
 
 
 def _wkey(t: torch.Tensor):
-    """A weight's or mask's identity for a cache key (storage address, in-place version, shape)."""
-    return (t.data_ptr(), t._version, tuple(t.shape))
+    """A weight's or mask's identity for a cache key (live storage, address, in-place version: ``_capture.tensor_id``; shape)."""
+    return (*_capture.tensor_id(t), tuple(t.shape))
 
 
 def _hoist_token_bias(save: bool, batch: int, mask_kind: int, heads: int, padded: int, dt: torch.dtype, pair: torch.Tensor) -> bool:
@@ -1391,7 +1391,7 @@ _CACHE = _capture.instance_cache_attr("_augattn_sm80_pair_bias")
 
 
 def _ident(t):
-    return None if t is None else (t.data_ptr(), tuple(t.shape), t.stride(), t._version)
+    return None if t is None else (*_capture.tensor_id(t), tuple(t.shape), t.stride())
 
 
 def _cache_key(module, pair, mask):

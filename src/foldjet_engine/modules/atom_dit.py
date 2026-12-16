@@ -1693,7 +1693,7 @@ class AtomDiTMiniWorld(BackendModule):
         if not ef.__dict__.get("_engine_sms"):
             ef._sm_count()
             ef._engine_sms = True  # pyright: ignore[reportAttributeAccessIssue]  -- a flag on the kit module, set once per process
-        key = tuple((p.data_ptr(), p._version) for p in self.parameters())
+        key = _capture.tensor_ids(tuple(self.parameters()))
         if self.__dict__.get("_katom_key") != key:  # the kit packs once per model load; a changed weight is a new pack
             self.__dict__.pop("_katom_packs", None)
             self.__dict__["_katom_key"] = key

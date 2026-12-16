@@ -32,7 +32,7 @@ from pathlib import Path
 
 import torch
 
-from foldjet_engine.kernels._capture import weight_cache
+from foldjet_engine.kernels._capture import tensor_serial, weight_cache
 
 _dir = Path(__file__).parent
 
@@ -75,7 +75,7 @@ def bf16_flat(segs, split=None):
     """segs: list of fp32 tensors or ints (that many zeros); one launch casts them into one flat bf16 buffer (returned). Cached on the
     tensors' identities + version counters (not under graph capture)."""
     ts = [s for s in segs if torch.is_tensor(s)]
-    key = tuple((id(t), t.data_ptr()) for t in ts) + tuple(s for s in segs if not torch.is_tensor(s))
+    key = tuple((tensor_serial(t), t.data_ptr()) for t in ts) + tuple(s for s in segs if not torch.is_tensor(s))
     # inference tensors have no version counter: a change in place could not be seen, so their casts are never cached
     use = CACHE_WEIGHTS and not torch.cuda.is_current_stream_capturing() and not any(t.is_inference() for t in ts)
     ver = tuple(t._version for t in ts) if use else None

@@ -279,7 +279,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None = None) -> tor
         pair_p = pair
     H, D = module.n_head, head_dim(module)
     params = list(module.parameters())
-    pack = _capture.lookup(_PACKS, (id(module), *((p.data_ptr(), p._version) for p in params)), lambda: _pack(module), limit=64)
+    pack = _capture.lookup(_PACKS, (id(module), *_capture.tensor_ids(params)), lambda: _pack(module), limit=64)
     trans = not module.starting
     x = pair_p.contiguous().view(-1, C)
     lnw, lnb = module.ln_pair.weight.float().contiguous(), module.ln_pair.bias.float().contiguous()
