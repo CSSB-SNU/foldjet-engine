@@ -62,6 +62,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   CTAs an SM; bitwise the same outputs, 1.04-1.09x module)
 - **5** (2026-11-19): inference at D 256 on the rows engine: no constant columns in xh (K = 256) and the folded LayerNorm shift in the
   GEMM bias (addmm) for the Chai-1 / Chai-1 confidence variants at every L and for the plain AF3 / Protenix classes below L 256 (cuBLAS
+- **6** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise)
   fell to its 32 x 32 wmma tile at K = 264: 147 vs 100 us at L 128); outputs within the bf16 rounding of the shift
 
 ### `cuda:b200_sm100`
@@ -149,6 +150,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5**: see the base class
 - **6** (2026-11-23): the bias-only form (use_self_attention=False): the P v contraction and the out-projection with its residual on
   CUTLASS tiles from L 256 (cuBLAS picks 32 x 32 WMMA tiles there; L 256 inference 204 -> 178 us, Triton 177; within bf16 rounding)
+- **7** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise); the bias-only form at L 192 / 320 / 448 takes its "nn" planes GEMM
 
 ### `cuda:b200_sm100`
 
@@ -208,6 +210,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **6** (2026-11-22): the ending node's training on the wide fused rows engine (flip in sm80_wide.trainable): d_pair 64 L 384 1.885 ->
   1.091 ms; gradients within bf16 rounding
+- **7** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise)
 - **16** (2026-12-16): training at lengths that are odd multiples of 64 (L % 128 == 64): the forward core is the native 64-query x 64-key tile core (triattn_n64_sm90) at L 64 / 192 / 320 / 448 / 576, the key-side backward the native 64-key-task route at L 192 / 320 / 448; multiples of 128 unchanged (bitwise)
 
 ## _TriangleAttentionFp32Softmax
@@ -242,6 +245,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **6** (2026-11-20): d_pair 128 x 4 heads inference splits the front into q | k | v | g (K = 128, N = 512 on cuBLAS' fast 64 x 64 tile,
   shift and gate bias as GEMM biases) and the bias heads (N = 8): 807 -> 520 us of the L 640 call (K = 136 / N = 520 ran 72 TFLOP/s
   against 125); outputs within the bf16 rounding of the shift
+- **7** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise)
 
 ## TriangleAttentionChai1
 

@@ -121,7 +121,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         "cueq": 2,
         "cuda:a100_sm80": 6,
         "cuda:h100_sm90": 10,
-        "cuda:5090_sm120": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 75,
         "triton": 2,
     }
@@ -763,7 +763,7 @@ class TriangleAttention(_TriangleAttentionBase):
         **_TriangleAttentionBase.backend_versions,
         "cuda:a100_sm80": 8,
         "cuda:h100_sm90": 15,
-        "cuda:5090_sm120": 6,
+        "cuda:5090_sm120": 7,
         "cuda:b200_sm100": 77,
     }
 
@@ -819,7 +819,7 @@ class TriangleAttentionAF3(_TriangleAttentionBase):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
-        "cuda:5090_sm120": 6,
+        "cuda:5090_sm120": 7,
         "cuda:a100_sm80": 8,
         "cuda:h100_sm90": 19,
     }
@@ -909,7 +909,7 @@ class TriangleAttentionRF3(_TriangleAttentionFp32Softmax):
 
     version = 3  # human-managed: bump when a change alters this class's accuracy or speed results
     # history: docs/version_history/modules.triangle.md
-    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionFp32Softmax.backend_versions, "cuda:5090_sm120": 6}
+    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionFp32Softmax.backend_versions, "cuda:5090_sm120": 7}
 
     _projection_biases = True
 

@@ -179,6 +179,9 @@ def prebuild(target, rows):
             # the opt-in e4m3 core of the RTX 5090 (docs/fp8.md "RTX 5090": sm120_fp8.route, off unless fp8.enable_triattn): no JIT on its
             # first call
             yield sm120_fp8._ext
+            from . import sm80_wide
+
+            yield sm80_wide._odd64_ext  # inference at the odd multiples of 64 (sm80/odd64_sm120.cu)
 
 
 #: the classes whose A100 calls (some or all) take the variant path (AF3 bias orientation, projection biases, Chai-1 output layouts)

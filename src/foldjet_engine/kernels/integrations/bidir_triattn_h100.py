@@ -248,6 +248,15 @@ def _planes_gemm(w, y):
     return e.cgemm(w, y, torch.empty(w.shape[0], y.shape[0], device=y.device, dtype=y.dtype))
 
 
+def _planes_gemm1(w, y, L, save):
+    """``_planes_gemm`` of the one-direction form. RTX 5090 inference at L 192 / 320 / 448: the weights as [K, N] (cuBLAS takes the "tn" form of
+    these row counts on its 32 x 32 WMMA tile: 191 us at L 448, 147 us as "nn"; from L 576 "tn" is the faster one)."""
+    if not save and L % 128 == 64 and L <= 448 and tuple(w.shape) == (260, 128) and torch.cuda.get_device_capability() == (12, 0):
+        wt = _shared.inference_forms("bias_only_planes_wt", (w,), lambda: w.t().contiguous())
+        return torch.mm(wt.t(), y.t())
+    return _planes_gemm(w, y)
+
+
 #: Training backward, d_pair 128, K in (128, 256), L L % 64 == 0: du = Wo^T dy^T and the gate's backward in one kernel (``gate_bwd_fused``
 #: of
 #: triattn_bidir_sm90.cu: no du planes). The same arithmetic as torch.mm + gate_bwd (du rounded to bf16, k16 steps in order): equal bits
@@ -558,7 +567,7 @@ def _forward1(pair, mask, drop, lnw, lnb, eps, w, wo, H, Dh, starting, save):
     planes, probs, os_, us = [], [], [], []
     for b in range(B):
         rows = slice(b * LL, (b + 1) * LL)
-        c = _planes_gemm(w, y[rows])  # [2 Dh + H, L L]
+        c = _planes_gemm1(w, y[rows], L, save)  # [2 Dh + H, L L]
         e = _planes_ext("logits")
         if e is not None:
             logits = e.logits(c[2 * Dh :], None if mask is None else mask[b], H if starting else 0, L)
