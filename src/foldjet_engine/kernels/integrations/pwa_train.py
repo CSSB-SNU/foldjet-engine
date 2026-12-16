@@ -153,7 +153,7 @@ def _odd_gateout(k, n: int, s: int) -> bool:
     return ODD_TAIL and k.get("gateout_odd") is not None and n % 128 == 64 and n >= _SPLIT_MIN_N and s % 4 == 0
 
 
-#: 3.0.1: every training call this path serves (N a multiple of 128 up to 1024, S even) runs the native builds -- fixed-order partial sums
+#: 3.0.1: every training call this path serves (N a multiple of 64 up to 1024, S even) runs the native builds -- fixed-order partial sums
 #: (no float atomics: deterministic dgamma / dbeta of ln_msa, dWo, dWgv, dWb), the cuBLAS dv and the CUDA pair backward -- not only the six
 #: shapes below. False = the 3.0.0 rule (the A/B switch of the speed measurements).
 NATIVE_ANY_SHAPE = True
@@ -161,7 +161,7 @@ NATIVE_ANY_SHAPE = True
 
 def _training_default_shape(s: int, n: int) -> bool:
     """The training shapes (MSA depth s, length n) that run the native builds: the six required ones (full accuracy qualification), and, with
-    NATIVE_ANY_SHAPE, every shape the refusal admits (N % 128 == 0, N <= 1024, S even)."""
+    NATIVE_ANY_SHAPE, every shape the refusal admits on the H100 (N % 64 == 0, N <= 1024, S even)."""
     if s in (1024, 2048, 4096) and n in (384, 768):
         return True
     return NATIVE_ANY_SHAPE and s > 0 and s % 2 == 0 and 0 < n <= 1024 and n % 64 == 0
