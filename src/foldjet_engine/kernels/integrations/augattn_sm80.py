@@ -257,7 +257,6 @@ def _penalties(kmask: torch.Tensor, a: int, batch: int, length: int, padded: int
     return pen
 
 
-_PACKS: dict = _capture.weight_cache("augattn_sm80.packs")
 #: (pair tensor, pair-norm / bias weights, key mask) -> the token-width pair bias [1, H, Lp, Lp] of an inference call: every step of a
 #: sampler reads the same one
 _TOKEN_BIAS: dict = _capture.weight_cache("augattn_sm80.token_bias")
@@ -292,7 +291,8 @@ def _pack(params: list[torch.Tensor], heads: int, dt: torch.dtype, save: bool = 
     """The module's weights in the kernels' layouts (``dt``), rebuilt only when a parameter changes (an optimizer step bumps ``_version``): W q | k | v | g [4 d, d] and its bias
     [4 d] (bq, then zeros), then the folded pair-bias weights: wf = to_bias.weight x ln_pair.weight (natural units, ``dt``), wfr = wf x sqrt(hd) (the core's raw units, ``dt``) and
     w32 = the same product in fp32 (the atom width's kernels).  ``params`` are the module's own parameters (any dtype): the cache keys on them, not on casts (fresh tensors per
-    call for fp32), and is scoped to the CUDA-graph capture (``kernels._capture``: a capture packs once, recorded, and replays repack the current weights)."""
+    call for fp32), and is scoped to the CUDA-graph capture (``kernels._capture``: a capture packs once, recorded, and replays repack the current weights).  ``param_forms``: an entry
+    serves only the very tensors it was made from -- an address + version key alone handed a freed module's pack to the next module whose parameters took its addresses."""
     wq, bq, wk, wv, wg, _, _, _, lnw, wb = params[:10]
     atom_inference = not save and _kind(wb.shape[1], heads, dt) == "atom"
 
@@ -314,14 +314,8 @@ def _pack(params: list[torch.Tensor], heads: int, dt: torch.dtype, save: bool = 
             w32.t().contiguous(),
         )
 
-    key = (
-        wq.device.index,
-        heads,
-        dt,
-        atom_inference,
-        *((t.data_ptr(), t._version) for t in (wq, bq, wk, wv, wg, lnw, wb)),
-    )
-    return _capture.lookup(_PACKS, key, build, limit=64)
+    tag = ("augattn_sm80.pack", wq.device.index, heads, dt, atom_inference)
+    return _capture.param_forms(tag, (wq, bq, wk, wv, wg, lnw, wb), build)
 
 
 def _kind(dp: int, heads: int, dt: torch.dtype = BF) -> str:
