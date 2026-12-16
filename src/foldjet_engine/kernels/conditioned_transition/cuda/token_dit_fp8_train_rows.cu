@@ -99,7 +99,11 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_q8_k(const __nv_bfloat16* __r
     ld8(AB + r * 2 * N + N + i * 256 + lane * 8, b);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
       const float s = 1.f / (1.f + __expf(-a[j]));
+#else
+      const float s = __fdividef(1.f, 1.f + __expf(-a[j]));
+#endif
       h[8 * i + j] = a[j] * s * b[j];
       am = fmaxf(am, fabsf(h[8 * i + j]));
     }
@@ -131,7 +135,11 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
     ld8(AB + r * 2 * N + N + c, b);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
       const float s = 1.f / (1.f + __expf(-a[j]));
+#else
+      const float s = __fdividef(1.f, 1.f + __expf(-a[j]));
+#endif
       const float as = a[j] * s;
       h[j] = as * b[j];
       da[8 * i + j] = dh[j] * b[j] * s * (1.f + a[j] * (1.f - s));

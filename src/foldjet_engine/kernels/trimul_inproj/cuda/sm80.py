@@ -26,6 +26,7 @@ import functools
 from pathlib import Path
 
 import torch
+from foldjet_engine.kernels import shared_forms as _shared
 from foldjet_engine.kernels._streams import record_stream as _record_stream
 from torch.autograd.function import once_differentiable
 
@@ -166,7 +167,7 @@ def _k1_rows(ch: int, dev):
 
 
 def _pack(wl, wlg, wr, wrg, wg, wo, gi, bi, go, bo, *, train: bool) -> dict:
-    """Weights in the kernels' layouts, one launch per call (``pack_sm80.cuh``).  Never cached: a captured CUDA graph must repack after
+    """Weights in the kernels' layouts, one launch (``pack_sm80.cuh``). Inference caches it per weight version (``_run_forward``); training packs at every call: a captured graph must repack after
     an optimizer step.  0.5 is folded into K1's and K3's rows: sigmoid(g) p = 0.5 p (1 + tanh(g / 2)), exact in bf16."""
     ch = wl.shape[0]
     dev = wl.device
@@ -284,7 +285,13 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save):
     n = z.shape[1]
     T = n * n
     zf = z.reshape(T, D)
-    pk = _pack(*leaves[1:], train=False)
+    if not save and not torch.is_grad_enabled():
+        # inference: the packed weights once per weight version (``shared_forms.inference_forms``: a capture reads the eager pack, no pack
+        # kernel per replay), as the D != 128 path (sm80_wide) does; training packs at every call (a captured step must repack after an
+        # optimizer step)
+        pk = dict(_shared.inference_forms("trimul_sm80_pack", leaves[1:], lambda: _pack(*leaves[1:], train=False)))
+    else:
+        pk = _pack(*leaves[1:], train=False)
     pk["eps_in"] = eps_in
     ab, x, zst = _front(ext, zf, mask, pk, n)
     _contract(ext, ab, x, pk["ch"], n, direction, None if save or ds.numel() else mask)

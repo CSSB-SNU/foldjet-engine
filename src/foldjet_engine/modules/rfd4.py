@@ -179,7 +179,8 @@ class RFD4AttentionBlock(BackendModule):
 
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 1, "cuda:h100_sm90": 1}
+    # cuda:h100_sm90 2: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1, "cuda:h100_sm90": 2}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch") -> None:
@@ -499,7 +500,8 @@ class RFD4Trunk(BackendModule):
 
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 4, "cuda:h100_sm90": 1}
+    # cuda:h100_sm90 2: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 4, "cuda:h100_sm90": 2}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:

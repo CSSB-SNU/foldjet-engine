@@ -158,6 +158,7 @@ NOT_WEIGHT_DERIVED = {
     "kernels/integrations/adaln_sm80.py:_SIDE": "side streams",
     "kernels/integrations/attention_pair_bias_sm80.py:_SIDE": "side streams",
     "kernels/integrations/pwa_wide_sm80.py:_SIDE": "side streams",
+    "kernels/integrations/token_cond_sm80.py:_STACKS": "A100 token DiT stack: first block id -> the blocks (weak references) in call order",
     "kernels/trimul_inproj/cuda/sm80.py:_SIDE": "side streams",
     "kernels/transition/cuda/fused_generic_sm90a.py:_SIDE_STREAMS": "side streams",
     "kernels/transition/cuda/af2_sm90a.py:_SIDE_STREAMS": "side streams",

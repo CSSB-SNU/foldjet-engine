@@ -110,7 +110,7 @@ void check_grad_view(const torch::Tensor& t, const char* name, int64_t T, int64_
 void attn_fwd_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor gate, torch::Tensor out, torch::Tensor lse,
                    int64_t A, int64_t L, int64_t H, int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldg, int64_t ldo,
                    double scl, double bscl, int64_t mode, int64_t rows, int64_t nkv, int64_t minb, int64_t ss, torch::Tensor kpen, int64_t kps, int64_t nw,
-                   const torch::Tensor& kmask) {
+                   const torch::Tensor& kmask, int64_t bn = 32) {
   for (auto* t : {&q, &k, &v, &bias}) check_bf16(*t, "attn_fwd");
   TORCH_CHECK(bias.is_contiguous() && bias.numel() == H * L * L, "attn_fwd: bias [H, L, L] contiguous");
   TORCH_CHECK(L % aa80::BM == 0 && L >= aa80::BM && A % rows == 0 && A / rows <= 65535 && H <= 65535, "attn_fwd: L a multiple of 128, A a multiple of rows");
@@ -156,10 +156,12 @@ void attn_fwd_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Ten
     p.kmb = reinterpret_cast<const uint8_t*>(kmask.data_ptr()); p.kms = kmask.size(0) > 1 ? kmask.stride(0) : 0; p.kml = (int)kmask.size(1);
   }
   const at::cuda::CUDAGuard guard(q.device());
-  const int64_t cfg = (((((hd * 10 + rows) * 10 + nkv) * 10 + minb) * 10 + mode) * 10 + km) * 10 + nw;
-#define FWD_CFGN(HD, R, NKV, MINB, MODE, KM, NW) \
-  if (cfg == (((((int64_t(HD) * 10 + (R)) * 10 + (NKV)) * 10 + (MINB)) * 10 + (MODE)) * 10 + (KM)) * 10 + (NW)) { \
-    launch_fwd<aa80::FwdCfg<HD, R, NKV, MINB, MODE, KM, NW>>(p, (int)A); return; }
+  TORCH_CHECK(bn == 32 || (bn == 64 && L % 64 == 0), "attn_fwd: key tiles of 32 or 64");
+  const int64_t cfg = ((((((hd * 10 + rows) * 10 + nkv) * 10 + minb) * 10 + mode) * 10 + km) * 10 + nw) * 10 + bn / 32;
+#define FWD_CFGB(HD, R, NKV, MINB, MODE, KM, NW, BN) \
+  if (cfg == ((((((int64_t(HD) * 10 + (R)) * 10 + (NKV)) * 10 + (MINB)) * 10 + (MODE)) * 10 + (KM)) * 10 + (NW)) * 10 + (BN) / 32) { \
+    launch_fwd<aa80::FwdCfg<HD, R, NKV, MINB, MODE, KM, NW, BN>>(p, (int)A); return; }
+#define FWD_CFGN(HD, R, NKV, MINB, MODE, KM, NW) FWD_CFGB(HD, R, NKV, MINB, MODE, KM, NW, 32)
 #define FWD_CFG(HD, R, NKV, MINB, MODE, KM) FWD_CFGN(HD, R, NKV, MINB, MODE, KM, 8)
   // APB 24 x 16: the shared-bias gated inference core, with no padded head columns.
   FWD_CFG(16, 1, 4, 2, 0, 0) FWD_CFG(16, 2, 3, 2, 0, 0)
@@ -182,8 +184,12 @@ void attn_fwd_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Ten
   FWD_CFGN(48, 1, 4, 4, 0, 0, 2) FWD_CFGN(48, 1, 4, 2, 0, 0, 4) FWD_CFGN(32, 1, 4, 4, 0, 0, 2) FWD_CFGN(32, 1, 4, 2, 0, 0, 4) FWD_CFGN(16, 1, 4, 4, 0, 0, 2) FWD_CFGN(16, 1, 4, 2, 0, 0, 4)
   // ... and the training forward (MODE_PLAIN, raw-unit bias, log-sum-exp)
   FWD_CFGN(48, 1, 4, 4, 2, 0, 2) FWD_CFGN(48, 1, 4, 2, 2, 0, 4) FWD_CFGN(32, 1, 4, 4, 2, 0, 2) FWD_CFGN(32, 1, 4, 2, 2, 0, 4) FWD_CFGN(16, 1, 4, 4, 2, 0, 2) FWD_CFGN(16, 1, 4, 2, 2, 0, 4)
+  // the module-level gated inference core at head dim 48 with 64-key tiles (half the block barriers and softmax rounds of a 32-key
+  // tile; a two-stage ring keeps two CTAs on an SM): 5 samples x 16 heads, L 384 / 512 / 1024: 8-10 / 9 / 4 % over FwdCfg<48, 1, 4, 2, 3>
+  FWD_CFGB(48, 1, 2, 2, 3, 0, 8, 64)
 #undef FWD_CFG
 #undef FWD_CFGN
+#undef FWD_CFGB
   TORCH_CHECK(false, "attn_fwd: unsupported schedule (hd, rows, nkv, minb, mode, kpen, nw)");
 }
 
@@ -200,12 +206,13 @@ void attn_fwd_nw(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tenso
   attn_fwd_impl(q, k, v, bias, gate, out, lse, A, L, H, hd, ldq, ldk, ldv, ldg, ldo, scl, bscl, mode, rows, nkv, minb, ss, kpen, kps, nw, torch::Tensor());
 }
 
-// attn_fwd_nw with ``kmask`` (bool [1 or A, n], or empty): each sample's key tiles past its last attended key skipped
+// attn_fwd_nw with ``kmask`` (bool [1 or A, n], or empty): each sample's key tiles past its last attended key skipped; ``bn`` the key
+// tile (32, or 64 where a schedule has it)
 void attn_fwd_km(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor gate, torch::Tensor out, torch::Tensor lse,
                  int64_t A, int64_t L, int64_t H, int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldg, int64_t ldo,
                  double scl, double bscl, int64_t mode, int64_t rows, int64_t nkv, int64_t minb, int64_t ss, torch::Tensor kpen, int64_t kps, int64_t nw,
-                 torch::Tensor kmask) {
-  attn_fwd_impl(q, k, v, bias, gate, out, lse, A, L, H, hd, ldq, ldk, ldv, ldg, ldo, scl, bscl, mode, rows, nkv, minb, ss, kpen, kps, nw, kmask);
+                 torch::Tensor kmask, int64_t bn) {
+  attn_fwd_impl(q, k, v, bias, gate, out, lse, A, L, H, hd, ldq, ldk, ldv, ldg, ldo, scl, bscl, mode, rows, nkv, minb, ss, kpen, kps, nw, kmask, bn);
 }
 
 // The backward, query side (attn_bwd_dq_sm80.cuh): q / k / v token-major bf16 views, dov [A L][lddo] bf16, bias [H][L][L] natural units

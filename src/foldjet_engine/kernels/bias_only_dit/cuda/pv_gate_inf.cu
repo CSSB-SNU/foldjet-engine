@@ -761,7 +761,11 @@ __global__ __launch_bounds__(384,1) void expand_pipe(const __grid_constant__ CUt
       int e=j*4+rb*2,r=r0+rb*8,c=c0+j*8;float a0=acc[e],a1=acc[e+1],b0=acc[e+32],b1=acc[e+33];
       *reinterpret_cast<__nv_bfloat162*>(ab+r*2*H+c)=__floats2bfloat162_rn(a0,a1);
       *reinterpret_cast<__nv_bfloat162*>(ab+r*2*H+H+c)=__floats2bfloat162_rn(b0,b1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
       *reinterpret_cast<__nv_bfloat162*>(h+r*H+c)=__floats2bfloat162_rn(a0/(1.f+__expf(-a0))*b0,a1/(1.f+__expf(-a1))*b1);
+#else
+      *reinterpret_cast<__nv_bfloat162*>(h+r*H+c)=__floats2bfloat162_rn(__fdividef(a0, 1.f + __expf(-a0))*b0,__fdividef(a1, 1.f + __expf(-a1))*b1);
+#endif
    }
  }
 }
@@ -802,7 +806,11 @@ __global__ __launch_bounds__(128,2) void expand(const __grid_constant__ CUtensor
    for(int j=0;j<8;++j)for(int rb=0;rb<2;++rb)for(int q=0;q<2;++q){
       int e=j*4+rb*2+q,r=r0+rb*8,c=n0+j*8+c0+q;float a=acc[e],b=acc[e+32];
       ab[r*2*H+c]=__float2bfloat16_rn(a);ab[r*2*H+H+c]=__float2bfloat16_rn(b);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
       h[r*H+c]=__float2bfloat16_rn(a/(1.f+__expf(-a))*b);
+#else
+      h[r*H+c]=__float2bfloat16_rn(__fdividef(a, 1.f + __expf(-a))*b);
+#endif
    } __syncthreads();
  }
 }

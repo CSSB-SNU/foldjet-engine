@@ -457,7 +457,9 @@ inline cudaError_t attn_rf_launch(const AttnParams& p, int z, double scl, int* f
   if ((e = cudaMemsetAsync(fix, 0, sizeof(int), stream)) != cudaSuccess) return e;
   attn_rf_fwd_kernel<G><<<grid, G::NTHR, G::SMEM, stream>>>(p, hi, lo, fix);
   if ((e = cudaGetLastError()) != cudaSuccess) return e;
-  attn_rf_fix_kernel<G><<<(unsigned)(ntile < nsm ? ntile : nsm), G::NTHR, G::SMEM, stream>>>(p, hi, lo, fix, (int)grid.x, (int)grid.y);
+  // two CTAs an SM (the fix kernel's registers -- at most 255 of 128 threads -- and the ring fit twice, as the hot pass's): x8 trunk, A100,
+  // 137 -> 110 ms of recomputation a seed; the tiles are recomputed whole and independently, the same bits
+  attn_rf_fix_kernel<G><<<(unsigned)(ntile < 2 * nsm ? ntile : 2 * nsm), G::NTHR, G::SMEM, stream>>>(p, hi, lo, fix, (int)grid.x, (int)grid.y);
   return cudaGetLastError();
 }
 }  // namespace

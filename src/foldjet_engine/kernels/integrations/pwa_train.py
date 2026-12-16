@@ -36,6 +36,7 @@ import triton
 import triton.language as tl
 
 from foldjet_engine.kernels import _cast_cuda
+from foldjet_engine.kernels import shared_forms as _shared
 from foldjet_engine.kernels._wide import needs_wide, wide
 from foldjet_engine.kernels.integrations import pwa_fp8_train as _f8t
 from foldjet_engine.kernels.integrations import pwa_wide as _wide
@@ -876,23 +877,39 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         else (torch.ones(n, n, dtype=bf, device=m.device) if mask is None else mask[0].to(bf)[None, :].expand(n, n).contiguous())
     )
     if native:
-        lnz_w, lnm_w, lnm_b = _cast_cuda.cast(
-            [
-                module.ln_pair.weight.detach(),
-                module.ln_msa.weight.detach(),
-                module.ln_msa.bias.detach(),
-            ],
-            [torch.float32] * 3,
+        # the kernel-dtype weights once per weight version (``shared_forms.inference_forms``: no cast launches per call, none in a
+        # captured replay), as pwa_wide and pwa_sm80 do
+        def forms():
+            return (
+                *_cast_cuda.cast(
+                    [
+                        module.ln_pair.weight.detach(),
+                        module.ln_msa.weight.detach(),
+                        module.ln_msa.bias.detach(),
+                    ],
+                    [torch.float32] * 3,
+                ),
+                *_cast_cuda.cast(
+                    [
+                        module.to_bias.weight.detach(),
+                        module.to_value.weight.detach(),
+                        module.to_gate.weight.detach(),
+                        module.to_out.weight.detach(),
+                    ],
+                    [torch.bfloat16] * 4,
+                ),
+            )
+
+        params = (
+            module.ln_pair.weight,
+            module.ln_msa.weight,
+            module.ln_msa.bias,
+            module.to_bias.weight,
+            module.to_value.weight,
+            module.to_gate.weight,
+            module.to_out.weight,
         )
-        wb16, wv16, wg16, wo16 = _cast_cuda.cast(
-            [
-                module.to_bias.weight.detach(),
-                module.to_value.weight.detach(),
-                module.to_gate.weight.detach(),
-                module.to_out.weight.detach(),
-            ],
-            [torch.bfloat16] * 4,
-        )
+        lnz_w, lnm_w, lnm_b, wb16, wv16, wg16, wo16 = _shared.inference_forms("pwa_native_forms", params, forms)
     else:
         lnz_w = module.ln_pair.weight.detach().float().contiguous()
         wb16 = module.to_bias.weight.detach()

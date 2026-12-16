@@ -1455,10 +1455,11 @@ def _prebuild_sm80(rows):
         return
     from foldjet_engine.kernels.adaln.cuda import sm80 as adaln_sm80
 
-    from . import sm80
+    from . import gemm_epi_sm80, sm80
 
     yield sm80._ext_sm80
     yield adaln_sm80._ext_sm80
+    yield gemm_epi_sm80._ext  # the fused-epilogue GEMMs of the token block, its transition and conditioning (width-independent)
     if any(r["module"] in _SM80_TOKEN and r["mode"] == "train" for r in rows):  # the training path's parameter casts (transition family)
         from foldjet_engine.kernels.transition.cuda import parameter_cast_pack_sm80, parameter_cast_sm80
 

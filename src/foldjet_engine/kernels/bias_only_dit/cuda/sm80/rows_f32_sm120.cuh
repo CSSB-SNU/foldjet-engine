@@ -21,7 +21,11 @@ namespace r120 {
 #define R120_DEVI __device__ __forceinline__
 constexpr int RW = 4;  // warps (rows) per block
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
 R120_DEVI float sigm(float v) { return 1.f / (1.f + __expf(-v)); }
+#else
+R120_DEVI float sigm(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
+#endif
 R120_DEVI float warp_sum(float v) {
 #pragma unroll
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);

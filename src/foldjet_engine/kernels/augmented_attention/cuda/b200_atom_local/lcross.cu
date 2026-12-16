@@ -197,7 +197,11 @@ DEVI float wnorm128(float* x, float eps) {                            // x -> (x
   for (int i = 0; i < 4; ++i) x[i] *= rstd;
   return rstd;
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
 DEVI float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+#else
+DEVI float sigm(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
+#endif
 
 // xkv = LN(x1) * sigmoid(mkv[:, :128] + bs) + mkv[:, 128:]
 extern "C" __global__ void __launch_bounds__(256)

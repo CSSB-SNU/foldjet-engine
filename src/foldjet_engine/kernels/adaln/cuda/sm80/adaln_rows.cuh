@@ -35,11 +35,11 @@ __global__ void __launch_bounds__(RW * 32) cond_ln_kernel(const T* __restrict__ 
   float s = 0.f;
 #pragma unroll
   for (int v = 0; v < NV; ++v) { c[v] = V4<T>::load(C + row * sc + vcol(v, lane)); s += sum4(c[v]); }
-  const float mean = warp_sum(s) / D;
+  const float mean = warp_sum(s) * (1.f / D);   // a constant product: no IEEE division on the row's critical path
   float q = 0.f;
 #pragma unroll
   for (int v = 0; v < NV; ++v) { c[v] = make_float4(c[v].x - mean, c[v].y - mean, c[v].z - mean, c[v].w - mean); q += sum4(mul4(c[v], c[v])); }
-  const float rstd = rsqrtf(warp_sum(q) / D + eps);
+  const float rstd = rsqrtf(warp_sum(q) * (1.f / D) + eps);
 #pragma unroll
   for (int v = 0; v < NV; ++v) V4<T>::store(AFF + row * D + vcol(v, lane), mul4(scale4(c[v], rstd), V4<float>::load(W + vcol(v, lane))));
   if (ST != nullptr && lane == 0) ST[row] = make_float2(mean, rstd);
@@ -64,11 +64,11 @@ __global__ void __launch_bounds__(RW * 32) adaln_epi_kernel(const XT* __restrict
     bi[v] = V4<XT>::load(t + D + vcol(v, lane));
     s += sum4(x[v]);
   }
-  const float mean = warp_sum(s) / D;
+  const float mean = warp_sum(s) * (1.f / D);   // a constant product: no IEEE division on the row's critical path
   float q = 0.f;
 #pragma unroll
   for (int v = 0; v < NV; ++v) { x[v] = make_float4(x[v].x - mean, x[v].y - mean, x[v].z - mean, x[v].w - mean); q += sum4(mul4(x[v], x[v])); }
-  const float rstd = rsqrtf(warp_sum(q) / D + eps);
+  const float rstd = rsqrtf(warp_sum(q) * (1.f / D) + eps);
 #pragma unroll
   for (int v = 0; v < NV; ++v) {
     float4 g;

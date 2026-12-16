@@ -24,6 +24,7 @@ from torch.autograd.function import once_differentiable
 
 from foldjet_engine.fp8 import env as _fp8_env
 from foldjet_engine.kernels import _capture
+from foldjet_engine.kernels import shared_forms as _sf
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._tf32 import tf32_matmul
 from foldjet_engine.kernels.integrations import local_dit as _ld
@@ -359,7 +360,14 @@ def _fwd(
     )
     sopts = (*opts, "SF32") if sf32 else opts  # pre90 / post90 read the fp32 stream
     wup = weights[_NW + (4 if kqln else 0)] if up else None  # the up-gate weight, after the flat q / k LN leaves
-    kq = torch.stack([w.float() for w in weights[_NW : _NW + 4]]).contiguous() if kqln else None  # [wq | bq | wk | bk] of the flat q / k LN
+    kq = None  # [wq | bq | wk | bk] of the flat q / k LN (RF3): one stacked fp32 form per weight version at inference
+    if kqln:
+        kqw = tuple(weights[_NW : _NW + 4])
+
+        def _stack():
+            return torch.stack([w.float() for w in kqw]).contiguous()
+
+        kq = _stack() if save else _sf.inference_forms("h100_atom_kq_ln", kqw, _stack)
     weights = weights[:_NW]
     with torch.cuda.device(single.device):
         p = k90.pack([*weights, wup] if up else weights, tf32)  # UP: + W_u chunks beside [Wa_j; Wb_j]

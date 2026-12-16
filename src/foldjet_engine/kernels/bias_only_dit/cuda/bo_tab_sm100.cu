@@ -11,7 +11,11 @@
 
 constexpr int TPB = 256;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
 __device__ __forceinline__ float sg(float x) { return 1.f / (1.f + expf(-x)); }
+#else
+__device__ __forceinline__ float sg(float x) { return __fdividef(1.f, 1.f + expf(-x)); }
+#endif
 
 // four consecutive elements per thread; W a multiple of 4, NS a multiple of 4
 extern "C" __global__ void __launch_bounds__(TPB) bo_tab_sm100(void* __restrict__ tab, const void* __restrict__ bias, int T, int W, int NS,

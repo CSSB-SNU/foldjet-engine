@@ -458,7 +458,11 @@ __global__ void __launch_bounds__(256) gate32_k(float* __restrict__ QKVG, const 
     const int c = (int)(e - r * c4) * 4;
     float4 g = *reinterpret_cast<const float4*>(QKVG + r * ld + 3 * W + c);
     const float4 o = *reinterpret_cast<const float4*>(O + r * W + c);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
     g.x = 1.f / (1.f + expf(-g.x)); g.y = 1.f / (1.f + expf(-g.y)); g.z = 1.f / (1.f + expf(-g.z)); g.w = 1.f / (1.f + expf(-g.w));
+#else
+    g.x = __fdividef(1.f, 1.f + expf(-g.x)); g.y = __fdividef(1.f, 1.f + expf(-g.y)); g.z = __fdividef(1.f, 1.f + expf(-g.z)); g.w = __fdividef(1.f, 1.f + expf(-g.w));
+#endif
     *reinterpret_cast<float4*>(QKVG + r * ld + 3 * W + c) = g;
     *reinterpret_cast<float4*>(OG + r * W + c) = make_float4(g.x * o.x, g.y * o.y, g.z * o.z, g.w * o.w);
   }
@@ -876,7 +880,11 @@ __global__ void __launch_bounds__(CNT) ksplit_combine32_k(const float* __restric
     acc.x = fmaf(w, p[k].x, acc.x); acc.y = fmaf(w, p[k].y, acc.y); acc.z = fmaf(w, p[k].z, acc.z); acc.w = fmaf(w, p[k].w, acc.w);
   }
   const float4 g = *reinterpret_cast<const float4*>(QKG + i * ld + goff + c);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
   auto sg = [](float x) { return 1.f / (1.f + __expf(-x)); };
+#else
+  auto sg = [](float x) { return __fdividef(1.f, 1.f + __expf(-x)); };
+#endif
   *reinterpret_cast<float4*>(QKG + i * ld + c) = make_float4(sg(g.x) * acc.x, sg(g.y) * acc.y, sg(g.z) * acc.z, sg(g.w) * acc.w);
 }
 void ksplit_combine32(at::Tensor op, at::Tensor lp, at::Tensor qkg, int64_t goff, int64_t nh, int64_t dhp) {

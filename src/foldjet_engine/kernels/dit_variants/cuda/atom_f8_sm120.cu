@@ -34,7 +34,11 @@ __device__ __forceinline__ float4 ld4(const __nv_bfloat16* p) {
   float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.x)), b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.y));
   return make_float4(a.x, a.y, b.x, b.y);
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
 __device__ __forceinline__ float sig(float v) { return 1.f / (1.f + __expf(-v)); }
+#else
+__device__ __forceinline__ float sig(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
+#endif
 __device__ __forceinline__ float4 sig4(float4 v) { return make_float4(sig(v.x), sig(v.y), sig(v.z), sig(v.w)); }
 __device__ __forceinline__ float4 fma4(float4 a, float4 b, float4 c) {
   return make_float4(fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y), fmaf(a.z, b.z, c.z), fmaf(a.w, b.w, c.w));

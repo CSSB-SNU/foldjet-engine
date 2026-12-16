@@ -22,7 +22,11 @@ __device__ float get(const Rows& p,int k,long i) { return p.xb[k]?__bfloat162flo
 __device__ void put(const Rows& p,int k,long i,float v) { if(p.yb[k]) ((__nv_bfloat16*)p.y[k])[i]=__float2bfloat16_rn(v); else ((float*)p.y[k])[i]=v; }
 __device__ float rnd(float v,bool bf) { return bf?__bfloat162float(__float2bfloat16_rn(v)):v; }
 __device__ float sum(float v) { for(int d=16;d;d>>=1)v+=__shfl_xor_sync(0xffffffff,v,d); return v; }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
 __device__ float sig(float v) { return 1.f/(1.f+expf(-v)); }
+#else
+__device__ float sig(float v) { return __fdividef(1.f, 1.f + expf(-v)); }
+#endif
 template<typename K,typename...T> void launch(K fn,int grid,T...args) {
  cudaKernel_t k; C10_CUDA_CHECK(cudaGetKernel(&k,fn)); void* a[]={static_cast<void*>(&args)...};
  C10_CUDA_CHECK(cudaLaunchKernel((const void*)k,dim3(grid),dim3(128),a,0,at::cuda::getCurrentCUDAStream())); C10_CUDA_KERNEL_LAUNCH_CHECK();

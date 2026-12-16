@@ -106,7 +106,11 @@ DEVI void xchg16(uint4& keep, uint4& give, bool up, int m) {     // (tsx_store.c
   t.z = __shfl_xor_sync(0xffffffffu, t.z, m); t.w = __shfl_xor_sync(0xffffffffu, t.w, m);
   if (up) keep = t; else give = t;
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200   // B200 (sm_100 / sm_103 / sm_110): the exact division its tokens hold
 DEVI float sigm(float v) { return 1.f / (1.f + __expf(-v)); }
+#else
+DEVI float sigm(float v) { return __fdividef(1.f, 1.f + __expf(-v)); }
+#endif
 template <int N> DEVI void tld(uint32_t taddr, uint32_t (&r)[N]) {
   if constexpr (N == 32) tmem_ld32(taddr, r); else tmem_ld16(taddr, r);
 }

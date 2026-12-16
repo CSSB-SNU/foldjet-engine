@@ -84,9 +84,9 @@ class PairformerBlock(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
         "anthropic:a100_sm80": 3,
-        "cuda:a100_sm80": 10,
-        "cuda:h100_sm90": 10,  # a fp32 single track beside a bf16 pair (the single attention reads the pair in the single's dtype)
-        "cuda:5090_sm120": 3,
+        "cuda:a100_sm80": 11,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (AttentionPairBias, Transition)
+        "cuda:h100_sm90": 11,  # 11: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); 10: a fp32 single track beside a bf16 pair (the single attention reads the pair in the single's dtype)
+        "cuda:5090_sm120": 4,
         "cuda:b200_sm100": 2,
     }
 

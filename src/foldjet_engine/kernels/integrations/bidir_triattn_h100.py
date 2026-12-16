@@ -28,6 +28,7 @@ import os
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine.kernels import shared_forms as _shared
 
 #: pair widths the glue LayerNorm takes (C % 8 == 0, C <= 512)
 MAX_C = 512
@@ -500,7 +501,8 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
     mask = None if mask is None else mask.contiguous()
     grad = torch.is_grad_enabled() and (pair.requires_grad or any(p.requires_grad for p in params))
     if not grad:
-        w, wo = _weights(*params[2:])
+        # inference: the bf16 weights once per weight version (``shared_forms``), not cast at every call
+        w, wo = _shared.inference_forms("bidir_triattn_weights", params[2:], lambda: _weights(*params[2:]))
         return _forward(pair, mask, params[0], params[1], module.ln_pair.eps, w, wo, H, Dh, False)[0]
     return _BidirFn.apply(pair, mask, *params, module.ln_pair.eps, H, Dh)
 
@@ -764,6 +766,6 @@ def forward_single(module, pair: torch.Tensor, mask: torch.Tensor | None) -> tor
         if y is not None:
             return y
     if not grad:
-        w, wo = _weights1(*params[2:])
+        w, wo = _shared.inference_forms("bidir_triattn_weights", params[2:], lambda: _weights1(*params[2:]))
         return _forward1(pair, mask, drop, params[0], params[1], module.ln_pair.eps, w, wo, H, Dh, module.starting, False)[0]
     return _SingleFn.apply(pair, mask, drop, *params, module.ln_pair.eps, H, Dh, module.starting)

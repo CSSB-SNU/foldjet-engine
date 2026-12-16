@@ -80,7 +80,7 @@ def swiglu_bwd(dh: torch.Tensor, ab: torch.Tensor) -> tuple[torch.Tensor, torch.
 def gate_res_fwd(x: torch.Tensor | None, z: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
     """``y [M, d] = x + sigmoid(g[r % P]) z`` (x None: the update alone), z [M, d], g [P, d] (the gate logits), contiguous."""
     y = torch.empty_like(z)
-    _ext().gate_res_fwd(x, z, g, y)
+    _ext().gate_res_fwd(x, z, g.contiguous(), y)
     return y
 
 

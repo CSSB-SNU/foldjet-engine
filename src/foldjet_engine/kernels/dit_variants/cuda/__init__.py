@@ -63,6 +63,10 @@ def prebuild(target, rows):
             yield sm80.edge_ext
             yield ft.partial(sm80.cubin, "lattn90")
             yield ft.partial(sm80.cubin, "lattn90_tf32")
+            if target.arch == "sm80":  # the A100 bf16 atom block's expand + GLU and squeeze + gated residual GEMMs (train.py)
+                from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80
+
+                yield gemm_epi_sm80._ext
         if target.arch == "sm120" and any(
             r["mode"] == "eval" and r["dtype"] != "float32" and r["module"] in _SM120_F8_ATOM for r in other
         ):  # the opt-in RTX 5090 atom DiT e4m3 route (atom_fp8_sm120): its row-pass extension

@@ -667,6 +667,7 @@ def _fwd(
                 kpen=kp,
                 out=q[rows],
                 kmask=km,
+                key_tile=64 if _devcap(q.device) == (8, 0) else 32,  # A100: 64-key tiles (measured there; the RTX 5090 keeps 32)
             )
         if mask_kind == 1 and dt is BF and d == 128 and hd == 32:
             from foldjet_engine.kernels.augmented_attention.cuda import (
@@ -705,10 +706,14 @@ def _fwd(
     # larger rows retain the existing faster full-output fusion.
     output_tiled = not save and batch == 1 and hd == 32 and (a, length) in ((1, 1024), (1, 2048))
     if g2_table is not None:
+        from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge
         from foldjet_engine.kernels.conditioned_transition.cuda import sm80 as _ct80
 
-        y = _f8_out(og, wo) if f8 & 2 else _ieee.torch_mm(og, wo.t())
-        out = _ct80.gate_res_fwd(rs, y, g2_table)
+        def unfused():
+            return _ct80.gate_res_fwd(rs, _f8_out(og, wo) if f8 & 2 else _ieee.torch_mm(og, wo.t()), g2_table)
+
+        # bf16 A100: to_out with the gated residual in its epilogue (``gemm_epi_sm80``; og is q's columns of the projection, row stride 4 d)
+        out = unfused() if (f8 & 2 or save or rs is None) else _ge.gated_residual(og, wo, rs, g2_table, unfused)
     elif dt is BF and d == 128 and cs.shape[1] == 128 and output_tiled:
         from foldjet_engine.kernels.augmented_attention.cuda import (
             atom_output_tiled_sm80,

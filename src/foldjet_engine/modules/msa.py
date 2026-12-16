@@ -634,9 +634,9 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     # history: docs/version_history/modules.msa.md
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
-        "cuda:a100_sm80": 3,  # inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
+        "cuda:a100_sm80": 4,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
         "cuda:h100_sm90": 9,  # 9: the CUDA pair backward at every native training shape (no Triton pair backward on H100); 8: a length that is not a multiple of 128 / an odd depth is padded to whole tiles (masked keys, dropped rows); B > 1 runs one sample at a time
-        "cuda:5090_sm120": 4,  # inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
+        "cuda:5090_sm120": 5,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
     }
 

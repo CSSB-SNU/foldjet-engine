@@ -69,10 +69,10 @@ class Transition(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 3,
         "anthropic:a100_sm80": 4,  # the pair_c256_n4 exclusion is capability 9.0 only (A100: the provider cell serves)
-        "cuda:h100_sm90": 9,  # fp32-master inference at D 128 / 256 reads the cast weight forms the warm-up made
-        "cuda:a100_sm80": 9,  # bf16 wide-chain training: bf16 d_xn GEMM into a bf16-reading ln_bwd on the high-priority stream
+        "cuda:h100_sm90": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); fp32-master inference at D 128 / 256 reads the cast weight forms the warm-up made
+        "cuda:a100_sm80": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); bf16 wide-chain training: bf16 d_xn GEMM into a bf16-reading ln_bwd on the high-priority stream
         "triton:a100_sm80": 2,
-        "cuda:5090_sm120": 11,  # cuda:a100_sm80 9's backward streams; folded-LayerNorm inference tile choice by rows
+        "cuda:5090_sm120": 12,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); cuda:a100_sm80 9's backward streams; folded-LayerNorm inference tile choice by rows
         "cuda:b200_sm100": 67,  # fp32 with TF32 off runs on the IEEE fp32 CUDA chain (kernels/ieee_f32)
         "triton:b200_sm100": 22,
     }
