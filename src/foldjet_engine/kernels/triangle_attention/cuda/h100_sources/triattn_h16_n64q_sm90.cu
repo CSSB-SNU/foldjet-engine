@@ -122,6 +122,12 @@ __device__ __forceinline__ float hround(float x) { return __half2float(__float2h
 #ifndef N64_QDB
 #define N64_QDB 1         // 1: S % 128 == 0 launches double-buffer the Q tiles (the second buffer in the idle ring 1)
 #endif
+#ifndef N64_DYNMIN
+#define N64_DYNMIN 4      // the dynamic task schedule from this many tasks per CTA
+#endif
+#ifndef N64_C3
+#define N64_C3 1          // 1: odd block counts >= 3 end with kind C tasks (two rows x three blocks, six tiles) instead of single-block kind B tasks (twice the K / V traffic a tile)
+#endif
 #ifndef N64_MIXQ
 #define N64_MIXQ 1        // 1: odd 64-query block counts too: kind A tasks run double-buffered, ring 1 is handed to the kind B tasks after the last one
 #endif
@@ -138,7 +144,8 @@ __device__ unsigned long long g_trace[256 * 16 * 6];
 
 // ORD1: task order query block, head in its group of hg, row group, head group; else query block, head, row group.  ALLA: every task is a pair task (an even number of
 // 64-query blocks): ring 1 of the K / V stages is idle, its memory holds a second Q buffer, the next task's Q tiles load while this task runs.  DH: channels per head (32, or 16 compact).
-template <bool ORD1, bool ALLA, int DH, bool MIXB = false>
+// C3 (odd block counts >= 3, with ALLA): the last three 64-query blocks form kind C tasks, two rows x three blocks (six tiles, as a pair task), not a single-block kind B task
+template <bool ORD1, bool ALLA, int DH, bool MIXB = false, bool C3 = false>
 __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     int N, int H, int S, int B, int ntasks, float scl,   // scl = scale * log2(e)
     int hg,
@@ -168,6 +175,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
   auto qf = [&](int i) { return bar0 + 8 * i; };
   auto qe = [&](int i) { return bar0 + 16 + 8 * i; };
   const uint32_t sQ2 = sKV + NKV * STB;                  // ALLA: the second Q buffer (ring 1 is idle)
+  const uint32_t sBx = sQ2 + 2 * STB;                    // C3: the third bias tile ring (ring 1, stage 2: idle without kind B tasks)
   const int q2off = (int)(sQ2 - sQ);
   auto kvf = [&](int w, int s) { return bar0 + 32 + 8 * (w * NKV + s); };
   auto kve = [&](int w, int s) { return bar0 + 32 + 8 * (CW * NKV + w * NKV + s); };      // count 4: the stage's MMAs retired in the warpgroup's 4 warps
@@ -187,16 +195,22 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
   }
   fence_proxy_async();
   __syncthreads();
-  const int NP2 = NBQ / 2, NG3 = (N + 2) / 3, NG6 = (N + 5) / 6;
-  const int TA = B * H * NP2 * NG3;                    // kind A tasks come first, then the kind B tasks (the last, odd 64-query block)
-  struct TaskInfo { bool a; int b, h, qb0, qb1, rb0, rb1; };   // per warpgroup: its query block and its first pair row
+  const int NG2 = (N + 1) / 2;
+  const int NP2 = (C3 ? (NBQ - 3) : NBQ) / 2, NG3 = (N + 2) / 3, NG6 = (N + 5) / 6;
+  const int TA = B * H * NP2 * NG3;                    // kind A tasks (pairs of 64-query blocks) first, then the kind C tasks (the last three blocks, C3) or the kind B tasks (the last, single block)
+  const int TC = C3 ? B * H * NG2 : 0;
+  struct TaskInfo { bool a, c; int b, h, qb0, qb1, rb0, rb1; };   // per warpgroup: its query block and its first pair row; kind C: three blocks from qb0, rows rb0, rb0 + 1
   auto decode = [&](int t, TaskInfo& k) {
     int nq, ng, ti, g, r;
-    if (t < TA) { k.a = true; nq = NP2; ng = NG3; ti = t; } else { k.a = false; nq = 1; ng = NG6; ti = t - TA; }
+    k.c = false;
+    if (t < TA) { k.a = true; nq = NP2; ng = NG3; ti = t; }
+    else if (t < TA + TC) { k.a = true; k.c = true; nq = 1; ng = NG2; ti = t - TA; }
+    else { k.a = false; nq = 1; ng = NG6; ti = t - TA - TC; }
     const int qb = ti % nq; r = ti / nq;
     if (ORD1) { const int hl = r % hg; r /= hg; g = r % ng; r /= ng; k.h = (r % (H / hg)) * hg + hl; k.b = r / (H / hg); }
     else      { k.h = r % H; r /= H; g = r % ng; k.b = r / ng; }
-    if (k.a) { k.qb0 = 2 * qb; k.qb1 = 2 * qb + 1; k.rb0 = k.rb1 = 3 * g; }
+    if (k.c) { k.qb0 = k.qb1 = NBQ - 3; k.rb0 = k.rb1 = 2 * g; }
+    else if (k.a) { k.qb0 = 2 * qb; k.qb1 = 2 * qb + 1; k.rb0 = k.rb1 = 3 * g; }
     else     { k.qb0 = k.qb1 = NBQ - 1; k.rb0 = 6 * g; k.rb1 = 6 * g + 3; }
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
@@ -257,24 +271,44 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
         nkslot[qbuf] = nk;
         expect_tx(qf(qbuf), CW * RW * QT * 2);
         for (int w = 0; w < CW; ++w)
-          for (int r = 0; r < RW; ++r) load_head(&qmap, sQ + (qbuf ? q2off : 0) + (w * RW + r) * QT * 2, qf(qbuf), h, row0(b, (w ? k.rb1 : k.rb0) + r) + (w ? k.qb1 : k.qb0) * T);
+          for (int r = 0; r < RW; ++r) {
+            const int ti = w * RW + r;                   // kind C: tile ti is (row ti & 1, block ti >> 1)
+            const int tn = k.c ? k.rb0 + (ti & 1) : (w ? k.rb1 : k.rb0) + r, tq = k.c ? k.qb0 + (ti >> 1) : (w ? k.qb1 : k.qb0);
+            load_head(&qmap, sQ + (qbuf ? q2off : 0) + ti * QT * 2, qf(qbuf), h, row0(b, tn) + tq * T);
+          }
         for (int j = 0; j < nk; ++j) {
+          if (C3 && k.c) {                               // kind C: three bias tiles (blocks qb0 .. qb0 + 2) in one stage, read by both warpgroups; the second slot's barrier only keeps its phase
+            wait(bem(0, bs), bph ^ 1);
+            wait(bem(1, bs), bph ^ 1);
+            expect_tx(bfu(0, bs), 3 * BT * 2);
 #pragma unroll
-          for (int w = 0; w < CW; ++w) {                 // each warpgroup's bias tile (its own query block)
-            wait(bem(w, bs), bph ^ 1);
-            expect_tx(bfu(w, bs), BT * 2);
-            load_2d(&bmap, sB + (w * NB + bs) * BT * 2, bfu(w, bs), j * T, (b * H + h) * S + (w ? k.qb1 : k.qb0) * T);
+            for (int s3 = 0; s3 < 3; ++s3)
+              load_2d(&bmap, s3 < 2 ? sB + (s3 * NB + bs) * BT * 2 : sBx + bs * BT * 2, bfu(0, bs), j * T, (b * H + h) * S + (k.qb0 + s3) * T);
+            arrive(bfu(1, bs));
+          } else if (k.a) {
+#pragma unroll
+            for (int w = 0; w < CW; ++w) {               // each warpgroup's bias tile (its own query block)
+              wait(bem(w, bs), bph ^ 1);
+              expect_tx(bfu(w, bs), BT * 2);
+              load_2d(&bmap, sB + (w * NB + bs) * BT * 2, bfu(w, bs), j * T, (b * H + h) * S + (w ? k.qb1 : k.qb0) * T);
+            }
+          } else {                                       // kind B: one query block, one bias tile in the first warpgroup's slot, read by both; the second slot's barrier only keeps its phase
+            wait(bem(0, bs), bph ^ 1);
+            wait(bem(1, bs), bph ^ 1);
+            expect_tx(bfu(0, bs), BT * 2);
+            load_2d(&bmap, sB + bs * BT * 2, bfu(0, bs), j * T, (b * H + h) * S + k.qb0 * T);
+            arrive(bfu(1, bs));
           }
           if (++bs == NB) { bs = 0; bph ^= 1; }
           const int st = pa % NKV, ph = (pa / NKV) & 1;
-          const uint32_t stbytes = RW * (N24 ? (K16 ? KVT * 2 : KVT * 2 + KVT) : 2 * KVT * 2);
+          const int nrows = (C3 && k.c) ? 2 : RW;
+          const uint32_t stbytes = nrows * (N24 ? (K16 ? KVT * 2 : KVT * 2 + KVT) : 2 * KVT * 2);
           if (k.a) {                                     // one stage for both warpgroups (ring 0); ring 1's barriers keep their phase
             wait(kve(0, st), ph ^ 1);
             wait(kve(1, st), ph ^ 1);
             expect_tx(kvf(0, st), stbytes);
             arrive(kvf(1, st));
-#pragma unroll
-            for (int r = 0; r < RW; ++r) {
+            for (int r = 0; r < nrows; ++r) {
               const int rw = row0(b, k.rb0 + r) + j * T;
               load_head(&kmap, sKV + st * STB + r * KVT * 2, kvf(0, st), h, rw);
               load_head(&vmap, sKV + st * STB + (RW + r) * KVT * 2, kvf(0, st), h, rw);
@@ -308,7 +342,11 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
   reg_alloc<232>();
   const int w = __shfl_sync(0xffffffffu, wg, 0) - 1, T4 = tid - 128 * wg, wi = T4 >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
-  const uint32_t blane = sB + w * NB * BT * 2 + lrow * 128;
+  uint32_t blane = sB + w * NB * BT * 2 + lrow * 128;     // the bias tile rows of this lane (kind B: the first warpgroup's slot)
+  uint32_t bb[RW] = {blane, blane, blane};               // per tile slot: the bias tile it reads (kind C: three tiles of the stage)
+  int krow[RW] = {0, 1, 2};                              // per tile slot: the pair row (of the stage) it reads
+  auto kr = [&](int r) { return C3 ? krow[r] : r; };
+  int bsrc = w;                                          // the slot whose full barriers the warpgroup waits on
   uint32_t sKVw = sKV + w * NKV * STB;                  // the warpgroup's stage ring (kind A tasks: ring 0, shared)
   int ksrc = w;                                          // the ring whose full barriers the warpgroup waits on
   uint64_t kd0 = K16 ? gdesc(sKVw, 16, 256, SW32) : desc_k64(sKVw);
@@ -324,8 +362,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
   uint32_t sc[RW][16];                              // per row: the scores of 64 keys (fp16 pairs), then its probabilities (the PV's A fragments)
   // the QK^T of the sub-step (row r, the current key block): bias fragments -> sc[r] (the accumulator's initial value), S += Q_r K^T issued
   auto G = [&](int r) {
-    if (r == 0) wait(bfu(w, bs), bph);
-    const uint32_t btile = blane + bs * BT * 2;
+    if (r == 0) wait(bfu(bsrc, bs), bph);
+    const uint32_t btile = (C3 ? bb[r] : blane) + bs * BT * 2;
 #pragma unroll
     for (int i2 = 0; i2 < 4; ++i2) {
       uint32_t r4[4];
@@ -342,8 +380,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     const int st = gst;
     if (r == 0) wait(kvf(ksrc, st), gph);
     wg_fence();
-    mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2 + qoff), desc_off(kd0, st * STB + r * KVT * 2));
-    if (DH == D) mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2 + 32 + qoff), desc_off(kd0, st * STB + r * KVT * 2 + 32));
+    mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2 + qoff), desc_off(kd0, st * STB + kr(r) * KVT * 2));
+    if (DH == D) mma_qk_ss(sc[r], desc_off(qd0, r * QT * 2 + 32 + qoff), desc_off(kd0, st * STB + kr(r) * KVT * 2 + 32));
     wg_commit();
     if (r == RW - 1 && ++gst == NKV) { gst = 0; gph ^= 1; }
   };
@@ -353,8 +391,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
       const uint32_t a[4] = {sc[r][4 * kk], sc[r][4 * kk + 1], sc[r][4 * kk + 2], sc[r][4 * kk + 3]};
-      if constexpr (N24) mma_h16_n24(o[r], a, desc_off(vdesc(r), st * STB + kk * 512));
-      else mma_h16_n40(o[r], a, desc_off(vdesc(r), st * STB + kk * 1024));
+      if constexpr (N24) mma_h16_n24(o[r], a, desc_off(vdesc(kr(r)), st * STB + kk * 512));
+      else mma_h16_n40(o[r], a, desc_off(vdesc(kr(r)), st * STB + kk * 1024));
     }
     wg_commit();
     if (r == RW - 1 && ++pst == NKV) pst = 0;
@@ -452,6 +490,16 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     const int b = tk.b, h = tk.h, qb = w ? tk.qb1 : tk.qb0, rbw = w ? tk.rb1 : tk.rb0;
     {                                                     // kind A: both warpgroups read the stage of ring 0 (the broadcast keeps the descriptor math uniform)
       ksrc = __shfl_sync(0xffffffffu, tk.a ? 0 : w, 0);
+      bsrc = __shfl_sync(0xffffffffu, (tk.a && !tk.c) ? w : 0, 0);
+      blane = sB + bsrc * NB * BT * 2 + lrow * 128;
+      if (C3) {                                           // kind C: tile slot r is (row ti & 1, block ti >> 1), ti = 3 w + r: its K / V row of the stage and its bias tile
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int ti = w * RW + r, s3 = ti >> 1;
+          krow[r] = tk.c ? (ti & 1) : r;
+          bb[r] = tk.c ? (s3 < 2 ? sB + s3 * NB * BT * 2 : sBx) + lrow * 128 : blane;
+        }
+      }
       sKVw = sKV + ksrc * NKV * STB;
       kd0 = K16 ? gdesc(sKVw, 16, 256, SW32) : desc_k64(sKVw);
     }
@@ -489,19 +537,19 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     if (GATE != nullptr) {
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
-        const int n = min(rbw + r, N - 1);
+        const int n = min(rbw + kr(r), N - 1), qbr = (C3 && tk.c) ? tk.qb0 + ((w * RW + r) >> 1) : qb;
 #pragma unroll
         for (int half = 0; half < 2; ++half)
-          gpre[r][half] = 8 * t4 < DH ? __ldg(reinterpret_cast<const uint4*>(GATE + ((size_t)row0(b, n) + qb * T + 16 * wi + g8 + 8 * half) * ldg + h * DH + 8 * t4)) : make_uint4(0, 0, 0, 0);
+          gpre[r][half] = 8 * t4 < DH ? __ldg(reinterpret_cast<const uint4*>(GATE + ((size_t)row0(b, n) + qbr * T + 16 * wi + g8 + 8 * half) * ldg + h * DH + 8 * t4)) : make_uint4(0, 0, 0, 0);
       }
     }
     bool bad = false;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
-      const int n = rbw + r;
+      const int n = rbw + kr(r), qbr = (C3 && tk.c) ? tk.qb0 + ((w * RW + r) >> 1) : qb;
       if (n >= N) continue;
       const float l0 = o[r][LS], l1 = o[r][LS + 2];
-      const int q0 = qb * T + 16 * wi + g8;
+      const int q0 = qbr * T + 16 * wi + g8;
       bad |= !(l0 > 0.f) || !(l0 < 3.0e38f) || !(l1 > 0.f) || !(l1 < 3.0e38f);
       const float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
       if (N64_NOEPI && inv0 + inv1 != 12345.f) continue;
@@ -621,10 +669,11 @@ std::vector<torch::Tensor> triattn_fwd_n64(torch::Tensor q, torch::Tensor k, tor
   auto u = torch::empty({has_gate ? B : 0, N, S, H, dh}, bf);
   auto lse = torch::empty({want_lse ? B : 0, N, H, S}, q.options().dtype(torch::kFloat32));
   auto& flags = flags_for(q.device());
-  const long nq2 = (S / T) / 2, nodd = (S / T) % 2;
-  const long ntasks = B * H * (nq2 * ((N + 2) / 3) + nodd * ((N + 5) / 6));
+  const bool c3 = N64_C3 && N64_QDB && (S / T) % 2 == 1 && S / T >= 3;       // odd block counts from 3: kind C tasks (two rows x three blocks) in place of the single-block kind B tasks
+  const long nq2 = (c3 ? (S / T - 3) : (S / T)) / 2, nodd = (S / T) % 2;
+  const long ntasks = B * H * (nq2 * ((N + 2) / 3) + (c3 ? (N + 1) / 2 : nodd * ((N + 5) / 6)));
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
-  const bool dyn = TA_DYN && ntasks >= 16L * grid;
+  const bool dyn = TA_DYN && ntasks >= (long)N64_DYNMIN * grid;
   auto sched = torch::zeros({dyn ? 1 : 0}, q.options().dtype(torch::kInt32));
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   int hg = (int)H;
@@ -636,13 +685,14 @@ std::vector<torch::Tensor> triattn_fwd_n64(torch::Tensor q, torch::Tensor k, tor
     static bool attr = false;
     if (!attr) {
       for (auto kk : {triattn_h16_n64d_sm90<false, false, DH>, triattn_h16_n64d_sm90<true, false, DH>, triattn_h16_n64d_sm90<false, true, DH>, triattn_h16_n64d_sm90<true, true, DH>,
-                         triattn_h16_n64d_sm90<false, true, DH, true>, triattn_h16_n64d_sm90<true, true, DH, true>})
+                         triattn_h16_n64d_sm90<false, true, DH, true>, triattn_h16_n64d_sm90<true, true, DH, true>,
+                         triattn_h16_n64d_sm90<false, true, DH, false, true>, triattn_h16_n64d_sm90<true, true, DH, false, true>})
         C10_CUDA_CHECK(cudaFuncSetAttribute(kk, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
       attr = true;
     }
-    const bool alla = N64_QDB && ((S / T) % 2 == 0 || (N64_MIXQ && DH == D && S / T >= 5));   // odd counts: only where it measured faster (dh 32, L >= 320)
-    const bool mix = alla && (S / T) % 2 == 1;
-    auto kernel = mix ? (ord1 ? triattn_h16_n64d_sm90<true, true, DH, true> : triattn_h16_n64d_sm90<false, true, DH, true>) : alla ? (ord1 ? triattn_h16_n64d_sm90<true, true, DH> : triattn_h16_n64d_sm90<false, true, DH>) : (ord1 ? triattn_h16_n64d_sm90<true, false, DH> : triattn_h16_n64d_sm90<false, false, DH>);
+    const bool alla = N64_QDB && ((S / T) % 2 == 0 || N64_MIXQ);
+    const bool mix = alla && (S / T) % 2 == 1 && !c3;
+    auto kernel = c3 ? (ord1 ? triattn_h16_n64d_sm90<true, true, DH, false, true> : triattn_h16_n64d_sm90<false, true, DH, false, true>) : mix ? (ord1 ? triattn_h16_n64d_sm90<true, true, DH, true> : triattn_h16_n64d_sm90<false, true, DH, true>) : alla ? (ord1 ? triattn_h16_n64d_sm90<true, true, DH> : triattn_h16_n64d_sm90<false, true, DH>) : (ord1 ? triattn_h16_n64d_sm90<true, false, DH> : triattn_h16_n64d_sm90<false, false, DH>);
     kernel<<<grid, THREADS, SMEM, stream>>>(
       (int)N, (int)H, (int)S, (int)B, (int)ntasks, (float)(scale * 1.4426950408889634), hg, qm, km, vm, bm,
       store_out ? reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()) : nullptr, want_lse ? lse.data_ptr<float>() : nullptr, flags.data_ptr<int>(),

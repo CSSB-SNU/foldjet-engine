@@ -342,7 +342,8 @@ def fwd_odd(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, **k
     """The fp16 inference core call of the 64-granular lengths: ``(out, lse, flags, u)`` of ``triattn_fwd_h16`` / ``triattn_fwd_n64`` per ``infer_route``.
     q [B, N, S, H, dh]; sbias padded to a key tile (``pad_bias``) or not (the native core reads the first S columns)."""
     if infer_route(q.shape[2], q.shape[4]) == "n64":
-        core = core_n64q() if q.shape[4] == 32 and q.shape[2] >= N64Q_MINL else core_n64d()
+        lo, hi = N64Q_L[q.shape[4]]
+        core = core_n64q() if lo <= q.shape[2] <= hi else core_n64d()
         return core.triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
     return core_h16().triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
 
@@ -361,14 +362,14 @@ def core_n64d(defs: tuple[str, ...] = ()):
     )
 
 
-#: the odd 64-multiples from which the double-buffered build of the native core is the faster one (32 channels per head only; bit-identical outputs)
-N64Q_MINL = 320
+#: the odd 64-multiples on which ``core_n64q`` is the faster build (bit-identical outputs), per channels per head: an inclusive length range
+N64Q_L = {32: (192, 960), 16: (192, 192)}
 
 
 @functools.lru_cache(maxsize=None)
 def core_n64q(defs: tuple[str, ...] = ()):
-    """``core_n64d`` with the pair tasks of odd block counts double-buffered and stored through stmatrix (``triattn_h16_n64q_sm90.cu``): bit-identical outputs, faster
-    at 32 channels per head from L = 320 (0.96-1.00 of ``core_n64d``), not at 16; same entry point."""
+    """``core_n64d`` with the last three of an odd number of 64-query blocks as two-row x three-block tasks (six tiles on one K | V stage, like a pair task; no single-block
+    tasks, which load twice the K / V a tile), Q tiles double-buffered, stmatrix epilogue (``triattn_h16_n64q_sm90.cu``).  Bit-identical outputs; same entry point."""
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(

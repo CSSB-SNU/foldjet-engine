@@ -1,6 +1,6 @@
 """Module-level cliff table, one process: TriangleAttention (dh 32: d128 H4) and TriangleAttentionAF3 (dh 16: d64 H4, gated), cuda vs pytorch,
-L = 64..960 step 64, warm CUDA graph, interleaved rounds, minimum.  The cuda backend is timed with both 128-multiple routes
-(``t64.N64_EVEN`` toggled in the process: (0,-1) = old core, (0,10**9) = n64d at every 128-multiple).
+L = 64..960 step 64, warm CUDA graph, interleaved rounds, minimum.  The cuda backend is timed with both odd-length cores
+(``t64.N64Q_L`` toggled in the process: column old = core_n64d at every odd 64-multiple, column n64d = the production routing with core_n64q).
 usage: python module_table.py [dh ...]   env LS=64,128,... to restrict."""
 
 import os
@@ -12,7 +12,7 @@ from foldjet_engine.modules.triangle import TriangleAttention
 dev = "cuda"
 KW = {32: (128, 4, {}), 16: (64, 4, {"model": "af3"})}
 LS = [int(x) for x in os.environ.get("LS", ",".join(str(64 * i) for i in range(1, 16))).split(",")]
-ROUTES = {"old": (0, -1), "n64d": (0, 10**9)}
+ROUTES = {"old": {32: (0, -1), 16: (0, -1)}, "n64d": dict(t64.N64Q_L)}  # odd lengths on core_n64d only ("old") / with core_n64q where t64.N64Q_L routes it ("n64d" column)
 
 
 def mk(dh, backend):
@@ -58,9 +58,8 @@ for dh in map(int, sys.argv[1:] or ["32", "16"]):
         mask[0, L - 17 :] = False
         with torch.no_grad():
             for r, ev in ROUTES.items():
-                t64.N64_EVEN = ev
+                t64.N64Q_L = ev
                 res[r][L] = graph_time(lambda: mc(x, mask=mask))
-            t64.N64_EVEN = (0, -1)
 
             def ref():
                 with torch.autocast("cuda", torch.bfloat16):
@@ -69,7 +68,7 @@ for dh in map(int, sys.argv[1:] or ["32", "16"]):
             res["torch"][L] = graph_time(ref, 3)
         del x
     print(f"\n== module dh={dh} (d={d}); us per call, per-token ns = us/L^2*1e3... cliff = pt(L)/mean(pt(L-64), pt(L+64)) ==")
-    print("   L |   old  n64d | n64d/old | cliff_old cliff_n64d | torch")
+    print("   L |  n64d  n64q | n64q/n64d | cliff_n64d cliff_n64q | torch")
     for i, L in enumerate(LS):
         def cl(r):
             if 0 < i < len(LS) - 1:
