@@ -171,7 +171,25 @@ def prologue(
     b = m.new_empty((S, L * CH))
     stats = m.new_empty((S, L, 2), dtype=torch.float32) if save_stats else _none(m, torch.float32)
     if m.shape[-1] in X_MSA:  # d_msa 192 (A100 inference): ops_x.cu
-        v = X_PROLOGUE_VARIANT if X_PROLOGUE_VARIANT is not None else 0
+        # H100: variant 2 (`sm80/ops_x_wgmma.cu`: the 64-token tile at two CTAs per SM), bit-identical to variant 0 and 0.55 - 0.99 of its
+        # time at every 64-bucket length to 640 (S 1024)
+        v = X_PROLOGUE_VARIANT if X_PROLOGUE_VARIANT is not None else (2 if torch.cuda.get_device_capability(m.device) == (9, 0) else 0)
+        if v == 2:
+            ext_x_wgmma().prologue_x_t64(
+                m,
+                _none(m, torch.uint8) if mask is None else mask,
+                lnw,
+                lnb,
+                wl,
+                wr,
+                a,
+                b,
+                stats,
+                eps,
+                _none(m, torch.float32) if bl is None else bl,
+                _none(m, torch.float32) if br is None else br,
+            )
+            return a, b, stats
         _x().prologue_x(
             m,
             _none(m, torch.uint8) if mask is None else mask,

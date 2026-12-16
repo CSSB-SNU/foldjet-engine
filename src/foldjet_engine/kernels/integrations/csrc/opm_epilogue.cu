@@ -1867,7 +1867,10 @@ constexpr int PB_PW = 2 * CH * CM_MSA + 2 * CH;
 constexpr int PB_RED = CM_MSA + 12;      // padded stride of the cross-warpgroup reduction buffer: 72 columns, 8 rows per bank cycle
 
 // d_msa 256: one block per SM (the dW accumulator is 132 registers, the shared tiles 145 KiB)
-template <int PB_SBT>
+// PB_BAL: a persistent grid of one CTA per SM over the (4-token tile, 32-row s block) units, unit u = blockIdx.x + k gridDim.x (tile fastest, so
+// the CTAs in flight read neighbouring tokens of the same rows). dW sums over all rows, so a CTA keeps one accumulator across units of different
+// tiles. The fixed grid gives the SMs equal unit counts at every multiple of 64; a grid of (N / 4, S / 256) CTAs runs whole waves of 8 units.
+template <int PB_SBT, bool PB_BAL = false>
 __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 : 1)) void opm_prologue_bwd_kernel(   // asking for four
                                           // instead spills 48 more bytes per thread and loses:
                                           // 0.143 -> 0.165 ms   // three blocks per SM (asking
@@ -1909,7 +1912,12 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
 
   const int tid = threadIdx.x, lane = tid & 31;
   const int wgi = tid >> 7, wl = (tid >> 5) & 3;       // warpgroup, and the warp inside it
-  const int i0 = blockIdx.x * PB_BI;
+  const int n_it = N / PB_BI;
+  const int n_units = PB_BAL ? n_it * (S / PB_BS) : 0;
+  const int n_loc = PB_BAL ? (n_units - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : PB_SBT;
+  // the token tile and the s block of this CTA's k-th step
+  auto unit_i0 = [&](int k) { return (PB_BAL ? (int)(blockIdx.x + k * gridDim.x) % n_it : (int)blockIdx.x) * PB_BI; };
+  auto unit_sb = [&](int k) { return PB_BAL ? (int)(blockIdx.x + k * gridDim.x) / n_it : (int)blockIdx.y * PB_SBT + k; };
 
   // The projection weight is constant for the whole kernel, so it is staged ONCE, not once per s
   // block: eight passes were re-reading the same 8 KiB from global and re-writing it to shared.
@@ -1947,17 +1955,17 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
   // instructions (64-bit multiplies and two divisions per slot, eight s blocks, two slots each).
   static_assert(PB_ROWS * CH / 8 == 2 * PB_THREADS, "two 16-byte slots per thread");
   const int st_r = tid >> 2, st_c0 = (tid & 3) * 8;                  // rows st_r and st_r + 64
-  const long st_g = (long)(st_r / PB_BI) * N * CH + (long)(i0 + (st_r & (PB_BI - 1))) * CH + st_c0;
+  const long st_g = (long)(st_r / PB_BI) * N * CH + (long)(st_r & (PB_BI - 1)) * CH + st_c0;   // of token tile 0
   constexpr long ST_G1 = (long)(PB_THREADS / 4 / PB_BI);             // 16 s rows further, in units of N*CH
   const int st_sa = wg::off(0, st_r, st_c0 >> 3), st_sb = wg::off(0, st_r, (CH + st_c0) >> 3);
   constexpr int ST_S1 = (PB_THREADS / 4) * 64;                       // row st_r + 64: same swizzle phase
   static_assert(((PB_THREADS / 4) & 7) == 0, "the second slot must share the first one's swizzle");
   static_assert(PB_BI == 4, "one 8-byte mask copy per s row");
   auto stage = [&](int sb, int buf) {
-    const int t0 = (blockIdx.y * PB_SBT + sb) * PB_BS;
+    const int t0 = unit_sb(sb) * PB_BS, i0 = unit_i0(sb);
     if (tid < PB_BS) __pipeline_memcpy_async(&smk[buf][tid * PB_BI], MASK + (long)(t0 + tid) * N + i0, 8);
     __nv_bfloat16* dst = sdab + buf * (PB_ROWS * PB_DAB);
-    const long g0 = (long)t0 * N * CH + st_g, g1 = g0 + ST_G1 * N * CH;
+    const long g0 = (long)t0 * N * CH + st_g + i0 * CH, g1 = g0 + ST_G1 * N * CH;
     __pipeline_memcpy_async(dst + st_sa, DA + g0, 16);
     __pipeline_memcpy_async(dst + st_sb, DB + g0, 16);
     __pipeline_memcpy_async(dst + st_sa + ST_S1, DA + g1, 16);
@@ -1966,8 +1974,8 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
   };
   stage(0, 0);
 
-  for (int sbk = 0; sbk < PB_SBT; ++sbk) {
-  const int s0 = (blockIdx.y * PB_SBT + sbk) * PB_BS;
+  for (int sbk = 0; sbk < n_loc; ++sbk) {
+  const int s0 = unit_sb(sbk) * PB_BS, i0 = unit_i0(sbk);
   const int buf = sbk & 1;
   __nv_bfloat16* sdb_ = sdab + buf * (PB_ROWS * PB_DAB);
   const __nv_bfloat16* mk_ = smk[buf];
@@ -1975,7 +1983,7 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
   // also separates the previous pass's dW GEMM from the prefetch below, which refills the buffer it
   // was reading two iterations ago
   __syncthreads();
-  if (sbk + 1 < PB_SBT) stage(sbk + 1, buf ^ 1);
+  if (sbk + 1 < n_loc) stage(sbk + 1, buf ^ 1);
 
   // dy = [da db] . [Wa; Wb] as ONE m128 x n64 x k64 GEMM -- the stacked tile makes the two
   // projections a single contraction.  It runs in two halves of n so the accumulator stays at
@@ -2413,14 +2421,25 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
   auto opts = m.options();
   auto dm = torch::empty({1, S, N, (long)CM_MSA}, opts);
   dim3 grid(N / PB_BI, S / (PB_BS * (sb8 ? PB_SB : PB_SB / 2)));
+  // d_msa 256 (one CTA per SM): the persistent balanced grid, at every length
+  if constexpr (CM_MSA == 256) {
+    int dev = 0, sms = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    grid = dim3((unsigned)std::min<long>(sms, (N / PB_BI) * (S / PB_BS)), 1);
+  }
   TORCH_CHECK(bwp.numel() == CM_MSA * 2 * CH, "bwp: [CM, 2*CH] = (gamma*Wa)^T | (gamma*Wb)^T");
   // one extra KiB so the wgmma operand tiles can start on a 1 KiB boundary
   const int pb_smem = 1024 + (2 * PB_ROWS * PB_DAB + CM_MSA * PB_DAB + (CM_MSA / 64 + 1) * PB_ROWS * 64) * 2;   // sdab x2, sw, sdy (= sy), mask block
   static bool pb_attr = false;
   if (!pb_attr) {
     // d_msa 256 needs 146 KiB (four xh blocks); the narrower builds keep their 128 KiB carve-out
-    cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem > 128 * 1024 ? pb_smem : 128 * 1024);
-    cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem > 128 * 1024 ? pb_smem : 128 * 1024);
+    if constexpr (CM_MSA == 256) {
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
+    } else {
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+    }
     pb_attr = true;
   }
   auto fopts = opts.dtype(torch::kFloat32);
@@ -2440,7 +2459,11 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
       reinterpret_cast<__nv_bfloat16*>(dm.data_ptr<at::BFloat16>()),
       pbase, pbase + W, (int)N, (int)S);
   };
-  if (sb8) pb_launch(opm_prologue_bwd_kernel<PB_SB>); else pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
+  if constexpr (CM_MSA == 256) {
+    pb_launch(opm_prologue_bwd_kernel<PB_SB, true>);
+  } else {
+    if (sb8) pb_launch(opm_prologue_bwd_kernel<PB_SB>); else pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto red = reduce_partials(part);
   if (native_finish) {

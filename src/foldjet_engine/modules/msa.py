@@ -206,7 +206,7 @@ class OuterProductMean(BackendModule, MasterWeights):
     backends = ("pytorch", "anthropic", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 5,  # Chai-1 products as the per-group skip launches where cuBLAS bmm / the batched launch are slower
-        "cuda:h100_sm90": 7,  # a B > 1 call no path takes whole runs one sample at a time
+        "cuda:h100_sm90": 8,  # d_msa 192 prologue on a 64-token tile; d_msa 256 prologue backward on a persistent balanced grid
         "triton": 2,
         "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
         "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
