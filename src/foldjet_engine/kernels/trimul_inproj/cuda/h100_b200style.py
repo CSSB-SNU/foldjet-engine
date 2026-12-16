@@ -650,7 +650,7 @@ def _folded(wp, go, bo, wg, gi, bi):
         _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
         return wpf, wgf, vec
 
-    return _capture.param_forms(("trimul_port_fold", wp.shape[0], wp.shape[1]), (wp, go, bo, wg, gi, bi), build, capture_reads_eager=not torch.is_grad_enabled())
+    return _capture.param_forms(("trimul_port_fold", wp.shape[0], wp.shape[1]), (wp, go, bo, wg, gi, bi), build)
 
 
 def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):

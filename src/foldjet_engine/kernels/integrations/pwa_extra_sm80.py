@@ -141,7 +141,6 @@ def _weights(leaves):
             wb.detach().to(bf).contiguous(),
             wo.detach().to(bf).contiguous(),
         ),
-        capture_reads_eager=True,
     )
 
 
