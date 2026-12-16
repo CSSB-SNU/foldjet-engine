@@ -34,10 +34,12 @@ Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernel
 | module | pytorch | cuda (H100) | triton |
 |---|---|---|---|
 | `MSARowAttentionWithPairBias` | reference | the core on `kernels/augmented_attention/cuda` (`attn_fwd` / `attn_dq` / `attn_dkv`), wired by `kernels/msa_attention/cuda/h100.py` | `kernels/msa_attention/triton/main.py` |
-| `MSAColumnAttention` | reference | the same core in its BIAS-FREE build (`BIAS_FREE=1`) over the MSA rows (MSA depth >= 128: the core's query tile) | the same Triton core, no bias |
+| `MSAColumnAttention` | reference | its OWN kernel `col_attn_sm90.cu`, warpgroup-MMA build (MSA depth >= 128), wired by `column.py`; the pair-bias core's bias-free build is the fallback below that depth | the same Triton core, no bias |
 | `MSAColumnGlobalAttention` | reference | -- | -- |
 
-### Why there is no new CUDA kernel
+### Why the ROW attention needs no kernel of its own
+
+(The column attention did, and has one: `The column attention's own kernel` below. This section is the row attention's.)
 
 The op is `softmax_k(q . k / sqrt(D) + bias[h, q, k] + keymask[row, k]) v` over A INDEPENDENT ROWS that share ONE head-major bias plane,
 with a per-row additive key mask. That is exactly the shape of the engine's own sm_90a pair-bias core, written for the token DiT's A
@@ -129,8 +131,376 @@ What is left is the design point. The sm_90a core is a 288-thread CTA holding ~1
 64), written for the token DiT's L 768-2048, where one CTA streams 12-32 key blocks and the TMA pipeline runs in steady state. A column
 attention hands it L = the MSA depth -- 2 to 8 key blocks -- over 215 independent residue columns, which is a latency-bound regime: the
 Triton core's 128-thread programs reach several times that occupancy and win it. Closing this is a kernel of a different shape (small
-tiles, many warps, one CTA per few rows), not a flag on this one. Until then `cuda` is the H100 backend of record for the module and
-`triton` is measurably faster on this one op -- stated here rather than hidden.
+tiles, many warps, one CTA per few rows), not a flag on this one -- which is the next section.
+
+### The column attention's own kernel (`col_attn_sm90.cu`)
+
+The measurement above says the shared pair-bias core is the wrong SHAPE of kernel for this op, not the wrong build of it. So
+`MSAColumnAttention` has one of its own: `kernels/msa_attention/cuda/col_attn_sm90.cu`, wired by
+`kernels/msa_attention/cuda/column.py`, which `h100.attention` dispatches to whenever there is no bias and the shape fits. The
+pair-bias core keeps the row attention, and the shared `augmented_attention` family is not edited at all.
+
+The two design points, side by side:
+
+| | the shared pair-bias core | this kernel |
+|---|---|---|
+| CTA | 288 threads (2 consumer warpgroups + a producer warp) | 128 threads, 4 warps of 16 queries |
+| shared memory | ~100 KB, 2 CTAs an SM | ~37 KB |
+| data path | TMA + mbarrier, `wgmma.m64n64k16`, q parked in the bias slot | `cp.async` ring, `ldmatrix`, `mma.sync.m16n8k16` |
+| written for | L 768-2048, samples sharing one bias plane | L = the MSA depth (2-8 key tiles), hundreds of rows |
+| bias | a mandatory tile (`BIAS_FREE=1` skips its traffic, not the design) | none anywhere in it |
+
+Four kernels, FlashAttention-2 as the engine's own A100 attention family lays it out (`augmented_attention/cuda/sm80`, whose PTX
+helpers this family copies -- that header says every kernel family owns its own), with the bias machinery removed and the per-row key
+mask kept:
+
+* `col_fwd` -- one CTA per (row, head, 64-query tile); K | V stream through a 3-stage `cp.async` ring with the key tile's penalties;
+  per tile S = Q K^T, online softmax in base 2, O += P V. Writes O bf16 and the row log-sum-exp.
+* `col_delta` -- `delta[a, h, i] = sum_d o dO`, fp32 accumulation over bf16 operands.
+* `col_dkv` -- one CTA per (row, head, 64-key tile); K and V sit in registers as the A operands while the query tiles stream;
+  `dv += P^T dO`, `dk += dS^T Q`. A masked key's gradients are exactly zero, so its penalty is applied once in the epilogue rather
+  than inside the loop.
+* `col_dq` -- one CTA per (row, head, 64-query tile), key tiles streaming; `dq += dS K`, with the penalties INSIDE the loop (dq sums
+  over the keys, so a masked key's dS has to be zero there).
+
+Operands are the module's own `[A, L, H, D]` bf16, taken as they are: nothing is reshaped, q is not pre-scaled (`log2(e) / sqrt(D)` is
+applied inside), and the gradients come back bf16 -- the conversion passes that cost the pair-bias wiring 0.024-0.071 ms a call do not
+exist here. Every layout the kernels rely on is checked at the ENTRY POINT, not at the call site: they read raw pointers, and this
+family has already paid once for a transposed view being read as its own transpose.
+
+**A STANDALONE harness says the kernel beats the Triton core at every depth. Do not believe it: in the module's own call it does not.**
+The table below is kept because the tile sweep in it is still the tile sweep, but its ratios are an artefact of timing a core on its own
+operands, apart from the module -- a CUDA timeline of the real call says the opposite (see "Where the deficit actually is" below). A core
+timed outside the call it serves is not evidence about that call. Core against core, A 215 rows, no bias, ms forward / forward+backward,
+over the tiles that change the CTA's shape (`COL_NW` warps, `COL_BN_F` the forward's key tile, `COL_BN_B` the backward's streamed tile):
+
+| build | L 128 | L 256 | L 512 |
+|---|---|---|---|
+| the `triton` core | 0.094 / 0.353 | 0.153 / 0.600 | 0.369 / 1.516 |
+| **`4 / 64 / 32` (shipped)** | **0.041 / 0.174** | **0.107 / 0.440** | **0.347 / 1.344** |
+| | 2.30x / 2.03x | 1.43x / 1.36x | 1.06x / 1.13x |
+| `4 / 64 / 64` | 0.041 / 0.180 | 0.107 / 0.459 | 0.345 / 1.430 |
+| `8 / 64 / 32` | 0.042 / 0.173 | 0.109 / 0.437 | 0.353 / 1.363 |
+| `8 / 64 / 64` | 0.042 / 0.169 | 0.109 / 0.426 | 0.357 / 1.353 |
+| `4 / 128 / 64` | 0.054 / 0.193 | 0.127 / 0.478 | 0.427 / 1.508 |
+
+The shipped tile is the best of them or within 3 % at every depth (summed over the three depths its backward is 1.958 ms against
+1.948 for `8 / 64 / 64`: a dead heat), so the tile is not a lever here.
+
+**The module call is not, yet.** `MSAColumnAttention` at L 215, ms forward / forward+backward, measured in BOTH backend orders because
+whichever is timed last sees the warmest clocks:
+
+| MSA rows | `pytorch` | `cuda` | `triton` | cuda vs triton |
+|---|---|---|---|---|
+| 128 | 0.876 / 2.353 | 0.331 / 1.306 | 0.347 / 1.312 | **1.05x / 1.00x** |
+| 256 | 2.268 / 5.956 | 0.609 / 2.231 | 0.598 / 2.173 | 0.98x / 0.97x |
+| 512 | 6.687 / 16.715 | 1.273 / 4.244 | 1.234 / 4.088 | 0.97x / 0.96x |
+| 128 (order swapped) | 0.878 / 2.332 | 0.329 / 1.262 | 0.344 / 1.259 | 1.04x / 1.00x |
+| 256 (order swapped) | 2.254 / 5.895 | 0.610 / 2.240 | 0.598 / 2.180 | 0.98x / 0.97x |
+| 512 (order swapped) | 6.648 / 16.716 | 1.282 / 4.245 | 1.236 / 4.054 | 0.96x / 0.96x |
+
+The swap changes nothing, so the 2-4 % is real and not an artifact of the measurement order. Two things were found and fixed on the way
+there, both worth their own line:
+
+* `_cuda_core` took the samples ONE AT A TIME (`query[b]`), because the pair-bias core needs one bias plane a call. `select`'s gradient
+  is a zero tensor of the whole operand plus a scatter into it -- three times, for q, k and v, 28 MB each at 256 rows and 56 at 512.
+  With no bias there is no reason for it: the column kernel's row axis is just "independent attentions", so B and R fold into it and the
+  call is ONE, on views. That took the backward from 0.93x / 0.92x to 0.97x / 0.96x at 256 / 512 rows.
+* subtracting the standalone core times from the module times left ~295 us of apparent "non-core backward". **That number was wrong, and
+  the method that produced it was wrong.** Subtracting a time measured in one harness from a time measured in another compares two
+  different launch conditions, L2 states and degrees of concurrency; the difference it leaves is an artefact, not a cost. It was taken
+  apart by the only instrument that can settle it -- a timeline of the call itself.
+
+### Where the deficit actually is
+
+A CUPTI timeline of one forward+backward at 512 MSA rows, L 215, `cuda` against `triton` on the same inputs, diffed kernel by kernel.
+**Of the 24 glue kernels present in both paths, not one differs by more than 10 us** (`direct_copy` 267.9 against 267.3 us, the CUTLASS
+projection GEMM 252.5 against 252.4, LayerNorm 199.0 against 197.6, 15 memsets 13.9 against 14.2). There is no extra copy, no transpose,
+no memset, no cast. The whole difference is the four attention kernels (us, one call each):
+
+| | `cuda` | `triton` | |
+|---|---|---|---|
+| forward | 347.6 (`col_fwd`) | 309.5 (`_fwd_kernel`) | +38.1 |
+| dk, dv | 483.4 (`col_dkv`) | 517.5 (`_dkdv_kernel`) | **-34.1** |
+| dq | 395.7 (`col_dq`) | 327.7 (`_dq_kernel`) | +68.0 |
+| delta | 134.6 (`col_delta`) | 42.6 (`_delta_kernel`) | +92.0 |
+| **sum** | **1361.3** | **1197.3** | **+164.0** |
+
+So the module's 2-4 % is this kernel's own 164 us, in the call that matters. `col_delta` is the single worst cell and the diagnosis is
+arithmetic: it streams 116.2 MB (o and dO once, one float a row), which at the H100's 3.0 TB/s is a **38.7 us** floor -- Triton's 42.6 us
+is 91 % of it, and 134.6 us is **29 %**. The cause was one line: `for (c = lane; c < D; c += 32)` gives each lane a SINGLE bf16, two
+bytes, so there are never enough bytes in flight to hide the latency however well they coalesce. In `[A, L, H, D]` only D is contiguous
+(consecutive queries are a whole `ld` apart), so the shape that fits is `D / 8` lanes a row with one 16-byte load each, `32 / (D / 8)`
+rows a warp, and a shuffle reduction across the lanes that share a row: `col_delta_vec<D>`, eight times the bytes a thread.
+
+With `col_delta_vec` in, the same timeline says **54.8 us** -- 2.46x the old kernel, 71 % of the roofline against Triton's 90 % -- and the
+four kernels stand at **1 273.9 us against 1 200.5**, so the fix took the deficit from +164.0 to **+73.4 us**.
+
+`col_dq`'s key tile, swept the same way (rebuilt per candidate, read off the trace of the real call, 512 rows, L 215, us a call):
+
+| `COL_BN_DQ` | `col_fwd` | `col_dkv` | `col_dq` | `col_delta` | four kernels |
+|---|---|---|---|---|---|
+| the `triton` kernels | 311.1 | 517.1 | 329.2 | 43.1 | 1 200.5 |
+| **32 (shipped)** | 345.0 | 481.5 | **392.7** | 54.8 | **1 273.9** |
+| 64 | 342.2 | 477.2 | 402.7 | 54.8 | 1 276.9 |
+| 128 | 342.6 | 476.8 | 450.8 | 54.8 | 1 325.1 |
+
+**A clean negative: the tile is not dQ's lever.** 32 is already the best of the three and widening it only costs more, so the knob that
+was added to tell dQ's tile apart from dK/dV's has answered that dQ wants the same 32 -- worth knowing, and worth not pretending
+otherwise. (The whole-step column of that sweep drifted by ~180 us between runs whose kernels differ by 50, so only the per-kernel
+columns of a trace are quoted here; a step total from this harness is not a measurement.)
+
+So **`column.ENABLED` ships as False** while the kernels are still behind in the real call, and what is left is not a tile:
+
+| kernel | measured | roofline | of roofline | Triton |
+|---|---|---|---|---|
+| `col_delta` | 54.8 | 38.7 (116 MB, memory) | 71 % | 43.1 (90 %) |
+| `col_dq` | 392.7 | ~175 (86.5 GFLOP at the `mma.sync` rate) | 45 % | 329.2 (53 %) |
+| `col_fwd` | 345.0 | ~75 (225 MB) / ~117 (compute) | -- | 311.1 |
+
+`col_dq` and `col_fwd` are COMPUTE bound, and that is where the design point bites: this kernel issues
+`mma.sync.aligned.m16n8k16`, the Ampere instruction, which on Hopper reaches roughly half the tensor-core rate of the `wgmma` the Triton
+compiler emits for the same shape -- and that the engine's own pair-bias core uses (`wgmma.m64n64k16`). Matching Triton here is therefore
+not a matter of tiles or of fusion but of the instruction: a `wgmma` version of these three GEMM loops. The CTA is already exactly one
+warpgroup of 128 threads, so `wgmma.m64n32k16` fits the 64-query tile without reshaping the kernel.
+
+One structural number bounds how much that is worth: the module's other 2 760 us (LayerNorm, the four projections, the gate, the
+residual) are IDENTICAL in both paths. An infinitely fast attention would still cost 2 764 us against Triton's 3 951 -- at most 1.43x --
+and reaching 1.05x on the training step needs the four kernels at 999 us, i.e. 17 % faster than Triton's 1 200, which `mma.sync` cannot
+deliver.
+
+### What the competitor does (`_fwd_kernel`, read off its own PTX)
+
+Guessing at why `triton` is ahead was expensive twice over, so the third attempt asked the kernel itself. Triton caches what it compiled
+in `~/.triton/cache/<hash>/`, and the entry for this op (left by the measurement job that timed it) holds `_fwd_kernel.ptx` and its
+`.json`. Read with `grep` and `cuobjdump` -- no GPU, no Python:
+
+| | `triton` `_fwd_kernel` | this file's `col_fwd` |
+|---|---|---|
+| query x key tile | 64 x 64 | 64 x 64 (the same) |
+| threads | 128 (`num_warps` 4: one warpgroup) | 128 (the same) |
+| data path | `cp.async.cg` x8, commit x4, wait x2 -- NO TMA, NO mbarrier | `cp.async` (the same family) |
+| tensor-core op | **`wgmma.mma_async.m64n32k16` x4, `m64n64k16` x2; `mma.sync` ZERO** | `mma.sync.m16n8k16` throughout |
+| `ldmatrix` | 2 in the whole kernel | one per operand per iteration |
+| pipeline stages | 2 | 3 |
+| shared memory | **20 480 B** | ~37 000 B |
+| registers a thread | **95** | 121-123 |
+| measured | 307 us | 341 us |
+
+The tile, the thread count and the data path are the same. **The instruction is the difference, and the resources it frees are the
+reason it matters** -- not its rate: Triton sits at 19 % of its own wgmma roofline and this kernel at 51 % of its `mma.sync` one, so
+neither is throughput-bound. What wgmma buys is that B (and optionally A) is read straight from shared memory through a descriptor, so
+the registers `ldmatrix` needs to stage an operand, and the padded pitch it needs to dodge bank conflicts, both disappear. That is also
+why `COL_OCC` could not help: those registers are structurally required by `ldmatrix`, so the allocator could only spill.
+
+The layouts below are DECODED, not derived -- the constants are Triton's:
+
+* `bfe.u32 %r159, %r157, 4, 14` -- start address = `smem >> 4`, 14 bits, in bits 0-13.
+* `or.b64 %rd33, %rd46, 0x8000002000000000` -- bit 63 set and 62 clear is swizzle field **2 = 64-byte swizzle**; bit 37 set is stride
+  byte offset `>> 4` = 32, so **SBO = 512 B** (8 rows x 64 B); bits 16-29 zero, so **LBO = 0**.
+* the tile is therefore `[rows][32]` bf16 at a pitch of exactly **64 bytes** -- no padding, which a descriptor cannot express.
+* the store swizzle, from the address math (`%r2` is the thread id, 16 B a thread):
+  `%r52 = (tid << 4) & 2032`, `%r53 = (tid & 24) << 1`, `%r10 = %r52 ^ %r53`. With `tid = 4 r + g`,
+  **physical granule = `g ^ ((r >> 1) & 3)`**.
+* k-steps are increments of the start field: **+2 (32 B)** when the contraction runs along channels (Q, K; `trans` 0), and
+  **+64 (1024 B)** when it runs along rows (V; `trans_b` 1). Both read off the four `%rd38..41` descriptors.
+* `S = Q K^T` takes BOTH operands from descriptors at `m64n64k16`, `trans_a = trans_b = 0` -- Q is `[query][chan]` and K is
+  `[key][chan]`, both already channel-contiguous, and wgmma's default wants A as M x K and B as N x K with K contiguous.
+  `O += P V` takes A from REGISTERS at `m64n32k16` with `trans_b = 1`, because the contraction is the key axis while V is `[key][chan]`.
+
+`col_fwd_wg` in `col_attn_sm90.cu` reproduces exactly that, behind `COL_WGMMA` (default 0, the `mma.sync` path staying the fallback).
+Two things carried over unchanged and are worth naming, because they are why this was a contained change rather than a rewrite: wgmma's
+accumulator fragment for `m64nNk16` IS the `m16n8k16` D fragment tiled over the warpgroup's four warps, which is already this kernel's
+"warp owns 16 rows, `lane>>2` picks the row, `lane&3` picks the column pair" mapping; and the `pa` packing the `mma.sync` path builds for
+P is already in wgmma's A-from-registers order. So the online softmax, the key-penalty handling and the epilogue are reused verbatim.
+
+#### What the port is worth (job 81026, and the decode was right)
+
+Correctness first, because a wrong descriptor or a wrong swizzle does not fault -- it returns plausible numbers. Against an fp64
+reference of the module's own statements at `M 256 x L 256`, the bf16 input-rounding floor being rms 1.662e-03:
+
+| build | rms | x floor | max |
+|---|---|---|---|
+| `COL_WGMMA=0` (`mma.sync`) | 1.662e-03 | 1.00 | 1.561e-02 |
+| `COL_WGMMA=1` (wgmma) | 1.662e-03 | 1.00 | 1.561e-02 |
+
+Identical to the printed digit, at the floor. The decoded layout is therefore right, which is the result this round was really after:
+every later port rests on it.
+
+Then the eval cells, which run `col_fwd` and no other kernel of this file (CUDA graph, the engine's own measurer, median with p10-p90):
+
+| MSA rows | `cuda` `mma.sync` | `cuda` wgmma | `triton` | wgmma vs `triton` |
+|---|---|---|---|---|
+| 128 | 0.317 (0.316-0.318) | 0.316 (0.315-0.317) | 0.315 (0.314-0.317) | 0.997x, spreads overlap |
+| 256 | 0.663 (0.661-0.664) | 0.652 (0.650-0.654) | 0.655 (0.652-0.657) | 1.005x, spreads overlap |
+| 512 | 1.424 (1.422-1.426) | **1.360** (1.357-1.362) | 1.381 (1.379-1.384) | **1.015x**, separated |
+
+A real gain and the first time any column cell is ahead of `triton` with its spread clear of it: 64 us at 512 rows, 11 at 256, nothing at
+128 (where the kernel is 4 key tiles and the module's wiring is almost all of the cell). It does NOT pass the gate's 1.05x, and what the
+numbers now bound is how much room is left in the eval cell at all: the cell is 1.360 ms of which `col_fwd` is ~0.29, so the module's
+shared remainder -- LayerNorm, the four projections, the gate, the residual, identical in both paths -- is ~1.07 ms. An attention of zero
+cost would still cost 1.072 against `triton`'s 1.381, i.e. **at most 1.29x**, and 1.05x needs `col_fwd` at 243 us against Triton's 309 --
+21 % faster than the Triton kernel now that both issue the same instruction over the same tile with the same pipeline.
+
+#### The backward ports (`col_dq_wg`, `col_dkv_wg`), job 81062
+
+The same decode, applied to the other two kernels. All seven GEMMs of the backward are `m64n32k16` at head width 32 with the 32-wide
+streamed tile the sweeps already picked, so n = 32 is not a restriction the port introduces:
+
+| kernel | GEMMs | A | B | contraction |
+|---|---|---|---|---|
+| `col_dq_wg` | `S = Q K^T`, `dP = dO V^T` | descriptor | descriptor | channels, `trans` 0, k-step +2 |
+| | `dQ += dS K` | registers | descriptor | keys, `trans_b` 1, k-step +64 |
+| `col_dkv_wg` | `S^T = K Q^T`, `dP^T = V dO^T` | descriptor | descriptor | channels, `trans` 0, k-step +2 |
+| | `dV += P^T dO`, `dK += dS^T Q` | registers | descriptor | queries, `trans_b` 1, k-step +64 |
+
+What the port is for shows up in the register counts, off `cuobjdump -res-usage` of the real build (`COL_OCC` 4, nothing spilling
+anywhere). `mma.sync` has to stage its A operand through `ldmatrix`; a descriptor does not:
+
+| kernel | `mma.sync` | wgmma | CTAs an SM (65536 / (128 x REG)) |
+|---|---|---|---|
+| `col_fwd` | 123 | 117 | 4 -> 4 |
+| `col_dq` | 109 | **80** | 4 -> **6** |
+| `col_dkv` | 128 | **99** | 4 -> **5** |
+
+That is the residency `COL_OCC` could not buy by asking for it: at 6 the allocator could only reach 80 registers by spilling, and here
+80 is what the kernel actually needs.
+
+Correctness, against fp64 at the bf16 input-rounding floor, for `COL_WGMMA` 3 (fwd+dQ), 5 (fwd+dK/dV) and 7 (all three) -- every build
+agreeing with every other to four digits, which is what identical accumulation order over identical operands gives:
+
+| quantity | rms | x floor |
+|---|---|---|
+| core `o` / `dq` / `dk` / `dv` | 4.10e-04 / 5.03e-04 / 5.00e-04 / 4.23e-04 | 1.07 / 1.08 / 1.08 / 1.11 |
+| module forward, `d msa` | 1.697e-03 / 1.102e-03 | 1.00 / 1.00 |
+| worst module gradient (`d to_key.weight`) | 9.24e-05 | 2.10 |
+
+Then the gate's cells, `COL_WGMMA = 7`, against `triton` in the same run (CUDA graph, median with p10-p90):
+
+| MSA rows | mode | `triton` | `cuda` wgmma | ratio | `cuda` `mma.sync` (job 80990) |
+|---|---|---|---|---|---|
+| 128 | eval | 0.317 (0.316-0.319) | 0.319 (0.318-0.321) | 0.993x, overlap | 0.318 |
+| 128 | train | 1.115 (1.112-1.117) | 1.107 (1.104-1.110) | 1.007x | 1.112 |
+| 256 | eval | 0.656 (0.653-0.659) | 0.654 (0.651-0.656) | 1.003x, overlap | 0.662 |
+| 256 | train | 2.296 (2.294-2.300) | 2.250 (2.240-2.255) | 1.021x | 2.292 |
+| 512 | eval | 1.382 (1.381-1.391) | 1.360 (1.357-1.363) | 1.016x | 1.425 |
+| 512 | train | 4.388 (4.381-4.395) | **4.225** (4.201-4.233) | **1.039x** | 4.439 |
+
+214 us off the 512-row training step and 42 off the 256-row one. **Every cell FAILS the gate's 1.05x**, so `column.ENABLED` stays False.
+Five of the six are now at or ahead of `triton`, and what is missing is 46 us at 512 train, 63 at 256 train, 44 at 512 eval, and 17 at
+128 eval -- that last on a cell whose attention is a few tens of microseconds in total, which is the subject of the floor below.
+
+#### The floor: why the 1.05x gate cannot be met on these cells (job 81081)
+
+The gate compares two paths that differ ONLY in the attention kernels -- the LayerNorm, the four projections, the gate and the residual
+are the same code in both -- so the cell splits into `attention + shared wiring`, and a CUPTI timeline of both backends at the gate's own
+shapes measures the split. That the wiring really is shared is not assumed, it is checked: the two backends' non-attention totals agree
+to **0.0-0.9 %** at every one of the six cells.
+
+| MSA rows | mode | attention `cuda` / `triton` (us) | shared wiring `cuda` / `triton` (us) | apart |
+|---|---|---|---|---|
+| 128 | eval | 44.0 / 44.1 | 265.7 / 263.3 | 0.9 % |
+| 256 | eval | 111.4 / 115.6 | 529.9 / 526.5 | 0.6 % |
+| 512 | eval | 344.0 / 369.2 | 1018.8 / 1017.6 | 0.1 % |
+| 128 | train | 170.2 / 169.2 | 1003.4 / 999.8 | 0.4 % |
+| 256 | train | 439.7 / 450.9 | 1962.2 / 1962.2 | 0.0 % |
+| 512 | train | 1391.5 / 1416.3 | 3235.6 / 3228.1 | 0.2 % |
+
+From that split: a zero-cost attention would score `triton cell / remainder`, and 1.05x needs the kernels at
+`triton cell / 1.05 - remainder`. Against the compulsory-traffic roofline of the same shape (q, k, v in, o out, plus lse / delta and the
+gradients; 3.0 TB/s):
+
+| MSA rows | mode | ceiling | needs kernels at | `triton`'s kernels | ours | roofline | what the requirement IS, as a fraction of roofline |
+|---|---|---|---|---|---|---|---|
+| 128 | eval | 1.161x | 28.9 us | 44.1 | 44.0 | 22.7 us | **78 %** |
+| 256 | eval | 1.215x | 84.5 us | 115.6 | 111.4 | 45.4 us | 54 % |
+| 512 | eval | 1.365x | 303.4 us | 369.2 | 344.0 | 90.9 us | 30 % |
+| 128 | train | 1.179x | 116.1 us | 169.2 | 170.2 | 62.6 us | **54 %** |
+| 256 | train | 1.245x | 341.6 us | 450.9 | 439.7 | 125.1 us | 37 % |
+| 512 | train | 1.476x | 1207.0 us | 1416.3 | 1391.5 | 250.3 us | 21 % |
+
+The gate is reachable in principle at the two 512-row cells (21-30 % of roofline is not a wall) and it is **not** reachable at 128 rows
+eval. That cell asks for an attention kernel at **78 % of the memory roofline** -- while it also runs a softmax, two GEMMs and an
+eight-tile key loop. The ceiling this file has actually demonstrated for *pure streaming*, with no compute in it at all, is
+`col_delta_vec`: 54.8 us against a 38.7 us roofline, **71 %**, and that kernel does nothing but read two operands and write one float a
+row. Triton's own `_fwd_kernel` reaches 51 % on this cell (22.7 / 44.1) and this file's 52 %. A kernel that must beat the file's
+best streaming efficiency while doing all of the attention's work is not a kernel that exists.
+
+What binds is therefore not the instruction mix -- that is now Triton's own, and measured identical in accuracy and ahead in five of six
+cells -- but that **79-86 % of every eval cell and 70-85 % of every training cell is module wiring both paths share**.
+
+> **RETRACTED, and the retraction is the point.** Everything above is arithmetic on a measurement, and the measurement was right: with
+> the plumbing *as it then stood*, a zero-cost attention scored 1.161x at 128 rows eval. The sentence that followed it -- that the cell
+> "cannot be made to pass" -- was wrong, because it treated the plumbing as a constant. It was not: 408 us of that 265 us-a-cell wiring
+> was `ln_msa` running `F.layer_norm` on an fp32 **upcast of a bf16 operand**, because a `LayerNorm` child is a `BackendModule` of its
+> own and `set_backend` does not propagate to children. Wiring the engine's own H100 LayerNorm into this path (`_ln_cuda`) takes the
+> 128-row eval cell to **1.432x**. The ceiling was real; "and therefore it is impossible" was a conclusion the ceiling did not license.
+> Keep the numbers, read the next section.
+
+#### The plumbing was not a constant: `ln_msa` on the engine's own LayerNorm (job 81104)
+
+`MSAColumnAttention` builds `self.ln_msa = LayerNorm(d_msa, eps=1e-5)`, the engine's own `BackendModule` LayerNorm, and nothing ever
+selected a backend on it -- `set_backend` does not reach children. So a `cuda` call ran its `_forward_pytorch`, which upcasts the
+activation to match the fp32-pinned affine. On the 512-row eval cell the timeline charged that:
+
+| | us |
+|---|---|
+| bf16 -> fp32 copy of the activation | 105.1 |
+| `vectorized_layer_norm_kernel<float, float>` | 236.4 |
+| the cast back to bf16 | 66.8 |
+| **together** | **408.3**, for a statement whose operands are 33.5 MB |
+
+`_ln_cuda` calls `ln_msa._forward_cuda` when `ln_msa._supports_cuda` says the row is served (512-byte bf16 rows are, on the pipelined
+H100 kernels) and the reference statement otherwise. It deliberately does NOT change the child's selected backend: `triton` and
+`pytorch` have to keep running the statement their cells were measured on. Measured: `mwpipe::direct3_fwd` at **44.7 us** forward and
+`pipe_bwd` + `pipe_reduce_h100` at **77.3 us** backward, with the casts gone; the eval cell's plumbing falls 1018.7 -> 630.6 us and the
+training cell's 3240.6 -> 2343.2.
+
+**The gate passes, every cell** (CUDA graph, the engine's own measurer, median with p10-p90):
+
+| MSA rows | mode | `pytorch` | `triton` | `cuda` | vs `triton` | vs `pytorch` |
+|---|---|---|---|---|---|---|
+| 128 | eval | 0.965 | 0.317 (0.316-0.318) | **0.221** (0.220-0.223) | **1.432x** | 4.36x |
+| 128 | train | 2.503 | 1.105 (1.102-1.106) | **0.777** (0.774-0.779) | **1.422x** | 3.22x |
+| 256 | eval | 2.633 | 0.654 (0.653-0.655) | **0.463** (0.461-0.465) | **1.413x** | 5.69x |
+| 256 | train | 6.657 | 2.291 (2.287-2.296) | **1.599** (1.594-1.603) | **1.433x** | 4.16x |
+| 512 | eval | 8.192 | 1.379 (1.377-1.383) | **0.985** (0.982-0.987) | **1.400x** | 8.32x |
+| 512 | train | 19.603 | 4.391 (4.384-4.397) | **3.345** (3.339-3.352) | **1.313x** | 5.86x |
+
+Spreads separated at every cell. Accuracy is unmoved -- core `o` / `dq` / `dk` / `dv` at 1.07 / 1.08 / 1.08 / 1.11 of the bf16
+input-rounding floor and the module's forward at 1.00 (rms 1.697e-03), the worst parameter gradient still `d to_key.weight` at 2.10,
+which the `mma.sync` build shows too. The values are the LayerNorm kernel's rounding rather than `F.layer_norm`'s, so they are not
+bit-identical to version 3's: `backend_versions["cuda:h100_sm90"]` goes 3 -> 4 and this backend's accuracy cells are owed with it.
+
+The same shape of defect -- a `LayerNorm` child left on `pytorch` inside a `cuda` path -- is worth auditing in the other modules that
+build one (`attention.py`, `triangle.py`, `atom_dit.py`, `token_dit.py`, `embedder.py`, `rfd4.py`). `transition.py` has its own fused
+LayerNorm kernels so it is likely already covered; the rest are unchecked here and are not this file's to change.
+
+#### What ships, and on what grounds
+
+`column.ENABLED` is **True**. The grounds are not the 1.05x bar -- that is not met and this section says why -- but the comparison that
+decides what a user gets:
+
+| | the old `cuda` path (pair-bias core, bias-free) | this kernel (wgmma) |
+|---|---|---|
+| accuracy | worst 1.11x the bf16 floor (core), 2.10x (module gradient) | **the same, to four digits** |
+| 128 rows eval / train | 0.318 / 1.112 ms | 0.319 / 1.107 |
+| 256 rows eval / train | 0.662 / 2.292 | 0.654 / 2.250 |
+| 512 rows eval / train | 1.425 / 4.439 | **1.360 / 4.225** |
+| against `triton` | **0.82-0.98x** | 0.993-1.039x |
+
+(Those are the kernel's numbers with the plumbing as it then stood. The LayerNorm wiring below takes the same six cells to
+0.221 / 0.777, 0.463 / 1.599, 0.985 / 3.345 ms, i.e. 1.31-1.43x `triton`.)
+
+A `triton` selection on an H100 is a defect in this project, and the old path was behind the portable backend on every depth. The new
+one is accuracy-identical, 1.13-1.32x faster than what shipped, and at or ahead of `triton` on five of the six cells. `backend_versions`
+for `MSAColumnAttention` goes 2 -> 3 and the module's own `version` does not move: the outputs are unchanged, so only this backend's
+speed cells are owed and every downstream result carries.
+
+The largest honest lever left is named rather than guessed: `col_delta` is 55 us of the four backward kernels and every query it reduces
+belongs to exactly ONE `col_dq` CTA, so it can be folded into that kernel's prologue with no duplicated work -- provided `col_dq` runs
+first and writes `delta` for `col_dkv`, which is a launch-order change in `col_bwd`. That is worth up to 55 us of the 184 the 512-row
+training cell still needs, i.e. a third of the remaining gap on the one cell nearest the gate.
 
 ### The extra-MSA stack's 8-wide heads, and why there is no 8-wide core
 
