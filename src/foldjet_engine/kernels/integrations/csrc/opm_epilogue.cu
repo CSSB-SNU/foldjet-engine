@@ -1819,6 +1819,7 @@ __global__ __launch_bounds__(DG_THREADS) void opm_dgrad_kernel(
 }
 #if !defined(MINIWORLD_OPM_FP8)
 #include "opm_dgrad_st2.cuh"
+#include "opm_dgrad_tma.cuh"
 #endif
 }  // namespace
 
@@ -2502,7 +2503,7 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
   if (variant < 0) variant = 0;
   TORCH_CHECK(variant == 0, "the cp.async-staged dgrad is the bf16 build's");
 #else
-  if (variant < 0) variant = 1;  // the staged kernel is bit-identical and faster at every length
+  if (variant < 0) variant = KZ == 384 || KZ == 512 ? 2 : 1;  // TMA chunk loop where it is written, else the staged kernel: the same bits
 #endif
   TORCH_CHECK(ni % DG_BI == 0 && nj % DG_BJ == 0, "the kernel tiles ", DG_BI, "x", DG_BJ, " tokens");
   auto dO = torch::empty({ni * CH, nj * CH}, dz.options());
@@ -2536,6 +2537,25 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
   }
   dim3 grid(nj / DG_BJ, ni / DG_BI);
 #if !defined(MINIWORLD_OPM_FP8)
+  if (variant == 2) {
+    TORCH_CHECK(KZ == 384 || KZ == 512, "the TMA chunk loop is written for d_pair 384 / 512");
+    TORCH_CHECK(bw.is_contiguous(), "bw: contiguous");
+    alignas(64) CUtensorMap w_map{};
+    uint64_t gdim[2] = {(uint64_t)CZ, (uint64_t)NCH};
+    uint64_t gstride[1] = {(uint64_t)CZ * 2};
+    uint32_t bdim[2] = {64, (uint32_t)CHUNK};
+    uint32_t estride[2] = {1, 1};
+    CUresult r = tma_encode()(&w_map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, bw.data_ptr(), gdim, gstride, bdim, estride,
+                              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                              CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled (Wo^T) failed: ", (int)r);
+    cudaFuncSetAttribute(opm_dgrad_tma_kernel<KZ>, cudaFuncAttributeMaxDynamicSharedMemorySize, 227 * 1024);
+    opm_dgrad_tma_kernel<KZ><<<grid, DG_THREADS, dg_tma_smem(KZ), at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()), dbo_part.data_ptr<float>(), (int)ni, (int)nj, (int)after, dO_map, w_map);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {dO, dzp, reduce_partials(dbo_part)};
+  }
   if (variant == 1) {
     opm_dgrad_st2_kernel<<<grid, DG_THREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),

@@ -1,4 +1,4 @@
-"""The cp.async-staged 128-pair OuterProductMean dgrad (csrc/opm_dgrad_st2.cuh) against the shipped kernel: same bits."""
+"""The cp.async-staged and the TMA-loop 128-pair OuterProductMean dgrad (csrc/opm_dgrad_st2.cuh, csrc/opm_dgrad_tma.cuh) against the first kernel: same bits."""
 
 from __future__ import annotations
 
@@ -27,15 +27,28 @@ def _inputs(n, cz):
 @pytest.mark.parametrize(("cm", "cz"), [(128, 384), (256, 512)])
 @pytest.mark.parametrize("n", [64, 128, 192, 256, 320, 384, 448, 512, 640])
 @pytest.mark.parametrize("after", [0, 1])
-def test_staged_dgrad_bit_identical(cm, cz, n, after):
+def test_dgrad_variants_bit_identical(cm, cz, n, after):
     ext = _ext(cm, cz)
     dz, norm, bw = _inputs(n, cz)
     ref = ext.opm_dgrad(dz, norm, bw, n, n, after, 0)
-    new = ext.opm_dgrad(dz, norm, bw, n, n, after, 1)
-    default = ext.opm_dgrad(dz, norm, bw, n, n, after)  # variant -1: the staged kernel in this build
-    for a, b, c in zip(ref, new, default, strict=True):
+    staged = ext.opm_dgrad(dz, norm, bw, n, n, after, 1)
+    # default (-1) is the TMA chunk loop at these widths; repeated, since a ring or mbarrier race would show as a run-to-run difference
+    runs = [ext.opm_dgrad(dz, norm, bw, n, n, after, 2)] + [ext.opm_dgrad(dz, norm, bw, n, n, after) for _ in range(3)]
+    for out in [staged, *runs]:
+        for a, b in zip(ref, out, strict=True):
+            assert torch.equal(a, b)
+
+
+@needs_h100
+def test_other_widths_keep_the_staged_dgrad():
+    ext = _ext(128, 256)
+    dz, norm, bw = _inputs(128, 256)
+    ref = ext.opm_dgrad(dz, norm, bw, 128, 128, 0, 0)
+    default = ext.opm_dgrad(dz, norm, bw, 128, 128, 0)
+    for a, b in zip(ref, default, strict=True):
         assert torch.equal(a, b)
-        assert torch.equal(a, c)
+    with pytest.raises(RuntimeError):
+        ext.opm_dgrad(dz, norm, bw, 128, 128, 0, 2)
 
 
 @needs_h100
