@@ -48,7 +48,9 @@ TMN_DEVI void tma_store_2d(const CUtensorMap* map, const void* src, int c0, int 
                :: "l"(map), "r"(smem_u32(src)), "r"(c0), "r"(c1) : "memory");
 }
 
-template <bool F32, int HTW, bool UP = false>
+// SP: a 64-unit tile read from the 128-unit packing (the token pack's [Wa 128 | Wb 128] rows per 256): its Wa and Wb rows are two 64-row
+// boxes 128 rows apart, so no re-tiled copy of the weights is needed. Same tile in shared memory, same products.
+template <bool F32, int HTW, bool UP = false, bool SP = false>
 __global__ void __launch_bounds__(384, 1)
 gemm_swiglu_sm90(const __grid_constant__ CUtensorMap mA, const __grid_constant__ CUtensorMap mB,
                  const __grid_constant__ CUtensorMap mH, int M, int K, int H) {
@@ -79,7 +81,13 @@ gemm_swiglu_sm90(const __grid_constant__ CUtensorMap mA, const __grid_constant__
         if (it >= NSTAGE) mbar_wait(empty + s, ((it / NSTAGE) - 1) & 1u);
         mbar_arrive_expect_tx(full + s, F_ST);
         tma_load_2d(sm + s * F_ST, &mA, full + s, kb * TBK, m0);
-        tma_load_2d(sm + s * F_ST + F_SA, &mB, full + s, kb * TBK, n0);
+        if constexpr (SP) {
+          const int j = t / MT, r0 = (j >> 1) * 256 + (j & 1) * 64;
+          tma_load_2d(sm + s * F_ST + F_SA, &mB, full + s, kb * TBK, r0);
+          tma_load_2d(sm + s * F_ST + F_SA + 64 * 128, &mB, full + s, kb * TBK, r0 + 128);
+        } else {
+          tma_load_2d(sm + s * F_ST + F_SA, &mB, full + s, kb * TBK, n0);
+        }
       }
     }
     return;
@@ -185,15 +193,15 @@ CUtensorMap map2d(void* p, bool f32, uint64_t rows, uint64_t cols, uint64_t rs, 
                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS, "tensor map encode failed");
   return map;
 }
-template <bool F32, int HTW, bool UP = false>
+template <bool F32, int HTW, bool UP = false, bool SP = false>
 void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, int64_t sms, bool pdl = false) {
   using C = Cfg<F32, HTW, UP>;
   const int64_t M = x.size(0), K = x.size(1), H = h.size(1);
   TORCH_CHECK(M % (RAGGED_M ? 64 : TBM) == 0 && K % C::TBK == 0 && H % C::HT == 0, "shapes: M % 128 (64 with -DRAGGED_M=1), K % (64 bf16 / 32 fp32), H % HT");
-  const auto mA = map2d(x.data_ptr(), F32, M, K, x.stride(0), C::TBK, TBM), mB = map2d(wab.data_ptr(), F32, (UP ? 3 : 2) * H, K, K, C::TBK, C::TBN),
+  const auto mA = map2d(x.data_ptr(), F32, M, K, x.stride(0), C::TBK, TBM), mB = map2d(wab.data_ptr(), F32, (UP ? 3 : 2) * H, K, K, C::TBK, SP ? HTW : C::TBN),
              mH = map2d(h.data_ptr(), F32, M, H, H, F32 ? 32 : 64, 64);
   const int tiles = (int)(((RAGGED_M ? (M + TBM - 1) / TBM : M / TBM)) * (H / C::HT));
-  cudaFuncSetAttribute(gemm_swiglu_sm90<F32, HTW, UP>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM + 1024);
+  cudaFuncSetAttribute(gemm_swiglu_sm90<F32, HTW, UP, SP>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM + 1024);
   // pdl: a programmatic dependent launch (every thread waits on griddepcontrol.wait before touching global memory)
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3((unsigned)std::min<int64_t>(tiles, sms));
@@ -205,7 +213,7 @@ void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, int64_t sms, bo
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
   cfg.numAttrs = pdl ? 1 : 0;
-  const cudaError_t err = cudaLaunchKernelEx(&cfg, gemm_swiglu_sm90<F32, HTW, UP>, mA, mB, mH, (int)M, (int)K, (int)H);
+  const cudaError_t err = cudaLaunchKernelEx(&cfg, gemm_swiglu_sm90<F32, HTW, UP, SP>, mA, mB, mH, (int)M, (int)K, (int)H);
   TORCH_CHECK(err == cudaSuccess, "gemm_swiglu launch: ", cudaGetErrorString(err));
 }
 }  // namespace
@@ -216,7 +224,8 @@ void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, int64_t sms, bo
 // M = 36864 against 380 for cuBLAS + the row pass: the extra stores serialise the epilogue. Not kept.)
 // up: Boltz-2's up-gate transition, h = silu(a) b u: wab [3H, K] packed per 192-row tile [Wa 64 | Wb 64 | Wu 64] (bf16, ht 64).
 // pdl: launched as a programmatic dependent launch of the kernel before it on the stream.
-void gemm_swiglu(torch::Tensor x, torch::Tensor wab, torch::Tensor h, int64_t sms, int64_t ht = 128, bool up = false, bool pdl = false) {
+// pack128: ht 64 (bf16, not up) reading wab in the 128-unit packing [Wa 128 | Wb 128] per 256 rows.
+void gemm_swiglu(torch::Tensor x, torch::Tensor wab, torch::Tensor h, int64_t sms, int64_t ht = 128, bool up = false, bool pdl = false, bool pack128 = false) {
   const auto dt = x.scalar_type();
   TORCH_CHECK((dt == torch::kBFloat16 || dt == torch::kFloat32) && wab.scalar_type() == dt && h.scalar_type() == dt,
               "bf16 or fp32 operands, all alike");
@@ -226,6 +235,11 @@ void gemm_swiglu(torch::Tensor x, torch::Tensor wab, torch::Tensor h, int64_t sm
   TORCH_CHECK(ht == 128 || ht == 64, "ht: 128 or 64: wab packed per 2 ht rows");
   TORCH_CHECK(!up || (ht == 64 && dt == torch::kBFloat16), "up: bf16, ht 64");
   if (up) { run<false, 64, true>(x, wab, h, sms, pdl); return; }
+  if (pack128) {
+    TORCH_CHECK(ht == 64 && dt == torch::kBFloat16 && h.size(1) % 128 == 0, "pack128: bf16, ht 64, H % 128");
+    run<false, 64, false, true>(x, wab, h, sms, pdl);
+    return;
+  }
   if (dt == torch::kFloat32) { if (ht == 64) run<true, 64>(x, wab, h, sms, pdl); else run<true, 128>(x, wab, h, sms, pdl); }
   else if (ht == 64) run<false, 64>(x, wab, h, sms, pdl);
   else run<false, 128>(x, wab, h, sms, pdl);
@@ -233,5 +247,6 @@ void gemm_swiglu(torch::Tensor x, torch::Tensor wab, torch::Tensor h, int64_t sm
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemm_swiglu", &gemm_swiglu, pybind11::arg("x"), pybind11::arg("wab"), pybind11::arg("h"), pybind11::arg("sms"), pybind11::arg("ht") = 128,
-        pybind11::arg("up") = false, pybind11::arg("pdl") = false);
+        pybind11::arg("up") = false, pybind11::arg("pdl") = false,
+        pybind11::arg("pack128") = false);
 }

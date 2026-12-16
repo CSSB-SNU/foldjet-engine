@@ -524,6 +524,20 @@ def _nsm(device) -> int:
     return num_sms(device.index)
 
 
+#: H100 fp32 inference inside a capture: v^T on the chain at the measured calls of ``_h100_vt_main`` (0: always behind the pair pass)
+_H100_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_VT_MAIN", "1") != "0"
+
+
+def _h100_vt_main(L: int, d_pair: int, samples: int) -> bool:
+    """Whether the H100 fp32 step (default block options) issues the v^T GEMM on the chain. On the side stream it queues behind the pair
+    pass, which from L 576 outlasts the chain to the core: the core then waits for the pair pass AND v^T (L 576: pair pass done at 215 us,
+    v^T at 247 us, the chain idle from 139 us). On the chain it runs under the pair pass. Same kernels, same bits. Table (H100 graph replay,
+    Protenix, 5 samples, pair 128, on / off, one process per tree): L 576 0.979, 640 0.975, 704 0.982, 768 0.985, 832 0.987, 896 0.987,
+    960 0.990, 1024 0.995; L 320 1.001 and no win up to L 512, so off there. MiniWorld (per-head q / k norm) is neutral. The blocks with model
+    options keep the side stream (Chai-1, RoseTTAFold3, Boltz-2 lose 1-4 % with it at most lengths); so do fewer than four samples (not measured)."""
+    return _H100_VT_MAIN and d_pair == 128 and samples >= 4 and L >= 576
+
+
 def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=None, variant=None):
     """Hopper port of the B200 token block's fusion and saved-buffer boundaries.
 
@@ -1049,7 +1063,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         else:
             op = _token_swiglu(single.device.index, M)
             ht = _swiglu_ht(M, ws.shape[1], op.nsm, bf16=True)
-            op.ext.gemm_swiglu(xt, wab if ht == 128 else _bf16_wab64(wab), h, op.nsm, ht, False, _PDL)
+            # ht 64 reads the pack's 128-unit tiles as they are (``pack128``): no re-tiled copy of the weights (9.5 us of a replay that repacks)
+            op.ext.gemm_swiglu(xt, wab, h, op.nsm, ht, False, _PDL, ht == 64)
         if f8 and "squeeze" in f8:
             y = _fp8.mm(*_fp8.rows_q8(h), f8w["squeeze"])
         elif sq64 and _sk_squeeze(M, ws.shape[0]):
@@ -1093,6 +1108,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     vt_own = several and shared and 128 < L <= 256 and not vmn
     svt = None
     vt_main = fp32 and sfork is not None and (A * B == 1 or (several and L <= 128 and (shared or not gated))) and _B200_VT_MAIN and not vmn
+    if not b200 and fp32 and sfork is not None and plain and _h100_vt_main(L, pair.shape[-1], A * B):
+        vt_main = True  # v^T after the q | k | g GEMM: beside the pair pass instead of behind it on the side stream
     # (part 9) the pair GEMMs: five-sample L 128 rows (M a multiple of 128), the TF32 rounding of q | k | v fused only where no q / k norm
     # follows (cuBLAS is the faster GEMM alone)
     p32 = vpack.get("p32") if vmn and M % 128 == 0 and D == 768 else None

@@ -269,3 +269,21 @@ a native-64 route (`FOLDJET_ENGINE_TOKEN_NATIVE64`, default 1; 0 = the 128-row r
 - **Tile-width selection for the K = 768 projections (measured, S = 5, us, cuBLAS vs the GEMM agent's `gemm_tf32_sk` with its wave-remainder width pick, A rounded in the kernel):** qkv + bias N 2304: L320 23.8 / 29.7, L448 31.2 / 49.0, L576 40.4 / 57.5, L640 40.7 / 58.6; qkvg N 3072: L320 35.5 / 49.0, L576 47.3 / 72.8; out-projection and the pair-gate GEMM N 768: L320 14.2 / 22.3, L448 14.1 / 23.1, L576 19.8 / 25.8, L640 20.2 / 26.3 (1.2-2.5x slower everywhere; with the native-64 `gemm_tf32_m64` the best width is 1.0-1.38x slower for qkv / qkvg and faster only for the out-projection at L 320-384, 14.2 -> 10.1 us). cuBLAS stays on every projection except the squeeze. SwiGLU m64 (persistent, 64-row tiles, HT = hidden units per warpgroup): rounds x HT of the widths that fit in shared memory, M = 2240 / 2560 / 2880 / 3200: HT 64 256 / 256 / 320 / 320, HT 96 288 / 288 / 288 / 384, HT 128 256 / 256 / 384 / 384 (the work-conserving ideal is 204 / 218 / 262 / 291): the chosen widths are within 10 % of the ideal except M 2240-2560 (HT 48 would give 240, about 6 % of the SwiGLU time, not built: under 1 % of the module); the remainder is the persistent grid's last round, which a K-split cannot fill because the SwiGLU epilogue needs the full K sum.
 - Numerics: not bit-identical to the 128-row route (the 64-wide k loop is the same, but h is rounded RNA before the squeeze and the squeeze order differs
   from cuBLAS); error against the pytorch backend as small as at the 128-multiples (`tests/gpu/test_token_dit_odd64.py`). Judge tokens owed for fp32 H100.
+
+## Length cliffs, second round (2026-12-16)
+
+Per-kernel profiles and stream timelines at L 256..640, five samples. Two causes outside the GEMM tiling were fixed (`cuda:h100_sm90` 10, bits unchanged):
+
+- bf16: the 64-unit SwiGLU tiles were fed a re-tiled copy of the expand weights, a 9.5 us kernel of every replay that repacks, present only at the lengths
+  that pick those tiles (L 320 / 384 / 576 / 640, not 256 / 448 / 512). They now read the pack's 128-unit rows (two 64-row TMA boxes). A capture under
+  `static_weights()` never replayed that copy.
+- fp32: from L 576 the pair pass outlasts the chain to the core and the v^T GEMM was queued behind it on the side stream; it now runs on the chain
+  (`_h100_vt_main`, default options).
+
+Cliffs, base -> new (graph replay, one process per tree, ABBA): Protenix bf16 320 1.036 -> 1.005, 448 1.018 -> 1.035, 576 1.037 -> 1.020; Protenix fp32
+320 1.070 -> 1.070, 448 1.039 -> 1.038, 576 1.054 -> 1.044; RoseTTAFold3 bf16 320 1.048 -> 1.018, 576 1.039 -> 1.021; Chai-1 bf16 320 1.052 -> 1.024.
+
+Still above 1.05: fp32 at L 320 (Protenix 1.070, MiniWorld 1.062, RoseTTAFold3 and Boltz-2 about 1.07), MiniWorld fp32 576 (1.054), Boltz-2 fp32 576 (about 1.08).
+Schedules measured there and not adopted: v^T on the chain at L 320 (1.001), v^T on its own stream, v^T ahead of the q / k row passes (Boltz-2 576 1.08 -> 1.06
+but L 512 +2-3 %), the pair pass issued first, the pair pass issued after the q / k rows (Boltz-2 576 1.07), the pair pass at one CTA per SM (L 512 +5-7 %,
+L 640 +3 %).
