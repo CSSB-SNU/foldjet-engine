@@ -14,6 +14,7 @@ import torch
 
 from ..._compile import device_constant
 from . import sm80_arch as _arch
+from ..._compile import device_constant
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 
 _dir = Path(__file__).parent / "sm80"

@@ -13,6 +13,7 @@ import torch
 
 from ..._compile import device_constant
 from ... import _capture
+from ..._compile import device_constant
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 from ..._sm120_builds import per_arch
 
