@@ -109,6 +109,14 @@ def _pad(length: int) -> int:
     return -(-length // 128) * 128
 
 
+def native64(single: torch.Tensor) -> bool:
+    """The composed path's bf16 inference takes ``single`` [B, L, d] unpadded: an odd multiple of 64 tokens on an RTX 5090."""
+    if not single.is_cuda:
+        return False
+    idx = single.device.index
+    return _sm80().native64(single.shape[1], torch.cuda.current_device() if idx is None else idx)
+
+
 @functools.cache
 def _sm_count(index: int) -> int:
     return torch.cuda.get_device_properties(index).multi_processor_count

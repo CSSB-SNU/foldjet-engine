@@ -357,6 +357,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5** (2026-11-19, 2): inference at D 64 / 128 with in-kernel statistics fills the SM: k3s (50176 B, was 50688: one CTA an SM) and
   k3w BN 64 for D 128 (two 50176 B CTAs) run two an SM, k1t hidden 128 keeps its statistics in registers (32768 B, three an SM); bitwise
   outputs, re-measure only
+- **6** (2026-12-16): inference at the odd multiples of 64: the plane contraction takes the 64 x 64 tile of `contract_tuned.cu`, which divides them (L 576 / 704 were cuBLAS, 32 x 32 WMMA kernels at 576; L 192 / 320 / 448 had tiles with a dead half): length cliff at 576 1.2-1.9 -> <= 1.07
 
 ### `cuda:b200_sm100`
 
@@ -445,6 +446,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5** (2026-11-19, 2): inference at D 64 / 128 with in-kernel statistics fills the SM: k3s (50176 B, was 50688: one CTA an SM) and
   k3w BN 64 for D 128 (two 50176 B CTAs) run two an SM, k1t hidden 128 keeps its statistics in registers (32768 B, three an SM); bitwise
   outputs, re-measure only
+- **6** (2026-12-16): inference at the odd multiples of 64: the plane contraction takes the 64 x 64 tile of `contract_tuned.cu`, which divides them (L 576 / 704 were cuBLAS, 32 x 32 WMMA kernels at 576; L 192 / 320 / 448 had tiles with a dead half): length cliff at 576 1.2-1.9 -> <= 1.07
 
 ### `cuda:b200_sm100`
 
@@ -523,6 +525,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5** (2026-11-19, 2): inference at D 64 / 128 with in-kernel statistics fills the SM: k3s (50176 B, was 50688: one CTA an SM) and
   k3w BN 64 for D 128 (two 50176 B CTAs) run two an SM, k1t hidden 128 keeps its statistics in registers (32768 B, three an SM); bitwise
   outputs, re-measure only
+- **6** (2026-12-16): inference at the odd multiples of 64: the plane contraction takes the 64 x 64 tile of `contract_tuned.cu`, which divides them (L 576 / 704 were cuBLAS, 32 x 32 WMMA kernels at 576; L 192 / 320 / 448 had tiles with a dead half): length cliff at 576 1.2-1.9 -> <= 1.07
 
 ### `cuda:b200_sm100`
 
