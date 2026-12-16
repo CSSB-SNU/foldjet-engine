@@ -1,5 +1,8 @@
 # foldjet-engine
 
+> Latest version and changes: [Releases](https://github.com/CSSB-SNU/foldjet-engine/releases) · [CHANGELOG.md](CHANGELOG.md).
+> To reproduce the FoldJet bioRxiv preprint, use [foldjet-engine 1.0.2](https://github.com/CSSB-SNU/foldjet-engine/releases/tag/foldjet-engine-v1.0.2) with [FoldJet v0.1.0](https://github.com/CSSB-SNU/foldjet/releases/tag/v0.1.0).
+
 GPU kernels for the building blocks of AlphaFold 3-style structure-prediction models: the pair stack (triangle multiplication and
 attention, outer product mean, MSA pair-weighted averaging, transitions, layer norms), the token and atom diffusion transformers of
 several model families, the diffusion sampler's glue, the smooth-lDDT loss, and ProteinMPNN. Each op is a PyTorch module with a
