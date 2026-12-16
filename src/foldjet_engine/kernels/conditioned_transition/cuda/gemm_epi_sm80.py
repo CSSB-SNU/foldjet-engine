@@ -31,6 +31,7 @@ from pathlib import Path
 
 import torch
 
+from foldjet_engine.kernels._compile import device_constant
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 
 _dir = Path(__file__).parent / "sm80"
@@ -59,7 +60,7 @@ def _ext():
     )
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the extension; a failure raises (``_nvcc.KernelBuildError``), never a fallback."""
     try:
