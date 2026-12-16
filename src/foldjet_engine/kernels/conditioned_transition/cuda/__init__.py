@@ -26,6 +26,7 @@ from foldjet_engine.kernels._key_len import kernel_mask
 
 from . import token_dit_fp8 as _fp8
 from . import gemm_tf32 as _gemm_tf32
+from . import gemm_tf32_sk as _gemm_tf32_sk
 
 _dir = Path(__file__).parent
 STAT_W = 128  # kept for the runner's buffer layout (the Triton module's statistics width)
@@ -511,6 +512,12 @@ def _n64_nt(M: int, N: int, nsm: int) -> int:
     against 24.4; cuBLAS wins at M <= 1280 (its smaller tiles keep every SM busy, 14.0 against 14.7) and from M 2240 (our second wave))."""
     tiles = (M // 64) * (N // 192) if N % 192 == 0 else 0
     return 192 if 3 * nsm <= 4 * tiles <= 4 * nsm else 0
+
+
+def _sk_squeeze(M: int, N: int) -> bool:
+    """The squeeze on the 128-row tile (``gemm_tf32_sk``), for a TF32-rounded h: M 2880..4160 at N 768 (H100 graph, K 1536: 27.6 .. 32.4 us against cuBLAS's 30.8 .. 34.8); below, the
+    64-row tile or cuBLAS are faster, above cuBLAS is."""
+    return N == 768 and M % 64 == 0 and 2880 <= M <= 4160
 
 
 def _nsm(device) -> int:
@@ -1047,6 +1054,10 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             op.ext.gemm_swiglu(xt, wab if ht == 128 else _bf16_wab64(wab), h, op.nsm, ht, False, _PDL)
         if f8 and "squeeze" in f8:
             y = _fp8.mm(*_fp8.rows_q8(h), f8w["squeeze"])
+        elif sq64 and _sk_squeeze(M, ws.shape[0]):
+            # h left the native expand rounded to TF32: the 128-row tile (two warpgroups x 64 rows) reads it as it is. Its 192-column tile fills the second wave
+            # that cuBLAS and the 64-row tile pay for (H100 graph, N 768, K 1536: M 2880 27.6 / 30.8 us, 3200 28.1 / 31.9, 3840 31.0 / 36.0)
+            y = _gemm_tf32_sk.mm(h, _gemm_tf32_sk.round_tf32(ws), _nsm(single.device))
         elif sq64 and _n64_nt(M, ws.shape[0], _nsm(single.device)):
             y = _gemm_tf32.mm64(h, _gemm_tf32.round_tf32(ws), _nsm(single.device), _n64_nt(M, ws.shape[0], _nsm(single.device)))
         else:
@@ -1423,6 +1434,7 @@ def prebuild(target, rows):
             GemmSwigluSm90, 0, True
         )  # the ragged-tile build: M a multiple of 64 that is not of 128 (the odd multiples of 64)
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
+        yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
     # the opt-in FP8 route (docs/fp8.md, token_dit_fp8.active: bf16 inference at width 768): its e4m3 rows + expand / SwiGLU build
     if any(
