@@ -45,6 +45,12 @@ def prebuild_sm80(rows):
         yield sm80._glue_ext
         if any(r["module"] == "AttentionPairBias" and r["dtype"] == "float32" for r in rows):
             yield sm80._tf32_rna_ext
+    # the 64-query inference cores of an odd multiple of 64 tokens (RTX 5090 only)
+    if modules & (TOKEN | {"AttentionPairBias"}):
+        from . import sm80
+
+        if sm80._sm120_build():
+            yield sm80._n64_ext
     if modules & ATOM:
         from . import sm80_atom_local, sm80_atom_rows
 

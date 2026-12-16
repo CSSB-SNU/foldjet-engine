@@ -46,6 +46,9 @@ Each entry: `- **N** (date): text`.
   the one-pass kernel with 8-element tiles).
 - **3** (2026-11-13, main merge): the padded L % 128 inference and batched B > 1 paths above on the sm_120a build.
 - **4** (2026-11-19): as cuda:a100_sm80 9 (fp32 GEMMs of the fused update follow the caller's TF32 setting).
+- **6** (2026-12-16): bf16 inference of the composed path (d_pair >= 256, gate_bias, extra_pair_bias) at the odd multiples of 64 runs
+  unpadded: the pair pass at L and 64-query cores (`attn_fwd_n64_sm120.cu`). L 192 / d_pair 384 / S 5: 0.325 -> 0.225 ms, length cliff
+  1.17-1.27 -> <= 1.02.
 
 ### cuda:b200_sm100
 

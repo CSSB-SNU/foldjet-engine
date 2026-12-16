@@ -103,6 +103,38 @@ def _glue_ext():
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _n64_ext():
+    """RTX 5090 only: the gated inference cores with 64-query CTAs (``sm80/attn_fwd_n64_sm120.cu``), for an odd multiple of 64 tokens. Its own
+    extension, so ``_ext`` (and the A100 build of ops.cu) keep their keys."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_n64",
+        sources=[str(_dir / "attn_fwd_n64_sm120.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            "-gencode=arch=compute_80,code=sm_80",
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
+def native64(length: int, index: int) -> bool:
+    """An inference call at ``length`` tokens runs unpadded on :func:`_n64_ext`: an odd multiple of 64 on an RTX 5090."""
+    return length % 128 == 64 and _is_sm120(index)
+
+
+@torch.compiler.assume_constant_result
+def _is_sm120(index: int) -> bool:
+    from foldjet_engine.kernels._sm120 import is_sm120_index
+
+    return is_sm120_index(index)
+
+
 def gate_rows(o: torch.Tensor, g: torch.Tensor, og: torch.Tensor) -> None:
     """``og = sigmoid(g) o`` over [M, d] bf16 / fp32 operands (row strides multiples of 16 bytes; ``g`` may be a column block of a wider tensor)."""
     _glue_ext().gate_rows_cuda(o, g, og)
@@ -568,6 +600,30 @@ def pgate_forward(
     assert head_dim in HEAD_DIMS, head_dim
     sm_scale = 1.0 / math.sqrt(head_dim) if sm_scale is None else sm_scale
     o = torch.empty(samples * length, heads * head_dim, device=q.device, dtype=torch.bfloat16) if out is None else out
+    if length % 128:  # RTX 5090, inference (``native64``): 64-query CTAs, no padding
+        assert kpen is None and native64(length, q.device.index), (length, kpen is None)
+        _n64_ext().attn_fwd(
+            q,
+            k,
+            v,
+            bias,
+            g,
+            o,
+            samples,
+            length,
+            heads,
+            head_dim,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            g.stride(0),
+            o.stride(0),
+            _L2E * sm_scale,
+            _L2E,
+            _MODE_PGATE,
+            _NOKMASK if kmask is None else kmask,
+        )
+        return o
     pen, kps = _penalty(kpen, kps, length)
     rows, nkv, minb = _fwd_schedule(samples)
     bn = 32

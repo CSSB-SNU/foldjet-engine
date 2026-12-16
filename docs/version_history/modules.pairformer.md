@@ -55,6 +55,7 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 - **2** (2026-11-13): their main-merge changes on sm_120a.
 - **3** (2026-11-13): its TriMul sm_120 launch choices.
 - **5** (2026-12-16): its TriMul contraction at the odd multiples of 64 (TriangleMultiplication cuda:5090_sm120 6).
+- **6** (2026-12-16): its AttentionPairBias at the odd multiples of 64 (AttentionPairBias cuda:5090_sm120 6).
 
 ### cuda:b200_sm100
 
