@@ -120,7 +120,8 @@ __device__ __forceinline__ float hround(float x) { return __half2float(__float2h
 }  // namespace
 
 // ORD1: task order query block, head in its group of hg, row group, head group; else query block, head, row group.  DH: channels per head (32, or 16 compact).
-template <bool ORD1, int DH>
+// BTR (16-channel heads): the bias stored [B, H, key, query] (AF3's ending node, as the fused front writes it): a tile is loaded from the transposed position and read through ldmatrix.trans
+template <bool ORD1, int DH, bool BTR = false>
 __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     int N, int H, int S, int B, int ntasks, float scl,   // scl = scale * log2(e)
     int hg,
@@ -229,7 +230,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
           for (int w = 0; w < CW; ++w) {                 // each warpgroup's bias tile (its own query block)
             wait(bem(w, bs), bph ^ 1);
             expect_tx(bfu(w, bs), BT * 2);
-            load_2d(&bmap, sB + (w * NB + bs) * BT * 2, bfu(w, bs), j * T, (b * H + h) * S + (w ? k.qb1 : k.qb0) * T);
+            load_2d(&bmap, sB + (w * NB + bs) * BT * 2, bfu(w, bs), BTR ? (w ? k.qb1 : k.qb0) * T : j * T, (b * H + h) * S + (BTR ? j : (w ? k.qb1 : k.qb0)) * T);
           }
           if (++bs == NB) { bs = 0; bph ^= 1; }
           const int st = pa % NKV, ph = (pa / NKV) & 1;
@@ -273,7 +274,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
   reg_alloc<232>();
   const int w = __shfl_sync(0xffffffffu, wg, 0) - 1, T4 = tid - 128 * wg, wi = T4 >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
-  const uint32_t blane = sB + w * NB * BT * 2 + lrow * 128;
+  const uint32_t blane = sB + w * NB * BT * 2 + (BTR ? (8 * lcol8 + x7) * 128 + (((2 * wi + ((lane >> 3) & 1)) ^ x7) << 4) : lrow * 128);   // this lane's ldmatrix row in a bias tile (BTR: a key row, the chunk of its queries)
   uint32_t sKVw = sKV + w * NKV * STB;                  // the warpgroup's stage ring (kind A tasks: ring 0, shared)
   int ksrc = w;                                          // the ring whose full barriers the warpgroup waits on
   uint64_t kd0 = K16 ? gdesc(sKVw, 16, 256, SW32) : desc_k64(sKVw);
@@ -293,7 +294,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
 #pragma unroll
     for (int i2 = 0; i2 < 4; ++i2) {
       uint32_t r4[4];
-      ldsm_x4(btile + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
+      if constexpr (BTR) ldsm_x4_t(btile + i2 * 16 * 128, r4);   // the transposed 8 x 8 matrices are the same fragments
+      else ldsm_x4(btile + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
 #pragma unroll
       for (int e = 0; e < 4; ++e) sc[r][4 * i2 + e] = r4[e];
     }
@@ -430,8 +432,25 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
     sub(std::integral_constant<int, 2>{}, std::true_type{});
     arrive(qe);
     // ---- epilogue: O_r / l_r -> bf16 -> out (a quad transposes its 4 x 4 words so each lane stores 16 contiguous bytes); LSE; the gate
+    // 16-channel heads: a lane's [O | l] pairs are 4-byte words of the output row (columns 8 i + 2 (lane % 4) + {0, 1}), so the epilogue loads the gate and stores in that
+    // layout, with no quad transpose (loading the 12 gate words earlier in the task measured slower)
+    uint32_t gw16[RW][2][2];
+    auto load_gate16 = [&]() {
+      if (GATE != nullptr) {
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const int n = min(rbw + r, N - 1);
+#pragma unroll
+          for (int half = 0; half < 2; ++half)
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+              gw16[r][half][i] = __ldg(reinterpret_cast<const uint32_t*>(GATE + ((size_t)row0(b, n) + qb * T + 16 * wi + g8 + 8 * half) * ldg + h * DH + 8 * i + 2 * t4));
+        }
+      }
+    };
+    if constexpr (N24) load_gate16();
     uint4 gpre[RW][2];
-    if (GATE != nullptr) {
+    if (!N24 && GATE != nullptr) {
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int n = min(rbw + r, N - 1);
@@ -454,6 +473,23 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_n64d_sm90(
         lp[0] = -hlo(nmr[r][0]) + __log2f(l0);
         lp[8] = -hlo(nmr[r][1]) + __log2f(l1);
       }
+      if constexpr (N24) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          const float inv = half ? inv1 : inv0;
+          const size_t orow = ((size_t)row0(b, n) + q0 + 8 * half) * (H * DH) + h * DH + 2 * t4;
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const uint32_t ow = pack2(o[r][4 * i + 2 * half] * inv, o[r][4 * i + 2 * half + 1] * inv);
+            if (OUT != nullptr) *reinterpret_cast<uint32_t*>(OUT + orow + 8 * i) = ow;
+            if (GATE != nullptr) {
+              const uint32_t gv = gw16[r][half][i];
+              const float2 gg = gate_h16 ? make_float2(hlo(gv), hhi(gv)) : bf2f(gv), oo = bf2f(ow);
+              *reinterpret_cast<uint32_t*>(U + orow + 8 * i) = pack2(oo.x / (1.f + __expf(-gg.x)), oo.y / (1.f + __expf(-gg.y)));
+            }
+          }
+        }
+      } else
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const float inv = half ? inv1 : inv0;
@@ -503,9 +539,10 @@ torch::Tensor& flags_for(const torch::Device& dev) {
 // u = sigmoid(gate) o out when `gate` is given); key_tiles (128-key tiles, int32 [B]) / key_mask (bool [B, S]) as for the base core.
 std::vector<torch::Tensor> triattn_fwd_n64(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor sbias, double scale, bool want_lse,
                                            c10::optional<torch::Tensor> gate, bool want_out,
-                                           c10::optional<torch::Tensor> key_tiles, c10::optional<torch::Tensor> key_mask) {
+                                           c10::optional<torch::Tensor> key_tiles, c10::optional<torch::Tensor> key_mask, bool bias_transposed) {
   TORCH_CHECK(q.is_cuda() && q.dim() == 5 && (q.size(4) == D || q.size(4) == 16), "q [B, N, S, H, 32 | 16]");
   const long dh = q.size(4);
+  TORCH_CHECK(!bias_transposed || dh == 16, "bias_transposed: 16-channel heads");
   const long B = q.size(0), N = q.size(1), S = q.size(2), H = q.size(3);
   TORCH_CHECK(S % T == 0 && S > 0, "S % 64 == 0");
   const long ld = q.stride(2);
@@ -560,15 +597,16 @@ std::vector<torch::Tensor> triattn_fwd_n64(torch::Tensor q, torch::Tensor k, tor
   if (S >= TA_ORDER1_MINS) hg = 1;
   else while (hg > 1 && (H % hg != 0 || (double)hg * S * S * 2 > (double)(TA_BIAS_L2))) --hg;
   const bool ord1 = hg < H;
-  auto run = [&](auto dhc) {
+  auto run = [&](auto dhc, auto btrc) {
     constexpr int DH = decltype(dhc)::value;
+    constexpr bool BT_ = decltype(btrc)::value;
     static bool attr = false;
     if (!attr) {
-      for (auto kk : {triattn_h16_n64d_sm90<false, DH>, triattn_h16_n64d_sm90<true, DH>})
+      for (auto kk : {triattn_h16_n64d_sm90<false, DH, BT_>, triattn_h16_n64d_sm90<true, DH, BT_>})
         C10_CUDA_CHECK(cudaFuncSetAttribute(kk, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
       attr = true;
     }
-    auto kernel = ord1 ? triattn_h16_n64d_sm90<true, DH> : triattn_h16_n64d_sm90<false, DH>;
+    auto kernel = ord1 ? triattn_h16_n64d_sm90<true, DH, BT_> : triattn_h16_n64d_sm90<false, DH, BT_>;
     kernel<<<grid, THREADS, SMEM, stream>>>(
       (int)N, (int)H, (int)S, (int)B, (int)ntasks, (float)(scale * 1.4426950408889634), hg, qm, km, vm, bm,
       store_out ? reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()) : nullptr, want_lse ? lse.data_ptr<float>() : nullptr, flags.data_ptr<int>(),
@@ -576,8 +614,9 @@ std::vector<torch::Tensor> triattn_fwd_n64(torch::Tensor q, torch::Tensor k, tor
       has_gate ? reinterpret_cast<__nv_bfloat16*>(u.data_ptr<at::BFloat16>()) : nullptr, has_gate ? (long)gate->stride(2) : 0L,
       dyn ? sched.data_ptr<int>() : nullptr, kt, km_ptr);
   };
-  if (dh == D) run(std::integral_constant<int, D>{});
-  else run(std::integral_constant<int, 16>{});
+  if (dh == D) run(std::integral_constant<int, D>{}, std::false_type{});
+  else if (bias_transposed) run(std::integral_constant<int, 16>{}, std::true_type{});
+  else run(std::integral_constant<int, 16>{}, std::false_type{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {out, lse, flags, u};
 }
@@ -586,5 +625,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("triattn_fwd_n64", &triattn_fwd_n64, "TriangleAttention core, native 64-granular tiles (any S % 64 == 0)",
         pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("sbias"), pybind11::arg("scale"), pybind11::arg("want_lse"),
         pybind11::arg("gate") = pybind11::none(), pybind11::arg("want_out") = true, pybind11::arg("key_tiles") = pybind11::none(),
-        pybind11::arg("key_mask") = pybind11::none());
+        pybind11::arg("key_mask") = pybind11::none(), pybind11::arg("bias_transposed") = false);
 }
