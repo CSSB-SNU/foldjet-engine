@@ -188,7 +188,6 @@ def _bf16_wab64(wab, up=False):
         (wab.data_ptr(), wab._version, tuple(wab.shape), up),
         lambda: (build(), wab),
         limit=_capture.BLOCK_CACHE_LIMIT,
-        capture_reads_eager=True,
     )[0]
 
 
@@ -222,7 +221,6 @@ def _tf32_wab(wab, ht=128):
         (wab.data_ptr(), wab._version, tuple(wab.shape), ht),
         lambda: (build(), wab),
         limit=_capture.BLOCK_CACHE_LIMIT,
-        capture_reads_eager=True,
     )[0]
 
 
@@ -290,7 +288,7 @@ def _cond_fold_pack(w1, b1, w2, b2):
         return (torch.cat([w1, w2]).contiguous(), w1.float().sum(1), b1.float().contiguous(), b2.float().contiguous(), (w1, b1, w2, b2))
 
     key = tuple((t.data_ptr(), t._version, tuple(t.shape), t.dtype) for t in (w1, b1, w2, b2))
-    return (*_capture.lookup(_COND_FOLD, key, build, limit=_capture.BLOCK_CACHE_LIMIT, capture_reads_eager=True)[:4], key, bool(made))
+    return (*_capture.lookup(_COND_FOLD, key, build, limit=_capture.BLOCK_CACHE_LIMIT)[:4], key, bool(made))
 
 
 #: The folded conditioning GEMMs of a stack, grouped and off the blocks' critical path. A stack's blocks read the SAME conditioning
@@ -673,7 +671,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
 
     if plain and not b200:
         packed, (_, vpack), cond_ready, matrix_ready, late_pack = _capture.lookup(
-            _TOKEN_PACKS, key, prepare, limit=_capture.BLOCK_CACHE_LIMIT, capture_reads_eager=True
+            _TOKEN_PACKS, key, prepare, limit=_capture.BLOCK_CACHE_LIMIT
         )
     else:
         # a block with model options keeps its weight pack across CUDA-graph captures and replays (per weight pointer / version, as the

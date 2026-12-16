@@ -90,7 +90,8 @@ def test_wide_step_fused_aux_bit_identical(switches, d_msa: int, d_pair: int, c:
 def test_native_routing_predicate(switches) -> None:
     PT.NATIVE_ANY_SHAPE = True
     assert PT._training_default_shape(1024, 512) and PT._training_default_shape(384, 768) and PT._training_default_shape(512, 128)
-    assert not PT._training_default_shape(1024, 192) and not PT._training_default_shape(1025, 256) and not PT._training_default_shape(1024, 1152)
+    assert PT._training_default_shape(1024, 192) and PT._training_default_shape(512, 320)
+    assert not PT._training_default_shape(1024, 160) and not PT._training_default_shape(1025, 256) and not PT._training_default_shape(1024, 1152)
     PT.NATIVE_ANY_SHAPE = False
     assert PT._training_default_shape(1024, 384) and not PT._training_default_shape(1024, 512)
     PT.NATIVE_PAIR_ANY_SHAPE = False
@@ -137,3 +138,30 @@ def test_glue3_mask_prefetch_bit_identical(switches, n: int, s: int) -> None:
                 assert torch.equal(x.float(), r.float())
     finally:
         PT.GLUE3_NST, PT.GLUE3_MASK_PF = saved
+
+
+@pytest.mark.skipif(not _H100, reason="H100")
+@pytest.mark.parametrize(("n", "s"), [(192, 64), (320, 66), (576, 64)])
+def test_native_odd64_deterministic_and_close(switches, n: int, s: int) -> None:
+    """The odd multiples of 64 have no 3.0.0 routing to compare against (its kernels take N % 128 == 0): the native step is deterministic and
+    within the engine tolerance of the fp32 PyTorch module, outputs and every gradient."""
+    import copy
+
+    PT.NATIVE_ANY_SHAPE = True
+    m = _module(64, 128, 32, 0.0)
+    ref_m = copy.deepcopy(m).set_backend("pytorch")
+    a = _step(m, s, n, 64, 128)
+    b = _step(m, s, n, 64, 128)
+    for x, y in zip(a, b, strict=True):
+        assert torch.equal(x.float(), y.float())
+    g = torch.Generator(device="cuda").manual_seed(7)  # _step's draws, in fp32
+    x = torch.randn(1, s, n, 64, device="cuda", generator=g).bfloat16().float().requires_grad_()
+    z = torch.randn(1, n, n, 128, device="cuda", generator=g).bfloat16().float().requires_grad_()
+    gy = torch.randn(1, s, n, 64, device="cuda", generator=g).bfloat16().float()
+    params = [q for q in ref_m.parameters() if q.requires_grad]
+    out = ref_m(x, z, torch.ones(1, n, dtype=torch.bool, device="cuda"))
+    want = [out.detach(), *torch.autograd.grad(out, [x, z, *params], gy)]
+    names = ["out", "msa", "pair", *[q for q, p in m.named_parameters() if p.requires_grad]]
+    for name, got, ref in zip(names, a, want, strict=True):
+        den = float(ref.float().abs().max()) or 1.0
+        assert float((got.float() - ref.float()).abs().max()) / den < 2e-2, name
