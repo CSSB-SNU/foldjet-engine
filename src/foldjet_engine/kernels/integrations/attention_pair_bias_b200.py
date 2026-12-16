@@ -216,7 +216,7 @@ def _geometry(leaves):
 
 
 # ------------------------------------------------------------------------------------------------------------ inference
-def _inference_packs(params, leaves, gate_bias: float = 0.0, ln: list | None = None, eager: bool = False):
+def _inference_packs(params, leaves, gate_bias: float = 0.0, ln: list | None = None):
     """``_prep`` with q scaled into exp2 units and Wf in exp2 units, cached per parameter version (the step reads them every
     call; repacking costs a launch). Keyed on the parameters themselves (``params``), not on ``leaves``, their kernel-dtype casts,
     which are fresh tensors per call for fp32 parameters. Scoped to the CUDA-graph capture (``kernels._capture``): a capture packs
@@ -230,7 +230,6 @@ def _inference_packs(params, leaves, gate_bias: float = 0.0, ln: list | None = N
         (gate_bias, *((t.data_ptr(), t._version) for t in params)),
         build,
         limit=_capture.BLOCK_CACHE_LIMIT,
-        capture_reads_eager=eager,
     )[:5]
 
 
@@ -347,14 +346,14 @@ def inference(
     # bias planes (``pair_bias_padded``), so the call costs the unpadded pair read, not a padded copy of the whole pair. L % 64 == 0: no padding
     lq = L if (L % 64 == 0 or not hopper) else -(-L // 128) * 128
     params = leaves
-    leaves = _capture.param_forms("apb_leaves", params, lambda: tuple(_kernel_leaves(params)), capture_reads_eager=hopper)
+    leaves = _capture.param_forms("apb_leaves", params, lambda: tuple(_kernel_leaves(params)))
     lnw, lnb = leaves[0], leaves[1]
     H, _, W, D = _geometry(leaves)
     if torch.cuda.get_device_capability(dev) == (10, 0):
         return _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias, extra, lp)
     with torch.cuda.device(dev):
         # inference only (grad off): a capture reads the eager warm-up's packs
-        wpack, bvec, wf, wop, _ = _inference_packs(params, leaves, gate_bias, eager=True)
+        wpack, bvec, wf, wop, _ = _inference_packs(params, leaves, gate_bias)
         wo = leaves[7] if wop is None else wop
         neg = -math.inf if hopper else NEG
         if lq != L:
@@ -1898,14 +1897,11 @@ def _inference32_packs(params, gate_bias):
         b3 = torch.cat([b4[:W] * qs, b4[W : 2 * W], b4[3 * W :]])
         return w3, b3, w4[2 * W : 3 * W].contiguous(), wop, wf * LOG2E, params
 
-    # inference only (grad off): a capture is served the eager warm-up's packs (``capture_reads_eager``), so a replay re-runs none of the
-    # ~15 pack launches (30 of the 63 us of an L 64 step)
     return _capture.lookup(
         _packs,
         ("f32", gate_bias, *((t.data_ptr(), t._version) for t in params)),
         build,
         limit=_capture.BLOCK_CACHE_LIMIT,
-        capture_reads_eager=True,
     )[:5]
 
 

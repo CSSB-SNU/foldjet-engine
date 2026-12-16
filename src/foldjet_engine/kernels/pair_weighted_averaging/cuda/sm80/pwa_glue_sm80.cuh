@@ -47,7 +47,7 @@ template <int D, int C> struct GlueCfg {
   // warp grids of the two weight-gradient GEMMs: dWo [D x GCH] (m = d), dWg [GCH x D] (m = hc)
   static constexpr int MTO = D / 16, NTO = GCH / 8, WMO = MTO < 4 ? MTO : 4, WNO = NW / WMO, RMO = MTO / WMO, RNO = NTO / WNO;
   static constexpr int MTG = GCH / 16, NTG = D / 8, WMG = MTG < 4 ? MTG : 4, WNG = NW / WMG, RMG = MTG / WMG, RNG = NTG / WNG;
-  static_assert((D == 64 && NW == 8) || ((D == 128 || D == 192) && NW == 4), "d_msa");   // 192: x192_ops.cu
+  static_assert((D == 64 && NW == 8) || (D == 128 && NW == 4), "d_msa");
   static_assert(RNO % 2 == 0 && RNG % 2 == 0 && WMO * WNO == NW && WMG * WNG == NW, "warp grids");
   static_assert(SMEM <= 166912, "sm_80 shared memory");
 };
