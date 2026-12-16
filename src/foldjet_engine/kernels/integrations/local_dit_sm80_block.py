@@ -343,7 +343,7 @@ def _block_fwd(
         if save:
             mod, bias = make_mod(), make_bias()
         else:  # an inference call: both tables depend on one input tensor and the weights only (a sampler's steps share them)
-            wkey = tuple((x.data_ptr(), x._version) for x in weights)
+            wkey = _capture.tensor_ids(weights)
             mod = _hoisted(_HOIST_COND, cond, (wkey, cross), make_mod)
             bias = _hoisted(_HOIST_BIAS, pair, (wkey[_GAMMA], wkey[_WBIAS]), make_bias)
         pre = rows.pre_fwd(s2, mod, pk.w_pre, pk.bq, EPS, save, cross)

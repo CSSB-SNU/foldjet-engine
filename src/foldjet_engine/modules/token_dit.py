@@ -140,7 +140,7 @@ def _packed_linear(att, names: tuple[str, ...], x: torch.Tensor) -> torch.Tensor
         if not torch.is_autocast_enabled(x.device.type) and w.dtype != x.dtype:
             w, b = w.to(x.dtype), None if b is None else b.to(x.dtype)
         return F.linear(x, w, b)
-    key = (names, tuple((p.data_ptr(), p._version, p.dtype) for p in params))
+    key = (names, tuple((*_capture.tensor_id(p), p.dtype) for p in params))
     hit = att.__dict__.get("_anthropic_pack")
     if hit is None or hit[0] != key:
         with torch.no_grad():

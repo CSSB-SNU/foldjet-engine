@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.modules.functional import sigmoid_gate
 from foldjet_engine.modules.norm import LayerNorm, a100, b200, sm120
 from foldjet_engine.modules.primitives import BackendModule, Dropout, Linear, MasterWeights, key_mask, master_autocast, random_input, wide
@@ -269,7 +270,7 @@ class OuterProductMean(BackendModule, MasterWeights):
         return self._anthropic_route(msa, mask, residual)[1]
 
     def _anthropic_key(self) -> tuple:
-        return tuple((p.data_ptr(), p._version, p.dtype) for p in self.parameters())
+        return tuple((*_capture.tensor_id(p), p.dtype) for p in self.parameters())
 
     def _forward_anthropic(self, msa, mask=None, token_asym_id=None, residual=None) -> torch.Tensor:
         if self.dead and residual is not None:  # inference only: a dead instance returns the residual input (as the reference does)
@@ -702,7 +703,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
 
         kit = _anthropic.load("lnl_fused", path=_AF3T_KERNELS)
         H, D = self.n_head, self._widths()[3]
-        key = tuple((p.data_ptr(), p._version, p.dtype) for p in self.parameters())
+        key = tuple((*_capture.tensor_id(p), p.dtype) for p in self.parameters())
         if getattr(self, "_anthropic_af3_key", None) != key:
             with torch.no_grad():
                 C = self.to_bias.weight.shape[1]
@@ -795,7 +796,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     def _anthropic_ns(self, kind: str):
         from types import SimpleNamespace
 
-        key = (kind, *((p.data_ptr(), p._version, p.dtype) for p in self.parameters()))
+        key = (kind, *((*_capture.tensor_id(p), p.dtype) for p in self.parameters()))
         if getattr(self, "_anthropic_ns_key", None) != key:  # the kits cache their weight packs on this object: a new one per parameter set
             H, D = self.n_head, self._widths()[3]
             if kind == "boltz2":

@@ -76,7 +76,7 @@ class _Expand:
         wa, wb = self._tr.expand_a.weight, self._tr.expand_b.weight
         if torch.is_grad_enabled() and (wa.requires_grad or wb.requires_grad):
             return torch.cat([wa, wb])
-        key = (wa.data_ptr(), wa._version, wb.data_ptr(), wb._version, wa.dtype)
+        key = (*_capture.tensor_ids((wa, wb)), wa.dtype)
         if key != self._key:
             self._cat, self._key = torch.cat([wa, wb]), key
         return self._cat

@@ -385,7 +385,7 @@ def _fwd(
         shared = _shared(cond)
         nmod = groups * n if shared else m  # shared: one conditioning per (group, atom), read modulo G N (rows are [A][G][N])
         hoist = not save
-        wkey = (tuple((w.data_ptr(), w._version) for w in weights), parallel_kv, ident, pars, eps) if hoist else None
+        wkey = (_capture.tensor_ids(weights), parallel_kv, ident, pars, eps) if hoist else None
         # the kernels' key bytes / conformer ids at the padded length: made once per call without the hoist, inside the builds with it
         padded_keys = None if hoist else _padded_keys(mask, uid, _n0, n)
 
