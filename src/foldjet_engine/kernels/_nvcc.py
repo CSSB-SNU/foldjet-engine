@@ -440,8 +440,21 @@ PACKAGED_ROOT = Path(__file__).resolve().parents[1] / "_prebuilt"
 
 
 def artifact_roots() -> list[Path]:
-    """Where an artifact is looked up, in order: the packaged prebuilt kernels, then the local cache (where builds go)."""
-    return [PACKAGED_ROOT, engine_jit_root()]
+    """Where an artifact is looked up, in order: the packaged prebuilt kernels, the kernels wheels fetched on first use
+    (``kernels/_kernel_wheels.py``; not for a prebuild worker), then the local cache (where builds go)."""
+    from foldjet_engine.kernels import _kernel_wheels
+
+    return [PACKAGED_ROOT, *([] if _BUILD_ONLY else _kernel_wheels.roots()), engine_jit_root()]
+
+
+def _require_toolchain(name: str) -> None:
+    """Before a compile: when this GPU's prebuilt kernels could not be fetched and there is no nvcc either, say how to get
+    them instead of failing on the missing compiler."""
+    from foldjet_engine.kernels import _kernel_wheels
+
+    problem = _kernel_wheels.problem()
+    if problem is not None and nvcc_path() is None:
+        raise _kernel_wheels.PrebuiltKernelsUnavailable(f"{name}: {problem} (no nvcc was found to compile it here)")
 
 
 def build_log(message: str) -> None:
@@ -644,12 +657,23 @@ def _plan(kind: str, name: str, key: str, rel: Path, graph: Any, call: dict) -> 
 
 
 def _find(rel: Path, marker: str | None = None) -> Path | None:
-    """The first root holding ``rel`` (a directory holding ``marker``, or a file)."""
-    for root in artifact_roots():
-        p = root / rel
-        if (p / marker).is_file() if marker else p.is_file():
-            return p
-    return None
+    """The first root holding ``rel`` (a directory holding ``marker``, or a file). A miss first fetches this GPU's prebuilt
+    kernels if their wheel is absent (once per process; ``kernels/_kernel_wheels.ensure``)."""
+
+    def look() -> Path | None:
+        for root in artifact_roots():
+            p = root / rel
+            if (p / marker).is_file() if marker else p.is_file():
+                return p
+        return None
+
+    hit = look()
+    if hit is None and not _BUILD_ONLY:
+        from foldjet_engine.kernels import _kernel_wheels
+
+        _kernel_wheels.ensure()
+        hit = look()  # also when another thread of this process did the fetch
+    return hit
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -778,6 +802,7 @@ def cubin(
     if hit is not None:
         _KEY_OF[str(hit)] = key
         return hit
+    _require_toolchain(name)
     out = engine_jit_root() / rel
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.with_suffix(".lock").open("w") as lock:
@@ -1000,11 +1025,14 @@ def _real_cutlass(name: str, kwargs: dict) -> dict:
     try:
         real = str(_headers.fetch(_headers.CUTLASS))
     except _headers.HeadersUnavailable as e:
+        from foldjet_engine.kernels import _kernel_wheels
+
+        problem = _kernel_wheels.problem()
         raise CutlassMissing(
             f"{name} compiles CUTLASS {cg.CUTLASS_PINNED} / CuTe headers and is not prebuilt, and the pinned headers could not be "
             f"fetched ({e}). Set CUTLASS_PATH to a CUTLASS v{cg.CUTLASS_PINNED} checkout, `pip install --no-deps "
             f"nvidia-cutlass=={_headers.CUTLASS.version}`, or run `python -m foldjet_engine.kernels._headers fetch cutlass` "
-            "where the network is reachable (see docs/install.md)"
+            "where the network is reachable (see docs/install.md)" + (f". Note: {problem}" if problem else "")
         ) from e
     return {**kwargs, "extra_include_paths": [real if os.path.abspath(p) == str(CUTLASS_STANDIN) else p for p in incs]}
 
@@ -1018,6 +1046,7 @@ def _build_ext(
 
     from foldjet_engine.kernels import _codegraph as cg
 
+    _require_toolchain(name)
     kwargs = _real_cutlass(name, kwargs)
     final = engine_jit_root() / _ext_rel(name, key)
     final.parent.mkdir(parents=True, exist_ok=True)

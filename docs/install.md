@@ -16,7 +16,8 @@ The PyTorch backend of every module (the reference) needs only torch.
 ## Install
 
 ```sh
-pip install foldjet-engine                      # from PyPI
+pip install foldjet-engine                      # from PyPI; the kernels of your GPU are downloaded on first use
+pip install "foldjet-engine[rtx5090]"           # ... or installed with it: h100, a100, rtx5090, b200, or all
 pip install .                                    # from a checkout
 ```
 
@@ -40,15 +41,21 @@ Developers of the repository use the pixi environment in `pyproject.toml` (`pixi
 Every hand-written CUDA artifact is identified by a content key (its sources and the headers they reach, the flags, torch / CUDA /
 Python versions, the CUTLASS / MathDx release; `kernels/_codegraph.py`). An artifact is looked up, in order, in
 
-1. `foldjet_engine/_prebuilt/` -- filled by the `foldjet-engine-kernels-sm90-cu129` (H100), `-sm80-cu129` (A100), `-sm120-cu129`
-   (RTX 5090) and `-sm100-cu129` + `-sm100-cu129-part2` (B200; split in two for PyPI's 100 MiB per-file limit) wheels, which `pip`
-   installs automatically on Linux x86_64 with CPython 3.12 (the versions are pinned to the engine's). They hold the builds for
-   torch 2.13 / CUDA 12.9 (one directory, content-keyed paths: no per-arch subdirectory). Before 1.0.0 these wheels were
-   `miniworld-engine-kernels-*`.
-2. the JIT cache, `$XDG_CACHE_HOME/foldjet_engine_jit` (default `~/.cache/foldjet_engine_jit`; an existing pre-1.0.0 `miniworld_engine_jit` cache keeps being used
+1. `foldjet_engine/_prebuilt/` -- filled by the kernels wheels, when installed: `foldjet-engine-kernels-sm90-cu129` (extra `h100`),
+   `-sm80-cu129` (`a100`), `-sm120-cu129` (`rtx5090`), `-sm100-cu129` + `-sm100-cu129-part2` (`b200`; split in two for PyPI's 100 MiB
+   per-file limit), or all of them with `all`. They hold the builds for CPython 3.12 / torch 2.13 / CUDA 12.9 (one directory,
+   content-keyed paths: no per-arch subdirectory). Before 1.0.0 these wheels were `miniworld-engine-kernels-*`.
+2. the kernels fetched on first use, `$XDG_CACHE_HOME/foldjet_engine_kernels/<version>/<arch>/` (default `~/.cache/...`;
+   `FOLDJET_ENGINE_KERNEL_CACHE` moves it). When an artifact is found nowhere, the wheel of the current GPU is not installed and the
+   platform is the one above, the engine downloads that wheel from PyPI (A100 34 MB, RTX 5090 36 MB, H100 103 MB, B200 106 MB), checks
+   its SHA-256 against the value pinned in `kernels/_kernel_wheels.py` and unpacks it there, once per machine and cache. Another CUDA
+   GPU takes the A100 wheel for the few architecture-independent kernels. `FOLDJET_ENGINE_NO_KERNEL_DOWNLOAD=1` turns this off. A
+   download that is off or fails (no network) prints the extra to install and is not retried in that process; kernels then compile
+   locally if a CUDA toolkit is present, and otherwise the call raises `KernelBuildError` naming the extra.
+3. the JIT cache, `$XDG_CACHE_HOME/foldjet_engine_jit` (default `~/.cache/foldjet_engine_jit`; an existing pre-1.0.0 `miniworld_engine_jit` cache keeps being used
    while the new one does not exist).
 
-A key found in neither is compiled on first use into the JIT cache, under a file lock (one process builds, the others wait). Each build
+A key found in none of them is compiled on first use into the JIT cache, under a file lock (one process builds, the others wait). Each build
 prints one line when it starts and one when it ends (`[foldjet-engine build] ...`); a run that prints nothing reused every artifact.
 A build failure raises `KernelBuildError` (`from foldjet_engine.modules import KernelBuildError`, like `BackendUnsupported`); nothing falls back to another backend silently.
 
@@ -107,7 +114,9 @@ build that needs missing headers then fails with the options above).
 | `CUTLASS_PATH` | CUTLASS checkout for builds (overrides the pinned headers) |
 | `FOLDJET_ENGINE_MATHDX_HOME` / `MATHDX_HOME` / `NVIDIA_MATHDX_HOME` | mathdx root for builds |
 | `FOLDJET_ENGINE_HEADER_CACHE` | where fetched headers are kept |
-| `FOLDJET_ENGINE_NO_DOWNLOAD` | `1`: never download headers |
+| `FOLDJET_ENGINE_KERNEL_CACHE` | where kernels fetched on first use are kept |
+| `FOLDJET_ENGINE_NO_KERNEL_DOWNLOAD` | `1`: never download the prebuilt kernels |
+| `FOLDJET_ENGINE_NO_DOWNLOAD` | `1`: never download anything (headers and prebuilt kernels) |
 | `XDG_CACHE_HOME` | base of the JIT cache (`foldjet_engine_jit`) and the header cache; a cache under the pre-1.0.0 names (`miniworld_engine_jit`, `miniworld_engine_headers`) keeps being used while the new one does not exist |
 | `CUDA_HOME` / `CUDA_PATH` | CUDA toolkit for builds (an `nvcc` in the Python environment's `bin/` is preferred, then this, then `PATH`, then `/usr/local/cuda*`; the one matching `torch.version.cuda` wins) |
 | `FOLDJET_ENGINE_HOST_CXX` | host compiler for nvcc (default: the first `g++` that compiles a CUDA probe) |
@@ -120,9 +129,10 @@ Every other `FOLDJET_ENGINE_*` variable (about 200, mostly per-card kernel route
 - **`CutlassMissing: ... is not prebuilt, and the pinned headers could not be fetched`**: no network on this machine. Use one of the
   offline options above.
 - **`cuBLASDx headers not found`**: as above, for `mathdx`.
-- **Every first call compiles on a supported card**: the prebuilt wheel is absent or does not match. Check `pip show
-  foldjet-engine-kernels-sm90-cu129` (sm80 / sm120 / sm100 + `-part2` likewise; CPython 3.12 only), `torch.__version__` (2.13) and `torch.version.cuda` (12.9).
-  `python -m foldjet_engine.kernels._prebuild --arch sm90a --list` shows `have` / `todo` per artifact.
+- **Every first call compiles on a supported card**: the prebuilt kernels are absent or do not match. Look for a `[foldjet-engine]` line
+  saying why they were not fetched, or install them (`pip install "foldjet-engine[h100]"`; a100 / rtx5090 / b200 likewise). Check
+  `torch.__version__` (2.13), `torch.version.cuda` (12.9) and the Python version (CPython 3.12).
+  `python -m foldjet_engine.kernels._prebuild --arch sm90a --list` shows `have` / `todo` per artifact of the installed wheels.
 - **`nvcc fatal: Unsupported gpu architecture`** or a toolkit mismatch: set `CUDA_HOME` to a toolkit of the same release as
   `torch.version.cuda`.
 - **Host-compiler parse errors in libstdc++ headers** (`__is_array`, `0.0bf16`): GCC 14 with nvcc 12.x; install GCC <= 13 and/or set

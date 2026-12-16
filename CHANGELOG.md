@@ -6,6 +6,9 @@ Detailed notes of every release, including those before 1.0.2, are in [docs/rele
 ## Unreleased
 
 - Kernels for token-length buckets of 64 (H100; RTX 5090 in progress).
+- The prebuilt kernels wheels are extras (`h100`, `a100`, `rtx5090`, `b200`, `all`) instead of dependencies: an install downloads only the
+  kernels of its GPU (34-106 MB instead of 279 MB), on first use when no extra was installed. Offline machines and images: install the extra.
+  `FOLDJET_ENGINE_NO_KERNEL_DOWNLOAD=1` turns the first-use download off.
 
 ## [1.0.4] - 2026-12-16
 

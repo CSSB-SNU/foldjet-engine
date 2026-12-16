@@ -70,9 +70,11 @@ not a stable interface, may change or disappear in any release, and a result mea
 | `FOLDJET_ENGINE_FP8_TRAIN` | — | — | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:6` |
 | `FOLDJET_ENGINE_FP8_TRAIN_DEBUG` | `""` | — | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:191` |
 | `FOLDJET_ENGINE_HEADER_CACHE` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_headers.py:10` |
+| `FOLDJET_ENGINE_KERNEL_CACHE` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_kernel_wheels.py` |
 | `FOLDJET_ENGINE_HOST_CXX` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_nvcc.py:191` |
 | `FOLDJET_ENGINE_MATHDX_HOME` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_headers.py:6` |
 | `FOLDJET_ENGINE_NO_DOWNLOAD` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_headers.py:13` |
+| `FOLDJET_ENGINE_NO_KERNEL_DOWNLOAD` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_kernel_wheels.py` |
 | `FOLDJET_ENGINE_OPM_FP8` | — | — | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:41` |
 | `FOLDJET_ENGINE_OPM_FP8_CHAI_MINS` | `str(1 << 40` | — | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/outer_product_mean/chai.py:297` |
 | `FOLDJET_ENGINE_OPM_FP8_FASTACC` | — | — | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/opm_fp8.py:21` |

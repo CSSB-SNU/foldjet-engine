@@ -33,15 +33,8 @@ dependencies = [
   "pyyaml",         # measure/config.py: measurement configs
   "cuda-bindings",  # kernels/trimul_inproj/cuda: the H100 TriMul driver API (torch 2.13 cu129 already pins it to 12.x: >=12.9.4,<13)
   "ninja",          # torch.utils.cpp_extension: every JIT build of a CUDA kernel (A100, or a Python / torch without prebuilt kernels)
-  # The prebuilt H100 (sm90), A100 (sm80), RTX 5090 (sm120) and B200 (sm100, two wheels) kernels (CUDA 12.9 / torch 2.13 / CPython 3.12), all installed into
-  # foldjet_engine/_prebuilt/ (content-keyed paths; the few arch-independent artifacts, multi-arch fatbins / host-only glue, share a
-  # key and are shipped by both, either copy serves both GPUs); elsewhere a kernel
-  # JIT-builds on first use (needs a CUDA toolkit; the CUTLASS / MathDx headers are fetched by kernels/_headers.py, see docs/install.md).
-  'foldjet-engine-kernels-sm90-cu129==1.0.4; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
-  'foldjet-engine-kernels-sm80-cu129==1.0.4; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
-  'foldjet-engine-kernels-sm120-cu129==1.0.4; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # RTX 5090 (sm_120a), from 2.5.8
-  'foldjet-engine-kernels-sm100-cu129==1.0.4; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # B200 (sm_100a), from 3.0.12; two wheels (PyPI 100 MiB per file)
-  'foldjet-engine-kernels-sm100-cu129-part2==1.0.4; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
+  # The prebuilt CUDA kernels are not dependencies: one wheel per GPU, as extras below, or fetched on first use for the GPU at hand
+  # (kernels/_kernel_wheels.py).
 ]
 
 [project.urls]
@@ -61,6 +54,17 @@ baselines = [
 #   pip install --pre flash-attn-4   (uv: uv pip install --prerelease=allow flash-attn-4)
 flash = ["flash-attn-4"]
 dev = ["ruff==0.16.9", "pyright", "matplotlib"]   # matplotlib: measure/plot.py (benchmarks/)
+# The prebuilt kernels (CUDA 12.9 / torch 2.13 / CPython 3.12), installed into foldjet_engine/_prebuilt/ (content-keyed paths; the few
+# arch-independent artifacts, multi-arch fatbins / host-only glue, share a key and are shipped by each). Without an extra the wheel of
+# the current GPU is downloaded on first use; `all` is for offline machines and images. The pin is kernels/_kernel_wheels.VERSION.
+h100 = ['foldjet-engine-kernels-sm90-cu129==1.0.3; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"']
+a100 = ['foldjet-engine-kernels-sm80-cu129==1.0.3; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"']
+rtx5090 = ['foldjet-engine-kernels-sm120-cu129==1.0.3; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"']
+b200 = [
+  'foldjet-engine-kernels-sm100-cu129==1.0.3; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # two wheels: PyPI's 100 MiB per-file limit
+  'foldjet-engine-kernels-sm100-cu129-part2==1.0.3; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
+]
+all = ["foldjet-engine[h100,a100,rtx5090,b200]"]
 
 [build-system]
 requires = ["setuptools>=77"]  # >=77 for PEP 639 (SPDX `license` + `license-files`)
@@ -183,7 +187,7 @@ extra-index-urls = ["https://download.pytorch.org/whl/cu129"]
 no-build-isolation = ["transformer-engine-torch"]
 
 [tool.pixi.pypi-dependencies]
-foldjet-engine = { path = ".", editable = true, extras = ["baselines", "dev"] }
+foldjet-engine = { path = ".", editable = true, extras = ["baselines", "dev", "all"] }
 transformers = { git = "https://github.com/huggingface/transformers.git", rev = "ef32577f55da19a4989cd7b22e004dc43a4998cb" }   # Anthropic esmfold2 kit (baselines)
 torch = { version = "==2.13.0", index = "https://download.pytorch.org/whl/cu129" }
 transformer-engine = { version = "==2.19.*", extras = ["pytorch", "core-cu12"] }
