@@ -54,6 +54,7 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 - **1** (2026-11-12): the sub-modules' sm_120a builds.
 - **2** (2026-11-13): their main-merge changes on sm_120a.
 - **3** (2026-11-13): its TriMul sm_120 launch choices.
+- **5** (2026-12-16): its TriMul contraction at the odd multiples of 64 (TriangleMultiplication cuda:5090_sm120 6).
 
 ### cuda:b200_sm100
 
