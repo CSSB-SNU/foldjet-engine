@@ -115,6 +115,8 @@ def prebuild(target, rows):
             yield h100_dh.ext_d64_f8  # the opt-in FP8 PV variant (-DTE_F8PV=1, docs/fp8.md; Chai-1 trunk / confidence)
         if needs("triangle_attention_d64_fwd_n64_sm90"):
             yield h100_dh.ext_d64_n64  # the multiples of 64, not of 128
+        if needs("triangle_attention_d64_front_n64_sm90"):
+            yield h100_dh.ext_d64_front_n64  # their LayerNorm + pair bias, pair widths in (128, 512]
         if needs("triangle_attention_d64_fwd_train_sm90"):
             yield h100_dh.ext_d64t
     elif target.arch == "sm100":
