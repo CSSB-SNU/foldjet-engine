@@ -12,6 +12,7 @@ from foldjet_engine.kernels.augmented_attention.cuda import sm80
 from foldjet_engine.kernels.bias_only_dit.cuda import sm80 as bo80
 from foldjet_engine.measure import config as C
 from foldjet_engine.modules import token_dit as T
+from foldjet_engine.modules.attention import AttentionPairBias
 
 pytestmark = [
     pytest.mark.gpu,
@@ -68,3 +69,30 @@ def test_bias_only_masked_keys(length: int) -> None:
         assert m.set_backend("cuda").unsupported(**inp) is None
         out = m(**inp)
     assert _rms(out, ref) <= 2.0 * _rms(torch_bf16, ref) + 1e-3
+
+
+@pytest.mark.parametrize("length", [192, 576])
+@pytest.mark.parametrize("cls", [T.TokenDiTProtenix, T.TokenDiTChai1, AttentionPairBias], ids=lambda c: c.__name__)
+def test_fp32_runs_unpadded(monkeypatch: pytest.MonkeyPatch, cls: typing.Any, length: int) -> None:
+    kw = {"d_pair": 256} if cls is not T.TokenDiTProtenix else {}
+    base: typing.Any = cls(**kw).cuda().float()
+    C.randomize(base, torch.Generator(device="cuda").manual_seed(0))
+    g = torch.Generator(device="cuda").manual_seed(1)
+    inp = base.make_inputs(length=length, samples=2, depth=None, dtype=torch.float32, device="cuda", generator=g)
+    if cls is AttentionPairBias:
+        inp["mask"] = None
+    calls = []
+    real = sm80._tf32_n64_ext
+    monkeypatch.setattr(sm80, "_tf32_n64_ext", lambda rna: (calls.append(1), real(rna))[1])
+    with torch.no_grad():
+        ref = base.set_backend("pytorch")(**inp)
+        m = base.set_backend("cuda").eval()
+        assert m.unsupported(**inp) is None
+        new = m(**inp)
+        n = len(calls)
+        assert n >= 1, "the unpadded core"
+        monkeypatch.setattr(sm80, "native64", lambda *a: False)
+        old = m(**inp)
+        assert len(calls) == n
+    assert new.shape == ref.shape and bool(torch.isfinite(new).all())
+    assert _rms(new, ref) <= 1.2 * _rms(old, ref) + 1e-4

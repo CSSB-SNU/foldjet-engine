@@ -56,6 +56,7 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 - **3** (2026-11-13): its TriMul sm_120 launch choices.
 - **5** (2026-12-16): its TriMul contraction at the odd multiples of 64 (TriangleMultiplication cuda:5090_sm120 6).
 - **6** (2026-12-16): its AttentionPairBias at the odd multiples of 64 (AttentionPairBias cuda:5090_sm120 6).
+- **7** (2026-12-16): its AttentionPairBias in fp32 at the odd multiples of 64 (AttentionPairBias cuda:5090_sm120 7).
 
 ### cuda:b200_sm100
 

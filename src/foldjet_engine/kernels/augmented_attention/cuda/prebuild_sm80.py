@@ -51,6 +51,13 @@ def prebuild_sm80(rows):
 
         if sm80._sm120_build():
             yield sm80._n64_ext
+            if any(r["dtype"] == "float32" and r["module"] in TOKEN | {"AttentionPairBias", "TokenDiTChai1", "TokenDiTRoseTTAFold3"} for r in rows):
+                import functools
+
+                if any(r["dtype"] == "float32" and r["module"] != "AttentionPairBias" for r in rows):
+                    yield functools.partial(sm80._tf32_n64_ext, False)
+                if any(r["dtype"] == "float32" and r["module"] == "AttentionPairBias" for r in rows):
+                    yield functools.partial(sm80._tf32_n64_ext, True)
     if modules & ATOM:
         from . import sm80_atom_local, sm80_atom_rows
 

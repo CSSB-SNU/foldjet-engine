@@ -1132,6 +1132,27 @@ def _tf32_rna_ext():
     )
 
 
+@functools.lru_cache(maxsize=2)
+def _tf32_n64_ext(rna: bool):
+    """RTX 5090 only: the TF32 inference core with 64-query CTAs (``sm80/attn_fwd_tf32_n64_sm120.cu``), for an odd multiple of 64 tokens;
+    ``rna`` as ``_tf32_rna_ext``. Its own extensions, so the builds of ops_tf32.cu keep their keys."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_tf32_n64" + ("_rna" if rna else ""),
+        sources=[str(_dir / "attn_fwd_tf32_n64_sm120.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            *(["-DAA80_TF32_RNA"] if rna else []),
+            "-gencode=arch=compute_80,code=sm_80",
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
 def supported_tf32(dtype: torch.dtype, length: int, d: int, heads: int, index: int) -> bool:
     """The TF32 kernels' requirements: sm_80, fp32 operands, head dim 32 or 48, L a multiple of 128."""
     return dtype is torch.float32 and d % heads == 0 and d // heads in TF32_MODULE_HEAD_DIMS and length % 128 == 0 and _is_ampere(index)
@@ -1177,6 +1198,31 @@ def tf32_forward(
     )
     if gate is None:
         lse = torch.empty(samples, heads, length, device=dev, dtype=torch.float32) if lse is None else lse
+    if length % 128:  # RTX 5090, inference (``native64``): 64-query CTAs, no padding
+        assert kpen is None and native64(length, dev.index), (length, kpen is None)
+        scl, bscl = (1.0, 1.0) if prescaled else (_L2E * sm_scale, _L2E)
+        _tf32_n64_ext(rna).attn_fwd(
+            q,
+            k,
+            v,
+            bias,
+            _NOPEN if gate is None else gate,
+            o,
+            _NOPEN if gate is not None else lse,
+            samples,
+            length,
+            heads,
+            head_dim,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            0 if gate is None else gate.stride(0),
+            o.stride(0),
+            scl,
+            bscl,
+            _NOKMASK if kmask is None else kmask,
+        )
+        return o, (None if gate is not None else lse)
     pen, kps = _penalty(kpen, kps, length)
     scl, bscl = (1.0, 1.0) if prescaled else (_L2E * sm_scale, _L2E)
     args = (

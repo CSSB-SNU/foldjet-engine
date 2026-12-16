@@ -32,6 +32,9 @@ to TokenDiTProtenix and the classes deriving from it.
   kernel there): 64-query attention cores (attn_fwd_n64_sm120.cu, pv_gate_n64_sm120.cu) and, in the bias-only block, measured gemm120
   tiles for 5 samples of those lengths. Multiples of 128 take the same kernels as before.
 
+- **(Protenix 7, MiniWorld 7, Boltz2 7, RoseTTAFold3 6, Chai1 8)** (2026-12-16): the same for fp32 inference (the TF32 core with 64-query
+  CTAs, attn_fwd_tf32_n64_sm120.cu).
+
 ### triton:a100_sm80 / triton:h100_sm90
 - **2** (2026-11-11): the Triton attention core returns its bias gradient head-major on the A100 / H100 (every subclass).
 

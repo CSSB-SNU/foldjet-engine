@@ -49,6 +49,8 @@ Each entry: `- **N** (date): text`.
 - **6** (2026-12-16): bf16 inference of the composed path (d_pair >= 256, gate_bias, extra_pair_bias) at the odd multiples of 64 runs
   unpadded: the pair pass at L and 64-query cores (`attn_fwd_n64_sm120.cu`). L 192 / d_pair 384 / S 5: 0.325 -> 0.225 ms, length cliff
   1.17-1.27 -> <= 1.02.
+- **7** (2026-12-16): the same for fp32 inference (the TF32 core with 64-query CTAs, `attn_fwd_tf32_n64_sm120.cu`); length cliff
+  1.02-1.16 -> <= 1.01.
 
 ### cuda:b200_sm100
 

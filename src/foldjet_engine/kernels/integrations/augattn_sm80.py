@@ -68,8 +68,8 @@ def _sm80():
 
 def _rows_len(x: torch.Tensor, length: int, heads: int, dp: int, mask_kind: int, save: bool) -> int:
     """Tokens per sample the call's kernels run at: the next multiple of 128, or ``length`` itself where the core takes an odd multiple of 64 as it
-    is (RTX 5090, bf16 inference without per-sample key penalties)."""
-    if save or x.dtype is not BF or mask_kind == 2 or _kind(dp, heads, BF) != "generic" or length % 128 != 64:
+    is (RTX 5090 inference without per-sample key penalties)."""
+    if save or mask_kind == 2 or _kind(dp, heads, x.dtype) != "generic" or length % 128 != 64:
         return _pad(length)
     idx = x.device.index
     return length if _sm80().native64(length, torch.cuda.current_device() if idx is None else idx) else _pad(length)
