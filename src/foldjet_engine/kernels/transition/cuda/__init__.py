@@ -246,6 +246,14 @@ def prebuild(target, rows):
 
         for d, n in sorted(k for k, v in shapes.items() if f32(*k, v)):
             yield ft.partial(fused_wide_sm90a._f32_ext, d, n)
+        # the D256 forward on 96-row tiles (bf16 and fp32 in one build per n), where a row count of the plan takes it
+        for (d, n), v in sorted(shapes.items()):
+            if d == 256 and n in fused_wide_sm90a.NS[256] and any(
+                mode == "eval" and fused_wide_sm90a.rt96_applies(256, m, target.sms) and (dt != "float32" or f32(d, n, {(dt, mode): c}))
+                for (dt, mode), c in v.items()
+                for m in c
+            ):
+                yield ft.partial(fused_wide_sm90a._rt96_ext, n)
         # fp32 with TF32 off (every float32 row): the IEEE fp32 chain (kernels/ieee_f32), the sm_80 sources built for sm_90a
         if any(dt == "float32" for v in shapes.values() for (dt, _m) in v):
             from foldjet_engine.kernels import ieee_f32

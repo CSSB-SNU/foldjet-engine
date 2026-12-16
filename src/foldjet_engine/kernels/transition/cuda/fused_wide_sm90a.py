@@ -204,6 +204,49 @@ def native64_applies(d: int, rows: int) -> bool:
     return NATIVE64_D256 is True or rows % ROWS != 0
 
 
+#: D256 forward on 96-row tiles (d256_rt.cu: transposed products, bf16 and fp32, inference only: training keeps the 128-row kernels). None: only where the
+#: 128-row tiles leave a part-filled last wave that 96-row tiles fill; True: at every whole number of 96-row tiles; False: never. Tests and
+#: benches flip this to compare both routes in one process.
+RT96_D256: bool | None = None
+#: Time of a wave of 96-row tiles per row against a wave of 128-row tiles (H100: 0.83-0.87 of their throughput), with the margin a switch needs.
+_RT96_COST = 1.18
+
+
+def rt96_applies(d: int, rows: int, sms: int) -> bool:
+    if RT96_D256 is False or d != 256 or rows % 96 or rows % ROWS:
+        return False
+    if RT96_D256 is True:
+        return True
+    return -(-(rows // 96) // sms) * 96 * _RT96_COST < -(-(rows // 128) // sms) * 128
+
+
+@functools.lru_cache(maxsize=4)
+def _rt96_ext(n: int):
+    ensure_cuda_home()
+    return load_extension(
+        name=f"transition_wide_sm90a_d256_rt96_n{n}_v2",
+        sources=[str(_dir / "d256_rt.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            *gencodes("90a"),
+            f"-I{_dir.parent / 'anthropic_v5'}",
+            f"-I{_dir}",
+            f"-I{_dir / 'kernels'}",
+            f"-DWIDE_N={n}",
+            "--expt-relaxed-constexpr",
+            "-U__CUDA_NO_HALF_CONVERSIONS__",
+            "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+        ],
+        extra_cflags=["-std=c++17"],
+        verbose=False,
+    )
+
+
 def _t64_sources(onecta: bool = False) -> list[str]:
     """Sources of the D256 build with the native 64-row inference forward: bind_d256_t64.cu replaces bind.cu, d256_t64.cu joins."""
     return [str(_dir / "bind_d256_t64.cu"), *(str(_dir / s) for s in (*_SOURCES[256], *(("d256_t64.cu",) if onecta else ())))]
@@ -378,6 +421,10 @@ def _fwd_launch(
         if save:
             return out, xn, rstd, c1, h
         return out, x.new_empty((1, 768)), rstd.new_empty((1,)), c1.new_empty((1,)), h
+    if not save and x.shape[-1] == 256 and rt96_applies(256, x.shape[0], num_sms(x.device)):
+        out = _rt96_ext(n).fwd(x, gamma, beta, wa, wb, ws, x.new_empty((1,)), float(eps), num_sms(x.device))
+        f32 = dict(dtype=torch.float32, device=x.device)
+        return out, x.new_empty((1, 1)), torch.empty((1,), **f32), torch.empty((1,), **f32), x.new_empty((1, 1))
     ext = _ext_for(x, n=n)
     variant = _d64_variant(x.shape[0], num_sms(x.device)) if x.shape[-1] == 64 and not save else 0
     if variant:
@@ -708,7 +755,7 @@ _F32_REVISION = "v3"
 def _f32_ext(width: int, n: int):
     ensure_cuda_home()
     return load_extension(
-        name=f"transition_f32io_sm90a_d{width}_n{n}_{_F32_REVISION}",
+        name=f"transition_f32io_sm90a_d{width}_n{n}_{'v6' if width == 512 else _F32_REVISION}",  # v6: the D 512 inference expand takes a hidden split
         sources=[str(_dir / "f32io.cu")],
         extra_cuda_cflags=[
             *host_flags(),
@@ -825,11 +872,16 @@ def _f32_launch(
     if _is_fake(x, wa16):
         return _f32_launch_fake(x, gamma, beta, wa16, wb16, wst16, sc, eps, variant, save)
     d = x.shape[1]
+    if not save and d == 256 and rt96_applies(256, x.shape[0], num_sms(x.device)):
+        out = _rt96_ext(wa16.shape[0] // d).fwd(x, gamma, beta, wa16, wb16, _f32_ws16(wst16), sc, float(eps), num_sms(x.device))
+        f32 = dict(dtype=torch.float32, device=x.device)
+        return out, torch.empty((1, 1), **f32), torch.empty((1,), **f32), torch.empty((1,), **f32)
     ext = _f32_ext(d, wa16.shape[0] // d)
     if d == 512:
         from . import fused_generic_sm90a
 
-        h16, xn, rstd, c1 = ext.expand(x, gamma, beta, wa16, wb16, sc, float(eps), bool(save), num_sms(x.device))
+        sms = num_sms(x.device)
+        h16, xn, rstd, c1 = ext.expand(x, gamma, beta, wa16, wb16, sc, float(eps), bool(save), sms, 1 if save else _f32_expand_split(x.shape[0], sms))
         out = fused_generic_sm90a._ext().squeeze_res_h16(h16, _f32_ws16(wst16), x, sc[3:4])
         return out, xn, rstd, c1
     if save:
@@ -837,6 +889,19 @@ def _f32_launch(
     out = ext.fwd(x, gamma, beta, wa16, wb16, wst16, sc, float(eps), int(variant), num_sms(x.device))
     f32 = dict(dtype=torch.float32, device=x.device)
     return out, torch.empty((1, 1), **f32), torch.empty((1,), **f32), torch.empty((1,), **f32)
+
+
+#: Hidden slices per 128-row block of the D 512 fp32 inference expand (training keeps whole blocks), with the measured price of the extra LayerNorm passes (H100).
+F32_EXPAND_SPLITS = ((2, 1.07), (4, 1.2))
+
+
+def _f32_expand_split(rows: int, sms: int) -> int:
+    """The expand's work unit: a whole 128-row block, or one of 2 / 4 equal hidden slices of it where that shortens the longest CTA by more
+    than 7 %. 192^2 rows: 288 blocks are 3 waves of whole blocks and 2.5 of halves."""
+    blocks = -(-rows // 128)
+    whole = -(-blocks // sms)
+    cost, s = min((-(-blocks * k // sms) / k * price, k) for k, price in F32_EXPAND_SPLITS)
+    return s if cost < 0.93 * whole else 1
 
 
 def _f32_ws16(wst16: torch.Tensor) -> torch.Tensor:
