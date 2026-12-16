@@ -57,19 +57,8 @@ def prebuild(target, rows):
                 yield h100_t64._core_h16
                 yield h100_t64.core_n64d  # the native-64 fp16 core of the odd 64-multiples (h100_t64.fwd_odd)
                 yield h100_t64.core_n64q  # its build without single-block tasks (h100_t64.N64Q_L)
-            if needs("triangle_attention_fwd_t64_sm90"):
-                yield h100_t64._core_bf16
-                yield h100_t64._core_native
-            if needs(
-                "triangle_attention_front_t64_sm90",
-                "triangle_attention_tail_t64_sm90",
-                "triangle_attention_gate_bwd_t64_sm90",
-                "triangle_attention_head_bwd_t64_sm90",
-                "triangle_attention_wgrad_t64_sm90",
-            ):
+            if needs("triangle_attention_front_t64_sm90", "triangle_attention_tail_t64_sm90"):
                 yield h100_t64._front_tail
-            if needs("triangle_attention_bwd_t64_sm90"):
-                yield h100_t64._bwd
             if needs("triangle_attention_generic_front_bias_t64_sm90"):
                 yield h100_t64._glue
             if needs("triangle_attention_front_fused_t64_sm90"):

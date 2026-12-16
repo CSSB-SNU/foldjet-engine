@@ -1,6 +1,6 @@
 """H100 TriangleAttention at lengths that are multiples of 64 but not of 128 (the odd 64-multiples 64 / 192 / 320 / ...): the loaders of the
-tail-tile copies of the H100 kernels (``h100_sources/*_t64_sm90.cu``).  A call at a multiple of 128 never reaches them (the original kernels
-serve it, unchanged); a tail kernel at a multiple of 128 computes the same as the original.
+tail-tile copies of the H100 kernels (``h100_sources/*_t64_sm90.cu``).  Inference only: training runs at multiples of 128 (a call at another
+length is padded to the next one).  A call at a multiple of 128 never reaches them (the original kernels serve it, unchanged); a tail kernel at a multiple of 128 computes the same as the original.
 
 The tail convention: a pair of length L (a multiple of 64) is NOT padded.  Tiles are 128 wide; the last tile of a row of L is half full.  The
 tail tile's out-of-range rows read the next rows of the tensor (or TMA zero fill past its end) and are never stored; the out-of-range keys of
@@ -28,26 +28,11 @@ _SRC = Path(__file__).with_name("h100_sources")
 
 
 def odd64(length: int) -> bool:
-    """A length served by the 64-granular kernels: by default a multiple of 64 that is not a multiple of 128; with FJE_T64_ALL=1 every multiple of 64
+    """A length served (inference only) by the 64-granular kernels: by default a multiple of 64 that is not a multiple of 128; with FJE_T64_ALL=1 every multiple of 64
     (the all-64 route: the 128-multiples take the t64 front / tail / core kernels too)."""
     if os.environ.get("FJE_T64_ALL") == "1":
         return length > 0 and length % 64 == 0
     return length > 0 and length % 64 == 0 and length % 128 != 0
-
-
-# Per-length route table (measured ladders, d128 and d64, H100): the lengths where the native-64 kernel beats the tail-merged t64 kernel of the same part.
-# Everything else (every 128-multiple, odd lengths not listed, lengths past the ladder) keeps the old kernel.  FJE_T64_FWD / FJE_T64_KV = native / old force a route.
-_NATIVE_FWD = frozenset({64, 192, 320, 448, 576})   # the 64-key-step native core (every tile 64 x 64); the 128-key-step variant (a half-empty last tile at odd counts) is env-only
-_NATIVE_KV = frozenset({192, 320, 448})
-
-
-def native(piece: str, length: int | None = None) -> bool:
-    """Whether PIECE (FWD, KV) of the 64-granular route runs its native-64 kernel at LENGTH (env force, else the table)."""
-    v = os.environ.get(f"FJE_T64_{piece}")
-    if v in ("native", "old"):
-        return v == "native"
-    table = {"FWD": _NATIVE_FWD, "KV": _NATIVE_KV}[piece]
-    return length in table
 
 
 def padded_cols(length: int) -> int:
@@ -145,128 +130,6 @@ def _glue():
 
 def front_bias(qkvb, mask, B, L, H, bias_col, scale, pad=True):
     return _glue().front_bias(qkvb, mask, B, L, H, bias_col, scale, pad)
-
-
-@functools.lru_cache(maxsize=None)
-def _core_native(defs: tuple[str, ...] = ()):
-    """The native-64 bf16 training forward core (``triattn_n64_sm90.cu``): every tile 64 queries x 64 keys, no tail; sbias [B, H, S, Sp]."""
-    ensure_cuda_home()
-    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
-    return load_extension(
-        name=f"triattn_h100_core_n64{tag}_v1",
-        sources=[str(_SRC / "triattn_n64_sm90.cu")],
-        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
-        verbose=True,
-    )
-
-
-@functools.lru_cache(maxsize=None)
-def _core_n64d(defs: tuple[str, ...] = ()):
-    """The pair-kind native-64 forward (``triattn_n64d_sm90.cu``): both warpgroups share one K / V ring; every tile 64 x 64, no dead half."""
-    ensure_cuda_home()
-    return load_extension(
-        name=f"triattn_h100_core_n64p{''.join('_' + d.replace('=', '').lower() for d in defs)}_v1",
-        sources=[str(_SRC / "triattn_n64d_sm90.cu")],
-        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
-        verbose=True,
-    )
-
-
-def _core_native128():
-    """The native-64 forward with 128-key steps (a 64-key last step when the 64-tile count is odd)."""
-    return _core_native(("N64_BN=128",))
-
-
-def core_fwd(length: int | None = None):
-    if not native("FWD", length):
-        return _core_bf16()
-    return {"n64d": _core_n64d, "n128": _core_native128}.get(os.environ.get("FJE_T64_FWDCORE", ""), _core_native)()
-
-
-@functools.lru_cache(maxsize=None)
-def _core_bf16(defs: tuple[str, ...] = ()):
-    defs = (*defs, *_skipdefs())
-    """The bf16 training forward core for any S % 64 == 0 (``triattn_t64_sm90.cu``); sbias [B, H, S, Sp]."""
-    ensure_cuda_home()
-    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
-    return load_extension(
-        name=f"triattn_h100_core_t64{tag}_v1",
-        sources=[str(_SRC / "triattn_t64_sm90.cu")],
-        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
-        verbose=True,
-    )
-
-
-@functools.lru_cache(maxsize=None)
-def _bwd(defs: tuple[str, ...] = ()):
-    """The core backward kernels for any S % 64 == 0 (``triattn_bwd_t64_sm90.cu``): delta, key side, query side; sbias [B, H, S, Sp]."""
-    ensure_cuda_home()
-    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
-    return load_extension(
-        name=f"triattn_h100_bwd_t64{tag}_v1",
-        sources=[str(_SRC / "triattn_bwd_t64_sm90.cu")],
-        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
-        verbose=True,
-    )
-
-
-def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=True, trans=False):
-    """``h100_sm90.train_forward`` (d_pair 128, 4 heads x 32) for any L % 64 == 0, nothing padded -> (out, (q, k, v, g, sbias, o, lse));
-    sbias is [B, 4, L, Lp] (the columns past L -inf)."""
-    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
-
-    B, L, _, C = pair.shape
-    D = hs.D
-    x = pair.contiguous().view(-1, C)
-    m = _front_tail()
-    w4, wb16, wo16 = hs._pack_params(wq, wk, wv, wg, wb, wo)
-    lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
-    empty = torch.empty(0, device=pair.device)
-    q, k, v, g, sbias = m.tri_front(
-        x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True
-    )
-    shp = (B, L, L, hs.H, D)
-    o, lse, _, _ = core_fwd(L).triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
-    drop = drop if drop is not None else empty.bfloat16()
-    out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
-    return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
-
-
-def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False):
-    """``h100_sm90.train_backward`` for any L % 64 == 0 (the saved tensors are ``train_forward``'s here)."""
-    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
-
-    q, k, v, g, sbias, o, lse = saved
-    B, L, _, C = pair.shape
-    D = hs.D
-    x = pair.contiguous().view(-1, C)
-    m, bw = _front_tail(), _bwd()
-    w4, _, wo16 = hs._pack_params(wq, wk, wv, wg, wb, wo)
-    lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
-    empty = torch.empty(0, device=pair.device)
-    drop = drop if drop is not None else empty.bfloat16()
-    dbias = torch.zeros(B, hs.H, L, L, device=x.device, dtype=torch.float32)
-    dy = dy.contiguous().view(-1, C)
-    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
-    shp = (B, L, L, hs.H, D)
-    q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
-    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, None, None, native("KV", L))
-    dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
-    dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
-    m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
-    fp32 = wq.dtype == torch.float32 or lnw.dtype == torch.float32
-    dwq, dwk, dwv, dwg, dgamma, dbeta, dwb, dwo = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
-    return (
-        dpair.view(B, L, L, C),
-        dgamma.to(lnw.dtype),
-        dbeta.to(lnb.dtype),
-        dwq.to(wq.dtype),
-        dwk.to(wk.dtype),
-        dwv.to(wv.dtype),
-        dwg.to(wg.dtype),
-        dwb.to(wb.dtype),
-        dwo.to(wo.dtype),
-    )
 
 
 @functools.lru_cache(maxsize=None)

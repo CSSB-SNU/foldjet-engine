@@ -1,10 +1,8 @@
-"""TriMul at the odd 64-multiple token lengths (64, 192, 320, 448, 576, 704 ...): the H100 CUDA path serves every width in training
-(forward + backward, row dropout) and in inference (one direction, both directions, B samples) without padding to the next 128.
+"""TriMul inference at the odd 64-multiple token lengths (64, 192, 320, 448, 576, 704 ...): the H100 CUDA path serves every width (one
+direction, both directions, B samples) without padding to the next 128. Training takes 128-token buckets and refuses these lengths.
 
-Accuracy is the engine's own measure (``measure.accuracy``: every output and gradient against the fp64 gold, the light against the
-PyTorch backend's error); the dropout path (which the measure switches off) is checked against the PyTorch backend on the same
-random draw."""
-
+Accuracy is the engine's own measure (``measure.accuracy``: every output against the fp64 gold, the light against the PyTorch backend's
+error)."""
 import copy
 import dataclasses
 
@@ -67,10 +65,9 @@ _CASES = [(m, k, 192) for m, k in _CELLS] + [(*_CELLS[i], n) for n, i in _ENDS]
 
 @needs_h100
 @pytest.mark.parametrize("module,kwargs,length", _CASES, ids=lambda v: v if isinstance(v, (str, int)) else ",".join(f"{k}={x}" for k, x in v.items()))
-@pytest.mark.parametrize("mode", ["eval", "train"])
-def test_served_and_accurate_against_fp64(module, kwargs, mode, length):
+def test_served_and_accurate_against_fp64(module, kwargs, length):
     try:
-        case = _case(module, mode, length, **kwargs)
+        case = _case(module, "eval", length, **kwargs)
     except LookupError:
         pytest.skip("no requirement row for this cell")
     rec = _lights(case)
@@ -106,36 +103,8 @@ def test_inference_batched_samples_equal_one_sample_calls(d, bidirectional, leng
 
 
 @needs_h100
-@pytest.mark.parametrize("length", [192, 448])
-@pytest.mark.parametrize("d,bidirectional,outgoing", [(64, True, True), (128, False, True), (256, True, True), (384, False, False), (512, False, True)])
-def test_training_with_row_dropout_matches_pytorch_on_the_same_draw(d, bidirectional, outgoing, length):
-    """Output and input gradient with a live row dropout (the measure switches it off) agree with the PyTorch backend's on the same
-    random draw to the bf16 level of the two paths' difference at the neighbouring 128-multiple."""
-    errors = {}
-    for n in (length, 128 * (length // 128 + 1)):
-        ref, g = _module(d, bidirectional, outgoing, 2)
-        pair = torch.randn(1, n, n, d, device="cuda", generator=g).bfloat16()
-        mask = torch.rand(1, n, device="cuda", generator=g) > 0.05
-        dy = torch.randn(1, n, n, d, device="cuda", generator=g).bfloat16()
-        res = {}
-        for backend in ("pytorch", "cuda"):
-            m = copy.deepcopy(ref).set_backend(backend).train()
-            x = pair.clone().requires_grad_()
-            torch.manual_seed(7)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                if backend == "cuda":
-                    assert m.unsupported(x, mask) is None
-                y = m(x, mask)
-            y.backward(dy)
-            res[backend] = (y.detach().float(), x.grad.float())
-        errors[n] = [((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item() for a, b in zip(res["cuda"], res["pytorch"], strict=True)]
-    odd, even = errors[length], errors[128 * (length // 128 + 1)]
-    assert all(o <= 2.0 * e + 1e-2 for o, e in zip(odd, even, strict=True)), (odd, even)
-
-
-@needs_h100
-def test_length_granule_is_64_for_the_port_and_the_native_paths():
+def test_length_granules_64_for_inference_128_for_training():
     assert trimul_h100.LENGTH_GRANULE == 64
     for n in (64, 192, 320, 448, 576, 704):
-        assert trimul_h100._training_length(n)
-    assert not trimul_h100._training_length(100)
+        assert trimul_h100._inference_length(n) and not trimul_h100._training_length(n)
+    assert not trimul_h100._inference_length(100) and trimul_h100._training_length(256)

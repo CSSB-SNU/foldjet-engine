@@ -19,7 +19,6 @@
 namespace {
 constexpr int H = 8, C = 32, D = 64, HC = H * C;
 constexpr int BS = 2, BJ = 64, NB = BS * C;
-constexpr int ROW_OOB = 1 << 30;                       // a TMA row coordinate past every tensor: loads fill zeros, stores are dropped (N % 128 == 64: the idle half of the last i-pair)
 constexpr int TILE = 64 * 64;                            // 8 KiB bf16 tile
 constexpr int THREADS = 384;
 
@@ -170,7 +169,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
   uint64_t* wfree = fullW + 2;           // [2], count 2
   uint64_t* goready = wfree + 2;         // [2] head parity, count 2: both consumers' go tiles of a head are in shared memory
   const int tid = threadIdx.x, lane = tid & 31;
-  const int NI2 = (N + 127) / 128;                               // i-pairs (N % 128 == 64: the last pair has one live 64-row tile)
+  const int NI2 = N / 128;
   auto tile_sp = [&](int t) { return t / NI2; };
   auto tile_ip = [&](int t) { return t % NI2; };
 
@@ -197,7 +196,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
         tma::expect_tx(fullD + b, 4 * TILE * 2);
         for (int c = 0; c < 2; ++c)
           for (int si = 0; si < BS; ++si)
-            tma::load_2d(&dmap, tma::sa(sDOb + ((b * 2 + c) * 2 + si) * TILE), fullD + b, 0, ip * 128 + c * 64 < N ? (sp * BS + si) * N + ip * 128 + c * 64 : ROW_OOB);
+            tma::load_2d(&dmap, tma::sa(sDOb + ((b * 2 + c) * 2 + si) * TILE), fullD + b, 0, (sp * BS + si) * N + ip * 128 + c * 64);
       };
       if (pw == 0) { issue_dout(0); issue_dout(1); }
       int gs = 0;
@@ -221,9 +220,9 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
                                                        // box per s, the two planes of the natural tile
             for (int c = 0; c < 2; ++c)
               for (int si = 0; si < BS; ++si)
-                tma::load_2d(&omap, tma::sa(sOR + (st * 2 + c) * TILE + si * (TILE / 2)), full + st, (s0 + si) * C, ip * 128 + c * 64 < N ? h * N + ip * 128 + c * 64 : ROW_OOB);
+                tma::load_2d(&omap, tma::sa(sOR + (st * 2 + c) * TILE + si * (TILE / 2)), full + st, (s0 + si) * C, h * N + ip * 128 + c * 64);
           } else {
-            for (int c = 0; c < 2; ++c) tma::load_3d(&omap, tma::sa(sOR + (st * 2 + c) * TILE), full + st, h * C, ip * 128 + c * 64 < N ? ip * 128 + c * 64 : ROW_OOB, s0);
+            for (int c = 0; c < 2; ++c) tma::load_3d(&omap, tma::sa(sOR + (st * 2 + c) * TILE), full + st, h * C, ip * 128 + c * 64, s0);
           }
         }
         if (pw == 0) issue_dout(T + 2);
@@ -250,7 +249,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
     const int sp = tile_sp(t), ip = tile_ip(t), i0 = ip * 128 + c * 64, s0 = sp * BS;
 #pragma unroll
     for (int si = 0; si < BS; ++si) {
-      const uint32_t* base = reinterpret_cast<const uint32_t*>(Yg + ((long)(s0 + si) * N + min(i0, N - 64)) * D);
+      const uint32_t* base = reinterpret_cast<const uint32_t*>(Yg + ((long)(s0 + si) * N + i0) * D);
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         yf[si][ks * 4 + 0] = __ldg(base + (r_acc * D + ks * 16 + cq) / 2);
@@ -266,7 +265,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
   auto load_mask = [&](int T) {
     const int t = blockIdx.x + T * gridDim.x;
     if (drop_mask == nullptr || !maskpf || t >= ntile) return;
-    const int i0 = min(tile_ip(t) * 128 + c * 64, N - 64);       // an idle tile (N % 128 == 64) reads the last live rows: its dout is zero
+    const int i0 = tile_ip(t) * 128 + c * 64;
 #pragma unroll
     for (int k = 0; k < 16; ++k) {
       const int rc = ((k * 128 + wtid) % (TILE / 2)) * 2;
@@ -305,8 +304,6 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
     const int t = blockIdx.x + T * gridDim.x;
     if (t >= ntile) break;
     const int b = T & 1, sp = tile_sp(t), ip = tile_ip(t), i0 = ip * 128 + c * 64, s0 = sp * BS;
-    const bool live = i0 < N;                                    // N % 128 == 64: the second consumer of the last i-pair is idle (zero inputs, nothing stored)
-    const int i0c = live ? i0 : N - 64;
     const __nv_bfloat16* sDOc = sDOb + (b * 2 + c) * 2 * TILE;     // my dout tiles [2 s][TILE]
     const __nv_bfloat16* sDOo = sDOb + (b * 2 + oc) * 2 * TILE;    // the other consumer's (for the dWo partial)
     tma::wait(fullD + b, (T >> 1) & 1);
@@ -322,7 +319,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
         auto* ptr = reinterpret_cast<__nv_bfloat162*>(tile + si * TILE + tma::sw128(row, col));
         const float2 value = __bfloat1622float2(*ptr);
         const float2 keep = maskpf ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&mk[kk & 15]))
-                                   : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(drop_mask + (i0c + row) * D + col));
+                                   : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(drop_mask + (i0 + row) * D + col));
         *ptr = __float22bfloat162_rn(make_float2((value.x * keep.x) * drop_scale, (value.y * keep.y) * drop_scale));
       }
       wg::proxy_fence();
@@ -379,8 +376,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_glue3_kernel(int N, int S, int
       wg::proxy_fence();
       wg_sync();
       if (wtid == 0) {
-        tma::store_2d(&domap, tma::sa(sDOUT), s0 * C, live ? h * N + i0 : ROW_OOB);
-        tma::store_3d(&dgpmap, tma::sa(sDGP), h * C, live ? i0 : ROW_OOB, s0);
+        tma::store_2d(&domap, tma::sa(sDOUT), s0 * C, h * N + i0);
+        tma::store_3d(&dgpmap, tma::sa(sDGP), h * C, i0, s0);
         tma::commit();
       }
       if (lane == 0) tma::arrive(empty + st);                      // the o tile was read with plain loads, all retired at the barrier
@@ -481,7 +478,7 @@ std::vector<torch::Tensor> pwa_glue3(torch::Tensor o, torch::Tensor y, torch::Te
   TORCH_CHECK(o.is_cuda() && o.scalar_type() == torch::kBFloat16 && o.is_contiguous() && o.dim() == 3, "o: [S, N, HC] (or head-major [H, N, S*C]) bf16");
   TORCH_CHECK(o_head_major ? (o.size(0) == H && o.size(2) % C == 0) : o.size(2) == HC, "o: [S, N, HC] bf16, or head-major [H, N, S*C] with o_head_major");
   const int S = o_head_major ? (int)(o.size(2) / C) : (int)o.size(0), N = (int)o.size(1);
-  TORCH_CHECK(N % 64 == 0 && S % BS == 0, "N must be a multiple of 64 and S even");
+  TORCH_CHECK(N % 128 == 0 && S % BS == 0, "N must be a multiple of 128 and S even");
   TORCH_CHECK(y.is_contiguous() && y.sizes() == torch::IntArrayRef({S, N, D}), "y: [S, N, D]");
   TORCH_CHECK(dout.is_contiguous() && dout.sizes() == torch::IntArrayRef({S, N, D}), "dout: [S, N, D]");
   TORCH_CHECK(wgw.is_contiguous() && wgw.sizes() == torch::IntArrayRef({HC, D}), "wg: [HC, D]");
@@ -502,7 +499,7 @@ std::vector<torch::Tensor> pwa_glue3(torch::Tensor o, torch::Tensor y, torch::Te
   }
   static int sms = 0;
   if (sms == 0) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, o.device().index());
-  const int ntile = (S / BS) * ((N + 127) / 128);
+  const int ntile = (S / BS) * (N / 128);
   const int grid = (int)std::min<long>(ntile, (long)sms * blocks_per_sm);
   auto dWo = torch::empty({grid, D, HC}, o.options().dtype(torch::kFloat));
   CUtensorMap omap = o_head_major ? map2d(o.data_ptr(), (long)H * N, (long)S * C, 32, 64, CU_TENSOR_MAP_SWIZZLE_64B, "o_hm") : map_nat(o.data_ptr(), HC, N, S, 64), dmap = map2d(dout.data_ptr(), (long)S * N, D, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "dout"),

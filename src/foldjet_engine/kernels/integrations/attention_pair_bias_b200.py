@@ -120,7 +120,7 @@ def refusal(module, single: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor
     if module.ln_single.weight is None or module.ln_pair.weight is None:
         return "the kernels take the affine LayerNorms"
     L = single.shape[1]
-    step = 64 if cap == (9, 0) else 128  # H100: the cores take 64-token query tiles / key blocks; B200 whole 128-token tiles
+    step = 64 if cap == (9, 0) and not grad else 128  # H100 inference takes 64-token query tiles / key blocks; training and B200 whole 128-token tiles
     if L % step and not padded:
         return f"L {L}: a multiple of {step} only (inference pads it: AttentionPairBias._forward_cuda)"
     if tuple(pair.shape) != (B, L, L, dp) or not pair.is_contiguous():
