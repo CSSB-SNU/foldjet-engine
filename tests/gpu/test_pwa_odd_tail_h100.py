@@ -60,7 +60,7 @@ def test_gateout_odd_matches_gateout(n: int, s: int) -> None:
     from foldjet_engine.kernels.integrations import pwa_train as P
 
     k = P._k()
-    _, v, y, wg, wo, m = _inputs(n, s)
+    _, _, y, wg, wo, m = _inputs(n, s)
     o = torch.randn(H, n, s * C, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1)).bfloat16()
     ref = k["gateout"].pwa_gateout(o, y, wg, wo, m, 1, 4, None, 1.0)
     out = k["gateout_odd"].pwa_gateout_odd(o, y, wg, wo, m, 1, 4, None, 1.0)
