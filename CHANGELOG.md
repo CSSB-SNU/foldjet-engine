@@ -7,6 +7,14 @@ Detailed notes of every release, including those before 1.0.2, are in [docs/rele
 
 - Kernels for token-length buckets of 64 (H100; RTX 5090 in progress).
 
+## [1.0.4] - 2026-12-16
+
+- Fixed: weight-derived caches identified weights by memory address. After a model was freed, another model in the same process could
+  silently compute with the freed model's weights, or fail with a `pair_bias_gen` shape error.
+- No kernel changes.
+
+[Full notes](docs/release-notes/RELEASE_NOTES_1.0.4.md)
+
 ## [1.0.3] - 2026-12-13
 
 - Faster A100 inference: diffusion sampler, fused GEMM epilogues, triangle attention.
