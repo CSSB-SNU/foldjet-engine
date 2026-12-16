@@ -231,15 +231,14 @@ def _batch_ok(pair, inference=False) -> bool:
 _LEGACY_TRAINING_WIDTHS = (256, 384, 512)
 #: One-sample training at odd multiples of 64 on the preserved plan (saved preactivations, no front recompute in the backward;
 #: ``h100_wide_training.ODD64_LENGTHS``), (D, bidirectional) -> the lengths where it measured faster than the port (CUDA graph,
-#: forward + backward). The port is 10-13 % dearer per pair token than the preserved plan, so with L384 / L768 alone on it the odd
-#: lengths beside them were a length cliff (D512: L320 1.075-1.080). Not listed (port as fast or faster): D256 one direction from
-#: L320, D384 from L320.
+#: forward + backward). The port is 6-13 % dearer per pair token than the preserved plan, so with L384 / L768 alone on it the odd
+#: lengths beside them were a length cliff (L320 1.06-1.08). Not listed (port as fast or faster): D256 one direction and D384 from L448.
 LEGACY_ODD64_TRAINING = {
-    (256, False): frozenset({192}),
-    (384, False): frozenset({192}),
+    (256, False): frozenset({192, 320}),
+    (384, False): frozenset({192, 320}),
     (512, False): frozenset({192, 320, 448, 576, 704}),
     (256, True): frozenset({192, 320, 448, 576, 704}),
-    (384, True): frozenset({192}),
+    (384, True): frozenset({192, 320}),
     (512, True): frozenset({192, 320, 448, 576, 704}),
 }
 _LEGACY_BIDIR_INFERENCE_CELLS = ((384, 768), (512, 384))

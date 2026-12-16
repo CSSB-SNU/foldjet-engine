@@ -804,29 +804,61 @@ def _output_ln(cell, tri, dt, dn, mu, rs, go, dgo, dbo, defer=False):
     finish_affine_partials(pg, pb, dgo, dbo)
 
 
+#: Ring depth and CTAs per SM of the 64 x 64 contraction + gate kernel (``contract_gp_t64.cu``), and the length below which it runs.
+#: Its operand traffic from L2 grows with L, so the longer odd lengths take the plane contraction from cuBLAS and the gate / projection
+#: gradients from ``gp_epilogue_t64.cu``.
+GP_T64 = (3, 3)
+GP_T64_BELOW = 512
+
+
 def _contract_gp_odd(dt, ab, pre, mask, gp, direction=0):
-    """``_contract_gp`` at an odd multiple of 64: the plane gradients dl / dr from cuBLAS into the output planes of W_l / W_r,
-    then the gate/projection preactivation gradients in place (``gp_epilogue_t64.cu``). direction 0: bidirectional; 1 / 2:
-    single direction outgoing / incoming."""
+    """``_contract_gp`` at an odd multiple of 64. Below ``GP_T64_BELOW``: the fused contraction + gate/projection gradient with a 64 x 64
+    output tile. From there on: dl / dr from cuBLAS into the output planes of W_l / W_r, then the gradients in place. direction 0:
+    bidirectional; 1 / 2: single direction outgoing / incoming."""
     H, n = dt.shape[0], dt.shape[1]
     D = H if direction else H // 2
     left, right = ab[:H], ab[H:]
-    dl, dr = gp[0].view(H, n, n), gp[2].view(H, n, n)
-    out = slice(0, H if direction == 1 else 0 if direction == 2 else D)
-    inc = slice(out.stop, H)
-    if out.stop > 0:
-        _plane_bmm(dt[out], right[out], dl[out])
-        _plane_bmm(dt[out].transpose(-1, -2), left[out], dr[out])
-    if inc.start < H:
-        _plane_bmm(right[inc], dt[inc].transpose(-1, -2), dl[inc])
-        _plane_bmm(left[inc], dt[inc], dr[inc])
-    k = _kernel("gp_epilogue_t64.cu", "mw_wide_gp_epilogue", "upstream", _gp_odd_defines(D, direction))
-    M = n * n
-    _launch(k, ((M // 8 + 255) // 256, 2 * H, 1), 256, 0, _params(f"gp_epilogue{H}", [pre, mask, *gp, M]))
+    if n >= GP_T64_BELOW:
+        dl, dr = gp[0].view(H, n, n), gp[2].view(H, n, n)
+        out = slice(0, H if direction == 1 else 0 if direction == 2 else D)
+        inc = slice(out.stop, H)
+        if out.stop > 0:
+            _plane_bmm(dt[out], right[out], dl[out])
+            _plane_bmm(dt[out].transpose(-1, -2), left[out], dr[out])
+        if inc.start < H:
+            _plane_bmm(right[inc], dt[inc].transpose(-1, -2), dl[inc])
+            _plane_bmm(left[inc], dt[inc], dr[inc])
+        k = _kernel("gp_epilogue_t64.cu", "mw_wide_gp_epilogue", "upstream", _gp_epilogue_defines(D, direction))
+        M = n * n
+        _launch(k, ((M // 8 + 255) // 256, 2 * H, 1), 256, 0, _params(f"gp_epilogue{H}", [pre, mask, *gp, M]))
+        return
+
+    def plane(t, channels):
+        return _map(t, [64, 64], [n, channels * n], [n * 2])
+
+    if direction:  # one set of planes serves either direction's two modes
+        a, b = (dt, dt, right, left), (right, left, dt, dt)
+    else:
+        a, b = (dt[:D], dt[:D], right[D:], left[D:]), (right[:D], left[:D], dt[D:], dt[D:])
+    maps = [plane(t, D) for t in (*a, *b)]
+    fields = [*maps, plane(pre, 4 * H), plane(mask, 1), *[plane(g, H) for g in gp], n]
+    smem = GP_T64[0] * 16384 + 24576 + 128
+    k = _kernel("contract_gp_t64.cu", "mw_wide_gp_t64", "upstream", _gp_t64_defines(D, direction), smem)
+    _launch(k, (2 if direction else 4) * D * (n // 64) ** 2, 128, smem, _params(f"gp_t64_{D}_{direction}", fields))
 
 
-def _gp_odd_defines(D, direction):
+def _gp_t64_defines(D, direction):
+    return _defines(WIDTH=D, GP_DIR=direction, CONTRACT_SLOTS=GP_T64[0], MIN_BLOCKS=GP_T64[1])
+
+
+def _gp_epilogue_defines(D, direction):
     return _defines(WIDTH=D, GP_DIR=1 if direction else 0)
+
+
+def _gp_odd_units(D, n, directions):
+    if n < GP_T64_BELOW:
+        return [("contract_gp_t64.cu", "upstream", _gp_t64_defines(D, d), None) for d in directions]
+    return [("gp_epilogue_t64.cu", "upstream", _gp_epilogue_defines(D, directions[0]), None)]
 
 
 def _contract_gp(cell, dt, ab, pre, mask, gp):
@@ -1170,7 +1202,7 @@ def prebuild_units(D, n, masters):
         if n == 768:
             units.append(("source_d256_l768.cu", up, splits, None))
     elif n in ODD64_LENGTHS:
-        units.append(("gp_epilogue_t64.cu", up, _gp_odd_defines(D, 0), None))
+        units.extend(_gp_odd_units(D, n, (0,)))
     else:
         src = "contract_gp_l768.cu" if n == 768 else "contract_gp_d384_l384.cu" if D == 384 else "contract_gp_d512_l384.cu"
         units.append((src, up, _defines(WIDTH=D), None))

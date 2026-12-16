@@ -1,5 +1,5 @@
 """One-sample D256 / D384 / D512 TriMul training at odd multiples of 64 on the preserved wide plan (``trimul_h100.LEGACY_ODD64_TRAINING``):
-which cells it serves, the epilogue kernel that stands for the fused 128 x 128 contraction + gate backward, and y and every gradient
+which cells it serves, the two forms of the contraction + gate backward there, and y and every gradient
 against fp64."""
 
 import copy
@@ -17,9 +17,9 @@ needs_h100 = pytest.mark.skipif(not H100, reason="the H100 (sm_90a) TriMul paths
 
 
 @needs_h100
-@pytest.mark.parametrize("length", [192, 320])
+@pytest.mark.parametrize("length", [192, 320, 448, 576])  # the 64 x 64 kernel, and from 576 cuBLAS + the epilogue kernel
 @pytest.mark.parametrize("direction", [0, 1, 2])
-def test_gate_projection_epilogue_matches_torch(direction, length):
+def test_contraction_gate_backward_matches_torch(direction, length):
     D, n = 256, length
     H = D if direction else 2 * D
     M = n * n
@@ -60,7 +60,8 @@ def _module(d, kind, seed=1):
     "d,kind,length",
     [(512, "outgoing", 192), (512, "incoming", 320), (512, "outgoing", 448), (512, "bidirectional", 192), (512, "bidirectional", 320),
      (384, "outgoing", 192), (384, "incoming", 192), (384, "bidirectional", 192),
-     (256, "outgoing", 192), (256, "incoming", 192), (256, "bidirectional", 192), (256, "bidirectional", 448)],
+     (256, "outgoing", 192), (256, "incoming", 192), (256, "bidirectional", 192), (256, "bidirectional", 448),
+     (256, "outgoing", 320), (256, "incoming", 320), (384, "outgoing", 320), (384, "incoming", 320), (384, "bidirectional", 320)],
 )
 def test_served_and_accurate_against_fp64(d, kind, length, monkeypatch):
     calls = []
@@ -90,7 +91,7 @@ def test_served_and_accurate_against_fp64(d, kind, length, monkeypatch):
         yy.backward(dy.to(yy.dtype))
         got = [yy.detach(), xx.grad, *(p.grad for p in m.parameters())]
         errors[backend] = [float((a.double() - b).square().mean().sqrt() / b.square().mean().sqrt()) for a, b in zip(got, want, strict=True)]
-    # bidirectional D256 takes dl / dr from cuBLAS into its recomputing source kernel; every other cell runs the new epilogue
+    # bidirectional D256 takes dl / dr from cuBLAS into its recomputing source kernel; every other cell runs _contract_gp_odd
     assert bool(calls) == (not (d == 256 and kind == "bidirectional"))
     for name, e_cuda, e_torch in zip(names, errors["cuda"], errors["pytorch"], strict=True):
         assert e_cuda <= max(0.008, 1.25 * e_torch), (name, e_cuda, e_torch)

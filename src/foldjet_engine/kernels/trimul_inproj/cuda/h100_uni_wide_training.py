@@ -503,7 +503,7 @@ def prebuild_units(D, n, bidirectional):
             pf = W._defines(MW_MINB=1, MW_K1_STREAM=0, WIDTH=D // 2, LN_ROWS=rows, LN_DN_TMA=1, LN_FENCE=0, LN_MINBLOCKS=minblocks)
             units.append(("output_ln_uni_pf.cu", up, pf + W._defines(MW_LN_PARTIALS=1), None))
         if n in W.ODD64_LENGTHS:
-            units.append(("gp_epilogue_t64.cu", up, W._gp_odd_defines(D, 1), None))
+            units.extend(W._gp_odd_units(D, n, (1, 2)))
         for outgoing in (True, False) if n not in W.ODD64_LENGTHS else ():
             units.append(
                 (
