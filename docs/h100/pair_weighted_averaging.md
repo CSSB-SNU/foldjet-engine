@@ -201,3 +201,15 @@ The previous, longer note was deleted; see git history (speed-of-light and compa
   (checked per entry, 4-byte tile counter zeroed per call), 6-26 % faster than the default pick. Unlisted keys run `torch.bmm`.
 - `csrc/pwa_gate64_sm90.cu` (`pwa_gate64`, `pwa_train.GATE64`, default on): the gate / out pass with one tile = 64 rows x two s-pairs at every N % 64 == 0 (no 128-row pair, no tail tile). Bit-identical
   to `pwa_gateout` / `pwa_gateout_odd` (dropout included); equal at 128-multiples, 5-8 % faster at the odd multiples. `GATE64 = False` selects the two older kernels.
+
+## Inference at N 192 / 320 / 448 (len64 round 4)
+
+Scope: inference only. Training runs on 128-multiple buckets, so no training kernel or route is tuned for the odd multiples of 64 and this round changes none.
+
+- `pwa_fwd64` keeps one j-chunk per ring stage, six stages (was two chunks, three stages: the odd chunk counts left a half-filled stage per head). Bit-identical.
+- N 192 runs `pwa_fwd64` from MSA depth 512 (below it `pwa_fwd_odd` is faster).
+- N 448 from MSA depth 1024 runs the split route (cuBLAS contraction + `pwa_gate64`); o is rounded to bf16 before the gate there, as from N 512. Below depth 1024: `pwa_fwd64`.
+- `pwa_lt` has configurations of the contraction at N 448 (bit-identical to `torch.bmm`): cuBLAS's default pick there is a 512-row tile, up to 2x slower. The wide widths' inference forward calls it too.
+- `pair_fwd3(..., odd4=True)` (inference): four warps a row at N % 128 == 64 below 512 (N / 16 is 4 x odd). Bit-identical.
+- d_pair 256, N 448, inference: the wide pair kernel runs 2 warps x 4 CTAs per SM (`PAIR_CFG_INFER_448`; 448 rows fit one wave). Bit-identical, 58.5 -> 43.2 us.
+- Not closed: MSA depth 384 at N 192 / 448 (module cliff 1.08 / 1.06). `pwa_fwd64` costs whole waves of 132 tiles: N 192, S 352 (264 tiles, 2 waves) 36.9 us and S 356 (267 tiles, 3 waves) 49.8 us; N 448, S 376 (5 waves) 137 us and S 380 (6 waves) 158 us.

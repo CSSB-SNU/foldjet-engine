@@ -59,9 +59,9 @@ def pair_only_wide(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
     return (d_msa, n_head, d_hidden) == (D, H, C) and d_pair in PAIR_WIDE
 
 
-def _wide_pair_fwd(z, pm, lnz_w, eps_z, wb):
+def _wide_pair_fwd(z, pm, lnz_w, eps_z, wb, infer_n=None):
     """w [H, N, N] bf16 from pwa_wide's pair kernel at z's d_pair; ``pm`` is the [N, N] bf16 key mask of this path (every row the same)."""
-    return _wide._pair(z.shape[-1]).pair_fwd3(
+    return _wide._pair(z.shape[-1], infer_n).pair_fwd3(
         z, pm[0].contiguous(), lnz_w.detach().float().contiguous(), torch.zeros_like(lnz_w, dtype=torch.float32), eps_z, wb.detach()
     )
 
@@ -102,6 +102,16 @@ def _split_contraction(n: int) -> bool:
     return n >= _SPLIT_MIN_N
 
 
+#: inference, N 448: the one odd multiple of 64 below 512 where the split route beats the fused kernels, from MSA depth N448_SPLIT_MIN_S and only with a measured
+#: cuBLASLt configuration of the contraction (pwa_lt; cuBLAS's default pick at M 448 is twice as slow). H100, forward after ln_vg, S 1024 / 2048: 373 / 734 us against
+#: 382 / 780 on pwa_fwd64; S 384 / 512: 159 / 194 against 156 / 192. Training keeps `_split_contraction` (128-multiple buckets).
+N448_SPLIT_MIN_S = 1024
+
+
+def _split_inference(n: int, s: int) -> bool:
+    return _split_contraction(n) or (n == 448 and s >= N448_SPLIT_MIN_S and (n, s * C) in _lt.LT_PWA)
+
+
 #: N % 128 == 64, inference: the tail rows run in `pwa_fwd_odd.cu` (below 512) / `pwa_gateout_odd.cu` (from 512) instead of the padded
 #: pwa_fwd3 / pwa_gateout tiles.  False = the padded kernels at every length (A/B).
 ODD_TAIL = True
@@ -122,9 +132,10 @@ def _odd_fwd_mode(n: int, s: int) -> tuple[int, bool]:
 #: at odd multiples of 64); no padding, no tail kind.  Inference, fused path (N <= N64_MAX).  False = the previous routes (A/B).
 NATIVE64 = True
 N64_MAX = 511  # N >= 512: the split path (cuBLAS contraction + gate / out pass) is faster than the fused kernel (measured, S 384)
-#: odd multiples of 64 served natively: N 64 (no 128-row route exists) and 320 / 448 (faster than the padded pwa_fwd3 and than the tail-tile pwa_fwd_odd);
-#: N 192 stays on pwa_fwd_odd (its split tail tile: 0.089 ms vs 0.093 ms native, S 384)
+#: odd multiples of 64 served natively: N 64 (no 128-row route exists), 320, 448 where the split route does not serve, and 192 from MSA depth N64_192_MIN_S
+#: (below it the 3 row blocks leave too few tiles to fill the SMs evenly and pwa_fwd_odd is faster: S 384 47 us against 52; S 512 / 1024 / 2048: 64 / 126 / 254 against 54 / 107 / 213)
 N64_ODD_MIN = 320
+N64_192_MIN_S = 512
 #: also at the multiples of 128 (measured: row-pair tiles equal pwa_fwd3 within a few percent, not faster: pwa_fwd3 stays the default there)
 N64_EVEN = False
 
@@ -135,7 +146,8 @@ def _native64(k, n: int, s: int) -> bool:
         and k.get("fwd64") is not None
         and 64 <= n <= N64_MAX
         and s % 4 == 0
-        and ((n % 128 == 64 and (n == 64 or n >= N64_ODD_MIN)) or (N64_EVEN and n % 128 == 0))
+        and not _split_inference(n, s)
+        and ((n % 128 == 64 and (n == 64 or n >= N64_ODD_MIN or (n == 192 and s >= N64_192_MIN_S))) or (N64_EVEN and n % 128 == 0))
     )
 
 
@@ -146,7 +158,7 @@ GATE64_MIN = 512  # smallest N the native route serves (below it the fused forwa
 
 
 def _gate64(k, n: int, s: int) -> bool:
-    return GATE64 and k.get("gate64") is not None and n % 64 == 0 and n >= GATE64_MIN and s % 4 == 0
+    return GATE64 and k.get("gate64") is not None and n % 64 == 0 and (n >= GATE64_MIN or _split_inference(n, s)) and s % 4 == 0
 
 
 def _odd_gateout(k, n: int, s: int) -> bool:
@@ -981,9 +993,9 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         lnz_w = module.ln_pair.weight.detach().float().contiguous()
         wb16 = module.to_bias.weight.detach()
     if z.shape[-1] != DZ:  # pair_only_wide: the pair side at this d_pair is pwa_wide's
-        w16 = _wide_pair_fwd(z, pm, module.ln_pair.weight, eps_z, module.to_bias.weight)
+        w16 = _wide_pair_fwd(z, pm, module.ln_pair.weight, eps_z, module.to_bias.weight, n)
     elif k["pair3"] is not None and n % 16 == 0 and n <= NMAX_INFER:
-        w16 = k["pair3"].pair_fwd3(z, pm, lnz_w, eps_z, wb16)
+        w16 = k["pair3"].pair_fwd3(z, pm, lnz_w, eps_z, wb16, -1, True)  # True: 4 warps a row at the odd multiples of 64 (bit-identical)
     else:
         w16 = pair_fwd(z, pm, lnz_w, eps_z, module.to_bias.weight.detach(), H, BJ=64)
     if native:
@@ -1007,7 +1019,7 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         wo16 = module.to_out.weight.detach().to(bf).contiguous()
     if native and _native64(k, n, m.shape[0]):
         out = k["fwd64"].pwa_fwd64(w16, v, y, wg16, wo16, m, 1, 0, True)
-    elif native and k.get("gateout") is not None and (_split_contraction(n) or _gate64(k, n, m.shape[0])):
+    elif native and k.get("gateout") is not None and (_split_inference(n, m.shape[0]) or _gate64(k, n, m.shape[0])):
         # contraction on cuBLAS (it runs the same FLOPs ~2x faster than the fused kernel's n=64 wgmma tiles), gate / out pass in its own
         # kernel;
         # at small N the fused kernel wins (the o round trip and the extra launch cost more than the faster contraction saves)

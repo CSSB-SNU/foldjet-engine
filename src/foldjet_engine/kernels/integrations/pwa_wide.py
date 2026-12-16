@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels.integrations import pwa_lt as _lt
 
 H = 8
 DMSA = (64, 128)
@@ -116,8 +117,13 @@ def _load(name: str, src: str, flags: list[str]):
 PAIR_CFG: dict[int, tuple[int, int]] = {128: (8, 2), 256: (4, 3), 384: (6, 1), 448: (4, 1), 512: (4, 1)}  # 512: two 16 KiB tiles per warp
 
 
-def _pair(d_pair: int):
-    nwarp, minb = PAIR_CFG[d_pair]
+# inference at N 448: d_pair -> (warps per CTA, CTAs per SM) where PAIR_CFG's slots leave the 448 rows just over one wave (d_pair 256: 396 slots at 4 x 3, 528 at 2 x 4;
+# H100 58.5 -> 43.2 us, bit-identical)
+PAIR_CFG_INFER_448: dict[int, tuple[int, int]] = {256: (2, 4)}
+
+
+def _pair(d_pair: int, infer_n: int | None = None):
+    nwarp, minb = PAIR_CFG_INFER_448.get(d_pair, PAIR_CFG[d_pair]) if infer_n == 448 else PAIR_CFG[d_pair]
     return _load(
         f"miniworld_pwa_pair_wide_{d_pair}_{nwarp}_{minb}",
         "pair_wide.cu",
@@ -173,7 +179,7 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
     m = msa[0]
     z = pair[0]
     d_msa, d_pair, hc = m.shape[2], z.shape[2], wv.shape[0]
-    kv, kp = _value(d_msa, hc // H), _pair(d_pair)
+    kv, kp = _value(d_msa, hc // H), _pair(d_pair, None if save else m.shape[1])
     # the module has no pair-LayerNorm beta (a per-head constant on the logits, invisible to the softmax): the kernels take zeros
     w16 = kp.pair_fwd3(
         z,
@@ -205,7 +211,7 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
     v, y, stats = kv.ln_vg_w(
         m, lnw, lnb, wv16, eps_m, save or (big and BIG_INFER_Y)
     )  # inference keeps no y: gate_out_w normalises m again (the BIG build: BIG_INFER_Y)
-    o = torch.bmm(w16, v)  # [H, N, N] x [H, N, S*C]: the contraction on cuBLAS
+    o = torch.bmm(w16, v) if save else _lt.bmm(w16, v)  # [H, N, N] x [H, N, S*C]: the contraction on cuBLAS (inference: the measured configuration where listed)
     dmask, dscale = None, 1.0
     if p_drop > 0:  # the module's drop_msa: one keep-mask per (token, channel) shared over the MSA rows
         dmask = (torch.rand(m.shape[1], d_msa, device=m.device, dtype=bf) > p_drop).to(bf)

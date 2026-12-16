@@ -72,19 +72,21 @@ template <> struct LogitT<true> {
   static __device__ __forceinline__ void st(__nv_bfloat16* p, float v) { *p = __float2bfloat16(v); }
 };
 
-template <bool GLOB>
-__global__ void __launch_bounds__(THREADS, 2) pair_fwd_kernel(const __nv_bfloat16* __restrict__ Z, const __nv_bfloat16* __restrict__ MASK,
+// NW warps per CTA deal the N / 16 groups of a row: 8 where N % 128 == 0 (an even count per warp), 4 at the odd multiples of 64
+// (N / 16 = 4 x odd: 8 warps would idle half of them in the last round). The values and the per-head softmax do not depend on NW.
+template <bool GLOB, int NW = NWARP>
+__global__ void __launch_bounds__(NW * 32, NW == 4 ? 4 : 2) pair_fwd_kernel(const __nv_bfloat16* __restrict__ Z, const __nv_bfloat16* __restrict__ MASK,
                                                               const float* __restrict__ LNW, const __nv_bfloat16* __restrict__ WB,
                                                               __nv_bfloat16* __restrict__ W, int N, int NP_, float eps) {
   using LG = LogitT<GLOB>;
   using LT = typename LG::type;
   extern __shared__ __align__(128) unsigned char smem[];
-  unsigned char* tiles = smem;                                          // [NWARP][2][TILEB]
+  unsigned char* tiles = smem;                                          // [NW][2][TILEB]
   const long NP = GLOB ? (long)N * N : (long)NP_;                       // the stride of a head
-  LT* sb = GLOB ? reinterpret_cast<LT*>(W) + (long)blockIdx.x * N : reinterpret_cast<LT*>(smem + NWARP * 2 * TILEB);   // [H][NP] logits (GLOB: W[h][i][:])
-  float* sg = GLOB ? reinterpret_cast<float*>(smem + NWARP * 2 * TILEB) : reinterpret_cast<float*>(sb + H * NP);       // gamma [DZ]
+  LT* sb = GLOB ? reinterpret_cast<LT*>(W) + (long)blockIdx.x * N : reinterpret_cast<LT*>(smem + NW * 2 * TILEB);   // [H][NP] logits (GLOB: W[h][i][:])
+  float* sg = GLOB ? reinterpret_cast<float*>(smem + NW * 2 * TILEB) : reinterpret_cast<float*>(sb + H * NP);       // gamma [DZ]
   const int i = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, q = lane & 3, r = lane >> 2;
-  for (int k = tid; k < DZ; k += THREADS) sg[k] = LNW[k];
+  for (int k = tid; k < DZ; k += NW * 32) sg[k] = LNW[k];
   // B fragments of Wb^T [k = d][n = h]: b0 = (Wb[n][16ks + 2q], +1), b1 = (+8, +9), n = lane / 4
   uint32_t bw[8][2];
 #pragma unroll
@@ -98,9 +100,9 @@ __global__ void __launch_bounds__(THREADS, 2) pair_fwd_kernel(const __nv_bfloat1
   int gi = warp;
   if (gi < ngroups) cp_tile(tbase, Z + ((long)i * N + gi * GJ) * DZ, lane);
   cp_commit();
-  for (int it = 0; gi < ngroups; ++it, gi += NWARP) {
+  for (int it = 0; gi < ngroups; ++it, gi += NW) {
     const int stage = it & 1;
-    if (gi + NWARP < ngroups) cp_tile(tbase + (stage ^ 1) * TILEB, Z + ((long)i * N + (gi + NWARP) * GJ) * DZ, lane);
+    if (gi + NW < ngroups) cp_tile(tbase + (stage ^ 1) * TILEB, Z + ((long)i * N + (gi + NW) * GJ) * DZ, lane);
     cp_commit();
     cp_wait<1>();
     __syncwarp();
@@ -149,8 +151,7 @@ __global__ void __launch_bounds__(THREADS, 2) pair_fwd_kernel(const __nv_bfloat1
   }
   cp_wait<0>();
   __syncthreads();
-  {                                                                     // softmax over j for head `warp`
-    const int h = warp;
+  for (int h = warp; h < H; h += NW) {                                  // softmax over j, a warp a head (NW 4: two heads)
     float mx = -1e30f;
     for (int j = lane; j < N; j += 32) mx = fmaxf(mx, LG::ld(sb + h * NP + j));
     mx = wmax(mx);
@@ -429,7 +430,7 @@ torch::Tensor pwa_wgv(torch::Tensor g,torch::Tensor v) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();return out;
 }
 
-torch::Tensor pair_fwd3(torch::Tensor z, torch::Tensor mask, torch::Tensor ln_w, double eps, torch::Tensor wb, int64_t glob) {
+torch::Tensor pair_fwd3(torch::Tensor z, torch::Tensor mask, torch::Tensor ln_w, double eps, torch::Tensor wb, int64_t glob, bool odd4) {
   TORCH_CHECK(z.is_cuda() && z.scalar_type() == torch::kBFloat16 && z.is_contiguous() && z.dim() == 3 && z.size(2) == DZ && z.size(0) == z.size(1), "z: [N, N, 128] bf16");
   const int N = (int)z.size(0);
   TORCH_CHECK(N % GJ == 0 && N <= NMAX_INFER_GLOB, "N must be a multiple of 16 (and <= ", NMAX_INFER_GLOB, "; past ", NMAX_FWD, " the forward stages the logits in the output rows)");
@@ -443,7 +444,7 @@ torch::Tensor pair_fwd3(torch::Tensor z, torch::Tensor mask, torch::Tensor ln_w,
   // glob: -1 = automatic (the shared-memory row up to N 2048 -- the unchanged
   // path -- and the output rows past it), 0 = shared memory, 1 = output rows
   const bool use_glob = glob < 0 ? N > NMAX_FWD : glob != 0;
-  static bool attr = false, attr_glob = false;
+  static bool attr = false, attr_glob = false, attr4 = false;
   const __nv_bfloat16* zp = reinterpret_cast<const __nv_bfloat16*>(z.data_ptr<at::BFloat16>());
   const __nv_bfloat16* mp = reinterpret_cast<const __nv_bfloat16*>(mask.data_ptr<at::BFloat16>());
   const __nv_bfloat16* wbp = reinterpret_cast<const __nv_bfloat16*>(wb16.data_ptr<at::BFloat16>());
@@ -452,6 +453,10 @@ torch::Tensor pair_fwd3(torch::Tensor z, torch::Tensor mask, torch::Tensor ln_w,
     const int smem_g = NWARP * 2 * TILEB + DZ * 4;
     if (!attr_glob) { C10_CUDA_CHECK(cudaFuncSetAttribute(pair_fwd_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_g)); attr_glob = true; }
     pair_fwd_kernel<true><<<N, THREADS, smem_g, at::cuda::getCurrentCUDAStream()>>>(zp, mp, ln_w.data_ptr<float>(), wbp, wp, N, NP, (float)eps);
+  } else if (odd4 && N % 128 == 64 && N < 512) {  // inference at the odd multiples of 64: 4 warps a row (every warp the same number of 16-column groups)
+    const int smem4 = 4 * 2 * TILEB + (H * NP + DZ) * 4;
+    if (!attr4) { C10_CUDA_CHECK(cudaFuncSetAttribute(pair_fwd_kernel<false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 2 * TILEB + (H * 516 + DZ) * 4)); attr4 = true; }
+    pair_fwd_kernel<false, 4><<<N, 128, smem4, at::cuda::getCurrentCUDAStream()>>>(zp, mp, ln_w.data_ptr<float>(), wbp, wp, N, NP, (float)eps);
   } else {
     TORCH_CHECK(N <= NMAX_FWD, "pair_fwd3: the shared-memory row of logits is built for N <= ", NMAX_FWD, " (glob=0), got N=", N);
     if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(pair_fwd_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, NWARP * 2 * TILEB + (H * 2052 + DZ) * 4)); attr = true; }
@@ -561,6 +566,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("shadow_pack", &pwa_shadow_pack); mod.def("shadow_dropout", &pwa_shadow_dropout);
   mod.def("shadow_pack_tiled", &pwa_shadow_pack_tiled);
   mod.def("mask", &pwa_mask); mod.def("transpose", &pwa_transpose); mod.def("wgv", &pwa_wgv);
-  mod.def("pair_fwd3", &pair_fwd3, "pair LN -> proj_z -> mask -> softmax (tensor cores)", py::arg("z"), py::arg("mask"), py::arg("ln_w"), py::arg("eps"), py::arg("wb"), py::arg("glob") = -1);
+  mod.def("pair_fwd3", &pair_fwd3, "pair LN -> proj_z -> mask -> softmax (tensor cores)", py::arg("z"), py::arg("mask"), py::arg("ln_w"), py::arg("eps"), py::arg("wb"), py::arg("glob") = -1, py::arg("odd4") = false);
   mod.def("pair_bwd3", &pair_bwd3, "pair backward (tensor cores): (dz, dWb, dgamma)", py::arg("z"), py::arg("w16"), py::arg("dw"), py::arg("ln_w"), py::arg("eps"), py::arg("wb"), py::arg("key") = c10::nullopt);
 }

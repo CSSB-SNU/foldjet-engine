@@ -44,12 +44,13 @@ def test_fwd64_matches_fwd3(n: int, s: int) -> None:
 
 
 @needs_h100
-@pytest.mark.parametrize("n", [64, 320, 448])
+@pytest.mark.parametrize("n", [64, 320])
 def test_native64_dispatch(n: int) -> None:
     from foldjet_engine.kernels.integrations import pwa_train as P
 
     k = P._k()
     assert P._native64(k, n, 384)
     assert not P._native64(k, n, 6)  # S % 4 != 0: the previous routes
-    for other in (128, 192, 576):  # 128-multiples: pwa_fwd3; 192: the tail-tile kernel; from 512: the split path
+    assert P._native64(k, 448, 384) and not P._native64(k, 448, 1024)  # 448: the split route from S 1024
+    for other in (128, 192, 576):  # 128-multiples: pwa_fwd3; 192 below S 512: the tail-tile kernel; from 512: the split path
         assert not P._native64(k, other, 384)

@@ -18,9 +18,9 @@ constexpr int H = 8, C = 32, D = 64, HC = H * C;
 constexpr int BS = 2, BJ = 64, NB = BS * C;
 constexpr int TILE = 64 * 64;                            // 8 KiB bf16 tile
 constexpr int THREADS = 384;
-constexpr int NST = 3;                                   // ring slots
-constexpr int JPS = 2;                                   // j-chunks per stage
-constexpr int STG = JPS * 3 * TILE;                      // stage: [JPS][W | v consumer 0 | v consumer 1] = 48 KiB
+constexpr int NST = 6;                                   // ring slots, one j-chunk each (6 x 24 KiB: deeper than 3 x 48 KiB, and no half-filled stage at an odd chunk count)
+constexpr int JPS = 1;                                   // j-chunks per stage
+constexpr int STG = JPS * 3 * TILE;                      // stage: [W | v consumer 0 | v consumer 1] = 24 KiB
 
 namespace wg {
 using csrc_sm90::wg::commit;
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd64_kernel(int N, int S, Sch
 
   if (tid >= 256) {
     // ===================== producer: one issuing thread per ring SLOT =====================
-    static_assert(NST <= 4, "one producer warp per ring slot");
+    // producer warp pw owns the slots st with st % 4 == pw (the uses of a slot stay in order on one thread)
     wg::reg_dealloc();
     const int pw = (tid - 256) >> 5;
     if (lane == 0 && pw < NST) {
@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd64_kernel(int N, int S, Sch
           }
           for (int js = 0; js < NSPH; ++js, ++gs) {
             const int st = gs % NST;
-            if (st != pw) continue;
+            if ((st & 3) != pw) continue;
             __nv_bfloat16* stg = sRing + st * STG;
             if (gs >= NST) tma::wait(empty + st, ((gs / NST) - 1) & 1);
             const int nq = min(JPS, NCH - js * JPS);
