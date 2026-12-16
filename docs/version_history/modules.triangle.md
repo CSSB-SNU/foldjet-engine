@@ -336,7 +336,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
 - **10** (2026-12-15, len64 row-pad): one-direction D128 inference takes the any-L (row-pad) form at L64 / 256 / 384 / 512 / 640 for one sample (0.94-0.97x the token-flat route; L128 stays token-flat, 1.06x there) and for B samples (L % 16 == 0) at every L from 64 (0.80-0.99x); outputs differ at bf16 level from version 9 (fp64 rms 2 % lower, max equal or lower)
-- **11** (2026-12-16, len64): one-sample training at odd multiples of 64 on the preserved wide plan (D512 L192-704, D256 / D384 L192; the plane contraction by cuBLAS and `gp_epilogue_t64.cu` instead of the 128-tile contraction + gate kernel): D512 step 3-7 % faster, the L320 length cliff 1.075-1.089 -> 1.025-1.033; fp64 errors of the same class; multiples of 128 unchanged
+- **11** (2026-12-16, len64): one-sample training at odd multiples of 64 on the preserved wide plan (D512 L192-704, D256 / D384 L192 and L320; 64-tile contraction + gate backward `contract_gp_t64.cu` below L512, cuBLAS + `gp_epilogue_t64.cu` from L576): step 3-15 % faster, the L320 length cliff 1.064-1.075 -> 0.98-1.01; training peak memory +10-25 % on those cells; fp64 errors of the same class; multiples of 128 unchanged
 
 ### `cuda:5090_sm120`
 
@@ -505,7 +505,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **4** (2026-11-13): deterministic training backward at D256-512 (W_o column sums and the wide LayerNorm dgamma / dbeta by per-block
   partials reduced in block order, no atomics)
 - **6** (2026-11-16): D128 inference L >= 160 through the port K3 (h100_inference.PORT_K3; not bit-identical, within the standard)
-- **7** (2026-12-16, len64): one-sample training at odd multiples of 64 on the preserved wide plan (D256 / D512 L192-704, D384 L192; as TriangleMultiplication 11): D512 cliff L320 1.080 -> 1.045, D256 L192 / L320 1.066 / 1.071 -> 0.982 / 1.013; multiples of 128 unchanged
+- **7** (2026-12-16, len64): one-sample training at odd multiples of 64 on the preserved wide plan (D256 / D512 L192-704, D384 L192 and L320; as TriangleMultiplication 11): cliff L320 1.094 / 1.079 / 1.066 -> 0.987 / 1.018 / 0.998 at D512 / D384 / D256; training peak memory up to +60 % on those cells; multiples of 128 unchanged
 
 ### `cuda:5090_sm120`
 

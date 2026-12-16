@@ -531,26 +531,45 @@ Findings that decided the design (uni D512 L320, fronts fwd / bwd, microseconds)
 ### Training at the 64-multiple lengths, fourth round: the preserved plan at odd multiples of 64 (2026-12-16)
 
 The cliff left after the third round was a route boundary, not a tile effect: L384 / L768 train on the preserved wide plan (forward front saves the
-gate / projection preactivations, the backward has no front recompute) and every other length on the port, which is 10-13 % dearer per pair token
-(single D512, ns per pair token: port 33.2 / 32.5 / 31.0 at L256 / 320 / 512, preserved plan 28.3 at L384). The only part of the preserved plan tied to
-128-token tiles is the fused contraction + gate backward (`contract_gp_*`, 128 x 128 tiles of a pair plane). At odd multiples of 64 that step is the
-plane contraction by cuBLAS into the output planes of W_l / W_r and `gp_epilogue_t64.cu` in place (runs of 8 pair tokens, no tile of the plane);
-all other kernels are the L384 ones (run-time token count). Cells: `trimul_h100.LEGACY_ODD64_TRAINING` (B = 1; listed where measured faster).
+gate / projection preactivations, the backward has no front recompute) and every other length on the port, which is 6-13 % dearer per pair token.
+The only part of the preserved plan tied to 128-token tiles is the fused contraction + gate backward (`contract_gp_*`, 128 x 128 tiles of a pair
+plane). At odd multiples of 64 that step is `contract_gp_t64.cu` (the same fusion on 64 x 64 tiles, one warpgroup a CTA) below L512, and from L576
+the plane contraction by cuBLAS with `gp_epilogue_t64.cu` in place (the fused 64-tile kernel loses at L704); all other kernels are the L384 ones
+(run-time token count). At L320 the cuBLAS + epilogue pair takes 289 us, the fused 64-tile kernel 218 us. Cells:
+`trimul_h100.LEGACY_ODD64_TRAINING` (B = 1; listed where measured faster).
 
-Same-process A/B against fa8a1a5b6, step ms (forward + backward, p_drop 0.25, warm CUDA graph, median of 2), cliff = (t / L) over the mean of the
-neighbours' t / L:
+Port against preserved plan, step ms (forward + backward, p_drop 0.25, warm CUDA graphs replayed round-robin, median of 15 rounds),
+cliff = (t / L) over the mean of the neighbours' t / L:
 
-| cell | L192 | L320 | L448 | L576 | L704 |
+| cell | port, ms | plan, ms | port, cliff | plan, cliff | peak GB, port -> plan |
 |---|---|---|---|---|---|
-| D512 outgoing, ms | 1.359 -> 1.264 | 3.362 -> 3.188 | 6.252 -> 5.960 | 10.42 -> 10.00 | 15.48 -> 15.07 |
-| D512 outgoing, cliff | 1.024 -> 0.953 | 1.089 -> 1.025 | 1.041 -> 0.985 | 1.005 -> 0.963 | 1.038 -> 1.010 |
-| D512 incoming, ms | 1.361 -> 1.267 | 3.340 -> 3.200 | 6.210 -> 5.978 | 10.38 -> 10.05 | 15.55 -> 15.04 |
-| D512 incoming, cliff | 1.026 -> 0.955 | 1.075 -> 1.033 | 1.032 -> 0.997 | 1.003 -> 0.974 | 1.042 -> 1.009 |
-| bidirectional D512, ms | 2.195 -> 2.102 | 5.544 -> 5.360 | 10.63 -> 10.06 | 17.65 -> 16.94 | 26.45 -> 25.90 |
-| bidirectional D512, cliff | 1.011 -> 0.969 | 1.080 -> 1.045 | 1.049 -> 0.993 | 1.004 -> 0.963 | 1.048 -> 1.034 |
-| bidirectional D256, ms | 0.915 -> 0.843 | 2.103 -> 1.991 | 3.758 -> 3.675 | 6.177 -> 6.046 | 9.296 -> 9.250 |
-| bidirectional D256, cliff | 1.066 -> 0.982 | 1.071 -> 1.013 | 1.028 -> 1.006 | 1.005 -> 0.983 | 1.018 -> 1.008 |
+| D256 outgoing L192 | 0.621 | 0.541 | 1.069 | 0.931 | 0.35 -> 0.42 |
+| D256 outgoing L320 | 1.396 | 1.297 | 1.072 | 0.996 | 0.95 -> 1.16 |
+| D256 incoming L320 | 1.397 | 1.295 | 1.064 | 0.986 | 0.95 -> 1.16 |
+| bidirectional D256 L320 | 2.132 | 2.009 | 1.066 | 0.998 | 1.55 -> 1.85 |
+| D384 outgoing L192 | 0.971 | 0.854 | 1.072 | 0.943 | 0.60 -> 0.64 |
+| D384 outgoing L320 | 2.259 | 2.123 | 1.075 | 1.011 | 1.51 -> 1.75 |
+| D384 incoming L320 | 2.269 | 2.114 | 1.069 | 1.001 | 1.51 -> 1.75 |
+| bidirectional D384 L192 | 1.548 | 1.352 | 1.074 | 0.941 | 0.82 -> 1.32 |
+| bidirectional D384 L320 | 3.676 | 3.478 | 1.079 | 1.018 | 2.30 -> 3.13 |
+| D512 outgoing L320 | 3.431 | 3.119 | 1.071 | 0.982 | 1.98 -> 2.32 |
+| D512 incoming L320 | 3.417 | 3.130 | 1.066 | 0.979 | 1.98 -> 2.32 |
+| bidirectional D512 L320 | 5.798 | 5.239 | 1.094 | 0.987 | 3.05 -> 4.24 |
+| D512 outgoing L448 | 6.454 | 6.080 | 1.040 | 0.984 | 3.80 -> 4.54 |
+| bidirectional D512 L448 | 10.936 | 10.249 | 1.059 | 0.991 | 5.87 -> 7.87 |
+| bidirectional D512 L576 | 18.085 | 17.402 | 0.995 | 0.957 | 9.63 -> 12.71 |
+| D512 outgoing L704 | 15.851 | 15.431 | 1.041 | 1.018 | 9.24 -> 11.19 |
+| D512 incoming L704 | 15.750 | 15.416 | 1.043 | 1.009 | 9.24 -> 11.19 |
+| bidirectional D512 L704 | 27.142 | 27.280 | 1.053 | 1.049 | 14.34 -> 18.76 |
 
-At L192 also D256 outgoing / incoming (cliff 1.061 / 1.060 -> 0.991 / 0.989), D384 outgoing / incoming (1.057 / 1.059 -> 1.031 / 1.028) and bidirectional
-D384 (1.049 -> 1.038). Still above 1.05, all at L320 with the preserved plan measured no faster than the port: D256 outgoing / incoming 1.064 / 1.056,
-D384 outgoing / incoming 1.069 / 1.056, bidirectional D384 1.055. The multiples of 128 do not change route.
+The plan keeps the preactivations for the backward, so the peak rises as in the last column. D256 one-direction from L448, D384 one-direction from
+L448 and bidirectional D384 from L448 stay on the port (the plan is slower there). The multiples of 128 do not change route.
+
+Against fa8a1a5b6, each tree in its own process, two runs per tree (L256 / 320 / 384 graphs round-robin, 21 rounds): the L320 cliff 1.063-1.098 ->
+0.978-1.020 on all nine D256 / D384 / D512 cells (outgoing, incoming, bidirectional), and L256 / L384 within +1.7 % (same route).
+
+Bidirectional D128 keeps its L320 cliff, 1.059 / 1.060 / 1.060 in three processes of 61 rounds. It is one route at L256 / 320 / 384 (no boundary) and
+the excess is tile and wave quantization spread over its kernels: K1 and the saving K3 have 800 row tiles at L320 (6.06 waves of 132 SMs, against 3.88 at
+L256 and 8.73 at L384: +21 us), `b1_fused` +25 us, b7 +8 us, and the six [128, 320, 320] contractions have no 192-token tiling (~30 us each). Tried:
+every cuBLASLt heuristic algorithm for the three contraction layouts (best 31.7-32.6 us against 29.2-30.3 us of the current call), and the
+independent contractions on parallel graph branches (cliff 1.058 -> 1.054, not kept). What is left is leftover-tile scheduling, which is not used here.
