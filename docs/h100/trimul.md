@@ -527,3 +527,49 @@ Findings that decided the design (uni D512 L320, fronts fwd / bwd, microseconds)
   runs in lockstep and the remote release of every slot adds a round trip;
 - the earlier in-warpgroup variant (two accumulator sets, the next block's first MMAs issued before the epilogue) is rejected by ptxas ("wgmma.mma_async instructions are serialized
   due to non wgmma instructions reading accumulator registers"), so it cannot overlap anything.
+
+### Training at the 64-multiple lengths, fourth round: the preserved plan at odd multiples of 64 (2026-12-16)
+
+The cliff left after the third round was a route boundary, not a tile effect: L384 / L768 train on the preserved wide plan (forward front saves the
+gate / projection preactivations, the backward has no front recompute) and every other length on the port, which is 6-13 % dearer per pair token.
+The only part of the preserved plan tied to 128-token tiles is the fused contraction + gate backward (`contract_gp_*`, 128 x 128 tiles of a pair
+plane). At odd multiples of 64 that step is `contract_gp_t64.cu` (the same fusion on 64 x 64 tiles, one warpgroup a CTA) below L512, and from L576
+the plane contraction by cuBLAS with `gp_epilogue_t64.cu` in place (the fused 64-tile kernel loses at L704); all other kernels are the L384 ones
+(run-time token count). At L320 the cuBLAS + epilogue pair takes 289 us, the fused 64-tile kernel 218 us. Cells:
+`trimul_h100.LEGACY_ODD64_TRAINING` (B = 1; listed where measured faster).
+
+Port against preserved plan, step ms (forward + backward, p_drop 0.25, warm CUDA graphs replayed round-robin, median of 15 rounds),
+cliff = (t / L) over the mean of the neighbours' t / L:
+
+| cell | port, ms | plan, ms | port, cliff | plan, cliff | peak GB, port -> plan |
+|---|---|---|---|---|---|
+| D256 outgoing L192 | 0.621 | 0.541 | 1.069 | 0.931 | 0.35 -> 0.42 |
+| D256 outgoing L320 | 1.396 | 1.297 | 1.072 | 0.996 | 0.95 -> 1.16 |
+| D256 incoming L320 | 1.397 | 1.295 | 1.064 | 0.986 | 0.95 -> 1.16 |
+| bidirectional D256 L320 | 2.132 | 2.009 | 1.066 | 0.998 | 1.55 -> 1.85 |
+| D384 outgoing L192 | 0.971 | 0.854 | 1.072 | 0.943 | 0.60 -> 0.64 |
+| D384 outgoing L320 | 2.259 | 2.123 | 1.075 | 1.011 | 1.51 -> 1.75 |
+| D384 incoming L320 | 2.269 | 2.114 | 1.069 | 1.001 | 1.51 -> 1.75 |
+| bidirectional D384 L192 | 1.548 | 1.352 | 1.074 | 0.941 | 0.82 -> 1.32 |
+| bidirectional D384 L320 | 3.676 | 3.478 | 1.079 | 1.018 | 2.30 -> 3.13 |
+| D512 outgoing L320 | 3.431 | 3.119 | 1.071 | 0.982 | 1.98 -> 2.32 |
+| D512 incoming L320 | 3.417 | 3.130 | 1.066 | 0.979 | 1.98 -> 2.32 |
+| bidirectional D512 L320 | 5.798 | 5.239 | 1.094 | 0.987 | 3.05 -> 4.24 |
+| D512 outgoing L448 | 6.454 | 6.080 | 1.040 | 0.984 | 3.80 -> 4.54 |
+| bidirectional D512 L448 | 10.936 | 10.249 | 1.059 | 0.991 | 5.87 -> 7.87 |
+| bidirectional D512 L576 | 18.085 | 17.402 | 0.995 | 0.957 | 9.63 -> 12.71 |
+| D512 outgoing L704 | 15.851 | 15.431 | 1.041 | 1.018 | 9.24 -> 11.19 |
+| D512 incoming L704 | 15.750 | 15.416 | 1.043 | 1.009 | 9.24 -> 11.19 |
+| bidirectional D512 L704 | 27.142 | 27.280 | 1.053 | 1.049 | 14.34 -> 18.76 |
+
+The plan keeps the preactivations for the backward, so the peak rises as in the last column. D256 one-direction from L448, D384 one-direction from
+L448 and bidirectional D384 from L448 stay on the port (the plan is slower there). The multiples of 128 do not change route.
+
+Against fa8a1a5b6, each tree in its own process, two runs per tree (L256 / 320 / 384 graphs round-robin, 21 rounds): the L320 cliff 1.063-1.098 ->
+0.978-1.020 on all nine D256 / D384 / D512 cells (outgoing, incoming, bidirectional), and L256 / L384 within +1.7 % (same route).
+
+Bidirectional D128 keeps its L320 cliff, 1.059 / 1.060 / 1.060 in three processes of 61 rounds. It is one route at L256 / 320 / 384 (no boundary) and
+the excess is tile and wave quantization spread over its kernels: K1 and the saving K3 have 800 row tiles at L320 (6.06 waves of 132 SMs, against 3.88 at
+L256 and 8.73 at L384: +21 us), `b1_fused` +25 us, b7 +8 us, and the six [128, 320, 320] contractions have no 192-token tiling (~30 us each). Tried:
+every cuBLASLt heuristic algorithm for the three contraction layouts (best 31.7-32.6 us against 29.2-30.3 us of the current call), and the
+independent contractions on parallel graph branches (cliff 1.058 -> 1.054, not kept). What is left is leftover-tile scheduling, which is not used here.

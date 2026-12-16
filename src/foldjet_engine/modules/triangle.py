@@ -1435,7 +1435,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 10,
+        "cuda:h100_sm90": 11,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }
@@ -1843,7 +1843,7 @@ class BidirectionalTriangleMultiplication(BackendModule, MasterWeights):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,
-        "cuda:h100_sm90": 6,
+        "cuda:h100_sm90": 7,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }
