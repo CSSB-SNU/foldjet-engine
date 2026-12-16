@@ -1,0 +1,57 @@
+{
+ "gpu": "NVIDIA RTX A6000 (sm86)",
+ "source": "Pretuned by kernels/_pretune.py (PRETUNE_VERSION 1): every candidate timed at the launches the requirements reach (triton.testing.do_bench, L2 flushed, median), top 4 kept, fastest first. Keys not re-tuned: converted from the old autotune/data/<op>/*sm90*.json (git HEAD). Keys: '<dtypes>|<shape bucket>[|<flags>]'. Shape: M = row bucket, L = length bucket, other names = exact width axes.",
+ "version": 1,
+ "ops": {
+  "mpnn_node_message_fwd_gemm_triton": {
+   "bfloat16+float32|M=1024,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.152576},
+    {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.182272},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 1.247744}
+   ],
+   "bfloat16+float32|M=16384,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 3.240448},
+    {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 5.537792},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 43.194368}
+   ],
+   "bfloat16+float32|M=2048,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.350208},
+    {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.515072},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 4.379136}
+   ],
+   "bfloat16+float32|M=256,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.058368},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.150528},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 0.948224}
+   ],
+   "bfloat16+float32|M=4096,NEIGHBORS=32|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.257024},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 3, "ms": 0.26624},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 4, "ms": 0.26624},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 16, "num_stages": 2, "ms": 0.269312}
+   ],
+   "bfloat16+float32|M=4096,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.451584},
+    {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 0.690176},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 6.13888}
+   ],
+   "bfloat16+float32|M=65536,NEIGHBORS=32|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 16}, "num_warps": 8, "num_stages": 2, "ms": 3.274752},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 3, "ms": 3.341312},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 4, "ms": 3.3664},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 2, "ms": 3.393536}
+   ],
+   "bfloat16+float32|M=8192,NEIGHBORS=32|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 8}, "num_warps": 8, "num_stages": 2, "ms": 0.431104},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 8, "num_stages": 2, "ms": 0.4352},
+    {"kwargs": {"GROUPS": 8}, "num_warps": 4, "num_stages": 3, "ms": 0.448512},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 4, "ms": 0.45056}
+   ],
+   "bfloat16+float32|M=8192,NEIGHBORS=48|SAVE_PREACT=0": [
+    {"kwargs": {"GROUPS": 16}, "num_warps": 4, "num_stages": 1, "ms": 0.84992},
+    {"kwargs": {"GROUPS": 1}, "num_warps": 4, "num_stages": 2, "ms": 1.359872},
+    {"kwargs": {"GROUPS": 16}, "num_warps": 1, "num_stages": 2, "ms": 11.282944}
+   ]
+  }
+ }
+}

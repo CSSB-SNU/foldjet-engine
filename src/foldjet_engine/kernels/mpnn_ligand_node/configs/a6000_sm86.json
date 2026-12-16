@@ -1,0 +1,27 @@
+{
+ "gpu": "NVIDIA RTX A6000 (sm86)",
+ "source": "Pretuned by kernels/_pretune.py (PRETUNE_VERSION 1): every candidate timed at the launches the requirements reach (triton.testing.do_bench, L2 flushed, median), top 4 kept, fastest first. Keys not re-tuned: converted from the old autotune/data/<op>/*sm90*.json (git HEAD). Keys: '<dtypes>|<shape bucket>[|<flags>]'. Shape: M = row bucket, L = length bucket, other names = exact width axes.",
+ "version": 1,
+ "ops": {
+  "mpnn_ligand_node_features_fwd_triton": {
+   "bfloat16+float32|M=147456|M=25": [
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 1, "ms": 0.475136},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.475648},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.477184},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.478208}
+   ],
+   "bfloat16+float32|M=589824|M=25": [
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 3.54816},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 3.601408},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 3.633152},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 3, "ms": 3.84}
+   ],
+   "bfloat16+float32|M=65536|M=25": [
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 3, "ms": 0.295936},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 1, "ms": 0.29696},
+    {"kwargs": {"BLOCK_M": 128}, "num_warps": 8, "num_stages": 2, "ms": 0.299008},
+    {"kwargs": {"BLOCK_M": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.303104}
+   ]
+  }
+ }
+}
