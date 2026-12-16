@@ -105,7 +105,7 @@ def _glue_ext():
 
 @functools.lru_cache(maxsize=1)
 def _n64_ext():
-    """RTX 5090 only: the gated inference cores with 64-query CTAs (``sm80/attn_fwd_n64_sm120.cu``), for an odd multiple of 64 tokens. Its own
+    """RTX 5090 only: the gated and ungated inference cores with 64-query CTAs (``sm80/attn_fwd_n64_sm120.cu``), for an odd multiple of 64 tokens. Its own
     extension, so ``_ext`` (and the A100 build of ops.cu) keep their keys."""
     ensure_cuda_home()
     return load_extension(
@@ -538,6 +538,30 @@ def plain_forward(
         lse = torch.empty(0, device=dev, dtype=torch.float32)
     elif lse is None:
         lse = torch.empty(samples, heads, length, device=dev, dtype=torch.float32)
+    if length % 128:  # RTX 5090, inference (``native64``): 64-query CTAs, no padding (q stands in for the gate, which is not read)
+        assert not save_lse and kpen is None and warps == 8 and native64(length, dev.index), (length, save_lse, kpen is None, warps)
+        _n64_ext().attn_fwd(
+            q,
+            k,
+            v,
+            bias,
+            q,
+            o,
+            samples,
+            length,
+            heads,
+            head_dim,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            q.stride(0),
+            o.stride(0),
+            _L2E * sm_scale,
+            _L2E,
+            _MODE_PLAIN,
+            _NOKMASK if kmask is None else kmask,
+        )
+        return o, lse
     pen, kps = _penalty(kpen, kps, length)
     args = (
         q,

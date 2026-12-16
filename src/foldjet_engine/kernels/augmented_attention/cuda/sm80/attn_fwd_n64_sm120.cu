@@ -1,4 +1,4 @@
-// attn_fwd_n64_sm120.cu -- the gated inference cores of attn_fwd_sm80.cuh with CTAs of four warps (64 queries), for the RTX 5090 (sm_120a) at
+// attn_fwd_n64_sm120.cu -- the gated and ungated inference cores of attn_fwd_sm80.cuh with CTAs of four warps (64 queries), for the RTX 5090 (sm_120a) at
 // an odd multiple of 64 tokens: the 128-query CTAs of ops.cu would need the call padded to the next multiple of 128. The kernel template is
 // the shared one (a warp owns 16 queries whatever the CTA size), only the instantiations are here, so the sm_80 build of ops.cu and its key
 // stay as they are.
@@ -31,8 +31,10 @@ void check_tokens(const torch::Tensor& t, const char* name, int64_t T, int64_t l
 
 }  // namespace
 
-// sigmoid(g) softmax(scl q k^T + bias) v written to `out` (which may be q), A samples of L tokens sharing bias [H][L][L] bf16. mode 0
-// (MODE_GATE: bias in base-2 units times bscl, head dim 16 / 32 / 48) or 3 (MODE_PGATE: bias in raw units, head dim 32 / 48 / 64); kmask as
+// sigmoid(g) softmax(scl q k^T + bias) v (mode 2: without the gate, `gate` not read) written to `out` (which may be q), A samples of L tokens
+// sharing bias [H][L][L] bf16. mode 0
+// (MODE_GATE: bias in base-2 units times bscl, head dim 16 / 32 / 48), 2 (MODE_PLAIN) or 3 (MODE_PGATE; both: bias in raw units, head dim
+// 32 / 48 / 64); kmask as
 // attn_fwd_km of ops.cu (a bool [1 or A, n <= L] key mask, or empty). L a multiple of 64.
 void attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias, torch::Tensor gate, torch::Tensor out, int64_t A, int64_t L, int64_t H,
               int64_t hd, int64_t ldq, int64_t ldk, int64_t ldv, int64_t ldg, int64_t ldo, double scl, double bscl, int64_t mode, torch::Tensor kmask) {
@@ -55,9 +57,9 @@ void attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor b
   }
   const at::cuda::CUDAGuard guard(q.device());
 #define N64(HD, MODE) if (hd == HD && mode == MODE) { launch<aa80::FwdCfg<HD, 1, 4, 2, MODE, 0, 4, 32>>(p, (int)A); return; }
-  N64(16, 0) N64(32, 0) N64(48, 0) N64(32, 3) N64(48, 3) N64(64, 3)
+  N64(16, 0) N64(32, 0) N64(48, 0) N64(32, 2) N64(48, 2) N64(64, 2) N64(32, 3) N64(48, 3) N64(64, 3)
 #undef N64
-  TORCH_CHECK(false, "attn_fwd_n64: head dim 16 / 32 / 48 (mode 0) or 32 / 48 / 64 (mode 3)");
+  TORCH_CHECK(false, "attn_fwd_n64: head dim 16 / 32 / 48 (mode 0) or 32 / 48 / 64 (modes 2, 3)");
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_fwd", &attn_fwd); }

@@ -27,6 +27,11 @@ to TokenDiTProtenix and the classes deriving from it.
 - **4** (2026-11-23): the token pair bias hoisted per (pair, weights, mask) at inference (augattn_sm80 TOKEN_BIAS, as cuda:a100_sm80 7;
   every subclass).
 
+- **(token DiT classes: Protenix 6, MiniWorld 6, Boltz2 6, RoseTTAFold3 5, Chai1 7; TokenDiTMiniWorldBiasOnly 11)** (2026-12-16): bf16
+  inference at an odd multiple of 64 tokens runs at its own length (it was padded to the next multiple of 128; the bias-only block had no
+  kernel there): 64-query attention cores (attn_fwd_n64_sm120.cu, pv_gate_n64_sm120.cu) and, in the bias-only block, measured gemm120
+  tiles for 5 samples of those lengths. Multiples of 128 take the same kernels as before.
+
 ### triton:a100_sm80 / triton:h100_sm90
 - **2** (2026-11-11): the Triton attention core returns its bias gradient head-major on the A100 / H100 (every subclass).
 
