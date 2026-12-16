@@ -523,6 +523,9 @@ def _forward(
     # heads of 16 channels on the fused front + fp16 core: q / k / v / g / u stay compact (16 channels a head; the core's loads zero-pad
     # them to 32), half the bytes of the padded layout through the front's stores, the core's loads and the out-projection
     compact = fused and h16 and compact_ok and L <= compact_l
+    # compact 16-channel heads on the native-64 core: it reads the bias as the front wrote it (no rows padded to a key tile) and, for AF3's
+    # ending node, its tiles transposed (no flip_bias kernels), as the core of the multiples of 128 does
+    t64n = t64inf and compact and _t64.infer_route(L, COMPACT) == "n64"
     dq = COMPACT if compact else dc  # channels a head in q / k / v / g / u
     wo_use = _compact_out(wo_p, H) if compact else wo_p
     btr = False  # the bias tiles the core reads transposed (set by the fused front for AF3's ending node)
@@ -576,7 +579,7 @@ def _forward(
             lnw.float().contiguous(),
             lnb.float().contiguous(),
             _wall_h(wcat, HD) if y16 else _wall16(wcat, H) if compact else _wall(wcat, HD),
-            mask if flip and mask is not None and not t64 else front_mask,
+            mask if flip and mask is not None and (t64n or not t64) else front_mask,
             L,
             H,
             H * dq,
@@ -584,14 +587,14 @@ def _forward(
             1.0 / scale,
             trans,
             h16,
-            flip and not t64,  # (t64: the flip is torch statements after the front)
+            flip and (t64n or not t64),  # (the tail-tile core: the flip is torch statements after the front)
             **fkw,
         )
         proj, sbias = res[0], res[1]
         vt = res[3] if vtargs is not None else None
         vs = vtargs[3] if vtargs is not None else None
-        btr = flip and not t64  # AF3's ending node: the front stored the bias as its rows have it; the core reads its tiles transposed
-        flip = flip and t64
+        btr = flip and (t64n or not t64)  # AF3's ending node: the front stored the bias as its rows have it; the core reads its tiles transposed
+        flip = flip and t64 and not t64n
         qkvg = None
         q, k, v, gt = ((proj[i].view(torch.float16) if h16 and (i < 3 or y16) else proj[i]).view(B, L, L, H, dq) for i in range(4))
         if calib:
@@ -637,7 +640,7 @@ def _forward(
         q, k, v, gt = _views(qkvg, B, L, HD, H, dc)
     if flip:
         sbias = _core_mod.flip_bias(sbias, mask)
-    if t64:  # the key tail of the tail-tile core: the bias rows padded to a key tile, -inf past L (a no-op on a padded bias)
+    if t64 and not t64n:  # the key tail of the tail-tile core: the bias rows padded to a key tile, -inf past L (a no-op on a padded bias)
         sbias = _t64.pad_bias(sbias)
     if gate_bias is not None and not need:  # RoseTTAFold3's gate bias, laid out like the gate's (heads padded to its channels)
         hd = gate_bias.numel() // H
@@ -655,7 +658,7 @@ def _forward(
         elif t64 and need:  # training: the bf16 tail-tile core (saved sbias padded to a key tile)
             o, lse, _, u = _t64.core_fwd(L).triattn_fwd(q, k, v, sbias, scale, need, gt, need)
         elif t64:  # the tail-tile core (the bias rows padded to a key tile, -inf past L)
-            o, lse, _, u = _t64.fwd_odd(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L))
+            o, lse, _, u = _t64.fwd_odd(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), **({"bias_transposed": True} if btr else {}))
         elif h16:  # inference: the dead trailing key tiles skipped
             o, lse, _, u = _core_mod.core_h16().triattn_fwd_h16(
                 q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr

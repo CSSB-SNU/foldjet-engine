@@ -89,6 +89,24 @@ def test_n64_core_gate_matches_base(core_name: str, dh: int, L: int) -> None:
     assert (ub.float() - un.float()).abs().max().item() < 2e-2
 
 
+@pytest.mark.parametrize("L", [192, 256, 320, 448, 576])
+@pytest.mark.parametrize("B,N,H,masked,seed", [(1, 96, 4, False, 0), (2, 37, 4, True, 1), (3, 7, 2, True, 3)])
+def test_n64_core_bias_transposed_is_the_same_read(L: int, B: int, N: int, H: int, masked: bool, seed: int) -> None:
+    """16-channel heads, AF3's ending node: a bias stored [B, H, key, query] and read through ldmatrix.trans gives the bits of the same bias stored [B, H, query, key]."""
+    _needs_h100()
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
+    q, k, v, bias, kw = _inputs(B, N, L, H, 16, masked, seed)
+    gate = torch.randn(B, N, L, H, 16, device="cuda").half()
+    core = t64.core_n64d()
+    bias = bias.contiguous()
+    stored = bias.transpose(-1, -2).contiguous()
+    plain = core.triattn_fwd_n64(q, k, v, bias, 0.25, False, gate, True, **kw)
+    trans = core.triattn_fwd_n64(q, k, v, stored, 0.25, False, gate, True, bias_transposed=True, **kw)
+    assert torch.equal(plain[0], trans[0])
+    assert torch.equal(plain[3], trans[3])
+
+
 def test_infer_route_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 

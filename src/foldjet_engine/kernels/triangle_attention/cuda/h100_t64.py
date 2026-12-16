@@ -393,7 +393,8 @@ def core_n64d(defs: tuple[str, ...] = ()):
 
 
 #: the odd 64-multiples on which ``core_n64q`` is the faster build (bit-identical outputs), per channels per head: an inclusive length range
-N64Q_L = {32: (192, 960), 16: (192, 192)}
+#: (16: none -- core_n64d has the 16-channel epilogue without the quad transpose and the transposed-bias read)
+N64Q_L = {32: (192, 960), 16: (0, -1)}
 
 
 @functools.lru_cache(maxsize=None)
