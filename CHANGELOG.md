@@ -15,7 +15,7 @@ Detailed notes of every release, including those before 1.0.2, are in [docs/rele
 - Fixed: OpenDDE-v2 at 16 samples (structural-token pair of 3968 tokens) no longer runs out of memory on an 80 GB card: the 512-wide
   triangle multiplication runs its hidden channels in two halves above 30 GiB of planes.
 - RTX 5090: these widths are not developed there. Modules whose cuda backend refuses a width run on Triton, then PyTorch
-  (`engine.unsupported` in FoldJet); details in the release notes. B200: unchanged, the new widths are refused.
+  (`engine.unsupported` in FoldJet); details in the release notes. B200: unchanged; the new widths are not measured there.
 - The H100 kernels are now two wheels (`foldjet-engine-kernels-sm90-cu129` and the new `-part2`), as the B200 ones are, because one wheel would exceed
   PyPI's 100 MiB limit.
 - Launch-config tables: keys for the new widths added without changing the table version (existing measurements stay current).
