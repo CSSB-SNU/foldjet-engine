@@ -284,7 +284,7 @@ def _cond_fold_pack(w1, b1, w2, b2):
         made.append(True)
         return (torch.cat([w1, w2]).contiguous(), w1.float().sum(1), b1.float().contiguous(), b2.float().contiguous(), (w1, b1, w2, b2))
 
-    key = tuple((t.data_ptr(), t._version, tuple(t.shape), t.dtype) for t in (w1, b1, w2, b2))
+    key = tuple((*_capture.tensor_id(t), tuple(t.shape), t.dtype) for t in (w1, b1, w2, b2))
     return (*_capture.lookup(_COND_FOLD, key, build, limit=_capture.BLOCK_CACHE_LIMIT)[:4], key, bool(made))
 
 
@@ -537,7 +537,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         heads,
         single.dtype,
         v,
-        *((w.data_ptr(), w._version) for w in weights),
+        *_capture.tensor_ids(weights),
     )
 
     def variant_pack():

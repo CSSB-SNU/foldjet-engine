@@ -60,6 +60,8 @@ NOT_WEIGHT_DERIVED = {
     "kernels/pair_embed_geom/cuda/sm100/__init__.py:_BAR": "grid-barrier words per device of the B200 fused table-gradient reduce: scratch, not derived from weights",
     "kernels/transition/cuda/fused_wide_sm80.py:_side": "the side CUDA stream per device (the 5090 fused-LayerNorm statistics overlap)",
     "kernels/outer_product_mean/cuda/ogemm_sm80.py:_PROBES": "the all-live answer per mask tensor (address, version, shape), derived from the MSA mask, not from weights",
+    "kernels/_capture.py:_STORAGE_SERIALS": "weak storage references and their serial numbers (tensor_serial: cache keys, no tensors held)",
+    "kernels/_capture.py:_TENSOR_SERIALS": "weak tensor references and their storage serial (the fast path of tensor_serial, no tensors held)",
     "kernels/_capture.py:_PINNED": "pinned keys of the registered stores (cleared with them)",
     "kernels/_capture.py:_INPUT_STORES": "the per-input stores lookup_inputs filled (registered ones) and their alive tests",
     "kernels/_capture.py:_HELD_BY_CAPTURES": "the forms capture_reads_eager captures read (held for the process: what live graphs read)",

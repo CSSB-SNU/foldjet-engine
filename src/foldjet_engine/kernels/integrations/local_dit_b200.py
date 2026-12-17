@@ -223,8 +223,8 @@ def _hoisted(store, tensor, key, build):
 
 
 def _tkey(t):
-    """A tensor's identity for a cache key: storage address, in-place version, shape, dtype, device."""
-    return (t.data_ptr(), t._version, tuple(t.shape), t.dtype, t.device)
+    """A tensor's identity for a cache key: live storage, address, in-place version (``_capture.tensor_id``), shape, dtype, device."""
+    return (*_capture.tensor_id(t), tuple(t.shape), t.dtype, t.device)
 
 
 def _kv_pack(weights, infer=False):
@@ -285,7 +285,7 @@ def _cond_tables(cond, c2_fn, n, weights, wc, cross, save, ident=False, pf=None)
 
     if save or not _hoisting():
         return build()
-    return _hoisted(_HOIST_COND, cond, (tuple((w.data_ptr(), w._version) for w in weights), n, ident), build)
+    return _hoisted(_HOIST_COND, cond, (_capture.tensor_ids(weights), n, ident), build)
 
 
 def _pair_bias(pair, n, weights, save):
@@ -306,7 +306,7 @@ def _pair_bias(pair, n, weights, save):
     return _hoisted(
         _HOIST_BIAS,
         pair,
-        ((g.data_ptr(), g._version, wb.data_ptr(), wb._version), n),
+        (_capture.tensor_ids((g, wb)), n),
         build,
     )
 
@@ -423,7 +423,7 @@ def _pair_bias_conf(pair, n, weights, save, uid, mask, n0, slide, f32=False):
     if save or not _hoisting():
         return build()
     g, wb = weights[_GAMMA], weights[_WBIAS]
-    key = ((g.data_ptr(), g._version, wb.data_ptr(), wb._version), n, "conf32" if f32 else "conf", _tkey(uid), None if mask is None else _tkey(mask), bool(slide))
+    key = (_capture.tensor_ids((g, wb)), n, "conf32" if f32 else "conf", _tkey(uid), None if mask is None else _tkey(mask), bool(slide))
     return _hoisted(_HOIST_BIAS, pair, key, build)
 
 
@@ -461,7 +461,7 @@ def _pair_bias_deferred(pair, n, weights):
             return bias
         return local.pair_bias_fwd32(z, g, wb)
 
-    key = ("tf32", (g.data_ptr(), g._version, wb.data_ptr(), wb._version), n)
+    key = ("tf32", _capture.tensor_ids((g, wb)), n)
     bias = _hoisted(_HOIST_BIAS, pair, key, build) if _hoisting() else build()
     st["defer"] = False
     return bias, st.pop("launch", None)
@@ -498,7 +498,7 @@ def _pair_bias_pre(pair, n, weights):
             return bias
         return local.pair_bias_fwd(z, g, wb)
 
-    bias = _hoisted(_HOIST_BIAS, pair, ((g.data_ptr(), g._version, wb.data_ptr(), wb._version), n), build) if _hoisting() else build()
+    bias = _hoisted(_HOIST_BIAS, pair, (_capture.tensor_ids((g, wb)), n), build) if _hoisting() else build()
     st["defer"] = False
     return bias, st.pop("eb", None)
 
@@ -1330,7 +1330,7 @@ def _cond_tables32(cond, c2_fn, n, weights, pk, cross, save):
     return _hoisted(
         _HOIST_COND,
         cond,
-        ("tf32", tuple((w.data_ptr(), w._version) for w in weights), n),
+        ("tf32", _capture.tensor_ids(weights), n),
         build,
     )
 
@@ -1350,7 +1350,7 @@ def _pair_bias32(pair, n, weights, save):
     return _hoisted(
         _HOIST_BIAS,
         pair,
-        ("tf32", (g.data_ptr(), g._version, wb.data_ptr(), wb._version), n),
+        ("tf32", _capture.tensor_ids((g, wb)), n),
         build,
     )
 
@@ -2055,7 +2055,7 @@ def _var_fwd32(
             return rows.gemm32(cat, pk.wcond, k=DS_, a_grp=2 * DS_, bias=pk.bcond, sigmask=_SIG_MOD)
 
         mod = (
-            _hoisted(_HOIST_COND, cond, ("tf32var", tuple((w.data_ptr(), w._version) for w in weights), n, ident), tables)
+            _hoisted(_HOIST_COND, cond, ("tf32var", _capture.tensor_ids(weights), n, ident), tables)
             if _hoisting()
             else tables()
         )

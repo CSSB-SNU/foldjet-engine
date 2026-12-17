@@ -35,6 +35,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.modules.functional import dropout_scale, inverse_length, sigmoid_gate
 from foldjet_engine.modules.norm import LayerNorm, RMSNorm
@@ -292,7 +293,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         if why is not None:
             return None, None, None, why
         PF = _anthropic.load("opt_core.attn.pair_fused")
-        key = tuple((p.data_ptr(), p._version, p.dtype) for p in self.parameters())
+        key = tuple((*_capture.tensor_id(p), p.dtype) for p in self.parameters())
         if getattr(self, "_anthropic_pf_key", None) != (key, pair.device):
             self._anthropic_pf = PF.pack_triattn_weights(
                 ln_w=self.ln_pair.weight,
@@ -937,7 +938,7 @@ class TriangleAttentionRF3(_TriangleAttentionFp32Softmax):
             from foldjet_engine.modules import _cueq
 
             stock = _cueq.torch_api().triangle_attention
-        key = tuple((p.data_ptr(), p._version, p.dtype) for p in self.parameters())
+        key = tuple((*_capture.tensor_id(p), p.dtype) for p in self.parameters())
         if getattr(self, "_anthropic_rf3_key", None) != key:  # the kit's _tri_weights
             with torch.no_grad():
                 bf = torch.bfloat16
@@ -1612,7 +1613,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
             "w_o": self.to_out.weight,
             "w_og": self.to_gate.weight,
         }
-        key = tuple((t.data_ptr(), t._version, t.dtype) for t in weights.values())
+        key = tuple((*_capture.tensor_id(t), t.dtype) for t in weights.values())
         if (
             getattr(self, "_anthropic_key", None) != key
         ):  # the face caches its weight packs by tensor: a new dict once the parameters change

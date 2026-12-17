@@ -46,10 +46,12 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import itertools
 import weakref
 from typing import cast
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 #: Entries a per-block cache must hold: its key names the block's own weights, so one model run touches one entry per block
 #: (24 token-DiT blocks, 48 pairformer blocks). A limit below the block count evicts every entry before its block comes
@@ -507,6 +509,61 @@ def param_forms(tag, params, build, *, inputs_scope: bool = False, capture_reads
     value = build()
     _FORMS[sk] = (tuple(weakref.ref(p) for p in params), value)
     return hold(value, False)  # made now: inside a capture its memory is the graph's pool (held by a handle only)
+
+
+# ------------------------------------------------------------------------------------------- the identity of a tensor in a cache key
+# A freed tensor's address goes to the next tensor of its size, at version 0: (data_ptr, _version) alone names another model's weight --
+# same shapes, other values -- and a cache keyed so serves the old model's pack or table, silently. A cache that keeps its source tensors
+# alive, or checks them by weak reference (``param_forms``), is safe without this; a key that does neither names them by ``tensor_id``.
+
+#: id(tensor object) -> (weak reference to it, its data_ptr, its serial): the per-call fast path (parameters are the same objects).
+_TENSOR_SERIALS: dict[int, tuple] = {}
+#: StorageImpl address -> (weak reference to the storage, serial). The weak reference keeps the StorageImpl itself from being reused, so an
+#: entry that is not expired is the storage it was made for.
+_STORAGE_SERIALS: dict[int, tuple] = {}
+_SERIAL = itertools.count(1)
+_SERIAL_PRUNE_AT = [4096]
+
+
+def tensor_serial(t: torch.Tensor) -> int:
+    """A number that names the live storage behind ``t``: the same for the same tensor, its views and its aliases (``detach``, the aliases
+    an opaque op is handed) for as long as the storage lives, and never that of a later storage at the same address. 0 for a tensor without
+    elements (nothing to tell apart; a per-call ``empty(0)`` stand-in must keep hitting) and under ``torch.compile`` tracing. Host only: no
+    kernel, no synchronisation; the same tensor object costs one dict lookup."""
+    if torch.compiler.is_compiling():
+        return 0
+    hit = _TENSOR_SERIALS.get(id(t))
+    if hit is not None and hit[0]() is t and hit[1] == t.data_ptr():
+        return hit[2]
+    return _new_serial(t)
+
+
+def _new_serial(t: torch.Tensor) -> int:
+    if t.numel() == 0:
+        return 0
+    storage = t.untyped_storage()
+    entry = _STORAGE_SERIALS.get(storage._cdata)
+    if entry is None or entry[0].expired():
+        entry = _STORAGE_SERIALS[storage._cdata] = (StorageWeakRef(storage), next(_SERIAL))
+    if len(_TENSOR_SERIALS) + len(_STORAGE_SERIALS) >= _SERIAL_PRUNE_AT[0]:
+        for k in [k for k, e in _TENSOR_SERIALS.items() if e[0]() is None]:
+            del _TENSOR_SERIALS[k]
+        for k in [k for k, e in _STORAGE_SERIALS.items() if e[0].expired()]:
+            del _STORAGE_SERIALS[k]
+        _SERIAL_PRUNE_AT[0] = max(4096, 2 * (len(_TENSOR_SERIALS) + len(_STORAGE_SERIALS)))
+    _TENSOR_SERIALS[id(t)] = (weakref.ref(t), t.data_ptr(), entry[1])
+    return entry[1]
+
+
+def tensor_id(t: torch.Tensor) -> tuple[int, int, int]:
+    """``t``'s identity for a cache key: (``tensor_serial``, data_ptr, ``_version``). An in-place update, another view and another tensor at a
+    freed one's address all miss. Add shape / dtype where the key needs them."""
+    return (tensor_serial(t), t.data_ptr(), t._version)
+
+
+def tensor_ids(tensors) -> tuple:
+    """``tensor_id`` of each."""
+    return tuple([(tensor_serial(t), t.data_ptr(), t._version) for t in tensors])
 
 
 def hoisted_table(store: dict, tensor: torch.Tensor, key, build, limit: int = 64, also=()):

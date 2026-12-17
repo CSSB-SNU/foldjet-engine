@@ -266,7 +266,7 @@ def _esm_fwd(
         wc, wp, wo, _ = _weights(weights[: len(WEIGHTS)])
         wrms, brms = _esm_cond_pack(weights, wc, infer=True)
         s2 = _padded(single, n).reshape(m, DS_).contiguous()
-        wkey = tuple((w.data_ptr(), w._version) for w in weights)
+        wkey = _capture.tensor_ids(weights)
 
         def tables():
             c2 = _padded(cond, n).reshape(cond.shape[0] * n, DC_).contiguous()
@@ -853,7 +853,7 @@ def _esm_fwd32(
     with torch.cuda.device(dev):
         pk = _esm_train_packs32(weights, qkw)[0] if save else _esm_pack32(weights, qkw, True)
         s2 = _padded(single, n).reshape(m, DS_).contiguous()
-        wkey = tuple((w.data_ptr(), w._version) for w in weights)
+        wkey = _capture.tensor_ids(weights)
         sc_ = []
 
         def tables():  # (training with a shared conditioning: [N, 1024], read at row r % N)

@@ -233,11 +233,10 @@ environments:
       - pypi: https://download.pytorch.org/whl/urllib3-1.26.13-py2.py3-none-any.whl
       - pypi: https://download.pytorch.org/whl/zipp-3.19.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/09/86/63cdd5740f566fd9de2cadc106529adee0566f2fcafe69a65767eedc1681/onnx-1.23.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/0d/4b/cca7e73984525de1b030d6d9fd84a2a1132c8a6acb8fef48bda7a54d1b25/foldjet_engine_kernels_sm100_cu129_part2-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/12/1c/2f7a13626af1edfefb5ad69234d47e3b212064a42ad2e6db59351b5ae002/nvidia_cutlass_dsl_libs_base-4.8.0-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/13/a0/fdde64cc231f52a716107bf1a1246db9dde8cb11b28278b8d9c05f7c87bd/nvidia_cutlass_dsl_libs_cu12-4.8.0-cp312-cp312-manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/1e/88/cab9de95678a87ec92d09b1e97b0ecada8174f1cd1de7c78241a8716000e/foldjet_engine_kernels_sm80_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/23/cd/066e86230ae37ed0be70aae89aabf03ca8d9f39c8aea0dec8029455b5540/opt_einsum-3.4.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/24/c2/5a47d4cf1dda5d70415a9810fcde30d29c227de83b9558a56a8bdf3f21c7/foldjet_engine_kernels_sm90_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/28/50/f203ff3a3ddfe19308efc83c5a3a29ed02bf786732ec35e68bf9162f3365/safetensors-0.8.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/2a/09/f8d8f8f31e4483c10a906437b4ce31bdf3d6d417b73fe33f1a8b59e34228/einops-0.8.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2d/6a/8a9ac7d5e2f7cf53c459bfef90ebc17a2f8cd54b665af96799d4c534840e/nodeenv-1.12.0-py3-none-any.whl
@@ -247,11 +246,12 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/38/bb/d215ee7c73b61497b28a5503f9f53523f294fcc936762b7caf90e0c1c2b5/pyparsing-3.3.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3a/5f/62d28cf019460c7f1394105b4d49d9911a9c444cb77ab0bd95a204c5a6de/numpy-2.5.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/45/56/71887fee1ab931f0ef04ba69fb1effec9614ba0fc65259605870777cd2f7/foldjet_engine_kernels_sm90_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/46/c2/59c5b6cf4b762d80de04cf60f2d0deba1da2f4172a91c41eaee8933080a8/regex-2026.11.9-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/4a/22/09e9ed5e69ee0c8c955bb6ee6d81748e4384f0cd24308ff1580387d09f7c/transformer_engine-2.19.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/4f/51/3e48ad1e5ed2c718885c1650b727196b91cdb7f38ebdf7695887b61e3ec0/foldjet_engine_kernels_sm100_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/53/a1/1681dfa1c904d4e3e72e51b55a0ff012d50b766843ef832d584abe2113c6/nvidia_ml_py-13.615.71-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/5a/83/74eea63931a26f800c6d5e2333337558fcd79f91f75979ab838a85c04377/foldjet_engine_kernels_sm120_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/60/3a/723ad221b7fef91ccd947f9fddbe84d38fa573e2723317aaa67bfde41015/platformdirs-4.12.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/67/81/4add07e5172b7ac40d8ed5ff580409a7801a4fe26d529bdd915401dabfbe/typing_inspection-0.4.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6d/56/3c862bdd297a272a37e2ba1149da01446fd3f387ee80855699bb939bf5b2/fonttools-4.66.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
@@ -270,22 +270,22 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/96/27/66cf0a6af9c109c3587d7e75014552c5e6e1c7970d1888a70157f6cb8581/cuequivariance_ops_cu12-0.12.0-py3-none-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/c9/b2622292ea83fbb4ec318f5b9ab867d0a28ab43c5717bb85b0a5f6b3b0a4/networkx-3.6.1-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/9f/60/6ebb768299d4b5583d13d746c9ac19d00d5ef77906a017053153378cdde1/foldjet_engine_kernels_sm100_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a7/8e/50f46a9c0ce8d2861a394c1347caae037ea0431d2f67d7feb151cbc4649a/filelock-3.32.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a8/af/48ac8483240de756d2438c380746e7130d1c6f75802ef22f3c6d49982787/huggingface_hub-0.36.2-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/ac/47/23622ea4338dce2fc98f294b1b9b8844c4cf862cdfdc5f47fd2a6f4ad7cd/foldjet_engine_kernels_sm100_cu129_part2-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b8/90/2b3fd67ee273163faeda6d514be70b5596eaa0fd77b60ffc294ad0b34f5f/matplotlib-3.11.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b9/3b/06260997cdc41138e58718588a6c87d0eb342bbe0dda8a6aae91d163c384/onnxscript-0.7.2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/bc/b8/9c543074918061abbefc3bd139bee22de35abedb00dde0f2d27288838962/ruff-0.16.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/bd/e0/23196d0bcd6478f4900b098e515d50c8cc1d2caffea5eabd41eaefb61134/transformer_engine_cu12-2.19.0-py3-none-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/c0/a4/eb9409ec0736e50aa70a412f16c204ed149516846912f7e6724d4c73ee53/pydantic_core-2.46.5-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/c7/f9/7d76c1eae866f5d4636401b31b6d6dd90e4b4ced1fa7cfdfcca9c60e4bd3/ml_dtypes-0.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/ca/db/a2e747ec807562c8bf793b91bb54f5621726832e79ebfab2575565f66b75/foldjet_engine_kernels_sm80_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/d7/ba/18b6e682ead424ad24bcc134339ae5d1b931cd9ae260540592a058a91279/pyright-1.1.414-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/db/f3/3996583dd2906297a637af12114deddf7658af6e683fedb83be061983fb5/protobuf-7.36.2-cp310-abi3-manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/df/64/ff35eb9e54894cf471ff4716abd3c81eb0a0626869217ce3e6ba4ccf17d7/scipy-1.18.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/df/75/6c52c58fc0fdab223feb9162886736390a6f902183d24df1508ac620a69d/nvidia_cutlass_dsl_libs_cu13-4.8.0-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/e4/f4/e96f452f7975dd2fd4d2a4af88c63205431dad7efbe63aff6e3a4b1ada17/nvidia_cutlass_dsl-4.8.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e6/23/75a281811b0436f0e604c7f02a423ee27945a6eb0f4ece68abcaba19820d/foldjet_engine_kernels_sm120_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/e7/05/c19819d5e3d95294a6f5947fb9b9629efb316b96de511b418c53d245aae6/cycler-0.12.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/e8/db/68786fdc0bfb3a9782df7304c1e577b9c5a7d14c75e98e06571cc1869b3f/apache_tvm_ffi-0.1.14.post1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/eb/47/c95ffc2009878c7aac0c5e08528022dcb885933252a88b5f170058014464/pydantic-2.13.5-py3-none-any.whl
@@ -3031,11 +3031,11 @@ packages:
   - pyyaml
   - cuda-bindings
   - ninja
-  - foldjet-engine-kernels-sm90-cu129==1.0.3 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm80-cu129==1.0.3 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm120-cu129==1.0.3 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm100-cu129==1.0.3 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm100-cu129-part2==1.0.3 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
+  - foldjet-engine-kernels-sm90-cu129==1.0.4 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
+  - foldjet-engine-kernels-sm80-cu129==1.0.4 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
+  - foldjet-engine-kernels-sm120-cu129==1.0.4 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
+  - foldjet-engine-kernels-sm100-cu129==1.0.4 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
+  - foldjet-engine-kernels-sm100-cu129-part2==1.0.4 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
   - cuequivariance-torch>=0.12,<0.13 ; extra == 'baselines'
   - flash-attn-4 ; extra == 'flash'
   - ruff==0.16.9 ; extra == 'dev'
@@ -3690,6 +3690,13 @@ packages:
   - ml-dtypes>=0.5.4
   - pillow>=12.2.0 ; extra == 'reference'
   requires_python: '>=3.10'
+- pypi: https://files.pythonhosted.org/packages/0d/4b/cca7e73984525de1b030d6d9fd84a2a1132c8a6acb8fef48bda7a54d1b25/foldjet_engine_kernels_sm100_cu129_part2-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
+  name: foldjet-engine-kernels-sm100-cu129-part2
+  version: 1.0.4
+  sha256: b75d90a499177f132f2600c3cfc2dc057ed56036753a3408c5ddff91aafab2da
+  requires_dist:
+  - torch==2.13.*
+  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/12/1c/2f7a13626af1edfefb5ad69234d47e3b212064a42ad2e6db59351b5ae002/nvidia_cutlass_dsl_libs_base-4.8.0-cp312-cp312-manylinux_2_28_x86_64.whl
   name: nvidia-cutlass-dsl-libs-base
   version: 4.8.0
@@ -3714,25 +3721,11 @@ packages:
   - nvidia-cutlass-dsl-libs-base==4.8.0
   - nvidia-cuda-nvdisasm>=13.4.0rc1,<14 ; extra == 'sass'
   requires_python: '>=3.10'
-- pypi: https://files.pythonhosted.org/packages/1e/88/cab9de95678a87ec92d09b1e97b0ecada8174f1cd1de7c78241a8716000e/foldjet_engine_kernels_sm80_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-  name: foldjet-engine-kernels-sm80-cu129
-  version: 1.0.3
-  sha256: b59e5c0d63cd1d01fb1d0a5ed4e65e4a4217ac2b1804cd579a62342c81bcaef6
-  requires_dist:
-  - torch==2.13.*
-  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/23/cd/066e86230ae37ed0be70aae89aabf03ca8d9f39c8aea0dec8029455b5540/opt_einsum-3.4.0-py3-none-any.whl
   name: opt-einsum
   version: 3.4.0
   sha256: 69bb92469f86a1565195ece4ac0323943e83477171b91d24c35afe028a90d7cd
   requires_python: '>=3.8'
-- pypi: https://files.pythonhosted.org/packages/24/c2/5a47d4cf1dda5d70415a9810fcde30d29c227de83b9558a56a8bdf3f21c7/foldjet_engine_kernels_sm90_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-  name: foldjet-engine-kernels-sm90-cu129
-  version: 1.0.3
-  sha256: 6c9eea3f401575cbead4f809fe832030ab4a1e6d7c7face0ff885e3805672393
-  requires_dist:
-  - torch==2.13.*
-  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/28/50/f203ff3a3ddfe19308efc83c5a3a29ed02bf786732ec35e68bf9162f3365/safetensors-0.8.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
   name: safetensors
   version: 0.8.0
@@ -3854,6 +3847,13 @@ packages:
   - sphinx ; extra == 'docs'
   - gmpy2>=2.1.0a4 ; platform_python_implementation != 'PyPy' and extra == 'gmpy'
   - pytest>=4.6 ; extra == 'tests'
+- pypi: https://files.pythonhosted.org/packages/45/56/71887fee1ab931f0ef04ba69fb1effec9614ba0fc65259605870777cd2f7/foldjet_engine_kernels_sm90_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
+  name: foldjet-engine-kernels-sm90-cu129
+  version: 1.0.4
+  sha256: 331b0766f35103b426f09b208dd7b00e73774c674efeda7fb3254b9c0a13a009
+  requires_dist:
+  - torch==2.13.*
+  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/46/c2/59c5b6cf4b762d80de04cf60f2d0deba1da2f4172a91c41eaee8933080a8/regex-2026.11.9-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
   name: regex
   version: 2026.11.9
@@ -3876,17 +3876,17 @@ packages:
   - transformer-engine-torch==2.19.0 ; extra == 'pytorch'
   - transformer-engine-jax==2.19.0 ; extra == 'jax'
   requires_python: '>=3.10.0'
+- pypi: https://files.pythonhosted.org/packages/4f/51/3e48ad1e5ed2c718885c1650b727196b91cdb7f38ebdf7695887b61e3ec0/foldjet_engine_kernels_sm100_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
+  name: foldjet-engine-kernels-sm100-cu129
+  version: 1.0.4
+  sha256: c392b149c8cbf75feb2534e24730334f85f45c72da4c27a34a7892697a74f285
+  requires_dist:
+  - torch==2.13.*
+  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/53/a1/1681dfa1c904d4e3e72e51b55a0ff012d50b766843ef832d584abe2113c6/nvidia_ml_py-13.615.71-py3-none-any.whl
   name: nvidia-ml-py
   version: 13.615.71
   sha256: 959bf4adf6fe1308e4bd739e722236b0d1ec8392e2cefad33ff70c311380b9b6
-- pypi: https://files.pythonhosted.org/packages/5a/83/74eea63931a26f800c6d5e2333337558fcd79f91f75979ab838a85c04377/foldjet_engine_kernels_sm120_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-  name: foldjet-engine-kernels-sm120-cu129
-  version: 1.0.3
-  sha256: 698f13bef0965db01e8c5a66ad94b59c31b8f8f814875e1e2ce15c438f1e7be8
-  requires_dist:
-  - torch==2.13.*
-  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/60/3a/723ad221b7fef91ccd947f9fddbe84d38fa573e2723317aaa67bfde41015/platformdirs-4.12.0-py3-none-any.whl
   name: platformdirs
   version: 4.12.0
@@ -4166,13 +4166,6 @@ packages:
   - pytest-mpl ; extra == 'test-extras'
   - pytest-randomly ; extra == 'test-extras'
   requires_python: '>=3.11,!=3.14.1'
-- pypi: https://files.pythonhosted.org/packages/9f/60/6ebb768299d4b5583d13d746c9ac19d00d5ef77906a017053153378cdde1/foldjet_engine_kernels_sm100_cu129-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-  name: foldjet-engine-kernels-sm100-cu129
-  version: 1.0.3
-  sha256: 667fd85553e5797421d49ec70e4b0989938a6fef7fd10bf6e055fb37a73a23cc
-  requires_dist:
-  - torch==2.13.*
-  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl
   name: sympy
   version: 1.14.0
@@ -4326,13 +4319,6 @@ packages:
   - types-tqdm ; extra == 'dev'
   - types-urllib3 ; extra == 'dev'
   requires_python: '>=3.8.0'
-- pypi: https://files.pythonhosted.org/packages/ac/47/23622ea4338dce2fc98f294b1b9b8844c4cf862cdfdc5f47fd2a6f4ad7cd/foldjet_engine_kernels_sm100_cu129_part2-1.0.3-cp312-cp312-manylinux_2_28_x86_64.whl
-  name: foldjet-engine-kernels-sm100-cu129-part2
-  version: 1.0.3
-  sha256: 8da88fda9bca8d148cfaec603c3482335626a6210ceeed1f1b747fd977820bda
-  requires_dist:
-  - torch==2.13.*
-  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/b8/90/2b3fd67ee273163faeda6d514be70b5596eaa0fd77b60ffc294ad0b34f5f/matplotlib-3.11.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
   name: matplotlib
   version: 3.11.2
@@ -4396,6 +4382,13 @@ packages:
   - pylint>=2.6.0 ; extra == 'dev'
   - pyink ; extra == 'dev'
   requires_python: '>=3.10'
+- pypi: https://files.pythonhosted.org/packages/ca/db/a2e747ec807562c8bf793b91bb54f5621726832e79ebfab2575565f66b75/foldjet_engine_kernels_sm80_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
+  name: foldjet-engine-kernels-sm80-cu129
+  version: 1.0.4
+  sha256: 79c5e7e13a375b1a8c88b496ee26c0c8f0a19ecfe1e95d998c2b58c5f5b96aa3
+  requires_dist:
+  - torch==2.13.*
+  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/d7/ba/18b6e682ead424ad24bcc134339ae5d1b931cd9ae260540592a058a91279/pyright-1.1.414-py3-none-any.whl
   name: pyright
   version: 1.1.414
@@ -4482,6 +4475,13 @@ packages:
   - nvidia-cutlass-dsl-libs-qnx-cu12==4.8.0 ; extra == 'qnx'
   - nvidia-cutlass-dsl-libs-qnx-cu13==4.8.0 ; extra == 'qnx-cu13'
   requires_python: '>=3.10'
+- pypi: https://files.pythonhosted.org/packages/e6/23/75a281811b0436f0e604c7f02a423ee27945a6eb0f4ece68abcaba19820d/foldjet_engine_kernels_sm120_cu129-1.0.4-cp312-cp312-manylinux_2_28_x86_64.whl
+  name: foldjet-engine-kernels-sm120-cu129
+  version: 1.0.4
+  sha256: a494c166c81bb39fab556e4e1e8dd399d2db23a4f7d072b9bc39eb35807324e2
+  requires_dist:
+  - torch==2.13.*
+  requires_python: ==3.12.*
 - pypi: https://files.pythonhosted.org/packages/e7/05/c19819d5e3d95294a6f5947fb9b9629efb316b96de511b418c53d245aae6/cycler-0.12.1-py3-none-any.whl
   name: cycler
   version: 0.12.1
