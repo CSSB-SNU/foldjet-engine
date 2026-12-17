@@ -33,11 +33,12 @@ dependencies = [
   "pyyaml",         # measure/config.py: measurement configs
   "cuda-bindings",  # kernels/trimul_inproj/cuda: the H100 TriMul driver API (torch 2.13 cu129 already pins it to 12.x: >=12.9.4,<13)
   "ninja",          # torch.utils.cpp_extension: every JIT build of a CUDA kernel (A100, or a Python / torch without prebuilt kernels)
-  # The prebuilt H100 (sm90), A100 (sm80), RTX 5090 (sm120) and B200 (sm100, two wheels) kernels (CUDA 12.9 / torch 2.13 / CPython 3.12), all installed into
+  # The prebuilt H100 (sm90, two wheels), A100 (sm80), RTX 5090 (sm120) and B200 (sm100, two wheels) kernels (CUDA 12.9 / torch 2.13 / CPython 3.12), all installed into
   # foldjet_engine/_prebuilt/ (content-keyed paths; the few arch-independent artifacts, multi-arch fatbins / host-only glue, share a
   # key and are shipped by both, either copy serves both GPUs); elsewhere a kernel
   # JIT-builds on first use (needs a CUDA toolkit; the CUTLASS / MathDx headers are fetched by kernels/_headers.py, see docs/install.md).
   'foldjet-engine-kernels-sm90-cu129==1.0.5; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
+  'foldjet-engine-kernels-sm90-cu129-part2==1.0.5; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # from 1.0.5: the H100 kernels no longer fit one wheel (PyPI 100 MiB per file)
   'foldjet-engine-kernels-sm80-cu129==1.0.5; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',
   'foldjet-engine-kernels-sm120-cu129==1.0.5; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # RTX 5090 (sm_120a), from 2.5.8
   'foldjet-engine-kernels-sm100-cu129==1.0.5; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"',   # B200 (sm_100a), from 3.0.12; two wheels (PyPI 100 MiB per file)

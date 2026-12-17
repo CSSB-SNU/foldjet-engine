@@ -31,7 +31,7 @@ Details, offline header setup and troubleshooting: [docs/install.md](https://git
 
 | card | key | `cuda` backend | prebuilt kernels wheel | benchmarks |
 |---|---|---|---|---|
-| NVIDIA H100 | `h100_sm90` | sm_90a kernels (wgmma, TMA, CUTLASS where used) | `foldjet-engine-kernels-sm90-cu129` | [h100_sm90](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md) |
+| NVIDIA H100 | `h100_sm90` | sm_90a kernels (wgmma, TMA, CUTLASS where used) | `foldjet-engine-kernels-sm90-cu129` + `-part2` (since 1.0.5; split for PyPI's 100 MiB limit) | [h100_sm90](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md) |
 | NVIDIA A100 | `a100_sm80` | sm_80 kernels (mma.sync) | `foldjet-engine-kernels-sm80-cu129` | [a100_sm80](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md) |
 | NVIDIA RTX 5090 | `5090_sm120` | the sm_80 kernels compiled for sm_120a | `foldjet-engine-kernels-sm120-cu129` | [5090_sm120](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/5090_sm120/README.md) |
 | NVIDIA B200 | `b200_sm100` | sm_100a kernels (tcgen05, TMEM, TMA) | `foldjet-engine-kernels-sm100-cu129` + `-part2` (since 3.0.12; split for PyPI's 100 MiB limit) | — (development log: [docs/b200](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/b200/README.md)) |
