@@ -171,8 +171,8 @@ def _eps_reason(module) -> str | None:
 
 
 def _a100(single) -> bool:
-    """An A100 (sm_80) or an RTX 5090 (sm_120a builds of the same sm_80 sources, ``kernels/_sm120.py``)."""
-    return single.is_cuda and _devcap(single.device) in ((8, 0), (12, 0))
+    """An A100 (sm_80), an RTX A5000 / A6000 (sm_86) or an RTX 5090 (sm_120a): builds of the same sm_80 sources (``kernels/_sm120.py``)."""
+    return single.is_cuda and _devcap(single.device) in ((8, 0), (8, 6), (12, 0))
 
 
 def _atom_sm80(single) -> bool:

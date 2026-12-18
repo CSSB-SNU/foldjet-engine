@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 
 from foldjet_engine.kernels._nvcc import ensure_cuda_home, host_flags
-from foldjet_engine.kernels._sm120 import building_sm120
+from foldjet_engine.kernels._sm120 import building_small_smem
 from foldjet_engine.kernels._sm120 import sm80_load_extension as load_extension  # sm_120a: same sources (kernels/_sm120.py)
 
 _dir = Path(__file__).parent
@@ -38,7 +38,7 @@ def _ext():
         ],
         extra_cflags=["-std=c++17", "-O3"],
         # sm_120a: the fp32 block's explicit cuBLASLt GEMMs (lt_f32_sm120.cuh)
-        **({"extra_ldflags": ["-lcublasLt"]} if building_sm120() else {}),
+        **({"extra_ldflags": ["-lcublasLt"]} if building_small_smem() else {}),
         verbose=False,
     )
 

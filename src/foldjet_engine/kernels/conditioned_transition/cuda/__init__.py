@@ -1296,6 +1296,9 @@ def prebuild(target, rows):
     if target.arch == "sm120":  # RTX 5090: the same two extensions built for sm_120a (kernels/_sm120_builds.py)
         yield from _prebuild_sm120(rows)
         return
+    if target.arch == "sm86":  # RTX A5000 / A6000: the same two extensions built for sm_86 (the 99 KB variants, kernels/_sm120_builds.py)
+        yield from _prebuild_sm86(rows)
+        return
     if target.arch == "sm100":  # B200: the token DiT rows / training rows / SwiGLU GEMM builds (_prebuild_sm100)
         yield from _prebuild_sm100(rows)
         return
@@ -1520,6 +1523,19 @@ def _prebuild_sm120(rows):
 
     yield sm80._ext_sm120
     yield adaln_sm80._ext_sm120
+
+
+def _prebuild_sm86(rows):
+    """The RTX A5000 / A6000 builds of the AdaLN rows and the ConditionedTransition tail: the sm_80 sources for sm_86 (``-DMWE_SM120``: the
+    99 KB variants), the extensions of the token DiT classes the 5090 path serves."""
+    if not any(r["module"] in _SM120_TOKEN for r in rows):
+        return
+    from foldjet_engine.kernels.adaln.cuda import sm80 as adaln_sm80
+
+    from . import sm80
+
+    yield sm80._ext.sm86
+    yield adaln_sm80._ext.sm86
 
 
 _B200_CORES: dict = {}

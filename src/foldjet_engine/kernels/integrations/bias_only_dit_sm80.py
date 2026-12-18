@@ -52,7 +52,7 @@ LAYOUTS = ((16, 48), (24, 32), (12, 64), (16, 64))
 
 def _a100(t: torch.Tensor) -> bool:
     # 12.0: RTX 5090, sm_120a build (kernels/_sm120.py)
-    return t.is_cuda and torch.cuda.get_device_capability(t.device) in ((8, 0), (12, 0))
+    return t.is_cuda and torch.cuda.get_device_capability(t.device) in ((8, 0), (8, 6), (12, 0))
 
 
 def _core():
@@ -107,7 +107,7 @@ def refusal(module, single, cond, pair, mask, bias, grad: bool) -> str | None:
         return (
             f"A100: {heads} heads x {da // heads if da % heads == 0 else da / heads} (the sm_80 core: 16 x 48, 24 x 32, 12 x 64, 16 x 64)"
         )
-    if grad and dt is F32 and da // heads == 64 and torch.cuda.get_device_capability(single.device) == (12, 0):
+    if grad and dt is F32 and da // heads == 64 and torch.cuda.get_device_capability(single.device) in ((8, 6), (12, 0)):
         return "RTX 5090: fp32 training at head width 64 (the TF32 bias-gradient core needs 131 KB of shared memory; the card has 99 KB a block)"
     dp = at.ln_pair.weight.shape[0]
     if tuple(pair.shape) != (1, length, length, dp):
@@ -119,7 +119,7 @@ def refusal(module, single, cond, pair, mask, bias, grad: bool) -> str | None:
         return "A100: mask must be a bool [1, L] key mask"
     if any(n.eps != EPS for n in (at.ln_pair, at.ada_ln_in.ln_in, at.ada_ln_in.ln_cond)):
         return "A100: LayerNorm eps != 1e-5"
-    sm120 = torch.cuda.get_device_capability(single.device) == (12, 0)
+    sm120 = torch.cuda.get_device_capability(single.device) in ((8, 6), (12, 0))
     if sm120 and not adaln_sm80.serves(at.ada_ln_in, single, cond, dt, grad):
         return "the AdaLN: kernels/integrations/adaln_sm80 has no sm_120a build yet (the AdaLN / ConditionedTransition port), or the call is outside its range"
     if sm120 and not ct_sm80.serves(module.transition, single, cond, dt, grad):

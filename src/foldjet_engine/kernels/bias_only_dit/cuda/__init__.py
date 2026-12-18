@@ -1053,8 +1053,8 @@ def prebuild(target, rows):
     modes required come from ``rows``. The extensions take no model dims (one build serves every width). The sm_100a cubins of this
     family are launched through ``augmented_attention.cuda.sm100`` (B200 only)."""
     if (
-        target.arch in ("sm80", "sm120")
-        # A100 (sm120: the same builds for sm_120a) (integrations/bias_only_dit_sm80.py): the sm_80 cores and the portable row kernels (bf16;
+        target.arch in ("sm80", "sm120", "sm86")
+        # A100 (sm120 / sm86: the same builds for sm_120a / sm_86) (integrations/bias_only_dit_sm80.py): the sm_80 cores and the portable row kernels (bf16;
         # fp32 rows32)
     ):
         from . import sm80, tf32

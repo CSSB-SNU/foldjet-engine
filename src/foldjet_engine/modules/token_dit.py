@@ -411,14 +411,15 @@ def _native_reason(single: torch.Tensor) -> str | None:
 
 
 def _a100(single: torch.Tensor) -> bool:
-    """A CUDA tensor on an A100 (sm_80) or an RTX 5090 (sm_120a builds of the same sources, ``kernels/_sm120.py``): the cards of the
+    """A CUDA tensor on an A100 (sm_80), an RTX A5000 / A6000 (sm_86) or an RTX 5090 (sm_120a builds of the same sources, ``kernels/_sm120.py``): the cards of the
     ``"cuda"`` backend's sm_80 paths (``kernels/integrations/*_sm80.py``)."""
-    return single.is_cuda and _devcap(single.device) in ((8, 0), (12, 0))
+    return single.is_cuda and _devcap(single.device) in ((8, 0), (8, 6), (12, 0))
 
 
 def _card(single: torch.Tensor) -> str:
     """The card the sm_80 paths run on, for refusal reasons."""
-    return "RTX 5090 (sm_120a build of the sm_80 path)" if _devcap(single.device) == (12, 0) else "A100"
+    cap = _devcap(single.device)
+    return "RTX 5090 (sm_120a build of the sm_80 path)" if cap == (12, 0) else "RTX A5000 / A6000 (sm_86 build of the sm_80 path)" if cap == (8, 6) else "A100"
 
 
 def _a100_dtype(

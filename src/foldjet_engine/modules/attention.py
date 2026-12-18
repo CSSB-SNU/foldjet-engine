@@ -84,8 +84,8 @@ def bf16_pair_bias_logits(pair: torch.Tensor, gamma: torch.Tensor, weight: torch
 # ------------------------------------------------------------------------------------------------------------------- "triton" core
 #: the head widths the Triton pair-bias attention core (kernels/augmented_attention/triton/main.py) is built for
 TRITON_MAX_HEAD_DIM = 64
-#: the cards whose ``cuda`` backend runs the sm_80 sources: the A100 and the RTX 5090 (sm_120a builds of them, kernels/_sm120.py)
-_SM80_BUILDS = ((8, 0), (12, 0))
+#: the cards whose ``cuda`` backend runs the sm_80 sources: the A100, the RTX A5000 / A6000 (sm_86 builds) and the RTX 5090 (sm_120a builds of them, kernels/_sm120.py)
+_SM80_BUILDS = ((8, 0), (8, 6), (12, 0))
 
 
 def _triton_core_reason(x: torch.Tensor, head_dim: int) -> str | None:

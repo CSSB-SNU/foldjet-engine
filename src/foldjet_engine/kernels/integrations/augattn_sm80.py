@@ -283,7 +283,7 @@ def _hoist_token_bias(save: bool, batch: int, mask_kind: int, heads: int, padded
         and not (torch.is_grad_enabled() and pair.requires_grad)
         and heads * padded * padded * dt.itemsize <= TOKEN_BIAS_HOIST_MAX_BYTES
         and os.environ.get("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1") != "0"
-        and _devcap(pair.device) in ((8, 0), (12, 0))  # A100 and RTX 5090 (same sources, sm_120a)
+        and _devcap(pair.device) in ((8, 0), (8, 6), (12, 0))  # A100, RTX A5000 / A6000 (sm_86) and RTX 5090 (same sources, sm_120a)
     )
 
 
@@ -473,7 +473,7 @@ def _fwd(
         10:
     ]  # the flat q / k LayerNorm's (weight, bias) x 2 (4 tensors), the per-head RMSNorm's weights q, k (2 tensors), or none
     # the resident projection takes 128 KB of shared memory per block: A100 only (the RTX 5090 has 99 KB; its sm_120a build takes cuBLAS)
-    qkvg_native = gated and not flat and not save and batch == 1 and a == 5 and length in (2048, 4096) and not _sm120.is_sm120(xs.device)
+    qkvg_native = gated and not flat and not save and batch == 1 and a == 5 and length in (2048, 4096) and not _sm120.is_small_smem(xs.device)
     tiled_qkvg = (
         gated
         and not flat

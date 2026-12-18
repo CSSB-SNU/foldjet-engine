@@ -443,7 +443,7 @@ def prebuild(target, rows):
     from foldjet_engine.kernels._prebuild import _kv
 
     if (
-        target.arch in ("sm80", "sm120")
+        target.arch in ("sm80", "sm120", "sm86")
         # the A100 builds (sm120: the same ones compiled for sm_120a, kernels/_sm120.py): prebuild_sm80.py (token / atom DiT attention) and
         # _sm80_apb (AttentionPairBias rows)
     ):
@@ -451,7 +451,7 @@ def prebuild(target, rows):
 
         yield from prebuild_sm80(rows)
         yield from _sm80_apb(rows)
-        if target.arch == "sm80":  # A100 only (the RTX 5090 does not serve them): the pair backward at d_pair 320 / 448 (sm80._ext_x)
+        if target.arch == "sm80":  # A100 only (the RTX 5090 and A5000 / A6000 do not serve them): the pair backward at d_pair 320 / 448 (sm80._ext_x)
             yield from _sm80_apb_x(rows)
         return
     if target.arch == "sm100":  # B200: prebuild_sm100.py (augattn_sm100 cores, b200_atom / b200_atom_local)
