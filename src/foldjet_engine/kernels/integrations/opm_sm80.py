@@ -74,7 +74,7 @@ def refusal(
 ) -> str | None:
     """Why the sm_80 kernels cannot run this call, or ``None`` (the contract above). Shapes, dtypes and the device only, plus the build."""
     if not _card.device_ok(msa):
-        return "the sm_80 OuterProductMean kernels are the A100 (capability 8.0) and RTX 5090 (12.0, sm_120a) builds"
+        return "the sm_80 OuterProductMean kernels are the A100 (capability 8.0), RTX A5000 / A6000 (8.6, sm_86) and RTX 5090 (12.0, sm_120a) builds"
     if getattr(module, "groups", 1) > 1:
         return "grouped OPM (Chai-1): no sm_80 build"
     if module.mask_interchain and token_asym_id is not None:
@@ -84,8 +84,8 @@ def refusal(
     extra = _sm80().extra(d_msa, ch, cz)
     if extra and module.ln_msa.weight is not None and module.ln_msa.bias is not None and module.to_out.weight.shape[1] == ch * ch:
         # the extra widths (d_msa 192 / d_pair 448): A100 forward and backward (sm80/ops_x.cu)
-        if _card.sm120():
-            return f"d_msa {d_msa}, d_pair {cz}: the extra sm_80 widths are A100 builds (not the RTX 5090)"
+        if _card.small_smem():
+            return f"d_msa {d_msa}, d_pair {cz}: the extra sm_80 widths are A100 builds (not the RTX 5090, A5000 or A6000: 99 KB of shared memory)"
     elif (
         module.ln_msa.weight is None
         or module.ln_msa.bias is None
@@ -238,7 +238,7 @@ def _pipeline_enabled(msa: torch.Tensor, leaves: list[torch.Tensor]) -> bool:
 
 def _native128_pipeline_enabled(msa: torch.Tensor, leaves: list[torch.Tensor]) -> bool:
     return (
-        not _card.sm120()  # the A100-tuned short pipeline (pipeline_native128_sm80) is not built for the RTX 5090
+        not _card.small_smem()  # the A100-tuned short pipeline (pipeline_native128_sm80) is not built for the 99 KB cards
         and len(leaves) == 6  # (no projection biases)
         and msa.shape[1:3] == (1024, 128)
         and msa.shape[-1] == 64

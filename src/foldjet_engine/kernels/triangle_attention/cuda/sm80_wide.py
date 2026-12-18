@@ -91,8 +91,8 @@ def cfg_for(d_pair: int, d_hidden: int, n_head: int) -> Cfg | None:
     if hd not in (16, 32) or d_pair % 64 or not 64 <= d_pair <= MAX_D:
         return None
     fused = d_pair in (64, 128) and n_head in (2, 4)
-    if fused and _arch.sm120_build() and d_pair == 128 and n_head == 4:  # (a 16-channel head pads to 32: hidden 128 either way)
-        fused = False  # RTX 5090: the d_pair-128 / hidden-128 weights (133 KiB) do not fit 99 KB of shared memory -- the rows engine
+    if fused and _arch.small_build() and d_pair == 128 and n_head == 4:  # (a 16-channel head pads to 32: hidden 128 either way)
+        fused = False  # RTX 5090, A5000 / A6000: the d_pair-128 / hidden-128 weights (133 KiB) do not fit 99 KB of shared memory -- the rows engine
     return Cfg(d_pair, n_head, hd, fused)
 
 

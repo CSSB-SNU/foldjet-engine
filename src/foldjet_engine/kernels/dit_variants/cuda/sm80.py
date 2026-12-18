@@ -128,7 +128,7 @@ def _load(name: str, device_index: int):
     stem, func, smem = _KERNELS[name]
     if name == "h_fwd" and _sm120._target() is None:
         smem -= _F_STAGE  # single-stage on sm_80 only (cubin)
-    if name == "h_dkv32" and _sm120.building_sm120():
+    if name == "h_dkv32" and _sm120.building_small_smem():
         smem -= 4 * 16 * 132 * 4  # the sm_120a build reads the bias band from global memory (lattn90_tf32.cu, MWE_SM120): 99 KB per block
     with torch.cuda.device(device_index):
         return driver.Kernel(cubin(stem), func, smem)

@@ -163,7 +163,7 @@ def bias_pack(
 
 @functools.lru_cache(maxsize=8)
 def _ampere_cached(index: int) -> bool:
-    return torch.cuda.get_device_capability(index) in ((8, 0), (12, 0))  # 12.0: the RTX 5090 (sm_120a build, kernels/_sm120.py)
+    return torch.cuda.get_device_capability(index) in ((8, 0), (8, 6), (12, 0))  # 12.0: the RTX 5090; 8.6: the A5000 / A6000 (the same 99 KB build) (sm_120a build, kernels/_sm120.py)
 
 
 @torch.compiler.assume_constant_result
@@ -350,9 +350,9 @@ def _dq_schedule(samples: int, head_dim: int = HD) -> tuple[int, int, int]:
 
 
 def _sm120_build() -> bool:
-    from foldjet_engine.kernels._sm120 import building_sm120
+    from foldjet_engine.kernels._sm120 import building_small_smem
 
-    return building_sm120()
+    return building_small_smem()
 
 
 def backward(
@@ -759,9 +759,9 @@ def pair_bias_forward(
 
 def _smem_cap() -> int:
     """The opt-in shared memory per block the generic pair-bias kernels may take: 160 KB (A100), 99 KB on the RTX 5090 (``ops.cu``'s ``AA80_SMEM_CAP``)."""
-    from foldjet_engine.kernels._sm120 import SMEM_MAX, building_sm120
+    from foldjet_engine.kernels._sm120 import SMEM_MAX, building_small_smem
 
-    return SMEM_MAX if building_sm120() else 160 * 1024
+    return SMEM_MAX if building_small_smem() else 160 * 1024
 
 
 #: head counts of the generic pair-bias kernel (``pair_bias_gen``)

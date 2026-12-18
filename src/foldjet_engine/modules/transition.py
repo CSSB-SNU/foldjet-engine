@@ -20,6 +20,7 @@ from foldjet_engine.modules.norm import (
     a100,
     b200,
     h100_unsupported,
+    sm86,
     sm120,
     triton_unsupported,
 )
@@ -358,7 +359,7 @@ class Transition(BackendModule, MasterWeights):
         return None
 
     def _supports_cuda(self, x: torch.Tensor) -> str | None:
-        if a100(x) or sm120(x):  # A100 / RTX 5090: the sm_80 sources (built for sm_120a on the 5090)
+        if a100(x) or sm120(x) or sm86(x):  # A100 / RTX 5090 / RTX A5000, A6000: the sm_80 sources (built for sm_120a on the 5090, for sm_86 on the A5000 / A6000)
             return self._supports_cuda_sm80(x)
         if b200(x):
             return self._supports_cuda_sm100(x)
@@ -389,7 +390,7 @@ class Transition(BackendModule, MasterWeights):
     def _forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return x
-        if a100(x) or sm120(x):
+        if a100(x) or sm120(x) or sm86(x):
             from foldjet_engine.kernels.transition.cuda import transition_sm80
 
             out = transition_sm80(

@@ -47,12 +47,31 @@ def is_sm120(device: torch.device | None = None) -> bool:
     return is_sm120_index(torch.cuda.current_device() if index is None else index)
 
 
+@torch.compiler.assume_constant_result
+def is_small_smem_index(index: int) -> bool:
+    """Compute capability 12.0 (RTX 5090) or 8.6 (RTX A5000 / A6000): 99 KB of shared memory a block, the sources' ``MWE_SM120`` budget (a per-device constant)."""
+    return _capability(index) in ((12, 0), (8, 6))
+
+
+def is_small_smem(device: torch.device | None = None) -> bool:
+    """A CUDA device with 99 KB of shared memory a block (``None``: the current device): the RTX 5090 or an sm_86 card."""
+    if device is not None and device.type != "cuda":
+        return False
+    index = None if device is None else device.index
+    return is_small_smem_index(torch.cuda.current_device() if index is None else index)
+
+
 def building_sm120() -> bool:
     """Whether sm_80 builders compile for sm_120a now: ``FOLDJET_ENGINE_BUILD_ARCH`` (``sm120`` / ``sm80``) if set, else the current device."""
     forced = os.environ.get(ENV, "").lower().removeprefix("sm").removeprefix("_").rstrip("a")
     if forced:
         return forced == "120"
     return torch.cuda.is_available() and is_sm120()
+
+
+def building_small_smem() -> bool:
+    """Whether sm_80 builders compile for a card with 99 KB of shared memory a block now: the RTX 5090 or an sm_86 card (RTX A5000 / A6000)."""
+    return building_sm120() or building_sm86()
 
 
 def building_sm100() -> bool:
@@ -65,12 +84,24 @@ def building_sm100() -> bool:
     return torch.cuda.is_available() and _capability(torch.cuda.current_device()) == (10, 0)
 
 
+def building_sm86() -> bool:
+    """Whether sm_80 builders compile for sm_86 now (RTX A5000 / A6000: the A100 mma.sync kernels, 99 KB of shared memory a block like the RTX 5090):
+    ``FOLDJET_ENGINE_BUILD_ARCH=sm86`` if set, else the current device is capability 8.6. The extension name gets ``_sm86``; ``-DMWE_SM86`` and
+    the 99 KB guards of the sources (``-DMWE_SM120``) are defined."""
+    forced = os.environ.get(ENV, "").lower().removeprefix("sm").removeprefix("_").rstrip("a")
+    if forced:
+        return forced == "86"
+    return torch.cuda.is_available() and _capability(torch.cuda.current_device()) == (8, 6)
+
+
 def _target() -> str | None:
-    """The arch an sm_80 builder retargets to now: "120a" (RTX 5090), "100a" (B200) or None (the sm_80 build itself)."""
+    """The arch an sm_80 builder retargets to now: "120a" (RTX 5090), "100a" (B200), "86" (RTX A5000 / A6000) or None (the sm_80 build itself)."""
     if building_sm120():
         return "120a"
     if building_sm100():
         return "100a"
+    if building_sm86():
+        return "86"
     return None
 
 
@@ -90,7 +121,10 @@ def _retarget(flags: list[Any], arch: str = "120a") -> list[Any]:
             continue
         else:
             out.append(f)
-    return [*out, f"-DMWE_SM{arch.rstrip('a')}"]
+    defs = [f"-DMWE_SM{arch.rstrip('a')}"]
+    if arch == "86":  # the sources' 99 KB shared-memory guards are the RTX 5090's (MWE_SM120): the same limit
+        defs.append("-DMWE_SM120")
+    return [*out, *defs]
 
 
 def sm80_load_extension(name: str, sources: list[str], **kwargs: Any) -> Any:

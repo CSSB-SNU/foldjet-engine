@@ -54,7 +54,7 @@ def transition_sm80(x, ln_weight, ln_bias, wa, wb, ws, eps, fp8=True):
     (the caller refuses: there is no fallback; a build failure raises ``_nvcc.KernelBuildError``). bf16 activations; the parameters
     bf16 or fp32 masters (cast inside, outside autograd, so a master's gradient is fp32). fp32 activations (TF32 allowed): ``fused_wide_sm80.transition_f32_sm80`` (D in ``F32_WIDTHS``, hidden a multiple of 64)."""
     from . import fused_fwd_sm80, fused_sm80, fused_wide_sm80
-    from ..._sm120_builds import is_sm120
+    from ..._sm120_builds import small_smem
 
     # fp32 with TF32 off: IEEE fp32 products, the engine's own fp32 kernels (kernels/ieee_f32)
     if x.dtype is torch.float32 and not fused_wide_sm80.tf32_allowed():
@@ -76,7 +76,7 @@ def transition_sm80(x, ln_weight, ln_bias, wa, wb, ws, eps, fp8=True):
 
         if fp8_sm120.POLICY is not None and fp8_sm120.serves(x, wa, ws):
             return fp8_sm120.inference(x, ln_weight, ln_bias, wa, wb, ws, eps)
-    if x.dtype is torch.bfloat16 and not grad and is_sm120(x.device) and not fused_fwd_sm80.supports(x.shape[-1], wa.shape[0]):
+    if x.dtype is torch.bfloat16 and not grad and small_smem(x.device) and not fused_fwd_sm80.supports(x.shape[-1], wa.shape[0]):
         # RTX 5090 inference of the wide chain (D 256 and up; the D 64 / 128 one-kernel forward takes any row count in one launch): no call
         # past the rows the 64-row tile
         # configs take (fused_wide_sm80._rows64_ok): a 4 M-row call (L 2048 pair) ran the 128-row tiles, 8-10 % slower

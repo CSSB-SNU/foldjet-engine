@@ -13,7 +13,7 @@ from einops import rearrange
 
 from foldjet_engine.kernels import _capture
 from foldjet_engine.modules.functional import sigmoid_gate
-from foldjet_engine.modules.norm import LayerNorm, a100, b200, sm120
+from foldjet_engine.modules.norm import LayerNorm, a100, b200, sm86, sm120
 from foldjet_engine.modules.primitives import BackendModule, Dropout, Linear, MasterWeights, key_mask, master_autocast, random_input, wide
 
 #: Release directories of the model kits' own MSA kernels (the ``"anthropic"`` backends; ``modules/_anthropic.load(..., path=...)``).
@@ -433,9 +433,9 @@ class OuterProductMean(BackendModule, MasterWeights):
         why = self._common_refusal(msa, mask, residual)
         if why is not None:
             return None, why
-        if a100(msa) or sm120(
+        if a100(msa) or sm120(msa) or sm86(
             msa
-        ):  # A100 / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.opm_sm80 (forward + backward)
+        ):  # A100 / RTX 5090 / A5000, A6000 (the sm_120a / sm_86 builds of the sm_80 sources): kernels.integrations.opm_sm80 (forward + backward)
             if self.groups > 1:  # Chai-1: kernels.outer_product_mean.chai on its sm_80 passes (cuda/chai_sm80)
                 from foldjet_engine.kernels.outer_product_mean import chai
 

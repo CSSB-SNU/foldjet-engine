@@ -50,7 +50,7 @@ def ext(shadow: bool = False):
     """The row / pair extension. ``shadow`` (H100 only) also builds the fp32 pair-weight oracle (``integrations.attention_pair_bias_b200.EXACT_DWB``), which
     needs CUTLASS 4.2 headers (``CUTLASS_PATH``); the default build has no such dependency. An A100 gets the sm_80 build (``ext_sm80``)."""
     cap = torch.cuda.get_device_capability()
-    if cap in ((8, 0), (12, 0)):  # the RTX 5090 (sm_120a) runs the sm_80 build of the same sources (kernels/_sm120.py)
+    if cap in ((8, 0), (8, 6), (12, 0)):  # the RTX 5090 (sm_120a), the A5000 / A6000 (sm_86) runs the sm_80 build of the same sources (kernels/_sm120.py)
         return ext_sm80()
     arch = "90a" if cap == (9, 0) else "100"
     return _ext(arch, shadow and arch == "90a")

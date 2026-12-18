@@ -35,8 +35,8 @@ def _cuda_arch(device: torch.device) -> str | None:
     if device.type != "cuda":
         return "the kernels run on CUDA tensors only"
     cc = torch.cuda.get_device_capability(device)
-    if cc not in ((9, 0), (8, 0), (12, 0)):
-        return f"the CUDA kernels are built for H100 (sm_90a), A100 (sm_80) and RTX 5090 (sm_120a), got sm_{cc[0]}{cc[1]}"
+    if cc not in ((9, 0), (8, 0), (8, 6), (12, 0)):
+        return f"the CUDA kernels are built for H100 (sm_90a), A100 (sm_80), RTX A5000 / A6000 (sm_86) and RTX 5090 (sm_120a), got sm_{cc[0]}{cc[1]}"
     return None
 
 
@@ -51,11 +51,11 @@ def _eval_sm120(weight: torch.Tensor, x: torch.Tensor, kind: str) -> bool:
     """The ``"cuda"`` backend's RTX 5090 inference launch (``PairEmbedGeom`` / ``PairEmbedCA``): no gradient to the weight, an sm_120
     device; on a B200 the same launch (its sm_100a build) where ``kernels/pair_embed_geom/cuda/sm100`` ``EVAL_ONE_LAUNCH[kind]`` takes
     it."""
-    from foldjet_engine.kernels._sm120 import is_sm120
+    from foldjet_engine.kernels._sm120 import is_small_smem
 
     if torch.is_grad_enabled() and weight.requires_grad:
         return False
-    if is_sm120(x.device):
+    if is_small_smem(x.device):  # RTX 5090 / A5000 / A6000: the 99 KB build, which has the one-launch forwards always
         return True
     if x.device.type == "cuda" and torch.cuda.get_device_capability(x.device) == (10, 0):
         from foldjet_engine.kernels.pair_embed_geom.cuda.sm100 import one_launch

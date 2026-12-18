@@ -28,7 +28,7 @@ def ext():
 
 
 def chai_epilogue(o, wfold, bias, residual=None, save=False, eps=0.1):
-    if _sm120():  # the RTX 5090 build takes the column sums of W' (cached while the folded weights are the same tensor)
+    if _small_smem():  # the 99 KB builds (RTX 5090, A5000 / A6000) take the column sums of W' (cached while the folded weights are the same tensor)
         from foldjet_engine.kernels import _capture
 
         (colsum,) = _capture.param_forms(
@@ -107,6 +107,12 @@ def chai_bwd_products(a, b, do, s, n):
         do = do.contiguous()
         return g.mm(b3, do, False, True, cfg), g.mm(a3, do, False, False, cfg)
     return torch.bmm(b3, do.transpose(1, 2)), torch.bmm(a3, do)
+
+
+def _small_smem() -> bool:
+    from foldjet_engine.kernels import _msa_card
+
+    return _msa_card.small_smem()
 
 
 def _sm120() -> bool:

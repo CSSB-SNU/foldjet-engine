@@ -112,18 +112,18 @@ def _h100(t: torch.Tensor) -> bool:
 def _a100(t: torch.Tensor) -> bool:
     """A CUDA tensor on an A100 (sm_80) or an RTX 5090 (sm_120a builds of the same sources, ``kernels/_sm120.py``): the cards of the
     ``"cuda"`` backends' sm_80 paths (``kernels/integrations/*_sm80.py``)."""
-    return t.is_cuda and _devcap(t.device) in ((8, 0), (12, 0))
+    return t.is_cuda and _devcap(t.device) in ((8, 0), (8, 6), (12, 0))
 
 
 def _local_sm80(t: torch.Tensor) -> bool:
     """The cards of the block-local atom DiTs' sm_80 paths: A100, RTX 5090 (sm_120a builds) and the B200 (sm_100a builds of the same
     sources, ``kernels/_sm120.building_sm100``; card ``b200_sm100``)."""
-    return t.is_cuda and _devcap(t.device) in ((8, 0), (12, 0), (10, 0))
+    return t.is_cuda and _devcap(t.device) in ((8, 0), (8, 6), (12, 0), (10, 0))
 
 
 def _sm120(t: torch.Tensor) -> bool:
-    """A CUDA tensor on an RTX 5090 (sm_120a): where an sm_80 path cannot take its fused kernels (99 KB of shared memory per block)."""
-    return t.is_cuda and _devcap(t.device) == (12, 0)
+    """A CUDA tensor on an RTX 5090 (sm_120a) or an RTX A5000 / A6000 (sm_86): where an sm_80 path cannot take its fused kernels (99 KB of shared memory per block)."""
+    return t.is_cuda and _devcap(t.device) in ((12, 0), (8, 6))
 
 
 class _A100View:

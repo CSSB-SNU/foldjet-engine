@@ -53,7 +53,7 @@ prep = _on_this_build(_h100.prep)
 
 def device_build():
     """The launchers of the current device's build: this one on an A100 (and its sm_120a build on an RTX 5090), else the H100 (sm_90a) one."""
-    return sys.modules[__name__] if torch.cuda.get_device_capability() in ((8, 0), (12, 0)) else _h100
+    return sys.modules[__name__] if torch.cuda.get_device_capability() in ((8, 0), (8, 6), (12, 0)) else _h100
 
 
 def smem_refusal(L: int, nbin: int) -> str | None:

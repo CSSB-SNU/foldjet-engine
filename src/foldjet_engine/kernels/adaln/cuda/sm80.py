@@ -17,7 +17,7 @@ from pathlib import Path
 import torch
 
 from ..._nvcc import ensure_cuda_home, host_flags, load_extension
-from ..._sm120_builds import is_sm120, per_arch
+from ..._sm120_builds import small_smem, per_arch
 
 _dir = Path(__file__).parent / "sm80"
 
@@ -118,7 +118,7 @@ def cond_ln(
     p, dc = cond.shape
     aff = torch.empty(p, dc, device=cond.device, dtype=out_dtype)
     st = torch.empty(p, 2, device=cond.device, dtype=torch.float32) if stats else None
-    if dc in WIDE_COND and not is_sm120(cond.device):
+    if dc in WIDE_COND and not small_smem(cond.device):
         _wide_ext_sm80().cond_ln(cond, lnw, aff, st, float(eps))
         return aff, st
     _ext().cond_ln(cond, lnw, aff, st, float(eps))
@@ -200,7 +200,7 @@ def cond_bwd(
     m, dc = cond.shape
     dcond = torch.empty(m, dc, device=cond.device, dtype=cond.dtype)
     pw = torch.empty(warp_blocks_for(m, cond.device), dc, device=cond.device, dtype=torch.float32)
-    if dc in WIDE_COND and not is_sm120(cond.device):
+    if dc in WIDE_COND and not small_smem(cond.device):
         _wide_ext_sm80().cond_ln_bwd(dca, cond, cst, lnw, dextra, dcond, pw)
         return dcond, pw
     _ext().cond_ln_bwd(dca, cond, cst, lnw, dextra, dcond, pw)
@@ -220,7 +220,7 @@ ATOM_FWD_PREFETCH_CFG, ATOM_FWD_PREFETCH_ROWS, ATOM_FWD_SMALL_ROWS = (
 def atom_supported(x: torch.Tensor, cond: torch.Tensor) -> bool:
     """The fused atom kernels' contract: bf16 rows, d_hidden = d_cond = 128.  Not on the RTX 5090: their weight staging needs more than its 99 KB of
     shared memory a block (the row passes + cuBLAS serve the atom width there)."""
-    if is_sm120(x.device):
+    if small_smem(x.device):
         return False
     return x.dtype is torch.bfloat16 and cond.dtype is torch.bfloat16 and x.shape[-1] == ATOM_WIDTH and cond.shape[-1] == ATOM_WIDTH
 
@@ -260,7 +260,7 @@ def _tf32_allowed() -> bool:
 def atom_tf32_supported(x: torch.Tensor, cond: torch.Tensor) -> bool:
     """The fp32 (TF32) fused forward's contract: fp32 rows, d_hidden = d_cond = 128 (inference only: nothing is saved for a backward).  Not on the
     RTX 5090 (128 KB of fp32 weights in shared memory, beyond its 99 KB a block)."""
-    if is_sm120(x.device) or not _tf32_allowed():  # the kernel is TF32 by construction: with TF32 off the IEEE path serves
+    if small_smem(x.device) or not _tf32_allowed():  # the kernel is TF32 by construction: with TF32 off the IEEE path serves
         return False
     return x.dtype is torch.float32 and cond.dtype is torch.float32 and x.shape[-1] == ATOM_WIDTH and cond.shape[-1] == ATOM_WIDTH
 

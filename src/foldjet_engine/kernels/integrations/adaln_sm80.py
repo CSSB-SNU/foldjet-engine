@@ -101,7 +101,7 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
             return False
     elif module.ln_cond.weight is None or module.to_scale.bias is None or module.to_bias.bias is not None:
         return False
-    if torch.cuda.get_device_capability(x.device) not in ((8, 0), (12, 0)):  # A100, or the RTX 5090 (the same sources built for sm_120a)
+    if torch.cuda.get_device_capability(x.device) not in ((8, 0), (8, 6), (12, 0)):  # A100, A5000 / A6000, or the RTX 5090 (the same sources built for sm_86 / sm_120a)
         return False
     if (
         not identity

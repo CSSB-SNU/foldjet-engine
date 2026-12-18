@@ -89,7 +89,7 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
         return False
     if any(w.bias is not None for w in (module.expand_a, module.expand_b, module.squeeze)):
         return False
-    if _devcap(x.device) not in ((8, 0), (12, 0)):  # A100, or the RTX 5090 (the same sources built for sm_120a)
+    if _devcap(x.device) not in ((8, 0), (8, 6), (12, 0)):  # A100, A5000 / A6000, or the RTX 5090 (the same sources built for sm_86 / sm_120a)
         return False
     up = _up(module)  # Boltz-2's up-gated transition: inference on the RTX 5090 (the A100 keeps the module's own statements)
     if up is not None and (grad or is_identity(ada) or up.bias is not None or _devcap(x.device) != (12, 0)):

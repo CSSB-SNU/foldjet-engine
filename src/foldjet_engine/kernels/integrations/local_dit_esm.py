@@ -94,7 +94,7 @@ def _h100(t) -> bool:
 def _a100(t) -> bool:
     """An A100 (sm_80), an RTX 5090 (capability 12.0: the same sm_80 paths built for sm_120a, kernels/_sm120.py) or a B200 (capability 10.0:
     the same sm_80 paths built for sm_100a, kernels/_sm120.building_sm100)."""
-    return t.is_cuda and torch.cuda.get_device_capability(t.device) in ((8, 0), (12, 0), (10, 0))
+    return t.is_cuda and torch.cuda.get_device_capability(t.device) in ((8, 0), (8, 6), (12, 0), (10, 0))
 
 
 def _shared(cond) -> bool:

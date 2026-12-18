@@ -33,7 +33,7 @@ def _build(suffix: str, gencode: str):
             "-O3",
             gencode,
             f"-I{_dir}",
-            *(["-DMWE_SM120"] if suffix == "sm120" else []),  # the RTX 5090's ring depth (99 KB a block): tr_fwd_sm80.cuh
+            *(["-DMWE_SM120"] if suffix in ("sm120", "sm86") else []),  # the RTX 5090's ring depth (99 KB a block): tr_fwd_sm80.cuh
         ],
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,

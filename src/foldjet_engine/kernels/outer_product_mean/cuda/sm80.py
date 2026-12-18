@@ -223,7 +223,7 @@ def epilogue(
         # schedule experiments (ring depth / CTAs per SM); 0 is the shipped one.  The RTX 5090 at d_pair 256 from L 512: the wide CTA (16
         # warps,
         # all channels; its 99 KiB hold one 2-CTA schedule CTA, so the shipped overlap is gone there): 6-9 % faster, the same bits
-        variant = 1 if _card.sm120() and wo.shape[0] == 256 and length >= 512 else 0
+        variant = 1 if _card.small_smem() and wo.shape[0] == 256 and length >= 512 else 0
     ext().epilogue(
         o,
         _none(o, torch.float32) if norm is None else norm,
@@ -259,7 +259,7 @@ def dgrad(
         _x().dgrad_x(dz, _none(dz, torch.float32) if norm is None else norm, norm_const, wo, dO, dzn, parts, int(norm_first), float(dmin), float(doff))
         return dO, dzn, reduce_rows(parts, torch.float32)
     if variant is None:
-        variant = 3 if _card.sm120() and cz in (256, 384) else 0  # RTX 5090 (99 KiB): the 64-pair CTA; else the shipped schedule
+        variant = 3 if _card.small_smem() and cz in (256, 384) else 0  # RTX 5090 (99 KiB): the 64-pair CTA; else the shipped schedule
     bi = (
         2 if (variant == 3 and cz != 128) or cz == 512 else 4
     )  # variant 3: the 64-pair CTA (two per SM) at d_pair 256 / 384; d_pair 512 always

@@ -909,7 +909,7 @@ def atom_serves(stack, single, cond, pair, mask, uid, *, need_grad: bool = True)
     if need_grad and not (torch.is_grad_enabled() and any(t.requires_grad for t in (single, cond, pair, *stack.parameters()))):
         return False
     # A100, RTX 5090 (sm_120a build) or B200 (sm_100a build) (H100: the one atom DiT implementation, local_dit_h100)
-    if _devcap(single.device) not in ((8, 0), (12, 0), (10, 0)):
+    if _devcap(single.device) not in ((8, 0), (8, 6), (12, 0), (10, 0)):
         return False
     a, n, d = single.shape
     return (
