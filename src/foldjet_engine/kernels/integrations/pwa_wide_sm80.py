@@ -42,7 +42,7 @@ def _glue():
     from foldjet_engine.kernels import _msa_card
     from foldjet_engine.kernels.triangle_attention.cuda import sm80_bidir
 
-    if _msa_card.sm120():
+    if _msa_card.small_smem():
         return _glue_sm120()
     return sm80_bidir.glue()
 
@@ -67,7 +67,7 @@ def _glue_sm120():
 def _sm120() -> bool:
     from foldjet_engine.kernels import _msa_card
 
-    return _msa_card.sm120()
+    return _msa_card.small_smem()
 
 
 def _gemm_sm120():
