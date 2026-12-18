@@ -4,11 +4,47 @@
  "version": 1,
  "ops": {
   "layernorm_bwd_atomic_strided_triton": {
+   "bfloat16+float32|M=128,N=384": [
+    {"kwargs": {"BLOCK_M1": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.011264},
+    {"kwargs": {"BLOCK_M1": 8}, "num_warps": 4, "num_stages": 2, "ms": 0.011264},
+    {"kwargs": {"BLOCK_M1": 4}, "num_warps": 4, "num_stages": 2, "ms": 0.011264},
+    {"kwargs": {"BLOCK_M1": 2}, "num_warps": 4, "num_stages": 2, "ms": 0.013312}
+   ],
    "bfloat16+float32|M=16384,N=512": [
     {"kwargs": {"BLOCK_M1": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.091136},
     {"kwargs": {"BLOCK_M1": 8}, "num_warps": 4, "num_stages": 2, "ms": 0.160768},
     {"kwargs": {"BLOCK_M1": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.166912},
     {"kwargs": {"BLOCK_M1": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.166912}
+   ],
+   "bfloat16+float32|M=4096,N=384": [
+    {"kwargs": {"BLOCK_M1": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.036864},
+    {"kwargs": {"BLOCK_M1": 8}, "num_warps": 4, "num_stages": 2, "ms": 0.049152},
+    {"kwargs": {"BLOCK_M1": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.078848},
+    {"kwargs": {"BLOCK_M1": 4}, "num_warps": 4, "num_stages": 2, "ms": 0.083968}
+   ],
+   "bfloat16+float32|M=4096,N=768": [
+    {"kwargs": {"BLOCK_M1": 8}, "num_warps": 4, "num_stages": 2, "ms": 0.053248},
+    {"kwargs": {"BLOCK_M1": 4}, "num_warps": 4, "num_stages": 2, "ms": 0.086016},
+    {"kwargs": {"BLOCK_M1": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.134144},
+    {"kwargs": {"BLOCK_M1": 2}, "num_warps": 4, "num_stages": 2, "ms": 0.155648}
+   ],
+   "float32|M=128,N=384": [
+    {"kwargs": {"BLOCK_M1": 8}, "num_warps": 4, "num_stages": 2, "ms": 0.009216},
+    {"kwargs": {"BLOCK_M1": 4}, "num_warps": 4, "num_stages": 2, "ms": 0.01024},
+    {"kwargs": {"BLOCK_M1": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.011264},
+    {"kwargs": {"BLOCK_M1": 2}, "num_warps": 4, "num_stages": 2, "ms": 0.012288}
+   ],
+   "float32|M=4096,N=384": [
+    {"kwargs": {"BLOCK_M1": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.050176},
+    {"kwargs": {"BLOCK_M1": 8}, "num_warps": 4, "num_stages": 2, "ms": 0.058368},
+    {"kwargs": {"BLOCK_M1": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.088064},
+    {"kwargs": {"BLOCK_M1": 4}, "num_warps": 4, "num_stages": 2, "ms": 0.091136}
+   ],
+   "float32|M=4096,N=768": [
+    {"kwargs": {"BLOCK_M1": 8}, "num_warps": 4, "num_stages": 2, "ms": 0.09216},
+    {"kwargs": {"BLOCK_M1": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.119808},
+    {"kwargs": {"BLOCK_M1": 4}, "num_warps": 4, "num_stages": 2, "ms": 0.130048},
+    {"kwargs": {"BLOCK_M1": 2}, "num_warps": 4, "num_stages": 2, "ms": 0.2304}
    ]
   },
   "layernorm_fwd_saveact_strided_triton": {
