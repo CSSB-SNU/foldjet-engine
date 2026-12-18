@@ -202,6 +202,71 @@ _HOST_CANDIDATES = (
 )
 
 
+def _stat_of(path: str) -> list[int] | None:
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return [st.st_mtime_ns, st.st_size]
+
+
+def _host_compiler_file() -> Path:
+    return engine_jit_root() / "host_compiler.json"
+
+
+def _host_compiler_key(nvcc: str, cands: list[str], default: str, forced: str) -> dict[str, Any]:
+    """What the answer of :func:`host_compiler` depends on: nvcc, the candidate list and the probe source."""
+    import hashlib
+
+    return {
+        "nvcc": [nvcc, _stat_of(nvcc)],
+        "cands": cands,
+        "default": default,
+        "forced": forced,
+        "probe": hashlib.sha256(_PROBE.encode()).hexdigest(),
+    }
+
+
+def _host_compiler_cached(nvcc: str, cands: list[str], default: str, forced: str) -> tuple[str | None, bool] | None:
+    """A working host compiler recorded by an earlier process for this very nvcc / candidate list / probe (the probe is an nvcc
+    compile, 1.5-4 s that every process of a family that expands its flags at import paid again), or None.
+
+    The recorded compiler must still be the file it was (same mtime and size)."""
+    import json
+
+    try:
+        data = json.loads(_host_compiler_file().read_text())
+    except (OSError, ValueError):
+        return None
+    cc = data.get("cc")
+    if not isinstance(data, dict) or data.get("key") != json.loads(json.dumps(_host_compiler_key(nvcc, cands, default, forced))):
+        return None
+    if cc is None:  # the default compiler worked
+        return (None, True) if default and _stat_of(default) == data.get("cc_stat") else None
+    if not isinstance(cc, str) or _stat_of(cc) != data.get("cc_stat"):
+        return None
+    return cc, True
+
+
+def _host_compiler_remember(nvcc: str, cands: list[str], default: str, forced: str, cc: str) -> None:
+    """Record the compiler :func:`host_compiler` found (best effort: a read-only cache directory only costs the next probe)."""
+    import json
+
+    path = _host_compiler_file()
+    record = {
+        "key": _host_compiler_key(nvcc, cands, default, forced),
+        "cc": None if cc == default else cc,
+        "cc_stat": _stat_of(cc),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}")
+        tmp.write_text(json.dumps(record))
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
 @functools.lru_cache(maxsize=1)
 def host_compiler() -> tuple[str | None, bool]:
     """``(compiler_or_None, found_working_one)`` -- decided by compiling, not by version number.
@@ -227,6 +292,9 @@ def host_compiler() -> tuple[str | None, bool]:
     forced = os.environ.get(HOST_CXX_ENV)
     if forced:  # a release build pins its toolchain (and sets CXX to the same compiler for torch's link step)
         cands, default = [forced], ""
+    cached = _host_compiler_cached(nvcc, cands, default, forced or "")
+    if cached is not None:
+        return cached
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "probe.cu"
         src.write_text(_PROBE)
@@ -241,6 +309,7 @@ def host_compiler() -> tuple[str | None, bool]:
             except (OSError, subprocess.SubprocessError):
                 continue
             if r.returncode == 0:
+                _host_compiler_remember(nvcc, cands, default, forced or "", cc)
                 return (None if cc == default else cc), True
     return None, False
 
