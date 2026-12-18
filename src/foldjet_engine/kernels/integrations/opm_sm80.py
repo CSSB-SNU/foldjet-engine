@@ -38,7 +38,7 @@ def _loads() -> bool:
     A process-level constant, so ``torch.compile`` evaluates it once at trace time instead of tracing the nvcc lookup / JIT build into the graph."""
     try:
         _sm80().ext()
-        if _card.sm120():  # the RTX 5090 backward products (gemm_sm120)
+        if _card.small_smem():  # the RTX 5090 backward products (gemm_sm120)
             from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
             gemm_sm120.ext()
@@ -269,7 +269,7 @@ def _outer(sm, a, b, mk):
 
     # nothing to skip: cuBLAS.  The RTX 5090 from L 384 only (s5090/four: rows 55 / 63 at L 384 1.93 -> 1.82 / 1.72 -> 1.69 ms; at L 128 the
     # skip kernel leads: 0.25 vs 0.27 ms)
-    if (not _card.sm120() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
+    if (not _card.small_smem() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
         return torch.mm(a.t(), b)
     return ogemm_sm80.outer(a, b, ogemm_sm80.live_tokens(mk))
 
@@ -289,7 +289,7 @@ def _bwd_mm(sm, x: torch.Tensor, d_o: torch.Tensor, trans: bool) -> torch.Tensor
     1.5x at L 128..512); the A100: cuBLASLt with the searched algorithm."""
     if _h100(x):
         return torch.mm(x, d_o.t() if trans else d_o)
-    if _card.sm120():
+    if _card.small_smem():
         from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
         return gemm_sm120.mm(x, d_o, False, trans, _bwd_cfg(x.shape[0], x.shape[1] // CH))
@@ -332,7 +332,7 @@ def inference(
         mk = _mask_u8(mask)
         a, b, _ = sm.prologue(m, mk, lnw, lnb, wl, wr, eps, False, None, *pb)
         if (
-            _card.sm120() and m.shape[1] * m.shape[1] > sm.ROWS_TOKENS
+            _card.small_smem() and m.shape[1] * m.shape[1] > sm.ROWS_TOKENS
         ):  # RTX 5090 past L 2048: O per chunk of rows (2 KiB a pair in one piece)
             norm, nconst = _norm(mk, m.shape[0], clamp=dmin > 0)
             out = sm.epilogue_rows(

@@ -118,7 +118,7 @@ def _small_smem() -> bool:
 def _sm120() -> bool:
     from foldjet_engine.kernels import _msa_card
 
-    return _msa_card.sm120()
+    return _msa_card.small_smem()
 
 
 def _gemm_sm120():
