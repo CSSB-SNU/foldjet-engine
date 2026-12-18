@@ -29,7 +29,7 @@ def test_token_dit_card_name(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("cap", "token", "atom"), [((8, 0), True, True), ((8, 6), True, False), ((12, 0), True, True), ((10, 0), False, True)]
+    ("cap", "token", "atom"), [((8, 0), True, True), ((8, 6), True, True), ((12, 0), True, True), ((10, 0), False, True)]
 )
 def test_variant_gates(monkeypatch, cap, token, atom):
     single = _tensor(cap, monkeypatch, dit_variant_cuda)
@@ -41,7 +41,7 @@ def test_variant_gates(monkeypatch, cap, token, atom):
 def test_small_smem_cards(monkeypatch, cap, small):
     monkeypatch.setattr(_sm120_builds, "_cc", lambda index: cap)
     monkeypatch.setattr(_sm120_builds, "_index", lambda device: 0)
-    assert _sm120_builds.is_small_smem(None) is small
+    assert _sm120_builds.small_smem(None) is small
     assert _sm120_builds.is_sm86(None) is (cap == (8, 6))
 
 
