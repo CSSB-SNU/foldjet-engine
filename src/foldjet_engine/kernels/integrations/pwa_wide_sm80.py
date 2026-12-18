@@ -57,7 +57,7 @@ def _glue_sm120():
 
     ensure_cuda_home()
     return load_extension(
-        name="triattn_generic_sm80_sm120",
+        name=_msa_card.name("triattn_generic_sm80"),
         sources=[str(sm80_bidir._SRC / "triattn_generic_sm90.cu")],
         extra_cuda_cflags=_msa_card.cflags([*host_flags(), *sm80_bidir._FLAGS, *gencodes("80")]),
         verbose=False,

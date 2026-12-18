@@ -950,9 +950,9 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         why = self._common_refusal(msa, pair, mask)
         if why is not None:
             return why
-        if a100(msa) or sm120(
+        if a100(msa) or sm120(msa) or sm86(
             msa
-        ):  # A100 / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.pwa_sm80 (forward + backward)
+        ):  # A100 / RTX A5000, A6000 (sm_86) / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.pwa_sm80 (forward + backward)
             from foldjet_engine.kernels.integrations import pwa_sm80
 
             why = pwa_sm80.refusal(self, msa, pair, mask)
@@ -973,7 +973,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return msa
-        if a100(msa) or sm120(msa):
+        if a100(msa) or sm120(msa) or sm86(msa):
             from foldjet_engine.kernels.integrations import pwa_sm80
 
             if self._trains():

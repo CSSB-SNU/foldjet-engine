@@ -42,6 +42,11 @@ def prebuild(target, _rows):
         yield from _msa_card.prebuild_sm120()
         yield from _prebuild_mpnn()
         return
+    if target.arch == "sm86":  # RTX A5000 / A6000: the sm_86 builds of the sm_80 OPM / PWA sources
+        from foldjet_engine.kernels import _msa_card
+
+        yield from _msa_card.prebuild_sm120(arch="sm86", rows_wide=False)
+        return
     if target.arch != "sm90":
         return
     ext = functools.partial(opm_train._ext, None, arch="sm90")

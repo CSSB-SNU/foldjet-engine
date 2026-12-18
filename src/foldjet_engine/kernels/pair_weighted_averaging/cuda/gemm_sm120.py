@@ -29,14 +29,16 @@ CFGS = {
 @functools.lru_cache(maxsize=1)
 def ext():
     from foldjet_engine.kernels._nvcc import cutlass_include, ensure_cuda_home, host_flags, load_extension
+    from foldjet_engine.kernels import _msa_card
     from foldjet_engine.kernels._sm120_builds import SM120
 
     ensure_cuda_home()
+    sm86 = _msa_card.sm86()  # RTX A5000 / A6000: the same CUTLASS 2.x sm_80 tensor-op tiles, built for sm_86
     return load_extension(
-        name="pwa_gemm_sm120",
+        name="pwa_gemm_sm86" if sm86 else "pwa_gemm_sm120",
         sources=[str(_dir / "gemm_sm120.cu")],
         extra_include_paths=[str(_dir), str(cutlass_include())],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", SM120, "--expt-relaxed-constexpr", "-DMWE_SM120=1"],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", "-gencode=arch=compute_86,code=sm_86" if sm86 else SM120, "--expt-relaxed-constexpr", "-DMWE_SM120=1"],
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
     )

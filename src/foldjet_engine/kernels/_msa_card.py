@@ -86,14 +86,15 @@ def device_ok(t: torch.Tensor) -> bool:
     return t.is_cuda and _devcap(t.device) in ((8, 0), (8, 6), (12, 0))
 
 
-def prebuild_sm120(rows_opm: bool = True, rows_pwa: bool = True, rows_chai: bool = True, rows_wide: bool = True):
-    """The RTX 5090 builds the OuterProductMean / MSAPairWeightedAveraging ``cuda`` paths reach (for ``kernels/_prebuild.py``'s sm120 target;
-    ``kernels/integrations.prebuild`` yields these for the sm120 arch): each loader called under ``planning_for("sm120")``."""
+def prebuild_sm120(rows_opm: bool = True, rows_pwa: bool = True, rows_chai: bool = True, rows_wide: bool = True, arch: str = "sm120"):
+    """The RTX 5090 (``arch="sm120"``) or RTX A5000 / A6000 (``arch="sm86"``) builds the OuterProductMean / MSAPairWeightedAveraging ``cuda`` paths reach
+    (for ``kernels/_prebuild.py``'s sm120 / sm86 target; ``kernels/integrations.prebuild`` yields these): each loader called under ``planning_for(arch)``
+    (the opt-in e4m3 routes are sm_120a only)."""
     import functools
 
     def under(fn):
         def call():
-            with planning_for("sm120"):
+            with planning_for(arch):
                 return fn()
 
         functools.update_wrapper(call, fn)
@@ -117,11 +118,11 @@ def prebuild_sm120(rows_opm: bool = True, rows_pwa: bool = True, rows_chai: bool
 
         loaders += [wide_sm80.ext, pwa_wide_sm80._glue_sm120, _lt, gemm_sm120.ext]
     # the opt-in e4m3 routes (docs/fp8.md "RTX 5090": opm_fp8_sm120 / pwa_fp8_sm120): the sm_120a cast / ln_vt8 extension
-    if rows_opm or rows_pwa or rows_wide:
+    if arch == "sm120" and (rows_opm or rows_pwa or rows_wide):
         from foldjet_engine.kernels.integrations import msa_f8_sm120
 
         loaders.append(msa_f8_sm120.ext)
-    if rows_opm:  # and the cuBLASLt e4m3 product of the OPM route (opm_fp8.product: host code only)
+    if rows_opm and arch == "sm120":  # and the cuBLASLt e4m3 product of the OPM route (opm_fp8.product: host code only)
         from foldjet_engine.kernels.integrations import opm_fp8
 
         loaders.append(opm_fp8._lt_ext)
