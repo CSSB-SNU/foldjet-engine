@@ -28,7 +28,9 @@ def test_token_dit_card_name(monkeypatch):
     assert token_dit._card(_tensor((8, 0), monkeypatch, token_dit)) == "A100"
 
 
-@pytest.mark.parametrize(("cap", "token", "atom"), [((8, 0), True, True), ((8, 6), True, False), ((12, 0), True, True), ((10, 0), False, True)])
+@pytest.mark.parametrize(
+    ("cap", "token", "atom"), [((8, 0), True, True), ((8, 6), True, False), ((12, 0), True, True), ((10, 0), False, True)]
+)
 def test_variant_gates(monkeypatch, cap, token, atom):
     single = _tensor(cap, monkeypatch, dit_variant_cuda)
     assert dit_variant_cuda._a100(single) is token
