@@ -30,7 +30,7 @@ def device_ext():
     """The build for the current device: this one on an A100 (its sm_120a build on an RTX 5090), the sm_100a build of the H100 source on a
     B200, else the H100 (sm_90a) build."""
     cc = torch.cuda.get_device_capability()
-    if cc in ((8, 0), (12, 0)):
+    if cc in ((8, 0), (8, 6), (12, 0)):
         return ext()
     if cc == (10, 0):
         from foldjet_engine.kernels.sampler_ops.cuda import ext_sm100

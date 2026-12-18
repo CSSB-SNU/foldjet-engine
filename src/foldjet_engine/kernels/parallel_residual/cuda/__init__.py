@@ -49,7 +49,7 @@ def ext(arch: str):
 
 
 def _device_ext(device: torch.device):
-    return ext({(8, 0): "sm80", (12, 0): "sm120", (10, 0): "sm100"}.get(torch.cuda.get_device_capability(device), "sm90"))
+    return ext({(8, 0): "sm80", (8, 6): "sm80", (12, 0): "sm120", (10, 0): "sm100"}.get(torch.cuda.get_device_capability(device), "sm90"))
 
 
 def _forward_fake(x: torch.Tensor, branches: list[torch.Tensor]) -> torch.Tensor:

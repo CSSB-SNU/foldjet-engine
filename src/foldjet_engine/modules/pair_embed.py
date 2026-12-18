@@ -31,7 +31,7 @@ N_ROWS_CA = 157  # 127 sequence separations | 30 CA distances
 
 def _cuda_arch(device: torch.device) -> str | None:
     """Why the hand-written CUDA kernels cannot run on ``device`` (their builds are H100 sm_90a, A100 sm_80 and that source for the RTX
-    5090, sm_120a), or ``None``."""
+    5090, sm_120a; the same sm_80 source for the sm_86 cards, RTX A5000 / A6000), or ``None``."""
     if device.type != "cuda":
         return "the kernels run on CUDA tensors only"
     cc = torch.cuda.get_device_capability(device)
