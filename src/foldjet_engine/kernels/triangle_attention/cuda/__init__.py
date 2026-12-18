@@ -136,7 +136,7 @@ def prebuild(target, rows):
         # too)
         yield ft.partial(b200_fp8._f8, ("-DTF_Q8=1",))
         yield ft.partial(b200_fp8._f8, ("-DTF_D=64", "-DTF_Q8=1"))  # (the 64-channel-head form: built by the prebuild, gate closed)
-    elif target.arch in ("sm80", "sm120"):  # the 5090 builds the same sources for sm_120a (sm80_arch)
+    elif target.arch in ("sm80", "sm120", "sm86"):  # the 5090 / A5000 / A6000 build the same sources for sm_120a / sm_86 (sm80_arch)
         yield from _sm80(rows)
         if target.arch == "sm120":
             from . import sm120_fp8

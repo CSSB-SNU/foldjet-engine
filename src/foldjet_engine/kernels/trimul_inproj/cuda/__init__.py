@@ -91,7 +91,7 @@ def prebuild(target, rows):
         yield b200_fp8._ext8  # opt-in e4m3-plane chain (docs/b200/fp8.md): k1w8 front + ctr8 contraction
         yield _graph_rng_sm100.ext  # the graph RNG writer the training draw registers with (shared with TriangleAttention)
         return
-    if target.arch == "sm120":
+    if target.arch in ("sm120", "sm86"):  # the sm_80 wide sources built for sm_120a (5090) / sm_86 (A5000, A6000)
         yield from _sm120(cells)
         return
     if target.arch == "sm80":

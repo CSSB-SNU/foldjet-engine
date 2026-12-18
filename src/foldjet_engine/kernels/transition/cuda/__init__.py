@@ -327,7 +327,7 @@ def prebuild(target, rows):
             yield fused_fwd_sm80._ext_sm80
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
             yield fused_bwd_sm80._ext_sm80
-    elif target.arch == "sm120":
+    elif target.arch in ("sm120", "sm86"):  # the sm86 (RTX A5000 / A6000) builds are the same set, built for sm_86 (per_arch .sm86); the e4m3 routes below are sm_120a only
         # GeForce RTX 5090 (transition_sm80 on sm_120a): the wide extension and the fp32-master cast built for sm_120a; fused_sm80 needs
         # more shared
         # memory than its 99 KB a block and is not served there (kernels/_sm120_builds.py); the one-kernel forward (fused_fwd_sm80) and
@@ -339,15 +339,17 @@ def prebuild(target, rows):
         if any(dt == "float32" for v in shapes.values() for (dt, _m) in v):  # fp32 with TF32 off: the IEEE fp32 chain (kernels/ieee_f32)
             from foldjet_engine.kernels import ieee_f32
 
-            yield ieee_f32._ext_sm120
+            yield ieee_f32._ext_a.sm86 if target.arch == "sm86" else ieee_f32._ext_sm120
         f32 = any(dt == "float32" for (d, _n), v in shapes.items() if d in fused_wide_sm80.F32_WIDTHS for (dt, _m) in v)
         if served or f32:
-            yield fused_wide_sm80._ext_sm120
-            yield parameter_cast_sm80._ext_sm120
+            yield fused_wide_sm80._ext.sm86 if target.arch == "sm86" else fused_wide_sm80._ext_sm120
+            yield parameter_cast_sm80._ext.sm86 if target.arch == "sm86" else parameter_cast_sm80._ext_sm120
         if any((d, d * n) in fused_fwd_sm80.SHAPES for d, n in served) or any((d, d * n) in fused_fwd_sm80.F32_SHAPES for (d, n), v in shapes.items() for (dt, _m) in v if dt == "float32"):
-            yield fused_fwd_sm80._ext_sm120
+            yield fused_fwd_sm80._ext.sm86 if target.arch == "sm86" else fused_fwd_sm80._ext_sm120
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
-            yield fused_bwd_sm80._ext_sm120
+            yield fused_bwd_sm80._ext.sm86 if target.arch == "sm86" else fused_bwd_sm80._ext_sm120
+        if target.arch == "sm86":
+            return
         # the e4m3 inference forward of the FP8 preset (fp8_sm120, fp8.SM120_ROUTES; docs/fp8.md "RTX 5090"): one extension, every (D, H) it
         # serves
         from . import fp8_sm120

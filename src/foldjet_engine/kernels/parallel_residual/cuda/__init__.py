@@ -79,3 +79,5 @@ def prebuild(target, rows):
     (of ``ParallelResidual``) needs the family."""
     if rows and target.arch in _ARCH:
         yield functools.partial(ext, target.arch)
+    elif rows and target.arch == "sm86":  # RTX A5000 / A6000: the sm_80 build (runtime: _device_ext maps (8, 6) to "sm80")
+        yield functools.partial(ext, "sm80")
