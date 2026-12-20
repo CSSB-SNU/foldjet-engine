@@ -40,6 +40,8 @@ class APNovoConfig:
     intermediate_factor: int = 2
     sigma_data: float = 14.4
     use_bf16: bool = True
+    #: layers upstream runs at XLA's default precision use TF32 (as upstream does on this card); False: strict fp32 everywhere
+    tf32: bool = True
     #: ``jax.random.normal/uniform(PRNGKey(42))`` of ``random_fourier_encoding`` -- a fixed table of the network, not a parameter file.
     fourier_weight: tuple[float, ...] = field(default=(), repr=False)
     fourier_bias: tuple[float, ...] = field(default=(), repr=False)
@@ -82,6 +84,20 @@ class DenoiserOutput:
     seq_uncertainty: Tensor  # [B, 1]
 
 
+import contextlib
+
+
+@contextlib.contextmanager
+def _tf32(on: bool):
+    """Set the matmul TF32 flag for the ops dispatched inside (captured graphs bake it in per op)."""
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = on
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
 def _gelu(x: Tensor) -> Tensor:
     return F.gelu(x, approximate="tanh")  # jax.nn.gelu's default
 
@@ -111,15 +127,23 @@ class LN(nn.Module):
 
 
 class Dense(nn.Module):
-    """Upstream ``Linear``: weights ``[in, out]`` (kept in upstream's layout), optional bias."""
+    """Upstream ``Linear``: weights ``[in, out]`` (kept in upstream's layout), optional bias.
 
-    def __init__(self, i: int, o: int, bias: bool = True) -> None:
+    ``highest`` marks the layers upstream runs at ``precision='highest'`` (true fp32); the others run at XLA's default, which is TF32 for fp32 on an
+    Ampere or newer card, and do so here when ``APNovoConfig.tf32`` is on.
+    """
+
+    tf32: bool = True
+
+    def __init__(self, i: int, o: int, bias: bool = True, highest: bool = False) -> None:
         super().__init__()
+        self.highest = highest
         self.weights = nn.Parameter(torch.empty(i, o))
         self.bias = nn.Parameter(torch.zeros(o)) if bias else None
 
     def forward(self, x: Tensor) -> Tensor:
-        return F.linear(x, self.weights.t().to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
+        with _tf32(self.tf32 and not self.highest and x.dtype == torch.float32):
+            return F.linear(x, self.weights.t().to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
 
 
 class AdaLN(nn.Module):
@@ -170,13 +194,13 @@ class _Attn(nn.Module):
         q = self.q_projection(qa.to(dt)).view(B, Lq, h, d)
         k = self.k_projection(ka.to(dt)).view(B, Lk, h, d)
         v = self.v_projection(ka.to(dt)).view(B, Lk, h, d)
-        avg = attention(q, k, v, bias, mask, d**-0.5).to(qa.dtype)
+        avg = attention(q, k, v, bias, mask, d**-0.5, cfg.tf32).to(qa.dtype)
         gate = self.gating_query(qa).view(B, Lq, h, d)
         avg = avg * torch.sigmoid(gate)
         return self.output_projection(avg.reshape(B, Lq, h * d))
 
 
-def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float) -> Tensor:
+def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float, tf32: bool = False) -> Tensor:
     """tokamax's XLA ``dot_product_attention`` as the upstream calls it. ``q,k,v`` are ``[B, T, H, D]``; ``bias`` ``[B, H, T, t]`` or None; ``mask`` ``[B, t]``.
 
     Logits are the exact products accumulated in fp32, scaled, plus the bias; masked keys take the dtype's lowest value (a row with no
@@ -185,12 +209,14 @@ def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor
     low = q.dtype
     wide = torch.promote_types(q.dtype, torch.float32)
     qf, kf, vf = q.to(wide).transpose(1, 2), k.to(wide).transpose(1, 2), v.to(wide).transpose(1, 2)
-    logits = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+    with _tf32(tf32 and wide == torch.float32):
+        logits = torch.matmul(qf, kf.transpose(-1, -2)) * scale
     if bias is not None:
         logits = logits + bias.to(wide)
     logits = torch.where(mask[:, None, None, :] > 0, logits, torch.finfo(wide).min)
     w = torch.softmax(logits, dim=-1)
-    return torch.matmul(w, vf).transpose(1, 2).to(low)
+    with _tf32(tf32 and wide == torch.float32):
+        return torch.matmul(w, vf).transpose(1, 2).to(low)
 
 
 class Transition(nn.Module):
@@ -309,6 +335,11 @@ class APNovoDenoiser(nn.Module):
         self.coords_unc, self.seq_unc = Dense(512, 1), Dense(512, 1)
         self.register_buffer("fourier_w", torch.tensor(cfg.fourier_weight or [0.0] * 256), persistent=False)
         self.register_buffer("fourier_b", torch.tensor(cfg.fourier_bias or [0.0] * 256), persistent=False)
+        for name in ("pair_in", "f1d_in", "noise_in", "in_proj", "noise_proj", "u_f1d_in", "u_pair_in", "keys_proj", "f_theta", "skip", "coords_unc", "seq_unc"):
+            getattr(self, name).highest = True  # upstream's precision='highest' layers
+        for module in self.modules():
+            if isinstance(module, Dense):
+                module.tf32 = cfg.tf32
 
     # -- features -----------------------------------------------------------------------------------------------------------------------
     def _relative(self, res: Tensor, chain: Tensor, dtype: torch.dtype) -> Tensor:
