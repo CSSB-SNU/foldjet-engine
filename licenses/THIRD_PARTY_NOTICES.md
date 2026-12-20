@@ -130,3 +130,10 @@ Anthropic clone.
 No model weights, checkpoints, structures (PDB / mmCIF), alignments (MSA / A3M) or other datasets are distributed in the
 repository, the sdist or the wheels. Benchmark tables and plots under `benchmarks/` (repository only) are FoldJet Engine
 measurements.
+
+## AlphaProtein Novo (Apache-2.0)
+
+Upstream: https://github.com/google-deepmind/alphaprotein-novo (Copyright 2026 Google LLC; "Designing enzymes for new-to-nature chemistry and non-natural substrates with AlphaProtein
+Novo", bioRxiv 10.64898/2026.10.01.756017). `src/foldjet_engine/modules/apnovo/` is a PyTorch re-implementation of its denoiser with the upstream Flax parameter names. The generator
+parameters (`generator.bin.zst`) are not part of any distribution of this project: the user obtains them from Google under the AlphaProtein Novo Generator Model Parameters Terms of Use
+(non-commercial use by non-commercial organizations only; the parameters must not be shared) and FoldJet prints those terms on every run and requires `--accept-apn-terms`.
