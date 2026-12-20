@@ -508,3 +508,10 @@ def load_flax_params(model: APNovoDenoiser, flat: dict[str, Tensor], *, strict: 
     if missing:
         raise KeyError(f"parameters without an upstream name: {missing[:5]}")
     return sorted(set(flat) - used)
+
+
+def compile_blocks(model: APNovoDenoiser, **kwargs) -> APNovoDenoiser:
+    """``torch.compile`` each transformer block in place (fusing its layer norms / gates / residuals): fewer, larger kernels per step."""
+    for block in model.transformer.blocks:
+        block.compile(fullgraph=True, dynamic=False, **kwargs)
+    return model

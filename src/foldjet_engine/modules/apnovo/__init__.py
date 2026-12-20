@@ -6,7 +6,8 @@ from foldjet_engine.modules.apnovo.model import (
     DenoiserInput,
     DenoiserOutput,
     flax_names,
+    compile_blocks,
     load_flax_params,
 )
 
-__all__ = ["APNovoConfig", "APNovoDenoiser", "DenoiserInput", "DenoiserOutput", "flax_names", "load_flax_params"]
+__all__ = ["APNovoConfig", "APNovoDenoiser", "DenoiserInput", "DenoiserOutput", "compile_blocks", "flax_names", "load_flax_params"]
