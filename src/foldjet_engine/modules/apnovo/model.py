@@ -635,10 +635,9 @@ def _fold_block(block: Block, cfg: APNovoConfig) -> tuple[tuple[Tensor, ...], tu
 
 
 def _sdpa(q: Tensor, k: Tensor, v: Tensor, bias: Tensor, scale: float) -> Tensor:
-    """``q,k,v`` ``[B, T, H, D]``; ``bias`` ``[B, H, T, t]`` (mask folded in). fp32 logits + softmax inside the kernel; the output comes back in fp32."""
-    dt = bias.dtype
-    out = F.scaled_dot_product_attention(q.transpose(1, 2).to(dt), k.transpose(1, 2).to(dt), v.transpose(1, 2).to(dt), attn_mask=bias, scale=scale)
-    return out.transpose(1, 2).to(torch.float32)
+    """``q, k, v`` head-major ``[B, H, T, D]`` in the bias dtype; ``bias`` ``[B, H, T, t]`` (mask folded in). fp32 logits + softmax inside the kernel;
+    returns ``[B, T, H, D]`` fp32."""
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=bias, scale=scale).transpose(1, 2).to(torch.float32)
 
 
 def _mod(x: Tensor, m: Tensor, i: int) -> Tensor:
@@ -648,7 +647,7 @@ def _mod(x: Tensor, m: Tensor, i: int) -> Tensor:
 
 def _keys_all(keys: Tensor, khat: Tensor, kl: Tensor, kw: tuple[Tensor, ...], scale: float, dt: torch.dtype, heads: int = 8, dim: int = 32) -> Tensor:
     """Everything the unindexed-motif rows contribute to the cross-attention of EVERY block, in one batched pass: upstream passes the same ``keys`` to
-    each block (a block's keys update is local to it), so the key side does not depend on the activations at all. Returns ``[NB, B, K, 2, H, D]`` (k, v)."""
+    each block (a block's keys update is local to it), so the key side does not depend on the activations at all. Returns ``[NB, 2, B, H, K, D]`` (k, v)."""
     mk_w, mk_b, s1w, s1b, s1o, s1ob, ckw = kw  # stacked over blocks: [NB*2048, 192], [NB*2048], [NB, 1024, 512], [NB, 1024], [NB, 512, 256], [NB, 512], [NB, 512, 512]
     nb = s1w.shape[0]
     B, K, C = keys.shape
@@ -666,21 +665,23 @@ def _keys_all(keys: Tensor, khat: Tensor, kl: Tensor, kw: tuple[Tensor, ...], sc
     h2 = _ln(keys_local, None, None)
     s2 = torch.sigmoid(m[..., 1024:1536].permute(2, 0, 1, 3)) * h2 + m[..., 1536:2048].permute(2, 0, 1, 3)
     kv = torch.bmm(s2.reshape(nb, B * K, C), ckw.transpose(1, 2)).view(nb, B, K, 2, heads, dim)
-    return kv.to(dt)
+    return kv.to(dt).permute(0, 3, 1, 4, 2, 5).contiguous()  # [NB, 2, B, H, K, D] head-major
 
 
 def _fast_block(act, mq, kv, pl, cb, w, scale, heads: int = 8, dim: int = 32):  # noqa: ANN001
-    """``mq`` ``[B, L, 3072]`` conditioning modulation of this block, ``kv`` ``[B, K, 2, H, D]`` its keys/values from the motif rows."""
+    """``mq`` ``[B, L, 3072]`` conditioning modulation of this block, ``kv`` ``[2, B, H, K, D]`` its keys/values from the motif rows."""
     s0w, s0b, s0o, s0ob, cqw, cqb, co, cob, t1w, t1b, t2w, t2b = w
     mq = mq.view(act.shape[0], act.shape[1], 3072)
     B, L, _ = act.shape
     p = F.linear(_mod(act, mq, 0), s0w, s0b).view(B, L, 4, heads, dim)
-    q, k, v, g = p.unbind(2)
-    o = _sdpa(q, k, v, pl, scale) * torch.sigmoid(g)
+    dt = pl.dtype
+    hm = p.permute(2, 0, 3, 1, 4).to(dt).contiguous()  # [4, B, H, L, D] head-major, one fused layout+cast kernel instead of one per operand and per SDPA
+    g = p[:, :, 3]
+    o = _sdpa(hm[0], hm[1], hm[2], pl, scale) * torch.sigmoid(g)
     act = act + F.linear(o.reshape(B, L, heads * dim), s0o, s0ob)
     p = F.linear(_mod(act, mq, 1), cqw, cqb).view(B, L, 2, heads, dim)
-    q, g = p.unbind(2)
-    o = _sdpa(q, kv[:, :, 0], kv[:, :, 1], cb, scale) * torch.sigmoid(g)
+    q, g = p[:, :, 0].transpose(1, 2).to(dt).contiguous(), p[:, :, 1]
+    o = _sdpa(q, kv[0], kv[1], cb, scale) * torch.sigmoid(g)
     act = act + F.linear(o.reshape(B, L, heads * dim), co, cob)
     a, b = F.linear(_mod(act, mq, 2), t1w, t1b).chunk(2, dim=-1)
     return act + F.linear(F.silu(a) * b, t2w, t2b)
