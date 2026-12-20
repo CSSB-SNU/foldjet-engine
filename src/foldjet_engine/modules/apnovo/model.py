@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
+
 from torch import Tensor, nn
 
 #: Residue-type alphabet: 20 amino acids + UNK; ligand elements follow (``NUM_LIGAND_ELEMS``); the vocabulary adds one more token.
@@ -138,10 +139,13 @@ class Dense(nn.Module):
     def __init__(self, i: int, o: int, bias: bool = True, highest: bool = False) -> None:
         super().__init__()
         self.highest = highest
+        self.strict = False
         self.weights = nn.Parameter(torch.empty(i, o))
         self.bias = nn.Parameter(torch.zeros(o)) if bias else None
 
     def forward(self, x: Tensor) -> Tensor:
+        if self.strict:
+            return F.linear(x, self.weights.t().to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
         with _tf32(self.tf32 and not self.highest and x.dtype == torch.float32):
             return F.linear(x, self.weights.t().to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
 
@@ -334,6 +338,7 @@ class APNovoDenoiser(nn.Module):
         self.f_theta, self.skip = Dense(c, ATOMS * 3), Dense(c, ATOMS)
         self.coords_unc, self.seq_unc = Dense(512, 1), Dense(512, 1)
         lower = torch.linspace(0.2, 1.5, 15, dtype=torch.float64).float() ** 2
+        self._fast = None
         self.register_buffer("dgram_edges", torch.cat([lower, lower.new_tensor([1e8])]), persistent=False)
         self.register_buffer("hyb_range", torch.arange(3), persistent=False)
         self.register_buffer("fourier_w", torch.tensor(cfg.fourier_weight or [0.0] * 256), persistent=False)
@@ -360,7 +365,7 @@ class APNovoDenoiser(nn.Module):
         emb = (t_seq[:, None] * 1000) * torch.exp(-e * torch.arange(half, device=t_seq.device, dtype=t_seq.dtype))
         return torch.cat([four, torch.cos(emb), torch.sin(emb)], dim=-1)
 
-    def forward(self, x: DenoiserInput) -> DenoiserOutput:
+    def _embed(self, x: DenoiserInput):
         cfg = self.cfg
         sd = cfg.sigma_data
         B, L = x.aatype.shape
@@ -419,14 +424,86 @@ class APNovoDenoiser(nn.Module):
         upair = self.u_pair_mlp(self.u_pair_in(self.u_pair_ln(urel))) * upair_mask[..., None]
         keys = self.keys_proj(torch.cat([upos.flatten(2), uf1d], dim=-1)) * useq[..., None]
 
-        act = self.transformer(act, keys, x.sequence_mask.to(dt), useq, single, usingle, pair_cond, upair)
+        return act, keys, single, usingle, pair_cond, upair, x.sequence_mask.to(dt), useq, coords, mask, noise
+
+    def _head(self, act: Tensor, coords: Tensor, mask: Tensor, noise: Tensor) -> DenoiserOutput:
+        sd = self.cfg.sigma_data
+        B, L = act.shape[:2]
         act = self.final_ln(act)
         logits = self.aatype_head(act)
         motif = self.motif_head(act)
         f_theta = self.f_theta(act).view(B, L, ATOMS, 3)
         c_skip = torch.sigmoid(self.skip(act)).unsqueeze(-1)
         denoised = (c_skip * coords + (1 - c_skip) * f_theta) * sd * mask[..., None]
-        return DenoiserOutput(denoised, logits, motif, self.coords_unc(noise), self.seq_unc(noise))
+        return denoised, logits, motif, self.coords_unc(noise), self.seq_unc(noise)
+
+    # -- forward -------------------------------------------------------------------------------------------------------------------------
+    def forward(self, x: DenoiserInput) -> DenoiserOutput:
+        if self._fast is not None:
+            return self._forward_fast(x)
+        act, keys, single, usingle, pair_cond, upair, qmask, useq, coords, mask, noise = self._embed(x)
+        act = self.transformer(act, keys, qmask, useq, single, usingle, pair_cond, upair)
+        return DenoiserOutput(*self._head(act, coords, mask, noise))
+
+    # -- prepared path: folded / fused weights, one SDPA per attention, TF32 only where upstream's default precision applies ------------------
+    @torch.no_grad()
+    def prepare(self, *, compile: bool = True) -> APNovoDenoiser:  # noqa: A002
+        """Build the fused inference weights and (``compile``) the three compiled regions. Leaves the parameters untouched, so the generic path
+        (:meth:`forward` before ``prepare``, used for the fp64 reference) stays available on another instance."""
+        cfg = self.cfg
+        for module in self.modules():
+            if isinstance(module, Dense):
+                module.strict = True  # no TF32 flag juggling inside compiled regions: the regions are bracketed from outside
+        folded = [_fold_block(b, cfg) for b in self.transformer.blocks]
+        qs = [f[0] for f in folded]
+        ks = [f[1] for f in folded]
+        stack = lambda i, src: torch.stack([s[i] for s in src]).contiguous()  # noqa: E731
+        shared = (
+            stack(0, qs).transpose(1, 2).contiguous(), stack(1, qs)[:, None, :].contiguous(),  # [NB, 192, 3072], [NB, 1, 3072]
+            torch.cat([k[0] for k in ks]).contiguous(), torch.cat([k[1] for k in ks]).contiguous(),
+            stack(2, ks), stack(3, ks), stack(4, ks), stack(5, ks), stack(6, ks),
+        )  # fmt: skip
+        blocks = [q[2:] for q in qs]
+        embed = self._embed_fast
+        pre = _pre
+        body = _fast_block
+        head = self._head
+        if compile:
+            embed = torch.compile(embed, fullgraph=True, dynamic=False)
+            pre = torch.compile(pre, fullgraph=True, dynamic=False)
+            body = torch.compile(body, fullgraph=True, dynamic=False)
+            head = torch.compile(head, fullgraph=True, dynamic=False)
+        self._fast = (embed, pre, body, head, shared, blocks)
+        return self
+
+    def _embed_fast(self, x: DenoiserInput):
+        act, keys, single, usingle, pair_cond, upair, qmask, useq, coords, mask, noise = self._embed(x)
+        tr = self.transformer
+        pa = tr.pair_input_layer_norm(pair_cond, single)
+        ka = tr.keys_pair_input_layer_norm(upair, usingle)
+        dt = torch.bfloat16 if self.cfg.use_bf16 else pa.dtype
+        low = torch.finfo(dt).min
+        pl = tr.pair_logits_projection(pa).permute(0, 3, 1, 2).to(dt)
+        kl = tr.keys_pair_logits_projection(ka).permute(0, 3, 1, 2).to(dt)
+        # the key mask folded into the logit bias: a masked key takes the dtype's lowest value, as upstream's ``where`` does
+        pl = (pl + torch.where(qmask > 0, 0.0, low).to(dt)[:, None, None, :]).contiguous()  # row-major: the fused attention kernels need a unit last stride
+        kl = (kl + torch.where(useq > 0, 0.0, low).to(dt)[:, None, None, :]).contiguous()
+        heads, length, k = self.cfg.heads, act.shape[1], keys.shape[1]
+        cb = torch.where(useq > 0, 0.0, low).to(dt)[:, None, None, :].expand(-1, heads, length, k).contiguous()
+        return act, keys, _ln(single, None, None), _ln(usingle, None, None), pl, kl, cb, coords, mask, noise
+
+    def _forward_fast(self, x: DenoiserInput) -> DenoiserOutput:
+        embed, pre, body, head, shared, blocks = self._fast
+        with _tf32(False):
+            act, keys, qhat, khat, pl, kl, cb, coords, mask, noise = embed(x)
+        scale = self.cfg.attn_dim**-0.5
+        dt = pl.dtype
+        with _tf32(self.cfg.tf32):
+            mq, kv = pre(qhat, khat, keys, kl, shared, scale, dt)
+            for b, w in enumerate(blocks):
+                act = body(act, mq[b], kv[b], pl, cb, w, scale)
+        with _tf32(False):
+            return DenoiserOutput(*head(act, coords, mask, noise))
 
 
 def flax_names(model: APNovoDenoiser) -> dict[str, str]:
@@ -515,3 +592,105 @@ def compile_blocks(model: APNovoDenoiser, **kwargs) -> APNovoDenoiser:
     for block in model.transformer.blocks:
         block.compile(fullgraph=True, dynamic=False, **kwargs)
     return model
+
+
+# ---- the prepared (fast) path ---------------------------------------------------------------------------------------------------------
+def _fold_ada(ada: AdaLN) -> tuple[Tensor, Tensor]:
+    """``sigmoid(scale(LN(c))) , bias(LN(c))`` as one GEMM on the un-affine normalised conditioning: the LN affine folded into the weights."""
+    g, b = ada.single_cond_layer_norm.scale, ada.single_cond_layer_norm.bias
+    ws, wb = ada.single_cond_scale.weights, ada.single_cond_bias.weights
+    w = torch.cat([g[:, None] * ws, g[:, None] * wb], dim=1)
+    bias = torch.cat([b @ ws + ada.single_cond_scale.bias, b @ wb], dim=0)
+    return w, bias
+
+
+def _cat_linear(mods: list[Dense], zero_bias: list[bool] | None = None) -> tuple[Tensor, Tensor]:
+    w = torch.cat([m.weights for m in mods], dim=1)
+    bias = torch.cat([m.bias if m.bias is not None else torch.zeros(m.weights.shape[1], device=w.device, dtype=w.dtype) for m in mods])
+    return w.t().contiguous(), bias.contiguous()
+
+
+def _fold_block(block: Block, cfg: APNovoConfig) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
+    """``(query-side weights, key-side weights)`` of one block, fused and with the LN affine folded into the conditioning GEMMs."""
+    sa0, sa1, ca, tr = block.SelfAttention_0, block.SelfAttention_1, block.CrossAttention_0, block.Transition_0
+    q = [_fold_ada(a) for a in (sa0.input_layer_norm, ca.queries_layer_norm, tr.input_layer_norm)]
+    k = [_fold_ada(a) for a in (sa1.input_layer_norm, ca.keys_layer_norm)]
+
+    def stack(parts: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, Tensor]:
+        return torch.cat([p[0] for p in parts], dim=1).t().contiguous(), torch.cat([p[1] for p in parts]).contiguous()
+
+    mq_w, mq_b = stack(q)
+    mk_w, mk_b = stack(k)
+    s0w, s0b = _cat_linear([sa0.q_projection, sa0.k_projection, sa0.v_projection, sa0.gating_query])
+    s1w, s1b = _cat_linear([sa1.q_projection, sa1.k_projection, sa1.v_projection, sa1.gating_query])
+    cqw, cqb = _cat_linear([ca.q_projection, ca.gating_query])
+    ckw, _ = _cat_linear([ca.k_projection, ca.v_projection])
+    queries = (
+        mq_w, mq_b, s0w, s0b, sa0.output_projection.weights.t().contiguous(), sa0.output_projection.bias.contiguous(),
+        cqw, cqb, ca.output_projection.weights.t().contiguous(), ca.output_projection.bias.contiguous(),
+        tr.transition1.weights.t().contiguous(), tr.transition1.bias.contiguous(), tr.transition2.weights.t().contiguous(), tr.transition2.bias.contiguous(),
+    )  # fmt: skip
+    keys = (mk_w, mk_b, s1w, s1b, sa1.output_projection.weights.t().contiguous(), sa1.output_projection.bias.contiguous(), ckw)
+    return queries, keys
+
+
+def _sdpa(q: Tensor, k: Tensor, v: Tensor, bias: Tensor, scale: float) -> Tensor:
+    """``q,k,v`` ``[B, T, H, D]``; ``bias`` ``[B, H, T, t]`` (mask folded in). fp32 logits + softmax inside the kernel; the output comes back in fp32."""
+    dt = bias.dtype
+    out = F.scaled_dot_product_attention(q.transpose(1, 2).to(dt), k.transpose(1, 2).to(dt), v.transpose(1, 2).to(dt), attn_mask=bias, scale=scale)
+    return out.transpose(1, 2).to(torch.float32)
+
+
+def _mod(x: Tensor, m: Tensor, i: int) -> Tensor:
+    h = _ln(x, None, None)
+    return torch.sigmoid(m[..., i * 1024 : i * 1024 + 512]) * h + m[..., i * 1024 + 512 : (i + 1) * 1024]
+
+
+def _keys_all(keys: Tensor, khat: Tensor, kl: Tensor, kw: tuple[Tensor, ...], scale: float, dt: torch.dtype, heads: int = 8, dim: int = 32) -> Tensor:
+    """Everything the unindexed-motif rows contribute to the cross-attention of EVERY block, in one batched pass: upstream passes the same ``keys`` to
+    each block (a block's keys update is local to it), so the key side does not depend on the activations at all. Returns ``[NB, B, K, 2, H, D]`` (k, v)."""
+    mk_w, mk_b, s1w, s1b, s1o, s1ob, ckw = kw  # stacked over blocks: [NB*2048, 192], [NB*2048], [NB, 1024, 512], [NB, 1024], [NB, 512, 256], [NB, 512], [NB, 512, 512]
+    nb = s1w.shape[0]
+    B, K, C = keys.shape
+    m = F.linear(khat, mk_w, mk_b).view(B, K, nb, 2048)  # [B, K, NB, 2048]
+    h = _ln(keys, None, None)  # [B, K, C]
+    s = torch.sigmoid(m[..., 0:512]) * h[:, :, None] + m[..., 512:1024]  # [B, K, NB, C]
+    qa = s.permute(2, 0, 1, 3).reshape(nb, B * K, C)
+    p = torch.baddbmm(s1b[:, None, :], qa, s1w.transpose(1, 2)).view(nb, B, K, 4, heads, dim)
+    q, k, v, g = (p[:, :, :, i] for i in range(4))  # [NB, B, K, H, D]
+    q, k, v = q.to(dt), k.to(dt), v.to(dt)
+    logits = torch.einsum("nbqhd,nbkhd->nbhqk", q.float(), k.float()) * scale + kl.float()[None]
+    w = torch.softmax(logits, dim=-1)
+    o = torch.einsum("nbhqk,nbkhd->nbqhd", w, v.float()).to(dt).float() * torch.sigmoid(g)
+    keys_local = keys[None] + torch.baddbmm(s1ob[:, None, :], o.reshape(nb, B * K, heads * dim), s1o.transpose(1, 2)).view(nb, B, K, C)
+    h2 = _ln(keys_local, None, None)
+    s2 = torch.sigmoid(m[..., 1024:1536].permute(2, 0, 1, 3)) * h2 + m[..., 1536:2048].permute(2, 0, 1, 3)
+    kv = torch.bmm(s2.reshape(nb, B * K, C), ckw.transpose(1, 2)).view(nb, B, K, 2, heads, dim)
+    return kv.to(dt)
+
+
+def _fast_block(act, mq, kv, pl, cb, w, scale, heads: int = 8, dim: int = 32):  # noqa: ANN001
+    """``mq`` ``[B, L, 3072]`` conditioning modulation of this block, ``kv`` ``[B, K, 2, H, D]`` its keys/values from the motif rows."""
+    s0w, s0b, s0o, s0ob, cqw, cqb, co, cob, t1w, t1b, t2w, t2b = w
+    mq = mq.view(act.shape[0], act.shape[1], 3072)
+    B, L, _ = act.shape
+    p = F.linear(_mod(act, mq, 0), s0w, s0b).view(B, L, 4, heads, dim)
+    q, k, v, g = p.unbind(2)
+    o = _sdpa(q, k, v, pl, scale) * torch.sigmoid(g)
+    act = act + F.linear(o.reshape(B, L, heads * dim), s0o, s0ob)
+    p = F.linear(_mod(act, mq, 1), cqw, cqb).view(B, L, 2, heads, dim)
+    q, g = p.unbind(2)
+    o = _sdpa(q, kv[:, :, 0], kv[:, :, 1], cb, scale) * torch.sigmoid(g)
+    act = act + F.linear(o.reshape(B, L, heads * dim), co, cob)
+    a, b = F.linear(_mod(act, mq, 2), t1w, t1b).chunk(2, dim=-1)
+    return act + F.linear(F.silu(a) * b, t2w, t2b)
+
+
+def _pre(qhat, khat, keys, kl, shared, scale, dt):  # noqa: ANN001
+    """Per-step work that does not depend on the activations: the conditioning modulation of every block and the motif rows' k/v of every block."""
+    mq_w, mq_b, mk_w, mk_b, s1w, s1b, s1o, s1ob, ckw = shared
+    nb = mq_w.shape[0]
+    B, L, C = qhat.shape
+    mq = torch.baddbmm(mq_b, qhat.reshape(1, B * L, C).expand(nb, -1, -1), mq_w)  # [NB, B*L, 3072]
+    kv = _keys_all(keys, khat, kl, (mk_w, mk_b, s1w, s1b, s1o, s1ob, ckw), scale, dt)
+    return mq, kv
