@@ -264,7 +264,9 @@ class LayerNorm(_Fp32ParamsMixin, BackendModule, nn.LayerNorm):
         """Normalise in at least fp32 (a fp32-pinned affine never dtype-mismatches a bf16 activation; fp64 stays fp64); restore the
         activation dtype."""
         w = wide(input, *(p for p in (self.weight, self.bias) if p is not None))
-        return F.layer_norm(input.to(w), self.normalized_shape, self.weight, self.bias, self.eps).to(input.dtype)
+        weight = None if self.weight is None else self.weight.to(w)  # a no-op unless the input is wider than the fp32-pinned affine (fp64 input)
+        bias = None if self.bias is None else self.bias.to(w)
+        return F.layer_norm(input.to(w), self.normalized_shape, weight, bias, self.eps).to(input.dtype)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=self.normalized_shape[-1])

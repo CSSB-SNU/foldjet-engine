@@ -183,3 +183,17 @@ def test_state_dict_is_backend_independent(module: str):
             assert got == want, f"{backend}: shapes / dtypes differ"
             built.load_state_dict(ref.state_dict())  # a checkpoint of one backend loads into another
     ref.set_backend("pytorch")
+
+
+def test_layernorm_pytorch_fallback_takes_fp64_input_with_the_fp32_pinned_affine():
+    """With an fp32 affine, a fp64 input must still normalise in fp64 (the cuda backend refuses fp64 and falls back) instead of dtype-mismatching."""
+    from foldjet_engine.modules import LayerNorm
+
+    layer = LayerNorm(16)
+    layer.weight.data = layer.weight.data.float()  # as a deep-copied, converted module on the card leaves it
+    layer.bias.data = layer.bias.data.float()
+    x = torch.randn(3, 5, 16, dtype=torch.float64)
+    out = layer(x)
+    assert out.dtype == torch.float64
+    want = torch.nn.functional.layer_norm(x, (16,), layer.weight.double(), layer.bias.double(), layer.eps)
+    assert torch.allclose(out, want, atol=1e-12)
