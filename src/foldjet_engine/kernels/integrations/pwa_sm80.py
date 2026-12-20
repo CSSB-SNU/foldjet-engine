@@ -139,7 +139,22 @@ def serves_train(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tens
 def _ln_pair_bias(module) -> torch.Tensor:
     """``ln_pair`` has no offset (it feeds only the logits, where a constant per head cancels in the softmax); the kernels still take the vector, so they get zeros."""
     bias = module.ln_pair.bias
-    return torch.zeros_like(module.ln_pair.weight) if bias is None else bias
+    if bias is not None:
+        return bias
+    # param_forms keys on tensor identity and can retain the exact FP32
+    # offset. A fresh zeros_like on every call leaks a weight pack per pass.
+    weight = module.ln_pair.weight
+    zero = getattr(module, "_pwa_zero_bias", None)
+    if zero is not None and zero.device == weight.device and zero.dtype == weight.dtype and zero.shape == weight.shape:
+        return zero
+    # Never export a graph-pool allocation to another capture. Compiled
+    # graphs should also avoid mutating the module during tracing.
+    if torch.compiler.is_compiling() or (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
+        return torch.zeros_like(weight)
+    with torch.inference_mode(False):
+        zero = torch.zeros_like(weight)
+    module._pwa_zero_bias = zero
+    return zero
 
 
 def _leaves(module) -> list[torch.Tensor]:
