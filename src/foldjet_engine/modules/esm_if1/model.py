@@ -18,10 +18,34 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from foldjet_engine.modules.esm_if1 import gvp
 from foldjet_engine.modules.esm_if1.alphabet import MASK, PAD, TOKENS
 from foldjet_engine.modules.primitives import BackendModule
+
+
+#: Attention backends: not cuDNN's. Its flash kernel splits the key axis in a run-dependent way, so the same inputs gave different bits from call to call
+#: (and a bf16 decoder turns that into different sequences); flash / memory-efficient / math are bitwise reproducible.
+_SDPA_BACKENDS = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+
+
+def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """``F.scaled_dot_product_attention`` on a reproducible backend."""
+    with sdpa_kernel(_SDPA_BACKENDS):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+
+def decode_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, blocked: torch.Tensor) -> torch.Tensor:
+    """Attention of ONE query per row over a cache.
+
+    ``q [N, H, 1, d]`` is already multiplied by ``d ** -0.5``, ``k, v [N, H, L, d]`` are the cache, ``blocked`` (True = may not attend) broadcasts to
+    ``[N, H, 1, L]``:
+    two batched GEMMs and a softmax in fp32 (the scores are rounded to the cache dtype first). A flash / memory-efficient kernel tiles ``q`` in blocks of 64
+    rows and idles 63 of them here; this reads the cache once at full bandwidth, and every kernel is bitwise reproducible.
+    """
+    scores = torch.matmul(q, k.transpose(-1, -2)).masked_fill(blocked, float("-inf"))
+    return torch.matmul(torch.softmax(scores, dim=-1, dtype=torch.float32).to(v.dtype), v)
 
 
 @dataclass(frozen=True)
@@ -100,6 +124,23 @@ class Attention(nn.Module):
         self.q_proj = nn.Linear(dim, dim)
         self.out_proj = nn.Linear(dim, dim)
 
+    def qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return query (already multiplied by ``head_dim ** -0.5``), key and value of a self-attention (``kdim == dim``) from one GEMM.
+
+        The packed weight is made on the first call (and again if the weights were moved to another dtype / device since).
+        """
+        weight = self.q_proj.weight
+        stamp = (weight.dtype, weight.device, weight.data_ptr(), self.k_proj.weight.data_ptr(), self.v_proj.weight.data_ptr())
+        if getattr(self, "_packed_stamp", None) != stamp:
+            scale = self.head_dim**-0.5  # the attention scale is folded into the query rows (exact when head_dim is a power of 4, 64 here)
+            self._packed = (
+                torch.cat([self.q_proj.weight * scale, self.k_proj.weight, self.v_proj.weight]),
+                torch.cat([self.q_proj.bias * scale, self.k_proj.bias, self.v_proj.bias]),
+            )
+            self._packed_stamp = stamp
+        q, k, v = F.linear(x, *self._packed).chunk(3, dim=-1)
+        return q, k, v
+
     def split(self, x: torch.Tensor) -> torch.Tensor:
         batch, length, _ = x.shape
         return x.view(batch, length, self.heads, self.head_dim).transpose(1, 2)
@@ -111,7 +152,7 @@ class Attention(nn.Module):
     def forward(self, query: torch.Tensor, key: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         """``mask`` is boolean, True where a key may be attended; broadcastable to ``[B, H, Lq, Lk]``."""
         q, k, v = self.split(self.q_proj(query)), self.split(self.k_proj(key)), self.split(self.v_proj(key))
-        return self.out_proj(self.merge(F.scaled_dot_product_attention(q, k, v, attn_mask=mask)))
+        return self.out_proj(self.merge(sdpa(q, k, v, mask)))
 
 
 class EncoderLayer(nn.Module):
@@ -228,30 +269,34 @@ class ESMIF1Decoder(nn.Module):
         cross_k: torch.Tensor,
         cross_v: torch.Tensor,
         cross_mask: torch.Tensor,
+        limit: int | None = None,
     ) -> torch.Tensor:
         """Logits ``[B, R, vocabulary]`` of the token after ``token [B, R]`` at device position ``position`` ``[]``.
 
         ``self_k`` / ``self_v`` ``[layers, B * R, H, Lmax, head_dim]`` receive this position's key and value in place and are read up to it;
         ``cross_k`` / ``cross_v`` ``[layers, B, H, T, head_dim]``, ``cross_mask [B, 1, 1, T]`` True for real encoder positions. The R rows of a
-        backbone are R samples of it: they are the queries of the cross-attention (no copy of the keys per sample).
+        backbone are R samples of it: they are the queries of the cross-attention (no copy of the keys per sample). ``limit`` (a Python int, at most
+        ``Lmax``): only the first ``limit`` cache slots are read, for a caller that knows the position is below it (one graph per length block).
         """
         batch, rows = token.shape
         c = self.config
         x = self.embed_scale * self.embed_tokens(token.reshape(-1, 1)) + self.embed_positions.at(position).to(self.embed_tokens.weight.dtype)  # [B*R, 1, D]
-        key_ok = (torch.arange(self_k.shape[3], device=token.device) <= position).view(1, 1, 1, -1)
+        limit = self_k.shape[3] if limit is None else limit
+        blocked = (torch.arange(limit, device=token.device) > position).view(1, 1, 1, -1)
         index = position.view(1)
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             h = layer.self_attn_layer_norm(x)
-            q = attn.split(attn.q_proj(h))
-            self_k[i].index_copy_(2, index, attn.split(attn.k_proj(h)).to(self_k.dtype))
-            self_v[i].index_copy_(2, index, attn.split(attn.v_proj(h)).to(self_v.dtype))
-            o = F.scaled_dot_product_attention(q, self_k[i].to(q.dtype), self_v[i].to(q.dtype), attn_mask=key_ok)
+            q, k, v = attn.qkv(h)
+            q = attn.split(q)
+            self_k[i].index_copy_(2, index, attn.split(k).to(self_k.dtype))
+            self_v[i].index_copy_(2, index, attn.split(v).to(self_v.dtype))
+            o = decode_attention(q, self_k[i, :, :, :limit].to(q.dtype), self_v[i, :, :, :limit].to(q.dtype), blocked)
             x = x + attn.out_proj(attn.merge(o))
             cross = layer.encoder_attn
             h = layer.encoder_attn_layer_norm(x)  # [B*R, 1, D]
             q = cross.split(cross.q_proj(h.reshape(batch, rows, -1)))  # [B, H, R, hd]
-            o = F.scaled_dot_product_attention(q, cross_k[i].to(q.dtype), cross_v[i].to(q.dtype), attn_mask=cross_mask)
+            o = sdpa(q, cross_k[i].to(q.dtype), cross_v[i].to(q.dtype), cross_mask)
             x = x + cross.out_proj(cross.merge(o).reshape(batch * rows, 1, -1))
             x = x + layer.fc2(F.relu(layer.fc1(layer.final_layer_norm(x))))
         return self.output_projection(self.layer_norm(x)).reshape(batch, rows, c.vocabulary)
