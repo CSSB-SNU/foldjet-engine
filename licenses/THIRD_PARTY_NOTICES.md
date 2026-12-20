@@ -130,3 +130,10 @@ Anthropic clone.
 No model weights, checkpoints, structures (PDB / mmCIF), alignments (MSA / A3M) or other datasets are distributed in the
 repository, the sdist or the wheels. Benchmark tables and plots under `benchmarks/` (repository only) are FoldJet Engine
 measurements.
+
+## ESM-IF1 (MIT)
+
+Upstream: https://github.com/facebookresearch/esm (Copyright (c) Meta Platforms, Inc. and affiliates; Hsu et al., "Learning inverse folding
+from millions of predicted structures", ICML 2022), whose GVP code adapts drorlab/gvp-pytorch and jingraham/neurips19-graph-protein-design
+(both MIT). `src/foldjet_engine/modules/esm_if1/` is a re-implementation of its GVP-Transformer with the upstream parameter names. The
+released weights (`esm_if1_gvp4_t16_142M_UR50.pt`) are not part of any distribution of this project: the user downloads them from Meta.
