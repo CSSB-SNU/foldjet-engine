@@ -269,10 +269,10 @@ class Transformer(nn.Module):
         return act
 
 
-def _dgram(centres: Tensor) -> Tensor:
+def _dgram(centres: Tensor, edges: Tensor) -> Tensor:
     """``dgram_from_positions`` (15 bins of squared distance, edges linspace(0.2, 1.5, 15)^2, last bin open)."""
-    lower = (torch.linspace(0.2, 1.5, 15, dtype=torch.float64, device=centres.device).float() ** 2).to(centres.dtype)
-    upper = torch.cat([lower[1:], lower.new_tensor([1e8])])
+    lower = edges[:-1].to(centres.dtype)
+    upper = edges[1:].to(centres.dtype)
     d2 = ((centres[..., :, None, :] - centres[..., None, :, :]) ** 2).sum(-1, keepdim=True)
     return ((d2 > lower) & (d2 < upper)).to(centres.dtype)
 
@@ -283,9 +283,9 @@ def _residue_centre(pos: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
     return pos.sum(-2) / (total[..., None] + 1e-6), total > 0
 
 
-def _masked_dgram(pos: Tensor, mask: Tensor) -> Tensor:
+def _masked_dgram(pos: Tensor, mask: Tensor, edges: Tensor) -> Tensor:
     centre, valid = _residue_centre(pos, mask)
-    g = _dgram(centre)
+    g = _dgram(centre, edges)
     v = valid.to(g.dtype)
     return g * v[..., :, None, None] * v[..., None, :, None]
 
@@ -333,6 +333,9 @@ class APNovoDenoiser(nn.Module):
         self.aatype_head, self.motif_head = Dense(c, NUM_TOKENS), Dense(c, 2)
         self.f_theta, self.skip = Dense(c, ATOMS * 3), Dense(c, ATOMS)
         self.coords_unc, self.seq_unc = Dense(512, 1), Dense(512, 1)
+        lower = torch.linspace(0.2, 1.5, 15, dtype=torch.float64).float() ** 2
+        self.register_buffer("dgram_edges", torch.cat([lower, lower.new_tensor([1e8])]), persistent=False)
+        self.register_buffer("hyb_range", torch.arange(3), persistent=False)
         self.register_buffer("fourier_w", torch.tensor(cfg.fourier_weight or [0.0] * 256), persistent=False)
         self.register_buffer("fourier_b", torch.tensor(cfg.fourier_bias or [0.0] * 256), persistent=False)
         for name in ("pair_in", "f1d_in", "noise_in", "in_proj", "noise_proj", "u_f1d_in", "u_pair_in", "keys_proj", "f_theta", "skip", "coords_unc", "seq_unc"):
@@ -372,7 +375,7 @@ class APNovoDenoiser(nn.Module):
         pair_mask = seq_mask[:, :, None] * seq_mask[:, None, :]
 
         # ConditioningEmbedding
-        rel = torch.cat([self._relative(x.residue_index, x.chain_index, dt), _masked_dgram(coords, mask), _masked_dgram(self_cond / sd, mask)], dim=-1)
+        rel = torch.cat([self._relative(x.residue_index, x.chain_index, dt), _masked_dgram(coords, mask, self.dgram_edges), _masked_dgram(self_cond / sd, mask, self.dgram_edges)], dim=-1)
         rel = rel * pair_mask[..., None]
         pair_cond = self.pair_mlp(self.pair_in(self.pair_ln(rel)))
         sc_aatype = x.self_cond_aatype if x.self_cond_aatype is not None else torch.zeros(B, L, NUM_TOKENS, device=mask.device, dtype=dt)
@@ -409,10 +412,10 @@ class APNovoDenoiser(nn.Module):
         usingle = self.u_single_mlp(self.u_f1d_in(self.u_f1d_ln(uf1d))) * useq[..., None]
         same = x.unindexed_chain[:, :, None] == x.unindexed_chain[:, None, :]
         off = x.unindexed_res_id[:, :, None] - x.unindexed_res_id[:, None, :]
-        neigh = ((off[..., None] + 1) == torch.arange(3, device=off.device)).to(dt)  # one_hot(offset + 1, 3): offsets outside {-1, 0, 1} are all zeros
+        neigh = ((off[..., None] + 1) == self.hyb_range).to(dt)  # one_hot(offset + 1, 3): offsets outside {-1, 0, 1} are all zeros
         neigh = neigh * same[..., None]
         upair_mask = useq[:, :, None] * useq[:, None, :]
-        urel = torch.cat([neigh, _masked_dgram(upos, um)], dim=-1) * upair_mask[..., None]
+        urel = torch.cat([neigh, _masked_dgram(upos, um, self.dgram_edges)], dim=-1) * upair_mask[..., None]
         upair = self.u_pair_mlp(self.u_pair_in(self.u_pair_ln(urel))) * upair_mask[..., None]
         keys = self.keys_proj(torch.cat([upos.flatten(2), uf1d], dim=-1)) * useq[..., None]
 
