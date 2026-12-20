@@ -180,6 +180,9 @@ class GVPLayerNorm(nn.Module):
         return self.scalar_norm(s), nonzero * (v / vn)
 
 
+_DENSE_AGGREGATE_BYTES = 1 << 30  # the incidence matrix of the deterministic aggregation, per call
+
+
 class GVPConv(nn.Module):
     """The message function of a graph convolution (3 GVPs); ``forward`` aggregates the dense messages as a mean at the destination."""
 
@@ -203,10 +206,20 @@ class GVPConv(nn.Module):
         v_j = v.unsqueeze(2).expand(-1, -1, k, -1, -1)
         out_s, out_v = self.message_func((torch.cat([s_j, edge_s, s_i], -1), torch.cat([v_j, edge_v, v_i], -2)))
         merged = torch.cat([out_s, out_v.flatten(-2)], -1) * valid.unsqueeze(-1).to(out_s.dtype)
-        total = torch.zeros(batch, length, merged.shape[-1], dtype=merged.dtype, device=merged.device)
-        total.scatter_add_(1, flat.unsqueeze(-1).expand(-1, -1, merged.shape[-1]), merged.reshape(batch, length * k, -1))
-        count = torch.zeros(batch, length, dtype=merged.dtype, device=merged.device)
-        count.scatter_add_(1, flat, valid.reshape(batch, -1).to(merged.dtype))
+        merged_flat = merged.reshape(batch, length * k, -1)
+        weight = valid.reshape(batch, -1).to(merged.dtype)
+        if batch * length * length * k * merged.element_size() <= _DENSE_AGGREGATE_BYTES:
+            # the mean at the destination as one GEMM with the (0/1) incidence matrix: a fixed summation order, so the result is the same bits on every
+            # run (``scatter_add_`` accumulates with atomics in whatever order the threads arrive: a bf16 decoder amplifies that into other sequences)
+            incidence = torch.zeros(batch, length, length * k, dtype=merged.dtype, device=merged.device)
+            incidence.scatter_(1, flat.unsqueeze(1), 1.0)
+            total = torch.bmm(incidence, merged_flat)
+            count = torch.bmm(incidence, weight.unsqueeze(-1)).squeeze(-1)
+        else:  # a very long backbone: the incidence matrix would not fit, atomics instead
+            total = torch.zeros(batch, length, merged.shape[-1], dtype=merged.dtype, device=merged.device)
+            total.scatter_add_(1, flat.unsqueeze(-1).expand(-1, -1, merged.shape[-1]), merged_flat)
+            count = torch.zeros(batch, length, dtype=merged.dtype, device=merged.device)
+            count.scatter_add_(1, flat, weight)
         total = total / count.clamp(min=1).unsqueeze(-1)
         so = out_s.shape[-1]
         return total[..., :so], total[..., so:].reshape(batch, length, -1, 3)
