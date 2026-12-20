@@ -1,0 +1,284 @@
+"""ESM-IF1 (GVP-Transformer, ``esm_if1_gvp4_t16_142M_UR50``): a GVP-GNN over the backbone, a 16-layer Transformer encoder, and a 16-layer
+Transformer decoder that writes the sequence left to right.
+
+The model of Hsu et al., "Learning inverse folding from millions of predicted structures" (ICML 2022; https://github.com/facebookresearch/esm,
+MIT, Copyright (c) Meta Platforms, Inc. and affiliates), with its parameter names, so the released checkpoint's ``model`` state dict loads
+into :class:`ESMIF1` as it is. Notice and licence: ``licenses/THIRD_PARTY_NOTICES.md``.
+
+``_forward_pytorch`` is the teacher-forced pass (the score of a sequence). Sampling uses :meth:`ESMIF1.encode`, :meth:`ESMIF1Decoder.cross_cache`
+and :meth:`ESMIF1Decoder.step`: the encoder runs once, the cross-attention keys and values once, and every token is a single-position step on
+a preallocated key/value cache indexed by a device-side position, so the step can be captured in a CUDA graph. Eval only (no dropout).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from foldjet_engine.modules.esm_if1 import gvp
+from foldjet_engine.modules.esm_if1.alphabet import MASK, PAD, TOKENS
+from foldjet_engine.modules.primitives import BackendModule
+
+
+@dataclass(frozen=True)
+class ESMIF1Config:
+    """Architecture; the defaults are the released 142M model."""
+
+    embed_dim: int = 512
+    layers: int = 16
+    heads: int = 8
+    ffn_dim: int = 2048
+    vocabulary: int = len(TOKENS)
+    top_k_neighbors: int = 30
+    node_scalar: int = 1024
+    node_vector: int = 256
+    edge_scalar: int = 32
+    edge_vector: int = 1
+    gvp_layers: int = 4
+
+    @classmethod
+    def from_args(cls, args) -> ESMIF1Config:
+        """From the checkpoint's ``args`` namespace (or a dict of it)."""
+        a = args if isinstance(args, dict) else vars(args)
+        if a["encoder_embed_dim"] != a["decoder_embed_dim"] or a["encoder_layers"] != a["decoder_layers"]:
+            raise ValueError("ESMIF1 takes equal encoder / decoder widths and depths")
+        return cls(
+            embed_dim=a["encoder_embed_dim"],
+            layers=a["encoder_layers"],
+            heads=a["encoder_attention_heads"],
+            ffn_dim=a["encoder_ffn_embed_dim"],
+            top_k_neighbors=a["gvp_top_k_neighbors"],
+            node_scalar=a["gvp_node_hidden_dim_scalar"],
+            node_vector=a["gvp_node_hidden_dim_vector"],
+            edge_scalar=a["gvp_edge_hidden_dim_scalar"],
+            edge_vector=a["gvp_edge_hidden_dim_vector"],
+            gvp_layers=a["gvp_num_encoder_layers"],
+        )
+
+
+def sinusoid_table(rows: int, dim: int) -> torch.Tensor:
+    half = dim // 2
+    scale = math.log(10000) / (half - 1)
+    freq = torch.exp(torch.arange(half, dtype=torch.float) * -scale)
+    emb = torch.arange(rows, dtype=torch.float).unsqueeze(1) * freq.unsqueeze(0)
+    emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=1).view(rows, -1)
+    if dim % 2 == 1:
+        emb = torch.cat([emb, torch.zeros(rows, 1)], dim=1)
+    emb[PAD, :] = 0
+    return emb
+
+
+class Positions(nn.Module):
+    """``SinusoidalPositionalEmbedding(dim, padding_idx)``: position ``i`` of a non-pad token is row ``i + PAD + 1``, a pad token's is zero."""
+
+    def __init__(self, dim: int, rows: int = 8192) -> None:
+        super().__init__()
+        self.register_buffer("table", sinusoid_table(rows, dim), persistent=False)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        length = tokens.shape[1]
+        index = torch.arange(length, device=tokens.device) + PAD + 1
+        index = torch.where(tokens != PAD, index, torch.full_like(index, PAD))
+        return self.table[index].to(self.table.dtype)
+
+    def at(self, position: torch.Tensor) -> torch.Tensor:
+        """Row of a (device) position index ``[]``: ``[1, dim]``."""
+        return self.table.index_select(0, (position + PAD + 1).view(1))
+
+
+class Attention(nn.Module):
+    def __init__(self, dim: int, heads: int, kdim: int | None = None) -> None:
+        super().__init__()
+        self.heads, self.head_dim = heads, dim // heads
+        kdim = kdim or dim
+        self.k_proj = nn.Linear(kdim, dim)
+        self.v_proj = nn.Linear(kdim, dim)
+        self.q_proj = nn.Linear(dim, dim)
+        self.out_proj = nn.Linear(dim, dim)
+
+    def split(self, x: torch.Tensor) -> torch.Tensor:
+        batch, length, _ = x.shape
+        return x.view(batch, length, self.heads, self.head_dim).transpose(1, 2)
+
+    def merge(self, x: torch.Tensor) -> torch.Tensor:
+        batch, _, length, _ = x.shape
+        return x.transpose(1, 2).reshape(batch, length, -1)
+
+    def forward(self, query: torch.Tensor, key: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+        """``mask`` is boolean, True where a key may be attended; broadcastable to ``[B, H, Lq, Lk]``."""
+        q, k, v = self.split(self.q_proj(query)), self.split(self.k_proj(key)), self.split(self.v_proj(key))
+        return self.out_proj(self.merge(F.scaled_dot_product_attention(q, k, v, attn_mask=mask)))
+
+
+class EncoderLayer(nn.Module):
+    def __init__(self, c: ESMIF1Config) -> None:
+        super().__init__()
+        self.self_attn = Attention(c.embed_dim, c.heads)
+        self.self_attn_layer_norm = nn.LayerNorm(c.embed_dim)
+        self.fc1 = nn.Linear(c.embed_dim, c.ffn_dim)
+        self.fc2 = nn.Linear(c.ffn_dim, c.embed_dim)
+        self.final_layer_norm = nn.LayerNorm(c.embed_dim)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        h = self.self_attn_layer_norm(x)
+        x = x + self.self_attn(h, h, mask)
+        return x + self.fc2(F.relu(self.fc1(self.final_layer_norm(x))))
+
+
+class ESMIF1Encoder(nn.Module):
+    def __init__(self, c: ESMIF1Config, embed_tokens: nn.Embedding) -> None:
+        super().__init__()
+        self.embed_tokens = embed_tokens
+        self.embed_scale = math.sqrt(c.embed_dim)
+        self.embed_positions = Positions(c.embed_dim)
+        self.embed_gvp_input_features = nn.Linear(15, c.embed_dim)
+        self.embed_confidence = nn.Linear(16, c.embed_dim)
+        self.embed_dihedrals = gvp.DihedralFeatures(c.embed_dim)
+        self.gvp_encoder = gvp.GVPEncoder(c.top_k_neighbors, c.node_scalar, c.node_vector, c.edge_scalar, c.edge_vector, c.gvp_layers)
+        self.embed_gvp_output = nn.Linear(c.node_scalar + 3 * c.node_vector, c.embed_dim)
+        self.layers = nn.ModuleList(EncoderLayer(c) for _ in range(c.layers))
+        self.layer_norm = nn.LayerNorm(c.embed_dim)
+
+    def forward(self, coords: torch.Tensor, padding_mask: torch.Tensor, confidence: torch.Tensor) -> torch.Tensor:
+        """``coords [B, T, 3, 3]`` (NaN / inf where missing), ``padding_mask [B, T]`` (True = padding), ``confidence [B, T]`` -> ``[B, T, dim]``."""
+        coord_mask = torch.all(torch.all(torch.isfinite(coords), dim=-1), dim=-1)
+        coords = gvp.nan_to_num(coords)
+        tokens = torch.where(padding_mask, torch.full_like(padding_mask, PAD, dtype=torch.long), torch.full_like(padding_mask, MASK, dtype=torch.long))
+        frames = gvp.rotation_frames(coords)
+        with torch.autocast("cuda", enabled=False):  # the GVP stack runs once per backbone and keeps fp32 (bf16 there costs most of the accuracy)
+            out_s, out_v = self.gvp_encoder(coords.float(), coord_mask, padding_mask, confidence.float()) if coords.dtype != torch.float64 else self.gvp_encoder(coords, coord_mask, padding_mask, confidence)
+        gvp_out = self.embed_gvp_output(torch.cat([out_s, gvp.to_local(out_v, frames).flatten(-2, -1)], dim=-1))
+        scalar, vector = gvp.node_features(coords, coord_mask, with_coord_mask=False)
+        features = torch.cat([scalar, gvp.to_local(vector, frames).flatten(-2, -1)], dim=-1)
+        x = (
+            self.embed_tokens(tokens) * self.embed_scale
+            + self.embed_dihedrals(coords)
+            + gvp_out
+            + self.embed_confidence(gvp.rbf(confidence, 0.0, 1.0))
+            + self.embed_gvp_input_features(features)
+        )
+        x = x + self.embed_positions(tokens)
+        x = x * (~padding_mask).unsqueeze(-1).to(x.dtype)
+        mask = (~padding_mask)[:, None, None, :]
+        for layer in self.layers:
+            x = layer(x, mask)
+        return self.layer_norm(x)
+
+
+class DecoderLayer(nn.Module):
+    def __init__(self, c: ESMIF1Config) -> None:
+        super().__init__()
+        self.self_attn = Attention(c.embed_dim, c.heads)
+        self.self_attn_layer_norm = nn.LayerNorm(c.embed_dim)
+        self.encoder_attn = Attention(c.embed_dim, c.heads, kdim=c.embed_dim)
+        self.encoder_attn_layer_norm = nn.LayerNorm(c.embed_dim)
+        self.fc1 = nn.Linear(c.embed_dim, c.ffn_dim)
+        self.fc2 = nn.Linear(c.ffn_dim, c.embed_dim)
+        self.final_layer_norm = nn.LayerNorm(c.embed_dim)
+
+
+class ESMIF1Decoder(nn.Module):
+    def __init__(self, c: ESMIF1Config, embed_tokens: nn.Embedding) -> None:
+        super().__init__()
+        self.config = c
+        self.embed_tokens = embed_tokens
+        self.embed_scale = math.sqrt(c.embed_dim)
+        self.embed_positions = Positions(c.embed_dim)
+        self.layers = nn.ModuleList(DecoderLayer(c) for _ in range(c.layers))
+        self.layer_norm = nn.LayerNorm(c.embed_dim)
+        self.output_projection = nn.Linear(c.embed_dim, c.vocabulary, bias=False)
+
+    def forward(self, tokens: torch.Tensor, encoder_out: torch.Tensor, encoder_padding: torch.Tensor) -> torch.Tensor:
+        """Teacher-forced logits ``[B, L, vocabulary]`` of ``tokens [B, L]`` (the ``<cath>`` token first) given ``encoder_out [B, T, dim]``."""
+        length = tokens.shape[1]
+        x = self.embed_scale * self.embed_tokens(tokens) + self.embed_positions(tokens)
+        causal = torch.ones(length, length, dtype=torch.bool, device=tokens.device).tril()
+        self_mask = causal[None, None] & (tokens != PAD)[:, None, None, :]
+        cross_mask = (~encoder_padding)[:, None, None, :]
+        for layer in self.layers:
+            h = layer.self_attn_layer_norm(x)
+            x = x + layer.self_attn(h, h, self_mask)
+            x = x + layer.encoder_attn(layer.encoder_attn_layer_norm(x), encoder_out, cross_mask)
+            x = x + layer.fc2(F.relu(layer.fc1(layer.final_layer_norm(x))))
+        return self.output_projection(self.layer_norm(x))
+
+    def cross_cache(self, encoder_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Keys and values of the encoder output in every layer, ``[layers, B, H, T, head_dim]`` each."""
+        ks, vs = [], []
+        for layer in self.layers:
+            ks.append(layer.encoder_attn.split(layer.encoder_attn.k_proj(encoder_out)))
+            vs.append(layer.encoder_attn.split(layer.encoder_attn.v_proj(encoder_out)))
+        return torch.stack(ks), torch.stack(vs)
+
+    def new_self_cache(self, rows: int, length: int, *, dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        c = self.config
+        shape = (c.layers, rows, c.heads, length, c.embed_dim // c.heads)
+        return torch.zeros(shape, dtype=dtype, device=device), torch.zeros(shape, dtype=dtype, device=device)
+
+    def step(
+        self,
+        token: torch.Tensor,
+        position: torch.Tensor,
+        self_k: torch.Tensor,
+        self_v: torch.Tensor,
+        cross_k: torch.Tensor,
+        cross_v: torch.Tensor,
+        cross_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Logits ``[B, R, vocabulary]`` of the token after ``token [B, R]`` at device position ``position`` ``[]``.
+
+        ``self_k`` / ``self_v`` ``[layers, B * R, H, Lmax, head_dim]`` receive this position's key and value in place and are read up to it;
+        ``cross_k`` / ``cross_v`` ``[layers, B, H, T, head_dim]``, ``cross_mask [B, 1, 1, T]`` True for real encoder positions. The R rows of a
+        backbone are R samples of it: they are the queries of the cross-attention (no copy of the keys per sample).
+        """
+        batch, rows = token.shape
+        c = self.config
+        x = self.embed_scale * self.embed_tokens(token.reshape(-1, 1)) + self.embed_positions.at(position).to(self.embed_tokens.weight.dtype)  # [B*R, 1, D]
+        key_ok = (torch.arange(self_k.shape[3], device=token.device) <= position).view(1, 1, 1, -1)
+        index = position.view(1)
+        for i, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            h = layer.self_attn_layer_norm(x)
+            q = attn.split(attn.q_proj(h))
+            self_k[i].index_copy_(2, index, attn.split(attn.k_proj(h)).to(self_k.dtype))
+            self_v[i].index_copy_(2, index, attn.split(attn.v_proj(h)).to(self_v.dtype))
+            o = F.scaled_dot_product_attention(q, self_k[i].to(q.dtype), self_v[i].to(q.dtype), attn_mask=key_ok)
+            x = x + attn.out_proj(attn.merge(o))
+            cross = layer.encoder_attn
+            h = layer.encoder_attn_layer_norm(x)  # [B*R, 1, D]
+            q = cross.split(cross.q_proj(h.reshape(batch, rows, -1)))  # [B, H, R, hd]
+            o = F.scaled_dot_product_attention(q, cross_k[i].to(q.dtype), cross_v[i].to(q.dtype), attn_mask=cross_mask)
+            x = x + cross.out_proj(cross.merge(o).reshape(batch * rows, 1, -1))
+            x = x + layer.fc2(F.relu(layer.fc1(layer.final_layer_norm(x))))
+        return self.output_projection(self.layer_norm(x)).reshape(batch, rows, c.vocabulary)
+
+
+class ESMIF1(BackendModule):
+    """The released inverse-folding model: ``forward(coords, padding_mask, confidence, tokens)`` returns teacher-forced logits ``[B, L, vocab]``."""
+
+    backends = ("pytorch",)
+
+    def __init__(self, config: ESMIF1Config | None = None) -> None:
+        super().__init__()
+        c = config or ESMIF1Config()
+        self.config = c
+
+        def embedding() -> nn.Embedding:
+            emb = nn.Embedding(c.vocabulary, c.embed_dim, PAD)
+            nn.init.normal_(emb.weight, mean=0, std=c.embed_dim**-0.5)
+            nn.init.constant_(emb.weight[PAD], 0)
+            return emb
+
+        self.encoder = ESMIF1Encoder(c, embedding())
+        self.decoder = ESMIF1Decoder(c, embedding())
+        self.set_backend("pytorch")
+
+    def encode(self, coords: torch.Tensor, padding_mask: torch.Tensor, confidence: torch.Tensor) -> torch.Tensor:
+        return self.encoder(coords, padding_mask, confidence)
+
+    def _forward_pytorch(self, coords: torch.Tensor, padding_mask: torch.Tensor, confidence: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+        return self.decoder(tokens, self.encoder(coords, padding_mask, confidence), padding_mask)

@@ -136,4 +136,11 @@ measurements.
 Upstream: https://github.com/google-deepmind/alphaprotein-novo (Copyright 2026 Google LLC; "Designing enzymes for new-to-nature chemistry and non-natural substrates with AlphaProtein
 Novo", bioRxiv 10.64898/2026.10.01.756017). `src/foldjet_engine/modules/apnovo/` is a PyTorch re-implementation of its denoiser with the upstream Flax parameter names. The generator
 parameters (`generator.bin.zst`) are not part of any distribution of this project: the user obtains them from Google under the AlphaProtein Novo Generator Model Parameters Terms of Use
-(non-commercial use by non-commercial organizations only; the parameters must not be shared) and FoldJet prints those terms on every run and requires `--accept-apn-terms`.
+(non-commercial use by non-commercial organizations only; the parameters must not be shared) and FoldJet prints those terms on every run and requires `--accept-terms`.
+
+## ESM-IF1 (MIT)
+
+Upstream: https://github.com/facebookresearch/esm (Copyright (c) Meta Platforms, Inc. and affiliates; Hsu et al., "Learning inverse folding
+from millions of predicted structures", ICML 2022), whose GVP code adapts drorlab/gvp-pytorch and jingraham/neurips19-graph-protein-design
+(both MIT). `src/foldjet_engine/modules/esm_if1/` is a re-implementation of its GVP-Transformer with the upstream parameter names. The
+released weights (`esm_if1_gvp4_t16_142M_UR50.pt`) are not part of any distribution of this project: the user downloads them from Meta.
