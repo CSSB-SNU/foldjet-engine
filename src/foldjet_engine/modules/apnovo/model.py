@@ -1,0 +1,476 @@
+# ruff: noqa: E501, N806
+"""The AlphaProtein Novo denoiser: conditioning embeddings, a 32-block transformer with self- and cross-attention over the unindexed motif, and the output heads.
+
+Re-implementation (not a copy) of the network of ``github.com/google-deepmind/alphaprotein-novo`` (Apache-2.0, Copyright 2026 Google LLC), written
+from its published source so that the parameter names are upstream's Flax scope paths (:func:`flax_names`): a checkpoint is read into these
+tensors without Flax, JAX or ``alphafold3``. No weights are part of this package; the user downloads them under Google's terms.
+
+Everything has a leading design axis ``B``: ``B`` designs of the same padded length run as one batch. Padding rows (``sequence_mask == 0``,
+``atom_mask == 0``) are inert: they are masked out of every key and zeroed in every feature, so a design's real rows do not depend on the padding.
+
+Numerics follow upstream: attention queries/keys/values, and the pair logits, in bfloat16 when ``use_bf16`` (logits accumulated in fp32, softmax
+in fp32, the weighted average rounded to bfloat16), everything else in fp32.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+#: Residue-type alphabet: 20 amino acids + UNK; ligand elements follow (``NUM_LIGAND_ELEMS``); the vocabulary adds one more token.
+NUM_PROTEIN_TOKENS = 21
+NUM_LIGAND_TOKENS = 43
+NUM_TOKENS = NUM_PROTEIN_TOKENS + NUM_LIGAND_TOKENS + 1
+ATOMS = 37
+
+
+@dataclass(frozen=True)
+class APNovoConfig:
+    channel: int = 512
+    pair_channel: int = 16
+    seq_channel: int = 192
+    max_relative_idx: int = 64
+    blocks: int = 32
+    heads: int = 8
+    attn_dim: int = 32
+    intermediate_factor: int = 2
+    sigma_data: float = 14.4
+    use_bf16: bool = True
+    #: ``jax.random.normal/uniform(PRNGKey(42))`` of ``random_fourier_encoding`` -- a fixed table of the network, not a parameter file.
+    fourier_weight: tuple[float, ...] = field(default=(), repr=False)
+    fourier_bias: tuple[float, ...] = field(default=(), repr=False)
+
+
+@dataclass
+class DenoiserInput:
+    """One batch of designs. Shapes ``[B, L, ...]`` (keys ``[B, K, ...]``); masks are 0/1 numbers; ``t_*`` are ``[B]``."""
+
+    atom_positions: Tensor  # [B, L, A, 3] the noised coordinates
+    atom_mask: Tensor  # [B, L, A]
+    aatype: Tensor  # [B, L] long
+    residue_index: Tensor  # [B, L] long
+    chain_index: Tensor  # [B, L] long
+    sequence_mask: Tensor  # [B, L]
+    fixed_atom_mask: Tensor  # [B, L, A]
+    fixed_seq_mask: Tensor  # [B, L]
+    crop_cond_aatype: Tensor  # [B, L] long
+    crop_cond_positions: Tensor  # [B, L, A, 3]
+    self_cond_positions: Tensor  # [B, L, A, 3]
+    ligand_charge: Tensor  # [B, L]
+    ligand_hybridization: Tensor  # [B, L] long (-1: none)
+    t_struct: Tensor  # [B]
+    t_seq: Tensor  # [B]
+    unindexed_positions: Tensor  # [B, K, A, 3]
+    unindexed_atom_mask: Tensor  # [B, K, A]
+    unindexed_aatype: Tensor  # [B, K] long
+    unindexed_aatype_mask: Tensor  # [B, K]
+    unindexed_res_id: Tensor  # [B, K] long
+    unindexed_chain: Tensor  # [B, K] long
+    self_cond_aatype: Tensor | None = None  # [B, L, NUM_TOKENS]; None = zeros (what every sampler step passes)
+
+
+@dataclass
+class DenoiserOutput:
+    coords: Tensor  # [B, L, A, 3]
+    aatype_logits: Tensor  # [B, L, NUM_TOKENS]
+    motif_logits: Tensor  # [B, L, 2]
+    coords_uncertainty: Tensor  # [B, 1]
+    seq_uncertainty: Tensor  # [B, 1]
+
+
+def _gelu(x: Tensor) -> Tensor:
+    return F.gelu(x, approximate="tanh")  # jax.nn.gelu's default
+
+
+def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5) -> Tensor:
+    """Flax LayerNorm with ``use_fast_variance``: ``var = E[x^2] - E[x]^2`` (clipped at 0), fp32 inside."""
+    dtype = x.dtype
+    x = x.to(torch.promote_types(dtype, torch.float32))
+    mean = x.mean(-1, keepdim=True)
+    var = (x * x).mean(-1, keepdim=True) - mean * mean
+    y = (x - mean) * torch.rsqrt(var.clamp_min(0) + eps)
+    if scale is not None:
+        y = y * scale
+    if bias is not None:
+        y = y + bias
+    return y.to(dtype)
+
+
+class LN(nn.Module):
+    def __init__(self, c: int) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(c))
+        self.bias = nn.Parameter(torch.zeros(c))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return _ln(x, self.scale, self.bias)
+
+
+class Dense(nn.Module):
+    """Upstream ``Linear``: weights ``[in, out]`` (kept in upstream's layout), optional bias."""
+
+    def __init__(self, i: int, o: int, bias: bool = True) -> None:
+        super().__init__()
+        self.weights = nn.Parameter(torch.empty(i, o))
+        self.bias = nn.Parameter(torch.zeros(o)) if bias else None
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.linear(x, self.weights.t().to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
+
+
+class AdaLN(nn.Module):
+    """``adaptive_layernorm``: ``sigmoid(scale(c)) * LN(x) + bias(c)``; ``cond`` is ``[B, N, Cc]`` and is aligned with ``x``'s second-to-last axis."""
+
+    def __init__(self, c: int, cond: int) -> None:
+        super().__init__()
+        self.single_cond_layer_norm = LN(cond)
+        self.single_cond_scale = Dense(cond, c)
+        self.single_cond_bias = Dense(cond, c, bias=False)
+
+    def forward(self, x: Tensor, cond: Tensor) -> Tensor:
+        x = _ln(x, None, None)
+        cond = self.single_cond_layer_norm(cond)
+        scale, bias = self.single_cond_scale(cond), self.single_cond_bias(cond)
+        while scale.ndim < x.ndim:  # a pair tensor [B, L, L, C] takes the conditioning on its j axis, as upstream's broadcast does
+            scale, bias = scale.unsqueeze(1), bias.unsqueeze(1)
+        return torch.sigmoid(scale) * x + bias
+
+
+class _Attn(nn.Module):
+    def __init__(self, cfg: APNovoConfig, cross: bool) -> None:
+        super().__init__()
+        c, h, d = cfg.channel, cfg.heads, cfg.attn_dim
+        self.cfg, self.cross = cfg, cross
+        if cross:
+            self.queries_layer_norm = AdaLN(c, cfg.seq_channel)
+            self.keys_layer_norm = AdaLN(c, cfg.seq_channel)
+        else:
+            self.input_layer_norm = AdaLN(c, cfg.seq_channel)
+        self.q_projection = Dense(c, h * d)
+        self.k_projection = Dense(c, h * d, bias=False)
+        self.v_projection = Dense(c, h * d, bias=False)
+        self.gating_query = Dense(c, h * d)
+        self.output_projection = Dense(h * d, c)
+
+    def forward(self, act: Tensor, cond: Tensor, mask: Tensor, bias: Tensor | None, keys: Tensor | None = None, keys_cond: Tensor | None = None) -> Tensor:
+        cfg = self.cfg
+        h, d = cfg.heads, cfg.attn_dim
+        if self.cross:
+            qa = self.queries_layer_norm(act, cond)
+            ka = self.keys_layer_norm(keys, keys_cond)
+        else:
+            qa = ka = self.input_layer_norm(act, cond)
+        dt = torch.bfloat16 if cfg.use_bf16 else qa.dtype
+        B, Lq = qa.shape[:2]
+        Lk = ka.shape[1]
+        q = self.q_projection(qa.to(dt)).view(B, Lq, h, d)
+        k = self.k_projection(ka.to(dt)).view(B, Lk, h, d)
+        v = self.v_projection(ka.to(dt)).view(B, Lk, h, d)
+        avg = attention(q, k, v, bias, mask, d**-0.5).to(qa.dtype)
+        gate = self.gating_query(qa).view(B, Lq, h, d)
+        avg = avg * torch.sigmoid(gate)
+        return self.output_projection(avg.reshape(B, Lq, h * d))
+
+
+def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float) -> Tensor:
+    """tokamax's XLA ``dot_product_attention`` as the upstream calls it. ``q,k,v`` are ``[B, T, H, D]``; ``bias`` ``[B, H, T, t]`` or None; ``mask`` ``[B, t]``.
+
+    Logits are the exact products accumulated in fp32, scaled, plus the bias; masked keys take the dtype's lowest value (a row with no
+    valid key is uniform, not NaN); softmax in fp32; the fp32 weights multiply ``v`` and the result is rounded to ``q``'s dtype.
+    """
+    low = q.dtype
+    wide = torch.promote_types(q.dtype, torch.float32)
+    qf, kf, vf = q.to(wide).transpose(1, 2), k.to(wide).transpose(1, 2), v.to(wide).transpose(1, 2)
+    logits = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+    if bias is not None:
+        logits = logits + bias.to(wide)
+    logits = torch.where(mask[:, None, None, :] > 0, logits, torch.finfo(wide).min)
+    w = torch.softmax(logits, dim=-1)
+    return torch.matmul(w, vf).transpose(1, 2).to(low)
+
+
+class Transition(nn.Module):
+    def __init__(self, cfg: APNovoConfig) -> None:
+        super().__init__()
+        c = cfg.channel
+        n = c * cfg.intermediate_factor
+        self.input_layer_norm = AdaLN(c, cfg.seq_channel)
+        self.transition1 = Dense(c, n * 2)
+        self.transition2 = Dense(n, c)
+
+    def forward(self, act: Tensor, cond: Tensor) -> Tensor:
+        a, b = self.transition1(self.input_layer_norm(act, cond)).chunk(2, dim=-1)
+        return self.transition2(F.silu(a) * b)
+
+
+class Block(nn.Module):
+    def __init__(self, cfg: APNovoConfig) -> None:
+        super().__init__()
+        self.SelfAttention_0 = _Attn(cfg, False)
+        self.SelfAttention_1 = _Attn(cfg, False)
+        self.CrossAttention_0 = _Attn(cfg, True)
+        self.Transition_0 = Transition(cfg)
+
+    def forward(self, act, keys, qmask, kmask, qcond, kcond, pair_logits, keys_pair_logits):
+        act = act + self.SelfAttention_0(act, qcond, qmask, pair_logits)
+        keys = keys + self.SelfAttention_1(keys, kcond, kmask, keys_pair_logits)
+        act = act + self.CrossAttention_0(act, qcond, kmask, None, keys, kcond)
+        return act + self.Transition_0(act, qcond)
+
+
+class Transformer(nn.Module):
+    def __init__(self, cfg: APNovoConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.pair_input_layer_norm = AdaLN(cfg.pair_channel, cfg.seq_channel)
+        self.keys_pair_input_layer_norm = AdaLN(cfg.pair_channel, cfg.seq_channel)
+        self.pair_logits_projection = Dense(cfg.pair_channel, cfg.heads)
+        self.keys_pair_logits_projection = Dense(cfg.pair_channel, cfg.heads)
+        self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.blocks))
+
+    def forward(self, act, keys, qmask, kmask, qcond, kcond, pair_cond, keys_pair_cond):
+        pa = self.pair_input_layer_norm(pair_cond, qcond)
+        ka = self.keys_pair_input_layer_norm(keys_pair_cond, kcond)
+        dt = torch.bfloat16 if self.cfg.use_bf16 else pa.dtype
+        pl = self.pair_logits_projection(pa).permute(0, 3, 1, 2).to(dt)
+        kl = self.keys_pair_logits_projection(ka).permute(0, 3, 1, 2).to(dt)
+        for block in self.blocks:
+            act = block(act, keys, qmask, kmask, qcond, kcond, pl, kl)
+        return act
+
+
+def _dgram(centres: Tensor) -> Tensor:
+    """``dgram_from_positions`` (15 bins of squared distance, edges linspace(0.2, 1.5, 15)^2, last bin open)."""
+    lower = (torch.linspace(0.2, 1.5, 15, dtype=torch.float64, device=centres.device).float() ** 2).to(centres.dtype)
+    upper = torch.cat([lower[1:], lower.new_tensor([1e8])])
+    d2 = ((centres[..., :, None, :] - centres[..., None, :, :]) ** 2).sum(-1, keepdim=True)
+    return ((d2 > lower) & (d2 < upper)).to(centres.dtype)
+
+
+def _residue_centre(pos: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
+    pos = pos * mask[..., None]
+    total = mask.sum(-1)
+    return pos.sum(-2) / (total[..., None] + 1e-6), total > 0
+
+
+def _masked_dgram(pos: Tensor, mask: Tensor) -> Tensor:
+    centre, valid = _residue_centre(pos, mask)
+    g = _dgram(centre)
+    v = valid.to(g.dtype)
+    return g * v[..., :, None, None] * v[..., None, :, None]
+
+
+def _centred_flat(pos: Tensor, mask: Tensor) -> Tensor:
+    centre, _ = _residue_centre(pos, mask)
+    return ((pos - centre[..., None, :]) * mask[..., None]).flatten(-2)
+
+
+class _ResMLP(nn.Module):
+    def __init__(self, c: int, layers: int = 2) -> None:
+        super().__init__()
+        self.norms = nn.ModuleList(LN(c) for _ in range(layers))
+        self.up = nn.ModuleList(Dense(c, 4 * c) for _ in range(layers))
+        self.down = nn.ModuleList(Dense(4 * c, c) for _ in range(layers))
+
+    def forward(self, x: Tensor) -> Tensor:
+        for n, u, d in zip(self.norms, self.up, self.down, strict=True):
+            x = x + d(_gelu(u(n(x))))
+        return x
+
+
+class APNovoDenoiser(nn.Module):
+    """``Denoiser`` of upstream: ``forward(DenoiserInput) -> DenoiserOutput``."""
+
+    def __init__(self, cfg: APNovoConfig | None = None) -> None:
+        super().__init__()
+        cfg = cfg or APNovoConfig()
+        self.cfg = cfg
+        c, p, s = cfg.channel, cfg.pair_channel, cfg.seq_channel
+        rel = 2 * cfg.max_relative_idx + 2
+        # ConditioningEmbedding
+        self.pair_ln, self.pair_in, self.pair_mlp = LN(rel + 30), Dense(rel + 30, p), _ResMLP(p)
+        self.f1d_ln, self.f1d_in = LN(537), Dense(537, s)
+        self.noise_ln, self.noise_in, self.single_mlp = LN(512), Dense(512, s), _ResMLP(s)
+        # Denoiser body
+        self.in_proj = Dense(870, c)
+        self.noise_ln2, self.noise_proj = LN(512), Dense(512, c)
+        # UnindexedMotifConditioningEmbedding
+        self.u_f1d_ln, self.u_f1d_in, self.u_single_mlp = LN(212), Dense(212, s), _ResMLP(s)
+        self.u_pair_ln, self.u_pair_in, self.u_pair_mlp = LN(18), Dense(18, p), _ResMLP(p)
+        self.keys_proj = Dense(323, c)
+        self.transformer = Transformer(cfg)
+        self.final_ln = LN(c)
+        self.aatype_head, self.motif_head = Dense(c, NUM_TOKENS), Dense(c, 2)
+        self.f_theta, self.skip = Dense(c, ATOMS * 3), Dense(c, ATOMS)
+        self.coords_unc, self.seq_unc = Dense(512, 1), Dense(512, 1)
+        self.register_buffer("fourier_w", torch.tensor(cfg.fourier_weight or [0.0] * 256), persistent=False)
+        self.register_buffer("fourier_b", torch.tensor(cfg.fourier_bias or [0.0] * 256), persistent=False)
+
+    # -- features -----------------------------------------------------------------------------------------------------------------------
+    def _relative(self, res: Tensor, chain: Tensor, dtype: torch.dtype) -> Tensor:
+        m = self.cfg.max_relative_idx
+        same = chain[..., :, None] == chain[..., None, :]
+        off = res[..., :, None] - res[..., None, :]
+        final = torch.where(same, (off + m).clamp(0, 2 * m), torch.full_like(off, 2 * m + 1))
+        return F.one_hot(final, 2 * m + 2).to(dtype)
+
+    def _noise_embedding(self, t_struct: Tensor, t_seq: Tensor) -> Tensor:
+        x = 0.25 * torch.log(t_struct / self.cfg.sigma_data)
+        four = torch.cos(2 * math.pi * (x[:, None] * self.fourier_w + self.fourier_b))
+        half = 128
+        e = math.log(10000) / (half - 1)
+        emb = (t_seq[:, None] * 1000) * torch.exp(-e * torch.arange(half, device=t_seq.device, dtype=t_seq.dtype))
+        return torch.cat([four, torch.cos(emb), torch.sin(emb)], dim=-1)
+
+    def forward(self, x: DenoiserInput) -> DenoiserOutput:
+        cfg = self.cfg
+        sd = cfg.sigma_data
+        B, L = x.aatype.shape
+        dt = x.atom_positions.dtype
+        mask = x.atom_mask.to(dt)
+        sigma = x.t_struct.to(dt)
+        c_in = (1 / torch.sqrt(sd**2 + sigma**2)).view(B, 1, 1, 1)
+        coords = c_in * (x.atom_positions * mask[..., None])
+        self_cond = x.self_cond_positions
+        crop = x.crop_cond_positions / sd
+        seq_mask = (mask.sum(-1) > 0).to(dt)
+        pair_mask = seq_mask[:, :, None] * seq_mask[:, None, :]
+
+        # ConditioningEmbedding
+        rel = torch.cat([self._relative(x.residue_index, x.chain_index, dt), _masked_dgram(coords, mask), _masked_dgram(self_cond / sd, mask)], dim=-1)
+        rel = rel * pair_mask[..., None]
+        pair_cond = self.pair_mlp(self.pair_in(self.pair_ln(rel)))
+        sc_aatype = x.self_cond_aatype if x.self_cond_aatype is not None else torch.zeros(B, L, NUM_TOKENS, device=mask.device, dtype=dt)
+        crop_1h = F.one_hot(x.crop_cond_aatype, NUM_TOKENS).to(dt) * x.fixed_seq_mask.to(dt)[..., None]
+        f1d = torch.cat(
+            [
+                mask,
+                F.one_hot(x.aatype, NUM_TOKENS).to(dt),
+                sc_aatype,
+                crop_1h,
+                x.fixed_atom_mask.to(dt),
+                _centred_flat(coords, mask),
+                _centred_flat(self_cond, mask),
+                x.ligand_charge.to(dt)[..., None],
+                F.one_hot(x.ligand_hybridization.clamp_min(-1) + 1, 9)[..., 1:].to(dt),  # one_hot(-1) is all zeros
+                torch.zeros_like(mask),
+            ],
+            dim=-1,
+        ) * seq_mask[..., None]
+        noise = self._noise_embedding(x.t_struct.to(dt), x.t_seq.to(dt))
+        single = self.f1d_in(self.f1d_ln(f1d)) + self.noise_in(self.noise_ln(noise))[:, None]
+        single = self.single_mlp(single)
+
+        # input projection
+        act = torch.cat([coords.flatten(2), self_cond.flatten(2), crop.flatten(2), f1d], dim=-1)
+        act = self.in_proj(act) + self.noise_proj(self.noise_ln2(noise))[:, None]
+
+        # UnindexedMotifConditioningEmbedding
+        um = x.unindexed_atom_mask.to(dt)
+        upos = x.unindexed_positions / sd
+        u1h = F.one_hot(x.unindexed_aatype, NUM_PROTEIN_TOKENS + NUM_LIGAND_TOKENS).to(dt) * x.unindexed_aatype_mask.to(dt)[..., None]
+        uf1d = torch.cat([um, u1h, _centred_flat(upos, um)], dim=-1)
+        useq = (um.sum(-1) > 0).to(dt)
+        usingle = self.u_single_mlp(self.u_f1d_in(self.u_f1d_ln(uf1d))) * useq[..., None]
+        same = x.unindexed_chain[:, :, None] == x.unindexed_chain[:, None, :]
+        off = x.unindexed_res_id[:, :, None] - x.unindexed_res_id[:, None, :]
+        neigh = ((off[..., None] + 1) == torch.arange(3, device=off.device)).to(dt)  # one_hot(offset + 1, 3): offsets outside {-1, 0, 1} are all zeros
+        neigh = neigh * same[..., None]
+        upair_mask = useq[:, :, None] * useq[:, None, :]
+        urel = torch.cat([neigh, _masked_dgram(upos, um)], dim=-1) * upair_mask[..., None]
+        upair = self.u_pair_mlp(self.u_pair_in(self.u_pair_ln(urel))) * upair_mask[..., None]
+        keys = self.keys_proj(torch.cat([upos.flatten(2), uf1d], dim=-1)) * useq[..., None]
+
+        act = self.transformer(act, keys, x.sequence_mask.to(dt), useq, single, usingle, pair_cond, upair)
+        act = self.final_ln(act)
+        logits = self.aatype_head(act)
+        motif = self.motif_head(act)
+        f_theta = self.f_theta(act).view(B, L, ATOMS, 3)
+        c_skip = torch.sigmoid(self.skip(act)).unsqueeze(-1)
+        denoised = (c_skip * coords + (1 - c_skip) * f_theta) * sd * mask[..., None]
+        return DenoiserOutput(denoised, logits, motif, self.coords_unc(noise), self.seq_unc(noise))
+
+
+def flax_names(model: APNovoDenoiser) -> dict[str, str]:
+    """``{model parameter name: upstream Flax scope path}``; the upstream path is what the checkpoint stores."""
+    m: dict[str, str] = {}
+
+    def lin(mod: str, path: str, bias: bool = True) -> None:
+        m[f"{mod}.weights"] = f"{path}/weights"
+        if bias:
+            m[f"{mod}.bias"] = f"{path}/bias"
+
+    def ln(mod: str, path: str) -> None:
+        m[f"{mod}.scale"] = f"{path}/scale"
+        m[f"{mod}.bias"] = f"{path}/bias"
+
+    def mlp(mod: str, path: str, ln0: int, lin0: int) -> None:
+        for i in range(2):
+            ln(f"{mod}.norms.{i}", f"{path}/_LayerNorm_{ln0 + i}")
+            lin(f"{mod}.up.{i}", f"{path}/Linear_{lin0 + 2 * i}")
+            lin(f"{mod}.down.{i}", f"{path}/Linear_{lin0 + 2 * i + 1}")
+
+    ce, ue = "ConditioningEmbedding_0", "UnindexedMotifConditioningEmbedding_0"
+    ln("pair_ln", f"{ce}/_LayerNorm_0"); lin("pair_in", f"{ce}/Linear_0"); mlp("pair_mlp", ce, 1, 1)
+    ln("f1d_ln", f"{ce}/_LayerNorm_3"); lin("f1d_in", f"{ce}/Linear_5")
+    ln("noise_ln", f"{ce}/_LayerNorm_4"); lin("noise_in", f"{ce}/Linear_6"); mlp("single_mlp", ce, 5, 7)
+    lin("in_proj", "Linear_0"); ln("noise_ln2", "_LayerNorm_0"); lin("noise_proj", "Linear_1")
+    ln("u_f1d_ln", f"{ue}/_LayerNorm_0"); lin("u_f1d_in", f"{ue}/Linear_0"); mlp("u_single_mlp", ue, 1, 1)
+    ln("u_pair_ln", f"{ue}/_LayerNorm_3"); lin("u_pair_in", f"{ue}/Linear_5"); mlp("u_pair_mlp", ue, 4, 6)
+    lin("keys_proj", "Linear_2")
+    ln("final_ln", "_LayerNorm_1")
+    for i, name in enumerate(("aatype_head", "motif_head", "f_theta", "skip", "coords_unc", "seq_unc")):
+        lin(name, f"Linear_{3 + i}")
+    tw = "TransformerWithCrossAttention_0"
+    def ada(mod: str, path: str, prefix: str) -> None:
+        ln(f"{mod}.single_cond_layer_norm", f"{path}/{prefix}single_cond_layer_norm")
+        lin(f"{mod}.single_cond_scale", f"{path}/{prefix}single_cond_scale")
+        lin(f"{mod}.single_cond_bias", f"{path}/{prefix}single_cond_bias", bias=False)
+    ada("transformer.pair_input_layer_norm", tw, "pair_input_layer_norm")
+    ada("transformer.keys_pair_input_layer_norm", tw, "keys_pair_input_layer_norm")
+    lin("transformer.pair_logits_projection", f"{tw}/pair_logits_projection")
+    lin("transformer.keys_pair_logits_projection", f"{tw}/keys_pair_logits_projection")
+    for b in range(model.cfg.blocks):
+        bp = f"{tw}/CheckpointTransformerBlockWithCrossAttention_{b}"
+        for sa in ("SelfAttention_0", "SelfAttention_1"):
+            mod, path = f"transformer.blocks.{b}.{sa}", f"{bp}/{sa}"
+            ada(f"{mod}.input_layer_norm", path, "input_layer_norm")
+            for n, bias in (("q_projection", True), ("k_projection", False), ("v_projection", False), ("gating_query", True), ("output_projection", True)):
+                lin(f"{mod}.{n}", f"{path}/{n}", bias)
+        mod, path = f"transformer.blocks.{b}.CrossAttention_0", f"{bp}/CrossAttention_0"
+        ada(f"{mod}.queries_layer_norm", path, "queries_layer_norm")
+        ada(f"{mod}.keys_layer_norm", path, "keys_layer_norm")
+        for n, bias in (("q_projection", True), ("k_projection", False), ("v_projection", False), ("gating_query", True), ("output_projection", True)):
+            lin(f"{mod}.{n}", f"{path}/{n}", bias)
+        mod, path = f"transformer.blocks.{b}.Transition_0", f"{bp}/Transition_0"
+        ada(f"{mod}.input_layer_norm", path, "input_layer_norm")
+        lin(f"{mod}.transition1", f"{path}/transition1")
+        lin(f"{mod}.transition2", f"{path}/transition2")
+    return m
+
+
+def load_flax_params(model: APNovoDenoiser, flat: dict[str, Tensor], *, strict: bool = True) -> list[str]:
+    """Copy ``{flax scope path: array}`` into ``model`` (shapes reshaped from upstream's multi-axis layouts). Returns the unused paths."""
+    names = flax_names(model)
+    state = dict(model.named_parameters())
+    used: set[str] = set()
+    for mine, theirs in names.items():
+        if theirs not in flat:
+            if strict:
+                raise KeyError(f"checkpoint has no {theirs}")
+            continue
+        src = torch.as_tensor(flat[theirs])
+        dst = state[mine]
+        if src.numel() != dst.numel():
+            raise ValueError(f"{theirs}: checkpoint {tuple(src.shape)} vs model {tuple(dst.shape)}")
+        with torch.no_grad():
+            dst.copy_(src.reshape(dst.shape).to(dst.dtype))
+        used.add(theirs)
+    missing = [n for n in state if n not in names]
+    if missing:
+        raise KeyError(f"parameters without an upstream name: {missing[:5]}")
+    return sorted(set(flat) - used)
