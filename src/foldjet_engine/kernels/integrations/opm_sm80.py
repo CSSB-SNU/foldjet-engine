@@ -269,7 +269,8 @@ def _outer(sm, a, b, mk):
 
     # nothing to skip: cuBLAS.  The RTX 5090 from L 384 only (s5090/four: rows 55 / 63 at L 384 1.93 -> 1.82 / 1.72 -> 1.69 ms; at L 128 the
     # skip kernel leads: 0.25 vs 0.27 ms)
-    if (not _card.small_smem() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
+    # (the sm_86 cards A5000 / A6000: at every length, the skip kernel trails cuBLAS by 4-8 % at L 128)
+    if (not _card.small_smem() or _card.sm86() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
         return torch.mm(a.t(), b)
     return ogemm_sm80.outer(a, b, ogemm_sm80.live_tokens(mk))
 
@@ -288,6 +289,8 @@ def _bwd_mm(sm, x: torch.Tensor, d_o: torch.Tensor, trans: bool) -> torch.Tensor
     """x dO^T (``trans``) or x dO: the backward's [S, 32 L] products. The RTX 5090: CUTLASS tiles (``_bwd_cfg``; cuBLASLt's picks trail them up to
     1.5x at L 128..512); the A100: cuBLASLt with the searched algorithm."""
     if _h100(x):
+        return torch.mm(x, d_o.t() if trans else d_o)
+    if _card.sm86():  # A5000 / A6000: cuBLAS (measured: the gemm_sm120 CUTLASS tiles trail it by 20-30 % of the whole training step at L 128..512)
         return torch.mm(x, d_o.t() if trans else d_o)
     if _card.small_smem():
         from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
