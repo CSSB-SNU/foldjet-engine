@@ -474,6 +474,11 @@ class Transition(BackendModule, MasterWeights):
             )
         if fused_wide_sm80.route(x, wa, ws) is None:
             return "the sm_80 Transition extension failed to build"
+        rows = x.numel() // x.shape[-1]
+        if sm86(x) and x.dtype is torch.bfloat16 and not torch.is_grad_enabled() and self.d_hidden == 256 and wa.shape[0] == 512 and rows <= 262144:
+            # RTX A5000 / A6000: after the tile sweep (dual 14 / squeeze 13) the hand chain is still 3-6 % behind Triton's fused expand at D 256 n 2 up to
+            # 262144 rows (L 128 .. 512 pair inference; from L 640 on it is within 2 %), so those calls are Triton's
+            return "D 256 / n 2 bf16 inference with at most 262144 rows on sm_86: Triton's fused expand is 3-6 % faster there (measured on the RTX A5000)"
         return None
 
     def _supports_cuda_sm100(self, x: torch.Tensor) -> str | None:

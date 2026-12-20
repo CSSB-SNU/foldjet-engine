@@ -22,7 +22,7 @@ from foldjet_engine.kernels._streams import record_stream as _record_stream
 from ... import _capture
 from ..._compile import opaque
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
-from ..._sm120_builds import small_smem, per_arch, served
+from ..._sm120_builds import is_sm86, small_smem, per_arch, served
 from . import fused_bwd_sm80, fused_fwd_sm80
 from .fused_sm80 import _is_fake
 
@@ -218,6 +218,26 @@ def _tiles_sm120(m: int, d: int, h: int) -> tuple[int, int]:
     return (2 if _rows64_ok(m) else 0), res
 
 
+def _tiles_sm86(m: int, d: int, h: int) -> tuple[int, int]:
+    """The forward's (dual-GEMM, residual-GEMM) tile configs on the RTX A5000 / A6000 (sm_86: 99 KB of shared memory like the RTX 5090, but 64 / 84 SMs
+    against its 170).  From D 256 on (bf16, above the few-row threshold) the dual GEMM takes config 14 (128 x 64, 3 stages: two CTAs per SM, warp tiles
+    of 64 x (32 a + 32 b)) and the squeeze config 13 (128 x 128, 3 stages): the 5090's 64-row tiles are 8-12 % behind Triton's fused expand there
+    (A5000, CUDA graph, L2 flushed, L 128 pair, D 256 .. 512 n 2 / 4: dual 14 wins every case; the squeeze configs differ by 1-3 %, 13 is best or
+    within 1 % of the best); below D 256 and for few rows it is the 5090's table."""
+    if h == 0 or d < 256 or m <= 1024 or -(-m // 128) > _GRID_Y:
+        return _tiles_sm120(m, d, h)
+    if m <= SM120_SMALL_ROWS:  # 2048-row calls (token-single): squeeze config 3 (128 x 64), 25-30 % faster than the 5090's 64 x 32 / 64 x 64 pair
+        return 14, 3
+    return 14, 13
+
+
+def _tile_fn(device: torch.device | None):
+    """The forward's tile table of the card of ``device``: the A100's, the RTX 5090's, or the sm_86 cards' own."""
+    if is_sm86(device):
+        return _tiles_sm86
+    return _tiles_sm120 if small_smem(device) else _tiles
+
+
 #: the CUDA grid's y extent: the extension's GEMMs put a call's row tiles there
 _GRID_Y = 65535
 #: most rows of an RTX 5090 inference call (``transition_sm80`` splits past it): whole 64-row tiles within the grid
@@ -259,6 +279,7 @@ def _fused_ln(m: int, d: int, dual: int, x: torch.Tensor) -> bool:
         and m >= SM120_FUSED_LN_MIN_ROWS
         and dual in SM120_FUSED_LN_CFGS
         and small_smem(x.device)
+        and not is_sm86(x.device)  # the A5000 / A6000: the folded LayerNorm is 10 % slower than ln_fwd + the 128-row tiles (D 256, 1 M rows)
         and not torch.is_grad_enabled()
     )
 
@@ -532,7 +553,7 @@ def _fwd_launch(
         )
     ext = _ext()
     wa, wb, ws = _kernel_weights(wa, wb, ws, x.dtype, cache=not save)
-    dual, res = (_tiles_sm120 if small_smem(x.device) else _tiles)(m, d, wa.shape[0])
+    dual, res = _tile_fn(x.device)(m, d, wa.shape[0])
     if SM120_DUAL_OVERRIDE is not None and m >= SM120_DUAL_OVERRIDE_ROWS:
         dual = SM120_DUAL_OVERRIDE
     if SM120_RES_OVERRIDE is not None and m >= SM120_DUAL_OVERRIDE_ROWS:
@@ -603,7 +624,7 @@ def forward_into(
     ext = _ext()
     gamma, beta = _f32(gamma, True), _f32(beta, True)
     wa, wb, ws = _kernel_weights(wa, wb, ws, x.dtype, cache=True)
-    dual, res = (_tiles_sm120 if small_smem(x.device) else _tiles)(
+    dual, res = _tile_fn(x.device)(
         m, d, wa.shape[0]
     )  # the RTX 5090 takes its own tile table (the A100 one is 20-30 % slower there)
     if _fused_ln(m, d, dual, x):
