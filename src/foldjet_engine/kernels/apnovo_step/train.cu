@@ -21,7 +21,7 @@ __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); 
 
 template <int CH>
 __global__ void ada_fwd_k(const float* __restrict__ x, const float* __restrict__ s,
-                          const float* __restrict__ b, float* __restrict__ y, float2* __restrict__ st, long rows, int c) {
+                          const float* __restrict__ b, const float* __restrict__ be, float* __restrict__ y, float2* __restrict__ st, long rows, int c) {
   const int lane = threadIdx.x & 31;
   const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (row >= rows) return;
@@ -57,7 +57,11 @@ __global__ void ada_fwd_k(const float* __restrict__ x, const float* __restrict__
   for (int k = 0; k < CH; ++k) {
     const int i = lane + 32 * k;
     if (i < chunks) {
-      const float4 sc = reinterpret_cast<const float4*>(s + row * 2 * c)[i], bi = reinterpret_cast<const float4*>(b + row * 2 * c)[i];
+      float4 sc = reinterpret_cast<const float4*>(s + row * 2 * c)[i], bi = reinterpret_cast<const float4*>(b + row * 2 * c)[i];
+      if (be) {  // the folded bias of the bank (``beff``): added here, not by the GEMM
+        const float4 e0 = reinterpret_cast<const float4*>(be)[i], e1 = reinterpret_cast<const float4*>(be + c)[i];
+        sc.x += e0.x; sc.y += e0.y; sc.z += e0.z; sc.w += e0.w; bi.x += e1.x; bi.y += e1.y; bi.z += e1.z; bi.w += e1.w;
+      }
       float4 o;
       o.x = sigm(sc.x) * ((v[k].x - mean) * rstd) + bi.x;
       o.y = sigm(sc.y) * ((v[k].y - mean) * rstd) + bi.y;
@@ -71,7 +75,7 @@ __global__ void ada_fwd_k(const float* __restrict__ x, const float* __restrict__
 
 template <int CH>
 __global__ void ada_bwd_k(const float* __restrict__ x, const float* __restrict__ s, const float2* __restrict__ st, const float* __restrict__ dy,
-                          float* __restrict__ dx, float* __restrict__ ds, long rows, int c) {
+                          const float* __restrict__ be, float* __restrict__ dx, float* __restrict__ ds, long rows, int c) {
   const int lane = threadIdx.x & 31;
   const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (row >= rows) return;
@@ -85,7 +89,11 @@ __global__ void ada_bwd_k(const float* __restrict__ x, const float* __restrict__
     const int i = lane + 32 * k;
     if (i < chunks) {
       const float4 xv = reinterpret_cast<const float4*>(x + row * c)[i];
-      const float4 sv = reinterpret_cast<const float4*>(s + row * 2 * c)[i];
+      float4 sv = reinterpret_cast<const float4*>(s + row * 2 * c)[i];
+      if (be) {
+        const float4 e0 = reinterpret_cast<const float4*>(be)[i];
+        sv.x += e0.x; sv.y += e0.y; sv.z += e0.z; sv.w += e0.w;
+      }
       const float4 dv = reinterpret_cast<const float4*>(dy + row * c)[i];
       float4 h, gg, dsv;
       h.x = (xv.x - mean) * rstd; h.y = (xv.y - mean) * rstd; h.z = (xv.z - mean) * rstd; h.w = (xv.w - mean) * rstd;
@@ -171,14 +179,14 @@ __global__ void colsum_k(const float* __restrict__ dy, float* __restrict__ part,
 }
 
 template <int CH>
-void launch_fwd(const at::Tensor& x, const at::Tensor& s, at::Tensor& y, at::Tensor& st, long rows, int c) {
-  ada_fwd_k<CH><<<(rows + 3) / 4, 128, 0, at::cuda::getCurrentCUDAStream()>>>(x.data_ptr<float>(), s.data_ptr<float>(), s.data_ptr<float>() + c, y.data_ptr<float>(),
+void launch_fwd(const at::Tensor& x, const at::Tensor& s, const float* be, at::Tensor& y, at::Tensor& st, long rows, int c) {
+  ada_fwd_k<CH><<<(rows + 3) / 4, 128, 0, at::cuda::getCurrentCUDAStream()>>>(x.data_ptr<float>(), s.data_ptr<float>(), s.data_ptr<float>() + c, be, y.data_ptr<float>(),
                                                                                 reinterpret_cast<float2*>(st.data_ptr<float>()), rows, c);
 }
 template <int CH>
-void launch_bwd(const at::Tensor& x, const at::Tensor& s, const at::Tensor& st, const at::Tensor& dy, at::Tensor& dx, at::Tensor& ds, long rows, int c) {
+void launch_bwd(const at::Tensor& x, const at::Tensor& s, const float* be, const at::Tensor& st, const at::Tensor& dy, at::Tensor& dx, at::Tensor& ds, long rows, int c) {
   ada_bwd_k<CH><<<(rows + 3) / 4, 128, 0, at::cuda::getCurrentCUDAStream()>>>(x.data_ptr<float>(), s.data_ptr<float>(), reinterpret_cast<const float2*>(st.data_ptr<float>()),
-                                                                                dy.data_ptr<float>(), dx.data_ptr<float>(), ds.data_ptr<float>(), rows, c);
+                                                                                dy.data_ptr<float>(), be, dx.data_ptr<float>(), ds.data_ptr<float>(), rows, c);
 }
 
 void check_rows(const at::Tensor& t, const char* name) {
@@ -189,7 +197,7 @@ void check_rows(const at::Tensor& t, const char* name) {
 //   Weff[k, n] = g[k] * W[k, n],  beff[n] = sum_k lb[k] * W[k, n] + (n < C ? bs[n] : 0),  W = [ws | wb] ([K, 2C]).
 // The kernels serve several instances of one launch (blockIdx.y = the instance; the pointers travel by value), so one launch folds all the adaptive
 // LayerNorms of a block (``block_prep``) and the single-instance ops are the same kernels with one job.
-constexpr int kMaxFold = 8;
+constexpr int kMaxFold = 32;
 struct FoldFwdJobs {
   const float *g[kMaxFold], *lb[kMaxFold], *ws[kMaxFold], *wb[kMaxFold], *bs[kMaxFold];
   float *weff[kMaxFold], *beff[kMaxFold];
@@ -367,34 +375,38 @@ void copy_many(std::vector<std::vector<int64_t>> jobs, int64_t device) {
 }
 
 // x [R, C], sb [R, 2C] fp32. Returns (y [R, C], stats [R, 2] (mean, rstd)).
-std::vector<at::Tensor> ada_fwd(at::Tensor x, at::Tensor s) {
+std::vector<at::Tensor> ada_fwd(at::Tensor x, at::Tensor s, c10::optional<at::Tensor> beff) {
   check_rows(x, "x"); check_rows(s, "sb");
   const long rows = x.size(0);
   const int c = x.size(1);
   TORCH_CHECK(c % 4 == 0 && c <= 1024 && s.size(0) == x.size(0) && s.size(1) == 2 * c, "C: a multiple of 4, at most 1024; sb [R, 2C]");
   const c10::cuda::CUDAGuard guard(x.device());
   at::Tensor y = at::empty_like(x), st = at::empty({rows, 2}, x.options());
+  const float* be = beff.has_value() ? beff->data_ptr<float>() : nullptr;
+  TORCH_CHECK(!beff.has_value() || (beff->is_cuda() && beff->scalar_type() == at::kFloat && beff->numel() == 2 * c && beff->data_ptr<float>() != nullptr && reinterpret_cast<uintptr_t>(be) % 16 == 0), "ada_fwd: beff fp32 [2C]");
   const int ch = (c / 4 + 31) / 32;
-  if (ch <= 1) launch_fwd<1>(x, s, y, st, rows, c);
-  else if (ch <= 2) launch_fwd<2>(x, s, y, st, rows, c);
-  else if (ch <= 4) launch_fwd<4>(x, s, y, st, rows, c);
-  else launch_fwd<8>(x, s, y, st, rows, c);
+  if (ch <= 1) launch_fwd<1>(x, s, be, y, st, rows, c);
+  else if (ch <= 2) launch_fwd<2>(x, s, be, y, st, rows, c);
+  else if (ch <= 4) launch_fwd<4>(x, s, be, y, st, rows, c);
+  else launch_fwd<8>(x, s, be, y, st, rows, c);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {y, st};
 }
 
 // x, sb, stats from ada_fwd, dy [R, C]. Returns (dx [R, C], dsb [R, 2C]).
-std::vector<at::Tensor> ada_bwd(at::Tensor x, at::Tensor s, at::Tensor st, at::Tensor dy) {
+std::vector<at::Tensor> ada_bwd(at::Tensor x, at::Tensor s, at::Tensor st, at::Tensor dy, c10::optional<at::Tensor> beff, c10::optional<at::Tensor> dsb) {
   check_rows(x, "x"); check_rows(s, "s"); check_rows(dy, "dy");
   const long rows = x.size(0);
   const int c = x.size(1);
   const c10::cuda::CUDAGuard guard(x.device());
-  at::Tensor dx = at::empty_like(x), ds = at::empty_like(s);
+  at::Tensor dx = at::empty_like(x), ds = dsb.has_value() ? *dsb : at::empty_like(s);
+  TORCH_CHECK(ds.sizes() == s.sizes() && ds.is_contiguous() && ds.is_cuda() && ds.scalar_type() == at::kFloat, "ada_bwd: dsb like sb");
+  const float* be = beff.has_value() ? beff->data_ptr<float>() : nullptr;
   const int ch = (c / 4 + 31) / 32;
-  if (ch <= 1) launch_bwd<1>(x, s, st, dy, dx, ds, rows, c);
-  else if (ch <= 2) launch_bwd<2>(x, s, st, dy, dx, ds, rows, c);
-  else if (ch <= 4) launch_bwd<4>(x, s, st, dy, dx, ds, rows, c);
-  else launch_bwd<8>(x, s, st, dy, dx, ds, rows, c);
+  if (ch <= 1) launch_bwd<1>(x, s, be, st, dy, dx, ds, rows, c);
+  else if (ch <= 2) launch_bwd<2>(x, s, be, st, dy, dx, ds, rows, c);
+  else if (ch <= 4) launch_bwd<4>(x, s, be, st, dy, dx, ds, rows, c);
+  else launch_bwd<8>(x, s, be, st, dy, dx, ds, rows, c);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dx, ds};
 }
@@ -724,6 +736,233 @@ __global__ void __launch_bounds__(NT) attn_t_bwd_k(AttnTArgs a) {
       [&](int i, int d, float acc) { a.dq[b * a.dqb + i * a.dqt + h * a.dqh + d] = acc * a.scale; });
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// The same backward on the tensor cores: every GEMM is ``mma.sync.m16n8k8`` TF32 with the 3xTF32 split (x = hi + lo, hi = tf32(x), lo = tf32(x - hi); the
+// products lo*hi + hi*lo + hi*hi accumulate in fp32), which keeps the fp32 accuracy of the CUDA-core kernel (the dropped lo*lo term is ~2^-22 relative). The
+// head-dim tiles (q, k, v, dO) are split once on the way into shared memory, as (hi, lo) pairs (one 8-byte read per fragment element); the probability tile
+// is fp32 and split when read. Rows are padded (36 pairs / LK + 8 floats) so that the fragment reads are free of bank conflicts.
+constexpr int kTS = 36;
+
+__device__ __forceinline__ uint2 split_tf32(float x) {
+  uint2 r;
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r.x) : "f"(x));
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r.y) : "f"(x - __uint_as_float(r.x)));
+  return r;
+}
+__device__ __forceinline__ void mma_tf32(float (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// C[M x N] = A[M x K] B[K x N]; accessors a(i, k), b(k, j) return the (hi, lo) pair, epi(i, j, v0, v1) gets the two adjacent columns j, j + 1 of a row.
+// One warp computes NG adjacent n-tiles of one 16-row block.
+template <int M, int N, int K, int NW, class FA, class FB, class FE>
+__device__ __forceinline__ void mma_tile(int warp, int lane, FA a, FB b, FE epi) {
+  constexpr int MT = M / 16, NTL = N / 8;
+  constexpr int PER = MT * NTL / NW;
+  constexpr int NG = PER < 1 ? 1 : PER;
+  static_assert(NTL % NG == 0, "n-tile groups");
+  constexpr int NGRP = MT * NTL / NG;
+  const int g = lane >> 2, t = lane & 3;
+  for (int grp = warp; grp < NGRP; grp += NW) {
+    const int mb = grp / (NTL / NG), nb0 = (grp % (NTL / NG)) * NG;
+    float acc[NG][4];
+#pragma unroll
+    for (int n = 0; n < NG; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll 4
+    for (int k0 = 0; k0 < K; k0 += 8) {
+      const uint2 a0 = a(mb * 16 + g, k0 + t), a1 = a(mb * 16 + g + 8, k0 + t), a2 = a(mb * 16 + g, k0 + t + 4), a3 = a(mb * 16 + g + 8, k0 + t + 4);
+      const uint32_t ah[4] = {a0.x, a1.x, a2.x, a3.x}, al[4] = {a0.y, a1.y, a2.y, a3.y};
+#pragma unroll
+      for (int n = 0; n < NG; ++n) {
+        const uint2 b0 = b(k0 + t, (nb0 + n) * 8 + g), b1 = b(k0 + t + 4, (nb0 + n) * 8 + g);
+        const uint32_t bh[2] = {b0.x, b1.x}, bl[2] = {b0.y, b1.y};
+        mma_tf32(acc[n], al, bh);
+        mma_tf32(acc[n], ah, bl);
+        mma_tf32(acc[n], ah, bh);
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < NG; ++n) {
+      const int r = mb * 16 + g, c = (nb0 + n) * 8 + 2 * t;
+      epi(r, c, acc[n][0], acc[n][1]);
+      epi(r + 8, c, acc[n][2], acc[n][3]);
+    }
+  }
+}
+
+template <int T>
+__device__ __forceinline__ void load_split(uint2* s, const float* g, long strideT, int tid, int nt) {
+  for (int idx = tid; idx < T * 8; idx += nt) {
+    const int row = idx >> 3, c4 = idx & 7;
+    const float4 x = reinterpret_cast<const float4*>(g + (long)row * strideT)[c4];
+    uint2* d = s + row * kTS + c4 * 4;
+    d[0] = split_tf32(x.x); d[1] = split_tf32(x.y); d[2] = split_tf32(x.z); d[3] = split_tf32(x.w);
+  }
+}
+
+template <int LQ, int LK, bool HB, int NT>
+__global__ void __launch_bounds__(NT) attn_tc_bwd_k(AttnTArgs a) {
+  extern __shared__ __align__(16) unsigned char smraw[];
+  constexpr int LP = LK + 8, NW = NT / 32;
+  uint2 *sQ = reinterpret_cast<uint2*>(smraw), *sK = sQ + LQ * kTS, *sV = sK + LK * kTS, *sO = sV + LK * kTS;
+  float *sP = reinterpret_cast<float*>(sO + LQ * kTS), *sD = sP + LQ * LP, *sL = sD + LQ;
+  const int bh = blockIdx.x, b = bh / a.H, h = bh % a.H, tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  load_split<LQ>(sQ, a.q + b * a.qb + h * a.qh, a.qt, tid, NT);
+  load_split<LK>(sK, a.k + b * a.kb + h * a.kh, a.kt, tid, NT);
+  load_split<LK>(sV, a.v + b * a.vb + h * a.vh, a.vt, tid, NT);
+  {  // dO (times the gate's sigmoid for a gated output), D = rowsum(dO * o), the gate gradient: one warp per row, lane = head-dim index
+    const long ob = (long)b * LQ * a.H * 32 + h * 32;
+    for (int i = warp; i < LQ; i += NW) {
+      float dO = a.dout[ob + (long)i * a.H * 32 + lane];
+      const float ov = a.o[ob + (long)i * a.H * 32 + lane];
+      if (a.gate) {  // dO = dout * sigmoid(g); dgate = dO * o * (1 - sigmoid(g))
+        const float sg = sigm(a.gate[b * a.gb + i * a.gt + h * a.gh + lane]);
+        dO *= sg;
+        a.dgate[b * a.dgb + i * a.dgt + h * a.dgh + lane] = dO * ov * (1.f - sg);
+      }
+      sO[i * kTS + lane] = split_tf32(dO);
+      float x = dO * ov;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+      if (lane == 0) {
+        sD[i] = x;
+        sL[i] = a.lse[bh * LQ + i];
+      }
+    }
+  }
+  __syncthreads();
+  const float* mk = a.mask + (long)b * LK;
+  const long bbase = (long)b * a.bb + (long)h * a.bh;
+  const bool bpair = a.bj == 1;
+  // logits -> probabilities (recomputed from the row log-sum-exp)
+  mma_tile<LQ, LK, 32, NW>(
+      warp, lane, [&](int i, int k) { return sQ[i * kTS + k]; }, [&](int k, int j) { return sK[j * kTS + k]; },
+      [&](int i, int j, float v0, float v1) {
+        const float l = sL[i];
+        const float2 m = *reinterpret_cast<const float2*>(mk + j);
+        float s0 = v0 * a.scale, s1 = v1 * a.scale;
+        if (HB) {
+          if (bpair) {
+            const float2 bz = *reinterpret_cast<const float2*>(a.bias + bbase + (long)i * a.bi + j);
+            s0 += bz.x; s1 += bz.y;
+          } else {
+            s0 += a.bias[bbase + (long)i * a.bi + (long)j * a.bj];
+            s1 += a.bias[bbase + (long)i * a.bi + (long)(j + 1) * a.bj];
+          }
+        }
+        float2 p;
+        if (l > 1.0e38f) {  // no valid key in the row: uniform
+          p = make_float2(1.f / LK, 1.f / LK);
+        } else {
+          p.x = m.x > 0.f ? expf(s0 - l) : 0.f;
+          p.y = m.y > 0.f ? expf(s1 - l) : 0.f;
+        }
+        *reinterpret_cast<float2*>(sP + i * LP + j) = p;
+      });
+  __syncthreads();
+  mma_tile<LK, 32, LQ, NW>(
+      warp, lane, [&](int j, int i) { return split_tf32(sP[i * LP + j]); }, [&](int i, int d) { return sO[i * kTS + d]; },
+      [&](int j, int d, float v0, float v1) { *reinterpret_cast<float2*>(a.dv + b * a.dvb + j * a.dvt + h * a.dvh + d) = make_float2(v0, v1); });
+  __syncthreads();
+  mma_tile<LQ, LK, 32, NW>(
+      warp, lane, [&](int i, int k) { return sO[i * kTS + k]; }, [&](int k, int j) { return sV[j * kTS + k]; },
+      [&](int i, int j, float v0, float v1) {
+        const float2 m = *reinterpret_cast<const float2*>(mk + j);
+        float2 p = *reinterpret_cast<const float2*>(sP + i * LP + j);
+        const float d = sD[i];
+        p.x = m.x > 0.f ? p.x * (v0 - d) : 0.f;
+        p.y = m.y > 0.f ? p.y * (v1 - d) : 0.f;
+        *reinterpret_cast<float2*>(sP + i * LP + j) = p;
+        if (HB) {
+          if (bpair) {
+            *reinterpret_cast<float2*>(a.dbias + bbase + (long)i * a.bi + j) = p;
+          } else {
+            a.dbias[bbase + (long)i * a.bi + (long)j * a.bj] = p.x;
+            a.dbias[bbase + (long)i * a.bi + (long)(j + 1) * a.bj] = p.y;
+          }
+        }
+      });
+  __syncthreads();
+  mma_tile<LK, 32, LQ, NW>(
+      warp, lane, [&](int j, int i) { return split_tf32(sP[i * LP + j]); }, [&](int i, int d) { return sQ[i * kTS + d]; },
+      [&](int j, int d, float v0, float v1) { *reinterpret_cast<float2*>(a.dk + b * a.dkb + j * a.dkt + h * a.dkh + d) = make_float2(v0 * a.scale, v1 * a.scale); });
+  mma_tile<LQ, 32, LK, NW>(
+      warp, lane, [&](int i, int j) { return split_tf32(sP[i * LP + j]); }, [&](int j, int d) { return sK[j * kTS + d]; },
+      [&](int i, int d, float v0, float v1) { *reinterpret_cast<float2*>(a.dq + b * a.dqb + i * a.dqt + h * a.dqh + d) = make_float2(v0 * a.scale, v1 * a.scale); });
+}
+
+// Forward on the tensor cores (3xTF32, see above): logits -> row softmax in shared memory (as the CUDA-core kernel) -> P V.
+template <int LQ, int LK, bool HB, int NT>
+__global__ void __launch_bounds__(NT) attn_tc_fwd_k(AttnTArgs a) {
+  extern __shared__ __align__(16) unsigned char smraw[];
+  constexpr int LP = LK + 8, NW = NT / 32;
+  uint2 *sQ = reinterpret_cast<uint2*>(smraw), *sK = sQ + LQ * kTS, *sV = sK + LK * kTS;
+  float* sP = reinterpret_cast<float*>(sV + LK * kTS);
+  const int bh = blockIdx.x, b = bh / a.H, h = bh % a.H, tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  load_split<LQ>(sQ, a.q + b * a.qb + h * a.qh, a.qt, tid, NT);
+  load_split<LK>(sK, a.k + b * a.kb + h * a.kh, a.kt, tid, NT);
+  load_split<LK>(sV, a.v + b * a.vb + h * a.vh, a.vt, tid, NT);
+  __syncthreads();
+  const float* mk = a.mask + (long)b * LK;
+  const long bbase = (long)b * a.bb + (long)h * a.bh;
+  const bool bpair = a.bj == 1;
+  mma_tile<LQ, LK, 32, NW>(
+      warp, lane, [&](int i, int k) { return sQ[i * kTS + k]; }, [&](int k, int j) { return sK[j * kTS + k]; },
+      [&](int i, int j, float v0, float v1) {
+        const float2 m = *reinterpret_cast<const float2*>(mk + j);
+        float s0 = v0 * a.scale, s1 = v1 * a.scale;
+        if (HB) {
+          if (bpair) {
+            const float2 bz = *reinterpret_cast<const float2*>(a.bias + bbase + (long)i * a.bi + j);
+            s0 += bz.x; s1 += bz.y;
+          } else {
+            s0 += a.bias[bbase + (long)i * a.bi + (long)j * a.bj];
+            s1 += a.bias[bbase + (long)i * a.bi + (long)(j + 1) * a.bj];
+          }
+        }
+        *reinterpret_cast<float2*>(sP + i * LP + j) = make_float2(m.x > 0.f ? s0 : -FLT_MAX, m.y > 0.f ? s1 : -FLT_MAX);
+      });
+  __syncthreads();
+  for (int i = warp; i < LQ; i += NW) {
+    float v[LK / 32];
+    float m = -FLT_MAX;
+#pragma unroll
+    for (int t = 0; t < LK / 32; ++t) {
+      v[t] = sP[i * LP + lane + 32 * t];
+      m = fmaxf(m, v[t]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float sum = 0.f;
+#pragma unroll
+    for (int t = 0; t < LK / 32; ++t) {
+      v[t] = expf(v[t] - m);
+      sum += v[t];
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float inv = 1.f / sum;
+#pragma unroll
+    for (int t = 0; t < LK / 32; ++t) sP[i * LP + lane + 32 * t] = v[t] * inv;
+    if (lane == 0) a.lseout[bh * LQ + i] = (m == -FLT_MAX) ? 3.0e38f : m + logf(sum);
+  }
+  __syncthreads();
+  mma_tile<LQ, 32, LK, NW>(
+      warp, lane, [&](int i, int j) { return split_tf32(sP[i * LP + j]); }, [&](int j, int d) { return sV[j * kTS + d]; },
+      [&](int i, int d, float v0, float v1) {
+        const long oi = ((long)(b * LQ + i) * a.H + h) * 32 + d;
+        *reinterpret_cast<float2*>(a.oout + oi) = make_float2(v0, v1);
+        if (a.gate) {
+          const float2 gt = *reinterpret_cast<const float2*>(a.gate + b * a.gb + i * a.gt + h * a.gh + d);
+          *reinterpret_cast<float2*>(a.gout + oi) = make_float2(v0 * sigm(gt.x), v1 * sigm(gt.y));
+        }
+      });
+}
+
 static void attn_check(const at::Tensor& x, const char* n, int T) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kFloat && x.dim() == 4 && x.size(1) == T && x.size(3) == 32 && x.stride(3) == 1, "attn: ", n, " fp32 [B, T, H, 32], unit last stride");
 }
@@ -759,16 +998,28 @@ static AttnTArgs attn_args(const at::Tensor& q, const at::Tensor& k, const at::T
     return;                                                                                                                                \
   }
 
-static void attn_fwd_launch(int lq, int lk, bool hb, const at::Tensor& q, const AttnTArgs& a) {
+static void attn_fwd_launch(int lq, int lk, bool hb, const at::Tensor& q, const AttnTArgs& a, bool tc) {
   const size_t f = sizeof(float);
+#define TFSM(LQV, LKV) ((size_t)((LQV) + 2 * (LKV)) * kTS * 8 + (size_t)(LQV) * ((LKV) + 8) * 4)
+  if (tc) {
+    ATTN_DISPATCH(128, 128, true, 512, attn_tc_fwd_k, TFSM(128, 128), a)
+    ATTN_DISPATCH(32, 32, true, 256, attn_tc_fwd_k, TFSM(32, 32), a)
+    ATTN_DISPATCH(128, 32, false, 512, attn_tc_fwd_k, TFSM(128, 32), a)
+  }
 #define FSM(LQV, LKV) ((size_t)((LQV) * kAP + 2 * (LKV) * kAP + (LQV) * ((LKV) + 1)) * f)
   ATTN_DISPATCH(128, 128, true, 512, attn_t_fwd_k, FSM(128, 128), a)
   ATTN_DISPATCH(32, 32, true, 256, attn_t_fwd_k, FSM(32, 32), a)
   ATTN_DISPATCH(128, 32, false, 256, attn_t_fwd_k, FSM(128, 32), a)
   TORCH_CHECK(false, "attn: unsupported (Lq, Lk, bias) = (", lq, ", ", lk, ", ", (int)hb, ")");
 }
-static void attn_bwd_launch(int lq, int lk, bool hb, const at::Tensor& q, const AttnTArgs& a) {
+static void attn_bwd_launch(int lq, int lk, bool hb, const at::Tensor& q, const AttnTArgs& a, bool tc) {
   const size_t f = sizeof(float);
+#define TSM(LQV, LKV) ((size_t)((2 * (LQV) + 2 * (LKV)) * kTS * 8 + (LQV) * ((LKV) + 8) * 4 + 2 * (LQV) * 4))
+  if (tc) {
+    ATTN_DISPATCH(128, 128, true, 512, attn_tc_bwd_k, TSM(128, 128), a)
+    ATTN_DISPATCH(32, 32, true, 256, attn_tc_bwd_k, TSM(32, 32), a)
+    ATTN_DISPATCH(128, 32, false, 512, attn_tc_bwd_k, TSM(128, 32), a)
+  }
 #define BSM(LQV, LKV) ((size_t)((3 * (LQV) + 2 * (LKV)) * kAP + (LQV) * ((LKV) + 1) + 2 * (LQV)) * f)
   ATTN_DISPATCH(128, 128, true, 512, attn_t_bwd_k, BSM(128, 128), a)
   ATTN_DISPATCH(32, 32, true, 256, attn_t_bwd_k, BSM(32, 32), a)
@@ -778,14 +1029,14 @@ static void attn_bwd_launch(int lq, int lk, bool hb, const at::Tensor& q, const 
 
 // q [B, Lq, H, 32], k / v [B, Lk, H, 32] (any strides with a unit last one, rows 16-byte aligned), bias [B, H, Lq, Lk] (any strides) or None, mask [B, Lk] fp32.
 // Returns (o [B, Lq, H, 32], lse [B * H, Lq]).
-std::vector<at::Tensor> attn_fwd(at::Tensor q, at::Tensor k, at::Tensor v, c10::optional<at::Tensor> bias, at::Tensor mask, double scale) {
+std::vector<at::Tensor> attn_fwd(at::Tensor q, at::Tensor k, at::Tensor v, c10::optional<at::Tensor> bias, at::Tensor mask, double scale, bool tc) {
   attn_check(q, "q", q.size(1)); attn_check(k, "k", k.size(1)); attn_check(v, "v", k.size(1));
   const c10::cuda::CUDAGuard guard(q.device());
   AttnTArgs a = attn_args(q, k, v, bias, mask, scale);
   at::Tensor o = at::empty_like(q, q.options().memory_format(at::MemoryFormat::Contiguous)), lse = at::empty({q.size(0) * q.size(2), q.size(1)}, q.options());
   a.oout = o.data_ptr<float>();
   a.lseout = lse.data_ptr<float>();
-  attn_fwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a);
+  attn_fwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a, tc);
   return {o, lse};
 }
 
@@ -797,7 +1048,7 @@ static void set_out_strides(AttnTArgs& a, const at::Tensor& dq, const at::Tensor
 
 // Returns (dq, dk, dv, dbias [empty when there is no bias]); dbias has the bias' strides.
 std::vector<at::Tensor> attn_bwd(at::Tensor q, at::Tensor k, at::Tensor v, c10::optional<at::Tensor> bias, at::Tensor mask, at::Tensor o, at::Tensor lse, at::Tensor dout,
-                                 double scale) {
+                                 double scale, bool tc) {
   attn_check(q, "q", q.size(1)); attn_check(k, "k", k.size(1)); attn_check(v, "v", k.size(1));
   TORCH_CHECK(o.is_contiguous() && dout.is_contiguous() && lse.is_contiguous() && o.sizes() == q.sizes() && dout.sizes() == q.sizes(), "attn_bwd: o, dout contiguous like q");
   const c10::cuda::CUDAGuard guard(q.device());
@@ -813,8 +1064,60 @@ std::vector<at::Tensor> attn_bwd(at::Tensor q, at::Tensor k, at::Tensor v, c10::
   a.o = o.data_ptr<float>(); a.lse = lse.data_ptr<float>(); a.dout = dout.data_ptr<float>();
   a.dq = dq.data_ptr<float>(); a.dk = dk.data_ptr<float>(); a.dv = dv.data_ptr<float>();
   set_out_strides(a, dq, dk, dv);
-  attn_bwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a);
+  attn_bwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a, tc);
   return {dq, dk, dv, db};
+}
+
+// ---- SwiGLU: y = silu(t[:, :n]) * t[:, n:] of t [R, 2n] and its [R, 2n] gradient, one kernel each (autograd: silu, mul, and for the gradient two muls, silu_backward and a cat)
+static __global__ void swiglu_fwd_k(const float* __restrict__ t, float* __restrict__ y, long rows, int n) {
+  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  const int n4 = n >> 2;
+  if (idx >= rows * n4) return;
+  const long r = idx / n4;
+  const int i = idx - r * n4;
+  const float4 a = reinterpret_cast<const float4*>(t + r * 2 * n)[i], b = reinterpret_cast<const float4*>(t + r * 2 * n + n)[i];
+  reinterpret_cast<float4*>(y)[idx] = make_float4(a.x * sigm(a.x) * b.x, a.y * sigm(a.y) * b.y, a.z * sigm(a.z) * b.z, a.w * sigm(a.w) * b.w);
+}
+static __device__ __forceinline__ void swiglu_grad(float a, float b, float dy, float& da, float& db) {
+  const float s = sigm(a);
+  db = dy * a * s;
+  da = dy * b * s * (1.f + a * (1.f - s));
+}
+static __global__ void swiglu_bwd_k(const float* __restrict__ t, const float* __restrict__ dy, float* __restrict__ dt, long rows, int n) {
+  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  const int n4 = n >> 2;
+  if (idx >= rows * n4) return;
+  const long r = idx / n4;
+  const int i = idx - r * n4;
+  const float4 a = reinterpret_cast<const float4*>(t + r * 2 * n)[i], b = reinterpret_cast<const float4*>(t + r * 2 * n + n)[i];
+  const float4 d = reinterpret_cast<const float4*>(dy)[idx];
+  float4 da, db;
+  swiglu_grad(a.x, b.x, d.x, da.x, db.x); swiglu_grad(a.y, b.y, d.y, da.y, db.y);
+  swiglu_grad(a.z, b.z, d.z, da.z, db.z); swiglu_grad(a.w, b.w, d.w, da.w, db.w);
+  reinterpret_cast<float4*>(dt + r * 2 * n)[i] = da;
+  reinterpret_cast<float4*>(dt + r * 2 * n + n)[i] = db;
+}
+at::Tensor swiglu_fwd(at::Tensor t) {
+  TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kFloat && t.is_contiguous() && t.dim() == 2 && t.size(1) % 8 == 0, "t: contiguous fp32 [R, 2n], n % 4 == 0");
+  const c10::cuda::CUDAGuard guard(t.device());
+  const long rows = t.size(0);
+  const int n = t.size(1) / 2;
+  at::Tensor y = at::empty({rows, n}, t.options());
+  const long total = rows * (n / 4);
+  swiglu_fwd_k<<<(total + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(t.data_ptr<float>(), y.data_ptr<float>(), rows, n);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return y;
+}
+at::Tensor swiglu_bwd(at::Tensor t, at::Tensor dy) {
+  TORCH_CHECK(dy.is_cuda() && dy.scalar_type() == at::kFloat && dy.is_contiguous() && dy.dim() == 2 && dy.size(0) == t.size(0) && 2 * dy.size(1) == t.size(1), "dy: contiguous fp32 [R, n]");
+  const c10::cuda::CUDAGuard guard(t.device());
+  const long rows = t.size(0);
+  const int n = t.size(1) / 2;
+  at::Tensor dt = at::empty_like(t);
+  const long total = rows * (n / 4);
+  swiglu_bwd_k<<<(total + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(t.data_ptr<float>(), dy.data_ptr<float>(), dt.data_ptr<float>(), rows, n);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return dt;
 }
 
 // ---- gated attention on the projection outputs, no split / cat copies --------------------------------------------------------------------------------
@@ -826,7 +1129,7 @@ static at::Tensor col_view(const at::Tensor& src, long off, int heads) {
   return src.as_strided({src.size(0), src.size(1), heads, 32}, {src.stride(0), src.stride(1), 32, 1}, src.storage_offset() + off);
 }
 
-std::vector<at::Tensor> gattn_fwd(at::Tensor qsrc, at::Tensor ksrc, long oq, long og, long ok, long ov, int heads, c10::optional<at::Tensor> bias, at::Tensor mask, double scale) {
+std::vector<at::Tensor> gattn_fwd(at::Tensor qsrc, at::Tensor ksrc, long oq, long og, long ok, long ov, int heads, c10::optional<at::Tensor> bias, at::Tensor mask, double scale, bool tc) {
   const at::Tensor q = col_view(qsrc, oq, heads), gate = col_view(qsrc, og, heads), k = col_view(ksrc, ok, heads), v = col_view(ksrc, ov, heads);
   attn_check(q, "q", q.size(1)); attn_check(k, "k", k.size(1)); attn_check(v, "v", k.size(1));
   const c10::cuda::CUDAGuard guard(q.device());
@@ -836,13 +1139,13 @@ std::vector<at::Tensor> gattn_fwd(at::Tensor qsrc, at::Tensor ksrc, long oq, lon
   a.lseout = lse.data_ptr<float>();
   a.gate = gate.data_ptr<float>(); a.gout = avg.data_ptr<float>();
   a.gb = gate.stride(0); a.gt = gate.stride(1); a.gh = gate.stride(2);
-  attn_fwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a);
+  attn_fwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a, tc);
   return {avg, o, lse};
 }
 
 // davg [B, Lq, H, 32] contiguous. Returns (dqsrc, dksrc [empty when ksrc is qsrc: the same tensor holds all four], dbias).
 std::vector<at::Tensor> gattn_bwd(at::Tensor qsrc, at::Tensor ksrc, bool same, long oq, long og, long ok, long ov, int heads, c10::optional<at::Tensor> bias, at::Tensor mask, at::Tensor o,
-                                  at::Tensor lse, at::Tensor davg, double scale) {
+                                  at::Tensor lse, at::Tensor davg, double scale, bool tc) {
   const at::Tensor q = col_view(qsrc, oq, heads), gate = col_view(qsrc, og, heads), k = col_view(ksrc, ok, heads), v = col_view(ksrc, ov, heads);
   attn_check(q, "q", q.size(1)); attn_check(k, "k", k.size(1)); attn_check(v, "v", k.size(1));
   TORCH_CHECK(o.is_contiguous() && davg.is_contiguous() && lse.is_contiguous() && o.sizes() == q.sizes() && davg.sizes() == q.sizes(), "gattn_bwd: o, davg contiguous like q");
@@ -863,22 +1166,24 @@ std::vector<at::Tensor> gattn_bwd(at::Tensor qsrc, at::Tensor ksrc, bool same, l
   set_out_strides(a, dq, dk, dv);
   a.gate = gate.data_ptr<float>(); a.gb = gate.stride(0); a.gt = gate.stride(1); a.gh = gate.stride(2);
   a.dgate = dgate.data_ptr<float>(); a.dgb = dgate.stride(0); a.dgt = dgate.stride(1); a.dgh = dgate.stride(2);
-  attn_bwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a);
+  attn_bwd_launch((int)q.size(1), (int)k.size(1), bias.has_value(), q, a, tc);
   return {dqsrc, dksrc, db};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("ada_fwd", &ada_fwd, "y = sigmoid(sb[:, :C]) * LN(x) + sb[:, C:]; (y, stats)", py::arg("x"), py::arg("sb"));
-  m.def("ada_bwd", &ada_bwd, "adaptive LayerNorm backward (dx, dsb)", py::arg("x"), py::arg("sb"), py::arg("st"), py::arg("dy"));
+  m.def("ada_fwd", &ada_fwd, "y = sigmoid(sb[:, :C]) * LN(x) + sb[:, C:]; (y, stats)", py::arg("x"), py::arg("sb"), py::arg("beff") = py::none());
+  m.def("ada_bwd", &ada_bwd, "adaptive LayerNorm backward (dx, dsb)", py::arg("x"), py::arg("sb"), py::arg("st"), py::arg("dy"), py::arg("beff") = py::none(), py::arg("dsb") = py::none());
   m.def("colsum", &colsum, "sum over rows of [R, N] (rows per block: chunk)", py::arg("dy"), py::arg("chunk") = 32);
   m.def("fold_fwd", &fold_fwd, "folded conditioning weights (Weff, beff)", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("bs"));
   m.def("fold_bwd", &fold_bwd, "gradients of the folded conditioning weights", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("dweff"), py::arg("dbeff"));
   m.def("opt_tail", &opt_tail, "grad norm + clip + AdamW + EMA in one pass; returns [norm, coef]");
-  m.def("attn_fwd", &attn_fwd, "training attention forward (o, lse)", py::arg("q"), py::arg("k"), py::arg("v"), py::arg("bias"), py::arg("mask"), py::arg("scale"));
+  m.def("attn_fwd", &attn_fwd, "training attention forward (o, lse)", py::arg("q"), py::arg("k"), py::arg("v"), py::arg("bias"), py::arg("mask"), py::arg("scale"), py::arg("tc") = false);
   m.def("fold_many_fwd", &fold_many_fwd, "several fold_fwd in one launch (pointer jobs)");
   m.def("fold_many_bwd", &fold_many_bwd, "several fold_bwd in one launch (pointer jobs)");
   m.def("copy_many", &copy_many, "rectangle copies of several jobs in one launch (pointer jobs)");
+  m.def("swiglu_fwd", &swiglu_fwd, "y = silu(t[:, :n]) * t[:, n:]");
+  m.def("swiglu_bwd", &swiglu_bwd, "gradient of swiglu_fwd");
   m.def("gattn_fwd", &gattn_fwd, "gated attention forward on the projection outputs (avg, o, lse)");
   m.def("gattn_bwd", &gattn_bwd, "gated attention backward (dqsrc, dksrc, dbias)");
-  m.def("attn_bwd", &attn_bwd, "training attention backward (dq, dk, dv, dbias)", py::arg("q"), py::arg("k"), py::arg("v"), py::arg("bias"), py::arg("mask"), py::arg("o"), py::arg("lse"), py::arg("dout"), py::arg("scale"));
+  m.def("attn_bwd", &attn_bwd, "training attention backward (dq, dk, dv, dbias)", py::arg("q"), py::arg("k"), py::arg("v"), py::arg("bias"), py::arg("mask"), py::arg("o"), py::arg("lse"), py::arg("dout"), py::arg("scale"), py::arg("tc") = false);
 }
