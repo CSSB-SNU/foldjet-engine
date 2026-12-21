@@ -47,6 +47,10 @@ to TokenDiTProtenix and the classes deriving from it.
   every subclass).
 - **6** (2026-11-19): the bf16 default-option training block keeps no fp32 copy of the input and the forward keeps h (byte reductions:
   outputs and gradients bit-identical to 5; TokenDiTMiniWorld inherits it; the variant classes keep their own entries).
+- **9** (2026-12-22; Boltz2 10, RoseTTAFold3 9, Chai-1 9; 8 = the ex2 + rcp sigmoid): bf16 and fp32 inference at L a multiple of 64 (was 128): the
+  gated cores (`attn_inf`, the TF32 `attn_tf32_inf`) and the SwiGLU GEMM run their 128-row tiles with a masked last tile of 64 rows (the
+  cores skip the stores past the sample and clamp the bias rows they read, the GEMM's loads zero-fill and its stores clip). L % 128 == 0
+  calls are bit-identical to 8.
 
 ### cuda:b200_sm100
 - **1** (2026-11-16): the B200 (sm_100a) fused inference / training blocks (kernels/integrations/token_dit*.py: their sm_100a paths, the

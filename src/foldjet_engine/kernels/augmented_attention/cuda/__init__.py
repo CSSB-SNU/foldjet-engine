@@ -237,7 +237,7 @@ def forward(qs, kb, vb, bb, km, A, L, qkvg=None, nh=H, dh=D):
 
 
 def inference_core_supported(dtype: torch.dtype, L: int, d: int, h: int, device_index: int) -> bool:
-    """The fused token DiT step's gated core fits: bf16, 16 heads x 48, L a multiple of 128, H100."""
+    """The fused token DiT step's gated core fits: bf16, 16 heads x 48, L a multiple of 128, H100 (``attn_inf`` itself takes any multiple of 64)."""
     return dtype is torch.bfloat16 and (d, h) == (H * D, H) and L % 128 == 0 and _is_hopper(device_index)
 
 

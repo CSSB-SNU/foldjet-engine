@@ -436,6 +436,7 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     const float inv = l > 0.f ? 1.f / l : 0.f;
     const int row = m0 + wg * 64 + r0 + 8 * h;
     if constexpr (MODE == 1) {
+      if (row >= L) continue;                                       // the tail tile (L % QM == 64): rows past the sample are the next sample's q -- never written
       __nv_bfloat16* orow = QKVG + (size_t)(samp * L + row) * (4 * DM) + qcol;
 #pragma unroll
       for (int j = 0; j < DH / 8; ++j) {
@@ -612,8 +613,8 @@ void attn_inf(torch::Tensor qkvg, torch::Tensor bias_all, int64_t block, int64_t
   TORCH_CHECK(bias_all.is_contiguous() && bias_all.scalar_type() == torch::kBFloat16 && bias_all.size(2) == L
               && bias_all.size(0) >= (block + 1) * H * nbg, "bias layout");
   TORCH_CHECK(!PSB, "the inference core takes its biases per group, not per sample");
-  TORCH_CHECK(L % QM == 0 && FCLS == 1, "L must be a multiple of the query tile");
-  const int mt = L / QM;
+  TORCH_CHECK(L % 64 == 0 && FCLS == 1, "L must be a multiple of 64 (the key tile; a last query tile of 64 rows is masked)");
+  const int mt = (L + QM - 1) / QM;   // L % QM == 64: the last tile holds 64 real rows (the loads of the rest are other samples' rows or zeros, its stores are skipped)
   auto* base = reinterpret_cast<__nv_bfloat16*>(qkvg.data_ptr());
   const uint64_t rows = (uint64_t)S * L;
   auto mq = tile_map(base, rows, DM, 4 * DM, QW, QM);

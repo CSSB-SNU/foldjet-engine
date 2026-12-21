@@ -106,7 +106,7 @@ _PAIR_BIAS: dict = _capture.weight_cache(
 def _swiglu_gemm_ok(xa, wab) -> bool:
     return (
         torch.cuda.get_device_capability(xa.device) == (9, 0)
-        and xa.shape[0] % 128 == 0
+        and xa.shape[0] % 64 == 0
         and xa.shape[1] % 32 == 0
         and (wab.shape[0] // 2) % 128 == 0
         and wab.shape[1] == xa.shape[1]
@@ -118,7 +118,7 @@ def _swiglu_ht(M: int, H: int, nsm: int, bf16: bool = False) -> int:
     persistent grid is fuller (ties: 128, the larger tile); fp32: 128."""
 
     def eff(ht):
-        tiles = (M // 128) * (H // ht)
+        tiles = (-(-M // 128)) * (H // ht)
         return tiles / (-(-tiles // nsm) * nsm)
 
     # fp32, measured: HT = 64 raises the last wave's fill (M = 1920: 68 -> 91 %; M = 3200: 76 -> 91 %) but loses at both (24 x 32 L384
@@ -485,7 +485,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         or pair.dtype != single.dtype
         or (B != 1 and single.dtype is not torch.bfloat16)  # B trunk_seeds: bf16 only (the TF32 core keeps one shared bias)
         or (heads, D) not in ((16, 768), (24, 768), (12, 768), (16, 1024))
-        or L % 128
+        or L % (64 if _capability(single.device) == (9, 0) else 128)  # H100: the attention (bf16 and TF32) and SwiGLU cores mask a last 64-row tile
         or cond.shape[-1] not in (384, 768)  # 768: ESMFold2's token DiT, conditioned at its own width
         or tuple(pair.shape[:3]) != (B, L, L)
         or pair.shape[3] not in (128, 256, 512)  # 256: Protenix-v2's diffusion pair; 512: IntelliFold2's
