@@ -20,10 +20,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from foldjet_engine.modules.esm_if1 import fused as fused_ops
 from foldjet_engine.modules.esm_if1 import gvp
 from foldjet_engine.modules.esm_if1.alphabet import MASK, PAD, TOKENS
 from foldjet_engine.modules.primitives import BackendModule
-
 
 #: Attention backends: not cuDNN's. Its flash kernel splits the key axis in a run-dependent way, so the same inputs gave different bits from call to call
 #: (and a bf16 decoder turns that into different sequences); flash / memory-efficient / math are bitwise reproducible.
@@ -129,6 +129,11 @@ class Attention(nn.Module):
 
         The packed weight is made on the first call (and again if the weights were moved to another dtype / device since).
         """
+        q, k, v = self.qkv_packed(x).chunk(3, dim=-1)
+        return q, k, v
+
+    def qkv_packed(self, x: torch.Tensor) -> torch.Tensor:
+        """The packed ``[q * head_dim ** -0.5 | k | v]`` projection ``[..., 3 * dim]`` of one GEMM (see :meth:`qkv`)."""
         weight = self.q_proj.weight
         stamp = (weight.dtype, weight.device, weight.data_ptr(), self.k_proj.weight.data_ptr(), self.v_proj.weight.data_ptr())
         if getattr(self, "_packed_stamp", None) != stamp:
@@ -138,8 +143,7 @@ class Attention(nn.Module):
                 torch.cat([self.q_proj.bias * scale, self.k_proj.bias, self.v_proj.bias]),
             )
             self._packed_stamp = stamp
-        q, k, v = F.linear(x, *self._packed).chunk(3, dim=-1)
-        return q, k, v
+        return F.linear(x, *self._packed)
 
     def split(self, x: torch.Tensor) -> torch.Tensor:
         batch, length, _ = x.shape
@@ -232,6 +236,8 @@ class ESMIF1Decoder(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(c) for _ in range(c.layers))
         self.layer_norm = nn.LayerNorm(c.embed_dim)
         self.output_projection = nn.Linear(c.embed_dim, c.vocabulary, bias=False)
+        self.fused = True  # the step's residual add + LayerNorm + cast as one CUDA launch (modules/esm_if1/fused.py)
+        self.fused_attention = True  # the step's cache write + one-query self-attention as one CUDA launch per layer
 
     def forward(self, tokens: torch.Tensor, encoder_out: torch.Tensor, encoder_padding: torch.Tensor) -> torch.Tensor:
         """Teacher-forced logits ``[B, L, vocabulary]`` of ``tokens [B, L]`` (the ``<cath>`` token first) given ``encoder_out [B, T, dim]``."""
@@ -284,22 +290,41 @@ class ESMIF1Decoder(nn.Module):
         limit = self_k.shape[3] if limit is None else limit
         blocked = (torch.arange(limit, device=token.device) > position).view(1, 1, 1, -1)
         index = position.view(1)
+        use_fused = self.fused and fused_ops.usable(x)
+        use_attention = self.fused_attention and use_fused
+        bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        delta = None  # the residual branch not yet added to x: the fused kernel adds it in the norm's launch
+
+        def norm(layer_norm: nn.LayerNorm) -> torch.Tensor:
+            nonlocal x, delta
+            if use_fused:
+                h, delta = fused_ops.add_layernorm(x, delta, layer_norm, out_bf16=bf16), None
+                return h
+            if delta is not None:
+                x, delta = x + delta, None
+            return layer_norm(x)
+
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
-            h = layer.self_attn_layer_norm(x)
-            q, k, v = attn.qkv(h)
-            q = attn.split(q)
-            self_k[i].index_copy_(2, index, attn.split(k).to(self_k.dtype))
-            self_v[i].index_copy_(2, index, attn.split(v).to(self_v.dtype))
-            o = decode_attention(q, self_k[i, :, :, :limit].to(q.dtype), self_v[i, :, :, :limit].to(q.dtype), blocked)
-            x = x + attn.out_proj(attn.merge(o))
+            h = norm(layer.self_attn_layer_norm)
+            qkv = attn.qkv_packed(h)  # [B*R, 1, 3 * D]
+            if use_attention and fused_ops.attention_usable(qkv, self_k, limit):
+                # one launch: this position's k / v into the cache, then the query over the slots up to it (fp32 scores and softmax)
+                delta = attn.out_proj(fused_ops.decode_attention(qkv.view(batch * rows, -1), self_k[i], self_v[i], position, limit).view(batch * rows, 1, -1))
+            else:
+                q, k, v = qkv.chunk(3, dim=-1)
+                q = attn.split(q)
+                self_k[i].index_copy_(2, index, attn.split(k).to(self_k.dtype))
+                self_v[i].index_copy_(2, index, attn.split(v).to(self_v.dtype))
+                o = decode_attention(q, self_k[i, :, :, :limit].to(q.dtype), self_v[i, :, :, :limit].to(q.dtype), blocked)
+                delta = attn.out_proj(attn.merge(o))
             cross = layer.encoder_attn
-            h = layer.encoder_attn_layer_norm(x)  # [B*R, 1, D]
+            h = norm(layer.encoder_attn_layer_norm)  # [B*R, 1, D]
             q = cross.split(cross.q_proj(h.reshape(batch, rows, -1)))  # [B, H, R, hd]
             o = sdpa(q, cross_k[i].to(q.dtype), cross_v[i].to(q.dtype), cross_mask)
-            x = x + cross.out_proj(cross.merge(o).reshape(batch * rows, 1, -1))
-            x = x + layer.fc2(F.relu(layer.fc1(layer.final_layer_norm(x))))
-        return self.output_projection(self.layer_norm(x)).reshape(batch, rows, c.vocabulary)
+            delta = cross.out_proj(cross.merge(o).reshape(batch * rows, 1, -1))
+            delta = layer.fc2(F.relu(layer.fc1(norm(layer.final_layer_norm))))
+        return self.output_projection(norm(self.layer_norm)).reshape(batch, rows, c.vocabulary)
 
 
 class ESMIF1(BackendModule):
