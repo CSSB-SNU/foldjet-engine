@@ -117,6 +117,7 @@ RECIPES: dict[str, str] = {
     "rfd4": "foldjet_engine.kernels.rfd4_prebuild:prebuild",
     "stream_add": "foldjet_engine.kernels.stream_add.cuda:prebuild",
     "apnovo_step": "foldjet_engine.kernels.apnovo_step:prebuild",
+    "apnovo_train": "foldjet_engine.kernels.apnovo_step.train_ops:prebuild",
 }
 
 
@@ -130,6 +131,7 @@ FIXED_LISTS: dict[str, str] = {
     "rfd4": "the ten rfd4_* families are built by the function-style connectors and the RFD4 modules, which have no requirements row",
     "esm_if1_step": "a backend of ESMIF1DecoderStep, which is not a judged module",
     "apnovo_step": "a backend of APNovoDenoiser, whose input is a DenoiserInput, not a tensor kwargs dict",
+    "apnovo_train": "the training ops of APNovoDenoiser (autograd Functions of the block), no requirements row, as apnovo_step",
 }
 
 
