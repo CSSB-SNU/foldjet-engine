@@ -76,6 +76,8 @@ class Transition(BackendModule, MasterWeights):
         "cuda:5090_sm120": 12,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); cuda:a100_sm80 9's backward streams; folded-LayerNorm inference tile choice by rows
         "cuda:b200_sm100": 67,  # fp32 with TF32 off runs on the IEEE fp32 CUDA chain (kernels/ieee_f32)
         "triton:b200_sm100": 22,
+        "cuda:a5000_sm86": 1,  # own forward tile table, no folded LayerNorm, D 256 / n 2 bf16 inference refused to Triton
+        "cuda:a6000_sm86": 1,
     }
 
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
