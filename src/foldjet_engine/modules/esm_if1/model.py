@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from foldjet_engine.kernels import esm_if1_step as fused_ops
+from foldjet_engine.kernels._device import card_reason, card_supported
 from foldjet_engine.modules.esm_if1 import gvp
 from foldjet_engine.modules.esm_if1.alphabet import MASK, PAD, TOKENS
 from foldjet_engine.modules.primitives import BackendModule
@@ -354,6 +355,9 @@ class ESMIF1DecoderStep(BackendModule):
     GEMMs stay cuBLAS). The module has no parameters: it reads the decoder's (held by plain attribute, so the state dict is the decoder's own).
     """
 
+    # history: docs/version_history/modules.esm_if1.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+
     backends = ("pytorch", "cuda")
 
     def __init__(self, decoder: ESMIF1Decoder, backend: str = "pytorch") -> None:
@@ -367,8 +371,8 @@ class ESMIF1DecoderStep(BackendModule):
     def _supports_cuda(self, token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit=None) -> str | None:
         if not token.is_cuda:
             return "the kernels run on CUDA tensors only"
-        if not fused_ops.card_supported(token.device):
-            return f"no kernel image for compute capability {torch.cuda.get_device_capability(token.device)} (built: sm80 / sm90 / sm100)"
+        if (reason := card_reason(token.device)) is not None:
+            return reason
         d = self._decoder
         if d.embed_tokens.weight.dtype != torch.float32 or d.layer_norm.weight.dtype != torch.float32:
             return "the residual stream and the LayerNorm affines must be fp32"
@@ -384,6 +388,9 @@ class ESMIF1DecoderStep(BackendModule):
 
 class ESMIF1(BackendModule):
     """The released inverse-folding model: ``forward(coords, padding_mask, confidence, tokens)`` returns teacher-forced logits ``[B, L, vocab]``."""
+
+    # history: docs/version_history/modules.esm_if1.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch",)
 
@@ -409,7 +416,7 @@ class ESMIF1(BackendModule):
         """Select the backend of the decoding step for the card: ``cuda`` where ``kernels/esm_if1_step`` has an image (sm80 / sm90 / sm100),
         else ``pytorch``. Returns the backend selected."""
         device = torch.device(device) if device is not None else self.decoder.embed_tokens.weight.device
-        backend = "cuda" if device.type == "cuda" and fused_ops.card_supported(device) else "pytorch"
+        backend = "cuda" if device.type == "cuda" and card_supported(device) else "pytorch"
         self.decoder.step_op.set_backend(backend)
         return backend
 

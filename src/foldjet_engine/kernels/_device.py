@@ -57,6 +57,24 @@ def capability(device: torch.device | int | str | None = None) -> tuple[int, int
     return cap
 
 
+@device_constant
+def card_supported(device: torch.device | int | str | None = None) -> bool:
+    """Whether the multi-arch extensions built with ``gencodes("80", "90", "100")`` (``esm_if1_step``, ``esm3_trunk``, ``apnovo_step``) carry a
+    kernel image for ``device``: SASS for sm80 (any 8.x), sm90 and sm100, no PTX (a first-call JIT is not shipped), so an sm120 card (RTX 5090)
+    is refused and its callers take the reference path."""
+    if not torch.cuda.is_available():
+        return False
+    major, minor = capability(device)
+    return major == 8 or (major, minor) in ((9, 0), (10, 0))
+
+
+def card_reason(device: torch.device | int | str | None = None) -> str | None:
+    """The ``_supports_cuda`` reason of a card :func:`card_supported` refuses (one text for every module that launches those extensions), else ``None``."""
+    if card_supported(device):
+        return None
+    return f"no kernel image for compute capability {capability(device)} (built: sm80 / sm90 / sm100)"
+
+
 def on_h100(*tensors: torch.Tensor) -> bool:
     """Real CUDA tensors on an sm_90 device, outside ``torch.compile`` tracing and fake-tensor mode (the raw extension calls of the H100 CUDA wrappers
     are not traceable): the precondition of every one of them."""

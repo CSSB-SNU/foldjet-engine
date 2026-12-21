@@ -11,7 +11,8 @@ that launch the family's kernels, by the derive rule of ``requirements/README.md
 run under ``_nvcc.planning()``: every ``load_extension`` / ``load_inline_extension`` / ``cubin`` records what it would build
 (name, content key, the arguments that rebuild it) and returns a stand-in, so a planned artifact has the key the runtime
 computes. Nothing is recorded from a run of the models. ``--check`` cross-checks the plan against the code (every call site of
-a build helper reached, every ``.cu`` / ``.cpp`` file compiled by some artifact) and ``requirements/requirements_kernel.csv``.
+a build helper reached, every ``.cu`` / ``.cpp`` file compiled by some artifact) and ``requirements/requirements_kernel.csv``. A recipe with no
+requirements_kernel.csv row is listed, with the reason, in :data:`FIXED_LISTS` (the one place of that policy); ``--check`` reports any other.
 
 **Arch.** ``--arch`` (default ``sm90a``: H100) picks the recipes' variants (and the target's SM count, which a few builds are
 specialized for). No device is queried: the arch an artifact is built for is the one its flags request.
@@ -72,7 +73,12 @@ class Target:
     gpu: str  # launch-config table key (_launch_config.gpu_key) of that card
 
 
-TARGETS = {"sm80": Target("sm80", 108, "a100_sm80"), "sm120": Target("sm120", 170, "5090_sm120"), "sm90": Target("sm90", 132, "h100_sm90"), "sm100": Target("sm100", 148, "b200_sm100")}
+TARGETS = {
+    "sm80": Target("sm80", 108, "a100_sm80"),
+    "sm120": Target("sm120", 170, "5090_sm120"),
+    "sm90": Target("sm90", 132, "h100_sm90"),
+    "sm100": Target("sm100", 148, "b200_sm100"),
+}
 
 
 def target(arch: str) -> Target:
@@ -111,6 +117,19 @@ RECIPES: dict[str, str] = {
     "rfd4": "foldjet_engine.kernels.rfd4_prebuild:prebuild",
     "stream_add": "foldjet_engine.kernels.stream_add.cuda:prebuild",
     "apnovo_step": "foldjet_engine.kernels.apnovo_step:prebuild",
+}
+
+
+#: Recipes that have no requirements_kernel.csv row BY DESIGN, with the reason: a hand-written list (``prebuild(target)``) of shape-independent builds
+#: of modules that are not judged (or whose rows belong to another family). THE one place of this policy: ``--check`` neither reports them as
+#: "recipe without a requirements row" nor accepts a family that has a row and is listed here.
+FIXED_LISTS: dict[str, str] = {
+    "integrations": "its kernels are listed under outer_product_mean / pair_weighted_averaging",
+    "boltz_step_rows": "the four step-row modules (AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead) have no requirements row",
+    "ipa": "InvariantPointAttention has requirements_module.csv rows but the family no requirements_kernel.csv row (the recipe reads them through requirement_dims)",
+    "rfd4": "the ten rfd4_* families are built by the function-style connectors and the RFD4 modules, which have no requirements row",
+    "esm_if1_step": "a backend of ESMIF1DecoderStep, which is not a judged module",
+    "apnovo_step": "a backend of APNovoDenoiser, whose input is a DenoiserInput, not a tensor kwargs dict",
 }
 
 
@@ -595,11 +614,10 @@ def _requirements(specs: list[_nvcc.Spec]) -> int:
         log(f"  no compiled kernel matches: {f}")
     planned = {s.call.get("_family") for s in specs}
     required = {r["family"] for r in rows}
-    # sampler-style families with one shape-independent build, and integrations (its kernels are listed under outer_product_mean /
-    # pair_weighted_averaging), and esm_if1_step (a fixed list: two shape-independent multi-arch extensions of the ESM-IF1 decoding step, a
-    # backend of ESMIF1DecoderStep, which has no requirements row because it is not a judged module), have no rows of their own by design
-    for fam in sorted(f for f in planned if f and f not in required and f not in ("integrations", "esm_if1_step")):
-        log(f"  recipe without a requirements row: {fam}")
+    for fam in sorted(f for f in planned if f and f not in required and f not in FIXED_LISTS):
+        log(f"  recipe without a requirements row (and not in FIXED_LISTS): {fam}")
+    for fam in sorted(f for f in FIXED_LISTS if f in required or f not in RECIPES):
+        log(f"  FIXED_LISTS entry that is not a recipe without a row: {fam}")
     for fam in sorted(f for f in required if f not in planned and f in cuda):
         log(f"  requirements family whose kernels are compiled only by other recipes: {fam}")
     return len(findings)
@@ -684,7 +702,9 @@ def main(argv: list[str] | None = None) -> int:
         for s in specs:
             log(f"  {'have' if present(s) else 'todo'} {s.kind:7s} {s.name}  [{s.key[:8]}]  {s.site}")
         return check(t, specs, problems) and 1 if args.check else 0
-    results = build(specs, args.jobs or default_jobs(), args.stop_after, {"sm80": "8.0", "sm90": "9.0a", "sm100": "10.0a", "sm120": "12.0a"}[t.arch])
+    results = build(
+        specs, args.jobs or default_jobs(), args.stop_after, {"sm80": "8.0", "sm90": "9.0a", "sm100": "10.0a", "sm120": "12.0a"}[t.arch]
+    )
     failed = {k: v for k, v in results.items() if v[1] is not None}
     index = write_index(t, specs)
     left = sum(present(s) is None for s in specs)

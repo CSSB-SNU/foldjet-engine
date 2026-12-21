@@ -1,4 +1,9 @@
-"""Residual add + LayerNorm + cast of the ESM-IF1 decoder step in one CUDA launch (``add_layernorm.cu``)."""
+"""CUDA kernels of the ESM-IF1 decoder step: the residual add + LayerNorm + cast of every norm (``add_layernorm.cu``) and the key / value cache
+write + one-query self-attention of a layer (``decode_attention.cu``), one launch each.
+
+Two extensions (``esm_if1_add_layernorm_v1``, ``esm_if1_decode_attention_v2``), multi-arch SASS (sm80 / sm90 / sm100; no PTX: nothing JIT-compiles at
+first call, and an sm120 card takes the reference path, ``_device.card_supported``), built by ``kernels/_prebuild`` (family ``esm_if1_step``).
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,11 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+
+from foldjet_engine.kernels._device import card_supported
+
+#: warps of a block of the add + LayerNorm launch (one row per warp)
+WARPS = 1
 
 
 @functools.lru_cache(maxsize=1)
@@ -23,13 +33,18 @@ def _ext():
     )
 
 
-def card_supported(device: torch.device | int | str | None = None) -> bool:
-    """Whether the extensions carry a kernel image for ``device``: SASS for sm80 (any 8.x), sm90 and sm100, no PTX (a first-call JIT is not shipped),
-    so an sm120 card (RTX 5090) is refused and its callers take the reference path."""
-    if not torch.cuda.is_available():
-        return False
-    major, minor = torch.cuda.get_device_capability(device)
-    return major == 8 or (major, minor) in ((9, 0), (10, 0))
+@functools.lru_cache(maxsize=1)
+def _attn_ext():
+    from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="esm_if1_decode_attention_v2",
+        sources=[str(Path(__file__).with_name("decode_attention.cu"))],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cflags=["-O3", "-std=c++17"],
+        verbose=False,
+    )
 
 
 def usable(x: torch.Tensor) -> bool:
@@ -55,24 +70,6 @@ def add_layernorm(x: torch.Tensor, delta: torch.Tensor | None, norm: torch.nn.La
     return _ext().add_layernorm(x.view(-1, shape[-1]), empty, norm.weight, norm.bias, norm.eps, out_bf16, WARPS).view(shape)
 
 
-#: warps of a block of the add + LayerNorm launch (one row per warp)
-WARPS = 1
-
-
-@functools.lru_cache(maxsize=1)
-def _attn_ext():
-    from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
-
-    ensure_cuda_home()
-    return load_extension(
-        name="esm_if1_decode_attention_v2",
-        sources=[str(Path(__file__).with_name("decode_attention.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
-        extra_cflags=["-O3", "-std=c++17"],
-        verbose=False,
-    )
-
-
 def attention_usable(qkv: torch.Tensor, cache: torch.Tensor, limit: int) -> bool:
     return (
         qkv.is_cuda
@@ -94,8 +91,8 @@ def decode_attention(qkv: torch.Tensor, self_k: torch.Tensor, self_v: torch.Tens
 
 def prebuild(target):
     """The builds of the ESM-IF1 decoder step (kernels/_prebuild.py, family ``esm_if1_step``): the add + LayerNorm and the cache-write + attention
-    extensions, each one multi-arch (sm80 / sm90 / sm100). The model has no requirements row (its only backend is pytorch), so the list is
-    fixed, as for the families whose build does not depend on a shape."""
+    extensions, each one multi-arch (sm80 / sm90 / sm100). The decoder step has no requirements row (it is a backend of ``ESMIF1DecoderStep``, which
+    is not a judged module), so the list is fixed (``_prebuild.FIXED_LISTS``)."""
     if target.arch in ("sm80", "sm90", "sm100"):
         yield _ext
         yield _attn_ext

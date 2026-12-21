@@ -25,7 +25,7 @@ def ext():
 
 def prebuild(target):
     """The build of this family (kernels/_prebuild.py): the H100 extension, once. The four step-row modules (``AtomEncoderIn``, ``AtomTokenPool``,
-    ``AtomGatherAdd``, ``AtomPositionHead``) have no requirements row and the family no requirements_kernel.csv row, so the list is fixed, as
-    for the families whose build does not depend on a shape."""
+    ``AtomGatherAdd``, ``AtomPositionHead``) have no requirements row and the family no requirements_kernel.csv row, so the list is fixed
+    (``_prebuild.FIXED_LISTS``)."""
     if target.arch == "sm90":
         yield ext

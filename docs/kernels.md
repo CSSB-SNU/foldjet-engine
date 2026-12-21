@@ -27,12 +27,21 @@ attention, token / bias-only / local DiT, OPM and PWA training, APB; A100: the `
 | `sampler_ops` | AugmentNoise, AlignEuler, PoolAtoms | [h100/sampler_ops.md](h100/sampler_ops.md) |
 | `smooth_lddt` | SmoothLddtLoss | [h100/smooth_lddt.md](h100/smooth_lddt.md) |
 | `pair_embed_adaln`, `pair_embed_geom`, `token_pair_init` | PairEmbedAdaLN / Geom / CA, TokenPairInit | [h100/pair_embed.md](h100/pair_embed.md) |
-| `mpnn_*` (7 families) | ProteinMPNN | [h100/mpnn.md](h100/mpnn.md) |
+| `mpnn_*` (15 families) | ProteinMPNN, LigandMPNN (Triton, 5090 / A5000; no `cuda` directory by design) | [h100/mpnn.md](h100/mpnn.md) |
+| `msa_attention` | MSARowAttentionWithPairBias, MSAColumnAttention, MSAColumnGlobalAttention | [h100/msa_attention.md](h100/msa_attention.md) |
+| `parallel_residual`, `stream_add` | ParallelResidual; StreamAddCast (the fp32 residual stream's fused add + bf16 cast) | — |
+| `ipa` | InvariantPointAttention (H100 `cuda`, `triton`) | [h100/ipa.md](h100/ipa.md) |
+| `boltz_step_rows` | AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead (H100) | — |
+| `rfd4_ae`, `rfd4_embed`, `rfd4_heads`, `rfd4_optim`, `rfd4_pair_bias`, `rfd4_pair_transition`, `rfd4_pair_write`, `rfd4_seqfeat`, `rfd4_token` | RFD4-Proteina on H100: AE encoder, pair builder, heads and losses, optimiser, pair-bias attention, pair transition / write, per-token features, token attention (built by `kernels/rfd4_prebuild.py`; connected through `modules/rfd4*.py`) | — |
+| `esm3_trunk` | RotaryQK, SwiGLUGate, GeometricAttentionCore (sm80 / sm90 / sm100) | — |
+| `esm_if1_step` | ESMIF1DecoderStep: the add + LayerNorm + cast and the cache-write + one-query attention of the decoding step (sm80 / sm90 / sm100) | — |
+| `apnovo_step` | APNovoDenoiser: modulation, SwiGLU, gated self- / cross-attention, pair streams and their logits (sm80 / sm90 / sm100) | — |
+| `ieee_f32` | the IEEE-fp32 GEMM and fp32 Transition (A100; the RTX 5090 builds the same sources) | — |
 | `bias_only_attention`, `tm1`, `tm2` | no requirements_kernel.csv rows name their kernels (helpers of other families at most) | — |
 
 Shared helpers: `_cast_cuda` (one-launch fp32/bf16 casts for the H100 paths), `_cast` (the Triton counterpart), `_h100_master`
 (bf16 casts of live fp32 masters), `_capture` (weight-pack caches that are correct under CUDA-graph capture), `_compile` (how an entry
-point is exposed to `torch.compile`), `_device` (card checks, SM count), `_tf32` (round-to-nearest TF32 operands for Triton fp32 dots),
+point is exposed to `torch.compile`), `_device` (card checks / `card_supported` of the multi-arch SASS extensions, SM count), `_tf32` (round-to-nearest TF32 operands for Triton fp32 dots),
 `_dot_precision` (TF32 or IEEE from torch's own switch), `_fastmath` (one-instruction sigmoid), `_tiles` (tile visit order).
 
 ## Launch configs (`_launch_config.py`)
