@@ -37,13 +37,13 @@ def supported(x: torch.Tensor) -> bool:
 
 class _EsmcRope(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, cos, sin):  # noqa: ANN001
+    def forward(ctx, q, k, cos, sin):
         ctx.save_for_backward(cos, sin)
         qo, ko = _ext().esmc_rope(q, k, cos, sin, False)
         return qo, ko
 
     @staticmethod
-    def backward(ctx, gq, gk):  # noqa: ANN001
+    def backward(ctx, gq, gk):
         cos, sin = ctx.saved_tensors
         dq, dk = _ext().esmc_rope(gq, gk, cos, sin, True)
         return dq, dk, None, None
@@ -67,7 +67,7 @@ def prebuild(target):
 # ---------------------------------------------------------------------------------------------------------------------------------------------
 # Mini triangular update (BoltzGen's Miniformer pair block): the gates and layout changes around its two batched matmuls, with their backwards.
 # ---------------------------------------------------------------------------------------------------------------------------------------------
-import os  # noqa: E402
+import os
 
 
 def off(name: str) -> bool:
@@ -77,37 +77,37 @@ def off(name: str) -> bool:
 
 class _MtuIn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, mask):  # noqa: ANN001
+    def forward(ctx, y, mask):
         ctx.save_for_backward(y)
         ctx.mask = mask
         return _ext().mtu_in(y, mask)
 
     @staticmethod
-    def backward(ctx, dp):  # noqa: ANN001
+    def backward(ctx, dp):
         (y,) = ctx.saved_tensors
         return _ext().mtu_in_bwd(dp.contiguous(), y, ctx.mask), None
 
 
 class _MtuCat(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, o1, o2, batch, fp32):  # noqa: ANN001
+    def forward(ctx, o1, o2, batch, fp32):
         ctx.q = o1.shape[0] // batch
         return _ext().mtu_cat(o1.contiguous(), o2.contiguous(), batch, fp32)
 
     @staticmethod
-    def backward(ctx, do):  # noqa: ANN001
+    def backward(ctx, do):
         d1, d2 = _ext().mtu_cat_bwd(do.contiguous(), ctx.q)
         return d1, d2, None, None
 
 
 class _GateMul(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, z, fp32):  # noqa: ANN001
+    def forward(ctx, z, fp32):
         ctx.save_for_backward(z)
         return _ext().gate_mul(z, fp32)
 
     @staticmethod
-    def backward(ctx, g):  # noqa: ANN001
+    def backward(ctx, g):
         (z,) = ctx.saved_tensors
         return _ext().gate_mul_bwd(g.contiguous(), z), None
 
@@ -130,12 +130,12 @@ def gate_mul(z: torch.Tensor, *, fp32: bool) -> torch.Tensor:
 
 class _Swiglu(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, h):  # noqa: ANN001
+    def forward(ctx, h):
         ctx.save_for_backward(h)
         return _ext().swiglu(h)
 
     @staticmethod
-    def backward(ctx, g):  # noqa: ANN001
+    def backward(ctx, g):
         (h,) = ctx.saved_tensors
         return _ext().swiglu_bwd(g.contiguous(), h)
 

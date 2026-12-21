@@ -130,5 +130,5 @@ def test_mini_triangular_update_pair_mask():
         out.sum().backward()
         outs.append((out.detach(), x.grad))
     os.environ.pop("FOLDJET_DESIGN_GLUE_OFF")
-    for a, b in zip(*outs):
+    for a, b in zip(*outs, strict=True):
         assert (a.float() - b.float()).abs().max() <= 0.02 * b.float().abs().max()
