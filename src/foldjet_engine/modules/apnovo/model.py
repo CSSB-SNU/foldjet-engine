@@ -126,11 +126,24 @@ _TORCH_LN_GRAD = [True]
 #: ``dense`` bias gradient by the column-sum kernel and a contiguous weight gradient, ``ada`` the adaptive LayerNorm modulation (the conditioning LayerNorm
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
 _TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True}
+#: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
+_TRAIN_FORWARD = [False]
+
+
+@contextlib.contextmanager
+def training_forward(on: bool = True):
+    """The training-path ops (fused modulation, attention, projections, F.layer_norm) also under ``torch.no_grad`` inside the block."""
+    previous = _TRAIN_FORWARD[0]
+    _TRAIN_FORWARD[0] = on
+    try:
+        yield
+    finally:
+        _TRAIN_FORWARD[0] = previous
 
 
 def _fused(name: str, *tensors: Tensor) -> bool:
     """Whether the training op ``name`` serves these tensors now (autograd on, fp32 CUDA, a card the build covers)."""
-    if not _TRAIN_FUSE[name] or not torch.is_grad_enabled():
+    if not _TRAIN_FUSE[name] or not (torch.is_grad_enabled() or _TRAIN_FORWARD[0]):
         return False
     from foldjet_engine.kernels.apnovo_step import train_ops
 
@@ -150,7 +163,7 @@ def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5)
         from foldjet_engine.kernels import apnovo_step
 
         return apnovo_step.ln_rows(x, scale, bias)
-    if _TORCH_LN_GRAD[0] and torch.is_grad_enabled() and x.dtype == torch.float32 and eps == 1e-5:
+    if _TORCH_LN_GRAD[0] and (torch.is_grad_enabled() or _TRAIN_FORWARD[0]) and x.dtype == torch.float32 and eps == 1e-5:
         # training: torch's fused layer norm (one forward and one backward kernel) instead of ~10 elementwise ops each way; the two-pass variance differs from
         # Flax's fast variance by rounding only. Never reached under no_grad, so no inference result changes.
         return F.layer_norm(x, (x.shape[-1],), scale, bias, eps)
