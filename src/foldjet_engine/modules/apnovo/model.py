@@ -125,7 +125,7 @@ _TORCH_LN_GRAD = [True]
 #: Training-path fusions (autograd on, fp32 CUDA; ``kernels/apnovo_step/train_ops``), one switch each (the A/B of ``tools/design_measure/apnovo_train_ab.py``):
 #: ``dense`` bias gradient by the column-sum kernel and a contiguous weight gradient, ``ada`` the adaptive LayerNorm modulation (the conditioning LayerNorm
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "swiglu": True}
 #: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
 _TRAIN_FORWARD = [False]
 
@@ -379,7 +379,12 @@ class Transition(nn.Module):
         self.transition2 = Dense(n, c)
 
     def forward(self, act: Tensor, cond: Tensor, normed: bool = False) -> Tensor:
-        a, b = self.transition1(self.input_layer_norm(act, cond, normed)).chunk(2, dim=-1)
+        t = self.transition1(self.input_layer_norm(act, cond, normed))
+        if _fused("swiglu", t):
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            return self.transition2(train_ops.swiglu(t))  # one forward and one backward kernel for silu(a) * b
+        a, b = t.chunk(2, dim=-1)
         return self.transition2(F.silu(a) * b)
 
 

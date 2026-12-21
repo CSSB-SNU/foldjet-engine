@@ -296,7 +296,7 @@ def test_gated_attention(lq, lk, has_bias, same, empty_row_keys):
     def parts(src, ksrc):
         qs = src
         ks = src if ksrc is None else ksrc
-        take = lambda t, o, ln: t[..., o : o + n].reshape(b, ln, h, 32)  # noqa: E731
+        take = lambda t, o, ln: t[..., o : o + n].reshape(b, ln, h, 32)
         return take(qs, cols[0], lq), take(qs, cols[1], lq), take(ks, cols[2], lk), take(ks, cols[3], lk)
 
     def mine(*xs):
@@ -358,3 +358,17 @@ def test_block_prep():
             continue
         assert a is not None and a.is_contiguous(), i
         assert _rms(a, rr) < 1e-5, i
+
+
+@pytest.mark.parametrize("rows", [1, 37, 2048])
+def test_swiglu(rows):
+    """``silu(a) * b`` forward and its gradient against float64 autograd."""
+    from foldjet_engine.kernels.apnovo_step import train_ops as T
+
+    g = torch.Generator(device="cuda").manual_seed(10)
+    leaves = [_leaf(g, rows, 2048, scale=2)]
+    dy = torch.randn(rows, 1024, device="cuda", generator=g)
+    outs, grads = _mine_grads(T.swiglu, leaves, dy)
+    routs, rgrads = _ref_grads(lambda t: F.silu(t[:, :1024]) * t[:, 1024:], leaves, dy)
+    assert _rms(outs[0], routs[0]) < 1e-6
+    assert _rms(grads[0], rgrads[0]) < 1e-6
