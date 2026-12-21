@@ -1,0 +1,204 @@
+"""AlphaProtein-Novo denoiser on the engine kernels (``kernels/apnovo_step``): every kernel against float64, and the ``cuda`` backend of the prepared
+denoiser against the ``pytorch`` backend and against the generic float64 network (the accuracy standard, not bit identity)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+pytestmark = pytest.mark.gpu
+
+
+def _rms(a: torch.Tensor, ref: torch.Tensor) -> float:
+    return float((a.double() - ref.double()).pow(2).mean().sqrt() / ref.double().pow(2).mean().sqrt().clamp_min(1e-12))
+
+
+def _ln64(x, w=None, b=None):
+    x = x.double()
+    mean = x.mean(-1, keepdim=True)
+    var = ((x * x).mean(-1, keepdim=True) - mean * mean).clamp_min(0)
+    y = (x - mean) * torch.rsqrt(var + 1e-5)
+    y = y if w is None else y * w.double()
+    return y if b is None else y + b.double()
+
+
+@pytest.mark.parametrize("rows", [1, 128, 515])
+def test_modulation_and_layernorm(rows):
+    from foldjet_engine.kernels import apnovo_step as K
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    act = torch.randn(rows, 512, device="cuda", generator=g) * 3 + 1
+    m = torch.randn(rows, 3072, device="cuda", generator=g)
+    for off in (0, 1024, 2048):
+        ref = torch.sigmoid(m[:, off : off + 512].double()) * _ln64(act) + m[:, off + 512 : off + 1024].double()
+        assert _rms(K.mod_ln(act.clone(), None, m, off), ref) < 1e-5
+    x = torch.randn(rows, 158, device="cuda", generator=g)
+    w, b = torch.randn(158, device="cuda", generator=g), torch.randn(158, device="cuda", generator=g)
+    assert _rms(K.ln_rows(x, w, b), _ln64(x, w, b)) < 1e-5
+    assert _rms(K.ln_rows(x, None, None), _ln64(x)) < 1e-5
+    delta = torch.randn(rows, 512, device="cuda", generator=g)
+    a2 = act.clone()
+    h = K.mod_ln(a2, delta, m, 1024)
+    assert torch.equal(a2, act + delta)
+    assert _rms(h, torch.sigmoid(m[:, 1024:1536].double()) * _ln64(a2) + m[:, 1536:2048].double()) < 1e-5
+
+
+@pytest.mark.parametrize("rows", [1, 64, 515])
+def test_swiglu(rows):
+    from foldjet_engine.kernels import apnovo_step as K
+
+    t = torch.randn(rows, 2048, device="cuda")
+    ref = F.silu(t[:, :1024].double()) * t[:, 1024:].double()
+    assert _rms(K.swiglu(t), ref) < 1e-5
+
+
+@pytest.mark.parametrize("length,keys", [(64, 64), (128, 128), (192, 192), (128, 8), (96, 1), (64, 40)])
+def test_attention_matches_the_reference(length, keys):
+    from foldjet_engine.kernels import apnovo_step as K
+    from foldjet_engine.modules.apnovo.model import attention
+
+    g = torch.Generator(device="cuda").manual_seed(2)
+    B, H, D = 2, 8, 32
+    scale = D**-0.5
+    low = torch.finfo(torch.bfloat16).min
+    mask = torch.ones(B, keys, device="cuda")
+    mask[:, keys - keys // 4 :] = 0
+    if keys == 1:
+        mask[:] = 0  # every key masked: a uniform row, not NaN
+    kbias = torch.where(mask > 0, 0.0, low).to(torch.bfloat16)[:, None, None, :]
+    pair = torch.randn(B, H, length, keys, device="cuda", generator=g).to(torch.bfloat16)
+    bias = (pair + kbias).contiguous()
+    p = torch.randn(B, length, 4, H, D, device="cuda", generator=g)
+    got = K.attn_self(p, bias, scale) if length == keys else None
+    if got is not None:
+        q, k, v, gate = (p[:, :, i] for i in range(4))
+        avg = attention(
+            q.double().to(torch.bfloat16).float().double(),
+            k.to(torch.bfloat16).double(),
+            v.to(torch.bfloat16).double(),
+            pair.double() + kbias.double(),
+            mask.double(),
+            scale,
+        )
+        ref = avg.double().to(torch.bfloat16).double() * torch.sigmoid(gate.double())
+        assert _rms(got.view(B, length, H, D), ref) < 5e-3
+    pc = torch.randn(B, length, 2, H, D, device="cuda", generator=g)
+    kv = torch.randn(2, B, H, keys, D, device="cuda", generator=g).to(torch.bfloat16)
+    cb = kbias.expand(B, H, length, keys)
+    got = K.attn_cross(pc, kv, cb, scale)
+    q = pc[:, :, 0].to(torch.bfloat16).double()
+    k, v = kv[0].permute(0, 2, 1, 3).double(), kv[1].permute(0, 2, 1, 3).double()
+    avg = attention(q, k, v, cb.double(), mask.double(), scale)
+    ref = avg.double().to(torch.bfloat16).double() * torch.sigmoid(pc[:, :, 1].double())
+    assert _rms(got.view(B, length, H, D), ref) < 5e-3
+    assert torch.isfinite(got).all()
+
+
+def _input(B: int, L: int, K: int, device):
+    from foldjet_engine.modules.apnovo import DenoiserInput
+    from foldjet_engine.modules.apnovo.model import ATOMS
+
+    g = torch.Generator(device=device).manual_seed(3)
+
+    def f(*s):
+        return torch.randn(*s, device=device, generator=g)
+
+    def i(hi, *s):
+        return torch.randint(0, hi, s, device=device, generator=g)
+
+    am = (torch.rand(B, L, ATOMS, device=device, generator=g) > 0.5).float()
+    am[..., 0] = 1
+    um = (torch.rand(B, K, ATOMS, device=device, generator=g) > 0.5).float()
+    um[..., 0] = 1
+    um[:, K - 1] = 0  # one padded motif row
+    return DenoiserInput(
+        atom_positions=f(B, L, ATOMS, 3) * 5,
+        atom_mask=am,
+        aatype=i(21, B, L),
+        residue_index=torch.arange(L, device=device).expand(B, L).contiguous(),
+        chain_index=torch.zeros(B, L, dtype=torch.long, device=device),
+        sequence_mask=torch.ones(B, L, device=device),
+        fixed_atom_mask=(am * (torch.rand(B, L, ATOMS, device=device, generator=g) > 0.8)),
+        fixed_seq_mask=torch.zeros(B, L, device=device),
+        crop_cond_aatype=i(21, B, L),
+        crop_cond_positions=f(B, L, ATOMS, 3),
+        self_cond_positions=f(B, L, ATOMS, 3) * 5,
+        ligand_charge=torch.zeros(B, L, device=device),
+        ligand_hybridization=torch.full((B, L), -1, dtype=torch.long, device=device),
+        t_struct=torch.full((B,), 3.0, device=device),
+        t_seq=torch.full((B,), 0.5, device=device),
+        unindexed_positions=f(B, K, ATOMS, 3),
+        unindexed_atom_mask=um,
+        unindexed_aatype=i(21, B, K),
+        unindexed_aatype_mask=torch.ones(B, K, device=device),
+        unindexed_res_id=torch.arange(K, device=device).expand(B, K).contiguous(),
+        unindexed_chain=torch.zeros(B, K, dtype=torch.long, device=device),
+    )
+
+
+def _cast(x, dtype):
+    from foldjet_engine.modules.apnovo import DenoiserInput
+
+    return DenoiserInput(**{k: (v.to(dtype) if v is not None and v.is_floating_point() else v) for k, v in vars(x).items()})
+
+
+@pytest.mark.parametrize("batch,length", [(1, 64), (2, 128), (6, 128)])  # 64, 256 and 768 rows
+def test_cuda_backend_against_pytorch_and_float64(batch, length):
+    from foldjet_engine.modules.apnovo import APNovoConfig, APNovoDenoiser
+
+    torch.manual_seed(0)
+    cfg = APNovoConfig(blocks=4, fourier_weight=tuple(torch.randn(256).tolist()), fourier_bias=tuple(torch.rand(256).tolist()))
+    model = APNovoDenoiser(cfg).cuda().eval().requires_grad_(False)
+    for p in model.parameters():
+        p.normal_(0, 0.05)
+    ref = APNovoDenoiser(APNovoConfig(**{**cfg.__dict__, "use_bf16": False})).cuda().double().eval().requires_grad_(False)
+    ref.load_state_dict({k: v.double() for k, v in model.state_dict().items()}, strict=False)
+    x = _input(batch, length, 8, "cuda")
+    with torch.no_grad():
+        truth = ref(_cast(x, torch.float64))
+        model.prepare(backend="pytorch")
+        pt = model(x)
+        model.set_backend("cuda")
+        assert model.unsupported(x) is None
+        cu = model(x)
+    for attr in ("coords", "aatype_logits", "motif_logits"):
+        t = getattr(truth, attr)
+        e_cuda, e_pt = _rms(getattr(cu, attr), t), _rms(getattr(pt, attr), t)
+        assert e_cuda <= 1.5 * e_pt + 1e-4, (attr, e_cuda, e_pt)
+        assert torch.isfinite(getattr(cu, attr)).all()
+
+
+def test_cuda_backend_refuses_what_it_cannot_run():
+    from foldjet_engine.modules.apnovo import APNovoConfig, APNovoDenoiser
+    from foldjet_engine.modules.primitives import BackendUnsupported
+
+    model = APNovoDenoiser(APNovoConfig(blocks=1), backend="cuda").cuda().eval()
+    x = _input(1, 64, 8, "cuda")
+    assert "prepare" in model.unsupported(x)
+    with pytest.raises(BackendUnsupported):
+        model(x)
+
+
+@pytest.mark.parametrize("batch,length,keys", [(1, 64, 8), (2, 128, 5)])
+def test_pair_logits_kernels_match_the_torch_embedding(batch, length, keys):
+    """The one-launch pair streams + logits against the torch embedding they replace (bf16 logits: one rounding apart at most, masked keys equal)."""
+    from foldjet_engine.modules.apnovo import APNovoConfig, APNovoDenoiser
+
+    torch.manual_seed(1)
+    cfg = APNovoConfig(blocks=1, fourier_weight=tuple(torch.randn(256).tolist()), fourier_bias=tuple(torch.rand(256).tolist()))
+    model = APNovoDenoiser(cfg).cuda().eval().requires_grad_(False)
+    for p in model.parameters():
+        p.normal_(0, 0.1)
+    x = _input(batch, length, keys, "cuda")
+    x.sequence_mask[:, -3:] = 0
+    with torch.no_grad():
+        model.prepare(backend="cuda")
+        ref = model._embed_fast(x)
+        got = model._embed_engine(x)
+    for name, i in (("pl", 4), ("kl", 5)):
+        a, b = got[i].float(), ref[i].float()
+        masked = b < -1e30
+        assert torch.equal(masked, a < -1e30), name
+        assert _rms(a[~masked], b[~masked]) < 1e-2, (name, _rms(a[~masked], b[~masked]))
+    assert torch.equal(got[6].float().expand_as(ref[6]), ref[6].float())

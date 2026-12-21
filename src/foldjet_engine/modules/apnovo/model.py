@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+
+from foldjet_engine.modules.primitives import BackendModule
 
 #: Residue-type alphabet: 20 amino acids + UNK; ligand elements follow (``NUM_LIGAND_ELEMS``); the vocabulary adds one more token.
 NUM_PROTEIN_TOKENS = 21
@@ -115,8 +118,16 @@ def _gelu(x: Tensor) -> Tensor:
     return F.gelu(x, approximate="tanh")  # jax.nn.gelu's default
 
 
+#: Set by the cuda backend around its forward: the row LayerNorm of the fp32 tensors then runs as the engine kernel (``kernels/apnovo_step``).
+_ENGINE_LN = [False]
+
+
 def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5) -> Tensor:
     """Flax LayerNorm with ``use_fast_variance``: ``var = E[x^2] - E[x]^2`` (clipped at 0), fp32 inside."""
+    if _ENGINE_LN[0] and not torch.is_grad_enabled() and x.is_cuda and x.dtype == torch.float32 and eps == 1e-5 and x.is_contiguous():
+        from foldjet_engine.kernels import apnovo_step
+
+        return apnovo_step.ln_rows(x, scale, bias)
     dtype = x.dtype
     x = x.to(torch.promote_types(dtype, torch.float32))
     mean = x.mean(-1, keepdim=True)
@@ -324,13 +335,23 @@ class _ResMLP(nn.Module):
         return x
 
 
-class APNovoDenoiser(nn.Module):
-    """``Denoiser`` of upstream: ``forward(DenoiserInput) -> DenoiserOutput``."""
+class APNovoDenoiser(BackendModule):
+    """``Denoiser`` of upstream: ``forward(DenoiserInput) -> DenoiserOutput``.
 
-    def __init__(self, cfg: APNovoConfig | None = None) -> None:
+    Backends: ``pytorch`` (the reference: the generic network, or after :meth:`prepare` the fused-weight math in plain torch ops) and ``cuda``
+    (after :meth:`prepare`: the fused weights with the engine's step kernels, ``kernels/apnovo_step``, for the modulation, SwiGLU and attention of each
+    block; the GEMMs are cuBLAS / cuBLASLt calls). Neither compiles anything in-process."""
+
+    # history: docs/version_history/modules.apnovo.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backends = ("pytorch", "cuda")
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+
+    def __init__(self, cfg: APNovoConfig | None = None, *, backend: str = "pytorch") -> None:
         super().__init__()
         cfg = cfg or APNovoConfig()
         self.cfg = cfg
+        self.set_backend(backend)
         c, p, s = cfg.channel, cfg.pair_channel, cfg.seq_channel
         rel = 2 * cfg.max_relative_idx + 2
         # ConditioningEmbedding
@@ -351,6 +372,7 @@ class APNovoDenoiser(nn.Module):
         self.coords_unc, self.seq_unc = Dense(512, 1), Dense(512, 1)
         lower = torch.linspace(0.2, 1.5, 15, dtype=torch.float64).float() ** 2
         self._fast = None
+        self._engine = None
         self.register_buffer("dgram_edges", torch.cat([lower, lower.new_tensor([1e8])]), persistent=False)
         self.register_buffer("hyb_range", torch.arange(3), persistent=False)
         self.register_buffer("fourier_w", torch.tensor(cfg.fourier_weight or [0.0] * 256), persistent=False)
@@ -377,7 +399,9 @@ class APNovoDenoiser(nn.Module):
         emb = (t_seq[:, None] * 1000) * torch.exp(-e * torch.arange(half, device=t_seq.device, dtype=t_seq.dtype))
         return torch.cat([four, torch.cos(emb), torch.sin(emb)], dim=-1)
 
-    def _embed(self, x: DenoiserInput):
+    def _embed(self, x: DenoiserInput, engine: bool = False):
+        """The conditioning embeddings. ``engine``: the two pair streams are not built; ``pair_cond`` / ``upair`` are then the inputs of the engine kernel that builds them
+        and their attention logits in one launch (``(centre of the noised coordinates, centre of the self-conditioning, sequence mask, residue index, chain)``)."""
         cfg = self.cfg
         sd = cfg.sigma_data
         B, L = x.aatype.shape
@@ -392,9 +416,12 @@ class APNovoDenoiser(nn.Module):
         pair_mask = seq_mask[:, :, None] * seq_mask[:, None, :]
 
         # ConditioningEmbedding
-        rel = torch.cat([self._relative(x.residue_index, x.chain_index, dt), _masked_dgram(coords, mask, self.dgram_edges), _masked_dgram(self_cond / sd, mask, self.dgram_edges)], dim=-1)
-        rel = rel * pair_mask[..., None]
-        pair_cond = self.pair_mlp(self.pair_in(self.pair_ln(rel)))
+        if engine:
+            pair_cond = (_residue_centre(coords, mask)[0], _residue_centre(self_cond / sd, mask)[0], seq_mask, x.residue_index, x.chain_index)
+        else:
+            rel = torch.cat([self._relative(x.residue_index, x.chain_index, dt), _masked_dgram(coords, mask, self.dgram_edges), _masked_dgram(self_cond / sd, mask, self.dgram_edges)], dim=-1)
+            rel = rel * pair_mask[..., None]
+            pair_cond = self.pair_mlp(self.pair_in(self.pair_ln(rel)))
         sc_aatype = x.self_cond_aatype if x.self_cond_aatype is not None else torch.zeros(B, L, NUM_TOKENS, device=mask.device, dtype=dt)
         crop_1h = F.one_hot(x.crop_cond_aatype, NUM_TOKENS).to(dt) * x.fixed_seq_mask.to(dt)[..., None]
         f1d = torch.cat(
@@ -427,13 +454,16 @@ class APNovoDenoiser(nn.Module):
         uf1d = torch.cat([um, u1h, _centred_flat(upos, um)], dim=-1)
         useq = (um.sum(-1) > 0).to(dt)
         usingle = self.u_single_mlp(self.u_f1d_in(self.u_f1d_ln(uf1d))) * useq[..., None]
-        same = x.unindexed_chain[:, :, None] == x.unindexed_chain[:, None, :]
-        off = x.unindexed_res_id[:, :, None] - x.unindexed_res_id[:, None, :]
-        neigh = ((off[..., None] + 1) == self.hyb_range).to(dt)  # one_hot(offset + 1, 3): offsets outside {-1, 0, 1} are all zeros
-        neigh = neigh * same[..., None]
-        upair_mask = useq[:, :, None] * useq[:, None, :]
-        urel = torch.cat([neigh, _masked_dgram(upos, um, self.dgram_edges)], dim=-1) * upair_mask[..., None]
-        upair = self.u_pair_mlp(self.u_pair_in(self.u_pair_ln(urel))) * upair_mask[..., None]
+        if engine:
+            upair = (_residue_centre(upos, um)[0], None, useq, x.unindexed_res_id, x.unindexed_chain)
+        else:
+            same = x.unindexed_chain[:, :, None] == x.unindexed_chain[:, None, :]
+            off = x.unindexed_res_id[:, :, None] - x.unindexed_res_id[:, None, :]
+            neigh = ((off[..., None] + 1) == self.hyb_range).to(dt)  # one_hot(offset + 1, 3): offsets outside {-1, 0, 1} are all zeros
+            neigh = neigh * same[..., None]
+            upair_mask = useq[:, :, None] * useq[:, None, :]
+            urel = torch.cat([neigh, _masked_dgram(upos, um, self.dgram_edges)], dim=-1) * upair_mask[..., None]
+            upair = self.u_pair_mlp(self.u_pair_in(self.u_pair_ln(urel))) * upair_mask[..., None]
         keys = self.keys_proj(torch.cat([upos.flatten(2), uf1d], dim=-1)) * useq[..., None]
 
         return act, keys, single, usingle, pair_cond, upair, x.sequence_mask.to(dt), useq, coords, mask, noise
@@ -450,7 +480,7 @@ class APNovoDenoiser(nn.Module):
         return denoised, logits, motif, self.coords_unc(noise), self.seq_unc(noise)
 
     # -- forward -------------------------------------------------------------------------------------------------------------------------
-    def forward(self, x: DenoiserInput) -> DenoiserOutput:
+    def _forward_pytorch(self, x: DenoiserInput) -> DenoiserOutput:
         if self._fast is not None:
             return self._forward_fast(x)
         act, keys, single, usingle, pair_cond, upair, qmask, useq, coords, mask, noise = self._embed(x)
@@ -459,9 +489,12 @@ class APNovoDenoiser(nn.Module):
 
     # -- prepared path: folded / fused weights, one SDPA per attention, TF32 only where upstream's default precision applies ------------------
     @torch.no_grad()
-    def prepare(self, *, compile: bool = True) -> APNovoDenoiser:
-        """Build the fused inference weights and (``compile``) the three compiled regions. Leaves the parameters untouched, so the generic path
-        (:meth:`forward` before ``prepare``, used for the fp64 reference) stays available on another instance."""
+    def prepare(self, *, compile: bool = False, backend: str | None = None) -> APNovoDenoiser:
+        """Build the fused inference weights (``backend``: select it too). ``compile`` (``torch.compile`` of the regions, Inductor-Triton) is an
+        experiment on the ``pytorch`` backend only, never the production path. Leaves the parameters untouched, so the generic path (:meth:`forward`
+        before ``prepare``, used for the fp64 reference) stays available on another instance."""
+        if backend is not None:
+            self.set_backend(backend)
         cfg = self.cfg
         for module in self.modules():
             if isinstance(module, Dense):
@@ -486,6 +519,7 @@ class APNovoDenoiser(nn.Module):
             body = torch.compile(body, fullgraph=True, dynamic=False)
             head = torch.compile(head, fullgraph=True, dynamic=False)
         self._fast = (embed, pre, body, head, shared, blocks)
+        self._engine = self._build_engine()
         return self
 
     def _embed_fast(self, x: DenoiserInput):
@@ -504,6 +538,50 @@ class APNovoDenoiser(nn.Module):
         cb = torch.where(useq > 0, 0.0, low).to(dt)[:, None, None, :].expand(-1, heads, length, k).contiguous()
         return act, keys, _ln(single, None, None), _ln(usingle, None, None), pl, kl, cb, coords, mask, noise
 
+    def _build_engine(self) -> tuple:
+        """What the cuda backend's embedding needs besides the fused block weights: the packed parameters of the two pair streams (``kernels/apnovo_step``
+        ``pair_logits``) and the adaptive-LayerNorm conditioning weights of both, split into scale / bias GEMMs."""
+        tr, cfg = self.transformer, self.cfg
+        edges = self.dgram_edges.float()
+
+        def pack(ln: LN, dense: Dense, mlp: _ResMLP, logits: Dense) -> Tensor:
+            w, b = dense.weights.float(), dense.bias.float()
+            table = ln.scale.float()[:, None] * w
+            parts = [table.reshape(-1), table.sum(0), ln.bias.float() @ w + b]
+            for n, u, d in zip(mlp.norms, mlp.up, mlp.down, strict=True):
+                parts += [n.scale.float(), n.bias.float(), u.weights.float().reshape(-1), u.bias.float(), d.weights.float().reshape(-1), d.bias.float()]
+            parts += [logits.weights.float().reshape(-1), logits.bias.float(), edges[:-1], edges[1:]]
+            return torch.cat(parts).contiguous()
+
+        def split(ada: AdaLN) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+            w, b = _fold_ada(ada)  # [cond, 2c], [2c]
+            c = cfg.pair_channel
+            return w[:, :c].t().contiguous(), b[:c].contiguous(), w[:, c:].t().contiguous(), b[c:].contiguous()
+
+        return (
+            pack(self.pair_ln, self.pair_in, self.pair_mlp, tr.pair_logits_projection),
+            pack(self.u_pair_ln, self.u_pair_in, self.u_pair_mlp, tr.keys_pair_logits_projection),
+            split(tr.pair_input_layer_norm),
+            split(tr.keys_pair_input_layer_norm),
+        )
+
+    def _embed_engine(self, x: DenoiserInput):
+        """:meth:`_embed_fast` with the two pair streams and their attention logits built by one engine kernel each."""
+        from foldjet_engine.kernels import apnovo_step as K
+
+        act, keys, single, usingle, pair, upair, qmask, useq, coords, mask, noise = self._embed(x, engine=True)
+        p_pair, p_upair, (qsw, qsb, qbw, qbb), (ksw, ksb, kbw, kbb) = self._engine
+        qhat, khat = _ln(single, None, None), _ln(usingle, None, None)
+        c1, c2, seq_mask, res, chain = pair
+        uc, _, _, ures, uchain = upair
+        m = self.cfg.max_relative_idx
+        pl = K.pair_logits(0, res, chain, c1.contiguous(), c2.contiguous(), seq_mask, qmask, p_pair, F.linear(qhat, qsw, qsb), F.linear(qhat, qbw, qbb), m)
+        kl = K.pair_logits(1, ures, uchain, uc.contiguous(), uc.contiguous(), useq, useq, p_upair, F.linear(khat, ksw, ksb), F.linear(khat, kbw, kbb), m)
+        low = torch.finfo(torch.bfloat16).min
+        heads, length, k = self.cfg.heads, act.shape[1], keys.shape[1]
+        cb = torch.where(useq > 0, 0.0, low).to(torch.bfloat16)[:, None, None, :].expand(-1, heads, length, k)  # stride 0 over heads and rows: no copy
+        return act, keys, qhat, khat, pl, kl, cb, coords, mask, noise
+
     def _forward_fast(self, x: DenoiserInput) -> DenoiserOutput:
         with _blas(self.cfg.cublaslt):
             return self._forward_fast_blas(x)
@@ -520,6 +598,87 @@ class APNovoDenoiser(nn.Module):
                 act = body(act, mq[b], kv[b], pl, cb, w, scale)
         with _tf32(False):
             return DenoiserOutput(*head(act, coords, mask, noise))
+
+    # -- cuda backend -----------------------------------------------------------------------------------------------------------------------
+    def _supports_cuda(self, x: DenoiserInput) -> str | None:
+        cfg = self.cfg
+        if self._fast is None:
+            return "prepare() has not built the fused weights"
+        if not x.atom_positions.is_cuda or x.atom_positions.dtype != torch.float32:
+            return "CUDA fp32 inputs only"
+        if torch.cuda.get_device_capability(x.atom_positions.device)[0] not in (8, 9, 10):
+            return "the step kernels are built for sm80 / sm90 / sm100"
+        if not cfg.use_bf16 or cfg.attn_dim != 32 or cfg.channel != 512 or cfg.seq_channel % 4:
+            return "bf16 attention with head dim 32 and channel 512 only"
+        return None
+
+    def _forward_cuda(self, x: DenoiserInput) -> DenoiserOutput:
+        previous, _ENGINE_LN[0] = _ENGINE_LN[0], True
+        try:
+            with _blas(self.cfg.cublaslt):
+                return self._run_cuda(x)
+        finally:
+            _ENGINE_LN[0] = previous
+
+    def _run_cuda(self, x: DenoiserInput) -> DenoiserOutput:
+        _, pre, _, head, shared, blocks = self._fast
+        cfg = self.cfg
+        with _tf32(False):
+            act, keys, qhat, khat, pl, kl, cb, coords, mask, noise = self._embed_engine(x)
+        B, L, C = act.shape
+        scale = cfg.attn_dim**-0.5
+        act2d = act.reshape(B * L, C).contiguous()
+        delta = None
+        with _tf32(cfg.tf32):
+            mq, kv = pre(qhat, khat, keys, kl, shared, scale, pl.dtype)
+            for b, w in enumerate(blocks):
+                delta = _cuda_block(act2d, delta, mq[b], kv[b], pl, cb, w, scale, (B, L, cfg.heads, cfg.attn_dim))
+        if delta is not None:
+            act2d.add_(delta)
+        with _tf32(False):
+            return DenoiserOutput(*head(act2d.view(B, L, C), coords, mask, noise))
+
+
+#: more rows (B x L) than this: the attention runs on cuDNN's flash SDPA with the engine's layout and gate kernels around it; below it, the engine's
+#: one-launch attention (a few rows leave the flash kernel's tiles mostly empty)
+_ENGINE_ATTN_MAX_ROWS = 512
+
+
+def _attend_self(p: Tensor, pl: Tensor, scale: float) -> Tensor:
+    """``p [B, L, 4, H, D]`` (q, k, v, gate) -> the gated attention ``[B, L, H * D]``."""
+    from foldjet_engine.kernels import apnovo_step as K
+
+    if p.shape[0] * p.shape[1] <= _ENGINE_ATTN_MAX_ROWS:
+        return K.attn_self(p, pl, scale)
+    q, k, v = K.split_heads(p, 3).unbind(0)
+    return K.gate_merge(F.scaled_dot_product_attention(q, k, v, attn_mask=pl, scale=scale).contiguous(), p, 3)
+
+
+def _attend_cross(p: Tensor, kv: Tensor, cb: Tensor, scale: float) -> Tensor:
+    """``p [B, L, 2, H, D]`` (q, gate), ``kv [2, B, H, K, D]`` -> ``[B, L, H * D]``."""
+    from foldjet_engine.kernels import apnovo_step as K
+
+    if p.shape[0] * p.shape[1] <= _ENGINE_ATTN_MAX_ROWS:
+        return K.attn_cross(p, kv, cb, scale)
+    q = K.split_heads(p, 1)[0]
+    return K.gate_merge(F.scaled_dot_product_attention(q, kv[0], kv[1], attn_mask=cb, scale=scale).contiguous(), p, 1)
+
+
+def _cuda_block(act2d: Tensor, delta: Tensor | None, mq: Tensor, kv: Tensor, pl: Tensor, cb: Tensor, w, scale: float, shape: tuple[int, int, int]):
+    """One block on the engine kernels: ``act2d [R, C]`` is updated in place (the previous block's transition output ``delta`` is added by the first
+    modulation kernel); returns this block's transition output, which the next block (or the head) adds. Same math as :func:`_fast_block`."""
+    from foldjet_engine.kernels import apnovo_step as K
+
+    s0w, s0b, s0o, s0ob, cqw, cqb, co, cob, t1w, t1b, t2w, t2b = w
+    B, L, heads, dim = shape
+    h = K.mod_ln(act2d, delta, mq, 0)
+    p = F.linear(h, s0w, s0b).view(B, L, 4, heads, dim)
+    d = F.linear(_attend_self(p, pl, scale).view(B * L, heads * dim), s0o, s0ob)
+    h = K.mod_ln(act2d, d, mq, 1024)
+    p = F.linear(h, cqw, cqb).view(B, L, 2, heads, dim)
+    d = F.linear(_attend_cross(p, kv, cb, scale).view(B * L, heads * dim), co, cob)
+    h = K.mod_ln(act2d, d, mq, 2048)
+    return F.linear(K.swiglu(F.linear(h, t1w, t1b)), t2w, t2b)
 
 
 def flax_names(model: APNovoDenoiser) -> dict[str, str]:

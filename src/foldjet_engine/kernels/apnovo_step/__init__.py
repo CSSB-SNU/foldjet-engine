@@ -1,0 +1,74 @@
+"""The AlphaProtein-Novo denoiser's per-block kernels (``step.cu``): modulation (add + LayerNorm + sigmoid gate), SwiGLU, and the gated bf16
+self- / cross-attention with a pair-logit bias. They replace what Inductor generated for the block (and cuDNN's SDPA plus its head-major copies);
+the GEMMs stay cuBLAS / cuBLASLt calls of the module."""
+
+from __future__ import annotations
+
+import functools
+from pathlib import Path
+
+import torch
+
+#: warps (rows) per block of the modulation launch
+WARPS = 1
+HEAD_DIM = 32
+
+
+@functools.lru_cache(maxsize=1)
+def _ext():
+    from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="apnovo_step_v1",
+        sources=[str(Path(__file__).with_name("step.cu"))],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cflags=["-O3", "-std=c++17"],
+        verbose=False,
+    )
+
+
+def mod_ln(act: torch.Tensor, delta: torch.Tensor | None, m: torch.Tensor, off: int) -> torch.Tensor:
+    """``act += delta`` in place (fp32 ``[R, C]``; skipped for ``None``), then ``sigmoid(m[:, off:off+C]) * LN(act) + m[:, off+C:off+2C]``."""
+    return _ext().mod_ln(act, act.new_empty(0) if delta is None else delta, m, off, WARPS)
+
+
+def ln_rows(x: torch.Tensor, scale: torch.Tensor | None, bias: torch.Tensor | None) -> torch.Tensor:
+    """Row LayerNorm of a contiguous fp32 tensor with upstream's fast variance (``E[x^2] - E[x]^2``), optional affine."""
+    empty = x.new_empty(0)
+    return _ext().ln_rows(x, empty if scale is None else scale, empty if bias is None else bias)
+
+
+def swiglu(t: torch.Tensor) -> torch.Tensor:
+    return _ext().swiglu(t)
+
+
+def attn_self(p: torch.Tensor, bias: torch.Tensor, scale: float) -> torch.Tensor:
+    return _ext().attn_self(p, bias, scale)
+
+
+def attn_cross(p: torch.Tensor, kv: torch.Tensor, bias: torch.Tensor, scale: float) -> torch.Tensor:
+    return _ext().attn_cross(p, kv, bias, scale)
+
+
+def pair_logits(mode: int, res, chain, c1, c2, pm, km, params, sc, bi, max_rel: int) -> torch.Tensor:
+    """The conditioning pair stream of one design batch and its per-head attention logits (bf16 ``[B, 8, L, L]``, keys with ``km <= 0`` at the lowest
+    bf16): ``mode`` 0 the token pair (``params`` = :func:`pack_pair` of the pair stream), 1 the unindexed motif rows' pair."""
+    return _ext().pair_logits(mode, res, chain, c1, c2, pm, km, params, sc, bi, max_rel)
+
+
+def split_heads(p: torch.Tensor, n_out: int) -> torch.Tensor:
+    """``[n_out, B, H, L, 32]`` bf16 from the projections ``p [B, L, N, H, 32]`` (the SDPA route of many rows)."""
+    return _ext().split_heads(p, n_out)
+
+
+def gate_merge(o: torch.Tensor, p: torch.Tensor, gate: int) -> torch.Tensor:
+    """``o [B, H, L, 32]`` times ``sigmoid(p[:, :, gate])``, as ``[B, L, H * 32]`` fp32."""
+    return _ext().gate_merge(o, p, gate)
+
+
+def prebuild(target):
+    """The build of the denoiser step kernels (kernels/_prebuild.py, family ``apnovo_step``): one multi-arch extension (sm80 / sm90 / sm100); the model
+    has no requirements row, so the list is fixed, as for ``esm_if1_step``."""
+    if target.arch in ("sm80", "sm90", "sm100"):
+        yield _ext
