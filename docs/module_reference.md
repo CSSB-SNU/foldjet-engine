@@ -729,7 +729,7 @@ Forward: Forward pass.
 
 ## ESMIF1
 
-Backends: `pytorch`. Version: 1.
+Backends: `pytorch`. Version: 2.
 
 ```python
 ESMIF1(config: ESMIF1Config | None = None)

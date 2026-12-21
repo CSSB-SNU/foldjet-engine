@@ -397,7 +397,7 @@ class ESMIF1(BackendModule):
     """The released inverse-folding model: ``forward(coords, padding_mask, confidence, tokens)`` returns teacher-forced logits ``[B, L, vocab]``."""
 
     # history: docs/version_history/modules.esm_if1.md
-    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch",)
 

@@ -120,3 +120,24 @@ def test_segment_mean_matches_the_incidence_gemm_and_float64(batch, nodes, k, wi
     err_old = float((old.double() - ref).pow(2).mean().sqrt())
     assert err_new <= 1.1 * err_old + 1e-7, (err_new, err_old)
     assert torch.equal(out, ops.segment_mean(merged, dest, weight, nodes))
+
+
+def test_gvp_vector_projection_as_one_gemm_is_not_less_accurate_than_the_broadcast_batched_one():
+    from foldjet_engine.modules.esm_if1 import gvp
+
+    torch.manual_seed(3)
+    layer = gvp.GVP((40, 513), (24, 16)).cuda().eval()
+    s = torch.randn(1, 20, 6, 40, device="cuda")
+    v = torch.randn(1, 20, 6, 513, 3, device="cuda")
+    ref_layer = copy.deepcopy(layer).double()
+    with torch.no_grad():
+        ref = ref_layer((s.double(), v.double()))
+        errs = {}
+        for fold in (False, True):
+            gvp.FOLD_VECTOR_ROWS = fold
+            try:
+                out = layer((s, v))
+            finally:
+                gvp.FOLD_VECTOR_ROWS = True
+            errs[fold] = max(float((a.double() - b).pow(2).mean().sqrt()) for a, b in zip(out, ref))
+    assert errs[True] <= 1.1 * errs[False] + 1e-7, errs

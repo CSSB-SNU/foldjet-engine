@@ -6,6 +6,9 @@ Each entry: `- **N** (date): text`.
 
 ### version
 
+- **2** (2026-12-22): `ESMIF1` (the encoder, both backends): the vector projection of every GVP is one GEMM over all rows (`gvp.FOLD_VECTOR_ROWS`); torch handled `nn.Linear` on the
+  transposed 5-D view of the edge vectors as a batched GEMM with the weight broadcast to every edge (4.4 ms per call, four calls, 52 % of the encoder for a 256-residue backbone). Same
+  math, fp32 sums in another order (error against float64 not worse: `tests/gpu/test_esm_if1_fused_step.py`).
 - **1** (2026-12-21): ESM-IF1 (GVP-Transformer, `esm_if1_gvp4_t16_142M_UR50`) as engine modules with the released parameter names. `ESMIF1` is the
   teacher-forced model (`pytorch` only); `ESMIF1DecoderStep` is the single-position decoding step of its decoder as a `BackendModule` (backends
   `pytorch`, `cuda`). Neither class has a requirements row (not judged modules); the step is checked against the `pytorch` backend by `tests/gpu/test_esm_if1_fused_step.py`.
