@@ -113,7 +113,62 @@ def dense(x: Tensor, w: Tensor, bias: Tensor | None) -> Tensor:
     return _Dense.apply(x, w, bias)
 
 
+class _Attention(torch.autograd.Function):
+    """Training attention (``attn_fwd`` / ``attn_bwd`` of ``train.cu``): ``softmax(scale * q.k + bias, keys masked) @ v`` in fp32 on the CUDA cores, the
+    probabilities recomputed in the backward (only the row log-sum-exp is saved)."""
+
+    @staticmethod
+    def forward(ctx, q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float):
+        o, lse = _ext().attn_fwd(q, k, v, bias, mask, scale)
+        ctx.save_for_backward(q, k, v, bias, mask, o, lse)
+        ctx.scale = scale
+        return o
+
+    @staticmethod
+    def backward(ctx, dout):
+        q, k, v, bias, mask, o, lse = ctx.saved_tensors
+        dq, dk, dv, db = _ext().attn_bwd(q, k, v, bias, mask, o, lse, dout.contiguous(), ctx.scale)
+        return dq, dk, dv, (db if bias is not None and ctx.needs_input_grad[3] else None), None, None
+
+
+def _dense(x: Tensor) -> bool:
+    """Whether ``x`` covers its storage exactly once (any permutation of the dimensions)."""
+    expected = 1
+    for size, stride in sorted(zip(x.shape, x.stride(), strict=True), key=lambda p: p[1]):
+        if size != 1 and stride != expected:
+            return False
+        expected *= size
+    return True
+
+
+def attention_supported(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None) -> bool:
+    """Whether the training attention kernel serves these operands: fp32 ``[B, T, H, 32]`` with (Lq, Lk) = (128, 128) and a bias, (32, 32) and a bias, or
+    (128, 32) without."""
+    if q.shape[-1] != 32 or (bias is not None) != (q.shape[1] == k.shape[1]) or (q.shape[1], k.shape[1]) not in ((128, 128), (32, 32), (128, 32)):
+        return False
+    for x in (q, k, v):
+        if x.stride(-1) != 1 or x.stride(0) % 4 or x.stride(1) % 4 or x.stride(2) % 4 or x.data_ptr() % 16:
+            return False
+    return bias is None or _dense(bias)
+
+
+def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float) -> Tensor:
+    """``[B, Lq, H, 32]`` attention output (see :func:`attention_supported`); ``mask [B, Lk]`` (valid where > 0)."""
+    return _Attention.apply(q, k, v, bias, mask.to(torch.float32).contiguous(), scale)
+
+
 def prebuild(target):
     """The build of the training kernels (kernels/_prebuild.py, family ``apnovo_train``): one multi-arch extension; fixed list (``_prebuild.FIXED_LISTS``)."""
     if target.arch in ("sm80", "sm90", "sm100"):
         yield _ext
+
+
+def optimizer_tail(
+    params: list[Tensor], grads: list[Tensor], exp_avg: list[Tensor], exp_avg_sq: list[Tensor], ema: list[Tensor],
+    step: Tensor, lr: Tensor, ema_w: Tensor, *, clip: float, betas: tuple[float, float], eps: float, weight_decay: float,
+) -> Tensor:
+    """Global gradient norm, clipping, the AdamW update and the EMA update (``ema += ema_w * (param - ema)``) in one pass over the parameters; the
+    gradients are clipped in registers, not rewritten. ``step`` is the step counter, already incremented, of a representative parameter. Returns the
+    norm (0-d). fp32 contiguous CUDA tensors, the bias-corrected AdamW of ``torch.optim.AdamW`` (decoupled decay, no amsgrad)."""
+    out = _ext().opt_tail(params, grads, exp_avg, exp_avg_sq, ema, step, lr, ema_w, clip, betas[0], betas[1], eps, weight_decay)
+    return out[0]

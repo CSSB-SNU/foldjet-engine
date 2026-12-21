@@ -36,7 +36,7 @@ attention, token / bias-only / local DiT, OPM and PWA training, APB; A100: the `
 | `esm3_trunk` | RotaryQK, SwiGLUGate, GeometricAttentionCore, QKNormRotary, AddLayerNorm (sm80 / sm90 / sm100; two extensions) | — |
 | `esm_if1_step` | ESMIF1DecoderStep: the add + LayerNorm + cast, the cache-write + one-query attention and the cross-attention of the decoding step, and the segmented-sum aggregation of the GVP encoder (sm80 / sm90 / sm100) | — |
 | `apnovo_step` | APNovoDenoiser: modulation, SwiGLU, gated self- / cross-attention, pair streams and their logits (sm80 / sm90 / sm100) | — |
-| `apnovo_train` | APNovoDenoiser training ops (autograd): folded adaptive-LayerNorm modulation forward + backward, Dense with a column-sum bias gradient (sm80 / sm90 / sm100) | — |
+| `apnovo_train` | APNovoDenoiser training ops (autograd): folded adaptive-LayerNorm modulation forward + backward, Dense with a column-sum bias gradient, attention forward + backward (head dim 32, Lq, Lk in {128, 32}), optimiser tail (grad norm, clip, AdamW, EMA in one pass) (sm80 / sm90 / sm100) | — |
 | `ieee_f32` | the IEEE-fp32 GEMM and fp32 Transition (A100; the RTX 5090 builds the same sources) | — |
 | `bias_only_attention`, `tm1`, `tm2` | no requirements_kernel.csv rows name their kernels (helpers of other families at most) | — |
 

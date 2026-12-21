@@ -39,6 +39,12 @@ Each entry: `- **N** (date): text`.
   8.17e-4 / 8.29e-4 / 8.39e-4 (CUDA-core kernel 8.10e-4 / 8.28e-4 / 8.44e-4), max 7.76e-3 / 5.38e-3 / 6.01e-3 (6.79e-3 / 5.63e-3 / 6.40e-3), logits likewise; the
   `pytorch` backend 8.16e-4 / 8.26e-4 / 8.50e-4. `tests/gpu/test_apnovo_step.py`: every launch shape against a float64 attention at L = 64 .. 512, and the
   denoiser with both kernels inside a captured graph. cuda-only change: `backend_versions` 1 -> 2, `version` unchanged.
+- **3** (2026-12-22): the unindexed-motif side of the forward (its embedding, the 8-head pair logits of the motif rows and the keys / values of the cross-attention of
+  every block) does not depend on the noised state, so it is built once per batch of designs (`APNovoDenoiser.bind_static`, called by FoldJet's `Run`) and the 1000
+  steps only run the query side; the first graph step is bound to the cache by the identity and `_version` of the motif tensors (anything else recomputes). Outputs
+  bit-identical (coordinates and logits max |diff| 0 at L = 256 and 512, `tools/design_measure/apnovo_static_equiv.py`). Same-process alternating A/B (B = 2, 7
+  warm repetitions): L = 256 3.449 -> 3.279 ms/step (1.052x), L = 512 5.589 -> 5.365 (1.042x); B = 1 whole sampler (1000 steps, real weights): L = 256 2.811 -> 2.711 s,
+  L = 384 3.28 -> 2.98, L = 512 3.69 -> 3.43. cuda-only change: `backend_versions` 2 -> 3, `version` unchanged.
 
 ### Training path (no version bump)
 
@@ -60,3 +66,16 @@ Each entry: `- **N** (date): text`.
   the full experimental set is the commit before the removal): residual add fused into the next adaptive LayerNorm 1.004x, gated head merge + SwiGLU
   forward / backward kernels 1.041x together, fresh gradient tensors instead of zeroed accumulation buffers (trainer) 1.026x.
   Gradients against the float64 network (`apnovo_train_equiv.py`, 32 blocks, B = 2): rms 3.96e-4, max 1.85e-3 (the same rows without the ops: 3.95e-4 / 1.85e-3).
+- (2026-12-22): training path, four more changes, all autograd-on fp32 CUDA (`_TRAIN_FUSE`, `training_forward`; `no_grad` calls of the sampler never reach them, so no
+  inference result changes). Same-process alternating A/B of the captured training step (B = 16, L = 128, K = 32, 32 blocks, random-initialised, H100, 7 rounds,
+  medians; `tools/design_measure/apnovo_train_bench.py`), each on top of the previous: accumulated zero-filled gradients -> autograd's own gradient tensors 62.6 ->
+  58.9 ms (1.064x); clip + AdamW + EMA as one pass over the parameters (`opt_tail`: deterministic two-stage norm, pointer arguments, graph-capture safe; the torch
+  path was a norm, a scale, the fused AdamW and three foreach passes) 58.9 -> 56.2 ms together with the gradients above (1.116x of 62.6; 1.079x alone); the q / k / v /
+  gate projections of one activation as ONE GEMM (`_Attn._project_fused`: concatenated weights, split gradients; the per-layer GEMMs filled half the SMs) 56.1 -> 51.1
+  ms (1.098x); the attention forward + backward kernels (`attn_t_fwd_k` / `attn_t_bwd_k` in `train.cu`: one CTA per batch x head, the whole logit tile in shared memory,
+  fp32 on the CUDA cores, the row log-sum-exp saved, the bias gradient written with the bias' strides; the pair logits made head-major once per forward) 52.3 -> 48.2
+  ms (1.085x; per 32 blocks forward + backward 7.6 -> 3.5 ms; error against float64 3e-7 instead of 4e-4); the no-grad self-conditioning pass on the same training kernels
+  (`training_forward`) 48.2 -> 45.4 ms (1.062x). Whole: 62.6 -> 45.4 ms (1.38x). Measured and NOT kept: torch SDPA (mem-efficient) for the training attention 1.016x,
+  `preferred_blas_library("cublaslt")` for the training GEMMs 0.97x. Gradients against the float64 network (`apnovo_train_equiv.py`, 32 blocks, B = 2): rms 4.112e-4 /
+  3.935e-4 (with self-conditioning), max 1.855e-3 / 1.854e-3 (the same rows with the fused ops off: 4.123e-4 / 3.954e-4, 1.854e-3); `tests/gpu/test_apnovo_train.py`
+  covers the attention (permuted and head-major bias, strided projection views, a batch item without a valid key) and the optimiser tail against torch.

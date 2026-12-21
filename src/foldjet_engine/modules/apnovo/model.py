@@ -122,16 +122,28 @@ _ENGINE_LN = [False]
 #: With autograd on (training), the row LayerNorm is ``F.layer_norm``; False: the explicit formula (the A/B of ``tools/design_measure/apnovo_train_bench.py``).
 _TORCH_LN_GRAD = [True]
 
-
 #: Training-path fusions (autograd on, fp32 CUDA; ``kernels/apnovo_step/train_ops``), one switch each (the A/B of ``tools/design_measure/apnovo_train_ab.py``):
 #: ``dense`` bias gradient by the column-sum kernel and a contiguous weight gradient, ``ada`` the adaptive LayerNorm modulation (the conditioning LayerNorm
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
-_TRAIN_FUSE = {"dense": True, "ada": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True}
+#: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
+_TRAIN_FORWARD = [False]
+
+
+@contextlib.contextmanager
+def training_forward(on: bool = True):
+    """The training-path ops (fused modulation, attention, projections, F.layer_norm) also under ``torch.no_grad`` inside the block."""
+    previous = _TRAIN_FORWARD[0]
+    _TRAIN_FORWARD[0] = on
+    try:
+        yield
+    finally:
+        _TRAIN_FORWARD[0] = previous
 
 
 def _fused(name: str, *tensors: Tensor) -> bool:
     """Whether the training op ``name`` serves these tensors now (autograd on, fp32 CUDA, a card the build covers)."""
-    if not _TRAIN_FUSE[name] or not torch.is_grad_enabled():
+    if not _TRAIN_FUSE[name] or not (torch.is_grad_enabled() or _TRAIN_FORWARD[0]):
         return False
     from foldjet_engine.kernels.apnovo_step import train_ops
 
@@ -151,7 +163,7 @@ def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5)
         from foldjet_engine.kernels import apnovo_step
 
         return apnovo_step.ln_rows(x, scale, bias)
-    if _TORCH_LN_GRAD[0] and torch.is_grad_enabled() and x.dtype == torch.float32 and eps == 1e-5:
+    if _TORCH_LN_GRAD[0] and (torch.is_grad_enabled() or _TRAIN_FORWARD[0]) and x.dtype == torch.float32 and eps == 1e-5:
         # training: torch's fused layer norm (one forward and one backward kernel) instead of ~10 elementwise ops each way; the two-pass variance differs from
         # Flax's fast variance by rounding only. Never reached under no_grad, so no inference result changes.
         return F.layer_norm(x, (x.shape[-1],), scale, bias, eps)
@@ -270,6 +282,26 @@ class _Attn(nn.Module):
             qa = ka = self.input_layer_norm(act, cond, normed)
         return self.attend(qa, ka, mask, bias)
 
+    def _project_fused(self, qa: Tensor, ka: Tensor, B: int, Lq: int, Lk: int):
+        """Training: the projections that read the same activation as ONE GEMM (``[q | k | v | gate]`` of the modulated input for self-attention,
+        ``[q | gate]`` of the queries and ``[k | v]`` of the keys for cross-attention): fewer, larger GEMMs (the per-layer ones fill half the SMs). The
+        gradients flow to each layer's own parameters (concatenated weights, split gradients)."""
+        from foldjet_engine.kernels.apnovo_step import train_ops
+
+        h, d = self.cfg.heads, self.cfg.attn_dim
+        n = h * d
+        qp, kp, vp, gp = self.q_projection, self.k_projection, self.v_projection, self.gating_query
+        zero = qp.bias.new_zeros(n)
+        with _tf32(qp.tf32 and not qp.highest):
+            if not self.cross:
+                w = torch.cat([qp.weights, kp.weights, vp.weights, gp.weights], 1)
+                b = torch.cat([qp.bias, zero, zero, gp.bias])
+                q, k, v, gate = train_ops.dense(qa, w, b).split(n, dim=-1)
+                return q.reshape(B, Lq, h, d), k.reshape(B, Lk, h, d), v.reshape(B, Lk, h, d), gate.reshape(B, Lq, h, d)
+            q, gate = train_ops.dense(qa, torch.cat([qp.weights, gp.weights], 1), torch.cat([qp.bias, gp.bias])).split(n, dim=-1)
+            k, v = train_ops.dense(ka, torch.cat([kp.weights, vp.weights], 1), torch.cat([zero, zero])).split(n, dim=-1)
+        return q.reshape(B, Lq, h, d), k.reshape(B, Lk, h, d), v.reshape(B, Lk, h, d), gate.reshape(B, Lq, h, d)
+
     def attend(self, qa: Tensor, ka: Tensor, mask: Tensor, bias: Tensor | None) -> Tensor:
         """The attention from the modulated inputs ``qa`` (queries, gate) and ``ka`` (keys, values) to the output projection."""
         cfg = self.cfg
@@ -277,11 +309,16 @@ class _Attn(nn.Module):
         dt = torch.bfloat16 if cfg.use_bf16 else qa.dtype
         B, Lq = qa.shape[:2]
         Lk = ka.shape[1]
-        q = self.q_projection(qa.to(dt)).view(B, Lq, h, d)
-        k = self.k_projection(ka.to(dt)).view(B, Lk, h, d)
-        v = self.v_projection(ka.to(dt)).view(B, Lk, h, d)
+        if dt == torch.float32 and qa.dtype == dt and not self.q_projection.strict and _fused("qkvg", qa, self.q_projection.weights):
+            q, k, v, gate = self._project_fused(qa, ka, B, Lq, Lk)
+        else:
+            q = self.q_projection(qa.to(dt)).view(B, Lq, h, d)
+            k = self.k_projection(ka.to(dt)).view(B, Lk, h, d)
+            v = self.v_projection(ka.to(dt)).view(B, Lk, h, d)
+            gate = None
         avg = attention(q, k, v, bias, mask, d**-0.5, cfg.tf32).to(qa.dtype)
-        gate = self.gating_query(qa).view(B, Lq, h, d)
+        if gate is None:
+            gate = self.gating_query(qa).view(B, Lq, h, d)
         avg = avg * torch.sigmoid(gate)
         return self.output_projection(avg.reshape(B, Lq, h * d))
 
@@ -294,6 +331,11 @@ def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor
     """
     low = q.dtype
     wide = torch.promote_types(q.dtype, torch.float32)
+    if low == wide == torch.float32 and _fused("attn", q, k, v):
+        from foldjet_engine.kernels.apnovo_step import train_ops
+
+        if train_ops.attention_supported(q, k, v, bias):
+            return train_ops.attention(q, k, v, bias, mask, scale)  # training: forward + backward kernels, fp32 on the CUDA cores
     qf, kf, vf = q.to(wide).transpose(1, 2), k.to(wide).transpose(1, 2), v.to(wide).transpose(1, 2)
     with _tf32(tf32 and wide == torch.float32):
         logits = torch.matmul(qf, kf.transpose(-1, -2)) * scale
@@ -351,6 +393,9 @@ class Transformer(nn.Module):
         dt = torch.bfloat16 if self.cfg.use_bf16 else pa.dtype
         pl = self.pair_logits_projection(pa).permute(0, 3, 1, 2).to(dt)
         kl = self.keys_pair_logits_projection(ka).permute(0, 3, 1, 2).to(dt)
+        if _fused("attn", pl, kl) and pl.dtype == torch.float32:
+            # one copy to head-major for all blocks: the training attention kernel reads the logits [B, H, Lq, Lk] coalesced
+            pl, kl = pl.contiguous(), kl.contiguous()
         normed = False
         if qcond.ndim == 3 and kcond.ndim == 3 and _fused("ada", qcond, kcond) and _folded_ok(self.cfg):
             # the conditioning LayerNorm of every adaptive LayerNorm is the same normalisation of the same tensor: once here, its affine is folded into
@@ -401,6 +446,18 @@ class _ResMLP(nn.Module):
         return x
 
 
+@dataclass
+class _StaticKeys:
+    """The motif-rows side of the cuda forward, built once per batch of designs (:meth:`APNovoDenoiser.bind_static`)."""
+
+    sig: tuple  # the identity and version of the motif tensors it was built from
+    unindexed: tuple  # (usingle, upair inputs, useq, keys)
+    khat: Tensor
+    kl: Tensor  # the motif rows' attention logits
+    cb: Tensor  # the cross-attention key mask as a bias
+    kv: Tensor  # [NB, 2, B, H, K, D]: the keys / values of every block's cross-attention
+
+
 class APNovoDenoiser(BackendModule):
     """``Denoiser`` of upstream: ``forward(DenoiserInput) -> DenoiserOutput``.
 
@@ -411,7 +468,7 @@ class APNovoDenoiser(BackendModule):
     # history: docs/version_history/modules.apnovo.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
 
     def __init__(self, cfg: APNovoConfig | None = None, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -438,6 +495,7 @@ class APNovoDenoiser(BackendModule):
         self.coords_unc, self.seq_unc = Dense(512, 1), Dense(512, 1)
         lower = torch.linspace(0.2, 1.5, 15, dtype=torch.float64).float() ** 2
         self._fast = None
+        self._static: _StaticKeys | None = None
         self._engine = None
         self.register_buffer("dgram_edges", torch.cat([lower, lower.new_tensor([1e8])]), persistent=False)
         self.register_buffer("hyb_range", torch.arange(3), persistent=False)
@@ -478,7 +536,7 @@ class APNovoDenoiser(BackendModule):
         emb = (t_seq[:, None] * 1000) * torch.exp(-e * torch.arange(half, device=t_seq.device, dtype=t_seq.dtype))
         return torch.cat([four, torch.cos(emb), torch.sin(emb)], dim=-1)
 
-    def _embed(self, x: DenoiserInput, engine: bool = False):
+    def _embed(self, x: DenoiserInput, engine: bool = False, static: tuple | None = None):
         """The conditioning embeddings. ``engine``: the two pair streams are not built; ``pair_cond`` / ``upair`` are then the inputs of the engine kernel that builds them
         and their attention logits in one launch (``(centre of the noised coordinates, centre of the self-conditioning, sequence mask, residue index, chain)``)."""
         cfg = self.cfg
@@ -542,6 +600,14 @@ class APNovoDenoiser(BackendModule):
         act = torch.cat([coords.flatten(2), self_cond.flatten(2), crop.flatten(2), f1d], dim=-1)
         act = self.in_proj(act) + self.noise_proj(self.noise_ln2(noise))[:, None]
 
+        usingle, upair, useq, keys = static if static is not None else self._embed_unindexed(x, engine)
+
+        return act, keys, single, usingle, pair_cond, upair, x.sequence_mask.to(dt), useq, coords, mask, noise
+
+    def _embed_unindexed(self, x: DenoiserInput, engine: bool):
+        """The unindexed-motif part of the embedding: it depends on the motif rows only, never on the noised state, so it is the same at every step of a sample."""
+        sd = self.cfg.sigma_data
+        dt = x.atom_positions.dtype
         # UnindexedMotifConditioningEmbedding
         um = x.unindexed_atom_mask.to(dt)
         upos = x.unindexed_positions / sd
@@ -560,8 +626,7 @@ class APNovoDenoiser(BackendModule):
             urel = torch.cat([neigh, _masked_dgram(upos, um, self.dgram_edges)], dim=-1) * upair_mask[..., None]
             upair = self.u_pair_mlp(self.u_pair_in(self.u_pair_ln(urel))) * upair_mask[..., None]
         keys = self.keys_proj(torch.cat([upos.flatten(2), uf1d], dim=-1)) * useq[..., None]
-
-        return act, keys, single, usingle, pair_cond, upair, x.sequence_mask.to(dt), useq, coords, mask, noise
+        return usingle, upair, useq, keys
 
     def _head(self, act: Tensor, coords: Tensor, mask: Tensor, noise: Tensor) -> DenoiserOutput:
         sd = self.cfg.sigma_data
@@ -669,19 +734,23 @@ class APNovoDenoiser(BackendModule):
             split(tr.keys_pair_input_layer_norm),
         )
 
-    def _embed_engine(self, x: DenoiserInput):
-        """:meth:`_embed_fast` with the two pair streams and their attention logits built by one engine kernel each."""
+    def _embed_engine(self, x: DenoiserInput, st: _StaticKeys | None = None):
+        """:meth:`_embed_fast` with the two pair streams and their attention logits built by one engine kernel each. ``st``: the motif-rows side, built once
+        (:meth:`bind_static`); the per-step work is then the query side only."""
         from foldjet_engine.kernels import apnovo_step as K
 
-        act, keys, single, usingle, pair, upair, qmask, useq, coords, mask, noise = self._embed(x, engine=True)
+        act, keys, single, usingle, pair, upair, qmask, useq, coords, mask, noise = self._embed(x, engine=True, static=None if st is None else st.unindexed)
         p_pair, p_upair, (qsw, qsb, qbw, qbb), (ksw, ksb, kbw, kbb) = self._engine
-        qhat, khat = _ln(single, None, None), _ln(usingle, None, None)
+        qhat = _ln(single, None, None)
         c1, c2, seq_mask, res, chain = pair
-        uc, _, _, ures, uchain = upair
         m = self.cfg.max_relative_idx
         pl = K.pair_logits(
             0, res, chain, c1.contiguous(), c2.contiguous(), seq_mask, qmask, p_pair, F.linear(qhat, qsw, qsb), F.linear(qhat, qbw, qbb), m
         )
+        if st is not None:
+            return act, keys, qhat, st.khat, pl, st.kl, st.cb, coords, mask, noise
+        khat = _ln(usingle, None, None)
+        uc, _, _, ures, uchain = upair
         kl = K.pair_logits(
             1, ures, uchain, uc.contiguous(), uc.contiguous(), useq, useq, p_upair, F.linear(khat, ksw, ksb), F.linear(khat, kbw, kbb), m
         )
@@ -691,6 +760,49 @@ class APNovoDenoiser(BackendModule):
             torch.where(useq > 0, 0.0, low).to(torch.bfloat16)[:, None, None, :].expand(-1, heads, length, k)
         )  # stride 0 over heads and rows: no copy
         return act, keys, qhat, khat, pl, kl, cb, coords, mask, noise
+
+    @staticmethod
+    def _static_signature(x: DenoiserInput) -> tuple:
+        ts = (x.unindexed_positions, x.unindexed_atom_mask, x.unindexed_aatype, x.unindexed_aatype_mask, x.unindexed_res_id, x.unindexed_chain)
+        return tuple((t.data_ptr(), t._version, tuple(t.shape)) for t in ts)
+
+    @torch.no_grad()
+    def bind_static(self, x: DenoiserInput | None) -> None:
+        """Build, once, what depends on the unindexed-motif rows of ``x`` only (their embedding, pair logits and the keys / values of every block's
+        cross-attention) and serve it to every later forward whose motif tensors are the same objects with the same contents; ``None`` unbinds. The
+        sampler calls it once per batch of designs, so the 1000 steps do not recompute it. Cuda backend only."""
+        self._static = None
+        if x is None or self._supports_cuda(x) is not None:
+            return
+        previous, _ENGINE_LN[0] = _ENGINE_LN[0], True
+        try:
+            with _blas(self.cfg.cublaslt):
+                self._static = self._build_static(x)
+        finally:
+            _ENGINE_LN[0] = previous
+
+    def _build_static(self, x: DenoiserInput) -> _StaticKeys:
+        cfg = self.cfg
+        unindexed = self._embed_unindexed(x, True)
+        usingle, upair, useq, keys = unindexed
+        from foldjet_engine.kernels import apnovo_step as K
+
+        _, _, _, (ksw, ksb, kbw, kbb) = self._engine
+        _, p_upair, _, _ = self._engine
+        with _tf32(False):
+            khat = _ln(usingle, None, None)
+            uc, _, _, ures, uchain = upair
+            kl = K.pair_logits(
+                1, ures, uchain, uc.contiguous(), uc.contiguous(), useq, useq, p_upair, F.linear(khat, ksw, ksb), F.linear(khat, kbw, kbb), cfg.max_relative_idx
+            )
+            low = torch.finfo(torch.bfloat16).min
+            heads, k = cfg.heads, keys.shape[1]
+            length = x.aatype.shape[1]
+            cb = torch.where(useq > 0, 0.0, low).to(torch.bfloat16)[:, None, None, :].expand(-1, heads, length, k)
+        shared = self._fast[4]
+        with _tf32(cfg.tf32):
+            kv = _keys_all(keys, khat, kl, shared[2:], cfg.attn_dim**-0.5, kl.dtype, cfg.heads, cfg.attn_dim)
+        return _StaticKeys(self._static_signature(x), unindexed, khat, kl, cb, kv)
 
     def _forward_fast(self, x: DenoiserInput) -> DenoiserOutput:
         with _blas(self.cfg.cublaslt):
@@ -733,14 +845,18 @@ class APNovoDenoiser(BackendModule):
     def _run_cuda(self, x: DenoiserInput) -> DenoiserOutput:
         _, pre, _, head, shared, blocks = self._fast
         cfg = self.cfg
+        st = self._static if self._static is not None and self._static.sig == self._static_signature(x) else None
         with _tf32(False):
-            act, keys, qhat, khat, pl, kl, cb, coords, mask, noise = self._embed_engine(x)
+            act, keys, qhat, khat, pl, kl, cb, coords, mask, noise = self._embed_engine(x, st)
         B, L, C = act.shape
         scale = cfg.attn_dim**-0.5
         act2d = act.reshape(B * L, C).contiguous()
         delta = None
         with _tf32(cfg.tf32):
-            mq, kv = pre(qhat, khat, keys, kl, shared, scale, pl.dtype)
+            if st is None:
+                mq, kv = pre(qhat, khat, keys, kl, shared, scale, pl.dtype)
+            else:  # the motif rows' side was built once
+                mq, kv = torch.baddbmm(shared[1], qhat.reshape(1, B * L, qhat.shape[-1]).expand(shared[0].shape[0], -1, -1), shared[0]), st.kv
             for b, w in enumerate(blocks):
                 delta = _cuda_block(act2d, delta, mq[b], kv[b], pl, cb, w, scale, (B, L, cfg.heads, cfg.attn_dim))
         if delta is not None:
