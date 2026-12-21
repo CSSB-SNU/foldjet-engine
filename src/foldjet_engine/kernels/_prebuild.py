@@ -108,6 +108,8 @@ RECIPES: dict[str, str] = {
     "msa_attention": "foldjet_engine.kernels.msa_attention.cuda:prebuild",
     "esm_if1_step": "foldjet_engine.kernels.esm_if1_step:prebuild",
     "esm3_trunk": "foldjet_engine.kernels.esm3_trunk:prebuild",
+    "rfd4": "foldjet_engine.kernels.rfd4_prebuild:prebuild",
+    "stream_add": "foldjet_engine.kernels.stream_add.cuda:prebuild",
 }
 
 

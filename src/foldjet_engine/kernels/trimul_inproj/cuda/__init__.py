@@ -100,6 +100,20 @@ def prebuild(target, rows):
     if target.arch != "sm90":
         return
     yield from _h100(cells)
+    yield from _rfd4_h100()
+
+
+def _rfd4_h100():
+    """The masked-row-skipping inference builds of RFD4's engine TriMul (``modules/rfd4.py``: ``pair_dim`` 384, ``tri_hidden`` 256,
+    ``skip_masked_rows``; no requirements row names the model, so the list is fixed): the skip plan, the unified-ring K1 with the skip
+    patch and the software-pipelined K3 with ``K3OV_SKIP``, each the call ``h100_b200style._run_forward`` makes for that shape."""
+    from . import h100_b200style_k1_uring as U, h100_b200style_mskip as M, h100_b200style_static as S
+
+    d, h = 384, 256
+    mc, uring, cfg, off = U.CONFIG[(d, h)]
+    yield _call(M._unit)
+    yield _call(U._kernel, d, h, cfg, mc, uring, ("-DTMN_K1_FOLD64=1", f"-DTMN_K1_START_OFFSET={off}", "-DTMN_K1_SKIP=1"), 1, 2)
+    yield _call(S.pipelined_kernel, d, h, S.PIPELINED[(d, h)], False, ("-DK3OV_SKIP=1", "-DK3OV_FOLD=1"))
 
 
 def _h100(cells):

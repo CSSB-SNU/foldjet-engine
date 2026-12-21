@@ -56,9 +56,13 @@ def backward(attn: torch.Tensor, dattn: torch.Tensor, logit_scale: float) -> tor
     return ext().backward(attn, dattn, float(logit_scale))
 
 
-def prebuild(target, rows):
-    """The build of the ``ipa`` family (kernels/_prebuild.py): the H100 extension, once, when a requirements row needs it."""
-    if rows and target.arch in _ARCH:
+def prebuild(target):
+    """The build of the ``ipa`` family (kernels/_prebuild.py): the H100 extensions (attention and the fused read-out / projection side), once,
+    when a requirements row of the module that launches them needs it. The family has no requirements_kernel.csv row of its own, so the
+    rows are the module's: ``InvariantPointAttention`` in requirements_module.csv (``requirement_dims``)."""
+    from foldjet_engine.kernels._prebuild import requirement_dims
+
+    if target.arch in _ARCH and requirement_dims("InvariantPointAttention"):
         yield functools.partial(ext, target.arch)
         yield functools.partial(fused_ext, target.arch)
 

@@ -23,8 +23,9 @@ def ext():
     )
 
 
-def prebuild(target, rows):
-    """The build of this family (kernels/_prebuild.py): the H100 extension, built once when some requirements row of the four step-row
-    modules needs the family."""
-    if rows and target.arch == "sm90":
+def prebuild(target):
+    """The build of this family (kernels/_prebuild.py): the H100 extension, once. The four step-row modules (``AtomEncoderIn``, ``AtomTokenPool``,
+    ``AtomGatherAdd``, ``AtomPositionHead``) have no requirements row and the family no requirements_kernel.csv row, so the list is fixed, as
+    for the families whose build does not depend on a shape."""
+    if target.arch == "sm90":
         yield ext
