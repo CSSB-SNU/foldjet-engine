@@ -156,3 +156,14 @@ Each entry: `- **N** (date): text`.
 
 - **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 19 (the extra-MSA stack's column attention), new. `pytorch` only: the
   attention is a matvec per (residue, head) around two cuBLAS GEMMs, so there is nothing for a kernel to fuse.
+
+## AlphaFold 2 shallow-MSA routes (2026-12-22, e-kaf2; design runs: 1-2 MSA rows)
+
+- `OuterProductMean`, `cuda:h100_sm90` backend 7 -> 8: new route `small_s` (`kernels/outer_product_mean/small_s.py`, `cuda/small_s.cu`) for AlphaFold 2's form
+  (biased projections, `normalize_before_proj=False`, `count_offset`; d_hidden 32, d_pair 128; bf16, one stack, 1-4 MSA rows, H100). The out-projection is folded
+  through the left factor (K = 32 S per pair instead of 1024; the [L, L, 1024] product is never formed); forward = one pass writing the fp32 update, backward = two
+  passes over the incoming gradient (deterministic partials). `update_dtype` (default: the MSA's) asks the route for the update in the stream's dtype.
+- `MSARowAttentionWithPairBias`, `cuda:h100_sm90` backend 3 -> 4: the pair bias is one fused pass (`kernels/msa_attention/pair_bias.py`: LayerNorm + head
+  projection in one read of the pair, fp32 or bf16 pair; backward fused likewise, the weight gradients by a torch composition when asked) and an MSA of at most
+  4 rows runs the module's own attention statements around it (the H100 core's 128-query tiles and dbias pass lose to them at these depths). `update_only`
+  (all `_AF2MSAAttentionBase` modules) returns the dropped update, not `msa + update`.

@@ -227,6 +227,22 @@ def _host_compiler_key(nvcc: str, cands: list[str], default: str, forced: str) -
     }
 
 
+_HOST_RECORDS = 16
+
+
+def _host_compiler_records() -> list[dict[str, Any]]:
+    """The records of ``host_compiler.json`` (the older single-record file is one record)."""
+    import json
+
+    try:
+        data = json.loads(_host_compiler_file().read_text())
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, dict) and isinstance(data.get("records"), list):
+        return [r for r in data["records"] if isinstance(r, dict)]
+    return [data] if isinstance(data, dict) and "key" in data else []
+
+
 def _host_compiler_cached(nvcc: str, cands: list[str], default: str, forced: str) -> tuple[str | None, bool] | None:
     """A working host compiler recorded by an earlier process for this very nvcc / candidate list / probe (the probe is an nvcc
     compile, 1.5-4 s that every process of a family that expands its flags at import paid again), or None.
@@ -234,13 +250,11 @@ def _host_compiler_cached(nvcc: str, cands: list[str], default: str, forced: str
     The recorded compiler must still be the file it was (same mtime and size)."""
     import json
 
-    try:
-        data = json.loads(_host_compiler_file().read_text())
-    except (OSError, ValueError):
+    want = json.loads(json.dumps(_host_compiler_key(nvcc, cands, default, forced)))
+    data = next((r for r in _host_compiler_records() if r.get("key") == want), None)
+    if data is None:
         return None
     cc = data.get("cc")
-    if not isinstance(data, dict) or data.get("key") != json.loads(json.dumps(_host_compiler_key(nvcc, cands, default, forced))):
-        return None
     if cc is None:  # the default compiler worked
         return (None, True) if default and _stat_of(default) == data.get("cc_stat") else None
     if not isinstance(cc, str) or _stat_of(cc) != data.get("cc_stat"):
@@ -258,10 +272,13 @@ def _host_compiler_remember(nvcc: str, cands: list[str], default: str, forced: s
         "cc": None if cc == default else cc,
         "cc_stat": _stat_of(cc),
     }
+    # one record per key (environments with different ``sys.prefix`` alternate on one machine and must not evict each other)
+    kept = [r for r in _host_compiler_records() if r.get("key") != json.loads(json.dumps(record["key"]))]
+    records = [*kept[-(_HOST_RECORDS - 1) :], record]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{path.name}.{os.getpid()}")
-        tmp.write_text(json.dumps(record))
+        tmp.write_text(json.dumps({"records": records}))
         os.replace(tmp, path)
     except OSError:
         return
