@@ -281,3 +281,34 @@ def test_align_chirality(rotate, translate):
     rec = _align_reference(chir, xt, valid, frames, owners, rotate, translate, torch.float32)
     _check("aligned", eng, rec, ref)
     assert eng[1, N - 4:].abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize(("rows", "d", "out"), [(384, 768, 768), (130, 256, 256)])
+def test_ln_linear_eval(rows, d, out):
+    """The inference form (no autograd, the bf16 weight a cached form) of ``ln_linear``: fp64 against upstream's bf16 recipe, equal to the
+    training form's forward, and an in-place change of the weight is picked up."""
+    from foldjet_engine.kernels.rfd4_seqfeat.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(5)
+    s = torch.randn(rows, d, device="cuda", generator=g).to(torch.bfloat16)
+    mask = torch.rand(rows, device="cuda", generator=g) > 0.2
+    lw = 1 + 0.1 * torch.randn(d, device="cuda", generator=g)
+    lb = 0.1 * torch.randn(d, device="cuda", generator=g)
+    W = torch.randn(out, d, device="cuda", generator=g) / math.sqrt(d)
+
+    def upstream(ss, a, b, w):
+        return torch.nn.functional.linear(torch.nn.functional.layer_norm(ss * mask[:, None], (d,), a, b, 1e-5), w)
+
+    y64 = upstream(s.double(), lw.double(), lb.double(), W.double())
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        yr = upstream(s, lw, lb, W)
+    with torch.no_grad():
+        ye = ops.ln_linear_eval(s, mask, lw, lb, W, 1e-5)
+        _check("y", ye, yr, y64)
+        assert torch.equal(ye, ops.ln_linear(s, mask, lw, lb, W, 1e-5))
+        W.mul_(1.5)  # in place: the cached form follows the version counter
+        y2 = ops.ln_linear_eval(s, mask, lw, lb, W, 1e-5)
+        y2_64 = upstream(s.double(), lw.double(), lb.double(), W.double())
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y2_ref = upstream(s, lw, lb, W)
+        _check("y after in-place change", y2, y2_ref, y2_64)

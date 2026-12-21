@@ -24,6 +24,7 @@ kernels reading old weights.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -180,7 +181,8 @@ class RFD4AttentionBlock(BackendModule):
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     # cuda:h100_sm90 2: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 1, "cuda:h100_sm90": 2}
+    # cuda:h100_sm90 3: without autograd the bf16 weights of the token block and of its conditioning are cached forms (a captured replay re-runs no cast)
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 1, "cuda:h100_sm90": 3}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch") -> None:
@@ -378,7 +380,7 @@ class RFD4PairUpdate(BackendModule):
 
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 3, "cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 3, "cuda:h100_sm90": 2}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:
@@ -455,11 +457,13 @@ class RFD4PairUpdate(BackendModule):
         """``linear_x(layer_norm_in(s * mask))``: in training on the engine's row kernel + GEMM (no autocast casts, gradients into .grad)."""
         ln, lin = self.layer_norm_in, self.linear_x
         params = (ln.weight, ln.bias, lin.weight)
-        if (torch.is_grad_enabled() and s.dtype == torch.bfloat16 and mask.dtype == torch.bool and lin.bias is None
+        if (s.dtype == torch.bfloat16 and mask.dtype == torch.bool and lin.bias is None
                 and all(p is not None and p.dtype == torch.float32 for p in params) and s.shape[-1] % 8 == 0 and s.shape[-1] <= 2048):
-            from foldjet_engine.kernels.rfd4_seqfeat.cuda.ops import ln_linear
+            from foldjet_engine.kernels.rfd4_seqfeat.cuda import ops as seqfeat
 
-            return ln_linear(s, mask, ln.weight, ln.bias, lin.weight, ln.eps)
+            if torch.is_grad_enabled():
+                return seqfeat.ln_linear(s, mask, ln.weight, ln.bias, lin.weight, ln.eps)
+            return seqfeat.ln_linear_eval(s, mask, ln.weight, ln.bias, lin.weight, ln.eps)  # inference: the weight cast is a cached form
         return lin(ln(s * mask[..., None]))
 
     def _forward_cuda(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -487,7 +491,17 @@ class RFD4PairUpdate(BackendModule):
                 out = pairwrite.trimul_pair_write(self.tri_mult_out.engine, z, pp, mask)
                 pair_mask = self._pair_mask(mask)
         if out is None:
-            z, pair_mask = self._write(s, z, mask)
+            if not torch.is_grad_enabled():
+                # inference: the write is the engine's row kernel + GEMM and one pass over z (not seven broadcast elementwise launches)
+                from foldjet_engine.kernels.rfd4_pair_write.cuda import ops as write
+
+                pp = self._pair_projection(s, mask)
+                if write.serves(z, pp, mask):
+                    z, pair_mask = write.pair_write(z, pp, mask), self._pair_mask(mask)
+                else:
+                    z, pair_mask = self._write(s, z, mask)
+            else:
+                z, pair_mask = self._write(s, z, mask)
             out = self.tri_mult_out(z.to(torch.bfloat16), mask)
         z = self.tri_mult_in(out, mask)
         t = self.transition_out
@@ -501,7 +515,8 @@ class RFD4Trunk(BackendModule):
     # history: docs/version_history/modules.rfd4.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     # cuda:h100_sm90 2: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
-    backend_versions: ClassVar[dict[str, int]] = {"triton": 4, "cuda:h100_sm90": 2}
+    # cuda:h100_sm90 3: without autograd the pair update writes the single-to-pair product as row kernel + GEMM + one pass over z, the token block's, conditioning's and PairTransition's weight forms are cached (a replay re-runs no cast), the skip plan and live row blocks are made once per pass
+    backend_versions: ClassVar[dict[str, int]] = {"triton": 4, "cuda:h100_sm90": 3}
     backends = ("pytorch", "triton", "cuda")
 
     def __init__(self, config: RFD4TrunkConfig | None = None, *, backend: str = "pytorch", trimul_backend: str | None = None) -> None:
@@ -591,28 +606,40 @@ class RFD4Trunk(BackendModule):
         pairs = [p for p in self.pair_update_layers if p is not None]
         for p in pairs:
             p._shared_pair_mask = (mask, pair_mask) if pair_mask is not None else None
-        mods = ops.cond_mods([b.cuda_cond_params() for b in blocks], cond, self.config.eps)
-        group: list[int] = []
-        for i in range(len(blocks)):
-            group.append(i)
-            pair = self._pair_after(i)
-            if pair is None and i < len(blocks) - 1:
-                continue
-            # the blocks of a group read the same z: their biases come from one pass, and the returned z carries the later consumers'
-            # gradient into that pass's backward
-            weights = [(blocks[j].mhba.mha.pair_norm.weight, blocks[j].mhba.mha.to_bias.weight) for j in group]
-            chunks = [group[k : k + 2] for k in range(0, len(group), 2)]
-            biases = []
-            for chunk in chunks:
-                *part, z = shared_bias(z, mask, self.config.eps, weights[len(biases) : len(biases) + len(chunk)], self.training)
-                biases += part
-            for j, bias in zip(group, biases, strict=True):
-                s = blocks[j].cuda_block(s, bias, mods[j], mask)
-            if pair is not None:
-                z = pair(s, z, mask)
-            group = []
-        for p in pairs:
-            p._shared_pair_mask = None
+        # without autograd every TriMul and PairTransition of the pass reads this one mask: their plans (the skip plan, the live row
+        # blocks) are made once, not once per pair update
+        scopes = contextlib.ExitStack()
+        if mask.dtype == torch.bool and pair_mask is not None:
+            from foldjet_engine.kernels.rfd4_pair_transition.cuda import ops as transition
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_mskip as mskip
+
+            scopes.enter_context(mskip.shared_plan(mask))
+            scopes.enter_context(transition.shared_live(pair_mask))
+        try:
+            mods = ops.cond_mods([b.cuda_cond_params() for b in blocks], cond, self.config.eps)
+            group: list[int] = []
+            for i in range(len(blocks)):
+                group.append(i)
+                pair = self._pair_after(i)
+                if pair is None and i < len(blocks) - 1:
+                    continue
+                # the blocks of a group read the same z: their biases come from one pass, and the returned z carries the later consumers'
+                # gradient into that pass's backward
+                weights = [(blocks[j].mhba.mha.pair_norm.weight, blocks[j].mhba.mha.to_bias.weight) for j in group]
+                chunks = [group[k : k + 2] for k in range(0, len(group), 2)]
+                biases = []
+                for chunk in chunks:
+                    *part, z = shared_bias(z, mask, self.config.eps, weights[len(biases) : len(biases) + len(chunk)], self.training)
+                    biases += part
+                for j, bias in zip(group, biases, strict=True):
+                    s = blocks[j].cuda_block(s, bias, mods[j], mask)
+                if pair is not None:
+                    z = pair(s, z, mask)
+                group = []
+        finally:
+            scopes.close()
+            for p in pairs:
+                p._shared_pair_mask = None
         return s, z
 
 

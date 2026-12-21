@@ -197,6 +197,19 @@ def ln_linear(s: torch.Tensor, mask: torch.Tensor, lw: torch.Tensor, lb: torch.T
     return _LnLinear.apply(s, mask, lw, lb, W, float(eps))
 
 
+def ln_linear_eval(s: torch.Tensor, mask: torch.Tensor, lw: torch.Tensor, lb: torch.Tensor, W: torch.Tensor, eps: float) -> torch.Tensor:
+    """``ln_linear`` without autograd (inference, a graph capture): the same row kernel and GEMM, the bf16 padded weight a cached form
+    (``param_forms``: a replay re-runs no cast) and nothing saved for a backward."""
+    from foldjet_engine.kernels._capture import param_forms
+
+    e = ext()
+    d = s.shape[-1]
+    x, _mean, _rstd = e.ln_fwd(s.reshape(-1, d).contiguous(), mask.reshape(-1).contiguous(), lw.contiguous(), lb.contiguous(), float(eps))
+    (wb,) = param_forms("rfd4_ln_linear_w", (W,), lambda: tuple(e.cast_pad([W.contiguous()], [W.shape[1]])), capture_reads_eager=True)
+    y = torch.mm(x, wb.t())
+    return y.view(*s.shape[:-1], y.shape[-1])
+
+
 def align_chirality(chir: torch.Tensor, xt: torch.Tensor, valid: torch.Tensor, frames: torch.Tensor, owners: torch.Tensor, rotate: bool,
                     translate: bool) -> torch.Tensor:
     """Upstream ``align_chirality`` in one kernel, no host round trip (``seqfeat.cu``): chir [B, N, 3 S] fp32, xt (noisy CA) [B, N, 3]

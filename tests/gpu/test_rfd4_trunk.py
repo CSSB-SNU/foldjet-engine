@@ -200,3 +200,60 @@ def test_triton_stacked_conditioning_weights():
     graph.replay()
     # the graph holds the weights of its capture
     assert torch.equal(out[0], changed), len(filler)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="the H100 backend")
+def test_h100_pair_update_inference_glue():
+    """Without autograd the pair update's single-to-pair write is the engine's row kernel + GEMM and one pass over z, and the
+    PairTransition's weight forms are cached: the result stays within the PyTorch bf16 recipe's distance of fp64, for a padded mask."""
+    config = RFD4TrunkConfig(layers=3)
+    model = _randomised(RFD4Trunk(config), 0).cuda().eval()
+    fast = RFD4Trunk(config, backend="cuda").cuda().eval()
+    fast.load_state_dict(model.state_dict())
+    s, z, _cond, mask = _inputs(config, 192, "cuda")
+    pair = mask[:, :, None] & mask[:, None, :]
+    ref64 = RFD4Trunk(config).cuda().eval().double()
+    ref64.load_state_dict({k: v.double() for k, v in model.state_dict().items()})
+    with torch.no_grad():
+        gold = ref64.pair_update_layers[0](s.double(), z.double(), mask) * pair[..., None]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            base = model.pair_update_layers[0](s.bfloat16(), z.bfloat16(), mask).float() * pair[..., None]
+            ours = fast.pair_update_layers[0](s.bfloat16(), z.bfloat16(), mask).float() * pair[..., None]
+    assert _error(ours.double(), gold) <= 1.2 * _error(base.double(), gold) + 1e-4, (_error(ours.double(), gold), _error(base.double(), gold))
+    assert ours[~pair].abs().max().item() == 0.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="the H100 backend")
+def test_h100_graph_capture_reads_warm_weight_forms():
+    """A graph captured under ``static_weights()`` after an eager warm-up replays equal to the eager call, and its replays re-run no
+    weight cast (the bf16 weights of the token blocks and the PairTransition are forms the capture reads)."""
+    from foldjet_engine.capture import static_weights
+
+    length = 128
+    model = _randomised(RFD4Trunk(CONFIG, backend="cuda").cuda(), 0).eval()
+    s, z, cond, mask = _inputs(CONFIG, length, "cuda", seed=7)
+    static = [s.bfloat16(), z.bfloat16(), cond, mask]
+
+    def run():
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            return model(*static)
+
+    for _ in range(2):
+        eager = run()
+    graph = torch.cuda.CUDAGraph()
+    with static_weights(), torch.cuda.graph(graph):
+        out = run()
+    graph.replay()
+    assert torch.equal(out[0], eager[0]) and torch.equal(out[1], eager[1])
+    kernels = [n for n in (graph_kernel_names(graph)) if "k_cast" in n]
+    assert not kernels, kernels[:3]
+
+
+def graph_kernel_names(graph) -> list[str]:
+    """Kernel names of a captured graph, by replaying it under the profiler."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        graph.replay()
+        torch.cuda.synchronize()
+    return [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
