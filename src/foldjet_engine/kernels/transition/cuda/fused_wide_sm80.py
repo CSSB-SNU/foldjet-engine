@@ -23,7 +23,7 @@ from ... import _capture
 from ..._compile import opaque
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 from ..._sm120_builds import is_sm86, small_smem, per_arch, served
-from . import fused_bwd_sm80, fused_fwd_sm80
+from . import f32_sm86, fused_bwd_sm80, fused_fwd_sm80
 from .fused_sm80 import _is_fake
 
 _dir = Path(__file__).parent / "sm80"
@@ -218,25 +218,47 @@ def _tiles_sm120(m: int, d: int, h: int) -> tuple[int, int]:
     return (2 if _rows64_ok(m) else 0), res
 
 
-def _tiles_sm86(m: int, d: int, h: int) -> tuple[int, int]:
+@functools.lru_cache(maxsize=8)
+def _sms(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _a6000(device: torch.device | None) -> bool:
+    """The sm_86 card is an RTX A6000 (84 SMs; the RTX A5000 has 64): its tile table is its own."""
+    return _sms(torch.cuda.current_device() if device is None or device.index is None else device.index) >= 80
+
+
+def _tiles_sm86(m: int, d: int, h: int, a6000: bool = False) -> tuple[int, int]:
     """The forward's (dual-GEMM, residual-GEMM) tile configs on the RTX A5000 / A6000 (sm_86: 99 KB of shared memory like the RTX 5090, but 64 / 84 SMs
     against its 170).  From D 256 on (bf16, above the few-row threshold) the dual GEMM takes config 14 (128 x 64, 3 stages: two CTAs per SM, warp tiles
     of 64 x (32 a + 32 b)) and the squeeze config 13 (128 x 128, 3 stages): the 5090's 64-row tiles are 8-12 % behind Triton's fused expand there
     (A5000, CUDA graph, L2 flushed, L 128 pair, D 256 .. 512 n 2 / 4: dual 14 wins every case; the squeeze configs differ by 1-3 %, 13 is best or
-    within 1 % of the best); below D 256 and for few rows it is the 5090's table."""
+    within 1 % of the best); below D 256 and for few rows it is the 5090's table.  A6000, D 256 / hidden 512 (the pair Transition n 2): the squeeze takes
+    config 3 (128 x 64) -- 5-9 % faster than config 13 at L 128 .. 512 (interleaved with Triton, CUDA graph, L2 flushed); up to ``SM86_A6000_FOLD_ROWS``
+    rows with the folded LayerNorm (``_sm86_fold``)."""
     if h == 0 or d < 256 or m <= 1024 or -(-m // 128) > _GRID_Y:
         return _tiles_sm120(m, d, h)
     if m <= SM120_SMALL_ROWS:  # 2048-row calls (token-single): squeeze config 3 (128 x 64), 25-30 % faster than the 5090's 64 x 32 / 64 x 64 pair
         return 14, 3
+    if a6000 and d == 256 and h == 512:
+        return (2, 3) if m <= SM86_A6000_FOLD_ROWS else (14, 3)
     return 14, 13
+
+
+#: A6000, D 256 / n 2: calls of at most this many rows fold the LayerNorm into the dual GEMM (L 128 / 256 pair: 1.00-1.02 of Triton against 1.04-1.12 unfolded;
+#: from L 384 the unfolded chain is faster)
+SM86_A6000_FOLD_ROWS = 65536
+
+
+def _sm86_fold(m: int, d: int, h: int, device: torch.device) -> bool:
+    return SM86_FUSED_LN if SM86_FUSED_LN is not None else (_a6000(device) and d == 256 and h == 512 and m <= SM86_A6000_FOLD_ROWS)
 
 
 def _tile_fn(device: torch.device | None):
     """The forward's tile table of the card of ``device``: the A100's, the RTX 5090's, or the sm_86 cards' own."""
     if is_sm86(device):
-        return _tiles_sm86
+        return functools.partial(_tiles_sm86, a6000=_a6000(device))
     return _tiles_sm120 if small_smem(device) else _tiles
-
 
 #: the CUDA grid's y extent: the extension's GEMMs put a call's row tiles there
 _GRID_Y = 65535
@@ -262,6 +284,8 @@ SM120_HAND_SQUEEZE_MIN_ROWS = 512
 #: (docs page).  Widths from
 #: ``SM120_FUSED_LN_MIN_D`` on, the dual configs 0 / 2, grad off.
 SM120_FUSED_LN = True
+#: the folded LayerNorm on the RTX A5000 / A6000 (sm_86): None = ``_sm86_fold`` (A6000, D 256 n 2, few rows); True / False force it (experiments)
+SM86_FUSED_LN = None
 SM120_FUSED_LN_MIN_D = 256
 #: fewest rows: below it (L 128 pair, 16384 rows) the statistics pass + the epilogue's per-row loads cost more than the saved xn round trip
 #: (new / old 1.01-1.02)
@@ -272,16 +296,12 @@ SM120_DUAL_OVERRIDE_ROWS = 0
 SM120_RES_OVERRIDE = None
 
 
-def _fused_ln(m: int, d: int, dual: int, x: torch.Tensor) -> bool:
-    return (
-        SM120_FUSED_LN
-        and d >= SM120_FUSED_LN_MIN_D
-        and m >= SM120_FUSED_LN_MIN_ROWS
-        and dual in SM120_FUSED_LN_CFGS
-        and small_smem(x.device)
-        and not is_sm86(x.device)  # the A5000 / A6000: the folded LayerNorm is 10 % slower than ln_fwd + the 128-row tiles (D 256, 1 M rows)
-        and not torch.is_grad_enabled()
-    )
+def _fused_ln(m: int, d: int, dual: int, x: torch.Tensor, h: int = 0) -> bool:
+    if not (SM120_FUSED_LN and d >= SM120_FUSED_LN_MIN_D and dual in SM120_FUSED_LN_CFGS and small_smem(x.device) and not torch.is_grad_enabled()):
+        return False
+    if is_sm86(x.device):  # the A5000 / A6000: ``_sm86_fold`` (the 5090's row threshold does not apply)
+        return _sm86_fold(m, d, h, x.device)
+    return m >= SM120_FUSED_LN_MIN_ROWS
 
 
 def _ln_fold(gamma, beta, wa, wb):
@@ -565,7 +585,7 @@ def _fwd_launch(
             # the training forward takes the 128-row tiles as well (interleaved A-B-A-B vs Triton, train D 256 .. 512 at 65 k .. 590 k rows: 18
             # -> 35 of 42 cells <= 1.00; same bits)
         )
-    if ln and not save and _fused_ln(m, d, dual, x):
+    if ln and not save and _fused_ln(m, d, dual, x, wa.shape[0]):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
         return (
@@ -627,7 +647,7 @@ def forward_into(
     dual, res = _tile_fn(x.device)(
         m, d, wa.shape[0]
     )  # the RTX 5090 takes its own tile table (the A100 one is 20-30 % slower there)
-    if _fused_ln(m, d, dual, x):
+    if _fused_ln(m, d, dual, x, wa.shape[0]):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
     else:
@@ -1034,6 +1054,8 @@ F32_WIDTHS = WIDTHS
 #: rows up to which the fp32 path runs its few-rows tiles (64-row tiles of 32 hidden units, the squeeze split over K): the token-single rows
 #: (128 .. 768)
 F32_SMALL_ROWS = 4096
+#: sm_86 few-row fp32 backward: tile configs of the (dWa; dWb) and dWs GEMMs of ``f32_sm86.wgrad_scaled`` (0 / 2 / 3 / 11)
+SM86_WGRAD_CFG = (11, 11)
 #: the few-rows fp32 backward runs its two weight-gradient GEMMs (and their scalings) on side streams next to the d_xn GEMM -> ln_bwd chain
 #: (see ``_f32_bwd``)
 F32_WGRAD_STREAMS = True
@@ -1104,6 +1126,8 @@ def _f32_forms(
     if _is_fake(wa):
         return _f32_forms_fake(gamma, beta, wa, wb, ws, transposed)
     f = [t.float().contiguous() for t in (gamma, beta, wa, wb, ws)]
+    if is_sm86(wa.device):  # sm_86: the one-pass forms of the sm_86-only extension (the same bits)
+        return tuple(f32_sm86._ext().f32_forms_fast(*f, bool(transposed)))
     return tuple(_ext().f32_forms(*f, bool(transposed)))
 
 
@@ -1182,14 +1206,24 @@ def _f32_bwd(
         sa, sb = _weight_stream(x.device), _weight_stream2(x.device)
         ready = torch.cuda.Event()
         ready.record(main)
-        with torch.cuda.stream(sa):
-            sa.wait_event(ready)
-            dwab = _mm16(dab.t(), xn16)  # [2H, D] = [dWa; dWb]
-            ext.scale_inplace(dwab, bs[1:2])
-        with torch.cuda.stream(sb):
-            sb.wait_event(ready)
-            dws = _mm16(dy16.t(), h16)  # [D, H]
-            ext.scale_inplace(dws, bs[0:1])
+        if is_sm86(x.device) and m % 32 == 0:
+            # sm_86: the weight gradients as the hand GEMM with the scale in its epilogue (operands as [rows, K = M] fp16: small transposes of the saves)
+            e86 = f32_sm86._ext()
+            with torch.cuda.stream(sa):
+                sa.wait_event(ready)
+                dwab = e86.wgrad_scaled(dab.t().contiguous(), xn16.t().contiguous(), bs, 1, SM86_WGRAD_CFG[0])  # [2H, D] = [dWa; dWb]
+            with torch.cuda.stream(sb):
+                sb.wait_event(ready)
+                dws = e86.wgrad_scaled(dy16.t().contiguous(), h16.t().contiguous(), bs, 0, SM86_WGRAD_CFG[1])  # [D, H]
+        else:
+            with torch.cuda.stream(sa):
+                sa.wait_event(ready)
+                dwab = _mm16(dab.t(), xn16)  # [2H, D] = [dWa; dWb]
+                ext.scale_inplace(dwab, bs[1:2])
+            with torch.cuda.stream(sb):
+                sb.wait_event(ready)
+                dws = _mm16(dy16.t(), h16)  # [D, H]
+                ext.scale_inplace(dws, bs[0:1])
         dx, dgam, dbeta = ext.ln_bwd_dscaled(_mm16(dab, wab16), x, stats, gamma, dy, gdt, bs[2:3])
         main.wait_stream(sa)
         main.wait_stream(sb)

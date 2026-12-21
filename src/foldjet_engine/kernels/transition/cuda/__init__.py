@@ -349,6 +349,10 @@ def prebuild(target, rows):
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
             yield fused_bwd_sm80._ext.sm86 if target.arch == "sm86" else fused_bwd_sm80._ext_sm120
         if target.arch == "sm86":
+            if f32:  # the fp32 step's one-pass weight forms and gradient scalings (sm_86 only)
+                from . import f32_sm86
+
+                yield f32_sm86._ext
             return
         # the e4m3 inference forward of the FP8 preset (fp8_sm120, fp8.SM120_ROUTES; docs/fp8.md "RTX 5090"): one extension, every (D, H) it
         # serves
