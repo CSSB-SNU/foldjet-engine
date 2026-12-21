@@ -268,3 +268,93 @@ def test_optimizer_tail():
         assert _rms(a, r) < 1e-5
     for a, r in zip(ema_mine, ema_ref, strict=True):
         assert _rms(a, r) < 1e-5
+
+
+@pytest.mark.parametrize(("lq", "lk", "has_bias", "same"), [(128, 128, True, True), (32, 32, True, True), (128, 32, False, False)])
+@pytest.mark.parametrize("empty_row_keys", [False, True])
+def test_gated_attention(lq, lk, has_bias, same, empty_row_keys):
+    """Gated attention straight on the projection outputs (self: one ``[q | k | v | gate]`` tensor, cross: ``[q | gate]`` and ``[k | v]``), forward and every
+    gradient against float64 autograd of the unfused formula (attention, then the sigmoid gate)."""
+    from foldjet_engine.kernels.apnovo_step import train_ops as T
+
+    g = torch.Generator(device="cuda").manual_seed(8)
+    b, h, n = 3, 8, 256
+    if same:
+        leaves = [_leaf(g, b, lq, 4 * n)]
+        cols = (0, 3 * n, n, 2 * n)
+    else:
+        leaves = [_leaf(g, b, lq, 2 * n), _leaf(g, b, lk, 2 * n)]
+        cols = (0, n, 0, n)
+    bias = _leaf(g, b, h, lq, lk) if has_bias else None
+    if has_bias:
+        leaves.append(bias)
+    mask = (torch.rand(b, lk, device="cuda", generator=g) > 0.3).float()
+    mask[:, 0] = 1
+    if empty_row_keys:
+        mask[1] = 0
+
+    def parts(src, ksrc):
+        qs = src
+        ks = src if ksrc is None else ksrc
+        take = lambda t, o, ln: t[..., o : o + n].reshape(b, ln, h, 32)  # noqa: E731
+        return take(qs, cols[0], lq), take(qs, cols[1], lq), take(ks, cols[2], lk), take(ks, cols[3], lk)
+
+    def mine(*xs):
+        src, ksrc = (xs[0], None) if same else (xs[0], xs[1])
+        bs = xs[-1] if has_bias else None
+        assert T.gated_attention_supported(src, ksrc, bs, h)
+        return T.gated_attention(src, ksrc, bs, mask, 32**-0.5, cols, h)
+
+    def ref(*xs):
+        src, ksrc = (xs[0], None) if same else (xs[0], xs[1])
+        q, gate, k, v = parts(src, ksrc)
+        return _attention_ref(q, k, v, xs[-1] if has_bias else None, mask.to(q.dtype), 32**-0.5) * torch.sigmoid(gate)
+
+    dy = torch.randn(b, lq, h, 32, device="cuda", generator=g)
+    outs, grads = _mine_grads(mine, leaves, dy)
+    routs, rgrads = _ref_grads(ref, leaves, dy)
+    assert _rms(outs[0], routs[0]) < 1e-5
+    for a, r in zip(grads, rgrads, strict=True):
+        assert _rms(a, r) < 1e-5
+
+
+def test_block_prep():
+    """The one-launch weight preparation of a block (projection concatenations incl. a zero bias part, folded conditioning weights) and the scatter of
+    their gradients against float64 autograd of ``torch.cat`` / the folding formula."""
+    from foldjet_engine.kernels.apnovo_step import train_ops as T
+
+    g = torch.Generator(device="cuda").manual_seed(9)
+    r, n, k, c = 512, 256, 192, 512
+    leaves = [_leaf(g, r, n, scale=0.1) for _ in range(4)] + [_leaf(g, n, scale=0.3), _leaf(g, n, scale=0.3)]  # q k v gate weights, q / gate bias
+    leaves += [_leaf(g, r, n, scale=0.1) for _ in range(4)] + [_leaf(g, n, scale=0.3), _leaf(g, n, scale=0.3)]  # kv weights, q / gate weights + biases (cross)
+    for _ in range(2):  # two folds: g, lb, ws, wb, bs
+        leaves += [_leaf(g, k, scale=1, shift=1), _leaf(g, k, scale=0.3), _leaf(g, k, c, scale=0.1), _leaf(g, k, c, scale=0.1), _leaf(g, c, scale=0.3)]
+    plan = (
+        (((0, 1, 2, 3), (4, None, None, 5)), ((6, 7), None), ((8, 9), (10, 11))),
+        tuple(tuple(range(12 + 5 * i, 17 + 5 * i)) for i in range(2)),
+    )
+
+    def mine(*xs):
+        return T.block_prep(plan, list(xs))
+
+    def ref(*xs):
+        zero = torch.zeros(n, dtype=xs[0].dtype, device=xs[0].device)
+        outs = [torch.cat(xs[0:4], 1), torch.cat([xs[4], zero, zero, xs[5]]), torch.cat(xs[6:8], 1), torch.cat(xs[8:10], 1), torch.cat(xs[10:12])]
+        for i in range(2):
+            gg, lb, ws, wb, bs = xs[12 + 5 * i : 17 + 5 * i]
+            w = torch.cat([ws, wb], 1)
+            outs += [gg[:, None] * w, (lb @ w) + torch.cat([bs, torch.zeros_like(bs)])]
+        return tuple(outs)
+
+    shapes = [o.shape for o in ref(*[x.detach().double() for x in leaves])]
+    dy = tuple(torch.randn(*s, device="cuda", generator=g) for s in shapes)
+    outs, grads = _mine_grads(mine, leaves, dy)
+    routs, rgrads = _ref_grads(ref, leaves, dy)
+    assert len(outs) == len(routs)
+    for a, rr in zip(outs, routs, strict=True):
+        assert _rms(a, rr) < 1e-6
+    for i, (a, rr) in enumerate(zip(grads, rgrads, strict=True)):
+        if rr is None or rr.abs().max() == 0:
+            continue
+        assert a is not None and a.is_contiguous(), i
+        assert _rms(a, rr) < 1e-5, i
