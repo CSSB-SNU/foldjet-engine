@@ -1,4 +1,4 @@
-"""Residual add + LayerNorm + cast of the ESM-IF1 decoder step in one CUDA launch (``_add_layernorm.cu``)."""
+"""Residual add + LayerNorm + cast of the ESM-IF1 decoder step in one CUDA launch (``add_layernorm.cu``)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def _ext():
     ensure_cuda_home()
     return load_extension(
         name="esm_if1_add_layernorm_v1",
-        sources=[str(Path(__file__).with_name("_add_layernorm.cu"))],
+        sources=[str(Path(__file__).with_name("add_layernorm.cu"))],
         extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
@@ -50,7 +50,7 @@ def _attn_ext():
     ensure_cuda_home()
     return load_extension(
         name="esm_if1_decode_attention_v2",
-        sources=[str(Path(__file__).with_name("_decode_attention.cu"))],
+        sources=[str(Path(__file__).with_name("decode_attention.cu"))],
         extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
@@ -73,3 +73,12 @@ def decode_attention(qkv: torch.Tensor, self_k: torch.Tensor, self_v: torch.Tens
     """Write this position's key / value (``qkv [N, 3 * H * 64]``: q pre-scaled | k | v) into the cache layer ``self_k / self_v [N, H, L, 64]`` and
     return the attention of the query over the slots ``0 .. position`` as ``[N, H * 64]``."""
     return _attn_ext().decode_attention(qkv, self_k, self_v, position.view(1), limit)
+
+
+def prebuild(target):
+    """The builds of the ESM-IF1 decoder step (kernels/_prebuild.py, family ``esm_if1_step``): the add + LayerNorm and the cache-write + attention
+    extensions, each one multi-arch (sm80 / sm90 / sm100). The model has no requirements row (its only backend is pytorch), so the list is
+    fixed, as for the families whose build does not depend on a shape."""
+    if target.arch in ("sm80", "sm90", "sm100"):
+        yield _ext
+        yield _attn_ext

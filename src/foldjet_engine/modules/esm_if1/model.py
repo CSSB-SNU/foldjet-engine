@@ -20,7 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from foldjet_engine.modules.esm_if1 import fused as fused_ops
+from foldjet_engine.kernels import esm_if1_step as fused_ops
 from foldjet_engine.modules.esm_if1 import gvp
 from foldjet_engine.modules.esm_if1.alphabet import MASK, PAD, TOKENS
 from foldjet_engine.modules.primitives import BackendModule
@@ -236,7 +236,7 @@ class ESMIF1Decoder(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(c) for _ in range(c.layers))
         self.layer_norm = nn.LayerNorm(c.embed_dim)
         self.output_projection = nn.Linear(c.embed_dim, c.vocabulary, bias=False)
-        self.fused = True  # the step's residual add + LayerNorm + cast as one CUDA launch (modules/esm_if1/fused.py)
+        self.fused = True  # the step's residual add + LayerNorm + cast as one CUDA launch (kernels/esm_if1_step)
         self.fused_attention = True  # the step's cache write + one-query self-attention as one CUDA launch per layer
 
     def forward(self, tokens: torch.Tensor, encoder_out: torch.Tensor, encoder_padding: torch.Tensor) -> torch.Tensor:
