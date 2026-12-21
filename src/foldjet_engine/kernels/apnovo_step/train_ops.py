@@ -105,7 +105,7 @@ class _Dense(torch.autograd.Function):
         dw = x.reshape(-1, x.shape[-1]).t().mm(dy2) if ctx.needs_input_grad[1] else None
         db = None
         if ctx.has_bias and ctx.needs_input_grad[2]:
-            db = _ext().colsum(dy2) if n % 4 == 0 else dy2.sum(0)
+            db = _ext().colsum(dy2, 64 if dy2.shape[0] >= 1024 else 32) if n % 4 == 0 else dy2.sum(0)
         return dx, dw, db
 
 
@@ -172,3 +172,136 @@ def optimizer_tail(
     norm (0-d). fp32 contiguous CUDA tensors, the bias-corrected AdamW of ``torch.optim.AdamW`` (decoupled decay, no amsgrad)."""
     out = _ext().opt_tail(params, grads, exp_avg, exp_avg_sq, ema, step, lr, ema_w, clip, betas[0], betas[1], eps, weight_decay)
     return out[0]
+
+
+class _GatedAttention(torch.autograd.Function):
+    """``softmax(scale * q.k + bias, keys masked) @ v * sigmoid(gate)`` straight on the projection outputs: ``qsrc`` holds q at column ``oq`` and the gate at
+    ``og``, ``ksrc`` (None: ``qsrc`` itself, the self-attention ``[q | k | v | gate]``) holds k at ``ok`` and v at ``ov`` (``gattn_fwd`` / ``gattn_bwd``). The
+    backward writes dq, dk, dv and dgate into the columns of one gradient tensor per source, so the split of the projection and the gate's sigmoid / multiply
+    kernels (forward and backward) and the cat of the four gradients disappear."""
+
+    @staticmethod
+    def forward(ctx, qsrc: Tensor, ksrc: Tensor | None, bias: Tensor | None, mask: Tensor, scale: float, cols: tuple, heads: int):
+        same = ksrc is None
+        ks = qsrc if same else ksrc
+        oq, og, ok, ov = cols
+        avg, o, lse = _ext().gattn_fwd(qsrc, ks, oq, og, ok, ov, heads, bias, mask, scale)
+        ctx.save_for_backward(qsrc, ks, bias, mask, o, lse)
+        ctx.same, ctx.cols, ctx.heads, ctx.scale = same, cols, heads, scale
+        return avg
+
+    @staticmethod
+    def backward(ctx, davg):
+        qsrc, ks, bias, mask, o, lse = ctx.saved_tensors
+        oq, og, ok, ov = ctx.cols
+        dq, dk, db = _ext().gattn_bwd(qsrc, ks, ctx.same, oq, og, ok, ov, ctx.heads, bias, mask, o, lse, davg.contiguous(), ctx.scale)
+        return dq, (None if ctx.same else dk), (db if bias is not None and ctx.needs_input_grad[2] else None), None, None, None, None
+
+
+def gated_attention_supported(qsrc: Tensor, ksrc: Tensor | None, bias: Tensor | None, heads: int) -> bool:
+    """Whether :func:`gated_attention` serves these operands: fp32 contiguous ``[B, T, C]`` sources, head dim 32, (Lq, Lk) = (128, 128) with a bias, (32, 32)
+    with a bias or (128, 32) without."""
+    ks = qsrc if ksrc is None else ksrc
+    if (bias is not None) != (qsrc.shape[1] == ks.shape[1]) or (qsrc.shape[1], ks.shape[1]) not in ((128, 128), (32, 32), (128, 32)):
+        return False
+    return all(x.is_contiguous() and x.shape[-1] % 4 == 0 and x.data_ptr() % 16 == 0 for x in (qsrc, ks)) and (bias is None or _dense(bias))
+
+
+def gated_attention(qsrc: Tensor, ksrc: Tensor | None, bias: Tensor | None, mask: Tensor, scale: float, cols: tuple[int, int, int, int], heads: int = 8) -> Tensor:
+    """``[B, Lq, H, 32]`` gated attention output of the projection outputs (see :class:`_GatedAttention`; ``cols`` = (q, gate, k, v) column offsets)."""
+    return _GatedAttention.apply(qsrc, ksrc, bias, mask.to(torch.float32).contiguous(), scale, cols, heads)
+
+
+class _BlockPrep(torch.autograd.Function):
+    """The weight preparation of one denoiser block in a few launches: the concatenations of the projection weights (``[q | k | v | gate]``, ``[q | gate]``,
+    ``[k | v]``) and the folded conditioning weights of its adaptive LayerNorms, and (backward) the scatter of their gradients to the parameters' own
+    contiguous gradient tensors (which autograd then hands over without a copy). ``plan`` = (cats, folds): ``cats`` entries ``(weight indices, bias indices
+    or None)`` (a bias index None is a zero part), ``folds`` entries ``(g, lb, ws, wb, bs)`` indices into ``params``. Outputs per cat: the weight (and the
+    bias when given), per fold: ``Weff`` and ``beff``."""
+
+    @staticmethod
+    def forward(ctx, plan, *params: Tensor):
+        cats, folds = plan
+        ext = _ext()
+        dev = params[0].device.index
+        outs: list[Tensor] = []
+        copies: list[list[int]] = []
+        for wi, bi in cats:
+            rows = params[wi[0]].shape[0]
+            widths = [params[i].shape[1] for i in wi]
+            w = params[wi[0]].new_empty(rows, sum(widths))
+            outs.append(w)
+            off = 0
+            for i, c in zip(wi, widths, strict=True):
+                copies.append([params[i].data_ptr(), w.data_ptr() + 4 * off, rows, c, c, w.shape[1]])
+                off += c
+            if bi is not None:
+                b = params[wi[0]].new_empty(sum(widths))
+                outs.append(b)
+                off = 0
+                for i, c in zip(bi, widths, strict=True):
+                    copies.append([0 if i is None else params[i].data_ptr(), b.data_ptr() + 4 * off, 1, c, c, c])
+                    off += c
+        jobs = []
+        for g, lb, ws, wb, bs in folds:
+            k, c = params[ws].shape
+            weff, beff = params[ws].new_empty(k, 2 * c), params[ws].new_empty(2 * c)
+            outs += [weff, beff]
+            jobs.append([params[g].data_ptr(), params[lb].data_ptr(), params[ws].data_ptr(), params[wb].data_ptr(), params[bs].data_ptr(), weff.data_ptr(), beff.data_ptr()])
+        ext.copy_many(copies, dev)
+        if folds:
+            k, c = params[folds[0][2]].shape
+            ext.fold_many_fwd(jobs, k, c, dev)
+        ctx.plan = plan
+        ctx.save_for_backward(*params)
+        return tuple(outs)
+
+    @staticmethod
+    def backward(ctx, *grads: Tensor):
+        cats, folds = ctx.plan
+        params = ctx.saved_tensors
+        ext = _ext()
+        dev = params[0].device.index
+        dparams: list[Tensor | None] = [None] * len(params)
+        grads = [g.contiguous() for g in grads]
+        copies: list[list[int]] = []
+        pos = 0
+        for wi, bi in cats:
+            dw = grads[pos]
+            pos += 1
+            rows = params[wi[0]].shape[0]
+            off = 0
+            for i in wi:
+                c = params[i].shape[1]
+                dparams[i] = torch.empty_like(params[i])
+                copies.append([dw.data_ptr() + 4 * off, dparams[i].data_ptr(), rows, c, dw.shape[1], c])
+                off += c
+            if bi is not None:
+                db = grads[pos]
+                pos += 1
+                off = 0
+                for i, wj in zip(bi, wi, strict=True):
+                    c = params[wj].shape[1]
+                    if i is not None:
+                        dparams[i] = torch.empty_like(params[i])
+                        copies.append([db.data_ptr() + 4 * off, dparams[i].data_ptr(), 1, c, c, c])
+                    off += c
+        jobs = []
+        for g, lb, ws, wb, bs in folds:
+            dweff, dbeff = grads[pos], grads[pos + 1]
+            pos += 2
+            for i in (g, lb, ws, wb, bs):
+                dparams[i] = torch.empty_like(params[i])
+            jobs.append([params[g].data_ptr(), params[lb].data_ptr(), params[ws].data_ptr(), params[wb].data_ptr(), dweff.data_ptr(), dbeff.data_ptr(),
+                         dparams[g].data_ptr(), dparams[lb].data_ptr(), dparams[ws].data_ptr(), dparams[wb].data_ptr(), dparams[bs].data_ptr()])
+        if copies:
+            ext.copy_many(copies, dev)
+        if folds:
+            k, c = params[folds[0][2]].shape
+            ext.fold_many_bwd(jobs, k, c, dev)
+        return (None, *dparams)
+
+
+def block_prep(plan: tuple, params: list[Tensor]) -> tuple[Tensor, ...]:
+    """Run :class:`_BlockPrep` (see there for the plan)."""
+    return _BlockPrep.apply(plan, *params)
