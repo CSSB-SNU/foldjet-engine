@@ -305,22 +305,3 @@ class _BlockPrep(torch.autograd.Function):
 def block_prep(plan: tuple, params: list[Tensor]) -> tuple[Tensor, ...]:
     """Run :class:`_BlockPrep` (see there for the plan)."""
     return _BlockPrep.apply(plan, *params)
-
-
-class _SwiGLU(torch.autograd.Function):
-    """``silu(t[:, :n]) * t[:, n:]`` of ``t [R, 2n]``: one forward and one backward kernel (the gradient is written as the full ``[R, 2n]``)."""
-
-    @staticmethod
-    def forward(ctx, t: Tensor):
-        ctx.save_for_backward(t)
-        return _ext().swiglu_fwd(t)
-
-    @staticmethod
-    def backward(ctx, dy):
-        (t,) = ctx.saved_tensors
-        return _ext().swiglu_bwd(t, dy.contiguous())
-
-
-def swiglu(t: Tensor) -> Tensor:
-    """``silu(a) * b`` of the two halves of the last dimension (``2n`` a multiple of 8)."""
-    return _SwiGLU.apply(t.reshape(-1, t.shape[-1])).view(*t.shape[:-1], t.shape[-1] // 2)

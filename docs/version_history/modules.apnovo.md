@@ -79,3 +79,19 @@ Each entry: `- **N** (date): text`.
   `preferred_blas_library("cublaslt")` for the training GEMMs 0.97x. Gradients against the float64 network (`apnovo_train_equiv.py`, 32 blocks, B = 2): rms 4.112e-4 /
   3.935e-4 (with self-conditioning), max 1.855e-3 / 1.854e-3 (the same rows with the fused ops off: 4.123e-4 / 3.954e-4, 1.854e-3); `tests/gpu/test_apnovo_train.py`
   covers the attention (permuted and head-major bias, strided projection views, a batch item without a valid key) and the optimiser tail against torch.
+- (2026-12-22): training path, two more changes (same rules: autograd-on fp32 CUDA, `_TRAIN_FUSE`, no inference result or speed moves, neither `version` nor
+  `backend_versions` changes; `apnovo_train_v1` gets new entry points, the prebuild plan lists the same artifacts with a new source hash only). Same-process alternating
+  A/B of the captured step (B = 16, L = 128, K = 32, 32 blocks, random init, H100, 7 rounds x 100 steps, cold + second round dropped, median;
+  `tools/design_measure/apnovo_train_bench.py --off <switch>`, logs `$HOME/kw-apn2/logs/kapn2_tb_*.log`), each against the step with only that switch off:
+  one-launch weight preparation per block (`train_ops.block_prep`, switch `prep`: the projection concatenations `[q|k|v|gate]`, `[q|gate]`, `[k|v]` and the folded
+  conditioning weights of the five adaptive LayerNorms in 3 forward + 2 backward launches instead of ~30; the backward scatters the gradients into each parameter's own
+  contiguous gradient tensor, which autograd hands over without the 384 + 160 copies / adds) 43.20 -> 40.73 ms (1.061x); gated attention on the projection outputs
+  (`train_ops.gated_attention`, switch `gattn`: attention and `* sigmoid(gate)` in one kernel pair straight on the `[q|k|v|gate]` / `[q|gate]` / `[k|v]` GEMM outputs; the
+  backward writes dq, dk, dv, dgate into the columns of one gradient tensor, so the split, sigmoid, multiply and the cat of four gradients disappear; the gate and
+  forward-output tiles are staged in shared memory) 42.07 -> 40.81 ms (1.031x). Whole: 45.62 -> 40.81 ms (1.118x; the previous 45.4 ms state measured 45.6 ms on this
+  node). The column-sum kernel takes 64-row chunks for 1024+ rows (2048 x 2048: 7.06 -> 5.48 us; 2048 x 1024: 4.64 -> 4.35 us). Measured and NOT kept: SwiGLU forward /
+  backward kernels (`silu(a) * b`, one kernel each, replacing silu, mul, silu_backward, two muls and a cat) 1.028x (below the 1.03x floor for a change that is not
+  needed for the target; the commit before the removal has it). Gradients against the float64 network (`apnovo_train_equiv.py`, 32 blocks, B = 2): rms 4.116e-4 /
+  3.940e-4 (with self-conditioning), max 1.855e-3 / 1.854e-3 (same rows with the fused ops off: 4.123e-4 / 3.941e-4, 1.854e-3): not worse than the path replaced.
+  `tests/gpu/test_apnovo_train.py` adds `test_gated_attention` (self and cross layouts, bias / no bias, a batch item without a valid key, every gradient against float64
+  autograd) and `test_block_prep` (cats with a zero bias part, folds, every gradient scattered back).

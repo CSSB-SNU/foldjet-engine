@@ -817,58 +817,6 @@ std::vector<at::Tensor> attn_bwd(at::Tensor q, at::Tensor k, at::Tensor v, c10::
   return {dq, dk, dv, db};
 }
 
-// ---- SwiGLU: y = silu(t[:, :n]) * t[:, n:] of t [R, 2n] and its [R, 2n] gradient, one kernel each (autograd: silu, mul, and for the gradient two muls, silu_backward and a cat)
-static __global__ void swiglu_fwd_k(const float* __restrict__ t, float* __restrict__ y, long rows, int n) {
-  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  const int n4 = n >> 2;
-  if (idx >= rows * n4) return;
-  const long r = idx / n4;
-  const int i = idx - r * n4;
-  const float4 a = reinterpret_cast<const float4*>(t + r * 2 * n)[i], b = reinterpret_cast<const float4*>(t + r * 2 * n + n)[i];
-  reinterpret_cast<float4*>(y)[idx] = make_float4(a.x * sigm(a.x) * b.x, a.y * sigm(a.y) * b.y, a.z * sigm(a.z) * b.z, a.w * sigm(a.w) * b.w);
-}
-static __device__ __forceinline__ void swiglu_grad(float a, float b, float dy, float& da, float& db) {
-  const float s = sigm(a);
-  db = dy * a * s;
-  da = dy * b * s * (1.f + a * (1.f - s));
-}
-static __global__ void swiglu_bwd_k(const float* __restrict__ t, const float* __restrict__ dy, float* __restrict__ dt, long rows, int n) {
-  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  const int n4 = n >> 2;
-  if (idx >= rows * n4) return;
-  const long r = idx / n4;
-  const int i = idx - r * n4;
-  const float4 a = reinterpret_cast<const float4*>(t + r * 2 * n)[i], b = reinterpret_cast<const float4*>(t + r * 2 * n + n)[i];
-  const float4 d = reinterpret_cast<const float4*>(dy)[idx];
-  float4 da, db;
-  swiglu_grad(a.x, b.x, d.x, da.x, db.x); swiglu_grad(a.y, b.y, d.y, da.y, db.y);
-  swiglu_grad(a.z, b.z, d.z, da.z, db.z); swiglu_grad(a.w, b.w, d.w, da.w, db.w);
-  reinterpret_cast<float4*>(dt + r * 2 * n)[i] = da;
-  reinterpret_cast<float4*>(dt + r * 2 * n + n)[i] = db;
-}
-at::Tensor swiglu_fwd(at::Tensor t) {
-  TORCH_CHECK(t.is_cuda() && t.scalar_type() == at::kFloat && t.is_contiguous() && t.dim() == 2 && t.size(1) % 8 == 0, "t: contiguous fp32 [R, 2n], n % 4 == 0");
-  const c10::cuda::CUDAGuard guard(t.device());
-  const long rows = t.size(0);
-  const int n = t.size(1) / 2;
-  at::Tensor y = at::empty({rows, n}, t.options());
-  const long total = rows * (n / 4);
-  swiglu_fwd_k<<<(total + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(t.data_ptr<float>(), y.data_ptr<float>(), rows, n);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return y;
-}
-at::Tensor swiglu_bwd(at::Tensor t, at::Tensor dy) {
-  TORCH_CHECK(dy.is_cuda() && dy.scalar_type() == at::kFloat && dy.is_contiguous() && dy.dim() == 2 && dy.size(0) == t.size(0) && 2 * dy.size(1) == t.size(1), "dy: contiguous fp32 [R, n]");
-  const c10::cuda::CUDAGuard guard(t.device());
-  const long rows = t.size(0);
-  const int n = t.size(1) / 2;
-  at::Tensor dt = at::empty_like(t);
-  const long total = rows * (n / 4);
-  swiglu_bwd_k<<<(total + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(t.data_ptr<float>(), dy.data_ptr<float>(), dt.data_ptr<float>(), rows, n);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return dt;
-}
-
 // ---- gated attention on the projection outputs, no split / cat copies --------------------------------------------------------------------------------
 // qsrc [B, Lq, Cq] holds q at columns [oq, oq + H * 32) and the gate at [og, og + H * 32); ksrc [B, Lk, Ck] holds k at [ok, ...) and v at [ov, ...) (self-attention:
 // ksrc is qsrc, one tensor [q | k | v | gate]). Forward: avg = o * sigmoid(gate) [B, Lq, H, 32] (+ the raw o and the row log-sum-exp for the backward);
@@ -930,8 +878,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fold_many_fwd", &fold_many_fwd, "several fold_fwd in one launch (pointer jobs)");
   m.def("fold_many_bwd", &fold_many_bwd, "several fold_bwd in one launch (pointer jobs)");
   m.def("copy_many", &copy_many, "rectangle copies of several jobs in one launch (pointer jobs)");
-  m.def("swiglu_fwd", &swiglu_fwd, "y = silu(t[:, :n]) * t[:, n:]");
-  m.def("swiglu_bwd", &swiglu_bwd, "gradient of swiglu_fwd");
   m.def("gattn_fwd", &gattn_fwd, "gated attention forward on the projection outputs (avg, o, lse)");
   m.def("gattn_bwd", &gattn_bwd, "gated attention backward (dqsrc, dksrc, dbias)");
   m.def("attn_bwd", &attn_bwd, "training attention backward (dq, dk, dv, dbias)", py::arg("q"), py::arg("k"), py::arg("v"), py::arg("bias"), py::arg("mask"), py::arg("o"), py::arg("lse"), py::arg("dout"), py::arg("scale"));
