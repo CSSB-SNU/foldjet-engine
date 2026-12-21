@@ -194,12 +194,11 @@ class Dense(nn.Module):
         self.bias = nn.Parameter(torch.zeros(o)) if bias else None
 
     def forward(self, x: Tensor) -> Tensor:
-        if x.requires_grad or self.weights.requires_grad:
-            if _fused("dense", x, self.weights):
-                from foldjet_engine.kernels.apnovo_step import train_ops
+        if (x.requires_grad or self.weights.requires_grad) and _fused("dense", x, self.weights):
+            from foldjet_engine.kernels.apnovo_step import train_ops
 
-                with contextlib.nullcontext() if self.strict else _tf32(self.tf32 and not self.highest):
-                    return train_ops.dense(x, self.weights, self.bias)
+            with contextlib.nullcontext() if self.strict else _tf32(self.tf32 and not self.highest):
+                return train_ops.dense(x, self.weights, self.bias)
         if self.strict:
             return F.linear(x, self.weights.t().to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
         with _tf32(self.tf32 and not self.highest and x.dtype == torch.float32):

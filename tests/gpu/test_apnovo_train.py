@@ -102,7 +102,7 @@ def test_block_training_step_matches_unfused():
     dy = torch.randn(b, length, cfg.channel, device="cuda", generator=gen)
 
     def run(fused: bool):
-        M._TRAIN_FUSE.update(dict.fromkeys(M._TRAIN_FUSE, fused))  # noqa: SLF001
+        M._TRAIN_FUSE.update(dict.fromkeys(M._TRAIN_FUSE, fused))
         block.zero_grad(set_to_none=True)
         x = act.clone().requires_grad_()
         q, k = qc.clone().requires_grad_(), kc.clone().requires_grad_()
@@ -117,7 +117,7 @@ def test_block_training_step_matches_unfused():
         o1, g1, p1 = run(True)
         o0, g0, p0 = run(False)
     finally:
-        M._TRAIN_FUSE.update(dict.fromkeys(M._TRAIN_FUSE, True))  # noqa: SLF001
+        M._TRAIN_FUSE.update(dict.fromkeys(M._TRAIN_FUSE, True))
     assert _rms(o1, o0) < 1e-5
     for a, b in zip(g1, g0, strict=True):
         assert _rms(a, b) < 1e-4
@@ -133,7 +133,14 @@ def test_folded_modulation(rows):
 
     g = torch.Generator(device="cuda").manual_seed(7)
     k, c = 192, 512
-    leaves = [_leaf(g, rows, k), _leaf(g, k, scale=1, shift=1), _leaf(g, k, scale=0.3), _leaf(g, k, c, scale=0.1), _leaf(g, k, c, scale=0.1), _leaf(g, c, scale=0.3)]
+    leaves = [
+        _leaf(g, rows, k),
+        _leaf(g, k, scale=1, shift=1),
+        _leaf(g, k, scale=0.3),
+        _leaf(g, k, c, scale=0.1),
+        _leaf(g, k, c, scale=0.1),
+        _leaf(g, c, scale=0.3),
+    ]
     dy = torch.randn(rows, 2 * c, device="cuda", generator=g)
 
     def mine(x, gam, beta, ws, wb, bs):
