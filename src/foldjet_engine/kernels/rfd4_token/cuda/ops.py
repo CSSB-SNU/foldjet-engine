@@ -72,10 +72,28 @@ _WCACHE = weight_cache("rfd4_token_bf16_weights")
 CACHE_WEIGHTS = True
 
 
-def bf16_flat(segs, split=None):
+def _cast_flat(segs, ts):
+    numel = [s.numel() if torch.is_tensor(s) else int(s) for s in segs]
+    flat = torch.empty(sum(numel), device=ts[0].device, dtype=torch.bfloat16)
+    ext().cast_seg([s.detach().float().contiguous() if torch.is_tensor(s) else None for s in segs], numel, flat)
+    return flat
+
+
+def bf16_flat(segs, split=None, static=False):
     """segs: list of fp32 tensors or ints (that many zeros); one launch casts them into one flat bf16 buffer (returned). Cached on the
-    tensors' identities + version counters (not under graph capture)."""
+    tensors' identities + version counters (not under graph capture).
+
+    ``static`` (inference: the caller has no autograd on the weights): the buffer is a ``param_forms`` form of the tensors, eager or
+    captured alike -- a graph captured after an eager call reads that call's buffer and a replay re-runs no cast (the cast kernels of
+    all blocks were ~12 % of a captured RFD4 trunk pass). The caller then gets the whole buffer at once (``split``'s side stream is
+    not needed)."""
     ts = [s for s in segs if torch.is_tensor(s)]
+    if static and CACHE_WEIGHTS and not any(t.is_inference() for t in ts):
+        from foldjet_engine.kernels._capture import param_forms
+
+        flat = param_forms(("rfd4_token_bf16", tuple(int(s) for s in segs if not torch.is_tensor(s)), tuple(torch.is_tensor(s) for s in segs)),
+                           ts, lambda: _cast_flat(segs, ts), capture_reads_eager=True)
+        return flat if split is None else (flat, None)
     key = tuple((id(t), t.data_ptr()) for t in ts) + tuple(s for s in segs if not torch.is_tensor(s))
     # inference tensors have no version counter: a change in place could not be seen, so their casts are never cached
     use = CACHE_WEIGHTS and not torch.cuda.is_current_stream_capturing() and not any(t.is_inference() for t in ts)
@@ -237,7 +255,7 @@ class TokBlock(torch.autograd.Function):
         dslot = _dbias_slot(bias) if train and bias.dtype == torch.float32 else None   # its gradient: bf16 into the bias pass's buffer
         bias = bias.contiguous()
         nq, ng, F2 = Wqkv.shape[0], Wg.shape[0], Win.shape[0]
-        flat, csd = bf16_flat([Wqkv, Wg, bqkv, bg, bo, Wo, Win, Wout], split=5)
+        flat, csd = bf16_flat([Wqkv, Wg, bqkv, bg, bo, Wo, Win, Wout], split=5, static=not train)
         # [Wq; Wk; Wv; Wg] [4D, D] and [bq; bk; bv; bg] are adjacent in the flat buffer: views, no copy
         Wcat, bcat, bo16, Wo16, Win16, Wout16 = _split(flat, [(nq + ng, D), (nq + ng,), (D,), (D, D), (F2, D), (D, F2 // 2)])
         f32 = dict(device=dev, dtype=torch.float32)
@@ -370,9 +388,14 @@ class CondMods(torch.autograd.Function):
             segs.append(p[4])                    # output scales, (l, k) order
         for p in P6:
             segs.append(p[5])
-        flat = bf16_flat(segs)
+        flat = bf16_flat(segs, static=not train)
         Wab, Ws, bs = _split(flat, [(K, 2 * D, C), (K * D, C), (K * D,)])
-        wc = torch.stack([p[0].detach().float() for p in P6])                 # [K, C]
+        if train:
+            wc = torch.stack([p[0].detach().float() for p in P6])             # [K, C]
+        else:   # inference: a cached form of the norm weights, a replay re-runs no stack
+            from foldjet_engine.kernels._capture import param_forms
+
+            wc = param_forms(("rfd4_cond_wc", K), [p[0] for p in P6], lambda: torch.stack([p[0].detach().float() for p in P6]), capture_reads_eager=True)
         c16 = cond.reshape(M, C).to(torch.bfloat16).contiguous()
         chs = torch.empty(K, M, C, device=dev, dtype=torch.bfloat16)
         rs = torch.empty(M, device=dev, dtype=torch.float32)

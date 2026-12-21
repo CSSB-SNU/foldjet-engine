@@ -27,6 +27,7 @@ Measurements and the rejected variants (lnr90.cuh: LN in place in the resident t
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from pathlib import Path
 
@@ -126,10 +127,37 @@ def _NOLIVE(t: torch.Tensor) -> torch.Tensor:
     return t.new_empty((0,), dtype=torch.int32)
 
 
+#: ``shared_live`` on: one block list per scope (False: one per call, as before)
+SHARE_LIVE = True
+_SHARED_LIVE: list = []
+
+
+@contextlib.contextmanager
+def shared_live(m: torch.Tensor):
+    """Within the block ``_live`` of a mask at this address and shape is made once: a trunk pass (no autograd) runs all its PairTransitions
+    over one pair mask (7 launches of ``live_blocks`` of an RFD4 pass, one needed). The caller guarantees the mask is not written to
+    inside the block. A graph captured inside the block makes the lists in the graph, once per replay."""
+    if not (SKIP and SHARE_LIVE) or torch.is_grad_enabled():
+        yield
+        return
+    _SHARED_LIVE.append([(m.data_ptr(), m.numel(), m.dtype), None])
+    try:
+        yield
+    finally:
+        _SHARED_LIVE.pop()
+
+
 def _live(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """(live, dead) block lists of the row mask (device-side, no host sync), or empty ones when SKIP is off."""
     if SKIP:
-        return tuple(_ext().live_blocks(m))
+        shared = _SHARED_LIVE[-1] if _SHARED_LIVE else None
+        key = (m.data_ptr(), m.numel(), m.dtype)
+        if shared is not None and shared[0] == key and shared[1] is not None:
+            return shared[1]
+        lists = tuple(_ext().live_blocks(m))
+        if shared is not None and shared[0] == key:
+            shared[1] = lists
+        return lists
     return _NOLIVE(m), _NOLIVE(m)
 
 
@@ -150,7 +178,11 @@ def _fwd_eval_fake(z2, gamma, beta, w1, b1, w2, b2, m, eps):
 def _fwd_eval(z2: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor, w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor,
               b2: torch.Tensor, m: torch.Tensor, eps: float) -> torch.Tensor:
     """out of z2 [M, D] without saving anything: lnf (w1 in its stored dtype: gamma is folded into it in fp32) + res_mask_swp."""
-    wp, uv, *_ = _ext().lnf_prep(w1, gamma, beta, b1, False, w1.new_empty((0,)))
+    from foldjet_engine.kernels._capture import param_forms
+
+    # W' and (u, v) are forms of the parameters: made once, a captured replay re-runs lnf_prep no more
+    wp, uv = param_forms("rfd4_pt_lnf_prep", (w1, gamma, beta, b1), lambda: tuple(_ext().lnf_prep(w1, gamma, beta, b1, False, w1.new_empty((0,)))[:2]),
+                         capture_reads_eager=True)
     live, dead = _live(m)
     r = _ext().lnf(z2, wp, uv, m, float(eps), False, gamma, beta, LNF_VAR, live, _NOLIVE(z2))[0]
     out = _ext().res_mask_swp(r, w2, b2, z2, m, live, _fold(dead))
@@ -335,7 +367,10 @@ def pair_transition(z, m, gamma, beta, w1, b1, w2, b2, eps=1e-5):
         z2 = z.reshape(-1, shape[-1]).contiguous()
         m1 = m.reshape(-1).to(torch.float32).contiguous()
         g, bt, bb1, bb2 = gamma.float().contiguous(), beta.float().contiguous(), b1.float().contiguous(), b2.float().contiguous()
-        w2b = w2.to(torch.bfloat16).contiguous()
+        # the bf16 W2 is a cached form of the parameter: a captured replay re-runs no cast
+        from foldjet_engine.kernels._capture import param_forms
+
+        w2b = param_forms("rfd4_pt_w2_bf16", (w2,), lambda: w2.to(torch.bfloat16).contiguous(), capture_reads_eager=True)
         if _use_lnf(z2.shape[1], w1.shape[0]) and w1.dtype in (torch.float32, torch.bfloat16):
             out = _fwd_eval(z2, g, bt, w1.contiguous(), bb1, w2b, bb2, m1, eps)
         else:

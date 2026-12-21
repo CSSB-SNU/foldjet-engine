@@ -26,6 +26,23 @@ Each entry: `- **N** (date): text`.
 
 ### cuda:h100_sm90
 
+- **3** (2026-12-22, RFD4Trunk and RFD4AttentionBlock; RFD4PairUpdate **2**): the glue the native sampler's graphed trunk pass ran as ATen
+  elementwise / cast launches is gone (a profile of one design, 60 steps / 180 passes, H100, N 128: ATen 20.4 % of kernel time, the token
+  blocks' fp32 -> bf16 weight casts `k_cast` another 10.5 %). Per design, CUDA-graph timing, median of 10 warm reps (cold + 2nd dropped),
+  same process, arms alternating, ms (`old` -> change):
+  (1) pair update without autograd: `linear_x(layer_norm_in(s m))` as `rfd4_seqfeat.ln_linear_eval` (row kernel + GEMM, the bf16 weight a cached
+  form) and the write `(z + pi pj) m m` as `rfd4_pair_write` (it was seven broadcast / cast launches, ~80 us of 145 per update): N 128
+  591.9 -> 512.9 (**1.154x**), N 256 1456.2 -> 1211.8 (1.202x). (2) without autograd the bf16 weights of the token block and of its
+  conditioning (`bf16_flat(static=True)`, the norm weights' stack) are `param_forms` a captured graph reads from its eager warm-up (a capture
+  recorded the 29 cast launches of a pass and every replay ran them): N 128 591.9 -> 533.9 (**1.109x**), N 256 1.046x. Both: N 128 1.295x,
+  N 256 1.263x. (3) on top of (1) + (2): the masked-row skip plan and the live row blocks are made once per trunk pass instead of per TriMul /
+  PairTransition (`h100_b200style_mskip.shared_plan`, `rfd4_pair_transition.shared_live`; bit-identical): 1.030x (N 256 1.011x); the
+  PairTransition's bf16 W2 and folded W' / (u, v) cached forms: 1.012x (1.004x); `rfd4_step_glue` (pair input norm + modulation, the recycle's
+  norm and `z_init + z_cycle(z)` into the graph's buffer, native sampler only): 1.031x (N 256 1.052x); together **1.086x** (N 256 1.067x),
+  all of it N 128 1.406x, N 256 1.348x against `old`. Accuracy: rms / max error to fp64 of `ln_linear_eval`, the pair update and the new
+  step-glue outputs not above PyTorch's bf16 recipe (tests/gpu/test_rfd4_seqfeat.py, test_rfd4_trunk.py, test_rfd4_step_glue.py); the
+  sampled coordinates of a design differ from the old tree's by 0.04 A on average (max 0.23 A; the same seed, bf16 roundings).
+
 - **1** (2026-12-09): first version: the H100 kernels of `benchmarks/rfd4_proteina` (token block, conditioning Linears, shared pair bias,
   PairTransition, TriangleMultiplication with the single-to-pair write).
 

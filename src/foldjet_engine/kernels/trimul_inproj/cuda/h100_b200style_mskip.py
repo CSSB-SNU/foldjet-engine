@@ -16,6 +16,7 @@ spread over every CTA. Per-tile outputs do not depend on the order: results stay
                                 plan[2 + R :] the row-pair order (R = B N)
 """
 
+import contextlib
 import functools
 import hashlib
 import re
@@ -72,12 +73,39 @@ def _unit():
     return T.load_unit(str(T.compile_text(_SOURCE, flags)), "b200style_mskip")
 
 
+#: ``shared_plan`` on: one plan per scope (set False to make one per call, as before)
+SHARE = True
+_SHARED: list = []
+
+
+@contextlib.contextmanager
+def shared_plan(token_mask):
+    """Within the block every ``plan`` of a mask at this address and shape is the one plan made at the first call: a trunk pass (no autograd)
+    runs its TriMuls over one token mask, and the plan is a function of that mask only (7 pair updates x 2 TriMuls of an RFD4 pass: 14
+    launches of the plan kernel, one needed). The caller guarantees the mask is not written to inside the block. A graph captured inside
+    the block makes the plan in the graph, once per replay."""
+    if not SHARE or torch.is_grad_enabled():
+        yield
+        return
+    _SHARED.append([(token_mask.data_ptr(), tuple(token_mask.shape), token_mask.dtype), None])
+    try:
+        yield
+    finally:
+        _SHARED.pop()
+
+
 def plan(token_mask):
     """The skip plan of a bool token mask [B N] (contiguous; B N even)."""
     r = token_mask.numel()
     assert token_mask.dtype == torch.bool and token_mask.is_contiguous() and r % 2 == 0
+    shared = _SHARED[-1] if _SHARED else None
+    key = (token_mask.data_ptr(), tuple(token_mask.shape), token_mask.dtype)
+    if shared is not None and shared[0] == key and shared[1] is not None:
+        return shared[1]
     out = torch.empty((2 + r + r // 2,), device=token_mask.device, dtype=torch.int32)
     _unit().kernel("mw_mskip_plan").launch((1, 1, 1), (1024, 1, 1), [token_mask, out, r])
+    if shared is not None and shared[0] == key:
+        shared[1] = out
     return out
 
 
