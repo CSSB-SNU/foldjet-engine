@@ -1,6 +1,9 @@
-"""The AlphaProtein-Novo denoiser's per-block kernels (``step.cu``): modulation (add + LayerNorm + sigmoid gate), SwiGLU, and the gated bf16
+"""CUDA kernels of the AlphaProtein-Novo denoiser block (``step.cu``): modulation (add + LayerNorm + sigmoid gate), SwiGLU, and the gated bf16
 self- / cross-attention with a pair-logit bias. They replace what Inductor generated for the block (and cuDNN's SDPA plus its head-major copies);
-the GEMMs stay cuBLAS / cuBLASLt calls of the module."""
+the GEMMs stay cuBLAS / cuBLASLt calls of the module.
+
+One extension (``apnovo_step_v1``), multi-arch SASS (sm80 / sm90 / sm100; no PTX: nothing JIT-compiles at first call, and an sm120 card takes the
+reference path, ``_device.card_supported``), built by ``kernels/_prebuild`` (family ``apnovo_step``)."""
 
 from __future__ import annotations
 
@@ -40,14 +43,17 @@ def ln_rows(x: torch.Tensor, scale: torch.Tensor | None, bias: torch.Tensor | No
 
 
 def swiglu(t: torch.Tensor) -> torch.Tensor:
+    """``silu(t[:, :n]) * t[:, n:]`` of a contiguous fp32 gate | up projection ``[R, 2n]``."""
     return _ext().swiglu(t)
 
 
 def attn_self(p: torch.Tensor, bias: torch.Tensor, scale: float) -> torch.Tensor:
+    """Gated bf16 self-attention: ``p [B, L, 4, H, 32]`` fp32 (q, k, v, gate of one GEMM), ``bias [B, H, L, L]`` bf16; returns ``[B, L, H * 32]`` fp32."""
     return _ext().attn_self(p, bias, scale)
 
 
 def attn_cross(p: torch.Tensor, kv: torch.Tensor, bias: torch.Tensor, scale: float) -> torch.Tensor:
+    """Gated bf16 cross-attention of the queries ``p`` over the motif rows ``kv``, with the pair-logit ``bias``."""
     return _ext().attn_cross(p, kv, bias, scale)
 
 
@@ -69,6 +75,6 @@ def gate_merge(o: torch.Tensor, p: torch.Tensor, gate: int) -> torch.Tensor:
 
 def prebuild(target):
     """The build of the denoiser step kernels (kernels/_prebuild.py, family ``apnovo_step``): one multi-arch extension (sm80 / sm90 / sm100); the model
-    has no requirements row, so the list is fixed, as for ``esm_if1_step``."""
+    has no requirements row (``APNovoDenoiser`` takes a ``DenoiserInput``, not a tensor kwargs dict), so the list is fixed (``_prebuild.FIXED_LISTS``)."""
     if target.arch in ("sm80", "sm90", "sm100"):
         yield _ext

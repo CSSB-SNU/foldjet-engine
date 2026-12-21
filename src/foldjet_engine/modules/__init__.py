@@ -26,12 +26,20 @@ One file per op family; a folder only where a family needs several files:
     smooth_lddt.py SmoothLddtLoss (the diffusion loss, AF3 Algorithm 27)
     stream.py      StreamAddCast / stream_add_cast (an fp32 residual stream's add fused with the next operation's bf16 cast)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
-    esm3.py        RotaryQK, SwiGLUGate (the ESM3 trunk block's rotary embedding of q / k and SwiGLU gate; no parameters)
+    esm3.py        RotaryQK, SwiGLUGate, GeometricAttentionCore (the ESM3 trunk block's rotary embedding of q / k, SwiGLU gate and geometric-attention core; no parameters)
+    esm_if1/       ESMIF1, ESMIF1DecoderStep (ESM-IF1 inverse folding: GVP encoder, Transformer decoder, the decoding step as a backend module)
+    apnovo/        APNovoDenoiser (AlphaProtein Novo's denoiser, upstream Flax parameter names)
     pair_embed.py  PairEmbedAdaLN, PairEmbedGeom, PairEmbedCA (La-Proteina's pair embeddings: the denoiser's pair builder, the
                    autoencoder's encoder / decoder pair)
     token_pair_init.py  TokenPairInit (the input feature embedder's token-pair initialisation: left + right + relative-position and
                    bond Linears)
     ipa.py         InvariantPointAttention (AlphaFold 2 / AlphaFold-Multimer structure module: the point attention with the frames)
+    boltz_step_rows.py  AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead (a Boltz-2 / BoltzGen diffusion step's atom <-> token row transfers; no parameters)
+    mini_triangle.py  MiniTriangularUpdate (BoltzGen's bi-directional triangular update)
+    token_distance.py TokenDistanceEncoder (BoltzGen's per-backbone-atom distance pair feature)
+    rfd4_ae.py, rfd4_embed.py, rfd4_heads.py, rfd4_seqfeat.py  the H100 kernel connections of RFD4-Proteina's AE encoder, pair builder, output heads / losses and
+                   per-token features (functions that attach to upstream's modules, not classes)
+    dit_variant_cuda.py, _anthropic.py, _cueq.py  the A100 'cuda' paths of the Boltz-2 / RoseTTAFold3 / Chai-1 block variants; the loaders of the "anthropic" and "cueq" backends
     init.py        apply_init / describe_init: parameter initialisation from presets (init_presets/*.yaml) and config (docs/init.md)
 """
 

@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from foldjet_engine.kernels import esm3_trunk as ops
+from foldjet_engine.kernels._device import card_reason
 from foldjet_engine.modules.primitives import BackendModule, key_mask, random_input, stream_shape, wide
 
 
@@ -62,8 +63,8 @@ class RotaryQK(BackendModule):
     def _supports_cuda(self, query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> str | None:
         if not query.is_cuda:
             return "the kernel runs on CUDA tensors only"
-        if not ops.card_supported(query.device):
-            return f"no kernel image for compute capability {torch.cuda.get_device_capability(query.device)} (built: sm80 / sm90 / sm100)"
+        if (reason := card_reason(query.device)) is not None:
+            return reason
         if query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16:
             return f"dtype {query.dtype} / {key.dtype}: the kernel takes bfloat16 activations"
         if cos.dtype != torch.float32 or sin.dtype != torch.float32:
@@ -118,8 +119,8 @@ class SwiGLUGate(BackendModule):
     def _supports_cuda(self, x: torch.Tensor) -> str | None:
         if not x.is_cuda:
             return "the kernel runs on CUDA tensors only"
-        if not ops.card_supported(x.device):
-            return f"no kernel image for compute capability {torch.cuda.get_device_capability(x.device)} (built: sm80 / sm90 / sm100)"
+        if (reason := card_reason(x.device)) is not None:
+            return reason
         if x.dtype != torch.bfloat16:
             return f"dtype {x.dtype}: the kernel takes bfloat16"
         if torch.is_grad_enabled() and x.requires_grad:
@@ -188,10 +189,8 @@ class GeometricAttentionCore(BackendModule):
     def _supports_cuda(self, query_dist, key_dist, query_rot, key_rot, value, rotation_weight, distance_weight, valid) -> str | None:
         if not query_dist.is_cuda:
             return "the kernel runs on CUDA tensors only"
-        if not ops.card_supported(query_dist.device):
-            return (
-                f"no kernel image for compute capability {torch.cuda.get_device_capability(query_dist.device)} (built: sm80 / sm90 / sm100)"
-            )
+        if (reason := card_reason(query_dist.device)) is not None:
+            return reason
         if torch.is_grad_enabled() and any(
             t.requires_grad for t in (query_dist, key_dist, query_rot, key_rot, value, rotation_weight, distance_weight)
         ):

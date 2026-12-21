@@ -1,7 +1,8 @@
-"""CUDA kernels of the elementwise parts of the ESM3 trunk block (``esm3_trunk.cu``): the rotary embedding of query and key, and the SwiGLU gate.
+"""CUDA kernels of the ESM3 trunk block (``esm3_trunk.cu``): the rotary embedding of query and key, the SwiGLU gate and the geometric-attention core.
 
 One extension (``esm3_trunk_v1``), multi-arch SASS (sm80 / sm90 / sm100; no PTX: nothing JIT-compiles at first call, and an sm120 card takes the
-reference path), built by ``kernels/_prebuild`` (family ``esm3_trunk``). Both launches reproduce the torch statements they replace bit for bit.
+reference path, ``_device.card_supported``), built by ``kernels/_prebuild`` (family ``esm3_trunk``). The rotary and SwiGLU launches reproduce the torch
+statements they replace bit for bit; the geometric-attention core (online softmax) agrees to fp32 rounding.
 """
 
 from __future__ import annotations
@@ -26,14 +27,6 @@ def _ext():
     )
 
 
-def card_supported(device: torch.device | int | str | None = None) -> bool:
-    """Whether the extension carries a kernel image for ``device`` (sm80 / any 8.x, sm90, sm100)."""
-    if not torch.cuda.is_available():
-        return False
-    major, minor = torch.cuda.get_device_capability(device)
-    return major == 8 or (major, minor) in ((9, 0), (10, 0))
-
-
 def rotary_qk(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, heads: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``q, k [B, L, H * D]`` bf16, ``cos, sin [L, D]`` fp32 -> both rotated, ``[B, L, H, D]``."""
     out = _ext().rotary_qk(q, k, cos, sin, heads)
@@ -43,13 +36,6 @@ def rotary_qk(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Te
 def swiglu(x: torch.Tensor) -> torch.Tensor:
     """``x [..., 2 * H]`` bf16 (gate | up) -> ``silu(gate) * up`` ``[..., H]``."""
     return _ext().swiglu(x.reshape(-1, x.shape[-1])).view(*x.shape[:-1], x.shape[-1] // 2)
-
-
-def prebuild(target, rows):
-    """The build of the ESM3 trunk elementwise family (kernels/_prebuild.py): one shape-independent multi-arch extension, built when some row of
-    ``RotaryQK`` / ``SwiGLUGate`` (the modules that launch it) needs the family."""
-    if rows and target.arch in ("sm80", "sm90", "sm100"):
-        yield _ext
 
 
 def geometric_attention(
@@ -64,3 +50,10 @@ def geometric_attention(
 ) -> torch.Tensor:
     """The attention core of ESM3's geometric attention, ``[B, L, V, 3]`` fp32 in and out (see ``modules/esm3.GeometricAttentionCore``)."""
     return _ext().geometric_attention(qd, kd, qr, kr, val, rot_w, dist_w, valid)
+
+
+def prebuild(target, rows):
+    """The build of the ESM3 trunk family (kernels/_prebuild.py): one shape-independent multi-arch extension, built when some row of
+    ``RotaryQK`` / ``SwiGLUGate`` / ``GeometricAttentionCore`` (the modules that launch it) needs the family."""
+    if rows and target.arch in ("sm80", "sm90", "sm100"):
+        yield _ext

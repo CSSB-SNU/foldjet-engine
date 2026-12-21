@@ -3,7 +3,7 @@
 The ten ``rfd4_*`` families (autoencoder encoder / trainer, embedding, heads, optimiser, pair-bias attention, pair transition, pair write,
 sequence features, token attention) are H100 (sm_90a) hand CUDA, each ONE shape-independent extension (every size is a launch parameter),
 loaded by the function-style connectors and ``modules/rfd4*.py``. No requirements row names them (the RFD4 modules have none), so the list is
-fixed, as for the families whose build does not depend on a shape: it keeps the loaders' own functions, so a planned artifact has the key
+fixed (``_prebuild.FIXED_LISTS``): it keeps the loaders' own functions, so a planned artifact has the key
 the runtime computes.
 """
 
