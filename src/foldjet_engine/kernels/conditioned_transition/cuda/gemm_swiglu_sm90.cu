@@ -57,7 +57,7 @@ gemm_swiglu_sm90(const __grid_constant__ CUtensorMap mA, const __grid_constant__
   const int tid = threadIdx.x, wg = tid >> 7, wtid = tid & 127, warp = wtid >> 5, lane = tid & 31;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + C::BAR);
   uint64_t* empty = full + NSTAGE;
-  const int MT = M / TBM, NT = H / HT, KB = K / TBK, ntiles = MT * NT;
+  const int MT = (M + TBM - 1) / TBM, NT = H / HT, KB = K / TBK, ntiles = MT * NT;
   if (tid == 0) {
     for (int s = 0; s < NSTAGE; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 2); }
     fence_barrier_init();
@@ -186,10 +186,10 @@ template <bool F32, int HTW, bool UP = false>
 void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, int64_t sms, bool pdl = false) {
   using C = Cfg<F32, HTW, UP>;
   const int64_t M = x.size(0), K = x.size(1), H = h.size(1);
-  TORCH_CHECK(M % TBM == 0 && K % C::TBK == 0 && H % C::HT == 0, "shapes: M % 128, K % (64 bf16 / 32 fp32), H % HT");
+  TORCH_CHECK(M % 64 == 0 && K % C::TBK == 0 && H % C::HT == 0, "shapes: M % 64 (a last 128-row tile of 64 rows loads zeros and stores clipped), K % (64 bf16 / 32 fp32), H % HT");
   const auto mA = map2d(x.data_ptr(), F32, M, K, x.stride(0), C::TBK, TBM), mB = map2d(wab.data_ptr(), F32, (UP ? 3 : 2) * H, K, K, C::TBK, C::TBN),
              mH = map2d(h.data_ptr(), F32, M, H, H, F32 ? 32 : 64, 64);
-  const int tiles = (int)((M / TBM) * (H / C::HT));
+  const int tiles = (int)(((M + TBM - 1) / TBM) * (H / C::HT));
   cudaFuncSetAttribute(gemm_swiglu_sm90<F32, HTW, UP>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM + 1024);
   // pdl: a programmatic dependent launch (every thread waits on griddepcontrol.wait before touching global memory)
   cudaLaunchConfig_t cfg{};
@@ -208,7 +208,7 @@ void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, int64_t sms, bo
 }  // namespace
 
 // x [M, K] (row stride may exceed K), wab [2H, K] packed per 256-row tile (see the header), h [M, H]: all bf16, or all fp32
-// (TF32 tensor cores). M % 128 == 0, K % 64 (bf16) / 32 (fp32) == 0, H % 128 == 0. grid: min(tiles, sms).
+// (TF32 tensor cores). M % 64 == 0 (a last 64-row tile: zero-filled loads, clipped stores), K % 64 (bf16) / 32 (fp32) == 0, H % 128 == 0. grid: min(tiles, sms).
 // (A variant that also stored [a | b] for the training backward, through the same staging tile, measured 731 us at
 // M = 36864 against 380 for cuBLAS + the row pass: the extra stores serialise the epilogue. Not kept.)
 // up: Boltz-2's up-gate transition, h = silu(a) b u: wab [3H, K] packed per 192-row tile [Wa 64 | Wb 64 | Wu 64] (bf16, ht 64).
