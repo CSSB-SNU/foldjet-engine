@@ -77,7 +77,7 @@ class Transition(BackendModule, MasterWeights):
         "cuda:b200_sm100": 67,  # fp32 with TF32 off runs on the IEEE fp32 CUDA chain (kernels/ieee_f32)
         "triton:b200_sm100": 22,
         "cuda:a5000_sm86": 1,  # own forward tile table, no folded LayerNorm, D 256 / n 2 bf16 inference refused to Triton
-        "cuda:a6000_sm86": 1,
+        "cuda:a6000_sm86": 2,  # + fp32 training at D 768 / n 2, few rows, refused to Triton (A6000 only)
     }
 
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
@@ -460,6 +460,20 @@ class Transition(BackendModule, MasterWeights):
                 f"{rows} rows with a gradient: the sm_80 Transition kernels take at most {limit} rows per call (one launch's work lists / row "
                 "grid); inference splits the rows, training does not"
             )
+        if (
+            sm86(x)
+            and x.dtype is torch.float32
+            and torch.is_grad_enabled()
+            and (x.requires_grad or any(p.requires_grad for p in self.parameters()))
+            and self.d_hidden == 768
+            and wa.shape[0] == 1536
+            and rows <= 4096
+            and torch.cuda.get_device_properties(x.device).multi_processor_count == 84
+        ):
+            # RTX A6000: the fp32 training step of D 768 / n 2 at few rows spends half its time in the per-step weight forms (fp32 -> scaled fp16:
+            # stats, apply and two scale passes, 0.10 ms of 0.22) and no tile / split choice of the sweep (dual 12 / 2 / 0, squeeze 0 / 2 / 3 / 11,
+            # K splits 1 .. 8) gets below 0.205 ms against Triton's 0.158 ms (L 128, CUDA graph, L2 flushed), so the call is Triton's
+            return "fp32 training at D 768 / n 2 with at most 4096 rows on the RTX A6000: Triton's fused kernels are 25-30 % faster there (measured)"
         if x.dtype is torch.float32:
             if not fused_wide_sm80.f32_supported(x, wa, ws):
                 return (
