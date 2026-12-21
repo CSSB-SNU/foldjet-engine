@@ -107,6 +107,8 @@ RECIPES: dict[str, str] = {
     "ipa": "foldjet_engine.kernels.ipa.cuda:prebuild",
     "msa_attention": "foldjet_engine.kernels.msa_attention.cuda:prebuild",
     "esm_if1_step": "foldjet_engine.kernels.esm_if1_step:prebuild",
+    "rfd4": "foldjet_engine.kernels.rfd4_prebuild:prebuild",
+    "stream_add": "foldjet_engine.kernels.stream_add.cuda:prebuild",
 }
 
 
