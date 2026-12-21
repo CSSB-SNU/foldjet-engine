@@ -119,6 +119,8 @@ def _gelu(x: Tensor) -> Tensor:
 
 #: Set by the cuda backend around its forward: the row LayerNorm of the fp32 tensors then runs as the engine kernel (``kernels/apnovo_step``).
 _ENGINE_LN = [False]
+#: With autograd on (training), the row LayerNorm is ``F.layer_norm``; False: the explicit formula (the A/B of ``tools/design_measure/apnovo_train_bench.py``).
+_TORCH_LN_GRAD = [True]
 
 
 def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5) -> Tensor:
@@ -127,6 +129,10 @@ def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5)
         from foldjet_engine.kernels import apnovo_step
 
         return apnovo_step.ln_rows(x, scale, bias)
+    if _TORCH_LN_GRAD[0] and torch.is_grad_enabled() and x.dtype == torch.float32 and eps == 1e-5:
+        # training: torch's fused layer norm (one forward and one backward kernel) instead of ~10 elementwise ops each way; the two-pass variance differs from
+        # Flax's fast variance by rounding only. Never reached under no_grad, so no inference result changes.
+        return F.layer_norm(x, (x.shape[-1],), scale, bias, eps)
     dtype = x.dtype
     x = x.to(torch.promote_types(dtype, torch.float32))
     mean = x.mean(-1, keepdim=True)
