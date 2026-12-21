@@ -210,7 +210,7 @@ def test_h100_pair_update_inference_glue():
     model = _randomised(RFD4Trunk(config), 0).cuda().eval()
     fast = RFD4Trunk(config, backend="cuda").cuda().eval()
     fast.load_state_dict(model.state_dict())
-    s, z, cond, mask = _inputs(config, 192, "cuda")
+    s, z, _cond, mask = _inputs(config, 192, "cuda")
     pair = mask[:, :, None] & mask[:, None, :]
     ref64 = RFD4Trunk(config).cuda().eval().double()
     ref64.load_state_dict({k: v.double() for k, v in model.state_dict().items()})
