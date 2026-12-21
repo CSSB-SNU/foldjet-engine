@@ -57,6 +57,7 @@ not measured by the current measurer.
 | InvariantPointAttention | [h100/ipa.md](h100/ipa.md) |
 | PairEmbedAdaLN / PairEmbedGeom / PairEmbedCA, TokenPairInit | [h100/pair_embed.md](h100/pair_embed.md) |
 | ProteinMPNN | [h100/mpnn.md](h100/mpnn.md) |
+| LigandMPNN, StreamAddCast, ParallelResidual, the Boltz step-row ops (AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead), the RFD4 connections, RotaryQK, SwiGLUGate, GeometricAttentionCore, ESMIF1DecoderStep, APNovoDenoiser | no design note of their own: the family table in [kernels.md](kernels.md#families), the class pages in [module_reference.md](module_reference.md) and the per-class history in [version_history/](version_history/) |
 
 ### B200 development log (`b200/`)
 
