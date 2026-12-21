@@ -1,4 +1,3 @@
-# ruff: noqa: E501, N806
 """The AlphaProtein Novo denoiser: conditioning embeddings, a 32-block transformer with self- and cross-attention over the unindexed motif, and the output heads.
 
 Re-implementation (not a copy) of the network of ``github.com/google-deepmind/alphaprotein-novo`` (Apache-2.0, Copyright 2026 Google LLC), written
@@ -19,7 +18,6 @@ from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
-
 from torch import Tensor, nn
 
 #: Residue-type alphabet: 20 amino acids + UNK; ligand elements follow (``NUM_LIGAND_ELEMS``); the vocabulary adds one more token.
@@ -43,6 +41,8 @@ class APNovoConfig:
     use_bf16: bool = True
     #: layers upstream runs at XLA's default precision use TF32 (as upstream does on this card); False: strict fp32 everywhere
     tf32: bool = True
+    #: the prepared path's GEMMs go through cuBLASLt (its heuristics pick better kernels for the skinny M = L x K shapes of one design than cuBLAS's default; same TF32 math)
+    cublaslt: bool = True
     #: ``jax.random.normal/uniform(PRNGKey(42))`` of ``random_fourier_encoding`` -- a fixed table of the network, not a parameter file.
     fourier_weight: tuple[float, ...] = field(default=(), repr=False)
     fourier_bias: tuple[float, ...] = field(default=(), repr=False)
@@ -97,6 +97,18 @@ def _tf32(on: bool):
         yield
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+@contextlib.contextmanager
+def _blas(lt: bool):
+    """cuBLASLt as the matmul library for the ops dispatched inside (the choice is made at dispatch, so a captured graph bakes it in)."""
+    previous = torch.backends.cuda.preferred_blas_library()
+    if lt:
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+    try:
+        yield
+    finally:
+        torch.backends.cuda.preferred_blas_library(previous)
 
 
 def _gelu(x: Tensor) -> Tensor:
@@ -447,7 +459,7 @@ class APNovoDenoiser(nn.Module):
 
     # -- prepared path: folded / fused weights, one SDPA per attention, TF32 only where upstream's default precision applies ------------------
     @torch.no_grad()
-    def prepare(self, *, compile: bool = True) -> APNovoDenoiser:  # noqa: A002
+    def prepare(self, *, compile: bool = True) -> APNovoDenoiser:
         """Build the fused inference weights and (``compile``) the three compiled regions. Leaves the parameters untouched, so the generic path
         (:meth:`forward` before ``prepare``, used for the fp64 reference) stays available on another instance."""
         cfg = self.cfg
@@ -457,7 +469,7 @@ class APNovoDenoiser(nn.Module):
         folded = [_fold_block(b, cfg) for b in self.transformer.blocks]
         qs = [f[0] for f in folded]
         ks = [f[1] for f in folded]
-        stack = lambda i, src: torch.stack([s[i] for s in src]).contiguous()  # noqa: E731
+        stack = lambda i, src: torch.stack([s[i] for s in src]).contiguous()
         shared = (
             stack(0, qs).transpose(1, 2).contiguous(), stack(1, qs)[:, None, :].contiguous(),  # [NB, 192, 3072], [NB, 1, 3072]
             torch.cat([k[0] for k in ks]).contiguous(), torch.cat([k[1] for k in ks]).contiguous(),
@@ -493,6 +505,10 @@ class APNovoDenoiser(nn.Module):
         return act, keys, _ln(single, None, None), _ln(usingle, None, None), pl, kl, cb, coords, mask, noise
 
     def _forward_fast(self, x: DenoiserInput) -> DenoiserOutput:
+        with _blas(self.cfg.cublaslt):
+            return self._forward_fast_blas(x)
+
+    def _forward_fast_blas(self, x: DenoiserInput) -> DenoiserOutput:
         embed, pre, body, head, shared, blocks = self._fast
         with _tf32(False):
             act, keys, qhat, khat, pl, kl, cb, coords, mask, noise = embed(x)
@@ -668,7 +684,7 @@ def _keys_all(keys: Tensor, khat: Tensor, kl: Tensor, kw: tuple[Tensor, ...], sc
     return kv.to(dt).permute(0, 3, 1, 4, 2, 5).contiguous()  # [NB, 2, B, H, K, D] head-major
 
 
-def _fast_block(act, mq, kv, pl, cb, w, scale, heads: int = 8, dim: int = 32):  # noqa: ANN001
+def _fast_block(act, mq, kv, pl, cb, w, scale, heads: int = 8, dim: int = 32):
     """``mq`` ``[B, L, 3072]`` conditioning modulation of this block, ``kv`` ``[2, B, H, K, D]`` its keys/values from the motif rows."""
     s0w, s0b, s0o, s0ob, cqw, cqb, co, cob, t1w, t1b, t2w, t2b = w
     mq = mq.view(act.shape[0], act.shape[1], 3072)
@@ -687,7 +703,7 @@ def _fast_block(act, mq, kv, pl, cb, w, scale, heads: int = 8, dim: int = 32):  
     return act + F.linear(F.silu(a) * b, t2w, t2b)
 
 
-def _pre(qhat, khat, keys, kl, shared, scale, dt):  # noqa: ANN001
+def _pre(qhat, khat, keys, kl, shared, scale, dt):
     """Per-step work that does not depend on the activations: the conditioning modulation of every block and the motif rows' k/v of every block."""
     mq_w, mq_b, mk_w, mk_b, s1w, s1b, s1o, s1ob, ckw = shared
     nb = mq_w.shape[0]
