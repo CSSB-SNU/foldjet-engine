@@ -123,6 +123,28 @@ _ENGINE_LN = [False]
 _TORCH_LN_GRAD = [True]
 
 
+#: Training-path fusions (autograd on, fp32 CUDA; ``kernels/apnovo_step/train_ops``), one switch each (the A/B of ``tools/design_measure/apnovo_train_bench.py``):
+#: ``dense`` bias gradient by the column-sum kernel and a contiguous weight gradient, ``ada`` the adaptive LayerNorm forward + backward, ``gate`` the gated head
+#: merge, ``swiglu`` the SwiGLU, ``res`` the residual add of a block fused into the next adaptive LayerNorm.
+_TRAIN_FUSE = {"dense": True, "ada": True, "gate": True, "swiglu": True, "res": True}
+
+
+def _fused(name: str, *tensors: Tensor) -> bool:
+    """Whether the training op ``name`` serves these tensors now (autograd on, fp32 CUDA, a card the build covers)."""
+    if not _TRAIN_FUSE[name] or not torch.is_grad_enabled():
+        return False
+    from foldjet_engine.kernels.apnovo_step import train_ops
+
+    return train_ops.usable(*tensors)
+
+
+def _folded_ok(cfg: APNovoConfig) -> bool:
+    """The widths the folded modulation kernels serve (``train_ops.folded``)."""
+    from foldjet_engine.kernels.apnovo_step import train_ops
+
+    return train_ops.folded(cfg.channel, cfg.seq_channel)
+
+
 def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5) -> Tensor:
     """Flax LayerNorm with ``use_fast_variance``: ``var = E[x^2] - E[x]^2`` (clipped at 0), fp32 inside."""
     if _ENGINE_LN[0] and not torch.is_grad_enabled() and x.is_cuda and x.dtype == torch.float32 and eps == 1e-5 and x.is_contiguous():
@@ -172,6 +194,12 @@ class Dense(nn.Module):
         self.bias = nn.Parameter(torch.zeros(o)) if bias else None
 
     def forward(self, x: Tensor) -> Tensor:
+        if x.requires_grad or self.weights.requires_grad:
+            if _fused("dense", x, self.weights):
+                from foldjet_engine.kernels.apnovo_step import train_ops
+
+                with contextlib.nullcontext() if self.strict else _tf32(self.tf32 and not self.highest):
+                    return train_ops.dense(x, self.weights, self.bias)
         if self.strict:
             return F.linear(x, self.weights.t().to(x.dtype), None if self.bias is None else self.bias.to(x.dtype))
         with _tf32(self.tf32 and not self.highest and x.dtype == torch.float32):
@@ -187,7 +215,21 @@ class AdaLN(nn.Module):
         self.single_cond_scale = Dense(cond, c)
         self.single_cond_bias = Dense(cond, c, bias=False)
 
-    def forward(self, x: Tensor, cond: Tensor) -> Tensor:
+    def folded_modulation(self, normed: Tensor) -> Tensor:
+        """``[scale | bias]`` ``[.., 2C]`` of the conditioning ``normed`` (already normalised, no affine): the conditioning LayerNorm's affine is folded into
+        the weights and biases of the two projections (one GEMM; ``train_ops.fold_conditioning``)."""
+        from foldjet_engine.kernels.apnovo_step import train_ops
+
+        ln, sd, bd = self.single_cond_layer_norm, self.single_cond_scale, self.single_cond_bias
+        weff, beff = train_ops.fold_conditioning(ln.scale, ln.bias, sd.weights, bd.weights, sd.bias)
+        with contextlib.nullcontext() if sd.strict else _tf32(sd.tf32 and not sd.highest):
+            return train_ops.dense(normed, weff, beff)
+
+    def forward(self, x: Tensor, cond: Tensor, normed: bool = False) -> Tensor:
+        if normed:  # ``cond`` is the normalised conditioning (``Transformer.forward``)
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            return train_ops.ada_mod(x, self.folded_modulation(cond))
         x = _ln(x, None, None)
         cond = self.single_cond_layer_norm(cond)
         scale, bias = self.single_cond_scale(cond), self.single_cond_bias(cond)
@@ -213,28 +255,44 @@ class _Attn(nn.Module):
         self.output_projection = Dense(h * d, c)
 
     def forward(
-        self, act: Tensor, cond: Tensor, mask: Tensor, bias: Tensor | None, keys: Tensor | None = None, keys_cond: Tensor | None = None
+        self,
+        act: Tensor,
+        cond: Tensor,
+        mask: Tensor,
+        bias: Tensor | None,
+        keys: Tensor | None = None,
+        keys_cond: Tensor | None = None,
+        normed: bool = False,
     ) -> Tensor:
+        if self.cross:
+            qa = self.queries_layer_norm(act, cond, normed)
+            ka = self.keys_layer_norm(keys, keys_cond, normed)
+        else:
+            qa = ka = self.input_layer_norm(act, cond, normed)
+        return self.attend(qa, ka, mask, bias)
+
+    def attend(self, qa: Tensor, ka: Tensor, mask: Tensor, bias: Tensor | None) -> Tensor:
+        """The attention from the modulated inputs ``qa`` (queries, gate) and ``ka`` (keys, values) to the output projection."""
         cfg = self.cfg
         h, d = cfg.heads, cfg.attn_dim
-        if self.cross:
-            qa = self.queries_layer_norm(act, cond)
-            ka = self.keys_layer_norm(keys, keys_cond)
-        else:
-            qa = ka = self.input_layer_norm(act, cond)
         dt = torch.bfloat16 if cfg.use_bf16 else qa.dtype
         B, Lq = qa.shape[:2]
         Lk = ka.shape[1]
         q = self.q_projection(qa.to(dt)).view(B, Lq, h, d)
         k = self.k_projection(ka.to(dt)).view(B, Lk, h, d)
         v = self.v_projection(ka.to(dt)).view(B, Lk, h, d)
+        if _fused("gate", qa):
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            avg = attention(q, k, v, bias, mask, d**-0.5, cfg.tf32, heads_first=True).to(qa.dtype)
+            return self.output_projection(train_ops.gate_merge(avg, self.gating_query(qa)))
         avg = attention(q, k, v, bias, mask, d**-0.5, cfg.tf32).to(qa.dtype)
         gate = self.gating_query(qa).view(B, Lq, h, d)
         avg = avg * torch.sigmoid(gate)
         return self.output_projection(avg.reshape(B, Lq, h * d))
 
 
-def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float, tf32: bool = False) -> Tensor:
+def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float, tf32: bool = False, heads_first: bool = False) -> Tensor:
     """tokamax's XLA ``dot_product_attention`` as the upstream calls it. ``q,k,v`` are ``[B, T, H, D]``; ``bias`` ``[B, H, T, t]`` or None; ``mask`` ``[B, t]``.
 
     Logits are the exact products accumulated in fp32, scaled, plus the bias; masked keys take the dtype's lowest value (a row with no
@@ -250,7 +308,8 @@ def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor
     logits = torch.where(mask[:, None, None, :] > 0, logits, torch.finfo(wide).min)
     w = torch.softmax(logits, dim=-1)
     with _tf32(tf32 and wide == torch.float32):
-        return torch.matmul(w, vf).transpose(1, 2).to(low)
+        out = torch.matmul(w, vf)
+    return out.to(low) if heads_first else out.transpose(1, 2).to(low)
 
 
 class Transition(nn.Module):
@@ -262,8 +321,17 @@ class Transition(nn.Module):
         self.transition1 = Dense(c, n * 2)
         self.transition2 = Dense(n, c)
 
-    def forward(self, act: Tensor, cond: Tensor) -> Tensor:
-        a, b = self.transition1(self.input_layer_norm(act, cond)).chunk(2, dim=-1)
+    def forward(self, act: Tensor, cond: Tensor, normed: bool = False) -> Tensor:
+        return self.apply(self.input_layer_norm(act, cond, normed))
+
+    def apply(self, h: Tensor) -> Tensor:
+        """The transition of the modulated input ``h``."""
+        t = self.transition1(h)
+        if _fused("swiglu", t):
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            return self.transition2(train_ops.swiglu(t))
+        a, b = t.chunk(2, dim=-1)
         return self.transition2(F.silu(a) * b)
 
 
@@ -275,11 +343,23 @@ class Block(nn.Module):
         self.CrossAttention_0 = _Attn(cfg, True)
         self.Transition_0 = Transition(cfg)
 
-    def forward(self, act, keys, qmask, kmask, qcond, kcond, pair_logits, keys_pair_logits):
-        act = act + self.SelfAttention_0(act, qcond, qmask, pair_logits)
-        keys = keys + self.SelfAttention_1(keys, kcond, kmask, keys_pair_logits)
-        act = act + self.CrossAttention_0(act, qcond, kmask, None, keys, kcond)
-        return act + self.Transition_0(act, qcond)
+    def forward(self, act, keys, qmask, kmask, qcond, kcond, pair_logits, keys_pair_logits, normed: bool = False):
+        """``normed``: ``qcond`` / ``kcond`` are the normalised conditioning (``Transformer.forward``; the training fusions)."""
+        if normed and _fused("res", act, keys):
+            # the residual add of each sublayer is the first op of the next adaptive LayerNorm (one kernel, one fewer gradient accumulation)
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            ca, tr = self.CrossAttention_0, self.Transition_0
+            d0 = self.SelfAttention_0(act, qcond, qmask, pair_logits, normed=True)
+            dk = self.SelfAttention_1(keys, kcond, kmask, keys_pair_logits, normed=True)
+            _, ka = train_ops.res_ada_mod(keys, dk, ca.keys_layer_norm.folded_modulation(kcond))
+            act, qa = train_ops.res_ada_mod(act, d0, ca.queries_layer_norm.folded_modulation(qcond))
+            act, h = train_ops.res_ada_mod(act, ca.attend(qa, ka, kmask, None), tr.input_layer_norm.folded_modulation(qcond))
+            return act + tr.apply(h)
+        act = act + self.SelfAttention_0(act, qcond, qmask, pair_logits, normed=normed)
+        keys = keys + self.SelfAttention_1(keys, kcond, kmask, keys_pair_logits, normed=normed)
+        act = act + self.CrossAttention_0(act, qcond, kmask, None, keys, kcond, normed)
+        return act + self.Transition_0(act, qcond, normed)
 
 
 class Transformer(nn.Module):
@@ -298,8 +378,14 @@ class Transformer(nn.Module):
         dt = torch.bfloat16 if self.cfg.use_bf16 else pa.dtype
         pl = self.pair_logits_projection(pa).permute(0, 3, 1, 2).to(dt)
         kl = self.keys_pair_logits_projection(ka).permute(0, 3, 1, 2).to(dt)
+        normed = False
+        if qcond.ndim == 3 and kcond.ndim == 3 and _fused("ada", qcond, kcond) and _folded_ok(self.cfg):
+            # the conditioning LayerNorm of every adaptive LayerNorm is the same normalisation of the same tensor: once here, its affine is folded into
+            # each projection (``AdaLN.folded_modulation``)
+            qcond, kcond = (F.layer_norm(c, (c.shape[-1],)) for c in (qcond, kcond))
+            normed = True
         for block in self.blocks:
-            act = block(act, keys, qmask, kmask, qcond, kcond, pl, kl)
+            act = block(act, keys, qmask, kmask, qcond, kcond, pl, kl, normed)
         return act
 
 
