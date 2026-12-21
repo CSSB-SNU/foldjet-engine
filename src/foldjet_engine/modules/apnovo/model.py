@@ -122,7 +122,6 @@ _ENGINE_LN = [False]
 #: With autograd on (training), the row LayerNorm is ``F.layer_norm``; False: the explicit formula (the A/B of ``tools/design_measure/apnovo_train_bench.py``).
 _TORCH_LN_GRAD = [True]
 
-
 #: Training-path fusions (autograd on, fp32 CUDA; ``kernels/apnovo_step/train_ops``), one switch each (the A/B of ``tools/design_measure/apnovo_train_ab.py``):
 #: ``dense`` bias gradient by the column-sum kernel and a contiguous weight gradient, ``ada`` the adaptive LayerNorm modulation (the conditioning LayerNorm
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).

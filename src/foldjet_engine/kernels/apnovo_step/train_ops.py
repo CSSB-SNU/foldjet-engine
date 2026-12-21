@@ -117,3 +117,14 @@ def prebuild(target):
     """The build of the training kernels (kernels/_prebuild.py, family ``apnovo_train``): one multi-arch extension; fixed list (``_prebuild.FIXED_LISTS``)."""
     if target.arch in ("sm80", "sm90", "sm100"):
         yield _ext
+
+
+def optimizer_tail(
+    params: list[Tensor], grads: list[Tensor], exp_avg: list[Tensor], exp_avg_sq: list[Tensor], ema: list[Tensor],
+    step: Tensor, lr: Tensor, ema_w: Tensor, *, clip: float, betas: tuple[float, float], eps: float, weight_decay: float,
+) -> Tensor:
+    """Global gradient norm, clipping, the AdamW update and the EMA update (``ema += ema_w * (param - ema)``) in one pass over the parameters; the
+    gradients are clipped in registers, not rewritten. ``step`` is the step counter, already incremented, of a representative parameter. Returns the
+    norm (0-d). fp32 contiguous CUDA tensors, the bias-corrected AdamW of ``torch.optim.AdamW`` (decoupled decay, no amsgrad)."""
+    out = _ext().opt_tail(params, grads, exp_avg, exp_avg_sq, ema, step, lr, ema_w, clip, betas[0], betas[1], eps, weight_decay)
+    return out[0]

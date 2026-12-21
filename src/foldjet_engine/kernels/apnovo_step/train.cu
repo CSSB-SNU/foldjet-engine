@@ -315,10 +315,137 @@ at::Tensor colsum(at::Tensor dy) {
   return out;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// Optimiser tail: global gradient norm (deterministic two-stage sum), clip coefficient, AdamW step and the EMA update in ONE pass over the parameters.
+// fp32 contiguous tensors; the pointers travel as kernel arguments (<= kMaxT tensors a launch), so the launches are graph-capture safe.
+constexpr int kMaxT = 40, kChunk = 4096, kThreads = 256;
+struct Multi {
+  float* p[kMaxT];
+  float* g[kMaxT];
+  float* m[kMaxT];
+  float* v[kMaxT];
+  float* e[kMaxT];
+  long n[kMaxT];
+  int blk0[kMaxT + 1];
+  int nt;
+};
+
+__device__ __forceinline__ int find_tensor(const Multi& M, int b) {
+  int t = 0;
+  while (t + 1 < M.nt && b >= M.blk0[t + 1]) ++t;
+  return t;
+}
+
+__global__ void __launch_bounds__(kThreads) sumsq_k(Multi M, float* __restrict__ part, int base) {
+  const int b = blockIdx.x, t = find_tensor(M, b);
+  const long lo = (long)(b - M.blk0[t]) * kChunk, hi = min(lo + (long)kChunk, M.n[t]);
+  const float* g = M.g[t];
+  float s = 0.f;
+  for (long i = lo + threadIdx.x; i < hi; i += kThreads) s += g[i] * g[i];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  __shared__ float w[kThreads / 32];
+  if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float r = 0.f;
+    for (int i = 0; i < kThreads / 32; ++i) r += w[i];
+    part[base + b] = r;
+  }
+}
+
+// one block: norm = sqrt(sum part), coef = min(1, clip / (norm + 1e-6)); out[0] = norm, out[1] = coef
+__global__ void fin_k(const float* __restrict__ part, int n, float clip, float* __restrict__ out) {
+  double s = 0.0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) s += (double)part[i];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  __shared__ double w[32];
+  if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    double r = 0.0;
+    for (int i = 0; i < (int)(blockDim.x >> 5); ++i) r += w[i];
+    const float norm = (float)sqrt(r);
+    out[0] = norm;
+    out[1] = fminf(1.f, clip / (norm + 1e-6f));
+  }
+}
+
+__global__ void __launch_bounds__(kThreads) upd_k(Multi M, const float* __restrict__ nc, const float* __restrict__ lr, const float* __restrict__ step,
+                                                  const float* __restrict__ emaw, float b1, float b2, float eps, float wd) {
+  const int b = blockIdx.x, t = find_tensor(M, b);
+  const long lo = (long)(b - M.blk0[t]) * kChunk, hi = min(lo + (long)kChunk, M.n[t]);
+  const float coef = nc[1], lrv = *lr, s = *step, w = *emaw;
+  const float bc1 = 1.f - powf(b1, s), bc2s = sqrtf(1.f - powf(b2, s));
+  const float step_size = lrv / bc1, decay = 1.f - lrv * wd;
+  float *p = M.p[t], *m = M.m[t], *v = M.v[t], *e = M.e[t];
+  const float* g = M.g[t];
+  for (long i = lo + threadIdx.x; i < hi; i += kThreads) {
+    const float gr = g[i] * coef;
+    float mm = m[i], vv = v[i], pp = p[i] * decay;
+    mm += (gr - mm) * (1.f - b1);
+    vv = b2 * vv + (1.f - b2) * gr * gr;
+    pp -= step_size * mm / (sqrtf(vv) / bc2s + eps);
+    m[i] = mm;
+    v[i] = vv;
+    p[i] = pp;
+    e[i] += w * (pp - e[i]);
+  }
+}
+
+// Returns [norm, coef]. step: the (already incremented) step counter of the first parameter, lr / emaw: 0-d fp32 CUDA tensors.
+at::Tensor opt_tail(std::vector<at::Tensor> params, std::vector<at::Tensor> grads, std::vector<at::Tensor> ms, std::vector<at::Tensor> vs, std::vector<at::Tensor> emas,
+                    at::Tensor step, at::Tensor lr, at::Tensor emaw, double clip, double b1, double b2, double eps, double wd) {
+  const size_t T = params.size();
+  TORCH_CHECK(grads.size() == T && ms.size() == T && vs.size() == T && emas.size() == T, "opt_tail: list lengths");
+  const c10::cuda::CUDAGuard guard(params[0].device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  std::vector<Multi> launches;
+  std::vector<int> bases;
+  int total = 0;
+  Multi cur;
+  cur.nt = 0;
+  cur.blk0[0] = 0;
+  auto flush = [&]() {
+    if (cur.nt == 0) return;
+    launches.push_back(cur);
+    bases.push_back(total);
+    total += cur.blk0[cur.nt];
+    cur.nt = 0;
+    cur.blk0[0] = 0;
+  };
+  for (size_t i = 0; i < T; ++i) {
+    for (const at::Tensor* x : {&params[i], &grads[i], &ms[i], &vs[i], &emas[i]})
+      TORCH_CHECK(x->is_cuda() && x->scalar_type() == at::kFloat && x->is_contiguous() && x->numel() == params[i].numel(), "opt_tail: fp32 contiguous tensors of one shape");
+    if (params[i].numel() == 0) continue;
+    if (cur.nt == kMaxT) flush();
+    const int k = cur.nt++;
+    cur.p[k] = params[i].data_ptr<float>();
+    cur.g[k] = grads[i].data_ptr<float>();
+    cur.m[k] = ms[i].data_ptr<float>();
+    cur.v[k] = vs[i].data_ptr<float>();
+    cur.e[k] = emas[i].data_ptr<float>();
+    cur.n[k] = params[i].numel();
+    cur.blk0[k + 1] = cur.blk0[k] + (int)((cur.n[k] + kChunk - 1) / kChunk);
+  }
+  flush();
+  at::Tensor part = at::empty({total}, params[0].options()), out = at::empty({2}, params[0].options());
+  for (size_t l = 0; l < launches.size(); ++l)
+    sumsq_k<<<launches[l].blk0[launches[l].nt], kThreads, 0, stream>>>(launches[l], part.data_ptr<float>(), bases[l]);
+  fin_k<<<1, 1024, 0, stream>>>(part.data_ptr<float>(), total, (float)clip, out.data_ptr<float>());
+  for (size_t l = 0; l < launches.size(); ++l)
+    upd_k<<<launches[l].blk0[launches[l].nt], kThreads, 0, stream>>>(launches[l], out.data_ptr<float>(), lr.data_ptr<float>(), step.data_ptr<float>(), emaw.data_ptr<float>(), (float)b1,
+                                                                    (float)b2, (float)eps, (float)wd);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ada_fwd", &ada_fwd, "y = sigmoid(sb[:, :C]) * LN(x) + sb[:, C:]; (y, stats)", py::arg("x"), py::arg("sb"));
   m.def("ada_bwd", &ada_bwd, "adaptive LayerNorm backward (dx, dsb)", py::arg("x"), py::arg("sb"), py::arg("st"), py::arg("dy"));
   m.def("colsum", &colsum, "sum over rows of [R, N]", py::arg("dy"));
   m.def("fold_fwd", &fold_fwd, "folded conditioning weights (Weff, beff)", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("bs"));
   m.def("fold_bwd", &fold_bwd, "gradients of the folded conditioning weights", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("dweff"), py::arg("dbeff"));
+  m.def("opt_tail", &opt_tail, "grad norm + clip + AdamW + EMA in one pass; returns [norm, coef]");
 }
