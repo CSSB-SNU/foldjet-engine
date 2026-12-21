@@ -32,7 +32,7 @@ class MiniTriangularUpdate(BackendModule, MasterWeights):
 
     # history: docs/version_history/modules.mini_triangle.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
 
     backends = ("pytorch", "cuda")
 
@@ -97,6 +97,26 @@ class MiniTriangularUpdate(BackendModule, MasterWeights):
         w_out = torch.cat([self.to_out.weight, self.to_out_gate.weight], 0).to(cdt)  # [2D, D/2]
         x = self.ln_in(pair)
         y = F.linear(x.to(cdt), w_in)  # [B, N, N, 2D]
+        from foldjet_engine.kernels import design_glue
+
+        # the gates and the layout changes around the two matmuls are one launch each (kernels/design_glue, forward and backward); a pair mask
+        # of its own ([B, N, N]), an sm120 card or ``FOLDJET_DESIGN_GLUE_OFF=mtu`` take the torch statements
+        glue = (
+            not design_glue.off("mtu")
+            and design_glue.supported(y)
+            and D <= 256
+            and q <= 64
+            and (mask is None or mask.dim() in (2, 3))
+        )
+        fp32 = pair.dtype == torch.float32
+        if glue:
+            planes = design_glue.mtu_in(y, None if mask is None else mask.bool())  # [4, B * q, N, N]
+            o1 = torch.bmm(planes[0], planes[1].transpose(1, 2))
+            o2 = torch.bmm(planes[2].transpose(1, 2), planes[3])
+            o = design_glue.mtu_cat(o1, o2, B, fp32=fp32)  # [B, N, N, D/2]
+            o = self.ln_out(o)
+            z = F.linear(o.to(cdt), w_out)
+            return design_glue.gate_mul(z, fp32=fp32)
         x = y[..., :D] * torch.sigmoid(y[..., D:])
         m = self._mask2d(mask, x)
         if m is not None:
