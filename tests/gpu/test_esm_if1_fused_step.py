@@ -60,3 +60,63 @@ def test_fused_step_matches_the_unfused_step_against_float64(autocast):
     assert errs[True] <= 1.1 * errs[False] + 1e-6
     again = _steps(m.decoder, torch.bfloat16 if autocast else torch.float32, enc, toks, 64, autocast)
     assert torch.equal(again, outs[True])
+
+
+def _cross_reference(q, k, v, key_mask, rows):
+    """float64 cross-attention of ``q [B * R, H * 64]`` over ``k, v [B, H, T, 64]`` (True in ``key_mask [B, T]`` = a real key)."""
+    batch, heads, keys, hd = k.shape
+    qq = q.double().view(batch, rows, heads, hd).transpose(1, 2) * hd**-0.5
+    scores = qq @ k.double().transpose(-1, -2)
+    scores = scores.masked_fill(~key_mask[:, None, None, :], float("-inf"))
+    out = scores.softmax(-1) @ v.double()
+    return out.transpose(1, 2).reshape(batch * rows, heads * hd)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(("batch", "rows", "keys"), [(1, 4, 64), (2, 13, 200), (1, 256, 320)])
+def test_cross_attention_kernel_matches_float64_and_sdpa(dtype, batch, rows, keys):
+    from foldjet_engine.kernels import esm_if1_step as ops
+    from foldjet_engine.modules.esm_if1.model import sdpa
+
+    torch.manual_seed(1)
+    heads = 8
+    q = torch.randn(batch * rows, heads * 64, device="cuda").to(dtype)
+    k = torch.randn(batch, heads, keys, 64, device="cuda").to(dtype)
+    v = torch.randn(batch, heads, keys, 64, device="cuda").to(dtype)
+    mask = torch.rand(batch, keys, device="cuda") > 0.2
+    mask[:, 0] = True
+    ref = _cross_reference(q, k, v, mask, rows)
+    assert ops.cross_attention_usable(q, k)
+    out = ops.cross_attention(q, k, v, mask, rows)
+    old = sdpa(q.view(batch, rows, heads, 64).transpose(1, 2) * 0.125, k, v, mask[:, None, None, :]).transpose(1, 2).reshape(batch * rows, -1)
+    err_new = float((out.double() - ref).pow(2).mean().sqrt())
+    err_old = float((old.double() - ref).pow(2).mean().sqrt())
+    assert err_new <= 1.1 * err_old + 1e-6, (err_new, err_old)
+    assert torch.equal(out, ops.cross_attention(q, k, v, mask, rows))
+
+
+@pytest.mark.parametrize(("batch", "nodes", "k", "width"), [(1, 40, 6, 64), (2, 97, 30, 1792)])
+def test_segment_mean_matches_the_incidence_gemm_and_float64(batch, nodes, k, width):
+    from foldjet_engine.kernels import esm_if1_step as ops
+
+    torch.manual_seed(2)
+    edges = nodes * k
+    merged = torch.randn(batch, edges, width, device="cuda")
+    dest = torch.randint(0, nodes, (batch, edges), device="cuda")
+    weight = (torch.rand(batch, edges, device="cuda") > 0.2).float()
+    merged = merged * weight[..., None]
+    total = torch.zeros(batch, nodes, width, dtype=torch.float64, device="cuda")
+    count = torch.zeros(batch, nodes, dtype=torch.float64, device="cuda")
+    for b in range(batch):
+        total[b].index_add_(0, dest[b], merged[b].double())
+        count[b].index_add_(0, dest[b], weight[b].double())
+    ref = total / count.clamp(min=1)[..., None]
+    incidence = torch.zeros(batch, nodes, edges, device="cuda")
+    incidence.scatter_(1, dest.unsqueeze(1), 1.0)
+    old = torch.bmm(incidence, merged) / torch.bmm(incidence, weight.unsqueeze(-1)).clamp(min=1)
+    assert ops.segment_mean_usable(merged)
+    out = ops.segment_mean(merged, dest, weight, nodes)
+    err_new = float((out.double() - ref).pow(2).mean().sqrt())
+    err_old = float((old.double() - ref).pow(2).mean().sqrt())
+    assert err_new <= 1.1 * err_old + 1e-7, (err_new, err_old)
+    assert torch.equal(out, ops.segment_mean(merged, dest, weight, nodes))

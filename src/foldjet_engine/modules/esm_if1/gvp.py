@@ -16,6 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from foldjet_engine.kernels import esm_if1_step as fused_ops
+
 
 def nan_to_num(t: torch.Tensor) -> torch.Tensor:
     return torch.where(torch.isfinite(t), t, torch.zeros((), dtype=t.dtype, device=t.device))
@@ -195,6 +197,7 @@ class GVPConv(nn.Module):
         modules += [GVP(dims, dims, vector_gate=vector_gate) for _ in range(n_layers - 2)]
         modules.append(GVP(dims, dims, activations=(None, None)))
         self.message_func = nn.Sequential(*modules)
+        self.fused = False  # set by ESMIF1.connect: the aggregation on the segmented-sum kernel
 
     def forward(self, s, v, edge_s, edge_v, index, valid):
         """``s [B, L, S]``, ``v [B, L, V, 3]``, edge tensors ``[B, L, K, ...]``, ``index [B, L, K]`` (destination node), ``valid [B, L, K]``."""
@@ -208,6 +211,11 @@ class GVPConv(nn.Module):
         merged = torch.cat([out_s, out_v.flatten(-2)], -1) * valid.unsqueeze(-1).to(out_s.dtype)
         merged_flat = merged.reshape(batch, length * k, -1)
         weight = valid.reshape(batch, -1).to(merged.dtype)
+        if self.fused and fused_ops.segment_mean_usable(merged_flat):
+            # the same mean as a segmented sum over the edges sorted by destination (a fixed order too): one read of the messages instead of the dense GEMM below
+            total = fused_ops.segment_mean(merged_flat, flat, weight, length)
+            so = out_s.shape[-1]
+            return total[..., :so], total[..., so:].reshape(batch, length, -1, 3)
         if batch * length * length * k * merged.element_size() <= _DENSE_AGGREGATE_BYTES:
             # the mean at the destination as one GEMM with the (0/1) incidence matrix: a fixed summation order, so the result is the same bits on every
             # run (``scatter_add_`` accumulates with atomics in whatever order the threads arrive: a bf16 decoder amplifies that into other sequences)

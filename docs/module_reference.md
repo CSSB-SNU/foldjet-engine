@@ -752,7 +752,7 @@ logits `[B, R, vocabulary]`) as a backend module.
 
 `pytorch`: the reference, plain torch ops (`F.linear`, `nn.LayerNorm`, two batched GEMMs + softmax for the one-query self-attention,
 memory-efficient SDPA for the cross-attention). `cuda`: the same step with the residual add + LayerNorm + cast of every norm as one launch
-and the cache write + one-query self-attention as one launch per layer (`kernels/esm_if1_step`, prebuilt for sm80 / sm90 / sm100; the
+and the cache write + one-query self-attention and the cross-attention as one launch per layer each (`kernels/esm_if1_step`, prebuilt for sm80 / sm90 / sm100; the
 GEMMs stay cuBLAS). The module has no parameters: it reads the decoder's (held by plain attribute, so the state dict is the decoder's own).
 
 ## FlatQKNormAugmentedAttention

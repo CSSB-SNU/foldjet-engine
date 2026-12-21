@@ -13,4 +13,12 @@ Each entry: `- **N** (date): text`.
 ### cuda
 
 - **1** (2026-12-21): the step on the `kernels/esm_if1_step` kernels (sm80 / sm90 / sm100): the residual add + LayerNorm + cast of every norm in one
-  launch and the cache write + one-query self-attention of a layer in one launch; the GEMMs stay cuBLAS, the cross-attention stays SDPA.
+  launch and the cache write + one-query self-attention of a layer in one launch; the GEMMs stay cuBLAS, the cross-attention stays SDPA (cuda = 2 below: one launch).
+
+### backend_versions
+
+- **cuda = 2** (2026-12-21): the cross-attention of the step (the R sample rows of a backbone over its encoder keys) in one launch (`kernels/esm_if1_step/cross_attention.cu`:
+  fp32 scores and softmax, the key mask read in place, bitwise reproducible) instead of memory-efficient SDPA plus the three launches that turn its boolean mask into an
+  additive one in every layer of every step; `ESMIF1.connect()` on a `cuda` card also selects the segmented-sum aggregation of the GVP messages
+  (`kernels/esm_if1_step/segment_mean.cu`, a stable sort of the edges by destination) in place of the dense 0 / 1 incidence GEMM of the encoder. Error against float64 not worse than
+  the paths replaced (`tests/gpu/test_esm_if1_fused_step.py`).

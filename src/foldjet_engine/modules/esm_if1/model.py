@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -338,9 +339,14 @@ class ESMIF1Decoder(nn.Module):
                 delta = attn.out_proj(attn.merge(o))
             cross = layer.encoder_attn
             h = norm(layer.encoder_attn_layer_norm)  # [B*R, 1, D]
-            q = cross.split(cross.q_proj(h.reshape(batch, rows, -1)))  # [B, H, R, hd]
-            o = sdpa(q, cross_k[i].to(q.dtype), cross_v[i].to(q.dtype), cross_mask)
-            delta = cross.out_proj(cross.merge(o).reshape(batch * rows, 1, -1))
+            qp = cross.q_proj(h.reshape(batch * rows, -1))  # [B*R, D]
+            if use_attention and fused_ops.cross_attention_usable(qp, cross_k[i]) and cross_mask.is_contiguous():
+                # one launch: the R rows of a backbone over its encoder keys (fp32 scores and softmax, the key mask read in place)
+                delta = cross.out_proj(fused_ops.cross_attention(qp, cross_k[i], cross_v[i], cross_mask.view(batch, -1), rows).view(batch * rows, 1, -1))
+            else:
+                q = cross.split(qp.view(batch, rows, -1))  # [B, H, R, hd]
+                o = sdpa(q, cross_k[i].to(q.dtype), cross_v[i].to(q.dtype), cross_mask)
+                delta = cross.out_proj(cross.merge(o).reshape(batch * rows, 1, -1))
             delta = layer.fc2(F.relu(layer.fc1(norm(layer.final_layer_norm))))
         return self.output_projection(norm(self.layer_norm)).reshape(batch, rows, c.vocabulary)
 
@@ -351,7 +357,7 @@ class ESMIF1DecoderStep(BackendModule):
 
     ``pytorch``: the reference, plain torch ops (``F.linear``, ``nn.LayerNorm``, two batched GEMMs + softmax for the one-query self-attention,
     memory-efficient SDPA for the cross-attention). ``cuda``: the same step with the residual add + LayerNorm + cast of every norm as one launch
-    and the cache write + one-query self-attention as one launch per layer (``kernels/esm_if1_step``, prebuilt for sm80 / sm90 / sm100; the
+    and the cache write + one-query self-attention and the cross-attention as one launch per layer each (``kernels/esm_if1_step``, prebuilt for sm80 / sm90 / sm100; the
     GEMMs stay cuBLAS). The module has no parameters: it reads the decoder's (held by plain attribute, so the state dict is the decoder's own).
     """
 
@@ -359,6 +365,7 @@ class ESMIF1DecoderStep(BackendModule):
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
 
     backends = ("pytorch", "cuda")
+    backend_versions: ClassVar[dict[str, int]] = {"cuda": 2}  # the cross-attention of the step in one launch (kernels/esm_if1_step/cross_attention.cu)
 
     def __init__(self, decoder: ESMIF1Decoder, backend: str = "pytorch") -> None:
         super().__init__()
@@ -418,6 +425,9 @@ class ESMIF1(BackendModule):
         device = torch.device(device) if device is not None else self.decoder.embed_tokens.weight.device
         backend = "cuda" if device.type == "cuda" and card_supported(device) else "pytorch"
         self.decoder.step_op.set_backend(backend)
+        for module in self.encoder.gvp_encoder.modules():  # the GVP aggregation as a segmented sum (kernels/esm_if1_step/segment_mean.cu) where the step is on cuda
+            if isinstance(module, gvp.GVPConv):
+                module.fused = backend == "cuda"
         return backend
 
     def _forward_pytorch(
