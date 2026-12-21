@@ -8,6 +8,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 |---|---|---|
 | [`AdaptiveLayerNorm`](#adaptivelayernorm) | `pytorch`, `triton` | Adaptive LayerNorm. |
 | [`AdaptiveRMSNorm`](#adaptivermsnorm) | `pytorch`, `triton` | ESMFold2's atom AdaLN: an affine-free RMSNorm of the activation, SiLU (not a LayerNorm) of the conditioning, and the identity-centred scale with no bias on either projection. |
+| [`AddLayerNorm`](#addlayernorm) | `pytorch`, `cuda` | A scaled residual add and the LayerNorm that follows it. |
 | [`AlignEuler`](#aligneuler) | `pytorch`, `anthropic`, `cuda`, `triton` | The post-denoiser part of one sampler step: the Euler update from `noisy` Kabsch-aligned onto the denoiser's `denoised` (weights `mask`). |
 | [`APNovoDenoiser`](#apnovodenoiser) | `pytorch`, `cuda` | `Denoiser` of upstream: `forward(DenoiserInput) -> DenoiserOutput`. |
 | [`AtomDiT`](#atomdit) | — | `AtomDiT(model=..., *args, **kwargs)`: builds `ATOM_DIT_MODELS[model](*args, **kwargs)` (the model's own class, not a wrapper: its state dict has the model class's keys). |
@@ -55,6 +56,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`ParallelResidual`](#parallelresidual) | `pytorch`, `cuda`, `triton` | `parallel_residual` as a module (no parameters): `forward(x, y0, y1=None, y2=None, y3=None)` -> `x + sum_i (y_i - x)` over the given branches. `d` (the channel width) and `branches` (the branch count) shape the measurement inputs only. |
 | [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass. |
 | [`ProteinMPNN`](#proteinmpnn) | `pytorch`, `triton`, `cuda` | ProteinMPNN preserving the frozen reference mathematics. |
+| [`QKNormRotary`](#qknormrotary) | `pytorch`, `cuda` | The LayerNorms of the query and the key and their rotary embedding, straight from the packed projection of the ESM3 attention. |
 | [`RFD4AttentionBlock`](#rfd4attentionblock) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> s`. |
 | [`RFD4PairUpdate`](#rfd4pairupdate) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], mask [B, N] bool) -> z`: the hadamard single-to-pair write, both triangle multiplications and the pair transition. |
 | [`RFD4Trunk`](#rfd4trunk) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> (s, z)`: one trunk pass (see the module docstring). |
@@ -134,6 +136,28 @@ comes back in `x`'s dtype. A part of the ESMFold2 atom block, not a requirements
 `backend="triton"`: `kernels/rmsnorm/triton.triton_rmsnorm_adamod` (the RMSNorm with the modulation projections in one kernel,
 forward and backward) on `silu(cond)`; its gate output (the kernel always writes one) is not used. bf16 or fp32, CUDA. No requirement
 row builds this class on its own (MiniWorld / ESMFold2 run it inside the fused SWA block): covered by the GPU tests, not measured.
+
+## AddLayerNorm
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+AddLayerNorm(width: int = 1536, alpha: float = 1.0, eps: float = 1e-05, *, backend: str = 'pytorch')
+forward(x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None)
+```
+
+A scaled residual add and the LayerNorm that follows it:
+
+```text
+z = x + alpha * y                  # one rounding to the activation dtype (`torch.add(x, y, alpha=alpha)`)
+return z, LayerNorm(z)             # both are used: z is the residual stream, the LayerNorm feeds the next sub-layer
+```
+
+`forward(x, y, weight, bias=None)`: `x` / `y` `[..., width]`, `weight` (and `bias`) `[width]` (the module that owns them stays with the caller);
+`alpha` (ESM3: `1 / sqrt(n_layers / 36)`) and `eps` are fixed at construction.
+
+`pytorch`: the two statements (fp32 statistics). `cuda` (`kernels/esm3_trunk`, `esm3_fused.cu`): one launch, one warp per row; bf16, fp32
+weights, no autograd.
 
 ## AlignEuler
 
@@ -1411,6 +1435,28 @@ kernels), so the backend refuses there.
 
 Forward: Logits `[B, output_vocabulary, L]` (or log-probabilities `[B, L, output_vocabulary]` with `return_log_prob`).
 
+## QKNormRotary
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+QKNormRotary(n_heads: int = 24, d_head: int = 64, eps: float = 1e-05, *, backend: str = 'pytorch')
+forward(qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor)
+```
+
+The LayerNorms of the query and the key and their rotary embedding, straight from the packed projection of the ESM3 attention:
+
+```text
+q, k, _ = qkv.chunk(3, -1);  q = RotaryQK(LayerNorm_q(q));  k = RotaryQK(LayerNorm_k(k))
+```
+
+`forward(qkv, q_weight, k_weight, cos, sin)`: `qkv [B, L, 3 * n_heads * d_head]` (the output of the `Linear` before the attention; the value
+block is left to the caller), the two LayerNorm weights `[n_heads * d_head]` (the LayerNorms have no bias in ESM3; the modules that own the
+weights stay with the caller), `cos` / `sin` `[L, d_head]` fp32 (`rotary_tables`). Returns the query and the key `[B, L, n_heads, d_head]`.
+
+`pytorch`: the statements above (fp32 statistics, the LayerNorm result rounded to the activation dtype before the rotary). `cuda`
+(`kernels/esm3_trunk`, `esm3_fused.cu`): one launch for both, one warp per row; bf16 or fp32, fp32 weights, no autograd.
+
 ## RFD4AttentionBlock
 
 Backends: `pytorch`, `triton`, `cuda`. Version: 1.
@@ -1597,8 +1643,8 @@ forward(x: torch.Tensor)
 The gate of the SwiGLU feed-forward: `forward(x [..., 2 * hidden])` -> `silu(x[..., :hidden]) * x[..., hidden:]` `[..., hidden]` (the
 projection `Linear(d, 2 * hidden)` before it and `Linear(hidden, d)` after it stay with the caller).
 
-`"cuda"`: one launch (`kernels/esm3_trunk`); bf16, no autograd. The reference rounds the silu to the activation dtype before the product, and
-so does the kernel.
+`"cuda"`: one launch (`kernels/esm3_trunk`); bf16 or fp32, no autograd. The reference rounds the silu to the activation dtype before the
+product, and so does the kernel.
 
 ## TokenDiT
 

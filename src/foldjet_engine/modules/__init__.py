@@ -26,7 +26,7 @@ One file per op family; a folder only where a family needs several files:
     smooth_lddt.py SmoothLddtLoss (the diffusion loss, AF3 Algorithm 27)
     stream.py      StreamAddCast / stream_add_cast (an fp32 residual stream's add fused with the next operation's bf16 cast)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
-    esm3.py        RotaryQK, SwiGLUGate, GeometricAttentionCore (the ESM3 trunk block's rotary embedding of q / k, SwiGLU gate and geometric-attention core; no parameters)
+    esm3.py        RotaryQK, SwiGLUGate, GeometricAttentionCore, QKNormRotary, AddLayerNorm (the ESM3 trunk block's rotary embedding of q / k, SwiGLU gate, geometric-attention core, the fused q / k LayerNorm + rotary and the fused residual add + LayerNorm; no parameters)
     esm_if1/       ESMIF1, ESMIF1DecoderStep (ESM-IF1 inverse folding: GVP encoder, Transformer decoder, the decoding step as a backend module)
     apnovo/        APNovoDenoiser (AlphaProtein Novo's denoiser, upstream Flax parameter names)
     pair_embed.py  PairEmbedAdaLN, PairEmbedGeom, PairEmbedCA (La-Proteina's pair embeddings: the denoiser's pair builder, the
@@ -66,7 +66,7 @@ from foldjet_engine.modules.attention import (
 )
 from foldjet_engine.modules.dit_stack import AtomDiTStack, TokenDiTStack, from_shared_pair
 from foldjet_engine.modules.embedder import InputFeatureEmbedder
-from foldjet_engine.modules.esm3 import GeometricAttentionCore, RotaryQK, SwiGLUGate
+from foldjet_engine.modules.esm3 import AddLayerNorm, GeometricAttentionCore, QKNormRotary, RotaryQK, SwiGLUGate
 from foldjet_engine.modules.init import apply_init, describe_init
 from foldjet_engine.modules.ipa import InvariantPointAttention, load_af2_multimer_state_dict
 from foldjet_engine.modules.msa import (
@@ -115,6 +115,7 @@ from foldjet_engine.modules.triangle import (
 __all__ = [
     "AdaptiveLayerNorm",
     "AdaptiveRMSNorm",
+    "AddLayerNorm",
     "AlignEuler",
     "AtomDiT",
     "AtomDiTBoltz2",
@@ -160,6 +161,7 @@ __all__ = [
     "PairformerConfig",
     "ParallelResidual",
     "PoolAtoms",
+    "QKNormRotary",
     "RFD4AttentionBlock",
     "RFD4PairUpdate",
     "RFD4Trunk",

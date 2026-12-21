@@ -827,3 +827,5 @@ msa_attention_col_dq_sm90,msa_attention,MSAColumnAttention,backward,1
 esm3_trunk_rotary_qk,esm3_trunk,RotaryQK,forward_infer,1
 esm3_trunk_swiglu,esm3_trunk,SwiGLUGate,forward_infer,1
 esm3_trunk_geom,esm3_trunk,GeometricAttentionCore,forward_infer,1
+esm3_trunk_qk_norm_rotary,esm3_trunk,QKNormRotary,forward_infer,1
+esm3_trunk_add_layernorm,esm3_trunk,AddLayerNorm,forward_infer,1
