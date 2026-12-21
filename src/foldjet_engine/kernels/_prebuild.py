@@ -107,6 +107,7 @@ RECIPES: dict[str, str] = {
     "ipa": "foldjet_engine.kernels.ipa.cuda:prebuild",
     "msa_attention": "foldjet_engine.kernels.msa_attention.cuda:prebuild",
     "esm_if1_step": "foldjet_engine.kernels.esm_if1_step:prebuild",
+    "esm3_trunk": "foldjet_engine.kernels.esm3_trunk:prebuild",
 }
 
 
@@ -592,8 +593,9 @@ def _requirements(specs: list[_nvcc.Spec]) -> int:
     planned = {s.call.get("_family") for s in specs}
     required = {r["family"] for r in rows}
     # sampler-style families with one shape-independent build, and integrations (its kernels are listed under outer_product_mean /
-    # pair_weighted_averaging), have no rows of their own by design
-    for fam in sorted(f for f in planned if f and f not in required and f != "integrations"):
+    # pair_weighted_averaging), and esm_if1_step (a fixed list: two shape-independent multi-arch extensions of the ESM-IF1 decoding step, a
+    # backend of ESMIF1DecoderStep, which has no requirements row because it is not a judged module), have no rows of their own by design
+    for fam in sorted(f for f in planned if f and f not in required and f not in ("integrations", "esm_if1_step")):
         log(f"  recipe without a requirements row: {fam}")
     for fam in sorted(f for f in required if f not in planned and f in cuda):
         log(f"  requirements family whose kernels are compiled only by other recipes: {fam}")
