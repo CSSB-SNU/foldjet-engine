@@ -127,7 +127,7 @@ _TORCH_LN_GRAD = [True]
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
 #: ``qkvg`` the projections of one activation as one GEMM, ``attn`` the training attention kernels, ``gattn`` attention + gate straight on the projection outputs, ``prep``
 #: the weight preparation of a block (projection concatenation, folded conditioning weights, gradient scatter) in a few launches.
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True, "swiglu": True}
 #: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
 _TRAIN_FORWARD = [False]
 
@@ -385,7 +385,12 @@ class Transition(nn.Module):
         self.transition2 = Dense(n, c)
 
     def forward(self, act: Tensor, cond: Tensor, normed: bool = False) -> Tensor:
-        a, b = self.transition1(self.input_layer_norm(act, cond, normed)).chunk(2, dim=-1)
+        t = self.transition1(self.input_layer_norm(act, cond, normed))
+        if _fused("swiglu", t):
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            return self.transition2(train_ops.swiglu(t))  # one forward and one backward kernel for silu(a) * b
+        a, b = t.chunk(2, dim=-1)
         return self.transition2(F.silu(a) * b)
 
 

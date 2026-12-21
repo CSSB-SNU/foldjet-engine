@@ -119,7 +119,7 @@ class _Attention(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor, scale: float):
-        o, lse = _ext().attn_fwd(q, k, v, bias, mask, scale)
+        o, lse = _ext().attn_fwd(q, k, v, bias, mask, scale, _tc())
         ctx.save_for_backward(q, k, v, bias, mask, o, lse)
         ctx.scale = scale
         return o
@@ -192,7 +192,7 @@ class _GatedAttention(torch.autograd.Function):
         same = ksrc is None
         ks = qsrc if same else ksrc
         oq, og, ok, ov = cols
-        avg, o, lse = _ext().gattn_fwd(qsrc, ks, oq, og, ok, ov, heads, bias, mask, scale)
+        avg, o, lse = _ext().gattn_fwd(qsrc, ks, oq, og, ok, ov, heads, bias, mask, scale, _tc())
         ctx.save_for_backward(qsrc, ks, bias, mask, o, lse)
         ctx.same, ctx.cols, ctx.heads, ctx.scale = same, cols, heads, scale
         return avg
@@ -410,3 +410,22 @@ def mod_bank(cond: Tensor, params: list[Tensor]) -> tuple[ModBank, tuple[Tensor,
     """The folded modulations of ``len(params) // 5`` adaptive LayerNorms of the conditioning ``cond [R, K]`` (:class:`_ModBank`)."""
     bank = ModBank(len(params) // 5)
     return bank, _ModBank.apply(cond, bank, *params)
+
+
+class _SwiGLU(torch.autograd.Function):
+    """``silu(t[:, :n]) * t[:, n:]`` of ``t [R, 2n]``: one forward and one backward kernel (the gradient is written as the full ``[R, 2n]``)."""
+
+    @staticmethod
+    def forward(ctx, t: Tensor):
+        ctx.save_for_backward(t)
+        return _ext().swiglu_fwd(t)
+
+    @staticmethod
+    def backward(ctx, dy):
+        (t,) = ctx.saved_tensors
+        return _ext().swiglu_bwd(t, dy.contiguous())
+
+
+def swiglu(t: Tensor) -> Tensor:
+    """``silu(a) * b`` of the two halves of the last dimension (``2n`` a multiple of 8)."""
+    return _SwiGLU.apply(t.reshape(-1, t.shape[-1])).view(*t.shape[:-1], t.shape[-1] // 2)
