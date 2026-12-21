@@ -118,6 +118,7 @@ RECIPES: dict[str, str] = {
     "stream_add": "foldjet_engine.kernels.stream_add.cuda:prebuild",
     "apnovo_step": "foldjet_engine.kernels.apnovo_step:prebuild",
     "apnovo_train": "foldjet_engine.kernels.apnovo_step.train_ops:prebuild",
+    "design_glue": "foldjet_engine.kernels.design_glue:prebuild",
 }
 
 
@@ -132,6 +133,7 @@ FIXED_LISTS: dict[str, str] = {
     "esm_if1_step": "a backend of ESMIF1DecoderStep, which is not a judged module",
     "apnovo_step": "a backend of APNovoDenoiser, whose input is a DenoiserInput, not a tensor kwargs dict",
     "apnovo_train": "the training ops of APNovoDenoiser (autograd Functions of the block), no requirements row, as apnovo_step",
+    "design_glue": "elementwise glue of the design connectors (ESM-C rotary, ...): autograd Functions, not judged modules",
 }
 
 
