@@ -26,6 +26,7 @@ One file per op family; a folder only where a family needs several files:
     smooth_lddt.py SmoothLddtLoss (the diffusion loss, AF3 Algorithm 27)
     stream.py      StreamAddCast / stream_add_cast (an fp32 residual stream's add fused with the next operation's bf16 cast)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
+    esm3.py        RotaryQK, SwiGLUGate (the ESM3 trunk block's rotary embedding of q / k and SwiGLU gate; no parameters)
     pair_embed.py  PairEmbedAdaLN, PairEmbedGeom, PairEmbedCA (La-Proteina's pair embeddings: the denoiser's pair builder, the
                    autoencoder's encoder / decoder pair)
     token_pair_init.py  TokenPairInit (the input feature embedder's token-pair initialisation: left + right + relative-position and
@@ -57,6 +58,7 @@ from foldjet_engine.modules.attention import (
 )
 from foldjet_engine.modules.dit_stack import AtomDiTStack, TokenDiTStack, from_shared_pair
 from foldjet_engine.modules.embedder import InputFeatureEmbedder
+from foldjet_engine.modules.esm3 import GeometricAttentionCore, RotaryQK, SwiGLUGate
 from foldjet_engine.modules.init import apply_init, describe_init
 from foldjet_engine.modules.ipa import InvariantPointAttention, load_af2_multimer_state_dict
 from foldjet_engine.modules.msa import (
@@ -127,6 +129,7 @@ __all__ = [
     "ConditionedTransition",
     "Dropout",
     "FlatQKNormAugmentedAttention",
+    "GeometricAttentionCore",
     "IdentityAdaptiveLayerNorm",
     "InputFeatureEmbedder",
     "InvariantPointAttention",
@@ -154,10 +157,12 @@ __all__ = [
     "RFD4Trunk",
     "RFD4TrunkConfig",
     "RMSNorm",
+    "RotaryQK",
     "SWA3DRoPEAttention",
     "SWAAtomTransformer",
     "SmoothLddtLoss",
     "StreamAddCast",
+    "SwiGLUGate",
     "TokenDiT",
     "TokenDiTBoltz2",
     "TokenDiTChai1",

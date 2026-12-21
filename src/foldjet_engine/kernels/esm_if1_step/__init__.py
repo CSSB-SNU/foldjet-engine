@@ -23,8 +23,24 @@ def _ext():
     )
 
 
+def card_supported(device: torch.device | int | str | None = None) -> bool:
+    """Whether the extensions carry a kernel image for ``device``: SASS for sm80 (any 8.x), sm90 and sm100, no PTX (a first-call JIT is not shipped),
+    so an sm120 card (RTX 5090) is refused and its callers take the reference path."""
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return major == 8 or (major, minor) in ((9, 0), (10, 0))
+
+
 def usable(x: torch.Tensor) -> bool:
-    return x.is_cuda and x.dtype == torch.float32 and x.is_contiguous() and x.shape[-1] % 4 == 0 and x.shape[-1] <= 1024
+    return (
+        x.is_cuda
+        and card_supported(x.device)
+        and x.dtype == torch.float32
+        and x.is_contiguous()
+        and x.shape[-1] % 4 == 0
+        and x.shape[-1] <= 1024
+    )
 
 
 def add_layernorm(x: torch.Tensor, delta: torch.Tensor | None, norm: torch.nn.LayerNorm, *, out_bf16: bool) -> torch.Tensor:
@@ -60,6 +76,7 @@ def _attn_ext():
 def attention_usable(qkv: torch.Tensor, cache: torch.Tensor, limit: int) -> bool:
     return (
         qkv.is_cuda
+        and card_supported(qkv.device)
         and qkv.dtype == cache.dtype
         and qkv.dtype in (torch.float32, torch.bfloat16)
         and qkv.is_contiguous()

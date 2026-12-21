@@ -43,7 +43,7 @@ def test_fused_step_matches_the_unfused_step_against_float64(autocast):
     enc = torch.randn(1, 24, 128, device="cuda")
     toks = torch.randint(4, 24, (1, 3, 40), device="cuda")
     ref_model = copy.deepcopy(model).double()
-    ref_model.decoder.fused = ref_model.decoder.fused_attention = False
+    ref_model.decoder.step_op.set_backend("pytorch")
     ref = _steps(ref_model.decoder, torch.float64, enc.double(), toks, None, False)
     m = copy.deepcopy(model)
     if autocast:
@@ -52,8 +52,8 @@ def test_fused_step_matches_the_unfused_step_against_float64(autocast):
                 mod.to(torch.bfloat16)
     errs = {}
     outs = {}
-    for fused in (False, True):
-        m.decoder.fused = m.decoder.fused_attention = fused
+    for fused in (False, True):  # False = the pytorch backend of the step, True = cuda
+        m.decoder.step_op.set_backend("cuda" if fused else "pytorch")
         dtype = torch.bfloat16 if autocast else torch.float32
         outs[fused] = _steps(m.decoder, dtype, enc, toks, 64, autocast)
         errs[fused] = float((outs[fused] - ref).pow(2).mean().sqrt())

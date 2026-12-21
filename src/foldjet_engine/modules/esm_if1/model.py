@@ -192,10 +192,18 @@ class ESMIF1Encoder(nn.Module):
         """``coords [B, T, 3, 3]`` (NaN / inf where missing), ``padding_mask [B, T]`` (True = padding), ``confidence [B, T]`` -> ``[B, T, dim]``."""
         coord_mask = torch.all(torch.all(torch.isfinite(coords), dim=-1), dim=-1)
         coords = gvp.nan_to_num(coords)
-        tokens = torch.where(padding_mask, torch.full_like(padding_mask, PAD, dtype=torch.long), torch.full_like(padding_mask, MASK, dtype=torch.long))
+        tokens = torch.where(
+            padding_mask, torch.full_like(padding_mask, PAD, dtype=torch.long), torch.full_like(padding_mask, MASK, dtype=torch.long)
+        )
         frames = gvp.rotation_frames(coords)
-        with torch.autocast("cuda", enabled=False):  # the GVP stack runs once per backbone and keeps fp32 (bf16 there costs most of the accuracy)
-            out_s, out_v = self.gvp_encoder(coords.float(), coord_mask, padding_mask, confidence.float()) if coords.dtype != torch.float64 else self.gvp_encoder(coords, coord_mask, padding_mask, confidence)
+        with torch.autocast(
+            "cuda", enabled=False
+        ):  # the GVP stack runs once per backbone and keeps fp32 (bf16 there costs most of the accuracy)
+            out_s, out_v = (
+                self.gvp_encoder(coords.float(), coord_mask, padding_mask, confidence.float())
+                if coords.dtype != torch.float64
+                else self.gvp_encoder(coords, coord_mask, padding_mask, confidence)
+            )
         gvp_out = self.embed_gvp_output(torch.cat([out_s, gvp.to_local(out_v, frames).flatten(-2, -1)], dim=-1))
         scalar, vector = gvp.node_features(coords, coord_mask, with_coord_mask=False)
         features = torch.cat([scalar, gvp.to_local(vector, frames).flatten(-2, -1)], dim=-1)
@@ -236,8 +244,7 @@ class ESMIF1Decoder(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(c) for _ in range(c.layers))
         self.layer_norm = nn.LayerNorm(c.embed_dim)
         self.output_projection = nn.Linear(c.embed_dim, c.vocabulary, bias=False)
-        self.fused = True  # the step's residual add + LayerNorm + cast as one CUDA launch (kernels/esm_if1_step)
-        self.fused_attention = True  # the step's cache write + one-query self-attention as one CUDA launch per layer
+        self.step_op = ESMIF1DecoderStep(self)  # the decoding step as a BackendModule: pytorch (reference) or cuda (kernels/esm_if1_step)
 
     def forward(self, tokens: torch.Tensor, encoder_out: torch.Tensor, encoder_padding: torch.Tensor) -> torch.Tensor:
         """Teacher-forced logits ``[B, L, vocabulary]`` of ``tokens [B, L]`` (the ``<cath>`` token first) given ``encoder_out [B, T, dim]``."""
@@ -266,7 +273,11 @@ class ESMIF1Decoder(nn.Module):
         shape = (c.layers, rows, c.heads, length, c.embed_dim // c.heads)
         return torch.zeros(shape, dtype=dtype, device=device), torch.zeros(shape, dtype=dtype, device=device)
 
-    def step(
+    def step(self, token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit: int | None = None) -> torch.Tensor:
+        """One decoding step through :attr:`step_op` (the BackendModule: its selected backend runs it); see :meth:`_step` for the arguments."""
+        return self.step_op(token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit)
+
+    def _step(
         self,
         token: torch.Tensor,
         position: torch.Tensor,
@@ -276,6 +287,8 @@ class ESMIF1Decoder(nn.Module):
         cross_v: torch.Tensor,
         cross_mask: torch.Tensor,
         limit: int | None = None,
+        *,
+        fused: bool = False,
     ) -> torch.Tensor:
         """Logits ``[B, R, vocabulary]`` of the token after ``token [B, R]`` at device position ``position`` ``[]``.
 
@@ -286,12 +299,14 @@ class ESMIF1Decoder(nn.Module):
         """
         batch, rows = token.shape
         c = self.config
-        x = self.embed_scale * self.embed_tokens(token.reshape(-1, 1)) + self.embed_positions.at(position).to(self.embed_tokens.weight.dtype)  # [B*R, 1, D]
+        x = self.embed_scale * self.embed_tokens(token.reshape(-1, 1)) + self.embed_positions.at(position).to(
+            self.embed_tokens.weight.dtype
+        )  # [B*R, 1, D]
         limit = self_k.shape[3] if limit is None else limit
         blocked = (torch.arange(limit, device=token.device) > position).view(1, 1, 1, -1)
         index = position.view(1)
-        use_fused = self.fused and fused_ops.usable(x)
-        use_attention = self.fused_attention and use_fused
+        use_fused = fused
+        use_attention = fused
         bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
         delta = None  # the residual branch not yet added to x: the fused kernel adds it in the norm's launch
 
@@ -310,7 +325,9 @@ class ESMIF1Decoder(nn.Module):
             qkv = attn.qkv_packed(h)  # [B*R, 1, 3 * D]
             if use_attention and fused_ops.attention_usable(qkv, self_k, limit):
                 # one launch: this position's k / v into the cache, then the query over the slots up to it (fp32 scores and softmax)
-                delta = attn.out_proj(fused_ops.decode_attention(qkv.view(batch * rows, -1), self_k[i], self_v[i], position, limit).view(batch * rows, 1, -1))
+                delta = attn.out_proj(
+                    fused_ops.decode_attention(qkv.view(batch * rows, -1), self_k[i], self_v[i], position, limit).view(batch * rows, 1, -1)
+                )
             else:
                 q, k, v = qkv.chunk(3, dim=-1)
                 q = attn.split(q)
@@ -325,6 +342,44 @@ class ESMIF1Decoder(nn.Module):
             delta = cross.out_proj(cross.merge(o).reshape(batch * rows, 1, -1))
             delta = layer.fc2(F.relu(layer.fc1(norm(layer.final_layer_norm))))
         return self.output_projection(norm(self.layer_norm)).reshape(batch, rows, c.vocabulary)
+
+
+class ESMIF1DecoderStep(BackendModule):
+    """The decoding step of :class:`ESMIF1Decoder` (``forward(token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit)`` ->
+    logits ``[B, R, vocabulary]``) as a backend module.
+
+    ``pytorch``: the reference, plain torch ops (``F.linear``, ``nn.LayerNorm``, two batched GEMMs + softmax for the one-query self-attention,
+    memory-efficient SDPA for the cross-attention). ``cuda``: the same step with the residual add + LayerNorm + cast of every norm as one launch
+    and the cache write + one-query self-attention as one launch per layer (``kernels/esm_if1_step``, prebuilt for sm80 / sm90 / sm100; the
+    GEMMs stay cuBLAS). The module has no parameters: it reads the decoder's (held by plain attribute, so the state dict is the decoder's own).
+    """
+
+    backends = ("pytorch", "cuda")
+
+    def __init__(self, decoder: ESMIF1Decoder, backend: str = "pytorch") -> None:
+        super().__init__()
+        object.__setattr__(self, "_decoder", decoder)  # not a child module: no cycle in modules() / state_dict()
+        self.set_backend(backend)
+
+    def _forward_pytorch(self, token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit=None):
+        return self._decoder._step(token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit, fused=False)
+
+    def _supports_cuda(self, token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit=None) -> str | None:
+        if not token.is_cuda:
+            return "the kernels run on CUDA tensors only"
+        if not fused_ops.card_supported(token.device):
+            return f"no kernel image for compute capability {torch.cuda.get_device_capability(token.device)} (built: sm80 / sm90 / sm100)"
+        d = self._decoder
+        if d.embed_tokens.weight.dtype != torch.float32 or d.layer_norm.weight.dtype != torch.float32:
+            return "the residual stream and the LayerNorm affines must be fp32"
+        if d.config.embed_dim % 4 or d.config.embed_dim > 1024:
+            return f"embed_dim {d.config.embed_dim}: the add + LayerNorm launch takes a multiple of 4 up to 1024"
+        if not (self_k.is_contiguous() and self_v.is_contiguous()):
+            return "the key / value cache must be contiguous"
+        return None
+
+    def _forward_cuda(self, token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit=None):
+        return self._decoder._step(token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit, fused=True)
 
 
 class ESMIF1(BackendModule):
@@ -350,5 +405,15 @@ class ESMIF1(BackendModule):
     def encode(self, coords: torch.Tensor, padding_mask: torch.Tensor, confidence: torch.Tensor) -> torch.Tensor:
         return self.encoder(coords, padding_mask, confidence)
 
-    def _forward_pytorch(self, coords: torch.Tensor, padding_mask: torch.Tensor, confidence: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+    def connect(self, device: torch.device | str | None = None) -> str:
+        """Select the backend of the decoding step for the card: ``cuda`` where ``kernels/esm_if1_step`` has an image (sm80 / sm90 / sm100),
+        else ``pytorch``. Returns the backend selected."""
+        device = torch.device(device) if device is not None else self.decoder.embed_tokens.weight.device
+        backend = "cuda" if device.type == "cuda" and fused_ops.card_supported(device) else "pytorch"
+        self.decoder.step_op.set_backend(backend)
+        return backend
+
+    def _forward_pytorch(
+        self, coords: torch.Tensor, padding_mask: torch.Tensor, confidence: torch.Tensor, tokens: torch.Tensor
+    ) -> torch.Tensor:
         return self.decoder(tokens, self.encoder(coords, padding_mask, confidence), padding_mask)
