@@ -47,9 +47,12 @@ def swiglu(t: torch.Tensor) -> torch.Tensor:
     return _ext().swiglu(t)
 
 
-def attn_self(p: torch.Tensor, bias: torch.Tensor, scale: float) -> torch.Tensor:
-    """Gated bf16 self-attention: ``p [B, L, 4, H, 32]`` fp32 (q, k, v, gate of one GEMM), ``bias [B, H, L, L]`` bf16; returns ``[B, L, H * 32]`` fp32."""
-    return _ext().attn_self(p, bias, scale)
+def attn_self(p: torch.Tensor, bias: torch.Tensor, scale: float, tc: int = 1) -> torch.Tensor:
+    """Gated bf16 self-attention: ``p [B, L, 4, H, 32]`` fp32 (q, k, v, gate of one GEMM), ``bias [B, H, L, L]`` bf16; returns ``[B, L, H * 32]`` fp32.
+
+    ``tc``: 0 the CUDA-core kernel; 1 the tensor-core kernel (``attn_tc_k``, the default; ``L`` a multiple of 32 from 128 to 512, keys split over warps), which
+    falls back to the CUDA-core one for other shapes; 2 / 3 / 4 its alternative launch shapes (4 warps, two row tiles per warp, 16 warps; the tuning)."""
+    return _ext().attn_self(p, bias, scale, tc)
 
 
 def attn_cross(p: torch.Tensor, kv: torch.Tensor, bias: torch.Tensor, scale: float) -> torch.Tensor:
