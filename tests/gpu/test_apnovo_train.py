@@ -55,65 +55,6 @@ def test_ada_mod(rows, c):
         assert _rms(a, r) < 1e-5
 
 
-@pytest.mark.parametrize("rows", [1, 37, 515])
-def test_res_ada_mod(rows):
-    from foldjet_engine.kernels.apnovo_step import train_ops as T
-
-    g = torch.Generator(device="cuda").manual_seed(2)
-    c = 512
-    leaves = [_leaf(g, rows, c, scale=3, shift=1), _leaf(g, rows, c), _leaf(g, rows, 2 * c)]
-    dy = (torch.randn(rows, c, device="cuda", generator=g), torch.randn(rows, c, device="cuda", generator=g))
-
-    def ref(a, d, sb):
-        x = a + d
-        return x, _ada_ref(x, sb[:, :c], sb[:, c:])
-
-    outs, grads = _mine_grads(T.res_ada_mod, leaves, dy)
-    routs, rgrads = _ref_grads(ref, leaves, dy)
-    for o, r in zip(outs, routs, strict=True):
-        assert _rms(o, r) < 1e-5
-    for a, r in zip(grads, rgrads, strict=True):
-        assert _rms(a, r) < 1e-5
-
-
-@pytest.mark.parametrize("shape", [(2, 8, 5, 32), (16, 8, 128, 32)])
-def test_gate_merge(shape):
-    from foldjet_engine.kernels.apnovo_step import train_ops as T
-
-    b, h, length, d = shape
-    g = torch.Generator(device="cuda").manual_seed(3)
-    leaves = [_leaf(g, *shape), _leaf(g, b, length, h * d)]
-    dy = torch.randn(b, length, h * d, device="cuda", generator=g)
-
-    def ref(o, gate):
-        return (o.transpose(1, 2) * torch.sigmoid(gate.view(b, length, h, d))).reshape(b, length, h * d)
-
-    outs, grads = _mine_grads(T.gate_merge, leaves, dy)
-    routs, rgrads = _ref_grads(ref, leaves, dy)
-    assert _rms(outs[0], routs[0]) < 1e-5
-    for a, r in zip(grads, rgrads, strict=True):
-        assert _rms(a, r) < 1e-5
-
-
-@pytest.mark.parametrize("rows", [1, 37, 515])
-def test_swiglu(rows):
-    from foldjet_engine.kernels.apnovo_step import train_ops as T
-
-    g = torch.Generator(device="cuda").manual_seed(4)
-    n = 1024
-    leaves = [_leaf(g, rows, 2 * n, scale=2)]
-    dy = torch.randn(rows, n, device="cuda", generator=g)
-
-    def ref(t):
-        a, b = t.chunk(2, dim=-1)
-        return F.silu(a) * b
-
-    outs, grads = _mine_grads(T.swiglu, leaves, dy)
-    routs, rgrads = _ref_grads(ref, leaves, dy)
-    assert _rms(outs[0], routs[0]) < 1e-5
-    assert _rms(grads[0], rgrads[0]) < 1e-5
-
-
 @pytest.mark.parametrize("rows", [1, 64, 65, 2048, 3001])
 @pytest.mark.parametrize("n", [8, 192, 512, 1024])
 def test_dense_and_colsum(rows, n):

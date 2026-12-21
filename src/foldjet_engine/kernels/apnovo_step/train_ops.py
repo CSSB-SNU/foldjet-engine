@@ -1,5 +1,5 @@
 """Training ops of the AlphaProtein-Novo denoiser (``train.cu``, extension ``apnovo_train_v1``): fused forward + backward ``torch.autograd.Function`` s
-for the adaptive LayerNorm (with the residual add before it), the gated head merge of the attention, SwiGLU, and a Dense layer whose bias gradient
+for the adaptive LayerNorm modulation (``sigmoid(s) * LN(x) + b``; the conditioning LayerNorm affine folded into the two projections), and a Dense layer whose bias gradient
 is a deterministic column-sum kernel. fp32 CUDA tensors only (the callers check :func:`usable`); the GEMMs stay cuBLAS calls (the same ones as
 ``F.linear`` and its autograd), so only the elementwise / reduction kernels around them change.
 
@@ -40,35 +40,24 @@ def usable(*tensors: Tensor) -> bool:
 
 
 class _AdaMod(torch.autograd.Function):
-    """``y = sigmoid(sb[:, :C]) * LN(x) + sb[:, C:]`` of ``x [R, C]``, ``sb [R, 2C]``; with ``delta``: ``x = a + delta`` first, returned too (the residual stream)."""
+    """``y = sigmoid(sb[:, :C]) * LN(x) + sb[:, C:]`` of ``x [R, C]``, ``sb [R, 2C]`` (LayerNorm without affine, eps 1e-5, two-pass variance)."""
 
     @staticmethod
-    def forward(ctx, a: Tensor, delta: Tensor | None, sb: Tensor):
-        y, st, x = _ext().ada_fwd(a, a.new_empty(0) if delta is None else delta, sb)
+    def forward(ctx, x: Tensor, sb: Tensor):
+        y, st = _ext().ada_fwd(x, sb)
         ctx.save_for_backward(x, sb, st)
-        ctx.res = delta is not None
-        return (x, y) if ctx.res else y
+        return y
 
     @staticmethod
-    def backward(ctx, *grads):
+    def backward(ctx, dy):
         x, sb, st = ctx.saved_tensors
-        dres = grads[0] if ctx.res else None
-        dy = (grads[1] if ctx.res else grads[0]).contiguous()
-        dx, dsb = _ext().ada_bwd(x, sb, st, dy, x.new_empty(0) if dres is None else dres.contiguous())
-        return dx, (dx if ctx.res else None), dsb
+        return tuple(_ext().ada_bwd(x, sb, st, dy.contiguous()))
 
 
 def ada_mod(x: Tensor, sb: Tensor) -> Tensor:
-    """``sigmoid(sb[..., :C]) * LN(x) + sb[..., C:]`` (LayerNorm without affine, eps 1e-5, two-pass variance)."""
+    """``sigmoid(sb[..., :C]) * LN(x) + sb[..., C:]``."""
     c = x.shape[-1]
-    return _AdaMod.apply(x.reshape(-1, c), None, sb.reshape(-1, 2 * c)).view(x.shape)
-
-
-def res_ada_mod(a: Tensor, delta: Tensor, sb: Tensor) -> tuple[Tensor, Tensor]:
-    """``x = a + delta`` and ``sigmoid(sb[..., :C]) * LN(x) + sb[..., C:]``: ``(x, y)`` (one kernel; the backward adds the residual gradient inside)."""
-    c = a.shape[-1]
-    x, y = _AdaMod.apply(a.reshape(-1, c), delta.reshape(-1, c), sb.reshape(-1, 2 * c))
-    return x.view(a.shape), y.view(a.shape)
+    return _AdaMod.apply(x.reshape(-1, c), sb.reshape(-1, 2 * c)).view(x.shape)
 
 
 class _Fold(torch.autograd.Function):
@@ -93,41 +82,6 @@ def fold_conditioning(g: Tensor, lb: Tensor, ws: Tensor, wb: Tensor, bs: Tensor)
 def folded(c: int, k: int) -> bool:
     """Whether the folded modulation serves a conditioning width ``k`` and a channel ``c`` (the kernels' tiling: ``2c`` a multiple of 128)."""
     return c % 64 == 0 and k % 4 == 0 and c <= 1024
-
-
-class _Gate(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, o: Tensor, g: Tensor):
-        ctx.save_for_backward(o, g)
-        return _ext().gate_fwd(o, g)
-
-    @staticmethod
-    def backward(ctx, dy):
-        o, g = ctx.saved_tensors
-        return tuple(_ext().gate_bwd(o, g, dy.contiguous()))
-
-
-def gate_merge(o: Tensor, g: Tensor) -> Tensor:
-    """``o [B, H, L, 32] * sigmoid(g [B, L, H * 32])`` with the heads merged: ``[B, L, H * 32]``."""
-    return _Gate.apply(o.contiguous(), g.contiguous())
-
-
-class _SwiGLU(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, t: Tensor):
-        ctx.save_for_backward(t)
-        return _ext().swiglu_fwd(t)
-
-    @staticmethod
-    def backward(ctx, dy):
-        (t,) = ctx.saved_tensors
-        return _ext().swiglu_bwd(t, dy.contiguous())
-
-
-def swiglu(t: Tensor) -> Tensor:
-    """``silu(t[..., :n]) * t[..., n:]``."""
-    n2 = t.shape[-1]
-    return _SwiGLU.apply(t.reshape(-1, n2).contiguous()).view(*t.shape[:-1], n2 // 2)
 
 
 class _Dense(torch.autograd.Function):
