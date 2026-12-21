@@ -74,9 +74,14 @@ class SmoothLddtFunction(torch.autograd.Function):
         return gx.to(ctx.in_dtype), None, None, None, None, None
 
 
-def smooth_lddt_cuda(x: torch.Tensor, gt: torch.Tensor, nuc: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """``mean_{a, b} (1 - smooth lDDT)`` (fp32 scalar), differentiable in ``x``."""
+def smooth_lddt_cuda(x: torch.Tensor, gt: torch.Tensor, nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    """``mean_{a, b} (1 - smooth lDDT)`` (fp32 scalar), differentiable in ``x``; with ``weight`` [A, B]: ``sum w (1 - lDDT) / max(sum w, 1)``."""
     tile, cnt, fm, um = smooth_lddt_prep(gt, nuc, mask)
     denom = cnt.sum(dim=1).clamp(min=1).to(torch.float32)  # [B] pairs of the ground truth
     total = SmoothLddtFunction.apply(x, gt, nuc, tile, fm, um)  # [A, B] sum of the pair scores
-    return (1.0 - total / denom).mean()
+    loss = 1.0 - total / denom
+    if weight is None:
+        return loss.mean()
+    from foldjet_engine.modules.functional import weighted_mean
+
+    return weighted_mean(loss, weight)
