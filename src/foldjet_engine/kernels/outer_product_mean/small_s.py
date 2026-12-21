@@ -24,7 +24,7 @@ from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags,
 CH, CZ = 32, 128
 MAX_ROWS = 4
 #: i-splits of the ``db`` kernel (partials summed by torch in a fixed order: the gradient is bit-reproducible)
-NSPLIT = 16
+NSPLIT: int | None = None  # None: 64 up to L 384, 32 beyond (measured on an H100: more CTAs for the short loops, fewer partials for the long)
 
 
 @functools.lru_cache(maxsize=None)
@@ -71,7 +71,7 @@ class _Core(torch.autograd.Function):
         T, bm, mask = ctx.saved_tensors
         g = g.contiguous()
         dT, dbo = ext().opm_small_bwd_a(g, bm, mask, ctx.eps)
-        dbp = ext().opm_small_bwd_b(g, T, mask, NSPLIT, ctx.eps)
+        dbp = ext().opm_small_bwd_b(g, T, mask, NSPLIT or (64 if T.shape[0] <= 384 else 32), ctx.eps)
         db = dbp.sum(0)[: bm.shape[0]]
         return dT.to(T.dtype), db.to(bm.dtype), dbo.sum(0).to(ctx.bo_dtype), None, None
 

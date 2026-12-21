@@ -220,7 +220,7 @@ class OuterProductMean(BackendModule, MasterWeights):
     backends = ("pytorch", "anthropic", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 5,  # Chai-1 products as the per-group skip launches where cuBLAS bmm / the batched launch are slower
-        "cuda:h100_sm90": 7,  # a B > 1 call no path takes whole runs one sample at a time
+        "cuda:h100_sm90": 8,  # a B > 1 call no path takes whole runs one sample at a time
         "triton": 2,
         "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
         "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
@@ -1372,7 +1372,7 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     #: key mask is one kernel and ``delta`` two. The values are the ones the fp32 builds gave; the TIMES move, so the cases are owed.
     #: 3: ``ln_msa`` and ``ln_pair`` run on the engine's own H100 LayerNorm inside this path (:meth:`_cuda_norm`) instead of ``F.layer_norm``
     #: on an fp32 upcast of a bf16 operand; the values are the LayerNorm kernel's rounding, so this backend's accuracy cells are owed.
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 4}  # 4: shallow MSA (<= 4 rows) = the module's own attention statements + the fused pair-bias pass
 
     orientation: ClassVar[str] = "per_row"
 
@@ -1458,15 +1458,27 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
         other statement (the two LayerNorms, the projections, the bias plane, the gate, the out-projection, the residual and the row
         dropout) the module's own. bf16, heads of at most 64 channels, L padded to a multiple of 128, one MSA stack per core call."""
         why = self._call_refusal(msa, mask) or self._pair_refusal(msa, pair)
+        if why is None and self._shallow(msa, pair):
+            return None  # the shallow-MSA route below has no core range of its own
         return why if why is not None else self._core_refusal(msa, msa.shape[1], msa.shape[2])
+
+    #: an MSA of at most this many rows (a design run: 1-2) is launch- and pair-bound, not core-bound: its attention is [rows, H, L, L] logits,
+    #: which the module's own statements do in a few small kernels; what costs is the pair-bias plane (fused here), and the H100 core's
+    #: 128-query tiles and its dbias pass are slower than those statements in the backward at these depths
+    SHALLOW_ROWS = 4
+
+    def _shallow(self, msa, pair) -> bool:
+        return msa.shape[1] <= self.SHALLOW_ROWS and msa.shape[0] == 1 and self._fused_bias_refusal(pair) is None
 
     def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return msa
         with master_autocast(msa, self):
-            update = self._cuda_core(
-                self._cuda_norm(self.ln_msa, msa), _msa_mask(mask, msa), self._cuda_pair_bias(pair, msa.dtype)
-            )
+            x, key, bias = self._cuda_norm(self.ln_msa, msa), _msa_mask(mask, msa), self._cuda_pair_bias(pair, msa.dtype)
+            if self._shallow(msa, pair):
+                update = self._attend(x, key, bias[:, None])
+            else:
+                update = self._cuda_core(x, key, bias)
             return self._residual(msa, update)
 
     def _supports_triton(self, msa, pair, mask=None) -> str | None:
