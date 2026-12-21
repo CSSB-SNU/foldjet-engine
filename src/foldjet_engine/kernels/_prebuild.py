@@ -106,6 +106,7 @@ RECIPES: dict[str, str] = {
     "parallel_residual": "foldjet_engine.kernels.parallel_residual.cuda:prebuild",
     "ipa": "foldjet_engine.kernels.ipa.cuda:prebuild",
     "msa_attention": "foldjet_engine.kernels.msa_attention.cuda:prebuild",
+    "esm_if1_step": "foldjet_engine.kernels.esm_if1_step:prebuild",
 }
 
 
