@@ -125,7 +125,9 @@ _TORCH_LN_GRAD = [True]
 #: Training-path fusions (autograd on, fp32 CUDA; ``kernels/apnovo_step/train_ops``), one switch each (the A/B of ``tools/design_measure/apnovo_train_ab.py``):
 #: ``dense`` bias gradient by the column-sum kernel and a contiguous weight gradient, ``ada`` the adaptive LayerNorm modulation (the conditioning LayerNorm
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True}
+#: ``qkvg`` the projections of one activation as one GEMM, ``attn`` the training attention kernels, ``gattn`` attention + gate straight on the projection outputs, ``prep``
+#: the weight preparation of a block (projection concatenation, folded conditioning weights, gradient scatter) in a few launches.
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True}
 #: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
 _TRAIN_FORWARD = [False]
 
@@ -220,6 +222,8 @@ class Dense(nn.Module):
 class AdaLN(nn.Module):
     """``adaptive_layernorm``: ``sigmoid(scale(c)) * LN(x) + bias(c)``; ``cond`` is ``[B, N, Cc]`` and is aligned with ``x``'s second-to-last axis."""
 
+    _prep: tuple[Tensor, Tensor] | None = None  # (Weff, beff) of this step (``_prepare_block``), set around the blocks of one forward
+
     def __init__(self, c: int, cond: int) -> None:
         super().__init__()
         self.single_cond_layer_norm = LN(cond)
@@ -232,7 +236,7 @@ class AdaLN(nn.Module):
         from foldjet_engine.kernels.apnovo_step import train_ops
 
         ln, sd, bd = self.single_cond_layer_norm, self.single_cond_scale, self.single_cond_bias
-        weff, beff = train_ops.fold_conditioning(ln.scale, ln.bias, sd.weights, bd.weights, sd.bias)
+        weff, beff = self._prep or train_ops.fold_conditioning(ln.scale, ln.bias, sd.weights, bd.weights, sd.bias)
         with contextlib.nullcontext() if sd.strict else _tf32(sd.tf32 and not sd.highest):
             return train_ops.dense(normed, weff, beff)
 
@@ -250,6 +254,8 @@ class AdaLN(nn.Module):
 
 
 class _Attn(nn.Module):
+    _wcat: tuple | None = None  # the concatenated projection weights of this step (``_prepare_block``), set around the blocks of one forward
+
     def __init__(self, cfg: APNovoConfig, cross: bool) -> None:
         super().__init__()
         c, h, d = cfg.channel, cfg.heads, cfg.attn_dim
@@ -282,25 +288,29 @@ class _Attn(nn.Module):
             qa = ka = self.input_layer_norm(act, cond, normed)
         return self.attend(qa, ka, mask, bias)
 
-    def _project_fused(self, qa: Tensor, ka: Tensor, B: int, Lq: int, Lk: int):
+    def _project_fused(self, qa: Tensor, ka: Tensor):
         """Training: the projections that read the same activation as ONE GEMM (``[q | k | v | gate]`` of the modulated input for self-attention,
         ``[q | gate]`` of the queries and ``[k | v]`` of the keys for cross-attention): fewer, larger GEMMs (the per-layer ones fill half the SMs). The
-        gradients flow to each layer's own parameters (concatenated weights, split gradients)."""
+        gradients flow to each layer's own parameters (concatenated weights, split gradients). Returns the projection outputs: ``[q | k | v | gate]``
+        and None (self-attention), or ``[q | gate]`` and ``[k | v]`` (cross-attention)."""
         from foldjet_engine.kernels.apnovo_step import train_ops
 
         h, d = self.cfg.heads, self.cfg.attn_dim
         n = h * d
         qp, kp, vp, gp = self.q_projection, self.k_projection, self.v_projection, self.gating_query
-        zero = qp.bias.new_zeros(n)
+        zero = None if self._wcat else qp.bias.new_zeros(n)
         with _tf32(qp.tf32 and not qp.highest):
+            pre = self._wcat
             if not self.cross:
-                w = torch.cat([qp.weights, kp.weights, vp.weights, gp.weights], 1)
-                b = torch.cat([qp.bias, zero, zero, gp.bias])
-                q, k, v, gate = train_ops.dense(qa, w, b).split(n, dim=-1)
-                return q.reshape(B, Lq, h, d), k.reshape(B, Lk, h, d), v.reshape(B, Lk, h, d), gate.reshape(B, Lq, h, d)
-            q, gate = train_ops.dense(qa, torch.cat([qp.weights, gp.weights], 1), torch.cat([qp.bias, gp.bias])).split(n, dim=-1)
-            k, v = train_ops.dense(ka, torch.cat([kp.weights, vp.weights], 1), torch.cat([zero, zero])).split(n, dim=-1)
-        return q.reshape(B, Lq, h, d), k.reshape(B, Lk, h, d), v.reshape(B, Lk, h, d), gate.reshape(B, Lq, h, d)
+                w, b = pre or (torch.cat([qp.weights, kp.weights, vp.weights, gp.weights], 1), torch.cat([qp.bias, zero, zero, gp.bias]))
+                return train_ops.dense(qa, w, b), None
+            (wq, bq), (wk, bk) = pre or (
+                (torch.cat([qp.weights, gp.weights], 1), torch.cat([qp.bias, gp.bias])),
+                (torch.cat([kp.weights, vp.weights], 1), torch.cat([zero, zero])),
+            )
+            qg = train_ops.dense(qa, wq, bq)
+            kv = train_ops.dense(ka, wk, bk)
+        return qg, kv
 
     def attend(self, qa: Tensor, ka: Tensor, mask: Tensor, bias: Tensor | None) -> Tensor:
         """The attention from the modulated inputs ``qa`` (queries, gate) and ``ka`` (keys, values) to the output projection."""
@@ -310,7 +320,21 @@ class _Attn(nn.Module):
         B, Lq = qa.shape[:2]
         Lk = ka.shape[1]
         if dt == torch.float32 and qa.dtype == dt and not self.q_projection.strict and _fused("qkvg", qa, self.q_projection.weights):
-            q, k, v, gate = self._project_fused(qa, ka, B, Lq, Lk)
+            first, second = self._project_fused(qa, ka)
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            cols = (0, 3 * h * d, h * d, 2 * h * d) if second is None else (0, h * d, 0, h * d)
+            if _fused("gattn", first) and train_ops.gated_attention_supported(first, second, bias, h):
+                # one kernel pair for attention and the gate (no split of the projection, no sigmoid / multiply, no cat of the four gradients)
+                avg = train_ops.gated_attention(first, second, bias, mask, d**-0.5, cols, h)
+                return self.output_projection(avg.reshape(B, Lq, h * d))
+            n = h * d
+            if second is None:
+                q, k, v, gate = first.split(n, dim=-1)
+            else:
+                (q, gate), (k, v) = first.split(n, dim=-1), second.split(n, dim=-1)
+            q, gate = q.reshape(B, Lq, h, d), gate.reshape(B, Lq, h, d)
+            k, v = k.reshape(B, Lk, h, d), v.reshape(B, Lk, h, d)
         else:
             q = self.q_projection(qa.to(dt)).view(B, Lq, h, d)
             k = self.k_projection(ka.to(dt)).view(B, Lk, h, d)
@@ -377,6 +401,56 @@ class Block(nn.Module):
         return act + self.Transition_0(act, qcond, normed)
 
 
+def _prepare_block(block: Block) -> None:
+    """Training: the weight preparation of one block in a few launches (``train_ops.block_prep``): the projection weights concatenated, the conditioning
+    weights folded; the results are set on the layers for the duration of the forward (:func:`_clear_block`)."""
+    from foldjet_engine.kernels.apnovo_step import train_ops
+
+    sa0, sa1, ca, tr = block.SelfAttention_0, block.SelfAttention_1, block.CrossAttention_0, block.Transition_0
+    params: list[Tensor] = []
+
+    def idx(p: Tensor | None) -> int | None:
+        if p is None:
+            return None
+        params.append(p)
+        return len(params) - 1
+
+    def four(a: _Attn) -> tuple:
+        q, k, v, g = a.q_projection, a.k_projection, a.v_projection, a.gating_query
+        w = tuple(idx(x.weights) for x in (q, k, v, g))
+        return w, (idx(q.bias), None, None, idx(g.bias))
+
+    def two(a: _Attn) -> tuple[tuple, tuple]:
+        q, k, v, g = a.q_projection, a.k_projection, a.v_projection, a.gating_query
+        return (tuple(idx(x.weights) for x in (q, g)), (idx(q.bias), idx(g.bias))), (tuple(idx(x.weights) for x in (k, v)), None)
+
+    cats = [four(sa0), four(sa1), *two(ca)]
+    adas = [sa0.input_layer_norm, sa1.input_layer_norm, ca.queries_layer_norm, ca.keys_layer_norm, tr.input_layer_norm]
+    folds = [
+        tuple(idx(p) for p in (a.single_cond_layer_norm.scale, a.single_cond_layer_norm.bias, a.single_cond_scale.weights, a.single_cond_bias.weights, a.single_cond_scale.bias))
+        for a in adas
+    ]
+    out = train_ops.block_prep((tuple(cats), tuple(folds)), params)
+    sa0._wcat, sa1._wcat = (out[0], out[1]), (out[2], out[3])
+    zero = out[4].new_zeros(out[6].shape[1])  # the cross-attention keys / values carry no bias
+    ca._wcat = ((out[4], out[5]), (out[6], zero))
+    for i, a in enumerate(adas):
+        a._prep = (out[7 + 2 * i], out[8 + 2 * i])
+
+
+def _clear_block(block: Block) -> None:
+    for a in (block.SelfAttention_0, block.SelfAttention_1, block.CrossAttention_0):
+        a._wcat = None
+    for a in (
+        block.SelfAttention_0.input_layer_norm,
+        block.SelfAttention_1.input_layer_norm,
+        block.CrossAttention_0.queries_layer_norm,
+        block.CrossAttention_0.keys_layer_norm,
+        block.Transition_0.input_layer_norm,
+    ):
+        a._prep = None
+
+
 class Transformer(nn.Module):
     def __init__(self, cfg: APNovoConfig) -> None:
         super().__init__()
@@ -402,9 +476,26 @@ class Transformer(nn.Module):
             # each projection (``AdaLN.folded_modulation``)
             qcond, kcond = (F.layer_norm(c, (c.shape[-1],)) for c in (qcond, kcond))
             normed = True
-        for block in self.blocks:
-            act = block(act, keys, qmask, kmask, qcond, kcond, pl, kl, normed)
+        prepared = normed and _fused("prep", qcond) and all(self._prep_ok(b) for b in self.blocks)
+        try:
+            for block in self.blocks:
+                if prepared:
+                    _prepare_block(block)  # one block ahead of use: the layers hold the prepared weights only while the block runs
+                act = block(act, keys, qmask, kmask, qcond, kcond, pl, kl, normed)
+                if prepared:
+                    _clear_block(block)
+        finally:
+            if prepared:
+                for block in self.blocks:
+                    _clear_block(block)
         return act
+
+    @staticmethod
+    def _prep_ok(block: Block) -> bool:
+        from foldjet_engine.kernels.apnovo_step import train_ops
+
+        ps = list(block.parameters())
+        return train_ops.usable(*ps) and all(p.is_contiguous() and p.data_ptr() % 16 == 0 for p in ps)
 
 
 def _dgram(centres: Tensor, edges: Tensor) -> Tensor:
