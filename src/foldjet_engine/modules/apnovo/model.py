@@ -411,7 +411,7 @@ class APNovoDenoiser(BackendModule):
     # history: docs/version_history/modules.apnovo.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
 
     def __init__(self, cfg: APNovoConfig | None = None, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -752,6 +752,8 @@ class APNovoDenoiser(BackendModule):
 #: more rows (B x L) than this: the attention runs on cuDNN's flash SDPA with the engine's layout and gate kernels around it; below it, the engine's
 #: one-launch attention (a few rows leave the flash kernel's tiles mostly empty)
 _ENGINE_ATTN_MAX_ROWS = 512
+#: the self-attention launch of the engine kernel: tensor cores (``attn_tc_k``) or the CUDA-core kernel (the A/B of ``tools/design_measure``)
+_TC_ATTN = [1]
 
 
 def _attend_self(p: Tensor, pl: Tensor, scale: float) -> Tensor:
@@ -759,7 +761,7 @@ def _attend_self(p: Tensor, pl: Tensor, scale: float) -> Tensor:
     from foldjet_engine.kernels import apnovo_step as K
 
     if p.shape[0] * p.shape[1] <= _ENGINE_ATTN_MAX_ROWS:
-        return K.attn_self(p, pl, scale)
+        return K.attn_self(p, pl, scale, _TC_ATTN[0])
     q, k, v = K.split_heads(p, 3).unbind(0)
     return K.gate_merge(F.scaled_dot_product_attention(q, k, v, attn_mask=pl, scale=scale).contiguous(), p, 3)
 

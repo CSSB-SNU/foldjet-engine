@@ -53,7 +53,10 @@ def test_swiglu(rows):
     assert _rms(K.swiglu(t), ref) < 1e-5
 
 
-@pytest.mark.parametrize("length,keys", [(64, 64), (128, 128), (192, 192), (128, 8), (96, 1), (64, 40)])
+@pytest.mark.parametrize(
+    "length,keys",
+    [(64, 64), (128, 128), (192, 192), (256, 256), (320, 320), (384, 384), (448, 448), (512, 512), (128, 8), (96, 1), (64, 40)],
+)
 def test_attention_matches_the_reference(length, keys):
     from foldjet_engine.kernels import apnovo_step as K
     from foldjet_engine.modules.apnovo.model import attention
@@ -72,6 +75,8 @@ def test_attention_matches_the_reference(length, keys):
     p = torch.randn(B, length, 4, H, D, device="cuda", generator=g)
     got = K.attn_self(p, bias, scale) if length == keys else None
     if got is not None:
+        # every tensor-core configuration (1: default .. 4: sixteen warps; 0 is the CUDA-core kernel) against the same float64 reference below
+        alts = [K.attn_self(p, bias, scale, cfg) for cfg in range(5)]
         q, k, v, gate = (p[:, :, i] for i in range(4))
         avg = attention(
             q.double().to(torch.bfloat16).float().double(),
@@ -82,7 +87,8 @@ def test_attention_matches_the_reference(length, keys):
             scale,
         )
         ref = avg.double().to(torch.bfloat16).double() * torch.sigmoid(gate.double())
-        assert _rms(got.view(B, length, H, D), ref) < 5e-3
+        for out in [got, *alts]:
+            assert _rms(out.view(B, length, H, D), ref) < 5e-3
     pc = torch.randn(B, length, 2, H, D, device="cuda", generator=g)
     kv = torch.randn(2, B, H, keys, D, device="cuda", generator=g).to(torch.bfloat16)
     cb = kbias.expand(B, H, length, keys)
@@ -167,6 +173,37 @@ def test_cuda_backend_against_pytorch_and_float64(batch, length):
         e_cuda, e_pt = _rms(getattr(cu, attr), t), _rms(getattr(pt, attr), t)
         assert e_cuda <= 1.5 * e_pt + 1e-4, (attr, e_cuda, e_pt)
         assert torch.isfinite(getattr(cu, attr)).all()
+
+
+@pytest.mark.parametrize("batch,length", [(1, 128), (1, 256)])
+def test_tensor_core_attention_inside_the_denoiser(batch, length):
+    """The denoiser with the tensor-core self-attention (the default) stays within the accuracy of the CUDA-core kernel, also inside a captured graph."""
+    from foldjet_engine.modules.apnovo import APNovoConfig, APNovoDenoiser
+    from foldjet_engine.modules.apnovo import model as M
+
+    torch.manual_seed(0)
+    cfg = APNovoConfig(blocks=4, fourier_weight=tuple(torch.randn(256).tolist()), fourier_bias=tuple(torch.rand(256).tolist()))
+    model = APNovoDenoiser(cfg).cuda().eval().requires_grad_(False)
+    for p in model.parameters():
+        p.normal_(0, 0.05)
+    x = _input(batch, length, 8, "cuda")
+    model.prepare(backend="cuda")
+    saved = M._TC_ATTN[0]
+    try:
+        with torch.no_grad():
+            tc = model(x)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = model(x)
+            graph.replay()
+            torch.cuda.synchronize()
+            M._TC_ATTN[0] = 0
+            cuda_core = model(x)
+    finally:
+        M._TC_ATTN[0] = saved
+    for attr in ("coords", "aatype_logits", "motif_logits"):
+        assert torch.equal(getattr(tc, attr), getattr(captured, attr)), attr
+        assert _rms(getattr(tc, attr), getattr(cuda_core, attr)) < 2e-3, attr
 
 
 def test_cuda_backend_refuses_what_it_cannot_run():

@@ -8,8 +8,10 @@
 //   attn       o[b, i, h*32 + d] = sigmoid(g) * bf16( sum_j softmax_j(scale * q.k_j + bias[b, h, i, j]) v_j[d] )
 //              q, k, v rounded to bfloat16 on load (as upstream's bf16 attention), logits / softmax / weighted sum in fp32, the weighted
 //              average rounded to bfloat16 and then gated in fp32 -- the numerics of the reference ``attention`` (tokamax XLA) of model.py.
-//              One block = 4 query rows of one (b, h); its K / V rows are staged once in shared memory; one warp per query row: lane j owns
+//              attn_k (the shapes the tensor-core kernel does not take: L < 128, L not a multiple of 32, the cross attention over the motif rows):
+//              one block = 4 query rows of one (b, h); its K / V rows are staged once in shared memory; one warp per query row: lane j owns
 //              keys j, j + 32, ... for the logits, lane d owns head dim d for the weighted sum.
+//              attn_tc_k (self attention, L = 128 .. 512 in steps of 32): the same numerics on the tensor cores, see its comment below.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
@@ -294,6 +296,250 @@ void dispatch(const AttnArgs& a, int batch) {
   else launch_attn<KV, 16>(a, batch);
 }
 
+// ---------------------------------------------------------------------------------------------------------------- tensor-core self attention
+// The numerics of attn_k (q, k, v rounded to bfloat16, logits = exact products accumulated in fp32 * scale + bias, softmax in fp32, fp32 weights times v,
+// the average rounded to bfloat16, then gated), on the tensor cores: one warp = 16 query rows of one (b, h) over the K / V rows staged once per block as
+// bfloat16. Q K^T is mma.m16n8k16 bf16 (exact products, fp32 accumulation); the fp32 softmax weights are split into two bfloat16 (hi + lo, 16 mantissa bits
+// in all) so that P V keeps fp32-weight accuracy at two mmas.
+constexpr int kTS = 40;  // bf16 elements per staged K / V row (80 B: the fragment reads of a warp hit 32 distinct banks)
+constexpr int kCS = 36;  // floats per merged row (padded)
+
+__device__ __forceinline__ unsigned pack_bf(float x, float y) {
+  const __nv_bfloat162 t = __floats2bfloat162_rn(x, y);
+  return *reinterpret_cast<const unsigned*>(&t);
+}
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// KS warps split the keys of one tile of MT * 16 query rows (each warp a contiguous 1 / KS of them, online softmax over chunks of 8 * NT keys) and the
+// block merges their (max, sum, weighted values) through shared memory.
+template <int KS, int NT, int MT, int NCH>
+__global__ void __launch_bounds__(KS * 32) attn_tc_k(AttnArgs a) {
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  __nv_bfloat16* ks = reinterpret_cast<__nv_bfloat16*>(smem_raw);  // [lk][kTS]
+  __nv_bfloat16* vs = ks + a.lk * kTS;
+  float* cm = reinterpret_cast<float*>(vs + a.lk * kTS);  // [KS][MT * 16] row max, [KS][MT * 16] row sum, [KS][MT * 16][kCS] weighted values
+  float* cl = cm + KS * MT * 16;
+  float* co = cl + KS * MT * 16;
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int h = blockIdx.y, b = blockIdx.z;
+  const float* kb = static_cast<const float*>(a.k) + b * a.k_b + h * a.k_h;
+  const float* vb = static_cast<const float*>(a.v) + b * a.v_b + h * a.v_h;
+  const int nchunk = a.lk * (kD / 4);
+  constexpr int PER = 8 * NT * NCH;  // keys of one warp (a.lk == KS * PER)
+  // what only this warp's rows and keys need -- the query fragments and every bias pair of its key range -- is requested before the staging: the loads
+  // overlap its latency
+  const int i0 = blockIdx.x * MT * 16;
+  unsigned qa[MT][2][4], bp[MT][2][NT * NCH];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const float* q0 = a.q + ((long)b * a.lq + i0 + 16 * mt + g) * a.q_row + h * kD + 16 * s + 2 * t;
+      const float* q1 = q0 + 8 * a.q_row;
+      const float2 l0 = *reinterpret_cast<const float2*>(q0), h0 = *reinterpret_cast<const float2*>(q0 + 8);
+      const float2 l1 = *reinterpret_cast<const float2*>(q1), h1 = *reinterpret_cast<const float2*>(q1 + 8);
+      qa[mt][s][0] = pack_bf(l0.x, l0.y); qa[mt][s][1] = pack_bf(l1.x, l1.y); qa[mt][s][2] = pack_bf(h0.x, h0.y); qa[mt][s][3] = pack_bf(h1.x, h1.y);
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const __nv_bfloat16* br = a.bias + b * a.bb + h * a.bh + (long)(i0 + 16 * mt + g + 8 * r) * a.bi + wid * PER + 2 * t;
+#pragma unroll
+      for (int k = 0; k < NT * NCH; ++k) bp[mt][r][k] = *reinterpret_cast<const unsigned*>(br + 8 * k);
+    }
+  }
+#pragma unroll 4
+  for (int idx = threadIdx.x; idx < nchunk; idx += blockDim.x) {
+    const int j = idx / (kD / 4), c = idx % (kD / 4);
+    const float4 x = *reinterpret_cast<const float4*>(kb + (long)j * a.k_j + 4 * c);
+    const float4 y = *reinterpret_cast<const float4*>(vb + (long)j * a.v_j + 4 * c);
+    uint2 kx, vy;
+    kx.x = pack_bf(x.x, x.y); kx.y = pack_bf(x.z, x.w);
+    vy.x = pack_bf(y.x, y.y); vy.y = pack_bf(y.z, y.w);
+    *reinterpret_cast<uint2*>(ks + j * kTS + 4 * c) = kx;
+    *reinterpret_cast<uint2*>(vs + j * kTS + 4 * c) = vy;
+  }
+  __syncthreads();
+  float o[MT][4][4], m[MT][2], l[MT][2];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    m[mt][0] = m[mt][1] = -INFINITY;
+    l[mt][0] = l[mt][1] = 0.f;
+#pragma unroll
+    for (int n = 0; n < 4; ++n) o[mt][n][0] = o[mt][n][1] = o[mt][n][2] = o[mt][n][3] = 0.f;
+  }
+#pragma unroll
+  for (int cc = 0; cc < NCH; ++cc) {
+    const int c0 = wid * PER + cc * 8 * NT;
+    float s[MT][NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) s[mt][n][0] = s[mt][n][1] = s[mt][n][2] = s[mt][n][3] = 0.f;
+      const __nv_bfloat16* kr = ks + (c0 + 8 * n + g) * kTS + 2 * t;
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const unsigned b0 = *reinterpret_cast<const unsigned*>(kr + 16 * u), b1 = *reinterpret_cast<const unsigned*>(kr + 16 * u + 8);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) mma_bf16(s[mt][n], qa[mt][u], b0, b1);
+      }
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+      for (int n = 0; n < NT; ++n) {
+        const unsigned u0 = bp[mt][0][cc * NT + n], u1 = bp[mt][1][cc * NT + n];
+        s[mt][n][0] = s[mt][n][0] * a.scale + __uint_as_float(u0 << 16);
+        s[mt][n][1] = s[mt][n][1] * a.scale + __uint_as_float(u0 & 0xffff0000u);
+        s[mt][n][2] = s[mt][n][2] * a.scale + __uint_as_float(u1 << 16);
+        s[mt][n][3] = s[mt][n][3] * a.scale + __uint_as_float(u1 & 0xffff0000u);
+        mx0 = fmaxf(mx0, fmaxf(s[mt][n][0], s[mt][n][1]));
+        mx1 = fmaxf(mx1, fmaxf(s[mt][n][2], s[mt][n][3]));
+      }
+#pragma unroll
+      for (int d = 1; d <= 2; d <<= 1) {
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, d));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, d));
+      }
+      const float n0 = fmaxf(m[mt][0], mx0), n1 = fmaxf(m[mt][1], mx1);
+      const float f0 = expf(m[mt][0] - n0), f1 = expf(m[mt][1] - n1);
+      m[mt][0] = n0; m[mt][1] = n1;
+      l[mt][0] *= f0; l[mt][1] *= f1;
+#pragma unroll
+      for (int n = 0; n < 4; ++n) { o[mt][n][0] *= f0; o[mt][n][1] *= f0; o[mt][n][2] *= f1; o[mt][n][3] *= f1; }
+#pragma unroll
+      for (int n = 0; n < NT; ++n) {
+        s[mt][n][0] = expf(s[mt][n][0] - n0); s[mt][n][1] = expf(s[mt][n][1] - n0);
+        s[mt][n][2] = expf(s[mt][n][2] - n1); s[mt][n][3] = expf(s[mt][n][3] - n1);
+        l[mt][0] += s[mt][n][0] + s[mt][n][1];
+        l[mt][1] += s[mt][n][2] + s[mt][n][3];
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < NT / 2; ++u) {  // 16 keys per step
+      unsigned ph[MT][4], pl[MT][4];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {  // a0: (row g, tile 2u), a1: (row g + 8, tile 2u), a2: (row g, tile 2u + 1), a3: (row g + 8, tile 2u + 1)
+          const int n = 2 * u + (e >> 1), rr = (e & 1) * 2;
+          const float x = s[mt][n][rr], y = s[mt][n][rr + 1];
+          const __nv_bfloat162 hi = __floats2bfloat162_rn(x, y);
+          const float2 hf = __bfloat1622float2(hi);
+          ph[mt][e] = *reinterpret_cast<const unsigned*>(&hi);
+          pl[mt][e] = pack_bf(x - hf.x, y - hf.y);
+        }
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        const __nv_bfloat16* vr = vs + (c0 + 16 * u + 2 * t) * kTS + 8 * n + g;
+        const unsigned b0 = (unsigned)__bfloat16_as_ushort(vr[0]) | ((unsigned)__bfloat16_as_ushort(vr[kTS]) << 16);
+        const unsigned b1 = (unsigned)__bfloat16_as_ushort(vr[8 * kTS]) | ((unsigned)__bfloat16_as_ushort(vr[9 * kTS]) << 16);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          mma_bf16(o[mt][n], ph[mt], b0, b1);
+          mma_bf16(o[mt][n], pl[mt], b0, b1);
+        }
+      }
+    }
+  }
+  // merge the KS partial softmaxes of the tile
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+    for (int d = 1; d <= 2; d <<= 1) {
+      l[mt][0] += __shfl_xor_sync(0xffffffffu, l[mt][0], d);
+      l[mt][1] += __shfl_xor_sync(0xffffffffu, l[mt][1], d);
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int row = 16 * mt + g + 8 * r;
+      if (t == 0) {
+        cm[wid * MT * 16 + row] = m[mt][r];
+        cl[wid * MT * 16 + row] = l[mt][r];
+      }
+#pragma unroll
+      for (int n = 0; n < 4; ++n)
+        *reinterpret_cast<float2*>(co + ((wid * MT * 16 + row) * kCS + 8 * n + 2 * t)) = make_float2(o[mt][n][2 * r], o[mt][n][2 * r + 1]);
+    }
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < MT * 16 * kD; idx += KS * 32) {
+    const int row = idx / kD, d = idx % kD;
+    float mm = cm[row];
+#pragma unroll
+    for (int w = 1; w < KS; ++w) mm = fmaxf(mm, cm[w * MT * 16 + row]);
+    float num = 0.f, den = 0.f;
+#pragma unroll
+    for (int w = 0; w < KS; ++w) {
+      const float f = expf(cm[w * MT * 16 + row] - mm);
+      den += cl[w * MT * 16 + row] * f;
+      num += co[(w * MT * 16 + row) * kCS + d] * f;
+    }
+    const long grow = (long)b * a.lq + i0 + row;
+    const float gate = a.q[grow * a.q_row + h * kD + a.g_off + d];
+    a.out[grow * a.heads * kD + h * kD + d] = bf(num / den) * sigm(gate);
+  }
+}
+
+template <int KS, int NT, int MT, int NCH>
+bool launch_attn_tc_t(const AttnArgs& a, int batch) {
+  static_assert(KS * 8 * NT * NCH <= kMaxKeys, "keys");
+  if (a.lk != KS * 8 * NT * NCH || a.lq % (16 * MT)) return false;
+  const size_t smem = (size_t)a.lk * kTS * 2 * sizeof(__nv_bfloat16) + (size_t)KS * MT * 16 * (2 + kCS) * sizeof(float);
+  if (smem > 48 * 1024) AT_CUDA_CHECK(cudaFuncSetAttribute(attn_tc_k<KS, NT, MT, NCH>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+  dim3 grid(a.lq / (16 * MT), a.heads, batch);
+  attn_tc_k<KS, NT, MT, NCH><<<grid, KS * 32, smem, at::cuda::getCurrentCUDAStream()>>>(a);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+
+// The key count picks the kernel: KS warps split the keys of a tile of MT * 16 rows. ``cfg`` 0 is the default (8 warps on the long key counts, 4 on the others);
+// 1 / 2 / 3 are the alternatives of the tuning (4 warps, two row tiles per warp, 16 warps). False: no instantiation for these shapes (the caller takes the CUDA-core
+// kernel).
+bool launch_attn_tc(const AttnArgs& a, int batch, int cfg) {
+  const int lk = a.lk;
+  if (cfg == 1) {
+    switch (lk) {
+      case 128: return launch_attn_tc_t<4, 4, 1, 1>(a, batch);
+      case 192: return launch_attn_tc_t<2, 4, 1, 3>(a, batch);
+      case 256: return launch_attn_tc_t<4, 8, 1, 1>(a, batch);
+      case 320: return launch_attn_tc_t<2, 4, 1, 5>(a, batch);
+      case 384: return launch_attn_tc_t<4, 4, 1, 3>(a, batch);
+      case 448: return launch_attn_tc_t<2, 4, 1, 7>(a, batch);
+      case 512: return launch_attn_tc_t<4, 8, 1, 2>(a, batch);
+      default: return false;
+    }
+  }
+  if (cfg == 2) {
+    switch (lk) {
+      case 256: return launch_attn_tc_t<4, 8, 2, 1>(a, batch);
+      case 384: return launch_attn_tc_t<4, 4, 2, 3>(a, batch);
+      case 512: return launch_attn_tc_t<4, 8, 2, 2>(a, batch);
+      default: break;
+    }
+  } else if (cfg == 3) {
+    switch (lk) {
+      case 256: return launch_attn_tc_t<16, 2, 1, 1>(a, batch);
+      case 512: return launch_attn_tc_t<16, 4, 1, 1>(a, batch);
+      default: break;
+    }
+  }
+  switch (lk) {
+    case 128: return launch_attn_tc_t<8, 2, 1, 1>(a, batch);
+    case 192: return launch_attn_tc_t<4, 2, 1, 3>(a, batch);
+    case 256: return launch_attn_tc_t<8, 4, 1, 1>(a, batch);
+    case 320: return launch_attn_tc_t<4, 2, 1, 5>(a, batch);
+    case 384: return launch_attn_tc_t<8, 2, 1, 3>(a, batch);
+    case 448: return launch_attn_tc_t<4, 2, 1, 7>(a, batch);
+    case 512: return launch_attn_tc_t<8, 8, 1, 1>(a, batch);
+    default: return false;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------- pair attention logits
 // The conditioning pair stream of the denoiser (one row per (b, i, j), 16 channels) and its attention logits in ONE launch, fp32 throughout:
 //   x   = pair_in(LayerNorm(features))                 the features are sparse one-hots (a relative-position bin, up to two distance bins; MODE 1: a
@@ -560,7 +806,7 @@ at::Tensor swiglu(at::Tensor t) {
 }
 
 // Self attention: p [B, L, 4, H, 32] fp32 (q, k, v, gate of one GEMM); bias [B, H, L, L] bf16 (any strides with a unit last stride).
-at::Tensor attn_self(at::Tensor p, at::Tensor bias, double scale) {
+at::Tensor attn_self(at::Tensor p, at::Tensor bias, double scale, int tc) {
   TORCH_CHECK(p.is_cuda() && p.scalar_type() == at::kFloat && p.is_contiguous() && p.dim() == 5 && p.size(2) == 4 && p.size(4) == kD, "p: contiguous fp32 [B, L, 4, H, 32]");
   TORCH_CHECK(bias.scalar_type() == at::kBFloat16 && bias.dim() == 4 && bias.stride(3) == 1, "bias: bf16 [B, H, L, L], unit last stride");
   const int B = p.size(0), L = p.size(1), H = p.size(3);
@@ -570,7 +816,8 @@ at::Tensor attn_self(at::Tensor p, at::Tensor bias, double scale) {
   AttnArgs a{p.data_ptr<float>(), row, 3 * H * kD, p.data_ptr<float>() + H * kD, p.data_ptr<float>() + 2 * H * kD,
              L * row, row, kD, L * row, row, kD, reinterpret_cast<const __nv_bfloat16*>(bias.data_ptr()),
              bias.stride(0), bias.stride(1), bias.stride(2), out.data_ptr<float>(), H, L, L, (float)scale, 4};
-  dispatch<float>(a, B);
+  const bool tc_ok = tc > 0 && L >= 128 && L % 32 == 0 && L <= kMaxKeys && bias.stride(0) % 2 == 0 && bias.stride(1) % 2 == 0 && bias.stride(2) % 2 == 0 && reinterpret_cast<uintptr_t>(bias.data_ptr()) % 4 == 0;
+  if (!(tc_ok && launch_attn_tc(a, B, tc - 1))) dispatch<float>(a, B);
   return out;
 }
 
@@ -598,6 +845,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("split_heads", &split_heads, "the first n_out projections of p as head-major bf16", py::arg("p"), py::arg("n_out"));
   m.def("gate_merge", &gate_merge, "o * sigmoid(gate projection of p), heads merged", py::arg("o"), py::arg("p"), py::arg("gate"));
   m.def("swiglu", &swiglu, "silu(t[:, :n]) * t[:, n:]", py::arg("t"));
-  m.def("attn_self", &attn_self, "gated bf16 self attention with a pair-logit bias", py::arg("p"), py::arg("bias"), py::arg("scale"));
+  m.def("attn_self", &attn_self, "gated bf16 self attention with a pair-logit bias", py::arg("p"), py::arg("bias"), py::arg("scale"), py::arg("tc") = 1);
   m.def("attn_cross", &attn_cross, "gated bf16 cross attention over the motif rows", py::arg("p"), py::arg("kv"), py::arg("bias"), py::arg("scale"));
 }
