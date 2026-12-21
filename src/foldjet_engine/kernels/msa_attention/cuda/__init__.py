@@ -56,3 +56,11 @@ def prebuild(target, rows):
             yield ft.partial(h100._ext, "attn_dkv", h100._defs(n_head, pad, d_head, bias_free=free, extra=("DBIAS=0", "BWD_BF16=1")))
             if biased:
                 yield ft.partial(h100._ext, "attn_dkv", h100._defs(n_head, pad, d_head, extra=("DB_PER_SAMPLE=1", "BWD_BF16=1")))
+    # the fused pair-bias pass of the row attention (kernels/msa_attention/pair_bias.py): 8 heads on a 128-wide pair
+    if any(
+        r["module"] == "MSARowAttentionWithPairBias" and _kv(r["dims"]).get("n_head") == "8" and _kv(r["dims"]).get("d_pair") == "128"
+        for r in rows
+    ):
+        from foldjet_engine.kernels.msa_attention import pair_bias as _pair_bias
+
+        yield _pair_bias.ext

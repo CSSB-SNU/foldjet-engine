@@ -710,3 +710,12 @@ On the column attention `triton` is still FASTER than `cuda` at every depth (at 
 the row attention's BACKWARD above 128 rows (4.050 against 4.275 at 256 rows). The bias-free build was the first suspect and is not the
 answer -- `Where the column attention stands` has the core-against-core measurement, the build sweep and the reason, which is the
 core's design point and not a flag. `cuda` stays the H100 backend of record.
+
+## Shallow MSA (<= 4 rows): the fused pair bias (2026-12-22)
+
+A design run's MSA is 1-2 rows, so the attention itself is [rows, H, L, L] logits and the cost sits in the pair bias, `W_b LN(pair)`: a LayerNorm over the whole
+`[L, L, 128]` pair, a skinny GEMM that reads it again, and a permute. `kernels/msa_attention/pair_bias.py` (`cuda/pair_bias.cu`, kernels
+`msa_attention_pair_bias_fwd` / `_bwd`) reads the pair once (fp32 stream or bf16) and writes `[8, L, L]`; its backward reads the pair and the bias gradient
+once and writes the pair gradient (LayerNorm backward + projection data gradient). The LayerNorm offset is not read (the softmax over the keys cancels it).
+`MSARowAttentionWithPairBias` runs its own attention statements around it for <= 4 rows (the H100 core's 128-query tiles and dbias pass are slower than
+those statements at these depths in the backward). Weight gradients: a torch composition, only when asked.
