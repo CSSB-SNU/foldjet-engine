@@ -127,8 +127,15 @@ class _Attention(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout):
         q, k, v, bias, mask, o, lse = ctx.saved_tensors
-        dq, dk, dv, db = _ext().attn_bwd(q, k, v, bias, mask, o, lse, dout.contiguous(), ctx.scale)
+        dq, dk, dv, db = _ext().attn_bwd(q, k, v, bias, mask, o, lse, dout.contiguous(), ctx.scale, _tc())
         return dq, dk, dv, (db if bias is not None and ctx.needs_input_grad[3] else None), None, None
+
+
+def _tc() -> bool:
+    """Whether the attention backward runs on the tensor cores (3xTF32); the A/B switch ``attn_tc`` of ``model._TRAIN_FUSE``."""
+    from foldjet_engine.modules.apnovo.model import _TRAIN_FUSE
+
+    return _TRAIN_FUSE["attn_tc"]
 
 
 def _dense(x: Tensor) -> bool:
@@ -194,7 +201,7 @@ class _GatedAttention(torch.autograd.Function):
     def backward(ctx, davg):
         qsrc, ks, bias, mask, o, lse = ctx.saved_tensors
         oq, og, ok, ov = ctx.cols
-        dq, dk, db = _ext().gattn_bwd(qsrc, ks, ctx.same, oq, og, ok, ov, ctx.heads, bias, mask, o, lse, davg.contiguous(), ctx.scale)
+        dq, dk, db = _ext().gattn_bwd(qsrc, ks, ctx.same, oq, og, ok, ov, ctx.heads, bias, mask, o, lse, davg.contiguous(), ctx.scale, _tc())
         return dq, (None if ctx.same else dk), (db if bias is not None and ctx.needs_input_grad[2] else None), None, None, None, None
 
 
@@ -305,3 +312,101 @@ class _BlockPrep(torch.autograd.Function):
 def block_prep(plan: tuple, params: list[Tensor]) -> tuple[Tensor, ...]:
     """Run :class:`_BlockPrep` (see there for the plan)."""
     return _BlockPrep.apply(plan, *params)
+
+
+class ModBank:
+    """The shared state of one bank of folded modulations (:func:`mod_bank`): ``n`` adaptive-LayerNorm modulations ``[R, 2C]`` of one conditioning, produced by
+    one batched GEMM. ``beff [n, 2C]`` (the folded biases, added inside the LayerNorm kernels), ``dbuf [n, R, 2C]`` (the modulation gradients: every adaptive
+    LayerNorm backward writes its own slice, so the bank's backward needs no gather)."""
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+        self.beff: Tensor | None = None
+        self.dbuf: Tensor | None = None
+
+    def dsb(self, i: int, like: Tensor) -> Tensor:
+        if self.dbuf is None:
+            self.dbuf = torch.empty((self.n, *like.shape), device=like.device, dtype=like.dtype)
+        return self.dbuf[i]
+
+
+class _BankedAdaMod(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, sb: Tensor, bank: ModBank, idx: int):
+        beff = bank.beff[idx]  # type: ignore[index]
+        y, st = _ext().ada_fwd(x, sb, beff)
+        ctx.save_for_backward(x, sb, st)
+        ctx.bank, ctx.idx = bank, idx
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, sb, st = ctx.saved_tensors
+        bank, idx = ctx.bank, ctx.idx
+        dx, dsb = _ext().ada_bwd(x, sb, st, dy.contiguous(), bank.beff[idx], bank.dsb(idx, sb))
+        return dx, dsb, None, None
+
+
+def ada_mod_bank(x: Tensor, sb: Tensor, bank: ModBank, idx: int) -> Tensor:
+    """:func:`ada_mod` of the ``idx``-th modulation of a bank (``sb`` without its folded bias, which the kernels add; the gradient lands in the bank's buffer)."""
+    c = x.shape[-1]
+    return _BankedAdaMod.apply(x.reshape(-1, c), sb, bank, idx).view(x.shape)
+
+
+class _ModBank(torch.autograd.Function):
+    """``sb_i = cond @ Weff_i`` (the bias ``beff_i`` is added by the LayerNorm kernels) for all ``n`` folded modulations of ``params`` (five tensors each: the
+    conditioning LayerNorm's scale and bias, the scale / bias Dense weights, the scale bias): one batched GEMM with the shared conditioning (stride-0 batch)
+    instead of ``n`` small ones, and in the backward one batched GEMM for every weight gradient and one for the conditioning gradient. The ``n`` outputs are
+    the slices of one buffer; the gradients arrive as the slices of ``bank.dbuf`` (written by the LayerNorm backward kernels) and are used in place."""
+
+    @staticmethod
+    def forward(ctx, cond: Tensor, bank: ModBank, *params: Tensor):
+        ext = _ext()
+        n = bank.n
+        k, c = params[2].shape
+        dev = cond.device.index
+        weff = cond.new_empty(n, k, 2 * c)
+        beff = cond.new_empty(n, 2 * c)
+        jobs = [[*(params[5 * i + j].data_ptr() for j in range(5)), weff[i].data_ptr(), beff[i].data_ptr()] for i in range(n)]
+        for s in range(0, n, 32):
+            ext.fold_many_fwd(jobs[s : s + 32], k, c, dev)
+        sb = torch.bmm(cond.unsqueeze(0).expand(n, -1, -1), weff)
+        bank.beff = beff
+        ctx.save_for_backward(cond, weff, *params)
+        ctx.bank = bank
+        return tuple(sb.unbind(0))
+
+    @staticmethod
+    def backward(ctx, *grads: Tensor | None):
+        cond, weff, *params = ctx.saved_tensors
+        bank = ctx.bank
+        n = bank.n
+        k, c = params[2].shape
+        dev = cond.device.index
+        if bank.dbuf is None:
+            bank.dbuf = cond.new_zeros(n, cond.shape[0], 2 * c)
+        dall = bank.dbuf
+        for i, g in enumerate(grads):  # normally the slices of dbuf already; anything else is copied in
+            if g is None:
+                dall[i].zero_()
+            elif g.data_ptr() != dall[i].data_ptr():
+                dall[i].copy_(g)
+        dcond = torch.bmm(dall, weff.transpose(1, 2)).sum(0)
+        dweff = torch.bmm(cond.t().unsqueeze(0).expand(n, -1, -1), dall)
+        dbeff = dall.sum(1)
+        dparams = [torch.empty_like(p) for p in params]
+        jobs = [
+            [*(params[5 * i + j].data_ptr() for j in range(4)), dweff[i].data_ptr(), dbeff[i].data_ptr(), *(dparams[5 * i + j].data_ptr() for j in range(5))]
+            for i in range(n)
+        ]
+        ext = _ext()
+        for s in range(0, n, 32):
+            ext.fold_many_bwd(jobs[s : s + 32], k, c, dev)
+        bank.dbuf = None
+        return (dcond, None, *dparams)
+
+
+def mod_bank(cond: Tensor, params: list[Tensor]) -> tuple[ModBank, tuple[Tensor, ...]]:
+    """The folded modulations of ``len(params) // 5`` adaptive LayerNorms of the conditioning ``cond [R, K]`` (:class:`_ModBank`)."""
+    bank = ModBank(len(params) // 5)
+    return bank, _ModBank.apply(cond, bank, *params)

@@ -127,7 +127,7 @@ _TORCH_LN_GRAD = [True]
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
 #: ``qkvg`` the projections of one activation as one GEMM, ``attn`` the training attention kernels, ``gattn`` attention + gate straight on the projection outputs, ``prep``
 #: the weight preparation of a block (projection concatenation, folded conditioning weights, gradient scatter) in a few launches.
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True}
 #: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
 _TRAIN_FORWARD = [False]
 
@@ -223,6 +223,7 @@ class AdaLN(nn.Module):
     """``adaptive_layernorm``: ``sigmoid(scale(c)) * LN(x) + bias(c)``; ``cond`` is ``[B, N, Cc]`` and is aligned with ``x``'s second-to-last axis."""
 
     _prep: tuple[Tensor, Tensor] | None = None  # (Weff, beff) of this step (``_prepare_block``), set around the blocks of one forward
+    _bank: tuple | None = None  # (sb slice, bank, index) of this step: the modulation comes from the batched GEMM of the whole transformer (``Transformer.forward``)
 
     def __init__(self, c: int, cond: int) -> None:
         super().__init__()
@@ -243,6 +244,9 @@ class AdaLN(nn.Module):
     def forward(self, x: Tensor, cond: Tensor, normed: bool = False) -> Tensor:
         if normed:  # ``cond`` is the normalised conditioning (``Transformer.forward``)
             from foldjet_engine.kernels.apnovo_step import train_ops
+
+            if self._bank is not None:
+                return train_ops.ada_mod_bank(x, *self._bank)
 
             return train_ops.ada_mod(x, self.folded_modulation(cond))
         x = _ln(x, None, None)
@@ -401,7 +405,7 @@ class Block(nn.Module):
         return act + self.Transition_0(act, qcond, normed)
 
 
-def _prepare_block(block: Block) -> None:
+def _prepare_block(block: Block, with_folds: bool = True) -> None:
     """Training: the weight preparation of one block in a few launches (``train_ops.block_prep``): the projection weights concatenated, the conditioning
     weights folded; the results are set on the layers for the duration of the forward (:func:`_clear_block`)."""
     from foldjet_engine.kernels.apnovo_step import train_ops
@@ -429,13 +433,45 @@ def _prepare_block(block: Block) -> None:
     folds = [
         tuple(idx(p) for p in (a.single_cond_layer_norm.scale, a.single_cond_layer_norm.bias, a.single_cond_scale.weights, a.single_cond_bias.weights, a.single_cond_scale.bias))
         for a in adas
-    ]
+    ] if with_folds else []
     out = train_ops.block_prep((tuple(cats), tuple(folds)), params)
     sa0._wcat, sa1._wcat = (out[0], out[1]), (out[2], out[3])
     zero = out[4].new_zeros(out[6].shape[1])  # the cross-attention keys / values carry no bias
     ca._wcat = ((out[4], out[5]), (out[6], zero))
-    for i, a in enumerate(adas):
+    for i, a in enumerate(adas if with_folds else []):
         a._prep = (out[7 + 2 * i], out[8 + 2 * i])
+
+
+def _bank_adas(blocks) -> tuple[list[AdaLN], list[AdaLN]]:
+    """The adaptive LayerNorms of all blocks by the conditioning they read: ``(query side, key side)``."""
+    q = [a for b in blocks for a in (b.SelfAttention_0.input_layer_norm, b.CrossAttention_0.queries_layer_norm, b.Transition_0.input_layer_norm)]
+    k = [a for b in blocks for a in (b.SelfAttention_1.input_layer_norm, b.CrossAttention_0.keys_layer_norm)]
+    return q, k
+
+
+def _banks(blocks, qcond: Tensor, kcond: Tensor) -> bool:
+    """Training: the folded modulations of every adaptive LayerNorm of every block as two batched GEMMs (the query-side and the key-side conditioning;
+    ``train_ops.mod_bank``); the slices are set on the layers until :func:`_clear_banks`. False when a layer's widths do not fit (nothing set)."""
+    from foldjet_engine.kernels.apnovo_step import train_ops
+
+    sides = _bank_adas(blocks)
+    for adas in sides:
+        if not all(a.single_cond_scale.weights.shape == adas[0].single_cond_scale.weights.shape and not a.single_cond_scale.strict for a in adas):
+            return False
+    for adas, cond in zip(sides, (qcond, kcond), strict=True):
+        params = [p for a in adas for p in (a.single_cond_layer_norm.scale, a.single_cond_layer_norm.bias, a.single_cond_scale.weights, a.single_cond_bias.weights, a.single_cond_scale.bias)]
+        sd = adas[0].single_cond_scale
+        with _tf32(sd.tf32 and not sd.highest):
+            bank, sbs = train_ops.mod_bank(cond.reshape(-1, cond.shape[-1]), params)
+        for i, (a, sb) in enumerate(zip(adas, sbs, strict=True)):
+            a._bank = (sb, bank, i)
+    return True
+
+
+def _clear_banks(blocks) -> None:
+    for adas in _bank_adas(blocks):
+        for a in adas:
+            a._bank = None
 
 
 def _clear_block(block: Block) -> None:
@@ -477,10 +513,11 @@ class Transformer(nn.Module):
             qcond, kcond = (F.layer_norm(c, (c.shape[-1],)) for c in (qcond, kcond))
             normed = True
         prepared = normed and _fused("prep", qcond) and all(self._prep_ok(b) for b in self.blocks)
+        banked = prepared and _fused("bank", qcond) and _banks(self.blocks, qcond, kcond)
         try:
             for block in self.blocks:
                 if prepared:
-                    _prepare_block(block)  # one block ahead of use: the layers hold the prepared weights only while the block runs
+                    _prepare_block(block, not banked)  # one block ahead of use: the layers hold the prepared weights only while the block runs
                 act = block(act, keys, qmask, kmask, qcond, kcond, pl, kl, normed)
                 if prepared:
                     _clear_block(block)
@@ -488,6 +525,8 @@ class Transformer(nn.Module):
             if prepared:
                 for block in self.blocks:
                     _clear_block(block)
+            if prepared:
+                _clear_banks(self.blocks)
         return act
 
     @staticmethod
