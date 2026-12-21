@@ -203,7 +203,7 @@ forward(x: DenoiserInput)
 
 Backends: `pytorch` (the reference: the generic network, or after `prepare` the fused-weight math in plain torch ops) and `cuda`
 (after `prepare`: the fused weights with the engine's step kernels, `kernels/apnovo_step`, for the modulation, SwiGLU and attention of each
-block; the GEMMs are cuBLAS / cuBLASLt calls). Neither compiles anything in-process. With autograd on (training) the denoiser block runs the training ops of `kernels/apnovo_step/train_ops` (fp32 CUDA): `Dense` with a column-sum bias gradient and the adaptive LayerNorm modulation with the conditioning LayerNorm shared and folded into its projections.
+block; the GEMMs are cuBLAS / cuBLASLt calls). Neither compiles anything in-process. With autograd on (training) the denoiser block runs the training ops of `kernels/apnovo_step/train_ops` (fp32 CUDA): `Dense` with a column-sum bias gradient, the adaptive LayerNorm modulation with the conditioning LayerNorm shared and folded into its projections, the q / k / v / gate projections as one GEMM, the attention forward and backward, and the optimiser tail (norm, clip, AdamW, EMA in one pass). `bind_static` builds the motif rows' side of the cuda forward once per batch of designs.
 
 ## AtomDiT
 

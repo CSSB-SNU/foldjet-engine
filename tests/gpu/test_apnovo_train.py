@@ -156,3 +156,115 @@ def test_folded_modulation(rows):
     assert _rms(outs[0], routs[0]) < 2e-3  # fp32 GEMMs, different association
     for a, r in zip(grads, rgrads, strict=True):
         assert _rms(a, r) < 2e-3
+
+
+def _attention_ref(q, k, v, bias, mask, scale):
+    logits = torch.einsum("bqhd,bkhd->bhqk", q, k) * scale
+    if bias is not None:
+        logits = logits + bias
+    logits = torch.where(mask[:, None, None, :] > 0, logits, torch.finfo(logits.dtype).min)
+    return torch.einsum("bhqk,bkhd->bqhd", torch.softmax(logits, dim=-1), v)
+
+
+@pytest.mark.parametrize(("lq", "lk", "has_bias"), [(128, 128, True), (32, 32, True), (128, 32, False)])
+@pytest.mark.parametrize("permuted", [True, False])
+@pytest.mark.parametrize("empty_row_keys", [False, True])
+def test_attention(lq, lk, has_bias, permuted, empty_row_keys):
+    """Forward and backward of the training attention against float64 autograd; the bias in the model's permuted layout or head-major; a batch item
+    with no valid key (uniform softmax, no gradient through the masked logits)."""
+    from foldjet_engine.kernels.apnovo_step import train_ops as T
+
+    g = torch.Generator(device="cuda").manual_seed(2)
+    b, h = 3, 8
+    leaves = [_leaf(g, b, lq, h, 32), _leaf(g, b, lk, h, 32), _leaf(g, b, lk, h, 32)]
+    bias_base = None
+    if has_bias:
+        bias_base = _leaf(g, b, lq, lk, h) if permuted else _leaf(g, b, h, lq, lk)
+        leaves.append(bias_base)
+    mask = (torch.rand(b, lk, device="cuda", generator=g) > 0.3).float()
+    mask[:, 0] = 1
+    if empty_row_keys:
+        mask[1] = 0
+
+    def view(x):
+        return x.permute(0, 3, 1, 2) if permuted else x
+
+    def mine(q, k, v, *rest):
+        bias = view(rest[0]) if rest else None
+        assert T.attention_supported(q, k, v, bias)
+        return T.attention(q, k, v, bias, mask, 32**-0.5)
+
+    def ref(q, k, v, *rest):
+        return _attention_ref(q, k, v, view(rest[0]) if rest else None, mask.to(q.dtype), 32**-0.5)
+
+    dy = torch.randn(b, lq, h, 32, device="cuda", generator=g)
+    outs, grads = _mine_grads(mine, leaves, dy)
+    routs, rgrads = _ref_grads(ref, leaves, dy)
+    assert _rms(outs[0], routs[0]) < 1e-5
+    for a, r in zip(grads, rgrads, strict=True):
+        assert _rms(a, r) < 1e-5
+
+
+def test_attention_strided_projection_outputs():
+    """q / k / v as the views of one fused projection (row stride 1024 floats, as the training block passes them)."""
+    from foldjet_engine.kernels.apnovo_step import train_ops as T
+
+    g = torch.Generator(device="cuda").manual_seed(3)
+    p = _leaf(g, 2, 128, 1024)
+    mask = torch.ones(2, 128, device="cuda")
+    bias = _leaf(g, 2, 8, 128, 128)
+
+    def split(x):
+        return tuple(t.reshape(2, 128, 8, 32) for t in x.split(256, dim=-1))[:3]
+
+    q, k, v = split(p)
+    assert T.attention_supported(q, k, v, bias)
+
+    def mine(p, bias):
+        return T.attention(*split(p), bias, mask, 32**-0.5)
+
+    def ref(p, bias):
+        return _attention_ref(*split(p), bias, mask.to(p.dtype), 32**-0.5)
+
+    dy = torch.randn(2, 128, 8, 32, device="cuda", generator=g)
+    outs, grads = _mine_grads(mine, [p, bias], dy)
+    routs, rgrads = _ref_grads(ref, [p, bias], dy)
+    assert _rms(outs[0], routs[0]) < 1e-5
+    for a, r in zip(grads, rgrads, strict=True):
+        assert _rms(a, r) < 1e-5
+
+
+def test_optimizer_tail():
+    """Clip + AdamW + EMA in one pass against torch's clip_grad_norm_, fused AdamW and the EMA formula (same gradients, several steps)."""
+    from foldjet_engine.kernels.apnovo_step import train_ops as T
+
+    g = torch.Generator(device="cuda").manual_seed(4)
+    shapes = [(7,), (33, 5), (4096,), (4097,), (300, 70), (1,)]
+    base = [torch.randn(*s, device="cuda", generator=g) for s in shapes]
+    mine = [x.clone().requires_grad_() for x in base]
+    ref = [x.clone().requires_grad_() for x in base]
+    lr = torch.tensor(1e-3, device="cuda")
+    ref_opt = torch.optim.AdamW(ref, lr=lr, betas=(0.9, 0.99), weight_decay=0.01, fused=True, capturable=True)
+    ema_ref = [x.detach().clone() for x in ref]
+    ema_mine = [x.detach().clone() for x in mine]
+    m = [torch.zeros_like(x) for x in base]
+    v = [torch.zeros_like(x) for x in base]
+    step = torch.zeros((), device="cuda")
+    for i in range(5):
+        grads = [torch.randn(*s, device="cuda", generator=g) * (1 + 3 * (i == 2)) for s in shapes]
+        w = torch.tensor(0.1, device="cuda")
+        for p, gr in zip(ref, grads, strict=True):
+            p.grad = gr.clone()
+        norm_ref = torch.nn.utils.clip_grad_norm_(ref, 1.0, foreach=True)
+        ref_opt.step()
+        for e, p in zip(ema_ref, ref, strict=True):
+            e += w * (p.detach() - e)
+        step += 1
+        norm = T.optimizer_tail(
+            [p.data for p in mine], grads, m, v, ema_mine, step, lr, w, clip=1.0, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.01
+        )
+        assert abs(float(norm) - float(norm_ref)) < 1e-4 * float(norm_ref)
+    for a, r in zip(mine, ref, strict=True):
+        assert _rms(a, r) < 1e-5
+    for a, r in zip(ema_mine, ema_ref, strict=True):
+        assert _rms(a, r) < 1e-5

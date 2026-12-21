@@ -468,7 +468,7 @@ class APNovoDenoiser(BackendModule):
     # history: docs/version_history/modules.apnovo.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 2}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
 
     def __init__(self, cfg: APNovoConfig | None = None, *, backend: str = "pytorch") -> None:
         super().__init__()
@@ -764,7 +764,7 @@ class APNovoDenoiser(BackendModule):
     @staticmethod
     def _static_signature(x: DenoiserInput) -> tuple:
         ts = (x.unindexed_positions, x.unindexed_atom_mask, x.unindexed_aatype, x.unindexed_aatype_mask, x.unindexed_res_id, x.unindexed_chain)
-        return tuple((t.data_ptr(), t._version, tuple(t.shape)) for t in ts)  # noqa: SLF001
+        return tuple((t.data_ptr(), t._version, tuple(t.shape)) for t in ts)
 
     @torch.no_grad()
     def bind_static(self, x: DenoiserInput | None) -> None:
