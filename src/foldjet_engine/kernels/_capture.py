@@ -324,6 +324,8 @@ def release_dead_inputs() -> int:
 #: (scope, (tag, ((pointer, version, dtype, shape), ...))) -> (weak references to the parameters, the forms). Also the Transition's ``Ws^T``
 #: (``transition/cuda/_weights.py``) and what FoldJet clears before it loads a model.
 _FORMS: dict = {}
+#: [the capture id the store was last pruned for, the size at which the next dead-reference sweep runs].
+_FORMS_SCAN: list = [None, 256]
 
 
 #: id -> form: the forms a capture read from the eager scope (``capture_reads_eager``): held for the life of the process, so a newer version
@@ -454,6 +456,8 @@ def weights_changed(*targets) -> int:
 
 
 weight_cache("capture.forms", _FORMS)
+#: (scope, tag, ids of the parameters) -> the ``_FORMS`` key made for them last (an index; a stale entry is checked against ``_FORMS`` on use).
+_FORMS_BY_IDS: dict = weight_cache("capture.forms_index")
 weight_cache("capture.input_lineages", _LINEAGES)
 
 
@@ -496,16 +500,31 @@ def param_forms(tag, params, build, *, inputs_scope: bool = False, capture_reads
     hit = _FORMS.get(sk)
     if hit is not None and all(r() is p for r, p in zip(hit[0], params, strict=True)):
         return hold(hit[1], sk[0] is None)
-    prune(_FORMS)
-    ids = [id(p) for p in params]
-    for k in [
-        k
-        for k, (refs, _) in _FORMS.items()
-        if any(r() is None for r in refs) or (k[0] == sk[0] and k[1][0] == tag and [id(r()) for r in refs] == ids)
-    ]:
-        del _FORMS[k]
+    # A capture makes one miss per call of every block: scanning every entry on each (the stale-scope prune, the dead-reference sweep, the same
+    # parameters at another version) was quadratic in the entries of the capture (seconds at AF2's 54 blocks x 3 passes). The prune runs when the
+    # scope changes (entries are only ever added under the current scope), the dead sweep when the store has doubled since the last one, and the
+    # same-parameters entry is found by an index.
+    scope = sk[0]
+    cid = capture_id()
+    if _FORMS_SCAN[0] != cid:
+        prune(_FORMS)
+        _FORMS_SCAN[0] = cid
+    if len(_FORMS) >= _FORMS_SCAN[1]:
+        for k in [k for k, (refs, _) in _FORMS.items() if any(r() is None for r in refs)]:
+            del _FORMS[k]
+        for ik in [ik for ik, k in _FORMS_BY_IDS.items() if k not in _FORMS]:
+            del _FORMS_BY_IDS[ik]
+        _FORMS_SCAN[1] = max(256, 2 * len(_FORMS))
+    ids = tuple(id(p) for p in params)
+    ikey = (scope, tag, ids)
+    old = _FORMS_BY_IDS.get(ikey)
+    if old is not None and old != sk:
+        refs = _FORMS.get(old)
+        if refs is not None and tuple(id(r()) for r in refs[0]) == ids:
+            del _FORMS[old]
     value = build()
     _FORMS[sk] = (tuple(weakref.ref(p) for p in params), value)
+    _FORMS_BY_IDS[ikey] = sk
     return hold(value, False)  # made now: inside a capture its memory is the graph's pool (held by a handle only)
 
 
