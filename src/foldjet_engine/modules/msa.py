@@ -446,6 +446,14 @@ class OuterProductMean(BackendModule, MasterWeights):
         why = self._common_refusal(msa, mask, residual)
         if why is not None:
             return None, why
+        if self._small_s_form(token_asym_id) and torch.cuda.get_device_capability(msa.device) == (9, 0):
+            # AlphaFold 2's outer product mean of a SHALLOW MSA (a design run: 1-2 rows): the out-projection folded through the left
+            # factor, three CUDA passes over the pair tensors, forward + backward (kernels.outer_product_mean.small_s)
+            from foldjet_engine.kernels.outer_product_mean import small_s
+
+            why = small_s.refusal(msa, self.to_left.weight.shape[0], self.to_out.weight.shape[0])
+            if why is None:
+                return "small_s", None
         if a100(msa) or sm120(
             msa
         ):  # A100 / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.opm_sm80 (forward + backward)
@@ -515,6 +523,39 @@ class OuterProductMean(BackendModule, MasterWeights):
             return "composed", None
         return None, "projection-bias OPM inference: neither the wide composition nor the composed path serves it"
 
+    def _small_s_form(self, token_asym_id) -> bool:
+        """AlphaFold 2's form: biased projections, the pair count (+ ``count_offset``) divided out AFTER the out-projection."""
+        return (
+            self.groups == 1
+            and not self.normalize_before_proj
+            and self.count_offset is not None
+            and self.to_left.bias is not None
+            and not self._interchain(token_asym_id)
+        )
+
+    #: dtype of the update the shallow-MSA route returns when it is not given a residual (``None``: the MSA's); the AF2 connector asks for
+    #: float32, the dtype of the pair stream it is added into, so the update is rounded once (by the kernels' own bf16 operands) and not
+    #: again to bf16
+    update_dtype: torch.dtype | None = None
+
+    def _forward_small_s(self, msa, mask, residual) -> torch.Tensor:
+        """The shallow-MSA route: the module's own LayerNorm / projections / mask (torch, autograd), then ``small_s.pair_update``."""
+        from foldjet_engine.kernels.outer_product_mean import small_s
+
+        with master_autocast(msa, self):
+            m = self.ln_msa(msa)
+            left, right = self.to_left(m), self.to_right(m)
+            if mask is None:
+                mask = torch.ones(msa.shape[:3], dtype=torch.bool, device=msa.device)
+            left, right = left * mask[..., None], right * mask[..., None]
+            n = msa.shape[2]
+            pair = small_s.pair_update(
+                left[0], right[0], self.to_out.weight.to(left.dtype), self.to_out.bias, mask[0], float(self.count_offset)
+            ).view(1, n, n, -1)
+        if residual is not None:
+            return residual + pair.to(residual.dtype)
+        return pair.to(self.update_dtype or msa.dtype)
+
     def _supports_cuda(self, msa, mask=None, token_asym_id=None, residual=None) -> str | None:
         return self._cuda_route(msa, mask, token_asym_id, residual)[1]
 
@@ -525,6 +566,8 @@ class OuterProductMean(BackendModule, MasterWeights):
         from foldjet_engine.kernels.outer_product_mean import chai, composed
 
         route, _ = self._cuda_route(msa, mask, token_asym_id, residual)
+        if route == "small_s":
+            return self._forward_small_s(msa, mask, residual)
         if route == "per_sample":
             return torch.cat([self._forward_cuda(*_sample(b, msa, mask, token_asym_id, residual)) for b in range(msa.shape[0])])
         if route == "sm80":
@@ -1178,8 +1221,14 @@ class _AF2MSAAttentionBase(BackendModule, MasterWeights):
         out = torch.einsum("brhqk,brkhd->brqhd", weights, value.to(acc)).reshape(B, R, K, H * D).to(msa.dtype)
         return self.to_out(sigmoid_gate(self.to_gate(msa), out))
 
+    #: ``True``: the forward returns the UPDATE ``drop(update)`` and not the residual ``msa + drop(update)`` (a caller that keeps the stream
+    #: in a wider dtype than the kernels' adds it itself, so the sum is not rounded to the kernels' dtype)
+    update_only: bool = False
+
     def _residual(self, msa_res: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
-        """``msa + drop(update)`` -- AlphaFold 2's ``dropout_wrapper``."""
+        """``msa + drop(update)`` -- AlphaFold 2's ``dropout_wrapper`` (``update_only``: the dropped update)."""
+        if self.update_only:
+            return self.drop_msa(update)
         return msa_res + self.drop_msa(update)
 
     def _forward_pytorch(self, *args, **kwargs) -> torch.Tensor:
@@ -1383,9 +1432,26 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
     def _pair_refusal(self, msa: torch.Tensor, pair: torch.Tensor) -> str | None:
         if pair.dim() != 4 or tuple(pair.shape[:3]) != (msa.shape[0], msa.shape[2], msa.shape[2]):
             return f"pair must be [B, L, L, d_pair] of the msa's L, got {tuple(pair.shape)} against {tuple(msa.shape)}"
-        if pair.dtype != msa.dtype:
+        if pair.dtype != msa.dtype and self._fused_bias_refusal(pair) is not None:
             return f"msa {msa.dtype} and pair {pair.dtype}: the kernels take one activation dtype"
         return None
+
+    def _fused_bias_refusal(self, pair: torch.Tensor) -> str | None:
+        """Why the fused pair-bias pass (``kernels.msa_attention.pair_bias``: LayerNorm + head projection in one read of the pair, any of
+        fp32 / bf16) does not serve this call; ``None`` if it does (it also serves a pair wider in dtype than the MSA, an fp32 stream)."""
+        from foldjet_engine.kernels.msa_attention import pair_bias
+
+        if not pair.is_cuda or torch.cuda.get_device_capability(pair.device) != (9, 0):
+            return "the H100 kernels"
+        return pair_bias.refusal(pair, self.n_head)
+
+    def _cuda_pair_bias(self, pair: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """The ``[B, H, L, L]`` bias plane in ``dtype``: the fused pass when it serves the pair, else LayerNorm + projection."""
+        if self._fused_bias_refusal(pair) is None:
+            from foldjet_engine.kernels.msa_attention import pair_bias
+
+            return pair_bias.pair_bias(pair, self.ln_pair.weight, self.to_bias.weight, float(self.ln_pair.eps)).to(dtype)
+        return self._pair_bias(pair.to(dtype), cuda_norm=True)
 
     def _supports_cuda(self, msa, pair, mask=None) -> str | None:
         """``kernels.msa_attention.cuda.h100``: the attention core (forward + backward) on the engine's sm_90a pair-bias kernels, every
@@ -1399,7 +1465,7 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
             return msa
         with master_autocast(msa, self):
             update = self._cuda_core(
-                self._cuda_norm(self.ln_msa, msa), _msa_mask(mask, msa), self._pair_bias(pair, cuda_norm=True)
+                self._cuda_norm(self.ln_msa, msa), _msa_mask(mask, msa), self._cuda_pair_bias(pair, msa.dtype)
             )
             return self._residual(msa, update)
 
