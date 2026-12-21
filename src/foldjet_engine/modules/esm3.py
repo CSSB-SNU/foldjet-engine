@@ -10,6 +10,7 @@ Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_
 from __future__ import annotations
 
 import math
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -25,6 +26,17 @@ def rotary_tables(length: int, head_dim: int, device: torch.device | str, base: 
     freqs = torch.outer(torch.arange(length, device=device, dtype=torch.float32), inv_freq)
     cos, sin = freqs.cos(), freqs.sin()
     return torch.cat([cos, cos], -1), torch.cat([sin, sin], -1)
+
+
+def _rotate(x: torch.Tensor, n_heads: int, d_head: int, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """The rotary embedding of ``x [B, L, n_heads * d_head]`` -> ``[B, L, n_heads, d_head]`` (computed in the "at least fp32" dtype, rounded once)."""
+    batch, length, _ = x.shape
+    x = x.reshape(batch, length, n_heads, d_head)
+    w = wide(x, cos)
+    first, second = x.chunk(2, dim=-1)
+    rotated = torch.cat([-second, first], dim=-1)
+    out = x.to(w) * cos.to(w)[:, None, :] + rotated.to(w) * sin.to(w)[:, None, :]
+    return out.to(x.dtype)
 
 
 class RotaryQK(BackendModule):
@@ -48,17 +60,8 @@ class RotaryQK(BackendModule):
         self.n_heads, self.d_head = n_heads, d_head
         self.set_backend(backend)
 
-    def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        batch, length, _ = x.shape
-        x = x.reshape(batch, length, self.n_heads, self.d_head)
-        w = wide(x, cos)
-        first, second = x.chunk(2, dim=-1)
-        rotated = torch.cat([-second, first], dim=-1)
-        out = x.to(w) * cos.to(w)[:, None, :] + rotated.to(w) * sin.to(w)[:, None, :]
-        return out.to(x.dtype)
-
     def _forward_pytorch(self, query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
-        return self._rotate(query, cos, sin), self._rotate(key, cos, sin)
+        return _rotate(query, self.n_heads, self.d_head, cos, sin), _rotate(key, self.n_heads, self.d_head, cos, sin)
 
     def _supports_cuda(self, query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> str | None:
         if not query.is_cuda:
@@ -98,12 +101,13 @@ class SwiGLUGate(BackendModule):
     """The gate of the SwiGLU feed-forward: ``forward(x [..., 2 * hidden])`` -> ``silu(x[..., :hidden]) * x[..., hidden:]`` ``[..., hidden]`` (the
     projection ``Linear(d, 2 * hidden)`` before it and ``Linear(hidden, d)`` after it stay with the caller).
 
-    ``"cuda"``: one launch (``kernels/esm3_trunk``); bf16, no autograd. The reference rounds the silu to the activation dtype before the product, and
-    so does the kernel.
+    ``"cuda"``: one launch (``kernels/esm3_trunk``); bf16 or fp32, no autograd. The reference rounds the silu to the activation dtype before the
+    product, and so does the kernel.
     """
 
     # history: docs/version_history/modules.esm3.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    backend_versions: ClassVar[dict[str, int]] = {"cuda": 2}  # 2: fp32 activations (the VQ-VAE networks) on the cuda backend
 
     backends = ("pytorch", "cuda")
 
@@ -121,8 +125,8 @@ class SwiGLUGate(BackendModule):
             return "the kernel runs on CUDA tensors only"
         if (reason := card_reason(x.device)) is not None:
             return reason
-        if x.dtype != torch.bfloat16:
-            return f"dtype {x.dtype}: the kernel takes bfloat16"
+        if x.dtype not in (torch.bfloat16, torch.float32):
+            return f"dtype {x.dtype}: the kernel takes bfloat16 or float32"
         if torch.is_grad_enabled() and x.requires_grad:
             return "no backward"
         if x.shape[-1] != 2 * self.hidden or self.hidden % 8:
@@ -229,4 +233,137 @@ class GeometricAttentionCore(BackendModule):
             "rotation_weight": weights[0].to(dtype).contiguous(),
             "distance_weight": weights[1].to(dtype).contiguous(),
             "valid": key_mask(samples, length, device=device),
+        }
+
+
+def _layer_norm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, eps: float) -> torch.Tensor:
+    """LayerNorm over the last dimension with fp32 statistics (the "at least fp32" dtype of the operands), rounded to ``x.dtype``."""
+    w = wide(x, weight)
+    return F.layer_norm(x.to(w), (x.shape[-1],), weight.to(w), None if bias is None else bias.to(w), eps).to(x.dtype)
+
+
+class QKNormRotary(BackendModule):
+    """The LayerNorms of the query and the key and their rotary embedding, straight from the packed projection of the ESM3 attention::
+
+        q, k, _ = qkv.chunk(3, -1);  q = RotaryQK(LayerNorm_q(q));  k = RotaryQK(LayerNorm_k(k))
+
+    ``forward(qkv, q_weight, k_weight, cos, sin)``: ``qkv [B, L, 3 * n_heads * d_head]`` (the output of the ``Linear`` before the attention; the value
+    block is left to the caller), the two LayerNorm weights ``[n_heads * d_head]`` (the LayerNorms have no bias in ESM3; the modules that own the
+    weights stay with the caller), ``cos`` / ``sin`` ``[L, d_head]`` fp32 (:func:`rotary_tables`). Returns the query and the key ``[B, L, n_heads, d_head]``.
+
+    ``pytorch``: the statements above (fp32 statistics, the LayerNorm result rounded to the activation dtype before the rotary). ``cuda``
+    (``kernels/esm3_trunk``, ``esm3_fused.cu``): one launch for both, one warp per row; bf16 or fp32, fp32 weights, no autograd.
+    """
+
+    # history: docs/version_history/modules.esm3.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+
+    backends = ("pytorch", "cuda")
+
+    def __init__(self, n_heads: int = 24, d_head: int = 64, eps: float = 1e-5, *, backend: str = "pytorch") -> None:
+        super().__init__()
+        self.n_heads, self.d_head, self.eps = n_heads, d_head, eps
+        self.set_backend(backend)
+
+    def _forward_pytorch(self, qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+        width = self.n_heads * self.d_head
+        query, key = qkv[..., :width], qkv[..., width : 2 * width]
+        query, key = _layer_norm(query, q_weight, None, self.eps), _layer_norm(key, k_weight, None, self.eps)
+        return _rotate(query, self.n_heads, self.d_head, cos, sin), _rotate(key, self.n_heads, self.d_head, cos, sin)
+
+    def _supports_cuda(
+        self, qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> str | None:
+        if not qkv.is_cuda:
+            return "the kernel runs on CUDA tensors only"
+        if (reason := card_reason(qkv.device)) is not None:
+            return reason
+        if qkv.dtype not in (torch.bfloat16, torch.float32):
+            return f"dtype {qkv.dtype}: the kernel takes bfloat16 or float32 activations"
+        if any(t.dtype != torch.float32 for t in (q_weight, k_weight, cos, sin)):
+            return "the LayerNorm weights and the tables must be fp32"
+        if torch.is_grad_enabled() and any(t.requires_grad for t in (qkv, q_weight, k_weight)):
+            return "no backward"
+        width = self.n_heads * self.d_head
+        if qkv.dim() != 3 or qkv.shape[-1] != 3 * width or width % 256 or width // 256 not in (2, 3, 4, 5, 6, 8):
+            return f"qkv must be [B, L, 3 * {width}] with {width} in 512 / 768 / 1024 / 1280 / 1536 / 2048"
+        if self.d_head not in (32, 64, 128, 256):
+            return f"head dimension {self.d_head}: the kernel takes 32 / 64 / 128 / 256"
+        if cos.shape != (qkv.shape[1], self.d_head) or sin.shape != cos.shape or not (cos.is_contiguous() and sin.is_contiguous()):
+            return "the tables must be contiguous [L, d_head]"
+        if not (q_weight.is_contiguous() and k_weight.is_contiguous() and q_weight.numel() == width == k_weight.numel()):
+            return "the LayerNorm weights must be contiguous [n_heads * d_head]"
+        if qkv.stride(2) != 1 or qkv.stride(0) != qkv.shape[1] * qkv.stride(1) or qkv.stride(1) % 8:
+            return "rows of qkv must be evenly strided, 16-byte aligned, with a contiguous last dimension"
+        return None
+
+    def _forward_cuda(self, qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+        return ops.qk_norm_rotary(qkv, q_weight, k_weight, cos, sin, self.n_heads, self.eps)
+
+    def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
+        width = self.n_heads * self.d_head
+        shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=3 * width)
+        cos, sin = rotary_tables(length, self.d_head, device)
+        return {
+            "qkv": random_input(shape, dtype=dtype, device=device, generator=generator),
+            "q_weight": 1.0 + 0.1 * random_input((width,), dtype=torch.float32, device=device, generator=generator),
+            "k_weight": 1.0 + 0.1 * random_input((width,), dtype=torch.float32, device=device, generator=generator),
+            "cos": cos,
+            "sin": sin,
+        }
+
+
+class AddLayerNorm(BackendModule):
+    """A scaled residual add and the LayerNorm that follows it::
+
+        z = x + alpha * y                  # one rounding to the activation dtype (``torch.add(x, y, alpha=alpha)``)
+        return z, LayerNorm(z)             # both are used: z is the residual stream, the LayerNorm feeds the next sub-layer
+
+    ``forward(x, y, weight, bias=None)``: ``x`` / ``y`` ``[..., width]``, ``weight`` (and ``bias``) ``[width]`` (the module that owns them stays with the caller);
+    ``alpha`` (ESM3: ``1 / sqrt(n_layers / 36)``) and ``eps`` are fixed at construction.
+
+    ``pytorch``: the two statements (fp32 statistics). ``cuda`` (``kernels/esm3_trunk``, ``esm3_fused.cu``): one launch, one warp per row; bf16, fp32
+    weights, no autograd.
+    """
+
+    # history: docs/version_history/modules.esm3.md
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+
+    backends = ("pytorch", "cuda")
+
+    def __init__(self, width: int = 1536, alpha: float = 1.0, eps: float = 1e-5, *, backend: str = "pytorch") -> None:
+        super().__init__()
+        self.width, self.alpha, self.eps = width, alpha, eps
+        self.set_backend(backend)
+
+    def _forward_pytorch(self, x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
+        z = torch.add(x, y, alpha=self.alpha)
+        return z, _layer_norm(z, weight, bias, self.eps)
+
+    def _supports_cuda(self, x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> str | None:
+        if not x.is_cuda:
+            return "the kernel runs on CUDA tensors only"
+        if (reason := card_reason(x.device)) is not None:
+            return reason
+        if x.dtype not in (torch.bfloat16, torch.float32) or y.dtype != x.dtype:
+            return f"dtype {x.dtype} / {y.dtype}: the kernel takes bfloat16 or float32 activations (one dtype)"
+        if weight.dtype != torch.float32 or (bias is not None and bias.dtype != torch.float32):
+            return "the LayerNorm parameters must be fp32"
+        if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, y, weight, bias)):
+            return "no backward"
+        if x.shape != y.shape or x.shape[-1] != self.width or self.width % 256 or self.width // 256 not in (2, 3, 4, 5, 6, 8):
+            return f"x and y must be [..., {self.width}] (width 512 / 768 / 1024 / 1280 / 1536 / 2048)"
+        if not (x.is_contiguous() and y.is_contiguous() and weight.is_contiguous() and (bias is None or bias.is_contiguous())):
+            return "x, y and the parameters must be contiguous"
+        return None
+
+    def _forward_cuda(self, x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
+        return ops.add_layernorm(x, y, self.alpha, weight, bias, self.eps)
+
+    def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
+        shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=self.width)
+        return {
+            "x": random_input(shape, dtype=dtype, device=device, generator=generator),
+            "y": random_input(shape, dtype=dtype, device=device, generator=generator),
+            "weight": 1.0 + 0.1 * random_input((self.width,), dtype=torch.float32, device=device, generator=generator),
         }
