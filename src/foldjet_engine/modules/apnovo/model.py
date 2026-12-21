@@ -125,7 +125,7 @@ _TORCH_LN_GRAD = [True]
 #: Training-path fusions (autograd on, fp32 CUDA; ``kernels/apnovo_step/train_ops``), one switch each (the A/B of ``tools/design_measure/apnovo_train_ab.py``):
 #: ``dense`` bias gradient by the column-sum kernel and a contiguous weight gradient, ``ada`` the adaptive LayerNorm modulation (the conditioning LayerNorm
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True}
 
 
 def _fused(name: str, *tensors: Tensor) -> bool:
@@ -318,6 +318,11 @@ def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor
     """
     low = q.dtype
     wide = torch.promote_types(q.dtype, torch.float32)
+    if low == wide == torch.float32 and _fused("attn", q, k, v):
+        from foldjet_engine.kernels.apnovo_step import train_ops
+
+        if train_ops.attention_supported(q, k, v, bias):
+            return train_ops.attention(q, k, v, bias, mask, scale)  # training: forward + backward kernels, fp32 on the CUDA cores
     qf, kf, vf = q.to(wide).transpose(1, 2), k.to(wide).transpose(1, 2), v.to(wide).transpose(1, 2)
     with _tf32(tf32 and wide == torch.float32):
         logits = torch.matmul(qf, kf.transpose(-1, -2)) * scale
@@ -375,6 +380,9 @@ class Transformer(nn.Module):
         dt = torch.bfloat16 if self.cfg.use_bf16 else pa.dtype
         pl = self.pair_logits_projection(pa).permute(0, 3, 1, 2).to(dt)
         kl = self.keys_pair_logits_projection(ka).permute(0, 3, 1, 2).to(dt)
+        if _fused("attn", pl, kl) and pl.dtype == torch.float32:
+            # one copy to head-major for all blocks: the training attention kernel reads the logits [B, H, Lq, Lk] coalesced
+            pl, kl = pl.contiguous(), kl.contiguous()
         normed = False
         if qcond.ndim == 3 and kcond.ndim == 3 and _fused("ada", qcond, kcond) and _folded_ok(self.cfg):
             # the conditioning LayerNorm of every adaptive LayerNorm is the same normalisation of the same tensor: once here, its affine is folded into
