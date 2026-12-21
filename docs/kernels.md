@@ -34,7 +34,7 @@ attention, token / bias-only / local DiT, OPM and PWA training, APB; A100: the `
 | `boltz_step_rows` | AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead (H100) | — |
 | `rfd4_ae`, `rfd4_embed`, `rfd4_heads`, `rfd4_optim`, `rfd4_pair_bias`, `rfd4_pair_transition`, `rfd4_pair_write`, `rfd4_seqfeat`, `rfd4_token` | RFD4-Proteina on H100: AE encoder, pair builder, heads and losses, optimiser, pair-bias attention, pair transition / write, per-token features, token attention (built by `kernels/rfd4_prebuild.py`; connected through `modules/rfd4*.py`) | — |
 | `esm3_trunk` | RotaryQK, SwiGLUGate, GeometricAttentionCore, QKNormRotary, AddLayerNorm (sm80 / sm90 / sm100; two extensions) | — |
-| `esm_if1_step` | ESMIF1DecoderStep: the add + LayerNorm + cast and the cache-write + one-query attention of the decoding step (sm80 / sm90 / sm100) | — |
+| `esm_if1_step` | ESMIF1DecoderStep: the add + LayerNorm + cast, the cache-write + one-query attention and the cross-attention of the decoding step, and the segmented-sum aggregation of the GVP encoder (sm80 / sm90 / sm100) | — |
 | `apnovo_step` | APNovoDenoiser: modulation, SwiGLU, gated self- / cross-attention, pair streams and their logits (sm80 / sm90 / sm100) | — |
 | `apnovo_train` | APNovoDenoiser training ops (autograd): folded adaptive-LayerNorm modulation forward + backward, Dense with a column-sum bias gradient (sm80 / sm90 / sm100) | — |
 | `ieee_f32` | the IEEE-fp32 GEMM and fp32 Transition (A100; the RTX 5090 builds the same sources) | — |

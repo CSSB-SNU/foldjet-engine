@@ -1,7 +1,7 @@
 """CUDA kernels of the ESM-IF1 decoder step: the residual add + LayerNorm + cast of every norm (``add_layernorm.cu``) and the key / value cache
-write + one-query self-attention of a layer (``decode_attention.cu``), one launch each.
+write + one-query self-attention of a layer (``decode_attention.cu``), the cross-attention of the sample rows over the encoder keys (``cross_attention.cu``), one launch each, and the segmented mean of the GVP messages at their destination node (``segment_mean.cu``, the encoder).
 
-Two extensions (``esm_if1_add_layernorm_v1``, ``esm_if1_decode_attention_v2``), multi-arch SASS (sm80 / sm90 / sm100; no PTX: nothing JIT-compiles at
+Four extensions (``esm_if1_add_layernorm_v1``, ``esm_if1_decode_attention_v2``, ``esm_if1_cross_attention_v1``, ``esm_if1_segment_mean_v1``), multi-arch SASS (sm80 / sm90 / sm100; no PTX: nothing JIT-compiles at
 first call, and an sm120 card takes the reference path, ``_device.card_supported``), built by ``kernels/_prebuild`` (family ``esm_if1_step``).
 """
 
@@ -41,6 +41,34 @@ def _attn_ext():
     return load_extension(
         name="esm_if1_decode_attention_v2",
         sources=[str(Path(__file__).with_name("decode_attention.cu"))],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cflags=["-O3", "-std=c++17"],
+        verbose=False,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _cross_ext():
+    from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="esm_if1_cross_attention_v1",
+        sources=[str(Path(__file__).with_name("cross_attention.cu"))],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cflags=["-O3", "-std=c++17"],
+        verbose=False,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _segment_ext():
+    from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="esm_if1_segment_mean_v1",
+        sources=[str(Path(__file__).with_name("segment_mean.cu"))],
         extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
@@ -89,6 +117,44 @@ def decode_attention(qkv: torch.Tensor, self_k: torch.Tensor, self_v: torch.Tens
     return _attn_ext().decode_attention(qkv, self_k, self_v, position.view(1), limit)
 
 
+#: queries per block of the cross-attention launch, and the static shared-memory budget of its scores
+_CROSS_QUERIES = 8
+
+
+def cross_attention_usable(q: torch.Tensor, k: torch.Tensor) -> bool:
+    """``q [B * R, H * 64]``, ``k [B, H, T, 64]``: bf16 or fp32 (one dtype), contiguous, scores of 8 queries x T keys within 48 KiB of shared memory."""
+    return (
+        q.is_cuda
+        and card_supported(q.device)
+        and q.dtype == k.dtype
+        and q.dtype in (torch.float32, torch.bfloat16)
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and k.dim() == 4
+        and k.shape[-1] == 64
+        and (_CROSS_QUERIES * 64 + _CROSS_QUERIES * k.shape[2] + 8 * _CROSS_QUERIES * 64 + _CROSS_QUERIES) * 4 <= 48 * 1024
+    )
+
+
+def cross_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, key_mask: torch.Tensor, rows: int) -> torch.Tensor:
+    """Attention of every query row over the encoder keys of its backbone: ``q [B * R, H * 64]`` (the rows of backbone ``b`` together), ``k, v [B, H, T, 64]``,
+    ``key_mask [B, T]`` bool (True = a real key). Scale ``64 ** -0.5`` inside; fp32 scores and softmax; returns ``[B * R, H * 64]`` in ``q``'s dtype."""
+    return _cross_ext().cross_attention(q, k, v, key_mask, rows)
+
+
+def segment_mean_usable(merged: torch.Tensor) -> bool:
+    return merged.is_cuda and card_supported(merged.device) and merged.dtype == torch.float32 and merged.is_contiguous() and merged.shape[-1] % 4 == 0
+
+
+def segment_mean(merged: torch.Tensor, destination: torch.Tensor, weight: torch.Tensor, nodes: int) -> torch.Tensor:
+    """``merged [B, E, F]`` fp32 messages, ``destination [B, E]`` the node each belongs to, ``weight [B, E]``: the sum per node in the order of the edges
+    (a stable sort by destination, so bitwise reproducible) divided by ``max(sum of weight, 1)``: ``[B, nodes, F]``."""
+    order = destination.argsort(dim=1, stable=True)
+    nodes_range = torch.arange(nodes + 1, device=destination.device).expand(destination.shape[0], -1).contiguous()
+    starts = torch.searchsorted(destination.gather(1, order).contiguous(), nodes_range)
+    return _segment_ext().segment_mean(merged, order.contiguous(), starts.contiguous(), weight.to(torch.float32).contiguous(), nodes)
+
+
 def prebuild(target):
     """The builds of the ESM-IF1 decoder step (kernels/_prebuild.py, family ``esm_if1_step``): the add + LayerNorm and the cache-write + attention
     extensions, each one multi-arch (sm80 / sm90 / sm100). The decoder step has no requirements row (it is a backend of ``ESMIF1DecoderStep``, which
@@ -96,3 +162,5 @@ def prebuild(target):
     if target.arch in ("sm80", "sm90", "sm100"):
         yield _ext
         yield _attn_ext
+        yield _cross_ext
+        yield _segment_ext
