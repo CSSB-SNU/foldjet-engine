@@ -156,3 +156,62 @@ issues them (`torch.set_float32_matmul_precision("highest")` segments of `models
 op-level profile (`--no-graph` did not remove the capture in the profiled command) and a decision on precision (TF32 would change the
 numerics of a path that is exact fp32 now).
 Raw logs: `~/kw-r4tdit/logs/px2-100864.log`, `~/kw-r4tdit/logs/px3-100939.log`; scripts `~/kw-r4tdit/run/px2.sbatch`, `kprof_ops.py`.
+
+## 9. The seven exact-fp32 FFMA GEMMs of the PXDesign step: attributed, and 1.14-1.17x from computing them once (round 5, `r5pxd`)
+
+**Where they come from** (section 8's open item). Graph-off, op-level profile of the real command (`design generate pxdesign -- infer`, PDL1 quick start,
+L = 192, N_sample 5 (10 rows: `PAD_WIDTH`), 40 steps, `--dtype bf16`, real weights, H100; FoldJet `tools/design_measure/px_fp32_gemm_ops.py`: the step
+graph is switched off with `_GraphedStep._usable`, every `nn.Module.forward` is wrapped in a `record_function` named by the module-class stack through a global
+forward hook, the chrome trace is read back and each `sm80_xmma_gemm_f32f32_f32f32_f32*` kernel is followed from its launch (`External id`) to the aten op, its
+input shapes and the enclosing modules; job 101550, log `~/kw-r5pxd/logs/ops-101550.log`). They are **upstream's torch `aten::mm` calls of the
+noise-dependent single conditioning**, under `torch.set_float32_matmul_precision("highest")` (the engine's TF32 kernels serve the token blocks, nothing sends
+these to the engine):
+
+| per step | op / shape | module | kernels | time per step (L 192) |
+|---|---|---|---|---|
+| 4 | `mm [1920,384] x [384,768]` | `DiffusionConditioning > Transition > Linear` (`transition_s1`, `transition_s2`: expand a and b) | FFMA 128x32x8 | 4 x 37.5 us |
+| 2 | `mm [1920,768] x [768,384]` | `DiffusionConditioning > Transition > Linear` (squeeze) | FFMA | 2 x 46 us |
+| 1 | `mm [1920,384] x [384,768]` | `DiffusionModule > Linear` (`linear_no_bias_s`, the token embedding of the conditioned single) | FFMA | 37.8 us |
+
+= 7 GEMMs, 11.2 of the 236 ms of kernel time of the 40 steps (4.7 %) at L = 192; each runs at about 62 TFLOP/s, the H100's FFMA peak, so there is no
+same-precision GEMM left to win. The rest of the 7.6-7.9 % group is about 20 small atom-encoder / decoder linears (`[12340,128] x [128,768]` 3.1 ms, K = 1 / 3 / 16
+pair MLPs 3.0 ms, ...), each below 1.5 %. 1920 = 10 rows x 192 tokens: the 10 rows are the 5 samples plus the stand-in rows of `PAD_WIDTH`.
+
+**What is redundant.** The sampler builds `t_hat` as one scalar expanded over the sample axis (`t_hat.reshape(1).expand(*batch, width)`), so the noise
+embedding, and with it the whole conditioned single (the two transitions, `linear_no_bias_s(layernorm_s(.))`), is the same for all 10 rows: it was computed 10x.
+FoldJet `design/pxdesign/core.py` now computes it on ONE row (`t_hat_noise_level[..., :1]`, only inside the sampler's denoiser call:
+`_same_noise_level()`; off with `FOLDJET_PX_ONE_NOISE=0`); the consumers broadcast it (`a_token + linear(...)` broadcasts, `_engine_forward`
+`s.expand(...)`). Same precision (exact fp32, the same torch ops, the same weights), only 1/10 of the rows.
+
+**A/B** (the real command, first sampler CUDA-graph capture; `tools/design_measure/px_cond_ab.py` captures the SAME step four times, `ten` = shipped, `one` = one
+noise row, `ten_tf32` / `one_tf32` = torch matmul precision "high" while capturing, then replays the four graphs alternating in the process: 9 alternations x
+20 replays, 256 MiB L2 flush before every block, cold + 2nd dropped, median of 7 and min-max; job 101559 for L 192/320/448, job 101565 repeat with the noise
+floor below; logs `~/kw-r5pxd/logs/ab-*.log`):
+
+| L (tokens) | ten (us / step) | one (us) | one/ten | ten_tf32 (us) | ten_tf32/ten | one_tf32/one |
+|---|---|---|---|---|---|---|
+| 192 | 6722.7 (6683.6-6731.5) | 5918.1 (5862.7-5923.9) | **1.136** | 6449.8 | 1.042 | 1.014 |
+| 320 | 9749.6 (9744.8-9751.6) | 8383.5 (8378.7-8387.6) | **1.163** | 9340.7 | 1.044 | 1.013 |
+| 448 | 12441.8 (12436.8-12444.3) | 10609.7 (10606.6-10612.3) | **1.173** | 11969.2 | 1.040 | 1.011 |
+
+Repeat at 192 / 448: 1.138 / 1.171. The gain is larger than the 7 GEMMs (4.7 %) because the transitions' LayerNorm, SwiGLU, residual and the token-embedding
+LN also ran on 10 rows.
+
+**TF32 would not pay, so it is not applied** (the optimisation order: same precision first; precision is the user's decision, nothing lowered): putting every
+torch GEMM of the step on TF32 gives 1.040-1.044x on the shipped path and only **1.011-1.014x on top of the one-row path**, below the 1.05x bar, and costs
+accuracy: the conditioned single against an fp64 evaluation of upstream's own modules on this step's inputs (relative rms / relative max):
+
+| L | exact fp32, 10 rows | exact fp32, one row | TF32, 10 rows | TF32, one row |
+|---|---|---|---|---|
+| 192 | 2.9e-7 / 5.7e-7 | 1.7e-7 / 2.7e-7 | 2.9e-4 / 4.9e-4 | 2.4e-4 / 4.3e-4 |
+| 320 | 2.0e-7 / 3.5e-7 | 1.7e-7 / 3.0e-7 | 2.9e-4 / 5.6e-4 | 2.4e-4 / 4.2e-4 |
+| 448 | 2.7e-7 / 5.8e-7 | 1.9e-7 / 3.5e-7 | 3.0e-4 / 5.6e-4 | 2.5e-4 / 4.2e-4 |
+
+(one row is as accurate as ten, 1.7-1.9e-7 vs 2.0-2.9e-7). Step output (denoised coordinates, rms of the coordinates 8.4 / 9.6 / 10.1 A), difference to the
+shipped step: one row 4.7e-3 / 5.6e-3 (7.9e-3 at 448 in the repeat) rms, TF32 1.1e-2 - 2.5e-2 rms; the noise floor of the step, the shipped graph replayed on an
+x_noisy moved by 6e-8 relative (1 ulp), is 4.9e-3 (192) / 6.8e-3 (448) rms: the one-row path sits at the floor, TF32 is 2-4x above it. (The TF32 cuBLAS projection
+GEMMs of the token blocks make any 1-ulp change show up at that level.)
+
+**Whole command**: the 5 designs of two runs of the SAME setting differ from each other by 0.05-0.14 A rms per sample (L 192; up to 4 A rms for one sample at
+L 448: the 40-step sampler is chaotic over the TF32 token path), and one-row vs shipped differ by 0.04-0.13 A: the same size. Steady window (`window.py`,
+N_sample 50, 2 runs each): 100.0 % for both settings at L 192 and 448 (windows 1.0-2.4 s; job 101577; the 5-sample run-to-run job 101566).
