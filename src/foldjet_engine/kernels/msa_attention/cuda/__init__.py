@@ -45,8 +45,15 @@ def prebuild(target, rows):
 
     from . import column
 
+    small_done = False
     for (n_head, pad, d_head, biased), modes in sorted(layouts.items()):
         free = not biased
+        # the shallow-MSA (<= 4 rows) fused core of the column attention (kernels/msa_attention/col_small.py): 8 heads of 32
+        if free and (n_head, d_head) == (8, 32) and not small_done:
+            from foldjet_engine.kernels.msa_attention import col_small
+
+            small_done = True
+            yield col_small.ext
         # the column attention's own kernel (col_attn_sm90.cu): one build per head width it serves, forward and backward in one extension
         if free and d_head in column.HEAD_DIMS:
             yield ft.partial(column._ext, d_head)
