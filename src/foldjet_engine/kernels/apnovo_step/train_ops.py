@@ -412,25 +412,30 @@ class ModBank:
 
 class _BankedAdaMod(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, sb: Tensor, bank: ModBank, idx: int):
+    def forward(ctx, x: Tensor, sb: Tensor, bank: ModBank, idx: int, stash: "ResStash | None" = None):
         beff = bank.beff[idx]  # type: ignore[index]
         y, st = _ext().ada_fwd(x, sb, beff)
         ctx.save_for_backward(x, sb, st)
-        ctx.bank, ctx.idx = bank, idx
+        ctx.bank, ctx.idx, ctx.stash = bank, idx, stash
         return y
 
     @staticmethod
     def backward(ctx, dy):
         x, sb, st = ctx.saved_tensors
         bank, idx = ctx.bank, ctx.idx
-        dx, dsb = _ext().ada_bwd(x, sb, st, dy.contiguous(), bank.beff[idx], bank.dsb(idx, sb))
-        return dx, dsb, None, None
+        res = None
+        if ctx.stash is not None:
+            res, ctx.stash.g = ctx.stash.g, None
+            if res is None:
+                raise RuntimeError("residual gradient missing: the add of this adaptive LayerNorm input did not run its backward first")
+        dx, dsb = _ext().ada_bwd(x, sb, st, dy.contiguous(), bank.beff[idx], bank.dsb(idx, sb), res)
+        return dx, dsb, None, None, None
 
 
-def ada_mod_bank(x: Tensor, sb: Tensor, bank: ModBank, idx: int) -> Tensor:
+def ada_mod_bank(x: Tensor, sb: Tensor, bank: ModBank, idx: int, stash: "ResStash | None" = None) -> Tensor:
     """:func:`ada_mod` of the ``idx``-th modulation of a bank (``sb`` without its folded bias, which the kernels add; the gradient lands in the bank's buffer)."""
     c = x.shape[-1]
-    return _BankedAdaMod.apply(x.reshape(-1, c), sb, bank, idx).view(x.shape)
+    return _BankedAdaMod.apply(x.reshape(-1, c), sb, bank, idx, stash).view(x.shape)
 
 
 class _ModBank(torch.autograd.Function):
@@ -549,3 +554,27 @@ class _SwiGLU(torch.autograd.Function):
 def swiglu(t: Tensor) -> Tensor:
     """``silu(a) * b`` of the two halves of the last dimension (``2n`` a multiple of 8)."""
     return _SwiGLU.apply(t.reshape(-1, t.shape[-1])).view(*t.shape[:-1], t.shape[-1] // 2)
+
+
+class ResStash:
+    """Hand-over of a residual gradient: :func:`add_stash`'s backward leaves the gradient of its sum here, and the adaptive LayerNorm (``ada_mod_bank``) that reads the
+    same summand adds it into its input gradient inside its kernel, so autograd's own accumulation kernel (read, read, write) disappears."""
+
+    g: Tensor | None = None
+
+
+class _AddStash(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, act: Tensor, branch: Tensor, stash: ResStash):
+        ctx.stash = stash
+        return act + branch
+
+    @staticmethod
+    def backward(ctx, g):
+        ctx.stash.g = g.reshape(-1, g.shape[-1]).contiguous()
+        return None, g, None
+
+
+def add_stash(act: Tensor, branch: Tensor, stash: ResStash) -> Tensor:
+    """``act + branch`` whose backward gives the gradient to ``branch`` and hands it for ``act`` to ``stash`` (the adaptive LayerNorm of ``act`` adds it)."""
+    return _AddStash.apply(act, branch, stash)

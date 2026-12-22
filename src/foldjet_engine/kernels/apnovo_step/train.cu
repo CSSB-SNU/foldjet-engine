@@ -75,7 +75,7 @@ __global__ void ada_fwd_k(const float* __restrict__ x, const float* __restrict__
 
 template <int CH>
 __global__ void ada_bwd_k(const float* __restrict__ x, const float* __restrict__ s, const float2* __restrict__ st, const float* __restrict__ dy,
-                          const float* __restrict__ be, float* __restrict__ dx, float* __restrict__ ds, long rows, int c) {
+                          const float* __restrict__ be, const float* __restrict__ res, float* __restrict__ dx, float* __restrict__ ds, long rows, int c) {
   const int lane = threadIdx.x & 31;
   const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (row >= rows) return;
@@ -121,6 +121,7 @@ __global__ void ada_bwd_k(const float* __restrict__ x, const float* __restrict__
       float4 o;
       o.x = rstd * (g[k].x - m1 - xh[k].x * m2); o.y = rstd * (g[k].y - m1 - xh[k].y * m2);
       o.z = rstd * (g[k].z - m1 - xh[k].z * m2); o.w = rstd * (g[k].w - m1 - xh[k].w * m2);
+      if (res) { const float4 r = reinterpret_cast<const float4*>(res + row * c)[i]; o.x += r.x; o.y += r.y; o.z += r.z; o.w += r.w; }
       reinterpret_cast<float4*>(dx + row * c)[i] = o;
     }
   }
@@ -184,9 +185,9 @@ void launch_fwd(const at::Tensor& x, const at::Tensor& s, const float* be, at::T
                                                                                 reinterpret_cast<float2*>(st.data_ptr<float>()), rows, c);
 }
 template <int CH>
-void launch_bwd(const at::Tensor& x, const at::Tensor& s, const float* be, const at::Tensor& st, const at::Tensor& dy, at::Tensor& dx, at::Tensor& ds, long rows, int c) {
+void launch_bwd(const at::Tensor& x, const at::Tensor& s, const float* be, const float* res, const at::Tensor& st, const at::Tensor& dy, at::Tensor& dx, at::Tensor& ds, long rows, int c) {
   ada_bwd_k<CH><<<(rows + 3) / 4, 128, 0, at::cuda::getCurrentCUDAStream()>>>(x.data_ptr<float>(), s.data_ptr<float>(), reinterpret_cast<const float2*>(st.data_ptr<float>()),
-                                                                                dy.data_ptr<float>(), be, dx.data_ptr<float>(), ds.data_ptr<float>(), rows, c);
+                                                                                dy.data_ptr<float>(), be, res, dx.data_ptr<float>(), ds.data_ptr<float>(), rows, c);
 }
 
 void check_rows(const at::Tensor& t, const char* name) {
@@ -394,19 +395,22 @@ std::vector<at::Tensor> ada_fwd(at::Tensor x, at::Tensor s, c10::optional<at::Te
 }
 
 // x, sb, stats from ada_fwd, dy [R, C]. Returns (dx [R, C], dsb [R, 2C]).
-std::vector<at::Tensor> ada_bwd(at::Tensor x, at::Tensor s, at::Tensor st, at::Tensor dy, c10::optional<at::Tensor> beff, c10::optional<at::Tensor> dsb) {
+std::vector<at::Tensor> ada_bwd(at::Tensor x, at::Tensor s, at::Tensor st, at::Tensor dy, c10::optional<at::Tensor> beff, c10::optional<at::Tensor> dsb, c10::optional<at::Tensor> res) {
   check_rows(x, "x"); check_rows(s, "s"); check_rows(dy, "dy");
   const long rows = x.size(0);
   const int c = x.size(1);
   const c10::cuda::CUDAGuard guard(x.device());
   at::Tensor dx = at::empty_like(x), ds = dsb.has_value() ? *dsb : at::empty_like(s);
   TORCH_CHECK(ds.sizes() == s.sizes() && ds.is_contiguous() && ds.is_cuda() && ds.scalar_type() == at::kFloat, "ada_bwd: dsb like sb");
+  if (res) check_rows(*res, "res");
+  TORCH_CHECK(!res || res->sizes() == x.sizes(), "ada_bwd: res like x");
+  const float* rp = res ? res->data_ptr<float>() : nullptr;
   const float* be = beff.has_value() ? beff->data_ptr<float>() : nullptr;
   const int ch = (c / 4 + 31) / 32;
-  if (ch <= 1) launch_bwd<1>(x, s, be, st, dy, dx, ds, rows, c);
-  else if (ch <= 2) launch_bwd<2>(x, s, be, st, dy, dx, ds, rows, c);
-  else if (ch <= 4) launch_bwd<4>(x, s, be, st, dy, dx, ds, rows, c);
-  else launch_bwd<8>(x, s, be, st, dy, dx, ds, rows, c);
+  if (ch <= 1) launch_bwd<1>(x, s, be, rp, st, dy, dx, ds, rows, c);
+  else if (ch <= 2) launch_bwd<2>(x, s, be, rp, st, dy, dx, ds, rows, c);
+  else if (ch <= 4) launch_bwd<4>(x, s, be, rp, st, dy, dx, ds, rows, c);
+  else launch_bwd<8>(x, s, be, rp, st, dy, dx, ds, rows, c);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dx, ds};
 }
@@ -1369,7 +1373,7 @@ std::vector<at::Tensor> gattn_bwd(at::Tensor qsrc, at::Tensor ksrc, bool same, l
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ada_fwd", &ada_fwd, "y = sigmoid(sb[:, :C]) * LN(x) + sb[:, C:]; (y, stats)", py::arg("x"), py::arg("sb"), py::arg("beff") = py::none());
-  m.def("ada_bwd", &ada_bwd, "adaptive LayerNorm backward (dx, dsb)", py::arg("x"), py::arg("sb"), py::arg("st"), py::arg("dy"), py::arg("beff") = py::none(), py::arg("dsb") = py::none());
+  m.def("ada_bwd", &ada_bwd, "adaptive LayerNorm backward (dx, dsb)", py::arg("x"), py::arg("sb"), py::arg("st"), py::arg("dy"), py::arg("beff") = py::none(), py::arg("dsb") = py::none(), py::arg("res") = py::none());
   m.def("colsum", &colsum, "sum over rows of [R, N] (rows per block: chunk)", py::arg("dy"), py::arg("chunk") = 32, py::arg("out") = py::none(), py::arg("part") = py::none(), py::arg("side") = false);
   m.def("fold_fwd", &fold_fwd, "folded conditioning weights (Weff, beff)", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("bs"));
   m.def("fold_bwd", &fold_bwd, "gradients of the folded conditioning weights", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("dweff"), py::arg("dbeff"));
