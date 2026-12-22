@@ -25,6 +25,8 @@ One file per op family; a folder only where a family needs several files:
     embedder.py    InputFeatureEmbedder
     smooth_lddt.py SmoothLddtLoss (the diffusion loss, AF3 Algorithm 27)
     stream.py      StreamAddCast / stream_add_cast (an fp32 residual stream's add fused with the next operation's bf16 cast)
+    pair_input.py  TemplatePairInput / template_pair_input (Genie 3: the template-conditioned pair input, broadcast sum and zero pad in one pass)
+    pair_prologue.py PairPrologueCast / pair_prologue_cast (an fp32 pair stream plus the two per-token projections of the single stream, fused with the bf16 cast)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
     esm3.py        RotaryQK, SwiGLUGate, GeometricAttentionCore, QKNormRotary, AddLayerNorm (the ESM3 trunk block's rotary embedding of q / k, SwiGLU gate, geometric-attention core, the fused q / k LayerNorm + rotary and the fused residual add + LayerNorm; no parameters)
     esm_if1/       ESMIF1, ESMIF1DecoderStep (ESM-IF1 inverse folding: GVP encoder, Transformer decoder, the decoding step as a backend module)
@@ -81,6 +83,8 @@ from foldjet_engine.modules.msa import (
 from foldjet_engine.modules.norm import AdaptiveLayerNorm, AdaptiveRMSNorm, IdentityAdaptiveLayerNorm, LayerNorm, RMSNorm
 from foldjet_engine.modules.pair_embed import PairEmbedAdaLN, PairEmbedCA, PairEmbedGeom
 from foldjet_engine.modules.pairformer import Pairformer, PairformerBlock, PairformerConfig
+from foldjet_engine.modules.pair_input import TemplatePairInput, template_pair_input
+from foldjet_engine.modules.pair_prologue import PairPrologueCast, pair_prologue_cast
 from foldjet_engine.modules.primitives import BackendModule, BackendUnsupported, Dropout, Linear, MasterWeights, MPLinear
 from foldjet_engine.modules.residual import ParallelResidual, parallel_residual
 from foldjet_engine.modules.rfd4 import RFD4AttentionBlock, RFD4PairUpdate, RFD4Trunk, RFD4TrunkConfig, load_rfd4_trunk_state_dict
@@ -165,6 +169,7 @@ __all__ = [
     "RFD4AttentionBlock",
     "RFD4PairUpdate",
     "RFD4Trunk",
+    "PairPrologueCast",
     "RFD4TrunkConfig",
     "RMSNorm",
     "RotaryQK",
@@ -173,6 +178,7 @@ __all__ = [
     "SmoothLddtLoss",
     "StreamAddCast",
     "SwiGLUGate",
+    "TemplatePairInput",
     "TokenDiT",
     "TokenDiTBoltz2",
     "TokenDiTChai1",
@@ -202,5 +208,7 @@ __all__ = [
     "load_af2_multimer_state_dict",
     "load_rfd4_trunk_state_dict",
     "parallel_residual",
+    "pair_prologue_cast",
+    "template_pair_input",
     "stream_add_cast",
 ]
