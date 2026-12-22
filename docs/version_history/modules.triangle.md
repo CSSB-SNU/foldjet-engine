@@ -344,6 +344,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   (bitwise unchanged)
 - **9** (2026-12-15, eng-bgpair): an fp32 pair on the H100 (inference, no grad, D64 / D128, hidden = width): K1 + K3's update-only member (`trimul_h100.update_only_inference`) on a bf16 copy of the pair, the update added in fp32 (the residual is not rounded to ulp(|pair|)); a bf16 pair is unchanged
 - **10** (2026-12-23, r5trimul, training): the row-padded D256 one-direction training form (`trimul_h100.update_rowpadded`, any L off the 128 granule) reads and writes the UNPADDED pair: masked-tail K1 / K3 (3-D TMA maps over the real extents) and gate / LN_in backward rows (`h100_b200style_unpad`), no pad / cut copies; outputs, input and parameter gradients bit-identical to version 9; ef2inv captured step 1.118x
+- **11** (2026-12-23, k2trimul, training): the one-direction D128 / D64 native training kernels run a length that is a multiple of 64 at its own area (`trimul_h100.training_granule`: `h100_single.Plan` took `n % 128`, the kernels are exact at `n % 64 == 0`; design buckets of 64 tokens no longer pad to the 128 grid, off-grid lengths pad to the 64 grid): outputs and dx bit-identical to the 128-grid padding, parameter gradients equal up to fp32 accumulation order (rms / max vs float64 within 1.1x of the padded run); module fwd+bwd 1.63-1.84x at L192-576, Mosaic captured step (design bucket 64) 212.3 -> 180.5 ms (1.176x)
 
 ### `cuda:5090_sm120`
 
@@ -444,6 +445,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   at 2, proved by a SASS diff of every touched compilation unit against HEAD (``af2engine/scripts/r10_sass.py``), so no existing
   cell moves. The update-only K3 lookup refuses loudly rather than falling back to the residual form
   (``k3(..., require_update=True)``).
+- **4** (2026-12-23, k2trimul, training): as TriangleMultiplication 11 (the biased D128 / D64 training route at multiples of 64; `af2_training_pad_serves` pads to the 64 grid)
 
 ## TriangleMultiplicationRF3
 
@@ -472,6 +474,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **2** (2026-11-12): the training row-dropout scale by the H100 Philox kernel, the small-L inference tiles of the TriMul table
 - **3** (2026-11-13): fp32-master weight casts once per parameter version
 - **4** (2026-11-15): as TriangleMultiplication 8 (K3 pipeline macros, bitwise unchanged)
+- **5** (2026-12-23, k2trimul, training): as TriangleMultiplication 11 (the one-direction D128 / D64 training route at multiples of 64)
 
 ### `cuda:5090_sm120`
 
