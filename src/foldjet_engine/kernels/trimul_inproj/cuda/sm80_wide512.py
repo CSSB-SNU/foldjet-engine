@@ -24,6 +24,7 @@ import torch
 
 from ..._compile import opaque
 from ..._nvcc import build_failed
+from ..._sm120_builds import is_sm86
 from . import contract_sm80 as _cp
 from . import sm80 as _d128
 from . import sm80_wide as _wide
@@ -341,10 +342,17 @@ def trimul_inference(z, wl, wlg, wr, wrg, wg, wo, gi, bi, go, bo, mask, ds, dire
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- backward
+#: RTX A5000 / A6000, D512 training: up to this many tokens (L 256) the backward's weight GEMM is one cuBLAS call and ``dcat @ W_dx`` two batched row
+#: blocks (``sm80_wide._dxn``): L 128 train, A5000: 3.48 -> 3.11 ms (Triton 3.32); above it the 5090's forms are 0-2 % ahead
+SM86_MAX_TOKENS = 65536
+
+
 def _gemm_tk(a, b):
     """a [T, M], b [T, N] (or a transposed view) -> a^T b in fp32, K = T split into chunks (see sm80._gemm_tk: cuBLAS runs these long-K shapes unsplit otherwise).
     bf16 operands accumulate in fp32 (``sm80._gemm_tk``); fp32 operands run the same chunked batched GEMM (the caller holds the TF32 context)."""
     if a.dtype is not torch.float32:
+        if a.shape[0] <= SM86_MAX_TOKENS and is_sm86(a.device):  # the A5000 / A6000, few tokens: one cuBLAS GEMM (the 5090's transposed form is 6 % slower there)
+            return _d128._mm32(a.t(), b)
         return _d128._gemm_tk(a, b)
     t = a.shape[0]
     s = next((c for c in (32, 16, 8, 4, 2) if t % c == 0 and t // c >= 256), 1)

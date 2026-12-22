@@ -28,6 +28,7 @@ import torch
 from ... import _capture
 from ..._compile import opaque
 from ..._nvcc import build_failed
+from ..._sm120_builds import is_sm86
 from . import contract_sm80 as _cp
 from . import sm80 as _d128
 
@@ -549,16 +550,24 @@ _SM120_DXN: dict[tuple[int, int, int], str] = {
 _SM120_DOR_VIEW = frozenset({(64, 64, n) for n in (384, 512, 640, 768)} | {(64, 128, n) for n in (256, 384, 512, 640)})
 
 
+#: RTX A5000 / A6000, D512 training: up to this many tokens ``dcat @ W_dx`` runs as two batched row blocks (see ``sm80_wide512.SM86_MAX_TOKENS``)
+SM86_D512_MAX_TOKENS = 65536
+
+
 def _dxn(dcat: torch.Tensor, wdx: torch.Tensor, hs: int, n: int) -> torch.Tensor:
     """``dcat @ wdx`` [T, D] (the input LayerNorm's output gradient); the RTX 5090 takes the call ``_SM120_DXN`` names for the shape."""
     if dcat.dtype is torch.bfloat16 and _d128.on_sm120():
         t, k = dcat.shape
         d = wdx.shape[1]
         how = _SM120_DXN.get((d, hs, n))
+        if d == 512 and t <= SM86_D512_MAX_TOKENS and is_sm86(dcat.device):  # A5000 / A6000 D512 training: two row blocks
+            how = "b2"
         if how == "t":
             return torch.mm(dcat, wdx.t().contiguous().t())
         if how == "b4":
             return torch.bmm(dcat.view(4, t // 4, k), wdx.expand(4, k, d)).view(t, d)
+        if how == "b2":
+            return torch.bmm(dcat.view(2, t // 2, k), wdx.expand(2, k, d)).view(t, d)
     return dcat @ wdx
 
 

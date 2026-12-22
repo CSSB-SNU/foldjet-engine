@@ -1439,6 +1439,8 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "cuda:h100_sm90": 8,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
+        "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
+        "cuda:a6000_sm86": 2,  # as the A5000
     }
 
     def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:
@@ -1847,6 +1849,8 @@ class BidirectionalTriangleMultiplication(BackendModule, MasterWeights):
         "cuda:h100_sm90": 6,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
+        "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
+        "cuda:a6000_sm86": 2,  # as the A5000
     }
 
     def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:

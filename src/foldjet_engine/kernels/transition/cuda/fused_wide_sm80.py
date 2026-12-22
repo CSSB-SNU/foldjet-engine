@@ -423,6 +423,17 @@ def _chain_first(m: int, d: int, h: int, device: torch.device) -> bool:
     return DXN_CHAIN_FIRST and not (not small_smem(device) and d == 256 and h == 512 and lo <= m <= hi)
 
 
+#: RTX A6000 (84 SMs): from this many rows the saved-activation backward runs on one stream, in order: the weight-gradient GEMM on the side stream and the d_xn GEMM then
+#: share the SMs and the pair finishes 7-9 % later than the two back to back (D 256 .. 384 at 262 k .. 786 k rows: 0.96-1.02 -> 0.91-0.96 of Triton; at 131 k rows and
+#: on the 64-SM A5000 the overlap is ahead or equal)
+SM86_A6000_SERIAL_ROWS = 262144
+
+
+def _bwd_overlap(m: int, device: torch.device) -> bool:
+    """The saved-activation backward overlaps its weight-gradient GEMMs on a side stream (``_bwd_saved_overlap``)."""
+    return not (is_sm86(device) and _a6000(device) and m >= SM86_A6000_SERIAL_ROWS)
+
+
 def _dxn_gemm(dab: torch.Tensor, wab: torch.Tensor) -> torch.Tensor:
     """d_xn = [dA | dB] [Wa; Wb]: bf16 rows (``DXN_BF16``) bf16, else fp32 (``ln_bwd`` takes either)."""
     return torch.mm(dab, wab) if DXN_BF16 and dab.dtype is torch.bfloat16 else _mm_f32(dab, wab)
@@ -708,7 +719,7 @@ def _bwd_launch(
     # GEMM outputs fail the existing expand-weight gradient band at protocol D256.
     full_precision_grad = d == 256
     mm_w = _mm_f32 if wdt is torch.float32 or full_precision_grad else torch.mm
-    if ab.numel() and ln:
+    if ab.numel() and ln and _bwd_overlap(m, x.device):
         return _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, wdt, mm_w)
     if ab.numel():
         # one kernel: dh = dy Ws and the SwiGLU backward from the saved a | b (the forward saved h as well)
