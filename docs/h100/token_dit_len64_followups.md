@@ -117,3 +117,42 @@ cases, and `lengths:` of its config is "a list intersected with the row's": a 25
 entry was added (hand-writing one would be a table the pretuner never made). The warning is the default config's (64 x 64, 4 warps) at a
 length no requirement reaches; Triton is not connected on an H100 in a real run. To make it vanish the requirement row would need an atom
 length of 256 (a requirements change that owes the judge tokens of all cards: not decided here) or the test would use 1024 atoms.
+
+## 8. PXDesign real-command profile, L = 192 / 320 / 448 (round 4)
+
+`design generate pxdesign -- infer` (PDL1 quick start, binder length 76 / 204 / 332 = N_token 192 / 320 / 448, N_sample 5, 40 steps,
+`--dtype bf16`, real weights, H100, `pxdesign: backends: token=cuda, encoder_atom=cuda, decoder_atom=cuda, encoder_pair=cuda,
+conditioning=cuda, graph=cuda (...; Triton: none)`), kernel census of the whole command by `tools/design_measure/kprof.py` (torch
+profiler, CUDA graph replays included; one run per length, job 100864). **nsys did not work**: `nsys profile --cuda-graph-trace=node`
+(`-t cuda`, and again with the `bg3_measure` flags `-t cuda,nvtx --cuda-event-trace=false --sample=none --cpuctxsw=none
+--trace-fork-before-exec=true`, jobs 100605 / 100708) wrote a report with no kernel table (`cuda_api_sum` holds only the 8 init calls of the
+launcher process: the inference process is not seen). The pageable `Memcpy HtoD` (1529 copies, 76-79 ms at every length) is the command's weight
+upload, not the step, and is left out of the shares below; every kernel runs the **TF32 / fp32 token DiT** (`gemm_swiglu_sm90<true,...>`,
+`attn_tf32_fwd_kernel`), also under `--dtype bf16`.
+
+Share of the step (kernel time without the HtoD copies; 271 / 394 / 512 ms for 41 sampler calls x 5 samples):
+
+| group (kernel) | L 192 | L 320 | L 448 | status |
+|---|---|---|---|---|
+| cuBLAS TF32 projection GEMMs (`sm90_xmma_gemm_f32f32_tf32f32` 128x128x32 / 64x128x32) | 26.9 % | 29.5 % | 27.3 % | cuBLAS GEMM, not a fusable group |
+| `gemm_swiglu_sm90<true,128>` (expand + SwiGLU) | 10.3 % | 10.5 % | 10.8 % | engine kernel (section 6: skip tried) |
+| `attn_tf32_fwd_kernel` | 7.1 % | 7.7 % | 10.2 % | engine kernel |
+| exact-fp32 FFMA cuBLAS GEMMs (`sm80_xmma_gemm_f32f32_f32f32_f32`, 7 per sampler call) | 7.9 % | 7.9 % | 7.6 % | not attributed (see below) |
+| `pair_bias_tc_k<16,1,128>` | 3.7 % | 4.9 % | 6.1 % | engine kernel |
+| `resgate_adaln_rows` + `adaln_in_rows` + `resgate_out_rows` | 3.3 + 3.2 + 1.9 % | 3.6 + 3.4 + 1.9 % | 4.0 + 3.4 + 2.1 % | engine kernels |
+| atom `pre90_fwd` / `post90_fwd` / `h_attn_fwd_tf32` | 3.6 / 3.8 / 3.0 % | 4.0 / 4.9 / 2.4 % | 3.3 / 3.9 / 3.0 % | engine kernels |
+| `token_pack_vector_kernel<768,384>` (17.3 us, 624 launches, length independent) | 4.1 % | 2.7 % | 2.1 % | engine kernel |
+| ATen `vectorized_layer_norm_kernel` (8 per sampler call: LN of the atom pair `[71, 32, 128, 16]`, 16 channels, 16 / 32 / 53 us) | 2.0 % | 2.8 % | 3.7 % | ATen, no engine kernel |
+| rest of ATen (cat, copy, fill, elementwise, index, scatter) | 7.3 % | 7.1 % | 6.8 % | ATen glue, 1-15 small ops, each < 1.2 % |
+
+Decision per item. No non-GEMM group that is not already an engine kernel reaches 3 % at L = 192 and only the ATen layer norm reaches 3 %
+(3.7 %) at L = 448. A kernel must give >= 1.05x of the step; removing the whole LN would give 1.038x at L = 448 (1.020x / 1.029x at 192 / 320),
+and a real kernel (a 16-channel row LN is bound by launch + 4.65 M-element traffic, about 12 us of the 53) keeps about 75 % of that: **below the
+bar at every length, no kernel written**. The same bound closes every other glue group (largest single: the `token_pack_vector` 4.1 % at 192
+and the ATen rest, which is 15 unrelated ops). The groups above 5 % are tensor-core GEMMs / attention cores that are already engine or
+cuBLAS kernels. Open and not closed here: the seven exact-fp32 FFMA GEMMs per sampler call (7.6-7.9 % of the step at every length):
+in a CUDA graph the profiler cannot name their ops (the eager list of job 100939 holds only the warm-up / capture ops), so which module
+issues them (`torch.set_float32_matmul_precision("highest")` segments of `models/execution.py`) was not determined; it needs a graph-off
+op-level profile (`--no-graph` did not remove the capture in the profiled command) and a decision on precision (TF32 would change the
+numerics of a path that is exact fp32 now).
+Raw logs: `~/kw-r4tdit/logs/px2-100864.log`, `~/kw-r4tdit/logs/px3-100939.log`; scripts `~/kw-r4tdit/run/px2.sbatch`, `kprof_ops.py`.
