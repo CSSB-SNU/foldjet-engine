@@ -13,3 +13,9 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   K1 / K3 ran 0.99-1.01x (record trimul_h100_vs_anthropic_15pct_20261030.md).
 - (2026-10-31): ``ROWPAD_FROM`` measurements (record trimul_h100_vs_anthropic_15pct_20261030.md); D256 record
   trimul_h100_d256_20261031.md.
+
+## unpadded row-padded training (ROWPAD_UNPADDED)
+
+- (2026-12-23, r5trimul): `update_rowpadded` runs the row-padded D256 training form on the unpadded pair (no pad / cut copies; masked-tail
+  kernels in `h100_b200style_unpad`): ef2inv captured gradient step (L 215 complex, one CUDA graph, same process, alternating) 184.25 -> 164.85 ms
+  median (9 reps, cold + 2nd dropped; per-rep paired speedup median 1.118x, min 1.092x); outputs / dx / parameter gradients bit-identical to the copies.

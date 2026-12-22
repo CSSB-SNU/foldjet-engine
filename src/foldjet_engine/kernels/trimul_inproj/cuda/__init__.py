@@ -135,6 +135,7 @@ def _h100(cells):
         h100_b200style_ss_saved,
         h100_b200style_static,
         h100_b200style_tmasave,
+        h100_b200style_unpad,
         h100_d64_b200gate,
         h100_inference,
         h100_native,
@@ -243,6 +244,9 @@ def _h100(cells):
         if tr:
             save = {512: h100_b200style_tmasave, 384: h100_b200style_d384_tmasave, 256: h100_b200style_scalar_tmasave}[d]
             yield _call(save.output_kernel, d, h, cfg)
+            if d == 256 and h == d:   # the unpadded row-padded training form (trimul_h100.ROWPAD_UNPADDED): K3 save on 3-D maps, gate / LN_in rows
+                yield _call(h100_b200style_unpad.k3_save_kernel, d, h, cfg)
+                yield _call(h100_b200style_unpad._unit)
 
     # inference planes past BS.SPLIT_PLANES_BYTES (OpenDDE's refiner, D384 at 2976 / 3968 structural tokens): K1 at half the hidden width
     for c, m in infer:

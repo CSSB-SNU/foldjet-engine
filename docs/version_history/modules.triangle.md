@@ -343,6 +343,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
 - **9** (2026-12-15, eng-bgpair): an fp32 pair on the H100 (inference, no grad, D64 / D128, hidden = width): K1 + K3's update-only member (`trimul_h100.update_only_inference`) on a bf16 copy of the pair, the update added in fp32 (the residual is not rounded to ulp(|pair|)); a bf16 pair is unchanged
+- **10** (2026-12-23, r5trimul, training): the row-padded D256 one-direction training form (`trimul_h100.update_rowpadded`, any L off the 128 granule) reads and writes the UNPADDED pair: masked-tail K1 / K3 (3-D TMA maps over the real extents) and gate / LN_in backward rows (`h100_b200style_unpad`), no pad / cut copies; outputs, input and parameter gradients bit-identical to version 9; ef2inv captured step 1.118x
 
 ### `cuda:5090_sm120`
 

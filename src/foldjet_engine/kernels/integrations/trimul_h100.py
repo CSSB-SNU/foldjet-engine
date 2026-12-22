@@ -292,14 +292,14 @@ def _b200style_serves(module, pair, inference=False, padded=False, rect=False):
     )
 
 
-def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
+def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None, unpad=False):
     from foldjet_engine.kernels.trimul_inproj.cuda._h100_pack import (
         training_unit_scale,
     )
     from foldjet_engine.kernels.trimul_inproj.cuda.h100_b200style import trimul
 
     n, d = pair.shape[2], pair.shape[-1]
-    rect = pair.shape[1] != pair.shape[2]   # row-padded planes (``update_rowpadded``): trimul builds the unit scale over the Lp key tokens
+    rect = unpad or pair.shape[1] != pair.shape[2]   # row-padded planes (``update_rowpadded``): trimul builds the unit scale over the Lp key tokens
     scale = None if rect else (
         (training_unit_scale(pair) if torch.is_grad_enabled() and not _hidden_ne_width(module, pair) and not _unscaled_bidir(module, pair) else None)
         if dropscale is None
@@ -324,7 +324,7 @@ def _b200style_update(module, pair, mask, dropscale, bidirectional, out=None):
     # skipping (kernels/trimul_inproj/cuda/h100_b200style_mskip); default off
     skip = bool(getattr(module, "skip_masked_rows", False))
     if out is None:
-        return trimul(leaves, token, scale, direction, skip_masked_rows=skip)
+        return trimul(leaves, token, scale, direction, skip_masked_rows=skip, unpad=unpad)
     return trimul(leaves, token, scale, direction, out=out, skip_masked_rows=skip)
 
 
@@ -913,6 +913,9 @@ def training_pad_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> i
 #: the KEY axis only, to ``[1, R, Lp, D]`` (R the rows rounded up to even, Lp the next multiple of ``TRAINING_GRANULE``), so it costs
 #: R x Lp and not Lp x Lp. False: every such length runs padded on both axes (``update_padded``'s square form).
 ROWPAD_TRAINING = True
+#: The row-padded form reads and writes the UNPADDED pair (``kernels/trimul_inproj/cuda/h100_b200style_unpad``: masked-tail K1 / K3 and
+#: gate / LN_in backward rows; no pad / cut copies, bit-identical outputs). False: the four pad / cut copies around the padded kernels.
+ROWPAD_UNPADDED = True
 
 
 def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
@@ -940,6 +943,11 @@ def update_rowpadded(module, pair, mask, lp: int) -> torch.Tensor:
     from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
 
     length = pair.shape[1]
+    if ROWPAD_UNPADDED:
+        keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
+        keep[:, :length] = True if mask is None else mask
+        out = _b200style_update(module, pair.contiguous(), keep, None, False, unpad=True)
+        return _native_caller_output(out, pair, *module.parameters(), force=True)
     rows = length + length % 2
     x = F.pad(pair, (0, 0, 0, lp - length, 0, rows - length)).contiguous()
     keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)

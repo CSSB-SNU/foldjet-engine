@@ -45,6 +45,9 @@ SKIP = 4
 #: (direction | REGEN); the saved slots of P / G hold the folded weights (wpf, wgf) instead. False: keep P / G (the previous path).
 REGEN_PG = True
 REGEN = 8
+#: Row-padded training on the UNPADDED pair (``h100_b200style_unpad``): x [1, L, L, D], the token mask over the Lp padded keys; rides on the
+#: direction argument of the training ops (direction | UNPAD)
+UNPAD = 16
 #: The fused gate backward (h100_b200style_k3gate): under the masked-row skip contract the training path keeps no P / G (as REGEN_PG) and
 #: the backward runs K3 with the gate backward in its epilogue instead of regenerating P / G for gate_bwd
 GATE_FUSED = True
@@ -259,7 +262,7 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False):
     return kernel, smem
 
 
-def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False, plan=None):
+def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False, plan=None, pad_geom=None):
     if x.shape[-1] == 512:
         if dcat is not None and not normalized:
             from .h100_b200style_ss import front
@@ -269,13 +272,17 @@ def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized
             from .h100_b200style_ss_regtune import front
 
         return front(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn)
-    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn, plan)
+    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn, plan, pad_geom)
 
 
-def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None):
+def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None, pad_geom=None):
     # Batched samples (x [B, n, n, d], B > 1): K1 takes the samples stacked along the slow token axis (K1Params.rows = B n; planes
     # [2 h, B n, n], the pair mask [B n, n]); the token-major saves (xs, xn, dpl, dcat) are [B n n, .] b-major.
     rows, n, d, h = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1], ab.shape[0] // 2
+    xdims, xstr = [d, n, rows], [d * 2, n * d * 2]
+    if pad_geom is not None:   # x is the unpadded pair [1, L, L, d]; the geometry is the row-padded one (R rows of Lp tokens)
+        xdims, xstr = [d, x.shape[2], x.shape[1]], [d * 2, x.shape[2] * d * 2]
+        rows, n = pad_geom
     m = rows * n
     if d in (256, 384) and dcat is not None and xn is None:
         raise ValueError("D256/D384 backward K1 requires its normalized-input output")
@@ -286,7 +293,7 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     tj = n // b
     tiles = (rows // a) * tj
     fields = [
-        I._map(x, [64, b, a], [d, n, rows], [d * 2, n * d * 2]),
+        I._map(x, [64, b, a], xdims, xstr),
         I._map(w1, [64, 64], [d, 4 * h], [d * 2]),
         I._map(ab, [64, 1, 32], [n, rows, 2 * h], [n * 2, m * 2]),
         mask,
@@ -427,8 +434,10 @@ def _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow, np_, d
     return tri
 
 
-def _saved(x, direction, h=None):
+def _saved(x, direction, h=None, geom=None):
     rows, n, d = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1]  # batched samples: planes [c, B n, n], token saves [B n n, .]
+    if geom is not None:   # UNPAD: the saves keep the row-padded geometry (R rows of Lp tokens)
+        rows, n = geom
     m = rows * n
     h = d * (2 if direction == 0 else 1) if h is None else h  # h: wp.shape[1] (both directions' hidden at direction 0)
     return [
@@ -447,7 +456,7 @@ def _forward_fake(leaves, mask, ds, direction):
     """[y, *saved activations]: y like x, the saves as ``_saved`` lays them out."""
     x = leaves[0]
     plan = ([x.new_empty((2 + 3 * x.shape[0] * x.shape[1] // 2,), dtype=torch.int32)] if direction & SKIP else [])   # the skip plan
-    saved = _saved(x, direction & ~(SKIP | REGEN), leaves[6].shape[1])
+    saved = _saved(x, direction & ~(SKIP | REGEN | UNPAD), leaves[6].shape[1], (x.shape[1] + x.shape[1] % 2, mask.numel()) if direction & UNPAD else None)
     if direction & REGEN:   # the P / G slots hold the folded weights
         saved[6:8] = [torch.empty_like(leaves[6]), torch.empty_like(leaves[5])]
     return [torch.empty_like(x), *saved, *plan]
@@ -546,7 +555,7 @@ def _run_rowpad(leaves, mask, direction, out=None):
 
 def _run_forward(leaves, mask, ds, direction, save, out=None):
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
-    skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
+    skip, regen, unpad, direction = bool(direction & SKIP), bool(direction & REGEN), bool(direction & UNPAD), direction & ~(SKIP | REGEN | UNPAD)
     # the fused gate backward (h100_b200style_k3gate): t with the extra mean rows, K3OV_MUB
     gatef = GATE_FUSED and save and regen and skip and K1_URING and direction in (1, 2) and (x.shape[-1], leaves[6].shape[1]) in HIDDEN_NE_WIDTH
     tout = None
@@ -558,8 +567,10 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
     # (``h100_b200style_rect``); the token mask and the dropout scale run over the Lp key tokens. A square x is the same code, R == Lp.
     bsz, n, d = x.shape[0], x.shape[2], x.shape[-1]
     rows = bsz * x.shape[1]
+    if unpad:   # x [1, L, L, d] unpadded: the kernels run on the row-padded geometry (R = L rounded up to even rows of Lp = mask.numel() tokens)
+        rows, n = x.shape[1] + x.shape[1] % 2, mask.numel()
     m = rows * n
-    rect = x.shape[1] != x.shape[2]
+    rect = unpad or x.shape[1] != x.shape[2]
     if rect and not (save and bsz == 1 and d == 256 and direction in (1, 2) and rows % 2 == 0 and n % 128 == 0 and rows <= n and not skip):
         raise ValueError("row-padded TriMul planes: the one-sample D256 one-direction training forward with an even row count only")
     h = wp.shape[1]
@@ -609,7 +620,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
                 else:
                     ab = x.new_empty((2 * h, rows, n))
-                    front(x, weights, mask, gi, bi, ab, xs)
+                    front(x, weights, mask, gi, bi, ab, xs, pad_geom=(rows, n) if unpad else None)
                     if rect:   # row-padded planes: the contraction on the real [R, R] blocks, the pad strip zero
                         from ._h100_bmm_rect import contract as rect_contract
 
@@ -639,6 +650,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         # (without skipping, k3d384_tmasave is faster there: 694 vs 1029 us at B4 N256)
         pipe = ds is None and (d, h) in S.PIPELINED and (direction != 0 or plan is not None)
         assert plan is None or pipe
+        assert not unpad or (save and not pipe and d == 256)
         assert not regen or (pipe and save)
         if pipe:
             cfg = S.PIPELINED[(d, h)]
@@ -648,16 +660,25 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             )
         elif not save and ds is None:
             kernel, smem = S.output_kernel(d, h, _inference_output_config(d))
+        elif unpad:
+            from .h100_b200style_unpad import k3_save_kernel
+
+            kernel, smem = k3_save_kernel(d, h, cfg)
         else:
             kernel, smem = _output_kernel(d, h, cfg, save)
         bn = cfg[0]
+        if unpad:   # x / y through 3-D maps [D][L j][L i]: TMA zero-fills the pad tokens on load and drops them on store
+            xdims, xstr = [d, x.shape[2], x.shape[1]], [d * 2, x.shape[2] * d * 2]
+            xa_map, xm_map, ym_map = I._map(x, [64, 128, 1], xdims, xstr), I._map(x, [64, 64, 1], xdims, xstr), I._map(y, [64, 64, 1], xdims, xstr)
+        else:
+            xa_map, xm_map, ym_map = I._map(x, [64, 128], [d, m], [d * 2]), I._map(x, [64, 64], [d, m], [d * 2]), I._map(y, [64, 64], [d, m], [d * 2])
         fields = [
             I._map(tri, [64, 64], [m, h], [m * 2]),
-            I._map(x, [64, 128], [d, m], [d * 2]),
+            xa_map,
             I._map(wpf, [64, bn], [h, d], [h * 2]),
             I._map(wgf, [64, bn], [d, d], [d * 2]),
-            I._map(x, [64, 64], [d, m], [d * 2]),
-            I._map(y, [64, 64], [d, m], [d * 2]),
+            xm_map,
+            ym_map,
             *(
                 [
                     I._map(pv, [64, 64], [d, m], [d * 2]),
@@ -773,10 +794,13 @@ def backward(
 
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
     ab, tri, xs, mu, rs, vec, pv, gv = saved[:8]
-    skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
+    skip, regen, unpad, direction = bool(direction & SKIP), bool(direction & REGEN), bool(direction & UNPAD), direction & ~(SKIP | REGEN | UNPAD)
     n, d, h = x.shape[2], x.shape[-1], wp.shape[1]
-    rect = x.shape[1] != x.shape[2]   # row-padded planes [1, R, Lp, d] (``_run_forward``): tokens R Lp
-    m, p = x.shape[0] * x.shape[1] * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
+    brows = x.shape[0] * x.shape[1]
+    if unpad:   # x / dy / dx are the unpadded [1, L, L, d]; the saved tensors are on the row-padded geometry (R rows of Lp tokens)
+        brows, n = x.shape[1] + x.shape[1] % 2, mask.numel()
+    rect = unpad or x.shape[1] != x.shape[2]   # row-padded planes [1, R, Lp, d] (``_run_forward``): tokens R Lp
+    m, p = brows * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
     with T.native_context(x.device):
         E = _aux()
         workspace = (
@@ -784,7 +808,7 @@ def backward(
             if any(G._selection(d, h, n, role, m) is not None for role in ("dt", "dwp", "dw", "dxn"))
             else None
         )
-        dy2 = dy.contiguous().view(m, d)
+        dy2 = dy.contiguous().view(x.shape[1] * x.shape[2], d) if unpad else dy.contiguous().view(m, d)
         dpr = x.new_empty((m, d))
         dcat = x.new_empty((m, 2 * p + d))
         s1, s2 = torch.empty_like(mu), torch.empty_like(mu)
@@ -812,6 +836,10 @@ def backward(
 
             RW.gate_bwd(E, dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, tok)
             del pv, gv
+        elif unpad:
+            from . import h100_b200style_unpad as UP
+
+            UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1])
         else:
             E.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n)
         dt = torch.empty_like(tri)
@@ -859,7 +887,7 @@ def backward(
             pack_into_cuda(w1, wl, wlg, wr, wrg)
         if rect:   # [R, Lp] pair mask of the token mask over the Lp key tokens (rows are its first R)
             tok = mask.view(-1).to(torch.bool)
-            pm = (tok[: x.shape[1], None] & tok[None, :]).to(torch.bfloat16).contiguous()
+            pm = (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous()
         else:
             pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
         if d == 512:
@@ -868,14 +896,21 @@ def backward(
             emitted = True
         else:
             xn = x.new_empty((m, d))
-            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan)
+            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan, pad_geom=(brows, n) if unpad else None)
         if not emitted:
+            assert not unpad
             E.ln_apply(x.view(m, d), xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, bi, xn)
         dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True)
         dxn = G.mm(dcat, torch.cat((w1, wg)) if wcat is None else wcat, workspace, d, h, n, "dxn", m=m)
         dx = T.take_input_grad(x)
         if rows:
             RW.lnin_bwd(E, dxn, x.view(m, d), dy2, xs, gi, dx.view(m, d), acc[2 * d : 4 * d], tok, n)
+        elif unpad:
+            from . import h100_b200style_unpad as UP
+
+            UP.lnin_bwd(
+                dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1]
+            )
         else:
             E.lnin_bwd(
                 dxn, x.view(m, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(m, d), acc[2 * d : 4 * d]
@@ -953,12 +988,23 @@ class _Training(torch.autograd.Function):
         )
 
 
-def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
+def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False, unpad=False):
     """Explicit H=D Hopper candidate; direction 0=bidi, 1=outgoing, 2=incoming. x [B, n, n, d]: B > 1 runs the samples in the same
     launches (tokens b-major; mask a token mask [B n] / pair mask [B n n] or empty, ds [B n, d]). skip_masked_rows: exact masked-row tile
-    skipping (``h100_b200style_mskip``; the CALLER guarantees ln_out bias == 0 and not trained), used where its contract holds."""
+    skipping (``h100_b200style_mskip``; the CALLER guarantees ln_out bias == 0 and not trained), used where its contract holds.
+    unpad: the row-padded training form on the UNPADDED pair x [1, L, L, 256] (``h100_b200style_unpad``): mask a bool token mask over the Lp
+    padded keys (Lp = the next multiple of 128, R = L rounded up to even rows, R <= Lp); y and dx come back [1, L, L, 256]."""
     x = leaves[0]
     bsz = x.shape[0] if x.ndim == 4 else 0
+    if unpad:
+        lp = mask.numel()
+        if not (
+            x.ndim == 4 and torch.is_grad_enabled() and bsz == 1 and x.shape[-1] == 256 and direction in (1, 2) and x.shape[1] == x.shape[2]
+            and ds is None and not skip_masked_rows and out is None and mask.dtype == torch.bool and lp % 128 == 0
+            and x.shape[1] + x.shape[1] % 2 <= lp and x.shape[1] <= lp and x.is_contiguous() and x.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(x.device) == (9, 0)
+        ):
+            raise ValueError("unpadded row-padded TriMul: one sample, one direction, D256 bf16 training, a bool token mask over Lp keys")
     rowpad = (
         x.ndim == 4
         and not torch.is_grad_enabled()
@@ -985,7 +1031,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or bsz < 1
         or (x.shape[1] != x.shape[2] and not rect)
         or (x.shape[-1] not in WIDTHS and not rowpad)
-        or ((x.shape[2] % 128 or x.shape[2] < 128) and not rowpad)
+        or ((x.shape[2] % 128 or x.shape[2] < 128) and not rowpad and not unpad)
         or not x.is_contiguous()
         or direction not in (0, 1, 2)
         or torch.cuda.get_device_capability(x.device) != (9, 0)
@@ -1019,7 +1065,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or mask.device != x.device
         or not mask.is_contiguous()
         or mask.dtype not in (torch.bool, torch.bfloat16, torch.float32)
-        or mask.numel() not in (0, bsz * x.shape[2], bsz * x.shape[1] * x.shape[2])
+        or (mask.numel() not in (0, bsz * x.shape[2], bsz * x.shape[1] * x.shape[2]) and not unpad)
     ):
         raise ValueError("invalid B200-style Hopper weights, norm affines, mask or dropout scale")
     if skip_masked_rows:
@@ -1054,10 +1100,12 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         # same products as a unit scale; the long-scoreboard stall of the training K3 epilogue)
         from ._h100_pack import training_unit_scale
 
-        ds = x.new_ones((bsz * x.shape[2], x.shape[-1])) if rect else training_unit_scale(x)
+        ds = x.new_ones((mask.numel(), x.shape[-1])) if unpad else x.new_ones((bsz * x.shape[2], x.shape[-1])) if rect else training_unit_scale(x)
     from .h100_b200style_static import PIPELINED
 
     # the k3pipe training forward: P / G regenerated in the backward (REGEN_PG), or not needed at all (GATE_FUSED under the skip contract)
     if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED and direction != 0:
         direction |= REGEN
+    if unpad:
+        direction |= UNPAD
     return _Training.apply(direction, mask, ds, *leaves)

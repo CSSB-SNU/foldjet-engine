@@ -129,6 +129,7 @@ def test_h100_plan_ships_design_model_kernels():
         "rfd4_pair_transition_sm90a", "rfd4_pair_write_sm90", "rfd4_seqfeat_sm90", "rfd4_step_glue_sm90", "rfd4_tok_sm90",
         "ipa_attention_sm90", "ipa_tc_sm90", "boltz_step_rows_sm90a", "stream_add_sm90",
         "trimul_h100/generated/mskip_order", "trimul_h100/generated/mw_b200style_k1_direct_mc1_uring", "trimul_h100/b200style/k3pipe.cu",
+        "trimul_h100/generated/mw_unpad_k3_save_unit", "trimul_h100/generated/mw_unpad_rows_unit",
     }  # fmt: skip
     assert wanted <= names, sorted(wanted - names)
     assert not any(n.startswith("rfd4_") for n in _list_names("sm80"))

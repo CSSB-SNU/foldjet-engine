@@ -186,11 +186,18 @@ def f8c_kscale(o, qinv):
     )
 
 
-def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None):
+def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None, pad_geom=None):
     """x [B, n, n, d]; B > 1: the samples stacked along K1's slow token axis (K1Params.rows = B n, planes [2 h, B n, n]), the token
     mask [B n] read per sample. One sample may take planes padded past n (ab [2 h, np, np], np = ab.shape[-1] >= n, a multiple of 16):
-    K1 writes zeros into the pad rows and columns, as the packaged K1 does."""
+    K1 writes zeros into the pad rows and columns, as the packaged K1 does.
+
+    pad_geom = (R, Lp): x is the UNPADDED pair [1, L, L, d] and K1 runs on the row-padded geometry (R pair rows of Lp tokens): the x map
+    has the real extents [d, L, L], so TMA zero-fills the pad columns and rows (the values the pad copy used to write)."""
     rows, n, d, h = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1], ab.shape[0] // 2
+    xdims, xstr = [d, n, rows], [d * 2, n * d * 2]
+    if pad_geom is not None:
+        xdims, xstr = [d, x.shape[2], x.shape[1]], [d * 2, x.shape[2] * d * 2]
+        rows, n = pad_geom
     np_ = ab.shape[-1]
     if np_ != n and rows != n:
         raise ValueError("padded planes take one sample")
@@ -230,7 +237,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
     tiles = (-(-(rows if rows != n else np_) // a)) * tj
     fields = [
         I._map(
-            x, [64, b, a], [d, n, rows], [n * d * 2, d * 2] if transposed else [d * 2, n * d * 2]
+            x, [64, b, a], xdims, [n * d * 2, d * 2] if transposed else xstr
         ),  # transposed (EXPERIMENTAL, one sample): token (r, c) reads pair[c][r]
         T._launch_module().TensorMap(b"\0" * 128),
         (
