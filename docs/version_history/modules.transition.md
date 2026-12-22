@@ -14,6 +14,9 @@ Each entry: `- **N** (date): text`. Entries recorded before the per-card keys ex
 
 ### `cuda:h100_sm90`
 
+- **3** (2026-12-22, af2-nowg): `TransitionAF2`: the backward skips the parameter-gradient branch (the two dW GEMMs, the two bias column sums and
+  their stream join) when no parameter requires grad -- a design run descends the input only. `dx` is bit-identical. L 256, d 128 n 4,
+  fwd+bwd, CUDA graph: 336 -> 229 us. A call with a parameter requiring grad is unchanged.
 - **2** (2026-12-14, af2-transition-colsum): `db_1` is summed inside the `A_GATE` epilogue as per-CTA partials (a `__shfl_xor`
   butterfly over the eight lanes of a column, the four warps through a `[4][NW]` shared scratch, one `[2 * grid][HID]` row per
   consumer warpgroup, a fixed-order reduce on the parameter-gradient stream), so `dpre` is written once and read once instead of

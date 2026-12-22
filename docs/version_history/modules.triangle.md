@@ -180,6 +180,13 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   kernels already (they are RoseTTAFold3's biases), inference and training, on the width-generic sm90 path. Widths of the release:
   evoformer and extra-MSA stack d_pair 128 x 4 heads of 32, template pair stack 64 x 4 heads of 16.
 
+### `cuda:h100_sm90`
+
+- **12** (2026-12-22, af2-nowg): the width-generic backward skips every parameter gradient (the weight GEMMs `dWo` / `dW`, the gate and
+  out-projection bias column sums, the LayerNorm partial sums and the unpad / cast copies) when no parameter of the call requires grad -- a
+  design run descends the pair only. The pair gradient is bit-identical. L 256, fwd+bwd, CUDA graph: 731 -> 491 us (starting node), 743 -> 499 us
+  (ending node). A call with a parameter requiring grad is unchanged.
+
 ## TriangleAttentionAF3
 
 ### `version`

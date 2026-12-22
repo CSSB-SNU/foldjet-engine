@@ -795,10 +795,12 @@ def train_backward(
     wo_t=None,
     out_mode=STANDARD,
     update=False,
+    wgrad=True,
 ):
     """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gate_bias, out_bias, wo_t) of `train_forward`, each in its input's dtype (None
     for an absent one).  ``update``: the gradient of the update alone -- the pair's gradient without the residual's cotangent
-    (the caller adds that), the parameter gradients as they are."""
+    (the caller adds that), the parameter gradients as they are.  ``wgrad=False``: no parameter gradient is asked (a design run descends the
+    input only): every weight GEMM and column sum is skipped and the parameter gradients are None."""
     y, mean, rstd, qkvg, sbias, o, lse, u = saved
     B, L, _, C = pair.shape
     H, hd = n_head, head_dim
@@ -816,7 +818,7 @@ def train_backward(
     if out_mode == STANDARD:
         ddrop = g.gate_bwd_in(dy, drop if drop is not None else dy.new_empty(0), L, trans)
         du = torch.matmul(ddrop, wo_p)
-        dwo = _mm_f32(ddrop.t(), u)
+        dwo = _mm_f32(ddrop.t(), u) if wgrad else None
     else:
         # the update's gradient in the pair's own layout, then each out-projection's in u's row order
         dt = dy if drop is None else (dy.view(B, L, L, C) * _drop_view(drop, B, L, C, trans)).view(M, C)
@@ -827,9 +829,9 @@ def train_backward(
             ddrop, dtt = (_t(dt, B, L), dt) if trans else (dt, _t(dt, B, L))  # (for Wo, for Wo_t)
             wt_p = pack_out(wo_t, H, dc)
             du = torch.addmm(torch.matmul(ddrop, wo_p), dtt, wt_p)
-            dwt = _mm_f32(dtt.t(), u)
-        dwo = _mm_f32(ddrop.t(), u)
-    dbo = None if out_bias is None else torch.sum(ddrop, 0, dtype=torch.float32)
+            dwt = _mm_f32(dtt.t(), u) if wgrad else None
+        dwo = _mm_f32(ddrop.t(), u) if wgrad else None
+    dbo = None if (out_bias is None or not wgrad) else torch.sum(ddrop, 0, dtype=torch.float32)
     dall = torch.empty(M, wcat.shape[0], device=x.device, dtype=torch.bfloat16)
     # Delta per 32-channel group; a 64-channel head is two groups
     do, delta = g.gate_bwd_out(du, qkvg, o, dall, 3 * HD, HD // D, L)
@@ -861,6 +863,8 @@ def train_backward(
     plain = out_mode == STANDARD and not flip and gate_bias is None and out_bias is None and not dh
     dyln = torch.matmul(dall, wcat) if plain else _mm_f32(dall, wcat)
     dx, part = g.ln_bwd(dyln, x, dy, lw, mean, rstd, L, trans, update)
+    if not wgrad:
+        return (dx.view(B, L, L, C), None, None, None, None, None, None, None, None, None, None, None)
     dg_db = part.sum(0)
     dw = _mm_f32(dall.t(), y)  # [4 HD + Hp, C]
 

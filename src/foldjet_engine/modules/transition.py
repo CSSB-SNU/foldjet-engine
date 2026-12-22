@@ -588,7 +588,8 @@ class TransitionAF2(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         # 2: db_1 is summed inside the A_GATE epilogue as per-CTA partials (dpre is no longer read a third time) and the db_2 column
         #    sum reads 16 bytes a thread -- the backward's values move by the one rounding the fused sum no longer takes
-        "cuda:h100_sm90": 2,
+        # 3: the AF2 module's backward skips every parameter gradient when none is asked (a design run descends the input only)
+        "cuda:h100_sm90": 3,
         "triton:h100_sm90": 1,
     }
 

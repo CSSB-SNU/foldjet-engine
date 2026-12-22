@@ -121,3 +121,26 @@ def test_triattn_other_variants_refuse_the_update_only_form() -> None:
         m.set_backend(backend)
         x = torch.zeros(1, 128, 128, 128, dtype=torch.bfloat16, device="cuda")
         assert "no update-only form" in (m.unsupported(x, None, residual=False) or "")
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("d,heads", WIDTHS)
+def test_triattn_af2_frozen_weights_skip_the_parameter_gradients(d: int, heads: int, starting: bool) -> None:
+    """A design run descends the pair only: with no parameter requiring grad the backward skips every weight gradient and ``dpair`` is
+    bit-identical to the one computed next to them."""
+    _needs_h100()
+    torch.manual_seed(0)
+    x0 = torch.randn(1, 215, 215, d, device="cuda", dtype=torch.bfloat16) * 0.6
+    cot = torch.randn_like(x0) * 0.1
+    dx = {}
+    for frozen in (False, True):
+        m = _make(d, heads, starting, 8).cuda()  # fp32 masters under a bf16 activation (the connector's form)
+        m.set_backend("cuda")
+        for p in m.parameters():
+            p.requires_grad_(not frozen)
+        x = x0.clone().requires_grad_(True)
+        m(x, None, residual=False).backward(cot)
+        dx[frozen] = x.grad.detach().clone()
+        for p in m.parameters():
+            assert (p.grad is None) == frozen
+    assert torch.equal(dx[False], dx[True])
