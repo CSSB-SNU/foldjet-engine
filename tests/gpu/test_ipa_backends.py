@@ -145,3 +145,27 @@ def test_masked_keys_get_no_weight(backend):
         moved["single"][:, real:] += 10.0          # only the padded tokens change
         y1 = mod(**moved)
     assert torch.allclose(y0[:, :real], y1[:, :real], atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize("backend", _backends() or [pytest.param("cuda", marks=pytest.mark.skip(reason="no GPU"))])
+def test_scalar_bias_matches_reference_and_fp64(backend):
+    """``scalar_bias=True`` (Genie 3's q/k/v projections carry biases; multimer variant): forward and every gradient, biases included."""
+    inputs = _inputs()
+    dy = torch.randn(inputs["single"].shape[0], inputs["single"].shape[1], 96, device="cuda", generator=torch.Generator(
+        device="cuda").manual_seed(7)).double()
+    kw = {"variant": "multimer", "scalar_bias": True}
+    gold = _run(_module(torch.float64, **kw), {k: (v.detach().double().requires_grad_(True) if torch.is_tensor(v) and
+                                                   v.dtype.is_floating_point else v) for k, v in inputs.items()}, dy)
+    ref = _run(_module(**kw), inputs, dy)
+    assert any("bias" in n and "scalar" in n for n in gold)
+    mod = _module(**kw)
+    mod.set_backend(backend)
+    reason = mod.unsupported(**inputs)
+    if reason is not None:
+        pytest.skip(f"{backend}: {reason}")
+    got = _run(mod, inputs, dy)
+    for key in gold:
+        r_rms, r_max = _err(ref[key], gold[key])
+        g_rms, g_max = _err(got[key], gold[key])
+        assert g_rms <= max(4 * r_rms, 2e-5), f"{backend} {key}: rel rms {g_rms:.3e} vs reference {r_rms:.3e}"
+        assert g_max <= max(8 * r_max, 1e-4), f"{backend} {key}: max {g_max:.3e} vs reference {r_max:.3e}"
