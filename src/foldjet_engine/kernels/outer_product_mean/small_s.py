@@ -27,7 +27,7 @@ MAX_ROWS = 4
 NSPLIT: int | None = None  # None: 64 up to L 384, 32 beyond (measured on an H100: more CTAs for the short loops, fewer partials for the long)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def ext():
     """The extension (built on first use)."""
     ensure_cuda_home()

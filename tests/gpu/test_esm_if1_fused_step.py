@@ -64,7 +64,7 @@ def test_fused_step_matches_the_unfused_step_against_float64(autocast):
 
 def _cross_reference(q, k, v, key_mask, rows):
     """float64 cross-attention of ``q [B * R, H * 64]`` over ``k, v [B, H, T, 64]`` (True in ``key_mask [B, T]`` = a real key)."""
-    batch, heads, keys, hd = k.shape
+    batch, heads, _keys, hd = k.shape
     qq = q.double().view(batch, rows, heads, hd).transpose(1, 2) * hd**-0.5
     scores = qq @ k.double().transpose(-1, -2)
     scores = scores.masked_fill(~key_mask[:, None, None, :], float("-inf"))
@@ -139,5 +139,5 @@ def test_gvp_vector_projection_as_one_gemm_is_not_less_accurate_than_the_broadca
                 out = layer((s, v))
             finally:
                 gvp.FOLD_VECTOR_ROWS = True
-            errs[fold] = max(float((a.double() - b).pow(2).mean().sqrt()) for a, b in zip(out, ref))
+            errs[fold] = max(float((a.double() - b).pow(2).mean().sqrt()) for a, b in zip(out, ref, strict=True))
     assert errs[True] <= 1.1 * errs[False] + 1e-7, errs
