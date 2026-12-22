@@ -370,7 +370,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
             # the training Functions keep the bias inside their passes and return no gradient for an additive logit term ("triton" does)
             return "extra_pair_bias with a gradient: the cuda backend folds it into the inference ops' bias planes only (eval)"
         # inference pads L to a multiple of 128 (``_forward_cuda``); so does H100 training (the pad and the cut are autograd ops)
-        padded = (not grad or _devcap(single.device) == (9, 0)) and single.shape[1] % 128 != 0
+        padded = (not grad or (single.is_cuda and _devcap(single.device) == (9, 0))) and single.shape[1] % 128 != 0
         if single.is_cuda and _devcap(single.device) in _SM80_BUILDS:  # A100, or the RTX 5090 (sm_120a build)
             from foldjet_engine.kernels.integrations import attention_pair_bias_sm80 as sm80
 
@@ -412,7 +412,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
         L = single.shape[1]
         grad = self._cuda_grad(single, pair, extra_pair_bias)
         if L % 128 and (
-            (grad and _devcap(single.device) == (9, 0))  # H100 training: padded here, differentiably (design bucket 64: L 192 / 320 / ...)
+            (grad and single.is_cuda and _devcap(single.device) == (9, 0))  # H100 training: padded here, differentiably (design bucket 64: L 192 / 320 / ...)
             or (not grad and self._pads(single, pair, mask, extra_pair_bias) and not self._reads_ragged(single))
         ):
             # inference at L % 128 != 0 (FoldJet OpenDDE n = 12: 2976 structural tokens): the kernels take whole 128-token tiles, so the
