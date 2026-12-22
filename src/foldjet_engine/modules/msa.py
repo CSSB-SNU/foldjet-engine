@@ -211,8 +211,8 @@ class OuterProductMean(BackendModule, MasterWeights):
         "triton": 2,
         "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
         "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
-        "cuda:a5000_sm86": 2,  # the dense outer product and the backward products on cuBLAS (the A5000 / A6000 trail with the CUTLASS skip kernel and the 5090 tiles); inference reads the bf16 parameter forms cast once per parameter version; Chai-1 training: dx returned without a copy, one reduction of the LayerNorm partials, the fused out-projection gradients
-        "cuda:a6000_sm86": 2,
+        "cuda:a5000_sm86": 3,  # the dense outer product and the backward products on cuBLAS (the A5000 / A6000 trail with the CUTLASS skip kernel and the 5090 tiles); inference reads the bf16 parameter forms cast once per parameter version; Chai-1 training: dx returned without a copy, one reduction of the LayerNorm partials, the fused out-projection gradients -- 3: the forward outer product on a scanned cuBLASLt algorithm (kernels/outer_product_mean/cuda/lt_fwd_sm86) at S <= 512 and, on the A6000, at L 128
+        "cuda:a6000_sm86": 3,
     }
 
     # ------------------------------------------------------------------------------------------------------------------ anthropic

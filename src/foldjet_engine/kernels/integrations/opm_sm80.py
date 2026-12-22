@@ -19,6 +19,8 @@ The qualified short training pipeline uses C++ stage dispatch and two own-CUDA g
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from foldjet_engine.kernels import _capture
@@ -42,6 +44,8 @@ def _loads() -> bool:
             from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
             gemm_sm120.ext()
+        if _card.sm86():  # the forward product on a scanned cuBLASLt algorithm
+            _lt_fwd_sm86().ext()
     except Exception as exc:  # a build / load failure is an error, never a fallback
         build_failed("sm_80 OuterProductMean", exc)
         return False  # reached only while planning (build_failed returns there)
@@ -57,6 +61,29 @@ def _loads_x() -> bool:
         build_failed("sm_80 OuterProductMean extra widths", exc)
         return False
     return True
+
+
+def _lt_fwd_sm86():
+    from foldjet_engine.kernels.outer_product_mean.cuda import lt_fwd_sm86
+
+    return lt_fwd_sm86
+
+
+@functools.lru_cache(maxsize=8)
+def _sms(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _outer_sm86(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """O = A^T B on the sm_86 cards.  The cuBLASLt algorithm of a scan of the algorithm space (id 5, tile 20: ``lt_fwd_sm86``) where it beats cuBLAS's pick
+    in the CUDA graph with the L2 flushed: S <= 512 at every length (A6000 L 128 .. 512 -4 .. -14 %, A5000 L 128 / 256 -5 / -1 %, level past) and, on the
+    RTX A6000 (84 SMs; the A5000 has 64), L 128 at S 1024 (-6 %); at S 1024 past L 128 and on the A5000 at L 128 the default is the faster (the scan
+    kernel trails it by 3-8 % at L >= 384 and 2 % on the A5000), so cuBLAS runs there."""
+    depth, length = a.shape[0], a.shape[1] // CH
+    index = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    if depth <= 512 or (length <= 128 and _sms(index) >= 80):
+        return _lt_fwd_sm86().mm(a, b)
+    return torch.mm(a.t(), b)
 
 
 def _sm80():
@@ -265,14 +292,14 @@ def _outer(sm, a, b, mk):
     if _h100(a):  # the H100 extra-widths path (integrations/opm_x_h100): cuBLAS (the A100 builds do not run there)
         return torch.mm(a.t(), b)
     if mk is None:
-        return sm.lt_mm(a, b, True, False)
+        return _outer_sm86(a, b) if _card.sm86() else sm.lt_mm(a, b, True, False)
     from foldjet_engine.kernels.outer_product_mean.cuda import ogemm_sm80
 
     # nothing to skip: cuBLAS.  The RTX 5090 from L 384 only (s5090/four: rows 55 / 63 at L 384 1.93 -> 1.82 / 1.72 -> 1.69 ms; at L 128 the
     # skip kernel leads: 0.25 vs 0.27 ms)
     # (the sm_86 cards A5000 / A6000: at every length, the skip kernel trails cuBLAS by 4-8 % at L 128)
     if (not _card.small_smem() or _card.sm86() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
-        return torch.mm(a.t(), b)
+        return _outer_sm86(a, b) if _card.sm86() else torch.mm(a.t(), b)
     return ogemm_sm80.outer(a, b, ogemm_sm80.live_tokens(mk))
 
 

@@ -108,6 +108,10 @@ def prebuild_sm120(rows_opm: bool = True, rows_pwa: bool = True, rows_chai: bool
     loaders = []
     if rows_opm:
         loaders += [opm.ext, ogemm_sm80.ext, mask_count_ballot_sm80._ext, mask_epilogue_sm80._ext, gemm_sm120.ext]
+        if arch == "sm86":  # the forward product on a scanned cuBLASLt algorithm (sm_86 cards only)
+            from foldjet_engine.kernels.outer_product_mean.cuda import lt_fwd_sm86
+
+            loaders.append(lt_fwd_sm86.ext)
     if rows_chai:
         loaders += [chai_sm80.ext, ogemm_sm80.ext, gemm_sm120.ext]
     if rows_pwa:
