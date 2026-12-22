@@ -42,6 +42,10 @@ Each entry: `- **N** (date): text`.
   all of it N 128 1.406x, N 256 1.348x against `old`. Accuracy: rms / max error to fp64 of `ln_linear_eval`, the pair update and the new
   step-glue outputs not above PyTorch's bf16 recipe (tests/gpu/test_rfd4_seqfeat.py, test_rfd4_trunk.py, test_rfd4_step_glue.py); the
   sampled coordinates of a design differ from the old tree's by 0.04 A on average (max 0.23 A; the same seed, bf16 roundings).
+  Addendum (2026-12-22, kernels only; no module output changes, so no version bump): `rfd4_step_glue.step_pre` / `step_post` replace the ~40 ATen
+  launches of the sampler step outside the trunk graph (time embedding, packing of the three feature buffers, pair distance features, Euler
+  update): the path 83.0 -> 28.1 us per step (2.96x) at N 192, 92.1 -> 42.5 us (2.17x) at N 256 (CUDA-graph replay, same process, alternating,
+  9 reps); whole design 1.008x / 1.002x; rms / max error to fp64 not above the PyTorch statements (tests/gpu/test_rfd4_step_glue.py).
 
 - **1** (2026-12-09): first version: the H100 kernels of `benchmarks/rfd4_proteina` (token block, conditioning Linears, shared pair bias,
   PairTransition, TriangleMultiplication with the single-to-pair write).

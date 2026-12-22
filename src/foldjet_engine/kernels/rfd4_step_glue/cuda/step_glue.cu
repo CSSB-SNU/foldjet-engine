@@ -147,7 +147,131 @@ void add_cast(torch::Tensor a, torch::Tensor b, torch::Tensor out) {
       a.data_ptr<float>(), reinterpret_cast<const bf16*>(b.data_ptr()), reinterpret_cast<bf16*>(out.data_ptr()), vectors);
 }
 
+// ------------------------------------------------------------------------------------------------------------------------------------
+// step_pre / step_post: the per-step statements of the native sampler OUTSIDE the trunk graph (about forty ATen launches of 1-3 us each).
+//   step_pre   t = ts[step]; t_emb = [sin(t f), cos(t f)] (f_k = exp(-ln(1e4) k / (half - 1)), 256 wide) rounded once to bf16, written to
+//              cond[:, 0:256] and cond[:, 256:512] (the Linear's input buffer) and to t512 [L, 512] (= cat(t_emb, t_emb), the pair
+//              conditioning's input); x_ca / x_ll rounded to bf16 into seq[:, 0:3] / seq[:, 3:35]; the pair distance features
+//              exp(-0.5 ((|x_i - x_j| - c_b) / w)^2), b < 30, rounded once to bf16 into pair[(i L + j), 0:30].  The columns beyond those are
+//              never written by anybody: the buffers are zeroed once, not once per step.
+//   step_post  dt = ts[step + 1] - ts[step]; x_ca += emit (v_ca dt); x_ca = emit > 0.5 ? x_ca - mean_emit(x_ca) : x_ca; x_ll += emit (v_ll dt)
+//              (in place; one block: the mean over the tokens is a block reduction).
+// fp32 arithmetic of torch's statements (centres as torch.linspace, width as a float scalar, expf / sinf / cosf, no fused multiply-add).
+constexpr int NB = 30, HALF = 128;
+
+__device__ __forceinline__ float centre(int b) {
+  const float step = (3.0f - 0.1f) / (float)(NB - 1);
+  return b < NB / 2 ? 0.1f + step * (float)b : 3.0f - step * (float)(NB - b - 1);
+}
+
+__global__ void __launch_bounds__(128) k_step_pre(const float* __restrict__ ts, int step, const float* __restrict__ xca, const float* __restrict__ xll,
+                                                  bf16* __restrict__ seq, int S, bf16* __restrict__ cond, int C, bf16* __restrict__ t512,
+                                                  bf16* __restrict__ pair, int P, int L, int pair_blocks, float width) {
+  const int b = blockIdx.x;
+  if (b < pair_blocks) {
+    const int p = b * 128 + threadIdx.x;
+    if (p >= L * L) return;
+    const int i = p / L, j = p - i * L;
+    const float dx = xca[3 * i] - xca[3 * j], dy = xca[3 * i + 1] - xca[3 * j + 1], dz = xca[3 * i + 2] - xca[3 * j + 2];
+    const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+    bf16* o = pair + (int64_t)p * P;                       // P may be odd (107 in the model): scalar stores
+#pragma unroll
+    for (int c = 0; c < NB; ++c) {
+      const float v = (d - centre(c)) / width;
+      o[c] = __float2bfloat16_rn(expf(-0.5f * (v * v)));
+    }
+    return;
+  }
+  const int row = b - pair_blocks, k = threadIdx.x;
+  const float t = ts[step];
+  const float f = expf((-9.210340371976184f * (float)k) / (float)(HALF - 1));
+  const float a = t * f;
+  const bf16 s = __float2bfloat16_rn(sinf(a)), c = __float2bfloat16_rn(cosf(a));
+  bf16* cr = cond + (int64_t)row * C;
+  bf16* tr = t512 + (int64_t)row * 512;
+  cr[k] = s; cr[HALF + k] = c; cr[256 + k] = s; cr[256 + HALF + k] = c;
+  tr[k] = s; tr[HALF + k] = c; tr[256 + k] = s; tr[256 + HALF + k] = c;
+  if (k < 3) seq[(int64_t)row * S + k] = __float2bfloat16_rn(xca[3 * row + k]);
+  if (k < 32) seq[(int64_t)row * S + 3 + k] = __float2bfloat16_rn(xll[32 * row + k]);
+}
+
+__global__ void __launch_bounds__(1024) k_step_post(const float* __restrict__ ts, int step, float* __restrict__ xca, float* __restrict__ xll,
+                                                    const bf16* __restrict__ vca, const bf16* __restrict__ vll, const float* __restrict__ emit,
+                                                    int L, float inv_nb) {
+  __shared__ float red[3][32];
+  const float dt = ts[step + 1] - ts[step];
+  const int tid = threadIdx.x;
+  float acc[3] = {0.f, 0.f, 0.f};
+  for (int i = tid; i < L; i += blockDim.x) {
+    const float e = emit[i];
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+      const float x = xca[3 * i + c] + e * (__bfloat162float(vca[3 * i + c]) * dt);
+      xca[3 * i + c] = x;
+      acc[c] += x * e;
+    }
+  }
+  for (int idx = tid; idx < L * 32; idx += blockDim.x) {
+    const float e = emit[idx >> 5];
+    xll[idx] = xll[idx] + e * (__bfloat162float(vll[idx]) * dt);
+  }
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], o);
+    if ((tid & 31) == 0) red[c][tid >> 5] = acc[c];
+  }
+  __syncthreads();
+  float mean[3];
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+    float s = 0.f;
+    for (int w = 0; w < (int)(blockDim.x >> 5); ++w) s += red[c][w];
+    mean[c] = s * inv_nb;
+  }
+  for (int i = tid; i < L; i += blockDim.x) {
+    if (emit[i] > 0.5f) {
+#pragma unroll
+      for (int c = 0; c < 3; ++c) xca[3 * i + c] -= mean[c];
+    }
+  }
+}
+
+void step_pre(torch::Tensor ts, int64_t step, torch::Tensor xca, torch::Tensor xll, torch::Tensor seq, torch::Tensor cond, torch::Tensor t512,
+              torch::Tensor pair) {
+  const int L = (int)xca.size(1), S = (int)seq.size(-1), C = (int)cond.size(-1), P = (int)pair.size(-1);
+  TORCH_CHECK(xca.is_cuda() && xca.scalar_type() == torch::kFloat && xca.is_contiguous() && xca.numel() == 3 * L, "x_ca: contiguous fp32 [1, L, 3]");
+  TORCH_CHECK(xll.scalar_type() == torch::kFloat && xll.is_contiguous() && xll.numel() == 32 * L, "x_ll: contiguous fp32 [1, L, 32]");
+  TORCH_CHECK(ts.scalar_type() == torch::kFloat && ts.is_contiguous() && step >= 0 && step < ts.numel(), "ts: fp32 [steps + 1]");
+  TORCH_CHECK(seq.scalar_type() == torch::kBFloat16 && seq.is_contiguous() && seq.numel() == (int64_t)L * S && S >= 35, "seq: contiguous bf16 [1, L, >= 35]");
+  TORCH_CHECK(cond.scalar_type() == torch::kBFloat16 && cond.is_contiguous() && cond.numel() == (int64_t)L * C && C >= 512, "cond: contiguous bf16 [1, L, >= 512]");
+  TORCH_CHECK(t512.scalar_type() == torch::kBFloat16 && t512.is_contiguous() && t512.numel() == (int64_t)L * 512, "t512: contiguous bf16 [1, L, 512]");
+  TORCH_CHECK(pair.scalar_type() == torch::kBFloat16 && pair.is_contiguous() && pair.numel() == (int64_t)L * L * P && P >= NB, "pair: contiguous bf16 [1, L, L, >= 30]");
+  const int pair_blocks = (L * L + 127) / 128;
+  const float width = (float)((3.0 - 0.1) / (double)(NB - 1));
+  k_step_pre<<<pair_blocks + L, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+      ts.data_ptr<float>(), (int)step, xca.data_ptr<float>(), xll.data_ptr<float>(), reinterpret_cast<bf16*>(seq.data_ptr()), S,
+      reinterpret_cast<bf16*>(cond.data_ptr()), C, reinterpret_cast<bf16*>(t512.data_ptr()), reinterpret_cast<bf16*>(pair.data_ptr()), P, L, pair_blocks,
+      width);
+}
+
+void step_post(torch::Tensor ts, int64_t step, torch::Tensor xca, torch::Tensor xll, torch::Tensor vca, torch::Tensor vll, torch::Tensor emit,
+               int64_t binder_len) {
+  const int L = (int)xca.size(1);
+  TORCH_CHECK(xca.scalar_type() == torch::kFloat && xca.is_contiguous() && xca.numel() == 3 * L && xll.scalar_type() == torch::kFloat &&
+                  xll.is_contiguous() && xll.numel() == 32 * L, "x_ca / x_ll: contiguous fp32 [1, L, 3 / 32]");
+  TORCH_CHECK(vca.scalar_type() == torch::kBFloat16 && vca.is_contiguous() && vca.numel() == 3 * L && vll.scalar_type() == torch::kBFloat16 &&
+                  vll.is_contiguous() && vll.numel() == 32 * L, "v_ca / v_ll: contiguous bf16 [1, L, 3 / 32]");
+  TORCH_CHECK(emit.scalar_type() == torch::kFloat && emit.is_contiguous() && emit.numel() == L, "emit: fp32 [1, L, 1]");
+  TORCH_CHECK(ts.scalar_type() == torch::kFloat && step + 1 < ts.numel(), "ts: fp32 [steps + 1]");
+  const float inv_nb = 1.0f / (float)std::max<int64_t>(binder_len, 1);
+  k_step_post<<<1, 1024, 0, at::cuda::getCurrentCUDAStream()>>>(ts.data_ptr<float>(), (int)step, xca.data_ptr<float>(), xll.data_ptr<float>(),
+      reinterpret_cast<const bf16*>(vca.data_ptr()), reinterpret_cast<const bf16*>(vll.data_ptr()), emit.data_ptr<float>(), L, inv_nb);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rms_mod", &rms_mod);
   m.def("add_cast", &add_cast);
+  m.def("step_pre", &step_pre);
+  m.def("step_post", &step_post);
 }

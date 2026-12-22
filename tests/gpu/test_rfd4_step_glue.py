@@ -82,3 +82,65 @@ def test_serves():
     assert ops.serves(x, w)
     assert not ops.serves(x.float(), w)
     assert not ops.serves(x[..., :380].contiguous(), w[:380])
+
+
+def _fp64_features(ts, step, x_ca, x_ll):
+    """fp64 gold of the step's input features: the time embedding (256), x_ca / x_ll, and the pair distance features (30)."""
+    import math
+
+    t = ts[step].double()
+    k = torch.arange(128, device=x_ca.device, dtype=torch.float64)
+    a = t * torch.exp(-math.log(10000.0) * k / 127)
+    emb = torch.cat([torch.sin(a), torch.cos(a)])
+    x = x_ca.double()
+    dist = torch.linalg.vector_norm(x[:, :, None, :] - x[:, None, :, :], dim=-1, keepdim=True)
+    centers = torch.linspace(0.1, 3.0, 30, device=x.device, dtype=torch.float64)
+    return emb, torch.exp(-0.5 * ((dist - centers) / (2.9 / 29)) ** 2)
+
+
+@pytest.mark.parametrize("n", [64, 192])
+@pytest.mark.parametrize("step", [0, 17, 59])
+def test_step_pre(n, step):
+    from foldjet_engine.kernels.rfd4_step_glue.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(n + step)
+    ts = torch.linspace(0.0, 1.0, 61, device="cuda")
+    x_ca, x_ll = 1.5 * torch.randn(1, n, 3, device="cuda", generator=g), torch.randn(1, n, 32, device="cuda", generator=g)
+    seq, cond = torch.zeros(1, n, 40, device="cuda", dtype=torch.bfloat16), torch.zeros(1, n, 520, device="cuda", dtype=torch.bfloat16)
+    pair = torch.zeros(1, n, n, 107, device="cuda", dtype=torch.bfloat16)
+    assert ops.serves_step(x_ca, x_ll, seq, cond, pair)
+    t512 = ops.step_pre(ts, step, x_ca, x_ll, seq, cond, pair)
+    emb, rbf = _fp64_features(ts, step, x_ca, x_ll)
+    r_emb, r_seq, r_rbf = ops.reference_step_pre(ts, step, x_ca, x_ll)  # PyTorch's statements (what the sampler ran)
+    for got, ref, recipe in ((cond[0, :, :256], emb, r_emb[0]), (cond[0, :, 256:512], emb, r_emb[0]), (t512[0, :, 256:], emb, r_emb[0]),
+                             (pair[..., :30], rbf, r_rbf[..., 0, :] if r_rbf.dim() == 5 else r_rbf)):
+        ref = ref.expand_as(got) if ref.dim() == 1 else ref.reshape(got.shape)
+        e, m = _err(got, ref)
+        re, rm = _err(recipe.reshape(got.shape), ref)
+        assert e <= 1.05 * re + 1e-6 and m <= 1.05 * rm + 1e-5, (e, re, m, rm)
+    assert torch.equal(seq[..., :35], r_seq)
+    assert not seq[..., 35:].any() and not cond[..., 512:].any() and not pair[..., 30:].any()  # the other columns are never written
+
+
+@pytest.mark.parametrize("n", [64, 200])
+def test_step_post(n):
+    from foldjet_engine.kernels.rfd4_step_glue.cuda import ops
+
+    g = torch.Generator(device="cuda").manual_seed(n)
+    ts = torch.linspace(0.0, 1.0, 61, device="cuda")
+    x_ca, x_ll = torch.randn(1, n, 3, device="cuda", generator=g), torch.randn(1, n, 32, device="cuda", generator=g)
+    v_ca, v_ll = torch.randn(1, n, 3, device="cuda", generator=g).bfloat16(), torch.randn(1, n, 32, device="cuda", generator=g).bfloat16()
+    emit = torch.zeros(1, n, 1, device="cuda")
+    emit[0, n // 4 : 3 * n // 4] = 1.0
+    binder = n // 2
+    step = 23
+    dt = (ts[step + 1] - ts[step]).double()
+    xg = x_ca.double() + emit.double() * (v_ca.double() * dt)
+    gold_ca = torch.where(emit > 0.5, xg - (xg * emit.double()).sum(1, keepdim=True) / binder, xg)
+    gold_ll = x_ll.double() + emit.double() * (v_ll.double() * dt)
+    ref_ca, ref_ll = ops.reference_step_post(ts, step, x_ca, x_ll, v_ca, v_ll, emit, binder)
+    ops.step_post(ts, step, x_ca, x_ll, v_ca, v_ll, emit, binder)
+    for got, ref, recipe in ((x_ca, gold_ca, ref_ca), (x_ll, gold_ll, ref_ll)):
+        e, m = _err(got, ref)
+        re, rm = _err(recipe, ref)
+        assert e <= 1.05 * re + 1e-7 and m <= 1.05 * rm + 1e-6, (e, re, m, rm)
