@@ -27,6 +27,9 @@ FUSED, GENERIC = 0, 1
 FLIP, UNTRANSPOSED, DUAL = 1, 2, 4
 #: not a module property: the call asks for the update alone (``residual=False``, no residual add); OR-ed into the ops' ``variant``
 UPDATE = 8
+#: not a module property either: no parameter of the call requires grad (a design run descends the input only), so the backward skips every weight
+#: gradient (the weight GEMMs and column sums, the LayerNorm partial sums); the generic path only, its parameter gradients come back empty
+NOWG = 16
 
 
 def _fused_shape(module, pair) -> bool:
@@ -425,7 +428,10 @@ def _fwd_op(
 
 def _bwd_fake(kind, args, saved, eps, n_head, head_dim, trans, variant):
     # pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gb, bo, wt
-    return [torch.empty_like(t) for t in (*args[1:10], *args[11:14])]
+    outs = (*args[1:10], *args[11:14])
+    if variant & NOWG and kind == GENERIC:
+        return [torch.empty_like(outs[0]), *(t.new_empty(0) for t in outs[1:])]
+    return [torch.empty_like(t) for t in outs]
 
 
 @opaque(fake=_bwd_fake, name="triattn_h100_bwd")
@@ -473,6 +479,7 @@ def _bwd_op(
         _opt(wt),
         _out_mode(variant),
         bool(variant & UPDATE),
+        wgrad=not (variant & NOWG),
     )
     return [
         g if g is not None else t.new_empty(0) for g, t in zip(grads, (pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gb, bo, wt), strict=True)
@@ -889,15 +896,16 @@ def _forward_one(
             (_variant(module) & (UNTRANSPOSED | DUAL)) | (UPDATE if update else 0),
         )
     else:
+        tparams = _train_params(module, pair)
         out = _TriAttnFn.apply(
             kind,
             eps,
             module.n_head,
             head_dim,
             trans,
-            _variant(module) | (UPDATE if update else 0),
+            _variant(module) | (UPDATE if update else 0) | (0 if any(t.requires_grad for t in tparams) else NOWG),
             pair,
-            *_train_params(module, pair),
+            *tparams,
             mask_t,
             drop_t,
         )

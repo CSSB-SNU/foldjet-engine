@@ -264,3 +264,24 @@ def test_transition_af2_cuda_master_weights_round_trip() -> None:
         assert p.grad is not None, name
         assert p.grad.dtype == p.dtype, name
         assert torch.isfinite(p.grad).all(), name
+
+
+def test_transition_af2_frozen_weights_skip_the_parameter_gradients() -> None:
+    """A design run descends the input only: with no parameter requiring grad the backward skips every weight gradient, and ``dx`` is
+    bit-identical to the one computed next to them (update-only and residual forms)."""
+    _needs_h100()
+    x0 = torch.randn(1, 96, 96, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+    cot = torch.randn_like(x0) * 0.1
+    for residual in (True, False):
+        dx = {}
+        for frozen in (False, True):
+            m = _make(128, 4, 9).cuda()
+            m.set_backend("cuda")
+            for p in m.parameters():
+                p.requires_grad_(not frozen)
+            x = x0.clone().requires_grad_(True)
+            m(x, residual=residual).backward(cot)
+            dx[frozen] = x.grad.detach().clone()
+            for p in m.parameters():
+                assert (p.grad is None) == frozen
+        assert torch.equal(dx[False], dx[True])
