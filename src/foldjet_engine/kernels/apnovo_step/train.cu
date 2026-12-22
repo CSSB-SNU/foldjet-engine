@@ -1120,6 +1120,202 @@ at::Tensor swiglu_bwd(at::Tensor t, at::Tensor dy) {
   return dt;
 }
 
+// ---- narrow row LayerNorm with affine (the pair-embedding LayerNorms: C = 16 and C = 160 over 262144 rows; torch's kernel runs ~35x off the bandwidth bound at C = 16) ----
+// G lanes of a warp serve one row (G = the smallest power of two >= C / 4, at most 32), 32 / G rows per warp at a time, J float4 chunks per lane (J = 2 for 128 < C <= 256).
+// Two-pass variance as F.layer_norm (eps 1e-5). Forward saves (mean, rstd) per row; the backward returns dx and the per-block partials of dgamma / dbeta,
+// which the column-sum kernel adds in a fixed order (deterministic).
+template <int G>
+__device__ __forceinline__ float group_sum(float v) {
+#pragma unroll
+  for (int o = G / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+static __device__ __forceinline__ float4 f4zero() { return make_float4(0.f, 0.f, 0.f, 0.f); }
+
+template <int G, int J>
+__global__ void __launch_bounds__(256) ln_fwd_k(const float4* __restrict__ x, const float4* __restrict__ gm, const float4* __restrict__ bt, float4* __restrict__ y,
+                                                float2* __restrict__ st, long rows, int c4, float inv_c) {
+  constexpr int S = 32 / G;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int g = lane & (G - 1), slot = lane / G;
+  float4 gg[J], bb[J];
+#pragma unroll
+  for (int j = 0; j < J; ++j) {
+    const int c = g + G * j;
+    gg[j] = c < c4 ? gm[c] : f4zero();
+    bb[j] = c < c4 ? bt[c] : f4zero();
+  }
+  for (long r0 = ((long)blockIdx.x * 8 + warp) * S; r0 < rows; r0 += (long)gridDim.x * 8 * S) {
+    const long row = r0 + slot;
+    const bool rv = row < rows;
+    float4 v[J];
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+      const int c = g + G * j;
+      v[j] = (rv && c < c4) ? x[row * c4 + c] : f4zero();
+      s += v[j].x + v[j].y + v[j].z + v[j].w;
+    }
+    const float mean = group_sum<G>(s) * inv_c;
+    float q = 0.f;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+      if (g + G * j < c4) {
+        const float a = v[j].x - mean, b = v[j].y - mean, c = v[j].z - mean, d = v[j].w - mean;
+        q += a * a + b * b + c * c + d * d;
+      }
+    }
+    const float rstd = rsqrtf(group_sum<G>(q) * inv_c + 1e-5f);
+    if (rv) {
+#pragma unroll
+      for (int j = 0; j < J; ++j) {
+        const int c = g + G * j;
+        if (c < c4)
+          y[row * c4 + c] = make_float4((v[j].x - mean) * rstd * gg[j].x + bb[j].x, (v[j].y - mean) * rstd * gg[j].y + bb[j].y,
+                                        (v[j].z - mean) * rstd * gg[j].z + bb[j].z, (v[j].w - mean) * rstd * gg[j].w + bb[j].w);
+      }
+      if (g == 0) st[row] = make_float2(mean, rstd);
+    }
+  }
+}
+
+template <int G, int J>
+__global__ void __launch_bounds__(256) ln_bwd_k(const float4* __restrict__ x, const float4* __restrict__ gm, const float2* __restrict__ st, const float4* __restrict__ dy,
+                                                float4* __restrict__ dx, float4* __restrict__ part, long rows, int c4, float inv_c) {
+  constexpr int S = 32 / G;
+  __shared__ float4 red[8][J * G][2];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int g = lane & (G - 1), slot = lane / G;
+  float4 gg[J], dg[J], db[J];
+#pragma unroll
+  for (int j = 0; j < J; ++j) {
+    gg[j] = (g + G * j) < c4 ? gm[g + G * j] : f4zero();
+    dg[j] = f4zero();
+    db[j] = f4zero();
+  }
+  for (long r0 = ((long)blockIdx.x * 8 + warp) * S; r0 < rows; r0 += (long)gridDim.x * 8 * S) {
+    const long row = r0 + slot;
+    const bool rv = row < rows;
+    float4 xv[J], dv[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+      const int c = g + G * j;
+      const bool live = rv && c < c4;
+      xv[j] = live ? x[row * c4 + c] : f4zero();
+      dv[j] = live ? dy[row * c4 + c] : f4zero();
+    }
+    const float2 sv = rv ? st[row] : make_float2(0.f, 0.f);
+    float s1 = 0.f, s2 = 0.f;
+    float4 xh[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+      const bool live = rv && (g + G * j) < c4;
+      xh[j] = live ? make_float4((xv[j].x - sv.x) * sv.y, (xv[j].y - sv.x) * sv.y, (xv[j].z - sv.x) * sv.y, (xv[j].w - sv.x) * sv.y) : f4zero();
+      const float ax = dv[j].x * gg[j].x, ay = dv[j].y * gg[j].y, az = dv[j].z * gg[j].z, aw = dv[j].w * gg[j].w;
+      s1 += ax + ay + az + aw;
+      s2 += ax * xh[j].x + ay * xh[j].y + az * xh[j].z + aw * xh[j].w;
+      dg[j].x += dv[j].x * xh[j].x; dg[j].y += dv[j].y * xh[j].y; dg[j].z += dv[j].z * xh[j].z; dg[j].w += dv[j].w * xh[j].w;
+      db[j].x += dv[j].x; db[j].y += dv[j].y; db[j].z += dv[j].z; db[j].w += dv[j].w;
+    }
+    s1 = group_sum<G>(s1) * inv_c;
+    s2 = group_sum<G>(s2) * inv_c;
+    if (rv) {
+#pragma unroll
+      for (int j = 0; j < J; ++j) {
+        const int c = g + G * j;
+        if (c < c4)
+          dx[row * c4 + c] = make_float4(sv.y * (dv[j].x * gg[j].x - s1 - xh[j].x * s2), sv.y * (dv[j].y * gg[j].y - s1 - xh[j].y * s2),
+                                          sv.y * (dv[j].z * gg[j].z - s1 - xh[j].z * s2), sv.y * (dv[j].w * gg[j].w - s1 - xh[j].w * s2));
+      }
+    }
+  }
+  // sum the row slots of the warp, then the warps, in a fixed order
+#pragma unroll
+  for (int j = 0; j < J; ++j) {
+#pragma unroll
+    for (int o = G; o < 32; o <<= 1) {
+      dg[j].x += __shfl_xor_sync(0xffffffffu, dg[j].x, o); dg[j].y += __shfl_xor_sync(0xffffffffu, dg[j].y, o);
+      dg[j].z += __shfl_xor_sync(0xffffffffu, dg[j].z, o); dg[j].w += __shfl_xor_sync(0xffffffffu, dg[j].w, o);
+      db[j].x += __shfl_xor_sync(0xffffffffu, db[j].x, o); db[j].y += __shfl_xor_sync(0xffffffffu, db[j].y, o);
+      db[j].z += __shfl_xor_sync(0xffffffffu, db[j].z, o); db[j].w += __shfl_xor_sync(0xffffffffu, db[j].w, o);
+    }
+    if (slot == 0) { red[warp][g + G * j][0] = dg[j]; red[warp][g + G * j][1] = db[j]; }
+  }
+  __syncthreads();
+  for (int c = threadIdx.x; c < c4; c += 256) {
+    float4 a = red[0][c][0], b = red[0][c][1];
+    for (int w = 1; w < 8; ++w) {
+      const float4 p = red[w][c][0], q = red[w][c][1];
+      a.x += p.x; a.y += p.y; a.z += p.z; a.w += p.w;
+      b.x += q.x; b.y += q.y; b.z += q.z; b.w += q.w;
+    }
+    part[(long)blockIdx.x * 2 * c4 + c] = a;
+    part[(long)blockIdx.x * 2 * c4 + c4 + c] = b;
+  }
+}
+
+static void ln_dims(int c4, int& g) {
+  g = c4 > 16 ? 32 : c4 > 8 ? 16 : c4 > 4 ? 8 : c4 > 2 ? 4 : c4 > 1 ? 2 : 1;
+}
+static void ln_check(const at::Tensor& x, const at::Tensor& gm) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kFloat && x.is_contiguous() && x.dim() == 2 && x.size(1) % 4 == 0 && x.size(1) <= 256 && x.data_ptr() != nullptr &&
+                  (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0,
+              "ln: contiguous 16-byte aligned fp32 [R, C], C a multiple of 4, C <= 256");
+  TORCH_CHECK(gm.is_cuda() && gm.scalar_type() == at::kFloat && gm.is_contiguous() && gm.numel() == x.size(1) && (reinterpret_cast<uintptr_t>(gm.data_ptr()) & 15) == 0, "ln: affine [C]");
+}
+
+#define LN_DISPATCH(KERNEL, GRID, ...)                                                                                                     \
+  do {                                                                                                                                     \
+    switch (g) {                                                                                                                           \
+      case 1: KERNEL<1, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break;                                                                  \
+      case 2: KERNEL<2, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break;                                                                  \
+      case 4: KERNEL<4, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break;                                                                  \
+      case 8: KERNEL<8, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break;                                                                  \
+      case 16: KERNEL<16, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); break;                                                                \
+      default: if (c4 <= 32) KERNEL<32, 1><<<GRID, 256, 0, stream>>>(__VA_ARGS__); else KERNEL<32, 2><<<GRID, 256, 0, stream>>>(__VA_ARGS__); \
+    }                                                                                                                                      \
+  } while (0)
+
+std::vector<at::Tensor> ln_fwd(at::Tensor x, at::Tensor gm, at::Tensor bt) {
+  ln_check(x, gm);
+  TORCH_CHECK(bt.is_cuda() && bt.scalar_type() == at::kFloat && bt.is_contiguous() && bt.numel() == x.size(1) && (reinterpret_cast<uintptr_t>(bt.data_ptr()) & 15) == 0, "ln: bias [C]");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const long rows = x.size(0);
+  const int c4 = x.size(1) / 4;
+  int g;
+  ln_dims(c4, g);
+  at::Tensor y = at::empty_like(x), st = at::empty({rows, 2}, x.options());
+  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const long need = (rows + (8L * (32 / g)) - 1) / (8L * (32 / g));
+  const int grid = (int)std::max<long>(1, std::min<long>(need, 16L * sms));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  LN_DISPATCH(ln_fwd_k, grid, (const float4*)x.data_ptr<float>(), (const float4*)gm.data_ptr<float>(), (const float4*)bt.data_ptr<float>(), (float4*)y.data_ptr<float>(),
+              (float2*)st.data_ptr<float>(), rows, c4, 1.f / (float)x.size(1));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {y, st};
+}
+
+// returns (dx [R, C], dgamma_dbeta [2C])
+std::vector<at::Tensor> ln_bwd(at::Tensor x, at::Tensor gm, at::Tensor st, at::Tensor dy) {
+  ln_check(x, gm);
+  TORCH_CHECK(dy.is_cuda() && dy.scalar_type() == at::kFloat && dy.is_contiguous() && dy.sizes() == x.sizes() && (reinterpret_cast<uintptr_t>(dy.data_ptr()) & 15) == 0, "ln: dy");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const long rows = x.size(0);
+  const int c4 = x.size(1) / 4;
+  int g;
+  ln_dims(c4, g);
+  at::Tensor dx = at::empty_like(x);
+  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const long need = (rows + (8L * (32 / g)) - 1) / (8L * (32 / g));
+  const int grid = (int)std::max<long>(1, std::min<long>(need, 4L * sms));
+  at::Tensor part = at::empty({grid, 2 * x.size(1)}, x.options());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  LN_DISPATCH(ln_bwd_k, grid, (const float4*)x.data_ptr<float>(), (const float4*)gm.data_ptr<float>(), (const float2*)st.data_ptr<float>(), (const float4*)dy.data_ptr<float>(),
+              (float4*)dx.data_ptr<float>(), (float4*)part.data_ptr<float>(), rows, c4, 1.f / (float)x.size(1));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {dx, colsum(part, 64)};
+}
+
 // ---- gated attention on the projection outputs, no split / cat copies --------------------------------------------------------------------------------
 // qsrc [B, Lq, Cq] holds q at columns [oq, oq + H * 32) and the gate at [og, og + H * 32); ksrc [B, Lk, Ck] holds k at [ok, ...) and v at [ov, ...) (self-attention:
 // ksrc is qsrc, one tensor [q | k | v | gate]). Forward: avg = o * sigmoid(gate) [B, Lq, H, 32] (+ the raw o and the row log-sum-exp for the backward);
@@ -1183,6 +1379,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("copy_many", &copy_many, "rectangle copies of several jobs in one launch (pointer jobs)");
   m.def("swiglu_fwd", &swiglu_fwd, "y = silu(t[:, :n]) * t[:, n:]");
   m.def("swiglu_bwd", &swiglu_bwd, "gradient of swiglu_fwd");
+  m.def("ln_fwd", &ln_fwd, "narrow row LayerNorm with affine: (y, stats)");
+  m.def("ln_bwd", &ln_bwd, "narrow row LayerNorm backward: (dx, [dgamma | dbeta])");
   m.def("gattn_fwd", &gattn_fwd, "gated attention forward on the projection outputs (avg, o, lse)");
   m.def("gattn_bwd", &gattn_bwd, "gated attention backward (dqsrc, dksrc, dbias)");
   m.def("attn_bwd", &attn_bwd, "training attention backward (dq, dk, dv, dbias)", py::arg("q"), py::arg("k"), py::arg("v"), py::arg("bias"), py::arg("mask"), py::arg("o"), py::arg("lse"), py::arg("dout"), py::arg("scale"), py::arg("tc") = false);

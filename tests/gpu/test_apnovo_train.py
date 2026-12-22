@@ -125,6 +125,21 @@ def test_block_training_step_matches_unfused():
         assert _rms(p1[n], p0[n]) < 1e-4, n
 
 
+@pytest.mark.parametrize(("rows", "c"), [(1, 16), (37, 16), (5000, 16), (300, 4), (301, 24), (777, 64), (4097, 128), (2049, 160), (130, 256)])
+def test_layer_norm_narrow(rows, c):
+    """The narrow row LayerNorm with affine (``ln_fwd`` / ``ln_bwd``): output and the gradients of x, scale, bias against float64 autograd."""
+    from foldjet_engine.kernels.apnovo_step import train_ops as T
+
+    g = torch.Generator(device="cuda").manual_seed(12)
+    leaves = [_leaf(g, rows, c, scale=2, shift=0.5), _leaf(g, c, scale=0.5, shift=1), _leaf(g, c, scale=0.3)]
+    dy = torch.randn(rows, c, device="cuda", generator=g)
+    outs, grads = _mine_grads(T.layer_norm, leaves, dy)
+    routs, rgrads = _ref_grads(lambda x, s, b: F.layer_norm(x, (c,), s, b, 1e-5), leaves, dy)
+    assert _rms(outs[0], routs[0]) < 1e-6
+    for got, want in zip(grads, rgrads, strict=True):
+        assert _rms(got, want) < 1e-5
+
+
 @pytest.mark.parametrize("rows", [1, 300])
 def test_folded_modulation(rows):
     """``fold_conditioning`` + ``dense`` on the normalised conditioning == the adaptive LayerNorm's scale / bias projections of the affine LayerNorm,

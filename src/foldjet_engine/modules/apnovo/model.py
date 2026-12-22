@@ -127,7 +127,7 @@ _TORCH_LN_GRAD = [True]
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
 #: ``qkvg`` the projections of one activation as one GEMM, ``attn`` the training attention kernels, ``gattn`` attention + gate straight on the projection outputs, ``prep``
 #: the weight preparation of a block (projection concatenation, folded conditioning weights, gradient scatter) in a few launches.
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True, "swiglu": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True, "swiglu": True, "ln": True}
 #: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
 _TRAIN_FORWARD = [False]
 
@@ -168,6 +168,11 @@ def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5)
     if _TORCH_LN_GRAD[0] and (torch.is_grad_enabled() or _TRAIN_FORWARD[0]) and x.dtype == torch.float32 and eps == 1e-5:
         # training: torch's fused layer norm (one forward and one backward kernel) instead of ~10 elementwise ops each way; the two-pass variance differs from
         # Flax's fast variance by rounding only. Never reached under no_grad, so no inference result changes.
+        if _fused("ln", x) and x.shape[-1] <= 256:  # the narrow pair-embedding LayerNorms (C = 16, 160): several rows per warp
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            if train_ops.layer_norm_supported(x, scale, bias):
+                return train_ops.layer_norm(x, scale, bias)
         return F.layer_norm(x, (x.shape[-1],), scale, bias, eps)
     dtype = x.dtype
     x = x.to(torch.promote_types(dtype, torch.float32))

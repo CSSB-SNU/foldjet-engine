@@ -412,6 +412,45 @@ def mod_bank(cond: Tensor, params: list[Tensor]) -> tuple[ModBank, tuple[Tensor,
     return bank, _ModBank.apply(cond, bank, *params)
 
 
+class _LayerNorm(torch.autograd.Function):
+    """``F.layer_norm(x, (C,), scale, bias, 1e-5)`` of ``x [R, C]`` for a narrow ``C`` (``ln_fwd`` / ``ln_bwd``): several rows per warp, the gradient of the
+    affine by per-block partials and a fixed-order column sum."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, scale: Tensor, bias: Tensor):
+        y, st = _ext().ln_fwd(x, scale, bias)
+        ctx.save_for_backward(x, scale, st)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, scale, st = ctx.saved_tensors
+        dx, dgb = _ext().ln_bwd(x, scale, st, dy.contiguous())
+        c = x.shape[1]
+        return dx, dgb[:c], dgb[c:]
+
+
+def layer_norm_supported(x: Tensor, scale: Tensor | None, bias: Tensor | None) -> bool:
+    """Whether :func:`layer_norm` serves ``x`` (fp32, contiguous, 16-byte aligned, ``C`` a multiple of 4 up to 256) with this affine."""
+    c = x.shape[-1]
+    return (
+        scale is not None
+        and bias is not None
+        and c % 4 == 0
+        and c <= 256
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and scale.is_contiguous()
+        and bias.is_contiguous()
+        and scale.data_ptr() % 16 == 0
+        and bias.data_ptr() % 16 == 0
+    )
+
+
+def layer_norm(x: Tensor, scale: Tensor, bias: Tensor) -> Tensor:
+    return _LayerNorm.apply(x.reshape(-1, x.shape[-1]), scale, bias).view(x.shape)
+
+
 class _SwiGLU(torch.autograd.Function):
     """``silu(t[:, :n]) * t[:, n:]`` of ``t [R, 2n]``: one forward and one backward kernel (the gradient is written as the full ``[R, 2n]``)."""
 
