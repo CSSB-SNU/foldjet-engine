@@ -89,6 +89,9 @@ class InvariantPointAttention(BackendModule, MasterWeights):
         Output width, AF2's ``num_channel``; ``None`` = ``d_single`` (384).
     variant : str
         ``"multimer"`` (the default, AlphaFold-Multimer v3) or ``"monomer"``: where AF2 puts the ``1 / sqrt(3)`` logit normalisation.
+    scalar_bias : bool
+        A bias on the scalar query / key / value projections (AF2 has none; OpenFold-derived models such as Genie 3 do). The fused H100 path adds
+        them to the projection GEMM's output; the default (``False``) is the module as it was.
     backend : str
         See :class:`BackendModule`.
     """
@@ -115,6 +118,7 @@ class InvariantPointAttention(BackendModule, MasterWeights):
         n_point_v: int = 8,
         d_out: int | None = None,
         variant: str = "multimer",
+        scalar_bias: bool = False,
         backend: str = "pytorch",
     ) -> None:
         super().__init__()
@@ -124,12 +128,13 @@ class InvariantPointAttention(BackendModule, MasterWeights):
         self.n_point_qk, self.n_point_v = n_point_qk, n_point_v
         self.d_out = d_single if d_out is None else d_out
         self.variant = variant
+        self.scalar_bias = scalar_bias
         self.scalar_weight, self.point_weight, self.logit_scale = _af2_variance_weights(d_hidden, n_point_qk, variant)
 
         # scalar query / key / value: AF2's q_scalar_projection, k_scalar_projection, v_scalar_projection (no bias)
-        self.to_q_scalar = Linear(d_single, n_head * d_hidden, bias=False)
-        self.to_k_scalar = Linear(d_single, n_head * d_hidden, bias=False)
-        self.to_v_scalar = Linear(d_single, n_head * self.d_value, bias=False)
+        self.to_q_scalar = Linear(d_single, n_head * d_hidden, bias=scalar_bias, bias_init="zero" if scalar_bias else None)
+        self.to_k_scalar = Linear(d_single, n_head * d_hidden, bias=scalar_bias, bias_init="zero" if scalar_bias else None)
+        self.to_v_scalar = Linear(d_single, n_head * self.d_value, bias=scalar_bias, bias_init="zero" if scalar_bias else None)
         # point projections: AF2's PointProjection, out index = head * (3 * n_point) + coordinate * n_point + point
         self.to_q_point = Linear(d_single, n_head * 3 * n_point_qk)
         self.to_k_point = Linear(d_single, n_head * 3 * n_point_qk)
