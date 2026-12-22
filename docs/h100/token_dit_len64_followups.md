@@ -1,0 +1,82 @@
+# H100 token DiT at L % 64: follow-ups (2026-12-22)
+
+Follow-ups of `16d869fb5` (the fused inference block serves L % 64 on an H100: masked last 64-row tile in `attn_fwd.cu` `attn_inf`,
+`attn_tf32.cu` `attn_tf32_inf`, `gemm_swiglu_sm90.cu`). Branch `e-ktdit2`. B200 gates are untouched (they stay at what they were).
+
+## 1. The fp32 (TF32) assertion
+
+`tests/gpu/test_token_dit_len64_sm90.py::test_block_accuracy_vs_float64` first asked for GREEN on fp32 and failed three cases
+(L = 192 / 448); the assertion was then relaxed after the results were seen. The evidence for the rule it has now
+(`tools/bench/token_dit_fp32_sweep.py`; the registry's own measurer, float64 gold, TokenDiTProtenix af3 `d_pair` 128, `token_single`,
+fp32, H100, 81 cases = L {64, 128, 192, 256, 320, 384, 448, 512, 576} x samples {5, 16, 48} x seeds {0, 1, 2}):
+
+| | n | err_backend (min / mean / max) | err_pytorch mean | err / err_pytorch (mean, max) | GREEN / YELLOW / RED |
+|---|---|---|---|---|---|
+| L % 128 == 64 (tail tile) | 45 | 3.39e-4 / 4.06e-4 / 4.74e-4 | 3.92e-4 | 1.039 +- 0.014 (se), 1.267 | 17 / 28 / 0 |
+| L % 128 == 0 (controls) | 36 | 3.34e-4 / 3.94e-4 / 4.93e-4 | 3.89e-4 | 1.016 +- 0.013 (se), 1.252 | 16 / 20 / 0 |
+
+Per length the mean error is 3.8e-4 .. 4.2e-4 with no trend; the controls are YELLOW as often as the tails. The tail-minus-control
+ratio difference is 0.023 +- 0.019 (1.2 standard errors): not significant. The error is the TF32 floor of both runs (PyTorch's own TF32
+block has it too), and "err <= err_pytorch" (GREEN) is a coin flip around it (ratio sd 0.09). **Decision**: the judge's own failing line
+(not RED, 5x) is the right bar, tightened by evidence to: not RED, `err < 6e-4` (1.2x the sweep maximum) and `err <= 1.5 x err_pytorch`
+(sweep maximum 1.27, controls 1.25: a tail-tile bug would be a jump, not a 20 % wobble). bf16 stays GREEN. The rule and these numbers are
+written into the test.
+
+## 2. Dead warpgroup in the tail tile: no gain, not kept
+
+At L % 128 == 64 the last query tile's second consumer warpgroup (rows 64..127) holds only rows past the sample. It was made to skip its
+QK / softmax / PV work (still consuming and releasing the stages so the barrier counts hold) in both `attn_fwd.cu` (`attn_inf`) and
+`attn_tf32.cu` (`attn_tf32_inf`), behind `SKIP_DEAD` (default 1; `SKIP_DEAD=0` = the reference build). Same-process alternating
+CUDA-graph A/B on the whole TokenDiTProtenix block (n = 2, 9 alternations x 30 replays, L2 flushed, cold + 2nd
+dropped, median; outputs of the two builds bit-identical in every case):
+
+| dtype | L x samples | no skip (us) | skip (us) | speedup |
+|---|---|---|---|---|
+| bf16 | 192 x 5 / 320 x 5 / 448 x 5 / 576 x 5 | 122.8 / 173.8 / 215.0 / 270.5 | 124.1 / 174.5 / 215.1 / 275.7 | 0.989 / 0.996 / 1.000 / 0.981 |
+| bf16 | 192 x 16 / 320 x 16 / 448 x 16 | 234.7 / 327.6 / 466.9 | 235.4 / 328.3 / 458.9 | 0.997 / 0.998 / 1.017 |
+| bf16 controls | 256 x 5 / 512 x 5 / 256 x 16 | 138.9 / 229.4 / 269.4 | 139.4 / 229.6 / 270.2 | 0.997 / 0.999 / 0.997 |
+| fp32 | 192 x 5 / 320 x 5 / 448 x 5 / 576 x 5 | 202.8 / 289.2 / 356.1 / 474.8 | 202.3 / 290.9 / 355.6 / 475.6 | 1.002 / 0.994 / 1.001 / 0.998 |
+| fp32 | 192 x 16 / 320 x 16 / 448 x 16 | 384.1 / 532.4 / 762.3 | 385.7 / 532.3 / 763.4 | 0.996 / 1.000 / 0.999 |
+| fp32 controls | 256 x 5 / 512 x 5 / 256 x 16 | 216.6 / 375.5 / 437.0 | 217.0 / 374.8 / 436.5 | 0.998 / 1.002 / 1.001 |
+
+Every ratio is inside the controls' spread (the L % 128 == 0 controls, where the skip cannot act, move by the same +-0.3 %); the best case
+(bf16 448 x 16, 1.017) is inside the repeat spread (up to 1.5 %). The tail CTA is bound by its key / V / bias stage stream and the other
+warpgroup's tensor pipe is not the limit, so freeing it buys nothing. The threshold was >= 1.05x: **reverted** (not in the tree; `SKIP_DEAD` does not exist; the patch and the A/B script are kept outside the repo in `~/kw-tdit2/run/skip_dead.patch`, `ab_dead.py`). Not tried: the same skip in the SwiGLU GEMM's second consumer warpgroup (the task named the attention cores).
+
+## 3. Prebuild of the changed sm90a extensions
+
+`python -m foldjet_engine.kernels._prebuild --arch sm90a --only augmented_attention conditioned_transition --match "augattn_sm90_attn_(fwd|tf32)"`:
+the plan has 37 `augattn_sm90_attn_fwd*` / `attn_tf32*` extensions (all carry the changed `attn_fwd.cu` / `attn_tf32.cu` in their key), 28 were
+absent, **28 built, 0 failed, 0 absent** (about 160-180 s each, 4 at a time, one job plus a 33 s no-op resubmission that confirmed 0 absent).
+Real PXDesign inference (`design generate pxdesign -- infer`, the PDL1 quick start, N_sample 5, 40 steps, bf16, real weights in place):
+binder length 80 (N_token 196, padded to 256) and 76 (**N_token 192**, the L % 128 == 64 tile): the log line is
+`pxdesign: backends: token=cuda, encoder_atom=cuda, decoder_atom=cuda, encoder_pair=cuda, conditioning=cuda, graph=cuda (...; Triton: none)`,
+5 CIFs written, and **no** `[foldjet-engine build] compiling` / `waiting for` line in either log: no first-call compile.
+The prebuild plan `--list` of this tree against an unmodified `design` tree (`b8f2c1371`), sm80 / sm90a / sm100: the lists are identical
+(87 / 631 / 852 lines, only the timing line differs): no artifact added, none gone, 0 "-" (this branch changes no source).
+
+## 4. Judge tokens that now owe a re-measure (by versions; nothing was invalidated)
+
+`python -m foldjet_engine.judge --gpu CARD owed` on this tree against the tree before `16d869fb5` (`af07f4a3c`):
+
+| card | by version (a changed `version` / `backend_versions`) | no token (the new lengths of the requirement rows 103 / 185) |
+|---|---|---|
+| h100_sm90 | `adapter:cuda` of **TokenDiTProtenix 8 -> 9, TokenDiTBoltz2 9 -> 10, TokenDiTRoseTTAFold3 8 -> 9, TokenDiTChai1 8 -> 9**: every `cuda` case of those four classes (rows 103-106, 112-116, 149-151, 169, 185-193, 266-272, 292; both dtypes; eval and train) | 60 accuracy + 60 speed |
+| a100_sm80 | none (`cuda:h100_sm90` is not their key) | 60 + 60 |
+| 5090_sm120 | none | 60 + 60 |
+| b200_sm100 | none | 60 + 60 |
+
+h100_sm90 owed 2985 -> 3207 (+222 = 60 new + 162 by version; the Chai-1 / RoseTTAFold3 token DiT classes had no owed case before and now
+have), a100 1424 -> 1484, 5090 1488 -> 1548, b200 1504 -> 1564 (accuracy and speed each). The new cases are TokenDiTProtenix rows 103 and 185 at
+L = 192 / 320 / 448 (float32 and master, eval, backends cuda cueq pytorch triton; external `anthropic` kit on the `.kit` config): they exist
+on every card because the requirement rows are card-agnostic. Rows 103 / 185 are the only requirement change of `16d869fb5`. The version-based part
+is wider than the inference-only change (the judge compares versions, not modes): the h100 train tokens of the four classes are owed too.
+
+## 5. Boltz-2 / Chai-1 / RoseTTAFold3 users of TokenDiTProtenix
+
+`tests/gpu/test_token_dit_variants_len64_sm90.py` (per variant, bf16 and fp32): the cuda route serves L = 128 / 256 / 192 / 320 (`unsupported`
+is None, the measurer records `measured`), and the block against float64 is not RED at all four lengths (bf16 GREEN everywhere; fp32 within
+1.5x of PyTorch's TF32 error, Chai-1 fp32 has a higher floor, 5.6e-4 .. 7.3e-4, at the controls too). Bit-identity at L % 128: outputs of the
+`cuda` backend dumped from this tree and from `af07f4a3c` (before the L % 64 gates): the 12 L = 128 / 256 cases (3 variants x 2 dtypes x 2
+lengths) are `torch.equal`; the 12 L = 192 / 320 cases are served only by the new tree (the old one refused them: `unsupported`). The Boltz-2
+up-gate transition (the `UP` GEMM variant) is part of the Boltz-2 case. 62 tests passed (both files, one H100 job).
