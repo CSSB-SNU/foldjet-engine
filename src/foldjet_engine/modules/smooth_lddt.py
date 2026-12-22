@@ -25,13 +25,16 @@ class SmoothLddtLoss(BackendModule):
 
     ``keep`` = both atoms resolved, ``i != j`` and ``d_gt(i, j) < 30 A`` for a nucleotide atom ``i``, ``15 A`` otherwise. No parameters.
 
-    ``forward(x_pred, gt, is_nuc, mask)``:
+    ``forward(x_pred, gt, is_nuc, mask, weight=None)``:
 
     * ``x_pred`` ``[A, B, N, 3]`` -- predicted (denoised) atom coordinates of ``A`` augments of ``B`` structures; the loss is differentiable
       in it;
     * ``gt`` ``[B, N, 3]`` -- the ground-truth coordinates (one structure per batch entry, the same for every augment); data: it gets no
       gradient;
     * ``is_nuc`` / ``mask`` ``[B, N]`` bool -- nucleotide atoms (radius 30 A instead of 15 A) / resolved atoms.
+
+    * ``weight`` (optional) ``[A, B]`` -- per-(augment, structure) weights: the loss is then ``sum w (1 - lDDT) / max(sum w, 1)`` (a masked-in sample set, e.g. the
+      noise levels above a threshold); data: it gets no gradient. Without it the plain mean.
 
     Returns the scalar loss in at least fp32 (fp32 for fp32 / bf16 ``x_pred``, fp64 for fp64). Every backend computes in fp32.
 
@@ -47,14 +50,14 @@ class SmoothLddtLoss(BackendModule):
     # history: docs/version_history/modules.smooth_lddt.md
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
-        "cuda:a100_sm80": 3,
-        "cuda:h100_sm90": 2,
-        "cuda:5090_sm120": 2,
-        "cuda:b200_sm100": 3,
-        "triton:a100_sm80": 2,
-        "triton:h100_sm90": 2,
-        "triton:5090_sm120": 2,
-        "triton:b200_sm100": 2,
+        "cuda:a100_sm80": 4,
+        "cuda:h100_sm90": 3,
+        "cuda:5090_sm120": 3,
+        "cuda:b200_sm100": 4,
+        "triton:a100_sm80": 3,
+        "triton:h100_sm90": 3,
+        "triton:5090_sm120": 3,
+        "triton:b200_sm100": 3,
     }
 
     backends = ("pytorch", "cuda", "triton")
@@ -63,9 +66,9 @@ class SmoothLddtLoss(BackendModule):
         super().__init__()
         self.set_backend(backend)
 
-    def _forward_pytorch(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def _forward_pytorch(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
         dtype = wide(x_pred)
-        return smooth_lddt_loss(x_pred.to(dtype), gt.detach().to(dtype), is_nuc, mask)
+        return smooth_lddt_loss(x_pred.to(dtype), gt.detach().to(dtype), is_nuc, mask, None if weight is None else weight.detach())
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         """One structure of ``length`` atoms (a compact random globule, ~1 atom per 10 A^3), ``samples`` augments of it with 1 A coordinate
@@ -77,7 +80,7 @@ class SmoothLddtLoss(BackendModule):
         return {"x_pred": (gt + noise).to(dtype), "gt": gt, "is_nuc": is_nuc, "mask": mask}
 
     # ------------------------------------------------------------------------------------------------------------- engine kernels
-    def _supports_kernels(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor) -> str | None:
+    def _supports_kernels(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> str | None:
         if x_pred.device.type != "cuda":
             return "the kernels run on CUDA tensors only"
         if x_pred.dtype not in (torch.float32, torch.bfloat16):
@@ -93,10 +96,12 @@ class SmoothLddtLoss(BackendModule):
             return f"is_nuc / mask must be bool, got {is_nuc.dtype} / {mask.dtype}"
         if x_pred.numel() == 0:
             return "empty input"
+        if weight is not None and weight.numel() != x_pred.shape[0] * b:
+            return f"weight must hold one entry per (augment, batch) = {x_pred.shape[0] * b}, got {tuple(weight.shape)}"
         return None
 
-    def _supports_cuda(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor) -> str | None:
-        why = self._supports_kernels(x_pred, gt, is_nuc, mask)
+    def _supports_cuda(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> str | None:
+        why = self._supports_kernels(x_pred, gt, is_nuc, mask, weight)
         if why is not None:
             return why
         cc = torch.cuda.get_device_capability(x_pred.device)
@@ -104,8 +109,8 @@ class SmoothLddtLoss(BackendModule):
             return f"the CUDA kernels are the A100 (sm_80), H100 (sm_90a), B200 (sm_100a) and RTX 5090 (sm_120a) cubins, got sm_{cc[0]}{cc[1]}"
         return None
 
-    def _supports_triton(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor) -> str | None:
-        return self._supports_kernels(x_pred, gt, is_nuc, mask)
+    def _supports_triton(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> str | None:
+        return self._supports_kernels(x_pred, gt, is_nuc, mask, weight)
 
     @staticmethod
     def _padded(x_pred, gt, is_nuc, mask):
@@ -118,12 +123,12 @@ class SmoothLddtLoss(BackendModule):
             mask = F.pad(mask, (0, pad))
         return x_pred, gt.detach().float().contiguous(), is_nuc.to(torch.int8).contiguous(), mask.to(torch.int8).contiguous()
 
-    def _forward_cuda(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def _forward_cuda(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
         from foldjet_engine.kernels.smooth_lddt.cuda.function import smooth_lddt_cuda
 
-        return smooth_lddt_cuda(*self._padded(x_pred, gt, is_nuc, mask))
+        return smooth_lddt_cuda(*self._padded(x_pred, gt, is_nuc, mask), None if weight is None else weight.detach())
 
-    def _forward_triton(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def _forward_triton(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
         from foldjet_engine.kernels.smooth_lddt.triton.function import smooth_lddt_triton
 
-        return smooth_lddt_triton(*self._padded(x_pred, gt, is_nuc, mask))
+        return smooth_lddt_triton(*self._padded(x_pred, gt, is_nuc, mask), None if weight is None else weight.detach())

@@ -27,6 +27,24 @@ pytestmark = [pytest.mark.gpu, pytest.mark.h100]
 H, DH = 16, 48
 D = H * DH
 
+# FP32 RULE (decided 2026-12-22 on evidence, not on the first results). The fp32 block runs on TF32 tensor cores, so against the float64 gold
+# it sits at the TF32 floor, and so does PyTorch's own TF32 block (the judge's reference: tol = max(err_pytorch, 1e-5), GREEN <= tol,
+# YELLOW <= 5 tol). The first version of this test asked for GREEN and failed three cases (L = 192 / 448: 3.5-4.5e-4 against pytorch's
+# 3.1-3.7e-4); the assertion was then relaxed after seeing them. The sweep behind the rule now stated (tools/bench/token_dit_fp32_sweep.py,
+# the registry's own measurer, TokenDiTProtenix af3 d_pair 128, token_single, float64 gold, one node): L = 64 / 128 / 192 / 256 / 320 / 384 /
+# 448 / 512 / 576 x samples 5 / 16 / 48 x seeds 0 / 1 / 2 = 81 cases:
+#   err_backend            3.34e-4 .. 4.93e-4 (mean 4.0e-4), no trend with L; L % 128 == 64: mean 4.06e-4 (n = 45), L % 128 == 0: 3.94e-4 (n = 36)
+#   err_pytorch            same range, mean 3.9e-4
+#   err_backend / err_pytorch   mean 1.039 +- 0.014 (tail, n = 45) vs 1.016 +- 0.013 (controls, n = 36): the 0.023 +- 0.019 difference is 1.2
+#                          standard errors; max 1.267 (tail) / 1.252 (controls); lights 33 GREEN / 48 YELLOW / 0 RED (tail 17 / 28 / 0, controls 16 / 20 / 0).
+# So GREEN is not a property the fp32 block has: a coin flip at every length, the controls included (the L % 128 == 0 cases are YELLOW as
+# often as the tails), because both runs round TF32 products differently and the ratio fluctuates around 1 with sd 0.09. The rule the
+# evidence supports, and that this test now asserts: not RED (the judge's own failing line, 5x), absolute error < 6e-4 (1.2x the sweep's
+# maximum), and error <= 1.5x pytorch's (the sweep's maximum is 1.27x, the controls' 1.25x: a tail-tile bug would show as a jump, not a
+# 20 % wobble). bf16 stays GREEN: its error is the bf16 rounding floor, well above the TF32 floor's fluctuation.
+FP32_ERR_MAX = 6e-4
+FP32_RATIO_MAX = 1.5
+
 
 @pytest.fixture(autouse=True)
 def _needs_h100() -> None:
@@ -135,16 +153,25 @@ def test_block_accuracy_vs_float64(L: int, S: int, dtype: str, stream: str) -> N
     print(f"{stream} {dtype} L{L} S{S}: err {rec['err_backend']:.3e} pytorch {rec['err_pytorch']:.3e} tol {rec['tol']:.3e} {rec['light']}")
     if dtype == "master":
         assert rec["light"] == "GREEN", rec
-    else:  # fp32 on TF32 tensor cores: ~4e-4 at every length (the L % 128 controls too); YELLOW = within 5x of pytorch's own TF32 error
-        assert rec["light"] != "RED" and rec["err_backend"] < 6e-4, rec
+    else:  # fp32 on TF32 tensor cores: the TF32 floor, see FP32_RULE below
+        assert rec["light"] != "RED" and rec["err_backend"] < FP32_ERR_MAX and rec["err_backend"] <= FP32_RATIO_MAX * rec["err_pytorch"], (
+            rec
+        )
 
 
 def test_gate_serves_64_both_dtypes() -> None:
     from foldjet_engine.modules.token_dit import TokenDiTProtenix
 
-    for L, dt, served in [(192, torch.bfloat16, True), (320, torch.bfloat16, True), (192, torch.float32, True), (200, torch.float32, False)]:
+    for L, dt, served in [
+        (192, torch.bfloat16, True),
+        (320, torch.bfloat16, True),
+        (192, torch.float32, True),
+        (200, torch.float32, False),
+    ]:
         m = TokenDiTProtenix(backend="cuda").cuda().eval().to(dt)
-        inp = m.make_inputs(length=L, samples=2, depth=None, dtype=dt, device=torch.device("cuda"), generator=torch.Generator(device="cuda"))
+        inp = m.make_inputs(
+            length=L, samples=2, depth=None, dtype=dt, device=torch.device("cuda"), generator=torch.Generator(device="cuda")
+        )
         with torch.no_grad():
             assert (m.unsupported(**inp) is None) == served, (L, dt)
     assert token_dit.length_tile(torch.bfloat16, torch.device("cuda")) == 64

@@ -694,9 +694,14 @@ def _family_caches() -> dict[Any, int]:
 
 @contextlib.contextmanager
 def plan_session() -> Iterator[None]:
-    """A whole plan (``kernels/_prebuild.plan``, ``kernels/_prebuild_cuda.plan``): on exit, every loader cache that gained entries
-    while it ran is cleared. A loader's ``lru_cache`` keeps the stand-in :func:`planning` made it return, so without this a second
-    plan in the same process recorded nothing for that loader, and a real load after the plan got the stand-in back."""
+    """A whole plan (``kernels/_prebuild.plan``, ``kernels/_prebuild_cuda.plan``): on entry, every loader cache that already holds an
+    entry is cleared (a loader a real run had loaded answers from its ``lru_cache`` and records nothing: a plan after the RFD4 GPU
+    tests in one process planned no ``cast`` artifact; the loader reloads on its next real call); on exit, every cache that gained
+    entries while it ran is cleared. A loader's ``lru_cache`` keeps the stand-in :func:`planning` made it return, so without this a
+    second plan in the same process recorded nothing for that loader, and a real load after the plan got the stand-in back."""
+    for cache, size in _family_caches().items():
+        if size:
+            cache.cache_clear()
     before = _family_caches()
     try:
         yield

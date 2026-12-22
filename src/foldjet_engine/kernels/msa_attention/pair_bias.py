@@ -20,7 +20,7 @@ from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags,
 N_HEAD, D_PAIR = 8, 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def ext():
     """The extension (built on first use)."""
     ensure_cuda_home()
@@ -46,17 +46,20 @@ def refusal(pair: torch.Tensor, n_head: int) -> str | None:
 
 class _PairBias(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, z, gamma, w, eps):
-        ctx.save_for_backward(z, gamma, w)
+    def forward(ctx, z, gamma, w, beta, eps):
+        ctx.save_for_backward(z, gamma, w, beta)  # beta: only its shape and dtype are used (the zero gradient, below)
         ctx.eps = eps
         return ext().pair_bias_fwd(z, gamma, w, eps)
 
     @staticmethod
     def backward(ctx, dbias):
-        z, gamma, w = ctx.saved_tensors
+        z, gamma, w, beta = ctx.saved_tensors
         dbias = dbias.contiguous()
         dz = ext().pair_bias_bwd(z, dbias, gamma, w, ctx.eps) if ctx.needs_input_grad[0] else None
         dgamma = dw = None
+        # the offset: one constant per head on every key of a query row, which the softmax cancels, so its gradient is exactly zero
+        # (returned, not None: the parameter has a gradient like the reference route gives it)
+        dbeta = torch.zeros_like(beta) if ctx.needs_input_grad[3] else None
         if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:  # the weights: the composition (not a design run's path)
             zf = z.float()
             mean = zf.mean(-1, keepdim=True)
@@ -65,9 +68,12 @@ class _PairBias(torch.autograd.Function):
                 dw = torch.einsum("hij,ijc->hc", dbias, xhat * gamma)
             if ctx.needs_input_grad[1]:
                 dgamma = (torch.einsum("hij,hc->ijc", dbias, w) * xhat).sum((0, 1))
-        return dz, dgamma, dw, None
+        return dz, dgamma, dw, dbeta, None
 
 
-def pair_bias(pair: torch.Tensor, gamma: torch.Tensor, w: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
-    """``pair`` ``[1, L, L, 128]``, ``gamma`` ``[128]`` (LayerNorm scale), ``w`` ``[8, 128]`` -> ``[1, 8, L, L]`` fp32."""
-    return _PairBias.apply(pair[0].contiguous(), gamma.float().contiguous(), w.float().contiguous(), float(eps))[None]
+def pair_bias(pair: torch.Tensor, gamma: torch.Tensor, w: torch.Tensor, eps: float = 1e-5, beta: torch.Tensor | None = None) -> torch.Tensor:
+    """``pair`` ``[1, L, L, 128]``, ``gamma`` ``[128]`` (LayerNorm scale), ``w`` ``[8, 128]`` -> ``[1, 8, L, L]`` fp32.
+
+    ``beta`` ``[128]`` (the LayerNorm offset), when the module has one: it does not enter the bias (see the module docstring), its gradient is zero."""
+    b = None if beta is None else beta.float().contiguous()
+    return _PairBias.apply(pair[0].contiguous(), gamma.float().contiguous(), w.float().contiguous(), b, float(eps))[None]

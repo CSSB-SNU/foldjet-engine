@@ -22,3 +22,9 @@ Each entry: `- **N** (date): text`.
 - **1** (2026-11-16): the B200 takes the split tile launches (KS column parts, the A100's fill) at every length.
 - **2** (2026-11-17): slddt_prep4 (four threads a row) for prep grids of at most 4 CTAs per SM (N <= 3072 at B1).
 - **3** (2026-11-22): +1 for the exact-sign gradient above.
+
+### optional per-sample weight (2026-12-22)
+
+- cuda (every arch) +1 and triton (every arch) +1: `forward(..., weight=None)` with `weight` [A, B] returns `sum w (1 - lDDT) / max(sum w, 1)`
+  (a masked-in sample set; PXDesign masks the noise levels below 4 A). The kernels are unchanged: the per-(augment, batch) sums they return
+  are weighted in the wrapper. `weight=None` is the plain mean as before. The pytorch reference takes the same argument.

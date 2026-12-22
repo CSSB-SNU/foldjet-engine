@@ -92,7 +92,7 @@ def test_triattn_row_blocks_under_autocast(monkeypatch: pytest.MonkeyPatch, d_pa
         rows = tri._generic_rows
 
         def spy(*args):
-            calls.append(args[-1])
+            calls.append(args[14])  # `blocks` (args[15] is `update`)
             return rows(*args)
 
         monkeypatch.setattr(tri, "_rows_blocks", lambda kind, pair, n_head: 4)  # as a sample over the inference cap

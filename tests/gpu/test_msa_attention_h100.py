@@ -116,9 +116,13 @@ def test_cuda_refuses_with_a_reason_not_an_exception():
     m.set_backend("cuda")
     msa = torch.randn(1, 2, 64, 256, device="cuda")
     pair = torch.randn(1, 64, 64, 128, device="cuda")
-    assert "float32" in (m._supports_cuda(msa, pair) or "")  # fp32 is refused, with its reason
+    # a shallow MSA (<= SHALLOW_ROWS rows, one stack) is served in fp32 too: the fused pair-bias pass reads either dtype and the module's
+    # own statements do the rest (an fp32 design stream)
+    assert m._supports_cuda(msa, pair) is None
+    deep = torch.randn(1, 2 * m.SHALLOW_ROWS, 64, 256, device="cuda")
+    assert "float32" in (m._supports_cuda(deep, pair) or "")  # fp32 past the shallow route is refused, with its reason
     with pytest.raises(BackendUnsupported):
-        m(msa, pair)
+        m(deep, pair)
 
     shallow = MSAColumnAttention(256, 8, p_drop=0.0).cuda().to(torch.bfloat16).eval()
     shallow.set_backend("cuda")
@@ -128,7 +132,7 @@ def test_cuda_refuses_with_a_reason_not_an_exception():
 
 def test_batch_equals_per_sample_calls():
     torch.manual_seed(0)
-    M, L, C, Z, H = 4, 128, 256, 128, 8
+    M, L, C, Z, H = 8, 128, 256, 128, 8  # past SHALLOW_ROWS: one route (the H100 core) for the batch and for each sample
     module = _build("row", C, Z, H).cuda().to(torch.bfloat16).eval()
     module.set_backend("cuda")
     msa = torch.randn(3, M, L, C, device="cuda", dtype=torch.bfloat16)
@@ -138,6 +142,14 @@ def test_batch_equals_per_sample_calls():
         both = module(msa, pair, mask)
         one = torch.cat([module(msa[b : b + 1], pair[b : b + 1], mask[b : b + 1]) for b in range(3)])
     assert torch.equal(both, one)
+
+    # a shallow MSA takes the module's own statements + the fused pair bias for one stack at a time, a batch the core: the two routes
+    # agree to the bf16 floor, not bit for bit
+    shallow = msa[:, :4].contiguous()
+    with torch.no_grad():
+        both = module(shallow, pair, mask[:, :4])
+        one = torch.cat([module(shallow[b : b + 1], pair[b : b + 1], mask[b : b + 1, :4]) for b in range(3)])
+    assert float((both.float() - one.float()).pow(2).mean().sqrt()) <= 2e-2 * float(one.float().pow(2).mean().sqrt())
 
 
 def test_column_kernel_takes_its_layouts_at_the_entry_point():
