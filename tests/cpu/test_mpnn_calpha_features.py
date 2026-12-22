@@ -27,8 +27,9 @@ def _inputs(trace, batch=2):
 
 def test_features_are_invariant_to_a_rigid_motion_and_ignore_n_c_o():
     torch.manual_seed(0)
-    features = CABackboneFeatures(128, k_neighbors=16).eval()
+    features = CABackboneFeatures(128, k_neighbors=16).eval().double()  # fp64: the quaternions are ill-conditioned near 180 degrees in fp32
     backbone, mask, residue_index, chain_index = _inputs(_trace())
+    backbone, mask = backbone.double(), mask.double()
     graph = features(backbone, mask, residue_index, chain_index)
     assert graph.edge_features.shape == (2, 70, 16, 128)
     assert torch.isfinite(graph.edge_features).all()
