@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.utils.checkpoint
 
 from foldjet_engine.modules.mpnn._functional import lecun_normal_
-from foldjet_engine.modules.mpnn.features import BackboneFeatures
+from foldjet_engine.modules.mpnn.features import BackboneFeatures, CABackboneFeatures
 from foldjet_engine.modules.mpnn.glue import EdgeInputProjection, OutputProjection
 from foldjet_engine.modules.mpnn.layers import DecoderLayer, EncoderLayer
 from foldjet_engine.modules.primitives import BackendModule, key_mask, random_input
@@ -82,6 +82,10 @@ class ProteinMPNNConfig:
     encoder_depth: int = 3
     decoder_depth: int = 3
     k_neighbors: int = 32
+    #: The Calpha-only model (dauparas ``ca_only``, the released ``ca_model_weights``): edge features from the Calpha trace alone
+    #: (:class:`~foldjet_engine.modules.mpnn.features.CABackboneFeatures`); the backbone input keeps its ``[B, L, 4, 3]`` layout and only its
+    #: Calpha is read. Everything after the features is the full model's.
+    ca_only: bool = False
     #: Divisor of the neighbour message sum; ``None`` divides by ``k_neighbors``. The released dauparas weights need 30.
     neighbor_scale: int | None = None
     coordinate_noise: float = 0.5
@@ -299,9 +303,8 @@ class ProteinMPNN(BackendModule):
         self.config = config or ProteinMPNNConfig()
         config = self.config
 
-        self.backbone_features = BackboneFeatures(
-            config.edge_width, k_neighbors=config.k_neighbors, coordinate_noise=config.coordinate_noise
-        )
+        features = CABackboneFeatures if config.ca_only else BackboneFeatures
+        self.backbone_features = features(config.edge_width, k_neighbors=config.k_neighbors, coordinate_noise=config.coordinate_noise)
         self.edge_input_projection = EdgeInputProjection(config.edge_width, config.edge_width, bias=True)
         self.sequence_embedding = nn.Embedding(config.sequence_vocabulary, config.node_width)
         self.encoder = MPNNEncoder(config)
