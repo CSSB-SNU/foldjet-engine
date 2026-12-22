@@ -1137,7 +1137,7 @@ def af2_training_pad_serves(module, pair: torch.Tensor) -> int | None:
     """The padded length a biased training call at this L would run at (None: already a multiple of the granule, or not served)."""
     if pair.ndim != 4 or pair.shape[1] != pair.shape[2] or pair.shape[-1] not in AF2_WIDTHS:
         return None
-    lp = training_pad(pair.shape[1])
+    lp = training_pad(pair.shape[1], training_granule(module, pair))
     if lp == pair.shape[1]:
         return None
     return lp if af2_serves_training(module, _PaddedShape(pair, lp)) else None
