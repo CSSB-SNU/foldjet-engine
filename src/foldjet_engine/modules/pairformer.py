@@ -303,6 +303,12 @@ class PairformerBlock(BackendModule, MasterWeights):
             inputs["single"] = random_input((samples, length, self.config.d_single), dtype=dtype, device=device, generator=generator)
         return inputs
 
+    def pair_track(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """The pair track alone (triangle multiplications, triangle attentions, pair transition), whatever ``config.d_single`` is: the
+        pair this block's :meth:`forward` returns, without the single attention and single transition. The pair track never reads
+        the single track, so a caller that needs only the pair (a distogram readout) skips that work and gets the same pair."""
+        return self._parallel_pair(pair, mask) if self.config.parallel else self._sequential_pair(pair, mask)
+
     def _sequential_pair(self, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         # every update owns its residual + dropout: the block just calls ``module(pair, mask)``
         if self.tri_multi is not None:
