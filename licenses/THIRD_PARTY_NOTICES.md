@@ -147,8 +147,8 @@ released weights (`esm_if1_gvp4_t16_142M_UR50.pt`) are not part of any distribut
 
 ## ESM3 open small (reference for five trunk operations)
 
-Upstream: https://github.com/evolutionaryscale/esm (EvolutionaryScale; ESM3, Hayes et al., Science 2025). `src/foldjet_engine/modules/esm3.py` and
+Upstream: https://github.com/evolutionaryscale/esm (now maintained as Biohub/esm; MIT licence, "Copyright 2026 Chan Zuckerberg Biohub, Inc." per its `LICENSE.md` at v3.5.1; ESM3, Hayes et al., Science 2025). `src/foldjet_engine/modules/esm3.py` and
 `src/foldjet_engine/kernels/esm3_trunk/` implement, from the published architecture, five operations of the ESM3 trunk block (the rotary
 embedding of the query and the key in the half-split layout, the SwiGLU gate `silu(gate) * up`, the attention core of the geometric attention, the LayerNorms of the query and the key fused with their rotary embedding, and the scaled residual add fused with the LayerNorm after it) as engine modules and CUDA kernels; no source
 file and no weight of ESM3 is part of any distribution of this project. The released weights (`esm3_sm_open_v1.pth` and the VQ-VAE / function-decoder
-files) are obtained by the user from EvolutionaryScale under the terms of the release, which FoldJet prints on every run.
+files) are obtained by the user from https://huggingface.co/biohub/esm3-sm-open-v1, whose model card states an MIT licence (earlier revisions of that repository were gated under the EvolutionaryScale "Cambrian Non-Commercial License Agreement"; the user must check the terms of the copy they hold). FoldJet prints these terms on every run.

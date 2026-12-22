@@ -25,6 +25,16 @@ pytestmark = [pytest.mark.gpu, pytest.mark.slow]
 FIXED = 8e-3  # the measurer's fixed tolerance for bf16 / master
 SIZES = [(186, 16), (248, 16)]  # (P, R): S = 2976 (n = 12), 3968 (n = 16)
 
+# Free device memory (GiB) the tiled cases need at the start: the measured peak allocation (test run on an idle H100, 80 GB) plus 5 %.
+# A GPU shared with other jobs skips them with the numbers instead of dying with an out-of-memory error (conftest.py, gpu_mem).
+NEED_TRIANGLE_GB = {186: 28, 248: 31}  # TriangleAttention, peak 26.3 / 29.1 GiB
+NEED_PAIR_BIAS_GB = {186: 34, 248: 60}  # AttentionPairBias, peak 31.8 / 56.6 GiB (triton)
+NEED_TRANSITION_GB = {2976: 34, 3968: 60}  # Transition rows, peak 31.7 / 56.4 GiB (triton)
+
+
+def _sized(need: dict[int, int]) -> list:
+    return [pytest.param(P, R, marks=pytest.mark.gpu_mem(need[P])) for P, R in SIZES]
+
 
 def _card() -> tuple[int, int] | None:
     return torch.cuda.get_device_capability() if torch.cuda.is_available() else None
@@ -44,7 +54,7 @@ def _triattn(starting: bool) -> TriangleAttention:
 @pytest.mark.skipif(_card() not in ((9, 0), (8, 0)), reason="H100 / A100")
 @pytest.mark.parametrize("backend", ["cuda", "triton"])
 @pytest.mark.parametrize("starting", [True, False])
-@pytest.mark.parametrize(("P", "R"), SIZES)
+@pytest.mark.parametrize(("P", "R"), _sized(NEED_TRIANGLE_GB))
 def test_triangle_attention_refiner_sizes_tiled(backend: str, starting: bool, P: int, R: int) -> None:
     base = _triattn(starting)
     gen = torch.Generator(device="cuda").manual_seed(1)
@@ -70,7 +80,7 @@ def test_triangle_attention_refiner_sizes_tiled(backend: str, starting: bool, P:
 
 @pytest.mark.skipif(_card() not in ((9, 0), (8, 0)), reason="H100 / A100")
 @pytest.mark.parametrize("backend", ["cuda", "triton"])
-@pytest.mark.parametrize(("P", "R"), SIZES)
+@pytest.mark.parametrize(("P", "R"), _sized(NEED_PAIR_BIAS_GB))
 def test_attention_pair_bias_refiner_sizes_tiled(backend: str, P: int, R: int) -> None:
     base = AttentionPairBias(384, 384, n_head=8).cuda().float().eval()
     C.randomize(base, torch.Generator(device="cuda").manual_seed(0))
@@ -180,7 +190,7 @@ def _transition_rows(rows: int, step: int) -> list[tuple[int, int]]:
 
 @pytest.mark.skipif(_card() not in ((9, 0), (8, 0)), reason="H100 / A100")
 @pytest.mark.parametrize("backend", ["cuda", "triton"])
-@pytest.mark.parametrize("S", [2976, 3968])
+@pytest.mark.parametrize("S", [pytest.param(S, marks=pytest.mark.gpu_mem(gb)) for S, gb in NEED_TRANSITION_GB.items()])
 def test_transition_refiner_sizes_rows(backend: str, S: int) -> None:
     """Transition d_hidden 384 n 2 (master) at the refiner's pair rows (S^2: past one sm_80 launch's rows, the call is split): the module is
     row-wise, so the float32 reference on the first / last rows and on both sides of each block boundary checks the whole call, at the

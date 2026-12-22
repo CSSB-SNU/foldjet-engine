@@ -53,4 +53,5 @@ def test_h100_flag_is_the_read_only_load():
 
     assert prc._FLAGS["sm90"] == ("-DPR_HINT=2",)
     assert prc._FLAGS["sm80"] == ("-DPR_HINT=1",)
-    assert "sm120" not in prc._FLAGS
+    # the RTX 5090 (sm120) build has its own tuned flags (unrolls) and also reads with the read-only load
+    assert "-DPR_HINT=2" in prc._FLAGS["sm120"]
