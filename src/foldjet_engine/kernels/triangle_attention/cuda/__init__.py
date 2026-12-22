@@ -21,7 +21,7 @@ def prebuild(target, rows):
     if target.arch == "sm90":
         from foldjet_engine.kernels._nvcc import cutlass_include
 
-        from . import h100_dh, h100_sm90, h100_sm90_generic, h100_triattn
+        from . import h100_dh, h100_sm90, h100_sm90_generic, h100_triattn, h100_up64
 
         # the sm90 loaders (h100_sm90 / h100_sm90_generic): attention cores, the module kernels around them, the backward
         if needs("triangle_attention_fwd_sm90"):
@@ -49,6 +49,14 @@ def prebuild(target, rows):
             yield h100_sm90._mod
         if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90", "triangle_attention_generic_assemble_bwd_sm90"):
             yield h100_sm90._bwd
+        # the masked-tail kernels of the training route at lengths that are multiples of 64, not of 128 (h100_up64): the same kernels
+        # as above with the tail tile handled, one extension per source
+        if needs("triangle_attention_fwd_sm90"):
+            yield h100_up64.core_t64
+        if needs("triangle_attention_front_sm90", "triangle_attention_tail_sm90", "triangle_attention_gate_bwd_sm90", "triangle_attention_head_bwd_sm90", "triangle_attention_wgrad_sm90"):
+            yield h100_up64.front_tail
+        if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90"):
+            yield h100_up64.bwd
         if needs(like="triangle_attention_generic_"):
             yield h100_sm90_generic._glue
             yield h100_sm90_generic._lt

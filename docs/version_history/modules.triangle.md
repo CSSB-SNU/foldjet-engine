@@ -139,6 +139,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **13** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
+- **14** (2026-12-23, k1triattn): training at a length that is a multiple of 64 and not of 128 on the fused d_pair = d_hidden = 128, 4-head path (design bucket 64: L 192 / 320 / 448 / 576): the masked-tail kernels of kernels/triangle_attention/cuda/h100_up64.py run the pair as it is (no padded copy of the pair / dy, no cut of the output / dx); module step 1.49-1.71x (L 192 / 320 / 448), accuracy vs float64 as the padded route; lengths at multiples of 128 unchanged (bits)
   other row bitwise unchanged
 
 ### `cuda:5090_sm120`
@@ -217,6 +218,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **6** (2026-11-22): the ending node's training on the wide fused rows engine (flip in sm80_wide.trainable): d_pair 64 L 384 1.885 ->
   1.091 ms; gradients within bf16 rounding
+- **15** (2026-12-23, k1triattn): as TriangleAttention 14 (the fused d_pair-128 training route at lengths off the 128 granule)
 
 ## _TriangleAttentionFp32Softmax
 

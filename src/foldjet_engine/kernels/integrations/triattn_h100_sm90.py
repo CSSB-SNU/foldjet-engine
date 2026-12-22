@@ -354,7 +354,7 @@ def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
         return [
             torch.empty_like(pair),
             *(torch.empty(M, 128, **kw) for _ in range(4)),
-            torch.empty(B, 4, L, L, **kw),
+            torch.empty(B, 4, L, _up().padded_cols(L) if _up().odd64(L) else L, **kw),
             torch.empty(B, L, L, 4, 32, **kw),
             torch.empty(B, L, 4, L, **f32),
         ]
@@ -394,6 +394,8 @@ def _fwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
+        if _up().odd64(pair.shape[1]):  # a multiple of 64, not of 128: the masked-tail kernels, nothing padded
+            fused = _up()
         out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans)
         return [out, *saved]
     from foldjet_engine.kernels.triangle_attention.cuda import (
@@ -450,6 +452,8 @@ def _bwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
+        if _up().odd64(pair.shape[1]):
+            fused = _up()
         grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans)
         return [*grads, *(t.new_empty(0) for t in (gb, bo, wt))]
     from foldjet_engine.kernels.triangle_attention.cuda import (
@@ -517,6 +521,18 @@ def _padded(length: int) -> int:
     return -(-length // 128) * 128
 
 
+def _up():
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_up64
+
+    return h100_up64
+
+
+def _native_train(kind, pair: torch.Tensor) -> bool:
+    """A training call at a length that is a multiple of 64 and not of 128 on the fused d_pair-128 path: the masked-tail kernels
+    (``h100_up64``), the pair is not padded."""
+    return kind == FUSED and pair.shape[-1] == 128 and _up().odd64(pair.shape[1])
+
+
 # ---------------------------------------------------------------- batched samples and chunking
 #: Samples one launch takes, per path (``FUSED`` / ``GENERIC``).  Every kernel of both paths takes B samples in one
 #: launch: the front, tail, LayerNorm, gate and weight-gradient kernels walk the B L^2 rows (b, i, j), the attention core and its
@@ -529,12 +545,12 @@ def _padded(length: int) -> int:
 MAX_BATCH = {FUSED: 48, GENERIC: 48}
 
 
-def max_batch(kind: int, length: int | None = None) -> int:
+def max_batch(kind: int, length: int | None = None, native: bool = False) -> int:
     """Largest number of samples one launch of the path ``kind`` (``FUSED`` / ``GENERIC``) takes, at pair length ``length`` when
     given; a call with more samples is split into launches run one after another (``plan``)."""
     limit = MAX_BATCH[kind]
     if length is not None:
-        lp = _padded(length)
+        lp = length if native else _padded(length)
         limit = min(limit, (2**31 - 1) // (lp * lp))
     return max(1, limit)
 
@@ -605,12 +621,13 @@ def plan(
     training: bool,
     total_memory: int,
     dc: int = 32,
+    native: bool = False,
 ) -> tuple[int, bool]:
     """(chunk, checkpoint): the samples one launch takes and whether training chunks rerun their forward in the backward (instead of
     keeping their saved tensors); chunk >= batch is one call.
     A pure function of its arguments (``total_memory`` = the device's total memory in bytes; ``dc`` the core's head width)."""
-    limit = max_batch(kind, length)
-    lp = _padded(length)
+    limit = max_batch(kind, length, native)
+    lp = length if native else _padded(length)
     tokens = lp * lp
     work_inf, held, work_bwd = _bytes_per_token(kind, d_pair, n_head, lp != length, dc, lp)
     budget = CHUNK_MEMORY_FRACTION * total_memory - _SLACK
@@ -679,6 +696,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool 
         needs_grad or drop is not None,
         _total_memory(index),
         64 if head_dim > 32 else 32,
+        (needs_grad or drop is not None) and _native_train(kind, pair),
     )
     params = _params(module)
     if chunk >= B:
@@ -742,13 +760,13 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool 
     )
 
 
-def _chunk_inputs(pair, mask, drop, start, n):
+def _chunk_inputs(pair, mask, drop, start, n, kind=None):
     """The chunk's pair, mask and dropout scale, padded to a multiple of 128 (the pad keys masked) as `_forward_one` pads."""
     x = pair[start : start + n]
     m = mask[start : start + n] if mask.numel() else mask
     d = drop[start : start + n] if drop.numel() else drop
     L = x.shape[1]
-    Lp = _padded(L)
+    Lp = L if _native_train(kind, x) else _padded(L)
     if Lp != L:
         x = F.pad(x, (0, 0, 0, Lp - L, 0, Lp - L))
         keep = torch.zeros(n, Lp, dtype=torch.bool, device=x.device)
@@ -775,7 +793,7 @@ class _Chunked(torch.autograd.Function):
         saved: list[torch.Tensor] = []
         start = 0
         for n in sizes:
-            x, m, d = _chunk_inputs(pair, mask, drop, start, n)
+            x, m, d = _chunk_inputs(pair, mask, drop, start, n, kind)
             o, *s = _fwd_op(kind, [x, *p32[:8], m, d, *p32[8:]], eps, n_head, head_dim, trans, variant)
             out[start : start + n] = o[:, :L, :L]
             del o
@@ -795,13 +813,13 @@ class _Chunked(torch.autograd.Function):
         kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint = ctx.cfg
         p32 = [p.float() for p in params]
         L = pair.shape[1]
-        Lp = _padded(L)
+        Lp = L if _native_train(kind, pair) else _padded(L)
         per = len(saved) // len(sizes)
         dx = torch.empty(pair.shape, dtype=pair.dtype, device=pair.device)
         acc = [torch.zeros(p.shape, dtype=torch.float32, device=p.device) for p in params]
         start = 0
         for c, n in enumerate(sizes):
-            x, m, d = _chunk_inputs(pair, mask, drop, start, n)
+            x, m, d = _chunk_inputs(pair, mask, drop, start, n, kind)
             if checkpoint:
                 _, *s = _fwd_op(kind, [x, *p32[:8], m, d, *p32[8:]], eps, n_head, head_dim, trans, variant)
             else:
@@ -867,7 +885,7 @@ def _forward_one(
     keys are masked, the padded rows and columns are dropped from the result).  Without grad or dropout: the forward kernels on cached
     bf16 weight packs; otherwise the autograd function (the parameters go in as they are and get gradients in their dtype)."""
     B, L = pair.shape[:2]
-    Lp = _padded(L)
+    Lp = L if (needs_grad or drop is not None) and _native_train(kind, pair) else _padded(L)
     # the ending node reads and writes its pair through the transposed row map (4-D tensor maps / a row index), without copies
     trans = not module.starting
     # AF3's ending-node bias: transposed between the front and the core (inference; see ``_kind``)
