@@ -18,7 +18,6 @@ import torch.nn.functional as F
 
 from foldjet_engine.kernels import esm_if1_step as fused_ops
 
-
 #: the vector projection of a GVP as one GEMM over all rows (False: ``nn.Linear`` on the transposed view, a broadcast-weight batched GEMM; the A/B scripts flip it)
 FOLD_VECTOR_ROWS = True
 
@@ -159,10 +158,7 @@ class GVP(nn.Module):
         # one GEMM over all rows: ``self.wh(v.transpose(-1, -2))`` hands torch a non-contiguous 5-D input, which it turns into a batched GEMM with the weight
         # broadcast to every edge (thousands of 513 x 513 products, 4.4 ms each for a 256-residue backbone, instead of one [3 * rows, 513] product)
         vt = v.transpose(-1, -2)
-        if FOLD_VECTOR_ROWS:
-            vh = F.linear(vt.reshape(-1, vt.shape[-1]), self.wh.weight).view(*vt.shape[:-1], self.h_dim)
-        else:
-            vh = self.wh(vt)
+        vh = F.linear(vt.reshape(-1, vt.shape[-1]), self.wh.weight).view(*vt.shape[:-1], self.h_dim) if FOLD_VECTOR_ROWS else self.wh(vt)
         vn = _norm_no_nan(vh, axis=-2, eps=self.eps)
         s = self.ws(torch.cat([s, vn], -1))
         if self.scalar_act:

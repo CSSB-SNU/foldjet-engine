@@ -1446,11 +1446,18 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
         return pair_bias.refusal(pair, self.n_head)
 
     def _cuda_pair_bias(self, pair: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        """The ``[B, H, L, L]`` bias plane in ``dtype``: the fused pass when it serves the pair, else LayerNorm + projection."""
-        if self._fused_bias_refusal(pair) is None:
+        """The ``[B, H, L, L]`` bias plane in ``dtype``: the fused pass when it serves the pair, else LayerNorm + projection.
+
+        A batch takes the fused pass one sample at a time (its kernels take ``[1, L, L, 128]``): every sample's plane is the one
+        ``B = 1`` call makes, so a batch equals its per-sample calls."""
+        if self._fused_bias_refusal(pair[:1]) is None:
             from foldjet_engine.kernels.msa_attention import pair_bias
 
-            return pair_bias.pair_bias(pair, self.ln_pair.weight, self.to_bias.weight, float(self.ln_pair.eps)).to(dtype)
+            planes = [
+                pair_bias.pair_bias(pair[b : b + 1], self.ln_pair.weight, self.to_bias.weight, float(self.ln_pair.eps), self.ln_pair.bias)
+                for b in range(pair.shape[0])
+            ]
+            return (planes[0] if len(planes) == 1 else torch.cat(planes)).to(dtype)
         return self._pair_bias(pair.to(dtype), cuda_norm=True)
 
     def _supports_cuda(self, msa, pair, mask=None) -> str | None:
@@ -1475,10 +1482,7 @@ class MSARowAttentionWithPairBias(_AF2MSAAttentionBase):
             return msa
         with master_autocast(msa, self):
             x, key, bias = self._cuda_norm(self.ln_msa, msa), _msa_mask(mask, msa), self._cuda_pair_bias(pair, msa.dtype)
-            if self._shallow(msa, pair):
-                update = self._attend(x, key, bias[:, None])
-            else:
-                update = self._cuda_core(x, key, bias)
+            update = self._attend(x, key, bias[:, None]) if self._shallow(msa, pair) else self._cuda_core(x, key, bias)
             return self._residual(msa, update)
 
     def _supports_triton(self, msa, pair, mask=None) -> str | None:
