@@ -127,7 +127,7 @@ _TORCH_LN_GRAD = [True]
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
 #: ``qkvg`` the projections of one activation as one GEMM, ``attn`` the training attention kernels, ``gattn`` attention + gate straight on the projection outputs, ``prep``
 #: the weight preparation of a block (projection concatenation, folded conditioning weights, gradient scatter) in a few launches.
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True, "swiglu": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True, "swiglu": True, "ln": True, "overlap": True, "resfuse": True}
 #: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
 _TRAIN_FORWARD = [False]
 
@@ -168,6 +168,11 @@ def _ln(x: Tensor, scale: Tensor | None, bias: Tensor | None, eps: float = 1e-5)
     if _TORCH_LN_GRAD[0] and (torch.is_grad_enabled() or _TRAIN_FORWARD[0]) and x.dtype == torch.float32 and eps == 1e-5:
         # training: torch's fused layer norm (one forward and one backward kernel) instead of ~10 elementwise ops each way; the two-pass variance differs from
         # Flax's fast variance by rounding only. Never reached under no_grad, so no inference result changes.
+        if _fused("ln", x) and x.shape[-1] <= 256:  # the narrow pair-embedding LayerNorms (C = 16, 160): several rows per warp
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            if train_ops.layer_norm_supported(x, scale, bias):
+                return train_ops.layer_norm(x, scale, bias)
         return F.layer_norm(x, (x.shape[-1],), scale, bias, eps)
     dtype = x.dtype
     x = x.to(torch.promote_types(dtype, torch.float32))
@@ -223,6 +228,7 @@ class AdaLN(nn.Module):
     """``adaptive_layernorm``: ``sigmoid(scale(c)) * LN(x) + bias(c)``; ``cond`` is ``[B, N, Cc]`` and is aligned with ``x``'s second-to-last axis."""
 
     _prep: tuple[Tensor, Tensor] | None = None  # (Weff, beff) of this step (``_prepare_block``), set around the blocks of one forward
+    _stash = None  # the residual-gradient hand-over of this call (``Block.forward``)
     _bank: tuple | None = None  # (sb slice, bank, index) of this step: the modulation comes from the batched GEMM of the whole transformer (``Transformer.forward``)
 
     def __init__(self, c: int, cond: int) -> None:
@@ -246,7 +252,7 @@ class AdaLN(nn.Module):
             from foldjet_engine.kernels.apnovo_step import train_ops
 
             if self._bank is not None:
-                return train_ops.ada_mod_bank(x, *self._bank)
+                return train_ops.ada_mod_bank(x, *self._bank, self._stash)
 
             return train_ops.ada_mod(x, self.folded_modulation(cond))
         x = _ln(x, None, None)
@@ -404,10 +410,33 @@ class Block(nn.Module):
 
     def forward(self, act, keys, qmask, kmask, qcond, kcond, pair_logits, keys_pair_logits, normed: bool = False):
         """``normed``: ``qcond`` / ``kcond`` are the normalised conditioning (``Transformer.forward``; the folded training modulation)."""
-        act = act + self.SelfAttention_0(act, qcond, qmask, pair_logits, normed=normed)
-        keys = keys + self.SelfAttention_1(keys, kcond, kmask, keys_pair_logits, normed=normed)
-        act = act + self.CrossAttention_0(act, qcond, kmask, None, keys, kcond, normed)
-        return act + self.Transition_0(act, qcond, normed)
+        sa0, sa1, ca, tr = self.SelfAttention_0, self.SelfAttention_1, self.CrossAttention_0, self.Transition_0
+        if (
+            normed
+            and torch.is_grad_enabled()
+            and act.requires_grad
+            and sa0.input_layer_norm._bank is not None
+            and _fused("resfuse", act)
+        ):
+            from foldjet_engine.kernels.apnovo_step import train_ops
+
+            def step(x, ada, branch):
+                stash = train_ops.ResStash()
+                ada._stash = stash
+                try:
+                    out = branch()
+                finally:
+                    ada._stash = None
+                return train_ops.add_stash(x, out, stash)
+
+            act = step(act, sa0.input_layer_norm, lambda: sa0(act, qcond, qmask, pair_logits, normed=normed))
+            keys = step(keys, sa1.input_layer_norm, lambda: sa1(keys, kcond, kmask, keys_pair_logits, normed=normed))
+            act = step(act, ca.queries_layer_norm, lambda: ca(act, qcond, kmask, None, keys, kcond, normed))
+            return step(act, tr.input_layer_norm, lambda: tr(act, qcond, normed))
+        act = act + sa0(act, qcond, qmask, pair_logits, normed=normed)
+        keys = keys + sa1(keys, kcond, kmask, keys_pair_logits, normed=normed)
+        act = act + ca(act, qcond, kmask, None, keys, kcond, normed)
+        return act + tr(act, qcond, normed)
 
 
 def _prepare_block(block: Block, with_folds: bool = True) -> None:
