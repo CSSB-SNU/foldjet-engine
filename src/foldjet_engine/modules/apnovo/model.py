@@ -621,6 +621,39 @@ class _StaticKeys:
     cb: Tensor  # the cross-attention key mask as a bias
     kv: Tensor  # [NB, 2, B, H, K, D]: the keys / values of every block's cross-attention
 
+    def compatible(self, other: _StaticKeys) -> bool:
+        """Whether ``other`` has the same structure with tensors of the same shapes, dtypes and strides (what :meth:`copy_from` needs)."""
+        return _same_layout(self.unindexed, other.unindexed) and all(
+            _same_layout(getattr(self, name), getattr(other, name)) for name in ("khat", "kl", "cb", "kv")
+        )
+
+    def copy_from(self, other: _StaticKeys) -> None:
+        """Overwrite this motif side with ``other``'s, in place: the tensors keep their memory (a captured CUDA graph reads them). Stream-ordered.
+
+        ``sig`` is left alone (it names the motif tensors the forward is called with: :meth:`APNovoDenoiser.rebind_static` sets it)."""
+        _copy_into(self.unindexed, other.unindexed)
+        for name in ("khat", "kl", "cb", "kv"):
+            _copy_into(getattr(self, name), getattr(other, name))
+
+
+def _same_layout(a: object, b: object) -> bool:
+    if isinstance(a, Tensor):
+        return isinstance(b, Tensor) and a.shape == b.shape and a.dtype == b.dtype and a.stride() == b.stride()
+    if isinstance(a, (tuple, list)):
+        return isinstance(b, type(a)) and len(a) == len(b) and all(_same_layout(x, y) for x, y in zip(a, b, strict=True))
+    return True
+
+
+def _copy_into(dst: object, src: object) -> None:
+    """Copy every tensor of ``src`` into the tensor of ``dst`` at the same place. An expanded view (stride 0) is written through its base."""
+    if isinstance(dst, Tensor):
+        if any(st == 0 and sz > 1 for st, sz in zip(dst.stride(), dst.shape, strict=True)):
+            dst, src = dst._base, src._base
+        dst.copy_(src)
+    elif isinstance(dst, (tuple, list)):
+        for x, y in zip(dst, src, strict=True):
+            _copy_into(x, y)
+
 
 class APNovoDenoiser(BackendModule):
     """``Denoiser`` of upstream: ``forward(DenoiserInput) -> DenoiserOutput``.
@@ -931,19 +964,38 @@ class APNovoDenoiser(BackendModule):
         return tuple((t.data_ptr(), t._version, tuple(t.shape)) for t in ts)
 
     @torch.no_grad()
-    def bind_static(self, x: DenoiserInput | None) -> None:
+    def bind_static(self, x: DenoiserInput | None) -> _StaticKeys | None:
         """Build, once, what depends on the unindexed-motif rows of ``x`` only (their embedding, pair logits and the keys / values of every block's
         cross-attention) and serve it to every later forward whose motif tensors are the same objects with the same contents; ``None`` unbinds. The
-        sampler calls it once per batch of designs, so the 1000 steps do not recompute it. Cuda backend only."""
+        sampler calls it once per batch of designs, so the 1000 steps do not recompute it. Cuda backend only.
+
+        The model holds one such motif side (the slot of the forward). Returns it (``None`` when unbound or unsupported): a caller that prepares the next
+        batch's side beside a running one keeps the returned object, puts it back with :meth:`use_static` before the forwards that read it, and copies it
+        into an older one's memory with :meth:`rebind_static`."""
         self._static = None
         if x is None or self._supports_cuda(x) is not None:
-            return
+            return None
         previous, _ENGINE_LN[0] = _ENGINE_LN[0], True
         try:
             with _blas(self.cfg.cublaslt):
                 self._static = self._build_static(x)
         finally:
             _ENGINE_LN[0] = previous
+        return self._static
+
+    def use_static(self, bound: _StaticKeys | None) -> None:
+        """Make ``bound`` (what :meth:`bind_static` returned, or ``None``) the motif side the forwards serve: it matches a forward whose motif tensors are the ones it was signed for."""
+        self._static = bound
+
+    def rebind_static(self, bound: _StaticKeys, source: _StaticKeys, x: DenoiserInput) -> None:
+        """Replace ``bound``'s contents by ``source``'s (another batch's motif side, built by :meth:`bind_static`) **in place**, and sign it for the motif
+        tensors of ``x`` (the ones the forwards that read ``bound``'s memory are called with, e.g. a captured CUDA graph's inputs, which the caller has
+        overwritten with the new batch's already). ``bound`` and ``source`` must be :meth:`_StaticKeys.compatible` (``ValueError`` otherwise)."""
+        if not bound.compatible(source):
+            msg = "rebind_static: the motif sides differ in structure, shape, dtype or stride"
+            raise ValueError(msg)
+        bound.copy_from(source)
+        bound.sig = self._static_signature(x)
 
     def _build_static(self, x: DenoiserInput) -> _StaticKeys:
         cfg = self.cfg
