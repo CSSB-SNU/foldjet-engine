@@ -486,6 +486,8 @@ class TokenDiTProtenix(BackendModule):
         "anthropic": 2,
         "cuda:a100_sm80": 10,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; A100 only (sm_80 capability gate): the hoisted token pair bias, the shared conditioning's packed GEMMs, one stack of them per sampler step (token_cond_sm80: every block's tables in two GEMMs)
         "cuda:5090_sm120": 5,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); the token pair bias hoisted per (pair, weights, mask) at inference
+        "cuda:a5000_sm86": 1,  # RTX A5000 / A6000 inference graphs read the weight packs of the eager warm-up (no repacking kernels in a replay)
+        "cuda:a6000_sm86": 1,
         "triton:a100_sm80": 2,
         "triton:h100_sm90": 2,
         "cuda:h100_sm90": 7,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
@@ -682,6 +684,14 @@ class TokenDiTProtenix(BackendModule):
         return "a100", None
 
     def _forward_a100(self, single, cond, pair, mask, extra_pair_bias=None):
+        if _devcap(single.device) == (8, 6) and not _wants_grad(self, single, cond, pair):
+            # RTX A5000 / A6000 inference: the weight packs (the concatenated projections, the casts) of the eager warm-up serve a capture, as the portable
+            # kernels' cached TF32 forms do: no repacking kernels in a replayed graph (``_capture.static_weights``: inference graphs only)
+            with _capture.static_weights():
+                return self._forward_a100_packs(single, cond, pair, mask, extra_pair_bias)
+        return self._forward_a100_packs(single, cond, pair, mask, extra_pair_bias)
+
+    def _forward_a100_packs(self, single, cond, pair, mask, extra_pair_bias=None):
         from foldjet_engine.kernels.integrations import augattn_sm80
         from foldjet_engine.kernels.integrations import conditioned_transition_sm80 as ct_sm80
 

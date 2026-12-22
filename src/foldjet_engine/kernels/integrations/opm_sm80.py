@@ -155,7 +155,7 @@ def _leaves(module) -> list[torch.Tensor]:
     ] + ([] if module.to_left.bias is None else [module.to_left.bias, module.to_right.bias])
 
 
-def _kernel_leaves(leaves: list[torch.Tensor]) -> list[torch.Tensor]:
+def _kernel_leaves(leaves: list[torch.Tensor], infer: bool = False) -> list[torch.Tensor]:
     """LayerNorm weight / bias (fp32), Wl, Wr, Wo (bf16), the bias (its bf16 value in fp32), the projection biases when present (their bf16 values in fp32), contiguous. Cached while the parameters are unmodified (``_capture.param_forms``:
     an inference graph under ``static_weights`` and a training step's forward and backward cast them once instead of ~10 small kernels per call)."""
     lnw, lnb, wl, wr, wo, bo = leaves[:6]
@@ -173,7 +173,8 @@ def _kernel_leaves(leaves: list[torch.Tensor]) -> list[torch.Tensor]:
                 *(t.to(bf).float().contiguous() for t in leaves[6:]),
             )
 
-    return list(_capture.param_forms("opm_sm80", leaves, build))
+    # ``infer`` (the sm_86 inference forward): a capture reads the entry its eager warm-up made (the 6 cast kernels, ~10 us at L 128, leave the graph)
+    return list(_capture.param_forms("opm_sm80", leaves, build, capture_reads_eager=infer))
 
 
 def _norm(mask: torch.Tensor | None, depth: int, clamp: bool = True, training: bool = False) -> tuple[torch.Tensor | None, float]:
@@ -329,7 +330,7 @@ def inference(
     """residual + OuterProductMean(msa): prologue -> cuBLAS grouped outer product -> epilogue (no autograd, nothing saved). The pair divisor is
     max(n, dmin) + doff (``opm_train.divisor_params``)."""
     sm = _sm80()
-    lnw, lnb, wl, wr, wo, bo, *pb = _kernel_leaves(leaves)
+    lnw, lnb, wl, wr, wo, bo, *pb = _kernel_leaves(leaves, infer=_card.sm86())
     with torch.cuda.device(msa.device):
         m = msa[0]
         mk = _mask_u8(mask)

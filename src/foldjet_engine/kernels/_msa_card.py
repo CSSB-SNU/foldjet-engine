@@ -117,6 +117,10 @@ def prebuild_sm120(rows_opm: bool = True, rows_pwa: bool = True, rows_chai: bool
         from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90_generic import _lt
 
         loaders += [wide_sm80.ext, pwa_wide_sm80._glue_sm120, _lt, gemm_sm120.ext]
+        if arch == "sm86":  # the fused inference contraction + gate of the BIG width (sm_86 cards only)
+            from foldjet_engine.kernels.pair_weighted_averaging.cuda import wide_gate_sm86
+
+            loaders.append(wide_gate_sm86.ext)
     # the opt-in e4m3 routes (docs/fp8.md "RTX 5090": opm_fp8_sm120 / pwa_fp8_sm120): the sm_120a cast / ln_vt8 extension
     if arch == "sm120" and (rows_opm or rows_pwa or rows_wide):
         from foldjet_engine.kernels.integrations import msa_f8_sm120

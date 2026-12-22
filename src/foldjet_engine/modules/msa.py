@@ -211,8 +211,8 @@ class OuterProductMean(BackendModule, MasterWeights):
         "triton": 2,
         "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
         "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
-        "cuda:a5000_sm86": 1,  # the dense outer product and the backward products on cuBLAS (the A5000 / A6000 trail with the CUTLASS skip kernel and the 5090 tiles)
-        "cuda:a6000_sm86": 1,
+        "cuda:a5000_sm86": 2,  # the dense outer product and the backward products on cuBLAS (the A5000 / A6000 trail with the CUTLASS skip kernel and the 5090 tiles); inference reads the bf16 parameter forms cast once per parameter version; Chai-1 training: dx returned without a copy, one reduction of the LayerNorm partials, the fused out-projection gradients
+        "cuda:a6000_sm86": 2,
     }
 
     # ------------------------------------------------------------------------------------------------------------------ anthropic
@@ -637,6 +637,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         "cuda:h100_sm90": 7,  # B > 1 runs one sample at a time (the kernels take one MSA stack)
         "cuda:5090_sm120": 5,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
+        "cuda:a5000_sm86": 1,  # the BIG width (d_msa 256, d_pair 512) at N 128 inference: o = w . v and the gate pass in one kernel on the natural [v | g] projection (pwa_wide_sm80 / wide_gate_sm86)
+        "cuda:a6000_sm86": 1,
     }
 
     #: "cuda": the H100 kernels (kernels.integrations.pwa_train / pwa_wide); "triton": kernels.pair_weighted_averaging.triton (see the
