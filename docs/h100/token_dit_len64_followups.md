@@ -215,3 +215,65 @@ GEMMs of the token blocks make any 1-ulp change show up at that level.)
 **Whole command**: the 5 designs of two runs of the SAME setting differ from each other by 0.05-0.14 A rms per sample (L 192; up to 4 A rms for one sample at
 L 448: the 40-step sampler is chaotic over the TF32 token path), and one-row vs shipped differ by 0.04-0.13 A: the same size. Steady window (`window.py`,
 N_sample 50, 2 runs each): 100.0 % for both settings at L 192 and 448 (windows 1.0-2.4 s; job 101577; the 5-sample run-to-run job 101566).
+
+## 10. PXDesign step: nothing left to share on the conditioning side; what a replay still re-ran is hoisted (1.34-1.37x, round 6, `r6pxd`)
+
+**Question** (section 9's open hypothesis): the token DiT's conditioning-side projections (AdaLN / gate GEMMs, 27-30 % of the step) read `cond`, which is the
+same on every sample row -- run them on one row and broadcast. **Answer: they already are.** The engine's blocks take a conditioning with a stride-0 sample axis
+as ONE table (`token_inference`: `shared = cond.shape[0] == 1 or cond.stride(0) == 0`, `P = L` rows), and FoldJet's `_engine_forward` hands them the broadcast
+single (after the one-noise-row change of section 9, the single is one row). Graph-off op-level profile of the real command (job 101602, L 192, N_sample 5 = 10
+rows, `tools/design_measure/px_fp32_gemm_ops.py` with `GEMM_PAT=""`): the cond-derived GEMMs are `aten::addmm [3072] [192,384] x [384,3072]` 5.76 ms of 204.9 ms
+kernel time over 40 steps (2.8 %, 192 rows = one row), the cond LayerNorm rows `cond_rows_kernel` 0.75 %, `cond90_split` 1.1 %, the conditioning transitions
+(`mm [192,384]x[384,768]` ...) 1.6 % -- all on one row. Everything else in the token blocks (qkvg / out / squeeze GEMMs 9.1 / 4.5 / 7.1 %, SwiGLU 13.8 %, attention
+9.5 %, the row kernels) reads the per-sample activation `a`, so it cannot be shared. The "27-30 %" were the cuBLAS TF32 GEMMs of the per-sample activations, not
+cond-side. No engine change was needed (no `cond_rows=1` option: the stride-0 form exists); no kernel, no prebuild change.
+
+**What was found instead**: a replay-level kernel profile (`tools/design_measure/px_replay_kernels.py`: torch profiler around 5 replays of the captured step, job
+101609) shows the graph re-running, every replay, work that does not depend on the step:
+
+| per replay (L 192) | kernels | us | share |
+|---|---|---|---|
+| token weight pack `token_pack_vector` x16 | 16 | 292 | 5.1 % |
+| token pair bias `pair_bias_tc_k` x16 (L 448: 802 us, 7.7 %) | 16 | 258 | 4.5 % |
+| atom packs / `h_pair_bias` / atom pair LayerNorm / key-order int ops / fills / memcpys | ~100 | ~500 | ~9 % |
+| the atom encoder's `c_l` / `p_lm` (trunk single / pair LN, projections, 3-layer pair MLP, `index`, `mul`, `clamp_min`, copies) | ~17 launches | ~330 (eager: 0.3 ms/step) | ~6 % |
+
+1. **The capture ran without the engine's `static_weights()` / `static_inputs()`** (`_GraphedStep._capture` called `capture_graph` bare), so by the engine's capture
+   scoping (`kernels/_capture.py`: an entry made in a capture is recorded and re-run at every replay) every replay repacked all 16 + 8 blocks' weights and rebuilt the
+   trunk pair's bias. The weights and the trunk pair are fixed for the life of a step graph (a new sampler call re-captures), and a tensor made inside the step
+   (the conditioning) is never served from an eager entry (the engine keys it on the storage and drops entries whose input is gone). FoldJet now captures under
+   `static_weights()` + `static_inputs()` (FoldJet `core._GraphedStep._capture`, `FOLDJET_PX_STATIC=0` off).
+2. **The atom encoder's `c_l` and `p_lm` do not depend on the noisy coordinates or the noise level** (Algorithm 5: reference features + trunk single + trunk pair),
+   yet upstream's encoder rebuilt them at every step -- and because `p_lm` was a new tensor every step, the atom blocks' pair LayerNorm / bias and conditioning tables could not be
+   hoisted either. FoldJet's `_one_sample_encoder` now keeps them from the first step of a call (upstream's own encoder builds them there) and runs the rest of the encoder on
+   them (`FOLDJET_PX_ENCODER_ONCE=0` off). With the kept tensors persistent, point 1's hoists apply to the atom blocks too.
+
+**A/B** (real command, first sampler graph capture, three graphs of the SAME step captured and replayed alternating in the process: `tools/design_measure/px_hoist_ab.py`,
+11 alternations x 20 replays, 256 MiB L2 flush before every block, cold + 2nd dropped, median of 9 and min-max; merged `design` code, job 101724; before it job 101630/101645 gave
+the same):
+
+| L (tokens) | off (us / step) | hoist (static_*) | hoist/off | + encoder once (us) | enc/off | enc/hoist |
+|---|---|---|---|---|---|---|
+| 192 | 5908.7 (5900.1-5910.9) | 4961.2 (4955.7-4967.7) | **1.191** | 4302.1 (4295.4-4306.2) | **1.373** | 1.153 |
+| 320 | 8370.1 (8366.2-8386.7) | 7196.3 (7186.3-7207.7) | **1.163** | 6232.9 (6229.8-6249.2) | **1.343** | 1.155 |
+| 448 | 10410.7 (10397.5-10603.2) | 8980.5 (8970.3-9135.9) | **1.159** | 7804.5 (7792.4-7907.7) | **1.334** | 1.151 |
+
+(kernels per replay 554 -> 466 -> 327; kernel time 5725 -> 4827 -> 4174 us at L 192, 10416 -> 9000 -> 7781 at 448.)
+
+**Accuracy**: the hoists change no arithmetic (same kernels on the same values; `c_l` / `p_lm` bit-equal to the whole encoder, `tests/design/test_pxdesign.py`
+`test_the_encoders_trunk_terms_are_built_once_a_call`). The step output differs between variants by the step's own run-to-run floor (the same graph replayed twice on the same
+inputs differs by 1.8e-2 - 1.2e-1 A max, 2.3e-2 - 4.9e-2 typically: atomics in the aggregation / `scatter_add_` and split-K, amplified by the TF32 token path), checked at four
+noise levels (t scale 1.0 / 0.7 / 1.9 / 0.31, a stale hoisted cond table would show at the lowest one) and 4 inputs: every off-vs-hoist and off-vs-enc difference sits inside that floor,
+and each variant is 3-11e-4 relative rms from the eager step, as the shipped graph was. fp64 reference: the conditioning single of section 9 is untouched (1.7-1.9e-7).
+
+**Whole command, steady window** (`window.py`, N_sample 50, flags 0 = all hoists off / 1 = on, 2 runs each, job 101713): `wsteady` 100.0 % for 7 of 8 runs, 99.3 % for one off run
+(windows 0.8-2.4 s); command wall 7.0 / 6.6 s (off) vs 6.1 / 6.2 s (on) at L 192, 7.8 / 8.2 vs 7.2 / 7.1 s at L 448. Designs (N_sample 5, job 101717): new vs old differ by 0.06-1.4 A
+rms per sample at L 192 and 0.06-1.5 A (one sample 1.5 A) at L 448, the same size as two runs of the SAME setting (0.05-4.8 A: the 40-step sampler is chaotic over the TF32 token path, as in section 9).
+
+**Remaining groups** (replay, job 101633, after both changes; 4290 us at L 192 / 7895 us at L 448): per-sample engine kernels (token GEMMs 18.9 / 10.8 / 3.1 %, SwiGLU 16.5 %, attention 11.1 %, atom blocks
+`pre90_split` / `post90_fwd` / `h_attn` 16 %, row kernels ~8 %), none cond-shareable. Below the 3 % bar: the atom pair ATen LayerNorm 0.9 % (L 192) / 0.8 % (448) -- no kernel; `token_pack_vector`
+0 (hoisted); `direct_copy_kernel` 16 launches 1.9 % / 1.7 %; the cond-side `[192,384]x[384,3072]` GEMMs ~3 % at L 192 (a side stream could hide them: they do not read the activation; <= 3 %
+of the step, not done); the exact-fp32 FFMA GEMM of the encoder `linear_no_bias_q` 1.9 %.
+
+**Open / candidates**: the 5 stand-in rows of `PAD_WIDTH` = 10 at N_sample = 5 are computed by every per-sample kernel (half of the step at N = 5; kept for the "a sample's bits do not depend on N" rule);
+other samplers whose rows share conditioning: see FoldJet report (AlphaProtein-novo `apnovo` sampler, RFD4 flow).
