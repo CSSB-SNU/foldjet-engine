@@ -618,3 +618,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - (2026-12-23, o5frozen): `TriangleMultiplication` H100 single-direction D128 backward without weight-side results when no parameter requires grad
   (`kernels/trimul_inproj/cuda/h100_single.backward_frozen`, `*_nowg` B1 / B7 members); dx bit-equal, no judged case takes it: no `version` /
   `backend_versions` change.
+
+- (2026-12-23, o7triattn): `TriangleAttention` H100 up64 backward (6-row query groups with double-buffered Q/dO, fresh dbias slabs summed by one kernel,
+  backward reuses the forward's bf16 weight packs); input gradients bit-equal, parameter gradients differ in fp32 summation order only: no `version` /
+  `backend_versions` change (optional: bump `cuda:h100_sm90` if the judged odd64 train tokens should be re-measured).

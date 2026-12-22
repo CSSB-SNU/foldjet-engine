@@ -361,6 +361,7 @@ def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
             torch.empty(B, 4, L, _up().padded_cols(L) if _up().odd64(L) else L, **kw),
             torch.empty(B, L, L, 4, 32, **kw),
             torch.empty(B, L, 4, L, **f32),
+            *([torch.empty(512, 128, **kw), torch.empty(128, 128, **kw)] if _up().odd64(L) and _up().SHARE_PACK else []),
         ]
     from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90_generic import core_width
 

@@ -57,6 +57,7 @@ def prebuild(target, rows):
             yield h100_up64.front_tail
         if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90"):
             yield h100_up64.bwd
+            yield ft.partial(h100_up64.bwd, ("TB_RW=3",))  # the query side's 6-row groups (``h100_up64.q8_plan``)
         if needs(like="triangle_attention_generic_"):
             yield h100_sm90_generic._glue
             yield h100_sm90_generic._lt

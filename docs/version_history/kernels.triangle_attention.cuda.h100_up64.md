@@ -9,3 +9,12 @@
   the tail edits of the len64 training work, kept as separate files; the original .cu files are untouched, so no existing prebuild key
   changes). The native 64-key-step forward and key-side backward of that work measured 1.006-1.020x the tail-tile kernels at the module
   level (L 192 / 320 / 448 / 576): below the 1.05 bar, not kept.
+
+- (2026-12-23, o7triattn): the query-side backward (`triattn_bwd_q8_sm90`, `triattn_bwd_up_sm90.cu`) at the Mosaic step's L = 192 ran 96 CTAs of 132 SMs (12 (b, h,
+  tile) units x 8 slabs of 3 groups of 8 pair rows, 0.73 waves) at 14 % tensor-pipe utilisation. Groups of 6 rows (`TB_RW=3`, three rows a warpgroup; the Q / dO row
+  buffers doubled so the next group's rows load during the current group's last steps) with 11 slabs fill all 132 SMs with the same 3 groups (18 rows instead of 24
+  on the critical path); `q8_plan` picks (rows per group, slabs) by a microsecond cost model (waves x groups x rows x per-row cost + slab-sum cost, fitted to measured points) and falls back to the 8-row groups where they win. The
+  dbias slabs are written by their first group (TMA store: no zero fill of the slabs or of dbias) and summed by one kernel in slab order (`triattn_slab_sum_kernel`: no
+  torch reduction + add); the backward gets the forward's bf16 weight packs (w4, wo16: saved tensors) instead of packing again. Switches: `FJE_Q8_RW` (auto / 3 / 4),
+  `FJE_FRESH_DBIAS=0`, `FJE_UP64_SHARE_PACK=0`. The input gradient is bitwise the 8-row groups' (the dQ rows keep their order; the dbias slab sums differ in fp32
+  rounding only); an experiment (switch removed) running the multiples of 128 on these kernels measured 1.053x at L384 and 0.986-0.998x at L256 / L512: not kept.

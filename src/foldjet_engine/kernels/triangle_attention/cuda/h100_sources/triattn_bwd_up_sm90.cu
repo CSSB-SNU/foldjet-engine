@@ -356,20 +356,26 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
 // Per step the two warpgroups' 64 x 64 dbias partials are summed through shared memory (warpgroup 2 stages its tile, warpgroup 1 adds its
 // own to it in place) and ONE TMA reduce-add leaves per step: S / 8 partials per element instead of S / 4.  The sum order is fixed
 // (rows 4-7, then rows 0-3 added), the slabs as before: deterministic.
+#ifndef TB_RW
+#define TB_RW 4           // pair rows a consumer warpgroup owns (a task group = 2 TB_RW rows): 4 = the original 8-row group, 3 = 6 rows (finer tasks: the 12 / 16 (b, h, tile)
+                          // units of a short S fill the 132 SMs; the Q / dO buffers are doubled: the next group's rows load while this one computes)
+#endif
 namespace q8 {
-constexpr int BQ = 64, BK = 64, RW = 4, QR = 8, NS = 2;
+constexpr int BQ = 64, BK = 64, RW = TB_RW, QR = 2 * TB_RW, NS = 2;
+constexpr int QDB = TB_RW == 4 ? 1 : 2;                   // Q / dO buffers (rows of a group); 2: the next group's load overlaps this group's last steps
 constexpr int QT = BQ * D;                                // Q / dO row tile [64 q][32] (4 KiB), 64B swizzle
 constexpr int KT = BK * D;                                // K / V step tile [64 k][32] (4 KiB)
 constexpr int BT = BQ * BK;                               // bias step tile [64 q][64 k], 128B swizzle (8 KiB)
 constexpr int STG = BT * 2 + QR * 2 * KT * 2;             // bias | per row (K | V)
 constexpr int DBT = 64 * 64 * 4;                          // fp32 staging tile [2 halves][64 q][32 k] (16 KiB)
+constexpr int QDS = QR * 2 * QT * 2;                      // bytes of one Q / dO buffer
 constexpr int THREADS = 384;
-constexpr int SMEM = 1024 + QR * 2 * QT * 2 + NS * STG + DBT + 256;
+constexpr int SMEM = 1024 + QDB * QDS + NS * STG + DBT + 256;
 static_assert(SMEM <= 232448, "smem");
 }  // namespace q8
 
 __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
-    int N, int H, int S, int ntasks, int P, int sk, long slabrows, float scl, float scale,
+    int N, int H, int S, int ntasks, int P, int sk, int fresh, long slabrows, float scl, float scale,
     const __grid_constant__ CUtensorMap qmap,             // q / dO [B*N*S][H*32] bf16, box (32, 64), 64B swizzle
     const __grid_constant__ CUtensorMap dmap,
     const __grid_constant__ CUtensorMap kmap,             // k / v, box (32, 64), 64B swizzle
@@ -382,24 +388,25 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
   const int QTILES = S / BQ, KS = S / BK, NG = (N + QR - 1) / QR;
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
-  const uint32_t sQD = sa(smb), sS = sQD + QR * 2 * QT * 2, sDB = sS + NS * STG, bar0 = sDB + DBT;
-  auto sQ = [&](int r) { return sQD + r * 2 * QT * 2; };
-  auto sD = [&](int r) { return sQ(r) + QT * 2; };
+  const uint32_t sQD = sa(smb), sS = sQD + QDB * QDS, sDB = sS + NS * STG, bar0 = sDB + DBT;
+  auto sQ = [&](int r, int qb) { return sQD + qb * QDS + r * 2 * QT * 2; };
+  auto sD = [&](int r, int qb) { return sQ(r, qb) + QT * 2; };
   auto sBias = [&](int s) { return sS + s * STG; };
   auto sKr = [&](int s, int r) { return sS + s * STG + BT * 2 + r * 2 * KT * 2; };
   auto sVr = [&](int s, int r) { return sKr(s, r) + KT * 2; };
-  const uint32_t qf = bar0, qe = bar0 + 8;
-  auto sf = [&](int s) { return bar0 + 16 + 8 * s; };
-  auto se = [&](int s) { return bar0 + 16 + 8 * (NS + s); };                    // count 8
-  const uint32_t dbx = bar0 + 16 + 8 * 2 * NS;          // warpgroup 2's partial staged (count 4)
+  auto qf = [&](int b) { return bar0 + 16 * b; };
+  auto qe = [&](int b) { return bar0 + 16 * b + 8; };                           // count 8
+  auto sf = [&](int s) { return bar0 + 16 * QDB + 8 * s; };
+  auto se = [&](int s) { return bar0 + 16 * QDB + 8 * (NS + s); };              // count 8
+  const uint32_t dbx = bar0 + 16 * QDB + 8 * 2 * NS;    // warpgroup 2's partial staged (count 4)
   const uint32_t dbf = dbx + 8;                          // the sum is complete (count 4: warpgroup 1's warps)
   const uint32_t dbe = dbx + 16;                         // the reduce has read the buffer (count 1: the storer)
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sQD));
-    bar_init(bars, 1); bar_init(bars + 1, 8);
-    for (int k = 0; k < NS; ++k) { bar_init(bars + 2 + k, 1); bar_init(bars + 2 + NS + k, 8); }
-    bar_init(bars + 2 + 2 * NS, 4); bar_init(bars + 3 + 2 * NS, 4); bar_init(bars + 4 + 2 * NS, 1);
+    for (int b = 0; b < QDB; ++b) { bar_init(bars + 2 * b, 1); bar_init(bars + 2 * b + 1, 8); }
+    for (int k = 0; k < NS; ++k) { bar_init(bars + 2 * QDB + k, 1); bar_init(bars + 2 * QDB + NS + k, 8); }
+    bar_init(bars + 2 * QDB + 2 * NS, 4); bar_init(bars + 2 * QDB + 1 + 2 * NS, 4); bar_init(bars + 2 * QDB + 2 + 2 * NS, 1);
     bar_init_fence();
   }
   __syncthreads();
@@ -425,16 +432,22 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     reg_dealloc<40>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
-      int lt = 0, st = 0, ph = 0;
+      int lt = 0, st = 0, ph = 0, ql = 0;                  // lt: the group being fed; ql: the next group whose Q / dO has not been issued
+      auto loadq = [&](int t, int g) {                     // Q / dO rows of the group into buffer ql % QDB
+        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
+        const int qb = ql % QDB;
+        wait(qe(qb), ((ql / QDB) & 1) ^ 1);
+        expect_tx(qf(qb), QR * 2 * QT * 2);
+        for (int r = 0; r < QR; ++r) {
+          load_2d(&qmap, sQ(r, qb), qf(qb), h * D, row0(b, g * QR + r) + qt * BQ);
+          load_2d(&dmap, sD(r, qb), qf(qb), h * D, row0(b, g * QR + r) + qt * BQ);
+        }
+        ++ql;
+      };
+      if (nseg > 0) { int b, h, qt, g0, g1, p; decode(0, b, h, qt, g0, g1, p); if (g1 > g0) loadq(0, g0); }
       for (int t = 0; t < nseg; ++t) {
        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
        for (int g = g0; g < g1; ++g, ++lt) {
-        wait(qe, (lt & 1) ^ 1);
-        expect_tx(qf, QR * 2 * QT * 2);
-        for (int r = 0; r < QR; ++r) {
-          load_2d(&qmap, sQ(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
-          load_2d(&dmap, sD(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
-        }
         for (int j = 0; j < KS; ++j) {
           wait(se(st), ph ^ 1);
           expect_tx(sf(st), STG);
@@ -445,6 +458,8 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
           }
           if (++st == NS) { st = 0; ph ^= 1; }
         }
+        if (g + 1 < g1) loadq(t, g + 1);                  // the next group's Q / dO rows (with two buffers they load during this group's last steps)
+        else if (t + 1 < nseg) { int b2, h2, qt2, g02, g12, p2; decode(t + 1, b2, h2, qt2, g02, g12, p2); if (g12 > g02) loadq(t + 1, g02); }
        }
       }
     } else if (tid == 32) {                               // the storer: each step's summed dbias -> TMA reduce-adds
@@ -455,7 +470,10 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
         for (int j = 0; j < KS; ++j, ++u) {
           wait(dbf, u & 1);
           for (int half = 0; half < 2; ++half)
-            if (!(TB_ABL & 8)) reduce_add_2d(&dbmap, sDB + half * 64 * 128, j * BK + half * 32, (long)p * slabrows + (b * H + h) * S + qt * BQ);
+            if (!(TB_ABL & 8)) {                          // fresh (uninitialised slabs): the slab's first group stores, the later groups add (a slab belongs to one task)
+              if (fresh && g == g0) store_2d(&dbmap, sDB + half * 64 * 128, j * BK + half * 32, (long)p * slabrows + (b * H + h) * S + qt * BQ);
+              else reduce_add_2d(&dbmap, sDB + half * 64 * 128, j * BK + half * 32, (long)p * slabrows + (b * H + h) * S + qt * BQ);
+            }
           bulk_commit();
           bulk_wait_read<0>();
           arrive(dbe);
@@ -477,7 +495,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
   float rlive[RW];
   float s_[32], dp[32], db[32];
   uint32_t da[16];
-  int st = 0, ph = 0, mst = 0;
+  int st = 0, ph = 0, mst = 0, qb = 0;
   auto frag = [&](uint32_t tile, int ks, uint32_t (&a)[4]) { ldsm_x4(tile + qoff + (((2 * ks + lcol8) ^ ((lrow >> 1) & 3)) << 4), a); };
   auto G = [&](int r) {                                   // r: this warpgroup's row 0..3 (stage row 4 w + r)
     if (r == 0) wait(sf(st), ph);
@@ -492,7 +510,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
       s_[8 * i2 + 4] = a2.x; s_[8 * i2 + 5] = a2.y; s_[8 * i2 + 6] = a3.x; s_[8 * i2 + 7] = a3.y;
     }
     uint32_t qa[2][4], oa[2][4];
-    frag(sQ(rr), 0, qa[0]); frag(sQ(rr), 1, qa[1]); frag(sD(rr), 0, oa[0]); frag(sD(rr), 1, oa[1]);
+    frag(sQ(rr, qb), 0, qa[0]); frag(sQ(rr, qb), 1, qa[1]); frag(sD(rr, qb), 0, oa[0]); frag(sD(rr, qb), 1, oa[1]);
     wg_fence();
     mma_rs_n64<0>(s_, qa[0], desc_k64(sKr(st, rr)), 1u);
     mma_rs_n64<0>(s_, qa[1], desc_k64(sKr(st, rr) + 32), 1u);
@@ -562,7 +580,8 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     }
 #pragma unroll
     for (int i = 0; i < 32; ++i) db[i] = 0.f;
-    wait(qf, lt & 1);
+    qb = lt % QDB;
+    wait(qf(qb), (lt / QDB) & 1);
     G(0);
     wg_wait<0>();
     fence_regs(s_); fence_regs(dp);
@@ -600,7 +619,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     for (int r = 0; r < RW; ++r) fence_regs(dq[r]);
     release();
     __syncwarp();
-    if (lane == 0) arrive(qe);
+    if (lane == 0) arrive(qe(qb));
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       const int n = g * QR + RW * w + r;
@@ -631,6 +650,23 @@ CUtensorMap proj_map(const torch::Tensor& t, uint32_t rows_box, const char* what
   return make_map<2>(t.data_ptr(), {(uint64_t)(H * D), (uint64_t)(B * N * S)}, {(uint64_t)t.stride(2)}, {32, rows_box}, CU_TENSOR_MAP_SWIZZLE_64B, what);
 }
 }  // namespace
+
+// out[i] = sum_p slab[p][i] (p in order: deterministic), fp32, n4 float4 per slab
+__global__ void __launch_bounds__(256) triattn_slab_sum_kernel(const float4* __restrict__ slab, float4* __restrict__ out, int P, long n4) {
+  const long i = (long)blockIdx.x * 256 + threadIdx.x;
+  if (i >= n4) return;
+  float4 a = slab[i];
+  int p = 1;
+  for (; p + 3 < P; p += 4) {                              // four loads in flight, added in slab order
+    const float4 b0 = slab[(long)p * n4 + i], b1 = slab[(long)(p + 1) * n4 + i], b2 = slab[(long)(p + 2) * n4 + i], b3 = slab[(long)(p + 3) * n4 + i];
+    a.x += b0.x; a.y += b0.y; a.z += b0.z; a.w += b0.w;
+    a.x += b1.x; a.y += b1.y; a.z += b1.z; a.w += b1.w;
+    a.x += b2.x; a.y += b2.y; a.z += b2.z; a.w += b2.w;
+    a.x += b3.x; a.y += b3.y; a.z += b3.z; a.w += b3.w;
+  }
+  for (; p < P; ++p) { const float4 b = slab[(long)p * n4 + i]; a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w; }
+  out[i] = a;
+}
 
 // delta = rowsum(dout o out) fp32 [B, N, H, S]; dout / out [B, N, S, H, 32] bf16 (projection layout)
 torch::Tensor triattn_delta(torch::Tensor dout, torch::Tensor out) {
@@ -683,7 +719,7 @@ std::vector<torch::Tensor> triattn_bwd_kv(torch::Tensor q, torch::Tensor k, torc
 // dQ and dbias of the core (the row-split kernel: 64-query tiles, so any S % 64 == 0 has no tail): q, k, v, dout [B, N, S, H, 32] bf16;
 // sbias bf16 [B, H, S, Sp]; lse, delta fp32 [B, N, H, S]; dbias: a zeroed fp32 [B, H, S, S] the partials are added into -> dq
 torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor sbias, torch::Tensor dout, torch::Tensor lse,
-                            torch::Tensor delta, double scale, torch::Tensor dbias, c10::optional<torch::Tensor> dq_dst, int64_t slabs) {
+                            torch::Tensor delta, double scale, torch::Tensor dbias, c10::optional<torch::Tensor> dq_dst, int64_t slabs, bool fresh) {
   check_proj(q, q, "q"); check_proj(k, q, "k"); check_proj(v, q, "v"); check_proj(dout, q, "dout");
   const long B = q.size(0), N = q.size(1), S = q.size(2), H = q.size(3);
   TORCH_CHECK(S % 64 == 0, "S % 64 == 0");
@@ -702,12 +738,12 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   if (want <= 0 && getenv("TB_SLABS")) want = atol(getenv("TB_SLABS"));
   long P8 = 1;
   if (want > 0) P8 = std::min<long>(want, NG8);
-  else {   // the count (<= 8) whose chunks fill whole waves of the SMs best (as the 128-multiple kernel)
-    double best = -1;
-    for (long pc = 1; pc <= std::min<long>(8, NG8); ++pc) {
-      const long nt = tiles8 * pc, waves = (nt + sms - 1) / sms;
-      const double util = (double)nt / (double)(waves * sms);
-      if (util > best + 1e-9) { best = util; P8 = pc; }
+  else {   // the slab count (<= 16) with the shortest critical path: waves of the SMs x the groups of a task (x rows of a group), plus the reduce traffic (the model of h100_up64.q8_plan)
+    double best = 1e30;
+    for (long pc = 1; pc <= std::min<long>(16, NG8); ++pc) {
+      const long nt = tiles8 * pc, waves = (nt + sms - 1) / sms, groups = (NG8 + pc - 1) / pc;
+      const double cost = (double)(waves * groups * q8::QR) + 0.5 * (double)pc;
+      if (cost < best - 1e-9) { best = cost; P8 = pc; }
     }
   }
   const bool sk = want <= 0 && getenv("TB_SK") != nullptr && atoi(getenv("TB_SK")) != 0;   // stream-K partition (see the kernel)
@@ -721,24 +757,33 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     }
     grid8 = C;
   }
-  torch::Tensor slab8 = P8 > 1 ? torch::zeros({P8, B, H, S, S}, dbias.options()) : dbias;
+  fresh = fresh && !sk;                                    // stream-K slabs are added to from several CTAs: they need their zeros
+  torch::Tensor slab8 = P8 > 1 ? (fresh ? torch::empty({P8, B, H, S, S}, dbias.options()) : torch::zeros({P8, B, H, S, S}, dbias.options())) : dbias;
   CUtensorMap dbm8 = make_map<2>(slab8.data_ptr(), {(uint64_t)S, (uint64_t)(P8 * B * H * S)}, {(uint64_t)S}, {32, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "dbias",
                                  CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
   static bool attr8 = false;
   if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
   const long nt8 = sk ? tiles8 * NG8 : tiles8 * P8;
   triattn_bwd_q8_sm90<<<sk ? (int)grid8 : (int)std::min<long>(nt8, sms), q8::THREADS, q8::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)N, (int)H, (int)S, (int)nt8, (int)P8, sk ? 1 : 0, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
+      (int)N, (int)H, (int)S, (int)nt8, (int)P8, sk ? 1 : 0, fresh ? 1 : 0, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
       lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (P8 > 1) dbias.add_(slab8.sum(0));
+  if (P8 > 1) {
+    if (fresh) {                                           // dbias := the slabs' sum (overwritten: no zero fill, no add)
+      const long n4 = dbias.numel() / 4;
+      TORCH_CHECK(dbias.numel() % 4 == 0, "dbias elements % 4");
+      triattn_slab_sum_kernel<<<(int)((n4 + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+          reinterpret_cast<const float4*>(slab8.data_ptr<float>()), reinterpret_cast<float4*>(dbias.data_ptr<float>()), (int)P8, n4);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else dbias.add_(slab8.sum(0));
+  }
   return dq;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("triattn_bwd_q", &triattn_bwd_q, "sm90 triangle-attention backward, query side (len64): dq [B, N, S, H, 32] bf16; dbias partials added into a fp32 [B, H, S, S]",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("sbias"), py::arg("dout"), py::arg("lse"), py::arg("delta"), py::arg("scale"), py::arg("dbias"),
-        py::arg("dq_dst") = py::none(), py::arg("slabs") = 0);
+        py::arg("dq_dst") = py::none(), py::arg("slabs") = 0, py::arg("fresh") = false);
   m.def("triattn_delta", &triattn_delta, "rowsum(dout o out) fp32 [B, N, H, S]");
   m.def("triattn_bwd_kv", &triattn_bwd_kv, "sm90 triangle-attention backward, key side (len64): (dk, dv) [B, N, S, H, 32] bf16",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("sbias"), py::arg("dout"), py::arg("lse"), py::arg("delta"), py::arg("scale"),

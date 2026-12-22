@@ -28,6 +28,51 @@ from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import _SRC, _flag
 ENABLED = os.environ.get("FJE_UP64", "1") != "0"
 
 
+#: the pair rows a consumer warpgroup of the query-side backward owns: "auto" (the shorter critical path of ``q8_plan``), or 4 / 3 (``FJE_Q8_RW``: the A/B switch)
+Q8_RW = os.environ.get("FJE_Q8_RW", "auto")
+
+
+#: False (``FJE_FRESH_DBIAS=0``, or set before a graph is captured: the A/B switch): the dbias slabs are zero-filled, added to by every group and summed by
+#: torch (a fill, a reduction and an add launch); True: the slabs are written by their first group (TMA store), summed by one kernel into dbias
+FRESH_DBIAS = os.environ.get("FJE_FRESH_DBIAS", "1") != "0"
+
+
+#: False (``FJE_UP64_SHARE_PACK=0``, or set before a graph is captured: the A/B switch): the backward packs the parameters again
+SHARE_PACK = os.environ.get("FJE_UP64_SHARE_PACK", "1") != "0"
+
+
+#: > 0 (``FJE_Q8_SLABS``; experiments, with a fixed ``Q8_RW``): the number of dbias slabs
+Q8_SLABS = int(os.environ.get("FJE_Q8_SLABS", "0"))
+
+
+#: cost model of the query-side backward (microseconds; fitted to 60 measured (L, B, rows per group, slabs) points of the Mosaic / BoltzDesign1 shapes,
+#: 5 % rms): per row of a group  A + C_KS x key steps + C_MB x slab megabytes (+ C_RW4 with the 8-row groups: no doubled Q / dO buffers), and the slab
+#: sum kernel  S0 + S_MB x slab megabytes
+_A, _C_RW4, _C_KS, _C_MB, _S0, _S_MB = 1.1, 0.58, 0.29, 0.02, 0.5, 0.4
+
+
+def q8_plan(batch: int, rows: int, length: int, sms: int = 132) -> tuple[int, int]:
+    """(rw, slabs) of the query-side backward: a task is a 64-query tile of one (b, h) x ``slabs`` slabs of groups of ``2 rw`` pair rows; the persistent
+    grid runs ``waves`` rounds of tasks of ``groups`` groups each, so the time is about waves x groups x 2 rw rows, each row costing more with the key steps
+    and with the size of the slabs (their reduce-adds spill the L2 past ~16 MB), plus the slab sum.  rw 4 = the original 8-row group, rw 3 = 6-row groups
+    with doubled Q / dO buffers (finer: 12 (b, h, tile) units x 11 slabs fill 132 SMs at L = 192; cheaper per row)."""
+    tiles = batch * 4 * (length // 64)
+    if Q8_SLABS > 0 and Q8_RW != "auto":  # experiments: both fixed
+        return int(Q8_RW), min(Q8_SLABS, -(-rows // (2 * int(Q8_RW))))
+    best = None
+    for rw in (3, 4) if Q8_RW == "auto" else (int(Q8_RW),):
+        qr, ng = 2 * rw, -(-rows // (2 * rw))
+        for p in range(1, min(16, ng) + 1):
+            waves, groups = -(-tiles * p // sms), -(-ng // p)
+            mb = p * batch * 4 * length * length * 4 / 1e6
+            cost = waves * groups * qr * (_A + (_C_RW4 if rw == 4 else 0.0) + _C_KS * length / 64 + _C_MB * mb) + (
+                (_S0 + _S_MB * mb) if p > 1 else 0.0
+            )
+            if best is None or cost < best[0] - 1e-9:
+                best = (cost, rw, p)
+    return best[1], best[2]
+
+
 def odd64(length: int) -> bool:
     """A length served by the masked-tail kernels: a multiple of 64 that is not a multiple of 128."""
     return ENABLED and length > 0 and length % 64 == 0 and length % 128 != 0
@@ -84,7 +129,11 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     o, lse, _, _ = core_t64().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
     out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
-    return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
+    if not SHARE_PACK:
+        return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
+    # the backward reads the same bf16 packs (w4, wo16): it gets them instead of packing the parameters again (one launch less); a pack that is
+    # the parameter itself (the torch fallback of an already bf16 wo) is copied, since a saved tensor of a custom op is a fresh allocation
+    return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse, w4, wo16.clone() if wo16.data_ptr() == wo.data_ptr() else wo16)
 
 
 def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, wgrad=True):
@@ -92,21 +141,22 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     parameter gradients are not made (frozen weights): dpair first, then empty tensors."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
-    q, k, v, g, sbias, o, lse = saved
+    q, k, v, g, sbias, o, lse, *packs = saved
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
-    m, bw = front_tail(), bwd()
-    w4, _, wo16 = hs._pack_params(wq, wk, wv, wg, wb, wo)
+    rw, slabs = q8_plan(B, L, L, torch.cuda.get_device_properties(pair.device).multi_processor_count)
+    m, bw = front_tail(), bwd(() if rw == 4 else (f"TB_RW={rw}",))
+    w4, wo16 = packs if packs else hs._pack_params(wq, wk, wv, wg, wb, wo)[::2]
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
     drop = drop if drop is not None else empty.bfloat16()
-    dbias = torch.zeros(B, H, L, L, device=x.device, dtype=torch.float32)
+    dbias = (torch.empty if FRESH_DBIAS else torch.zeros)(B, H, L, L, device=x.device, dtype=torch.float32)
     dy = dy.contiguous().view(-1, C)
     do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
     dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
-    dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
+    dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, slabs=slabs, fresh=FRESH_DBIAS)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
     if not wgrad:

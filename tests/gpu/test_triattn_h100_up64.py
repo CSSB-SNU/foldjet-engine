@@ -98,3 +98,92 @@ def test_attention_pair_bias_trains_off_the_128_granule(L: int, dt: torch.dtype)
     assert _rel(y, y_ref) < tol
     for a, b in zip(gr, g_ref, strict=True):
         assert _rel(a, b) < tol
+
+
+@pytest.mark.parametrize("rw, fresh", [(3, True), (4, True), (3, False), (4, False)])
+@pytest.mark.parametrize("L, B, starting", [(192, 1, True), (192, 2, False), (320, 1, True), (448, 1, False)])
+def test_query_backward_row_groups_vs_float64(rw: int, fresh: bool, L: int, B: int, starting: bool) -> None:
+    """The query-side backward's task shapes (6-row groups with doubled Q / dO buffers or the original 8-row groups; dbias slabs written by
+    their first group or zero-filled) and the frozen-weights form (no parameter wants a gradient): input gradient (and, with parameters
+    wanting gradients, every parameter gradient) against float64, no worse than the padded path, bitwise reproducible."""
+    _needs_h100()
+    torch.manual_seed(0)
+    mk = lambda backend: _init(
+        TriangleAttention(128, 4, starting=starting, master_weights=True, backend=backend, p_drop=0.0).cuda().train()
+    )
+    c = mk("cuda")
+    torch.manual_seed(0)
+    ref = mk("pytorch").double()
+    g = torch.Generator(device="cuda").manual_seed(L + B)
+    x = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(B, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 29 :] = False
+    _, g_ref = _run(ref, x, mask, dy, torch.float64)
+    saved = (up.ENABLED, up.Q8_RW, up.FRESH_DBIAS)
+    try:
+        up.ENABLED = False
+        _, g_pad = _run(c, x, mask, dy, torch.bfloat16)
+        up.ENABLED, up.Q8_RW, up.FRESH_DBIAS = True, str(rw), fresh
+        _, gr = _run(c, x, mask, dy, torch.bfloat16)
+        _, gr2 = _run(c, x, mask, dy, torch.bfloat16)
+        for p in c.parameters():
+            p.requires_grad_(False)  # frozen weights: the input gradient alone (NOWG)
+        xi = x.detach().clone().requires_grad_(True)
+        with torch.autocast("cuda", torch.bfloat16):
+            c(xi, mask=mask).backward(dy)
+    finally:
+        up.ENABLED, up.Q8_RW, up.FRESH_DBIAS = saved
+    for a, b in zip(gr, gr2, strict=True):
+        assert torch.equal(a, b)  # the slab order is fixed: a run reproduces itself
+    for a, b, p in zip(gr, g_ref, g_pad, strict=True):
+        assert _rel(a, b) < 1.2e-2
+        assert _rel(a, b) <= 1.25 * _rel(p, b) + 1e-4
+    assert _rel(xi.grad, g_ref[0]) < 1.2e-2
+    assert _rel(xi.grad, gr[0]) < 2e-3  # the frozen form is the full backward's input gradient (up to the order of the dbias slabs)
+
+
+def test_query_backward_plan() -> None:
+    """``q8_plan``: 6-row groups where they shorten the critical path (L 192 at one sample: 11 slabs fill the 132 SMs), the 8-row groups elsewhere."""
+    saved = up.Q8_RW
+    try:
+        up.Q8_RW = "auto"
+        assert up.q8_plan(1, 192, 192) == (3, 11)
+        assert up.q8_plan(1, 192, 192, sms=108)[0] in (3, 4)
+        up.Q8_RW = "4"
+        assert up.q8_plan(1, 192, 192)[0] == 4
+        for rw in ("3", "4"):
+            up.Q8_RW = rw
+            for B in (1, 2, 8, 48):
+                for L in (64, 192, 320, 448):
+                    r, p = up.q8_plan(B, L, L)
+                    assert r == int(rw) and 1 <= p <= min(16, -(-L // (2 * r)))  # every slab owns at least one group
+    finally:
+        up.Q8_RW = saved
+
+
+@pytest.mark.parametrize("dt_master", [True, False])
+def test_backward_reads_the_forwards_packs(dt_master: bool) -> None:
+    """The backward takes the forward's bf16 weight packs (``h100_up64.SHARE_PACK``) instead of packing again: the same bits, with fp32 master or bf16 parameters."""
+    _needs_h100()
+    L = 192
+    torch.manual_seed(0)
+    c = _init(TriangleAttention(128, 4, starting=True, master_weights=dt_master, backend="cuda", p_drop=0.0).cuda().train())
+    if not dt_master:
+        c = c.bfloat16()
+    g = torch.Generator(device="cuda").manual_seed(5)
+    x = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, L, dtype=torch.bool, device="cuda")
+    mask[0, L - 17 :] = False
+    saved = up.SHARE_PACK
+    try:
+        out = {}
+        for share in (False, True):
+            up.SHARE_PACK = share
+            out[share] = _run(c, x, mask, dy, torch.bfloat16)
+    finally:
+        up.SHARE_PACK = saved
+    assert torch.equal(out[False][0], out[True][0])
+    for a, b in zip(out[False][1], out[True][1], strict=True):
+        assert torch.equal(a, b)

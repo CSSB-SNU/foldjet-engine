@@ -574,4 +574,26 @@ head backward 0.052 -> 0.034, weight gradients 0.045 -> 0.031, gate backward 0.0
 counted under another name in the two graphs and is left out here). The native 64-key-step forward / key-side backward of the len64 work was 1.006-1.020x these
 (module level): not kept.
 
+### Query-side backward at the design bucket (Mosaic step, L = 192; 2026-12-23)
+
+Census of the Mosaic step (175 tokens, bucket 192, 91 ms, graph replay): TriangleAttention 37 % (136 calls: query-side backward `triattn_bwd_q8_sm90` 8.9 %, forward core
+7.6 %, key-side backward 6.0 %, head backward 5.2 %, gate backward 3.8 %, front 3.4 %, tail 2.5 %). One call (starting node, B = 1, 260 us): q8 58 us, forward 45, kv 40, head 35, gate 27,
+front 24, tail 17, plumbing 11 (torch reduction of the dbias slabs 5, zero fills 4, add 2), two weight packs 4.
+
+ncu (`--set full`, per kernel; 1 CTA / SM, 384 threads, occupancy 18.75 % theoretical / 14 % achieved, setmaxnreg 232 consumer): `triattn_bwd_q8_sm90` grid 96 of 132 SMs (0.73 waves: 12 (b, h, tile)
+units x 8 slabs of 3 groups of 8 rows), tensor pipe 14.5 % of active cycles (2.4 % gmma issue), XU 19.8 %, ALU 23.7 %, FMA 15.4 %, issue slots 34.5 %, 0.47 eligible warps / scheduler;
+stalls: long-scoreboard 36 % of the samples (mbarrier waits on the Q / dO group load, the stage ring and the dbias hand-off between the two warpgroups), wait 18 %, selected 15 %. `triattn_bwd_kv_sm90`
+132 CTAs but 576 equal tasks = 4.36 waves (87 %), issue slots 46 %, 0.68 eligible warps. The row-wise kernels (front, tail, gate, head backward) walk 288 128-row tiles = 2.18 waves of 132 SMs (3 rounds: 73 %),
+DRAM 36-47 %. Nothing is shared between the two core backward kernels but the recomputed P / dP (the key side needs dK / dV over the queries, the query side dQ over the keys and dbias over the rows;
+one pass would need a third reduction axis on chip: dbias slabs of one row pair = 96 partials per element instead of 24-32) -- not built.
+
+Kept (module step L = 192 / 320: 1.12 / 1.07x; Mosaic step 1.052x, BoltzDesign1 step 1.049x, same-process alternating):
+* groups of 6 pair rows (three rows a warpgroup, `TB_RW=3`) instead of 8, with the Q / dO row buffers doubled (smem 224 KiB) so the next group's rows load while the current group runs: the
+  critical path is waves x groups x rows = 1 x 3 x 6 = 18 rows instead of 24 on 132 SMs (11 slabs x 12 units); `q8_plan` (h100_up64.py) picks rows and slabs by a microsecond cost model fitted to 60 measured (rows, slabs) points (waves x groups x rows x per-row cost + slab-sum cost; at most 3 % off the measured best on the swept shapes);
+* dbias slabs written by their first group (TMA store: no zero fill of the slabs and of dbias) and summed by one kernel in slab order; the torch reduction + add are gone;
+* the backward takes the forward's bf16 weight packs (w4, wo16 as saved tensors): one `tri_pack_k` launch less.
+Measured per call at L = 192: q8 58.0 -> 41.3 us, plumbing 10.6 -> 3.1 us (slab sum), pack 4.1 -> 2.2 us; module step 266.3 -> 233.9 us (1.138x same process).
+The dx of the changed routes is bitwise the old one's on the tested inputs; the dbias fp32 slab sums differ only in rounding.
+Not kept / measured: running the multiples of 128 on these kernels (experiment switch, removed: L384 1.053x, L256 0.998x, L512 0.986x); the key-side kernel of the up family is 13 % slower than the 128-multiple one there.
+
 `AttentionPairBias` trains at L % 128 != 0 through a differentiable pad / cut (engine `cuda:h100_sm90` 8) instead of being refused.
