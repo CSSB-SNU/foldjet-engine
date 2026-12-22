@@ -46,7 +46,9 @@ def _run(m, x, mask, dy, dt, extra=()):
 def test_triangle_attention_masked_tail_vs_float64(starting: bool, L: int) -> None:
     _needs_h100()
     torch.manual_seed(0)
-    mk = lambda backend: _init(TriangleAttention(128, 4, starting=starting, master_weights=True, backend=backend, p_drop=0.0).cuda().train())  # noqa: E731
+    mk = lambda backend: _init(
+        TriangleAttention(128, 4, starting=starting, master_weights=True, backend=backend, p_drop=0.0).cuda().train()
+    )
     c = mk("cuda")
     torch.manual_seed(0)
     ref = mk("pytorch").double()
@@ -74,11 +76,16 @@ def test_triangle_attention_masked_tail_vs_float64(starting: bool, L: int) -> No
 def test_attention_pair_bias_trains_off_the_128_granule(L: int, dt: torch.dtype) -> None:
     _needs_h100()
     torch.manual_seed(0)
-    mk = lambda backend: _init(AttentionPairBias(384, 128, 16, master_weights=True, backend=backend).cuda().train())  # noqa: E731
+    mk = lambda backend: _init(AttentionPairBias(384, 128, 16, master_weights=True, backend=backend).cuda().train())
     c = mk("cuda")
     torch.manual_seed(0)
     ref = mk("pytorch").double()
-    assert c._supports_cuda(torch.randn(1, L, 384, device="cuda", dtype=dt), torch.randn(1, L, L, 128, device="cuda", dtype=dt).requires_grad_(True)) is None
+    assert (
+        c._supports_cuda(
+            torch.randn(1, L, 384, device="cuda", dtype=dt), torch.randn(1, L, L, 128, device="cuda", dtype=dt).requires_grad_(True)
+        )
+        is None
+    )
     g = torch.Generator(device="cuda").manual_seed(L)
     s = torch.randn(1, L, 384, device="cuda", generator=g).to(dt)
     p = torch.randn(1, L, L, 128, device="cuda", generator=g).to(dt)

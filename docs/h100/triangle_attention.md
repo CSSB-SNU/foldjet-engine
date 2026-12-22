@@ -570,8 +570,8 @@ Module training step (fwd + bwd, p_drop 0.25, master weights, CUDA graph, same p
 | 576 | 4.128 | 2.876 | 1.44x |
 
 Per kernel at L = 192 (starting node, ms): core forward 0.060 -> 0.036, key-side backward 0.059 -> 0.039, query-side backward 0.090 -> 0.059,
-head backward 0.052 -> 0.034, weight gradients 0.045 -> 0.031, gate backward 0.042 -> 0.031, front 0.032 -> 0.024, tail 0.029 -> (0.041 incl.
-its own pass), plus 0.052 of pad / cut copies gone. The native 64-key-step forward / key-side backward of the len64 work was 1.006-1.020x these
+head backward 0.052 -> 0.034, weight gradients 0.045 -> 0.031, gate backward 0.042 -> 0.031, front 0.032 -> 0.024, plus 0.052 of pad / cut copies gone (the tail kernel is
+counted under another name in the two graphs and is left out here). The native 64-key-step forward / key-side backward of the len64 work was 1.006-1.020x these
 (module level): not kept.
 
 `AttentionPairBias` trains at L % 128 != 0 through a differentiable pad / cut (engine `cuda:h100_sm90` 8) instead of being refused.
