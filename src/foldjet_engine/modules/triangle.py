@@ -1605,7 +1605,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 10,
+        "cuda:h100_sm90": 11,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }
@@ -1823,7 +1823,7 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
         "anthropic": 3,
         "anthropic:a100_sm80": 4,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 4,
+        "cuda:h100_sm90": 5,
         "cuda:5090_sm120": 5,
         "cuda:b200_sm100": 78,
     }
@@ -2050,7 +2050,7 @@ class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
     projection_biases = True
     backends = ("pytorch", "cuda")
     # history: docs/version_history/modules.triangle.md
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 3}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 4}
 
     def _forward_pytorch(
         self,
