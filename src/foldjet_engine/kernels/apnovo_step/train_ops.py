@@ -71,6 +71,7 @@ class _Fold(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dweff, dbeff):
+        join_side()
         g, lb, ws, wb = ctx.saved_tensors
         return tuple(_ext().fold_bwd(g, lb, ws, wb, dweff.contiguous(), dbeff.contiguous()))
 
@@ -82,6 +83,51 @@ def fold_conditioning(g: Tensor, lb: Tensor, ws: Tensor, wb: Tensor, bs: Tensor)
 def folded(c: int, k: int) -> bool:
     """Whether the folded modulation serves a conditioning width ``k`` and a channel ``c`` (the kernels' tiling: ``2c`` a multiple of 128)."""
     return c % 64 == 0 and k % 4 == 0 and c <= 1024
+
+
+class _Side:
+    """The side stream of a device and the weight-gradient work in flight on it. The weight and bias gradients of a Dense (GEMM + column sum) run on the side
+    stream beside the input-gradient GEMM and the kernels between two Dense layers; ``wait`` makes the main stream wait for them. Called before the next
+    Dense backward starts a new group (lag one layer), by the backward functions that read weight gradients (:class:`_BlockPrep`, :class:`_ModBank`,
+    :class:`_Fold`), by :func:`optimizer_tail`, and as the end-of-backward callback (so any ``backward()`` returns with its gradients complete)."""
+
+    streams: dict[int, torch.cuda.Stream] = {}  # noqa: RUF012
+    event: torch.cuda.Event | None = None
+    main: torch.cuda.Stream | None = None
+    keep: list[Tensor] = []  # noqa: RUF012  # inputs / scratch the side stream still reads
+    queued = False
+
+    @classmethod
+    def stream(cls, device: torch.device) -> torch.cuda.Stream:
+        key = device.index if device.index is not None else torch.cuda.current_device()
+        if key not in cls.streams:
+            cls.streams[key] = torch.cuda.Stream(device=key)
+        return cls.streams[key]
+
+    @classmethod
+    def wait(cls) -> None:
+        if cls.event is not None:
+            (cls.main or torch.cuda.current_stream()).wait_event(cls.event)
+            cls.event = None
+            cls.keep = []
+
+    @classmethod
+    def callback(cls) -> None:
+        cls.wait()
+        cls.queued = False
+
+
+def join_side() -> None:
+    """Make the current stream wait for the weight-gradient work of the side stream (:class:`_Side`)."""
+    _Side.main = torch.cuda.current_stream()
+    _Side.wait()
+
+
+def _overlap() -> bool:
+    """The A/B switch ``overlap`` of ``model._TRAIN_FUSE``."""
+    from foldjet_engine.modules.apnovo.model import _TRAIN_FUSE
+
+    return _TRAIN_FUSE["overlap"]
 
 
 class _Dense(torch.autograd.Function):
@@ -101,12 +147,44 @@ class _Dense(torch.autograd.Function):
         dy2 = dy.reshape(-1, n)
         if not dy2.is_contiguous():
             dy2 = dy2.contiguous()
+        want_db = ctx.has_bias and ctx.needs_input_grad[2]
+        if _overlap() and ctx.needs_input_grad[0] and ctx.needs_input_grad[1] and (not want_db or n % 4 == 0):
+            return _Dense._overlapped(ctx, x, w, dy2, want_db)
         dx = dy2.mm(w.t()).view(x.shape) if ctx.needs_input_grad[0] else None
         dw = x.reshape(-1, x.shape[-1]).t().mm(dy2) if ctx.needs_input_grad[1] else None
         db = None
-        if ctx.has_bias and ctx.needs_input_grad[2]:
+        if want_db:
             db = _ext().colsum(dy2, 64 if dy2.shape[0] >= 1024 else 32) if n % 4 == 0 else dy2.sum(0)
         return dx, dw, db
+
+    @staticmethod
+    def _overlapped(ctx, x: Tensor, w: Tensor, dy2: Tensor, want_db: bool):
+        """The weight gradient (and the bias gradient) on the side stream while the main stream computes the input gradient and runs on; the group before
+        this one is joined first (:class:`_Side`)."""
+        n = dy2.shape[1]
+        x2 = x.reshape(-1, x.shape[-1])
+        dw = torch.empty(w.shape, device=w.device, dtype=w.dtype)
+        db = part = None
+        chunk = 64 if dy2.shape[0] >= 1024 else 32
+        if want_db:
+            db = torch.empty(n, device=w.device, dtype=w.dtype)
+            part = torch.empty((max(1, -(-dy2.shape[0] // chunk)), n), device=w.device, dtype=w.dtype)
+        cur = torch.cuda.current_stream()
+        _Side.main = cur
+        _Side.wait()  # the previous group (its inputs are released once this wait is enqueued)
+        side = _Side.stream(w.device)
+        side.wait_stream(cur)  # dy, x are ready
+        with torch.cuda.stream(side):
+            torch.mm(x2.t(), dy2, out=dw)
+            if want_db:
+                _ext().colsum(dy2, chunk, db, part, True)
+        _Side.event = torch.cuda.Event()
+        _Side.event.record(side)
+        _Side.keep = [x2, dy2, part]
+        if not _Side.queued:  # every backward() ends with its gradients complete
+            _Side.queued = True
+            torch.autograd.Variable._execution_engine.queue_callback(_Side.callback)  # noqa: SLF001
+        return dy2.mm(w.t()).view(x.shape), dw, db
 
 
 def dense(x: Tensor, w: Tensor, bias: Tensor | None) -> Tensor:
@@ -177,6 +255,7 @@ def optimizer_tail(
     """Global gradient norm, clipping, the AdamW update and the EMA update (``ema += ema_w * (param - ema)``) in one pass over the parameters; the
     gradients are clipped in registers, not rewritten. ``step`` is the step counter, already incremented, of a representative parameter. Returns the
     norm (0-d). fp32 contiguous CUDA tensors, the bias-corrected AdamW of ``torch.optim.AdamW`` (decoupled decay, no amsgrad)."""
+    join_side()  # the weight gradients of the side stream (normally joined already by the end-of-backward callback)
     out = _ext().opt_tail(params, grads, exp_avg, exp_avg_sq, ema, step, lr, ema_w, clip, betas[0], betas[1], eps, weight_decay)
     return out[0]
 
@@ -265,6 +344,7 @@ class _BlockPrep(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grads: Tensor):
+        join_side()
         cats, folds = ctx.plan
         params = ctx.saved_tensors
         ext = _ext()
@@ -378,6 +458,7 @@ class _ModBank(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grads: Tensor | None):
+        join_side()
         cond, weff, *params = ctx.saved_tensors
         bank = ctx.bank
         n = bank.n

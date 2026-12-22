@@ -128,8 +128,8 @@ __global__ void ada_bwd_k(const float* __restrict__ x, const float* __restrict__
 
 // column sums: block (32 x 8) = 32 float4 columns x 8 row groups; blockIdx.x a column tile (128 columns), blockIdx.y a row chunk of `chunk` rows.
 constexpr int kMaxTiles = 4096;
-__device__ unsigned g_count[kMaxTiles];
-__global__ void colsum_k(const float* __restrict__ dy, float* __restrict__ part, float* __restrict__ out, long rows, int n, int chunk, int nchunks) {
+__device__ unsigned g_count[2 * kMaxTiles];  // two counter sets: the side stream's column sums (overlapped weight gradients) never share counters with the main stream's
+__global__ void colsum_k(const float* __restrict__ dy, float* __restrict__ part, float* __restrict__ out, long rows, int n, int chunk, int nchunks, int cbase) {
   __shared__ float4 red[8][32];
   __shared__ bool last;
   const int tx = threadIdx.x, ty = threadIdx.y;
@@ -154,7 +154,7 @@ __global__ void colsum_k(const float* __restrict__ dy, float* __restrict__ part,
   __threadfence();
   __syncthreads();
   if (tx == 0 && ty == 0) {
-    const unsigned prev = atomicAdd(&g_count[blockIdx.x], 1u);
+    const unsigned prev = atomicAdd(&g_count[cbase + blockIdx.x], 1u);
     last = (prev == (unsigned)nchunks - 1);
   }
   __syncthreads();
@@ -174,7 +174,7 @@ __global__ void colsum_k(const float* __restrict__ dy, float* __restrict__ part,
       for (int k = 1; k < 8; ++k) { const float4 t = red[k][tx]; s.x += t.x; s.y += t.y; s.z += t.z; s.w += t.w; }
       reinterpret_cast<float4*>(out)[col4] = s;
     }
-    if (tx == 0 && ty == 0) g_count[blockIdx.x] = 0;
+    if (tx == 0 && ty == 0) g_count[cbase + blockIdx.x] = 0;
   }
 }
 
@@ -411,17 +411,18 @@ std::vector<at::Tensor> ada_bwd(at::Tensor x, at::Tensor s, at::Tensor st, at::T
   return {dx, ds};
 }
 
-// dy [R, N] fp32 contiguous, N % 4 == 0 -> [N]
-at::Tensor colsum(at::Tensor dy, int chunk) {
+// dy [R, N] fp32 contiguous, N % 4 == 0 -> [N]; out [N] and part [nchunks, N] may be given (allocated by the caller, e.g. on another stream)
+at::Tensor colsum(at::Tensor dy, int chunk, c10::optional<at::Tensor> out_, c10::optional<at::Tensor> part_, bool side) {
   check_rows(dy, "dy");
   const long rows = dy.size(0);
   const int n = dy.size(1);
   TORCH_CHECK(n % 4 == 0 && (n + 127) / 128 <= kMaxTiles, "N: a multiple of 4");
   const c10::cuda::CUDAGuard guard(dy.device());
   const int nchunks = (int)std::max<long>(1, (rows + chunk - 1) / chunk);
-  at::Tensor out = at::empty({n}, dy.options()), part = at::empty({nchunks, n}, dy.options());
+  at::Tensor out = out_ ? *out_ : at::empty({n}, dy.options()), part = part_ ? *part_ : at::empty({nchunks, n}, dy.options());
+  TORCH_CHECK(out.numel() == n && part.numel() >= (long)nchunks * n, "colsum: out [N], part [nchunks, N]");
   const dim3 grid((n / 4 + 31) / 32, nchunks), block(32, 8);
-  colsum_k<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(dy.data_ptr<float>(), part.data_ptr<float>(), out.data_ptr<float>(), rows, n, chunk, nchunks);
+  colsum_k<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(dy.data_ptr<float>(), part.data_ptr<float>(), out.data_ptr<float>(), rows, n, chunk, nchunks, side ? kMaxTiles : 0);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -1313,7 +1314,7 @@ std::vector<at::Tensor> ln_bwd(at::Tensor x, at::Tensor gm, at::Tensor st, at::T
   LN_DISPATCH(ln_bwd_k, grid, (const float4*)x.data_ptr<float>(), (const float4*)gm.data_ptr<float>(), (const float2*)st.data_ptr<float>(), (const float4*)dy.data_ptr<float>(),
               (float4*)dx.data_ptr<float>(), (float4*)part.data_ptr<float>(), rows, c4, 1.f / (float)x.size(1));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return {dx, colsum(part, 64)};
+  return {dx, colsum(part, 64, c10::nullopt, c10::nullopt, false)};
 }
 
 // ---- gated attention on the projection outputs, no split / cat copies --------------------------------------------------------------------------------
@@ -1369,7 +1370,7 @@ std::vector<at::Tensor> gattn_bwd(at::Tensor qsrc, at::Tensor ksrc, bool same, l
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ada_fwd", &ada_fwd, "y = sigmoid(sb[:, :C]) * LN(x) + sb[:, C:]; (y, stats)", py::arg("x"), py::arg("sb"), py::arg("beff") = py::none());
   m.def("ada_bwd", &ada_bwd, "adaptive LayerNorm backward (dx, dsb)", py::arg("x"), py::arg("sb"), py::arg("st"), py::arg("dy"), py::arg("beff") = py::none(), py::arg("dsb") = py::none());
-  m.def("colsum", &colsum, "sum over rows of [R, N] (rows per block: chunk)", py::arg("dy"), py::arg("chunk") = 32);
+  m.def("colsum", &colsum, "sum over rows of [R, N] (rows per block: chunk)", py::arg("dy"), py::arg("chunk") = 32, py::arg("out") = py::none(), py::arg("part") = py::none(), py::arg("side") = false);
   m.def("fold_fwd", &fold_fwd, "folded conditioning weights (Weff, beff)", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("bs"));
   m.def("fold_bwd", &fold_bwd, "gradients of the folded conditioning weights", py::arg("g"), py::arg("lb"), py::arg("ws"), py::arg("wb"), py::arg("dweff"), py::arg("dbeff"));
   m.def("opt_tail", &opt_tail, "grad norm + clip + AdamW + EMA in one pass; returns [norm, coef]");

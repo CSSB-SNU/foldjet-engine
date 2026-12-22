@@ -127,7 +127,7 @@ _TORCH_LN_GRAD = [True]
 #: shared and its affine folded into the projections; one forward + backward kernel for the modulation).
 #: ``qkvg`` the projections of one activation as one GEMM, ``attn`` the training attention kernels, ``gattn`` attention + gate straight on the projection outputs, ``prep``
 #: the weight preparation of a block (projection concatenation, folded conditioning weights, gradient scatter) in a few launches.
-_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True, "swiglu": True, "ln": True}
+_TRAIN_FUSE = {"dense": True, "ada": True, "qkvg": True, "attn": True, "gattn": True, "prep": True, "attn_tc": True, "bank": True, "swiglu": True, "ln": True, "overlap": True}
 #: Set around the no-grad first pass of a training step (self-conditioning): the training fusions serve it too (:func:`training_forward`).
 _TRAIN_FORWARD = [False]
 
