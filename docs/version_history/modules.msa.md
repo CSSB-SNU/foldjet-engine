@@ -151,6 +151,9 @@ Each entry: `- **N** (date): text`.
   `attn_dkv`, not allocated (two CTAs an SM where one fit before). Values unchanged -- adding a zeroed bias was exact -- and, measured,
   times unchanged too: the tile was a TMA load overlapping the K / V stream out of an L2-resident plane. Plus the same wiring reductions
   as `MSARowAttentionWithPairBias`.
+- **5** (2026-12-22, e-kaf3): a shallow MSA (<= 4 rows, a design run's two) takes the fused warp-per-(column, head) core
+  (`kernels/msa_attention/col_small.py`, `cuda/col_small.cu`; one launch each way for the module's two dozen tiny statements, the
+  backward recomputes the probabilities). Float64 accuracy at or below the `pytorch` backend (test_af2_shallow_msa); deeper MSAs unchanged.
 
 ## MSAColumnGlobalAttention
 
