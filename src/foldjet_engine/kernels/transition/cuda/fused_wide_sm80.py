@@ -1075,6 +1075,17 @@ SM86_WGRAD_CFG = (11, 11)
 #: the few-rows fp32 backward runs its two weight-gradient GEMMs (and their scalings) on side streams next to the d_xn GEMM -> ln_bwd chain
 #: (see ``_f32_bwd``)
 F32_WGRAD_STREAMS = True
+#: sm_86 few-rows fp32 training: the forward saves a | b (fp32) and h16, the backward does not recompute them (gate_f16_saved: the dh GEMM only) and the
+#: weight gradients read the saved fp16 tensors as they are (wgrad_scaled_nt), no transposing copies; every value is bit-identical to the recomputing path
+SM86_F32_SAVED = True
+#: tile configs of ``gate_f16_saved`` and of the two ``wgrad_scaled_nt`` GEMMs ([dWa; dWb], dWs)
+SM86_SAVED_GATE_CFG = 0
+SM86_SAVED_WGRAD_CFG = (0, 0)
+
+
+def _f32_saved(m: int, device: torch.device) -> bool:
+    """The saved-activation fp32 step (sm_86, few rows, rows a multiple of the weight GEMMs' K slice of 32)."""
+    return SM86_F32_SAVED and F32_WGRAD_STREAMS and is_sm86(device) and m <= F32_SMALL_ROWS and m % 32 == 0
 
 
 def f32_supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
@@ -1149,10 +1160,13 @@ def _f32_forms(
 
 def _f32_fwd_fake(x, gamma, beta, wab16, ws16, sc, eps, save):
     m, d = x.shape
+    saved = save and _f32_saved(m, x.device)
     return (
         torch.empty_like(x),
         torch.empty((m, d), dtype=torch.float16, device=x.device),
         torch.empty((m if save else 0, 2), dtype=torch.float32, device=x.device),
+        torch.empty((m if saved else 0, ws16.shape[1]), dtype=torch.float16, device=x.device),
+        torch.empty((m if saved else 0, 2 * ws16.shape[1]), dtype=torch.float32, device=x.device),
     )
 
 
@@ -1166,8 +1180,9 @@ def _f32_fwd(
     sc: torch.Tensor,
     eps: float,
     save: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """x fp32 [M, D] -> (x + transition(x) fp32, xn16, (mean, rstd) | [0, 2]); (mean, rstd) when ``save``."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """x fp32 [M, D] -> (x + transition(x) fp32, xn16, (mean, rstd) | [0, 2], h16 | [0, H], a | b fp32 | [0, 2H]); (mean, rstd) when ``save``, h16 and a | b
+    when ``save`` on the saved-activation step (``_f32_saved``)."""
     if _is_fake(x, wab16):
         return _f32_fwd_fake(x, gamma, beta, wab16, ws16, sc, eps, save)
     ext = _ext()
@@ -1175,11 +1190,14 @@ def _f32_fwd(
     hid = ws16.shape[1]
     dual, res, splits = _f32_tiles(m, d, hid, small_smem(x.device))
     xn16, stats = ext.ln_fwd_f32(x, gamma, beta, sc, float(eps), bool(save))
+    if save and _f32_saved(m, x.device):
+        h16, ab = f32_sm86._ext().dual_swiglu_f16_save(xn16, wab16[:hid], wab16[hid:], sc)
+        return ext.gemm_res_f32(h16, ws16, x, sc, res, splits), xn16, stats, h16, ab
     h16 = ext.dual_swiglu_f16(xn16, wab16[:hid], wab16[hid:], sc, dual)
-    return ext.gemm_res_f32(h16, ws16, x, sc, res, splits), xn16, stats
+    return ext.gemm_res_f32(h16, ws16, x, sc, res, splits), xn16, stats, x.new_empty((0, hid), dtype=torch.float16), x.new_empty((0, 2 * hid))
 
 
-def _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, gdt):
+def _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, h16s, ab, gdt):
     d, h = x.shape[1], wst16.shape[0]
     return (
         torch.empty_like(x),
@@ -1200,19 +1218,27 @@ def _f32_bwd(
     wab16: torch.Tensor,
     wst16: torch.Tensor,
     sc: torch.Tensor,
+    h16s: torch.Tensor,
+    ab: torch.Tensor,
     gdt: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """(dx, dgamma, dbeta in ``gdt``, [dWa; dWb] fp32, dWs fp32) from the forward's saves and the step's forms."""
+    """(dx, dgamma, dbeta in ``gdt``, [dWa; dWb] fp32, dWs fp32) from the forward's saves and the step's forms (``h16s`` / ``ab``: the saved-activation
+    step's h16 and a | b, [0, ..] otherwise)."""
     if _is_fake(dy, x):
-        return _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, gdt)
+        return _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, h16s, ab, gdt)
     ext = _ext()
     m, d = x.shape
     hid = wst16.shape[0]
     dual, _, _ = _f32_tiles(m, d, hid)
     dy16, bs = ext.dy_f16(dy, sc)
-    dab, h16 = ext.gate_f16(
-        xn16, wab16[:hid], wab16[hid:], dy16, wst16, sc, bs, 2 if dual != 12 else 12
-    )  # [dA | dB] / s_dab [M, 2H], h / s_h [M, H]
+    saved = ab.numel() != 0
+    if saved:  # the dh GEMM only: a | b and h16 are the forward's
+        e86 = f32_sm86._ext()
+        dab, h16 = e86.gate_f16_saved(dy16, wst16, ab, sc, bs, SM86_SAVED_GATE_CFG), h16s
+    else:
+        dab, h16 = ext.gate_f16(
+            xn16, wab16[:hid], wab16[hid:], dy16, wst16, sc, bs, 2 if dual != 12 else 12
+        )  # [dA | dB] / s_dab [M, 2H], h / s_h [M, H]
     if F32_WGRAD_STREAMS and m <= F32_SMALL_ROWS:
         # few rows: three short chains the SMs hold at once (64 .. 108 CTAs of the GEMMs): dWs = dy16^T h16 and its scaling, [dWa; dWb] =
         # dab16^T xn16 and its scaling,
@@ -1222,7 +1248,15 @@ def _f32_bwd(
         sa, sb = _weight_stream(x.device), _weight_stream2(x.device)
         ready = torch.cuda.Event()
         ready.record(main)
-        if is_sm86(x.device) and m % 32 == 0:
+        if saved:
+            # sm_86 saved-activation step: the weight gradients as the hand GEMM with the scale in its epilogue, reading the saves as they are
+            with torch.cuda.stream(sa):
+                sa.wait_event(ready)
+                dwab = e86.wgrad_scaled_nt(dab, xn16, bs, 1, SM86_SAVED_WGRAD_CFG[0])  # [2H, D] = [dWa; dWb]
+            with torch.cuda.stream(sb):
+                sb.wait_event(ready)
+                dws = e86.wgrad_scaled_nt(dy16, h16, bs, 0, SM86_SAVED_WGRAD_CFG[1])  # [D, H]
+        elif is_sm86(x.device) and m % 32 == 0:
             # sm_86: the weight gradients as the hand GEMM with the scale in its epilogue (operands as [rows, K = M] fp16: small transposes of the saves)
             e86 = f32_sm86._ext()
             with torch.cuda.stream(sa):
@@ -1248,7 +1282,7 @@ def _f32_bwd(
         for t in (dy16, h16, dab, xn16, bs):
             _record_stream(t, sa)
             _record_stream(t, sb)
-        return dx, dgam, dbeta, dwab, dws
+        return dx, dgam, dbeta, dwab, dws  # (a | b is read by the gate kernel on the main stream only)
     dws = _mm16(dy16.t(), h16)  # [D, H]
     dwab = _mm16(dab.t(), xn16)  # [2H, D] = [dWa; dWb]
     # d_xn, the LayerNorm backward; its finalize launch also applies the weight gradients' scales
@@ -1299,16 +1333,16 @@ class _F32TransitionSM80(torch.autograd.Function):
         ctx.param_dtypes = (gamma.dtype, beta.dtype, wa.dtype, wb.dtype, ws.dtype)
         gf, bf = gamma.float().contiguous(), beta.float().contiguous()
         wab16, ws16, wst16, sc = _f32_forms(gf, bf, wa, wb, ws, True)
-        out, xn16, stats = _f32_fwd(flat, gf, bf, wab16, ws16, sc, float(eps), True)
-        ctx.save_for_backward(flat, xn16, stats, gf, wab16, wst16, sc)
+        out, xn16, stats, h16s, ab = _f32_fwd(flat, gf, bf, wab16, ws16, sc, float(eps), True)
+        ctx.save_for_backward(flat, xn16, stats, gf, wab16, wst16, sc, h16s, ab)
         ctx.shape = shape
         return out.reshape(shape)
 
     @staticmethod
     def backward(ctx, dy):
-        flat, xn16, stats, gf, wab16, wst16, sc = ctx.saved_tensors
+        flat, xn16, stats, gf, wab16, wst16, sc, h16s, ab = ctx.saved_tensors
         gdt, bdt, adt, bwdt, sdt = ctx.param_dtypes
-        dx, dgam, dbeta, dwab, dws = _f32_bwd(dy.reshape(-1, dy.shape[-1]).contiguous(), flat, xn16, stats, gf, wab16, wst16, sc, gdt)
+        dx, dgam, dbeta, dwab, dws = _f32_bwd(dy.reshape(-1, dy.shape[-1]).contiguous(), flat, xn16, stats, gf, wab16, wst16, sc, h16s, ab, gdt)
         h = wst16.shape[0]
         return (dx.reshape(ctx.shape), dgam, dbeta.to(bdt), dwab[:h].to(adt), dwab[h:].to(bwdt), dws.to(sdt), None)
 
