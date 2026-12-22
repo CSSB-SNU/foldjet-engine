@@ -69,6 +69,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`SWA3DRoPEAttention`](#swa3dropeattention) | `pytorch`, `anthropic` | Sliding-window self-attention with 3D RoPE -- ESMFold2 Algorithm 8 (the attention of `AtomDiTMiniWorld`). |
 | [`SWAAtomTransformer`](#swaatomtransformer) | `pytorch`, `anthropic`, `cuda`, `triton` | Stack of `AtomDiTMiniWorld` blocks (ESMFold2 Algorithm 8; MiniWorld's atom transformer and the stack `InputFeatureEmbedder` holds). Each block is a canonical DiT adaLN-Zero block (Peebles & Xie, arXiv:2212.09748), not the AF3 conditioning (`sigmoid`-scale AdaLN + `bias=-2` output gate): ESMFold2 reverts the atom transformer to the original DiT block while keeping AF3's attention with pair bias only at the token level. `backend="anthropic"` sets every block's (their attention on ESMFold2's release band core). |
 | [`SwiGLUGate`](#swiglugate) | `pytorch`, `cuda` | The gate of the SwiGLU feed-forward: `forward(x [..., 2 * hidden])` -> `silu(x[..., :hidden]) * x[..., hidden:]` `[..., hidden]` (the projection `Linear(d, 2 * hidden)` before it and `Linear(hidden, d)` after it stay with the caller). |
+| [`TemplatePairInput`](#templatepairinput) | `pytorch`, `cuda` | `template_pair_input` as a module (no parameters): `forward(zi, zj, base, mask, bins, quat, table, w4, front, back)` -> the padded pair input. |
 | [`TokenDiT`](#tokendit) | — | `TokenDiT(model=..., *args, **kwargs)`: builds `TOKEN_DIT_MODELS[model](*args, **kwargs)` (the model's own class, not a wrapper: its state dict has the model class's keys). |
 | [`TokenDiTBoltz2`](#tokenditboltz2) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Boltz-2's token DiT block: `TokenDiTProtenix` with the up-gate transition `silu(W_a h) (W_b h) (W_u h)` (`transition.up`); the conditioning is 768 wide. |
 | [`TokenDiTChai1`](#tokenditchai1) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Chai-1's token DiT block: the parallel schedule, the identity AdaLN `(1 + W_s s) LN(a) + W_b s` in both parts (`attention.ada_ln_in`, `transition.ada_ln_in`), no gating query; the pair is 256 wide. `adaln_eps`: the epsilon of both AdaLNs' LayerNorm of `a` (Chai-1's release, its traced `layer_norm(x, None, None, 0.1)`: 0.1, the default). |
@@ -1663,6 +1664,17 @@ projection `Linear(d, 2 * hidden)` before it and `Linear(hidden, d)` after it st
 
 `"cuda"`: one launch (`kernels/esm3_trunk`); bf16 or fp32, no autograd. The reference rounds the silu to the activation dtype before the
 product, and so does the kernel.
+
+## TemplatePairInput
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+TemplatePairInput(d: int = 128, *, n_bins: int = 65, n_global: int = 10, backend: str = 'pytorch')
+forward(zi, zj, base, mask, bins, quat, table, w4, front: int = 0, back: int = 0)
+```
+
+`template_pair_input` as a module (no parameters): `forward(zi, zj, base, mask, bins, quat, table, w4, front, back)` -> the padded pair input.
 
 ## TokenDiT
 

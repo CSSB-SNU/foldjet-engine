@@ -117,6 +117,7 @@ RECIPES: dict[str, str] = {
     "rfd4": "foldjet_engine.kernels.rfd4_prebuild:prebuild",
     "stream_add": "foldjet_engine.kernels.stream_add.cuda:prebuild",
     "pair_prologue": "foldjet_engine.kernels.pair_prologue.cuda:prebuild",
+    "pair_input": "foldjet_engine.kernels.pair_input.cuda:prebuild",
     "apnovo_step": "foldjet_engine.kernels.apnovo_step:prebuild",
     "apnovo_train": "foldjet_engine.kernels.apnovo_step.train_ops:prebuild",
     "design_glue": "foldjet_engine.kernels.design_glue:prebuild",
