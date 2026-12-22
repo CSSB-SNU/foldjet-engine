@@ -64,7 +64,9 @@ def test_triton_inference_past_2_31_elements(outgoing: bool) -> None:
     # L = P * rt; the m-major LN_out view of the contraction is (L * L, width) and passes 2**31 elements: uni d_pair 64 / d_hidden 128
     # (protenix1's row) at L 4200 (2.26e9). Bidirectional (width 2 * d_hidden) is refused past the bound: d_pair 128 at L 3000 runs out of
     # 80 GB in training, as does d 384 at L 2400 unidirectional.
-    [(False, 14)],
+    # Needs ~80.3 GiB: an idle 80 GB H100 died at 59.3 GiB allocated asking for 16.8 GiB more (kernels/trimul_inproj/triton/back_fused.py), so it
+    # runs only on a larger card (skipped, with the numbers, where less than 82 GiB is free).
+    [pytest.param(False, 14, marks=pytest.mark.gpu_mem(82))],
 )
 def test_triton_training_past_2_31_elements(bidirectional: bool, rt: int) -> None:
     """Training past 2**31 elements of the widest m-major tensor: the output, the pair gradient (an
