@@ -99,3 +99,29 @@ def test_train_at_the_64_grid_equals_the_128_grid_padding(width, length, batch, 
             print(f"   grad {k}: new rms {e1[0]:.3e} max {e1[1]:.3e}; 128-grid padding rms {e0[0]:.3e} max {e0[1]:.3e}; scale {scale:.3e}")
             assert e1[0] <= 1.1 * e0[0] + 1e-3 * scale, k
             assert e1[1] <= 1.1 * e0[1] + 1e-3 * float(p.grad.abs().max()), k
+
+
+@pytest.mark.parametrize("width", [128, 64])
+def test_row_dropout_at_the_64_grid_equals_the_128_grid_padding(width):
+    """p_drop > 0 (not a design setting, but the same route): the caller's row-dropout draw reaches the 64-grid kernels as it reaches the
+    padded ones, so with the same generator state the outputs agree bit for bit."""
+    _needs_h100()
+    length = 192
+    keep = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    keep[:, length - 5 :] = False
+    module = TriangleMultiplication(d_pair=width, d_hidden=width, outgoing=True, p_drop=0.25, master_weights=True, backend="cuda").cuda()
+    module.train()
+    with torch.no_grad():
+        randomize(module, torch.Generator(device="cuda").manual_seed(1))
+    pair = torch.randn(1, length, length, width, device="cuda", dtype=torch.bfloat16) * 0.5
+    cot = torch.randn_like(pair) * 0.1
+    outs = []
+    for flag in (True, False):
+        torch.manual_seed(5)
+        outs.append(_run(module, pair, cot, keep, flag))
+    (r1, y1, dx1, g1), (r0, y0, dx0, g0) = outs
+    assert (r1, r0) == ("train", "train_padded")
+    assert torch.equal(y0, y1)
+    assert torch.equal(dx0, dx1)
+    for k in g0:
+        assert float((g0[k].double() - g1[k].double()).abs().max()) <= 1e-3 * float(g0[k].double().abs().max()), k

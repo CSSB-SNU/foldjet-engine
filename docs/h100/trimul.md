@@ -78,6 +78,25 @@ cotangent on every padded entry, so no input or parameter gradient sees one. The
 the real pair, zero-extended. The cost is that length's area (L 210 and L 215 both run L 256: 1.49x / 1.42x the pair area, and the
 contraction's own `L^3` term 1.81x / 1.69x).
 
+**Correction (2026-12-23, k2trimul): the native D64 / D128 one-direction kernels take every multiple of 64.** The 2026-12-14 refusal
+at D128 was the launcher's own `n % 128` check (`h100_single.Plan`), not a kernel limit: with that check at 64 (`n % 64 == 0`, `n >= 128`)
+every native kernel (K1 `width_k1`, save-K3, B1 `single_b1`, B7 `b7_joint`, the plane contractions; at D64 the `h100_uni_d64_b200gate`
+family) is exact at L 192 / 320 / 448 / 576 -- the configs are n-independent (`selection(n)` falls back to the L384 row), a tile is 64 tokens
+and never reads across a pair row at a multiple of 64. Outputs and the input gradient are bit-identical to the run padded to the 128 grid
+(`torch.equal`, partly masked pairs included); the parameter gradients sum over every token with another tile count (another fp32
+accumulation order) and sit as close to float64 as the padded run (`tests/gpu/test_trimul_granule64.py`: rms and max within 1.1x of the padded
+run's, printed per tensor). `trimul_h100.training_granule(module, pair)` is 64 for one-direction, hidden = width D64 / D128 (flags
+`D128_GRANULE_64` / `D64_GRANULE_64`, default on) and 128 everywhere else; `training_pad(L, granule)` pads an off-grid length to the 64 grid
+(L 170 -> 192, not 256; the pad / cut copies remain for those lengths only). Bidirectional D64 / D128 and hidden-twice calls keep the 128
+granule (not measured; no design model runs them: the one bidirectional design consumer, RFD4's psk TriMul, is off in this build and wide).
+`p_drop > 0` training (dropscale) is unaffected: `update_padded` passes the caller's draw, zero-extended, for any granule.
+
+Measured on an H100 (fwd + bwd of one module, one CUDA graph, alternating arms, 7 warm reps, spread <= 13 us): D128 L192 / 320 / 448 / 576
+405 -> 225 / 855 -> 493 / 1471 -> 879 / 2283 -> 1398 us (1.80 / 1.73 / 1.68 / 1.63x); D64 169 -> 95 / 335 -> 186 / 590 -> 321 / 915 -> 513 us
+(1.78 / 1.80 / 1.84 / 1.78x). The real captured Mosaic step (Boltz-2 trunk, 60-residue binder on PD-L1: 175 tokens, design bucket 64 = L 192,
+`FJE_TRIATTN_PAD=128`, same process, 7 warm reps): 212.3 -> 180.5 ms (1.176x, spread 0.1 ms); two separate processes of 150 steps each
+216.4-218.9 -> 185.9-186.0 ms; steady util (`window.py`, 100 ms smi) 99.99 / 100.0 %.
+
 ### AlphaFold 2's four bias vectors: the `_c1` kernels (D128 and D64, 2026-12-14)
 
 AlphaFold 2 carries a bias on every linear layer of the update: `projection/bias` and `gate/bias`, each `[2 * d_hidden]`, and
