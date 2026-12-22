@@ -415,18 +415,18 @@ class Block(nn.Module):
             normed
             and torch.is_grad_enabled()
             and act.requires_grad
-            and sa0.input_layer_norm._bank is not None  # noqa: SLF001
+            and sa0.input_layer_norm._bank is not None
             and _fused("resfuse", act)
         ):
             from foldjet_engine.kernels.apnovo_step import train_ops
 
             def step(x, ada, branch):
                 stash = train_ops.ResStash()
-                ada._stash = stash  # noqa: SLF001
+                ada._stash = stash
                 try:
                     out = branch()
                 finally:
-                    ada._stash = None  # noqa: SLF001
+                    ada._stash = None
                 return train_ops.add_stash(x, out, stash)
 
             act = step(act, sa0.input_layer_norm, lambda: sa0(act, qcond, qmask, pair_logits, normed=normed))

@@ -94,7 +94,7 @@ class _Side:
     streams: dict[int, torch.cuda.Stream] = {}  # noqa: RUF012
     event: torch.cuda.Event | None = None
     main: torch.cuda.Stream | None = None
-    keep: list[Tensor] = []  # noqa: RUF012  # inputs / scratch the side stream still reads
+    keep: list[Tensor] = []  # inputs / scratch the side stream still reads  # noqa: RUF012
     queued = False
 
     @classmethod
@@ -183,7 +183,7 @@ class _Dense(torch.autograd.Function):
         _Side.keep = [x2, dy2, part]
         if not _Side.queued:  # every backward() ends with its gradients complete
             _Side.queued = True
-            torch.autograd.Variable._execution_engine.queue_callback(_Side.callback)  # noqa: SLF001
+            torch.autograd.Variable._execution_engine.queue_callback(_Side.callback)
         return dy2.mm(w.t()).view(x.shape), dw, db
 
 
@@ -412,7 +412,7 @@ class ModBank:
 
 class _BankedAdaMod(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, sb: Tensor, bank: ModBank, idx: int, stash: "ResStash | None" = None):
+    def forward(ctx, x: Tensor, sb: Tensor, bank: ModBank, idx: int, stash: ResStash | None = None):
         beff = bank.beff[idx]  # type: ignore[index]
         y, st = _ext().ada_fwd(x, sb, beff)
         ctx.save_for_backward(x, sb, st)
@@ -432,7 +432,7 @@ class _BankedAdaMod(torch.autograd.Function):
         return dx, dsb, None, None, None
 
 
-def ada_mod_bank(x: Tensor, sb: Tensor, bank: ModBank, idx: int, stash: "ResStash | None" = None) -> Tensor:
+def ada_mod_bank(x: Tensor, sb: Tensor, bank: ModBank, idx: int, stash: ResStash | None = None) -> Tensor:
     """:func:`ada_mod` of the ``idx``-th modulation of a bank (``sb`` without its folded bias, which the kernels add; the gradient lands in the bank's buffer)."""
     c = x.shape[-1]
     return _BankedAdaMod.apply(x.reshape(-1, c), sb, bank, idx, stash).view(x.shape)
