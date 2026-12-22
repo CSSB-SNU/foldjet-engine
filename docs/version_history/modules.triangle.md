@@ -614,3 +614,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **75** (2026-11-18, S90 trimul-train part 5, training): one-direction b7g source groups by length (L384 21, L512 20, L768+ 22; L512 train step -2 %; the dW1 group partials regroup, bits of dW1 differ from 73 (deterministic, accuracy class unchanged))
 - **77** (2026-11-19, n1-trimul): see TriangleMultiplication (ctr cells at L256)
 - **78** (2026-11-18, n2-trimul, inference): see TriangleMultiplication
+
+- (2026-12-23, o5frozen): `TriangleMultiplication` H100 single-direction D128 backward without weight-side results when no parameter requires grad
+  (`kernels/trimul_inproj/cuda/h100_single.backward_frozen`, `*_nowg` B1 / B7 members); dx bit-equal, no judged case takes it: no `version` /
+  `backend_versions` change.

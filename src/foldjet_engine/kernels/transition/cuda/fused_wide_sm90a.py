@@ -33,6 +33,7 @@ from ..._compile import opaque
 from ._weights import transposed_contiguous
 from ..._nvcc import build_failed, ensure_cuda_home, gencodes, host_flags, load_extension
 
+from . import fused_sm90a as _fused_sm90a
 from .fused_sm90a import _cuda_prepare, _native_ext
 
 _dir = Path(__file__).parent / "wide"
@@ -407,16 +408,18 @@ def _bwd_launch_fake(
     fp32_dw=False,
     asaved=None,
     bsaved=None,
+    wgrad=True,
 ):
-    """Output structure only: (dx, dgamma, dbeta, dWa, dWb, dWs); the weight gradients are fp32 at D >= 256."""
+    """Output structure only: (dx, dgamma, dbeta, dWa, dWb, dWs); the weight gradients are fp32 at D >= 256 (empty when ``wgrad`` is False)."""
     wdt = torch.float32 if fp32_dw else wa.dtype
+    shape = (lambda w: w.shape) if wgrad else (lambda w: (0,))
     return (
         torch.empty_like(x),
         torch.empty_like(gamma),
         torch.empty_like(gamma),
-        torch.empty(wa.shape, dtype=wdt, device=wa.device),
-        torch.empty(wb.shape, dtype=wdt, device=wb.device),
-        torch.empty(ws.shape, dtype=wdt, device=ws.device),
+        torch.empty(shape(wa), dtype=wdt, device=wa.device),
+        torch.empty(shape(wb), dtype=wdt, device=wb.device),
+        torch.empty(shape(ws), dtype=wdt, device=ws.device),
     )
 
 
@@ -435,11 +438,13 @@ def _bwd_launch(
     fp32_dw: bool = False,
     asaved: torch.Tensor | None = None,
     bsaved: torch.Tensor | None = None,
+    wgrad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns (dx, dgamma, dbeta, dWa, dWb, dWs); ``dx`` already carries the residual branch. ``hsaved`` is the forward's
-    h [M, 4D] when it was kept (save_h) and a placeholder otherwise."""
+    """Returns (dx, dgam, dbeta, dWa, dWb, dWs); ``dx`` already carries the residual branch. ``hsaved`` is the forward's
+    h [M, 4D] when it was kept (save_h) and a placeholder otherwise. ``wgrad`` False (frozen weights: no parameter requires grad): the two
+    weight-gradient GEMMs and their cast do not run (D >= 128 chain; D 64 runs ``bwd_master`` whole) and dWa / dWb / dWs come back empty."""
     if _is_fake(dy, x):
-        return _bwd_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws, hsaved, fp32_dw)
+        return _bwd_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws, hsaved, fp32_dw, asaved, bsaved, wgrad)
     ext = _ext_for(x, asaved is not None, n=wa.shape[0] // x.shape[-1])
     d = x.shape[-1]
     if d == 64:
@@ -454,8 +459,9 @@ def _bwd_launch(
         hid, dab = ext.gate(xn, dy, _pack(wa, wb, 128), wst, not have_h)
     if have_h:
         hid = hsaved
-    dws = _mm_f32(dy.t(), hid)  # [D, H]
-    dwab = _mm_f32(dab.t(), xn)  # [2H, D]: dWa then dWb (dab holds dA | dB, unpacked)
+    if wgrad:
+        dws = _mm_f32(dy.t(), hid)  # [D, H]
+        dwab = _mm_f32(dab.t(), xn)  # [2H, D]: dWa then dWb (dab holds dA | dB, unpacked)
     del hid
     w_ab = _native_ext().pair_layout(wa, wb, 0, d == 256)
     if d == 256:
@@ -478,6 +484,8 @@ def _bwd_launch(
         )  # D768: 3 resident CTAs per SM (170 registers)
     # The opaque op forbids even disjoint output views of one storage. Copy/cast
     # all three leaves together, producing the final parameter-gradient dtype.
+    if not wgrad:
+        return dx, dgam, dbeta, dx.new_empty(0), dx.new_empty(0), dx.new_empty(0)  # three tensors: an op may not return one tensor twice
     dwa, dwb, dws = _cast_cuda.cast([dwab[:h], dwab[h:], dws], [torch.float32 if fp32_dw else torch.bfloat16] * 3, force=True)
     return dx, dgam, dbeta, dwa, dwb, dws
 
@@ -528,6 +536,7 @@ class _WideTransitionSM90A(torch.autograd.Function):
     def backward(ctx, dy):
         flat, xn, rstd, c1, gf, wa, wb, ws, h, a, b, *_raw = ctx.saved_tensors
         gdt, bdt, adt, bwdt, sdt = ctx.param_dtypes
+        wgrad = not (_fused_sm90a.FROZEN_BWD and not any(ctx.needs_input_grad[1:6]) and flat.shape[-1] != 64)  # frozen weights: dx alone
         dx, dgam, dbeta, dwa, dwb, dws = _bwd_launch(
             dy.reshape(-1, dy.shape[-1]).contiguous(),
             flat,
@@ -542,7 +551,10 @@ class _WideTransitionSM90A(torch.autograd.Function):
             adt == torch.float32,
             a,
             b,
+            wgrad,
         )
+        if not wgrad:
+            return dx.reshape(ctx.shape), None, None, None, None, None, None
         if any(dw.dtype != dt for dw, dt in zip((dwa, dwb, dws), (adt, bwdt, sdt))):
             dwa, dwb, dws = _cast_cuda.cast(
                 [dwa, dwb, dws], [torch.float32 if dt == torch.float32 else torch.bfloat16 for dt in (adt, bwdt, sdt)]

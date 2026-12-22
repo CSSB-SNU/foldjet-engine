@@ -762,13 +762,13 @@ def inference_into(
     _run_forward(leaves, mask, ds, direction, False, out)
 
 
-def _backward_fake(leaves, mask, ds, direction, saved, dy, master_mask, into, into_mask, add_mask):
+def _backward_fake(leaves, mask, ds, direction, saved, dy, master_mask, into, into_mask, add_mask, wgrad=True):
     """[dx, one gradient per leaf after x]: fp32 where the master_mask bit is set, bf16 otherwise; an into_mask leaf: an empty
-    placeholder (its gradient went into its tensor of ``into``, added where add_mask has the bit)."""
+    placeholder (its gradient went into its tensor of ``into``, added where add_mask has the bit); ``wgrad`` False: every one is empty."""
     return [
         torch.empty_like(leaves[0]),
         *(
-            leaves[0].new_empty(0, dtype=torch.float32) if into_mask & (1 << i)
+            leaves[0].new_empty(0, dtype=torch.float32) if into_mask & (1 << i) or not wgrad
             else torch.empty_like(w, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16)
             for i, w in enumerate(leaves[1:])
         ),
@@ -787,8 +787,11 @@ def backward(
     into: list[torch.Tensor],
     into_mask: int,
     add_mask: int,
+    wgrad: bool = True,
 ) -> list[torch.Tensor]:
-    """B200-style TriMul training backward on sm_90a: [dx, *leaf gradients]; see ``_backward_fake``."""
+    """B200-style TriMul training backward on sm_90a: [dx, *leaf gradients]; see ``_backward_fake``. ``wgrad`` False (no parameter requires
+    grad: a design run descends the pair only): the two weight-gradient GEMMs (dW of the front, dW of the output projection), the xn they read
+    and the gradient glue do not run; every leaf gradient is an empty placeholder."""
     from .b200_train import _contract_bwd
     from . import h100_b200style_gemm as G
 
@@ -864,7 +867,9 @@ def backward(
                 dt,
                 acc[4 * d :],
             )
-        if fused and rows:   # grads_out reads the GEMM output as it is
+        if not wgrad:
+            mwp, mwp_ld = None, 0
+        elif fused and rows:   # grads_out reads the GEMM output as it is
             mwp = KG.dwp_ext(dpr, tri, h, m)
             mwp_ld = mwp.shape[1]
         else:
@@ -872,7 +877,7 @@ def backward(
             mwp_ld = 0
         # glue (hidden != pair rows path): the dwp affine, the gradient unpacking and the dtype casts in grads_out; the K1 weight stream
         # and the dxn operand [w1; wg] packed together (no torch.cat)
-        dwp = None if rows else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
+        dwp = None if rows or not wgrad else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
         if rect:
             from ._h100_bmm_rect import contract_bwd as rect_contract_bwd
 
@@ -897,10 +902,10 @@ def backward(
         else:
             xn = x.new_empty((m, d))
             emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan, pad_geom=(brows, n) if unpad else None)
-        if not emitted:
+        if not emitted and wgrad:  # xn is read by the dW GEMM only
             assert not unpad
             E.ln_apply(x.view(m, d), xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, bi, xn)
-        dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True)
+        dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True) if wgrad else None
         dxn = G.mm(dcat, torch.cat((w1, wg)) if wcat is None else wcat, workspace, d, h, n, "dxn", m=m)
         dx = T.take_input_grad(x)
         if rows:
@@ -915,6 +920,8 @@ def backward(
             E.lnin_bwd(
                 dxn, x.view(m, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(m, d), acc[2 * d : 4 * d]
             )
+        if not wgrad:
+            return [dx, *(x.new_empty(0, dtype=torch.float32) for _ in leaves[1:])]
         if rows:
             return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask, mwp_ld)]
         packed = dw[: 2 * p].reshape(p // 32, 2, 32, d)
@@ -965,7 +972,10 @@ class _Training(torch.autograd.Function):
         vals = ctx.saved_tensors
         weights = ctx.params
         ctx.params = None
-        into, into_mask, add_mask = grad_slots(weights, ctx.master_mask)
+        from . import h100_single  # its FROZEN_BWD (``FJE_TRIMUL_FROZEN_BWD``) is the one switch of every TriMul frozen-weights backward
+
+        frozen = h100_single.FROZEN_BWD and not any(ctx.needs_input_grad[4:])  # a design run: only the pair descends, no weight gradient is made
+        into, into_mask, add_mask = ([], 0, 0) if frozen else grad_slots(weights, ctx.master_mask)
         grads = backward(
             list(vals[2:13]),
             vals[0],
@@ -977,7 +987,10 @@ class _Training(torch.autograd.Function):
             into,
             into_mask,
             add_mask,
+            not frozen,
         )
+        if frozen:
+            return (None, None, None, grads[0], *([None] * 10))
         # the leaf gradients: written / added into the parameters' .grad by the gradient kernel where they take it (_grad_into)
         return (
             None,

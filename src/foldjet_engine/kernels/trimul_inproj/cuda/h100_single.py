@@ -24,6 +24,9 @@ from foldjet_engine.kernels.trimul_inproj.cuda.h100_single_b7 import Plan as Fro
 #: False (``FJE_TRIMUL_FROZEN_BWD=0``, or set before a graph is captured: the A/B switch): a call in which no parameter requires grad runs the full
 #: backward (weight, LayerNorm-affine and bias gradients made and dropped) like any other
 FROZEN_BWD = os.environ.get("FJE_TRIMUL_FROZEN_BWD", "1") != "0"
+#: AlphaFold 2 (the biased members): opt-in (``FJE_TRIMUL_FROZEN_AF2=1``), off by default -- the BindCraft2 captured step gains 1.017x from it
+#: (below the 1.05x a change must give; docs/version_history/kernels.trimul_inproj.cuda.h100_single.md)
+FROZEN_AF2 = os.environ.get("FJE_TRIMUL_FROZEN_AF2", "0") == "1"
 
 
 @lru_cache(None)
@@ -474,7 +477,7 @@ class _TrainingAF2(torch.autograd.Function):
     def backward(ctx, dy):
         v = ctx.saved_tensors
         leaves = [v[0], *v[-6:], *v[7:17]]
-        if FROZEN_BWD and not any(ctx.needs_input_grad[3:19]):  # a design run: only the pair descends
+        if FROZEN_BWD and FROZEN_AF2 and not any(ctx.needs_input_grad[3:19]):  # a design run: only the pair descends
             (dx,) = backward_frozen(
                 leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.native, ctx.residual
             )

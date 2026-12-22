@@ -254,3 +254,6 @@ Each entry: `- **N** (date): text`. Entries recorded before the per-card keys ex
   (kernels/transition/triton/main.ROUND_X_IN_KERNEL_SM100), the TF32 weight forms cached by address (kernels/_tf32.tf32_cached by_address).
 - **22** (2026-11-17, round 3 part 9, inference): fp32 inference with K > 128: the LayerNorm stores xn on the TF32 grid
   (layernorm/triton TF32_OUT, the same bits), no launcher rounding pass (one launch fewer).
+
+- (2026-12-23, o5frozen): the D128 H100 backward without weight role when no parameter requires grad (`kernels/transition/cuda/fused_sm90a`
+  `_bwd_frozen_launch`, `DW_REPL=0`); dx bit-equal, no judged case takes it: no `version` / `backend_versions` change.
