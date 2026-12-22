@@ -190,8 +190,24 @@ def _index_ok(pair) -> bool:
     return pair.shape[0] * n * n < 2**31
 
 
-def _training_length(n) -> bool:
-    return n % TRAINING_GRANULE == 0 and TRAINING_GRANULE <= n <= MAX_TRAINING_LENGTH
+#: The native one-direction D128 training kernels (K1 / K3 save / B1 / B7 and the plane contractions) walk token-flat tiles of 64 and no
+#: tile reads across a pair row at a multiple of 64 (measured 2026-12-23, L192 / 320: outputs bit-identical to the 256 / 384 padded runs,
+#: parameter gradients equal to fp32 accumulation order), so a multiple of 64 runs at its own area instead of the next multiple of 128.
+#: False: every length takes the 128 granule.
+D128_GRANULE_64 = True
+
+
+def training_granule(module, pair) -> int:
+    """The token-axis granule the training kernels serve for this module and pair: 64 for the one-direction D128 native path, else
+    ``TRAINING_GRANULE``."""
+    if D128_GRANULE_64 and pair.shape[-1] == 128 and hasattr(module, "outgoing") and getattr(module, "d_hidden", 128) == 128:
+        return 64
+    return TRAINING_GRANULE
+
+
+def _training_length(n, granule=TRAINING_GRANULE) -> bool:
+    # the native kernels' floor is one 128 tile (``h100_single.Plan``: n >= 128), whatever the granule
+    return n % granule == 0 and TRAINING_GRANULE <= n <= MAX_TRAINING_LENGTH
 
 
 def _batch_ok(pair, inference=False) -> bool:
@@ -380,7 +396,7 @@ def _serves_one(module, pair: torch.Tensor) -> bool:
         or not _batch_ok(pair)
         or pair.shape[1] != pair.shape[2]
         or not (
-            _training_length(pair.shape[1])
+            _training_length(pair.shape[1], training_granule(module, pair))
             if _native_buckets_enabled(pair) or (pair.shape[-1] == 64 and _native_training_enabled())
             else pair.shape[1] in (384, 768)
         )
@@ -881,18 +897,18 @@ class _PaddedShape:
         return True
 
 
-def training_pad(length: int) -> int:
-    """The length a training call of ``length`` tokens runs at: the next multiple of ``TRAINING_GRANULE``.
+def training_pad(length: int, granule: int = TRAINING_GRANULE) -> int:
+    """The length a training call of ``length`` tokens runs at: the next multiple of ``granule`` (``training_granule``; at least one 128 tile).
 
     The granule is the kernels' flat-row tiling, not a safety margin: every training kernel walks the pair token-flat (rows
     ``(b, i, j)``) in tiles of 64 rows (the native D64 / D128 B1 / B2 / B7) or 128 (the B200-style port's output and backward tiles),
     a tile may not straddle a pair row, and the native D128 path picks its tiles from per-length buckets built for multiples of 128.
-    Both families refuse a shorter granule inside the launcher, measured (2026-12-14, the gate relaxed and every length tried): D128
-    raises "single H100 training requires BF16 D128 and a supported multiple of 128" at L 144 .. 240 -- 192 included, so not even a
-    multiple of 64 -- and D256 raises the port's "L a multiple of 128" at the same lengths. 128 is the floor at both widths; making an
-    arbitrary L cost its own area needs an asymmetric plane (``[B, L, Lp, D]``: pad only the key axis), which no kernel takes.
+    The D256 port refuses a shorter granule inside the launcher ("L a multiple of 128"; its odd lengths take the key-axis row-padded
+    form, ``update_rowpadded``). The one-direction D128 native path takes 64 (``training_granule``): the 2026-12-14 refusal was the
+    launcher's own ``n % 128`` check (``h100_single.Plan``), and with that check at 64 every kernel is exact at a multiple of 64
+    (2026-12-23: L192 / 320 bit-identical to the 256 / 384 padded runs).
     """
-    return -(-length // TRAINING_GRANULE) * TRAINING_GRANULE
+    return max(-(-length // granule) * granule, TRAINING_GRANULE)
 
 
 def training_pad_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
@@ -901,7 +917,7 @@ def training_pad_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> i
     if pair.ndim != 4 or pair.shape[1] != pair.shape[2]:
         return None
     length = pair.shape[1]
-    lp = training_pad(length)
+    lp = training_pad(length, training_granule(module, pair))
     if lp == length:
         return None
     view = _PaddedShape(pair, lp)

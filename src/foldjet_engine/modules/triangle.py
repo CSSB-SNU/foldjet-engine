@@ -1418,7 +1418,7 @@ def _trimul_cuda_forward(module, pair, mask, dropout_p, *, bidirectional: bool) 
     # residual into their epilogue
     scale = trimul_h100.dropout_scale(pair, dropout_p) if dropout_p and dropout_p > 0.0 and module.training else None
     if route == "train_padded":
-        lp = trimul_h100.training_pad(pair.shape[1])
+        lp = trimul_h100.training_pad(pair.shape[1], trimul_h100.training_granule(module, pair))
         return trimul_h100.update_padded(module, pair, mask, scale, lp, bidirectional=bidirectional)
     return trimul_h100.update(module, pair, mask, scale, bidirectional=bidirectional)
 
@@ -1874,7 +1874,7 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
             elif route == "infer":
                 outs.append(trimul_h100.update_inference(view, x, m, bidirectional=False))
             elif route == "train_padded":  # L not a multiple of the training granule: padded, masked and cut
-                lp = trimul_h100.training_pad(x.shape[1])
+                lp = trimul_h100.training_pad(x.shape[1], trimul_h100.training_granule(view, x))
                 outs.append(
                     trimul_h100.update_padded(view, x, m, None if drop is None else drop[b : b + 1], lp, bidirectional=False)
                 )
