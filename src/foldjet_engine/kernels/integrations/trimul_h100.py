@@ -195,12 +195,16 @@ def _index_ok(pair) -> bool:
 #: parameter gradients equal to fp32 accumulation order), so a multiple of 64 runs at its own area instead of the next multiple of 128.
 #: False: every length takes the 128 granule.
 D128_GRANULE_64 = True
+#: The same for the one-direction D64 native path (``h100_uni_d64_b200gate``, hidden = 64).
+D64_GRANULE_64 = True
 
 
 def training_granule(module, pair) -> int:
-    """The token-axis granule the training kernels serve for this module and pair: 64 for the one-direction D128 native path, else
-    ``TRAINING_GRANULE``."""
-    if D128_GRANULE_64 and pair.shape[-1] == 128 and hasattr(module, "outgoing") and getattr(module, "d_hidden", 128) == 128:
+    """The token-axis granule the training kernels serve for this module and pair: 64 for the one-direction D128 / D64 native paths
+    (hidden = width), else ``TRAINING_GRANULE``."""
+    width = pair.shape[-1]
+    flag = D128_GRANULE_64 if width == 128 else D64_GRANULE_64 if width == 64 else False
+    if flag and hasattr(module, "outgoing") and getattr(module, "d_hidden", width) == width:
         return 64
     return TRAINING_GRANULE
 

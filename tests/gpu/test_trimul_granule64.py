@@ -27,15 +27,15 @@ def _needs_h100():
 
 
 def _run(module, pair, cot, keep, granule64):
-    old = trimul_h100.D128_GRANULE_64
-    trimul_h100.D128_GRANULE_64 = granule64
+    old = (trimul_h100.D128_GRANULE_64, trimul_h100.D64_GRANULE_64)
+    trimul_h100.D128_GRANULE_64 = trimul_h100.D64_GRANULE_64 = granule64
     try:
         x = pair.clone().requires_grad_(True)
         route = _trimul_cuda_route(module, x, keep, 0.0, bidirectional=False)[0]
         y = module(x, keep)
         y.backward(cot)
     finally:
-        trimul_h100.D128_GRANULE_64 = old
+        trimul_h100.D128_GRANULE_64, trimul_h100.D64_GRANULE_64 = old
     grads = {n: p.grad.detach().clone() for n, p in module.named_parameters() if p.grad is not None}
     for p in module.parameters():
         p.grad = None
@@ -47,12 +47,13 @@ def _stats(a, ref):
     return float(d.pow(2).mean().sqrt()), float(d.abs().max())
 
 
+@pytest.mark.parametrize("width", [128, 64])
 @pytest.mark.parametrize(
     "length,batch,partial_mask,route",
     [(192, 1, False, "train"), (192, 1, True, "train"), (320, 1, True, "train"), (448, 1, False, "train"), (192, 2, True, "train"),
      (170, 1, True, "train_padded"), (215, 1, True, "train_padded")],
 )
-def test_d128_train_at_the_64_grid_equals_the_128_grid_padding(length, batch, partial_mask, route):
+def test_train_at_the_64_grid_equals_the_128_grid_padding(width, length, batch, partial_mask, route):
     _needs_h100()
     torch.manual_seed(0)
     keep = torch.ones(batch, length, dtype=torch.bool, device="cuda")
@@ -60,10 +61,10 @@ def test_d128_train_at_the_64_grid_equals_the_128_grid_padding(length, batch, pa
         keep[:, length - 7 :] = False
         keep[:, 3] = False
     for outgoing in (True, False):
-        module = TriangleMultiplication(d_pair=128, d_hidden=128, outgoing=outgoing, p_drop=0.0, master_weights=True, backend="cuda").cuda()
+        module = TriangleMultiplication(d_pair=width, d_hidden=width, outgoing=outgoing, p_drop=0.0, master_weights=True, backend="cuda").cuda()
         with torch.no_grad():
             randomize(module, torch.Generator(device="cuda").manual_seed(1))
-        pair = torch.randn(batch, length, length, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        pair = torch.randn(batch, length, length, width, device="cuda", dtype=torch.bfloat16) * 0.5
         cot = torch.randn_like(pair) * 0.1
 
         r_new, y1, dx1, g1 = _run(module, pair, cot, keep, True)
@@ -76,7 +77,7 @@ def test_d128_train_at_the_64_grid_equals_the_128_grid_padding(length, batch, pa
         assert torch.equal(y0, y1), _stats(y0, y1)
         assert torch.equal(dx0, dx1), _stats(dx0, dx1)
 
-        ref = TriangleMultiplication(128, d_hidden=128, outgoing=outgoing, p_drop=0.0, backend="pytorch").cuda().double()
+        ref = TriangleMultiplication(width, d_hidden=width, outgoing=outgoing, p_drop=0.0, backend="pytorch").cuda().double()
         with torch.no_grad():
             for n, p in ref.named_parameters():
                 p.copy_(module.get_parameter(n).double())
@@ -86,7 +87,7 @@ def test_d128_train_at_the_64_grid_equals_the_128_grid_padding(length, batch, pa
         rms_y, max_y = _stats(y1, y64.detach())
         rms_dx, max_dx = _stats(dx1, x64.grad)
         scale_y, scale_dx = float(y64.detach().pow(2).mean().sqrt()), float(x64.grad.pow(2).mean().sqrt())
-        print(f"L{length} B{batch} out={outgoing}: y rms {rms_y:.3e} max {max_y:.3e} (scale {scale_y:.3e}); dx rms {rms_dx:.3e} max {max_dx:.3e} (scale {scale_dx:.3e})")
+        print(f"D{width} L{length} B{batch} out={outgoing}: y rms {rms_y:.3e} max {max_y:.3e} (scale {scale_y:.3e}); dx rms {rms_dx:.3e} max {max_dx:.3e} (scale {scale_dx:.3e})")
         assert rms_y < 2e-2 * scale_y
         assert rms_dx < 5e-2 * scale_dx
         assert g0.keys() == g1.keys()
