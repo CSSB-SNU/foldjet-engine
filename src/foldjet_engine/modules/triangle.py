@@ -884,7 +884,8 @@ class TriangleAttentionAF2(_TriangleAttentionBase):
     """
 
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
-    backend_versions: ClassVar[dict[str, int]] = dict(_TriangleAttentionBase.backend_versions)
+    # 12 (cuda:h100_sm90): no parameter gradient is computed when no parameter requires grad (a design run descends the pair only)
+    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionBase.backend_versions, "cuda:h100_sm90": 12}
     update_only = True
 
     # AlphaFold 2's orientation: the ending node reads and biases the transposed pair (``transposed_bias`` True, the default).

@@ -165,9 +165,11 @@ def _fwd_launch(
     return out, xn, rstd, c1, (h if save else x.new_empty((1, 1)))
 
 
-def _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32=False, residual=True):
+def _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32=False, residual=True, wgrad=True):
     wdt = torch.float32 if dw_fp32 else w1.dtype
     f32 = dict(dtype=torch.float32, device=x.device)
+    if not wgrad:
+        return (torch.empty_like(x), *(x.new_empty(0) for _ in range(6)))
     return (
         torch.empty_like(x),
         torch.empty_like(gamma),
@@ -192,14 +194,22 @@ def _bwd_launch(
     w2: torch.Tensor,
     dw_fp32: bool = False,
     residual: bool = True,
+    wgrad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns (dx, dgamma, dbeta, dW1, db1, dW2, db2).  ``dx`` carries the residual branch when ``residual``; without it the forward
     returned the update alone, so ``dx`` is the LayerNorm backward's own term and the caller adds the cotangent on its side.  The
     matrix gradients come out of cuBLAS (fp32 accumulation, one rounding to the parameter dtype), the bias gradients out of the
-    fixed-order column sums."""
+    fixed-order column sums.  ``wgrad=False``: no parameter gradient is asked (a design run descends the input only): the second-stream
+    branch is not issued and every parameter gradient comes back empty."""
     if _is_fake(dy, x):
-        return _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32, residual)
+        return _bwd_launch_fake(dy, x, xn, rstd, c1, h, gamma, w1, w2, dw_fp32, residual, wgrad)
     ext = _ext()
+    if not wgrad:
+        dpre, _ = ext.gate_relu(dy, w2, h)
+        dxn = ext.dxn_gemm(dpre, w1)
+        del dpre
+        dx, _g, _b = ext.ln_bwd(dxn, x, dy, rstd, c1, gamma) if residual else ext.ln_bwd_update(dxn, x, rstd, c1, gamma)
+        return (dx, *(x.new_empty(0) for _ in range(6)))
     # (dy W2) * (h > 0) with the ReLU mask off the saved h, and db1's per-CTA column partials in the same epilogue: dpre is written
     # once and read once (by the dW1 GEMM), not three times.
     dpre, db1_part = ext.gate_relu(dy, w2, h)
@@ -254,7 +264,10 @@ class _AF2TransitionSM90A(torch.autograd.Function):
             kw2,
             w1dt is torch.float32 and flat.dtype is torch.bfloat16,
             ctx.residual,
+            any(ctx.needs_input_grad[1:7]),
         )
+        if not any(ctx.needs_input_grad[1:7]):
+            return (dx.reshape(ctx.shape), None, None, None, None, None, None, None, None)
         return (
             dx.reshape(ctx.shape),
             dgam.to(gdt),
