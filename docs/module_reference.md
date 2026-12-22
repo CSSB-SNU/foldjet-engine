@@ -53,6 +53,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`Pairformer`](#pairformer) | `pytorch`, `anthropic`, `cuda`, `triton` | The Pairformer stack: `config.n_block` `PairformerBlock` in sequence. |
 | [`PairformerBlock`](#pairformerblock) | `pytorch`, `anthropic`, `cuda`, `triton` | One Pairformer block: triangle multiplication outgoing / incoming (or one bidirectional update), triangle attention starting / ending, the pair transition; with `config.d_single` the single track after it. |
 | [`PairformerConfig`](#pairformerconfig) | — | Pairformer hyper-parameters (AF3 defaults). |
+| [`PairPrologueCast`](#pairprologuecast) | `pytorch`, `cuda` | `pair_prologue_cast` as a module (no parameters): `forward(chain, left, right, want_cast=True)` -> `(new, cast)`. |
 | [`ParallelResidual`](#parallelresidual) | `pytorch`, `cuda`, `triton` | `parallel_residual` as a module (no parameters): `forward(x, y0, y1=None, y2=None, y3=None)` -> `x + sum_i (y_i - x)` over the given branches. `d` (the channel width) and `branches` (the branch count) shape the measurement inputs only. |
 | [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass. |
 | [`ProteinMPNN`](#proteinmpnn) | `pytorch`, `triton`, `cuda` | ProteinMPNN preserving the frozen reference mathematics. |
@@ -844,7 +845,7 @@ does not have.
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
 
 ```python
-InvariantPointAttention(d_single: int = 384, d_pair: int = 128, *, n_head: int = 12, d_hidden: int = 16, d_value: int | None = None, n_point_qk: int = 4, n_point_v: int = 8, d_out: int | None = None, variant: str = 'multimer', backend: str = 'pytorch')
+InvariantPointAttention(d_single: int = 384, d_pair: int = 128, *, n_head: int = 12, d_hidden: int = 16, d_value: int | None = None, n_point_qk: int = 4, n_point_v: int = 8, d_out: int | None = None, variant: str = 'multimer', scalar_bias: bool = False, backend: str = 'pytorch')
 forward(single, pair, mask, rotations, translations)
 ```
 
@@ -883,6 +884,9 @@ d_out : int, optional
     Output width, AF2's ``num_channel``; ``None`` = ``d_single`` (384).
 variant : str
     ``"multimer"`` (the default, AlphaFold-Multimer v3) or ``"monomer"``: where AF2 puts the ``1 / sqrt(3)`` logit normalisation.
+scalar_bias : bool
+    A bias on the scalar query / key / value projections (AF2 has none; OpenFold-derived models such as Genie 3 do). The fused H100 path adds
+    them to the projection GEMM's output; the default (``False``) is the module as it was.
 backend : str
     See :class:`BackendModule`.
 ```
@@ -1359,6 +1363,17 @@ PairformerConfig(d_pair: int = 128, d_hidden_tri_multi: int = 128, d_hidden_tri_
 
 Pairformer hyper-parameters (AF3 defaults).
 
+## PairPrologueCast
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+PairPrologueCast(d: int = 128, *, backend: str = 'pytorch')
+forward(chain, left, right, want_cast: bool = True)
+```
+
+`pair_prologue_cast` as a module (no parameters): `forward(chain, left, right, want_cast=True)` -> `(new, cast)`.
+
 ## ParallelResidual
 
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
@@ -1543,7 +1558,7 @@ Backends: `pytorch`, `cuda`, `triton`. Version: 2.
 
 ```python
 SmoothLddtLoss(*, backend: str = 'pytorch')
-forward(x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor)
+forward(x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None)
 ```
 
 `mean_{augment a, batch b} (1 - smooth_lddt_ab)` of AlphaFold 3 Algorithm 27:
@@ -1554,13 +1569,16 @@ lddt_ab = sum_{pairs (i, j)} keep_ij * mean_t sigmoid(t - |d_pred_ij - d_gt_ij|)
 
 `keep` = both atoms resolved, `i != j` and `d_gt(i, j) < 30 A` for a nucleotide atom `i`, `15 A` otherwise. No parameters.
 
-`forward(x_pred, gt, is_nuc, mask)`:
+`forward(x_pred, gt, is_nuc, mask, weight=None)`:
 
 * `x_pred` `[A, B, N, 3]` -- predicted (denoised) atom coordinates of `A` augments of `B` structures; the loss is differentiable
   in it;
 * `gt` `[B, N, 3]` -- the ground-truth coordinates (one structure per batch entry, the same for every augment); data: it gets no
   gradient;
 * `is_nuc` / `mask` `[B, N]` bool -- nucleotide atoms (radius 30 A instead of 15 A) / resolved atoms.
+
+* `weight` (optional) `[A, B]` -- per-(augment, structure) weights: the loss is then `sum w (1 - lDDT) / max(sum w, 1)` (a masked-in sample set, e.g. the
+  noise levels above a threshold); data: it gets no gradient. Without it the plain mean.
 
 Returns the scalar loss in at least fp32 (fp32 for fp32 / bf16 `x_pred`, fp64 for fp64). Every backend computes in fp32.
 
