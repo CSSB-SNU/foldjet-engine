@@ -547,3 +547,31 @@ Changes (outputs change within rounding; `backend_versions["cuda:h100_sm90"]`: A
   The fp32 slab variant was removed (one implementation). `plan` counts the planes by length.
 - Tests: `tests/gpu/test_triattn_h100_d64_train.py`.
 Measured (graph replay, interleaved, same-cubin control base2 within 1 %; sustained / cool; step = forward + backward, live dropout): RF3 64x4x64 L384 / 512 / 768 / 1024: 2.70 -> 2.59, 5.47 -> 5.14, 15.9 -> 14.2, 35.2 -> 31.2 ms (sustained; cool -4 / -4.5 / -8 / -9 %); Chai-1 256x4x64 L384 / 512 / 768 / 1024: 3.08 -> 2.94, 6.17 -> 5.71, 17.5 -> 15.9, 38.5 -> 34.6 ms; Triton (same process) 3.28 / 6.30 / 16.4 / 34.7 ms (RF3), 4.47 / 8.35 / 21.3 / 43.6 ms (Chai-1): the loss to Triton is gone. Forward core alone (L256 / 512 / 1024): 0.82 / 0.74 / 0.63 of the mma.sync core. Tried, no gain: TA_POLY 4 / 8 on the bf16 32-channel forward core (1.33 / 1.29x slower, L1024 H4). Gradient error vs fp64 (RF3 L256, Chai-1 ending L256, AF3 512x8 L128): per tensor rms 2e-3 .. 8e-3, equal to the mma.sync path within 1e-4; two runs bitwise equal. L1536 training OOMs with three graphs resident (not measured alone).
+
+## Training at 64-multiples off the 128 granule: masked-tail kernels (design bucket 64, 2026-12-23)
+
+Design hallucination (Mosaic, BoltzDesign1, BindCraft, ef2inv) differentiates through the trunk at the design bucket of 64 tokens
+(L = 192 / 320 / 448 / 576), while real training stays at 128-token buckets. The fused d_pair = d_hidden = 128, 4-head training path
+(`integrations/triattn_h100_sm90.py`, `cuda:h100_sm90` 14, AF3 15) no longer pads such a pair to the next multiple of 128: `cuda/h100_up64.py`
+runs front / core / tail / backward on the pair as it is (`h100_sources/triattn_{front,t64,bwd}_up_sm90.cu`; the original sources are untouched).
+Tiles stay 128 wide; the last tile of a pair row holds 64 live rows, the rest reads the next row (TMA zero fill past the tensor) and is never
+stored; the core's out-of-range keys are masked by the bias, stored with rows of `Lp` columns (`-inf` past L; `sbias` is `[B, H, L, Lp]`); the
+dead 64-key half of the tail key tile is exponentiated as before (p = 0). Switch: `FJE_UP64=0` (or `h100_up64.ENABLED = False` before a capture) = the
+padded route. Not bit-identical to the padded route (the query-side backward is the stream-K kernel, its fp32 sums have another order);
+accuracy vs float64 equals it (`tests/gpu/test_triattn_h100_up64.py`).
+
+Module training step (fwd + bwd, p_drop 0.25, master weights, CUDA graph, same process alternating, 7 reps, cold + 2nd dropped; L2 not flushed):
+
+| L | padded (ms) | masked tail (ms) | speedup |
+|---|---|---|---|
+| 192 | 0.535 | 0.312 | 1.71x |
+| 320 | 1.286 | 0.778 | 1.65x |
+| 448 | 2.414 | 1.621 | 1.49x |
+| 576 | 4.128 | 2.876 | 1.44x |
+
+Per kernel at L = 192 (starting node, ms): core forward 0.060 -> 0.036, key-side backward 0.059 -> 0.039, query-side backward 0.090 -> 0.059,
+head backward 0.052 -> 0.034, weight gradients 0.045 -> 0.031, gate backward 0.042 -> 0.031, front 0.032 -> 0.024, tail 0.029 -> (0.041 incl.
+its own pass), plus 0.052 of pad / cut copies gone. The native 64-key-step forward / key-side backward of the len64 work was 1.006-1.020x these
+(module level): not kept.
+
+`AttentionPairBias` trains at L % 128 != 0 through a differentiable pad / cut (engine `cuda:h100_sm90` 8) instead of being refused.
