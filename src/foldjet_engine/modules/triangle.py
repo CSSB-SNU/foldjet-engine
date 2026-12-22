@@ -803,7 +803,7 @@ class TriangleAttention(_TriangleAttentionBase):
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 13,
+        "cuda:h100_sm90": 14,
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 77,
     }
@@ -936,7 +936,7 @@ class TriangleAttentionAF3(_TriangleAttentionBase):
         **_TriangleAttentionBase.backend_versions,
         "cuda:5090_sm120": 6,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 14,
+        "cuda:h100_sm90": 15,
     }
 
     transposed_bias = False
