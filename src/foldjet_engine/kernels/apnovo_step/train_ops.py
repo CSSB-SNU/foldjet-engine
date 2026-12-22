@@ -96,6 +96,7 @@ class _Side:
     main: torch.cuda.Stream | None = None
     keep: list[Tensor] = []  # inputs / scratch the side stream still reads  # noqa: RUF012
     queued = False
+    seen: set[int] = set()  # weights / biases whose gradient this backward already produced (a parameter used in more than one place)  # noqa: RUF012
 
     @classmethod
     def stream(cls, device: torch.device) -> torch.cuda.Stream:
@@ -115,6 +116,24 @@ class _Side:
     def callback(cls) -> None:
         cls.wait()
         cls.queued = False
+        cls.seen = set()
+
+    @classmethod
+    def arm(cls) -> None:
+        """Every backward() ends with its gradients complete (and the used-parameter record cleared)."""
+        if not cls.queued:
+            cls.queued = True
+            torch.autograd.Variable._execution_engine.queue_callback(cls.callback)
+
+    @classmethod
+    def first_use(cls, *keys: int | None) -> bool:
+        """Whether none of these parameters has produced a gradient in this backward yet (and mark them). A parameter used twice receives two gradients that
+        autograd adds on the main stream at once: the second must not be left in flight on the side stream."""
+        cls.arm()
+        keys = {k for k in keys if k is not None}
+        fresh = not (keys & cls.seen)
+        cls.seen |= keys
+        return fresh
 
 
 def join_side() -> None:
@@ -138,6 +157,7 @@ class _Dense(torch.autograd.Function):
     def forward(ctx, x: Tensor, w: Tensor, bias: Tensor | None):
         ctx.save_for_backward(x, w)
         ctx.has_bias = bias is not None
+        ctx.bias_key = bias.data_ptr() if bias is not None else None
         return torch.nn.functional.linear(x, w.t(), bias)
 
     @staticmethod
@@ -148,7 +168,10 @@ class _Dense(torch.autograd.Function):
         if not dy2.is_contiguous():
             dy2 = dy2.contiguous()
         want_db = ctx.has_bias and ctx.needs_input_grad[2]
-        if _overlap() and ctx.needs_input_grad[0] and ctx.needs_input_grad[1] and (not want_db or n % 4 == 0):
+        again = ctx.needs_input_grad[1] and not _Side.first_use(w.data_ptr(), ctx.bias_key if want_db else None)
+        if again:
+            join_side()  # a parameter used again: its first gradient (side stream) must be complete before the second is added to it; this one runs on this stream
+        elif _overlap() and ctx.needs_input_grad[0] and ctx.needs_input_grad[1] and (not want_db or n % 4 == 0):
             return _Dense._overlapped(ctx, x, w, dy2, want_db)
         dx = dy2.mm(w.t()).view(x.shape) if ctx.needs_input_grad[0] else None
         dw = x.reshape(-1, x.shape[-1]).t().mm(dy2) if ctx.needs_input_grad[1] else None
@@ -181,9 +204,7 @@ class _Dense(torch.autograd.Function):
         _Side.event = torch.cuda.Event()
         _Side.event.record(side)
         _Side.keep = [x2, dy2, part]
-        if not _Side.queued:  # every backward() ends with its gradients complete
-            _Side.queued = True
-            torch.autograd.Variable._execution_engine.queue_callback(_Side.callback)
+        _Side.arm()
         return dy2.mm(w.t()).view(x.shape), dw, db
 
 
@@ -403,6 +424,7 @@ class ModBank:
         self.n = n
         self.beff: Tensor | None = None
         self.dbuf: Tensor | None = None
+        self.used: set[int] = set()  # slots handed out by ada_mod_bank (a slot used twice cannot share one gradient buffer)
 
     def dsb(self, i: int, like: Tensor) -> Tensor:
         if self.dbuf is None:
@@ -432,9 +454,29 @@ class _BankedAdaMod(torch.autograd.Function):
         return dx, dsb, None, None, None
 
 
+class _TakeStash(torch.autograd.Function):
+    """Identity whose backward adds the residual gradient of a stash (for an adaptive LayerNorm that cannot add it inside its kernel)."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, stash: ResStash):
+        ctx.stash = stash
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, dx):
+        res, ctx.stash.g = ctx.stash.g, None
+        if res is None:
+            raise RuntimeError("residual gradient missing: the add of this adaptive LayerNorm input did not run its backward first")
+        return dx + res.view_as(dx), None
+
+
 def ada_mod_bank(x: Tensor, sb: Tensor, bank: ModBank, idx: int, stash: ResStash | None = None) -> Tensor:
     """:func:`ada_mod` of the ``idx``-th modulation of a bank (``sb`` without its folded bias, which the kernels add; the gradient lands in the bank's buffer)."""
     c = x.shape[-1]
+    if idx in bank.used:  # the same modulation read again (a shared layer): its gradients add up through autograd, not through the slot's buffer
+        xin = x if stash is None else _TakeStash.apply(x, stash)
+        return _AdaMod.apply(xin.reshape(-1, c), sb.reshape(-1, 2 * c) + bank.beff[idx]).view(x.shape)
+    bank.used.add(idx)
     return _BankedAdaMod.apply(x.reshape(-1, c), sb, bank, idx, stash).view(x.shape)
 
 

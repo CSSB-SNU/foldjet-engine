@@ -239,3 +239,69 @@ def test_pair_logits_kernels_match_the_torch_embedding(batch, length, keys):
         assert torch.equal(masked, a < -1e30), name
         assert _rms(a[~masked], b[~masked]) < 1e-2, (name, _rms(a[~masked], b[~masked]))
     assert torch.equal(got[6].float().expand_as(ref[6]), ref[6].float())
+
+
+def _prepared_model(blocks: int = 2):
+    from foldjet_engine.modules.apnovo import APNovoConfig, APNovoDenoiser
+
+    torch.manual_seed(0)
+    cfg = APNovoConfig(blocks=blocks, fourier_weight=tuple(torch.randn(256).tolist()), fourier_bias=tuple(torch.rand(256).tolist()))
+    model = APNovoDenoiser(cfg).cuda().eval().requires_grad_(False)
+    for p in model.parameters():
+        p.normal_(0, 0.05)
+    model.prepare(backend="cuda")
+    return model
+
+
+def _with_motif(x, other):
+    """``x`` with the unindexed-motif tensors of ``other`` copied into ``x``'s own memory (in place: what a captured graph's inputs get)."""
+    for name in ("unindexed_positions", "unindexed_atom_mask", "unindexed_aatype", "unindexed_aatype_mask", "unindexed_res_id", "unindexed_chain"):
+        getattr(x, name).copy_(getattr(other, name))
+    return x
+
+
+def test_rebind_static_in_place():
+    """``rebind_static`` makes an older motif side hold another batch's, **in the same memory**, and the forward then serves it: the output equals the one a
+    side bound to that batch gives, bit for bit, and the side's tensors keep their addresses (a captured graph reads them)."""
+    model = _prepared_model()
+    first, second = _input(2, 128, 8, "cuda"), _input(2, 128, 8, "cuda")
+    g = torch.Generator(device="cuda").manual_seed(11)
+    second.unindexed_positions = torch.randn(2, 8, second.unindexed_positions.shape[-2], 3, device="cuda", generator=g)
+    second.unindexed_aatype = torch.randint(0, 21, (2, 8), device="cuda", generator=g)
+    with torch.no_grad():
+        old = model.bind_static(first)
+        assert old is not None
+        addresses = [old.kv.data_ptr(), old.kl.data_ptr(), old.khat.data_ptr(), old.cb._base.data_ptr()]
+        new = model.bind_static(second)  # the slot now holds the second batch's side
+        assert new is not None and old.compatible(new)
+        want = model(second)  # served from ``new``
+        assert model._static is new
+        _with_motif(first, second)  # the graph's inputs now hold the second batch ...
+        model.use_static(old)
+        stale = model(first)  # ... but ``old`` is still signed for the first batch's tensors' contents: not served, so built on the fly (same result)
+        assert _rms(stale.coords, want.coords) < 1e-5
+        model.rebind_static(old, new, first)  # ... until it is rebound in place
+        assert addresses == [old.kv.data_ptr(), old.kl.data_ptr(), old.khat.data_ptr(), old.cb._base.data_ptr()]
+        assert old.sig == model._static_signature(first)
+        for name in ("khat", "kl", "kv"):
+            assert torch.equal(getattr(old, name), getattr(new, name))
+        got = model(first)
+        for attr in ("coords", "aatype_logits", "motif_logits"):
+            assert torch.equal(getattr(got, attr), getattr(want, attr)), attr
+        model.use_static(None)
+        built = model(first)  # not bound at all: the same numbers
+        for attr in ("coords", "aatype_logits"):
+            assert _rms(getattr(built, attr), getattr(got, attr)) < 1e-5
+
+
+def test_rebind_static_refuses_other_shapes_and_unbound():
+    model = _prepared_model()
+    a, b = _input(1, 128, 8, "cuda"), _input(1, 128, 16, "cuda")
+    with torch.no_grad():
+        side_a = model.bind_static(a)
+        side_b = model.bind_static(b)
+        assert not side_a.compatible(side_b)
+        with pytest.raises(ValueError, match="rebind_static"):
+            model.rebind_static(side_a, side_b, a)
+        assert model.bind_static(None) is None  # unbinding gives nothing
+        model.use_static(None)
