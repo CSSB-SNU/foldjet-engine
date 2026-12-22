@@ -12,7 +12,7 @@ BIAS_LDG = 0
 
 
 @T.device_cache
-def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters, bias=False, bias_ldg=0, nores=False):
+def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters, bias=False, bias_ldg=0, nores=False, frozen=False):
     """The cubin of the joint B7 kernel for one configuration, its kernel handle (smem opt-in done) and the cooperative-launch occupancy
     check: once per process and configuration (the flags, the source and header hashing of ``T.compile`` and the occupancy query cost
     ~1 ms of host time per backward when repeated)."""
@@ -51,9 +51,10 @@ def _build(master, debug, hwcluster, multicast, rings, consumers, mode, clusters
         "-I" + str(T.SOURCES / "common_b7"),
         "-I" + str(T.SOURCES / "b7_384"),
     ]
-    out = T.compile(R / "joint.cu", flags)
-    unit = T.load_unit(str(out), "joint")
-    k = unit.kernel(("b7_joint_c1u" if nores else "b7_joint_c1") if bias else "b7_joint")
+    out = T.compile(R / ("joint_nowg.cu" if frozen else "joint.cu"), flags)  # frozen: no weight-side results (kernel_nowg / joint_nowg)
+    unit = T.load_unit(str(out), "joint_nowg" if frozen else "joint")
+    name = ("b7_joint_c1u" if nores else "b7_joint_c1") if bias else "b7_joint"
+    k = unit.kernel(name + "_nowg" if frozen else name)
     k.set_max_dynamic_smem(114688)
     assert clusters > 0 and (8 + consumers) % hwcluster == 0
     dd = unit.drv.d
@@ -88,6 +89,7 @@ class Plan:
         bias=None,
         bias_ldg=None,
         nores=False,
+        frozen=False,
     ):
         """``bias`` (AlphaFold 2): the front's four constants as one [4 x 128] fp32 vector in the PACKED W1 row order (the same pack
         the weights take); the kernel adds each row's constant to the recomputed preactivation and reduces the gradients' column sums
@@ -103,7 +105,7 @@ class Plan:
         self.reuse_dp = 1
         self.count = clusters * (8 + self.consumers)
         self.k = _build(
-            bool(d.get("master_weights", False)),
+            bool(d.get("master_weights", False)) and not frozen,  # the frozen members make no dW: one cubin for both
             debug is not None,
             self.hwcluster,
             self.multicast,
@@ -114,28 +116,33 @@ class Plan:
             bias is not None,
             BIAS_LDG if bias_ldg is None else bias_ldg,   # ablation only: 0 in every served call
             nores,   # AlphaFold 2 residual=False: dx without the identity term
+            frozen,  # no parameter wants a gradient: only dx is made
         )
+        self.frozen = frozen
         x = d["x"]
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the pair mask is [B n, n])
         self.dx = T.take_input_grad(x).view(m, 128)
-        self.dw = torch.empty((4, 128, 128), device=x.device, dtype=torch.float32 if d.get("master_weights", False) else x.dtype)
-        self.dgam = torch.empty(128, device=x.device)
-        self.dbeta = torch.empty_like(self.dgam)
         from ._h100_pack import zeros_native
 
         zeros = zeros_native if T.preserve_d128_training() else torch.zeros
-        self.partw = zeros((self.clusters * 2, 8, 64, 128), device=x.device)
-        self.partln = torch.empty((self.clusters * self.consumers, 256), device=x.device)
+        if frozen:  # no weight-side result (joint_nowg.cu never reads these pointers): no 14 MB partial memset either
+            self.dw = self.dgam = self.dbeta = self.partw = self.partln = None
+        else:
+            self.dw = torch.empty((4, 128, 128), device=x.device, dtype=torch.float32 if d.get("master_weights", False) else x.dtype)
+            self.dgam = torch.empty(128, device=x.device)
+            self.dbeta = torch.empty_like(self.dgam)
+            self.partw = zeros((self.clusters * 2, 8, 64, 128), device=x.device)
+            self.partln = torch.empty((self.clusters * self.consumers, 256), device=x.device)
         self.counts = zeros(2, device=x.device, dtype=torch.int32)
         self.mask = d["mask"].bfloat16().reshape(-1)
         self.ring = torch.empty((self.clusters, self.rings, 65536), device=x.device, dtype=torch.uint8)
         self.xring = debug
         self.flags = zeros((self.clusters, self.rings, 10), device=x.device, dtype=torch.int32)
         # AlphaFold 2: one fp32 column-sum partial per (cluster, source rank) over the source's 64 packed W1 rows, reduced to [4, 128]
-        self.partb = None if bias is None else torch.empty((self.clusters, 8, 64), device=x.device)
-        self.dbiasf = None if bias is None else torch.empty(512, device=x.device)
-        self.outputs = (self.dx, *self.dw.unbind(), self.dgam, self.dbeta)
-        if bias is not None:
+        self.partb = None if bias is None or frozen else torch.empty((self.clusters, 8, 64), device=x.device)
+        self.dbiasf = None if bias is None or frozen else torch.empty(512, device=x.device)
+        self.outputs = (self.dx,) if frozen else (self.dx, *self.dw.unbind(), self.dgam, self.dbeta)
+        if bias is not None and not frozen:
             self.outputs = (*self.outputs, self.dbiasf)
         self.bind(dl, dr, dg, dy, xn)
 

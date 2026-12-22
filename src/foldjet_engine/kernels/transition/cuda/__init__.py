@@ -198,6 +198,8 @@ def prebuild(target, rows):
                     for c in configs:
                         builds.add((c["ctas"], c["dw_repl"], mode == "train", n))
                 builds.add((target.sms, fused_sm90a.DW_REPL, mode == "train", n))  # _ext_for: the fixed DW_REPL schedule
+                if mode == "train":
+                    builds.add((target.sms, 0, True, n))  # the frozen-weights backward (no weight role: DW_REPL 0)
         for args in sorted(builds):
             yield ft.partial(fused_sm90a._build_ext, *args)
         # the wide widths: every build _ext_for picks (the row count only selects a saved-a/b D512 cell)

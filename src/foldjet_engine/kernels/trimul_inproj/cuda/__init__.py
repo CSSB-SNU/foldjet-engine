@@ -200,6 +200,13 @@ def _h100(cells):
                 yield _call(h100_single_b7._build, master, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"])
         for master in sorted(m.masters):
             yield _call(h100_single_output.build, False, master)
+        # the frozen-weights backward (no parameter requires grad: design runs): B1 and B7 without the weight-side results, one cubin each
+        yield _call(h100_single_output.build_nowg)
+        for n in sorted(m.lengths):
+            b7 = sel[str(n) if str(n) in sel else str(_bucket(n))]["b7"]
+            yield _call(
+                h100_single_b7._build, False, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"], False, 0, False, True
+            )
 
     # D64 training: d_hidden 64 bidirectional (channels 128), single direction d_hidden 64 (channels 64), and single direction d_hidden
     # 128 (Protenix template module, channels 128: ``_hidden_twice``, served by the bidirectional D64 kernels)

@@ -5,6 +5,7 @@ are recomputed on chip by backward. All activations belong to one forward.
 """
 
 import json
+import os
 from functools import lru_cache
 
 import torch
@@ -18,6 +19,11 @@ from foldjet_engine.kernels.trimul_inproj.cuda.h100_single_output import (
     Plan as Back,
 )
 from foldjet_engine.kernels.trimul_inproj.cuda.h100_single_b7 import Plan as FrontBack
+
+
+#: False (``FJE_TRIMUL_FROZEN_BWD=0``, or set before a graph is captured: the A/B switch): a call in which no parameter requires grad runs the full
+#: backward (weight, LayerNorm-affine and bias gradients made and dropped) like any other
+FROZEN_BWD = os.environ.get("FJE_TRIMUL_FROZEN_BWD", "1") != "0"
 
 
 @lru_cache(None)
@@ -86,14 +92,18 @@ class Plan:
         master=False,
         bias=None,
         residual=True,
+        frozen=False,
     ):
-        """``bias`` (AlphaFold 2): the six raw bias parameters ``(b_left, b_left_gate, b_right, b_right_gate, b_gate, b_out)``; the
+        """``frozen``: no parameter requires grad (a design run descends the input only): the backward runs the *_nowg members of B1 and B7
+        (no weight, LayerNorm-affine or bias gradient is made) and gives dx alone.
+        ``bias`` (AlphaFold 2): the six raw bias parameters ``(b_left, b_left_gate, b_right, b_right_gate, b_gate, b_out)``; the
         biased K1, save-K3, B1 and B7 members then run, and the backward also returns the six bias gradients."""
         self.x = x
         self.n = x.shape[1]
         self.outgoing = outgoing
         self.master = master
         self.residual = residual
+        self.frozen = frozen
         self.dy = dy
         self.bias = None if bias is None else af2_bias_forms(bias)
         n = self.n
@@ -182,6 +192,7 @@ class Plan:
             **self.config["b1"],
             master=self.master,
             bias=None if self.bias is None else (self.bias[2], self.bias[3]),
+            frozen=self.frozen,
         )
         if self.bias is None:
             dg, dwg, dt, dgo, dbo, dwp = self.back.backward()
@@ -227,8 +238,12 @@ class Plan:
             **self.config["b7"],
             bias=None if self.bias is None else self.bias[4],
             nores=not self.residual,   # residual=False: the caller owns the residual, so dx drops the identity term
+            frozen=self.frozen,
         )
         res = self.front_back()
+        if self.frozen:  # dx alone
+            self.outputs = (res[0].reshape_as(self.x),)
+            return self.outputs
         if self.bias is None:
             dx, *_, dgi, dbi = res
         else:
@@ -302,6 +317,32 @@ def backward(
         return list(plan.backward())
 
 
+def _backward_frozen_fake(leaves, mask, ds, saved, dy, outgoing, native=False, residual=True):
+    return [torch.empty_like(leaves[0])]
+
+
+@opaque(fake=_backward_frozen_fake, name="trimul_h100_single_stream_train_bwd_frozen")
+def backward_frozen(
+    leaves: list[torch.Tensor],
+    mask: torch.Tensor,
+    ds: torch.Tensor,
+    saved: list[torch.Tensor],
+    dy: torch.Tensor,
+    outgoing: bool,
+    native: bool = False,
+    residual: bool = True,
+) -> list[torch.Tensor]:
+    """Backward of ``forward`` / ``forward_af2`` when no parameter requires grad (a design run descends the input only): dx alone, from the
+    *_nowg members of B1 and B7 (no weight-side result is made). 11 leaves: the plain block; 17: AlphaFold 2 (its six bias leaves follow)."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(native):
+        T._launch_module()._make_context_current(x.device.index)
+        plan = Plan(
+            *leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, bias=leaves[11:17] or None, residual=residual, frozen=True
+        )
+        return [plan.backward()[0]]
+
+
 class _Training(torch.autograd.Function):
     @staticmethod
     def forward(ctx, outgoing, *args):
@@ -328,6 +369,9 @@ class _Training(torch.autograd.Function):
     def backward(ctx, dy):
         v = ctx.saved_tensors
         leaves = [v[0], *v[-6:], *v[7:11]]
+        if FROZEN_BWD and not any(ctx.needs_input_grad[2:12]):  # a design run: only the pair descends
+            (dx,) = backward_frozen(leaves, v[11], v[12], list(v[13 : 13 + ctx.saved_count]), dy, ctx.outgoing, ctx.native)
+            return (None, dx, *([None] * 10), None, None)
         grads = backward(leaves, v[11], v[12], list(v[13 : 13 + ctx.saved_count]), dy, ctx.outgoing, ctx.master, ctx.native)
         grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
         if ctx.native:
@@ -430,6 +474,11 @@ class _TrainingAF2(torch.autograd.Function):
     def backward(ctx, dy):
         v = ctx.saved_tensors
         leaves = [v[0], *v[-6:], *v[7:17]]
+        if FROZEN_BWD and not any(ctx.needs_input_grad[3:19]):  # a design run: only the pair descends
+            (dx,) = backward_frozen(
+                leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.native, ctx.residual
+            )
+            return (None, None, dx, *([None] * 16), None, None)
         grads = backward_af2(
             leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.master, ctx.native, ctx.residual
         )

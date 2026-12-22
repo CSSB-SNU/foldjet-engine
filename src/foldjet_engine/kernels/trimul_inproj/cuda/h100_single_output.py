@@ -42,16 +42,45 @@ def build(debug=False, master=False, extra=()):
     return ks, path
 
 
+@T.device_cache
+def build_nowg():
+    """The frozen-weights B1 (``single_output/kernel_nowg.cu``: no dW / dgamma / dbeta partials, no reduction kernel): the cubin of the
+    two backward members (plain and AlphaFold 2), the smem opt-in done."""
+    flags = [
+        "-std=c++17",
+        "-O3",
+        "-arch=sm_90a",
+        "--cubin",
+        "-lineinfo",
+        "-Xptxas=-v",
+        "-DSINGLE_DEBUG=0",
+        "-DMASTER_FP32=0",  # the struct's dW pointers are null in these members: the type does not matter
+        "-I" + str(T._upstream() / "csrc"),
+        "-I" + str(T.ANTHROPIC_V5),
+        "-I" + str(T.SOURCES / "common"),
+        "-I" + str(T.SOURCES / "common_b7"),
+    ]
+    path = T.compile(T.SOURCES / "single_output/kernel_nowg.cu", flags)
+    u = T.load_unit(str(path), "single_output_nowg")
+    ks = {"b1": u.kernel("single_b1_nowg"), "b1_c1": u.kernel("single_b1_c1_nowg")}
+    ks["b1"].set_max_dynamic_smem(SMEM)
+    ks["b1_c1"].set_max_dynamic_smem(SMEM_BIAS)
+    return ks, path
+
+
 #: Per-CTA partial of the B1 kernel: dW_og, dW_o, dgamma_out, dbeta_out; the AlphaFold 2 member appends db_og and db_o
 #: (``PART_PLAIN`` / ``PART_BIAS`` of ``single_output/kernel.cu``).
 PARTIAL, PARTIAL_BIAS = 33024, 33280
 
 
 class Plan:
-    def __init__(self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False, bias=None, residual=True):
+    def __init__(
+        self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False, bias=None, residual=True, frozen=False
+    ):
         """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants; the kernel adds them to the recomputed
         preactivations and reduces their gradients' column sums into ``dbias_og`` / ``dbias_o``."""
-        self.ks, self.path = build(debug, master)
+        self.frozen = frozen  # no parameter wants a gradient: the backward is kernel_nowg.cu's (only dG and dT come out)
+        self.ks, self.path = build_nowg() if frozen else build(debug, master)
         self.count = count
         self.bias = bias
         self.residual = residual
@@ -60,13 +89,16 @@ class Plan:
         self.y = torch.empty_like(x)
         self.dg = x.new_empty((m, 128))
         self.dt = torch.empty_like(tri)
-        self.dwg = torch.empty_like(wg, dtype=torch.float32 if master else wg.dtype)
-        self.dwp = torch.empty_like(wp, dtype=torch.float32 if master else wp.dtype)
-        self.dgamma = torch.empty_like(gamma)
-        self.dbeta = torch.empty_like(beta)
-        self.dbias_og = None if bias is None else torch.empty_like(bias[0])
-        self.dbias_o = None if bias is None else torch.empty_like(bias[1])
-        self.partial = torch.empty((count, PARTIAL if bias is None else PARTIAL_BIAS), device=x.device, dtype=torch.float32)
+        if frozen:  # no weight-side result: null pointers (kernel_nowg.cu never reads them)
+            self.dwg = self.dwp = self.dgamma = self.dbeta = self.dbias_og = self.dbias_o = self.partial = None
+        else:
+            self.dwg = torch.empty_like(wg, dtype=torch.float32 if master else wg.dtype)
+            self.dwp = torch.empty_like(wp, dtype=torch.float32 if master else wp.dtype)
+            self.dgamma = torch.empty_like(gamma)
+            self.dbeta = torch.empty_like(beta)
+            self.dbias_og = None if bias is None else torch.empty_like(bias[0])
+            self.dbias_o = None if bias is None else torch.empty_like(bias[1])
+            self.partial = torch.empty((count, PARTIAL if bias is None else PARTIAL_BIAS), device=x.device, dtype=torch.float32)
         U = T._launch_module()
 
         def tm(t, box, dims, stride):
@@ -122,6 +154,8 @@ class Plan:
         part = PARTIAL if self.bias is None else PARTIAL_BIAS
         smem = SMEM if self.bias is None else SMEM_BIAS
         self.ks[self._n("b1")].launch((self.count, 1, 1), (256, 1, 1), [self.params], smem)
+        if self.frozen:
+            return self.dg, None, self.dt, None, None, None, *(() if self.bias is None else (None, None))
         self.ks[self._n("reduce")].launch(((part + 255) // 256, 1, 1), (256, 1, 1), [self.params, self.count], 0)
         if self.bias is None:
             return self.dg, self.dwg, self.dt, self.dgamma, self.dbeta, self.dwp
