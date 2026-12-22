@@ -89,7 +89,8 @@ def test_mini_triangular_update_glue_accuracy(dtype, masked, monkeypatch):
     assert _rms_max(cat(g[2]), cat(r_dp))[0] <= 1.25 * _rms_max(cat(t[2]), cat(r_dp))[0] + 1e-6  # all parameter gradients together
 
 
-def test_swiglu_bit_equal_to_torch():
+@pytest.mark.parametrize("name", ["swiglu", "esmc_swiglu"])
+def test_swiglu_bit_equal_to_torch(name):
     import torch.nn.functional as F
 
     from foldjet_engine.kernels import design_glue
@@ -99,7 +100,7 @@ def test_swiglu_bit_equal_to_torch():
     h2 = h.detach().clone().requires_grad_()
     a, b = h2.chunk(2, dim=-1)
     ref = F.silu(a) * b
-    out = design_glue.swiglu(h)
+    out = getattr(design_glue, name)(h)
     assert torch.equal(out, ref)
     g = torch.randn_like(ref)
     ref.backward(g)
@@ -132,3 +133,96 @@ def test_mini_triangular_update_pair_mask():
     os.environ.pop("FOLDJET_DESIGN_GLUE_OFF")
     for a, b in zip(*outs, strict=True):
         assert (a.float() - b.float()).abs().max() <= 0.02 * b.float().abs().max()
+
+
+def _err(a, ref):
+    d = a.double() - ref.double()
+    return d.pow(2).mean().sqrt().item() / ref.double().pow(2).mean().sqrt().item(), d.abs().max().item() / ref.double().abs().max().item()
+
+
+@pytest.mark.parametrize("wdtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("rows", [248, 1])
+def test_esmc_add_ln_accuracy_against_fp64(wdtype, bias, rows):
+    """Residual add + LayerNorm of the ESM-C block, one launch: output and input gradients against fp64, not worse than the bf16 torch statements it replaces."""
+    import torch.nn.functional as F
+
+    from foldjet_engine.kernels import design_glue
+
+    torch.manual_seed(4)
+    dev, d, scale = "cuda", 2560, 1.0 + 0.5 * 3 ** 0.5
+    x = torch.randn(rows, d, device=dev).bfloat16() * 2
+    a = torch.randn(rows, d, device=dev).bfloat16() * 3
+    w = (1 + 0.1 * torch.randn(d, device=dev)).to(wdtype)
+    b = (0.1 * torch.randn(d, device=dev)).to(wdtype) if bias else None
+    g2, gn = torch.randn(rows, d, device=dev).bfloat16(), torch.randn(rows, d, device=dev).bfloat16()
+
+    def torch_path(xx, aa):
+        x2 = xx + aa / scale
+        return x2, F.layer_norm(x2.float(), (d,), w.float(), None if b is None else b.float(), 1e-5).bfloat16()
+
+    xd, ad = x.double().requires_grad_(), a.double().requires_grad_()
+    x2d = xd + ad / scale
+    xnd = F.layer_norm(x2d, (d,), w.double(), None if b is None else b.double(), 1e-5)
+    rdx, rda = torch.autograd.grad([x2d, xnd], [xd, ad], [g2.double(), gn.double()])
+    res = {}
+    for name in ("glue", "torch"):
+        xx, aa = x.clone().requires_grad_(), a.clone().requires_grad_()
+        x2, xn = design_glue.esmc_add_ln(xx, aa, w, b, scale) if name == "glue" else torch_path(xx, aa)
+        dx, da = torch.autograd.grad([x2, xn], [xx, aa], [g2, gn])
+        res[name] = [_err(x2.detach(), x2d.detach()), _err(xn.detach(), xnd.detach()), _err(dx, rdx), _err(da, rda)]
+        print(name, res[name])
+    for (gr, gm), (tr, tm) in zip(res["glue"], res["torch"], strict=True):
+        assert gr <= 1.1 * tr + 1e-6 and gm <= 1.1 * tm + 1e-6
+
+
+@pytest.mark.parametrize("wdtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("shape", [(4, 62), (1, 193)])
+def test_esmc_qk_rope_accuracy_against_fp64(wdtype, shape):
+    """QK LayerNorm + rotary + v copy of the ESM-C attention, one launch: output and input gradient against fp64, not worse than the bf16 torch statements."""
+    import torch.nn.functional as F
+
+    from foldjet_engine.kernels import design_glue
+
+    torch.manual_seed(5)
+    dev, h, dh = "cuda", 40, 64
+    d = h * dh
+    batch, length = shape
+    qkv = (torch.randn(batch * length, 3 * d, device=dev) * 2).bfloat16()
+    wq = (1 + 0.1 * torch.randn(d, device=dev)).to(wdtype)
+    wk = (1 + 0.1 * torch.randn(d, device=dev)).to(wdtype)
+    freqs = torch.outer(torch.arange(length + 3, device=dev, dtype=torch.float32), 1.0 / (10000.0 ** (torch.arange(0, dh, 2, device=dev).float() / dh)))
+    cos, sin = freqs.cos().bfloat16(), freqs.sin().bfloat16()
+    gq, gk, gv = (torch.randn(batch, length, d, device=dev).bfloat16() for _ in range(3))
+
+    def rot(x, c, s, dt):
+        c = c[:length].unsqueeze(1).repeat(1, 1, 2).to(dt)
+        s = s[:length].unsqueeze(1).repeat(1, 1, 2).to(dt)
+        x1, x2 = x.chunk(2, dim=-1)
+        return x * c + torch.cat((-x2, x1), dim=-1) * s
+
+    def path(qkv_in, dt, w1, w2, bf):
+        q, k, v = qkv_in.view(batch, length, 3 * d).chunk(3, dim=-1)
+        q = F.layer_norm(q.to(torch.float32 if bf else dt), (d,), w1, None, 1e-5)
+        k = F.layer_norm(k.to(torch.float32 if bf else dt), (d,), w2, None, 1e-5)
+        if bf:
+            q, k = q.bfloat16(), k.bfloat16()
+        q = rot(q.view(batch, length, h, dh), cos, sin, dt).reshape(batch, length, d)
+        k = rot(k.view(batch, length, h, dh), cos, sin, dt).reshape(batch, length, d)
+        return q, k, v
+
+    xd = qkv.double().requires_grad_()
+    rq, rk, rv = path(xd, torch.float64, wq.double(), wk.double(), False)
+    (rdx,) = torch.autograd.grad([rq, rk, rv], [xd], [gq.double(), gk.double(), gv.double()])
+    res = {}
+    for name in ("glue", "torch"):
+        xx = qkv.clone().requires_grad_()
+        if name == "glue":
+            q, k, v = design_glue.esmc_qk_rope(xx, wq, wk, cos, sin, batch, length, dh)
+        else:
+            q, k, v = path(xx, torch.bfloat16, wq.float(), wk.float(), True)
+        (dx,) = torch.autograd.grad([q, k, v], [xx], [gq, gk, gv])
+        res[name] = [_err(q.detach(), rq.detach()), _err(k.detach(), rk.detach()), _err(v.detach(), rv.detach()), _err(dx, rdx)]
+        print(name, res[name])
+    for (gr, gm), (tr, tm) in zip(res["glue"], res["torch"], strict=True):
+        assert gr <= 1.1 * tr + 1e-6 and gm <= 1.1 * tm + 1e-6
