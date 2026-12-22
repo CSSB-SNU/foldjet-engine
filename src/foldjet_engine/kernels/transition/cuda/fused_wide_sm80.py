@@ -23,7 +23,7 @@ from ... import _capture
 from ..._compile import opaque
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 from ..._sm120_builds import is_sm86, small_smem, per_arch, served
-from . import f32_sm86, fused_bwd_sm80, fused_fwd_sm80
+from . import dual_sm86, f32_sm86, fused_bwd_sm80, fused_fwd_sm80
 from .fused_sm80 import _is_fake
 
 _dir = Path(__file__).parent / "sm80"
@@ -241,17 +241,16 @@ def _tiles_sm86(m: int, d: int, h: int, a6000: bool = False) -> tuple[int, int]:
     if m <= SM120_SMALL_ROWS:  # 2048-row calls (token-single): squeeze config 3 (128 x 64), 25-30 % faster than the 5090's 64 x 32 / 64 x 64 pair
         return 14, 3
     if a6000 and d == 256 and h == 512:
-        return (2, 3) if m <= SM86_A6000_FOLD_ROWS else (14, 3)
+        return (2, 3) if m <= SM86_A6000_FOLD_ROWS else (14, 13)
     return 14, 13
 
 
-#: A6000, D 256 / n 2: calls of at most this many rows fold the LayerNorm into the dual GEMM (L 128 / 256 pair: 1.00-1.02 of Triton against 1.04-1.12 unfolded;
-#: from L 384 the unfolded chain is faster)
+#: A6000, D 256 / n 2: calls of at most this many rows take the 64-row dual config 2 with the squeeze 3 (the folded LayerNorm itself now applies from D 256 on every sm_86 call above 1024 rows, through the late-fold dual kernel of transition_dual_sm86.cu)
 SM86_A6000_FOLD_ROWS = 65536
 
 
 def _sm86_fold(m: int, d: int, h: int, device: torch.device) -> bool:
-    return SM86_FUSED_LN if SM86_FUSED_LN is not None else (_a6000(device) and d == 256 and h == 512 and m <= SM86_A6000_FOLD_ROWS)
+    return SM86_FUSED_LN if SM86_FUSED_LN is not None else (d >= 256 and h != 0 and m > 1024)
 
 
 def _tile_fn(device: torch.device | None):
@@ -286,6 +285,10 @@ SM120_HAND_SQUEEZE_MIN_ROWS = 512
 SM120_FUSED_LN = True
 #: the folded LayerNorm on the RTX A5000 / A6000 (sm_86): None = ``_sm86_fold`` (A6000, D 256 n 2, few rows); True / False force it (experiments)
 SM86_FUSED_LN = None
+#: sm_86: the folded LayerNorm runs ``dual_sm86``'s late-term kernel (False: the wide extension's)
+SM86_LATE_FOLD = True
+#: the chunked stats-on-a-side-stream path above SM120_STATS_OVERLAP_MIN_ROWS rows: off on sm_86 (A6000 D 256 / n 2 L 384: 1.006 of Triton without it, 1.03 with it and a wide run-to-run spread)
+SM86_STATS_OVERLAP = False
 SM120_FUSED_LN_MIN_D = 256
 #: fewest rows: below it (L 128 pair, 16384 rows) the statistics pass + the epilogue's per-row loads cost more than the saved xn round trip
 #: (new / old 1.01-1.02)
@@ -355,10 +358,12 @@ def _fold_tiles(m: int, h: int, dual: int, res: int, d: int = 0) -> tuple[int, i
 
 
 def _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual):
+    # sm_86: the late-loaded-terms epilogue (``dual_sm86``: the same bits); the other cards: the wide extension's
+    dual_fn = dual_sm86._ext().dual_swiglu_ln_late if is_sm86(x.device) and SM86_LATE_FOLD and dual in (0, 2, 13, 14) else ext.dual_swiglu_ln
     wa_, wb_, cs, bias = _ln_fold(gamma, beta, wa, wb)
     m = x.shape[0]
-    if m < SM120_STATS_OVERLAP_MIN_ROWS or SM120_STATS_CHUNKS < 2:
-        return ext.dual_swiglu_ln(x, ext.ln_stats(x, eps), cs, bias, wa_, wb_, dual)
+    if m < SM120_STATS_OVERLAP_MIN_ROWS or SM120_STATS_CHUNKS < 2 or (is_sm86(x.device) and not SM86_STATS_OVERLAP):
+        return dual_fn(x, ext.ln_stats(x, eps), cs, bias, wa_, wb_, dual)
     cur = torch.cuda.current_stream(x.device)
     side = _side.get(x.device.index)
     if side is None:
@@ -379,7 +384,7 @@ def _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual):
     for (r0, r1), st, ev in zip(bounds, stats, events, strict=True):
         cur.wait_event(ev)
         _record_stream(st, cur)
-        ext.dual_swiglu_ln(x[r0:r1], st, cs, bias, wa_, wb_, dual, out=hid[r0:r1])
+        dual_fn(x[r0:r1], st, cs, bias, wa_, wb_, dual, out=hid[r0:r1])
     _record_stream(x, side)
     return hid
 

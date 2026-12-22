@@ -76,8 +76,8 @@ class Transition(BackendModule, MasterWeights):
         "cuda:5090_sm120": 12,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); cuda:a100_sm80 9's backward streams; folded-LayerNorm inference tile choice by rows
         "cuda:b200_sm100": 67,  # fp32 with TF32 off runs on the IEEE fp32 CUDA chain (kernels/ieee_f32)
         "triton:b200_sm100": 22,
-        "cuda:a5000_sm86": 2,  # own forward tile table, no folded LayerNorm; fp32 training: one-pass weight forms, gradient scalings skipped at scale 1 (sm_86 extension)
-        "cuda:a6000_sm86": 3,  # as a5000_sm86 2; no Triton refusals (D 256 / n 2 bf16 inference, D 768 / n 2 fp32 training)
+        "cuda:a5000_sm86": 3,  # as 2; no stats side stream; the LayerNorm folded into the dual GEMM from D 256 (late-fold kernel, transition_dual_sm86.cu: row and column terms loaded after the mainloop)
+        "cuda:a6000_sm86": 4,  # as 3; no stats side stream; late-fold dual GEMM from D 256 on every call above 1024 rows (D 256 / n 2 bf16 eval at L 384 and above within 2 % of Triton)
     }
 
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.

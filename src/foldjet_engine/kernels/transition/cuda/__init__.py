@@ -349,6 +349,10 @@ def prebuild(target, rows):
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
             yield fused_bwd_sm80._ext.sm86 if target.arch == "sm86" else fused_bwd_sm80._ext_sm120
         if target.arch == "sm86":
+            if any(d >= 256 for d, _n in served):  # the late-folded dual GEMM of the bf16 inference forward (sm_86 only)
+                from . import dual_sm86
+
+                yield dual_sm86._ext
             if f32:  # the fp32 step's one-pass weight forms and gradient scalings (sm_86 only)
                 from . import f32_sm86
 
