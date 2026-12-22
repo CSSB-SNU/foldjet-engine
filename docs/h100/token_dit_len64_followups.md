@@ -80,3 +80,40 @@ is None, the measurer records `measured`), and the block against float64 is not 
 `cuda` backend dumped from this tree and from `af07f4a3c` (before the L % 64 gates): the 12 L = 128 / 256 cases (3 variants x 2 dtypes x 2
 lengths) are `torch.equal`; the 12 L = 192 / 320 cases are served only by the new tree (the old one refused them: `unsupported`). The Boltz-2
 up-gate transition (the `UP` GEMM variant) is part of the Boltz-2 case. 62 tests passed (both files, one H100 job).
+
+## 6. Dead consumer warpgroup of the SwiGLU GEMM's tail tile (round 4): fp32 +1.6-2.7 %, bf16 none, not kept
+
+`gemm_swiglu_sm90.cu`: at `M % 128 == 64` the last M tile's second consumer warpgroup (rows 64..127) holds only rows past M. With the
+skip it waits on each stage's `full` barrier and releases the stage at once (the producer's `empty` count of 2 holds), runs no wgmma and
+no epilogue (its TMA store would have been clipped). `M = samples x L`, so the tail exists for an odd sample count at `L % 128 == 64`
+(PXDesign N_sample 5: M = 960 / 1600 / 2240). Same-process alternating CUDA-graph A/B on the whole TokenDiTProtenix block (n = 2,
+9 alternations x 30 replays, L2 flushed, cold + 2nd dropped, median; both builds loaded as two extensions, `-DSKIP_DEAD=0` = the
+reference; outputs of the two builds `torch.equal` in all 16 cases; the GEMM ran at the stated M in every case, checked at capture):
+
+| dtype | L x samples (M) | no skip (us) | skip (us) | speedup |
+|---|---|---|---|---|
+| bf16 | 192x5 (960) / 320x5 (1600) / 448x5 (2240) | 115.1 / 166.2 / 206.2 | 115.3 / 167.3 / 207.1 | 0.998 / 0.993 / 0.996 |
+| bf16 | 192x3 (576) / 320x7 (2240) | 110.2 / 192.9 | 110.9 / 193.3 | 0.994 / 0.998 |
+| bf16 controls (M % 128 == 0) | 256x5 / 512x5 / 448x16 | 125.6 / 223.7 / 460.3 | 126.6 / 223.7 / 463.7 | 0.993 / 1.000 / 0.993 |
+| fp32 | 192x5 / 320x5 / 448x5 | 203.7 / 289.8 / 356.4 | 198.3 / 284.7 / 350.9 | **1.027 / 1.018 / 1.016** |
+| fp32 | 320x7 (2240) | 328.9 | 323.3 | 1.018 |
+| fp32 | 192x3 (576) | 145.3 | 145.5 | 0.999 (no GEMM call: the fused fp32 expand needs M >= 768) |
+| fp32 controls (M % 128 == 0) | 256x5 / 512x5 / 448x16 | 216.7 / 376.7 / 763.8 | 217.3 / 379.0 / 767.7 | 0.997 / 0.994 / 0.995 |
+
+Spreads (min-max of 7 kept alternations) are 0.2-1 us for bf16 / fp32 tails (the fp32 tail gains of 5-6 us are outside them, and the controls,
+where the skip cannot act, move by -0.6 %), so the fp32 gain is real but small: a dead warpgroup frees its tensor-core share only in one of the
+7-18 M tiles, and the GEMM is a small part of the block. The bar is >= 1.05x on the whole block at L = 192 / 320 / 448: **not met (best
+1.027); reverted**, nothing in the tree (`SKIP_DEAD` does not exist). Patch kept outside the repo: `~/kw-r4tdit/run/swiglu_skip_dead.patch`,
+A/B script `~/kw-r4tdit/run/ab_swi.py`, log `~/kw-r4tdit/logs/ab-100520.log`.
+
+## 7. `smooth_lddt_bwd_triton` "no table entry" on h100_sm90 (round 4)
+
+The warning in `tests/gpu/test_smooth_lddt_weight.py::test_weighted_loss_matches_fp64[200-triton]` is
+`no table entry for ('float32', 256, ())` and is raised by all three Triton ops (`prep`, `fwd`, `bwd`), not by `bwd` alone: the test's
+200 atoms bucket to `atom_key` rung 256 (the token-length rungs 128..768 sit below the atom ladder 1024..8192). `h100_sm90.json` holds
+every op at `float32|L=1024/2048/4096/8192` and `bfloat16+float32|L=...` (the lengths `requirements_module.csv` reaches for `SmoothLddtLoss`:
+atom_single 1024..8192), so no real run is missing an entry. The pretuner (`kernels/_pretune.py`) tunes exactly the launches of the requirement
+cases, and `lengths:` of its config is "a list intersected with the row's": a 256-atom launch cannot be produced by the procedure, so no
+entry was added (hand-writing one would be a table the pretuner never made). The warning is the default config's (64 x 64, 4 warps) at a
+length no requirement reaches; Triton is not connected on an H100 in a real run. To make it vanish the requirement row would need an atom
+length of 256 (a requirements change that owes the judge tokens of all cards: not decided here) or the test would use 1024 atoms.
