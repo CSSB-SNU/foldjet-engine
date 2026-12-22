@@ -814,8 +814,9 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
 
 
-def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False):
-    """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo) of `train_forward`, each in its input's dtype."""
+def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, wgrad=True):
+    """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo) of `train_forward`, each in its input's dtype.  `wgrad` False (frozen weights):
+    the parameter gradients are not made (`tri_wgrad` does not run), dpair first, then empty tensors."""
     q, k, v, g, sbias, o, lse = saved
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
@@ -833,6 +834,8 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     dq = bwd_q(bw, q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
+    if not wgrad:
+        return (dpair.view(B, L, L, C), *(t.new_empty(0) for t in (lnw, lnb, wq, wk, wv, wg, wb, wo)))
     # fp32 outputs whenever any parameter is fp32 (master weights, or the bf16 model's fp32 LayerNorm affine): the wrapper's `.to` then
     # rounds the bf16 ones exactly as the kernel's own bf16 store would, and gamma / beta keep their fp32 value
     fp32 = wq.dtype == torch.float32 or lnw.dtype == torch.float32

@@ -65,3 +65,7 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 ### anthropic / anthropic:a100_sm80
 
 - **2** / **3** (2026-11-13): the blocks' anthropic paths (see PairformerBlock).
+
+- (2026-12-23, o4mos): `PairformerBlock.pair_track(pair, mask)`: the pair track alone (triangle updates and pair transition) of a block that has a
+  single track. The pair track never reads the single track, so a distogram readout (FoldJet Mosaic / BoltzDesign1) skips the single attention and
+  single transition of all 64 blocks and gets the same pair bits. No module `version` / `backend_versions` change (nothing computed differently).

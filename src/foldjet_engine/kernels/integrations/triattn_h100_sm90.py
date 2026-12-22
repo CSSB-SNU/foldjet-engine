@@ -14,6 +14,7 @@ run eagerly inside the ops (also under a CUDA-graph capture), and the autograd f
 from __future__ import annotations
 
 import itertools
+import os
 from typing import Any
 
 import torch
@@ -28,8 +29,11 @@ FLIP, UNTRANSPOSED, DUAL = 1, 2, 4
 #: not a module property: the call asks for the update alone (``residual=False``, no residual add); OR-ed into the ops' ``variant``
 UPDATE = 8
 #: not a module property either: no parameter of the call requires grad (a design run descends the input only), so the backward skips every weight
-#: gradient (the weight GEMMs and column sums, the LayerNorm partial sums); the generic path only, its parameter gradients come back empty
+#: gradient (the weight GEMMs and column sums, the LayerNorm partial sums); the parameter gradients come back empty
 NOWG = 16
+#: False (``FJE_TRIATTN_FUSED_NOWG=0``, or set before a graph is captured: the A/B switch): the fused d_pair-128 path makes the parameter
+#: gradients even where no parameter wants one (``NOWG`` without effect on the fused path, as before its backend_versions 12)
+FUSED_NOWG = os.environ.get("FJE_TRIATTN_FUSED_NOWG", "1") != "0"
 
 
 def _fused_shape(module, pair) -> bool:
@@ -431,7 +435,7 @@ def _fwd_op(
 def _bwd_fake(kind, args, saved, eps, n_head, head_dim, trans, variant):
     # pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gb, bo, wt
     outs = (*args[1:10], *args[11:14])
-    if variant & NOWG and kind == GENERIC:
+    if variant & NOWG and (kind == GENERIC or FUSED_NOWG):
         return [torch.empty_like(outs[0]), *(t.new_empty(0) for t in outs[1:])]
     return [torch.empty_like(t) for t in outs]
 
@@ -454,7 +458,7 @@ def _bwd_op(
 
         if _up().odd64(pair.shape[1]):
             fused = _up()
-        grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans)
+        grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, wgrad=not (variant & NOWG and FUSED_NOWG))
         return [*grads, *(t.new_empty(0) for t in (gb, bo, wt))]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
