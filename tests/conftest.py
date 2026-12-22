@@ -40,6 +40,24 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 )
 
 
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """``@pytest.mark.gpu_mem(gb)``: skip (with the numbers) when less than ``gb`` GiB of device memory is free right now. The big-plane
+    tests need tens of GiB; on a GPU shared with other jobs they would die with an out-of-memory error that says nothing about the
+    kernel."""
+    marker = item.get_closest_marker("gpu_mem")
+    if marker is None:
+        return
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+    need = float(marker.args[0] if marker.args else marker.kwargs["gb"])
+    torch.cuda.empty_cache()  # what earlier tests of this process cached is this process's to give back; only others' memory counts
+    free, total = (x / 2**30 for x in torch.cuda.mem_get_info())
+    if free < need:
+        pytest.skip(f"needs {need:.0f} GiB of free device memory, {free:.1f} of {total:.1f} GiB are free (GPU shared with other jobs)")
+
+
 @pytest.fixture(autouse=True)
 def _restore_tf32_flags():
     """The measure harness (``speed.make_step`` / ``accuracy``) sets ``torch.backends.{cuda.matmul,cudnn}.allow_tf32`` process-wide; a test
