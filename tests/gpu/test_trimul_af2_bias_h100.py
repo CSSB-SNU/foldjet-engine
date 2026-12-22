@@ -71,7 +71,7 @@ def _rel(a, gold):
 
 
 @pytest.mark.parametrize("width", WIDTHS)
-@pytest.mark.parametrize("length", [256, 215])
+@pytest.mark.parametrize("length", [256, 215, 192, 170])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_biased_kernels_match_float64_at_least_as_well_as_the_reference(outgoing: bool, length: int, width: int) -> None:
     """Forward and EVERY gradient against an fp64 gold; the cuda backend is no worse than the class's own bf16 statements."""
@@ -101,7 +101,7 @@ def test_biased_kernels_match_float64_at_least_as_well_as_the_reference(outgoing
 
 
 @pytest.mark.parametrize("width", WIDTHS)
-@pytest.mark.parametrize("length", [256, 215])
+@pytest.mark.parametrize("length", [256, 215, 192, 170])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_zero_bias_reproduces_the_bias_free_kernels_bit_for_bit(outgoing: bool, length: int, width: int) -> None:
     """With every bias zero the ``_c1`` kernels give the bias-free kernels' bits: the forward, the input gradient and all ten
@@ -135,7 +135,7 @@ def test_zero_bias_reproduces_the_bias_free_kernels_bit_for_bit(outgoing: bool, 
 
 
 @pytest.mark.parametrize("width", WIDTHS)
-@pytest.mark.parametrize("length", [256, 215])
+@pytest.mark.parametrize("length", [256, 215, 192, 170])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_residual_false_returns_the_update_and_leaves_every_parameter_gradient_alone(
     outgoing: bool, length: int, width: int
