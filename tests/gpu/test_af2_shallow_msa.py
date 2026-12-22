@@ -103,3 +103,37 @@ def test_pair_bias_weight_gradients():
     want = torch.autograd.grad(torch.einsum("bijc,hc->bhij", ln, w.double()), [z, gamma, w], ct.double())
     for g, r in zip(got, want, strict=True):
         assert _rel(g, r.detach()) <= 1e-4
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90a)")
+@pytest.mark.parametrize(("length", "rows"), [(100, 2), (175, 1), (256, 2), (333, 4)])
+def test_column_attention_shallow_core(length, rows):
+    """``MSAColumnAttention`` on 1-4 rows: the fused warp-per-(column, head) core, update and MSA gradient against float64, at least as
+    accurate as the ``pytorch`` backend (masked keys and a fully masked column included)."""
+    from foldjet_engine.modules import MSAColumnAttention
+
+    torch.manual_seed(0)
+    mods = {b: MSAColumnAttention(256, 8, backend=b, master_weights=True).cuda() for b in ("pytorch", "cuda")}
+    with torch.no_grad():
+        for q in mods["pytorch"].parameters():
+            q.copy_(torch.randn_like(q) * (0.5 / q.shape[-1] ** 0.5 if q.dim() == 2 else 0.1))
+    mods["cuda"].load_state_dict(mods["pytorch"].state_dict())
+    ref = MSAColumnAttention(256, 8, backend="pytorch").cuda().double()
+    ref.load_state_dict({k: v.double() for k, v in mods["pytorch"].state_dict().items()})
+    msa = (torch.randn(1, rows, length, 256, device="cuda") * 2).bfloat16()
+    mask = torch.ones(1, rows, length, dtype=torch.bool, device="cuda")
+    mask[:, :, length - 5 :] = False
+    if rows > 1:
+        mask[:, 1, : length // 3] = False
+    ct = torch.randn(1, rows, length, 256, device="cuda")
+    m64 = msa.double().requires_grad_(True)
+    o64 = ref(m64, mask)
+    (g64,) = torch.autograd.grad(o64, [m64], ct.double())
+    errs = {}
+    for b, mod in mods.items():
+        m = msa.clone().requires_grad_(True)
+        out = mod(m, mask)
+        (g,) = torch.autograd.grad(out.float(), [m], ct)
+        errs[b] = (_rel(out, o64), _rel(g, g64))
+    for e_cuda, e_ref in zip(errs["cuda"], errs["pytorch"], strict=True):
+        assert e_cuda <= max(1.05 * e_ref, 8e-3), (errs,)

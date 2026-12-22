@@ -1520,6 +1520,7 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
     # history: docs/version_history/modules.msa.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda", "triton")
+    #: 5: a shallow MSA (<= 4 rows, a design run's two) takes the fused warp-per-(column, head) attention core instead of the module's two dozen tiny statements each way; deeper MSAs are unchanged.
     #: 4: ``ln_msa`` runs on the engine's own H100 LayerNorm inside this path (:meth:`_ln_cuda`) instead of ``F.layer_norm`` on an fp32
     #: upcast of a bf16 operand -- the same statement, 408 us -> 45 us at 512 MSA rows. The forward's accuracy is unchanged to four
     #: digits (1.697e-03, 1.00x the bf16 input-rounding floor) but the values are the LayerNorm kernel's rounding, not ``F.layer_norm``'s,
@@ -1527,7 +1528,7 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
     #: 3: the ``cuda`` path took this module's OWN H100 attention kernel (``kernels/msa_attention/cuda/col_attn_sm90.cu``, warpgroup-MMA
     #: build) instead of the shared pair-bias core's bias-free build -- accuracy identical, so only speed was owed.
     #: 2: the bias-free build of the shared core, which measured 0.82-0.98x of `triton` on this module.
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 4}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 5}  # 5: shallow MSA (<= 4 rows) = the fused warp-per-(column, head) core (kernels.msa_attention.col_small)
 
     orientation: ClassVar[str] = "per_column"
 
@@ -1590,6 +1591,8 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
         why = self._call_refusal(msa, mask)
         if why is not None:
             return why
+        if self._shallow(msa):
+            return None  # the shallow-MSA route below has no core range of its own
         if msa.shape[1] < COLUMN_CUDA_MIN_DEPTH:
             return (
                 f"MSA depth {msa.shape[1]}: the H100 core attends over the MSA rows in tiles of 128, so a stack below "
@@ -1597,10 +1600,41 @@ class MSAColumnAttention(_AF2MSAAttentionBase):
             )
         return self._core_refusal(msa, msa.shape[2], msa.shape[1])
 
+    #: an MSA of at most this many rows (a design run: 2) attends in one fused warp-per-(column, head) kernel
+    #: (``kernels.msa_attention.col_small``) in place of the module's two dozen tiny statements each way
+    SHALLOW_ROWS = 4
+
+    def _shallow(self, msa) -> bool:
+        from foldjet_engine.kernels.msa_attention import col_small
+
+        if not msa.is_cuda or torch.cuda.get_device_capability(msa.device) != (9, 0):
+            return False
+        return (
+            msa.dtype == torch.bfloat16
+            and msa.shape[1] <= self.SHALLOW_ROWS
+            and (self.n_head, self.d_hidden) == (col_small.N_HEAD, col_small.D_HEAD)
+        )
+
+    def _attend_small(self, x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+        """:meth:`_attend` with the core (scale excepted) in the fused shallow kernel; ``x`` the normalised ``[B, L, M, d_msa]``."""
+        from foldjet_engine.kernels.msa_attention import col_small
+
+        B, R, K, _ = x.shape
+        H, D = self.n_head, self.d_hidden
+        query = self.to_query(x).view(B, R, K, H, D) * D**-0.5
+        key = self.to_key(x).view(B, R, K, H, D)
+        value = self.to_value(x).view(B, R, K, H, D)
+        bias = None if mask is None else _af2_key_bias(mask, torch.float32)
+        out = col_small.attention(query, key, value, bias).reshape(B, R, K, H * D)
+        return self.to_out(sigmoid_gate(self.to_gate(x), out))
+
     def _forward_cuda(self, msa, mask=None) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return msa
         with master_autocast(msa, self):
+            if self._shallow(msa):
+                x, m = self._frame(msa, mask, self._ln_cuda)
+                return self._residual(msa, self._attend_small(x, m).transpose(1, 2))
             x, m = self._frame(msa, mask, self._ln_cuda)
             return self._residual(msa, self._cuda_core(x, m, None).transpose(1, 2))
 
