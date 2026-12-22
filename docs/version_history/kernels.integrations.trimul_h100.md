@@ -19,3 +19,11 @@ Dates of the measurements quoted in the code comments (moved out of the code).
 - (2026-12-23, r5trimul): `update_rowpadded` runs the row-padded D256 training form on the unpadded pair (no pad / cut copies; masked-tail
   kernels in `h100_b200style_unpad`): ef2inv captured gradient step (L 215 complex, one CUDA graph, same process, alternating) 184.25 -> 164.85 ms
   median (9 reps, cold + 2nd dropped; per-rep paired speedup median 1.118x, min 1.092x); outputs / dx / parameter gradients bit-identical to the copies.
+
+## D128_GRANULE_64 / D64_GRANULE_64 (`training_granule`)
+
+- (2026-12-23, k2trimul): the one-direction native D128 / D64 training kernels take every multiple of 64 (`h100_single.Plan` gate `n % 64`;
+  the 2026-12-14 refusal was that gate): module fwd+bwd, one CUDA graph, alternating arms, 7 warm reps: D128 L192 / 320 / 448 / 576
+  405 -> 225 / 855 -> 493 / 1471 -> 879 / 2283 -> 1398 us; D64 169 -> 95 / 335 -> 186 / 590 -> 321 / 915 -> 513 us. Mosaic captured step at design
+  bucket 64 (L 192), same process: 212.3 -> 180.5 ms (1.176x); steady util 99.99 / 100.0 %. Outputs / dx bit-identical to the 128-grid
+  padding, parameter gradients equal up to fp32 accumulation order (`tests/gpu/test_trimul_granule64.py`).
