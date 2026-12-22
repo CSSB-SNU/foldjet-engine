@@ -241,7 +241,7 @@ void k1w(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-#if defined(MWE_SM120) && !defined(MWE_SM86)  // the e4m3 conversions of E8 (cvt .e4m3x2) need sm_89+: the sm_80 (A100) and sm_86 (A5000 / A6000) builds have no k1w8
+#ifdef MWE_SM120  // the e4m3 conversions of E8 (cvt .e4m3x2) need sm_89+: the sm_80 (A100) build has no k1w8
 // E8 (opt-in, RTX 5090 inference): the in-kernel-statistics front of k1w with e4m3 planes: planes8 [2 Hs, T]
 // uint8, qinv [2] float (1 / scale of a, b), peak [2] int32 (bits of max scaled |value|, zeroed by the caller)
 void k1w8(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, torch::Tensor st, torch::Tensor mask, torch::Tensor planes8, int64_t L, double eps, torch::Tensor qinv, torch::Tensor peak, int64_t direction, bool fuse) {
@@ -563,7 +563,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("wpack", &wpack);
   m.def("k1w", &k1w<false>);
   m.def("k1w_row_mask", &k1w<true>);
-#if defined(MWE_SM120) && !defined(MWE_SM86)
+#ifdef MWE_SM120
   m.def("k1w8", &k1w8);
 #endif
   m.def("k1t_set", &k1t_set);

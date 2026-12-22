@@ -105,7 +105,7 @@ def _target() -> str | None:
     return None
 
 
-def _retarget(flags: list[Any], arch: str = "120a") -> list[Any]:
+def _retarget(flags: list[Any], arch: str = "120a", smem99: bool = True) -> list[Any]:
     from foldjet_engine.kernels._codegraph import GENCODE_MARKER, PTX_MARKER
 
     out: list[Any] = []
@@ -122,18 +122,19 @@ def _retarget(flags: list[Any], arch: str = "120a") -> list[Any]:
         else:
             out.append(f)
     defs = [f"-DMWE_SM{arch.rstrip('a')}"]
-    if arch == "86":  # the sources' 99 KB shared-memory guards are the RTX 5090's (MWE_SM120): the same limit
+    if arch == "86" and smem99:  # the sources' 99 KB shared-memory guards are the RTX 5090's (MWE_SM120): the same limit
         defs.append("-DMWE_SM120")
     return [*out, *defs]
 
 
-def sm80_load_extension(name: str, sources: list[str], **kwargs: Any) -> Any:
+def sm80_load_extension(name: str, sources: list[str], smem99: bool = True, **kwargs: Any) -> Any:
     """``_nvcc.load_extension`` of an sm_80 extension, built for sm_120a as ``<name>_sm120`` when :func:`building_sm120` (for sm_100a as
-    ``<name>_sm100`` when :func:`building_sm100`)."""
+    ``<name>_sm100`` when :func:`building_sm100`). ``smem99=False``: an sm_86 build without the 5090's ``-DMWE_SM120`` guards (a source whose text must stay
+    byte-identical for the A100 / RTX 5090 keys and has no 99 KB switch of its own)."""
     arch = _target()
     if arch is not None:
         kwargs = dict(kwargs)
-        kwargs["extra_cuda_cflags"] = _retarget(list(kwargs.get("extra_cuda_cflags") or []), arch)
+        kwargs["extra_cuda_cflags"] = _retarget(list(kwargs.get("extra_cuda_cflags") or []), arch, smem99)
         name = f"{name}_sm{arch.rstrip('a')}"
     return _nvcc.load_extension(name, sources, **kwargs)
 

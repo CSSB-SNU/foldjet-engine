@@ -55,6 +55,11 @@ ARCH_FLAGS = {
 }
 
 
+#: sm_86 builds of a source that differ from the shared text: ``wide_ops_sm86.cu`` is ``wide_ops.cu`` with the e4m3 front ``k1w8`` (``cvt .e4m3x2``,
+#: sm_89+) left out (tests/cpu/test_sm86_source_variants.py keeps the two in step)
+SM86_SOURCES = {"wide_ops.cu": "wide_ops_sm86.cu"}
+
+
 def _build(name: str, source: str, arch: int, extra: tuple[str, ...] = (), cextra: tuple[str, ...] = ()):
     """One build of ``sm80/<source>`` for ``arch`` (80: ``name``; 120: ``name_sm120``, or ``name_sm86`` on an sm_86 card: the same 99 KB build)."""
     ensure_cuda_home()
@@ -62,6 +67,8 @@ def _build(name: str, source: str, arch: int, extra: tuple[str, ...] = (), cextr
 
     if arch == 120 and building_sm86():  # an sm_86 card (or FOLDJET_ENGINE_BUILD_ARCH=sm86 for a GPU-less build)
         arch = 86
+    if arch == 86 and source in SM86_SOURCES:  # the sm_86 text of a source whose A100 / RTX 5090 text must stay byte-identical (their artifact keys)
+        source = SM86_SOURCES[source]
     return load_extension(
         name=name if arch == 80 else f"{name}_sm{arch}",
         sources=[str(_dir / source)],

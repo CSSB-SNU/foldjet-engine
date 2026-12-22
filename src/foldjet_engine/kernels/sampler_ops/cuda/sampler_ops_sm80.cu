@@ -17,7 +17,7 @@
 #include <climits>
 #include <cuda_bf16.h>
 
-#if !defined(MWE_SM120) || defined(MWE_SM86)  // the RTX 5090 (sm_120a build, kernels/_sm120.py) has programmatic dependent launch: the H100 chain keeps it there (the sm_86 build, RTX A5000 / A6000, has none: plain launches)
+#ifndef MWE_SM120  // the RTX 5090 (sm_120a build, kernels/_sm120.py) has programmatic dependent launch: the H100 chain keeps it there
 #define volatile(...) volatile("")
 #define cudaLaunchAttributeProgrammaticStreamSerialization cudaLaunchAttributeIgnore
 #endif
@@ -27,7 +27,7 @@
 #include "sampler_ops.cu"
 #undef PYBIND11_MODULE
 #pragma pop_macro("PYBIND11_MODULE")
-#if !defined(MWE_SM120) || defined(MWE_SM86)
+#ifndef MWE_SM120
 #undef volatile
 #undef cudaLaunchAttributeProgrammaticStreamSerialization
 #endif

@@ -20,6 +20,7 @@ def ext():
     return load_extension(
         name="sampler_ops_sm80",
         sources=[str(_dir / "sampler_ops_sm80.cu")],
+        smem99=False,  # sm_86 (no programmatic dependent launch): the A100 text (``#ifndef MWE_SM120``) as it is; the 5090 keeps its MWE_SM120 text
         extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80"), f"-I{_dir}"],
         extra_cflags=["-std=c++17"],
         verbose=False,
