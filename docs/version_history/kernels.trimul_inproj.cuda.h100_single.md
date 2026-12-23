@@ -20,3 +20,9 @@
 - `kernels/trimul_inproj/cuda/h100_b200style.py` (D256, ESMFold2): the `dwp` / `dw` GEMMs and xn emission are skipped when frozen. Switch: `FJE_TRIMUL_FROZEN_BWD=0`.
 - ef2inv (ESMFold2-fast, 5o45 chain A, BL 60), same-process alternating CUDA graph, 6 warm reps: off 137.0 ms (spread 0.3), frozen 119.7 ms (spread 0.2) = 1.144x.
 - No `backend_versions` bump: the judged train cases make every parameter require grad, so the frozen path is never judged.
+
+- (2026-12-24, r1bd1): the row-padded plane's key strip is no longer zero-filled in a design (frozen) run. `Plan._rect_contract` (tri) and `_rect_contract_bwd` (dl, dr) ran a strided `zero_()`
+  of `[128, R, Lp - R]` per call (3 per block, 408 fill kernels per BoltzDesign1 step). With no parameter requiring grad (`FROZEN_BWD`, `forward_unpad(..., nofill=True)` /
+  `backward_frozen_unpad`) every kernel reads the strip per element and drops it on store (no weight gradient reduces over it), so it stays unwritten. Not taken when any parameter needs a gradient.
+  Outputs / dx bit-identical (`tests/gpu/test_trimul_rowpad_d128.py`, the copy-free vs padded-plane equality at frozen=True). BoltzDesign1 229 tokens: elementwise kernels 574 -> 166 calls, 0.74 ms of the
+  123.6 ms kernel time. No `backend_versions` bump (bit-identical; no judged token changes).
