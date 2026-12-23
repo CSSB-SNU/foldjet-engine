@@ -53,11 +53,15 @@ def prebuild(target, rows):
         # as above with the tail tile handled, one extension per source
         if needs("triangle_attention_fwd_sm90"):
             yield h100_up64.core_t64
+            yield ft.partial(h100_up64.core_t64, (), True)  # the granule-16 copy (opt-in ``FJE_TRIATTN_FINE``: a length that is a multiple of 16, not of 64)
         if needs("triangle_attention_front_sm90", "triangle_attention_tail_sm90", "triangle_attention_gate_bwd_sm90", "triangle_attention_head_bwd_sm90", "triangle_attention_wgrad_sm90"):
             yield h100_up64.front_tail
+            yield ft.partial(h100_up64.front_tail, True)
         if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90"):
             yield h100_up64.bwd
             yield ft.partial(h100_up64.bwd, ("TB_RW=3",))  # the query side's 6-row groups (``h100_up64.q8_plan``)
+            yield ft.partial(h100_up64.bwd, (), True)
+            yield ft.partial(h100_up64.bwd, ("TB_RW=3",), True)
         # the len64 tail-tile copies (lengths that are multiples of 64, not of 128: h100_t64): the same loaders the dispatch calls
         if needs(like="_t64_sm90"):
             from . import h100_t64

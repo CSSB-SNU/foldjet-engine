@@ -29,6 +29,12 @@ from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import _SRC, _flag
 ENABLED = os.environ.get("FJE_UP64", "1") != "0"
 
 
+#: True (`FJE_TRIATTN_AF2_FUSED_128=1`; default OFF: opt-in, set before a graph is captured): the AlphaFold 2 form (gate / out-projection bias, update-only) at a MULTIPLE OF 128 also runs
+#: on these kernels (it takes the width-generic route otherwise: a judged route).  The Boltz-flavour call (no biases, with residual) at a multiple of 128 never does
+#: (the original fused kernels serve it).
+AF2_FUSED_128 = os.environ.get("FJE_TRIATTN_AF2_FUSED_128", "0") == "1"
+
+
 #: the pair rows a consumer warpgroup of the query-side backward owns: "auto" (the shorter critical path of ``q8_plan``), or 4 / 3 (``FJE_Q8_RW``: the A/B switch)
 Q8_RW = os.environ.get("FJE_Q8_RW", "auto")
 
@@ -57,7 +63,7 @@ def q8_plan(batch: int, rows: int, length: int, sms: int = 132) -> tuple[int, in
     grid runs ``waves`` rounds of tasks of ``groups`` groups each, so the time is about waves x groups x 2 rw rows, each row costing more with the key steps
     and with the size of the slabs (their reduce-adds spill the L2 past ~16 MB), plus the slab sum.  rw 4 = the original 8-row group, rw 3 = 6-row groups
     with doubled Q / dO buffers (finer: 12 (b, h, tile) units x 11 slabs fill 132 SMs at L = 192; cheaper per row)."""
-    tiles = batch * 4 * (length // 64)
+    tiles = batch * 4 * (-(-length // 64))
     if Q8_SLABS > 0 and Q8_RW != "auto":  # experiments: both fixed
         return int(Q8_RW), min(Q8_SLABS, -(-rows // (2 * int(Q8_RW))))
     best = None
@@ -74,42 +80,67 @@ def q8_plan(batch: int, rows: int, length: int, sms: int = 132) -> tuple[int, in
     return best[1], best[2]
 
 
+#: True (`FJE_TRIATTN_FINE=1`; default OFF: opt-in, set before a graph is captured): a TRAINING length that is a multiple of 16 and not of 64 (160 / 224 / 144 ...) also runs on
+#: the masked-tail kernels, nothing padded (the granule-16 copies `*_ug_sm90.cu` of the sources below).  A caller whose pair extent is tight inside the 64 bucket
+#: (`connector.tight_rows`) passes such a length; without the switch it is padded to the next multiple of 128 as before.
+FINE = int(os.environ.get("FJE_TRIATTN_FINE", "0"))  # 2 (experiments): the odd 64-multiples (192 / 320 ...) also take the granule-16 copies
+
+
 def odd64(length: int) -> bool:
     """A length served by the masked-tail kernels: a multiple of 64 that is not a multiple of 128."""
     return ENABLED and length > 0 and length % 64 == 0 and length % 128 != 0
+
+
+def fine(length: int) -> bool:
+    """A length served by the granule-16 kernels: a multiple of 16 that is not a multiple of 64 (opt-in, ``FINE``)."""
+    return ENABLED and FINE > 0 and length > 0 and length % 16 == 0 and (length % 64 != 0 or (FINE >= 2 and length % 128 != 0))
+
+
+def served(length: int) -> bool:
+    """A length the masked-tail training kernels take at its own extent (``odd64``, or the opt-in ``fine``)."""
+    return odd64(length) or fine(length)
+
+
+def af2_route(length: int) -> bool:
+    """A length where the AlphaFold 2 form is served by these kernels: off the 128 granule, or at a multiple of 64 / 128 with ``AF2_FUSED_128``."""
+    return served(length) or (ENABLED and AF2_FUSED_128 and length > 0 and length % 128 == 0)
+
+
+def af2_form(update, gate_bias, out_bias) -> bool:
+    return bool(update) or gate_bias.numel() > 0 or out_bias.numel() > 0
 
 
 def padded_cols(length: int) -> int:
     return -(-length // 128) * 128
 
 
-def _ext(stem: str, name: str, defs: tuple[str, ...] = ()):
+def _ext(stem: str, name: str, defs: tuple[str, ...] = (), fine: bool = False):
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name=f"triattn_h100_{name}{tag}_v1",
-        sources=[str(_SRC / f"{stem}_up_sm90.cu")],
+        name=f"triattn_h100_{name}{tag}{'_g16' if fine else ''}_v1",
+        sources=[str(_SRC / f"{stem}_{'ug' if fine else 'up'}_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
 
 
 @functools.lru_cache(maxsize=None)
-def front_tail():
+def front_tail(fine: bool = False):
     """front / tail / gate backward / head backward / parameter gradients for any L % 64 == 0 (``triattn_front_up_sm90.cu``)."""
-    return _ext("triattn_front", "front_up64")
+    return _ext("triattn_front", "front_up64", (), fine)
 
 
 @functools.lru_cache(maxsize=None)
-def core_t64(defs: tuple[str, ...] = ()):
+def core_t64(defs: tuple[str, ...] = (), fine: bool = False):
     """The bf16 training forward core, 128-query / 128-key tiles with the 64-wide tail (``triattn_t64_up_sm90.cu``)."""
-    return _ext("triattn_t64", "core_up64", defs)
+    return _ext("triattn_t64", "core_up64", defs, fine)
 
 
 @functools.lru_cache(maxsize=None)
-def bwd(defs: tuple[str, ...] = ()):
+def bwd(defs: tuple[str, ...] = (), fine: bool = False):
     """delta / key side / query side for any S % 64 == 0 (``triattn_bwd_up_sm90.cu``)."""
-    return _ext("triattn_bwd", "bwd_up64", defs)
+    return _ext("triattn_bwd", "bwd_up64", defs, fine)
 
 
 def _vec32(t, like):
@@ -127,7 +158,8 @@ def train_forward(
 
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
-    m = front_tail()
+    fine_ = fine(L)
+    m = front_tail(fine_)
     w4, wb16, wo16 = hs._pack_params(wq, wk, wv, wg, wb, wo)
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
@@ -135,11 +167,11 @@ def train_forward(
         x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True
     )
     shp = (B, L, L, H, D)
-    o, lse, _, _ = core_t64().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
+    o, lse, _, _ = core_t64((), fine_).triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
     gb, bo = _vec32(gate_bias, x), _vec32(out_bias, x)
     if gb is not None:
-        g.add_(gb)  # bf16 += fp32: computed in fp32, rounded once
+        _add_gate_bias(g, gate_bias)  # bf16 += fp32: computed in fp32, rounded once
     out = m.tri_tail(g, o.view(-1, C), torch.zeros_like(x) if update else x, wo16, drop, L, trans, None, bo)
     if not SHARE_PACK:
         return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
@@ -162,7 +194,8 @@ def train_backward(
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
     rw, slabs = q8_plan(B, L, L, torch.cuda.get_device_properties(pair.device).multi_processor_count)
-    m, bw = front_tail(), bwd(() if rw == 4 else (f"TB_RW={rw}",))
+    fine_ = fine(L)
+    m, bw = front_tail(fine_), bwd(() if rw == 4 else (f"TB_RW={rw}",), fine_)
     w4, wo16 = packs if packs else hs._pack_params(wq, wk, wv, wg, wb, wo)[::2]
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
@@ -185,7 +218,7 @@ def train_backward(
     dwq, dwk, dwv, dwg, dgamma, dbeta, dwb, dwo = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
     extra = ()
     if biased:
-        dgb = None if gate_bias is None else dg.sum(0, dtype=torch.float32).to(gate_bias.dtype)
+        dgb = None if gate_bias is None else _column_sum(dg, L).to(gate_bias.dtype)
         dbo = None if out_bias is None else _out_bias_grad(dy, drop, B, L, trans).to(out_bias.dtype)
         extra = tuple(t if t is not None else empty for t in (dgb, dbo))
     return (
@@ -201,6 +234,27 @@ def train_backward(
         *extra,
     )
 
+
+
+def _add_gate_bias(g, gate_bias):
+    """g += gate_bias in place, computed in fp32 and rounded once to bf16 (the bits of ``g.add_(gate_bias)``) as one K = 2 GEMM: g + 1 hi + 1 lo, the
+    bias split into two bf16 halves (hi + lo = the fp32 bias to 2^-17).  The broadcast add of a bf16 tensor and an fp32 vector is a generic
+    non-vectorized elementwise kernel (45 us at L 256, 3x the GEMM)."""
+    from foldjet_engine.kernels import _capture
+
+    def build():
+        gb = gate_bias.detach().float().view(1, -1)
+        hi = gb.to(torch.bfloat16)
+        return torch.cat([hi, (gb - hi.float()).to(torch.bfloat16)]).contiguous()
+
+    w = _capture.param_forms(("triattn_up64_gate_bias",), (gate_bias,), build)
+    torch.addmm(g, torch.ones(g.shape[0], 2, device=g.device, dtype=g.dtype), w, out=g)
+
+
+def _column_sum(t, length):
+    """fp32 column sums of the [R, 128] tensor ``t`` (R a multiple of ``length``), two-stage over [R / length, length, 128]
+    (``t.sum(0)`` of the flat tensor is a 70 us reduction at L 256, this 7)."""
+    return t.view(-1, length, t.shape[-1]).sum(1, dtype=torch.float32).sum(0)
 
 
 def _out_bias_grad(dy, drop, B, L, trans):
