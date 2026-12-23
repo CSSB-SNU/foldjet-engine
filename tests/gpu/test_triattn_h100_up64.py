@@ -267,3 +267,141 @@ def test_af2_triangle_attention_masked_tail_dropout_matches_padded(starting: boo
     assert _rel(out["native"][0], out["padded"][0]) < 1.2e-2
     for a, b in zip(out["native"][1], out["padded"][1], strict=True):
         assert _rel(a, b) < 2e-2
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("L, B", [(160, 1), (224, 1), (144, 1), (160, 2)])
+def test_triangle_attention_fine_granule_vs_float64(L: int, B: int, starting: bool) -> None:
+    """``h100_up64.FINE`` (opt-in, ``FJE_TRIATTN_FINE``): a length that is a multiple of 16 and not of 64 (160 / 224: 32-row tail, 144: 16-row tail) runs at its own
+    extent on the granule-16 copies of the masked-tail kernels: output, input gradient and every parameter gradient against float64, no worse than the
+    padded route (switch off: padded to the next multiple of 128); the default (switch off) never takes the kernels."""
+    _needs_h100()
+    from foldjet_engine.kernels.integrations import triattn_h100_sm90 as integ
+
+    torch.manual_seed(0)
+    c = _init(TriangleAttention(128, 4, starting=starting, master_weights=True, backend="cuda", p_drop=0.0).cuda().train())
+    torch.manual_seed(0)
+    ref = _init(TriangleAttention(128, 4, starting=starting, master_weights=True, backend="pytorch", p_drop=0.0).cuda().train()).double()
+    g = torch.Generator(device="cuda").manual_seed(L + B)
+    x = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(B, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 5 :] = False
+    assert not integ._native_train(integ.FUSED, x)  # default: padded
+    y_ref, g_ref = _run(ref, x, mask, dy, torch.float64)
+    errs = {}
+    for tag, on in (("padded", False), ("fine", True)):
+        up.FINE = int(on)
+        try:
+            assert integ._native_train(integ.FUSED, x) == on
+            y, gr = _run(c, x, mask, dy, torch.bfloat16)
+            y2, gr2 = _run(c, x, mask, dy, torch.bfloat16)
+        finally:
+            up.FINE = False
+        for a, b in zip([y, *gr], [y2, *gr2], strict=True):
+            assert torch.equal(a, b)  # a run reproduces itself
+        errs[tag] = [_rel(y, y_ref), *(_rel(a, b) for a, b in zip(gr, g_ref, strict=True))]
+    for e_fine, e_pad in zip(errs["fine"], errs["padded"], strict=True):
+        assert e_fine < 1.2e-2, errs
+        assert e_fine <= 1.25 * e_pad + 1e-4, errs
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("residual", [True, False])
+def test_af2_triangle_attention_fine_granule_vs_float64(starting: bool, residual: bool) -> None:
+    """The AlphaFold 2 form (gate / out-projection bias, update-only) at L = 160 on the granule-16 kernels (``FINE``), against float64."""
+    _needs_h100()
+    L = 160
+    torch.manual_seed(0)
+    c = _af2(starting, "cuda")
+    torch.manual_seed(0)
+    ref = _af2(starting, "pytorch").double()
+    g = torch.Generator(device="cuda").manual_seed(L)
+    x = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 9 :] = False
+    y_ref, g_ref = _run_af2(ref, x, mask, dy, torch.float64, residual)
+    errs = {}
+    for tag, on in (("padded", False), ("fine", True)):
+        up.FINE = int(on)
+        try:
+            y, gr = _run_af2(c, x, mask, dy, torch.bfloat16, residual)
+        finally:
+            up.FINE = False
+        errs[tag] = [_rel(y, y_ref), *(_rel(a, b) for a, b in zip(gr, g_ref, strict=True))]
+    names = ["y", "dx", *(n for n, _ in c.named_parameters())]
+    for n, e_f, e_p in zip(names, errs["fine"], errs["padded"], strict=True):
+        assert e_f < 1.2e-2, (n, errs)
+        assert e_f <= 1.25 * e_p + 1e-4, (n, errs)
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("L, B", [(256, 1), (384, 1), (256, 2)])
+def test_af2_triangle_attention_multiple_of_128_flag_vs_float64(L: int, B: int, starting: bool, residual: bool) -> None:
+    """``h100_up64.AF2_FUSED_128`` (opt-in, ``FJE_TRIATTN_AF2_FUSED_128``): the AlphaFold 2 form at a multiple of 128 on the masked-tail kernels (default:
+    the width-generic route): output / dx / every parameter gradient against float64, no worse than the generic route; the Boltz-flavour call
+    at a multiple of 128 never takes them."""
+    _needs_h100()
+    from foldjet_engine.kernels.integrations import triattn_h100_sm90 as integ
+
+    torch.manual_seed(0)
+    c = _af2(starting, "cuda")
+    torch.manual_seed(0)
+    ref = _af2(starting, "pytorch").double()
+    g = torch.Generator(device="cuda").manual_seed(L + B)
+    x = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(B, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 37 :] = False
+    xr = x.clone().requires_grad_(True)
+    assert integ._train_kind(c, xr, mask, update=not residual) == integ.GENERIC  # default: judged route
+    y_ref, g_ref = _run_af2(ref, x, mask, dy, torch.float64, residual)
+    errs = {}
+    for tag, on in (("generic", False), ("fused", True)):
+        up.AF2_FUSED_128 = on
+        try:
+            assert (integ._train_kind(c, xr, mask, update=not residual) == integ.FUSED) == on
+            y, gr = _run_af2(c, x, mask, dy, torch.bfloat16, residual)
+        finally:
+            up.AF2_FUSED_128 = False
+        errs[tag] = [_rel(y, y_ref), *(_rel(a, b) for a, b in zip(gr, g_ref, strict=True))]
+    names = ["y", "dx", *(n for n, _ in c.named_parameters())]
+    for n, e_f, e_g in zip(names, errs["fused"], errs["generic"], strict=True):
+        assert e_f < 1.2e-2, (n, errs)
+        assert e_f <= 1.25 * e_g + 1e-4, (n, errs)
+    plain = _init(TriangleAttention(128, 4, starting=starting, master_weights=True, backend="cuda", p_drop=0.0).cuda().train())
+    up.AF2_FUSED_128 = True
+    try:
+        assert not integ._native_train(integ.FUSED, x) and not integ._tail_route(L, 0, [None] * 11 + [x.new_empty(0)] * 2)
+        assert integ._train_kind(plain, xr, mask) == integ.FUSED
+    finally:
+        up.AF2_FUSED_128 = False
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("residual", [True, False])
+def test_af2_multiple_of_128_flag_dropout_matches_generic(starting: bool, residual: bool) -> None:
+    """The judged AlphaFold 2 rows train with ``p_drop = 0.25``: with the dropout live (one seed: the same draw) the opt-in masked-tail route
+    (``AF2_FUSED_128``) and the width-generic route agree to the bf16 rounding, the parameter gradients included."""
+    _needs_h100()
+    L = 256
+    torch.manual_seed(0)
+    c = _af2(starting, "cuda", p_drop=0.25)
+    g = torch.Generator(device="cuda").manual_seed(3)
+    x = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 20 :] = False
+    out = {}
+    for tag, on in (("generic", False), ("fused", True)):
+        up.AF2_FUSED_128 = on
+        try:
+            torch.manual_seed(11)
+            out[tag] = _run_af2(c, x, mask, dy, torch.bfloat16, residual)
+        finally:
+            up.AF2_FUSED_128 = False
+    assert _rel(out["fused"][0], out["generic"][0]) < 1.2e-2
+    for a, b in zip(out["fused"][1], out["generic"][1], strict=True):
+        assert _rel(a, b) < 2e-2

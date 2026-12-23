@@ -24,3 +24,8 @@
   gate bias is added to g after the front (fp32, one rounding, in place), the out bias goes to the tail's existing `bo` (fp32 before the dropout scale), the
   update-only form runs the tail on a zero residual pair and seeds the input gradient with zeros; d gate bias and d out bias are torch column sums
   (dg; dy o drop). Before: these modules took the width-generic path padded to 128. Module level (CUDA graph, same process): 1.7-2.4x at L 192 / 320 / 448.
+- (2026-12-23, f3tri): two opt-in additions, both default OFF, no existing `.cu` touched, no `backend_versions` bump. (1) `FJE_TRIATTN_AF2_FUSED_128=1`: the AF2 flavour at
+  multiples of 128 takes this route (`af2_route`, `af2_form`); the gate-bias add is a K=2 addmm (bit-identical to fp32 add then round) and d gate bias a 4-D column sum.
+  Module fwd+bwd, CUDA graph: L256 1.33x, L384 1.33x (frozen 1.12-1.14x). (2) `FJE_TRIATTN_FINE=1`: granule-16 copies (`triattn_{front,t64,bwd}_ug_sm90.cu`, artifacts
+  `*_g16`) serve L % 16 == 0, L % 64 != 0 (`fine`, `served`); lse/delta rows padded to ceil64(S). Boltz flavour L160 254 us (up route at the 192 caller granule: 304 us), L224 415 us (pad128 548 us).
+  Known: ptxas C7520 on the ug `triattn_bwd_kv` (ceil query-step count; four source forms tried).
