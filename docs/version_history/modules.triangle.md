@@ -655,7 +655,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   used to cost a whole 64-token tile (K1 two-row tiles, K3 warpgroup items); now 4 (or 2) rows x the tail tokens share one tile
   (`kernels/trimul_inproj/cuda/h100_b200style_tailpack.py`; K1 `h100_b200style_direct.front(tail=True)`, K3 `h100_b200style_static.output_kernel(tail=True)`).
   Switches (registered, off): `FJE_TRIMUL_TAILPACK` (1 = K3 packed items, 2 = + wave-balanced K3 schedule) and `FJE_TRIMUL_TAILPACK_K1`. Planes and y are bit-identical to
-  the unpacked route (same products, same order); new kernels `mw_b200style_k1_direct[_bal]_tp`, `mw_b200style_k3_static[_bal]_tp`. Real RFD4 trunk (14 layers,
+  the unpacked route (same products, same order); new kernels `mw_b200style_k1_direct[_bal]_tp`, `mw_b200style_k3_static[_bal]_tp`. The plain (384, 256) row-padded K1 / K3 that the RFD4 route also loads (`mw_b200style_k1_direct[_bal]`, K3 `mma_n`) were JIT-only before: now planned too. Real RFD4 trunk (14 layers,
   graph, alternating A/B, 9 warm reps): 1.048 / 1.047 / 1.035 at 208 / 272 / 336 (K1 + K3 packed, balanced K3), below the 1.05 keep line: not default, no
   `version` / `backend_versions` change, no judged case affected.
 
