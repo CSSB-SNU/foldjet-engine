@@ -1203,7 +1203,8 @@ def backward(
             from . import h100_b200style_unpad as UP
 
             if skip_dead:
-                UP.lnin_bwd_skip(dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), n, x.shape[1])
+                xst = xs.t().contiguous()   # the mean row and the rstd row of the saved statistics in one copy kernel (was two)
+                UP.lnin_bwd_skip(dxn, x.view(-1, d), dy2, xst[0], xst[1], gi, dx.view(-1, d), n, x.shape[1])
             else:
                 UP.lnin_bwd(
                     dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1], wgrad

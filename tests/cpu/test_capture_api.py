@@ -245,6 +245,7 @@ def test_public_names():
         "mutable_weights",
         "refresh_static_inputs",
         "release_static_inputs",
+        "shared_form",
         "signature",
         "static_inputs",
         "static_weights",
