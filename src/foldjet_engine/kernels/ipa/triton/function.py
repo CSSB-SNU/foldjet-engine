@@ -12,5 +12,5 @@ def ipa_attention_triton(q_scalar, k_scalar, q_point, k_point, bias, mask, w, sc
     """``attn`` ``[B, Q, K, H]`` through the Triton kernels (``main.py``); see ``kernels/ipa/common.py`` for the backward."""
     return ipa_attention(
         q_scalar, k_scalar, q_point, k_point, bias, mask, w, scalar_weight, logit_scale,
-        fwd=ipa_attn_fwd, bwd=ipa_attn_bwd,
+        fwd=ipa_attn_fwd, bwd=ipa_attn_bwd, exact_bwd=True,
     )

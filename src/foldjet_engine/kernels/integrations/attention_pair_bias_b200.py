@@ -2073,7 +2073,7 @@ def _inference32_x(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra):
     No padded copy of the [L, L, d_pair] fp32 pair (18 GB at L 2976 x 512)."""
     B, L = single.shape[:2]
     H, _, dhp, W, D, dp = _geometry32(leaves)
-    E, X = _rows().ext(), _rows().ext_x()
+    E, X = _rows().ext(), _rows().ext_x32i()  # X: the inference-only pair pass (no row-stat / transposed-copy outputs: apb_pair32x_inf_sm90.cu)
     lq = L if L % 64 == 0 else -(-L // 128) * 128  # H100: an odd 64-multiple runs as it is (the core: 64-row tiles)
     dev = single.device
     with torch.cuda.device(dev):

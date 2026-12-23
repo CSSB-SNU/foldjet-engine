@@ -141,3 +141,28 @@ def test_x_training_vs_fp64(d_single: int, d_pair: int, heads: int, extra: bool,
         worst.append((e_k / tol, name, e_k, e_r))
     worst.sort(reverse=True)
     assert worst[0][0] <= 5, f"RED: {worst[:3]}"
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)), reason="H100 only")
+@pytest.mark.parametrize(("heads", "dp"), [(16, 448), (16, 320), (8, 512)])
+@pytest.mark.parametrize(("length", "lo"), [(256, 0), (224, 256), (1024, 0)])
+def test_x32_inference_pair_pass_equals_shared_kernel(heads: int, dp: int, length: int, lo: int) -> None:
+    """The inference-only fp32 pair pass (``ext_x32i``: apb_pair32x_inf_sm90.cu) writes ``ext_x``'s ``pair_bias32_fwd_x`` result (the same
+    kernel body without the optional ST / TP outputs the inference path never passes): the same masked keys, values within fp32 rounding of
+    each other (the compiler contracts the layer-norm products differently in the two kernels: <= 1e-6 absolute on O(1) biases, six orders
+    below the TF32 core's own error)."""
+    from foldjet_engine.kernels.augmented_attention.cuda import apb
+
+    g = torch.Generator(device="cuda").manual_seed(3)
+    z = torch.randn(length * length, dp, generator=g, device="cuda")
+    wf = torch.randn(heads, dp, generator=g, device="cuda") * 0.05
+    mask = torch.arange(length, device="cuda") < length - 7
+    lq = lo or length
+    outs = []
+    for ext in (apb.ext_x(), apb.ext_x32i()):
+        out = torch.full((heads, lq, lq), 3.0, device="cuda")
+        ext.pair_bias32_fwd_x(z, wf, mask, out, length, lo, 1e-5, float("-inf"))
+        outs.append(out)
+    assert torch.equal(torch.isinf(outs[0]), torch.isinf(outs[1]))
+    fin = torch.isfinite(outs[0])
+    assert (outs[0][fin] - outs[1][fin]).abs().max().item() <= 2e-6

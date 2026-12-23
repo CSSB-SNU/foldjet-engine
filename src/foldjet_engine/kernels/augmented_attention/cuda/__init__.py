@@ -617,6 +617,7 @@ def prebuild(target, rows):
                 for r in rows
             ):
                 calls.append(apb.ext_x)  # the H100 passes of apb.X_CASES (apb_rows_x_sm90.cu: inference and training)
+                calls.append(apb.ext_x32i)  # the fp32 inference pair pass of apb.X_CASES (apb_pair32x_inf_sm90.cu)
         if any(
             k.startswith(
                 (
@@ -646,8 +647,12 @@ def prebuild(target, rows):
                 }
                 for opts in sorted(optsets):
                     calls.append(ft.partial(sm90_atom.kernel_cubin, kind, tf32, opts))
+                    if kind == "post":  # the one-warpgroup build the small step sizes take (sm90_atom.post_warps)
+                        calls.append(ft.partial(sm90_atom.kernel_cubin, kind, tf32, opts, sm90_atom.NWARP))
                     if not tf32 and kind in ("pre", "pre_split", "post"):  # the fp32-stream twins of the bf16 inference rows (SF32: a float32 single beside bf16 cond / pair)
                         calls.append(ft.partial(sm90_atom.kernel_cubin, kind, False, (*opts, "SF32")))
+                        if kind == "post":
+                            calls.append(ft.partial(sm90_atom.kernel_cubin, kind, False, (*opts, "SF32"), sm90_atom.NWARP))
         # the opt-in FP8 route (docs/fp8.md, sm90_atom.f8: bf16 inference, the options inside f8.OPTIONS): pre90_f8 / post90_f8 at each
         # minb f8._minb can pick (1, 3)
         from .sm90_atom import f8 as atom_f8
@@ -670,6 +675,8 @@ def prebuild(target, rows):
             if need(["atom_rms_rows_fwd"], "f32" if tf32 else "bf16"):
                 for kind in ("cond", "cond_split", "pre", "pre_split", "post"):
                     calls.append(ft.partial(sm90_atom.kernel_cubin, kind, tf32, ("RMS",)))
+                    if kind == "post":
+                        calls.append(ft.partial(sm90_atom.kernel_cubin, kind, tf32, ("RMS",), sm90_atom.NWARP))
         # the opt-in FP8 route of those rows (f8.OPTIONS has RMS): pre90_f8 / post90_f8 at minb 1 and 3
         if need(["atom_rms_rows_fwd"], "bf16"):
             for kind in ("pre_f8", "post_f8"):
