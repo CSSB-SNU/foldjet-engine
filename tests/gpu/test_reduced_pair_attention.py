@@ -7,7 +7,7 @@ from foldjet_engine.modules.reduced_pair_attention import INF, ReducedPairAttent
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
 
-SHAPES = [(1, 16, 0), (2, 30, 3), (1, 7, 0), (2, 80, 10), (16, 144, 30), (3, 48, 0), (2, 528, 200)]  # (B, N, masked tail)
+SHAPES = [(1, 16, 0), (2, 30, 3), (1, 7, 0), (2, 80, 10), (16, 144, 30), (3, 48, 0), (2, 528, 200), (1, 400, 40), (4, 288, 0), (2, 384, 50)]  # (B, N, masked tail)
 
 
 def _inputs(b, n, tail, seed=0):
@@ -68,3 +68,17 @@ def test_q_and_kv_as_slices_of_one_projection():
     sliced = ReducedPairAttention(backend="cuda")(qkv[..., :192].view(b, n, 12, 16), qkv[..., 192:], z, w, bias, mask)
     packed = ReducedPairAttention(backend="cuda")(q, kv, z, w, bias, mask)
     assert torch.equal(sliced, packed)
+
+
+@pytest.mark.parametrize(("b", "n"), [(1, 17), (2, 80), (4, 288), (1, 528), (2, 384)])
+def test_cta_row_counts_are_bit_identical(b, n):
+    """1, 2 and 4 query rows a CTA (and the automatic choice) compute every row with the same arithmetic."""
+    import math
+
+    from foldjet_engine.kernels.reduced_pair_attention import cuda as K
+
+    q, kv, z, w, bias, mask = _inputs(b, n, n // 8)
+    ext = K._device_ext(z.device)  # noqa: SLF001
+    outs = {r: ext.forward(q, kv, z, w, bias, mask, math.sqrt(1 / 32), math.sqrt(0.5), INF, 0, r) for r in (0, 1, 2, 4)}
+    for r in (1, 2, 4):
+        assert torch.equal(outs[r], outs[0]), r
