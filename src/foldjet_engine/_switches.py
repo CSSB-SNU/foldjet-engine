@@ -70,6 +70,7 @@ NAMES: frozenset[str] = frozenset(
         "FJ_TM_K1WB_OFF",
         "FJ_TM_K1WB_REM",
         "FJ_TM_K3U_CFG",
+        "FJ_TM_MEMBWD",
         "FJ_TM_PAD_SKIP",
         "FJ_TM_ROWPAD64",
         "FJ_TM_ROWPAD_EVEN128",
