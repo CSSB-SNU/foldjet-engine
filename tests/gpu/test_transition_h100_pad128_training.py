@@ -56,5 +56,5 @@ def test_valid_rows_equal_the_padded_on_grid_run(rows: int, frozen: bool) -> Non
     assert torch.equal(y, ry[:, :rows])
     assert torch.equal(dx, rdx[:, :rows])
     if not frozen:  # the padded rows add exact zeros to every weight gradient (zero dy rows)
-        for a, b in zip(g, rg):
+        for a, b in zip(g, rg, strict=True):
             assert torch.equal(a, b)
