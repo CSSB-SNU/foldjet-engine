@@ -171,3 +171,36 @@ def test_frozen_membwd_is_bit_identical(length, partial_mask):
                     res = _step(module, pair, cot, keep, lp)
             outs.append(res)
         assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1]), (length, outgoing)
+
+
+@pytest.mark.parametrize("length,partial_mask", [(208, False), (195, True), (201, True), (160, False)])
+def test_frozen_dxnln_is_bit_identical(length, partial_mask):
+    """FJ_TM_DXNLN (``h100_b200style_unpad_dxnln``: the dxn GEMM with the LN_in backward in its epilogue) leaves y and dx bit for bit as the
+    cuBLAS dxn + ``lnin_bwd`` of FJ_TM_MEMBWD."""
+    _needs_h100()
+    torch.manual_seed(0)
+    module = TriangleMultiplication(d_pair=256, d_hidden=256, outgoing=True, p_drop=0.0, master_weights=True, backend="cuda").cuda()
+    with torch.no_grad():
+        randomize(module, torch.Generator(device="cuda").manual_seed(1))
+    for p in module.parameters():
+        p.requires_grad_(False)
+    pair = torch.randn(1, length, length, 256, device="cuda", dtype=torch.bfloat16) * 0.5
+    cot = torch.randn_like(pair) * 0.1
+    keep = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    if partial_mask:
+        keep[:, length - 7 :] = False
+        keep[:, 3] = False
+    lp = trimul_h100.training_pad(length)
+    old = HB.DXNLN
+    try:
+        for outgoing in (True, False):
+            module.outgoing = outgoing
+            outs = []
+            for flag in (False, True):
+                HB.DXNLN = flag
+                for _ in range(2):
+                    res = _step(module, pair, cot, keep, lp)
+                outs.append(res)
+            assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1]), (length, outgoing)
+    finally:
+        HB.DXNLN = old
