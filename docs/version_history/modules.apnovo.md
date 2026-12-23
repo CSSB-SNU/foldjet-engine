@@ -96,3 +96,13 @@ Each entry: `- **N** (date): text`.
   `tests/gpu/test_apnovo_train.py` adds `test_gated_attention` (self and cross layouts, bias / no bias, a batch item without a valid key, every gradient against float64
   autograd) and `test_block_prep` (cats with a zero bias part, folds, every gradient scattered back).
 - (2026-12-22): `APNovoDenoiser.bind_static` returns the motif side it built; new `use_static(bound)` and `rebind_static(bound, source, x)` (in-place copy into an older side's memory, re-signed for `x`) replace FoldJet's use of the private `_static` / `_static_signature`. No output of an existing path changes (neither `version` nor `backend_versions`), no kernel source touched (prebuild plan unchanged). Tests: `tests/gpu/test_apnovo_step.py::test_rebind_static_in_place`, `::test_rebind_static_refuses_other_shapes_and_unbound`.
+- (2026-12-24, q2rfd; neither `version` nor `backend_versions` bumped: outputs bit-identical, see the judge note): inference `cuda` backend, the blocks' conditioning modulation
+  (`qhat @ W` for all 32 blocks, `[NB, B L, 3072]` fp32). It was one `baddbmm` with the broadcast bias as C: PyTorch first copied the bias into the whole
+  629 MB (B = 8, L = 200) output (`direct_copy`), then the GEMM read and rewrote it (the profile of one captured step: 742 us GEMM + 384 us copies of 5.8 ms). Now
+  (`model._MQ_MODE`, default 3) one `bmm` without bias (L = 200: 288 us) and the bias is added inside the three modulation kernels of each block
+  (`kernels/apnovo_step/mq.cu`, own extension `apnovo_mq_v1`, `mod_ln_bias`: `mod_ln_k` line for line with `sc += bias[off ..]`, `bi += bias[off + C ..]` as fp32 adds of
+  the same two values the cuBLAS epilogue added: same sums). Other modes kept for the record: 0 the old path, 1 per-block `addmm` into one buffer (1.04-1.08x), 2 per-block
+  `addmm` just before its block (python only, 1.06-1.10x). Same-process alternating A/B of the captured sampler (`Run`, B = 8, K = 8, 50 steps, random init, H100, 9 warm
+  reps, cold + 2nd dropped; `~/kw-q2rfd/apn_ab.py`, log `q2apab2_104521`), ms per step, mode 0 -> mode 3: L = 72 (70 real) 3.975 -> 3.577 (**1.111x**), L = 136 (130)
+  5.304 -> 4.847 (**1.094x**), L = 200 (197) 6.084 -> 5.375 (**1.132x**); the whole sampled structures (coordinates, logits) equal bit for bit (max diff 0) in every mode.
+  `tests/gpu/test_apnovo_step.py`: `test_modulation_with_folded_bias_is_the_biased_product`, `test_conditioning_modulation_modes_agree`.

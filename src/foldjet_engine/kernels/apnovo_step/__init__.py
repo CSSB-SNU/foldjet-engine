@@ -31,6 +31,26 @@ def _ext():
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _mq_ext():
+    from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="apnovo_mq_v1",
+        sources=[str(Path(__file__).with_name("mq.cu"))],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cflags=["-O3", "-std=c++17"],
+        verbose=False,
+    )
+
+
+def mod_ln_bias(act: torch.Tensor, delta: torch.Tensor | None, m: torch.Tensor, bias: torch.Tensor, off: int) -> torch.Tensor:
+    """:func:`mod_ln` on ``m + bias`` (``m`` the bias-free modulation product, ``bias`` the fp32 ``[3072]`` row of the block): the same fp32 sums as a product
+    that had the bias as its GEMM epilogue, without the broadcast copy of the bias into the GEMM's output."""
+    return _mq_ext().mod_ln_bias(act, act.new_empty(0) if delta is None else delta, m, bias, off, WARPS)
+
+
 def mod_ln(act: torch.Tensor, delta: torch.Tensor | None, m: torch.Tensor, off: int) -> torch.Tensor:
     """``act += delta`` in place (fp32 ``[R, C]``; skipped for ``None``), then ``sigmoid(m[:, off:off+C]) * LN(act) + m[:, off+C:off+2C]``."""
     return _ext().mod_ln(act, act.new_empty(0) if delta is None else delta, m, off, WARPS)
@@ -81,3 +101,4 @@ def prebuild(target):
     has no requirements row (``APNovoDenoiser`` takes a ``DenoiserInput``, not a tensor kwargs dict), so the list is fixed (``_prebuild.FIXED_LISTS``)."""
     if target.arch in ("sm80", "sm90", "sm100"):
         yield _ext
+        yield _mq_ext

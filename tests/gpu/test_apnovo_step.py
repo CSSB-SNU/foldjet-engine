@@ -305,3 +305,49 @@ def test_rebind_static_refuses_other_shapes_and_unbound():
             model.rebind_static(side_a, side_b, a)
         assert model.bind_static(None) is None  # unbinding gives nothing
         model.use_static(None)
+
+
+@pytest.mark.parametrize("rows", [1, 128, 515])
+def test_modulation_with_folded_bias_is_the_biased_product(rows):
+    """``mod_ln_bias(act, delta, m, bias, off)`` equals ``mod_ln(act, delta, m + bias, off)`` bit for bit (the same fp32 sums), with and without the residual."""
+    from foldjet_engine.kernels import apnovo_step as K
+
+    g = torch.Generator(device="cuda").manual_seed(1)
+    act = torch.randn(rows, 512, device="cuda", generator=g) * 3 + 1
+    m = torch.randn(rows, 3072, device="cuda", generator=g)
+    bias = torch.randn(3072, device="cuda", generator=g)
+    delta = torch.randn(rows, 512, device="cuda", generator=g)
+    for off in (0, 1024, 2048):
+        for d in (None, delta):
+            a1, a2 = act.clone(), act.clone()
+            h1 = K.mod_ln(a1, d, m + bias, off)
+            h2 = K.mod_ln_bias(a2, d, m, bias, off)
+            assert torch.equal(h1, h2), (off, d is None)
+            assert torch.equal(a1, a2)
+
+
+@pytest.mark.parametrize("batch,length", [(1, 64), (6, 128)])
+def test_conditioning_modulation_modes_agree(batch, length):
+    """The four ways of making the blocks' conditioning modulation (``model._MQ_MODE``) give the same denoiser output bit for bit."""
+    from foldjet_engine.modules.apnovo import APNovoConfig, APNovoDenoiser
+    from foldjet_engine.modules.apnovo import model as M
+
+    torch.manual_seed(0)
+    cfg = APNovoConfig(blocks=4, fourier_weight=tuple(torch.randn(256).tolist()), fourier_bias=tuple(torch.rand(256).tolist()))
+    model = APNovoDenoiser(cfg).cuda().eval().requires_grad_(False)
+    for p in model.parameters():
+        p.normal_(0, 0.05)
+    x = _input(batch, length, 8, "cuda")
+    outs = {}
+    previous = M._MQ_MODE[0]
+    try:
+        with torch.no_grad():
+            model.prepare(backend="cuda")
+            for mode in (0, 1, 2, 3):
+                M._MQ_MODE[0] = mode
+                outs[mode] = model(x)
+    finally:
+        M._MQ_MODE[0] = previous
+    for mode in (1, 2, 3):
+        for attr in ("coords", "aatype_logits", "motif_logits"):
+            assert torch.equal(getattr(outs[mode], attr), getattr(outs[0], attr)), (mode, attr)
