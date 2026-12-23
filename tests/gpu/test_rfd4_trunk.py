@@ -169,6 +169,35 @@ def test_h100_inference_takes_steps_of_64_and_training_does_not():
         fast(*rounded)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="the H100 backend")
+@pytest.mark.parametrize("length", [80, 208, 272, 336])
+def test_h100_inference_takes_ragged_extents_of_16(length):
+    """N a multiple of 16 but not of 64 (the tight extent of a design inside its bucket): the ragged attention tail, the pair-bias pass and the pair
+    write match the reference as at a 64-multiple; the next 64-multiple gives the same valid rows up to the bf16 noise."""
+    model = _randomised(RFD4Trunk(CONFIG), 0).cuda().eval()
+    fast = RFD4Trunk(CONFIG, backend="cuda").cuda().eval()
+    fast.load_state_dict(model.state_dict())
+    inputs = _inputs(CONFIG, length, "cuda")
+    gold = _run(model, inputs, train=False, amp=False)
+    rounded = (inputs[0].bfloat16(), inputs[1].bfloat16(), *inputs[2:])
+    base = _run(model, rounded, train=False, amp=True)
+    ours = _run(fast, rounded, train=False, amp=True)
+    for index in (0, 1):  # s, z (masked by _run)
+        assert _error(ours[index], gold[index]) <= 1.2 * _error(base[index], gold[index]), (index, _error(ours[index], gold[index]))
+    wide = -(-length // 64) * 64
+    pad = wide - length
+    s, z, cond, mask = inputs
+    padded = (
+        torch.nn.functional.pad(rounded[0], (0, 0, 0, pad)),
+        torch.nn.functional.pad(rounded[1], (0, 0, 0, pad, 0, pad)),
+        torch.nn.functional.pad(cond, (0, 0, 0, pad)),
+        torch.nn.functional.pad(mask, (0, pad)),
+    )
+    other = _run(fast, padded, train=False, amp=True)
+    assert _error(other[0][:, :length], ours[0]) <= 3 * _error(base[0], gold[0]) + 1e-3
+    assert _error(other[1][:, :length, :length], ours[1]) <= 3 * _error(base[1], gold[1]) + 1e-3
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 def test_triton_stacked_conditioning_weights():
     """The Triton backend keeps all blocks' conditioning weights stacked: an in-place change of one of them is picked up, and a graph

@@ -37,3 +37,4 @@ def prebuild(target):
     yield seqfeat.ext
     yield step_glue.ext
     yield token.ext
+    yield token.ext_rg
