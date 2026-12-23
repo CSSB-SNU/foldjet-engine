@@ -187,3 +187,83 @@ def test_backward_reads_the_forwards_packs(dt_master: bool) -> None:
     assert torch.equal(out[False][0], out[True][0])
     for a, b in zip(out[False][1], out[True][1], strict=True):
         assert torch.equal(a, b)
+
+
+def _af2(starting: bool, backend: str, p_drop: float = 0.0):
+    from foldjet_engine.modules.triangle import TriangleAttentionAF2
+
+    m = _init(TriangleAttentionAF2(128, 4, starting=starting, master_weights=True, backend=backend, p_drop=p_drop).cuda().train())
+    with torch.no_grad():  # the released parameters' biases are not small (gate ~ +-0.5 around 1, out ~ 0.1)
+        m.to_gate.bias.normal_(1.0, 0.5)
+        m.to_out.bias.normal_(0.0, 0.3)
+    return m
+
+
+def _run_af2(m, x, mask, dy, dt, residual):
+    xi = x.detach().clone().to(dt).requires_grad_(True)
+    m.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", torch.bfloat16, enabled=dt == torch.bfloat16):
+        y = m(xi, mask, residual=residual)
+    y.backward(dy.to(y.dtype))
+    return y.detach(), [xi.grad, *(p.grad for p in m.parameters())]
+
+
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("L, B", [(192, 1), (320, 1), (448, 1), (192, 2)])
+def test_af2_triangle_attention_masked_tail_vs_float64(L: int, B: int, starting: bool, residual: bool) -> None:
+    """AlphaFold 2's TriangleAttention (gate bias + out-projection bias, the update-only form) at lengths off the 128 granule: served natively
+    (``h100_up64``, nothing padded), output / dx / every parameter gradient (the two biases among them) against float64, no worse than the padded
+    path (``h100_up64.ENABLED`` off)."""
+    _needs_h100()
+    from foldjet_engine.kernels.integrations import triattn_h100_sm90 as integ
+
+    torch.manual_seed(0)
+    c = _af2(starting, "cuda")
+    torch.manual_seed(0)
+    ref = _af2(starting, "pytorch").double()
+    g = torch.Generator(device="cuda").manual_seed(L + B)
+    x = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(B, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(B, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 37 :] = False
+    xr = x.requires_grad_(True)
+    assert integ._train_kind(c, xr, mask, update=not residual) == integ.FUSED and integ._native_train(integ.FUSED, x)
+    y_ref, g_ref = _run_af2(ref, x, mask, dy, torch.float64, residual)
+    errs = {}
+    for tag, on in (("padded", False), ("native", True)):
+        up.ENABLED = on
+        try:
+            y, gr = _run_af2(c, x, mask, dy, torch.bfloat16, residual)
+        finally:
+            up.ENABLED = True
+        errs[tag] = [_rel(y, y_ref), *(_rel(a, b) for a, b in zip(gr, g_ref, strict=True))]
+    names = ["y", "dx", *(n for n, _ in c.named_parameters())]
+    for n, e_nat, e_pad in zip(names, errs["native"], errs["padded"], strict=True):
+        assert e_nat < 1.2e-2, (n, errs)
+        assert e_nat <= 1.25 * e_pad + 1e-4, (n, errs)
+
+
+@pytest.mark.parametrize("starting", [True, False])
+def test_af2_triangle_attention_masked_tail_dropout_matches_padded(starting: bool) -> None:
+    """With the training dropout live (the same draw: one seed) the masked-tail route and the padded one agree to the bf16 rounding, the
+    parameter gradients (the out-projection bias among them) included."""
+    _needs_h100()
+    L = 192
+    torch.manual_seed(0)
+    c = _af2(starting, "cuda", p_drop=0.25)
+    g = torch.Generator(device="cuda").manual_seed(3)
+    x = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, L, dtype=torch.bool, device="cuda")
+    out = {}
+    for tag, on in (("padded", False), ("native", True)):
+        up.ENABLED = on
+        try:
+            torch.manual_seed(11)
+            out[tag] = _run_af2(c, x, mask, dy, torch.bfloat16, False)
+        finally:
+            up.ENABLED = True
+    assert _rel(out["native"][0], out["padded"][0]) < 1.2e-2
+    for a, b in zip(out["native"][1], out["padded"][1], strict=True):
+        assert _rel(a, b) < 2e-2

@@ -560,6 +560,14 @@ dead 64-key half of the tail key tile is exponentiated as before (p = 0). Switch
 padded route. Not bit-identical to the padded route (the query-side backward is the stream-K kernel, its fp32 sums have another order);
 accuracy vs float64 equals it (`tests/gpu/test_triattn_h100_up64.py`).
 
+AlphaFold 2 flavour (`TriangleAttentionAF2`, gate bias + out-projection bias, update-only form; BindCraft / BindCraft2 / ColabDesign): the same kernels, no new
+kernel source. `triattn_h100_sm90._train_kind` returns `FUSED` for a module with biases or the update-only form at d_pair = d_hidden = 128, 4 heads,
+standard bias orientation, at such a length (before: `GENERIC`, padded to 128). `h100_up64.train_forward` adds the gate bias to the front's g in place (fp32,
+one rounding; the saved g carries it, so the gate backward reads it unchanged), passes the out bias to the tail (`bo`: fp32, before the dropout
+scale, one rounding; the tail already had it for inference) and, for the update-only form, a zero pair as the tail's residual operand;
+`train_backward` seeds dpair with zeros instead of dy (update-only), and makes d gate bias = column sums of dg and d out bias = column sums of
+dy o drop by two torch reductions. The multiples of 128 and every module without these biases keep their routes.
+
 Module training step (fwd + bwd, p_drop 0.25, master weights, CUDA graph, same process alternating, 7 reps, cold + 2nd dropped; L2 not flushed):
 
 | L | padded (ms) | masked tail (ms) | speedup |

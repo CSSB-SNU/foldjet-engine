@@ -11,7 +11,8 @@ core / backward sources with the tail handled) run the pair as it is:
   half (its bias is ``-inf``: p = 0), so the arithmetic of the live part is the padded kernels' (same tile order, same reductions).
 
 A call at a multiple of 128 never reaches them (the original kernels serve it, unchanged).  Only the fused d_pair = d_hidden = 128, four
-heads of 32 channels, training path is here (``triattn_h100_sm90._train_kind``).
+heads of 32 channels, training path is here (with AlphaFold 2's gate / out-projection biases and its update-only form: ``train_forward`` / ``train_backward``
+keyword arguments) (``triattn_h100_sm90._train_kind``).
 """
 # history: docs/version_history/kernels.triangle_attention.cuda.h100_up64.md
 
@@ -111,9 +112,17 @@ def bwd(defs: tuple[str, ...] = ()):
     return _ext("triattn_bwd", "bwd_up64", defs)
 
 
-def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=True, trans=False):
+def _vec32(t, like):
+    return None if t is None or t.numel() == 0 else t.detach().float().contiguous().view(-1)
+
+
+def train_forward(
+    pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=True, trans=False, gate_bias=None, out_bias=None, update=False
+):
     """``h100_sm90.train_forward`` for any L % 64 == 0, nothing padded -> (out, (q, k, v, g, sbias, o, lse)); sbias is [B, 4, L, Lp]
-    (the columns past L are -inf)."""
+    (the columns past L are -inf).  ``gate_bias`` / ``out_bias`` (AlphaFold 2's, [128] each): the gate bias is added to g in fp32 with one
+    rounding (the saved g carries it: the backward reads g as it is), the out bias is the tail's own epilogue term (fp32, before the
+    dropout scale, one rounding); ``update``: the update alone without the residual (the tail's residual operand is a zero pair)."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     B, L, _, _ = pair.shape
@@ -128,7 +137,10 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     shp = (B, L, L, H, D)
     o, lse, _, _ = core_t64().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
-    out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
+    gb, bo = _vec32(gate_bias, x), _vec32(out_bias, x)
+    if gb is not None:
+        g.add_(gb)  # bf16 += fp32: computed in fp32, rounded once
+    out = m.tri_tail(g, o.view(-1, C), torch.zeros_like(x) if update else x, wo16, drop, L, trans, None, bo)
     if not SHARE_PACK:
         return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
     # the backward reads the same bf16 packs (w4, wo16): it gets them instead of packing the parameters again (one launch less); a pack that is
@@ -136,9 +148,14 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse, w4, wo16.clone() if wo16.data_ptr() == wo.data_ptr() else wo16)
 
 
-def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, wgrad=True):
+def train_backward(
+    dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, wgrad=True, gate_bias=None, out_bias=None, update=False
+):
     """``h100_sm90.train_backward`` for any L % 64 == 0 (the saved tensors are ``train_forward``'s here); ``wgrad`` False: the
-    parameter gradients are not made (frozen weights): dpair first, then empty tensors."""
+    parameter gradients are not made (frozen weights): dpair first, then empty tensors.  With ``gate_bias`` / ``out_bias`` (the saved g
+    carries the gate bias): the nine gradients are followed by (d gate bias, d out bias) fp32 -> the biases' dtypes (an empty tensor for an
+    absent one): d gate bias = the column sums of dg, d out bias = those of dy o drop (torch reductions, one pass each).  ``update``: dpair is
+    dx alone (no residual share: the reduce-add goes into zeros)."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     q, k, v, g, sbias, o, lse, *packs = saved
@@ -153,16 +170,24 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     dbias = (torch.empty if FRESH_DBIAS else torch.zeros)(B, H, L, L, device=x.device, dtype=torch.float32)
     dy = dy.contiguous().view(-1, C)
     do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
+    if update:
+        dpair = torch.zeros_like(dpair)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
     dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
     dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, slabs=slabs, fresh=FRESH_DBIAS)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
+    biased = gate_bias is not None or out_bias is not None
     if not wgrad:
-        return (dpair.view(B, L, L, C), *(t.new_empty(0) for t in (lnw, lnb, wq, wk, wv, wg, wb, wo)))
+        return (dpair.view(B, L, L, C), *(t.new_empty(0) for t in (lnw, lnb, wq, wk, wv, wg, wb, wo, *((gate_bias, out_bias) if biased else ()))))
     fp32 = wq.dtype == torch.float32 or lnw.dtype == torch.float32
     dwq, dwk, dwv, dwg, dgamma, dbeta, dwb, dwo = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
+    extra = ()
+    if biased:
+        dgb = None if gate_bias is None else dg.sum(0, dtype=torch.float32).to(gate_bias.dtype)
+        dbo = None if out_bias is None else _out_bias_grad(dy, drop, B, L, trans).to(out_bias.dtype)
+        extra = tuple(t if t is not None else empty for t in (dgb, dbo))
     return (
         dpair.view(B, L, L, C),
         dgamma.to(lnw.dtype),
@@ -173,4 +198,15 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
         dwg.to(wg.dtype),
         dwb.to(wb.dtype),
         dwo.to(wo.dtype),
+        *extra,
     )
+
+
+
+def _out_bias_grad(dy, drop, B, L, trans):
+    """sum over the rows (b, i, j) of dy o drop[b, j] (fp32 [128]): the dropout scale belongs to the row's last index in the kernels' row order
+    (the ending node's pair rows are transposed: j is the pair's first index there)."""
+    s = dy.view(B, L, L, C).sum(2 if trans else 1, dtype=torch.float32)  # [B, L (j), C]
+    if drop.numel():
+        s = s * drop.view(B, L, C).float()
+    return s.sum((0, 1))

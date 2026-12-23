@@ -18,3 +18,9 @@
   torch reduction + add); the backward gets the forward's bf16 weight packs (w4, wo16: saved tensors) instead of packing again. Switches: `FJE_Q8_RW` (auto / 3 / 4),
   `FJE_FRESH_DBIAS=0`, `FJE_UP64_SHARE_PACK=0`. The input gradient is bitwise the 8-row groups' (the dQ rows keep their order; the dbias slab sums differ in fp32
   rounding only); an experiment (switch removed) running the multiples of 128 on these kernels measured 1.053x at L384 and 0.986-0.998x at L256 / L512: not kept.
+
+- (2026-12-23, t3af2): AlphaFold 2 flavour (gate bias + out-projection bias, update-only form) at a length that is a multiple of 64 and not of 128: served
+  by these kernels (`train_forward` / `train_backward` take `gate_bias`, `out_bias`, `update`; no change to a `.cu` file, so no prebuild key changes). The
+  gate bias is added to g after the front (fp32, one rounding, in place), the out bias goes to the tail's existing `bo` (fp32 before the dropout scale), the
+  update-only form runs the tail on a zero residual pair and seeds the input gradient with zeros; d gate bias and d out bias are torch column sums
+  (dg; dy o drop). Before: these modules took the width-generic path padded to 128. Module level (CUDA graph, same process): 1.7-2.4x at L 192 / 320 / 448.

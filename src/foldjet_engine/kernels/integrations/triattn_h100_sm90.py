@@ -136,6 +136,15 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None, update: b
         return None
     plain = _variant(module) == 0 and all(b is None for b in _biases(module))
     if (
+        (not plain or update)
+        and _variant(module) == 0
+        and module.n_head == 4
+        and d_pair == 128
+        and d_hidden == 128
+        and _up().odd64(pair.shape[1])
+    ):  # AlphaFold 2's gate / out-projection biases and the update-only form, at a length off the 128 granule: the masked-tail kernels
+        return FUSED
+    if (
         plain and not update and module.n_head == 4 and d_pair == 128 and d_hidden == 128
     ):  # (the fused backward seeds dpair with dy: the residual)
         return FUSED
@@ -415,7 +424,10 @@ def _fwd_op(
 
         if _up().odd64(pair.shape[1]):  # a multiple of 64, not of 128: the masked-tail kernels, nothing padded
             fused = _up()
-        out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans)
+        kw = {}
+        if fused is _up():  # the masked-tail kernels take the AlphaFold 2 biases and the update-only form
+            kw = {"gate_bias": _opt(gb), "out_bias": _opt(bo), "update": bool(variant & UPDATE)}
+        out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans, **kw)
         return [out, *saved]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
@@ -473,10 +485,15 @@ def _bwd_op(
 
         if _up().odd64(pair.shape[1]):
             fused = _up()
+        kw = {}
+        if fused is _up():
+            kw = {"gate_bias": _opt(gb), "out_bias": _opt(bo), "update": bool(variant & UPDATE)}
         grads = fused.train_backward(
-            dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, wgrad=not (variant & NOWG and FUSED_NOWG)
+            dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, wgrad=not (variant & NOWG and FUSED_NOWG), **kw
         )
-        return [*grads, *(t.new_empty(0) for t in (gb, bo, wt))]
+        if len(grads) == 9:
+            grads = (*grads, *(t.new_empty(0) for t in (gb, bo)))
+        return [*grads, wt.new_empty(0)]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
     )
