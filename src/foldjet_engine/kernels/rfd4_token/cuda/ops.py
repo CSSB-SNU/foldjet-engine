@@ -51,6 +51,23 @@ def ext():
                 extra_cflags=["-std=c++17", "-O3"], extra_ldflags=["-lcublas"])
 
 
+#: The extents an inference forward takes (the ragged attention, ``attn_rg.cu``): a multiple of 16 rows, not of the 64-row tile.
+RAGGED_QUANTUM = 16
+
+
+@functools.lru_cache(maxsize=None)
+def ext_rg():
+    from foldjet_engine.kernels._nvcc import ensure_cuda_home, expand_flags, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "9.0")
+    return load_extension(name="rfd4_tok_rg_sm90", sources=[str(_dir / "attn_rg.cu")], verbose=False,
+                extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "--expt-relaxed-constexpr",
+                                                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+                                                "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-lineinfo", f"-I{_dir}"]),
+                extra_cflags=["-std=c++17", "-O3"])
+
+
 def supported(x: torch.Tensor, bias: torch.Tensor, heads: int, dim_head: int) -> str | None:
     """None when :class:`TokBlock` serves the call, else the reason."""
     if not (x.is_cuda and torch.cuda.get_device_capability(x.device) == (9, 0)):
@@ -61,8 +78,8 @@ def supported(x: torch.Tensor, bias: torch.Tensor, heads: int, dim_head: int) ->
         return "head width 64"
     if bias.dim() != 4 or tuple(bias.shape) != (x.shape[0], heads, x.shape[1], x.shape[1]) or bias.dtype not in (torch.bfloat16, torch.float32):
         return "bias [B, H, N, N] bf16 / fp32"
-    if x.shape[1] % 64 or x.shape[1] > 512:
-        return "N a multiple of 64, <= 512"
+    if x.shape[1] > 512 or x.shape[1] % (64 if torch.is_grad_enabled() else RAGGED_QUANTUM):
+        return f"N a multiple of {64 if torch.is_grad_enabled() else RAGGED_QUANTUM} (inference {RAGGED_QUANTUM}, training 64), <= 512"
     return None
 
 
@@ -269,7 +286,10 @@ class TokBlock(torch.autograd.Function):
         OG = torch.empty(M, D, device=dev, dtype=torch.bfloat16)
         O = torch.empty_like(OG) if train else OG
         lse = torch.empty(B, H, N, **f32) if train else r1
-        E.attn_fwd(QK, P, bias, O, OG, lse, train, FWD_KS if (N // 64) % 2 == 0 else 1)
+        if N % 64:   # an inference extent off the 64-row tile: the ragged forward (one more kernel; the 64-multiples keep theirs)
+            ext_rg().attn_fwd_rg(QK, P, bias, OG, FWD_KS if ((N + 63) // 64) % 2 == 0 else 1)
+        else:
+            E.attn_fwd(QK, P, bias, O, OG, lse, train, FWD_KS if (N // 64) % 2 == 0 else 1)
         if csd is not None:
             csd.join()                       # Wo / Win / Wout cast on the side stream meanwhile
         y1 = torch.addmm(bo16, OG, Wo16.t())

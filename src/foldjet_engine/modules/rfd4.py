@@ -267,10 +267,10 @@ class RFD4AttentionBlock(BackendModule):
         if c.token_dim != 768 or c.token_dim != 64 * c.heads or c.heads not in (12, 16) or c.pair_dim not in (256, 384):
             return "token 768, head width 64, 12 or 16 heads, pair 256 or 384"
         n = s.shape[1]
-        # the token and pair-bias forwards take N in steps of 64; the pair-bias backward only in steps of 128
-        step = 128 if torch.is_grad_enabled() else 64
+        # the token forward (ragged tail) and the pair-bias forward take N in steps of 16; the pair-bias backward only in steps of 128
+        step = 128 if torch.is_grad_enabled() else 16
         if n % step or n > 512:
-            return f"N {n}: a multiple of {step} (training 128, inference 64), at most 512"
+            return f"N {n}: a multiple of {step} (training 128, inference 16), at most 512"
         return None
 
     def cuda_cond_params(self):
@@ -501,7 +501,7 @@ class RFD4PairUpdate(BackendModule):
                 from foldjet_engine.kernels.rfd4_pair_write.cuda import ops as write
 
                 pp = self._pair_projection(s, mask)
-                if write.serves(z, pp, mask):
+                if write.serves_inference(z, pp, mask):   # (any N: the forward is row-flat)
                     z, pair_mask = write.pair_write(z, pp, mask), self._pair_mask(mask)
                 else:
                     z, pair_mask = self._write(s, z, mask)

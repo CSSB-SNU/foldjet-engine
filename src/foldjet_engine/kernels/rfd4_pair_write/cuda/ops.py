@@ -23,6 +23,17 @@ def ext():
                           extra_cflags=["-std=c++17", "-O3"])
 
 
+def serves_inference(z: torch.Tensor, pp: torch.Tensor, mask: torch.Tensor) -> bool:
+    """The forward alone (no autograd): any N, which its row-flat kernel takes (``serves`` adds the backward's column tile)."""
+    if not (z.is_cuda and torch.cuda.get_device_capability(z.device) == (9, 0)):
+        return False
+    if z.dtype != torch.bfloat16 or pp.dtype != torch.bfloat16 or mask.dtype != torch.bool or z.ndim != 4:
+        return False
+    b, n, d = z.shape[0], z.shape[1], z.shape[-1]
+    return (z.shape[2] == n and d % 8 == 0 and d <= 3072 and tuple(pp.shape) == (b, n, 2 * d) and mask.numel() == b * n
+            and z.is_contiguous() and pp.is_contiguous() and mask.is_contiguous())
+
+
 def serves(z: torch.Tensor, pp: torch.Tensor, mask: torch.Tensor) -> bool:
     """bf16 z [B, N, N, D] (D a multiple of 8, at most 384 lanes x 8; N a multiple of the backward's 64-column tile), pp [B, N, 2D]
     bf16, a bool [B, N] mask, all contiguous on an H100."""
