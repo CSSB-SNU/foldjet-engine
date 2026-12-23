@@ -108,7 +108,7 @@ def inference(
     eps: float,
 ) -> torch.Tensor:
     """Run packaged K1, contractions, and K3 with a GPU/shape-specific schedule. mask: None, a bool token mask [N] (K1
-    forms m[i] & m[j] itself) or a pair mask [N, N]. x [B, N, N, cz] with B > 1 (N % 16 == 0): the samples run in the same launches,
+    forms m[i] & m[j] itself) or a pair mask [N, N]. x [B, N, N, cz] with B > 1 (N % 8 == 0): the samples run in the same launches,
     mask a token mask [B N] (``_run_inference``)."""
     config = _select_config(x, weights, mask, direction, eps)
     return _run_inference(x, weights, mask, direction, eps, config)
@@ -226,7 +226,7 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None, residual
     k1_bias = tuple(weights[10:12]) or None
     k3_bias = tuple(weights[12:14]) or None
     # Batched samples (x [B, N, N, cz], B > 1): tokens b-major, the B samples stacked along the slow token axis (rows = B N) of one K1 / K3
-    # launch each, planes [c, B N, N] so the contraction batches over c x B; the mask is a token mask [B N]. Needs N % 16 == 0 (no pad).
+    # launch each, planes [c, B N, N] so the contraction batches over c x B; the mask is a token mask [B N]. Needs N % 8 == 0 (16-byte plane rows, no pad).
     bsz = x.shape[0]
     n = x.shape[1]
     cz = x.shape[-1]

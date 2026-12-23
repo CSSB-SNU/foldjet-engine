@@ -1105,7 +1105,7 @@ def af2_serves_inference(module, pair: torch.Tensor) -> bool:
 
     The biased call always takes the PACKAGED K1 / K3, never the two paths ``_update_inference_body`` prefers at long L (the port's
     row-padded form and its folded K3 at ``ROWPAD_FROM``, the B200-style port at D256+): neither carries a per-channel constant. The
-    packaged tile table serves every length, so this costs speed at long L, not a route. B samples need L % 16 == 0 (K1 / K3 stack the
+    packaged tile table serves every length, so this costs speed at long L, not a route. B samples need L % 8 == 0 (K1 / K3 stack the
     samples along the slow token axis without a pad)."""
     if pair.ndim != 4 or pair.shape[-1] not in AF2_WIDTHS or module.d_hidden != pair.shape[-1]:
         return False
