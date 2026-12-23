@@ -1170,8 +1170,9 @@ def backward(
         dpr = x.new_empty((m, d))
         dcat = x.new_empty((m, 2 * p + d))
         glue = skip_dead and FROZEN_GLUE   # frozen skip path: one memset for s1 / s2, the dt GEMM without the cuBLAS workspace memset
+        membwd = skip_dead and _sw.ENV.get("FJ_TM_MEMBWD", "1") != "0"   # h100_b200style_unpad_mlp (default on; FJ_TM_MEMBWD=0 restores the skip kernels): the frozen row kernels with more loads in flight (bit-identical, s1 / s2 written, not accumulated)
         if glue:
-            s12 = torch.zeros((2, *mu.shape), dtype=mu.dtype, device=mu.device)
+            s12 = (torch.empty if membwd else torch.zeros)((2, *mu.shape), dtype=mu.dtype, device=mu.device)
             s1, s2 = s12[0], s12[1]
         else:
             s1, s2 = torch.empty_like(mu), torch.empty_like(mu)
@@ -1202,7 +1203,11 @@ def backward(
         elif unpad:
             from . import h100_b200style_unpad as UP
 
-            if skip_dead:
+            if membwd:
+                from . import h100_b200style_unpad_mlp as MP
+
+                MP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, n, x.shape[1])
+            elif skip_dead:
                 UP.gate_bwd_skip(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, n, x.shape[1], zeroed=glue)
             else:
                 UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad)
@@ -1221,7 +1226,13 @@ def backward(
         elif skip_dead:
             from . import h100_b200style_unpad as UP
 
-            UP.lnout_bwd_skip(_mm_nows(wp.t(), dpr.t()) if glue and G._selection(d, h, n, "dt", m) is None else G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"), tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
+            dor = _mm_nows(wp.t(), dpr.t()) if glue and G._selection(d, h, n, "dt", m) is None else G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt")
+            if membwd:
+                from . import h100_b200style_unpad_mlp as MP
+
+                MP.lnout_bwd(dor, tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
+            else:
+                UP.lnout_bwd_skip(dor, tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
         else:
             (functools.partial(RW.lnout_bwd, E) if rows else E.lnout_bwd)(
                 G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"),
@@ -1287,7 +1298,11 @@ def backward(
         elif unpad:
             from . import h100_b200style_unpad as UP
 
-            if skip_dead:
+            if membwd:
+                from . import h100_b200style_unpad_mlp as MP
+
+                MP.lnin_bwd(dxn, x.view(-1, d), dy2, xs, gi, dx.view(-1, d), n, x.shape[1])
+            elif skip_dead:
                 xst = xs.t().contiguous()   # the mean row and the rstd row of the saved statistics in one copy kernel (was two)
                 UP.lnin_bwd_skip(dxn, x.view(-1, d), dy2, xst[0], xst[1], gi, dx.view(-1, d), n, x.shape[1])
             else:
