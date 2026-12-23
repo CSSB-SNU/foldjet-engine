@@ -6,6 +6,7 @@ twice it in one direction at D64 / D128 (``_hidden_twice``: AF3 / Protenix templ
 from __future__ import annotations
 from foldjet_engine import _switches as _sw
 
+import contextlib
 import functools
 import os
 
@@ -1018,6 +1019,21 @@ ROWPAD_D128_ROWS = 8
 #: no pad copy, no cut copy): then the plane also serves a length whose rows reach Lp (``ROWPAD_D128_UNPAD_MAX_FILL``). False: the padded-plane form below (two copies).
 ROWPAD_D128_UNPAD = _sw.ENV.get("FJE_TRIMUL_ROWPAD_D128_UNPAD", "1") != "0"
 ROWPAD_D128_UNPAD_MAX_FILL = 1.0
+
+
+@contextlib.contextmanager
+def rowpad_d128_scope(on: bool = True):
+    """Run the block with the D128 row-padded training form ``on`` (``FJE_TRIMUL_ROWPAD_D128``, scoped; the default stays OFF: judged routes). The flag is read at
+    TRACE time (``rowpad_d128_serves``), so a graph captured inside the block keeps the route -- the scope a caller whose pair extent is tight inside the 64 bucket
+    (the Boltz-family design connector) opens around its captures."""
+    global ROWPAD_D128
+    old = ROWPAD_D128
+    ROWPAD_D128 = bool(on)
+    try:
+        with _sw.override(FJE_TRIMUL_ROWPAD_D128="1" if on else "0"):
+            yield
+    finally:
+        ROWPAD_D128 = old
 #: True (``FJE_TRIMUL_ROWPAD_AF2=0`` switches it off, set before a graph is captured): AlphaFold 2's biased training call (``af2_update_padded``) of a length that is not a multiple of 64 (a caller's
 #: tight extent) runs on the same copy-free row-padded plane (``af2_update_rowpadded``: R x Lp tokens, no pad / cut copies; bit-identical to the square padding) instead of the square padding.
 ROWPAD_AF2 = _sw.ENV.get("FJE_TRIMUL_ROWPAD_AF2", "1") != "0"
