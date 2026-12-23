@@ -54,6 +54,6 @@ def test_another_source_or_version_misses() -> None:
     with torch.cuda.graph(graph):
         shared_form(("t",), (a,), lambda: calls.append("a") or a.clone())
         shared_form(("t",), (b,), lambda: calls.append("b") or b.clone())
-        a.add_(0)  # not a version change for bool? (add_ bumps it)
+        a.zero_()  # an in-place write: the version moves, so the same storage no longer names the same source
         shared_form(("t",), (a,), lambda: calls.append("a2") or a.clone())
     assert calls == ["a", "b", "a2"]
