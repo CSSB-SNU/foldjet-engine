@@ -102,7 +102,7 @@ class Plan:
         ``bias`` (AlphaFold 2): the six raw bias parameters ``(b_left, b_left_gate, b_right, b_right_gate, b_gate, b_out)``; the
         biased K1, save-K3, B1 and B7 members then run, and the backward also returns the six bias gradients."""
         self.x = x
-        self.n = x.shape[1]
+        self.n = x.shape[2]
         self.outgoing = outgoing
         self.master = master
         self.residual = residual
@@ -112,13 +112,22 @@ class Plan:
         n = self.n
         # Batched samples (x [B, n, n, 128], B > 1): tokens b-major, rows = B n of the slow token axis; the pair mask [B n, n], the
         # dropout scale [B n, 128] and the planes [c, B n, n] carry one block per sample, the contractions batch over c x B.
-        self.rows = rows = x.shape[0] * n
-        if x.shape[1:] != (n, n, 128) or n % 64 or n < 128 or x.dtype != torch.bfloat16:
+        # Row-padded plane (x [1, R, Lp, 128], R < Lp: `trimul_h100.update_rowpadded_d128`): R pair rows of Lp key tokens, planes [c, R, Lp], pair
+        # mask [R, Lp], dropout scale [Lp, 128]; the contractions run on the real R x R block (`_h100_bmm_rect`), the key strip stays zero.
+        self.rect = x.shape[1] != n
+        self.rows = rows = x.shape[0] * x.shape[1]
+        if (
+            x.shape[1:] != (x.shape[1], n, 128)
+            or n % 64
+            or n < 128
+            or x.dtype != torch.bfloat16
+            or (self.rect and (x.shape[0] != 1 or x.shape[1] > n or self.bias is not None))
+        ):
             raise ValueError("single H100 training requires BF16 D128 and a supported multiple of 64 (at least 128)")
         self.config = selection(n)
         self.weights = (wl, wlg, wr, wrg)
         self.mask = mask.reshape(rows, n).bfloat16().contiguous()
-        self.ds = ds.reshape(rows, 128)
+        self.ds = ds.reshape(-1, 128)  # [B n, 128]: the kernels read row s n + j (the key column j): a row-padded plane has Lp rows
         self.w1 = saved[3] if saved else x.new_empty((512, 128))
         self.tri = saved[1] if saved else x.new_empty((128, rows, n))
         self.gi, self.bi, self.go, self.bo = gi, bi, go, bo
@@ -161,6 +170,33 @@ class Plan:
         """[c, B n, n] -> [c B, n, n] (a view): the samples join the channel planes in cuBLAS's batch dim."""
         return t.view(-1, self.n, self.n)
 
+    def _rect_contract(self):
+        """tri = a b^T (outgoing) / a^T b (incoming) on the real R x R block of the [c, R, Lp] planes, the key strip zero."""
+        from . import _h100_bmm_rect as rect
+
+        r = self.rows
+        a, b = rect._block(self.ab[:128], r), rect._block(self.ab[128:], r)
+        self.tri[:, :, r:].zero_()
+        if self.outgoing:
+            rect._gemm(a, b.transpose(1, 2), rect._block(self.tri, r))
+        else:
+            rect._gemm(a.transpose(1, 2), b, rect._block(self.tri, r))
+
+    def _rect_contract_bwd(self, dt, dl, dr):
+        """The plane gradients (key strip zero) of ``_rect_contract`` (``_h100_bmm_rect.contract_bwd``)."""
+        from . import _h100_bmm_rect as rect
+
+        r = self.rows
+        dl[:, :, r:].zero_()
+        dr[:, :, r:].zero_()
+        a, b, dtb = rect._block(self.ab[:128], r), rect._block(self.ab[128:], r), rect._block(dt, r)
+        if self.outgoing:
+            rect._gemm(dtb, b, rect._block(dl, r))
+            rect._gemm(dtb.transpose(1, 2), a, rect._block(dr, r))
+        else:
+            rect._gemm(b, dtb.transpose(1, 2), rect._block(dl, r))
+            rect._gemm(a, dtb, rect._block(dr, r))
+
     def _front_mask(self):
         if T.preserve_d128_training():
             from ._h100_pack import dense_native
@@ -171,6 +207,9 @@ class Plan:
     def forward(self):
         T.pack_into(self.w1, *self.weights)
         self.front()
+        if self.rect:
+            self._rect_contract()
+            return self.output()
         f = self._fold
         left, right = f(self.ab[:128]), f(self.ab[128:])
         if self.outgoing:
@@ -205,11 +244,14 @@ class Plan:
         dl = torch.empty_like(dt)
         dr = torch.empty_like(dt)
         f = self._fold  # batched samples: every sample in the same two cuBLAS calls
-        left, right = f(self.ab[:128]), f(self.ab[128:])
-        if self.outgoing:
+        if self.rect:
+            self._rect_contract_bwd(dt, dl, dr)
+        elif self.outgoing:
+            left, right = f(self.ab[:128]), f(self.ab[128:])
             _H100_BMM.bmm(f(dt), right, out=f(dl))
             _H100_BMM.bmm(f(dt).transpose(-1, -2), left, out=f(dr))
         else:
+            left, right = f(self.ab[:128]), f(self.ab[128:])
             _H100_BMM.bmm(right, f(dt).transpose(-1, -2), out=f(dl))
             _H100_BMM.bmm(left, f(dt), out=f(dr))
         from ._h100_pack import dense_native_many
@@ -270,8 +312,8 @@ class Plan:
 def _forward_fake(leaves, mask, ds, outgoing):
     """y like x; saved planes [2D, L, L], contraction [D, L, L], x_n like x, packed W1 [4D, D]."""
     x = leaves[0]
-    n, d = x.shape[1], x.shape[-1]
-    rows = x.shape[0] * n  # batched samples: planes [c, B n, n]
+    n, d = x.shape[2], x.shape[-1]
+    rows = x.shape[0] * x.shape[1]  # batched samples: planes [c, B n, n]; a row-padded plane [1, R, Lp]: [c, R, Lp]
     return [
         torch.empty_like(x),
         x.new_empty((2 * d, rows, n)),

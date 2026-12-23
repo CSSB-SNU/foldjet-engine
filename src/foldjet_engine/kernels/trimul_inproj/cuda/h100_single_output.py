@@ -84,7 +84,7 @@ class Plan:
         self.count = count
         self.bias = bias
         self.residual = residual
-        n = x.shape[1]
+        n = x.shape[2]  # the key axis (row-padded plane [1, R, Lp, 128]: Lp)
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the kernels read row s n + j of ds [B n, 128])
         self.y = torch.empty_like(x)
         self.dg = x.new_empty((m, 128))
@@ -205,8 +205,8 @@ class Output:
     def __init__(self, x, tri, wp, wg, gi, bi, go, bo, ds, cfg=(2, 64, 4, 1), bias=None, residual=True):
         """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants on the fp32 accumulators."""
         U = T._launch_module()
-        n = x.shape[1]
-        rows = x.shape[0] * n  # batched samples: the B samples stacked along the slow token axis (B = 1: rows = n)
+        n = x.shape[2]  # the key axis (a row-padded plane [1, R, Lp, 128]: R rows of Lp keys)
+        rows = x.shape[0] * x.shape[1]  # batched samples: the B samples stacked along the slow token axis (B = 1: rows = n; row-padded: R)
         m = rows * n
         self.k, self.smem = k3_build(cfg, bias is not None, residual)
         self.y = T.take_output(x)
