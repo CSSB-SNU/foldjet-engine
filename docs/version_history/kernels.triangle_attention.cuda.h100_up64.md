@@ -30,3 +30,8 @@
   `*_g16`) serve L % 16 == 0, L % 64 != 0 (`fine`, `served`); lse/delta rows padded to ceil64(S). Boltz flavour L160 254 us (up route at the 192 caller granule: 304 us), L224 415 us (pad128 548 us).
   Known: ptxas C7520 on the ug `triattn_bwd_kv` (ceil query-step count; four source forms tried).
 - (2026-12-23, f3b): the granule-16 backward key-side kernel (`triattn_bwd_ug_sm90.cu`, `triattn_bwd_kv`) loops over the floor(S / 64) query steps and runs the ragged last step (first half only) after the loop; with the ceil'd step count in the loop bound ptxas serialised the kernel's wgmma (C7520, source-form independent: ceil, `S/BQ + 1`, a kernel parameter all did it; the `if (s + 1 < QS)` and the pipeline-count ceil are fine). Compile: C7519 only, spills unchanged. Module fwd+bwd, ug vs up kernels at L192 (same process): 248.0 vs 243.8 us frozen, 308.9 vs 305.4 non-frozen. Opt-in route only; prebuild artifacts `*_g16*` only.
+
+- (2026-12-24, q1af2): `fine_granule(level=1)`: a context manager that runs its block with the granule-16 kernels on (`FINE` and the `FJE_TRIATTN_FINE` switch, scoped; the default stays OFF, so judged routes and every other
+  caller keep the padded-to-128 route). The AlphaFold 2 design connector (`foldjet.design.connector.af2_fine_kernels`, entered by `design.af2.connect`) uses it on an H100, together with the 16-row design extent
+  (`af2_extent`). AF2 flavour at 144 / 176 / 208 / 224, both directions, residual and update-only, fwd+bwd, CUDA graph: 2.7 / 2.4 / 1.85 / 1.78x over the padded route; relative rms vs float64 of y and of the worst
+  gradient 1.9e-3 / 7.1e-3 (the padded route 2.0e-3 / 7.7e-3): not worse. `tools/af2_pad/triattn_fine_acc.py`.

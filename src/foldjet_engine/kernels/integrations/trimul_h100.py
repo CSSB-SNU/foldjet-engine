@@ -1018,6 +1018,9 @@ ROWPAD_D128_ROWS = 8
 #: no pad copy, no cut copy): then the plane also serves a length whose rows reach Lp (``ROWPAD_D128_UNPAD_MAX_FILL``). False: the padded-plane form below (two copies).
 ROWPAD_D128_UNPAD = _sw.ENV.get("FJE_TRIMUL_ROWPAD_D128_UNPAD", "1") != "0"
 ROWPAD_D128_UNPAD_MAX_FILL = 1.0
+#: True (``FJE_TRIMUL_ROWPAD_AF2=0`` switches it off, set before a graph is captured): AlphaFold 2's biased training call (``af2_update_padded``) of a length that is not a multiple of 64 (a caller's
+#: tight extent) runs on the same copy-free row-padded plane (``af2_update_rowpadded``: R x Lp tokens, no pad / cut copies; bit-identical to the square padding) instead of the square padding.
+ROWPAD_AF2 = _sw.ENV.get("FJE_TRIMUL_ROWPAD_AF2", "1") != "0"
 _D128_FORMS = {}
 
 
@@ -1034,10 +1037,10 @@ def _d128_forms(device, length, lp, rows, mask):
     return forms
 
 
-def rowpad_d128_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
+def rowpad_d128_serves(module, pair: torch.Tensor, *, bidirectional: bool, enabled: bool | None = None) -> int | None:
     """The padded key length of the D128 row-padded form for this call, else ``None`` (the square padding serves it, or nothing does).
     One sample, one direction, d_pair = d_hidden = 128 bf16, L not a multiple of 64, the native contract at Lp."""
-    if not ROWPAD_D128 or bidirectional or not hasattr(module, "outgoing") or getattr(module, "d_hidden", 0) != 128:
+    if not (ROWPAD_D128 if enabled is None else enabled) or bidirectional or not hasattr(module, "outgoing") or getattr(module, "d_hidden", 0) != 128:
         return None
     if pair.ndim != 4 or pair.shape[0] != 1 or pair.shape[1] != pair.shape[2] or pair.shape[-1] != 128 or pair.dtype != torch.bfloat16:
         return None
@@ -1405,9 +1408,52 @@ def _af2_single(module, pair, pair_mask, scale, residual=True):
     )
 
 
+def af2_update_rowpadded(module, pair, mask, lp: int, residual=True, dropscale=None) -> torch.Tensor:
+    """``af2_update`` on the copy-free row-padded plane (``update_rowpadded_d128`` with AlphaFold 2's six bias parameters): the pair stays [1, L, L, 128],
+    K1 / save-K3 / B1 / B7 tile the R x Lp plane (R = L rounded up to 8 rows, Lp the next multiple of 64) through maps over the real extents, the contraction runs
+    on the real R x R block; the padded tokens are masked out of every contraction. ``dropscale`` (the row dropout scale [1, 1, L, 128]): zero-extended to the Lp key rows, as the square padding extends it.
+    """
+    from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import single_trimul_af2_unpad
+
+    length = pair.shape[1]
+    rows = -(-length // ROWPAD_D128_ROWS) * ROWPAD_D128_ROWS
+    pair_mask, ones = _d128_forms(pair.device, length, lp, rows, mask)
+    if dropscale is not None:
+        import torch.nn.functional as F
+
+        ones = F.pad(dropscale.reshape(length, 128), (0, 0, 0, lp - length))
+    out = single_trimul_af2_unpad(
+        module.outgoing,
+        pair.contiguous(),
+        module.to_left.weight,
+        module.to_left_gate.weight,
+        module.to_right.weight,
+        module.to_right_gate.weight,
+        module.to_gate.weight,
+        module.to_out.weight,
+        module.ln_pair.weight,
+        module.ln_pair.bias,
+        module.ln_out.weight,
+        module.ln_out.bias,
+        module.to_left.bias,
+        module.to_left_gate.bias,
+        module.to_right.bias,
+        module.to_right_gate.bias,
+        module.to_gate.bias,
+        module.to_out.bias,
+        pair_mask,
+        ones,
+        residual=residual,
+    )
+    return _native_caller_output(out, pair, *module.parameters(), force=True)
+
+
 def af2_update_padded(module, pair, mask, dropscale, lp: int, residual=True):
     """``af2_update`` at the padded length ``lp``, the padded tokens masked out and the padded rows / columns cut off -- exactly as
     ``update_padded`` does for the bias-free call, and exact for the real block for the same reasons."""
+    if rowpad_d128_serves(module, pair, bidirectional=False, enabled=ROWPAD_AF2) == lp:
+        return af2_update_rowpadded(module, pair, mask, lp, residual, dropscale)
     import torch.nn.functional as F
 
     length = pair.shape[1]

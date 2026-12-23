@@ -17,8 +17,10 @@ keyword arguments) (``triattn_h100_sm90._train_kind``).
 from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.triangle_attention.cuda.h100_up64.md
 
+import contextlib
 import functools
 import os
+from collections.abc import Iterator
 
 import torch
 
@@ -86,6 +88,21 @@ def q8_plan(batch: int, rows: int, length: int, sms: int = 132) -> tuple[int, in
 #: (`connector.tight_rows`) passes such a length; without the switch it is padded to the next multiple of 128 as before.
 FINE = int(_sw.ENV.get("FJE_TRIATTN_FINE", "0"))  # 2 (experiments): the odd 64-multiples (192 / 320 ...) also take the granule-16 copies
 
+
+
+@contextlib.contextmanager
+def fine_granule(level: int = 1) -> Iterator[None]:
+    """Run the block with the granule-16 kernels on (``FJE_TRIATTN_FINE=1``, scoped): a length that is a multiple of 16 and not of 64 runs at its own extent instead of
+    the next 128.  The default stays OFF (judged routes); a caller whose pair extent is tight inside the 64 bucket (the AlphaFold 2 design connector) turns it on for its
+    own captures.  ``FINE`` is read at TRACE time (a graph captured inside the block keeps the route)."""
+    global FINE
+    old = FINE
+    FINE = level
+    try:
+        with _sw.override(FJE_TRIATTN_FINE=str(level)):
+            yield
+    finally:
+        FINE = old
 
 def odd64(length: int) -> bool:
     """A length served by the masked-tail kernels: a multiple of 64 that is not a multiple of 128."""

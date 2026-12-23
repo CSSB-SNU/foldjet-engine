@@ -51,3 +51,12 @@ Dates of the measurements quoted in the code comments (moved out of the code).
 ## SHARED_KEEP (`FJ_TM_SHARED_KEEP`)
 
 - (2026-12-23, g1ef2): the padded token mask of ``update_rowpadded`` for a (1, L) bool mask is built once per capture and (L, Lp) through ``shared_form`` instead of once per TriMul module (96 modules per ef2inv step); about 6 tiny kernels per module fewer. Outputs bit-identical; ef2inv step (same process, alternating) see `kernels.transition.cuda.fused_wide_sm90a.md` for the combined number.
+
+## AF2_ROWPAD (`FJE_TRIMUL_ROWPAD_AF2`)
+
+- (2026-12-24, q1af2): AlphaFold 2's biased training call (`af2_update_padded`) at a length that is not a multiple of 64 (a caller's tight extent: the AF2 design connector's 16-row extent) runs on the copy-free
+  row-padded plane (`af2_update_rowpadded` -> `h100_single.single_trimul_af2_unpad`: R x Lp tokens, R = L rounded to 8 rows, Lp = next 64; the biased K1 / save-K3 / B1 / B7 `_unpad` members, no pad / cut copy)
+  instead of the Lp x Lp square padding. Same kernels, same tokens, rows past L skipped: outputs, dx and all 16 parameter gradients are bit-identical to the square padding (pytest `test_rowpadded_plane_*`,
+  with live row dropout, `residual=False` and the frozen-weights `_nowg` backward); accuracy vs float64 as the padded route (y 3.0e-3, worst gradient 6.9e-3 relative rms, bf16). One sample, bf16, d128, any L > 16 with
+  R <= Lp. Default ON, switch `FJE_TRIMUL_ROWPAD_AF2=0` (read at call time); no `.cu` touched, no prebuild key changes, no `backend_versions` bump (the judged AF2 TriMul cases are at multiples of the granule and do not reach it).
+  Module fwd+bwd (CUDA graph, 5 rounds): L176 1.27x, L200 1.31x, L208 1.31x, L224 1.29x, L240 1.26x (both directions, design and train weight modes).

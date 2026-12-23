@@ -124,7 +124,7 @@ class Plan:
             self.rows = rows = plane[0]
             self.n = n = plane[1]
             self.rect = True
-            bad = x.shape != (1, x.shape[1], x.shape[1], 128) or x.shape[1] > rows or rows > n or self.bias is not None
+            bad = x.shape != (1, x.shape[1], x.shape[1], 128) or x.shape[1] > rows or rows > n
         else:
             self.rect = x.shape[1] != n
             self.rows = rows = x.shape[0] * x.shape[1]
@@ -670,3 +670,120 @@ def single_trimul_af2(outgoing, *args, residual=True):
     residual read and no residual add, so it is rounded once to its own magnitude, and B7's ``_c1u`` member gives the matching
     ``dx``."""
     return _TrainingAF2.apply(outgoing, residual, *args)
+
+
+# ------------------------------------------------------------- AlphaFold 2 on the copy-free row-padded plane (unpadded pair, the six bias parameters)
+# ``single_trimul_af2_unpad``: ``single_trimul_af2`` on the REAL pair [1, L, L, 128] with the plane's pair mask [R, Lp] and dropout scale [Lp, 128]
+# (``trimul_h100.af2_update_rowpadded``): K1 / save-K3 / B1 / B7 (biased members, ``_unpad`` instantiations) tile the R x Lp plane, y / dx / dy are unpadded.
+@opaque(fake=_forward_unpad_fake, name="trimul_h100_single_af2_train_fwd_unpad")
+def forward_af2_unpad(
+    leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool, residual: bool = True
+) -> list[torch.Tensor]:
+    """``forward_af2`` on the unpadded pair through the row-padded plane the pair mask [R, Lp] names."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(T.d128_training(x, outgoing)):
+        T._launch_module()._make_context_current(x.device.index)
+        plan = Plan(*leaves[:11], mask, ds, x, outgoing=outgoing, bias=leaves[11:17], residual=residual, plane=tuple(mask.shape))
+        y = plan.forward()
+        return [y, plan.ab, plan.tri, plan.xn.reshape(1, *plan.xn.shape), plan.w1]
+
+
+@opaque(fake=_backward_af2_fake, name="trimul_h100_single_af2_train_bwd_unpad")
+def backward_af2_unpad(
+    leaves: list[torch.Tensor],
+    mask: torch.Tensor,
+    ds: torch.Tensor,
+    saved: list[torch.Tensor],
+    dy: torch.Tensor,
+    outgoing: bool,
+    master: bool = False,
+    native: bool = False,
+    residual: bool = True,
+) -> list[torch.Tensor]:
+    """``backward_af2`` of ``forward_af2_unpad`` (dy and dx unpadded)."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(native):
+        T._launch_module()._make_context_current(x.device.index)
+        saved = [saved[0], saved[1], saved[2][0], saved[3]]
+        plan = Plan(
+            *leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, master=master, bias=leaves[11:17], residual=residual,
+            plane=tuple(mask.shape),
+        )
+        return list(plan.backward())
+
+
+@opaque(fake=_backward_frozen_fake, name="trimul_h100_single_af2_train_bwd_frozen_unpad")
+def backward_frozen_af2_unpad(
+    leaves: list[torch.Tensor],
+    mask: torch.Tensor,
+    ds: torch.Tensor,
+    saved: list[torch.Tensor],
+    dy: torch.Tensor,
+    outgoing: bool,
+    native: bool = False,
+    residual: bool = True,
+) -> list[torch.Tensor]:
+    """``backward_frozen`` of ``forward_af2_unpad``: dx alone, unpadded."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(native):
+        T._launch_module()._make_context_current(x.device.index)
+        saved = [saved[0], saved[1], saved[2][0], saved[3]]
+        plan = Plan(
+            *leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, bias=leaves[11:17], residual=residual, frozen=True,
+            plane=tuple(mask.shape),
+        )
+        return [plan.backward()[0]]
+
+
+class _TrainingAF2Unpad(torch.autograd.Function):
+    """``_TrainingAF2`` on the unpadded pair (``forward_af2_unpad`` / ``backward_af2_unpad``)."""
+
+    @staticmethod
+    def forward(ctx, outgoing, residual, *args):
+        leaves = list(args[:17])
+        ctx.master = any(w.dtype == torch.float32 for w in leaves[1:7])
+        ctx.native = T.d128_training(leaves[0], outgoing)
+        if ctx.native:
+            from ._h100_pack import cast_training_weights
+
+            weights = cast_training_weights(leaves[1:7])
+        else:
+            weights = [torch.empty_like(w, dtype=leaves[0].dtype) for w in leaves[1:7]] if ctx.master else leaves[1:7]
+        if ctx.master and not ctx.native:
+            torch._foreach_copy_(weights, leaves[1:7])
+        leaves = [leaves[0], *weights, *leaves[7:17]]
+        y, *saved = forward_af2_unpad(leaves, args[17], args[18], outgoing, residual)
+        ctx.outgoing = outgoing
+        ctx.residual = residual
+        ctx.saved_count = len(saved)
+        ctx.save_for_backward(*args, *saved, *weights)
+        return y
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        v = ctx.saved_tensors
+        leaves = [v[0], *v[-6:], *v[7:17]]
+        if FROZEN_BWD and FROZEN_AF2 and not any(ctx.needs_input_grad[3:19]):  # a design run: only the pair descends
+            (dx,) = backward_frozen_af2_unpad(
+                leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.native, ctx.residual
+            )
+            return (None, None, dx, *([None] * 16), None, None)
+        grads = backward_af2_unpad(
+            leaves, v[17], v[18], list(v[19 : 19 + ctx.saved_count]), dy, ctx.outgoing, ctx.master, ctx.native, ctx.residual
+        )
+        grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
+        front, bias = grads[:11], grads[11:]
+        if ctx.native:
+            from ._h100_pack import native_training_grads
+
+            front = native_training_grads(front, list(v[:11]))
+        else:
+            front = [g.to(t.dtype) for g, t in zip(front, v[:11], strict=True)]
+        bias = [g.to(t.dtype) for g, t in zip(bias, v[11:17], strict=True)]
+        return (None, None, *front, *bias, None, None)
+
+
+def single_trimul_af2_unpad(outgoing, *args, residual=True):
+    """``single_trimul_af2`` on the UNPADDED pair [1, L, L, 128] with the row-padded plane's pair mask [R, Lp] and dropout scale [Lp, 128]."""
+    return _TrainingAF2Unpad.apply(outgoing, residual, *args)

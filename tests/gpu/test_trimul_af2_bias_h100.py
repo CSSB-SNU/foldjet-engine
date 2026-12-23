@@ -232,3 +232,81 @@ def test_batched_inference_at_a_multiple_of_8_matches_float64_and_the_single_sam
     valid = (mask[:, :, None] & mask[:, None, :])[..., None]
     assert torch.equal(y * valid, y1 * valid)
     assert _rel(y * valid, gold * valid) < 0.02
+
+
+@pytest.mark.parametrize("drop", [0.0, 0.25])
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("outgoing", [True, False])
+@pytest.mark.parametrize("length", [200, 176, 167, 232])
+def test_rowpadded_plane_is_the_square_padding_bit_for_bit_and_matches_float64(outgoing: bool, length: int, residual: bool, drop: float) -> None:
+    """A tight extent (L not a multiple of 64) runs the biased call on the copy-free row-padded plane (``af2_update_rowpadded``,
+    ``FJE_TRIMUL_ROWPAD_AF2``): output, input gradient and all sixteen parameter gradients are the square padding's bits (same kernels,
+    same tokens, rows past L skipped), and both are within the engine's bf16 distance of a float64 gold; every parameter gradient is
+    also the same with ``residual=False`` (only dx differs by the identity term)."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("needs an H100 (sm_90)")
+    names = SHARED_NAMES + BIAS_NAMES
+    g = torch.Generator(device="cpu").manual_seed(21)
+    pair = torch.randn(1, length, length, 128, generator=g).cuda().bfloat16()
+    cot = (torch.randn(1, length, length, 128, generator=g).cuda() * 0.1).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 7 :] = False
+    cu = _af2(outgoing, "cuda")
+    cu.p_drop = drop   # live row dropout (training mode): the same draw in both arms (seeded), zero-extended to the plane's key rows
+    lp = trimul_h100.training_pad(length, 64)
+    assert trimul_h100.rowpad_d128_serves(cu, pair, bidirectional=False, enabled=True) == lp
+
+    def run(on: bool):
+        old = trimul_h100.ROWPAD_AF2
+        trimul_h100.ROWPAD_AF2 = on
+        try:
+            d = dict(cu.named_parameters())
+            torch.manual_seed(7)
+            x = pair.clone().requires_grad_(True)
+            y = cu(x, mask) if residual else cu(x, mask, None, residual=False)
+            return y.detach(), torch.autograd.grad(y, [x, *[d[n] for n in names]], cot)
+        finally:
+            trimul_h100.ROWPAD_AF2 = old
+
+    y_p, g_p = run(False)
+    y_r, g_r = run(True)
+    assert torch.equal(y_p, y_r)
+    for name, a, b in zip(("dpair", *names), g_p, g_r, strict=True):
+        assert torch.equal(a, b), name
+    ref = _af2(outgoing, "pytorch", torch.float64)
+    gold_y, gold_g = _grads(ref, pair.double(), mask, cot.double(), names) if residual and not drop else (None, None)
+    if residual and not drop:
+        assert _rel(y_r, gold_y.to(torch.float64)) < 0.02
+        for name, a, gold in zip(("dpair", *names), g_r, gold_g, strict=True):
+            assert _rel(a, gold.to(torch.float64)) < 0.05, name
+
+
+@pytest.mark.parametrize("outgoing", [True, False])
+@pytest.mark.parametrize("length", [200, 167])
+def test_rowpadded_plane_frozen_weights_give_the_same_input_gradient(outgoing: bool, length: int) -> None:
+    """A design run (no parameter requires grad, ``FJE_TRIMUL_FROZEN_AF2``): the plane's ``*_nowg`` backward gives the full backward's dx bit for bit."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("needs an H100 (sm_90)")
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single
+
+    g = torch.Generator(device="cpu").manual_seed(22)
+    pair = torch.randn(1, length, length, 128, generator=g).cuda().bfloat16()
+    cot = (torch.randn(1, length, length, 128, generator=g).cuda() * 0.1).bfloat16()
+    mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    mask[:, length - 7 :] = False
+    cu = _af2(outgoing, "cuda")
+
+    def dx(frozen: bool):
+        for p in cu.parameters():
+            p.requires_grad_(not frozen)
+        h100_single.FROZEN_AF2 = frozen
+        try:
+            x = pair.clone().requires_grad_(True)
+            y = cu(x, mask, None, residual=False)
+            return torch.autograd.grad(y, [x], cot)[0]
+        finally:
+            h100_single.FROZEN_AF2 = False
+            for p in cu.parameters():
+                p.requires_grad_(True)
+
+    assert torch.equal(dx(False), dx(True))

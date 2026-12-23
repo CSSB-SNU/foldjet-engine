@@ -20,3 +20,9 @@
 - `kernels/trimul_inproj/cuda/h100_b200style.py` (D256, ESMFold2): the `dwp` / `dw` GEMMs and xn emission are skipped when frozen. Switch: `FJE_TRIMUL_FROZEN_BWD=0`.
 - ef2inv (ESMFold2-fast, 5o45 chain A, BL 60), same-process alternating CUDA graph, 6 warm reps: off 137.0 ms (spread 0.3), frozen 119.7 ms (spread 0.2) = 1.144x.
 - No `backend_versions` bump: the judged train cases make every parameter require grad, so the frozen path is never judged.
+
+## AF2 on the row-padded plane
+
+- (2026-12-24, q1af2): `Plan` no longer refuses a bias with `plane` (the `_unpad` K1 / save-K3 / B1 / B7 members already had the biased instantiations); new `forward_af2_unpad`, `backward_af2_unpad`,
+  `backward_frozen_af2_unpad`, `_TrainingAF2Unpad`, `single_trimul_af2_unpad` (the unpadded pair [1, L, L, 128], plane = the pair mask [R, Lp], dropout scale [Lp, 128]). Used by
+  `trimul_h100.af2_update_rowpadded` (see `kernels.integrations.trimul_h100.md`, AF2_ROWPAD). Python only: no `.cu` change.
