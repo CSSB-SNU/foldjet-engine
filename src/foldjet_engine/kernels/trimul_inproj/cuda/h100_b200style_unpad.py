@@ -147,7 +147,7 @@ def _launch(name, grid, fields):
     _unit().kernel(name).launch(grid, (256, 1, 1), [T._launch_module().Struct(fields)])
 
 
-def gate_bwd(dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, dgb, n, length):
+def gate_bwd(dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, dgb, n, length, wgrad=True):
     """``DriverAux.gate_bwd`` with dy the UNPADDED [L L, D] gradient: dpr / dg / s1 / s2 stay on the padded token rows [m, .] (m = R n)."""
     m, d = dpr.shape
     s1.zero_()
@@ -155,13 +155,15 @@ def gate_bwd(dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, dgb, n, length):
     blocks = A.GATE_BLOCKS_SMALL if m < 384 * 384 else A.GATE_BLOCKS
     part = torch.empty((blocks * 2 * d,), device=dy.device, dtype=torch.float32)
     _launch("mw_unpad_gate_256", (blocks, 1, 1), [dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, part, dg.stride(0), m, n, length])
-    _launch("mw_unpad_colsum", ((2 * d + 31) // 32, 1, 1), [part, dgb, blocks, 2 * d])
+    if wgrad:   # the per-channel sums are the LN_out affine / bias gradients only (no parameter requires grad: not made)
+        _launch("mw_unpad_colsum", ((2 * d + 31) // 32, 1, 1), [part, dgb, blocks, 2 * d])
 
 
-def lnin_bwd(dxn, x, dy, mu, rs, gi, dx, dgb, n, length):
+def lnin_bwd(dxn, x, dy, mu, rs, gi, dx, dgb, n, length, wgrad=True):
     """``DriverAux.lnin_bwd`` with x / dy / dx the UNPADDED [L L, D] tensors; dxn / mu / rs stay on the padded token rows [m, .]."""
     m, d = dxn.shape
     nb = min((m + 63) // 64, 148 * 4)
     part = torch.empty((nb * 2 * d,), device=x.device, dtype=torch.float32)
     _launch("mw_unpad_lnin_256", (nb, 1, 1), [dxn, x, dy, mu, rs, gi, dx, part, m, n, length, 0])
-    _launch("mw_unpad_colsum", ((2 * d + 31) // 32, 1, 1), [part, dgb, nb, 2 * d])
+    if wgrad:
+        _launch("mw_unpad_colsum", ((2 * d + 31) // 32, 1, 1), [part, dgb, nb, 2 * d])
