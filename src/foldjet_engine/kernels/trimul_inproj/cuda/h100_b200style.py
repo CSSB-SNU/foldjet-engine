@@ -1052,6 +1052,7 @@ def backward(
     if unpad:   # x / dy / dx are the unpadded [1, L, L, d]; the saved tensors are on the row-padded geometry (R rows of Lp tokens)
         brows, n = unpad_rows(x.shape[1]), mask.numel()
     rect = unpad or x.shape[1] != x.shape[2]   # row-padded planes [1, R, Lp, d] (``_run_forward``): tokens R Lp
+    skip_dead = unpad and _FROZEN[0] and PAD_SKIP and not wgrad   # frozen: the dead pad tokens (key >= R) are skipped by the row kernels
     m, p = brows * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
     with T.native_context(x.device):
         E = _aux()
@@ -1091,7 +1092,10 @@ def backward(
         elif unpad:
             from . import h100_b200style_unpad as UP
 
-            UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad, skip=_FROZEN[0] and PAD_SKIP and not wgrad)
+            if skip_dead:
+                UP.gate_bwd_skip(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, n, x.shape[1])
+            else:
+                UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad)
         else:
             E.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n)
         dt = torch.empty_like(tri)
@@ -1104,13 +1108,10 @@ def backward(
             from .h100_b200style_mskip import SKIP_DTL
 
             DL.dt_lnout(E, wp, dpr, tri, mu, rs, s1, s2, go, dt, acc[4 * d :], *((plan, n) if SKIP_DTL else ()))
-        elif unpad:
+        elif skip_dead:
             from . import h100_b200style_unpad as UP
 
-            UP.lnout_bwd(
-                G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"), tri, mu, rs, s1, s2, go, dt, acc[4 * d :], n, x.shape[1], wgrad,
-                skip=_FROZEN[0] and PAD_SKIP and not wgrad,
-            )
+            UP.lnout_bwd_skip(G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"), tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
         else:
             (functools.partial(RW.lnout_bwd, E) if rows else E.lnout_bwd)(
                 G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"),
@@ -1175,9 +1176,12 @@ def backward(
         elif unpad:
             from . import h100_b200style_unpad as UP
 
-            UP.lnin_bwd(
-                dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1], wgrad, skip=_FROZEN[0] and PAD_SKIP and not wgrad
-            )
+            if skip_dead:
+                UP.lnin_bwd_skip(dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), n, x.shape[1])
+            else:
+                UP.lnin_bwd(
+                    dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1], wgrad
+                )
         else:
             E.lnin_bwd(
                 dxn, x.view(m, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(m, d), acc[2 * d : 4 * d]

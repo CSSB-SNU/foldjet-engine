@@ -262,6 +262,7 @@ def _h100(cells):
             if d == 256 and h == d:   # the unpadded row-padded training form (trimul_h100.ROWPAD_UNPADDED): K3 save on 3-D maps, gate / LN_in rows
                 yield _call(h100_b200style_unpad.k3_save_kernel, d, h, cfg)
                 yield _call(h100_b200style_unpad._unit)
+                yield _call(h100_b200style_unpad._unit_skip)
 
     # inference planes past BS.SPLIT_PLANES_BYTES (OpenDDE's refiner, D384 at 2976 / 3968 structural tokens): K1 at half the hidden width
     for c, m in infer:
