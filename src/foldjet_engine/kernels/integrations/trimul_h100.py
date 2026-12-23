@@ -1026,9 +1026,18 @@ def _d128_forms(device, length, lp, rows, mask):
     key = (device, length, lp, rows)
     if mask is None and key in _D128_FORMS:
         return _D128_FORMS[key]
-    keep = torch.zeros(1, lp, dtype=torch.bool, device=device)
-    keep[:, :length] = True if mask is None else mask
-    forms = ((keep[:, :rows, None] & keep[:, None, :]).reshape(rows, lp).to(torch.bfloat16), torch.ones((lp, 128), dtype=torch.bfloat16, device=device))
+
+    def build():
+        keep = torch.zeros(1, lp, dtype=torch.bool, device=device)
+        keep[:, :length] = True if mask is None else mask
+        return ((keep[:, :rows, None] & keep[:, None, :]).reshape(rows, lp).to(torch.bfloat16), torch.ones((lp, 128), dtype=torch.bfloat16, device=device))
+
+    if mask is not None and mask.dtype == torch.bool and mask.shape == (1, length):
+        # a masked call (the design step hands one mask to its N blocks): the plane mask is built once per capture, not per block call
+        from foldjet_engine.kernels._capture import shared_form
+
+        return shared_form(("trimul_d128_forms", length, lp, rows), (mask,), build)
+    forms = build()
     if mask is None and not torch.cuda.is_current_stream_capturing():
         _D128_FORMS[key] = forms
     return forms

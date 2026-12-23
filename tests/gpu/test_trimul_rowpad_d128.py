@@ -111,3 +111,40 @@ def test_default_route_is_the_square_padding_and_multiples_of_64_are_untouched()
     finally:
         trimul_h100.ROWPAD_D128 = False
         trimul_h100.ROWPAD_D128_UNPAD = True
+
+
+@pytest.mark.parametrize("length", [133, 197, 240])
+def test_masked_plane_forms_are_shared_inside_a_capture_and_equal_the_per_call_forms(length):
+    """A masked call (the design step hands ONE mask to its N blocks): ``_d128_forms`` builds the plane mask once per capture (``shared_form``);
+    the forms equal the per-call ones, and a captured pair of blocks replays to the eager result (bit-identical)."""
+    _needs_h100()
+    torch.manual_seed(0)
+    keep = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    keep[:, length - 9 :] = False
+    lp = -(-length // 64) * 64
+    rows = -(-length // trimul_h100.ROWPAD_D128_ROWS) * trimul_h100.ROWPAD_D128_ROWS
+    mask_plane, ones = trimul_h100._d128_forms(keep.device, length, lp, rows, keep)
+    k = torch.zeros(1, lp, dtype=torch.bool, device="cuda")
+    k[:, :length] = keep
+    assert torch.equal(mask_plane, (k[:, :rows, None] & k[:, None, :]).reshape(rows, lp).to(torch.bfloat16))
+    assert torch.equal(ones, torch.ones((lp, 128), dtype=torch.bfloat16, device="cuda"))
+    module = TriangleMultiplication(d_pair=128, d_hidden=128, outgoing=True, p_drop=0.0, master_weights=False, backend="cuda").cuda()
+    with torch.no_grad():
+        randomize(module, torch.Generator(device="cuda").manual_seed(1))
+    for p in module.parameters():
+        p.requires_grad_(False)
+    pair = torch.randn(1, length, length, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+    old = trimul_h100.ROWPAD_D128
+    trimul_h100.ROWPAD_D128 = True
+    try:
+        with torch.no_grad():
+            eager = module(module(pair, keep), keep)
+            module(pair, keep)  # warm-up on a side stream before the capture
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = module(module(pair, keep), keep)
+            graph.replay()
+            torch.cuda.synchronize()
+    finally:
+        trimul_h100.ROWPAD_D128 = old
+    assert torch.equal(out, eager)
