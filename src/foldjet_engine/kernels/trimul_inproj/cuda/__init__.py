@@ -121,7 +121,8 @@ def _rfd4_h100():
     for tail in (True, False):   # (the plain row-padded K1 / K3 of the same shape: every length without a packable tail, and the opt-out)
         for bal in (False, True):
             yield _call(h100_b200style_direct._kernel, d, h, k1cfg, bal=bal, tail=tail)
-            yield _call(S.output_kernel, d, h, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()), bal=bal, tail=tail)
+            if tail or not bal:   # (the balanced row-padded K3 exists for the tail-packed schedule only)
+                yield _call(S.output_kernel, d, h, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()), bal=bal, tail=tail)
 
 
 def _h100(cells):
