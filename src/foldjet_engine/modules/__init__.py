@@ -29,6 +29,7 @@ One file per op family; a folder only where a family needs several files:
     pair_prologue.py PairPrologueCast / pair_prologue_cast (an fp32 pair stream plus the two per-token projections of the single stream, fused with the bf16 cast)
     reduced_pair_attention.py ReducedPairAttention / reduced_pair_attention (Genie 3 reduced IPA: pair-bias attention and pair read-out in one pass over the fp32 pair stream)
     backbone_update.py BackboneFrameUpdate / backbone_update (a structure layer's frame update: the 6-column Linear, the unit quaternion and the frame composition in one kernel)
+    pair_geometry.py PairGeometry / pair_geometry (Genie 3's Frenet frames, quaternions, pair quaternion and distance bins of the noisy trace in two kernels)
     sampler_ops.py AugmentNoise, AlignEuler, PoolAtoms (the diffusion sampler's glue and the atom encoder's pooling)
     esm3.py        RotaryQK, SwiGLUGate, GeometricAttentionCore, QKNormRotary, AddLayerNorm (the ESM3 trunk block's rotary embedding of q / k, SwiGLU gate, geometric-attention core, the fused q / k LayerNorm + rotary and the fused residual add + LayerNorm; no parameters)
     esm_if1/       ESMIF1, ESMIF1DecoderStep (ESM-IF1 inverse folding: GVP encoder, Transformer decoder, the decoding step as a backend module)
@@ -89,6 +90,7 @@ from foldjet_engine.modules.pair_input import TemplatePairInput, template_pair_i
 from foldjet_engine.modules.pair_prologue import PairPrologueCast, pair_prologue_cast
 from foldjet_engine.modules.reduced_pair_attention import ReducedPairAttention, reduced_pair_attention
 from foldjet_engine.modules.backbone_update import BackboneFrameUpdate, backbone_update
+from foldjet_engine.modules.pair_geometry import PairGeometry, pair_geometry
 from foldjet_engine.modules.primitives import BackendModule, BackendUnsupported, Dropout, Linear, MasterWeights, MPLinear
 from foldjet_engine.modules.residual import ParallelResidual, parallel_residual
 from foldjet_engine.modules.rfd4 import RFD4AttentionBlock, RFD4PairUpdate, RFD4Trunk, RFD4TrunkConfig, load_rfd4_trunk_state_dict
@@ -176,6 +178,7 @@ __all__ = [
     "PairPrologueCast",
     "ReducedPairAttention",
     "BackboneFrameUpdate",
+    "PairGeometry",
     "RFD4TrunkConfig",
     "RMSNorm",
     "RotaryQK",
@@ -217,6 +220,7 @@ __all__ = [
     "pair_prologue_cast",
     "reduced_pair_attention",
     "backbone_update",
+    "pair_geometry",
     "template_pair_input",
     "stream_add_cast",
 ]

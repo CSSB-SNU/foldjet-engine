@@ -35,6 +35,12 @@ def _reference(q: torch.Tensor, kv: torch.Tensor, z: torch.Tensor, w: torch.Tens
     return torch.cat([o, o_pair], dim=-1)
 
 
+def _rows(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as the kernel reads it: a slice of a wider ``[B, N, ...]`` tensor with dense tokens is passed as is (its token stride), anything else contiguous."""
+    dense = t.stride(-1) == 1 and (t.dim() == 3 or t.stride(2) == t.shape[3]) and t.stride(1) % 4 == 0 and t.stride(0) == t.stride(1) * t.shape[1]
+    return t if dense else t.contiguous()
+
+
 def _reason(q: torch.Tensor, kv: torch.Tensor, z: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, mask: torch.Tensor) -> str | None:
     if not z.is_cuda:
         return "CUDA tensors only"
@@ -74,7 +80,7 @@ class ReducedPairAttention(BackendModule):
         from foldjet_engine.kernels.reduced_pair_attention import cuda as K
 
         c = self.c_hidden
-        return K.forward(q.contiguous(), kv.contiguous(), z.contiguous(), w.contiguous(), bias.contiguous(), mask.contiguous(), math.sqrt(1.0 / (2 * c)), math.sqrt(1.0 / 2), INF)
+        return K.forward(_rows(q), _rows(kv), z.contiguous(), w.contiguous(), bias.contiguous(), mask.contiguous(), math.sqrt(1.0 / (2 * c)), math.sqrt(1.0 / 2), INF)
 
     def extra_repr(self) -> str:
         return f"n_head={self.n_head}, c_hidden={self.c_hidden}, c_pair={self.c_pair}, {super().extra_repr()}"

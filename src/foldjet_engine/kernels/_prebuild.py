@@ -114,6 +114,7 @@ RECIPES: dict[str, str] = {
     "pair_prologue": "foldjet_engine.kernels.pair_prologue.cuda:prebuild",
     "reduced_pair_attention": "foldjet_engine.kernels.reduced_pair_attention.cuda:prebuild",
     "backbone_update": "foldjet_engine.kernels.backbone_update.cuda:prebuild",
+    "pair_geometry": "foldjet_engine.kernels.pair_geometry.cuda:prebuild",
     "pair_input": "foldjet_engine.kernels.pair_input.cuda:prebuild",
     "apnovo_step": "foldjet_engine.kernels.apnovo_step:prebuild",
     "apnovo_train": "foldjet_engine.kernels.apnovo_step.train_ops:prebuild",

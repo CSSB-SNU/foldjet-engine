@@ -29,7 +29,7 @@ constexpr int kMaxSmem = 200 * 1024;
 // A CTA takes R consecutive query rows (b, i0 .. i0 + R - 1): the keys' k / v are read once for the R rows.
 // q [B, N, H, C], kv [B, N, 2HC] (the k block, then the v block), z [B, N, N, Cz], w [H, Cz], bias [H], mask [B, N] (0 / 1) -> out [B, N, H * (C + Cz)]
 template <int R>
-__global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restrict__ q, const float* __restrict__ kv, const float* __restrict__ z, const float* __restrict__ w,
+__global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restrict__ q, int ldq, const float* __restrict__ kv, int ldkv, const float* __restrict__ z, const float* __restrict__ w,
                                                           const float* __restrict__ bias, const float* __restrict__ mask, float* __restrict__ out, int n, float sc_qk,
                                                           float sc_b, float inf, int dbg) {
   extern __shared__ __align__(16) float smem[];
@@ -41,7 +41,7 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
   const int b = blockIdx.y, i0 = blockIdx.x * R;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int64_t brow = (int64_t)b * n;
-  for (int t = tid; t < R * kH * kC; t += kThreads) qs[t] = q[(brow + min(i0 + t / (kH * kC), n - 1)) * (kH * kC) + t % (kH * kC)];
+  for (int t = tid; t < R * kH * kC; t += kThreads) qs[t] = q[(brow + min(i0 + t / (kH * kC), n - 1)) * ldq + t % (kH * kC)];
   const float* __restrict__ zb = z + brow * n * kCz;
   // ---- phase 1a: z . w for every row, key and head. A lane takes 3 heads and 16 channels (4 interleaved float4) of a key, 8 lanes share a key (the heads' partial
   //      sums meet in 3 xor steps); the weights stay in registers.
@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
       const int c4 = item & 3, jh = item >> 2;  // jh = key * H + head
       const bool ok = jh < n * kH;
       const int j = ok ? jh / kH : 0, h = ok ? jh - j * kH : 0;
-      const float4 kk4 = reinterpret_cast<const float4*>(kv + (brow + j) * (2 * kH * kC) + h * kC)[c4];
+      const float4 kk4 = reinterpret_cast<const float4*>(kv + (brow + j) * ldkv + h * kC)[c4];
       float dot[R];
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -224,20 +224,20 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.f;
-    const float* vp = kv + brow * (2 * kH * kC) + kH * kC + tid;
+    const float* vp = kv + brow * ldkv + kH * kC + tid;
     const float* ap = bt + tid / kC;
     int j = 0;
     for (; j + 8 <= n; j += 8) {
       float vv[8];
 #pragma unroll
-      for (int u = 0; u < 8; ++u) vv[u] = vp[(int64_t)(j + u) * (2 * kH * kC)];
+      for (int u = 0; u < 8; ++u) vv[u] = vp[(int64_t)(j + u) * ldkv];
 #pragma unroll
       for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int u = 0; u < 8; ++u) acc[r] += ap[(r * n + j + u) * 16] * vv[u];
     }
     for (; j < n; ++j) {
-      const float vv = vp[(int64_t)j * (2 * kH * kC)];
+      const float vv = vp[(int64_t)j * ldkv];
 #pragma unroll
       for (int r = 0; r < R; ++r) acc[r] += ap[(r * n + j) * 16] * vv;
     }
@@ -262,20 +262,22 @@ void launch(const torch::Tensor& q, const torch::Tensor& kv, const torch::Tensor
     attr = true;
   }
   dim3 grid((unsigned)((N + R - 1) / R), (unsigned)B);
-  fwd_kernel<R><<<grid, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(q.data_ptr<float>(), kv.data_ptr<float>(), z.data_ptr<float>(), w.data_ptr<float>(), bias.data_ptr<float>(),
+  fwd_kernel<R><<<grid, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(q.data_ptr<float>(), (int)q.stride(1), kv.data_ptr<float>(), (int)kv.stride(1), z.data_ptr<float>(), w.data_ptr<float>(), bias.data_ptr<float>(),
                                                                           mask.data_ptr<float>(), out.data_ptr<float>(), (int)N, sc_qk, sc_b, inf, dbg);
 }
 
-void check(const torch::Tensor& t, int64_t dim, const char* what) {
-  TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.scalar_type() == at::kFloat && t.dim() == dim, "reduced_pair_attention: ", what, " must be a contiguous CUDA fp32 tensor of ", dim, " dims");
+void check(const torch::Tensor& t, int64_t dim, const char* what, bool rows = false) {
+  // rows: a slice of a wider [B, N, ...] tensor is fine when the heads / channels inside a token are dense and the tokens are one stride apart
+  const bool dense_rows = rows && t.dim() == dim && t.stride(-1) == 1 && (dim == 3 || t.stride(2) == t.size(3)) && t.stride(1) % 4 == 0 && t.stride(0) == t.stride(1) * t.size(1);
+  TORCH_CHECK(t.is_cuda() && (t.is_contiguous() || dense_rows) && t.scalar_type() == at::kFloat && t.dim() == dim, "reduced_pair_attention: ", what, " must be a CUDA fp32 tensor of ", dim, " dims (contiguous, or a dense-token slice)");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, "reduced_pair_attention: ", what, " must be 16-byte aligned");
 }
 }  // namespace
 
 // q [B, N, H, C], kv [B, N, 2HC], z [B, N, N, Cz], w [H, Cz], bias [H], mask [B, N] fp32 -> out [B, N, H * (C + Cz)] fp32
 torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch::Tensor w, torch::Tensor bias, torch::Tensor mask, double sc_qk, double sc_b, double inf, int64_t dbg) {
-  check(q, 4, "q");
-  check(kv, 3, "kv");
+  check(q, 4, "q", true);
+  check(kv, 3, "kv", true);
   check(z, 4, "z");
   check(w, 2, "w");
   check(bias, 1, "bias");

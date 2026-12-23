@@ -59,3 +59,12 @@ def test_refuses_what_it_does_not_cover():
     q, kv, z, w, bias, mask = _inputs(1, 16, 0)
     with pytest.raises(Exception, match="fp32|inference"):
         ReducedPairAttention(backend="cuda")(q.double(), kv, z, w, bias, mask)
+
+
+def test_q_and_kv_as_slices_of_one_projection():
+    b, n = 2, 40
+    q, kv, z, w, bias, mask = _inputs(b, n, 4, seed=7)
+    qkv = torch.cat([q.reshape(b, n, 192), kv], -1)  # [B, N, 576]: the token's q then k then v
+    sliced = ReducedPairAttention(backend="cuda")(qkv[..., :192].view(b, n, 12, 16), qkv[..., 192:], z, w, bias, mask)
+    packed = ReducedPairAttention(backend="cuda")(q, kv, z, w, bias, mask)
+    assert torch.equal(sliced, packed)
