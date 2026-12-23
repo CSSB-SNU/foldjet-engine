@@ -24,3 +24,8 @@
   form; at L % 128 == 64 the token-flat kernels run unless ``ROWPAD_ODD64``).
 
 - (2026-12-15, len64): the D64 / hidden-128 contraction (pair 64, hidden 128) takes the single-direction table ``LT_UNI`` (planes 128) with the D128 route, not the default pick: its L832 incoming contraction ran 1.7x slower than the measured configuration.
+
+- (2026-12-23, e3tm): unpadded row-padded training with frozen weights: casts / LN fold / packed [w1; wg] once per parameter version, shared token and
+  pair masks per (L, Lp), contraction pad strips not zeroed, dead-pad-token row kernels, dxn GEMM over the live key tokens (``FROZEN_FORMS``,
+  ``PAD_SKIP``, ``DXN_LIVE``); R = L rounded up to a multiple of 8 (``ROWS8``: the contraction GEMMs of R = 196 ran on cutlass_80 align-2 kernels, 179 us for
+  the three, 89 us at R = 200). y bit-identical; dx within the accuracy of the previous route against float64.

@@ -39,3 +39,5 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   405 -> 225 / 855 -> 493 / 1471 -> 879 / 2283 -> 1398 us; D64 169 -> 95 / 335 -> 186 / 590 -> 321 / 915 -> 513 us. Mosaic captured step at design
   bucket 64 (L 192), same process: 212.3 -> 180.5 ms (1.176x); steady util 99.99 / 100.0 %. Outputs / dx bit-identical to the 128-grid
   padding, parameter gradients equal up to fp32 accumulation order (`tests/gpu/test_trimul_granule64.py`).
+
+- (2026-12-23, e3tm): ``update_rowpadded`` shares one token mask per (L, Lp) for an unmasked call (``FROZEN_FORMS_KEEP``) and runs R = L rounded up to a multiple of 8 pair rows.
