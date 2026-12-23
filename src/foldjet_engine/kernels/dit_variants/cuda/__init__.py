@@ -47,7 +47,7 @@ def prebuild(target, rows):
     esm = [r for r in rows if r["module"] == "AtomDiTESMFold2Pair"]
     other = [r for r in rows if r["module"] != "AtomDiTESMFold2Pair"]
     # sm120 / sm100: the same sm_80 builds, compiled for sm_120a / sm_100a (kernels/_sm120.py)
-    if target.arch in ("sm80", "sm120", "sm100"):
+    if target.arch in ("sm80", "sm120", "sm100", "sm86"):
         # A100: the atom blocks' training path (every atom call, inference included: cuda/sm80.py); the A100 TokenDiTBoltz2 attention is
         # augmented_attention's
         import functools as ft

@@ -145,3 +145,9 @@ Timing modes, and why:
 - Queueing: the GPU is held by `torch.cuda._sleep` until the CPU has enqueued every timed call, so no replay waits for its launch.
 - Same weights for every backend (one seeded build per case, deep-copied), same inputs (`make_inputs` with one seeded generator), fixed
   seeds. GPU clocks are not locked (no root on the cluster): compare numbers from one job; the record carries GPU, torch, CUDA, TF32 flags.
+
+## Cards and lengths
+
+The rows are the same for every card, except lengths: the odd multiples of 64 (64, 192, 320, ...) are served natively on the H100 and the
+RTX 5090 only. The judge does not require them of the A100 and the B200 (`judge.LENGTH_STEP`: those cards are owed the multiples of 128
+only; user decision 2026-12-23).

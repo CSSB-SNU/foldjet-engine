@@ -91,8 +91,8 @@ def _hoisted(store, tensor, key, build, also=()):
 
 
 def _tkey(t):
-    """A tensor's identity for a cache key: storage address, in-place version, shape, dtype, device."""
-    return (t.data_ptr(), t._version, tuple(t.shape), t.dtype, t.device)
+    """A tensor's identity for a cache key: live storage, address, in-place version (``_capture.tensor_id``), shape, dtype, device."""
+    return (*_capture.tensor_id(t), tuple(t.shape), t.dtype, t.device)
 
 
 def _trunk(pair, n):

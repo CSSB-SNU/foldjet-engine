@@ -98,7 +98,7 @@ def serves(module, single, cond, pair, mask=None, bias=None) -> bool:
         return False
     if dt is torch.float32 and (module.attention.to_value.weight.dtype is not torch.float32 or torch.is_autocast_enabled("cuda")):
         return False  # fp32 = an fp32 block; under autocast the call is refused (the kernels do not apply its casts)
-    if single.ndim != 4 or single.shape[1] != 1 or single.shape[-1] != D or single.shape[2] % 128:
+    if single.ndim != 4 or single.shape[1] != 1 or single.shape[-1] != D or single.shape[2] % (64 if torch.cuda.get_device_capability(single.device) == (9, 0) else 128):
         return False
     A, _, L, _ = single.shape
     if (

@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 
 from foldjet_engine.kernels._compile import opaque
-from foldjet_engine.kernels._sm120 import is_sm120
+from foldjet_engine.kernels._sm120 import is_small_smem
 
 D_PAIR = 256
 N_ROWS = {0: 317, 1: 157}
@@ -192,7 +192,7 @@ class PairEmbedFunction(torch.autograd.Function):
     def backward(ctx, g):
         codes, tbl = ctx.saved_tensors
         g = g.to(torch.bfloat16).contiguous()
-        if ctx.eps >= 0 and is_sm120(g.device) and g.shape[0] * g.shape[1] * g.shape[2] > LN_FUSED_MIN_PAIRS:
+        if ctx.eps >= 0 and is_small_smem(g.device) and g.shape[0] * g.shape[1] * g.shape[2] > LN_FUSED_MIN_PAIRS:
             # RTX 5090: the LayerNorm backward fused into the table gradient
             return (pair_embed_geom_ln_tbl_bwd(g, codes, tbl, ctx.mode, ctx.eps), *([None] * 10))
         if ctx.eps >= 0:

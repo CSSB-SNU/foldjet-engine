@@ -38,7 +38,7 @@ MAX_LEN_INFER = 8192
 def max_len(d_pair: int, training: bool) -> int:
     """The longest L the kernels take: MAX_LEN in training, MAX_LEN_INFER in inference (past the bf16 shared-memory row the logits are staged in the output rows).
     The RTX 5090 in inference: the card's memory bounds it (``_sm120_infer_len``)."""
-    if not training and _card.sm120():
+    if not training and _card.small_smem():
         return _sm120_infer_len(d_pair)
     return MAX_LEN if training else MAX_LEN_INFER
 

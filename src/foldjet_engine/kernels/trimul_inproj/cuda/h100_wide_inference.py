@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """Bidirectional wide (D256/384/512) TriMul inference: K1 + two contractions + streamed K3.
 
 K1 (input LN + four gated projections into packed left|right planes) is the native K1

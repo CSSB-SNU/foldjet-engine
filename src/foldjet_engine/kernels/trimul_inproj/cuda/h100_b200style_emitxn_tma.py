@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """Emit D256/D384 backward normalized inputs through the existing K1 epilogue stage."""
 
 from functools import lru_cache

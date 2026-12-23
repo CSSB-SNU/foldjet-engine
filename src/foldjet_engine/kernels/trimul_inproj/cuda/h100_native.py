@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 from functools import lru_cache
 from pathlib import Path
 import torch

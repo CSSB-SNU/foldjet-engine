@@ -33,6 +33,7 @@ from foldjet_engine.kernels.integrations.adaln_sm80 import (
     _wgrad,
     cached,
     cast_params,
+    cond_width_ok,
     is_identity,
     like,
     master,
@@ -74,7 +75,7 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
     casts x / cond / the weights to, ``grad`` its ``needs_backward``."""
     if not x.is_cuda or not cond.is_cuda or compute_dtype not in (BF, torch.float32):
         return False
-    if x.shape[-1] not in WIDTHS or cond.shape[-1] not in WIDTHS or x.numel() == 0:
+    if x.shape[-1] not in WIDTHS or not cond_width_ok(x, cond, grad) or x.numel() == 0:
         return False
     ada = module.ada_ln_in
     # IdentityAdaptiveLayerNorm (Chai-1): (1 + W_s c) LN(x) + W_b c on the raw conditioning, bias-free; the generic row passes + cuBLAS (no
@@ -88,7 +89,7 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
         return False
     if any(w.bias is not None for w in (module.expand_a, module.expand_b, module.squeeze)):
         return False
-    if _devcap(x.device) not in ((8, 0), (12, 0)):  # A100, or the RTX 5090 (the same sources built for sm_120a)
+    if _devcap(x.device) not in ((8, 0), (8, 6), (12, 0)):  # A100, A5000 / A6000, or the RTX 5090 (the same sources built for sm_86 / sm_120a)
         return False
     up = _up(module)  # Boltz-2's up-gated transition: inference on the RTX 5090 (the A100 keeps the module's own statements)
     if up is not None and (grad or is_identity(ada) or up.bias is not None or _devcap(x.device) != (12, 0)):

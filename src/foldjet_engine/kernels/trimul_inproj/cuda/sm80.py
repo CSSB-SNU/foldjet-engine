@@ -48,14 +48,29 @@ _CUSTOM_CONTRACT_MAX_L = 512
 
 #: the arch-specific flags of one build of these sources: the A100 build (unchanged) and the RTX 5090 build (sm_120a, ``MWE_SM120``: the
 #: compile-time switch the sources use for the 99 KB shared-memory budget and the 170-SM grids; nothing else differs)
-ARCH_FLAGS = {80: ["-gencode=arch=compute_80,code=sm_80"], 120: ["-gencode=arch=compute_120a,code=sm_120a", "-DMWE_SM120=1"]}
+ARCH_FLAGS = {
+    80: ["-gencode=arch=compute_80,code=sm_80"],
+    120: ["-gencode=arch=compute_120a,code=sm_120a", "-DMWE_SM120=1"],
+    86: ["-gencode=arch=compute_86,code=sm_86", "-DMWE_SM120=1", "-DMWE_SM86=1"],  # RTX A5000 / A6000: the 99 KB guards of the 5090 build, sm_86 code
+}
+
+
+#: sm_86 builds of a source that differ from the shared text: ``wide_ops_sm86.cu`` is ``wide_ops.cu`` with the e4m3 front ``k1w8`` (``cvt .e4m3x2``,
+#: sm_89+) left out (tests/cpu/test_sm86_source_variants.py keeps the two in step)
+SM86_SOURCES = {"wide_ops.cu": "wide_ops_sm86.cu"}
 
 
 def _build(name: str, source: str, arch: int, extra: tuple[str, ...] = (), cextra: tuple[str, ...] = ()):
-    """One build of ``sm80/<source>`` for ``arch`` (80: ``name``; 120: ``name_sm120``)."""
+    """One build of ``sm80/<source>`` for ``arch`` (80: ``name``; 120: ``name_sm120``, or ``name_sm86`` on an sm_86 card: the same 99 KB build)."""
     ensure_cuda_home()
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    if arch == 120 and building_sm86():  # an sm_86 card (or FOLDJET_ENGINE_BUILD_ARCH=sm86 for a GPU-less build)
+        arch = 86
+    if arch == 86 and source in SM86_SOURCES:  # the sm_86 text of a source whose A100 / RTX 5090 text must stay byte-identical (their artifact keys)
+        source = SM86_SOURCES[source]
     return load_extension(
-        name=name if arch == 80 else f"{name}_sm120",
+        name=name if arch == 80 else f"{name}_sm{arch}",
         sources=[str(_dir / source)],
         extra_cuda_cflags=[
             *host_flags(),
@@ -87,8 +102,9 @@ def _cap(index: int) -> tuple[int, int]:
 
 
 def on_sm120() -> bool:
-    """The current device is a GeForce RTX 5090 (sm_120): the launchers take the sm_120a builds."""
-    return _cap(torch.cuda.current_device()) == (12, 0)
+    """The current device has 99 KB of shared memory a block: a GeForce RTX 5090 (sm_120) or an RTX A5000 / A6000 (sm_86): the launchers take the
+    99 KB builds (``_ext120``: sm_120a on the 5090, sm_86 on the A5000 / A6000)."""
+    return _cap(torch.cuda.current_device()) in ((12, 0), (8, 6))
 
 
 def _lib():
@@ -99,7 +115,7 @@ def _lib():
 @functools.lru_cache(maxsize=8)
 def _is_ampere(index: int) -> bool:
     """An A100 (sm_80) or a GeForce RTX 5090 (sm_120, the same sources built for sm_120a): the cards these kernels serve."""
-    return _cap(index) in ((8, 0), (12, 0))
+    return _cap(index) in ((8, 0), (8, 6), (12, 0))
 
 
 def supports(pair: torch.Tensor, d_hidden: int, mask: torch.Tensor | None = None) -> bool:

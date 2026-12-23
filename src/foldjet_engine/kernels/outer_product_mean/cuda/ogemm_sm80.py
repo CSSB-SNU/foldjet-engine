@@ -35,7 +35,7 @@ def live_tokens(mask_u8: torch.Tensor) -> torch.Tensor:
     """[S, L] uint8 mask -> [L] uint8: 1 where some MSA row keeps the token."""
     from foldjet_engine.kernels import _msa_card
 
-    if _msa_card.sm120():
+    if _msa_card.small_smem():
         if mask_u8.is_cuda and mask_u8.dim() == 2 and mask_u8.element_size() == 1:
             # RTX 5090: the one-launch column reduction (``gemm_sm120.live_tokens``: 3.6 us against the torch amax's 8.4 us + a copy at S
             # 1024, L 128); 0 / 1 masks: the same bytes

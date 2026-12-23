@@ -35,7 +35,7 @@ template <int D, int C> struct LnVCfg {
 #endif
   static constexpr int MB = NTOK * D * 2, WB = HC * D * 2, OB = NTOK * HC * 2;
   static constexpr int SMEM = 2 * MB + WB + OB + 2 * D * 4;
-  static_assert((D == 64 || D == 128) && (C == 8 || C == 16 || C == 32), "d_msa / d_hidden");
+  static_assert((D == 64 || D == 128 || (D == 192 && C == 8)) && (C == 8 || C == 16 || C == 32), "d_msa / d_hidden");   // 192: x192_ops.cu
   static_assert(NCO % 8 == 0, "staged rows need a multiple of 8 chunks for the swizzle (HC >= 64)");
   static_assert(SMEM <= 166912, "sm_80 shared memory");
 };

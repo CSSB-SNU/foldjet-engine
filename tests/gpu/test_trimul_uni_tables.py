@@ -71,6 +71,11 @@ def test_no_mask_off_grid_takes_the_kernel_default(d: int, hidden: int, batch: i
 def test_no_mask_cells_are_bit_identical_to_default(
     d: int, hidden: int, outgoing: bool, batch: int, length: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from foldjet_engine.kernels.integrations import trimul_h100
+
+    # (the packaged route is what this compares: the D128 row-pad table of the 64-token work is off here)
+    monkeypatch.setattr(trimul_h100, "ROWPAD_B1_LENGTHS", {})
+    monkeypatch.setattr(trimul_h100, "ROWPAD_BATCH_FROM", {})
     m = _module(d, hidden, outgoing)
     x = torch.randn(batch, length, length, d, device="cuda").bfloat16()
     picked = []

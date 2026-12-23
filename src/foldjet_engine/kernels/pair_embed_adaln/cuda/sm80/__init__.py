@@ -53,4 +53,4 @@ def device_build():
         from foldjet_engine.kernels.pair_embed_adaln.cuda import sm100
 
         return sm100
-    return sys.modules[__name__] if cc in ((8, 0), (12, 0)) else _h100
+    return sys.modules[__name__] if cc in ((8, 0), (8, 6), (12, 0)) else _h100

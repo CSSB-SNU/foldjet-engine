@@ -62,6 +62,10 @@ from foldjet_engine.kernels._tf32 import tf32_matmul as _tf32
 
 D, DC, DP, H, DH = 768, 384, 128, 16, 48  # the default layout; serves() takes LAYOUTS
 H100_DC = 768  # the other conditioning width the H100 training block serves (row kernels built per cond width)
+#: widths the H100 training block serves on H100 only (not B200): cond 512 (OpenDDE-v2, rows built at TD_DC 512) and pair 448 (Mol-1, the wide
+#: copy of the row kernels, conditioned_transition/cuda/token_dit_train_rows_wide.cu)
+H100_ONLY_DC = (512,)
+H100_ONLY_DP = (448,)
 #: (heads, d_single): 16 x 48, 24 x 32, 12 x 64 and 16 x 64 (d 1024), bf16 and fp32 (the TF32 cores are built per layout too)
 LAYOUTS = ((16, 768), (24, 768), (12, 768), (16, 1024))
 # a conditioning shared by the samples runs its GEMMs on L rows (``_shared_cond``); False: per sample (the A / B switch of the tests)
@@ -137,11 +141,22 @@ def serves(module, single, cond, pair, mask, compute_dtype=None, extra=None) -> 
     # the pair: 128 channels, or 256 (Protenix-v2's diffusion pair) / 512 (IntelliFold2's) on H100 -- the pair kernels are built per
     # width (``ext(dp=)``)
     dp = pair.shape[-1] if pair.ndim == 4 else 0
-    if dp != a.ln_pair.weight.numel() or not (dp == DP or (dp in (256, 512) and cap in ((9, 0), (10, 0)))):
+    if dp != a.ln_pair.weight.numel() or not (
+        dp == DP or (dp in (256, 512) and cap in ((9, 0), (10, 0))) or (dp in H100_ONLY_DP and cap == (9, 0))
+    ):
         return False
     # cond 768 (ESMFold2 / Boltz-2 widths) on H100: the training row kernels take the cond width as a build argument (``rows_ext(dc=)``,
     # prebuilt for 128 / 256 / 384 / 768; the pre-redesign engine ran cond 768 on them through its batched route, PSB_COND)
-    dc = cond.shape[-1] if cond.ndim == 4 and (cond.shape[-1] == DC or (cond.shape[-1] == H100_DC and cap in ((9, 0), (10, 0)))) else DC
+    dc = (
+        cond.shape[-1]
+        if cond.ndim == 4
+        and (
+            cond.shape[-1] == DC
+            or (cond.shape[-1] == H100_DC and cap in ((9, 0), (10, 0)))
+            or (cond.shape[-1] in H100_ONLY_DC and cap == (9, 0))
+        )
+        else DC
+    )
     if tuple(cond.shape) != (*single.shape[:3], dc) or tuple(pair.shape) != (
         1,
         single.shape[2],
@@ -790,7 +805,7 @@ def _pair_fused(h100, fp32, dp) -> bool:
     pass, no LN(pair) written) and differentiates it with its one-pass backward (dpair and the dWf partials): it keeps no LN(pair) either.
     Every pair width it serves (128; 256, Protenix-v2's diffusion pair; 512, IntelliFold2's): the kernels are built per width. B200 bf16
     too (natural units, the key mask as -inf in the same pass)."""
-    return not fp32 and dp in (128, 256, 512)
+    return not fp32 and (dp in (128, 256, 512) or (h100 and dp in H100_ONLY_DP))
 
 
 def _pair_bwd_apb(h100, fp32, DB, p2, wf_at, dpair, H, L):

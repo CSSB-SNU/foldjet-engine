@@ -1,4 +1,6 @@
 // lnr90.cuh -- r = m * relu(LN(x) W1^T + b1) with the LayerNorm INSIDE the GEMM (RFD4-Proteina PairTransition, D = 384).
+// SPDX-License-Identifier: Apache-2.0
+// Built on the Anthropic-derived sm_90a Transition kernels and tmn_ptx.cuh (modified); see licenses/THIRD_PARTY_NOTICES.md.
 //
 // Adapted from the engine's wide Transition `kernels/transition/cuda/wide/kernels/ln_swiglu_gemm.cu` (lnsg): a CTA owns a 128-row
 // block, TMA-loads the raw x rows, normalises them in place in shared memory (two-pass fp32 LN, each consumer warpgroup its own 64

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """The direct K1 front (``h100_b200style_direct``) for hidden != pair (RFD4-Proteina release: pair 384, hidden 256) with a UNIFIED ring.
 
 The engine's K1 keeps the z tile in its own 96 KB double buffer and streams the 786 KB of projection weights per 128-token tile through a

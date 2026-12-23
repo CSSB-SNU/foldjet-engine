@@ -331,11 +331,19 @@ def issue(paths: list[str], now: Now) -> int:
 
 
 # --------------------------------------------------------------------------------------------------------------------------- owed
-def required(kind: str):
-    """Every (case, backend[, timing]) the canonical config of ``kind`` asks for, record-shaped."""
+#: Cards whose kernels serve token / atom lengths only at multiples of 128 (the odd multiples of 64 are served natively on the H100 and the
+#: RTX 5090 only): the cases at other lengths are not required of them (user decision 2026-12-23: A100 and B200 stay on 128-multiples).
+LENGTH_STEP = {"a100_sm80": 128, "b200_sm100": 128}
+
+
+def required(kind: str, gpu: str | None = None):
+    """Every (case, backend[, timing]) the canonical config of ``kind`` asks for, record-shaped; ``gpu``: the cases that card must serve."""
     cfg = cfgmod.load(CONFIGS[kind])
     timings = list(cfgmod.speed_settings(cfg).get("timing", ["graph"])) if kind == "speed" else [None]  # the rule of measure/speed.py
+    step = LENGTH_STEP.get(gpu or "", 1)
     for case in cfgmod.cases(cfg):
+        if case.length % step:
+            continue
         head = {
             "row": case.row,
             "module": case.module,
@@ -380,7 +388,7 @@ def owed(
     )
     seen = set()
     for kind in CONFIGS:
-        for rec in required(kind):
+        for rec in required(kind, now.gpu):
             key = case_key(kind, rec)
             seen.add(key)
             tok = tokens.get(key)

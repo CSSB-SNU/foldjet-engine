@@ -128,3 +128,53 @@ def test_swiglu_gemm_tiles(M, up):
     op.ext.gemm_swiglu(x, wp, h, op.nsm, ht, up, True)
     rel = float((h.float() - ref).norm() / ref.norm())
     assert rel < 3e-3, rel  # bf16 output rounding: 1.7e-3 measured
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) path")
+@pytest.mark.parametrize("M", [640, 1600, 1920, 2880, 3200])
+def test_swiglu_gemm_reads_the_128_packing(M):
+    """``pack128``: the 64-unit tiles read from the token pack's 128-unit rows are bitwise those of the re-tiled weights."""
+    from foldjet_engine.kernels.conditioned_transition import cuda as C
+
+    op = C._token_swiglu(torch.cuda.current_device(), M)
+    K, H = 768, 1536
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w128 = (torch.randn(2 * H, K, device="cuda", generator=g) * 0.05).bfloat16()
+    x = torch.randn(M, K, device="cuda", generator=g).bfloat16()
+    want = torch.empty(M, H, device="cuda", dtype=torch.bfloat16)
+    got = torch.full_like(want, float("nan"))
+    op.ext.gemm_swiglu(x, C._bf16_wab64(w128), want, op.nsm, 64, False, True)
+    op.ext.gemm_swiglu(x, w128, got, op.nsm, 64, False, True, True)
+    assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) path")
+@pytest.mark.parametrize("L", [576, 704])
+def test_fp32_value_gemm_placement_is_bitwise(monkeypatch, L):
+    """Where the captured fp32 step issues its v^T GEMM (on the chain at ``_h100_vt_main``'s calls, else behind the pair pass) changes no bit."""
+    from foldjet_engine.kernels.conditioned_transition import cuda as C
+
+    assert C._h100_vt_main(L, 128, S)
+    b = _block("protenix", 384, 128)
+    b.set_backend("cuda")
+    x, cond, pair, mask = (t.float() if t.is_floating_point() else t for t in _inputs(L, 384, 128, shared=False))
+    outs = []
+    with torch.no_grad():
+        for on in (False, True):
+            monkeypatch.setattr(C, "_H100_VT_MAIN", on)
+            b(x, cond, pair, mask)
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    b(x, cond, pair, mask)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = b(x, cond, pair, mask)
+            graph.replay()
+            torch.cuda.synchronize()
+            outs.append(out.clone())
+            del graph, out
+    assert torch.isfinite(outs[0]).all()
+    assert torch.equal(outs[0], outs[1])

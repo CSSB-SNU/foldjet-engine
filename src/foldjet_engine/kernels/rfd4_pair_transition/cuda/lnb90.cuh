@@ -1,4 +1,6 @@
 // lnb90.cuh -- the PairTransition's input-gradient GEMM with the LayerNorm backward in its epilogue (sm_90a, D = 384, HID = 768):
+// SPDX-License-Identifier: Apache-2.0
+// Built on the Anthropic-derived sm_90a Transition kernels and tmn_ptx.cuh (modified); see licenses/THIRD_PARTY_NOTICES.md.
 //
 //   q   = dps W'            dps = rstd * dpre [M][HID] (row-scaled by the drelu epilogue), W' = bf16(W1 o gamma) [HID][D]
 //                           (handed over as W'^T [D][HID], K-major), so q = rstd * (dxn o gamma) = rstd * dxhat

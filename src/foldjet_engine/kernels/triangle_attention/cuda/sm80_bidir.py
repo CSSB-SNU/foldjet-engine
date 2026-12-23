@@ -39,5 +39,5 @@ def ext():
 
 
 def _gencodes() -> list[str]:
-    """sm_80, or sm_120a on the RTX 5090 (``sm80_arch``)."""
-    return gencodes("120a") if _arch.sm120_build() else gencodes("80")
+    """sm_80, sm_120a on the RTX 5090, sm_86 on the RTX A5000 / A6000 (``sm80_arch``)."""
+    return gencodes("120a") if _arch.sm120_build() else gencodes("86") if _arch.sm86_build() else gencodes("80")

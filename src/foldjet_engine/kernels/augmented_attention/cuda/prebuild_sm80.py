@@ -33,6 +33,11 @@ def prebuild_sm80(rows):
         yield sm80._glue_ext
         if any(r["module"] in TOKEN and r["dtype"] == "float32" for r in rows):
             yield sm80._tf32_ext
+        # the pair-bias backward at d_pair 448 (Mol-1's training rows): ``sm80/pair_bwd_wide.cu``
+        if not sm80._sm120_build() and any(
+            r["module"] in TOKEN and r["mode"] == "train" and "d_pair=448" in r["dims"].split(";") for r in rows
+        ):
+            yield sm80._wide_bwd_ext
     if "AttentionPairBias" in modules:  # integrations/attention_pair_bias_sm80's composed path (fp32, the wide pairs, gate_bias)
         from . import sm80
 
@@ -40,6 +45,19 @@ def prebuild_sm80(rows):
         yield sm80._glue_ext
         if any(r["module"] == "AttentionPairBias" and r["dtype"] == "float32" for r in rows):
             yield sm80._tf32_rna_ext
+    # the 64-query inference cores of an odd multiple of 64 tokens (RTX 5090 only)
+    if modules & (TOKEN | {"AttentionPairBias", "TokenDiTChai1", "TokenDiTRoseTTAFold3"}):
+        from . import sm80
+
+        if sm80._sm120_build():
+            yield sm80._n64_ext
+            if any(r["dtype"] == "float32" and r["module"] in TOKEN | {"AttentionPairBias", "TokenDiTChai1", "TokenDiTRoseTTAFold3"} for r in rows):
+                import functools
+
+                if any(r["dtype"] == "float32" and r["module"] != "AttentionPairBias" for r in rows):
+                    yield functools.partial(sm80._tf32_n64_ext, False)
+                if any(r["dtype"] == "float32" and r["module"] == "AttentionPairBias" for r in rows):
+                    yield functools.partial(sm80._tf32_n64_ext, True)
     if modules & ATOM:
         from . import sm80_atom_local, sm80_atom_rows
 

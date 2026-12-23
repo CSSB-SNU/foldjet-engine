@@ -1,0 +1,3 @@
+# instructions executed and stall samples per warp-task, split at the listed line numbers. usage: perl seg.pl LST NWARPTASK b0 b1 b2 ...
+my ($f,$n,@b)=@ARGV; open my $h,'<',$f; my @L=<$h>; my $tot=0; for(@L){my @a=split; $tot+=$a[1]}
+for my $k (0..$#b-1){ my ($s,$i)=(0,0); for my $r ($b[$k]..$b[$k+1]-1){ my @a=split ' ',$L[$r]; $s+=$a[1]; (my $x=$a[2])=~s/x//; $i+=$x } printf "lines %d-%d: samples %d (%.1f%%), instr/warp-task %.0f\n",$b[$k],$b[$k+1]-1,$s,100*$s/$tot,$i/$n }

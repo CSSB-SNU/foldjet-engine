@@ -161,6 +161,25 @@ LT_CONFIGS: dict = {
     (1280, False, 256): (29, 1, 3),  # 0.89
     (1536, False, 256): (201, 2, 5),  # 0.94
     (2560, False, 256): (29, 1, 3),  # 0.94
+    # 64-token buckets (len64): odd multiples of 64, two separate-process sweeps agreeing on the configuration (ratio vs the default pick, <= 0.96;
+    # the L832 incoming default is 1.7-2x slower than these); bitwise equal outputs checked on every entry
+    (192, False, 256): (458, 3, 5),  # 0.88
+    (192, False, 384): (458, 3, 5),  # 0.94
+    (448, True, 384): (19, 2, 5),  # 0.93
+    (448, True, 320): (19, 2, 5),  # 0.94
+    (576, True, 320): (116, 2, 2),  # 0.92
+    (576, True, 256): (116, 2, 2),  # 0.93
+    (576, True, 448): (208, 1, 2),  # 0.94
+    (576, True, 512): (208, 1, 2),  # 0.94
+    (704, True, 448): (24, 7, 5),  # 0.95
+    (704, True, 384): (31, 7, 5),  # 0.95
+    (832, True, 384): (248, 5, 2),  # 0.53
+    (832, True, 256): (248, 5, 2),  # 0.58
+    (832, True, 448): (248, 5, 2),  # 0.59
+    (832, True, 320): (248, 5, 2),  # 0.60
+    (832, True, 512): (248, 5, 2),  # 0.61
+    (960, False, 320): (29, 1, 3),  # 0.96
+    (960, False, 384): (29, 1, 3),  # 0.96
 }
 
 _LT_ALGO = 66

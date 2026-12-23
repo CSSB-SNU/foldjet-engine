@@ -28,12 +28,15 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels._compile import device_constant, opaque
+from foldjet_engine.kernels._device import sm80_path_ok
 from foldjet_engine.kernels._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 
 _dir = Path(__file__).parent / "sm80"
 
 #: widest row served: the scalar backward keeps 4 warps x 2 x N fp32 of shared memory
 MAX_N = 4096
+#: The most dynamic shared memory the row kernels ask a block for (bytes), the sm86 gate's need.
+ROWS_SMEM = 64 * 1024
 
 
 def _build(name: str, gencode: str, extra: tuple = ()):
@@ -104,10 +107,11 @@ def enabled(device: torch.device) -> bool:
 
 
 def enabled_rows(device: torch.device) -> bool:
-    """A card the row kernels of this file have a build for: the A100 (8.0) or the GeForce RTX 5090 (12.0)."""
+    """A card the row kernels of this file run on: the A100 (8.0), the GeForce RTX 5090 (12.0), or an sm86 card (RTX A5000 / A6000: the sm_80 build, whose dynamic shared memory stays within ROWS_SMEM)."""
     if device.type != "cuda":
         return False
-    return _cc(_index(device)) in ((8, 0), (12, 0))
+    cc = _cc(_index(device))
+    return cc in ((8, 0), (12, 0)) or sm80_path_ok(device, ROWS_SMEM)  # sm86 (RTX A5000 / A6000): the sm_80 cubin, within its 99 KB
 
 
 def _params_ok(n: int, *params: Tensor | None) -> bool:

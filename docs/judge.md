@@ -111,7 +111,7 @@ owed cases.
 | a new kernel row in `requirements_kernel.csv` alone | nothing |
 | how a backend uses TF32 (float32 matmuls) | its entry in `measure/config.py` `TF32_RULE` |
 | a kernel's algorithm that can change a result | its `version` in `requirements_kernel.csv` |
-| a launch-config table's content | automatic (the pretuner's merge increments the table `version`) |
+| a launch-config table's content that can change a selected config (an existing entry changed, or a key added to an existing lookup group) | automatic (the pretuner's merge increments the table `version`; keys added only at new widths keep it) |
 | how a case is built or what a record means | `CONFIG_VERSION` |
 | the accuracy rule, the gold, the measured tensors | `ACCURACY_VERSION` |
 | how a step is timed | `SPEED_VERSION` |

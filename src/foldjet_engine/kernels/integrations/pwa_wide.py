@@ -1,5 +1,6 @@
 """MSAPairWeightedAveraging on sm_90a for the shapes the MiniWorld kernels (`pwa_train.py`) do not cover: d_msa 64 / 128,
-d_pair 128 / 256 / 384, 8 heads x 8 / 16 value channels (Protenix-v2, ESMFold2, OpenDDE), any MSA depth, any length up to
+d_pair 128 / 256 / 384, 8 heads x 8 / 16 value channels (Protenix-v2, ESMFold2, OpenDDE), the BIG build (256 / 512 / 8 x 32) and
+(128 / 512 / 8 x 8) (OpenDDE-v2) and (192 / 448 / 8 x 8) (Mol-1) (``EXTRA``), any MSA depth, any length up to
 1024 in training, 2048 in inference (a length that is not a multiple of 16 is padded with masked tokens), inference and training, bf16.
 
 The structure is the B200 one (`csrc/sm100/pwa_sm100.cu`), written for wgmma instead of tcgen05:
@@ -28,6 +29,7 @@ import torch.nn.functional as F
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels.integrations import pwa_lt as _lt
 
 H = 8
 DMSA = (64, 128)
@@ -38,6 +40,9 @@ DHID = (8, 16)
 # backward with the forward's sigmoid gate saved (`gate_bwd_big_w`), and dy = [dgp | dv] [Wg; Wv] on cuBLAS ahead of the
 # LayerNorm backward (`ln_bwd_w`); the pair side is `pair_wide.cu` at d_pair 512
 BIG = ((256, 512, 32),)
+# (d_msa, d_pair, d_hidden) outside the DMSA x DPAIR x DHID grid, 8 heads, inference and training: OpenDDE-v2 (d_msa 128 on the d_pair 512 pair kernels) and Mol-1 (d_msa 192 -- the LayerNorm at 24 channels a lane,
+# csrc/pwa_wide.cu LCOL -- on the d_pair 448 pair kernels)
+EXTRA = ((128, 512, 8), (192, 448, 8))
 NMAX = 1024  # training: the pair backward stages a row of w / dw logits [H][N] fp32 on its tile ring (pair_wide.cu pair_bwd3)
 # inference: past 2048 (where the bf16 row of logits [H][N] stops fitting next to the tiles) pair_fwd3 stages the logits in the output rows
 # (pair_wide.cu GLOB); the bound is the H100's 80 GB (pair [N, N, d_pair] + w [8, N, N])
@@ -69,7 +74,9 @@ _EXT: dict[str, Any] = {}
 
 
 def supported(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
-    return n_head == H and ((d_msa in DMSA and d_pair in DPAIR and d_hidden in DHID) or (d_msa, d_pair, d_hidden) in BIG)
+    return n_head == H and (
+        (d_msa in DMSA and d_pair in DPAIR and d_hidden in DHID) or (d_msa, d_pair, d_hidden) in BIG or (d_msa, d_pair, d_hidden) in EXTRA
+    )
 
 
 def is_big(d_msa: int, d_hidden: int) -> bool:
@@ -78,7 +85,10 @@ def is_big(d_msa: int, d_hidden: int) -> bool:
 
 
 def describe() -> str:
-    return f"d_msa in {DMSA}, d_pair in {DPAIR}, {H} heads x d_hidden in {DHID}, or (d_msa, d_pair, d_hidden) in {BIG} with {H} heads"
+    return (
+        f"d_msa in {DMSA}, d_pair in {DPAIR}, {H} heads x d_hidden in {DHID}, or (d_msa, d_pair, d_hidden) in {BIG} with {H} heads, "
+        f"or in {EXTRA} with {H} heads"
+    )
 
 
 def _load(name: str, src: str, flags: list[str]):
@@ -102,12 +112,18 @@ def _load(name: str, src: str, flags: list[str]):
     return _EXT[name]
 
 
-# d_pair -> (warps per CTA, CTAs per SM) of the pair kernels
-PAIR_CFG: dict[int, tuple[int, int]] = {128: (8, 2), 256: (4, 3), 384: (6, 1), 512: (4, 1)}  # 512: two 16 KiB tiles per warp
+# d_pair -> (warps per CTA, CTAs per SM) of the pair kernels; 448: the fastest of 2 x 1, 2 x 2, 4 x 1, 6 x 1 (8 x 1 exceeds the shared memory) at
+# every N of 256 .. 2048 (H100, pair_fwd3 under a CUDA graph: 41 / 133 / 461 / 1008 / 1754 us at N 256 / 512 / 1024 / 1536 / 2048)
+PAIR_CFG: dict[int, tuple[int, int]] = {128: (8, 2), 256: (4, 3), 384: (6, 1), 448: (4, 1), 512: (4, 1)}  # 512: two 16 KiB tiles per warp
 
 
-def _pair(d_pair: int):
-    nwarp, minb = PAIR_CFG[d_pair]
+# inference at N 448: d_pair -> (warps per CTA, CTAs per SM) where PAIR_CFG's slots leave the 448 rows just over one wave (d_pair 256: 396 slots at 4 x 3, 528 at 2 x 4;
+# H100 58.5 -> 43.2 us, bit-identical)
+PAIR_CFG_INFER_448: dict[int, tuple[int, int]] = {256: (2, 4)}
+
+
+def _pair(d_pair: int, infer_n: int | None = None):
+    nwarp, minb = PAIR_CFG_INFER_448.get(d_pair, PAIR_CFG[d_pair]) if infer_n == 448 else PAIR_CFG[d_pair]
     return _load(
         f"miniworld_pwa_pair_wide_{d_pair}_{nwarp}_{minb}",
         "pair_wide.cu",
@@ -163,7 +179,7 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
     m = msa[0]
     z = pair[0]
     d_msa, d_pair, hc = m.shape[2], z.shape[2], wv.shape[0]
-    kv, kp = _value(d_msa, hc // H), _pair(d_pair)
+    kv, kp = _value(d_msa, hc // H), _pair(d_pair, None if save else m.shape[1])
     # the module has no pair-LayerNorm beta (a per-head constant on the logits, invisible to the softmax): the kernels take zeros
     w16 = kp.pair_fwd3(
         z,
@@ -195,7 +211,7 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
     v, y, stats = kv.ln_vg_w(
         m, lnw, lnb, wv16, eps_m, save or (big and BIG_INFER_Y)
     )  # inference keeps no y: gate_out_w normalises m again (the BIG build: BIG_INFER_Y)
-    o = torch.bmm(w16, v)  # [H, N, N] x [H, N, S*C]: the contraction on cuBLAS
+    o = torch.bmm(w16, v) if save else _lt.bmm(w16, v)  # [H, N, N] x [H, N, S*C]: the contraction on cuBLAS (inference: the measured configuration where listed)
     dmask, dscale = None, 1.0
     if p_drop > 0:  # the module's drop_msa: one keep-mask per (token, channel) shared over the MSA rows
         dmask = (torch.rand(m.shape[1], d_msa, device=m.device, dtype=bf) > p_drop).to(bf)

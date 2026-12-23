@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """The outgoing hidden != pair TriMul (RFD4-Proteina's release: pair 384, hidden 256) with PairReprUpdate's hadamard single-to-pair write
 folded in (H100, sm_90a)::
 

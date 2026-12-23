@@ -63,6 +63,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   CTAs an SM; bitwise the same outputs, 1.04-1.09x module)
 - **5** (2026-11-19): inference at D 256 on the rows engine: no constant columns in xh (K = 256) and the folded LayerNorm shift in the
   GEMM bias (addmm) for the Chai-1 / Chai-1 confidence variants at every L and for the plain AF3 / Protenix classes below L 256 (cuBLAS
+- **6** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise)
   fell to its 32 x 32 wmma tile at K = 264: 147 vs 100 us at L 128); outputs within the bf16 rounding of the shift
 
 ### `cuda:b200_sm100`
@@ -142,11 +143,16 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **14** (2026-12-23, k1triattn): training at a length that is a multiple of 64 and not of 128 on the fused d_pair = d_hidden = 128, 4-head path (design bucket 64: L 192 / 320 / 448 / 576): the masked-tail kernels of kernels/triangle_attention/cuda/h100_up64.py run the pair as it is (no padded copy of the pair / dy, no cut of the output / dx); module step 1.49-1.71x (L 192 / 320 / 448), accuracy vs float64 as the padded route; lengths at multiples of 128 unchanged (bits)
   other row bitwise unchanged
 
+- **14** (2026-12-15): odd 64-multiple lengths (L % 128 == 64, L <= 960) run the fp16 inference core with native 64-granular tiles
+  (triattn_h16_n64d_sm90.cu: two warpgroups share one K / V stage) instead of the tail-tile core on the padded bias: the work of L, not of L + 64
+  (outputs change within the fp16 rounding of P; 128-multiples bitwise unchanged)
+
 ### `cuda:5090_sm120`
 
 - **5**: see the base class
 - **6** (2026-11-23): the bias-only form (use_self_attention=False): the P v contraction and the out-projection with its residual on
   CUTLASS tiles from L 256 (cuBLAS picks 32 x 32 WMMA tiles there; L 256 inference 204 -> 178 us, Triton 177; within bf16 rounding)
+- **7** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise); the bias-only form at L 192 / 320 / 448 takes its "nn" planes GEMM
 
 ### `cuda:b200_sm100`
 
@@ -170,6 +176,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   against the TF32 reference and the dW GEMM fell back to a fp32 cast + TF32 GEMM (training step d_pair 128 use_self_attention=False L768
   2.0 -> 1.2 ms; same bits as before at the other lengths where a candidate passed)
 - **77** (2026-11-22, b200-nan-fix): the base entry 75 (ex2_poly2 upper clamp)
+- **15** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 
 ## TriangleAttentionAF2
 
@@ -214,10 +221,16 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
 
+- **15** (2026-12-15): as TriangleAttention 14 (odd 64-multiple lengths up to 960 on the native-64 fp16 core; 16-channel heads included)
+
+- **19** (2026-12-16): 64-channel heads at odd multiples of 64, inference: LayerNorm and the pair bias in one 64-native pass over the pair (h100_dh.ext_d64_front_n64; outputs bitwise unchanged)
+
 ### `cuda:5090_sm120`
 
 - **6** (2026-11-22): the ending node's training on the wide fused rows engine (flip in sm80_wide.trainable): d_pair 64 L 384 1.885 ->
   1.091 ms; gradients within bf16 rounding
+- **7** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise)
+- **16** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 - **15** (2026-12-23, k1triattn): as TriangleAttention 14 (the fused d_pair-128 training route at lengths off the 128 granule)
 
 ## _TriangleAttentionFp32Softmax
@@ -237,6 +250,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **13** (3.0.0 tree: training backward query side)
 - **14** (2026-11-18, 3.0.1): training: the wgmma bf16 forward core and the 2-row query-side backward of 64-channel heads (within
   rounding)
+- **16** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
 
 ## TriangleAttentionRF3
 
@@ -251,6 +265,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **6** (2026-11-20): d_pair 128 x 4 heads inference splits the front into q | k | v | g (K = 128, N = 512 on cuBLAS' fast 64 x 64 tile,
   shift and gate bias as GEMM biases) and the bias heads (N = 8): 807 -> 520 us of the L 640 call (K = 136 / N = 520 ran 72 TFLOP/s
   against 125); outputs within the bf16 rounding of the shift
+- **7** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise)
 
 ## TriangleAttentionChai1
 
@@ -266,6 +281,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **10** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
+- **11** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
+- **14** (2026-12-16): as TriangleAttentionAF3 19 (bitwise)
 
 ## TriangleAttentionChai1Confidence
 
@@ -276,6 +293,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5**: the wgmma core of 64-channel heads (as TriangleAttentionChai1 5)
 - **7** (2026-11-17): the fp16 wgmma core of 64-channel heads (as TriangleAttentionChai1 7)
 - **9** (2026-11-18, 3.0.1): as the parent class 14 (training core of 64-channel heads)
+- **10** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
+- **13** (2026-12-16): as TriangleAttentionAF3 19 (bitwise)
 
 ## BidirectionalTriangleAttention
 
@@ -344,6 +363,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   FMA per value: planes within 1 bf16 ulp of version 6 (module version unchanged: only this backend's bits move)
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
+- **10** (2026-12-15, len64 row-pad): one-direction D128 inference takes the any-L (row-pad) form at L64 / 256 / 384 / 512 / 640 for one sample (0.94-0.97x the token-flat route; L128 stays token-flat, 1.06x there) and for B samples (L % 16 == 0) at every L from 64 (0.80-0.99x); outputs differ at bf16 level from version 9 (fp64 rms 2 % lower, max equal or lower)
 - **9** (2026-12-15, eng-bgpair): an fp32 pair on the H100 (inference, no grad, D64 / D128, hidden = width): K1 + K3's update-only member (`trimul_h100.update_only_inference`) on a bf16 copy of the pair, the update added in fp32 (the residual is not rounded to ulp(|pair|)); a bf16 pair is unchanged
 - **10** (2026-12-23, r5trimul, training): the row-padded D256 one-direction training form (`trimul_h100.update_rowpadded`, any L off the 128 granule) reads and writes the UNPADDED pair: masked-tail K1 / K3 (3-D TMA maps over the real extents) and gate / LN_in backward rows (`h100_b200style_unpad`), no pad / cut copies; outputs, input and parameter gradients bit-identical to version 9; ef2inv captured step 1.118x
 - **11** (2026-12-23, k2trimul, training): the one-direction D128 / D64 native training kernels run a length that is a multiple of 64 at its own area (`trimul_h100.training_granule`: `h100_single.Plan` took `n % 128`, the kernels are exact at `n % 64 == 0`; design buckets of 64 tokens no longer pad to the 128 grid, off-grid lengths pad to the 64 grid): outputs and dx bit-identical to the 128-grid padding, parameter gradients equal up to fp32 accumulation order (rms / max vs float64 within 1.1x of the padded run); module fwd+bwd 1.63-1.84x at L192-576, Mosaic captured step (design bucket 64) 212.3 -> 180.5 ms (1.176x)
@@ -360,6 +380,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5** (2026-11-19, 2): inference at D 64 / 128 with in-kernel statistics fills the SM: k3s (50176 B, was 50688: one CTA an SM) and
   k3w BN 64 for D 128 (two 50176 B CTAs) run two an SM, k1t hidden 128 keeps its statistics in registers (32768 B, three an SM); bitwise
   outputs, re-measure only
+- **6** (2026-12-16): inference at the odd multiples of 64: the plane contraction takes the 64 x 64 tile of `contract_tuned.cu`, which divides them (L 576 / 704 were cuBLAS, 32 x 32 WMMA kernels at 576; L 192 / 320 / 448 had tiles with a dead half): length cliff at 576 1.2-1.9 -> <= 1.07
 
 ### `cuda:b200_sm100`
 
@@ -476,6 +497,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **2** (2026-11-12): the training row-dropout scale by the H100 Philox kernel, the small-L inference tiles of the TriMul table
 - **3** (2026-11-13): fp32-master weight casts once per parameter version
 - **4** (2026-11-15): as TriangleMultiplication 8 (K3 pipeline macros, bitwise unchanged)
+- **5** (2026-12-15): as TriangleMultiplication 10 (D128 row-pad route table)
 - **5** (2026-12-23, k2trimul, training): as TriangleMultiplication 11 (the one-direction D128 / D64 training route at multiples of 64)
 
 ### `cuda:5090_sm120`
@@ -488,6 +510,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5** (2026-11-19, 2): inference at D 64 / 128 with in-kernel statistics fills the SM: k3s (50176 B, was 50688: one CTA an SM) and
   k3w BN 64 for D 128 (two 50176 B CTAs) run two an SM, k1t hidden 128 keeps its statistics in registers (32768 B, three an SM); bitwise
   outputs, re-measure only
+- **6** (2026-12-16): inference at the odd multiples of 64: the plane contraction takes the 64 x 64 tile of `contract_tuned.cu`, which divides them (L 576 / 704 were cuBLAS, 32 x 32 WMMA kernels at 576; L 192 / 320 / 448 had tiles with a dead half): length cliff at 576 1.2-1.9 -> <= 1.07
 
 ### `cuda:b200_sm100`
 
@@ -569,6 +592,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **5** (2026-11-19, 2): inference at D 64 / 128 with in-kernel statistics fills the SM: k3s (50176 B, was 50688: one CTA an SM) and
   k3w BN 64 for D 128 (two 50176 B CTAs) run two an SM, k1t hidden 128 keeps its statistics in registers (32768 B, three an SM); bitwise
   outputs, re-measure only
+- **6** (2026-12-16): inference at the odd multiples of 64: the plane contraction takes the 64 x 64 tile of `contract_tuned.cu`, which divides them (L 576 / 704 were cuBLAS, 32 x 32 WMMA kernels at 576; L 192 / 320 / 448 had tiles with a dead half): length cliff at 576 1.2-1.9 -> <= 1.07
 
 ### `cuda:b200_sm100`
 

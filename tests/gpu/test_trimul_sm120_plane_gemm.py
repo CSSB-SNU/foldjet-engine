@@ -10,7 +10,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("length", [160, 192, 224, 288, 320, 352, 448])
+@pytest.mark.parametrize("length", [160, 224, 288, 352])
 @pytest.mark.parametrize("mode", [0, 1, 2])
 @pytest.mark.parametrize("channels", [64, 128, 256, 384, 512])
 def test_listed_tile_matches_the_exact_product(channels: int, mode: int, length: int) -> None:
@@ -29,3 +29,17 @@ def test_listed_tile_matches_the_exact_product(channels: int, mode: int, length:
     rounding = (exact.bfloat16().float() - exact).norm()
     assert (out.float() - exact).norm() < 1.2 * rounding
     assert bool((flat[:guard] == 7.0).all()) and bool((flat[-guard:] == 7.0).all())
+
+
+@pytest.mark.parametrize("length", [192, 320, 448, 576, 704, 832, 960])
+@pytest.mark.parametrize("mode", [0, 1])
+@pytest.mark.parametrize("channels", [64, 128, 256, 384, 512])
+def test_odd_multiple_of_64_takes_the_dividing_tile(channels: int, mode: int, length: int) -> None:
+    assert contract_sm80.SM120_TILES[(mode, channels, length)] == 4  # 64 x 64: no partial tile
+    test_listed_tile_matches_the_exact_product(channels, mode, length)
+
+
+@pytest.mark.parametrize("length", [192, 320, 448])
+@pytest.mark.parametrize("channels", [64, 128, 256, 384, 512])
+def test_listed_backward_tile_matches_the_exact_product(channels: int, length: int) -> None:
+    test_listed_tile_matches_the_exact_product(channels, 2, length)

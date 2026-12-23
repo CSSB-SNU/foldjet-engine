@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """Exact masked-row tile skipping for the one-direction hidden != pair Hopper TriMul (pair 384 / hidden 256: RFD4-Proteina's release).
 
 Enabled only by an explicit caller flag (``TriangleMultiplication.skip_masked_rows = True``, set by the RFD4 adapter, whose engine TriMul
@@ -191,6 +194,9 @@ def _n_iter_skip(m):
 def patch_k1(source):
     """Add TMN_K1_SKIP to a (patched) tmn_kernels.cuh text; default builds (TMN_K1_SKIP 0) compile the unchanged K1 code. Apply after
     every other patch of the K1 body (its anchors are the final text). Cluster multicast (TMN_K1_MC > 1) is not supported."""
+    from .h100_b200style_balance import drop_af2_bias_fields
+
+    source = drop_af2_bias_fields(source)  # (the skip build never instantiates BIAS; the host layout of these builds is the pre-AF2 one)
     stats = "  int stats_t;\n"
     assert source.count(stats) == 1
     source = source.replace(stats, stats + _K1_FIELDS, 1)

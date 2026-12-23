@@ -48,7 +48,7 @@ template <int D, int C> struct DgvCfg {
   static constexpr int RED = 0;
 #else
   static constexpr int NTOK = 128;
-  static constexpr int NRING = (D == 128 && C == 16) ? 3 : 4;                 // slots of the item ring (3: the
+  static constexpr int NRING = ((D == 128 && C == 16) || D == 192) ? 3 : 4;   // slots of the item ring (3: the
                                                                               // weights leave no room for a fourth)
   static constexpr int RED = 8 * 2 * D * 4;
 #endif
@@ -57,7 +57,7 @@ template <int D, int C> struct DgvCfg {
   static constexpr int YB = NTOK * D * 2, CB = NTOK * 128;    // weights, the m / y tile, one item
   static constexpr int SMEM = 2 * WB + YB + NRING * CB + 2 * D * 4 + RED;
   static constexpr int RN = D / 16;                      // n8 tiles per warp of the dWv group block: m = 4 x 16 (hc), n = 2 warps x D / 2
-  static_assert((D == 64 || D == 128) && HC % 64 == 0, "layout");
+  static_assert((D == 64 || D == 128 || D == 192) && HC % 64 == 0, "layout");   // 192: x192_ops.cu
   static_assert(NDRES <= NRING, "ring");
   static_assert(SMEM <= 166912, "sm_80 shared memory");
 };

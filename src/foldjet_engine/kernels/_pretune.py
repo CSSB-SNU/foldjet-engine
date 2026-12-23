@@ -46,8 +46,10 @@ exits with code 3 (the job script restarts the process). Parallel: one 1-GPU job
 **Merge** (``--merge``): every ``key`` record of the shards -> for each family ``kernels/<family>/configs/<gpu>.json``: the top
 :data:`TOP_K` per key (``ms`` kept), re-tuned keys replaced (an equal key spelled with the other bucket name, ``M`` / ``L``, keeps the
 table's spelling), the others kept. The file's integer ``version`` (an old file without one counts as 1; a new file starts at 1) is
-incremented by one when, and only when, the merge changed its parsed content. Prints per family: keys added / changed / kept, old -> new
-version.
+incremented by one when, and only when, the merge can change a config that a lookup of the old table selects: an old key's entry
+changed, or a key added to a lookup group (dtype, exact shape fields, flags) the old table already had. Keys added only at new widths
+keep the version (:func:`_changes_selection`), so the judge owes nothing for the cases that already had entries. Prints per family:
+keys added / changed / kept, old -> new version.
 """
 
 from __future__ import annotations
@@ -1016,6 +1018,38 @@ def status(args) -> int:
 
 
 # ===================================================================================================================== merge
+#: The shape names a lookup may snap to the nearest measured value (``_launch_config._ranked``'s ``near``: the row / length bucket
+#: ``M`` / ``L`` by default, TriMul's batch ``B``). Every other name (a width, a head count) and the dtype and flags are matched exactly.
+NEAR_NAMES = ("M", "L", "B")
+
+
+def _lookup_group(key: str) -> tuple:
+    """What a lookup must match exactly to reach ``key``: its dtype, its non-``NEAR_NAMES`` shape fields and its flags."""
+    from foldjet_engine.kernels._launch_config import _parse
+
+    dtype, shape, flags = _parse(key)
+    return dtype, tuple(sorted((k, v) for k, v in dict(shape).items() if k not in NEAR_NAMES)), tuple(sorted(dict(shape))), flags
+
+
+def _changes_selection(old_ops: dict, new_ops: dict) -> bool:
+    """Whether a merge from ``old_ops`` to ``new_ops`` can change the config any lookup of the old table selects.
+
+    It cannot when no old key changed or left, and every added key sits in a lookup group (dtype, exact shape fields, flags) that the
+    old table of its op did not have: an exact lookup of an old key still finds the same entry, and a nearest lookup only considers
+    keys of its own group (``_launch_config._ranked``), so the old groups rank exactly as before. Then the table ``version`` (the judge's
+    re-measure trigger) stays: only the new widths' cases, which had no table entry before, are new."""
+    for op, old_t in old_ops.items():
+        new_t = new_ops.get(op, {})
+        if any(new_t.get(k) != v for k, v in old_t.items()):
+            return True
+    for op, new_t in new_ops.items():
+        old_t = old_ops.get(op, {})
+        groups = {_lookup_group(k) for k in old_t}
+        if any(k not in old_t and _lookup_group(k) in groups for k in new_t):
+            return True
+    return False
+
+
 def _canon(key: str) -> tuple:
     from foldjet_engine.kernels._launch_config import _parse
     from foldjet_engine.kernels._shape_key import BASE_NAMES
@@ -1101,16 +1135,18 @@ def merge(args) -> int:
             touched.add((r["op"], key))
         kept = sum(len(v) for v in ops.values()) - len(touched)
         changed_file = old is None or ops != old.get("ops")
-        new_version = version + 1 if changed_file else max(version, 1)
+        selecting = old is None or _changes_selection(old.get("ops", {}), ops)
+        new_version = version + 1 if selecting else max(version, 1)
         data = {
             "gpu": (old or {}).get("gpu") or f"{rs[0]['device']} (sm{gpu.rsplit('_sm', 1)[1]})",
             "source": SOURCE.format(v=PRETUNE_VERSION, k=TOP_K) if changed_file else (old or {}).get("source", ""),
             "version": new_version,
             "ops": ops,
         }
+        note = "" if not changed_file else " (only keys at new widths added: no existing lookup changes)" if not selecting else ""
         log(
             f"{family:24s} {gpu}: {added:4d} added, {changed:4d} changed, {same:3d} re-tuned unchanged, {kept:4d} kept; "
-            f"version {version if old is not None else '-'} -> {new_version}" + ("" if changed_file else " (content unchanged)")
+            f"version {version if old is not None else '-'} -> {new_version}" + (note if changed_file else " (content unchanged)")
         )
         for k, v in (("added", added), ("changed", changed), ("same", same), ("kept", kept)):
             total[k] += v

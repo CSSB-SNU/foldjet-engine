@@ -40,7 +40,7 @@ template <int D, int C, int NW = 8> struct GoCfg {
   static constexpr int NR = D == 64 ? 4 : 3;                                          // o ring depth (stages in flight + 1)
   static constexpr int MB = NTOK * D * 2, WGB = HC * D * 2, WOB = D * HC * 2, STG = NTOK * 64;
   static constexpr int SMEM = WGB + WOB + 2 * MB + NR * STG + 2 * D * 4;
-  static_assert((D == 64 || D == 128) && (C == 8 || C == 16 || C == 32), "d_msa / d_hidden");
+  static_assert((D == 64 || D == 128 || (D == 192 && C == 8)) && (C == 8 || C == 16 || C == 32), "d_msa / d_hidden");   // 192: x192_ops.cu
   static_assert(SMEM <= 166912, "sm_80 shared memory");
 };
 

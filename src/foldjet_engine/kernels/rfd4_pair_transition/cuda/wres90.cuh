@@ -1,4 +1,6 @@
 // wres90.cuh -- out = m * (x + r W2^T + b2) with full-width tiles (sm_90a, D = 384, HID = 768): the lnb90 GEMM skeleton (128-row x
+// SPDX-License-Identifier: Apache-2.0
+// Built on the Anthropic-derived sm_90a Transition kernels and tmn_ptx.cuh (modified); see licenses/THIRD_PARTY_NOTICES.md.
 // 384-column tiles, two consumer warpgroups of 64 x 384 = two m64n192 accumulators, 4-stage 64B-swizzle ring of (r slab [128][32],
 // W2 slab [384][32])) with the residual tile x TMA-loaded into a resident buffer during the mainloop and out written over it in place.
 // Each r tile is read once from L2 (the 128 x 128 swp tiles read it 3 times) and W2 once per 128 rows.

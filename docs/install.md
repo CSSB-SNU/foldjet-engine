@@ -40,7 +40,7 @@ Developers of the repository use the pixi environment in `pyproject.toml` (`pixi
 Every hand-written CUDA artifact is identified by a content key (its sources and the headers they reach, the flags, torch / CUDA /
 Python versions, the CUTLASS / MathDx release; `kernels/_codegraph.py`). An artifact is looked up, in order, in
 
-1. `foldjet_engine/_prebuilt/` -- filled by the `foldjet-engine-kernels-sm90-cu129` (H100), `-sm80-cu129` (A100), `-sm120-cu129`
+1. `foldjet_engine/_prebuilt/` -- filled by the `foldjet-engine-kernels-sm90-cu129` + `-sm90-cu129-part2` (H100; split in two since 1.0.5), `-sm80-cu129` (A100), `-sm120-cu129`
    (RTX 5090) and `-sm100-cu129` + `-sm100-cu129-part2` (B200; split in two for PyPI's 100 MiB per-file limit) wheels, which `pip`
    installs automatically on Linux x86_64 with CPython 3.12 (the versions are pinned to the engine's). They hold the builds for
    torch 2.13 / CUDA 12.9 (one directory, content-keyed paths: no per-arch subdirectory). Before 1.0.0 these wheels were
@@ -121,7 +121,7 @@ Every other `FOLDJET_ENGINE_*` variable (about 200, mostly per-card kernel route
   offline options above.
 - **`cuBLASDx headers not found`**: as above, for `mathdx`.
 - **Every first call compiles on a supported card**: the prebuilt wheel is absent or does not match. Check `pip show
-  foldjet-engine-kernels-sm90-cu129` (sm80 / sm120 / sm100 + `-part2` likewise; CPython 3.12 only), `torch.__version__` (2.13) and `torch.version.cuda` (12.9).
+  foldjet-engine-kernels-sm90-cu129` (+ `-part2`; sm80 / sm120 / sm100 + `-part2` likewise; CPython 3.12 only), `torch.__version__` (2.13) and `torch.version.cuda` (12.9).
   `python -m foldjet_engine.kernels._prebuild --arch sm90a --list` shows `have` / `todo` per artifact.
 - **`nvcc fatal: Unsupported gpu architecture`** or a toolkit mismatch: set `CUDA_HOME` to a toolkit of the same release as
   `torch.version.cuda`.

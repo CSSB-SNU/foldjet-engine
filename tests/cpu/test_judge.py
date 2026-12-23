@@ -298,3 +298,12 @@ def test_plan_puts_kit_stack_cases_into_k_groups(tmp_path):
     import yaml
 
     assert yaml.safe_load((tmp_path / "cfg" / "speed.LayerNorm.kit.yaml").read_text())["backends"] == ["anthropic", "pytorch"]
+
+
+def test_a100_and_b200_are_required_only_at_multiples_of_128():
+    """The odd multiples of 64 are served on the H100 and the RTX 5090 only: A100 and B200 are not owed them."""
+    for gpu in ("a100_sm80", "b200_sm100"):
+        lengths = {r["length"] for r in judge.required("accuracy", gpu)}
+        assert lengths and all(n % 128 == 0 for n in lengths), gpu
+    odd = {r["length"] for r in judge.required("accuracy", "h100_sm90") if r["length"] % 128}
+    assert odd and {r["length"] for r in judge.required("accuracy")} >= odd

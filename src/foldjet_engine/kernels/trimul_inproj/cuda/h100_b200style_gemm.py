@@ -12,7 +12,15 @@ WORKSPACE = W.WORKSPACE
 #: Measured cuBLASLt heuristic indices (``W._lt_problem``'s list for the role's exact layout), keyed by (pair, hidden, L, role, tokens M):
 #: only where one beat torch.mm in-process. (384, 256, L256, B4) dxn: index 4, 421 vs 457 us standalone (bitwise equal products, no
 #: workspace); dt / dwp / dw: every candidate slower than torch.mm (2026-11-10).
-SELECTION = {(384, 256, 256, "dxn", 262144): 4}
+SELECTION = {
+    (384, 256, 256, "dxn", 262144): 4,
+    # pair = hidden 448 (Mol-1), one sample: dxn [L^2, 4 h + d] x [4 h + d, d], where torch.mm's heuristic takes a 64 x 512 tile (N = 448);
+    # bitwise equal products, standalone (do_bench, H100, 2026-12-14): L256 0.414 -> 0.208 ms, L512 1.655 -> 0.847, L640 2.547 -> 1.322
+    # (L128 / 384 / 768 and every 320 cell: torch.mm already fastest)
+    (448, 448, 256, "dxn", 65536): 1,
+    (448, 448, 512, "dxn", 262144): 2,
+    (448, 448, 640, "dxn", 409600): 1,
+}
 
 
 def _selection(d, h, n, role, m=None):

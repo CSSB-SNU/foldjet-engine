@@ -150,6 +150,42 @@
    ]
   },
   "outer_product_mean_bwd_epilogue_dx_triton": {
+   "bfloat16+float32|CH=32,CZ=512,L=128": [
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.211968},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.23552},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.24576},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 2, "ms": 0.318464}
+   ],
+   "bfloat16+float32|CH=32,CZ=512,L=256": [
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 3, "ms": 0.994304},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 32}, "num_warps": 4, "num_stages": 2, "ms": 1.137664},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 16}, "num_warps": 4, "num_stages": 2, "ms": 1.18272},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 2, "ms": 1.268736}
+   ],
+   "bfloat16+float32|CH=32,CZ=512,L=384": [
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 3, "ms": 2.238464},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 32}, "num_warps": 4, "num_stages": 2, "ms": 2.692096},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 16}, "num_warps": 4, "num_stages": 2, "ms": 2.794496},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 2, "ms": 2.874368}
+   ],
+   "bfloat16+float32|CH=32,CZ=512,L=512": [
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 3, "ms": 4.006912},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 32}, "num_warps": 4, "num_stages": 2, "ms": 4.686336},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 16}, "num_warps": 4, "num_stages": 2, "ms": 4.890624},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 2, "ms": 5.069824}
+   ],
+   "bfloat16+float32|CH=32,CZ=512,L=640": [
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 3, "ms": 6.367744},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 2, "ms": 8.096256},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 32}, "num_warps": 4, "num_stages": 2, "ms": 8.61696},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 16}, "num_warps": 4, "num_stages": 2, "ms": 8.840192}
+   ],
+   "bfloat16+float32|CH=32,CZ=512,L=768": [
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 3, "ms": 9.211904},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 32}, "num_warps": 4, "num_stages": 2, "ms": 11.121664},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 128, "BKC": 64}, "num_warps": 8, "num_stages": 2, "ms": 11.517952},
+    {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 16}, "num_warps": 4, "num_stages": 2, "ms": 11.546624}
+   ],
    "bfloat16|CH=32,CZ=128,L=128": [
     {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 32}, "num_warps": 4, "num_stages": 2, "ms": 0.067584},
     {"kwargs": {"TI": 4, "BJ": 64, "BN": 64, "BKC": 16}, "num_warps": 4, "num_stages": 2, "ms": 0.072704},

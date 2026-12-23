@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carries modified fragments of tmn_kernels.cuh (Anthropic, uplifting-biomolecular-modeling) that it patches into the build source;
+# see licenses/THIRD_PARTY_NOTICES.md.
 """H100 bidirectional TriMul training for D=256/384/512 at L=384/768.
 
 Flattened port of the qualified research selections (September 2026):

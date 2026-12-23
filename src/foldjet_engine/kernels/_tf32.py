@@ -216,7 +216,7 @@ _ADDR_CACHE: dict[tuple, object] = _capture.weight_cache("tf32.operands.address"
 
 
 def _cached_by_address(sources: tuple[torch.Tensor, ...], build):
-    key = tuple((t.data_ptr(), t.device.index, tuple(t.shape), t.stride(), t.dtype, t._version) for t in sources)
+    key = tuple((*_capture.tensor_id(t), t.device.index, tuple(t.shape), t.stride(), t.dtype) for t in sources)
     hit = _ADDR_CACHE.get(key)
     if hit is not None:
         return _capture.hold(hit)

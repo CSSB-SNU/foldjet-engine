@@ -25,11 +25,12 @@ struct LnsgF32Cfg {
   static_assert(SMEM + 1024 <= 231424, "shared memory budget");
 };
 
-template <int D, int NSTAGE, bool SAVE>
+template <int D, int NSTAGE, bool SAVE, bool SPLIT>
 __global__ void __launch_bounds__(256, 1)
 transition_lnsg_f32(const __grid_constant__ CUtensorMap mwa, const __grid_constant__ CUtensorMap mwb, const __grid_constant__ CUtensorMap mh,
                     const float* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ beta, const float* __restrict__ sc,
-                    float* __restrict__ xn_out, float* __restrict__ rstd_out, float* __restrict__ c1_out, int M, int H, float eps) {
+                    float* __restrict__ xn_out, float* __restrict__ rstd_out, float* __restrict__ c1_out, int M, int H, float eps,
+                    int split_arg) {
   using C = LnsgF32Cfg<D, NSTAGE>;
   extern __shared__ __align__(1024) uint8_t sm[];
   const uint32_t su = smem_u32(sm);
@@ -37,11 +38,13 @@ transition_lnsg_f32(const __grid_constant__ CUtensorMap mwa, const __grid_consta
   const int cta = blockIdx.x, ncta = gridDim.x;
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + C::F_BAR);
   uint64_t* empty = full + NSTAGE;
-  const int blocks = (M + C::ROWS - 1) / C::ROWS, NT = H / 64;
-  const int n_local = (blocks > cta) ? (blocks - cta + ncta - 1) / ncta : 0;
+  // a work unit is one of the `split` equal hidden slices of a row block (SPLIT builds; else the whole block); NT: the unit's N tiles
+  const int split = SPLIT ? split_arg : 1;
+  const int units = (M + C::ROWS - 1) / C::ROWS * split, NT = H / 64 / split;
+  const int n_local = (units > cta) ? (units - cta + ncta - 1) / ncta : 0;
   const uint32_t smax = (uint32_t)n_local * NT * C::KB;  // slabs this CTA consumes
   auto issue = [&](uint32_t seq) {                      // slab seq: N tile (seq / KB) % NT, K block seq % KB
-    const int s = (int)(seq % NSTAGE), kb = (int)(seq % C::KB), j = (int)((seq / C::KB) % NT);
+    const int s = (int)(seq % NSTAGE), kb = (int)(seq % C::KB), t = (int)(seq / C::KB), j = ((cta + t / NT * ncta) % split) * NT + t % NT;
     uint8_t* b = sm + C::F_SLAB + s * 16384;
     mbar_arrive_expect_tx(full + s, 16384);
     tma_load_2d(b, &mwa, full + s, kb * 64, j * 64);
@@ -69,7 +72,8 @@ transition_lnsg_f32(const __grid_constant__ CUtensorMap mwa, const __grid_consta
   const int q = lane & 3, rf = 16 * warp + (lane >> 2);
   uint32_t seq = 0;
   for (int i = 0; i < n_local; ++i) {
-    const int trow = (cta + i * ncta) * C::ROWS + wg * 64;
+    const int unit = cta + i * ncta, slice = unit % split;
+    const int trow = unit / split * C::ROWS + wg * 64;
     // ----------------------------------------------------------------
     // LayerNorm (fp32) -> resident fp16 xn, four rows of the warp at a time
 #pragma unroll 1
@@ -185,7 +189,7 @@ transition_lnsg_f32(const __grid_constant__ CUtensorMap mwa, const __grid_consta
         }
       fence_proxy_async();
       named_bar_sync(1 + wg, 128);
-      if (wtid == 0) { f32io_store_2d(&mh, sm + C::F_STG + wg * 8192, j * 64, trow); tma_store_commit(); }
+      if (wtid == 0) { f32io_store_2d(&mh, sm + C::F_STG + wg * 8192, (slice * NT + j) * 64, trow); tma_store_commit(); }
     }
     named_bar_sync(1 + wg, 128);                          // the last N tile's reads of xn retired before the next LayerNorm
   }

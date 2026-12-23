@@ -1050,8 +1050,8 @@ def _esm_load(name: str, device_index: int):
 
     hopper = _hopper(device_index)
     func, smem = _ESM_KERNELS[name]
-    if not hopper and torch.cuda.get_device_capability(device_index) == (12, 0):
-        # the sm_120a build reads the bias from global memory (lattn90_esm.cu, MWE_SM120): 99 KB a block
+    if not hopper and torch.cuda.get_device_capability(device_index) in ((12, 0), (8, 6)):
+        # the sm_120a / sm_86 builds read the bias from global memory (lattn90_esm.cu, MWE_SM120): 99 KB a block
         smem -= _ESM_BIAS_SM120.get(name, 0)
     with torch.cuda.device(device_index):
         return driver.Kernel(esm_cubin(hopper), func, smem, pdl=hopper)

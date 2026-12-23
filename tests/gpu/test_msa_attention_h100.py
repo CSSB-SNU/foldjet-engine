@@ -126,7 +126,7 @@ def test_cuda_refuses_with_a_reason_not_an_exception():
 
     shallow = MSAColumnAttention(256, 8, p_drop=0.0).cuda().to(torch.bfloat16).eval()
     shallow.set_backend("cuda")
-    why = shallow._supports_cuda(torch.randn(1, 2, 128, 256, device="cuda", dtype=torch.bfloat16))
+    why = shallow._supports_cuda(torch.randn(1, 8, 128, 256, device="cuda", dtype=torch.bfloat16))
     assert why and "MSA depth" in why
 
 

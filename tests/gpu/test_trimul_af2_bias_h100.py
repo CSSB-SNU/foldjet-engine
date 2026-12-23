@@ -125,7 +125,10 @@ def test_zero_bias_reproduces_the_bias_free_kernels_bit_for_bit(outgoing: bool, 
     mask = torch.ones(1, length, dtype=torch.bool, device="cuda")
 
     with torch.no_grad():
-        assert torch.equal(biased(pair, mask), plain(pair, mask))   # the inference route (packaged K1 / K3)
+        # the inference route: the bias-free module may take main's balanced / ring K1 (len64-all) where the biased one runs the packaged
+        # K1 / K3, so the two agree to bf16 rounding (the accuracy standard), not bit for bit
+        ya, yb = biased(pair, mask).float(), plain(pair, mask).float()
+        assert (ya - yb).abs().max().item() <= 2 ** -6 * yb.abs().max().item()
 
     a_y, a_g = _grads(biased, pair, mask, cot, SHARED_NAMES + BIAS_NAMES)
     b_y, b_g = _grads(plain, pair, mask, cot, SHARED_NAMES)

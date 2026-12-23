@@ -1,0 +1,83 @@
+#ifdef PIPE
+    // software pipeline: the gate / out-projection of head k-1 runs while the tensor cores execute the first contraction stage of head k.
+    // Commit groups of head k: [stage 0] [out-proj k-1] [gate k] [stage 1] ... ; the weight buffer of head k-1 is released after stage 1 is issued.
+    auto epilogue = [&](const float* oa, const __nv_bfloat16* wot) {
+      wg::fence();
+#pragma unroll
+      for (int si = 0; si < BS; ++si) {
+        uint32_t af[8];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          const float* o = oa + (si * 4 + nt) * 4;
+          const float* gg = (si == 0 ? gacc0 : gacc1) + nt * 4;
+          const float u0 = o[0] / (1.f + __expf(-gg[0])), u1 = o[1] / (1.f + __expf(-gg[1]));
+          const float u2 = o[2] / (1.f + __expf(-gg[2])), u3 = o[3] / (1.f + __expf(-gg[3]));
+          af[nt * 2 + 0] = pack2(u0, u1);
+          af[nt * 2 + 1] = pack2(u2, u3);
+        }
+        float* out = si == 0 ? out0 : out1;
+        wg::mma_m64n64k16_rs(af[0], af[1], af[2], af[3], wg::desc64(wot + wg::off64(0, 0)), out, 1);
+        wg::mma_m64n64k16_rs(af[4], af[5], af[6], af[7], wg::desc64(wot + wg::off64(0, 2)), out, 1);
+      }
+      wg::commit();
+    };
+    auto head = [&](auto bc, int k) {
+      constexpr int bb = decltype(bc)::value;
+      float* oc = bb == 0 ? oacc : oaccB;                            // this head's contraction accumulator
+      const float* op = bb == 0 ? oaccB : oacc;                      // the previous head's (waiting for its epilogue)
+      const int hb = gh & 1;
+      if (k == nsteps / 2 && wtid == 0 && store) {                  // residual tiles into the output staging
+        tma::wait_read<0>();
+        tma::expect_tx(resB + c, 2 * TILE * 2);
+        for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, (s0 + si) * N + i0);
+      }
+      const __nv_bfloat16* wgt = sWGb + (hb * 2 + wset) * 32 * 64;
+      const __nv_bfloat16* wotp = sWOb + (((gh - 1) & 1) * 2 + wset) * 64 * 32;
+      for (int js = 0; js < ns; ++js, ++gs) {
+        const int st = gs % NST;
+        tma::wait(full + st, (gs / NST) & 1);
+        wg::fence();
+        const __nv_bfloat16* base = sRing + st * STG;
+        const int nq = KIND == K_SPLIT ? 1 : min(JPS, NCH - js * JPS);
+        for (int q = 0; q < nq; ++q) {
+          const __nv_bfloat16* a = base + q * 3 * TILE + aoff;
+          const __nv_bfloat16* bv = base + q * 3 * TILE + boff;
+#pragma unroll
+          for (int ks = 0; ks < BJ / 16; ++ks)
+            wg::mma_m64n64k16_kmn(wg::desc(a + wg::off(0, ks * 2)), wg::desc_mn(bv + ks * 16 * 64), oc, (js == 0 && q == 0 && ks == 0) ? 0 : 1);
+        }
+        wg::commit();
+        if (js == 0) {
+          if (k > 0) epilogue(op, wotp);
+          tma::wait(fullW + hb, (gh >> 1) & 1);
+          wg::fence();
+#pragma unroll
+          for (int si = 0; si < BS; ++si)
+#pragma unroll
+            for (int ks = 0; ks < D / 16; ++ks)
+              wg::mma_m64n32k16_rs(yf[si][ks * 4 + 0], yf[si][ks * 4 + 1], yf[si][ks * 4 + 2], yf[si][ks * 4 + 3], wg::desc(wgt + wg::off(0, ks * 2)), si == 0 ? gacc0 : gacc1, ks == 0 ? 0 : 1);
+          wg::commit();
+        } else {
+          wg::wait<1>();
+          release(gs - 1);
+          if (js == 1 && k > 0) {
+            wg_sync();
+            if (wtid == 0) tma::arrive(wfree + ((gh - 1) & 1));
+          }
+        }
+      }
+      wg::wait<0>();
+      release(gs - 1);
+      ++gh;
+    };
+    for (int k = 0; k < nsteps; k += 2) {
+      head(std::integral_constant<int, 0>{}, k);
+      head(std::integral_constant<int, 1>{}, k + 1);
+    }
+    // the last head's epilogue (its contraction sits in the accumulator of parity (nsteps - 1) & 1 = 1)
+    epilogue(oaccB, sWOb + (((gh - 1) & 1) * 2 + wset) * 64 * 32);
+    wg::wait<0>();
+    wg_sync();
+    if (wtid == 0) tma::arrive(wfree + ((gh - 1) & 1));
+    load_y(m_next);
+#else

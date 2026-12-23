@@ -83,7 +83,8 @@ def prebuild_sm100(target, rows):
         # hoist.logits_sm100: the bf16 pair rows' tcgen05 logits (eval hoist and training forward)
         if not f32 and int(d.get("d_pair", 128)) in (128, 256):
             calls.append(_cubin("bo_logits_sm100", (f"CP={int(d.get('d_pair', 128))}",), _dir))
-        lengths, samples = r["lengths"], r["samples"]
+        # the B200 core serves multiples of 128 only (core_supported): the odd multiples of 64 the H100 rows list are not its shapes
+        lengths, samples = [L for L in r["lengths"] if L % 128 == 0], r["samples"]
         shapes = [(S, L) for S in samples for L in lengths]
         if r["mode"] == "eval":
             calls.append(_cubin("bo_pack_sm100", (), _dir))  # runner._pack_b200: the three-kernel step's pack in one launch

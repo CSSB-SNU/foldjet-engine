@@ -1,4 +1,6 @@
 // lnf90.cuh -- r = m * relu(LN(x) W1^T + b1) with the LayerNorm FOLDED into the GEMM (RFD4-Proteina PairTransition, D = 384, eval).
+// SPDX-License-Identifier: Apache-2.0
+// Built on the Anthropic-derived sm_90a Transition kernels and tmn_ptx.cuh (modified); see licenses/THIRD_PARTY_NOTICES.md.
 //
 //   LN(x)_k = (x_k - mean) rs g_k + beta_k   =>   LN(x) W1_j^T + b1_j = rs (x . W'_j) - (rs mean) u_j + v_j
 //   with W' = bf16(W1 o g) [H][D] (gamma folded into the weight), u_j = sum_k W'_jk (fp32, of the rounded W' so that the mean

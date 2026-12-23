@@ -37,11 +37,18 @@ namespace {
 using bf16 = __nv_bfloat16;
 constexpr int H = 8, C = PW_C, D = PW_D, HC = H * C, TS = 64, NWG = PW_NWG, NT = 128 * NWG;
 constexpr int NKD = D / 64, NKH = HC / 64, NK2 = 2 * HC / 64, NCD = D / 64, NCH = HC / 64;
+// dm_bwd_kernel: 64-column blocks of one [dgp | dv] tile buffer -- it also stages the dm tile (D columns): NK2 at every width with
+// 2 HC >= D (the unchanged layout), NCD at d_msa 192 with 8 x 8 (2 HC 128 < D 192)
+constexpr int NKA = NK2 > NCD ? NK2 : NCD;
 constexpr int TILE = TS * 64;                              // elements of one [64 rows][64 cols] block
 constexpr int YB = 3;                                      // gate_big_kernel: y tile buffers (the BIG
                                                            // build: y(t + 2) in flight while tile t runs)
 constexpr int AB = 3;                                      // out_big_kernel: a tile buffers
 static_assert(D % 64 == 0 && HC % 64 == 0 && C % 8 == 0, "d_msa must be a multiple of 64, 8 * d_hidden of 64");
+// LayerNorm lane width: LCH 16-byte chunks (LCOL channels) of a row per thread, D / LCOL threads a row (a power of two: the row
+// statistics are xor shuffles). 32 channels when D / 32 is a power of two (64 / 128 / 256: the unchanged code), 24 at d_msa 192.
+constexpr int LCH = ((D / 32) & (D / 32 - 1)) == 0 ? 4 : 3, LCOL = LCH * 8;
+static_assert(D % LCOL == 0 && ((D / LCOL) & (D / LCOL - 1)) == 0 && 128 % (D / LCOL) == 0, "LayerNorm: a power-of-two thread count a row");
 // The BIG build (8 x 32 = 256 hidden channels at d_msa 256, IntelliFold2): one 128 KiB weight is what fits next to a double-buffered
 // tile, so gate_out_w is split at the gated product into gate_w (Wg resident) and out_w (Wo resident), the gate backward reads the
 // forward's sigmoid gate instead of recomputing it (only Wo^T resident), and dy = [dgp | dv] [Wg; Wv] (a 256 KiB weight) runs on
@@ -84,18 +91,18 @@ __device__ __forceinline__ unsigned char* align1k(unsigned char* p) {
   return p + ((1024u - (b & 1023u)) & 1023u);
 }
 
-// LayerNorm of a [64 rows][D] tile in place (bf16 in, fp32 statistics, bf16 out) by one warpgroup: D / 32 threads per row, 32 contiguous
-// columns each; g / b are this thread's 32 gamma / beta values.  A non-null Y also receives y and STATS the row's (mean, rstd).
+// LayerNorm of a [64 rows][D] tile in place (bf16 in, fp32 statistics, bf16 out) by one warpgroup: D / LCOL threads per row, LCOL contiguous
+// columns each; g / b are this thread's LCOL gamma / beta values.  A non-null Y also receives y and STATS the row's (mean, rstd).
 __device__ __forceinline__ void ln_tile(bf16* sx, int wtid, const float* g, const float* b, float eps, bf16* Y, float* STATS, int n, int s0, int S, int N) {
-  constexpr int TPR = D / 32, RP = 128 / TPR, PASSES = TS / RP;
+  constexpr int TPR = D / LCOL, RP = 128 / TPR, PASSES = TS / RP;
   const int tq = wtid % TPR;
 #pragma unroll
   for (int pass = 0; pass < PASSES; ++pass) {
     const int row = pass * RP + wtid / TPR;
-    float x[32];
+    float x[LCOL];
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int ch = tq * 4 + q;
+    for (int q = 0; q < LCH; ++q) {
+      const int ch = tq * LCH + q;
       const uint4 u = *reinterpret_cast<const uint4*>(sx + so(ch >> 3, TS, row, ch & 7));
       const uint32_t* p = reinterpret_cast<const uint32_t*>(&u);
 #pragma unroll
@@ -103,20 +110,20 @@ __device__ __forceinline__ void ln_tile(bf16* sx, int wtid, const float* g, cons
     }
     float sum = 0.f;
 #pragma unroll
-    for (int k = 0; k < 32; ++k) sum += x[k];
+    for (int k = 0; k < LCOL; ++k) sum += x[k];
 #pragma unroll
     for (int o = 1; o < TPR; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     const float mean = sum * (1.f / D);
     float ss = 0.f;
 #pragma unroll
-    for (int k = 0; k < 32; ++k) { x[k] -= mean; ss += x[k] * x[k]; }
+    for (int k = 0; k < LCOL; ++k) { x[k] -= mean; ss += x[k] * x[k]; }
 #pragma unroll
     for (int o = 1; o < TPR; o <<= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
     const float rstd = rsqrtf(ss * (1.f / D) + eps);
     const bool ok = s0 + row < S;
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int ch = tq * 4 + q;
+    for (int q = 0; q < LCH; ++q) {
+      const int ch = tq * LCH + q;
       uint4 u;
       u.x = pack2(g[q * 8 + 0] * (rstd * x[q * 8 + 0]) + b[q * 8 + 0], g[q * 8 + 1] * (rstd * x[q * 8 + 1]) + b[q * 8 + 1]);
       u.y = pack2(g[q * 8 + 2] * (rstd * x[q * 8 + 2]) + b[q * 8 + 2], g[q * 8 + 3] * (rstd * x[q * 8 + 3]) + b[q * 8 + 3]);
@@ -184,11 +191,11 @@ __global__ void __launch_bounds__(LNT) ln_vg_kernel(const bf16* __restrict__ X, 
                                                                  // arrives before any warpgroup runs out of tiles)
   if ((int)(blockIdx.x * LWG + wgi) < ntile) load(0, blockIdx.x * LWG + wgi);
   cp_commit();
-  constexpr int TPR = D / 32;
+  constexpr int TPR = D / LCOL;
   const int tq = wtid % TPR;
-  float g[32], b[32];
+  float g[LCOL], b[LCOL];
 #pragma unroll
-  for (int k = 0; k < 32; ++k) { g[k] = LNW[tq * 32 + k]; b[k] = LNB[tq * 32 + k]; }
+  for (int k = 0; k < LCOL; ++k) { g[k] = LNW[tq * LCOL + k]; b[k] = LNB[tq * LCOL + k]; }
   const int r0 = warp * 16 + (lane >> 2), q2 = (lane & 3) * 2;
   for (int it = 0;; ++it) {
     const int t = (int)(blockIdx.x * LWG + wgi) + it * (int)(gridDim.x * LWG);
@@ -314,9 +321,9 @@ __global__ void __launch_bounds__(NT) gate_out_kernel(const bf16* __restrict__ O
     bf16* sy = sY + (wgi * 2 + buf) * NKD * TILE;
     if (LN) {
       wg_sync(wgi);                                              // the tile landed: normalise it in place
-      float g[32], b[32];
+      float g[LCOL], b[LCOL];
 #pragma unroll
-      for (int k = 0; k < 32; ++k) { g[k] = sGB[(wtid % (D / 32)) * 32 + k]; b[k] = sGB[D + (wtid % (D / 32)) * 32 + k]; }
+      for (int k = 0; k < LCOL; ++k) { g[k] = sGB[(wtid % (D / LCOL)) * LCOL + k]; b[k] = sGB[D + (wtid % (D / LCOL)) * LCOL + k]; }
       ln_tile(sy, wtid, g, b, eps, nullptr, nullptr, n, s0, S, N);
     }
     wgw::proxy_fence();
@@ -486,8 +493,8 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
                                                     const bf16* __restrict__ DRES, const bf16* __restrict__ WGVT, const float* __restrict__ LNW,
                                                     bf16* __restrict__ DM, float* __restrict__ PART, int N, int S, int ntile) {
   extern __shared__ unsigned char smem_raw[];
-  bf16* sA = reinterpret_cast<bf16*>(align1k(smem_raw));         // [2][NK2][TILE]  [dgp | dv]
-  bf16* sB = sA + NWG * 2 * NK2 * TILE;                         // [NK2][D][64]    [Wg | Wv]^T: rows = d, k = 2 HC
+  bf16* sA = reinterpret_cast<bf16*>(align1k(smem_raw));         // [2][NKA][TILE]  [dgp | dv], then the dm staging
+  bf16* sB = sA + NWG * 2 * NKA * TILE;                         // [NK2][D][64]    [Wg | Wv]^T: rows = d, k = 2 HC
   bf16* sX = sB + NK2 * D * 64;                                 // [2][NWG][NCD][TILE]  x tile of the same (n, s0):
                                                                 // prefetched, not read from HBM in the epilogue
   bf16* sR = sX + NWG * 2 * NCD * TILE;                         // [2][NWG][NCD][TILE]  the residual gradient tile
@@ -510,7 +517,7 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
       const bf16* src;
       if (ch < HC / 8) src = DGV + ((long)(s0 + row) * N + n) * (2 * HC) + ch * 8;
       else { const int col = (ch - HC / 8) * 8, h = col / C, c = col % C; src = DVH + ((long)h * N + n) * ((long)S * C) + (long)(s0 + row) * C + c; }
-      cp16(sa(sA + (wgi * 2 + buf) * NK2 * TILE + so(ch >> 3, TS, row, ch & 7)), ok ? src : DGV, ok);
+      cp16(sa(sA + (wgi * 2 + buf) * NKA * TILE + so(ch >> 3, TS, row, ch & 7)), ok ? src : DGV, ok);
     }
   };
   for (int v = tid; v < D * (2 * HC / 8); v += NT) {
@@ -538,7 +545,7 @@ __global__ void __launch_bounds__(NT) dm_bwd_kernel(const bf16* __restrict__ DVH
     wgw::proxy_fence();
     wg_sync(wgi);
     const int n = t % N, s0 = (t / N) * TS;
-    bf16* sa_ = sA + (wgi * 2 + buf) * NK2 * TILE;
+    bf16* sa_ = sA + (wgi * 2 + buf) * NKA * TILE;
     // dv into the natural-layout buffer (the dWv GEMM's operand): copied out of the tile that just landed
     for (int v = wtid; v < TS * (HC / 8); v += 128) {
       const int row = v / (HC / 8), ch = v % (HC / 8), a = HC / 8 + ch;
@@ -1123,7 +1130,7 @@ std::vector<torch::Tensor> dm_bwd_w(torch::Tensor dvh, torch::Tensor dgv, torch:
   TORCH_CHECK(lnw.scalar_type() == torch::kFloat && lnw.numel() == D, "lnw: fp32 [D]");
   auto dm = torch::empty_like(m);
   const int ntile = N * ((S + TS - 1) / TS);
-  const int smem = 1024 + (NWG * 2 * NK2 * TILE + NK2 * D * 64 + 2 * NWG * 2 * NCD * TILE) * 2;
+  const int smem = 1024 + (NWG * 2 * NKA * TILE + NK2 * D * 64 + 2 * NWG * 2 * NCD * TILE) * 2;
   const int grid = grid_for(dm_bwd_kernel, smem, (ntile + NWG - 1) / NWG, m.device().index());
   auto part = torch::empty({grid, 2, (long)D}, m.options().dtype(torch::kFloat));
   dm_bwd_kernel<<<grid, NT, smem, at::cuda::getCurrentCUDAStream()>>>(P(dvh), W(dgv), P(m), stats.data_ptr<float>(), P(dres), P(wgvt), lnw.data_ptr<float>(), W(dm), part.data_ptr<float>(), N, S, ntile);

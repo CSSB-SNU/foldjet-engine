@@ -33,6 +33,14 @@ from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels._streams import record_stream as _record_stream
 
 WIDTHS = (128, 384, 768, 1024)
+#: conditioning widths the A100 serves (inference and training), through ``adaln/cuda/sm80/cond_ln_wide.cu``: 512 (OpenDDE-v2's token DiT)
+WIDE_COND = (512,)
+
+
+def cond_width_ok(x: torch.Tensor, cond: torch.Tensor, grad: bool) -> bool:
+    """``cond``'s width is one the sm_80 row kernels take: WIDTHS, or (A100) WIDE_COND. ``grad`` is kept for the callers' signature."""
+    dc = cond.shape[-1]
+    return dc in WIDTHS or (dc in WIDE_COND and torch.cuda.get_device_capability(x.device) == (8, 0))
 BF = torch.bfloat16
 _packs: dict = _capture.weight_cache("adaln_sm80.packs")
 #: fewest rows of fp32 inference at the atom width (d = dc = 128) the sm_80 path serves (the A100 port's verified default)
@@ -85,7 +93,7 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
     casts x / cond / the weights to, ``grad`` its ``needs_backward``."""
     if not x.is_cuda or not cond.is_cuda or compute_dtype not in (BF, torch.float32):
         return False
-    if x.shape[-1] not in WIDTHS or cond.shape[-1] not in WIDTHS or x.numel() == 0:
+    if x.shape[-1] not in WIDTHS or not cond_width_ok(x, cond, grad) or x.numel() == 0:
         return False
     identity = is_identity(module)
     if identity:  # IdentityAdaptiveLayerNorm (Chai-1): (1 + W_s c) LN(x) + W_b c on the RAW conditioning, both projections bias-free
@@ -93,7 +101,7 @@ def serves(module, x: torch.Tensor, cond: torch.Tensor, compute_dtype: torch.dty
             return False
     elif module.ln_cond.weight is None or module.to_scale.bias is None or module.to_bias.bias is not None:
         return False
-    if torch.cuda.get_device_capability(x.device) not in ((8, 0), (12, 0)):  # A100, or the RTX 5090 (the same sources built for sm_120a)
+    if torch.cuda.get_device_capability(x.device) not in ((8, 0), (8, 6), (12, 0)):  # A100, A5000 / A6000, or the RTX 5090 (the same sources built for sm_86 / sm_120a)
         return False
     if (
         not identity

@@ -1,16 +1,18 @@
 # Third-party notices
 
 FoldJet Engine is distributed as the `foldjet-engine` source distribution and pure-Python wheel and the wheels of prebuilt kernels,
-`foldjet-engine-kernels-sm90-cu129` (H100) and `foldjet-engine-kernels-sm80-cu129` (A100, from 2.5.2) and `foldjet-engine-kernels-sm120-cu129` (RTX 5090, from 2.5.8) and `foldjet-engine-kernels-sm100-cu129` + `-part2` (B200, from 3.0.12). All of them carry this file, the root `LICENSE` and the
+`foldjet-engine-kernels-sm90-cu129` + `-part2` (H100, `-part2` from 1.0.5) and `foldjet-engine-kernels-sm80-cu129` (A100, from 2.5.2) and `foldjet-engine-kernels-sm120-cu129` (RTX 5090, from 2.5.8) and `foldjet-engine-kernels-sm100-cu129` + `-part2` (B200, from 3.0.12). All of them carry this file, the root `LICENSE` and the
 licence texts in `licenses/`. The package licence expression is `MIT AND Apache-2.0 AND BSD-3-Clause`:
 
 - **MIT** (root `LICENSE`, Copyright (c) 2026 Sanggeun Park): FoldJet Engine's own code, unless a file says otherwise.
-- **Apache-2.0**: the Anthropic-derived code below. A source file whose header carries `SPDX-License-Identifier: Apache-2.0`
-  is distributed under the Apache License, Version 2.0 ([text](Anthropic-Apache-2.0.txt)); a file's own licence line takes
+- **Apache-2.0**: the Anthropic-derived code below, and the parts of the RFD4-Proteina trunk restated from its OpenFold modules. A source file whose header
+  carries `SPDX-License-Identifier: Apache-2.0` is distributed under the Apache License, Version 2.0 ([text](Anthropic-Apache-2.0.txt)); a file's own licence line takes
   precedence over the root MIT default.
-- **BSD-3-Clause**: the FlashAttention-3 portions and the object code instantiated from NVIDIA CUTLASS / CuTe below.
-- **MIT (ProteinMPNN, Triton tutorial)**: the ProteinMPNN implementation and the Triton attention kernels that follow the Triton
-  fused-attention tutorial, which carry those projects' MIT notices (below).
+- **BSD-3-Clause**: the FlashAttention-3 portions and the object code instantiated from NVIDIA CUTLASS / CuTe below, and the
+  RFD4-Proteina trunk (below).
+- **MIT (ProteinMPNN, LigandMPNN, Triton tutorial, RFD4-Proteina pair-biased attention)**: the ProteinMPNN and LigandMPNN
+  implementations, the Triton attention kernels that follow the Triton fused-attention tutorial and the pair-biased attention of
+  the RFD4-Proteina trunk, which carry those projects' MIT notices (below).
 
 ## Triton tutorials (MIT)
 
@@ -34,6 +36,60 @@ learning-based protein sequence design using ProteinMPNN", Science 378, 49-56 (2
 message-passing encoder and decoder, the decoding-order masks, the initialisation and the output projection, and keeps
 ProteinMPNN's parameter names, so the released ProteinMPNN weights load into it. The engine's kernels for it (fused CUDA / Triton
 paths) are its own.
+
+## LigandMPNN (MIT)
+
+Upstream: https://github.com/dauparas/LigandMPNN (Copyright (c) 2024 Justas Dauparas; J. Dauparas et al., "Atomic context-conditioned
+protein sequence design using LigandMPNN", Nature Methods (2025)). Licence: [`LigandMPNN-LICENSE.txt`](LigandMPNN-LICENSE.txt).
+
+`src/foldjet_engine/modules/mpnn/ligand.py`, `ligand_share.py` and `ligand_dauparas.py` implement LigandMPNN's teacher-forced scoring
+model (the ligand-atom graph and the residue <- ligand-atom message layers on the shared ProteinMPNN encoder / decoder) and keep its
+parameter names, so the released LigandMPNN weights load into it. The engine's Triton kernels for it are its own.
+
+## RFD4-Proteina (BSD-3-Clause)
+
+Upstream: https://github.com/RosettaCommons/RFD4-Proteina (commit 6805869; Copyright (c) 2026, Institute for Protein Design, University of
+Washington). Licence: [`RFD4-Proteina-LICENSE.txt`](RFD4-Proteina-LICENSE.txt).
+
+`src/foldjet_engine/modules/rfd4.py` implements its flow-model trunk (`LocalLatentsTransformer`: pair-biased token blocks with a pair
+update); the `pytorch` backend follows upstream's statements and the module keeps upstream's parameter names, so released weights load
+into it. The Triton and CUDA kernels of `kernels/rfd4_*` are the engine's own.
+
+Two upstream modules that the trunk restates carry their own licences inside RFD4-Proteina, and their notices apply to the
+corresponding parts of `modules/rfd4.py`:
+
+- `rfproteina/nn/modules/pair_bias_attn.py` (`PairBiasAttention`: the pair-biased attention of `_PairBiasAttention`, with its
+  parameter names): MIT License, Copyright (c) 2022 MattMcPartlon. The MIT permission notice is reproduced below.
+- `rfproteina/nn/modules/openfold_modules/` (`PairTransition`, and the parameter names of `TriangleMultiplicationOutgoing` /
+  `TriangleMultiplicationIncoming` that `_PairTransition` and the state-dict mapping of `_TriangleMultiplication` keep), from OpenFold
+  (https://github.com/aqlaboratory/openfold): Copyright 2021 AlQuraishi Laboratory, Copyright 2021 DeepMind Technologies Limited,
+  Apache License 2.0 (text: [`Anthropic-Apache-2.0.txt`](Anthropic-Apache-2.0.txt), the same licence). The engine restates these
+  modules (modified); the triangle multiplication itself runs on the engine's own `TriangleMultiplication`. `modules/rfd4.py` states
+these licences and its changes in its header.
+
+```
+MIT License
+
+Copyright (c) 2022 MattMcPartlon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Algorithms adapted from other projects
 
@@ -83,9 +139,12 @@ What FoldJet Engine carries from it (all paths under `src/foldjet_engine/kernels
 
 Further FoldJet Engine sources build on these device primitives (they include `tmn_ptx.cuh` / `tmn_kernels.cuh` / `tmn_math.cuh`,
 or restate parts of them): the H100 TriMul kernels under `trimul_inproj/cuda/h100_sources/`, the sm_90a Transition kernels
-under `transition/cuda/`, and other kernel families that include the `anthropic_v5` headers (among them the augmented-attention
-kernels and the B200 TriMul kernels). Those that copy or restate upstream code carry the `SPDX-License-Identifier: Apache-2.0`
-line; whether or not a file carries it, the parts of these sources that come from the Anthropic release are Apache-2.0 under
+under `transition/cuda/`, the RFD4-Proteina PairTransition kernels under `rfd4_pair_transition/cuda/` (adapted from the wide
+Transition kernel `ln_swiglu_gemm.cu`), and other kernel families that include the `anthropic_v5` headers (among them the augmented-attention
+kernels and the B200 TriMul kernels). The Python modules of `trimul_inproj/cuda/` that patch `tmn_kernels.cuh` text into their build
+sources (`h100_native.py`, `h100_wide_inference.py`, `h100_uni_wide_inference.py`, `h100_wide_training.py`, `h100_b200style.py` and
+`h100_b200style_{dpl_pipeline,emitxn_tma,k1_prefetch,k1_uring,mskip,pairwrite}.py`) carry modified fragments of it.
+Those that copy or restate upstream code carry the `SPDX-License-Identifier: Apache-2.0` line; whether or not a file carries it, the parts of these sources that come from the Anthropic release are Apache-2.0 under
 this notice. Original notices in source files remain in place.
 
 ## Compiled kernels in the `foldjet-engine-kernels-*` wheels

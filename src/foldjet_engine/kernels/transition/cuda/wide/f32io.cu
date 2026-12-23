@@ -260,24 +260,27 @@ std::vector<torch::Tensor> forms(torch::Tensor gamma, torch::Tensor beta, torch:
 // GEMM; returns [h16, xn, rstd, c1] (the last three 1-element placeholders unless ``save``). The second half is the generic
 // squeeze_res_h16.
 std::vector<torch::Tensor> expand(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta, torch::Tensor wa, torch::Tensor wb, torch::Tensor sc,
-                                  double eps, bool save, int64_t sms) {
+                                  double eps, bool save, int64_t sms, int64_t split) {
   const int64_t M = x.size(0);
   check_args(x, gamma, beta, wa, wb, wa, sc);
+  expect(split > 0 && (H / 64) % split == 0, "split must divide the hidden N tiles");
+  expect(split == 1 || !save, "the hidden split is inference only");
   auto h = torch::empty({M, H}, x.options().dtype(torch::kHalf));
   const int64_t ms = save ? M : 1;
   auto xn = torch::empty({ms, save ? D : 1}, x.options()), rstd = torch::empty({ms}, x.options()), c1 = torch::empty({ms}, x.options());
   constexpr int NSTAGE = 4;
   using C = LnsgF32Cfg<F32_D, NSTAGE>;
-  const int blocks = (int)((M + C::ROWS - 1) / C::ROWS), grid = blocks < sms ? blocks : (int)sms;
+  const int units = (int)((M + C::ROWS - 1) / C::ROWS * split), grid = units < sms ? units : (int)sms;
   auto go = [&](auto fn) {
     wide_smem_optin(reinterpret_cast<const void*>(fn), C::SMEM, "lnsg f32");
     fn<<<grid, 256, C::SMEM, at::cuda::getCurrentCUDAStream()>>>(tile_map(wa, 64, 64), tile_map(wb, 64, 64), tile_map(h, 64, 64), x.data_ptr<float>(),
         gamma.data_ptr<float>(), beta.data_ptr<float>(), sc.data_ptr<float>(), save ? xn.data_ptr<float>() : nullptr,
-        save ? rstd.data_ptr<float>() : nullptr, save ? c1.data_ptr<float>() : nullptr, (int)M, (int)H, (float)eps);
+        save ? rstd.data_ptr<float>() : nullptr, save ? c1.data_ptr<float>() : nullptr, (int)M, (int)H, (float)eps, (int)split);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
-  if (save) go(transition_lnsg_f32<F32_D, NSTAGE, true>);
-  else go(transition_lnsg_f32<F32_D, NSTAGE, false>);
+  if (split > 1) go(transition_lnsg_f32<F32_D, NSTAGE, false, true>);
+  else if (save) go(transition_lnsg_f32<F32_D, NSTAGE, true, false>);
+  else go(transition_lnsg_f32<F32_D, NSTAGE, false, false>);
   return {h, xn, rstd, c1};
 }
 #endif
@@ -351,7 +354,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("wa"), py::arg("wb"), py::arg("ws"));
 #if F32_D == 512
   m.def("expand", &expand, "fp32 Transition forward at D 512: LayerNorm + expand + SwiGLU -> fp16 h (scaled)", py::arg("x"), py::arg("gamma"),
-        py::arg("beta"), py::arg("wa"), py::arg("wb"), py::arg("sc"), py::arg("eps"), py::arg("save"), py::arg("sms"));
+        py::arg("beta"), py::arg("wa"), py::arg("wb"), py::arg("sc"), py::arg("eps"), py::arg("save"), py::arg("sms"),
+        py::arg("split") = 1);
 #endif
   m.def("fwd", &fwd, "fp32 inference Transition forward (+ residual), fp16 tensor cores at TF32 rounding", py::arg("x"), py::arg("gamma"),
         py::arg("beta"), py::arg("wa"), py::arg("wb"), py::arg("wst"), py::arg("sc"), py::arg("eps"), py::arg("variant"), py::arg("sms"));

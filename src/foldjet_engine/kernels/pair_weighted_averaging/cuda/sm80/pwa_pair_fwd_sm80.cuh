@@ -36,7 +36,7 @@ template <int DZ> struct PairFwdCfg {
   static constexpr int LW = NWARP;                              // the warps that take key tiles
 #endif
   static constexpr int FIXED = LW * TILE + 2 * DZ * 4 + DZ * 16;   // tiles + gamma / beta + the B fragments of Wb^T ([NK][32 lanes] x 8 B)
-  static_assert(DZ % 128 == 0 || DZ == 192, "d_pair");
+  static_assert(DZ % 128 == 0 || DZ == 192 || DZ == 448, "d_pair");   // 448: x8_ops.cu
 };
 
 template <int NCH> DEVI uint32_t tile_off(int r, int ch) { return swzn<NCH>(r, ch); }

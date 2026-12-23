@@ -39,6 +39,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.modules.functional import dropout_scale, inverse_length, sigmoid_gate
 from foldjet_engine.modules.norm import LayerNorm, RMSNorm
@@ -125,7 +126,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         "cueq": 2,
         "cuda:a100_sm80": 6,
         "cuda:h100_sm90": 11,
-        "cuda:5090_sm120": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 75,
         "triton": 2,
     }
@@ -312,7 +313,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         if why is not None:
             return None, None, None, why
         PF = _anthropic.load("opt_core.attn.pair_fused")
-        key = tuple((p.data_ptr(), p._version, p.dtype) for p in self.parameters())
+        key = tuple((*_capture.tensor_id(p), p.dtype) for p in self.parameters())
         if getattr(self, "_anthropic_pf_key", None) != (key, pair.device):
             self._anthropic_pf = PF.pack_triattn_weights(
                 ln_w=self.ln_pair.weight,
@@ -443,7 +444,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         cap = _devcap(pair.device)
         if cap == (10, 0):  # B200: the sm_100a kernels (kernels/integrations/triattn_b200)
             return self._cuda_route_sm100(pair, mask)
-        if cap in ((8, 0), (12, 0)):  # A100, or the RTX 5090: the same sm_80 sources built for sm_120a
+        if cap in ((8, 0), (8, 6), (12, 0)):  # A100, RTX A5000 / A6000, or the RTX 5090: the same sm_80 sources (built for sm_86 / sm_120a)
             return self._cuda_route_sm80(pair, mask)
         if cap != (9, 0):
             return None, "the cuda backend is the H100 (sm_90a) / A100 (sm_80) / RTX 5090 (sm_120a) / B200 (sm_100a) kernels"
@@ -803,8 +804,8 @@ class TriangleAttention(_TriangleAttentionBase):
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 14,
-        "cuda:5090_sm120": 6,
+        "cuda:h100_sm90": 15,
+        "cuda:5090_sm120": 7,
         "cuda:b200_sm100": 77,
     }
 
@@ -934,9 +935,9 @@ class TriangleAttentionAF3(_TriangleAttentionBase):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
-        "cuda:5090_sm120": 6,
+        "cuda:5090_sm120": 7,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 15,
+        "cuda:h100_sm90": 19,
     }
 
     transposed_bias = False
@@ -978,7 +979,7 @@ class _TriangleAttentionFp32Softmax(_TriangleAttentionBase):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
-        "cuda:h100_sm90": 14,
+        "cuda:h100_sm90": 18,
     }
     #: RoseTTAFold3: the gate and the out-projection carry a bias.
     _projection_biases: bool = False
@@ -1024,7 +1025,7 @@ class TriangleAttentionRF3(_TriangleAttentionFp32Softmax):
 
     version = 3  # human-managed: bump when a change alters this class's accuracy or speed results
     # history: docs/version_history/modules.triangle.md
-    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionFp32Softmax.backend_versions, "cuda:5090_sm120": 6}
+    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionFp32Softmax.backend_versions, "cuda:5090_sm120": 7}
 
     _projection_biases = True
 
@@ -1052,7 +1053,7 @@ class TriangleAttentionRF3(_TriangleAttentionFp32Softmax):
             from foldjet_engine.modules import _cueq
 
             stock = _cueq.torch_api().triangle_attention
-        key = tuple((p.data_ptr(), p._version, p.dtype) for p in self.parameters())
+        key = tuple((*_capture.tensor_id(p), p.dtype) for p in self.parameters())
         if getattr(self, "_anthropic_rf3_key", None) != key:  # the kit's _tri_weights
             with torch.no_grad():
                 bf = torch.bfloat16
@@ -1107,7 +1108,7 @@ class TriangleAttentionChai1(_TriangleAttentionFp32Softmax):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionFp32Softmax.backend_versions,
-        "cuda:h100_sm90": 10,
+        "cuda:h100_sm90": 14,
     }
 
     untransposed_output = True
@@ -1124,7 +1125,7 @@ class TriangleAttentionChai1Confidence(_TriangleAttentionFp32Softmax):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionFp32Softmax.backend_versions,
-        "cuda:h100_sm90": 9,
+        "cuda:h100_sm90": 13,
     }
 
     dual_output = True
@@ -1320,7 +1321,7 @@ def _trimul_cuda_route(module, pair, mask, dropout_p, *, bidirectional: bool) ->
     if pair.dtype == torch.float32:
         return _stream_route_trimul(module, pair, mask, dropout_p, bidirectional)
     cap = _devcap(pair.device)
-    if cap in ((8, 0), (12, 0)):  # A100 and RTX 5090: the sm_80 sources (built for sm_120a on the 5090)
+    if cap in ((8, 0), (8, 6), (12, 0)):  # A100, A5000 / A6000 and RTX 5090: the sm_80 sources (built for sm_86 / sm_120a)
         return _trimul_cuda_route_sm80(module, pair, mask)
     if cap == (10, 0):  # B200: the sm_100a kernels (kernels/integrations/trimul_b200)
         from foldjet_engine.kernels.integrations import trimul_b200
@@ -1606,8 +1607,10 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "cueq": 2,
         "cuda:a100_sm80": 8,
         "cuda:h100_sm90": 11,
-        "cuda:5090_sm120": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
+        "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
+        "cuda:a6000_sm86": 2,  # as the A5000
     }
 
     def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:
@@ -1782,7 +1785,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
             "w_o": self.to_out.weight,
             "w_og": self.to_gate.weight,
         }
-        key = tuple((t.data_ptr(), t._version, t.dtype) for t in weights.values())
+        key = tuple((*_capture.tensor_id(t), t.dtype) for t in weights.values())
         if (
             getattr(self, "_anthropic_key", None) != key
         ):  # the face caches its weight packs by tensor: a new dict once the parameters change
@@ -1824,12 +1827,12 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cuda:a100_sm80": 8,
         "cuda:h100_sm90": 5,
-        "cuda:5090_sm120": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
     }
 
     def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:
-        if pair.is_cuda and _devcap(pair.device) not in ((9, 0), (8, 0), (12, 0), (10, 0)):
+        if pair.is_cuda and _devcap(pair.device) not in ((9, 0), (8, 0), (8, 6), (12, 0), (10, 0)):
             return "the RF3 length factor is wired to the H100 (sm_90a) / A100 (sm_80) / RTX 5090 (sm_120a) / B200 (sm_100a) TriMul kernels only"
         one = pair[:1] if mask is not None and pair.shape[0] > 1 else pair  # per-sample launches: one sample's contract
         return _trimul_cuda_route(self, one, None if mask is None else mask[: one.shape[0]], dropout_p, bidirectional=False)[1]
@@ -2161,8 +2164,10 @@ class BidirectionalTriangleMultiplication(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,
         "cuda:h100_sm90": 7,
-        "cuda:5090_sm120": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
+        "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
+        "cuda:a6000_sm86": 2,  # as the A5000
     }
 
     def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None) -> str | None:

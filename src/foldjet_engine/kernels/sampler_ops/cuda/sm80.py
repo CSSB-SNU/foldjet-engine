@@ -20,6 +20,7 @@ def ext():
     return load_extension(
         name="sampler_ops_sm80",
         sources=[str(_dir / "sampler_ops_sm80.cu")],
+        smem99=False,  # sm_86 (no programmatic dependent launch): the A100 text (``#ifndef MWE_SM120``) as it is; the 5090 keeps its MWE_SM120 text
         extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80"), f"-I{_dir}"],
         extra_cflags=["-std=c++17"],
         verbose=False,
@@ -30,7 +31,7 @@ def device_ext():
     """The build for the current device: this one on an A100 (its sm_120a build on an RTX 5090), the sm_100a build of the H100 source on a
     B200, else the H100 (sm_90a) build."""
     cc = torch.cuda.get_device_capability()
-    if cc in ((8, 0), (12, 0)):
+    if cc in ((8, 0), (8, 6), (12, 0)):
         return ext()
     if cc == (10, 0):
         from foldjet_engine.kernels.sampler_ops.cuda import ext_sm100

@@ -66,6 +66,15 @@ def _sm80():
     return sm80
 
 
+def _rows_len(x: torch.Tensor, length: int, heads: int, dp: int, mask_kind: int, save: bool) -> int:
+    """Tokens per sample the call's kernels run at: the next multiple of 128, or ``length`` itself where the core takes an odd multiple of 64 as it
+    is (RTX 5090 inference without per-sample key penalties)."""
+    if save or mask_kind == 2 or _kind(dp, heads, x.dtype) != "generic" or length % 128 != 64:
+        return _pad(length)
+    idx = x.device.index
+    return length if _sm80().native64(length, torch.cuda.current_device() if idx is None else idx) else _pad(length)
+
+
 def _pad(length: int) -> int:
     return -(-length // 128) * 128
 
@@ -257,7 +266,6 @@ def _penalties(kmask: torch.Tensor, a: int, batch: int, length: int, padded: int
     return pen
 
 
-_PACKS: dict = _capture.weight_cache("augattn_sm80.packs")
 #: (pair tensor, pair-norm / bias weights, key mask) -> the token-width pair bias [1, H, Lp, Lp] of an inference call: every step of a
 #: sampler reads the same one
 _TOKEN_BIAS: dict = _capture.weight_cache("augattn_sm80.token_bias")
@@ -267,8 +275,8 @@ TOKEN_BIAS_HOIST_MAX_BYTES = 192 << 20
 
 
 def _wkey(t: torch.Tensor):
-    """A weight's or mask's identity for a cache key (storage address, in-place version, shape)."""
-    return (t.data_ptr(), t._version, tuple(t.shape))
+    """A weight's or mask's identity for a cache key (live storage, address, in-place version: ``_capture.tensor_id``; shape)."""
+    return (*_capture.tensor_id(t), tuple(t.shape))
 
 
 def _hoist_token_bias(save: bool, batch: int, mask_kind: int, heads: int, padded: int, dt: torch.dtype, pair: torch.Tensor) -> bool:
@@ -284,7 +292,7 @@ def _hoist_token_bias(save: bool, batch: int, mask_kind: int, heads: int, padded
         and not (torch.is_grad_enabled() and pair.requires_grad)
         and heads * padded * padded * dt.itemsize <= TOKEN_BIAS_HOIST_MAX_BYTES
         and os.environ.get("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1") != "0"
-        and _devcap(pair.device) in ((8, 0), (12, 0))  # A100 and RTX 5090 (same sources, sm_120a)
+        and _devcap(pair.device) in ((8, 0), (8, 6), (12, 0))  # A100, RTX A5000 / A6000 (sm_86) and RTX 5090 (same sources, sm_120a)
     )
 
 
@@ -292,7 +300,8 @@ def _pack(params: list[torch.Tensor], heads: int, dt: torch.dtype, save: bool = 
     """The module's weights in the kernels' layouts (``dt``), rebuilt only when a parameter changes (an optimizer step bumps ``_version``): W q | k | v | g [4 d, d] and its bias
     [4 d] (bq, then zeros), then the folded pair-bias weights: wf = to_bias.weight x ln_pair.weight (natural units, ``dt``), wfr = wf x sqrt(hd) (the core's raw units, ``dt``) and
     w32 = the same product in fp32 (the atom width's kernels).  ``params`` are the module's own parameters (any dtype): the cache keys on them, not on casts (fresh tensors per
-    call for fp32), and is scoped to the CUDA-graph capture (``kernels._capture``: a capture packs once, recorded, and replays repack the current weights)."""
+    call for fp32), and is scoped to the CUDA-graph capture (``kernels._capture``: a capture packs once, recorded, and replays repack the current weights).  ``param_forms``: an entry
+    serves only the very tensors it was made from -- an address + version key alone handed a freed module's pack to the next module whose parameters took its addresses."""
     wq, bq, wk, wv, wg, _, _, _, lnw, wb = params[:10]
     atom_inference = not save and _kind(wb.shape[1], heads, dt) == "atom"
 
@@ -314,14 +323,8 @@ def _pack(params: list[torch.Tensor], heads: int, dt: torch.dtype, save: bool = 
             w32.t().contiguous(),
         )
 
-    key = (
-        wq.device.index,
-        heads,
-        dt,
-        atom_inference,
-        *((t.data_ptr(), t._version) for t in (wq, bq, wk, wv, wg, lnw, wb)),
-    )
-    return _capture.lookup(_PACKS, key, build, limit=64)
+    tag = ("augattn_sm80.pack", wq.device.index, heads, dt, atom_inference)
+    return _capture.param_forms(tag, (wq, bq, wk, wv, wg, lnw, wb), build)
 
 
 def _kind(dp: int, heads: int, dt: torch.dtype = BF) -> str:
@@ -459,7 +462,7 @@ def _fwd(
     f32 = dt is F32
     d = x.shape[-1]
     hd = d // heads
-    padded = _pad(length)
+    padded = _rows_len(x, length, heads, pair.shape[-1], mask_kind, save)
     m = a * batch * padded
     n = a * padded  # rows of one batch element
     dev = x.device
@@ -479,7 +482,7 @@ def _fwd(
         10:
     ]  # the flat q / k LayerNorm's (weight, bias) x 2 (4 tensors), the per-head RMSNorm's weights q, k (2 tensors), or none
     # the resident projection takes 128 KB of shared memory per block: A100 only (the RTX 5090 has 99 KB; its sm_120a build takes cuBLAS)
-    qkvg_native = gated and not flat and not save and batch == 1 and a == 5 and length in (2048, 4096) and not _sm120.is_sm120(xs.device)
+    qkvg_native = gated and not flat and not save and batch == 1 and a == 5 and length in (2048, 4096) and not _sm120.is_small_smem(xs.device)
     tiled_qkvg = (
         gated
         and not flat
@@ -1388,7 +1391,7 @@ _CACHE = _capture.instance_cache_attr("_augattn_sm80_pair_bias")
 
 
 def _ident(t):
-    return None if t is None else (t.data_ptr(), tuple(t.shape), t.stride(), t._version)
+    return None if t is None else (*_capture.tensor_id(t), tuple(t.shape), t.stride())
 
 
 def _cache_key(module, pair, mask):

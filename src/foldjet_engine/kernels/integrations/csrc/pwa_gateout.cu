@@ -16,6 +16,7 @@ constexpr int BS = 2, BJ = 64, NB = BS * C;
 constexpr int TILE = 64 * 64;                            // 8 KiB bf16 tile
 constexpr int THREADS = 384;
 constexpr int JPS = 2;                                   // j-chunks per stage (N % 128 == 0 -> an even number of j-chunks per head)
+constexpr int ROW_OOB = 1 << 30;                       // a TMA row coordinate past every tensor: loads fill zeros, stores are dropped (N % 128 == 64: the idle half of the last i-pair)
 constexpr int STG = JPS * 3 * TILE;                        // stage: [JPS][W c0 | W c1 | v] = 48 KiB
 
 namespace wg {
@@ -121,7 +122,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
   uint64_t* wfree = fullW + 2;           // [2], count 2
   uint64_t* resB = wfree + 2;            // [2] per consumer: residual tiles landed
   const int tid = threadIdx.x, lane = tid & 31;
-  const int NI2 = N / 128;                                       // i-pairs
+  const int NI2 = (N + 127) / 128;                               // i-pairs (N % 128 == 64: the last pair has one live 64-row tile)
   auto tile_sp = [&](int t) { return t / NI2; };
   auto tile_ip = [&](int t) { return t % NI2; };
 
@@ -152,7 +153,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
           if (gs >= NST) tma::wait(empty + st, ((gs / NST) - 1) & 1);
           tma::expect_tx(full + st, 2 * TILE * 2);
           for (int cc = 0; cc < 2; ++cc)
-            tma::load_2d(&otmap, tma::sa(sRing + (st * 2 + cc) * TILE), full + st, sp * NB, h * N + i0 + cc * 64);
+            tma::load_2d(&otmap, tma::sa(sRing + (st * 2 + cc) * TILE), full + st, sp * NB, i0 + cc * 64 < N ? h * N + i0 + cc * 64 : ROW_OOB);
         }
       }
     }
@@ -174,7 +175,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
     const int sp = tile_sp(t), ip = tile_ip(t), i0 = ip * 128 + c * 64, s0 = sp * BS;
 #pragma unroll
     for (int si = 0; si < BS; ++si) {
-      const uint32_t* base = reinterpret_cast<const uint32_t*>(Yg + ((long)(s0 + si) * N + i0) * D);
+      const uint32_t* base = reinterpret_cast<const uint32_t*>(Yg + ((long)(s0 + si) * N + min(i0, N - 64)) * D);
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         yf[si][ks * 4 + 0] = __ldg(base + (r_acc * D + ks * 16 + cq) / 2);
@@ -190,6 +191,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
     const int t = (int)blockIdx.x + T * (int)gridDim.x;
     if (t >= ntile) break;
     const int sp = tile_sp(t), ip = tile_ip(t), i0 = ip * 128 + c * 64, s0 = sp * BS;
+    const bool live = i0 < N;                                    // N % 128 == 64: the second consumer of the last i-pair is idle (zero inputs, nothing stored)
+    const int i0c = live ? i0 : N - 64;
 #pragma unroll
     for (int q = 0; q < 32; ++q) { out0[q] = 0.f; out1[q] = 0.f; }
     for (int h = 0; h < H; ++h, ++gs) {
@@ -198,7 +201,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
                                                                    // once the previous tile's out store
         tma::wait_read<0>();                                       // has finished reading it
         tma::expect_tx(resB + c, 2 * TILE * 2);
-        for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, (s0 + si) * N + i0);
+        for (int si = 0; si < BS; ++si) tma::load_2d(&rmap, tma::sa(sOUT + si * TILE), resB + c, 0, live ? (s0 + si) * N + i0 : ROW_OOB);
       }
       tma::wait(fullW + hb, (gh >> 1) & 1);
       const __nv_bfloat16* wgt = sWGb + hb * 32 * 64;
@@ -263,8 +266,8 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
     for (int nt = 0; nt < 8; ++nt) {
       const int cc = nt * 8 + (lane & 3) * 2;
       if (DMASK != nullptr) {
-        const float2 m0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0 + r_acc) * D + cc));
-        const float2 m1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0 + r_acc + 8) * D + cc));
+        const float2 m0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0c + r_acc) * D + cc));
+        const float2 m1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(DMASK + (long)(i0c + r_acc + 8) * D + cc));
         dm[nt * 2][0] = m0.x * dscale; dm[nt * 2][1] = m0.y * dscale; dm[nt * 2 + 1][0] = m1.x * dscale; dm[nt * 2 + 1][1] = m1.y * dscale;
       } else {
         dm[nt * 2][0] = dm[nt * 2][1] = dm[nt * 2 + 1][0] = dm[nt * 2 + 1][1] = 1.f;
@@ -293,7 +296,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
     wg::proxy_fence();
     wg_sync();
     if (wtid == 0) {
-      for (int si = 0; si < BS; ++si) tma::store_2d(&outmap, tma::sa(sOUT + si * TILE), 0, (s0 + si) * N + i0);
+      for (int si = 0; si < BS; ++si) tma::store_2d(&outmap, tma::sa(sOUT + si * TILE), 0, live ? (s0 + si) * N + i0 : ROW_OOB);
       tma::commit();
     }
   }
@@ -361,7 +364,7 @@ torch::Tensor pwa_gateout(torch::Tensor o_hm, torch::Tensor y, torch::Tensor wgw
   const int N = (int)o_hm.size(1);
   TORCH_CHECK(o_hm.size(2) % C == 0, "o: [H, N, S*C]");
   const int S = (int)(o_hm.size(2) / C);
-  TORCH_CHECK(N % 128 == 0 && S % BS == 0, "N must be a multiple of 128 and S even");
+  TORCH_CHECK(N % 64 == 0 && S % BS == 0, "N must be a multiple of 64 and S even");
   TORCH_CHECK(y.is_contiguous() && y.sizes() == torch::IntArrayRef({S, N, D}), "y: [S, N, D]");
   TORCH_CHECK(msa.is_contiguous() && msa.sizes() == torch::IntArrayRef({S, N, D}), "msa: [S, N, D]");
   TORCH_CHECK(wgw.is_contiguous() && wgw.sizes() == torch::IntArrayRef({HC, D}), "wg: [HC, D]");
@@ -375,7 +378,7 @@ torch::Tensor pwa_gateout(torch::Tensor o_hm, torch::Tensor y, torch::Tensor wgw
   CUtensorMap outmap = map2d(out.data_ptr(), (long)S * N, D, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "out");
   static int sms = 0;
   if (sms == 0) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, y.device().index());
-  const int ntile = (S / BS) * (N / 128);
+  const int ntile = (S / BS) * ((N + 127) / 128);
   const int grid = (int)std::min<long>(ntile, (long)sms * blocks_per_sm);
   const __nv_bfloat16* dmp = nullptr;
   if (dmask.has_value()) {

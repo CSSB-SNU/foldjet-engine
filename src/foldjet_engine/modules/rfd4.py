@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: BSD-3-Clause AND MIT AND Apache-2.0
+# Modified from RFD4-Proteina (commit 6805869; BSD-3-Clause, Copyright (c) 2026, Institute for Protein Design, University of
+# Washington): the trunk restates its PairBiasAttention (MIT, Copyright (c) 2022 MattMcPartlon) and its OpenFold PairTransition /
+# triangle-multiplication parameter layout (Apache-2.0, Copyright 2021 AlQuraishi Laboratory, Copyright 2021 DeepMind Technologies
+# Limited). Changed: rewritten as BackendModules with kernel backends; see licenses/THIRD_PARTY_NOTICES.md.
 """RFD4-Proteina's flow-model trunk (RosettaCommons/RFD4-Proteina, 6805869; BSD-3-Clause): pair-biased token blocks with a pair update
 after every even block but the last.
 

@@ -38,7 +38,7 @@ def refusal(module, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None
     """Why the H100 path does not serve this call (None: it does). Shapes / dtypes / flags only."""
     if not pair.is_cuda:
         return "the kernels run on CUDA tensors only"
-    if torch.cuda.get_device_capability(pair.device) not in ((9, 0), (8, 0), (12, 0), (10, 0)):
+    if torch.cuda.get_device_capability(pair.device) not in ((9, 0), (8, 0), (8, 6), (12, 0), (10, 0)):
         return "the cuda backend of BidirectionalTriangleAttention is the H100 (sm_90a), A100 (sm_80) and RTX 5090 (sm_120a) path"
     if module.use_self_attention:
         return "self-attention (use_self_attention=True) is not part of the H100 path (the bias-only block is)"
@@ -61,7 +61,7 @@ def refusal(module, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None
 
 
 def _a100() -> bool:
-    return torch.cuda.get_device_capability() in ((8, 0), (12, 0))  # A100, or the RTX 5090 (the same sources built for sm_120a)
+    return torch.cuda.get_device_capability() in ((8, 0), (8, 6), (12, 0))  # A100, A5000 / A6000, or the RTX 5090 (the same sources built for sm_86 / sm_120a)
 
 
 def _b200() -> bool:
@@ -246,6 +246,15 @@ def _planes_gemm(w, y):
     if e is None:
         return torch.mm(w, y.t())
     return e.cgemm(w, y, torch.empty(w.shape[0], y.shape[0], device=y.device, dtype=y.dtype))
+
+
+def _planes_gemm1(w, y, L, save):
+    """``_planes_gemm`` of the one-direction form. RTX 5090 inference at L 192 / 320 / 448: the weights as [K, N] (cuBLAS takes the "tn" form of
+    these row counts on its 32 x 32 WMMA tile: 191 us at L 448, 147 us as "nn"; from L 576 "tn" is the faster one)."""
+    if not save and L % 128 == 64 and L <= 448 and tuple(w.shape) == (260, 128) and torch.cuda.get_device_capability() == (12, 0):
+        wt = _shared.inference_forms("bias_only_planes_wt", (w,), lambda: w.t().contiguous())
+        return torch.mm(wt.t(), y.t())
+    return _planes_gemm(w, y)
 
 
 #: Training backward, d_pair 128, K in (128, 256), L L % 64 == 0: du = Wo^T dy^T and the gate's backward in one kernel (``gate_bwd_fused``
@@ -558,7 +567,7 @@ def _forward1(pair, mask, drop, lnw, lnb, eps, w, wo, H, Dh, starting, save):
     planes, probs, os_, us = [], [], [], []
     for b in range(B):
         rows = slice(b * LL, (b + 1) * LL)
-        c = _planes_gemm(w, y[rows])  # [2 Dh + H, L L]
+        c = _planes_gemm1(w, y[rows], L, save)  # [2 Dh + H, L L]
         e = _planes_ext("logits")
         if e is not None:
             logits = e.logits(c[2 * Dh :], None if mask is None else mask[b], H if starting else 0, L)

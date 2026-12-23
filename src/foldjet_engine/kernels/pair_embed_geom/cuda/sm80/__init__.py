@@ -83,7 +83,7 @@ def parts_of(impl, mode):
 def backward(g, codes, mode):
     """Table gradient [N_ROWS[mode], 256] bf16 from d pair = g [B, n, n, 256] bf16 (the H100 launcher's arguments and scratch)."""
     nt = _h100.N_ROWS[mode]
-    impl = (BWD_IMPL_SM120 if torch.cuda.get_device_capability(g.device) == (12, 0) else BWD_IMPL)[mode]
+    impl = (BWD_IMPL_SM120 if torch.cuda.get_device_capability(g.device) in ((12, 0), (8, 6)) else BWD_IMPL)[mode]
     parts = parts_of(impl, mode)
     tpart = torch.empty(parts * nt * 256, device=g.device, dtype=torch.float32)
     dtbl = torch.empty(nt, 256, device=g.device, dtype=torch.bfloat16)
@@ -180,4 +180,4 @@ def device_build():
         from foldjet_engine.kernels.pair_embed_geom.cuda import sm100
 
         return sm100
-    return sys.modules[__name__] if cc in ((8, 0), (12, 0)) else _h100
+    return sys.modules[__name__] if cc in ((8, 0), (8, 6), (12, 0)) else _h100
