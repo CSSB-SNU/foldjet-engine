@@ -272,6 +272,9 @@ def _h100(cells):
                 yield _call(h100_b200style_unpad.k3_save_kernel, d, h, cfg)
                 yield _call(h100_b200style_unpad._unit)
                 yield _call(h100_b200style_unpad._unit_skip)
+                for bal in (False, True):   # the key-clipped dplane-pipelined backward K1, plain and wave-balanced (FJ_TM_K1WB_BAL)
+                    yield _call(BS._front_kernel, d, h, True, BS._config(d, True), False, False, bal, True)
+                yield _call(BS._front_kernel, d, h, True, BS._config(d, True), False, False, True, True, True)   # + packed remainder tiles (FJ_TM_K1WB_REM)
 
     # inference planes past BS.SPLIT_PLANES_BYTES (OpenDDE's refiner, D384 at 2976 / 3968 structural tokens): K1 at half the hidden width
     for c, m in infer:
