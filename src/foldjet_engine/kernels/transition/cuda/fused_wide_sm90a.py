@@ -256,11 +256,12 @@ FROZEN_D256_BWD = os.environ.get("FJE_T256_FROZEN_BWD", "1") != "0"
 
 
 @functools.lru_cache(maxsize=4)
-def _frozen_ext(ctas: int, n: int = 4):
+def _frozen_ext(ctas: int, n: int = 4, epi: bool = False, defs: tuple = ()):
     ensure_cuda_home()
+    tag = ("_epi" if epi else "") + "".join("_" + d.replace("=", "") for d in defs)
     return load_extension(
-        name=f"transition_wide_sm90a_d256_frozen_bwd_c{ctas}_n{n}_v1",
-        sources=[str(_dir / s) for s in ("bind_d256_frozen.cu", "gate_noh.cu", "dxln_frozen.cu")],
+        name=f"transition_wide_sm90a_d256_frozen_bwd_c{ctas}_n{n}{tag}_v1",
+        sources=[str(_dir / s) for s in ("bind_d256_frozen.cu", "gate_noh.cu", "dxln_frozen_epi.cu" if epi else "dxln_frozen.cu")],
         extra_cuda_cflags=[
             *host_flags(),
             "-std=c++17",
@@ -272,6 +273,7 @@ def _frozen_ext(ctas: int, n: int = 4):
             "-DWIDE_D=256",
             f"-DWIDE_N={n}",
             f"-DWIDE_SMS={ctas}",
+            *(f"-D{d}" for d in defs),
             "--expt-relaxed-constexpr",
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
