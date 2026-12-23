@@ -84,6 +84,8 @@ UNPAD = 16
 #: The fused gate backward (h100_b200style_k3gate): under the masked-row skip contract the training path keeps no P / G (as REGEN_PG) and
 #: the backward runs K3 with the gate backward in its epilogue instead of regenerating P / G for gate_bwd
 GATE_FUSED = True
+#: The row-padded unpadded training form (ef2inv trunk) runs without the unit dropout scale: K3 and the gate backward skip their per-element ds loads (same products)
+UNPAD_NODS = os.environ.get("FJ_TM_UNPAD_NODS", "1") != "0"
 
 
 def regen_pg(x, tri, wpf, wgf, vec, xs, plan, n):
@@ -1027,7 +1029,7 @@ def backward(
         elif unpad:
             from . import h100_b200style_unpad as UP
 
-            UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1])
+            UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad)
         else:
             E.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n)
         dt = torch.empty_like(tri)
@@ -1099,7 +1101,7 @@ def backward(
             from . import h100_b200style_unpad as UP
 
             UP.lnin_bwd(
-                dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1]
+                dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1], wgrad
             )
         else:
             E.lnin_bwd(
@@ -1291,7 +1293,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False, unpa
             inference_into(kernel_leaves, mask, ds, direction, out)
             return out
         return inference(kernel_leaves, mask, ds, direction)
-    if ds is None and not ((direction & ~SKIP) in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH) and not (
+    if ds is None and not (unpad and UNPAD_NODS) and not ((direction & ~SKIP) in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH) and not (
         (direction & ~SKIP) == 0 and (x.shape[-1], h) in BIDIR_TUNED
     ):
         # (hidden != pair: no dropout scale at all -- K3 and the gate backward skip their per-element ds loads when it is absent, the
