@@ -64,3 +64,19 @@ def test_wide_input_gradient_unchanged_without_weight_gradients(d: int, n: int, 
     frozen = run()
     assert all(p.grad is None for p in m.parameters())
     assert torch.equal(frozen, full)
+
+
+@pytest.mark.parametrize("rows", [128, 128 * 7, 128 * 24, 128 * 338])
+def test_frozen_dxln_epilogue_warpgroup_variant_bit_identical(rows: int) -> None:
+    """The opt-in dedicated-epilogue-warpgroup d_xn + LayerNorm backward (``_frozen_ext(..., epi=True)``) returns the shipped kernel's dx bit for bit."""
+    from foldjet_engine.kernels.transition.cuda import fused_wide_sm90a as W
+
+    torch.manual_seed(1)
+    bf = lambda *s: (torch.randn(*s, device="cuda") * 0.2).bfloat16()  # noqa: E731
+    dab, wabt, x, dy = bf(rows, 2048), bf(256, 2048), bf(rows, 256), bf(rows, 256)
+    gamma = torch.rand(256, device="cuda") + 0.5
+    rstd = torch.rand(rows, device="cuda") + 0.5
+    c1 = torch.randn(rows, device="cuda") * 0.1
+    ref = W._frozen_ext(torch.cuda.get_device_properties(0).multi_processor_count, 4).dxln(dab, wabt, x, dy, gamma, rstd, c1)
+    got = W._frozen_ext(torch.cuda.get_device_properties(0).multi_processor_count, 4, True).dxln(dab, wabt, x, dy, gamma, rstd, c1)
+    assert torch.equal(got, ref)

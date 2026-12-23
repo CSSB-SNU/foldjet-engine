@@ -254,13 +254,19 @@ def _rt96_ext(n: int):
 #: ``gate`` -> ``dxln_partials`` chain. False (or FJE_T256_FROZEN_BWD=0): that chain.
 FROZEN_D256_BWD = os.environ.get("FJE_T256_FROZEN_BWD", "1") != "0"
 
+#: Opt-in (default off) dedicated-epilogue-warpgroup d_xn + LayerNorm backward for the frozen D256 backward (``wide/dxln_frozen_epi.cu``: two mainloop warpgroups
+#: dump their accumulators to shared memory, two epilogue warpgroups run the LayerNorm backward while the next tile's mainloop proceeds); dx bit-identical
+#: to the shipped ``dxln_frozen.cu``. FJE_T256_FROZEN_EPI=1 enables it.
+FROZEN_D256_EPI = os.environ.get("FJE_T256_FROZEN_EPI", "0") == "1"
+
 
 @functools.lru_cache(maxsize=4)
-def _frozen_ext(ctas: int, n: int = 4):
+def _frozen_ext(ctas: int, n: int = 4, epi: bool = False, defs: tuple = ()):
     ensure_cuda_home()
+    tag = ("_epi" if epi else "") + "".join("_" + d.replace("=", "") for d in defs)
     return load_extension(
-        name=f"transition_wide_sm90a_d256_frozen_bwd_c{ctas}_n{n}_v1",
-        sources=[str(_dir / s) for s in ("bind_d256_frozen.cu", "gate_noh.cu", "dxln_frozen.cu")],
+        name=f"transition_wide_sm90a_d256_frozen_bwd_c{ctas}_n{n}{tag}_v1",
+        sources=[str(_dir / s) for s in ("bind_d256_frozen.cu", "gate_noh.cu", "dxln_frozen_epi.cu" if epi else "dxln_frozen.cu")],
         extra_cuda_cflags=[
             *host_flags(),
             "-std=c++17",
@@ -272,6 +278,7 @@ def _frozen_ext(ctas: int, n: int = 4):
             "-DWIDE_D=256",
             f"-DWIDE_N={n}",
             f"-DWIDE_SMS={ctas}",
+            *(f"-D{d}" for d in defs),
             "--expt-relaxed-constexpr",
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
@@ -598,7 +605,7 @@ def _bwd_launch(
     wst = _cuda_prepare(wa, wb, ws)[3]
     if not wgrad and d == 256 and asaved is None and FROZEN_D256_BWD and x.shape[0] % ROWS == 0:
         # frozen weights: nothing reads h and nothing sums dgamma / dbeta (see ``FROZEN_D256_BWD``); dx bit-identical
-        fz = _frozen_ext(num_sms(x.device), wa.shape[0] // d)
+        fz = _frozen_ext(num_sms(x.device), wa.shape[0] // d, FROZEN_D256_EPI)
         dab = fz.gate_noh(xn, dy, _pack(wa, wb, 128), wst)
         dx = fz.dxln(dab, _native_ext().pair_layout(wa, wb, 0, True), x, dy, gamma, rstd, c1)
         return dx, dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0)
