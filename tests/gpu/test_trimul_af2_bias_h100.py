@@ -206,3 +206,29 @@ def test_the_update_resolves_against_a_carrier_the_residual_form_quantises_away(
     assert e_direct <= e_recovered * 1.05, (carrier, e_direct, e_recovered)
     if carrier >= 64.0:
         assert e_recovered > e_direct * 4.0, (carrier, e_direct, e_recovered, "the carrier should have quantised it away")
+
+
+@pytest.mark.parametrize("outgoing", [True, False])
+@pytest.mark.parametrize("length", [120, 104, 136, 112])
+def test_batched_inference_at_a_multiple_of_8_matches_float64_and_the_single_sample_call(outgoing: bool, length: int) -> None:
+    """B samples at L % 8 == 0 (not % 16: 104, 120, 136) take the batched K1 / K3 launches: the same bits as one launch per sample, and
+    the engine's bf16 distance from a float64 gold on the valid pairs (token masks of different lengths in the batch)."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("needs an H100 (sm_90)")
+    cu = _af2(outgoing, "cuda", torch.bfloat16)
+    gold_m = _af2(outgoing, "pytorch", torch.float32).double()
+    b = 6
+    g = torch.Generator(device="cpu").manual_seed(1)
+    x = torch.randn(b, length, length, 128, generator=g).cuda().bfloat16()
+    mask = torch.ones(b, length, dtype=torch.bool, device="cuda")
+    mask[1, length - 9 :] = False
+    mask[3, length - 3 :] = False
+    with torch.no_grad():
+        route, why = trimul_h100.af2_route(cu, x, mask, None)
+        assert route == "infer", why
+        y = cu(x, mask)
+        y1 = torch.cat([cu(x[i : i + 1], mask[i : i + 1]) for i in range(b)])
+        gold = gold_m(x.double(), mask)
+    valid = (mask[:, :, None] & mask[:, None, :])[..., None]
+    assert torch.equal(y * valid, y1 * valid)
+    assert _rel(y * valid, gold * valid) < 0.02

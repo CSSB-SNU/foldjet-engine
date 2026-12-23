@@ -232,9 +232,9 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None, residual
     cz = x.shape[-1]
     ch = wl.shape[0]
     z = x[0] if bsz == 1 else x.view(bsz * n, n, cz)
-    npad = (n + 15) // 16 * 16
+    npad = (n + 15) // 16 * 16 if bsz == 1 else (n + 7) // 8 * 8  # B samples: planes [c, B N, N], N a multiple of 8 (16-byte rows)
     if bsz > 1 and (npad != n or (mask is not None and mask.ndim != 1)):
-        raise ValueError("batched H100 TriMul inference needs N % 16 == 0 and a token mask [B N]")
+        raise ValueError("batched H100 TriMul inference needs N % 8 == 0 and a token mask [B N]")
     rows = bsz * npad
     with torch.cuda.device(x.device):
         T._launch_module()._make_context_current(x.device.index)

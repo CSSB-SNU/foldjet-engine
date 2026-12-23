@@ -1111,7 +1111,7 @@ def af2_serves_inference(module, pair: torch.Tensor) -> bool:
         return False
     if not (MIN_INFERENCE_LENGTH <= pair.shape[1] <= MAX_TRAINING_LENGTH):
         return False
-    if pair.shape[0] > 1 and pair.shape[1] % 16:
+    if pair.shape[0] > 1 and pair.shape[1] % 8:
         return False
     return _serves_inference_one(module, _one_chunk(module, pair, True), bidirectional=False)
 
