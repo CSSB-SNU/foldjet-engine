@@ -53,6 +53,9 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`Pairformer`](#pairformer) | `pytorch`, `anthropic`, `cuda`, `triton` | The Pairformer stack: `config.n_block` `PairformerBlock` in sequence. |
 | [`PairformerBlock`](#pairformerblock) | `pytorch`, `anthropic`, `cuda`, `triton` | One Pairformer block: triangle multiplication outgoing / incoming (or one bidirectional update), triangle attention starting / ending, the pair transition; with `config.d_single` the single track after it. |
 | [`PairformerConfig`](#pairformerconfig) | — | Pairformer hyper-parameters (AF3 defaults). |
+| [`BackboneFrameUpdate`](#backboneframeupdate) | `pytorch`, `cuda` | Genie 3 frame update (6-col Linear, quaternion, frame composition) in one kernel. |
+| [`PairGeometry`](#pairgeometry) | `pytorch`, `cuda` | Genie 3 pair-input geometry: frames, pair quaternion, distance bins. |
+| [`ReducedPairAttention`](#reducedpairattention) | `pytorch`, `cuda` | Genie 3 latent reduced IPA with pair bias and pair read-out in one kernel. |
 | [`PairPrologueCast`](#pairprologuecast) | `pytorch`, `cuda` | `pair_prologue_cast` as a module (no parameters): `forward(chain, left, right, want_cast=True)` -> `(new, cast)`. |
 | [`ParallelResidual`](#parallelresidual) | `pytorch`, `cuda`, `triton` | `parallel_residual` as a module (no parameters): `forward(x, y0, y1=None, y2=None, y3=None)` -> `x + sum_i (y_i - x)` over the given branches. `d` (the channel width) and `branches` (the branch count) shape the measurement inputs only. |
 | [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass. |
@@ -1363,6 +1366,41 @@ PairformerConfig(d_pair: int = 128, d_hidden_tri_multi: int = 128, d_hidden_tri_
 ```
 
 Pairformer hyper-parameters (AF3 defaults).
+
+## BackboneFrameUpdate
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+BackboneFrameUpdate(d_single: int = 384, *, backend: str = 'pytorch')
+forward(s, w, bias, rots, trans)
+```
+
+Genie 3's structure-layer frame update in one warp-per-token kernel: the 6-column Linear of `s`, the unit quaternion `(1, b, c, d)/sqrt(1+b^2+c^2+d^2)` and the composition with the
+frames `(rots, trans)` -> `(rots', trans')`. Inference only.
+
+## PairGeometry
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+PairGeometry(lo: float = 0.0, hi: float = 32.0, n_bins: int = 65, *, backend: str = 'pytorch')
+forward(xl, frame_c, frame_l, frame_r, tmask)
+```
+
+Frenet frames of a noisy C-alpha trace, their quaternions (w >= 0), the pair quaternion `conj(q_j) q_i` and the distance bins -> `(rots, trans, bins, quat)`. Inference only.
+
+## ReducedPairAttention
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+ReducedPairAttention(n_head: int = 12, c_hidden: int = 16, c_pair: int = 128, *, backend: str = 'pytorch')
+forward(q, kv, z, w, bias, mask)
+```
+
+Genie 3's latent reduced IPA (queries/keys/values of the single stream, pair bias `z.w + bias`, softmax, value and pair read-out) in one kernel; `q`/`kv` may be slices of one merged
+projection. Output `[B, N, 1728]` = `[o (192) | o_pair (1536)]`. Inference only.
 
 ## PairPrologueCast
 

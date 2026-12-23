@@ -86,3 +86,48 @@ def ipa_fused(single, pair, mask, rotations, translations, module) -> torch.Tens
         module.n_head, float(module.scalar_weight), float(module.logit_scale), float(module.point_weight),
         *((module.to_q_scalar.bias, module.to_k_scalar.bias, module.to_v_scalar.bias) if module.scalar_bias else ()),
     )
+
+
+def linear_splitk(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, parts: int) -> torch.Tensor:
+    """``x @ weight.T + bias`` for fp32 ``x`` ``[M, K]`` as ``parts`` batched GEMMs over K / parts, summed: cuBLAS' one-GEMM tiling of a long-K, 384-column product fills 84 of the
+    H100's 132 SMs, the batch fills them (a long K only: ``K >= 1500``). The sum differs from the one GEMM's in the order of its terms."""
+    m, k = x.shape
+    n = weight.shape[0]
+    if parts == 1 or k % parts:
+        return torch.nn.functional.linear(x, weight, bias)
+    out = torch.bmm(x.view(m, parts, k // parts).transpose(0, 1), weight.view(n, parts, k // parts).permute(1, 2, 0)).sum(0)
+    out += bias
+    return out
+
+
+def _glue_cache(module) -> tuple:
+    """The six projections' weights concatenated and the three scalar biases, rebuilt when a parameter changes (inference: the concatenation is a constant)."""
+    params = (
+        module.to_q_scalar.weight, module.to_k_scalar.weight, module.to_v_scalar.weight, module.to_q_point.weight, module.to_k_point.weight, module.to_v_point.weight,
+        *((module.to_q_scalar.bias, module.to_k_scalar.bias, module.to_v_scalar.bias) if module.scalar_bias else ()),
+    )
+    key = tuple((p.data_ptr(), p._version) for p in params)  # noqa: SLF001
+    cached = getattr(module, "_glue_cache_entry", None)
+    if cached is None or cached[0] != key:
+        wcat = torch.cat([p.detach() for p in params[:6]], 0)
+        bcat = torch.cat([p.detach() for p in params[6:]]) if module.scalar_bias else None
+        cached = (key, wcat, bcat)
+        module._glue_cache_entry = cached  # noqa: SLF001
+    return cached
+
+
+def ipa_fused_inference(single, pair, mask, rotations, translations, module, out_parts: int = 1) -> torch.Tensor:
+    """:func:`ipa_fused`'s forward without autograd, for a module whose parameters are constants (``module.inference_glue``): the concatenated projection weights and biases are built once,
+    and the output projection runs as ``out_parts`` batched GEMMs over K (:func:`linear_splitk`). Same kernels, same results up to the order of the output projection's sums."""
+    ext = fused_ext()
+    _, wcat, bcat = _glue_cache(module)
+    single, pair, rot, trans = single.contiguous(), pair.contiguous(), rotations.contiguous(), translations.contiguous()
+    proj = torch.matmul(single, wcat.t())
+    if bcat is not None:
+        proj[..., : bcat.shape[0]] += bcat
+    feats, _qf, _kf, _vf, _attn, _rpg = ext.forward(
+        proj, module.to_q_point.bias, module.to_k_point.bias, module.to_v_point.bias, pair, module.to_bias.weight, module.to_bias.bias, mask.contiguous(), module.trainable_point_weights,
+        rot, trans, module.n_head, float(module.scalar_weight), float(module.logit_scale), float(module.point_weight), False,
+    )
+    b, n = single.shape[:2]
+    return linear_splitk(feats.reshape(b * n, -1), module.to_out.weight, module.to_out.bias, out_parts).view(b, n, -1)

@@ -106,6 +106,10 @@ class InvariantPointAttention(BackendModule, MasterWeights):
     #: torch read-out of the first release (kept for comparison, and for the widths the fused kernels do not take).
     fused: ClassVar[bool] = True
 
+    #: ``None`` (the default): the autograd Function. A positive int: the constant-parameter inference path of ``kernels/ipa/cuda/fused.py`` (cached projection weights, the output projection as that many
+    #: batched GEMMs over K); set by the model that wants it (Genie 3's structure module), so the judged cases keep the old route.
+    inference_glue: int | None = None
+
     def __init__(
         self,
         d_single: int = 384,
@@ -329,6 +333,10 @@ class InvariantPointAttention(BackendModule, MasterWeights):
 
     def _forward_cuda(self, single, pair, mask, rotations, translations):
         if self.fused and self._fused_unsupported(single, pair, rotations, translations) is None:
+            if self.inference_glue is not None and not torch.is_grad_enabled():
+                from foldjet_engine.kernels.ipa.cuda.fused import ipa_fused_inference
+
+                return ipa_fused_inference(single, pair, mask, rotations, translations, self, self.inference_glue)
             from foldjet_engine.kernels.ipa.cuda.fused import ipa_fused
 
             return ipa_fused(single, pair, mask, rotations, translations, self)

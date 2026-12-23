@@ -109,23 +109,29 @@ def kernel(kind, D, cfg, emit_xn=True, normalize=True, hidden=None, bias=False):
 
 
 class Front:
-    def __init__(self, x, w, mask, g, b, cfg, emit_xn=True, normalize=True, saved=None, hidden=None, bias=None):
-        """x [rows, n, D]: one sample (rows = n) or B samples stacked b-major (rows = B n; planes [2 hidden, B n, n], a token mask
+    def __init__(self, x, w, mask, g, b, cfg, emit_xn=True, normalize=True, saved=None, hidden=None, bias=None, plane=None):
+        """``plane`` (R, Lp): x is the UNPADDED pair [L, L, D] and the plane is the row-padded [R, Lp] one (R >= L rows of Lp key tokens): the pair
+        map has the real extents (TMA zero-fills the padded tokens and rows), the planes / xn / pair mask are the padded ones.
+
+        x [rows, n, D]: one sample (rows = n) or B samples stacked b-major (rows = B n; planes [2 hidden, B n, n], a token mask
         [B n] or a pair mask [B n, n]).
 
         ``bias`` (AlphaFold 2): ``(gate, projection)`` fp32 [2 hidden] constants per plane channel, which the biased instantiation
         adds to the accumulators before ``sigmoid(g) p m``; None = the bias-free kernel."""
         rows, n = x.shape[0], x.shape[1]
+        xrows, xn_len = rows, n
+        if plane is not None:
+            rows, n = plane
         D = x.shape[-1]
         hidden = 2 * D if hidden is None else hidden
         self.ab = saved[0] if saved else torch.empty((2 * hidden, rows, n), device=x.device, dtype=x.dtype)
-        self.xn = saved[2] if saved else torch.empty_like(x) if emit_xn else x.new_empty((0,))
+        self.xn = saved[2] if saved else (torch.empty_like(x) if plane is None else x.new_empty((rows, n, D))) if emit_xn else x.new_empty((0,))
         bi, bj, slots, sk, mb = cfg
         self.k, self.smem, self.path = kernel("k1", D, tuple(cfg), emit_xn, normalize, hidden, bias is not None)
         self.cfg = cfg
         U = T._launch_module()
         tm = lambda t, box, dims, strides: U.tensor_map(t, box, dims=dims, strides_bytes=strides, swizzle="128B", l2="128B")
-        mz = tm(x, [64, bj, bi], [D, n, rows], [D * 2, n * D * 2])
+        mz = tm(x, [64, bj, bi], [D, xn_len, xrows], [D * 2, xn_len * D * 2])
         mw = tm(w, [64, 64], [D, 4 * hidden], [D * 2])
         ma = tm(self.ab, [64, 1, 32], [n, rows, 2 * hidden], [n * 2, rows * n * 2])
         tj = (n + bj - 1) // bj
