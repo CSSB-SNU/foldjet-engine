@@ -976,6 +976,8 @@ ROWPAD_TRAINING = True
 #: The row-padded form reads and writes the UNPADDED pair (``kernels/trimul_inproj/cuda/h100_b200style_unpad``: masked-tail K1 / K3 and
 #: gate / LN_in backward rows; no pad / cut copies, bit-identical outputs). False: the four pad / cut copies around the padded kernels.
 ROWPAD_UNPADDED = True
+#: An unmasked unpadded row-padded call shares one token mask (and its pair-mask planes) per (L, Lp) instead of building them per call.
+FROZEN_FORMS_KEEP = True
 
 
 def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
@@ -1004,8 +1006,13 @@ def update_rowpadded(module, pair, mask, lp: int) -> torch.Tensor:
 
     length = pair.shape[1]
     if ROWPAD_UNPADDED:
-        keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
-        keep[:, :length] = True if mask is None else mask
+        if mask is None and FROZEN_FORMS_KEEP:
+            from foldjet_engine.kernels.trimul_inproj.cuda.h100_b200style import keep_mask
+
+            keep = keep_mask(pair.device, length, lp)
+        else:
+            keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
+            keep[:, :length] = True if mask is None else mask
         out = _b200style_update(module, pair.contiguous(), keep, None, False, unpad=True)
         return _native_caller_output(out, pair, *module.parameters(), force=True)
     rows = length + length % 2

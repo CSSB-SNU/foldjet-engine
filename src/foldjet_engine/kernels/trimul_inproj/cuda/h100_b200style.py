@@ -86,6 +86,53 @@ UNPAD = 16
 GATE_FUSED = True
 #: The row-padded unpadded training form (ef2inv trunk) runs without the unit dropout scale: K3 and the gate backward skip their per-element ds loads (same products)
 UNPAD_NODS = os.environ.get("FJ_TM_UNPAD_NODS", "1") != "0"
+#: Frozen-weight caches of the unpadded row-padded training form (no parameter requires grad: a design run): the bf16 casts, the LN_out / LN_in
+#: fold, and the packed [w1; wg] operand of the backward are made once per parameter version (``_capture.param_forms``) instead of per call;
+#: the pair-mask planes of an unmasked call are built once per (L, Lp); the contraction's pad strips are not zeroed (the pad tokens are dead:
+#: every kernel but the contraction is token-wise, the contraction reads the real [R, R] block, and no weight gradient sums over tokens).
+#: False: per call, zero strips (the previous behaviour).
+FROZEN_FORMS = os.environ.get("FJ_TM_FROZEN_FORMS", "1") != "0"
+#: set by the training op around its forward / backward kernels while the frozen-form caches apply (one op at a time)
+_FROZEN = [False]
+_KEEP = {}   # (device, L, Lp) -> keep mask of an unmasked row-padded call; _PM: (keep.data_ptr(), R) -> its [R, Lp] bf16 pair mask
+_PM = {}
+
+
+def keep_mask(device, length, lp):
+    """The token mask of an unmasked row-padded call (True on the first ``length`` keys), shared across calls (the pointer keys ``_PM``)."""
+    key = (device, length, lp)
+    keep = _KEEP.get(key)
+    if keep is None:
+        keep = torch.zeros(1, lp, dtype=torch.bool, device=device)
+        keep[:, :length] = True
+        if not torch.cuda.is_current_stream_capturing():   # a capture's private pool may be freed under the cache
+            _KEEP[key] = keep
+    return keep
+
+
+def _frozen_wcat(wl, wlg, wr, wrg, wg):
+    """[[4 h + d], d] the K1 weight stream (``pack_into_cuda``'s order) then wg, once per parameter version (frozen weights)."""
+    from foldjet_engine.kernels import _capture
+
+    def build():
+        w1 = wl.new_empty((4 * wl.shape[0], wl.shape[1]))
+        pack_into_cuda(w1, wl, wlg, wr, wrg)
+        return torch.cat((w1, wg))
+
+    return _capture.param_forms(("trimul_unpad_wcat",), (wl, wlg, wr, wrg, wg), build)
+
+
+def _pair_mask(tok, brows):
+    """[R, Lp] bf16 pair mask of the token mask (rows = its first R); cached for the shared unmasked masks."""
+    ptr = tok.data_ptr()
+    if any(k.data_ptr() == ptr for k in _KEEP.values()):
+        pm = _PM.get((ptr, brows))
+        if pm is None:
+            pm = (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous()
+            if not torch.cuda.is_current_stream_capturing():
+                _PM[(ptr, brows)] = pm
+        return pm
+    return (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous()
 
 
 def regen_pg(x, tri, wpf, wgf, vec, xs, plan, n):
@@ -777,7 +824,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     if rect:   # row-padded planes: the contraction on the real [R, R] blocks, the pad strip zero
                         from ._h100_bmm_rect import contract as rect_contract
 
-                        tri = rect_contract(ab, h, direction)
+                        tri = rect_contract(ab, h, direction, zero_pad=not (unpad and _FROZEN[0]))
                     else:
                         tri = _contract(ab, _per_direction(h, direction), direction)
         elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
@@ -809,7 +856,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         # + y): at D384 L3968 (FoldJet 5I28 OpenDDE n=16, the structural-token refiner) that is 45 GiB instead of 56 GiB
         planes = ab if save else None
         del ab
-        if not save and ds is None:
+        if (not save and ds is None) or (unpad and _FROZEN[0]):
             wpf, wgf, vec = _folded(wp, go, bo, wg, gi, bi)
         else:
             wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
@@ -1068,10 +1115,10 @@ def backward(
         if rect:
             from ._h100_bmm_rect import contract_bwd as rect_contract_bwd
 
-            dpl = rect_contract_bwd(ab, dt, h, direction)
+            dpl = rect_contract_bwd(ab, dt, h, direction, zero_pad=not (unpad and _FROZEN[0]))
         else:
             dpl = _contract_bwd(ab, dt, _per_direction(h, direction), direction)
-        wcat = RW.pack_cat(wl, wlg, wr, wrg, wg) if rows else None
+        wcat = RW.pack_cat(wl, wlg, wr, wrg, wg) if rows else _frozen_wcat(wl, wlg, wr, wrg, wg) if unpad and _FROZEN[0] else None
         if wcat is not None:
             w1 = wcat[: 2 * p]
         else:
@@ -1079,7 +1126,7 @@ def backward(
             pack_into_cuda(w1, wl, wlg, wr, wrg)
         if rect:   # [R, Lp] pair mask of the token mask over the Lp key tokens (rows are its first R)
             tok = mask.view(-1).to(torch.bool)
-            pm = (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous()
+            pm = _pair_mask(tok, brows)
         else:
             pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
         if d == 512:
@@ -1143,12 +1190,23 @@ class _Training(torch.autograd.Function):
     def forward(ctx, direction, mask, ds, *leaves):
         ctx.direction = direction
         ctx.master_mask = sum(1 << i for i, w in enumerate(leaves[1:]) if w.dtype == torch.float32)
+        frozen = FROZEN_FORMS and bool(direction & UNPAD) and not any(w.requires_grad for w in leaves[1:])
+        if frozen:
+            from foldjet_engine.kernels import _capture
+
+            cast = _capture.param_forms(("trimul_unpad_cast",), leaves[1:7], lambda: cast_training_weights(leaves[1:7]))
+        else:
+            cast = cast_training_weights(leaves[1:7])
         kernel_leaves = [
             leaves[0],
-            *cast_training_weights(leaves[1:7]),
+            *cast,
             *leaves[7:],
         ]
-        y, *saved = forward(kernel_leaves, mask, ds, direction)
+        _FROZEN[0] = frozen
+        try:
+            y, *saved = forward(kernel_leaves, mask, ds, direction)
+        finally:
+            _FROZEN[0] = False
         ctx.save_for_backward(mask, ds, *kernel_leaves, *saved)
         ctx.params = leaves[1:]
         return y
@@ -1163,7 +1221,9 @@ class _Training(torch.autograd.Function):
 
         frozen = h100_single.FROZEN_BWD and not any(ctx.needs_input_grad[4:])  # a design run: only the pair descends, no weight gradient is made
         into, into_mask, add_mask = ([], 0, 0) if frozen else grad_slots(weights, ctx.master_mask)
-        grads = backward(
+        _FROZEN[0] = FROZEN_FORMS and frozen and bool(ctx.direction & UNPAD)
+        try:
+          grads = backward(
             list(vals[2:13]),
             vals[0],
             vals[1],
@@ -1175,7 +1235,9 @@ class _Training(torch.autograd.Function):
             into_mask,
             add_mask,
             not frozen,
-        )
+          )
+        finally:
+            _FROZEN[0] = False
         if frozen:
             return (None, None, None, grads[0], *([None] * 10))
         # the leaf gradients: written / added into the parameters' .grad by the gradient kernel where they take it (_grad_into)

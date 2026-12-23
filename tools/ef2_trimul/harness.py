@@ -84,23 +84,51 @@ def main():
             d = a.double() - r
             print(f"ACC {nm} rms {float(d.pow(2).mean().sqrt()):.4e} max {float(d.abs().max()):.4e} scale {float(r.pow(2).mean().sqrt()):.4e}")
         return
-    # time: CUDA graph of K iterations
+    if MODE == "bit":   # REF=save|cmp: y / dx of the current arm against the saved ones (bit-identical check)
+        y, dx = step(m, pair, cot, keep, lp)
+        path = os.path.expanduser(f"~/kw-e3tm/ref_L{L}_{int(OUTGOING)}.pt")
+        if os.environ.get("REF") == "save":
+            torch.save((y.cpu(), dx.cpu()), path)
+        else:
+            ry, rdx = torch.load(path)
+            print(f"BIT L={L} y_equal {torch.equal(ry, y.cpu())} dx_equal {torch.equal(rdx, dx.cpu())}")
+        return
+    # time: CUDA graphs of K iterations, one per ARM (env ARMS="name:flag=0,flag=1;name2:..."; flags set on h100_b200style / trimul_h100
+    # at capture time), replayed alternately in this process
+    from foldjet_engine.capture import static_weights
+    from foldjet_engine.kernels.integrations import trimul_h100 as TH
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as HB
+
+    arms = [a for a in os.environ.get("ARMS", "default:").split(";") if a]
     K = 20
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        for _ in range(K):
+    graphs = {}
+    for arm in arms:
+        name, _, flags = arm.partition(":")
+        for fl in filter(None, flags.split(",")):
+            k, v = fl.split("=")
+            tgt = TH if hasattr(TH, k) else HB
+            setattr(tgt, k, bool(int(v)))
+        for _ in range(3):
             step(m, pair, cot, keep, lp)
-    ts = []
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with static_weights(), torch.cuda.graph(g):
+            for _ in range(K):
+                step(m, pair, cot, keep, lp)
+        graphs[name] = g
+    ts = {n: [] for n in graphs}
     for _ in range(int(os.environ.get("REPS", "12"))):
-        torch.cuda.synchronize()
-        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        e0.record()
-        g.replay()
-        e1.record()
-        torch.cuda.synchronize()
-        ts.append(e0.elapsed_time(e1) / K * 1e3)
-    ts = ts[2:]
-    print(f"TIME L={L} {statistics.median(ts):.1f} us/iter (fwd+bwd) min {min(ts):.1f} max {max(ts):.1f}")
+        for n, g in graphs.items():
+            torch.cuda.synchronize()
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record()
+            g.replay()
+            e1.record()
+            torch.cuda.synchronize()
+            ts[n].append(e0.elapsed_time(e1) / K * 1e3)
+    for n, v in ts.items():
+        v = v[2:]
+        print(f"TIME L={L} arm={n} {statistics.median(v):.1f} us/iter (fwd+bwd) min {min(v):.1f} max {max(v):.1f}")
 
 
 main()

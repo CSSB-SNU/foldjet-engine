@@ -59,11 +59,11 @@ def _block(planes, rows):
     return planes[:, :, :rows]
 
 
-def contract(planes, d, direction):
+def contract(planes, d, direction, zero_pad=True):
     """Outgoing t = a b^T, incoming t = a^T b on planes [2 d, R, Lp] (a = planes[:d], b = planes[d:]) -> t [d, R, Lp], pad strip zero."""
     rows, lp = planes.shape[1], planes.shape[2]
     t = planes.new_empty((d, rows, lp))
-    if rows < lp:
+    if rows < lp and zero_pad:
         t[:, :, rows:].zero_()
     a, b = _block(planes[:d], rows), _block(planes[d:], rows)
     if direction == 1:
@@ -73,11 +73,11 @@ def contract(planes, d, direction):
     return t
 
 
-def contract_bwd(planes, dt, d, direction):
+def contract_bwd(planes, dt, d, direction, zero_pad=True):
     """The plane gradient [2 d, R, Lp] (pad strip zero) of ``contract``: outgoing da = dt b, db = dt^T a; incoming da = b dt^T, db = a dt."""
     rows, lp = planes.shape[1], planes.shape[2]
     dpl = planes.new_empty((2 * d, rows, lp))
-    if rows < lp:
+    if rows < lp and zero_pad:
         dpl[:, :, rows:].zero_()
     a, b, dtb = _block(planes[:d], rows), _block(planes[d:], rows), _block(dt, rows)
     if direction == 1:
