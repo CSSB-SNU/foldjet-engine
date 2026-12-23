@@ -114,6 +114,13 @@ def _rfd4_h100():
     yield _call(M._unit)
     yield _call(U._kernel, d, h, cfg, mc, uring, ("-DTMN_K1_FOLD64=1", f"-DTMN_K1_START_OFFSET={off}", "-DTMN_K1_SKIP=1"), 1, 2)
     yield _call(S.pipelined_kernel, d, h, S.PIPELINED[(d, h)], False, ("-DK3OV_SKIP=1", "-DK3OV_FOLD=1"))
+    # the tail-packed row-padded inference form (RFD4: h100_b200style.TAIL, default on; FJE_TRIMUL_TAILPACK[_K1]=0 opts out): K1 and K3, plain and wave-balanced
+    from . import h100_b200style as BS, h100_b200style_direct
+
+    k1cfg = BS._config(d, n=272, direct=True, h=h)
+    for bal in (False, True):
+        yield _call(h100_b200style_direct._kernel, d, h, k1cfg, bal=bal, tail=True)
+        yield _call(S.output_kernel, d, h, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()), bal=bal, tail=True)
 
 
 def _h100(cells):
