@@ -872,3 +872,33 @@ def signature(root: torch.nn.Module, *tensors: torch.Tensor | None) -> tuple:
     equal for a graph captured on one set of static inputs to serve another item through ``refresh_static_inputs``. Host metadata only (no
     device read, no parameter walk: a changed weight is caught by the refresh itself, which raises :class:`StaleStaticInputs`)."""
     return (id(root), tuple(None if t is None else (tuple(t.shape), t.stride(), t.dtype, t.device) for t in tensors))
+
+
+# ------------------------------------------------------------------------------------------- a form of an activation, shared inside one capture
+#: (capture id, tag, (storage serial, offset, shape, stride, dtype, version) of each source) -> the form. Only ever filled inside a capture.
+_SHARED: dict = weight_cache("capture.shared_forms")
+_SHARED_SCAN: list = [None]
+
+
+def shared_form(tag, sources, build):
+    """``build()`` -- a small form of some ACTIVATIONS (a padded token mask, a pair-mask plane) -- made once per capture for the same sources
+    and handed to every later call of the capture, so a model that hands one mask to its N blocks runs the building kernels once, not N times.
+
+    The sources are named by storage (``tensor_serial``), offset, shape, stride, dtype and ``_version``: two views of one mask match, a
+    freed storage's address reused by another tensor does not, and an in-place edit of a source misses. Inside a capture only (the form is
+    built by the graph and re-made by every replay, so a replay with a changed source is still right); eager calls and unknown captures
+    just build. Entries of other captures are dropped when the capture changes; the form made inside a capture lives in its private pool."""
+    cid = _graph_capture_id()
+    if not cid or torch.compiler.is_compiling():
+        return build()
+    if _SHARED_SCAN[0] != cid:
+        _SHARED.clear()
+        _SHARED_SCAN[0] = cid
+    try:
+        key = (cid, tag, tuple((tensor_serial(t), t.storage_offset(), tuple(t.shape), t.stride(), t.dtype, t._version) for t in sources))
+    except RuntimeError:
+        return build()
+    hit = _SHARED.get(key)
+    if hit is None:
+        hit = _SHARED[key] = (build(), tuple(sources))   # (the sources are held: their storage keeps its serial and address while the entry lives)
+    return hit[0]

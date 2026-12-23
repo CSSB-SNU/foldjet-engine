@@ -46,3 +46,6 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   `ROWPAD_D128_ROWS = 8` / `ROWPAD_D128_MAX_FILL = 0.9`: the one-direction D128 training block at a length L off the 64 grid runs as the plane
   `[1, R, Lp, 128]` through `update_padded` (dropout 0 only) instead of the Lp x Lp square. Details and measurements in
   `kernels.trimul_inproj.cuda.h100_single.md`.
+## SHARED_KEEP (`FJ_TM_SHARED_KEEP`)
+
+- (2026-12-23, g1ef2): the padded token mask of ``update_rowpadded`` for a (1, L) bool mask is built once per capture and (L, Lp) through ``shared_form`` instead of once per TriMul module (96 modules per ef2inv step); about 6 tiny kernels per module fewer. Outputs bit-identical; ef2inv step (same process, alternating) see `kernels.transition.cuda.fused_wide_sm90a.md` for the combined number.
