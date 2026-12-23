@@ -98,6 +98,7 @@ class Plan:
         residual=True,
         frozen=False,
         plane=None,
+        nofill=False,
     ):
         """``plane`` (R, Lp), the COPY-FREE row-padded form (``trimul_h100.update_rowpadded_d128``): x, dy and every pair-shaped result (y, dx) are the UNPADDED
         [1, L, L, 128] tensors; K1 / save-K3 / B1 / B7 read and write them through maps over the real extents (padded tokens and rows zero-filled on
@@ -120,6 +121,7 @@ class Plan:
         # Row-padded plane (x [1, R, Lp, 128], R < Lp: `trimul_h100.update_rowpadded_d128`): R pair rows of Lp key tokens, planes [c, R, Lp], pair
         # mask [R, Lp], dropout scale [Lp, 128]; the contractions run on the real R x R block (`_h100_bmm_rect`), the key strip stays zero.
         self.plane = plane
+        self.nofill = nofill
         if plane is not None:
             self.rows = rows = plane[0]
             self.n = n = plane[1]
@@ -185,7 +187,8 @@ class Plan:
 
         r = self.rows
         a, b = rect._block(self.ab[:128], r), rect._block(self.ab[128:], r)
-        self.tri[:, :, r:].zero_()
+        if not self.nofill:
+            self.tri[:, :, r:].zero_()
         if self.outgoing:
             rect._gemm(a, b.transpose(1, 2), rect._block(self.tri, r))
         else:
@@ -196,8 +199,9 @@ class Plan:
         from . import _h100_bmm_rect as rect
 
         r = self.rows
-        dl[:, :, r:].zero_()
-        dr[:, :, r:].zero_()
+        if not self.frozen:  # a frozen (design) backward: the strip is read and dropped per element, never reduced
+            dl[:, :, r:].zero_()
+            dr[:, :, r:].zero_()
         a, b, dtb = rect._block(self.ab[:128], r), rect._block(self.ab[128:], r), rect._block(dt, r)
         if self.outgoing:
             rect._gemm(dtb, b, rect._block(dl, r))
@@ -446,7 +450,7 @@ def single_trimul(outgoing, *args):
 # ------------------------------------------------------------------------------- copy-free row-padded plane (unpadded pair, ``plane`` = mask.shape)
 # ``single_trimul_unpad``: x [1, L, L, 128] is the REAL pair; the pair mask [R, Lp] (token-flat, bf16) names the plane the kernels tile
 # (R rows rounded up to 8, Lp the next multiple of 64). y, dx and the incoming cotangent are unpadded too: no pad copy, no cut copy.
-def _forward_unpad_fake(leaves, mask, ds, outgoing):
+def _forward_unpad_fake(leaves, mask, ds, outgoing, nofill=False):
     x = leaves[0]
     rows, n = mask.shape
     return [
@@ -459,12 +463,17 @@ def _forward_unpad_fake(leaves, mask, ds, outgoing):
 
 
 @opaque(fake=_forward_unpad_fake, name="trimul_h100_single_stream_train_fwd_unpad")
-def forward_unpad(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool) -> list[torch.Tensor]:
-    """``forward`` on the unpadded pair through the row-padded plane the pair mask [R, Lp] names: [y (unpadded), planes, contraction, x_n [1, R, Lp, 128], packed W1]."""
+def forward_unpad(
+    leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool, nofill: bool = False
+) -> list[torch.Tensor]:
+    """``forward`` on the unpadded pair through the row-padded plane the pair mask [R, Lp] names: [y (unpadded), planes, contraction, x_n [1, R, Lp, 128], packed W1].
+
+    ``nofill``: a design run (only the pair descends): the contraction's key strip past the real R x R block is left unwritten (no zero fill kernel);
+    only the strip elements, which every kernel reads and drops per element (no reduction crosses them without a weight gradient), see it."""
     x = leaves[0]
     with torch.cuda.device(x.device), T.preserved_d128_context(T.d128_training(x, outgoing)):
         T._launch_module()._make_context_current(x.device.index)
-        plan = Plan(*leaves, mask, ds, x, outgoing=outgoing, plane=tuple(mask.shape))
+        plan = Plan(*leaves, mask, ds, x, outgoing=outgoing, plane=tuple(mask.shape), nofill=nofill)
         y = plan.forward()
         return [y, plan.ab, plan.tri, plan.xn.reshape(1, *plan.xn.shape), plan.w1]
 
@@ -525,7 +534,7 @@ class _TrainingUnpad(torch.autograd.Function):
         if ctx.master and not ctx.native:
             torch._foreach_copy_(weights, leaves[1:7])
         leaves = [leaves[0], *weights, *leaves[7:]]
-        y, *saved = forward_unpad(leaves, args[11], args[12], outgoing)
+        y, *saved = forward_unpad(leaves, args[11], args[12], outgoing, FROZEN_BWD and not any(ctx.needs_input_grad[2:12]))
         ctx.outgoing = outgoing
         ctx.saved_count = len(saved)
         ctx.save_for_backward(*args, *saved, *weights)
