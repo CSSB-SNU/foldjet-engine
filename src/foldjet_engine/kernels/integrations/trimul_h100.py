@@ -1002,6 +1002,67 @@ def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -
     return lp if _b200style_serves(module, view, rect=True) and _hidden_ok(module, pair) else None
 
 
+#: Row-padded training of the one-direction D128 native path (``update_rowpadded_d128``): a pair of L rows (L not a multiple of 64: a caller's tight
+#: extent) runs as the plane [1, L, Lp, 128] (L rows of Lp key tokens, Lp the next multiple of 64) -- L x Lp tokens through K1 / save-K3 / B1 / B7 and a
+#: contraction over the real L x L block -- where the square padding runs Lp x Lp (``update_padded``). False: the square padding.
+ROWPAD_D128 = os.environ.get("FJE_TRIMUL_ROWPAD_D128", "0") == "1"   # measurement switch; the shared tight-extent callers set the flag
+#: The plane is used from this many rows below the square padding: at L / Lp above it the two extra copies (pad and cut) cost what the rows save.
+ROWPAD_D128_MAX_FILL = 0.9
+#: The plane's row count is the real rows rounded up to this.
+ROWPAD_D128_ROWS = 8
+
+
+def rowpad_d128_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
+    """The padded key length of the D128 row-padded form for this call, else ``None`` (the square padding serves it, or nothing does).
+    One sample, one direction, d_pair = d_hidden = 128 bf16, L not a multiple of 64, the native contract at Lp."""
+    if not ROWPAD_D128 or bidirectional or not hasattr(module, "outgoing") or getattr(module, "d_hidden", 0) != 128:
+        return None
+    if pair.ndim != 4 or pair.shape[0] != 1 or pair.shape[1] != pair.shape[2] or pair.shape[-1] != 128 or pair.dtype != torch.bfloat16:
+        return None
+    length = pair.shape[1]
+    lp = training_pad(length, training_granule(module, pair))
+    if lp == length or length < 16 or -(-length // ROWPAD_D128_ROWS) * ROWPAD_D128_ROWS > ROWPAD_D128_MAX_FILL * lp or training_granule(module, pair) != 64:
+        return None
+    return lp if serves_single(module, _PaddedShape(pair, lp)) else None
+
+
+def update_rowpadded_d128(module, pair, mask, lp: int) -> torch.Tensor:
+    """``update`` of the D128 one-direction block on the key-axis-padded plane ``[1, L, Lp, 128]``: the padded key tokens masked out of
+    every contraction (the exactness argument of ``update_padded``), the plane cut back to ``[1, L, L, 128]``. Dropout 0 only."""
+    import torch.nn.functional as F
+
+    from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import single_trimul
+
+    length = pair.shape[1]
+    rows = -(-length // ROWPAD_D128_ROWS) * ROWPAD_D128_ROWS  # whole 8-row groups: the plane contractions need aligned dimensions (an odd R runs cuBLAS's align-1 kernels)
+    x = F.pad(pair, (0, 0, 0, lp - length, 0, rows - length)).contiguous()
+    keep = torch.zeros(1, lp, dtype=torch.bool, device=pair.device)
+    keep[:, :length] = True if mask is None else mask
+    pair_mask = (keep[:, :rows, None] & keep[:, None, :]).reshape(rows, lp).to(torch.bfloat16)
+    weights = (
+        module.to_left.weight,
+        module.to_left_gate.weight,
+        module.to_right.weight,
+        module.to_right_gate.weight,
+        module.to_gate.weight,
+        module.to_out.weight,
+    )
+    out = single_trimul(
+        module.outgoing,
+        x,
+        *(w if w.dtype in (torch.bfloat16, torch.float32) else w.to(pair.dtype).contiguous() for w in weights),
+        module.ln_pair.weight,
+        module.ln_pair.bias,
+        module.ln_out.weight,
+        module.ln_out.bias,
+        pair_mask,
+        pair.new_ones((lp, 128)),
+    )
+    out = out[:, :length, :length].contiguous()
+    return _native_caller_output(out, pair, *module.parameters(), force=True)
+
+
 def update_rowpadded(module, pair, mask, lp: int) -> torch.Tensor:
     """``update`` on the key-axis-padded plane ``[1, R, Lp, D]``: the padded key tokens (and the one padded row of an odd length)
     masked out of every contraction, and cut off the result. Exact for the real block for ``update_padded``'s reasons; the work is R x Lp
@@ -1041,6 +1102,8 @@ def update_padded(module, pair, mask, dropscale, lp: int, *, bidirectional: bool
     """
     if dropscale is None and rowpad_training_serves(module, pair, bidirectional=bidirectional) == lp:
         return update_rowpadded(module, pair, mask, lp)
+    if dropscale is None and rowpad_d128_serves(module, pair, bidirectional=bidirectional) == lp:
+        return update_rowpadded_d128(module, pair, mask, lp)
     import torch.nn.functional as F
 
     length = pair.shape[1]
