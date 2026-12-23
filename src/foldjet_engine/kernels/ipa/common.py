@@ -21,7 +21,24 @@ The backward is the same identity read the other way. With ``dl`` the gradient o
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
+
+
+@contextlib.contextmanager
+def _ieee_products(on: bool):
+    """fp32 ``bmm`` products as IEEE fp32 (no TF32 rounding) for the block when ``on``, whatever the caller's ``allow_tf32`` (restored after).
+    The point-weight gradient is a difference of three sums of near-equal size (``bilinear + qn + kn`` below: the identity of the module docstring
+    read backwards), so TF32-rounded ``dl @ k`` products leave it 5x further from the float64 value than PyTorch's own direct form (L 215, 12 heads:
+    4.8e-3 against 9.0e-4)."""
+    old = torch.backends.cuda.matmul.allow_tf32
+    if on and old:
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old
 
 
 def pack_features(scalar: torch.Tensor, point: torch.Tensor) -> torch.Tensor:
@@ -35,7 +52,7 @@ class _IPAAttention(torch.autograd.Function):
     forward and softmax-backward kernels. Differentiable in ``q_scalar``, ``k_scalar``, ``q_point``, ``k_point``, ``bias`` and ``w``."""
 
     @staticmethod
-    def forward(ctx, q_scalar, k_scalar, q_point, k_point, bias, mask_f, w, scalar_weight, logit_scale, fwd, bwd):
+    def forward(ctx, q_scalar, k_scalar, q_point, k_point, bias, mask_f, w, scalar_weight, logit_scale, fwd, bwd, exact_bwd=False):
         qf = pack_features(q_scalar, q_point)
         kf = pack_features(k_scalar, k_point)
         attn = fwd(qf, kf, bias, mask_f, w, q_scalar.shape[-1], float(scalar_weight), float(logit_scale))
@@ -43,6 +60,7 @@ class _IPAAttention(torch.autograd.Function):
         ctx.shapes = (q_scalar.shape[-1], q_point.shape[-1])
         ctx.consts = (float(scalar_weight), float(logit_scale))
         ctx.bwd = bwd
+        ctx.exact_bwd = bool(exact_bwd)
         ctx.needs = (q_scalar.requires_grad, k_scalar.requires_grad, q_point.requires_grad, k_point.requires_grad,
                      bias.requires_grad, w.requires_grad)
         return attn
@@ -59,8 +77,9 @@ class _IPAAttention(torch.autograd.Function):
         dlh = dl.permute(0, 3, 1, 2).reshape(b * n_head, length, length)
         qf2 = qf.reshape(b * n_head, length, c + j)
         kf2 = kf.reshape(b * n_head, length, c + j)
-        dq = torch.bmm(dlh, kf2).view(b, n_head, length, c + j)          # sum_k dl * k_feature
-        dk = torch.bmm(dlh.transpose(1, 2), qf2).view(b, n_head, length, c + j)  # sum_q dl * q_feature
+        with _ieee_products(ctx.exact_bwd):
+            dq = torch.bmm(dlh, kf2).view(b, n_head, length, c + j)          # sum_k dl * k_feature
+            dk = torch.bmm(dlh.transpose(1, 2), qf2).view(b, n_head, length, c + j)  # sum_q dl * q_feature
         s_q = dlh.sum(2).view(b, n_head, length)                          # [B, H, Q]
         s_k = dlh.sum(1).view(b, n_head, length)                          # [B, H, K]
 
@@ -82,12 +101,13 @@ class _IPAAttention(torch.autograd.Function):
                 d_k_scalar.contiguous() if d_k_scalar is not None else None,
                 d_q_point.contiguous() if d_q_point is not None else None,
                 d_k_point.contiguous() if d_k_point is not None else None,
-                d_bias, None, d_w, None, None, None, None)
+                d_bias, None, d_w, None, None, None, None, None)
 
 
-def ipa_attention(q_scalar, k_scalar, q_point, k_point, bias, mask, w, scalar_weight, logit_scale, *, fwd, bwd):
+def ipa_attention(q_scalar, k_scalar, q_point, k_point, bias, mask, w, scalar_weight, logit_scale, *, fwd, bwd, exact_bwd=False):
     """``attn`` ``[B, Q, K, H]`` through ``fwd`` / ``bwd`` (a backend's kernel pair). ``mask`` is a bool ``[B, L]``, True = a real
-    token; it is data (no gradient) and is handed to the kernel as AF2's own float factor."""
+    token; it is data (no gradient) and is handed to the kernel as AF2's own float factor. ``exact_bwd``: the backward's two contractions run as IEEE
+    fp32 products (see :func:`_ieee_products`); the default keeps the caller's TF32 setting."""
     return _IPAAttention.apply(
-        q_scalar, k_scalar, q_point, k_point, bias, mask.to(torch.float32), w, scalar_weight, logit_scale, fwd, bwd
+        q_scalar, k_scalar, q_point, k_point, bias, mask.to(torch.float32), w, scalar_weight, logit_scale, fwd, bwd, exact_bwd
     )

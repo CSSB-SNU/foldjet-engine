@@ -86,6 +86,23 @@ def nwarp(kind: str, tf32: bool) -> int:
     return _NWARP.get((kind, tf32), NWARP)
 
 
+@functools.lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def post_warps(M: int, tf32: bool, device_index: int) -> int:
+    """Warps per CTA of the forward post kernel for ``M`` rows: the two-warpgroup build (``_NWARP``) only where it makes fewer waves of CTAs than
+    the one-warpgroup build (two CTAs per SM either way; a step's 27 k atoms: 420 four-warp CTAs = 2 waves, 210 eight-warp CTAs = 1). Below that
+    (a few thousand atoms, one partial wave of four-warp CTAs) the eight-warp CTAs only halve the CTA count: 8-11 % slower at 1024 - 2048 atoms.
+    The two-warpgroup build takes whole 128-row tiles."""
+    big = _NWARP.get(("post", tf32), NWARP)
+    if big == NWARP or M % (big * 16):
+        return NWARP
+    wave = 2 * _sm_count(device_index)
+    return big if -(-(M // (big * 16)) // wave) < -(-(M // (NWARP * 16)) // wave) else NWARP
+
+
 _KERNELS = {
     "finalize": ("finalize90", "finalize90"),
     "pack": ("pack90", "pack90"),
@@ -146,7 +163,7 @@ def _defs_for(kind: str, options: tuple) -> tuple:
     return tuple(f"-D{o}=1" for o in sorted(options) if base in _OPTION_KERNELS[o])
 
 
-def kernel_cubin(kind: str, tf32: bool, options: tuple = ()) -> str:
+def kernel_cubin(kind: str, tf32: bool, options: tuple = (), nw: int | None = None) -> str:
     """The cubin of kernel ``kind`` (``"<kind>_g"``: the grouped-sample launch, same code, larger dynamic shared memory) under the model
     ``options`` (build defines; none: the AF3 / Protenix block)."""
     base = kind.removesuffix("_g")
@@ -154,17 +171,17 @@ def kernel_cubin(kind: str, tf32: bool, options: tuple = ()) -> str:
     stem, _, *rest = _KERNELS[base]
     alias = ("-DGRP_ALIAS=1",) if (base == "tr_bwd" and not tf32) else ()
     defs = (*(rest[0] if rest else ()), *_defs_for(kind, options), *alias)
-    return cubin(stem, tf32, nwarp(build, tf32), _MINB.get((build, tf32), 1), defs)
+    return cubin(stem, tf32, nw or nwarp(build, tf32), _MINB.get((build, tf32), 1), defs)
 
 
 @functools.lru_cache(maxsize=None)
-def kernel(kind: str, tf32: bool, device_index: int, options: tuple = ()):
+def kernel(kind: str, tf32: bool, device_index: int, options: tuple = (), nw: int | None = None):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
     func = _KERNELS[kind.removesuffix("_g")][1]
     with torch.cuda.device(device_index):
         return driver.Kernel(
-            kernel_cubin(kind, tf32, options),
+            kernel_cubin(kind, tf32, options, nw),
             func,
             _smem(kind.replace("_one", ""), tf32, options),
             pdl=True,
@@ -502,8 +519,8 @@ def post_fwd(
     out = new()
     copy = torch.empty(M, DS, device=a.device, dtype=torch.bfloat16) if (out16 and "SF32" in options) else None
     u, a2, x2, t = (new(), new(), new(), new()) if save else (None,) * 4
-    nwq = nwarp("post", tf32)
-    kernel("post", tf32, _dev(a), options)(
+    nwq = post_warps(M, tf32, _dev(a))
+    kernel("post", tf32, _dev(a), options, nwq)(
         (M // (nwq * 16), 1, 1),
         (nwq * 32, 1, 1),
         a,
