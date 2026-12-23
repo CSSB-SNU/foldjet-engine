@@ -96,8 +96,12 @@ class Plan:
         bias=None,
         residual=True,
         frozen=False,
+        plane=None,
     ):
-        """``frozen``: no parameter requires grad (a design run descends the input only): the backward runs the *_nowg members of B1 and B7
+        """``plane`` (R, Lp), the COPY-FREE row-padded form (``trimul_h100.update_rowpadded_d128``): x, dy and every pair-shaped result (y, dx) are the UNPADDED
+        [1, L, L, 128] tensors; K1 / save-K3 / B1 / B7 read and write them through maps over the real extents (padded tokens and rows zero-filled on
+        load, dropped on store: ``_unpad`` kernel members) and the planes, xn, pair mask and token tiling are the row-padded [R, Lp] ones.
+        ``frozen``: no parameter requires grad (a design run descends the input only): the backward runs the *_nowg members of B1 and B7
         (no weight, LayerNorm-affine or bias gradient is made) and gives dx alone.
         ``bias`` (AlphaFold 2): the six raw bias parameters ``(b_left, b_left_gate, b_right, b_right_gate, b_gate, b_out)``; the
         biased K1, save-K3, B1 and B7 members then run, and the backward also returns the six bias gradients."""
@@ -114,15 +118,17 @@ class Plan:
         # dropout scale [B n, 128] and the planes [c, B n, n] carry one block per sample, the contractions batch over c x B.
         # Row-padded plane (x [1, R, Lp, 128], R < Lp: `trimul_h100.update_rowpadded_d128`): R pair rows of Lp key tokens, planes [c, R, Lp], pair
         # mask [R, Lp], dropout scale [Lp, 128]; the contractions run on the real R x R block (`_h100_bmm_rect`), the key strip stays zero.
-        self.rect = x.shape[1] != n
-        self.rows = rows = x.shape[0] * x.shape[1]
-        if (
-            x.shape[1:] != (x.shape[1], n, 128)
-            or n % 64
-            or n < 128
-            or x.dtype != torch.bfloat16
-            or (self.rect and (x.shape[0] != 1 or x.shape[1] > n or self.bias is not None))
-        ):
+        self.plane = plane
+        if plane is not None:
+            self.rows = rows = plane[0]
+            self.n = n = plane[1]
+            self.rect = True
+            bad = x.shape != (1, x.shape[1], x.shape[1], 128) or x.shape[1] > rows or rows > n or self.bias is not None
+        else:
+            self.rect = x.shape[1] != n
+            self.rows = rows = x.shape[0] * x.shape[1]
+            bad = x.shape[1:] != (x.shape[1], n, 128) or (self.rect and (x.shape[0] != 1 or x.shape[1] > n or self.bias is not None))
+        if bad or n % 64 or n < 128 or x.dtype != torch.bfloat16:
             raise ValueError("single H100 training requires BF16 D128 and a supported multiple of 64 (at least 128)")
         self.config = selection(n)
         self.weights = (wl, wlg, wr, wrg)
@@ -143,6 +149,7 @@ class Plan:
                 tuple(self.config["k1"]),
                 hidden=128,
                 bias=None if self.bias is None else (self.bias[0], self.bias[1]),
+                plane=plane,
             )
             self.ab = self.front.ab
             self.xn = self.front.xn
@@ -159,6 +166,7 @@ class Plan:
                 cfg=tuple(self.config["k3"]),
                 bias=None if self.bias is None else (self.bias[2], self.bias[3]),
                 residual=residual,
+                plane=plane,
             )
         else:
             self.ab = saved[0]
@@ -235,6 +243,7 @@ class Plan:
             master=self.master,
             bias=None if self.bias is None else (self.bias[2], self.bias[3]),
             frozen=self.frozen,
+            plane=self.plane,
         )
         if self.bias is None:
             dg, dwg, dt, dgo, dbo, dwp = self.back.backward()
@@ -284,6 +293,7 @@ class Plan:
             bias=None if self.bias is None else self.bias[4],
             nores=not self.residual,   # residual=False: the caller owns the residual, so dx drops the identity term
             frozen=self.frozen,
+            plane=self.plane,
         )
         res = self.front_back()
         if self.frozen:  # dx alone
@@ -430,6 +440,118 @@ class _Training(torch.autograd.Function):
 
 def single_trimul(outgoing, *args):
     return _Training.apply(outgoing, *args)
+
+
+# ------------------------------------------------------------------------------- copy-free row-padded plane (unpadded pair, ``plane`` = mask.shape)
+# ``single_trimul_unpad``: x [1, L, L, 128] is the REAL pair; the pair mask [R, Lp] (token-flat, bf16) names the plane the kernels tile
+# (R rows rounded up to 8, Lp the next multiple of 64). y, dx and the incoming cotangent are unpadded too: no pad copy, no cut copy.
+def _forward_unpad_fake(leaves, mask, ds, outgoing):
+    x = leaves[0]
+    rows, n = mask.shape
+    return [
+        torch.empty_like(x),
+        x.new_empty((256, rows, n)),
+        x.new_empty((128, rows, n)),
+        x.new_empty((1, rows, n, 128)),
+        x.new_empty((512, 128)),
+    ]
+
+
+@opaque(fake=_forward_unpad_fake, name="trimul_h100_single_stream_train_fwd_unpad")
+def forward_unpad(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool) -> list[torch.Tensor]:
+    """``forward`` on the unpadded pair through the row-padded plane the pair mask [R, Lp] names: [y (unpadded), planes, contraction, x_n [1, R, Lp, 128], packed W1]."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(T.d128_training(x, outgoing)):
+        T._launch_module()._make_context_current(x.device.index)
+        plan = Plan(*leaves, mask, ds, x, outgoing=outgoing, plane=tuple(mask.shape))
+        y = plan.forward()
+        return [y, plan.ab, plan.tri, plan.xn.reshape(1, *plan.xn.shape), plan.w1]
+
+
+@opaque(fake=_backward_fake, name="trimul_h100_single_stream_train_bwd_unpad")
+def backward_unpad(
+    leaves: list[torch.Tensor],
+    mask: torch.Tensor,
+    ds: torch.Tensor,
+    saved: list[torch.Tensor],
+    dy: torch.Tensor,
+    outgoing: bool,
+    master: bool = False,
+    native: bool = False,
+) -> list[torch.Tensor]:
+    """``backward`` of ``forward_unpad`` (dy and dx unpadded)."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(native):
+        T._launch_module()._make_context_current(x.device.index)
+        saved = [saved[0], saved[1], saved[2][0], saved[3]]
+        plan = Plan(*leaves, mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, master=master, plane=tuple(mask.shape))
+        return list(plan.backward())
+
+
+@opaque(fake=_backward_frozen_fake, name="trimul_h100_single_stream_train_bwd_frozen_unpad")
+def backward_frozen_unpad(
+    leaves: list[torch.Tensor],
+    mask: torch.Tensor,
+    ds: torch.Tensor,
+    saved: list[torch.Tensor],
+    dy: torch.Tensor,
+    outgoing: bool,
+    native: bool = False,
+) -> list[torch.Tensor]:
+    """``backward_frozen`` of ``forward_unpad``: dx alone, unpadded."""
+    x = leaves[0]
+    with torch.cuda.device(x.device), T.preserved_d128_context(native):
+        T._launch_module()._make_context_current(x.device.index)
+        saved = [saved[0], saved[1], saved[2][0], saved[3]]
+        plan = Plan(*leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, frozen=True, plane=tuple(mask.shape))
+        return [plan.backward()[0]]
+
+
+class _TrainingUnpad(torch.autograd.Function):
+    """``_Training`` on the unpadded pair (``forward_unpad`` / ``backward_unpad``)."""
+
+    @staticmethod
+    def forward(ctx, outgoing, *args):
+        leaves = list(args[:11])
+        ctx.master = any(w.dtype == torch.float32 for w in leaves[1:7])
+        ctx.native = T.d128_training(leaves[0], outgoing)
+        if ctx.native:
+            from ._h100_pack import cast_training_weights
+
+            weights = cast_training_weights(leaves[1:7])
+        else:
+            weights = [torch.empty_like(w, dtype=leaves[0].dtype) for w in leaves[1:7]] if ctx.master else leaves[1:7]
+        if ctx.master and not ctx.native:
+            torch._foreach_copy_(weights, leaves[1:7])
+        leaves = [leaves[0], *weights, *leaves[7:]]
+        y, *saved = forward_unpad(leaves, args[11], args[12], outgoing)
+        ctx.outgoing = outgoing
+        ctx.saved_count = len(saved)
+        ctx.save_for_backward(*args, *saved, *weights)
+        return y
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        v = ctx.saved_tensors
+        leaves = [v[0], *v[-6:], *v[7:11]]
+        if FROZEN_BWD and not any(ctx.needs_input_grad[2:12]):  # a design run: only the pair descends
+            (dx,) = backward_frozen_unpad(leaves, v[11], v[12], list(v[13 : 13 + ctx.saved_count]), dy, ctx.outgoing, ctx.native)
+            return (None, dx, *([None] * 10), None, None)
+        grads = backward_unpad(leaves, v[11], v[12], list(v[13 : 13 + ctx.saved_count]), dy, ctx.outgoing, ctx.master, ctx.native)
+        grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
+        if ctx.native:
+            from ._h100_pack import native_training_grads
+
+            grads = native_training_grads(grads, list(v[:11]))
+        else:
+            grads = [g.to(t.dtype) for g, t in zip(grads, v[:11], strict=True)]
+        return (None, *grads, None, None)
+
+
+def single_trimul_unpad(outgoing, *args):
+    """``single_trimul`` on the UNPADDED pair [1, L, L, 128] with the row-padded plane's pair mask [R, Lp] and dropout scale [Lp, 128]."""
+    return _TrainingUnpad.apply(outgoing, *args)
 
 
 # ------------------------------------------------------------------------------------------- AlphaFold 2 (the six bias parameters)

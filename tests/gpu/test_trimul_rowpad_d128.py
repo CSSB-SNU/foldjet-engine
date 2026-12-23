@@ -26,9 +26,10 @@ def _stats(a, ref):
     return float(d.pow(2).mean().sqrt()), float(d.abs().max())
 
 
-def _run(module, pair, cot, keep, rowpad, frozen=False):
-    old = trimul_h100.ROWPAD_D128
+def _run(module, pair, cot, keep, rowpad, frozen=False, unpad=True):
+    old, old_unpad = trimul_h100.ROWPAD_D128, trimul_h100.ROWPAD_D128_UNPAD
     trimul_h100.ROWPAD_D128 = rowpad
+    trimul_h100.ROWPAD_D128_UNPAD = unpad
     try:
         x = pair.clone().requires_grad_(True)
         with torch.no_grad():
@@ -37,6 +38,7 @@ def _run(module, pair, cot, keep, rowpad, frozen=False):
         y.backward(cot)
     finally:
         trimul_h100.ROWPAD_D128 = old
+        trimul_h100.ROWPAD_D128_UNPAD = old_unpad
     grads = {n: p.grad.detach().clone() for n, p in module.named_parameters() if p.grad is not None}
     for p in module.parameters():
         p.grad = None
@@ -64,6 +66,9 @@ def test_rowpadded_d128_matches_float64_and_the_square_padding(length, partial_m
         cot = torch.randn_like(pair) * 0.1
         lp, y1, dx1, g1 = _run(module, pair, cot, keep, True)
         lp0, y0, dx0, g0 = _run(module, pair, cot, keep, False)
+        _, yp, dxp, gp = _run(module, pair, cot, keep, True, unpad=False)  # the padded-plane form (two copies): the copy-free form must equal it
+        print(f"   copy-free vs padded plane: y equal {bool(torch.equal(y1, yp))} dx equal {bool(torch.equal(dx1, dxp))} grads equal {all(torch.equal(g1[k], gp[k]) for k in g1)}")
+        assert torch.equal(y1, yp) and torch.equal(dx1, dxp)
         assert lp == -(-length // 64) * 64 and lp0 is None
         ref = TriangleMultiplication(128, d_hidden=128, outgoing=outgoing, p_drop=0.0, backend="pytorch").cuda().double()
         with torch.no_grad():
@@ -100,6 +105,9 @@ def test_default_route_is_the_square_padding_and_multiples_of_64_are_untouched()
     try:
         assert trimul_h100.rowpad_d128_serves(module, pair, bidirectional=False) == 192
         assert trimul_h100.rowpad_d128_serves(module, pair[:, :192, :192].new_zeros(1, 192, 192, 128), bidirectional=False) is None
-        assert trimul_h100.rowpad_d128_serves(module, pair.new_zeros(1, 188, 188, 128), bidirectional=False) is None  # 188 > 0.9 * 192
+        assert trimul_h100.rowpad_d128_serves(module, pair.new_zeros(1, 188, 188, 128), bidirectional=False) == 192  # copy-free: no fill limit
+        trimul_h100.ROWPAD_D128_UNPAD = False
+        assert trimul_h100.rowpad_d128_serves(module, pair.new_zeros(1, 188, 188, 128), bidirectional=False) is None  # padded plane: 188 > 0.9 * 192
     finally:
         trimul_h100.ROWPAD_D128 = False
+        trimul_h100.ROWPAD_D128_UNPAD = True

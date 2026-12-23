@@ -11,7 +11,7 @@ SMEM_BIAS = SMEM + 1024
 
 
 @T.device_cache
-def build(debug=False, master=False, extra=()):
+def build(debug=False, master=False, extra=(), unpad=False):
     flags = [
         "-std=c++17",
         "-O3",
@@ -27,8 +27,8 @@ def build(debug=False, master=False, extra=()):
         "-I" + str(T.SOURCES / "common"),
         "-I" + str(T.SOURCES / "common_b7"),
     ]
-    path = T.compile(T.SOURCES / "single_output/kernel.cu", flags)
-    u = T.load_unit(str(path), "single_output")
+    path = T.compile(T.SOURCES / ("single_output/kernel_unpad.cu" if unpad else "single_output/kernel.cu"), flags)  # unpad: dy through the 3-D map over the unpadded cotangent
+    u = T.load_unit(str(path), "single_output_unpad" if unpad else "single_output")
     # the _c1 members are AlphaFold 2's: the gating-linear / output-projection constants on the recomputed preactivations and the two
     # column sums their gradients are (``PART_BIAS`` = a longer per-CTA partial, so the reduction has its own member too)
     ks = {
@@ -43,7 +43,7 @@ def build(debug=False, master=False, extra=()):
 
 
 @T.device_cache
-def build_nowg():
+def build_nowg(unpad=False):
     """The frozen-weights B1 (``single_output/kernel_nowg.cu``: no dW / dgamma / dbeta partials, no reduction kernel): the cubin of the
     two backward members (plain and AlphaFold 2), the smem opt-in done."""
     flags = [
@@ -60,8 +60,8 @@ def build_nowg():
         "-I" + str(T.SOURCES / "common"),
         "-I" + str(T.SOURCES / "common_b7"),
     ]
-    path = T.compile(T.SOURCES / "single_output/kernel_nowg.cu", flags)
-    u = T.load_unit(str(path), "single_output_nowg")
+    path = T.compile(T.SOURCES / ("single_output/kernel_nowg_unpad.cu" if unpad else "single_output/kernel_nowg.cu"), flags)
+    u = T.load_unit(str(path), "single_output_nowg_unpad" if unpad else "single_output_nowg")
     ks = {"b1": u.kernel("single_b1_nowg"), "b1_c1": u.kernel("single_b1_c1_nowg")}
     ks["b1"].set_max_dynamic_smem(SMEM)
     ks["b1_c1"].set_max_dynamic_smem(SMEM_BIAS)
@@ -75,17 +75,21 @@ PARTIAL, PARTIAL_BIAS = 33024, 33280
 
 class Plan:
     def __init__(
-        self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False, bias=None, residual=True, frozen=False
+        self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False, bias=None, residual=True, frozen=False, plane=None
     ):
+        """``plane`` (R, Lp): x and dy are the UNPADDED [1, L, L, 128] pair and cotangent (``kernel_unpad.cu``: dy through a 3-D map, padded tokens zero-filled); xn / tri are the row-padded [R, Lp] planes."""
         """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants; the kernel adds them to the recomputed
         preactivations and reduces their gradients' column sums into ``dbias_og`` / ``dbias_o``."""
         self.frozen = frozen  # no parameter wants a gradient: the backward is kernel_nowg.cu's (only dG and dT come out)
-        self.ks, self.path = build_nowg() if frozen else build(debug, master)
+        self.unpad = plane is not None
+        self.ks, self.path = build_nowg(True) if frozen and self.unpad else build_nowg() if frozen else build(debug, master, (), True) if self.unpad else build(debug, master)
         self.count = count
         self.bias = bias
         self.residual = residual
         n = x.shape[2]  # the key axis (row-padded plane [1, R, Lp, 128]: Lp)
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the kernels read row s n + j of ds [B n, 128])
+        if plane is not None:  # x is the unpadded pair: the plane tokens are R Lp
+            n, m = plane[1], plane[0] * plane[1]
         self.y = torch.empty_like(x)
         self.dg = x.new_empty((m, 128))
         self.dt = torch.empty_like(tri)
@@ -105,10 +109,12 @@ class Plan:
             return U.tensor_map(t, box, dims=dims, strides_bytes=[stride], swizzle="128B", l2="128B")
 
         row = lambda t: tm(t, [64, 64], [128, m], 256)
+        # unpadded cotangent: a 3-D map over [L, L, 128] (box 64 tokens of one row), the tile's (key, row) = (token % Lp, token / Lp)
+        dymap = row(dy) if plane is None else U.tensor_map(dy, [64, 64, 1], dims=[128, dy.shape[2], dy.shape[1]], strides_bytes=[256, dy.shape[2] * 256], swizzle="128B", l2="128B")
         maps = [
             row(xn),
             tm(tri, [64, 128], [m, 128], m * 2),
-            row(dy),
+            dymap,
             tm(wp, [64, 64], [128, 128], 256),
             tm(wg, [64, 64], [128, 128], 256),
             row(self.dg),
@@ -202,22 +208,28 @@ def k3_build(cfg=(2, 64, 4, 1), bias=False, residual=True):
 
 
 class Output:
-    def __init__(self, x, tri, wp, wg, gi, bi, go, bo, ds, cfg=(2, 64, 4, 1), bias=None, residual=True):
-        """``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants on the fp32 accumulators."""
+    def __init__(self, x, tri, wp, wg, gi, bi, go, bo, ds, cfg=(2, 64, 4, 1), bias=None, residual=True, plane=None):
+        """``plane`` (R, Lp): x is the UNPADDED pair [1, L, L, 128] and y is made unpadded too: the pair and output maps carry the real extents (TMA zero-fills
+        the pair's padded tokens and rows, and drops their output stores); the planes and the token tiling are the row-padded [R, Lp] ones.
+
+        ``bias`` (AlphaFold 2): ``(gating linear, output projection)`` fp32 [128] constants on the fp32 accumulators."""
         U = T._launch_module()
         n = x.shape[2]  # the key axis (a row-padded plane [1, R, Lp, 128]: R rows of Lp keys)
         rows = x.shape[0] * x.shape[1]  # batched samples: the B samples stacked along the slow token axis (B = 1: rows = n; row-padded: R)
+        xn_len, xrows = n, rows
+        if plane is not None:
+            rows, n = plane
         m = rows * n
         self.k, self.smem = k3_build(cfg, bias is not None, residual)
         self.y = T.take_output(x)
         tm = lambda t, box, dims, strides: U.tensor_map(t, box, dims=dims, strides_bytes=strides, swizzle="128B", l2="128B")
         bi0, bj, _, _ = cfg
         maps = [
-            tm(x, [64, bj, bi0], [128, n, rows], [256, n * 256]),
+            tm(x, [64, bj, bi0], [128, xn_len, xrows], [256, xn_len * 256]),
             tm(tri, [64, 1, 64], [n, rows, 128], [n * 2, m * 2]),
             tm(wg, [64, 32], [128, 128], [256]),
             tm(wp, [64, 32], [128, 128], [256]),
-            tm(self.y, [64, 16, 1], [128, n, rows], [256, n * 256]),
+            tm(self.y, [64, 16, 1], [128, xn_len, xrows], [256, xn_len * 256]),
         ]
         tj = (n + bj - 1) // bj
         tiles = ((rows + bi0 - 1) // bi0) * tj
