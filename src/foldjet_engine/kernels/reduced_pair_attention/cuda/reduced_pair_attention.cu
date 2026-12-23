@@ -24,6 +24,7 @@ constexpr int kWarps = kThreads / 32;
 constexpr int kH = 12;    // heads
 constexpr int kC = 16;    // per-head width of q / k / v
 constexpr int kCz = 128;  // pair channels
+constexpr int kVU = 32;  // keys of v in flight per thread in the value read-out
 constexpr int kMaxSmem = 200 * 1024;
 
 // A CTA takes R consecutive query rows (b, i0 .. i0 + R - 1): the keys' k / v are read once for the R rows.
@@ -35,9 +36,8 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
   extern __shared__ __align__(16) float smem[];
   const int ldn = n | 1;                    // the logit rows' stride (odd: the transposition below is conflict-free)
   float* qs = smem;                         // [R][H][C]
-  float* bt = qs + R * kH * kC;             // [R][n][16]: z . w per key and head (h < 12), later the attention weights per key (3 float4)
-  float* logit = bt + R * n * 16;           // [R][H][ldn]; once the weights are in bt, the partial read-outs of 3a (red, [4][H][Cz])
-  float* red = logit;
+  float* logit = qs + R * kH * kC;          // [R][H][ldn]: z . w per key and head (phase 1a), then the logits, then the attention weights (in place)
+  float* red = logit + ((R * kH * ldn + 3) & ~3);  // [4][H][Cz]: the partial read-outs of 3a
   const int b = blockIdx.y, i0 = blockIdx.x * R;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int64_t brow = (int64_t)b * n;
@@ -52,6 +52,7 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
     for (int k = 0; k < 3; ++k)
 #pragma unroll
       for (int t = 0; t < 4; ++t) wr[k][t] = reinterpret_cast<const float4*>(w + (hg * 3 + k) * kCz)[t * 8 + cg];
+#pragma unroll 3
     for (int j = warp; j < n; j += kWarps) {
       float4 zv[R][4];
 #pragma unroll
@@ -76,7 +77,7 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
           for (int k = 0; k < 3; ++k) p[r][k] += __shfl_xor_sync(0xffffffffu, p[r][k], o);
       if (cg < 3) {
 #pragma unroll
-        for (int r = 0; r < R; ++r) bt[(r * n + j) * 16 + hg * 3 + cg] = cg == 0 ? p[r][0] : (cg == 1 ? p[r][1] : p[r][2]);
+        for (int r = 0; r < R; ++r) logit[(r * kH + hg * 3 + cg) * ldn + j] = cg == 0 ? p[r][0] : (cg == 1 ? p[r][1] : p[r][2]);
       }
     }
   }
@@ -87,6 +88,7 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
     float mi[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) mi[r] = mask[brow + min(i0 + r, n - 1)];
+#pragma unroll 4
     for (int base = 0; base < n * kH * 4; base += kThreads) {
       const int item = base + tid;
       const int c4 = item & 3, jh = item >> 2;  // jh = key * H + head
@@ -108,8 +110,9 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
         const float mj = mrow[j];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-          const float x = dot[r] * sc_qk + sc_b * (bt[(r * n + j) * 16 + h] + bias[h]);
-          logit[(r * kH + h) * ldn + j] = x + inf * (mi[r] * mj - 1.f);
+          float* lp = logit + (r * kH + h) * ldn + j;
+          const float x = dot[r] * sc_qk + sc_b * (*lp + bias[h]);
+          *lp = x + inf * (mi[r] * mj - 1.f);
         }
       }
     }
@@ -134,18 +137,11 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
     for (int j = lane; j < n; j += 32) lg[j] = lg[j] * inv;
   }
   __syncthreads();
-  // the weights per key, the 12 heads contiguous: bt[r][j][h]
-  for (int t = tid; t < R * n * kH; t += kThreads) {
-    const int h = t % kH, rj = t / kH;  // rj = r * n + j
-    const int r = rj / n, j = rj - r * n;
-    bt[rj * 16 + h] = logit[(r * kH + h) * ldn + j];
-  }
-  __syncthreads();
   // ---- phase 3a: the pair read-out of every row; a warp takes every 8th key and all 12 heads, a lane 4 channels; the 8 partial sums are added through shared memory
   for (int r = 0; r < R && !(dbg & 8); ++r) {
     const int i = min(i0 + r, n - 1);
     const float4* __restrict__ zrow = reinterpret_cast<const float4*>(zb + (int64_t)i * n * kCz);
-    const float4* ar = reinterpret_cast<const float4*>(bt + (int64_t)r * n * 16);
+    const float* ar = logit + r * kH * ldn;
     float4 acc[kH];
 #pragma unroll
     for (int h = 0; h < kH; ++h) acc[h] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -159,13 +155,7 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
         if (j < n) {
           float a[kH];
 #pragma unroll
-          for (int g = 0; g < 3; ++g) {
-            const float4 t = ar[j * 4 + g];
-            a[4 * g] = t.x;
-            a[4 * g + 1] = t.y;
-            a[4 * g + 2] = t.z;
-            a[4 * g + 3] = t.w;
-          }
+          for (int h = 0; h < kH; ++h) a[h] = ar[h * ldn + j];
 #pragma unroll
           for (int h = 0; h < kH; ++h) {
             acc[h].x += a[h] * zv[u].x;
@@ -225,21 +215,21 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.f;
     const float* vp = kv + brow * ldkv + kH * kC + tid;
-    const float* ap = bt + tid / kC;
+    const float* ap = logit + (tid / kC) * ldn;
     int j = 0;
-    for (; j + 8 <= n; j += 8) {
-      float vv[8];
+    for (; j + kVU <= n; j += kVU) {
+      float vv[kVU];
 #pragma unroll
-      for (int u = 0; u < 8; ++u) vv[u] = vp[(int64_t)(j + u) * ldkv];
+      for (int u = 0; u < kVU; ++u) vv[u] = vp[(int64_t)(j + u) * ldkv];
 #pragma unroll
       for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int u = 0; u < 8; ++u) acc[r] += ap[(r * n + j + u) * 16] * vv[u];
+        for (int u = 0; u < kVU; ++u) acc[r] += ap[r * kH * ldn + j + u] * vv[u];
     }
     for (; j < n; ++j) {
       const float vv = vp[(int64_t)j * ldkv];
 #pragma unroll
-      for (int r = 0; r < R; ++r) acc[r] += ap[(r * n + j) * 16] * vv;
+      for (int r = 0; r < R; ++r) acc[r] += ap[r * kH * ldn + j] * vv;
     }
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -249,7 +239,7 @@ __global__ void __launch_bounds__(kThreads, 2) fwd_kernel(const float* __restric
 
 size_t smem_bytes(int rows, int64_t n) {
   const int64_t ldn = n | 1;
-  return (size_t)(rows * kH * kC + rows * n * 16 + std::max<int64_t>(rows * kH * ldn, 4 * kH * kCz)) * sizeof(float);
+  return (size_t)(rows * kH * kC + ((rows * kH * ldn + 3) & ~(int64_t)3) + 4 * kH * kCz) * sizeof(float);
 }
 
 template <int R>
@@ -289,13 +279,17 @@ torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch:
   TORCH_CHECK(w.size(0) == kH && w.size(1) == kCz && bias.size(0) == kH && mask.size(0) == B && mask.size(1) == N, "reduced_pair_attention: w / bias / mask shapes");
   const c10::cuda::CUDAGuard guard(z.device());
   auto out = torch::empty({B, N, kH * (kC + kCz)}, z.options());
-  // the most rows a CTA takes while two CTAs fit an SM's shared memory (the keys' k / v are read once for all its rows)
+  // rows a CTA (the keys' k / v are read once for all of them; a row's arithmetic does not depend on the row count: bit-identical results). Two CTAs of <= 110 KiB share an SM; the choice minimises waves x per-CTA cost,
+  // with the measured relative cost of a CTA of 1 / 2 / 4 rows (1 : 1.54 : 2.87): a short grid is one wave of few rows, a long one takes the most rows that fit
   const size_t half = 110 * 1024;
-  int rows = smem_bytes(4, N) <= half ? 4 : (smem_bytes(2, N) <= half ? 2 : 1);
-  // a few samples of a short sequence: 4 rows a CTA leave the card idle (B * N / 4 CTAs on 132 SMs). Fewer CTAs than half the SMs: one row a CTA; fewer than the SMs: two (a row's arithmetic does not depend on the row count: bit-identical results)
-  if (rows == 4) {
-    const int64_t ctas = B * ((N + 3) / 4), sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    rows = ctas * 2 < sms ? 1 : (ctas < sms ? 2 : 4);
+  const int64_t sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  int rows = 1;
+  double best = 1e30;
+  for (int r = 1; r <= 4; r *= 2) {
+    if (r > 1 && smem_bytes(r, N) > half) break;
+    const int64_t ctas = B * ((N + r - 1) / r), slots = 2 * sms;
+    const double cost = (double)((ctas + slots - 1) / slots) * (r == 1 ? 1.0 : (r == 2 ? 1.54 : 2.87));
+    if (cost < best * 0.999) best = cost, rows = r;
   }
   if (rows_req == 1 || rows_req == 2 || (rows_req == 4 && smem_bytes(4, N) <= (size_t)kMaxSmem)) rows = (int)rows_req;  // benchmark override (0 = automatic)
   TORCH_CHECK(smem_bytes(rows, N) <= (size_t)kMaxSmem, "reduced_pair_attention: N = ", N, " too long for the shared logits");

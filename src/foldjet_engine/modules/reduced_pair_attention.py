@@ -52,7 +52,7 @@ def _reason(q: torch.Tensor, kv: torch.Tensor, z: torch.Tensor, w: torch.Tensor,
         return f"z {tuple(z.shape)}: [B, N, N, 128] expected"
     if q.shape[2:] != (12, 16) or kv.shape[2:] != (384,):
         return f"q {tuple(q.shape)} / kv {tuple(kv.shape)}: 12 heads of 16 channels, kv [B, N, 384] expected"
-    if (12 * 16 + 28 * z.shape[1] + 6144) * 4 > 200 * 1024:
+    if (12 * 16 + ((12 * (z.shape[1] | 1) + 3) & ~3) + 6144) * 4 > 200 * 1024:  # the kernel's smem_bytes(1, N)
         return f"N = {z.shape[1]}: the logits of one query row must fit 200 KiB of shared memory"
     return None
 
