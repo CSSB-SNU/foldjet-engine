@@ -7,6 +7,8 @@ its own and joins it where its result is first read (docs/b200/bias-only.md).
 
 Rules of use (the allocator keys its free blocks by stream, so a block freed and reused on ONE stream is ordered by that stream):
 
+* ``on`` launches on a forked stream only while a capture is running (a build closure recorded by a capture and run again eagerly stays on the
+  current stream);
 * ``fork`` orders the side stream after everything launched so far on the current stream;
 * a tensor a side kernel reads or writes stays referenced until ``join`` (a block freed earlier could be handed to a later kernel of the
   current stream that is not ordered after the side kernel);
@@ -34,8 +36,10 @@ def fork(device, caps=((10, 0),)):
 
 
 def on(stream):
-    """The context that launches on ``stream`` (None: the current stream, unchanged)."""
-    return contextlib.nullcontext() if stream is None else torch.cuda.stream(stream)
+    """The context that launches on ``stream`` (None: the current stream, unchanged). Outside a capture it stays on the current stream: a stream is forked
+    only inside a capture, so one met anywhere else belongs to a build closure that a capture recorded and an eager caller runs again (a table
+    refresh, ``kernels._capture.refresh_static_inputs``), and nothing there would join it."""
+    return contextlib.nullcontext() if stream is None or not torch.cuda.is_current_stream_capturing() else torch.cuda.stream(stream)
 
 
 def join(device, stream) -> None:
