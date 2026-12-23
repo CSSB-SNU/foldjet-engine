@@ -113,7 +113,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_ATOMDIT_FP8_B200` | — | B200 | environment | development switch | `src/foldjet_engine/fp8.py:185` |
 | `FOLDJET_ENGINE_ATOMDIT_FP8_B200_MAX_ROWS` | `"10240"` | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/f8.py:62` |
 | `FOLDJET_ENGINE_ATOMDIT_FP8_B200_MIN_ROWS` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/f8.py:59` |
-| `FOLDJET_ENGINE_BIAS_LOGITS` | — | — | environment | [bias_logits.md](bias_logits.md) | `src/foldjet_engine/bias_logits.py:23` |
+| `FOLDJET_ENGINE_BIAS_LOGITS` | — | — | environment | [install.md](install.md) | `src/foldjet_engine/bias_logits.py:23` |
 | `FOLDJET_ENGINE_BIDIR_B200_DYLN_BF16` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:81` |
 | `FOLDJET_ENGINE_BIDIR_B200_LNBWD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:135` |
 | `FOLDJET_ENGINE_BIDIR_B200_LT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:177` |
@@ -123,7 +123,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_BIDIR_SM120_GEMM` | — | RTX 5090 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:329` |
 | `FOLDJET_ENGINE_ESM_A100_HOIST` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm.py:657` |
 | `FOLDJET_ENGINE_ESM_A100_INFER` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm.py:375` |
-| `FOLDJET_ENGINE_FP8` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:24` |
+| `FOLDJET_ENGINE_FP8` | — | — | environment | [install.md](install.md) | `src/foldjet_engine/fp8.py:24` |
 | `FOLDJET_ENGINE_FP8_MODEL` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:7` |
 | `FOLDJET_ENGINE_FP8_TRAIN` | — | — | environment | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:6` |
 | `FOLDJET_ENGINE_FP8_TRAIN_DEBUG` | `""` | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:192` |
