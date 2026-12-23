@@ -59,6 +59,8 @@ BALANCE_SAVE_WIDTHS = (320, 384, 448, 512)
 BALANCE_BWD = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE", "1") != "0"
 #: The frozen unpadded D256 backward K1 (k1wb_d256_dplpipe_unpad) with the wave-balanced schedule where its last wave is partial (bit-identical outputs)
 K1WB_BAL = os.environ.get("FJ_TM_K1WB_BAL", "1") != "0"
+#: ... and with the live keys past the last full 64-key block packed into remainder tiles (R mod 64 in 4 / 8 / 16 / 32; h100_b200style_k1wb_rem; dcat bit-identical)
+K1WB_REM = os.environ.get("FJ_TM_K1WB_REM", "1") != "0"
 #: The frozen unpadded D256 training forward K1 (ring schedule): wave-balanced (K1F_BAL_RING) or dynamically claimed tiles (K1F_DYN); bit-identical planes
 K1F_BAL_RING = os.environ.get("FJ_TM_K1F_BAL", "1") != "0"
 K1F_DYN = os.environ.get("FJ_TM_K1F_DYN", "0") != "0"
@@ -366,7 +368,7 @@ BWD_DTL = {(384, 256)}
 
 
 @T.device_cache
-def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False, clip=False):
+def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False, clip=False, rem=False):
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
     name = "mw_b200style_k1wb" if backward else "mw_b200style_k1"
@@ -414,6 +416,11 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False, clip=F
 
             name += "_bal"
             headers = bal256_headers(headers)
+            if rem:   # packed remainder tiles (h100_b200style_k1wb_rem)
+                from .h100_b200style_k1wb_rem import headers as rem_headers
+
+                name += "_rem"
+                headers = rem_headers(headers)
     body = (
         f'#include "tmn_kernels.cuh"\n'
         f"using C=tmn::K1Cfg<{d},{h},false,{a},{b},{slots},{sk},{schedule}>;\n"
@@ -480,6 +487,14 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     tj = n // b
     tiles = (rows // a) * tj
     bal_s, bal_full = (0, 0)
+    rem = None
+    if bwd and clip and d == 256 and K1WB_REM and plan is None and (d, h) in K1WB_DPLPIPE | {(256, 256)}:   # frozen unpadded: pack the live keys past the last full key block
+        nf, rk = divmod(rows, 64)
+        if nf >= 1 and rk in (4, 8, 16, 32) and rows % a == 0:
+            rpu = 64 // rk
+            main = (rows // a) * nf
+            tj, tiles = nf, main + (-(-rows // rpu) + 1) // 2
+            rem = (main, nf * 64, rk, rpu, rk.bit_length() - 1)
     if bwd and BALANCE_BWD and d in BAL_BWD_WIDTHS and plan is None and (d, h) not in K1WB_DPLPIPE:
         from . import h100_b200style_balance as _B
 
@@ -488,7 +503,7 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
         from . import h100_b200style_balance as _B
 
         bal_s, bal_full = _B.plan(tiles, mb * num_sms(x.device.index), 2 * h // 64)
-    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s), clip=clip)
+    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s) or rem is not None, clip=clip, rem=rem is not None)
     fields = [
         I._map(x, [64, b, a], xdims, xstr),
         I._map(w1, [64, 64], [d, 4 * h], [d * 2]),
@@ -525,8 +540,14 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     fields.append(0 if rows == n else rows)  # K1Params.rows (batched samples; 0 = one sample)
     if plan is not None:  # K1Params stats_t + skip fields (TMN_K1_SKIP builds): stats_t, plan, z1, dcat, xn, ldcat
         fields += [0, plan, None, dcat, xn, dcat.shape[1]]
-    if bal_s:   # K1Params.stats_t, bal_s, bal_full (h100_b200style_balance)
+    if bal_s or rem is not None:   # K1Params.stats_t, bal_s, bal_full (h100_b200style_balance)
         fields += [0, bal_s, bal_full]
+    if rem is not None:   # K1Params.rem_* (h100_b200style_k1wb_rem): first remainder tile, first remainder key, keys, rows per unit, log2 keys; pad; the unit maps
+        rt0, rj0, rk, rpu, rsh = rem
+        fields += [rt0, rj0, rk, rpu, rsh, 0, 0, 0]
+        fields.append(I._map(x, [64, rk, rpu], xdims, xstr))
+        fields.append(T._launch_module().tensor_map(dpl, [rk, rpu, 32], dims=[rows, rows, 2 * h], strides_bytes=[n * 2, m * 2], swizzle="none", l2="128B"))
+        fields.append(I._map(dcat, [64, rk, rpu], [dcat.shape[1], rows, rows], [dcat.shape[1] * 2, n * dcat.shape[1] * 2]))
     kernel.launch(
         (mb * num_sms(x.device.index) if bal_s else min(tiles, mb * num_sms(x.device.index)), 1, 1),
         (128 * (a * b // 64 + 1), 1, 1),

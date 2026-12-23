@@ -1,5 +1,5 @@
 """H100: the wave-balanced schedules of the frozen unpadded D256 training route (``FJ_TM_K1WB_BAL``: backward K1 ``k1wb_d256_dplpipe_unpad_bal``;
-``FJ_TM_K1F_BAL``: the forward ring K1 on the balanced ring schedule) give y and dx bit for bit as the plain tile loops, at lengths whose last
+``FJ_TM_K1F_BAL``: the forward ring K1 on the balanced ring schedule; ``FJ_TM_K1WB_REM``: packed remainder tiles) give y and dx bit for bit as the plain tile loops, at lengths whose last
 wave is partial (R = 200 / 160 / 208 / 224 rows of Lp = 256 keys)."""
 
 import pytest
@@ -20,7 +20,7 @@ def _step(module, pair, cot, keep, lp):
     return y.detach().clone(), x.grad.detach().clone()
 
 
-@pytest.mark.parametrize("length,partial_mask", [(195, False), (160, True), (208, False), (224, True)])
+@pytest.mark.parametrize("length,partial_mask", [(195, False), (160, True), (208, False), (224, True), (176, False)])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_balanced_unpadded_route_is_bit_identical(length, partial_mask, outgoing, monkeypatch):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -43,6 +43,7 @@ def test_balanced_unpadded_route_is_bit_identical(length, partial_mask, outgoing
     for tag, on in (("plain", False), ("balanced", True)):
         monkeypatch.setattr(HB, "K1WB_BAL", on)
         monkeypatch.setattr(HB, "K1F_BAL_RING", on)
+        monkeypatch.setattr(HB, "K1WB_REM", on)
         out[tag] = _step(module, pair, cot, keep, lp)
         out[tag] = _step(module, pair, cot, keep, lp)   # the second call serves the cached forms
     assert torch.equal(out["plain"][0], out["balanced"][0]), "balanced schedule changed y"
