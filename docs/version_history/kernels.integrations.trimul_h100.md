@@ -41,3 +41,8 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   padding, parameter gradients equal up to fp32 accumulation order (`tests/gpu/test_trimul_granule64.py`).
 
 - (2026-12-23, e3tm): ``update_rowpadded`` shares one token mask per (L, Lp) for an unmasked call (``FROZEN_FORMS_KEEP``) and runs R = L rounded up to a multiple of 8 pair rows.
+
+- (2026-12-23, g3pad): `rowpad_d128_serves` / `update_rowpadded_d128` / flag `ROWPAD_D128` (env `FJE_TRIMUL_ROWPAD_D128=1`, default off) /
+  `ROWPAD_D128_ROWS = 8` / `ROWPAD_D128_MAX_FILL = 0.9`: the one-direction D128 training block at a length L off the 64 grid runs as the plane
+  `[1, R, Lp, 128]` through `update_padded` (dropout 0 only) instead of the Lp x Lp square. Details and measurements in
+  `kernels.trimul_inproj.cuda.h100_single.md`.
