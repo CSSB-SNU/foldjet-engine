@@ -156,6 +156,12 @@ def _launch(name, grid, fields):
     _unit().kernel(name).launch(grid, (256, 1, 1), [T._launch_module().Struct(fields)])
 
 
+def _rows(length):
+    from .h100_b200style import unpad_rows
+
+    return unpad_rows(length)
+
+
 def gate_bwd(dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, dgb, n, length, wgrad=True, skip=False):
     """``DriverAux.gate_bwd`` with dy the UNPADDED [L L, D] gradient: dpr / dg / s1 / s2 stay on the padded token rows [m, .] (m = R n)."""
     m, d = dpr.shape
@@ -163,7 +169,7 @@ def gate_bwd(dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, dgb, n, length, wgrad
     s2.zero_()
     blocks = A.GATE_BLOCKS_SMALL if m < 384 * 384 else A.GATE_BLOCKS
     part = torch.empty((blocks * 2 * d,), device=dy.device, dtype=torch.float32)
-    _launch("mw_unpad_gate_256", (blocks, 1, 1), [dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, part, dg.stride(0), m, n, length, length + length % 2, int(skip)])
+    _launch("mw_unpad_gate_256", (blocks, 1, 1), [dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, part, dg.stride(0), m, n, length, _rows(length), int(skip)])
     if wgrad:   # the per-channel sums are the LN_out affine / bias gradients only (no parameter requires grad: not made)
         _launch("mw_unpad_colsum", ((2 * d + 31) // 32, 1, 1), [part, dgb, blocks, 2 * d])
 
@@ -173,7 +179,7 @@ def lnin_bwd(dxn, x, dy, mu, rs, gi, dx, dgb, n, length, wgrad=True, skip=False)
     m, d = dxn.shape
     nb = min((m + 63) // 64, 148 * 4)
     part = torch.empty((nb * 2 * d,), device=x.device, dtype=torch.float32)
-    _launch("mw_unpad_lnin_256", (nb, 1, 1), [dxn, x, dy, mu, rs, gi, dx, part, m, n, length, length + length % 2, int(skip)])
+    _launch("mw_unpad_lnin_256", (nb, 1, 1), [dxn, x, dy, mu, rs, gi, dx, part, m, n, length, _rows(length), int(skip)])
     if wgrad:
         _launch("mw_unpad_colsum", ((2 * d + 31) // 32, 1, 1), [part, dgb, nb, 2 * d])
 
@@ -185,6 +191,6 @@ def lnout_bwd(dor, tri, mu, rs, s1, s2, go, dt, dgb, n, length, wgrad=True, skip
     h, m = tri.shape[0], tri.numel() // tri.shape[0]
     gx = m // 256
     part = torch.empty((gx * 2 * h,), device=tri.device, dtype=torch.float32)
-    _launch("mw_unpad_lnout", (gx, h // 64, 1), [dor, tri, mu, rs, s1, s2, go, dt, part, m, h, n, length + length % 2, int(skip)])
+    _launch("mw_unpad_lnout", (gx, h // 64, 1), [dor, tri, mu, rs, s1, s2, go, dt, part, m, h, n, _rows(length), int(skip)])
     if wgrad:
         _launch("mw_unpad_colsum", ((2 * h + 31) // 32, 1, 1), [part, dgb, gx, 2 * h])

@@ -92,10 +92,23 @@ UNPAD_NODS = os.environ.get("FJ_TM_UNPAD_NODS", "1") != "0"
 #: every kernel but the contraction is token-wise, the contraction reads the real [R, R] block, and no weight gradient sums over tokens).
 #: False: per call, zero strips (the previous behaviour).
 FROZEN_FORMS = os.environ.get("FJ_TM_FROZEN_FORMS", "1") != "0"
+#: The row-padded form runs R = L rounded up to a multiple of 8 pair rows (was: even): the contraction GEMMs on a block whose extent is a multiple of 8
+#: take the Hopper kernels (R = 196: cutlass_80 align-2, 53 us each, against ~30 us at 200); the extra rows are masked pad rows (zero planes), as the odd
+#: row always was. False: even.
+ROWS8 = os.environ.get("FJ_TM_ROWS8", "1") != "0"
+
+
+def unpad_rows(length):
+    """The pair rows R of the row-padded planes of a ``length``-token pair."""
+    return -(-length // 8) * 8 if ROWS8 else length + length % 2
+
+
 #: set by the training op around its forward / backward kernels while the frozen-form caches apply (one op at a time)
 _FROZEN = [False]
 #: With the frozen forms and no weight gradient: gate / LN_in / LN_out backward skip the dead pad tokens (key >= R: outside the contraction block)
 PAD_SKIP = os.environ.get("FJ_TM_PAD_SKIP", "1") != "0"
+#: Same route: the dxn GEMM runs per pair row over the R live key tokens (a strided batch of R GEMMs [R, 1280] x [1280, 256]) instead of the padded Lp tokens
+DXN_LIVE = os.environ.get("FJ_TM_DXN_LIVE", "1") != "0"
 _KEEP = {}   # (device, L, Lp) -> keep mask of an unmasked row-padded call; _PM: (keep.data_ptr(), R) -> its [R, Lp] bf16 pair mask
 _PM = {}
 
@@ -628,7 +641,7 @@ def _forward_fake(leaves, mask, ds, direction):
     """[y, *saved activations]: y like x, the saves as ``_saved`` lays them out."""
     x = leaves[0]
     plan = ([x.new_empty((2 + 3 * x.shape[0] * x.shape[1] // 2,), dtype=torch.int32)] if direction & SKIP else [])   # the skip plan
-    saved = _saved(x, direction & ~(SKIP | REGEN | UNPAD), leaves[6].shape[1], (x.shape[1] + x.shape[1] % 2, mask.numel()) if direction & UNPAD else None)
+    saved = _saved(x, direction & ~(SKIP | REGEN | UNPAD), leaves[6].shape[1], (unpad_rows(x.shape[1]), mask.numel()) if direction & UNPAD else None)
     if direction & REGEN:   # the P / G slots hold the folded weights
         saved[6:8] = [torch.empty_like(leaves[6]), torch.empty_like(leaves[5])]
     return [torch.empty_like(x), *saved, *plan]
@@ -765,7 +778,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
     bsz, n, d = x.shape[0], x.shape[2], x.shape[-1]
     rows = bsz * x.shape[1]
     if unpad:   # x [1, L, L, d] unpadded: the kernels run on the row-padded geometry (R = L rounded up to even rows of Lp = mask.numel() tokens)
-        rows, n = x.shape[1] + x.shape[1] % 2, mask.numel()
+        rows, n = unpad_rows(x.shape[1]), mask.numel()
     m = rows * n
     rect = unpad or x.shape[1] != x.shape[2]
     if rect and not (save and bsz == 1 and d == 256 and direction in (1, 2) and rows % 2 == 0 and n % 128 == 0 and rows <= n and not skip):
@@ -1037,7 +1050,7 @@ def backward(
     n, d, h = x.shape[2], x.shape[-1], wp.shape[1]
     brows = x.shape[0] * x.shape[1]
     if unpad:   # x / dy / dx are the unpadded [1, L, L, d]; the saved tensors are on the row-padded geometry (R rows of Lp tokens)
-        brows, n = x.shape[1] + x.shape[1] % 2, mask.numel()
+        brows, n = unpad_rows(x.shape[1]), mask.numel()
     rect = unpad or x.shape[1] != x.shape[2]   # row-padded planes [1, R, Lp, d] (``_run_forward``): tokens R Lp
     m, p = brows * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
     with T.native_context(x.device):
@@ -1149,7 +1162,13 @@ def backward(
             assert not unpad
             E.ln_apply(x.view(m, d), xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, bi, xn)
         dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True) if wgrad else None
-        dxn = G.mm(dcat, torch.cat((w1, wg)) if wcat is None else wcat, workspace, d, h, n, "dxn", m=m)
+        if unpad and _FROZEN[0] and PAD_SKIP and DXN_LIVE and not wgrad and wcat is not None and brows < n:
+            from ._h100_bmm_rect import _gemm as rect_gemm
+
+            dxn = x.new_empty((m, d))
+            rect_gemm(dcat.view(brows, n, -1)[:, :brows], wcat.expand(brows, -1, -1), dxn.view(brows, n, d)[:, :brows])
+        else:
+            dxn = G.mm(dcat, torch.cat((w1, wg)) if wcat is None else wcat, workspace, d, h, n, "dxn", m=m)
         dx = T.take_input_grad(x)
         if rows:
             RW.lnin_bwd(E, dxn, x.view(m, d), dy2, xs, gi, dx.view(m, d), acc[2 * d : 4 * d], tok, n)
@@ -1272,7 +1291,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False, unpa
         if not (
             x.ndim == 4 and torch.is_grad_enabled() and bsz == 1 and x.shape[-1] == 256 and direction in (1, 2) and x.shape[1] == x.shape[2]
             and ds is None and not skip_masked_rows and out is None and mask.dtype == torch.bool and lp % 128 == 0
-            and x.shape[1] + x.shape[1] % 2 <= lp and x.shape[1] <= lp and x.is_contiguous() and x.dtype == torch.bfloat16
+            and unpad_rows(x.shape[1]) <= lp and x.shape[1] <= lp and x.is_contiguous() and x.dtype == torch.bfloat16
             and torch.cuda.get_device_capability(x.device) == (9, 0)
         ):
             raise ValueError("unpadded row-padded TriMul: one sample, one direction, D256 bf16 training, a bool token mask over Lp keys")

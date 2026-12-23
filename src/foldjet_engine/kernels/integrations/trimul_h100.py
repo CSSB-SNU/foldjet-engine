@@ -980,6 +980,12 @@ ROWPAD_UNPADDED = True
 FROZEN_FORMS_KEEP = True
 
 
+def _unpad_rows(length):
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_b200style import unpad_rows
+
+    return unpad_rows(length)
+
+
 def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
     """The padded key length ``Lp`` of the row-padded training form for this call, else ``None`` (the square padding serves it, or
     nothing does). One sample, one direction, d_pair = d_hidden = 256 bf16, L not a multiple of the granule, the port's contract at Lp."""
@@ -989,7 +995,7 @@ def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -
         return None
     length = pair.shape[1]
     lp = training_pad(length)
-    rows = length + length % 2
+    rows = _unpad_rows(length)
     if lp == length or rows > 0.9 * lp or length < 16:   # (measured: no gain from R x Lp planes past R = 0.9 Lp, L250 +4 % device time)
         return None
     view = _PaddedShape(pair, lp)
@@ -1015,7 +1021,7 @@ def update_rowpadded(module, pair, mask, lp: int) -> torch.Tensor:
             keep[:, :length] = True if mask is None else mask
         out = _b200style_update(module, pair.contiguous(), keep, None, False, unpad=True)
         return _native_caller_output(out, pair, *module.parameters(), force=True)
-    rows = length + length % 2
+    rows = _unpad_rows(length)
     x = F.pad(pair, (0, 0, 0, lp - length, 0, rows - length)).contiguous()
     keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
     keep[:, :length] = True if mask is None else mask
