@@ -628,3 +628,8 @@ backward reuses the forward's weight packs). Module step (TriangleAttention fwd 
 Hints forced on where the slabs do not fit (L = 512 B = 2: 0.90x, L = 768 B = 2: 0.86x) are why the rule exists. Design steps (alternating CUDA-graph A/B, two build orders because the second-built graph of a pair runs 1-3 % slower in this harness):
 Mosaic 255 tokens (bucket 256) 1.012x / 1.044x, BoltzDesign1 1.014x / 1.047x; Mosaic at the 175-token bucket 192 (up64 route, unchanged) 1.000x; ef2inv: no call reaches this kernel (0 launches seen). The key-side kernel and the up64 family are untouched.
 Not kept / measured: running the multiples of 128 on the up64 kernels (L256 1.052x module level but 0.98-0.99x at L384 / L512: its key-side kernel is 13 % slower); the L2 hints on the slab-sum reads (bit 4, `__ldcs`): within noise.
+
+## Opt-in routes (f3tri, 2026-12-23; default OFF, no judged route changes)
+
+- `FJE_TRIATTN_AF2_FUSED_128=1`: AF2 flavour (gate bias, out bias, update-only) at multiples of 128 on the up64 kernels. Module fwd+bwd (CUDA graph, same-process A/B): L256 724 -> 543 us, L384 1622 -> 1215 us (1.33x); frozen 1.12-1.14x. Accuracy vs fp64 no worse than the generic route (L256 y 3.2e-3 vs 3.8e-3 rms). If made default, 26 judged cuda train cases change route: TriangleAttentionAF2 d128 (7 lengths x 2 starting = 14) and TriangleAttentionRF3 d128 4 heads (12).
+- `FJE_TRIATTN_FINE=1`: Boltz / AF2 flavour at L % 16 == 0 and L % 64 != 0 on granule-16 kernels instead of padding to 128 (or 64). Boltz non-frozen: L144 503 -> 245, L160 506 -> 254, L224 548 -> 415 us; frozen L160 431 -> 203 us. Judged lengths (multiples of 64 / 128) never take this route.

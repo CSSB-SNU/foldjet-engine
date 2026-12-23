@@ -141,7 +141,7 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None, update: b
         and module.n_head == 4
         and d_pair == 128
         and d_hidden == 128
-        and _up().odd64(pair.shape[1])
+        and _up().af2_route(pair.shape[1])
     ):  # AlphaFold 2's gate / out-projection biases and the update-only form, at a length off the 128 granule: the masked-tail kernels
         return FUSED
     if (
@@ -371,6 +371,14 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
 
 # training ops: args = [pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, drop, gb, bo, wt]; mask, drop and the variants' gate bias, out
 # bias and second out-projection (gb [H hd], bo [C], wt [C, H hd]) are empty when absent.  ``variant``: the bits of ``_variant``.
+def _tail_route(length: int, variant: int, args) -> bool:
+    """The fused training op runs on the masked-tail kernels (``h100_up64``): a multiple of 64 that is not of 128, or -- opt-in
+    (``FJE_TRIATTN_AF2_FUSED_128=1``, default off: judged AlphaFold 2 / RF3 cases keep the width-generic route) -- the AlphaFold 2 form (gate /
+    out-projection biases, update-only) at a multiple of 128.  ``args``: the op arguments (the biases at 11, 12)."""
+    up = _up()
+    return up.served(length) or (up.AF2_FUSED_128 and length % 128 == 0 and up.ENABLED and up.af2_form(variant & UPDATE, args[11], args[12]))
+
+
 def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
     pair = args[0]
     B, L, _, C = pair.shape
@@ -381,10 +389,10 @@ def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
         return [
             torch.empty_like(pair),
             *(torch.empty(M, 128, **kw) for _ in range(4)),
-            torch.empty(B, 4, L, _up().padded_cols(L) if _up().odd64(L) else L, **kw),
+            torch.empty(B, 4, L, _up().padded_cols(L) if _tail_route(L, variant, args) else L, **kw),
             torch.empty(B, L, L, 4, 32, **kw),
-            torch.empty(B, L, 4, L, **f32),
-            *([torch.empty(512, 128, **kw), torch.empty(128, 128, **kw)] if (_up().SHARE_PACK if _up().odd64(L) else _share()) else []),
+            torch.empty(B, L, 4, -(-L // 64) * 64 if _tail_route(L, variant, args) else L, **f32),   # (the granule-16 kernels pad the rows of lse to 64)
+            *([torch.empty(512, 128, **kw), torch.empty(128, 128, **kw)] if (_up().SHARE_PACK if _tail_route(L, variant, args) else _share()) else []),
         ]
     from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90_generic import core_width
 
@@ -422,7 +430,7 @@ def _fwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        if _up().odd64(pair.shape[1]):  # a multiple of 64, not of 128: the masked-tail kernels, nothing padded
+        if _tail_route(pair.shape[1], variant, args):  # a multiple of 64, not of 128 (or, opt-in, the AF2 form at a multiple of 128): the masked-tail kernels, nothing padded
             fused = _up()
         kw = {}
         if fused is _up():  # the masked-tail kernels take the AlphaFold 2 biases and the update-only form
@@ -483,7 +491,7 @@ def _bwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        if _up().odd64(pair.shape[1]):
+        if _tail_route(pair.shape[1], variant, [None] * 11 + [gb, bo]):
             fused = _up()
         kw = {}
         if fused is _up():
@@ -607,7 +615,7 @@ def _up():
 def _native_train(kind, pair: torch.Tensor) -> bool:
     """A training call at a length that is a multiple of 64 and not of 128 on the fused d_pair-128 path: the masked-tail kernels
     (``h100_up64``), the pair is not padded."""
-    return kind == FUSED and pair.shape[-1] == 128 and _up().odd64(pair.shape[1])
+    return kind == FUSED and pair.shape[-1] == 128 and _up().served(pair.shape[1])
 
 
 # ---------------------------------------------------------------- batched samples and chunking
