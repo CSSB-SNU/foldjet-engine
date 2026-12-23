@@ -114,6 +114,15 @@ def _rfd4_h100():
     yield _call(M._unit)
     yield _call(U._kernel, d, h, cfg, mc, uring, ("-DTMN_K1_FOLD64=1", f"-DTMN_K1_START_OFFSET={off}", "-DTMN_K1_SKIP=1"), 1, 2)
     yield _call(S.pipelined_kernel, d, h, S.PIPELINED[(d, h)], False, ("-DK3OV_SKIP=1", "-DK3OV_FOLD=1"))
+    # the tail-packed row-padded inference form (RFD4: h100_b200style.TAIL, default on; FJE_TRIMUL_TAILPACK[_K1]=0 opts out): K1 and K3, plain and wave-balanced
+    from . import h100_b200style as BS, h100_b200style_direct
+
+    k1cfg = BS._config(d, n=272, direct=True, h=h)
+    for tail in (True, False):   # (the plain row-padded K1 / K3 of the same shape: every length without a packable tail, and the opt-out)
+        for bal in (False, True):
+            yield _call(h100_b200style_direct._kernel, d, h, k1cfg, bal=bal, tail=tail)
+            if tail or not bal:   # (the balanced row-padded K3 exists for the tail-packed schedule only)
+                yield _call(S.output_kernel, d, h, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()), bal=bal, tail=tail)
 
 
 def _h100(cells):
@@ -137,6 +146,7 @@ def _h100(cells):
         h100_b200style_static,
         h100_b200style_tmasave,
         h100_b200style_unpad,
+        h100_b200style_unpad_mlp,
         h100_d64_b200gate,
         h100_inference,
         h100_native,
@@ -272,6 +282,7 @@ def _h100(cells):
                 yield _call(h100_b200style_unpad.k3_save_kernel, d, h, cfg)
                 yield _call(h100_b200style_unpad._unit)
                 yield _call(h100_b200style_unpad._unit_skip)
+                yield _call(h100_b200style_unpad_mlp._unit, h100_b200style_unpad_mlp.CONFIG)   # FJ_TM_MEMBWD
                 for bal in (False, True):   # the key-clipped dplane-pipelined backward K1, plain and wave-balanced (FJ_TM_K1WB_BAL)
                     yield _call(BS._front_kernel, d, h, True, BS._config(d, True), False, False, bal, True)
                 yield _call(BS._front_kernel, d, h, True, BS._config(d, True), False, False, True, True, True)   # + packed remainder tiles (FJ_TM_K1WB_REM)
