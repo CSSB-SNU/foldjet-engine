@@ -93,6 +93,21 @@ def main():
             ry, rdx = torch.load(path)
             print(f"BIT L={L} y_equal {torch.equal(ry, y.cpu())} dx_equal {torch.equal(rdx, dx.cpu())}")
         return
+    if MODE == "eq":   # ARMS: y / dx of every arm against the first arm (bit equality + max abs diff)
+        from foldjet_engine.kernels.integrations import trimul_h100 as TH
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as HB
+
+        outs = {}
+        for arm in [a for a in os.environ.get("ARMS", "default:").split(";") if a]:
+            name, _, flags = arm.partition(":")
+            for fl in filter(None, flags.split(",")):
+                k, v = fl.split("=")
+                setattr(TH if hasattr(TH, k) else HB, k, bool(int(v)))
+            outs[name] = step(m, pair, cot, keep, lp)
+        ref = next(iter(outs.values()))
+        for n, (y, dx) in outs.items():
+            print(f"EQ L={L} arm={n} y_equal {torch.equal(y, ref[0])} dx_equal {torch.equal(dx, ref[1])} dx_maxdiff {float((dx.float() - ref[1].float()).abs().max()):.3e}")
+        return
     # time: CUDA graphs of K iterations, one per ARM (env ARMS="name:flag=0,flag=1;name2:..."; flags set on h100_b200style / trimul_h100
     # at capture time), replayed alternately in this process
     from foldjet_engine.capture import static_weights
