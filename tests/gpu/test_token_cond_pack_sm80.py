@@ -13,6 +13,8 @@ import copy
 import typing
 
 import pytest
+
+from foldjet_engine import _switches as _sw
 import torch
 
 from foldjet_engine.kernels.integrations import token_cond_sm80

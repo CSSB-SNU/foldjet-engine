@@ -426,9 +426,6 @@ USER_ENV: frozenset[str] = frozenset(
     }
 )
 
-_VALUES: dict[str, str] = {}
-
-
 def _known(name: str) -> bool:
     return name in NAMES or name in USER_ENV or name.startswith(PREFIXES)
 
@@ -442,9 +439,12 @@ def _text(value: object) -> str:
 class _Switches(MutableMapping):
     """``os.environ``-shaped view of the switch table (what the former ``os.environ.get("NAME", d)`` reads became)."""
 
+    def __init__(self) -> None:
+        self._v: dict[str, str] = {}
+
     def __getitem__(self, name: str) -> str:
-        if name in _VALUES:
-            return _VALUES[name]
+        if name in self._v:
+            return self._v[name]
         if name in USER_ENV and name in os.environ:
             return os.environ[name]
         raise KeyError(name)
@@ -452,15 +452,15 @@ class _Switches(MutableMapping):
     def __setitem__(self, name: str, value: object) -> None:
         if not _known(name):
             raise KeyError(f"{name!r} is not a switch of foldjet_engine._switches (see NAMES)")
-        _VALUES[name] = _text(value)
+        self._v[name] = _text(value)
 
     def __delitem__(self, name: str) -> None:
-        if name not in _VALUES:
+        if name not in self._v:
             raise KeyError(name)
-        del _VALUES[name]
+        del self._v[name]
 
     def __iter__(self) -> Iterator[str]:
-        seen = dict.fromkeys(_VALUES)
+        seen = dict.fromkeys(self._v)
         seen.update(dict.fromkeys(k for k in USER_ENV if k in os.environ))
         return iter(seen)
 
@@ -468,13 +468,13 @@ class _Switches(MutableMapping):
         return len(list(iter(self)))
 
     def __contains__(self, name: object) -> bool:
-        return name in _VALUES or (name in USER_ENV and name in os.environ)
+        return name in self._v or (name in USER_ENV and name in os.environ)
 
     def copy(self) -> dict[str, str]:
         return dict(self.items())
 
     def clear(self) -> None:
-        _VALUES.clear()
+        self._v.clear()
 
 
 #: The table, ``os.environ``-shaped: ``ENV.get("NAME", default)``, ``"NAME" in ENV``, ``ENV["NAME"] = "1"``.
@@ -488,7 +488,7 @@ def get(name: str, default: str | None = None) -> str | None:
 def set(name: str, value: object | None) -> None:  # noqa: A001
     """Set a switch (``None``: back to its default)."""
     if value is None:
-        _VALUES.pop(name, None)
+        ENV._v.pop(name, None)
         if not _known(name):
             raise KeyError(f"{name!r} is not a switch of foldjet_engine._switches (see NAMES)")
     else:
@@ -497,12 +497,12 @@ def set(name: str, value: object | None) -> None:  # noqa: A001
 
 def reset() -> None:
     """Every switch back to its default."""
-    _VALUES.clear()
+    ENV._v.clear()
 
 
 def snapshot() -> dict[str, str]:
     """The switches set now (name -> text); what a tool records next to a measurement."""
-    return dict(_VALUES)
+    return dict(ENV._v)
 
 
 @contextlib.contextmanager
@@ -511,7 +511,7 @@ def override(**values: object) -> Iterator[None]:
     for name in values:
         if not _known(name):
             raise KeyError(f"{name!r} is not a switch of foldjet_engine._switches (see NAMES)")
-    old = {name: _VALUES.get(name) for name in values}
+    old = {name: ENV._v.get(name) for name in values}
     try:
         for name, value in values.items():
             set(name, value)
@@ -519,9 +519,9 @@ def override(**values: object) -> Iterator[None]:
     finally:
         for name, value in old.items():
             if value is None:
-                _VALUES.pop(name, None)
+                ENV._v.pop(name, None)
             else:
-                _VALUES[name] = value
+                ENV._v[name] = value
 
 
 def parse_pairs(pairs: list[str] | None) -> dict[str, str]:

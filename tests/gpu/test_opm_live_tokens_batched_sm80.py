@@ -5,6 +5,8 @@ for the 8 groups, bit for bit the eight per-group launches)."""
 from __future__ import annotations
 
 import pytest
+
+from foldjet_engine import _switches as _sw
 import torch
 
 pytestmark = [pytest.mark.gpu, pytest.mark.a100]
