@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate docs/env_switches.md: every FOLDJET_ENGINE_* variable read under src/, its default as written at the first read,
+# Regenerate docs/env_switches.md: every FOLDJET_ENGINE_* / FJE_* / FJ_* (the branches' short spellings, e.g. FJ_TM_*) variable read under src/, its default as written at the first read,
 # where it is read, and the user page that documents it (if any). Plain git grep + awk; no Python.
 #   tools/env_switches.sh            # rewrite docs/env_switches.md
 #   tools/env_switches.sh --check    # exit 1 if the page is out of date
@@ -35,9 +35,9 @@ not a stable interface, may change or disappear in any release, and a result mea
 | variable | default | card | documented in | first read at |
 |---|---|---|---|---|
 EOF
-  git grep -nE "FOLDJET_ENGINE_[A-Z0-9_]+" -- 'src/*.py' 'src/**/*.py' \
+  git grep -nE "(FOLDJET_ENGINE_|FJE_|FJ_)[A-Z0-9_]+" -- 'src/*.py' 'src/**/*.py' \
     | awk -F: '{ line=$0; sub(/^[^:]*:[^:]*:/, "", line);
-        while (match(line, /FOLDJET_ENGINE_[A-Z0-9_]+/)) {
+        while (match(line, /(FOLDJET_ENGINE_|FJE_|FJ_)[A-Z0-9_]+/)) {
           v=substr(line, RSTART, RLENGTH); rest=substr(line, RSTART+RLENGTH); line=rest;
           if (v in seen) continue; seen[v]=1;
           d="—";
@@ -54,5 +54,5 @@ EOF
 if [ "${1:-}" = "--check" ]; then
   diff -q <(render) "$OUT" >/dev/null || { echo "$OUT is out of date: run tools/env_switches.sh"; exit 1; }
 else
-  render > "$OUT"; echo "wrote $OUT ($(grep -c '^| `FOLDJET' "$OUT") variables)"
+  render > "$OUT"; echo "wrote $OUT ($(grep -c '^| `[A-Z]' "$OUT") variables)"
 fi
