@@ -1069,12 +1069,25 @@ class APNovoDenoiser(BackendModule):
         act2d = act.reshape(B * L, C).contiguous()
         delta = None
         with _tf32(cfg.tf32):
-            if st is None:
-                mq, kv = pre(qhat, khat, keys, kl, shared, scale, pl.dtype)
-            else:  # the motif rows' side was built once
-                mq, kv = torch.baddbmm(shared[1], qhat.reshape(1, B * L, qhat.shape[-1]).expand(shared[0].shape[0], -1, -1), shared[0]), st.kv
+            mode = _MQ_MODE[0]
+            if mode == 0:
+                if st is None:
+                    mq, kv = pre(qhat, khat, keys, kl, shared, scale, pl.dtype)
+                else:  # the motif rows' side was built once
+                    mq, kv = torch.baddbmm(shared[1], qhat.reshape(1, B * L, qhat.shape[-1]).expand(shared[0].shape[0], -1, -1), shared[0]), st.kv
+            else:
+                kv = _keys_all(keys, khat, kl, shared[2:], scale, pl.dtype) if st is None else st.kv
+                q2 = qhat.reshape(B * L, qhat.shape[-1])
+                mq = None
+                if mode == 3:  # one batched GEMM, no C input (the bias is added inside the modulation kernels)
+                    mq = torch.bmm(q2.expand(shared[0].shape[0], -1, -1), shared[0])
+                if mode == 1:
+                    mq = torch.empty((shared[0].shape[0], B * L, shared[0].shape[-1]), device=act.device, dtype=torch.float32)
+                    for b in range(mq.shape[0]):
+                        torch.addmm(shared[1][b, 0], q2, shared[0][b], out=mq[b])
             for b, w in enumerate(blocks):
-                delta = _cuda_block(act2d, delta, mq[b], kv[b], pl, cb, w, scale, (B, L, cfg.heads, cfg.attn_dim))
+                mqb = mq[b] if mq is not None else torch.addmm(shared[1][b, 0], q2, shared[0][b])
+                delta = _cuda_block(act2d, delta, mqb, kv[b], pl, cb, w, scale, (B, L, cfg.heads, cfg.attn_dim), shared[1][b, 0] if mode == 3 else None)
         if delta is not None:
             act2d.add_(delta)
         with _tf32(False):
@@ -1086,6 +1099,10 @@ class APNovoDenoiser(BackendModule):
 _ENGINE_ATTN_MAX_ROWS = 512
 #: the self-attention launch of the engine kernel: tensor cores (``attn_tc_k``) or the CUDA-core kernel (the A/B of ``tools/design_measure``)
 _TC_ATTN = [1]
+#: How the conditioning modulation of the blocks is made (cuda backend; default 3): 0 one batched GEMM over all blocks with the bias as the GEMM's C input (``baddbmm``: PyTorch first
+#: copies the broadcast bias into a [NB, B L, 3072] fp32 buffer, then the GEMM reads and rewrites it); 1 one GEMM per block into that buffer, the bias in the
+#: cuBLAS epilogue (no copy); 3 one batched GEMM without bias, the bias added inside the three modulation kernels of a block (``mod_ln_bias``); 2 each block's GEMM just before its use (the 20 MB stay in L2 for the three modulation kernels). Same fp32 sums as 0 (fl(acc + bias)).
+_MQ_MODE = [3]
 
 
 def _attend_self(p: Tensor, pl: Tensor, scale: float) -> Tensor:
@@ -1109,7 +1126,7 @@ def _attend_cross(p: Tensor, kv: Tensor, cb: Tensor, scale: float) -> Tensor:
 
 
 def _cuda_block(
-    act2d: Tensor, delta: Tensor | None, mq: Tensor, kv: Tensor, pl: Tensor, cb: Tensor, w, scale: float, shape: tuple[int, int, int]
+    act2d: Tensor, delta: Tensor | None, mq: Tensor, kv: Tensor, pl: Tensor, cb: Tensor, w, scale: float, shape: tuple[int, int, int], bias: Tensor | None = None
 ):
     """One block on the engine kernels: ``act2d [R, C]`` is updated in place (the previous block's transition output ``delta`` is added by the first
     modulation kernel); returns this block's transition output, which the next block (or the head) adds. Same math as :func:`_fast_block`."""
@@ -1117,13 +1134,14 @@ def _cuda_block(
 
     s0w, s0b, s0o, s0ob, cqw, cqb, co, cob, t1w, t1b, t2w, t2b = w
     B, L, heads, dim = shape
-    h = K.mod_ln(act2d, delta, mq, 0)
+    mod = K.mod_ln if bias is None else (lambda a, d, m, off: K.mod_ln_bias(a, d, m, bias, off))   # bias: the block's [3072] conditioning bias, not yet in mq
+    h = mod(act2d, delta, mq, 0)
     p = F.linear(h, s0w, s0b).view(B, L, 4, heads, dim)
     d = F.linear(_attend_self(p, pl, scale).view(B * L, heads * dim), s0o, s0ob)
-    h = K.mod_ln(act2d, d, mq, 1024)
+    h = mod(act2d, d, mq, 1024)
     p = F.linear(h, cqw, cqb).view(B, L, 2, heads, dim)
     d = F.linear(_attend_cross(p, kv, cb, scale).view(B * L, heads * dim), co, cob)
-    h = K.mod_ln(act2d, d, mq, 2048)
+    h = mod(act2d, d, mq, 2048)
     return F.linear(K.swiglu(F.linear(h, t1w, t1b)), t2w, t2b)
 
 
