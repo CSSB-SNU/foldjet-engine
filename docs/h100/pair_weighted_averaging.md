@@ -10,7 +10,7 @@ Scope. `modules.MSAPairWeightedAveraging` (`modules/msa.py`):
 `ln_pair` has no bias (a per-head constant on the logits cancels in the softmax; a checkpoint's `ln_pair.bias` is dropped on load).
 Backends: `pytorch` (reference), `cuda` (H100 kernels in `kernels/integrations/pwa_train.py` and `pwa_wide.py`; A100 (sm_80):
 `integrations/pwa_sm80.py`, `pwa_wide_sm80.py`, and for the 8 x 8 widths 128 / 512 and 192 / 448 `pwa_extra_sm80.py`: ops.cu's fused kernels, inference and training,
-the widths ops.cu does not build launched by `sm80/x8/x8_ops.cu`; not built for the RTX 5090), `triton` (`kernels/pair_weighted_averaging/triton/main.py`), `anthropic` (external
+the widths ops.cu does not build launched by `sm80/x8_ops.cu`; not built for the RTX 5090), `triton` (`kernels/pair_weighted_averaging/triton/main.py`), `anthropic` (external
 baseline, inference only, not described here). Requirements rows: MSA stream, L 128 .. 768, depth 1024 (one row also 384 / 512 /
 2048), 8 heads; (d_msa, d_pair, C) = (64, 128, 8), (64, 128, 32), (64, 256, 32), (128, 256, 8), (128, 256, 16), (128, 384, 8),
 (256, 512, 32); eval only: (128, 512, 8) (OpenDDE-v2) and (192, 448, 8) (Mol-1); dtype `master` only; eval and train (p_drop 0.15 / 0.25). Every path below applies the residual and the row dropout
