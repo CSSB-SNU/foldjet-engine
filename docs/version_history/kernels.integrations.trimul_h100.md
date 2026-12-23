@@ -41,3 +41,7 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   padding, parameter gradients equal up to fp32 accumulation order (`tests/gpu/test_trimul_granule64.py`).
 
 - (2026-12-23, e3tm): ``update_rowpadded`` shares one token mask per (L, Lp) for an unmasked call (``FROZEN_FORMS_KEEP``) and runs R = L rounded up to a multiple of 8 pair rows.
+
+## SHARED_KEEP (`FJ_TM_SHARED_KEEP`)
+
+- (2026-12-23, g1ef2): the padded token mask of ``update_rowpadded`` for a (1, L) bool mask is built once per capture and (L, Lp) through ``shared_form`` instead of once per TriMul module (96 modules per ef2inv step); about 6 tiny kernels per module fewer. Outputs bit-identical; ef2inv step (same process, alternating) see `kernels.transition.cuda.fused_wide_sm90a.md` for the combined number.

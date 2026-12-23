@@ -29,3 +29,7 @@
   pair masks per (L, Lp), contraction pad strips not zeroed, dead-pad-token row kernels, dxn GEMM over the live key tokens (``FROZEN_FORMS``,
   ``PAD_SKIP``, ``DXN_LIVE``); R = L rounded up to a multiple of 8 (``ROWS8``: the contraction GEMMs of R = 196 ran on cutlass_80 align-2 kernels, 179 us for
   the three, 89 us at R = 200). y bit-identical; dx within the accuracy of the previous route against float64.
+
+## shared pair mask / saved-statistics split (frozen unpadded)
+
+- (2026-12-23, g1ef2): the frozen unpadded route builds its pair-mask plane once per capture and brow count (``shared_form``, env ``FJ_TM_SHARED_KEEP``), and the backward splits the saved LN statistics by one transposed copy (``xs.t().contiguous()``) instead of two strided copies. Outputs bit-identical.
