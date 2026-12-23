@@ -21,6 +21,13 @@ Each entry: `- **N** (date): text`.
 
 - **2**: current value (no dated entry recorded).
 
+### cuda:h100_sm90
+
+- **8** (2026-12-16): the L 192 length cliff. d_msa 192: the forward prologue on a 64-token tile at two CTAs per SM
+  (`sm80/ops_x_wgmma.cu`, bit-identical; inference L 192 0.273 -> 0.262 ms, cliff 1.070 -> 1.029). d_msa 256: the prologue backward on a
+  persistent grid of one CTA per SM over (4 tokens x 32 rows) units instead of whole waves of 4 x 256 CTAs (dm bit-identical, the weight /
+  LayerNorm gradients differ in fp32 summation order; training L 192 0.989 -> 0.938 ms, cliff 1.084 -> 1.030).
+
 ### cuda:a100_sm80
 
 - **4** (2026-11-19): the dead-token liveness in one small kernel (torch amax 13-21 us), the Chai-1 products in one batched launch
@@ -109,6 +116,10 @@ Each entry: `- **N** (date): text`.
 - **6** (2026-11-23): the BIG width gate_w / out_w read o / the residual into registers (coalesced prefetch) and take a third tile buffer.
 - **7** (2026-12-07, range): B > 1 runs one sample at a time (forward and training; the kernels take one MSA stack per call);
   each sample equals its B == 1 call bitwise, B == 1 unchanged.
+- **8** (2026-12-15): inference at 64 / 8 x 32 / d_pair 128 and N % 128 == 64: the 64 tail rows run as their own tile (pwa_fwd_odd below 512,
+  pwa_gateout_odd from 512; the zero j-chunk of the padded last i-pair is skipped). N 192 / 448 sum the tail rows over the heads as
+  (h0..h3) + (h4..h7): a fp32 reassociation of those rows (at most 1 bf16 ulp, fp64 rms / max unchanged); every other row and every
+  other length is bit-identical.
 
 ### cuda:5090_sm120
 

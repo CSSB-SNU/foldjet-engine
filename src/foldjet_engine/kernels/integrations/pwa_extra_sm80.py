@@ -11,7 +11,7 @@
               pair_bwd  (softmax backward -> proj_z backward -> pair LayerNorm backward: dz, dWb, dgamma_z)
 
 Every kernel is one of ops.cu's templates: the MSA side at d_msa 128 from ``pwa_sm80``'s own extension (its (128, 8) builds); the pair
-side at d_pair 448 / 512 and the MSA side at 192 launched by ``sm80/x8_ops.cu``. Contract (``refusal``): capability 8.0 (the RTX 5090 is not served by this path), bf16 msa [1, S, L, d_msa]
+side at d_pair 448 / 512 and the MSA side at 192 launched by ``sm80/x8/x8_ops.cu``. Contract (``refusal``): capability 8.0 (the RTX 5090 is not served by this path), bf16 msa [1, S, L, d_msa]
 and pair [1, L, L, d_pair], L a multiple of 16, an optional bool key mask [1, L]; training up to L 1024, inference up to 8192.
 """
 
@@ -141,7 +141,6 @@ def _weights(leaves):
             wb.detach().to(bf).contiguous(),
             wo.detach().to(bf).contiguous(),
         ),
-        capture_reads_eager=True,
     )
 
 

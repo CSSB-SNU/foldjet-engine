@@ -661,7 +661,9 @@ def inference(
             q.view(shp), k.view(shp), k.view(shp), sbias, D**-0.5, False, None, True, vt=vt, vscale=vscale.repeat(B), **key_args(mask, L)
         )[0]
     elif INFERENCE_FP16:  # the dead trailing key tiles skipped
-        o = core_h16().triattn_fwd_h16(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, **key_args(mask, L))[0]
+        from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
+
+        o = h100_t64.fwd_even(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, **key_args(mask, L))[0]
     else:
         o = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False)[0]
     # the biases in fp32 inside the tail, before its one rounding: added to the bf16 gate / sum afterwards they were a second
@@ -718,6 +720,9 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
     vt, vs = (res[5], vtargs[3]) if vtargs is not None else (None, None)
     if calib:
         vt, vs = quantize_v_static(v.view(B, L, L, nh, D), _SITE)
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
+
+    odd = h100_t64.odd64(L) and INFERENCE_FP16  # a multiple of 64, not of 128: the tail-tile core, no padded pair (the wide front tiles 64 rows)
     if flip:
         sbias = flip_bias(sbias, mask)
     shp = (B, L, L, nh, D)
@@ -735,9 +740,13 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
             vt=vt,
             vscale=vs,
         )[3]
+    elif odd:
+        u = h100_t64.fwd_odd(
+            q.view(shp), k.view(shp), v.view(shp), h100_t64.pad_bias(sbias), D**-0.5, False, g.view(shp), False, **key_args(mask, L)
+        )[3]
     elif INFERENCE_FP16:  # the dead trailing key tiles skipped
-        u = core_h16().triattn_fwd_h16(
-            q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, g.view(shp), False, **key_args(mask, L)
+        u = h100_t64.fwd_even(
+            q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, gate=g.view(shp), want_out=False, **key_args(mask, L)
         )[3]
     else:
         u = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, g.view(shp), False)[3]

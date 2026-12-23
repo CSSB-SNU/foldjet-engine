@@ -49,9 +49,29 @@ def prebuild(target, rows):
             yield h100_sm90._mod
         if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90", "triangle_attention_generic_assemble_bwd_sm90"):
             yield h100_sm90._bwd
+        # the len64 tail-tile copies (lengths that are multiples of 64, not of 128: h100_t64): the same loaders the dispatch calls
+        if needs(like="_t64_sm90"):
+            from . import h100_t64
+
+            if needs("triangle_attention_fwd_fp16_t64_sm90"):
+                yield h100_t64._core_h16
+                yield h100_t64.core_n64d  # the native-64 fp16 core of the odd 64-multiples (h100_t64.fwd_odd)
+                yield h100_t64.core_n64q  # its build without single-block tasks (h100_t64.N64Q_L)
+            if needs("triangle_attention_front_t64_sm90", "triangle_attention_tail_t64_sm90"):
+                yield h100_t64._front_tail
+            if needs("triangle_attention_generic_front_bias_t64_sm90"):
+                yield h100_t64._glue
+            if needs("triangle_attention_front_fused_t64_sm90"):
+                yield ft.partial(h100_t64.front3, h100_sm90_generic.FRONT_DEFS)
+                yield ft.partial(h100_t64.front3, (), True)
         if needs(like="triangle_attention_generic_"):
             yield h100_sm90_generic._glue
             yield h100_sm90_generic._lt
+        if needs("triangle_attention_rows_sm90"):
+            from . import h100_rows
+
+            yield h100_rows.ext
+            yield h100_rows.lt_ext
         if needs(
             "triangle_attention_bidir_gate_bwd_sm90",
             "triangle_attention_bidir_logits_sm90",
@@ -82,6 +102,10 @@ def prebuild(target, rows):
         if needs("triangle_attention_d64_fwd_sm90"):
             yield h100_dh.ext_d64
             yield h100_dh.ext_d64_f8  # the opt-in FP8 PV variant (-DTE_F8PV=1, docs/fp8.md; Chai-1 trunk / confidence)
+        if needs("triangle_attention_d64_fwd_n64_sm90"):
+            yield h100_dh.ext_d64_n64  # the multiples of 64, not of 128
+        if needs("triangle_attention_d64_front_n64_sm90"):
+            yield h100_dh.ext_d64_front_n64  # their LayerNorm + pair bias, pair widths in (128, 512]
         if needs("triangle_attention_d64_fwd_train_sm90"):
             yield h100_dh.ext_d64t
     elif target.arch == "sm100":
@@ -144,6 +168,9 @@ def prebuild(target, rows):
             # the opt-in e4m3 core of the RTX 5090 (docs/fp8.md "RTX 5090": sm120_fp8.route, off unless fp8.enable_triattn): no JIT on its
             # first call
             yield sm120_fp8._ext
+            from . import sm80_wide
+
+            yield sm80_wide._odd64_ext  # inference at the odd multiples of 64 (sm80/odd64_sm120.cu)
 
 
 #: the classes whose A100 calls (some or all) take the variant path (AF3 bias orientation, projection biases, Chai-1 output layouts)

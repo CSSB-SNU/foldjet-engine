@@ -271,7 +271,7 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             _H100_BMM.contract(fold(left[h:]).transpose(-1, -2), fold(right[h:]), out=fold(tri[h:]), table=LT_BIDIR)
         else:
             # one direction, hidden = D at D64 / D128: the measured single-direction table (LT_UNI); other widths LT_CONFIGS
-            uni = LT_UNI if ch == cz and cz in (64, 128) else None
+            uni = LT_UNI if ch in (64, 128) and cz in (64, 128) else None
             if direction == 1:
                 _H100_BMM.contract(fold(left), fold(right).transpose(-1, -2), out=fold(tri), table=uni)
             else:

@@ -27,6 +27,14 @@ to TokenDiTProtenix and the classes deriving from it.
 - **4** (2026-11-23): the token pair bias hoisted per (pair, weights, mask) at inference (augattn_sm80 TOKEN_BIAS, as cuda:a100_sm80 7;
   every subclass).
 
+- **(token DiT classes: Protenix 6, MiniWorld 6, Boltz2 6, RoseTTAFold3 5, Chai1 7; TokenDiTMiniWorldBiasOnly 11)** (2026-12-16): bf16
+  inference at an odd multiple of 64 tokens runs at its own length (it was padded to the next multiple of 128; the bias-only block had no
+  kernel there): 64-query attention cores (attn_fwd_n64_sm120.cu, pv_gate_n64_sm120.cu) and, in the bias-only block, measured gemm120
+  tiles for 5 samples of those lengths. Multiples of 128 take the same kernels as before.
+
+- **(Protenix 7, MiniWorld 7, Boltz2 7, RoseTTAFold3 6, Chai1 8)** (2026-12-16): the same for fp32 inference (the TF32 core with 64-query
+  CTAs, attn_fwd_tf32_n64_sm120.cu).
+
 ### triton:a100_sm80 / triton:h100_sm90
 - **2** (2026-11-11): the Triton attention core returns its bias gradient head-major on the A100 / H100 (every subclass).
 
@@ -47,6 +55,9 @@ to TokenDiTProtenix and the classes deriving from it.
   every subclass).
 - **6** (2026-11-19): the bf16 default-option training block keeps no fp32 copy of the input and the forward keeps h (byte reductions:
   outputs and gradients bit-identical to 5; TokenDiTMiniWorld inherits it; the variant classes keep their own entries).
+- **8** (2026-12-15): fp32 inference on the native 64-row tiles (gemm_swiglu_m64_sm90 expand, gemm_tf32_m64_sm90 squeeze at the one-wave sizes, the 64-row attention core with K / V cluster multicast, the H100 side-stream fork; FOLDJET_ENGINE_TOKEN_NATIVE64): results change at TF32 rounding (h rounded RNA before the squeeze).
+- **9** (2026-12-15): fp32 inference: the squeeze (N 768, K 1536) at M 2880..4160 on the 128-row TF32 tile (gemm_tf32_sk_sm90: two warpgroups x 64 rows, 192 columns) reading the native expand's TF32-rounded h as it is (outputs change at fp32 accumulation order; every subclass with the native expand except Boltz-2).
+- **10** (2026-12-16): inference, same kernels' bits: fp32 (default options, 128-wide pair, four or more samples) issues the v^T GEMM on the chain from L 576, beside the pair pass instead of behind it (FOLDJET_ENGINE_TOKEN_H100_VT_MAIN); bf16: the 64-unit SwiGLU tiles read the token pack's 128-unit rows (`pack128`; was a re-tiled weight copy of 9.5 us at the lengths that pick them). TokenDiTMiniWorld inherits it.
 
 ### cuda:b200_sm100
 - **1** (2026-11-16): the B200 (sm_100a) fused inference / training blocks (kernels/integrations/token_dit*.py: their sm_100a paths, the
@@ -116,6 +127,7 @@ to TokenDiTProtenix and the classes deriving from it.
   transition in the SwiGLU GEMM's epilogue.
 - **6** (2026-11-13): as the base class (the key-tile skip).
 - **7** (2026-11-18): as TokenDiTProtenix 5 (the pair bias on the AttentionPairBias kernels).
+- **9** (2026-12-15): fp32 inference on the native 64-row tiles (gemm_swiglu_m64_sm90 expand, gemm_tf32_m64_sm90 squeeze at the one-wave sizes, the 64-row attention core with K / V cluster multicast, the H100 side-stream fork; FOLDJET_ENGINE_TOKEN_NATIVE64): results change at TF32 rounding (h rounded RNA before the squeeze).
 
 ### cuda:a100_sm80
 - **5**: unchanged by 2026-11-22 (this block refuses extra_pair_bias on the sm_80 cards, as before).
@@ -136,6 +148,9 @@ to TokenDiTProtenix and the classes deriving from it.
   transition in the SwiGLU GEMM's epilogue.
 - **6** (2026-11-13): as the base class (the key-tile skip).
 - **7** (2026-11-18): as TokenDiTProtenix 5 (the pair bias on the AttentionPairBias kernels).
+- **9** (2026-12-15): fp32 inference on the native 64-row tiles (gemm_swiglu_m64_sm90 expand, gemm_tf32_m64_sm90 squeeze at the one-wave sizes, the 64-row attention core with K / V cluster multicast, the H100 side-stream fork; FOLDJET_ENGINE_TOKEN_NATIVE64): results change at TF32 rounding (h rounded RNA before the squeeze).
+- **10** (2026-12-15): fp32 inference: the squeeze (N 768, K 1536) at M 2880..4160 on the 128-row TF32 tile (gemm_tf32_sk_sm90: two warpgroups x 64 rows, 192 columns) reading the native expand's TF32-rounded h as it is (outputs change at fp32 accumulation order; as TokenDiTProtenix 9).
+- **11** (2026-12-16): bf16 inference: the 64-unit SwiGLU tiles read the token pack's 128-unit rows (as TokenDiTProtenix 10; the same bits).
 
 ### cuda:a100_sm80
 - **5**: unchanged by 2026-11-22 (this block refuses extra_pair_bias on the sm_80 cards, as before).
@@ -154,6 +169,9 @@ to TokenDiTProtenix and the classes deriving from it.
   transition in the SwiGLU GEMM's epilogue.
 - **6** (2026-11-13): as the base class (the key-tile skip).
 - **7** (2026-11-18): as TokenDiTProtenix 5 (the pair bias on the AttentionPairBias kernels).
+- **9** (2026-12-15): fp32 inference on the native 64-row tiles (gemm_swiglu_m64_sm90 expand, gemm_tf32_m64_sm90 squeeze at the one-wave sizes, the 64-row attention core with K / V cluster multicast, the H100 side-stream fork; FOLDJET_ENGINE_TOKEN_NATIVE64): results change at TF32 rounding (h rounded RNA before the squeeze).
+- **10** (2026-12-15): fp32 inference: the squeeze (N 768, K 1536) at M 2880..4160 on the 128-row TF32 tile (gemm_tf32_sk_sm90: two warpgroups x 64 rows, 192 columns) reading the native expand's TF32-rounded h as it is (outputs change at fp32 accumulation order; as TokenDiTProtenix 9).
+- **11** (2026-12-16): bf16 inference: the 64-unit SwiGLU tiles read the token pack's 128-unit rows (as TokenDiTProtenix 10; the same bits).
 
 ### cuda:a100_sm80
 - **6** (2026-11-19): the fp32 call no longer reaches ln_cond of the identity AdaLN (gates refused it).

@@ -1,8 +1,20 @@
 """Shared-resident front retaining half of the input-LN values in registers."""
 
+import os
+
 from foldjet_engine.kernels._device import num_sms
 from . import _h100_runtime as T
 from . import h100_uni_wide_inference as I
+
+
+#: The wave-balanced schedule (h100_b200style_balance.patch_sssave) for the calls whose last wave of 128-token tiles is mostly idle;
+#: FOLDJET_ENGINE_TRIMUL_K1_SAVE_BALANCE=0 switches it off
+BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_BALANCE", "1") != "0"
+
+
+#: The native 64-token fronts (h100_b200style_ss_t64, k1sssave_t64.cu) instead of the 128-token ones: "bwd" (default: the backward front only, 5-8 %
+#: faster than the 128-token one; the forward front measures 0-4 % slower), "1" (both), "0" (neither); FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64
+NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64", "bwd")
 
 
 def _config(d, backward):
@@ -10,13 +22,14 @@ def _config(d, backward):
 
 
 @T.device_cache
-def _kernel(d, h, backward, cfg):
+def _kernel(d, h, backward, cfg, bal=False):
     tokens, stages, bn = cfg[:3]
     private = cfg[3] if len(cfg) > 3 else 0
     wait = cfg[4] if len(cfg) > 4 else 1
     cache = cfg[5] if len(cfg) > 5 else d // 128
     smem = tokens * d * 2 + stages * bn * 128 + tokens // 64 * (24576 if backward and private else 16384) + 512
     name = f"mw_b200style_k1sssave{'wb' if backward else ''}_n{bn}t{tokens}s{stages}p{private}w{wait}c{cache}"
+    name += "_bal" if bal else ""
     flags = [
         "-std=c++17",
         "-O3",
@@ -39,19 +52,35 @@ def _kernel(d, h, backward, cfg):
         f"-DBLOCKN={bn}",
         f"-DKERNEL_NAME={name}",
     ]
-    kernel = T.load_unit(str(T.compile(T.SOURCES / "b200style/k1sssave.cu", flags)), "b200style_k1sssave").kernel(name)
+    if bal:
+        from . import h100_b200style_balance as B
+
+        path = T.compile_text(B.patch_sssave((T.SOURCES / "b200style/k1sssave.cu").read_text()), flags)
+    else:
+        path = T.compile(T.SOURCES / "b200style/k1sssave.cu", flags)
+    kernel = T.load_unit(str(path), "b200style_k1sssave" + ("_bal" if bal else "")).kernel(name)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
 
 
 def front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
+    if NATIVE64 == "1" or (NATIVE64 == "bwd" and dcat is not None):
+        from . import h100_b200style_ss_t64 as N
+
+        return N.front(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn)
     n, d, h = x.shape[1], x.shape[-1], ab.shape[0] // 2
     m = x.numel() // d  # token-flat: B n n tokens for batched samples (b-major; the pair mask is [B n, n])
     backward = dcat is not None
     cfg = _config(d, backward)
     tokens, stages, bn = cfg[:3]
     private = backward and len(cfg) > 3 and cfg[3]
-    kernel, smem = _kernel(d, h, backward, cfg)
+    tiles = m // tokens
+    bal_s, bal_full = (0, 0)
+    if BALANCE:
+        from . import h100_b200style_balance as B
+
+        bal_s, bal_full = B.plan(tiles, num_sms(x.device.index), 4 * h // bn)
+    kernel, smem = _kernel(d, h, backward, cfg, bal=bool(bal_s))
     am = I._map(ab, [64, 32], [m, 2 * h], [m * 2])
     fields = [
         I._map(x, [64, tokens], [d, m], [d * 2]),
@@ -80,9 +109,10 @@ def front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
         n,
         m // tokens,
         int(xn is not None),
+        *((bal_s, bal_full) if bal_s else ()),
     ]
     kernel.launch(
-        (min(m // tokens, num_sms(x.device.index)), 1, 1),
+        (num_sms(x.device.index) if bal_s else min(m // tokens, num_sms(x.device.index)), 1, 1),
         (128 * (tokens // 64 + 1), 1, 1),
         [T._launch_module().Struct(fields)],
         smem,

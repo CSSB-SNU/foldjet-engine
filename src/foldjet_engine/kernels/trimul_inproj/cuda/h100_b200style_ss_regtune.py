@@ -1,8 +1,13 @@
 """Shared-resident front retaining half of the input-LN values in registers."""
 
+import os
+
 from foldjet_engine.kernels._device import num_sms
 from . import _h100_runtime as T
 from . import h100_uni_wide_inference as I
+
+#: The wave-balanced forward front (h100_b200style_balance.patch_ss); FOLDJET_ENGINE_TRIMUL_K1_BALANCE=0 switches it off
+BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
 
 
 def _config(d, backward):
@@ -10,7 +15,7 @@ def _config(d, backward):
 
 
 @T.device_cache
-def _kernel(d, h, backward, cfg, f8=False):
+def _kernel(d, h, backward, cfg, f8=False, bal=False):
     tokens, stages, bn = cfg[:3]
     private = cfg[3] if len(cfg) > 3 else 0
     wait = cfg[4] if len(cfg) > 4 else 1
@@ -18,6 +23,7 @@ def _kernel(d, h, backward, cfg, f8=False):
     smem = tokens * d * 2 + stages * bn * 128 + tokens // 64 * (24576 if backward and private else 16384) + 512
     name = f"mw_b200style_k1ssregtune{'wb' if backward else ''}_n{bn}t{tokens}s{stages}p{private}w{wait}c{cache}"
     name += "f8" if f8 else ""
+    name += "_bal" if bal else ""
     flags = [
         "-std=c++17",
         "-O3",
@@ -41,10 +47,14 @@ def _kernel(d, h, backward, cfg, f8=False):
         f"-DKERNEL_NAME={name}",
         *(["-DF8PLANES=1"] if f8 else []),
     ]
-    kernel = T.load_unit(
-        str(T.compile(T.SOURCES / "b200style/k1ssregtune.cu", flags)),
-        "b200style_k1ssregtune",
-    ).kernel(name)
+    if bal:
+        from . import h100_b200style_balance as B
+
+        assert not backward and not f8
+        path = T.compile_text(B.patch_ss((T.SOURCES / "b200style/k1ssregtune.cu").read_text()), flags)
+    else:
+        path = T.compile(T.SOURCES / "b200style/k1ssregtune.cu", flags)
+    kernel = T.load_unit(str(path), "b200style_k1ssregtune" + ("_bal" if bal else "")).kernel(name)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
 
@@ -60,7 +70,13 @@ def front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
     cfg = _config(d, backward)
     tokens, stages, bn = cfg[:3]
     private = backward and len(cfg) > 3 and cfg[3]
-    kernel, smem = _kernel(d, h, backward, cfg)
+    tiles = m // tokens
+    bal_s, bal_full = (0, 0)
+    if BALANCE and not backward:
+        from . import h100_b200style_balance as B
+
+        bal_s, bal_full = B.plan(tiles, num_sms(x.device.index), 4 * h // bn)
+    kernel, smem = _kernel(d, h, backward, cfg, bal=bool(bal_s))
     am = I._map(ab, [64, 32], [m, 2 * h], [m * 2])
     fields = [
         I._map(x, [64, tokens], [d, m], [d * 2]),
@@ -89,9 +105,10 @@ def front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None):
         n,
         m // tokens,
         int(xn is not None),
+        *((bal_s, bal_full) if bal_s else ()),
     ]
     kernel.launch(
-        (min(m // tokens, num_sms(x.device.index)), 1, 1),
+        (num_sms(x.device.index) if bal_s else min(m // tokens, num_sms(x.device.index)), 1, 1),
         (128 * (tokens // 64 + 1), 1, 1),
         [T._launch_module().Struct(fields)],
         smem,

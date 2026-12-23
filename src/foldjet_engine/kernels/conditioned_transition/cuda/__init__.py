@@ -25,6 +25,8 @@ from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._key_len import kernel_mask
 
 from . import token_dit_fp8 as _fp8
+from . import gemm_tf32 as _gemm_tf32
+from . import gemm_tf32_sk as _gemm_tf32_sk
 
 _dir = Path(__file__).parent
 STAT_W = 128  # kept for the runner's buffer layout (the Triton module's statistics width)
@@ -125,10 +127,11 @@ _TOKEN_STREAMS: dict = {}
 
 
 @functools.lru_cache(maxsize=8)
-def _token_swiglu(device_index):
+def _token_swiglu(device_index, M=None):
+    """The sm_90a SwiGLU GEMM; ``M`` the activation rows: a multiple of 64 that is not of 128 takes the ragged-tile build."""
     from .gemm_swiglu import GemmSwigluSm90
 
-    return GemmSwigluSm90(device_index)
+    return GemmSwigluSm90(device_index, ragged=M is not None and M % 128 != 0)
 
 
 #: Hopper fp32 token inference: the expand GEMM with the SwiGLU in its epilogue on TF32 wgmma (False: cuBLAS + ``swiglu_rows``)
@@ -143,7 +146,7 @@ _PAIR_BIAS: dict = _capture.weight_cache(
 def _swiglu_gemm_ok(xa, wab) -> bool:
     return (
         torch.cuda.get_device_capability(xa.device) == (9, 0)
-        and xa.shape[0] % 128 == 0
+        and xa.shape[0] % 64 == 0
         and xa.shape[1] % 32 == 0
         and (wab.shape[0] // 2) % 128 == 0
         and wab.shape[1] == xa.shape[1]
@@ -155,7 +158,7 @@ def _swiglu_ht(M: int, H: int, nsm: int, bf16: bool = False) -> int:
     persistent grid is fuller (ties: 128, the larger tile); fp32: 128."""
 
     def eff(ht):
-        tiles = (M // 128) * (H // ht)
+        tiles = (-(-M // 128)) * (H // ht)
         return tiles / (-(-tiles // nsm) * nsm)
 
     # fp32, measured: HT = 64 raises the last wave's fill (M = 1920: 68 -> 91 %; M = 3200: 76 -> 91 %) but loses at both (24 x 32 L384
@@ -437,6 +440,9 @@ _B200_FOLDS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
 #: 27 targets: 9 of 27); with the fork off 12 / 12 finite. Recording the side-stream outputs on the caller's stream did not fix it: cause
 #: open.
 _B200_BF16_FORK = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_BF16_FORK", "0") == "1"
+#: H100 fp32 inference inside a capture: the B200 fp32 schedule's side stream (the pair pass and the gates' GEMM beside the chain, v^T beside the q / k GEMM,
+#: joined before the core): the same kernels, so the outputs are bitwise those of the one-stream order (0: one chain)
+_H100_STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_STREAMS", "1") != "0"
 #: B200 fp32 inference inside a capture, one sample: the v^T GEMM on the chain (0: beside it)
 _B200_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_MAIN", "1") != "0"
 #: B200 fp32 inference inside a capture, several samples (round 3 part 6, measured per row): v^T on the chain at L 128 when the
@@ -460,6 +466,76 @@ _B200_PAR = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAR", "1") != "0"
 #: in
 #: the epilogue, the out projection and the up-gate expand with the SwiGLU epilogue (0: cuBLAS + the row passes)
 _B200_PAIR32 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAIR32", "5"))  # bits: 1 q | k | v | g, 2 out projection, 4 expand
+
+
+#: fp32 token inference on the NATIVE 64-ROW TILES (``gemm_swiglu_m64_sm90.cu``, ``gemm_tf32_m64_sm90.cu``, the attention core's 64-row build at every L):
+#: every tile is 64 rows by design, valid at each multiple of 64 (``FOLDJET_ENGINE_TOKEN_NATIVE64``: 1 on, 0 off)
+_NATIVE64 = os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64", "1") != "0"
+#: relative time of a tile per 64 rows by its width (the MMA work is linear in it; H100, graph)
+#: the 64-row attention core serves the even lengths up to this (the odd ones always take it); above, the 128-row build is faster (L 704: 104 us against 82
+#: at five samples)
+_N64_ATTN_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL", "0"))
+#: ``attn_tf32_t64kv.cu`` (native 64-row / 64-key tiles, K / V multicast): the inference core up to this length (``FOLDJET_ENGINE_TOKEN_T64_MAXL``; 0: never; -1, the
+#: default: the measured table of ``_t64_route``)
+_N64_T64_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_T64_MAXL", "-1"))
+
+
+def _t64_route(L: int, samples: int) -> bool:
+    """The native-64 attention core (``attn_tf32_t64kv``) against the 128-row core's ragged / odd-length build. Table: five samples (H100, graph, 128-row
+    core vs native, us) L 320 28.6 / 24.7, 576 66.3 / 64.3, 704 103.7 / 98.0, 960 167.9 / 141.6 (the odd multiples, where the 128-row core is the
+    cliff); at one sample the native core is 0-14 % slower from L 192 up, so it serves five or more samples only (two to three: not measured)."""
+    if _N64_T64_MAXL >= 0:
+        return L <= _N64_T64_MAXL
+    return samples >= 4 and (L // 64) % 2 == 1 and L >= 320 and L % 64 == 0
+
+
+_N64_FIXED = float(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_FIXED", "16"))
+
+
+def _n64_pick(M: int, width: int, nsm: int, opts) -> int:
+    """The tile width among ``opts`` (columns per tile) whose rounds of the persistent grid -- (M / 64) x (width / opt) tiles over the SMs, rounded up, times
+    the tile's time (a fixed part + its columns) -- are cheapest."""
+    cost = {o: -(-((M // 64) * (width // o)) // nsm) * (_N64_FIXED + o) for o in opts if width % o == 0}
+    return min(cost, key=lambda o: cost[o]) if cost else 0
+
+
+def _n64_ht(M: int, H: int, nsm: int) -> int:
+    """Hidden units per consumer warpgroup of the native 64-row SwiGLU tile (64 / 96; the tile = 2 of them)."""
+    return _n64_pick(M, H, nsm, (128, 192)) // 2
+
+
+def _n64_nt(M: int, N: int, nsm: int) -> int:
+    """Columns of the native 64-row projection tile (192 / 128 / 256), or 0 where cuBLAS keeps the call: the tile count of 64 rows x 192 columns must fill
+    one wave of the SMs to at least three quarters (measured, H100 graph, N 768, K 1536: M 1600 25.4 / 15.5 us against cuBLAS 21.3, M 1920 27.5 / 16.3
+    against 24.4; cuBLAS wins at M <= 1280 (its smaller tiles keep every SM busy, 14.0 against 14.7) and from M 2240 (our second wave))."""
+    tiles = (M // 64) * (N // 192) if N % 192 == 0 else 0
+    return 192 if 3 * nsm <= 4 * tiles <= 4 * nsm else 0
+
+
+def _sk_squeeze(M: int, N: int) -> bool:
+    """The squeeze on the 128-row tile (``gemm_tf32_sk``), for a TF32-rounded h: M 2880..4160 at N 768 (H100 graph, K 1536: 27.6 .. 32.4 us against cuBLAS's 30.8 .. 34.8); below, the
+    64-row tile or cuBLAS are faster, above cuBLAS is."""
+    return N == 768 and M % 64 == 0 and 2880 <= M <= 4160
+
+
+def _nsm(device) -> int:
+    from foldjet_engine.kernels._device import num_sms
+
+    return num_sms(device.index)
+
+
+#: H100 fp32 inference inside a capture: v^T on the chain at the measured calls of ``_h100_vt_main`` (0: always behind the pair pass)
+_H100_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_VT_MAIN", "1") != "0"
+
+
+def _h100_vt_main(L: int, d_pair: int, samples: int) -> bool:
+    """Whether the H100 fp32 step (default block options) issues the v^T GEMM on the chain. On the side stream it queues behind the pair
+    pass, which from L 576 outlasts the chain to the core: the core then waits for the pair pass AND v^T (L 576: pair pass done at 215 us,
+    v^T at 247 us, the chain idle from 139 us). On the chain it runs under the pair pass. Same kernels, same bits. Table (H100 graph replay,
+    Protenix, 5 samples, pair 128, on / off, one process per tree): L 576 0.979, 640 0.975, 704 0.982, 768 0.985, 832 0.987, 896 0.987,
+    960 0.990, 1024 0.995; L 320 1.001 and no win up to L 512, so off there. MiniWorld (per-head q / k norm) is neutral. The blocks with model
+    options keep the side stream (Chai-1, RoseTTAFold3, Boltz-2 lose 1-4 % with it at most lengths); so do fewer than four samples (not measured)."""
+    return _H100_VT_MAIN and d_pair == 128 and samples >= 4 and L >= 576
 
 
 def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=None, variant=None):
@@ -488,7 +564,16 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # (fp32 only: bf16 inference steps measured 1-10 % slower with the fork at L 128 / 384 -- the bf16 pair pass is short, the fork
     # and join edges cost more than the overlap wins; fp32 5-9 % faster at L 128)
     sfork = (
-        _side.fork(single.device) if b200 and _B200_STREAMS and (single.dtype is torch.float32 or _B200_BF16_FORK) else None
+        _side.fork(single.device)
+        if b200 and _B200_STREAMS and (single.dtype is torch.float32 or _B200_BF16_FORK)
+        else _side.fork(single.device, ((9, 0),))
+        if not b200
+        and _H100_STREAMS
+        and single.dtype is torch.float32
+        and not (
+            single.shape[2] == 256 and pair.shape[-1] >= 256
+        )  # (d_pair 256 at L 256: the fork costs 8-16 %, measured Chai-1 / Protenix; every other length wins)
+        else None
     )  # (None outside a capture)
     A, B, L, D = single.shape
     DC = cond.shape[-1]  # the conditioning width: 384, or 768 (the pack's cond tables are built for the weights' width)
@@ -498,7 +583,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         or pair.dtype != single.dtype
         or (B != 1 and single.dtype is not torch.bfloat16)  # B trunk_seeds: bf16 only (the TF32 core keeps one shared bias)
         or (heads, D) not in ((16, 768), (24, 768), (12, 768), (16, 1024))
-        or L % 128
+        or L % (128 if b200 else 64)
         or not (
             cond.shape[-1] in (384, 768)  # 768: ESMFold2's token DiT, conditioned at its own width
             or (cond.shape[-1] in WIDE_COND and not b200)  # 512: OpenDDE-v2 (H100, token_dit_wide.cu)
@@ -854,6 +939,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     x = single.new_empty((0 if fold else M, D), dtype=torch.float32)
     xa = single.new_empty((M, D))
     # the fused kernel loses to cuBLAS + the SwiGLU rows below ~768 rows (its 128 x 256 tiles leave SMs idle): measured per cell
+    n64 = _NATIVE64 and fp32 and not b200
     fused_expand = fp32 and _FP32_SWIGLU_GEMM and not up and not b200 and M >= 768 and _swiglu_gemm_ok(xa, wab_fp32)
     # EXPERIMENTAL e4m3 placements (opt-in, default off: ``token_dit_fp8.PLACES`` empty -> f8 empty, the bf16 route below unchanged)
     # (``identity``: Chai-1's form, the parallel block with the identity AdaLN, no up-gate / k-q LayerNorm / per-head q-k norm: expand, out,
@@ -919,6 +1005,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     keep: list = []
 
     def _trans():
+        sq64 = False
         h = single.new_empty((M, ws.shape[1]))
         if f8 and "expand" in f8:
             a8, sa8, ht = f8w["expand"]
@@ -930,7 +1017,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         elif up and not fp32 and not b200:
             # silu(a) b u in the SwiGLU GEMM's epilogue (128 x 192 tiles, [Wa 64 | Wb 64 | Wu 64]): [a | b | u] never reaches HBM.
             # H100 graph replay, K 768, H 1536: M = 640 8.3 against 12.1 us for cuBLAS + the row pass, 1920 20.6 / 30.0, 5120 55.6 / 87.8
-            op = _token_swiglu(single.device.index)
+            op = _token_swiglu(single.device.index, M)
             op.ext.gemm_swiglu(xt, _bf16_wab64(vpack["wab3"], up=True), h, op.nsm, 64, True, _PDL)
         elif up and b200 and p32 is not None and _B200_PAIR32 & 4 and p32[2] is not None and ws.shape[1] % 32 == 0:
             # B200 fp32, several samples (part 9): the CTA-pair expand with silu(a) b u in its epilogue ([a | b | u] never reaches HBM)
@@ -944,9 +1031,20 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         elif fused_expand:
             # expand + SwiGLU as one TF32 wgmma GEMM: xt is TF32-rounded by its row kernel and the weights once per pack, so the
             # TMA-fed (truncating) operands carry cuBLAS's rounding; [a | b] never reaches HBM
-            op = _token_swiglu(single.device.index)
-            ht = _swiglu_ht(M, ws.shape[1], op.nsm)
-            op.ext.gemm_swiglu(xt, _tf32_wab(wab_fp32, ht), h, op.nsm, ht)
+            from foldjet_engine.kernels._device import num_sms
+
+            nsm_ = num_sms(single.device.index)
+            ht = _n64_ht(M, ws.shape[1], nsm_) if n64 else 0
+            if ht:  # native 64-row tiles: h comes out rounded to TF32 (the squeeze's TMA-fed operand)
+                from .gemm_swiglu import GemmSwigluSm90
+
+                op = GemmSwigluSm90(single.device.index, False, True)
+                op.ext.gemm_swiglu_m64(xt, _tf32_wab(wab_fp32, ht), h, nsm_, ht)
+                sq64 = True
+            else:
+                ht = _swiglu_ht(M, ws.shape[1], nsm_)
+                op = _token_swiglu(single.device.index, M)
+                op.ext.gemm_swiglu(xt, _tf32_wab(wab_fp32, ht), h, op.nsm, ht)
         elif fp32:
             ab = torch.mm(xt, wab_fp32.t())
             swiglu_rows(ab, h)
@@ -963,11 +1061,18 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
                 swiglu_rows(ab, h)
                 keep.append(ab)
         else:
-            op = _token_swiglu(single.device.index)
+            op = _token_swiglu(single.device.index, M)
             ht = _swiglu_ht(M, ws.shape[1], op.nsm, bf16=True)
-            op.ext.gemm_swiglu(xt, wab if ht == 128 else _bf16_wab64(wab), h, op.nsm, ht, False, _PDL)
+            # ht 64 reads the pack's 128-unit tiles as they are (``pack128``): no re-tiled copy of the weights (9.5 us of a replay that repacks)
+            op.ext.gemm_swiglu(xt, wab, h, op.nsm, ht, False, _PDL, ht == 64)
         if f8 and "squeeze" in f8:
             y = _fp8.mm(*_fp8.rows_q8(h), f8w["squeeze"])
+        elif sq64 and _sk_squeeze(M, ws.shape[0]):
+            # h left the native expand rounded to TF32: the 128-row tile (two warpgroups x 64 rows) reads it as it is. Its 192-column tile fills the second wave
+            # that cuBLAS and the 64-row tile pay for (H100 graph, N 768, K 1536: M 2880 27.6 / 30.8 us, 3200 28.1 / 31.9, 3840 31.0 / 36.0)
+            y = _gemm_tf32_sk.mm(h, _gemm_tf32_sk.round_tf32(ws), _nsm(single.device))
+        elif sq64 and _n64_nt(M, ws.shape[0], _nsm(single.device)):
+            y = _gemm_tf32.mm64(h, _gemm_tf32.round_tf32(ws), _nsm(single.device), _n64_nt(M, ws.shape[0], _nsm(single.device)))
         else:
             y = torch.mm(h, ws.t())
         keep.append(h)  # (side stream: referenced until the join)
@@ -1003,6 +1108,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     vt_own = several and shared and 128 < L <= 256 and not vmn
     svt = None
     vt_main = fp32 and sfork is not None and (A * B == 1 or (several and L <= 128 and (shared or not gated))) and _B200_VT_MAIN and not vmn
+    if not b200 and fp32 and sfork is not None and plain and _h100_vt_main(L, pair.shape[-1], A * B):
+        vt_main = True  # v^T after the q | k | g GEMM: beside the pair pass instead of behind it on the side stream
     # (part 9) the pair GEMMs: five-sample L 128 rows (M a multiple of 128), the TF32 rounding of q | k | v fused only where no q / k norm
     # follows (cuBLAS is the faster GEMM alone)
     p32 = vpack.get("p32") if vmn and M % 128 == 0 and D == 768 else None
@@ -1081,7 +1188,19 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         elif b200:
             _b200_core(single.device, torch.float32, heads, D // heads)(qkvg, bias, 0, A, vt=vt)
         else:
-            attention.tf32_gated_inference(qkvg, vt, bias, 0, A, 2 * D, heads, D // heads, kmask=kmask)
+            attention.tf32_gated_inference(
+                qkvg,
+                vt,
+                bias,
+                0,
+                A,
+                2 * D,
+                heads,
+                D // heads,
+                kmask=kmask,
+                native64=n64 and L <= _N64_ATTN_MAXL,
+                t64=n64 and _t64_route(L, A),
+            )
     else:
         if b200:  # the masked keys are -1e30 in the bias (no key-tile skip on B200)
             core = _b200_core(single.device, torch.bfloat16, heads, D // heads)
@@ -1308,7 +1427,7 @@ def prebuild(target, rows):
 
     from foldjet_engine.kernels._prebuild import _kv
 
-    from . import train
+    from . import gemm_tf32, train
     from .gemm_swiglu import GemmSwigluSm90
 
     needed = set().union(*(r["kernels"] for r in rows)) if rows else set()
@@ -1329,6 +1448,12 @@ def prebuild(target, rows):
         yield _wide_ext
     if holds("cond_transition_gemm_swiglu"):
         yield functools.partial(GemmSwigluSm90, 0)
+        yield functools.partial(
+            GemmSwigluSm90, 0, True
+        )  # the ragged-tile build: M a multiple of 64 that is not of 128 (the odd multiples of 64)
+        yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
+        yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
+        yield functools.partial(GemmSwigluSm90, 0, False, True)
     # the opt-in FP8 route (docs/fp8.md, token_dit_fp8.active: bf16 inference at width 768): its e4m3 rows + expand / SwiGLU build
     if any(
         r["mode"] == "eval"
@@ -1483,9 +1608,7 @@ def _prebuild_sm80(rows):
     from foldjet_engine.kernels._prebuild import _kv
 
     # the A100 conditioning rows at d_cond 512 (inference and training: ``adaln/cuda/sm80/cond_ln_wide.cu``)
-    if any(
-        r["module"] in _SM80_TOKEN and int(_kv(r["dims"]).get("d_cond", 0)) in adaln_sm80.WIDE_COND for r in rows
-    ):
+    if any(r["module"] in _SM80_TOKEN and int(_kv(r["dims"]).get("d_cond", 0)) in adaln_sm80.WIDE_COND for r in rows):
         yield adaln_sm80._wide_ext_sm80
     yield gemm_epi_sm80._ext  # the fused-epilogue GEMMs of the token block, its transition and conditioning (width-independent)
     if any(r["module"] in _SM80_TOKEN and r["mode"] == "train" for r in rows):  # the training path's parameter casts (transition family)

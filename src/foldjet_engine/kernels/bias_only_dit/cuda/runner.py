@@ -521,10 +521,10 @@ class FusedBiasOnlyDiT:
                 wab = self.per[0]["wab"]
                 # its 128 x 256 tiles under-fill the SMs at few rows (<= half a wave) and lose a whole second wave just past one:
                 # there cuBLAS + the SwiGLU rows is faster (us: M128 10.6 -> 6.0, M640 10.6 -> 9.7, M1536 19.2 -> 17.6)
-                tiles = (xa.shape[0] // 128) * (wab.shape[0] // 256)
+                tiles = (-(-xa.shape[0] // 128)) * (wab.shape[0] // 256)
                 nsm = num_sms(idx)
                 small = _H100_EXPAND_ROWS and (tiles <= nsm // 2 or nsm < tiles <= nsm * 11 // 10)
-                self._ops[key] = gemm_swiglu.GemmSwigluSm90(idx) if gemm_swiglu.supported_sm90(xa, wab) and not small else None
+                self._ops[key] = gemm_swiglu.GemmSwigluSm90(idx, ragged=xa.shape[0] % 128 != 0) if gemm_swiglu.supported_sm90(xa, wab) and not small else None
             return self._ops[key]
         if key not in self._ops:
             from foldjet_engine.kernels.conditioned_transition.cuda import gemm_swiglu
@@ -907,7 +907,7 @@ class FusedBiasOnlyDiT:
 
     def _step(self, single, cond, P, out_dtype=None, kmask=None):
         S, B, L, D = single.shape
-        assert B == 1 and L % 128 == 0 and D == self.d
+        assert B == 1 and L % (64 if C.h100_enabled(single.device) else 128) == 0 and D == self.d
         M, nb = S * L, self.nb
         dev = single.device
         shared = cond.shape[0] == 1 or cond.stride(0) == 0

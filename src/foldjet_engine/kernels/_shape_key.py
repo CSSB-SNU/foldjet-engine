@@ -24,7 +24,7 @@ import zlib
 
 import torch
 
-TOKEN_SHAPES = (128, 256, 384, 512, 640, 768)
+TOKEN_SHAPES = (64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 704, 768)
 ATOM_SHAPES = (1024, 2048, 4096, 8192)
 #: atom_key's rungs: the atom ladder plus the token lengths (the DiT families run at both; the two ranges are disjoint).
 ATOM_KEY_BUCKETS = tuple(sorted(set(ATOM_SHAPES) | set(TOKEN_SHAPES)))

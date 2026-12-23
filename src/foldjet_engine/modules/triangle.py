@@ -122,7 +122,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         "cueq": 2,
         "cuda:a100_sm80": 6,
         "cuda:h100_sm90": 10,
-        "cuda:5090_sm120": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 75,
         "triton": 2,
     }
@@ -763,8 +763,8 @@ class TriangleAttention(_TriangleAttentionBase):
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 13,
-        "cuda:5090_sm120": 6,
+        "cuda:h100_sm90": 15,
+        "cuda:5090_sm120": 7,
         "cuda:b200_sm100": 77,
     }
 
@@ -820,9 +820,9 @@ class TriangleAttentionAF3(_TriangleAttentionBase):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
-        "cuda:5090_sm120": 6,
+        "cuda:5090_sm120": 7,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 14,
+        "cuda:h100_sm90": 19,
     }
 
     transposed_bias = False
@@ -864,7 +864,7 @@ class _TriangleAttentionFp32Softmax(_TriangleAttentionBase):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionBase.backend_versions,
-        "cuda:h100_sm90": 14,
+        "cuda:h100_sm90": 18,
     }
     #: RoseTTAFold3: the gate and the out-projection carry a bias.
     _projection_biases: bool = False
@@ -910,7 +910,7 @@ class TriangleAttentionRF3(_TriangleAttentionFp32Softmax):
 
     version = 3  # human-managed: bump when a change alters this class's accuracy or speed results
     # history: docs/version_history/modules.triangle.md
-    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionFp32Softmax.backend_versions, "cuda:5090_sm120": 6}
+    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionFp32Softmax.backend_versions, "cuda:5090_sm120": 7}
 
     _projection_biases = True
 
@@ -993,7 +993,7 @@ class TriangleAttentionChai1(_TriangleAttentionFp32Softmax):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionFp32Softmax.backend_versions,
-        "cuda:h100_sm90": 10,
+        "cuda:h100_sm90": 14,
     }
 
     untransposed_output = True
@@ -1010,7 +1010,7 @@ class TriangleAttentionChai1Confidence(_TriangleAttentionFp32Softmax):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         **_TriangleAttentionFp32Softmax.backend_versions,
-        "cuda:h100_sm90": 9,
+        "cuda:h100_sm90": 13,
     }
 
     dual_output = True
@@ -1436,8 +1436,8 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 8,
-        "cuda:5090_sm120": 5,
+        "cuda:h100_sm90": 10,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
         "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
         "cuda:a6000_sm86": 2,  # as the A5000
@@ -1656,8 +1656,8 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
         "anthropic": 3,
         "anthropic:a100_sm80": 4,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 4,
-        "cuda:5090_sm120": 5,
+        "cuda:h100_sm90": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
     }
 
@@ -1847,7 +1847,7 @@ class BidirectionalTriangleMultiplication(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,
         "cuda:h100_sm90": 6,
-        "cuda:5090_sm120": 5,
+        "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
         "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
         "cuda:a6000_sm86": 2,  # as the A5000

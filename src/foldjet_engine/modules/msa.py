@@ -207,7 +207,7 @@ class OuterProductMean(BackendModule, MasterWeights):
     backends = ("pytorch", "anthropic", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 5,  # Chai-1 products as the per-group skip launches where cuBLAS bmm / the batched launch are slower
-        "cuda:h100_sm90": 7,  # a B > 1 call no path takes whole runs one sample at a time
+        "cuda:h100_sm90": 8,  # d_msa 192 prologue on a 64-token tile; d_msa 256 prologue backward on a persistent balanced grid
         "triton": 2,
         "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
         "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
@@ -634,7 +634,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
-        "cuda:h100_sm90": 7,  # B > 1 runs one sample at a time (the kernels take one MSA stack)
+        "cuda:h100_sm90": 10,  # inference at N 192 / 320 / 448: pwa_fwd64 with a 6-slot ring, N 192 on it from S 512, N 448 on the split route from S 1024, measured cuBLASLt configurations of o at N 448, 4-warp pair softmax. Training unchanged
         "cuda:5090_sm120": 5,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
         "cuda:a5000_sm86": 1,  # the BIG width (d_msa 256, d_pair 512) at N 128 inference: o = w . v and the gate pass in one kernel on the natural [v | g] projection (pwa_wide_sm80 / wide_gate_sm86)

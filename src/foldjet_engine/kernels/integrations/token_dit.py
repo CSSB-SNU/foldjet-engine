@@ -12,7 +12,7 @@ use the native CUDA block by default; unsupported engine calls raise. Per-shape 
 Precision: the runner's, i.e. single's dtype (bf16, or fp32 on TF32 tensor cores at every head layout of LAYOUTS on B200); the
 step runs with autocast off.
 
-Lengths: on H100 L must be a multiple of 128 (the sm_90a core's tiles). On B200 any L >= 8: the sm_100a core takes a
+Lengths: on H100 L must be a multiple of 64 (the sm_90a cores take 128-row query tiles, or 64-row ones at the odd multiples). On B200 any L >= 8: the sm_100a core takes a
 multiple of 8 (its TMA maps are 3-D per sample, so tile tails load as zeros and stores clip), and ``update`` pads the other
 lengths to the next multiple of 8 -- single / cond with zero rows, the pair with zero rows and columns, the key mask with
 False -- and returns the first L rows.
@@ -200,11 +200,11 @@ def _check_native_fp32(module, single, cond, pair, compute_dtype):
         single.ndim != 4
         or single.shape[0] < 1
         or single.shape[1] != 1
-        or single.shape[2] < 128
-        or single.shape[2] % 128
+        or single.shape[2] < 64
+        or single.shape[2] % 64
         or single.shape[3] not in (768, 1024)
     ):
-        raise ValueError("Hopper FP32 token inference requires [A,1,L,768 or 1024] with L a multiple of 128")
+        raise ValueError("Hopper FP32 token inference requires [A,1,L,768 or 1024] with L a multiple of 64")
     A, _, L, _ = single.shape
     if (
         cond.ndim != 4
@@ -315,7 +315,7 @@ def serves(module, single, cond, pair, compute_dtype=None, extra=None):
 
         idx = single.device.index if single.device.index is not None else torch.cuda.current_device()
         return sm100.inference_core_supported(single.dtype, _pad8(single.shape[2]), d, a.n_head, idx)
-    return cap == (9, 0) and single.shape[2] % 128 == 0 and (a.n_head, d) in LAYOUTS
+    return cap == (9, 0) and single.shape[2] % 64 == 0 and (a.n_head, d) in LAYOUTS
 
 
 def _variant_default() -> tuple[float, ...]:

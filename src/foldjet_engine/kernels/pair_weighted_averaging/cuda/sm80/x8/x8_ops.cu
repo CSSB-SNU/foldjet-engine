@@ -8,6 +8,8 @@
 //   gate_out  GO_NW warps (16 rows each): the 8-warp tile of ops.cu needs 170 KiB at d_msa 192, past the A100's 163 KiB
 //   glue      4 warps (the d_msa 128 grid)
 //   dgv_bwd   a ring of 3 items (pwa_dgv_bwd_sm80.cuh NRING)
+// The five pwa_*_sm80.cuh next to this file are ops.cu's headers with the 8 x 8 widths admitted. They are separate files: ops.cu's extensions
+// (pwa_sm80, pwa_sm80_sm120) keep their sources, and so their build keys. The other headers come from the directory above (extra_include_paths).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -20,7 +22,7 @@
 #include "pwa_ln_v_sm80.cuh"
 #include "pwa_pair_bwd_sm80.cuh"
 #include "pwa_pair_fwd_sm80.cuh"
-#include "../../../_sm_count.cuh"
+#include "../../../../_sm_count.cuh"
 
 #ifndef GO_NW
 #define GO_NW 6

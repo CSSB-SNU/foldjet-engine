@@ -70,7 +70,7 @@ def h100_ext():
     k = _dir.parent.parent
     return load_extension(
         name="bias_only_dit_sm90a",
-        sources=[str(_dir / "pv_gate_inf.cu")],
+        sources=[str(_dir / "pv_gate_inf_sm90.cu")],
         extra_cuda_cflags=[
             *host_flags(),
             "-O3",
@@ -257,7 +257,7 @@ def core_supported(dtype: torch.dtype, L: int, d: int, h: int, device_index: int
     settings.bias_only_dit_core=0 turns it off.
     fp32: the TF32 core (``tf32.py``; same layouts and lengths), once the fp32 path's kernels load (``tf32_ready``)."""
     if h100_enabled(device_index):  # Hopper: ``pvx`` (bf16) / the TF32 wgmma core ``pvx32`` (fp32), head widths 32 / 48 / 64
-        return dtype in (torch.bfloat16, torch.float32) and d % h == 0 and (h, d // h) in LAYOUTS and L % 128 == 0 and 0 < L <= H100_MAX_L
+        return dtype in (torch.bfloat16, torch.float32) and d % h == 0 and (h, d // h) in LAYOUTS and L % 64 == 0 and 0 < L <= H100_MAX_L
     if dtype is torch.float32:
         if not (
             d % h == 0
@@ -1062,6 +1062,9 @@ def prebuild(target, rows):
         served = {"bfloat16" if r["dtype"] == "master" else r["dtype"] for r in rows}
         if served:
             yield sm80._ext
+        # the 64-query inference core of an odd multiple of 64 tokens (RTX 5090 only)
+        if target.arch == "sm120" and "bfloat16" in served:
+            yield sm80._n64_ext
         if "bfloat16" in served:
             yield functools.partial(_rows_ext, False)
         if "float32" in served:

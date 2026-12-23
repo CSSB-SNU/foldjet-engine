@@ -5,6 +5,7 @@
 
 from . import _h100_runtime as T
 from . import h100_b200style as K
+from . import h100_b200style_balance as _BAL
 from . import h100_wide_inference as BI
 
 
@@ -57,7 +58,7 @@ def narrow_last_block(body, d, bn):
 
 
 @T.device_cache
-def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
+def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=(), bal=False, t64=False):
     """rowpad: the any-L one-sample form (k3.cu ROWPAD: 64-token chunks of one pair row, padded planes); xbuf: residual / output
     tiles per warpgroup (k3.cu XBUF)."""
     bn, stages = cfg[:2]
@@ -72,11 +73,17 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
         assert body.count(anchor) == 1, anchor
         body = body.replace(anchor, "if constexpr (false)")
     old = "mw_b200style_k3reorder" if d == 512 else "mw_b200style_k3"
-    name = "mw_b200style_k3_static"
+    name = "mw_b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "")
     assert old in body
     body = body.replace(old, name)
     if d % bn:
         body = narrow_last_block(body, d, bn)
+    if t64:
+        assert not rowpad and not bal
+        body = patch_t64(body)
+    if bal:
+        assert not rowpad and not any("K3_XSPF=1" in e for e in extra)
+        body = _BAL.patch_k3(body)
     flags = [
         "-std=c++17",
         "-O3",
@@ -98,9 +105,10 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
         *([f"-DXBUF={xbuf}"] if xbuf != 1 else []),
         *extra,  # measurement builds only (e.g. -DK3_DIAG=1)
     ]
-    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k3_static").kernel(name)
+    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "")).kernel(name)
+    mt = 64 if t64 else 128
     if wstages:  # operand ring + weight ring + residual tiles + LN vectors / partials + barriers (k3.cu shared layout)
-        smem = stages * 128 * 128 + wstages * bn * 128 + xbuf * 2 * 64 * bn * 2 + 16 * d + 4096 + 3 * 512 + 16 * (stages + xbuf + wstages)
+        smem = stages * mt * 128 + wstages * bn * 128 + xbuf * 2 * 64 * bn * 2 + 16 * d + 4096 + 3 * 512 + 16 * (stages + xbuf + wstages)
     # resident weights (k3.cu K3_WRES, one column block): the operand ring holds 16 KB chunks only
     elif any("K3_WRES=1" in e for e in extra):
         smem = stages * 128 * 128 + (d // 64 + h // 64) * bn * 128 + xbuf * 2 * 64 * bn * 2 + 16 * d + 4096 + 3 * 512 + 16 * (stages + xbuf + 1)
@@ -140,3 +148,21 @@ def pipelined_kernel(d, h, cfg, save=False, extra=()):
     smem = BI._k3_smem(d, bn, stages)   # the k3.cu layout: ring, x / y tiles, fold vectors, LN partials, barriers
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
+
+
+def patch_t64(body):
+    """The ROWPAD K3 with a 64-token tile: one 64-token chunk of one pair row per CTA step, one consumer warpgroup (256 threads), operand slots of
+    [64 tok x 64 k]. The per-token arithmetic and the order of every accumulation are the 128-token tile's (measurement route)."""
+
+    def sub(old, new, count=1):
+        nonlocal body
+        assert body.count(old) == count, (old, body.count(old))
+        body = body.replace(old, new)
+
+    sub("MT = 128;", "MT = 64;")
+    sub("__launch_bounds__(384, 1)", "__launch_bounds__(256, 1)")
+    sub("i += 384", "i += 256", 2)
+    sub("mbar_init(empty + s, 8)", "mbar_init(empty + s, 4)")
+    sub("mbar_init(wempty + s, 8)", "mbar_init(wempty + s, 4)")
+    sub("              tma_load_2d(a + 8192, &p.tri, full + s, tok0 + 64, k * 64);\n", "")
+    return body

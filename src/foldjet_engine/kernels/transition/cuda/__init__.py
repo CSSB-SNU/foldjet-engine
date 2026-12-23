@@ -190,6 +190,16 @@ def prebuild(target, rows):
                     for c in configs:
                         builds.add((c["ctas"], c["dw_repl"], mode == "train", n))
                 builds.add((target.sms, fused_sm90a.DW_REPL, mode == "train", n))  # _ext_for: the fixed DW_REPL schedule
+        # the wave-balanced inference forward (tail build) at the row counts where it differs from the plain one
+        for ctas, repl, sv, n in [b for b in builds if len(b) == 4 and not b[2] and b[0] == target.sms]:
+            counts = set().union(*(c for (dt, m), c in shapes[(128, n)].items() if m == "eval" and dt != "float32"))
+            if any(fused_sm90a.tail_applies(m, target.sms, ctas, False) for m in counts):
+                builds.add((ctas, repl, sv, n, True))
+        # the native 64-row resident-weight inference forward (r64, n = 2) at the row counts where the default policy picks it
+        for ctas, repl, sv, n in [b for b in builds if len(b) == 4 and not b[2] and b[0] == target.sms]:
+            counts = set().union(*(c for (dt, m), c in shapes[(128, n)].items() if m == "eval" and dt != "float32"))
+            if any(fused_sm90a.t64_applies(m, False, n) == "r64" for m in counts):
+                builds.add((target.sms, fused_sm90a.DW_REPL, False, n, False, "r64"))  # the launch pins ctas = SMs, dw_repl = DW_REPL
         for args in sorted(builds):
             yield ft.partial(fused_sm90a._build_ext, *args)
         # the wide widths: every build _ext_for picks (the row count only selects a saved-a/b D512 cell)
@@ -236,6 +246,14 @@ def prebuild(target, rows):
 
         for d, n in sorted(k for k, v in shapes.items() if f32(*k, v)):
             yield ft.partial(fused_wide_sm90a._f32_ext, d, n)
+        # the D256 forward on 96-row tiles (bf16 and fp32 in one build per n), where a row count of the plan takes it
+        for (d, n), v in sorted(shapes.items()):
+            if d == 256 and n in fused_wide_sm90a.NS[256] and any(
+                mode == "eval" and fused_wide_sm90a.rt96_applies(256, m, target.sms) and (dt != "float32" or f32(d, n, {(dt, mode): c}))
+                for (dt, mode), c in v.items()
+                for m in c
+            ):
+                yield ft.partial(fused_wide_sm90a._rt96_ext, n)
         # fp32 with TF32 off (every float32 row): the IEEE fp32 chain (kernels/ieee_f32), the sm_80 sources built for sm_90a
         if any(dt == "float32" for v in shapes.values() for (dt, _m) in v):
             from foldjet_engine.kernels import ieee_f32

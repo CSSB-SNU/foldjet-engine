@@ -195,7 +195,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
         "cuda:a100_sm80": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the fused update's fp32 GEMMs follow the caller's TF32 setting (IEEE fp32: kernels/ieee_f32)
         "cuda:h100_sm90": 7,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the fp32 TF32 training backward's gate / dO / dd glue in one kernel
         "cuda:b200_sm100": 29,
-        "cuda:5090_sm120": 5,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
+        "cuda:5090_sm120": 7,  # inference of the composed path unpadded at the odd multiples of 64, bf16 and fp32 (64-query cores)
         "triton:a100_sm80": 2,
         "triton:h100_sm90": 2,
     }
@@ -401,6 +401,8 @@ class AttentionPairBias(BackendModule, MasterWeights):
             return True
         from foldjet_engine.kernels.integrations import attention_pair_bias_sm80 as sm80
 
+        if sm80.native64(single):
+            return False  # RTX 5090: the composed path's pair pass and core take an odd multiple of 64 as it is
         return extra_pair_bias is not None or sm80._step_refusal(self, single, pair, mask, False) is not None
 
     def _reads_ragged(self, single, pair) -> bool:
@@ -432,6 +434,7 @@ class AttentionPairBias(BackendModule, MasterWeights):
         L = single.shape[1]
         if (
             L % 128
+            and not (_devcap(single.device) == (9, 0) and L % 64 == 0)  # H100: the cores take 64-token tiles, an odd 64-multiple runs as it is
             and not self._cuda_grad(single, pair, extra_pair_bias)
             and self._pads(single, pair, mask, extra_pair_bias)
             and not self._reads_ragged(single, pair)

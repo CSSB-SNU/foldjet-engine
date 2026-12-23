@@ -96,7 +96,7 @@ No CUDA kernel here reads a launch-config table: tiles and groups are build defi
 | call | result |
 |---|---|
 | not CUDA / not sm_90 | refused |
-| inference: dtype other than bf16 / fp32 (fp32 = fp32 weights, no autocast), not `[A, 1, L, 768]` with L % 128 == 0 and L <= 3072, `(heads, head width)` not 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond not 384 / 768, pair not 128 / 256, n != 2, eps != 1e-5, mask not `[1, L]` | refused |
+| inference: dtype other than bf16 / fp32 (fp32 = fp32 weights, no autocast), not `[A, 1, L, 768]` with L % 64 == 0 and L <= 3072, `(heads, head width)` not 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond not 384 / 768, pair not 128 / 256, n != 2, eps != 1e-5, mask not `[1, L]` | refused |
 | training: the same with L <= 768, cond 384 or 768, pair 128 / 256 | refused |
 | B > 1 (a pair per sample, `single [1, B, L, d]`) | refused (PyTorch backend only) |
 

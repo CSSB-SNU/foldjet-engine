@@ -6,6 +6,7 @@ twice it in one direction at D64 / D128 (``_hidden_twice``: AF3 / Protenix templ
 from __future__ import annotations
 
 import functools
+import os
 
 import torch
 
@@ -181,6 +182,16 @@ def _one_chunk(module, pair, inference):
 #: first on an 80 GB card: the training step needs ~4.3 kB per pair at D128 bidirectional (L2560: 28 GB, so up to ~L4300) and
 #: ~2.1 kB at D64 (L2560: 13.5 GB per sample).
 TRAINING_GRANULE = 128
+#: The token counts inference takes natively (the 64-token bucket ladder): the K1 / K3 tiles run 64-token chunks of one pair row and
+#: L^2 % 128 == 0. Training takes multiples of ``TRAINING_GRANULE`` (training buckets are 128 tokens; no kernels for odd 64-multiples).
+#: ``TRAINING_GRANULE`` is also the pad length of ``_padded_inference`` (B samples at an L the kernels do not take).
+LENGTH_GRANULE = 64
+#: Inference of one sample at L % 128 == 64: the any-L row form (``rowpad``) instead of the token-flat path (A/B measurement switch)
+ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+#: A/B measurement switch (default off): the any-L row form at L % 128 == 0 as well (D256 / D384 / D512 one-direction inference)
+ROWPAD_EVEN128 = os.environ.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
+#: D256 one-direction inference at L192: the port (wave-balanced K1 / K3, ``h100_b200style.ODD64_BALANCE``) instead of the packaged K1 / K3
+D256_ODD64_PORT = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_L192_PORT", "1") != "0"
 MAX_TRAINING_LENGTH = 10240
 #: Inference takes any L >= MIN_INFERENCE_LENGTH: one sample pads to 16 inside K1 / K3 (planes [c, Np, Np], zero pad rows),
 #: B samples (whose K1 / K3 stack the samples without a pad) are padded to a multiple of 16 on the host when L is not one.
@@ -195,6 +206,10 @@ def _index_ok(pair) -> bool:
 
 def _training_length(n) -> bool:
     return n % TRAINING_GRANULE == 0 and TRAINING_GRANULE <= n <= MAX_TRAINING_LENGTH
+
+
+def _inference_length(n) -> bool:
+    return n % LENGTH_GRANULE == 0 and LENGTH_GRANULE <= n <= MAX_TRAINING_LENGTH
 
 
 def _batch_ok(pair, inference=False) -> bool:
@@ -239,7 +254,7 @@ def _legacy_native_faster(module, pair, inference):
             # K1 / K3 at L1536-2560 (record trimul_h100_bigl_20261030.md); D256 2-5 % faster at L256-2048 once its contraction takes the
             # measured cuBLASLt configurations (record trimul_h100_d256_20261031.md); below L256 D256 keeps the packaged K1 / K3 (the
             # port's extra fold launch: L128 0.89 / 1.01x Anthropic with / without a mask vs 0.83 / 0.92x)
-            return d == 256 and n < 256
+            return d == 256 and n < 256 and (n % 128 == 0 or not D256_ODD64_PORT)
         return (d, n) in _LEGACY_BIDIR_INFERENCE_CELLS
     return n in (384, 768) and d in _LEGACY_TRAINING_WIDTHS
 
@@ -250,7 +265,7 @@ def _b200style_serves(module, pair, inference=False, padded=False):
     does not take (L % 128 != 0), which ``update_inference`` pads to the next multiple of 128 (``_padded_inference``)."""
     if pair.ndim == 4 and pair.shape[0] == 1 and _legacy_native_faster(module, pair, inference):
         return False
-    if padded and (not inference or pair.ndim != 4 or pair.shape[0] == 1 or pair.shape[1] % TRAINING_GRANULE == 0):
+    if padded and (not inference or pair.ndim != 4 or pair.shape[0] == 1 or pair.shape[1] % LENGTH_GRANULE == 0):
         return False
     length = -(-pair.shape[1] // TRAINING_GRANULE) * TRAINING_GRANULE if padded else pair.shape[1]
     # one-sample, one-direction D256 / D384 inference at L % 128 != 0: the port's any-L form (K1 planes padded to 16, k3.cu ROWPAD),
@@ -261,10 +276,12 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         and not padded
         and pair.ndim == 4
         and pair.shape[0] == 1
-        and hasattr(module, "outgoing")
-        and pair.shape[-1] in (256, 384, *_INFER_WIDTHS)
+        and (hasattr(module, "outgoing") or pair.shape[-1] in (256, 384, 512))
+        and pair.shape[-1] != 512  # (no any-L K3 at D512: h100_b200style.rowpad_serves)
+        and pair.shape[-1] in (256, 384, 512, *_INFER_WIDTHS)
         and 16 <= pair.shape[1] <= MAX_TRAINING_LENGTH
-        and pair.shape[1] % TRAINING_GRANULE != 0
+        and (pair.shape[1] % TRAINING_GRANULE != 0 or ROWPAD_EVEN128)
+        and (ROWPAD_ODD64 or ROWPAD_EVEN128 or pair.shape[1] % LENGTH_GRANULE != 0)
     )
     if (
         not pair.is_cuda
@@ -275,7 +292,7 @@ def _b200style_serves(module, pair, inference=False, padded=False):
         or pair.shape[1] != pair.shape[2]
         or pair.shape[-1] not in (256, 384, 512, *_INFER_WIDTHS)
         or (pair.shape[-1] in _INFER_WIDTHS and not hasattr(module, "outgoing"))  # (one direction only)
-        or not (_training_length(length) or rowpad)
+        or not ((_inference_length(length) if inference else _training_length(length)) or rowpad)
         or not pair.is_contiguous()
         or (module.d_hidden != pair.shape[-1] and not _hidden_ne_width(module, pair))
         or module.ln_pair.eps != 1e-5
@@ -706,6 +723,14 @@ def _update_inference_one(module, pair, mask, *, bidirectional, out=None):
 #: residual / output tiles per warpgroup): D128 0.5-1 % faster than the packaged K1 / K3 at L768-1536, 4-7 % at L2048; D64 2-2.5 %
 #: at L1000-2048 (record trimul_h100_vs_anthropic_15pct_20261030.md); the packaged path stays faster below.
 ROWPAD_FROM = {64: 1000, 128: 768}
+#: One sample at L % 128 == 64 takes the any-L form from these lengths on (the packaged K1 / K3 pay a half-empty last tile there).
+ROWPAD_ODD64_FROM = {128: 64}
+#: One sample at these 128-multiple lengths takes the any-L form below ROWPAD_FROM too: a same-process ladder (D128, one direction, warm graph) measured it
+#: 0.94-0.97x the token-flat route at L64 / 256 / 384 / 512 / 640 and 1.06x (slower) at L128; and fp64 rms 2 % lower, max equal or lower.
+ROWPAD_B1_LENGTHS = {128: frozenset({64, 256, 384, 512, 640})}
+#: B samples (L % 16 == 0) take the any-L form from these lengths on: 0.80-0.99x the token-flat route at L64-704 (B3), same accuracy or better.
+ROWPAD_BATCH_FROM = {128: 64}
+ROWPAD64_SMALL = True
 
 
 def _rowpad_small(module, pair, mask, bidirectional):
@@ -717,7 +742,18 @@ def _rowpad_small(module, pair, mask, bidirectional):
         and pair.shape[-1] in ROWPAD_FROM
         and module.d_hidden == pair.shape[-1]
         and pair.shape[1] == pair.shape[2]
-        and ROWPAD_FROM[pair.shape[-1]] <= pair.shape[1] <= MAX_TRAINING_LENGTH
+        and (
+            ROWPAD_FROM[pair.shape[-1]] <= pair.shape[1]
+            or (ROWPAD64_SMALL and pair.shape[0] > 1 and ROWPAD_BATCH_FROM.get(pair.shape[-1], MAX_TRAINING_LENGTH + 1) <= pair.shape[1])
+            or (ROWPAD64_SMALL and pair.shape[0] == 1 and pair.shape[1] in ROWPAD_B1_LENGTHS.get(pair.shape[-1], ()))
+            or (
+                ROWPAD64_SMALL
+                and pair.shape[0] == 1
+                and pair.shape[1] % TRAINING_GRANULE == LENGTH_GRANULE
+                and pair.shape[1] >= ROWPAD_ODD64_FROM.get(pair.shape[-1], MAX_TRAINING_LENGTH + 1)
+            )
+        )
+        and pair.shape[1] <= MAX_TRAINING_LENGTH
         and pair.dtype == torch.bfloat16
         and pair.is_contiguous()
         and module.ln_pair.eps == 1e-5
@@ -862,7 +898,10 @@ def serves_single(module, pair: torch.Tensor) -> bool:
     return (
         (one.shape[-1] in SINGLE_TRAINING_WIDTHS or one.shape[-1] in _INFER_WIDTHS)
         and (
-            one.shape[-1] != 512 or _native_buckets_enabled(one) or _selected_native_training(module, one) or _b200style_serves(module, one)
+            one.shape[-1] != 512
+            or _native_buckets_enabled(one)
+            or _selected_native_training(module, one)
+            or _b200style_serves(module, one)
         )
         and _serves_one(module, one)
     )
