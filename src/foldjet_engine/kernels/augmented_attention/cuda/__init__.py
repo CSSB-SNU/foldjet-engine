@@ -239,6 +239,8 @@ def forward(qs, kb, vb, bb, km, A, L, qkvg=None, nh=H, dh=D):
 #: Build defines of the cores at a length that is an odd multiple of 64 (L % 128 == 64): one consumer warpgroup per CTA, so the query tile
 #: is 64 rows and divides L (the 128-row tile of the default build does not). The 128-multiples keep their builds (and their keys).
 ODD_FWD_DEFS: tuple[str, ...] = ("NWG=1",)
+TL_FWD_DEFS: tuple[str, ...] = ("RAGGED_Q=1", "NWG=1")  # ``attn_fwd_tl.cu``: the tight-extent inference core
+TL_TF32_DEFS: tuple[str, ...] = ("NWG=1",)  # ``attn_tf32_tl.cu``: the tight-extent TF32 inference core
 ODD_TF32_DEFS: tuple[str, ...] = ("NWG=1",)
 
 
@@ -279,6 +281,9 @@ def gated_inference(qkvg, bias_all, block, S, nh=H, dh=D, groups=1, kmask=None):
     ``kmask`` the bool key mask [1, L] (or [groups, L]) or None (``kernels._key_len``): the key blocks past its last attended key are skipped
     (the same bits)."""
     L = bias_all.shape[-1]
+    if L % 64:   # a tight extent (a multiple of 8, not of 64): 64-row query tiles, the last key block half real (``attn_fwd_tl.cu``)
+        _ext("attn_fwd_tl", fwd_defs(nh, dh) + TL_FWD_DEFS).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
+        return
     # 128-row query tiles, the half-empty last one not stored (``attn_fwd_rq.cu``); at L 192 two of them lose to three 64-row ones
     if odd_length(L) and L >= 320:
         _ext("attn_fwd_rq", fwd_defs(nh, dh) + ("RAGGED_Q=1",)).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
@@ -319,6 +324,9 @@ def tf32_gated_inference(qkg, vt, bias_all, block, S, goff, nh=H, dh=D, kmask=No
     ``conditioned_transition.cuda.key_perm`` order (masked keys -inf). Writes sigmoid(g) softmax(q k^T + bias) v over q.
     ``kmask`` the bool key mask [L] or None: as ``gated_inference``'s. ``native64``: the 64-row-tile build (one query warpgroup per CTA, the
     grid S x 16 x L / 64) at EVERY multiple of 64 -- the build the odd multiples always used; the default keeps the 128-row build at the even ones."""
+    if bias_all.shape[-1] % 64:  # a tight extent (a multiple of 8): 64-row tiles, the last key block partial (``attn_tf32_tl.cu``)
+        _ext("attn_tf32_tl", (*tf32_fwd_defs(nh, dh), *TL_TF32_DEFS)).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
+        return
     if t64:  # ``attn_tf32_t64kv.cu``: 64-row / 64-key tiles by design, every multiple of 64
         _ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS)).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
         return
@@ -537,6 +545,7 @@ def prebuild(target, rows):
             ext("attn_fwd", (*fd, "FWD_BF16=1"))
             ext("attn_fwd", (*fd, *ODD_FWD_DEFS))  # the odd multiples of 64: 64-row query tiles
             ext("attn_fwd_rq", (*fd, "RAGGED_Q=1"))  # the odd multiples of 64, inference core: 128-row tiles, ragged last
+            ext("attn_fwd_tl", (*fd, *TL_FWD_DEFS))  # tight extents (L % 64 != 0, L % 8 == 0): 64-row tiles, the last key block partial
         for nh, dh in layouts(_ATTN_BF16_BWD, "bf16"):
             fd = fwd_defs(nh, dh)
             for e in empty:
@@ -549,6 +558,7 @@ def prebuild(target, rows):
         # token DiT, float32 activations (TF32 tensor cores)
         for nh, dh in layouts(_ATTN_TF32_FWD, "f32"):
             ext("attn_tf32", tf32_fwd_defs(nh, dh))  # tf32_forward / tf32_gated_inference
+            ext("attn_tf32_tl", (*tf32_fwd_defs(nh, dh), *TL_TF32_DEFS))  # tight extents (L % 64 != 0, L % 8 == 0)
             ext("attn_tf32", (*tf32_fwd_defs(nh, dh), *ODD_TF32_DEFS))  # the odd multiples of 64
             ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS))  # native 64 inference forward, K / V multicast over a cluster of row tiles
         for nh, dh in layouts(_ATTN_TF32_BWD, "f32"):

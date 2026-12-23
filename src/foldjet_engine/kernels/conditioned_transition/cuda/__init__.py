@@ -131,10 +131,13 @@ def _token_swiglu(device_index, M=None):
     """The sm_90a SwiGLU GEMM; ``M`` the activation rows: a multiple of 64 that is not of 128 takes the ragged-tile build."""
     from .gemm_swiglu import GemmSwigluSm90
 
+    if M is not None and M % 64:  # a tight-extent step (rows a multiple of 8): the any-row-count build
+        return GemmSwigluSm90(device_index, tight=True)
     return GemmSwigluSm90(device_index, ragged=M is not None and M % 128 != 0)
 
 
 #: Hopper fp32 token inference: the expand GEMM with the SwiGLU in its epilogue on TF32 wgmma (False: cuBLAS + ``swiglu_rows``)
+_TIGHT_FUSED = os.environ.get("FOLDJET_ENGINE_TOKEN_TIGHT_FUSED", "0") == "1"
 _FP32_SWIGLU_GEMM = True  # expand + SwiGLU as one TF32 wgmma GEMM; xa is RNA-rounded by its row kernel (the TMA-fed operands truncate)
 _TF32_WAB: dict = _capture.weight_cache("conditioned_transition.tf32_wab")
 _BF16_WAB64: dict = _capture.weight_cache("conditioned_transition.bf16_wab64")  # the bf16 pack's SwiGLU rows per 64 (``_bf16_wab64``)
@@ -146,7 +149,7 @@ _PAIR_BIAS: dict = _capture.weight_cache(
 def _swiglu_gemm_ok(xa, wab) -> bool:
     return (
         torch.cuda.get_device_capability(xa.device) == (9, 0)
-        and xa.shape[0] % 64 == 0
+        and xa.shape[0] % 8 == 0  # (a last 128-row tile is ragged: ``gemm_swiglu_tl_sm90.cu`` serves a row count that is not a multiple of 64)
         and xa.shape[1] % 32 == 0
         and (wab.shape[0] // 2) % 128 == 0
         and wab.shape[1] == xa.shape[1]
@@ -621,7 +624,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         or pair.dtype != single.dtype
         or (B != 1 and single.dtype is not torch.bfloat16)  # B trunk_seeds: bf16 only (the TF32 core keeps one shared bias)
         or (heads, D) not in ((16, 768), (24, 768), (12, 768), (16, 1024))
-        or L % (128 if b200 else 64)
+        or L % (128 if b200 else 16 if (heads, D) == (16, 768) and (single.dtype is torch.bfloat16 or pair.shape[-1] == 128) else 64)  # H100: a tight extent (16 rows; ``attn_fwd_tl`` / ``attn_tf32_tl``, ``gemm_swiglu_tl``)
         or not (
             cond.shape[-1] in (384, 768)  # 768: ESMFold2's token DiT, conditioned at its own width
             or (cond.shape[-1] in WIDE_COND and not b200)  # 512: OpenDDE-v2 (H100, token_dit_wide.cu)
@@ -977,8 +980,12 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     x = single.new_empty((0 if fold else M, D), dtype=torch.float32)
     xa = single.new_empty((M, D))
     # the fused kernel loses to cuBLAS + the SwiGLU rows below ~768 rows (its 128 x 256 tiles leave SMs idle): measured per cell
-    n64 = _NATIVE64 and fp32 and not b200
-    fused_expand = fp32 and _FP32_SWIGLU_GEMM and not up and not b200 and M >= 768 and _swiglu_gemm_ok(xa, wab_fp32)
+    n64 = _NATIVE64 and fp32 and not b200 and M % 64 == 0  # (a tight extent, M not a multiple of 64: the 128-row tiles, ragged-M builds)
+    # (a tight extent, M not a multiple of 64: the 128-row tile of the fused expand is slower than cuBLAS + the SwiGLU rows -- H100 graph, A 5, 36.5 us fused at M = 800 against
+    # ~31 us -- and the native 64-row tiles need M % 64: off unless FOLDJET_ENGINE_TOKEN_TIGHT_FUSED=1)
+    fused_expand = (
+        fp32 and _FP32_SWIGLU_GEMM and not up and not b200 and M >= 768 and _swiglu_gemm_ok(xa, wab_fp32) and (M % 64 == 0 or _TIGHT_FUSED)
+    )
     # EXPERIMENTAL e4m3 placements (opt-in, default off: ``token_dit_fp8.PLACES`` empty -> f8 empty, the bf16 route below unchanged)
     # (``identity``: Chai-1's form, the parallel block with the identity AdaLN, no up-gate / k-q LayerNorm / per-head q-k norm: expand, out,
     # squeeze only,
@@ -1511,6 +1518,7 @@ def prebuild(target, rows):
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
         yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
+        yield functools.partial(GemmSwigluSm90, 0, False, False, True)  # the any-row-count build (tight extents, gemm_swiglu_tl_sm90.cu)
     # the opt-in FP8 route (docs/fp8.md, token_dit_fp8.active: bf16 inference at width 768): its e4m3 rows + expand / SwiGLU build
     if any(
         r["mode"] == "eval"
