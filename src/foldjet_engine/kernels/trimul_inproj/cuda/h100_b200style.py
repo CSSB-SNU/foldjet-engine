@@ -115,6 +115,8 @@ def unpad_rows(length):
 _FROZEN = [False]
 #: With the frozen forms and no weight gradient: gate / LN_in / LN_out backward skip the dead pad tokens (key >= R: outside the contraction block)
 PAD_SKIP = _sw.ENV.get("FJ_TM_PAD_SKIP", "1") != "0"
+#: Frozen skip backward (design): the dt GEMM without the cuBLAS workspace (no memset node) and one memset for s1 / s2 instead of two fills; bit-identical. FJ_TM_FROZEN_GLUE=0 disables.
+FROZEN_GLUE = _sw.ENV.get("FJ_TM_FROZEN_GLUE", "1") != "0"
 #: Same route: the dxn GEMM runs per pair row over the R live key tokens (a strided batch of R GEMMs [R, 1280] x [1280, 256]) instead of the padded Lp tokens
 DXN_LIVE = _sw.ENV.get("FJ_TM_DXN_LIVE", "1") != "0"
 #: Same route: the backward K1 reads and writes only the live keys (dplane loads, dcat stores through key-clipped 3-D maps; no xn emission)
@@ -620,6 +622,15 @@ def _contract(ab, d, direction, out=None, table=None):
     if _h100_fp8.CONFIG is not None and out is None and direction != 0:  # experimental opt-in FP8 planes; unset = the bf16 route
         return _h100_fp8.contract(ab, d, direction, lambda planes, hd, dr: _contract_bf16(planes, hd, dr, table=table))
     return _contract_bf16(ab, d, direction, out, table)
+
+
+def _mm_nows(a, b):
+    """``torch.mm(a, b)`` through cublasGemmStridedBatchedEx without a cuBLAS workspace: the same nvjet product (stream-K scheduler variant), no workspace memset node before it."""
+    from ._h100_bmm_rect import _gemm
+
+    out = a.new_empty((a.shape[0], b.shape[1]))
+    _gemm(a.unsqueeze(0), b.unsqueeze(0), out.unsqueeze(0))
+    return out
 
 
 def _contract_bf16(ab, d, direction, out=None, table=None):
@@ -1128,7 +1139,12 @@ def backward(
         dy2 = dy.contiguous().view(x.shape[1] * x.shape[2], d) if unpad else dy.contiguous().view(m, d)
         dpr = x.new_empty((m, d))
         dcat = x.new_empty((m, 2 * p + d))
-        s1, s2 = torch.empty_like(mu), torch.empty_like(mu)
+        glue = skip_dead and FROZEN_GLUE   # frozen skip path: one memset for s1 / s2, the dt GEMM without the cuBLAS workspace memset
+        if glue:
+            s12 = torch.zeros((2, *mu.shape), dtype=mu.dtype, device=mu.device)
+            s1, s2 = s12[0], s12[1]
+        else:
+            s1, s2 = torch.empty_like(mu), torch.empty_like(mu)
         acc = x.new_empty((4 * d + 2 * h,), dtype=torch.float32)
         rows = (d, h) in BWD_ROWS
         assert rows or not skip
@@ -1157,7 +1173,7 @@ def backward(
             from . import h100_b200style_unpad as UP
 
             if skip_dead:
-                UP.gate_bwd_skip(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, n, x.shape[1])
+                UP.gate_bwd_skip(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, n, x.shape[1], zeroed=glue)
             else:
                 UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad)
         else:
@@ -1175,7 +1191,7 @@ def backward(
         elif skip_dead:
             from . import h100_b200style_unpad as UP
 
-            UP.lnout_bwd_skip(G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"), tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
+            UP.lnout_bwd_skip(_mm_nows(wp.t(), dpr.t()) if glue and G._selection(d, h, n, "dt", m) is None else G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"), tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
         else:
             (functools.partial(RW.lnout_bwd, E) if rows else E.lnout_bwd)(
                 G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"),

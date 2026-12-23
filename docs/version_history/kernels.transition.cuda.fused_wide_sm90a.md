@@ -25,3 +25,5 @@ What was learned (ablations at M = 43264):
 - Remaining exposed epilogue 29 us: no x / dy loads 100.7 us, no dx read-back / store 104.6, no pass 2 94.2: spread over loads, math, stores -- the kernel is close to HBM-bound (243 MB per call, 2.2 TB/s).
 - Negative: L2 prefetch of the next tile's x / dy rows (0.95x), one-slab release lag `wgmma_wait<1>` (0.99x), batching pass 2 by 8 groups per `__syncwarp` (1.02-1.04x).
 - Register pool: 640 threads launch at 96 registers; `setmaxnreg.inc` can only draw on registers released by `dec` (not on unallocated ones): a 136-register request for two epilogue warpgroups deadlocks.
+
+- (2026-12-24, n1ef2): the epilogue-warpgroup dxln (``FJE_T256_FROZEN_EPI=1``) on the real ef2inv step (kernel table of 4 replayed steps, H100): ``wide_dxln_frozen_kernel`` 6.02 -> ``wide_dxln_frozen_epi_kernel`` 5.83 ms per step (-0.19 ms = 0.17 % of the 110 ms step, 1.03x on the kernel; the other Transition kernels unchanged). Bit-identical but below the 1.05x rule on the kernel and negligible on the step: left default OFF.

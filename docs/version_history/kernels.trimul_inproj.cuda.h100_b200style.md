@@ -33,3 +33,7 @@
 ## shared pair mask / saved-statistics split (frozen unpadded)
 
 - (2026-12-23, g1ef2): the frozen unpadded route builds its pair-mask plane once per capture and brow count (``shared_form``, env ``FJ_TM_SHARED_KEEP``), and the backward splits the saved LN statistics by one transposed copy (``xs.t().contiguous()``) instead of two strided copies. Outputs bit-identical.
+
+## frozen backward glue (2026-12-24, n1ef2)
+
+- (2026-12-24, n1ef2): the frozen skip backward (design: ``unpad`` + ``PAD_SKIP``, no weight gradient) makes its dt GEMM (``wp.T @ dpr.T``) through ``cublasGemmStridedBatchedEx`` without a cuBLAS workspace (``_mm_nows``; the same nvjet 168x128 / 176x128 product, stream-K scheduler variant, no memset node and its 4-5 us launch gap before it) and zeroes s1 / s2 with one memset instead of two fill kernels (``FROZEN_GLUE``, env name ``FJ_TM_FROZEN_GLUE``, default on). y and dx bit-identical (``test_frozen_glue_is_bit_identical``). H100, module (L = 200, fwd + bwd, CUDA graph, alternating, 20 reps): 516.6 -> 513.1 us outgoing, 516.5 -> 512.8 incoming (0.7 %); real ef2inv step (3 designs per process, 4 alternating process pairs, designs 1-2 of each): 110.45 -> 110.05 ms/step (median, min-max 110.39-112.07 vs 109.99-110.37).

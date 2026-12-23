@@ -109,3 +109,34 @@ def test_frozen_forms_graph_replay():
         torch.cuda.synchronize()
         assert torch.equal(out["y"], y0)
         assert _rms(out["dx"], dx0)[1] <= 1e-2 * float(dx0.abs().max())
+
+
+@pytest.mark.parametrize("length,partial_mask", [(208, False), (195, True), (201, True)])
+def test_frozen_glue_is_bit_identical(length, partial_mask):
+    """FROZEN_GLUE (the dt GEMM without the cuBLAS workspace memset, one memset for s1 / s2) leaves y and dx bit for bit as the two-fill / torch.mm route."""
+    _needs_h100()
+    torch.manual_seed(0)
+    module = TriangleMultiplication(d_pair=256, d_hidden=256, outgoing=True, p_drop=0.0, master_weights=True, backend="cuda").cuda()
+    with torch.no_grad():
+        randomize(module, torch.Generator(device="cuda").manual_seed(1))
+    for p in module.parameters():
+        p.requires_grad_(False)
+    pair = torch.randn(1, length, length, 256, device="cuda", dtype=torch.bfloat16) * 0.5
+    cot = torch.randn_like(pair) * 0.1
+    keep = torch.ones(1, length, dtype=torch.bool, device="cuda")
+    if partial_mask:
+        keep[:, length - 7 :] = False
+    lp = trimul_h100.training_pad(length)
+    old = HB.FROZEN_GLUE
+    try:
+        for outgoing in (True, False):
+            module.outgoing = outgoing
+            outs = []
+            for glue in (False, True):
+                HB.FROZEN_GLUE = glue
+                for _ in range(2):
+                    res = _step(module, pair, cot, keep, lp)
+                outs.append(res)
+            assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1]), (length, outgoing)
+    finally:
+        HB.FROZEN_GLUE = old

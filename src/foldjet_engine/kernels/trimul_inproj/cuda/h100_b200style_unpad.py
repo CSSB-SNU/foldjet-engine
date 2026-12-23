@@ -231,11 +231,12 @@ def _rows(length):
     return unpad_rows(length)
 
 
-def gate_bwd_skip(dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, n, length):
-    """``gate_bwd`` without the weight-gradient sums, dead pad tokens (key >= R) skipped."""
+def gate_bwd_skip(dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, n, length, zeroed=False):
+    """``gate_bwd`` without the weight-gradient sums, dead pad tokens (key >= R) skipped. ``zeroed``: s1 / s2 already zero (one memset by the caller)."""
     m, d = dpr.shape
-    s1.zero_()
-    s2.zero_()
+    if not zeroed:
+        s1.zero_()
+        s2.zero_()
     blocks = A.GATE_BLOCKS_SMALL if m < 384 * 384 else A.GATE_BLOCKS
     part = torch.empty((blocks * 2 * d,), device=dy.device, dtype=torch.float32)
     _launch_skip("mw_unpad_gate_256_skip", (blocks, 1, 1), [dy, pv, gv, ds, vec, mu, rs, dpr, dg, s1, s2, part, dg.stride(0), m, n, length, _rows(length)])
