@@ -10,6 +10,7 @@ head-major (a fused WMMA LayerNorm + projection kernel measured 3.4-3.6x slower 
 # history: docs/version_history/kernels.conditioned_transition.cuda.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -137,7 +138,7 @@ def _token_swiglu(device_index, M=None):
 
 
 #: Hopper fp32 token inference: the expand GEMM with the SwiGLU in its epilogue on TF32 wgmma (False: cuBLAS + ``swiglu_rows``)
-_TIGHT_FUSED = os.environ.get("FOLDJET_ENGINE_TOKEN_TIGHT_FUSED", "0") == "1"
+_TIGHT_FUSED = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_TIGHT_FUSED", "0") == "1"
 _FP32_SWIGLU_GEMM = True  # expand + SwiGLU as one TF32 wgmma GEMM; xa is RNA-rounded by its row kernel (the TMA-fed operands truncate)
 _TF32_WAB: dict = _capture.weight_cache("conditioned_transition.tf32_wab")
 _BF16_WAB64: dict = _capture.weight_cache("conditioned_transition.bf16_wab64")  # the bf16 pack's SwiGLU rows per 64 (``_bf16_wab64``)
@@ -348,11 +349,11 @@ _PDL = True
 #: ``resgate_out_adaln_in_cf``, which writes that output and the next block's AdaLN rows (the same fp32 operations in the same order, the output
 #: rounded to bf16 before the LayerNorm reads it: the bits of the two passes). A block that is not handed the pending output flushes the
 #: pending pass first, and the stack flushes in a ``finally``. ``FOLDJET_ENGINE_TOKEN_CHAIN=0`` turns the chain off.
-CHAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_CHAIN", "1") != "0"
+CHAIN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_CHAIN", "1") != "0"
 #: Boltz-2's up-gate expand of a bf16 H100 step: up to this many rows (A B L) cuBLAS + the SwiGLU row pass, above it the SwiGLU GEMM with the
 #: gate in its epilogue. H100 graph replay, K 768, hidden 1536: M = 128 6.6 us cuBLAS + rows against 9.0 fused, M = 256 8.4 against 9.1 (the
 #: fused kernel's 128 x 192 tiles leave SMs idle), M = 640 12.1 against 8.3.
-_UP_CUBLAS_MAX_ROWS = int(os.environ.get("FOLDJET_ENGINE_TOKEN_UP_CUBLAS_ROWS", "256"))
+_UP_CUBLAS_MAX_ROWS = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_UP_CUBLAS_ROWS", "256"))
 _CHAIN: dict = {"defer": False, "pending": None}
 
 
@@ -472,7 +473,7 @@ _STATIC_PACKS: dict = _capture.weight_cache(
 )  # the weight packs of the blocks with model options (``token_inference``)
 _NO_GATE = 1.0e4  # gate logits of a block without a gating query: sigmoid(1e4) == 1.0 in fp32
 #: B200 bf16 inference with B trunk_seeds: every fold in one core launch (0: one launch per fold)
-_B200_FOLDS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
+_B200_FOLDS = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
 #: B200 bf16 inference: the pair pass on a side stream too, issued after the folded conditioning GEMM (part 3: 1-8 % faster at L 128 -
 #: 512; part 2 had measured the fork 1-10 % slower with the pair pass issued first, where it held the SMs the chain needed).
 #: OFF by default (FOLDJET_ENGINE_TOKEN_B200_BF16_FORK=1 turns it on): with several shapes' sampler graphs alive in one process
@@ -480,45 +481,45 @@ _B200_FOLDS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
 #: 12,
 #: 27 targets: 9 of 27); with the fork off 12 / 12 finite. Recording the side-stream outputs on the caller's stream did not fix it: cause
 #: open.
-_B200_BF16_FORK = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_BF16_FORK", "0") == "1"
+_B200_BF16_FORK = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_BF16_FORK", "0") == "1"
 #: H100 fp32 inference inside a capture: the B200 fp32 schedule's side stream (the pair pass and the gates' GEMM beside the chain, v^T beside the q / k GEMM,
 #: joined before the core): the same kernels, so the outputs are bitwise those of the one-stream order (0: one chain)
-_H100_STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_STREAMS", "1") != "0"
+_H100_STREAMS = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_H100_STREAMS", "1") != "0"
 #: B200 fp32 inference inside a capture, one sample: the v^T GEMM on the chain (0: beside it)
-_B200_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_MAIN", "1") != "0"
+_B200_VT_MAIN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_VT_MAIN", "1") != "0"
 #: B200 fp32 inference inside a capture, several samples (round 3 part 6, measured per row): v^T on the chain at L 128 when the
 #: conditioning is shared by the samples or there is no gating query (the chain to the core is short there: the side stream's pair pass
 #: + v^T were the longer path; Chai-1 r110 / r111 96.1 -> 94.1 us, shared-cond rows 2-11 % faster; per-sample rows with a gate 2-9 %
 #: slower, left beside); on a stream of its own at L 256 with a shared conditioning (beside the q | k rows and the pair pass:
 #: Boltz-2 r183 132.8 -> 126.9 us). 0: v^T beside the chain as before
-_B200_VT_RULE = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_RULE", "1") != "0"
+_B200_VT_RULE = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_VT_RULE", "1") != "0"
 #: B200 fp32 inference without a gating query (Chai-1): the gate columns from the q | k | g GEMM (zero rows, bias +1e4; 0: fill + a q | k
 #: GEMM)
-_B200_NOGATE_GEMM = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_NOGATE_GEMM", "1") != "0"
+_B200_NOGATE_GEMM = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_NOGATE_GEMM", "1") != "0"
 #: B200 fp32: the pair -> bias pass and the v^T GEMM of a captured inference step as a parallel branch of the graph, joined before the
 #: core (``bias_only_dit.cuda.side``; FOLDJET_ENGINE_TOKEN_B200_STREAMS=0: one chain). The pair pass is the largest stage of a step whose
 #: bias is rebuilt per replay (36 of 213 us at L 768 bf16, 115 of 372 us fp32) and reads nothing of the conditioning / single chain.
-_B200_STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
+_B200_STREAMS = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
 #: B200 fp32 inference, several samples: one q | k | v | g GEMM, v read MN-major by the core (``-DVMN``; 0: the v^T GEMM)
-_B200_VMN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VMN", "1") != "0"
+_B200_VMN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_VMN", "1") != "0"
 #: B200 parallel blocks inside a capture: the transition on its own stream beside the attention (0: on the chain after it)
-_B200_PAR = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAR", "1") != "0"
+_B200_PAR = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_PAR", "1") != "0"
 #: B200 fp32 inference, several samples (part 9): the CTA-pair TF32 GEMMs (``pair32``) for q | k | v | g with the TF32 rounding of q | k | v
 #: in
 #: the epilogue, the out projection and the up-gate expand with the SwiGLU epilogue (0: cuBLAS + the row passes)
-_B200_PAIR32 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAIR32", "5"))  # bits: 1 q | k | v | g, 2 out projection, 4 expand
+_B200_PAIR32 = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_PAIR32", "5"))  # bits: 1 q | k | v | g, 2 out projection, 4 expand
 
 
 #: fp32 token inference on the NATIVE 64-ROW TILES (``gemm_swiglu_m64_sm90.cu``, ``gemm_tf32_m64_sm90.cu``, the attention core's 64-row build at every L):
 #: every tile is 64 rows by design, valid at each multiple of 64 (``FOLDJET_ENGINE_TOKEN_NATIVE64``: 1 on, 0 off)
-_NATIVE64 = os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64", "1") != "0"
+_NATIVE64 = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_NATIVE64", "1") != "0"
 #: relative time of a tile per 64 rows by its width (the MMA work is linear in it; H100, graph)
 #: the 64-row attention core serves the even lengths up to this (the odd ones always take it); above, the 128-row build is faster (L 704: 104 us against 82
 #: at five samples)
-_N64_ATTN_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL", "0"))
+_N64_ATTN_MAXL = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL", "0"))
 #: ``attn_tf32_t64kv.cu`` (native 64-row / 64-key tiles, K / V multicast): the inference core up to this length (``FOLDJET_ENGINE_TOKEN_T64_MAXL``; 0: never; -1, the
 #: default: the measured table of ``_t64_route``)
-_N64_T64_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_T64_MAXL", "-1"))
+_N64_T64_MAXL = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_T64_MAXL", "-1"))
 
 
 def _t64_route(L: int, samples: int) -> bool:
@@ -530,7 +531,7 @@ def _t64_route(L: int, samples: int) -> bool:
     return samples >= 4 and (L // 64) % 2 == 1 and L >= 320 and L % 64 == 0
 
 
-_N64_FIXED = float(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_FIXED", "16"))
+_N64_FIXED = float(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_NATIVE64_FIXED", "16"))
 
 
 def _n64_pick(M: int, width: int, nsm: int, opts) -> int:
@@ -566,7 +567,7 @@ def _nsm(device) -> int:
 
 
 #: H100 fp32 inference inside a capture: v^T on the chain at the measured calls of ``_h100_vt_main`` (0: always behind the pair pass)
-_H100_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_VT_MAIN", "1") != "0"
+_H100_VT_MAIN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_H100_VT_MAIN", "1") != "0"
 
 
 def _h100_vt_main(L: int, d_pair: int, samples: int) -> bool:

@@ -3,6 +3,7 @@
 Save x_n, left/right, tri and packed weights. Projections/gates and output LN
 are recomputed on chip by backward. All activations belong to one forward.
 """
+from foldjet_engine import _switches as _sw
 
 import json
 import os
@@ -23,10 +24,10 @@ from foldjet_engine.kernels.trimul_inproj.cuda.h100_single_b7 import Plan as Fro
 
 #: False (``FJE_TRIMUL_FROZEN_BWD=0``, or set before a graph is captured: the A/B switch): a call in which no parameter requires grad runs the full
 #: backward (weight, LayerNorm-affine and bias gradients made and dropped) like any other
-FROZEN_BWD = os.environ.get("FJE_TRIMUL_FROZEN_BWD", "1") != "0"
+FROZEN_BWD = _sw.ENV.get("FJE_TRIMUL_FROZEN_BWD", "1") != "0"
 #: AlphaFold 2 (the biased members): opt-in (``FJE_TRIMUL_FROZEN_AF2=1``), off by default -- the BindCraft2 captured step gains 1.017x from it
 #: (below the 1.05x a change must give; docs/version_history/kernels.trimul_inproj.cuda.h100_single.md)
-FROZEN_AF2 = os.environ.get("FJE_TRIMUL_FROZEN_AF2", "0") == "1"
+FROZEN_AF2 = _sw.ENV.get("FJE_TRIMUL_FROZEN_AF2", "0") == "1"
 
 
 @lru_cache(None)

@@ -13,6 +13,7 @@ what the step itself adds. A case that does not fit is ``skipped`` (out of memor
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import copy
 import gc
@@ -100,7 +101,7 @@ def run(cfg, out_path: str) -> list[dict]:
                 except Exception as exc:  # recorded, never re-routed
                     oom = isinstance(exc, torch.cuda.OutOfMemoryError)
                     rec.update(status="skipped" if oom else "failed", reason=f"{type(exc).__name__}: {str(exc).strip()[:500]}")
-                    if os.environ.get("SPEED_TRACEBACK"):
+                    if _sw.ENV.get("SPEED_TRACEBACK"):
                         traceback.print_exc()
                 finally:
                     gc.collect()

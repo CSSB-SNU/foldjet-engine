@@ -10,6 +10,23 @@ import functools
 
 import pytest
 
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--switch",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="set a foldjet_engine development switch (foldjet_engine._switches) for the whole run; the switches have no environment variable",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    from foldjet_engine import _switches
+
+    _switches.apply_pairs(config.getoption("--switch"))
+
+
 #: marker -> the CUDA capability it needs
 CARDS = {"h100": (9, 0), "a100": (8, 0), "rtx5090": (12, 0)}
 

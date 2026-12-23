@@ -13,6 +13,7 @@ k"; the tests open them). FP8 off stays bit-identical: no q / k pass, no e4m3 ca
 - CUDA-graph replay == eager (calibrated site); an uncalibrated capture declines the q / k part; graph == eager.
 - Gates / status: a closed gate means not served (``status()["triattn"]["qk"]`` False, counters 0); route stats keys.
 """
+from foldjet_engine import _switches as _sw
 
 import copy
 
@@ -353,7 +354,7 @@ def test_shipped_gates_are_the_measured_ones() -> None:
     from the module, not from an environment variable of this process."""
     import os
 
-    if "FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS" not in os.environ:
+    if "FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS" not in _sw.ENV:
         assert set(_SHIPPED) == {"fused", "unfused", "d64"}
         # measured: the front-written e4m3 rows win from S = 1024; the 64-channel core has no front
         assert _SHIPPED["fused"] == 1024 and _SHIPPED["unfused"] == 1024 and _SHIPPED["d64"] >= 1 << 30

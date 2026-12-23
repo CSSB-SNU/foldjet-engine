@@ -22,6 +22,7 @@ Numerics differ from the Triton path in the last bf16 ulp, not in the contract: 
 are the same LayerNorm statistics, the intermediate roundings happen at the same places, and
 ``dgamma``/``dbeta`` are summed in a fixed CTA order (no atomics), so a replay is bit-identical.
 """
+from foldjet_engine import _switches as _sw
 
 import functools
 import itertools
@@ -50,7 +51,7 @@ DW_REPL = 8
 NS = (4, 2)
 #: False (``FJE_TRANSITION_FROZEN_BWD=0``, or set before a graph is captured: the A/B switch): a call in which no parameter requires grad runs
 #: the full backward (weight role and partial reductions) like any other
-FROZEN_BWD = os.environ.get("FJE_TRANSITION_FROZEN_BWD", "1") != "0"
+FROZEN_BWD = _sw.ENV.get("FJE_TRANSITION_FROZEN_BWD", "1") != "0"
 
 
 @functools.lru_cache(maxsize=1)

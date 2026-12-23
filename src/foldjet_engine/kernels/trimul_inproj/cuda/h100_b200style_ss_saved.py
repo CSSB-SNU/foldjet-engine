@@ -1,4 +1,5 @@
 """Shared-resident front retaining half of the input-LN values in registers."""
+from foldjet_engine import _switches as _sw
 
 import os
 
@@ -9,12 +10,12 @@ from . import h100_uni_wide_inference as I
 
 #: The wave-balanced schedule (h100_b200style_balance.patch_sssave) for the calls whose last wave of 128-token tiles is mostly idle;
 #: FOLDJET_ENGINE_TRIMUL_K1_SAVE_BALANCE=0 switches it off
-BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_BALANCE", "1") != "0"
+BALANCE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_BALANCE", "1") != "0"
 
 
 #: The native 64-token fronts (h100_b200style_ss_t64, k1sssave_t64.cu) instead of the 128-token ones: "bwd" (default: the backward front only, 5-8 %
 #: faster than the 128-token one; the forward front measures 0-4 % slower), "1" (both), "0" (neither); FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64
-NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64", "bwd")
+NATIVE64 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64", "bwd")
 
 
 def _config(d, backward):

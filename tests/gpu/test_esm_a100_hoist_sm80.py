@@ -37,7 +37,7 @@ def _inputs(a, n, real, dtype, seed=1):
 
 
 def _run(blk, s, c, z, mask, rope, hoist, monkeypatch):
-    monkeypatch.setenv("FOLDJET_ENGINE_ESM_A100_HOIST", hoist)
+    monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_ESM_A100_HOIST", hoist)
     with torch.no_grad():
         return blk(s, c, z, mask=mask, rope=rope).clone()
 

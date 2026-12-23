@@ -1,4 +1,5 @@
 """Shared-resident front retaining half of the input-LN values in registers."""
+from foldjet_engine import _switches as _sw
 
 import os
 
@@ -7,7 +8,7 @@ from . import _h100_runtime as T
 from . import h100_uni_wide_inference as I
 
 #: The wave-balanced forward front (h100_b200style_balance.patch_ss); FOLDJET_ENGINE_TRIMUL_K1_BALANCE=0 switches it off
-BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
+BALANCE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
 
 
 def _config(d, backward):

@@ -11,6 +11,7 @@ dA = b dO^T, dB = a dO (two batched GEMMs); the projection / LayerNorm backward 
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -295,7 +296,7 @@ def forward(module, msa, mask, token_asym_id=None, residual=None):
 # ----
 #: the shortest MSA depth S (padded rows of the call) that takes the e4m3 product; below it the bf16 batched GEMM runs unchanged
 # default: never (measured a net loss at every S, docs/fp8.md); 0 = every depth
-F8_MIN_S = int(os.environ.get("FOLDJET_ENGINE_OPM_FP8_CHAI_MINS", str(1 << 40)))
+F8_MIN_S = int(_sw.ENV.get("FOLDJET_ENGINE_OPM_FP8_CHAI_MINS", str(1 << 40)))
 
 
 @functools.cache

@@ -4,6 +4,7 @@ kernels' structure and the forward kernels' (``tf32_fwd``) TF32 layouts. Host si
 # history: docs/version_history/kernels.swa_dit.cuda.sm100.tf32_bwd.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 
@@ -482,13 +483,13 @@ class DwTf32:
     #: to 2048 rows, 8 above (B200, graph replay of the step: ESMFold2 master L 2048 102.2 -> 96.2 us with 4 or 8, SWA 3
     #: blocks L 1024 236.3 -> 231.2 (4) / 233.2 (8), embedder global L 2048 620.3 -> 610.7 / 612.2; L 4096 / 8192 with 8: ESMFold2
     #: 139.0 -> 132.9 / 184.3 -> 176.2, SWA L 8192 540.5 -> 520.9; 16 CTAs: slower, its six-cluster launch waits for whole GPCs)
-    CLUSTER = int(__import__("os").environ.get("SWA_DWCL", "-1"))
-    CL_MAX_ROWS = int(__import__("os").environ.get("SWA_DWCL_MAX", "16384"))
-    CL_ROWS = int(__import__("os").environ.get("SWA_DWCL_R", "32"))  # reduction rows a ring stage of the cluster build
-    CL_X = int(__import__("os").environ.get("SWA_DWCL_X", "0"))  # development builds (dw_tf32.cu DW_CLX)
+    CLUSTER = int(_sw.ENV.get("SWA_DWCL", "-1"))
+    CL_MAX_ROWS = int(_sw.ENV.get("SWA_DWCL_MAX", "16384"))
+    CL_ROWS = int(_sw.ENV.get("SWA_DWCL_R", "32"))  # reduction rows a ring stage of the cluster build
+    CL_X = int(_sw.ENV.get("SWA_DWCL_X", "0"))  # development builds (dw_tf32.cu DW_CLX)
     #: r3-swa part 21: the cluster build's partials summed through a global workspace (L2) instead of DSMEM (dw_tf32.cu DW_GX; the same
     #: bits). Measured (clock64 trace, 2 tiles x 8 CTAs, 1024 rows): the DSMEM exchange was ~9700 of ~14000 clocks after the MMAs
-    GX = __import__("os").environ.get("SWA_DWGX", "1") == "1"
+    GX = _sw.ENV.get("SWA_DWGX", "1") == "1"
     GX_CL_MAX = 8  # workspace per tile: GX_CL_MAX x [128][256] fp32 (dw_tf32.cu: any cluster size <= 8 of a launch fits)
 
     @classmethod
@@ -626,7 +627,7 @@ class DwTf32:
 
 #: N2 (development switch): the modulation's weight gradient dWmod = dmod^T silu(c) on the cluster dW kernel (DwModTf32) instead of a cuBLAS
 #: GEMM with K = rows
-DWM_KERNEL = __import__("os").environ.get("SWA_DWM_KERNEL", "1") == "1"
+DWM_KERNEL = _sw.ENV.get("SWA_DWM_KERNEL", "1") == "1"
 
 
 class DwModTf32:
@@ -667,7 +668,7 @@ class DcxTf32:
     dependent launches (cuBLAS dx, adaln_bwd1, cuBLAS g Wmod, dsilu). One augment per atom (A = 1), every tile's cluster in one wave."""
 
     CL = 8
-    NAME = __import__("os").environ.get("SWA_DCX_NAME", "dcx_tf32")  # development: the build (dcx_tf32_sta: st.async exchanges)
+    NAME = _sw.ENV.get("SWA_DCX_NAME", "dcx_tf32")  # development: the build (dcx_tf32_sta: st.async exchanges)
 
     def __init__(self):
         self.k = None
@@ -744,7 +745,7 @@ class DcgTf32:
             and M <= DCG_MAX_ROWS
         )
 
-    NS_MAX = int(__import__("os").environ.get("SWA_DCG_NS", "4"))  # development: the most column splits
+    NS_MAX = int(_sw.ENV.get("SWA_DCG_NS", "4"))  # development: the most column splits
     NS_EARLY = 1  # the early launch: one CTA a tile
 
     @classmethod
@@ -794,9 +795,9 @@ class DcgTf32:
 
 
 #: r3-swa part 19 (development switch): the c gradient as DcgTf32's early / late launches in the few-tile backward (_bwd_few)
-DCG = __import__("os").environ.get("SWA_DCG", "1") == "1"
+DCG = _sw.ENV.get("SWA_DCG", "1") == "1"
 #: ... up to this many rows
-DCG_MAX_ROWS = int(__import__("os").environ.get("SWA_DCG_MAX_ROWS", "8192"))
+DCG_MAX_ROWS = int(_sw.ENV.get("SWA_DCG_MAX_ROWS", "8192"))
 
 
 @functools.lru_cache(maxsize=16)
@@ -806,20 +807,20 @@ def _dce_stream(index: int):
 
 
 #: round 3 part 16 (development switch): the few-tile tail (dx GEMM -> adaLN -> dc GEMM -> silu') as one cluster kernel (DcxTf32)
-DCX = __import__("os").environ.get("SWA_DCX", "0") == "1"
+DCX = _sw.ENV.get("SWA_DCX", "0") == "1"
 #: ... with dWmod's rows 2C .. 6C early on a stream of their own (_bwd_few)
-PROBE_SKIP = int(__import__("os").environ.get("SWA_PROBE_SKIP", "0"))  # timing probe (wrong gradients): 1 no dWmod GEMM, 2 no dc GEMM
+PROBE_SKIP = int(_sw.ENV.get("SWA_PROBE_SKIP", "0"))  # timing probe (wrong gradients): 1 no dWmod GEMM, 2 no dc GEMM
 #: N2 (development switch): silu(c) of the modulation's weight gradient made once for the blocks of a stack (they share c)
-SILU_ONCE = __import__("os").environ.get("SWA_SILU_ONCE", "1") == "1"
-DWM_SPLIT = __import__("os").environ.get("SWA_DWM_SPLIT", "1") == "1"
+SILU_ONCE = _sw.ENV.get("SWA_SILU_ONCE", "1") == "1"
+DWM_SPLIT = _sw.ENV.get("SWA_DWM_SPLIT", "1") == "1"
 #: r3-swa part 21 (development switch): the few-tile backward's dx = dP W as per-head partials in the window attention passes' epilogues
 #: (attn_dq_tf32 / attn_dkv_tf32 -DDXP=1), summed by the qkvg adaLN backward -- no dx GEMM launch after dK / dV
-DXP = __import__("os").environ.get("SWA_DXP", "1") == "1"
+DXP = _sw.ENV.get("SWA_DXP", "1") == "1"
 #: r3-swa part 21 (development switch): dWqkvg's m-blocks launched as their operands arrive where the early weight gradients fit beside
 #: the attention passes (DWS: dWg with the early tiles after the out-projection, dWq after the dQ pass, dWk / dWv after dK / dV on clusters
 #: of DWS_CL)
-DWS = __import__("os").environ.get("SWA_DWS", "1") == "1"
-DWS_CL = int(__import__("os").environ.get("SWA_DWS_CL", "8"))
+DWS = _sw.ENV.get("SWA_DWS", "1") == "1"
+DWS_CL = int(_sw.ENV.get("SWA_DWS_CL", "8"))
 
 
 @functools.lru_cache(maxsize=16)
@@ -873,8 +874,8 @@ def mm_tf32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 #: sample of 1024 rows ran each on 16 CTAs of cuBLAS's 128 x 64 tiles (5 / 7 us for K = 512 / 768). 0: the plain GEMMs. Measured
 #: (ESMFold2 float32 training L 2048 / 3072 114.5 -> 112.5 / 126.8 -> 125.1 us, master 3072 120.6 -> 118.9, SWA 3 blocks L 2048 348 -> 340):
 #: 2 / 3 slices; 4 / 6 were slower at 1024 - 2048 rows.
-KSPLIT_DX = int(__import__("os").environ.get("SWA_KSPLIT_DX", "2"))
-KSPLIT_DC = int(__import__("os").environ.get("SWA_KSPLIT_DC", "3"))
+KSPLIT_DX = int(_sw.ENV.get("SWA_KSPLIT_DX", "2"))
+KSPLIT_DC = int(_sw.ENV.get("SWA_KSPLIT_DC", "3"))
 #: ... from this many rows (1024 rows: level -- ESMFold2 float32 training 104.4 -> 104.5 us, SWA 3 blocks 311 -> 313)
 KSPLIT_MIN_ROWS = 2048
 
@@ -946,7 +947,7 @@ def _head_tail(p: torch.Tensor, dh: torch.Tensor, cos: torch.Tensor, sin: torch.
 
 
 #: N1 round 4 (development switch): the native global backward's casts and delta in one launch (gattn_tf32.cu swa_gprep)
-GPREP = __import__("os").environ.get("SWA_GPREP", "1") == "1"
+GPREP = _sw.ENV.get("SWA_GPREP", "1") == "1"
 
 
 def _global_attn_bwd(qh, kh, vh, o, do, lse, seqused, pq, pk, cos, sin, dp, B):
@@ -1086,7 +1087,7 @@ def block_bwd_tf32(
 #: the few-tile schedule of :func:`block_bwd_tf32` (development switch)
 SCHED = 2
 #: round 3 part 6 (development switch): the few-tile schedule's dy GEMM inside the gate kernel (``FfnBwdGateTf32.bind(dyf=True)``)
-DYF = __import__("os").environ.get("SWA_DYF", "1") == "1"
+DYF = _sw.ENV.get("SWA_DYF", "1") == "1"
 
 
 def _bwd_few(

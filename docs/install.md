@@ -112,8 +112,10 @@ build that needs missing headers then fails with the options above).
 | `CUDA_HOME` / `CUDA_PATH` | CUDA toolkit for builds (an `nvcc` in the Python environment's `bin/` is preferred, then this, then `PATH`, then `/usr/local/cuda*`; the one matching `torch.version.cuda` wins) |
 | `FOLDJET_ENGINE_HOST_CXX` | host compiler for nvcc (default: the first `g++` that compiles a CUDA probe) |
 
-Every other `FOLDJET_ENGINE_*` variable (about 200, mostly per-card kernel routes and experiment toggles) is listed in
-[env_switches.md](env_switches.md). None is needed to use the engine, and only the FP8 / logit-precision ones are a user interface.
+The per-card kernel routes, tiles, thresholds and experiment toggles (about 370) are **not** environment variables: they are development
+switches of `foldjet_engine._switches` (set in the process, `pytest --switch NAME=VALUE`), listed in [env_switches.md](env_switches.md).
+None is needed to use the engine; only the FP8 / logit-precision names (`FOLDJET_ENGINE_FP8`, `FOLDJET_ENGINE_*_FP8`,
+`FOLDJET_ENGINE_BIAS_LOGITS`) are a user interface and are still read from the environment.
 
 ## Troubleshooting
 

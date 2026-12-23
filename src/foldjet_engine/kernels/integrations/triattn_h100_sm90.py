@@ -12,6 +12,7 @@ run eagerly inside the ops (also under a CUDA-graph capture), and the autograd f
 # history: docs/version_history/kernels.integrations.triattn_h100_sm90.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import itertools
 import os
@@ -33,7 +34,7 @@ UPDATE = 8
 NOWG = 16
 #: False (``FJE_TRIATTN_FUSED_NOWG=0``, or set before a graph is captured: the A/B switch): the fused d_pair-128 path makes the parameter
 #: gradients even where no parameter wants one (``NOWG`` without effect on the fused path, as before its backend_versions 12)
-FUSED_NOWG = os.environ.get("FJE_TRIATTN_FUSED_NOWG", "1") != "0"
+FUSED_NOWG = _sw.ENV.get("FJE_TRIATTN_FUSED_NOWG", "1") != "0"
 
 
 def _fused_shape(module, pair) -> bool:

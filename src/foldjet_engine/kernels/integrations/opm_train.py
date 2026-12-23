@@ -30,6 +30,7 @@ bf16 on sm_90a, normalize_before_proj, no interchain mask. Fuses the optional pa
 # history: docs/version_history/kernels.integrations.opm_train.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -303,7 +304,7 @@ _SM100_TRAIN = True  # the sm_100a backward kernels (csrc/sm100/opm_sm100.cu) se
 #: Route of the fused inference kernel (`opm_fused_infer`): 0 = the 128-token tile kernel, 1 / 2 / 3 / 4 = the native 64-granular kernel (csrc/opm_fused_t64.cuh;
 #: 1: 5 ring + 2 weight stages, 2: 4 + 4, 3 / 4: the same two as a 2-CTA cluster sharing the B and W tiles by TMA multicast), -1 = per length from the measured table below. Bit-identical output on every route. A module global so one
 #: process can compare the routes.
-FUSED_ROUTE = int(os.environ.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
+FUSED_ROUTE = int(_sw.ENV.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
 #: Lengths where the native 64 kernel (route 3) is not slower than the 128 kernel (H100, S 1024, interleaved medians of 7: 64 0.72, 192 0.91, 320 0.95,
 #: 384 0.996, 512 0.99, 640 0.97 of the 128 kernel's time). At the other lengths it is 0.5-3 % slower (ncu at 384 / 576: tensor pipe 81 % on both, so the gap is
 #: per-tile overhead, not the projection) and the 128 kernel stays the default.

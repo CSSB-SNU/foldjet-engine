@@ -53,6 +53,7 @@ keys added / changed / kept, old -> new version.
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import argparse
 import contextlib
@@ -837,7 +838,7 @@ def run_unit(hook: Pretuner, cfg, case, *, device) -> dict:
                 raise
             except Exception as exc:  # recorded
                 status[backend] = f"failed: {_reason(exc)}"
-                if os.environ.get("PRETUNE_TRACEBACK"):
+                if _sw.ENV.get("PRETUNE_TRACEBACK"):
                     traceback.print_exc()
                 if not _healthy():
                     log(f"CUDA context poisoned in the step of {case.label} {backend}; exiting (3)")

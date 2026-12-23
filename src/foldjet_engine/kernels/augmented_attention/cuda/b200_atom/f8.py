@@ -9,6 +9,7 @@ route: ``ENABLED`` is empty unless ``FOLDJET_ENGINE_ATOMDIT_FP8_B200`` / ``enabl
 # history: docs/version_history/kernels.augmented_attention.cuda.b200_atom.f8.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -54,11 +55,11 @@ def enable(v) -> frozenset:
     return old
 
 
-ENABLED = _parse(os.environ.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200", ""))
-MIN_ROWS = int(os.environ.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200_MIN_ROWS", "0"))
+ENABLED = _parse(_sw.ENV.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200", ""))
+MIN_ROWS = int(_sw.ENV.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200_MIN_ROWS", "0"))
 #: row ceiling (rows M = A F N): the block loses 1.5-6 % of its time above ~2048 atoms x 5 samples (docs/b200/fp8.md, "Agent E"); 10240 =
 #: 2048 atoms x 5
-MAX_ROWS = int(os.environ.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200_MAX_ROWS", "10240"))
+MAX_ROWS = int(_sw.ENV.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200_MAX_ROWS", "10240"))
 
 
 def serves(stage: str, rows: int, save: bool) -> bool:
@@ -91,7 +92,7 @@ def pre_pack8(wpack: torch.Tensor):
 def _kernel(name: str, d: int):
     table = KERNELS_ESM if name in KERNELS_ESM else KERNELS_VAR if name in KERNELS_VAR else KERNELS
     stem, func, smem, pdl, *defs = table[name]
-    return _load_atom_kernel(stem + "_f8", func, d, smem, pdl, (*(defs[0] if defs else ()), *(("F8ABL=1",) if os.environ.get("MW_F8_ABL") == "1" else ())))
+    return _load_atom_kernel(stem + "_f8", func, d, smem, pdl, (*(defs[0] if defs else ()), *(("F8ABL=1",) if _sw.ENV.get("MW_F8_ABL") == "1" else ())))
 
 
 def pre_fwd(a, mod, W, bq, *, eps=1e-5, ada1=False, eb=None, mkv=None, bs=None, parallel=False, rms=False, raw=False, rope=None, kq=None, kq_eps=1e-5):
@@ -152,7 +153,7 @@ def post_pack8(wo: torch.Tensor, wu: torch.Tensor, wup: torch.Tensor | None = No
 def _post_kernel(name: str, d: int):
     table = KERNELS_ESM if name in KERNELS_ESM else KERNELS_VAR if name in KERNELS_VAR else KERNELS
     stem, func, smem, pdl, *defs = table[name]
-    return _load_atom_kernel(stem + "_f8", func, d, smem, pdl, (*(defs[0] if defs else ()), "BOX3=1", *(("SQABL=1",) if os.environ.get("MW_F8_SQABL") == "1" else ()), *(("F8ABL=1",) if os.environ.get("MW_F8_ABL") == "1" else ())))
+    return _load_atom_kernel(stem + "_f8", func, d, smem, pdl, (*(defs[0] if defs else ()), "BOX3=1", *(("SQABL=1",) if _sw.ENV.get("MW_F8_SQABL") == "1" else ()), *(("F8ABL=1",) if _sw.ENV.get("MW_F8_ABL") == "1" else ())))
 
 
 def post_fwd(a, o, g, mod, Wo, Wu, Wd, *, eps=1e-5, rms=False, raw=False, pars=False, ada1=False, wup=None):
@@ -181,7 +182,7 @@ def post_fwd(a, o, g, mod, Wo, Wu, Wd, *, eps=1e-5, rms=False, raw=False, pars=F
     if ada1:
         assert name in ("post_pars", "post_up"), name
         name += "_a1"
-    half = os.environ.get("MW_LD10_PG", "1") != "0" and 2 * ntile > num_sms(d)
+    half = _sw.ENV.get("MW_LD10_PG", "1") != "0" and 2 * ntile > num_sms(d)
     grid = (ntile + 1) // 2 if half else min(num_sms(d), ntile)
     _post_kernel(name, d)((min(num_sms(d), grid), 1, 1), (384, 1, 1), *maps, int(ntile), float(eps), 0, int(mod.shape[0]), *((_map(upk[0], [DM, 2 * DM], DM, [DM, DM], swizzle=128, dtype="u8"),) if upk else ()), swo, swu, *upk[1:])
     STATS["post"] += 1

@@ -4,6 +4,7 @@ Kernel bodies are raw-PTX wgmma / TMA hand-CUDA in ``h100_sources/`` (no CUTLASS
 path (``b200_triattn.py``): front (LN + projections + bias) | attention core | tail (gate + out-projection + residual), and the
 matching backward.
 """
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.triangle_attention.cuda.h100_sm90.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -100,7 +101,7 @@ FP8_PV_D64 = False
 #: node: FP8 / fp16 core 1.12 at L128,
 #: 1.04-1.06 at L256-512, 1.01 at L768, 0.986 at L1024, 0.944 at L1536, 0.930 at L2048; docs/fp8.md).
 #: ``FOLDJET_ENGINE_TRIATTN_D64_MINS=<s>`` overrides it (0 = no gate)
-FP8_PV_D64_MIN_S = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_D64_MINS", "1024"))
+FP8_PV_D64_MIN_S = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_D64_MINS", "1024"))
 
 
 #: True: V on two e4m3 planes (hi, and the rounding residual x16 rounded again): V^T [B, N, H, 2, 32, S], PV on m64n72k32; the V rounding
@@ -958,17 +959,17 @@ BWD_Q_WAVE = 96
 
 #: False (`FJE_FRESH_DBIAS=0`, or set before a graph is captured: the A/B switch): the dbias slabs of the query-side backward are zero-filled, added to by every
 #: group and summed by torch (a fill, a reduction and an add launch); True: the slabs are written by their first group (TMA store), summed by one kernel
-FRESH_DBIAS = os.environ.get("FJE_FRESH_DBIAS", "1") != "0"
+FRESH_DBIAS = _sw.ENV.get("FJE_FRESH_DBIAS", "1") != "0"
 
 #: False (`FJE_SHARE_PACK=0`, or set before a graph is captured: the A/B switch): the backward packs the parameters again; True: it reads the forward's packs
-SHARE_PACK = os.environ.get("FJE_SHARE_PACK", "1") != "0"
+SHARE_PACK = _sw.ENV.get("FJE_SHARE_PACK", "1") != "0"
 
 #: experiment: -D knobs of the backward build, ";"-joined (ab_mod "hs.BWD_DEFS=TB_ABL=8")
 BWD_DEFS: tuple = ()
 
 #: L2 eviction hints of the query-side backward (bits: 1 loads evict_first, 2 dbias reduces evict_last, 4 the slab sum evict_first; `FJE_TRIATTN_L2H`):
 #: -1 = by the slab footprint (3 while the slabs are <= 27 MB: they then stay in L2 against the streaming K / V reads), 0 = off
-BWD_L2H = int(os.environ.get("FJE_TRIATTN_L2H", "-1"))
+BWD_L2H = int(_sw.ENV.get("FJE_TRIATTN_L2H", "-1"))
 
 #: experiment: the dbias slab count of the query-side backward (0 = the kernel's choice)
 BWD_Q_SLABS = 0

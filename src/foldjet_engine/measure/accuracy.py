@@ -32,6 +32,7 @@ The measurer only measures: one record per (case, backend) to stdout and to the 
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import argparse
 import contextlib
@@ -239,7 +240,7 @@ def measure_case(case, cfg, *, device) -> list[dict]:
         ref, _ = _run(cfgmod.clone(base), inputs, train=train, autocast=autocast, upstream=upstream, generator=None, keep_expanded=keep)
     except Exception as exc:  # recorded: the case could not be measured at all
         reason = f"reference: {type(exc).__name__}: {exc}"[:600]
-        if os.environ.get("ACCURACY_TRACEBACK"):
+        if _sw.ENV.get("ACCURACY_TRACEBACK"):
             traceback.print_exc()
         torch.cuda.empty_cache()
         # the float64 gold (or the reference) does not fit in memory: the case cannot be judged, it is skipped, not a failure
@@ -270,7 +271,7 @@ def measure_case(case, cfg, *, device) -> list[dict]:
             rec.update(status="unsupported", reason=str(exc)[:600])
         except Exception as exc:  # recorded, never measured another way
             rec.update(status="error", reason=f"{type(exc).__name__}: {exc}"[:600])
-            if os.environ.get("ACCURACY_TRACEBACK"):
+            if _sw.ENV.get("ACCURACY_TRACEBACK"):
                 traceback.print_exc()
         rec["seconds"] = round(time.perf_counter() - t0, 3)
         records.append(rec)

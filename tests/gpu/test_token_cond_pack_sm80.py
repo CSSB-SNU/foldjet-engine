@@ -54,9 +54,9 @@ def test_pack_matches_the_unpacked_path_in_accuracy(d_cond: int, L: int, samples
         pytest.skip(f"not served: {m.unsupported(**kw)}")
     assert token_cond_sm80.serves(m, kw["single"], kw["cond"], False)
     with torch.no_grad():
-        monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_COND_PACK", "0")
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_COND_PACK", "0")
         old = m(**kw).clone()
-        monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_COND_PACK", "1")
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_COND_PACK", "1")
         new = m(**kw).clone()
         refkw = {k: (v.float() if isinstance(v, torch.Tensor) and v.is_floating_point() else v) for k, v in kw.items()}
         want = ref(**refkw)
@@ -72,13 +72,13 @@ def test_pack_reads_a_changed_weight(monkeypatch: pytest.MonkeyPatch) -> None:
     inp = m.make_inputs(length=128, samples=5, depth=None, dtype=torch.bfloat16, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1))
     kw = dict(inp, cond=inp["cond"][:1].expand_as(inp["cond"]), mask=torch.ones(1, 128, dtype=torch.bool, device="cuda"))
     with torch.no_grad():
-        monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_COND_PACK", "1")
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_COND_PACK", "1")
         a = m(**kw).clone()
         m.transition.to_scale.bias.mul_(0.5)  # the gate of the transition, in place
         b = m(**kw).clone()
         m.attention.ada_ln_in.ln_cond.weight.mul_(1.5)
         c = m(**kw).clone()
-        monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_COND_PACK", "0")
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_COND_PACK", "0")
         c0 = m(**kw).clone()
     assert not torch.equal(a, b) and not torch.equal(b, c)
     assert _rms(c, c0) <= 0.05 * float(c0.double().pow(2).mean().sqrt()) + 1e-6
@@ -108,15 +108,15 @@ def test_stack_tables_match_the_per_block_path(d_cond: int, monkeypatch: pytest.
     mask[0, L - L // 8 :] = False
     kw = dict(inp, mask=mask)
     with torch.no_grad():
-        monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_COND_STACK", "0")
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_COND_STACK", "0")
         old = _stack_run(blocks, kw).clone()
-        monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_COND_STACK", "1")
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_COND_STACK", "1")
         _stack_run(blocks, kw)  # records the order
         _stack_run(blocks, kw)  # closes the record: the stack is known from here
         new = _stack_run(blocks, kw).clone()
         assert token_cond_sm80._REC["stack"] is not None and len(token_cond_sm80._REC["stack"]) == 3
         swapped = _stack_run([blocks[1], blocks[0], blocks[2]], kw).clone()  # not the recorded order: per block
-        monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_COND_STACK", "0")
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_COND_STACK", "0")
         swapped0 = _stack_run([blocks[1], blocks[0], blocks[2]], kw).clone()
         x = kw["single"].float()
         for r in refs:

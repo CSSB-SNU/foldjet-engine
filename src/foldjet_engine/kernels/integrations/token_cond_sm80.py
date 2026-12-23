@@ -17,6 +17,7 @@ Numerics: the LayerNorm weight is multiplied into the projection weight before t
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import os
 import weakref
@@ -37,7 +38,7 @@ BF = torch.bfloat16
 def serves(block, single: torch.Tensor, cond: torch.Tensor, grad: bool) -> bool:
     """Whether this call of ``TokenDiTProtenix._forward_a100`` takes the pack: inference, bf16 activations, one fold, L a multiple of 128 (no row padding: the tables' period is L), both AdaLNs
     the sigmoid form of one LayerNorm epsilon."""
-    if grad or os.environ.get("FOLDJET_ENGINE_TOKEN_COND_PACK", "1") == "0":
+    if grad or _sw.ENV.get("FOLDJET_ENGINE_TOKEN_COND_PACK", "1") == "0":
         return False
     # measured and tested on the A100 only; the RTX 5090 keeps its unpacked path (cuda:5090_sm120 unchanged)
     if _devcap(single.device) != (8, 0):
@@ -182,7 +183,7 @@ def _stack_tables(blocks: list, cs: torch.Tensor, eps_c: float) -> tuple[torch.T
 
 def _from_stack(block, cond: torch.Tensor, cs: torch.Tensor, eps_c: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """(table [P, 4 d], attention gate [P, d], transition gate [P, d]) of ``block`` from its stack's tables, or None (the per-block path)."""
-    if torch.compiler.is_compiling() or os.environ.get("FOLDJET_ENGINE_TOKEN_COND_STACK", "1") == "0":
+    if torch.compiler.is_compiling() or _sw.ENV.get("FOLDJET_ENGINE_TOKEN_COND_STACK", "1") == "0":
         return None
     rec = _REC
     if rec["cond"] is None or rec["cond"]() is not cond or rec["ver"] != cond._version:

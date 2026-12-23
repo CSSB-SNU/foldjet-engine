@@ -1,4 +1,5 @@
 """``kernels/design_glue``: ESM-C's one-launch rotary against the torch statements it replaces (forward and backward bit-equal)."""
+from foldjet_engine import _switches as _sw
 
 import os
 
@@ -65,7 +66,7 @@ def test_mini_triangular_update_glue_accuracy(dtype, masked, monkeypatch):
     gout = torch.randn(1, n, n, d, device="cuda", dtype=dtype)
 
     def run(m, x, backend_env):
-        monkeypatch.setenv("FOLDJET_DESIGN_GLUE_OFF", backend_env)
+        monkeypatch.setitem(_sw.ENV, "FOLDJET_DESIGN_GLUE_OFF", backend_env)
         x = x.detach().clone().requires_grad_()
         out = m(x, mask)
         out.backward(gout.to(out.dtype))
@@ -124,13 +125,13 @@ def test_mini_triangular_update_pair_mask():
     pm = (torch.rand(1, 128, 128, device="cuda") > 0.2).to(pair.dtype)
     outs = []
     for env in ("", "mtu"):
-        os.environ["FOLDJET_DESIGN_GLUE_OFF"] = env
+        _sw.ENV["FOLDJET_DESIGN_GLUE_OFF"] = env
         m = copy.deepcopy(mod)
         x = pair.clone().requires_grad_()
         out = m(x, pm)
         out.sum().backward()
         outs.append((out.detach(), x.grad))
-    os.environ.pop("FOLDJET_DESIGN_GLUE_OFF")
+    _sw.ENV.pop("FOLDJET_DESIGN_GLUE_OFF")
     for a, b in zip(*outs, strict=True):
         assert (a.float() - b.float()).abs().max() <= 0.02 * b.float().abs().max()
 

@@ -1,5 +1,6 @@
 """CPU-side checks of the B200 e4m3-plane TriMul route (``b200_fp8``): import
 without a GPU, the scale arithmetic, the in-place refresh / rescale contract."""
+from foldjet_engine import _switches as _sw
 
 import math
 import os
@@ -11,7 +12,7 @@ from foldjet_engine.kernels.trimul_inproj.cuda import b200_fp8 as F8
 
 
 def test_off_by_default():
-    if "FOLDJET_ENGINE_TRIMUL_FP8" in os.environ or "FOLDJET_ENGINE_FP8" in os.environ:
+    if "FOLDJET_ENGINE_TRIMUL_FP8" in _sw.ENV or "FOLDJET_ENGINE_FP8" in _sw.ENV:
         pytest.skip("an FP8 switch is set in the environment")
     assert F8.POLICY is None
 

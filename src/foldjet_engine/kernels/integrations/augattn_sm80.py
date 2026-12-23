@@ -33,6 +33,7 @@ caller's ``allow_tf32``.
 # history: docs/version_history/kernels.integrations.augattn_sm80.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import math
@@ -291,7 +292,7 @@ def _hoist_token_bias(save: bool, batch: int, mask_kind: int, heads: int, padded
         and not pair.is_inference()
         and not (torch.is_grad_enabled() and pair.requires_grad)
         and heads * padded * padded * dt.itemsize <= TOKEN_BIAS_HOIST_MAX_BYTES
-        and os.environ.get("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1") != "0"
+        and _sw.ENV.get("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1") != "0"
         and _devcap(pair.device) in ((8, 0), (8, 6), (12, 0))  # A100, RTX A5000 / A6000 (sm_86) and RTX 5090 (same sources, sm_120a)
     )
 

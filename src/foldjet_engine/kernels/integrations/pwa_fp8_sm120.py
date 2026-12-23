@@ -21,6 +21,7 @@ leaves it to ``fp8.check()``. Same interface as ``pwa_fp8`` (``ENABLED``, ``GUAR
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import os
 import weakref
@@ -36,20 +37,20 @@ ENABLED = _fp8_env("FOLDJET_ENGINE_PWA_FP8") == "1"
 #: ``calls`` = native widths, ``wide_calls`` = the BIG width, ``retries`` = eager saturation redos, ``declined`` = calls the gate sent to
 #: the default
 STATS = {"calls": 0, "wide_calls": 0, "retries": 0, "declined": 0, "calibrations": 0}
-GUARD = os.environ.get("FOLDJET_ENGINE_PWA_FP8_GUARD", "sync")
-HEADROOM = float(os.environ.get("FOLDJET_ENGINE_PWA_FP8_HEADROOM", "16"))
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_PWA_FP8_GUARD", "sync")
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_PWA_FP8_HEADROOM", "16"))
 RESCALE = 4.0
 
 
 def _env_int(name: str, default: int) -> int:
-    v = os.environ.get(name)
+    v = _sw.ENV.get(name)
     return int(v) if v else default
 
 
 #: smallest S * N served per (d_msa, C) at the native widths (same-process A-B, docs/fp8.md "RTX 5090"); 0 = no gate
 # S128 N128: 0.97 (64 x 8); S128 N256: 1.05
 MIN_SN: dict = {(64, 8): 1 << 15, (64, 16): 1 << 15, (64, 32): 1 << 15, (128, 8): 1 << 15, (128, 16): 1 << 15}
-MIN_SN_ALL: int | None = int(os.environ["FOLDJET_ENGINE_PWA_FP8_SM120_MINSN"]) if os.environ.get("FOLDJET_ENGINE_PWA_FP8_SM120_MINSN") else None
+MIN_SN_ALL: int | None = int(_sw.ENV["FOLDJET_ENGINE_PWA_FP8_SM120_MINSN"]) if _sw.ENV.get("FOLDJET_ENGINE_PWA_FP8_SM120_MINSN") else None
 #: smallest S * N served at the BIG width
 # the smallest measured cell (S64 N256: 1.03); every measured BIG cell gains
 BIG_MIN_SN = _env_int("FOLDJET_ENGINE_PWA_FP8_SM120_BIG_MINSN", 1 << 14)

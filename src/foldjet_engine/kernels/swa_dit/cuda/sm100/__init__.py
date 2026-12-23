@@ -26,6 +26,7 @@ through the CUDA driver (``augmented_attention.cuda.sm100.driver``) on torch's c
 # history: docs/version_history/kernels.swa_dit.cuda.sm100.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -835,13 +836,13 @@ SPLIT_MIN_BLOCKS = 12
 #: the forward's split gain (r3-swa part 18: N 5 S 6144, 1.235: whole 280.4 / split 245.5 us bf16, 321.5 / 253.7 F32IO)
 SPLIT_GAIN_FWD = 1.2
 #: :class:`GattnFwd` cluster split (r3-swa part 17, gattn_fwd.cu CSPLIT): one item per cluster of CS CTAs where items x CS fit the SMs
-CSPLIT_FWD = os.environ.get("SWA_CSPLIT", "1") != "0"
-CSPLIT_SIZES = tuple(int(x) for x in os.environ.get("SWA_CSPLIT_SIZES", "8,4,2").split(","))
-CSPLIT_MIN_BLOCKS = int(os.environ.get("SWA_CSPLIT_MIN", "4"))  # key blocks (64) a rank at least
+CSPLIT_FWD = _sw.ENV.get("SWA_CSPLIT", "1") != "0"
+CSPLIT_SIZES = tuple(int(x) for x in _sw.ENV.get("SWA_CSPLIT_SIZES", "8,4,2").split(","))
+CSPLIT_MIN_BLOCKS = int(_sw.ENV.get("SWA_CSPLIT_MIN", "4"))  # key blocks (64) a rank at least
 #: :class:`GattnBwd` cluster split (r3-swa part 18, gattn_bwd.cu CSB): one item per cluster of CS CTAs, query shares
-CSB_BWD = os.environ.get("SWA_CSB", "1") != "0"
-CSB_SIZES = tuple(int(x) for x in os.environ.get("SWA_CSB_SIZES", "8,4,3,2").split(","))
-CSB_MIN_BLOCKS = int(os.environ.get("SWA_CSB_MIN", "4"))  # query blocks (64) a rank at least
+CSB_BWD = _sw.ENV.get("SWA_CSB", "1") != "0"
+CSB_SIZES = tuple(int(x) for x in _sw.ENV.get("SWA_CSB_SIZES", "8,4,3,2").split(","))
+CSB_MIN_BLOCKS = int(_sw.ENV.get("SWA_CSB_MIN", "4"))  # query blocks (64) a rank at least
 
 
 def _split_pays(items: int, steps: int, grid: int, max_items: int, gain: float = SPLIT_GAIN) -> bool:
@@ -1184,7 +1185,7 @@ def _map_w64(w, n):
 
 
 #: B200: qkvg_fwd1t on two CTAs per tile where 2 x tiles fit the SMs (rank r: projections r, r + 2)
-PAIR1T = __import__("os").environ.get("SWA_PAIR1T", "1") == "1"
+PAIR1T = _sw.ENV.get("SWA_PAIR1T", "1") == "1"
 
 
 class QkvgFwd1t:
@@ -1659,11 +1660,11 @@ def save32(saves):
 
 #: r3-swa part 19: the hybrid route widens its saves in the backward, under the FFN gate kernel (:func:`save32_late`), not at the end of
 #: the forward (development switch: False = :func:`save32` in the forward, as parts 8 - 18)
-SAVE_LATE = __import__("os").environ.get("SWA_SAVE_LATE", "1") == "1"
+SAVE_LATE = _sw.ENV.get("SWA_SAVE_LATE", "1") == "1"
 #: ... up to this many rows (above: the widening in the forward)
-SAVE_LATE_MAX_ROWS = int(__import__("os").environ.get("SWA_SAVE_LATE_MAX_ROWS", "8192"))
+SAVE_LATE_MAX_ROWS = int(_sw.ENV.get("SWA_SAVE_LATE_MAX_ROWS", "8192"))
 #: ... its grid: at most this many 256-thread blocks a SM (grid-stride), so the whole grid is resident beside the gate kernel
-SAVE_LATE_BPS = int(__import__("os").environ.get("SWA_SAVE_LATE_BPS", "3"))
+SAVE_LATE_BPS = int(_sw.ENV.get("SWA_SAVE_LATE_BPS", "3"))
 #: ... where the gate kernel leaves SMs to it: at most this many gate CTAs, or at most SAVE_LATE_SMALL rows (measured, ESMFold2 master
 #: training, us before -> after: L 1024 85.8 -> 83.9, 3072 112.6 -> 108.6, 6144 163.8 -> 161.9; L 2048 (128 gate CTAs) 96.2 -> 94.4 / 98.2
 #: in two runs, L 4096 (128 gate CTAs

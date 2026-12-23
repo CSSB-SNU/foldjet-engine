@@ -4,6 +4,7 @@ twice it in one direction at D64 / D128 (``_hidden_twice``: AF3 / Protenix templ
 # history: docs/version_history/kernels.integrations.trimul_h100.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -187,11 +188,11 @@ TRAINING_GRANULE = 128
 #: ``TRAINING_GRANULE`` is also the pad length of ``_padded_inference`` (B samples at an L the kernels do not take).
 LENGTH_GRANULE = 64
 #: Inference of one sample at L % 128 == 64: the any-L row form (``rowpad``) instead of the token-flat path (A/B measurement switch)
-ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+ROWPAD_ODD64 = _sw.ENV.get("FJ_TM_ROWPAD64", "0") == "1"
 #: A/B measurement switch (default off): the any-L row form at L % 128 == 0 as well (D256 / D384 / D512 one-direction inference)
-ROWPAD_EVEN128 = os.environ.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
+ROWPAD_EVEN128 = _sw.ENV.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
 #: D256 one-direction inference at L192: the port (wave-balanced K1 / K3, ``h100_b200style.ODD64_BALANCE``) instead of the packaged K1 / K3
-D256_ODD64_PORT = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_L192_PORT", "1") != "0"
+D256_ODD64_PORT = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_D256_L192_PORT", "1") != "0"
 MAX_TRAINING_LENGTH = 10240
 #: Inference takes any L >= MIN_INFERENCE_LENGTH: one sample pads to 16 inside K1 / K3 (planes [c, Np, Np], zero pad rows),
 #: B samples (whose K1 / K3 stack the samples without a pad) are padded to a multiple of 16 on the host when L is not one.
@@ -980,7 +981,7 @@ ROWPAD_UNPADDED = True
 FROZEN_FORMS_KEEP = True
 #: A masked unpadded row-padded call shares the padded token mask (and the backward's pair-mask plane) of one mask tensor: built once per capture
 #: (``kernels._capture.shared_form``, keyed on the mask's storage / version) instead of by every block call. False: one per call.
-SHARED_KEEP = FROZEN_FORMS_KEEP and os.environ.get("FJ_TM_SHARED_KEEP", "1") != "0"
+SHARED_KEEP = FROZEN_FORMS_KEEP and _sw.ENV.get("FJ_TM_SHARED_KEEP", "1") != "0"
 
 
 def _unpad_rows(length):
@@ -1008,14 +1009,14 @@ def rowpad_training_serves(module, pair: torch.Tensor, *, bidirectional: bool) -
 #: Row-padded training of the one-direction D128 native path (``update_rowpadded_d128``): a pair of L rows (L not a multiple of 64: a caller's tight
 #: extent) runs as the plane [1, L, Lp, 128] (L rows of Lp key tokens, Lp the next multiple of 64) -- L x Lp tokens through K1 / save-K3 / B1 / B7 and a
 #: contraction over the real L x L block -- where the square padding runs Lp x Lp (``update_padded``). False: the square padding.
-ROWPAD_D128 = os.environ.get("FJE_TRIMUL_ROWPAD_D128", "0") == "1"   # measurement switch; the shared tight-extent callers set the flag
+ROWPAD_D128 = _sw.ENV.get("FJE_TRIMUL_ROWPAD_D128", "0") == "1"   # measurement switch; the shared tight-extent callers set the flag
 #: The plane is used from this many rows below the square padding: at L / Lp above it the two extra copies (pad and cut) cost what the rows save.
 ROWPAD_D128_MAX_FILL = 0.9
 #: The plane's row count is the real rows rounded up to this.
 ROWPAD_D128_ROWS = 8
 #: The plane runs COPY-FREE (``h100_single.single_trimul_unpad``: K1 / save-K3 / B1 / B7 read and write the UNPADDED pair through maps over the real extents --
 #: no pad copy, no cut copy): then the plane also serves a length whose rows reach Lp (``ROWPAD_D128_UNPAD_MAX_FILL``). False: the padded-plane form below (two copies).
-ROWPAD_D128_UNPAD = os.environ.get("FJE_TRIMUL_ROWPAD_D128_UNPAD", "1") != "0"
+ROWPAD_D128_UNPAD = _sw.ENV.get("FJE_TRIMUL_ROWPAD_D128_UNPAD", "1") != "0"
 ROWPAD_D128_UNPAD_MAX_FILL = 1.0
 _D128_FORMS = {}
 

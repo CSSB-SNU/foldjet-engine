@@ -8,6 +8,7 @@ the attention core are masked by the bias, which is stored with its rows padded 
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 from pathlib import Path
@@ -22,7 +23,7 @@ import os
 
 def _skipdefs() -> tuple[str, ...]:
     """FJE_T64_NOSKIP=1 (experiments): the tail-tile skips off (T64_SKIPK / T64_SKIPQ)."""
-    return ("T64_SKIPK=0", "T64_SKIPQ=0") if os.environ.get("FJE_T64_NOSKIP") == "1" else ()
+    return ("T64_SKIPK=0", "T64_SKIPQ=0") if _sw.ENV.get("FJE_T64_NOSKIP") == "1" else ()
 
 _SRC = Path(__file__).with_name("h100_sources")
 
@@ -30,7 +31,7 @@ _SRC = Path(__file__).with_name("h100_sources")
 def odd64(length: int) -> bool:
     """A length served (inference only) by the 64-granular kernels: by default a multiple of 64 that is not a multiple of 128; with FJE_T64_ALL=1 every multiple of 64
     (the all-64 route: the 128-multiples take the t64 front / tail / core kernels too)."""
-    if os.environ.get("FJE_T64_ALL") == "1":
+    if _sw.ENV.get("FJE_T64_ALL") == "1":
         return length > 0 and length % 64 == 0
     return length > 0 and length % 64 == 0 and length % 128 != 0
 
@@ -221,7 +222,7 @@ N64_EVEN = (0, -1)  # route switch pending (the judge round and the module-level
 def infer_route(length: int, dh: int = 32) -> str:
     """'n64' or 'tail' for the fp16 inference core at a pair length that is a multiple of 64.  FJE_T64_INFER = auto (default: the native-64 core at the
     odd 64-multiples up to N64_MAXL and at the 128-multiples N64_EVEN, the tail-tile / base core elsewhere) | n64 (native-64 at every multiple of 64) | tail."""
-    mode = os.environ.get("FJE_T64_INFER", "auto")
+    mode = _sw.ENV.get("FJE_T64_INFER", "auto")
     if dh not in N64_DH or mode == "tail":
         return "tail"
     if mode == "n64":

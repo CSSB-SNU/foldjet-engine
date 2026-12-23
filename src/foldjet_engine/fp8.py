@@ -60,6 +60,7 @@ default route, whose outputs are bit-identical with FP8 off.
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import os
 from types import MappingProxyType
@@ -131,7 +132,7 @@ def _b200_blocked(model_name: str | None) -> bool:
 def preset() -> str | None:
     """The preset ``FOLDJET_ENGINE_FP8`` names (None: unset, ``0``, ``off`` or ``none``; also None on a B200 for a model of
     :data:`B200_BLOCKED_MODELS` named by ``FOLDJET_ENGINE_FP8_MODEL``)."""
-    v = os.environ.get("FOLDJET_ENGINE_FP8", "").strip().lower()
+    v = _sw.ENV.get("FOLDJET_ENGINE_FP8", "").strip().lower()
     if v in ("", "0", "off", "none"):
         return None
     if v not in PRESETS:
@@ -144,7 +145,7 @@ def preset() -> str | None:
 def model() -> str | None:
     """The model ``FOLDJET_ENGINE_FP8_MODEL`` names (lower case; None: unset or
     empty). Only read with ``FOLDJET_ENGINE_FP8`` set, for the TriAttn part."""
-    v = os.environ.get("FOLDJET_ENGINE_FP8_MODEL", "").strip().lower()
+    v = _sw.ENV.get("FOLDJET_ENGINE_FP8_MODEL", "").strip().lower()
     return v or None
 
 
@@ -158,8 +159,8 @@ def triattn_for(model_name: str | None) -> tuple[frozenset[str], bool]:
 def env(name: str, default: str | None = None) -> str | None:
     """A route module's switch: the variable when it is set (also when set to
     ""), else the ``FOLDJET_ENGINE_FP8`` preset's value, else ``default``."""
-    if name in os.environ:
-        return os.environ[name]
+    if name in _sw.ENV:
+        return _sw.ENV[name]
     p = preset()
     if p is not None and name in PRESETS[p]:
         return PRESETS[p][name]
@@ -421,7 +422,7 @@ def enable(name: str = "safe", *, model: str | None = None, guard: str | None = 
     ad.enable_fp8(ad._fp8_parts(env_of.get("FOLDJET_ENGINE_ATOMDIT_FP8", "")))
     a8 = _atom_b200()
     if a8 is not None:  # B200: the rows route has its own variable and is not in a preset; an explicitly set variable wins (as env())
-        a8.enable(os.environ.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200", env_of.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200", "")))
+        a8.enable(_sw.ENV.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200", env_of.get("FOLDJET_ENGINE_ATOMDIT_FP8_B200", "")))
     enable_triattn(*triattn_for(model))
     if guard is not None:
         if guard not in ("sync", "lazy", "off"):

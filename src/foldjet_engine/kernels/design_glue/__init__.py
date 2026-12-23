@@ -7,6 +7,7 @@ One multi-arch extension (``design_glue_v1``: sm80 / sm90 / sm100 SASS, no PTX; 
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 from pathlib import Path
@@ -73,7 +74,7 @@ import os
 
 def off(name: str) -> bool:
     """``FOLDJET_DESIGN_GLUE_OFF`` (comma separated) names the launches that take their torch statements instead (a same-process A/B switch)."""
-    return name in os.environ.get("FOLDJET_DESIGN_GLUE_OFF", "").split(",")
+    return name in _sw.ENV.get("FOLDJET_DESIGN_GLUE_OFF", "").split(",")
 
 
 class _MtuIn(torch.autograd.Function):

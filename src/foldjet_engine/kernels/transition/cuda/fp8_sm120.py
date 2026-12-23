@@ -33,6 +33,7 @@ Environment (read at import; a set ``FOLDJET_ENGINE_TRANSITION_FP8_SM120*`` alia
 # history: docs/version_history/kernels.transition.cuda.fp8_sm120.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -58,10 +59,10 @@ def _var(name: str, default: str | None = None) -> str | None:
     """``FOLDJET_ENGINE_TRANSITION_FP8<name>``: the ``_SM120`` alias when it is set (also to ""), else the generic variable (the switch itself through
     ``fp8.env``: an explicitly set variable, else the ``FOLDJET_ENGINE_FP8`` preset's value, as for the H100 route), else ``default``."""
     alias = "FOLDJET_ENGINE_TRANSITION_FP8_SM120" + name
-    if alias in os.environ:
-        return os.environ[alias]
+    if alias in _sw.ENV:
+        return _sw.ENV[alias]
     generic = "FOLDJET_ENGINE_TRANSITION_FP8" + name
-    return _fp8_env(generic, default) if not name else os.environ.get(generic, default)
+    return _fp8_env(generic, default) if not name else _sw.ENV.get(generic, default)
 
 
 def explicit_policy() -> str | None:
@@ -69,8 +70,8 @@ def explicit_policy() -> str | None:
     route is not in the ``safe`` preset / ``engine-fp8`` scope (owner decision, docs/fp8.md "RTX 5090": FoldJet end level 24 / 36 targets
     inside with it, 33 / 36 without; the H100 FoldJet F11 finding), so the preset's value never turns it on."""
     for name in ("FOLDJET_ENGINE_TRANSITION_FP8_SM120", "FOLDJET_ENGINE_TRANSITION_FP8"):
-        if name in os.environ:
-            return os.environ[name] or None
+        if name in _sw.ENV:
+            return _sw.ENV[name] or None
     return None
 
 
@@ -108,15 +109,15 @@ _LAZY: dict = {}
 def _ext():
     """The sm_120a extension ``transition_fwd_f8_sm120`` (every (D, H) of :data:`SHAPES`). ``MW_TR8_DEFS``: experiment macros only (tagged name)."""
     ensure_cuda_home()
-    defs = os.environ.get("MW_TR8_DEFS", "").split()
+    defs = _sw.ENV.get("MW_TR8_DEFS", "").split()
     tag = "" if not defs else "_" + hashlib.md5(" ".join(defs).encode()).hexdigest()[:6]
     return load_extension(
         name="transition_fwd_f8_sm120" + tag,
         sources=[str(_dir / "transition_fwd_f8_sm120.cu")],
         extra_cuda_cflags=[*host_flags(), "-std=c++17", "-O3", SM120, f"-I{_dir}", "-DMWE_SM120", *defs]
-        + (["-Xptxas", "-v"] if os.environ.get("MW_TR8_PTXAS") else []),
+        + (["-Xptxas", "-v"] if _sw.ENV.get("MW_TR8_PTXAS") else []),
         extra_cflags=["-std=c++17", "-O3"],
-        verbose=bool(os.environ.get("MW_TR8_PTXAS")),
+        verbose=bool(_sw.ENV.get("MW_TR8_PTXAS")),
     )
 
 

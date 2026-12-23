@@ -1,4 +1,5 @@
 """Native K1/K3 inference, packaged with its measured tile table and CUDA sources."""
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.trimul_inproj.cuda.h100_inference.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -23,7 +24,7 @@ from foldjet_engine.kernels.trimul_inproj.cuda import _h100_infer_kernel as K
 #: packaged K3.
 #: The output is NOT bit-identical to the packaged K3 (different rounding of the folded affine); within the engine accuracy standard on
 #: every registry case (BidirectionalTriangleMultiplication backend_versions cuda:h100_sm90 6); see docs/h100/trimul.md.
-PORT_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3", "1") != "0"
+PORT_K3 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3", "1") != "0"
 #: below this length the fold launch (2 us) eats the K3 gain (D128 L128: 1.007 of the packaged route, L160: 0.977)
 PORT_K3_MIN_LENGTH = 160
 #: K1 tiles (BI, BJ, NSLOT, SKCH) with a save-statistics l2 instantiation in the (128, 256) unit (tmn_sm90_unit.cuh)

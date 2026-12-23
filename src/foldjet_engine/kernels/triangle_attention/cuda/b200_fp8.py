@@ -8,6 +8,7 @@ model whitelist ``fp8.TRIATTN_MODELS``), read through this module's ``__getattr_
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -38,7 +39,7 @@ _DELEGATED = frozenset(
 #: = ``fused=<S>,unfused=<S>,d64=<S>`` overrides (experiments); a kind that is not listed / above any S is never served.
 def _qk_mins() -> dict:
     mins = dict(QK_MINS_SHIPPED)
-    for item in filter(None, os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS", "").split(",")):
+    for item in filter(None, _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS", "").split(",")):
         k, _, v = item.partition("=")
         mins[k.strip()] = int(v)
     return mins
@@ -50,17 +51,17 @@ def _qk_mins() -> dict:
 #: FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_KINDS lists it; d64 (64-channel heads): no front, closed
 QK_MINS_SHIPPED = {"fused": 1024, "unfused": 1024, "d64": 1 << 30}
 # experiment: q / k by the standalone pass where the front writes bf16 (a loss)
-QK_PASS = bool(int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_PASS", "0")))
+QK_PASS = bool(int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_PASS", "0")))
 QK_HEADROOM = 2.0  # q / k scale: |q| / sq, |k| sq <= 448 / QK_HEADROOM at the calibration absmax (the H100 FP8_QK_HEADROOM)
 
 #: measured gates (sequence length S of the call, padded): below them the bf16 core runs (docs/b200/fp8.md "TriAttn")
 # head dim 32, every kind: gap x1.008-1.013, sustained x0.96-0.973, energy x0.95-0.971 at L1024 (docs/b200/fp8.md D.3)
-MIN_S = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS", "1024"))
+MIN_S = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS", "1024"))
 #: the 64-channel-head core (built, measured: module x1.04-1.12 at L512-2048, core + pass 1.01-1.25: NOT served): the gate is closed;
 #: FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64=<S> opens it (experiments)
-MIN_S64 = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64", str(1 << 30)))
+MIN_S64 = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64", str(1 << 30)))
 # kinds besides "fused" (whose switch is the H100 module's FP8_QK) that take e4m3 q / k
-_QK_KINDS = frozenset(filter(None, os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_KINDS", "").split(",")))
+_QK_KINDS = frozenset(filter(None, _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_KINDS", "").split(",")))
 HEADROOM = 4.0  # V scale: |v| * vinv <= 448 / HEADROOM at the calibration absmax
 
 
@@ -77,14 +78,14 @@ def __getattr__(name):
 @functools.lru_cache(maxsize=8)
 def _f8(defs: tuple = ()):
     """The e4m3 core build; ``defs``: experiment macros (-DTF_...) of the source, default ()."""
-    defs = (*os.environ.get("MW_F8_DEFS", "").split(), *defs)  # experiment macros (-DTF_...) from the environment: never set in production
+    defs = (*_sw.ENV.get("MW_F8_DEFS", "").split(), *defs)  # experiment macros (-DTF_...) from the environment: never set in production
     ensure_cuda_home()
     tag = "" if not defs else "_" + hashlib.md5(" ".join(defs).encode()).hexdigest()[:6]
     return load_extension(
         name=f"triattn_b200_f8_v2{tag}",
         sources=[str(bt._SRC / "triattn_f8_sm100.cu")],
-        extra_cuda_cflags=[*bt._flags(), *defs, *(("-Xptxas", "-v") if os.environ.get("MW_F8_PTXAS") else ())],
-        verbose=bool(os.environ.get("MW_F8_PTXAS")),
+        extra_cuda_cflags=[*bt._flags(), *defs, *(("-Xptxas", "-v") if _sw.ENV.get("MW_F8_PTXAS") else ())],
+        verbose=bool(_sw.ENV.get("MW_F8_PTXAS")),
     )
 
 

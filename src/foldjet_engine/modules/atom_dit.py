@@ -57,6 +57,7 @@ Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 from typing import Any, ClassVar, cast
 
@@ -1403,7 +1404,7 @@ def _b200_prefetch_hybrid(blocks, x) -> list | None:
 #: every block's weight forms (Wmod rounding, the block pack, the backward's Wd^T / Wo^T) and its modulation silu(c) Wmod^T on a side
 #: stream ahead of the blocks (_b200_prefetch_tf32): every block is conditioned on the same c, so none of these waits for the block
 #: before -- they leave the dependent chain
-_B200_TF32_PREFETCH = __import__("os").environ.get("SWA_TF32PRE", "1") == "1"
+_B200_TF32_PREFETCH = _sw.ENV.get("SWA_TF32PRE", "1") == "1"
 
 
 def _b200_prefetch_tf32(blocks, x, c) -> tuple[list, list] | None:
@@ -1455,8 +1456,8 @@ def _b200_prefetch_tf32(blocks, x, c) -> tuple[list, list] | None:
 #: development switches: ``_B200_EARLY_FORMS``: the TF32 route's weight forms (wprep / round) made on the side stream at the START of
 #: the embedder step (before the RoPE launch and the features: they do not depend on c), the modulation launches (they do) after the
 #: features; ``_B200_MOD0_MAIN``: the first block's modulation on the current stream (see _b200_prefetch_tf32)
-_B200_MOD0_MAIN = __import__("os").environ.get("SWA_MOD0_MAIN", "0") == "1"
-_B200_EARLY_FORMS = __import__("os").environ.get("SWA_EARLYFORMS", "0") == "1"
+_B200_MOD0_MAIN = _sw.ENV.get("SWA_MOD0_MAIN", "0") == "1"
+_B200_EARLY_FORMS = _sw.ENV.get("SWA_EARLYFORMS", "0") == "1"
 
 
 def _b200_prefetch_tf32_forms(blocks, x) -> bool:

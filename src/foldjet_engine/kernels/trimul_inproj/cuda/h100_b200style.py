@@ -9,6 +9,7 @@ preactivations survive forward. Backward uses B200's folding identities and
 recomputes front preactivations in a WGMMA K1 epilogue. No architecture-100
 instructions are imported: the shared B200 auxiliary sources are plain CUDA.
 """
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.trimul_inproj.cuda.h100_b200style.md
 
 import functools
@@ -30,40 +31,40 @@ from ._h100_pack import owned_bf16_mask, pack_into_cuda, cast_training_weights
 R = T.SOURCES / "b200style"
 WIDTHS = (256, 384, 512)
 #: Inference at L % 128 == 64 on the any-L row form instead of the token-flat kernels (``integrations.trimul_h100.ROWPAD_ODD64``)
-ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+ROWPAD_ODD64 = _sw.ENV.get("FJ_TM_ROWPAD64", "0") == "1"
 #: A/B measurement switch (default off): the any-L form at L % 128 == 0 as well (``integrations.trimul_h100.ROWPAD_EVEN128``)
-ROWPAD_EVEN128 = os.environ.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
+ROWPAD_EVEN128 = _sw.ENV.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
 #: Inference-only widths (Mol-1: pair = hidden = 448 / 320, 7 x 64 and 5 x 64): one direction, no grad. The direct K1 (K1Cfg<D, D>) and the
 #: static K3 whose last column block is narrower than the others (``h100_b200style_static``: 448 = 256 + 192, 320 = 192 + 128); no
 #: training build exists for them (``integrations.trimul_h100`` serves them for inference only).
 INFER_WIDTHS = (320, 448)
 #: The wave-balanced K3 schedule (h100_b200style_balance) for the inference calls whose last wave of token tiles is mostly idle
-BALANCE_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
+BALANCE_K3 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
 #: D256 one-direction inference at L192 (len64): the ring-schedule K1 on the wave-balanced schedule (h100_b200style_balance.patch_ring: 288 tiles
 #: on 132 SMs ran as 3 waves of one tile, 2.18 of work); planes bit-identical to the unbalanced ring K1. 320 / 448 / 704 measured no gain or slower.
-ODD64_BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
+ODD64_BALANCE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
 ODD64_BAL_N: dict = {256: (192,)}
 #: D256 one-direction inference: the lengths whose ring K1 claims its tiles dynamically (h100_b200style_balance.patch_ring_dyn)
-DYN_K1 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC", "1") != "0"
+DYN_K1 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC", "1") != "0"
 DYN_K1_N: dict = {256: (320,)}
 #: One-direction incoming inference, one sample: pair width -> the lengths whose K1 reads the pair transposed (``front(transposed=True,
 #: stats_t=True)``: planes in the K-major, outgoing form, LN statistics at the swapped token) so the contraction runs the NT form, which
 #: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
 INCOMING_TRANSPOSED: dict = {128: (832,)}
-INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if os.environ.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
+INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
 
 #: ... and for the training forward's TMA-saving K3 (k3d384_tmasave.cu at D320 / D384 / D448, k3tmasave.cu at D512; one column block at D256 cannot split)
-BALANCE_K3_SAVE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE", "1") != "0"
+BALANCE_K3_SAVE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE", "1") != "0"
 BALANCE_SAVE_WIDTHS = (320, 384, 448, 512)
 #: The wave-balanced backward front k1wb (the plain header; D320 / D448, whose backward K1 has no variants of its own)
-BALANCE_BWD = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE", "1") != "0"
+BALANCE_BWD = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE", "1") != "0"
 #: The frozen unpadded D256 backward K1 (k1wb_d256_dplpipe_unpad) with the wave-balanced schedule where its last wave is partial (bit-identical outputs)
-K1WB_BAL = os.environ.get("FJ_TM_K1WB_BAL", "1") != "0"
+K1WB_BAL = _sw.ENV.get("FJ_TM_K1WB_BAL", "1") != "0"
 #: ... and with the live keys past the last full 64-key block packed into remainder tiles (R mod 64 in 4 / 8 / 16 / 32; h100_b200style_k1wb_rem; dcat bit-identical)
-K1WB_REM = os.environ.get("FJ_TM_K1WB_REM", "1") != "0"
+K1WB_REM = _sw.ENV.get("FJ_TM_K1WB_REM", "1") != "0"
 #: The frozen unpadded D256 training forward K1 (ring schedule): wave-balanced (K1F_BAL_RING) or dynamically claimed tiles (K1F_DYN); bit-identical planes
-K1F_BAL_RING = os.environ.get("FJ_TM_K1F_BAL", "1") != "0"
-K1F_DYN = os.environ.get("FJ_TM_K1F_DYN", "0") != "0"
+K1F_BAL_RING = _sw.ENV.get("FJ_TM_K1F_BAL", "1") != "0"
+K1F_DYN = _sw.ENV.get("FJ_TM_K1F_DYN", "0") != "0"
 BAL_BWD_WIDTHS = (320, 448)
 #: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
@@ -92,17 +93,17 @@ UNPAD = 16
 #: the backward runs K3 with the gate backward in its epilogue instead of regenerating P / G for gate_bwd
 GATE_FUSED = True
 #: The row-padded unpadded training form (ef2inv trunk) runs without the unit dropout scale: K3 and the gate backward skip their per-element ds loads (same products)
-UNPAD_NODS = os.environ.get("FJ_TM_UNPAD_NODS", "1") != "0"
+UNPAD_NODS = _sw.ENV.get("FJ_TM_UNPAD_NODS", "1") != "0"
 #: Frozen-weight caches of the unpadded row-padded training form (no parameter requires grad: a design run): the bf16 casts, the LN_out / LN_in
 #: fold, and the packed [w1; wg] operand of the backward are made once per parameter version (``_capture.param_forms``) instead of per call;
 #: the pair-mask planes of an unmasked call are built once per (L, Lp); the contraction's pad strips are not zeroed (the pad tokens are dead:
 #: every kernel but the contraction is token-wise, the contraction reads the real [R, R] block, and no weight gradient sums over tokens).
 #: False: per call, zero strips (the previous behaviour).
-FROZEN_FORMS = os.environ.get("FJ_TM_FROZEN_FORMS", "1") != "0"
+FROZEN_FORMS = _sw.ENV.get("FJ_TM_FROZEN_FORMS", "1") != "0"
 #: The row-padded form runs R = L rounded up to a multiple of 8 pair rows (was: even): the contraction GEMMs on a block whose extent is a multiple of 8
 #: take the Hopper kernels (R = 196: cutlass_80 align-2, 53 us each, against ~30 us at 200); the extra rows are masked pad rows (zero planes), as the odd
 #: row always was. False: even.
-ROWS8 = os.environ.get("FJ_TM_ROWS8", "1") != "0"
+ROWS8 = _sw.ENV.get("FJ_TM_ROWS8", "1") != "0"
 
 
 def unpad_rows(length):
@@ -113,13 +114,13 @@ def unpad_rows(length):
 #: set by the training op around its forward / backward kernels while the frozen-form caches apply (one op at a time)
 _FROZEN = [False]
 #: With the frozen forms and no weight gradient: gate / LN_in / LN_out backward skip the dead pad tokens (key >= R: outside the contraction block)
-PAD_SKIP = os.environ.get("FJ_TM_PAD_SKIP", "1") != "0"
+PAD_SKIP = _sw.ENV.get("FJ_TM_PAD_SKIP", "1") != "0"
 #: Same route: the dxn GEMM runs per pair row over the R live key tokens (a strided batch of R GEMMs [R, 1280] x [1280, 256]) instead of the padded Lp tokens
-DXN_LIVE = os.environ.get("FJ_TM_DXN_LIVE", "1") != "0"
+DXN_LIVE = _sw.ENV.get("FJ_TM_DXN_LIVE", "1") != "0"
 #: Same route: the backward K1 reads and writes only the live keys (dplane loads, dcat stores through key-clipped 3-D maps; no xn emission)
-CLIP = os.environ.get("FJ_TM_CLIP", "1") != "0"
+CLIP = _sw.ENV.get("FJ_TM_CLIP", "1") != "0"
 #: The backward's [R, Lp] pair-mask plane of one token-mask tensor is built once per capture on the frozen unpadded route (False: per call).
-SHARED_PM = os.environ.get("FJ_TM_SHARED_KEEP", "1") != "0"
+SHARED_PM = _sw.ENV.get("FJ_TM_SHARED_KEEP", "1") != "0"
 _KEEP = {}   # (device, L, Lp) -> keep mask of an unmasked row-padded call; _PM: (keep.data_ptr(), R) -> its [R, Lp] bf16 pair mask
 _PM = {}
 
@@ -314,11 +315,11 @@ def _output_config(d):
 K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
 #: Native 64-token K1 tile at D256 (measurement route): one consumer warpgroup per CTA, two CTAs per SM, n64 weight blocks
 K1_NATIVE64_256 = (1, 64, 8, 1, 2)
-NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
+NATIVE64 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
 #: The any-L inference K3 as a 64-token tile with one consumer warpgroup (measurement route; h100_b200style_static.patch_t64)
-K3_T64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_T64", "0") != "0"
+K3_T64 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K3_T64", "0") != "0"
 #: Bidirectional contraction through ``_h100_bmm.bmm`` (no cuBLAS workspace); measurement switch
-WSFREE_BIDIR = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
+WSFREE_BIDIR = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
 #: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
 #: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
 K1_DIRECT_INFER = {
@@ -442,8 +443,8 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False, clip=F
         "-DTMN_WSKIP=1",
         f"-DTMN_K1_BULK_STORE={int(not backward)}",
     ]
-    if clip and os.environ.get("FJ_TM_K1WB_OFF"):
-        flags.append("-DTMN_K1_START_OFFSET=" + os.environ["FJ_TM_K1WB_OFF"])
+    if clip and _sw.ENV.get("FJ_TM_K1WB_OFF"):
+        flags.append("-DTMN_K1_START_OFFSET=" + _sw.ENV["FJ_TM_K1WB_OFF"])
     if skip:
         assert backward and d == 384
         flags.append("-DTMN_K1_SKIP=2")
@@ -480,8 +481,8 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     if d in (256, 384) and dcat is not None and xn is None:
         raise ValueError("D256/D384 backward K1 requires its normalized-input output")
     cfg = _config(d, dcat is not None)
-    if pad_geom is not None and dcat is not None and os.environ.get("FJ_TM_K1WB_CFG"):
-        cfg = tuple(int(v) for v in os.environ["FJ_TM_K1WB_CFG"].split("x"))
+    if pad_geom is not None and dcat is not None and _sw.ENV.get("FJ_TM_K1WB_CFG"):
+        cfg = tuple(int(v) for v in _sw.ENV["FJ_TM_K1WB_CFG"].split("x"))
     a, b, _, _, mb = cfg[:5]
     bwd = dcat is not None
     tj = n // b
@@ -940,7 +941,7 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         y = T.take_output(x) if out is None else out  # out: a caller-owned [B, n, n, d] buffer (chunked batches)
         cfg = _output_config(d)
         if unpad:   # row-padded training K3: BN 128 / 5 stages (BN 256 / 3: 81.4 -> 73.0 us at L208, 61.9 -> 55.1 at L160; same k order, bit-identical)
-            cfg = tuple(int(v) for v in os.environ.get("FJ_TM_K3U_CFG", "128x5").split("x"))
+            cfg = tuple(int(v) for v in _sw.ENV.get("FJ_TM_K3U_CFG", "128x5").split("x"))
         from . import h100_b200style_static as S
 
         bal3 = (0, 0)

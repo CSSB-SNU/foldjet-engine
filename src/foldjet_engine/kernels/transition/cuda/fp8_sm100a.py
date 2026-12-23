@@ -24,6 +24,7 @@ Environment (read at import): ``FOLDJET_ENGINE_TRANSITION_FP8=calib``; ``_GUARD`
 # history: docs/version_history/kernels.transition.cuda.fp8_sm100a.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -41,9 +42,9 @@ from ..._device import num_sms
 from .fused_sm100a import _ext, build_cubins
 
 POLICY = _fp8_env("FOLDJET_ENGINE_TRANSITION_FP8") or None  # None = off; "calib" = static h scale calibrated on the first eager call
-GUARD = os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_GUARD", "sync")
-HEADROOM = float(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_HEADROOM", "16"))
-_MINROWS_ENV = os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_MINROWS")
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_GUARD", "sync")
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_HEADROOM", "16"))
+_MINROWS_ENV = _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_MINROWS")
 MIN_ROWS: int | None = int(_MINROWS_ENV) if _MINROWS_ENV else None
 #: smallest row count routed per (D, n) (below it, and for a (D, n) not listed, the B200 default route runs). Measured on the B200
 #: (docs/b200/fp8.md, same-process
@@ -70,7 +71,7 @@ ROW_MAX = {(256, 2): 8192, (128, 4): 1179648, (128, 2): 1474560}
 #: 4 below ~12000 rows where the chain takes 14.4 us at 1024 rows .. 22.7 us at 8192
 #: against the default 26.7 us): D 256 n 4 12288, D 256 n 2 never (chain below ROW_MAX, default above). D 128: fused from its gate.
 FUSED_MIN_ROWS = {(256, 4): 12288, (256, 2): 1 << 60}
-WIDTHS = tuple(int(w) for w in os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_WIDTHS", "128,256,512,768").split(",") if w)
+WIDTHS = tuple(int(w) for w in _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_WIDTHS", "128,256,512,768").split(",") if w)
 PDL = True
 E4M3_MAX = 448.0
 AMAX_FLOOR = 1e-12
@@ -79,12 +80,12 @@ _CACHES: dict = {}  # per module (key: data_ptr of expand_a's weight; dropped wh
 _LAZY: dict = {}
 
 # widths run by the fused one-kernel e4m3 forward (tr8_fwd_sm100.cu); the others (and unlisted) the 3-launch chain
-FUSED_WIDTHS = tuple(int(w) for w in os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_FUSED", "128,256").split(",") if w)
+FUSED_WIDTHS = tuple(int(w) for w in _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_FUSED", "128,256").split(",") if w)
 # extra nvcc flags of the fused builds (experiments: -DSIG=1 -DNXS_=3 ...)
-_FUSED_FLAGS = tuple(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_FUSED_FLAGS", "").split())
+_FUSED_FLAGS = tuple(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_FUSED_FLAGS", "").split())
 
 # chain GEMMs on 2-CTA clusters sharing the B tile by multicast (tf8_gemm.cu PAIRB): A/B experiment, off by default
-PAIRB = os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_PAIRB", "0") == "1"
+PAIRB = _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_PAIRB", "0") == "1"
 
 _SPECS = (
     ("f128n4", "fp8/tr8_fwd_sm100.cu", ("-DHID=512", *_FUSED_FLAGS)),

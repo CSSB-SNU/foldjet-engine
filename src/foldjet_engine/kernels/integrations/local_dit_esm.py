@@ -18,6 +18,7 @@ autocast) run the TF32 kernels; bf16 activations take bf16 or fp32 (master) para
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import os
 from typing import cast
@@ -371,7 +372,7 @@ def _infer_a100(
     """``_train_fwd`` without what only the backward reads, for an inference call (no autograd): the same kernels in the same order, so the same bits. A sampler calls the block at
     every step: the dtype casts and the packed `[Wa; Wb]` are made once per parameter version (`_capture.param_forms`) instead of 8 copies and 3
     concatenations per call (the saved packs of the backward are not made)."""
-    if os.environ.get("FOLDJET_ENGINE_ESM_A100_INFER", "1") == "0":  # A / B switch: the training block's forward
+    if _sw.ENV.get("FOLDJET_ENGINE_ESM_A100_INFER", "1") == "0":  # A / B switch: the training block's forward
         return _train_fwd(x, tab, bias2, cos, sin, wq, bq, wk, wv, wg, wo, torch.cat([wa, wb]), wsq, length, tl)[:1]
     # the opt-in RTX 5090 e4m3 rows (fp8.SM120_ROUTES["atom_dit"], the H100 RMS option's switch FOLDJET_ENGINE_ATOMDIT_FP8; docs/fp8.md "RTX
     # 5090",
@@ -653,6 +654,6 @@ def run_block(module, single, cond, pair, mask=None, rope=None):
             cond = cond.contiguous()
         return _infer_h100(single.contiguous(), cond, pair.contiguous(), mask, _weights(module), cos, sin)
     # A100 inference: the conditioning table and the windowed pair bias per fold, not per step
-    if not grad and os.environ.get("FOLDJET_ENGINE_ESM_A100_HOIST", "1") != "0":
+    if not grad and _sw.ENV.get("FOLDJET_ENGINE_ESM_A100_HOIST", "1") != "0":
         return _infer_a100_hoisted(single.contiguous(), cond, pair.contiguous(), mask, _a100_weights(module), cos, sin)
     return _block(module, single.contiguous(), cond, pair.contiguous(), _ld._keys(mask, n0, n), cos, sin)

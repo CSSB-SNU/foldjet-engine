@@ -20,6 +20,7 @@ Run on cssb-rtx under the GPU lock (``~/mwe/gpu.sh SECONDS python route_census.p
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import argparse
 import json
@@ -47,11 +48,11 @@ args = ap.parse_args()
 for key in [k for k in os.environ if k.startswith("FOLDJET_ENGINE_") and "FP8" in k]:
     os.environ.pop(key)
 if not args.no_fp8:
-    os.environ["FOLDJET_ENGINE_FP8"] = "safe"
-    os.environ["FOLDJET_ENGINE_FP8_MODEL"] = args.model
+    _sw.ENV["FOLDJET_ENGINE_FP8"] = "safe"
+    _sw.ENV["FOLDJET_ENGINE_FP8_MODEL"] = args.model
     if args.guard == "lazy":
         for route in ("TRIMUL", "OPM", "PWA", "TRANSITION"):
-            os.environ[f"FOLDJET_ENGINE_{route}_FP8_GUARD"] = "lazy"
+            _sw.ENV[f"FOLDJET_ENGINE_{route}_FP8_GUARD"] = "lazy"
 
 import torch  # noqa: E402
 

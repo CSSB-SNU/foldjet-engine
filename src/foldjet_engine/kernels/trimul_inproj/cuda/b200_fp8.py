@@ -21,6 +21,7 @@ route runs unchanged).
 # history: docs/version_history/kernels.trimul_inproj.cuda.b200_fp8.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -41,9 +42,9 @@ SCALE_FLOOR = 2.0**-30
 # None = off; "calib" = static scales (probe on the first eager call); "dynamic" = exact amax every call
 POLICY = _fp8_env("FOLDJET_ENGINE_TRIMUL_FP8") or None
 # "sync" (eager: redo an overflowing call) | "lazy" (capturable) | "off"; under capture always lazy
-GUARD = os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync")
-HEADROOM = float(os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
-_MINL_ENV = os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync")
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
+_MINL_ENV = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
 WIDTHS = (64, 128, 256, 384, 512)
 #: smallest L the e4m3 chain takes, per (width, direction: 1 outgoing / 2 incoming / 0 bidirectional); below it the bf16 route runs
 #: unchanged
@@ -319,7 +320,7 @@ def serves(module, pair, mask, bidirectional, rf3: bool = False) -> bool:
         return False
     if mask is not None and (mask.dtype != torch.bool or mask.numel() != bsz * n):
         return False
-    if rf3 and (d > 128 or bsz != 1 or os.environ.get("TRIMUL_B200_RF3", "1") != "1"):
+    if rf3 and (d > 128 or bsz != 1 or _sw.ENV.get("TRIMUL_B200_RF3", "1") != "1"):
         return False
     from foldjet_engine.kernels.integrations import trimul_b200 as TB
     from foldjet_engine.kernels.trimul_inproj.cuda import b200_infer as BI

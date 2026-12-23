@@ -1,4 +1,5 @@
 """K1 consumes row-major projection weights and the original token mask."""
+from foldjet_engine import _switches as _sw
 
 import os
 
@@ -10,7 +11,7 @@ from . import _h100_runtime as T
 
 
 #: The wave-balanced tile schedule (h100_b200style_balance) for the calls whose last wave is mostly idle
-BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
+BALANCE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
 #: measurement switch: cap on the pieces a tail tile of the ring K1 is cut into (0 = the plan's)
 RING_PIECES = 0
 

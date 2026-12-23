@@ -23,6 +23,7 @@ weight version): nothing saturates, no calibration, no overflow guard (``fp8.che
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -54,7 +55,7 @@ MIN_ROWS_PER: dict[str, int] = {"qkvg": 640, "expand": 640, "out": 1280, "squeez
 #: Boltz-2's up-gated expand (its own GEMM shape [a | b | u])
 MIN_ROWS_UP = 640
 #: one override for every placement (``FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS``; 0 = no gate), None: ``MIN_ROWS_PER``
-MIN_ROWS: int | None = int(os.environ["FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS"]) if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS") else None
+MIN_ROWS: int | None = int(_sw.ENV["FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS"]) if _sw.ENV.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS") else None
 #: the widths built (the token DiT's d = 768; its hidden 1536)
 WIDTHS = (768,)
 

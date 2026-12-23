@@ -20,6 +20,7 @@ D64 2.28x / 2.31x, D256 1.28x / 1.23x, D384 1.26x / 1.23x, D512 1.22x / 1.20x ag
 The wide widths use a tanh.approx sigmoid (forward and backward alike); D = 64 keeps the rcp/ex2 one of the D = 128 kernels.
 ``supported()`` is the whole gate; everything it rejects keeps the existing path.
 """
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -252,12 +253,12 @@ def _rt96_ext(n: int):
 #: Frozen D256 backward (no parameter requires grad, ``fused_sm90a.FROZEN_BWD``): the gate stage without the unread SwiGLU intermediate h and the
 #: d_xn + LayerNorm backward without dgamma / dbeta, in their own build (the D256 build above is untouched). dx bit-identical to the
 #: ``gate`` -> ``dxln_partials`` chain. False (or FJE_T256_FROZEN_BWD=0): that chain.
-FROZEN_D256_BWD = os.environ.get("FJE_T256_FROZEN_BWD", "1") != "0"
+FROZEN_D256_BWD = _sw.ENV.get("FJE_T256_FROZEN_BWD", "1") != "0"
 
 #: Opt-in (default off) dedicated-epilogue-warpgroup d_xn + LayerNorm backward for the frozen D256 backward (``wide/dxln_frozen_epi.cu``: two mainloop warpgroups
 #: dump their accumulators to shared memory, two epilogue warpgroups run the LayerNorm backward while the next tile's mainloop proceeds); dx bit-identical
 #: to the shipped ``dxln_frozen.cu``. FJE_T256_FROZEN_EPI=1 enables it.
-FROZEN_D256_EPI = os.environ.get("FJE_T256_FROZEN_EPI", "0") == "1"
+FROZEN_D256_EPI = _sw.ENV.get("FJE_T256_FROZEN_EPI", "0") == "1"
 
 
 @functools.lru_cache(maxsize=4)

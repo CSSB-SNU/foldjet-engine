@@ -8,6 +8,7 @@ part 9, docs/b200/token-dit.md): the 640-row GEMMs of a five-sample L 128 step w
 The weights are expected TF32-rounded (``round_tf32``, once per static pack): the tensor cores read the TF32 bits of each operand."""
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -49,7 +50,7 @@ def _kernel(device_index: int, hr: int, nh: int, kd: int, kbx: int, epi: int, ng
     from foldjet_engine.kernels.augmented_attention.cuda import sm100
 
     defs = (f"HR={hr}", f"NH={nh}", f"KD={kd}", f"KBX={kbx}", f"EPI={epi}", f"NG={ng}")
-    defs += tuple(filter(None, os.environ.get("FOLDJET_ENGINE_PAIR32_DEFS", "").split(",")))  # (timing builds: NOLOAD=1, NOMMA=1, MAXSTG=n)
+    defs += tuple(filter(None, _sw.ENV.get("FOLDJET_ENGINE_PAIR32_DEFS", "").split(",")))  # (timing builds: NOLOAD=1, NOMMA=1, MAXSTG=n)
     return sm100._sm100_kernel(
         "tdt_pair32_sm100", "tdt_pair32", device_index, pdl=True, src_dir=_dir, defs=defs, cluster=2, smem=_smem(hr, nh, kd, kbx)
     )
@@ -72,7 +73,7 @@ def _ptr(t):
 
 
 def _env(name: str, default: int) -> int:
-    return int(os.environ.get(f"FOLDJET_ENGINE_PAIR32_{name}", str(default)))
+    return int(_sw.ENV.get(f"FOLDJET_ENGINE_PAIR32_{name}", str(default)))
 
 
 def _launch(a, w, epi, e, cfg):
@@ -95,8 +96,8 @@ CFG = {
     "resgate": (64, 64, 2, 1),
 }
 for _r in CFG:  # (sweeps: FOLDJET_ENGINE_PAIR32_CFG_<role>=HR,NH,KBX,NG)
-    if os.environ.get(f"FOLDJET_ENGINE_PAIR32_CFG_{_r}"):
-        CFG[_r] = tuple(int(v) for v in os.environ[f"FOLDJET_ENGINE_PAIR32_CFG_{_r}"].split(","))
+    if _sw.ENV.get(f"FOLDJET_ENGINE_PAIR32_CFG_{_r}"):
+        CFG[_r] = tuple(int(v) for v in _sw.ENV[f"FOLDJET_ENGINE_PAIR32_CFG_{_r}"].split(","))
 
 
 def defs_of(role: str, kd: int = 768) -> tuple[str, ...]:

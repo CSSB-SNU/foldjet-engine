@@ -12,6 +12,7 @@ wrappers (dc425caa5), B200 halves only. ``kernels/integrations/local_dit_esm_b20
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -167,7 +168,7 @@ def attn_esm_sm100(q, k, v, bias2, lse=None):
     out = _tmap(o, (DM, N, A), (DM * 2, N * DM * 2), (16, 32, 1), 0)
     import os
 
-    (_load_esm_pdl(d) if os.environ.get("MW_LD11_EP", "1") != "0" else _load_esm("esm", d))(
+    (_load_esm_pdl(d) if _sw.ENV.get("MW_LD11_EP", "1") != "0" else _load_esm("esm", d))(
         (nq * NH * sp, 1, 1),
         (544, 1, 1),
         _rows(q, 128),

@@ -28,6 +28,7 @@ on the grouped split-K kernel in tf32. Inference runs the fused ``atom_pre_tf32`
 # history: docs/version_history/kernels.integrations.local_dit_b200.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -430,7 +431,7 @@ def _pair_bias_conf(pair, n, weights, save, uid, mask, n0, slide, f32=False):
 #: fp32 inference (round 3 part 8): the pair bias as a programmatic dependent of atom_pre_tf32, running beside it (it reads the pair only
 #: but
 #: ran after it: 1024 atoms 4.4 us, 6144: 13.3 us of the replay's critical path)
-_EARLY_BIAS = os.environ.get("MW_LD8_EB", "1") != "0"
+_EARLY_BIAS = _sw.ENV.get("MW_LD8_EB", "1") != "0"
 #: ... up to this many rows, or _EARLY_ROWS_SHARED when the samples share the conditioning (its tables are small: the projections start
 #: sooner). Above, atom_pre_tf32 holds every SM and the bias CTAs beside it ran 2-3 x slower (one sample, us, own launch -> beside:
 #: 8192 atoms 98.3 -> 100.5, 16384: 161.8 -> 176.1; 6144: 92.2 -> 86.0; 5 shared samples of 3072 atoms 90.1 -> 86.0). The bf16 path keeps
@@ -472,12 +473,12 @@ def _pair_bias_deferred(pair, n, weights):
 #: ``-DEB=1``) -- they wait there for the conditioning tables anyway; no bias launch on the chain (Protenix: it ran after pre_fwd, 6.9 us at
 #: 2048 atoms; the variant path: forked beside the tables, where its 8-CTA-an-SM grid held the SMs the tables wanted: cond started at 7.6
 #: us)
-_EB16 = os.environ.get("MW_LD12_EB", "1") != "0"
+_EB16 = _sw.ENV.get("MW_LD12_EB", "1") != "0"
 #: ... up to this many rows m = A N (one conditioning per sample), or _EB16_ROWS_SHARED when the samples share it (small tables: the
 #: projection CTAs start sooner). Above, the projections hold every SM and the bias rides their critical path (Protenix 16384 atoms
 #: 108.5 -> 114.7 us; 8192: OpenFold3 69.6 -> 67.5)
-_EB16_ROWS = int(os.environ.get("MW_LD12_EBR", "12288"))
-_EB16_ROWS_SHARED = int(os.environ.get("MW_LD12_EBRS", "16384"))
+_EB16_ROWS = int(_sw.ENV.get("MW_LD12_EBR", "12288"))
+_EB16_ROWS_SHARED = int(_sw.ENV.get("MW_LD12_EBRS", "16384"))
 
 
 def _pair_bias_pre(pair, n, weights):
@@ -1537,7 +1538,7 @@ def _gated_bwd(dyo, woT, g, o, dg, a, n):
 
     from foldjet_engine.kernels.augmented_attention.cuda import b200_atom as rows
 
-    if os.environ.get("MW_LD13_GB", "1") != "0":
+    if _sw.ENV.get("MW_LD13_GB", "1") != "0":
         return rows.gemm_gate_bwd32(dyo, woT, g, o, dg, a, n)
     return rows.gate_bwd32(rows.gemm32(dyo, woT), g, o, dg, a, n)
 

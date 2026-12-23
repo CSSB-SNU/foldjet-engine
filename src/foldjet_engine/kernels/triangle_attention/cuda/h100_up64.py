@@ -14,6 +14,7 @@ A call at a multiple of 128 never reaches them (the original kernels serve it, u
 heads of 32 channels, training path is here (with AlphaFold 2's gate / out-projection biases and its update-only form: ``train_forward`` / ``train_backward``
 keyword arguments) (``triattn_h100_sm90._train_kind``).
 """
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.triangle_attention.cuda.h100_up64.md
 
 import functools
@@ -26,30 +27,30 @@ from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import _SRC, _flag
 
 
 #: False (``FJE_UP64=0``, or set before a graph is captured: the A/B switch): every length is padded to a multiple of 128 as before
-ENABLED = os.environ.get("FJE_UP64", "1") != "0"
+ENABLED = _sw.ENV.get("FJE_UP64", "1") != "0"
 
 
 #: True (`FJE_TRIATTN_AF2_FUSED_128=1`; default OFF: opt-in, set before a graph is captured): the AlphaFold 2 form (gate / out-projection bias, update-only) at a MULTIPLE OF 128 also runs
 #: on these kernels (it takes the width-generic route otherwise: a judged route).  The Boltz-flavour call (no biases, with residual) at a multiple of 128 never does
 #: (the original fused kernels serve it).
-AF2_FUSED_128 = os.environ.get("FJE_TRIATTN_AF2_FUSED_128", "0") == "1"
+AF2_FUSED_128 = _sw.ENV.get("FJE_TRIATTN_AF2_FUSED_128", "0") == "1"
 
 
 #: the pair rows a consumer warpgroup of the query-side backward owns: "auto" (the shorter critical path of ``q8_plan``), or 4 / 3 (``FJE_Q8_RW``: the A/B switch)
-Q8_RW = os.environ.get("FJE_Q8_RW", "auto")
+Q8_RW = _sw.ENV.get("FJE_Q8_RW", "auto")
 
 
 #: False (``FJE_FRESH_DBIAS=0``, or set before a graph is captured: the A/B switch): the dbias slabs are zero-filled, added to by every group and summed by
 #: torch (a fill, a reduction and an add launch); True: the slabs are written by their first group (TMA store), summed by one kernel into dbias
-FRESH_DBIAS = os.environ.get("FJE_FRESH_DBIAS", "1") != "0"
+FRESH_DBIAS = _sw.ENV.get("FJE_FRESH_DBIAS", "1") != "0"
 
 
 #: False (``FJE_UP64_SHARE_PACK=0``, or set before a graph is captured: the A/B switch): the backward packs the parameters again
-SHARE_PACK = os.environ.get("FJE_UP64_SHARE_PACK", "1") != "0"
+SHARE_PACK = _sw.ENV.get("FJE_UP64_SHARE_PACK", "1") != "0"
 
 
 #: > 0 (``FJE_Q8_SLABS``; experiments, with a fixed ``Q8_RW``): the number of dbias slabs
-Q8_SLABS = int(os.environ.get("FJE_Q8_SLABS", "0"))
+Q8_SLABS = int(_sw.ENV.get("FJE_Q8_SLABS", "0"))
 
 
 #: cost model of the query-side backward (microseconds; fitted to 60 measured (L, B, rows per group, slabs) points of the Mosaic / BoltzDesign1 shapes,
@@ -83,7 +84,7 @@ def q8_plan(batch: int, rows: int, length: int, sms: int = 132) -> tuple[int, in
 #: True (`FJE_TRIATTN_FINE=1`; default OFF: opt-in, set before a graph is captured): a TRAINING length that is a multiple of 16 and not of 64 (160 / 224 / 144 ...) also runs on
 #: the masked-tail kernels, nothing padded (the granule-16 copies `*_ug_sm90.cu` of the sources below).  A caller whose pair extent is tight inside the 64 bucket
 #: (`connector.tight_rows`) passes such a length; without the switch it is padded to the next multiple of 128 as before.
-FINE = int(os.environ.get("FJE_TRIATTN_FINE", "0"))  # 2 (experiments): the odd 64-multiples (192 / 320 ...) also take the granule-16 copies
+FINE = int(_sw.ENV.get("FJE_TRIATTN_FINE", "0"))  # 2 (experiments): the odd 64-multiples (192 / 320 ...) also take the granule-16 copies
 
 
 def odd64(length: int) -> bool:

@@ -21,6 +21,7 @@ by ``fp8.check()`` outside the graph, the scale is widened in place so captured 
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -43,22 +44,22 @@ STATS = _hs.STATS  # one counter dict for every arch: fp8.route_stats()["triattn
 STATS.setdefault("capture_fallbacks", 0)
 STATS.setdefault("fallbacks", 0)
 STATS.setdefault("retries", 0)
-GUARD = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_GUARD", "sync")
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_GUARD", "sync")
 HEADROOM = 4.0  # V scale: |v| * vinv <= 448 / HEADROOM at the calibration absmax
 QK_HEADROOM = 2.0  # q / k scales: |q| / sq, |k| sq <= 448 / QK_HEADROOM at the calibration absmax (the H100 FP8_QK_HEADROOM)
 #: smallest L the e4m3 core takes (below it the default core runs): measured same-process A-B, docs/fp8.md "RTX 5090"
 # e4m3 q / k where the model whitelist has them (the fused d_pair-128 kind)
-QK = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_QK", "1") != "0"
-MIN_L = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_MINL", "640"))
+QK = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_QK", "1") != "0"
+MIN_L = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_MINL", "640"))
 #: the PV-only core (no e4m3 q / k: the unfused kinds, QK off, or a site whose q / k saturated) is 0.97-1.05x of the default on the 5090
 #: (same-process A-B, docs/fp8.md
 #: "RTX 5090"): off unless FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY=1; without it such calls run the default core
-PV_ONLY = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY", "0") == "1"
+PV_ONLY = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY", "0") == "1"
 #: 64-channel heads (kind ``d64``: Chai-1's trunk / confidence head, ``sm80_wide.variant_forward_ops``): smallest L the e4m3 core takes
 #: (same-process A-B, docs/fp8.md "RTX 5090")
-D64_MIN_L = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_MINL", "256"))
+D64_MIN_L = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_MINL", "256"))
 #: e4m3 q / k on the 64-channel core (the H100 d64 route keeps q / k in fp16; docs/fp8.md "RTX 5090": accuracy decides)
-D64_QK = os.environ.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_QK", "0") == "1"
+D64_QK = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_QK", "0") == "1"
 _DELEGATED = frozenset({"FP8_PV", "FP8_PV_FUSED", "FP8_PV_UNFUSED", "FP8_PV_D64", "FP8_PV_HL", "FP8_VSCALE_AUTO", "FP8_PV_MIN_S", "FP8_PV_FRONT_MIN_S", "FP8_QK"})
 
 
@@ -71,15 +72,15 @@ def __getattr__(name):
 @functools.lru_cache(maxsize=1)
 def _ext():
     ensure_cuda_home()
-    defs = os.environ.get("MW_F8_DEFS", "").split()  # experiment macros (-DRF8_ST=3, ...): never set in production
+    defs = _sw.ENV.get("MW_F8_DEFS", "").split()  # experiment macros (-DRF8_ST=3, ...): never set in production
     tag = "" if not defs else "_" + hashlib.md5(" ".join(defs).encode()).hexdigest()[:6]
     return load_extension(
         name="triattn_sm120_f8" + tag,
         sources=[str(_SRC / "triattn_f8_ops.cu")],
         extra_cuda_cflags=[*host_flags(), "-std=c++17", "-O3", *_arch.gencode(), f"-I{_SRC}", *defs]
-        + (["-Xptxas", "-v"] if os.environ.get("MW_F8_PTXAS") else []),
+        + (["-Xptxas", "-v"] if _sw.ENV.get("MW_F8_PTXAS") else []),
         extra_cflags=["-std=c++17", "-O3"],
-        verbose=bool(os.environ.get("MW_F8_PTXAS")),
+        verbose=bool(_sw.ENV.get("MW_F8_PTXAS")),
     )
 
 

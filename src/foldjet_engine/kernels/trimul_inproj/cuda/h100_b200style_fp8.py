@@ -5,6 +5,7 @@ contraction stored as e4m3 (``_h100_fp8``; the bf16 route is untouched).
   as e4m3 bytes -> cuBLASLt e4m3 batched contraction (bf16 out = the raw sum of the quantised products) -> K3 (``k3.cu`` ``K3_CSCALE``): the
   channel scale ``sa[c] sb[c]`` folded into the projection operand (exact, power of two) and into the LN_out statistics.
 """
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 import torch
@@ -36,11 +37,11 @@ def dynamic_scales(x, weights, token, gi, bi, h):
 
 import os as _os0
 
-SCALE_MODE = _os0.environ.get(
+SCALE_MODE = _sw.ENV.get(
     "FOLDJET_ENGINE_TRIMUL_FP8_SCALE", "tensor"
 )  # "tensor" (scalar a / b scales, K3_CSCALE=2) or "channel" (K3_CSCALE=1)
 K1_F8C = (
-    _os0.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_K1") == "1"
+    _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_K1") == "1"
 )  # EXPERIMENTAL: K1 computes its projections in e4m3 too (needs SCALE_MODE tensor)
 LAST_AMAX = None  # device scalar of the last call: max |scaled plane value| (> 448 = the e4m3 cast saturated)
 
@@ -249,11 +250,11 @@ POLICY = (
     _fp8_env("FOLDJET_ENGINE_TRIMUL_FP8") or None
 )  # None = off (every route is the bf16 one); "dynamic" = exact amax of the bf16 planes each call (numerics only); "calib" = static scales
 STATS: list = []  # (sa, sb, n, direction) per call when ``RECORD``
-RECORD = bool(_os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_RECORD"))
-GUARD = _os.environ.get(
+RECORD = bool(_sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_RECORD"))
+GUARD = _sw.ENV.get(
     "FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync"
 )  # "sync" (eager only) | "lazy" (no host sync: capturable) | "off". Under CUDA-graph capture the guard is always lazy.
-HEADROOM = float(_os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
 #: smallest L the FP8 planes take, per (width, direction: 1 outgoing / 2 incoming); below it the bf16 default route runs unchanged. Measured
 #: on H100 (CUDA-graph replay of the module,
 #: same-cubin control): D128 outgoing loses 1-3 % up to L128 and wins from L144 (-5 %), D128 incoming loses 0-7 % up to L176 and wins from
@@ -274,13 +275,13 @@ MIN_L.update({(512, 1): 0, (512, 2): 0})
 #: D512 (IntelliFold2 trunk) is served only inside what was measured: B = 1, L <= MAX_L_512; FOLDJET_ENGINE_TRIMUL_FP8_D512=0 switches the
 #: D512 route off (every other width unchanged)
 MAX_L_512 = 2048
-D512 = _os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_D512", "1") != "0"
+D512 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_D512", "1") != "0"
 #: widths the route serves: D128 / D256 (n128 K1 blocks) and, from the 3.0.0 exploration (branch fp8x/trimul), D64 / D384 (n64 K1 blocks),
 #: D512 (the packed K1)
 WIDTHS = (64, 128, 256, 384, 512)
 #: samples per call the route takes (B > 1 runs the one-sample route per sample into one output; exploration, branch fp8x/trimul)
 MAX_SAMPLES = 16
-_MINL_ENV = _os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
+_MINL_ENV = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
 GUARD_STATS = {"calls": 0, "retries": 0, "fallbacks": 0, "capture_fallbacks": 0}
 # calibration state per module (key: data_ptr of its to_left weight; dropped when that tensor is freed): static device tensors, so a
 # captured graph reads them at replay
