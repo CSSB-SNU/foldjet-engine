@@ -254,6 +254,11 @@ def _rt96_ext(n: int):
 #: ``gate`` -> ``dxln_partials`` chain. False (or FJE_T256_FROZEN_BWD=0): that chain.
 FROZEN_D256_BWD = os.environ.get("FJE_T256_FROZEN_BWD", "1") != "0"
 
+#: Opt-in (default off) dedicated-epilogue-warpgroup d_xn + LayerNorm backward for the frozen D256 backward (``wide/dxln_frozen_epi.cu``: two mainloop warpgroups
+#: dump their accumulators to shared memory, two epilogue warpgroups run the LayerNorm backward while the next tile's mainloop proceeds); dx bit-identical
+#: to the shipped ``dxln_frozen.cu``. FJE_T256_FROZEN_EPI=1 enables it.
+FROZEN_D256_EPI = os.environ.get("FJE_T256_FROZEN_EPI", "0") == "1"
+
 
 @functools.lru_cache(maxsize=4)
 def _frozen_ext(ctas: int, n: int = 4, epi: bool = False, defs: tuple = ()):
@@ -600,7 +605,7 @@ def _bwd_launch(
     wst = _cuda_prepare(wa, wb, ws)[3]
     if not wgrad and d == 256 and asaved is None and FROZEN_D256_BWD and x.shape[0] % ROWS == 0:
         # frozen weights: nothing reads h and nothing sums dgamma / dbeta (see ``FROZEN_D256_BWD``); dx bit-identical
-        fz = _frozen_ext(num_sms(x.device), wa.shape[0] // d)
+        fz = _frozen_ext(num_sms(x.device), wa.shape[0] // d, FROZEN_D256_EPI)
         dab = fz.gate_noh(xn, dy, _pack(wa, wb, 128), wst)
         dx = fz.dxln(dab, _native_ext().pair_layout(wa, wb, 0, True), x, dy, gamma, rstd, c1)
         return dx, dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0)

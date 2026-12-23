@@ -228,7 +228,7 @@ def prebuild(target, rows):
         # the frozen D256 backward (gate without h, d_xn + LayerNorm backward without the affine gradients: its own build per n) of every train row
         for (d, n), modes in sorted(wide.items()):
             if d == 256 and "train" in modes and fused_wide_sm90a.FROZEN_D256_BWD:
-                yield ft.partial(fused_wide_sm90a._frozen_ext, target.sms, n)
+                yield ft.partial(fused_wide_sm90a._frozen_ext, target.sms, n, fused_wide_sm90a.FROZEN_D256_EPI)
         # the opt-in FP8 route (docs/fp8.md, fp8_sm90a: inference on bf16 x, n 2 / 4, the default switches, ctas = the SM count): D128 the
         # fused build, D256 its own build, D384 / D512 the wide chain
         from . import fp8_sm90a as f8
