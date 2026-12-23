@@ -597,3 +597,26 @@ The dx of the changed routes is bitwise the old one's on the tested inputs; the 
 Not kept / measured: running the multiples of 128 on these kernels (experiment switch, removed: L384 1.053x, L256 0.998x, L512 0.986x); the key-side kernel of the up family is 13 % slower than the 128-multiple one there.
 
 `AttentionPairBias` trains at L % 128 != 0 through a differentiable pad / cut (engine `cuda:h100_sm90` 8) instead of being refused.
+
+### Query-side backward at multiples of 128 (L = 128 .. 512; 2026-12-23, o8cycle)
+
+ncu (`--set full`) of `triattn_bwd_q_sm90` at L = 384, B = 1 (1 CTA / SM, 384 threads, 168 registers + 72 B spill): 305 us under ncu, 142 TFLOP/s (the key side `triattn_bwd_kv_sm90` does 4 matmuls in 217 us = 266 TFLOP/s under ncu), tensor
+pipe 19 % (key side 36 %), DRAM 60 % (376 MB read + 239 MB written; key side 157 + 63 MB), L2 hit rate 59 % (key side 75 %), long-scoreboard stalls 2.9 per issued instruction (key side 0.4): the consumers wait on the stage-full
+mbarrier (K / V / bias), not on the tensor pipe. Ablation (same-process graph A/B, `TB_ABL`): without the dbias reduce-adds the kernel runs 287 -> 197-204 us (L = 384), 90 -> 76 us (L = 256), 586 -> 541 us (q8, L = 512); half of the reduces cost
+only +14 us of the 83, the other half +67: the P slabs (11 x 2.4 MB at L = 384, B = 1) are the working set that the streaming K / V / Q / dO reads push out of L2. The slab count is not the lever (6 / 8 / 11 / 16 slabs: 1.0 within noise
+at the kernel's own choice), the row-split kernel is no faster than the 128-query one at L = 256 / 384 (0.99 / 1.00x), q8 at L = 512 already used.
+
+Kept: L2 eviction hints (loads evict_first, reduces / stores evict_last, `createpolicy.fractional`) while the slabs total <= 27 MB (`pick_l2h`), plus the o7triattn plumbing ported to this route (slabs written by their first group, one sum kernel,
+backward reuses the forward's weight packs). Module step (TriangleAttention fwd + bwd, frozen weights, CUDA graph, same process, old = `FJE_FRESH_DBIAS=0 FJE_SHARE_PACK=0 FJE_TRIATTN_L2H=0`; median of 7 blocks of 20 graph replays; fresh slabs alone: 1.087 / 1.030 / 1.017 / 1.003x at L = 128 / 256 / 384 / 512, B = 1):
+
+| L | B=1 | B=2 | B=4 |
+|---|---|---|---|
+| 128 | 1.129x | 1.074x | 1.039x |
+| 256 | 1.067x | 1.044x | 1.020x |
+| 384 | 1.069x | 1.077x | 1.008x |
+| 512 | 1.016x | 1.018x | 1.010x |
+| 768 | 1.010x | 1.006x | 1.005x |
+
+Hints forced on where the slabs do not fit (L = 512 B = 2: 0.90x, L = 768 B = 2: 0.86x) are why the rule exists. Design steps (alternating CUDA-graph A/B, two build orders because the second-built graph of a pair runs 1-3 % slower in this harness):
+Mosaic 255 tokens (bucket 256) 1.012x / 1.044x, BoltzDesign1 1.014x / 1.047x; Mosaic at the 175-token bucket 192 (up64 route, unchanged) 1.000x; ef2inv: no call reaches this kernel (0 launches seen). The key-side kernel and the up64 family are untouched.
+Not kept / measured: running the multiples of 128 on the up64 kernels (L256 1.052x module level but 0.98-0.99x at L384 / L512: its key-side kernel is 13 % slower); the L2 hints on the slab-sum reads (bit 4, `__ldcs`): within noise.

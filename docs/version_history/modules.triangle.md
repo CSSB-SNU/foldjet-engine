@@ -622,3 +622,6 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - (2026-12-23, o7triattn): `TriangleAttention` H100 up64 backward (6-row query groups with double-buffered Q/dO, fresh dbias slabs summed by one kernel,
   backward reuses the forward's bf16 weight packs); input gradients bit-equal, parameter gradients differ in fp32 summation order only: no `version` /
   `backend_versions` change (optional: bump `cuda:h100_sm90` if the judged odd64 train tokens should be re-measured).
+
+- (2026-12-23, o8cycle): `TriangleAttention` H100 training backward at multiples of 128 (fresh dbias slabs, one slab-sum kernel, shared weight packs, L2 eviction hints on the query side while the
+  slabs fit L2); input gradients bit-equal, parameter gradients differ in fp32 summation order only: no `version` / `backend_versions` change (optional: bump `cuda:h100_sm90`).

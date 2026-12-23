@@ -135,7 +135,9 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None, update: b
     if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1], train=True):
         return None
     plain = _variant(module) == 0 and all(b is None for b in _biases(module))
-    if plain and not update and module.n_head == 4 and d_pair == 128 and d_hidden == 128:  # (the fused backward seeds dpair with dy: the residual)
+    if (
+        plain and not update and module.n_head == 4 and d_pair == 128 and d_hidden == 128
+    ):  # (the fused backward seeds dpair with dy: the residual)
         return FUSED
     return GENERIC
 
@@ -235,9 +237,7 @@ def _infer_body(kind, args, eps, n_head, head_dim, trans, out=None, flip=False, 
         return gen.inference(
             pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, None, flip, gate_bias, out_bias, _out_mode(variant), wt_p
         )
-    return gen.inference(
-        pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, update=update
-    )
+    return gen.inference(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, update=update)
 
 
 def _rows_blocks(kind: int, pair: torch.Tensor, n_head: int) -> int:
@@ -313,7 +313,9 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
             # into the head-major scaled / masked bias; no y, no [L^2, Hp] round trip, no bias kernel
             sbias = torch.empty(1, H, L, L, device=pair.device, dtype=torch.float16)
             for i0, i1 in blocks_of:
-                g.ln_bias_blocks(pair[b, i0:i1].reshape(-1, C), lw, lb, wb, front_mask.to(torch.bool).contiguous(), sbias, i0, eps, L, H, scale)
+                g.ln_bias_blocks(
+                    pair[b, i0:i1].reshape(-1, C), lw, lb, wb, front_mask.to(torch.bool).contiguous(), sbias, i0, eps, L, H, scale
+                )
         else:
             bias = torch.empty(L * L, wb.shape[0], device=pair.device, dtype=ww.dtype)
             for i0, i1 in blocks_of:
@@ -361,7 +363,7 @@ def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
             torch.empty(B, 4, L, _up().padded_cols(L) if _up().odd64(L) else L, **kw),
             torch.empty(B, L, L, 4, 32, **kw),
             torch.empty(B, L, 4, L, **f32),
-            *([torch.empty(512, 128, **kw), torch.empty(128, 128, **kw)] if _up().odd64(L) and _up().SHARE_PACK else []),
+            *([torch.empty(512, 128, **kw), torch.empty(128, 128, **kw)] if (_up().SHARE_PACK if _up().odd64(L) else _share()) else []),
         ]
     from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90_generic import core_width
 
@@ -459,7 +461,9 @@ def _bwd_op(
 
         if _up().odd64(pair.shape[1]):
             fused = _up()
-        grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, wgrad=not (variant & NOWG and FUSED_NOWG))
+        grads = fused.train_backward(
+            dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, wgrad=not (variant & NOWG and FUSED_NOWG)
+        )
         return [*grads, *(t.new_empty(0) for t in (gb, bo, wt))]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
@@ -520,6 +524,12 @@ class _TriAttnFn(torch.autograd.Function):
         grads = _bwd_op(kind, [dy, pair, *params[:8], drop, *params[8:]], saved, eps, n_head, head_dim, trans, variant)
         grads = [g if g.numel() else None for g in grads]  # empty: an absent variant parameter
         return (None, None, None, None, None, None, *grads, None, None)
+
+
+def _share() -> bool:
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90
+
+    return h100_sm90.SHARE_PACK
 
 
 def _padded(length: int) -> int:
