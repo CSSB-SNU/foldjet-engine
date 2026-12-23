@@ -199,14 +199,23 @@ def _h100(cells):
             for master in sorted(m.masters):
                 b7 = cfg["b7"]  # planned through the per-process cached build, undecorated like every device-cached loader
                 yield _call(h100_single_b7._build, master, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"])
+                # the copy-free row-padded plane (unpadded pair: ``h100_single_b7`` / ``h100_single_output`` ``unpad`` members): new artifacts, the plain ones stay
+                yield _call(
+                    h100_single_b7._build, master, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"], False, 0, False, False, True
+                )
         for master in sorted(m.masters):
             yield _call(h100_single_output.build, False, master)
+            yield _call(h100_single_output.build, False, master, (), True)
         # the frozen-weights backward (no parameter requires grad: design runs): B1 and B7 without the weight-side results, one cubin each
         yield _call(h100_single_output.build_nowg)
+        yield _call(h100_single_output.build_nowg, True)
         for n in sorted(m.lengths):
             b7 = sel[str(n) if str(n) in sel else str(_bucket(n))]["b7"]
             yield _call(
                 h100_single_b7._build, False, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"], False, 0, False, True
+            )
+            yield _call(
+                h100_single_b7._build, False, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"], False, 0, False, True, True
             )
 
     # D64 training: d_hidden 64 bidirectional (channels 128), single direction d_hidden 64 (channels 64), and single direction d_hidden

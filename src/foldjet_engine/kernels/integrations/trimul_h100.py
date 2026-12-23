@@ -1010,6 +1010,24 @@ ROWPAD_D128 = os.environ.get("FJE_TRIMUL_ROWPAD_D128", "0") == "1"   # measureme
 ROWPAD_D128_MAX_FILL = 0.9
 #: The plane's row count is the real rows rounded up to this.
 ROWPAD_D128_ROWS = 8
+#: The plane runs COPY-FREE (``h100_single.single_trimul_unpad``: K1 / save-K3 / B1 / B7 read and write the UNPADDED pair through maps over the real extents --
+#: no pad copy, no cut copy): then the plane also serves a length whose rows reach Lp (``ROWPAD_D128_UNPAD_MAX_FILL``). False: the padded-plane form below (two copies).
+ROWPAD_D128_UNPAD = os.environ.get("FJE_TRIMUL_ROWPAD_D128_UNPAD", "1") != "0"
+ROWPAD_D128_UNPAD_MAX_FILL = 1.0
+_D128_FORMS = {}
+
+
+def _d128_forms(device, length, lp, rows, mask):
+    """The plane's pair mask [R, Lp] (bf16) and dropout scale [Lp, 128] (ones): shared across calls for an unmasked pair (outside a graph capture)."""
+    key = (device, length, lp, rows)
+    if mask is None and key in _D128_FORMS:
+        return _D128_FORMS[key]
+    keep = torch.zeros(1, lp, dtype=torch.bool, device=device)
+    keep[:, :length] = True if mask is None else mask
+    forms = ((keep[:, :rows, None] & keep[:, None, :]).reshape(rows, lp).to(torch.bfloat16), torch.ones((lp, 128), dtype=torch.bfloat16, device=device))
+    if mask is None and not torch.cuda.is_current_stream_capturing():
+        _D128_FORMS[key] = forms
+    return forms
 
 
 def rowpad_d128_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> int | None:
@@ -1021,7 +1039,7 @@ def rowpad_d128_serves(module, pair: torch.Tensor, *, bidirectional: bool) -> in
         return None
     length = pair.shape[1]
     lp = training_pad(length, training_granule(module, pair))
-    if lp == length or length < 16 or -(-length // ROWPAD_D128_ROWS) * ROWPAD_D128_ROWS > ROWPAD_D128_MAX_FILL * lp or training_granule(module, pair) != 64:
+    if lp == length or length < 16 or -(-length // ROWPAD_D128_ROWS) * ROWPAD_D128_ROWS > (ROWPAD_D128_UNPAD_MAX_FILL if ROWPAD_D128_UNPAD else ROWPAD_D128_MAX_FILL) * lp or training_granule(module, pair) != 64:
         return None
     return lp if serves_single(module, _PaddedShape(pair, lp)) else None
 
@@ -1036,6 +1054,22 @@ def update_rowpadded_d128(module, pair, mask, lp: int) -> torch.Tensor:
 
     length = pair.shape[1]
     rows = -(-length // ROWPAD_D128_ROWS) * ROWPAD_D128_ROWS  # whole 8-row groups: the plane contractions need aligned dimensions (an odd R runs cuBLAS's align-1 kernels)
+    if ROWPAD_D128_UNPAD:
+        from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import single_trimul_unpad
+
+        pair_mask, ones = _d128_forms(pair.device, length, lp, rows, mask)
+        out = single_trimul_unpad(
+            module.outgoing,
+            pair.contiguous(),
+            *(w if w.dtype in (torch.bfloat16, torch.float32) else w.to(pair.dtype).contiguous() for w in (module.to_left.weight, module.to_left_gate.weight, module.to_right.weight, module.to_right_gate.weight, module.to_gate.weight, module.to_out.weight)),
+            module.ln_pair.weight,
+            module.ln_pair.bias,
+            module.ln_out.weight,
+            module.ln_out.bias,
+            pair_mask,
+            ones,
+        )
+        return _native_caller_output(out, pair, *module.parameters(), force=True)
     x = F.pad(pair, (0, 0, 0, lp - length, 0, rows - length)).contiguous()
     keep = torch.zeros(1, lp, dtype=torch.bool, device=pair.device)
     keep[:, :length] = True if mask is None else mask
