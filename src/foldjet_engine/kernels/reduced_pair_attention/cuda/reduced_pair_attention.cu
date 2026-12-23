@@ -275,7 +275,7 @@ void check(const torch::Tensor& t, int64_t dim, const char* what, bool rows = fa
 }  // namespace
 
 // q [B, N, H, C], kv [B, N, 2HC], z [B, N, N, Cz], w [H, Cz], bias [H], mask [B, N] fp32 -> out [B, N, H * (C + Cz)] fp32
-torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch::Tensor w, torch::Tensor bias, torch::Tensor mask, double sc_qk, double sc_b, double inf, int64_t dbg) {
+torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch::Tensor w, torch::Tensor bias, torch::Tensor mask, double sc_qk, double sc_b, double inf, int64_t dbg, int64_t rows_req) {
   check(q, 4, "q", true);
   check(kv, 3, "kv", true);
   check(z, 4, "z");
@@ -291,7 +291,13 @@ torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch:
   auto out = torch::empty({B, N, kH * (kC + kCz)}, z.options());
   // the most rows a CTA takes while two CTAs fit an SM's shared memory (the keys' k / v are read once for all its rows)
   const size_t half = 110 * 1024;
-  const int rows = smem_bytes(4, N) <= half ? 4 : (smem_bytes(2, N) <= half ? 2 : 1);
+  int rows = smem_bytes(4, N) <= half ? 4 : (smem_bytes(2, N) <= half ? 2 : 1);
+  // a few samples of a short sequence: 4 rows a CTA leave the card idle (B * N / 4 CTAs on 132 SMs). Fewer CTAs than half the SMs: one row a CTA; fewer than the SMs: two (a row's arithmetic does not depend on the row count: bit-identical results)
+  if (rows == 4) {
+    const int64_t ctas = B * ((N + 3) / 4), sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    rows = ctas * 2 < sms ? 1 : (ctas < sms ? 2 : 4);
+  }
+  if (rows_req == 1 || rows_req == 2 || (rows_req == 4 && smem_bytes(4, N) <= (size_t)kMaxSmem)) rows = (int)rows_req;  // benchmark override (0 = automatic)
   TORCH_CHECK(smem_bytes(rows, N) <= (size_t)kMaxSmem, "reduced_pair_attention: N = ", N, " too long for the shared logits");
   const float a = (float)sc_qk, b2 = (float)sc_b, c = (float)inf;
   if (rows == 4) launch<4>(q, kv, z, w, bias, mask, out, B, N, a, b2, c, (int)dbg);
@@ -301,4 +307,4 @@ torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch:
   return out;
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("forward", &forward, pybind11::arg("q"), pybind11::arg("kv"), pybind11::arg("z"), pybind11::arg("w"), pybind11::arg("bias"), pybind11::arg("mask"), pybind11::arg("sc_qk"), pybind11::arg("sc_b"), pybind11::arg("inf"), pybind11::arg("dbg") = 0); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("forward", &forward, pybind11::arg("q"), pybind11::arg("kv"), pybind11::arg("z"), pybind11::arg("w"), pybind11::arg("bias"), pybind11::arg("mask"), pybind11::arg("sc_qk"), pybind11::arg("sc_b"), pybind11::arg("inf"), pybind11::arg("dbg") = 0, pybind11::arg("rows") = 0); }
