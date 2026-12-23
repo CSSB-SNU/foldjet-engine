@@ -1486,7 +1486,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False, unpa
         if skip_serves(x, mask, ds, direction, h):
             direction |= SKIP
     if not torch.is_grad_enabled():
-        if skip_masked_rows:   # the RFD4 route: tail-packed row-padded K1 / K3 at L % 64 in {16, 32} (bit-identical; FJE_TRIMUL_TAILPACK[_K1]=0 opts out)
+        if skip_masked_rows and (direction & ~SKIP) in (1, 2) and (x.shape[-1], h) == (384, 256):   # the RFD4 route (pair 384, hidden 256, one direction): tail-packed row-padded K1 / K3 at L % 64 in {16, 32} (bit-identical; FJE_TRIMUL_TAILPACK[_K1]=0 opts out)
             direction |= TAIL
         # fp32 masters: the bf16 casts once per parameter version, not per call (FoldJet: thousands of copy launches per trunk)
         mats = list(leaves[1:7])
