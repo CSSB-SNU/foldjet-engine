@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     const float* __restrict__ LSE, const float* __restrict__ DELTA,   // [B, N, H, S]
     __nv_bfloat16* __restrict__ DK, __nv_bfloat16* __restrict__ DV, long ldo) {  // rows at stride ldo (H*32 when contiguous)
   using namespace kv;
-  const int KTILES = (S + BK - 1) / BK, KTF = ntasks > nfull ? S / BK : KTILES, QS = (S + BQ - 1) / BQ, NG = (N + KR - 1) / KR, NG4 = (N + KRT - 1) / KRT;     // tasks >= nfull are 64-key tasks (ntk key tiles: 1 = the tail of S % 128 == 64, S / 64 = every key tile)
+  const int KTILES = (S + BK - 1) / BK, KTF = ntasks > nfull ? S / BK : KTILES, QS = (S + BQ - 1) / BQ, QF = S / BQ, NG = (N + KR - 1) / KR, NG4 = (N + KRT - 1) / KRT;     // tasks >= nfull are 64-key tasks (ntk key tiles: 1 = the tail of S % 128 == 64, S / 64 = every key tile)
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
   const uint32_t sS = sa(smb), sKV = sS + NS * STG, bar0 = sKV + KR * 2 * KT * 2;
@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     fence_regs(st_); fence_regs(dp);
     X(TLc, 0);
     pack();
-    for (int s = 0; s < QS; ++s) {
+    for (int s = 0; s < QF; ++s) {
       // (s, 1): M(s, 0)
       TRK(0); PPS(); G(TLc, 1); TRK(1);
       M(TLc, 0); PPA(); TRK(2);
@@ -325,6 +325,18 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
         release(true);
         pack(); TRK(6); ++ys;
       }
+    }
+    if (QS > QF) {                                             // the ragged last query step (s = QF): the first half only (no (s + 1, 0) follows)
+      TRK(0); PPS(); G(TLc, 1); TRK(1);
+      M(TLc, 0); PPA(); TRK(2);
+      wg_wait<1>(); TRK(3);
+      fence_regs(st_); fence_regs(dp);
+      X(TLc, 1); TRK(4);
+      if (++st == NS) { st = 0; ph ^= 1; }
+      wg_wait<0>(); TRK(5);
+      fence_regs(dk[0]); fence_regs(dv[0]);
+      release(false);
+      pack(); TRK(6); ++ys;
     }
     M(TLc, 1);                                                 // the last sub-step's M
     wg_wait<0>();
