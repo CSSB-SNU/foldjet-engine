@@ -26,3 +26,8 @@
   `backward_frozen_unpad`) every kernel reads the strip per element and drops it on store (no weight gradient reduces over it), so it stays unwritten. Not taken when any parameter needs a gradient.
   Outputs / dx bit-identical (`tests/gpu/test_trimul_rowpad_d128.py`, the copy-free vs padded-plane equality at frozen=True). BoltzDesign1 229 tokens: elementwise kernels 574 -> 166 calls, 0.74 ms of the
   123.6 ms kernel time. No `backend_versions` bump (bit-identical; no judged token changes).
+## AF2 on the row-padded plane
+
+- (2026-12-24, q1af2): `Plan` no longer refuses a bias with `plane` (the `_unpad` K1 / save-K3 / B1 / B7 members already had the biased instantiations); new `forward_af2_unpad`, `backward_af2_unpad`,
+  `backward_frozen_af2_unpad`, `_TrainingAF2Unpad`, `single_trimul_af2_unpad` (the unpadded pair [1, L, L, 128], plane = the pair mask [R, Lp], dropout scale [Lp, 128]). Used by
+  `trimul_h100.af2_update_rowpadded` (see `kernels.integrations.trimul_h100.md`, AF2_ROWPAD). Python only: no `.cu` change.

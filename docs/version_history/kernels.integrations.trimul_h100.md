@@ -60,3 +60,12 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   BoltzDesign1 (binder 100, pdl1, real 229 tokens, extent 240, FINE + ROWPAD_D128), captured step, process-alternating 5 reps: 1.026x SLOWER than
   the bucket-64 step (A 126.14 / C 129.45 ms) -> 0.997x (A 124.98 / C 125.42 median; A 123.4-124.98, C 123.8-125.4): the 4-6 ms of per-call elementwise
   kernels are gone. No kernel source change (no prebuild change); the route / flag defaults are unchanged.
+
+## AF2_ROWPAD (`FJE_TRIMUL_ROWPAD_AF2`)
+
+- (2026-12-24, q1af2): AlphaFold 2's biased training call (`af2_update_padded`) at a length that is not a multiple of 64 (a caller's tight extent: the AF2 design connector's 16-row extent) runs on the copy-free
+  row-padded plane (`af2_update_rowpadded` -> `h100_single.single_trimul_af2_unpad`: R x Lp tokens, R = L rounded to 8 rows, Lp = next 64; the biased K1 / save-K3 / B1 / B7 `_unpad` members, no pad / cut copy)
+  instead of the Lp x Lp square padding. Same kernels, same tokens, rows past L skipped: outputs, dx and all 16 parameter gradients are bit-identical to the square padding (pytest `test_rowpadded_plane_*`,
+  with live row dropout, `residual=False` and the frozen-weights `_nowg` backward); accuracy vs float64 as the padded route (y 3.0e-3, worst gradient 6.9e-3 relative rms, bf16). One sample, bf16, d128, any L > 16 with
+  R <= Lp. Default ON, switch `FJE_TRIMUL_ROWPAD_AF2=0` (read at call time); no `.cu` touched, no prebuild key changes, no `backend_versions` bump (the judged AF2 TriMul cases are at multiples of the granule and do not reach it).
+  Module fwd+bwd (CUDA graph, 5 rounds): L176 1.27x, L200 1.31x, L208 1.31x, L224 1.29x, L240 1.26x (both directions, design and train weight modes).
