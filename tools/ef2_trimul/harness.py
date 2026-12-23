@@ -86,7 +86,7 @@ def main():
         return
     if MODE == "bit":   # REF=save|cmp: y / dx of the current arm against the saved ones (bit-identical check)
         y, dx = step(m, pair, cot, keep, lp)
-        path = os.path.expanduser(f"~/kw-e3tm/ref_L{L}_{int(OUTGOING)}.pt")
+        path = os.path.expanduser(f"~/kw-f1tm/ref_L{L}_{int(OUTGOING)}.pt")
         if os.environ.get("REF") == "save":
             torch.save((y.cpu(), dx.cpu()), path)
         else:

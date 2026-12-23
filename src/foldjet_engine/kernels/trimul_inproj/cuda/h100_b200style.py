@@ -109,6 +109,8 @@ _FROZEN = [False]
 PAD_SKIP = os.environ.get("FJ_TM_PAD_SKIP", "1") != "0"
 #: Same route: the dxn GEMM runs per pair row over the R live key tokens (a strided batch of R GEMMs [R, 1280] x [1280, 256]) instead of the padded Lp tokens
 DXN_LIVE = os.environ.get("FJ_TM_DXN_LIVE", "1") != "0"
+#: Same route: the backward K1 reads and writes only the live keys (dplane loads, dcat stores through key-clipped 3-D maps; no xn emission)
+CLIP = os.environ.get("FJ_TM_CLIP", "1") != "0"
 _KEEP = {}   # (device, L, Lp) -> keep mask of an unmasked row-padded call; _PM: (keep.data_ptr(), R) -> its [R, Lp] bf16 pair mask
 _PM = {}
 
@@ -352,7 +354,7 @@ BWD_DTL = {(384, 256)}
 
 
 @T.device_cache
-def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
+def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False, clip=False):
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
     name = "mw_b200style_k1wb" if backward else "mw_b200style_k1"
@@ -390,12 +392,17 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
         from .h100_b200style_emitxn_tma import headers as emit256_headers
 
         headers = emit256_headers(headers)
+        if clip:   # frozen unpadded: the dead pad tokens neither loaded nor stored, no xn (h100_b200style_unpad_clip)
+            from .h100_b200style_unpad_clip import headers as clip_headers
+
+            name += "_unpad"
+            headers = clip_headers(headers)
     body = (
         f'#include "tmn_kernels.cuh"\n'
         f"using C=tmn::K1Cfg<{d},{h},false,{a},{b},{slots},{sk},{schedule}>;\n"
         'extern "C" __global__ __launch_bounds__(C::NTHR,C::MINB) '
         f"void {name}(__grid_constant__ const tmn::K1Params p){{"
-        f"tmn::sm90::k1_body<C,true,1,{str(not backward).lower()},{str(backward and d in (256, 384)).lower()},1>(p);}}"
+        f"tmn::sm90::k1_body<C,true,1,{str(not backward).lower()},{str(backward and d in (256, 384) and not clip).lower()},1>(p);}}"
     )
     flags = [
         "-std=c++17",
@@ -411,6 +418,8 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
         "-DTMN_WSKIP=1",
         f"-DTMN_K1_BULK_STORE={int(not backward)}",
     ]
+    if clip and os.environ.get("FJ_TM_K1WB_OFF"):
+        flags.append("-DTMN_K1_START_OFFSET=" + os.environ["FJ_TM_K1WB_OFF"])
     if skip:
         assert backward and d == 384
         flags.append("-DTMN_K1_SKIP=2")
@@ -422,7 +431,7 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
     return kernel, smem
 
 
-def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False, plan=None, pad_geom=None):
+def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False, plan=None, pad_geom=None, clip=False):
     if x.shape[-1] == 512:
         if dcat is not None and not normalized:
             from .h100_b200style_ss import front
@@ -432,10 +441,10 @@ def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized
             from .h100_b200style_ss_regtune import front
 
         return front(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn)
-    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn, plan, pad_geom)
+    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn, plan, pad_geom, clip)
 
 
-def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None, pad_geom=None):
+def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None, pad_geom=None, clip=False):
     # Batched samples (x [B, n, n, d], B > 1): K1 takes the samples stacked along the slow token axis (K1Params.rows = B n; planes
     # [2 h, B n, n], the pair mask [B n, n]); the token-major saves (xs, xn, dpl, dcat) are [B n n, .] b-major.
     rows, n, d, h = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1], ab.shape[0] // 2
@@ -447,6 +456,8 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     if d in (256, 384) and dcat is not None and xn is None:
         raise ValueError("D256/D384 backward K1 requires its normalized-input output")
     cfg = _config(d, dcat is not None)
+    if pad_geom is not None and dcat is not None and os.environ.get("FJ_TM_K1WB_CFG"):
+        cfg = tuple(int(v) for v in os.environ["FJ_TM_K1WB_CFG"].split("x"))
     a, b, _, _, mb = cfg[:5]
     bwd = dcat is not None
     tj = n // b
@@ -456,7 +467,7 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
         from . import h100_b200style_balance as _B
 
         bal_s, bal_full = _B.plan(tiles, mb * num_sms(x.device.index), 2 * h // 64)
-    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s))
+    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s), clip=clip)
     fields = [
         I._map(x, [64, b, a], xdims, xstr),
         I._map(w1, [64, 64], [d, 4 * h], [d * 2]),
@@ -481,8 +492,12 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
         0,
     ]
     if dcat is not None:
-        fields.insert(3, I._map(dcat, [64, 64], [dcat.shape[1], m], [dcat.shape[1] * 2]))
-        fields.insert(4, I._map(dpl, [64, 32], [m, 2 * h], [m * 2]))
+        if clip:   # 3-D maps (col | key | row) over the R live keys: the dead keys are zero-filled on load, dropped on store
+            fields.insert(3, I._map(dcat, [64, 64, 1], [dcat.shape[1], rows, rows], [dcat.shape[1] * 2, n * dcat.shape[1] * 2]))
+            fields.insert(4, I._map(dpl, [64, 1, 32], [rows, rows, 2 * h], [n * 2, m * 2]))
+        else:
+            fields.insert(3, I._map(dcat, [64, 64], [dcat.shape[1], m], [dcat.shape[1] * 2]))
+            fields.insert(4, I._map(dpl, [64, 32], [m, 2 * h], [m * 2]))
         if d in (256, 384):
             fields.insert(5, I._map(xn, [64, 64], [d, m], [d * 2]))
         fields += [dpl, dcat, dcat.shape[1]]
@@ -498,7 +513,7 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
         smem,
     )
 
-    return d in (256, 384) and dcat is not None and xn is not None
+    return d in (256, 384) and dcat is not None and xn is not None and not clip
 
 
 @T.device_cache
@@ -835,7 +850,8 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
                 else:
                     ab = x.new_empty((2 * h, rows, n))
-                    front(x, weights, mask, gi, bi, ab, xs, pad_geom=(rows, n) if unpad else None, balance_ring=odd64, dynamic=dyn_k1, dyn_ctr=dyn_ctr)
+                    front(x, weights, mask, gi, bi, ab, xs, pad_geom=(rows, n) if unpad else None, balance_ring=odd64, dynamic=dyn_k1, dyn_ctr=dyn_ctr,
+                          clip_cols=rows if CLIP and unpad and _FROZEN[0] and rows < n else None)
                     if rect:   # row-padded planes: the contraction on the real [R, R] blocks, the pad strip zero
                         from ._h100_bmm_rect import contract as rect_contract
 
@@ -878,6 +894,8 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
         y = T.take_output(x) if out is None else out  # out: a caller-owned [B, n, n, d] buffer (chunked batches)
         cfg = _output_config(d)
+        if unpad:   # row-padded training K3: BN 128 / 5 stages (BN 256 / 3: 81.4 -> 73.0 us at L208, 61.9 -> 55.1 at L160; same k order, bit-identical)
+            cfg = tuple(int(v) for v in os.environ.get("FJ_TM_K3U_CFG", "128x5").split("x"))
         from . import h100_b200style_static as S
 
         bal3 = (0, 0)
@@ -1158,7 +1176,8 @@ def backward(
             emitted = True
         else:
             xn = x.new_empty((m, d))
-            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan, pad_geom=(brows, n) if unpad else None)
+            clip = CLIP and unpad and _FROZEN[0] and PAD_SKIP and DXN_LIVE and not wgrad and wcat is not None and brows < n
+            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan, pad_geom=(brows, n) if unpad else None, clip=clip)
         if not emitted and wgrad:  # xn is read by the dW GEMM only
             assert not unpad
             E.ln_apply(x.view(m, d), xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, bi, xn)
