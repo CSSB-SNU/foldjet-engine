@@ -40,6 +40,8 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   bucket 64 (L 192), same process: 212.3 -> 180.5 ms (1.176x); steady util 99.99 / 100.0 %. Outputs / dx bit-identical to the 128-grid
   padding, parameter gradients equal up to fp32 accumulation order (`tests/gpu/test_trimul_granule64.py`).
 
+- (2026-12-23, h3cf): `update_rowpadded_d128` runs COPY-FREE by default inside the `ROWPAD_D128` flag (`ROWPAD_D128_UNPAD`, env `FJE_TRIMUL_ROWPAD_D128_UNPAD=0` = g3pad's padded plane): `h100_single.single_trimul_unpad` reads / writes the unpadded pair, so the pad and cut copies are gone; the plane's pair mask [R, Lp] and ones dropout scale are shared per (L, Lp, R) for an unmasked call (not cached under graph capture). Without the copies the plane also serves R == Lp (`ROWPAD_D128_UNPAD_MAX_FILL = 1.0`; the padded plane keeps 0.9). Details in `kernels.trimul_inproj.cuda.h100_single.md`.
+
 - (2026-12-23, e3tm): ``update_rowpadded`` shares one token mask per (L, Lp) for an unmasked call (``FROZEN_FORMS_KEEP``) and runs R = L rounded up to a multiple of 8 pair rows.
 
 - (2026-12-23, g3pad): `rowpad_d128_serves` / `update_rowpadded_d128` / flag `ROWPAD_D128` (env `FJE_TRIMUL_ROWPAD_D128=1`, default off) /
