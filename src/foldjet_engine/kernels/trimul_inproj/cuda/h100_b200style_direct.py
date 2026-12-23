@@ -202,10 +202,12 @@ def f8c_kscale(o, qinv):
     )
 
 
-def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None, balance_ring=False, stats_t=False, dynamic=False, dyn_ctr=None, pad_geom=None):
+def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None, balance_ring=False, stats_t=False, dynamic=False, dyn_ctr=None, pad_geom=None, clip_cols=None):
     """x [B, n, n, d]; B > 1: the samples stacked along K1's slow token axis (K1Params.rows = B n, planes [2 h, B n, n]), the token
     mask [B n] read per sample. One sample may take planes padded past n (ab [2 h, np, np], np = ab.shape[-1] >= n, a multiple of 16):
     K1 writes zeros into the pad rows and columns, as the packaged K1 does.
+
+    clip_cols: the plane store map ends at this many columns (the frozen unpadded form: the dead keys are not stored).
 
     pad_geom = (R, Lp): x is the UNPADDED pair [1, L, L, d] and K1 runs on the row-padded geometry (R pair rows of Lp tokens): the x map
     has the real extents [d, L, L], so TMA zero-fills the pad columns and rows (the values the pad copy used to write)."""
@@ -282,7 +284,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
                 dtype="uint8",
             )
             if f8
-            else I._map(ab, [64, 1, cpb], [np_, rows if rows != n else np_, 2 * h], [np_ * 2, (rows if rows != n else np_) * np_ * 2])
+            else I._map(ab, [64, 1, cpb], [clip_cols or np_, rows if rows != n else np_, 2 * h], [np_ * 2, (rows if rows != n else np_) * np_ * 2])
         ),
         token_mask,
         gi,

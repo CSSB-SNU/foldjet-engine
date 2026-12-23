@@ -12,3 +12,7 @@ Dates of the measurements quoted in the code comments.
   unit ``_unit_skip`` (``mw_unpad_gate_256_skip`` / ``mw_unpad_lnin_256_skip`` / ``mw_unpad_lnout_skip``: the existing row kernels with the dead pad
   tokens, key >= R, not loaded, computed or stored, and no weight-gradient sums); the existing unit is unchanged. Module (CUDA graph, alternating
   arms) L160 -3.9 %, L208 -0.3 %. R (the pair rows of the planes) is L rounded to a multiple of 8 (``h100_b200style.unpad_rows``).
+
+- (2026-12-23, f1tm): K3 save form of the unpadded training TriMul on BN 128 / 5 stages (was 256 / 3; ``FJ_TM_K3U_CFG`` overrides): same k order, y / dx bit-identical;
+  ``mw_unpad_k3_save`` L208 81.4 -> 73.0 us, L160 61.9 -> 55.1 us (profiler, eager). A warpgroup-1 stagger (ping-pong via one named barrier, 1-3 operand
+  chunks) was measured and dropped: 84.9-88.6 us (slower).
