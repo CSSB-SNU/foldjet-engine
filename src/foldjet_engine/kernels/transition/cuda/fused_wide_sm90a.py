@@ -22,6 +22,7 @@ The wide widths use a tanh.approx sigmoid (forward and backward alike); D = 64 k
 """
 
 import functools
+import os
 from pathlib import Path
 
 import torch
@@ -239,6 +240,39 @@ def _rt96_ext(n: int):
             "--expt-relaxed-constexpr",
             "-U__CUDA_NO_HALF_CONVERSIONS__",
             "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+        ],
+        extra_cflags=["-std=c++17"],
+        verbose=False,
+    )
+
+
+#: Frozen D256 backward (no parameter requires grad, ``fused_sm90a.FROZEN_BWD``): the gate stage without the unread SwiGLU intermediate h and the
+#: d_xn + LayerNorm backward without dgamma / dbeta, in their own build (the D256 build above is untouched). dx bit-identical to the
+#: ``gate`` -> ``dxln_partials`` chain. False (or FJE_T256_FROZEN_BWD=0): that chain.
+FROZEN_D256_BWD = os.environ.get("FJE_T256_FROZEN_BWD", "1") != "0"
+
+
+@functools.lru_cache(maxsize=4)
+def _frozen_ext(ctas: int, n: int = 4):
+    ensure_cuda_home()
+    return load_extension(
+        name=f"transition_wide_sm90a_d256_frozen_bwd_c{ctas}_n{n}_v1",
+        sources=[str(_dir / s) for s in ("bind_d256_frozen.cu", "gate_noh.cu", "dxln_frozen.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            *gencodes("90a"),
+            f"-I{_dir.parent / 'anthropic_v5'}",
+            f"-I{_dir}",
+            f"-I{_dir / 'kernels'}",
+            "-DWIDE_D=256",
+            f"-DWIDE_N={n}",
+            f"-DWIDE_SMS={ctas}",
+            "--expt-relaxed-constexpr",
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
             "-U__CUDA_NO_BFLOAT162_OPERATORS__",
@@ -562,6 +596,12 @@ def _bwd_launch(
     h = wa.shape[0]
     have_h = hsaved.shape[0] == x.shape[0]
     wst = _cuda_prepare(wa, wb, ws)[3]
+    if not wgrad and d == 256 and asaved is None and FROZEN_D256_BWD and x.shape[0] % ROWS == 0:
+        # frozen weights: nothing reads h and nothing sums dgamma / dbeta (see ``FROZEN_D256_BWD``); dx bit-identical
+        fz = _frozen_ext(num_sms(x.device), wa.shape[0] // d)
+        dab = fz.gate_noh(xn, dy, _pack(wa, wb, 128), wst)
+        dx = fz.dxln(dab, _native_ext().pair_layout(wa, wb, 0, True), x, dy, gamma, rstd, c1)
+        return dx, dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0)
     if asaved is not None:
         assert have_h and bsaved is not None
         hid, dab = hsaved, ext.gate_saved(dy, wst, asaved, bsaved)

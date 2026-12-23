@@ -111,6 +111,8 @@ PAD_SKIP = os.environ.get("FJ_TM_PAD_SKIP", "1") != "0"
 DXN_LIVE = os.environ.get("FJ_TM_DXN_LIVE", "1") != "0"
 #: Same route: the backward K1 reads and writes only the live keys (dplane loads, dcat stores through key-clipped 3-D maps; no xn emission)
 CLIP = os.environ.get("FJ_TM_CLIP", "1") != "0"
+#: The backward's [R, Lp] pair-mask plane of one token-mask tensor is built once per capture on the frozen unpadded route (False: per call).
+SHARED_PM = os.environ.get("FJ_TM_SHARED_KEEP", "1") != "0"
 _KEEP = {}   # (device, L, Lp) -> keep mask of an unmasked row-padded call; _PM: (keep.data_ptr(), R) -> its [R, Lp] bf16 pair mask
 _PM = {}
 
@@ -139,8 +141,13 @@ def _frozen_wcat(wl, wlg, wr, wrg, wg):
     return _capture.param_forms(("trimul_unpad_wcat",), (wl, wlg, wr, wrg, wg), build)
 
 
-def _pair_mask(tok, brows):
-    """[R, Lp] bf16 pair mask of the token mask (rows = its first R); cached for the shared unmasked masks."""
+def _pair_mask(tok, brows, shared=False):
+    """[R, Lp] bf16 pair mask of the token mask (rows = its first R); cached for the shared unmasked masks. ``shared`` (the frozen unpadded
+    route): built once per capture for one token-mask tensor (``shared_form``: storage / version), not by every block's backward."""
+    if shared and SHARED_PM:
+        from foldjet_engine.kernels._capture import shared_form
+
+        return shared_form(("trimul_pm", brows), (tok,), lambda: (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous())
     ptr = tok.data_ptr()
     if any(k.data_ptr() == ptr for k in _KEEP.values()):
         pm = _PM.get((ptr, brows))
@@ -1167,7 +1174,7 @@ def backward(
             pack_into_cuda(w1, wl, wlg, wr, wrg)
         if rect:   # [R, Lp] pair mask of the token mask over the Lp key tokens (rows are its first R)
             tok = mask.view(-1).to(torch.bool)
-            pm = _pair_mask(tok, brows)
+            pm = _pair_mask(tok, brows, shared=unpad and _FROZEN[0])
         else:
             pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
         if d == 512:

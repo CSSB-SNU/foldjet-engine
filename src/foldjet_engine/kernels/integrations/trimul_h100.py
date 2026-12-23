@@ -978,6 +978,9 @@ ROWPAD_TRAINING = True
 ROWPAD_UNPADDED = True
 #: An unmasked unpadded row-padded call shares one token mask (and its pair-mask planes) per (L, Lp) instead of building them per call.
 FROZEN_FORMS_KEEP = True
+#: A masked unpadded row-padded call shares the padded token mask (and the backward's pair-mask plane) of one mask tensor: built once per capture
+#: (``kernels._capture.shared_form``, keyed on the mask's storage / version) instead of by every block call. False: one per call.
+SHARED_KEEP = FROZEN_FORMS_KEEP and os.environ.get("FJ_TM_SHARED_KEEP", "1") != "0"
 
 
 def _unpad_rows(length):
@@ -1016,6 +1019,17 @@ def update_rowpadded(module, pair, mask, lp: int) -> torch.Tensor:
             from foldjet_engine.kernels.trimul_inproj.cuda.h100_b200style import keep_mask
 
             keep = keep_mask(pair.device, length, lp)
+        elif SHARED_KEEP and mask is not None and mask.dtype == torch.bool and mask.shape == (1, length):
+            # a masked call of the frozen route (the design step): the padded token mask of one mask tensor is built once per capture, not per
+            # block call (fill + copy kernels); keyed on the mask's pointer / version, so every block handed the same mask shares it
+            from foldjet_engine.kernels._capture import shared_form
+
+            def _build_keep():
+                k = torch.zeros(1, lp, dtype=torch.bool, device=pair.device)
+                k[:, :length] = mask
+                return k
+
+            keep = shared_form(("trimul_keep", length, lp), (mask,), _build_keep)
         else:
             keep = torch.zeros(pair.shape[0], lp, dtype=torch.bool, device=pair.device)
             keep[:, :length] = True if mask is None else mask
