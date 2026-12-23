@@ -633,3 +633,20 @@ Not kept / measured: running the multiples of 128 on the up64 kernels (L256 1.05
 
 - `FJE_TRIATTN_AF2_FUSED_128=1`: AF2 flavour (gate bias, out bias, update-only) at multiples of 128 on the up64 kernels. Module fwd+bwd (CUDA graph, same-process A/B): L256 724 -> 543 us, L384 1622 -> 1215 us (1.33x); frozen 1.12-1.14x. Accuracy vs fp64 no worse than the generic route (L256 y 3.2e-3 vs 3.8e-3 rms). If made default, 26 judged cuda train cases change route: TriangleAttentionAF2 d128 (7 lengths x 2 starting = 14) and TriangleAttentionRF3 d128 4 heads (12).
 - `FJE_TRIATTN_FINE=1`: Boltz / AF2 flavour at L % 16 == 0 and L % 64 != 0 on granule-16 kernels instead of padding to 128 (or 64). Boltz non-frozen: L144 503 -> 245, L160 506 -> 254, L224 548 -> 415 us; frozen L160 431 -> 203 us. Judged lengths (multiples of 64 / 128) never take this route.
+
+### Real design steps, opt-in routes (f3b, 2026-12-23; H100 node02, shared node, one process per arm, alternating arms, 3 reps, step median of the replayed captured step)
+
+FoldJet side: `connector.fine_bucket()` (16 instead of 64 when `FJE_TRIATTN_FINE=1`; `FOLDJET_DESIGN_TIGHT_EXTENT=0` switches it off) is read by the BoltzDesign1 Pairformer install, the native Boltz-2 (Mosaic) featuriser and the AF2 family (`length_bucket`, BindCraft2 / ColabDesign).
+
+| step | extent base -> fine | flag 0 ms | flag 1 ms |
+|---|---|---|---|
+| Mosaic 133 | 192 -> 160 | 94.8 / 94.8 / 96.4 | 93.7 / 91.7 / 91.6 (FINE) ; 86.4 / 88.5 / 86.4 (FINE + `FJE_TRIMUL_ROWPAD_D128=1`) |
+| Mosaic 197 | 256 -> 208 | 134.6 / 134.6 / 136.7 | 135.8 / 135.8 / 135.7 (FINE) ; 132.0 / 129.8 / 129.7 (FINE + rowpad) |
+| Mosaic 261 | 320 -> 272 | 230.2 / 237.7 / 230.1 | 229.0 / 231.2 / 231.0 (FINE) |
+| ColabDesign 197 | 256 -> 208 | 201.4 / 201.3 / 201.3 ; 201.2 / 201.1 / 210.7 | 177.8 / 178.0 / 177.9 ; 187.3 / 187.4 / 177.9 (FINE) ; 199.6 / 191.1 / 191.0 (`AF2_FUSED_128`, extent 256) |
+| ColabDesign 261 | 320 -> 272 | 283.7 / 283.7 / 291.4 | 279.1 / 269.7 / 278.9 (FINE) |
+| BindCraft2 213 | 256 -> 224 | 265.2 / 279.0 / 265.1 | 260.3 / 260.4 / 260.3 (FINE) |
+| BindCraft2 256 | 256 | 264.3 / 278.2 / 278.2 | 265.0 / 264.9 / 265.0 (`AF2_FUSED_128`) |
+| BindCraft2 384 | 384 | 513.7 / 500.9 / 514.5 | 489.0 / 488.8 / 488.7 (`AF2_FUSED_128`) |
+
+The Boltz-2 step gains from `FINE` only together with the row-padded d128 TriMul route (the TriMul training path pads to 128 either way); BoltzDesign1 (`boltzdesign.py` install) has the same hook but was not timed.
