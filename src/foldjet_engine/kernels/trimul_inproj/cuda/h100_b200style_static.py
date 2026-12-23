@@ -58,7 +58,7 @@ def narrow_last_block(body, d, bn):
 
 
 @T.device_cache
-def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=(), bal=False, t64=False):
+def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=(), bal=False, t64=False, tail=False):
     """rowpad: the any-L one-sample form (k3.cu ROWPAD: 64-token chunks of one pair row, padded planes); xbuf: residual / output
     tiles per warpgroup (k3.cu XBUF)."""
     bn, stages = cfg[:2]
@@ -73,7 +73,7 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=(), bal=False, t64=Fals
         assert body.count(anchor) == 1, anchor
         body = body.replace(anchor, "if constexpr (false)")
     old = "mw_b200style_k3reorder" if d == 512 else "mw_b200style_k3"
-    name = "mw_b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "")
+    name = "mw_b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "") + ("_tp" if tail else "")
     assert old in body
     body = body.replace(old, name)
     if d % bn:
@@ -81,9 +81,17 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=(), bal=False, t64=Fals
     if t64:
         assert not rowpad and not bal
         body = patch_t64(body)
+    if tail:
+        assert rowpad and not t64
+        from .h100_b200style_tailpack import patch_k3 as _patch_tail
+
+        body = _patch_tail(body)
     if bal:
-        assert not rowpad and not any("K3_XSPF=1" in e for e in extra)
+        assert (tail or not rowpad) and not any("K3_XSPF=1" in e for e in extra)
         body = _BAL.patch_k3(body)
+        if tail:   # the tail-packed tile body takes the unit's column-block run
+            assert body.count(", 0, NCB);") == 2
+            body = body.replace(", 0, NCB);", ", cb0, ncb);")
     flags = [
         "-std=c++17",
         "-O3",
@@ -105,7 +113,7 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=(), bal=False, t64=Fals
         *([f"-DXBUF={xbuf}"] if xbuf != 1 else []),
         *extra,  # measurement builds only (e.g. -DK3_DIAG=1)
     ]
-    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "")).kernel(name)
+    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "") + ("_tp" if tail else "")).kernel(name)
     mt = 64 if t64 else 128
     if wstages:  # operand ring + weight ring + residual tiles + LN vectors / partials + barriers (k3.cu shared layout)
         smem = stages * mt * 128 + wstages * bn * 128 + xbuf * 2 * 64 * bn * 2 + 16 * d + 4096 + 3 * 512 + 16 * (stages + xbuf + wstages)

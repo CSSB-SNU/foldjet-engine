@@ -768,10 +768,23 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):
         cfg = _inference_output_config(d)
         from .h100_b200style_static import output_kernel
 
-        kernel, smem = output_kernel(d, h, cfg, rowpad=True, xbuf=K3_XBUF.get(d, 1), extra=K3_EXTRA.get(d, ()))
+        from .h100_b200style_tailpack import tail_geometry
+
+        mode = _sw.ENV.get("FJE_TRIMUL_TAILPACK", "0")   # "1": tail-packed work items; "2": and the wave-balanced schedule (full waves, then the last tiles cut into column-block runs)
+        tg = tail_geometry(n) if (bsz == 1 or n % 16 == 0) and mode in ("1", "2") and d == 384 else None
         bn = cfg[0]
         cj = -(-n // 64)
         tiles = -(-(rows * cj) // 2)
+        bal3 = (0, 0)
+        if tg is not None:
+            from .h100_b200style_tailpack import counts
+
+            tf, _, tiles = counts(rows, n)
+            if mode == "2":
+                from . import h100_b200style_balance as _B
+
+                bal3 = _B.plan(tiles, num_sms(x.device.index), -(-d // bn))
+        kernel, smem = output_kernel(d, h, cfg, rowpad=True, xbuf=K3_XBUF.get(d, 1), extra=K3_EXTRA.get(d, ()), tail=tg is not None, bal=bool(bal3[0]))
         fields = [
             I._map(tri, [64, 1, 64], [npad, prow, h], [npad * 2, prow * npad * 2]),
             I._map(x, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
@@ -779,6 +792,18 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):
             I._map(wgf, [64, bn], [d, d], [d * 2]),
             I._map(x, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
             I._map(y, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
+            *(
+                [
+                    T._launch_module().tensor_map(
+                        tri, [tg[0], 64, tg[1]], dims=[npad, h, prow], strides_bytes=[prow * npad * 2, npad * 2], swizzle="%dB" % (2 * tg[0]), l2="128B"
+                    ),  # [tw tokens][64 channels][G rows]: the MN-major operand of the packed tail (swizzle 2 tw bytes)
+                    I._map(x, [64, tg[0], tg[1]], [d, n, rows], [d * 2, n * d * 2]),
+                    I._map(x, [64, tg[0], tg[1]], [d, n, rows], [d * 2, n * d * 2]),
+                    I._map(y, [64, tg[0], tg[1]], [d, n, rows], [d * 2, n * d * 2]),
+                ]
+                if tg is not None
+                else []
+            ),
             vec,
             xs,
             rows,
@@ -789,10 +814,12 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):
             None,
             None,
             n,
+            *(bal3 if bal3[0] else ()),   # Params.bal_s / bal_full (h100_b200style_balance), after L
             npad,
             cj,
+            *([tf, tg[1]] if tg is not None else []),
         ]
-        kernel.launch((min(tiles, num_sms(x.device.index)), 1, 1), (384, 1, 1), [T._launch_module().Struct(fields)], smem)
+        kernel.launch(((num_sms(x.device.index) if bal3[0] else min(tiles, num_sms(x.device.index))), 1, 1), (384, 1, 1), [T._launch_module().Struct(fields)], smem)
         return y
 
 
@@ -825,7 +852,10 @@ def _run_rowpad(leaves, mask, direction, out=None):
         else:
             ab = x.new_empty((2 * h, prow_, npad))
             tr_in = direction == 2 and bsz == 1 and h == d and n in INCOMING_TRANSPOSED_ON.get(d, ())
-            front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}))
+            from .h100_b200style_tailpack import tail_geometry
+
+            tail_k1 = bsz == 1 and d == 384 and not tr_in and tail_geometry(n) is not None and _sw.ENV.get("FJE_TRIMUL_TAILPACK_K1", "0") == "1"
+            front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}), **({"tail": True} if tail_k1 else {}))
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
             tri = _contract(ab, _per_direction(h, direction), 1 if tr_in else direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)

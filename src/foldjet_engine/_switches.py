@@ -53,6 +53,8 @@ NAMES: frozenset[str] = frozenset(
         "FJE_TRIMUL_FROZEN_BWD",
         "FJE_TRIMUL_ROWPAD_D128",
         "FJE_TRIMUL_ROWPAD_D128_UNPAD",
+        "FJE_TRIMUL_TAILPACK",
+        "FJE_TRIMUL_TAILPACK_K1",
         "FJE_UP64",
         "FJE_UP64_SHARE_PACK",
         "FJ_T64_FLAGS",

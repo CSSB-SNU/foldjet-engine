@@ -189,7 +189,7 @@ def patch_k3(source):
     source, n = re.subn(r"if\s*\(cb\s*==\s*0\)", "if (cb == cb0)", source)   # the tile's output-LN statistics: each run computes its own
     assert n == 2, n
     if "#if ROWPAD" in source:   # k3.cu: the ROWPAD branch (not compiled here) indexes by tile only
-        assert "#if ROWPAD\n        const int c0 = 2 * tile" in source
+        assert "#if ROWPAD\n        const int c0 = 2 * tile" in source or "tp_item(p, 2 * tile, i0, j0, t0)" in source   # (the tail-packed ROWPAD form, h100_b200style_tailpack)
     return source
 
 
