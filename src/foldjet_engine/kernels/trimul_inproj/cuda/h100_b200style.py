@@ -94,6 +94,8 @@ UNPAD_NODS = os.environ.get("FJ_TM_UNPAD_NODS", "1") != "0"
 FROZEN_FORMS = os.environ.get("FJ_TM_FROZEN_FORMS", "1") != "0"
 #: set by the training op around its forward / backward kernels while the frozen-form caches apply (one op at a time)
 _FROZEN = [False]
+#: With the frozen forms and no weight gradient: gate / LN_in / LN_out backward skip the dead pad tokens (key >= R: outside the contraction block)
+PAD_SKIP = os.environ.get("FJ_TM_PAD_SKIP", "1") != "0"
 _KEEP = {}   # (device, L, Lp) -> keep mask of an unmasked row-padded call; _PM: (keep.data_ptr(), R) -> its [R, Lp] bf16 pair mask
 _PM = {}
 
@@ -1076,7 +1078,7 @@ def backward(
         elif unpad:
             from . import h100_b200style_unpad as UP
 
-            UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad)
+            UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad, skip=_FROZEN[0] and PAD_SKIP and not wgrad)
         else:
             E.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n)
         dt = torch.empty_like(tri)
@@ -1089,6 +1091,13 @@ def backward(
             from .h100_b200style_mskip import SKIP_DTL
 
             DL.dt_lnout(E, wp, dpr, tri, mu, rs, s1, s2, go, dt, acc[4 * d :], *((plan, n) if SKIP_DTL else ()))
+        elif unpad:
+            from . import h100_b200style_unpad as UP
+
+            UP.lnout_bwd(
+                G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"), tri, mu, rs, s1, s2, go, dt, acc[4 * d :], n, x.shape[1], wgrad,
+                skip=_FROZEN[0] and PAD_SKIP and not wgrad,
+            )
         else:
             (functools.partial(RW.lnout_bwd, E) if rows else E.lnout_bwd)(
                 G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"),
@@ -1148,7 +1157,7 @@ def backward(
             from . import h100_b200style_unpad as UP
 
             UP.lnin_bwd(
-                dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1], wgrad
+                dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1], wgrad, skip=_FROZEN[0] and PAD_SKIP and not wgrad
             )
         else:
             E.lnin_bwd(
