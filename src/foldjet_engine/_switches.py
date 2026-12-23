@@ -41,6 +41,7 @@ NAMES: frozenset[str] = frozenset(
         "FJE_SHARE_PACK",
         "FJE_T256_FROZEN_BWD",
         "FJE_T256_FROZEN_EPI",
+        "FJE_T256_PAD128",
         "FJE_T64_ALL",
         "FJE_T64_INFER",
         "FJE_T64_NOSKIP",

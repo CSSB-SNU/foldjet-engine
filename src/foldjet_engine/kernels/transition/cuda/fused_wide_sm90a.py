@@ -201,6 +201,14 @@ NATIVE64_D256: bool | None = None
 T64_ONECTA = False
 
 
+def pad128_applies(d: int, rows: int) -> bool:
+    """Opt-in (``FJE_T256_PAD128=1``, default off): a D256 training call whose row count is not a whole number of 128-row tiles runs the fused
+    forward and backward on the rows zero-padded to the next multiple of 128 (rows are independent: the padded rows are LayerNorm of zeros, their
+    output rows are sliced off and their dy rows are zero), instead of the generic multi-kernel path. Valid rows are bit-identical to the
+    whole-tile kernels' own output."""
+    return d == 256 and rows > 0 and rows % ROWS != 0 and _sw.ENV.get("FJE_T256_PAD128", "0") == "1"
+
+
 def native64_applies(d: int, rows: int) -> bool:
     if NATIVE64_D256 is False or d != 256 or rows % 64:
         return False
@@ -359,6 +367,8 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     rows = x.numel() // d
     if native64_applies(d, rows) and not _needs_grad(x, wa, ws):
         return True  # the native 64-row inference forward
+    if rows % ROWS and pad128_applies(d, rows) and _needs_grad(x, wa, ws):
+        return True  # the training forward and backward on zero-padded whole 128-row tiles (``pad128_applies``)
     return rows % ROWS == 0
 
 
@@ -784,9 +794,15 @@ def transition_wide_sm90a(x, gamma, beta, wa, wb, ws, eps):
             out[start : start + rows] = part
             del part
         return out.reshape(shape)
-    out = _WideTransitionSM90A.apply(x, gamma, beta, wa, wb, ws, eps)
     from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
 
+    d = x.shape[-1]
+    if pad128_applies(d, x.numel() // d):
+        rows = x.numel() // d
+        xp = torch.nn.functional.pad(x.reshape(rows, d), (0, 0, 0, -rows % ROWS))
+        out = _WideTransitionSM90A.apply(xp, gamma, beta, wa, wb, ws, eps)[:rows].reshape(x.shape)
+    else:
+        out = _WideTransitionSM90A.apply(x, gamma, beta, wa, wb, ws, eps)
     return _native_caller_output(out, x, gamma, beta, wa, wb, ws, force=True)
 
 
