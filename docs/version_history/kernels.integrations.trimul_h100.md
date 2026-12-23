@@ -51,3 +51,12 @@ Dates of the measurements quoted in the code comments (moved out of the code).
 ## SHARED_KEEP (`FJ_TM_SHARED_KEEP`)
 
 - (2026-12-23, g1ef2): the padded token mask of ``update_rowpadded`` for a (1, L) bool mask is built once per capture and (L, Lp) through ``shared_form`` instead of once per TriMul module (96 modules per ef2inv step); about 6 tiny kernels per module fewer. Outputs bit-identical; ef2inv step (same process, alternating) see `kernels.transition.cuda.fused_wide_sm90a.md` for the combined number.
+## `_d128_forms` shared per capture (masked calls)
+
+- (2026-12-24, n3bd1): a MASKED call of the row-padded D128 form (the design step hands one `[1, L]` mask to its N blocks) built the plane mask `[R, Lp]`
+  (zeros, slice copy, bool outer product, bf16 cast) and the dropout ones `[Lp, 128]` in every TriMul call: 5-6 tiny kernels x 136 calls per BoltzDesign1 step.
+  It now goes through `kernels._capture.shared_form` (built once per capture per mask, like `update_rowpadded`'s keep). Forms and outputs bit-identical
+  (`tests/gpu/test_trimul_rowpad_d128.py::test_masked_plane_forms_are_shared_inside_a_capture_and_equal_the_per_call_forms`).
+  BoltzDesign1 (binder 100, pdl1, real 229 tokens, extent 240, FINE + ROWPAD_D128), captured step, process-alternating 5 reps: 1.026x SLOWER than
+  the bucket-64 step (A 126.14 / C 129.45 ms) -> 0.997x (A 124.98 / C 125.42 median; A 123.4-124.98, C 123.8-125.4): the 4-6 ms of per-call elementwise
+  kernels are gone. No kernel source change (no prebuild change); the route / flag defaults are unchanged.
