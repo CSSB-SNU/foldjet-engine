@@ -740,3 +740,16 @@ all four on vs all four off, separate processes (2026-12-16):
   tiles need private rings (the same doubled stream); a multicast cluster is one 128 tile in two CTAs (same wave count), and the 64-granular residual of the
   dynamic claim is about 3.5 us of 248 (100.5 us measured against 800 x 16 us / 132 = 97 us).
 
+
+## D128 row-padded plane: wave quantisation and the live-rows plane (rejected, 2026-12-24)
+
+K1 / B1 / B7 walk the plane in 64-token tiles (R x Lp / 64 tiles, one persistent CTA per SM, 132 SMs; K3: ceil(R / 2) x Lp / 64 tiles of 128 tokens, 4 per SM). At R = 240 (Lp = 256)
+that is 960 tiles = 7.27 waves, at R = 256 1024 = 7.76 waves: both 8 waves (K3: 480 / 512 tiles, 4 waves both), so the 16-row extent gains almost nothing on them
+(per-call, one block, frozen fwd + bwd, H100: b7 103.9 -> 99.2 us, b1 74.7 -> 74.3, k1 36.1 -> 35.6, k3 31.7 -> 31.3 us). Verified in `h100_single_output.py` / `h100_native.py` /
+`h100_single_b7.py` (grid = min(tiles, SMs x occupancy), tile = blockIdx + t x gridDim).
+
+The only way to drop a wave is R <= 231 (7 x 132 x 64 / 256 tiles), e.g. the 229 live tokens of a 240-row extent as R = 230: B1 74.3 -> 64.9 us (7 waves, -13 %), b7 99.2 -> 94.4, k1 35.6 -> 33.8,
+k3 31.3 -> 29.8. It is a net loss: R = 230 is not a multiple of 8, so the plane contractions run cuBLAS's align-2 `cutlass_80` kernels (3 x ~29 us instead of 3 x ~17 us), and the L - R dead rows and the strip
+columns R..L-1 (now STORED, hence must be finite) need fix-up launches (dead rows y = x / dx = dy, zeroed strip of dl / dr): the call goes 316 -> 349 us, and the BoltzDesign1 step at 229 tokens goes 1.023x -> 0.979x
+against the 64 bucket. R = 232 (align 8) keeps 8 waves (928 tiles > 924). A finer tile (32 tokens) would need new wgmma tilings of B1 / B7 (m64 tiles today). Patch: `docs/h100/rejected/trimul_d128_live_rows_plane.diff`
+(`rowpad_d128_scope(live=...)`, `Plan.clip`; tests passed against float64: rms / max equal to the full-rows plane).
