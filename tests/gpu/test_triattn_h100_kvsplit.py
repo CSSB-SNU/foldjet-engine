@@ -52,3 +52,45 @@ def test_kvsplit_equals_the_plain_fine_route_bit_for_bit(L: int, B: int, startin
             continue
         for a, b in zip(out, ref, strict=True):
             assert torch.equal(a, b), f"KVSPLIT={mode} differs from the plain route (max abs {(a.float() - b.float()).abs().max().item():.3e})"
+
+
+def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.double(), b.double()
+    return ((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item()
+
+
+@pytest.mark.parametrize("starting", [True, False])
+@pytest.mark.parametrize("L", [224, 240, 272, 304])
+def test_kvsplit_vs_float64_no_worse_than_the_plain_fine_route(L: int, starting: bool) -> None:
+    """Output, input gradient and every parameter gradient (dK / dV reach them through the head backward) against a float64 PyTorch reference."""
+    _needs_h100()
+    torch.manual_seed(0)
+
+    def mk(backend):
+        torch.manual_seed(0)
+        m = TriangleAttention(128, 4, starting=starting, master_weights=True, backend=backend, p_drop=0.0).cuda().train()
+        with torch.no_grad():
+            for p in m.parameters():
+                if p.dim() == 2:
+                    p.normal_(0, p.shape[1] ** -0.5)
+        return m
+
+    c, ref = mk("cuda"), mk("pytorch").double()
+    g = torch.Generator(device="cuda").manual_seed(L)
+    x = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 37 :] = False
+    xi = x.double().requires_grad_(True)
+    y_ref = ref(xi, mask=mask)
+    y_ref.backward(dy.double())
+    g_ref = [xi.grad, *(p.grad for p in ref.parameters() if p.grad is not None)]
+    errs = {}
+    for mode in ("0", "1"):
+        with up.fine_granule(), _switches.override(FJE_TRIATTN_KVSPLIT=mode):
+            out = _step(c, x, dy, mask)
+        errs[mode] = [_rel(out[0], y_ref.detach()), *(_rel(a, b) for a, b in zip(out[1:], g_ref, strict=True))]
+        print(f"L={L} starting={starting} KVSPLIT={mode} rel rms (y, dx, params...): " + " ".join(f"{e:.2e}" for e in errs[mode]))
+    for e_new, e_old in zip(errs["1"], errs["0"], strict=True):
+        assert e_new < 1.2e-2, errs
+        assert e_new <= 1.25 * e_old + 1e-4, errs
