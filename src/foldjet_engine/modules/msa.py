@@ -13,7 +13,7 @@ from einops import rearrange
 
 from foldjet_engine.kernels import _capture
 from foldjet_engine.modules.functional import sigmoid_gate
-from foldjet_engine.modules.norm import LayerNorm, a100, b200, sm120
+from foldjet_engine.modules.norm import LayerNorm, a100, b200, sm86, sm120
 from foldjet_engine.modules.primitives import BackendModule, Dropout, Linear, MasterWeights, key_mask, master_autocast, random_input, wide
 
 #: Release directories of the model kits' own MSA kernels (the ``"anthropic"`` backends; ``modules/_anthropic.load(..., path=...)``).
@@ -207,10 +207,12 @@ class OuterProductMean(BackendModule, MasterWeights):
     backends = ("pytorch", "anthropic", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 5,  # Chai-1 products as the per-group skip launches where cuBLAS bmm / the batched launch are slower
-        "cuda:h100_sm90": 7,  # a B > 1 call no path takes whole runs one sample at a time
+        "cuda:h100_sm90": 8,  # d_msa 192 prologue on a 64-token tile; d_msa 256 prologue backward on a persistent balanced grid
         "triton": 2,
         "cuda:5090_sm120": 6,  # the masked projection epilogue on 64-pair CTAs
         "cuda:b200_sm100": 4,  # inference reads the bf16 parameter forms cast once per parameter version
+        "cuda:a5000_sm86": 3,  # the dense outer product and the backward products on cuBLAS (the A5000 / A6000 trail with the CUTLASS skip kernel and the 5090 tiles); inference reads the bf16 parameter forms cast once per parameter version; Chai-1 training: dx returned without a copy, one reduction of the LayerNorm partials, the fused out-projection gradients -- 3: the forward outer product on a scanned cuBLASLt algorithm (kernels/outer_product_mean/cuda/lt_fwd_sm86) at S <= 512 and, on the A6000, at L 128
+        "cuda:a6000_sm86": 3,
     }
 
     # ------------------------------------------------------------------------------------------------------------------ anthropic
@@ -433,9 +435,9 @@ class OuterProductMean(BackendModule, MasterWeights):
         why = self._common_refusal(msa, mask, residual)
         if why is not None:
             return None, why
-        if a100(msa) or sm120(
+        if a100(msa) or sm120(msa) or sm86(
             msa
-        ):  # A100 / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.opm_sm80 (forward + backward)
+        ):  # A100 / RTX 5090 / A5000, A6000 (the sm_120a / sm_86 builds of the sm_80 sources): kernels.integrations.opm_sm80 (forward + backward)
             if self.groups > 1:  # Chai-1: kernels.outer_product_mean.chai on its sm_80 passes (cuda/chai_sm80)
                 from foldjet_engine.kernels.outer_product_mean import chai
 
@@ -481,6 +483,10 @@ class OuterProductMean(BackendModule, MasterWeights):
                 f"grouped OPM (groups {self.groups} x {self.group_width}, d_msa {msa.shape[-1]}, N {msa.shape[2]}, batch {msa.shape[0]}"
                 f", grad {grad}): the Chai-1 kernels take 8 x 8 groups, d_msa 64, N % 64, batch 1 (training without interchain)"
             )
+        from foldjet_engine.kernels.integrations import opm_x_h100
+
+        if opm_x_h100.refusal(self, msa, mask, token_asym_id, residual) is None:  # d_msa 192 / d_pair 448 (Mol-1)
+            return "x_h100", None
         why = opm_train.refusal(
             msa,
             *dims,
@@ -514,6 +520,12 @@ class OuterProductMean(BackendModule, MasterWeights):
         route, _ = self._cuda_route(msa, mask, token_asym_id, residual)
         if route == "per_sample":
             return torch.cat([self._forward_cuda(*_sample(b, msa, mask, token_asym_id, residual)) for b in range(msa.shape[0])])
+        if route == "x_h100":
+            from foldjet_engine.kernels.integrations import opm_x_h100
+
+            if torch.is_grad_enabled():
+                return opm_x_h100.update_train(self, msa, mask, residual)
+            return opm_x_h100.update_inference(self, msa, mask, residual)
         if route == "sm80":
             from foldjet_engine.kernels.integrations import opm_sm80
 
@@ -622,9 +634,11 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past L 2048 (bf16 logits staged in the output rows when the shared-memory row does not fit)
-        "cuda:h100_sm90": 7,  # B > 1 runs one sample at a time (the kernels take one MSA stack)
+        "cuda:h100_sm90": 10,  # inference at N 192 / 320 / 448: pwa_fwd64 with a 6-slot ring, N 192 on it from S 512, N 448 on the split route from S 1024, measured cuBLASLt configurations of o at N 448, 4-warp pair softmax. Training unchanged
         "cuda:5090_sm120": 5,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); inference past the shared-memory logit row up to the card memory (GLOB staging in the output rows)
         "cuda:b200_sm100": 21,  # N 128 inference: o = w . v and the gate pass in one launch (pwa_ctr_gate)
+        "cuda:a5000_sm86": 1,  # the BIG width (d_msa 256, d_pair 512) at N 128 inference: o = w . v and the gate pass in one kernel on the natural [v | g] projection (pwa_wide_sm80 / wide_gate_sm86)
+        "cuda:a6000_sm86": 1,
     }
 
     #: "cuda": the H100 kernels (kernels.integrations.pwa_train / pwa_wide); "triton": kernels.pair_weighted_averaging.triton (see the
@@ -933,15 +947,16 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     def _supports_cuda(self, msa, pair, mask=None) -> str | None:
         """``kernels.integrations.pwa_train`` (d_msa 64, d_pair 128, 8 heads x 32: N % 128, S even, N <= 8192 inference / 1024 training;
         d_pair 256 / 384 / 512 with pwa_wide's pair kernels: N <= 1024 training / 8192 inference) and ``pwa_wide`` (d_msa 64 / 128, d_pair
-        128 / 256 / 384, 8 heads x 8 / 16, or d_msa 256, d_pair 512, 8 heads x 32 (the BIG build); N <= 1024 training / 8192 inference):
+        128 / 256 / 384, 8 heads x 8 / 16, (128, 512, 8 x 8), (192, 448, 8 x 8), or d_msa 256, d_pair 512, 8 heads x 32 (the BIG build);
+        N <= 1024 training / 8192 inference):
         bf16 activations, batch 1 per kernel call (B > 1 runs one sample at a time), sm_90a, forward + backward (the residual and the row
         dropout in the kernels)."""
         why = self._common_refusal(msa, pair, mask)
         if why is not None:
             return why
-        if a100(msa) or sm120(
+        if a100(msa) or sm120(msa) or sm86(
             msa
-        ):  # A100 / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.pwa_sm80 (forward + backward)
+        ):  # A100 / RTX A5000, A6000 (sm_86) / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.pwa_sm80 (forward + backward)
             from foldjet_engine.kernels.integrations import pwa_sm80
 
             why = pwa_sm80.refusal(self, msa, pair, mask)
@@ -962,7 +977,7 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
     def _forward_cuda(self, msa, pair, mask=None) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return msa
-        if a100(msa) or sm120(msa):
+        if a100(msa) or sm120(msa) or sm86(msa):
             from foldjet_engine.kernels.integrations import pwa_sm80
 
             if self._trains():

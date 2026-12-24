@@ -129,7 +129,7 @@ LT_BIDIR: dict = {
     (768, True, 128): (20, 1, 3),
     (784, True, 128): (421, 7, 2),
     (800, False, 128): (29, 3, 2),
-    (832, True, 128): (20, 3, 2),
+    (832, True, 128): (248, 7, 2),  # 0.952 of the earlier (20, 3, 2) (module replay, bit-equal; len64 cliff round)
     (864, False, 128): (184, 0, 3),
     (880, False, 128): (409, 3, 2),
     (896, False, 128): (165, 0, 3),

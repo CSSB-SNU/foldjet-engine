@@ -45,7 +45,7 @@ def _on_this_build(fn):
 #: 5090's
 #: sm_120a build (16-warp CTAs, one per SM) takes 1 row (measured R 1-8 at L128 / L256 / L384: 12.5 / 27.8 / 56.9 us, the best or within 1
 #: %)
-_G["fwd_rows"] = lambda L: 1 if torch.cuda.get_device_capability() == (12, 0) else 3 if 128 < L <= 256 else 2
+_G["fwd_rows"] = lambda L: 1 if torch.cuda.get_device_capability() in ((12, 0), (8, 6)) else 3 if 128 < L <= 256 else 2
 forward = _on_this_build(_h100.forward)
 backward = _on_this_build(_h100.backward)
 prep = _on_this_build(_h100.prep)
@@ -53,7 +53,7 @@ prep = _on_this_build(_h100.prep)
 
 def device_build():
     """The launchers of the current device's build: this one on an A100 (and its sm_120a build on an RTX 5090), else the H100 (sm_90a) one."""
-    return sys.modules[__name__] if torch.cuda.get_device_capability() in ((8, 0), (12, 0)) else _h100
+    return sys.modules[__name__] if torch.cuda.get_device_capability() in ((8, 0), (8, 6), (12, 0)) else _h100
 
 
 def smem_refusal(L: int, nbin: int) -> str | None:

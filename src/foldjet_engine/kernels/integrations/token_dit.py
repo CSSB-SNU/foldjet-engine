@@ -12,7 +12,7 @@ use the native CUDA block by default; unsupported engine calls raise. Per-shape 
 Precision: the runner's, i.e. single's dtype (bf16, or fp32 on TF32 tensor cores at every head layout of LAYOUTS on B200); the
 step runs with autocast off.
 
-Lengths: on H100 L must be a multiple of 128 (the sm_90a core's tiles). On B200 any L >= 8: the sm_100a core takes a
+Lengths: on H100 L must be a multiple of 64 (the sm_90a cores take 128-row query tiles, or 64-row ones at the odd multiples). On B200 any L >= 8: the sm_100a core takes a
 multiple of 8 (its TMA maps are 3-D per sample, so tile tails load as zeros and stores clip), and ``update`` pads the other
 lengths to the next multiple of 8 -- single / cond with zero rows, the pair with zero rows and columns, the key mask with
 False -- and returns the first L rows.
@@ -56,11 +56,15 @@ WEIGHTS = (
 #: (heads, d_single) layouts the fused step serves: 16 x 48 everywhere; 24 x 32, 12 x 64 and 16 x 64 (d 1024) with the CUDA rows, on
 #: H100 and B200 (bf16, and fp32 through the TF32 core built per layout)
 LAYOUTS = ((16, 768), (24, 768), (12, 768), (16, 1024))
-#: pair widths of the Hopper step (bf16 and fp32): 128, 256 (Protenix-v2's diffusion pair) and 512 (IntelliFold2's); only the hoisted
-#: bias reads the pair
-PAIR_WIDTHS_H100 = (128, 256, 512)
-#: conditioning widths of the Hopper step: 384, and 768 (ESMFold2's token DiT, conditioned at its own width)
-COND_WIDTHS_H100 = (384, 768)
+#: pair widths of the Hopper step (bf16 and fp32): 128, 256 (Protenix-v2's diffusion pair), 448 (Mol-1's) and 512 (IntelliFold2's); only the
+#: hoisted bias reads the pair
+PAIR_WIDTHS_H100 = (128, 256, 448, 512)
+#: the pair widths the B200 step takes (448 is H100 only: ``conditioned_transition/cuda/token_dit_wide.cu``)
+PAIR_WIDTHS_B200 = (128, 256, 512)
+#: conditioning widths of the Hopper step: 384, 512 (OpenDDE-v2) and 768 (ESMFold2's token DiT, conditioned at its own width)
+COND_WIDTHS_H100 = (384, 512, 768)
+#: the conditioning widths the B200 step takes (512 is H100 only: ``conditioned_transition/cuda/token_dit_wide.cu``)
+COND_WIDTHS_B200 = (384, 768)
 #: the QK-norm weights, appended to WEIGHTS when the block has use_qk_norm
 QK_WEIGHTS = ("attention.norm_query.weight", "attention.norm_key.weight")
 #: Packed runners keyed by the weights' (pointer, version): see ``_infer``.
@@ -196,11 +200,11 @@ def _check_native_fp32(module, single, cond, pair, compute_dtype):
         single.ndim != 4
         or single.shape[0] < 1
         or single.shape[1] != 1
-        or single.shape[2] < 128
-        or single.shape[2] % 128
+        or single.shape[2] < 64
+        or single.shape[2] % 64
         or single.shape[3] not in (768, 1024)
     ):
-        raise ValueError("Hopper FP32 token inference requires [A,1,L,768 or 1024] with L a multiple of 128")
+        raise ValueError("Hopper FP32 token inference requires [A,1,L,768 or 1024] with L a multiple of 64")
     A, _, L, _ = single.shape
     if (
         cond.ndim != 4
@@ -272,22 +276,21 @@ def serves(module, single, cond, pair, compute_dtype=None, extra=None):
     d = single.shape[-1]
     if (a.n_head, d) not in LAYOUTS or module.transition.expand_a.weight.shape[0] != 2 * d:
         return False
-    # cond 384; 768 (ESMFold2's token DiT) on H100 and B200, where the weight pack and the conditioning rows are built per cond width
+    # cond 384; 768 (ESMFold2's token DiT) on H100 and B200, 512 (OpenDDE-v2) on H100, where the weight pack and the conditioning rows
+    # are built per cond width
     if cond.shape[-1] != _cond_width(module) or not (
         cond.shape[-1] == 384
-        or (cond.shape[-1] in COND_WIDTHS_H100 and torch.cuda.get_device_capability(single.device) in ((9, 0), (10, 0)))
+        or (cond.shape[-1] in COND_WIDTHS_H100 and torch.cuda.get_device_capability(single.device) == (9, 0))
+        or (cond.shape[-1] in COND_WIDTHS_B200 and torch.cuda.get_device_capability(single.device) == (10, 0))
     ):
         return False
-    # the pair enters once per sample, through the bias hoist: 128 everywhere; 256 (Protenix-v2's diffusion pair) and 512
-    # (IntelliFold2's) on H100, where the hoist normalises it with the CUDA LayerNorm rows (``conditioned_transition.cuda._pair_bias_wide``;
+    # the pair enters once per sample, through the bias hoist: 128 everywhere; 256 (Protenix-v2's diffusion pair), 448 (Mol-1's, H100 only)
+    # and 512 (IntelliFold2's) on H100, where the hoist normalises it with the CUDA LayerNorm rows (``conditioned_transition.cuda._pair_bias_wide``;
     # fp32 takes ``_native_fp32_inference`` above)
     if pair.shape[-1] != 128 and not (
-        pair.shape[-1] in PAIR_WIDTHS_H100
-        and (
-            (single.dtype is torch.bfloat16 and torch.cuda.get_device_capability(single.device) == (9, 0))
-            # B200: bf16 and fp32, the composed runner's wide-pair hoist (CUDA LayerNorm rows + one GEMM, ``FusedTokenDiTComposed._hoist``)
-            or torch.cuda.get_device_capability(single.device) == (10, 0)
-        )
+        (pair.shape[-1] in PAIR_WIDTHS_H100 and single.dtype is torch.bfloat16 and torch.cuda.get_device_capability(single.device) == (9, 0))
+        # B200: bf16 and fp32, the composed runner's wide-pair hoist (CUDA LayerNorm rows + one GEMM, ``FusedTokenDiTComposed._hoist``)
+        or (pair.shape[-1] in PAIR_WIDTHS_B200 and torch.cuda.get_device_capability(single.device) == (10, 0))
     ):
         return False
     # One conditioning shared by the samples (a sampling step: L table rows) or one per sample (S L rows); the runner
@@ -312,7 +315,7 @@ def serves(module, single, cond, pair, compute_dtype=None, extra=None):
 
         idx = single.device.index if single.device.index is not None else torch.cuda.current_device()
         return sm100.inference_core_supported(single.dtype, _pad8(single.shape[2]), d, a.n_head, idx)
-    return cap == (9, 0) and single.shape[2] % 128 == 0 and (a.n_head, d) in LAYOUTS
+    return cap == (9, 0) and single.shape[2] % 64 == 0 and (a.n_head, d) in LAYOUTS
 
 
 def _variant_default() -> tuple[float, ...]:

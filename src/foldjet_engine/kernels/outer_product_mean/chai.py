@@ -30,7 +30,7 @@ def serves_dims(
     if not msa.is_cuda or msa.dtype != torch.bfloat16 or msa.ndim != 4 or msa.shape[0] != 1:
         return False
     cap = torch.cuda.get_device_capability(msa.device)
-    if cap not in ((9, 0), (8, 0), (12, 0)) or (
+    if cap not in ((9, 0), (8, 0), (8, 6), (12, 0)) or (
         cap != (9, 0) and d_pair % 256
     ):  # A100 / RTX 5090 (cuda/chai_sm80): d_pair a multiple of 256
         return False
@@ -57,7 +57,7 @@ def serves(module, msa: torch.Tensor, mask: torch.Tensor | None, *, training: bo
 
 def _kernels(t: torch.Tensor):
     """The pass kernels of the card: ``cuda`` (``chai.cu``, sm_90a) or ``cuda.chai_sm80`` (A100), the same entry points."""
-    if torch.cuda.get_device_capability(t.device) in ((8, 0), (12, 0)):  # A100, RTX 5090 (the sm_120a build of the same sources)
+    if torch.cuda.get_device_capability(t.device) in ((8, 0), (8, 6), (12, 0)):  # A100, A5000 / A6000, RTX 5090 (the sm_120a build of the same sources)
         from foldjet_engine.kernels.outer_product_mean.cuda import chai_sm80
 
         return chai_sm80
@@ -184,9 +184,10 @@ def _bwd_op(args: list[torch.Tensor], kept: list[torch.Tensor], dz: torch.Tensor
     dy = None if fused is not None else torch.mm(dz2, wf)  # [N N, 512] = dz W'
     dbo = torch.mm(dz2.new_ones((1, n * n)), dz2, out_dtype=f32).reshape(-1)  # sum over the pairs
     dwp = torch.mm(dz2.t(), y, out_dtype=f32)  # dW' = dz^T y
-    # the RTX 5090: fewer, fused small kernels (dWo / dgamma / dbeta in one, split-K dW, one-launch column sums, dx returned without a copy)
-    rtx5090 = torch.cuda.get_device_capability(msa.device) == (12, 0) and wo.dtype in (torch.float32, torch.bfloat16) and t % 512 == 0
-    if rtx5090:
+    # the RTX 5090: fewer, fused small kernels (dWo / dgamma / dbeta in one, split-K dW, one-launch column sums, dx returned without a copy); the sm_86 cards take the first of them
+    cap = torch.cuda.get_device_capability(msa.device)
+    rtx5090 = cap == (12, 0) and wo.dtype in (torch.float32, torch.bfloat16) and t % 512 == 0
+    if rtx5090 or (cap == (8, 6) and wo.dtype in (torch.float32, torch.bfloat16)):
         from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
         dwo, dgam, dbet = gemm_sm120.chai_wo_grads(dwp, dbo, wo, gam, bet)
@@ -228,7 +229,7 @@ def _bwd_op(args: list[torch.Tensor], kept: list[torch.Tensor], dz: torch.Tensor
     dw = torch.mm(dcat.t(), ln16, out_dtype=f32)  # [128, 64]
     # chai_projbwd's dx is a fresh tensor of its own: on the H100 it is returned as it is (the clone was a 17 MB, ~10 us copy a step at L
     # 128)
-    own_dx = torch.cuda.get_device_capability(msa.device) == (9, 0)
+    own_dx = torch.cuda.get_device_capability(msa.device) in ((9, 0), (8, 6))  # H100, A5000 / A6000 (the A100 and the RTX 5090 keep the copy)
     if own_dx:  # one column reduction of the per-block partials instead of two (dgamma | dbeta); the halves alias: copied below
         ps = part.sum(0)
         dlw, dlb = ps[:CM].to(lnw.dtype, copy=True), ps[CM:].to(lnb.dtype, copy=True)

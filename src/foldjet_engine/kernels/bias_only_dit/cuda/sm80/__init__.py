@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 
 from foldjet_engine.kernels._nvcc import ensure_cuda_home, host_flags
-from foldjet_engine.kernels._sm120 import building_sm120
+from foldjet_engine.kernels._sm120 import building_small_smem
 from foldjet_engine.kernels._sm120 import sm80_load_extension as load_extension  # sm_120a: same sources (kernels/_sm120.py)
 
 _dir = Path(__file__).parent
@@ -38,7 +38,27 @@ def _ext():
         ],
         extra_cflags=["-std=c++17", "-O3"],
         # sm_120a: the fp32 block's explicit cuBLASLt GEMMs (lt_f32_sm120.cuh)
-        **({"extra_ldflags": ["-lcublasLt"]} if building_sm120() else {}),
+        **({"extra_ldflags": ["-lcublasLt"]} if building_small_smem() else {}),
+        verbose=False,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _n64_ext():
+    """RTX 5090 only: the bf16 ``pv_gate`` with 64-query CTAs (``pv_gate_n64_sm120.cu``), for an odd multiple of 64 tokens. Its own extension,
+    so ``_ext`` (and the A100 build of ops.cu) keep their keys."""
+    ensure_cuda_home()
+    return load_extension(
+        name="bias_only_dit_n64",
+        sources=[str(_dir / "pv_gate_n64_sm120.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            "-gencode=arch=compute_80,code=sm_80",
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
     )
 
@@ -110,7 +130,7 @@ def pick_group(S: int, L: int, nh: int, nsm: int) -> int:
     """Samples per CTA (1 .. 4): the fewest CTAs that still fill the card -- a group reads P once for all its samples, and a CTA alone on its SM is request-bound -- i.e. the smallest g with
     ``nh (L / 128) ceil(S / g) <= nsm``, else 2 when even that leaves a second wave (A = 48, 16 x 48: 149 / 458 us at L = 384 / 768 against 171 / 502 us for 4: the smaller group's registers
     let two CTAs share an SM; A = 5, L = 768 is within 1 % of 4 either way)."""
-    tiles = nh * (L // 128)
+    tiles = nh * (L // (64 if L % 128 else 128))  # an odd multiple of 64 (RTX 5090): 64-query CTAs
     for g in (1, 2, 3, 4):
         if tiles * -(-S // g) <= nsm:
             return g
@@ -146,6 +166,10 @@ class PvGate:
         ``stages`` (2 or 3; default :data:`STAGES`) is the depth of the cp.async ring, ``sg`` (1 .. 4; default :func:`pick_group`) the samples a CTA takes. ``kmask``: the bool key mask [1, L] P
         was made with, or None (``_kmask``)."""
         L = P.shape[1]
+        if L % 128:  # RTX 5090, inference: 64-query CTAs (``_n64_ext``)
+            group = pick_group(S, L, self.nh, self.nsm) if sg is None else sg
+            _n64_ext().pv_gate(v, P, out, g if g is not None else v.new_empty(0), S, self.nh, self.dh, group, _kmask(kmask, v))
+            return out
         _ext().pv_gate(
             v,
             P,

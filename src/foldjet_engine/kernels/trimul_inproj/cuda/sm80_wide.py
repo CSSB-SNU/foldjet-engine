@@ -28,6 +28,7 @@ import torch
 from ... import _capture
 from ..._compile import opaque
 from ..._nvcc import build_failed
+from ..._sm120_builds import is_sm86
 from . import contract_sm80 as _cp
 from . import sm80 as _d128
 
@@ -38,6 +39,9 @@ BIDIR, OUTGOING, INCOMING = _d128.BIDIR, _d128.OUTGOING, _d128.INCOMING
 #: One-direction ``(d_pair, d_hidden)`` shapes with d_hidden != d_pair the RTX 5090 build also serves (the kernels take D and the hidden
 #: channels separately; verified shape by shape): RFD4-Proteina's TriMul. bf16 only; not on the A100.
 HIDDEN_NE_SM120 = frozenset({(384, 256)})
+#: Widths served for bf16 inference only, one direction, hidden = D (Mol-1: 448 / 320; A100 and RTX 5090): the width-generic k1w / k3w
+#: (D % 32 / D % 64) with the statistics kernels of ``_ext_odd`` (wide_ops.cu has no instantiation at these widths).
+ODD_WIDTHS = (320, 448)
 
 
 @functools.lru_cache(maxsize=1)
@@ -56,6 +60,24 @@ def _lib():
     return _ext120() if _d128.on_sm120() else _ext()
 
 
+@functools.lru_cache(maxsize=1)
+def _ext_odd():
+    """The LayerNorm statistics kernels at ``ODD_WIDTHS`` (``sm80/wide_stats_odd.cu``; the rest of the forward is wide_ops' width-generic k1w / k3w)."""
+    return _d128._build("trimul_sm80_wide_odd", "wide_stats_odd.cu", 80)
+
+
+@functools.lru_cache(maxsize=1)
+def _ext_odd120():
+    return _d128._build("trimul_sm80_wide_odd", "wide_stats_odd.cu", 120)
+
+
+def _stats(lib, width):
+    """The extension whose stats_rows / stats_cm take ``width``: wide_ops (``lib``), or the odd-width build at ``ODD_WIDTHS``."""
+    if width in ODD_WIDTHS:
+        return _ext_odd120() if _d128.on_sm120() else _ext_odd()
+    return lib
+
+
 def shape_ok(shape, dtype, d_hidden: int, hs: int | None = None, mask_shape=None, mask_dtype=None, *, sm120: bool = False) -> bool:
     """The kernels' shape / dtype requirements, device-free (the CPU tests of the gate call this): bf16 or fp32 (TF32), width in WIDTHS with hidden channels ``hs`` = D
     (one direction) or 2 D (bidirectional), a square plane with L % 16 == 0, and a [B, L] bool token mask if any.
@@ -65,7 +87,8 @@ def shape_ok(shape, dtype, d_hidden: int, hs: int | None = None, mask_shape=None
     d, n = shape[-1], shape[1]
     hs = d_hidden if hs is None else hs
     hidden_ne = sm120 and dtype is torch.bfloat16 and d_hidden == hs and (d, hs) in HIDDEN_NE_SM120
-    if d not in WIDTHS or (hs not in (d, 2 * d) and not hidden_ne) or n <= 0 or n % 16 != 0:
+    odd = not sm120 and dtype is torch.bfloat16 and d in ODD_WIDTHS and d_hidden == hs == d   # (A100 only so far)
+    if (d not in WIDTHS and not odd) or (hs not in (d, 2 * d) and not hidden_ne) or n <= 0 or n % 16 != 0:
         return False
     if d == 512 and dtype is not torch.bfloat16:
         return False
@@ -366,7 +389,7 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
         pass
     elif _grouped(z, hs, direction, save):  # RTX 5090 inference only (save=False): no plane pair is kept
         if not fuse_z:
-            E.stats_rows(zf, st_in, eps_in)
+            _stats(E, d).stats_rows(zf, st_in, eps_in)
         x = zf.new_empty((hs, n, n))
         _grouped_front(E.k1w_row_mask, zf, pk, st_in, mask, x, hs, n, direction, eps_in, fuse_z)
     else:
@@ -375,7 +398,7 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
             E.k1tw(zf, pk["w1"], pk["vs"], pk["vb"], st_in, mask, planes, n, eps_in, transposed)
         else:
             if not fuse_z:
-                E.stats_rows(zf, st_in, eps_in)
+                _stats(E, d).stats_rows(zf, st_in, eps_in)
             k1 = E.k1w if save else E.k1w_row_mask
             k1(zf, pk["w1"], pk["vs"], pk["vb"], st_in, mask, planes, n, eps_in, fuse_z, transposed)
         x = zf.new_empty((hs, n, n))
@@ -388,7 +411,7 @@ def _run_forward(leaves, mask, ds, direction, eps_in, eps_out, *, save, lfac=Non
     del planes  # inference: dead once contracted -- freed before the output is allocated (peak z + planes + X, not + out)
     st_out = torch.empty((T, 2), dtype=torch.float32, device=z.device)
     if not fuse_x:
-        E.stats_cm(x.view(hs, T), st_out, eps_out)
+        _stats(E, hs).stats_cm(x.view(hs, T), st_out, eps_out)
     out = torch.empty_like(zf)
     if save:
         ps = torch.empty_like(zf)
@@ -527,16 +550,24 @@ _SM120_DXN: dict[tuple[int, int, int], str] = {
 _SM120_DOR_VIEW = frozenset({(64, 64, n) for n in (384, 512, 640, 768)} | {(64, 128, n) for n in (256, 384, 512, 640)})
 
 
+#: RTX A5000 / A6000, D512 training: up to this many tokens ``dcat @ W_dx`` runs as two batched row blocks (see ``sm80_wide512.SM86_MAX_TOKENS``)
+SM86_D512_MAX_TOKENS = 65536
+
+
 def _dxn(dcat: torch.Tensor, wdx: torch.Tensor, hs: int, n: int) -> torch.Tensor:
     """``dcat @ wdx`` [T, D] (the input LayerNorm's output gradient); the RTX 5090 takes the call ``_SM120_DXN`` names for the shape."""
     if dcat.dtype is torch.bfloat16 and _d128.on_sm120():
         t, k = dcat.shape
         d = wdx.shape[1]
         how = _SM120_DXN.get((d, hs, n))
+        if d == 512 and t <= SM86_D512_MAX_TOKENS and is_sm86(dcat.device):  # A5000 / A6000 D512 training: two row blocks
+            how = "b2"
         if how == "t":
             return torch.mm(dcat, wdx.t().contiguous().t())
         if how == "b4":
             return torch.bmm(dcat.view(4, t // 4, k), wdx.expand(4, k, d)).view(t, d)
+        if how == "b2":
+            return torch.bmm(dcat.view(2, t // 2, k), wdx.expand(2, k, d)).view(t, d)
     return dcat @ wdx
 
 
@@ -568,6 +599,7 @@ def _run_backward(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
 
 def _run_backward_body(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
     E = _lib()
+    R = _stats(E, leaves[0].shape[-1])   # the row kernels at the pair width (the odd-width extension at ODD_WIDTHS)
     z, wl, wlg, wr, wrg, wg, wo, gi, bi, go, bo = leaves
     planes, x, st_in, st_out, ps, gs = saved
     n, d = z.shape[1], z.shape[-1]
@@ -587,15 +619,15 @@ def _run_backward_body(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
     # g' (0.5-scaled gate pre-activation) was not saved: x_n W_g^T / 2 (0.5 W_g is exact in bf16), x_n = LN_in(z) with its affine
     if gs.numel() == 0:
         xn = torch.empty_like(zf)
-        E.ln_apply(zf, st_in, gi32, bi32, xn)
+        R.ln_apply(zf, st_in, gi32, bi32, xn)
         gs = torch.mm(xn, (cw[4] * 0.5).t())
     # ---- output side: gate gradients, LayerNorm_out backward
-    nb = E.gate_bwd_blocks(T, d, is32)
+    nb = R.gate_bwd_blocks(T, d, is32)
     dcat = zf.new_empty((T, 4 * hs + d))  # [dpre (k1w packed order) | dg of the output gate]
     dpr = torch.empty_like(zf)
     s12 = torch.empty((T, 2), **f32)
     part = torch.empty((nb, 2 * d), **f32)
-    E.gate_bwd(
+    R.gate_bwd(
         dyf,
         ps,
         gs,
@@ -630,15 +662,15 @@ def _run_backward_body(leaves, mask, ds, saved, dy, direction, eps_in, eps_out):
     del dplanes
     if xn is None:
         xn = torch.empty_like(zf)
-        E.ln_apply(zf, st_in, gi32, bi32, xn)
+        R.ln_apply(zf, st_in, gi32, bi32, xn)
     dw1 = _gemm_tk(dcat, xn)  # [4 Hs + D, D] fp32, k1w packed order then W_g
     del xn
     dxn = _dxn(dcat, pk["wdx"], hs, n)  # [T, D]
     del dcat
     dx = torch.empty_like(zf)
-    nbi = E.lnin_bwd_blocks(T, d, is32)
+    nbi = R.lnin_bwd_blocks(T, d, is32)
     part_i = torch.empty((nbi, 2 * d), **f32)
-    E.lnin_bwd(dxn, zf, dyf, st_in, gi32, dx, part_i)
+    R.lnin_bwd(dxn, zf, dyf, st_in, gi32, dx, part_i)
     gin = torch.empty(2 * d, **f32)
     E.colsum(part_i, gin)
     # ---- the parameters' gradients, in their dtypes and strides

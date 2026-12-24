@@ -13,6 +13,7 @@ fixed order (no atomics), so a replay is bit-identical.
 """
 # history: docs/version_history/kernels.transition.cuda.fused_wide_sm80.md
 
+import functools
 from pathlib import Path
 
 import torch
@@ -21,8 +22,8 @@ from foldjet_engine.kernels._streams import record_stream as _record_stream
 from ... import _capture
 from ..._compile import opaque
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
-from ..._sm120_builds import is_sm120, per_arch, served
-from . import fused_bwd_sm80, fused_fwd_sm80
+from ..._sm120_builds import is_sm86, small_smem, per_arch, served
+from . import dual_sm86, f32_sm86, fused_bwd_sm80, fused_fwd_sm80
 from .fused_sm80 import _is_fake
 
 _dir = Path(__file__).parent / "sm80"
@@ -42,7 +43,7 @@ def _build(suffix: str, gencode: str):
             "-O3",
             gencode,
             f"-I{_dir}",
-            *(["-DMWE_SM120=1"] if suffix == "sm120" else []),
+            *(["-DMWE_SM120=1"] if suffix in ("sm120", "sm86") else []),
         ],
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
@@ -52,6 +53,50 @@ def _build(suffix: str, gencode: str):
 #: the A100 build (``transition_wide_sm80``) and the GeForce RTX 5090 one (``transition_wide_sm120``, the same source for sm_120a); ``_ext``
 #: loads the current card's
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
+
+#: Extra widths (Mol-1: c_m 192, pair 320 / 448), A100 only (bf16 activations; forward and backward): the LayerNorm row passes of
+#: ``transition_xw_sm80.cu`` (a chunk count per row that is not a power of two: ``ln_fwd_xw`` / ``ln_bwd_xw``), around the wide extension's
+#: dual GEMM + SwiGLU, its gate backward, its squeeze on the 64-column tiles (``_tiles``) and the cuBLAS GEMMs. Not built for the RTX 5090.
+XWIDTHS = (192, 320, 448)
+
+
+@functools.lru_cache(maxsize=1)
+def _ext_xw():
+    """The A100 build of ``transition_xw_sm80.cu`` (``ln_fwd_xw``)."""
+    ensure_cuda_home()
+    return load_extension(
+        name="transition_xw_sm80",
+        sources=[str(_dir / "transition_xw_sm80.cu")],
+        extra_cuda_cflags=[*host_flags(), "-std=c++17", "-O3", "-gencode=arch=compute_80,code=sm_80", f"-I{_dir}"],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
+def xw_supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
+    """The extra widths' requirements: the A100, bf16 activations, D in ``XWIDTHS``, H % 64 == 0, any row count (inference only: the caller
+    refuses a gradient)."""
+    if not x.is_cuda or x.dtype is not torch.bfloat16 or wa.dtype not in _WEIGHT_DTYPES or ws.dtype not in _WEIGHT_DTYPES:
+        return False
+    if not served(x.device) or small_smem(x.device):
+        return False
+    d, h = x.shape[-1], wa.shape[0]
+    return d in XWIDTHS and wa.shape == (h, d) and ws.shape == (d, h) and h % 64 == 0 and x.numel() > 0
+
+
+def _ln_fwd(ext, x, gamma, beta, eps, save):
+    """(xn, stats) of the chain's LayerNorm: the wide extension's row pass, or at the extra widths ``transition_xw_sm80``'s."""
+    if x.shape[1] in XWIDTHS:
+        xn, stats = _ext_xw().ln_fwd_xw(x, gamma, beta, eps, save)
+        return xn, stats
+    return ext.ln_fwd(x, gamma, beta, eps, save)
+
+
+def _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt):
+    """(dx, dgamma, dbeta) of the chain's LayerNorm backward: the wide extension's, or at the extra widths ``transition_xw_sm80``'s."""
+    if x.shape[1] in XWIDTHS:
+        return _ext_xw().ln_bwd_xw(dxn, x, stats, gamma, dy, gdt)
+    return ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
 
 
 @torch.compiler.assume_constant_result
@@ -65,6 +110,17 @@ def _loads() -> bool:
     return True
 
 
+@torch.compiler.assume_constant_result
+def _loads_xw() -> bool:
+    """``transition_xw_sm80`` builds / loads (a failure raises ``_nvcc.KernelBuildError``, never a fallback)."""
+    try:
+        _ext_xw()
+    except Exception as exc:
+        build_failed("sm80 Transition extra widths", exc)
+        return False
+    return True
+
+
 _WEIGHT_DTYPES = (torch.bfloat16, torch.float32)
 
 
@@ -75,6 +131,8 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     if not served(x.device):
         return False
     d, h = x.shape[-1], wa.shape[0]
+    if d in XWIDTHS:
+        return xw_supported(x, wa, ws)
     if d not in WIDTHS or wa.shape != (h, d) or ws.shape != (d, h) or h % 64:
         return False
     return x.numel() > 0
@@ -82,7 +140,7 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
 
 def available(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     """``supported()`` plus a successful (cached) build."""
-    return supported(x, wa, ws) and _loads()
+    return supported(x, wa, ws) and _loads() and (x.shape[-1] not in XWIDTHS or _loads_xw())
 
 
 #: Fewest rows for which ``fused_sm80`` (the D = 128 / n = 4 forward and backward kernels, 256-row tiles) beats this module's path: a tile
@@ -105,9 +163,25 @@ def route(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> str | None:
 
 
 # ----------------------------------------------------------------------------------------------------------------------- tile choice
+#: (dual, squeeze) tile configs of the extra widths (``XWIDTHS``) by row bucket; ``XW_OVERRIDE`` (experiments) replaces them
+XW_OVERRIDE: tuple[int, int] | None = None
+
+
+def xw_tiles(m: int, d: int) -> tuple[int, int]:
+    if XW_OVERRIDE is not None:
+        return XW_OVERRIDE
+    if d == 192 and m > 4096:
+        # the full-width N = 192 squeeze tile (XR3: 128 x 192, 8 warps, 4 slices), A100, CUDA graph, L2 flushed, msa rows S 1024 x L 256 / 512 /
+        # 768 / 1024: 1.640 / 3.387 / 5.212 / 6.871 ms vs 1.654 / 3.479 / 5.302 / 7.001 on the 128 x 64 tile (config 3); the same bits
+        return 0, XW_RES_BASE + 3
+    return (0 if m > 4096 else 2), 3
+
+
 def _tiles(m: int, d: int, h: int) -> tuple[int, int]:
     """(dual-GEMM tile config, residual-GEMM tile config) of the extension for an M-row call (measured: docs page)."""
     dual = 0 if m > 4096 else 2
+    if d in XWIDTHS:  # D 192 / 320 / 448: N = D is not a multiple of 128, so the squeeze takes a 64-column tile
+        return xw_tiles(m, d)
     if d <= 128:
         res = 3  # 128 x 64 tile: the best at D <= 128
     elif d == 256 and m < 32768:
@@ -144,6 +218,47 @@ def _tiles_sm120(m: int, d: int, h: int) -> tuple[int, int]:
     return (2 if _rows64_ok(m) else 0), res
 
 
+@functools.lru_cache(maxsize=8)
+def _sms(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _a6000(device: torch.device | None) -> bool:
+    """The sm_86 card is an RTX A6000 (84 SMs; the RTX A5000 has 64): its tile table is its own."""
+    return _sms(torch.cuda.current_device() if device is None or device.index is None else device.index) >= 80
+
+
+def _tiles_sm86(m: int, d: int, h: int, a6000: bool = False) -> tuple[int, int]:
+    """The forward's (dual-GEMM, residual-GEMM) tile configs on the RTX A5000 / A6000 (sm_86: 99 KB of shared memory like the RTX 5090, but 64 / 84 SMs
+    against its 170).  From D 256 on (bf16, above the few-row threshold) the dual GEMM takes config 14 (128 x 64, 3 stages: two CTAs per SM, warp tiles
+    of 64 x (32 a + 32 b)) and the squeeze config 13 (128 x 128, 3 stages): the 5090's 64-row tiles are 8-12 % behind Triton's fused expand there
+    (A5000, CUDA graph, L2 flushed, L 128 pair, D 256 .. 512 n 2 / 4: dual 14 wins every case; the squeeze configs differ by 1-3 %, 13 is best or
+    within 1 % of the best); below D 256 and for few rows it is the 5090's table.  A6000, D 256 / hidden 512 (the pair Transition n 2): the squeeze takes
+    config 3 (128 x 64) -- 5-9 % faster than config 13 at L 128 .. 512 (interleaved with Triton, CUDA graph, L2 flushed); up to ``SM86_A6000_FOLD_ROWS``
+    rows with the folded LayerNorm (``_sm86_fold``)."""
+    if h == 0 or d < 256 or m <= 1024 or -(-m // 128) > _GRID_Y:
+        return _tiles_sm120(m, d, h)
+    if m <= SM120_SMALL_ROWS:  # 2048-row calls (token-single): squeeze config 3 (128 x 64), 25-30 % faster than the 5090's 64 x 32 / 64 x 64 pair
+        return 14, 3
+    if a6000 and d == 256 and h == 512:
+        return (2, 3) if m <= SM86_A6000_FOLD_ROWS else (14, 13)
+    return 14, 13
+
+
+#: A6000, D 256 / n 2: calls of at most this many rows take the 64-row dual config 2 with the squeeze 3 (the folded LayerNorm itself now applies from D 256 on every sm_86 call above 1024 rows, through the late-fold dual kernel of transition_dual_sm86.cu)
+SM86_A6000_FOLD_ROWS = 65536
+
+
+def _sm86_fold(m: int, d: int, h: int, device: torch.device) -> bool:
+    return SM86_FUSED_LN if SM86_FUSED_LN is not None else (d >= 256 and h != 0 and m > 1024)
+
+
+def _tile_fn(device: torch.device | None):
+    """The forward's tile table of the card of ``device``: the A100's, the RTX 5090's, or the sm_86 cards' own."""
+    if is_sm86(device):
+        return functools.partial(_tiles_sm86, a6000=_a6000(device))
+    return _tiles_sm120 if small_smem(device) else _tiles
+
 #: the CUDA grid's y extent: the extension's GEMMs put a call's row tiles there
 _GRID_Y = 65535
 #: most rows of an RTX 5090 inference call (``transition_sm80`` splits past it): whole 64-row tiles within the grid
@@ -168,6 +283,12 @@ SM120_HAND_SQUEEZE_MIN_ROWS = 512
 #: (docs page).  Widths from
 #: ``SM120_FUSED_LN_MIN_D`` on, the dual configs 0 / 2, grad off.
 SM120_FUSED_LN = True
+#: the folded LayerNorm on the RTX A5000 / A6000 (sm_86): None = ``_sm86_fold`` (A6000, D 256 n 2, few rows); True / False force it (experiments)
+SM86_FUSED_LN = None
+#: sm_86: the folded LayerNorm runs ``dual_sm86``'s late-term kernel (False: the wide extension's)
+SM86_LATE_FOLD = True
+#: the chunked stats-on-a-side-stream path above SM120_STATS_OVERLAP_MIN_ROWS rows: off on sm_86 (A6000 D 256 / n 2 L 384: 1.006 of Triton without it, 1.03 with it and a wide run-to-run spread)
+SM86_STATS_OVERLAP = False
 SM120_FUSED_LN_MIN_D = 256
 #: fewest rows: below it (L 128 pair, 16384 rows) the statistics pass + the epilogue's per-row loads cost more than the saved xn round trip
 #: (new / old 1.01-1.02)
@@ -178,15 +299,12 @@ SM120_DUAL_OVERRIDE_ROWS = 0
 SM120_RES_OVERRIDE = None
 
 
-def _fused_ln(m: int, d: int, dual: int, x: torch.Tensor) -> bool:
-    return (
-        SM120_FUSED_LN
-        and d >= SM120_FUSED_LN_MIN_D
-        and m >= SM120_FUSED_LN_MIN_ROWS
-        and dual in SM120_FUSED_LN_CFGS
-        and is_sm120(x.device)
-        and not torch.is_grad_enabled()
-    )
+def _fused_ln(m: int, d: int, dual: int, x: torch.Tensor, h: int = 0) -> bool:
+    if not (SM120_FUSED_LN and d >= SM120_FUSED_LN_MIN_D and dual in SM120_FUSED_LN_CFGS and small_smem(x.device) and not torch.is_grad_enabled()):
+        return False
+    if is_sm86(x.device):  # the A5000 / A6000: ``_sm86_fold`` (the 5090's row threshold does not apply)
+        return _sm86_fold(m, d, h, x.device)
+    return m >= SM120_FUSED_LN_MIN_ROWS
 
 
 def _ln_fold(gamma, beta, wa, wb):
@@ -240,10 +358,12 @@ def _fold_tiles(m: int, h: int, dual: int, res: int, d: int = 0) -> tuple[int, i
 
 
 def _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual):
+    # sm_86: the late-loaded-terms epilogue (``dual_sm86``: the same bits); the other cards: the wide extension's
+    dual_fn = dual_sm86._ext().dual_swiglu_ln_late if is_sm86(x.device) and SM86_LATE_FOLD and dual in (0, 2, 13, 14) else ext.dual_swiglu_ln
     wa_, wb_, cs, bias = _ln_fold(gamma, beta, wa, wb)
     m = x.shape[0]
-    if m < SM120_STATS_OVERLAP_MIN_ROWS or SM120_STATS_CHUNKS < 2:
-        return ext.dual_swiglu_ln(x, ext.ln_stats(x, eps), cs, bias, wa_, wb_, dual)
+    if m < SM120_STATS_OVERLAP_MIN_ROWS or SM120_STATS_CHUNKS < 2 or (is_sm86(x.device) and not SM86_STATS_OVERLAP):
+        return dual_fn(x, ext.ln_stats(x, eps), cs, bias, wa_, wb_, dual)
     cur = torch.cuda.current_stream(x.device)
     side = _side.get(x.device.index)
     if side is None:
@@ -264,7 +384,7 @@ def _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual):
     for (r0, r1), st, ev in zip(bounds, stats, events, strict=True):
         cur.wait_event(ev)
         _record_stream(st, cur)
-        ext.dual_swiglu_ln(x[r0:r1], st, cs, bias, wa_, wb_, dual, out=hid[r0:r1])
+        dual_fn(x[r0:r1], st, cs, bias, wa_, wb_, dual, out=hid[r0:r1])
     _record_stream(x, side)
     return hid
 
@@ -300,7 +420,18 @@ A100_CHAIN_FIRST_OFF_ROWS = (200_000, 350_000)
 
 def _chain_first(m: int, d: int, h: int, device: torch.device) -> bool:
     lo, hi = A100_CHAIN_FIRST_OFF_ROWS
-    return DXN_CHAIN_FIRST and not (not is_sm120(device) and d == 256 and h == 512 and lo <= m <= hi)
+    return DXN_CHAIN_FIRST and not (not small_smem(device) and d == 256 and h == 512 and lo <= m <= hi)
+
+
+#: RTX A6000 (84 SMs): from this many rows the saved-activation backward runs on one stream, in order: the weight-gradient GEMM on the side stream and the d_xn GEMM then
+#: share the SMs and the pair finishes 7-9 % later than the two back to back (D 256 .. 384 at 262 k .. 786 k rows: 0.96-1.02 -> 0.91-0.96 of Triton; at 131 k rows and
+#: on the 64-SM A5000 the overlap is ahead or equal)
+SM86_A6000_SERIAL_ROWS = 262144
+
+
+def _bwd_overlap(m: int, device: torch.device) -> bool:
+    """The saved-activation backward overlaps its weight-gradient GEMMs on a side stream (``_bwd_saved_overlap``)."""
+    return not (is_sm86(device) and _a6000(device) and m >= SM86_A6000_SERIAL_ROWS)
 
 
 def _dxn_gemm(dab: torch.Tensor, wab: torch.Tensor) -> torch.Tensor:
@@ -339,10 +470,21 @@ def _hand_squeeze(m: int, d: int, ln: bool, sm120: bool = False) -> bool:
     return ln and m >= (SM120_HAND_SQUEEZE_MIN_ROWS if sm120 else HAND_SQUEEZE_MIN_ROWS)
 
 
+#: squeeze tile codes from ``XW_RES_BASE`` on are ``transition_xw_sm80.cu``'s full-width N = 192 tiles (``gemm_res_xw`` config code - base)
+XW_RES_BASE = 100
+
+
+def _gemm_res(ext, hid, ws, x, res_cfg, out=None):
+    """The hand squeeze with the residual: the wide extension's tiles, or (code >= ``XW_RES_BASE``) the extra widths' N = 192 tiles."""
+    if res_cfg >= XW_RES_BASE:
+        return _ext_xw().gemm_res_xw(hid, ws, x, res_cfg - XW_RES_BASE, out)
+    return ext.gemm_res(hid, ws, x, res_cfg) if out is None else ext.gemm_res(hid, ws, x, res_cfg, out)
+
+
 def _squeeze(ext, hid: torch.Tensor, ws: torch.Tensor, x: torch.Tensor, ln: bool, res_cfg: int) -> torch.Tensor:
     """h Ws^T (+ x): the hand GEMM with the residual folded in where ``_hand_squeeze``, else cuBLAS and ``add_res``."""
-    if _hand_squeeze(hid.shape[0], ws.shape[0], ln, is_sm120(x.device)):
-        return ext.gemm_res(hid, ws, x, res_cfg)
+    if _hand_squeeze(hid.shape[0], ws.shape[0], ln, small_smem(x.device)):
+        return _gemm_res(ext, hid, ws, x, res_cfg)
     out = torch.mm(hid, ws.t())
     if ln:
         ext.add_res(out, x)
@@ -447,19 +589,19 @@ def _fwd_launch(
         )
     ext = _ext()
     wa, wb, ws = _kernel_weights(wa, wb, ws, x.dtype, cache=not save)
-    dual, res = (_tiles_sm120 if is_sm120(x.device) else _tiles)(m, d, wa.shape[0])
+    dual, res = _tile_fn(x.device)(m, d, wa.shape[0])
     if SM120_DUAL_OVERRIDE is not None and m >= SM120_DUAL_OVERRIDE_ROWS:
         dual = SM120_DUAL_OVERRIDE
     if SM120_RES_OVERRIDE is not None and m >= SM120_DUAL_OVERRIDE_ROWS:
         res = SM120_RES_OVERRIDE
-    if save and ln and d >= SM120_FUSED_LN_MIN_D and m >= SM120_FUSED_LN_MIN_ROWS and is_sm120(x.device):
+    if save and ln and d >= SM120_FUSED_LN_MIN_D and m >= SM120_FUSED_LN_MIN_ROWS and small_smem(x.device):
         dual, res = (
             14,
             13,
             # the training forward takes the 128-row tiles as well (interleaved A-B-A-B vs Triton, train D 256 .. 512 at 65 k .. 590 k rows: 18
             # -> 35 of 42 cells <= 1.00; same bits)
         )
-    if ln and not save and _fused_ln(m, d, dual, x):
+    if ln and not save and _fused_ln(m, d, dual, x, wa.shape[0]):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
         return (
@@ -470,7 +612,7 @@ def _fwd_launch(
             x.new_empty((0,)),
         )
     if ln:
-        xn, stats = ext.ln_fwd(x, gamma, beta, eps, save)
+        xn, stats = _ln_fwd(ext, x, gamma, beta, eps, save)
     else:
         xn, stats = x, torch.empty((0, 2), dtype=torch.float32, device=x.device)
     if _save_ab(m, d, wa.shape[0], save, x.device):
@@ -518,17 +660,17 @@ def forward_into(
     ext = _ext()
     gamma, beta = _f32(gamma, True), _f32(beta, True)
     wa, wb, ws = _kernel_weights(wa, wb, ws, x.dtype, cache=True)
-    dual, res = (_tiles_sm120 if is_sm120(x.device) else _tiles)(
+    dual, res = _tile_fn(x.device)(
         m, d, wa.shape[0]
     )  # the RTX 5090 takes its own tile table (the A100 one is 20-30 % slower there)
-    if _fused_ln(m, d, dual, x):
+    if _fused_ln(m, d, dual, x, wa.shape[0]):
         dual, res = _fold_tiles(m, wa.shape[0], dual, res, d)
         hid = _dual_ln(ext, x, gamma, beta, wa, wb, eps, dual)
     else:
-        xn, _ = ext.ln_fwd(x, gamma, beta, eps, False)
+        xn, _ = _ln_fwd(ext, x, gamma, beta, eps, False)
         hid = ext.dual_swiglu(xn, wa, wb, dual)
         del xn
-    ext.gemm_res(hid, ws, x, res, out)
+    _gemm_res(ext, hid, ws, x, res, out)
 
 
 def _bwd_launch_fake(dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, ln, gdt, wdt):
@@ -572,16 +714,16 @@ def _bwd_launch(
         return fused_bwd_sm80.backward(dy, x, xn, stats, gamma, wa, wb, ws, ln, gdt, wdt)
     ext = _ext()
     a_in = xn if ln else x
-    dual = _gate_tile(m, d, h, is_sm120(x.device))
+    dual = _gate_tile(m, d, h, small_smem(x.device))
     # B200's wide backward also keeps weight accumulators in FP32. Direct BF16
     # GEMM outputs fail the existing expand-weight gradient band at protocol D256.
     full_precision_grad = d == 256
     mm_w = _mm_f32 if wdt is torch.float32 or full_precision_grad else torch.mm
-    if ab.numel() and ln:
+    if ab.numel() and ln and _bwd_overlap(m, x.device):
         return _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, wdt, mm_w)
     if ab.numel():
         # one kernel: dh = dy Ws and the SwiGLU backward from the saved a | b (the forward saved h as well)
-        dab = ext.gate_dh(dy, ws.t().contiguous(), ab, _dh_cfg(m, d, h, is_sm120(x.device)))
+        dab = ext.gate_dh(dy, ws.t().contiguous(), ab, _dh_cfg(m, d, h, small_smem(x.device)))
     else:
         dh = torch.mm(dy, ws)  # [M, H]
         dab, hid = ext.gate_bwd(a_in, wa, wb, dh, dual)  # dA | dB [M, 2H], h [M, H]
@@ -591,7 +733,7 @@ def _bwd_launch(
     wab = _wab(wa, wb)  # [2H, D]
     if ln:
         dxn = _dxn_gemm(dab, wab)  # [M, D] bf16 or f32
-        dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+        dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
     else:
         dx = torch.mm(dab, wab)
         dgam, dbeta = (
@@ -635,7 +777,7 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
     side.wait_stream(main)
     with torch.cuda.stream(side):
         dws = mm_w(dy.t(), hid)  # [D, H]
-    dab = ext.gate_dh(dy, ws.t().contiguous(), ab, _dh_cfg(m, d, h, is_sm120(x.device)))  # dA | dB [M, 2H]
+    dab = ext.gate_dh(dy, ws.t().contiguous(), ab, _dh_cfg(m, d, h, small_smem(x.device)))  # dA | dB [M, 2H]
     ready = torch.cuda.Event()
     ready.record(main)
     if _chain_first(m, d, h, x.device):
@@ -645,7 +787,7 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
         with torch.cuda.stream(side):
             side.wait_event(ready)
             dxn = _dxn_gemm(dab, _wab(wa, wb))
-            dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+            dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
         dwab = mm_w(dab.t(), xn)  # [2H, D] = [dWa; dWb]
         main.wait_stream(side)
         for t in (dws, dx, dgam, dbeta):
@@ -657,7 +799,7 @@ def _bwd_saved_overlap(ext, dy, x, xn, stats, gamma, wa, wb, ws, hid, ab, gdt, w
         side.wait_event(ready)
         dwab = mm_w(dab.t(), xn)  # [2H, D] = [dWa; dWb]
     dxn = _dxn_gemm(dab, _wab(wa, wb))  # [M, D] bf16 or f32
-    dx, dgam, dbeta = ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
+    dx, dgam, dbeta = _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt)
     main.wait_stream(side)
     # the side stream's outputs are used (and freed) on the main stream, its operands were read on the side stream
     for t in (dws, dwab):
@@ -689,14 +831,14 @@ def _bwd_dx(
     ext = _ext()
     m, d, h = x.shape[0], x.shape[1], wa.shape[0]
     if ab.numel():
-        dab = ext.gate_dh(dy, ws.t().contiguous(), ab, _dh_cfg(m, d, h, is_sm120(x.device)))
+        dab = ext.gate_dh(dy, ws.t().contiguous(), ab, _dh_cfg(m, d, h, small_smem(x.device)))
     else:
-        dual = _gate_tile(m, d, h, is_sm120(x.device))
+        dual = _gate_tile(m, d, h, small_smem(x.device))
         dab, _ = ext.gate_bwd(xn if ln else x, wa, wb, torch.mm(dy, ws), dual)
     wab = _wab(wa, wb)
     if not ln:
         return torch.mm(dab, wab)
-    dx, _, _ = ext.ln_bwd(_dxn_gemm(dab, wab), x, stats, _f32(gamma, False), dy, gamma.dtype)
+    dx, _, _ = _ln_bwd(ext, _dxn_gemm(dab, wab), x, stats, _f32(gamma, False), dy, gamma.dtype)
     return dx
 
 
@@ -773,7 +915,7 @@ def _recompute_xn(x: torch.Tensor, ln: bool, h: int) -> bool:
     return (
         ln
         and x.dtype is torch.bfloat16
-        and is_sm120(x.device)
+        and small_smem(x.device)
         and x.shape[0] <= SM120_XN_RECOMPUTE_MAX_ROWS
         and _one_kernel_bwd(x.shape[0], x.shape[1], h, x.device)
     )
@@ -928,9 +1070,22 @@ F32_WIDTHS = WIDTHS
 #: rows up to which the fp32 path runs its few-rows tiles (64-row tiles of 32 hidden units, the squeeze split over K): the token-single rows
 #: (128 .. 768)
 F32_SMALL_ROWS = 4096
+#: sm_86 few-row fp32 backward: tile configs of the (dWa; dWb) and dWs GEMMs of ``f32_sm86.wgrad_scaled`` (0 / 2 / 3 / 11)
+SM86_WGRAD_CFG = (11, 11)
 #: the few-rows fp32 backward runs its two weight-gradient GEMMs (and their scalings) on side streams next to the d_xn GEMM -> ln_bwd chain
 #: (see ``_f32_bwd``)
 F32_WGRAD_STREAMS = True
+#: sm_86 few-rows fp32 training: the forward saves a | b (fp32) and h16, the backward does not recompute them (gate_f16_saved: the dh GEMM only) and the
+#: weight gradients read the saved fp16 tensors as they are (wgrad_scaled_nt), no transposing copies; every value is bit-identical to the recomputing path
+SM86_F32_SAVED = True
+#: tile configs of ``gate_f16_saved`` and of the two ``wgrad_scaled_nt`` GEMMs ([dWa; dWb], dWs)
+SM86_SAVED_GATE_CFG = 0
+SM86_SAVED_WGRAD_CFG = (0, 0)
+
+
+def _f32_saved(m: int, device: torch.device) -> bool:
+    """The saved-activation fp32 step (sm_86, few rows, rows a multiple of the weight GEMMs' K slice of 32)."""
+    return SM86_F32_SAVED and F32_WGRAD_STREAMS and is_sm86(device) and m <= F32_SMALL_ROWS and m % 32 == 0
 
 
 def f32_supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
@@ -998,15 +1153,20 @@ def _f32_forms(
     if _is_fake(wa):
         return _f32_forms_fake(gamma, beta, wa, wb, ws, transposed)
     f = [t.float().contiguous() for t in (gamma, beta, wa, wb, ws)]
+    if is_sm86(wa.device):  # sm_86: the one-pass forms of the sm_86-only extension (the same bits)
+        return tuple(f32_sm86._ext().f32_forms_fast(*f, bool(transposed)))
     return tuple(_ext().f32_forms(*f, bool(transposed)))
 
 
 def _f32_fwd_fake(x, gamma, beta, wab16, ws16, sc, eps, save):
     m, d = x.shape
+    saved = save and _f32_saved(m, x.device)
     return (
         torch.empty_like(x),
         torch.empty((m, d), dtype=torch.float16, device=x.device),
         torch.empty((m if save else 0, 2), dtype=torch.float32, device=x.device),
+        torch.empty((m if saved else 0, ws16.shape[1]), dtype=torch.float16, device=x.device),
+        torch.empty((m if saved else 0, 2 * ws16.shape[1]), dtype=torch.float32, device=x.device),
     )
 
 
@@ -1020,20 +1180,24 @@ def _f32_fwd(
     sc: torch.Tensor,
     eps: float,
     save: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """x fp32 [M, D] -> (x + transition(x) fp32, xn16, (mean, rstd) | [0, 2]); (mean, rstd) when ``save``."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """x fp32 [M, D] -> (x + transition(x) fp32, xn16, (mean, rstd) | [0, 2], h16 | [0, H], a | b fp32 | [0, 2H]); (mean, rstd) when ``save``, h16 and a | b
+    when ``save`` on the saved-activation step (``_f32_saved``)."""
     if _is_fake(x, wab16):
         return _f32_fwd_fake(x, gamma, beta, wab16, ws16, sc, eps, save)
     ext = _ext()
     m, d = x.shape
     hid = ws16.shape[1]
-    dual, res, splits = _f32_tiles(m, d, hid, is_sm120(x.device))
+    dual, res, splits = _f32_tiles(m, d, hid, small_smem(x.device))
     xn16, stats = ext.ln_fwd_f32(x, gamma, beta, sc, float(eps), bool(save))
+    if save and _f32_saved(m, x.device):
+        h16, ab = f32_sm86._ext().dual_swiglu_f16_save(xn16, wab16[:hid], wab16[hid:], sc)
+        return ext.gemm_res_f32(h16, ws16, x, sc, res, splits), xn16, stats, h16, ab
     h16 = ext.dual_swiglu_f16(xn16, wab16[:hid], wab16[hid:], sc, dual)
-    return ext.gemm_res_f32(h16, ws16, x, sc, res, splits), xn16, stats
+    return ext.gemm_res_f32(h16, ws16, x, sc, res, splits), xn16, stats, x.new_empty((0, hid), dtype=torch.float16), x.new_empty((0, 2 * hid))
 
 
-def _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, gdt):
+def _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, h16s, ab, gdt):
     d, h = x.shape[1], wst16.shape[0]
     return (
         torch.empty_like(x),
@@ -1054,19 +1218,27 @@ def _f32_bwd(
     wab16: torch.Tensor,
     wst16: torch.Tensor,
     sc: torch.Tensor,
+    h16s: torch.Tensor,
+    ab: torch.Tensor,
     gdt: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """(dx, dgamma, dbeta in ``gdt``, [dWa; dWb] fp32, dWs fp32) from the forward's saves and the step's forms."""
+    """(dx, dgamma, dbeta in ``gdt``, [dWa; dWb] fp32, dWs fp32) from the forward's saves and the step's forms (``h16s`` / ``ab``: the saved-activation
+    step's h16 and a | b, [0, ..] otherwise)."""
     if _is_fake(dy, x):
-        return _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, gdt)
+        return _f32_bwd_fake(dy, x, xn16, stats, gamma, wab16, wst16, sc, h16s, ab, gdt)
     ext = _ext()
     m, d = x.shape
     hid = wst16.shape[0]
     dual, _, _ = _f32_tiles(m, d, hid)
     dy16, bs = ext.dy_f16(dy, sc)
-    dab, h16 = ext.gate_f16(
-        xn16, wab16[:hid], wab16[hid:], dy16, wst16, sc, bs, 2 if dual != 12 else 12
-    )  # [dA | dB] / s_dab [M, 2H], h / s_h [M, H]
+    saved = ab.numel() != 0
+    if saved:  # the dh GEMM only: a | b and h16 are the forward's
+        e86 = f32_sm86._ext()
+        dab, h16 = e86.gate_f16_saved(dy16, wst16, ab, sc, bs, SM86_SAVED_GATE_CFG), h16s
+    else:
+        dab, h16 = ext.gate_f16(
+            xn16, wab16[:hid], wab16[hid:], dy16, wst16, sc, bs, 2 if dual != 12 else 12
+        )  # [dA | dB] / s_dab [M, 2H], h / s_h [M, H]
     if F32_WGRAD_STREAMS and m <= F32_SMALL_ROWS:
         # few rows: three short chains the SMs hold at once (64 .. 108 CTAs of the GEMMs): dWs = dy16^T h16 and its scaling, [dWa; dWb] =
         # dab16^T xn16 and its scaling,
@@ -1076,14 +1248,32 @@ def _f32_bwd(
         sa, sb = _weight_stream(x.device), _weight_stream2(x.device)
         ready = torch.cuda.Event()
         ready.record(main)
-        with torch.cuda.stream(sa):
-            sa.wait_event(ready)
-            dwab = _mm16(dab.t(), xn16)  # [2H, D] = [dWa; dWb]
-            ext.scale_inplace(dwab, bs[1:2])
-        with torch.cuda.stream(sb):
-            sb.wait_event(ready)
-            dws = _mm16(dy16.t(), h16)  # [D, H]
-            ext.scale_inplace(dws, bs[0:1])
+        if saved:
+            # sm_86 saved-activation step: the weight gradients as the hand GEMM with the scale in its epilogue, reading the saves as they are
+            with torch.cuda.stream(sa):
+                sa.wait_event(ready)
+                dwab = e86.wgrad_scaled_nt(dab, xn16, bs, 1, SM86_SAVED_WGRAD_CFG[0])  # [2H, D] = [dWa; dWb]
+            with torch.cuda.stream(sb):
+                sb.wait_event(ready)
+                dws = e86.wgrad_scaled_nt(dy16, h16, bs, 0, SM86_SAVED_WGRAD_CFG[1])  # [D, H]
+        elif is_sm86(x.device) and m % 32 == 0:
+            # sm_86: the weight gradients as the hand GEMM with the scale in its epilogue (operands as [rows, K = M] fp16: small transposes of the saves)
+            e86 = f32_sm86._ext()
+            with torch.cuda.stream(sa):
+                sa.wait_event(ready)
+                dwab = e86.wgrad_scaled(dab.t().contiguous(), xn16.t().contiguous(), bs, 1, SM86_WGRAD_CFG[0])  # [2H, D] = [dWa; dWb]
+            with torch.cuda.stream(sb):
+                sb.wait_event(ready)
+                dws = e86.wgrad_scaled(dy16.t().contiguous(), h16.t().contiguous(), bs, 0, SM86_WGRAD_CFG[1])  # [D, H]
+        else:
+            with torch.cuda.stream(sa):
+                sa.wait_event(ready)
+                dwab = _mm16(dab.t(), xn16)  # [2H, D] = [dWa; dWb]
+                ext.scale_inplace(dwab, bs[1:2])
+            with torch.cuda.stream(sb):
+                sb.wait_event(ready)
+                dws = _mm16(dy16.t(), h16)  # [D, H]
+                ext.scale_inplace(dws, bs[0:1])
         dx, dgam, dbeta = ext.ln_bwd_dscaled(_mm16(dab, wab16), x, stats, gamma, dy, gdt, bs[2:3])
         main.wait_stream(sa)
         main.wait_stream(sb)
@@ -1092,7 +1282,7 @@ def _f32_bwd(
         for t in (dy16, h16, dab, xn16, bs):
             _record_stream(t, sa)
             _record_stream(t, sb)
-        return dx, dgam, dbeta, dwab, dws
+        return dx, dgam, dbeta, dwab, dws  # (a | b is read by the gate kernel on the main stream only)
     dws = _mm16(dy16.t(), h16)  # [D, H]
     dwab = _mm16(dab.t(), xn16)  # [2H, D] = [dWa; dWb]
     # d_xn, the LayerNorm backward; its finalize launch also applies the weight gradients' scales
@@ -1143,16 +1333,16 @@ class _F32TransitionSM80(torch.autograd.Function):
         ctx.param_dtypes = (gamma.dtype, beta.dtype, wa.dtype, wb.dtype, ws.dtype)
         gf, bf = gamma.float().contiguous(), beta.float().contiguous()
         wab16, ws16, wst16, sc = _f32_forms(gf, bf, wa, wb, ws, True)
-        out, xn16, stats = _f32_fwd(flat, gf, bf, wab16, ws16, sc, float(eps), True)
-        ctx.save_for_backward(flat, xn16, stats, gf, wab16, wst16, sc)
+        out, xn16, stats, h16s, ab = _f32_fwd(flat, gf, bf, wab16, ws16, sc, float(eps), True)
+        ctx.save_for_backward(flat, xn16, stats, gf, wab16, wst16, sc, h16s, ab)
         ctx.shape = shape
         return out.reshape(shape)
 
     @staticmethod
     def backward(ctx, dy):
-        flat, xn16, stats, gf, wab16, wst16, sc = ctx.saved_tensors
+        flat, xn16, stats, gf, wab16, wst16, sc, h16s, ab = ctx.saved_tensors
         gdt, bdt, adt, bwdt, sdt = ctx.param_dtypes
-        dx, dgam, dbeta, dwab, dws = _f32_bwd(dy.reshape(-1, dy.shape[-1]).contiguous(), flat, xn16, stats, gf, wab16, wst16, sc, gdt)
+        dx, dgam, dbeta, dwab, dws = _f32_bwd(dy.reshape(-1, dy.shape[-1]).contiguous(), flat, xn16, stats, gf, wab16, wst16, sc, h16s, ab, gdt)
         h = wst16.shape[0]
         return (dx.reshape(ctx.shape), dgam, dbeta.to(bdt), dwab[:h].to(adt), dwab[h:].to(bwdt), dws.to(sdt), None)
 

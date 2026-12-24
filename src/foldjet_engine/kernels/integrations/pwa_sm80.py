@@ -24,7 +24,7 @@ from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels import _msa_card as _card
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._nvcc import build_failed
-from foldjet_engine.kernels.integrations import pwa_wide_sm80
+from foldjet_engine.kernels.integrations import pwa_extra_sm80, pwa_wide_sm80
 
 #: Opt-in experiments of the port, off: the searched cuBLASLt algorithms (``sm80.lt_bcast`` / ``lt_dw``) and the early-dw kernel.
 _LT = False
@@ -38,7 +38,7 @@ def _loads() -> bool:
     A process-level constant, so ``torch.compile`` evaluates it once at trace time instead of tracing the nvcc lookup / JIT build into the graph."""
     try:
         _sm80().ext()
-        if _card.sm120():
+        if _card.small_smem():
             _gemm_sm120().ext()
     except Exception as exc:  # a build / load failure is an error, never a fallback
         build_failed("sm_80 MSAPairWeightedAveraging", exc)
@@ -69,7 +69,7 @@ def _gemm_sm120():
 def refusal(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
     """Why the sm_80 kernels cannot run this call, or ``None`` (the contract above). Shapes, dtypes and the device only, plus the build."""
     if not _card.device_ok(msa):
-        return "the sm_80 MSAPairWeightedAveraging kernels are the A100 (capability 8.0) and RTX 5090 (12.0, sm_120a) builds"
+        return "the sm_80 MSAPairWeightedAveraging kernels are the A100 (capability 8.0), RTX A5000 / A6000 (8.6, sm_86) and RTX 5090 (12.0, sm_120a) builds"
     if msa.dtype != torch.bfloat16 or pair.dtype != torch.bfloat16:
         return "the sm_80 kernels take bfloat16 msa / pair"
     if msa.ndim != 4 or pair.ndim != 4:
@@ -79,6 +79,8 @@ def refusal(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | 
     sm = _sm80()
     if pwa_wide_sm80.supported(d_msa, d_pair, module.n_head, d_hidden):  # the BIG width: its own composition (pwa_wide_sm80)
         return _wide_refusal(module, msa, pair, mask)
+    if pwa_extra_sm80.supported(d_msa, d_pair, module.n_head, d_hidden):  # 8 x 8, 128 / 512 and 192 / 448 (pwa_extra_sm80)
+        return pwa_extra_sm80.refusal(module, msa, pair, mask)
     if not sm.supported(d_msa, d_pair, module.n_head, d_hidden) or module.to_value.weight.shape != (module.n_head * d_hidden, d_msa):
         return (
             f"d_msa {d_msa}, d_pair {d_pair}, {module.n_head} heads x {d_hidden}: not an sm_80 build (8 heads of 8 / 16 / 32, d_msa {sm.D_MSA}, "
@@ -119,6 +121,12 @@ def _wide_refusal(module, msa, pair, mask) -> str | None:
 
 def _wide(module) -> bool:
     return pwa_wide_sm80.supported(
+        module.to_value.weight.shape[1], module.to_bias.weight.shape[1], module.n_head, module.to_value.weight.shape[0] // module.n_head
+    )
+
+
+def _extra(module) -> bool:
+    return pwa_extra_sm80.supported(
         module.to_value.weight.shape[1], module.to_bias.weight.shape[1], module.n_head, module.to_value.weight.shape[0] // module.n_head
     )
 
@@ -189,7 +197,7 @@ def _fused_contract_enabled(m: torch.Tensor, wg: torch.Tensor, training: bool) -
         fused = not training
     return (
         fused
-        and not _card.sm120()  # the A100-tuned shape-specific kernels below are not built for the RTX 5090 (99 KiB): the general path there
+        and not _card.small_smem()  # the A100-tuned shape-specific kernels below are not built for the RTX 5090 (99 KiB): the general path there
         and m.shape[1] == 128
         and m.shape[2] == 64
         and wg.shape[0] == 256
@@ -249,7 +257,7 @@ def inference(
 
             out, _ = contract_gate_fused_sm80.result(m, w, v, lnm_w, lnm_b, wg, wo, eps=eps_m, mode=1)
         else:
-            o = _gemm_sm120().contract(w, v) if _card.sm120() else sm.lt_bcast(w, v) if ns > 1 and _LT else None
+            o = _gemm_sm120().contract(w, v) if _card.small_smem() else sm.lt_bcast(w, v) if ns > 1 and _LT else None
             if o is None:
                 o = sm.broadcast_bmm(w, v) if ns > 1 else torch.bmm(_expand(w, ns), v)
             del v, w
@@ -268,6 +276,8 @@ def inference(
 
 
 def update_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    if _extra(module):
+        return pwa_extra_sm80.update_inference(module, msa, pair, mask)
     if _wide(module):
         return pwa_wide_sm80.update_inference(
             _leaves(module), msa.contiguous(), pair.contiguous(), mask, float(module.ln_msa.eps), float(module.ln_pair.eps)
@@ -300,10 +310,10 @@ def _expand(w: torch.Tensor, ns: int) -> torch.Tensor:
 
 def _broadcast_contract(w: torch.Tensor, v: torch.Tensor, transpose: bool = False) -> torch.Tensor:
     """Native contractions for qualified L128 training rows; preserve the faster path elsewhere."""
-    if _card.sm120():  # the RTX 5090: its CUTLASS GEMM at every L (cuBLAS picks a WMMA kernel at half the rate for L 128..640 there)
+    if _card.small_smem():  # the RTX 5090: its CUTLASS GEMM at every L (cuBLAS picks a WMMA kernel at half the rate for L 128..640 there)
         return _gemm_sm120().contract(w, v, transpose)
     if (
-        not _card.sm120()
+        not _card.small_smem()
         and w.shape[1] == 128
         and v.shape[2] % 128 == 0
         and w.is_contiguous()
@@ -339,7 +349,7 @@ def _broadcast_contract(w: torch.Tensor, v: torch.Tensor, transpose: bool = Fals
 
 def _weight_contract(do: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Native dw for qualified L384/640 rows; explicit1 tests other candidates."""
-    if _card.sm120():  # the RTX 5090: the CUTLASS tile (or cuBLAS) measured best for the shape
+    if _card.small_smem():  # the RTX 5090: the CUTLASS tile (or cuBLAS) measured best for the shape
         return _gemm_sm120().weight_grad(do, v)
     if (
         _DW_EARLY
@@ -357,7 +367,7 @@ def _weight_contract(do: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     native = override if override is not None else do.shape[1] in (384, 640)
     if (
         native
-        and not _card.sm120()
+        and not _card.small_smem()
         and do.shape[0] == 32
         and do.shape[1] in (256, 384, 512, 640, 768)
         and do.shape[2] == 8192
@@ -492,7 +502,7 @@ def backward(
         typed = typed_override if typed_override is not None else m.shape[1] in (128, 256, 384)
         glue = sm.glue
         glue_override = None
-        tuned_glue = glue_override if glue_override is not None else m.shape[1] in (256, 384, 512, 640, 768) and not _card.sm120()
+        tuned_glue = glue_override if glue_override is not None else m.shape[1] in (256, 384, 512, 640, 768) and not _card.small_smem()
         if tuned_glue and m.shape[0] == 1024 and m.shape[2] == 64 and wg.shape[0] == 256 and m.shape[1] in (128, 256, 384, 512, 640, 768):
             from foldjet_engine.kernels.pair_weighted_averaging.cuda import (
                 glue_tuned_sm80,
@@ -505,7 +515,7 @@ def backward(
             grad_reduce_forced = m.shape == (1024, 128, 64) and wg.shape == (256, 64) and z.shape == (128, 128, 128)
         grad_reduce = (
             grad_reduce_forced
-            and not _card.sm120()
+            and not _card.small_smem()
             and m.shape[0] == 1024
             and m.shape[2] == 64
             and wg.shape == (256, 64)
@@ -548,7 +558,7 @@ def backward(
         do, dgp = glued[:2]
         dv = _broadcast_contract(w, do, transpose=True)  # [8 ns, L(j), S C / ns]
         partial_pair = (
-            not _card.sm120()
+            not _card.small_smem()
             and do.shape == v.shape == (32, 128, 8192)
             and do.dtype == v.dtype == torch.bfloat16
             and do.is_contiguous()
@@ -699,6 +709,10 @@ class _Training(torch.autograd.Function):
 
 def update_train(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
     p_drop = float(module.drop_msa.p_drop) if module.training else 0.0
+    if _extra(module):
+        return pwa_extra_sm80.update_train(
+            _leaves(module), msa.contiguous(), pair.contiguous(), mask, float(module.ln_msa.eps), float(module.ln_pair.eps), p_drop
+        )
     if _wide(module):
         return pwa_wide_sm80.update_train(
             _leaves(module), msa.contiguous(), pair.contiguous(), mask, float(module.ln_msa.eps), float(module.ln_pair.eps), p_drop

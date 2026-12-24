@@ -154,7 +154,7 @@ class TokenPairInit(BackendModule):
 
     def _sm120_smem(self, left: torch.Tensor) -> str | None:
         """Why the call's CTAs do not fit an RTX 5090's 99 KB of shared memory a block, else ``None`` (and on every other card)."""
-        if left.device.type != "cuda" or torch.cuda.get_device_capability(left.device) != (12, 0):
+        if left.device.type != "cuda" or torch.cuda.get_device_capability(left.device) not in ((12, 0), (8, 6)):
             return None
         from foldjet_engine.kernels.token_pair_init.cuda.sm80 import smem_refusal
 

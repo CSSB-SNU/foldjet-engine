@@ -41,13 +41,13 @@ Developers of the repository use the pixi environment in `pyproject.toml` (`pixi
 Every hand-written CUDA artifact is identified by a content key (its sources and the headers they reach, the flags, torch / CUDA /
 Python versions, the CUTLASS / MathDx release; `kernels/_codegraph.py`). An artifact is looked up, in order, in
 
-1. `foldjet_engine/_prebuilt/` -- filled by the kernels wheels, when installed: `foldjet-engine-kernels-sm90-cu129` (extra `h100`),
+1. `foldjet_engine/_prebuilt/` -- filled by the kernels wheels, when installed: `foldjet-engine-kernels-sm90-cu129` + `-sm90-cu129-part2` (extra `h100`; split in two since 1.0.5),
    `-sm80-cu129` (`a100`), `-sm120-cu129` (`rtx5090`), `-sm100-cu129` + `-sm100-cu129-part2` (`b200`; split in two for PyPI's 100 MiB
    per-file limit), or all of them with `all`. They hold the builds for CPython 3.12 / torch 2.13 / CUDA 12.9 (one directory,
    content-keyed paths: no per-arch subdirectory). Before 1.0.0 these wheels were `miniworld-engine-kernels-*`.
 2. the kernels fetched on first use, `$XDG_CACHE_HOME/foldjet_engine_kernels/<version>/<arch>/` (default `~/.cache/...`;
    `FOLDJET_ENGINE_KERNEL_CACHE` moves it). When an artifact is found nowhere, the wheel of the current GPU is not installed and the
-   platform is the one above, the engine downloads that wheel from PyPI (A100 34 MB, RTX 5090 36 MB, H100 103 MB, B200 106 MB), checks
+   platform is the one above, the engine downloads that wheel from PyPI (A100 39 MB, RTX 5090 36 MB, H100 109 MB, B200 106 MB), checks
    its SHA-256 against the value pinned in `kernels/_kernel_wheels.py` and unpacks it there, once per machine and cache. Another CUDA
    GPU takes the A100 wheel for the few architecture-independent kernels. `FOLDJET_ENGINE_NO_KERNEL_DOWNLOAD=1` turns this off. A
    download that is off or fails (no network) prints the extra to install and is not retried in that process; kernels then compile

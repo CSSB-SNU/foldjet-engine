@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
 #: Version of the kernels wheels this engine is served by (the pin of the extras in pyproject.toml; a test keeps them equal).
-VERSION = "1.0.3"
+VERSION = "1.0.5"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -45,7 +45,7 @@ class Wheel:
 
 @dataclasses.dataclass(frozen=True)
 class Bundle:
-    """The kernels of one GPU architecture: one wheel, or two (B200: PyPI's 100 MiB per-file limit)."""
+    """The kernels of one GPU architecture: one wheel, or two (H100 and B200: PyPI's 100 MiB per-file limit)."""
 
     arch: str
     extra: str  # the extra of foldjet-engine that installs it
@@ -67,24 +67,29 @@ BUNDLES: dict[str, Bundle] = {
         Bundle(
             "sm90",
             "h100",
-            103,
+            109,
             (
                 _wheel(
                     "sm90-cu129",
-                    "24/c2/5a47d4cf1dda5d70415a9810fcde30d29c227de83b9558a56a8bdf3f21c7",
-                    "6c9eea3f401575cbead4f809fe832030ab4a1e6d7c7face0ff885e3805672393",
+                    "0b/33/a2fdc9cdfb13f6dfb800dd733c0a86837bcf58bbbef81e6aabbfeac6c914",
+                    "a9012712bce29e71ce3c2c07c5307dd7549968e6b3d27d7f155c398c24b5f83d",
+                ),
+                _wheel(
+                    "sm90-cu129-part2",
+                    "11/77/2ed9d60945500036f59160cebb7075a0f51d1b4229443abbe422c996a21e",
+                    "bcbb4bc05e74d4a0f9335631d6708ce744b68abc6b7016cfe5e0facd1bb16b24",
                 ),
             ),
         ),
         Bundle(
             "sm80",
             "a100",
-            34,
+            39,
             (
                 _wheel(
                     "sm80-cu129",
-                    "1e/88/cab9de95678a87ec92d09b1e97b0ecada8174f1cd1de7c78241a8716000e",
-                    "b59e5c0d63cd1d01fb1d0a5ed4e65e4a4217ac2b1804cd579a62342c81bcaef6",
+                    "df/dd/38795c11798ec4119c3bb2d3baf6d276dab95dbc70f5e18ff7483ee275b7",
+                    "1a4162bc3ba44d53bf562daa1b58fb0187e21edd18b024ee1b2367e88cbe8d84",
                 ),
             ),
         ),
@@ -95,8 +100,8 @@ BUNDLES: dict[str, Bundle] = {
             (
                 _wheel(
                     "sm120-cu129",
-                    "5a/83/74eea63931a26f800c6d5e2333337558fcd79f91f75979ab838a85c04377",
-                    "698f13bef0965db01e8c5a66ad94b59c31b8f8f814875e1e2ce15c438f1e7be8",
+                    "a3/a9/a42ce02fc06ff2b04de407ee0e9d94cc63fe4df57d2043a40b501feb1014",
+                    "60e736eb7b43f084d57f1b51a29f4f6d52ebafdc6563ed3a5bd1694e3587b9b2",
                 ),
             ),
         ),
@@ -107,13 +112,13 @@ BUNDLES: dict[str, Bundle] = {
             (
                 _wheel(
                     "sm100-cu129",
-                    "9f/60/6ebb768299d4b5583d13d746c9ac19d00d5ef77906a017053153378cdde1",
-                    "667fd85553e5797421d49ec70e4b0989938a6fef7fd10bf6e055fb37a73a23cc",
+                    "1d/5a/abfd08282fda85300e02eeaecfe70452db78f05082b62c66dc9c6089db0e",
+                    "d976be918198ebcbde93857d92d6ec07b2167fdd3e331c2f67c2a20427d68a94",
                 ),
                 _wheel(
                     "sm100-cu129-part2",
-                    "ac/47/23622ea4338dce2fc98f294b1b9b8844c4cf862cdfdc5f47fd2a6f4ad7cd",
-                    "8da88fda9bca8d148cfaec603c3482335626a6210ceeed1f1b747fd977820bda",
+                    "f3/02/cacb9cfd30815052a6b06035dc1d939ca4e6002da6ff5313e1d947801d5a",
+                    "32a6dfe8acbef861ac408fb7e7b96f0cd6211463b8768374b41a9170ca652e1a",
                 ),
             ),
         ),

@@ -23,14 +23,14 @@ def _cuda_h100(device: torch.device) -> str | None:
     if device.type != "cuda":
         return "the kernels run on CUDA tensors only"
     cc = _devcap(device)
-    if cc not in ((9, 0), (8, 0), (12, 0), (10, 0)):
+    if cc not in ((9, 0), (8, 0), (8, 6), (12, 0), (10, 0)):  # (8, 6): RTX A5000 / A6000, the sm_80 cubin
         return f"the CUDA kernels are the H100 (sm_90a), A100 (sm_80), RTX 5090 (sm_120a) and B200 (sm_100a) builds, got sm_{cc[0]}{cc[1]}"
     return None
 
 
 def _sm80_class(device: torch.device) -> bool:
     """A100 / RTX 5090: the cards of the sm_80 sources."""
-    return device.type == "cuda" and _devcap(device) in ((8, 0), (12, 0))
+    return device.type == "cuda" and _devcap(device) in ((8, 0), (8, 6), (12, 0))
 
 
 def _fp32_cuda(name: str, t: torch.Tensor, ndim: int, shape: tuple | None = None) -> str | None:

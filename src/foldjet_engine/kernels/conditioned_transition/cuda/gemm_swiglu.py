@@ -117,11 +117,11 @@ class GemmSwiglu:
 
 #: sm_90a (``gemm_swiglu_sm90.cu``) against cuBLAS + the SwiGLU row pass, H100, do_bench: M = 1920 24.1 vs 27.8 us, 3840 33.3
 #: vs 47.1, 36864 302 vs 383 -- it wins at every row count, so no threshold beyond its tile.
-MIN_ROWS_SM90 = 128
+MIN_ROWS_SM90 = 64
 
 
 def supported_sm90(x: torch.Tensor, w_ab: torch.Tensor) -> bool:
-    """bf16 or fp32 (TF32) on sm_90, M a multiple of 128 (>= MIN_ROWS_SM90), K a multiple of 64 / 32, H of 128."""
+    """bf16 or fp32 (TF32) on sm_90, M a multiple of 64 (>= MIN_ROWS_SM90; a last 64-row tile is ragged), K a multiple of 64 / 32, H of 128."""
     if x.shape[0] < MIN_ROWS_SM90:
         return False
     if not (x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and w_ab.dtype is x.dtype):
@@ -135,7 +135,7 @@ def supported_sm90(x: torch.Tensor, w_ab: torch.Tensor) -> bool:
     kq = 64 if x.dtype is torch.bfloat16 else 32
     return (
         torch.cuda.get_device_capability(idx) == (9, 0)
-        and x.shape[0] % 128 == 0
+        and x.shape[0] % 64 == 0
         and x.shape[1] % kq == 0
         and H % 128 == 0
         and w_ab.shape[1] == x.shape[1]
@@ -146,14 +146,16 @@ class GemmSwigluSm90:
     """``gemm_swiglu_sm90.cu``: one sm_90a GEMM, 128 x 256 tiles whose B rows are 128 of Wa then the same 128 of Wb, the
     SwiGLU in the epilogue. Takes W as ``[Wa; Wb]`` and packs it per tile once per weight tensor."""
 
-    def __init__(self, device_index: int):
+    def __init__(self, device_index: int, ragged: bool = False, native64: bool = False):
+        """``ragged``: the build for a row count that is a multiple of 64, not of 128 (``-DRAGGED_M=1``: a last tile of 64 rows loads zeros past M
+        and its store clips); the default build is the one the 128-multiples always used. ``native64``: ``gemm_swiglu_m64_sm90.cu``, 64-row tiles (``gemm_swiglu_m64``)."""
         from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
         ensure_cuda_home()
         k = Path(_dir).parent.parent
         self.ext = load_extension(
-            name="gemm_swiglu_sm90",
-            sources=[str(Path(_dir) / "gemm_swiglu_sm90.cu")],
+            name="gemm_swiglu_m64_sm90" if native64 else "gemm_swiglu_sm90" + ("_ragged" if ragged else ""),
+            sources=[str(Path(_dir) / ("gemm_swiglu_m64_sm90.cu" if native64 else "gemm_swiglu_sm90.cu"))],
             extra_cuda_cflags=[
                 *host_flags(),
                 "-O3",
@@ -163,6 +165,7 @@ class GemmSwigluSm90:
                 f"-I{k / 'transition' / 'cuda' / 'anthropic_v5'}",
                 f"-I{k / 'transition' / 'cuda' / 'wide' / 'kernels'}",
                 "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                *(["-DRAGGED_M=1"] if ragged else []),
             ],
             extra_cflags=["-std=c++17"],
             verbose=False,

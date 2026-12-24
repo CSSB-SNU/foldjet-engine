@@ -54,6 +54,8 @@ def prebuild(target, rows):
             yield sm80._ext
             yield sm80._ext_sm120
             yield sm80._ext_wgrad5_sm120  # the grouped weight-gradient GEMM of the atom training backward (wgrad5_sm120.cu)
+    elif target.arch == "sm86":  # RTX A5000 / A6000: not served (the SWA atom transformer has no sm_86 build)
+        pass
     else:
         from .sm100 import CUBINS, cubin, tf32_fwd
 

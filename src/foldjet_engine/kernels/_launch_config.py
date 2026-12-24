@@ -92,6 +92,13 @@ def _parse(key: str):
     return dtype, fields(shape), fields(flags[0] if flags else "")
 
 
+#: Bucket of an odd multiple of 64 tokens (a length, or the L x L rows of one pair plane) -> the bucket the same call had on the
+#: 128-token ladder. A table with no entry at the odd bucket serves such a call from that bucket, as it did before the odd rungs
+#: existed: the kernels' own defaults are no substitute (some need more shared memory than an RTX 5090 has). 64 x 64 rows are not
+#: listed: 4096 is a rung of the atom ladder too.
+_ODD64_FALLBACK = {64: 128, **{n: n - 64 for n in range(192, 768, 128)}, **{n * n: (n - 64) ** 2 for n in range(192, 768, 128)}}
+
+
 def _cfg(c: dict) -> triton.Config:
     kwargs = c["kwargs"] if "kwargs" in c else {k: v for k, v in c.items() if k not in (*_META, "ms")}
     return triton.Config(dict(kwargs), **{k: c[k] for k in _META if c.get(k) is not None})
@@ -138,17 +145,35 @@ class Configured:
         jit = fn
         while not hasattr(jit, "module"):
             jit = jit.fn
-        self.family, self._index = jit.module.split(".")[2], {}
+        self.family, self._index, self._odd64 = jit.module.split(".")[2], {}, {}
 
     def _entries(self, gpu):
         if gpu not in self._index:
-            idx = self._index[gpu] = {}
+            idx, odd = {}, {}
             for key, cfgs in table(self.family, gpu).get(self.op, {}).items():
                 dtype, shape, flags = _parse(key)
                 shape = dict(shape)
                 base = next((shape.pop(n) for n in BASE_NAMES if n in shape), None)
-                idx[(dtype, None if base is None else pack(base, **shape), flags)] = [_cfg(c) for c in cfgs]
+                idx[(dtype, None if base is None else pack(base, **shape), flags)] = entry = [_cfg(c) for c in cfgs]
+                for rung, legacy in _ODD64_FALLBACK.items():
+                    if legacy == base:
+                        odd[(dtype, pack(rung, **shape), flags)] = (rung, entry)
+            self._index[gpu], self._odd64[gpu] = idx, odd
         return self._index[gpu]
+
+    def _lookup(self, gpu, key, every, tensors):
+        """The stored configs of ``key``. On a miss at the bucket of an odd multiple of 64, those of its 128-token-ladder bucket, and only
+        for a call that is exactly that size (the rung among its integer arguments or tensor extents): a call of 128-token lengths whose
+        row count merely floors to an odd rung stays a miss."""
+        cands = self._entries(gpu).get(key)
+        if cands is not None:
+            return cands
+        hit = self._odd64[gpu].get(key)
+        if hit is None:
+            return []
+        rung, cands = hit
+        exact = any(k != "shape_key" and type(v) is int and v == rung for k, v in every.items()) or any(rung in t.shape for t in tensors)
+        return cands if exact else []
 
     @property
     def configs(self):
@@ -189,7 +214,7 @@ class Configured:
             chosen = PRETUNE[0].configured(self, gpu, key, named, kwargs, every, launch, time_one)
             if chosen is not None:
                 return launch(chosen)
-        cands = self._entries(gpu).get(key, [])
+        cands = self._lookup(gpu, key, every, tensors)
         if cands and self.prune:
             try:
                 cands = list(self.prune(cands, named, **kwargs))

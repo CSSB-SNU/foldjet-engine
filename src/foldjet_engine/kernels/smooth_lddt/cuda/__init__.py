@@ -8,5 +8,5 @@ def prebuild(target, rows):
 
     from .sm100 import cubin
 
-    if rows:
+    if rows and target.arch != "sm86":  # (no sm_86 build: its shared-memory launch is refused there)
         yield ft.partial(cubin, {"sm80": "sm_80", "sm90": "sm_90a", "sm120": "sm_120a"}.get(target.arch, "sm_100a"))

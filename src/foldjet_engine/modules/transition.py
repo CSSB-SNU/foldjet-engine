@@ -20,6 +20,7 @@ from foldjet_engine.modules.norm import (
     a100,
     b200,
     h100_unsupported,
+    sm86,
     sm120,
     triton_unsupported,
 )
@@ -69,12 +70,14 @@ class Transition(BackendModule, MasterWeights):
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 3,
         "anthropic:a100_sm80": 4,  # the pair_c256_n4 exclusion is capability 9.0 only (A100: the provider cell serves)
-        "cuda:h100_sm90": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); fp32-master inference at D 128 / 256 reads the cast weight forms the warm-up made
+        "cuda:h100_sm90": 11,  # inference: D 256 forward on 96-row tiles and the hidden-split D 512 fp32 expand where 128-row blocks leave a part-filled last wave (192^2 rows)
         "cuda:a100_sm80": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); bf16 wide-chain training: bf16 d_xn GEMM into a bf16-reading ln_bwd on the high-priority stream
         "triton:a100_sm80": 2,
         "cuda:5090_sm120": 12,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); cuda:a100_sm80 9's backward streams; folded-LayerNorm inference tile choice by rows
         "cuda:b200_sm100": 67,  # fp32 with TF32 off runs on the IEEE fp32 CUDA chain (kernels/ieee_f32)
         "triton:b200_sm100": 22,
+        "cuda:a5000_sm86": 4,  # as 3; fp32 training at few rows (token-single, up to 4096 rows, rows a multiple of 32): the forward saves a / b and h, the backward skips the a / b recompute and the transposing copies (as a6000_sm86 6); as 2; no stats side stream; the LayerNorm folded into the dual GEMM from D 256 (late-fold kernel, transition_dual_sm86.cu: row and column terms loaded after the mainloop)
+        "cuda:a6000_sm86": 6,  # as 5; fp32 training at few rows (token-single, up to 4096 rows, rows a multiple of 32): the forward saves a / b (fp32) and h, the dh GEMM is the only GEMM of the gate backward, the weight-gradient GEMMs read the saves without transposing copies (bit-identical outputs; D 768 / n 2 L384 0.2775 -> 0.220 ms, Triton 0.252); as 4 (the saved-activation backward on one stream from 262144 rows); as 3; no stats side stream; late-fold dual GEMM from D 256 on every call above 1024 rows (D 256 / n 2 bf16 eval at L 384 and above within 2 % of Triton)
     }
 
     #: A numerically dead instance of a checkpoint (set by a model's checkpoint loader): inference returns the residual input.
@@ -358,7 +361,7 @@ class Transition(BackendModule, MasterWeights):
         return None
 
     def _supports_cuda(self, x: torch.Tensor) -> str | None:
-        if a100(x) or sm120(x):  # A100 / RTX 5090: the sm_80 sources (built for sm_120a on the 5090)
+        if a100(x) or sm120(x) or sm86(x):  # A100 / RTX 5090 / RTX A5000, A6000: the sm_80 sources (built for sm_120a on the 5090, for sm_86 on the A5000 / A6000)
             return self._supports_cuda_sm80(x)
         if b200(x):
             return self._supports_cuda_sm100(x)
@@ -389,7 +392,7 @@ class Transition(BackendModule, MasterWeights):
     def _forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return x
-        if a100(x) or sm120(x):
+        if a100(x) or sm120(x) or sm86(x):
             from foldjet_engine.kernels.transition.cuda import transition_sm80
 
             out = transition_sm80(
@@ -469,7 +472,7 @@ class Transition(BackendModule, MasterWeights):
         if not fused_wide_sm80.supported(x, wa, ws):
             return (
                 f"d_hidden {self.d_hidden}, hidden {wa.shape[0]}: no sm_80 build takes it (D in {fused_wide_sm80.WIDTHS}, hidden a "
-                "multiple of 64)"
+                f"multiple of 64; on the A100 also D in {fused_wide_sm80.XWIDTHS})"
             )
         if fused_wide_sm80.route(x, wa, ws) is None:
             return "the sm_80 Transition extension failed to build"

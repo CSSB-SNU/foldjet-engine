@@ -1817,6 +1817,10 @@ __global__ __launch_bounds__(DG_THREADS) void opm_dgrad_kernel(
   }
 #endif
 }
+#if !defined(MINIWORLD_OPM_FP8)
+#include "opm_dgrad_st2.cuh"
+#include "opm_dgrad_tma.cuh"
+#endif
 }  // namespace
 
 
@@ -1863,7 +1867,10 @@ constexpr int PB_PW = 2 * CH * CM_MSA + 2 * CH;
 constexpr int PB_RED = CM_MSA + 12;      // padded stride of the cross-warpgroup reduction buffer: 72 columns, 8 rows per bank cycle
 
 // d_msa 256: one block per SM (the dW accumulator is 132 registers, the shared tiles 145 KiB)
-template <int PB_SBT>
+// PB_BAL: a persistent grid of one CTA per SM over the (4-token tile, 32-row s block) units, unit u = blockIdx.x + k gridDim.x (tile fastest, so
+// the CTAs in flight read neighbouring tokens of the same rows). dW sums over all rows, so a CTA keeps one accumulator across units of different
+// tiles. The fixed grid gives the SMs equal unit counts at every multiple of 64; a grid of (N / 4, S / 256) CTAs runs whole waves of 8 units.
+template <int PB_SBT, bool PB_BAL = false>
 __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 : 1)) void opm_prologue_bwd_kernel(   // asking for four
                                           // instead spills 48 more bytes per thread and loses:
                                           // 0.143 -> 0.165 ms   // three blocks per SM (asking
@@ -1905,7 +1912,12 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
 
   const int tid = threadIdx.x, lane = tid & 31;
   const int wgi = tid >> 7, wl = (tid >> 5) & 3;       // warpgroup, and the warp inside it
-  const int i0 = blockIdx.x * PB_BI;
+  const int n_it = N / PB_BI;
+  const int n_units = PB_BAL ? n_it * (S / PB_BS) : 0;
+  const int n_loc = PB_BAL ? (n_units - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : PB_SBT;
+  // the token tile and the s block of this CTA's k-th step
+  auto unit_i0 = [&](int k) { return (PB_BAL ? (int)(blockIdx.x + k * gridDim.x) % n_it : (int)blockIdx.x) * PB_BI; };
+  auto unit_sb = [&](int k) { return PB_BAL ? (int)(blockIdx.x + k * gridDim.x) / n_it : (int)blockIdx.y * PB_SBT + k; };
 
   // The projection weight is constant for the whole kernel, so it is staged ONCE, not once per s
   // block: eight passes were re-reading the same 8 KiB from global and re-writing it to shared.
@@ -1943,17 +1955,17 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
   // instructions (64-bit multiplies and two divisions per slot, eight s blocks, two slots each).
   static_assert(PB_ROWS * CH / 8 == 2 * PB_THREADS, "two 16-byte slots per thread");
   const int st_r = tid >> 2, st_c0 = (tid & 3) * 8;                  // rows st_r and st_r + 64
-  const long st_g = (long)(st_r / PB_BI) * N * CH + (long)(i0 + (st_r & (PB_BI - 1))) * CH + st_c0;
+  const long st_g = (long)(st_r / PB_BI) * N * CH + (long)(st_r & (PB_BI - 1)) * CH + st_c0;   // of token tile 0
   constexpr long ST_G1 = (long)(PB_THREADS / 4 / PB_BI);             // 16 s rows further, in units of N*CH
   const int st_sa = wg::off(0, st_r, st_c0 >> 3), st_sb = wg::off(0, st_r, (CH + st_c0) >> 3);
   constexpr int ST_S1 = (PB_THREADS / 4) * 64;                       // row st_r + 64: same swizzle phase
   static_assert(((PB_THREADS / 4) & 7) == 0, "the second slot must share the first one's swizzle");
   static_assert(PB_BI == 4, "one 8-byte mask copy per s row");
   auto stage = [&](int sb, int buf) {
-    const int t0 = (blockIdx.y * PB_SBT + sb) * PB_BS;
+    const int t0 = unit_sb(sb) * PB_BS, i0 = unit_i0(sb);
     if (tid < PB_BS) __pipeline_memcpy_async(&smk[buf][tid * PB_BI], MASK + (long)(t0 + tid) * N + i0, 8);
     __nv_bfloat16* dst = sdab + buf * (PB_ROWS * PB_DAB);
-    const long g0 = (long)t0 * N * CH + st_g, g1 = g0 + ST_G1 * N * CH;
+    const long g0 = (long)t0 * N * CH + st_g + i0 * CH, g1 = g0 + ST_G1 * N * CH;
     __pipeline_memcpy_async(dst + st_sa, DA + g0, 16);
     __pipeline_memcpy_async(dst + st_sb, DB + g0, 16);
     __pipeline_memcpy_async(dst + st_sa + ST_S1, DA + g1, 16);
@@ -1962,8 +1974,8 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
   };
   stage(0, 0);
 
-  for (int sbk = 0; sbk < PB_SBT; ++sbk) {
-  const int s0 = (blockIdx.y * PB_SBT + sbk) * PB_BS;
+  for (int sbk = 0; sbk < n_loc; ++sbk) {
+  const int s0 = unit_sb(sbk) * PB_BS, i0 = unit_i0(sbk);
   const int buf = sbk & 1;
   __nv_bfloat16* sdb_ = sdab + buf * (PB_ROWS * PB_DAB);
   const __nv_bfloat16* mk_ = smk[buf];
@@ -1971,7 +1983,7 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
   // also separates the previous pass's dW GEMM from the prefetch below, which refills the buffer it
   // was reading two iterations ago
   __syncthreads();
-  if (sbk + 1 < PB_SBT) stage(sbk + 1, buf ^ 1);
+  if (sbk + 1 < n_loc) stage(sbk + 1, buf ^ 1);
 
   // dy = [da db] . [Wa; Wb] as ONE m128 x n64 x k64 GEMM -- the stacked tile makes the two
   // projections a single contraction.  It runs in two halves of n so the accumulator stays at
@@ -2409,14 +2421,25 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
   auto opts = m.options();
   auto dm = torch::empty({1, S, N, (long)CM_MSA}, opts);
   dim3 grid(N / PB_BI, S / (PB_BS * (sb8 ? PB_SB : PB_SB / 2)));
+  // d_msa 256 (one CTA per SM): the persistent balanced grid, at every length
+  if constexpr (CM_MSA == 256) {
+    int dev = 0, sms = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    grid = dim3((unsigned)std::min<long>(sms, (N / PB_BI) * (S / PB_BS)), 1);
+  }
   TORCH_CHECK(bwp.numel() == CM_MSA * 2 * CH, "bwp: [CM, 2*CH] = (gamma*Wa)^T | (gamma*Wb)^T");
   // one extra KiB so the wgmma operand tiles can start on a 1 KiB boundary
   const int pb_smem = 1024 + (2 * PB_ROWS * PB_DAB + CM_MSA * PB_DAB + (CM_MSA / 64 + 1) * PB_ROWS * 64) * 2;   // sdab x2, sw, sdy (= sy), mask block
   static bool pb_attr = false;
   if (!pb_attr) {
     // d_msa 256 needs 146 KiB (four xh blocks); the narrower builds keep their 128 KiB carve-out
-    cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem > 128 * 1024 ? pb_smem : 128 * 1024);
-    cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem > 128 * 1024 ? pb_smem : 128 * 1024);
+    if constexpr (CM_MSA == 256) {
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
+    } else {
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+    }
     pb_attr = true;
   }
   auto fopts = opts.dtype(torch::kFloat32);
@@ -2436,7 +2459,11 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
       reinterpret_cast<__nv_bfloat16*>(dm.data_ptr<at::BFloat16>()),
       pbase, pbase + W, (int)N, (int)S);
   };
-  if (sb8) pb_launch(opm_prologue_bwd_kernel<PB_SB>); else pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
+  if constexpr (CM_MSA == 256) {
+    pb_launch(opm_prologue_bwd_kernel<PB_SB, true>);
+  } else {
+    if (sb8) pb_launch(opm_prologue_bwd_kernel<PB_SB>); else pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto red = reduce_partials(part);
   if (native_finish) {
@@ -2491,10 +2518,16 @@ PFN_cuTensorMapEncodeTiled_v12000 tma_encode() {
 }
 }  // namespace
 
-std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch::Tensor bw, int64_t ni, int64_t nj, int64_t after) {
+std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch::Tensor bw, int64_t ni, int64_t nj, int64_t after, int64_t variant) {
   TORCH_CHECK(dz.is_cuda() && dz.scalar_type() == torch::kBFloat16 && dz.is_contiguous(), "dz: contiguous cuda bf16");
   TORCH_CHECK(norm.scalar_type() == torch::kFloat32 && norm.is_contiguous(), "norm: contiguous fp32");
   TORCH_CHECK(bw.numel() == CZ * NCH, "bw: Wo transposed, [NCH, CZ]");
+#if defined(MINIWORLD_OPM_FP8)
+  if (variant < 0) variant = 0;
+  TORCH_CHECK(variant == 0, "the cp.async-staged dgrad is the bf16 build's");
+#else
+  if (variant < 0) variant = KZ == 384 || KZ == 512 ? 2 : 1;  // TMA chunk loop where it is written, else the staged kernel: the same bits
+#endif
   TORCH_CHECK(ni % DG_BI == 0 && nj % DG_BJ == 0, "the kernel tiles ", DG_BI, "x", DG_BJ, " tokens");
   auto dO = torch::empty({ni * CH, nj * CH}, dz.options());
   auto dzp = torch::empty({ni, nj, (long)CZ}, dz.options());
@@ -2503,6 +2536,9 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
   static bool attr = false;                      // 256-wide chunks push past the 48 KiB static limit
   if (!attr) {
     cudaFuncSetAttribute(DG_K(false), cudaFuncAttributeMaxDynamicSharedMemorySize, 227 * 1024);
+#if !defined(MINIWORLD_OPM_FP8)
+    cudaFuncSetAttribute(opm_dgrad_st2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 227 * 1024);
+#endif
     attr = true;
   }
   // dO is [ni*CH, nj*CH]; TMA sees it as the 4-D tensor it really is, innermost first:
@@ -2523,6 +2559,35 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
     TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", (int)r);
   }
   dim3 grid(nj / DG_BJ, ni / DG_BI);
+#if !defined(MINIWORLD_OPM_FP8)
+  if (variant == 2) {
+    TORCH_CHECK(KZ == 384 || KZ == 512, "the TMA chunk loop is written for d_pair 384 / 512");
+    TORCH_CHECK(bw.is_contiguous(), "bw: contiguous");
+    alignas(64) CUtensorMap w_map{};
+    uint64_t gdim[2] = {(uint64_t)CZ, (uint64_t)NCH};
+    uint64_t gstride[1] = {(uint64_t)CZ * 2};
+    uint32_t bdim[2] = {64, (uint32_t)CHUNK};
+    uint32_t estride[2] = {1, 1};
+    CUresult r = tma_encode()(&w_map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, bw.data_ptr(), gdim, gstride, bdim, estride,
+                              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                              CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled (Wo^T) failed: ", (int)r);
+    cudaFuncSetAttribute(opm_dgrad_tma_kernel<KZ>, cudaFuncAttributeMaxDynamicSharedMemorySize, 227 * 1024);
+    opm_dgrad_tma_kernel<KZ><<<grid, DG_THREADS, dg_tma_smem(KZ), at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()), dbo_part.data_ptr<float>(), (int)ni, (int)nj, (int)after, dO_map, w_map);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {dO, dzp, reduce_partials(dbo_part)};
+  }
+  if (variant == 1) {
+    opm_dgrad_st2_kernel<<<grid, DG_THREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16*>(bw.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()), dbo_part.data_ptr<float>(), (int)ni, (int)nj, M, (int)after, dO_map);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {dO, dzp, reduce_partials(dbo_part)};
+  }
+#endif
   DG_K(false)<<<grid, DG_THREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
       reinterpret_cast<const __nv_bfloat16*>(bw.data_ptr<at::BFloat16>()),
@@ -3336,16 +3401,17 @@ __global__ __launch_bounds__(384, 1) void opm_fused_kernel(
     }
   }
 }
+#include "opm_fused_t64.cuh"
 }  // namespace opm_fused
 
 torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor bits, torch::Tensor wperm, torch::Tensor bias,
-                              c10::optional<torch::Tensor> residual, int64_t after, double dmin = 1.0, double doff = 0.0) {
+                              c10::optional<torch::Tensor> residual, int64_t after, double dmin = 1.0, double doff = 0.0, int64_t route = 0) {   // route 1: the native 64-granular kernel (opm_fused_t64.cuh)
   using namespace opm_fused;
   TORCH_CHECK(CZ == 128 && CM_MSA == 64, "the fused kernel is written for the MiniWorld widths (c_z 128)");
   TORCH_CHECK(a2.is_cuda() && a2.scalar_type() == torch::kBFloat16 && a2.is_contiguous() && a2.dim() == 2 && bt.sizes() == a2.sizes() && bt.is_contiguous(),
               "a2 / bt: contiguous bf16 [N * 32, S]");
   const long rows = a2.size(0), S = a2.size(1), N = rows / CH;
-  TORCH_CHECK(rows % CH == 0 && N % 16 == 0 && S % BK == 0 && S >= BK, "fused OPM: N % 16, S % 64");
+  TORCH_CHECK(rows % CH == 0 && (route >= 1 ? N % 8 == 0 : N % 16 == 0) && S % BK == 0 && S >= BK, "fused OPM: N % 16 (route 1: N % 8), S % 64");
   TORCH_CHECK(bits.scalar_type() == torch::kInt32 && bits.is_contiguous() && bits.dim() == 2 && bits.size(0) == N && bits.size(1) % 4 == 0, "bits: int32 [N, S / 32]");
   TORCH_CHECK(wperm.scalar_type() == torch::kBFloat16 && wperm.is_contiguous() && wperm.numel() == 128 * 1024, "wperm: bf16 [128, 1024] (k-permuted)");
   TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.numel() == 128, "bias: fp32 [128]");
@@ -3362,7 +3428,7 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
   alignas(64) CUtensorMap amap{}, bmap{}, wmap{};
   {   // A2 as [i][c][s]: a box of BK k x 8 c x 16 i is the 128 rows (i, c) of one pass
     uint64_t dims[3] = {(uint64_t)S, 32, (uint64_t)N}, strides[2] = {(uint64_t)S * 2, (uint64_t)S * 64};
-    uint32_t box[3] = {(uint32_t)BK, 8, 16};
+    uint32_t box[3] = {(uint32_t)BK, route >= 1 ? 16u : 8u, route >= 1 ? 8u : 16u};   // route 1: 16 c x 8 i
     enc(&amap, a2.data_ptr(), 3, dims, strides, box, kswz);
   }
   {
@@ -3375,14 +3441,52 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
     uint32_t box[2] = {(uint32_t)WK, 128};
     enc(&wmap, wperm.data_ptr(), 2, dims, strides, box, CU_TENSOR_MAP_SWIZZLE_128B);
   }
-  static bool attr = false;
+  alignas(64) CUtensorMap bmaph{}, wmaph{};   // the halves a cluster's two CTAs multicast to each other (route 3 / 4)
+  {
+    uint64_t dims[2] = {(uint64_t)S, (uint64_t)rows}, strides[1] = {(uint64_t)S * 2};
+    uint32_t box[2] = {(uint32_t)BK, (uint32_t)(BN / 2)};
+    enc(&bmaph, bt.data_ptr(), 2, dims, strides, box, kswz);
+    uint64_t wdims[2] = {1024, 128}, wstrides[1] = {2048};
+    uint32_t wbox[2] = {(uint32_t)WK, 64};
+    enc(&wmaph, wperm.data_ptr(), 2, wdims, wstrides, wbox, CU_TENSOR_MAP_SWIZZLE_128B);
+  }
+  static bool attr = false, attr64 = false;
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM)); attr = true; }
+  constexpr int SMEM_A = 5 * STAGE_BYTES + OP_BYTES + 2 * W_BYTES + 2048 + 1024, SMEM_B = 4 * STAGE_BYTES + OP_BYTES + 4 * W_BYTES + 2048 + 1024;
+  static_assert(SMEM_A <= 227 * 1024 && SMEM_B <= 227 * 1024, "t64 shared memory");
+  if (!attr64) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<5, 2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_A));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<4, 4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<4, 4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(opm_fused_t64_kernel<5, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_A));
+    attr64 = true;
+  }
   const int sms = mw::sm_count();
-  const int ntiles = (int)(N / 16) * (int)(N / 8);
-  opm_fused_kernel<<<std::min(sms, ntiles), 384, SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      amap, bmap, wmap, reinterpret_cast<const unsigned*>(bits.data_ptr<int>()), (int)bits.size(1), bias.data_ptr<float>(),
-      residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr,
-      reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>()), (int)N, (int)(S / BK), (int)after, (float)dmin, (float)doff);
+  const bool cl = route >= 3;
+  TORCH_CHECK(!cl || N % 16 == 0, "fused OPM route 3 / 4: N % 16");
+  const int ntiles = route >= 1 && !cl ? (int)(N / 8) * (int)(N / 8) : (int)(N / 16) * (int)(N / 8);   // clusters: pairs of 8 i tiles
+  const bool bigring = route == 1 || route == 4;
+  const int smem = route >= 1 ? (bigring ? SMEM_A : SMEM_B) : SMEM;
+  const int grid = cl ? 2 * std::min(sms / 2, ntiles) : std::min(sms, ntiles);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const unsigned* bitp = reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+  const __nv_bfloat16* resp = residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr;
+  __nv_bfloat16* zp = reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>());
+  if (route == 0) {
+    opm_fused_kernel<<<grid, 384, smem, stream>>>(amap, bmap, wmap, bitp, (int)bits.size(1), bias.data_ptr<float>(), resp, zp, (int)N,
+                                                  (int)(S / BK), (int)after, (float)dmin, (float)doff);
+  } else {
+    auto kern = route == 1 ? opm_fused_t64_kernel<5, 2, 1> : route == 2 ? opm_fused_t64_kernel<4, 4, 1>
+              : route == 3 ? opm_fused_t64_kernel<4, 4, 2> : opm_fused_t64_kernel<5, 2, 2>;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(grid); cfg.blockDim = dim3(384); cfg.dynamicSmemBytes = smem; cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = cl ? 2 : 1; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kern, amap, bmap, wmap, bmaph, wmaph, bitp, (int)bits.size(1), bias.data_ptr<float>(), resp, zp, (int)N,
+                                      (int)(S / BK), (int)after, (float)dmin, (float)doff));
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return z;
 }
@@ -3392,7 +3496,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("opm_epilogue", &opm_epilogue, "fused OPM epilogue (div-norm + proj_out + bias + optional residual)",
         py::arg("O"), py::arg("norm"), py::arg("bf"), py::arg("bias"), py::arg("ni"), py::arg("nj"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("out") = py::none(), py::arg("dmin") = 1.0, py::arg("doff") = 0.0, py::arg("i0") = 0);
   m.def("opm_dgrad", &opm_dgrad, "fused OPM dO: (dz @ Wo) / n straight into the grouped layout",
-        py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("ni"), py::arg("nj"), py::arg("after") = 0);
+        py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("ni"), py::arg("nj"), py::arg("after") = 0, py::arg("variant") = -1);
   m.def("opm_dwo", &opm_dwo, "dWo straight off the grouped outer product, no permute");
   m.def("opm_prologue_bwd", &opm_prologue_bwd, "fused OPM prologue backward: mask, both projections and the LayerNorm in one pass",
         py::arg("dA"),py::arg("dB"),py::arg("m"),py::arg("stats"),py::arg("mask"),py::arg("gamma"),py::arg("beta"),
@@ -3418,6 +3522,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("opm_native_prologue",&opm_native_prologue,py::arg("m"),py::arg("mask"),py::arg("p"),py::arg("eps"),py::arg("save_stats"),py::arg("with_norm")=true,py::arg("dmin")=1.0,py::arg("doff")=0.0);
   m.def("opm_native_prologue_tma",&opm_native_prologue_tma,py::arg("m"),py::arg("mask"),py::arg("p"),py::arg("eps"),py::arg("save_stats"),py::arg("with_norm")=true,py::arg("dmin")=1.0,py::arg("doff")=0.0);
 #if defined(MINIWORLD_OPM_FUSED)
-  m.def("opm_fused_infer", &opm_fused_infer, "fused outer product + projection (inference)", py::arg("a2"), py::arg("bt"), py::arg("bits"), py::arg("wperm"), py::arg("bias"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("dmin") = 1.0, py::arg("doff") = 0.0);
+  m.def("opm_fused_infer", &opm_fused_infer, "fused outer product + projection (inference)", py::arg("a2"), py::arg("bt"), py::arg("bits"), py::arg("wperm"), py::arg("bias"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("dmin") = 1.0, py::arg("doff") = 0.0, py::arg("route") = 0);
 #endif
 }

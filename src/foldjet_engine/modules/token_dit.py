@@ -411,14 +411,15 @@ def _native_reason(single: torch.Tensor) -> str | None:
 
 
 def _a100(single: torch.Tensor) -> bool:
-    """A CUDA tensor on an A100 (sm_80) or an RTX 5090 (sm_120a builds of the same sources, ``kernels/_sm120.py``): the cards of the
+    """A CUDA tensor on an A100 (sm_80), an RTX A5000 / A6000 (sm_86) or an RTX 5090 (sm_120a builds of the same sources, ``kernels/_sm120.py``): the cards of the
     ``"cuda"`` backend's sm_80 paths (``kernels/integrations/*_sm80.py``)."""
-    return single.is_cuda and _devcap(single.device) in ((8, 0), (12, 0))
+    return single.is_cuda and _devcap(single.device) in ((8, 0), (8, 6), (12, 0))
 
 
 def _card(single: torch.Tensor) -> str:
     """The card the sm_80 paths run on, for refusal reasons."""
-    return "RTX 5090 (sm_120a build of the sm_80 path)" if _devcap(single.device) == (12, 0) else "A100"
+    cap = _devcap(single.device)
+    return "RTX 5090 (sm_120a build of the sm_80 path)" if cap == (12, 0) else "RTX A5000 / A6000 (sm_86 build of the sm_80 path)" if cap == (8, 6) else "A100"
 
 
 def _a100_dtype(
@@ -484,10 +485,12 @@ class TokenDiTProtenix(BackendModule):
     backend_versions: ClassVar[dict[str, int]] = {
         "anthropic": 2,
         "cuda:a100_sm80": 10,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; A100 only (sm_80 capability gate): the hoisted token pair bias, the shared conditioning's packed GEMMs, one stack of them per sampler step (token_cond_sm80: every block's tables in two GEMMs)
-        "cuda:5090_sm120": 5,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); the token pair bias hoisted per (pair, weights, mask) at inference
+        "cuda:a5000_sm86": 1,  # RTX A5000 / A6000 inference graphs read the weight packs of the eager warm-up (no repacking kernels in a replay)
+        "cuda:a6000_sm86": 1,
+        "cuda:5090_sm120": 7,  # fp32 inference unpadded at the odd multiples of 64 too
         "triton:a100_sm80": 2,
         "triton:h100_sm90": 2,
-        "cuda:h100_sm90": 7,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
+        "cuda:h100_sm90": 10,  # fp32 inference: v^T on the chain beside the pair pass at L >= 576; bf16: the 64-unit SwiGLU tiles read the pack's 128-unit rows; M 2880..4160: the squeeze on the 128-row TF32 tile (gemm_tf32_sk), the native expand's TF32-rounded h read as it is; native 64-row SwiGLU expand and squeeze GEMMs (gemm_swiglu_m64, gemm_tf32_m64), the H100 side-stream fork; the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
         "cuda:b200_sm100": 26,  # bf16 inference without the side-stream fork of the pair pass (FOLDJET_ENGINE_TOKEN_B200_BF16_FORK)
         "triton:b200_sm100": 2,
     }
@@ -562,7 +565,8 @@ class TokenDiTProtenix(BackendModule):
     # H100: no gradient -> kernels/integrations/token_dit (the fused inference block: hoisted pair bias, CUDA rows, cuBLAS, the sm_90a
     # gated attention core); a gradient -> kernels/integrations/token_dit_train (one autograd Function, forward + backward on CUDA rows,
     # cuBLAS and the sm_90a cores). Range = the two gates: bf16 / fp32, [A, 1, L, 768] (B > 1 trunk_seeds: bf16 inference only, one
-    # pair per trunk_seed, the key mask expanded over B), 16 heads x 48, cond 384 or 768, pair 128 / 256 / 512 (the fused blocks' row
+    # pair per trunk_seed, the key mask expanded over B), 16 heads x 48, cond 384 or 768, pair 128 / 256 / 512 (inference also cond 512 and
+    # pair 448: kernels/conditioned_transition/cuda/token_dit_wide.cu) (the fused blocks' row
     # kernels and weight packs are built per cond / pair width), transition n = 2, LayerNorm eps 1e-5,
     # a key mask shared by the samples; inference L a multiple of 128, training any L (padded to 128).
     def _apply(self, fn, *args, **kwargs):
@@ -604,7 +608,7 @@ class TokenDiTProtenix(BackendModule):
                 return "train", km
             return None, (
                 "training: outside the fused H100 training block's range (bf16 / fp32, [A, 1, L, d] with heads x head width "
-                "16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 or 768, pair 128 / 256 / 512, n = 2, key mask [1, L], eps 1e-5)"
+                "16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 / 512 / 768, pair 128 / 256 / 448 / 512, n = 2, key mask [1, L], eps 1e-5)"
             )
         if single.shape[1] > 1 and km is not None and km.stride(0) != 0:
             return None, "B > 1 trunk_seeds take one key mask expanded over B (stride 0)"
@@ -613,8 +617,8 @@ class TokenDiTProtenix(BackendModule):
         if token_dit.serves(view, single, cond, pair, compute_dtype, extra_pair_bias):
             return "infer", km
         return None, (
-            "inference: outside the fused H100 inference block's range (bf16 / fp32, [A, 1, L, d] with L a multiple of 128 and "
-            "heads x head width 16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 or 768, pair 128 / 256 / 512, n = 2, eps 1e-5)"
+            "inference: outside the fused H100 inference block's range (bf16 / fp32, [A, 1, L, d] with L a multiple of 64 and "
+            "heads x head width 16 x 48 / 24 x 32 / 12 x 64 (d 768) or 16 x 64 (d 1024), cond 384 / 512 / 768, pair 128 / 256 / 448 / 512, n = 2, eps 1e-5)"
         )
 
     def _supports_cuda(self, single, cond, pair, mask=None, *, compute_dtype=None, extra_pair_bias=None) -> str | None:
@@ -680,6 +684,14 @@ class TokenDiTProtenix(BackendModule):
         return "a100", None
 
     def _forward_a100(self, single, cond, pair, mask, extra_pair_bias=None):
+        if _devcap(single.device) == (8, 6) and not _wants_grad(self, single, cond, pair):
+            # RTX A5000 / A6000 inference: the weight packs (the concatenated projections, the casts) of the eager warm-up serve a capture, as the portable
+            # kernels' cached TF32 forms do: no repacking kernels in a replayed graph (``_capture.static_weights``: inference graphs only)
+            with _capture.static_weights():
+                return self._forward_a100_packs(single, cond, pair, mask, extra_pair_bias)
+        return self._forward_a100_packs(single, cond, pair, mask, extra_pair_bias)
+
+    def _forward_a100_packs(self, single, cond, pair, mask, extra_pair_bias=None):
         from foldjet_engine.kernels.integrations import augattn_sm80
         from foldjet_engine.kernels.integrations import conditioned_transition_sm80 as ct_sm80
 
@@ -795,7 +807,7 @@ class TokenDiTMiniWorld(TokenDiTProtenix):
     backend_versions: ClassVar[dict[str, int]] = {
         **TokenDiTProtenix.backend_versions,
         "cuda:a100_sm80": 11,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; as the base class (the hoisted token pair bias, the per-step conditioning stack)
-        "cuda:5090_sm120": 5,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); as the base class (the hoisted token pair bias)
+        "cuda:5090_sm120": 7,  # fp32 inference unpadded at the odd multiples of 64 too
     }
 
     backends = ("pytorch", "cuda", "triton")
@@ -810,9 +822,9 @@ class TokenDiTBoltz2(VariantTokenCuda, TokenDiTProtenix):
     # history: docs/version_history/modules.token_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         **TokenDiTProtenix.backend_versions,
-        "cuda:h100_sm90": 8,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
+        "cuda:h100_sm90": 9,  # fp32 inference as TokenDiTProtenix cuda:h100_sm90 8; the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
         "cuda:a100_sm80": 7,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; this block refuses extra_pair_bias on the sm_80 cards
-        "cuda:5090_sm120": 5,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); the hoisted token pair bias; the up-gate transition on the sm_80 transition kernels
+        "cuda:5090_sm120": 7,  # fp32 inference unpadded at the odd multiples of 64 too
     }
 
     backends = (
@@ -911,9 +923,9 @@ class TokenDiTRoseTTAFold3(VariantTokenCuda, TokenDiTProtenix):
     # history: docs/version_history/modules.token_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         **TokenDiTProtenix.backend_versions,
-        "cuda:h100_sm90": 8,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
+        "cuda:h100_sm90": 11,  # bf16 inference: the 64-unit SwiGLU tiles read the pack's 128-unit rows (no re-tiled weight copy); fp32 inference as TokenDiTProtenix cuda:h100_sm90 9 (the squeeze on the 128-row TF32 tile at M 2880..4160); the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
         "cuda:a100_sm80": 7,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; this block refuses extra_pair_bias on the sm_80 cards
-        "cuda:5090_sm120": 4,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); the hoisted token pair bias (as the base class)
+        "cuda:5090_sm120": 6,  # fp32 inference unpadded at the odd multiples of 64 too
     }
 
     backends = (
@@ -958,9 +970,9 @@ class TokenDiTChai1(MasterEntryCast, VariantTokenCuda, TokenDiTProtenix):
     # history: docs/version_history/modules.token_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         **TokenDiTProtenix.backend_versions,
-        "cuda:h100_sm90": 8,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
+        "cuda:h100_sm90": 11,  # bf16 inference: the 64-unit SwiGLU tiles read the pack's 128-unit rows (no re-tiled weight copy); fp32 inference as TokenDiTProtenix cuda:h100_sm90 9 (the squeeze on the 128-row TF32 tile at M 2880..4160); the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
         "cuda:a100_sm80": 9,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; the identity AdaLN and the transition with it on the sm_80 row kernels, forward and backward
-        "cuda:5090_sm120": 6,  # the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources); the hoisted token pair bias (as the base class)
+        "cuda:5090_sm120": 8,  # fp32 inference unpadded at the odd multiples of 64 too
         "cuda:b200_sm100": 26,  # as the base class (the bf16 fork off)
     }
 
@@ -1047,7 +1059,7 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 9,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles
         "cuda:h100_sm90": 11,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
-        "cuda:5090_sm120": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); the AdaLN / transition row passes' sigmoid as ex2 + rcp (the sm_80 sources)
+        "cuda:5090_sm120": 11,  # bf16 inference at the odd multiples of 64 tokens (64-query core, measured GEMM tiles at 5 samples)
         "triton:5090_sm120": 2,
         "cuda:b200_sm100": 4,
     }
@@ -1166,7 +1178,7 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
                 return None, f"inference: {why_long}"
         return None, (
             "inference: outside the fused H100 bias-only inference block's range (bf16 / fp32 weights without autocast, "
-            "[A, 1, L, 768] (B > 1 folds: [A, B, L, 768], pair / bias / mask per fold or shared) with L a multiple of 128, heads x head width 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond 384 or 768, "
+            "[A, 1, L, 768] (B > 1 folds: [A, B, L, 768], pair / bias / mask per fold or shared) with L a multiple of 64, heads x head width 16 x 48 / 24 x 32 / 12 x 64 / 16 x 64, cond 384 or 768, "
             "pair 128 / 256, n = 2, key mask [1, L], eps 1e-5)"
         )
 

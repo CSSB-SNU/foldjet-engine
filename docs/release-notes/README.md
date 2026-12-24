@@ -6,6 +6,7 @@ Dates are the tag dates (`git log -1 v<version>`). Releases before 2.5.9 have no
 
 | version | date | headline (from the file) |
 |---|---|---|
+| [foldjet-engine 1.0.5](RELEASE_NOTES_1.0.5.md) | 2026-12-17 | new widths for OpenDDE-v2 / Mol-1 on H100 and A100, n=16 TriMul D512 OOM fix, H100 kernels now two wheels |
 | [foldjet-engine 1.0.4](RELEASE_NOTES_1.0.4.md) | 2026-12-16 | bug fix: weight-derived caches could serve a freed model's weights to another model in the same process; no kernel changes |
 | [foldjet-engine 1.0.3](RELEASE_NOTES_1.0.3.md) | 2026-12-13 | A100 inference speed (atom / token DiT sampler, triangle attention); ProteinMPNN / LigandMPNN Triton backends; RFD4-Proteina trunk |
 | [foldjet-engine 1.0.2](RELEASE_NOTES_1.0.2.md) | 2026-12-09 | licence / credit notices (ProteinMPNN and Triton MIT texts in every wheel), public exceptions, docs; no kernel changes |

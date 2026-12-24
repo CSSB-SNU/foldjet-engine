@@ -1,12 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+# Patches b200style/k3.cu (Apache-2.0; built on tmn_kernels.cuh, Anthropic, uplifting-biomolecular-modeling) into the build source;
+# modified 2026-12-14: ``narrow_last_block`` (widths that are not a multiple of the column block). See licenses/THIRD_PARTY_NOTICES.md.
 """Compile the inference-only K3 branch without saved activations or scale loads."""
 
 from . import _h100_runtime as T
 from . import h100_b200style as K
+from . import h100_b200style_balance as _BAL
 from . import h100_wide_inference as BI
 
 
+def narrow_last_block(body, d, bn):
+    """k3.cu at a width D that BN does not divide (the inference-only widths, ``K.INFER_WIDTHS``): NCB = ceil(D / BN) column blocks, the
+    last one BNL = D - (NCB - 1) BN wide (448 = 256 + 192, 320 = 192 + 128). The consumer's column-block loop is unrolled, so the last
+    block's wgmma is the n = BNL instruction on the first BNL / 2 accumulators (no runtime branch around a wgmma) and its gate fold /
+    epilogue stop at BNL columns. The producer loads the last block's weight chunks with the BN-row box: TMA zero-fills the rows past D
+    (the transaction byte count is the full box either way); the residual tile's 64-column boxes past D are zero-filled on load and
+    dropped on store by TMA, and the epilogue never writes them. Every column < D gets exactly the products of a divisible width."""
+    bnl = d - (d // bn) * bn
+    assert bnl in (64, 128, 192) and bnl < bn, (d, bn)
+
+    def sub(old, new, count=1):
+        nonlocal body
+        assert body.count(old) == count, (old, body.count(old))
+        body = body.replace(old, new)
+
+    # (k3.cu, the inference K3 and the standard saving K3; k3d384_tmasave.cu, the TMA-saving K3 of the training forward)
+    sub("constexpr int NCB = D / BN, KG = D / 64, KP = H / 64;", "constexpr int NCB = (D + BN - 1) / BN, KG = D / 64, KP = H / 64;\nconstexpr int BNL = D - (NCB - 1) * BN;")
+    first = "64" if "static_assert(D % BN == 0 && (BN == 64" in body else "128"
+    sub(f"static_assert(D % BN == 0 && (BN == {first}", f"static_assert(NCB >= 2 && (BNL == 64 || BNL == 128 || BNL == 192) && BNL < BN && (BN == {first}")
+    sub(
+        "TMN_DEVI void tma_store_2d(",
+        "template <int TA> TMN_DEVI void mma_cb(int cb, float (&d)[NACC], uint64_t a, uint64_t b, int acc) {\n"
+        + ("  if constexpr ((K3_DIAG & 2) != 0) return;\n" if "K3_DIAG" in body else "")
+        + "  if (cb != NCB - 1) { mma_n<TA>(d, a, b, acc); return; }\n"
+        "  if constexpr (BNL == 64) mw_mma64<TA>(*reinterpret_cast<float(*)[32]>(&d[0]), a, b, acc);\n"
+        "  else if constexpr (BNL == 128) mw_mma128<TA>(*reinterpret_cast<float(*)[64]>(&d[0]), a, b, acc);\n"
+        "  else mw_mma192<TA>(*reinterpret_cast<float(*)[96]>(&d[0]), a, b, acc);\n"
+        "}\n"
+        "TMN_DEVI void tma_store_2d(",
+    )
+    for ta in (0, 1):
+        old = f"mma_n<{ta}>(acc, "
+        assert body.count(old) >= 1
+        sub(old, f"mma_cb<{ta}>(cb, acc, ", body.count(old))
+    # the consumer's column-block loop (4-space indent; the producer's loops are deeper): unrolled, so cb is a constant in every block
+    loop = "    for (int cb = 0; cb < NCB; ++cb) {\n      const int xbi" if "      const int xbi" in body else "\n    for (int cb = 0; cb < NCB; ++cb) {\n"
+    sub(loop, loop.replace("    for (int cb", "#pragma unroll\n    for (int cb", 1))
+    sub(
+        "          const int c = cb * BN + 8 * g + q2;\n",
+        "          if (cb == NCB - 1 && 8 * g >= BNL) break;\n          const int c = cb * BN + 8 * g + q2;\n",
+    )
+    sub(
+        "        const int cc = 8 * g + q2, c = cb * BN + cc;\n",
+        "        if (cb == NCB - 1 && 8 * g >= BNL) break;\n        const int cc = 8 * g + q2, c = cb * BN + cc;\n",
+    )
+    return body
+
+
 @T.device_cache
-def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
+def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=(), bal=False, t64=False):
     """rowpad: the any-L one-sample form (k3.cu ROWPAD: 64-token chunks of one pair row, padded planes); xbuf: residual / output
     tiles per warpgroup (k3.cu XBUF)."""
     bn, stages = cfg[:2]
@@ -21,9 +73,17 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
         assert body.count(anchor) == 1, anchor
         body = body.replace(anchor, "if constexpr (false)")
     old = "mw_b200style_k3reorder" if d == 512 else "mw_b200style_k3"
-    name = "mw_b200style_k3_static"
+    name = "mw_b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "")
     assert old in body
     body = body.replace(old, name)
+    if d % bn:
+        body = narrow_last_block(body, d, bn)
+    if t64:
+        assert not rowpad and not bal
+        body = patch_t64(body)
+    if bal:
+        assert not rowpad and not any("K3_XSPF=1" in e for e in extra)
+        body = _BAL.patch_k3(body)
     flags = [
         "-std=c++17",
         "-O3",
@@ -45,9 +105,10 @@ def output_kernel(d, h, cfg, rowpad=False, xbuf=1, extra=()):
         *([f"-DXBUF={xbuf}"] if xbuf != 1 else []),
         *extra,  # measurement builds only (e.g. -DK3_DIAG=1)
     ]
-    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k3_static").kernel(name)
+    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k3_static" + ("_bal" if bal else "") + ("_t64" if t64 else "")).kernel(name)
+    mt = 64 if t64 else 128
     if wstages:  # operand ring + weight ring + residual tiles + LN vectors / partials + barriers (k3.cu shared layout)
-        smem = stages * 128 * 128 + wstages * bn * 128 + xbuf * 2 * 64 * bn * 2 + 16 * d + 4096 + 3 * 512 + 16 * (stages + xbuf + wstages)
+        smem = stages * mt * 128 + wstages * bn * 128 + xbuf * 2 * 64 * bn * 2 + 16 * d + 4096 + 3 * 512 + 16 * (stages + xbuf + wstages)
     # resident weights (k3.cu K3_WRES, one column block): the operand ring holds 16 KB chunks only
     elif any("K3_WRES=1" in e for e in extra):
         smem = stages * 128 * 128 + (d // 64 + h // 64) * bn * 128 + xbuf * 2 * 64 * bn * 2 + 16 * d + 4096 + 3 * 512 + 16 * (stages + xbuf + 1)
@@ -87,3 +148,21 @@ def pipelined_kernel(d, h, cfg, save=False, extra=()):
     smem = BI._k3_smem(d, bn, stages)   # the k3.cu layout: ring, x / y tiles, fold vectors, LN partials, barriers
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
+
+
+def patch_t64(body):
+    """The ROWPAD K3 with a 64-token tile: one 64-token chunk of one pair row per CTA step, one consumer warpgroup (256 threads), operand slots of
+    [64 tok x 64 k]. The per-token arithmetic and the order of every accumulation are the 128-token tile's (measurement route)."""
+
+    def sub(old, new, count=1):
+        nonlocal body
+        assert body.count(old) == count, (old, body.count(old))
+        body = body.replace(old, new)
+
+    sub("MT = 128;", "MT = 64;")
+    sub("__launch_bounds__(384, 1)", "__launch_bounds__(256, 1)")
+    sub("i += 384", "i += 256", 2)
+    sub("mbar_init(empty + s, 8)", "mbar_init(empty + s, 4)")
+    sub("mbar_init(wempty + s, 8)", "mbar_init(wempty + s, 4)")
+    sub("              tma_load_2d(a + 8192, &p.tri, full + s, tok0 + 64, k * 64);\n", "")
+    return body

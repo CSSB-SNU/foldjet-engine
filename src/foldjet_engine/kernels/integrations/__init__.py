@@ -42,6 +42,11 @@ def prebuild(target, _rows):
         yield from _msa_card.prebuild_sm120()
         yield from _prebuild_mpnn()
         return
+    if target.arch == "sm86":  # RTX A5000 / A6000: the sm_86 builds of the sm_80 OPM / PWA sources
+        from foldjet_engine.kernels import _msa_card
+
+        yield from _msa_card.prebuild_sm120(arch="sm86")
+        return
     if target.arch != "sm90":
         return
     ext = functools.partial(opm_train._ext, None, arch="sm90")
@@ -52,6 +57,16 @@ def prebuild(target, _rows):
 
     base = (opm_train.CM, opm_train.CZ)
     opm_f8 = False
+    # d_msa 192 / d_pair 448 (opm_x_h100, eval and train): the sm_90a build of the A100 extra-widths kernels
+    from foldjet_engine.kernels.outer_product_mean.cuda import sm80 as _opm80
+
+    if any(
+        r["dtype"] != "float32" and "groups" not in _kv(r["options"])
+        and _opm80.extra(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
+        for r in family_rows("outer_product_mean")
+    ):
+        yield _opm80.ext_x_sm90
+        yield _opm80.ext_x_wgmma  # the H100 wgmma + TMA d_pair 448 epilogue (L a multiple of 32)
     for r in family_rows("outer_product_mean"):
         d, o = _kv(r["dims"]), _kv(r["options"])
         cm, cz = int(d["d_msa"]), int(d["d_pair"])
@@ -110,11 +125,14 @@ def prebuild(target, _rows):
     from foldjet_engine.kernels.integrations import pwa_fp8
 
     natives, pair, value, f8 = set(), set(), set(), set()
+    pair_infer_448 = set()
     f8_train = False
     for r in family_rows("pair_weighted_averaging"):
         d = _kv(r["dims"])
         shape = (int(d["d_msa"]), int(d["d_pair"]), int(d["n_head"]), int(d["d_hidden"]))
         if shape == base or pwa_train.pair_only_wide(*shape):  # pair_only_wide: these MSA kernels + pwa_wide's pair kernels
+            if shape != base and r["mode"] == "eval" and shape[1] in pwa_wide.PAIR_CFG_INFER_448 and 448 in r["lengths"]:
+                pair_infer_448.add(shape[1])
             if shape != base:
                 pair.add(shape[1])
             if r["mode"] == "eval":
@@ -122,8 +140,13 @@ def prebuild(target, _rows):
                 f8.add((pwa_train.D, pwa_train.C))  # the opt-in FP8 route (docs/fp8.md, pwa_fp8.forward): ln_vt8 at the 8 x 32 width
             else:
                 natives.update(pwa_train._training_default_shape(s, n) for s in r["depths"] for n in r["lengths"])
+                # the backward and a call outside the native scope ask for ``_k()`` with the scope's value (False outside it): the plain
+                # builds of pair3 / dgv_bwd / pwa_glue3 (their native twins are the ones above)
+                natives.add(False)
                 f8_train = True  # the opt-in FP8 training route (docs/fp8_training.md, pwa_fp8_train: 8 x 32 widths, d_msa 64)
         elif pwa_wide.supported(*shape):
+            if r["mode"] == "eval" and shape[1] in pwa_wide.PAIR_CFG_INFER_448 and 448 in r["lengths"]:
+                pair_infer_448.add(shape[1])
             pair.add(shape[1])
             value.add((shape[0], shape[3]))
             if r["mode"] == "eval" and (shape[0], shape[3]) in pwa_fp8.WIDE:  # the opt-in FP8 route (docs/fp8.md, pwa_fp8.forward_wide)
@@ -132,6 +155,8 @@ def prebuild(target, _rows):
         yield functools.partial(pwa_train._k, native)
     for dz in sorted(pair):
         yield functools.partial(pwa_wide._pair, dz)
+    for dz in sorted(pair_infer_448):  # the inference build of the pair kernel at N 448 (pwa_wide.PAIR_CFG_INFER_448)
+        yield functools.partial(pwa_wide._pair, dz, 448)
     for dm, dh in sorted(value):
         yield functools.partial(pwa_wide._value, dm, dh)
     if value:  # the backward aux kernels of the wide widths (dropout-mask pass, BIG dv permute-copy): one shape-independent build
@@ -175,7 +200,16 @@ def _prebuild_sm80():
         and plain(_kv(r["options"]))
         and opm.supported(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
     ]
-    if opm_rows:
+    # the extra widths (d_msa 192 / d_pair 448, eval and train): ops_x.cu beside the shipped extension (its products, mask counts)
+    opm_x = any(
+        r["dtype"] in ("bfloat16", "master")
+        and plain(_kv(r["options"]))
+        and opm.extra(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
+        for r in family_rows("outer_product_mean")
+    )
+    if opm_x:
+        yield opm.ext_x
+    if opm_rows or opm_x:
         yield opm.ext
         from foldjet_engine.kernels.outer_product_mean.cuda import ogemm_sm80
 
@@ -206,6 +240,21 @@ def _prebuild_sm80():
 
         yield sm80_bidir.glue  # its row LayerNorm (forward and backward)
         yield h100_sm90_generic._lt  # the residual out-projection (host-only cublasLt glue)
+    from foldjet_engine.kernels import _msa_card
+    from foldjet_engine.kernels.integrations import pwa_extra_sm80
+
+    def extra(r):
+        d = _kv(r["dims"])
+        return pwa_extra_sm80.supported(int(d["d_msa"]), int(d["d_pair"]), int(d.get("n_head", 8)), int(d.get("d_hidden", 0)))
+
+    # the 8 x 8 extra widths (OpenDDE-v2, Mol-1): inference and training on the A100 only (no sm_120a build of this path)
+    extra_rows = [r for r in family_rows("pair_weighted_averaging") if r["dtype"] in ("bfloat16", "master") and extra(r)]
+    if extra_rows and not _msa_card.sm120():
+        from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80
+
+        yield pwa.ext  # the d_msa 128 MSA-side kernels, reduce_rows
+        yield pwa._bmm_ext  # the broadcast key contraction
+        yield extra_sm80.x8  # pair_fwd / pair_bwd at d_pair 448 / 512, the d_msa 192 MSA-side kernels
     if pwa_rows:
         yield pwa.ext
         yield pwa._bmm_ext

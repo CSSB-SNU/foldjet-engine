@@ -58,6 +58,12 @@ QUERY_TILE_128_MIN = 384
 #: docs/h100/triangle_attention.md)
 D64_WGMMA_MIN = 128
 
+#: the multiples of 64 (not of 128) take the 64-native wgmma core (``ext_d64_n64``) from this length on, else the mma.sync core
+D64_T64_MIN = 192
+
+
+def use_n64(length: int) -> bool:
+    return length % 128 != 0
 
 @functools.lru_cache(maxsize=None)
 def ext_d64():
@@ -66,6 +72,29 @@ def ext_d64():
 
     ensure_cuda_home()
     return load_extension(name="triattn_h100_d64", sources=[str(_SRC / "triattn_d64_sm90.cu")], extra_cuda_cflags=_flags(), verbose=False)
+
+
+@functools.lru_cache(maxsize=None)
+def ext_d64_n64():
+    """The core of the multiples of 64 that are not multiples of 128 (``triattn_d64_n64_sm90.cu``: 64 x 64 tiles, one launch, no single-block task)."""
+    from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import _flags
+
+    ensure_cuda_home()
+    return load_extension(name="triattn_h100_d64_n64", sources=[str(_SRC / "triattn_d64_n64_sm90.cu")], extra_cuda_cflags=_flags(), verbose=False)
+
+
+#: the multiples of 64 (not of 128) make y and the pair bias in one LayerNorm + bias pass over the pair (``ext_d64_front_n64``) at pair
+#: widths in (128, 512]; False: the LayerNorm(s), the cuBLAS bias GEMM and the 64-token bias kernel
+N64_FRONT = True
+
+
+@functools.lru_cache(maxsize=None)
+def ext_d64_front_n64():
+    """The 64-native LayerNorm + pair-bias kernel of the fp16 front (``triattn_dh_front_n64_sm90.cu``: a block is 64 keys of one pair row)."""
+    from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import _flags
+
+    ensure_cuda_home()
+    return load_extension(name="triattn_h100_d64_front_n64", sources=[str(_SRC / "triattn_dh_front_n64_sm90.cu")], extra_cuda_cflags=_flags(), verbose=False)
 
 
 @functools.lru_cache(maxsize=None)
@@ -104,7 +133,12 @@ def _front_fp16(module, pack, x, lnw, lnb, mask, B: int, L: int, H: int, trans: 
     scale = head_dim(module) ** -0.5
     flip = trans and not module.transposed_bias
     m = mask if mask is not None else x.new_empty(0, dtype=torch.bool)
-    wide = 128 < C <= 512 and C % 16 == 0  # the LayerNorm kernel that also makes the bias (ln_bias_fwd / ln_bias_blocks)
+    odd = L % 128 != 0  # a multiple of 64, not of 128: the glue's LayerNorm + bias kernel is tiled at 128 tokens of a row
+    wide = 128 < C <= 512 and C % 16 == 0  # the LayerNorm kernel that also makes the bias (ln_bias_fwd / ln_bias_blocks; odd: ln_bias)
+    if odd and wide and N64_FRONT:  # LayerNorm, bias and (a flipped ending node) the transposed y from one read of the pair
+        y, sbias = ext_d64_front_n64().ln_bias(x, lnw, lnb, pack["wb16"], m, eps, L, trans, flip, H, scale)
+        return torch.mm(y, pack["wcat16"].t()), sbias
+    wide = wide and not odd
     if wide and not flip:
         y, sbias = g.ln_bias_fwd(x, lnw, lnb, pack["wb16"], m, eps, L, trans, H, scale)
     else:
@@ -116,7 +150,13 @@ def _front_fp16(module, pack, x, lnw, lnb, mask, B: int, L: int, H: int, trans: 
                 g.ln_bias_blocks(x[b * L * L : (b + 1) * L * L], lnw, lnb, pack["wb16"], mb, sbias[b : b + 1], 0, eps, L, H, scale)
         else:
             yb = g.ln_fwd(x, lnw, lnb, eps, L, False, True)[0] if flip else y
-            sbias = g.front_bias(torch.mm(yb, pack["wb16"].t()), m, B, L, H, 0, scale)
+            bias = torch.mm(yb, pack["wb16"].t())
+            if odd:
+                from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
+
+                sbias = h100_t64.front_bias(bias, m, B, L, H, 0, scale, False)  # [B, H, L, L]
+            else:
+                sbias = g.front_bias(bias, m, B, L, H, 0, scale)
     return torch.mm(y, pack["wcat16"].t()), sbias
 
 
@@ -144,8 +184,11 @@ def _f8_planes(module, proj16: torch.Tensor, B: int, L: int, H: int, D: int):
 
 
 def wgmma_d64(length: int, d: int) -> bool:
-    """64-channel heads take the wgmma core at ``length`` (the padded S): a pure function of the shape."""
-    return d == 64 and length % 128 == 0 and length >= D64_WGMMA_MIN
+    """64-channel heads take the wgmma core at ``length`` (the padded S): a pure function of the shape.  A multiple of 128 from
+    ``D64_WGMMA_MIN``; a multiple of 64 (not 128) from ``D64_T64_MIN`` on the 64-native core (:func:`ext_d64_n64`)."""
+    if d != 64 or length % 64 != 0:
+        return False
+    return length >= D64_WGMMA_MIN if length % 128 == 0 else length >= D64_T64_MIN
 
 
 def query_tile(length: int, d: int) -> int:
@@ -243,9 +286,9 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None = None) -> tor
     gb = pack["gb"] if pack["gb"] is not None else x.new_empty(0, dtype=torch.float32)
     if wgmma_d64(L, D):  # the fp16 front and core; the KEY_TILE-key tiles past each sample's last attended key skipped (the same bits)
         proj16, sbias = _front_fp16(module, pack, x, lnw, lnb, mask, B, L, H, trans)
-        core = ext_d64()
+        core = ext_d64_n64() if use_n64(L) else ext_d64()  # a multiple of 64, not of 128: the 64-native core
         kt = key_tiles(mask, L, core.KEY_TILE)
-        f8 = _f8_planes(module, proj16, B, L, H, D)
+        f8 = _f8_planes(module, proj16, B, L, H, D) if not use_n64(L) else None  # (no FP8 PV form of the 64-native core)
         if f8 is not None:  # the opt-in FP8 PV core (h100_sm90.FP8_PV_D64): V as e4m3 V^T planes with the site's static scale
             u = ext_d64_f8().triattn_d64_forward(proj16, sbias, gb, H, D**-0.5, kt, *f8)
         else:

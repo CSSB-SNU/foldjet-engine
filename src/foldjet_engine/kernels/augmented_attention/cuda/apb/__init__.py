@@ -14,9 +14,26 @@ _dir = Path(__file__).parent
 RW = 4  # rows per block of the row kernels (a warp each)
 DP = 128  # d_pair of the 128-wide pair kernels (256 / 384 / 512: the wide forms, 8 or 16 heads)
 # (heads, d_single) -> (real head dim, head width in memory: 16 x 24 is padded to 32)
-GEOMETRY = {(8, 384): (48, 48), (12, 384): (32, 32), (16, 384): (24, 32), (24, 384): (16, 16), (16, 512): (32, 32)}
+GEOMETRY = {
+    (8, 384): (48, 48),
+    (12, 384): (32, 32),
+    (16, 384): (24, 32),
+    (24, 384): (16, 16),
+    (16, 512): (32, 32),
+    (8, 512): (64, 64),  # H100 inference only (``X_CASES``)
+}
 #: d_pair -> the head counts the pair kernels are built for (forward; the wide backward takes the same)
 PAIR_WIDTHS = {128: (8, 12, 16, 24), 256: (8, 16), 384: (8, 16), 512: (16,)}
+#: H100 (sm_90a) INFERENCE only, on ``ext_x`` (apb_rows_x_sm90.cu): the (heads, d_single, d_pair) outside the shared tables -- Mol-1's
+#: 16 x 24 at d_single 384 with d_pair 448 / 320, OpenDDE-v2's structural refiner 8 x 64 at d_single 512 with d_pair 512 -- and the
+#: (heads, d_pair) pair passes they take (``X_PAIRS``: pair_bias_fwd_x / pair_bias32_fwd_x). No backward, no B200 / A100 build.
+X_CASES = ((16, 384, 448), (16, 384, 320), (8, 512, 512))
+X_PAIRS = ((16, 448), (16, 320), (8, 512))
+
+
+def is_x(heads: int, dp: int) -> bool:
+    """Whether the (heads, d_pair) pair pass is ``ext_x``'s (H100 inference)."""
+    return (int(heads), int(dp)) in X_PAIRS
 
 
 def width(heads: int, d: int = 384) -> int:
@@ -33,7 +50,7 @@ def ext(shadow: bool = False):
     """The row / pair extension. ``shadow`` (H100 only) also builds the fp32 pair-weight oracle (``integrations.attention_pair_bias_b200.EXACT_DWB``), which
     needs CUTLASS 4.2 headers (``CUTLASS_PATH``); the default build has no such dependency. An A100 gets the sm_80 build (``ext_sm80``)."""
     cap = torch.cuda.get_device_capability()
-    if cap in ((8, 0), (12, 0)):  # the RTX 5090 (sm_120a) runs the sm_80 build of the same sources (kernels/_sm120.py)
+    if cap in ((8, 0), (8, 6), (12, 0)):  # the RTX 5090 (sm_120a), the A5000 / A6000 (sm_86) runs the sm_80 build of the same sources (kernels/_sm120.py)
         return ext_sm80()
     arch = "90a" if cap == (9, 0) else "100"
     return _ext(arch, shadow and arch == "90a")
@@ -98,6 +115,32 @@ def _ext(arch: str, shadow: bool = False):
     )
 
 
+@functools.lru_cache(maxsize=None)
+def ext_x():
+    """H100 only: ``apb_rows_x_sm90.cu`` -- the shared source's module plus the inference passes of ``X_CASES``
+    (``pair_bias_fwd_x``, ``prep_x``, ``pair_bias32_fwd_x``). Its own extension, so ``_ext("90a")`` / ``_ext("100")`` keep their sources
+    and keys."""
+    from ...._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="apb_rows_cuda_sm90a_x",
+        sources=[str(_dir / "apb_rows_x_sm90.cu")],
+        extra_ldflags=["-lcublas", "-lcublasLt"],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-O3",
+            "-std=c++17",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+            *gencodes("90a", ptx=()),
+        ],
+        extra_cflags=["-std=c++17"],
+        verbose=False,
+    )
+
+
 def pair_bias(
     pair2d: torch.Tensor,
     wf: torch.Tensor,
@@ -118,11 +161,17 @@ def pair_bias(
     n = L if padded is None else padded
     out = torch.empty(wf.shape[0], n, n, device=pair2d.device, dtype=torch.bfloat16)
     if not saved:
-        ext().pair_bias_fwd(pair2d, wf, mask, out, int(L), float(eps), float(neg))
+        if is_x(*wf.shape):  # H100 inference (``X_PAIRS``)
+            ext_x().pair_bias_fwd_x(pair2d, wf, mask, out, 1, int(L), 0, float(eps), float(neg))
+        else:
+            ext().pair_bias_fwd(pair2d, wf, mask, out, int(L), float(eps), float(neg))
         return out
     st = torch.empty(L * L, 2, device=pair2d.device, dtype=torch.float32)
     bu = torch.empty(wf.shape[0], L, L, device=pair2d.device, dtype=torch.float32)
-    ext().pair_bias_fwd_train(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
+    if is_x(*wf.shape):  # H100 (``X_CASES``)
+        ext_x().pair_bias_fwd_train_x(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
+    else:
+        ext().pair_bias_fwd_train(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
     return out, st, bu
 
 
@@ -132,7 +181,10 @@ def pair_bias_batch(pair: torch.Tensor, wf: torch.Tensor, mask: torch.Tensor | N
     ``attn_inf(..., S=NB, nbg=NB)``); batch row b's planes are exactly ``pair_bias(pair[b], ..., mask[b])``'s."""
     nb, L = pair.shape[0], pair.shape[1]
     out = torch.empty(wf.shape[0], nb, L, L, device=pair.device, dtype=torch.bfloat16)
-    ext().pair_bias_fwd_batch(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), float(eps), float(neg))
+    if is_x(*wf.shape):  # H100 inference (``X_PAIRS``)
+        ext_x().pair_bias_fwd_x(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), 0, float(eps), float(neg))
+    else:
+        ext().pair_bias_fwd_batch(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), float(eps), float(neg))
     return out
 
 
@@ -143,7 +195,10 @@ def pair_bias_padded(pair: torch.Tensor, wf: torch.Tensor, mask: torch.Tensor | 
     the real keys of the pad query rows (finite rows: the caller drops them)."""
     nb, L = pair.shape[0], pair.shape[1]
     out = torch.empty(wf.shape[0], nb, lo, lo, device=pair.device, dtype=torch.bfloat16)
-    ext().pair_bias_fwd_batch_ld(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), int(lo), float(eps), float(neg))
+    if is_x(*wf.shape):  # H100 inference (``X_PAIRS``)
+        ext_x().pair_bias_fwd_x(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), int(lo), float(eps), float(neg))
+    else:
+        ext().pair_bias_fwd_batch_ld(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), int(lo), float(eps), float(neg))
     if lo > L:
         out[:, :, L:, :L] = 0
         out[..., L:] = neg
@@ -209,10 +264,14 @@ __all__ = [
     "DP",
     "GEOMETRY",
     "PAIR_WIDTHS",
+    "X_CASES",
+    "X_PAIRS",
     "RW",
     "acc_n",
     "ext",
     "ext_sm80",
+    "ext_x",
+    "is_x",
     "pair_bias",
     "pair_bias_batch",
     "pair_bias_bwd",

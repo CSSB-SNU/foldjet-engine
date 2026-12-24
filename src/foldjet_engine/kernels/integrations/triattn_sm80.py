@@ -79,7 +79,7 @@ def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None):
         return None
     from foldjet_engine.kernels.triangle_attention.cuda import sm80_arch, sm80_wide
     # (the RTX 5090: the fused front keeps 133 KiB of weights in shared memory, over its 99 KB -- d_pair 128 takes the wide rows engine)
-    if (d_pair, d_hidden, module.n_head) == (128, 128, 4) and not sm80_arch.on_sm120(pair):
+    if (d_pair, d_hidden, module.n_head) == (128, 128, 4) and not sm80_arch.on_small_smem(pair):
         return ("fused", None)
     cfg = sm80_wide.cfg_for(d_pair, d_hidden, module.n_head)
     return None if cfg is None else ("wide", cfg)
@@ -106,7 +106,7 @@ def _flip_on_wide(module, pair: torch.Tensor) -> bool:
     from foldjet_engine.kernels.triangle_attention.cuda import sm80_arch, sm80_wide
 
     d_hidden, d_pair = module.to_query.weight.shape
-    if (d_pair, d_hidden, module.n_head) == (128, 128, 4) and not sm80_arch.on_sm120(pair):
+    if (d_pair, d_hidden, module.n_head) == (128, 128, 4) and not sm80_arch.on_small_smem(pair):
         return False
     return sm80_wide.cfg_for(d_pair, d_hidden, module.n_head) is not None
 
@@ -181,7 +181,7 @@ def _variant_refusal(module, pair: torch.Tensor, mask: torch.Tensor | None, *, t
     if not sm80_wide.variant_supports(pair, vc, weights, wo, ln.weight, ln.bias, mask, gate_bias=gb, out_bias=bo, wo_t=wt, train=train):
         return (
             f"L {pair.shape[1]}, d_pair {d_pair}, {module.n_head} heads, {'training' if train else 'inference'}: refused by the A100 variant path's gates "
-            "(L % 128 == 0, contiguous [B, L, L, d_pair], a bool [B, L] mask, the training bias-gradient budget) or its extensions failed to build"
+            "(L % 128 == 0, RTX 5090 inference L % 64 == 0; contiguous [B, L, L, d_pair], a bool [B, L] mask, the training bias-gradient budget) or its extensions failed to build"
         )
     return None
 
@@ -239,7 +239,7 @@ def refusal(module, pair: torch.Tensor, mask: torch.Tensor | None, *, train: boo
     if not _serves_kind(module, pair, mask, train=train):
         return (
             f"L {pair.shape[1]}, d_pair {d_pair}, {module.n_head} heads, {'training' if train else 'inference'}: refused by the A100 kernels' "
-            "gates (L % 128 == 0 for training and the fused d_pair 64 / 128 geometries, L > 128 for inference of the others, contiguous "
+            "gates (L % 128 == 0 for training and the fused d_pair 64 / 128 geometries (RTX 5090 inference: L % 64 == 0), L > 128 for inference of the others, contiguous "
             "[B, L, L, d_pair], the training bias-gradient budget) or their extensions failed to build"
         )
     return None

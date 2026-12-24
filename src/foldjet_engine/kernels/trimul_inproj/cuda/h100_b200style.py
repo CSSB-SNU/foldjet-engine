@@ -12,6 +12,7 @@ instructions are imported: the shared B200 auxiliary sources are plain CUDA.
 # history: docs/version_history/kernels.trimul_inproj.cuda.h100_b200style.md
 
 import functools
+import os
 from functools import lru_cache
 
 import torch
@@ -27,6 +28,35 @@ from ._h100_pack import owned_bf16_mask, pack_into_cuda, cast_training_weights
 
 R = T.SOURCES / "b200style"
 WIDTHS = (256, 384, 512)
+#: Inference at L % 128 == 64 on the any-L row form instead of the token-flat kernels (``integrations.trimul_h100.ROWPAD_ODD64``)
+ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+#: A/B measurement switch (default off): the any-L form at L % 128 == 0 as well (``integrations.trimul_h100.ROWPAD_EVEN128``)
+ROWPAD_EVEN128 = os.environ.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
+#: Inference-only widths (Mol-1: pair = hidden = 448 / 320, 7 x 64 and 5 x 64): one direction, no grad. The direct K1 (K1Cfg<D, D>) and the
+#: static K3 whose last column block is narrower than the others (``h100_b200style_static``: 448 = 256 + 192, 320 = 192 + 128); no
+#: training build exists for them (``integrations.trimul_h100`` serves them for inference only).
+INFER_WIDTHS = (320, 448)
+#: The wave-balanced K3 schedule (h100_b200style_balance) for the inference calls whose last wave of token tiles is mostly idle
+BALANCE_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
+#: D256 one-direction inference at L192 (len64): the ring-schedule K1 on the wave-balanced schedule (h100_b200style_balance.patch_ring: 288 tiles
+#: on 132 SMs ran as 3 waves of one tile, 2.18 of work); planes bit-identical to the unbalanced ring K1. 320 / 448 / 704 measured no gain or slower.
+ODD64_BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
+ODD64_BAL_N: dict = {256: (192,)}
+#: D256 one-direction inference: the lengths whose ring K1 claims its tiles dynamically (h100_b200style_balance.patch_ring_dyn)
+DYN_K1 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC", "1") != "0"
+DYN_K1_N: dict = {256: (320,)}
+#: One-direction incoming inference, one sample: pair width -> the lengths whose K1 reads the pair transposed (``front(transposed=True,
+#: stats_t=True)``: planes in the K-major, outgoing form, LN statistics at the swapped token) so the contraction runs the NT form, which
+#: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
+INCOMING_TRANSPOSED: dict = {128: (832,)}
+INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if os.environ.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
+
+#: ... and for the training forward's TMA-saving K3 (k3d384_tmasave.cu at D320 / D384 / D448, k3tmasave.cu at D512; one column block at D256 cannot split)
+BALANCE_K3_SAVE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE", "1") != "0"
+BALANCE_SAVE_WIDTHS = (320, 384, 448, 512)
+#: The wave-balanced backward front k1wb (the plain header; D320 / D448, whose backward K1 has no variants of its own)
+BALANCE_BWD = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE", "1") != "0"
+BAL_BWD_WIDTHS = (320, 448)
 #: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
 #: flow model: pair 384, tri_mult_c 256.
@@ -129,8 +159,43 @@ def _headers(backward=False):
     return dest
 
 
-def _config(d, backward=False, n=None, direct=False):
+@lru_cache(None)
+def _headers_k1_release():
+    """The forward headers with ``TMN_K1_EARLY_REL`` (modified tmn_kernels.cuh, Apache-2.0, Anthropic; 2026-12-14): in the K1 schedule 1 every
+    ring slot goes back to the producer as soon as the MMA group that read it has retired (``wgmma_wait<1>`` after the next slot's group),
+    not after the whole weight block, so a ring longer than one block streams the next block while this one runs. Used only by the
+    inference-only widths' K1 (``K1_DIRECT_INFER`` tiles with the release field); the same MMAs in the same order (planes bit-identical)."""
+    base = _headers(False)
+    dest = T.cache_dir() / ("b200style_headers_" + T._source_digest().hex()[:16] + "_k1rel")
+    for name in ("tmn_kernels.cuh", "tmn_ptx.cuh", "common/tmn_math.cuh"):
+        source = T.read_header(base / name)
+        if name == "tmn_kernels.cuh":
+            anchor = "          wgmma_commit();                                // a group per slot: the wait for the next slot\n"
+            assert source.count(anchor) == 1
+            source = source.replace(
+                anchor,
+                anchor + "          if constexpr (TMN_K1_EARLY_REL != 0 && J > 0 && !G::W_RESIDENT) {   // slot J - 1's group has retired\n"
+                "            wgmma_wait<1>(); __syncwarp(); if (lane == 0) mbar_arrive(barW_empty + slot_of(w_iter + J - 1));\n"
+                "          }\n",
+            )
+            anchor = "          for (int j = 0; j < SPB; ++j) { __syncwarp(); if (lane == 0) mbar_arrive(barW_empty + slot_of(w_iter + j)); }"
+            assert source.count(anchor) == 1
+            source = source.replace(anchor, anchor.replace("int j = 0;", "int j = TMN_K1_EARLY_REL != 0 ? SPB - 1 : 0;"))
+            anchor = "struct K1Cfg {"
+            assert source.count(anchor) == 1
+            pos = source.index(anchor)
+            pos = source.rindex("template", 0, pos)
+            source = source[:pos] + "#ifndef TMN_K1_EARLY_REL\n#define TMN_K1_EARLY_REL 0\n#endif\n" + source[pos:]
+        T.publish_header(dest / name, source)
+    return dest
+
+
+def _config(d, backward=False, n=None, direct=False, h=None):
+    if d in INFER_WIDTHS and not backward:
+        return K1_DIRECT_INFER[(d, d if h is None else h)]
     if d == 256 and direct and not backward:
+        if NATIVE64:
+            return K1_NATIVE64_256
         return K1_DIRECT_256
     if d == 256 and not backward:
         return (2, 64, 4, 4, 1, 0)
@@ -138,10 +203,12 @@ def _config(d, backward=False, n=None, direct=False):
         return (6, 32, 8, 2, 1)  # the packaged D128 K1 tile (192-token CTA, three consumer warpgroups), inference only
     if d == 64 and not backward:  # inference only: 192-token CTAs (6, 32) up to L1536, (3, 64) beyond (as the packaged D64 K1)
         return K1_TILE_64 if n is None or n <= 1536 else K1_TILE_64_LONG
-    return {256: (2, 64, 4, 4, 1), 384: (2, 64, 2, 6, 1), 512: (2, 64, 4, 2, 1)}[d]
+    return {256: (2, 64, 4, 4, 1), 384: (2, 64, 2, 6, 1), 512: (2, 64, 4, 2, 1), **K1_BWD_INFER}[d]
 
 
 def _output_config(d):
+    if d in K3_INFER:
+        return K3_INFER[d]
     if d == 128:
         return (128, K3_STAGES_128)
     if d == 64:
@@ -155,6 +222,26 @@ def _output_config(d):
 #: TMA issue rate bounded the old stream: 72 loads per tile, now 12); the gate is tanh(g / 2) (p / 2) + p / 2 in one FMA and the mask
 #: zeroes A rows. K1 at L1024 0.99 -> 0.90 ms, L1536 2.14 -> 1.90, L2048 3.75 -> 3.34; planes within 1 bf16 ulp of before
 K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
+#: Native 64-token K1 tile at D256 (measurement route): one consumer warpgroup per CTA, two CTAs per SM, n64 weight blocks
+K1_NATIVE64_256 = (1, 64, 8, 1, 2)
+NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
+#: The any-L inference K3 as a 64-token tile with one consumer warpgroup (measurement route; h100_b200style_static.patch_t64)
+K3_T64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_T64", "0") != "0"
+#: Bidirectional contraction through ``_h100_bmm.bmm`` (no cuBLAS workspace); measurement switch
+WSFREE_BIDIR = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
+#: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
+#: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
+K1_DIRECT_INFER = {
+    (448, 448): (2, 64, 4, 1, 1, 1, 128, 1),
+    (448, 224): (2, 64, 10, 1, 1),
+    (320, 320): (2, 64, 6, 1, 1, 1, 128, 1),
+    (320, 160): (2, 64, 2, 5, 1),
+}
+#: The static K3 tile at the inference-only widths, D -> (BN, stages): the last column block is D - (NCB - 1) BN wide
+#: (``h100_b200style_static.output_kernel``)
+K3_INFER = {448: (256, 3), 320: (192, 4)}
+#: The backward K1 (k1wb: dplane epilogue, no normalised-input emission; ``ln_apply`` writes xn) at the inference-only widths' training
+K1_BWD_INFER = {448: (2, 64, 10, 1, 1), 320: (2, 64, 2, 5, 1)}
 #: Inference K3 weight-ring depth (k3.cu WSTAGES: the weight chunks in a ring of their own beside the operand ring) by width; 0 = one ring
 K3_WSTAGES = {256: 3}
 
@@ -191,11 +278,17 @@ BWD_DTL = {(384, 256)}
 
 
 @T.device_cache
-def _front_kernel(d, h, backward, cfg, pipe=False, skip=False):
+def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
     name = "mw_b200style_k1wb" if backward else "mw_b200style_k1"
     headers = _headers(backward)
+    if bal:   # the wave-balanced backward front (h100_b200style_balance.headers(backward=True)): the plain k1wb of the widths without its own variants
+        assert backward and d in BAL_BWD_WIDTHS and not pipe and not skip
+        from .h100_b200style_balance import headers as bal_headers
+
+        name += "_bal"
+        headers = bal_headers(backward=True)
     if backward and d == 384:
         from .h100_b200style_k1_prefetch import headers as prefetch_headers
 
@@ -278,9 +371,14 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     cfg = _config(d, dcat is not None)
     a, b, _, _, mb = cfg[:5]
     bwd = dcat is not None
-    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None)
     tj = n // b
     tiles = (rows // a) * tj
+    bal_s, bal_full = (0, 0)
+    if bwd and BALANCE_BWD and d in BAL_BWD_WIDTHS and plan is None and (d, h) not in K1WB_DPLPIPE:
+        from . import h100_b200style_balance as _B
+
+        bal_s, bal_full = _B.plan(tiles, mb * num_sms(x.device.index), 2 * h // 64)
+    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s))
     fields = [
         I._map(x, [64, b, a], [d, n, rows], [d * 2, n * d * 2]),
         I._map(w1, [64, 64], [d, 4 * h], [d * 2]),
@@ -313,8 +411,10 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
     fields.append(0 if rows == n else rows)  # K1Params.rows (batched samples; 0 = one sample)
     if plan is not None:  # K1Params stats_t + skip fields (TMN_K1_SKIP builds): stats_t, plan, z1, dcat, xn, ldcat
         fields += [0, plan, None, dcat, xn, dcat.shape[1]]
+    if bal_s:   # K1Params.stats_t, bal_s, bal_full (h100_b200style_balance)
+        fields += [0, bal_s, bal_full]
     kernel.launch(
-        (min(tiles, mb * num_sms(x.device.index)), 1, 1),
+        (mb * num_sms(x.device.index) if bal_s else min(tiles, mb * num_sms(x.device.index)), 1, 1),
         (128 * (a * b // 64 + 1), 1, 1),
         [T._launch_module().Struct(fields)],
         smem,
@@ -343,23 +443,31 @@ def _output_kernel_standard(d, h, cfg):
         "-DMW_MINB=1",
         "-DMW_K1_STREAM=1",
     ]
-    kernel = T.load_unit(str(T.compile(R / "k3.cu", flags)), "b200style_k3").kernel("mw_b200style_k3")
+    if d % bn:   # the inference-only widths' training forward: the last column block narrower (static.narrow_last_block)
+        from .h100_b200style_static import narrow_last_block
+
+        text = narrow_last_block((R / "k3.cu").read_text(), d, bn)
+        kernel = T.load_unit(str(T.compile_text(text, flags)), "b200style_k3").kernel("mw_b200style_k3")
+    else:
+        kernel = T.load_unit(str(T.compile(R / "k3.cu", flags)), "b200style_k3").kernel("mw_b200style_k3")
     smem = BI._k3_smem(d, bn, stages)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
 
 
-def _output_kernel(d, h, cfg, save=False):
+def _output_kernel(d, h, cfg, save=False, bal=False):
     if d == 512:
         if save:
             from .h100_b200style_tmasave import output_kernel
+
+            return output_kernel(d, h, cfg, bal)
         else:
             from .h100_b200style_reorder import output_kernel
         return output_kernel(d, h, cfg)
-    if d == 384 and save:
+    if (d == 384 or d in INFER_WIDTHS) and save:   # (the inference-only widths: the last column block narrower)
         from .h100_b200style_d384_tmasave import output_kernel
 
-        return output_kernel(d, h, cfg)
+        return output_kernel(d, h, cfg, bal)
     if d == 256 and save:
         from .h100_b200style_scalar_tmasave import output_kernel
 
@@ -383,6 +491,16 @@ def _contract_bf16(ab, d, direction, out=None, table=None):
 
     if direction == 0:
         assert out is None
+        if WSFREE_BIDIR and out is None:   # the same two products through cuBLAS without its workspace (no stream-K workspace memset between the kernels)
+            from . import _h100_bmm
+
+            n = ab.shape[-1]
+            samples = ab.numel() // (ab.shape[0] * n * n)
+            t = ab.new_empty((2 * d * samples, n, n))
+            pl = lambda a0, a1: _fold(ab[a0:a1])
+            _h100_bmm.bmm(pl(0, d), pl(2 * d, 3 * d).transpose(1, 2), t[: d * samples])
+            _h100_bmm.bmm(pl(d, 2 * d).transpose(1, 2), pl(3 * d, 4 * d), t[d * samples :])
+            return t.view(2 * d, *ab.shape[1:])
         return contract(ab, d, direction)
     from ._h100_bmm import contract as lt_contract
 
@@ -454,12 +572,37 @@ def rowpad_serves(x, direction):
     token-flat port has no D128 build). One sample at any L >= 16; B samples (stacked b-major, as K1 takes them) at L % 16 == 0."""
     return (
         x.ndim == 4
-        and direction in (1, 2)
+        and direction in (0, 1, 2)
         and x.shape[1] == x.shape[2]
         and x.shape[1] >= 16
         and (x.shape[0] == 1 or (x.shape[1] % 16 == 0 and x.shape[-1] in (64, 128)))
-        and (x.shape[-1] in (64, 128) or (x.shape[-1] in (256, 384) and x.shape[1] % 128 != 0))
+        and (
+            (direction in (1, 2) and x.shape[-1] in (64, 128))
+            # D512 and the bidirectional wide widths: the any-L form at the odd 64-multiples (len64); the token-flat path keeps L % 128 == 0
+            or (
+                x.shape[-1] in (256, 384, 512, *INFER_WIDTHS)
+                and x.shape[-1] != 512  # (k3reorder.cu, the D512 K3, has no ROWPAD form: the launch below would fault)
+                and (x.shape[1] % 128 != 0 or ROWPAD_EVEN128)
+                and (ROWPAD_ODD64 or ROWPAD_EVEN128 or x.shape[1] % 64 != 0)
+                and (direction != 0 or x.shape[-1] in (256, 384, 512))
+            )
+        )
     )
+
+
+def _folded(wp, go, bo, wg, gi, bi):
+    """(Wp folded with the LN_out affine, Wg folded with the LN_in affine, the fold vectors [4, D]) of an inference call: made once per parameter
+    version (``_capture.param_forms``: eager calls and captures under ``static_weights()`` share the entry, a capture without it records the
+    fold launch) instead of one launch per call (2.7 us of ~100 us at D256 L192). Same kernel, same values."""
+    from foldjet_engine.kernels import _capture
+
+    def build():
+        wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
+        vec = wp.new_empty((4, wg.shape[0]), dtype=torch.float32)
+        _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
+        return wpf, wgf, vec
+
+    return _capture.param_forms(("trimul_port_fold", wp.shape[0], wp.shape[1]), (wp, go, bo, wg, gi, bi), build)
 
 
 def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):
@@ -471,8 +614,7 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None):
     npad = -(-n // 16) * 16
     with T.native_context(x.device):
         prow = rows if bsz > 1 else npad  # pair rows of the planes / tri
-        wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
-        _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
+        wpf, wgf, vec = _folded(wp, go, bo, wg, gi, bi)
         y = T.take_output(x) if out is None else out
         cfg = _inference_output_config(d)
         from .h100_b200style_static import output_kernel
@@ -533,9 +675,10 @@ def _run_rowpad(leaves, mask, direction, out=None):
             tri = _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow_, npad, direction)
         else:
             ab = x.new_empty((2 * h, prow_, npad))
-            front(x, weights, token, gi, bi, ab, xs)
+            tr_in = direction == 2 and bsz == 1 and h == d and n in INCOMING_TRANSPOSED_ON.get(d, ())
+            front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}))
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
-            tri = _contract(ab, _per_direction(h, direction), direction, table=LT_UNI if d in (64, 128) and h == d else None)  # [h, (B,) np, np]
+            tri = _contract(ab, _per_direction(h, direction), 1 if tr_in else direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
         return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out)]
 
@@ -554,6 +697,11 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
     rows = bsz * n
     m = rows * n
     h = wp.shape[1]
+    odd64 = ODD64_BALANCE and not save and bsz == 1 and d == h and n in ODD64_BAL_N.get(d, ())
+    dyn_k1 = DYN_K1 and not save and bsz == 1 and h in (d, 2 * d) and n in DYN_K1_N.get(d, ())
+    dyn_ctr = None
+    if dyn_k1:   # the claim counter of the K1 (zero: nothing claimed yet)
+        dyn_ctr = torch.zeros(1, dtype=torch.int32, device=x.device)
     with T.native_context(x.device):
         xs = x.new_empty((m, 2), dtype=torch.float32)
         vec = x.new_empty((4, d), dtype=torch.float32)
@@ -568,13 +716,13 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             from .h100_b200style_mskip import plan as skip_plan
 
             plan = skip_plan(mask)
-        if not save and mask.numel() == 0 and d in (256, 384):
+        if mask.numel() == 0 and (d in INFER_WIDTHS or (not save and d in (256, 384))):
             # no mask at inference: the direct K1 on an all-true token mask (L bytes) instead of packing the weights and building and
             # reading a bf16 [L, L] pair mask (same products: every mask factor is 1). No-mask calls vs Anthropic: D384 L128 1.07 -> 0.84x,
             # D256 L384 1.01 -> 0.97x
             mask = torch.ones(rows, device=x.device, dtype=torch.bool)
         if (
-            d in (256, 384)
+            d in (256, 384, *INFER_WIDTHS)
             and mask.dtype == torch.bool
             and mask.numel() == rows
             and mask.is_contiguous()
@@ -600,8 +748,24 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
                 else:
                     ab = x.new_empty((2 * h, rows, n))
-                    front(x, weights, mask, gi, bi, ab, xs)
+                    front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64, dynamic=dyn_k1, dyn_ctr=dyn_ctr)
                     tri = _contract(ab, _per_direction(h, direction), direction)
+        elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
+            # the generic K1 (D512: OpenDDE-v2) in two halves of the hidden channels, as the direct K1's ``_front_contract_halves``: the
+            # planes are 2 h rows of [rows, n] bf16 (30 GiB at L3968, the structural-token refiner of FoldJet 5I28 OpenDDE-v2 n = 16, where
+            # they were the largest block next to x, tri and the previous update); a half is 15 GiB. Each channel's planes and contraction
+            # are independent of the others', so the result equals the one-call route's.
+            ab = None
+            hc = h // 2
+            pm = owned_bf16_mask(mask, n, x.device, bsz)
+            tri = x.new_empty((h, rows, n))
+            for c0 in (0, hc):
+                w1 = x.new_empty((4 * hc, d))
+                pack_into_cuda(w1, *(w[c0 : c0 + hc] for w in weights))
+                half = x.new_empty((2 * hc, rows, n))
+                _front(x, w1, pm, gi, bi, half, xs)
+                _contract(half, hc, direction, out=tri[c0 : c0 + hc])
+                del half, w1
         else:
             ab = x.new_empty((2 * h, rows, n))
             w1 = x.new_empty((4 * h, d))
@@ -613,12 +777,17 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         # + y): at D384 L3968 (FoldJet 5I28 OpenDDE n=16, the structural-token refiner) that is 45 GiB instead of 56 GiB
         planes = ab if save else None
         del ab
-        wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
-        _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
+        if not save and ds is None:
+            wpf, wgf, vec = _folded(wp, go, bo, wg, gi, bi)
+        else:
+            wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
+            _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
         y = T.take_output(x) if out is None else out  # out: a caller-owned [B, n, n, d] buffer (chunked batches)
         cfg = _output_config(d)
         from . import h100_b200style_static as S
 
+        bal3 = (0, 0)
+        t64 = False
         pipe = ds is None and (d, h) in S.PIPELINED  # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training
         assert plan is None or pipe
         assert not regen or (pipe and save)
@@ -629,13 +798,25 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                 + (("-DK3OV_MUB=1",) if tout is not None else ())
             )
         elif not save and ds is None:
-            kernel, smem = S.output_kernel(d, h, _inference_output_config(d))
+            icfg = _inference_output_config(d)
+            if BALANCE_K3 and not K3_T64 and m % 128 == 0 and plan is None:
+                from . import h100_b200style_balance as _B
+
+                bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // icfg[0]))
+            t64 = K3_T64 and d == 256 and not bal3[0] and plan is None
+            if t64:
+                icfg = (icfg[0], 2 * icfg[1], *icfg[2:])
+            kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]), t64=t64)
         else:
-            kernel, smem = _output_kernel(d, h, cfg, save)
+            if BALANCE_K3_SAVE and save and d in BALANCE_SAVE_WIDTHS and m % 128 == 0 and plan is None:
+                from . import h100_b200style_balance as _B
+
+                bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // cfg[0]))
+            kernel, smem = _output_kernel(d, h, cfg, save, bal=bool(bal3[0]))
         bn = cfg[0]
         fields = [
             I._map(tri, [64, 64], [m, h], [m * 2]),
-            I._map(x, [64, 128], [d, m], [d * 2]),
+            I._map(x, [64, 64 if t64 else 128], [d, m], [d * 2]),
             I._map(wpf, [64, bn], [h, d], [h * 2]),
             I._map(wgf, [64, bn], [d, d], [d * 2]),
             I._map(x, [64, 64], [d, m], [d * 2]),
@@ -645,19 +826,20 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     I._map(pv, [64, 64], [d, m], [d * 2]),
                     I._map(gv, [64, 64], [d, m], [d * 2]),
                 ]
-                if save and d in (256, 384, 512) and not pipe   # (k3pipe stores P / G from registers: no maps)
+                if save and d in (256, 384, 512, *INFER_WIDTHS) and not pipe   # (k3pipe stores P / G from registers: no maps)
                 else []
             ),
             vec,
             xs,
             m,
-            m // 128,
+            m // (64 if t64 else 128),
             ds,
             pv,
             gv,
             mu,
             rs,
             n,
+            *(bal3 if bal3[0] else ()),  # K3Params.bal_s / bal_full (h100_b200style_balance)
         ]
         if tout is not None:   # K3OV_MUB: the LN_out mean (hi, lo) into t's extra rows
             from .h100_b200style_k3gate import mub
@@ -668,8 +850,8 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
 
             fields += k3_fields(plan, n, x, y)
         kernel.launch(
-            (min(m // 128, num_sms(x.device.index)), 1, 1),
-            (384, 1, 1),
+            (num_sms(x.device.index) if bal3[0] else min(m // (64 if t64 else 128), num_sms(x.device.index)), 1, 1),
+            (256 if t64 else 384, 1, 1),
             [T._launch_module().Struct(fields)],
             smem,
         )
@@ -922,8 +1104,8 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or x.ndim != 4
         or bsz < 1
         or x.shape[1] != x.shape[2]
-        or (x.shape[-1] not in WIDTHS and not rowpad)
-        or ((x.shape[1] % 128 or x.shape[1] < 128) and not rowpad)
+        or (x.shape[-1] not in WIDTHS and not rowpad and x.shape[-1] not in INFER_WIDTHS)
+        or ((x.shape[1] % 64 or x.shape[1] < 64) and not rowpad)
         or not x.is_contiguous()
         or direction not in (0, 1, 2)
         or torch.cuda.get_device_capability(x.device) != (9, 0)
@@ -997,3 +1179,5 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
     if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED:
         direction |= REGEN
     return _Training.apply(direction, mask, ds, *leaves)
+
+

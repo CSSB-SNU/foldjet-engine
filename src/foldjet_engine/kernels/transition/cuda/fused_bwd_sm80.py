@@ -37,7 +37,7 @@ def _build(suffix: str, gencode: str):
             f"-I{_dir}",
             "-DPW_XN",
             # the RTX 5090 tiles (99 KB a block): 32-row PW stages, a 5-slot X ring at D = 128
-            *(["-DMWE_SM120"] if suffix == "sm120" else []),
+            *(["-DMWE_SM120"] if suffix in ("sm120", "sm86") else []),
         ],
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,

@@ -75,3 +75,32 @@ def no_triton(x: torch.Tensor) -> bool:
     """H100 / B200 (and no A/B switch): a routed entry point must not launch a Triton kernel on this tensor
     (the cards that run hand-written CUDA, no portable fallback)."""
     return x.is_cuda and torch.cuda.get_device_capability(x.device.index)[0] in (9, 10)
+
+
+#: The Ampere consumer / workstation cards (RTX A5000, A6000: compute capability 8.6). ``sm_80`` cubins run on them, but a block may use at most
+#: ``shared_memory_per_block_optin`` (99 KiB = 101 376 B) of shared memory, against 163 KiB on the A100.
+SM86 = (8, 6)
+
+
+@functools.lru_cache(maxsize=32)
+def _smem_optin(index: int) -> int:
+    return torch.cuda.get_device_properties(index).shared_memory_per_block_optin
+
+
+@device_constant
+def smem_optin(device: torch.device | int | str | None = None) -> int:
+    """The largest dynamic shared memory one block may request on ``device`` (bytes; ``None``: the current device)."""
+    return _smem_optin(torch.cuda._get_device_index(device, optional=True))  # pyright: ignore[reportPrivateImportUsage]
+
+
+def sm80_path_ok(device: torch.device | int | str | None = None, smem_needed: int = 0) -> bool:
+    """Whether the ``sm_80`` CUDA build of a kernel can run on ``device`` with ``smem_needed`` bytes of dynamic shared memory per block:
+    the A100 (8.0; its 163 KiB is taken as enough for every sm_80 kernel), or an sm86 card (RTX A5000 / A6000, 8.6) whose opt-in limit
+    covers ``smem_needed``. Another card is False (a gate that also serves the RTX 5090 / B200 builds adds its own capabilities).
+
+    Asked at gate time with the kernel's real need, never from inside a launch: a kernel that asks for more than the card allows raises
+    ``invalid argument`` at the first launch and takes the whole forward down, where a False here lets the ladder fall to Triton."""
+    cap = capability(device)
+    if cap == (8, 0):
+        return True
+    return cap == SM86 and smem_needed <= smem_optin(device)

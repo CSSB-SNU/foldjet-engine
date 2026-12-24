@@ -54,7 +54,7 @@ def transition_sm80(x, ln_weight, ln_bias, wa, wb, ws, eps, fp8=True):
     (the caller refuses: there is no fallback; a build failure raises ``_nvcc.KernelBuildError``). bf16 activations; the parameters
     bf16 or fp32 masters (cast inside, outside autograd, so a master's gradient is fp32). fp32 activations (TF32 allowed): ``fused_wide_sm80.transition_f32_sm80`` (D in ``F32_WIDTHS``, hidden a multiple of 64)."""
     from . import fused_fwd_sm80, fused_sm80, fused_wide_sm80
-    from ..._sm120_builds import is_sm120
+    from ..._sm120_builds import small_smem
 
     # fp32 with TF32 off: IEEE fp32 products, the engine's own fp32 kernels (kernels/ieee_f32)
     if x.dtype is torch.float32 and not fused_wide_sm80.tf32_allowed():
@@ -76,7 +76,7 @@ def transition_sm80(x, ln_weight, ln_bias, wa, wb, ws, eps, fp8=True):
 
         if fp8_sm120.POLICY is not None and fp8_sm120.serves(x, wa, ws):
             return fp8_sm120.inference(x, ln_weight, ln_bias, wa, wb, ws, eps)
-    if x.dtype is torch.bfloat16 and not grad and is_sm120(x.device) and not fused_fwd_sm80.supports(x.shape[-1], wa.shape[0]):
+    if x.dtype is torch.bfloat16 and not grad and small_smem(x.device) and not fused_fwd_sm80.supports(x.shape[-1], wa.shape[0]):
         # RTX 5090 inference of the wide chain (D 256 and up; the D 64 / 128 one-kernel forward takes any row count in one launch): no call
         # past the rows the 64-row tile
         # configs take (fused_wide_sm80._rows64_ok): a 4 M-row call (L 2048 pair) ran the 128-row tiles, 8-10 % slower
@@ -190,6 +190,16 @@ def prebuild(target, rows):
                     for c in configs:
                         builds.add((c["ctas"], c["dw_repl"], mode == "train", n))
                 builds.add((target.sms, fused_sm90a.DW_REPL, mode == "train", n))  # _ext_for: the fixed DW_REPL schedule
+        # the wave-balanced inference forward (tail build) at the row counts where it differs from the plain one
+        for ctas, repl, sv, n in [b for b in builds if len(b) == 4 and not b[2] and b[0] == target.sms]:
+            counts = set().union(*(c for (dt, m), c in shapes[(128, n)].items() if m == "eval" and dt != "float32"))
+            if any(fused_sm90a.tail_applies(m, target.sms, ctas, False) for m in counts):
+                builds.add((ctas, repl, sv, n, True))
+        # the native 64-row resident-weight inference forward (r64, n = 2) at the row counts where the default policy picks it
+        for ctas, repl, sv, n in [b for b in builds if len(b) == 4 and not b[2] and b[0] == target.sms]:
+            counts = set().union(*(c for (dt, m), c in shapes[(128, n)].items() if m == "eval" and dt != "float32"))
+            if any(fused_sm90a.t64_applies(m, False, n) == "r64" for m in counts):
+                builds.add((target.sms, fused_sm90a.DW_REPL, False, n, False, "r64"))  # the launch pins ctas = SMs, dw_repl = DW_REPL
         for args in sorted(builds):
             yield ft.partial(fused_sm90a._build_ext, *args)
         # the wide widths: every build _ext_for picks (the row count only selects a saved-a/b D512 cell)
@@ -236,6 +246,14 @@ def prebuild(target, rows):
 
         for d, n in sorted(k for k, v in shapes.items() if f32(*k, v)):
             yield ft.partial(fused_wide_sm90a._f32_ext, d, n)
+        # the D256 forward on 96-row tiles (bf16 and fp32 in one build per n), where a row count of the plan takes it
+        for (d, n), v in sorted(shapes.items()):
+            if d == 256 and n in fused_wide_sm90a.NS[256] and any(
+                mode == "eval" and fused_wide_sm90a.rt96_applies(256, m, target.sms) and (dt != "float32" or f32(d, n, {(dt, mode): c}))
+                for (dt, mode), c in v.items()
+                for m in c
+            ):
+                yield ft.partial(fused_wide_sm90a._rt96_ext, n)
         # fp32 with TF32 off (every float32 row): the IEEE fp32 chain (kernels/ieee_f32), the sm_80 sources built for sm_90a
         if any(dt == "float32" for v in shapes.values() for (dt, _m) in v):
             from foldjet_engine.kernels import ieee_f32
@@ -316,14 +334,18 @@ def prebuild(target, rows):
         # parameters, the AF3 bf16 model) reaches it at 256-row multiples from FUSED_MIN_ROWS
         if half.get((128, 4)):
             yield fused_sm80._ext
-        if served or f32:
+        # the extra widths (D 192 / 320 / 448, bf16 eval and train): their LayerNorm row passes and the wide extension (dual GEMM, squeeze, gate backward)
+        xw = any(v for (d, _n), v in half.items() if d in fused_wide_sm80.XWIDTHS)
+        if xw:
+            yield fused_wide_sm80._ext_xw
+        if served or f32 or xw:
             yield fused_wide_sm80._ext_sm80
             yield parameter_cast_sm80._ext_sm80
         if any((d, d * n) in fused_fwd_sm80.SHAPES for d, n in served):
             yield fused_fwd_sm80._ext_sm80
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
             yield fused_bwd_sm80._ext_sm80
-    elif target.arch == "sm120":
+    elif target.arch in ("sm120", "sm86"):  # the sm86 (RTX A5000 / A6000) builds are the same set, built for sm_86 (per_arch .sm86); the e4m3 routes below are sm_120a only
         # GeForce RTX 5090 (transition_sm80 on sm_120a): the wide extension and the fp32-master cast built for sm_120a; fused_sm80 needs
         # more shared
         # memory than its 99 KB a block and is not served there (kernels/_sm120_builds.py); the one-kernel forward (fused_fwd_sm80) and
@@ -335,15 +357,25 @@ def prebuild(target, rows):
         if any(dt == "float32" for v in shapes.values() for (dt, _m) in v):  # fp32 with TF32 off: the IEEE fp32 chain (kernels/ieee_f32)
             from foldjet_engine.kernels import ieee_f32
 
-            yield ieee_f32._ext_sm120
+            yield ieee_f32._ext_a.sm86 if target.arch == "sm86" else ieee_f32._ext_sm120
         f32 = any(dt == "float32" for (d, _n), v in shapes.items() if d in fused_wide_sm80.F32_WIDTHS for (dt, _m) in v)
         if served or f32:
-            yield fused_wide_sm80._ext_sm120
-            yield parameter_cast_sm80._ext_sm120
+            yield fused_wide_sm80._ext.sm86 if target.arch == "sm86" else fused_wide_sm80._ext_sm120
+            yield parameter_cast_sm80._ext.sm86 if target.arch == "sm86" else parameter_cast_sm80._ext_sm120
         if any((d, d * n) in fused_fwd_sm80.SHAPES for d, n in served) or any((d, d * n) in fused_fwd_sm80.F32_SHAPES for (d, n), v in shapes.items() for (dt, _m) in v if dt == "float32"):
-            yield fused_fwd_sm80._ext_sm120
+            yield fused_fwd_sm80._ext.sm86 if target.arch == "sm86" else fused_fwd_sm80._ext_sm120
         if any((d, d * n) in fused_fwd_sm80.SHAPES and "train" in modes for (d, n), modes in served.items()):
-            yield fused_bwd_sm80._ext_sm120
+            yield fused_bwd_sm80._ext.sm86 if target.arch == "sm86" else fused_bwd_sm80._ext_sm120
+        if target.arch == "sm86":
+            if any(d >= 256 for d, _n in served):  # the late-folded dual GEMM of the bf16 inference forward (sm_86 only)
+                from . import dual_sm86
+
+                yield dual_sm86._ext
+            if f32:  # the fp32 step's one-pass weight forms and gradient scalings (sm_86 only)
+                from . import f32_sm86
+
+                yield f32_sm86._ext
+            return
         # the e4m3 inference forward of the FP8 preset (fp8_sm120, fp8.SM120_ROUTES; docs/fp8.md "RTX 5090"): one extension, every (D, H) it
         # serves
         from . import fp8_sm120

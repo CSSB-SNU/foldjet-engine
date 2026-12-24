@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 
 from ..._nvcc import ensure_cuda_home, host_flags, load_extension
-from ..._sm120_builds import is_sm120, per_arch
+from ..._sm120_builds import small_smem, per_arch
 from ...adaln.cuda.sm80 import ROWS_PER_BLOCK, WIDTHS, blocks_for
 
 _dir = Path(__file__).parent / "sm80"
@@ -97,7 +97,7 @@ def gate_res_bwd(dy: torch.Tensor, z: torch.Tensor, g: torch.Tensor) -> tuple[to
 def atom_supported(x: torch.Tensor, cond: torch.Tensor, wa: torch.Tensor) -> bool:
     """The fused atom kernels' contract: bf16 rows, d_hidden = d_cond = 128, expansion 2 (hidden 256).  Not on the RTX 5090: their
     tiles need more than its 99 KB of shared memory a block (the row passes + cuBLAS serve the atom width there)."""
-    if is_sm120(x.device):
+    if small_smem(x.device):
         return False
     return (
         x.dtype is torch.bfloat16
@@ -171,7 +171,7 @@ def _tf32_allowed() -> bool:
 def atom_tf32_supported(x: torch.Tensor, cond: torch.Tensor, wa: torch.Tensor) -> bool:
     """The fp32 (TF32) fused tail's contract: fp32 rows, d_hidden = d_cond = 128, expansion 2 (inference only).  Not on the RTX 5090
     (beyond its 99 KB of shared memory a block)."""
-    if is_sm120(x.device) or not _tf32_allowed():  # the kernel is TF32 by construction: with TF32 off the IEEE path serves
+    if small_smem(x.device) or not _tf32_allowed():  # the kernel is TF32 by construction: with TF32 off the IEEE path serves
         return False
     return (
         x.dtype is torch.float32

@@ -65,6 +65,26 @@ def _ext():
 
 
 @functools.lru_cache(maxsize=1)
+def _ext_x():
+    """A100 only: ``sm80/ops_x_sm80.cu`` -- the shared ``ops.cu`` module plus the generic pair-bias backward at d_pair 320 / 448 (16 heads:
+    FoldJet Mol-1; ``pair_bias_gen_bwd_x``). Its own extension, so ``_ext`` (and the RTX 5090's sm_120a build of ops.cu) keep their keys."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_sm80_x",
+        sources=[str(_dir / "ops_x_sm80.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            "-gencode=arch=compute_80,code=sm_80",
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
+@functools.lru_cache(maxsize=1)
 def _glue_ext():
     """The gates of the module path (``glue_sm80.cuh``): a second, small extension of the family."""
     ensure_cuda_home()
@@ -81,6 +101,38 @@ def _glue_ext():
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _n64_ext():
+    """RTX 5090 only: the gated and ungated inference cores with 64-query CTAs (``sm80/attn_fwd_n64_sm120.cu``), for an odd multiple of 64 tokens. Its own
+    extension, so ``_ext`` (and the A100 build of ops.cu) keep their keys."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_n64",
+        sources=[str(_dir / "attn_fwd_n64_sm120.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            "-gencode=arch=compute_80,code=sm_80",
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
+def native64(length: int, index: int) -> bool:
+    """An inference call at ``length`` tokens runs unpadded on :func:`_n64_ext`: an odd multiple of 64 on an RTX 5090."""
+    return length % 128 == 64 and _is_sm120(index)
+
+
+@torch.compiler.assume_constant_result
+def _is_sm120(index: int) -> bool:
+    from foldjet_engine.kernels._sm120 import is_sm120_index
+
+    return is_sm120_index(index)
 
 
 def gate_rows(o: torch.Tensor, g: torch.Tensor, og: torch.Tensor) -> None:
@@ -143,7 +195,7 @@ def bias_pack(
 
 @functools.lru_cache(maxsize=8)
 def _ampere_cached(index: int) -> bool:
-    return torch.cuda.get_device_capability(index) in ((8, 0), (12, 0))  # 12.0: the RTX 5090 (sm_120a build, kernels/_sm120.py)
+    return torch.cuda.get_device_capability(index) in ((8, 0), (8, 6), (12, 0))  # 12.0: the RTX 5090; 8.6: the A5000 / A6000 (the same 99 KB build) (sm_120a build, kernels/_sm120.py)
 
 
 @torch.compiler.assume_constant_result
@@ -330,9 +382,9 @@ def _dq_schedule(samples: int, head_dim: int = HD) -> tuple[int, int, int]:
 
 
 def _sm120_build() -> bool:
-    from foldjet_engine.kernels._sm120 import building_sm120
+    from foldjet_engine.kernels._sm120 import building_small_smem
 
-    return building_sm120()
+    return building_small_smem()
 
 
 def backward(
@@ -486,6 +538,30 @@ def plain_forward(
         lse = torch.empty(0, device=dev, dtype=torch.float32)
     elif lse is None:
         lse = torch.empty(samples, heads, length, device=dev, dtype=torch.float32)
+    if length % 128:  # RTX 5090, inference (``native64``): 64-query CTAs, no padding (q stands in for the gate, which is not read)
+        assert not save_lse and kpen is None and warps == 8 and native64(length, dev.index), (length, save_lse, kpen is None, warps)
+        _n64_ext().attn_fwd(
+            q,
+            k,
+            v,
+            bias,
+            q,
+            o,
+            samples,
+            length,
+            heads,
+            head_dim,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            q.stride(0),
+            o.stride(0),
+            _L2E * sm_scale,
+            _L2E,
+            _MODE_PLAIN,
+            _NOKMASK if kmask is None else kmask,
+        )
+        return o, lse
     pen, kps = _penalty(kpen, kps, length)
     args = (
         q,
@@ -548,6 +624,30 @@ def pgate_forward(
     assert head_dim in HEAD_DIMS, head_dim
     sm_scale = 1.0 / math.sqrt(head_dim) if sm_scale is None else sm_scale
     o = torch.empty(samples * length, heads * head_dim, device=q.device, dtype=torch.bfloat16) if out is None else out
+    if length % 128:  # RTX 5090, inference (``native64``): 64-query CTAs, no padding
+        assert kpen is None and native64(length, q.device.index), (length, kpen is None)
+        _n64_ext().attn_fwd(
+            q,
+            k,
+            v,
+            bias,
+            g,
+            o,
+            samples,
+            length,
+            heads,
+            head_dim,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            g.stride(0),
+            o.stride(0),
+            _L2E * sm_scale,
+            _L2E,
+            _MODE_PGATE,
+            _NOKMASK if kmask is None else kmask,
+        )
+        return o
     pen, kps = _penalty(kpen, kps, length)
     rows, nkv, minb = _fwd_schedule(samples)
     bn = 32
@@ -739,9 +839,9 @@ def pair_bias_forward(
 
 def _smem_cap() -> int:
     """The opt-in shared memory per block the generic pair-bias kernels may take: 160 KB (A100), 99 KB on the RTX 5090 (``ops.cu``'s ``AA80_SMEM_CAP``)."""
-    from foldjet_engine.kernels._sm120 import SMEM_MAX, building_sm120
+    from foldjet_engine.kernels._sm120 import SMEM_MAX, building_small_smem
 
-    return SMEM_MAX if building_sm120() else 160 * 1024
+    return SMEM_MAX if building_small_smem() else 160 * 1024
 
 
 #: head counts of the generic pair-bias kernel (``pair_bias_gen``)
@@ -792,14 +892,35 @@ def pair_bias_generic(
     return bo
 
 
+#: pair widths whose backward is the A100-only extension ``sm80/pair_bwd_wide.cu`` (ops.cu and its sm_80 / sm_120a builds unchanged)
+WIDE_BWD_C = (448,)
+
+
+@functools.lru_cache(maxsize=1)
+def _wide_bwd_ext():
+    """The A100 build of ``sm80/pair_bwd_wide.cu``: ``pair_bias_gen_bwd`` at d_pair 448."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_pair_bwd_wide_sm80",
+        sources=[str(_dir / "pair_bwd_wide.cu")],
+        extra_cuda_cflags=[*host_flags(), "-std=c++17", "-O3", "-gencode=arch=compute_80,code=sm_80", f"-I{_dir}"],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
 #: pair-bias backward at any width (``pair_bias_gen_bwd``): the widths (-> elements per tile) and head counts it is instantiated for
-_GEN_BWD_TE = {64: 128, 128: 64, 256: 32, 384: 16, 512: 16}
+_GEN_BWD_TE = {64: 128, 128: 64, 256: 32, 384: 16, 512: 16, 320: 16, 448: 16}  # 320 / 448: A100, 16 heads (``_ext_x``)
+#: the widths ``_ext_x`` instantiates (A100, 16 heads); 448 goes to ``_wide_bwd_ext`` (checked first)
+GEN_BWD_X_WIDTHS = (320, 448)
 GEN_BWD_HEADS = (8, 12, 16, 24)
 
 
 def _gen_bwd_te(dp: int, heads: int) -> int | None:
     """Elements per tile of ``pair_bias_gen_bwd`` (``aux_sm80.cuh``'s ``PbBwdCfg``): :data:`_GEN_BWD_TE`, except d_pair 512 with more than 12 heads on
     the RTX 5090 (sm_120a build): 8 (16 elements need 108 / 125 KB of shared memory at 16 / 24 heads, over its 99 KB)."""
+    if dp in WIDE_BWD_C and not _sm120_build():  # 448 (Mol-1, A100): ``sm80/pair_bwd_wide.cu``, the 16-element tile
+        return 16
     te = _GEN_BWD_TE.get(dp)
     if te is not None and dp == 512 and heads > 12 and _sm120_build():
         return 8
@@ -809,6 +930,8 @@ def _gen_bwd_te(dp: int, heads: int) -> int | None:
 def pair_bias_generic_bwd_supported(dp: int, heads: int, dtype: torch.dtype) -> bool:
     """The generic pair-bias backward's requirements: bf16 / fp32 pair, a width of 64 / 128 / 256 / 384 / 512, 8 / 12 / 16 / 24 heads, the tile in shared memory."""
     te = _gen_bwd_te(dp, heads)
+    if dp in GEN_BWD_X_WIDTHS and (heads != 16 or _sm120_build()):
+        return False
     return (
         te is not None
         and dtype in (torch.bfloat16, torch.float32)
@@ -837,7 +960,14 @@ def pair_bias_generic_backward(
     rows = max(1, min(8, nz * tiles // 864))  # about four waves of two blocks per SM
     pw = torch.empty(tiles * -(-nz // rows), heads, c, device=z.device, dtype=torch.float32)
     dz = torch.empty_like(z) if out is None else out
-    _ext().pair_bias_gen_bwd(
+    # 448 (A100): the TokenDiT branch's pair_bwd_wide.cu (8 / 12 / 16 / 24 heads); 320 (and the 16-head 448 the other extension also instantiates): ops_x_sm80.cu
+    if c in WIDE_BWD_C:
+        gen_bwd = _wide_bwd_ext().pair_bias_gen_bwd
+    elif c in GEN_BWD_X_WIDTHS:
+        gen_bwd = _ext_x().pair_bias_gen_bwd_x
+    else:
+        gen_bwd = _ext().pair_bias_gen_bwd
+    gen_bwd(
         z.reshape(nz, nz, c),
         wcm,
         db,
@@ -1002,6 +1132,27 @@ def _tf32_rna_ext():
     )
 
 
+@functools.lru_cache(maxsize=2)
+def _tf32_n64_ext(rna: bool):
+    """RTX 5090 only: the TF32 inference core with 64-query CTAs (``sm80/attn_fwd_tf32_n64_sm120.cu``), for an odd multiple of 64 tokens;
+    ``rna`` as ``_tf32_rna_ext``. Its own extensions, so the builds of ops_tf32.cu keep their keys."""
+    ensure_cuda_home()
+    return load_extension(
+        name="augmented_attention_tf32_n64" + ("_rna" if rna else ""),
+        sources=[str(_dir / "attn_fwd_tf32_n64_sm120.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            *(["-DAA80_TF32_RNA"] if rna else []),
+            "-gencode=arch=compute_80,code=sm_80",
+            f"-I{_dir}",
+        ],
+        extra_cflags=["-std=c++17", "-O3"],
+        verbose=False,
+    )
+
+
 def supported_tf32(dtype: torch.dtype, length: int, d: int, heads: int, index: int) -> bool:
     """The TF32 kernels' requirements: sm_80, fp32 operands, head dim 32 or 48, L a multiple of 128."""
     return dtype is torch.float32 and d % heads == 0 and d // heads in TF32_MODULE_HEAD_DIMS and length % 128 == 0 and _is_ampere(index)
@@ -1047,6 +1198,31 @@ def tf32_forward(
     )
     if gate is None:
         lse = torch.empty(samples, heads, length, device=dev, dtype=torch.float32) if lse is None else lse
+    if length % 128:  # RTX 5090, inference (``native64``): 64-query CTAs, no padding
+        assert kpen is None and native64(length, dev.index), (length, kpen is None)
+        scl, bscl = (1.0, 1.0) if prescaled else (_L2E * sm_scale, _L2E)
+        _tf32_n64_ext(rna).attn_fwd(
+            q,
+            k,
+            v,
+            bias,
+            _NOPEN if gate is None else gate,
+            o,
+            _NOPEN if gate is not None else lse,
+            samples,
+            length,
+            heads,
+            head_dim,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            0 if gate is None else gate.stride(0),
+            o.stride(0),
+            scl,
+            bscl,
+            _NOKMASK if kmask is None else kmask,
+        )
+        return o, (None if gate is not None else lse)
     pen, kps = _penalty(kpen, kps, length)
     scl, bscl = (1.0, 1.0) if prescaled else (_L2E * sm_scale, _L2E)
     args = (

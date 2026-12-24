@@ -9,10 +9,11 @@ Scope. `modules.MSAPairWeightedAveraging` (`modules/msa.py`):
 
 `ln_pair` has no bias (a per-head constant on the logits cancels in the softmax; a checkpoint's `ln_pair.bias` is dropped on load).
 Backends: `pytorch` (reference), `cuda` (H100 kernels in `kernels/integrations/pwa_train.py` and `pwa_wide.py`; A100 (sm_80):
-`integrations/pwa_sm80.py`, `pwa_wide_sm80.py`), `triton` (`kernels/pair_weighted_averaging/triton/main.py`), `anthropic` (external
+`integrations/pwa_sm80.py`, `pwa_wide_sm80.py`, and for the 8 x 8 widths 128 / 512 and 192 / 448 `pwa_extra_sm80.py`: ops.cu's fused kernels, inference and training,
+the widths ops.cu does not build launched by `sm80/x8_ops.cu`; not built for the RTX 5090), `triton` (`kernels/pair_weighted_averaging/triton/main.py`), `anthropic` (external
 baseline, inference only, not described here). Requirements rows: MSA stream, L 128 .. 768, depth 1024 (one row also 384 / 512 /
 2048), 8 heads; (d_msa, d_pair, C) = (64, 128, 8), (64, 128, 32), (64, 256, 32), (128, 256, 8), (128, 256, 16), (128, 384, 8),
-(256, 512, 32); dtype `master` only; eval and train (p_drop 0.15 / 0.25). Every path below applies the residual and the row dropout
+(256, 512, 32); eval only: (128, 512, 8) (OpenDDE-v2) and (192, 448, 8) (Mol-1); dtype `master` only; eval and train (p_drop 0.15 / 0.25). Every path below applies the residual and the row dropout
 itself.
 
 Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernels.md).
@@ -36,7 +37,7 @@ Judging: [measure](../measure.md), [modules](../modules.md), [kernels](../kernel
 | `pair_weighted_averaging_bwd_pair_sm90`, `..._bwd_pair_reduce1_sm90`, `..._bwd_pair_reduce2_sm90` | backward | `pair_bwd_kernel` (pair3) + `pwa_pair_reduce1/2`: softmax backward -> proj_z backward -> LN_z backward -> dz, dWb, dgamma_z |
 | `pair_weighted_averaging_transpose_sm90`, `..._wgv_pack_sm90` | backward | `pwa_transpose_kernel` (Wo^T, w^T), `pwa_wgv_kernel` ([Wg; Wv]^T) |
 | `pair_weighted_averaging_bwd_pair` | forward_train / backward | Triton `_pair_fwd_kernel` / `_pair_bwd_kernel` inside `pwa_train.py` |
-| `pair_weighted_averaging_pair_softmax_wide_sm90`, `..._bwd_pair_wide_sm90` | forward / backward | `pair_wide.cu`: the pair kernels with d_pair a compile-time width (128 / 256 / 384) |
+| `pair_weighted_averaging_pair_softmax_wide_sm90`, `..._bwd_pair_wide_sm90` | forward / backward | `pair_wide.cu`: the pair kernels with d_pair a compile-time width (128 / 256 / 384 / 448 / 512) |
 | `pair_weighted_averaging_layernorm_value_wide_sm90` | forward | `ln_vg_w` (`pwa_wide.cu`): y = LN(m) + statistics, v head-major |
 | `pair_weighted_averaging_gate_out_wide_sm90` | forward | `gate_out_w`: gate, o * sigmoid(gate) from registers into the out projection, dropout, residual |
 | `pair_weighted_averaging_bwd_gate_wide_sm90` | backward | `gate_bwd_w`: do' = dout Wo, gate recomputed: go, do (head-major), dgp |
@@ -67,7 +68,26 @@ Forward (3 launches, plus the mask):
 3. `pwa_fwd3` (N < 512, and every plain-build call), 384 threads: one producer thread streams per (head, j-chunk) a 24 KB stage {W chunk for each consumer, the shared
    v chunk} through a 3-deep TMA ring; two consumer warpgroups (64 rows each) run six `m64n64k16` wgmma per head, the gate GEMM against
    their y tiles, sigmoid x o packed into register-A fragments, and the out-projection as an RS wgmma accumulated over heads; the
-   residual is TMA-loaded into the output staging and added before the TMA store. N >= 512 on the native builds (below): cuBLAS
+   residual is TMA-loaded into the output staging and added before the TMA store. N = 320 and 448 (S a multiple of 4) run it as clusters
+   of two CTAs that hold the same i-pair and two consecutive s-pairs, the W chunk TMA-multicast to both (`ODD_CS2`, output bit-identical):
+   129 -> 113 us at N 320, 190 -> 178 us at N 448 (S 384, kernel time). The odd 64-multiples 192 / 320 / 448 still cost 1.17 / 1.22 /
+   1.17 times the per-token interpolation of their neighbours (module, S 384): the fused kernel's time is latency-bound per tile and the
+   dead half of the last i-pair counts as a tile.
+
+   Odd 64-multiples (`pwa_train.ODD_TAIL`): N % 128 == 64 below 512 runs `pwa_fwd_odd` (new artifact `miniworld_pwa_fwd_odd`,
+   `pwa_fwd_odd.cu`): the `pwa_fwd3` tile with the zero j-chunk of the last i-pair skipped, and the 64 tail rows as their own tile so
+   the half-empty i-pair no longer costs a full tile. Tail tile kinds: PAIR (one s-pair per consumer, all 8 heads; bit-identical to
+   `pwa_fwd3`, used at N 320) and SPLIT (one s-pair, heads 0-3 on consumer 0 and 4-7 on consumer 1, partial sums exchanged through
+   smem; the tail rows are summed (h0..h3)+(h4..h7), so they differ from `pwa_fwd3` by at most 1 bf16 ulp in a few dozen elements,
+   full rows bit-identical; used at N 192 / 448). From 512 the cuBLAS route runs `pwa_gateout_odd` (`pwa_gateout_odd.cu`: the tail
+   rows as paired tiles, bit-identical to `pwa_gateout`). Kernel time, S 384: N 192 61.4 -> 51.7 us, 320 112.1 -> 100.2 us (against
+   the cs2 base), 448 180.1 -> 170.4 us. Module cliffs (S 384, per token against the mean of the neighbours): 192 1.140 -> 1.077,
+   320 1.216 -> 1.147, 448 1.179 -> 1.145, 576 1.057 -> 1.039, 832 1.065 -> 1.061. The 1.05 target is not reached at 192 / 320 / 448
+   / 832: a tile costs ~16 us alone and 20-29 us with 132 CTAs (L2 bandwidth), the sigmoid epilogue is MUFU bound (~20 % of a tile),
+   cluster-4 multicast and a consumer start stagger did not help; closing 320 / 448 needs a different tiling of the whole kernel (or
+   a cheaper gate nonlinearity, which changes the output).
+
+   N >= 512 on the native builds (below): cuBLAS
    `bmm(w, v)` (head-major o) and
    `pwa_gateout`, the same epilogue reading o tiles; o is rounded to bf16 before the gate there, so the forward output is not
    bit-identical to the fused kernel's (the gradients are).
@@ -87,8 +107,14 @@ training, N > 2048 in inference), which the refusal already excludes on H100.
 
 d_msa 64 / 128, d_pair 128 / 256 / 384, 8 heads x C 8 / 16, and the BIG build (d_msa 256, d_pair 512, 8 x 32), any depth, N <= 1024 (padded to a multiple of 16 with masked tokens),
 inference and training. Kernels are built per (d_msa, C) and per d_pair; pair-kernel warps / CTAs per SM: `PAIR_CFG` (128: 8 x 2,
-256: 4 x 3, 384: 6 x 1, 512: 4 x 1). BIG: `gate_out_w` is split into `gate_w` + `out_w` (one 128 KiB weight resident each),
+256: 4 x 3, 384: 6 x 1, 448: 4 x 1, 512: 4 x 1). BIG: `gate_out_w` is split into `gate_w` + `out_w` (one 128 KiB weight resident each),
 the backward uses `gate_bwd_big_w` with the saved gate and `ln_bwd_w` after a cuBLAS dy.
+
+EXTRA (`pwa_wide.EXTRA`, inference only: grad and the live row dropout are refused): (128, 512, 8 x 8) for OpenDDE-v2 (the d_msa 128 MSA
+kernels with the d_pair 512 pair kernels the BIG build uses) and (192, 448, 8 x 8) for Mol-1. d_msa 192 is the one width whose D / 32
+LayerNorm threads a row is not a power of two: `pwa_wide.cu` `ln_tile` takes `LCOL` channels a lane (32 at d_msa 64 / 128 / 256 -- the
+unchanged code, SASS-identical -- and 24 at 192: 8 threads a row, three 16-byte chunks each). d_pair 448 is a new `pair_wide.cu`
+instantiation (`PAIR_CFG` 448 from an H100 sweep of warps x CTAs per SM).
 
 - Forward: `pair_fwd3` (wide) -> `ln_vg_w` -> cuBLAS `o = w v` -> `gate_out_w`. Inference keeps no y: `gate_out_w` normalises m again.
 - Backward: `gate_bwd_w` -> cuBLAS dWo, `dv = w^T do`, `dw = do v^T` -> `dm_bwd_w` -> cuBLAS `[dWg; dWv] = dgv^T y` -> `pair_bwd3`
@@ -160,10 +186,30 @@ without an entry runs the decorator default (warned once). The CUDA kernels have
 
 - `cuda`: CUDA, sm_90, bf16 msa and pair, 4-D shapes, bool `[B, L]` mask, batch 1. MiniWorld width: N % 128, S even, N <= 1024
   (training) / 2048 (inference); with d_pair 256 / 384 / 512 (wide pair kernels) N <= 1024. Wide: d_msa in {64, 128}, d_pair in
-  {128, 256, 384}, 8 heads, C in {8, 16}, or (256, 512, 8 x 32) (BIG); 0 < N <= 1024. Every requirements row has a CUDA path.
+  {128, 256, 384}, 8 heads, C in {8, 16}, or (256, 512, 8 x 32) (BIG), or (inference only) (128, 512, 8 x 8) / (192, 448, 8 x 8); 0 < N <= 1024
+  (training) / 8192 (inference). Every requirements row has a CUDA path.
 - `triton`: bf16, d_msa a power of two >= 16, 1 <= C <= 128, n_head * C % 16 == 0, d_pair >= 16.
 - A `dead` instance returns msa in inference.
 
 ## History
 
 The previous, longer note was deleted; see git history (speed-of-light and comparison tables for the wide widths, the open items list).
+
+## 64-token buckets: key contraction picks and the native 64-row gate / out kernel (len64 round 3)
+
+- `kernels/integrations/pwa_lt.py`: from N 512 the contraction `o = w . v` runs through a measured cuBLASLt configuration of algorithm 66 (table `LT_PWA`, key (N, S C)); bit-identical to `torch.bmm`
+  (checked per entry, 4-byte tile counter zeroed per call), 6-26 % faster than the default pick. Unlisted keys run `torch.bmm`.
+- `csrc/pwa_gate64_sm90.cu` (`pwa_gate64`, `pwa_train.GATE64`, default on): the gate / out pass with one tile = 64 rows x two s-pairs at every N % 64 == 0 (no 128-row pair, no tail tile). Bit-identical
+  to `pwa_gateout` / `pwa_gateout_odd` (dropout included); equal at 128-multiples, 5-8 % faster at the odd multiples. `GATE64 = False` selects the two older kernels.
+
+## Inference at N 192 / 320 / 448 (len64 round 4)
+
+Scope: inference only. Training runs on 128-multiple buckets, so no training kernel or route is tuned for the odd multiples of 64 and this round changes none.
+
+- `pwa_fwd64` keeps one j-chunk per ring stage, six stages (was two chunks, three stages: the odd chunk counts left a half-filled stage per head). Bit-identical.
+- N 192 runs `pwa_fwd64` from MSA depth 512 (below it `pwa_fwd_odd` is faster).
+- N 448 from MSA depth 1024 runs the split route (cuBLAS contraction + `pwa_gate64`); o is rounded to bf16 before the gate there, as from N 512. Below depth 1024: `pwa_fwd64`.
+- `pwa_lt` has configurations of the contraction at N 448 (bit-identical to `torch.bmm`): cuBLAS's default pick there is a 512-row tile, up to 2x slower. The wide widths' inference forward calls it too.
+- `pair_fwd3(..., odd4=True)` (inference): four warps a row at N % 128 == 64 below 512 (N / 16 is 4 x odd). Bit-identical.
+- d_pair 256, N 448, inference: the wide pair kernel runs 2 warps x 4 CTAs per SM (`PAIR_CFG_INFER_448`; 448 rows fit one wave). Bit-identical, 58.5 -> 43.2 us.
+- Not closed: MSA depth 384 at N 192 / 448 (module cliff 1.08 / 1.06). `pwa_fwd64` costs whole waves of 132 tiles: N 192, S 352 (264 tiles, 2 waves) 36.9 us and S 356 (267 tiles, 3 waves) 49.8 us; N 448, S 376 (5 waves) 137 us and S 380 (6 waves) 158 us.

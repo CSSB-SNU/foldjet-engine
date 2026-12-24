@@ -3,8 +3,8 @@
 Scope: `TriangleMultiplication` (backends `pytorch`, `cuda`, `triton`, `cueq`, `anthropic`), `BidirectionalTriangleMultiplication`
 (`pytorch`, `cuda`, `triton`) and `TriangleMultiplicationRF3` (`pytorch`, `cuda`, `triton`, `anthropic`: the contraction divided by the unmasked length is
 folded into the left projection `W_a / n` for `cuda` / `triton` (one launch per sample when the masks differ), into `W_b / n` per
-sample for `anthropic`) of `modules/triangle.py`. The requirement rows (`requirements/requirements_module.csv`) ask for L 128-768
-(multiples of 128), dtype `master` (bf16 activations, fp32 master parameters), modes `eval` and `train`, `p_drop=0.25`:
+sample for `anthropic`) of `modules/triangle.py`. The requirement rows (`requirements/requirements_module.csv`) ask for L 64-768 in inference (every multiple of 64; eval rows with top length 1024+ also 832 / 960)
+(odd multiples of 64 natively, no pad to the next 128) and for multiples of 128 in training, dtype `master` (bf16 activations, fp32 master parameters), modes `eval` and `train`, `p_drop=0.25`:
 single direction (outgoing and incoming) at d_pair 64, 64 with d_hidden 128, 128, 256, 384, 512; bidirectional at d_pair 64, 128,
 256, 384, 512; RF3 at 64 and 128. Backend selection, `_supports_<backend>` and the measurer: [../modules.md](../modules.md),
 [../kernels.md](../kernels.md), [../measure.md](../measure.md).
@@ -50,9 +50,9 @@ Names from `requirements/requirements_kernel.csv` (family `trimul_inproj`, 97 na
 
 | width | inference | training |
 |---|---|---|
-| D64 / D128, d_hidden = D | packaged K1 -> cuBLAS contraction -> K3, any L >= 16; single direction from L >= 1000 (D64) / 768 (D128) the port's row-padded form (`ROWPAD_FROM`) | bidirectional: `h100_d64_b200gate` (D64), `h100_training` (D128); single: `h100_uni_d64_b200gate` (D64), `h100_single` (D128); L % 128 == 0 up to 10240 |
+| D64 / D128, d_hidden = D | packaged K1 -> cuBLAS contraction -> K3, any L >= 16; single direction from L >= 1000 (D64) / 768 (D128) the port's row-padded form (`ROWPAD_FROM`) | bidirectional: `h100_d64_b200gate` (D64), `h100_training` (D128); single: `h100_uni_d64_b200gate` (D64), `h100_single` (D128); L % 64 == 0 up to 10240 (`LENGTH_GRANULE`) |
 | D64 / D128, d_hidden = 2D, one direction | the bidirectional K1 / K3 unit with a one-direction contraction (`_hidden_twice`) | the bidirectional D64 / D128 kernels with `direction` 1 / 2 |
-| D256 / D384 / D512 | the B200-style port at L % 128 == 0 (and any L for single direction D256 / D384, B = 1); B = 1 bidirectional (D384, L768) / (D512, L384): `h100_wide_inference`; B = 1 single D256 below L256: packaged K1 / K3 (`h100_uni_wide_inference` and the D384 L512 native-residual K1 / K3 are checked only after the port, which serves those shapes first) | the port, except B = 1 at L384 / 768: bidirectional `h100_wide_training`, single `h100_uni_wide_training` (`_legacy_native_faster`); B > 1 at those cells: per-sample preserved kernels up to `PER_SAMPLE_LEGACY_TRAINING[(D, L, bidir)]`, else the port |
+| D256 / D384 / D512 | the B200-style port at L % 64 == 0 (token-flat K1 / K3: the 64-token plane chunks never straddle a pair row; L^2 % 128 == 0), one-sample single direction at any other L through the any-L row form (D256 / D384, B = 1); B = 1 bidirectional (D384, L768) / (D512, L384): `h100_wide_inference`; B = 1 single D256 below L256: packaged K1 / K3 (`h100_uni_wide_inference` and the D384 L512 native-residual K1 / K3 are checked only after the port, which serves those shapes first) | the port, except B = 1 at L384 / 768: bidirectional `h100_wide_training`, single `h100_uni_wide_training` (`_legacy_native_faster`); B > 1 at those cells: per-sample preserved kernels up to `PER_SAMPLE_LEGACY_TRAINING[(D, L, bidir)]`, else the port |
 
 Common contract: LN epsilon 1e-5 for both LayerNorms, fp32 LN affine (the `master` rows), contiguous pair, `B L^2 < 2^31`. D128
 training needs a full 132-SM H100 (its B1 / B7 grids synchronise through global counters; not served on MIG slices).
@@ -122,6 +122,43 @@ Row-padded K3 (inference, one direction, any L; D64 / D128 from `ROWPAD_FROM`, D
 epilogue) at D64 / D128 (`h100_b200style.K3_EXTRA`; D256 / D384 build the plain K3, slower with them). Each macro keeps the instruction order of every
 accumulation: the output is bit-identical to the plain K3 (`tests/gpu/test_trimul_h100_k3_pipe.py`, real Protenix / Boltz-2 / AF3 dumps). Measured on the
 module (warm, CUDA events, 2026-11-15): D64 L1024-2048 +2.4..3.3 %, D128 L768-1024 +2.5..2.9 %, D128 L1536-2048 within noise (K3 alone 1.04-1.13x). `backend_versions["cuda:h100_sm90"]` +1 on the three TriMul classes.
+
+#### Mol-1 widths: pair = hidden = 448 / 320, inference only (`h100_b200style.INFER_WIDTHS`, 2026-12-14)
+
+One direction, no grad (rows `mol1`, eval; L 128-2048, 2976, 3968). Same chain as D384 inference: the direct K1 (`K1Cfg<D, D>`, tile
+`K1_DIRECT_INFER`), the one-direction contraction (`_h100_bmm.contract`, cuBLAS heuristic: no measured cuBLASLt entry at 320 / 448 channels),
+the static K3 (`K3_INFER`). 448 = 7 x 64 and 320 = 5 x 64 are not multiples of a K3 column block: `h100_b200style_static.narrow_last_block`
+patches the k3.cu build text for these widths only (existing K3 builds keep their text and keys) so the last column block is narrower
+(448 = 256 + 192, 320 = 192 + 128): the consumer's column-block loop is unrolled and the last block issues the n = 192 / 128 wgmma; the producer
+loads its weights with the full box (TMA zero-fills rows past D) and its residual boxes past D are zero-filled on load and dropped on store.
+Any L: the row-padded K3 (one sample, L % 128 != 0); B > 1 at L % 128 != 0 pads to 128 (`_padded_inference`); planes past
+`SPLIT_PLANES_BYTES` (L 2976 / 3968): K1 at h / 2 (tile `K1_DIRECT_INFER[(D, D // 2)]`). Training: see below (`serves` / `serves_single`
+take them at L % 128 == 0 through the port only). Tiles measured on the module (CUDA graph, L512): K1 448 (2, 64, 4, 1, 1, 1, 128, 1) and 320 (2, 64, 6, 1, 1, 1, 128, 1): n128 weight blocks (the TMN_K1_FOLD tanh gate) streamed one 16 KB k chunk per slot, each slot released as soon as its MMA group retires (`TMN_K1_EARLY_REL`, a patched copy of tmn_kernels.cuh used only by these builds: `_headers_k1_release`), so a ring shorter than one block streams (448: n64 / 10 slots 1.03 ms, n128 / 4 slots 0.81 ms at L512); hidden halves n64 (2, 64, 10, 1, 1) / (2, 64, 2, 5, 1) (the D384 form
+(SKCH = D / 64, two slots) does not fit beside the 112 KB z tile at 448), K3 448 (256, 3),
+K3 320 (192, 4).
+
+Per kernel at L512, B1 (profiler device time; bytes = the minimum DRAM traffic of the kernel's operands, TFLOP/s on dense bf16):
+
+| D | K1 ms | K1 TFLOP/s | K1 GB/s | K3 ms | K3 TFLOP/s | K3 GB/s (x twice, tri, y) | contraction ms | module ms |
+|---|---|---|---|---|---|---|---|---|
+| 256 | 0.224 | 613 | 1800 | 0.178 | 386 | 2260 | 0.145 | 0.554 |
+| 320 | 0.372 | 578 | 1350 | 0.274 | 391 | 2450 | 0.187 | 0.861 |
+| 384 | 0.533 | 580 | 1130 | 0.336 | 460 | 2400 | 0.224 | 1.118 |
+| 448 | 0.814 | 517 | 870 | 0.495 | 424 | 1900 | 0.268 | 1.582 |
+| 512 | 1.053 (k1ss) | 522 | 760 | 0.600 | 458 | 1790 | 0.305 | 1.952 |
+
+Module (all three kernels) 256 / 320 / 384 / 448 / 512: 433 / 424 / 484 / 475 / 493 TFLOP/s. The 448 K1 is the weakest stage: the n128 blocks
+stream through a 4-slot ring (no shared memory for two whole weight blocks next to its 112 KB z tile; a fifth 16 KB slot misses by 640 B).
+
+Training at 448 / 320 (2026-12-14; rows `mol1` train, L 128-768, one direction, `p_drop` 0.25 row dropout folded into K3 as at the other widths):
+the forward with saves is the same direct K1 and the TMA-saving K3 (`k3d384_tmasave.cu` with `narrow_last_block`); the backward is the
+port's generic chain: gate / LN_out backward (aux kernels at 320 / 448 in a unit of their own, `h100_b200style_aux._unit(ODD_WIDTHS)`; the
+gate grid rounded to a multiple of D / 64 blocks), the cuBLAS GEMMs (dxn at 448 L256 / 512 / 640 on measured cuBLASLt heuristics,
+`h100_b200style_gemm.SELECTION`), the backward K1 `k1wb` (tile `K1_BWD_INFER`, no normalised-input emission: `ln_apply` writes xn) and
+the LN_in backward. Every gradient vs fp64 within the PyTorch bf16 error (worst tensor ratio 0.89-0.97 at L256 / 384). Step (forward +
+backward, CUDA graph, B1) vs pytorch: 448 L256 / 384 / 512 / 640 / 768 2.17 / 4.56 / 8.06 / 13.1 / 18.8 ms (3.9 / 4.0 / 4.8 / 7.0 / 8.4x);
+320 L256 / 512 / 768 1.31 / 4.59 / 10.1 ms (4.7 / 5.7 / 10.4x); for comparison D384 L512 5.41 ms, D256 L512 3.28 ms. Not ported to these
+widths: the D384 backward K1 variants (normalised-input emission, dplane pipeline), so `ln_apply` runs (0.13 ms at 320 L512).
 
 ### Wide inference (`h100_wide_inference.py`, `h100_uni_wide_inference.py`)
 
@@ -287,11 +324,33 @@ any L >= 16; B > 1 at L % 16 != 0 is padded on the host to 16 (D256+: 128) with 
 
 ## Limits / unsupported calls
 
-`cuda`: bf16 pair only; capability (9, 0) (capability (8, 0) goes to `_trimul_cuda_route_sm80`); square pair and bool `[B, L]` mask; LN eps 1e-5 and fp32 LN affine; d_hidden = d_pair,
-or 2 d_pair in one direction at D64 / D128 (other hidden widths, and every width outside 64 / 128 / 256 / 384 / 512, are refused);
+`cuda`: bf16 pair only; capability (9, 0) (capability (8, 0) goes to `_trimul_cuda_route_sm80`; it takes 320 / 448 one direction, bf16 inference and training, `sm80_wide.ODD_WIDTHS`); square pair and bool `[B, L]` mask; LN eps 1e-5 and fp32 LN affine; d_hidden = d_pair,
+or 2 d_pair in one direction at D64 / D128 (other hidden widths, and every width outside 64 / 128 / 256 / 384 / 512, are refused; 320 / 448: one direction, the port only: inference any L, training L % 128 == 0);
 training lengths L % 128 == 0 up to 10240; D128 training only on a 132-SM device. `triton`: bf16 pair, `contract.hidden_refusal`.
 `cueq` / `anthropic`: single direction only. `TriangleMultiplicationRF3` has no `cueq` backend
 (the library op has no 1 / L); its `cuda` takes one sample's contract (`pair[:1]`) when the samples' masks may differ. Any refusal is a reason string (`BackendUnsupported`), never a fallback.
+
+## Wave-balanced K1 / K3 at the 64-multiple lengths (single-direction D320 / D384 / D448 inference)
+
+The K1 and the static K3 of the port are persistent kernels (one CTA per SM, a 128-token tile). A call whose tile count is not near a whole number of
+waves leaves the last wave mostly idle: D384 L192 has 288 tiles on 132 SMs, 2.18 waves run as 3 (the 128-multiples sit within 3 % of a whole wave).
+`h100_b200style_balance` runs `bal_full` whole waves of whole tiles and cuts the R remaining tiles into floor(132 / R) pieces dealt to the first
+R x pieces CTAs: a K1 piece is a run of weight-block pairs (each piece repeats the LN_in and the z load), a K3 piece a run of output column blocks
+(each repeats the LN_out statistics). Planes and outputs are bit-identical to the unbalanced kernels (the same MMAs in the same order); the 128-multiples
+run the unchanged kernels (`plan` returns off when the last wave is nearly full). The patched sources are separate `_bal` builds (new artifact keys; the
+existing keys are unchanged). Switches: `FOLDJET_ENGINE_TRIMUL_K1_BALANCE=0`, `FOLDJET_ENGINE_TRIMUL_K3_BALANCE=0`. D512 (k3reorder.cu), the
+ring-schedule K1 of D256 and the packaged units are not balanced: for the packaged units a balanced build was bit-identical but gave no gain at L192 / 320
+(those kernels are per-tile latency-bound), so it was dropped. Measured cliff (time / linear interpolation of the per-pair-token cost between the
+neighbouring 128-multiples): D384 L192 1.18 -> 1.03, D448 1.20 -> 1.05, D320 1.13 -> 1.03.
+
+D256 and the narrow widths at L % 128 == 64 (2026-12-15, H100):
+
+- D256 L192 stays on the packaged K1 / K3 (cliff 1.12): routing it to the port gained only 1.5-2 % in a same-process A/B (0.1122 -> 0.1106 ms)
+  and changes the output bits.
+- A balanced schedule for the ring-schedule K1 of D256 was built and dropped: outputs bit-identical, no gain (K1 kernel time L320 105 vs 103 us
+  plain, L640 364 vs 345).
+- cuBLASLt entries at (832, incoming, 128 planes) and (704, incoming, 128 planes): 0.95 / 0.97 of the previous pick in the module replay,
+  outputs bit-equal. The 128-plane uni table also serves D64 with two samples, not re-measured there. D256 704 / 832: no candidate gains over 1 %.
 
 ## Historical numbers
 
@@ -356,3 +415,56 @@ default heuristic pick (1.29 PFLOPs = 65 % of the dense e4m3 peak), so the contr
   output); gates in `MIN_L` (D64 512, D384 128, bidirectional D64 2048, bidirectional D384 1024).
 - D512: served (branch `fp8c/if2-d512`, docs/fp8.md "IntelliFold2 D512: TriMul planes"): one direction, L % 128 == 0; K1 = the packed shared-resident `k1ssregtune.cu` built with `F8PLANES` (e4m3 plane store, transposed read for the incoming direction), K3 = `k3reorder.cu` with `K3_CSCALE=2`. Bidirectional D512 is not served.
 - Default route: unchanged (the header code is under `TMN_K1_F8`; sha1 of the outputs against the base tree in `docs/fp8.md`).
+
+### Length-64 round 3: D256 L192, D128 incoming L832 (branch `len64-trimul-rest`, 2026-12-15)
+
+Cliff = t(L) / (L^2 * mean of the neighbours' t / L^2), measured in one process with old and new interleaved (10 rounds, the same
+weights; both sides use the folded K3 weights).
+
+| case | cliff old | cliff new | time new / old (us) |
+|---|---|---|---|
+| D256 L192 | 1.146 | 1.052 | 103.9 / 113.2 |
+| D256 L320 | 1.074 | 1.072 | 253.5 / 253.6 |
+| D128 incoming L832 | 1.054 | 0.999 | 635.0 / 669.4 |
+| bidirectional D128 L832 | 1.068 | 1.057 | 1127.8 / 1147.8 (noise: the changes do not touch this route) |
+
+- D256 L192 leaves the packaged tmn unit for the B200-style port (`D256_ODD64_PORT`, `FOLDJET_ENGINE_TRIMUL_D256_L192_PORT`) with the wave-balanced
+  ring K1 (`h100_b200style_balance.patch_ring`: ring schedule 6 walks the (z group, weight blocks) units of the balanced schedule; output bit-identical
+  to the unbalanced K1 at L192 and L320). Output differs from the packaged unit (different route): accuracy vs fp64 0.00451 (L128 0.00481, L256 0.00465,
+  pytorch 0.00627).
+- D128 incoming L832 (rowpad form): K1 reads the pair transposed and stores the LN_in statistics at the swapped token (`stats_t`, now also outside
+  `TMN_K1_F8` through `TMN_K1_STATS_T`), so the contraction is the NT form. Output bit-identical.
+- K3 weight fold is cached per parameter version (`_capture.param_forms`), not launched per call.
+- Not reached: D256 L320 (1.072: the excess is spread K1 +10 us, contraction +5 us, K3 +4 us; the contraction is at 61 us against a DRAM floor of about 52 us,
+  so an own contraction kernel gains at most about 5 us). Ring balance at L320 / L448 / L704 gives nothing (L704 slower), K3 BN=128 is slower
+  (98.8 vs 80.7 us at L320), a row-split cuBLAS contraction is slower, the K1 tile variants are not better. Bidirectional D128 L832 (1.057): the
+  contraction costs about 80 us over the interpolation (cuBLAS 128-tile edge waste, LT_BIDIR candidates worse), K1 variants not better.
+
+## Training: wave-balanced schedule and the 64-token D512 backward front (H100)
+
+Training takes 128-token buckets; there is no kernel work or tuning for odd multiples of 64 in training (`docs/modules.md` "Token-length buckets").
+Two schedules from the 64-token-bucket work also pay at the training lengths and are on by default: the wave-balanced training kernels
+(`FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE`, `FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE`, `FOLDJET_ENGINE_TRIMUL_K1_SAVE_BALANCE`) and the D512
+backward front on a 64-token tile (`k1sssave_t64.cu`, `FOLDJET_ENGINE_TRIMUL_K1_SAVE_T64`). Forward + backward, outgoing, warm CUDA graph, ms,
+all four on vs all four off, separate processes (2026-12-16):
+
+| d_pair | L256 | L512 | L640 |
+|---|---:|---:|---:|
+| 512 | 2.180 vs 2.203 (-1.0 %) | 8.227 vs 8.273 (-0.6 %) | 12.84 vs 13.03 (-1.4 %) |
+| 448 | 2.089 vs 2.089 | 7.864 vs 7.848 | 12.24 vs 12.75 (-4.0 %) |
+| 384 | 1.436 vs 1.436 | 5.279 vs 5.292 | 8.291 vs 8.291 |
+
+## D256 inference at L320: dynamic ring K1, and the 64-token K1 that lost (2026-12-15, H100)
+
+- The D256 ring K1 (schedule 6) claims its tiles from a per-launch counter at L320, one and two directions (`h100_b200style_balance.patch_ring_dyn`,
+  `DYN_K1`, `FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC=0` turns it off): the CTA's first tile is `blockIdx.x`, later ones are taken from the counter and handed to the
+  consumers through an 8-entry shared queue. K1 109.3 -> 100.5 us at L320; module 253.1 -> 248.6 us (outgoing), 252.6 -> 246.4 (incoming), bidirectional
+  415.4 -> 413.9. Planes bit-identical to the static schedule (`test_dynamic_ring_k1_is_bit_identical_to_the_static_schedule`). Other lengths (L192 110 vs 104 us,
+  L448 - L832) gain nothing, so the claim is on at L320 only. A dynamic K3 gained nothing.
+- Per-CTA tracing: a lone K1 tile takes 11 - 12 us, 16 us in a contended wave (L2 weight stream); static striding leaves a 88 - 97 us spread of CTA finish times.
+- A native 64-token K1 tile (`NATIVE64`, `FOLDJET_ENGINE_TRIMUL_K1_NATIVE64=1`, off by default: one consumer warpgroup per CTA, two CTAs per SM, n64 weight
+  blocks) streams the weights twice per token and is slower than the 128-token ring K1 from L192 on (module, same process): L192 1.03, L256 1.08, L320 1.08,
+  L384 1.11, L512 1.14, L768 1.18, L960 1.20 (L64 0.80, L128 1.01). Two warpgroups sharing one ring must run the same weight block, so independent 64-token
+  tiles need private rings (the same doubled stream); a multicast cluster is one 128 tile in two CTAs (same wave count), and the 64-granular residual of the
+  dynamic claim is about 3.5 us of 248 (100.5 us measured against 800 x 16 us / 132 = 97 us).
+

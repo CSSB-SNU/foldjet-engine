@@ -24,9 +24,9 @@ import contextlib
 import torch
 
 
-def fork(device):
-    """A new stream ordered after the current one's work so far when that stream is capturing a CUDA graph on a B200, else None."""
-    if torch.cuda.get_device_capability(device) != (10, 0) or not torch.cuda.is_current_stream_capturing():
+def fork(device, caps=((10, 0),)):
+    """A new stream ordered after the current one's work so far when that stream is capturing a CUDA graph on a card of ``caps`` (default: a B200), else None."""
+    if torch.cuda.get_device_capability(device) not in caps or not torch.cuda.is_current_stream_capturing():
         return None
     s = torch.cuda.Stream(device=device)
     s.wait_stream(torch.cuda.current_stream(device))

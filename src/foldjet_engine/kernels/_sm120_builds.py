@@ -20,6 +20,7 @@ from foldjet_engine.kernels._compile import device_constant
 
 SM80 = "-gencode=arch=compute_80,code=sm_80"
 SM120 = "-gencode=arch=compute_120a,code=sm_120a"
+SM86 = "-gencode=arch=compute_86,code=sm_86"
 
 #: Max dynamic shared memory per block of the RTX 5090 (bytes): the tile configs a launch there may pick.
 SM120_SMEM = 101376
@@ -43,11 +44,23 @@ def is_sm120(device: torch.device | None = None) -> bool:
     return _cc(_index(device)) == (12, 0)
 
 
-def served(device: torch.device | None = None) -> bool:
-    """The card is one the sm_80 sources have a build for: the A100 (8.0) or the RTX 5090 (12.0)."""
+def is_sm86(device: torch.device | None = None) -> bool:
+    """The card of ``device`` (default: the current one) is an RTX A5000 / A6000 (capability 8.6: 99 KB of shared memory a block, like the RTX 5090)."""
     if device is not None and device.type != "cuda":
         return False
-    return _cc(_index(device)) in ((8, 0), (12, 0))
+    return _cc(_index(device)) == (8, 6)
+
+
+def small_smem(device: torch.device | None = None) -> bool:
+    """99 KB of dynamic shared memory a block (the RTX 5090, the sm_86 cards) instead of the A100's 163 KB: the sources' -DMWE_SM120 guards."""
+    return is_sm120(device) or is_sm86(device)
+
+
+def served(device: torch.device | None = None) -> bool:
+    """The card is one the sm_80 sources have a build for: the A100 (8.0), an RTX A5000 / A6000 (8.6) or the RTX 5090 (12.0)."""
+    if device is not None and device.type != "cuda":
+        return False
+    return _cc(_index(device)) in ((8, 0), (8, 6), (12, 0))
 
 
 def per_arch(build: Callable[[str, str], object]):
@@ -55,8 +68,10 @@ def per_arch(build: Callable[[str, str], object]):
     loader that picks the current card's (the RTX 5090's on capability 12.0, else the A100's)."""
     ext_sm80 = functools.lru_cache(maxsize=1)(lambda: build("sm80", SM80))
     ext_sm120 = functools.lru_cache(maxsize=1)(lambda: build("sm120", SM120))
+    ext_sm86 = functools.lru_cache(maxsize=1)(lambda: build("sm86", SM86))
 
     def ext():
-        return ext_sm120() if is_sm120() else ext_sm80()
+        return ext_sm120() if is_sm120() else ext_sm86() if is_sm86() else ext_sm80()
 
+    ext.sm86 = ext_sm86  # the sm_86 build (RTX A5000 / A6000), for a prebuild plan
     return ext, ext_sm80, ext_sm120

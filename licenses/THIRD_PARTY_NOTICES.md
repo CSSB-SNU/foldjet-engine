@@ -1,7 +1,7 @@
 # Third-party notices
 
 FoldJet Engine is distributed as the `foldjet-engine` source distribution and pure-Python wheel and the wheels of prebuilt kernels,
-`foldjet-engine-kernels-sm90-cu129` (H100) and `foldjet-engine-kernels-sm80-cu129` (A100, from 2.5.2) and `foldjet-engine-kernels-sm120-cu129` (RTX 5090, from 2.5.8) and `foldjet-engine-kernels-sm100-cu129` + `-part2` (B200, from 3.0.12). All of them carry this file, the root `LICENSE` and the
+`foldjet-engine-kernels-sm90-cu129` + `-part2` (H100, `-part2` from 1.0.5) and `foldjet-engine-kernels-sm80-cu129` (A100, from 2.5.2) and `foldjet-engine-kernels-sm120-cu129` (RTX 5090, from 2.5.8) and `foldjet-engine-kernels-sm100-cu129` + `-part2` (B200, from 3.0.12). All of them carry this file, the root `LICENSE` and the
 licence texts in `licenses/`. The package licence expression is `MIT AND Apache-2.0 AND BSD-3-Clause`:
 
 - **MIT** (root `LICENSE`, Copyright (c) 2026 Sanggeun Park): FoldJet Engine's own code, unless a file says otherwise.

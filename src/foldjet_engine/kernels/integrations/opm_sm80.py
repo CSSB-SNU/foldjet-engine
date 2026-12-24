@@ -19,6 +19,8 @@ The qualified short training pipeline uses C++ stage dispatch and two own-CUDA g
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from foldjet_engine.kernels import _capture
@@ -38,14 +40,50 @@ def _loads() -> bool:
     A process-level constant, so ``torch.compile`` evaluates it once at trace time instead of tracing the nvcc lookup / JIT build into the graph."""
     try:
         _sm80().ext()
-        if _card.sm120():  # the RTX 5090 backward products (gemm_sm120)
+        if _card.small_smem():  # the RTX 5090 backward products (gemm_sm120)
             from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
             gemm_sm120.ext()
+        if _card.sm86():  # the forward product on a scanned cuBLASLt algorithm
+            _lt_fwd_sm86().ext()
     except Exception as exc:  # a build / load failure is an error, never a fallback
         build_failed("sm_80 OuterProductMean", exc)
         return False  # reached only while planning (build_failed returns there)
     return True
+
+
+@torch.compiler.assume_constant_result
+def _loads_x() -> bool:
+    """Builds (first call) or loads the extra widths' A100 extension (``ops_x.cu``); a failure raises ``_nvcc.KernelBuildError``."""
+    try:
+        _sm80().ext_x()
+    except Exception as exc:  # a build / load failure is an error, never a fallback
+        build_failed("sm_80 OuterProductMean extra widths", exc)
+        return False
+    return True
+
+
+def _lt_fwd_sm86():
+    from foldjet_engine.kernels.outer_product_mean.cuda import lt_fwd_sm86
+
+    return lt_fwd_sm86
+
+
+@functools.lru_cache(maxsize=8)
+def _sms(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _outer_sm86(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """O = A^T B on the sm_86 cards.  The cuBLASLt algorithm of a scan of the algorithm space (id 5, tile 20: ``lt_fwd_sm86``) where it beats cuBLAS's pick
+    in the CUDA graph with the L2 flushed: S <= 512 at every length (A6000 L 128 .. 512 -4 .. -14 %, A5000 L 128 / 256 -5 / -1 %, level past) and, on the
+    RTX A6000 (84 SMs; the A5000 has 64), L 128 at S 1024 (-6 %); at S 1024 past L 128 and on the A5000 at L 128 the default is the faster (the scan
+    kernel trails it by 3-8 % at L >= 384 and 2 % on the A5000), so cuBLAS runs there."""
+    depth, length = a.shape[0], a.shape[1] // CH
+    index = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    if depth <= 512 or (length <= 128 and _sms(index) >= 80):
+        return _lt_fwd_sm86().mm(a, b)
+    return torch.mm(a.t(), b)
 
 
 def _sm80():
@@ -63,14 +101,19 @@ def refusal(
 ) -> str | None:
     """Why the sm_80 kernels cannot run this call, or ``None`` (the contract above). Shapes, dtypes and the device only, plus the build."""
     if not _card.device_ok(msa):
-        return "the sm_80 OuterProductMean kernels are the A100 (capability 8.0) and RTX 5090 (12.0, sm_120a) builds"
+        return "the sm_80 OuterProductMean kernels are the A100 (capability 8.0), RTX A5000 / A6000 (8.6, sm_86) and RTX 5090 (12.0, sm_120a) builds"
     if getattr(module, "groups", 1) > 1:
         return "grouped OPM (Chai-1): no sm_80 build"
     if module.mask_interchain and token_asym_id is not None:
         return "the interchain mask: no sm_80 build"
     ch, d_msa = module.to_left.weight.shape
     cz = module.to_out.weight.shape[0]
-    if (
+    extra = _sm80().extra(d_msa, ch, cz)
+    if extra and module.ln_msa.weight is not None and module.ln_msa.bias is not None and module.to_out.weight.shape[1] == ch * ch:
+        # the extra widths (d_msa 192 / d_pair 448): A100 forward and backward (sm80/ops_x.cu)
+        if _card.small_smem():
+            return f"d_msa {d_msa}, d_pair {cz}: the extra sm_80 widths are A100 builds (not the RTX 5090, A5000 or A6000: 99 KB of shared memory)"
+    elif (
         module.ln_msa.weight is None
         or module.ln_msa.bias is None
         or not _sm80().supported(d_msa, ch, cz)
@@ -91,6 +134,8 @@ def refusal(
         return "mask must be a bool [1, S, L] mask"
     if not _loads():
         return "the sm_80 OuterProductMean extension failed to build"
+    if extra and not _loads_x():
+        return "the sm_80 OuterProductMean extra-widths extension failed to build"
     return None
 
 
@@ -137,7 +182,7 @@ def _leaves(module) -> list[torch.Tensor]:
     ] + ([] if module.to_left.bias is None else [module.to_left.bias, module.to_right.bias])
 
 
-def _kernel_leaves(leaves: list[torch.Tensor]) -> list[torch.Tensor]:
+def _kernel_leaves(leaves: list[torch.Tensor], infer: bool = False) -> list[torch.Tensor]:
     """LayerNorm weight / bias (fp32), Wl, Wr, Wo (bf16), the bias (its bf16 value in fp32), the projection biases when present (their bf16 values in fp32), contiguous. Cached while the parameters are unmodified (``_capture.param_forms``:
     an inference graph under ``static_weights`` and a training step's forward and backward cast them once instead of ~10 small kernels per call)."""
     lnw, lnb, wl, wr, wo, bo = leaves[:6]
@@ -155,7 +200,8 @@ def _kernel_leaves(leaves: list[torch.Tensor]) -> list[torch.Tensor]:
                 *(t.to(bf).float().contiguous() for t in leaves[6:]),
             )
 
-    return list(_capture.param_forms("opm_sm80", leaves, build))
+    # ``infer`` (the sm_86 inference forward): a capture reads the entry its eager warm-up made (the 6 cast kernels, ~10 us at L 128, leave the graph)
+    return list(_capture.param_forms("opm_sm80", leaves, build, capture_reads_eager=infer))
 
 
 def _norm(mask: torch.Tensor | None, depth: int, clamp: bool = True, training: bool = False) -> tuple[torch.Tensor | None, float]:
@@ -220,7 +266,7 @@ def _pipeline_enabled(msa: torch.Tensor, leaves: list[torch.Tensor]) -> bool:
 
 def _native128_pipeline_enabled(msa: torch.Tensor, leaves: list[torch.Tensor]) -> bool:
     return (
-        not _card.sm120()  # the A100-tuned short pipeline (pipeline_native128_sm80) is not built for the RTX 5090
+        not _card.small_smem()  # the A100-tuned short pipeline (pipeline_native128_sm80) is not built for the 99 KB cards
         and len(leaves) == 6  # (no projection biases)
         and msa.shape[1:3] == (1024, 128)
         and msa.shape[-1] == 64
@@ -234,18 +280,26 @@ def _f8_sm120():
 
     return opm_fp8_sm120
 
+def _h100(t: torch.Tensor) -> bool:
+    """The tensor is on an H100 (capability 9.0): the extra widths' training there (integrations/opm_x_h100) runs this module's statements
+    on the sm_90a build of ops_x.cu, with cuBLAS for the products."""
+    return torch.cuda.get_device_capability(t.device) == (9, 0)
+
 
 def _outer(sm, a, b, mk):
     """O = A^T B: with a mask the CUTLASS product that skips the tokens masked in every MSA row (``ogemm_sm80``: their O blocks are exactly 0;
     padding is the common case), else cuBLAS (``sm.lt_mm``)."""
+    if _h100(a):  # the H100 extra-widths path (integrations/opm_x_h100): cuBLAS (the A100 builds do not run there)
+        return torch.mm(a.t(), b)
     if mk is None:
-        return sm.lt_mm(a, b, True, False)
+        return _outer_sm86(a, b) if _card.sm86() else sm.lt_mm(a, b, True, False)
     from foldjet_engine.kernels.outer_product_mean.cuda import ogemm_sm80
 
     # nothing to skip: cuBLAS.  The RTX 5090 from L 384 only (s5090/four: rows 55 / 63 at L 384 1.93 -> 1.82 / 1.72 -> 1.69 ms; at L 128 the
     # skip kernel leads: 0.25 vs 0.27 ms)
-    if (not _card.sm120() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
-        return torch.mm(a.t(), b)
+    # (the sm_86 cards A5000 / A6000: at every length, the skip kernel trails cuBLAS by 4-8 % at L 128)
+    if (not _card.small_smem() or _card.sm86() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
+        return _outer_sm86(a, b) if _card.sm86() else torch.mm(a.t(), b)
     return ogemm_sm80.outer(a, b, ogemm_sm80.live_tokens(mk))
 
 
@@ -262,7 +316,11 @@ def _bwd_cfg(rows: int, length: int) -> int:
 def _bwd_mm(sm, x: torch.Tensor, d_o: torch.Tensor, trans: bool) -> torch.Tensor:
     """x dO^T (``trans``) or x dO: the backward's [S, 32 L] products. The RTX 5090: CUTLASS tiles (``_bwd_cfg``; cuBLASLt's picks trail them up to
     1.5x at L 128..512); the A100: cuBLASLt with the searched algorithm."""
-    if _card.sm120():
+    if _h100(x):
+        return torch.mm(x, d_o.t() if trans else d_o)
+    if _card.sm86():  # A5000 / A6000: cuBLAS (measured: the gemm_sm120 CUTLASS tiles trail it by 20-30 % of the whole training step at L 128..512)
+        return torch.mm(x, d_o.t() if trans else d_o)
+    if _card.small_smem():
         from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
         return gemm_sm120.mm(x, d_o, False, trans, _bwd_cfg(x.shape[0], x.shape[1] // CH))
@@ -299,13 +357,13 @@ def inference(
     """residual + OuterProductMean(msa): prologue -> cuBLAS grouped outer product -> epilogue (no autograd, nothing saved). The pair divisor is
     max(n, dmin) + doff (``opm_train.divisor_params``)."""
     sm = _sm80()
-    lnw, lnb, wl, wr, wo, bo, *pb = _kernel_leaves(leaves)
+    lnw, lnb, wl, wr, wo, bo, *pb = _kernel_leaves(leaves, infer=_card.sm86())
     with torch.cuda.device(msa.device):
         m = msa[0]
         mk = _mask_u8(mask)
         a, b, _ = sm.prologue(m, mk, lnw, lnb, wl, wr, eps, False, None, *pb)
         if (
-            _card.sm120() and m.shape[1] * m.shape[1] > sm.ROWS_TOKENS
+            _card.small_smem() and m.shape[1] * m.shape[1] > sm.ROWS_TOKENS
         ):  # RTX 5090 past L 2048: O per chunk of rows (2 KiB a pair in one piece)
             norm, nconst = _norm(mk, m.shape[0], clamp=dmin > 0)
             out = sm.epilogue_rows(

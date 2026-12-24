@@ -42,7 +42,7 @@ def _glue():
     from foldjet_engine.kernels import _msa_card
     from foldjet_engine.kernels.triangle_attention.cuda import sm80_bidir
 
-    if _msa_card.sm120():
+    if _msa_card.small_smem():
         return _glue_sm120()
     return sm80_bidir.glue()
 
@@ -57,7 +57,7 @@ def _glue_sm120():
 
     ensure_cuda_home()
     return load_extension(
-        name="triattn_generic_sm80_sm120",
+        name=_msa_card.name("triattn_generic_sm80"),
         sources=[str(sm80_bidir._SRC / "triattn_generic_sm90.cu")],
         extra_cuda_cflags=_msa_card.cflags([*host_flags(), *sm80_bidir._FLAGS, *gencodes("80")]),
         verbose=False,
@@ -67,7 +67,7 @@ def _glue_sm120():
 def _sm120() -> bool:
     from foldjet_engine.kernels import _msa_card
 
-    return _msa_card.sm120()
+    return _msa_card.small_smem()
 
 
 def _gemm_sm120():
@@ -75,6 +75,19 @@ def _gemm_sm120():
     from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
 
     return gemm_sm120
+
+
+def _sm86() -> bool:
+    from foldjet_engine.kernels import _msa_card
+
+    return _msa_card.sm86()
+
+
+def _gate_sm86():
+    """The sm_86 cards' fused contraction + gate (``pair_weighted_averaging/cuda/wide_gate_sm86.py``)."""
+    from foldjet_engine.kernels.pair_weighted_averaging.cuda import wide_gate_sm86
+
+    return wide_gate_sm86
 
 
 def _mm_sm120(a: torch.Tensor, w: torch.Tensor, c: torch.Tensor | None = None) -> torch.Tensor:
@@ -153,6 +166,13 @@ def _forward(msa, pair, mask, leaves, eps_m, eps_z, keep, dscale, save):
         _record_stream(w, main)
     mf = msa[0].reshape(S * L, D_MSA)
     y, mmean, mrstd = g.ln_fwd(mf, lnm_w, lnm_b, eps_m, L, False)
+    if not save and _sm86() and L == _gate_sm86().LENGTH:
+        # the sm_86 cards (A5000 / A6000), inference at L 128: [v | g] natural (cuBLAS), then the contraction and the gate in one kernel
+        # (no head-major copy of v, no bf16 o round trip: 3 passes over 67 MB at S 1024 become one), the out-projection with the residual
+        vg = torch.mm(y, wvg.t())
+        main.wait_stream(side)  # w joins before the contraction
+        u = _gate_sm86().contract_gate(w, vg, HC, S)
+        return _gemm_sm120().mm(u, wo, False, True, 1, mf).view(1, S, L, D_MSA), None
     f8 = None
     if not save and _sm120():
         from foldjet_engine.kernels.integrations import pwa_fp8_sm120

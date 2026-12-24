@@ -171,14 +171,14 @@ def _eps_reason(module) -> str | None:
 
 
 def _a100(single) -> bool:
-    """An A100 (sm_80) or an RTX 5090 (sm_120a builds of the same sm_80 sources, ``kernels/_sm120.py``)."""
-    return single.is_cuda and _devcap(single.device) in ((8, 0), (12, 0))
+    """An A100 (sm_80), an RTX A5000 / A6000 (sm_86) or an RTX 5090 (sm_120a): builds of the same sm_80 sources (``kernels/_sm120.py``)."""
+    return single.is_cuda and _devcap(single.device) in ((8, 0), (8, 6), (12, 0))
 
 
 def _atom_sm80(single) -> bool:
     """The cards of the ATOM variants' sm_80 path: A100, RTX 5090 and the B200 (sm_100a builds of the same sources,
     ``kernels/_sm120.building_sm100``; card ``b200_sm100``). The token variants keep :func:`_a100`."""
-    return single.is_cuda and _devcap(single.device) in ((8, 0), (12, 0), (10, 0))
+    return single.is_cuda and _devcap(single.device) in ((8, 0), (8, 6), (12, 0), (10, 0))
 
 
 def _card(single) -> str:
@@ -186,7 +186,7 @@ def _card(single) -> str:
     cc = _devcap(single.device)
     if cc == (10, 0):
         return "B200 (sm_100a build of the sm_80 path)"
-    return "RTX 5090 (sm_120a build of the sm_80 path)" if cc == (12, 0) else "A100"
+    return "RTX 5090 (sm_120a build of the sm_80 path)" if cc == (12, 0) else "RTX A5000 / A6000 (sm_86 build of the sm_80 path)" if cc == (8, 6) else "A100"
 
 
 def _call_reason(module, single, cond, pair, mask, *, a100: bool = False) -> str | None:

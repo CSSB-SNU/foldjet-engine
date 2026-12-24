@@ -10,6 +10,21 @@ Detailed notes of every release, including those before 1.0.2, are in [docs/rele
   kernels of its GPU (34-106 MB instead of 279 MB), on first use when no extra was installed. Offline machines and images: install the extra.
   `FOLDJET_ENGINE_NO_KERNEL_DOWNLOAD=1` turns the first-use download off.
 
+## [1.0.5] - 2026-12-17
+
+- New: kernels for the OpenDDE-v2 (single / pair 512) and Mol-1 (pair 448 / 320, MSA 192) layer widths, inference and training, on the H100
+  and the A100: triangle multiplication, triangle attention, MSA pair-weighted averaging (8 x 8 heads), attention with pair bias,
+  outer product mean, transition, LayerNorm, and the token DiT (conditioning 512, pair 448). Existing widths and their kernels are unchanged.
+- Fixed: OpenDDE-v2 at 16 samples (structural-token pair of 3968 tokens) no longer runs out of memory on an 80 GB card: the 512-wide
+  triangle multiplication runs its hidden channels in two halves above 30 GiB of planes.
+- RTX 5090: these widths are not developed there. Modules whose cuda backend refuses a width run on Triton, then PyTorch
+  (`engine.unsupported` in FoldJet); details in the release notes. B200: unchanged; the new widths are not measured there.
+- The H100 kernels are now two wheels (`foldjet-engine-kernels-sm90-cu129` and the new `-part2`), as the B200 ones are, because one wheel would exceed
+  PyPI's 100 MiB limit.
+- Launch-config tables: keys for the new widths added without changing the table version (existing measurements stay current).
+
+[Full notes](docs/release-notes/RELEASE_NOTES_1.0.5.md)
+
 ## [1.0.4] - 2026-12-16
 
 - Fixed: weight-derived caches identified weights by memory address. After a model was freed, another model in the same process could
