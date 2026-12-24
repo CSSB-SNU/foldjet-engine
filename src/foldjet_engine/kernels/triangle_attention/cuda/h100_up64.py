@@ -41,6 +41,12 @@ def nofill() -> bool:
     return _sw.ENV.get("FJE_TRIATTN_NOFILL", "0") == "1"
 
 
+def kvsplit() -> int:
+    """`FJE_TRIATTN_KVSPLIT` (default 0 = OFF: opt-in, read at TRACE time): the granule-16 key-side backward is `triattn_bwd_ugs_sm90.cu`: the last key tile of a length off the 128 granule is a masked
+    128-key task (no 64-key tail tasks); 1: the last partial wave of 2-pair-row tasks is also cut into 1-row tasks (when they fit one half-length wave); 2: the masked tile only."""
+    return int(_sw.ENV.get("FJE_TRIATTN_KVSPLIT", "0"))
+
+
 AF2_FUSED_128 = _sw.ENV.get("FJE_TRIATTN_AF2_FUSED_128", "0") == "1"
 
 
@@ -138,12 +144,12 @@ def padded_cols(length: int) -> int:
     return -(-length // 128) * 128
 
 
-def _ext(stem: str, name: str, defs: tuple[str, ...] = (), fine: bool = False, nofill_: bool = False):
+def _ext(stem: str, name: str, defs: tuple[str, ...] = (), fine: bool = False, nofill_: bool = False, split_: bool = False):
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name=f"triattn_h100_{name}{tag}{('_g16n' if nofill_ else '_g16') if fine else ''}_v1",
-        sources=[str(_SRC / f"{stem}_{('ugn' if nofill_ else 'ug') if fine else 'up'}_sm90.cu")],
+        name=f"triattn_h100_{name}{tag}{('_g16n' if nofill_ else '_g16s' if split_ else '_g16') if fine else ''}_v1",
+        sources=[str(_SRC / f"{stem}_{('ugn' if nofill_ else 'ugs' if split_ else 'ug') if fine else 'up'}_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
@@ -162,9 +168,9 @@ def core_t64(defs: tuple[str, ...] = (), fine: bool = False, nofill_: bool = Fal
 
 
 @functools.lru_cache(maxsize=None)
-def bwd(defs: tuple[str, ...] = (), fine: bool = False):
+def bwd(defs: tuple[str, ...] = (), fine: bool = False, split_: bool = False):
     """delta / key side / query side for any S % 64 == 0 (``triattn_bwd_up_sm90.cu``)."""
-    return _ext("triattn_bwd", "bwd_up64", defs, fine)
+    return _ext("triattn_bwd", "bwd_up64", defs, fine, False, split_)
 
 
 def _vec32(t, like):
@@ -219,7 +225,8 @@ def train_backward(
     x = pair.contiguous().view(-1, C)
     rw, slabs = q8_plan(B, L, L, torch.cuda.get_device_properties(pair.device).multi_processor_count)
     fine_ = fine(L)
-    m, bw = front_tail(fine_), bwd(() if rw == 4 else (f"TB_RW={rw}",), fine_)
+    ksplit = kvsplit() if fine_ else 0
+    m, bw = front_tail(fine_), bwd(() if rw == 4 else (f"TB_RW={rw}",), fine_, ksplit > 0)
     w4, wo16 = packs if packs else hs._pack_params(wq, wk, wv, wg, wb, wo)[::2]
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
@@ -231,7 +238,7 @@ def train_backward(
         dpair = torch.zeros_like(dpair)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
-    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
+    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, *((None, None, False, 1 if ksplit == 1 else 0) if ksplit else ()))
     dq = bw.triattn_bwd_q(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, slabs=slabs, fresh=FRESH_DBIAS)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)

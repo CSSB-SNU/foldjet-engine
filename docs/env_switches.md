@@ -47,6 +47,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FJE_TRIATTN_AF2_FUSED_128` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/triattn_h100_sm90.py:377` |
 | `FJE_TRIATTN_FINE` | — | — | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/__init__.py:56` |
 | `FJE_TRIATTN_FUSED_NOWG` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/triattn_h100_sm90.py:35` |
+| `FJE_TRIATTN_KVSPLIT` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_up64.py:47` |
 | `FJE_TRIATTN_L2H` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sm90.py:970` |
 | `FJE_TRIATTN_NOFILL` | — | — | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/__init__.py:57` |
 | `FJE_TRIMUL_FLAT_D128` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py:33` |

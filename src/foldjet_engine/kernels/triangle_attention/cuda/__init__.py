@@ -64,6 +64,8 @@ def prebuild(target, rows):
             yield ft.partial(h100_up64.bwd, ("TB_RW=3",))  # the query side's 6-row groups (``h100_up64.q8_plan``)
             yield ft.partial(h100_up64.bwd, (), True)
             yield ft.partial(h100_up64.bwd, ("TB_RW=3",), True)
+            yield ft.partial(h100_up64.bwd, (), True, True)  # the split key side (opt-in ``FJE_TRIATTN_KVSPLIT``)
+            yield ft.partial(h100_up64.bwd, ("TB_RW=3",), True, True)
         # the len64 tail-tile copies (lengths that are multiples of 64, not of 128: h100_t64): the same loaders the dispatch calls
         if needs(like="_t64_sm90"):
             from . import h100_t64
