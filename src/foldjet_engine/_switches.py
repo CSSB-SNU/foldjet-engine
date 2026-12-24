@@ -50,6 +50,7 @@ NAMES: frozenset[str] = frozenset(
         "FJE_TRIATTN_FINE",
         "FJE_TRIATTN_FUSED_NOWG",
         "FJE_TRIATTN_L2H",
+        "FJE_TRIATTN_NOFILL",
         "FJE_TRIMUL_FROZEN_AF2",
         "FJE_TRIMUL_FROZEN_BWD",
         "FJE_TRIMUL_ROWPAD_AF2",

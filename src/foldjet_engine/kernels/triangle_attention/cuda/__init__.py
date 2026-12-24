@@ -54,9 +54,11 @@ def prebuild(target, rows):
         if needs("triangle_attention_fwd_sm90"):
             yield h100_up64.core_t64
             yield ft.partial(h100_up64.core_t64, (), True)  # the granule-16 copy (opt-in ``FJE_TRIATTN_FINE``: a length that is a multiple of 16, not of 64)
+            yield ft.partial(h100_up64.core_t64, (), True, True)  # + the LSE buffer from a once-filled chunk inside a capture (``FJE_TRIATTN_NOFILL``)
         if needs("triangle_attention_front_sm90", "triangle_attention_tail_sm90", "triangle_attention_gate_bwd_sm90", "triangle_attention_head_bwd_sm90", "triangle_attention_wgrad_sm90"):
             yield h100_up64.front_tail
             yield ft.partial(h100_up64.front_tail, True)
+            yield ft.partial(h100_up64.front_tail, True, True)  # + the delta buffer from a once-filled chunk (``FJE_TRIATTN_NOFILL``)
         if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90"):
             yield h100_up64.bwd
             yield ft.partial(h100_up64.bwd, ("TB_RW=3",))  # the query side's 6-row groups (``h100_up64.q8_plan``)

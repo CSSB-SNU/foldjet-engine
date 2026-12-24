@@ -35,6 +35,12 @@ ENABLED = _sw.ENV.get("FJE_UP64", "1") != "0"
 #: True (`FJE_TRIATTN_AF2_FUSED_128=1`; default OFF: opt-in, set before a graph is captured): the AlphaFold 2 form (gate / out-projection bias, update-only) at a MULTIPLE OF 128 also runs
 #: on these kernels (it takes the width-generic route otherwise: a judged route).  The Boltz-flavour call (no biases, with residual) at a multiple of 128 never does
 #: (the original fused kernels serve it).
+#: True (`FJE_TRIATTN_NOFILL=1`; default OFF: opt-in, read at TRACE time): the granule-16 kernels (`FINE`) take the forward's LSE rows and the gate backward's delta rows (their padded columns
+#: +inf / 0) from chunks filled once per CUDA-graph capture instead of one fill launch per call (`h100_sources/*_ugn_sm90.cu`, `nofill.cuh`); same kernels, bit-identical results.
+def nofill() -> bool:
+    return _sw.ENV.get("FJE_TRIATTN_NOFILL", "0") == "1"
+
+
 AF2_FUSED_128 = _sw.ENV.get("FJE_TRIATTN_AF2_FUSED_128", "0") == "1"
 
 
@@ -132,27 +138,27 @@ def padded_cols(length: int) -> int:
     return -(-length // 128) * 128
 
 
-def _ext(stem: str, name: str, defs: tuple[str, ...] = (), fine: bool = False):
+def _ext(stem: str, name: str, defs: tuple[str, ...] = (), fine: bool = False, nofill_: bool = False):
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name=f"triattn_h100_{name}{tag}{'_g16' if fine else ''}_v1",
-        sources=[str(_SRC / f"{stem}_{'ug' if fine else 'up'}_sm90.cu")],
+        name=f"triattn_h100_{name}{tag}{('_g16n' if nofill_ else '_g16') if fine else ''}_v1",
+        sources=[str(_SRC / f"{stem}_{('ugn' if nofill_ else 'ug') if fine else 'up'}_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
 
 
 @functools.lru_cache(maxsize=None)
-def front_tail(fine: bool = False):
+def front_tail(fine: bool = False, nofill_: bool = False):
     """front / tail / gate backward / head backward / parameter gradients for any L % 64 == 0 (``triattn_front_up_sm90.cu``)."""
-    return _ext("triattn_front", "front_up64", (), fine)
+    return _ext("triattn_front", "front_up64", (), fine, nofill_)
 
 
 @functools.lru_cache(maxsize=None)
-def core_t64(defs: tuple[str, ...] = (), fine: bool = False):
+def core_t64(defs: tuple[str, ...] = (), fine: bool = False, nofill_: bool = False):
     """The bf16 training forward core, 128-query / 128-key tiles with the 64-wide tail (``triattn_t64_up_sm90.cu``)."""
-    return _ext("triattn_t64", "core_up64", defs, fine)
+    return _ext("triattn_t64", "core_up64", defs, fine, nofill_)
 
 
 @functools.lru_cache(maxsize=None)
@@ -185,7 +191,7 @@ def train_forward(
         x, lw, lb, eps, w4, wb16, mask if mask is not None else empty.bool(), B, L, D**-0.5, trans, False, True, True
     )
     shp = (B, L, L, H, D)
-    o, lse, _, _ = core_t64((), fine_).triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
+    o, lse, _, _ = core_t64((), fine_, fine_ and nofill()).triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
     gb, bo = _vec32(gate_bias, x), _vec32(out_bias, x)
     if gb is not None:
@@ -220,7 +226,7 @@ def train_backward(
     drop = drop if drop is not None else empty.bfloat16()
     dbias = (torch.empty if FRESH_DBIAS else torch.zeros)(B, H, L, L, device=x.device, dtype=torch.float32)
     dy = dy.contiguous().view(-1, C)
-    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
+    do, dg, delta, dpair, dwo_part = (front_tail(fine_, True) if fine_ and nofill() else m).tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
     if update:
         dpair = torch.zeros_like(dpair)
     shp = (B, L, L, H, D)
