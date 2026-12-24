@@ -3032,17 +3032,18 @@ packages:
   - pyyaml
   - cuda-bindings
   - ninja
-  - foldjet-engine-kernels-sm90-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm90-cu129-part2==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm80-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm120-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm100-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
-  - foldjet-engine-kernels-sm100-cu129-part2==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux'
   - cuequivariance-torch>=0.12,<0.13 ; extra == 'baselines'
   - flash-attn-4 ; extra == 'flash'
   - ruff==0.16.9 ; extra == 'dev'
   - pyright ; extra == 'dev'
   - matplotlib ; extra == 'dev'
+  - foldjet-engine-kernels-sm90-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'h100'
+  - foldjet-engine-kernels-sm90-cu129-part2==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'h100'
+  - foldjet-engine-kernels-sm80-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'a100'
+  - foldjet-engine-kernels-sm120-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'rtx5090'
+  - foldjet-engine-kernels-sm100-cu129==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'b200'
+  - foldjet-engine-kernels-sm100-cu129-part2==1.0.5 ; python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'b200'
+  - foldjet-engine[h100,a100,rtx5090,b200] ; extra == 'all'
   requires_python: '>=3.10'
 - pypi: git+https://github.com/huggingface/transformers.git?rev=ef32577f55da19a4989cd7b22e004dc43a4998cb#ef32577f55da19a4989cd7b22e004dc43a4998cb
   name: transformers
