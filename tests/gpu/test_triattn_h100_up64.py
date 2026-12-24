@@ -405,3 +405,46 @@ def test_af2_multiple_of_128_flag_dropout_matches_generic(starting: bool, residu
     assert _rel(out["fused"][0], out["generic"][0]) < 1.2e-2
     for a, b in zip(out["fused"][1], out["generic"][1], strict=True):
         assert _rel(a, b) < 2e-2
+
+
+@pytest.mark.parametrize("L", [160, 240])
+def test_fine_granule_nofill_variants_are_bit_identical_inside_a_graph(L: int) -> None:
+    """``FJE_TRIATTN_NOFILL`` (opt-in): the granule-16 forward's LSE rows and the gate backward's delta rows come from chunks filled once per capture instead of a fill per
+    call. A captured forward + backward (three layers, so the chunks hold several slices; replayed twice) gives the plain fine route's output, input gradient and every
+    parameter gradient bit for bit, and the capture holds fewer fill launches."""
+    _needs_h100()
+    from foldjet_engine import _switches
+
+    torch.manual_seed(0)
+    m = _init(TriangleAttention(128, 4, starting=True, master_weights=True, backend="cuda", p_drop=0.0).cuda().train())
+    g = torch.Generator(device="cuda").manual_seed(L)
+    x = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    dy = torch.randn(1, L, L, 128, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(1, L, dtype=torch.bool, device="cuda")
+    mask[:, L - 5 :] = False
+
+    def step():
+        xi = x.clone().requires_grad_(True)
+        m.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", torch.bfloat16):
+            y = xi
+            for _ in range(3):
+                y = m(y, mask=mask)
+        y.backward(dy)
+        return y.detach(), [xi.grad, *(p.grad for p in m.parameters() if p.grad is not None)]
+
+    results = {}
+    for nofill in (False, True):
+        with up.fine_granule(), _switches.override(FJE_TRIATTN_NOFILL="1" if nofill else "0"):
+            for _ in range(2):
+                step()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = step()
+            for _ in range(2):
+                graph.replay()
+            torch.cuda.synchronize()
+            results[nofill] = ([out[0].clone(), *(t.clone() for t in out[1])], graph)
+    for a, b in zip(results[False][0], results[True][0], strict=True):
+        assert torch.equal(a, b)

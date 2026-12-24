@@ -48,6 +48,15 @@ def _tile_shape(msa: torch.Tensor, widths: tuple) -> tuple[int, int] | None:
     return s + s % 2, -(-n // 128) * 128
 
 
+def _pair_short(msa: torch.Tensor, pair: torch.Tensor, widths: tuple) -> bool:
+    """``msa`` [1, S, N, d] is already whole tiles (:func:`_tile_shape` is None: a caller padded a stack of MSA blocks once, `pad_msa_stack`) and the pair is
+    the real [1, L, L, d] with L < N: the call pads the pair to N (its key mask is N wide already)."""
+    return (
+        tuple(widths) == (64, 128, 8, 32) and msa.dim() == 4 and pair.dim() == 4 and msa.shape[0] == 1 and pair.shape[0] == 1 and pair.shape[1] == pair.shape[2]
+        and pair.shape[1] < msa.shape[2] and _tile_shape(msa, widths) is None
+    )
+
+
 class OuterProduct(BackendModule):
     """Outer product single representation to pair representation.
 
@@ -986,6 +995,20 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         """(d_msa, d_pair, n_head, d_hidden per head)."""
         return (self.to_value.weight.shape[1], self.to_bias.weight.shape[1], self.n_head, self.to_value.weight.shape[0] // self.n_head)
 
+    def stack_tile_shape(self, msa: torch.Tensor) -> tuple[int, int] | None:
+        """``(S, N)`` a STACK of MSA blocks should carry its MSA at on the H100 cuda route (one batch, bf16): the shape every block of the stack pads this
+        module's call to anyway (N a multiple of 128, S even). A caller that pads the MSA ONCE (zero MSA, False key mask), runs the blocks on the padded MSA
+        (this module pads only the pair, the MSA transition runs on the padded rows) and reads the real region through views, replaces a pad copy and a
+        cut copy of every block by one pad; the kernels and the real region's results are the per-call padded route's. None: not that route, or no padding
+        needed."""
+        if (
+            self.backend != "cuda" or not msa.is_cuda or msa.dtype != torch.bfloat16 or msa.dim() != 4 or msa.shape[0] != 1
+            or torch.cuda.get_device_capability(msa.device) != (9, 0)
+        ):
+            return None
+        tile = _tile_shape(msa, self._widths())
+        return tile if tile is not None and tile[0] == msa.shape[1] else None  # an odd depth pads its own row per call (a pad row carried through the stack is not the zero row)
+
     def _trains(self) -> bool:
         """The call takes the kernels' autograd function: grad recording, or the live row dropout of training mode."""
         return torch.is_grad_enabled() or (self.training and self.drop_msa.p_drop > 0)
@@ -1029,6 +1052,10 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
 
         if _h100_batch(msa):  # B > 1: one sample at a time (forward_cuda), each as its B == 1 call
             return pwa_train.refusal(*_sample(0, msa, pair), *self._widths())
+        if _pair_short(msa, pair, self._widths()):  # a stack-padded MSA: the pair is padded to its width by _forward_cuda (the padded keys must be masked)
+            if mask is None:
+                return "a pair shorter than the MSA (a stack-padded MSA) needs the key mask"
+            pair = pair.new_empty((1, msa.shape[2], msa.shape[2], 1))
         tiled = _tile_shape(msa, self._widths())
         if tiled is not None:  # padded to whole tiles by _forward_cuda: judge the padded shape
             msa, pair = msa.new_empty((1, tiled[0], tiled[1], 1)), pair.new_empty((1, tiled[1], tiled[1], 1))
@@ -1051,6 +1078,9 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             return torch.cat([self._forward_cuda(*_sample(b, msa, pair, mask)) for b in range(msa.shape[0])])
         from foldjet_engine.kernels.integrations import pwa_train
 
+        if _pair_short(msa, pair, self._widths()):  # the MSA entered whole tiles (a stack padded once): only the pair and its key mask are short
+            extra = msa.shape[2] - pair.shape[1]
+            return self._forward_cuda(msa, F.pad(pair, (0, 0, 0, extra, 0, extra)), mask)
         tiled = _tile_shape(msa, self._widths())
         if tiled is not None:  # N a multiple of 64 (a design model's bucket) or an odd depth: padded keys are masked, padded rows dropped
             s, n = msa.shape[1], msa.shape[2]

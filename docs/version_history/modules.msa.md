@@ -191,3 +191,9 @@ Each entry: `- **N** (date): text`.
   projection in one read of the pair, fp32 or bf16 pair; backward fused likewise, the weight gradients by a torch composition when asked) and an MSA of at most
   4 rows runs the module's own attention statements around it (the H100 core's 128-query tiles and dbias pass lose to them at these depths). `update_only`
   (all `_AF2MSAAttentionBase` modules) returns the dropped update, not `msa + update`.
+
+- (2026-12-24, z2bd1): `MSAPairWeightedAveraging.stack_tile_shape(msa)` and the pair-short call: an MSA that a caller padded to whole tiles ONCE (N a multiple of 128, S even, zero MSA, False key mask) with the real `[1, L, L, d]` pair is served
+  (`_pair_short`: the module pads only the pair to the MSA's width; the key mask must be given). `foldjet.modules.engine.graph.run_msa_stack` pads the MSA stack's MSA once and the blocks' MSA transition runs on the padded rows,
+  replacing one pad copy plus one cut copy (a strided clone inside the MSA transition) per block. Forward bit-identical to the per-call padded route, gradients equal to 1e-6 (relative rms; fp32 weight-gradient reduction order).
+  No `.cu` touched, no `backend_versions` bump (nothing in the judged routes changes: a call whose MSA is already padded and whose pair is as wide as the MSA takes the old branch).
+  BoltzDesign1 (real 229 tokens, extent 240, 1024 MSA rows, 4 MSA blocks): the strided bf16 copies per step 45 -> 36 calls, 1.45 -> 1.03 ms; kernel time of the captured step -0.35 ms.

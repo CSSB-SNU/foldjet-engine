@@ -69,3 +69,14 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   with live row dropout, `residual=False` and the frozen-weights `_nowg` backward); accuracy vs float64 as the padded route (y 3.0e-3, worst gradient 6.9e-3 relative rms, bf16). One sample, bf16, d128, any L > 16 with
   R <= Lp. Default ON, switch `FJE_TRIMUL_ROWPAD_AF2=0` (read at call time); no `.cu` touched, no prebuild key changes, no `backend_versions` bump (the judged AF2 TriMul cases are at multiples of the granule and do not reach it).
   Module fwd+bwd (CUDA graph, 5 rounds): L176 1.27x, L200 1.31x, L208 1.31x, L224 1.29x, L240 1.26x (both directions, design and train weight modes).
+
+## BoltzDesign1 at extent 240 (z2bd1, 2026-12-24)
+
+- (2026-12-24, z2bd1): BoltzDesign1 (binder 100, pdl1, real 229 tokens, extent 240 = FINE + ROWPAD_D128) against the bucket-64 step (extent 256), captured step. Two engine changes since n3bd1:
+  the MSA stack pads its MSA once (`modules.msa.md`: `stack_tile_shape` / `run_msa_stack`) and the granule-16 attention's LSE / delta padding rows come from chunks filled once per capture
+  (`FJE_TRIATTN_NOFILL`, `kernels.triangle_attention.cuda.h100_up64.md`). Process-alternating (A / C / C+NOFILL, 6 reps each, the step's median of 152 replays; the A arm moves between 123.2 and 124.7 ms from process to process):
+  A 124.69-124.74 (123.16 once), C (FINE + ROWPAD_D128 + MSA stack padded once) 122.33-122.35, C + NOFILL 121.67-121.70 ms. Same-process alternating (`tools/design_measure/mosaic_extent_ab.py`, `AB_MODEL=boltzdesign1`, 7 reps, first two dropped):
+  old (64 bucket) 122.859 ms (spread 122.836-122.943) vs new 120.679 ms (120.661-120.706) = **1.018x**, short of 1.05x. Where the rest is: Transition (10 ms of kernels at extent 256) gains 0 at 240 (another agent's, 64-row tile);
+  the D128 row-plane kernels B1 / K3 / K1 (9.7 / 4.4 / 4.8 ms) gain 0.7 / 0.3 / 2.3 % where 6.25 % of rows is cut: their grids are persistent over 128-token tiles, 2 x 240 = 480 tiles against 2 x 256 = 512 on 132 SMs is 4 waves either way
+  (3.64 vs 3.88 waves), so a row cut between 199 and 264 rows does not shorten them (needs a finer tile split, a new kernel variant, not done). Other lengths (binder 68 / 132 / 196 = 197 / 261 / 325 tokens, extents 208 / 272 / 336
+  against 256 / 320 / 384): 1.17x / 1.165x / 1.18x (process-alternating, one rep each; 197 also same-process: 1.167x).

@@ -35,3 +35,11 @@
   caller keep the padded-to-128 route). The AlphaFold 2 design connector (`foldjet.design.connector.af2_fine_kernels`, entered by `design.af2.connect`) uses it on an H100, together with the 16-row design extent
   (`af2_extent`). AF2 flavour at 144 / 176 / 208 / 224, both directions, residual and update-only, fwd+bwd, CUDA graph: 2.7 / 2.4 / 1.85 / 1.78x over the padded route; relative rms vs float64 of y and of the worst
   gradient 1.9e-3 / 7.1e-3 (the padded route 2.0e-3 / 7.7e-3): not worse. `tools/af2_pad/triattn_fine_acc.py`.
+
+- (2026-12-24, z2bd1): `FJE_TRIATTN_NOFILL` (`h100_up64.nofill()`, default OFF, read at trace time; new sources `h100_sources/triattn_front_ugn_sm90.cu`, `triattn_t64_ugn_sm90.cu`, `nofill.cuh`; extensions `triattn_h100_front_up64_g16n_v1`, `triattn_h100_core_up64_g16n_v1`):
+  the granule-16 forward's LSE rows (padded to 64 with +inf) and the gate backward's delta rows (padded with 0) were `torch::full` / `torch::zeros` in the `*_ug_sm90.cu` sources: one fill launch per call (about 270 per BoltzDesign1 step).
+  The `_ugn_` files include the unchanged `_ug_` sources with those two calls redirected to `nofill::filled`, which inside a CUDA-graph capture slices consecutive 256-byte-aligned ranges out of a 64 MiB chunk
+  filled ONCE per capture (one fill node per chunk; the kernels write every real column, the pad columns keep the value); outside a capture it is the plain `at::full`. The existing `_ug_` / `_up_` sources are not edited
+  (prebuild keys of existing artifacts unchanged; two new cubins added). Output, input gradient and every parameter gradient are bit-identical to the plain fine route (pytest
+  `test_fine_granule_nofill_variants_are_bit_identical_inside_a_graph`). The design connector's `boltz_fine_kernels` turns it on for Mosaic / BoltzDesign1 captures. BoltzDesign1 (binder 100, pdl1, real 229 tokens, extent 240) captured step:
+  fill launches 459 -> 191 per step, kernel time -0.3 ms (see `kernels.integrations.trimul_h100.md` for the combined step numbers).
