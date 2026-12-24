@@ -664,3 +664,14 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   `FJE_TRIMUL_TAILPACK_K1` to 1 (`TAIL_DEFAULT`). The switches still win when set (`0` = opt out). Every other caller (no flag, `h100_inference.rowpad_k3`) keeps default
   off. Bit-identical (y maxdiff 0), graph-replay safe, no `version` / `backend_versions` bump (the judged TriMul / Pairformer cases never set the flag: route unchanged).
   The four tail kernels are in the prebuild plan (`_rfd4_h100`): `mw_b200style_k1_direct[_bal]_tp`, `mw_b200style_k3_static[_bal]_tp`. Tests: `tests/gpu/test_trimul_tailpack.py`.
+- (2026-12-24, v1rfd, default OFF, experimental, measured: no keep): `TriangleMultiplication` H100 any-L (ROWPAD) inference at D384 / hidden 256, one sample --
+  two additive variants of the K3 / K1 on the RFD4 tight extents 208 / 272 / 336.
+  `FJE_TRIMUL_ANYL_K3` = the software-pipelined k3pipe (previous item's epilogue under the next item's gate MMAs) on the ROWPAD work items
+  (`kernels/trimul_inproj/cuda/h100_b200style_k3pipe_rowpad.py`, a text patch of `k3pipe.cu`; plain, with `FJE_TRIMUL_TAILPACK=1` tail-packed items, with `=2`
+  wave-balanced units; the tail's descriptors / statistics reads are compile-time per item kind -- a runtime `tl` branch there cost 25 % of the trunk). y bit-identical to the
+  unpipelined route in all three forms (`tests/gpu/test_trimul_anyl_pipe.py`, L 65 / 144 / 160 / 200 / 208 / 272 / 336).
+  `FJE_TRIMUL_ANYL_K1` = the unified-ring K1 (`h100_b200style_k1_uring.front`, FOLD64 gate: planes differ in the last bits, trunk maxdiff ~1 bf16 ulp class) on the padded-plane geometry.
+  RFD4 trunk (14 layers, graph, alternating, 9 warm reps) vs the current best (tail-packed balanced K3 + tail-packed K1): pipelined K3 1.004 / 0.996 (272; plain / tail / tail+bal),
+  uring K1 0.971 / 0.986 / 1.006 (208 / 272 / 336; its 64-token tail chunk wastes what the ring saves; tail-packing the ring is the open piece, ceiling ~2.5 % of the trunk).
+  cuBLASLt contraction (planes 256, bit-equal candidates only): 208 / 272 level (<= 1.009), 336 outgoing 1.079 (166, 2, 5) / incoming 1.060 (32, 6, 5): not added to `LT_CONFIGS`
+  (0.7 % of the trunk). No `version` / `backend_versions` change, no judged case affected.

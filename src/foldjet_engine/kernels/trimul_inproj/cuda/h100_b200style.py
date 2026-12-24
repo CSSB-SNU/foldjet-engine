@@ -785,7 +785,8 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, tail=False):
 
         mode = _sw.ENV.get("FJE_TRIMUL_TAILPACK", TAIL_DEFAULT[0] if tail else "0")   # "1": tail-packed work items; "2": and the wave-balanced schedule (full waves, then the last tiles cut into column-block runs)
         tg = tail_geometry(n) if (bsz == 1 or n % 16 == 0) and mode in ("1", "2") and d == 384 else None
-        bn = cfg[0]
+        pipe3 = _sw.ENV.get("FJE_TRIMUL_ANYL_K3", "0") != "0" and bsz == 1 and d == 384 and h == 256
+        bn = 192 if pipe3 else cfg[0]   # k3pipe: static.PIPELINED[(384, 256)] = (192, 4)
         cj = -(-n // 64)
         tiles = -(-(rows * cj) // 2)
         bal3 = (0, 0)
@@ -797,7 +798,19 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, tail=False):
                 from . import h100_b200style_balance as _B
 
                 bal3 = _B.plan(tiles, num_sms(x.device.index), -(-d // bn))
-        kernel, smem = output_kernel(d, h, cfg, rowpad=True, xbuf=K3_XBUF.get(d, 1), extra=K3_EXTRA.get(d, ()), tail=tg is not None, bal=bool(bal3[0]))
+        elif pipe3 and mode == "2":
+            from . import h100_b200style_balance as _B
+
+            bal3 = _B.plan(tiles, num_sms(x.device.index), -(-d // 192))
+        if pipe3:
+            from .h100_b200style_k3pipe_rowpad import kernel as _pipe_kernel
+            from .h100_b200style_static import PIPELINED as _PIPE
+
+            cfg = _PIPE[(d, h)]
+            bn = cfg[0]
+            kernel, smem = _pipe_kernel(d, h, cfg, tail=tg is not None, bal=bool(bal3[0]), tg=tg[1] if tg is not None else 0)
+        else:
+            kernel, smem = output_kernel(d, h, cfg, rowpad=True, xbuf=K3_XBUF.get(d, 1), extra=K3_EXTRA.get(d, ()), tail=tg is not None, bal=bool(bal3[0]))
         fields = [
             I._map(tri, [64, 1, 64], [npad, prow, h], [npad * 2, prow * npad * 2]),
             I._map(x, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
@@ -868,7 +881,13 @@ def _run_rowpad(leaves, mask, direction, out=None, tail=False):
             from .h100_b200style_tailpack import tail_geometry
 
             tail_k1 = bsz == 1 and d == 384 and not tr_in and tail_geometry(n) is not None and _sw.ENV.get("FJE_TRIMUL_TAILPACK_K1", TAIL_DEFAULT[1] if tail else "0") == "1"
-            front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}), **({"tail": True} if tail_k1 else {}))
+            anyl_k1 = _sw.ENV.get("FJE_TRIMUL_ANYL_K1", "0") if (bsz == 1 and d == 384 and h == 256 and not tr_in) else "0"
+            if anyl_k1 != "0":   # the unified-ring (uring) K1 of the 128-multiple route on the padded-plane any-L geometry
+                from .h100_b200style_k1_uring import front as _uring_front
+
+                _uring_front(x, weights, token, gi, bi, ab, xs)
+            else:
+                front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}), **({"tail": True} if tail_k1 else {}))
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
             tri = _contract(ab, _per_direction(h, direction), 1 if tr_in else direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
