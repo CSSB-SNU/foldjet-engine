@@ -65,6 +65,7 @@ NAMES: frozenset[str] = frozenset(
         "FJ_T64_FLAGS",
         "FJ_TM_CLIP",
         "FJ_TM_DXN_LIVE",
+        "FJ_TM_DXNLN",
         "FJ_TM_FROZEN_FORMS",
         "FJ_TM_FROZEN_GLUE",
         "FJ_TM_K1F_BAL",

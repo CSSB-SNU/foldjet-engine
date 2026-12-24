@@ -124,6 +124,7 @@ PAD_SKIP = _sw.ENV.get("FJ_TM_PAD_SKIP", "1") != "0"
 FROZEN_GLUE = _sw.ENV.get("FJ_TM_FROZEN_GLUE", "1") != "0"
 #: Same route: the dxn GEMM runs per pair row over the R live key tokens (a strided batch of R GEMMs [R, 1280] x [1280, 256]) instead of the padded Lp tokens
 DXN_LIVE = _sw.ENV.get("FJ_TM_DXN_LIVE", "1") != "0"
+DXNLN = _sw.ENV.get("FJ_TM_DXNLN", "0") == "1"   # the dxn GEMM + LN_in backward kernel (h100_b200style_unpad_dxnln); read at import
 #: Same route: the backward K1 reads and writes only the live keys (dplane loads, dcat stores through key-clipped 3-D maps; no xn emission)
 CLIP = _sw.ENV.get("FJ_TM_CLIP", "1") != "0"
 #: The backward's [R, Lp] pair-mask plane of one token-mask tensor is built once per capture on the frozen unpadded route (False: per call).
@@ -154,6 +155,13 @@ def _frozen_wcat(wl, wlg, wr, wrg, wg):
         return torch.cat((w1, wg))
 
     return _capture.param_forms(("trimul_unpad_wcat",), (wl, wlg, wr, wrg, wg), build)
+
+
+def _frozen_wcat_t(wl, wlg, wr, wrg, wg, wcat):
+    """``_frozen_wcat`` transposed to [d, 4 h + d] (K-major B operand of the fused dxn kernel), once per parameter version."""
+    from foldjet_engine.kernels import _capture
+
+    return _capture.param_forms(("trimul_unpad_wcat_t",), (wl, wlg, wr, wrg, wg), lambda: wcat.t().contiguous())
 
 
 def _pair_mask(tok, brows, shared=False):
@@ -1291,6 +1299,16 @@ def backward(
             assert not unpad
             E.ln_apply(x.view(m, d), xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, bi, xn)
         dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True) if wgrad else None
+        dxnln = (
+            membwd and DXNLN and d == 256 and 2 * p + d == 1280 and unpad and _FROZEN[0] and PAD_SKIP and DXN_LIVE and not wgrad and wcat is not None and brows < n
+            and dcat.is_contiguous() and x.is_contiguous()
+        )   # h100_b200style_unpad_dxnln (FJ_TM_DXNLN, default off): the dxn GEMM with the LN_in backward in its epilogue
+        if dxnln:
+            from . import h100_b200style_unpad_dxnln as DXL
+
+            dx = T.take_input_grad(x)
+            DXL.dxn_lnin(dcat, _frozen_wcat_t(wl, wlg, wr, wrg, wg, wcat), x, dy2, xs, gi, dx, x.shape[1], n, brows)
+            return [dx, *(x.new_empty(0, dtype=torch.float32) for _ in leaves[1:])]
         if unpad and _FROZEN[0] and PAD_SKIP and DXN_LIVE and not wgrad and wcat is not None and brows < n:
             from ._h100_bmm_rect import _gemm as rect_gemm
 

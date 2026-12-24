@@ -17,6 +17,18 @@ MODE = os.environ.get("MODE", "time")
 OUTGOING = os.environ.get("OUTGOING", "1") == "1"
 
 
+def _tgt(k):
+    """The module an ARMS flag lives on: trimul_h100, h100_b200style or the fused dxn kernel module."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as HB
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_unpad_dxnln as DXL
+
+    return next(m for m in (trimul_h100, HB, DXL) if hasattr(m, k))
+
+
+def _val(v):
+    return bool(int(v)) if v in ("0", "1") else int(v)
+
+
 def build():
     torch.manual_seed(0)
     m = TriangleMultiplication(d_pair=256, d_hidden=256, outgoing=OUTGOING, p_drop=0.0, master_weights=True, backend="cuda").cuda()
@@ -42,6 +54,12 @@ def step(m, pair, cot, keep, lp):
 def main():
     m, pair, cot, keep, lp = build()
     print(f"L={L} lp={lp} rows={L + L % 2}", flush=True)
+    if MODE in ("prof", "ncu", "acc", "bit"):   # flags of the first ARM (name:flag=1,...) apply to the single-arm modes
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as HB
+
+        for fl in filter(None, (os.environ.get("ARMS", ":").split(";")[0].partition(":")[2]).replace("+", ",").split(",")):
+            k, v = fl.split("=")
+            setattr(_tgt(k), k, _val(v))
     for _ in range(3):
         step(m, pair, cot, keep, lp)
     torch.cuda.synchronize()
@@ -100,9 +118,9 @@ def main():
         outs = {}
         for arm in [a for a in os.environ.get("ARMS", "default:").split(";") if a]:
             name, _, flags = arm.partition(":")
-            for fl in filter(None, flags.split(",")):
+            for fl in filter(None, flags.replace("+", ",").split(",")):
                 k, v = fl.split("=")
-                setattr(TH if hasattr(TH, k) else HB, k, bool(int(v)))
+                setattr(_tgt(k), k, _val(v))
             outs[name] = step(m, pair, cot, keep, lp)
         ref = next(iter(outs.values()))
         for n, (y, dx) in outs.items():
@@ -119,10 +137,10 @@ def main():
     graphs = {}
     for arm in arms:
         name, _, flags = arm.partition(":")
-        for fl in filter(None, flags.split(",")):
+        for fl in filter(None, flags.replace("+", ",").split(",")):
             k, v = fl.split("=")
-            tgt = TH if hasattr(TH, k) else HB
-            setattr(tgt, k, bool(int(v)))
+            tgt = _tgt(k)
+            setattr(tgt, k, _val(v))
         for _ in range(3):
             step(m, pair, cot, keep, lp)
         torch.cuda.synchronize()
