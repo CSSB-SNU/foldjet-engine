@@ -753,3 +753,34 @@ k3 31.3 -> 29.8. It is a net loss: R = 230 is not a multiple of 8, so the plane 
 columns R..L-1 (now STORED, hence must be finite) need fix-up launches (dead rows y = x / dx = dy, zeroed strip of dl / dr): the call goes 316 -> 349 us, and the BoltzDesign1 step at 229 tokens goes 1.023x -> 0.979x
 against the 64 bucket. R = 232 (align 8) keeps 8 waves (928 tiles > 924). A finer tile (32 tokens) would need new wgmma tilings of B1 / B7 (m64 tiles today). Patch: `docs/h100/rejected/trimul_d128_live_rows_plane.diff`
 (`rowpad_d128_scope(live=...)`, `Plan.clip`; tests passed against float64: rms / max equal to the full-rows plane).
+
+
+## D128 flat tight-extent form: the pair's own L x L tokens (e-b1bd, 2026-12-24)
+
+`trimul_h100.update_flat_d128` (served inside `rowpad_d128_scope`, i.e. only for a caller whose pair extent is tight inside the 64 bucket; `FJE_TRIMUL_FLAT_D128=0` switches it off):
+a square pair of L % 16 == 0 rows (L not a multiple of 64) runs the native one-direction D128 kernels on its own L x L tokens, `h100_single.Plan` at n = L (its `n % 64` check is `n % 16`
+for a plane-free call), no key padding and no plane. Why that is exact: the frozen B1 and B7 members (`single_b1_nowg`, `b7_joint_nowg`) walk the pair token-flat
+(`tile = blockIdx.x + t x gridDim.x`, `row = tile x 64`; tensor maps over the flat [L^2, 128] tokens), so a 64-token tile may straddle a pair row; the only per-key
+operand of B1 is the dropout scale (`ds_rows`, rows `row % L + r`): the route is dropout 0, `ds` is ones with 64 extra rows (`_d128_forms(ds_extra=64)`), so a straddling tile reads ones (in bounds)
+where the per-token key would have wrapped. K1 / save-K3 are row-structured (tile = 1 row x 64 keys / 2 rows x 64 keys): the partial last key tile (48 of 64 keys at L240) is
+the tensor maps' extent clip (the same clip the unpadded form already used); the contractions are the square `_h100_bmm` ones at L. Nothing in a `.cu` file or a prebuild key changed.
+
+Tiles at L240: B1 / B7 900 (6.8 waves of 132, 7 rounds) instead of the plane's 960 (7.3 waves, 8 rounds); the 256 bucket 1024 (8 rounds). B7's 16 clusters deal 57 / 56 tiles each (60 on the plane).
+Kernel table of the BoltzDesign1 229-token step (one captured step, ms, graph replay; bucket 256 -> plane 240 x 256 -> flat 240 x 240): `b7_joint_nowg` 13.87 -> 13.10 -> 12.40, `single_b1_nowg` 9.71 -> 9.58 -> 8.63,
+`width_k1` 4.90 -> 4.73 -> 4.59, `save_k3` 4.40 -> 4.36 -> 4.31, the three plane contractions 7.57 -> 6.70 -> 6.62; kernel sum 123.25 -> 120.33 -> 118.35.
+
+Accuracy (`tests/gpu/test_trimul_flat_d128.py`, 26 passed in 7 s: L 144 / 176 / 208 / 240 / 272 / 304, both directions, full and partial masks, trainable and frozen weights, a captured pair of blocks): y, dx and every
+parameter gradient against float64 have the same rms / max as the row-padded plane's, to the printed digits (L240 frozen: y rms 3.14e-3 / max 2.66e-2, dx rms 1.006e-3 / max 8.32e-3 both routes).
+
+Whole step (BoltzDesign1 229 tokens = extent 240 against the 64 bucket 256, same-process alternating, 7 warm reps, spread <= 1.2 %): 122.895 -> 118.702 ms = **1.035x** (plane form 1.018-1.023x). The plane against the flat form,
+same process: 229 120.32 -> 118.43 ms (-1.6 %), 197 (extent 208) 107.24 -> 103.62 ms (-3.4 %); 197 against the 64 bucket 124.57 -> 103.55 = 1.203x, 261 (extent 272, process-alternating, 3 rounds) 210.3 / 211.8 / 210.3 -> 177.0 / 177.0 / 175.5 ms = 1.19x.
+Not reached: 1.05x at 229 (needs ~117.0 ms). What is left at 240 is wave quantisation of kernels outside this family: the triangle-attention kernels (`triattn_*`, `tri_head_bwd`, `tri_gate_bwd`, `tri_front`, `tri_tail`: ~50 ms
+of the step, 8 rounds at 240 and at 256 alike, `triattn_bwd_kv` is even 9.1 -> 10.6 ms at 240: 480 full + 480 half-empty 64-key tail tasks) and the D128 Transition (below).
+
+D128 Transition at M = 57600 rows (450 128-row tiles = 3.4 waves, 4 rounds; 512 tiles = 3.9 waves, 4 rounds at 256): the zero gain is the same quantisation. A tile is latency-bound (LayerNorm + a weight stream that does not shrink with the rows), so the
+64-row `tail` build that cuts the leftover tiles measured SLOWER than the plain schedule (`fused_sm90a.TAIL_BALANCE`, off; L192 n4 52.5 vs 42.0 us) and the saving (training) forward has no 64-row build at all (`t64_applies`: `save` -> ''); to drop a round it needs <= 396 tiles = 211 rows at L240,
+which the live rows (229) do not allow. No Transition change was made.
+
+Other lengths (flat against the pre-change plane form, same process unless stated; ms): BoltzDesign1 197 (extent 208) 107.24 -> 103.62; 261 / 325 (extents 272 / 336, process-alternating): 325 old 294.9 / 294.95, plane 249.5 / 249.4, flat 244.0 / 242.5 (1.21x against the 64 bucket);
+Mosaic 131 (extent 144) 72.02 -> 69.09, 195 (extent 208) 105.90 -> 102.29, 259 (extent 272, process-alternating, 2 rounds) 181.2 / 180.7 -> 177.3 / 177.3. No length regressed. Multiples of 64 do not take the route: BoltzDesign1 192 old 88.340 vs new 88.275 ms (1.0007x);
+at 256 the two arms run the same kernels and read 124.76 vs 127.22 (the second-built graph of an in-process pair runs 1-3 % slower in this harness, the effect noted for the triangle-attention A/Bs).

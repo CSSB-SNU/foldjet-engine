@@ -37,8 +37,9 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FJE_Q8_RW` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_up64.py:47` |
 | `FJE_Q8_SLABS` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_up64.py:60` |
 | `FJE_SHARE_PACK` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sm90.py:964` |
-| `FJE_T256_FROZEN_BWD` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fused_wide_sm90a.py:255` |
-| `FJE_T256_FROZEN_EPI` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fused_wide_sm90a.py:260` |
+| `FJE_T256_FROZEN_BWD` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fused_wide_sm90a.py:263` |
+| `FJE_T256_FROZEN_EPI` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fused_wide_sm90a.py:268` |
+| `FJE_T256_PAD128` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fused_wide_sm90a.py:205` |
 | `FJE_T64_ALL` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_t64.py:32` |
 | `FJE_T64_INFER` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_t64.py:223` |
 | `FJE_T64_NOSKIP` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_t64.py:25` |
@@ -48,6 +49,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FJE_TRIATTN_FUSED_NOWG` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/triattn_h100_sm90.py:35` |
 | `FJE_TRIATTN_L2H` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sm90.py:970` |
 | `FJE_TRIATTN_NOFILL` | — | — | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/__init__.py:57` |
+| `FJE_TRIMUL_FLAT_D128` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py:33` |
 | `FJE_TRIMUL_FROZEN_AF2` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py:28` |
 | `FJE_TRIMUL_FROZEN_BWD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:1385` |
 | `FJE_TRIMUL_ROWPAD_AF2` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:1037` |

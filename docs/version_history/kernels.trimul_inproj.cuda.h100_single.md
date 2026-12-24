@@ -31,3 +31,8 @@
 - (2026-12-24, q1af2): `Plan` no longer refuses a bias with `plane` (the `_unpad` K1 / save-K3 / B1 / B7 members already had the biased instantiations); new `forward_af2_unpad`, `backward_af2_unpad`,
   `backward_frozen_af2_unpad`, `_TrainingAF2Unpad`, `single_trimul_af2_unpad` (the unpadded pair [1, L, L, 128], plane = the pair mask [R, Lp], dropout scale [Lp, 128]). Used by
   `trimul_h100.af2_update_rowpadded` (see `kernels.integrations.trimul_h100.md`, AF2_ROWPAD). Python only: no `.cu` change.
+
+## Flat tight-extent form
+
+- (2026-12-24, e-b1bd): `Plan` takes `n % 16` (instead of `n % 64`) for a plane-free call, `flat_d128_on()` (`FJE_TRIMUL_FLAT_D128`, default on, read at trace time): the pair of L % 16 == 0 rows runs on its own L x L tokens
+  (B1 / B7 tiles may straddle a pair row; used by `trimul_h100.update_flat_d128`). Python only: no `.cu` change, no new extension, no `backend_versions` bump; calls at a multiple of 64 and the unpadded plane form are unchanged.

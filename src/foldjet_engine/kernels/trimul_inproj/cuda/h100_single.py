@@ -28,6 +28,12 @@ FROZEN_BWD = _sw.ENV.get("FJE_TRIMUL_FROZEN_BWD", "1") != "0"
 #: AlphaFold 2 (the biased members): opt-in (``FJE_TRIMUL_FROZEN_AF2=1``), off by default -- the BindCraft2 captured step gains 1.017x from it
 #: (below the 1.05x a change must give; docs/version_history/kernels.trimul_inproj.cuda.h100_single.md)
 FROZEN_AF2 = _sw.ENV.get("FJE_TRIMUL_FROZEN_AF2", "0") == "1"
+#: The flat tight-extent form (``trimul_h100.update_flat_d128``): a square pair of L % 16 == 0 rows (L not a multiple of 64) runs on its own L x L tokens --
+#: B1 / B7 tile the token-flat plane in 64-token tiles that may straddle a pair row (L^2 / 64 tiles), K1 / K3 take the partial last key tile through their
+#: tensor maps -- instead of the row-padded R x Lp plane. ``FJE_TRIMUL_FLAT_D128=0`` switches the route off (set before a graph is captured).
+def flat_d128_on() -> bool:
+    return _sw.ENV.get("FJE_TRIMUL_FLAT_D128", "1") != "0"
+
 
 
 @lru_cache(None)
@@ -131,8 +137,8 @@ class Plan:
             self.rect = x.shape[1] != n
             self.rows = rows = x.shape[0] * x.shape[1]
             bad = x.shape[1:] != (x.shape[1], n, 128) or (self.rect and (x.shape[0] != 1 or x.shape[1] > n or self.bias is not None))
-        if bad or n % 64 or n < 128 or x.dtype != torch.bfloat16:
-            raise ValueError("single H100 training requires BF16 D128 and a supported multiple of 64 (at least 128)")
+        if bad or n % (16 if plane is None and flat_d128_on() else 64) or n < 128 or x.dtype != torch.bfloat16:
+            raise ValueError("single H100 training requires BF16 D128 and a supported multiple of 64 (at least 128; 16 on the flat tight-extent form)")
         self.config = selection(n)
         self.weights = (wl, wlg, wr, wrg)
         self.mask = mask.reshape(rows, n).bfloat16().contiguous()

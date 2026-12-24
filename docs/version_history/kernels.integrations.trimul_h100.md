@@ -80,3 +80,8 @@ Dates of the measurements quoted in the code comments (moved out of the code).
   the D128 row-plane kernels B1 / K3 / K1 (9.7 / 4.4 / 4.8 ms) gain 0.7 / 0.3 / 2.3 % where 6.25 % of rows is cut: their grids are persistent over 128-token tiles, 2 x 240 = 480 tiles against 2 x 256 = 512 on 132 SMs is 4 waves either way
   (3.64 vs 3.88 waves), so a row cut between 199 and 264 rows does not shorten them (needs a finer tile split, a new kernel variant, not done). Other lengths (binder 68 / 132 / 196 = 197 / 261 / 325 tokens, extents 208 / 272 / 336
   against 256 / 320 / 384): 1.17x / 1.165x / 1.18x (process-alternating, one rep each; 197 also same-process: 1.167x).
+
+## Flat tight-extent D128 TriMul
+
+- (2026-12-24, e-b1bd): `update_flat_d128` (inside `rowpad_d128_scope`; `FJE_TRIMUL_FLAT_D128=0` off): a one-direction D128 training call at L % 16 == 0, L >= 128, L % 64 != 0 runs on the pair's own L x L tokens (no plane, no key padding); `_d128_forms(ds_extra=64)`.
+  BoltzDesign1 229 tokens (extent 240) against the 64 bucket: 122.895 -> 118.702 ms = 1.035x (plane form 1.018-1.023x); 197 (extent 208) 1.203x; 261 (extent 272) 1.19x. Test `tests/gpu/test_trimul_flat_d128.py`. See `docs/h100/trimul.md`.

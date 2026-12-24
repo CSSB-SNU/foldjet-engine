@@ -1040,22 +1040,22 @@ ROWPAD_AF2 = _sw.ENV.get("FJE_TRIMUL_ROWPAD_AF2", "1") != "0"
 _D128_FORMS = {}
 
 
-def _d128_forms(device, length, lp, rows, mask):
+def _d128_forms(device, length, lp, rows, mask, ds_extra=0):
     """The plane's pair mask [R, Lp] (bf16) and dropout scale [Lp, 128] (ones): shared across calls for an unmasked pair (outside a graph capture)."""
-    key = (device, length, lp, rows)
+    key = (device, length, lp, rows, ds_extra)
     if mask is None and key in _D128_FORMS:
         return _D128_FORMS[key]
 
     def build():
         keep = torch.zeros(1, lp, dtype=torch.bool, device=device)
         keep[:, :length] = True if mask is None else mask
-        return ((keep[:, :rows, None] & keep[:, None, :]).reshape(rows, lp).to(torch.bfloat16), torch.ones((lp, 128), dtype=torch.bfloat16, device=device))
+        return ((keep[:, :rows, None] & keep[:, None, :]).reshape(rows, lp).to(torch.bfloat16), torch.ones((lp + ds_extra, 128), dtype=torch.bfloat16, device=device))
 
     if mask is not None and mask.dtype == torch.bool and mask.shape == (1, length):
         # a masked call (the design step hands one mask to its N blocks): the plane mask is built once per capture, not per block call
         from foldjet_engine.kernels._capture import shared_form
 
-        return shared_form(("trimul_d128_forms", length, lp, rows), (mask,), build)
+        return shared_form(("trimul_d128_forms", length, lp, rows, ds_extra), (mask,), build)
     forms = build()
     if mask is None and not torch.cuda.is_current_stream_capturing():
         _D128_FORMS[key] = forms
@@ -1076,9 +1076,37 @@ def rowpad_d128_serves(module, pair: torch.Tensor, *, bidirectional: bool, enabl
     return lp if serves_single(module, _PaddedShape(pair, lp)) else None
 
 
+def update_flat_d128(module, pair, mask) -> torch.Tensor:
+    """``update`` of the D128 one-direction block at L % 16 == 0 on the pair's OWN L x L tokens (no key padding, no plane): B1 / B7 tile the L^2 token-flat
+    plane in 64-token tiles that may straddle a pair row (L^2 / 64 tiles: L240 900 tiles = 6.8 waves of 132 CTAs, where the R x Lp plane of the row-padded form
+    runs 960 = 7.3 waves, both 8), K1 / save-K3 take the partial last key tile through their tensor maps, the contractions run square at L.
+    Dropout 0 only (the dropout scale is ones, [L + 64, 128]: a straddling tile's B1 reads scale rows past L, all ones)."""
+    from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import single_trimul
+
+    length = pair.shape[1]
+    pair_mask, ones = _d128_forms(pair.device, length, length, length, mask, ds_extra=64)
+    out = single_trimul(
+        module.outgoing,
+        pair.contiguous(),
+        *(w if w.dtype in (torch.bfloat16, torch.float32) else w.to(pair.dtype).contiguous() for w in (module.to_left.weight, module.to_left_gate.weight, module.to_right.weight, module.to_right_gate.weight, module.to_gate.weight, module.to_out.weight)),
+        module.ln_pair.weight,
+        module.ln_pair.bias,
+        module.ln_out.weight,
+        module.ln_out.bias,
+        pair_mask,
+        ones,
+    )
+    return _native_caller_output(out, pair, *module.parameters(), force=True)
+
+
 def update_rowpadded_d128(module, pair, mask, lp: int) -> torch.Tensor:
     """``update`` of the D128 one-direction block on the key-axis-padded plane ``[1, L, Lp, 128]``: the padded key tokens masked out of
     every contraction (the exactness argument of ``update_padded``), the plane cut back to ``[1, L, L, 128]``. Dropout 0 only."""
+    from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import flat_d128_on
+
+    if pair.shape[1] % 16 == 0 and pair.shape[1] >= 128 and flat_d128_on():
+        return update_flat_d128(module, pair, mask)
     import torch.nn.functional as F
 
     from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
