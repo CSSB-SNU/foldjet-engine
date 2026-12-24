@@ -171,7 +171,7 @@ def requirement_dims(*modules: str) -> list[dict[str, str]]:
 
 # --------------------------------------------------------------------------------------------------- planning
 def plan(t: Target, only: Iterable[str] = ()) -> tuple[list[_nvcc.Spec], list[str]]:
-    """Every artifact the recipes ask for on ``t`` (deduplicated by key, plan order), and the problems found."""
+    """Every artifact the recipes ask for on ``t`` (deduplicated by key; within a family in name order, so two processes plan the same sequence), and the problems found."""
     specs: dict[str, _nvcc.Spec] = {}
     problems: list[str] = []
     only = set(only)
@@ -188,7 +188,7 @@ def plan(t: Target, only: Iterable[str] = ()) -> tuple[list[_nvcc.Spec], list[st
             except Exception as exc:  # reported, the other families still plan
                 problems.append(f"{family}: recipe {where} failed: {type(exc).__name__}: {exc}")
                 continue
-            for s in record(family, calls, problems):
+            for s in sorted(record(family, calls, problems), key=lambda s: (s.name, s.key)):  # name order: a recipe may expand variants from sets (hash order differs per process)
                 specs.setdefault(s.key, s)
     return list(specs.values()), problems
 
