@@ -19,12 +19,13 @@ with a warning ([1.0.0 notes](https://github.com/CSSB-SNU/foldjet-engine/blob/ma
 ```sh
 # the prebuilt kernels match torch 2.13 / CUDA 12.9 / CPython 3.12 (needs an NVIDIA driver for CUDA 12.9, R575 or newer):
 pip install "torch==2.13.*" --index-url https://download.pytorch.org/whl/cu129
-pip install foldjet-engine
+pip install foldjet-engine                  # the kernels of your GPU are downloaded on first use (34-106 MB, once)
+# or with them: pip install "foldjet-engine[h100]"   (a100, rtx5090, b200; all = the four, for images and offline machines)
 ```
 
-Python >= 3.10, PyTorch >= 2.8, Triton >= 3.3, Linux x86-64. On CPython 3.12 with torch 2.13 / CUDA 12.9 the prebuilt kernels of all
-four cards below come as dependency wheels and nothing compiles; elsewhere a CUDA kernel is compiled on first use (needs an `nvcc`
-matching torch's CUDA). Extras: `baselines` (cuEquivariance, for the `cueq` backend), `flash` (FlashAttention-4), `dev`.
+Python >= 3.10, PyTorch >= 2.8, Triton >= 3.3, Linux x86-64. On CPython 3.12 with torch 2.13 / CUDA 12.9 the four cards below have prebuilt
+kernels and nothing compiles: one wheel per card, installed by the card's extra or fetched on first use; elsewhere a CUDA kernel is compiled on first use (needs an `nvcc`
+matching torch's CUDA). Other extras: `baselines` (cuEquivariance, for the `cueq` backend), `flash` (FlashAttention-4), `dev`.
 Details, offline header setup and troubleshooting: [docs/install.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/install.md).
 
 ## Supported cards
