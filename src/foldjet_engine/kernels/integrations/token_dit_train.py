@@ -333,8 +333,28 @@ def _empty_uniform90(dev, A=None, L=None):
 
 def _owned_gemms90(single):
     """GEMMs whose captured scratch belongs to this graph, never a framework handle."""
+    # [cfp-b6] bf16 products through a memset-free cuBLASLt algorithm where one is bit-identical and faster (lt_nomemset; else the line as before)
+    from foldjet_engine.kernels.conditioned_transition.cuda import lt_nomemset
+
+    sel = lt_nomemset.for_device_h100(single.device)
     if not (_native90(single.device) and single.shape[0] == 5 and single.shape[2] in (384, 768)):
-        return torch.mm, _mm32, torch.addmm
+        if sel is None:
+            return torch.mm, _mm32, torch.addmm
+
+        def mm(a, b):
+            ref = lambda: torch.mm(a, b)
+            return sel.mm(a, b, None, ref) if a.dtype is BF and b.dtype is BF else ref()
+
+        def mm32(a, b):
+            ref = lambda: _mm32(a, b)
+            return sel.mm(a, b, None, ref, fp32_out=True) if a.dtype is BF and b.dtype is BF else ref()
+
+        def addmm(bias, a, b):
+            ref = lambda: torch.addmm(bias, a, b)
+            ok = a.dtype is BF and b.dtype is BF and bias.dtype is BF and bias.dim() == 1 and bias.is_contiguous()
+            return sel.mm(a, b, bias, ref) if ok else ref()
+
+        return mm, mm32, addmm
     from foldjet_engine.kernels.conditioned_transition.cuda.train import (
         owned_gemm_ext,
     )
@@ -343,13 +363,16 @@ def _owned_gemms90(single):
     tf32 = torch.backends.cuda.matmul.allow_tf32
 
     def mm(a, b):
-        return backend.owned_mm(a, b, tf32, False)
+        ref = lambda: backend.owned_mm(a, b, tf32, False)
+        return ref() if sel is None or a.dtype is not BF else sel.mm(a, b, None, ref)
 
     def mm32(a, b):
-        return backend.owned_mm(a, b, tf32, True)
+        ref = lambda: backend.owned_mm(a, b, tf32, True)
+        return ref() if sel is None or a.dtype is not BF else sel.mm(a, b, None, ref, fp32_out=True)
 
     def addmm(bias, a, b):
-        return backend.owned_addmm(bias, a, b, tf32)
+        ref = lambda: backend.owned_addmm(bias, a, b, tf32)
+        return ref() if sel is None or a.dtype is not BF else sel.mm(a, b, bias, ref)
 
     return mm, mm32, addmm
 
@@ -898,7 +921,9 @@ def _fwd_fake(single, cond, pair, mask, params, qk, eq, ek, fp32, heads, extra=N
     nox, hsave, rx1 = "nox" in act, "hsave" in act and "squeeze" not in act and "dexpand" not in act, "rx1" in act
     return [
         torch.empty_like(single),
-        *_saved_like(single, cond, pair, fp32, qk, heads, n, dp, bool(variant and variant[4]), nox, hsave, rx1, bool(variant and variant[5])),
+        *_saved_like(
+            single, cond, pair, fp32, qk, heads, n, dp, bool(variant and variant[4]), nox, hsave, rx1, bool(variant and variant[5])
+        ),
     ]
 
 
