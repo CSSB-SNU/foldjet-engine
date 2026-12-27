@@ -25,6 +25,9 @@ from foldjet_engine.kernels._compile import device_constant, opaque
 FUSED, GENERIC = 0, 1
 #: variant bits of the training ops (``_variant``)
 FLIP, UNTRANSPOSED, DUAL = 1, 2, 4
+#: Training of AF3's ending node (FLIP, no projection biases, d128 x 4 heads) on the fused kernels (front / tail / backward read the
+#: pair transposed; the bias is flipped between the front and the core, dbias flipped back): False = the width-generic path (control).
+FLIP_FUSED_TRAIN = True
 
 
 def _fused_shape(module, pair) -> bool:
@@ -120,7 +123,8 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | 
 
     if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1], train=True):
         return None
-    plain = _variant(module) == 0 and all(b is None for b in _biases(module))
+    # FLIP (AF3's ending node) with no other variant: the fused kernels + flip
+    plain = _variant(module) & ~(FLIP if FLIP_FUSED_TRAIN else 0) == 0 and all(b is None for b in _biases(module))
     if plain and module.n_head == 4 and d_pair == 128 and d_hidden == 128:
         return FUSED
     return GENERIC
@@ -390,7 +394,7 @@ def _fwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans)
+        out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans, bool(variant & FLIP))
         return [out, *saved]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
@@ -442,7 +446,7 @@ def _bwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans)
+        grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, bool(variant & FLIP))
         return [*grads, *(t.new_empty(0) for t in (gb, bo, wt))]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,

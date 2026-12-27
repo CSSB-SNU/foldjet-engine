@@ -822,7 +822,7 @@ class TriangleAttentionAF3(_TriangleAttentionBase):
         **_TriangleAttentionBase.backend_versions,
         "cuda:5090_sm120": 7,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 19,
+        "cuda:h100_sm90": 20,
     }
 
     transposed_bias = False
