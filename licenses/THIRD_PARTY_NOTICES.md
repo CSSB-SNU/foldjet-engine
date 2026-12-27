@@ -108,6 +108,17 @@ These projects' designs are followed in the engine's own kernels; where code was
 - **NVIDIA CUTLASS / CuTe** (https://github.com/NVIDIA/cutlass, BSD-3-Clause): the GEMM templates and layouts the CUTLASS-based
   kernels instantiate (listed under "Compiled kernels" below).
 
+## colabfold-cuda (Beerware)
+
+Upstream: https://github.com/sokrypton/colabfold-cuda, branch `opus-55-opt-h100` (Sergey Ovchinnikov and the contributors named in
+[`docs/credits-colabfold-cuda.md`](../docs/credits-colabfold-cuda.md)). Licence: the Beerware licence (Revision 42) of the repository
+root, [`colabfold-cuda-LICENSE.txt`](colabfold-cuda-LICENSE.txt): retain this notice. Third-party code inside colabfold-cuda keeps its own
+notice (none of it is carried here).
+
+Device code and techniques taken from colabfold-cuda are listed, per file, with the colabfold-cuda commit they were taken at, in
+`docs/credits-colabfold-cuda.md`; a file that carries colabfold-cuda device code states it in its header. Nothing approximation-gated
+(`--approx`), no FP8 / e4m3 path and no bit-trimming of weights or activations is carried.
+
 ## Anthropic: uplifting-biomolecular-modeling (Apache-2.0)
 
 FoldJet Engine previously developed its own inference kernels. Anthropic's

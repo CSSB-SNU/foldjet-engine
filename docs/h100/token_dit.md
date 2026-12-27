@@ -93,6 +93,28 @@ No autograd, one opaque op per block call (`token_dit_h100_infer`), autocast off
 6. **B > 1 trunk_seeds** (bf16 only): one pair per trunk_seed, biases `[H, B, L, L]`, the core reads group `s % B` for sample `s`; the
    key mask must be one `[L]` row expanded over B (stride 0).
 
+### Programmatic dependent launch (bf16 inference)
+
+The bf16 row passes (`adaln_in_rows_cf`, `resgate_adaln_cf`, `resgate_out_cf`) and the SwiGLU GEMM are launched with
+`cudaLaunchAttributeProgrammaticStreamSerialization` (`conditioned_transition.cuda._PDL`; `FOLDJET_ENGINE_H100_PDL=0` makes every
+launch ordinary); each executes `griddepcontrol.wait` before its first read, so a launch behind a cuBLAS GEMM or a torch op behaves like
+an ordinary one. The helpers are `kernels/_pdl.cuh` (device `fjepdl::wait` / `fjepdl::trigger`, host `fjepdl::launch`) and
+`kernels/_pdl.py`; the technique is colabfold-cuda's (`docs/credits-colabfold-cuda.md`). `resgate_adaln_cf` and `resgate_out_cf` also
+`griddepcontrol.launch_dependents` right after their wait, so the SwiGLU GEMM / the next block's first row pass is scheduled while they
+drain. Scheduling only: the same bits with it on and off (`tests/gpu/test_token_dit_pdl.py`), eager and as a graph replay, and capture
+safe (`tests/gpu/test_pdl_capture.py`, a probe extension behind cuBLAS and torch ops).
+
+Measured (H100, graph, flush_l2, 4 stacked blocks, medians of 6 interleaved processes over 3 jobs, protenix d_cond 384, pair 128): PDL
+on / off = 0.983 (A 5, L 128), 0.984 (256), 0.989 (384), 0.996 (512), 0.995 (768); A 48: 0.986 (L 128), 1.000 (512) -- the chain's PDL
+(the attribute and the waits were there before) is worth 0.4-1.7 % of a block, nothing at A 48 L 512 where the kernels are long. The
+trigger in `resgate_adaln_cf` / `resgate_out_cf` adds 0.6-1.6 % on top of the previous build (PDL on, same job: 0.984 / 0.991 / 0.991 /
+0.993 / 0.994 at A 5 L 128 .. 768, 0.995 / 0.994 at A 48 L 128 / 512). The nsys census of a block (L 512, A 5: 9 kernels, ~119 us) shows
+the gaps between kernel nodes are 0.0-0.3 us except one: **a 4-byte memset node that cuBLAS issues before the q|k|v|g GEMM
+(`nvjet_tst_128x160_64x5_2x1_..._coopA_bias`) puts 5.5-6.6 us per block (~5 %) between `adaln_in_cf` and that GEMM**, with PDL on or off.
+Nothing in front of an attention core or a cuBLAS GEMM can start earlier, because those kernels never trigger. Tried and dropped (measured,
+no gain over the trigger alone): the first SwiGLU weight stages (the B halves of the first `NSTAGE` stages) loaded before the wait; the
+block input / gates / `st` loaded before the wait in the row passes (a second dependent load round: 0.5-1.8 % slower when nothing overlaps).
+
 ## Training block (`kernels/integrations/token_dit_train.py`)
 
 One `autograd.Function` per block whose forward and backward are each one opaque op (torch.compile keeps them as single nodes); autocast

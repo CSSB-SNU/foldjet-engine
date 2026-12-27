@@ -70,6 +70,7 @@ not a stable interface, may change or disappear in any release, and a result mea
 | `FOLDJET_ENGINE_FP8_MODEL` | — | — | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:7` |
 | `FOLDJET_ENGINE_FP8_TRAIN` | — | — | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:6` |
 | `FOLDJET_ENGINE_FP8_TRAIN_DEBUG` | `""` | — | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:191` |
+| `FOLDJET_ENGINE_H100_PDL` | `"1"` | H100 | development switch | `src/foldjet_engine/kernels/_pdl.py:24` |
 | `FOLDJET_ENGINE_HEADER_CACHE` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_headers.py:10` |
 | `FOLDJET_ENGINE_KERNEL_CACHE` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_kernel_wheels.py` |
 | `FOLDJET_ENGINE_HOST_CXX` | — | — | [install.md](install.md) | `src/foldjet_engine/kernels/_nvcc.py:191` |
