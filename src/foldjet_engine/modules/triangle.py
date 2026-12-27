@@ -1436,7 +1436,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 10,
+        "cuda:h100_sm90": 11,
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
         "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
@@ -1656,7 +1656,7 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
         "anthropic": 3,
         "anthropic:a100_sm80": 4,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 5,
+        "cuda:h100_sm90": 6,
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
     }
