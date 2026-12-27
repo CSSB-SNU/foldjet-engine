@@ -27,7 +27,7 @@ Coverage of the requirement rows by the `cuda` backend (head width = d_hidden / 
 | `TriangleAttention` | 128, 4, 32 | fused d128 path | fused d128 path |
 | `TriangleAttention` | 256, 8, 32 | wide fused front (d256 x 8 heads) | width-generic path |
 | `TriangleAttention` | 64 (2 x 32, 4 x 16, 4 x 32), 384 (12 x 32) | width-generic path | width-generic path |
-| `TriangleAttentionAF3` | 64 (4 x 16), 128, 256 (8 x 32) | sm90 (ending node: bias transposed after the front, `flip_bias`) | starting: as `TriangleAttention`; ending: width-generic path (bias flip, dbias flipped back) |
+| `TriangleAttentionAF3` | 64 (4 x 16), 128, 256 (8 x 32) | sm90 (ending node: bias transposed after the front, `flip_bias`) | d128 x 4 heads, both nodes: fused d128 path (ending node: `trans` kernels, bias flipped after the front, dbias flipped back); other widths: starting as `TriangleAttention`, ending width-generic path (bias flip, dbias flipped back) |
 | `TriangleAttentionAF3` | 512, 8, 64 | dh | width-generic path, dh training core |
 | `TriangleAttentionRF3` | 128, 4, 32 | fused d128 path (gate / out biases in the tail) | width-generic path (gate bias in the projection GEMM epilogue, out bias in the out-projection epilogue) |
 | `TriangleAttentionRF3` | 64, 4, 64 | dh | width-generic path, dh training core |

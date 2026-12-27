@@ -791,9 +791,12 @@ def _pack_params_torch(wq, wk, wv, wg, wb, wo):
     return w4, wb16, wo.to(torch.bfloat16).contiguous()
 
 
-def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=True, trans=False):
+def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=True, trans=False, flip=False):
     """The module forward with the tensors its backward reads: -> (out [B, L, L, 128], (q, k, v, g, sbias, o, lse)); o / lse are empty
-    unless `need`.  Every returned tensor is a fresh allocation (none aliases an argument), so it can be an output of a custom op."""
+    unless `need`.  Every returned tensor is a fresh allocation (none aliases an argument), so it can be an output of a custom op.
+    ``flip`` (the ending node, ``trans``, on AlphaFold 3's bias orientation: the bias of the pair as it is): the front projects the bias
+    from the transposed pair as for the standard ending node and :func:`flip_bias` lays it right (key mask applied after the transpose);
+    the saved ``sbias`` is the flipped one."""
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
     m = _mod()
@@ -807,12 +810,14 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
         eps,
         w4,
         wb16,
-        mask if mask is not None else empty.bool(),
+        mask if mask is not None and not flip else empty.bool(),
         B,
         L,
         D**-0.5,
         trans,
     )
+    if flip:
+        sbias = flip_bias(sbias, mask)
     shp = (B, L, L, H, D)
     o, lse, _, _ = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
@@ -820,7 +825,7 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
 
 
-def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False):
+def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, flip=False):
     """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo) of `train_forward`, each in its input's dtype."""
     q, k, v, g, sbias, o, lse = saved
     B, L, _, _ = pair.shape
@@ -838,6 +843,8 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
     dq = bwd_q(bw, q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
+    if flip:  # the core's dbias is in the flipped frame; the front's backward wants the frame the front projected in
+        dbias = dbias.transpose(-1, -2).contiguous()
     m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
     # fp32 outputs whenever any parameter is fp32 (master weights, or the bf16 model's fp32 LayerNorm affine): the wrapper's `.to` then
     # rounds the bf16 ones exactly as the kernel's own bf16 store would, and gamma / beta keep their fp32 value

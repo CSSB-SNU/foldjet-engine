@@ -205,6 +205,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **15** (2026-12-15): as TriangleAttention 14 (odd 64-multiple lengths up to 960 on the native-64 fp16 core; 16-channel heads included)
 
 - **19** (2026-12-16): 64-channel heads at odd multiples of 64, inference: LayerNorm and the pair bias in one 64-native pass over the pair (h100_dh.ext_d64_front_n64; outputs bitwise unchanged)
+- **20** (2026-12-27): training of the ending node (d_pair 128 x 4 heads, no projection biases) on the fused kernels (front / core / tail / backward read the pair transposed) with the bias flipped between front and core and dbias flipped back, instead of the width-generic path (gradients not bitwise equal to the previous path: other kernels / reduction order; error vs fp64 lower in every tensor, deterministic; inference unchanged)
 
 ### `cuda:5090_sm120`
 
