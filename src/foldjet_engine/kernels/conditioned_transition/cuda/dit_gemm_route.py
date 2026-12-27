@@ -4,7 +4,8 @@
 products, ``route.qkvg(...)`` / ``route.out(...)`` / ``route.down(...)``; a method returns None where the table has no form for the shape
 (the caller then runs its cuBLAS line, unchanged). Nothing else of ``token_inference`` knows about this module.
 
-Switch ``FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM``: ``1`` (default) the table below, ``0`` cuBLAS everywhere (the A / B control), ``force<v>``
+Switch ``FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM``: ``0`` (default) cuBLAS everywhere -- in the block graphs measured so far (L 128-768, A 1 / 5 / 48) the forms
+were never faster than cuBLAS (docs/h100/token_dit.md, "DiT GEMM forms"); ``1`` the table below; ``only<names>`` the table for those products (``onlyout,onlydown``); ``force<v>``
 (0 / 1 / 2) one tile form wherever it fits (sweeps only).
 """
 
@@ -15,13 +16,11 @@ import os
 
 import torch
 
-from foldjet_engine.kernels import _capture
+
 
 from . import gemm_bf16_persist as G
 
-_MODE = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM", "1")
-#: the permuted weights of a block's pack (``gemm_bf16_persist.perm32``): made with the pack, scoped to the capture like it
-_PERM: dict = _capture.weight_cache("conditioned_transition.dit_gemm_perm")
+_MODE = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM", "0")
 
 # The tile table: the form for (M rows, N, K, bias) where one beat cuBLAS in the sweeps (``scratch a5 sweep``: graph of 12 products with distinct,
 # L2-cold weights, PDL launches; us). None = cuBLAS. M = samples x tokens.
@@ -100,9 +99,8 @@ class Route:
         return self._run(h, self.ws, None, self.ws.shape[0])
 
 
-def for_call(single, key, wqkvg, wo, ws, *, fp32: bool, b200: bool, f8) -> Route | None:
-    """The route of one ``token_inference`` call (bf16, H100, d_single 768, no fp8), or None. ``key``: the call's weight-pack key (tensor ids of its
-    weights); ``wqkvg`` / ``wo`` / ``ws``: the pack's q|k|v|g, out and squeeze weights."""
+def for_call(single, wqkvg, wo, ws, *, fp32: bool, b200: bool, f8) -> Route | None:
+    """The route of one ``token_inference`` call (bf16, H100, d_single 768, no fp8), or None. ``wqkvg`` / ``wo`` / ``ws``: the pack's q|k|v|g, out and squeeze weights (used as they are)."""
     if _MODE == "0" or fp32 or b200 or f8 or single.dtype is not torch.bfloat16 or single.shape[-1] != 768:
         return None
     if torch.compiler.is_compiling() or torch.cuda.get_device_capability(single.device) != (9, 0):
@@ -117,7 +115,4 @@ def for_call(single, key, wqkvg, wo, ws, *, fp32: bool, b200: bool, f8) -> Route
     except Exception as exc:  # a build / load failure is an error, never a fallback
         build_failed("DiT GEMM", exc)
         return None
-    wp = _capture.lookup(
-        _PERM, ("dit_gemm_cf", key), lambda: (G.perm32(wqkvg), G.perm32(wo), G.perm32(ws)), limit=_capture.BLOCK_CACHE_LIMIT
-    )
-    return Route(g, *wp)
+    return Route(g, wqkvg, wo, ws)

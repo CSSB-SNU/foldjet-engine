@@ -12,7 +12,9 @@
 //   * the HACC (f16-accumulate) template arms, dgStoreAndCheck / liveM, the LD / FUSE_RES / QG8 options and the fp8 side
 //     paths are removed (plan 6.6: not copied). The accumulators are f32 only.
 //   * ZeroYP / F16N256P are replaced by the minimal parameter structs below (the cf structs carry fp8 / HACC / FUSE_RES fields).
-//   * a bias epilogue (BIAS): the q|k|v|g projection adds its bias row in f32 before the single bf16 rounding, as cuBLAS's
+//   * the epilogue (store8): cf permutes the weight's output rows (PERM32, one extra weight copy a weight version) so that each lane holds eight
+//     consecutive output channels; here the weight keeps its natural order and the four lanes of a quad transpose their packed bf16 pairs
+//     (three shfl.xor), so no weight copy is made (a per-replay repack cost under a non-static capture). A bias epilogue (BIAS): the q|k|v|g projection adds its bias row in f32 before the single bf16 rounding, as cuBLAS's
 //     bias epilogue does (cf's q bias lives in its q-norm kernel).
 //   * PDL_WAIT() / PDL_TRIGGER() are the cf macros; the glue defines them (a `pdl_wait()` hook for the PDL work is
 //     the one place to edit; launched without the programmatic attribute both are no-ops).
@@ -162,25 +164,38 @@ __device__ __forceinline__ uint32_t pack_b2(float a, float b) {   // [fje] cf: p
   asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(b), "f"(a));
   return r;
 }
-// [fje] bias: eight consecutive bf16 columns -> f32 (a thread's STG.128 covers eight consecutive output channels)
-__device__ __forceinline__ void load_bias8(const __nv_bfloat16* b, float (&f)[8]) {
-  const uint4 v = *reinterpret_cast<const uint4*>(b);
-  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-  for (int i = 0; i < 4; ++i) { f[2 * i] = __uint_as_float(w[i] << 16); f[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u); }
+// [fje] the epilogue of all three kernels. cf stores eight consecutive output channels a lane with one STG.128 and gets them in one
+// lane by permuting the weight's output rows (kMajorPerm32K, a per-weight copy). Here the weight keeps its natural order and the quad
+// (the four lanes that share a row, lane & 3 = q) transposes its packed bf16 pairs instead: lane q holds, for each 8-channel group
+// j of a 32-channel block, the pair of channels 8 j + 2 q, +1; it needs the pairs of group q from the four lanes (channels 8 q + 2 p,
+// +1 from lane p). Three shfl.xor of one 32-bit word each. The optional bias is added in f32 before the one rn rounding.
+// `dst` = the row's 32-channel group base + 8 q, `bias` = the group's first channel (or unused), `acc` offsets as cf (b = 16 gg, o = 0 / 2).
+__device__ __forceinline__ uint32_t sel4(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int i) {
+  return i == 0 ? a0 : (i == 1 ? a1 : (i == 2 ? a2 : a3));
 }
-// [fje] the epilogue of all three kernels: eight consecutive output channels of one row (acc offsets b+o+{0,1,4,5,8,9,12,13}, the
-// PERM32 weight order puts channels tig*8 .. tig*8+7 there), optional f32 bias, one rn rounding, one STG.128
 template <bool BIAS, int N>
 __device__ __forceinline__ void store8(__nv_bfloat16* dst, const float (&acc)[N], int b, int o, const __nv_bfloat16* bias) {
-  float a[8] = {acc[b+o+0], acc[b+o+1], acc[b+o+4], acc[b+o+5], acc[b+o+8], acc[b+o+9], acc[b+o+12], acc[b+o+13]};
-  if constexpr (BIAS) {
-    float f[8];
-    load_bias8(bias, f);
+  const int q = threadIdx.x & 3;
+  uint32_t w[4];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) a[i] += f[i];
+  for (int j = 0; j < 4; ++j) {
+    float x0 = acc[b + o + 4 * j], x1 = acc[b + o + 4 * j + 1];
+    if constexpr (BIAS) {
+      const uint32_t bw = *reinterpret_cast<const uint32_t*>(bias + 8 * j + 2 * q);
+      x0 += __uint_as_float(bw << 16);
+      x1 += __uint_as_float(bw & 0xffff0000u);
+    }
+    w[j] = pack_b2(x0, x1);
   }
-  *reinterpret_cast<uint4*>(dst) = make_uint4(pack_b2(a[0], a[1]), pack_b2(a[2], a[3]), pack_b2(a[4], a[5]), pack_b2(a[6], a[7]));
+  uint32_t r[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const uint32_t send = sel4(w[0], w[1], w[2], w[3], q ^ s);
+    const uint32_t recv = s == 0 ? send : __shfl_xor_sync(0xffffffffu, send, s);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) r[p] = ((q ^ p) == s) ? recv : r[p];
+  }
+  *reinterpret_cast<uint4*>(dst) = make_uint4(r[0], r[1], r[2], r[3]);
 }
 #endif   // __CUDA_ARCH_FEAT_SM90_ALL
 
@@ -268,7 +283,7 @@ bf16ZeroY1WgK(const __grid_constant__ ZeroYP p) {
       __nv_bfloat16* dst = p.out + (size_t)row * p.N + n0 + tig * 8;
 #pragma unroll
       for (int gg = 0; gg < 4; ++gg) {
-        store8<BIAS>(dst + gg * 32, acc, gg * 16, o, p.bias + n0 + tig * 8 + gg * 32);   // [fje] cf: pack_h2 x4 + STG.128
+        store8<BIAS>(dst + gg * 32, acc, gg * 16, o, p.bias + n0 + gg * 32);   // [fje] cf: pack_h2 x4 + STG.128 (here: quad transpose, natural weight order)
       }
     }
   }
@@ -373,7 +388,7 @@ bf16ZeroY192x96K(const __grid_constant__ ZeroYP p) {
       const int o = side ? 2 : 0;
 #pragma unroll
       for (int gg = 0; gg < 3; ++gg) {
-        store8<BIAS>(dst + gg * 32, acc, gg * 16, o, p.bias + n0 + tig * 8 + gg * 32);   // [fje] cf: pack_h2 x4 + STG.128
+        store8<BIAS>(dst + gg * 32, acc, gg * 16, o, p.bias + n0 + gg * 32);   // [fje] cf: pack_h2 x4 + STG.128 (here: quad transpose, natural weight order)
       }
     }
   }
@@ -527,7 +542,7 @@ bf16Tile192_3WgWsPersistK(const __grid_constant__ F16N256P p) {
             const int o = side ? 2 : 0;
 #pragma unroll
             for (int gg = 0; gg < 6; ++gg)
-              store8<BIAS>(dst + gg * 32, acc, gg * 16, o, p.bias + n0 + tig * 8 + gg * 32);   // [fje] cf: pack_h2 x4 + STG.128
+              store8<BIAS>(dst + gg * 32, acc, gg * 16, o, p.bias + n0 + gg * 32);   // [fje] cf: pack_h2 x4 + STG.128 (here: quad transpose, natural weight order)
           }
         }
         if (hasNext) barSync256(myBar);

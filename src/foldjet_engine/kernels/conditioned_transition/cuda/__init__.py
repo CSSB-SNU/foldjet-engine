@@ -965,7 +965,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         else:
             _fp8.STATS["declined"] += 1
     # [cf-a5 route] hunk 1/4: colabfold-cuda's bf16 DiT GEMM forms for the q|k|v|g, out and squeeze products (None: cuBLAS as before)
-    dgemm = _dit_route.for_call(single, key, wqkvg, wo, ws, fp32=fp32, b200=b200, f8=f8)
+    dgemm = _dit_route.for_call(single, wqkvg, wo, ws, fp32=fp32, b200=b200, f8=f8)
     if f8:
         f8w = _fp8.weight_pack(
             key,

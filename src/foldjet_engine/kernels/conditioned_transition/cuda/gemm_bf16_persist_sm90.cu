@@ -4,8 +4,8 @@
 //   variant 0  ZY1W    64 x 128 tile, 1 warpgroup, grid (N/128, ceil(M/64)), 8-stage ring   -- small M (one row tile a 64 rows)
 //   variant 1  ZY192   192 x 96 tile, 3 warpgroups, grid (N/96, ceil(M/192)), 6-stage ring -- one wave of 132 SMs at 1536 < M <= 3072 for N = 768
 //   variant 2  WS192   192 x 192 tiles, persistent grid min(tiles, SMs), TMA warpgroup + 3 math warpgroups, 4-stage ring -- N = 3072
-// W is the weight [N, K] with the PERM32 row order (the python side makes it: 32-row blocks permuted so each lane's accumulator
-// pairs are eight consecutive output channels and the epilogue is one STG.128 a 32-channel group, no shuffles).
+// W is the weight [N, K] in its natural order (cf permutes its rows, PERM32, to get eight consecutive channels in a lane; the epilogue here
+// transposes the pairs inside a lane quad instead: no weight copy).
 // x [M, K] bf16 (row stride may exceed K), out [M, N] bf16 contiguous, bias [N] bf16 or none (added in f32 before the one rounding).
 // K is 768 or 1536; N a multiple of the tile's N (128 / 96 / 192).
 //

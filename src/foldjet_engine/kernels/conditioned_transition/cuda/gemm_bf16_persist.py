@@ -18,16 +18,6 @@ _dir = str(Path(__file__).parent)
 ZY1W, ZY192, WS192 = 0, 1, 2
 
 
-def perm32(w: torch.Tensor) -> torch.Tensor:
-    """``w`` [N, K] (N a multiple of 32) with every 32-row block permuted for the kernels; a contiguous copy."""
-    n, k = w.shape
-    r = torch.arange(32, device=w.device)  # (capture-safe: no host copy)
-    idx = ((r & 6) << 2) | ((r >> 3) << 1) | (r & 1)
-    return w.view(n // 32, 32, k).index_select(1, idx).reshape(n, k).contiguous()
-
-
-
-
 def supported(x: torch.Tensor, w: torch.Tensor) -> bool:
     return (
         x.is_cuda
@@ -43,7 +33,7 @@ def supported(x: torch.Tensor, w: torch.Tensor) -> bool:
 
 
 class DitGemm:
-    """The loaded extension of one device; ``__call__(x, wp, out, bias, variant)`` with ``wp`` = ``perm32(W)``."""
+    """The loaded extension of one device; ``__call__(x, wp, out, bias, variant)`` with ``wp`` = the weight [N, K] as is."""
 
     def __init__(self, device_index: int):
         from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
@@ -70,4 +60,4 @@ class DitGemm:
         return out
 
 
-__all__ = ["DitGemm", "perm32", "supported", "ZY1W", "ZY192", "WS192"]
+__all__ = ["DitGemm", "supported", "ZY1W", "ZY192", "WS192"]
