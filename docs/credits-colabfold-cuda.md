@@ -29,3 +29,11 @@ Append only; keep the commit hash, it is what the next upstream diff starts from
   agents named in the trailers (Claude, Fable, Gemini, ChatGPT); the colabfold-cuda comments credit further ideas inline (kept in the copied bodies)
 
 New rows are added at the end by each port, with the colabfold-cuda commit hash the code was taken at.
+
+## token DiT attention kernels: C7512 removal (idea only, no code copied)
+
+- upstream: `dev/opus/TECHNIQUES.md` sections 1 and 2.1 @ 147b299c2480468cd6f58784368d408c1cdc2853 -- the audit recipe (`grep C7512` in the
+  ptxas log: wgmma serialised for lack of registers, with spills) and the pattern "remove wgmma serialisation by making the live set fit"
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_{fwd,fwd_rq,dkv,dq,dqb}.cu` -- no upstream device code is used; the live
+  set is made to fit by a producer-warpgroup / consumer register split (`setmaxnreg`, build define `RSPLIT`), the same device technique the
+  engine's own `anthropic_v5` rows use

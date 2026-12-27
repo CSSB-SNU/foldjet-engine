@@ -28,9 +28,16 @@ using namespace tmn; using namespace tmn::sm90;
 #define NISS 3
 #endif
 #ifndef RSPLIT
-#define RSPLIT 0                 // setmaxnreg split. Off: ptxas ignores it at this kernel's 96 registers anyway, and when
-#endif                           // the kernel is allocated fewer registers than the launch bound (the FLOOR build) the
-                                 // .inc asks for more than the CTA owns and waits for them forever
+#define RSPLIT 1                 // setmaxnreg split: the producer is a whole warpgroup that gives its registers to the consumers (0: one producer
+#endif                           // warp, every thread keeps the launch allocation: C7512 + spills in the backward kernels)
+#ifndef PRODREG
+#define PRODREG 24               // RSPLIT: registers of the producer warpgroup after setmaxnreg.dec (a TMA issuer needs few)
+#endif
+constexpr int PTHR = RSPLIT ? 128 : 32;   // producer threads: RSPLIT needs a whole warpgroup (setmaxnreg is per warpgroup)
+// RSPLIT: consumers raise to what the CTA owns beyond the producer warpgroup (the launch allocation is what ptxas reports as Used)
+constexpr int LAUNCH_REGS = (65536 / ((128 * NWG * APB_KS + PTHR) * BLKSM)) / 8 * 8;
+constexpr int CONS_RAW = ((128 * NWG * APB_KS + PTHR) * LAUNCH_REGS - PTHR * PRODREG) / (128 * NWG * APB_KS) / 8 * 8;
+constexpr int CONS_REGS = CONS_RAW > 232 ? 232 : CONS_RAW;
 #ifndef FCLS
 #define FCLS 1                    // samples per cluster: the bias tile is multicast to the FCLS CTAs that share it
 #endif
@@ -175,7 +182,7 @@ constexpr int SRX = 128 * NWG * 16 * 4;                              // one send
 constexpr int OFF_RX = OFF_KV + 2 * SKV, OFF_BARS = OFF_RX + (DBC - 1) * SRX;
 
 template <bool HASM>
-__global__ void __launch_bounds__(128 * NCW + 32, BLKSM)
+__global__ void __launch_bounds__(128 * NCW + PTHR, BLKSM)
 attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ CUtensorMap mk,
                 const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                 const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
@@ -190,6 +197,9 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   uint64_t* bfree = rfull + 1;                                      // [DBC]: owner r has read what I sent it
 
   const int tid = threadIdx.x;
+  // role split, warp-uniform by construction (shfl): ptxas budgets the registers of each side by its setmaxnreg value only if the
+  // producer branch ends the path (dec .. return) and the consumer path starts at the inc
+  const bool is_prod = __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW;
   const int samp = blockIdx.x % A, cid = blockIdx.x / A;
   const int k_tile = cid % nt, head = cid / nt;
   const int k0 = k_tile * 64 * NWG, qcol = head * DH;
@@ -209,7 +219,8 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   const uint32_t rank = DBC > 1 ? cluster_rank() : 0;
   const int rot = DBC > 1 ? samp / DBC : samp;                      // the ranks of a cluster walk the same block order
 
-  if (tid >= 128 * NCW) {                                           // producer: one thread issues everything
+  if (is_prod) {                                           // producer: one thread issues everything
+    if (RSPLIT) setmaxnreg_dec<PRODREG>();
     if (tid == 128 * NCW) {
       tma_prefetch_desc(&mq); tma_prefetch_desc(&mk); tma_prefetch_desc(&mv); tma_prefetch_desc(&mdo);
       tma_prefetch_desc(&mbias);
@@ -237,6 +248,8 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     if (DBC > 1) cluster_sync_all();
     return;
   }
+
+  if (RSPLIT) setmaxnreg_inc<CONS_REGS>();
 
   const int lane = tid & 31, warp = (tid >> 5) & 3, wt = tid & 127;
   const int r0 = warp * 16 + (lane >> 2), cb = 2 * (lane & 3);
@@ -505,7 +518,7 @@ void attn_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   auto mb = tile_map(bias.data_ptr(), (uint64_t)H * (PSB ? A : 1) * L, L, L, 64, QB);
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(A * H * nt);
-  cfg.blockDim = dim3(128 * NCW + 32);
+  cfg.blockDim = dim3(128 * NCW + PTHR);
   cfg.dynamicSmemBytes = smem;
   cfg.stream = at::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute at[1];

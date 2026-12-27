@@ -40,6 +40,16 @@ using namespace tmn; using namespace tmn::sm90;
 #define SPLITRED 0               // 1: every warpgroup reduces a third of the dS tile; 0: one owner warpgroup a block
 #endif
 constexpr int G = 3, BN = 64, QB = 64, DH = DHP, QW = QWID, DM = ROW_WIDTH;
+#ifndef RSPLIT
+#define RSPLIT 1                 // setmaxnreg split: the producer is a whole warpgroup that gives its registers to the consumers (0: one producer
+#endif                           // warp, every thread keeps the launch allocation: C7512 + spills in the backward kernels)
+#ifndef PRODREG
+#define PRODREG 24               // RSPLIT: registers of the producer warpgroup after setmaxnreg.dec (a TMA issuer needs few)
+#endif
+constexpr int PTHR = RSPLIT ? 128 : 32;   // producer threads: setmaxnreg is per warpgroup
+constexpr int LAUNCH_REGS = (65536 / (128 * G + PTHR)) / 8 * 8;   // what ptxas reports as Used for this launch bound (one CTA per SM)
+constexpr int CONS_RAW = ((128 * G + PTHR) * LAUNCH_REGS - PTHR * PRODREG) / (128 * G) / 8 * 8;
+constexpr int CONS_REGS = CONS_RAW > 232 ? 232 : CONS_RAW;
 static_assert(DH == 32 || DH == 48 || DH == 64, "head width 32 / 48 / 64");
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float RSQD = DH == 32 ? 0.17677669529663687f : DH == 48 ? 0.14433756729740643f : 0.125f;   // 1 / sqrt(DH)
@@ -113,7 +123,7 @@ constexpr int OFF_X = STAGES * SLOT, SX = 128 * 32 * 4, OFF_BAR = OFF_X + G * SX
 static_assert(2 * G * TILE <= SLOT, "q / dO parking");
 
 template <bool HASM>
-__global__ void __launch_bounds__(128 * G + 32, 1)
+__global__ void __launch_bounds__(128 * G + PTHR, 1)
 attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ CUtensorMap mk,
                 const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                 const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
@@ -128,6 +138,9 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   uint64_t* gdone = qdone + 1;
 
   const int tid = threadIdx.x;
+  // role split, warp-uniform by construction (shfl): ptxas budgets the registers of each side by its setmaxnreg value only if the
+  // producer branch ends the path (dec .. return) and the consumer path starts at the inc
+  const bool is_prod = __shfl_sync(0xffffffffu, tid >> 7, 0) >= G;
   int bid = blockIdx.x;
   const int m_tile = bid % mt; bid /= mt;
   const int head = bid % H, chunk = bid / H;           // chunk: this CTA's partial dbias buffer; it walks its ngi groups in order
@@ -145,7 +158,8 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   }
   __syncthreads();
 
-  if (tid >= 128 * G) {                                             // producer: one thread
+  if (is_prod) {                                             // producer: one thread
+    if (RSPLIT) setmaxnreg_dec<PRODREG>();
     if (tid == 128 * G) {
       tma_prefetch_desc(&mq); tma_prefetch_desc(&mk); tma_prefetch_desc(&mv); tma_prefetch_desc(&mdo);
       tma_prefetch_desc(&mbias);
@@ -174,6 +188,8 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     }
     return;
   }
+
+  if (RSPLIT) setmaxnreg_inc<CONS_REGS>();
 
   const int lane = tid & 31, warp = (tid >> 5) & 3, wt = tid & 127;
   const int r0 = warp * 16 + (lane >> 2), cb = 2 * (lane & 3);
@@ -434,7 +450,7 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
                           CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS, "encode failed");
   }
-  kern<<<C * H * mt, 128 * G + 32, smem, at::cuda::getCurrentCUDAStream()>>>(
+  kern<<<C * H * mt, 128 * G + PTHR, smem, at::cuda::getCurrentCUDAStream()>>>(
       mq, mk, mv, mdo, mb, hasm ? kmask->data_ptr<float>() : nullptr, LSE.data_ptr<float>(), Dd.data_ptr<float>(),
       static_cast<float*>(DQ.data_ptr()), DB.data_ptr<float>(), mdb, L, H, mt, ngi);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "launch failed");

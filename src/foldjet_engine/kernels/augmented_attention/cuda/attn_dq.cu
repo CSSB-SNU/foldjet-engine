@@ -38,9 +38,16 @@ using namespace tmn; using namespace tmn::sm90;
 #define NISS 3
 #endif
 #ifndef RSPLIT
-#define RSPLIT 0                 // setmaxnreg split. Off: ptxas ignores it at this kernel's 96 registers anyway, and when
-#endif                           // the kernel is allocated fewer registers than the launch bound (the FLOOR build) the
-                                 // .inc asks for more than the CTA owns and waits for them forever
+#define RSPLIT 1                 // setmaxnreg split: the producer is a whole warpgroup that gives its registers to the consumers (0: one producer
+#endif                           // warp, every thread keeps the launch allocation: C7512 + spills in the backward kernels)
+#ifndef PRODREG
+#define PRODREG 24               // RSPLIT: registers of the producer warpgroup after setmaxnreg.dec (a TMA issuer needs few)
+#endif
+constexpr int PTHR = RSPLIT ? 128 : 32;   // producer threads: RSPLIT needs a whole warpgroup (setmaxnreg is per warpgroup)
+// RSPLIT: consumers raise to what the CTA owns beyond the producer warpgroup (the launch allocation is what ptxas reports as Used)
+constexpr int LAUNCH_REGS = (65536 / ((128 * NWG * APB_KS + PTHR) * BLKSM)) / 8 * 8;
+constexpr int CONS_RAW = ((128 * NWG * APB_KS + PTHR) * LAUNCH_REGS - PTHR * PRODREG) / (128 * NWG * APB_KS) / 8 * 8;
+constexpr int CONS_REGS = CONS_RAW > 232 ? 232 : CONS_RAW;
 #ifndef FCLS
 #define FCLS 1                    // samples per cluster: the bias tile is multicast to the FCLS CTAs that share it
 #endif
@@ -147,7 +154,7 @@ constexpr float RSQD = RSQDV;
 static_assert(STAGES >= 2, "dO is parked in slot 1");
 
 template <bool HASM>
-__global__ void __launch_bounds__(128 * NCW + 32, BLKSM)
+__global__ void __launch_bounds__(128 * NCW + PTHR, BLKSM)
 attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ CUtensorMap mk,
                const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
@@ -160,6 +167,9 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
   uint64_t* qdone = qbar + 1;
 
   const int tid = threadIdx.x;
+  // role split, warp-uniform by construction (shfl): ptxas budgets the registers of each side by its setmaxnreg value only if the
+  // producer branch ends the path (dec .. return) and the consumer path starts at the inc
+  const bool is_prod = __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW;
   const int samp = blockIdx.x % A, cid = blockIdx.x / A;
   const int m_tile = cid % mt, head = cid / mt;
   const int m0 = m_tile * QM, qcol = head * DH, row0 = samp * L + m0;
@@ -178,7 +188,8 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
   if (FCLS > 1) cluster_sync_all();
   const uint32_t rank = FCLS > 1 ? cluster_rank() : 0;
 
-  if (tid >= 128 * NCW) {
+  if (is_prod) {
+    if (RSPLIT) setmaxnreg_dec<PRODREG>();
     const int iss = tid - 128 * NCW;
     if (iss == 0) {
       tma_prefetch_desc(&mq); tma_prefetch_desc(&mk); tma_prefetch_desc(&mv); tma_prefetch_desc(&mdo);
@@ -211,6 +222,8 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
     if (FCLS > 1) cluster_sync_all();
     return;
   }
+
+  if (RSPLIT) setmaxnreg_inc<CONS_REGS>();
 
   const int lane = tid & 31, warp = (tid >> 5) & 3;
   const int r0 = warp * 16 + (lane >> 2), cb = 2 * (lane & 3);
@@ -425,7 +438,7 @@ void attn_dq_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tens
   auto mb = tile_map(bias.data_ptr(), (uint64_t)H * (PSB ? A : 1) * L, L, L, BN, QM);
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(A * H * mt);
-  cfg.blockDim = dim3(128 * NCW + 32);
+  cfg.blockDim = dim3(128 * NCW + PTHR);
   cfg.dynamicSmemBytes = smem;
   cfg.stream = at::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute at[1];

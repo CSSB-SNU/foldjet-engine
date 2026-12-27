@@ -38,9 +38,12 @@ using namespace tmn; using namespace tmn::sm90;
 #define NISS 3
 #endif
 #ifndef RSPLIT
-#define RSPLIT 0                 // setmaxnreg split. Off: ptxas ignores it at this kernel's 96 registers anyway, and when
-#endif                           // the kernel is allocated fewer registers than the launch bound (the FLOOR build) the
-                                 // .inc asks for more than the CTA owns and waits for them forever
+#define RSPLIT 1                 // setmaxnreg split: the producer is a whole warpgroup that gives its registers to the consumers (0: one producer
+#endif                           // warp, every thread keeps the launch allocation: C7512 + spills in the backward kernels)
+#ifndef PRODREG
+#define PRODREG 24               // RSPLIT: registers of the producer warpgroup after setmaxnreg.dec (a TMA issuer needs few)
+#endif
+constexpr int PTHR = RSPLIT ? 128 : 32;   // producer threads: RSPLIT needs a whole warpgroup (setmaxnreg is per warpgroup)
 #ifndef FCLS
 #define FCLS 1                    // samples per cluster: the bias tile is multicast to the FCLS CTAs that share it
 #endif
@@ -157,7 +160,7 @@ constexpr int QSTAGE = 2 * SKV;                                     // q is park
 // sigmoid(g) o goes over q, no O / LSE. MODE 2 (the token DiT training block): og = sigmoid(g) o into OG [A L, 768] bf16, g
 // read from QKVG, + LSE -- the block's backward needs no O (D = rowsum(dO O) = rowsum(d og * og)).
 template <bool HASM, int MODE>
-__global__ void __launch_bounds__(128 * NCW + 32, BLKSM)
+__global__ void __launch_bounds__(128 * NCW + PTHR, BLKSM)
 attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ CUtensorMap mk,
                 const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mbias,
                 const __grid_constant__ CUtensorMap mg,
@@ -175,11 +178,13 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   float* sx = reinterpret_cast<float*>(sg + QM * DH * 2);           // APB_KS > 1: the other key splits' (m, l, acc), per thread
 
   const int tid = threadIdx.x;
-  constexpr int PTHR = 32, NTHR = 128 * NCW + PTHR;
+  constexpr int NTHR = 128 * NCW + PTHR;
   constexpr int LAUNCH_REGS = (65536 / (NTHR * BLKSM)) / 8 * 8;
-  constexpr int CONS_RAW = (NTHR * LAUNCH_REGS - PTHR * 40) / (128 * NCW) / 8 * 8;
+  constexpr int CONS_RAW = (NTHR * LAUNCH_REGS - PTHR * PRODREG) / (128 * NCW) / 8 * 8;
   constexpr int CONS_REGS = CONS_RAW > 232 ? 232 : CONS_RAW;
-  if (RSPLIT) { if (tid >= 128 * NCW) setmaxnreg_dec<40>(); else setmaxnreg_inc<CONS_REGS>(); }
+  // role split, warp-uniform by construction (shfl): ptxas budgets the registers of each side by its setmaxnreg value only if the
+  // producer branch ends the path (dec .. return) and the consumer path starts at the inc
+  const bool is_prod = __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW;
 
   const int samp = blockIdx.x % A, cid = blockIdx.x / A;
   const int m_tile = cid % mt, head = cid / mt;
@@ -210,7 +215,8 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   if (FCLS > 1) cluster_sync_all();                                  // every barrier in the cluster initialised
   const uint32_t rank = FCLS > 1 ? cluster_rank() : 0;
 
-  if (tid >= 128 * NCW) {                                           // producer warp: one issuing thread per tensor
+  if (is_prod) {                                           // producer warp: one issuing thread per tensor
+    if (RSPLIT) setmaxnreg_dec<PRODREG>();
     const int iss = tid - 128 * NCW;                                // 0 = k, 1 = v, 2 = bias
     if (iss == 0) {
       tma_prefetch_desc(&mq); tma_prefetch_desc(&mk); tma_prefetch_desc(&mv); tma_prefetch_desc(&mbias);
@@ -249,6 +255,8 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   }
 
   // ---- consumer warpgroups: 64 query rows each
+  if (RSPLIT) setmaxnreg_inc<CONS_REGS>();
+
   const int lane = tid & 31, warp = (tid >> 5) & 3;
   const int r0 = warp * 16 + (lane >> 2), cb = 2 * (lane & 3);
   float acc[DH / 2];
@@ -495,7 +503,7 @@ void launch(K kern, int grid, const CUtensorMap& mq, const CUtensorMap& mk, cons
   cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(grid);
-  cfg.blockDim = dim3(128 * NCW + 32);
+  cfg.blockDim = dim3(128 * NCW + PTHR);
   cfg.dynamicSmemBytes = smem;
   cfg.stream = at::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute at[1];
