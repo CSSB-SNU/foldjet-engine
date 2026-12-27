@@ -33,7 +33,7 @@ def gemm():
 @pytest.mark.parametrize(("N", "K", "bias", "forms"), PRODUCTS)
 @pytest.mark.parametrize("M", ROWS)
 def test_forms_match_fp64_as_closely_as_cublas(gemm, N, K, bias, forms, M):
-    g, G = gemm
+    g, _G = gemm
     torch.manual_seed(M + N)
     buf = torch.randn(M, 3072 if K == 768 and not bias else K, device="cuda", dtype=torch.bfloat16)
     x = buf[:, :K]  # a strided A (the out product reads a column view of the q|k|v|g buffer)

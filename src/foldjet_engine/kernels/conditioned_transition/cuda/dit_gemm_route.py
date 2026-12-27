@@ -16,8 +16,6 @@ import os
 
 import torch
 
-
-
 from . import gemm_bf16_persist as G
 
 _MODE = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM", "0")
@@ -27,7 +25,6 @@ _MODE = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM", "0")
 #   out  (768, 768):  M <= 1280 -> 64 x 128;  1600..2880 -> 192 x 96;  6144..18432 -> 192 x 192
 #   down (768, 1536): M <= 1280 -> 64 x 128;  2240..2880 -> 192 x 96;  6144 -> 192 x 192
 #   qkvg (3072, 768, bias): 128..320 -> 64 x 128;  576..768 -> 192 x 96;  1280 and 6144 -> 192 x 192;  2240 -> 192 x 96
-
 
 
 def pick(M: int, N: int, K: int, bias: bool) -> int | None:
