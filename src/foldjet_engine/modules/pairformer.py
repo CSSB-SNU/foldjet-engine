@@ -300,8 +300,34 @@ class PairformerBlock(BackendModule, MasterWeights):
         if self.tri_atten_starting is not None:
             assert self.tri_atten_ending is not None, "tri_atten starting is set but ending is not"
             pair = self.tri_atten_starting(pair, mask)
+            fused = self._ending_transition_fused(pair, mask)
+            if fused is not None:
+                return fused
             pair = self.tri_atten_ending(pair, mask)
         return self.transition_pair(pair)
+
+    def _ending_transition_fused(self, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
+        """``transition_pair(tri_atten_ending(pair, mask))`` as the fused boundary kernel of ``kernels/pair_block`` (the ending node's tail
+        and the pair transition in one kernel: the attention's output pair never reaches HBM), or None when the call is outside it (both
+        modules on the cuda backend, H100, bf16, d_pair 128, inference, L a multiple of 128 ...: ``pair_block_h100_sm90.refusal``)."""
+        if not pair.is_cuda or torch.compiler.is_compiling():
+            return None
+        ending = self.tri_atten_ending
+        if (
+            ending is None
+            or getattr(ending, "backend", "pytorch") != "cuda"
+            or getattr(self.transition_pair, "backend", "pytorch") != "cuda"
+        ):
+            return None
+        from foldjet_engine.kernels._device import capability
+
+        if capability(pair.device) != (9, 0):
+            return None
+        from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as fused
+
+        if fused.refusal(ending, self.transition_pair, pair, mask) is not None:
+            return None
+        return fused.forward(ending, self.transition_pair, pair, mask)
 
     def _parallel_pair(self, pair_in: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         """``pair_in`` plus the sum of every update's DELTA (the ``parallel`` schedule). The modules own their residual, so a delta is
