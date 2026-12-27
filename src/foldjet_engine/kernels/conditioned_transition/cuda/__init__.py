@@ -27,6 +27,7 @@ from foldjet_engine.kernels._key_len import kernel_mask
 from . import token_dit_fp8 as _fp8
 from . import gemm_tf32 as _gemm_tf32
 from . import gemm_tf32_sk as _gemm_tf32_sk
+from . import dit_gemm_route as _dit_route  # [cf-a5 route] hunk 0/4
 
 _dir = Path(__file__).parent
 STAT_W = 128  # kept for the runner's buffer layout (the Triton module's statistics width)
@@ -963,6 +964,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
                 _fp8.STATS[_p] += 1
         else:
             _fp8.STATS["declined"] += 1
+    # [cf-a5 route] hunk 1/4: colabfold-cuda's bf16 DiT GEMM forms for the q|k|v|g, out and squeeze products (None: cuBLAS as before)
+    dgemm = _dit_route.for_call(single, key, wqkvg, wo, ws, fp32=fp32, b200=b200, f8=f8)
     if f8:
         f8w = _fp8.weight_pack(
             key,
@@ -1074,7 +1077,9 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         elif sq64 and _n64_nt(M, ws.shape[0], _nsm(single.device)):
             y = _gemm_tf32.mm64(h, _gemm_tf32.round_tf32(ws), _nsm(single.device), _n64_nt(M, ws.shape[0], _nsm(single.device)))
         else:
-            y = torch.mm(h, ws.t())
+            y = dgemm.down(h) if dgemm is not None else None  # [cf-a5 route] hunk 4/4
+            if y is None:
+                y = torch.mm(h, ws.t())
         keep.append(h)  # (side stream: referenced until the join)
         return y
 
@@ -1149,7 +1154,9 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     elif vmn:
         pass
     elif gated or not fp32 or (b200 and _B200_NOGATE_GEMM):  # no gating query: the static pack's gate bias is +1e4 (above)
-        qkvg = torch.addmm(bqkvg[: 3 * D], xa, wqkvg[: 3 * D].t()) if fp32 else torch.addmm(bqkvg, xa, wqkvg.t())
+        qkvg = dgemm.qkvg(xa, bqkvg) if dgemm is not None else None  # [cf-a5 route] hunk 2/4
+        if qkvg is None:
+            qkvg = torch.addmm(bqkvg[: 3 * D], xa, wqkvg[: 3 * D].t()) if fp32 else torch.addmm(bqkvg, xa, wqkvg.t())
     else:
         # fp32, no gating query: the core's gate columns hold +1e4 (sigmoid = 1); the TF32 GEMM writes the q | k columns only
         qkvg = single.new_empty((M, 3 * D))
@@ -1223,7 +1230,9 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         if f8 and "out" in f8:
             ya = _fp8.mm(*_fp8.rows_q8(qkvg[:, :D]), f8w["out"])
         else:
-            ya = torch.mm(qkvg[:, :D], wo.t())
+            ya = dgemm.out(qkvg[:, :D]) if dgemm is not None else None  # [cf-a5 route] hunk 3/4
+            if ya is None:
+                ya = torch.mm(qkvg[:, :D], wo.t())
     if f8 and "expand" in f8 and parallel:
         pass  # xt8 / sxt were made above (identity: by the attention's LN pass; otherwise one quantising row pass)
     elif f8 and "expand" in f8:
@@ -1454,6 +1463,10 @@ def prebuild(target, rows):
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
         yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
+    if holds("cond_transition_gemm_bf16_persist"):  # [cf-a5 route]: colabfold-cuda's bf16 DiT GEMM forms (gemm_bf16_persist_sm90.cu)
+        from .gemm_bf16_persist import DitGemm
+
+        yield functools.partial(DitGemm, 0)
     # the opt-in FP8 route (docs/fp8.md, token_dit_fp8.active: bf16 inference at width 768): its e4m3 rows + expand / SwiGLU build
     if any(
         r["mode"] == "eval"

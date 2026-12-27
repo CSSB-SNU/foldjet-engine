@@ -147,6 +147,19 @@ sources (`h100_native.py`, `h100_wide_inference.py`, `h100_uni_wide_inference.py
 Those that copy or restate upstream code carry the `SPDX-License-Identifier: Apache-2.0` line; whether or not a file carries it, the parts of these sources that come from the Anthropic release are Apache-2.0 under
 this notice. Original notices in source files remain in place.
 
+## colabfold-cuda (Beerware)
+
+Device code in `kernels/conditioned_transition/cuda/denoisegemm_bf16_cf.cuh` is derived from
+**sokrypton/colabfold-cuda** (https://github.com/sokrypton/colabfold-cuda, branch `opus-55-opt-h100`, Sergey Ovchinnikov and
+contributors; "THE BEER-WARE LICENSE" (Revision 42): retain the notice, [`colabfold-cuda-LICENSE.txt`](colabfold-cuda-LICENSE.txt)).
+Per ported file, with the upstream commit it was taken from:
+
+| engine file | upstream file : symbols | commit |
+|---|---|---|
+| `kernels/conditioned_transition/cuda/denoisegemm_bf16_cf.cuh` | `af3/src/denoisegemm90.cuh`: `f16ZeroY1WgK`, `f16ZeroY192x96K`, `f16Tile192_3WgWsPersistK` (re-instantiated in bf16, f16-accumulate arms removed), the mbarrier / TMA / wgmma helpers and the wgmma atoms n96 / n128 / n192 | 147b299c2480468cd6f58784368d408c1cdc2853 |
+
+The contributors of those files are listed in [`docs/credits-colabfold-cuda.md`](../docs/credits-colabfold-cuda.md).
+
 ## Compiled kernels in the `foldjet-engine-kernels-*` wheels
 
 Each kernels wheel (`foldjet_engine/_prebuilt/`; docs/install.md, "Prebuilt kernels vs JIT") carries torch extensions and cubins
