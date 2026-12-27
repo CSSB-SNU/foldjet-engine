@@ -9,7 +9,8 @@ license-files = ["LICENSE", "licenses/THIRD_PARTY_NOTICES.md", "licenses/Anthrop
                  "licenses/anthropic-trimul-native-v5-UPSTREAM.json",
                  "licenses/CUTLASS-LICENSE.txt", "licenses/FlashAttention-LICENSE.txt",
                  "licenses/ProteinMPNN-LICENSE.txt", "licenses/Triton-LICENSE.txt",
-                 "licenses/LigandMPNN-LICENSE.txt", "licenses/RFD4-Proteina-LICENSE.txt"]
+                 "licenses/LigandMPNN-LICENSE.txt", "licenses/RFD4-Proteina-LICENSE.txt",
+                 "licenses/colabfold-cuda-LICENSE.txt"]
 authors = [{ name = "Sanggeun Park" }]
 keywords = ["protein structure prediction", "AlphaFold3", "CUDA", "Triton", "PyTorch", "triangle attention"]
 classifiers = [

@@ -22,6 +22,7 @@
 
 #include "token_dit_common.cuh"
 #include "../../_sm_count.cuh"
+#include "../../_pdl.cuh"
 
 namespace {
 using namespace tdr;
@@ -156,7 +157,7 @@ __global__ void __launch_bounds__(NT) adaln_in_cf_kernel(const __nv_bfloat16* __
     __nv_bfloat16* __restrict__ OUT, __nv_bfloat16* __restrict__ OUT2, int P, long sxin, long sg, float eps, CondFold cf) {
   constexpr int D = NT * 4;
   __shared__ float2 red[NT / 32];
-  asm volatile("griddepcontrol.wait;" ::: "memory");   // PDL: the previous kernel's writes (a no-op without the launch attribute)
+  fjepdl::wait();   // PDL: the previous kernel's writes (a no-op without the launch attribute)
   const long row = blockIdx.x;
   const int tok = row % P, col = threadIdx.x * 4;
   const float4 x = V4<__nv_bfloat16>::load(XIN + row * sxin + col);
@@ -206,7 +207,8 @@ template <int NT>
 __global__ void __launch_bounds__(NT) resgate_adaln_cf_kernel(const __nv_bfloat16* __restrict__ XIN, const __nv_bfloat16* __restrict__ YA,
     const float* __restrict__ G, __nv_bfloat16* __restrict__ OUT, int P, long sxin, long sya, long sg, float eps, CondFold cf) {
   __shared__ float red[NT / 32];
-  asm volatile("griddepcontrol.wait;" ::: "memory");
+  fjepdl::wait();     // PDL: the previous kernel's writes (a no-op without the launch attribute)
+  fjepdl::trigger();  // the SwiGLU GEMM (a programmatic dependent) may be scheduled while this grid drains: it waits itself
   const long row = blockIdx.x;
   const int tok = row % P, col = threadIdx.x * 4;
   const float* Gt = G + (long)tok * sg;
@@ -222,7 +224,8 @@ template <int NT>
 __global__ void __launch_bounds__(NT) resgate_out_cf_kernel(const __nv_bfloat16* __restrict__ XIN, const __nv_bfloat16* __restrict__ YA,
     const __nv_bfloat16* __restrict__ Y, const float* __restrict__ G, __nv_bfloat16* __restrict__ OUT, int P, long sxin, long sya,
     long sy, long sg, CondFold cf) {
-  asm volatile("griddepcontrol.wait;" ::: "memory");
+  fjepdl::wait();     // PDL: the previous kernel's writes (a no-op without the launch attribute)
+  fjepdl::trigger();  // the next block's first row pass may be scheduled while this grid drains: it waits itself
   const long row = blockIdx.x;
   const int tok = row % P, col = threadIdx.x * 4;
   const float* Gt = G + (long)tok * sg;
@@ -561,17 +564,7 @@ static void check_bf16_rows(const at::Tensor& t, const char* name, int64_t M, in
 // so its launch overlaps the tail of the kernel before it)
 template <typename... KArgs, typename... Args>
 static void launch_rows(void (*kern)(KArgs...), int64_t M, int nt, bool pdl, Args... args) {
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = dim3((unsigned)M);
-  cfg.blockDim = dim3((unsigned)nt);
-  cfg.dynamicSmemBytes = 0;
-  cfg.stream = at::cuda::getCurrentCUDAStream();
-  cudaLaunchAttribute at[1];
-  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at[0].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = at;
-  cfg.numAttrs = pdl ? 1 : 0;
-  const cudaError_t err = cudaLaunchKernelEx(&cfg, kern, static_cast<KArgs>(args)...);
+  const cudaError_t err = fjepdl::launch(pdl, kern, dim3((unsigned)M), dim3((unsigned)nt), 0, at::cuda::getCurrentCUDAStream(), static_cast<KArgs>(args)...);
   TORCH_CHECK(err == cudaSuccess, "token DiT rows launch: ", cudaGetErrorString(err));
 }
 

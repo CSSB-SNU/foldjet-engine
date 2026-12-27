@@ -21,7 +21,7 @@ import torch
 from foldjet_engine.kernels._streams import record_stream as _record_stream
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from foldjet_engine.kernels import _capture
+from foldjet_engine.kernels import _capture, _pdl
 from foldjet_engine.kernels._key_len import kernel_mask
 
 from . import token_dit_fp8 as _fp8
@@ -335,8 +335,10 @@ _COND_GROUPS: dict = _capture.weight_cache("conditioned_transition.cond_groups")
 _COND_CHUNKS: dict = _capture.weight_cache("conditioned_transition.cond_chunks")  # (weight scope, the blocks' keys) -> [n 6 D, d_cond]
 _COND_STREAMS: dict = {}
 #: bf16 token steps: the CUDA row passes and the SwiGLU GEMM launched as programmatic dependent launches (each waits on
-#: griddepcontrol.wait before its first read, so its launch overlaps the end of the kernel before it)
-_PDL = True
+#: griddepcontrol.wait before its first read, so its launch overlaps the end of the kernel before it), the attention core too. What each
+#: kernel loads before its wait and where it triggers its dependents: ``kernels/_pdl.cuh``. ``FOLDJET_ENGINE_H100_PDL=0``: every launch
+#: ordinary (the same bits). Read at call time from this name (a test / the benchmark flips it).
+_PDL = _pdl.enabled()
 
 
 def _cond_gemm(c, wc, fkey, made=False):
