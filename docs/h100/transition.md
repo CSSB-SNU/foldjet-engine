@@ -26,7 +26,7 @@ Names are the `requirements/requirements_kernel.csv` rows of family `transition`
 | name | role | what it does |
 |---|---|---|
 | `transition_fwd_residual_sm90` | forward | D128 fused forward, `transition_fwd_fused` (`cuda/transition_fused_fwd_sm90a_kernel.cu`): LN + expand + SwiGLU + squeeze + residual in one persistent kernel; the saving build also writes xn, rstd, c1 |
-| `transition_bwd_residual_sm90` | backward | D128 fused backward, `transition_bwd_fused`: two CTA roles (weight-gradient role, dx role) in one launch |
+| `transition_bwd_residual_sm90` | backward | D128 fused backward, two CTA roles (weight-gradient role, dx role) in one launch: `transition_bwd_fused_wgspec` from 16 384 rows (n 4) / 65 536 rows (n 2), `transition_bwd_fused` below |
 | `transition_bwd_residual_reduce_sm90` | backward | `reduce_partials`: sums the per-CTA dW / dgamma / dbeta partials in a fixed order |
 | `transition_prepare_weights_sm90` | forward | `prepare_k` (`transition_fused_sm90a.cu`): bf16 copies of non-bf16 / non-contiguous weights and Ws^T, one launch |
 | `transition_pair_layout_sm90` | forward | `pair_layout_k`: [Wa; Wb] interleaved in row blocks (one GEMM tile holds a and b of the same hidden units), optionally transposed |
@@ -126,6 +126,19 @@ all hidden chunks through a two-slot ring, form dA / dB as bf16 in A-fragment re
 the packed [Wa; Wb]; the LayerNorm backward, the residual and the dgamma / dbeta partials follow in the same fragment layout. Partials
 are one private row per warp / CTA, summed by `reduce_partials`: no atomics, a replay is bit-identical. A cluster design that split the
 hidden axis and reduce-scattered d_xn through DSMEM was 2.5x slower and was dropped.
+
+From 16 384 rows at n 4 and 65 536 at n 2 (`kWgspecMinRows`) the backward runs `transition_bwd_fused_wgspec`
+(`transition_fused_bwd_wgspec_sm90a_kernel.cu`), the same roles and contract with three warpgroups per CTA and the registers split by
+`setmaxnreg`. DW: two warpgroups gate 64-row tiles in turn, the third holds all 192 accumulators and only issues wgmma, so the tensor core
+works on one tile while the next is gated. DX: two warpgroups run the chunk products and refill the weight ring themselves; at the end of a
+tile they put bf16(d_xn) over the dead xn tile, and the third runs the LayerNorm backward + residual behind them (at n 4 all twelve warps
+share the last tile). The bf16 kernel was bound by the serial product -> gate -> product chain of each warpgroup, not by L2 -> SM traffic
+(a probe that never reloads the weights is < 1 % faster). Kernel time (graph, L2 flushed, both with
+the two-operation sigmoid) against `transition_bwd_fused`: n 4 0.96 / 0.91 /
+0.87 / 0.83 at 128^2 / 256^2 / 512^2 / 768^2 rows, n 2 0.95 / 0.88 / 0.88 at 256^2 / 512^2 / 768^2. Below the row bounds a DX CTA has only a
+few tiles and the two-warpgroup kernel is as fast or faster (n 2 at 192^2: 0.92). Measured and dropped: sharing the last tile at n 2 (+2 % at 512^2), a four-row
+epilogue (spills), 72 registers for the epilogue warpgroup (the product warpgroups fall to 216 and their wgmma serialise). Both kernels recompute the gate with the
+forward's one-operation sigmoid (`SIGMOID_TANH`).
 
 ### Other widths (`fused_wide_sm90a`)
 
@@ -239,7 +252,7 @@ bf16 / fp16 / fp32 activations; parameters cast to the activation dtype.
 
 `kernels/transition/configs/h100_sm90.json`: `transition_fwd_residual_sm90_cuda` / `transition_bwd_residual_sm90_cuda` (D128 fused:
 `ctas` and `dw_repl` per (M bucket, ND, SMS); candidates from `transition_candidates`, default `ctas = SMs`, `dw_repl` 8 at n 4, 15 at
-n 2) and the three Triton ops `transition_expand_swiglu_triton`, `transition_squeeze_residual_triton`,
+n 2, 13 in the n 2 backward from 65 536 rows) and the three Triton ops `transition_expand_swiglu_triton`, `transition_squeeze_residual_triton`,
 `transition_bwd_squeeze_swiglu_triton`. Top 4 per (dtype, shape bucket), rank 1 by default. The wide and generic builds have no table:
 their schedules are compile-time constants and the shape rules above.
 
