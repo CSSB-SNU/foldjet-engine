@@ -66,6 +66,8 @@ K1_URING = True
 #: The self-paced K1 / K3 of the D128 one-direction any-L inference (``h100_b200style_self``); bit-identical to the direct K1 / static K3
 SELF_K1 = True
 SELF_K3 = True
+#: ... for B > 1 up to this many pairs B n n (0.88-0.99x up to B5 L192; B5 L256 / L384 measured 1.01-1.02x of the direct K1 + static K3)
+SELF_BATCH_PAIRS = 190_000
 #: Masked-row skipping (``h100_b200style_mskip``) rides on the direction argument of the ops: direction | SKIP (one direction, hidden != pair)
 SKIP = 4
 #: Training at a pipelined-K3 pair (``h100_b200style_static.PIPELINED``, pair 384 / hidden 256): the forward does not keep the K3 outputs
@@ -610,7 +612,7 @@ def _folded(wp, go, bo, wg, gi, bi, also=()):
     return _capture.param_forms(("trimul_port_fold", wp.shape[0], wp.shape[1]), (wp, go, bo, wg, gi, bi, *also), build)
 
 
-def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None):
+def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None, self_paced=True):
     """The any-L inference K3 of one sample (or B samples stacked b-major, L % 16 == 0): tri [h, (B) np, np] planes of the contraction, xs the
     LN_in (mean, rstd) per pair row [B n n, 2] (the port K1's, or the packaged K1's save-statistics variant), the LayerNorm affines folded
     into the projection / gate weights (fold launch, ``vec`` [4, d] fp32 receives up, vp, ug, vg). Returns y [B, n, n, d]."""
@@ -622,7 +624,7 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None):
         # folds: the caller made them before it launched the contraction (so no fold launch is the direct predecessor of a PDL K3)
         wpf, wgf, vec = _folded(wp, go, bo, wg, gi, bi) if folds is None else folds
         y = T.take_output(x) if out is None else out
-        if SELF_K3 and d == h == 128:
+        if SELF_K3 and self_paced and d == h == 128:
             from .h100_b200style_self import output
 
             return output(x, tri, xs, vec, wpf, wgf, y, pdl=folds is not None)
@@ -680,6 +682,9 @@ def _run_rowpad(leaves, mask, direction, out=None):
         from .h100_b200style_direct import front
 
         prow_ = rows if bsz > 1 else npad
+        tr_in = direction == 2 and bsz == 1 and h == d and n in INCOMING_TRANSPOSED_ON.get(d, ())
+        # (the transposed incoming form keeps the static K3 beside its direct K1: the self-paced K3 measured no gain there)
+        self_paced = d == h == 128 and not tr_in and (bsz == 1 or rows * n <= SELF_BATCH_PAIRS)
         # before K1 and before the contraction (the PDL order of the self-paced K1 / K3)
         folds = _folded(wp, go, bo, wg, gi, bi, also=(wl, wlg, wr, wrg))
         # (the halves split serves hidden == pair only: hidden != pair keeps one K1 call)
@@ -687,8 +692,7 @@ def _run_rowpad(leaves, mask, direction, out=None):
             tri = _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow_, npad, direction)
         else:
             ab = x.new_empty((2 * h, prow_, npad))
-            tr_in = direction == 2 and bsz == 1 and h == d and n in INCOMING_TRANSPOSED_ON.get(d, ())
-            if SELF_K1 and d == h == 128 and not tr_in:
+            if SELF_K1 and self_paced:
                 from .h100_b200style_self import front as self_front
 
                 self_front(x, weights, token, gi, bi, ab, xs)
@@ -697,7 +701,7 @@ def _run_rowpad(leaves, mask, direction, out=None):
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
             tri = _contract(ab, _per_direction(h, direction), 1 if tr_in else direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
-        return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out, folds)]
+        return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out, folds, self_paced=self_paced)]
 
 
 def _run_forward(leaves, mask, ds, direction, save, out=None):

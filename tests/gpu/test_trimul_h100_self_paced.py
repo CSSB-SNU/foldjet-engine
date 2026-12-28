@@ -43,7 +43,7 @@ def launches(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.mark.parametrize("outgoing", [True, False])
-@pytest.mark.parametrize(("batch", "length"), [(1, 64), (1, 192), (1, 256), (1, 512), (1, 776), (1, 1000), (2, 144), (3, 256)])
+@pytest.mark.parametrize(("batch", "length"), [(1, 64), (1, 192), (1, 256), (1, 512), (1, 776), (1, 1000), (2, 144), (5, 192)])
 def test_bit_identical_to_the_direct_k1_and_static_k3(
     batch: int, length: int, outgoing: bool, launches: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -59,6 +59,14 @@ def test_bit_identical_to_the_direct_k1_and_static_k3(
     assert len(launches) == 8
     for a, b, c in zip(new, other, old, strict=True):
         assert torch.equal(a, c) and torch.equal(b, c)
+
+
+@pytest.mark.parametrize(("batch", "length", "outgoing"), [(5, 256, True), (1, 832, False)])
+def test_cells_without_a_gain_keep_the_old_kernels(batch: int, length: int, outgoing: bool, launches: list[str]) -> None:
+    m, x, mask = _case(length, outgoing, batch)
+    with torch.no_grad():
+        m(x, mask)
+    assert not launches
 
 
 @pytest.mark.parametrize("outgoing", [True, False])
@@ -80,7 +88,9 @@ def test_fp64_error(outgoing: bool, launches: list[str]) -> None:
 def test_graph_replay_and_live_weights(length: int, outgoing: bool, launches: list[str]) -> None:
     m, x, mask = _case(length, outgoing)
     with torch.no_grad():
-        graph = torch.cuda.CUDAGraph()  # captured before any eager call: a capture after one is served its cast weights (capture_reads_eager)
+        graph = (
+            torch.cuda.CUDAGraph()
+        )  # captured before any eager call: a capture after one is served its cast weights (capture_reads_eager)
         with torch.cuda.graph(graph):
             y = m(x, mask)
         eager = m(x, mask)
