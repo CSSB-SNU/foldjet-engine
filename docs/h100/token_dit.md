@@ -76,6 +76,8 @@ No autograd, one opaque op per block call (`token_dit_h100_infer`), autocast off
 
 1. **Weight pack**, cached per (pointer, version) of every weight and scoped to the CUDA-graph capture (`kernels/_capture`): a capture
    records the pack once; each replay re-packs the weights as they are then.
+   bf16 with the default options: `token_pack_fold`, one launch that also writes the folded conditioning GEMM's operands (`[W1; W2]` as one
+   buffer, the row sums of W1, b1 / b2 in fp32); see the 2026-12-28 section.
 2. **Pair bias**, hoisted: `bias [H, L, L]` in log2 units, masked keys -1e30, built once per (pair, mask, Wf) and cached through
    `_capture.lookup_inputs` (the pair is held by a weak storage reference, so a freed pair evicts its entry). bf16: the APB pair kernel
    at d_pair 128, 256 and 512 (one pass over the pair, `cuda:h100_sm90` 5 -- 256 / 512 were CUDA LayerNorm rows + cuBLAS GEMMs, 2.2-3x
@@ -310,3 +312,15 @@ Still above 1.05: fp32 at L 320 (Protenix 1.070, MiniWorld 1.062, RoseTTAFold3 a
 Schedules measured there and not adopted: v^T on the chain at L 320 (1.001), v^T on its own stream, v^T ahead of the q / k row passes (Boltz-2 576 1.08 -> 1.06
 but L 512 +2-3 %), the pair pass issued first, the pair pass issued after the q / k rows (Boltz-2 576 1.07), the pair pass at one CTA per SM (L 512 +5-7 %,
 L 640 +3 %).
+
+## One-launch weight pack, and what was not adopted (bf16 inference, 2026-12-28)
+
+- **`token_pack_fold`** (TokenDiTProtenix, TokenDiTMiniWorld): a capture outside `static_weights()` replayed the pack, a cat of W1 and W2, a row sum of W1
+  and two casts for every block. The pack kernel now writes all of it: 17-21 us less per replay at every length measured (L 128..1024, S 5), i.e.
+  17-18 % of the cell at L 128 and 4-5 % at L 1024. Under `static_weights()` the pack is not replayed, so there is nothing to gain there. The rest of the
+  pack (about 50 MB moved in about 20 us) is DRAM-bound: longer unrolled rows changed nothing.
+- **Squeeze GEMM with the last residual in its epilogue** (128 x 128, 192 x 96 and persistent 192 tiles): bit-identical, slower in every cell tried
+  (L 512 +1.5 % at best, L 128 +6 % at best), also with all epilogue loads issued before the last wgmma wait. The epilogue reads the residual, the
+  attention output and two fp32 gate rows, and that latency costs more than the separate 7 us row pass.
+- **Row passes that group the samples of a shared conditioning**: slower (resgate_adaln 14.8 against 9.5 us at L 512).
+- **A native conditioning GEMM** (bf16 in, fp32 out): the bits of cuBLAS, not faster beyond +-0.3 us, slower from 768 rows on.
