@@ -109,3 +109,61 @@ def test_graph_replay_and_live_weights(length: int, outgoing: bool, launches: li
             BS.SELF_K1 = BS.SELF_K3 = True
     assert not torch.equal(old, eager)
     assert torch.equal(changed, old) and torch.equal(replayed, old)
+
+
+@pytest.fixture
+def transposed(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """The ``transposed`` argument of every self-paced K1 launch of the test."""
+    seen: list[bool] = []
+    fn = SELF.front
+    monkeypatch.setattr(SELF, "front", lambda *a, **k: (seen.append(k["transposed"]), fn(*a, **k))[1])
+    return seen
+
+
+@pytest.mark.parametrize("length", [320, 776, 1000, 1152, 1216, 1408, 1472])
+def test_transposed_incoming_is_bit_identical(length: int, transposed: list[bool], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Incoming through planes in the outgoing layout: y equals the incoming layout's; 776 and 1000 are forced (padded planes)."""
+    m, x, mask = _case(length, False)
+    if length in (776, 1000):
+        monkeypatch.setattr(BS, "INCOMING_TRANSPOSED_SELF", {128: (length,)})
+    with torch.no_grad():
+        new = m(x, None), m(x, mask)
+        monkeypatch.setattr(BS, "INCOMING_TRANSPOSED_SELF", {})
+        old = m(x, None), m(x, mask)
+    assert transposed == [True, True, False, False]
+    for a, b in zip(new, old, strict=True):
+        assert torch.equal(a, b)
+
+
+def test_transposed_form_serves_the_incoming_direction_only(transposed: list[bool]) -> None:
+    for outgoing in (True, False):
+        m, x, mask = _case(320, outgoing)
+        with torch.no_grad():
+            m(x, mask)
+    assert transposed == [False, True]
+
+
+def test_transposed_incoming_fp64_error(transposed: list[bool]) -> None:
+    m, x, mask = _case(320, False)
+    ref = TriangleMultiplication(D, outgoing=False, master_weights=True, backend="pytorch").cuda().eval().double()
+    with torch.no_grad():
+        for p, q in zip(m.parameters(), ref.parameters(), strict=True):
+            q.copy_(p.bfloat16() if p.dim() > 1 else p)
+        want, got = ref(x.double(), mask), m(x, mask).double()
+    assert transposed == [True]
+    rms = want.square().mean().sqrt()
+    assert (got - want).square().mean().sqrt() < 0.01 * rms and (got - want).abs().max() < 0.2 * rms
+
+
+def test_transposed_incoming_graph_replay_after_an_input_change(transposed: list[bool]) -> None:
+    m, x, mask = _case(320, False)
+    with torch.no_grad():
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y = m(x, mask)
+        for scale in (1.0, -0.5):
+            x.mul_(scale)
+            graph.replay()
+            replayed = y.clone()
+            assert torch.equal(replayed, m(x, mask))
+    assert all(transposed)

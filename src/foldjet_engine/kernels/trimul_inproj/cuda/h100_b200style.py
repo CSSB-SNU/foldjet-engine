@@ -50,6 +50,9 @@ DYN_K1_N: dict = {256: (320,)}
 #: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
 INCOMING_TRANSPOSED: dict = {128: (832,)}
 INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if os.environ.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
+#: ... and the lengths whose self-paced K1 / K3 run in that form (measured on the module: the NT contraction saves more than the
+#: transposed read of the pair costs; at the other lengths the two forms tie or the transposed read loses: docs/h100/trimul.md)
+INCOMING_TRANSPOSED_SELF: dict = {128: (320, 1152, 1216, 1408, 1472)} if INCOMING_TRANSPOSED_ON else {}
 
 #: ... and for the training forward's TMA-saving K3 (k3d384_tmasave.cu at D320 / D384 / D448, k3tmasave.cu at D512; one column block at D256 cannot split)
 BALANCE_K3_SAVE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE", "1") != "0"
@@ -682,9 +685,10 @@ def _run_rowpad(leaves, mask, direction, out=None):
         from .h100_b200style_direct import front
 
         prow_ = rows if bsz > 1 else npad
-        tr_in = direction == 2 and bsz == 1 and h == d and n in INCOMING_TRANSPOSED_ON.get(d, ())
+        tr_self = SELF_K1 and direction == 2 and bsz == 1 and h == d == 128 and n in INCOMING_TRANSPOSED_SELF.get(d, ())
+        tr_in = tr_self or (direction == 2 and bsz == 1 and h == d and n in INCOMING_TRANSPOSED_ON.get(d, ()))
         # (the transposed incoming form keeps the static K3 beside its direct K1: the self-paced K3 measured no gain there)
-        self_paced = d == h == 128 and not tr_in and (bsz == 1 or rows * n <= SELF_BATCH_PAIRS)
+        self_paced = d == h == 128 and (tr_self or not tr_in) and (bsz == 1 or rows * n <= SELF_BATCH_PAIRS)
         # before K1 and before the contraction (the PDL order of the self-paced K1 / K3)
         folds = _folded(wp, go, bo, wg, gi, bi, also=(wl, wlg, wr, wrg))
         # (the halves split serves hidden == pair only: hidden != pair keeps one K1 call)
@@ -695,7 +699,7 @@ def _run_rowpad(leaves, mask, direction, out=None):
             if SELF_K1 and self_paced:
                 from .h100_b200style_self import front as self_front
 
-                self_front(x, weights, token, gi, bi, ab, xs)
+                self_front(x, weights, token, gi, bi, ab, xs, transposed=tr_self)
             else:
                 front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}))
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table

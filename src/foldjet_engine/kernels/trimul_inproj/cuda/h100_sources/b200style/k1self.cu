@@ -15,6 +15,9 @@ TMN_DEVI void dep_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); 
 #ifndef K1S_DIAG
 #define K1S_DIAG 0   // measurement builds only: 1 = no gate arithmetic, 2 = no MMAs, 4 = no plane stores, 8 = no LayerNorm
 #endif
+#ifndef K1S_TRANSPOSED
+#define K1S_TRANSPOSED 0   // 1 = tm_z reads the pair transposed (the incoming direction's planes in the outgoing layout)
+#endif
 constexpr int NWG = 3, NST = 2, STG = 16384, D = 128, H = 128, KS = 8, NBLK = 8;
 using G = K1Cfg<D, H, false, 6, 32, 8, 2, 1>;                       // (the weight slot layout of k1_load_weight_slot: block b = 16 KB)
 constexpr int W_O = NWG * NST * STG, GB_O = W_O + NBLK * 16384, BAR_O = GB_O + 2 * D * 4;
@@ -80,8 +83,13 @@ extern "C" __global__ void __launch_bounds__(NWG * 128, 1) mw_b200style_k1_self(
     LnStats st{0.f, 1.f, 0.f, 1.f};
     if constexpr ((K1S_DIAG & 8) == 0) st = ln_fragment<KS, false>(fa, sGamma, sBeta, lane, p.eps);
     if ((lane & 3) == 0) {
-      if (vA) stg64f(p.stats + 2 * ((size_t)i * p.N + jA), st.mA, st.rA);
-      if (vB) stg64f(p.stats + 2 * ((size_t)i * p.N + jB), st.mB, st.rB);
+      if constexpr (K1S_TRANSPOSED) {                              // tile token (i, j) is pair token (j, i): the K3 reads by pair token
+        if (vA) stg64f(p.stats + 2 * ((size_t)jA * p.N + i), st.mA, st.rA);
+        if (vB) stg64f(p.stats + 2 * ((size_t)jB * p.N + i), st.mB, st.rB);
+      } else {
+        if (vA) stg64f(p.stats + 2 * ((size_t)i * p.N + jA), st.mA, st.rA);
+        if (vB) stg64f(p.stats + 2 * ((size_t)i * p.N + jB), st.mB, st.rB);
+      }
     }
     float acc0[32], acc1[32];
     auto product = [&](float (&ac)[32], int b) {

@@ -259,6 +259,8 @@ def _h100(cells):
             )
             if c.d == c.ch == 128 and not c.bidir:  # the self-paced K1 / K3 of the one-direction form (h100_b200style.SELF_K1, SELF_K3)
                 yield _call(h100_b200style_self.k1_kernel)
+                if any(n in BS.INCOMING_TRANSPOSED_SELF.get(c.d, ()) for n in range(64, max(m.lengths, default=0) + 1, 64)):
+                    yield _call(h100_b200style_self.k1_kernel, ("-DK1S_TRANSPOSED=1",))
                 yield _call(h100_b200style_self.k3_kernel, h100_b200style_self.K3_NWG, h100_b200style_self.K3_NTRI)
 
     # inference-only widths (BS.INFER_WIDTHS, Mol-1 pair = hidden 448 / 320, one direction): the direct K1, its hidden halves where a length's

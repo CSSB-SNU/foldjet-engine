@@ -53,17 +53,20 @@ def k3_kernel(nwg, ntri, extra=()):
     return kernel, smem
 
 
-def front(x, weights, token_mask, gi, bi, ab, xs, extra=(), pdl=True):
-    """``h100_b200style_direct.front`` at D128 (one direction, no statistics transpose): planes ab [2 h, rows, np], np a multiple of 16."""
+def front(x, weights, token_mask, gi, bi, ab, xs, extra=(), pdl=True, transposed=False):
+    """``h100_b200style_direct.front`` at D128 (one direction): planes ab [2 h, rows, np], np a multiple of 16.
+
+    ``transposed`` (one sample): tile token (i, j) reads pair[j][i] and its LN_in statistics are stored at pair token (j, i): the planes
+    are the exact transposes, so the incoming contraction runs in the outgoing form."""
     rows, n, d, h = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1], ab.shape[0] // 2
     np_ = ab.shape[-1]
     prow = rows if rows != n else np_
     tj = -(-np_ // 64)
     tiles = prow * tj
-    kernel, smem = k1_kernel((*K1_EXTRA, *extra))
+    kernel, smem = k1_kernel((*K1_EXTRA, *extra, *(("-DK1S_TRANSPOSED=1",) if transposed else ())))
     null = T._launch_module().TensorMap(b"\0" * 128)
     fields = [
-        I._map(x, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
+        I._map(x, [64, 64, 1], [d, n, rows], [n * d * 2, d * 2] if transposed else [d * 2, n * d * 2]),
         null,
         I._map(ab, [64, 1, 128], [np_, prow, 2 * h], [np_ * 2, prow * np_ * 2]),
         token_mask, gi, bi, ab, xs, None,
