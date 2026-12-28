@@ -37,3 +37,25 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_{fwd,fwd_rq,dkv,dq,dqb}.cu` -- no upstream device code is used; the live
   set is made to fit by a producer-warpgroup / consumer register split (`setmaxnreg`, build define `RSPLIT`), the same device technique the
   engine's own `anthropic_v5` rows use
+
+## `pair_block` tail + transition (agent a3)
+
+- engine file: `src/foldjet_engine/kernels/pair_block/cuda/tail_transition_sm90.cu`
+- cf file / symbol: `af3/src/gout90.cuh`, `goutTrans3F16K` (design only: no cf device text copied; the accumulation / SwiGLU forms
+  of cf's kernel are f16 and are not used), cf commit 147b299c2480468cd6f58784368d408c1cdc2853
+- what was taken: the work split of three warpgroups (one producer, consumers of 64 rows sharing one four-to-six slot weight ring), the
+  look-ahead of the next hidden chunk's [a | b] chain under this chunk's SwiGLU, releasing the pair tile before the transition starts
+- contributors of `gout90.cuh` (`git log`, cf @ 147b299c): sokrypton (66 commits), Zhen Cao (1); `Co-authored-by` trailers: BIO-RAT,
+  Danial Gharaie, Alex Naka, Stanislav S Moroz, Travis Pinney, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy, R (ramithuh); agent tags
+  Claude Opus 5.5 / 4.7 / 4.6, Claude Fable 5.2, Gemini
+- device code is OUR OWN: the engine's `tri_tail_sm90<true>` and `transition_fwd_fused` statements in the schedule of our cf-side
+  `af3/src/fje/fuse_pair_d3.cuh` (`tailTrans3oK<1, 2, false>`)
+
+## `pair_block` tail + front (agent c23)
+
+- engine file: `src/foldjet_engine/kernels/pair_block/cuda/tail_front_sm90.cu`
+- cf file / symbol: `af3/src/goutggin90.cuh`, `goutgGin90K` (idea only: no cf device text copied; cf's f16 / FP8 forms are not used),
+  cf commit 147b299c2480468cd6f58784368d408c1cdc2853
+- what was taken: the starting-node tail and the ending-node front in one kernel, so the ending node's transposed pair read disappears
+- device code is OUR OWN: the engine's `tri_tail_sm90<true>` and `tri_front_sm90<3>` statements in the schedule of our cf-side
+  `af3/src/fje/fuse_pair_kernels.cuh` (`tailFrontK`)
