@@ -49,6 +49,10 @@ def prebuild(target, rows):
             yield h100_sm90._mod
         if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90", "triangle_attention_generic_assemble_bwd_sm90"):
             yield h100_sm90._bwd
+        if needs("triangle_attention_fwd_stream_sm90"):
+            from . import h100_t64
+
+            yield h100_t64.core_stream  # the d_pair-128 inference core from L 256 on (h100_t64.stream_serves)
         # the len64 tail-tile copies (lengths that are multiples of 64, not of 128: h100_t64): the same loaders the dispatch calls
         if needs(like="_t64_sm90"):
             from . import h100_t64

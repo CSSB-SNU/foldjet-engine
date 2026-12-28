@@ -99,3 +99,16 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   ALU work and loads hidden under in-flight wgmma (2.4), the product staged in shared memory and stored by TMA (2.11), pricing a kernel's
   phases with skip switches (1)
 - engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_dkv.cu` -- no upstream device code is used
+
+## TriangleAttention inference core, 4 pair rows x 3 query tiles (H100, device code)
+
+- upstream: `af3/src/flash90.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- `streamRows16_4x3K` (its exact, `--approx 0` branch), `loadKv4` / `tma3`
+  and the other helpers it uses, `PVAcc<false>`, `mmaS_SS`, `mmaOL`, `fillTailBal`, `tailBalItem`
+- engine: `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sources/triattn_stream_cf.cuh` (device body; changed parts are marked `[fje]`), glue
+  `triattn_stream_cf_sm90.cu`, loader and route `h100_t64.core_stream` / `stream_serves`
+- changed: fp32 P V sums in the 4x3 form (upstream: fp16 sums, V / 256, a rerun after an overflow), separate q / k / v buffers, bias / scale operand,
+  bf16 output, batches, dead key tiles skipped from the key mask, bias read in either orientation.  Not taken: the fold exponential and every other
+  `--approx` branch, e4m3 operands, environment switches
+- contributors of the upstream file's history: sokrypton <so3@mit.edu> (171 commits); `Co-authored-by` trailers: Stanislav S Moroz (s2-m), BIO-RAT,
+  Alex Naka, Travis Pinney, Danial Gharaie, Zhen Cao, Sanjyot Shenoy, SanggeunParrk, Ramith Hettiarachchi, and the AI agents named in the trailers
+  (Claude, ChatGPT, Gemini)

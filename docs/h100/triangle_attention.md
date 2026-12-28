@@ -48,6 +48,7 @@ Names from `requirements/requirements_kernel.csv` (family `triangle_attention`);
 | `triangle_attention_front_sm90` | forward | `tri_front` (d128): LN in registers + q / k / v / g + head-major `bf16(bias / scale)`, masked keys -inf |
 | `triangle_attention_fwd_sm90` | forward | `triattn_fwd` (`triattn_sm90.cu`): bf16 attention core, head dim 32, base-2 LSE when the backward needs it, optional gate epilogue |
 | `triangle_attention_fwd_fp16_sm90` | forward_infer | `triattn_fwd_h16` (`triattn_h16_sm90.cu`): the inference core on fp16 q / k / v / bias, bf16 out; takes the key mask (live key tiles counted in the kernel) and, for AF3's ending node from the one-kernel front, reads the bias tiles transposed |
+| `triangle_attention_fwd_stream_sm90` | forward_infer | `triattn_stream` (`triattn_stream_cf_sm90.cu`, device code from colabfold-cuda): the d_pair-128 inference core from L 256 on, tasks of 4 pair rows x 3 query tiles; see "Streaming core" |
 | `triangle_attention_tail_sm90` | forward | `tri_tail` (d128): `x + drop o ((sigmoid(g) o o) Wo^T [+ bo])` in one pass |
 | `triangle_attention_front_wide_sm90`, `triangle_attention_pack_wide_sm90` | forward_infer | `tri_front_wide` / `tri_pack_wide`: the d128 front design at d_pair 256, 8 heads (groups of four CTAs, one projection each) |
 | `triangle_attention_gate_bwd_sm90` | backward | `tri_gate_bwd` (d128): `dyd = dy o drop`, `du = dyd Wo`, do, dg, Delta per head, dWo partials, dpair seed = dy (only for the two-launch form of the head backward) |
@@ -132,6 +133,29 @@ dropout scale; backward gate_bwd -> bwd_kv -> bwd_q -> hw_bwd (head_bwd + wgrad 
   next tile's GEMM (a second 64-register accumulator: spills, 250 -> 326 us), wgrad's GEMMs run under the next tile's xhat (+-1 %),
   three head members per group (507 -> 603 us at L 768).
 - Saved for the backward: q, k, v, g, sbias, o, lse.
+
+### Streaming core (inference, L >= 256; from colabfold-cuda)
+
+`h100_t64.core_stream` (`triattn_stream_cf.cuh`, glue `triattn_stream_cf_sm90.cu`) is colabfold-cuda's `streamRows16_4x3K` with its exact exponential
+(`ex2.approx.f16x2` on every pair) and fp32 P V sums. A task is 4 pair rows x 3 query tiles of 64 (or x 2, for the remainder) of one head: one K / V tile serves 3
+query tiles and one bias tile serves 4 rows. One warpgroup issues the TMA loads, four hold one row each. `h100_t64.stream_serves` routes `fwd_even` / `fwd_odd` calls
+without a gate or an LSE to it from `STREAM_MINL` = 256; L 128 ties and L 192 is 10 % slower, so both stay on the fp16 cores. The bias is read in either orientation
+and needs no padding at the odd multiples of 64; the dead trailing key tiles are skipped.
+
+Core alone, us (graph replay, L2 flushed, same process, one job per row group, H100 SXM 132 SMs):
+
+| L | 256 | 320 | 384 | 448 | 512 | 640 | 768 | 896 | 960 | 1024 | 1088 | 1152 | 1216 | 1280 | 1344 | 1408 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| fp16 cores | 51.6 | 90.9 | 125.7 | 190.5 | 255.7 | 452.5 | 911.0* | 1128.4 | 1355.9 | 1463.6 | 2012.3 | 2102.7 | 2798.4 | 2915.3 | 3799.0 | 3915.0 |
+| stream | 46.6 | 73.4 | 106.8 | 157.5 | 201.6 | 360.8 | 733.6* | 934.5 | 1146.3 | 1303.6 | 1565.1 | 1880.9 | 2207.9 | 2601.5 | 3088.2 | 3642.0 |
+| ratio | 0.90 | 0.81 | 0.85 | 0.83 | 0.79 | 0.80 | 0.81 | 0.83 | 0.85 | 0.89 | 0.78 | 0.89 | 0.79 | 0.89 | 0.81 | 0.93 |
+
+(* that job ran on a slower clock; compare the ratio.) Error against fp64 (rms, L 256 - 1408): 2.04e-3 - 2.23e-3, the fp16 cores 2.05e-3 - 2.23e-3.
+
+Not taken: the fp16 P V sums of the upstream form (V / 256, headroom 2^8.5). They are 0 - 6 % faster again, but raise the rms error (2.31e-3 against 2.08e-3 at
+L 320, 2.66e-3 against 2.20e-3 at L 1024) and need a rerun after an overflow. The bias-stationary step order was 2 - 4 % slower with the exact exponential. ptxas
+still reports C7512 for both instances (three fp32 sums + two logit tiles in 112 registers); there are no spills. 120 registers are not available: at 640 threads the
+allocation is 96 a thread and the producer can only give back 64, and a 544-thread build is given 96 as well.
 
 ## Wide fused front: d_pair = d_hidden = 256, 8 heads x 32 (inference)
 
