@@ -99,3 +99,22 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   ALU work and loads hidden under in-flight wgmma (2.4), the product staged in shared memory and stored by TMA (2.11), pricing a kernel's
   phases with skip switches (1)
 - engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_dkv.cu` -- no upstream device code is used
+
+## OuterProductMean inference, the fused fp32-accumulating kernel (device code copied)
+
+- upstream: `af3/src/opm16fused90.cuh`: `opm16FusedK` with its barrier / TMA / wgmma helpers, @ 147b299c2480468cd6f58784368d408c1cdc2853
+- engine: `src/foldjet_engine/kernels/integrations/csrc/opm_fused_cf.cuh` (route 5 of `opm_fused_infer`; the shapes it serves: `opm_train.CF_DEPTHS`)
+- changed (marked `[fje]` in the file): bf16 operands without the power-of-two pre-scale, this engine's operand layout read by a 3-D TMA box, the pair
+  divisor from mask bit rows, an optional residual, a separate output. Not taken: `opm16Fused3WgK`, whose first product accumulates in fp16
+  (approximation-gated upstream)
+- contributors of the upstream file's history: see the next entry
+
+## MSA pair-weighted averaging tail + MSA transition in one kernel (schedule only, no device text copied)
+
+- upstream: `af3/src/trans90.cuh`: `msaOutTrans64K` @ 147b299c2480468cd6f58784368d408c1cdc2853
+- engine: `src/foldjet_engine/kernels/pair_weighted_averaging/cuda/out_transition_sm90.cu`
+- what was taken: the tile (64 alignment rows of one token, three independent warpgroups, all weights resident), the msa between the two updates kept
+  on chip, the next tile's contraction output issued as soon as the gated product is formed. The numerics are this engine's (bf16 rows, its LayerNorm and
+  sigmoid; upstream's `tanh.approx` sigmoid and fp32 msa are not used)
+- contributors of the two upstream files' history: sokrypton <so3@mit.edu>; `Co-authored-by` trailers: Zhen Cao (zhencao2006), Stanislav S Moroz (s2-m),
+  BIO-RAT (bio-rat), Alex Naka (ANaka), and Claude

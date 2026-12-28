@@ -54,7 +54,7 @@ from foldjet_engine.modules.attention import (
 from foldjet_engine.modules.dit_stack import AtomDiTStack, TokenDiTStack, from_shared_pair
 from foldjet_engine.modules.embedder import InputFeatureEmbedder
 from foldjet_engine.modules.init import apply_init, describe_init
-from foldjet_engine.modules.msa import MSAPairWeightedAveraging, OuterProduct, OuterProductMean
+from foldjet_engine.modules.msa import MSAPairWeightedAveraging, OuterProduct, OuterProductMean, msa_attention_transition
 from foldjet_engine.modules.norm import AdaptiveLayerNorm, AdaptiveRMSNorm, IdentityAdaptiveLayerNorm, LayerNorm, RMSNorm
 from foldjet_engine.modules.pair_embed import PairEmbedAdaLN, PairEmbedCA, PairEmbedGeom
 from foldjet_engine.modules.pairformer import Pairformer, PairformerBlock, PairformerConfig
@@ -160,5 +160,6 @@ __all__ = [
     "describe_init",
     "from_shared_pair",
     "load_rfd4_trunk_state_dict",
+    "msa_attention_transition",
     "parallel_residual",
 ]

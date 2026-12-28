@@ -24,7 +24,7 @@ Measured H100, L=384, S=1024, bf16: fwd+bwd 2.23 ms / 796 MB (O kept) or 2.63 ms
 
 The training path of OuterProductMean's ``cuda`` backend (``modules/msa.py``; no external payload needed). ``refusal`` names why a
 call is outside it, and the backend then raises ``BackendUnsupported`` -- no other path runs. It serves: d_msa=64, d_hidden=32, d_pair=128, batch 1, N % 64 == 0, S % 256 == 0,
-bf16 on sm_90a, normalize_before_proj, no interchain mask. Fuses the optional pair residual in the output epilogue. Inference omits LN statistics.
+bf16 on sm_90a (inference pads S to a multiple of 128 only), normalize_before_proj, no interchain mask. Fuses the optional pair residual in the output epilogue. Inference omits LN statistics.
 """
 
 # history: docs/version_history/kernels.integrations.opm_train.md
@@ -399,8 +399,12 @@ def serves(*a, **kw) -> bool:
 
 _SM100_TRAIN = True  # the sm_100a backward kernels (csrc/sm100/opm_sm100.cu) serve grad-enabled calls
 
+#: Inference pads the MSA depth to a multiple of 128 (False: 256, as before; A/B). Same output: the rows left out are masked.
+DEPTH128_INFER = True
+
 #: Route of the fused inference kernel (`opm_fused_infer`): 0 = the 128-token tile kernel, 1 / 2 / 3 / 4 = the native 64-granular kernel (csrc/opm_fused_t64.cuh;
-#: 1: 5 ring + 2 weight stages, 2: 4 + 4, 3 / 4: the same two as a 2-CTA cluster sharing the B and W tiles by TMA multicast), -1 = per length from the measured table below. Bit-identical output on every route. A module global so one
+#: 1: 5 ring + 2 weight stages, 2: 4 + 4, 3 / 4: the same two as a 2-CTA cluster sharing the B and W tiles by TMA multicast), 5 = colabfold-cuda's kernel (csrc/opm_fused_cf.cuh), -1 = per shape from the measured tables below. Routes 0-4 are
+#: bit-identical; route 5 sums the same products in fp32 in another order. A module global so one
 #: process can compare the routes.
 FUSED_ROUTE = int(os.environ.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
 #: Lengths where the native 64 kernel (route 3) is not slower than the 128 kernel (H100, S 1024, interleaved medians of 7: 64 0.72, 192 0.91, 320 0.95,
@@ -409,8 +413,22 @@ FUSED_ROUTE = int(os.environ.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
 _T64_LENGTHS = (64, 192, 320, 384, 512, 640)
 
 
+#: Padded MSA depth up to which route 5 (colabfold-cuda's opm16FusedK, csrc/opm_fused_cf.cuh) is the fastest, per length and default (H100, eval module under
+#: graph replay with L2 flush, d4 job 114242, L 64-1024 x S 128-896; ratio to the route below at S 128 / 256 / 512 / 768: L 256 0.96 / 0.96 / 0.99 / 1.01,
+#: 512 0.86 / 0.90 / 0.96 / 0.99, 768 0.94 / 0.94 / 0.98 / 1.00; L 64 1.06-1.29, L 192 0.96 / 1.00 / 1.06 / 1.11; one variant a process: L 512 S 768 no gain, job 114293).
+CF_DEPTHS: dict[int, int] = {64: 0, 192: 128, 384: 640, 512: 640, 640: 640}
+CF_DEPTH_DEFAULT = 512
+CF_ROUTE = True  # A/B switch
+
+
 def _fused_route(a2) -> int:
-    return FUSED_ROUTE if FUSED_ROUTE >= 0 else (3 if a2.shape[0] // CH in _T64_LENGTHS else 0)
+    """a2 [L * 32, S]"""
+    if FUSED_ROUTE >= 0:
+        return FUSED_ROUTE
+    n, s = a2.shape[0] // CH, a2.shape[1]
+    if CF_ROUTE and s <= CF_DEPTHS.get(n, CF_DEPTH_DEFAULT):
+        return 5
+    return 3 if n in _T64_LENGTHS else 0
 
 
 def _epilogue_tma_enabled(s: int, n: int, *, training: bool) -> bool:
@@ -437,6 +455,18 @@ def _fused_weight(wo):
         [wo],
         lambda: wo.detach().to(torch.bfloat16).reshape(128, 4, 8, 4, 8).permute(0, 1, 3, 2, 4).reshape(128, 1024).contiguous(),
     )
+
+
+def _fused_infer(ext, a2, bt, bits, wo, ob, residual, after: int, dkw):
+    """One `opm_fused_infer` launch on its route; route 5 (colabfold-cuda's kernel, csrc/opm_fused_cf.cuh) takes Wo in its own k = (c, e) order."""
+    route = _fused_route(a2)
+    if route == 5:
+        from foldjet_engine.kernels import _capture
+
+        w = _capture.param_forms("opm_fused_w_ce", [wo], lambda: wo.detach().to(torch.bfloat16).contiguous())
+    else:
+        w = _fused_weight(wo)
+    return ext.opm_fused_infer(a2, bt, bits, w, ob, residual, after, route=route, **dkw)
 
 
 def _owned_blas_for(s: int, n: int, *, training: bool) -> bool:
@@ -766,7 +796,7 @@ def _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, save_o, residua
     )
     ctx.has_bias = pbias is not None
     if fused:  # inference: the products stay in shared memory (norm is the mask bit table here)
-        z = ext.opm_fused_infer(a2, bt, norm, _fused_weight(wo), ob, residual, int(after), route=_fused_route(a2), **dkw)
+        z = _fused_infer(ext, a2, bt, norm, wo, ob, residual, int(after), dkw)
         o = None
     elif product_route:  # inference past depth 4096: cuBLAS product per row chunk + the epilogue on the pair-count table
         z = _product_epilogue(ext, a2, bt, _count_table(mask16, dmin, doff), wo16, ob, n, residual, after, dkw)
@@ -961,7 +991,7 @@ class _OpmMath(torch.autograd.Function):
             a2, bt, stats, mask16, norm = prologue(m, mask[0], packed, float(eps), save_stats, save_stats, **dkw)
             n = m.shape[1]
             if fused:  # inference: the products stay in shared memory (norm is the mask bit table here)
-                z = ext.opm_fused_infer(a2, bt, norm, _fused_weight(wo), packed[5], residual, 0, route=_fused_route(a2), **dkw)
+                z = _fused_infer(ext, a2, bt, norm, wo, packed[5], residual, 0, dkw)
                 o = None
             else:
                 o = _owned_mm(a2, bt.t(), owned)
@@ -1101,21 +1131,18 @@ def outer_product_mean(
     dmin, doff = divisor_params(module, msa.shape[1])  # before the depth is padded
     # Training at MiniWorld's widths (AF3 normalisation order, no projection bias, the BF16 products): the TMA prologue and the prologue
     # backward take a depth that is a multiple of 128 (depth 384 of Boltz-2 / MiniWorld: no 33 % padded rows in the products), else 256.
+    from foldjet_engine.kernels.integrations import opm_fp8
     from foldjet_engine.kernels.integrations import opm_fp8_train as _fp8
 
     fp8_train = _fp8.MODE is not None
-    s_mult = (
-        128
-        if torch.is_grad_enabled()
-        and not after
-        and (msa.shape[3], cz) == (CM, CZ)
-        and not (with_bias and module.to_left.bias is not None)
-        and not fp8_train
-        and torch.cuda.get_device_capability(msa.device) == (9, 0)
-        else 256
-    )
+    h100 = torch.cuda.get_device_capability(msa.device) == (9, 0)
+    if torch.is_grad_enabled():
+        fits = not after and (msa.shape[3], cz) == (CM, CZ) and not (with_bias and module.to_left.bias is not None) and not fp8_train
+    else:  # inference: the wide prologue works on 128-row tiles, so no kernel needs the 128 masked rows more (off with the opt-in FP8 route, S % 256)
+        fits = DEPTH128_INFER and opm_fp8.POLICY not in ("bound", "calib")
+    s_mult = 128 if h100 and fits else 256
     pn, ps = -n0 % 64, -msa.shape[1] % s_mult
-    if s_mult == 128 and (msa.shape[1] + ps) % 256 and msa.shape[1] + ps not in _TMA_TRAIN_DEPTHS:
+    if torch.is_grad_enabled() and s_mult == 128 and (msa.shape[1] + ps) % 256 and msa.shape[1] + ps not in _TMA_TRAIN_DEPTHS:
         ps += 128  # the native prologue (every training depth outside the TMA set) takes a multiple of 256
     if pn or ps:
         msa = torch.nn.functional.pad(msa, (0, 0, 0, pn, 0, ps))
