@@ -133,10 +133,12 @@ From 16 384 rows at n 4 and 65 536 at n 2 (`kWgspecMinRows`) the backward runs `
 works on one tile while the next is gated. DX: two warpgroups run the chunk products and refill the weight ring themselves; at the end of a
 tile they put bf16(d_xn) over the dead xn tile, and the third runs the LayerNorm backward + residual behind them (at n 4 all twelve warps
 share the last tile). The bf16 kernel was bound by the serial product -> gate -> product chain of each warpgroup, not by L2 -> SM traffic
-(a probe that never reloads the weights is < 1 % faster). Kernel time (graph, L2 flushed) against `transition_bwd_fused`: n 4 0.96 / 0.91 /
+(a probe that never reloads the weights is < 1 % faster). Kernel time (graph, L2 flushed, both with
+the two-operation sigmoid) against `transition_bwd_fused`: n 4 0.96 / 0.91 /
 0.87 / 0.83 at 128^2 / 256^2 / 512^2 / 768^2 rows, n 2 0.95 / 0.88 / 0.88 at 256^2 / 512^2 / 768^2. Below the row bounds a DX CTA has only a
 few tiles and the two-warpgroup kernel is as fast or faster (n 2 at 192^2: 0.92). Measured and dropped: sharing the last tile at n 2 (+2 % at 512^2), a four-row
-epilogue (spills), 72 registers for the epilogue warpgroup (the product warpgroups fall to 216 and their wgmma serialise).
+epilogue (spills), 72 registers for the epilogue warpgroup (the product warpgroups fall to 216 and their wgmma serialise). Both kernels recompute the gate with the
+forward's one-operation sigmoid (`SIGMOID_TANH`).
 
 ### Other widths (`fused_wide_sm90a`)
 

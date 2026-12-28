@@ -5,15 +5,15 @@
  "ops": {
   "transition_bwd_residual_sm90_cuda": {
    "bfloat16|FP32_DW=0,K=128,M=147456,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.214992},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.22784}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.217856},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.230736}
    ],
    "bfloat16|FP32_DW=0,K=128,M=147456,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.353664}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.353584}
    ],
    "bfloat16|FP32_DW=0,K=128,M=36864,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.075056},
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.083664}
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.074304},
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.082544}
    ],
    "bfloat16|FP32_DW=0,K=128,M=384,ND=256,SMS=132": [
     {"kwargs": {"ctas": 66, "dw_repl": 15}, "ms": 0.017936},
@@ -28,15 +28,15 @@
     {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.027681}
    ],
    "bfloat16|FP32_DW=0,K=128,M=589824,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.813408},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.884832}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.833936},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.901168}
    ],
    "bfloat16|FP32_DW=0,K=128,M=589824,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.453424}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.44376}
    ],
    "bfloat16|FP32_DW=0,K=128,M=65536,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.113968},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.124256}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.114752},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.124912}
    ],
    "bfloat16|FP32_DW=0,K=128,M=768,ND=256,SMS=132": [
     {"kwargs": {"ctas": 66, "dw_repl": 15}, "ms": 0.017883},
@@ -51,14 +51,14 @@
     {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.028032}
    ],
    "bfloat16|FP32_DW=1,K=128,M=131072,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.32584}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.312624}
    ],
    "bfloat16|FP32_DW=1,K=128,M=147456,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.215248},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.22736}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.218544},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.230592}
    ],
    "bfloat16|FP32_DW=1,K=128,M=147456,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.34568}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.3524}
    ],
    "bfloat16|FP32_DW=1,K=128,M=16384,ND=256,SMS=132": [
     {"kwargs": {"ctas": 132, "dw_repl": 16}, "ms": 0.043616},
@@ -67,51 +67,51 @@
     {"kwargs": {"ctas": 264, "dw_repl": 16}, "ms": 0.048576}
    ],
    "bfloat16|FP32_DW=1,K=128,M=16384,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.060016}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.056848}
    ],
    "bfloat16|FP32_DW=1,K=128,M=262144,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.354944},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.39216}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.358128},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.395328}
    ],
    "bfloat16|FP32_DW=1,K=128,M=262144,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.628384}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.612656}
    ],
    "bfloat16|FP32_DW=1,K=128,M=36864,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.075056},
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.083712}
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.074528},
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.082384}
    ],
    "bfloat16|FP32_DW=1,K=128,M=393216,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.949968}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.927616}
    ],
    "bfloat16|FP32_DW=1,K=128,M=409600,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.560304},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.617504}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.553744},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.605552}
    ],
    "bfloat16|FP32_DW=1,K=128,M=409600,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.010608}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.961168}
    ],
    "bfloat16|FP32_DW=1,K=128,M=524288,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.292304}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.256992}
    ],
    "bfloat16|FP32_DW=1,K=128,M=589824,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.788192},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.859008}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.824768},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.893312}
    ],
    "bfloat16|FP32_DW=1,K=128,M=589824,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.454752}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.36224}
    ],
    "bfloat16|FP32_DW=1,K=128,M=65536,ND=256,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.114032},
-    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.123808}
+    {"kwargs": {"ctas": 132, "dw_repl": 13}, "ms": 0.11488},
+    {"kwargs": {"ctas": 132, "dw_repl": 15}, "ms": 0.124976}
    ],
    "bfloat16|FP32_DW=1,K=128,M=65536,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.17792}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 0.170848}
    ],
    "bfloat16|FP32_DW=1,K=128,M=655360,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.635024}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.617072}
    ],
    "bfloat16|FP32_DW=1,K=128,M=786432,ND=512,SMS=132": [
-    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.79912}
+    {"kwargs": {"ctas": 132, "dw_repl": 8}, "ms": 1.905664}
    ]
   },
   "transition_bwd_squeeze_swiglu_triton": {
