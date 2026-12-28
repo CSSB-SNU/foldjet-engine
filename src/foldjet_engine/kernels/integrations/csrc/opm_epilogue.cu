@@ -100,21 +100,23 @@ __global__ void opm_pack_native(const void* g, const void* b, const void* wa,
     __nv_bfloat16* a, __nv_bfloat16* c, __nv_bfloat16* o, float* ob,
     __nv_bfloat16* ot, __nv_bfloat16* bw, int infer, const void* pbl, const void* pbr, float* pb) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < 64) { gf[i] = opm_read(g,i,types&1); bf[i] = opm_read(b,i,types&2); }
-  if (i < 2048) {
+  const bool train = !infer;
+  if (i < CM_MSA) { gf[i] = opm_read(g,i,types&1); bf[i] = opm_read(b,i,types&2); }
+  if (i < CH * CM_MSA) {
     a[i] = __float2bfloat16_rn(opm_read(wa,i,types&4));
     c[i] = __float2bfloat16_rn(opm_read(wb,i,types&8));
   }
-  if (i < 4096 && !infer) {
+  if (i < 2 * CH * CM_MSA && train) {
     int k = i / 64, ch = i % 64;
-    float w = opm_read(ch < 32 ? wa : wb, (ch%32)*64+k, types & (ch<32?4:8));
+    float w = opm_read(ch < 32 ? wa : wb, (ch%32)*CM_MSA+k, types & (ch<32?4:8));
     bw[i] = __float2bfloat16_rn(w * opm_read(g,k,types&1));
   }
-  if (i < 128) ob[i] = __bfloat162float(__float2bfloat16_rn(opm_read(bo,i,types&32)));
+  if (i < CZ) ob[i] = __bfloat162float(__float2bfloat16_rn(opm_read(bo,i,types&32)));
   if (pb != nullptr && i < 64) pb[i] = opm_read(i < 32 ? pbl : pbr, i % 32, types & (i < 32 ? 64 : 128));
-  if (i < 131072) {
+  if (i < CZ * 1024) {
     __nv_bfloat16 v = __float2bfloat16_rn(opm_read(wo,i,types&16));
-    o[i] = v; if (!infer) ot[(i%1024)*128+i/1024] = v;
+    o[i] = v;
+    if (train) ot[(i%1024)*CZ+i/1024] = v;
   }
 }
 __device__ float opm_warp_sum(float x) {
@@ -202,19 +204,20 @@ static void opm_count_launch(const unsigned* bits, float* norm, int S, int N, fl
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 __global__ void opm_finish_native(const float* red,const float* gamma,const float* beta,
-    const __nv_bfloat16* wa,const __nv_bfloat16* wb,float* da,float* db,float* dg,float* de) {
+    const void* wa,const void* wb,int types,float* da,float* db,float* dg,float* de) {   // wa, wb: the projection weights, fp32 (types bit 0 / 1) or bf16
   int i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i<2048) {
-    int c=i/64,k=i%64;
-    da[i]=__fadd_rn(__fmul_rn(red[i],gamma[k]),red[4096+c]*beta[k]);
-    db[i]=__fadd_rn(__fmul_rn(red[2048+i],gamma[k]),red[4128+c]*beta[k]);
+  constexpr int W=CH*CM_MSA;                    // red: raw dWa [32, CM] | dWb | the 64 masked channel sums
+  if(i<W) {
+    int c=i/CM_MSA,k=i%CM_MSA;
+    da[i]=__fadd_rn(__fmul_rn(red[i],gamma[k]),red[2*W+c]*beta[k]);
+    db[i]=__fadd_rn(__fmul_rn(red[W+i],gamma[k]),red[2*W+32+c]*beta[k]);
   }
-  if(i<64) {
+  if(i<CM_MSA) {
     float g=0,b=0;
     for(int c=0;c<64;++c) {
-      float w=__bfloat162float((c<32?wa:wb)[(c%32)*64+i]);
-      g=__fadd_rn(g,__fmul_rn(w,red[c*64+i]));
-      b=__fadd_rn(b,__fmul_rn(w,red[4096+c]));
+      float w=opm_read(c<32?wa:wb,(c%32)*CM_MSA+i,types&(c<32?1:2));
+      g=__fadd_rn(g,__fmul_rn(w,red[c*CM_MSA+i]));
+      b=__fadd_rn(b,__fmul_rn(w,red[2*W+c]));
     }
     // Raw projection weights also cover gamma==0.  Dividing a gamma-folded
     // matrix by gamma loses that derivative and produced NaNs in the old path.
@@ -2467,14 +2470,19 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto red = reduce_partials(part);
   if (native_finish) {
-    TORCH_CHECK(raw_weights.size()==2 && raw_weights[0].scalar_type()==torch::kBFloat16
-        && raw_weights[1].scalar_type()==torch::kBFloat16,"native finish needs raw BF16 projection weights");
-    auto da=torch::empty({32,64},fopts), db=torch::empty({32,64},fopts);
-    auto dg=torch::empty({64},fopts), de=torch::empty({64},fopts);
-    opm_native_launch(opm_finish_native,dim3(8),dim3(256),
+    int types=0;
+    TORCH_CHECK(raw_weights.size()==2,"native finish needs the two raw projection weights");
+    for(int k=0;k<2;++k) {
+      const auto& w=raw_weights[k];
+      TORCH_CHECK(w.is_contiguous() && w.numel()==CH*CM_MSA && (w.scalar_type()==torch::kBFloat16 || w.scalar_type()==torch::kFloat32),
+                  "raw projection weights: contiguous bf16 or fp32 [32, d_msa]");
+      types|=(w.scalar_type()==torch::kFloat32)<<k;
+    }
+    auto da=torch::empty({32,CM_MSA},fopts), db=torch::empty({32,CM_MSA},fopts);
+    auto dg=torch::empty({CM_MSA},fopts), de=torch::empty({CM_MSA},fopts);
+    opm_native_launch(opm_finish_native,dim3(CM_MSA/8),dim3(256),
         red.data_ptr<float>(),gamma.data_ptr<float>(),beta.data_ptr<float>(),
-        reinterpret_cast<const __nv_bfloat16*>(raw_weights[0].data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(raw_weights[1].data_ptr()),da.data_ptr<float>(),
+        raw_weights[0].data_ptr(),raw_weights[1].data_ptr(),types,da.data_ptr<float>(),
         db.data_ptr<float>(),dg.data_ptr<float>(),de.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {dm,da,db,dg,de};
@@ -2600,6 +2608,10 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dO, dzp, reduce_partials(dbo_part)};
 }
+
+#if !defined(MINIWORLD_OPM_FP8) && OPM_CZ == 128
+#include "opm_bwd_pair.cuh"
+#endif
 
 #if defined(MINIWORLD_OPM_FP8)
 // FP8 training (`opm_fp8_train.py`): dO[(i,c),(j,e)] and dO^T[(j,e),(i,c)] as e4m3 / e5m2 bytes (x dgq[0]) in one launch (gridDim.z = 2),
@@ -2919,7 +2931,7 @@ torch::Tensor opm_epilogue(torch::Tensor O, torch::Tensor norm, torch::Tensor bf
 std::vector<torch::Tensor> opm_native_pack(std::vector<torch::Tensor> p, bool infer = false, c10::optional<torch::Tensor> pbl = c10::nullopt,
                                            c10::optional<torch::Tensor> pbr = c10::nullopt) {
   TORCH_CHECK(p.size()==6,"six parameters required");
-  const int sizes[6]={64,64,2048,2048,131072,128};
+  const int sizes[6]={CM_MSA,CM_MSA,CH*CM_MSA,CH*CM_MSA,CZ*NCH,CZ};
   int types=0;
   for(int k=0;k<6;++k) {
     TORCH_CHECK(p[k].is_cuda() && p[k].device()==p[0].device() && p[k].is_contiguous()
@@ -2939,12 +2951,12 @@ std::vector<torch::Tensor> opm_native_pack(std::vector<torch::Tensor> p, bool in
     }
   }
   auto fo=p[0].options().dtype(torch::kFloat32), bo=p[0].options().dtype(torch::kBFloat16);
-  auto g=torch::empty({64},fo),b=torch::empty({64},fo);
-  auto a=torch::empty({32,64},bo),c=torch::empty({32,64},bo),o=torch::empty({128,1024},bo);
-  auto ob=torch::empty({128},fo);
-  auto ot=torch::empty({infer?0:1024,infer?0:128},bo),bw=torch::empty({infer?0:64,infer?0:64},bo);
+  auto g=torch::empty({CM_MSA},fo),b=torch::empty({CM_MSA},fo);
+  auto a=torch::empty({32,CM_MSA},bo),c=torch::empty({32,CM_MSA},bo),o=torch::empty({CZ,1024},bo);
+  auto ob=torch::empty({CZ},fo);
+  auto ot=torch::empty({infer?0:1024,infer?0:CZ},bo),bw=torch::empty({infer?0:CM_MSA,infer?0:64},bo);
   auto pb=torch::empty({pbl.has_value()?64:0},fo);
-  opm_native_launch(opm_pack_native,dim3(512),dim3(256),
+  opm_native_launch(opm_pack_native,dim3(CZ*NCH/256),dim3(256),
       p[0].data_ptr(),p[1].data_ptr(),p[2].data_ptr(),p[3].data_ptr(),p[4].data_ptr(),p[5].data_ptr(),types,
       g.data_ptr<float>(),b.data_ptr<float>(),reinterpret_cast<__nv_bfloat16*>(a.data_ptr()),
       reinterpret_cast<__nv_bfloat16*>(c.data_ptr()),reinterpret_cast<__nv_bfloat16*>(o.data_ptr()),
@@ -3497,6 +3509,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("O"), py::arg("norm"), py::arg("bf"), py::arg("bias"), py::arg("ni"), py::arg("nj"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("out") = py::none(), py::arg("dmin") = 1.0, py::arg("doff") = 0.0, py::arg("i0") = 0);
   m.def("opm_dgrad", &opm_dgrad, "fused OPM dO: (dz @ Wo) / n straight into the grouped layout",
         py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("ni"), py::arg("nj"), py::arg("after") = 0, py::arg("variant") = -1);
+#if !defined(MINIWORLD_OPM_FP8) && OPM_CZ == 128
+  m.def("opm_bwd_pair", &opm_bwd_pair, "dO and dWo in one pass over dz / n (d_pair 128)", py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("o"),
+        py::arg("ni"), py::arg("nj"), py::arg("after") = 0);
+#endif
   m.def("opm_dwo", &opm_dwo, "dWo straight off the grouped outer product, no permute");
   m.def("opm_prologue_bwd", &opm_prologue_bwd, "fused OPM prologue backward: mask, both projections and the LayerNorm in one pass",
         py::arg("dA"),py::arg("dB"),py::arg("m"),py::arg("stats"),py::arg("mask"),py::arg("gamma"),py::arg("beta"),

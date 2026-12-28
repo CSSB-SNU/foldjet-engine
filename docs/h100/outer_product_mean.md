@@ -35,10 +35,10 @@ once per (d_msa, d_pair) and variant flags), `kernels/outer_product_mean/cuda/ch
 | `outer_product_mean_epilogue_sm90` | forward | `opm_epilogue_kernel`: reads the cuBLAS product in its grouped layout, [i,j,c,e] -> [(i,j),(c,e)] permute, / n in the fp32 accumulator, projection to d_pair on wgmma, bias, residual; d_pair cut into 128-wide CTA slices |
 | `outer_product_mean_fused_infer_sm90` | forward_infer | `opm_fused_kernel` (`opm_fused_infer`): product and projection in one kernel; the grouped product never reaches HBM |
 | `outer_product_mean_bwd_dgrad_sm90` | backward | `opm_dgrad_kernel`: dO = (dz / n) Wo straight into the grouped layout, dbias on the side |
-| `outer_product_mean_bwd_dwo_sm90` | backward | `opm_dwo_kernel`: dWo off the grouped O, split-K partials |
+| `outer_product_mean_bwd_dwo_sm90` | backward | `opm_dwo_kernel`: dWo off the grouped O, split-K partials; d_pair 256 and wider. At d_pair 128 training runs `opm_bwd_pair_kernel` (`opm_bwd_pair.cuh`) in place of this kernel and `opm_dgrad_kernel`: one persistent launch reads each dz / n tile once for dO and dWo and writes dO over the O tile |
 | `outer_product_mean_bwd_reduce_sm90` | backward | `opm_reduce_partials_chunked`: fixed-order sum of per-CTA partials (dWo, the dgrad's dbias, the prologue backward's weight / affine sums) |
 | `outer_product_mean_bwd_prologue_sm90` | backward | `opm_prologue_bwd_kernel`: mask, both projection backwards and the LN backward in one pass -> dm and per-CTA partials of dWa, dWb, dgamma, dbeta |
-| `outer_product_mean_bwd_finish_sm90` | backward | `opm_finish_native` (d_msa 64 native path): turns the reduced partials into dWa, dWb (gamma / beta applied) and dgamma, dbeta |
+| `outer_product_mean_bwd_finish_sm90` | backward | `opm_finish_native`: turns the reduced partials into dWa, dWb (gamma / beta applied) and dgamma, dbeta |
 | `outer_product_mean_gather_sm90` | forward_infer | `gather_kernel` (`gather.cu`) of the composed inference path |
 | `outer_product_mean_chai_proj_sm90`, `..._chai_epilogue_sm90` | forward | Chai-1: LN + projections + mask into group-major a, b; per-pair product LayerNorm + projection + bias + residual |
 | `outer_product_mean_chai_bwd_sm90`, `..._chai_projbwd_sm90` | backward | Chai-1: product-LN backward scattered into the grouped layout; projection + MSA LN backward |
@@ -104,9 +104,11 @@ Triton `fused_prologue` kept in `opm_train.py` is not reached: every former Trit
 - Two exact shapes use graph-owned cuBLAS workspaces (`_owned_blas_for`: training S1024/L768, inference S4096/L128). The gathered-TMA
   epilogue variants serve inference at (1024, 384) and (2048, 384) (written for the d_msa 64 / d_pair 128 width only).
 
-Backward: `opm_dgrad` (dz / n times Wo into the grouped layout, dbias) -> two cuBLAS GEMMs for dA, dB -> `opm_dwo` off the kept O ->
-`opm_prologue_bwd` (mask, projection and LN backward; the wide path folds gamma into the backward weight on the host, the d_msa 64
-native path applies it in `opm_finish_native`). Every partial goes through `opm_reduce_partials_chunked` (no atomics). RF3's
+Training (`_forward_train` / `_backward_train`, every width): one `opm_native_pack` launch makes the weight forms of both passes and the backward reuses
+them. O = A2 . BT^T runs the cuBLASLt algorithm named in `_LT_CFG` (bitwise torch.mm; 3-20 % faster product, wide-width inference uses it too); an
+algorithm the library does not offer falls back to torch.mm. Backward: dO, dWo and dbias in one kernel at d_pair 128 (`opm_bwd_pair`), `opm_dgrad` +
+`opm_dwo` otherwise -> two cuBLAS GEMMs for dA, dB -> `opm_prologue_bwd` (mask, projection and LN backward) with `opm_finish_native`, which forms dgamma /
+dbeta from the parameters themselves, so a zero gamma keeps its gradient at every width. Every partial goes through `opm_reduce_partials_chunked` (no atomics). RF3's
 projection-bias gradients are two fp32-accumulated GEMVs of the mask with dA / dB.
 
 Design notes kept from the kernel sources: the epilogue moved from wmma to wgmma with 128-B-swizzled operands because the wmma
