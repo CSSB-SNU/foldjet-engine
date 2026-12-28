@@ -491,7 +491,7 @@ extern "C" __global__ __launch_bounds__(256) void h_pair_bias(const void* __rest
                                                                int zbf16) {
   pdl_wait();
 #ifdef ATOM_HOPPER
-  pdl_trigger();
+  if (zbf16) pdl_trigger();                                // bf16 blocks only: the fp32 cells got slower with it
 #endif
   const int nwin = N / 32;
   for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x) {

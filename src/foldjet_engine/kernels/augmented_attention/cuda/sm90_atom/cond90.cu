@@ -38,7 +38,7 @@ DEVI void cond_in(Tile& x, float eps) {
 extern "C" __global__ __launch_bounds__(NTHR, MINB) void cond90_fwd(const T* __restrict__ c, const T* __restrict__ w, const float* __restrict__ bias,
                                                                 T* __restrict__ mod, T* __restrict__ mkv, int M, float eps) {
   pdl_wait();
-  pdl_trigger();
+  if (!TF32) pdl_trigger();                                // the fp32 cells got up to 6 % slower with it
   extern __shared__ uint8_t sm_raw[];
   constexpr int UNIT = 64 * 128 * ES;
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
@@ -90,7 +90,7 @@ extern "C" __global__ __launch_bounds__(NTHR, MINB) void cond90_fwd(const T* __r
 extern "C" __global__ __launch_bounds__(NTHR, 1) void cond90_split(const T* __restrict__ c, const T* __restrict__ w, const float* __restrict__ bias,
                                                                 T* __restrict__ mod, T* __restrict__ mkv, int M, float eps) {
   pdl_wait();
-  pdl_trigger();
+  if (!TF32) pdl_trigger();                                // the fp32 cells got up to 6 % slower with it
   extern __shared__ uint8_t sm_raw[];
   constexpr int UNIT = 64 * 128 * ES;
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
