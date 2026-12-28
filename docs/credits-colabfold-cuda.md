@@ -37,3 +37,10 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_{fwd,fwd_rq,dkv,dq,dqb}.cu` -- no upstream device code is used; the live
   set is made to fit by a producer-warpgroup / consumer register split (`setmaxnreg`, build define `RSPLIT`), the same device technique the
   engine's own `anthropic_v5` rows use
+
+## token DiT dK / dV pass: persistent CTAs, overlapped products, staged TMA stores (ideas only, no code copied)
+
+- upstream: `dev/opus/TECHNIQUES.md` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- one-wave persistent CTAs with a producer ring (2.7),
+  ALU work and loads hidden under in-flight wgmma (2.4), the product staged in shared memory and stored by TMA (2.11), pricing a kernel's
+  phases with skip switches (1)
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_dkv.cu` -- no upstream device code is used
