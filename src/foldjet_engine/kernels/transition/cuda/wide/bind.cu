@@ -27,6 +27,8 @@ void wide_d64_fwd_small_f2_launch(const CUtensorMap&, const CUtensorMap&, const 
                                   const float*, const float*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, int, int, float, int, cudaStream_t);
 void wide_d64_fwd_small_f3_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
                                   const float*, const float*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, int, int, float, int, cudaStream_t);
+void wide_d64_fwd_res_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
+                             const float*, const float*, float*, float*, int, float, bool, cudaStream_t);
 void wide_d64_fwd_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
                          const float*, const float*, __nv_bfloat16*, __nv_bfloat16*, float*, float*, int, int, float, int, cudaStream_t);
 int wide_d64_bwd_ndw();
@@ -191,6 +193,24 @@ torch::Tensor fwd_small(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta
     rm(x, 64, 64), rm(wa, 64, 64), rm(wb, 64, 64), rm(wst, 64, 64), rm(out, 64, 64), fp(gamma), fp(beta), bp(xn), bp(out), fp(rstd),
     fp(c1), (int)M, (int)(M / 64), (float)eps, 0, at::cuda::getCurrentCUDAStream());
   return out;
+}
+
+// Forward with the weights resident in shared memory (one CTA per SM, 64-row tiles); M a multiple of 64. Arguments and results as fwd.
+std::vector<torch::Tensor> fwd_res(torch::Tensor x, torch::Tensor gamma, torch::Tensor beta, torch::Tensor wa, torch::Tensor wb, torch::Tensor wst,
+                                   double eps, bool save) {
+  const int64_t M = x.size(0);
+  bf16_2d(x, M, D, "x must be contiguous bf16 [M, D]");
+  expect(M % 64 == 0, "row count must be a whole number of 64-row tiles");
+  f32_1d(gamma, D, "gamma must be fp32 [D]"); f32_1d(beta, D, "beta must be fp32 [D]");
+  bf16_2d(wa, H, D, "wa must be [H, D]"); bf16_2d(wb, H, D, "wb must be [H, D]"); bf16_2d(wst, H, D, "wst must be ws^T [H, D]");
+  auto out = torch::empty_like(x);
+  auto f32 = x.options().dtype(torch::kFloat32);
+  auto xn = save ? torch::empty_like(x) : torch::empty({1, D}, x.options());
+  auto rstd = torch::empty({save ? M : 1}, f32), c1 = torch::empty({save ? M : 1}, f32);
+  const CUtensorMap mout = rm(out, 64, 64);
+  wide_d64_fwd_res_launch(rm(x, 64, 64), rm(wa, 64, 64), rm(wb, 64, 64), rm(wst, 64, 64), mout, save ? rm(xn, 64, 64) : mout, fp(gamma), fp(beta),
+                          fp(rstd), fp(c1), (int)(M / 64), (float)eps, save, at::cuda::getCurrentCUDAStream());
+  return {out, xn, rstd, c1};
 }
 #endif
 
@@ -389,6 +409,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bwd_master", &bwd_master);
   m.def("bwd", [](torch::Tensor dy, torch::Tensor x, torch::Tensor xn, torch::Tensor rs, torch::Tensor c1, torch::Tensor g, torch::Tensor wa, torch::Tensor wb, torch::Tensor ws) { return bwd_master(dy,x,xn,rs,c1,g,wa,wb,ws,false); }, "D = 64 fused Transition backward");
   m.def("fwd_small", &fwd_small, "D = 64 inference forward, 64-row tiles", py::arg("x"), py::arg("gamma"), py::arg("beta"), py::arg("wa"), py::arg("wb"), py::arg("wst"), py::arg("eps"), py::arg("per_sm") = 13);
+  m.def("fwd_res", &fwd_res, "D = 64 forward, resident weights, 64-row tiles: (out, xn, rstd, c1)");
 #endif
 #if WIDE_D >= 256
   m.def("gate", &gate, "backward gate stage: h, [dA|dB]");

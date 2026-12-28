@@ -37,3 +37,11 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_{fwd,fwd_rq,dkv,dq,dqb}.cu` -- no upstream device code is used; the live
   set is made to fit by a producer-warpgroup / consumer register split (`setmaxnreg`, build define `RSPLIT`), the same device technique the
   engine's own `anthropic_v5` rows use
+
+## Transition at 64 channels: weights resident in shared memory (idea only, no code copied)
+
+- upstream: `af3/src/trans90.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- `trans64_90K` (all 96 KB of the 64-channel transition's weights
+  loaded once per CTA, three warpgroups of 64 rows)
+- engine: `src/foldjet_engine/kernels/transition/cuda/wide/kernels/transition_fwd_d64_res.cu` (forward) -- written from the engine's own D = 64
+  kernel; no upstream device code is used
+- contributors of the upstream file's history: sokrypton (20 commits); `Co-authored-by` trailers: the AI agents named there (Claude)
