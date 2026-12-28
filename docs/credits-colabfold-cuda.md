@@ -60,3 +60,11 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - what was taken: the starting-node tail and the ending-node front in one kernel, so the ending node's transposed pair read disappears
 - device code is OUR OWN: the engine's `tri_tail_sm90<true>` and `tri_front_sm90<3>` statements in the schedule of our cf-side
   `af3/src/fje/fuse_pair_kernels.cuh` (`tailFrontK`)
+
+## Transition at 64 channels: weights resident in shared memory (idea only, no code copied)
+
+- upstream: `af3/src/trans90.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- `trans64_90K` (all 96 KB of the 64-channel transition's weights
+  loaded once per CTA, three warpgroups of 64 rows)
+- engine: `src/foldjet_engine/kernels/transition/cuda/wide/kernels/transition_fwd_d64_res.cu` (forward) -- written from the engine's own D = 64
+  kernel; no upstream device code is used
+- contributors of the upstream file's history: sokrypton (20 commits); `Co-authored-by` trailers: the AI agents named there (Claude)

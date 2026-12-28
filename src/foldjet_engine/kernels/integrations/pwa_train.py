@@ -165,6 +165,22 @@ def _odd_gateout(k, n: int, s: int) -> bool:
     return ODD_TAIL and k.get("gateout_odd") is not None and n % 128 == 64 and n >= _SPLIT_MIN_N and s % 4 == 0
 
 
+#: y = LN(msa) never reaches global memory in inference: ln_vg writes v only and the gate pass (pwa_gate64 / pwa_fwd64 / pwa_fwd3) normalises
+#: the msa rows it needs in its register fragments (`pwa_ln_rows.cuh`). False = y written by ln_vg and read back (A/B). Training keeps y: the
+#: same change in its three readers measured 1-3 % slower.
+Y_FREE_INFER = True
+Y_FREE_N64_MIN_S = 1024  # N 64: 1.4 % slower at S 384, 6 % faster at S 1024
+
+
+def _y_free(k, n: int, s: int) -> bool:
+    """The inference routes whose gate pass takes msa and the LayerNorm parameters instead of y."""
+    if not Y_FREE_INFER or (n == 64 and s < Y_FREE_N64_MIN_S):
+        return False
+    if _native64(k, n, s) or _gate64(k, n, s):
+        return True
+    return not _split_inference(n, s) and not _odd_fwd(k, n) and k.get("fwd3") is not None
+
+
 #: 3.0.1: every training call this path serves (N a multiple of 128 up to 1024, S even) runs the native builds -- fixed-order partial sums
 #: (no float atomics: deterministic dgamma / dbeta of ln_msa, dWo, dWgv, dWb), the cuBLAS dv and the CUDA pair backward -- not only the six
 #: shapes below. False = the 3.0.0 rule (the A/B switch of the speed measurements).
@@ -1004,8 +1020,12 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
 
         if _f8.serves(m.shape[0], n):  # EXPERIMENTAL opt-in (off by default): e4m3 w / v in the key contraction
             return _f8.forward(m, module.to_value.weight, lnm_w, lnm_b, wv16, wg16, wo16, eps_m, w16)[None]
-        v, y = k["lnvg"].ln_vg(m, lnm_w, lnm_b, wv16, eps_m, 2, 3, 1)
+        yfree = _y_free(k, n, m.shape[0])
+        v, y = k["lnvg"].ln_vg(m, lnm_w, lnm_b, wv16, eps_m, 2, 3, 1, not yfree)
+        ln = (lnm_w, lnm_b, eps_m) if yfree else ()  # with it the gate pass is given msa in place of y
+        y = m if yfree else y
     else:
+        ln = ()
         v, y = k["lnvg"].ln_vg(
             m,
             module.ln_msa.weight.detach().float().contiguous(),
@@ -1019,13 +1039,13 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
         wg16 = module.to_gate.weight.detach().to(bf).contiguous()
         wo16 = module.to_out.weight.detach().to(bf).contiguous()
     if native and _native64(k, n, m.shape[0]):
-        out = k["fwd64"].pwa_fwd64(w16, v, y, wg16, wo16, m, 1, 0, True)
+        out = k["fwd64"].pwa_fwd64(w16, v, y, wg16, wo16, m, 1, 0, True, *ln)
     elif native and k.get("gateout") is not None and (_split_inference(n, m.shape[0]) or _gate64(k, n, m.shape[0])):
         # contraction on cuBLAS (it runs the same FLOPs ~2x faster than the fused kernel's n=64 wgmma tiles), gate / out pass in its own
         # kernel;
         # at small N the fused kernel wins (the o round trip and the extra launch cost more than the faster contraction saves)
         if _gate64(k, n, m.shape[0]):
-            out = k["gate64"].pwa_gate64(_lt.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
+            out = k["gate64"].pwa_gate64(_lt.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0, *ln)
         elif _odd_gateout(k, n, m.shape[0]):
             out = k["gateout_odd"].pwa_gateout_odd(_lt.bmm(w16, v), y, wg16, wo16, m, 1, 4, None, 1.0)
         else:
@@ -1033,7 +1053,7 @@ def _inference_math(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.T
     elif native and _odd_fwd(k, n):
         out = k["fwd_odd"].pwa_fwd_odd(w16, v, y, wg16, wo16, m, *_odd_fwd_mode(n, m.shape[0]), 0)
     elif "fwd3" in k:
-        out, _ = k["fwd3"].pwa_fwd3(w16, v, y, wg16, wo16, m, False, 1, 3, _fwd3_cs(n, m.shape[0]), 0, None, 1.0)
+        out, _ = k["fwd3"].pwa_fwd3(w16, v, y, wg16, wo16, m, False, 1, 3, _fwd3_cs(n, m.shape[0]), 0, None, 1.0, *ln)
     else:
         out, _ = k["fwd"].pwa_fwd2(w16, v, y, wg16, wo16, m, False, 1, 4, None, 1.0)
     return out[None]
