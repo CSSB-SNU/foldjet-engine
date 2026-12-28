@@ -162,6 +162,10 @@ class Selector:
     # -- probe -------------------------------------------------------------------------------------------------------------------
     def _graph(self, fn):
         s = torch.cuda.Stream(self.device)
+        # Streams come round robin from a pool of 32. A workspace cuBLAS took on the capture stream before the capture does not belong to
+        # the graph: once it is freed, the graph's memset node points nowhere (invalid argument, or a launch failure).
+        if s == torch.cuda.graph.default_capture_stream:
+            s = torch.cuda.Stream(self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
             fn()  # warm: cuBLAS init and workspace
