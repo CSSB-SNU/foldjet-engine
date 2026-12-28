@@ -38,6 +38,7 @@ def test_b1_vector_epilogue_and_interleaved_ln_are_bit_identical(
     x = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16().requires_grad_()
     mask = torch.rand(batch, length, device="cuda", generator=g) > 0.08
     dy = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16()
+    monkeypatch.setattr(SO, "ROLE_SPLIT", False)  # the ablation macros belong to the serial kernel
     original_build = SO.build
     monkeypatch.setattr(SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_LNCF=0",)))
     torch.manual_seed(3)
@@ -69,6 +70,7 @@ def test_b1_packed_gate_epilogue_is_bit_identical(outgoing: bool, batch: int, ma
     x = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16().requires_grad_()
     mask = torch.rand(batch, length, device="cuda", generator=g) > 0.08
     dy = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16()
+    monkeypatch.setattr(SO, "ROLE_SPLIT", False)  # the ablation macros belong to the serial kernel
     original_build = SO.build
     monkeypatch.setattr(SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_LNCF=0",)))
     torch.manual_seed(3)
