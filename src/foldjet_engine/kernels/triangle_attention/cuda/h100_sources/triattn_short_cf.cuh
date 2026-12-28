@@ -25,11 +25,13 @@ struct ShortParams {
   int n, heads, batch;
   float c;                                              // [fje] scale * log2(e), rounded to fp16
   uint32_t c2;                                          // [fje] c as an fp16 pair
+  CUtensorMap mg;                                       // [fje] GATED: the gate g, as q: fp16 (gate_h16) or bf16
+  int gate_h16;
 };
-template <int TQ_>
+template <int TQ_, bool GATED = false>
 struct RBLay {
   static constexpr int R = 4, NST = 4, BT = 4, QSLOTS = 2, TQ = TQ_, RR = R / TQ;
-  static constexpr int K_B = BK * D * 2, KV_ROW = 2 * K_B, STG = RR * KV_ROW, QSTR = BQ * D * 2, QGB = R * QSTR;
+  static constexpr int K_B = BK * D * 2, KV_ROW = 2 * K_B, STG = RR * KV_ROW, Q_B = BQ * D * 2, QSTR = GATED ? 2 * Q_B : Q_B, QGB = R * QSTR;
   static constexpr int O_ONES = NST * STG, O_QGS = O_ONES + 2048, O_BIASR = O_QGS + QSLOTS * QGB, O_BARS = O_BIASR + TQ * BT * BIAS_B;
   static constexpr int O_KT = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8, BYTES = O_KT + 16;   // [fje] + the live key count
   static constexpr int THREADS = R * 128 + 128;
@@ -45,9 +47,10 @@ CFS_DEVI void mmaS(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
 }
 // A block keeps the bias of one (batch element, head, TQ query tiles) x all key tiles in shared memory and streams the K / V of RR rows an item past it;
 // warpgroup w of the four consumers holds row w % RR, query tile w / RR; the fifth warpgroup issues the TMA loads.  BIAS_T: bias stored [key][query].
-template <int TQ_, bool BIAS_T>
-__global__ void __launch_bounds__(RBLay<TQ_>::THREADS, 1) triattn_short_cf_sm90(const __grid_constant__ ShortParams p) {
-  using L = RBLay<TQ_>;
+// [fje] GATED: upstream's layout with the gate behind the queries in their slot; the gate of this lane's 8 output channels stays in registers (upstream: its 2 x 4).
+template <int TQ_, bool BIAS_T, bool GATED = false>
+__global__ void __launch_bounds__(RBLay<TQ_, GATED>::THREADS, 1) triattn_short_cf_sm90(const __grid_constant__ ShortParams p) {
+  using L = RBLay<TQ_, GATED>;
   constexpr int R = L::R, NST = L::NST, RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS, K_B = L::K_B, KV_ROW = L::KV_ROW;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
@@ -102,7 +105,10 @@ __global__ void __launch_bounds__(RBLay<TQ_>::THREADS, 1) triattn_short_cf_sm90(
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
         barExpect(qFull + qs, R * QSTR);
 #pragma unroll
-        for (int r = 0; r < R; ++r) tma3(qg + r * QSTR, &p.mq, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+        for (int r = 0; r < R; ++r) {
+          tma3(qg + r * QSTR, &p.mq, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+          if constexpr (GATED) tma3(qg + r * QSTR + L::Q_B, &p.mg, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+        }
       };
       int row0;
       if (itemAt(0, row0)) {              // the pair's bias, once
@@ -162,6 +168,11 @@ __global__ void __launch_bounds__(RBLay<TQ_>::THREADS, 1) triattn_short_cf_sm90(
     for (int ks = 0; ks < D / 16; ++ks) {
       const int e = ks * 16 + tig * 2;
       qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
+    }
+    uint4 gv[2] = {};
+    if constexpr (GATED) {
+      const uint4* Gs = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
+      gv[0] = Gs[ql * 4 + tig]; gv[1] = Gs[(ql + 8) * 4 + tig];
     }
     proxyFence();
     __syncwarp();   // (lane 0 gives the slot back for the whole warp - every lane's Q reads come first)
@@ -264,7 +275,8 @@ __global__ void __launch_bounds__(RBLay<TQ_>::THREADS, 1) triattn_short_cf_sm90(
       const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
       const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
       if (i < n) {
-        const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+        uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+        if constexpr (GATED) out4 = gated(out4, gv[side], p.gate_h16);       // [fje]
         *reinterpret_cast<uint4*>(p.out + ((size_t)(row0 + wr) * n + i) * (p.heads * D) + h * D + tig * 8) = out4;
       }
     }

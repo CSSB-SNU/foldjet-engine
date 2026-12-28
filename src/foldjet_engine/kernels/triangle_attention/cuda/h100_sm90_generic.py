@@ -519,13 +519,19 @@ def _forward(
         # LABELED (default off): the fp16-route front also below ``_FRONT_L`` (the bf16 front's bits change; see FRONT_Y16_SHORT)
         fused = False
     # inference on the fp16 core (h100_sm90.INFERENCE_FP16): q / k / v and the bias in fp16, from the fused front or (L > 256) fp16 GEMMs
-    h16 = (not need) and _core_mod.INFERENCE_FP16 and (fused or L > 256 or t64inf)
+    # (up to L 256 too where a colabfold-cuda core serves the call: it takes fp16 operands only.  Not at L 128 below 12 heads without a fused front, d_pair 320:
+    # the fp16 GEMMs take what the core gains)
+    cf = not need and not dh and head_dim == D and _core_mod.INFERENCE_FP16 and _t64.stream_serves(L, B, D, H, True)
+    cf = cf and (t64 or not _core_mod.f8_serves(D, H, L))
+    cf = cf and (fused or L != 128 or H >= 12)
+    h16 = (not need) and _core_mod.INFERENCE_FP16 and (fused or L > 256 or t64inf or cf)
     # heads of 16 channels on the fused front + fp16 core: q / k / v / g / u stay compact (16 channels a head; the core's loads zero-pad
     # them to 32), half the bytes of the padded layout through the front's stores, the core's loads and the out-projection
     compact = fused and h16 and compact_ok and L <= compact_l
     # compact 16-channel heads on the native-64 core: it reads the bias as the front wrote it (no rows padded to a key tile) and, for AF3's
     # ending node, its tiles transposed (no flip_bias kernels), as the core of the multiples of 128 does
-    t64n = t64inf and compact and _t64.infer_route(L, COMPACT) == "n64"
+    # (the colabfold-cuda cores: the same)
+    t64n = t64inf and (cf or (compact and _t64.infer_route(L, COMPACT) == "n64"))
     dq = COMPACT if compact else dc  # channels a head in q / k / v / g / u
     wo_use = _compact_out(wo_p, H) if compact else wo_p
     btr = False  # the bias tiles the core reads transposed (set by the fused front for AF3's ending node)
@@ -542,13 +548,14 @@ def _forward(
     )  # the fp16-exact fused front where the unfused route would run LN + cuBLAS fp16 GEMMs + bias kernel
     lnbias = (
         FRONT_LNB
+        and not trans  # (the ending node: the module is 5 - 13 % faster on the bias GEMM at d_pair 320 - 512)
         and h16
         and not need
         and not dh
         and not fused
         and not y16
         and head_dim == D
-        and L > 256
+        and (L > 256 or cf)
         and L % 128 == 0
         and 128 < C <= 512
         and C % 16 == 0
@@ -615,7 +622,7 @@ def _forward(
         )
     if fused or y16:
         pass
-    elif need or L > 256 or t64:
+    elif need or L > 256 or h16:
         ww = _half(wcat) if h16 else wcat
         if need and gate_bias is not None:
             # training with RoseTTAFold3's gate bias: in the GEMM's epilogue (one rounding, as the reference's biased projection)
@@ -628,7 +635,7 @@ def _forward(
             bias = torch.matmul(y, ww[4 * HD :].t())  # [M, Hp]
             # the dh core takes the bias in natural units, the wgmma core pre-divided by the scale
             sbias = (
-                _t64.front_bias(bias, front_mask, B, L, H, 0, scale, not flip)
+                _t64.front_bias(bias, front_mask, B, L, H, 0, scale, not flip and not t64n)
                 if t64
                 else g.front_bias(bias, front_mask, B, L, H, 0, 1.0 if dh else scale)
             )
@@ -658,7 +665,7 @@ def _forward(
         elif t64:  # the tail-tile core (the bias rows padded to a key tile, -inf past L)
             o, lse, _, u = _t64.fwd_odd(q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), **({"bias_transposed": True} if btr else {}))
         elif h16:  # inference: the dead trailing key tiles skipped
-            o, lse, _, u = _core_mod.core_h16().triattn_fwd_h16(
+            o, lse, _, u = _t64.fwd_even(
                 q, k, v, sbias, scale, need, gt, need, **_core_mod.key_args(mask, L), bias_transposed=btr
             )
         else:

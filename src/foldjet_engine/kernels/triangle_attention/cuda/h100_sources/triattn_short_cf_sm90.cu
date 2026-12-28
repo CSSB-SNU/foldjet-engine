@@ -22,16 +22,25 @@ int short_blocks(int nc, int rg, int sms) {
 }
 }  // namespace
 
+// gate: [B, S, S, H, 32] fp16 or bf16, rows at one stride, or none: returns sigmoid(gate) o instead of o
 torch::Tensor triattn_short(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor sbias, double scale,
-                            c10::optional<torch::Tensor> key_mask, bool bias_transposed, int query_tiles) {
+                            c10::optional<torch::Tensor> key_mask, bool bias_transposed, int query_tiles,
+                            c10::optional<torch::Tensor> gate) {
   using namespace cfr;
   TORCH_CHECK(q.is_cuda() && q.dim() == 5 && q.size(4) == D && q.size(1) == q.size(2), "q [B, S, S, H, 32]");
   const long B = q.size(0), S = q.size(2), H = q.size(3);
   TORCH_CHECK(S % 64 == 0 && S >= 64 && S <= 256, "S = 64, 128, 192, 256");
   TORCH_CHECK(query_tiles >= 0 && query_tiles <= 2, "query_tiles 0, 1 or 2");
   if (query_tiles == 0) query_tiles = S == 256 || (S == 128 && B > 1) ? 2 : 1;
+  auto rows_at = [&](const torch::Tensor& t) {
+    return t.sizes() == q.sizes() && t.stride(4) == 1 && t.stride(3) == D && t.stride(2) >= H * D && t.stride(2) % 8 == 0 && t.stride(1) == S * t.stride(2) &&
+           (B == 1 || t.stride(0) == S * S * t.stride(2)) && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+  };
   for (const auto* t : {&q, &k, &v})
-    TORCH_CHECK(t->scalar_type() == torch::kHalf && t->sizes() == q.sizes() && t->is_contiguous(), "q / k / v: fp16 [B, S, S, H, 32] contiguous");
+    TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kHalf && rows_at(*t), "q / k / v: fp16 [B, S, S, H, 32], rows at one stride");
+  const bool has_gate = gate.has_value();
+  TORCH_CHECK(!gate.has_value() || (gate->is_cuda() && (gate->scalar_type() == torch::kHalf || gate->scalar_type() == torch::kBFloat16) && rows_at(*gate)),
+              "gate: fp16 or bf16 [B, S, S, H, 32], rows at one stride");
   TORCH_CHECK(sbias.is_cuda() && sbias.scalar_type() == torch::kHalf && sbias.is_contiguous() && sbias.dim() == 4 && sbias.size(0) == B &&
               sbias.size(1) == H && sbias.size(2) == S && sbias.size(3) >= S && sbias.size(3) % 8 == 0, "sbias: fp16 [B, H, S, Sp >= S] contiguous");
   const bool km = key_mask.has_value();
@@ -39,9 +48,9 @@ torch::Tensor triattn_short(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
               reinterpret_cast<uintptr_t>(key_mask->data_ptr()) % 16 == 0), "key_mask: bool [B, S] contiguous, 16-byte aligned");
   const uint64_t W = H * D, rows = B * S, n = S, sp = sbias.size(3);
   auto out = torch::empty(q.sizes(), q.options().dtype(torch::kBFloat16));
-  ShortParams p;
+  ShortParams p{};
   auto m3 = [&](const torch::Tensor& t, CUtensorMapSwizzle sw, const char* what) {
-    return sm90::make_map<3>(t.data_ptr(), {W, n, rows}, {W, n * W}, {32, 64, 1}, sw, what, CU_TENSOR_MAP_DATA_TYPE_FLOAT16);
+    return sm90::make_map<3>(t.data_ptr(), {W, n, rows}, {(uint64_t)t.stride(2), n * (uint64_t)t.stride(2)}, {32, 64, 1}, sw, what, CU_TENSOR_MAP_DATA_TYPE_FLOAT16);
   };
   p.mq = m3(q, CU_TENSOR_MAP_SWIZZLE_NONE, "q"); p.mk = m3(k, CU_TENSOR_MAP_SWIZZLE_64B, "k"); p.mv = m3(v, CU_TENSOR_MAP_SWIZZLE_64B, "v");
   p.mb = sm90::make_map<3>(sbias.data_ptr(), {n, n, (uint64_t)(B * H)}, {sp, n * sp}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B, "sbias",
@@ -49,30 +58,29 @@ torch::Tensor triattn_short(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
   p.km = km ? reinterpret_cast<const unsigned char*>(key_mask->data_ptr()) : nullptr;
   p.n = (int)S; p.heads = (int)H; p.batch = (int)B;
+  if (has_gate) p.mg = m3(*gate, CU_TENSOR_MAP_SWIZZLE_NONE, "gate");
+  p.gate_h16 = gate.has_value() && gate->scalar_type() == torch::kHalf;
   const __half c = __float2half((float)(scale * 1.4426950408889634));
   const uint32_t cu = *reinterpret_cast<const uint16_t*>(&c);
   p.c = __half2float(c); p.c2 = cu | (cu << 16);
   const int sms = sm90::num_sms(q.device().index()), qt = (int)(S / 64), rr = 4 / query_tiles;
   const int nc = (int)(B * H) * ((qt + query_tiles - 1) / query_tiles);        // resident (element, head, query tiles) combinations
   const int blocks = short_blocks(nc, (int)(S / rr), sms);
-  static const bool ready = [] {
-    for (auto kernel : {triattn_short_cf_sm90<1, false>, triattn_short_cf_sm90<1, true>})
-      C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, RBLay<1>::BYTES));
-    for (auto kernel : {triattn_short_cf_sm90<2, false>, triattn_short_cf_sm90<2, true>})
-      C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, RBLay<2>::BYTES));
-    return true;
-  }();
-  (void)ready;
   const auto stream = at::cuda::getCurrentCUDAStream();
-  if (query_tiles == 1)
-    (bias_transposed ? triattn_short_cf_sm90<1, true> : triattn_short_cf_sm90<1, false>)<<<blocks, RBLay<1>::THREADS, RBLay<1>::BYTES, stream>>>(p);
-  else
-    (bias_transposed ? triattn_short_cf_sm90<2, true> : triattn_short_cf_sm90<2, false>)<<<blocks, RBLay<2>::THREADS, RBLay<2>::BYTES, stream>>>(p);
+  auto launch = [&](auto layout, auto kernel) {
+    using L = decltype(layout);
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, L::BYTES));
+    kernel<<<blocks, L::THREADS, L::BYTES, stream>>>(p);
+  };
+  if (query_tiles == 1 && !has_gate) launch(RBLay<1>{}, bias_transposed ? triattn_short_cf_sm90<1, true> : triattn_short_cf_sm90<1, false>);
+  else if (!has_gate) launch(RBLay<2>{}, bias_transposed ? triattn_short_cf_sm90<2, true> : triattn_short_cf_sm90<2, false>);
+  else if (query_tiles == 1) launch(RBLay<1, true>{}, bias_transposed ? triattn_short_cf_sm90<1, true, true> : triattn_short_cf_sm90<1, false, true>);
+  else launch(RBLay<2, true>{}, bias_transposed ? triattn_short_cf_sm90<2, true, true> : triattn_short_cf_sm90<2, false, true>);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("triattn_short", &triattn_short, "TriangleAttention inference core for S <= 256, resident bias (sm90)", py::arg("q"), py::arg("k"), py::arg("v"),
-        py::arg("sbias"), py::arg("scale"), py::arg("key_mask") = py::none(), py::arg("bias_transposed") = false, py::arg("query_tiles") = 0);
+        py::arg("sbias"), py::arg("scale"), py::arg("key_mask") = py::none(), py::arg("bias_transposed") = false, py::arg("query_tiles") = 0, py::arg("gate") = py::none());
 }

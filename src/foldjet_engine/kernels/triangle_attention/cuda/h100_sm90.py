@@ -405,12 +405,18 @@ def front_vt_args(device, length: int, heads: int, channels: int, batch: int = 1
     return _vinv_of(key, vscale), ovf, 2 if FP8_PV_HL else 1, _vsb_of(key, vscale, batch)
 
 
+def f8_serves(channels: int, heads: int, length: int) -> bool:
+    """Whether the FP8 core takes an inference call of ``core_h16()`` at this length (a multiple of 128): the route is on for it and past its S gate."""
+    on = FP8_PV and (not FP8_PV_FUSED or FP8_PV_UNFUSED)
+    return on and channels in (D, 16) and heads <= 16 and length >= FP8_PV_MIN_S.get(channels, 0) * (2 if FP8_PV_HL else 1)
+
+
 class _F8Core:
     """Stands in for the loaded fp16-core extension while ``FP8_PV`` is on (same ``triattn_fwd_h16`` signature)."""
 
     @staticmethod
     def triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate=None, want_out=True, key_tiles=None, key_mask=None, bias_transposed=False):
-        if q.size(4) not in (D, 16) or want_lse or q.size(3) > 16 or q.size(2) < FP8_PV_MIN_S.get(q.size(4), 0) * (2 if FP8_PV_HL else 1):
+        if want_lse or not f8_serves(q.size(4), q.size(3), q.size(2)):
             return _core_h16().triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, key_tiles, key_mask, bias_transposed)
         STATS["pv_pass"] += 1
         vt, vs = quantize_v_static(v, _SITE) if FP8_VSCALE_AUTO and _SITE is not None else quantize_v(v)
@@ -744,7 +750,15 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
         )[3]
     elif odd:
         u = h100_t64.fwd_odd(
-            q.view(shp), k.view(shp), v.view(shp), h100_t64.pad_bias(sbias), D**-0.5, False, g.view(shp), False, **key_args(mask, L)
+            q.view(shp),
+            k.view(shp),
+            v.view(shp),
+            sbias if h100_t64.stream_serves(L, B, D, nh, True) else h100_t64.pad_bias(sbias),
+            D**-0.5,
+            False,
+            g.view(shp),
+            False,
+            **key_args(mask, L),
         )[3]
     elif INFERENCE_FP16:  # the dead trailing key tiles skipped
         u = h100_t64.fwd_even(
