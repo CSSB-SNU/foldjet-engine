@@ -100,6 +100,9 @@ dropout scale; backward gate_bwd -> bwd_kv -> bwd_q -> hw_bwd (head_bwd + wgrad 
   maximum of the row's first tile with a finite logit, never raised. A task that ends with a row sum above 2^110 goes on a list, and the
   CTA that ran it recomputes it with the exact offset before it exits (one launch; the choice depends on the data only). Below that
   length the offset is exact, and the next task's first QK^T is issued ahead of the current task's last PV with the epilogue under both.
+  With a gate (a template form of its own: `GATED`) the epilogue forms `u = sigmoid(g) o out`; the gate words are loaded under the task's
+  last key tile, not in the epilogue, where every warp would wait for them (measured: 1.13-1.44x the core time at L 128-768, 4-16 heads).
+  A gated call at L 128 with at most two tasks per CTA uses the speculative form (one key tile: the same offset), which has no overlap.
   Descriptors are built once per CTA and moved by one add (`desc_off`). A sub-step issues its QK^T and the PV of the previous sub-step
   together and runs its exponentials next, nothing in flight at a loop back edge. Why the fp16 inference core is 12-16 % faster: it
   accumulates the logits in fp16 pairs (no bias unpack, half the FMA / exponential instructions, no fp32 -> bf16 pack), which training does not allow.
