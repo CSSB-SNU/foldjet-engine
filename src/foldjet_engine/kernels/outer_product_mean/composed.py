@@ -165,7 +165,9 @@ def biased_wide(module, msa, mask, token_asym_id=None, residual=None):
         table = opm_train._count_table(mask16, dmin, doff)  # the pair divisor table (dmin / doff applied there)
         z = opm_train._product_epilogue(ext, a2, bt, table, wo_epi, bo_epi, n, res, int(not module.normalize_before_proj), dkw)
     else:
-        z = ext.opm_epilogue(torch.mm(a2, bt.t()), norm, wo_epi, bo_epi, n, n, res, int(not module.normalize_before_proj), **dkw)
+        z = ext.opm_epilogue(
+            opm_train._gemm("o", a2, bt.t()), norm, wo_epi, bo_epi, n, n, res, int(not module.normalize_before_proj), **dkw
+        )
     z = z.view(1, n, n, cz)
     if interchain and token_asym_id is not None:
         z = z * (token_asym_id[:, :, None] == token_asym_id[:, None, :])[..., None].to(z.dtype)

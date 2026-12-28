@@ -1,15 +1,15 @@
 """OuterProductMean with measured H100 dispatch for BF16 inputs and BF16/FP32 master weights.
 
 H100 uses a WGMMA prologue, deterministic CUDA mask/parameter passes, cuBLAS contractions and CUDA epilogues.
-The seven inference cells and every training cell at S1024/2048/4096 use the persistent TMA prologue (the non-TMA WGMMA prologue is 5-6x
-slower than the legacy Triton one in training; TMA matches or beats legacy at S1024-4096, L128-768).
-S1024/L768 training owns cuBLAS workspaces for safe independent CUDA-graph lifetimes.
+Training (every width, normalisation order, projection biases): `_forward_train` / `_backward_train` -- one weight-packing launch, the persistent TMA
+prologue, O = A2 . BT^T through a named cuBLASLt algorithm (`_LT_CFG`), the epilogue; dO and dWo in one kernel at d_pair 128 (`opm_bwd_pair`), else
+`opm_dgrad` + `opm_dwo`; two cuBLAS products; the prologue backward and its finish.
+The seven inference cells use the persistent TMA prologue.
 S1024/L384 and S2048/L384 inference also use the gathered-TMA, overlapping-WGMMA epilogue.
-Other required inference cells retain the faster accurate historical composition;
-training retains zero-gamma-safe CUDA backward. The all-shape CUDA-only goal remains open.
+Other required inference cells retain the faster accurate historical composition. The all-shape CUDA-only goal remains open.
 The H100 shape routing lives in `_h100_path` / `_epilogue_*_enabled` / `_owned_blas_for`.
 
-The historical TRAINING path: one autograd.Function over the fused OPM kernels developed in MiniWorld's
+The TRAINING path in the form it had before `_forward_train` (sm_100a still composes it so): one autograd.Function over the fused OPM kernels developed in MiniWorld's
 `runs/msa_bench_20260921`: the upstream-style fused Triton PROLOGUE (LayerNorm + both projections + mask
 straight into the GEMM layouts, vendored below with the LayerNorm statistics kept for the backward), cuBLAS for the
 grouped outer product, and this repo's `csrc/opm_epilogue.cu` for everything else:
@@ -125,6 +125,7 @@ _LT_CPP = r"""#include <torch/extension.h>
 #include <cublasLt.h>
 #include <map>
 #include <tuple>
+#include <vector>
 // O[(i,c),(j,e)] = A2 . BT^T (bf16, fp32 accumulate) with the k-th algorithm of cublasLt's heuristic list for this shape: the list is
 // queried once per (M, N, K, ld) and kept; every algorithm of it gives the same bits as torch.mm here (benchmarks/opm_win/ltbench.py).
 struct LtPlan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; size_t ws; };
@@ -166,6 +167,78 @@ void opm_lt_mm(torch::Tensor a2, torch::Tensor bt, torch::Tensor out, int64_t in
   ck(cublasLtMatmul(at::cuda::getCurrentCUDABlasLtHandle(), p.op, &alpha, bt.data_ptr(), p.a, a2.data_ptr(), p.b, &beta, out.data_ptr(), p.c,
                     out.data_ptr(), p.c, &p.algo, ws.data_ptr(), p.ws, at::cuda::getCurrentCUDAStream()), "matmul");
 }
+// The algorithms by configuration instead of list position: cfg = {algorithm id, tile id, swizzling, custom option, stages id, cluster shape id}.
+namespace {
+const cublasLtMatmulAlgoConfigAttributes_t kCfg[6] = {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+    CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, CUBLASLT_ALGO_CONFIG_STAGES_ID, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID};
+void cfg_ck(cublasStatus_t s, const char* w) { TORCH_CHECK(s == CUBLAS_STATUS_SUCCESS, "opm_lt ", w, ": status ", int(s)); }
+std::vector<int64_t> cfg_of(const cublasLtMatmulAlgo_t* a) {
+  std::vector<int64_t> v;
+  for (int k = 0; k < 6; ++k) {
+    int64_t x = 0; size_t got = 0;   // 4- and 2-byte attributes, little endian
+    cfg_ck(cublasLtMatmulAlgoConfigGetAttribute(a, kCfg[k], &x, k == 5 ? 2 : 4, &got), "config");
+    v.push_back(x);
+  }
+  return v;
+}
+// x [M, K] . y [K, N] -> out [M, N], each a dense row-major matrix or the transposed view of one
+int cfg_plan(LtPlan& p, const torch::Tensor& x, const torch::Tensor& y, const torch::Tensor& out, std::vector<cublasLtMatmulHeuristicResult_t>& res) {
+  auto lay = [&](const torch::Tensor& t, cublasLtMatrixLayout_t* l) {
+    const bool row = t.stride(1) == 1;
+    TORCH_CHECK(t.scalar_type() == torch::kBFloat16 && (row || t.stride(0) == 1), "opm_lt: dense bf16 matrices");
+    cfg_ck(cublasLtMatrixLayoutCreate(l, CUDA_R_16BF, row ? t.size(1) : t.size(0), row ? t.size(0) : t.size(1), row ? t.stride(0) : t.stride(1)), "layout");
+    return row ? CUBLAS_OP_N : CUBLAS_OP_T;
+  };
+  TORCH_CHECK(x.size(1) == y.size(0) && out.size(0) == x.size(0) && out.size(1) == y.size(1) && out.stride(1) == 1, "opm_lt: shapes");
+  cfg_ck(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc");
+  cublasOperation_t ta = lay(y, &p.a), tb = lay(x, &p.b);   // column-major: out^T = y^T x^T
+  lay(out, &p.c);
+  cfg_ck(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "transa");
+  cfg_ck(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "transb");
+  cublasLtMatmulPreference_t pref;
+  cfg_ck(cublasLtMatmulPreferenceCreate(&pref), "pref");
+  size_t ws = 32u << 20;
+  cfg_ck(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)), "pref ws");
+  res.resize(64);
+  int found = 0;
+  cfg_ck(cublasLtMatmulAlgoGetHeuristic(at::cuda::getCurrentCUDABlasLtHandle(), p.op, p.a, p.b, p.c, p.c, pref, 64, res.data(), &found), "heuristic");
+  cublasLtMatmulPreferenceDestroy(pref);
+  res.resize(found);
+  return found;
+}
+}
+std::vector<std::vector<int64_t>> opm_lt_list(torch::Tensor x, torch::Tensor y, torch::Tensor out) {
+  LtPlan p{};
+  std::vector<cublasLtMatmulHeuristicResult_t> res;
+  cfg_plan(p, x, y, out, res);
+  std::vector<std::vector<int64_t>> v;
+  for (auto& r : res) v.push_back(cfg_of(&r.algo));
+  return v;
+}
+// out = x . y through the algorithm `cfg`; false (nothing launched) when this library does not offer it
+bool opm_lt_cfg_mm(torch::Tensor x, torch::Tensor y, torch::Tensor out, std::vector<int64_t> cfg) {
+  static std::map<std::vector<int64_t>, std::pair<bool, LtPlan>> plans;
+  std::vector<int64_t> key = cfg;
+  for (const auto& t : {x, y, out}) { key.push_back(t.size(0)); key.push_back(t.size(1)); key.push_back(t.stride(0)); key.push_back(t.stride(1)); }
+  key.push_back(x.get_device());
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    LtPlan p{};
+    std::vector<cublasLtMatmulHeuristicResult_t> res;
+    cfg_plan(p, x, y, out, res);
+    bool ok = false;
+    for (auto& r : res)
+      if (cfg_of(&r.algo) == cfg) { p.algo = r.algo; p.ws = r.workspaceSize; ok = true; break; }
+    it = plans.emplace(key, std::make_pair(ok, p)).first;
+  }
+  if (!it->second.first) return false;
+  auto& p = it->second.second;
+  auto ws = torch::empty({(int64_t)std::max<size_t>(p.ws, 1)}, x.options().dtype(torch::kByte));   // graph-owned: independent CUDA-graph lifetimes
+  float alpha = 1.f, beta = 0.f;
+  cfg_ck(cublasLtMatmul(at::cuda::getCurrentCUDABlasLtHandle(), p.op, &alpha, y.data_ptr(), p.a, x.data_ptr(), p.b, &beta, out.data_ptr(), p.c,
+                        out.data_ptr(), p.c, &p.algo, ws.data_ptr(), p.ws, at::cuda::getCurrentCUDAStream()), "matmul");
+  return true;
+}
 """
 
 #: the product route's cuBLASLt heuristic index by padded N (else torch.mm, whose choice is index 0). In-graph A/B, fair protocol
@@ -184,13 +257,39 @@ def _lt_ext():
     return load_inline_extension(
         name="miniworld_opm_lt_mm",
         cpp_sources=_LT_CPP,
-        functions=["opm_lt_mm"],
+        functions=["opm_lt_mm", "opm_lt_list", "opm_lt_cfg_mm"],
         with_cuda=True,
         extra_include_paths=[str(Path(cuda_home) / "targets" / "x86_64-linux" / "include")],
         extra_cflags=["-O3"],
         extra_ldflags=["-lcublasLt"],
         verbose=False,
     )
+
+
+#: (product, N, S) -> the cuBLASLt algorithm {id, tile, swizzling, custom option, stages, cluster shape} of O = A2 . BT^T; anything not listed, or an
+#: algorithm the library does not offer: torch.mm (whose bits all of these give).  dA / dB: no algorithm of the list is 2 % faster than torch.mm's.
+_A201, _A197, _A29, _A20 = (66, 201, 0, 2, 35, 5), (66, 197, 0, 2, 35, 5), (66, 29, 0, 1, 35, 3), (66, 20, 0, 1, 35, 3)
+_LT_CFG: dict[tuple[str, int, int], tuple[int, ...]] = {
+    **{("o", n, s): _A201 for s in (384, 1024) for n in (128, 192, 256, 384, 448, 512, 576, 640, 704, 768, 1024, 1536)},
+    **{("o", n, 2048): _A201 for n in (256, 384, 512, 768)},
+    **{("o", n, 512): _A201 for n in (256, 640, 768, 1536)},
+    ("o", 320, 384): _A29,
+    ("o", 320, 1024): _A29,
+    ("o", 512, 384): _A29,
+    ("o", 128, 512): _A20,
+    ("o", 384, 512): _A29,
+    ("o", 512, 512): _A197,
+}
+
+
+def _gemm(kind: str, x, y):
+    s, n = (x.shape[1], x.shape[0] // CH) if kind == "o" else (x.shape[0], x.shape[1] // CH)
+    cfg = _LT_CFG.get((kind, n, s))
+    if cfg is not None:
+        out = torch.empty((x.shape[0], y.shape[1]), device=x.device, dtype=torch.bfloat16)
+        if _lt_ext().opm_lt_cfg_mm(x, y, out, list(cfg)):
+            return out
+    return _owned_mm(x, y, (s, n) == (1024, 768))
 
 
 def _product(a2, bt, n, out=None):
@@ -673,7 +772,7 @@ def _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, save_o, residua
         z = _product_epilogue(ext, a2, bt, _count_table(mask16, dmin, doff), wo16, ob, n, residual, after, dkw)
         o = None
     else:
-        o = torch.mm(a2, bt.t())  # the grouped outer product [(i,c), (j,e)], cuBLAS NT
+        o = _gemm("o", a2, bt.t())  # the grouped outer product [(i,c), (j,e)]
         z = ext.opm_epilogue(o, norm, wo16, ob, n, n, residual, int(after), **dkw)
     ctx.save_o = bool(save_o)
     ctx.after = bool(after)
@@ -696,65 +795,61 @@ def _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, save_o, residua
     return z
 
 
-def _backward_wide(ctx, dz):
-    """Backward of `_forward_wide`: the composition of the MiniWorld training path (dgrad into the grouped layout, two cuBLAS
-    GEMMs, dWo off the grouped O, the prologue backward), at this build's widths."""
-    bf = torch.bfloat16
-    m, mask16, norm, a2, bt, stats, lnw, lnb, wa, wb, wo, bo = ctx.saved_tensors[:12]
-    o = ctx.saved_tensors[12] if ctx.save_o else None
-    s, n, cm = m.shape[0], m.shape[1], m.shape[2]
-    ext = _ext(dz.device, native=True, tma=False, cm=cm, cz=wo.shape[0])
-    bw = wo.detach().t().contiguous().to(bf)  # Wo^T [CH*CH, CZ]: wgmma wants k = z contiguous
-    dO, dzp, dbo = ext.opm_dgrad(dz[0].contiguous(), norm, bw, n, n, int(ctx.after))
-    dA = torch.mm(bt.t(), dO.t())  # [s, (i,c)]
-    dB = torch.mm(a2.t(), dO)  # [s, (j,e)]
+def _forward_train(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, after, pbias, dmin, doff):
+    """The H100 training forward at every width: one launch packs the weight forms of both passes, then the persistent TMA prologue, the grouped
+    product (cuBLASLt) and the epilogue.  The weight forms the backward needs are kept."""
+    m, mk = msa[0].contiguous(), mask[0].contiguous()
+    if mk.dtype != torch.bool:
+        mk = mk != 0
+    s, n, cm, cz = m.shape[0], m.shape[1], m.shape[2], wo.shape[0]
+    ext = _ext(msa.device, native=True, cm=cm, cz=cz)
+    gam, bet, wa16, wb16, wo16, ob, wot, bwp = packed = ext.opm_native_pack(
+        [t.detach().contiguous() for t in (lnw, lnb, wa, wb, wo, bo)], False
+    )
+    dkw = {} if (dmin, doff) == (1.0, 0.0) else {"dmin": float(dmin), "doff": float(doff)}  # the pair divisor max(count, dmin) + doff
+    if s % 256:  # a depth that is an odd multiple of 128 (`outer_product_mean` pads the other cases)
+        a2, bt, stats, mask16, norm = ext.opm_native_prologue_tma(m, mk, packed, float(eps), True, True, **dkw)
+    else:
+        pb = pbias.detach().float().contiguous() if pbias is not None else None
+        a2, bt, stats, mask16, norm = ext.opm_prologue_wide(m, mk, gam, bet, wa16, wb16, float(eps), True, pb, True, **dkw)
+    o = _gemm("o", a2, bt.t())  # the grouped outer product [(i,c), (j,e)]
+    z = ext.opm_epilogue(o, norm, wo16, ob, n, n, residual, int(after))
+    ctx.save_for_backward(m, mask16, norm, a2, bt, stats, lnw, lnb, wa, wb, wo, bo, o)
+    ctx.packed = [gam, bet, wot, bwp]
+    ctx.eps = eps
+    return z
+
+
+def _backward_train(ctx, dz):
+    """Backward of `_forward_train`: dO and dWo (one kernel at d_pair 128, `opm_bwd_pair`), the products dA / dB, the prologue
+    backward and its finish.  Gradients come back in the parameters' dtype."""
+    m, mask16, norm, a2, bt, stats, lnw, lnb, wa, wb, wo, bo, o = ctx.saved_tensors
+    gam, bet, wot, bwp = ctx.packed
+    s, n, cm, cz = m.shape[0], m.shape[1], m.shape[2], wo.shape[0]
+    ext = _ext(dz.device, native=True, cm=cm, cz=cz)
+    if cz == CZ:
+        dO, dWo, dbo = ext.opm_bwd_pair(dz[0].contiguous(), norm, wot, o, n, n, int(ctx.after))
+    else:
+        dO, dzp, dbo = ext.opm_dgrad(dz[0].contiguous(), norm, wot, n, n, int(ctx.after))
+        dWo = ext.opm_dwo(dzp, o, n, n)
+        del dzp
+    dA = _gemm("da", bt.t(), dO.t())  # [s, (i,c)]: the prologue backward wants a row's channels contiguous
+    dB = _gemm("db", a2.t(), dO)  # [s, (j,e)]
     del dO
     # the projection biases (RoseTTAFold3): left[s, i, c] = mask[s, i] (proj + b_L[c]), so db_L[c] = sum_{s, i} mask[s, i] dA[s, i, c]
     # (dA is the gradient of the grouped A2 in [s, (i, c)] order), one fp32-accumulated GEMV per side
     db = None
-    if getattr(ctx, "has_bias", False):
-        ch = dA.shape[1] // n
+    if ctx.has_bias:
         mk = mask16.reshape(1, -1)
-        db = torch.cat(
-            [
-                torch.mm(mk, dA.reshape(-1, ch), out_dtype=torch.float32).reshape(-1),
-                torch.mm(mk, dB.reshape(-1, ch), out_dtype=torch.float32).reshape(-1),
-            ]
-        )
-    if o is None:
-        o = torch.mm(a2, bt.t())
-    dWo = ext.opm_dwo(dzp, o, n, n)
-    del o
-    g = lnw.detach().float()[None, :]
-    bwp = (
-        torch.cat([(wa.detach().float() * g).t(), (wb.detach().float() * g).t()], dim=1).to(bf).contiguous()
-    )  # [CM, 2*CH]: gamma folded in
-    dm, dWa, dWb, dgam, dbet = ext.opm_prologue_bwd(
-        dA.contiguous(),
-        dB.contiguous(),
-        m,
-        stats,
-        mask16,
-        lnw.detach().float().contiguous(),
-        lnb.detach().float().contiguous(),
-        float(ctx.eps),
-        bwp,
-        n,
-        s,
+        db = torch.cat([torch.mm(mk, d.reshape(-1, CH), out_dtype=torch.float32).reshape(-1) for d in (dA, dB)])
+    raw = [w.detach().contiguous() for w in (wa, wb)]  # dgamma, dbeta = sums over the parameters themselves, not their bf16 forms
+    dm, dWa, dWb, dgam, dbet = ext.opm_prologue_bwd(dA, dB, m, stats, mask16, gam, bet, float(ctx.eps), bwp, n, s, True, raw)
+    grads = _cast_cuda.cast(
+        [dgam, dbet, dWa, dWb, dWo, dbo],
+        [torch.float32 if p.dtype == torch.float32 else torch.bfloat16 for p in (lnw, lnb, wa, wb, wo, bo)],
+        force=True,
     )
-    return (
-        dm.view(1, s, n, cm),
-        None,
-        dgam.to(lnw.dtype),
-        dbet.to(lnb.dtype),
-        dWa.to(wa.dtype),
-        dWb.to(wb.dtype),
-        dWo.to(wo.dtype),
-        dbo.to(bo.dtype),
-        None,
-        None,
-        db,
-    )
+    return (dm.view(1, s, n, cm), None, *grads, None, None, db)
 
 
 class _OpmMath(torch.autograd.Function):
@@ -781,6 +876,8 @@ class _OpmMath(torch.autograd.Function):
         dmin=1.0,
         doff=0.0,
     ):
+        if save_stats and save_o and torch.cuda.get_device_capability(msa.device) == (9, 0):
+            return _forward_train(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, after, pbias, dmin, doff)
         cm, cz = msa.shape[3], wo.shape[0]
         path = _h100_path(msa.shape[1], msa.shape[2], training=save_stats)
         if (
@@ -936,121 +1033,43 @@ class _OpmMath(torch.autograd.Function):
     @staticmethod
     @torch.autocast("cuda", enabled=False)
     def backward(ctx, dz):
+        if ctx.packed:
+            return _backward_train(ctx, dz)
         bf = torch.bfloat16
         saved = ctx.saved_tensors
         m, mask16, norm, a2, bt, stats, lnw, lnb, wa, wb, wo, bo = saved[:12]
         o = saved[12] if ctx.save_o else None
-        if m.shape[2] != CM or wo.shape[0] != CZ or getattr(ctx, "after", False) or getattr(ctx, "has_bias", False):
-            return _backward_wide(ctx, dz)
-        s, n = m.shape[0], m.shape[1]
-        path = _h100_path(s, n, training=True)
-        owned = _owned_blas_for(s, n, training=True)
-        ext = _ext(
-            dz.device,
-            native=path != "legacy",
-            tma=path == "tma",
-            epi_tma=_epilogue_tma_enabled(s, n, training=True),
-            epi_half=_epilogue_half_enabled(s, n, training=True),
+        n = m.shape[1]
+        ext = _ext(dz.device)
+        # sm_100a: `mask16` is the bool mask, `norm` the bit mask, `stats` [N][S][2] -- see _forward_sm100
+        dO, dzp, dbo = ext.opm_dgrad(
+            dz[0].contiguous(),
+            norm,
+            wo.detach().to(bf).contiguous(),
+            n,
+            n,
+            int(bo.dtype == bf),
         )
-        if torch.cuda.get_device_capability(dz.device) == (10, 0):
-            # sm_100a: `mask16` is the bool mask, `norm` the bit mask, `stats` [N][S][2] -- see _forward_sm100
-            dO, dzp, dbo = ext.opm_dgrad(
-                dz[0].contiguous(),
-                norm,
-                wo.detach().to(bf).contiguous(),
-                n,
-                n,
-                int(bo.dtype == bf),
-            )
-            dA = torch.mm(bt.t(), dO.t())  # [s, (i,c)]
-            dB = torch.mm(a2.t(), dO)  # [s, (j,e)]
-            del dO
-            if o is None:
-                o = torch.matmul(a2, bt.t())
-            dWo = ext.opm_dwo(dzp, o, n, n, int(wo.dtype == bf))  # gradients come back in the parameters' dtype
-            del o
-            dm, dWa, dWb, dgam, dbet = ext.opm_prologue_bwd(
-                dA,
-                dB,
-                m,
-                stats,
-                mask16,
-                lnw.detach(),
-                lnb.detach(),
-                wa.detach().to(bf).contiguous(),
-                wb.detach().to(bf).contiguous(),
-            )
-            return (
-                dm,
-                None,
-                dgam.to(lnw.dtype),
-                dbet.to(lnb.dtype),
-                dWa.to(wa.dtype),
-                dWb.to(wb.dtype),
-                dWo.to(wo.dtype),
-                dbo.to(bo.dtype),
-                None,
-                None,
-            )
-        if path != "legacy":
-            if dz.dtype != bf or not dz.is_contiguous():
-                raise ValueError("native OPM requires contiguous BF16 upstream gradients")
-            packed = ext.opm_native_pack([lnw, lnb, wa, wb, wo, bo])
-            dO, dzp, dbo = ext.opm_dgrad(dz[0], norm, packed[6], n, n)
-            dA = _owned_mm(bt.t(), dO.t(), owned)
-            dB = _owned_mm(a2.t(), dO, owned)
-            if o is None:
-                o = _owned_mm(a2, bt.t(), owned)
-            dWo = ext.opm_dwo(dzp, o, n, n)
-            dm, dWa, dWb, dgam, dbet = ext.opm_prologue_bwd(
-                dA,
-                dB,
-                m,
-                stats,
-                mask16,
-                packed[0],
-                packed[1],
-                float(ctx.eps),
-                packed[7],
-                n,
-                s,
-                True,
-                packed[2:4],
-            )
-            grads = _cast_cuda.cast(
-                [dgam, dbet, dWa, dWb, dWo, dbo],
-                [torch.float32 if p.dtype == torch.float32 else torch.bfloat16 for p in (lnw, lnb, wa, wb, wo, bo)],
-                force=True,
-            )
-            return (dm, None, *grads, None, None)
-        bw = wo.detach().t().contiguous().to(bf)  # Wo^T [CH*CH, CZ]: wgmma wants k = z contiguous
-        dO, dzp, dbo = ext.opm_dgrad(dz[0].contiguous(), norm, bw, n, n)  # (dz / norm) . Wo in the grouped layout; dbo falls out
-        dA = torch.mm(bt.t(), dO.t())  # [s, (i,c)]: the prologue backward wants a row's channels contiguous
+        dA = torch.mm(bt.t(), dO.t())  # [s, (i,c)]
         dB = torch.mm(a2.t(), dO)  # [s, (j,e)]
         del dO
         if o is None:
-            o = torch.matmul(a2, bt.t())  # 309 GFLOP once, instead of 302 MB kept from the forward
-        dWo = ext.opm_dwo(dzp, o, n, n)  # fp32 [CZ, CH*CH], read off the grouped O
+            o = torch.matmul(a2, bt.t())
+        dWo = ext.opm_dwo(dzp, o, n, n, int(wo.dtype == bf))  # gradients come back in the parameters' dtype
         del o
-        g = lnw.detach().float()[None, :]
-        bwp = (
-            torch.cat([(wa.detach().float() * g).t(), (wb.detach().float() * g).t()], dim=1).to(bf).contiguous()
-        )  # [CM, 2*CH]: gamma folded in
         dm, dWa, dWb, dgam, dbet = ext.opm_prologue_bwd(
-            dA.contiguous(),
-            dB.contiguous(),
+            dA,
+            dB,
             m,
             stats,
             mask16,
-            lnw.detach().float().contiguous(),
-            lnb.detach().float().contiguous(),
-            float(ctx.eps),
-            bwp,
-            n,
-            s,
+            lnw.detach(),
+            lnb.detach(),
+            wa.detach().to(bf).contiguous(),
+            wb.detach().to(bf).contiguous(),
         )
         return (
-            dm.view(1, s, n, CM),
+            dm,
             None,
             dgam.to(lnw.dtype),
             dbet.to(lnb.dtype),
@@ -1150,6 +1169,7 @@ class _SavedContext:
     save_o: bool
     after: bool = False
     has_bias: bool = False
+    packed: list | None = None  # `_forward_train`'s weight forms
 
     def save_for_backward(self, *tensors):
         self.saved_tensors = tensors
@@ -1184,6 +1204,16 @@ def _forward_fake(args, eps, save_o, after, dmin=1.0, doff=0.0):
         torch.empty((n * CH, s), device=m.device, dtype=torch.bfloat16),
         torch.empty((s, n, 2), device=m.device, dtype=torch.float32),
         torch.empty((n * CH, n * CH) if save_o else (0,), device=m.device, dtype=torch.bfloat16),
+        *(
+            torch.empty(shape, device=m.device, dtype=dt)  # `_forward_train`: gamma, beta, Wo^T, (gamma .* [Wa | Wb])^T
+            for shape, dt in (
+                ((m.shape[3],), torch.float32),
+                ((m.shape[3],), torch.float32),
+                ((CH * CH, CZ), torch.bfloat16),
+                ((m.shape[3], 2 * CH), torch.bfloat16),
+            )
+            if save_o
+        ),
     ]
 
 
@@ -1218,7 +1248,7 @@ def _forward_op(
     kept = list(sv[1:6])
     if sv[1].dtype == torch.bool:
         kept[0] = args[0].new_empty((0,))  # sm_100a keeps the bool mask itself, a view of an input: re-derived in the backward
-    return [out, *kept, sv[12] if save_o else args[0].new_empty((0,))]
+    return [out, *kept, sv[12] if save_o else args[0].new_empty((0,)), *(ctx.packed or ())]
 
 
 def _backward_fake(args, kept, dz, eps, save_o, after):
@@ -1243,7 +1273,8 @@ def _backward_op(
     if k5[0].numel() == 0:
         k5[0] = args[1][0] if args[1].dtype == torch.bool else args[1][0] != 0
     ctx.saved_tensors = (args[0][0], *k5, *args[2:8], *((kept[5],) if save_o else ()))
-    gradients = cast("tuple[Any, ...]", _OpmMath.backward(ctx, dz))  # 10 slots, 11 with the projection biases (_backward_wide)
+    ctx.packed = list(kept[6:])
+    gradients = cast("tuple[Any, ...]", _OpmMath.backward(ctx, dz))  # 10 slots, 11 with the projection biases
     db = gradients[10].to(args[9].dtype) if ctx.has_bias else args[9].new_empty((0,))
     return [*(gradients[i] for i in (0, 2, 3, 4, 5, 6, 7)), db]
 
