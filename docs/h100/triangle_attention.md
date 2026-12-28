@@ -358,6 +358,38 @@ exponentials (peak 188, 0 spill). Core ratio 2.5.12 / `TA_RC` over 128:4:32, 64:
 The core is not starved for warps: more warpgroups lose to the register cap or the doubled K / V stream, and 64-key steps double the
 wgmma issue / fence work. The one win is the loop shape.
 
+**Kept (2026-12-28, inference core `triattn_h16_sm90`, S % 128 == 0, S >= 384): `TA_XB=8`, half of a row's exponentials really run under the PV.**
+The source always placed the exponentials of row r between the issue of the PV of row 1 - r and its wait, but ptxas sinks all 32 of them below the
+wait (SASS: only the row-maximum tree overlapped the PV); register pins (`+r` asm) do not stop it. It does not move code across a basic block, so a
+never-taken self-loop (`block_end`) after the first 8 of 16 pairs keeps those in front of the wait; the other 8 follow it. Scheduling only:
+bit-identical (`TA_XB=0` is the previous code). No C7515 (wgmma serialisation) advisory. Core alone at L 384-768: 0.967-0.986 of the previous time.
+All 16 pairs in front: 1.00; 12: 0.98-0.99; 6: 0.98-1.00; 4: 0.97-0.99. `TA_XB_MINS=384`: at S = 256 it is level for 4 x 32 and 0.6-1.3 % slower for
+8 x 32 (d_pair 256), so S = 256 runs a second instance without the split. That instance, S = 128 and the 16-channel heads have the SASS of the
+previous kernels, instruction for instruction; the FP8 variants do not take the split.
+
+Module, CUDA graph, L2 flushed, same-process ABBA, new / previous, jobs 113094 / 113104 / 113110:
+
+| cell | L384 | L512 | L768 |
+|---|---|---|---|
+| TriangleAttentionAF3 eval, d_pair 128, starting | 0.992 / 0.991 / 0.990 | 0.991 / 0.994 / 0.991 | 0.988 / 0.990 / 0.987 |
+| TriangleAttentionAF3 eval, d_pair 128, ending | 0.988 / 0.987 / 0.986 | 0.990 / 0.989 / 0.990 | 0.984 / 0.986 / 0.984 |
+| PairformerBlock eval, d_pair 128 | 0.991 / 0.990 / 0.991 | 0.998 / 1.002 / 0.998 | 0.996 / 0.989 / 0.989 |
+| TriangleAttention eval, d_pair 256, starting | 0.991 / 0.993 / 0.991 | 0.991 / 0.996 / 1.005 | 0.999 / 0.986 / 1.001 |
+| TriangleAttention eval, d_pair 256, ending | 0.991 / 0.992 / 0.992 | 0.987 / 0.996 / 0.992 | 1.009 / 1.019 / 0.995 |
+
+Noise: L256 runs identical code and read 0.991-1.004 in the same jobs, so jobs 113175 / 113181 repeated the d_pair 128 cells with each arm twice and
+the order reversed: both new arms below both previous ones in every TriangleAttentionAF3 cell from L384 on (0.6-1.6 %). d_pair 256 at L768 is level within the noise.
+
+**Tried in the same round, no gain** (ratio to the previous core unless noted):
+
+* overlap at the task boundary (next task's Q / first QK^T issued under the previous epilogue, several forms): 1.00-1.05, or serialised by ptxas
+  (C7514 / C7515 / C7517) and 1.2-1.3;
+* the same block-boundary split in the native-64 core `triattn_h16_n64q_sm90` (ratio to that core, L 192 - 768): 0.995-1.004 with 4 of its 8 pairs in front, up to 1.05 with 2 / 6 / 8;
+* that core instead of this one at L 384-768: level with `TA_XB=8` (0.96-0.97 against 0.97-0.99 of the previous core) and not bit-identical; slower at L 128 / 256;
+* the core launched as a programmatic dependent of the front (`_pdl.cuh`; barrier / shared-memory set-up before the wait): module 0.99-1.01 of `TA_XB=8` at L 128-768;
+* L2 traffic is not the limit: with half of the K / V loads or half of the bias loads removed the core runs at 0.97-1.06, so the 4-row bias-sharing grids
+  of colabfold-cuda's `flash90.cuh` (147b299c) have at most ~3 % to give here; no code of it was taken.
+
 ## Historical numbers
 
 Historical (from the 2026-10-15 note and its bench script, since removed; H100 80GB, CUDA graph, B = 1, starting node, no mask, fp32 masters; not
