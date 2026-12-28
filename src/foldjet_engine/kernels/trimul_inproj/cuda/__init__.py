@@ -116,6 +116,7 @@ def _h100(cells):
         h100_b200style_fp8,
         h100_b200style_reorder,
         h100_b200style_scalar_tmasave,
+        h100_b200style_self,
         h100_b200style_ss,
         h100_b200style_ss_regtune,
         h100_b200style_ss_saved,
@@ -256,6 +257,9 @@ def _h100(cells):
                 BS.K3_XBUF.get(c.d, 1),
                 BS.K3_EXTRA.get(c.d, ()),
             )
+            if c.d == c.ch == 128 and not c.bidir:  # the self-paced K1 / K3 of the one-direction form (h100_b200style.SELF_K1, SELF_K3)
+                yield _call(h100_b200style_self.k1_kernel)
+                yield _call(h100_b200style_self.k3_kernel, h100_b200style_self.K3_NWG, h100_b200style_self.K3_NTRI)
 
     # inference-only widths (BS.INFER_WIDTHS, Mol-1 pair = hidden 448 / 320, one direction): the direct K1, its hidden halves where a length's
     # planes pass SPLIT_PLANES_BYTES, the static token-flat K3 (L % 128 == 0, and B > 1 padded to 128) and the any-L row-padded K3

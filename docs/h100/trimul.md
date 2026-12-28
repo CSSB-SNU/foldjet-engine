@@ -156,6 +156,23 @@ epilogue) at D64 / D128 (`h100_b200style.K3_EXTRA`; D256 / D384 build the plain 
 accumulation: the output is bit-identical to the plain K3 (`tests/gpu/test_trimul_h100_k3_pipe.py`, real Protenix / Boltz-2 / AF3 dumps). Measured on the
 module (warm, CUDA events, 2026-11-15): D64 L1024-2048 +2.4..3.3 %, D128 L768-1024 +2.5..2.9 %, D128 L1536-2048 within noise (K3 alone 1.04-1.13x). `backend_versions["cuda:h100_sm90"]` +1 on the three TriMul classes.
 
+#### Self-paced K1 / K3 of the D128 one-direction row-padded form (`h100_b200style_self.py`, 2026-12-28)
+
+`mw_b200style_k1_self` (`b200style/k1self.cu`) and `mw_b200style_k3_self` (`b200style/k3self.cu`) replace `mw_b200style_k1_direct(_bal)` and
+`mw_b200style_k3_static` in `h100_b200style._run_rowpad` at pair = hidden = 128 (switches `h100_b200style.SELF_K1`, `SELF_K3`); incoming L832 (the
+transposed direct K1) and B > 1 past `SELF_BATCH_PAIRS` pairs keep the old pair of kernels. Bit-identical planes, LN statistics and y. Three warpgroups per CTA stream 64-token tiles independently (no producer
+warpgroup, no shared tile), the weights are resident, the K1 stages its planes in the buffer its tile came in and stores them by TMA, the K3
+loads x once (gate operand, residual, then y is written over it). Both launch with PDL: only the weights (K1) and the weights, LN statistics and x
+tiles (K3) are read before `griddepcontrol.wait`. This is safe because the fold launch (an ordinary launch, remade when any weight of the call
+changes) precedes the K1, and an ordinary launch, the contraction, precedes the K3. A caller of `rowpad_k3` that folds inside it gets no PDL.
+The schedule follows an idea of colabfold-cuda's `tin90.cuh` (`docs/credits-colabfold-cuda.md`); no code taken.
+
+Kernel times at L512 (outgoing, profiler): K1 105 -> 95 us, K3 87 -> 76 us; the contraction (77 us) is unchanged. Module graph replay (S1, flushed L2)
+new / old: L64 0.93, L192 0.95, L256 0.96-0.97, L320 0.97-0.98, L384 0.98-0.99, L512 0.98-0.99, L640 0.99, L768 0.99-1.00;
+B = 2 L64 0.88, L128 0.95, L192 0.95; B = 5 L64 0.89, L128 0.98, L192 0.98, L256 1.01-1.02 (gated off). L128 keeps the packaged
+K1 / K3: the row-padded form with these kernels measured 1.00-1.02 of it. With all arithmetic stubbed the kernels are only 3-5 us faster at L384 / L512
+(memory-bound); the contraction is at its DRAM floor.
+
 #### Mol-1 widths: pair = hidden = 448 / 320, inference only (`h100_b200style.INFER_WIDTHS`, 2026-12-14)
 
 One direction, no grad (rows `mol1`, eval; L 128-2048, 2976, 3968). Same chain as D384 inference: the direct K1 (`K1Cfg<D, D>`, tile

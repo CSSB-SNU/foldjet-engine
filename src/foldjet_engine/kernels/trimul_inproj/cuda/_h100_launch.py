@@ -517,7 +517,7 @@ class Kernel(object):
         self.unit.drv.func_set_attribute(self.handle, _driver.FUNC_ATTR["MAX_DYNAMIC_SHARED_SIZE_BYTES"], int(nbytes))
         self.max_dynamic_smem = int(nbytes)
 
-    def launch(self, grid, block, args, smem=0, stream=None):
+    def launch(self, grid, block, args, smem=0, stream=None, pdl=False):
         """Launch on ``stream`` (raw handle) or torch's current stream of the unit's device.  ``args``: see the module docstring.  Returns
         nothing; no synchronisation.  The packed host buffers live until cuLaunchKernel returns (the driver has copied them by then)."""
         g = tuple(int(x) for x in grid) + (1,) * (3 - len(grid))
@@ -526,7 +526,10 @@ class Kernel(object):
             raise ValueError("%s: dynamic smem %d B > the opted-in maximum %d B" % (self.name, smem, self.max_dynamic_smem))
         packed = _Packed(args)
         st = current_stream_handle(self.unit.device_index) if stream is None else int(stream)
-        self.unit.drv.launch_kernel(self.handle, g, b, int(smem), st, packed.array)
+        if pdl:  # programmatic dependent launch: only for kernels that wait (griddepcontrol.wait) before their dependent accesses
+            self.unit.drv.launch_kernel_ex(self.handle, g, b, int(smem), st, packed.array, pdl=True)
+        else:
+            self.unit.drv.launch_kernel(self.handle, g, b, int(smem), st, packed.array)
         return None
 
     @staticmethod
