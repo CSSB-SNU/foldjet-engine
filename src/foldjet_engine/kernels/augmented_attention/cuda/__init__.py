@@ -226,7 +226,7 @@ def forward(qs, kb, vb, bb, km, A, L, qkvg=None, nh=H, dh=D):
     ``qkvg`` (the block's [A L, 3072] q|k|v|g GEMM output) og = sigmoid(g) O in bf16 instead of O -- all the token DiT
     block keeps (its backward takes D = rowsum(dO O) = rowsum(d og * og))."""
     lse = torch.empty(A, nh, L, device=qs.device, dtype=torch.float32)
-    ext = _ext("attn_fwd", fwd_defs(nh, dh))
+    ext = _ext("attn_fwd", fwd_defs(nh, dh) + (TILE64_DEFS if _tile64_train(A, dh) else ()))
     if qkvg is not None:
         og = torch.empty(A * L, nh * dh, device=qs.device, dtype=torch.bfloat16)
         ext.attn_fwd_og(qs, kb, vb, bb, km, qkvg, og, lse)
@@ -250,6 +250,22 @@ def odd_length(L: int) -> bool:
 #: Build defines of the native-64 inference forward (``attn_tf32_t64kv.cu``): four one-warpgroup CTAs per SM, one stage each (measured: wave
 #: and latency hiding at 5 samples)
 T64KV_DEFS: tuple[str, ...] = ("BLKSM=4", "STAGES=1")
+
+
+#: Build defines of the forward with ONE 64-query-row warpgroup per CTA and four CTAs an SM (two ring stages, one producer warp): the same math and
+#: bits as the 128-row default (two CTAs an SM), finer CTA turnover and more registers per consumer than the default leaves at 64-wide heads. It
+#: reads K / V twice as often, which costs what it saves at the long lengths and large sample counts (``_tile64`` / ``_tile64_train``).
+TILE64_DEFS: tuple[str, ...] = ("NWG=1", "BLKSM=4", "STAGES=2", "RSPLIT=0")
+
+
+def _tile64(L: int, S: int, dh: int) -> bool:
+    """The inference core takes the ``TILE64_DEFS`` build at L tokens x S samples: where the module cell (graph replay, flushed L2) is faster."""
+    return L % 128 == 0 and L <= 256 and (dh == D or S == 1)
+
+
+def _tile64_train(A: int, dh: int) -> bool:
+    """The training forward takes the ``TILE64_DEFS`` build: one sample, or a head width other than 48 (the 128-row build spills at 64)."""
+    return dh != D or A == 1
 
 
 def inference_core_supported(dtype: torch.dtype, L: int, d: int, h: int, device_index: int) -> bool:
@@ -279,6 +295,9 @@ def gated_inference(qkvg, bias_all, block, S, nh=H, dh=D, groups=1, kmask=None):
     ``kmask`` the bool key mask [1, L] (or [groups, L]) or None (``kernels._key_len``): the key blocks past its last attended key are skipped
     (the same bits)."""
     L = bias_all.shape[-1]
+    if _tile64(L, int(S), dh):
+        _ext("attn_fwd", fwd_defs(nh, dh) + TILE64_DEFS).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
+        return
     # 128-row query tiles, the half-empty last one not stored (``attn_fwd_rq.cu``); at L 192 two of them lose to three 64-row ones
     if odd_length(L) and L >= 320:
         _ext("attn_fwd_rq", fwd_defs(nh, dh) + ("RAGGED_Q=1",)).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
@@ -534,6 +553,7 @@ def prebuild(target, rows):
         for nh, dh in layouts(_ATTN_BF16_FWD, "bf16"):
             fd = fwd_defs(nh, dh)
             ext("attn_fwd", fd)
+            ext("attn_fwd", (*fd, *TILE64_DEFS))  # ``_tile64`` / ``_tile64_train``
             ext("attn_fwd", (*fd, "FWD_BF16=1"))
             ext("attn_fwd", (*fd, *ODD_FWD_DEFS))  # the odd multiples of 64: 64-row query tiles
             ext("attn_fwd_rq", (*fd, "RAGGED_Q=1"))  # the odd multiples of 64, inference core: 128-row tiles, ragged last
