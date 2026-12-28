@@ -110,6 +110,11 @@ the granule, the eight lanes of a group eight granules (32 distinct banks); the 
 (one token pair per lane group, 32 accumulators) ran as fast (258 vs 256 us) but needed 108-336 B of register spills at 255 registers (the allocation flips with unrelated edits) and was dropped. L512, B1, graph, flush_l2, standalone `single_b1` + reduce 291 -> 256 us (0.88x), `single_output` (forward) 370 -> 332 us; module TriangleMultiplication D128
 train L256 / L512 0.966-0.970x; PairformerBlock L512 train graph 0.988x; other widths unchanged. Not bit-identical (summation order): the float64-gold errors of y, dx and
 all parameter gradients equal the lane = channel passes' (`tests/gpu/test_trimul_single_b1_ln_conflicts.py`).
+Plane ring depth of `single_b7` (2026-12-28; `rings` of `single_output/selection.json`, 8 -> 12 rounds per group, the depth the bidirectional B7 already uses):
+bit-identical (`tests/gpu/test_trimul_single_b7_ring_depth.py`). Graph replay, flushed L2, B1, fp32 masters, L256 / 384 / 512 / 768: standalone B7 0.93 / 0.92 / 0.92 /
+0.92x; TriangleMultiplication D128 train 0.98 / 0.97 / 0.97 / 0.97x (both directions); PairformerBlock train 0.99x. Depth 10 is equal, 14 and 16 are slower than 12; the
+depth must be even (rounds are published in pairs). Rejected, standalone B7 at L512 against depth 12: source / consumer loops rewritten for shorter compute phases 1.15x
+(1.04x with the ring slot claimed first), and in those loops operand prefetch into L2 1.28-1.35x and TMA multicast of the operands 1.69x.
 Audit D5 (`mw_b200style_k1_direct_bal`, pf_eval) re-measured, not a defect: the D128 K1 (`K1Cfg<128,128,false,6,32,8,2,1>`) has 128 registers and no spill (the 648 B
 of the audit table are the 308 + 340 B of the Mol-1 `K1Cfg<448,224,...>` instance with the same entry name), and its 14 % "bank conflicts" have 0 excess wavefronts
 (ncu "L1 Wavefronts Shared Excessive" = 0 on every instruction): they are the extra wavefronts of 128-bit `lds` / `stmatrix.x4` accesses and the wgmma operand reads.
