@@ -772,8 +772,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
 
     # H100 bf16: a capture that does not hoist the bias (no ``static_inputs()``: every replay remakes it) launches its pair pass beside the
     # conditioning GEMM and the single chain (joined before the core); a hoisted or eager one runs no fork.
-    # Only under this call's own lookup (``joined``): ``make_bias`` also runs later, from ``refresh_static_inputs`` (which may be captured in
-    # a graph of its own), where nothing would join the stream.
+    # This fork and the fp32 one (``sfork``) only under this call's own lookup (``joined``): ``make_bias`` also runs later, from
+    # ``refresh_static_inputs`` (eager, or captured in a graph of its own), where nothing would join the stream.
     pside: list = []
     joined = [False]
 
@@ -781,9 +781,10 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # negative value, so its reference softmax is uniform on that edge.
     # AttentionPairBias has a separate zero-probability reference contract.
     def make_bias():
-        if sfork is not None:  # after the weight pack (a first call inside a capture packs on the current stream after the fork)
-            sfork.wait_stream(torch.cuda.current_stream(single.device))
-        with _side.on(sfork):  # B200 inside a capture: beside the conditioning / single chain
+        fork = sfork if joined[0] else None  # (a refresh: on the current stream, see ``joined``)
+        if fork is not None:  # after the weight pack (a first call inside a capture packs on the current stream after the fork)
+            fork.wait_stream(torch.cuda.current_stream(single.device))
+        with _side.on(fork):  # B200 inside a capture: beside the conditioning / single chain
             return make_bias_here()
 
     def make_bias_here():

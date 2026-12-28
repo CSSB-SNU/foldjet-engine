@@ -74,8 +74,21 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - upstream: `af3/src/atomffn90t.cuh` (the transposed atom FFN: weights as the A operand, atoms as N, gate / value products behind the previous
   squeeze) and `af3/src/atomffn90ln.cuh` (`atomQkv90LnK`: one warpgroup per projection, the weights resident in a persistent CTA)
   @ 147b299c2480468cd6f58784368d408c1cdc2853
-- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/sm90_atom/{post90t,pre90t}.cu`, `row90t.cuh`, `wg90t.cuh` -- written for this
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/sm90_atom/{post90t,pre90t,tr_bwd90t,post_bwd90t,pre_bwd90t}.cu`, `row90t.cuh`, `wg90t.cuh`, `bwd90t.cuh` -- written for this
   engine's weight packs, model options (UP / NOOUT / PARS / RMS / KQLN), saved tensors and bf16 roundings; no upstream device code is used
 - contributors of the upstream files' history: sokrypton <so3@mit.edu> (17 + 31 commits), bio-rat <etudeofmemories8698@gmail.com> (2);
   `Co-authored-by` trailers: BIO-RAT, Stanislav S Moroz (s2-m), Zhen Cao, Danial Gharaie, and the AI agents named in the trailers (Claude,
   ChatGPT, Gemini)
+
+## token DiT attention backward, dQ + dbias (ideas only, no code copied)
+
+- upstream: `dev/opus/TECHNIQUES.md` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- persistent CTAs fed by a producer ring that never drains,
+  staging a product in shared memory and storing it by TMA in whole rows, phase pricing before optimising, the one-wave tile choice on 132 SMs
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_dqb.cu`, `dqb_chunks` in `augmented_attention/cuda/__init__.py`
+
+## token DiT dK / dV pass: persistent CTAs, overlapped products, staged TMA stores (ideas only, no code copied)
+
+- upstream: `dev/opus/TECHNIQUES.md` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- one-wave persistent CTAs with a producer ring (2.7),
+  ALU work and loads hidden under in-flight wgmma (2.4), the product staged in shared memory and stored by TMA (2.11), pricing a kernel's
+  phases with skip switches (1)
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_dkv.cu` -- no upstream device code is used

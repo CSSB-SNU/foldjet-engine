@@ -51,7 +51,7 @@ class Step(torch.nn.Module):
     """One sampler step on static inputs: the token stack and the atom stack read the fold's conditioning / pair / mask (one object each, as
     FoldJet's stacks pass them), the step's own state (``x_tok`` / ``x_atom``) changes per step."""
 
-    def __init__(self, token_key: str, atom_key: str, n_atoms: int):
+    def __init__(self, token_key: str, atom_key: str, n_atoms: int, dtype: torch.dtype = torch.bfloat16):
         super().__init__()
         from foldjet_engine.modules import AtomDiT, AtomDiTStack, TokenDiTStack
 
@@ -68,9 +68,9 @@ class Step(torch.nn.Module):
         self.dc, self.dp, self.n = dc, dp, n_atoms
         g = torch.Generator(device="cuda").manual_seed(123)
         # the static inputs (FoldJet: batch / embeddings / single_base / pair_cond / key_mask / atom_state)
-        self.x_tok = torch.randn(S, 1, L, 768, device="cuda", generator=g).bfloat16()
-        self.c_tok = torch.empty(1, 1, L, dc, device="cuda", dtype=torch.bfloat16)
-        self.z_tok = torch.empty(1, L, L, dp, device="cuda", dtype=torch.bfloat16)
+        self.x_tok = torch.randn(S, 1, L, 768, device="cuda", generator=g).to(dtype)
+        self.c_tok = torch.empty(1, 1, L, dc, device="cuda", dtype=dtype)
+        self.z_tok = torch.empty(1, L, L, dp, device="cuda", dtype=dtype)
         self.m_tok = torch.ones(1, L, device="cuda", dtype=torch.bool)
         nwin, keys = (n_atoms + 31) // 32, (192 if atom_key == "esmfold2_pair" else 128)
         self.x_atom = torch.randn(S, 1, n_atoms, 128, device="cuda", generator=g)
@@ -158,9 +158,27 @@ def _same(out, ref) -> bool:
     ],
 )
 def test_refresh_then_replay_is_eager_on_the_new_fold(token_key, atom_key, n_atoms):
+    _refresh_and_replay(Step(token_key, atom_key, n_atoms))
+
+
+@pytest.mark.skipif(not _h100(), reason="H100 (sm_90) path")
+@pytest.mark.parametrize("token_key", ["protenix", "esmfold2", "boltz2", "chai1", "rosettafold3"])
+def test_float32_token_refresh_leaves_no_side_stream_work(token_key):
+    """fp32: the captured step makes the pair bias on a side stream it joins before the core. A refresh runs the same build outside the step,
+    with nothing to join it: it must stay on the current stream, or its capture ends with unjoined work (and an eager one copies a table that
+    may be unfinished)."""
+    from foldjet_engine.kernels.conditioned_transition import cuda as token
+
+    step = Step(token_key, "protenix", 128, torch.float32)
+    step.write_fold(1)
+    assert _eager(step)[0].dtype is torch.float32
+    assert any(k[1][7] for k in token._PAIR_BIAS), "the fp32 token block hoisted no pair bias"
+    _refresh_and_replay(step)
+
+
+def _refresh_and_replay(step: Step) -> None:
     from foldjet_engine.capture import clear_weight_caches, refresh_static_inputs, release_static_inputs
 
-    step = Step(token_key, atom_key, n_atoms)
     try:
         step.write_fold(1)
         graph, out, tables = _capture(step)

@@ -47,7 +47,7 @@ def _run(kind: str, defs: tuple[str, ...], A: int, L: int, masked: bool):
     dd = (dob.float().view(A, L, H, D) * og.float().view(A, L, H, D)).sum(-1).permute(0, 2, 1).contiguous()
     if kind == "dqb":
         dq = torch.empty(A * L, DM, device="cuda")
-        dbc = torch.zeros(dqb_chunks(A), H, L, L, device="cuda")
+        dbc = torch.empty(dqb_chunks(A, H, L), H, L, L, device="cuda")
         _ext("attn_dqb", defs).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
         return dq, dbc.sum(0)
     if kind == "dkv":

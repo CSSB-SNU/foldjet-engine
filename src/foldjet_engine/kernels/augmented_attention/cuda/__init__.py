@@ -17,8 +17,8 @@ The kernels:
   attn_fwd.cu   O = softmax(q k^T / sqrt 48 + bias) v and the row LSE (log2 units). The bias is seeded into the score
                 accumulator and the QK wgmma accumulates onto it; q is pre-scaled by log2 e / sqrt 48 so every
                 exponential is one ex2; the running max moves only when a block exceeds it by 8 (log2 units).
-  attn_dqb.cu   dQ and dbias. The CTA's three warpgroups are three SAMPLES of one query tile; their dS tiles meet in
-                shared memory and one warpgroup issues the L2 reds, so dbias costs a third of the atomics.
+  attn_dqb.cu   dQ and dbias. The CTA's three warpgroups are three SAMPLES of one query tile; their dS are added in
+                shared memory to the tile's partial sum, which is loaded from and stored back to rows the CTA owns: no atomics.
   attn_dkv.cu   dK and dV (built with DBIAS=0 next to attn_dqb; DBIAS=1 adds dbias with per-sample L2 atomics, the
                 fallback when A is not a multiple of 3, paired with attn_dq.cu).
   attn_dq.cu    dQ alone (the fallback's partner).
@@ -54,6 +54,10 @@ _APB_KS = {"fwd": 1, "inf": 1, "dq": 1, "dkv": 1}
 # The one-warpgroup AttentionPairBias builds keep the 32-thread producer (no setmaxnreg split): with one consumer warpgroup the split takes
 # 256 threads per CTA instead of 160. H100, d_pair 128, training step: the split is 1.6-2.5 % slower at L768 and 0.2-2 % at L512 (graph, L2 flush, 4 jobs).
 _APB_RSPLIT = "RSPLIT=0"
+# Their dK / dV pass keeps one CTA per job in the head-major order (the token DiT builds walk the jobs with persistent CTAs, heads fastest):
+# the forked pair backward holds 66-124 SMs beside it, and CTAs that hold the rest for several jobs cost the training step up to 1 % at
+# 16 heads, d_pair 128, L512 / 768, although the pass alone is faster (H100, graph, L2 flush). The same bits either way.
+_APB_DKV_JOBS = ("PERSIST=0", "HFIRST=0")
 
 
 @functools.lru_cache(maxsize=None)
@@ -148,6 +152,10 @@ def _apb_training_defs(heads: int, d: int):
     )
 
 
+def _apb_dkv_defs(heads: int, d: int):
+    return (*_apb_training_defs(heads, d), "DBIAS=0", f"APB_KS={_APB_KS['dkv']}", *_APB_DKV_JOBS)
+
+
 def apb_forward(q, k, v, bias, L, heads: int = 8, d: int = 384):
     """Natural-unit packed column views; B200's saved O/LSE lifetimes on Hopper."""
     O = torch.empty_like(q, memory_format=torch.contiguous_format, dtype=torch.float32)
@@ -178,7 +186,7 @@ def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384, a
     _ext("attn_dq", defs + (f"APB_KS={_APB_KS['dq']}",)).apb_dqb(q, k, v, dob, bias, LSE, Dd, DQ, DB)
     if after_dqb is not None:
         after_dqb(DB)
-    _ext("attn_dkv", defs + ("DBIAS=0", f"APB_KS={_APB_KS['dkv']}")).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
+    _ext("attn_dkv", _apb_dkv_defs(heads, d)).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
     return DQ, DK, DV, DB
 
 
@@ -398,12 +406,23 @@ def tf32_dqb_chunks(A: int) -> int:
     return max(c for c in (1, 2, 3, 4) if A % c == 0)
 
 
-def dqb_chunks(A: int) -> int:
-    """Partial dbias buffers of ``attn_dqb``: each CTA adds its A / 3 / C sample groups to ONE buffer in order (the TMA reduce-adds
-    of two CTAs into one buffer land in schedule order: not bitwise repeatable); the C buffers are summed in order afterwards.
-    The largest divisor of A / 3 up to 4: C x 16 x (L / 64) CTAs, 4 buffers = 4 x 38 MB fp32 at L768."""
+def dqb_chunks(A: int, nh: int, L: int) -> int:
+    """Partial dbias buffers of ``attn_dqb``: a CTA walks its A / 3 / C sample groups in order and adds them to its own rows of ONE buffer
+    (bitwise repeatable); the C buffers are summed in order afterwards. C x nh x (L / 64) CTAs run one per SM, so C is the divisor of
+    A / 3 up to 4 with the fewest waves x groups on the H100's 132 SMs; on a tie one wave if there is one, else the most buffers: at 48
+    samples and 16 heads 2 / 4 / 1 / 4 at L 256 / 384 / 512 / 768. A constant SM count: the split, and so the bits, do not depend on the card."""
     groups = A // 3
-    return max(c for c in (1, 2, 3, 4) if groups % c == 0)
+
+    def cost(c):
+        waves = -(-c * nh * (L // 64) // 132)
+        return waves * (groups // c), waves > 1, -c
+
+    return min((c for c in (1, 2, 3, 4) if groups % c == 0), key=cost)
+
+
+def dqb_sum(dbc):
+    """dbias [H, L, L] from the partial sums [C, H, L, L] of ``attn_dqb``, added in order."""
+    return dbc[0] if dbc.shape[0] == 1 else dbc.sum(0)
 
 
 def backward(qs, kb, vb, dob, bb, km, lse, dd, A, L, nh=H, dh=D):
@@ -412,11 +431,10 @@ def backward(qs, kb, vb, dob, bb, km, lse, dd, A, L, nh=H, dh=D):
     dq = torch.empty(A * L, nh * dh, device=qs.device, dtype=torch.float32)
     dk, dv = torch.empty_like(dq), torch.empty_like(dq)
     ld = fwd_defs(nh, dh)
-    if A % 3 == 0:  # dbias in the dQ pass, three samples summed on chip before the L2 reds
-        chunks = dqb_chunks(A)
-        dbc = torch.zeros(chunks, nh, L, L, device=qs.device, dtype=torch.float32)
+    if A % 3 == 0:  # dbias in the dQ pass (which writes every element of dbc)
+        dbc = torch.empty(dqb_chunks(A, nh, L), nh, L, L, device=qs.device, dtype=torch.float32)
         _ext("attn_dqb", ld).attn_dqb(qs, kb, vb, dob, bb, km, lse, dd, dq, dbc)
-        db = dbc.sum(0)  # the chunks in order: bitwise repeatable
+        db = dqb_sum(dbc)
         _ext("attn_dkv", ("DBIAS=0", *ld)).attn_dkv(qs, kb, vb, dob, bb, km, lse, dd, dk, dv, db)
         return dq, dk, dv, db
     # dbias by per-sample L2 atomics in the dK / dV pass (transposed)
@@ -599,7 +617,7 @@ def prebuild(target, rows):
                 ext("attn_fwd", td)
                 ext("attn_fwd", (*td, f"APB_KS={_APB_KS['fwd']}"))
                 ext("attn_dq", (*td, f"APB_KS={_APB_KS['dq']}"))
-                ext("attn_dkv", (*td, "DBIAS=0", f"APB_KS={_APB_KS['dkv']}"))
+                ext("attn_dkv", _apb_dkv_defs(heads, d))
         # AttentionPairBias with float32 activations: the TF32 core (attn_tf32.cu) at the padded layout of each head shape (head width 48
         # / 64 stay, every other width pads to 32): the forward / inference build, and the backward build for a layout some train row has
         # (every layout has train rows)
@@ -675,6 +693,16 @@ def prebuild(target, rows):
             }
             for opts in sorted(optsets):
                 calls.append(ft.partial(build, opts))
+        # the transposed bf16 backward builds (tr_bwd90t / post_bwd90t / pre_bwd90t); a module with a third branch keeps tr_bwd90 / post_bwd90
+        for stem, kinds in (("tr_bwd90t", ("tr_bwd",)), ("post_bwd90t", ("post_bwd",)), ("pre_bwd90t", ("pre_bwd", "pre_bwd_one"))):
+            optsets = {
+                tuple(o for o in sorted(_ATOM_OPTIONS.get(r["module"], ())) if o in sm90_atom._BWD_T_OPTIONS[stem])
+                for r in rows
+                if need_row(r, [_ATOM_KINDS[k] for k in kinds])
+                and act(r) == "bf16"
+                and (stem == "pre_bwd90t" or "UP" not in _ATOM_OPTIONS.get(r["module"], ()))
+            }
+            calls += [ft.partial(sm90_atom.bwd_t_cubin, stem, opts) for opts in sorted(optsets)]
         if need(["atom_rms_rows_fwd"], "bf16"):
             calls += [ft.partial(sm90_atom.pre_t_cubin, ("RMS",)), ft.partial(sm90_atom.post_t_cubin, ("RMS",))]
         # the opt-in FP8 route (docs/fp8.md, sm90_atom.f8: bf16 inference, the options inside f8.OPTIONS): pre90_f8 / post90_f8 at each
