@@ -557,7 +557,7 @@ def kqln_bwd(dp, qkr, kq, tf32: bool, eps: float):
 # ---- post90t: the transposed (atoms = wgmma N) bf16 post kernel, one CTA per SM (post90t.cu) ----------------------------------------
 #: atom rows per consumer warpgroup post90t is built for (a CTA holds two of them)
 POST_T_NA = (16, 24, 32, 40, 48)
-_POST_T_OPTIONS = ("PARS", "NOOUT", "UP", "RMS")
+_POST_T_OPTIONS = ("PARS", "NOOUT", "UP", "RMS", "SWA")
 
 
 def _post_t_smem(na: int, up: bool) -> int:
@@ -1004,3 +1004,20 @@ def finalize(src: dict, weights, outs, device_index: int):
         f.out[i] = t.data_ptr()
         f.bf |= int(t.dtype == torch.bfloat16) << i
     kernel("finalize", False, device_index)((16, 27, 1), (256, 1, 1), f)
+
+
+# ---- the out-projection + FFN of ESMFold2's SWA block (kernels/swa_dit) on post90t (build SWA) -----------------------------------------
+def swa_pack(wo, wu, wd) -> dict:
+    """post90t's forms of the bf16 wo [128, 128], wu [512, 128] = [Wa; Wb] and wd [128, 256]."""
+    return {
+        "wo": _prep(wo, False).contiguous(),
+        "wab": _prep(torch.cat([wu[:256].view(4, 64, DS), wu[256:].view(4, 64, DS)], 1), False).contiguous(),
+        "wd": _prep(wd.reshape(DS, 4, 64).permute(1, 0, 2), False).contiguous(),
+    }
+
+
+def swa_post_fwd(q, g, o, mod, p, save: bool, eps: float):
+    """-> out [M, 128] (and att, q1, y, ffn when ``save``) of the rows q, g (the raw gate), o [M, 128] bf16; mod [nmod, 768] fp32,
+    read modulo nmod; p = :func:`swa_pack`."""
+    M = q.shape[0]
+    return _post_fwd_t(q, o, g, mod, p, save, eps, mod.shape[0], ("RMS", "SWA"), post_t_na(M))

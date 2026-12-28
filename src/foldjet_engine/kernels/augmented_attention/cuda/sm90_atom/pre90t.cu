@@ -62,21 +62,21 @@ DEVI void body(const CUtensorMap* mw, const T* __restrict__ x, const T* __restri
   auto load = [&](int b) {
     const int row0 = min(b * NA, M - NA) + wall * RP, m0 = row0 % nmod;
 #pragma unroll
-    for (int r = 0; r < RP; ++r) vx[r] = reinterpret_cast<const uint2*>(x + (size_t)row0 * 128)[32 * r + lane];
+    for (int r = 0; r < RP; ++r) vx[r] = ldg2(reinterpret_cast<const uint2*>(x + (size_t)row0 * 128) + 32 * r + lane);
 #pragma unroll
     for (int r = 0; r < RP; ++r) {
       const int mr = m0 + r >= nmod ? m0 + r - nmod : m0 + r;
       const uint2* p = reinterpret_cast<const uint2*>(mod + (size_t)mr * 768);
-      v1[r] = p[lane];
-      v2[r] = p[32 + lane];
+      v1[r] = ldg2(p + lane);
+      v2[r] = ldg2(p + 32 + lane);
     }
     if (par != 2) {
 #pragma unroll
       for (int r = 0; r < RP; ++r) {
         const int mr = m0 + r >= nmod ? m0 + r - nmod : m0 + r;
         const uint2* p = reinterpret_cast<const uint2*>(mkv + (size_t)mr * 256);
-        v3[r] = p[lane];
-        v4[r] = p[32 + lane];
+        v3[r] = ldg2(p + lane);
+        v4[r] = ldg2(p + 32 + lane);
       }
     }
   };

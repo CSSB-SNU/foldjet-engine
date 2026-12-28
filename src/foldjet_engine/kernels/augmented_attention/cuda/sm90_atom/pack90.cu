@@ -45,6 +45,7 @@ __device__ __forceinline__ float cond_val(const Pack& p, int m, int r, int c) { 
 }
 
 extern "C" __global__ __launch_bounds__(256) void pack90(const __grid_constant__ Pack p) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");       // launched as PDL: its outputs may reuse memory the previous kernel still reads
   const int job = blockIdx.y;
   const int gs = p.tf32 ? 16 : 32;
   const int hb = p.tf32 ? 32 : 64, nch = 256 / hb;

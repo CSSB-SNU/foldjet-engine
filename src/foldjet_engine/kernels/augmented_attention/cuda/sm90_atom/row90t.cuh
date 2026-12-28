@@ -21,6 +21,13 @@ template <int NA> DEVI uint32_t xo(int r, int lane, int i) {
   const int L = 32 * (lane >> 3) + 8 * (2 * (lane & 1) + i) + 2 * ((lane >> 1) & 3);
   return (L >> 6) * (NA * 128) + r * 128 + ((((L & 63) >> 3) ^ (r & 7)) << 4) + (L & 7) * 2;
 }
+// Two words of an array the previous kernel may still be writing. A plain load of a const __restrict__ array is ld.global.nc, which ptxas
+// may move ahead of griddepcontrol.wait; that is harmless only while the previous kernel does not trigger its dependents before its end.
+DEVI uint2 ldg2(const void* p) {
+  uint2 v;
+  asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+  return v;
+}
 DEVI float4 up4(uint2 v) { const float2 a = up(v.x), b = up(v.y); return make_float4(a.x, a.y, b.x, b.y); }
 template <int NA> DEVI uint2 ldx(const uint8_t* s, int r, int lane) {
   return make_uint2(*reinterpret_cast<const uint32_t*>(s + xo<NA>(r, lane, 0)), *reinterpret_cast<const uint32_t*>(s + xo<NA>(r, lane, 1)));

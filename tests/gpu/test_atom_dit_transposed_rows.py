@@ -125,10 +125,21 @@ def test_pre(opts, par, rows, samples):
     _compare(run, k90._PRE_T, [16, 32, 48, 64, "64p", *([] if kq is not None else [80]), "auto"], gold)
 
 
-@pytest.mark.parametrize("name", ["AtomDiTProtenix", "AtomDiTBoltz2", "AtomDiTRoseTTAFold3", "AtomDiTChai1", "AtomDiTOpenFold3"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AtomDiTProtenix",
+        "AtomDiTBoltz2",
+        "AtomDiTRoseTTAFold3",
+        "AtomDiTChai1",
+        "AtomDiTOpenFold3",
+        "AtomDiTESMFold2Pair",
+        "AtomDiTESMFold2",
+    ],
+)
 @pytest.mark.parametrize("samples", [1, 5])
 def test_module_graph_matches_eager(name, samples):
-    """Three blocks back to back in a captured step (the kernels overlap there): every replay equals the eager output."""
+    """Three blocks back to back in a captured step (the kernels overlap there): every replay on new inputs equals the eager output."""
     from foldjet_engine.measure import config as C
 
     cfg = C.Config(modules=(name,), backends=("cuda",), dtypes=("master",), modes=("eval",), lengths=(2048,), samples="all")
@@ -136,11 +147,12 @@ def test_module_graph_matches_eager(name, samples):
     module = C.build(case, device=torch.device("cuda"))
     inp = C.inputs(case, module, device=torch.device("cuda"))
     module.set_backend("cuda")
+    key = "single" if "single" in inp else next(iter(inp))  # the atom activations
 
     def step():
-        x = inp["single"]
+        x = inp[key]
         for _ in range(3):
-            x = module(**{**inp, "single": x})
+            x = module(**{**inp, key: x})
         return x
 
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -149,6 +161,34 @@ def test_module_graph_matches_eager(name, samples):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = step()
-        for _ in range(3):
+        first = inp[key].clone()
+        for scale in (2, 3, 1):  # new inputs: a kernel that reads ahead of its predecessor's end sees the last replay's values
+            inp[key].copy_(first * scale)
             graph.replay()
-            assert torch.equal(eager, out)
+            got = out.clone()
+            assert torch.equal(step(), got)
+
+
+@pytest.mark.parametrize(("length", "samples"), [(1024, 1), (1024, 5), (4096, 5)])
+def test_swa_inference_rows(length, samples):
+    """The out-projection + FFN of ESMFold2's SWA block: no less accurate than the slab kernels it replaces."""
+    from foldjet_engine.kernels.swa_dit import dispatch
+
+    rows = length * samples
+    w, _ = _pack()
+    wu = torch.cat([w["wa"], w["wb"]])
+    q, g, o, mod = _rn(rows, 128).to(BF), _rn(rows, 128).to(BF), _rn(rows, 128).to(BF), _rn(length, 768, scale=0.5)
+    ext = dispatch._cuda("slab", True, q.device)
+    q1, _ = ext.oproj_fwd(q, g, o, mod, w["wo"], samples, 1, length, False)
+    old = ext.ffn_fwd(q1, mod, wu, w["wd"], samples, 1, length, 1e-5, False)[0]
+    m = mod.double()[torch.arange(rows, device="cuda") % length]
+    gold1 = q.double() + m[:, 256:384] * ((g.double().sigmoid() * o.double()) @ w["wo"].double().T)
+    y = _ln(gold1, True) * (1 + m[:, 512:640]) + m[:, 384:512]
+    h = torch.nn.functional.silu(y @ w["wa"].double().T) * (y @ w["wb"].double().T)
+    gold = gold1 + m[:, 640:] * (h @ w["wd"].double().T)
+    pack = k90.swa_pack(w["wo"], wu, w["wd"])
+    base = _err(old, gold)
+    for tile in [*k90.POST_T_NA, "auto"]:
+        na = k90.post_t_na(rows) if tile == "auto" else tile
+        rms, top = _err(k90._post_fwd_t(q, o, g, mod, pack, False, 1e-5, length, ("RMS", "SWA"), na), gold)
+        assert rms <= 1.01 * base[0] and top <= 1.5 * base[1], (tile, (rms, top), base)
