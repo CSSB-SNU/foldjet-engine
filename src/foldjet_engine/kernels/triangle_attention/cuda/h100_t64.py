@@ -245,12 +245,28 @@ def core_stream():
     )
 
 
-#: the shortest pair ``core_stream`` serves (measured faster than the fp16 cores at every multiple of 64 from here to 1408; not below)
-STREAM_MINL = 256
+@functools.lru_cache(maxsize=None)
+def core_short():
+    """The inference core for pairs of 64 - 256 tokens (``triattn_short_cf_sm90.cu``, colabfold-cuda's resident-bias kernel): a block keeps the bias of one head
+    x 1 or 2 query tiles and streams K / V past it; ``triattn_short(q, k, v, sbias, scale, key_mask, bias_transposed, query_tiles)`` -> O."""
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_h100_core_short_v1",
+        sources=[str(_SRC / "triattn_short_cf_sm90.cu")],
+        extra_cuda_cflags=[*_flags()],
+        verbose=True,
+    )
+
+
+#: the shortest pair ``core_stream`` / ``core_short`` serve (measured faster than the fp16 cores at every multiple of 64 from here to 1408)
+STREAM_MINL = 64
+#: up to this length ``core_short`` serves instead of ``core_stream`` (not a batch at 192, where the 3-query-tile tasks of ``core_stream`` are faster)
+SHORT_MAXL = 256
 
 
 def stream_serves(length: int, batch: int, dh: int = 32) -> bool:
-    """Whether the d_pair-128 inference calls (no gate, no lse) at this length run on ``core_stream``.  FJE_T64_INFER other than auto: no (the core it names)."""
+    """Whether the d_pair-128 inference calls (no gate, no lse) at this length run on ``core_short`` / ``core_stream``.  FJE_T64_INFER other than auto: no
+    (the core it names)."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     auto = os.environ.get("FJE_T64_INFER", "auto") == "auto"
@@ -258,12 +274,14 @@ def stream_serves(length: int, batch: int, dh: int = 32) -> bool:
 
 
 def _stream(q, k, v, sbias, scale, want_lse, gate, want_out, key_args, bias_transposed=False):
-    """``core_stream``'s output for a ``fwd_even`` / ``fwd_odd`` call, or None when it does not serve it."""
+    """``core_short`` / ``core_stream``: the output for a ``fwd_even`` / ``fwd_odd`` call, or None when neither serves it."""
     B, N, L, _, dh = q.shape
     if want_lse or gate is not None or not want_out or N != L or q.dtype != torch.half or not stream_serves(L, B, dh):
         return None
     if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous() and sbias.is_contiguous()):
         return None
+    if L <= SHORT_MAXL and (L != 192 or B == 1):
+        return core_short().triattn_short(q, k, v, sbias, scale, key_args.get("key_mask"), bias_transposed)
     return core_stream().triattn_stream(q, k, v, sbias, scale, key_args.get("key_mask"), bias_transposed)
 
 

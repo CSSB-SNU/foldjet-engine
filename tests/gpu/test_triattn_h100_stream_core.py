@@ -108,7 +108,7 @@ def test_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
     monkeypatch.delenv("FJE_T64_INFER", raising=False)
-    assert [t64.stream_serves(L, 1) for L in (128, 192, 256, 320, 1024, 330)] == [False, False, True, True, True, False]
+    assert [t64.stream_serves(L, 1) for L in (32, 64, 192, 256, 320, 1024, 330)] == [False, True, True, True, True, True, False]
     assert not t64.stream_serves(512, 1, 16) and not t64.stream_serves(512, 65)
     monkeypatch.setenv("FJE_T64_INFER", "tail")
     assert not t64.stream_serves(512, 1)

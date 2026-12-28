@@ -131,3 +131,14 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - contributors of the upstream file's history: sokrypton <so3@mit.edu> (171 commits); `Co-authored-by` trailers: Stanislav S Moroz (s2-m), BIO-RAT,
   Alex Naka, Travis Pinney, Danial Gharaie, Zhen Cao, Sanjyot Shenoy, SanggeunParrk, Ramith Hettiarachchi, and the AI agents named in the trailers
   (Claude, ChatGPT, Gemini)
+
+## TriangleAttention inference core for short pairs, resident bias (H100, device code)
+
+- upstream: `af3/src/flash90.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- `flash90K` as `shortBias200` instantiates it (its exact, `--approx 0` branch,
+  `stepPipe` with the early stage release), its layout `RBLay`, `mmaS`; the helpers are those of the 4 x 3 core above
+- engine: `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sources/triattn_short_cf.cuh` (device body; changed parts are marked `[fje]`), glue
+  `triattn_short_cf_sm90.cu`, loader and route `h100_t64.core_short` / `stream_serves`
+- changed: 1 - 4 whole key tiles (upstream: 4, with a short last one), an item shape of 4 rows x 1 query tile besides 2 x 2, separate q / k / v buffers, bias / scale
+  operand, bf16 output, batches, dead key tiles skipped from the key mask, bias read in either orientation.  Not taken: every `--approx` branch, e4m3 operands,
+  environment switches
+- contributors: as for the 4 x 3 core (the same file)

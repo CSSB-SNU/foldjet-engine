@@ -36,7 +36,7 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 
 ### cuda (H100) / cuda:h100_sm90
 
-- **11** (2026-12-28, d1): inference: the TriangleAttention core of TriangleAttention 16 (d_pair 128, L >= 256; block 4-5 % faster at L 256-768).
+- **11** (2026-12-28, d1): inference: the TriangleAttention cores of TriangleAttention 16 (d_pair 128; block 7 % faster at L 128, 4-9 % at L 256-768).
 - **11** (2026-12-28): inference at d_pair 128: the starting-node tail + ending-node front, and the ending-node tail + pair Transition, each
   in one kernel (`kernels/pair_block`), bitwise the modules' composition. Training and inference follow the new TriangleMultiplication,
   TriangleAttention, Transition and OuterProductMean kernels.
