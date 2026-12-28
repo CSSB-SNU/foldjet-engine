@@ -68,3 +68,14 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - engine: `src/foldjet_engine/kernels/transition/cuda/wide/kernels/transition_fwd_d64_res.cu` (forward) -- written from the engine's own D = 64
   kernel; no upstream device code is used
 - contributors of the upstream file's history: sokrypton (20 commits); `Co-authored-by` trailers: the AI agents named there (Claude)
+
+## atom DiT row kernels with the atoms as the wgmma N (idea only, no code copied)
+
+- upstream: `af3/src/atomffn90t.cuh` (the transposed atom FFN: weights as the A operand, atoms as N, gate / value products behind the previous
+  squeeze) and `af3/src/atomffn90ln.cuh` (`atomQkv90LnK`: one warpgroup per projection, the weights resident in a persistent CTA)
+  @ 147b299c2480468cd6f58784368d408c1cdc2853
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/sm90_atom/{post90t,pre90t}.cu`, `row90t.cuh`, `wg90t.cuh` -- written for this
+  engine's weight packs, model options (UP / NOOUT / PARS / RMS / KQLN), saved tensors and bf16 roundings; no upstream device code is used
+- contributors of the upstream files' history: sokrypton <so3@mit.edu> (17 + 31 commits), bio-rat <etudeofmemories8698@gmail.com> (2);
+  `Co-authored-by` trailers: BIO-RAT, Stanislav S Moroz (s2-m), Zhen Cao, Danial Gharaie, and the AI agents named in the trailers (Claude,
+  ChatGPT, Gemini)
