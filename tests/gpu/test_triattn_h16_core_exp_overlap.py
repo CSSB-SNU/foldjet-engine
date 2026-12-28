@@ -48,7 +48,9 @@ def test_same_bits_as_without_the_overlap(B: int, N: int, L: int, H: int, dh: in
         b = ref(q, k, v, bias, scale, True, gate, True, bias_transposed=flip, **kw)
         for i in (0, 1, 3):
             assert torch.equal(a[i], b[i]), (i, flip)
-    if spread > 1:  # logits in the hundreds: the fp16 score sum itself is past the bound (0.97 %, with or without the overlap: the same bits)
+    if (
+        spread > 1
+    ):  # logits in the hundreds: the fp16 score sum itself is past the bound (0.97 %, with or without the overlap: the same bits)
         return
     for n in (0, N - 1):
         qq, kk, vv = (t[B - 1, n].double().permute(1, 0, 2) for t in (q, k, v))
