@@ -93,11 +93,13 @@ dropout scale; backward gate_bwd -> bwd_kv -> bwd_q -> head_bwd -> wgrad.
   fragment initialises the score accumulator (no per-logit bias add), `S += Q K^T` is an RS wgmma with Q in registers for the task,
   and `[O | l] += P [V | 1]` is one m64n40 RS wgmma per 16 keys (row sums on the tensor core from the same bf16 P). The softmax
   offset is the row's running maximum, raised lazily (only when a tile exceeds it by more than `TA_TAU = 8` log2 units; o and l are
-  then rescaled), so `p <= 2^8` for any logit spread. From L >= `TA_SPEC_MINS` = 512 (`TA_SPEC 1`) the offset is speculative: no
-  maximum after a row's first finite tile, the tile's row-sum increment (from the tensor core) decides a raise (`TA_TS`), and a tile
-  past `TA_TOVF` goes on a fix list that a second, exact launch recomputes. Descriptors are built once per CTA and moved by one add
-  (`TA_DOFF`, `desc_off`). Sub-steps run in FlashAttention-3 order (QK^T of sub-step y + 1 issued before
-  the exponentials of y), nothing in flight at a loop back edge.
+  then rescaled), so `p <= 2^8` for any logit spread. From L >= `TA_SPEC_MINS` = 512 (`TA_SPEC 1`) the offset is speculative: the
+  maximum of the row's first tile with a finite logit, never raised. A task that ends with a row sum above 2^110 goes on a list, and the
+  CTA that ran it recomputes it with the exact offset before it exits (one launch; the choice depends on the data only). Below that
+  length the offset is exact, and the next task's first QK^T is issued ahead of the current task's last PV with the epilogue under both.
+  Descriptors are built once per CTA and moved by one add (`desc_off`). A sub-step issues its QK^T and the PV of the previous sub-step
+  together and runs its exponentials next, nothing in flight at a loop back edge. Why the fp16 inference core is 12-16 % faster: it
+  accumulates the logits in fp16 pairs (no bias unpack, half the FMA / exponential instructions, no fp32 -> bf16 pack), which training does not allow.
 - **Core forward, fp16 inference** (`triattn_h16_sm90.cu`). Same schedule; the score GEMM accumulates in fp16 pairs, the bias
   fragment is the accumulator's initial value, `x = s scale log2e - m` (HFMA2) and `p = 2^x` (`ex2.f16x2`) run on pairs, p is
   directly the A fragment of the PV GEMM (fp32 accumulation). The row maximum is taken only when needed (`TA_SPEC 2`: a row
