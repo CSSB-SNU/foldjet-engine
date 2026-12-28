@@ -79,3 +79,9 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - contributors of the upstream files' history: sokrypton <so3@mit.edu> (17 + 31 commits), bio-rat <etudeofmemories8698@gmail.com> (2);
   `Co-authored-by` trailers: BIO-RAT, Stanislav S Moroz (s2-m), Zhen Cao, Danial Gharaie, and the AI agents named in the trailers (Claude,
   ChatGPT, Gemini)
+
+## token DiT attention backward, dQ + dbias (ideas only, no code copied)
+
+- upstream: `dev/opus/TECHNIQUES.md` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- persistent CTAs fed by a producer ring that never drains,
+  staging a product in shared memory and storing it by TMA in whole rows, phase pricing before optimising, the one-wave tile choice on 132 SMs
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_dqb.cu`, `dqb_chunks` in `augmented_attention/cuda/__init__.py`
