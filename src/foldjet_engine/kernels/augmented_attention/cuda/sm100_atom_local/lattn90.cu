@@ -124,6 +124,9 @@ extern "C" __global__ __launch_bounds__(128) void h_attn_fwd(const bf16* __restr
                                                               const float* __restrict__ bias, bf16* __restrict__ out, float* __restrict__ lse,
                                                               int N, int A, int spc, int G) {
   pdl_wait();
+#ifdef ATOM_HOPPER
+  pdl_trigger();
+#endif
   extern __shared__ __align__(16) uint8_t sm[];
   float* sb = reinterpret_cast<float*>(sm);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -487,6 +490,9 @@ extern "C" __global__ __launch_bounds__(256) void h_pair_bias(const void* __rest
                                                                const uint8_t* __restrict__ mask, float* __restrict__ out, int N, int rows, float eps,
                                                                int zbf16) {
   pdl_wait();
+#ifdef ATOM_HOPPER
+  if (zbf16) pdl_trigger();                                // bf16 blocks only: the fp32 cells got slower with it
+#endif
   const int nwin = N / 32;
   for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x) {
     float x[16];

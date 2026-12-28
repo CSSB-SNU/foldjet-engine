@@ -7,7 +7,8 @@
 //     xh = x rr,  dxh = dn w,  m = mean_head(dxh xh),  dx = rr (dxh - xh m)   (x: the raw bf16 projection in qkvg, rr: the saved 1 / rms)
 // in the same fp32 arithmetic, rounded once to bf16 on the store. Only the order of the head sum and of the column sums differs.
 // Column sums (d bias of to_query, d weight of norm_query / norm_key) leave as partial rows of `prpb` token rows, one per block of the
-// other row kernels (allp [M / prpb, 7 D]: column block 4 = dbq, 5 = dwq, 6 = dwk).
+// other row kernels (allp [M / prpb, 7 D]: column block 4 = dbq, 5 = dwq, 6 = dwk). Which of the rows of a 16-row group a partial row
+// holds does not matter (the partial rows are only ever summed), so a caller may give the lane quads any row order `rq` inside the group.
 //
 //   -DQKB=1   q / k as they are (no QK-norm), -DQKB=2   the per-head RMS norm with weights; QKB=0 (default): nothing changes
 #pragma once
@@ -32,21 +33,29 @@ __device__ __forceinline__ float qkb_quad(float v) {
   return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
-// A thread's own elements of the raw q (t = 0) / k (t = 1) projection and the two rows' 1 / rms, loaded before the key loop: at the end of
-// the tile the load's latency would stand alone (~40 waves of CTAs per step, 1 - 2 us each).
+// A thread's own elements of the raw q (t = 0) / k (t = 1) projection and the two rows' 1 / rms. rq: the quad's row (0 .. 7) in its warp's 16.
 template <int DH_>
 struct QkbRows { uint32_t x[2][DH_ / 8]; float rr[2]; };
 template <int DH_, int D_>
-__device__ __forceinline__ void qkb_load(QkbRows<DH_>& o, int t, size_t tile0, int head, int warp, int lane, const QkbArgs& q) {
+__device__ __forceinline__ void qkb_load_rr(float (&rr)[2], int t, size_t tile0, int head, int warp, int rq, const QkbArgs& q) {
+  if (QKB != 2) return;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) rr[h] = q.rqk[(tile0 + warp * 16 + rq + 8 * h) * 2 * (D_ / DH_) + t * (D_ / DH_) + head];
+}
+template <int DH_, int D_>
+__device__ __forceinline__ void qkb_load_x(QkbRows<DH_>& o, int t, size_t tile0, int head, int warp, int lane, int rq, const QkbArgs& q) {
   if (QKB != 2) return;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    const size_t row = tile0 + warp * 16 + (lane >> 2) + 8 * h;
-    const __nv_bfloat16* p = q.qkvg + row * 4 * D_ + t * D_ + head * DH_ + 2 * (lane & 3);
+    const __nv_bfloat16* p = q.qkvg + (tile0 + warp * 16 + rq + 8 * h) * 4 * D_ + t * D_ + head * DH_ + 2 * (lane & 3);
 #pragma unroll
     for (int j = 0; j < DH_ / 8; ++j) o.x[h][j] = *reinterpret_cast<const uint32_t*>(p + j * 8);
-    o.rr[h] = q.rqk[row * 2 * (D_ / DH_) + t * (D_ / DH_) + head];
   }
+}
+template <int DH_, int D_>
+__device__ __forceinline__ void qkb_load(QkbRows<DH_>& o, int t, size_t tile0, int head, int warp, int lane, int rq, const QkbArgs& q) {
+  qkb_load_x<DH_, D_>(o, t, tile0, head, warp, lane, rq, q);
+  qkb_load_rr<DH_, D_>(o.rr, t, tile0, head, warp, rq, q);
 }
 
 // One row of a head as bf16: thread c of the lane quad holds the column pairs 8 j + 2 c. They change hands so that it stores the 4 columns
@@ -64,9 +73,10 @@ __device__ __forceinline__ void qkb_put_row(__nv_bfloat16* p, const uint32_t (&b
 }
 
 // One tensor (t = 0: dQ, 1: dK) of a warpgroup's 64-row tile. d: the m64n<DH>k16 accumulator layout, element 4 j + 2 h (+ 1) = row
-// tile0 + warp * 16 + (lane >> 2) + 8 h, column 8 j + 2 (lane & 3) (+ 1); `scale` as the fp32 store multiplied it.
-template <int DH_, int D_>
-__device__ __forceinline__ void qkb_store(const float* d, const QkbRows<DH_>& in, float scale, int t, size_t tile0, int head, int warp, int lane, const QkbArgs& q) {
+// tile0 + warp * 16 + rq + 8 h, column 8 j + 2 (lane & 3) (+ 1); `scale` as the fp32 store multiplied it. put(h, out) stores a row's
+// bf16 pairs; the partial sums go to global memory here.
+template <int DH_, int D_, class Put>
+__device__ __forceinline__ void qkb_finish(const float* d, const QkbRows<DH_>& in, float scale, int t, size_t tile0, int head, int warp, int lane, const QkbArgs& q, Put put) {
   constexpr int NJ = DH_ / 8;
   const int cb = 2 * (lane & 3), qcol = head * DH_;
   float sb[2 * NJ], sw[2 * NJ], w[2 * NJ];
@@ -80,7 +90,6 @@ __device__ __forceinline__ void qkb_store(const float* d, const QkbRows<DH_>& in
     }
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    const size_t row = tile0 + warp * 16 + (lane >> 2) + 8 * h;
     uint32_t out[NJ];
     float dx[2 * NJ];
 #pragma unroll
@@ -109,8 +118,9 @@ __device__ __forceinline__ void qkb_store(const float* d, const QkbRows<DH_>& in
       out[j] = *reinterpret_cast<const uint32_t*>(&b);
       if (t == 0) { sb[2 * j] += __low2float(b); sb[2 * j + 1] += __high2float(b); }
     }
-    qkb_put_row<DH_>(q.dqkvg + row * 4 * D_ + t * D_ + qcol, out, lane);
+    put(h, out);
   }
+  if (t == 1 && QKB != 2) return;   // dK without a norm: no column sum
   // the thread holds the sum of its two rows; prpb / 2 lane quads meet per partial row
   int s = 0;
   for (; (2 << s) < q.prpb; ++s) {
@@ -130,9 +140,17 @@ __device__ __forceinline__ void qkb_store(const float* d, const QkbRows<DH_>& in
   }
 }
 
+// qkb_finish with the rows stored by st.global
+template <int DH_, int D_>
+__device__ __forceinline__ void qkb_store(const float* d, const QkbRows<DH_>& in, float scale, int t, size_t tile0, int head, int warp, int lane, int rq, const QkbArgs& q) {
+  qkb_finish<DH_, D_>(d, in, scale, t, tile0, head, warp, lane, q, [&](int h, const uint32_t (&out)[DH_ / 8]) {
+    qkb_put_row<DH_>(q.dqkvg + (tile0 + warp * 16 + rq + 8 * h) * 4 * D_ + t * D_ + head * DH_, out, lane);
+  });
+}
+
 // dV: rounded into column block 2 of dqkvg (the pass-through of qknorm_bwd_k)
 template <int DH_, int D_>
-__device__ __forceinline__ void qkb_store_v(const float* d, size_t tile0, int head, int warp, int lane, const QkbArgs& q) {
+__device__ __forceinline__ void qkb_store_v(const float* d, size_t tile0, int head, int warp, int lane, int rq, const QkbArgs& q) {
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     uint32_t out[DH_ / 8];
@@ -141,10 +159,9 @@ __device__ __forceinline__ void qkb_store_v(const float* d, size_t tile0, int he
       const __nv_bfloat162 b = __floats2bfloat162_rn(d[4 * j + 2 * h], d[4 * j + 2 * h + 1]);
       out[j] = *reinterpret_cast<const uint32_t*>(&b);
     }
-    qkb_put_row<DH_>(q.dqkvg + (tile0 + warp * 16 + (lane >> 2) + 8 * h) * 4 * D_ + 2 * D_ + head * DH_, out, lane);
+    qkb_put_row<DH_>(q.dqkvg + (tile0 + warp * 16 + rq + 8 * h) * 4 * D_ + 2 * D_ + head * DH_, out, lane);
   }
 }
 #else
 #define QKB_PARAM
 #endif
-

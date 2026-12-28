@@ -45,7 +45,7 @@ NS = {64: (4, 2), 256: (4, 2), 384: (4, 2), 512: (4, 2), 768: (2,)}
 ROWS = 128
 
 _SOURCES = {
-    64: ("d64_fwd.cu", "d64_fwd_small_f2.cu", "d64_fwd_small_f3.cu", "d64_bwd.cu"),
+    64: ("d64_fwd.cu", "d64_fwd_small_f2.cu", "d64_fwd_small_f3.cu", "d64_fwd_res.cu", "d64_bwd.cu"),
     256: ("d256_fwd.cu", "gate.cu", "dxln.cu"),
     384: ("lnsg.cu", "squeeze.cu", "gate.cu", "gate_noh.cu"),
     512: ("lnsg.cu", "squeeze.cu", "gate.cu", "gate_noh.cu"),
@@ -119,7 +119,7 @@ def _ext(
     ensure_cuda_home()
     # This change lives in an included header. Give the corrected D64 kernel
     # its own cache identity instead of accepting a prebuilt pre-barrier binary.
-    revision = "_input_barrier_v1_small3_frag2_pf" if width == 64 else ""
+    revision = "_input_barrier_v1_small3_frag2_pf_res" if width == 64 else ""
     if n != 4:
         revision += f"_n{n}"
     if width == 64 and d64_repl != 16:
@@ -368,6 +368,11 @@ def _mm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.mm(a, b).float()
 
 
+#: D = 64 forward, inference and training: the kernel with the weights resident in shared memory (``wide/d64_fwd_res.cu``: one CTA per SM, 64-row
+#: tiles). False = the kernels that stream the weights once per tile (``d64_fwd_small_f2 / f3`` in inference, ``d64_fwd`` with the saves; A/B).
+D64_RESIDENT = True
+
+
 def _d64_variant(rows: int, sms: int = 132) -> int:
     """D = 64 inference build for ``rows`` (a multiple of 64): 13 / 12 = the 64-row tile with LayerNorm in the wgmma A-fragment layout (xn
     stays in registers) at 3 / 2 CTAs per SM -- the fastest builds at every measured row count (n = 2 and 4); 0 = the 128-row tile.  3 / SM
@@ -426,6 +431,9 @@ def _fwd_launch(
         f32 = dict(dtype=torch.float32, device=x.device)
         return out, x.new_empty((1, 1)), torch.empty((1,), **f32), torch.empty((1,), **f32), x.new_empty((1, 1))
     ext = _ext_for(x, n=n)
+    if x.shape[-1] == 64 and D64_RESIDENT and x.shape[0] % 64 == 0:
+        res = ext.fwd_res(x, gamma, beta, wa, wb, wst if wst is not None else transposed_contiguous(ws), float(eps), bool(save))
+        return (*res, x.new_empty((1, 1)))
     variant = _d64_variant(x.shape[0], num_sms(x.device)) if x.shape[-1] == 64 and not save else 0
     if variant:
         # 64-row tiles: one consumer warpgroup per CTA (2 or 3 CTAs per SM), more tiles in flight than the 128-row build

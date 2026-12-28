@@ -11,6 +11,7 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include "sm90_ptx.cuh"
+#include "pwa_ln_rows.cuh"
 
 namespace {
 constexpr int H = 8, C = 32, D = 64, HC = H * C;
@@ -97,9 +98,10 @@ template <int NST> struct SMG {
   static constexpr int BYTES = SEND * 2 + NBAR * 8 + 1024;
 };
 
-template <int NST>
+template <int NST, bool LNY>
 __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, int ntile,
-    const __nv_bfloat16* __restrict__ Yg,        // y   [S*N][D]        (read as RS fragments)
+    const __nv_bfloat16* __restrict__ Yg,        // y   [S*N][D]        (read as RS fragments); LNY: msa itself, normalised in the fragments (pwa_ln_rows.cuh)
+    const LnRows ln,
     const __nv_bfloat16* __restrict__ DMASK,     // drop_msa keep-mask [N][D] (0/1, shared over s) or nullptr
     float dscale,                                // 1 / (1 - p)
     const __grid_constant__ CUtensorMap otmap,   // o   [H*N][S*C]      box (64 (s,c), 64 i)
@@ -192,6 +194,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_gateout_kernel(int N, int S, i
     if (t >= ntile) break;
     const int sp = tile_sp(t, c), i0 = tile_i0(t, c), s0 = sp * BS;
     const int i0c = i0;
+    if (LNY) { ln_rows_frag(yf[0], ln, cq); ln_rows_frag(yf[1], ln, cq); }   // the rows load_y prefetched
 #pragma unroll
     for (int q = 0; q < 32; ++q) { out0[q] = 0.f; out1[q] = 0.f; }
     for (int h = 0; h < H; ++h, ++gs) {
@@ -344,21 +347,30 @@ CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // na
 }
 }  // namespace
 
-template <int NST>
-void launch_gateout(int N, int S, int ntile, int grid, const __nv_bfloat16* ymap, const __nv_bfloat16* dmask, float dscale, const CUtensorMap& otmap, const CUtensorMap& rmap,
+template <int NST, bool LNY>
+void launch_gateout_t(int N, int S, int ntile, int grid, const __nv_bfloat16* ymap, const LnRows& ln, const __nv_bfloat16* dmask, float dscale, const CUtensorMap& otmap, const CUtensorMap& rmap,
                     const CUtensorMap& gmap, const CUtensorMap& omap_w, const CUtensorMap& outmap) {
   constexpr int BYTES = SMG<NST>::BYTES;
   static bool attr = false;
   if (!attr) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(pwa_gateout_kernel<NST>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(pwa_gateout_kernel<NST, LNY>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
     attr = true;
   }
-  pwa_gateout_kernel<NST><<<grid, THREADS, BYTES, at::cuda::getCurrentCUDAStream()>>>(N, S, ntile, ymap, dmask, dscale, otmap, rmap, gmap, omap_w, outmap);
+  pwa_gateout_kernel<NST, LNY><<<grid, THREADS, BYTES, at::cuda::getCurrentCUDAStream()>>>(N, S, ntile, ymap, ln, dmask, dscale, otmap, rmap, gmap, omap_w, outmap);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <int NST, class... A>
+void launch_gateout(int N, int S, int ntile, int grid, const __nv_bfloat16* ymap, const LnRows& ln, const A&... a) {
+  if constexpr (NST == 4) {
+    if (ln.w != nullptr) return launch_gateout_t<NST, true>(N, S, ntile, grid, ymap, ln, a...);
+  }
+  TORCH_CHECK(ln.w == nullptr, "lnw / lnb are built for nst 4");
+  launch_gateout_t<NST, false>(N, S, ntile, grid, ymap, ln, a...);
+}
+
 torch::Tensor pwa_gate64(torch::Tensor o_hm, torch::Tensor y, torch::Tensor wgw, torch::Tensor wow, torch::Tensor msa, int64_t blocks_per_sm, int64_t nst,
-                          c10::optional<torch::Tensor> dmask, double dscale) {
+                          c10::optional<torch::Tensor> dmask, double dscale, c10::optional<torch::Tensor> lnw, c10::optional<torch::Tensor> lnb, double eps) {
   TORCH_CHECK(o_hm.is_cuda() && o_hm.scalar_type() == torch::kBFloat16 && o_hm.is_contiguous() && o_hm.dim() == 3 && o_hm.size(0) == H, "o: [H, N, S*C] bf16");
   const int N = (int)o_hm.size(1);
   TORCH_CHECK(o_hm.size(2) % C == 0, "o: [H, N, S*C]");
@@ -371,6 +383,7 @@ torch::Tensor pwa_gate64(torch::Tensor o_hm, torch::Tensor y, torch::Tensor wgw,
   auto out = torch::empty({S, N, D}, y.options());
   CUtensorMap otmap = map2d(o_hm.data_ptr(), (long)H * N, (long)S * C, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "o");
   const __nv_bfloat16* ymap = reinterpret_cast<const __nv_bfloat16*>(y.data_ptr<at::BFloat16>());
+  const LnRows ln = ln_rows_args(lnw, lnb, eps);                  // given: `y` is msa itself and the kernel normalises it
   CUtensorMap rmap = map2d(msa.data_ptr(), (long)S * N, D, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "msa");
   CUtensorMap gmap = map2d(wgw.data_ptr(), HC, D, 64, 32, CU_TENSOR_MAP_SWIZZLE_128B, "wg");
   CUtensorMap omap_w = map2d(wow.data_ptr(), D, HC, 32, 64, CU_TENSOR_MAP_SWIZZLE_64B, "wo");
@@ -387,10 +400,10 @@ torch::Tensor pwa_gate64(torch::Tensor o_hm, torch::Tensor y, torch::Tensor wgw,
   }
   const float dsc = (float)dscale;
   switch (nst) {
-    case 3: launch_gateout<3>(N, S, ntile, grid, ymap, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
-    case 4: launch_gateout<4>(N, S, ntile, grid, ymap, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
-    case 6: launch_gateout<6>(N, S, ntile, grid, ymap, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
-    case 8: launch_gateout<8>(N, S, ntile, grid, ymap, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
+    case 3: launch_gateout<3>(N, S, ntile, grid, ymap, ln, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
+    case 4: launch_gateout<4>(N, S, ntile, grid, ymap, ln, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
+    case 6: launch_gateout<6>(N, S, ntile, grid, ymap, ln, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
+    case 8: launch_gateout<8>(N, S, ntile, grid, ymap, ln, dmp, dsc, otmap, rmap, gmap, omap_w, outmap); break;
     default: TORCH_CHECK(false, "nst must be 3, 4, 6 or 8");
   }
   return out;
@@ -398,5 +411,5 @@ torch::Tensor pwa_gate64(torch::Tensor o_hm, torch::Tensor y, torch::Tensor wgw,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("pwa_gate64", &pwa_gate64, "PWA gate / out pass over a head-major o (the cuBLAS contraction): native 64-row tiles, every N % 64 == 0", py::arg("o"), py::arg("y"), py::arg("wg"), py::arg("wo"), py::arg("msa"),
-          py::arg("blocks_per_sm") = 1, py::arg("nst") = 4, py::arg("dmask") = py::none(), py::arg("dscale") = 1.0);
+          py::arg("blocks_per_sm") = 1, py::arg("nst") = 4, py::arg("dmask") = py::none(), py::arg("dscale") = 1.0, py::arg("lnw") = py::none(), py::arg("lnb") = py::none(), py::arg("eps") = 1e-5);
 }

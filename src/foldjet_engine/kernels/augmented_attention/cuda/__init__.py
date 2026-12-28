@@ -17,8 +17,8 @@ The kernels:
   attn_fwd.cu   O = softmax(q k^T / sqrt 48 + bias) v and the row LSE (log2 units). The bias is seeded into the score
                 accumulator and the QK wgmma accumulates onto it; q is pre-scaled by log2 e / sqrt 48 so every
                 exponential is one ex2; the running max moves only when a block exceeds it by 8 (log2 units).
-  attn_dqb.cu   dQ and dbias. The CTA's three warpgroups are three SAMPLES of one query tile; their dS tiles meet in
-                shared memory and one warpgroup issues the L2 reds, so dbias costs a third of the atomics.
+  attn_dqb.cu   dQ and dbias. The CTA's three warpgroups are three SAMPLES of one query tile; their dS are added in
+                shared memory to the tile's partial sum, which is loaded from and stored back to rows the CTA owns: no atomics.
   attn_dkv.cu   dK and dV (built with DBIAS=0 next to attn_dqb; DBIAS=1 adds dbias with per-sample L2 atomics, the
                 fallback when A is not a multiple of 3, paired with attn_dq.cu).
   attn_dq.cu    dQ alone (the fallback's partner).
@@ -51,6 +51,9 @@ H, D = 16, 48
 # AttentionPairBias (B = 1): key splits per 64 query rows -- APB_KS warpgroups, each walking every APB_KS-th key block, merged in
 # shared memory. Measured on H100 (L768, 8 x 48): 2 splits take 1-2 us off each core (about 0.5 % of the step); the default stays 1.
 _APB_KS = {"fwd": 1, "inf": 1, "dq": 1, "dkv": 1}
+# The one-warpgroup AttentionPairBias builds keep the 32-thread producer (no setmaxnreg split): with one consumer warpgroup the split takes
+# 256 threads per CTA instead of 160. H100, d_pair 128, training step: the split is 1.6-2.5 % slower at L768 and 0.2-2 % at L512 (graph, L2 flush, 4 jobs).
+_APB_RSPLIT = "RSPLIT=0"
 
 
 @functools.lru_cache(maxsize=None)
@@ -110,6 +113,7 @@ class ApbInferenceCore:
                     f"ROW_WIDTH={width(heads, d)}",
                     "NWG=1",
                     f"APB_KS={_APB_KS['inf']}",
+                    _APB_RSPLIT,
                 ),
             )
 
@@ -139,6 +143,7 @@ def _apb_training_defs(heads: int, d: int):
         f"ROW_WIDTH={width(heads, d)}",
         "NWG=1",
         "APB_NATURAL=1",
+        _APB_RSPLIT,
         f"RSQDV={real**-0.5!r}f",
     )
 
@@ -164,13 +169,15 @@ def apb_forward_gated(qkvg, bias, L, heads: int = 8, d: int = 384):
     return O, og, LSE
 
 
-def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384):
-    """dQB and dKV own their complete rows: no cross-CTA attention atomics."""
+def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384, after_dqb=None):
+    """dQB and dKV own their complete rows: no cross-CTA attention atomics. ``after_dqb(DB)``: launched between the two (dbias is complete)."""
     opts = dict(memory_format=torch.contiguous_format, dtype=torch.float32)
     DQ, DK, DV = (torch.empty_like(q, **opts) for _ in range(3))
     DB = torch.empty(heads, L, L, device=q.device, dtype=torch.float32)
     defs = _apb_training_defs(heads, d)
     _ext("attn_dq", defs + (f"APB_KS={_APB_KS['dq']}",)).apb_dqb(q, k, v, dob, bias, LSE, Dd, DQ, DB)
+    if after_dqb is not None:
+        after_dqb(DB)
     _ext("attn_dkv", defs + ("DBIAS=0", f"APB_KS={_APB_KS['dkv']}")).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
     return DQ, DK, DV, DB
 
@@ -226,7 +233,7 @@ def forward(qs, kb, vb, bb, km, A, L, qkvg=None, nh=H, dh=D):
     ``qkvg`` (the block's [A L, 3072] q|k|v|g GEMM output) og = sigmoid(g) O in bf16 instead of O -- all the token DiT
     block keeps (its backward takes D = rowsum(dO O) = rowsum(d og * og))."""
     lse = torch.empty(A, nh, L, device=qs.device, dtype=torch.float32)
-    ext = _ext("attn_fwd", fwd_defs(nh, dh))
+    ext = _ext("attn_fwd", fwd_defs(nh, dh) + (TILE64_DEFS if _tile64_train(A, dh) else ()))
     if qkvg is not None:
         og = torch.empty(A * L, nh * dh, device=qs.device, dtype=torch.bfloat16)
         ext.attn_fwd_og(qs, kb, vb, bb, km, qkvg, og, lse)
@@ -250,6 +257,22 @@ def odd_length(L: int) -> bool:
 #: Build defines of the native-64 inference forward (``attn_tf32_t64kv.cu``): four one-warpgroup CTAs per SM, one stage each (measured: wave
 #: and latency hiding at 5 samples)
 T64KV_DEFS: tuple[str, ...] = ("BLKSM=4", "STAGES=1")
+
+
+#: Build defines of the forward with ONE 64-query-row warpgroup per CTA and four CTAs an SM (two ring stages, one producer warp): the same math and
+#: bits as the 128-row default (two CTAs an SM), finer CTA turnover and more registers per consumer than the default leaves at 64-wide heads. It
+#: reads K / V twice as often, which costs what it saves at the long lengths and large sample counts (``_tile64`` / ``_tile64_train``).
+TILE64_DEFS: tuple[str, ...] = ("NWG=1", "BLKSM=4", "STAGES=2", "RSPLIT=0")
+
+
+def _tile64(L: int, S: int, dh: int) -> bool:
+    """The inference core takes the ``TILE64_DEFS`` build at L tokens x S samples: where the module cell (graph replay, flushed L2) is faster."""
+    return L % 128 == 0 and L <= 256 and (dh == D or S == 1)
+
+
+def _tile64_train(A: int, dh: int) -> bool:
+    """The training forward takes the ``TILE64_DEFS`` build: one sample, or a head width other than 48 (the 128-row build spills at 64)."""
+    return dh != D or A == 1
 
 
 def inference_core_supported(dtype: torch.dtype, L: int, d: int, h: int, device_index: int) -> bool:
@@ -279,6 +302,9 @@ def gated_inference(qkvg, bias_all, block, S, nh=H, dh=D, groups=1, kmask=None):
     ``kmask`` the bool key mask [1, L] (or [groups, L]) or None (``kernels._key_len``): the key blocks past its last attended key are skipped
     (the same bits)."""
     L = bias_all.shape[-1]
+    if _tile64(L, int(S), dh):
+        _ext("attn_fwd", fwd_defs(nh, dh) + TILE64_DEFS).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
+        return
     # 128-row query tiles, the half-empty last one not stored (``attn_fwd_rq.cu``); at L 192 two of them lose to three 64-row ones
     if odd_length(L) and L >= 320:
         _ext("attn_fwd_rq", fwd_defs(nh, dh) + ("RAGGED_Q=1",)).attn_inf(
@@ -378,12 +404,23 @@ def tf32_dqb_chunks(A: int) -> int:
     return max(c for c in (1, 2, 3, 4) if A % c == 0)
 
 
-def dqb_chunks(A: int) -> int:
-    """Partial dbias buffers of ``attn_dqb``: each CTA adds its A / 3 / C sample groups to ONE buffer in order (the TMA reduce-adds
-    of two CTAs into one buffer land in schedule order: not bitwise repeatable); the C buffers are summed in order afterwards.
-    The largest divisor of A / 3 up to 4: C x 16 x (L / 64) CTAs, 4 buffers = 4 x 38 MB fp32 at L768."""
+def dqb_chunks(A: int, nh: int, L: int) -> int:
+    """Partial dbias buffers of ``attn_dqb``: a CTA walks its A / 3 / C sample groups in order and adds them to its own rows of ONE buffer
+    (bitwise repeatable); the C buffers are summed in order afterwards. C x nh x (L / 64) CTAs run one per SM, so C is the divisor of
+    A / 3 up to 4 with the fewest waves x groups on the H100's 132 SMs; on a tie one wave if there is one, else the most buffers: at 48
+    samples and 16 heads 2 / 4 / 1 / 4 at L 256 / 384 / 512 / 768. A constant SM count: the split, and so the bits, do not depend on the card."""
     groups = A // 3
-    return max(c for c in (1, 2, 3, 4) if groups % c == 0)
+
+    def cost(c):
+        waves = -(-c * nh * (L // 64) // 132)
+        return waves * (groups // c), waves > 1, -c
+
+    return min((c for c in (1, 2, 3, 4) if groups % c == 0), key=cost)
+
+
+def dqb_sum(dbc):
+    """dbias [H, L, L] from the partial sums [C, H, L, L] of ``attn_dqb``, added in order."""
+    return dbc[0] if dbc.shape[0] == 1 else dbc.sum(0)
 
 
 def backward(qs, kb, vb, dob, bb, km, lse, dd, A, L, nh=H, dh=D):
@@ -392,11 +429,10 @@ def backward(qs, kb, vb, dob, bb, km, lse, dd, A, L, nh=H, dh=D):
     dq = torch.empty(A * L, nh * dh, device=qs.device, dtype=torch.float32)
     dk, dv = torch.empty_like(dq), torch.empty_like(dq)
     ld = fwd_defs(nh, dh)
-    if A % 3 == 0:  # dbias in the dQ pass, three samples summed on chip before the L2 reds
-        chunks = dqb_chunks(A)
-        dbc = torch.zeros(chunks, nh, L, L, device=qs.device, dtype=torch.float32)
+    if A % 3 == 0:  # dbias in the dQ pass (which writes every element of dbc)
+        dbc = torch.empty(dqb_chunks(A, nh, L), nh, L, L, device=qs.device, dtype=torch.float32)
         _ext("attn_dqb", ld).attn_dqb(qs, kb, vb, dob, bb, km, lse, dd, dq, dbc)
-        db = dbc.sum(0)  # the chunks in order: bitwise repeatable
+        db = dqb_sum(dbc)
         _ext("attn_dkv", ("DBIAS=0", *ld)).attn_dkv(qs, kb, vb, dob, bb, km, lse, dd, dk, dv, db)
         return dq, dk, dv, db
     # dbias by per-sample L2 atomics in the dK / dV pass (transposed)
@@ -542,6 +578,7 @@ def prebuild(target, rows):
         for nh, dh in layouts(_ATTN_BF16_FWD, "bf16"):
             fd = fwd_defs(nh, dh)
             ext("attn_fwd", fd)
+            ext("attn_fwd", (*fd, *TILE64_DEFS))  # ``_tile64`` / ``_tile64_train``
             ext("attn_fwd", (*fd, "FWD_BF16=1"))
             ext("attn_fwd", (*fd, *ODD_FWD_DEFS))  # the odd multiples of 64: 64-row query tiles
             ext("attn_fwd_rq", (*fd, "RAGGED_Q=1"))  # the odd multiples of 64, inference core: 128-row tiles, ragged last
@@ -564,7 +601,8 @@ def prebuild(target, rows):
         for nh, dh, qk in sorted(qkb_defs):
             fd, q = fwd_defs(nh, dh), f"QKB={qk}"
             for e in empty:
-                ext("attn_dqb", (*fd, *e, q))
+                if dh <= 48:  # (64-wide heads: token_dit_train._fuse90)
+                    ext("attn_dqb", (*fd, *e, q))
                 ext("attn_dkv", ("DBIAS=0", *fd, *e, q))
                 ext("attn_dkv", ("DB_PER_SAMPLE=1", *fd, *e, q))
                 for nw in ldefs:
@@ -592,7 +630,7 @@ def prebuild(target, rows):
             _, dhp = apb.GEOMETRY[(heads, d)]
             td = _apb_training_defs(heads, d)
             if "eval" in ms:
-                ext("attn_fwd", (f"DHP={dhp}", f"ROW_WIDTH={apb.width(heads, d)}", "NWG=1", f"APB_KS={_APB_KS['inf']}"))
+                ext("attn_fwd", (f"DHP={dhp}", f"ROW_WIDTH={apb.width(heads, d)}", "NWG=1", f"APB_KS={_APB_KS['inf']}", _APB_RSPLIT))
             if "train" in ms:
                 ext("attn_fwd", td)
                 ext("attn_fwd", (*td, f"APB_KS={_APB_KS['fwd']}"))
@@ -659,6 +697,20 @@ def prebuild(target, rows):
                 }
                 for opts in sorted(optsets):
                     calls.append(ft.partial(sm90_atom.kernel_cubin, kind, tf32, opts))
+        # the transposed bf16 builds of the pre / post kernels (pre90t / post90t: ``sm90_atom.pre_fwd`` / ``post_fwd`` pick by the row count)
+        for build, options, kernel in (
+            (sm90_atom.pre_t_cubin, sm90_atom._PRE_T_OPTIONS, "atom_pre_fwd"),
+            (sm90_atom.post_t_cubin, sm90_atom._POST_T_OPTIONS, "atom_post_fwd"),
+        ):
+            optsets = {
+                tuple(o for o in sorted(_ATOM_OPTIONS.get(r["module"], ())) if o in options)
+                for r in rows
+                if need_row(r, [kernel]) and act(r) == "bf16"
+            }
+            for opts in sorted(optsets):
+                calls.append(ft.partial(build, opts))
+        if need(["atom_rms_rows_fwd"], "bf16"):
+            calls += [ft.partial(sm90_atom.pre_t_cubin, ("RMS",)), ft.partial(sm90_atom.post_t_cubin, ("RMS",))]
         # the opt-in FP8 route (docs/fp8.md, sm90_atom.f8: bf16 inference, the options inside f8.OPTIONS): pre90_f8 / post90_f8 at each
         # minb f8._minb can pick (1, 3)
         from .sm90_atom import f8 as atom_f8

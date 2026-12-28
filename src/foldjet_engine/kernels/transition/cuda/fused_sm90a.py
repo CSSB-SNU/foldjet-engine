@@ -115,16 +115,40 @@ def _cuda_prepare(wa, wb, ws, transpose=True):
 # the shared-memory LayerNorm).  XFIRST: the x tile's TMA before the weight chunks'.  DECOUPLE: the weight-slot refill is issued by
 # whichever
 # warpgroup retires the slot last.  SKEW: the two consumer warpgroups start half a chunk apart.  RSMASK: rows-per-slice mask.
+# SIGMOID_TANH: the sigmoid as 0.5 + 0.5 tanh(a / 2), one MUFU operation instead of two (ex2, rcp).
 _FWD_TUNING = dict(
-    LNFRAG=1, RSMASK=256, PDL=0, ABL=0, SKEW=1, TRACE=0, XFIRST=1, DECOUPLE=1, STAGGER=0, CPX=0, SUBCH=0, NEWTON=0, WSLOTS=2, GBSMEM=0
+    LNFRAG=1,
+    RSMASK=256,
+    PDL=0,
+    ABL=0,
+    SKEW=1,
+    TRACE=0,
+    XFIRST=1,
+    DECOUPLE=1,
+    STAGGER=0,
+    CPX=0,
+    SUBCH=0,
+    NEWTON=0,
+    WSLOTS=2,
+    GBSMEM=0,
+    SIGMOID_TANH=1,
 )
 
 
-def _fwd_tuning_flags(save: bool) -> list[str]:
-    """-D flags of the forward tuning; the saving build (training) keeps the shared-memory LayerNorm and the plain schedule."""
+#: The chained forward (``CHAIN``, both the inference and the saving build of the 128-row kernel): the tile boundary overlaps the neighbouring
+#: chunks, the two warpgroups take strict turns on the tensor core, [Wa; Wb] and Ws^T stream through separate rings. The tail and native 64-row
+#: builds include the kernel file but run their own loops: they get ``SIGMOID_TANH`` only (the same sigmoid keeps them bit-identical to it).
+_FWD_CHAIN = dict(CHAIN=1)
+
+
+def _fwd_tuning_flags(save: bool, chain: bool = True) -> list[str]:
+    """-D flags of the forward tuning. ``chain``: the 128-row kernel's chained loop; without it the saving build (training) keeps the
+    shared-memory LayerNorm and the plain schedule."""
     t = dict(_FWD_TUNING)
     if save:
-        t.update(LNFRAG=0, SKEW=0, DECOUPLE=0, NEWTON=0, GBSMEM=0, CPX=0, SUBCH=0, WSLOTS=2)
+        t.update(LNFRAG=int(chain), SKEW=0, DECOUPLE=0, NEWTON=0, GBSMEM=0, CPX=0, SUBCH=0, WSLOTS=2)
+    if chain:
+        t.update(_FWD_CHAIN)
     return [f"-D{k}={v}" for k, v in t.items()] + ["-DRESIDENT=0", "-DSPLIT2=0"]
 
 
@@ -136,9 +160,9 @@ TAIL_BALANCE = False
 
 #: Native 64-row inference forwards: "t64" (``transition_fused_fwd_t64_sm90a_kernel.cu``: one 64-row tile per CTA, the warpgroups split the hidden
 #: chunks, streamed weight ring) and "r64" (``..._r64_...``: n = 2 only, resident weights, every warpgroup streams its own 64-row units).
-#: False: the 128-row kernel. "auto" (default): "r64" for n = 2 from R64_MIN_ROWS rows up (measured 0.89-0.97 of the 128-row kernel there,
-#: bit-identical output; below it the 128-row kernel is as fast or faster), else the 128-row kernel. "r64" / "t64" force a build. A row count that
-#: is a multiple of 64 but not of 128 is served only by a native build. Selectable per process.
+#: False: the 128-row kernel. "auto" (default): "r64" for n = 2 from R64_MIN_ROWS rows up when the row count is not a multiple of 128 (where both
+#: run, the chained 128-row kernel is as fast (147 456 rows up) or 1-3 % faster, bit-identical output), else the 128-row kernel. "r64" / "t64" force a
+#: build. A row count that is a multiple of 64 but not of 128 is served only by a native build. Selectable per process.
 R64_MIN_ROWS = 90000
 T64 = "auto"
 
@@ -148,7 +172,7 @@ def t64_applies(rows: int, save: bool, n: int) -> str:
     if not T64 or save or rows % 64:
         return ""
     if T64 == "auto":
-        return "r64" if n == 2 and rows >= R64_MIN_ROWS else ""
+        return "r64" if n == 2 and rows >= R64_MIN_ROWS and rows % ROWS else ""
     if T64 == "t64":
         return "t64"
     if T64 == "s64":
@@ -185,10 +209,25 @@ def _build_ext(ctas: int, dw_repl: int, save: bool, n: int, tail: bool = False, 
     # The input-slot release now waits for all epilogue readers. Keep a distinct
     # identity so an older prebuilt kernel cannot satisfy the corrected build.
     return load_extension(
-        name=(f"transition_fused_sm90a_c{ctas}_r{dw_repl}_s{int(save)}_input_barrier_v1" + (f"_n{n}" if n != 4 else "") + "_fwdtune1" + ("_tail1" if tail else "") + (f"_{t64}v1" if t64 else "")),
+        name=(
+            f"transition_fused_sm90a_c{ctas}_r{dw_repl}_s{int(save)}_input_barrier_v1"
+            + (f"_n{n}" if n != 4 else "")
+            + "_fwdtune1"
+            + ("_tail1" if tail else "")
+            + (f"_{t64}v1" if t64 else "")
+        ),
         sources=[
             str(_dir / "transition_fused_sm90a.cu"),
-            str(_dir / (f"transition_fused_fwd_{t64}_sm90a_kernel.cu" if t64 else "transition_fused_fwd_tail_sm90a_kernel.cu" if tail else "transition_fused_fwd_sm90a_kernel.cu")),
+            str(
+                _dir
+                / (
+                    f"transition_fused_fwd_{t64}_sm90a_kernel.cu"
+                    if t64
+                    else "transition_fused_fwd_tail_sm90a_kernel.cu"
+                    if tail
+                    else "transition_fused_fwd_sm90a_kernel.cu"
+                )
+            ),
             str(_dir / "transition_fused_bwd_sm90a_kernel.cu"),
         ],
         extra_cuda_cflags=[
@@ -201,7 +240,7 @@ def _build_ext(ctas: int, dw_repl: int, save: bool, n: int, tail: bool = False, 
             f"-DDW_REPL={dw_repl}",
             f"-DFWD_SAVE={int(save)}",
             f"-DMW_N={n}",
-            *_fwd_tuning_flags(save),
+            *_fwd_tuning_flags(save, chain=not (tail or t64)),
             "--expt-relaxed-constexpr",
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
@@ -314,7 +353,7 @@ def _fwd_launch(
     tail = tail_applies(x.shape[0], num_sms(x.device), config["ctas"], save)
     t64 = t64_applies(x.shape[0], save, wa.shape[0] // 128)
     if t64:
-        config = {**config, "ctas": num_sms(x.device), "dw_repl": DW_REPL}   # the forward does not read dw_repl: one build per (SMs, n)
+        config = {**config, "ctas": num_sms(x.device), "dw_repl": DW_REPL}  # the forward does not read dw_repl: one build per (SMs, n)
     return tuple(_ext(config["ctas"], config["dw_repl"], save, wa.shape[0] // 128, tail, t64).transition_fused_fwd(*args))
 
 

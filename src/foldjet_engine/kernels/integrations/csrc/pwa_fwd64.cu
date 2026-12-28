@@ -12,6 +12,7 @@
 #include <cudaTypedefs.h>
 #include <type_traits>
 #include "sm90_ptx.cuh"
+#include "pwa_ln_rows.cuh"
 
 namespace {
 constexpr int H = 8, C = 32, D = 64, HC = H * C;
@@ -101,11 +102,12 @@ struct Sched {
   }
 };
 
-template <int CS, int ROW>
+template <int CS, int ROW, bool LNY>
 __global__ void __launch_bounds__(THREADS, 1) pwa_fwd64_kernel(int N, int S, Sched sch,
     const __grid_constant__ CUtensorMap wmap,    // w16 [H*N][N]        box (64 j, 128 i) (ROW) / (64 j, 64 i)
     const __grid_constant__ CUtensorMap vmap,    // vhm [H*N][S*C]      box (64 (s,c), 64 j)
-    const __nv_bfloat16* __restrict__ Yg,        // y   [S*N][D]        (read as RS fragments)
+    const __nv_bfloat16* __restrict__ Yg,        // y   [S*N][D]        (read as RS fragments); LNY: msa itself, normalised in the fragments (pwa_ln_rows.cuh)
+    const LnRows ln,
     const __grid_constant__ CUtensorMap rmap,    // msa [S*N][D]        box (64, 64)
     const __grid_constant__ CUtensorMap gmap,    // wg  [HC][D]         box (64, 32)
     const __grid_constant__ CUtensorMap omap_w,  // wo  [D][HC]         box (32, 64), 64B swizzle
@@ -224,6 +226,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd64_kernel(int N, int S, Sch
   for (int t = cid; t < sch.ntile; t += ncl) {
     int s0, i0;
     geom(t, s0, i0);
+    if (LNY) { ln_rows_frag(yf[0], ln, cq); ln_rows_frag(yf[1], ln, cq); }   // the rows load_y prefetched
 #pragma unroll
     for (int q = 0; q < 32; ++q) { out0[q] = 0.f; out1[q] = 0.f; }
     for (int k = 0; k < H; ++k, ++gh) {
@@ -352,13 +355,13 @@ CUtensorMap map2d(void* base, long rows, long cols, int box_cols, int box_rows, 
 }
 }  // namespace
 
-template <int CS, int ROW>
-void launch64(int N, int S, const Sched& sch, int grid, const CUtensorMap& wmap, const CUtensorMap& vmap, const __nv_bfloat16* ymap,
+template <int CS, int ROW, bool LNY>
+void launch64_t(int N, int S, const Sched& sch, int grid, const CUtensorMap& wmap, const CUtensorMap& vmap, const __nv_bfloat16* ymap, const LnRows& ln,
               const CUtensorMap& rmap, const CUtensorMap& gmap, const CUtensorMap& omap_w, const CUtensorMap& outmap) {
   constexpr int BYTES = SMX::BYTES;
   static bool attr = false;
   if (!attr) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(pwa_fwd64_kernel<CS, ROW>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(pwa_fwd64_kernel<CS, ROW, LNY>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
     attr = true;
   }
   cudaLaunchConfig_t cfg = {};
@@ -366,12 +369,18 @@ void launch64(int N, int S, const Sched& sch, int grid, const CUtensorMap& wmap,
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeClusterDimension; at[0].val.clusterDim.x = CS; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
   cfg.attrs = at; cfg.numAttrs = 1;
-  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, pwa_fwd64_kernel<CS, ROW>, N, S, sch, wmap, vmap, ymap, rmap, gmap, omap_w, outmap));
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, pwa_fwd64_kernel<CS, ROW, LNY>, N, S, sch, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <int CS, int ROW, class... A>
+void launch64(int N, int S, const Sched& sch, int grid, const CUtensorMap& wmap, const CUtensorMap& vmap, const __nv_bfloat16* ymap, const LnRows& ln, const A&... a) {
+  if (ln.w != nullptr) launch64_t<CS, ROW, true>(N, S, sch, grid, wmap, vmap, ymap, ln, a...);
+  else launch64_t<CS, ROW, false>(N, S, sch, grid, wmap, vmap, ymap, ln, a...);
+}
+
 // cs: cluster size (1 or 2); S / 4 must be a multiple of cs
-torch::Tensor pwa_fwd64(torch::Tensor w16, torch::Tensor vhm, torch::Tensor y, torch::Tensor wgw, torch::Tensor wow, torch::Tensor msa, int64_t cs, int64_t max_clusters, bool row_mode) {
+torch::Tensor pwa_fwd64(torch::Tensor w16, torch::Tensor vhm, torch::Tensor y, torch::Tensor wgw, torch::Tensor wow, torch::Tensor msa, int64_t cs, int64_t max_clusters, bool row_mode, c10::optional<torch::Tensor> lnw, c10::optional<torch::Tensor> lnb, double eps) {
   TORCH_CHECK(w16.is_cuda() && w16.scalar_type() == torch::kBFloat16 && w16.is_contiguous() && w16.dim() == 3 && w16.size(0) == H, "w16: [H, N, N] bf16");
   const int N = (int)w16.size(1);
   TORCH_CHECK(N % 64 == 0 && N >= 64, "N must be a multiple of 64");
@@ -391,6 +400,7 @@ torch::Tensor pwa_fwd64(torch::Tensor w16, torch::Tensor vhm, torch::Tensor y, t
   CUtensorMap wmap = map2d(w16.data_ptr(), (long)H * N, N, 64, row ? 128 : 64, CU_TENSOR_MAP_SWIZZLE_128B, "w");
   CUtensorMap vmap = map2d(vhm.data_ptr(), (long)H * N, (long)S * C, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "v");
   const __nv_bfloat16* ymap = reinterpret_cast<const __nv_bfloat16*>(y.data_ptr<at::BFloat16>());
+  const LnRows ln = ln_rows_args(lnw, lnb, eps);                  // given: `y` is msa itself and the kernel normalises it
   CUtensorMap rmap = map2d(msa.data_ptr(), (long)S * N, D, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "msa");
   CUtensorMap gmap = map2d(wgw.data_ptr(), HC, D, 64, 32, CU_TENSOR_MAP_SWIZZLE_128B, "wg");
   CUtensorMap omap_w = map2d(wow.data_ptr(), D, HC, 32, 64, CU_TENSOR_MAP_SWIZZLE_64B, "wo");
@@ -404,12 +414,12 @@ torch::Tensor pwa_fwd64(torch::Tensor w16, torch::Tensor vhm, torch::Tensor y, t
   if (max_clusters > 0 && max_clusters < ncl) ncl = (int)max_clusters;
   sch.ncl = ncl;
   const int grid = ncl * (int)cs;
-  if (cs == 1) { if (row) launch64<1, 1>(N, S, sch, grid, wmap, vmap, ymap, rmap, gmap, omap_w, outmap); else launch64<1, 0>(N, S, sch, grid, wmap, vmap, ymap, rmap, gmap, omap_w, outmap); }
-  else { if (row) launch64<2, 1>(N, S, sch, grid, wmap, vmap, ymap, rmap, gmap, omap_w, outmap); else launch64<2, 0>(N, S, sch, grid, wmap, vmap, ymap, rmap, gmap, omap_w, outmap); }
+  if (cs == 1) { if (row) launch64<1, 1>(N, S, sch, grid, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap); else launch64<1, 0>(N, S, sch, grid, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap); }
+  else { if (row) launch64<2, 1>(N, S, sch, grid, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap); else launch64<2, 0>(N, S, sch, grid, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap); }
   return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("pwa_fwd64", &pwa_fwd64, "PWA inference forward, native 64-row tiles (N % 64 == 0, S % 4 == 0)", py::arg("w16"), py::arg("vhm"), py::arg("y"), py::arg("wg"),
-          py::arg("wo"), py::arg("msa"), py::arg("cs") = 1, py::arg("max_clusters") = 0, py::arg("row_mode") = true);
+          py::arg("wo"), py::arg("msa"), py::arg("cs") = 1, py::arg("max_clusters") = 0, py::arg("row_mode") = true, py::arg("lnw") = py::none(), py::arg("lnb") = py::none(), py::arg("eps") = 1e-5);
 }

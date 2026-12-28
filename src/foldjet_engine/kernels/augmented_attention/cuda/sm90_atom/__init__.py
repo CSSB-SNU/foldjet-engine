@@ -340,6 +340,7 @@ def _pack_all(weights, tf32: bool):
         kernel("pack", False, _dev(weights[0]))((64, len(outs), 1), (256, 1, 1), s)
         cond, pre, wo, wab, wd, wabt, wot, wdt, wbt, wct, bias, bq, bs, gamma, wbias = outs[:15]
         fwd = {
+            "_fresh": True,  # popped by the first pre launch: this pack may be its direct predecessor
             "cond": cond,
             "bias": bias,
             "pre": pre,
@@ -418,6 +419,70 @@ def cond_fwd(c, p, tf32: bool, eps: float = 1e-5, options: tuple = ()):
     return mod, mkv
 
 
+# ---- pre90t: the transposed (atoms = wgmma N) bf16 pre kernel, one persistent CTA per SM with resident weights (pre90t.cu) -----------
+#: atom rows per tile pre90t is built for (KQLN's fp32 q / k tiles leave room for 64)
+PRE_T_NA = (16, 32, 48, 64, 80)
+_PRE_T_OPTIONS = ("KQLN", "RMS")
+
+
+def _pre_t_smem(na: int, kqln: bool) -> int:
+    """pre90t.cu ``LayP<NA>::SMEM``."""
+    act = 2 * na * 132 * 4 + 4 * na * 128 if kqln else 8 * na * 128
+    return 4 * 32768 + act + 16
+
+
+def pre_t_cubin(options: tuple = ()) -> str:
+    return cubin("pre90t", False, NWARP, 1, tuple(f"-D{o}=1" for o in sorted(options) if o in _PRE_T_OPTIONS))
+
+
+@functools.lru_cache(maxsize=None)
+def _pre_t_kernel(tile, device_index: int, options: tuple):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    with torch.cuda.device(device_index):
+        return driver.Kernel(pre_t_cubin(options), f"pre90t_{tile}", _pre_t_smem(int(str(tile).rstrip("p")), "KQLN" in options), pdl=True)
+
+
+def pre_t_tile(rows: int, nmod: int, kqln: bool):
+    """The entry for ``rows``: the smallest tile that makes at most one CTA per SM; more rows: "64p" (reads the next tile ahead), or None
+    (pre90) where pre90 is as fast: up to 64 Ki rows of samples that share their modulation."""
+    for na in PRE_T_NA[:-1] if kqln else PRE_T_NA:
+        if rows <= 132 * na:
+            return na
+    return "64p" if nmod in (0, rows) or rows > 65536 else None
+
+
+def _pre_fwd_t(x, mod, mkv, p, save: bool, eps: float, nmod: int, par: int, options: tuple, kq, kq_eps: float, tile):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    M = x.shape[0]
+    new = lambda: torch.empty(M, DS, device=x.device, dtype=x.dtype)  # noqa: E731
+    q, sg, k, v = new(), new(), new(), new()
+    x1 = new() if save else None
+    xkv = new() if (save and par != 2) else None
+    kqln = "KQLN" in options
+    qkr = torch.empty(M, 2 * DS, device=x.device, dtype=x.dtype) if (kqln and save) else None
+    tm = p.get("_pre_t")
+    if tm is None:
+        tm = p["_pre_t"] = driver.TensorMap(p["pre"], [128, 128, 4], [256, 256 * 128], [64, 128, 1])
+    opts = tuple(o for o in sorted(options) if o in _PRE_T_OPTIONS)
+    na = int(str(tile).rstrip("p"))
+    _pre_t_kernel(tile, _dev(x), opts)(
+        (min((M + na - 1) // na, 132), 1, 1),
+        (512, 1, 1),
+        tm, x, mod, mkv, p["bq"], p["bs"], q, sg, k, v, x1, xkv,
+        int(M), int(nmod or M), float(eps), int(save), int(par), int(not p.pop("_fresh", False)), kq, float(kq_eps), qkr,
+    )  # fmt: skip
+    if save:
+        out = (q, sg, k, v, x1, x1 if par == 2 else xkv)
+        return (*out, qkr) if kqln else out
+    return q, sg, k, v
+
+
+#: tests / A-B only: "auto", None (pre90) or a tile height
+_PRE_T: list = ["auto"]
+
+
 def pre_fwd(
     x,
     mod,
@@ -436,6 +501,10 @@ def pre_fwd(
     AdaLN's output (Protenix), 1 (True) of the raw x beside the first AdaLN (AlphaFold 3), 2 one AdaLN for q and k / v (xkv is x1).
     """
     M = x.shape[0]
+    if not tf32 and _kernel_pack_ok((p["pre"],)):
+        tile = pre_t_tile(M, nmod, "KQLN" in options) if _PRE_T[0] == "auto" else _PRE_T[0]
+        if tile is not None:
+            return _pre_fwd_t(x, mod, mkv, p, save, eps, nmod, int(parallel_kv), options, kq, kq_eps, tile)
     new = lambda: torch.empty(M, DS, device=x.device, dtype=x.dtype)  # noqa: E731
     q, sg, k, v = new(), new(), new(), new()
     tiles = M // ROWS
@@ -485,9 +554,81 @@ def kqln_bwd(dp, qkr, kq, tf32: bool, eps: float):
     return colpart.sum(0)
 
 
+# ---- post90t: the transposed (atoms = wgmma N) bf16 post kernel, one CTA per SM (post90t.cu) ----------------------------------------
+#: atom rows per consumer warpgroup post90t is built for (a CTA holds two of them)
+POST_T_NA = (16, 24, 32, 40, 48)
+_POST_T_OPTIONS = ("PARS", "NOOUT", "UP", "RMS", "SWA")
+
+
+def _post_t_smem(na: int, up: bool) -> int:
+    """post90t.cu ``Lay<NA>::SMEM``."""
+    stage, act = 49152 + (16384 if up else 0), 5 * na * 128
+    nst = min(2 if na > 40 else 4, (232448 - 64 - 2 * act) // stage)
+    return nst * stage + 2 * act + 16 * nst
+
+
+@functools.lru_cache(maxsize=None)
+def _post_t_kernel(na: int, device_index: int, options: tuple):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    with torch.cuda.device(device_index):
+        return driver.Kernel(post_t_cubin(options), f"post90t_{na}", _post_t_smem(na, "UP" in options), pdl=True)
+
+
+def post_t_cubin(options: tuple = ()) -> str:
+    return cubin("post90t", False, NWARP, 1, tuple(f"-D{o}=1" for o in sorted(options) if o in _POST_T_OPTIONS))
+
+
+def _post_t_maps(p: dict, up: bool) -> tuple:
+    """The weight tiles' tensor maps, made once per pack."""
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    maps = p.get("_post_t")
+    if maps is None:
+        tm = driver.TensorMap
+        wo, wab, wd = p["wo"], p["wab"], p["wd"]
+        md = tm(wd, [64, 128, 4], [128, 128 * 128], [64, 128, 1])
+        maps = p["_post_t"] = (
+            tm(wo, [128, 128, 1], [256, 256 * 128], [64, 128, 1]),
+            tm(wab, [128, 128, 4], [256, 256 * 128], [64, 128, 1]),
+            tm(p["wu"], [128, 64, 4], [256, 256 * 64], [64, 64, 1]) if up else md,
+            md,
+        )
+    return maps
+
+
+def post_t_na(rows: int) -> int:
+    """The tile height for ``rows``: the smallest that makes at most one CTA per SM, else 40 (the best time per row, measured)."""
+    return next((na for na in POST_T_NA if rows <= 132 * 2 * na), 40)
+
+
+def _post_fwd_t(a, o, sg, mod, p, save: bool, eps: float, nmod: int, options: tuple, na: int):
+    M = a.shape[0]
+    new = lambda: torch.empty(M, DS, device=a.device, dtype=a.dtype)  # noqa: E731
+    out = new()
+    u, a2, x2, t = (new(), new(), new(), new()) if save else (None,) * 4
+    opts = tuple(o_ for o_ in sorted(options) if o_ in _POST_T_OPTIONS)
+    tiles = (M + 2 * na - 1) // (2 * na)
+    _post_t_kernel(na, _dev(a), opts)(
+        (min(tiles, 132), 1, 1),
+        (384, 1, 1),
+        *_post_t_maps(p, "UP" in opts),
+        a, o, sg, mod, out, u, a2, x2, t,
+        int(M), int(nmod or M), float(eps), int(save),
+    )  # fmt: skip
+    return (out, u, a2, x2, t) if save else out
+
+
+#: tests / A-B only: "auto", None (post90) or a tile height
+_POST_T: list = ["auto"]
+
+
 def post_fwd(a, o, sg, mod, p, tf32: bool, save: bool = False, eps: float = 1e-5, nmod: int = 0, options: tuple = ()):
     """-> out [M, 128] (and u, a2, x2, t when ``save``)."""
     M = a.shape[0]
+    if not tf32 and _POST_T[0] is not None and _kernel_pack_ok((p["wo"], p["wab"], p["wd"])):
+        na = post_t_na(M) if _POST_T[0] == "auto" else _POST_T[0]
+        return _post_fwd_t(a, o, sg, mod, p, save, eps, nmod, options, na)
     new = lambda: torch.empty(M, DS, device=a.device, dtype=a.dtype)  # noqa: E731
     out = new()
     u, a2, x2, t = (new(), new(), new(), new()) if save else (None,) * 4
@@ -863,3 +1004,20 @@ def finalize(src: dict, weights, outs, device_index: int):
         f.out[i] = t.data_ptr()
         f.bf |= int(t.dtype == torch.bfloat16) << i
     kernel("finalize", False, device_index)((16, 27, 1), (256, 1, 1), f)
+
+
+# ---- the out-projection + FFN of ESMFold2's SWA block (kernels/swa_dit) on post90t (build SWA) -----------------------------------------
+def swa_pack(wo, wu, wd) -> dict:
+    """post90t's forms of the bf16 wo [128, 128], wu [512, 128] = [Wa; Wb] and wd [128, 256]."""
+    return {
+        "wo": _prep(wo, False).contiguous(),
+        "wab": _prep(torch.cat([wu[:256].view(4, 64, DS), wu[256:].view(4, 64, DS)], 1), False).contiguous(),
+        "wd": _prep(wd.reshape(DS, 4, 64).permute(1, 0, 2), False).contiguous(),
+    }
+
+
+def swa_post_fwd(q, g, o, mod, p, save: bool, eps: float):
+    """-> out [M, 128] (and att, q1, y, ffn when ``save``) of the rows q, g (the raw gate), o [M, 128] bf16; mod [nmod, 768] fp32,
+    read modulo nmod; p = :func:`swa_pack`."""
+    M = q.shape[0]
+    return _post_fwd_t(q, o, g, mod, p, save, eps, mod.shape[0], ("RMS", "SWA"), post_t_na(M))

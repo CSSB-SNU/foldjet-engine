@@ -28,6 +28,12 @@
 #include "sm90.cuh"
 using namespace sm90;
 
+#ifndef TA_XB
+#define TA_XB 8           // pairs (of 16) whose exponentials run under the PV in flight, S >= TA_XB_MINS; the rest follow its wait (0: off)
+#endif
+#ifndef TA_XB_MINS
+#define TA_XB_MINS 384    // S = 256 keeps every exponential after the wait (8 heads x 32: 0.6-1.3 % slower with the split)
+#endif
 #ifndef TA_NKV
 #define TA_NKV 4          // K | V ring stages (one per (key tile, row))
 #endif
@@ -295,7 +301,7 @@ __device__ __forceinline__ void load_2d_mc(const void* map, uint32_t dst, uint32
 // form, which with FIX set runs the tasks of that list (static schedule).
 // ORD1: task order query tile, head in its group of hg, row group, head group (the CTAs running together share the bias of hg heads; hg =
 // 1: one head), else query tile, head, row group.
-template <bool SPEC, bool ORD1, int DH, bool POLY, bool BTR, bool CL = false>   // CL: see TA_CL.  BTR: the bias stored [B, H, key, query]
+template <bool SPEC, bool ORD1, int DH, bool POLY, bool BTR, bool CL = false, bool NOXB = false>   // NOXB: S < TA_XB_MINS.  CL: see TA_CL.  BTR: the bias stored [B, H, key, query]
                                                                                 // (AF3's ending node from the one-kernel front), read
                                                                                 // transposed; POLY: TA_POLY (32-channel heads) / TA_POLY16
                                                                                 // (16-channel heads) of every 16 exponential pairs on the
@@ -750,6 +756,10 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     }
     lprev[rr][0] = o[rr][LS]; lprev[rr][1] = o[rr][LS + 2];
   };
+  // End of a basic block (a self-loop never taken: N is not -12345).  ptxas moves every exponential of a row below the wait for the PV in flight
+  // when both are in one block (nothing but the row maximum then overlaps the PV); it does not move them across a block end.
+  auto block_end = [&]() { asm volatile("{\n.reg .pred p;\nBE_%=:\nsetp.eq.s32 p, %0, -12345;\n@p bra BE_%=;\n}\n" :: "r"(N) : "memory"); };
+  constexpr int XB = (VOTE && !NOXB && !TA_F8PV) ? TA_XB : 0;   // pairs of the row whose exponentials run under the PV; the rest follow the wait
   // one pipelined sub-step (tile j, row r): QK^T of row r and PV of the previous sub-step (row 1 - r) issued, the exponentials of row r
   // run while that PV executes; nothing is left in flight at the end
   auto step = [&](int r) {
@@ -758,11 +768,18 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
     if (TA_PP) named_arrive(2 + (w ^ 1), 256);      // .. then the other warpgroup's
     wg_wait<1>();
     fence_regs(sc[r]);
-    X(r);
+    if constexpr (XB > 0) {
+      Xpre(r);
+      Xexp(r, 0, XB);
+#pragma unroll
+      for (int i = 0; i < 2 * XB; ++i) asm volatile("" : "+r"(sc[r][i]));
+      block_end();
+    } else X(r);
     wg_wait<0>();
     fence_regs(o[0]); fence_regs(o[1]);
     if (LIST) check(1 - r);
     release();
+    if constexpr (XB > 0) Xexp(r, XB, 16);
   };
   // TA_SW (software pipelined sub-step; scheduling only, bit-identical; EXPERIMENT, not faster -- see docs of the SOL run): on entry the
   // QK^T of (tile, row r) has landed.  PV of the previous row is issued, the tree / vote / offsets of row r and the first TA_SWN pairs of
@@ -1091,10 +1108,13 @@ std::vector<torch::Tensor> triattn_fwd_h16(torch::Tensor q, torch::Tensor k, tor
       }
       return;
     }
+    // the kernel without the exponential split, for TA_SPEC_MINS <= S < TA_XB_MINS (one bias group: ORD1 starts far above); the same kernel where XB is 0
+    constexpr bool SPLIT = TA_XB > 0 && !TA_F8PV && TA_SPEC == 2 && DH == D;
+    const bool noxb = SPLIT && spec && !ord1 && S < TA_XB_MINS;
     static bool attr = false;
     if (!attr) {
       for (auto kk : {triattn_h16_sm90<false, false, DH, POLY, BT>, triattn_h16_sm90<false, true, DH, POLY, BT>, triattn_h16_sm90<true, false, DH, POLY, BT>,
-                      triattn_h16_sm90<true, true, DH, POLY, BT>})
+                      triattn_h16_sm90<true, true, DH, POLY, BT>, triattn_h16_sm90<true, false, DH, POLY, BT, false, SPLIT>})
         C10_CUDA_CHECK(cudaFuncSetAttribute(kk, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
       attr = true;
     }
@@ -1111,7 +1131,7 @@ std::vector<torch::Tensor> triattn_fwd_h16(torch::Tensor q, torch::Tensor k, tor
       }
     }
     if (spec) {
-      launch(ord1 ? triattn_h16_sm90<true, true, DH, POLY, BT> : triattn_h16_sm90<true, false, DH, POLY, BT>, dyn ? sched.data_ptr<int>() : nullptr,
+      launch(noxb ? triattn_h16_sm90<true, false, DH, POLY, BT, false, SPLIT> : ord1 ? triattn_h16_sm90<true, true, DH, POLY, BT> : triattn_h16_sm90<true, false, DH, POLY, BT>, dyn ? sched.data_ptr<int>() : nullptr,
              list ? fix.data_ptr<int>() : nullptr);
       if (list) {
         C10_CUDA_KERNEL_LAUNCH_CHECK();

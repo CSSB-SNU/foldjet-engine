@@ -170,7 +170,7 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
   const int tid = threadIdx.x;
   // role split, warp-uniform by construction (shfl): ptxas budgets the registers of each side by its setmaxnreg value only if the
   // producer branch ends the path (dec .. return) and the consumer path starts at the inc
-  const bool is_prod = __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW;
+  const bool is_prod = RSPLIT ? __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW : tid >= 128 * NCW;
   const int samp = blockIdx.x % A, cid = blockIdx.x / A;
   const int m_tile = cid % mt, head = cid / mt;
   const int m0 = m_tile * QM, qcol = head * DH, row0 = samp * L + m0;
@@ -233,7 +233,7 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
   for (int i = 0; i < DH / 2; ++i) acc[i] = 0.f;
 #if QKB
   QkbRows<DH> qx;
-  qkb_load<DH, DM>(qx, 0, (size_t)samp * L + m0 + wg * 64, head, warp, lane, qkb);
+  if (DH <= 48) qkb_load<DH, DM>(qx, 0, (size_t)samp * L + m0 + wg * 64, head, warp, lane, lane >> 2, qkb);   // (64-wide heads: no registers left, loaded at the end)
 #endif
   float lse[2], dd[2];
 #pragma unroll
@@ -368,7 +368,8 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
     }
   }
 #if QKB
-  qkb_store<DH, DM>(acc, qx, RSQD, 0, (size_t)samp * L + m0 + wg * 64, head, warp, lane, qkb);   // dQ -> the QK-norm backward -> dqkvg
+  if (DH > 48) qkb_load<DH, DM>(qx, 0, (size_t)samp * L + m0 + wg * 64, head, warp, lane, lane >> 2, qkb);
+  qkb_store<DH, DM>(acc, qx, RSQD, 0, (size_t)samp * L + m0 + wg * 64, head, warp, lane, lane >> 2, qkb);   // dQ -> the QK-norm backward -> dqkvg
 #else
 #pragma unroll
   for (int h = 0; h < 2; ++h) {

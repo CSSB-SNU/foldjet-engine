@@ -48,6 +48,7 @@ LayerNorm are computed per block rather than once per stack.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import cast
 
@@ -240,6 +241,31 @@ _GEARLY_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_GEARLY", "1") != "0"
 #: qknorm_bwd / the pair backward). The two grids are heads x (L / 128)^2 and A heads L / 128 work items: 16 + 16 CTAs at L 128.
 _DQB_SIDE_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_DQB_SIDE", "1") != "0"
 
+#: H100 bf16 (``_pair_apb``): the pair passes on a side stream (``attention_pair_bias_b200._PairSide``) up to this many samples A -- the forward
+#: one beside the conditioning GEMMs and the single track up to the core, the backward one beside what follows the attention backward. The
+#: same kernels and operands. 0: program order. (A 48: both passes are 2 % of the step.)
+PAIR_FORK = 1
+#: blocks (one per SM) of the forked pair backward (0: every SM; -1: ``_pair_grid``)
+PAIR_FORK_GRID = -1
+
+
+def _pair_grid(dp: int, L: int) -> int:
+    """Blocks of the forked pair backward: half the SMs reach the card's memory rate at d_pair 128; a wide pair is compute-bound."""
+    if PAIR_FORK_GRID >= 0:
+        return PAIR_FORK_GRID
+    if dp == 128:
+        return 104 if L <= 128 else 66
+    return 108 if L <= 512 else 124
+
+
+def _pair_side(device, A: int, apb_pair: bool):
+    """The side stream of the pair passes (H100, ``PAIR_FORK``), or None."""
+    if not apb_pair or A > PAIR_FORK:
+        return None
+    from foldjet_engine.kernels.integrations.attention_pair_bias_b200 import _PairSide
+
+    return _PairSide(device, True)
+
 
 class _Side:
     """Side streams of one forward / backward call on a B200 inside a CUDA-graph capture (``bias_only_dit.cuda.side``: eager calls and
@@ -332,7 +358,16 @@ def _part_rpb(M: int) -> int:
 
 
 #: H100 bf16 backward: the QK-norm backward in the attention cores' epilogue (``attn_qkb.cuh``) instead of a row kernel over fp32 dQ / dK / dV
-_QKB90 = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_QKB", "1") != "0"
+#: Bits: 1 = dQ (``attn_dqb`` / ``attn_dq``), 2 = dK and dV (``attn_dkv``); what is not fused goes through ``qknorm_bwd`` as before.
+_QKB90 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_QKB", "3"))
+
+
+def _fuse90(A, DH, qkm, fp32) -> int:
+    """The bits of ``_QKB90`` this step fuses. The flat q / k LayerNorm (qkm 2) and fp32 keep the row kernel; so does dQ of 64-wide heads in
+    ``attn_dqb`` (A % 3 == 0): that build has no registers left for the epilogue."""
+    if fp32 or qkm not in (0, 1):
+        return 0
+    return _QKB90 & ~1 if A % 3 == 0 and DH > 48 else _QKB90
 
 
 def _native90(dev):
@@ -886,24 +921,30 @@ def _pair_bwd_apb(h100, fp32, DB, p2, wf_at, dpair, H, L):
     return _colsum(acc[:, o : o + H * 128]).view(H, 128)
 
 
-def _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw):
+def _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw, side=None):
     """The pair -> bias pass of the forward: (LN(pair) where it is kept, the head-major bias, pst, bu); fills ``pst`` with the row (mean, rstd).
     H100 bf16 (``_pair_apb``): the AttentionPairBias tensor-core pass (bf16 bias in log2 units, no key mask: ``train_bias90`` applies it); a pair
-    wider than 128 returns its own (mean, rstd) and the unmasked fp32 bias ``bu`` for the backward (else ``bu`` is empty)."""
+    wider than 128 returns its own (mean, rstd) and the unmasked fp32 bias ``bu`` for the backward (else ``bu`` is empty). ``side``
+    (that route only): launched on this ``_pair_side`` stream, the outputs allocated on the caller's; the caller joins it."""
     R = p2.shape[0]
     bu = p2.new_empty(0, dtype=torch.float32)
     if _pair_apb(h100, fp32, dpw, H, pair.dtype):
         from foldjet_engine.kernels.augmented_attention.cuda import apb
 
         ph = pair.new_empty(0, dpw, dtype=at)
-        if dpw == apb.DP:
-            bias = cast(torch.Tensor, apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0))  # the backward recomputes the row statistics
-        else:  # + (mean, rstd) and the unmasked fp32 bias
-            bias, pst, bu_ = cast(tuple, apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0, saved=True))
-            bu = bu_.view(-1)
-        if extra is not None:  # an [L, L] logit term for every head, in the bias's log2 units
-            bias.add_(extra.view(1, L, L), alpha=LOG2E)
-        return ph, bias, pst, bu
+        bias = torch.empty(H, L, L, device=p2.device, dtype=BF)
+        if dpw != apb.DP:
+            pst, bu = torch.empty(R, 2, device=p2.device), torch.empty(H, L, L, device=p2.device)
+        if side is not None:
+            side.fork()
+        with contextlib.nullcontext() if side is None else side.on():
+            if dpw == apb.DP:
+                apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0, out=bias)  # the backward recomputes the row statistics
+            else:  # + (mean, rstd) and the unmasked fp32 bias
+                apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0, saved=True, out=(bias, pst, bu))
+            if extra is not None:  # an [L, L] logit term for every head, in the bias's log2 units
+                bias.add_(extra.view(1, L, L), alpha=LOG2E)
+        return ph, bias, pst, bu.view(-1)
     if _pair_fused(h100, fp32, dpw):
         ph = pair.new_empty(0, dpw, dtype=at)
         bias = torch.empty(H, L, L, device=p2.device, dtype=at)
@@ -1057,6 +1098,8 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     apb_pair = _pair_apb(h100, fp32, dpw, H, pair.dtype)
     pst = torch.empty(0 if apb_pair else R, 2, device=dev)  # (apb_pair: the AttentionPairBias route's own statistics, see _pair_fwd)
     bu = torch.empty(0, device=dev)
+    pside = _pair_side(dev, A, apb_pair and native)
+    made = None if pside is None else _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw, pside)
     if h100:
         G = mm(chat, Wn.t())  # [M, 4D] s1 | sh1 | s2 | sh2
         Gg = mm(cast(torch.Tensor, c2 if own_c else cbf), Wg.t())  # [M, 2D] gate1 | gate2
@@ -1101,7 +1144,9 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         qn, kn, vc = (qkvg[:, i * D : (i + 1) * D] for i in range(3))
     O = None
     if h100:
-        ph, bias, pst, bu = _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw)
+        ph, bias, pst, bu = made or _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw)
+        if pside is not None:
+            pside.join()
         km = kmp = perm = None
         if native:
             bias, km, kmp = T.train_bias90(bias, mask, A, fp32)
@@ -1251,7 +1296,7 @@ def _tf32_attn_bwd(T, qs, k, v, dob, bias_p, mask, lse, dd, A, L):
     return dq, dk, dv, db_p[..., inv]
 
 
-def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=False, qkb=None):
+def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=False, qkb=None, fuse=0):
     """... `dbf32`: the pair-bias backward reads dbias in fp32 and in the log2-unit bias's scale (the natural-unit dbias / LOG2E): fp32, scaled, unrounded."""
     from foldjet_engine.kernels.augmented_attention import cuda as sm90
 
@@ -1260,15 +1305,14 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
     tf32_defs = sm90.tf32_defs(H, DH)
     bf_defs = sm90.fwd_defs(H, DH)  # attn_fwd / dq / dkv / dqb build defines of this layout (none at 16 x 48)
 
-    dq, dk, dv = (
-        (torch.empty_like(qs, dtype=torch.float32) for _ in range(3)) if qkb is None else (qs.new_empty(0, dtype=torch.float32),) * 3
-    )
-    qdefs = () if qkb is None else (f"QKB={qkb[0]}",)
+    f32 = lambda bit: torch.empty_like(qs, dtype=torch.float32) if not fuse & bit else qs.new_empty(0, qs.shape[1], dtype=torch.float32)
+    dq, dk, dv = f32(1), f32(2), f32(2)
 
-    def core(name, defs):
-        e = sm90._ext(name, (*defs, *qdefs))
-        if qkb is not None:
-            e.qkb(*qkb[1:])
+    def core(name, defs, bit):  # bit: this core's tensors in ``fuse`` (the QK-norm backward runs in its epilogue)
+        if not fuse & bit:
+            return sm90._ext(name, defs)
+        e = sm90._ext(name, (*defs, f"QKB={qkb[0]}"))
+        e.qkb(*qkb[1:])
         return e
 
     db = None if (not fp32 and A % 3 == 0) else torch.empty((A, H, L, L), device=qs.device, dtype=torch.float32)
@@ -1288,19 +1332,19 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
         tf.attn_tf32_dqb(qs, dob, k, v, tr(k), bias, lse, dd, kmp, dq, db)
         tf.attn_tf32_dkv(qs, dob, tr(qs), tr(dob), k, v, bt, lp, dp, km, dk, dv)
     elif A % 3 == 0:
-        # dbias in the dQ pass: the three samples of a work item are summed in shared memory and added with ONE TMA bulk reduce,
-        # in a fixed order (bitwise repeatable). The per-sample variant below writes an [A, H, L, L] fp32 buffer (1.8 GB at A48
-        # L768), takes 1.4 ms in dK / dV for the atomics and 0.6 ms in the reduce: 2.6 ms against 1.6 ms for this pass.
-        dbc = torch.zeros(sm90.dqb_chunks(A), H, L, L, device=qs.device, dtype=torch.float32)
-        core("attn_dqb", (*bf_defs, *empty_defs)).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
-        dbn = dbc.sum(0)  # the chunk buffers summed in order: bitwise repeatable
-        core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs)).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
+        # dbias in the dQ pass: the three samples of a work item are added in shared memory to the partial sum of the work item's own
+        # rows, in a fixed order (bitwise repeatable). The per-sample variant below writes an [A, H, L, L] fp32 buffer (1.8 GB at A48
+        # L768), takes 1.4 ms in dK / dV for the atomics and 0.6 ms in the reduce. (dbc is written, not added to: no memset)
+        dbc = torch.empty(sm90.dqb_chunks(A, H, L), H, L, L, device=qs.device, dtype=torch.float32)
+        core("attn_dqb", (*bf_defs, *empty_defs), 1).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
+        dbn = sm90.dqb_sum(dbc)
+        core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
         return dq, dk, dv, (dbn.mul_(1.0 / LOG2E) if dbf32 else dbn.to(torch.bfloat16))
     else:
-        core("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs)).attn_dq(
+        core("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs), 1).attn_dq(
             qs, k, v, dob, bias, km, lse, dd, dq
         )
-        core("attn_dkv", ("DB_PER_SAMPLE=1", *bf_defs, *empty_defs)).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
+        core("attn_dkv", ("DB_PER_SAMPLE=1", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
     return dq, dk, dv, T.train_db_reduce90(db, fp32, 1.0 / LOG2E if dbf32 else 1.0, dbf32)
 
 
@@ -1476,17 +1520,28 @@ def _xgrad(DB, extra, H, L, scale=1.0):
     return [(s * scale if scale != 1.0 else s).to(extra.dtype)]
 
 
-def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair):
+def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair, side=None):
     """dpair (written into ``dpair``) and dWf [H, dp] fp32 of the APB pair-bias backward. ``DB``: [H, L, L] fp32, the log2-unit bias's
     gradient (natural dbias / LOG2E: ``_native_attn_bwd90(.., dbf32)``), ``wf_l2`` the forward's bf16 weights (log2 units) -- so
     dxh = sum_h dbias_h Wf_h, its row means and S2 = sum_h dbias_h bias_h are the natural ones, and dWf = dbias^T LN(pair) comes out
-    divided by LOG2E. The per-block dWf partials (one row per block, no atomics) are summed in block order: deterministic."""
+    divided by LOG2E. The per-block dWf partials (one row per block, no atomics) are summed in block order: deterministic.
+    ``side``: launched on this ``_pair_side`` stream (``_pair_grid`` blocks), every buffer allocated on the caller's; the caller joins it."""
     from foldjet_engine.kernels.augmented_attention.cuda import apb
 
-    acc = torch.empty(apb.ext().pair_bwd_blocks(p2, H, L), apb.acc_n(H, 384, dp), device=p2.device)
-    apb.pair_bias_bwd(p2, DB, wf_l2, L, EPS, acc=acc, d=384, saved=None if dp == apb.DP else (pst, bu.view(H, L, L)), out=dpair)
+    grid = 0 if side is None else _pair_grid(dp, L)
+    blocks = apb.ext().pair_bwd_blocks(p2, H, L)
+    acc = torch.empty(min(blocks, grid) if grid else blocks, apb.acc_n(H, 384, dp), device=p2.device)
+    dwf = torch.empty(H * dp, device=p2.device)
     o = 2 * 384 + apb.width(H, 384)
-    return acc[:, o : o + H * dp].sum(0).view(H, dp) * LOG2E
+    if side is not None:
+        side.fork()
+    with contextlib.nullcontext() if side is None else side.on():
+        apb.pair_bias_bwd(
+            p2, DB, wf_l2, L, EPS, acc=acc, d=384, saved=None if dp == apb.DP else (pst, bu.view(H, L, L)), grid=grid, out=dpair
+        )
+        torch.sum(acc[:, o : o + H * dp], 0, out=dwf)
+        dwf.mul_(LOG2E)
+    return (dwf.view(H, dp), acc) if side is not None else dwf.view(H, dp)
 
 
 def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H, extra=None, variant=None):
@@ -1660,13 +1715,13 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     dob = torch.empty(M, D, device=dev, dtype=at)
     dd = torch.empty(A, H, L, device=dev)
     dqkvg = torch.empty(M, 4 * D, device=dev, dtype=at)
-    qkb = None
+    fuse = 0
     T.gate_o_bwd(dog, og if h100 else O, qkvg, dob, dd, dqkvg, L, h100)  # H100: D and dg from og (dO o = dog og)
     if native:
         # bf16, per-head or no QK-norm: the cores apply qknorm_bwd in their epilogue (no fp32 dQ / dK / dV rows)
-        if _QKB90 and not fp32 and qkm in (0, 1):
-            qkb = (2 if qkm else 1, qkvg, rqk, nq, nk, dqkvg, allp)
-        DQ, DK, DV, DB = _native_attn_bwd90(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L, fp32, apb_pair, qkb)
+        fuse = _fuse90(A, D // H, qkm, fp32)
+        qkb = (2 if qkm else 1, qkvg, rqk, nq, nk, dqkvg, allp)
+        DQ, DK, DV, DB = _native_attn_bwd90(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L, fp32, apb_pair, qkb, fuse)
     elif h100 and fp32:
         DQ, DK, DV, DB = _tf32_attn_bwd(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L)
     elif h100:  # dq for the unscaled q, dbias natural units
@@ -1720,8 +1775,13 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         return dpair, dWf
 
     early = sd.run(1, pair_bwd) if not h100 and (fp32 or _pair_fused(h100, fp32, dpw)) else None
-    if qkb is None:
-        T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm)
+    pside = _pair_side(dev, A, apb_pair and native)
+    if pside is not None:  # H100: the pair backward beside the rest of the chain (joined with ``sd`` below)
+        dpair = torch.empty(R, dpw, device=dev, dtype=pdtype)
+        dWf, _keep = _apb_pair_bwd(p2, DB, W["Wf_l2"], pst, bu, L, H, dpw, dpair, pside)  # _keep: held until the join
+        early = dpair, dWf
+    if fuse != 3:
+        T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm, fuse)
     if "dqkvg" in f8p:
         dxa = f8.mm(*f8.q8(dqkvg, e5), f8w["dqkvg"])
     elif direct:
@@ -1820,6 +1880,8 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
             dpair = torch.empty(R, dpw, device=dev, dtype=pdtype)
             T.pair_ln_bwd(dph, p2, pst, dpair)
         sd.join()
+        if pside is not None:
+            pside.join()
         outs = _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab[: 2 * nexp * D], dWsq, qk)
         if up:  # the up-gate leaf (after the canonical ones): its own tensor
             outs = [*outs, dWab[2 * nexp * D :].to(params[len(outs)].dtype, copy=True)]
@@ -1831,6 +1893,8 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
             *_xgrad(DB, extra, H, L, LOG2E if apb_pair else 1.0),
         ]
     sd.join()  # dWn (side stream 0) is read below; the pair backward is in too
+    if pside is not None:
+        pside.join()
     dw12 = torch.zeros(2, cond.shape[-1], device=dev)
     if opt & 1:
         # the identity AdaLN: its tables read the raw conditioning (no LayerNorm of it, no folded LN weight)
