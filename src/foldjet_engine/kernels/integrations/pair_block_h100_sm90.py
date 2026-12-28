@@ -125,6 +125,8 @@ def _core(q, k, v, sbias, mask, length: int, transposed: bool = False) -> torch.
     qkv = (q.view(shp), k.view(shp), v.view(shp))
     keys = hs.key_args(mask, length)
     if h100_t64.odd64(length):  # the 64-granular cores take the plain orientation
+        if h100_t64.stream_serves(length, shp[0]):  # reads either orientation, unpadded
+            return h100_t64.fwd_odd(*qkv, sbias, hs.D**-0.5, False, **keys, **({"bias_transposed": True} if transposed else {}))[0]
         if transposed:
             sbias = sbias.transpose(-1, -2).contiguous()
         return h100_t64.fwd_odd(*qkv, h100_t64.pad_bias(sbias), hs.D**-0.5, False, **keys)[0]

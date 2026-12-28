@@ -147,6 +147,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **14** (2026-12-15): odd 64-multiple lengths (L % 128 == 64, L <= 960) run the fp16 inference core with native 64-granular tiles
   (triattn_h16_n64d_sm90.cu: two warpgroups share one K / V stage) instead of the tail-tile core on the padded bias: the work of L, not of L + 64
   (outputs change within the fp16 rounding of P; 128-multiples bitwise unchanged)
+- **16** (2026-12-28, d1): inference, d_pair 128 x 4 heads, L >= 256: the core is colabfold-cuda's exact 4-row x 3-query-tile stream kernel
+  (`streamRows16_4x3K`, P V summed in fp32, `ex2.approx` for every pair): core 0.78-0.93x, module 4-12 % faster; outputs change within rounding
+  (fp64 rms equal)
 - **16** (2026-12-28, cfp-b5, training): the query-side core backward (L >= 512, ``triattn_bwd_q8_sm90``) stages its per-step dbias partial in shared memory as [col block of 8][row][8 floats] (a 3-D no-swizzle TMA reduce-add box: the 128B-swizzled [row][32] tile had 2-way bank conflicts on every STS.64 / LDS.64) and reads Q / dO as wgmma shared-memory A operands (no A fragments in registers); same arithmetic and order, parameter gradients bitwise equal to 15 (L512 TriangleAttention train step -1.5 %)
 
 ### `cuda:5090_sm120`
@@ -213,6 +216,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **19** (2026-12-16): 64-channel heads at odd multiples of 64, inference: LayerNorm and the pair bias in one 64-native pass over the pair (h100_dh.ext_d64_front_n64; outputs bitwise unchanged)
 - **20** (2026-12-27): training of the ending node (d_pair 128 x 4 heads, no projection biases) on the fused kernels (front / core / tail / backward read the pair transposed) with the bias flipped between front and core and dbias flipped back, instead of the width-generic path (gradients not bitwise equal to the previous path: other kernels / reduction order; error vs fp64 lower in every tensor, deterministic; inference unchanged)
+- **21** (2026-12-28, d1): as TriangleAttention 16 (inference core on colabfold-cuda's 4x3 stream kernel, L >= 256)
 - **21** (2026-12-28, cfp-b5, training): as TriangleAttention 16 (query-side core backward: conflict-free dbias staging, Q / dO as shared-memory wgmma operands; bitwise the same gradients)
 
 ### `cuda:5090_sm120`
