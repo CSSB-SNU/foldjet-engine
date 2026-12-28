@@ -50,9 +50,10 @@ Names from `requirements/requirements_kernel.csv` (family `triangle_attention`);
 | `triangle_attention_fwd_fp16_sm90` | forward_infer | `triattn_fwd_h16` (`triattn_h16_sm90.cu`): the inference core on fp16 q / k / v / bias, bf16 out; takes the key mask (live key tiles counted in the kernel) and, for AF3's ending node from the one-kernel front, reads the bias tiles transposed |
 | `triangle_attention_tail_sm90` | forward | `tri_tail` (d128): `x + drop o ((sigmoid(g) o o) Wo^T [+ bo])` in one pass |
 | `triangle_attention_front_wide_sm90`, `triangle_attention_pack_wide_sm90` | forward_infer | `tri_front_wide` / `tri_pack_wide`: the d128 front design at d_pair 256, 8 heads (groups of four CTAs, one projection each) |
-| `triangle_attention_gate_bwd_sm90` | backward | `tri_gate_bwd` (d128): `dyd = dy o drop`, `du = dyd Wo`, do, dg, Delta per head, dWo partials, dpair seed = dy |
+| `triangle_attention_gate_bwd_sm90` | backward | `tri_gate_bwd` (d128): `dyd = dy o drop`, `du = dyd Wo`, do, dg, Delta per head, dWo partials, dpair seed = dy (only for the two-launch form of the head backward) |
 | `triangle_attention_bwd_kv_sm90`, `triangle_attention_bwd_q_sm90` | backward | `triattn_bwd_kv` / `triattn_bwd_q` (`triattn_bwd_sm90.cu`): key-owned dK / dV and query-owned dQ / dbias, P recomputed from the LSE (both paths) |
-| `triangle_attention_head_bwd_sm90` | backward | `tri_head_bwd` (d128): input gradient of the five projections, LN backward from recomputed statistics, bf16 TMA reduce-add into dpair |
+| `triangle_attention_head_wgrad_bwd_sm90` | backward | `tri_hw_bwd` (d128): `tri_head_bwd` and `tri_wgrad` in one launch, groups of four CTAs sharing each tile's L2 reads; `dpair = dy + dx` in the kernel |
+| `triangle_attention_head_bwd_sm90` | backward | `tri_head_bwd` (d128): input gradient of the five projections, LN backward from recomputed statistics, bf16 TMA reduce-add into dpair (`TRAIN_HW = False`: tests, A/B) |
 | `triangle_attention_wgrad_sm90`, `triangle_attention_wgrad_reduce_sm90`, `triangle_attention_param_finish_sm90` | backward | `tri_wgrad` (d128): weight / LN-parameter gradients from per-CTA partial slots, summed in a fixed order, then the parameter algebra `dW_t = gamma M_t + beta cs_t` |
 | `triangle_attention_generic_pack_sm90` | forward | glue `pack`: Wcat = [Wq; Wk; Wv; Wg; Wb (heads rounded up to 8 rows)] bf16 and Wo; 16-channel heads zero-padded to 32 |
 | `triangle_attention_generic_layernorm_fwd_sm90` | forward | glue `ln_fwd`: y = LN(x) (bf16, or fp16 for fp16 inference GEMMs) + fp32 mean / rstd; also the dh path's LN |
@@ -78,7 +79,7 @@ Names from `requirements/requirements_kernel.csv` (family `triangle_attention`);
 
 `cuda/h100_sm90.py`; raw PTX wgmma / TMA / mbarrier in `triattn_mod_sm90.cu` and `triattn_sm90.cu`, no CUTLASS or CuTe.
 Inference: front -> core (fp16 core, `INFERENCE_FP16 = True`) -> tail. Training: front -> bf16 core with LSE -> tail with the
-dropout scale; backward gate_bwd -> bwd_kv -> bwd_q -> head_bwd -> wgrad.
+dropout scale; backward gate_bwd -> bwd_kv -> bwd_q -> hw_bwd (head_bwd + wgrad in one launch).
 
 - **Front.** Tile = 128 rows (one (b, i), 128 consecutive j); warpgroup 0 is the TMA producer (weights once, x tiles through a
   two-stage ring), warpgroups 1 / 2 take rows 0-63 / 64-127. x is ldmatrix-loaded straight into the wgmma A-fragment layout and
@@ -118,6 +119,16 @@ dropout scale; backward gate_bwd -> bwd_kv -> bwd_q -> head_bwd -> wgrad.
   fp32 on CUDA cores, LN backward from recomputed statistics, bf16 TMA reduce-add into dpair. `tri_wgrad`: `M_t = xhat^T d_t`,
   `cs_t`, `B_h = xhat^T db` on the tensor core (db as a bf16 hi + lo pair, near-fp32); H100 has no tensor memory, so a CTA owns a
   pair of the four 128 x 128 fp32 accumulators (x is read twice).
+- **Head backward + parameter gradients in one launch** (`tri_hw_bwd`, `TRAIN_HW`, 2026-12-28). `tri_head_bwd` and `tri_wgrad` read the
+  same five tensors (x, dq, dk, dv, dg; T = 2 B L^2 128 bytes each), so as two launches those came from DRAM twice. Traffic of the
+  epilogue chain, in T: gate 3 read + 3 written, head 5 + 1 read + 1 written (the reduce-add into the seed), wgrad 5 = 18 T; now gate
+  3 + 2, one launch 6 + 1 = 12 T. CTAs come in groups of four walking the same two 128-row tiles: two head members (one tile each)
+  and `tri_wgrad`'s two pair members (both tiles); the producers of a group stay within one unit of each other (`HW_LAG`, a counter
+  per group in global memory; at 3 units the second read of a tile had left L2: 711 MB of DRAM reads at L 512 against 428 MB at 1). The
+  head member's ring holds four 16 KiB half-tiles and one x stage. dy is added in the kernel with the reduce-add's roundings, so dpair is
+  bit-identical; the parameter gradients are the same sums over other groups of tiles. Tried, no gain: the head's epilogue run under the
+  next tile's GEMM (a second 64-register accumulator: spills, 250 -> 326 us), wgrad's GEMMs run under the next tile's xhat (+-1 %),
+  three head members per group (507 -> 603 us at L 768).
 - Saved for the backward: q, k, v, g, sbias, o, lse.
 
 ## Wide fused front: d_pair = d_hidden = 256, 8 heads x 32 (inference)
