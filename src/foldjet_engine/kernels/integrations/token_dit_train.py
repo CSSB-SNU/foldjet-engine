@@ -325,7 +325,7 @@ _PART_RPB = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_PART_RPB", "")
 def _part_rpb(M: int) -> int:
     if _PART_RPB != "":
         return int(_PART_RPB)
-    return next((r for r in (16, 8, 4) if M >= 1024 * r), 2)
+    return next((r for r in (16, 8, 4) if 1024 * r <= M), 2)
 
 
 #: H100 bf16 backward: the QK-norm backward in the attention cores' epilogue (``attn_qkb.cuh``) instead of a row kernel over fp32 dQ / dK / dV
@@ -1239,7 +1239,9 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
     tf32_defs = sm90.tf32_defs(H, DH)
     bf_defs = sm90.fwd_defs(H, DH)  # attn_fwd / dq / dkv / dqb build defines of this layout (none at 16 x 48)
 
-    dq, dk, dv = (torch.empty_like(qs, dtype=torch.float32) for _ in range(3)) if qkb is None else (qs.new_empty(0, dtype=torch.float32),) * 3
+    dq, dk, dv = (
+        (torch.empty_like(qs, dtype=torch.float32) for _ in range(3)) if qkb is None else (qs.new_empty(0, dtype=torch.float32),) * 3
+    )
     qdefs = () if qkb is None else (f"QKB={qkb[0]}",)
 
     def core(name, defs):
@@ -1699,8 +1701,10 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm)
     if "dqkvg" in f8p:
         dxa = f8.mm(*f8.q8(dqkvg, e5), f8w["dqkvg"])
+    elif direct:
+        dxa = mm(dqkvg, Wqkvg, out=dG[:, D : 2 * D])
     else:
-        dxa = mm(dqkvg, Wqkvg, out=dG[:, D : 2 * D]) if direct else mm(dqkvg, Wqkvg)
+        dxa = mm(dqkvg, Wqkvg)
     if lf is not None:
         qkvgn = ["attention.to_query.weight", "attention.to_key.weight", "attention.to_value.weight", "attention.to_gate.weight"]
         sd.run(2, lambda: [_mm32(dqkvg[:, i * D : (i + 1) * D].t(), xa, out=lf[n]) for i, n in enumerate(qkvgn)])

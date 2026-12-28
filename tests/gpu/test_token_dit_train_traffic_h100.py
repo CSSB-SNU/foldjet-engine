@@ -76,7 +76,9 @@ def _rel(a, ref):
     return float((a.double() - ref.double()).norm() / ref.double().norm().clamp_min(1e-300))
 
 
-@pytest.mark.parametrize("name,A,L,rpb", [("miniworld", 3, 128, ""), ("miniworld", 4, 256, ""), ("miniworld", 48, 128, "16"), ("protenix", 1, 128, "")])
+@pytest.mark.parametrize(
+    "name,A,L,rpb", [("miniworld", 3, 128, ""), ("miniworld", 4, 256, ""), ("miniworld", 48, 128, "16"), ("protenix", 1, 128, "")]
+)
 def test_gradients_against_fp64(name, A, L, rpb) -> None:
     m, inp, dout = _case(name, A, L)
     gold = _step(copy.deepcopy(m).double().set_backend("pytorch").train(), inp, dout, torch.float64)

@@ -94,7 +94,9 @@ MIN_ROWS: int = int(os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_MIN_ROWS"
 #: the input, "hsave":
 #: the forward keeps h, "rx1b": x1 is the forward's own scratch (res_c reads it), not kept: the backward recomputes it from the input and y);
 #: FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES=0 restores the 3.0.1 route (bit-identical outputs and gradients either way)
-DEFAULT_BYTES: frozenset[str] = frozenset() if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES", "1") == "0" else frozenset(("nox", "hsave", "rx1b"))
+DEFAULT_BYTES: frozenset[str] = (
+    frozenset() if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES", "1") == "0" else frozenset(("nox", "hsave", "rx1b"))
+)
 #: round 4: ``res_adaln_b`` writes the e4m3 xt itself (``res_adaln_b_q8``) instead of a q8 pass over xt (the same 8-bit operands)
 FUSE_Q8: bool = os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_FUSE_Q8", "1") != "0"
 
