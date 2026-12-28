@@ -100,3 +100,46 @@ def test_graph_replay_equals_eager(L: int, kind: str) -> None:
         torch.cuda.synchronize()
         assert torch.equal(out[0], eager[0])
         assert torch.equal(out[1], eager[1])
+
+
+@pytest.mark.parametrize("heads", [4, 8, 10, 16])
+@pytest.mark.parametrize("L,N", [(128, 64), (256, 33), (384, 5), (512, 7)])
+def test_gate_and_head_counts(L: int, N: int, heads: int) -> None:
+    """The calls of the width-generic path: 4 - 16 heads whose rows are slices of one [q | k | v | g] tensor.  The gated kernel reads the
+    gate ahead of its epilogue: every (gate, lse, out) form must give the bits of the plain call, and u = sigmoid(g) o out."""
+    core = _core()
+    g = torch.Generator(device="cuda").manual_seed(L + N + heads)
+    qkvg = torch.randn(1, N, L, 4 * heads * D, device="cuda", generator=g).bfloat16()
+    q, k, v, gate = (qkvg[..., i * heads * D : (i + 1) * heads * D].unflatten(-1, (heads, D)) for i in range(4))
+    sbias = (torch.randn(1, heads, L, L, device="cuda", generator=g) / SCALE).bfloat16()
+    out, lse, _, none = core.triattn_fwd(q, k, v, sbias, SCALE, True)
+    assert none.numel() == 0
+    g_out, g_lse = _gold(q, k, v, sbias)
+    assert (out.double() - g_out).pow(2).mean().sqrt() < 4.5e-4
+    assert (lse.double() - g_lse).abs().max() < 7e-3
+    ref = torch.sigmoid(gate.double()) * out.double()
+    first = None
+    for want_lse in (True, False):
+        for want_out in (True, False):
+            o, s, _, u = core.triattn_fwd(q, k, v, sbias, SCALE, want_lse, gate, want_out)
+            assert torch.equal(o, out) if want_out else o.numel() == 0
+            assert torch.equal(s, lse) if want_lse else s.numel() == 0
+            assert ((u.double() - ref).abs() <= ref.abs() * 2.0**-8 + 1e-30).all()
+            first = u.clone() if first is None else first
+            assert torch.equal(u, first)
+
+
+@pytest.mark.parametrize("L", [256, 512])
+def test_gated_graph_replay_equals_eager(L: int) -> None:
+    core = _core()
+    q, k, v, sbias, gate = _inputs(L, 64, 1, "plain")
+    eager = core.triattn_fwd(q, k, v, sbias, SCALE, False, gate, False)[3].clone()
+    g0 = torch.zeros_like(gate)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        u = core.triattn_fwd(q, k, v, sbias, SCALE, False, g0, False)[3]
+    g0.copy_(gate)
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(u, eager)

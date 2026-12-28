@@ -73,7 +73,9 @@ constexpr float LMAX = 1.2980742146337069e33f;                   // 2^110: a spe
 #define TA_TAU 8.f        // forward: a tile raises a row's offset only when its maximum exceeds it by more than this many log2 units
 #endif
 // ORD1: the task order of TA_ORDER (query tile, row group, head).  SPEC: the speculative offset (the list is linked through FIX), else exact
-template <bool SPEC, bool ORD1>
+// GATED: the gate is applied (GATE / U are read / written).  A template form because the prefetched gate rows take 16 registers, which the
+// ungated form would pay for (3 % at S = 512)
+template <bool SPEC, bool ORD1, bool GATED>
 __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     int N, int H, int S, int ntasks, float scl,          // scl = scale * log2(e)
     const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] bf16 (rows may sit at a
@@ -307,6 +309,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     if (lane == 0) arrive(qe);
     return true;
   };
+  uint4 gpre[R][2];                                 // GATED: the gate at this lane's output words of the current task, loaded under its last key tile
   // one pair row of a finished task (b0, h0, qt0, g0): O_r / l_r -> bf16 -> out (a quad transposes its 4 x 4 words so each lane stores 16
   // contiguous bytes); LSE
   auto epilogue = [&](int r, int b0, int h0, int qt0, int g0, bool exact) {
@@ -333,8 +336,8 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
       const uint4 outw = quad_transpose(in, lane);
       const size_t orow = (size_t)row0(b0, n) + q0 + 8 * half;
       if (OUT != nullptr) *reinterpret_cast<uint4*>(OUT + orow * (H * D) + h0 * D + 8 * t4) = outw;
-      if (GATE != nullptr) {
-        const uint4 gv = __ldg(reinterpret_cast<const uint4*>(GATE + orow * ldg + h0 * D + 8 * t4));
+      if constexpr (GATED) {
+        const uint4 gv = gpre[r][half];
         const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w}, ow[4] = {outw.x, outw.y, outw.z, outw.w};
         uint32_t uw[4];
 #pragma unroll
@@ -368,6 +371,14 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
       X(0, 0);                                   // sub-step (0, 0): no previous PV
       pack();
       for (int j = 0; j < NK; ++j) {
+        if (GATED && j == NK - 1) {              // issued here, read in the epilogue: a load there is waited for (+13-44 % on a call)
+#pragma unroll
+          for (int r = 0; r < R; ++r) {
+            const size_t orow = (size_t)row0(b, g * R + r) + qt * BM + qrow + g8;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) gpre[r][half] = __ldg(reinterpret_cast<const uint4*>(GATE + (orow + 8 * half) * ldg + h * D + 8 * t4));
+          }
+        }
         step(j, 1);
         if (j + 1 < NK) step(j + 1, 0);
       }
@@ -457,7 +468,9 @@ std::vector<torch::Tensor> triattn_fwd(torch::Tensor q, torch::Tensor k, torch::
   auto& flags = flags_for(q.device());
   static bool attr = false;
   if (!attr) {
-    for (auto k : {triattn_fwd_sm90<false, false>, triattn_fwd_sm90<false, true>, triattn_fwd_sm90<true, false>, triattn_fwd_sm90<true, true>})
+    for (auto k : {triattn_fwd_sm90<false, false, false>, triattn_fwd_sm90<false, true, false>, triattn_fwd_sm90<true, false, false>,
+                   triattn_fwd_sm90<true, true, false>, triattn_fwd_sm90<false, false, true>, triattn_fwd_sm90<false, true, true>,
+                   triattn_fwd_sm90<true, false, true>, triattn_fwd_sm90<true, true, true>})
       C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
     attr = true;
   }
@@ -468,7 +481,9 @@ std::vector<torch::Tensor> triattn_fwd(torch::Tensor q, torch::Tensor k, torch::
   auto sched = torch::zeros({dyn ? 1 : 0}, q.options().dtype(torch::kInt32));
   // speculative offset (TA_SPEC): the tasks it could not absorb (a logit ~110 log2 units above the row's offset) are recomputed exactly by
   // the CTA that ran them, from a list linked through `fix`
-  const bool spec = TA_SPEC == 1 && S >= TA_SPEC_MINS;
+  // (S = 128: one key tile, so both forms use the same offset and nothing is recomputed; the speculative form has no task overlap, which with a
+  // gate and at most two tasks per CTA costs 1 % more than it gains)
+  const bool spec = TA_SPEC == 1 && (S >= TA_SPEC_MINS || (has_gate && S == BM && ntasks <= 2L * grid));
   auto fix = torch::empty({spec ? ntasks : 0}, q.options().dtype(torch::kInt32));
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   auto launch = [&](auto kernel, int* sch, int* fx) {
@@ -480,8 +495,14 @@ std::vector<torch::Tensor> triattn_fwd(torch::Tensor q, torch::Tensor k, torch::
   };
   int* sch = dyn ? sched.data_ptr<int>() : nullptr;
   const bool ord1 = TA_ORDER == 1 || (TA_ORDER == 2 && S >= TA_ORDER1_MINS);
-  if (spec) launch(ord1 ? triattn_fwd_sm90<true, true> : triattn_fwd_sm90<true, false>, sch, fix.data_ptr<int>());
-  else launch(ord1 ? triattn_fwd_sm90<false, true> : triattn_fwd_sm90<false, false>, sch, nullptr);
+  int* fx = spec ? fix.data_ptr<int>() : nullptr;
+  auto pick = [&](auto gated) {
+    constexpr bool G = decltype(gated)::value;
+    if (spec) launch(ord1 ? triattn_fwd_sm90<true, true, G> : triattn_fwd_sm90<true, false, G>, sch, fx);
+    else launch(ord1 ? triattn_fwd_sm90<false, true, G> : triattn_fwd_sm90<false, false, G>, sch, fx);
+  };
+  if (has_gate) pick(std::true_type{});
+  else pick(std::false_type{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {out, lse, flags, u};
 }
