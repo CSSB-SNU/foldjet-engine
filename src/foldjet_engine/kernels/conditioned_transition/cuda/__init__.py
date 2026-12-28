@@ -28,6 +28,7 @@ from . import token_dit_fp8 as _fp8
 from . import gemm_tf32 as _gemm_tf32
 from . import gemm_tf32_sk as _gemm_tf32_sk
 from . import dit_gemm_route as _dit_route  # [cf-a5 route] hunk 0/4
+from . import lt_nomemset as _lt  # [cfp-b6] memset-free cuBLASLt algorithms for the bf16 H100 GEMMs
 
 _dir = Path(__file__).parent
 STAT_W = 128  # kept for the runner's buffer layout (the Triton module's statistics width)
@@ -968,6 +969,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             _fp8.STATS["declined"] += 1
     # [cf-a5 route] hunk 1/4: colabfold-cuda's bf16 DiT GEMM forms for the q|k|v|g, out and squeeze products (None: cuBLAS as before)
     dgemm = _dit_route.for_call(single, wqkvg, wo, ws, fp32=fp32, b200=b200, f8=f8)
+    ltsel = None if f8 else _lt.for_call(single, fp32=fp32, b200=b200)  # [cfp-b6] None: the cuBLAS lines below, unchanged
     if f8:
         f8w = _fp8.weight_pack(
             key,
@@ -1081,7 +1083,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         else:
             y = dgemm.down(h) if dgemm is not None else None  # [cf-a5 route] hunk 4/4
             if y is None:
-                y = torch.mm(h, ws.t())
+                y = torch.mm(h, ws.t()) if ltsel is None else ltsel.mm(h, ws.t(), None, lambda: torch.mm(h, ws.t()))
         keep.append(h)  # (side stream: referenced until the join)
         return y
 
@@ -1158,7 +1160,12 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     elif gated or not fp32 or (b200 and _B200_NOGATE_GEMM):  # no gating query: the static pack's gate bias is +1e4 (above)
         qkvg = dgemm.qkvg(xa, bqkvg) if dgemm is not None else None  # [cf-a5 route] hunk 2/4
         if qkvg is None:
-            qkvg = torch.addmm(bqkvg[: 3 * D], xa, wqkvg[: 3 * D].t()) if fp32 else torch.addmm(bqkvg, xa, wqkvg.t())
+            if fp32:
+                qkvg = torch.addmm(bqkvg[: 3 * D], xa, wqkvg[: 3 * D].t())
+            elif ltsel is None:
+                qkvg = torch.addmm(bqkvg, xa, wqkvg.t())
+            else:
+                qkvg = ltsel.mm(xa, wqkvg.t(), bqkvg, lambda: torch.addmm(bqkvg, xa, wqkvg.t()))
     else:
         # fp32, no gating query: the core's gate columns hold +1e4 (sigmoid = 1); the TF32 GEMM writes the q | k columns only
         qkvg = single.new_empty((M, 3 * D))
@@ -1234,7 +1241,11 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         else:
             ya = dgemm.out(qkvg[:, :D]) if dgemm is not None else None  # [cf-a5 route] hunk 3/4
             if ya is None:
-                ya = torch.mm(qkvg[:, :D], wo.t())
+                ya = (
+                    torch.mm(qkvg[:, :D], wo.t())
+                    if ltsel is None
+                    else ltsel.mm(qkvg[:, :D], wo.t(), None, lambda: torch.mm(qkvg[:, :D], wo.t()))
+                )
     if f8 and "expand" in f8 and parallel:
         pass  # xt8 / sxt were made above (identity: by the attention's LN pass; otherwise one quantising row pass)
     elif f8 and "expand" in f8:
@@ -1465,6 +1476,10 @@ def prebuild(target, rows):
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
         yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
+    if holds("cond_transition_gemm_lt_nomemset"):  # [cfp-b6] memset-free cuBLASLt algorithms (lt_nomemset.py, inline extension)
+        from .lt_nomemset import ext as _lt_ext
+
+        yield _lt_ext
     if holds("cond_transition_gemm_bf16_persist"):  # [cf-a5 route]: colabfold-cuda's bf16 DiT GEMM forms (gemm_bf16_persist_sm90.cu)
         from .gemm_bf16_persist import DitGemm
 
