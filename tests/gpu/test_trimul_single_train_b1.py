@@ -1,5 +1,6 @@
 """H100 TriMul single-direction D128 training: the on-chip B1 kernel's vectorised (bf16x2) epilogue and interleaved LN rows (``B1_VEC``,
-``B1_LNI`` of ``single_output/kernel.cu``) are BIT-IDENTICAL to the scalar one-row-at-a-time loops they replace: output, input gradient and
+``B1_LNI`` of ``single_output/kernel.cu``; both compared with the lane = channel LayerNorm passes, ``B1_LNCF=0``) are BIT-IDENTICAL to the scalar
+one-row-at-a-time loops they replace: output, input gradient and
 every parameter gradient of the module (outgoing / incoming, B 1 and 2, fp32 masters and bf16 parameters)."""
 
 import pytest
@@ -37,10 +38,13 @@ def test_b1_vector_epilogue_and_interleaved_ln_are_bit_identical(
     x = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16().requires_grad_()
     mask = torch.rand(batch, length, device="cuda", generator=g) > 0.08
     dy = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16()
+    original_build = SO.build
+    monkeypatch.setattr(SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_LNCF=0",)))
     torch.manual_seed(3)
     served = _run(m, x, mask, dy)
-    original_build = SO.build
-    monkeypatch.setattr(SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_VEC=0", "-DB1_LNI=1")))
+    monkeypatch.setattr(
+        SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_LNCF=0", "-DB1_VEC=0", "-DB1_LNI=1"))
+    )
     torch.manual_seed(3)
     scalar = _run(m, x, mask, dy)
     for a, b in zip(served, scalar, strict=True):
@@ -65,10 +69,11 @@ def test_b1_packed_gate_epilogue_is_bit_identical(outgoing: bool, batch: int, ma
     x = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16().requires_grad_()
     mask = torch.rand(batch, length, device="cuda", generator=g) > 0.08
     dy = torch.randn(batch, length, length, 128, device="cuda", generator=g).bfloat16()
+    original_build = SO.build
+    monkeypatch.setattr(SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_LNCF=0",)))
     torch.manual_seed(3)
     served = _run(m, x, mask, dy)
-    original_build = SO.build
-    monkeypatch.setattr(SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_PK=0",)))
+    monkeypatch.setattr(SO, "build", lambda debug=False, master=False: original_build(debug, master, ("-DB1_LNCF=0", "-DB1_PK=0")))
     torch.manual_seed(3)
     scalar = _run(m, x, mask, dy)
     for a, b in zip(served, scalar, strict=True):

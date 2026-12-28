@@ -101,6 +101,18 @@ bf16x2 (the product of two bf16 is exact in fp32, so one rounding as before; `si
 the bulk stores have read them (`B7_EARLY_FREE`, as the bidirectional B7) and stages the dx tile in the dg buffer, releasing it before the dx store.
 Module forward + backward vs 2.5.9 (eager, interleaved in one process, master weights, B1): L256 / 384 1.00x (host-bound), L512 0.98 / 0.99x, L768 0.91x
 (outgoing / incoming).
+Bank conflicts (2026-12-28, audit D3; `B1_LNCF`, default 3): ncu counted 49 % shared-memory bank conflicts in `single_b1` (9.4 M excess wavefronts of 19.4 M at L512), all of
+them in the three LayerNorm passes that read / write the TMA-swizzled, transposed tri tile (row = channel, 128 B = 64 tokens): with lane = channel and ONE token per
+access, the 32 rows share one granule position after the swizzle xor and cover 8 banks (4-way). The new passes keep the channels per lane (`c = lane + 32 m`, so the
+dgamma / dbeta accumulators stay 4 + 4 registers) but read the token PAIR `(g + u) % 4` (g = lane / 8, u = step) as one 32-bit word: four lane groups hit four words of
+the granule, the eight lanes of a group eight granules (32 distinct banks); the per-token sums are 4 lane terms, an 8-lane butterfly and an exchange over the four groups
+(`red_slots`: the same fp32 sums in another order), the transposed dx write-back is one 32-bit store per pair. Excess wavefronts 9.4 M -> 0. A 16-channels-per-lane variant
+(one token pair per lane group, 32 accumulators) ran as fast (258 vs 256 us) but needed 108-336 B of register spills at 255 registers (the allocation flips with unrelated edits) and was dropped. L512, B1, graph, flush_l2, standalone `single_b1` + reduce 291 -> 256 us (0.88x), `single_output` (forward) 370 -> 332 us; module TriangleMultiplication D128
+train L256 / L512 0.966-0.970x; PairformerBlock L512 train graph 0.988x; other widths unchanged. Not bit-identical (summation order): the float64-gold errors of y, dx and
+all parameter gradients equal the lane = channel passes' (`tests/gpu/test_trimul_single_b1_ln_conflicts.py`).
+Audit D5 (`mw_b200style_k1_direct_bal`, pf_eval) re-measured, not a defect: the D128 K1 (`K1Cfg<128,128,false,6,32,8,2,1>`) has 128 registers and no spill (the 648 B
+of the audit table are the 308 + 340 B of the Mol-1 `K1Cfg<448,224,...>` instance with the same entry name), and its 14 % "bank conflicts" have 0 excess wavefronts
+(ncu "L1 Wavefronts Shared Excessive" = 0 on every instruction): they are the extra wavefronts of 128-bit `lds` / `stmatrix.x4` accesses and the wgmma operand reads.
 
 ### D64 (`h100_d64_b200gate.py`, `h100_uni_d64_b200gate.py`)
 
