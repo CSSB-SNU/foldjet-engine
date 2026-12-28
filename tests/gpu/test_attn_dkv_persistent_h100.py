@@ -102,13 +102,13 @@ def test_every_token_dit_build_against_fp64(heads: int, d: int, dbias: str, empt
 
 @pytest.mark.parametrize("heads,d", [(8, 384), (12, 384), (16, 384), (24, 384), (16, 512)])
 def test_every_attention_pair_bias_build_against_fp64(heads: int, d: int):
-    from foldjet_engine.kernels.augmented_attention.cuda import _apb_training_defs
+    from foldjet_engine.kernels.augmented_attention.cuda import _apb_dkv_defs
     from foldjet_engine.kernels.augmented_attention.cuda.apb import GEOMETRY
 
     real, padded = GEOMETRY[(heads, d)]
     for L in (64, 192, 768):  # odd multiples of 64, and more jobs than SMs
         ops, gold = _case(1, L, False, heads, padded, scale=real**-0.5)
-        run, out = _launch((*_apb_training_defs(heads, d), "DBIAS=0", "APB_KS=1"), ops, 1, L)
+        run, out = _launch(_apb_dkv_defs(heads, d), ops, 1, L)
         run()
         _check_gold(out, gold)
 

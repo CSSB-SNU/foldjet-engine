@@ -54,6 +54,10 @@ _APB_KS = {"fwd": 1, "inf": 1, "dq": 1, "dkv": 1}
 # The one-warpgroup AttentionPairBias builds keep the 32-thread producer (no setmaxnreg split): with one consumer warpgroup the split takes
 # 256 threads per CTA instead of 160. H100, d_pair 128, training step: the split is 1.6-2.5 % slower at L768 and 0.2-2 % at L512 (graph, L2 flush, 4 jobs).
 _APB_RSPLIT = "RSPLIT=0"
+# Their dK / dV pass keeps one CTA per job in the head-major order (the token DiT builds walk the jobs with persistent CTAs, heads fastest):
+# the forked pair backward holds 66-124 SMs beside it, and CTAs that hold the rest for several jobs cost the training step up to 1 % at
+# 16 heads, d_pair 128, L512 / 768, although the pass alone is faster (H100, graph, L2 flush). The same bits either way.
+_APB_DKV_JOBS = ("PERSIST=0", "HFIRST=0")
 
 
 @functools.lru_cache(maxsize=None)
@@ -148,6 +152,10 @@ def _apb_training_defs(heads: int, d: int):
     )
 
 
+def _apb_dkv_defs(heads: int, d: int):
+    return (*_apb_training_defs(heads, d), "DBIAS=0", f"APB_KS={_APB_KS['dkv']}", *_APB_DKV_JOBS)
+
+
 def apb_forward(q, k, v, bias, L, heads: int = 8, d: int = 384):
     """Natural-unit packed column views; B200's saved O/LSE lifetimes on Hopper."""
     O = torch.empty_like(q, memory_format=torch.contiguous_format, dtype=torch.float32)
@@ -178,7 +186,7 @@ def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384, a
     _ext("attn_dq", defs + (f"APB_KS={_APB_KS['dq']}",)).apb_dqb(q, k, v, dob, bias, LSE, Dd, DQ, DB)
     if after_dqb is not None:
         after_dqb(DB)
-    _ext("attn_dkv", defs + ("DBIAS=0", f"APB_KS={_APB_KS['dkv']}")).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
+    _ext("attn_dkv", _apb_dkv_defs(heads, d)).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
     return DQ, DK, DV, DB
 
 
@@ -609,7 +617,7 @@ def prebuild(target, rows):
                 ext("attn_fwd", td)
                 ext("attn_fwd", (*td, f"APB_KS={_APB_KS['fwd']}"))
                 ext("attn_dq", (*td, f"APB_KS={_APB_KS['dq']}"))
-                ext("attn_dkv", (*td, "DBIAS=0", f"APB_KS={_APB_KS['dkv']}"))
+                ext("attn_dkv", _apb_dkv_defs(heads, d))
         # AttentionPairBias with float32 activations: the TF32 core (attn_tf32.cu) at the padded layout of each head shape (head width 48
         # / 64 stay, every other width pads to 32): the forward / inference build, and the backward build for a layout some train row has
         # (every layout has train rows)
