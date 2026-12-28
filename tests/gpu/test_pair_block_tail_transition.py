@@ -4,7 +4,7 @@ and the pair Transition in one kernel, H100, bf16, d_pair 128.
 Claims tested: (1) the fused call is TAKEN where ``pair_block_h100_sm90.refusal`` says so; (2) its output equals the unfused composition
 (``tri_atten_ending`` then ``transition_pair``, each on its own cuda kernels) BIT FOR BIT, at L 128 .. 768, B 1 / 5, with a key mask, for
 both bias orientations (the miniworld block, AF3's); (3) fp64 gold: its error is no worse than the unfused block's (they are equal);
-(4) graph replay == eager; (5) a call that records autograd, or runs live dropout, or has L off the 128 grid is refused (the unfused path
+(4) graph replay == eager; (5) a call that records autograd, or runs live dropout, or has L off the 64 grid is refused (the unfused path
 serves it)."""
 
 import pytest
@@ -33,12 +33,12 @@ def _inputs(b: int, length: int, masked: bool):
 
 
 def _run(m, pair, mask, enabled: bool):
-    old, fused.ENABLED = fused.ENABLED, enabled
+    old, fused.FUSE = fused.FUSE, "D" if enabled else ""
     try:
         with torch.no_grad():
             return m(pair, mask)
     finally:
-        fused.ENABLED = old
+        fused.FUSE = old
 
 
 @torch.no_grad()
@@ -54,6 +54,8 @@ def _taken(m, pair, mask) -> bool:
         (1, 128, False),
         (1, 128, True),
         (5, 128, True),
+        (1, 192, True),
+        (5, 320, False),
         (1, 256, True),
         (5, 256, False),
         (1, 384, True),
@@ -123,9 +125,9 @@ def test_refusals():
     m.train()
     assert fused.refusal(m.tri_atten_ending, m.transition_pair, x, mask) is not None
     m.eval()
-    # a length off the 128 grid
-    p192, m192 = _inputs(1, 192, True)
-    assert fused.refusal(m.tri_atten_ending, m.transition_pair, p192, m192) is not None
+    # a length off the 64 grid
+    p160, m160 = _inputs(1, 160, True)
+    assert fused.refusal(m.tri_atten_ending, m.transition_pair, p160, m160) is not None
     # a block with a pytorch child
     m.transition_pair.set_backend("pytorch")
     assert "cuda backend" in fused.refusal(m.tri_atten_ending, m.transition_pair, x, mask)
