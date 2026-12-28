@@ -133,3 +133,34 @@ def test_graph_replay_is_eager(A) -> None:
         graph.replay()
     torch.cuda.synchronize()
     assert [k for k in eager if not torch.equal(eager[k], got[k])] == []
+
+
+def test_direct_gemms_through_the_algorithm_selector() -> None:
+    """From ``lt_nomemset.FAST_ROWS`` rows on the dxt / dxa products may run another cuBLASLt algorithm: it writes into dG too, same bits."""
+    m, inp, dout = _case("miniworld", 48, 128)
+    cu = typing.cast(typing.Any, C.cast(m, "master")).train().set_backend("cuda")
+    with _route(direct=False):
+        old = _step(cu, inp, dout)
+    with _route():
+        new = _step(cu, inp, dout)
+    assert [k for k in old if not torch.equal(old[k], new[k])] == []
+
+
+@pytest.mark.parametrize("K,N", [(1536, 768), (3072, 768)])
+def test_selected_algorithm_writes_a_strided_output(K, N) -> None:
+    from foldjet_engine.kernels.conditioned_transition.cuda import lt_nomemset as LT
+
+    g = torch.Generator("cuda").manual_seed(K)
+    a, w = (torch.randn(*s, device="cuda", dtype=torch.bfloat16, generator=g) for s in ((24576, K), (K, N)))
+    ref, e = torch.mm(a, w), LT.ext()
+    big = torch.full((24576, 4 * N), 7.0, device="cuda", dtype=torch.bfloat16)
+    out, same = big[:, N : 2 * N], 0
+    for i in range(e.lt_count(a, w, a, False, False, LT.N_REQ, out)):
+        got = e.lt_mm(a, w, a, False, False, i, LT.N_REQ, out)
+        assert got.data_ptr() == out.data_ptr()
+        assert _rel(got, ref) < 3e-3
+        same += torch.equal(got, ref)
+        assert bool((big[:, :N] == 7).all() and (big[:, 2 * N :] == 7).all())  # the neighbouring columns stay
+    s = LT.Selector(torch.device("cuda", 0))
+    got = s.mm(a, w, None, lambda: torch.mm(a, w, out=out), out=out)
+    assert same and torch.equal(got, ref) and got.data_ptr() == out.data_ptr() and not [x for x in s.errors if "probe:" in x]
