@@ -1,5 +1,5 @@
 """H100 TriangleAttention training backward, query side: the row-split kernel (two warpgroups sum their dbias partials in shared
-memory, ``TB_Q8``, used from S = 512) against the one-warpgroup-per-row-block kernel (``TB_Q8=0``) and an fp64 reference:
+memory, used above S = 512 and forced here by ``TB_Q8=2``) against the one-warpgroup-per-row-block kernel (``TB_Q8=0``) and an fp64 reference:
 dq bitwise the same, dbias within fp32 summation order, both runs bitwise equal (deterministic), any slab count."""
 
 import pytest
@@ -30,7 +30,7 @@ def test_rowsplit_matches(n_rows, heads, slabs, pair_rows):
     q, k, v, do = (torch.randn(shp, device="cuda", dtype=torch.bfloat16) for _ in range(4))
     sb = torch.randn(1, H, L, L, device="cuda", dtype=torch.bfloat16)
     o, lse, _, _ = hs._core().triattn_fwd(q, k, v, sb, 32**-0.5, True)
-    new, old = hs._bwd(), hs._bwd(("TB_Q8=0",))
+    new, old = hs._bwd(("TB_Q8=2",)), hs._bwd(("TB_Q8=0",))
     delta = old.triattn_delta(do, o.view(shp))
 
     def run(e):
