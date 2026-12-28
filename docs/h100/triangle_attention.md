@@ -48,8 +48,8 @@ Names from `requirements/requirements_kernel.csv` (family `triangle_attention`);
 | `triangle_attention_front_sm90` | forward | `tri_front` (d128): LN in registers + q / k / v / g + head-major `bf16(bias / scale)`, masked keys -inf |
 | `triangle_attention_fwd_sm90` | forward | `triattn_fwd` (`triattn_sm90.cu`): bf16 attention core, head dim 32, base-2 LSE when the backward needs it, optional gate epilogue |
 | `triangle_attention_fwd_fp16_sm90` | forward_infer | `triattn_fwd_h16` (`triattn_h16_sm90.cu`): the inference core on fp16 q / k / v / bias, bf16 out; takes the key mask (live key tiles counted in the kernel) and, for AF3's ending node from the one-kernel front, reads the bias tiles transposed |
-| `triangle_attention_fwd_stream_sm90` | forward_infer | `triattn_stream` (`triattn_stream_cf_sm90.cu`, device code from colabfold-cuda): the d_pair-128 inference core above L 256 (and of batches at L 192), tasks of 4 pair rows x 3 query tiles; see "Streaming core" |
-| `triangle_attention_fwd_short_sm90` | forward_infer | `triattn_short` (`triattn_short_cf_sm90.cu`, device code from colabfold-cuda): the d_pair-128 inference core at L 64 - 256, the bias of a head x query tiles resident in the block; see "Resident-bias core" |
+| `triangle_attention_fwd_stream_sm90` | forward_infer | `triattn_stream` (`triattn_stream_cf_sm90.cu`, device code from colabfold-cuda): the inference core of 32-channel heads (with a gate: "Wide form") above L 256 (and of batches at L 192), tasks of 4 pair rows x 3 query tiles; see "Streaming core" |
+| `triangle_attention_fwd_short_sm90` | forward_infer | `triattn_short` (`triattn_short_cf_sm90.cu`, device code from colabfold-cuda): the inference core of 32-channel heads (with a gate: "Wide form") at L 64 - 256, the bias of a head x query tiles resident in the block; see "Resident-bias core" |
 | `triangle_attention_tail_sm90` | forward | `tri_tail` (d128): `x + drop o ((sigmoid(g) o o) Wo^T [+ bo])` in one pass |
 | `triangle_attention_front_wide_sm90`, `triangle_attention_pack_wide_sm90` | forward_infer | `tri_front_wide` / `tri_pack_wide`: the d128 front design at d_pair 256, 8 heads (groups of four CTAs, one projection each) |
 | `triangle_attention_gate_bwd_sm90` | backward | `tri_gate_bwd` (d128): `dyd = dy o drop`, `du = dyd Wo`, do, dg, Delta per head, dWo partials, dpair seed = dy (only for the two-launch form of the head backward) |
@@ -183,6 +183,33 @@ Batches of 2 / 4 / 8 / 16 (ratio to the fp16 cores): L 64 0.80 / 0.78 / 0.82 / 0
 Error against fp64 (rms, L 64 - 256): 1.91e-3 - 2.04e-3, the fp16 cores 1.89e-3 - 2.05e-3.
 No spills and no C7512 (one fp32 sum + two logit tiles in 112 registers).
 
+### Wide form of the two cores: a gate, 2 - 16 heads (inference)
+
+The width-generic path and the wide front (d_pair 256 - 512, 8 - 16 heads x 32; also d_pair 64 with 32-channel heads) leave the gate to the core's epilogue,
+u = sigmoid(g) o, with the fp16 core's roundings (o to bf16, then u). Separate template instances take it (`WIDE` / `GATED`); the d_pair-128 instances keep their
+instructions. `core_stream`: the gate tiles of an item are one more ring stage behind its key tiles, so they arrive under the last P V. Read from global memory in the
+epilogue instead they cost 60 us at L 384 x 8 heads (0.99 of the fp16 core against 0.84). `core_short`: the gate comes with the queries in their slot, as in upstream's gated layout.
+Operands may be views at a row stride (the GEMM route's q | k | v | g).
+
+Task order of `core_stream`: query tiles, heads of a group, row groups, head groups; the group is the most heads whose bias fits 32 MiB (`WIDE_BIAS_L2`), so all of them
+up to L 1024 at 16 heads, 4 at L 1536 and 2048. Smaller groups were 0 - 5 % slower up to L 768 without a gate and within 2 % with one; at L 1536 / 2048 four heads beat
+one or two (20 MiB, the fp16 core's limit) by 2 - 8 % in most cells. `core_short` keeps its bias resident, the order does not matter to it.
+
+Route (`h100_t64.cf_route`, with a gate; planes = batch x heads): L 64 and 256 `core_short`; L 192 `core_stream` from 8 planes, else `core_short`; L 128 `core_stream` from 8 planes,
+`core_short` up to 2, else the fp16 core (4 heads: 2 - 3 % slower); above, `core_stream`. At L 128 and 256 without a fused front the path ran on bf16 operands;
+it now makes fp16 ones where a core serves it, except d_pair 320 at L 128 (a tie). AF3's ending node hands the bias over as its rows have it at the odd multiples of 64 too.
+
+Core with a gate, us (graph replay, L2 flushed, same process, median of 3 jobs), and its ratio to the fp16 core:
+
+| L | 64 | 128 | 192 | 256 | 320 | 384 | 512 | 640 | 768 | 1024 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 8 heads, fp16 cores | 14.7 | 30.5 | 66.0 | 108.9 | 211.3 | 256.6 | 529.6 | 945 | 1545 | 3535 |
+| 8 heads | 12.4 (0.85) | 27.1 (0.89) | 48.7 (0.74) | 79.2 (0.73) | 140.4 (0.67) | 215.2 (0.84) | 453.5 (0.86) | 822 (0.87) | 1357 (0.88) | 3152 (0.89) |
+| 16 heads, fp16 cores | 22.8 | 47.0 | 119.8 | 187.8 | 389.0 | 486.7 | 1026 | 1868 | 3118 | 7260 |
+| 16 heads | 18.6 (0.82) | 43.3 (0.92) | 84.2 (0.70) | 147.9 (0.79) | 262.4 (0.67) | 407.1 (0.84) | 876 (0.85) | 1630 (0.87) | 2790 (0.89) | 6686 (0.92) |
+
+At L 1152 - 2048 (4 - 16 heads, one job): 0.83 - 0.97. Error against fp64 (rms, with the gate): within 0.5 % of the fp16 core's (2.49e-3 - 2.71e-3).
+
 ## Wide fused front: d_pair = d_hidden = 256, 8 heads x 32 (inference)
 
 `h100_sm90.inference_wide`. [Wq; Wk; Wv; Wg] (512 KiB) does not fit one CTA: CTAs come in groups of four, CTA `4n + p` holding
@@ -223,7 +250,7 @@ residual kernels and cuBLAS GEMMs (bf16 in, fp32 accumulate).
   -> 0.033-0.035 (0.035); L256 0.111-0.118 -> 0.093-0.098 (0.101-0.102); L512 0.449-0.465 -> 0.416-0.422 (0.458-0.464).
 - fp16 inference with the unfused front at d_pair 128 < C <= 512 (AF3 / Protenix d_pair 384 x 12 heads x 32; `FRONT_LNB`, default on; 2026-11-15): the
   pair bias comes out of the LayerNorm kernel (`ln_bias_fwd`: LN rows in shared memory, the bias GEMM on `mma.sync` m16n8k16 -- the bits of the cuBLAS
-  fp16 bias GEMM -- stored head-major, scaled and masked), no `y` / `[L^2, Hp]` round trip and no `front_bias` kernel. Starting node only (`not trans`);
+  fp16 bias GEMM -- stored head-major, scaled and masked), no `y` / `[L^2, Hp]` round trip and no `front_bias` kernel. Starting node only (`not trans`: the ending node is 5 - 13 % faster on the LayerNorm kernel + the bias GEMM at d_pair 320 - 512);
   the row-blocked path (L >= 2048) calls `ln_bias_blocks` per block (no `y` written, the q | k | v | g GEMM re-reads the pair). Module output
   bit-identical (`tests/gpu/test_triattn_h100_front_lnb.py`). Measured on the module (warm): +0.5..1.7 % at L256-1536, within noise at L2048.
 - backward: `gate_bwd_in` -> `du = ddrop Wo`, `dWo = ddrop^T u` (fp32 result) -> `gate_bwd_out` -> `triattn_bwd_kv` /

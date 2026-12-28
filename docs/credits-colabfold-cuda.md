@@ -128,6 +128,7 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - changed: fp32 P V sums in the 4x3 form (upstream: fp16 sums, V / 256, a rerun after an overflow), separate q / k / v buffers, bias / scale operand,
   bf16 output, batches, dead key tiles skipped from the key mask, bias read in either orientation.  Not taken: the fold exponential and every other
   `--approx` branch, e4m3 operands, environment switches
+- the wide form (template flag `WIDE`, engine code): the gate as one more ring stage behind the key tiles and u = sigmoid(g) o in the epilogue, tasks grouped by heads
 - contributors of the upstream file's history: sokrypton <so3@mit.edu> (171 commits); `Co-authored-by` trailers: Stanislav S Moroz (s2-m), BIO-RAT,
   Alex Naka, Travis Pinney, Danial Gharaie, Zhen Cao, Sanjyot Shenoy, SanggeunParrk, Ramith Hettiarachchi, and the AI agents named in the trailers
   (Claude, ChatGPT, Gemini)
@@ -141,6 +142,7 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - changed: 1 - 4 whole key tiles (upstream: 4, with a short last one), an item shape of 4 rows x 1 query tile besides 2 x 2, separate q / k / v buffers, bias / scale
   operand, bf16 output, batches, dead key tiles skipped from the key mask, bias read in either orientation.  Not taken: every `--approx` branch, e4m3 operands,
   environment switches
+- the gated form (template flag `GATED`): upstream's own layout with the gate behind the queries in their slot; the sigmoid and its roundings are the engine's
 - contributors: as for the 4 x 3 core (the same file)
 
 ## PairformerBlock boundary kernels (device code)

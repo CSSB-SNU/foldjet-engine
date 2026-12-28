@@ -119,8 +119,8 @@ def test_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
     monkeypatch.delenv("FJE_T64_INFER", raising=False)
-    monkeypatch.setattr(t64, "core_short", lambda: SimpleNamespace(triattn_short=lambda *a: "short"))
-    monkeypatch.setattr(t64, "core_stream", lambda: SimpleNamespace(triattn_stream=lambda *a: "stream"))
+    monkeypatch.setattr(t64, "core_short", lambda: SimpleNamespace(triattn_short=lambda *a, **k: "short"))
+    monkeypatch.setattr(t64, "core_stream", lambda: SimpleNamespace(triattn_stream=lambda *a, **k: "stream"))
 
     def core(L, B):
         x = torch.empty(B, L, L, 4, 32, dtype=torch.half)

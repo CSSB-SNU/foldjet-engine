@@ -149,7 +149,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   (outputs change within the fp16 rounding of P; 128-multiples bitwise unchanged)
 - **16** (2026-12-28, d1): inference, d_pair 128 x 4 heads: L 64-256 run on colabfold-cuda's exact `flash90K` as its `shortBias200` builds it (module 7-22 % faster), L > 256 on colabfold-cuda's exact 4-row x 3-query-tile stream kernel
   (`streamRows16_4x3K`, P V summed in fp32, `ex2.approx` for every pair): core 0.78-0.93x, module 4-12 % faster; outputs change within rounding
-  (fp64 rms equal)
+  (fp64 rms equal). The same cores with the gate in their epilogue serve the 32-channel heads of d_pair 64 and 256-512 (module 1-25 % faster at 256-512; not
+  d_pair 320 at L 128)
 - **16** (2026-12-28, cfp-b5, training): the query-side core backward (L >= 512, ``triattn_bwd_q8_sm90``) stages its per-step dbias partial in shared memory as [col block of 8][row][8 floats] (a 3-D no-swizzle TMA reduce-add box: the 128B-swizzled [row][32] tile had 2-way bank conflicts on every STS.64 / LDS.64) and reads Q / dO as wgmma shared-memory A operands (no A fragments in registers); same arithmetic and order, parameter gradients bitwise equal to 15 (L512 TriangleAttention train step -1.5 %)
 
 ### `cuda:5090_sm120`
@@ -216,7 +217,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **19** (2026-12-16): 64-channel heads at odd multiples of 64, inference: LayerNorm and the pair bias in one 64-native pass over the pair (h100_dh.ext_d64_front_n64; outputs bitwise unchanged)
 - **20** (2026-12-27): training of the ending node (d_pair 128 x 4 heads, no projection biases) on the fused kernels (front / core / tail / backward read the pair transposed) with the bias flipped between front and core and dbias flipped back, instead of the width-generic path (gradients not bitwise equal to the previous path: other kernels / reduction order; error vs fp64 lower in every tensor, deterministic; inference unchanged)
-- **21** (2026-12-28, d1): as TriangleAttention 16 (inference cores on colabfold-cuda's short and 4x3 stream kernels, L >= 64)
+- **21** (2026-12-28, d1): as TriangleAttention 16 (inference cores on colabfold-cuda's short and 4x3 stream kernels, L >= 64; d_pair 256 x 8 heads included)
 - **21** (2026-12-28, cfp-b5, training): as TriangleAttention 16 (query-side core backward: conflict-free dbias staging, Q / dO as shared-memory wgmma operands; bitwise the same gradients)
 
 ### `cuda:5090_sm120`
@@ -265,7 +266,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
-- **15** (2026-12-28): as _TriangleAttentionFp32Softmax 19.
+- **15** (2026-12-28): as _TriangleAttentionFp32Softmax 19. Inference with 32-channel heads: the gated cores of TriangleAttention 16 (d1).
 - **3**: stays 3: no Chai-1 shape takes the d_pair 128 x 4 heads or the d_pair 256 x 8 heads path
 - **4** (2026-11-13): inference with heads of 32 (d_pair 64, d_hidden 128) on the width-generic kernels and the fp16 core (the ending
   node's untransposed output in their out-projection; outputs change within rounding), 64-channel heads skip the dead key tiles
@@ -283,7 +284,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
-- **14** (2026-12-28): as _TriangleAttentionFp32Softmax 19.
+- **14** (2026-12-28): as _TriangleAttentionFp32Softmax 19. Inference with 32-channel heads: the gated cores of TriangleAttention 16 (d1).
 - **3**: stays 3 (as TriangleAttentionChai1)
 - **4** (2026-11-13): the dead key tiles skipped on the h100_dh core (bitwise)
 - **5**: the wgmma core of 64-channel heads (as TriangleAttentionChai1 5)

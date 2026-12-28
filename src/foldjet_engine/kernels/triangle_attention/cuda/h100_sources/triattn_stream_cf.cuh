@@ -37,6 +37,8 @@ struct Params {
   float c;                                              // [fje] scale * log2(e), rounded to fp16
   uint32_t c2;                                          // [fje] c as an fp16 pair
   int tailP, tailE, tailHA, tailHB, tailTotS;
+  CUtensorMap mg;                                       // [fje] WIDE: the gate g, [rows][n][H * 32] fp16 (gate_h16) or bf16, box (32, 64, 4), no swizzle
+  int has_gate, gate_h16, hg;                           // [fje] WIDE: out = sigmoid(g) o; heads a group (see itemAt), a divisor of heads
 };
 
 inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
@@ -168,9 +170,24 @@ struct PVAcc {
     return *reinterpret_cast<const uint32_t*>(&r);
   }
 };
+// [fje] u = sigmoid(g) o on the bf16-rounded o of 8 channels, the roundings of the engine's fp16 core (triattn_h16_sm90.cu)
+CFS_DEVI uint4 gated(uint4 o4, uint4 g4, int gate_h16) {
+  const uint32_t ow[4] = {o4.x, o4.y, o4.z, o4.w}, gw[4] = {g4.x, g4.y, g4.z, g4.w};
+  uint32_t uw[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 gg = gate_h16 ? __half22float2(asH2(gw[i])) : __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gw[i]));
+    const float2 oo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ow[i]));
+    const __nv_bfloat162 r = __floats2bfloat162_rn(oo.x / (1.f + __expf(-gg.x)), oo.y / (1.f + __expf(-gg.y)));
+    uw[i] = *reinterpret_cast<const uint32_t*>(&r);
+  }
+  return make_uint4(uw[0], uw[1], uw[2], uw[3]);
+}
 // One item: 4 pair rows x 3 (or 2) query tiles of one head; warpgroup w of the four consumers holds row w for every query tile, the fifth warpgroup
 // issues the TMA loads.  BT: the bias plane is stored [key][query].  A row's peak is renewed (and its sums rescaled) when a logit exceeds it by 8.
-template <bool BT>
+// [fje] WIDE: many heads and / or a gate.  Items go through the row groups of hg heads before the next hg heads (their bias stays in L2).  The gate of an item
+// is one more ring stage behind its key tiles, so it arrives under the last P V; the epilogue applies it.
+template <bool BT, bool WIDE = false>
 __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_constant__ Params p) {
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + O_BARS);
@@ -197,9 +214,19 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
       if (c + k * G >= p.items) return false;
       item = tailBalItem(p, k, c, G, qtp, nTrip);
     }
-    const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
-    h = rem / qtp; row0 = rg * 4;
-    const int qi = rem - h * qtp;
+    int qi;
+    if constexpr (WIDE) {                            // [fje]
+      const int rgB = n / 4, sets = heads / p.hg;
+      int t = item / qtp;
+      qi = item - t * qtp;
+      const int hl = t % p.hg; t /= p.hg;
+      const int rg = t % rgB; t /= rgB;
+      h = (t % sets) * p.hg + hl; row0 = ((t / sets) * rgB + rg) * 4;
+    } else {
+      const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
+      h = rem / qtp; row0 = rg * 4;
+      qi = rem - h * qtp;
+    }
     isPair = (qi >= nTrip);
     q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;
     return true;
@@ -258,6 +285,16 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
         const int tiles = tilesOf(row0);
 #pragma unroll 1
         for (int t = kvPre; t < tiles; ++t) issue(t, q0, row0, h, isPair);
+        if constexpr (WIDE) if (p.has_gate) {          // [fje] the gate stage: the item's query tiles x 4 rows
+          const int s = (int)(u % NST);
+          if (u >= NST) { barWait(empty + s, ((u / NST) - 1u) & 1u); proxyFence(); }
+          const uint32_t st = su(smem) + (uint32_t)s * STG;
+          barExpect(full + s, isPair ? (2u * Q_TILE) : (3u * Q_TILE));
+          tma3(st, &p.mg, full + s, h * D, q0, row0);
+          tma3(st + Q_TILE, &p.mg, full + s, h * D, q0 + BQ, row0);
+          if (!isPair) tma3(st + 2 * Q_TILE, &p.mg, full + s, h * D, q0 + 2 * BQ, row0);
+          ++u;
+        }
         kvPre = 0;
         // KV-first: the next item's first stage, into its ordinary slot, before the wait for the query slot
         int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
@@ -290,7 +327,18 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
       asm volatile("" : "+r"(kk));
       itemAt(kk, q0, row0, h, pr);
     };
-    auto writeOutRow = [&](int q0, int row0, int h, int tq, const PVAcc& acc) __attribute__((always_inline)) {
+    auto loadGates = [&](auto& gv) __attribute__((always_inline)) {      // [fje] WIDE: this lane's 8 channels of the item's query tiles, out of the gate stage
+      if (!p.has_gate) return;
+      const uint32_t ug = u + (uint32_t)tiles;
+      const int s = (int)(ug % NST), g = ((tid >> 5) & 3) * 16 + (lane >> 2);
+      barWait(full + s, (ug / NST) & 1u);
+#pragma unroll
+      for (int i = 0; i < (int)(sizeof(gv) / sizeof(gv[0])); ++i)
+        gv[i] = *reinterpret_cast<const uint4*>(smem + s * STG + (i >> 1) * Q_TILE + wg * KT_B + (g + 8 * (i & 1)) * (D * 2) + (lane & 3) * 16);
+      __syncwarp();
+      if (lane == 0) barArrive(empty + s);
+    };
+    auto writeOutRow = [&](int q0, int row0, int h, int tq, const PVAcc& acc, const uint4* gv) __attribute__((always_inline)) {
       const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
       const int rowIdx = row0 + wg, qOff = q0 + tq * BQ;
 #pragma unroll
@@ -306,7 +354,8 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
         const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
         const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
         const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-        const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+        uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+        if constexpr (WIDE) { if (p.has_gate) out4 = gated(out4, gv[side], p.gate_h16); }       // [fje]
         *reinterpret_cast<uint4*>(p.out + ((size_t)rowIdx * n + i) * (heads * D) + h * D + tig * 8) = out4;
       }
     };
@@ -399,7 +448,9 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
       for (int t = 1; t < tiles - 1; ++t) step(NO, YES);
       step(NO, NO);
       int qo, ro, ho; again(qo, ro, ho);
-      writeOutRow(qo, ro, ho, 0, a0); writeOutRow(qo, ro, ho, 1, a1);
+      uint4 gv[4] = {};
+      if constexpr (WIDE) loadGates(gv);
+      writeOutRow(qo, ro, ho, 0, a0, gv); writeOutRow(qo, ro, ho, 1, a1, gv + 2);
     } else {
       PVAcc a2{};
       __half2 nm2 = nm0;
@@ -435,9 +486,11 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
       for (int t = 1; t < tiles - 1; ++t) step(NO, YES);
       step(NO, NO);
       int qo, ro, ho; again(qo, ro, ho);
-      writeOutRow(qo, ro, ho, 0, a0); writeOutRow(qo, ro, ho, 1, a1); writeOutRow(qo, ro, ho, 2, a2);
+      uint4 gv[6] = {};
+      if constexpr (WIDE) loadGates(gv);
+      writeOutRow(qo, ro, ho, 0, a0, gv); writeOutRow(qo, ro, ho, 1, a1, gv + 2); writeOutRow(qo, ro, ho, 2, a2, gv + 4);
     }
-    u += tiles;
+    u += WIDE ? tiles + p.has_gate : tiles;
   }
 }
 }  // namespace cfs

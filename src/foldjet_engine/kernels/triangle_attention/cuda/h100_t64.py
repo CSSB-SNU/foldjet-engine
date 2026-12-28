@@ -264,32 +264,52 @@ STREAM_MINL = 64
 SHORT_MAXL = 256
 
 
-def stream_serves(length: int, batch: int, dh: int = 32) -> bool:
-    """Whether the d_pair-128 inference calls (no gate, no lse) at this length run on ``core_short`` / ``core_stream``.  FJE_T64_INFER other than auto: no
-    (the core it names)."""
+def cf_route(length: int, batch: int, heads: int, gated: bool = False) -> str | None:
+    """'short' (``core_short``), 'stream' (``core_stream``) or None (the fp16 cores) for a 32-channel-head inference call, as measured.  ``gated``: the gate in
+    the core's epilogue (the width-generic path and the wide front, 2 - 16 heads)."""
+    if length < STREAM_MINL or length % 64:
+        return None
+    if length > SHORT_MAXL:
+        return "stream"
+    planes = batch * heads
+    if length == 192:
+        return "stream" if planes >= 8 else "short"
+    if gated and length == 128:  # 4 heads: 2 - 3 % slower than the fp16 core
+        return "stream" if planes >= 8 else "short" if planes <= 2 else None
+    return "short"
+
+
+def stream_serves(length: int, batch: int, dh: int = 32, heads: int = 4, gated: bool = False) -> bool:
+    """Whether an fp16 inference core call (no lse) of this shape runs on ``core_short`` / ``core_stream``.  FJE_T64_INFER other than auto: no (the core
+    it names)."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     auto = os.environ.get("FJE_T64_INFER", "auto") == "auto"
-    return auto and dh == 32 and length >= STREAM_MINL and length % 64 == 0 and batch <= hs.KEY_MASK_MAXB
+    return auto and dh == 32 and batch <= hs.KEY_MASK_MAXB and cf_route(length, batch, heads, gated) is not None
 
 
 def _stream(q, k, v, sbias, scale, want_lse, gate, want_out, key_args, bias_transposed=False):
-    """``core_short`` / ``core_stream``: the output for a ``fwd_even`` / ``fwd_odd`` call, or None when neither serves it."""
-    B, N, L, _, dh = q.shape
-    if want_lse or gate is not None or not want_out or N != L or q.dtype != torch.half or not stream_serves(L, B, dh):
+    """``core_short`` / ``core_stream``: ``(out, None, None, u)`` for a ``fwd_even`` / ``fwd_odd`` call (u = sigmoid(gate) o out; with a gate, out is None), or
+    None when neither serves it."""
+    B, N, L, H, dh = q.shape
+    gated = gate is not None
+    if want_lse or gated == want_out or N != L or q.dtype != torch.half or not stream_serves(L, B, dh, H, gated):
         return None
-    if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous() and sbias.is_contiguous()):
+    if not sbias.is_contiguous():
         return None
-    if L <= SHORT_MAXL and (L != 192 or B == 1):
-        return core_short().triattn_short(q, k, v, sbias, scale, key_args.get("key_mask"), bias_transposed)
-    return core_stream().triattn_stream(q, k, v, sbias, scale, key_args.get("key_mask"), bias_transposed)
+    args = (q, k, v, sbias, scale, key_args.get("key_mask"), bias_transposed)
+    if cf_route(L, B, H, gated) == "short":
+        o = core_short().triattn_short(*args, gate=gate)
+    else:
+        o = core_stream().triattn_stream(*args, gate=gate)
+    return (None, None, None, o) if gated else (o, None, None, None)
 
 
 def fwd_odd(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, **key_args):
     """The fp16 inference core call of the 64-granular lengths: ``(out, lse, flags, u)`` of ``triattn_fwd_h16`` / ``triattn_fwd_n64`` per ``infer_route``.
     q [B, N, S, H, dh]; sbias padded to a key tile (``pad_bias``) or not (the native core reads the first S columns)."""
     if (o := _stream(q, k, v, sbias, scale, want_lse, gate, want_out, key_args, key_args.get("bias_transposed", False))) is not None:
-        return o, None, None, None
+        return o
     if infer_route(q.shape[2], q.shape[4]) == "n64":
         lo, hi = N64Q_L[q.shape[4]]
         core = core_n64q() if lo <= q.shape[2] <= hi else core_n64d()
@@ -331,15 +351,16 @@ def core_n64q(defs: tuple[str, ...] = ()):
 
 
 def fwd_even(q, k, v, sbias, scale, want_lse=False, gate=None, want_out=True, bias_transposed=False, **key_args):
-    """``h100_sm90.core_h16().triattn_fwd_h16`` for a pair length that is a multiple of 128: the native-64 core where ``infer_route`` says so (not with the FP8-PV stand-in
+    """``h100_sm90.core_h16().triattn_fwd_h16`` for a pair length that is a multiple of 128: the native-64 core where ``infer_route`` says so (not where the FP8-PV core serves
     or a flipped bias, which only the base core serves), else the base core."""
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 
     base = hs.core_h16()
-    if base is not hs._F8Core:
+    f8 = base is hs._F8Core and hs.f8_serves(q.shape[4], q.shape[3], q.shape[2])  # (below its S gate: the default cores)
+    if not f8:
         if (o := _stream(q, k, v, sbias, scale, want_lse, gate, want_out, key_args, bias_transposed)) is not None:
-            return o, None, None, None
-    if not bias_transposed and base is not hs._F8Core and infer_route(q.shape[2], q.shape[4]) == "n64":
+            return o
+    if not bias_transposed and not f8 and infer_route(q.shape[2], q.shape[4]) == "n64":
         return core_n64d().triattn_fwd_n64(q, k, v, sbias, scale, want_lse, gate, want_out, **key_args)
     if bias_transposed:
         return base.triattn_fwd_h16(q, k, v, sbias, scale, want_lse, gate, want_out, bias_transposed=True, **key_args)
