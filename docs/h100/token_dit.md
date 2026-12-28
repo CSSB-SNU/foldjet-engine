@@ -58,6 +58,7 @@ Names from `requirements_kernel.csv`; the `cond_transition_*` rows belong to the
 | `cond_transition_token_resgate_out_rows_sm90` | forward_infer | the last residual, written in the output dtype |
 | `cond_transition_token_layernorm_rows_sm90` | forward_infer | pair LayerNorm rows (no affine; optional key permutation) |
 | `cond_transition_gemm_swiglu_sm90` | forward_infer | `gemm_swiglu_sm90.cu`: expand GEMM with SwiGLU in the epilogue, `[a \| b]` never stored |
+| `cond_transition_gemm_swiglu_ab_sm90` | forward_train | `gemm_swiglu_ab_sm90.cu`: the training expand from 4096 rows, SwiGLU in the epilogue, `[a \| b]` and h stored |
 | `augmented_attention_apb_pair_bias_fwd_sm90` | forward | bf16 pair bias: LN(pair) . Wf on mma.sync, head-major, masked keys -inf (shared with AttentionPairBias); the inference hoist at 128 / 256 / 512 channels (16 heads) and the bf16 training forward (a wide pair also writes its row statistics and the unmasked fp32 bias for the backward: `pair_bias_fwd_train`) |
 | `augmented_attention_apb_pair_bias_bwd_sm90`, `augmented_attention_apb_pair_bias_bwd_wide_sm90` | backward | the bf16 training backward of that bias: dpair and the per-block dWf partial rows in one pass over the pair (TMA tiles of 128 keys, dx^ and dWf on mma, the row statistics of the 128-wide pair recomputed on the tensor cores; the wide pair takes (mean, rstd) and the unmasked bias from the forward and runs one launch per 128-channel chunk) |
 | `bias_only_dit_f32_pair_bias_tc` | forward | fp32 pair bias at d_pair 128 (`pair_bias_tok`): LN + projection + key permutation + mask in one pass |
@@ -125,6 +126,11 @@ kernels for odd multiples of 64 in training.
 - Forward: cond LN + two GEMMs (every in-block LayerNorm of cond shares its statistics, so its weight folds into the projection) ->
   `adaln_a` -> q\|k\|v\|g GEMM -> QK-norm rows -> pair bias -> core (writes `og = sigmoid(g) o`; O is not kept) -> out GEMM ->
   `res_adaln_b` -> expand GEMM + `swiglu_rows` (`a | b` saved) -> squeeze GEMM -> `res_c`.
+- Forward HBM traffic (bf16, `_kv_views`, `FUSED_EXPAND_H100`; u = one `[A L, d_single]` bf16 operand, 37.7 MB at L 512 A 48): `attn_fwd_og` and
+  `attn_dqb` read v (and k, without a q / k norm) as a column view of the q\|k\|v\|g output, so `qknorm` writes no copy (2 u less, 4 u
+  without a norm; bits unchanged). From 4096 rows (`gemm_swiglu.MIN_ROWS_AB_SM90`; not the up gate) the expand GEMM and `swiglu_rows` are one
+  kernel, `gemm_swiglu_ab_sm90.cu`, that writes `[a | b]` and h (the 4 u read of `[a | b]` is gone; `[a | b]` has cuBLAS' bits, h is rounded once
+  from the fp32 accumulators). Tiles of 128 rows x 64 hidden units, units fastest, so one x row block is read from HBM once.
 - Pair bias: bf16 (`cuda:h100_sm90` 5, pair bf16, `_pair_apb`: 128 channels at 8 / 12 / 16 / 24 heads, 256 / 512 at 16) runs the APB
   kernels one pass over the pair each way (`apb.pair_bias`, wide: `saved=True`; `apb.pair_bias_bwd` / `_bwd_wide`; `extra` is added to
   the bf16 bias afterwards, `bias.add_(extra, alpha=log2 e)`); no LN(pair) is saved, a wide pair saves its row statistics and the
@@ -262,7 +268,7 @@ measurer; H100 80GB HBM3, CUDA graph, ms per block, 16 x 48): inference bf16 A =
 PyTorch compiled 0.282 / 0.666; training bf16 A = 48 3.32 / 7.66 against 5.63 / 16.97; training fp32 7.25 / 16.41 against 9.12 / 24.10.
 Rejected there: an FA2-layout mma.sync TF32 core (re-read K / V per 64-row CTA), a one-pass warp-per-row pair-bias kernel for
 training (latency-bound shuffles), per-warpgroup dbias reduces (3x the L2 reduce traffic), a SwiGLU GEMM that also stores `[a | b]`
-for training (the epilogue serialises).
+for training on 128-unit tiles (the epilogue serialises; the 64-unit one, `gemm_swiglu_ab_sm90.cu`, wins from 4096 rows).
 
 ## Native 64-row tiles, fp32 inference (len64 round 3)
 

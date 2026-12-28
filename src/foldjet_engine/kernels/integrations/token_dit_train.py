@@ -73,6 +73,9 @@ SHARED_COND = True
 # the H100 bf16 pair bias on the AttentionPairBias tensor-core kernels (``_pair_apb``); False: the TF32 row kernels (the A / B switch of the
 # tests)
 PAIR_APB = True
+# the H100 bf16 expand GEMM with the SwiGLU in its epilogue where it wins (``gemm_swiglu.swiglu_ab_sm90``); False: cuBLAS + the row pass (the
+# A / B switch of the tests)
+FUSED_EXPAND_H100 = True
 QM = 128  # the attention kernels' query / key tile: L is padded to a multiple of it
 EPS = 1e-5
 BF = torch.bfloat16
@@ -773,6 +776,7 @@ def _saved_like(single, cond, pair, fp32, qk=True, H=H, n=2, dp=DP, up=False, no
     h100 = _sm90(single.device)
     copies = qk or kq or h100  # kq: the flat q / k LayerNorm (its qn / kn are copies too)
     apb = _pair_apb(h100, fp32, dp, H, pair.dtype)
+    kv, vv = _kv_views(h100, fp32, bool(qk or kq))
     return [
         e((0 if nox else M, D), dtype=f32),  # the fp32 residual (nox: not kept, the input is read instead)
         e((Mc, cond.shape[-1]), dtype=at),
@@ -787,8 +791,8 @@ def _saved_like(single, cond, pair, fp32, qk=True, H=H, n=2, dp=DP, up=False, no
         *(
             (
                 e((M, D), dtype=at),
-                e((M, D), dtype=at),
-                e((0 if (fp32 and not h100) else M, D), dtype=at),
+                e((0 if kv else M, D), dtype=at),
+                e((0 if vv else M, D), dtype=at),
             )
             if copies
             else ()
@@ -810,6 +814,14 @@ def _saved_like(single, cond, pair, fp32, qk=True, H=H, n=2, dp=DP, up=False, no
             (M, n * D) if hsave else (0, n * D), dtype=at
         ),  # hsave: h = SwiGLU(a, b) as the squeeze GEMM read it (the backward does not rewrite it)
     ]
+
+
+def _kv_views(h100, fp32, norm) -> tuple[bool, bool]:
+    """(k, v) the attention cores read as column views of qkvg instead of copies (only where q / k / v are copies at all). v: B200 fp32 and H100
+    bf16 (the copy was 1 u read + 1 u written, u = one [M, D] operand; the TMA maps take the row stride). k: H100 bf16 without a q / k
+    normalisation, whose k copy was the same bytes. H100 fp32 keeps both (v^T is built from the copy)."""
+    bf90 = h100 and not fp32
+    return (bf90 and not norm), (bf90 or (fp32 and not h100))
 
 
 def _pair_apb(h100, fp32, dp, heads, pdt) -> bool:
@@ -968,6 +980,7 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     from foldjet_engine.kernels.augmented_attention import cuda as sm90
     from foldjet_engine.kernels.augmented_attention.cuda import sm100
     from foldjet_engine.kernels.conditioned_transition import cuda as rows
+    from foldjet_engine.kernels.conditioned_transition.cuda import gemm_swiglu
     from foldjet_engine.kernels.conditioned_transition.cuda.train import ext
 
     A, _, L, D = single.shape
@@ -1043,16 +1056,20 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     qkvg = f8.mm(*f8.q8(xa), f8w["qkvg"], bias=bqkvg) if "qkvg" in f8p else addmm(bqkvg, xa, Wqkvg.t())
     rqk = torch.empty(M, 2 * H, device=dev)
     nq, nk = W["nq"], W["nk"]
-    if copies:  # B200 fp32: v is not copied, the core reads it as a column view of qkvg
+    if copies:  # (less k / v where the core reads the column view of qkvg: _kv_views)
         qn = torch.empty(M, D, device=dev, dtype=at)
-        kn = torch.empty_like(qn)
-        vc = None if (fp32 and not h100) else torch.empty_like(qn)
+        kv, vv = _kv_views(h100, fp32, bool(qkm))
+        kn = None if kv else torch.empty_like(qn)
+        vc = None if vv else torch.empty_like(qn)
         if qkm == 2:  # the flat q / k LayerNorm (affine [D], its eps)
             qs = (LOG2E / DH**0.5) if h100 else 1.0  # H100: q scaled for the exp2 core; the B200 cores scale q themselves
             T.qknorm(qkvg, nq, nk, qn, kn, vc, rqk, float(v[6]), float(v[6]), 2, qs, W["nqb"], W["nkb"])
         else:
             T.qknorm(qkvg, nq, nk, qn, kn, vc, rqk, eq, ek, qk, (LOG2E / DH**0.5) if h100 else 1.0)  # H100: q scaled for the exp2 core
+        ksave = kn if kn is not None else qkvg.new_empty(0, D)
         vsave = vc if vc is not None else qkvg.new_empty(0, D)
+        if kn is None:
+            kn = qkvg[:, D : 2 * D]
         if vc is None:
             vc = qkvg[:, 2 * D : 3 * D]
     else:  # the core reads q / k / v as column views of qkvg: no copies
@@ -1109,9 +1126,13 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     Wab = W["Wab"]
     h = torch.empty(M, nexp * D, device=dev, dtype=at)
     gsw = None if (up or f8p) else _swiglu_gemm(xt, Wab)
+    fused90 = h100 and FUSED_EXPAND_H100 and not up and not (f8p & {"expand", "squeeze"}) and gemm_swiglu.supported_ab_sm90(xt, Wab)
     if gsw is not None:  # expand GEMM + SwiGLU, a | b saved on the way
         ab = torch.empty(M, 2 * nexp * D, device=dev, dtype=at)
         gsw(xt, Wab, h, ab)
+    elif fused90:  # H100: the same in one sm_90a GEMM (gemm_swiglu_ab_sm90.cu)
+        ab = torch.empty(M, 2 * nexp * D, device=dev, dtype=at)
+        gemm_swiglu.swiglu_ab_sm90(xt, Wab, ab, h)
     elif "squeeze" in f8p:  # FP8 squeeze: h made straight as e4m3 + row scales (no bf16 h)
         ab = f8.mm(*(xq or f8.q8(xt)), f8w["expand"]) if "expand" in f8p else mm(xt, Wab.t())
         h8, sh = f8.swiglu_q8(ab)
@@ -1128,7 +1149,7 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     else:
         T.res_c(x1, z, Gg, bg2, out)
     # custom-op outputs may not alias each other: without QK-norm q / k / v are views of qkvg -- not outputs, recovered in _bwd
-    qkv_out = [qn, kn, vsave] if copies else []
+    qkv_out = [qn, ksave, vsave] if copies else []
     if cbf is None:
         assert c2 is not None  # cbf is None only when _own_cond (never native), which built c2
         cbf = c2.new_empty(0, cond.shape[-1], dtype=at)
@@ -1493,7 +1514,9 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         bu,
         hs,
     ) = saved
-    if vc.numel() == 0:  # B200 fp32 + QK-norm: v as the forward's core read it, a column view of qkvg
+    if kn.numel() == 0:  # k / v as the forward's core read them, column views of qkvg (_kv_views)
+        kn = qkvg[:, D : 2 * D]
+    if vc.numel() == 0:
         vc = qkvg[:, 2 * D : 3 * D]
     names = _names_for(qk, None if plain else v)
     at = torch.float32 if fp32 else BF
