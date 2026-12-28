@@ -6,6 +6,7 @@
 //   dV += P^T dO      dK += dS^T Q / log2 e         dbias += dS (summed over the samples with L2 atomics)
 // dbias is accumulated TRANSPOSED, [H, L(key), L(query)], so a thread's two adjacent queries are one v2 red.
 #include "tmn_kernels.cuh"
+#include "attn_qkb.cuh"
 using namespace tmn; using namespace tmn::sm90;
 
 #ifndef TOKEN_EMPTY_UNIFORM
@@ -187,7 +188,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
                 const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                 const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
                 const float* __restrict__ DD, float* __restrict__ DK, float* __restrict__ DV, float* __restrict__ DBT,
-                int L, int H, int A, int nt) {
+                int L, int H, int A, int nt QKB_PARAM) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* sm = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + OFF_BARS);
@@ -256,6 +257,10 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   float dk[DH / 2], dv[DH / 2];
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) { dk[i] = 0.f; dv[i] = 0.f; }
+#if QKB
+  QkbRows<DH> qx;
+  qkb_load<DH, DM>(qx, 1, (size_t)samp * L + k0 + wg * 64, head, warp, lane, qkb);
+#endif
   mbar_wait(kvbar, 0);
   uint32_t kr[DH / 16][4], vr[DH / 16][4];
   {
@@ -433,6 +438,10 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     }
   }
   constexpr float RL2E = APB_NATURAL ? RSQDV : 0.6931471805599453f;
+#if QKB
+  qkb_store<DH, DM>(dk, qx, RL2E, 1, (size_t)samp * L + k0 + wg * 64, head, warp, lane, qkb);   // dK -> the QK-norm backward -> dqkvg
+  qkb_store_v<DH, DM>(dv, (size_t)samp * L + k0 + wg * 64, head, warp, lane, qkb);
+#else
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const size_t row = (size_t)samp * L + k0 + wg * 64 + r0 + 8 * h;
@@ -451,12 +460,14 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
       }
     }
   }
+#endif
   if (DBC > 1) { __syncwarp(); cluster_sync_all(); }
 }
 
 // ------------------------------------------------------------------------------------------------ host
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include "attn_qkb_host.cuh"
 #include <array>
 #include <map>
 #include <mutex>
@@ -497,7 +508,7 @@ void attn_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
     TORCH_CHECK(t->stride(1) == 1 && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv layout");
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(PSB ? 3 : 2) == L && H * DH == DM
               && (!PSB || (bias.dim() == 4 && bias.size(1) == A)), "bias layout");
-  for (auto* t : {&DK, &DV}) TORCH_CHECK(t->dim() == 2 && t->size(0) == A * L && t->size(1) == DM &&
+  for (auto* t : {&DK, &DV}) TORCH_CHECK(QKB || t->dim() == 2 && t->size(0) == A * L && t->size(1) == DM &&
       t->stride(0) == BWD_ROW_STRIDE && t->stride(1) == 1 &&
       t->scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "out layout");
   TORCH_CHECK(DBT.is_contiguous() && DBT.scalar_type() == torch::kFloat32, "dbias layout");
@@ -527,7 +538,7 @@ void attn_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   cfg.attrs = at; cfg.numAttrs = 1;
   TORCH_CHECK(cudaLaunchKernelEx(&cfg, kern, mq, mk, mv, mdo, mb, hasm ? kmask->data_ptr<float>() : nullptr,
                                  LSE.data_ptr<float>(), Dd.data_ptr<float>(), reinterpret_cast<float*>(DK.data_ptr()), reinterpret_cast<float*>(DV.data_ptr()),
-                                 DBT.data_ptr<float>(), L, H, A, nt) == cudaSuccess, "launch failed");
+                                 DBT.data_ptr<float>(), L, H, A, nt QKB_ARG) == cudaSuccess, "launch failed");
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dkv", &attn_dkv); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dkv", &attn_dkv); QKB_DEF(m); }

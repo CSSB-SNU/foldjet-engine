@@ -15,6 +15,7 @@
 // Units: the caller hands q pre-multiplied by log2(e) / sqrt(48), and the bias is seeded times log2(e), so the score
 // accumulator holds log2-unit logits and every exponential is one ex2.
 #include "tmn_kernels.cuh"
+#include "attn_qkb.cuh"
 using namespace tmn; using namespace tmn::sm90;
 
 #ifndef TOKEN_EMPTY_UNIFORM
@@ -158,7 +159,7 @@ __global__ void __launch_bounds__(128 * NCW + PTHR, BLKSM)
 attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ CUtensorMap mk,
                const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
-               const float* __restrict__ DD, float* __restrict__ DQ, float* __restrict__ DB, int L, int H, int A, int mt) {
+               const float* __restrict__ DD, float* __restrict__ DQ, float* __restrict__ DB, int L, int H, int A, int mt QKB_PARAM) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* sm = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + STAGES * ST_BYTES);
@@ -230,6 +231,10 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
   float acc[DH / 2];
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) acc[i] = 0.f;
+#if QKB
+  QkbRows<DH> qx;
+  qkb_load<DH, DM>(qx, 0, (size_t)samp * L + m0 + wg * 64, head, warp, lane, qkb);
+#endif
   float lse[2], dd[2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
@@ -362,6 +367,9 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
       for (int i = 0; i < DH / 2; ++i) acc[i] += o[i];
     }
   }
+#if QKB
+  qkb_store<DH, DM>(acc, qx, RSQD, 0, (size_t)samp * L + m0 + wg * 64, head, warp, lane, qkb);   // dQ -> the QK-norm backward -> dqkvg
+#else
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const int row = m0 + wg * 64 + r0 + 8 * h;
@@ -377,12 +385,14 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
       }
     }
   }
+#endif
   if (FCLS > 1) { __syncwarp(); cluster_sync_all(); }
 }
 
 // ------------------------------------------------------------------------------------------------ host
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include "attn_qkb_host.cuh"
 #include <array>
 #include <map>
 #include <mutex>
@@ -423,7 +433,7 @@ void attn_dq_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tens
     TORCH_CHECK(t->stride(1) == 1 && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv layout");
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(PSB ? 3 : 2) == L && H * DH == DM
               && (!PSB || (bias.dim() == 4 && bias.size(1) == A)), "bias layout");
-  TORCH_CHECK(DQ.dim() == 2 && DQ.size(0) == A * L && DQ.size(1) == DM && DQ.stride(0) == BWD_ROW_STRIDE && DQ.stride(1) == 1 &&
+  TORCH_CHECK(QKB || DQ.dim() == 2 && DQ.size(0) == A * L && DQ.size(1) == DM && DQ.stride(0) == BWD_ROW_STRIDE && DQ.stride(1) == 1 &&
               DQ.scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32) && LSE.is_contiguous() && Dd.is_contiguous(), "layout");
   TORCH_CHECK(L % QM == 0 && A % FCLS == 0, "shape");
   const size_t smem = 1024 + STAGES * ST_BYTES + 256 + (size_t)(APB_KS - 1) * NWG * 128 * (DH / 2) * 4;   // + the splits' dQ
@@ -446,7 +456,7 @@ void attn_dq_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tens
   at[0].val.clusterDim.x = FCLS; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
   cfg.attrs = at; cfg.numAttrs = 1;
   TORCH_CHECK(cudaLaunchKernelEx(&cfg, kern, mq, mk, mv, mdo, mb, hasm ? kmask->data_ptr<float>() : nullptr,
-                                 LSE.data_ptr<float>(), Dd.data_ptr<float>(), reinterpret_cast<float*>(DQ.data_ptr()), DB ? reinterpret_cast<float*>(DB->data_ptr()) : nullptr, L, H, A, mt)
+                                 LSE.data_ptr<float>(), Dd.data_ptr<float>(), reinterpret_cast<float*>(DQ.data_ptr()), DB ? reinterpret_cast<float*>(DB->data_ptr()) : nullptr, L, H, A, mt QKB_ARG)
               == cudaSuccess, "launch failed");
 }
 
@@ -466,4 +476,4 @@ void apb_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor dO
   TORCH_CHECK(!PSB && APB_NATURAL && DQ_BIAS && q.size(0) == bias.size(1), "APB dQB requires the one-sample natural-unit build");
   attn_dq_impl(q, k, v, dO, bias, c10::nullopt, LSE, Dd, DQ, DB);
 }
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dq", &attn_dq); m.def("attn_dq_psb", &attn_dq_psb); m.def("apb_dqb", &apb_dqb); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dq", &attn_dq); m.def("attn_dq_psb", &attn_dq_psb); m.def("apb_dqb", &apb_dqb); QKB_DEF(m); }

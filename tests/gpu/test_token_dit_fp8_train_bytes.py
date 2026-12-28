@@ -113,9 +113,9 @@ def test_bytes_preset_and_gate() -> None:
     F.PLACES, F.MIN_ROWS = F.parse("fast,nox"), 16384
     try:
         # below the row gate: only the byte reductions (nox asked, hsave by default)
-        assert F.active(1024, 768, False, True, True) == frozenset(("nox", "hsave"))
+        assert F.active(1024, 768, False, True, True) == frozenset(("nox",)) | F.DEFAULT_BYTES
         assert F.active(32768, 768, False, True, True) == F.PLACES | F.DEFAULT_BYTES
-        assert F.active(32768, 768, True, True, True) == frozenset()  # fp32: none
+        assert F.active(32768, 768, True, True, True) == F.DEFAULT_BYTES  # fp32: the byte reductions, no FP8
     finally:
         F.PLACES, F.MIN_ROWS = old
 
@@ -175,15 +175,15 @@ def test_rx1_keeps_no_fp32_x1() -> None:
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
 @pytest.mark.parametrize("A,L", [(8, 128), (6, 200), (48, 128)])
 def test_default_route_takes_the_byte_reductions_and_is_unchanged(A: int, L: int) -> None:
-    """Release candidate: with no switch the H100 bf16 block runs nox + hsave and equals the route without them bit for bit."""
+    """Release candidate: with no switch the H100 bf16 block runs nox + hsave + rx1b and equals the route without them bit for bit."""
     F = _F()
-    assert frozenset(("nox", "hsave")) == F.DEFAULT_BYTES
+    assert frozenset(("nox", "hsave", "rx1b")) == F.DEFAULT_BYTES
     old = F.PLACES
     F.PLACES = frozenset()
     try:
-        assert F.active(32768, 768, False, True, True) == frozenset(("nox", "hsave"))
-        assert F.active(32768, 768, True, True, True) == frozenset()  # fp32: none
-        assert F.active(32768, 768, False, False, True) == frozenset()  # non-default options: none
+        assert F.active(32768, 768, False, True, True) == F.DEFAULT_BYTES
+        assert F.active(32768, 768, True, True, True) == F.DEFAULT_BYTES  # fp32: the byte reductions, no FP8
+        assert F.active(32768, 768, False, False, True) == F.DEFAULT_BYTES  # non-default options: likewise
         assert F.active(32768, 768, False, True, False) == frozenset()  # not H100: none
     finally:
         F.PLACES = old

@@ -546,6 +546,21 @@ def prebuild(target, rows):
                 for nw in ldefs:
                     ext("attn_dq", (*nw, *dq_defs(nh, dh), *e))
             ext("attn_dkv", fd)  # backward, A % 3 != 0
+        # the same cores with qknorm_bwd in their epilogue (attn_qkb.cuh, token_dit_train._QKB90): QKB=2 the per-head QK-norm models, QKB=1
+        # no QK-norm (the flat q / k LayerNorm of RoseTTAFold3 / Chai-1 keeps the builds above)
+        qkb_rows = [r for r in rows if r["module"].startswith("TokenDiT") and need_row(r, _ATTN_BF16_BWD) and act(r) == "bf16"]
+        qkb_defs = set()
+        for r in qkb_rows:
+            d = _kv(r["dims"])
+            qkb_defs.add((int(d["n_head"]), int(d["d_single"]) // int(d["n_head"]), 2 if "MiniWorld" in r["module"] else 1))
+        for nh, dh, qk in sorted(qkb_defs):
+            fd, q = fwd_defs(nh, dh), f"QKB={qk}"
+            for e in empty:
+                ext("attn_dqb", (*fd, *e, q))
+                ext("attn_dkv", ("DBIAS=0", *fd, *e, q))
+                ext("attn_dkv", ("DB_PER_SAMPLE=1", *fd, *e, q))
+                for nw in ldefs:
+                    ext("attn_dq", (*nw, *dq_defs(nh, dh), *e, q))
         # token DiT, float32 activations (TF32 tensor cores)
         for nh, dh in layouts(_ATTN_TF32_FWD, "f32"):
             ext("attn_tf32", tf32_fwd_defs(nh, dh))  # tf32_forward / tf32_gated_inference

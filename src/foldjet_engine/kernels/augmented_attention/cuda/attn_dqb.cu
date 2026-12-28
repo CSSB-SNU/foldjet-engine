@@ -9,6 +9,7 @@
 // Per key block, warpgroup w (sample a0 + w):  S = q K^T + bias - LSE (log2), P = 2^S, dP = dO V^T, dS = P (dP - D),
 // dQ += dS K / sqrt 48, and dS (fp32) -> the exchange.
 #include "tmn_kernels.cuh"
+#include "attn_qkb.cuh"
 using namespace tmn; using namespace tmn::sm90;
 
 #ifndef BWD_BF16
@@ -128,7 +129,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
                 const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                 const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
                 const float* __restrict__ DD, float* __restrict__ DQ, float* __restrict__ DB, const __grid_constant__ CUtensorMap mdb,
-                int L, int H, int mt, int ngi) {
+                int L, int H, int mt, int ngi QKB_PARAM) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* sm = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + OFF_BAR);
@@ -200,6 +201,10 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   float acc[DH / 2];
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) acc[i] = 0.f;
+#if QKB
+  QkbRows<DH> qx;
+  qkb_load<DH, DM>(qx, 0, (size_t)a * L + m0, head, warp, lane, qkb);
+#endif
   float lse[2], dd[2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
@@ -371,6 +376,9 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   if (lane == 0) mbar_arrive(gdone);
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) fence_reg(acc[i]);
+#if QKB
+  qkb_store<DH, DM>(acc, qx, RSQD, 0, (size_t)a * L + m0, head, warp, lane, qkb);   // dQ -> the QK-norm backward -> dqkvg
+#else
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     float* orow = DQ + ((size_t)a * L + m0 + r0 + 8 * h) * DM + qcol;
@@ -385,12 +393,14 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
       }
     }
   }
+#endif
   }  // groups
 }
 
 // ------------------------------------------------------------------------------------------------ host
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include "attn_qkb_host.cuh"
 
 namespace {
 using EncodeTiled = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -425,7 +435,7 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   for (auto* t : {&q, &k, &v, &dO})
     TORCH_CHECK(t->is_contiguous() && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv layout");
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(2) == L && H * DH == DM, "bias layout");
-  TORCH_CHECK(DQ.is_contiguous() && DQ.scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "dq layout");
+  TORCH_CHECK(QKB || DQ.is_contiguous() && DQ.scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "dq layout");
   TORCH_CHECK(DB.is_contiguous() && DB.scalar_type() == torch::kFloat32, "dbias layout");
   TORCH_CHECK(L % QB == 0 && L % BN == 0 && A % G == 0, "shape");
   // DB: [C, H, L, L] zeroed chunk buffers (C chunks; each CTA walks A / G / C sample groups in order); the caller sums them in order
@@ -452,8 +462,8 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   }
   kern<<<C * H * mt, 128 * G + PTHR, smem, at::cuda::getCurrentCUDAStream()>>>(
       mq, mk, mv, mdo, mb, hasm ? kmask->data_ptr<float>() : nullptr, LSE.data_ptr<float>(), Dd.data_ptr<float>(),
-      static_cast<float*>(DQ.data_ptr()), DB.data_ptr<float>(), mdb, L, H, mt, ngi);
+      static_cast<float*>(DQ.data_ptr()), DB.data_ptr<float>(), mdb, L, H, mt, ngi QKB_ARG);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "launch failed");
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dqb", &attn_dqb); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dqb", &attn_dqb); QKB_DEF(m); }

@@ -125,6 +125,13 @@ kernels for odd multiples of 64 in training.
 - Forward: cond LN + two GEMMs (every in-block LayerNorm of cond shares its statistics, so its weight folds into the projection) ->
   `adaln_a` -> q\|k\|v\|g GEMM -> QK-norm rows -> pair bias -> core (writes `og = sigmoid(g) o`; O is not kept) -> out GEMM ->
   `res_adaln_b` -> expand GEMM + `swiglu_rows` (`a | b` saved) -> squeeze GEMM -> `res_c`.
+- H100 backward traffic (one unit u = M D bf16 bytes, 37.7 MB at A48 L512; every step is a one-line switch, all on by default):
+  the four row kernels with column sums keep them over 16 rows per block (`_part_rpb`; 8 / 4 / 2 for fewer than 1024 blocks) instead of
+  2, whose `[M / 2, 7 D]` fp32 partial buffer was 7 u written and 7 u read back; the bf16 cores run the QK-norm backward in their
+  epilogue (`attn_qkb.cuh`, `-DQKB=1` without / `2` with the per-head norm; `_QKB90`) and write bf16 columns of `dqkvg`, no fp32 dQ / dK / dV
+  (6 u written, 6 u read; the flat LayerNorm of RoseTTAFold3 needs a sum over all heads and keeps `qknorm_bwd`); the epilogue stores
+  whole 32-byte sectors (half-written ones cost ~26 us of the A48 L512 step); the dxt / dxa GEMMs write into dG (`_DIRECT90`, 2 u); x1 is
+  not saved, the backward recomputes it from the input and y (`rx1b`, 1 u). `nox` / `hsave` / `rx1b` apply to every option set and to fp32.
 - Pair bias: bf16 (`cuda:h100_sm90` 5, pair bf16, `_pair_apb`: 128 channels at 8 / 12 / 16 / 24 heads, 256 / 512 at 16) runs the APB
   kernels one pass over the pair each way (`apb.pair_bias`, wide: `saved=True`; `apb.pair_bias_bwd` / `_bwd_wide`; `extra` is added to
   the bf16 bias afterwards, `bias.add_(extra, alpha=log2 e)`); no LN(pair) is saved, a wide pair saves its row statistics and the
