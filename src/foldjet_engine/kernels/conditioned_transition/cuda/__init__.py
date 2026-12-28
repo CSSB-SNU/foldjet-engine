@@ -341,6 +341,9 @@ _COND_STREAMS: dict = {}
 #: kernel loads before its wait and where it triggers its dependents: ``kernels/_pdl.cuh``. ``FOLDJET_ENGINE_H100_PDL=0``: every launch
 #: ordinary (the same bits). Read at call time from this name (a test / the benchmark flips it).
 _PDL = _pdl.enabled()
+#: H100 bf16, default options: the weight pack writes the folded conditioning's operands in its one launch (``token_pack_fold``). False:
+#: ``token_pack_vector``, then ``_cond_fold_pack``.
+_FOLD_PACK = True
 
 
 def _cond_gemm(c, wc, fkey, made=False):
@@ -618,9 +621,22 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     asynchronous = _CANDIDATE_INFER_ASYNC if plain and not b200 else 0
     # B200 bf16, default options, the folded conditioning (``fold`` below): the one-launch pack (``_b200_pack``)
     b200_pack = b200 and plain and not fp32 and cond.dtype is torch.bfloat16 and DC <= D
+    # H100, the default options: the pack writes the folded conditioning's operands too (one kernel for the pack, a cat, a row sum and three
+    # casts, which a capture outside ``static_weights()`` re-ran at every replay)
+    fold_pack = (
+        _FOLD_PACK
+        and plain
+        and not b200
+        and not asynchronous
+        and not fp32
+        and cond.dtype is torch.bfloat16
+        and DC <= D
+        and not _wide_leaves(weights)
+    )
     made_now: list = []
     key = (
         b200_pack,
+        fold_pack,
         asynchronous,
         qk,
         heads,
@@ -649,6 +665,9 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         if b200_pack:
             packed_b, vpack_b = _b200_pack(base, int(heads), bool(pack_qk), float(qs))
             return packed_b, (weights, vpack_b), None, None, None
+        if fold_pack:
+            out = _ext().token_pack_fold(base, int(heads), bool(pack_qk), float(qs))
+            return out[:13], (weights, {"fold": tuple(out[13:])}), None, None, None
         if not asynchronous:
             return (
                 (
@@ -916,7 +935,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         torch.cuda.current_stream(single.device).wait_event(cond_ready)
     # the AdaLN tables: the sigmoid form reads LN(c) (its cond-LN weight folded into w1), the identity form the raw c (its + 1 in b1)
     if fold and vpack is not None and "fold" in vpack:
-        wc, r1, b1f, b2f = vpack["fold"]  # made by the one-launch pack (``_b200_pack``)
+        wc, r1, b1f, b2f = vpack["fold"]  # made by the one-launch pack (``_b200_pack``, ``token_pack_fold``)
         fkey, made = key, bool(made_now)
         G, cond_join = _cond_gemm(c, wc, fkey, made)
         stats = single.new_empty((P, 2), dtype=torch.float32)

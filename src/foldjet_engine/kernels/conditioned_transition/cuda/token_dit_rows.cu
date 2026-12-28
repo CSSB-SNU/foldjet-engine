@@ -801,6 +801,7 @@ struct TokenPack {
   void* dst[13]; int size[13]; int blocks[13];
   int D, DC, H, HH; float qs; bool qk; bool out_fp32;
   int DP;   // pair width: the to_bias / ln_pair columns (128; Protenix-v2's diffusion pair, 256; IntelliFold2's, 512)
+  float *b1f, *b2f, *r1;   // token_pack_fold: b1 / b2 in fp32 (their bf16 values), the row sums of the packed W1
 };
 // the pair width of a token DiT leaf list: ln_pair.weight (leaf 12) has DP entries, to_bias.weight (leaf 13) is [heads, DP]
 static int pair_width(const std::vector<at::Tensor>& weights) {
@@ -898,11 +899,27 @@ __device__ __forceinline__ float4 pack_scale4(float4 a,float b) {
   return make_float4(a.x*b,a.y*b,a.z*b,a.w*b);
 }
 // DC: the conditioning width (a template argument: constant divisions, as D)
-template <int D, int DC>
+// FOLD (bf16; token_pack_fold): W1 and W2 are the two parts of one [6 D, DC] buffer, W1 one warp a row so its row sum comes out of the same
+// pass, b1 / b2 written in fp32 too -- the folded conditioning GEMM's operands without a cat, a reduction and three casts after the pack
+template <int D, int DC, bool FOLD = false>
 __global__ void token_pack_vector_kernel(TokenPack p) {
   int block=blockIdx.x, out=0;
   for(;out<13;++out) {if(block<p.blocks[out])break;block-=p.blocks[out];}
   if(out==13)return;
+  if constexpr(FOLD) if(out==0) {
+    const int row=block*8+threadIdx.x/32,s=row/D,w=s==0?7:s==1?9:s==2?15:17;
+    float sum=0.f;
+#pragma unroll
+    for(int k=0;k<DC/128;++k) {
+      const int c=(k*32+threadIdx.x%32)*4;
+      const float4 v=tdr::rnd<__nv_bfloat16>(pack_mul4(pack_read4(p,w,(row-s*D)*DC+c),pack_read4(p,s<2?6:14,c)));
+      tdr::V4<__nv_bfloat16>::store(static_cast<__nv_bfloat16*>(p.dst[0])+(long)row*DC+c,v);
+      sum+=tdr::sum4(v);
+    }
+    sum=tdr::warp_sum(sum);
+    if(threadIdx.x%32==0)p.r1[row]=sum;
+    return;
+  }
   const int i=(block*256+threadIdx.x)*4;
   if(i>=p.size[out])return;
   float4 v=make_float4(0.f,0.f,0.f,0.f);
@@ -929,19 +946,23 @@ __global__ void token_pack_vector_kernel(TokenPack p) {
     const int row=i/D,col=i%D,g=row/256,r=row%256;
     v=pack_read4(p,r<128?20:21,(g*128+r%128)*D+col);
   }
+  if constexpr(FOLD) if(out==1||out==3)tdr::V4<float>::store((out==1?p.b1f:p.b2f)+i,tdr::rnd<__nv_bfloat16>(v));
   if(p.out_fp32||out==10||out==11)tdr::V4<float>::store(static_cast<float*>(p.dst[out])+i,v);
   else tdr::V4<__nv_bfloat16>::store(static_cast<__nv_bfloat16*>(p.dst[out])+i,v);
 }
 
 // the vector pack kernel for (D, DC)
-static cudaKernel_t token_pack_vector_fn(int D,int DC) {
+static cudaKernel_t token_pack_vector_fn(int D,int DC,bool fold=false) {
   cudaKernel_t kernel;
-  if(D==768)C10_CUDA_CHECK(cudaGetKernel(&kernel,DC==384?token_pack_vector_kernel<768,384>:token_pack_vector_kernel<768,768>));
+  if(fold&&D==768)C10_CUDA_CHECK(cudaGetKernel(&kernel,DC==384?token_pack_vector_kernel<768,384,true>:token_pack_vector_kernel<768,768,true>));
+  else if(fold)C10_CUDA_CHECK(cudaGetKernel(&kernel,DC==384?token_pack_vector_kernel<1024,384,true>:token_pack_vector_kernel<1024,768,true>));
+  else if(D==768)C10_CUDA_CHECK(cudaGetKernel(&kernel,DC==384?token_pack_vector_kernel<768,384>:token_pack_vector_kernel<768,768>));
   else C10_CUDA_CHECK(cudaGetKernel(&kernel,DC==384?token_pack_vector_kernel<1024,384>:token_pack_vector_kernel<1024,768>));
   return kernel;
 }
 
-std::vector<at::Tensor> token_pack_vector(std::vector<at::Tensor> weights,int64_t heads,bool qk,double qs,bool out_fp32) {
+// fold: the four operands of the folded conditioning ([W1; W2], W1 1, b1, b2 in fp32) appended to the 13 of the pack
+static std::vector<at::Tensor> pack_vector_impl(std::vector<at::Tensor> weights,int64_t heads,bool qk,double qs,bool out_fp32,bool fold) {
   TORCH_CHECK(weights.size()==(qk?25:23),"token DiT leaf count");
   const at::cuda::CUDAGuard guard(weights[0].device());
   const int D=weights[0].size(1),DC=cond_width90(weights),HH=weights[20].size(0);
@@ -957,19 +978,35 @@ std::vector<at::Tensor> token_pack_vector(std::vector<at::Tensor> weights,int64_
   }
   std::vector<std::vector<int64_t>> shapes={{4*D,DC},{4*D},{2*D,DC},{2*D},{heads,DP},{4*D,D},{4*D},{D,D},{out_fp32?2*HH:0,D},{D,HH},{qk?D/heads:0},{qk?D/heads:0},{out_fp32?0:2*HH,D}};
   std::vector<at::Tensor> outputs;int blocks=0;
+  at::Tensor wc,r1,b1f,b2f;
+  if(fold) {
+    TORCH_CHECK(!out_fp32,"token_pack_fold: bf16");
+    const auto bf=weights[0].options().dtype(at::kBFloat16),f32=weights[0].options().dtype(at::kFloat);
+    wc=at::empty({6*D,DC},bf);r1=at::empty({4*D},f32);b1f=at::empty({4*D},f32);b2f=at::empty({2*D},f32);
+    p.r1=r1.data_ptr<float>();p.b1f=b1f.data_ptr<float>();p.b2f=b2f.data_ptr<float>();
+  }
   for(int j=0;j<13;++j) {
     if((j==7 && p.fp32[5]==out_fp32) || (j==9 && p.fp32[22]==out_fp32)) {
       outputs.push_back(weights[j==7?5:22]);
       continue;
     }
-    outputs.push_back(at::empty(shapes[j],weights[0].options().dtype(out_fp32 || j==10 || j==11?at::kFloat:at::kBFloat16)));
+    if(fold&&(j==0||j==2))outputs.push_back(j==0?wc.narrow(0,0,4*D):wc.narrow(0,4*D,2*D));
+    else outputs.push_back(at::empty(shapes[j],weights[0].options().dtype(out_fp32 || j==10 || j==11?at::kFloat:at::kBFloat16)));
     TORCH_CHECK(outputs.back().numel()<=2147483647,"token pack requires 32-bit buffer offsets");
-    p.dst[j]=outputs.back().data_ptr();p.size[j]=outputs.back().numel();p.blocks[j]=(p.size[j]+1023)/1024;blocks+=p.blocks[j];
+    p.dst[j]=outputs.back().data_ptr();p.size[j]=outputs.back().numel();p.blocks[j]=fold&&j==0?4*D/8:(p.size[j]+1023)/1024;blocks+=p.blocks[j];
   }
-  cudaKernel_t kernel=token_pack_vector_fn(D,DC);
+  cudaKernel_t kernel=token_pack_vector_fn(D,DC,fold);
   void* args[]={&p};
   C10_CUDA_CHECK(cudaLaunchKernel((void*)kernel,dim3(blocks),dim3(256),args,0,at::cuda::getCurrentCUDAStream()));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();return outputs;
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if(fold)for(auto& t:{wc,r1,b1f,b2f})outputs.push_back(t);
+  return outputs;
+}
+std::vector<at::Tensor> token_pack_vector(std::vector<at::Tensor> weights,int64_t heads,bool qk,double qs,bool out_fp32) {
+  return pack_vector_impl(std::move(weights),heads,qk,qs,out_fp32,false);
+}
+std::vector<at::Tensor> token_pack_fold(std::vector<at::Tensor> weights,int64_t heads,bool qk,double qs) {
+  return pack_vector_impl(std::move(weights),heads,qk,qs,false,true);
 }
 
 
@@ -1100,6 +1137,7 @@ void pair_bias_f32_fused(at::Tensor z, at::Tensor wf, at::Tensor out, c10::optio
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("token_pack", &token_pack);
   m.def("token_pack_vector", &token_pack_vector);
+  m.def("token_pack_fold", &token_pack_fold);
   m.def("token_alloc90", &token_alloc90);
   m.def("token_stage90", &token_stage90);
   m.def("adaln_rows_cuda", &adaln_rows);

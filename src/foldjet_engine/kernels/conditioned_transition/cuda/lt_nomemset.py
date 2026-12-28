@@ -10,6 +10,8 @@ top ``N_REQ`` that (a) captures as exactly one kernel node and no memset, (b) re
 line (``ref``) on the real operands and (c) is >= 1 % faster than it in a flushed-L2 graph replay. No such algorithm (or a call inside a
 capture with a cold cache): ``ref()`` runs, unchanged. The probe reads the operands only; it writes scratch buffers.
 
+If the extension does not build or load, that is tried once per process: one warning, then every GEMM runs its own cuBLAS line (:func:`_ext_or_none`).
+
 Products of at least ``FAST_ROWS`` rows (bf16 output) take the fastest bit-identical candidate instead, memset or not (:meth:`Selector._fastest`).
 
 Switch ``FOLDJET_ENGINE_TOKEN_H100_LT_NOMEMSET`` (default on); ``0`` = every GEMM runs its own cuBLAS line.
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import os
+import warnings
 from pathlib import Path
 
 import torch
@@ -117,6 +120,22 @@ def ext():
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _ext_or_none():
+    """:func:`ext`, or None when it does not build or load: tried once per process (``lru_cache`` keeps no exception, so ``ext`` itself would
+    start the failed build again at every new GEMM shape), one warning. Optional by design: the caller's cuBLAS line gives the same bits."""
+    try:
+        return ext()
+    except Exception as exc:
+        warnings.warn(
+            "foldjet_engine: the token_h100_lt_nomemset extension failed to build or load; the H100 token DiT GEMMs run on plain cuBLAS "
+            f"in this process (same results, a few us slower per block): {type(exc).__name__}: {str(exc)[-600:]}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+
 def _align(t: torch.Tensor) -> int:
     p, a = t.data_ptr(), 256
     while p % a:
@@ -168,7 +187,9 @@ class Selector:
         return ts[len(ts) // 2]
 
     def _probe(self, a, b, bias, ref, f32o) -> int:
-        e = ext()
+        e = _ext_or_none()
+        if e is None:
+            return -1
         hb = bias is not None
         bz = bias if hb else a
         gref = self._graph(ref)
@@ -245,7 +266,7 @@ class Selector:
             self.cache[key] = idx
         if idx < 0:
             return ref()
-        e = ext()
+        e = ext()  # built: the probe that chose idx used it
         return e.lt_mm(a, b, bias if bias is not None else a, bias is not None, fp32_out, idx, N_REQ)
 
 
