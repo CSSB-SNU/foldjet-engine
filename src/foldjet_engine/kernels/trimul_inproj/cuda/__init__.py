@@ -124,9 +124,9 @@ def _h100(cells):
         h100_b200style_tmasave,
         h100_d64_b200gate,
         h100_inference,
-        h100_native,
         h100_output,
         h100_single_b7,
+        h100_single_forward,
         h100_single_output,
         h100_uni_d64_b200gate,
         h100_uni_wide_inference as UWI,
@@ -170,13 +170,16 @@ def _h100(cells):
                 if mode & ~(128 | 64 | 256) == 52 and bool(mode & 256) in m.masters:
                     yield _call(h100_b7.kernel_plan, n, 10, mode)
 
-    # D128 single direction training (h100_single): K1 / K3 / B1 / B7 of each selected length bucket
+    # D128 single direction training: the forward (h100_single_forward: one weight-preparation launch, K1 in its two tiles, K3), then B1 / B7
+    # of each selected length bucket (h100_single)
     for _, m in served("train", bidir=False, d=128):
+        yield _call(h100_single_forward._prep_kernel)
+        yield _call(h100_single_forward.front_kernel, h100_single_forward.K1_TILE)
+        yield _call(h100_single_forward.front_kernel, h100_single_forward.K1_TILE_ONE_WAVE)
+        yield _call(h100_single_forward.output_kernel)
         sel = json.loads((T.SOURCES / "single_output/selection.json").read_text())
         for n in sorted(m.lengths):
             cfg = sel[str(n) if str(n) in sel else str(_bucket(n))]
-            yield _call(h100_native.kernel, "k1", 128, tuple(cfg["k1"]), True, True, 128)
-            yield _call(h100_single_output.k3_build, tuple(cfg["k3"]))
             for master in sorted(m.masters):
                 b7 = cfg["b7"]  # planned through the per-process cached build, undecorated like every device-cached loader
                 yield _call(h100_single_b7._build, master, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"])

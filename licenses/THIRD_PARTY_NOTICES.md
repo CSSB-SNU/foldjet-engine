@@ -153,7 +153,7 @@ or restate parts of them): the H100 TriMul kernels under `trimul_inproj/cuda/h10
 under `transition/cuda/`, the RFD4-Proteina PairTransition kernels under `rfd4_pair_transition/cuda/` (adapted from the wide
 Transition kernel `ln_swiglu_gemm.cu`), and other kernel families that include the `anthropic_v5` headers (among them the augmented-attention
 kernels and the B200 TriMul kernels). The Python modules of `trimul_inproj/cuda/` that patch `tmn_kernels.cuh` text into their build
-sources (`h100_native.py`, `h100_wide_inference.py`, `h100_uni_wide_inference.py`, `h100_wide_training.py`, `h100_b200style.py` and
+sources (`h100_native.py`, `h100_single_forward.py`, `h100_wide_inference.py`, `h100_uni_wide_inference.py`, `h100_wide_training.py`, `h100_b200style.py` and
 `h100_b200style_{dpl_pipeline,emitxn_tma,k1_prefetch,k1_uring,mskip,pairwrite}.py`) carry modified fragments of it.
 Those that copy or restate upstream code carry the `SPDX-License-Identifier: Apache-2.0` line; whether or not a file carries it, the parts of these sources that come from the Anthropic release are Apache-2.0 under
 this notice. Original notices in source files remain in place.

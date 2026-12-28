@@ -28,14 +28,14 @@ y = pair + drop_row(sigmoid(x W_g) o (LN_out(t) W_o))
 
 ## Kernels
 
-Names from `requirements/requirements_kernel.csv` (family `trimul_inproj`, 97 names, 6 of them the A100 `*_sm80` kernels); sources under
+Names from `requirements/requirements_kernel.csv` (family `trimul_inproj`, 99 names, 6 of them the A100 `*_sm80` kernels); sources under
 `kernels/trimul_inproj/cuda/h100_sources/` unless noted.
 
 | kernels | role | what they do |
 |---|---|---|
 | `trimul_fwd_front_sm90`, `trimul_fwd_output_sm90`, `trimul_fwd_output_wide_sm90` | forward / forward_infer | packaged K1 / K3 unit (`inference/tmn_kernels.cuh`, `tmn_k3_wide.cuh`; `h100_inference.py`): K1 = LN_in + four gated projections into channel-major planes, K3 = LN_out + output projection + gate + residual |
 | `trimul_output_saveact_sm90`, `trimul_b1_bwd_sm90`, `trimul_b1_reduce_bwd_sm90`, `trimul_b7_bwd_l384_sm90`, `trimul_b7_bwd_sm90` | forward_train / backward | D128 bidirectional training (`h100_training.py`): K3 with saves (`output/save_k3.cu`), fused B1 (`b1/b1_fused.cu`) and its reduce, B7 (`b7_384/joint.cu`, `b7_768/joint.cu`) |
-| `trimul_single_front_sm90`, `trimul_single_b1_bwd_sm90`, `trimul_single_reduce_bwd_sm90`, `trimul_single_b7_bwd_sm90` | forward_train / backward | D128 single direction (`h100_single.py`): K1 (`h100_native`), on-chip B1 (`single_output/kernel.cu`), streamed producer-consumer B7 (`single_b7/joint.cu`) |
+| `trimul_single_prepare_sm90`, `trimul_single_front_sm90`, `trimul_single_output_drop_sm90`, `trimul_single_b1_bwd_sm90`, `trimul_single_reduce_bwd_sm90`, `trimul_single_b7_bwd_sm90` | forward_train / backward | D128 single direction (`h100_single.py`): weight preparation, K1 and K3 with dropout (`h100_single_forward.py`), on-chip B1 (`single_output/kernel.cu`), streamed producer-consumer B7 (`single_b7/joint.cu`) |
 | `trimul_d64_output_saveact_sm90`, `trimul_d64_b1_bwd_sm90`, `trimul_d64_b2_bwd_sm90`, `trimul_d64_fin_bwd_sm90`, `trimul_d64_uni_*` (3) | forward_train / backward | D64 training (`h100_d64_b200gate.py`, `h100_uni_d64_b200gate.py`; `d64_train/`): K3 with saves, B1 / B2 / finish, bidirectional and single direction |
 | `trimul_b200style_*` (16) | forward / backward | the Hopper port of the B200 wide algorithm (`h100_b200style*.py`, `b200style/`, `b200_sources/wide_bwd.cu`): fronts (RS / direct / D512 shared-resident `k1ss*`, saving and backward variants), K3 outputs (standard, static, reorder, `tmasave` saving variants per width), LN-affine fold, gate / LN_out / column-sum / LN_in backward |
 | `trimul_wide_front_sm90`, `trimul_wide_front_shared_sm90`, `trimul_wide_output_stream_sm90` | forward_infer | bidirectional D256 / 384 / 512 inference (`h100_wide_inference.py`, `wide_forward/`) |
@@ -84,6 +84,14 @@ other training paths read a bf16 pair mask built once per call.
 
 Saved: x_n, left / right, t, packed weights. The projections / gates and the output LN are recomputed on chip in the backward:
 K3 + B1 derivatives (`single_output`), then a producer-consumer B7 port (`single_b7`). Per-length tiles in `single_output/selection.json`.
+
+Forward (`h100_single_forward.py`, 2026-12-28), three launches around the contraction: `single_prep` (bf16 casts of the fp32 masters, the K1 pack and the
+K3 fold in one launch, one warp per matrix row); `mw_single_k1_save`, the inference K1 body that also saves x_n (the normalised rows return to the x
+tile's shared memory and leave by TMA instead of 4-byte global stores; planes and x_n bit-identical to `h100_native.Front`; 192-token tiles, 128-token
+ones where all tiles fit one wave, L128); and `mw_single_k3_drop`, the inference K3 with folded LayerNorm affines plus the dropout scale, whose rows a CTA
+holds in registers while its token columns stay (`output_grid`: a CTA count that is a multiple of a pair row's tiles; loading the scale per element cost more
+than the fold saved). The contraction takes the `LT_UNI` cuBLASLt table (L640 and L768). `h100_native.Front` and `h100_single_output.Output`, the former
+K1 / K3, stay as the test reference (`tests/gpu/test_trimul_single_train_forward.py`).
 
 B1 (`single_output/kernel.cu`, kernel `single_b1`): a CTA owns 64-token tiles (132 CTAs, 1 per SM) and runs six phases per tile one after the other (input LN recompute,
 gate / projection `wgmma`, gate epilogue, dW and dn `wgmma`, output-LN backward, TMA stores). Removal ablation (L768, B1; all other phases kept; times
