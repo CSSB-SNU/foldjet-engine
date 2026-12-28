@@ -190,6 +190,7 @@ def _build_ext(ctas: int, dw_repl: int, save: bool, n: int, tail: bool = False, 
             str(_dir / "transition_fused_sm90a.cu"),
             str(_dir / (f"transition_fused_fwd_{t64}_sm90a_kernel.cu" if t64 else "transition_fused_fwd_tail_sm90a_kernel.cu" if tail else "transition_fused_fwd_sm90a_kernel.cu")),
             str(_dir / "transition_fused_bwd_sm90a_kernel.cu"),
+            str(_dir / "transition_fused_bwd_wgspec_sm90a_kernel.cu"),
         ],
         extra_cuda_cflags=[
             *host_flags(),
@@ -349,17 +350,17 @@ def _bwd_launch(
     return tuple(_ext(config["ctas"], config["dw_repl"], True, wa.shape[0] // 128).transition_fused_bwd_native(*args))
 
 
-def transition_candidates(sms, *, backward=False, n=4):
+def transition_candidates(sms, *, backward=False, n=4, rows=None):
     """Schedules of the D128 fused Transition, the measured default first (ported from the old autotune/fused_config.py).
     The backward gives the weight role ``2 n`` hidden slices times ``dw_repl`` replicas; the best split moves with the
-    slice count (8 at n = 4, 15 at n = 2)."""
+    slice count (n = 4: 8; n = 2: 13, and 15 below 65536 rows, where the two-warpgroup kernel runs, and in the forward)."""
     if sms <= 8:
         raise ValueError("fused Transition requires more than 8 SMs")
     slices = 2 * n
-    replica = min(15 if n == 2 else 8, (sms - 1) // slices)  # measured on H100 (n = 2: 14-15 best, 16 is 4 % slower)
+    replica = min((13 if backward and (rows is None or rows >= 65536) else 15) if n == 2 else 8, (sms - 1) // slices)  # measured on H100
     default = {"ctas": sms, "dw_repl": replica}
     ctas = (sms, max(16, sms // 2), sms * 2)
-    replicas = ((replica, 2, 4, 8, 12) + ((16, 24) if n < 4 else ())) if backward else (replica,)
+    replicas = tuple(dict.fromkeys((replica, 2, 4, 8, 12) + ((13, 15, 16, 24) if n < 4 else ()))) if backward else (replica,)
     grid = [{"ctas": c, "dw_repl": r} for c, r in itertools.product(ctas, replicas) if c > slices * r]
     return [default] + [c for c in grid if c != default]
 
@@ -368,7 +369,7 @@ def _select_schedule(args, *, backward, save):
     x = args[1] if backward else args[0]
     n = (args[6] if backward else args[3]).shape[0] // 128
     sms = num_sms(x.device)
-    grid = transition_candidates(sms, backward=backward, n=n)
+    grid = transition_candidates(sms, backward=backward, n=n, rows=x.numel() // x.shape[-1])
     symbol = "transition_fused_bwd_native" if backward else "transition_fused_fwd"
 
     def run(c):
