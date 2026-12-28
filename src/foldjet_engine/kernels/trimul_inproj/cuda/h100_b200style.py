@@ -659,11 +659,11 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None, 
         return y
 
 
-def _run_rowpad(leaves, mask, direction, out=None):
+def _run_rowpad(leaves, mask, direction, out=None, tri_only=False):
     """Any L: K1 writes planes padded to the next multiple of 16 (zero pad rows / columns, as the packaged K1; B samples need no pad
     and stack b-major), the contraction runs on the planes, K3 walks 64-token chunks of one pair row (k3.cu ROWPAD) and reads /
     writes x / y through 3-D maps that clip the ragged row end. Same arithmetic per token as the token-flat path (pad terms are
-    exact zeros)."""
+    exact zeros). tri_only: K1 and the contraction only, returns [tri] [h, (B) np, np] (``kernels/pair_block`` fuses the K3 with what follows)."""
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
     bsz, n, d, h = x.shape[0], x.shape[1], x.shape[-1], wp.shape[1]
     rows = bsz * n
@@ -686,7 +686,7 @@ def _run_rowpad(leaves, mask, direction, out=None):
         # (the transposed incoming form keeps the static K3 beside its direct K1: the self-paced K3 measured no gain there)
         self_paced = d == h == 128 and not tr_in and (bsz == 1 or rows * n <= SELF_BATCH_PAIRS)
         # before K1 and before the contraction (the PDL order of the self-paced K1 / K3)
-        folds = _folded(wp, go, bo, wg, gi, bi, also=(wl, wlg, wr, wrg))
+        folds = None if tri_only else _folded(wp, go, bo, wg, gi, bi, also=(wl, wlg, wr, wrg))
         # (the halves split serves hidden == pair only: hidden != pair keeps one K1 call)
         if h == d and _split_planes(h, prow_, npad, direction, False):
             tri = _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow_, npad, direction)
@@ -701,6 +701,8 @@ def _run_rowpad(leaves, mask, direction, out=None):
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
             tri = _contract(ab, _per_direction(h, direction), 1 if tr_in else direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
+        if tri_only:
+            return [tri]
         return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out, folds, self_paced=self_paced)]
 
 
@@ -1107,6 +1109,23 @@ class _Training(torch.autograd.Function):
         )
 
 
+def _inference_casts(mats):
+    """The bf16 forms of the six matrices of an inference call, once per parameter version."""
+    if all(w.dtype == torch.bfloat16 for w in mats):
+        return cast_training_weights(mats)
+    from foldjet_engine.kernels import _capture
+
+    return _capture.param_forms(
+        "trimul_h100_b200style_inference_weights", mats, lambda: cast_training_weights(mats), capture_reads_eager=True
+    )
+
+
+def contraction(leaves, mask, direction):
+    """The planes K1 and the contraction of a one-direction any-L inference call (``rowpad_serves``): tri [h, B n, n] bf16, the input of the K3."""
+    leaves = [leaves[0], *_inference_casts(list(leaves[1:7])), *leaves[7:]]
+    return _run_rowpad(leaves, mask, direction, tri_only=True)[0]
+
+
 def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
     """Explicit H=D Hopper candidate; direction 0=bidi, 1=outgoing, 2=incoming. x [B, n, n, d]: B > 1 runs the samples in the same
     launches (tokens b-major; mask a token mask [B n] / pair mask [B n n] or empty, ds [B n, d]). skip_masked_rows: exact masked-row tile
@@ -1170,15 +1189,7 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
             direction |= SKIP
     if not torch.is_grad_enabled():
         # fp32 masters: the bf16 casts once per parameter version, not per call (FoldJet: thousands of copy launches per trunk)
-        mats = list(leaves[1:7])
-        if all(w.dtype == torch.bfloat16 for w in mats):
-            cast = cast_training_weights(mats)
-        else:
-            from foldjet_engine.kernels import _capture
-
-            cast = _capture.param_forms(
-                "trimul_h100_b200style_inference_weights", mats, lambda: cast_training_weights(mats), capture_reads_eager=True
-            )
+        cast = _inference_casts(list(leaves[1:7]))
         kernel_leaves = [
             x,
             *cast,

@@ -163,6 +163,10 @@ Files that carry colabfold-cuda device code, with the upstream commit each was t
 | engine file | upstream file : symbols | commit |
 |---|---|---|
 | `kernels/conditioned_transition/cuda/denoisegemm_bf16_cf.cuh` | `af3/src/denoisegemm90.cuh`: `f16ZeroY1WgK`, `f16ZeroY192x96K`, `f16Tile192_3WgWsPersistK` (re-instantiated in bf16, f16-accumulate arms removed), the mbarrier / TMA / wgmma helpers and the wgmma atoms n96 / n128 / n192 | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/trimul_tail_front_sm90_cf.cu` | `af3/src/tout90.cuh`: `toutGin90K` (plain 16-bit form, bf16 pair and planes) | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/tail_front_sm90_cf.cu` | `af3/src/goutggin90.cuh`: `goutgGin90K` (plain 16-bit form, fp32 accumulation) | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/tail_transition_sm90_cf.cu` | `af3/src/gout90.cuh`: `goutTrans3F16K` (fp32 instead of fp16 accumulation, two consumer warpgroups) | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/cf_helpers.cuh` | `af3/src/trans90.cuh`: `tr90`; `af3/src/zstream.cuh`: `zs`; the product chains and tile load / store of `tout90.cuh`, `goutggin90.cuh`, `gout90.cuh` | 147b299c2480468cd6f58784368d408c1cdc2853 |
 
 The contributors of those files are listed in [`docs/credits-colabfold-cuda.md`](../docs/credits-colabfold-cuda.md).
 
