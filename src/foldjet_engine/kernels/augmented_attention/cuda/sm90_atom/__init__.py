@@ -713,6 +713,54 @@ def _pack_bwd_torch(weights, tf32: bool) -> dict:
     return _capture.param_forms(f"sm90_atom_pack_bwd_{int(tf32)}", list(weights), build)
 
 
+# ---- the transposed backward kernels (tr_bwd90t, post_bwd90t, pre_bwd90t): bf16, one persistent CTA per SM, weights resident ---------------
+_BWD_T_OPTIONS = {"pre_bwd90t": ("IDENT",), "post_bwd90t": ("IDENT", "NOOUT", "PARS"), "tr_bwd90t": ()}
+#: tests / A-B only: "auto", None (post_bwd90 / pre_bwd90) or a tile height
+_BWD_T: list = ["auto"]
+
+
+def bwd_t_cubin(stem: str, options: tuple = ()) -> str:
+    return cubin(stem, False, NWARP, 1, tuple(f"-D{o}=1" for o in sorted(options) if o in _BWD_T_OPTIONS[stem]))
+
+
+@functools.lru_cache(maxsize=None)
+def _bwd_t_kernel(stem: str, tile: str, device_index: int, options: tuple):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    wb = 4 * 32768 + {"pre_bwd90t": 0, "post_bwd90t": 0 if "NOOUT" in options else 32768, "tr_bwd90t": 65536}[stem]
+    with torch.cuda.device(device_index):
+        smem = wb + (4 if stem == "tr_bwd90t" else 8) * int(tile.rstrip("g")) * 128 + 16
+        smem += 3 * 8192 if stem == "post_bwd90t" and tile.endswith("g") else 0  # the group sums
+        return driver.Kernel(bwd_t_cubin(stem, options), f"{stem}_{tile}", smem, pdl=True)
+
+
+def _bwd_t_tile(rows: int, tf32: bool, forms: tuple, shared) -> str | None:
+    """The entry for ``rows``: tiles of 16 while they make at most one CTA per SM, else of 32 ("32g": shared conditioning, a CTA takes the
+    two tiles of a group of four samples one after the other); None: the 64-row kernels."""
+    if tf32 or _BWD_T[0] is None or not _kernel_pack_ok(forms):
+        return None
+    if shared:
+        return "32g" if shared[1] % 16 == 0 else None
+    if _BWD_T[0] != "auto":
+        return str(_BWD_T[0])
+    return "16" if rows <= 132 * 16 else "32"
+
+
+def _bwd_t_map(pb: dict, name: str):
+    """The tensor map of a [blocks][2 half][64][128] transposed weight form, made once per pack."""
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    maps = pb.setdefault("_bwd_t", {})
+    if name not in maps:
+        maps[name] = driver.TensorMap(pb[name], [128, 128, max(1, pb[name].numel() // (128 * 128))], [256, 256 * 128], [64, 128, 1])
+    return maps[name]
+
+
+def _bwd_t_grid(rows: int, tile: str) -> tuple:
+    na = 64 if tile == "32g" else int(tile)
+    return min((rows + na - 1) // na, 132), 1, 1
+
+
 def tr_bwd(dy, t, mod, x2, p, pb, tf32: bool, nmod: int = 0, shared=None, options: tuple = ()):
     """-> dt [M, 128], hh [M, 256], dab [M, 512], dmod, column sum of block 5 (d st bias). ``shared`` = (spc, natoms, SP): the shared-conditioning
     grouped-sample mode (``spc`` > 0, ``natoms`` = N, M a multiple of 4 N): dmod is then [M / (4 N), natoms, 768] of the activation dtype, one
@@ -730,6 +778,26 @@ def tr_bwd(dy, t, mod, x2, p, pb, tf32: bool, nmod: int = 0, shared=None, option
         if shared
         else torch.empty(M, 768, device=dev, dtype=dy.dtype)
     )
+    forms = (p["wab"], pb["wdt"])
+    tile = None if "UP" in options else _bwd_t_tile(M, tf32, forms, shared)
+    if tile is not None:
+        from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+        maps = p.setdefault("_tr_t", {})
+        if "tr" not in maps:
+            tm = driver.TensorMap
+            maps["tr"] = (
+                tm(forms[0], [128, 128, 4], [256, 256 * 128], [64, 128, 1]),
+                tm(forms[1], [128, 64, 4], [256, 256 * 64], [64, 64, 1]),
+            )
+        grid = _bwd_t_grid(M, tile)
+        colpart = torch.empty(grid[0], 128, device=dev, dtype=torch.float32)
+        _bwd_t_kernel("tr_bwd90t", tile, _dev(dy), ())(
+            grid,
+            (512, 1, 1),
+            *maps["tr"], dy, t, mod, x2, dt, dmod, hh, dab, colpart, int(M), int(nmod or M), int(natoms),
+        )  # fmt: skip
+        return dt, hh, dab, dmod, colpart.sum(0)
     grid = (M // rows, 1, 1)
     nch = 256 // (128 // (4 if tf32 else 2))
     ns = _split_for(grid[0], tuple(s for s in (1, 2, 4, 8) if nch % s == 0))
@@ -785,6 +853,21 @@ def post_bwd(
     da2, du, gated, do = new(), new(), new(), new()
     dd = torch.empty(M // n, 4, n, device=dev, dtype=torch.float32)
     spc, natoms, sp = shared or (0, 0, 1)
+    forms = (pb["wabt"],) if "NOOUT" in options else (pb["wabt"], pb["wot"])
+    tile = None if "UP" in options else _bwd_t_tile(M, tf32, forms, shared)
+    if tile is not None:
+        opts = tuple(o_ for o_ in sorted(options) if o_ in _BWD_T_OPTIONS["post_bwd90t"])
+        grid = _bwd_t_grid(M, tile)
+        colpart = torch.empty(grid[0], 256, device=dev, dtype=torch.float32)
+        _bwd_t_kernel("post_bwd90t", tile, _dev(dy), opts)(
+            grid,
+            (512, 1, 1),
+            _bwd_t_map(pb, "wabt"), _bwd_t_map(pb, "wot"),
+            dab, dy, a2, mod, u, sg, o, da2, du, gated, do, dp, dmod, dd, colpart,
+            int(M), int(nmod or M), int(n), float(eps), int(natoms),
+        )  # fmt: skip
+        cs = colpart.sum(0)
+        return da2, du, gated, do, dd, cs[:128], cs[128:]
     tiles = M // ROWS
     ns = _split_for(tiles, (1, 2, 3) if "UP" in options else (1, 2, 4))  # UP: six hidden blocks
     grid = (tiles, ns, 1)
@@ -858,6 +941,19 @@ def pre_bwd(
         if shared
         else (torch.zeros if int(parallel_kv) == 2 else torch.empty)(M, 256, device=x.device, dtype=x.dtype)
     )
+    tile = _bwd_t_tile(M, tf32, (pb["wbt"],), shared)
+    if tile is not None:
+        opts = tuple(o for o in sorted(options) if o in _BWD_T_OPTIONS["pre_bwd90t"])
+        grid = _bwd_t_grid(M, tile)
+        colpart = torch.empty(grid[0], 384, device=x.device, dtype=torch.float32)
+        _bwd_t_kernel("pre_bwd90t", tile, _dev(x), opts)(
+            grid,
+            (512, 1, 1),
+            _bwd_t_map(pb, "wbt"), dp, x1, x, mod, mkv, da2, p["bs"], dmod, dmkv, dx, colpart,
+            int(M), int(nmod or M), float(eps), int(natoms), int(parallel_kv),
+        )  # fmt: skip
+        cs = colpart.sum(0)
+        return dx, dmkv, cs[:128], cs[128:256], cs[256:]
     grid = (M // ROWS, 1, 1)
     colpart = torch.empty(grid[0] * grid[1], 384, device=x.device, dtype=torch.float32)
     kvm = int(parallel_kv)  # 0 chained, 1 parallel (AF3), 2 one AdaLN (its dmkv: zeros, the zero K / V weights' gradients read them)

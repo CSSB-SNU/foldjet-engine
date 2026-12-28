@@ -675,6 +675,16 @@ def prebuild(target, rows):
             }
             for opts in sorted(optsets):
                 calls.append(ft.partial(build, opts))
+        # the transposed bf16 backward builds (tr_bwd90t / post_bwd90t / pre_bwd90t); a module with a third branch keeps tr_bwd90 / post_bwd90
+        for stem, kinds in (("tr_bwd90t", ("tr_bwd",)), ("post_bwd90t", ("post_bwd",)), ("pre_bwd90t", ("pre_bwd", "pre_bwd_one"))):
+            optsets = {
+                tuple(o for o in sorted(_ATOM_OPTIONS.get(r["module"], ())) if o in sm90_atom._BWD_T_OPTIONS[stem])
+                for r in rows
+                if need_row(r, [_ATOM_KINDS[k] for k in kinds])
+                and act(r) == "bf16"
+                and (stem == "pre_bwd90t" or "UP" not in _ATOM_OPTIONS.get(r["module"], ()))
+            }
+            calls += [ft.partial(sm90_atom.bwd_t_cubin, stem, opts) for opts in sorted(optsets)]
         if need(["atom_rms_rows_fwd"], "bf16"):
             calls += [ft.partial(sm90_atom.pre_t_cubin, ("RMS",)), ft.partial(sm90_atom.post_t_cubin, ("RMS",))]
         # the opt-in FP8 route (docs/fp8.md, sm90_atom.f8: bf16 inference, the options inside f8.OPTIONS): pre90_f8 / post90_f8 at each
