@@ -82,3 +82,39 @@ def test_cold_cache_in_capture_falls_back(sel):
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, ref())
+
+
+def test_failed_build_is_tried_once_warns_once_and_keeps_cublas(monkeypatch):
+    """A build failure: one attempt and one warning per process whatever the number of GEMM shapes, and the caller's cuBLAS output."""
+    import warnings
+
+    from foldjet_engine.kernels import _nvcc
+    from foldjet_engine.kernels.conditioned_transition.cuda import lt_nomemset as L
+
+    attempts = []
+
+    def fail(name, **kwargs):
+        attempts.append(name)
+        raise RuntimeError("forced build failure")
+
+    monkeypatch.setattr(_nvcc, "load_inline_extension", fail)
+    L.ext.cache_clear()
+    L._ext_or_none.cache_clear()
+    try:
+        s = L.Selector(torch.device("cuda", 0))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for M in (640, 1280, 2560, 2560):
+                for N, K, bias in PRODUCTS:
+                    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+                    w = torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
+                    b = torch.randn(N, device="cuda", dtype=torch.bfloat16) if bias else None
+                    ref = (lambda b=b, x=x, w=w: torch.addmm(b, x, w.t())) if bias else (lambda x=x, w=w: torch.mm(x, w.t()))
+                    assert torch.equal(s.mm(x, w.t(), b, ref), ref())
+        ours = [c for c in caught if "token_h100_lt_nomemset" in str(c.message)]
+        assert attempts == ["token_h100_lt_nomemset"]
+        assert len(ours) == 1 and "forced build failure" in str(ours[0].message)
+        assert set(s.cache.values()) == {-1}
+    finally:
+        L.ext.cache_clear()
+        L._ext_or_none.cache_clear()
