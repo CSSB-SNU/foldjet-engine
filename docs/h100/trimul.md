@@ -131,6 +131,11 @@ gate `wgmma` (203 us, no gain); the dropout product in the LN role (within 1 %).
 shared memory: one three-buffer build with 188 B of spills took 273 us, the same source with clock reads added (36 B of spills) 206 us. ncu on the three-buffer variant: IPC 2.2 (issue slots 55 % busy),
 L1 throughput 73 %, 16 of 16 warps active, no excess shared wavefronts. Graph, flush_l2, ABBA against the previous build, median of 3 jobs: TriangleMultiplication D128 train L256 / 384 / 512 / 768 0.940 / 0.946 / 0.943 / 0.950x (incoming), 0.946 / 0.947 / 0.944 / 0.950x (outgoing);
 PairformerBlock train 0.980 / 0.981 / 0.983 / 0.985x. Standalone B1 + reduce, L512, one job: 250 (serial kernel with the new reduce) -> 196 us.
+Plane ring depth of `single_b7` (2026-12-28; `rings` of `single_output/selection.json`, 8 -> 12 rounds per group, the depth the bidirectional B7 already uses):
+bit-identical (`tests/gpu/test_trimul_single_b7_ring_depth.py`). Graph replay, flushed L2, B1, fp32 masters, L256 / 384 / 512 / 768: standalone B7 0.93 / 0.92 / 0.92 /
+0.92x; TriangleMultiplication D128 train 0.98 / 0.97 / 0.97 / 0.97x (both directions); PairformerBlock train 0.99x. Depth 10 is equal, 14 and 16 are slower than 12; the
+depth must be even (rounds are published in pairs). Rejected, standalone B7 at L512 against depth 12: source / consumer loops rewritten for shorter compute phases 1.15x
+(1.04x with the ring slot claimed first), and in those loops operand prefetch into L2 1.28-1.35x and TMA multicast of the operands 1.69x.
 Audit D5 (`mw_b200style_k1_direct_bal`, pf_eval) re-measured, not a defect: the D128 K1 (`K1Cfg<128,128,false,6,32,8,2,1>`) has 128 registers and no spill (the 648 B
 of the audit table are the 308 + 340 B of the Mol-1 `K1Cfg<448,224,...>` instance with the same entry name), and its 14 % "bank conflicts" have 0 excess wavefronts
 (ncu "L1 Wavefronts Shared Excessive" = 0 on every instruction): they are the extra wavefronts of 128-bit `lds` / `stmatrix.x4` accesses and the wgmma operand reads.
