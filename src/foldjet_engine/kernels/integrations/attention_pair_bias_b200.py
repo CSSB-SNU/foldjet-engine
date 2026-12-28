@@ -2486,7 +2486,7 @@ def backward32(
                     s.wait_stream(cur)
             else:
                 s_t = s_d = s_p = s_g = cur
-            fk = s_t != cur
+            fk = _FP32_FORK  # not `s_t != cur`: the pool has 32 streams, so s_t can be the stream of the caller while s_p / s_g are not
             # beside dO's chain: the transposes and the permuted LSE (saved operands only), and the output-weight gradient
             with torch.cuda.stream(s_t):
                 qt, kt, lse_p = qs.t().contiguous(), k.t().contiguous(), lse[..., perm].contiguous()
