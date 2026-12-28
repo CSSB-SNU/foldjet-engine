@@ -212,6 +212,37 @@ def test_rfd4_trunk(train):
     assert _mismatches(*_rfd4_trunk(train)) == []
 
 
+@pytest.mark.parametrize("dtype", ["float32", "master"])
+@pytest.mark.parametrize("samples", [1, 5])
+def test_the_caller_may_be_on_any_stream_of_the_pool(dtype, samples):
+    """PyTorch hands out 32 streams in turn, so the caller's (or a capture's) stream can be one of the engine's cached side streams.
+    AttentionPairBias training then has to join its other side streams all the same: capture on every stream of the pool."""
+    run, set_input = _step(_case("AttentionPairBias", "train", dtype, 256, samples, 0), 1)
+    set_input(0)
+    run()
+    torch.cuda.synchronize()
+    want = [t.detach().clone() for t in run()]
+    pool = list({s.cuda_stream: s for s in (torch.cuda.Stream() for _ in range(32))}.values())
+    assert len(pool) == 32
+    home = torch.cuda.current_stream()
+    bad = []
+    for k, stream in enumerate(pool):
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph, stream=stream):
+                out = run()
+            graph.replay()
+            torch.cuda.synchronize()
+            if not all(torch.equal(a, b) for a, b in zip(out, want, strict=True)):
+                bad.append((k, "values"))
+        except RuntimeError as e:  # "capturing stream has unjoined work"; torch then stays on the capture stream
+            bad.append((k, str(e).split("\n")[0]))
+            torch.cuda.set_stream(home)
+        out = graph = None
+    assert bad == []
+
+
 def test_a_missing_wait_is_caught(monkeypatch, tmp_path):
     """The atom block's last kernel (``post90t.cu``) built without its wait reads the attention output of the previous replay."""
     import shutil
