@@ -1,14 +1,18 @@
 """H100 (sm_90a) PairformerBlock boundary fusions, inference, bf16, d_pair 128 x 4 heads: two neighbouring updates of the pair in ONE kernel
 where the second one reads what the first one writes, row by row (``kernels/pair_block/cuda``).
 
-- ``C``: the starting-node TriangleAttention's TAIL + the ending node's FRONT (``tail_front_sm90.cu``): the ending node's strided,
+- ``B``: the incoming triangle multiplication's TAIL + the starting node's FRONT (``trimul_tail_front_sm90_cf.cu``), where the multiplication runs
+  its any-L route and ``C`` serves the two attentions.
+- ``C``: the starting-node TriangleAttention's TAIL + the ending node's FRONT (``tail_front_sm90_cf.cu``): the ending node's strided,
   transposed read of the whole pair disappears, and with AlphaFold 3's bias orientation the bias transpose between front and core too.
-- ``D``: the ending node's TAIL + the pair Transition (``tail_transition_sm90.cu``): the attention's output pair never reaches HBM.
+- ``D``: the ending node's TAIL + the pair Transition (``tail_transition_sm90_cf.cu``): the attention's output pair never reaches HBM.
 
 :func:`tail_front_refusal` and :func:`refusal` say why a call is not served (every condition of the modules' own fused paths, and no
 gradient, dropout, sample
-chunks or row blocks); a call outside keeps the modules' own paths.  Every result equals the modules' composition bit for bit
-(tests/gpu/test_pair_block_*.py).  Training keeps the unfused path (its backward reads the pairs the fused kernels do not write)."""
+chunks or row blocks); a call outside keeps the modules' own paths.  The kernels are colabfold-cuda's
+(``*_cf.cu``): fp16 weights with the LayerNorms folded in, a smaller error against fp64 than the modules' composition, not its bits
+(tests/gpu/test_pair_block_cf.py). ``c`` / ``d``, and a LayerNorm eps other than 1e-5, take the engine's own bf16 kernels, equal to the composition
+bit for bit (tests/gpu/test_pair_block_tail_*.py).  Training keeps the unfused path (its backward reads the pairs the fused kernels do not write)."""
 
 # history: docs/version_history/kernels.integrations.pair_block_h100_sm90.md
 
@@ -20,8 +24,9 @@ from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.integrations import triattn_h100_sm90 as ta
 
-#: the fusions in use, switch for tests and benchmarks (an unfused comparison in the same process); never read from the environment
-FUSE = "CD"
+#: the fusions in use, switch for tests and benchmarks (an unfused comparison in the same process); never read from the environment.  ``c`` / ``d`` =
+#: boundary ``C`` / ``D`` in the engine's own bf16 form (``tail_front_sm90.cu``, ``tail_transition_sm90.cu``) instead of colabfold-cuda's (``*_cf.cu``)
+FUSE = "BCD"
 
 
 def _transition_refusal(trans, pair: torch.Tensor) -> str | None:
@@ -89,7 +94,7 @@ def _pair_refusal(pair: torch.Tensor) -> str | None:
 def refusal(attn, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
     """None when fusion ``D`` serves ``attn`` (the ending ``TriangleAttention``) + ``trans`` (the pair ``Transition``) on ``pair`` /
     ``mask``; else the reason (the caller runs the modules one after another)."""
-    if "D" not in FUSE:
+    if "D" not in FUSE and "d" not in FUSE:
         return "disabled"
     if (why := _pair_refusal(pair)) is not None:
         return why
@@ -102,13 +107,39 @@ def refusal(attn, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> str |
 
 def tail_front_refusal(starting, ending, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
     """None when fusion ``C`` serves the starting + the ending ``TriangleAttention`` on ``pair`` / ``mask``, else the reason."""
-    if "C" not in FUSE:
+    if "C" not in FUSE and "c" not in FUSE:
         return "disabled"
     if (why := _pair_refusal(pair)) is not None:
         return why
     if not starting.starting or ending.starting:
         return "a starting-node, then an ending-node TriangleAttention"
     return _attention_refusal(starting, pair, mask) or _attention_refusal(ending, pair, mask)
+
+
+def trimul_front_refusal(incoming, starting, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
+    """None when fusion ``B`` (the incoming triangle multiplication's tail + the starting node's front) serves ``incoming`` on ``pair`` /
+    ``mask``, else the reason; the two attentions must be served by ``C`` (:func:`tail_front_refusal` on a pair of the same shape)."""
+    if "B" not in FUSE:
+        return "disabled"
+    if (why := _pair_refusal(pair)) is not None:
+        return why
+    from foldjet_engine.kernels.integrations import trimul_h100
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_fp8
+    from foldjet_engine.modules.triangle import TriangleMultiplication
+
+    if not isinstance(incoming, TriangleMultiplication) or incoming.outgoing or incoming.dead:
+        return "a live incoming TriangleMultiplication"
+    if incoming.backend != "cuda" or h100_b200style_fp8.POLICY is not None or getattr(incoming, "skip_masked_rows", False):
+        return "not the cuda backend's plain any-L route"
+    if torch.is_grad_enabled() and (pair.requires_grad or any(p.requires_grad for p in incoming.parameters())):
+        return "autograd is recording"
+    if incoming.training and incoming.p_drop > 0.0:
+        return "live dropout"
+    if incoming.d_hidden != 128 or pair.shape[1] % 64 or starting.ln_pair.eps != _CF_EPS:
+        return "d_hidden 128, LayerNorm eps 1e-5, L a multiple of 64"
+    if not trimul_h100.serves_any_length(incoming, pair, mask):
+        return "not the any-L K1 / K3 route in one launch"
+    return None
 
 
 def _fake(args, *_):
@@ -162,16 +193,25 @@ def _transition_forms(wa, wb, ws):
     )
 
 
-def _finish(x, o, attn: list[torch.Tensor], t_args: list[torch.Tensor], eps: float, eps_tr: float, split: int) -> torch.Tensor:
-    """The ending node's tail on its core output ``o`` and the pair Transition, one kernel (``D``)."""
-    from foldjet_engine.kernels.pair_block.cuda import tail_transition
+def _finish_folds(attn: list[torch.Tensor], t_args: list[torch.Tensor]):
+    from foldjet_engine.kernels.pair_block import cuda as pbc
 
+    return pbc.tail_transition_folds([attn[7], attn[5], *attn[:2]], t_args)
+
+
+def _finish(x, o, attn: list[torch.Tensor], t_args: list[torch.Tensor], eps: float, eps_tr: float, split: int, folds) -> torch.Tensor:
+    """The ending node's tail on its core output ``o`` and the pair Transition, one kernel (``D``); ``folds``:
+    :func:`_finish_folds` for colabfold-cuda's form, None for the engine's."""
+    from foldjet_engine.kernels.pair_block import cuda as pbc
+
+    if folds is not None:
+        return pbc.tail_transition_cf(x, o.reshape(-1, x.shape[-1]), folds, x.shape[1])
     lnw, lnb, *weights = attn
     C = x.shape[-1]
     w4, _, wo16 = ta._packed(ta.FUSED, tuple(weights))
     gamma, beta, *mats = t_args
     wa, wb, _, wst = _transition_forms(*mats)
-    return tail_transition(
+    return pbc.tail_transition(
         x, o.view(-1, C), w4[3 * C :], wo16, lnw.float().contiguous(), lnb.float().contiguous(), wa.contiguous(), wb.contiguous(), wst,
         gamma.float().contiguous(), beta.float().contiguous(), x.shape[1], eps, eps_tr, split,
     )  # fmt: skip
@@ -179,40 +219,87 @@ def _finish(x, o, attn: list[torch.Tensor], t_args: list[torch.Tensor], eps: flo
 
 @opaque(fake=_fake, name="pair_block_ending_transition_sm90")
 def _ending_transition_op(
-    args: list[torch.Tensor], t_args: list[torch.Tensor], eps: float, eps_tr: float, flip: bool, split: int
+    args: list[torch.Tensor], t_args: list[torch.Tensor], eps: float, eps_tr: float, flip: bool, split: int, cf: bool
 ) -> torch.Tensor:
     x, *attn, mask = args
+    folds = _finish_folds(attn, t_args) if cf else None  # before the core, see _attention_pair_op
     o = _attend(attn, x, mask if mask.numel() else None, eps, True, flip)
-    return _finish(x, o, attn, t_args, eps, eps_tr, split)
+    return _finish(x, o, attn, t_args, eps, eps_tr, split, folds)
+
+
+#: the LayerNorm eps the colabfold-cuda-derived kernels carry
+_CF_EPS = 1e-5
+
+
+def _front_forms(attn: list[torch.Tensor]) -> list[torch.Tensor]:
+    """(ln weight, ln bias, Wq, Wk, Wv, Wb) of a node's parameters (``triattn_h100_sm90._params`` order)."""
+    return [*attn[:5], attn[6]]
+
+
+def _trimul_attend(x, b_args: list[torch.Tensor], s_args: list[torch.Tensor], mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The incoming triangle multiplication and the starting node's front and core on the pair ``x``, the boundary fused (``B``): (the pair after
+    the multiplication, the core's output).  ``mask`` bool [B, L] or empty."""
+    from foldjet_engine.kernels.pair_block import cuda as pbc
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style
+
+    wg, wo, gi, bi, go, bo = b_args[4:]
+    # before K1: when a parameter was just written, the folds are the ordinary launch K1's pre-wait weight loads need (h100_b200style._folded)
+    folds = pbc.trimul_folds([wo, go, bo, wg, gi, bi], _front_forms(s_args), b_args[:4])
+    tri = h100_b200style.contraction([x, *b_args], mask, 2)
+    y, q, k, v, sbias = pbc.trimul_tail_front(x, tri, folds, mask, hs.D**-0.5)
+    del tri
+    return y, _core(q, k, v, sbias, mask if mask.numel() else None, x.shape[1])
 
 
 @opaque(fake=_fake, name="pair_block_attention_pair_sm90")
 def _attention_pair_op(
-    args: list[torch.Tensor], e_args: list[torch.Tensor], t_args: list[torch.Tensor], eps: list[float], flip: bool, split: int
+    args: list[torch.Tensor],
+    e_args: list[torch.Tensor],
+    t_args: list[torch.Tensor],
+    b_args: list[torch.Tensor],
+    eps: list[float],
+    flip: bool,
+    split: int,
+    cf: list[bool],
 ) -> torch.Tensor:
-    """starting node -> ending node [-> pair Transition, with ``t_args``]; ``eps``: the LayerNorms' (starting, ending, transition)."""
-    from foldjet_engine.kernels.pair_block.cuda import tail_front
+    """[incoming triangle multiplication, with ``b_args`` ->] starting node -> ending node [-> pair Transition, with ``t_args``]; ``eps``: the
+    LayerNorms' (starting, ending, transition); ``cf``: colabfold-cuda's form for the boundary between the two nodes, for the one before the
+    Transition."""
+    from foldjet_engine.kernels.pair_block import cuda as pbc
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
 
     x, *s_args, mask = args
     B, L, _, C = x.shape
     m = mask if mask.numel() else None
-    o = _attend(s_args, x, m, eps[0], False, False)
-    s4, _, so16 = ta._packed(ta.FUSED, tuple(s_args[2:]))
-    e4, eb16, eo16 = ta._packed(ta.FUSED, tuple(e_args[2:]))
-    ln = [t.float().contiguous() for t in (*s_args[:2], *e_args[:2])]
-    y, q, k, v, sbias = tail_front(
-        x, o.reshape(-1, C), s4[3 * C :], so16, ln[0], ln[1], e4, eb16, ln[2], ln[3], mask, L, eps[0], eps[1], hs.D**-0.5, flip
-    )
-    del o
+    # Every fold before the first kernel: the _cf kernels load their weights BEFORE griddepcontrol.wait, so a fold made in this call has to be
+    # complete by another launch between it and them (_pdl.cuh).
+    folds = pbc.tail_front_folds([s_args[7], s_args[5], *s_args[:2]], _front_forms(e_args)) if cf[0] else None
+    t_folds = _finish_folds(e_args, t_args) if t_args and cf[1] else None
+    if b_args:
+        x, o = _trimul_attend(x, b_args, s_args, mask)
+    else:
+        o = _attend(s_args, x, m, eps[0], False, False)
+    scale = hs.D**-0.5
+    if folds is not None:
+        y, q, k, v, sbias = pbc.tail_front_cf(x, o.reshape(-1, C), folds, mask, L, scale, flip)
+    else:
+        s4, _, so16 = ta._packed(ta.FUSED, tuple(s_args[2:]))
+        e4, eb16, _ = ta._packed(ta.FUSED, tuple(e_args[2:]))
+        ln = [t.float().contiguous() for t in (*s_args[:2], *e_args[:2])]
+        y, q, k, v, sbias = pbc.tail_front(
+            x, o.reshape(-1, C), s4[3 * C :], so16, ln[0], ln[1], e4, eb16, ln[2], ln[3], mask, L, eps[0], eps[1], scale, flip
+        )
+    del x, o
     o = _core(q, k, v, sbias, m, L, transposed=not flip)
     del q, k, v, sbias
     if t_args:
-        return _finish(y, o, e_args, t_args, eps[1], eps[2], split)
+        return _finish(y, o, e_args, t_args, eps[1], eps[2], split, t_folds)
     tail = (h100_t64._front_tail() if h100_t64.odd64(L) else hs._mod()).tri_tail
-    none = torch.empty(0, device=x.device, dtype=torch.bfloat16)
-    gate = {"wg": e4[3 * C :], "lnw": ln[2], "lnb": ln[3], "eps": eps[1]}
+    e4, _, eo16 = ta._packed(ta.FUSED, tuple(e_args[2:]))
+    none = torch.empty(0, device=y.device, dtype=torch.bfloat16)
+    gate = {"wg": e4[3 * C :], "lnw": e_args[0].float().contiguous(), "lnb": e_args[1].float().contiguous(), "eps": eps[1]}
     return tail(none, o.view(-1, C), y.view(-1, C), eo16, none, L, True, None, bo=None, gb=None, **gate).view(B, L, L, C)
 
 
@@ -225,17 +312,22 @@ def forward(attn, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch
     from foldjet_engine.kernels.pair_block import cuda as pbc
 
     args = [pair.contiguous(), *ta._params(attn), mask if mask is not None else pair.new_empty(0, dtype=torch.bool)]
-    return _ending_transition_op(
-        args, _transition_args(trans), attn.ln_pair.eps, trans.ln_in.eps, not attn.transposed_bias, pbc.split(pair.shape[1])
-    )
+    eps, eps_tr = attn.ln_pair.eps, trans.ln_in.eps
+    cf = "D" in FUSE and eps == eps_tr == _CF_EPS
+    return _ending_transition_op(args, _transition_args(trans), eps, eps_tr, not attn.transposed_bias, pbc.split(pair.shape[1]), cf)
 
 
-def forward_attention_pair(starting, ending, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+def forward_attention_pair(starting, ending, trans, pair: torch.Tensor, mask: torch.Tensor | None, incoming=None) -> torch.Tensor:
     """``ending(starting(pair, mask), mask)`` with the boundary fused (``C``), then ``trans`` (``D``) unless it is None.  Call
-    :func:`tail_front_refusal` (and :func:`refusal` with ``trans``) first."""
+    :func:`tail_front_refusal` (and :func:`refusal` with ``trans``) first.  ``incoming``: the triangle multiplication before them, ``pair`` its
+    input, its boundary fused too (``B``, :func:`trimul_front_refusal`)."""
+    from foldjet_engine.kernels.integrations import trimul_h100
     from foldjet_engine.kernels.pair_block import cuda as pbc
 
-    args = [pair.contiguous(), *ta._params(starting), mask if mask is not None else pair.new_empty(0, dtype=torch.bool)]
+    args = [pair.contiguous(), *ta._params(starting), mask.contiguous() if mask is not None else pair.new_empty(0, dtype=torch.bool)]
     eps = [starting.ln_pair.eps, ending.ln_pair.eps, trans.ln_in.eps if trans is not None else 0.0]
     t_args = _transition_args(trans) if trans is not None else []
-    return _attention_pair_op(args, list(ta._params(ending)), t_args, eps, not ending.transposed_bias, pbc.split(pair.shape[1]))
+    b_args = trimul_h100.any_length_leaves(incoming) if incoming is not None else []
+    cf = ["C" in FUSE and eps[0] == eps[1] == _CF_EPS, "D" in FUSE and eps[1] == eps[2] == _CF_EPS]
+    split = pbc.split(pair.shape[1])
+    return _attention_pair_op(args, list(ta._params(ending)), t_args, b_args, eps, not ending.transposed_bias, split, cf)

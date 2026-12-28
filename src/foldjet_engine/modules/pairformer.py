@@ -296,6 +296,9 @@ class PairformerBlock(BackendModule, MasterWeights):
             assert self.tri_multi_outgoing is not None, "tri_multi is None but outgoing is unset"
             assert self.tri_multi_incoming is not None, "tri_multi is None but incoming is unset"
             pair = self.tri_multi_outgoing(pair, mask)
+            fused = self._fused_attention_transition(pair, mask, self.tri_multi_incoming)
+            if fused is not None:
+                return fused
             pair = self.tri_multi_incoming(pair, mask)
         if self.tri_atten_starting is not None:
             assert self.tri_atten_ending is not None, "tri_atten starting is set but ending is not"
@@ -306,7 +309,7 @@ class PairformerBlock(BackendModule, MasterWeights):
             pair = self.tri_atten_ending(pair, mask)
         return self.transition_pair(pair)
 
-    def _fused_attention_transition(self, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
+    def _fused_attention_transition(self, pair: torch.Tensor, mask: torch.Tensor | None, incoming=None) -> torch.Tensor | None:
         """Both triangle attentions and the pair transition with their boundaries fused (``kernels/pair_block``: the starting node's tail +
         the ending node's front, the ending node's tail + the transition), or None when no fusion serves the call (all on the cuda backend,
         H100, bf16, d_pair 128, inference ...: ``pair_block_h100_sm90``); a boundary that is not served runs the modules' own kernels."""
@@ -321,10 +324,14 @@ class PairformerBlock(BackendModule, MasterWeights):
             return None
         from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as fused
 
+        if incoming is not None and (starting is None or fused.trimul_front_refusal(incoming, starting, pair, mask) is not None):
+            return None
         with_trans = fused.refusal(ending, trans, pair, mask) is None
         if fused.tail_front_refusal(starting, ending, pair, mask) is None:
-            pair = fused.forward_attention_pair(starting, ending, trans if with_trans else None, pair, mask)
+            pair = fused.forward_attention_pair(starting, ending, trans if with_trans else None, pair, mask, incoming)
             return pair if with_trans else trans(pair)
+        if incoming is not None:
+            return None
         return fused.forward(ending, trans, starting(pair, mask), mask) if with_trans else None
 
     def _parallel_pair(self, pair_in: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:

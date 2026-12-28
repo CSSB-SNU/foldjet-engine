@@ -1,5 +1,5 @@
-"""The fused PairformerBlock boundary ``C`` (``kernels/pair_block/cuda/tail_front_sm90.cu``): the starting-node TriangleAttention tail and the
-ending node's front in one kernel, H100, bf16, d_pair 128, alone and together with ``D`` (ending tail + Transition).
+"""The fused PairformerBlock boundary ``c`` (``kernels/pair_block/cuda/tail_front_sm90.cu``): the starting-node TriangleAttention tail and the
+ending node's front in one kernel, H100, bf16, d_pair 128, alone and together with ``d`` (ending tail + Transition).
 
 Claims tested: (1) the fused call is taken where ``pair_block_h100_sm90`` says so and replaces the kernels it fuses; (2) its output equals the
 unfused composition BIT FOR BIT at L 128 .. 1024 and the odd 64-multiples, B 1 / 5, with and without a key mask, for both bias
@@ -68,7 +68,7 @@ def test_bit_identical_to_the_unfused_composition(model, b, length, masked):
     for prefetch in (True, False):
         old, pbc.PREFETCH = pbc.PREFETCH, prefetch
         try:
-            for fuse in ("C", "CD", "CD"):
+            for fuse in ("c", "cd", "cd"):
                 out = _run(m, pair, mask, fuse)
                 assert out.dtype == ref.dtype and out.shape == ref.shape
                 n = int((out != ref).sum())
@@ -92,7 +92,7 @@ def test_fp64_gold_no_worse_than_the_unfused_block(model):
     def err(x):
         return ((x.double() - gold).abs().max() / gold.abs().max()).item()
 
-    e_fused, e_unfused = err(_run(m, pair, mask, "CD")), err(_run(m, pair, mask, ""))
+    e_fused, e_unfused = err(_run(m, pair, mask, "cd")), err(_run(m, pair, mask, ""))
     assert e_fused <= e_unfused, (e_fused, e_unfused)
 
 
@@ -100,8 +100,8 @@ def test_fp64_gold_no_worse_than_the_unfused_block(model):
 def test_graph_replay_equals_eager(length):
     m = _block("af3")
     pair, mask = _inputs(1, length, True)
-    eager = _run(m, pair, mask, "CD")
-    old, fused.FUSE = fused.FUSE, "CD"
+    eager = _run(m, pair, mask, "cd")
+    old, fused.FUSE = fused.FUSE, "cd"
     try:
         with torch.no_grad():
             for _ in range(2):
@@ -122,7 +122,7 @@ def test_the_input_pair_is_not_written():
     m = _block("af3")
     pair, mask = _inputs(1, 256, True)
     keep = pair.clone()
-    _run(m, pair, mask, "CD")
+    _run(m, pair, mask, "cd")
     assert torch.equal(pair, keep)
 
 
@@ -148,7 +148,7 @@ def test_the_fused_kernel_is_what_runs(model):
     m = _block(model)
     pair, mask = _inputs(1, 256, True)
     counts = {}
-    for fuse in ("", "CD"):
+    for fuse in ("", "cd"):
         _run(m, pair, mask, fuse)
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             _run(m, pair, mask, fuse)
@@ -159,5 +159,5 @@ def test_the_fused_kernel_is_what_runs(model):
         return sum(c for k, c in counts[fuse].items() if part in k)
 
     assert n("", "tri_tail_sm90") == 2 and n("", "tri_front_sm90") == 2 and n("", "tail_front_sm90") == 0
-    assert n("CD", "tail_front_sm90") == 1 and n("CD", "tail_transition_sm90") == 1
-    assert n("CD", "tri_tail_sm90") == 0 and n("CD", "tri_front_sm90") == 1
+    assert n("cd", "tail_front_sm90") == 1 and n("cd", "tail_transition_sm90") == 1
+    assert n("cd", "tri_tail_sm90") == 0 and n("cd", "tri_front_sm90") == 1

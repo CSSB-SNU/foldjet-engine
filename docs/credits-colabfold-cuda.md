@@ -142,3 +142,16 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   operand, bf16 output, batches, dead key tiles skipped from the key mask, bias read in either orientation.  Not taken: every `--approx` branch, e4m3 operands,
   environment switches
 - contributors: as for the 4 x 3 core (the same file)
+
+## PairformerBlock boundary kernels (device code)
+
+- upstream @ 147b299c2480468cd6f58784368d408c1cdc2853: `af3/src/tout90.cuh` (`toutGin90K`), `af3/src/goutggin90.cuh` (`goutgGin90K`), `af3/src/gout90.cuh`
+  (`goutTrans3F16K`, `ldTile128`, `stTile128`, `downFirst`, `chainRS64`), `af3/src/trans90.cuh` (`tr90` helpers), `af3/src/zstream.cuh` (`zs`)
+- engine: `src/foldjet_engine/kernels/pair_block/cuda/{trimul_tail_front,tail_front,tail_transition}_sm90_cf.cu`, `cf_helpers.cuh`; the weight
+  folds (`foldLnK`, `foldZeroSumRowsK`, the Transition's weight ring) are restated in `pair_block/cuda/__init__.py`
+- the plain 16-bit forms, specialised by hand: nothing gated by `--approx`, no FP8, no bit trimming, and every wgmma accumulates in fp32. Where cf
+  accumulates in fp16 the engine differs: the attention bias is an fp32 product, and the Transition's hidden products are fp32 in two consumer
+  warpgroups (cf: three). Each file's header lists its changes
+- contributors of the upstream files' history: sokrypton (tout90 73, goutggin90 62, gout90 66, trans90 20 commits), Zhen Cao (gout90 1);
+  `Co-authored-by` trailers: BIO-RAT, Travis Pinney, Alex Naka, Stanislav S Moroz, Danial Gharaie, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy,
+  Ramith Hettiarachchi, SanggeunParrk, and the AI agents named in the trailers (Claude, Fable, ChatGPT, Gemini)

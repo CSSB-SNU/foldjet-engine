@@ -33,7 +33,7 @@ def _inputs(b: int, length: int, masked: bool):
 
 
 def _run(m, pair, mask, enabled: bool):
-    old, fused.FUSE = fused.FUSE, "D" if enabled else ""
+    old, fused.FUSE = fused.FUSE, "d" if enabled else ""
     try:
         with torch.no_grad():
             return m(pair, mask)
@@ -95,10 +95,11 @@ def test_fp64_gold_no_worse_than_the_unfused_block(model):
     assert e_fused <= max(e_unfused, 8e-3), (e_fused, e_unfused)
 
 
-def test_graph_replay_equals_eager():
+def test_graph_replay_equals_eager(monkeypatch):
     m = _block("af3")
     pair, mask = _inputs(1, 256, True)
     eager = _run(m, pair, mask, True)
+    monkeypatch.setattr(fused, "FUSE", "d")
     with torch.no_grad():
         for _ in range(2):
             m(pair, mask)

@@ -36,6 +36,9 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 
 ### cuda (H100) / cuda:h100_sm90
 
+- **11** (2026-12-28, d3): inference at d_pair 128: three boundaries run on colabfold-cuda's kernels -- incoming TriMul tail + starting front (`toutGin90K`),
+  starting tail + ending front (`goutgGin90K`, fp32 bias), ending tail + pair Transition (`goutTrans3F16K`, hidden products in fp32). Block 1.4-5.5 % faster at
+  L 128-1024; no longer bitwise the unfused block (fp64 rms lower). The kernels of the next entries serve LayerNorm eps other than 1e-5.
 - **11** (2026-12-28, d1): inference: the TriangleAttention cores of TriangleAttention 16 (d_pair 128; block 7 % faster at L 128, 4-9 % at L 256-768).
 - **11** (2026-12-28): inference at d_pair 128: the starting-node tail + ending-node front, and the ending-node tail + pair Transition, each
   in one kernel (`kernels/pair_block`), bitwise the modules' composition. Training and inference follow the new TriangleMultiplication,

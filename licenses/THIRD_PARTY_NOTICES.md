@@ -166,6 +166,10 @@ Files that carry colabfold-cuda device code, with the upstream commit each was t
 | `kernels/integrations/csrc/opm_fused_cf.cuh` | `af3/src/opm16fused90.cuh`: `opm16FusedK` and its barrier / TMA / wgmma helpers (bf16 operands, this engine's operand layout, divisor and residual) | 147b299c2480468cd6f58784368d408c1cdc2853 |
 | `kernels/triangle_attention/cuda/h100_sources/triattn_stream_cf.cuh` | `af3/src/flash90.cuh`: `streamRows16_4x3K` (exact branch, fp32 P V sums), `PVAcc<false>`, `fillTailBal`, `tailBalItem`, the mbarrier / TMA / wgmma helpers | 147b299c2480468cd6f58784368d408c1cdc2853 |
 | `kernels/triangle_attention/cuda/h100_sources/triattn_short_cf.cuh` | `af3/src/flash90.cuh`: `flash90K` as instantiated by `shortBias200` (exact branch), `RBLay`, `mmaS` | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/trimul_tail_front_sm90_cf.cu` | `af3/src/tout90.cuh`: `toutGin90K` (plain 16-bit form, bf16 pair and planes) | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/tail_front_sm90_cf.cu` | `af3/src/goutggin90.cuh`: `goutgGin90K` (plain 16-bit form, fp32 accumulation) | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/tail_transition_sm90_cf.cu` | `af3/src/gout90.cuh`: `goutTrans3F16K` (fp32 instead of fp16 accumulation, two consumer warpgroups) | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/pair_block/cuda/cf_helpers.cuh` | `af3/src/trans90.cuh`: `tr90`; `af3/src/zstream.cuh`: `zs`; the product chains and tile load / store of `tout90.cuh`, `goutggin90.cuh`, `gout90.cuh` | 147b299c2480468cd6f58784368d408c1cdc2853 |
 
 The contributors of those files are listed in [`docs/credits-colabfold-cuda.md`](../docs/credits-colabfold-cuda.md).
 

@@ -4,9 +4,13 @@
   FRONT (LN, q | k | v, bias), one kernel (:func:`tail_front`).
 - ``tail_transition_sm90.cu``: the ending node's TAIL and the pair TRANSITION that follows it, one kernel: the tail's output pair never
   reaches HBM (:func:`tail_transition`).
+- ``trimul_tail_front_sm90_cf.cu`` (:func:`trimul_tail_front`), ``tail_front_sm90_cf.cu`` (:func:`tail_front_cf`), ``tail_transition_sm90_cf.cu``
+  (:func:`tail_transition_cf`): colabfold-cuda's device code for the incoming triangle multiplication's tail + the starting node's front and for the
+  two boundaries above. fp16 weights with the LayerNorm affines folded in (from the fp32 master parameters), fp32 accumulation: not the bits of the
+  modules' own kernels, but a smaller error against fp64.
 
 Launched on torch's current stream (CUDA-graph capturable); built ahead of time by the prebuild (:func:`prebuild`), never at import.  The
-numerics are the engine's own module kernels' (``tri_tail_sm90<true>``, ``tri_front_sm90<3>``, the fragment-LayerNorm
+numerics of the first two are the engine's own module kernels' (``tri_tail_sm90<true>``, ``tri_front_sm90<3>``, the fragment-LayerNorm
 ``transition_fwd_fused``), statement for statement; the module routing is ``kernels/integrations/pair_block_h100_sm90.py``."""
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from pathlib import Path
 
 import torch
 
+from foldjet_engine.kernels import _capture, _pdl
 from foldjet_engine.kernels._compile import opaque
 
 _dir = Path(__file__).parent
@@ -32,7 +37,7 @@ def split(length: int) -> int:
     return int(length >= SPLIT_MIN_LENGTH)
 
 
-def _load(name: str, source: str):
+def _load(name: str, source: str, *flags: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
@@ -47,6 +52,7 @@ def _load(name: str, source: str):
             "--use_fast_math",
             "-DNDEBUG",
             f"-I{_TA_SRC}",
+            *flags,
             "-Xptxas=-v",
         ],
         extra_cflags=["-std=c++17"],
@@ -102,9 +108,114 @@ def tail_front(x, o, wg1, wo1, lnw1, lnb1, w4, wb16, lnw2, lnb2, mask, length: i
     )
 
 
+# ------------------------------------------------------------------------------- the colabfold-cuda forms (fp16 weights, folded LayerNorms)
+#: programmatic dependent launch of the cf-derived kernels (``kernels/_pdl.py``); same bits either way
+PDL = _pdl.enabled()
+
+
+@functools.lru_cache(maxsize=None)
+def ext_trimul_tail_front():
+    return _load("pair_block_trimul_tail_front_sm90_cf_v1", "trimul_tail_front_sm90_cf.cu", f"-I{_pdl.INCLUDE}")
+
+
+@functools.lru_cache(maxsize=None)
+def ext_tail_front_cf():
+    return _load("pair_block_tail_front_sm90_cf_v1", "tail_front_sm90_cf.cu", f"-I{_pdl.INCLUDE}")
+
+
+@functools.lru_cache(maxsize=None)
+def ext_tail_transition_cf():
+    return _load("pair_block_tail_transition_sm90_cf_v1", "tail_transition_sm90_cf.cu", f"-I{_pdl.INCLUDE}")
+
+
+def _fold(w: torch.Tensor, g: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``LN(x) W^T = n(x) (g o W)^T + b W^T``: the fp16 weight [n, k] and the fp32 bias [n] (cf ``foldLnK``)."""
+    w = w.float()
+    return (w * g.float()).half().contiguous(), (w * b.float()).sum(1)
+
+
+def _fold_zero_sum(w: torch.Tensor, g: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """The fp16 ``W'`` [n, k] with ``(n(x) + 1/4) W'^T = LN(x) W^T`` (``n(x)`` sums to zero): ``g W + (4 sum b W - sum g W) / 128`` (cf
+    ``foldZeroSumRowsK``)."""
+    a = w.float() * g.float()
+    delta = (4.0 * (w.float() * b.float()).sum(1, keepdim=True) - a.sum(1, keepdim=True)) / w.shape[1]
+    return (a + delta).half().contiguous()
+
+
+@torch.no_grad()
+def _front_folds(wq, wk, wv, wb, lnw, lnb) -> tuple[torch.Tensor, torch.Tensor]:
+    """A node front's folded [Wq; Wk; Wv] [384, 128] and Wb [8, 128] (four heads, four zero rows)."""
+    b8 = torch.cat([_fold_zero_sum(wb, lnw, lnb), wb.new_zeros((4, 128), dtype=torch.float16)])
+    return torch.cat([_fold_zero_sum(w, lnw, lnb) for w in (wq, wk, wv)]), b8
+
+
+def trimul_folds(tri: list[torch.Tensor], attn: list[torch.Tensor], also=()):
+    """The folded weights of :func:`trimul_tail_front`, once per parameter version: ``tri`` = (to_out, ln_out weight / bias, to_gate, ln_pair
+    weight / bias) of the triangle multiplication, ``attn`` = (ln weight / bias, wq, wk, wv, wb) of the starting node; ``also``: more parameters
+    whose modification remakes the entry."""
+
+    def build():
+        with torch.no_grad():
+            wo, gc, bc, wg, gi, bi = tri
+            lnw, lnb, wq, wk, wv, wb = attn
+            return (*_fold(wo, gc, bc), *_fold(wg, gi, bi), *_front_folds(wq, wk, wv, wb, lnw, lnb))
+
+    return _capture.param_forms("pair_block_trimul_tail_front_cf", (*tri, *attn, *also), build, capture_reads_eager=True)
+
+
+def tail_front_folds(tail: list[torch.Tensor], attn: list[torch.Tensor]):
+    """The folded weights of :func:`tail_front_cf`: ``tail`` = (wo, wg, ln weight / bias) of the starting node, ``attn`` = (ln weight / bias, wq,
+    wk, wv, wb) of the ending one."""
+
+    def build():
+        with torch.no_grad():
+            wo, wg, g1, b1 = tail
+            lnw, lnb, wq, wk, wv, wb = attn
+            return (wo.half().contiguous(), _fold_zero_sum(wg, g1, b1), *_front_folds(wq, wk, wv, wb, lnw, lnb))
+
+    return _capture.param_forms("pair_block_tail_front_cf", (*tail, *attn), build, capture_reads_eager=True)
+
+
+def tail_transition_folds(tail: list[torch.Tensor], trans: list[torch.Tensor]):
+    """The folded weights of :func:`tail_transition_cf`: ``tail`` = (wo, wg, ln weight / bias) of the ending node, ``trans`` = (ln weight / bias,
+    wa, wb, ws) of the Transition. The third is the kernel's ring [24 x 128, 64]: per 64 hidden units Wa and Wb (each as the two halves of its
+    128 input channels) and Ws^T."""
+
+    def build():
+        with torch.no_grad():
+            wo, wg, g1, b1 = tail
+            g2, b2, wa, wb, ws = trans
+            ring = torch.empty(8, 3, 128, 64, dtype=torch.float16, device=ws.device)
+            for h, w in enumerate((wa, wb)):
+                ring[:, h] = _fold_zero_sum(w, g2, b2).view(8, 64, 2, 64).transpose(1, 2).reshape(8, 128, 64)
+            ring[:, 2] = ws.half().view(128, 8, 64).transpose(0, 1)
+            return wo.half().contiguous(), _fold_zero_sum(wg, g1, b1), ring.view(-1, 64)
+
+    return _capture.param_forms("pair_block_tail_transition_cf", (*tail, *trans), build, capture_reads_eager=True)
+
+
+def trimul_tail_front(x, tri, folds, mask, scale: float):
+    """The triangle multiplication's tail and the starting node's front: ``(y, q, k, v, sbias)`` for the update's input ``x`` [B, L, L, 128] and the
+    contraction ``tri`` [128, B L, L]; ``folds`` from :func:`trimul_folds`.  ``y`` is a new tensor; ``sbias`` [B, 4, L, L] with the key mask."""
+    return ext_trimul_tail_front().trimul_tail_front(x, tri, *folds, mask, float(scale), PDL)
+
+
+def tail_front_cf(x, o, folds, mask, length: int, scale: float, flip: bool):
+    """:func:`tail_front` in cf's form (LayerNorm eps 1e-5): ``folds`` from :func:`tail_front_folds`; ``y`` overwrites ``o``."""
+    return ext_tail_front_cf().tail_front(x, o, *folds, mask, int(length), float(scale), bool(flip), PDL)
+
+
+def tail_transition_cf(x, o, folds, length: int):
+    """:func:`tail_transition` in cf's form (both LayerNorm eps 1e-5): ``folds`` from :func:`tail_transition_folds`; a new tensor."""
+    return ext_tail_transition_cf().tail_transition(x, o, *folds, int(length), PDL)
+
+
 def prebuild(target, rows):
     """The builds of the ``pair_block`` family (kernels/_prebuild.py): the H100 extensions, once, when a requirements row of a module that
     launches them (``PairformerBlock``) needs the family."""
     if rows and target.arch == "sm90":
         yield ext
         yield ext_tail_front
+        yield ext_trimul_tail_front
+        yield ext_tail_front_cf
+        yield ext_tail_transition_cf

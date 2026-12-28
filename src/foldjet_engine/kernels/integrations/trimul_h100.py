@@ -926,3 +926,15 @@ def dropout_scale(pair: torch.Tensor, p: float) -> torch.Tensor:
     if h100_triattn.drop_scale_serves(pair, p):
         return h100_triattn.drop_scale(pair, p, 1)
     return reference(pair, p, 1)
+
+
+def serves_any_length(module, pair: torch.Tensor, mask: torch.Tensor | None) -> bool:
+    """Whether an inference call of a one-direction module is ONE launch chain of the any-L K1 / contraction / K3 (``_rowpad_small``): the
+    route whose K3 ``kernels/pair_block`` fuses with the triangle attention that follows."""
+    return _rowpad_small(module, pair, mask, False) and _plan(module, pair, True)[0] >= pair.shape[0]
+
+
+def any_length_leaves(module) -> list[torch.Tensor]:
+    """The ten parameters of ``h100_b200style.contraction``'s leaves (after the pair), in its order."""
+    mats = (module.to_left, module.to_left_gate, module.to_right, module.to_right_gate, module.to_gate, module.to_out)
+    return [*(m.weight for m in mats), module.ln_pair.weight, module.ln_pair.bias, module.ln_out.weight, module.ln_out.bias]
