@@ -290,8 +290,15 @@ template<bool FWD> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar)
 }
 extern "C" __global__ __launch_bounds__(256,1) void single_output(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<true>(p,sm,bar);}
 extern "C" __global__ __launch_bounds__(256,1) void single_b1(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<false>(p,sm,bar);}
-#include "b1_split.cuh"
+#include "b1_split.cuh"  // single_b1_split: the served B1; single_b1 stays as its bit-identity reference
 extern "C" __global__ void single_reduce(__grid_constant__ const Params p,int count){
- int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=33024)return;float s=0;for(int c=0;c<count;++c)s+=p.partial[c*33024+i];
+ int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=33024)return;float s=0;
+ int c=0;constexpr int U=33;  // U loads in flight, added in the same order
+ for(;c+U<=count;c+=U){float v[U];
+  #pragma unroll
+  for(int k=0;k<U;++k)v[k]=__ldg(p.partial+(size_t)(c+k)*33024+i);
+  #pragma unroll
+  for(int k=0;k<U;++k)s+=v[k];}
+ for(;c<count;++c)s+=p.partial[c*33024+i];
  if(i<16384)p.dwg[i]=master_value(s);else if(i<32768)p.dwp[i-16384]=master_value(s);else if(i<32896)p.dgamma[i-32768]=s;else p.dbeta[i-32896]=s;
 }

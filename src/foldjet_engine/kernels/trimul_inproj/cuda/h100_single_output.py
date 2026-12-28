@@ -6,7 +6,7 @@ from foldjet_engine.kernels._device import num_sms
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
 SMEM = 230400  # 181248 + the second (prefetched) input set 49152
-SMEM_SPLIT = 231552  # kernel.cu / b1_split.cuh: packed weights 64 KB + two slots of five 16 KB tile buffers + LN statistics + mbarriers
+SMEM_SPLIT = 231552  # SMEM_SPLIT of b1_split.cuh: weights 64 KB, two slots of five 16 KB tile buffers, statistics, gamma / beta, mbarriers
 ROLE_SPLIT = True  # B1: the warp-specialised kernel (b1_split.cuh); False: the serial body it replaces (bit-identical, kept as the test reference)
 
 
@@ -180,5 +180,5 @@ class Output:
         self.inputs = (x, tri, wp, wg, gi, bi, go, bo, ds)
 
     def __call__(self):
-        self.k.launch((self.grid, 1, 1), (512, 1, 1), [self.params], self.smem)
+        self.k.launch((self.grid, 1, 1), (384, 1, 1), [self.params], self.smem)
         return self.y

@@ -49,6 +49,7 @@ def test_conflict_free_ln_passes_match_the_float64_gold(
     gx = x.detach().double().requires_grad_()
     gold = _tensors(gold_m, gx, mask, dy.double(), lambda mod, xx, mk: mod._forward_pytorch(xx, mk))
 
+    monkeypatch.setattr(SO, "ROLE_SPLIT", False)  # the ablation macros belong to the serial kernel
     original_build = SO.build
     errs = {}
     for tag, flag in (("lanes", "-DB1_LNCF=0"), ("conflict_free", "-DB1_LNCF=3")):
