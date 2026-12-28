@@ -44,6 +44,10 @@ to TokenDiTProtenix and the classes deriving from it.
 
 ### cuda:h100_sm90
 - **2** (2026-11-12): bf16 inference folds the conditioning into one grouped GEMM (CondFold), 128 x 128 SwiGLU tiles at small M, PDL row
+- **11** (2026-12-28): the attention backward cores on persistent CTAs without atomics (`attn_dqb`, `attn_dkv`), with the q / k norm backward in
+  their epilogues where it wins; 16 rows per partial-sum block, x1 recomputed instead of saved, the backward GEMMs write into dG; cuBLASLt
+  algorithms chosen by a probe; the 1-sample pair bias on the new AttentionPairBias rows; static fp32 inputs no longer refresh on an unjoined
+  side stream. Training is not bitwise the previous kernels; the fp64 error is at most 1.02x. Also TokenDiTMiniWorld.
   passes (outputs change: fp32 tables; every subclass).
 - **3** (2026-11-13; with cuda:a100_sm80 4): inference skips the core's key tiles past the last attended key of a padded mask (the klen
   held with the hoisted pair bias; bitwise the same outputs; every subclass).
@@ -120,6 +124,7 @@ to TokenDiTProtenix and the classes deriving from it.
 
 ### cuda:h100_sm90
 - **(unnumbered)** (2026-11-10): H100 bf16 / fp32 inference with a conditioning per sample in one call (was one kernel call per sample).
+- **10** (2026-12-28): as TokenDiTProtenix 11.
 - **3** (2026-11-10): H100 fp32 training / inference bias made key-permuted by the pair LayerNorm (no gathers), the pair passed as a
   view.
 - **4** (2026-11-10): H100 on the one token DiT algorithm (TokenDiTProtenix's cuda route with this block's options), eval and train.
@@ -141,6 +146,7 @@ to TokenDiTProtenix and the classes deriving from it.
 
 ### cuda:h100_sm90
 - **(unnumbered)** (2026-11-10): H100 bf16 / fp32 inference with a conditioning per sample in one call (was one kernel call per sample).
+- **12** (2026-12-28): as TokenDiTProtenix 11.
 - **3** (2026-11-10): H100 fp32 training / inference bias made key-permuted by the pair LayerNorm (no gathers), the pair passed as a
   view.
 - **4** (2026-11-10): H100 on the one token DiT algorithm (TokenDiTProtenix's cuda route with this block's options), eval and train.
@@ -162,6 +168,7 @@ to TokenDiTProtenix and the classes deriving from it.
 
 ### cuda:h100_sm90
 - **(unnumbered)** (2026-11-10): H100 bf16 / fp32 inference with a conditioning per sample in one call (was one kernel call per sample).
+- **12** (2026-12-28): as TokenDiTProtenix 11.
 - **3** (2026-11-10): H100 fp32 training / inference bias made key-permuted by the pair LayerNorm (no gathers), the pair passed as a
   view.
 - **4** (2026-11-10): H100 on the one token DiT algorithm (TokenDiTProtenix's cuda route with this block's options), eval and train.

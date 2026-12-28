@@ -32,6 +32,8 @@ Each entry: `- **N** (date): text`.
 
 ### cuda:h100_sm90
 
+- **8** (2026-12-28): the row kernels fork the pair pass and share one launch (inference and training faster; two gradients differ in the last
+  bits); fp32 training joins its side streams also when the caller runs on one of them (joins were skipped: failed captures or wrong gradients).
 - **2** (2026-11-11): B > 1 served (one step per batch row, FoldJet 5I28 confidence head).
 - **3** (2026-11-12): inference at L % 128 != 0 runs padded to a multiple of 128 (FoldJet OpenDDE n = 12: 2976).
 - **4** (2026-11-12): bf16 inference at B > 1 runs the batch rows together, one launch per stage (5 launches per chunk of rows instead of
