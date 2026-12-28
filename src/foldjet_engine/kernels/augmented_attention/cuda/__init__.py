@@ -54,6 +54,10 @@ _APB_KS = {"fwd": 1, "inf": 1, "dq": 1, "dkv": 1}
 # The one-warpgroup AttentionPairBias builds keep the 32-thread producer (no setmaxnreg split): with one consumer warpgroup the split takes
 # 256 threads per CTA instead of 160. H100, d_pair 128, training step: the split is 1.6-2.5 % slower at L768 and 0.2-2 % at L512 (graph, L2 flush, 4 jobs).
 _APB_RSPLIT = "RSPLIT=0"
+# Their dK / dV pass keeps one CTA per job in the head-major order (the token DiT builds walk the jobs with persistent CTAs, heads fastest):
+# the forked pair backward holds 66-124 SMs beside it, and CTAs that hold the rest for several jobs cost the training step up to 1 % at
+# 16 heads, d_pair 128, L512 / 768, although the pass alone is faster (H100, graph, L2 flush). The same bits either way.
+_APB_DKV_JOBS = ("PERSIST=0", "HFIRST=0")
 
 
 @functools.lru_cache(maxsize=None)
@@ -148,6 +152,10 @@ def _apb_training_defs(heads: int, d: int):
     )
 
 
+def _apb_dkv_defs(heads: int, d: int):
+    return (*_apb_training_defs(heads, d), "DBIAS=0", f"APB_KS={_APB_KS['dkv']}", *_APB_DKV_JOBS)
+
+
 def apb_forward(q, k, v, bias, L, heads: int = 8, d: int = 384):
     """Natural-unit packed column views; B200's saved O/LSE lifetimes on Hopper."""
     O = torch.empty_like(q, memory_format=torch.contiguous_format, dtype=torch.float32)
@@ -178,7 +186,7 @@ def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384, a
     _ext("attn_dq", defs + (f"APB_KS={_APB_KS['dq']}",)).apb_dqb(q, k, v, dob, bias, LSE, Dd, DQ, DB)
     if after_dqb is not None:
         after_dqb(DB)
-    _ext("attn_dkv", defs + ("DBIAS=0", f"APB_KS={_APB_KS['dkv']}")).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
+    _ext("attn_dkv", _apb_dkv_defs(heads, d)).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
     return DQ, DK, DV, DB
 
 
@@ -635,7 +643,7 @@ def prebuild(target, rows):
                 ext("attn_fwd", td)
                 ext("attn_fwd", (*td, f"APB_KS={_APB_KS['fwd']}"))
                 ext("attn_dq", (*td, f"APB_KS={_APB_KS['dq']}"))
-                ext("attn_dkv", (*td, "DBIAS=0", f"APB_KS={_APB_KS['dkv']}"))
+                ext("attn_dkv", _apb_dkv_defs(heads, d))
         # AttentionPairBias with float32 activations: the TF32 core (attn_tf32.cu) at the padded layout of each head shape (head width 48
         # / 64 stay, every other width pads to 32): the forward / inference build, and the backward build for a layout some train row has
         # (every layout has train rows)
@@ -709,6 +717,16 @@ def prebuild(target, rows):
             }
             for opts in sorted(optsets):
                 calls.append(ft.partial(build, opts))
+        # the transposed bf16 backward builds (tr_bwd90t / post_bwd90t / pre_bwd90t); a module with a third branch keeps tr_bwd90 / post_bwd90
+        for stem, kinds in (("tr_bwd90t", ("tr_bwd",)), ("post_bwd90t", ("post_bwd",)), ("pre_bwd90t", ("pre_bwd", "pre_bwd_one"))):
+            optsets = {
+                tuple(o for o in sorted(_ATOM_OPTIONS.get(r["module"], ())) if o in sm90_atom._BWD_T_OPTIONS[stem])
+                for r in rows
+                if need_row(r, [_ATOM_KINDS[k] for k in kinds])
+                and act(r) == "bf16"
+                and (stem == "pre_bwd90t" or "UP" not in _ATOM_OPTIONS.get(r["module"], ()))
+            }
+            calls += [ft.partial(sm90_atom.bwd_t_cubin, stem, opts) for opts in sorted(optsets)]
         if need(["atom_rms_rows_fwd"], "bf16"):
             calls += [ft.partial(sm90_atom.pre_t_cubin, ("RMS",)), ft.partial(sm90_atom.post_t_cubin, ("RMS",))]
         # the opt-in FP8 route (docs/fp8.md, sm90_atom.f8: bf16 inference, the options inside f8.OPTIONS): pre90_f8 / post90_f8 at each
