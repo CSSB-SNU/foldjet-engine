@@ -722,7 +722,9 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
         vt, vs = quantize_v_static(v.view(B, L, L, nh, D), _SITE)
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
 
-    odd = h100_t64.odd64(L) and INFERENCE_FP16  # a multiple of 64, not of 128: the tail-tile core, no padded pair (the wide front tiles 64 rows)
+    odd = (
+        h100_t64.odd64(L) and INFERENCE_FP16
+    )  # a multiple of 64, not of 128: the tail-tile core, no padded pair (the wide front tiles 64 rows)
     if flip:
         sbias = flip_bias(sbias, mask)
     shp = (B, L, L, nh, D)
@@ -825,6 +827,11 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
 
 
+#: training backward: the head backward and the parameter gradients in one launch (``tri_hw_bwd``: the five tensors both read come from
+#: DRAM once, dpair is written once); False: ``tri_head_bwd`` then ``tri_wgrad`` (the previous form, tests and A/B)
+TRAIN_HW = True
+
+
 def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, flip=False):
     """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo) of `train_forward`, each in its input's dtype."""
     q, k, v, g, sbias, o, lse = saved
@@ -837,7 +844,7 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     drop = drop if drop is not None else empty.bfloat16()
     dbias = torch.zeros(B, H, L, L, device=x.device, dtype=torch.float32)  # the query-side kernel adds its partials in
     dy = dy.contiguous().view(-1, C)
-    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans)
+    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans, not TRAIN_HW)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
     dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
@@ -845,11 +852,15 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     if flip:  # the core's dbias is in the flipped frame; the front's backward wants the frame the front projected in
         dbias = dbias.transpose(-1, -2).contiguous()
-    m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
     # fp32 outputs whenever any parameter is fp32 (master weights, or the bf16 model's fp32 LayerNorm affine): the wrapper's `.to` then
     # rounds the bf16 ones exactly as the kernel's own bf16 store would, and gamma / beta keep their fp32 value
     fp32 = wq.dtype == torch.float32 or lnw.dtype == torch.float32
-    dwq, dwk, dwv, dwg, dgamma, dbeta, dwb, dwo = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
+    if TRAIN_HW:
+        dpair, *grads = m.tri_hw_bwd(dq, dk, dv, dg, dbias, x, dy, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
+    else:
+        m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
+        grads = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
+    dwq, dwk, dwv, dwg, dgamma, dbeta, dwb, dwo = grads
     # separate buffers from the kernel (no slices: the outputs of a custom op may not alias each other); .to is a no-op in the common case
     return (
         dpair.view(B, L, L, C),
