@@ -26,6 +26,7 @@ def test_k3_pipe_bit_identical_to_plain_k3(d: int, length: int, outgoing: bool, 
     g = torch.Generator(device="cuda").manual_seed(1)
     x = torch.randn(1, length, length, d, device="cuda", generator=g).bfloat16()
     mask = torch.rand(1, length, device="cuda", generator=g) > 0.1
+    monkeypatch.setattr(BS, "SELF_K3", False)  # the static K3 itself (D128 runs the self-paced K3 by default: test_trimul_h100_self_paced)
     with torch.no_grad():
         piped = m(x, mask)
         monkeypatch.setattr(BS, "K3_EXTRA", {})
