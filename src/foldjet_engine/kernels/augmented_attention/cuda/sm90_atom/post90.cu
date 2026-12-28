@@ -48,6 +48,7 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void post90_fwd(const T* __rest
                                                                 T* __restrict__ ts, int M, int nmod, float eps, int save,
                                                                 const T* __restrict__ wu /*UP: [NCH][HB,128]*/) {
   pdl_wait();
+  pdl_trigger();
   extern __shared__ uint8_t sm_raw[];
   constexpr int NCH = 256 / HB;
   constexpr int ABB = 2 * HB * 128 * ES, UBB = UP ? HB * 128 * ES : 0, DBB = 128 * 128, BUF = ABB + UBB + DBB;   // chunk: [Wa_j; Wb_j] (Wu_j) Wd_j

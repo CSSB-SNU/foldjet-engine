@@ -74,6 +74,7 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_fwd(const T* __restr
                                                                int M, int nmod, float eps, int save, int par,
                                                                const float* __restrict__ kq, float kq_eps, T* __restrict__ qkr) {
   pdl_wait();
+  pdl_trigger();
   extern __shared__ uint8_t sm_raw[];
   constexpr int UNIT = 64 * 128 * ES;
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;
@@ -152,6 +153,7 @@ extern "C" __global__ __launch_bounds__(NTHR, 1) void pre90_split(const T* __res
                                                                 T* __restrict__ x1s, T* __restrict__ xkvs, int M, int nmod, float eps, int save, int par,
                                                                const float* __restrict__ kq, float kq_eps, T* __restrict__ qkr) {
   pdl_wait();
+  pdl_trigger();
   extern __shared__ uint8_t sm_raw[];
   constexpr int UNIT = 64 * 128 * ES;
   const uint32_t base = (su(sm_raw) + 1023u) & ~1023u;

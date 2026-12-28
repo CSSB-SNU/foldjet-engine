@@ -636,6 +636,20 @@ def prebuild(target, rows):
                 }
                 for opts in sorted(optsets):
                     calls.append(ft.partial(sm90_atom.kernel_cubin, kind, tf32, opts))
+        # the transposed bf16 builds of the pre / post kernels (pre90t / post90t: ``sm90_atom.pre_fwd`` / ``post_fwd`` pick by the row count)
+        for build, options, kernel in (
+            (sm90_atom.pre_t_cubin, sm90_atom._PRE_T_OPTIONS, "atom_pre_fwd"),
+            (sm90_atom.post_t_cubin, sm90_atom._POST_T_OPTIONS, "atom_post_fwd"),
+        ):
+            optsets = {
+                tuple(o for o in sorted(_ATOM_OPTIONS.get(r["module"], ())) if o in options)
+                for r in rows
+                if need_row(r, [kernel]) and act(r) == "bf16"
+            }
+            for opts in sorted(optsets):
+                calls.append(ft.partial(build, opts))
+        if need(["atom_rms_rows_fwd"], "bf16"):
+            calls += [ft.partial(sm90_atom.pre_t_cubin, ("RMS",)), ft.partial(sm90_atom.post_t_cubin, ("RMS",))]
         # the opt-in FP8 route (docs/fp8.md, sm90_atom.f8: bf16 inference, the options inside f8.OPTIONS): pre90_f8 / post90_f8 at each
         # minb f8._minb can pick (1, 3)
         from .sm90_atom import f8 as atom_f8
