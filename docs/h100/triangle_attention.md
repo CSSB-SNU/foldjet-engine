@@ -48,7 +48,8 @@ Names from `requirements/requirements_kernel.csv` (family `triangle_attention`);
 | `triangle_attention_front_sm90` | forward | `tri_front` (d128): LN in registers + q / k / v / g + head-major `bf16(bias / scale)`, masked keys -inf |
 | `triangle_attention_fwd_sm90` | forward | `triattn_fwd` (`triattn_sm90.cu`): bf16 attention core, head dim 32, base-2 LSE when the backward needs it, optional gate epilogue |
 | `triangle_attention_fwd_fp16_sm90` | forward_infer | `triattn_fwd_h16` (`triattn_h16_sm90.cu`): the inference core on fp16 q / k / v / bias, bf16 out; takes the key mask (live key tiles counted in the kernel) and, for AF3's ending node from the one-kernel front, reads the bias tiles transposed |
-| `triangle_attention_fwd_stream_sm90` | forward_infer | `triattn_stream` (`triattn_stream_cf_sm90.cu`, device code from colabfold-cuda): the d_pair-128 inference core from L 256 on, tasks of 4 pair rows x 3 query tiles; see "Streaming core" |
+| `triangle_attention_fwd_stream_sm90` | forward_infer | `triattn_stream` (`triattn_stream_cf_sm90.cu`, device code from colabfold-cuda): the d_pair-128 inference core above L 256 (and of batches at L 192), tasks of 4 pair rows x 3 query tiles; see "Streaming core" |
+| `triangle_attention_fwd_short_sm90` | forward_infer | `triattn_short` (`triattn_short_cf_sm90.cu`, device code from colabfold-cuda): the d_pair-128 inference core at L 64 - 256, the bias of a head x query tiles resident in the block; see "Resident-bias core" |
 | `triangle_attention_tail_sm90` | forward | `tri_tail` (d128): `x + drop o ((sigmoid(g) o o) Wo^T [+ bo])` in one pass |
 | `triangle_attention_front_wide_sm90`, `triangle_attention_pack_wide_sm90` | forward_infer | `tri_front_wide` / `tri_pack_wide`: the d128 front design at d_pair 256, 8 heads (groups of four CTAs, one projection each) |
 | `triangle_attention_gate_bwd_sm90` | backward | `tri_gate_bwd` (d128): `dyd = dy o drop`, `du = dyd Wo`, do, dg, Delta per head, dWo partials, dpair seed = dy (only for the two-launch form of the head backward) |
@@ -134,12 +135,12 @@ dropout scale; backward gate_bwd -> bwd_kv -> bwd_q -> hw_bwd (head_bwd + wgrad 
   three head members per group (507 -> 603 us at L 768).
 - Saved for the backward: q, k, v, g, sbias, o, lse.
 
-### Streaming core (inference, L >= 256; from colabfold-cuda)
+### Streaming core (inference, L > 256; from colabfold-cuda)
 
 `h100_t64.core_stream` (`triattn_stream_cf.cuh`, glue `triattn_stream_cf_sm90.cu`) is colabfold-cuda's `streamRows16_4x3K` with its exact exponential
 (`ex2.approx.f16x2` on every pair) and fp32 P V sums. A task is 4 pair rows x 3 query tiles of 64 (or x 2, for the remainder) of one head: one K / V tile serves 3
 query tiles and one bias tile serves 4 rows. One warpgroup issues the TMA loads, four hold one row each. `h100_t64.stream_serves` routes `fwd_even` / `fwd_odd` calls
-without a gate or an LSE to it from `STREAM_MINL` = 256; L 128 ties and L 192 is 10 % slower, so both stay on the fp16 cores. The bias is read in either orientation
+without a gate or an LSE to it above L 256; at L 64 - 256 the resident-bias core below is faster. The bias is read in either orientation
 and needs no padding at the odd multiples of 64; the dead trailing key tiles are skipped.
 
 Core alone, us (graph replay, L2 flushed, same process, one job per row group, H100 SXM 132 SMs):
@@ -156,6 +157,28 @@ Not taken: the fp16 P V sums of the upstream form (V / 256, headroom 2^8.5). The
 L 320, 2.66e-3 against 2.20e-3 at L 1024) and need a rerun after an overflow. The bias-stationary step order was 2 - 4 % slower with the exact exponential. ptxas
 still reports C7512 for both instances (three fp32 sums + two logit tiles in 112 registers); there are no spills. 120 registers are not available: at 640 threads the
 allocation is 96 a thread and the producer can only give back 64, and a 544-thread build is given 96 as well.
+
+### Resident-bias core (inference, L 64 - 256; from colabfold-cuda)
+
+`h100_t64.core_short` (`triattn_short_cf.cuh`, glue `triattn_short_cf_sm90.cu`) is colabfold-cuda's `shortBias200` (an instance of `flash90K`) with its exact
+exponential; its P V sums are fp32 upstream too. A block loads the bias of one head x 2 query tiles (all key tiles, at most 4) once and then streams the K / V of 2 rows
+an item past it through a ring of 4 stages; Q K^T of the next key tile is issued behind P V of the current one, and a stage goes back to the producer as soon as its P V is
+done. With `query_tiles` 1 an item is 4 rows x 1 query tile: used at L 64, 128 and 192, where an odd number of query tiles would leave half an item empty (in batches L 128
+takes 2). `_stream` sends L <= `SHORT_MAXL` = 256 here, except batches at L 192 (`core_stream`: 0.82 - 0.90 of the fp16 core, this one 0.91 - 0.98). Blocks: one an SM;
+with a batch, a whole number a combination of (element, head, query tiles) when that finishes earlier (`short_blocks`).
+
+Core alone, us (graph replay, L2 flushed, same process, the median of 3 jobs, H100 SXM 132 SMs):
+
+| L | 64 | 128 | 192 | 256 |
+|---|---|---|---|---|
+| fp16 cores | 13.5 | 17.8 | 29.6 | 51.1 |
+| 4-row streaming core | | 17.7 | 33.0 | 46.3 |
+| resident-bias core | 10.4 | 16.7 | 28.4 | 40.5 |
+| ratio to the fp16 cores | 0.77 | 0.94 | 0.96 | 0.79 |
+
+Batches of 2 / 4 / 8 / 16 (ratio to the fp16 cores): L 64 0.80 / 0.78 / 0.82 / 0.81, L 128 0.95 / 0.91 / 0.89 / 0.90, L 256 0.75 / 0.75 / 0.74 / 0.73.
+Error against fp64 (rms, L 64 - 256): 1.91e-3 - 2.04e-3, the fp16 cores 1.89e-3 - 2.05e-3.
+No spills and no C7512 (one fp32 sum + two logit tiles in 112 registers).
 
 ## Wide fused front: d_pair = d_hidden = 256, 8 heads x 32 (inference)
 

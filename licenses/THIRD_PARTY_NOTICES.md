@@ -164,6 +164,7 @@ Files that carry colabfold-cuda device code, with the upstream commit each was t
 |---|---|---|
 | `kernels/conditioned_transition/cuda/denoisegemm_bf16_cf.cuh` | `af3/src/denoisegemm90.cuh`: `f16ZeroY1WgK`, `f16ZeroY192x96K`, `f16Tile192_3WgWsPersistK` (re-instantiated in bf16, f16-accumulate arms removed), the mbarrier / TMA / wgmma helpers and the wgmma atoms n96 / n128 / n192 | 147b299c2480468cd6f58784368d408c1cdc2853 |
 | `kernels/triangle_attention/cuda/h100_sources/triattn_stream_cf.cuh` | `af3/src/flash90.cuh`: `streamRows16_4x3K` (exact branch, fp32 P V sums), `PVAcc<false>`, `fillTailBal`, `tailBalItem`, the mbarrier / TMA / wgmma helpers | 147b299c2480468cd6f58784368d408c1cdc2853 |
+| `kernels/triangle_attention/cuda/h100_sources/triattn_short_cf.cuh` | `af3/src/flash90.cuh`: `flash90K` as instantiated by `shortBias200` (exact branch), `RBLay`, `mmaS` | 147b299c2480468cd6f58784368d408c1cdc2853 |
 
 The contributors of those files are listed in [`docs/credits-colabfold-cuda.md`](../docs/credits-colabfold-cuda.md).
 
