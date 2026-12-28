@@ -20,6 +20,9 @@ Each entry: `- **N** (date): text`. Entries recorded before the per-card keys ex
 
 ### cuda (H100, before the per-card keys) / cuda:h100_sm90
 
+- **12** (2026-12-28): D 128: the forward's tiles are chained (the next tile's expand under this tile's epilogue) with a one-operation sigmoid
+  (0.5 + 0.5 tanh(a / 2)), the backward on three specialised warpgroups from 16384 (n 4) / 65536 (n 2) rows; D 64: the forward's weights
+  are resident in shared memory. Not bitwise the previous kernels; the fp64 error is the same.
 - **11** (2026-12-16): inference only: where 128-row blocks leave a part-filled last wave on 132 SMs (192^2 rows), the D 256 forward (bf16
   and fp32) runs on 96-row tiles and the D 512 fp32 expand splits the hidden width over 2 work units per block (bf16 and the split are
   bit-identical; the D 256 fp32 error against float64 is the same). Training has no such route: it runs on 128-multiple buckets.

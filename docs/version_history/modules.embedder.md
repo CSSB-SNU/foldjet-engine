@@ -32,6 +32,7 @@ Each entry: `- **N** (date): text`. For cuda:b200_sm100 from 29 on, inference ve
 
 ### cuda:h100_sm90
 
+- **5** (2026-12-28): its atom transformer as SWAAtomTransformer 5 (inference).
 - **3** (2026-11-12): bf16 / master global attention on the composed bf16 stages around FlashAttention-4 (was the native stages).
 - **4**: current value (no dated entry recorded).
 

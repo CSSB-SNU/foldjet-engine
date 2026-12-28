@@ -23,6 +23,8 @@ Each entry: `- **N** (date): text`.
 
 ### cuda:h100_sm90
 
+- **9** (2026-12-28): training: the backward's pair-side kernel and product schedule are new (dWo, dbias, dgamma and dbeta are not bitwise the
+  previous ones); inference at the wide widths takes the measured cuBLASLt algorithm.
 - **8** (2026-12-16): the L 192 length cliff. d_msa 192: the forward prologue on a 64-token tile at two CTAs per SM
   (`sm80/ops_x_wgmma.cu`, bit-identical; inference L 192 0.273 -> 0.262 ms, cliff 1.070 -> 1.029). d_msa 256: the prologue backward on a
   persistent grid of one CTA per SM over (4 tokens x 32 rows) units instead of whole waves of 4 x 256 CTAs (dm bit-identical, the weight /
@@ -104,6 +106,8 @@ Each entry: `- **N** (date): text`.
 
 ### cuda:h100_sm90
 
+- **11** (2026-12-28): inference: the value / gate rows with a cheaper sigmoid and reciprocal, and no reload of y (`pwa_fwd3`, `pwa_fwd64`,
+  `pwa_gate64`).
 - **2** (2026-11-18, 3.0.1): wide-width training backward fuses the dropout mask + BIG dv permute (bit-identical); native builds at every
   served training shape.
 - **3** (2026-11-20): inference past L 2048 up to 8192 (pair_fwd3 stages the bf16 logits in the output rows when the shared-memory row

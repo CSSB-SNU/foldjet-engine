@@ -106,7 +106,7 @@ def test_wide_fp8_error_vs_fp64(d: int, n: int, g1: int) -> None:
 
 @pytest.mark.parametrize("n", [4, 2])
 def test_bf16_build_reproduces_default(n: int) -> None:
-    """G1 = G2 = 0 with the 2.5.12 sigmoid: the same products, roundings and accumulation order as the default kernel -> the same bytes."""
+    """G1 = G2 = 0 with the tanh sigmoid (the default kernel's SIGMOID_TANH): the same products, roundings and accumulation order as the default kernel -> the same bytes."""
     _needs_h100()
     from foldjet_engine.kernels.transition.cuda import fp8_sm90a as F
 
@@ -115,7 +115,7 @@ def test_bf16_build_reproduces_default(n: int) -> None:
     with torch.no_grad():
         y0 = m(x)
         try:
-            _variant(F, 0, 0, 0, 2)
+            _variant(F, 0, 0, 1, 2)
             y1 = copy.deepcopy(m)(x)
         finally:
             F.POLICY = None

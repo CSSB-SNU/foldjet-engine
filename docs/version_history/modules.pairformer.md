@@ -36,6 +36,9 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 
 ### cuda (H100) / cuda:h100_sm90
 
+- **11** (2026-12-28): inference at d_pair 128: the starting-node tail + ending-node front, and the ending-node tail + pair Transition, each
+  in one kernel (`kernels/pair_block`), bitwise the modules' composition. Training and inference follow the new TriangleMultiplication,
+  TriangleAttention, Transition and OuterProductMean kernels.
 - **2** (2026-11-11): B > 1 without autograd runs batched (the cuda AttentionPairBias takes B > 1: no refusal-driven per-sample path).
 - **3** (2026-11-12): its TriMul / TriangleAttention training dropout scale by the H100 Philox kernel, TriMul small-L tiles.
 - **4** (2026-11-13): its TriMul / Transition inference cast fp32-master weights once per parameter version.

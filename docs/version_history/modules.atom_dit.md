@@ -25,6 +25,9 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
 
 ### cuda:h100_sm90
 - **(unnumbered)** (2026-11-10): H100 "slide": the five edge windows on the edge kernels (dit_variants edge.cu; were torch).
+- **5** (2026-12-28): the inference and bf16 training row kernels (projection, output + FFN, conditioned transition and their backwards) with the
+  atoms as the wgmma N, the weights resident in shared memory and one persistent CTA per SM (`sm90_atom/{pre90t,post90t,pre_bwd90t,
+  post_bwd90t,tr_bwd90t}.cu`); not bitwise the previous kernels, the fp64 error is the same (bias gradients: the column sums add in another order).
 - **3** (2026-11-12): H100 conditioning at 8448 .. 16832 rows (cond90_split grid.y 2) gave the out gates of LN(c): grid.y 4.
 - **4** (2026-11-13): H100 "slide" / "slide_qblock": the query windows past the last real one read the slid keys [R - 128, R) (the tail
   kernels of dit_variants edge.cu; they kept the clipped window). Real rows unchanged.
@@ -63,6 +66,9 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
 
 ### cuda:h100_sm90
 - **(unnumbered)** (2026-11-10): H100 "slide" / "slide_qblock": the five edge windows on the edge kernels (dit_variants edge.cu; were
+- **5** (2026-12-28): the inference and bf16 training row kernels (projection, output + FFN, conditioned transition and their backwards) with the
+  atoms as the wgmma N, the weights resident in shared memory and one persistent CTA per SM (`sm90_atom/{pre90t,post90t,pre_bwd90t,
+  post_bwd90t,tr_bwd90t}.cu`); not bitwise the previous kernels, the fp64 error is the same (bias gradients: the column sums add in another order).
   torch).
 - **3** (2026-11-12): H100 conditioning at 8448 .. 16832 rows (cond90_split grid.y 2) gave the out gates of LN(c): grid.y 4.
 - **4** (2026-11-13): H100 "slide" / "slide_qblock": the query windows past the last real one read the slid keys [R - 128, R) (the tail
@@ -86,6 +92,7 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
 
 ### cuda:h100_sm90
 - **2, 3** (2026-11-10): H100 on the one atom DiT implementation (local_dit_h100; was kernels/dit_variants): 2 "pad", 3 "slide".
+- **6** (2026-12-28): as AtomDiTProtenix 5; in training only the projection backward is new (its third branch does not fit in shared memory).
 - **4** (2026-11-12): H100 conditioning at 8448 .. 16832 rows (cond90_split grid.y 2) gave the out gates of LN(c): grid.y 4.
 - **5** (2026-11-13): H100 "slide" / "slide_qblock": the query windows past the last real one read the slid keys [R - 128, R) (the tail
   kernels of dit_variants edge.cu; they kept the clipped window). Real rows unchanged.
@@ -111,6 +118,9 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
 
 ### cuda:h100_sm90
 - **2, 3** (2026-11-10): H100 on the one atom DiT implementation (local_dit_h100; was kernels/dit_variants): 2 "pad", 3 "slide".
+- **6** (2026-12-28): the inference and bf16 training row kernels (projection, output + FFN, conditioned transition and their backwards) with the
+  atoms as the wgmma N, the weights resident in shared memory and one persistent CTA per SM (`sm90_atom/{pre90t,post90t,pre_bwd90t,
+  post_bwd90t,tr_bwd90t}.cu`); not bitwise the previous kernels, the fp64 error is the same (bias gradients: the column sums add in another order).
 - **4** (2026-11-12): H100 conditioning at 8448 .. 16832 rows (cond90_split grid.y 2) gave the out gates of LN(c): grid.y 4.
 - **5** (2026-11-13): H100 "slide" / "slide_qblock": the query windows past the last real one read the slid keys [R - 128, R) (the tail
   kernels of dit_variants edge.cu; they kept the clipped window). Real rows unchanged.
@@ -131,6 +141,9 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
 
 ### cuda:h100_sm90
 - **2, 3** (2026-11-10): H100 on the one atom DiT implementation (local_dit_h100; was kernels/dit_variants): 2 "pad", 3 "slide".
+- **5** (2026-12-28): the inference and bf16 training row kernels (projection, output + FFN, conditioned transition and their backwards) with the
+  atoms as the wgmma N, the weights resident in shared memory and one persistent CTA per SM (`sm90_atom/{pre90t,post90t,pre_bwd90t,
+  post_bwd90t,tr_bwd90t}.cu`); not bitwise the previous kernels, the fp64 error is the same (bias gradients: the column sums add in another order).
 - **4** (2026-11-13): H100 "slide" / "slide_qblock": the query windows past the last real one read the slid keys [R - 128, R) (the tail
   kernels of dit_variants edge.cu; they kept the clipped window). Real rows unchanged.
 
@@ -161,6 +174,7 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
 
 ### cuda:h100_sm90
 - **3** (3.0.1): bf16 training: the modulation table is bf16 (hoist GEMMs on bf16 operands, slab kernels read it and write dmod in bf16);
+- **4** (2026-12-28): inference: the out-projection and the FFN in one launch of the transposed row kernel (`sm90_atom/post90t.cu`, weights resident). Also AtomDiTESMFold2.
   A 48 x 4096 atoms, 3 blocks 11.09 -> 9.80 ms.
 
 ### cuda:5090_sm120
@@ -258,6 +272,7 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
 
 ### cuda:h100_sm90
 - **3** (2026-11-12): bf16 / master global attention on the composed bf16 stages around FlashAttention-4
+- **5** (2026-12-28): inference: the out-projection and the FFN in one launch of the transposed row kernel (`sm90_atom/post90t.cu`, weights resident).
   (dispatch._h100_global_composed; was the native stages): master train L 1024 S 48 2.19 -> 1.24 ms.
 - **4** (3.0.1): as AtomDiTMiniWorld (bf16 training modulation table).
 
@@ -320,6 +335,9 @@ entry the source gave without a number is marked `(unnumbered)`. Entries that sa
   combines the pieces' partials through shared memory, CTA order kept: the same bits, N 1 L 5120 - 7168 -4 .. -7 % of the kernel.
 
 ## AtomDiTESMFold2Pair
+
+### cuda:h100_sm90
+- **3** (2026-12-28): inference: its projection and output + FFN row kernels as AtomDiTProtenix 5 (transposed rows, resident weights).
 
 ### cuda:a100_sm80
 - **2** (2026-11-23): the A100 inference block (local_dit_esm._infer_a100) casts and packs its weights once per parameter version, no

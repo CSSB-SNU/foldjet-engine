@@ -130,6 +130,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **16** (2026-12-28, further changes under the same number): training: the query-side backward core holds a task's dbias rows in shared memory at S 256 - 512 and has a
+  warp-uniform producer role above, the backward front / tail kernel (d_pair 128, 4 x 32) and the core forward are rewritten; inference: the
+  fp16-logit core overlaps the exponentials with the P V products at S >= 384 (bitwise the same).
 - **10** (2026-11-16): heads of 16 channels (d_pair 64 x 4 heads): half of the exponential pairs of the fp16 core on the FMA polynomial
   (outputs change within the fp16 rounding of P)
 - **11** (2026-11-17, 2.5.15): re-measure only: the 2.5.13 fp16 core loop TA_RC (bit-identical, faster on 16 / 32-channel heads) reached
@@ -191,6 +194,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **21** (2026-12-28, further changes under the same number): training: the query-side backward core holds a task's dbias rows in shared memory at S 256 - 512 and has a
+  warp-uniform producer role above, the backward front / tail kernel (d_pair 128, 4 x 32) and the core forward are rewritten; inference: the
+  fp16-logit core overlaps the exponentials with the P V products at S >= 384 (bitwise the same).
 - **6**, **7**, **8**, **9**: as the base
 - **10** (2026-11-16): d_pair 64 x 4 heads of 16 channels: half of the exponential pairs of the fp16 core on the FMA polynomial (outputs
   change within the fp16 rounding of P)
@@ -220,6 +226,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **19** (2026-12-28): training: the core forward of 32-channel heads (`triattn_sm90.cu`): the overflow of the speculative offset is judged once per task (RF3).
 - (2026-11-12): the H100 inference core of 64-channel heads (h100_dh) on a 128-query tile from L 384 (outputs bitwise unchanged)
 - **3**: the training dropout scale by the H100 Philox kernel (as the base class)
 - **4**: as the base class (RF3 at d_pair 128)
@@ -254,6 +261,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **15** (2026-12-28): as _TriangleAttentionFp32Softmax 19.
 - **3**: stays 3: no Chai-1 shape takes the d_pair 128 x 4 heads or the d_pair 256 x 8 heads path
 - **4** (2026-11-13): inference with heads of 32 (d_pair 64, d_hidden 128) on the width-generic kernels and the fp16 core (the ending
   node's untransposed output in their out-projection; outputs change within rounding), 64-channel heads skip the dead key tiles
@@ -271,6 +279,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **14** (2026-12-28): as _TriangleAttentionFp32Softmax 19.
 - **3**: stays 3 (as TriangleAttentionChai1)
 - **4** (2026-11-13): the dead key tiles skipped on the h100_dh core (bitwise)
 - **5**: the wgmma core of 64-channel heads (as TriangleAttentionChai1 5)
@@ -334,6 +343,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **11** (2026-12-28, further changes under the same number): D128 training: one launch casts, packs and folds, and the K1 / K3 run the inference bodies
+  (`h100_single_forward`; y not bitwise the previous); the backward B1 overlaps two tiles on specialised warpgroups, the B7 ring is deeper;
+  inference: K1 / K3 on independent warpgroups with resident weights and programmatic dependent launch (bitwise the same).
 - **2** (2026-11-12): inference planes past 8 GiB (OpenDDE refiner, d_pair 384 at 2976 / 3968) run K1 + the contraction in two halves of
   the hidden channels
 - **3** (2026-11-12): the training row-dropout scale by the H100 Philox kernel in one launch (the same bits as the torch draw) and the
@@ -435,6 +447,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **6** (2026-12-28, further changes under the same number): D128 training: one launch casts, packs and folds, and the K1 / K3 run the inference bodies
+  (`h100_single_forward`; y not bitwise the previous); the backward B1 overlaps two tiles on specialised warpgroups, the B7 ring is deeper;
+  inference: K1 / K3 on independent warpgroups with resident weights and programmatic dependent launch (bitwise the same).
 - **2** (2026-11-12): the training row-dropout scale by the H100 Philox kernel, the small-L inference tiles of the TriMul table
 - **3** (2026-11-13): fp32-master weight casts once per parameter version
 - **4** (2026-11-15): as TriangleMultiplication 8 (K3 pipeline macros, bitwise unchanged)
