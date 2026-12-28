@@ -316,6 +316,9 @@ def _native_rpb():
     return 2
 
 
+_PART_RPB = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_PART_RPB", "0"))
+
+
 def _native90(dev):
     return _sm90(dev)
 
@@ -1538,7 +1541,7 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     )
     # per-block column sums: bg2 bs2 bg1 bs1 bq | dwq dwk (per head); rows: the row kernels' block count (T.part_rows)
     # (the flat q / k LayerNorm: dwq dwk dbq dbk, [D] each)
-    allp = torch.empty(T.part_rows(M, fp32), (9 if qkm == 2 else 7) * D, device=dev)
+    allp = torch.empty(T.part_rows(M, fp32, _PART_RPB if h100 else 0), (9 if qkm == 2 else 7) * D, device=dev)
     part = [allp[:, i * D : (i + 1) * D] for i in range(5)]
     pwqk = allp[:, 5 * D :]
     dG = torch.empty(M, 4 * D, device=dev, dtype=at)

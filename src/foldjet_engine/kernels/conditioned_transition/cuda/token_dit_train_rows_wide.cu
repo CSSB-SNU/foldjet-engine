@@ -820,7 +820,11 @@ constexpr bool WAVE_FP32 = RPB == 8;
 struct RowGrid { unsigned grid; int rpb; };
 template <typename AT, typename K> RowGrid row_grid(K* kern, int threads, int64_t M, int64_t fixed = 0) {
   if (!(WAVE_FP32 && std::is_same<AT, float>::value)) {
-    TORCH_CHECK(fixed == 0 || fixed == (int64_t)blocks(M), "partial buffer rows: ceil(M / RPB) on the RPB-grid path");
+    if (fixed > 0) {   // a partial-sum kernel: its block count is the partial buffer's row count (part_rows), the rows per block follow
+      const int64_t rpb = (M + fixed - 1) / fixed;
+      TORCH_CHECK((M + rpb - 1) / rpb == fixed, "partial buffer rows: ceil(M / rows per block)");
+      return {(unsigned)fixed, (int)rpb};
+    }
     return {blocks(M), RPB};
   }
   const int64_t g = fixed > 0 ? fixed : std::max<int64_t>(1, std::min<int64_t>(M, (int64_t)nsm() * occupancy(kern, threads)));
@@ -830,7 +834,10 @@ template <typename AT, typename K> RowGrid row_grid(K* kern, int threads, int64_
 
 // rows of the backward's shared partial buffer (res_c_bwd, res_adaln_b_bwd, qknorm_bwd, adaln_a_bwd): bf16 ceil(M / 8); fp32 the
 // SM count x the lowest occupancy of the four, so every block of each is resident at once
-int64_t part_rows(int64_t M, bool fp32) {
+// `rpb` > 0: that many activation rows per block whatever the build (H100 training: the RPB = 2 grid of the other row kernels wrote a
+// [M / 2, 7 D] fp32 buffer -- 264 MB at M = 24576 -- that train_reduce_parts90 read back)
+int64_t part_rows(int64_t M, bool fp32, int64_t rpb) {
+  if (rpb > 0) return (M + rpb - 1) / rpb;
   if (!fp32 || !WAVE_FP32) return blocks(M);
   const int o = std::min(std::min(occupancy(res_c_bwd_k<float, float>, NT), occupancy(res_adaln_b_bwd_k<float, float>, NT)),
                          std::min(occupancy(qknorm_bwd_k<float>, NT), occupancy(adaln_a_bwd_k<float, float>, NT)));
@@ -1651,7 +1658,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("eps"), pybind11::arg("extra") = pybind11::none(), pybind11::arg("extra_scale") = 1.0);
   m.def("pair_bias_bwd", &pair_bias_bwd);
   m.def("pair_grid", &pair_grid);
-  m.def("part_rows", &part_rows);
+  m.def("part_rows", &part_rows, pybind11::arg("M"), pybind11::arg("fp32"), pybind11::arg("rpb") = 0);
   m.def("res_c_bwd", &res_c_bwd);
   m.def("swiglu_bwd", &swiglu_bwd, py::arg("dh"), py::arg("ab"), py::arg("dab"), py::arg("h"), py::arg("up") = false);
   m.def("res_adaln_b_bwd", &res_adaln_b_bwd, py::arg("dout"), py::arg("dxt"), py::arg("x1"), py::arg("x1st"), py::arg("G"),

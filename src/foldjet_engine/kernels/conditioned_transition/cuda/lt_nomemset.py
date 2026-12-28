@@ -10,6 +10,8 @@ top ``N_REQ`` that (a) captures as exactly one kernel node and no memset, (b) re
 line (``ref``) on the real operands and (c) is >= 1 % faster than it in a flushed-L2 graph replay. No such algorithm (or a call inside a
 capture with a cold cache): ``ref()`` runs, unchanged. The probe reads the operands only; it writes scratch buffers.
 
+Products of at least ``FAST_ROWS`` rows (bf16 output) take the fastest bit-identical candidate instead, memset or not (:meth:`Selector._fastest`).
+
 Switch ``FOLDJET_ENGINE_TOKEN_H100_LT_NOMEMSET`` (default on); ``0`` = every GEMM runs its own cuBLAS line.
 """
 
@@ -23,6 +25,8 @@ import torch
 
 N_REQ = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_LT_NREQ", "8"))
 ENABLED = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_LT_NOMEMSET", "1") != "0"
+#: bf16 products with at least this many rows take the fastest bit-identical candidate, with or without the counter memset (0: off)
+FAST_ROWS = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_LT_FAST_ROWS", "6144"))
 
 _CPP = r"""#include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -170,6 +174,8 @@ class Selector:
         gref = self._graph(ref)
         nref = e.lt_graph_nodes(gref.raw_cuda_graph())
         self.errors.append(f"nodes ref {nref}")
+        if FAST_ROWS and not f32o and a.shape[0] >= FAST_ROWS:
+            return self._fastest(e, a, b, bz, hb, ref, gref)
         if nref[2] == 0:  # the reference runs without a memset node: nothing to remove
             return -1
         base = ref()
@@ -195,6 +201,32 @@ class Selector:
                 return i
             return -1  # the first memset-free, bit-identical algorithm is not faster: keep the reference
         return -1
+
+    def _fastest(self, e, a, b, bz, hb, ref, gref) -> int:
+        """Large products (the training block: M = samples x tokens): the heuristic orders its algorithms by a model, and at M 24576 its first
+        choice is up to 15 % slower than a later one of the same bits. Every one-kernel candidate that returns the reference's bits is timed;
+        the best is timed again, alternating with the reference, and taken when it is >= 2 % faster."""
+        base, best = ref(), None
+        for i in range(e.lt_count(a, b, bz, hb, False, N_REQ)):
+            try:
+                if not torch.equal(e.lt_mm(a, b, bz, hb, False, i, N_REQ), base):
+                    continue
+                g = self._graph(lambda i=i: e.lt_mm(a, b, bz, hb, False, i, N_REQ))
+                nn = e.lt_graph_nodes(g.raw_cuda_graph())
+                if nn[0] != 4 or sum(nn) != 4 + nn[2]:  # one kernel a call, at most its counter memset beside it
+                    continue
+                t = self._time(g)
+            except Exception as exc:
+                self.errors.append(f"cand {i}: {exc!r}"[:200])
+                continue
+            if best is None or t < best[0]:
+                best = (t, i, g)
+        if best is None:
+            return -1
+        pairs = [(self._time(gref), self._time(best[2])) for _ in range(3)]
+        tref, t = sorted(p[0] for p in pairs)[1], sorted(p[1] for p in pairs)[1]
+        self.log.append((best[1], tref, t))
+        return best[1] if t <= 0.98 * tref else -1
 
     # -- call --------------------------------------------------------------------------------------------------------------------
     def mm(self, a, b, bias, ref, fp32_out=False):
