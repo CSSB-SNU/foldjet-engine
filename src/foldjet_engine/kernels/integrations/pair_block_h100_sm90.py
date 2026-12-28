@@ -5,7 +5,8 @@ where the second one reads what the first one writes, row by row (``kernels/pair
   transposed read of the whole pair disappears, and with AlphaFold 3's bias orientation the bias transpose between front and core too.
 - ``D``: the ending node's TAIL + the pair Transition (``tail_transition_sm90.cu``): the attention's output pair never reaches HBM.
 
-:func:`plan` names the fusions that serve a call (every condition of the modules' own fused paths, and no gradient, dropout, sample
+:func:`tail_front_refusal` and :func:`refusal` say why a call is not served (every condition of the modules' own fused paths, and no
+gradient, dropout, sample
 chunks or row blocks); a call outside keeps the modules' own paths.  Every result equals the modules' composition bit for bit
 (tests/gpu/test_pair_block_*.py).  Training keeps the unfused path (its backward reads the pairs the fused kernels do not write)."""
 
@@ -209,7 +210,7 @@ def _attention_pair_op(
         return _finish(y, o, e_args, t_args, eps[1], eps[2], split)
     tail = (h100_t64._front_tail() if h100_t64.odd64(L) else hs._mod()).tri_tail
     none = torch.empty(0, device=x.device, dtype=torch.bfloat16)
-    gate = dict(wg=e4[3 * C :], lnw=ln[2], lnb=ln[3], eps=eps[1])
+    gate = {"wg": e4[3 * C :], "lnw": ln[2], "lnb": ln[3], "eps": eps[1]}
     return tail(none, o.view(-1, C), y.view(-1, C), eo16, none, L, True, None, bo=None, gb=None, **gate).view(B, L, L, C)
 
 

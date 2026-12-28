@@ -72,7 +72,9 @@ def test_bit_identical_to_the_unfused_composition(model, b, length, masked):
                 out = _run(m, pair, mask, fuse)
                 assert out.dtype == ref.dtype and out.shape == ref.shape
                 n = int((out != ref).sum())
-                assert torch.equal(out, ref), f"{fuse} prefetch {prefetch}: {n} elements differ, max {(out.float() - ref.float()).abs().max().item():.3e}"
+                assert torch.equal(out, ref), (
+                    f"{fuse} prefetch {prefetch}: {n} elements differ, max {(out.float() - ref.float()).abs().max().item():.3e}"
+                )
         finally:
             pbc.PREFETCH = old
 

@@ -50,3 +50,12 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   Claude Opus 5.5 / 4.7 / 4.6, Claude Fable 5.2, Gemini
 - device code is OUR OWN: the engine's `tri_tail_sm90<true>` and `transition_fwd_fused` statements in the schedule of our cf-side
   `af3/src/fje/fuse_pair_d3.cuh` (`tailTrans3oK<1, 2, false>`)
+
+## `pair_block` tail + front (agent c23)
+
+- engine file: `src/foldjet_engine/kernels/pair_block/cuda/tail_front_sm90.cu`
+- cf file / symbol: `af3/src/goutggin90.cuh`, `goutgGin90K` (idea only: no cf device text copied; cf's f16 / FP8 forms are not used),
+  cf commit 147b299c2480468cd6f58784368d408c1cdc2853
+- what was taken: the starting-node tail and the ending-node front in one kernel, so the ending node's transposed pair read disappears
+- device code is OUR OWN: the engine's `tri_tail_sm90<true>` and `tri_front_sm90<3>` statements in the schedule of our cf-side
+  `af3/src/fje/fuse_pair_kernels.cuh` (`tailFrontK`)
