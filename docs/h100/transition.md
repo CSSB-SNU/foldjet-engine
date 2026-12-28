@@ -120,6 +120,19 @@ After any edit of the chained loop compile with `-Xptxas -v` and look for C7514:
 accumulators (+9 %), three weight slots (+7 %), weight refills issued after the SwiGLU instead of at the retirement (half of the gain lost),
 no turns (half lost), turns with one shared barrier per weight slot (+30 %), the chained loop with the two-operation sigmoid (+1..4 %).
 
+In a `PairformerBlock` (inference) the pair Transition runs inside `kernels/pair_block/cuda/tail_transition_sm90.cu`, fused with the ending
+node's tail, not in this kernel. It keeps its own schedule (a producer warpgroup, six 16 KB weight slots, the next 32 hidden units' `[a | b]`
+under this SwiGLU) and shares the one-operation sigmoid, so its output equals the unfused modules' bit for bit. Two ports of the chained loop
+into it were bit-identical but slower, and were dropped (kernel alone, against the kept schedule, L 64 to 1024):
+- one chain with the gate and the out-projection as two more links in the `[Wa; Wb]` ring: +9..+29 %. A tile boundary is then a run of short
+  dependent steps (two LayerNorms, gate, projection, residual) that neither the other warpgroup nor the two-slot ring can hide;
+- a third warpgroup that runs the tail of tile i + 1 under the transition of tile i: +3..+24 %. The registers left to it (88 a thread)
+  force the gate into 16-column pieces, each of which queues behind the transition's wgmma, and shared memory has no room for a third
+  pair buffer.
+
+HGMMA instructions the SASS must hold (ptxas 12.9 can drop a wgmma whose accumulators were never defined): `transition_fwd_fused` 108 (n 4),
+60 (n 2); `tail_transition_sm90` 176, and 184 with the split gate.
+
 Backward: one launch with two roles, no cluster. DW CTAs (2n hidden slices x `dw_repl` replicas) keep one slice's Ws / Wa / Wb resident
 (48 KB), recompute dh, a, b for their rows, and accumulate dWa_s, dWb_s and dWs^T_s (96 fp32 accumulators per thread). DX CTAs stream
 all hidden chunks through a two-slot ring, form dA / dB as bf16 in A-fragment registers and accumulate d_xn with an RS `m64n128` over

@@ -33,15 +33,16 @@ static_assert(F_P % 1024 == 0 && F_O % 1024 == 0, "128B-swizzled tiles");
 constexpr int WPT = NCH * PER;                                   // weight slots a tile
 static_assert(WPT % (2 * NSLOT) == 0, "constant slots / parities a tile");
 
-__device__ __forceinline__ float sigmoid_t(float x) {            // tri_tail_sm90: 0.5 + 0.5 tanh(x / 2), one MUFU op
+__device__ __forceinline__ float sigmoid_t(float x) {            // tri_tail_sm90 and the transition: 0.5 + 0.5 tanh(x / 2), one MUFU op
   float t;
   asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
   return fmaf(0.5f, t, 0.5f);
 }
-__device__ __forceinline__ float ex2a(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
-__device__ __forceinline__ float rcpa(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
-__device__ __forceinline__ float sigmoid_kit(float a) {          // the transition's: rcp.approx.ftz(1 + ex2.approx.ftz(-a log2 e))
-  return rcpa(__fadd_rn(1.f, ex2a(__fmul_rn(-1.4426950408889634f, a))));
+// Defines an accumulator array right before the product that overwrites it (scale_d 0): ptxas may drop a wgmma whose D is undefined
+// (two undefined arrays can share registers).
+template <int N> __device__ __forceinline__ void initF(float (&d)[N]) {
+#pragma unroll
+  for (int i = 0; i < N; ++i) d[i] = 0.f;
 }
 __device__ __forceinline__ float bflo(uint32_t v) { return __uint_as_float(v << 16); }
 __device__ __forceinline__ float bfhi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
@@ -262,6 +263,7 @@ __global__ void __launch_bounds__(pb::NTHR, 1) tail_transition_sm90(
     wg_fence();
     if constexpr (SPLIT) {
       float g0[32], g1[32];
+      pb::initF(g0); pb::initF(g1); pb::initF(acc);
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) mma_rs_n64<0>(g0, ua[kb], desc_off(dWg, kOff(kb)), kb ? 1u : 0u);
       wg_commit();
@@ -310,6 +312,7 @@ __global__ void __launch_bounds__(pb::NTHR, 1) tail_transition_sm90(
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) fence_regs(uu[kb]);
     } else {
+      pb::initF(acc);
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) mma_rs_n128<0>(acc, ua[kb], desc_off(dWg, kOff(kb)), kb ? 1u : 0u);
       wg_commit();
@@ -365,6 +368,7 @@ __global__ void __launch_bounds__(pb::NTHR, 1) tail_transition_sm90(
       const int k = PER * (st >> 1) + (st & 1), s = k % NSLOT;
       wait(w_full + 8 * s, (uint32_t)((k / NSLOT) & 1));
       fence_regs(acc);
+      pb::initF(ab[st & 1]);
       fence_regs(ab[st & 1]);
       wg_fence();
 #pragma unroll
@@ -380,7 +384,7 @@ __global__ void __launch_bounds__(pb::NTHR, 1) tail_transition_sm90(
         for (int r = 0; r < 2; ++r) {
           const float a0 = ab[b][e0 + 2 * r], a1 = ab[b][e0 + 2 * r + 1];
           const float b0 = ab[b][e0 + 16 + 2 * r], b1 = ab[b][e0 + 16 + 2 * r + 1];
-          fh[b][kk][o2 + r] = pack2(a0 * pb::sigmoid_kit(a0) * b0, a1 * pb::sigmoid_kit(a1) * b1);
+          fh[b][kk][o2 + r] = pack2(a0 * pb::sigmoid_t(a0) * b0, a1 * pb::sigmoid_t(a1) * b1);
         }
       }
     };
