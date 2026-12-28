@@ -359,6 +359,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
 - **10** (2026-12-15, len64 row-pad): one-direction D128 inference takes the any-L (row-pad) form at L64 / 256 / 384 / 512 / 640 for one sample (0.94-0.97x the token-flat route; L128 stays token-flat, 1.06x there) and for B samples (L % 16 == 0) at every L from 64 (0.80-0.99x); outputs differ at bf16 level from version 9 (fp64 rms 2 % lower, max equal or lower)
+- **11** (2026-12-28, d2): incoming inference at L 320, 1152, 1216, 1408 and 1472: K1 reads the pair transposed, so the contraction runs in the outgoing form
+  (outputs bitwise unchanged; L 1216 / 1408 about 4 % faster, the other three about 1 %).
 - **11** (2026-12-28, b4): D128 training: the LayerNorm passes of the single-direction output / B1 kernels (single_output.cu: tri tile read and written through conflict-free 32-bit token-pair accesses, `B1_LNCF`) -- the per-token fp32 sums in another order, so the bits differ from 10 within the fp32 summation noise (fp64 error unchanged); single_b1 -11.7 % (L512), single_output -10 %, PairformerBlock L512 train graph -1.1 %
 
 ### `cuda:5090_sm120`
@@ -454,6 +456,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **3** (2026-11-13): fp32-master weight casts once per parameter version
 - **4** (2026-11-15): as TriangleMultiplication 8 (K3 pipeline macros, bitwise unchanged)
 - **5** (2026-12-15): as TriangleMultiplication 10 (D128 row-pad route table)
+- **6** (2026-12-28, d2): as TriangleMultiplication 11 (incoming inference in the outgoing form).
 - **6** (2026-12-28, b4): as TriangleMultiplication 11 (D128 training LayerNorm passes of single_output.cu)
 
 ### `cuda:5090_sm120`
