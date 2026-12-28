@@ -7,7 +7,7 @@
 //                    tile; they own dgamma / dbeta and move tri in and dTri out.
 // Two tile slots of five 16 KB buffers. Buffers are reused in place: dy -> dy * scale * gate, dropout scale (TMA) -> dGate, xhat -> dn, tri -> dTri.
 // Hand-offs are mbarriers (phase = (tile index >> 1) & 1 of the slot): BIN (TMA: xn, dy, scale), BTR (TMA: tri), BDN (dn written).
-// Any register spill is expensive here (the L1 left beside 226 KB of shared memory is small: 188 bytes of spills cost 25 % of the kernel); check ptxas -v.
+// Any register spill is expensive here (the L1 left beside 226 KB of shared memory is small: builds with 110-190 bytes of spills ran 10-35 % slower); check ptxas -v.
 #ifndef B1S_GEMM_REGS
 #define B1S_GEMM_REGS 192
 #endif

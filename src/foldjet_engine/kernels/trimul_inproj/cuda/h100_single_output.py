@@ -7,7 +7,8 @@ from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
 SMEM = 230400  # 181248 + the second (prefetched) input set 49152
 SMEM_SPLIT = 231552  # SMEM_SPLIT of b1_split.cuh: weights 64 KB, two slots of five 16 KB tile buffers, statistics, gamma / beta, mbarriers
-ROLE_SPLIT = True  # B1: the warp-specialised kernel (b1_split.cuh); False: the serial body it replaces (bit-identical, kept as the test reference)
+# B1: the warp-specialised kernel (b1_split.cuh); False: the serial body it replaces (bit-identical, kept as the test reference)
+ROLE_SPLIT = True
 
 
 @T.device_cache

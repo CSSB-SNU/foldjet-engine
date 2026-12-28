@@ -110,6 +110,19 @@ the granule, the eight lanes of a group eight granules (32 distinct banks); the 
 (one token pair per lane group, 32 accumulators) ran as fast (258 vs 256 us) but needed 108-336 B of register spills at 255 registers (the allocation flips with unrelated edits) and was dropped. L512, B1, graph, flush_l2, standalone `single_b1` + reduce 291 -> 256 us (0.88x), `single_output` (forward) 370 -> 332 us; module TriangleMultiplication D128
 train L256 / L512 0.966-0.970x; PairformerBlock L512 train graph 0.988x; other widths unchanged. Not bit-identical (summation order): the float64-gold errors of y, dx and
 all parameter gradients equal the lane = channel passes' (`tests/gpu/test_trimul_single_b1_ln_conflicts.py`).
+Role split (2026-12-28; `single_b1_split` in `b1_split.cuh`, the served B1; `SO.ROLE_SPLIT = False` selects the serial `single_b1`, kept as the bit-identity
+reference). Ceiling probe on the serial kernel (L512, standalone with reduce, phases stubbed, 253 us): no LN backward 207, no stores 224, no `wgmma` of dW / dn
+237, no gate / projection `wgmma` 244, neither LN pass 200, loads + stores only 172, loads only 125 us. The new kernel has 4 warpgroups per CTA and two tiles in flight:
+warpgroups 0-1 (192 registers after `setmaxnreg`) run the input-LN recompute, all `wgmma` and the gate epilogue, warpgroups 2-3 (64 registers) the output-LN backward of
+the previous tile. Five 16 KB buffers per tile are reused in place (dy -> dP, dropout scale -> gate logits -> dGate, xhat -> dn, tri -> dTri), the dropout scale
+arrives by TMA, and the next input of a slot is requested as soon as its buffer is free. dW and dn run as three independent accumulators in one `wgmma` group. Every
+per-element operation and accumulation order is unchanged: all outputs are bit-identical (`tests/gpu/test_trimul_single_b1_split.py`). `single_reduce` keeps 33 loads
+in flight (same order; 25 -> 15 us with a cold L2). Tried and not kept, all bit-identical: one LN warpgroup (301-375 us: four warps cannot hide the LN latency); both LN
+passes in the LN role (312 us against 303 for the serial kernel in the same job); a third tri buffer with the LN statistics in the LN role, and the xhat pass under the
+gate `wgmma` (203 us, no gain); the dropout product in the LN role (within 1 %). Register spills decide the speed here, because little L1 is left beside 226 KB of
+shared memory: one three-buffer build with 188 B of spills took 273 us, the same source with clock reads added (36 B of spills) 206 us. ncu on the three-buffer variant: IPC 2.2 (issue slots 55 % busy),
+L1 throughput 73 %, 16 of 16 warps active, no excess shared wavefronts. Graph, flush_l2, ABBA against the previous build, median of 3 jobs: TriangleMultiplication D128 train L256 / 384 / 512 / 768 0.940 / 0.946 / 0.943 / 0.950x (incoming), 0.946 / 0.947 / 0.944 / 0.950x (outgoing);
+PairformerBlock train 0.980 / 0.981 / 0.983 / 0.985x. Standalone B1 + reduce, L512, one job: 250 (serial kernel with the new reduce) -> 196 us.
 Audit D5 (`mw_b200style_k1_direct_bal`, pf_eval) re-measured, not a defect: the D128 K1 (`K1Cfg<128,128,false,6,32,8,2,1>`) has 128 registers and no spill (the 648 B
 of the audit table are the 308 + 340 B of the Mol-1 `K1Cfg<448,224,...>` instance with the same entry name), and its 14 % "bank conflicts" have 0 excess wavefronts
 (ncu "L1 Wavefronts Shared Excessive" = 0 on every instruction): they are the extra wavefronts of 128-bit `lds` / `stmatrix.x4` accesses and the wgmma operand reads.
