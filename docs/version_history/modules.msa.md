@@ -24,7 +24,9 @@ Each entry: `- **N** (date): text`.
 ### cuda:h100_sm90
 
 - **9** (2026-12-28): training: the backward's pair-side kernel and product schedule are new (dWo, dbias, dgamma and dbeta are not bitwise the
-  previous ones); inference at the wide widths takes the measured cuBLASLt algorithm.
+  previous ones); inference at the wide widths takes the measured cuBLASLt algorithm. Inference at padded MSA depth up to
+  640 runs on colabfold-cuda's fp32 fused kernel where it is faster (rounding differences only), and the depth is padded to a multiple of 128 instead of 256
+  (bitwise the same outputs).
 - **8** (2026-12-16): the L 192 length cliff. d_msa 192: the forward prologue on a 64-token tile at two CTAs per SM
   (`sm80/ops_x_wgmma.cu`, bit-identical; inference L 192 0.273 -> 0.262 ms, cliff 1.070 -> 1.029). d_msa 256: the prologue backward on a
   persistent grid of one CTA per SM over (4 tokens x 32 rows) units instead of whole waves of 4 x 256 CTAs (dm bit-identical, the weight /
