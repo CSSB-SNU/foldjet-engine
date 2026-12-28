@@ -17,8 +17,8 @@ The kernels:
   attn_fwd.cu   O = softmax(q k^T / sqrt 48 + bias) v and the row LSE (log2 units). The bias is seeded into the score
                 accumulator and the QK wgmma accumulates onto it; q is pre-scaled by log2 e / sqrt 48 so every
                 exponential is one ex2; the running max moves only when a block exceeds it by 8 (log2 units).
-  attn_dqb.cu   dQ and dbias. The CTA's three warpgroups are three SAMPLES of one query tile; their dS tiles meet in
-                shared memory and one warpgroup issues the L2 reds, so dbias costs a third of the atomics.
+  attn_dqb.cu   dQ and dbias. The CTA's three warpgroups are three SAMPLES of one query tile; their dS are added in
+                shared memory to the tile's partial sum, which is loaded from and stored back to rows the CTA owns: no atomics.
   attn_dkv.cu   dK and dV (built with DBIAS=0 next to attn_dqb; DBIAS=1 adds dbias with per-sample L2 atomics, the
                 fallback when A is not a multiple of 3, paired with attn_dq.cu).
   attn_dq.cu    dQ alone (the fallback's partner).
@@ -372,12 +372,23 @@ def tf32_dqb_chunks(A: int) -> int:
     return max(c for c in (1, 2, 3, 4) if A % c == 0)
 
 
-def dqb_chunks(A: int) -> int:
-    """Partial dbias buffers of ``attn_dqb``: each CTA adds its A / 3 / C sample groups to ONE buffer in order (the TMA reduce-adds
-    of two CTAs into one buffer land in schedule order: not bitwise repeatable); the C buffers are summed in order afterwards.
-    The largest divisor of A / 3 up to 4: C x 16 x (L / 64) CTAs, 4 buffers = 4 x 38 MB fp32 at L768."""
+def dqb_chunks(A: int, nh: int, L: int) -> int:
+    """Partial dbias buffers of ``attn_dqb``: a CTA walks its A / 3 / C sample groups in order and adds them to its own rows of ONE buffer
+    (bitwise repeatable); the C buffers are summed in order afterwards. C x nh x (L / 64) CTAs run one per SM, so C is the divisor of
+    A / 3 up to 4 with the fewest waves x groups on the H100's 132 SMs; on a tie one wave if there is one, else the most buffers: at 48
+    samples and 16 heads 2 / 4 / 1 / 4 at L 256 / 384 / 512 / 768. A constant SM count: the split, and so the bits, do not depend on the card."""
     groups = A // 3
-    return max(c for c in (1, 2, 3, 4) if groups % c == 0)
+
+    def cost(c):
+        waves = -(-c * nh * (L // 64) // 132)
+        return waves * (groups // c), waves > 1, -c
+
+    return min((c for c in (1, 2, 3, 4) if groups % c == 0), key=cost)
+
+
+def dqb_sum(dbc):
+    """dbias [H, L, L] from the partial sums [C, H, L, L] of ``attn_dqb``, added in order."""
+    return dbc[0] if dbc.shape[0] == 1 else dbc.sum(0)
 
 
 def backward(qs, kb, vb, dob, bb, km, lse, dd, A, L, nh=H, dh=D):
@@ -386,11 +397,10 @@ def backward(qs, kb, vb, dob, bb, km, lse, dd, A, L, nh=H, dh=D):
     dq = torch.empty(A * L, nh * dh, device=qs.device, dtype=torch.float32)
     dk, dv = torch.empty_like(dq), torch.empty_like(dq)
     ld = fwd_defs(nh, dh)
-    if A % 3 == 0:  # dbias in the dQ pass, three samples summed on chip before the L2 reds
-        chunks = dqb_chunks(A)
-        dbc = torch.zeros(chunks, nh, L, L, device=qs.device, dtype=torch.float32)
+    if A % 3 == 0:  # dbias in the dQ pass (which writes every element of dbc)
+        dbc = torch.empty(dqb_chunks(A, nh, L), nh, L, L, device=qs.device, dtype=torch.float32)
         _ext("attn_dqb", ld).attn_dqb(qs, kb, vb, dob, bb, km, lse, dd, dq, dbc)
-        db = dbc.sum(0)  # the chunks in order: bitwise repeatable
+        db = dqb_sum(dbc)
         _ext("attn_dkv", ("DBIAS=0", *ld)).attn_dkv(qs, kb, vb, dob, bb, km, lse, dd, dk, dv, db)
         return dq, dk, dv, db
     # dbias by per-sample L2 atomics in the dK / dV pass (transposed)
