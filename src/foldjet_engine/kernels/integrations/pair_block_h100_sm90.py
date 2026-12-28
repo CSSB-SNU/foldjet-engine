@@ -223,7 +223,9 @@ def forward(attn, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch
     from foldjet_engine.kernels.pair_block import cuda as pbc
 
     args = [pair.contiguous(), *ta._params(attn), mask if mask is not None else pair.new_empty(0, dtype=torch.bool)]
-    return _ending_transition_op(args, _transition_args(trans), attn.ln_pair.eps, trans.ln_in.eps, not attn.transposed_bias, pbc.SPLIT)
+    return _ending_transition_op(
+        args, _transition_args(trans), attn.ln_pair.eps, trans.ln_in.eps, not attn.transposed_bias, pbc.split(pair.shape[1])
+    )
 
 
 def forward_attention_pair(starting, ending, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
@@ -234,4 +236,4 @@ def forward_attention_pair(starting, ending, trans, pair: torch.Tensor, mask: to
     args = [pair.contiguous(), *ta._params(starting), mask if mask is not None else pair.new_empty(0, dtype=torch.bool)]
     eps = [starting.ln_pair.eps, ending.ln_pair.eps, trans.ln_in.eps if trans is not None else 0.0]
     t_args = _transition_args(trans) if trans is not None else []
-    return _attention_pair_op(args, list(ta._params(ending)), t_args, eps, not ending.transposed_bias, pbc.SPLIT)
+    return _attention_pair_op(args, list(ta._params(ending)), t_args, eps, not ending.transposed_bias, pbc.split(pair.shape[1]))

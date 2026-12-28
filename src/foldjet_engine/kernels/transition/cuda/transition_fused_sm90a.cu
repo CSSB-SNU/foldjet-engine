@@ -381,7 +381,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){
 // Torch bindings for the fused sm_90a Transition forward and backward.
 //
 // The two kernels live in `transition_fused_fwd_sm90a_kernel.cu` and
-// `transition_fused_bwd_sm90a_kernel.cu`; this file is only the host side: it turns torch
+// `transition_fused_bwd_sm90a_kernel.cu` (and `transition_fused_bwd_wgspec_sm90a_kernel.cu`); this file is only the host side: it turns torch
 // tensors into the 2-D TMA descriptors they expect, allocates the outputs and the backward's
 // partial buffers, and calls the launchers on torch's current stream.
 //
@@ -436,12 +436,20 @@ void transition_fused_bwd_launch(const CUtensorMap&, const CUtensorMap&, const C
                                  const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
                                  const float*, const float*, const float*, __nv_bfloat16*, float*,
                                  float*, float*, float*, int, int, cudaStream_t);
+int transition_fused_bwd_wgspec_affine_rows();
+void transition_fused_bwd_wgspec_launch(const CUtensorMap&, const CUtensorMap&, const __nv_bfloat16*,
+                                        const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
+                                        const float*, const float*, const float*, __nv_bfloat16*, float*,
+                                        float*, float*, float*, int, int, cudaStream_t);
 void transition_fused_reduce_launch(const float*, void*, void*, void*,
-                                    const float*, float*, float*, bool, cudaStream_t);
+                                    const float*, int, float*, float*, bool, cudaStream_t);
 
 #ifndef MW_N
 #define MW_N 4
 #endif
+
+// The backward has two kernels with one contract: below this row count the two-warpgroup one is as fast or faster (few tiles per CTA).
+constexpr int64_t kWgspecMinRows = MW_N == 4 ? 16384 : 65536;
 
 namespace {
 
@@ -563,21 +571,26 @@ std::vector<torch::Tensor> transition_fused_bwd_master(torch::Tensor dy, torch::
   auto dgam = torch::zeros({D}, f32);
   auto dbeta = torch::zeros({D}, f32);
   auto partw = torch::empty({transition_fused_bwd_ndw() * 3 * 64 * D}, f32);
-  auto dgbw = torch::empty({transition_fused_bwd_ndx() * 8 * 256}, f32);
+  const bool wgspec = M >= kWgspecMinRows;
+  const int affine_rows = wgspec ? transition_fused_bwd_wgspec_affine_rows() : transition_fused_bwd_ndx() * 8;
+  auto dgbw = torch::empty({affine_rows * 256}, f32);
   auto dWa = torch::empty(wa.sizes(), fp32_dw ? f32 : wa.options());
   auto dWb = torch::empty(wb.sizes(), fp32_dw ? f32 : wb.options());
   auto dWs = torch::empty(ws.sizes(), fp32_dw ? f32 : ws.options());
 
   auto stream = at::cuda::getCurrentCUDAStream();
-  transition_fused_bwd_launch(
-      tile_map(dy, D, M, 64, 64), tile_map(xn, D, M, 64, 64), tile_map(x, D, M, 64, 64),
+  const auto launch = [&](auto fn, auto xarg) {
+    fn(tile_map(dy, D, M, 64, 64), tile_map(xn, D, M, 64, 64), xarg,
       tile_map(ws, H, D, 64, 128), tile_map(wa, D, H, 64, 64), tile_map(wb, D, H, 64, 64),
       rstd.data_ptr<float>(), c1.data_ptr<float>(), gamma.data_ptr<float>(), bf16_ptr(dx),
       dgam.data_ptr<float>(), dbeta.data_ptr<float>(), partw.data_ptr<float>(),
       dgbw.data_ptr<float>(), static_cast<int>(M),
       static_cast<int>(M / transition_fused_bwd_rows()), stream);
+  };
+  if (wgspec) launch(transition_fused_bwd_wgspec_launch, bf16_ptr(x));
+  else launch(transition_fused_bwd_launch, tile_map(x, D, M, 64, 64));
   transition_fused_reduce_launch(partw.data_ptr<float>(), dWa.data_ptr(), dWb.data_ptr(),
-                                 dWs.data_ptr(), dgbw.data_ptr<float>(), dgam.data_ptr<float>(),
+                                 dWs.data_ptr(), dgbw.data_ptr<float>(), affine_rows, dgam.data_ptr<float>(),
                                  dbeta.data_ptr<float>(), fp32_dw, stream);
   return {dx, dgam, dbeta, dWa, dWb, dWs};
 }
@@ -604,21 +617,26 @@ std::vector<torch::Tensor> transition_fused_bwd_native(torch::Tensor dy, torch::
   auto dgam = torch::empty({D}, f32);
   auto dbeta = torch::empty({D}, f32);
   auto partw = torch::empty({transition_fused_bwd_ndw() * 3 * 64 * D}, f32);
-  auto dgbw = torch::empty({transition_fused_bwd_ndx() * 8 * 256}, f32);
+  const bool wgspec = M >= kWgspecMinRows;
+  const int affine_rows = wgspec ? transition_fused_bwd_wgspec_affine_rows() : transition_fused_bwd_ndx() * 8;
+  auto dgbw = torch::empty({affine_rows * 256}, f32);
   auto dWa = torch::empty(wa.sizes(), fp32_dw ? f32 : wa.options());
   auto dWb = torch::empty(wb.sizes(), fp32_dw ? f32 : wb.options());
   auto dWs = torch::empty(ws.sizes(), fp32_dw ? f32 : ws.options());
 
   auto stream = at::cuda::getCurrentCUDAStream();
-  transition_fused_bwd_launch(
-      tile_map(dy, D, M, 64, 64), tile_map(xn, D, M, 64, 64), tile_map(x, D, M, 64, 64),
+  const auto launch = [&](auto fn, auto xarg) {
+    fn(tile_map(dy, D, M, 64, 64), tile_map(xn, D, M, 64, 64), xarg,
       tile_map(ws, H, D, 64, 128), tile_map(wa, D, H, 64, 64), tile_map(wb, D, H, 64, 64),
       rstd.data_ptr<float>(), c1.data_ptr<float>(), gamma.data_ptr<float>(), bf16_ptr(dx),
       dgam.data_ptr<float>(), dbeta.data_ptr<float>(), partw.data_ptr<float>(),
       dgbw.data_ptr<float>(), static_cast<int>(M),
       static_cast<int>(M / transition_fused_bwd_rows()), stream);
+  };
+  if (wgspec) launch(transition_fused_bwd_wgspec_launch, bf16_ptr(x));
+  else launch(transition_fused_bwd_launch, tile_map(x, D, M, 64, 64));
   transition_fused_reduce_launch(partw.data_ptr<float>(), dWa.data_ptr(), dWb.data_ptr(),
-                                 dWs.data_ptr(), dgbw.data_ptr<float>(), dgam.data_ptr<float>(),
+                                 dWs.data_ptr(), dgbw.data_ptr<float>(), affine_rows, dgam.data_ptr<float>(),
                                  dbeta.data_ptr<float>(), fp32_dw, stream);
   return {dx, dgam, dbeta, dWa, dWb, dWs};
 }

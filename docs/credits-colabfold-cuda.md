@@ -69,6 +69,13 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   kernel; no upstream device code is used
 - contributors of the upstream file's history: sokrypton (20 commits); `Co-authored-by` trailers: the AI agents named there (Claude)
 
+## Transition backward at 128 channels: specialised warpgroups (idea only, no code copied)
+
+- upstream: `af3/src/trans90.cuh`, `af3/src/goutggin90.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- persistent CTAs with resident operands,
+  warpgroups with separate jobs and a `setmaxnreg` register split
+- engine: `src/foldjet_engine/kernels/transition/cuda/transition_fused_bwd_wgspec_sm90a_kernel.cu` -- written from the engine's own D = 128
+  backward; no upstream device code is used
+
 ## atom DiT row kernels with the atoms as the wgmma N (idea only, no code copied)
 
 - upstream: `af3/src/atomffn90t.cuh` (the transposed atom FFN: weights as the A operand, atoms as N, gate / value products behind the previous

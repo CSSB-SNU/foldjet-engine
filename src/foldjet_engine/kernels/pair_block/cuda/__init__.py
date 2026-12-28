@@ -21,9 +21,15 @@ from foldjet_engine.kernels._compile import opaque
 _dir = Path(__file__).parent
 _TA_SRC = Path(__file__).resolve().parents[2] / "triangle_attention" / "cuda" / "h100_sources"
 #: tail_transition_sm90's schedule: 1 = the gate GEMM as two n64 halves (sigmoid(g) o O of half 0 and Wo's first four k blocks under half 1)
-SPLIT = 0
+#: (0.5-1.5 % faster from L 384, no faster below; same bits)
+SPLIT_MIN_LENGTH = 384
 #: tail_front_sm90's schedule: the next tile's x taken into registers mid-tile (its buffer then stages q / k / v); same bits either way
 PREFETCH = True
+
+
+def split(length: int) -> int:
+    """``tail_transition``'s ``split`` argument for a pair of this length."""
+    return int(length >= SPLIT_MIN_LENGTH)
 
 
 def _load(name: str, source: str):

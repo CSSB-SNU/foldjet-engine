@@ -66,9 +66,17 @@ TMN_DEVI float warp_sum(float x) {
   for (int k = 16; k; k >>= 1) x += __shfl_xor_sync(0xffffffffu, x, k);
   return x;
 }
+#if SIGMOID_TANH                                          // the forward's form (_FWD_TUNING of fused_sm90a.py): one MUFU operation instead of two
+TMN_DEVI float sigmoid_kit(float a) {
+  float t;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * a));
+  return fmaf(0.5f, t, 0.5f);
+}
+#else
 TMN_DEVI float sigmoid_kit(float a) {                 // math::sigmoid of the Anthropic kit: rcp.approx.ftz(1 + ex2.approx.ftz(-a log2 e))
   return rcpf(__fadd_rn(1.f, ex2f(__fmul_rn(-1.4426950408889634f, a))));   // (math::sigmoid); div.full is a multi-instruction sequence
 }
+#endif
 TMN_DEVI uint32_t lds32(uint32_t a) { uint32_t v; asm volatile("ld.shared.b32 %0, [%1];" : "=r"(v) : "r"(a) : "memory"); return v; }
 TMN_DEVI void stg32u(void* p, uint32_t v) { asm volatile("st.global.b32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 TMN_DEVI uint64_t dsc_(uint32_t addr, uint32_t lbo, uint32_t sbo) { return smem_desc(addr, lbo, sbo, 1); }
@@ -394,14 +402,14 @@ transition_bwd_fused(const __grid_constant__ CUtensorMap mdy, const __grid_const
 template <typename T> __device__ T dw_value(float v) { return v; }
 template <> __device__ __nv_bfloat16 dw_value(float v) { return __float2bfloat16_rn(v); }
 template <typename T> __global__ void reduce_partials(const float* __restrict__ ws, T* __restrict__ dWa, T* __restrict__ dWb, T* __restrict__ dWs,
-                                     const float* __restrict__ dgbw, float* __restrict__ dgam, float* __restrict__ dbeta) {
+                                     const float* __restrict__ dgbw, int affine_rows, float* __restrict__ dgam, float* __restrict__ dbeta) {
   const int tid=threadIdx.x;
   const int idx = blockIdx.x * blockDim.x + tid;
   constexpr int B_WS = 2 * NSL * HS * D_ / 256, B_AFF = 3 * NSL * HS * D_ / 256;   // first dWs-transpose block, first dgamma / dbeta block
   if (blockIdx.x >= B_AFF) {
     const int c=(blockIdx.x-B_AFF)*32+(tid&31), part=tid>>5;
     float g=0.f,b=0.f;
-    for(int r=part;r<NDX*8;r+=8){g+=dgbw[(size_t)r*256+c];b+=dgbw[(size_t)r*256+128+c];}
+    for(int r=part;r<affine_rows;r+=8){g+=dgbw[(size_t)r*256+c];b+=dgbw[(size_t)r*256+128+c];}
     __shared__ float scratch[512];scratch[tid]=g;scratch[256+tid]=b;__syncthreads();
     if(tid<32){float gs=0.f,bs=0.f;
       #pragma unroll
@@ -463,10 +471,10 @@ void transition_fused_bwd_launch(
 
 void transition_fused_reduce_launch(
     const float* partw, void* dWa, void* dWb, void* dWs,
-    const float* dgbw, float* dgam, float* dbeta, bool fp32_dw, cudaStream_t stream) {
+    const float* dgbw, int affine_rows, float* dgam, float* dbeta, bool fp32_dw, cudaStream_t stream) {
   const int work = 3 * NSL * HS * D_ + 4 * 256;
   if (fp32_dw)
-    reduce_partials<float><<<(work + 255) / 256, 256, 0, stream>>>(partw, (float*)dWa, (float*)dWb, (float*)dWs, dgbw, dgam, dbeta);
+    reduce_partials<float><<<(work + 255) / 256, 256, 0, stream>>>(partw, (float*)dWa, (float*)dWb, (float*)dWs, dgbw, affine_rows, dgam, dbeta);
   else
-    reduce_partials<__nv_bfloat16><<<(work + 255) / 256, 256, 0, stream>>>(partw, (__nv_bfloat16*)dWa, (__nv_bfloat16*)dWb, (__nv_bfloat16*)dWs, dgbw, dgam, dbeta);
+    reduce_partials<__nv_bfloat16><<<(work + 255) / 256, 256, 0, stream>>>(partw, (__nv_bfloat16*)dWa, (__nv_bfloat16*)dWb, (__nv_bfloat16*)dWs, dgbw, affine_rows, dgam, dbeta);
 }

@@ -79,10 +79,10 @@ def transition_sm90(t: Target) -> Iterable[Want]:
                 continue
             save = mode == "train"
             for backward in (False, True) if save else (False,):
-                grid = F.transition_candidates(t.sms, backward=backward, n=n)
                 op = "transition_bwd_residual_sm90_cuda" if backward else "transition_fwd_residual_sm90_cuda"
                 flag = f"FP32_DW={int(dtype == 'master')}" if backward else f"SAVE={int(save)}"
                 for m in sorted(c for c in counts if c % F.ROWS == 0):
+                    grid = F.transition_candidates(t.sms, backward=backward, n=n, rows=m)
                     yield Want(
                         op,
                         f"bfloat16|{flag},K=128,M={m},ND={128 * n},SMS={t.sms} ({dtype} {mode})",
