@@ -19,13 +19,14 @@ def _ref64(q, k, v, sb, do):
     return torch.einsum("bnhqk,bnkhd->bnqhd", ds, kf) * sc, ds.sum(1)
 
 
-@pytest.mark.parametrize("n_rows,heads,slabs", [(512, 4, 0), (512, 4, 3), (640, 2, 0)])
-def test_rowsplit_matches(n_rows, heads, slabs):
+# pair_rows: 8 = one full task group; 5 / 11 = a partial last group (the padding rows of the group are not part of dbias)
+@pytest.mark.parametrize("n_rows,heads,slabs,pair_rows", [(512, 4, 0, 8), (512, 4, 3, 8), (640, 2, 0, 8), (512, 4, 0, 5), (512, 4, 2, 11)])
+def test_rowsplit_matches(n_rows, heads, slabs, pair_rows):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs an H100 (sm_90)")
     torch.manual_seed(0)
     L, H = n_rows, heads
-    shp = (1, 8, L, H, 32)  # 8 pair rows: one task group of the row-split kernel; S = L keys
+    shp = (1, pair_rows, L, H, 32)  # S = L keys; 8 pair rows = one task group of the row-split kernel
     q, k, v, do = (torch.randn(shp, device="cuda", dtype=torch.bfloat16) for _ in range(4))
     sb = torch.randn(1, H, L, L, device="cuda", dtype=torch.bfloat16)
     o, lse, _, _ = hs._core().triattn_fwd(q, k, v, sb, 32**-0.5, True)

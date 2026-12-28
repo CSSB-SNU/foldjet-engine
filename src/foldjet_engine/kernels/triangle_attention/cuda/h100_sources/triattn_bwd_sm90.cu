@@ -603,6 +603,12 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
 // Per step the two warpgroups' 64 x 64 dbias partials are summed through shared memory (warpgroup 2 stages its tile, warpgroup 1 adds its
 // own to it in place) and ONE TMA reduce-add leaves per step: S / 8 partials per element instead of S / 4.  The sum order is fixed
 // (rows 4-7, then rows 0-3 added), the slabs as before: deterministic.
+// 3-D bulk reduce-add (no swizzle): the dbias staging tile of the row-split kernel is stored as [4 column blocks of 8][64 rows][8 floats]
+// (a warp's STS.64 / LDS.64 of 8 rows x 32 B are then 256 contiguous bytes: no bank conflict, which the 128B-swizzled [64][32] layout had)
+__device__ __forceinline__ void reduce_add_3d(const void* map, uint32_t src, int c0, int c1, int c2) {
+  asm volatile("cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+               :: "l"(map), "r"(src), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
 namespace q8 {
 constexpr int BQ = 64, BK = 64, RW = 4, QR = 8, NS = 2;
 constexpr int QT = BQ * D;                                // Q / dO row tile [64 q][32] (4 KiB), 64B swizzle
@@ -622,7 +628,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     const __grid_constant__ CUtensorMap kmap,             // k / v, box (32, 64), 64B swizzle
     const __grid_constant__ CUtensorMap vmap,
     const __grid_constant__ CUtensorMap bmap,             // sbias [B*H*S][S] bf16, box (64, 64), 128B swizzle
-    const __grid_constant__ CUtensorMap dbmap,            // dbias slabs [P*B*H*S][S] fp32, box (32, 64), 128B swizzle (TMA reduce-add)
+    const __grid_constant__ CUtensorMap dbmap,            // dbias slabs viewed [S / 8][P*B*H*S][8] fp32, box (8, 64, 4), no swizzle (TMA reduce-add)
     const float* __restrict__ LSE, const float* __restrict__ DELTA,
     __nv_bfloat16* __restrict__ DQ, long ldo) {
   using namespace q8;
@@ -691,7 +697,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
         for (int j = 0; j < KS; ++j, ++u) {
           wait(dbf, u & 1);
           for (int half = 0; half < 2; ++half)
-            if (!(TB_ABL & 8)) reduce_add_2d(&dbmap, sDB + half * 64 * 128, j * BK + half * 32, (long)p * slabrows + (b * H + h) * S + qt * BQ);
+            if (!(TB_ABL & 8)) reduce_add_3d(&dbmap, sDB + half * 64 * 128, 0, (int)((long)p * slabrows + (b * H + h) * S + qt * BQ), (j * BK + half * 32) >> 3);
           bulk_commit();
           bulk_wait_read<0>();
           arrive(dbe);
@@ -708,13 +714,11 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   int dbu = 0;
-  const uint32_t qoff = lrow * D * 2;
   float dq[RW][16], lse[RW][2], dlt[RW][2];
-  float rlive[RW];
+  int lim = 0;                                            // this warpgroup's live rows of the task: row r is live iff r < lim
   float s_[32], dp[32], db[32];
   uint32_t da[16];
   int st = 0, ph = 0, mst = 0;
-  auto frag = [&](uint32_t tile, int ks, uint32_t (&a)[4]) { ldsm_x4(tile + qoff + (((2 * ks + lcol8) ^ ((lrow >> 1) & 3)) << 4), a); };
   auto G = [&](int r) {                                   // r: this warpgroup's row 0..3 (stage row 4 w + r)
     if (r == 0) wait(sf(st), ph);
     const int rr = RW * w + r;
@@ -727,13 +731,11 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
       s_[8 * i2 + 0] = a0.x; s_[8 * i2 + 1] = a0.y; s_[8 * i2 + 2] = a1.x; s_[8 * i2 + 3] = a1.y;
       s_[8 * i2 + 4] = a2.x; s_[8 * i2 + 5] = a2.y; s_[8 * i2 + 6] = a3.x; s_[8 * i2 + 7] = a3.y;
     }
-    uint32_t qa[2][4], oa[2][4];
-    frag(sQ(rr), 0, qa[0]); frag(sQ(rr), 1, qa[1]); frag(sD(rr), 0, oa[0]); frag(sD(rr), 1, oa[1]);
-    wg_fence();
-    mma_rs_n64<0>(s_, qa[0], desc_k64(sKr(st, rr)), 1u);
-    mma_rs_n64<0>(s_, qa[1], desc_k64(sKr(st, rr) + 32), 1u);
-    mma_rs_n64<0>(dp, oa[0], desc_k64(sVr(st, rr)), 0u);
-    mma_rs_n64<0>(dp, oa[1], desc_k64(sVr(st, rr) + 32), 1u);
+    wg_fence();                                           // Q / dO from shared (SS): no A fragments held in registers across the GEMMs
+    mma_ss_n64<0, 0>(s_, desc_k64(sQ(rr)), desc_k64(sKr(st, rr)), 1u);
+    mma_ss_n64<0, 0>(s_, desc_k64(sQ(rr) + 32), desc_k64(sKr(st, rr) + 32), 1u);
+    mma_ss_n64<0, 0>(dp, desc_k64(sD(rr)), desc_k64(sVr(st, rr)), 0u);
+    mma_ss_n64<0, 0>(dp, desc_k64(sD(rr) + 32), desc_k64(sVr(st, rr) + 32), 1u);
     wg_commit();
   };
   auto M = [&](int r) {
@@ -746,7 +748,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     wg_commit();
   };
   auto X = [&](int r) {
-    const float live = rlive[r];
+    const float live = r < lim ? 1.f : 0.f;
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
       const int hf = (i >> 1) & 1;
@@ -760,7 +762,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
 #pragma unroll
     for (int i = 0; i < 16; ++i) da[i] = PACKP(dp[2 * i], dp[2 * i + 1]);
   };
-  // the step's partial: warpgroup 2 writes its tile to the staging buffer (128B swizzle: 16-byte chunk c of a row at c ^ (row & 7)),
+  // the step's partial: warpgroup 2 writes its tile to the staging buffer ([half][col block of 8][row][8 floats], no swizzle),
   // warpgroup 1 adds its own to it in place and hands the sum to the storer (one TMA reduce-add per half)
   auto flush = [&]() {
     if (w == 1) wait(dbe, (dbu & 1) ^ 1);
@@ -769,8 +771,8 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     for (int i = 0; i < 8; ++i)
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
-        const int row = 16 * wi + g8 + 8 * hf, col = 8 * i + 2 * t4, half = col >> 5, c = (col & 31) >> 2;
-        const uint32_t addr = sDB + half * 64 * 128 + row * 128 + ((c ^ (row & 7)) << 4) + (col & 3) * 4;
+        const int row = 16 * wi + g8 + 8 * hf;
+        const uint32_t addr = sDB + (i >> 2) * 64 * 128 + (i & 3) * 64 * 32 + row * 32 + 8 * t4;
         float x = 0.f, y = 0.f;                          // warpgroup 2 stores its tile (x = y = 0), warpgroup 1 adds its own to it
         asm volatile("{ .reg .pred p; setp.eq.s32 p, %3, 0; @p ld.shared.v2.f32 {%0, %1}, [%2]; }\n" : "+f"(x), "+f"(y) : "r"(addr), "r"(w) : "memory");
         asm volatile("st.shared.v2.f32 [%0], {%1, %2};\n" :: "r"(addr), "f"(x + db[4 * i + 2 * hf]), "f"(y + db[4 * i + 2 * hf + 1]) : "memory");
@@ -787,12 +789,12 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
   for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
    int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
    for (int g = g0; g < g1; ++g, ++lt) {
+    lim = N - (g * QR + RW * w);
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       const int n = g * QR + RW * w + r;
       const long li = ((long)(b * N + min(n, N - 1)) * H + h) * S + qt * BQ + 16 * wi + g8;
       lse[r][0] = LSE[li]; lse[r][1] = LSE[li + 8]; dlt[r][0] = DELTA[li]; dlt[r][1] = DELTA[li + 8];
-      rlive[r] = n < N ? 1.f : 0.f;
 #pragma unroll
       for (int i = 0; i < 16; ++i) dq[r][i] = 0.f;
     }
@@ -940,7 +942,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       }
     }
     torch::Tensor slab8 = P8 > 1 ? torch::zeros({P8, B, H, S, S}, dbias.options()) : dbias;
-    CUtensorMap dbm8 = make_map<2>(slab8.data_ptr(), {(uint64_t)S, (uint64_t)(P8 * B * H * S)}, {(uint64_t)S}, {32, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "dbias",
+    CUtensorMap dbm8 = make_map<3>(slab8.data_ptr(), {8, (uint64_t)(P8 * B * H * S), (uint64_t)(S / 8)}, {(uint64_t)S, 8}, {8, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE, "dbias",
                                    CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
     static bool attr8 = false;
     if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
