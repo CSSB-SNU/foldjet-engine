@@ -230,7 +230,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
-- **19** (2026-12-28): training: the core forward of 32-channel heads (`triattn_sm90.cu`): the overflow of the speculative offset is judged once per task (RF3).
+- **19** (2026-12-28): training: the core forward of 32-channel heads (`triattn_sm90.cu`): the overflow of the speculative offset is judged once per task (RF3). Inference of the RF3 class (d_pair 128): the core of TriangleAttention 16 (d1).
 - (2026-11-12): the H100 inference core of 64-channel heads (h100_dh) on a 128-query tile from L 384 (outputs bitwise unchanged)
 - **3**: the training dropout scale by the H100 Philox kernel (as the base class)
 - **4**: as the base class (RF3 at d_pair 128)
