@@ -299,9 +299,33 @@ class PairformerBlock(BackendModule, MasterWeights):
             pair = self.tri_multi_incoming(pair, mask)
         if self.tri_atten_starting is not None:
             assert self.tri_atten_ending is not None, "tri_atten starting is set but ending is not"
+            fused = self._fused_attention_transition(pair, mask)
+            if fused is not None:
+                return fused
             pair = self.tri_atten_starting(pair, mask)
             pair = self.tri_atten_ending(pair, mask)
         return self.transition_pair(pair)
+
+    def _fused_attention_transition(self, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
+        """Both triangle attentions and the pair transition with their boundaries fused (``kernels/pair_block``: the starting node's tail +
+        the ending node's front, the ending node's tail + the transition), or None when no fusion serves the call (all on the cuda backend,
+        H100, bf16, d_pair 128, inference ...: ``pair_block_h100_sm90``); a boundary that is not served runs the modules' own kernels."""
+        starting, ending, trans = self.tri_atten_starting, self.tri_atten_ending, self.transition_pair
+        if not pair.is_cuda or torch.compiler.is_compiling() or starting is None or ending is None:
+            return None
+        if any(getattr(m, "backend", "pytorch") != "cuda" for m in (starting, ending, trans)):
+            return None
+        from foldjet_engine.kernels._device import capability
+
+        if capability(pair.device) != (9, 0):
+            return None
+        from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as fused
+
+        with_trans = fused.refusal(ending, trans, pair, mask) is None
+        if fused.tail_front_refusal(starting, ending, pair, mask) is None:
+            pair = fused.forward_attention_pair(starting, ending, trans if with_trans else None, pair, mask)
+            return pair if with_trans else trans(pair)
+        return fused.forward(ending, trans, starting(pair, mask), mask) if with_trans else None
 
     def _parallel_pair(self, pair_in: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         """``pair_in`` plus the sum of every update's DELTA (the ``parallel`` schedule). The modules own their residual, so a delta is

@@ -58,6 +58,7 @@ Names from `requirements_kernel.csv`; the `cond_transition_*` rows belong to the
 | `cond_transition_token_resgate_out_rows_sm90` | forward_infer | the last residual, written in the output dtype |
 | `cond_transition_token_layernorm_rows_sm90` | forward_infer | pair LayerNorm rows (no affine; optional key permutation) |
 | `cond_transition_gemm_swiglu_sm90` | forward_infer | `gemm_swiglu_sm90.cu`: expand GEMM with SwiGLU in the epilogue, `[a \| b]` never stored |
+| `cond_transition_gemm_swiglu_ab_sm90` | forward_train | `gemm_swiglu_ab_sm90.cu`: the training expand from 4096 rows, SwiGLU in the epilogue, `[a \| b]` and h stored |
 | `augmented_attention_apb_pair_bias_fwd_sm90` | forward | bf16 pair bias: LN(pair) . Wf on mma.sync, head-major, masked keys -inf (shared with AttentionPairBias); the inference hoist at 128 / 256 / 512 channels (16 heads) and the bf16 training forward (a wide pair also writes its row statistics and the unmasked fp32 bias for the backward: `pair_bias_fwd_train`) |
 | `augmented_attention_apb_pair_bias_bwd_sm90`, `augmented_attention_apb_pair_bias_bwd_wide_sm90` | backward | the bf16 training backward of that bias: dpair and the per-block dWf partial rows in one pass over the pair (TMA tiles of 128 keys, dx^ and dWf on mma, the row statistics of the 128-wide pair recomputed on the tensor cores; the wide pair takes (mean, rstd) and the unmasked bias from the forward and runs one launch per 128-channel chunk) |
 | `bias_only_dit_f32_pair_bias_tc` | forward | fp32 pair bias at d_pair 128 (`pair_bias_tok`): LN + projection + key permutation + mask in one pass |
@@ -76,6 +77,8 @@ No autograd, one opaque op per block call (`token_dit_h100_infer`), autocast off
 
 1. **Weight pack**, cached per (pointer, version) of every weight and scoped to the CUDA-graph capture (`kernels/_capture`): a capture
    records the pack once; each replay re-packs the weights as they are then.
+   bf16 with the default options: `token_pack_fold`, one launch that also writes the folded conditioning GEMM's operands (`[W1; W2]` as one
+   buffer, the row sums of W1, b1 / b2 in fp32); see the 2026-12-28 section.
 2. **Pair bias**, hoisted: `bias [H, L, L]` in log2 units, masked keys -1e30, built once per (pair, mask, Wf) and cached through
    `_capture.lookup_inputs` (the pair is held by a weak storage reference, so a freed pair evicts its entry). bf16: the APB pair kernel
    at d_pair 128, 256 and 512 (one pass over the pair, `cuda:h100_sm90` 5 -- 256 / 512 were CUDA LayerNorm rows + cuBLAS GEMMs, 2.2-3x
@@ -132,6 +135,11 @@ kernels for odd multiples of 64 in training.
   (6 u written, 6 u read; the flat LayerNorm of RoseTTAFold3 needs a sum over all heads and keeps `qknorm_bwd`); the epilogue stores
   whole 32-byte sectors (half-written ones cost ~26 us of the A48 L512 step); the dxt / dxa GEMMs write into dG (`_DIRECT90`, 2 u); x1 is
   not saved, the backward recomputes it from the input and y (`rx1b`, 1 u). `nox` / `hsave` / `rx1b` apply to every option set and to fp32.
+- Forward HBM traffic (bf16, `_kv_views`, `FUSED_EXPAND_H100`; u = one `[A L, d_single]` bf16 operand, 37.7 MB at L 512 A 48): `attn_fwd_og` and
+  `attn_dqb` read v (and k, without a q / k norm) as a column view of the q\|k\|v\|g output, so `qknorm` writes no copy (2 u less, 4 u
+  without a norm; bits unchanged). From 4096 rows (`gemm_swiglu.MIN_ROWS_AB_SM90`; not the up gate) the expand GEMM and `swiglu_rows` are one
+  kernel, `gemm_swiglu_ab_sm90.cu`, that writes `[a | b]` and h (the 4 u read of `[a | b]` is gone; `[a | b]` has cuBLAS' bits, h is rounded once
+  from the fp32 accumulators). Tiles of 128 rows x 64 hidden units, units fastest, so one x row block is read from HBM once.
 - Pair bias: bf16 (`cuda:h100_sm90` 5, pair bf16, `_pair_apb`: 128 channels at 8 / 12 / 16 / 24 heads, 256 / 512 at 16) runs the APB
   kernels one pass over the pair each way (`apb.pair_bias`, wide: `saved=True`; `apb.pair_bias_bwd` / `_bwd_wide`; `extra` is added to
   the bf16 bias afterwards, `bias.add_(extra, alpha=log2 e)`); no LN(pair) is saved, a wide pair saves its row statistics and the
@@ -269,7 +277,7 @@ measurer; H100 80GB HBM3, CUDA graph, ms per block, 16 x 48): inference bf16 A =
 PyTorch compiled 0.282 / 0.666; training bf16 A = 48 3.32 / 7.66 against 5.63 / 16.97; training fp32 7.25 / 16.41 against 9.12 / 24.10.
 Rejected there: an FA2-layout mma.sync TF32 core (re-read K / V per 64-row CTA), a one-pass warp-per-row pair-bias kernel for
 training (latency-bound shuffles), per-warpgroup dbias reduces (3x the L2 reduce traffic), a SwiGLU GEMM that also stores `[a | b]`
-for training (the epilogue serialises).
+for training on 128-unit tiles (the epilogue serialises; the 64-unit one, `gemm_swiglu_ab_sm90.cu`, wins from 4096 rows).
 
 ## Native 64-row tiles, fp32 inference (len64 round 3)
 
@@ -317,3 +325,15 @@ Still above 1.05: fp32 at L 320 (Protenix 1.070, MiniWorld 1.062, RoseTTAFold3 a
 Schedules measured there and not adopted: v^T on the chain at L 320 (1.001), v^T on its own stream, v^T ahead of the q / k row passes (Boltz-2 576 1.08 -> 1.06
 but L 512 +2-3 %), the pair pass issued first, the pair pass issued after the q / k rows (Boltz-2 576 1.07), the pair pass at one CTA per SM (L 512 +5-7 %,
 L 640 +3 %).
+
+## One-launch weight pack, and what was not adopted (bf16 inference, 2026-12-28)
+
+- **`token_pack_fold`** (TokenDiTProtenix, TokenDiTMiniWorld): a capture outside `static_weights()` replayed the pack, a cat of W1 and W2, a row sum of W1
+  and two casts for every block. The pack kernel now writes all of it: 17-21 us less per replay at every length measured (L 128..1024, S 5), i.e.
+  17-18 % of the cell at L 128 and 4-5 % at L 1024. Under `static_weights()` the pack is not replayed, so there is nothing to gain there. The rest of the
+  pack (about 50 MB moved in about 20 us) is DRAM-bound: longer unrolled rows changed nothing.
+- **Squeeze GEMM with the last residual in its epilogue** (128 x 128, 192 x 96 and persistent 192 tiles): bit-identical, slower in every cell tried
+  (L 512 +1.5 % at best, L 128 +6 % at best), also with all epilogue loads issued before the last wgmma wait. The epilogue reads the residual, the
+  attention output and two fp32 gate rows, and that latency costs more than the separate 7 us row pass.
+- **Row passes that group the samples of a shared conditioning**: slower (resgate_adaln 14.8 against 9.5 us at L 512).
+- **A native conditioning GEMM** (bf16 in, fp32 out): the bits of cuBLAS, not faster beyond +-0.3 us, slower from 768 rows on.

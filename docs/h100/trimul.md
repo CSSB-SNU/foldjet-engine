@@ -28,14 +28,14 @@ y = pair + drop_row(sigmoid(x W_g) o (LN_out(t) W_o))
 
 ## Kernels
 
-Names from `requirements/requirements_kernel.csv` (family `trimul_inproj`, 97 names, 6 of them the A100 `*_sm80` kernels); sources under
+Names from `requirements/requirements_kernel.csv` (family `trimul_inproj`, 99 names, 6 of them the A100 `*_sm80` kernels); sources under
 `kernels/trimul_inproj/cuda/h100_sources/` unless noted.
 
 | kernels | role | what they do |
 |---|---|---|
 | `trimul_fwd_front_sm90`, `trimul_fwd_output_sm90`, `trimul_fwd_output_wide_sm90` | forward / forward_infer | packaged K1 / K3 unit (`inference/tmn_kernels.cuh`, `tmn_k3_wide.cuh`; `h100_inference.py`): K1 = LN_in + four gated projections into channel-major planes, K3 = LN_out + output projection + gate + residual |
 | `trimul_output_saveact_sm90`, `trimul_b1_bwd_sm90`, `trimul_b1_reduce_bwd_sm90`, `trimul_b7_bwd_l384_sm90`, `trimul_b7_bwd_sm90` | forward_train / backward | D128 bidirectional training (`h100_training.py`): K3 with saves (`output/save_k3.cu`), fused B1 (`b1/b1_fused.cu`) and its reduce, B7 (`b7_384/joint.cu`, `b7_768/joint.cu`) |
-| `trimul_single_front_sm90`, `trimul_single_b1_bwd_sm90`, `trimul_single_reduce_bwd_sm90`, `trimul_single_b7_bwd_sm90` | forward_train / backward | D128 single direction (`h100_single.py`): K1 (`h100_native`), on-chip B1 (`single_output/kernel.cu`), streamed producer-consumer B7 (`single_b7/joint.cu`) |
+| `trimul_single_prepare_sm90`, `trimul_single_front_sm90`, `trimul_single_output_drop_sm90`, `trimul_single_b1_bwd_sm90`, `trimul_single_reduce_bwd_sm90`, `trimul_single_b7_bwd_sm90` | forward_train / backward | D128 single direction (`h100_single.py`): weight preparation, K1 and K3 with dropout (`h100_single_forward.py`), on-chip B1 (`single_output/kernel.cu`), streamed producer-consumer B7 (`single_b7/joint.cu`) |
 | `trimul_d64_output_saveact_sm90`, `trimul_d64_b1_bwd_sm90`, `trimul_d64_b2_bwd_sm90`, `trimul_d64_fin_bwd_sm90`, `trimul_d64_uni_*` (3) | forward_train / backward | D64 training (`h100_d64_b200gate.py`, `h100_uni_d64_b200gate.py`; `d64_train/`): K3 with saves, B1 / B2 / finish, bidirectional and single direction |
 | `trimul_b200style_*` (16) | forward / backward | the Hopper port of the B200 wide algorithm (`h100_b200style*.py`, `b200style/`, `b200_sources/wide_bwd.cu`): fronts (RS / direct / D512 shared-resident `k1ss*`, saving and backward variants), K3 outputs (standard, static, reorder, `tmasave` saving variants per width), LN-affine fold, gate / LN_out / column-sum / LN_in backward |
 | `trimul_wide_front_sm90`, `trimul_wide_front_shared_sm90`, `trimul_wide_output_stream_sm90` | forward_infer | bidirectional D256 / 384 / 512 inference (`h100_wide_inference.py`, `wide_forward/`) |
@@ -85,6 +85,14 @@ other training paths read a bf16 pair mask built once per call.
 Saved: x_n, left / right, t, packed weights. The projections / gates and the output LN are recomputed on chip in the backward:
 K3 + B1 derivatives (`single_output`), then a producer-consumer B7 port (`single_b7`). Per-length tiles in `single_output/selection.json`.
 
+Forward (`h100_single_forward.py`, 2026-12-28), three launches around the contraction: `single_prep` (bf16 casts of the fp32 masters, the K1 pack and the
+K3 fold in one launch, one warp per matrix row); `mw_single_k1_save`, the inference K1 body that also saves x_n (the normalised rows return to the x
+tile's shared memory and leave by TMA instead of 4-byte global stores; planes and x_n bit-identical to `h100_native.Front`; 192-token tiles, 128-token
+ones where all tiles fit one wave, L128); and `mw_single_k3_drop`, the inference K3 with folded LayerNorm affines plus the dropout scale, whose rows a CTA
+holds in registers while its token columns stay (`output_grid`: a CTA count that is a multiple of a pair row's tiles; loading the scale per element cost more
+than the fold saved). The contraction takes the `LT_UNI` cuBLASLt table (L640 and L768). `h100_native.Front` and `h100_single_output.Output`, the former
+K1 / K3, stay as the test reference (`tests/gpu/test_trimul_single_train_forward.py`).
+
 B1 (`single_output/kernel.cu`, kernel `single_b1`): a CTA owns 64-token tiles (132 CTAs, 1 per SM) and runs six phases per tile one after the other (input LN recompute,
 gate / projection `wgmma`, gate epilogue, dW and dn `wgmma`, output-LN backward, TMA stores). Removal ablation (L768, B1; all other phases kept; times
 are the whole kernel, baseline 0.862 ms): no loads after the first tile 0.884x, no LN recompute 0.860x, no gate epilogue 0.730x, no `wgmma` 0.769x, no
@@ -110,6 +118,24 @@ the granule, the eight lanes of a group eight granules (32 distinct banks); the 
 (one token pair per lane group, 32 accumulators) ran as fast (258 vs 256 us) but needed 108-336 B of register spills at 255 registers (the allocation flips with unrelated edits) and was dropped. L512, B1, graph, flush_l2, standalone `single_b1` + reduce 291 -> 256 us (0.88x), `single_output` (forward) 370 -> 332 us; module TriangleMultiplication D128
 train L256 / L512 0.966-0.970x; PairformerBlock L512 train graph 0.988x; other widths unchanged. Not bit-identical (summation order): the float64-gold errors of y, dx and
 all parameter gradients equal the lane = channel passes' (`tests/gpu/test_trimul_single_b1_ln_conflicts.py`).
+Role split (2026-12-28; `single_b1_split` in `b1_split.cuh`, the served B1; `SO.ROLE_SPLIT = False` selects the serial `single_b1`, kept as the bit-identity
+reference). Ceiling probe on the serial kernel (L512, standalone with reduce, phases stubbed, 253 us): no LN backward 207, no stores 224, no `wgmma` of dW / dn
+237, no gate / projection `wgmma` 244, neither LN pass 200, loads + stores only 172, loads only 125 us. The new kernel has 4 warpgroups per CTA and two tiles in flight:
+warpgroups 0-1 (192 registers after `setmaxnreg`) run the input-LN recompute, all `wgmma` and the gate epilogue, warpgroups 2-3 (64 registers) the output-LN backward of
+the previous tile. Five 16 KB buffers per tile are reused in place (dy -> dP, dropout scale -> gate logits -> dGate, xhat -> dn, tri -> dTri), the dropout scale
+arrives by TMA, and the next input of a slot is requested as soon as its buffer is free. dW and dn run as three independent accumulators in one `wgmma` group. Every
+per-element operation and accumulation order is unchanged: all outputs are bit-identical (`tests/gpu/test_trimul_single_b1_split.py`). `single_reduce` keeps 33 loads
+in flight (same order; 25 -> 15 us with a cold L2). Tried and not kept, all bit-identical: one LN warpgroup (301-375 us: four warps cannot hide the LN latency); both LN
+passes in the LN role (312 us against 303 for the serial kernel in the same job); a third tri buffer with the LN statistics in the LN role, and the xhat pass under the
+gate `wgmma` (203 us, no gain); the dropout product in the LN role (within 1 %). Register spills decide the speed here, because little L1 is left beside 226 KB of
+shared memory: one three-buffer build with 188 B of spills took 273 us, the same source with clock reads added (36 B of spills) 206 us. ncu on the three-buffer variant: IPC 2.2 (issue slots 55 % busy),
+L1 throughput 73 %, 16 of 16 warps active, no excess shared wavefronts. Graph, flush_l2, ABBA against the previous build, median of 3 jobs: TriangleMultiplication D128 train L256 / 384 / 512 / 768 0.940 / 0.946 / 0.943 / 0.950x (incoming), 0.946 / 0.947 / 0.944 / 0.950x (outgoing);
+PairformerBlock train 0.980 / 0.981 / 0.983 / 0.985x. Standalone B1 + reduce, L512, one job: 250 (serial kernel with the new reduce) -> 196 us.
+Plane ring depth of `single_b7` (2026-12-28; `rings` of `single_output/selection.json`, 8 -> 12 rounds per group, the depth the bidirectional B7 already uses):
+bit-identical (`tests/gpu/test_trimul_single_b7_ring_depth.py`). Graph replay, flushed L2, B1, fp32 masters, L256 / 384 / 512 / 768: standalone B7 0.93 / 0.92 / 0.92 /
+0.92x; TriangleMultiplication D128 train 0.98 / 0.97 / 0.97 / 0.97x (both directions); PairformerBlock train 0.99x. Depth 10 is equal, 14 and 16 are slower than 12; the
+depth must be even (rounds are published in pairs). Rejected, standalone B7 at L512 against depth 12: source / consumer loops rewritten for shorter compute phases 1.15x
+(1.04x with the ring slot claimed first), and in those loops operand prefetch into L2 1.28-1.35x and TMA multicast of the operands 1.69x.
 Audit D5 (`mw_b200style_k1_direct_bal`, pf_eval) re-measured, not a defect: the D128 K1 (`K1Cfg<128,128,false,6,32,8,2,1>`) has 128 registers and no spill (the 648 B
 of the audit table are the 308 + 340 B of the Mol-1 `K1Cfg<448,224,...>` instance with the same entry name), and its 14 % "bank conflicts" have 0 excess wavefronts
 (ncu "L1 Wavefronts Shared Excessive" = 0 on every instruction): they are the extra wavefronts of 128-bit `lds` / `stmatrix.x4` accesses and the wgmma operand reads.
@@ -134,6 +160,23 @@ Row-padded K3 (inference, one direction, any L; D64 / D128 from `ROWPAD_FROM`, D
 epilogue) at D64 / D128 (`h100_b200style.K3_EXTRA`; D256 / D384 build the plain K3, slower with them). Each macro keeps the instruction order of every
 accumulation: the output is bit-identical to the plain K3 (`tests/gpu/test_trimul_h100_k3_pipe.py`, real Protenix / Boltz-2 / AF3 dumps). Measured on the
 module (warm, CUDA events, 2026-11-15): D64 L1024-2048 +2.4..3.3 %, D128 L768-1024 +2.5..2.9 %, D128 L1536-2048 within noise (K3 alone 1.04-1.13x). `backend_versions["cuda:h100_sm90"]` +1 on the three TriMul classes.
+
+#### Self-paced K1 / K3 of the D128 one-direction row-padded form (`h100_b200style_self.py`, 2026-12-28)
+
+`mw_b200style_k1_self` (`b200style/k1self.cu`) and `mw_b200style_k3_self` (`b200style/k3self.cu`) replace `mw_b200style_k1_direct(_bal)` and
+`mw_b200style_k3_static` in `h100_b200style._run_rowpad` at pair = hidden = 128 (switches `h100_b200style.SELF_K1`, `SELF_K3`); incoming L832 (the
+transposed direct K1) and B > 1 past `SELF_BATCH_PAIRS` pairs keep the old pair of kernels. Bit-identical planes, LN statistics and y. Three warpgroups per CTA stream 64-token tiles independently (no producer
+warpgroup, no shared tile), the weights are resident, the K1 stages its planes in the buffer its tile came in and stores them by TMA, the K3
+loads x once (gate operand, residual, then y is written over it). Both launch with PDL: only the weights (K1) and the weights, LN statistics and x
+tiles (K3) are read before `griddepcontrol.wait`. This is safe because the fold launch (an ordinary launch, remade when any weight of the call
+changes) precedes the K1, and an ordinary launch, the contraction, precedes the K3. A caller of `rowpad_k3` that folds inside it gets no PDL.
+The schedule follows an idea of colabfold-cuda's `tin90.cuh` (`docs/credits-colabfold-cuda.md`); no code taken.
+
+Kernel times at L512 (outgoing, profiler): K1 105 -> 95 us, K3 87 -> 76 us; the contraction (77 us) is unchanged. Module graph replay (S1, flushed L2)
+new / old: L64 0.93, L192 0.95, L256 0.96-0.97, L320 0.97-0.98, L384 0.98-0.99, L512 0.98-0.99, L640 0.99, L768 0.99-1.00;
+B = 2 L64 0.88, L128 0.95, L192 0.95; B = 5 L64 0.89, L128 0.98, L192 0.98, L256 1.01-1.02 (gated off). L128 keeps the packaged
+K1 / K3: the row-padded form with these kernels measured 1.00-1.02 of it. With all arithmetic stubbed the kernels are only 3-5 us faster at L384 / L512
+(memory-bound); the contraction is at its DRAM floor.
 
 #### Mol-1 widths: pair = hidden = 448 / 320, inference only (`h100_b200style.INFER_WIDTHS`, 2026-12-14)
 

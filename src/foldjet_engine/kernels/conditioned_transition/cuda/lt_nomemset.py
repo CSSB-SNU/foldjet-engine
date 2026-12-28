@@ -10,6 +10,10 @@ top ``N_REQ`` that (a) captures as exactly one kernel node and no memset, (b) re
 line (``ref``) on the real operands and (c) is >= 1 % faster than it in a flushed-L2 graph replay. No such algorithm (or a call inside a
 capture with a cold cache): ``ref()`` runs, unchanged. The probe reads the operands only; it writes scratch buffers.
 
+If the extension does not build or load, that is tried once per process: one warning, then every GEMM runs its own cuBLAS line (:func:`_ext_or_none`).
+
+Products of at least ``FAST_ROWS`` rows (bf16 output) take the fastest bit-identical candidate instead, memset or not (:meth:`Selector._fastest`).
+
 Switch ``FOLDJET_ENGINE_TOKEN_H100_LT_NOMEMSET`` (default on); ``0`` = every GEMM runs its own cuBLAS line.
 """
 
@@ -17,12 +21,15 @@ from __future__ import annotations
 
 import functools
 import os
+import warnings
 from pathlib import Path
 
 import torch
 
 N_REQ = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_LT_NREQ", "8"))
 ENABLED = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_LT_NOMEMSET", "1") != "0"
+#: bf16 products with at least this many rows take the fastest bit-identical candidate, with or without the counter memset (0: off)
+FAST_ROWS = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_LT_FAST_ROWS", "6144"))
 
 _CPP = r"""#include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -69,15 +76,17 @@ std::vector<cublasLtMatmulHeuristicResult_t> heuristics(const at::Tensor& a,cons
 }
 }
 // the algorithms the heuristic returns for this problem (count)
-int64_t lt_count(at::Tensor a,at::Tensor b,at::Tensor bias,bool hb,bool f32o,int64_t n){
+int64_t lt_count(at::Tensor a,at::Tensor b,at::Tensor bias,bool hb,bool f32o,int64_t n,c10::optional<at::Tensor> into){
  c10::cuda::CUDAGuard g(a.device());
- auto out=torch::empty({a.size(0),b.size(1)},a.options().dtype(f32o?at::kFloat:at::kBFloat16));
+ auto out=into?*into:torch::empty({a.size(0),b.size(1)},a.options().dtype(f32o?at::kFloat:at::kBFloat16));
  return (int64_t)heuristics(a,b,bias,hb,f32o,out,int(n),at::cuda::getCUDABlasLtWorkspaceSize()).size();
 }
-at::Tensor lt_mm(at::Tensor a,at::Tensor b,at::Tensor bias,bool hb,bool f32o,int64_t idx,int64_t n){
+// into: write there (a dense or row-strided view of the output shape and dtype) instead of a new tensor
+at::Tensor lt_mm(at::Tensor a,at::Tensor b,at::Tensor bias,bool hb,bool f32o,int64_t idx,int64_t n,c10::optional<at::Tensor> into){
  c10::cuda::CUDAGuard g(a.device());
+ if(into)TORCH_CHECK(into->dim()==2&&into->size(0)==a.size(0)&&into->size(1)==b.size(1)&&into->is_cuda()&&into->scalar_type()==(f32o?at::kFloat:at::kBFloat16),"Lt-nomemset output");
  const size_t bytes=at::cuda::getCUDABlasLtWorkspaceSize();
- auto out=torch::empty({a.size(0),b.size(1)},a.options().dtype(f32o?at::kFloat:at::kBFloat16));
+ auto out=into?*into:torch::empty({a.size(0),b.size(1)},a.options().dtype(f32o?at::kFloat:at::kBFloat16));
  auto r=heuristics(a,b,bias,hb,f32o,out,int(n),bytes);
  TORCH_CHECK(idx>=0&&idx<(int64_t)r.size(),"Lt-nomemset algorithm index");
  auto ws=torch::empty({int64_t(bytes)},a.options().dtype(at::kByte));
@@ -111,6 +120,22 @@ def ext():
         extra_ldflags=["-lcublas", "-lcublasLt"],
         verbose=False,
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _ext_or_none():
+    """:func:`ext`, or None when it does not build or load: tried once per process (``lru_cache`` keeps no exception, so ``ext`` itself would
+    start the failed build again at every new GEMM shape), one warning. Optional by design: the caller's cuBLAS line gives the same bits."""
+    try:
+        return ext()
+    except Exception as exc:
+        warnings.warn(
+            "foldjet_engine: the token_h100_lt_nomemset extension failed to build or load; the H100 token DiT GEMMs run on plain cuBLAS "
+            f"in this process (same results, a few us slower per block): {type(exc).__name__}: {str(exc)[-600:]}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
 
 
 def _align(t: torch.Tensor) -> int:
@@ -163,26 +188,30 @@ class Selector:
         ts.sort()
         return ts[len(ts) // 2]
 
-    def _probe(self, a, b, bias, ref, f32o) -> int:
-        e = ext()
+    def _probe(self, a, b, bias, ref, f32o, out=None) -> int:
+        e = _ext_or_none()
+        if e is None:
+            return -1
         hb = bias is not None
         bz = bias if hb else a
         gref = self._graph(ref)
         nref = e.lt_graph_nodes(gref.raw_cuda_graph())
         self.errors.append(f"nodes ref {nref}")
+        if FAST_ROWS and not f32o and a.shape[0] >= FAST_ROWS:
+            return self._fastest(e, a, b, bz, hb, ref, gref, out)
         if nref[2] == 0:  # the reference runs without a memset node: nothing to remove
             return -1
-        base = ref()
+        base = ref().clone()
         tref = self._time(gref)
-        n = e.lt_count(a, b, bz, hb, f32o, N_REQ)
+        n = e.lt_count(a, b, bz, hb, f32o, N_REQ, out)
         for i in range(n):
             try:
-                g = self._graph(lambda i=i: e.lt_mm(a, b, bz, hb, f32o, i, N_REQ))
+                g = self._graph(lambda i=i: e.lt_mm(a, b, bz, hb, f32o, i, N_REQ, out))
                 nn = e.lt_graph_nodes(g.raw_cuda_graph())
                 self.errors.append(f"cand {i} nodes {nn[:4]}")
                 if nn[0] != 4 or nn[2] != 0 or sum(nn) != 4:  # 4 calls per graph: kernels only
                     continue
-                o = e.lt_mm(a, b, bz, hb, f32o, i, N_REQ)
+                o = e.lt_mm(a, b, bz, hb, f32o, i, N_REQ, out)
                 self.errors.append(f"cand {i} equal {bool(torch.equal(o, base))}")
                 if o.dtype != base.dtype or not torch.equal(o, base):
                     continue
@@ -196,25 +225,54 @@ class Selector:
             return -1  # the first memset-free, bit-identical algorithm is not faster: keep the reference
         return -1
 
+    def _fastest(self, e, a, b, bz, hb, ref, gref, out=None) -> int:
+        """Large products (the training block: M = samples x tokens): the heuristic orders its algorithms by a model, and at M 24576 its first
+        choice is up to 15 % slower than a later one of the same bits. Every one-kernel candidate that returns the reference's bits is timed;
+        the best is timed again, alternating with the reference, and taken when it is >= 2 % faster."""
+        base, best = ref().clone(), None  # (clone: with ``out`` every candidate writes the same tensor)
+        for i in range(e.lt_count(a, b, bz, hb, False, N_REQ, out)):
+            try:
+                if not torch.equal(e.lt_mm(a, b, bz, hb, False, i, N_REQ, out), base):
+                    continue
+                g = self._graph(lambda i=i: e.lt_mm(a, b, bz, hb, False, i, N_REQ, out))
+                nn = e.lt_graph_nodes(g.raw_cuda_graph())
+                if nn[0] != 4 or sum(nn) != 4 + nn[2]:  # one kernel a call, at most its counter memset beside it
+                    continue
+                t = self._time(g)
+            except Exception as exc:
+                self.errors.append(f"cand {i}: {exc!r}"[:200])
+                continue
+            if best is None or t < best[0]:
+                best = (t, i, g)
+        if best is None:
+            return -1
+        pairs = [(self._time(gref), self._time(best[2])) for _ in range(3)]
+        tref, t = sorted(p[0] for p in pairs)[1], sorted(p[1] for p in pairs)[1]
+        self.log.append((best[1], tref, t))
+        return best[1] if t <= 0.98 * tref else -1
+
     # -- call --------------------------------------------------------------------------------------------------------------------
-    def mm(self, a, b, bias, ref, fp32_out=False):
+    def mm(self, a, b, bias, ref, fp32_out=False, out=None):
+        """``out``: the tensor ``ref`` writes and returns; the chosen algorithm writes it too (its row stride is part of the problem)."""
         if not ENABLED:
             return ref()
         key = (tuple(a.shape), tuple(a.stride()), tuple(b.shape), tuple(b.stride()), bias is not None, fp32_out, _align(a), _align(b))
+        if out is not None:
+            key += (tuple(out.stride()), _align(out))
         idx = self.cache.get(key)
         if idx is None:
             if _capturing():
                 return ref()
             try:
-                idx = self._probe(a, b, bias, ref, fp32_out)
+                idx = self._probe(a, b, bias, ref, fp32_out, out)
             except Exception as exc:
                 self.errors.append(f"probe: {exc!r}"[:300])
                 idx = -1
             self.cache[key] = idx
         if idx < 0:
             return ref()
-        e = ext()
-        return e.lt_mm(a, b, bias if bias is not None else a, bias is not None, fp32_out, idx, N_REQ)
+        e = ext()  # built: the probe that chose idx used it
+        return e.lt_mm(a, b, bias if bias is not None else a, bias is not None, fp32_out, idx, N_REQ, out)
 
 
 @functools.lru_cache(maxsize=8)

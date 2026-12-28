@@ -432,8 +432,8 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
               c10::optional<torch::Tensor> kmask, torch::Tensor LSE, torch::Tensor Dd, torch::Tensor DQ, torch::Tensor DB) {
   const int H = bias.size(0), L = bias.size(1);
   const int A = q.size(0) / L;
-  for (auto* t : {&q, &k, &v, &dO})
-    TORCH_CHECK(t->is_contiguous() && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv layout");
+  for (auto* t : {&q, &k, &v, &dO})   // k / v: any row stride (column views of qkvg)
+    TORCH_CHECK(((t == &k || t == &v) ? t->stride(1) == 1 : t->is_contiguous()) && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv layout");
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(2) == L && H * DH == DM, "bias layout");
   TORCH_CHECK(QKB || DQ.is_contiguous() && DQ.scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "dq layout");
   TORCH_CHECK(DB.is_contiguous() && DB.scalar_type() == torch::kFloat32, "dbias layout");
@@ -448,8 +448,8 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
   const int mt = L / QB;
   auto mq = tile_map(q.data_ptr(), (uint64_t)A * L, DM, DM, QW, QB);
-  auto mk = tile_map(k.data_ptr(), (uint64_t)A * L, DM, DM, QW, BN);
-  auto mv = tile_map(v.data_ptr(), (uint64_t)A * L, DM, DM, QW, BN);
+  auto mk = tile_map(k.data_ptr(), (uint64_t)A * L, DM, k.stride(0), QW, BN);
+  auto mv = tile_map(v.data_ptr(), (uint64_t)A * L, DM, v.stride(0), QW, BN);
   auto mdo = tile_map(dO.data_ptr(), (uint64_t)A * L, DM, DM, QW, QB);
   auto mb = tile_map(bias.data_ptr(), (uint64_t)H * L, L, L, BN, QB);
   CUtensorMap mdb{};                                                // DB [H L, L] fp32, 32-column 128-B-swizzled boxes

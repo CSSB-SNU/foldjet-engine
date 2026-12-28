@@ -6,6 +6,9 @@ from foldjet_engine.kernels._device import num_sms
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
 SMEM = 230400  # 181248 + the second (prefetched) input set 49152
+SMEM_SPLIT = 231552  # SMEM_SPLIT of b1_split.cuh: weights 64 KB, two slots of five 16 KB tile buffers, statistics, gamma / beta, mbarriers
+# B1: the warp-specialised kernel (b1_split.cuh); False: the serial body it replaces (bit-identical, kept as the test reference)
+ROLE_SPLIT = True
 
 
 @T.device_cache
@@ -27,9 +30,10 @@ def build(debug=False, master=False, extra=()):
     ]
     path = T.compile(T.SOURCES / "single_output/kernel.cu", flags)
     u = T.load_unit(str(path), "single_output")
-    ks = {name: u.kernel("single_" + name) for name in ("output", "b1", "reduce")}
+    ks = {name: u.kernel("single_" + name) for name in ("output", "b1", "b1_split", "reduce")}
     for name in ("output", "b1"):
         ks[name].set_max_dynamic_smem(SMEM)
+    ks["b1_split"].set_max_dynamic_smem(SMEM_SPLIT)
     return ks, path
 
 
@@ -37,6 +41,7 @@ class Plan:
     def __init__(self, x, xn, tri, wp, wg, gamma, beta, ds, dy, count=132, debug=False, master=False):
         self.ks, self.path = build(debug, master)
         self.count = count
+        self.split = ROLE_SPLIT
         n = x.shape[1]
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the kernels read row s n + j of ds [B n, 128])
         self.y = torch.empty_like(x)
@@ -61,6 +66,7 @@ class Plan:
             tm(wg, [64, 64], [128, 128], 256),
             row(self.dg),
             tm(self.dt, [64, 16], [m, 128], m * 2),
+            tm(ds, [64, 64], [128, ds.numel() // 128], 256),
         ]
         self.params = U.Struct(
             [
@@ -86,7 +92,10 @@ class Plan:
         return self.y
 
     def backward(self):
-        self.ks["b1"].launch((self.count, 1, 1), (256, 1, 1), [self.params], SMEM)
+        if self.split:
+            self.ks["b1_split"].launch((self.count, 1, 1), (512, 1, 1), [self.params], SMEM_SPLIT)
+        else:
+            self.ks["b1"].launch((self.count, 1, 1), (256, 1, 1), [self.params], SMEM)
         self.ks["reduce"].launch((129, 1, 1), (256, 1, 1), [self.params, self.count], 0)
         return self.dg, self.dwg, self.dt, self.dgamma, self.dbeta, self.dwp
 

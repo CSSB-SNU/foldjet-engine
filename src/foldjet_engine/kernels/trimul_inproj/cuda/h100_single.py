@@ -1,4 +1,4 @@
-"""Single-direction H100 autograd: native K1/K3, fused B1 and streamed B7.
+"""Single-direction H100 autograd: K1 / K3 of ``h100_single_forward``, fused B1 and streamed B7.
 
 Save x_n, left/right, tri and packed weights. Projections/gates and output LN
 are recomputed on chip by backward. All activations belong to one forward.
@@ -9,14 +9,12 @@ from functools import lru_cache
 
 import torch
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_bmm as _H100_BMM
+from foldjet_engine.kernels.trimul_inproj.cuda import h100_single_forward as FWD
+from foldjet_engine.kernels.trimul_inproj.cuda._h100_bmm_lt_uni import LT_UNI
 from torch.autograd.function import once_differentiable
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
-from foldjet_engine.kernels.trimul_inproj.cuda.h100_native import Front
-from foldjet_engine.kernels.trimul_inproj.cuda.h100_single_output import (
-    Output,
-    Plan as Back,
-)
+from foldjet_engine.kernels.trimul_inproj.cuda.h100_single_output import Plan as Back
 from foldjet_engine.kernels.trimul_inproj.cuda.h100_single_b7 import Plan as FrontBack
 
 
@@ -46,7 +44,9 @@ class Plan:
         saved=None,
         outgoing=True,
         master=False,
+        prepared=None,
     ):
+        # prepared (forward): ``FWD.prepare``'s [packed W1, folded W_out, folded W_gate, fold vectors]; saved (backward): the forward's saves
         self.x = x
         self.n = x.shape[1]
         self.outgoing = outgoing
@@ -62,38 +62,15 @@ class Plan:
         self.weights = (wl, wlg, wr, wrg)
         self.mask = mask.reshape(rows, n).bfloat16().contiguous()
         self.ds = ds.reshape(rows, 128)
-        self.w1 = saved[3] if saved else x.new_empty((512, 128))
-        self.tri = saved[1] if saved else x.new_empty((128, rows, n))
         self.gi, self.bi, self.go, self.bo = gi, bi, go, bo
         self.wg, self.wp = wg, wp
-        self.front = None
         if saved is None:
-            self.front = Front(
-                x[0] if x.shape[0] == 1 else x.view(rows, n, 128),
-                self.w1,
-                self._front_mask(),
-                gi,
-                bi,
-                tuple(self.config["k1"]),
-                hidden=128,
-            )
-            self.ab = self.front.ab
-            self.xn = self.front.xn
-            self.output = Output(
-                x,
-                self.tri,
-                wp,
-                wg,
-                gi,
-                bi,
-                go,
-                bo,
-                self.ds,
-                cfg=tuple(self.config["k3"]),
-            )
+            self.w1, *self.folded = prepared
+            self.ab = x.new_empty((256, rows, n))
+            self.tri = x.new_empty((128, rows, n))
+            self.xn = torch.empty_like(x)
         else:
-            self.ab = saved[0]
-            self.xn = saved[2]
+            self.ab, self.tri, self.xn, self.w1 = saved
         self.back = None
         self.front_back = None
 
@@ -101,23 +78,17 @@ class Plan:
         """[c, B n, n] -> [c B, n, n] (a view): the samples join the channel planes in cuBLAS's batch dim."""
         return t.view(-1, self.n, self.n)
 
-    def _front_mask(self):
-        if T.preserve_d128_training():
-            from ._h100_pack import dense_native
-
-            return dense_native(self.mask, torch.float32)
-        return self.mask.float()
-
     def forward(self):
-        T.pack_into(self.w1, *self.weights)
-        self.front()
+        n, rows = self.n, self.rows
+        xs = self.x.new_empty((rows * n, 2), dtype=torch.float32)  # LN_in (mean, rstd): K3's folded gate reads it
+        FWD.front(self.x.view(rows, n, 128), self.w1, self.mask, self.gi, self.bi, self.ab, self.xn, xs)
         f = self._fold
         left, right = f(self.ab[:128]), f(self.ab[128:])
         if self.outgoing:
-            _H100_BMM.bmm(left, right.transpose(-1, -2), out=f(self.tri))
+            _H100_BMM.contract(left, right.transpose(-1, -2), f(self.tri), table=LT_UNI)
         else:
-            _H100_BMM.bmm(left.transpose(-1, -2), right, out=f(self.tri))
-        return self.output()
+            _H100_BMM.contract(left.transpose(-1, -2), right, f(self.tri), table=LT_UNI)
+        return FWD.output(self.x, self.tri, xs, *self.folded, self.ds)
 
     def backward(self, dy=None):
         if dy is not None:
@@ -180,8 +151,8 @@ class Plan:
         return self.outputs
 
 
-def _forward_fake(leaves, mask, ds, outgoing):
-    """y like x; saved planes [2D, L, L], contraction [D, L, L], x_n like x, packed W1 [4D, D]."""
+def _forward_fake(leaves, mask, ds, prepared, outgoing):
+    """y like x; saved planes [2D, L, L], contraction [D, L, L], x_n like x."""
     x = leaves[0]
     n, d = x.shape[1], x.shape[-1]
     rows = x.shape[0] * n  # batched samples: planes [c, B n, n]
@@ -190,19 +161,20 @@ def _forward_fake(leaves, mask, ds, outgoing):
         x.new_empty((2 * d, rows, n)),
         x.new_empty((d, rows, n)),
         torch.empty_like(x),
-        x.new_empty((4 * d, d)),
     ]
 
 
-@opaque(fake=_forward_fake, name="trimul_h100_single_stream_train_fwd")
-def forward(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, outgoing: bool) -> list[torch.Tensor]:
-    """One-direction D128 training forward on one stream: [y, planes, contraction, x_n, packed W1]."""
+@opaque(fake=_forward_fake, name="trimul_h100_single_stream_train_fwd_prepared")
+def forward(
+    leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, prepared: list[torch.Tensor], outgoing: bool
+) -> list[torch.Tensor]:
+    """One-direction D128 training forward on one stream: [y, planes, contraction, x_n]; ``prepared``: ``FWD.prepare``."""
     x = leaves[0]
     with torch.cuda.device(x.device), T.preserved_d128_context(T.d128_training(x, outgoing)):
         T._launch_module()._make_context_current(x.device.index)
-        plan = Plan(*leaves, mask, ds, x, outgoing=outgoing)
+        plan = Plan(*leaves, mask, ds, x, outgoing=outgoing, prepared=prepared)
         y = plan.forward()
-        return [y, plan.ab, plan.tri, plan.xn.reshape_as(x), plan.w1]
+        return [y, plan.ab, plan.tri, plan.xn]
 
 
 def _backward_fake(leaves, mask, ds, saved, dy, outgoing, master=False, native=False):
@@ -239,16 +211,10 @@ class _Training(torch.autograd.Function):
         leaves = list(args[:11])
         ctx.master = any(w.dtype == torch.float32 for w in leaves[1:7])
         ctx.native = T.d128_training(leaves[0], outgoing)
-        if ctx.native:
-            from ._h100_pack import cast_training_weights
-
-            weights = cast_training_weights(leaves[1:7])
-        else:
-            weights = [torch.empty_like(w, dtype=leaves[0].dtype) for w in leaves[1:7]] if ctx.master else leaves[1:7]
-        if ctx.master and not ctx.native:
-            torch._foreach_copy_(weights, leaves[1:7])
+        weights, prepared = FWD.prepare(leaves[1:7], *leaves[7:])
         leaves = [leaves[0], *weights, *leaves[7:]]
-        y, *saved = forward(leaves, args[11], args[12], outgoing)
+        y, *saved = forward(leaves, args[11], args[12], prepared, outgoing)
+        saved.append(prepared[0])  # the packed W1 the backward reads
         ctx.outgoing = outgoing
         ctx.saved_count = len(saved)
         ctx.save_for_backward(*args, *saved, *weights)
