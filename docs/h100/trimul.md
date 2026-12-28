@@ -178,6 +178,23 @@ B = 2 L64 0.88, L128 0.95, L192 0.95; B = 5 L64 0.89, L128 0.98, L192 0.98, L256
 K1 / K3: the row-padded form with these kernels measured 1.00-1.02 of it. With all arithmetic stubbed the kernels are only 3-5 us faster at L384 / L512
 (memory-bound); the contraction is at its DRAM floor.
 
+##### Incoming direction through planes in the outgoing layout (`INCOMING_TRANSPOSED_SELF`, 2026-12-28)
+
+At some lengths the cuBLAS TN form of the incoming contraction is slower than the NT form of the outgoing one on planes of the same size (128 planes,
+flushed L2, contraction alone, us in / out: L896 282 / 262, L1152 560 / 519, L1216 908 / 630, L1408 1069 / 947; within ~2 % at L512, L576, L640, L768, L960, L1024, L1280,
+L1344). At L320, 1152, 1216, 1408 and 1472 the self-paced K1 therefore reads the pair transposed (`K1S_TRANSPOSED`: the pair map's strides are
+swapped, LN statistics stored at the swapped token), the planes come out as exact transposes and the contraction runs the NT form. y is bit-identical
+(`tests/gpu/test_trimul_h100_self_paced.py`). The pair-layout build has the same SASS as before.
+Module, new / old, separate processes: L320 0.993, L1152 0.992, L1216 0.961, L1408 0.960, L1472 0.988 (three jobs each, 114413 / 114441 / 114464; every job below 1).
+Not switched: L896 (0.96-0.98 in some jobs, 1.005 in one), L1536 (0.96-0.97 beside other graphs in one process, 1.00 in separate processes), L1600-2048 (no consistent
+gain); L256, 512, 640, 768, 960, 1024 and 1280 lose 1-3 % (the transposed read costs the K1 more than the contraction gains).
+
+##### colabfold-cuda's contraction kernels (measured, not taken)
+
+The plain fp32-accumulating forms of `ctr16pp.cuh` (`contractPPK`), `ctr400s.cuh` (`contract4sK`) and `tc8_90.cuh` (16-bit `contractRK`) @ 147b299c give bitwise the
+planes product of `_h100_bmm.contract` and lose to it at every multiple of 64 from L128 to L1408 (best form / ours, flushed L2: 1.03-1.12 up to
+L576, 1.09-1.22 above). They win only at L208, 272, 400 and 416 (0.94-0.99).
+
 #### Mol-1 widths: pair = hidden = 448 / 320, inference only (`h100_b200style.INFER_WIDTHS`, 2026-12-14)
 
 One direction, no grad (rows `mol1`, eval; L 128-2048, 2976, 3968). Same chain as D384 inference: the direct K1 (`K1Cfg<D, D>`, tile
