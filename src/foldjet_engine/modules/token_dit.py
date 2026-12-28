@@ -421,6 +421,7 @@ def _card(single: torch.Tensor) -> str:
     cap = _devcap(single.device)
     return "RTX 5090 (sm_120a build of the sm_80 path)" if cap == (12, 0) else "RTX A5000 / A6000 (sm_86 build of the sm_80 path)" if cap == (8, 6) else "A100"
 
+
 def _a100_dtype(
     single: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor | None, compute_dtype
 ) -> tuple[torch.dtype | None, str | None]:

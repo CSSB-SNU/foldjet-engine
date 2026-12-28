@@ -7,10 +7,14 @@ measurement of what the engine ships for ``sm_90a``:
               ``C7510..C7520`` wgmma serialisation / performance warnings (C7512 is the class cf's notes warn about).
               Flags are the production flags: an ``nvcc`` shim (``audit/shim/cuda_home/bin/nvcc``) appends only ``-Xptxas -v`` and keeps
               the compiler output of every invocation, so the prebuild itself (``foldjet_engine.kernels._prebuild``) is unchanged.
-  (b) ncu     one CUDA-graph replay of a *cell*, per kernel: ``l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_{ld,st}.sum`` (and the
-              wavefronts they are counted against), tensor / DRAM / L2 / SM throughput %, registers, grid. cuBLAS kernels are not profiled.
-  (c) nsys    the same replays, kernel + memcpy/memset union over all streams: idle time between consecutive busy intervals, per replay,
-              top gaps and the (previous kernel -> next kernel) pairs ranked by microseconds per replay ("where PDL / fusion pays").
+  (b) ncu     one CUDA-graph replay of a *cell*, per kernel: excess shared-memory wavefronts from the source counters (section
+              ``SourceCounters``: wavefronts beyond what the access sizes need = real bank conflicts), tensor / DRAM / L2 / SM throughput %,
+              registers, grid. The aggregate ``l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_{ld,st}`` counters are kept for reference only:
+              they also count the extra wavefronts every 128-bit access and stmatrix needs. cuBLAS kernels are not profiled.
+  (c) nsys    the same replays, kernel + memcpy/memset union over all streams, graph nodes only (an activity without a graphNodeId ran
+              eagerly before the graph, e.g. the RNG writes of the replay prologue, and the hole after it is the host's launch latency):
+              idle time between consecutive busy intervals, per replay, top gaps and the (previous kernel -> next kernel) pairs ranked by
+              microseconds per replay ("where PDL / fusion pays").
 
 Cells (``--cell``): ``pf_eval`` / ``pf_train`` = PairformerBlock (AF3 d_pair 128, hidden 128, tri-attention hidden 32, master dtype = bf16
 activations, B=1) at L512; ``dit_eval`` / ``dit_train`` = TokenDiTMiniWorld block (d_single 768, d_pair 128, n=2 blocks) at L512 with 5
@@ -71,6 +75,10 @@ NCU_METRICS = [
     "launch__shared_mem_per_block_dynamic",
     "launch__shared_mem_per_block_static",
 ]
+# source counters summed over the kernel's instructions (section SourceCounters): what the hardware did, and what the access sizes need
+WAVE = "memory_l1_wavefronts_shared"
+WAVE_EXCESS = "derived__memory_l1_wavefronts_shared_excessive"
+NCU_SOURCE = [WAVE, WAVE_EXCESS]
 # cuBLAS / cuDNN-like kernels are not profiled (nothing to change there)
 NCU_EXCLUDE = r"^(?!nvjet|cublas|cutlass|splitKreduce|sm90_xmma|sm80_xmma|void cublasLt|void cask|gemv|gemvNSP|void gemv|ampere_|cutlass_)"
 
@@ -162,6 +170,10 @@ def cmd_cell(args) -> int:
         torch.cuda.synchronize()
         time.sleep(0.05)  # and the next flush / the end of the range is separated from this replay too
     profiler.stop()
+    if args.loaded:  # the artifacts this process loaded: which build of a kernel name the profiled launches ran
+        from foldjet_engine.kernels import _nvcc
+
+        Path(args.loaded).write_text(json.dumps(sorted({k[:16] for k in _nvcc._KEY_OF.values()})))
     print("[audit] done", flush=True)
     return 0
 
@@ -172,6 +184,25 @@ _USED = re.compile(r"Used (\d+) registers(?:, used (\d+) barriers)?(?:, (\d+) by
 _STACK = re.compile(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads")
 _WARN = re.compile(r"\((C\d{4})\)\s*(.*)")
 _FPROP = re.compile(r"Function properties for (\S+)")
+_KEY = re.compile(r"-([0-9a-f]{16})(?=\.(?:tmp-|cubin|cu\b))")
+_NOT_A_BUILD_DEFINE = ("TORCH_", "__CUDA_", "NDEBUG")
+
+
+def _instance(args: str) -> str:
+    """What tells one build of a kernel name from another: the template configuration a generated ``extern "C"`` entry instantiates (its
+    ``using C = K1Cfg<...>`` lines and the template arguments of its body call: the symbol itself carries none) and the ``-D`` defines."""
+    parts = []
+    src = next((a for a in args.split() if a.endswith(".cu") and Path(a).name.startswith("generated_")), None)
+    if src is not None:
+        try:
+            text = Path(src).read_text()
+        except OSError:  # the cache it was generated in is gone: its content key still tells the builds apart
+            parts.append(Path(src).stem)
+        else:
+            parts += [re.sub(r"\s+", "", a) for a in re.findall(r"\busing\s+\w+\s*=\s*([^;]+);", text)]
+            parts += [re.sub(r"\s+", "", b) for b in re.findall(r"\{\s*([\w:]+<[^;(]*>)\s*\(", text)]
+    parts += sorted({a[2:] for a in args.split() if a.startswith("-D") and not a[2:].startswith(_NOT_A_BUILD_DEFINE)})
+    return " ".join(parts)
 
 
 def demangle(names: list[str]) -> dict[str, str]:
@@ -195,6 +226,7 @@ def parse_ptxas_log(path: Path) -> dict:
     text = path.read_text(errors="replace")
     lines = text.split("\n")
     args = next((ln[len("### ARGS: ") :] for ln in lines if ln.startswith("### ARGS: ")), "")
+    cwd = next((ln for ln in lines if ln.startswith("### CWD: ")), "")
     rc = next((ln[len("### RC: ") :] for ln in lines if ln.startswith("### RC: ")), "0")
     src = next((a for a in args.split() if re.search(r"\.(cu|cpp|cc|cuh)$", a) and not a.startswith("-")), "")
     funcs: list[dict] = []
@@ -244,7 +276,18 @@ def parse_ptxas_log(path: Path) -> dict:
         if funcs:
             funcs[-1]["warnings"].append((code, msg))
             warnings.append({"code": code, "msg": msg, "func": funcs[-1]["name"], "attach": "prev"})
-    return {"log": path.name, "args": args, "source": src, "rc": rc, "funcs": funcs, "warnings": warnings}
+    # the artifact's content key: in the output name of a cubin, in the build directory of a torch extension
+    keys = _KEY.findall(args) or _KEY.findall(cwd)
+    return {
+        "log": path.name,
+        "args": args,
+        "source": src,
+        "rc": rc,
+        "funcs": funcs,
+        "warnings": warnings,
+        "instance": _instance(args),
+        "artifact": keys[-1] if keys else "",
+    }
 
 
 def cmd_ptxas(args) -> int:
@@ -264,6 +307,8 @@ def cmd_ptxas(args) -> int:
             "log": r["log"],
             "func": dm.get(f["name"], f["name"]),
             "mangled": f["name"],
+            "instance": r["instance"],
+            "artifact": r["artifact"],
             "arch": f["arch"],
             "regs": f["regs"],
             "stack": f["stack"],
@@ -299,7 +344,7 @@ def cmd_ncu(args) -> int:
                 continue
             d = dict(zip(head, row, strict=True))
             rec = {"file": Path(path).name, "name": d.get("Kernel Name", ""), "id": d.get("ID", "")}
-            for m in NCU_METRICS:
+            for m in NCU_METRICS + NCU_SOURCE:
                 v = d.get(m)
                 if v is None:
                     continue
@@ -317,16 +362,21 @@ def cmd_ncu(args) -> int:
 
 # ================================================================================================================================== gaps
 def _gap_census(db: Path) -> dict:
+    """Idle time between the graph's own nodes, per replay. An activity with an empty graphNodeId did not run in the graph (the eager
+    prologue of a replay, e.g. ``graph_rng_scalar_write``): it is left out and listed in ``eager``, since the hole between it and the first
+    node is the latency of the host's graph launch, not something a kernel change removes."""
     con = sqlite3.connect(str(db))
     tabs = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
-    ev = []  # (start, end, name, kind)
+    ev = []  # (start, end, name, kind, in the graph)
     names = dict(con.execute("select id, value from StringIds"))
-    for s, e, n in con.execute("select start, end, coalesce(demangledName, shortName) from CUPTI_ACTIVITY_KIND_KERNEL"):
-        ev.append((s, e, names.get(n, str(n)), "kernel"))
+    for s, e, n, node in con.execute("select start, end, coalesce(demangledName, shortName), graphNodeId from CUPTI_ACTIVITY_KIND_KERNEL"):
+        ev.append((s, e, names.get(n, str(n)), "kernel", bool(node)))
     for t, kind in (("CUPTI_ACTIVITY_KIND_MEMSET", "memset"), ("CUPTI_ACTIVITY_KIND_MEMCPY", "memcpy")):
         if t in tabs:
-            for s, e in con.execute(f"select start, end from {t}"):
-                ev.append((s, e, kind, kind))
+            for s, e, node in con.execute(f"select start, end, graphNodeId from {t}"):
+                ev.append((s, e, kind, kind, bool(node)))
+    if ev and not any(x[4] for x in ev):
+        raise SystemExit(f"{db}: no activity has a graphNodeId; trace with nsys --cuda-graph-trace=node")
     ev.sort()
     # replays: separated by > 20 ms of idle (host sleep of 50 ms)
     replays, cur = [], []
@@ -340,7 +390,11 @@ def _gap_census(db: Path) -> dict:
     if cur:
         replays.append(cur)
     out = []
-    for r in replays:
+    for whole in replays:
+        r = [x for x in whole if x[4]]
+        if not r:  # the L2 flush between two replays
+            continue
+        eager = [{"name": x[2], "kind": x[3], "start_us": (x[0] - r[0][0]) / 1e3, "dur_us": (x[1] - x[0]) / 1e3} for x in whole if not x[4]]
         gaps = []
         frontier = r[0][1]
         prev = r[0]
@@ -368,6 +422,7 @@ def _gap_census(db: Path) -> dict:
                 "idle_us": sum(g["gap_us"] for g in gaps),
                 "gaps": gaps,
                 "acts": acts,
+                "eager": eager,
             }
         )
     return {"replays": out}
@@ -378,7 +433,8 @@ def cmd_gaps(args) -> int:
     Path(args.out).write_text(json.dumps(res, indent=1))
     for i, r in enumerate(res["replays"]):
         print(
-            f"[audit] replay {i}: {r['kernels']} activities, span {r['span_us']:.1f} us, busy {r['busy_us']:.1f}, idle {r['idle_us']:.1f}"
+            f"[audit] replay {i}: {r['kernels']} activities, span {r['span_us']:.1f} us, busy {r['busy_us']:.1f}, idle {r['idle_us']:.1f}, "
+            f"{len(r['eager'])} eager activities left out"
         )
     return 0
 
@@ -419,6 +475,31 @@ def _nn(n: str, w: int = 60) -> str:
     n = re.sub(r"\((?:bool|int|unsigned int|long|unsigned long|long long|signed char|char|unsigned char|short)\)", "", n)
     n = _base(n) if "(" in n or "<" in n else n
     return n if len(n) <= w else n[: w - 1] + "…"
+
+
+def _codes(f: dict) -> list[str]:
+    return [c for c in f["warnings"] if c not in ("C7517", "C7519")]
+
+
+def _ptxas_of(rec: dict, by_name: dict[str, list[dict]], loaded: set[str] | None) -> str:
+    """The ptxas cell of one profiled launch. Several builds share a kernel name (another template configuration or other defines), so the
+    launch is matched to its build: the name, then the artifacts the cell loaded, then the register count. Builds that still remain and
+    disagree are reported as ambiguous, never merged."""
+    fs = by_name.get(_base(rec["name"]), [])
+    if loaded:
+        fs = [f for f in fs if f.get("artifact") in loaded]
+    regs = rec.get("launch__registers_per_thread")
+    fs = [f for f in fs if regs is None or f["regs"] == regs] or fs
+    seen = {(",".join(_codes(f)), f["spill_st"] + f["spill_ld"]) for f in fs}
+    if not seen:
+        return "no ptxas row"
+    if len(seen) == 1:
+        codes, spill = seen.pop()
+        return codes + (f" spill{spill}B" if spill else "")
+    lo, hi = min(b for _, b in seen), max(b for _, b in seen)
+    return (
+        f"ambiguous: {len({f['instance'] for f in fs})} builds, codes {'/'.join(sorted({c or 'none' for c, _ in seen}))}, spill {lo}..{hi}B"
+    )
 
 
 def _median(v):
@@ -488,14 +569,16 @@ def cmd_report(args) -> int:
             P(f"| {src} | `{_short(name, 60)}` | {len(fs)} | {', '.join(sorted({c for f in fs for c in f['warnings'] if c in INFO}))} |")
         P("")
         sp = [f for f in ptx if f["spill_st"] or f["spill_ld"]]
-        gs = groups(sp)
-        P(f"### 1c. spilling kernels ({len(sp)} instances in {len(gs)} kernels; top 40 by worst spill bytes)\n")
-        P("| source | kernel | instances | regs | stack (B) | spill st / ld (B), worst | ser. codes |\n|---|---|---:|---:|---:|---|---|")
-        for (src, name), fs in sorted(gs.items(), key=lambda kv: -max(f["spill_st"] + f["spill_ld"] for f in kv[1]))[:40]:
-            w = max(fs, key=lambda f: f["spill_st"] + f["spill_ld"])
-            codes = sorted({c for f in fs for c in f["warnings"] if c in SER})
+        P(
+            f"### 1c. spilling kernels ({len(sp)} instances in {len(groups(sp))} kernels; one row per template / define instance, top 40 by spill bytes)\n"
+        )
+        P("| source | kernel | instance | regs | stack (B) | spill st / ld (B) | ser. codes |\n|---|---|---|---:|---:|---|---|")
+        for f in sorted(sp, key=lambda f: (-(f["spill_st"] + f["spill_ld"]), f["func"], f["instance"]))[:40]:
+            src = re.sub(r"-[0-9a-f]{16}(?=\.cu)", "", f["source"]).replace("generated_", "")
+            name = _base(f["func"]) or f["mangled"]
             P(
-                f"| {src} | `{_short(name, 60)}` | {len(fs)} | {rng(f['regs'] for f in fs)} | {w['stack']} | {w['spill_st']} / {w['spill_ld']} | {', '.join(codes)} |"
+                f"| {src} | `{_short(name, 60)}` | `{_short(f['instance'], 110) or '-'}` | {f['regs']} | {f['stack']} | {f['spill_st']} / {f['spill_ld']} | "
+                f"{', '.join(c for c in f['warnings'] if c in SER)} |"
             )
         P("")
         gh = groups([f for f in ptx if f["regs"]])
@@ -504,27 +587,30 @@ def cmd_report(args) -> int:
         for (src, name), fs in sorted(gh.items(), key=lambda kv: -max(f["regs"] for f in kv[1]))[:15]:
             P(f"| {src} | `{_short(name, 60)}` | {len(fs)} | {rng(f['regs'] for f in fs)} |")
         P("")
-    flags: dict[str, set] = defaultdict(set)
-    spills: dict[str, int] = defaultdict(int)
+    by_name: dict[str, list[dict]] = defaultdict(list)
     if pj.exists():
         for f in json.loads(pj.read_text()):
-            b = _base(f["func"])
-            flags[b].update(c for c in f["warnings"] if c not in ("C7517", "C7519"))
-            spills[b] = max(spills[b], f["spill_st"] + f["spill_ld"])
+            by_name[_base(f["func"])].append(f)
     # ---- ncu
     for cell in CELLS:
         nj = a / f"ncu_{cell}.json"
         if not nj.exists():
             continue
-        recs = json.loads(nj.read_text())
+        recs = [r for r in json.loads(nj.read_text()) if "FillFunctor<signed char>" not in r["name"]]  # the L2 flush of the cell runner
+        lj = a / f"loaded_{cell}.json"
+        loaded = set(json.loads(lj.read_text())) if lj.exists() else None
         k = "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op"
         w = "l1tex__data_pipe_lsu_wavefronts_mem_shared_op"
         tl = "gpu__time_duration.sum"
         P(f"## 2. ncu, one graph replay: `{cell}` ({len(recs)} kernels profiled; cuBLAS excluded)\n")
-        P("ncu durations are inflated (kernel replay); use them for ranking only. Bank-conflict ratio = conflicts / wavefronts.\n")
+        P(
+            "ncu durations are inflated (kernel replay); use them for ranking only. Excess = shared-memory wavefronts beyond what the access sizes need (source counters).\n"
+        )
         for r in recs:
             r["conf"] = (r.get(f"{k}_ld.sum") or 0) + (r.get(f"{k}_st.sum") or 0)
             r["wave"] = (r.get(f"{w}_ld.sum") or 0) + (r.get(f"{w}_st.sum") or 0)
+            r["excess"] = r.get(WAVE_EXCESS)  # None: a file taken without the source counters
+            r["xpct"] = "n/a" if r["excess"] is None else f"{100 * r['excess'] / max(r.get(WAVE) or 0, 1):.1f}"
             r["tens"] = max(
                 r.get("sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active") or 0,
                 r.get("sm__pipe_tensor_op_gmma_cycles_active.avg.pct_of_peak_sustained_active") or 0,
@@ -535,14 +621,25 @@ def cmd_report(args) -> int:
             r["t"] = (r.get(tl) or 0) * {"ns": 1e-3, "nsecond": 1e-3, "us": 1.0, "usecond": 1.0, "ms": 1e3, "msecond": 1e3}.get(
                 r.get("time_unit", "ns"), 1e-3
             )
-            b = _base(r["name"])
-            r["fl"] = ",".join(sorted(flags.get(b, ()))) + (f" spill{spills[b]}B" if spills.get(b) else "")
-        P("### 2a. bank conflicts (top 15 by conflict count)\n")
-        P("| kernel | us | conflicts ld | conflicts st | wavefronts | conflict % | ptxas |\n|---|---:|---:|---:|---:|---:|---|")
-        for r in sorted(recs, key=lambda r: -r["conf"])[:15]:
+            r["fl"] = _ptxas_of(r, by_name, loaded)
+        P("### 2a. bank conflicts (launches with excess wavefronts, top 15 by excess)\n")
+        if any(r["excess"] is None for r in recs):
             P(
-                f"| `{_short(r['name'], 64)}` | {r['t']:.1f} | {r.get(f'{k}_ld.sum') or 0:.0f} | {r.get(f'{k}_st.sum') or 0:.0f} | {r['wave']:.0f} | {100 * r['conf'] / max(r['wave'], 1):.1f} | {r['fl']} |"
+                "**No source counters in this capture (taken before `--section SourceCounters`): no ranking. Take it again with `ncu.sbatch`.**\n"
             )
+        else:
+            P(
+                "The last column is the aggregate counter ratio, for reference: it over-reports wide loads. A bank conflict is only time if the kernel "
+                "is not bound elsewhere (see DRAM %).\n"
+            )
+            P(
+                "| kernel | us | excess wavefronts | shared wavefronts | excess % | DRAM % | ptxas | aggregate ratio % |\n|---|---:|---:|---:|---:|---:|---|---:|"
+            )
+            for r in sorted((r for r in recs if r["excess"]), key=lambda r: -r["excess"])[:15]:
+                P(
+                    f"| `{_short(r['name'], 64)}` | {r['t']:.1f} | {r['excess']:.0f} | {r.get(WAVE) or 0:.0f} | {r['xpct']} | {r['dram']:.0f} | {r['fl']} | "
+                    f"{100 * r['conf'] / max(r['wave'], 1):.1f} |"
+                )
         P("")
         lat = [r for r in recs if r["tens"] < 25 and r["dram"] < 35 and r["l2"] < 50 and r["t"] > 3]
         P("### 2b. latency-bound candidates (tensor < 25 %, DRAM < 35 %, L2 < 50 %), top 15 by time\n")
@@ -558,11 +655,9 @@ def cmd_report(args) -> int:
             )
         P("")
         P("### 2c. all profiled kernels by time (top 25)\n")
-        P("| kernel | us | tensor % | DRAM % | L2 % | conflict % | ptxas |\n|---|---:|---:|---:|---:|---:|---|")
+        P("| kernel | us | tensor % | DRAM % | L2 % | excess % | ptxas |\n|---|---:|---:|---:|---:|---:|---|")
         for r in sorted(recs, key=lambda r: -r["t"])[:25]:
-            P(
-                f"| `{_short(r['name'], 64)}` | {r['t']:.1f} | {r['tens']:.0f} | {r['dram']:.0f} | {r['l2']:.0f} | {100 * r['conf'] / max(r['wave'], 1):.1f} | {r['fl']} |"
-            )
+            P(f"| `{_short(r['name'], 64)}` | {r['t']:.1f} | {r['tens']:.0f} | {r['dram']:.0f} | {r['l2']:.0f} | {r['xpct']} | {r['fl']} |")
         P("")
     # ---- gaps
     for cell in CELLS:
@@ -580,6 +675,12 @@ def cmd_report(args) -> int:
                 f"| {i} | {r['kernels']} | {r['span_us']:.1f} | {r['busy_us']:.1f} | {r['idle_us']:.1f} | {100 * r['idle_us'] / r['span_us']:.1f} |"
             )
         mid = sorted(res, key=lambda r: r["idle_us"])[len(res) // 2]
+        if mid.get("eager"):
+            P(
+                f"\nLeft out (no graphNodeId: run eagerly before the graph): {len(mid['eager'])} activities per replay, "
+                + ", ".join(sorted({f"`{_nn(x['name'], 50)}`" for x in mid["eager"]}))
+                + "\n"
+            )
         P("\n**Top 20 gaps (median-idle replay)**\n")
         P("| gap us | previous kernel | next kernel |\n|---:|---|---|")
         for g in sorted(mid["gaps"], key=lambda g: -g["gap_us"])[:20]:
@@ -697,10 +798,12 @@ def cmd_templates(args) -> int:
         + gpu_env
         + "CELL=$1; I=$2; N=${3:-40}\n"
         + f"OUT={a}/ncu_raw; mkdir -p $OUT\n"
-        + f"ncu --profile-from-start off --csv --page raw --graph-profiling node --kernel-name 'regex:{NCU_EXCLUDE}' "
-        + f"--launch-skip $((I*N)) --launch-count $N --metrics {','.join(NCU_METRICS)} "
-        + f"python {me} cell --cell $CELL --replays 1 > $OUT/${{CELL}}_$I.csv 2> $OUT/${{CELL}}_$I.err\n"
-        + "echo exit $?\n",
+        + f"ncu --profile-from-start off --graph-profiling node --kernel-name 'regex:{NCU_EXCLUDE}' "
+        + f"--launch-skip $((I*N)) --launch-count $N --section SourceCounters --metrics {','.join(NCU_METRICS)} -f -o $OUT/${{CELL}}_$I "
+        + f"python {me} cell --cell $CELL --replays 1 --loaded {a}/loaded_$CELL.json > $OUT/${{CELL}}_$I.err 2>&1\n"
+        + "echo exit $?\n"
+        + "# per instruction: ncu -i $OUT/CELL_SLICE.ncu-rep --page source --csv --print-source sass\n"
+        + "ncu -i $OUT/${CELL}_$I.ncu-rep --csv --page raw > $OUT/${CELL}_$I.csv\n",
         "cell.sbatch": HEADER.format(gres=GPU_GRES, logs=logs)
         + "# GPU: run one cell (warm-up, graph, replay) with the ptxas shim, so a kernel missing from the cache is JIT-built with its ptxas log. usage: sbatch -J a0-cell cell.sbatch CELL\n"
         + gpu_env
@@ -734,6 +837,7 @@ def main() -> int:
     p.add_argument("--cell", choices=sorted(CELLS), required=True)
     p.add_argument("--samples", type=int, default=None)
     p.add_argument("--replays", type=int, default=1)
+    p.add_argument("--loaded", default=None, help="write the content keys of the artifacts the cell loaded to this JSON file")
     p.set_defaults(fn=cmd_cell)
     p = sub.add_parser("ptxas", help="parse ptxas -v logs")
     p.add_argument("--dir", required=True)

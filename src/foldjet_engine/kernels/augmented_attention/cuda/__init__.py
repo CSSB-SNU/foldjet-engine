@@ -51,6 +51,9 @@ H, D = 16, 48
 # AttentionPairBias (B = 1): key splits per 64 query rows -- APB_KS warpgroups, each walking every APB_KS-th key block, merged in
 # shared memory. Measured on H100 (L768, 8 x 48): 2 splits take 1-2 us off each core (about 0.5 % of the step); the default stays 1.
 _APB_KS = {"fwd": 1, "inf": 1, "dq": 1, "dkv": 1}
+# The one-warpgroup AttentionPairBias builds keep the 32-thread producer (no setmaxnreg split): with one consumer warpgroup the split takes
+# 256 threads per CTA instead of 160. H100, d_pair 128, training step: the split is 1.6-2.5 % slower at L768 and 0.2-2 % at L512 (graph, L2 flush, 4 jobs).
+_APB_RSPLIT = "RSPLIT=0"
 
 
 @functools.lru_cache(maxsize=None)
@@ -110,6 +113,7 @@ class ApbInferenceCore:
                     f"ROW_WIDTH={width(heads, d)}",
                     "NWG=1",
                     f"APB_KS={_APB_KS['inf']}",
+                    _APB_RSPLIT,
                 ),
             )
 
@@ -139,6 +143,7 @@ def _apb_training_defs(heads: int, d: int):
         f"ROW_WIDTH={width(heads, d)}",
         "NWG=1",
         "APB_NATURAL=1",
+        _APB_RSPLIT,
         f"RSQDV={real**-0.5!r}f",
     )
 
@@ -587,7 +592,7 @@ def prebuild(target, rows):
             _, dhp = apb.GEOMETRY[(heads, d)]
             td = _apb_training_defs(heads, d)
             if "eval" in ms:
-                ext("attn_fwd", (f"DHP={dhp}", f"ROW_WIDTH={apb.width(heads, d)}", "NWG=1", f"APB_KS={_APB_KS['inf']}"))
+                ext("attn_fwd", (f"DHP={dhp}", f"ROW_WIDTH={apb.width(heads, d)}", "NWG=1", f"APB_KS={_APB_KS['inf']}", _APB_RSPLIT))
             if "train" in ms:
                 ext("attn_fwd", td)
                 ext("attn_fwd", (*td, f"APB_KS={_APB_KS['fwd']}"))
