@@ -5,6 +5,7 @@ first version, kept for the record: 540 TFLOPS, ingress-bound."""
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 
 import torch
@@ -191,6 +192,58 @@ class GemmSwigluSm90:
                 self.packed[key] = (wp, w_ab)  # keeps ``w_ab`` alive: its address cannot alias another tensor
         self.ext.gemm_swiglu(x, wp, out, self.nsm)
         return out
+
+
+@functools.lru_cache(maxsize=1)
+def ext_ab_sm90():
+    """``gemm_swiglu_ab_sm90.cu`` (sm_90a): the training expand with the SwiGLU in its epilogue, [a | b] and h written by one GEMM."""
+    from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    k = Path(_dir).parent.parent / "transition" / "cuda"
+    return load_extension(
+        name="gemm_swiglu_ab_sm90",
+        sources=[str(Path(_dir) / "gemm_swiglu_ab_sm90.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-O3",
+            "-std=c++17",
+            *gencodes("90a"),
+            "--expt-relaxed-constexpr",
+            f"-I{k / 'anthropic_v5'}",
+            f"-I{k / 'wide' / 'kernels'}",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+        ],
+        extra_cflags=["-std=c++17"],
+        verbose=False,
+    )
+
+
+#: the fewest rows that take the fused training expand (``swiglu_ab_sm90``)
+MIN_ROWS_AB_SM90 = 4096
+
+
+def supported_ab_sm90(x: torch.Tensor, w_ab: torch.Tensor) -> bool:
+    """bf16 on sm_90, M a multiple of 128 and >= MIN_ROWS_AB_SM90, K of 64, H of 128, W as the plain ``[Wa; Wb]`` rows."""
+    H = w_ab.shape[0] // 2
+    return (
+        x.shape[0] >= MIN_ROWS_AB_SM90
+        and x.is_cuda
+        and x.dtype is torch.bfloat16
+        and w_ab.dtype is torch.bfloat16
+        and torch.cuda.get_device_capability(x.device) == (9, 0)
+        and x.shape[0] % 128 == 0
+        and x.shape[1] % 64 == 0
+        and H % 128 == 0
+        and x.is_contiguous()
+        and w_ab.is_contiguous()
+        and w_ab.shape[1] == x.shape[1]
+    )
+
+
+def swiglu_ab_sm90(x: torch.Tensor, w_ab: torch.Tensor, ab: torch.Tensor, h: torch.Tensor) -> None:
+    """ab = x ``w_ab``^T ([a | b], [M, 2H]) and h = silu(a) b ([M, H]), bf16, by one GEMM."""
+    ext_ab_sm90().gemm_swiglu_ab(x, w_ab, ab, h, num_sms(x.device))
 
 
 __all__ = ["GemmSwiglu", "GemmSwigluSm90", "supported", "supported_sm90"]

@@ -33,8 +33,13 @@ def _master(seed: int = 0) -> typing.Any:
 
 
 def _run(m, A: int, L: int, places: str, default_bytes: bool = False) -> list[torch.Tensor]:
+    from foldjet_engine.kernels.integrations import token_dit_train as TT
+
     F = _F()
     old = F.PLACES, F.MIN_ROWS, F.DEFAULT_BYTES
+    # the fused expand rounds h from the fp32 accumulators, a route without hsave recomputes it from the stored [a | b]: its bits are not the
+    # byte reductions' subject (test_token_dit_train_fwd_traffic.py covers it)
+    fused, TT.FUSED_EXPAND_H100 = TT.FUSED_EXPAND_H100, False
     F.PLACES, F.MIN_ROWS = F.parse(places), 0
     F.DEFAULT_BYTES = old[2] if default_bytes else frozenset()  # default_bytes: the route as shipped (nox + hsave on by default)
     try:
@@ -55,6 +60,7 @@ def _run(m, A: int, L: int, places: str, default_bytes: bool = False) -> list[to
         ]
     finally:
         F.PLACES, F.MIN_ROWS, F.DEFAULT_BYTES = old
+        TT.FUSED_EXPAND_H100 = fused
 
 
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")

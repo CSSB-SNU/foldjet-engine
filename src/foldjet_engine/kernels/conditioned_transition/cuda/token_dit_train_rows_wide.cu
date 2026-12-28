@@ -161,7 +161,7 @@ __global__ void __launch_bounds__(NT) qknorm_k(const AT* __restrict__ QKVG, cons
   const float4 bq = qk == 2 ? V4<float>::load(BQ + col) : zero4(), bk = qk == 2 ? V4<float>::load(BK + col) : zero4();
   for (long r = (long)blockIdx.x * rpb, re = min((long)M, r + rpb); r < re; ++r) {
     const AT* row = QKVG + r * 4 * D;
-    float4 q = V4<AT>::load(row + col), k = V4<AT>::load(row + D + col);
+    float4 q = V4<AT>::load(row + col), k = (qk || KN) ? V4<AT>::load(row + D + col) : zero4();   // KN none (qk 0): the core reads k from qkvg
     if (qk == 2) {
       const float mq = block_sum<NT>(sum4(q), part) / D, mk = block_sum<NT>(sum4(k), part) / D;
       q = make_float4(q.x - mq, q.y - mq, q.z - mq, q.w - mq);
@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(NT) qknorm_k(const AT* __restrict__ QKVG, cons
       if (threadIdx.x % HT == 0) { RQK[r * 2 * NHH + h] = rq; RQK[r * 2 * NHH + NHH + h] = rk; }
     }
     V4<AT>::store(QN + r * D + col, make_float4(q.x * qs, q.y * qs, q.z * qs, q.w * qs));   // qs: the core's q scale (sm_90)
-    V4<AT>::store(KN + r * D + col, k);
+    if (KN) V4<AT>::store(KN + r * D + col, k);
     if (VC) V4<AT>::store(VC + r * D + col, V4<AT>::load(row + 2 * D + col));   // none: the core reads v from qkvg
   }
 }
@@ -879,13 +879,14 @@ void adaln_a(at::Tensor x, at::Tensor G, at::Tensor bs, at::Tensor xa, at::Tenso
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// vc none: v is not copied (the core reads it as a column view of qkvg); qs: the q scale (1 on B200, the sm_90 cores' log2 e / sqrt(hd))
-void qknorm(at::Tensor qkvg, at::Tensor wq, at::Tensor wk, at::Tensor qn, at::Tensor kn, c10::optional<at::Tensor> vc, at::Tensor rqk,
+// vc none: v is not copied (the core reads it as a column view of qkvg); kn none (qk 0): nor is k; qs: the q scale (1 on B200, the sm_90 cores' log2 e / sqrt(hd))
+void qknorm(at::Tensor qkvg, at::Tensor wq, at::Tensor wk, at::Tensor qn, c10::optional<at::Tensor> kn, c10::optional<at::Tensor> vc, at::Tensor rqk,
             double eq, double ek, int64_t qk, double qs, c10::optional<at::Tensor> bq, c10::optional<at::Tensor> bk) {
   // qk: 0 / 1 (the per-head RMSNorm) / 2 (the flat LayerNorm: wq / wk / bq / bk fp32 [D])
   const int64_t M = qkvg.size(0);
   TORCH_CHECK(qkvg.is_contiguous() && qkvg.size(1) == 4 * D, "qknorm: qkvg [M, 3072]");
-  actc(qn, qkvg, "qn"); actc(kn, qkvg, "kn");
+  actc(qn, qkvg, "qn");
+  if (kn) actc(*kn, qkvg, "kn"); else TORCH_CHECK(qk == 0, "qknorm: kn is optional without a k norm only");
   if (vc) actc(*vc, qkvg, "vc");
   if (qk == 2) {
     TORCH_CHECK(bq && bk && wq.numel() == D && wk.numel() == D && bq->numel() == D && bk->numel() == D, "qknorm: flat LN affine [D]");
@@ -894,7 +895,7 @@ void qknorm(at::Tensor qkvg, at::Tensor wq, at::Tensor wk, at::Tensor qn, at::Te
   const at::cuda::CUDAGuard g(qkvg.device());
   TDT_DISPATCH(qkvg.scalar_type(), AT, [&] {
     const RowGrid rg = row_grid<AT>(qknorm_k<AT>, NT, M);
-    qknorm_k<AT><<<rg.grid, NT, 0, S()>>>(CP<AT>(qkvg), CP<float>(wq), CP<float>(wk), P<AT>(qn), P<AT>(kn), OP<AT>(vc), P<float>(rqk),
+    qknorm_k<AT><<<rg.grid, NT, 0, S()>>>(CP<AT>(qkvg), CP<float>(wq), CP<float>(wk), P<AT>(qn), OP<AT>(kn), OP<AT>(vc), P<float>(rqk),
                                           (int)M, rg.rpb, (float)eq, (float)ek, (int)qk, (float)qs,
                                           qk == 2 ? CP<float>(*bq) : nullptr, qk == 2 ? CP<float>(*bk) : nullptr);
   });

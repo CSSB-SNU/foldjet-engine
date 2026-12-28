@@ -1469,7 +1469,7 @@ def prebuild(target, rows):
     from foldjet_engine.kernels._prebuild import _kv
 
     from . import gemm_tf32, train
-    from .gemm_swiglu import GemmSwigluSm90
+    from .gemm_swiglu import GemmSwigluSm90, ext_ab_sm90
 
     needed = set().union(*(r["kernels"] for r in rows)) if rows else set()
 
@@ -1487,7 +1487,7 @@ def prebuild(target, rows):
         for r in rows
     ):
         yield _wide_ext
-    if holds("cond_transition_gemm_swiglu"):
+    if holds("cond_transition_gemm_swiglu_sm90", "cond_transition_gemm_swiglu_up_sm90"):
         yield functools.partial(GemmSwigluSm90, 0)
         yield functools.partial(
             GemmSwigluSm90, 0, True
@@ -1495,6 +1495,8 @@ def prebuild(target, rows):
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
         yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
+    if holds("cond_transition_gemm_swiglu_ab"):  # the training expand with the SwiGLU epilogue (gemm_swiglu_ab_sm90.cu)
+        yield ext_ab_sm90
     if holds("cond_transition_gemm_lt_nomemset"):  # [cfp-b6] memset-free cuBLASLt algorithms (lt_nomemset.py, inline extension)
         from .lt_nomemset import ext as _lt_ext
 
