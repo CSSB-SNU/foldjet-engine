@@ -298,6 +298,7 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
           }
         }
       }
+      def_acc(dp, n);
       wgmma_fence();
 #pragma unroll
       for (int ks = 0; ks < DH / 16; ++ks) mma_s_rs(sc, qr[ks], dK0 + ((sn * ST_BYTES + ks * 32) >> 4), 1);

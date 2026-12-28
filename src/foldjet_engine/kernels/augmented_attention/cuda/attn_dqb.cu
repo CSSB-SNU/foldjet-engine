@@ -223,7 +223,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
 #if QKB
   QkbRows<DH> qx;
   static_assert(DH <= 48, "64-wide heads: no registers left for the epilogue (4 to 8 bytes spill), the caller keeps qknorm_bwd for dQ");
-  qkb_load_x<DH, DM>(qx, 0, (size_t)a * L + m0, head, warp, lane, qrow(lane >> 2), qkb);
+  if (DH == 48) qkb_load_x<DH, DM>(qx, 0, (size_t)a * L + m0, head, warp, lane, qrow(lane >> 2), qkb);   // (32-wide heads: held through the loop they spill 20 bytes)
 #endif
   float lse[2], dd[2];
 #pragma unroll
@@ -295,6 +295,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
       }
     release_bias(bc);
     mbar_wait(&full[wg * STK + s], (it / STK) & 1);
+    def_acc(dp, n);
     wgmma_fence();
 #pragma unroll
     for (int ks = 0; ks < DH / 16; ++ks) mma_s_rs(sc, qr[ks], dK0 + ((s * SLOT + ks * 32) >> 4), 1);
@@ -352,6 +353,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) fence_reg(acc[i]);
 #if QKB
+  if (DH != 48) qkb_load_x<DH, DM>(qx, 0, (size_t)a * L + m0, head, warp, lane, qrow(lane >> 2), qkb);
   qkb_load_rr<DH, DM>(qx.rr, 0, (size_t)a * L + m0, head, warp, qrow(lane >> 2), qkb);   // (held through the loop they spill 4 bytes)
   qkb_store<DH, DM>(acc, qx, RSQD, 0, (size_t)a * L + m0, head, warp, lane, qrow(lane >> 2), qkb);   // dQ -> the QK-norm backward -> dqkvg
 #else

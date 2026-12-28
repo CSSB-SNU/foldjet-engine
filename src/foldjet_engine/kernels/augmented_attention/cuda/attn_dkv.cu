@@ -461,6 +461,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         }
       }
     }
+    def_acc(dp, n);
     wgmma_fence();
 #pragma unroll
     for (int ks = 0; ks < DH / 16; ++ks) {

@@ -16,6 +16,15 @@
 #define QKB 0
 #endif
 
+// Defines the accumulators of a product right before it, from a value that changes with the tile (the first wgmma overwrites them): ptxas 12.9
+// can give two undefined arrays the same registers and drop a product, and an undefined one stays live around the whole loop (see initF,
+// sm90_atom/bwd90t.cuh).
+template <int K>
+__device__ __forceinline__ void def_acc(float (&a)[K], int v) {
+#pragma unroll
+  for (int i = 0; i < K; ++i) asm volatile("mov.b32 %0, %1;" : "=f"(a[i]) : "r"(v));
+}
+
 #if QKB
 #include <cuda_bf16.h>
 struct QkbArgs {
