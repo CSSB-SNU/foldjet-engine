@@ -19,7 +19,7 @@
     "b7": {
       "clusters": 16,
       "consumers": 8,
-      "rings": 8
+      "rings": 12
     }
   },
   "768": {
@@ -42,7 +42,7 @@
     "b7": {
       "clusters": 16,
       "consumers": 8,
-      "rings": 8
+      "rings": 12
     }
   }
 }

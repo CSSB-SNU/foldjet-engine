@@ -61,7 +61,8 @@ def prebuild(target, _rows):
     from foldjet_engine.kernels.outer_product_mean.cuda import sm80 as _opm80
 
     if any(
-        r["dtype"] != "float32" and "groups" not in _kv(r["options"])
+        r["dtype"] != "float32"
+        and "groups" not in _kv(r["options"])
         and _opm80.extra(int(_kv(r["dims"])["d_msa"]), int(_kv(r["dims"])["d_hidden"]), int(_kv(r["dims"])["d_pair"]))
         for r in family_rows("outer_product_mean")
     ):
@@ -78,6 +79,8 @@ def prebuild(target, _rows):
         # projection biases
         wide = (cm, cz) != base or o.get("normalize_before_proj", "True") == "False" or o.get("projection_bias") == "True"
         training = r["mode"] == "train"
+        if training:  # _forward_train / _backward_train: one build per width
+            add(native=True, tma=False, cm=cm, cz=cz)
         if not training and (cm, cz) == base:  # inference past depth 4096 (beyond the rows' depths): the product route's epilogue build
             add(native=True, tma=False, cm=cm, cz=cz, fused=False)
         # the opt-in FP8 routes (docs/fp8.md, opm_fp8: inference; docs/fp8_training.md, opm_fp8_train: training at the widths of
@@ -85,37 +88,29 @@ def prebuild(target, _rows):
         if r["dtype"] != "float32":
             add(native=True, tma=False, cm=cm, cz=cz, fp8=True)
             opm_f8 = True
+        if training:
+            continue
         for s in r["depths"]:
             for n in r["lengths"]:
-                path = opm_train._h100_path(s, n, training=training)
+                path = opm_train._h100_path(s, n, training=False)
                 if wide or path == "legacy":  # _OpmMath.forward -> _forward_wide (the legacy path runs the CUDA prologue)
-                    add(native=True, tma=False, cm=cm, cz=cz, fused=opm_train._fused_enabled(s, n, training=training, cm=cm, cz=cz))
+                    add(native=True, tma=False, cm=cm, cz=cz, fused=opm_train._fused_enabled(s, n, training=False, cm=cm, cz=cz))
                 else:
-                    fused = opm_train._fused_enabled(s, n, training=training)
+                    fused = opm_train._fused_enabled(s, n, training=False)
                     add(
                         native=True,
                         tma=path == "tma",
                         fused=fused,
-                        epi_tma=not fused and opm_train._epilogue_tma_enabled(s, n, training=training),
-                        epi_half=not fused and opm_train._epilogue_half_enabled(s, n, training=training),
+                        epi_tma=not fused and opm_train._epilogue_tma_enabled(s, n, training=False),
+                        epi_half=not fused and opm_train._epilogue_half_enabled(s, n, training=False),
                     )
-                if training:  # _OpmMath.backward
-                    if wide:
-                        add(native=True, tma=False, cm=cm, cz=cz)
-                    else:
-                        add(
-                            native=path != "legacy",
-                            tma=path == "tma",
-                            epi_tma=opm_train._epilogue_tma_enabled(s, n, training=True),
-                            epi_half=opm_train._epilogue_half_enabled(s, n, training=True),
-                        )
     for kw in opm.values():
         yield functools.partial(ext, **kw)
-    if any(r["mode"] == "eval" for r in family_rows("outer_product_mean")):  # the product route's pair-count GEMM (opm_train._count_table)
+    if family_rows("outer_product_mean"):  # the product route's pair-count GEMM (opm_train._count_table)
         from foldjet_engine.kernels.conditioned_transition.cuda import train as _ct_train
 
         yield _ct_train.owned_gemm_ext
-        yield opm_train._lt_ext  # the product route's cuBLASLt heuristic-index product (opm_train._LT_ALGO)
+        yield opm_train._lt_ext  # the grouped product through cuBLASLt (opm_train._LT_CFG, _LT_ALGO)
     if opm_f8:  # the opt-in FP8 route (docs/fp8.md): the cuBLASLt e4m3 product (opm_fp8.product)
         from foldjet_engine.kernels.integrations import opm_fp8
 

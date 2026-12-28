@@ -199,7 +199,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   const int tid = threadIdx.x;
   // role split, warp-uniform by construction (shfl): ptxas budgets the registers of each side by its setmaxnreg value only if the
   // producer branch ends the path (dec .. return) and the consumer path starts at the inc
-  const bool is_prod = __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW;
+  const bool is_prod = RSPLIT ? __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW : tid >= 128 * NCW;
   const int samp = blockIdx.x % A, cid = blockIdx.x / A;
   const int k_tile = cid % nt, head = cid / nt;
   const int k0 = k_tile * 64 * NWG, qcol = head * DH;

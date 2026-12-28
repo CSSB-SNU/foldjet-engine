@@ -226,6 +226,10 @@ def _tf32_wab(wab, ht=128):
     )[0]
 
 
+#: H100 bf16: the pair pass of a capture that does not hoist the bias runs on a side stream (0: in program order), its pair loads marked L2
+#: evict_first (``PAIR_ONCE``)
+PAIR_FORK = 1
+PAIR_ONCE = 1
 #: The hoisted pair bias of a 256 / 512-wide pair on the AttentionPairBias kernel (``make_bias``); False: LN rows + cuBLAS (the tests' and
 #: the benchmarks' A / B switch)
 WIDE_APB = True
@@ -341,6 +345,9 @@ _COND_STREAMS: dict = {}
 #: kernel loads before its wait and where it triggers its dependents: ``kernels/_pdl.cuh``. ``FOLDJET_ENGINE_H100_PDL=0``: every launch
 #: ordinary (the same bits). Read at call time from this name (a test / the benchmark flips it).
 _PDL = _pdl.enabled()
+#: H100 bf16, default options: the weight pack writes the folded conditioning's operands in its one launch (``token_pack_fold``). False:
+#: ``token_pack_vector``, then ``_cond_fold_pack``.
+_FOLD_PACK = True
 
 
 def _cond_gemm(c, wc, fkey, made=False):
@@ -618,9 +625,22 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     asynchronous = _CANDIDATE_INFER_ASYNC if plain and not b200 else 0
     # B200 bf16, default options, the folded conditioning (``fold`` below): the one-launch pack (``_b200_pack``)
     b200_pack = b200 and plain and not fp32 and cond.dtype is torch.bfloat16 and DC <= D
+    # H100, the default options: the pack writes the folded conditioning's operands too (one kernel for the pack, a cat, a row sum and three
+    # casts, which a capture outside ``static_weights()`` re-ran at every replay)
+    fold_pack = (
+        _FOLD_PACK
+        and plain
+        and not b200
+        and not asynchronous
+        and not fp32
+        and cond.dtype is torch.bfloat16
+        and DC <= D
+        and not _wide_leaves(weights)
+    )
     made_now: list = []
     key = (
         b200_pack,
+        fold_pack,
         asynchronous,
         qk,
         heads,
@@ -649,6 +669,9 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         if b200_pack:
             packed_b, vpack_b = _b200_pack(base, int(heads), bool(pack_qk), float(qs))
             return packed_b, (weights, vpack_b), None, None, None
+        if fold_pack:
+            out = _ext().token_pack_fold(base, int(heads), bool(pack_qk), float(qs))
+            return out[:13], (weights, {"fold": tuple(out[13:])}), None, None, None
         if not asynchronous:
             return (
                 (
@@ -747,6 +770,13 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # B trunk_seeds of one input share the key mask (the caller passes it expanded over B, stride 0): its first row serves them all
     mask = None if mask is None else mask.reshape(-1, L)[0]
 
+    # H100 bf16: a capture that does not hoist the bias (no ``static_inputs()``: every replay remakes it) launches its pair pass beside the
+    # conditioning GEMM and the single chain (joined before the core); a hoisted or eager one runs no fork.
+    # Only under this call's own lookup (``joined``): ``make_bias`` also runs later, from ``refresh_static_inputs`` (which may be captured in
+    # a graph of its own), where nothing would join the stream.
+    pside: list = []
+    joined = [False]
+
     # The augmented-attention module fills fully masked rows with a finite
     # negative value, so its reference softmax is uniform on that edge.
     # AttentionPairBias has a separate zero-probability reference contract.
@@ -825,7 +855,25 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             fast = dp == 128 or (heads in apb.PAIR_WIDTHS.get(dp, ()) and (b200 or (WIDE_APB and L % 16 == 0)))
             one = (lambda z: apb.pair_bias(z, wf, mask, L, 1e-5, -1e30)) if fast else (lambda z: _pair_bias_wide(z, wf, mask, L))
             if B == 1:
-                bias = one(pair.view(L * L, dp))
+                lazy = (
+                    PAIR_FORK
+                    and joined[0]
+                    and fast
+                    and extra is None
+                    and _capability(single.device) == (9, 0)
+                    and not _capture._STATIC_INPUTS[0]
+                )
+                if lazy and torch.cuda.is_current_stream_capturing():
+                    from ...integrations.attention_pair_bias_b200 import _once90, _PairSide
+
+                    bias = single.new_empty((heads, L, L))
+                    once = bool(PAIR_ONCE) and _once90(2 * bias.numel(), L, False)
+                    pside.append(_PairSide(single.device, True))
+                    pside[0].fork()
+                    with pside[0].on():
+                        apb.pair_bias(pair.view(L * L, dp), wf, mask, L, 1e-5, -1e30, out=bias, once=once)
+                else:
+                    bias = one(pair.view(L * L, dp))
             else:
                 # one bias per trunk_seed (its own pair), laid out [H, B, L, L] for the grouped attention (NBG = B); built once per
                 # trajectory
@@ -852,6 +900,13 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # per-input cache (``static_inputs()``: a replay re-runs no producing kernel, as the harness and a sampler declare);
     # a capture without it records the build once and every replay rebuilds it from the pair as it is then.
     def bias_lookup():
+        joined[0] = True
+        try:
+            return bias_entry()
+        finally:
+            joined[0] = False
+
+    def bias_entry():
         return _capture.lookup_inputs(
             _PAIR_BIAS,
             (
@@ -916,7 +971,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         torch.cuda.current_stream(single.device).wait_event(cond_ready)
     # the AdaLN tables: the sigmoid form reads LN(c) (its cond-LN weight folded into w1), the identity form the raw c (its + 1 in b1)
     if fold and vpack is not None and "fold" in vpack:
-        wc, r1, b1f, b2f = vpack["fold"]  # made by the one-launch pack (``_b200_pack``)
+        wc, r1, b1f, b2f = vpack["fold"]  # made by the one-launch pack (``_b200_pack``, ``token_pack_fold``)
         fkey, made = key, bool(made_now)
         G, cond_join = _cond_gemm(c, wc, fkey, made)
         stats = single.new_empty((P, 2), dtype=torch.float32)
@@ -1190,6 +1245,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # the core skips the key tiles past the last attended key of a padded mask, reading the mask itself (``kernels._key_len``; the same
     # bits)
     _side.join(single.device, sfork)  # the bias (and v^T) are in
+    for s in pside:
+        s.join()
     _side.join(single.device, svt)
     kmask = kernel_mask(mask, L)
     if fp32:
@@ -1450,7 +1507,7 @@ def prebuild(target, rows):
     from foldjet_engine.kernels._prebuild import _kv
 
     from . import gemm_tf32, train
-    from .gemm_swiglu import GemmSwigluSm90
+    from .gemm_swiglu import GemmSwigluSm90, ext_ab_sm90
 
     needed = set().union(*(r["kernels"] for r in rows)) if rows else set()
 
@@ -1468,7 +1525,7 @@ def prebuild(target, rows):
         for r in rows
     ):
         yield _wide_ext
-    if holds("cond_transition_gemm_swiglu"):
+    if holds("cond_transition_gemm_swiglu_sm90", "cond_transition_gemm_swiglu_up_sm90"):
         yield functools.partial(GemmSwigluSm90, 0)
         yield functools.partial(
             GemmSwigluSm90, 0, True
@@ -1476,6 +1533,8 @@ def prebuild(target, rows):
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
         yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
+    if holds("cond_transition_gemm_swiglu_ab"):  # the training expand with the SwiGLU epilogue (gemm_swiglu_ab_sm90.cu)
+        yield ext_ab_sm90
     if holds("cond_transition_gemm_lt_nomemset"):  # [cfp-b6] memset-free cuBLASLt algorithms (lt_nomemset.py, inline extension)
         from .lt_nomemset import ext as _lt_ext
 

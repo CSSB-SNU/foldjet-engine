@@ -58,6 +58,7 @@ Names from `requirements_kernel.csv`; the `cond_transition_*` rows belong to the
 | `cond_transition_token_resgate_out_rows_sm90` | forward_infer | the last residual, written in the output dtype |
 | `cond_transition_token_layernorm_rows_sm90` | forward_infer | pair LayerNorm rows (no affine; optional key permutation) |
 | `cond_transition_gemm_swiglu_sm90` | forward_infer | `gemm_swiglu_sm90.cu`: expand GEMM with SwiGLU in the epilogue, `[a \| b]` never stored |
+| `cond_transition_gemm_swiglu_ab_sm90` | forward_train | `gemm_swiglu_ab_sm90.cu`: the training expand from 4096 rows, SwiGLU in the epilogue, `[a \| b]` and h stored |
 | `augmented_attention_apb_pair_bias_fwd_sm90` | forward | bf16 pair bias: LN(pair) . Wf on mma.sync, head-major, masked keys -inf (shared with AttentionPairBias); the inference hoist at 128 / 256 / 512 channels (16 heads) and the bf16 training forward (a wide pair also writes its row statistics and the unmasked fp32 bias for the backward: `pair_bias_fwd_train`) |
 | `augmented_attention_apb_pair_bias_bwd_sm90`, `augmented_attention_apb_pair_bias_bwd_wide_sm90` | backward | the bf16 training backward of that bias: dpair and the per-block dWf partial rows in one pass over the pair (TMA tiles of 128 keys, dx^ and dWf on mma, the row statistics of the 128-wide pair recomputed on the tensor cores; the wide pair takes (mean, rstd) and the unmasked bias from the forward and runs one launch per 128-channel chunk) |
 | `bias_only_dit_f32_pair_bias_tc` | forward | fp32 pair bias at d_pair 128 (`pair_bias_tok`): LN + projection + key permutation + mask in one pass |
@@ -76,6 +77,8 @@ No autograd, one opaque op per block call (`token_dit_h100_infer`), autocast off
 
 1. **Weight pack**, cached per (pointer, version) of every weight and scoped to the CUDA-graph capture (`kernels/_capture`): a capture
    records the pack once; each replay re-packs the weights as they are then.
+   bf16 with the default options: `token_pack_fold`, one launch that also writes the folded conditioning GEMM's operands (`[W1; W2]` as one
+   buffer, the row sums of W1, b1 / b2 in fp32); see the 2026-12-28 section.
 2. **Pair bias**, hoisted: `bias [H, L, L]` in log2 units, masked keys -1e30, built once per (pair, mask, Wf) and cached through
    `_capture.lookup_inputs` (the pair is held by a weak storage reference, so a freed pair evicts its entry). bf16: the APB pair kernel
    at d_pair 128, 256 and 512 (one pass over the pair, `cuda:h100_sm90` 5 -- 256 / 512 were CUDA LayerNorm rows + cuBLAS GEMMs, 2.2-3x
@@ -125,6 +128,11 @@ kernels for odd multiples of 64 in training.
 - Forward: cond LN + two GEMMs (every in-block LayerNorm of cond shares its statistics, so its weight folds into the projection) ->
   `adaln_a` -> q\|k\|v\|g GEMM -> QK-norm rows -> pair bias -> core (writes `og = sigmoid(g) o`; O is not kept) -> out GEMM ->
   `res_adaln_b` -> expand GEMM + `swiglu_rows` (`a | b` saved) -> squeeze GEMM -> `res_c`.
+- Forward HBM traffic (bf16, `_kv_views`, `FUSED_EXPAND_H100`; u = one `[A L, d_single]` bf16 operand, 37.7 MB at L 512 A 48): `attn_fwd_og` and
+  `attn_dqb` read v (and k, without a q / k norm) as a column view of the q\|k\|v\|g output, so `qknorm` writes no copy (2 u less, 4 u
+  without a norm; bits unchanged). From 4096 rows (`gemm_swiglu.MIN_ROWS_AB_SM90`; not the up gate) the expand GEMM and `swiglu_rows` are one
+  kernel, `gemm_swiglu_ab_sm90.cu`, that writes `[a | b]` and h (the 4 u read of `[a | b]` is gone; `[a | b]` has cuBLAS' bits, h is rounded once
+  from the fp32 accumulators). Tiles of 128 rows x 64 hidden units, units fastest, so one x row block is read from HBM once.
 - Pair bias: bf16 (`cuda:h100_sm90` 5, pair bf16, `_pair_apb`: 128 channels at 8 / 12 / 16 / 24 heads, 256 / 512 at 16) runs the APB
   kernels one pass over the pair each way (`apb.pair_bias`, wide: `saved=True`; `apb.pair_bias_bwd` / `_bwd_wide`; `extra` is added to
   the bf16 bias afterwards, `bias.add_(extra, alpha=log2 e)`); no LN(pair) is saved, a wide pair saves its row statistics and the
@@ -262,7 +270,7 @@ measurer; H100 80GB HBM3, CUDA graph, ms per block, 16 x 48): inference bf16 A =
 PyTorch compiled 0.282 / 0.666; training bf16 A = 48 3.32 / 7.66 against 5.63 / 16.97; training fp32 7.25 / 16.41 against 9.12 / 24.10.
 Rejected there: an FA2-layout mma.sync TF32 core (re-read K / V per 64-row CTA), a one-pass warp-per-row pair-bias kernel for
 training (latency-bound shuffles), per-warpgroup dbias reduces (3x the L2 reduce traffic), a SwiGLU GEMM that also stores `[a | b]`
-for training (the epilogue serialises).
+for training on 128-unit tiles (the epilogue serialises; the 64-unit one, `gemm_swiglu_ab_sm90.cu`, wins from 4096 rows).
 
 ## Native 64-row tiles, fp32 inference (len64 round 3)
 
@@ -286,6 +294,9 @@ a native-64 route (`FOLDJET_ENGINE_TOKEN_NATIVE64`, default 1; 0 = the 128-row r
   ncu (S=5, L384 / 640 / 768; S=1, L768 / 1024; durations inflated, structure reliable): both the 128-row core and the native-64 kernel are latency / memory bound, not occupancy bound -- SM throughput 12-26 %, memory throughput 34-74 %, 0.3-0.46 eligible warps per scheduler, 12-19 cycles per issued instruction, 93 registers, 2 (128-row) / 4 (native, BLKSM 4) CTAs per SM resident; at 1 sample the grid is 96-256 CTAs (0.1-0.5 wave) and achieved occupancy 12-16 %. No single stall explains the L384 (+7 %) / 640 / 896 differences. Two-warpgroup CTA (NWG=2: 128 query rows from two native 64-row warpgroups sharing K / V) 5 samples: L512 49.7 vs 53.9 / 56.1 us, L896 129 vs 140 / 134, but L384 39.8, L640 83, L768 101 (worse); at 1 sample L128-384 and L768 close to the 128-row core, L512 17.4 vs 16.6 us. Not adopted. The SwiGLU m64 L2 prefetch of the CTA's next tile (cp.async.bulk.prefetch.tensor.L2, A + both B boxes per k-block) was measured 1.3-1.9x SLOWER (L256 35.7 vs 23.0 us, L512 77.6 vs 43.9; bit-identical) and removed.
 - **H100 side stream** (the B200 fork schedule, fp32): pair bias + gate GEMM beside the chain, v^T beside the q|k|g GEMM; off at d_pair >= 256, L 256
   (costs 8-16 % there). `FOLDJET_ENGINE_TOKEN_H100_STREAMS=0` disables it.
+- **H100 side stream, bf16**: only the pair pass, and only where a step runs it: inference in a capture without `static_inputs()` (`PAIR_FORK`; a hoisted bias
+  forks nothing), one-sample training forward and backward (`token_dit_train.PAIR_FORK`, `_pair_grid`; at 48 samples both passes are 2 % of the step). See
+  `attention_pair_bias.md`, "Side stream".
 - **Where the L320 / 448 / 576 cliffs sit** (Protenix fp32, d_pair 128, 5 samples; cliff 1.080 / 1.061 / 1.088 after the attention route): the cliffs are at the odd multiples of 64 up to L 576 and are gone from L 704 (1.008), i.e. they shrink with the share of a half 128-row tile in the cuBLAS GEMMs (M = 5 L = 1600, 2240, 2880: 12.5 / 17.5 / 22.5 row tiles). `pair_bias_tc_k` alone (ncu, isolated) is smooth in L (61.7 / 75.6 / 89.2 us at L 512 / 576 / 640, 71-78 % of DRAM peak, 127 registers, 2 CTAs per SM); in the graph it overlaps its side-stream GEMM poorly at L 576 (110.8 us, the 128x128 GEMM beside it 40.2 us against 20.5 us at L 512), but `FOLDJET_ENGINE_TOKEN_H100_STREAMS=0` changes the module time by < 1 % at L 576 (0.4375 vs 0.4392 ms) and the cliff from 1.088 to 1.076: the fork is not the cause. The remaining share is the cuBLAS GEMM pick at the half-tile M (first GEMM 31 us, squeeze 32 us at M 2880), owned by the GEMM agent.
 - **Half-tile GEMM hypothesis tested (the cliff is not one GEMM):** M = 5 L cuBLAS fp32 GEMMs, K 768, us, S=5, cuBLAS vs best native-64 `gemm_tf32_m64` tile (nt 128 / 192 / 256): qkv+bias N 2304: L320 24.1 / 27.3, L448 31.6 / 38.6, L576 39.5 / 48.9; qkvg N 3072: L320 34.3 / 35.8, L576 46.9 / 62.1; out-projection N 768: L320 14.2 / 10.1, L384 15.7 / 10.4, L448 14.1 / 13.3, L576 19.7 / 19.1 (cuBLAS scales almost linearly in M across the half-tile lengths: qkv 33.3 / 39.5 / 41.3 us at L 512 / 576 / 640). Only the out-projection at L 320-384 gains from 64-row tiles (4-5 us of 252, below 2 % of the module; it needs a TF32-rounded attention output, not adopted). Per-kernel excess of L 576 over the mean of L 512 and 640 (fork off, us): first GEMM +2.9, side GEMMs +1 / +2, attention +3.1, out-projection +1.6, SwiGLU +3.7, squeeze +4.0, pair bias 0: the cliff is a 5-10 % excess spread over every kernel, not a single culprit. MiniWorldBiasOnly (other kernels, same cliff 1.081 / 1.099 at L 320 / 576) shows the same pattern, and its new / old ratio over three same-process repetitions is 0.998-1.004 at every length: the 1.034 at L 256 / 384 was measurement noise (one repetition).
 - **Common cause of the spread excess (measured):** (a) the SM clock stays at 1980 MHz with no throttle reason during the L 512 / 576 / 640 replays (nvidia-smi 200 ms samples, 26-27 active samples each; board power 537 / 490 / 536 W): not a clock or power effect. (b) Graph gaps (fork off): span minus sum of kernel durations 13.4 / 29.2 / 28.7 us at L 512 / 576 / 640 (15 / 20 / 20 nodes; the five extra nodes at L >= 576 are 0.8 us cuBLAS workspace memsets): about 8 us of excess at L 576 over the mean of its neighbours, below 2 % of the module. (c) The kernels' own times are not linear in L in isolation either: the cuBLAS out-projection (K 768, N 768) takes 14.2 / 19.7 / 20.3 us at M = 5 L = 2560 / 2880 / 3200, i.e. 576 costs the same as 640 -- the tile-count staircase: 128-row tiles give 20 / 23 / 25 tile rows, 120 / 138 / 150 CTAs of 128 x 128 on 132 SMs, so one wave at L 512 and two at 576 and 640 (the persistent SwiGLU has the same staircase: HT 96 at M 2880 is 360 tiles = 2.73 waves, three rounds). `pair_bias_tc_k` (rows of 16, persistent over R = L^2) is linear in L in isolation and in the graph (63.5 / 73.1 / 87.9 us). So the 5-10 % per-kernel excess at L 576 is wave / tile quantization at M = 5 L = 2880 (22.5 tiles of 128, 45 of 64), present in every GEMM-shaped kernel, and the lever is a work decomposition that fills the SMs for every M (stream-K / split-K for the projections: the GEMM agent's `gemm_tf32_sk` for the squeeze), not a clock, a graph or an allocator effect. BiasOnly shows the same cliffs because it runs the same cuBLAS projections.
@@ -310,3 +321,15 @@ Still above 1.05: fp32 at L 320 (Protenix 1.070, MiniWorld 1.062, RoseTTAFold3 a
 Schedules measured there and not adopted: v^T on the chain at L 320 (1.001), v^T on its own stream, v^T ahead of the q / k row passes (Boltz-2 576 1.08 -> 1.06
 but L 512 +2-3 %), the pair pass issued first, the pair pass issued after the q / k rows (Boltz-2 576 1.07), the pair pass at one CTA per SM (L 512 +5-7 %,
 L 640 +3 %).
+
+## One-launch weight pack, and what was not adopted (bf16 inference, 2026-12-28)
+
+- **`token_pack_fold`** (TokenDiTProtenix, TokenDiTMiniWorld): a capture outside `static_weights()` replayed the pack, a cat of W1 and W2, a row sum of W1
+  and two casts for every block. The pack kernel now writes all of it: 17-21 us less per replay at every length measured (L 128..1024, S 5), i.e.
+  17-18 % of the cell at L 128 and 4-5 % at L 1024. Under `static_weights()` the pack is not replayed, so there is nothing to gain there. The rest of the
+  pack (about 50 MB moved in about 20 us) is DRAM-bound: longer unrolled rows changed nothing.
+- **Squeeze GEMM with the last residual in its epilogue** (128 x 128, 192 x 96 and persistent 192 tiles): bit-identical, slower in every cell tried
+  (L 512 +1.5 % at best, L 128 +6 % at best), also with all epilogue loads issued before the last wgmma wait. The epilogue reads the residual, the
+  attention output and two fp32 gate rows, and that latency costs more than the separate 7 us row pass.
+- **Row passes that group the samples of a shared conditioning**: slower (resgate_adaln 14.8 against 9.5 us at L 512).
+- **A native conditioning GEMM** (bf16 in, fp32 out): the bits of cuBLAS, not faster beyond +-0.3 us, slower from 768 rows on.

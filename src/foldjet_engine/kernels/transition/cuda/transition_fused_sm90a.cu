@@ -409,6 +409,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){
 #include <mutex>
 #include <stdexcept>
 
+#ifndef FWD_SAVE
+#define FWD_SAVE 1
+#endif
 // ---- the launchers, from the two kernel translation units ----------------------------------
 int transition_fused_fwd_ctas();
 #ifndef SUBCH
@@ -420,7 +423,11 @@ bool transition_fused_fwd_saves_xn();
 void transition_fused_fwd_launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
                                  const CUtensorMap&, const CUtensorMap&, const float*, const float*,
                                  __nv_bfloat16*, __nv_bfloat16*, float*, float*, int, int, float,
-                                 const __nv_bfloat16*, cudaStream_t);
+                                 const __nv_bfloat16*, cudaStream_t
+#if FWD_SAVE
+                                 , const CUtensorMap&   // xn, stored by TMA
+#endif
+                                 );
 int transition_fused_bwd_ctas();
 int transition_fused_bwd_ndw();
 int transition_fused_bwd_ndx();
@@ -537,7 +544,11 @@ std::vector<torch::Tensor> transition_fused_fwd(torch::Tensor x, torch::Tensor g
       gamma.data_ptr<float>(), beta.data_ptr<float>(), bf16_ptr(xn), bf16_ptr(out),
       rstd.data_ptr<float>(), c1.data_ptr<float>(), static_cast<int>(M),
       static_cast<int>(M / transition_fused_fwd_rows()), static_cast<float>(eps),
-      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), at::cuda::getCurrentCUDAStream());
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), at::cuda::getCurrentCUDAStream()
+#if FWD_SAVE
+      , tile_map(xn, D, M, 64, 64)
+#endif
+  );
   return {out, xn, rstd, c1};
 }
 

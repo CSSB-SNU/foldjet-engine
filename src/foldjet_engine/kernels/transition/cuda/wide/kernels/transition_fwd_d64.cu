@@ -116,6 +116,7 @@ TMN_DEVI float warp_allsum(float v) {
   return v;
 }
 
+#ifndef D64_HELPERS_ONLY
 extern "C" __global__ void __launch_bounds__(128 * NWG, CTAS_PER_SM)
 transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_constant__ CUtensorMap mwa,
                      const __grid_constant__ CUtensorMap mwb, const __grid_constant__ CUtensorMap mwst,
@@ -375,3 +376,4 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
     if (tid == 0 && i + NBUF < n_local) { mbar_wait(x_free + buf, (uint32_t)((i / NBUF) & 1)); issue_x(i + NBUF); }
   }
 }
+#endif  // D64_HELPERS_ONLY

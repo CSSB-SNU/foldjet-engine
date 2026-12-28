@@ -100,11 +100,25 @@ Forward: a persistent CTA per 128-row tile (grid = SM count, compiled in), two c
 two-slot TMA ring of 64-unit hidden chunks ([Wa_j; Wb_j] 32 KB + Ws^T_j 16 KB per slot). Per chunk: `[a|b] = xn [Wa_j; Wb_j]^T` as one
 `m64n128` chain; `h_j = bf16(silu(a) b)` is formed directly in the wgmma A-fragment registers (the m64n64 C fragment is the m64k64 A
 fragment); `acc += h_j Ws^T_j` as an RS `m64n128` accumulated over all chunks; `out = bf16(x + acc)`. The [M, n*128] SwiGLU activation
-never reaches HBM. The inference build (`_FWD_TUNING`): LayerNorm in the A-fragment layout with xn kept in registers (`LNFRAG=1`; the
-hidden-chunk loop must be unrolled, `RSMASK` bit 8, or ptxas aliases the loop-carried RS operand), the x tile's TMA issued before the
-weight chunks (`XFIRST`), and a warpgroup ping-pong (`DECOUPLE`: whichever warpgroup retires a slot last refills it; `SKEW`: warpgroup 1
-starts half a chunk late). The saving (training) build turns those off, keeps the shared-memory LayerNorm and writes xn, rstd and
-`c1 = mean * rstd`. Recomputing xn in the backward instead of saving it was measured slower and dropped.
+never reaches HBM. LayerNorm runs in the A-fragment layout with xn kept in registers (`LNFRAG=1`; the hidden-chunk loop must be unrolled,
+`RSMASK` bit 8, or ptxas aliases the loop-carried RS operand). Both the inference and the saving (training) build run the chained loop
+(`CHAIN=1`): the next tile's LayerNorm runs before this tile's last squeeze, and this tile's residual add and store run under the next tile's
+first expand, so a tile boundary keeps the tensor core as busy as any other chunk; the two warpgroups take strict turns on the tensor core
+(squeeze j + expand j + 1), each doing its SwiGLU in the other's turn; `[Wa_j; Wb_j]` and `Ws^T_j` are two rings with their own barriers,
+each slot refilled by the warpgroup that retires it last. The sigmoid is `0.5 + 0.5 tanh(a / 2)`, one MUFU operation (`SIGMOID_TANH=1`, all
+builds of the family). The saving build also writes rstd, `c1 = mean * rstd`, and xn (staged in shared memory, stored by TMA). Recomputing xn
+in the backward instead of saving it was measured slower and dropped.
+
+`CHAIN=0` keeps the plain loop for comparison. Against it (with the two-operation sigmoid) the chained inference build is bit-identical without
+`SIGMOID_TANH` and as accurate against fp64 with it. Time of the kernel alone relative to the plain loop, warm graph replay, 128 to 589 824
+rows: inference 0.82-0.91 (n 4), 0.86-0.94 (n 2); saving 0.80-0.94 (n 4), 0.75-0.89 (n 2). The n = 2
+resident-weight 64-row build (`r64`, same sigmoid) is no faster (equal from 147 456 rows, 1-3 % slower below), so by default it only serves row
+counts that are not a multiple of 128 (from `R64_MIN_ROWS`).
+
+After any edit of the chained loop compile with `-Xptxas -v` and look for C7514: a wgmma group in flight over a loop back-edge or over the
+"another tile?" branch makes ptxas serialise every wgmma of the kernel (18-30 % slower). Tried and dropped on this loop: split a / b
+accumulators (+9 %), three weight slots (+7 %), weight refills issued after the SwiGLU instead of at the retirement (half of the gain lost),
+no turns (half lost), turns with one shared barrier per weight slot (+30 %), the chained loop with the two-operation sigmoid (+1..4 %).
 
 Backward: one launch with two roles, no cluster. DW CTAs (2n hidden slices x `dw_repl` replicas) keep one slice's Ws / Wa / Wb resident
 (48 KB), recompute dh, a, b for their rows, and accumulate dWa_s, dWb_s and dWs^T_s (96 fp32 accumulators per thread). DX CTAs stream

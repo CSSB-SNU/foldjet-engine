@@ -704,6 +704,10 @@ def _tf32(q: torch.Tensor, nhid: int, half_window: int, eps: float, save: bool) 
 _WGMMA_MIN_ROWS = {"qkvg": 5120, "fwd": 5120, "bwd": 20480}
 
 
+#: tests / A-B only: False = the out-projection + FFN of an inference call on the slab kernels
+_ROWS_T = [True]
+
+
 def _rows_cuda(which: str, wanted: bool, M: int, A: int, device: torch.device) -> tuple[str, Any]:
     """Which hand-CUDA kernel serves the qkvg forward ("qkvg"), the out-projection + FFN forward ("fwd") or the FFN
     backward ("bwd") at M rows and A augments: ("slab", ext), ("wgmma", ext) or ("", None) -> Triton (not sm_90, or not wanted). A
@@ -904,7 +908,13 @@ def _swa_dit_block_fwd(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, B, half_
         _swa_attn_fwd_kernel[lambda m: (triton.cdiv(S, m["BM"]), N * H)](
             Qh, Kh, Vh, seqused, O, lse, S, D**-0.5, shape_key=atom_key(S, A=A, C=C), C=C, H=H, D=D, HW=half_window
         )
-    if impl_f[0] == "slab":
+    if impl_f[0] == "slab" and _ROWS_T[0] and not save and not torch.is_grad_enabled() and mod_f.dtype == torch.float32 and M >= 128:
+        # inference: both slab kernels in one launch of the transposed row kernel (post90t.cu; the weight forms are made once)
+        from foldjet_engine.kernels.augmented_attention.cuda import sm90_atom
+
+        p = eval_form("swa_post90t", (wo, wu, wd), lambda: sm90_atom.swa_pack(wo, wu, wd))
+        q2 = sm90_atom.swa_post_fwd(qf, G, O, mod_f, p, False, eps)
+    elif impl_f[0] == "slab":
         q1, Att = impl_f[1].oproj_fwd(qf, G, O, mod_f, wo, N, B, S, save)
         q2, Ys, FFs = impl_f[1].ffn_fwd(q1, mod_f, wu, wd, N, B, S, eps, save)
     elif impl_f[0] == "wgmma":

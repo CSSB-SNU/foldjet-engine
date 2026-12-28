@@ -29,9 +29,9 @@ namespace {
 
 // ------------------------------------------------------------------------------------------------ bf16 pair -> bias
 // z [NB, L, L, dp] bf16, w = Wf [nh, dp] bf16 -> out [nh, NB, lo, lo] (lo = LO > 0 ? LO : L; the real [L, L] block, the caller fills
-// the pad), mask [NB, L] bool or None: the shared pass at the layouts of this file
+// the pad), mask [NB, L] bool or None: the shared pass at the layouts of this file (``once``: its evict_first pair loads)
 void pair_bias_fwd_x(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, int64_t NB, int64_t L, int64_t LO,
-                     double eps, double neg) {
+                     double eps, double neg, bool once) {
   chk(z, at::kBFloat16, "pair"); chk(w, at::kBFloat16, "wf"); chk(out, at::kBFloat16, "bias");
   const int64_t nh = w.size(0), dp = w.size(1);
   TORCH_CHECK((nh == 16 && (dp == 448 || dp == 320)) || (nh == 8 && dp == 512), "pair_bias_fwd_x: (16, 448), (16, 320) or (8, 512)");
@@ -41,9 +41,9 @@ void pair_bias_fwd_x(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask,
               "pair_bias_fwd_x shapes");
   if (mask) { chk(*mask, at::kBool, "mask"); TORCH_CHECK(mask->numel() == NB * L, "mask [NB, L]"); }
   const at::cuda::CUDAGuard gd(z.device());
-  if (dp == 448) pair_bias_fwd_t<16, 448>(z, w, mask, out, nullptr, nullptr, L, eps, neg, NB, LO);
-  else if (dp == 320) pair_bias_fwd_t<16, 320>(z, w, mask, out, nullptr, nullptr, L, eps, neg, NB, LO);
-  else pair_bias_fwd_t<8, 512>(z, w, mask, out, nullptr, nullptr, L, eps, neg, NB, LO);
+  if (dp == 448) pair_bias_fwd_t<16, 448>(z, w, mask, out, nullptr, nullptr, L, eps, neg, NB, LO, once);
+  else if (dp == 320) pair_bias_fwd_t<16, 320>(z, w, mask, out, nullptr, nullptr, L, eps, neg, NB, LO, once);
+  else pair_bias_fwd_t<8, 512>(z, w, mask, out, nullptr, nullptr, L, eps, neg, NB, LO, once);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -268,7 +268,7 @@ Geo geo_x(int64_t nh, int64_t d, int64_t dp, int64_t dh, int64_t dhp) {
 
 // bf16 training forward of the pair pass: the bias plus the row stats and the unmasked fp32 bias the wide backward reads
 void pair_bias_fwd_train_x(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, at::Tensor stats, at::Tensor unmasked,
-                           int64_t L, double eps, double neg) {
+                           int64_t L, double eps, double neg, bool once) {
   chk(z, at::kBFloat16, "pair"); chk(w, at::kBFloat16, "wf"); chk(out, at::kBFloat16, "bias");
   chk(stats, at::kFloat, "stats"); chk(unmasked, at::kFloat, "unmasked");
   const int64_t nh = w.size(0), dp = w.size(1);
@@ -279,9 +279,9 @@ void pair_bias_fwd_train_x(at::Tensor z, at::Tensor w, c10::optional<at::Tensor>
   const at::cuda::CUDAGuard gd(z.device());
   float2* st = reinterpret_cast<float2*>(stats.data_ptr());
   float* bu = P<float>(unmasked);
-  if (dp == 448) pair_bias_fwd_t<16, 448>(z, w, mask, out, st, bu, L, eps, neg);
-  else if (dp == 320) pair_bias_fwd_t<16, 320>(z, w, mask, out, st, bu, L, eps, neg);
-  else pair_bias_fwd_t<8, 512>(z, w, mask, out, st, bu, L, eps, neg);
+  if (dp == 448) pair_bias_fwd_t<16, 448>(z, w, mask, out, st, bu, L, eps, neg, 1, 0, once);
+  else if (dp == 320) pair_bias_fwd_t<16, 320>(z, w, mask, out, st, bu, L, eps, neg, 1, 0, once);
+  else pair_bias_fwd_t<8, 512>(z, w, mask, out, st, bu, L, eps, neg, 1, 0, once);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -474,9 +474,9 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_wide_x_k(con
 }
 
 // the wide pair backward at the X layouts: 448 / 320 (16 heads) per 128-column chunk with a narrow last chunk; 512 with 8 heads on the shared
-// pair_bias_bwd_wide_k (every chunk full); acc as acc_n(H, d, dp) with the geometry of geo_x
+// pair_bias_bwd_wide_k (every chunk full); acc as acc_n(H, d, dp) with the geometry of geo_x; ``blocks``: as pair_bias_bwd_grid
 void pair_bias_bwd_wide_x(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor stats, at::Tensor unmasked, at::Tensor dz, at::Tensor acc,
-                          int64_t L, int64_t d, int64_t dh, int64_t dhp) {
+                          int64_t L, int64_t d, int64_t dh, int64_t dhp, int64_t blocks) {
   chk(z, at::kBFloat16, "pair"); chk(dbias, at::kFloat, "dbias"); chk(w, at::kBFloat16, "wf"); chk(dz, at::kBFloat16, "dpair");
   chk(stats, at::kFloat, "stats"); chk(unmasked, at::kFloat, "unmasked");
   const int64_t nh = w.size(0), dp = w.size(1);
@@ -496,7 +496,7 @@ void pair_bias_bwd_wide_x(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tens
   const int stride = acc.dim() == 2 ? (int)acc.size(1) : 0;
   auto run = [&](auto k, int bps, int smem) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    const unsigned grid = (unsigned)std::min<long>((long)bps * nsm_of(z), ntiles);
+    const unsigned grid = (unsigned)std::min<long>(blocks > 0 ? blocks : (long)bps * nsm_of(z), ntiles);
     for (int c0 = 0; c0 < dp; c0 += DP)
       k<<<grid, 256, smem, S()>>>(mz, md, CP<bf>(w), CP<float2>(stats), CP<float>(unmasked), P<bf>(dz), awf, awf + nh * dp, (int)L, (int)dp,
                                   c0, stride);

@@ -14,6 +14,7 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include "sm90_ptx.cuh"
+#include "pwa_ln_rows.cuh"
 
 namespace {
 constexpr int H = 8, C = 32, D = 64, HC = H * C;
@@ -105,11 +106,12 @@ template <int NST> struct SMX {
 // CS CTAs of a cluster share one i-pair and take CS consecutive s-pairs: the W chunk of a stage is TMA-multicast by rank 0
 // into every CTA's slot (one L2 read instead of CS), the v chunk is fetched locally.  Slot release: each consumer warp
 // arrives on its local empty (guards the local v load) and remotely on rank 0's emptyW (guards the multicast).
-template <int NST, int CS>
+template <int NST, int CS, bool LNY>
 __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int ntile, int save_o,
     const __grid_constant__ CUtensorMap wmap,    // w16 [H*N][N]        box (64 j, 64 i)
     const __grid_constant__ CUtensorMap vmap,    // vhm [H*N][S*C]      box (64 (s,c), 64 j)
-    const __nv_bfloat16* __restrict__ Yg,        // y   [S*N][D]        (read as RS fragments)
+    const __nv_bfloat16* __restrict__ Yg,        // y   [S*N][D]        (read as RS fragments); LNY: msa itself, normalised in the fragments (pwa_ln_rows.cuh)
+    const LnRows ln,
     const __nv_bfloat16* __restrict__ DMASK,     // drop_msa keep-mask [N][D] (0/1, shared over s) or nullptr
     float dscale,                                // 1 / (1 - p)
     const __grid_constant__ CUtensorMap rmap,    // msa [S*N][D]        box (64, 64)
@@ -236,6 +238,7 @@ __global__ void __launch_bounds__(THREADS, 1) pwa_fwd2_kernel(int N, int S, int 
     const bool live = i0 < N;                                    // N % 128 == 64: the second consumer of the last i-pair is idle (zero inputs, nothing stored)
     const int i0c = live ? i0 : N - 64;
     // (the residual tiles are fetched into the output staging mid-tile, once the previous tile's store has surely retired)
+    if (LNY) { ln_rows_frag(yf[0], ln, cq); ln_rows_frag(yf[1], ln, cq); }   // the rows load_y prefetched
 #pragma unroll
     for (int q = 0; q < 32; ++q) { out0[q] = 0.f; out1[q] = 0.f; }
     for (int h = 0; h < H; ++h) {
@@ -411,15 +414,15 @@ CUtensorMap map_nat(void* base, long row_stride, int N, int S, int bi) {   // na
 }
 }  // namespace
 
-template <int NST, int CS>
-void launch_fwd2(int N, int S, int ntile, int save_o, int grid, const __nv_bfloat16* dmask, float dscale, const CUtensorMap& wmap, const CUtensorMap& vmap, const __nv_bfloat16* ymap, const CUtensorMap& rmap,
+template <int NST, int CS, bool LNY>
+void launch_fwd2_t(int N, int S, int ntile, int save_o, int grid, const __nv_bfloat16* dmask, float dscale, const CUtensorMap& wmap, const CUtensorMap& vmap, const __nv_bfloat16* ymap, const LnRows& ln, const CUtensorMap& rmap,
                  const CUtensorMap& gmap, const CUtensorMap& omap_w, const CUtensorMap& outmap, const CUtensorMap& savemap) {
   constexpr int BYTES = SMX<NST>::BYTES;
   static bool attr = false;
   if (!attr) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(pwa_fwd2_kernel<NST, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(pwa_fwd2_kernel<NST, CS, LNY>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES));
     int nb = 0;
-    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, pwa_fwd2_kernel<NST, CS>, THREADS, BYTES));
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, pwa_fwd2_kernel<NST, CS, LNY>, THREADS, BYTES));
     TORCH_WARN("pwa_fwd3_kernel<", NST, ",", CS, ">: ", BYTES, " B smem -> ", nb, " blocks/SM");
     attr = true;
   }
@@ -428,12 +431,22 @@ void launch_fwd2(int N, int S, int ntile, int save_o, int grid, const __nv_bfloa
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeClusterDimension; at[0].val.clusterDim.x = CS; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
   cfg.attrs = at; cfg.numAttrs = 1;
-  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, pwa_fwd2_kernel<NST, CS>, N, S, ntile, save_o, wmap, vmap, ymap, dmask, dscale, rmap, gmap, omap_w, outmap, savemap));
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, pwa_fwd2_kernel<NST, CS, LNY>, N, S, ntile, save_o, wmap, vmap, ymap, ln, dmask, dscale, rmap, gmap, omap_w, outmap, savemap));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <int NST, int CS, class... A>
+void launch_fwd2(int N, int S, int ntile, int save_o, int grid, const __nv_bfloat16* dmask, float dscale, const CUtensorMap& wmap, const CUtensorMap& vmap, const __nv_bfloat16* ymap,
+                 const LnRows& ln, const A&... a) {
+  if constexpr (NST == 3) {
+    if (ln.w != nullptr) return launch_fwd2_t<NST, CS, true>(N, S, ntile, save_o, grid, dmask, dscale, wmap, vmap, ymap, ln, a...);
+  }
+  TORCH_CHECK(ln.w == nullptr, "lnw / lnb are built for nst 3");
+  launch_fwd2_t<NST, CS, false>(N, S, ntile, save_o, grid, dmask, dscale, wmap, vmap, ymap, ln, a...);
+}
+
 std::vector<torch::Tensor> pwa_fwd3(torch::Tensor w16, torch::Tensor vhm, torch::Tensor y, torch::Tensor wgw, torch::Tensor wow, torch::Tensor msa, bool save_o, int64_t blocks_per_sm, int64_t nst, int64_t cs, int64_t max_clusters,
-                                    c10::optional<torch::Tensor> dmask, double dscale) {
+                                    c10::optional<torch::Tensor> dmask, double dscale, c10::optional<torch::Tensor> lnw, c10::optional<torch::Tensor> lnb, double eps) {
   TORCH_CHECK(w16.is_cuda() && w16.scalar_type() == torch::kBFloat16 && w16.is_contiguous() && w16.dim() == 3 && w16.size(0) == H, "w16: [H, N, N] bf16");
   const int N = (int)w16.size(1);
   TORCH_CHECK(vhm.is_contiguous() && vhm.dim() == 3 && vhm.size(0) == H && vhm.size(1) == N && vhm.size(2) % C == 0, "vhm: [H, N, S*C]");
@@ -448,6 +461,7 @@ std::vector<torch::Tensor> pwa_fwd3(torch::Tensor w16, torch::Tensor vhm, torch:
   CUtensorMap wmap = map2d(w16.data_ptr(), (long)H * N, N, 64, 128, CU_TENSOR_MAP_SWIZZLE_128B, "w");
   CUtensorMap vmap = map2d(vhm.data_ptr(), (long)H * N, (long)S * C, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "v");
   const __nv_bfloat16* ymap = reinterpret_cast<const __nv_bfloat16*>(y.data_ptr<at::BFloat16>());
+  const LnRows ln = ln_rows_args(lnw, lnb, eps);                  // given: `y` is msa itself and the kernel normalises it
   CUtensorMap rmap = map2d(msa.data_ptr(), (long)S * N, D, 64, 64, CU_TENSOR_MAP_SWIZZLE_128B, "msa");
   CUtensorMap gmap = map2d(wgw.data_ptr(), HC, D, 64, 32, CU_TENSOR_MAP_SWIZZLE_128B, "wg");
   CUtensorMap omap_w = map2d(wow.data_ptr(), D, HC, 32, 64, CU_TENSOR_MAP_SWIZZLE_64B, "wo");
@@ -468,14 +482,14 @@ std::vector<torch::Tensor> pwa_fwd3(torch::Tensor w16, torch::Tensor vhm, torch:
   }
   const float dsc = (float)dscale;
   switch (nst * 10 + cs) {
-    case 31: launch_fwd2<3, 1>(N, S, ntile, so, grid, dmp, dsc, wmap, vmap, ymap, rmap, gmap, omap_w, outmap, savemap); break;
-    case 32: launch_fwd2<3, 2>(N, S, ntile, so, grid, dmp, dsc, wmap, vmap, ymap, rmap, gmap, omap_w, outmap, savemap); break;
-    case 21: launch_fwd2<2, 1>(N, S, ntile, so, grid, dmp, dsc, wmap, vmap, ymap, rmap, gmap, omap_w, outmap, savemap); break;
+    case 31: launch_fwd2<3, 1>(N, S, ntile, so, grid, dmp, dsc, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap, savemap); break;
+    case 32: launch_fwd2<3, 2>(N, S, ntile, so, grid, dmp, dsc, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap, savemap); break;
+    case 21: launch_fwd2<2, 1>(N, S, ntile, so, grid, dmp, dsc, wmap, vmap, ymap, ln, rmap, gmap, omap_w, outmap, savemap); break;
     default: TORCH_CHECK(false, "(nst, cs) must be one of (3,1) (3,2) (2,1)");
   }
   return {out, o};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
-  mod.def("pwa_fwd3", &pwa_fwd3, "PWA forward, warp-specialized TMA version with cluster multicast of W", py::arg("w16"), py::arg("vhm"), py::arg("y"), py::arg("wg"), py::arg("wo"), py::arg("msa"), py::arg("save_o") = false, py::arg("blocks_per_sm") = 1, py::arg("nst") = 3, py::arg("cs") = 1, py::arg("max_clusters") = 0, py::arg("dmask") = py::none(), py::arg("dscale") = 1.0);
+  mod.def("pwa_fwd3", &pwa_fwd3, "PWA forward, warp-specialized TMA version with cluster multicast of W", py::arg("w16"), py::arg("vhm"), py::arg("y"), py::arg("wg"), py::arg("wo"), py::arg("msa"), py::arg("save_o") = false, py::arg("blocks_per_sm") = 1, py::arg("nst") = 3, py::arg("cs") = 1, py::arg("max_clusters") = 0, py::arg("dmask") = py::none(), py::arg("dscale") = 1.0, py::arg("lnw") = py::none(), py::arg("lnb") = py::none(), py::arg("eps") = 1e-5);
 }

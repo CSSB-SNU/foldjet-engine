@@ -11,6 +11,7 @@ for human contributors. The accounts below are read from `git log` of the colabf
 | engine file | colabfold-cuda source (commit) | what was taken | colabfold-cuda contributors of that source |
 |---|---|---|---|
 | `src/foldjet_engine/kernels/_pdl.cuh`, `_pdl.py`; PDL hunks of `conditioned_transition/cuda/token_dit_rows.cu`, `gemm_swiglu_sm90.cu` | `dev/opus/TECHNIQUES.md` sec. 2.2 @ 147b299c2480468cd6f58784368d408c1cdc2853 | the technique only ("issue everything independent before `griddepcontrol.wait`": weight stages, tables, residual rows load under the previous kernel's tail). No device code copied: the helper follows this project's own `fjepdl` (`pdl.cuh`, written for colabfold-cuda's AF3 port by this project) | `sokrypton` (TECHNIQUES.md), see its `git log` |
+| `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_sources/b200style/k1self.cu`, `k3self.cu` | `af3/src/tin90.cuh` (`tin90K`, `toutg90K`) @ 147b299c2480468cd6f58784368d408c1cdc2853 | the schedule idea only: independent warpgroups without a producer or shared tiles, resident weights, planes staged in the buffer the tile came in and stored by TMA. No device code copied (built on this project's `tmn_kernels.cuh`) | `sokrypton`, see `git log` of the file |
 
 Code and ideas taken from **sokrypton/colabfold-cuda** (https://github.com/sokrypton/colabfold-cuda, branch `opus-55-opt-h100`;
 Beerware, Sergey Ovchinnikov; the notice is in `licenses/colabfold-cuda-LICENSE.txt`). One entry per ported kernel: the upstream
@@ -37,3 +38,44 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - engine: `src/foldjet_engine/kernels/augmented_attention/cuda/attn_{fwd,fwd_rq,dkv,dq,dqb}.cu` -- no upstream device code is used; the live
   set is made to fit by a producer-warpgroup / consumer register split (`setmaxnreg`, build define `RSPLIT`), the same device technique the
   engine's own `anthropic_v5` rows use
+
+## `pair_block` tail + transition (agent a3)
+
+- engine file: `src/foldjet_engine/kernels/pair_block/cuda/tail_transition_sm90.cu`
+- cf file / symbol: `af3/src/gout90.cuh`, `goutTrans3F16K` (design only: no cf device text copied; the accumulation / SwiGLU forms
+  of cf's kernel are f16 and are not used), cf commit 147b299c2480468cd6f58784368d408c1cdc2853
+- what was taken: the work split of three warpgroups (one producer, consumers of 64 rows sharing one four-to-six slot weight ring), the
+  look-ahead of the next hidden chunk's [a | b] chain under this chunk's SwiGLU, releasing the pair tile before the transition starts
+- contributors of `gout90.cuh` (`git log`, cf @ 147b299c): sokrypton (66 commits), Zhen Cao (1); `Co-authored-by` trailers: BIO-RAT,
+  Danial Gharaie, Alex Naka, Stanislav S Moroz, Travis Pinney, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy, R (ramithuh); agent tags
+  Claude Opus 5.5 / 4.7 / 4.6, Claude Fable 5.2, Gemini
+- device code is OUR OWN: the engine's `tri_tail_sm90<true>` and `transition_fwd_fused` statements in the schedule of our cf-side
+  `af3/src/fje/fuse_pair_d3.cuh` (`tailTrans3oK<1, 2, false>`)
+
+## `pair_block` tail + front (agent c23)
+
+- engine file: `src/foldjet_engine/kernels/pair_block/cuda/tail_front_sm90.cu`
+- cf file / symbol: `af3/src/goutggin90.cuh`, `goutgGin90K` (idea only: no cf device text copied; cf's f16 / FP8 forms are not used),
+  cf commit 147b299c2480468cd6f58784368d408c1cdc2853
+- what was taken: the starting-node tail and the ending-node front in one kernel, so the ending node's transposed pair read disappears
+- device code is OUR OWN: the engine's `tri_tail_sm90<true>` and `tri_front_sm90<3>` statements in the schedule of our cf-side
+  `af3/src/fje/fuse_pair_kernels.cuh` (`tailFrontK`)
+
+## Transition at 64 channels: weights resident in shared memory (idea only, no code copied)
+
+- upstream: `af3/src/trans90.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- `trans64_90K` (all 96 KB of the 64-channel transition's weights
+  loaded once per CTA, three warpgroups of 64 rows)
+- engine: `src/foldjet_engine/kernels/transition/cuda/wide/kernels/transition_fwd_d64_res.cu` (forward) -- written from the engine's own D = 64
+  kernel; no upstream device code is used
+- contributors of the upstream file's history: sokrypton (20 commits); `Co-authored-by` trailers: the AI agents named there (Claude)
+
+## atom DiT row kernels with the atoms as the wgmma N (idea only, no code copied)
+
+- upstream: `af3/src/atomffn90t.cuh` (the transposed atom FFN: weights as the A operand, atoms as N, gate / value products behind the previous
+  squeeze) and `af3/src/atomffn90ln.cuh` (`atomQkv90LnK`: one warpgroup per projection, the weights resident in a persistent CTA)
+  @ 147b299c2480468cd6f58784368d408c1cdc2853
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/sm90_atom/{post90t,pre90t}.cu`, `row90t.cuh`, `wg90t.cuh` -- written for this
+  engine's weight packs, model options (UP / NOOUT / PARS / RMS / KQLN), saved tensors and bf16 roundings; no upstream device code is used
+- contributors of the upstream files' history: sokrypton <so3@mit.edu> (17 + 31 commits), bio-rat <etudeofmemories8698@gmail.com> (2);
+  `Co-authored-by` trailers: BIO-RAT, Stanislav S Moroz (s2-m), Zhen Cao, Danial Gharaie, and the AI agents named in the trailers (Claude,
+  ChatGPT, Gemini)

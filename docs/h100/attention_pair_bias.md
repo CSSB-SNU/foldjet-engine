@@ -105,8 +105,15 @@ GEMMs, fp32 `ln_bwd`, `pair_bias32_bwd`; parameter gradients by plain autograd a
   (`RSQDV`); `finalize` gathers the real rows / columns. Geometry: `apb.GEOMETRY` (8 x 48, 12 x 32, 16 x 24 -> 32, 24 x 16, 16 x 32 at 512).
 - The natural-unit builds (`APB_NATURAL=1`) multiply scores by the reciprocal head scale instead of dividing.
 - `APB_KS` (key splits per 64 query rows, merged in shared memory) is a build option; the default is 1 for every kernel.
-- Rejected (from the old note): overlapping `pair_bias_bwd` with the dK / dV chain on a second stream and a bf16 dbias were not done;
-  pipeline depth 2 / 3 / 4 did not change the pair kernels.
+- **Side stream (H100, bf16).** The pair passes are DRAM-bound (2.0-2.6 TB/s) and half of the step, the stages beside them latency- or tensor-core-bound, so
+  they run on a second stream (`_PairSide`; a parallel branch of a captured graph): inference and one-row training, the forward pass beside `ln_rows` and
+  the q\|k\|v\|g GEMM (joined before the core); one-row training with 12 or more heads, `pair_bias_bwd` from the end of `apb_dqb` on (joined before
+  `finalize`), on a reduced persistent grid (`_bwd_grid90`: at d_pair 128 half of the SMs reach the memory rate; the rest serve dK / dV and the single
+  track). Every buffer of the side kernels is allocated before the fork on the caller's stream and freed after the join. Outputs and gradients are bitwise those of the
+  program order, but `ln_pair.weight` and `to_bias.weight` gradients (partial rows grouped by another block count; the same error against fp64).
+- The forward pass marks its pair loads L2 evict_first while the bias planes are below 40 MB (`_once90`; training: from L 384): the pair is read once, and its
+  lines no longer displace the planes. The same mark on the backward's loads and `discard.L2` of dbias gained nothing.
+- Rejected (from the old note): a bf16 dbias was not done; pipeline depth 2 / 3 / 4 did not change the pair kernels.
 
 ## Numerics
 

@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(NT) qknorm_k(const AT* __restrict__ QKVG, cons
   const float4 bq = qk == 2 ? V4<float>::load(BQ + col) : zero4(), bk = qk == 2 ? V4<float>::load(BK + col) : zero4();
   for (long r = (long)blockIdx.x * rpb, re = min((long)M, r + rpb); r < re; ++r) {
     const AT* row = QKVG + r * 4 * D;
-    float4 q = V4<AT>::load(row + col), k = V4<AT>::load(row + D + col);
+    float4 q = V4<AT>::load(row + col), k = (qk || KN) ? V4<AT>::load(row + D + col) : zero4();   // KN none (qk 0): the core reads k from qkvg
     if (qk == 2) {
       const float mq = block_sum<NT>(sum4(q), part) / D, mk = block_sum<NT>(sum4(k), part) / D;
       q = make_float4(q.x - mq, q.y - mq, q.z - mq, q.w - mq);
@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(NT) qknorm_k(const AT* __restrict__ QKVG, cons
       if (threadIdx.x % HT == 0) { RQK[r * 2 * NHH + h] = rq; RQK[r * 2 * NHH + NHH + h] = rk; }
     }
     V4<AT>::store(QN + r * D + col, make_float4(q.x * qs, q.y * qs, q.z * qs, q.w * qs));   // qs: the core's q scale (sm_90)
-    V4<AT>::store(KN + r * D + col, k);
+    if (KN) V4<AT>::store(KN + r * D + col, k);
     if (VC) V4<AT>::store(VC + r * D + col, V4<AT>::load(row + 2 * D + col));   // none: the core reads v from qkvg
   }
 }
@@ -810,7 +810,11 @@ constexpr bool WAVE_FP32 = RPB == 8;
 struct RowGrid { unsigned grid; int rpb; };
 template <typename AT, typename K> RowGrid row_grid(K* kern, int threads, int64_t M, int64_t fixed = 0) {
   if (!(WAVE_FP32 && std::is_same<AT, float>::value)) {
-    TORCH_CHECK(fixed == 0 || fixed == (int64_t)blocks(M), "partial buffer rows: ceil(M / RPB) on the RPB-grid path");
+    if (fixed > 0) {   // a partial-sum kernel: its block count is the partial buffer's row count (part_rows), the rows per block follow
+      const int64_t rpb = (M + fixed - 1) / fixed;
+      TORCH_CHECK((M + rpb - 1) / rpb == fixed, "partial buffer rows: ceil(M / rows per block)");
+      return {(unsigned)fixed, (int)rpb};
+    }
     return {blocks(M), RPB};
   }
   const int64_t g = fixed > 0 ? fixed : std::max<int64_t>(1, std::min<int64_t>(M, (int64_t)nsm() * occupancy(kern, threads)));
@@ -820,7 +824,10 @@ template <typename AT, typename K> RowGrid row_grid(K* kern, int threads, int64_
 
 // rows of the backward's shared partial buffer (res_c_bwd, res_adaln_b_bwd, qknorm_bwd, adaln_a_bwd): bf16 ceil(M / 8); fp32 the
 // SM count x the lowest occupancy of the four, so every block of each is resident at once
-int64_t part_rows(int64_t M, bool fp32) {
+// `rpb` > 0: that many activation rows per block whatever the build (H100 training: the RPB = 2 grid of the other row kernels wrote a
+// [M / 2, 7 D] fp32 buffer -- 264 MB at M = 24576 -- that train_reduce_parts90 read back)
+int64_t part_rows(int64_t M, bool fp32, int64_t rpb) {
+  if (rpb > 0) return (M + rpb - 1) / rpb;
   if (!fp32 || !WAVE_FP32) return blocks(M);
   const int o = std::min(std::min(occupancy(res_c_bwd_k<float, float>, NT), occupancy(res_adaln_b_bwd_k<float, float>, NT)),
                          std::min(occupancy(qknorm_bwd_k<float>, NT), occupancy(adaln_a_bwd_k<float, float>, NT)));
@@ -862,13 +869,14 @@ void adaln_a(at::Tensor x, at::Tensor G, at::Tensor bs, at::Tensor xa, at::Tenso
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// vc none: v is not copied (the core reads it as a column view of qkvg); qs: the q scale (1 on B200, the sm_90 cores' log2 e / sqrt(hd))
-void qknorm(at::Tensor qkvg, at::Tensor wq, at::Tensor wk, at::Tensor qn, at::Tensor kn, c10::optional<at::Tensor> vc, at::Tensor rqk,
+// vc none: v is not copied (the core reads it as a column view of qkvg); kn none (qk 0): nor is k; qs: the q scale (1 on B200, the sm_90 cores' log2 e / sqrt(hd))
+void qknorm(at::Tensor qkvg, at::Tensor wq, at::Tensor wk, at::Tensor qn, c10::optional<at::Tensor> kn, c10::optional<at::Tensor> vc, at::Tensor rqk,
             double eq, double ek, int64_t qk, double qs, c10::optional<at::Tensor> bq, c10::optional<at::Tensor> bk) {
   // qk: 0 / 1 (the per-head RMSNorm) / 2 (the flat LayerNorm: wq / wk / bq / bk fp32 [D])
   const int64_t M = qkvg.size(0);
   TORCH_CHECK(qkvg.is_contiguous() && qkvg.size(1) == 4 * D, "qknorm: qkvg [M, 3072]");
-  actc(qn, qkvg, "qn"); actc(kn, qkvg, "kn");
+  actc(qn, qkvg, "qn");
+  if (kn) actc(*kn, qkvg, "kn"); else TORCH_CHECK(qk == 0, "qknorm: kn is optional without a k norm only");
   if (vc) actc(*vc, qkvg, "vc");
   if (qk == 2) {
     TORCH_CHECK(bq && bk && wq.numel() == D && wk.numel() == D && bq->numel() == D && bk->numel() == D, "qknorm: flat LN affine [D]");
@@ -877,7 +885,7 @@ void qknorm(at::Tensor qkvg, at::Tensor wq, at::Tensor wk, at::Tensor qn, at::Te
   const at::cuda::CUDAGuard g(qkvg.device());
   TDT_DISPATCH(qkvg.scalar_type(), AT, [&] {
     const RowGrid rg = row_grid<AT>(qknorm_k<AT>, NT, M);
-    qknorm_k<AT><<<rg.grid, NT, 0, S()>>>(CP<AT>(qkvg), CP<float>(wq), CP<float>(wk), P<AT>(qn), P<AT>(kn), OP<AT>(vc), P<float>(rqk),
+    qknorm_k<AT><<<rg.grid, NT, 0, S()>>>(CP<AT>(qkvg), CP<float>(wq), CP<float>(wk), P<AT>(qn), OP<AT>(kn), OP<AT>(vc), P<float>(rqk),
                                           (int)M, rg.rpb, (float)eq, (float)ek, (int)qk, (float)qs,
                                           qk == 2 ? CP<float>(*bq) : nullptr, qk == 2 ? CP<float>(*bk) : nullptr);
   });
@@ -1641,7 +1649,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("eps"), pybind11::arg("extra") = pybind11::none(), pybind11::arg("extra_scale") = 1.0);
   m.def("pair_bias_bwd", &pair_bias_bwd);
   m.def("pair_grid", &pair_grid);
-  m.def("part_rows", &part_rows);
+  m.def("part_rows", &part_rows, pybind11::arg("M"), pybind11::arg("fp32"), pybind11::arg("rpb") = 0);
   m.def("res_c_bwd", &res_c_bwd);
   m.def("swiglu_bwd", &swiglu_bwd, py::arg("dh"), py::arg("ab"), py::arg("dab"), py::arg("h"), py::arg("up") = false);
   m.def("res_adaln_b_bwd", &res_adaln_b_bwd, py::arg("dout"), py::arg("dxt"), py::arg("x1"), py::arg("x1st"), py::arg("G"),

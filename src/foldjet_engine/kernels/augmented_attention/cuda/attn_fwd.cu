@@ -181,7 +181,7 @@ attn_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   constexpr int CONS_REGS = CONS_RAW > 232 ? 232 : CONS_RAW;
   // role split, warp-uniform by construction (shfl): ptxas budgets the registers of each side by its setmaxnreg value only if the
   // producer branch ends the path (dec .. return) and the consumer path starts at the inc
-  const bool is_prod = __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW;
+  const bool is_prod = RSPLIT ? __shfl_sync(0xffffffffu, tid >> 7, 0) >= NCW : tid >= 128 * NCW;
 
   const int samp = blockIdx.x % A, cid = blockIdx.x / A;
   const int m_tile = cid % mt, head = cid / mt;
@@ -540,8 +540,8 @@ void attn_fwd_og(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tenso
                  torch::Tensor qkvg, torch::Tensor OG, torch::Tensor LSE) {
   const int H = bias.size(0), L = bias.size(PSB ? 2 : 1);
   const int A = q.size(0) / L;
-  for (auto* t : {&q, &k, &v, &OG})
-    TORCH_CHECK(t->is_contiguous() && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv / og layout");
+  for (auto* t : {&q, &k, &v, &OG})   // k / v: any row stride (column views of qkvg)
+    TORCH_CHECK(((t == &k || t == &v) ? t->stride(1) == 1 : t->is_contiguous()) && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv / og layout");
   TORCH_CHECK(qkvg.is_contiguous() && qkvg.scalar_type() == torch::kBFloat16 && qkvg.size(1) == 4 * DM && qkvg.size(0) == A * L,
               "qkvg layout");
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(PSB ? 3 : 2) == L && H * DH == DM
@@ -550,8 +550,8 @@ void attn_fwd_og(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tenso
   const bool hasm = kmask.has_value() && kmask->defined();
   const int mt = L / QM;
   auto mq = tile_map(q.data_ptr(), (uint64_t)A * L, DM, DM, QW, QM);
-  auto mk = tile_map(k.data_ptr(), (uint64_t)A * L, DM, DM, QW, BN);
-  auto mv = tile_map(v.data_ptr(), (uint64_t)A * L, DM, DM, QW, BN);
+  auto mk = tile_map(k.data_ptr(), (uint64_t)A * L, DM, k.stride(0), QW, BN);
+  auto mv = tile_map(v.data_ptr(), (uint64_t)A * L, DM, v.stride(0), QW, BN);
   auto mb = tile_map(bias.data_ptr(), (uint64_t)H * (PSB ? A : 1) * L, L, L, BN, QM);
   auto mg = tile_map(reinterpret_cast<__nv_bfloat16*>(qkvg.data_ptr()) + 3 * DM, (uint64_t)A * L, DM, 4 * DM, DH, QM,
                      CU_TENSOR_MAP_SWIZZLE_NONE);

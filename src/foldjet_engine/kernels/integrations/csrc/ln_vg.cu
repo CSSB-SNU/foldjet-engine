@@ -144,7 +144,7 @@ template <int NST, int NTOK> struct SMX { static constexpr int SX = 0, SW = SX +
   static constexpr int BYTES = SEND * 2 + 1024 /* alignment slack */ + 64 /* barriers */; };
 
 // NTOK tokens per tile, one warpgroup each: the x / y lines of a tile are NTOK * 128 B contiguous
-template <int NST, int NTOK>
+template <int NST, int NTOK, bool SY>
 __global__ void __launch_bounds__(128 * NTOK) ln_vg_kernel(const float* __restrict__ lnw, const float* __restrict__ lnb, float eps, int N, int S, int ntile,
                                                         const __grid_constant__ CUtensorMap xmap, const __grid_constant__ CUtensorMap ymap,
                                                         const __grid_constant__ CUtensorMap wmap, const __grid_constant__ CUtensorMap vmap) {
@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(128 * NTOK) ln_vg_kernel(const float* __restri
     const int st = it % NST;
     const int n = (t % nblk) * NTOK, s0 = (t / nblk) * BSR;
     // refill the stage tile it-1 used: its y store must have finished reading (only the newer v store may still be in flight)
-    if (tid == 0) { if (it >= 1) tma::wait_read<1>(); issue(it + NST - 1); }
+    if (tid == 0) { if (SY && it >= 1) tma::wait_read<1>(); issue(it + NST - 1); }
     tma::wait(bars + st, (it / NST) & 1);
     __nv_bfloat16* sx = sX + st * STAGE + wgi * TILE;
     // ---- LayerNorm in place (bf16 in, fp32 stats, bf16 out) ----
@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(128 * NTOK) ln_vg_kernel(const float* __restri
     }
     wg::proxy_fence();
     __syncthreads();
-    if (tid == 0) { tma::store_3d(&ymap, tma::sa(sX + st * STAGE), 0, s0, n); tma::commit(); }
+    if (SY && tid == 0) { tma::store_3d(&ymap, tma::sa(sX + st * STAGE), 0, s0, n); tma::commit(); }
     // ---- v = y . Wv^T : [64 s][256] = [64][64] x [256][64]^T ----
     wg::fence();
     #pragma unroll
@@ -246,7 +246,7 @@ __global__ void __launch_bounds__(128 * NTOK) ln_vg_kernel(const float* __restri
     wg::wait();
     // ---- pack to the eight [64 s][32 c] head tiles (the previous tile's v stores must have read the staging) ----
     // bulk groups are per thread: warpgroup 0's leader also owns the y store (the most recent group), the others only v stores
-    if (wtid == 0) { if (wgi == 0) tma::wait_read<1>(); else tma::wait_read<0>(); }
+    if (wtid == 0) { if (SY && wgi == 0) tma::wait_read<1>(); else tma::wait_read<0>(); }
     __syncthreads();
     __nv_bfloat16* sVt = sV + wgi * (H * BSR * C);
     const int r0 = warp * 16 + (lane >> 2), cp = (lane & 3) * 2;
@@ -297,38 +297,48 @@ CUtensorMap enc(int rank, void* base, const uint64_t* gdim, const uint64_t* gstr
 }
 }  // namespace
 
-template <int NST, int NTOK>
-void launch_nst(const torch::Tensor& lnw, const torch::Tensor& lnb, double eps, int N, int S, int ntile, int64_t blocks_per_sm,
+template <int NST, int NTOK, bool SY>
+void launch_nst_t(const torch::Tensor& lnw, const torch::Tensor& lnb, double eps, int N, int S, int ntile, int64_t blocks_per_sm,
                 const CUtensorMap& xmap, const CUtensorMap& ymap, const CUtensorMap& wmap, const CUtensorMap& vmap) {
   constexpr int BYTES = SMX<NST, NTOK>::BYTES;
   constexpr int THREADS = 128 * NTOK;
   static bool attr = false;
   static int sms = 0;
   if (!attr) {
-    cudaFuncSetAttribute(ln_vg_kernel<NST, NTOK>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES);
+    cudaFuncSetAttribute(ln_vg_kernel<NST, NTOK, SY>, cudaFuncAttributeMaxDynamicSharedMemorySize, BYTES);
     int nb = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, ln_vg_kernel<NST, NTOK>, THREADS, BYTES);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, ln_vg_kernel<NST, NTOK, SY>, THREADS, BYTES);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, lnw.device().index());
     TORCH_WARN("ln_vg_kernel<", NST, ",", NTOK, ">: ", BYTES, " B smem -> ", nb, " blocks/SM (", sms, " SMs)");
     attr = true;
   }
   const int grid = (int)std::min<long>(ntile, (long)sms * blocks_per_sm);
-  ln_vg_kernel<NST, NTOK><<<grid, THREADS, BYTES, at::cuda::getCurrentCUDAStream()>>>(lnw.data_ptr<float>(), lnb.data_ptr<float>(), (float)eps, N, S, ntile, xmap, ymap, wmap, vmap);
+  ln_vg_kernel<NST, NTOK, SY><<<grid, THREADS, BYTES, at::cuda::getCurrentCUDAStream()>>>(lnw.data_ptr<float>(), lnb.data_ptr<float>(), (float)eps, N, S, ntile, xmap, ymap, wmap, vmap);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-std::vector<torch::Tensor> ln_vg(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wv, double eps, int64_t blocks_per_sm, int64_t nst, int64_t ntok) {
+// store_y = false: y stays in shared memory (its readers normalise msa themselves, pwa_ln_rows.cuh)
+template <int NST, int NTOK, class... A>
+void launch_nst(bool store_y, const A&... a) {
+  if constexpr (NST == 3 && NTOK == 1) {
+    if (!store_y) return launch_nst_t<NST, NTOK, false>(a...);
+  }
+  TORCH_CHECK(store_y, "store_y = false is built for nst 3, ntok 1");
+  launch_nst_t<NST, NTOK, true>(a...);
+}
+
+std::vector<torch::Tensor> ln_vg(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wv, double eps, int64_t blocks_per_sm, int64_t nst, int64_t ntok, bool store_y) {
   TORCH_CHECK(m.is_cuda() && m.scalar_type() == torch::kBFloat16 && m.is_contiguous() && m.dim() == 3 && m.size(2) == D, "m: [S, N, 64] bf16 contiguous");
   TORCH_CHECK(wv.scalar_type() == torch::kBFloat16 && wv.is_contiguous() && wv.dim() == 2 && wv.size(0) == HC && wv.size(1) == D, "wv: [256, 64] bf16");
   TORCH_CHECK(lnw.scalar_type() == torch::kFloat && lnw.is_contiguous() && lnw.numel() == D && lnb.scalar_type() == torch::kFloat && lnb.is_contiguous() && lnb.numel() == D, "LN params: fp32[64]");
   const int S = (int)m.size(0), N = (int)m.size(1);
-  auto y = torch::empty_like(m);
+  auto y = store_y ? torch::empty_like(m) : torch::empty({0}, m.options());
   auto v = torch::empty({H, N, (long)S * C}, m.options());
   TORCH_CHECK(N % ntok == 0 && (ntok == 1 || ntok == 2), "N must be a multiple of ntok (1 or 2)");
   uint64_t gx[3] = {(uint64_t)D, (uint64_t)S, (uint64_t)N}, sx[2] = {(uint64_t)N * D * 2, (uint64_t)D * 2};   // (d, s, n) view: strides need not be monotonic
   uint32_t bx[3] = {D, BSR, (uint32_t)ntok};
   CUtensorMap xmap = enc(3, m.data_ptr(), gx, sx, bx, CU_TENSOR_MAP_SWIZZLE_128B, "x");
-  CUtensorMap ymap = enc(3, y.data_ptr(), gx, sx, bx, CU_TENSOR_MAP_SWIZZLE_128B, "y");
+  CUtensorMap ymap = store_y ? enc(3, y.data_ptr(), gx, sx, bx, CU_TENSOR_MAP_SWIZZLE_128B, "y") : xmap;
   uint64_t gw[2] = {(uint64_t)D, (uint64_t)HC}, sw[1] = {(uint64_t)D * 2};
   uint32_t bw[2] = {D, HC};
   CUtensorMap wmap = enc(2, wv.data_ptr(), gw, sw, bw, CU_TENSOR_MAP_SWIZZLE_128B, "wv");
@@ -337,12 +347,12 @@ std::vector<torch::Tensor> ln_vg(torch::Tensor m, torch::Tensor lnw, torch::Tens
   CUtensorMap vmap = enc(3, v.data_ptr(), gv, sv, bv, CU_TENSOR_MAP_SWIZZLE_64B, "v");
   const int ntile = (N / (int)ntok) * ((S + BSR - 1) / BSR);
   switch (nst * 10 + ntok) {
-    case 21: launch_nst<2, 1>(lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
-    case 31: launch_nst<3, 1>(lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
-    case 41: launch_nst<4, 1>(lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
-    case 22: launch_nst<2, 2>(lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
-    case 32: launch_nst<3, 2>(lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
-    case 42: launch_nst<4, 2>(lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
+    case 21: launch_nst<2, 1>(store_y, lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
+    case 31: launch_nst<3, 1>(store_y, lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
+    case 41: launch_nst<4, 1>(store_y, lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
+    case 22: launch_nst<2, 2>(store_y, lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
+    case 32: launch_nst<3, 2>(store_y, lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
+    case 42: launch_nst<4, 2>(store_y, lnw, lnb, eps, N, S, ntile, blocks_per_sm, xmap, ymap, wmap, vmap); break;
     default: TORCH_CHECK(false, "nst must be 2, 3 or 4 and ntok 1 or 2");
   }
   return {v, y};
@@ -350,5 +360,5 @@ std::vector<torch::Tensor> ln_vg(torch::Tensor m, torch::Tensor lnw, torch::Tens
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("ln_vg", &ln_vg, "LayerNorm + value projection: (v head-major [H,N,S*C], y [S,N,64])",
-          py::arg("m"), py::arg("lnw"), py::arg("lnb"), py::arg("wv"), py::arg("eps") = 1e-5, py::arg("blocks_per_sm") = 2, py::arg("nst") = 3, py::arg("ntok") = 1);
+          py::arg("m"), py::arg("lnw"), py::arg("lnb"), py::arg("wv"), py::arg("eps") = 1e-5, py::arg("blocks_per_sm") = 2, py::arg("nst") = 3, py::arg("ntok") = 1, py::arg("store_y") = true);
 }

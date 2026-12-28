@@ -66,6 +66,12 @@ __device__ unsigned long long g_trace[64];
 #ifndef SKEW
 #define SKEW 0   // 1: warpgroup 1 issues its first first-GEMM after warpgroup 0 (the two then ping-pong MMA against swiglu)
 #endif
+#ifndef CHAIN
+#define CHAIN 0   // 1: chained tiles and strict warpgroup turns (the default builds, _FWD_CHAIN of fused_sm90a.py); 0: the plain loop (the tail build)
+#endif
+#ifndef SIGMOID_TANH
+#define SIGMOID_TANH 0   // 1: sigmoid as 0.5 + 0.5 tanh.approx(a / 2), one MUFU operation; 0: rcp(1 + ex2(-a log2 e)), two
+#endif
 #ifndef ABL
 #define ABL 0   // timing ablation only (wrong results): 1 stop after LN, 2 no epilogue/store, 3 no GEMM chunks
 #endif
@@ -91,7 +97,7 @@ constexpr int F_X = NSLOT * F_SLOT, F_XB = 32768;                  // x  tile [1
 constexpr int F_XN = F_X + 2 * F_XB;                           // xn tile, double-buffered
 #if RESIDENT
 constexpr int F_BAR = F_X + F_XB;                             // single x buffer, no xn tile
-#elif LNFRAG == 1 || LNFRAG == 2
+#elif (LNFRAG == 1 || LNFRAG == 2) && !(CHAIN && FWD_SAVE)
 constexpr int F_BAR = F_XN;                                    // (no xn tile)
 #else
 constexpr int F_BAR = F_XN + 2 * F_XB;
@@ -104,7 +110,13 @@ TMN_DEVI float warp_sum(float x) {
   for (int k = 16; k; k >>= 1) x += __shfl_xor_sync(0xffffffffu, x, k);
   return x;
 }
-#if NEWTON
+#if SIGMOID_TANH
+TMN_DEVI float sigmoid_kit(float a) {
+  float t;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * a));
+  return fmaf(0.5f, t, 0.5f);
+}
+#elif NEWTON
 TMN_DEVI float rcp_newton(float d) {                  // d in [1, 8.6e37]: integer-subtract seed (<= 10 % off), three Newton steps -> fp32
   float r = __uint_as_float(0x7EF311C7u - __float_as_uint(d));
   r = r * fmaf(-d, r, 2.f); r = r * fmaf(-d, r, 2.f); r = r * fmaf(-d, r, 2.f);
@@ -173,7 +185,11 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
                      const __grid_constant__ CUtensorMap mout, const float* __restrict__ gamma, const float* __restrict__ beta,
                      __nv_bfloat16* __restrict__ xn, __nv_bfloat16* __restrict__ out,
                      float* __restrict__ rstd, float* __restrict__ c1, int M, int tiles, float eps, int save,
-                     const __nv_bfloat16* __restrict__ xin) {
+                     const __nv_bfloat16* __restrict__ xin
+#if FWD_SAVE
+                     , const __grid_constant__ CUtensorMap mxn                            // xn [M][128]: CHAIN stores it by TMA
+#endif
+                     ) {
   const FwdPar p{&mx, &mwa, &mwb, &mwst, &mout, gamma, beta, xn, out, rstd, c1, M, tiles};
   extern __shared__ __align__(1024) uint8_t sm[];
   const uint32_t su = smem_u32(sm);
@@ -219,6 +235,24 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
       tma_load_2d(b + F_WST + c * 8192, p.wst, w_full + s, c * 64, j * HS);     // Ws^T_j, [64 hs][128 d]
     }
   };
+#if CHAIN
+  uint64_t* ws_full = bars + 2 * NSLOT + 4;                // Ws^T_j has its own full barrier; w_cnt[NSLOT ..] counts its retirements
+  auto issue_ab = [&](uint32_t seq) {
+    const int s = (int)(seq % NSLOT), j = (int)(seq % NCH); uint8_t* b = sm + F_RING + s * F_SLOT;
+    mbar_arrive_expect_tx(w_full + s, 32768);
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      tma_load_2d(b + c * 16384, p.wa, w_full + s, c * 64, j * HS);            // rows 0..63 of the packed [Wa_j; Wb_j] tile
+      tma_load_2d(b + c * 16384 + 8192, p.wb, w_full + s, c * 64, j * HS);      // rows 64..127
+    }
+  };
+  auto issue_ws = [&](uint32_t seq) {
+    const int s = (int)(seq % NSLOT), j = (int)(seq % NCH); uint8_t* b = sm + F_RING + s * F_SLOT;
+    mbar_arrive_expect_tx(ws_full + s, 16384);
+#pragma unroll
+    for (int c = 0; c < 2; ++c) tma_load_2d(b + F_WST + c * 8192, p.wst, ws_full + s, c * 64, j * HS);     // Ws^T_j, [64 hs][128 d]
+  };
+#endif
   auto issue_x = [&](int i) {
     const int buf = i & 1, row = (cta + i * NCTA) * ROWS; uint8_t* b = sm + F_X + buf * F_XB;
     mbar_arrive_expect_tx(x_full + buf, 32768);
@@ -230,6 +264,9 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
   if (tid == 0) {                                          // descriptors first: the five fetches overlap the barrier setup
     tma_prefetch_desc(&mx); tma_prefetch_desc(&mwa); tma_prefetch_desc(&mwb); tma_prefetch_desc(&mwst); tma_prefetch_desc(&mout);
     for (int k = 0; k < NSLOT; ++k) { mbar_init(w_full + k, 1); mbar_init(w_free + k, 2); w_cnt[k] = 0; }
+#if CHAIN
+    for (int k = 0; k < NSLOT; ++k) { mbar_init(ws_full + k, 1); w_cnt[NSLOT + k] = 0; }
+#endif
     mbar_init(x_full, 1); mbar_init(x_full + 1, 1); mbar_init(x_free, 2); mbar_init(x_free + 1, 2);
     fence_barrier_init();
   }
@@ -245,7 +282,11 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
   TR(0);
   uint32_t wseq = 0;
   if (tid == 0) {
-#if XFIRST
+#if CHAIN
+    if (n_local > 0) issue_x(0);                           // the LayerNorm waits on x, not on the weights
+    for (uint32_t k = 0; k < (uint32_t)NSLOT; ++k) if (wmax > k) { issue_ab(k); issue_ws(k); }
+    if (n_local > 1) issue_x(1);
+#elif XFIRST
     if (n_local > 0 && !CPX) issue_x(0);                                        // the LayerNorm waits on x, not on the weights
     for (uint32_t k = 0; k < (uint32_t)NSLOT; ++k) if (wmax > k && ABL != 3) issue_w(k);
     if (!RESIDENT && n_local > 1) issue_x(1);
@@ -254,6 +295,215 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
     for (int i = 0; i < (RESIDENT ? 1 : 2) && i < n_local; ++i) issue_x(i);
 #endif
   }
+#if CHAIN
+  // ================================================================ chained tiles (CHAIN): what the default builds run
+  // The plain loop below leaves the tensor core idle ~15 % of the time at the tile boundaries (LayerNorm, residual add, the wait for the
+  // output's store) and lets the two warpgroups' wgmma chains collide or not as they happen to fall. Here
+  //   - the next tile's LayerNorm runs before the last squeeze of this tile, where no wgmma is in flight and the xn registers are dead, and
+  //     this tile's residual add + store run under the next tile's first expand: a boundary issues squeeze + expand like any other chunk;
+  //   - the warpgroups take strict turns on the tensor core (named barriers 5 and 6), a turn = squeeze j + expand j + 1; the other
+  //     warpgroup's SwiGLU, LayerNorm and epilogue fall into its partner's turn;
+  //   - [Wa_j; Wb_j] and Ws^T_j are two rings: each slot is refilled as soon as both warpgroups have retired its own GEMM, by whichever
+  //     does so last (nobody blocks). Ring latency is critical: refills issued after the SwiGLU cost half of the gain;
+  //   - the sigmoid is one MUFU operation (SIGMOID_TANH).
+  // ptxas serialises every wgmma of the kernel (C7514, 20-30 % slower) when a wgmma group is in flight over the loop's back-edge or over the
+  // "is there another tile" branch: hence the rotated loop and the last chunk written out twice. Check `-Xptxas -v` after any edit here.
+  // Ideas: colabfold-cuda af3/src/trans90.cuh and dev/opus/TECHNIQUES.md @ 147b299c (separate weight slots, one-MUFU silu, deferred store
+  // wait); no code is copied.
+  static_assert(LNFRAG == 1 && NSLOT == 2 && !RESIDENT && !SUBCH && !CPX && !GBSMEM && !STAGGER && !PDL,
+                "CHAIN is written for the fragment LayerNorm and the two-slot ring");
+  uint32_t af[8][4];                                       // xn of the current tile, the RS operand of every chunk's first GEMM
+  float acc[64], AB[64];
+#pragma unroll
+  for (int e = 0; e < 64; ++e) acc[e] = 0.f;               // defined before the pipeline; each tile's first squeeze overwrites it
+  const int mi = lane >> 3, mrow = wg * WGR + 16 * warp + 8 * (mi & 1) + (lane & 7);
+  auto x_addr = [&](uint32_t tile, int col) {              // ldmatrix / stmatrix row address of this lane in a swizzled 128-row tile
+    return tile + (col >> 6) * 16384 + swz128((uint32_t)mrow, (uint32_t)((col & 63) * 2));
+  };
+  auto last_to_retire = [&](int k) {                       // counter k: true for the warpgroup that retires the slot second
+    uint32_t old;
+    asm volatile("atom.add.acq_rel.cta.shared::cta.u32 %0, [%1], 1;" : "=r"(old) : "r"(smem_u32(w_cnt + k)) : "memory");
+    if (old == 1) asm volatile("st.shared::cta.u32 [%0], 0;" :: "r"(smem_u32(w_cnt + k)) : "memory");
+    return old == 1;
+  };
+  auto turn_take = [&](bool first) {
+    if (wg == 1) asm volatile("bar.sync 5, 256;\n" ::: "memory");
+    else if (!first) asm volatile("bar.sync 6, 256;\n" ::: "memory");
+  };
+  auto turn_pass = [&](bool last) {                        // the kernel's last turn has nobody to pass to
+    if (wg == 0) asm volatile("bar.arrive 5, 256;\n" ::: "memory");
+    else if (!last) asm volatile("bar.arrive 6, 256;\n" ::: "memory");
+  };
+  auto ln_tile = [&](int i) {
+    const int buf = i & 1;
+    const uint32_t xu = su + F_X + buf * F_XB;
+    mbar_wait(x_full + buf, (i >> 1) & 1);
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) ldsm_x4(af[ks], x_addr(xu, 8 * (2 * ks + (mi >> 1))));
+    const int q = lane & 3;
+    float s2[2], mean2[2], v2[2], rs2[2];
+#pragma unroll
+    for (int R = 0; R < 2; ++R) {
+      float s_ = 0.f;
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) s_ += (bf16lo(af[ks][R]) + bf16hi(af[ks][R])) + (bf16lo(af[ks][R + 2]) + bf16hi(af[ks][R + 2]));
+      s2[R] = s_;
+    }
+#pragma unroll
+    for (int o = 1; o <= 2; o <<= 1)
+#pragma unroll
+      for (int R = 0; R < 2; ++R) s2[R] += __shfl_xor_sync(0xffffffffu, s2[R], o);
+#pragma unroll
+    for (int R = 0; R < 2; ++R) {
+      mean2[R] = s2[R] * (1.f / D_);
+      float q_ = 0.f;
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        float d;
+        d = bf16lo(af[ks][R]) - mean2[R]; q_ += d * d;
+        d = bf16hi(af[ks][R]) - mean2[R]; q_ += d * d;
+        d = bf16lo(af[ks][R + 2]) - mean2[R]; q_ += d * d;
+        d = bf16hi(af[ks][R + 2]) - mean2[R]; q_ += d * d;
+      }
+      v2[R] = q_;
+    }
+#pragma unroll
+    for (int o = 1; o <= 2; o <<= 1)
+#pragma unroll
+      for (int R = 0; R < 2; ++R) v2[R] += __shfl_xor_sync(0xffffffffu, v2[R], o);
+#pragma unroll
+    for (int R = 0; R < 2; ++R) rs2[R] = rsqrtf(v2[R] * (1.f / D_) + eps);
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      const float2 g0 = *reinterpret_cast<const float2*>(p.gamma + 16 * ks + 2 * q), g1 = *reinterpret_cast<const float2*>(p.gamma + 16 * ks + 8 + 2 * q);
+      const float2 b0 = *reinterpret_cast<const float2*>(p.beta + 16 * ks + 2 * q), b1 = *reinterpret_cast<const float2*>(p.beta + 16 * ks + 8 + 2 * q);
+#pragma unroll
+      for (int R = 0; R < 2; ++R) {
+        const uint32_t u0 = af[ks][R], u1 = af[ks][R + 2];
+        af[ks][R] = pack_bf16((bf16lo(u0) - mean2[R]) * rs2[R] * g0.x + b0.x, (bf16hi(u0) - mean2[R]) * rs2[R] * g0.y + b0.y);
+        af[ks][R + 2] = pack_bf16((bf16lo(u1) - mean2[R]) * rs2[R] * g1.x + b1.x, (bf16hi(u1) - mean2[R]) * rs2[R] * g1.y + b1.y);
+      }
+    }
+#if FWD_SAVE
+    {   // the backward's xn (staged in its own tile, one TMA store per warpgroup) and LayerNorm statistics
+      const int trow = (cta + i * NCTA) * ROWS;
+      const uint32_t xnu = su + F_XN + buf * F_XB;
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) stsm_x4(x_addr(xnu, 8 * (2 * ks + (mi >> 1))), af[ks][0], af[ks][1], af[ks][2], af[ks][3]);
+      if (q == 0) {
+#pragma unroll
+        for (int R = 0; R < 2; ++R) { const int gr = trow + wg * WGR + 16 * warp + (lane >> 2) + 8 * R; p.rstd[gr] = rs2[R]; p.c1[gr] = mean2[R] * rs2[R]; }
+      }
+      fence_proxy_async();
+      named_bar_sync(1 + wg, 128);
+      if (wtid == 0) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) tma_store_2d(&mxn, sm + F_XN + buf * F_XB + c * 16384 + wg * 8192, c * 64, trow + wg * WGR);
+        tma_store_commit();
+      }
+    }
+#endif
+  };
+  auto epilogue = [&](int i) {                             // out = bf16(x + acc), in place over the x tile, one TMA store per warpgroup half
+    const int buf = i & 1, trow = (cta + i * NCTA) * ROWS;
+    const uint32_t xu = su + F_X + buf * F_XB;
+#pragma unroll
+    for (int gb = 0; gb < 8; gb += 4) {                    // four ldmatrix.x4 in flight: one at a time exposes every load's latency
+      uint32_t xr[4][4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) ldsm_x4(xr[u], x_addr(xu, 8 * (2 * (gb + u) + (mi >> 1))));
+#pragma unroll
+      for (int u = 0; u < 4; ++u)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int e = 8 * (gb + u) + 2 * r;
+          xr[u][r] = pack_bf16(bf16lo(xr[u][r]) + acc[e], bf16hi(xr[u][r]) + acc[e + 1]);
+        }
+#pragma unroll
+      for (int u = 0; u < 4; ++u) stsm_x4(x_addr(xu, 8 * (2 * (gb + u) + (mi >> 1))), xr[u][0], xr[u][1], xr[u][2], xr[u][3]);
+    }
+    fence_proxy_async();
+    named_bar_sync(1 + wg, 128);
+    if (wtid == 0) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) tma_store_2d(p.outm, sm + F_X + buf * F_XB + c * 16384 + wg * 8192, c * 64, trow + wg * WGR);
+      tma_store_commit();
+    }
+  };
+  // [a | b] = xn [Wa_j; Wb_j]^T within the turn its squeeze took; `ep`: the previous tile's epilogue runs under it
+  auto expand = [&](int i, int j, bool first, bool ep) {
+    const int s = (int)(wseq % NSLOT);
+    const uint32_t slot = su + F_RING + s * F_SLOT;
+    mbar_wait(w_full + s, (uint32_t)((wseq / NSLOT) & 1));
+#pragma unroll
+    for (int e = 0; e < 64; ++e) AB[e] = 0.f;
+    fence_regs(AB); fence_regs(acc);
+    if (first) turn_take(true);
+    wgmma_fence();
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      const uint64_t bdk = dk128(slot, ks);
+      mma128_rs_k(AB, af[ks], (uint32_t)bdk, (uint32_t)(bdk >> 32), 0u, ks > 0);
+      if (ks == 6) turn_pass(false);                       // one step early: covers the partner's wake-up
+    }
+    wgmma_commit();
+    wgmma_wait<1>(); fence_regs(acc);                      // the previous chunk's squeeze has retired
+    if (!first && wtid == 0 && wseq - 1 + NSLOT < wmax && last_to_retire(NSLOT + (int)((wseq - 1) % NSLOT))) issue_ws(wseq - 1 + NSLOT);
+    if (ep) epilogue(i - 1);
+    wgmma_wait<0>();
+    if (wtid == 0 && wseq + NSLOT < wmax && last_to_retire(s)) issue_ab(wseq + NSLOT);
+    fence_regs(AB);
+  };
+  // h_j = bf16(silu(a) b) in registers, then acc += h_j Ws^T_j at the head of the next turn; `last`: no tile follows this chunk
+  auto squeeze = [&](int i, int j, bool last) {
+    const int s = (int)(wseq % NSLOT);
+    const uint32_t slot = su + F_RING + s * F_SLOT;
+    uint32_t fh[4][4];
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int e = 4 * g + 2 * r;                       // C group g holds a, group g + 8 holds b
+        fh[g >> 1][2 * (g & 1) + r] = pack_bf16(AB[e] * sigmoid_kit(AB[e]) * AB[e + 32], AB[e + 1] * sigmoid_kit(AB[e + 1]) * AB[e + 33]);
+      }
+    mbar_wait(ws_full + s, (uint32_t)((wseq / NSLOT) & 1));
+    if (j + 1 == NCH && !last) ln_tile(i + 1);
+    if (!last) mbar_wait(w_full + (int)((wseq + 1) % NSLOT), (uint32_t)(((wseq + 1) / NSLOT) & 1));   // nothing to wait for within the turn
+    turn_take(false);
+    fence_regs(acc); wgmma_fence();
+    {
+      const uint64_t bd = dsc_(slot + F_WST, 8192, 1024);  // Ws^T_j is [K = 64 hs][N = 128 d]
+      const uint32_t blo = (uint32_t)bd, bhi = (uint32_t)(bd >> 32);
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) mma128_rs(acc, fh[ks], blo, bhi, (uint32_t)(ks * 2048) >> 4, j > 0 || ks > 0);
+    }
+    wgmma_commit();
+    if (last) turn_pass(true);
+    if (i > 0) {                                           // the previous tile's stores have read their buffers: refill x
+      const int buf = (i - 1) & 1;
+      if (j == 1 && wtid == 0) { tma_store_wait_all(); mbar_arrive(x_free + buf); }
+      if (j == 2 && tid == 0 && i + 1 < n_local) { mbar_wait(x_free + buf, ((i - 1) >> 1) & 1); issue_x(i + 1); }
+    }
+    ++wseq;
+  };
+  if (n_local > 0) {
+    ln_tile(0);
+    expand(0, 0, true, false);
+    for (int i = 0;; ++i) {                                // here no wgmma group is in flight
+#pragma unroll                                             // unrolled: ptxas aliases a loop-carried RS operand
+      for (int j = 0; j + 1 < NCH; ++j) { squeeze(i, j, false); expand(i, j + 1, false, false); }
+      if (i + 1 >= n_local) {
+        squeeze(i, NCH - 1, true);
+        wgmma_wait<0>(); fence_regs(acc);
+        epilogue(i);
+        break;
+      }
+      squeeze(i, NCH - 1, false);                          // with the LayerNorm of tile i + 1
+      expand(i + 1, 0, false, true);                       // with the epilogue of tile i
+    }
+    if (wtid == 0) tma_store_wait_all();
+  }
+#else
   // LayerNorm mapping: this thread owns columns 4 lane .. 4 lane + 3 of rows 16 warp + ii (ii < 16) of its warpgroup's half
   const int c0 = 4 * lane;
   const uint32_t xcol = (uint32_t)(c0 >> 6) * 16384 + (uint32_t)(((c0 & 63) * 2) & 15);
@@ -639,6 +889,7 @@ transition_fwd_fused(const __grid_constant__ CUtensorMap mx, const __grid_consta
     }
     if (tid == 0 && i + 2 < n_local) { mbar_wait(x_free + buf, (i >> 1) & 1); issue_x(i + 2); }
   }
+#endif
 }
 
 // ================================================================================== SPLIT2: 64-row tile, hidden split over the two
@@ -857,11 +1108,20 @@ int transition_fused_fwd_ctas() { return NCTA; }
 int transition_fused_fwd_rows() { return SPLIT2 ? 64 : ROWS; }
 bool transition_fused_fwd_saves_xn() { return FWD_SAVE != 0; }
 
+#if FWD_SAVE
+#define FWD_XN_ARG , mxn
+#else
+#define FWD_XN_ARG
+#endif
 void transition_fused_fwd_launch(
     const CUtensorMap& mx, const CUtensorMap& mwa, const CUtensorMap& mwb,
     const CUtensorMap& mwst, const CUtensorMap& mout,
     const float* gamma, const float* beta, __nv_bfloat16* xn, __nv_bfloat16* out,
-    float* rstd, float* c1, int M, int tiles, float eps, const __nv_bfloat16* xin, cudaStream_t stream) {
+    float* rstd, float* c1, int M, int tiles, float eps, const __nv_bfloat16* xin, cudaStream_t stream
+#if FWD_SAVE
+    , const CUtensorMap& mxn
+#endif
+    ) {
   const int save = FWD_SAVE != 0;                        // the inference build (FWD_SAVE = 0) is always launched with save = 0
 #if SPLIT2
   {
@@ -897,11 +1157,11 @@ void transition_fused_fwd_launch(
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr; cfg.numAttrs = 1;
-    cudaError_t e = cudaLaunchKernelEx(&cfg, transition_fwd_fused, mx, mwa, mwb, mwst, mout, gamma, beta, xn, out, rstd, c1, M, tiles, eps, save, xin);
+    cudaError_t e = cudaLaunchKernelEx(&cfg, transition_fwd_fused, mx, mwa, mwb, mwst, mout, gamma, beta, xn, out, rstd, c1, M, tiles, eps, save, xin FWD_XN_ARG);
     if (e != cudaSuccess) throw std::runtime_error(std::string("transition_fwd_fused launch: ") + cudaGetErrorString(e));
   }
 #else
   transition_fwd_fused<<<(tiles < NCTA ? tiles : NCTA), 256, SMEM_BYTES, stream>>>(   // only the CTAs that have a tile
-      mx, mwa, mwb, mwst, mout, gamma, beta, xn, out, rstd, c1, M, tiles, eps, save, xin);
+      mx, mwa, mwb, mwst, mout, gamma, beta, xn, out, rstd, c1, M, tiles, eps, save, xin FWD_XN_ARG);
 #endif
 }

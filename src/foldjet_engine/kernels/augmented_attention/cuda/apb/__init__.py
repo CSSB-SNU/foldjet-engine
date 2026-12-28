@@ -150,6 +150,8 @@ def pair_bias(
     neg: float,
     saved: bool = False,
     padded: int | None = None,
+    out=None,
+    once: bool = False,
 ):
     """bias [H, L, L] bf16 = wf . LN(pair) (no LN affine: fold its weight into ``wf`` [H, dp] bf16; dp 128 with H = 8, 12, 16 or 24,
     or a wide pair of ``PAIR_WIDTHS``), ``neg`` on the keys where ``mask`` [L] is False. pair2d [L L, dp] bf16 contiguous, L a
@@ -157,46 +159,88 @@ def pair_bias(
     what ``pair_bias_bwd`` reads for a wide pair.
 
     On an A100 (H = 8, 12 or 16; dp 128; any L): ``padded`` (default L) is the attention core's length, L rounded up to a multiple of
-    128; the bias is [H, padded, padded] with ``neg`` on every key >= L and in every query row >= L."""
+    128; the bias is [H, padded, padded] with ``neg`` on every key >= L and in every query row >= L.
+
+    ``out``: the buffers written, instead of new tensors: the bias, with ``saved`` the tuple (bias, row stats, unmasked bias) -- a caller
+    that launches this on a side stream allocates them on its own. ``once`` (H100): the pair loads are marked L2 evict_first (the same
+    bits): the pair is read once, so its lines leave before the planes and the residual stream around it."""
     n = L if padded is None else padded
-    out = torch.empty(wf.shape[0], n, n, device=pair2d.device, dtype=torch.bfloat16)
+    if saved and out is not None:
+        out, st, bu = out
+    elif out is None:
+        out = torch.empty(wf.shape[0], n, n, device=pair2d.device, dtype=torch.bfloat16)
+        if saved:
+            st = torch.empty(L * L, 2, device=pair2d.device, dtype=torch.float32)
+            bu = torch.empty(wf.shape[0], L, L, device=pair2d.device, dtype=torch.float32)
     if not saved:
         if is_x(*wf.shape):  # H100 inference (``X_PAIRS``)
-            ext_x().pair_bias_fwd_x(pair2d, wf, mask, out, 1, int(L), 0, float(eps), float(neg))
+            ext_x().pair_bias_fwd_x(pair2d, wf, mask, out, 1, int(L), 0, float(eps), float(neg), bool(once))
+        elif once:
+            ext().pair_bias_fwd_ex(pair2d, wf, mask, out, None, None, 1, int(L), 0, float(eps), float(neg), True)
         else:
             ext().pair_bias_fwd(pair2d, wf, mask, out, int(L), float(eps), float(neg))
         return out
-    st = torch.empty(L * L, 2, device=pair2d.device, dtype=torch.float32)
-    bu = torch.empty(wf.shape[0], L, L, device=pair2d.device, dtype=torch.float32)
     if is_x(*wf.shape):  # H100 (``X_CASES``)
-        ext_x().pair_bias_fwd_train_x(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
+        ext_x().pair_bias_fwd_train_x(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg), bool(once))
+    elif once:
+        ext().pair_bias_fwd_ex(pair2d, wf, mask, out, st, bu, 1, int(L), 0, float(eps), float(neg), True)
     else:
         ext().pair_bias_fwd_train(pair2d, wf, mask, out, st, bu, int(L), float(eps), float(neg))
     return out, st, bu
 
 
-def pair_bias_batch(pair: torch.Tensor, wf: torch.Tensor, mask: torch.Tensor | None, eps: float, neg: float) -> torch.Tensor:
+def pair_bias_batch(
+    pair: torch.Tensor,
+    wf: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+    neg: float,
+    out: torch.Tensor | None = None,
+    once: bool = False,
+) -> torch.Tensor:
     """``pair_bias`` over a batch of pairs in one launch (H100 / B200 builds): pair [NB, L, L, dp] bf16 contiguous, mask [NB, L] bool
     contiguous or None -> bias [H, NB, L, L] bf16 (head-major, then the batch row: the inference core's per-sample bias groups,
-    ``attn_inf(..., S=NB, nbg=NB)``); batch row b's planes are exactly ``pair_bias(pair[b], ..., mask[b])``'s."""
+    ``attn_inf(..., S=NB, nbg=NB)``); batch row b's planes are exactly ``pair_bias(pair[b], ..., mask[b])``'s.
+    ``out`` / ``once``: as ``pair_bias``."""
     nb, L = pair.shape[0], pair.shape[1]
-    out = torch.empty(wf.shape[0], nb, L, L, device=pair.device, dtype=torch.bfloat16)
+    if out is None:
+        out = torch.empty(wf.shape[0], nb, L, L, device=pair.device, dtype=torch.bfloat16)
     if is_x(*wf.shape):  # H100 inference (``X_PAIRS``)
-        ext_x().pair_bias_fwd_x(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), 0, float(eps), float(neg))
+        ext_x().pair_bias_fwd_x(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), 0, float(eps), float(neg), bool(once))
+    elif once:
+        ext().pair_bias_fwd_ex(
+            pair.view(nb * L * L, wf.shape[1]), wf, mask, out, None, None, int(nb), int(L), 0, float(eps), float(neg), True
+        )
     else:
         ext().pair_bias_fwd_batch(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), float(eps), float(neg))
     return out
 
 
-def pair_bias_padded(pair: torch.Tensor, wf: torch.Tensor, mask: torch.Tensor | None, eps: float, neg: float, lo: int) -> torch.Tensor:
+def pair_bias_padded(
+    pair: torch.Tensor,
+    wf: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+    neg: float,
+    lo: int,
+    out: torch.Tensor | None = None,
+    once: bool = False,
+) -> torch.Tensor:
     """``pair_bias`` / ``pair_bias_batch`` (H100 / B200 builds) of a ragged length: pair [NB, L, L, dp] bf16 contiguous, mask [NB, L] bool or
     None -> bias [H, NB, lo, lo] bf16 with ``lo`` >= L (a multiple of 8). The pair is read as it is (no padded copy): the kernel writes the
     real [L, L] block of every plane (the same bits as ``pair_bias`` at length L), the rest is filled here: ``neg`` on every key >= L, 0 on
-    the real keys of the pad query rows (finite rows: the caller drops them)."""
+    the real keys of the pad query rows (finite rows: the caller drops them). ``out`` / ``once``: as ``pair_bias``."""
     nb, L = pair.shape[0], pair.shape[1]
-    out = torch.empty(wf.shape[0], nb, lo, lo, device=pair.device, dtype=torch.bfloat16)
+    if out is None:
+        out = torch.empty(wf.shape[0], nb, lo, lo, device=pair.device, dtype=torch.bfloat16)
     if is_x(*wf.shape):  # H100 inference (``X_PAIRS``)
-        ext_x().pair_bias_fwd_x(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), int(lo), float(eps), float(neg))
+        ext_x().pair_bias_fwd_x(
+            pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), int(lo), float(eps), float(neg), bool(once)
+        )
+    elif once:
+        ext().pair_bias_fwd_ex(
+            pair.view(nb * L * L, wf.shape[1]), wf, mask, out, None, None, int(nb), int(L), int(lo), float(eps), float(neg), True
+        )
     else:
         ext().pair_bias_fwd_batch_ld(pair.view(nb * L * L, wf.shape[1]), wf, mask, out, int(nb), int(L), int(lo), float(eps), float(neg))
     if lo > L:
@@ -238,8 +282,8 @@ def pair_bias_bwd(
     """(dpair [L L, dp] bf16, dWf [H, dp] fp32, per-head dbias sums [H]) of ``pair_bias`` (without the mask: masked keys
     carry zero dbias). dWf and the sums are added into ``acc`` (``acc_n(H, d, dp)`` floats, zeroed by the caller) when given; the
     returned dWf / sums are views of it. A wide pair (dp > 128) takes ``saved`` = (row stats, unmasked bias) of its forward.
-    A100: ``grid`` CTAs of the persistent pass (0: the full occupancy). ``out``: a contiguous [L L, dp] buffer dpair is written into
-    (a batch row of the caller's gradient; default a new tensor)."""
+    A100 and H100: ``grid`` CTAs of the persistent pass (0: the full occupancy; H100: ``acc`` has min(grid, pair_bwd_blocks) partial
+    rows). ``out``: a contiguous [L L, dp] buffer dpair is written into (a batch row of the caller's gradient; default a new tensor)."""
     heads, dp = wf.shape
     if acc is None:
         acc = torch.zeros(acc_n(heads, d, dp), device=pair2d.device)
@@ -251,6 +295,9 @@ def pair_bias_bwd(
     else:
         st, bu = saved
         e = ext()
+        if grid > 0:  # H100
+            e.pair_bias_bwd_wide_grid(pair2d, dbias.contiguous(), wf, st, bu, dz, acc, int(L), int(d), int(grid))
+            return dz, None, None
         # B200: every 128-column chunk in one launch (apb_rows_sm100.cu pair_bias_bwd_wide1; its partial rows: pair_bwd_wide1_blocks)
         wide = getattr(e, "pair_bias_bwd_wide1", None)
         (wide or e.pair_bias_bwd_wide)(pair2d, dbias.contiguous(), wf, st, bu, dz, acc, int(L), int(d))
