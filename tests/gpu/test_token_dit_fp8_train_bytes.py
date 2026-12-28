@@ -119,9 +119,9 @@ def test_bytes_preset_and_gate() -> None:
     F.PLACES, F.MIN_ROWS = F.parse("fast,nox"), 16384
     try:
         # below the row gate: only the byte reductions (nox asked, hsave by default)
-        assert F.active(1024, 768, False, True, True) == frozenset(("nox", "hsave"))
+        assert F.active(1024, 768, False, True, True) == frozenset(("nox",)) | F.DEFAULT_BYTES
         assert F.active(32768, 768, False, True, True) == F.PLACES | F.DEFAULT_BYTES
-        assert F.active(32768, 768, True, True, True) == frozenset()  # fp32: none
+        assert F.active(32768, 768, True, True, True) == F.DEFAULT_BYTES  # fp32: the byte reductions, no FP8
     finally:
         F.PLACES, F.MIN_ROWS = old
 
@@ -152,8 +152,8 @@ def test_rx1_keeps_no_fp32_x1() -> None:
     m = _master()
     n_f32 = {}
     for places in ("nox", "nox,rx1"):
-        old = F.PLACES, F.MIN_ROWS
-        F.PLACES, F.MIN_ROWS = F.parse(places), 0
+        old = F.PLACES, F.MIN_ROWS, F.DEFAULT_BYTES
+        F.PLACES, F.MIN_ROWS, F.DEFAULT_BYTES = F.parse(places), 0, frozenset()  # (the shipped default keeps no x1 either)
         try:
             inp = m.make_inputs(
                 length=128,
@@ -174,22 +174,22 @@ def test_rx1_keeps_no_fp32_x1() -> None:
                 t.numel() * t.element_size() for t in saved if t is not None and t.dtype == torch.float32 and t.shape[-1:] == (768,)
             )
         finally:
-            F.PLACES, F.MIN_ROWS = old
+            F.PLACES, F.MIN_ROWS, F.DEFAULT_BYTES = old
     assert n_f32["nox,rx1"] < n_f32["nox"]
 
 
 @pytest.mark.skipif(not _h100(), reason="H100 (sm_90) token DiT")
 @pytest.mark.parametrize("A,L", [(8, 128), (6, 200), (48, 128)])
 def test_default_route_takes_the_byte_reductions_and_is_unchanged(A: int, L: int) -> None:
-    """Release candidate: with no switch the H100 bf16 block runs nox + hsave and equals the route without them bit for bit."""
+    """Release candidate: with no switch the H100 bf16 block runs nox + hsave + rx1b and equals the route without them bit for bit."""
     F = _F()
-    assert frozenset(("nox", "hsave")) == F.DEFAULT_BYTES
+    assert frozenset(("nox", "hsave", "rx1b")) == F.DEFAULT_BYTES
     old = F.PLACES
     F.PLACES = frozenset()
     try:
-        assert F.active(32768, 768, False, True, True) == frozenset(("nox", "hsave"))
-        assert F.active(32768, 768, True, True, True) == frozenset()  # fp32: none
-        assert F.active(32768, 768, False, False, True) == frozenset()  # non-default options: none
+        assert F.active(32768, 768, False, True, True) == F.DEFAULT_BYTES
+        assert F.active(32768, 768, True, True, True) == F.DEFAULT_BYTES  # fp32: the byte reductions, no FP8
+        assert F.active(32768, 768, False, False, True) == F.DEFAULT_BYTES  # non-default options: likewise
         assert F.active(32768, 768, False, True, False) == frozenset()  # not H100: none
     finally:
         F.PLACES = old

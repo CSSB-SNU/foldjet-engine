@@ -6,6 +6,7 @@
 //   dV += P^T dO      dK += dS^T Q / log2 e         dbias += dS (summed over the samples with L2 atomics)
 // dbias is accumulated TRANSPOSED, [H, L(key), L(query)], so a thread's two adjacent queries are one v2 red.
 #include "tmn_kernels.cuh"
+#include "attn_qkb.cuh"
 using namespace tmn; using namespace tmn::sm90;
 
 #ifndef TOKEN_EMPTY_UNIFORM
@@ -198,8 +199,12 @@ constexpr int ST_BYTES = (OFF_LD + 2 * QB * 4 + 1023) / 1024 * 1024;   // 128-B 
 constexpr int OFF_KV = STAGES * ST_BYTES, KVS = KVSS ? 2 : 1;       // K and V tiles (64 NWG keys each) of KVS jobs
 constexpr int SKV = 64 * NWG * 128;
 constexpr int SRX = 128 * NWG * 16 * 4;                              // one sender's bf16 dS tile: 16 words a thread
-constexpr int OFF_RX = OFF_KV + KVS * 2 * SKV, OFF_BARS = OFF_RX + (DBC - 1) * SRX;
-constexpr int OFF_OUT = OFF_BARS + 256, OUT_BYTES = DIRECT ? 0 : 2 * NWG * 64 * DH * (BWD_BF16 ? 2 : 4);   // the dK / dV staging tiles
+// QKB = 2: the job's raw k projection for the QK-norm backward at the end of the job, two slots: slot t % 2 is refilled for job t once every warp
+// holds the K / V of job t - 1 in registers, and by then it is past the epilogue of job t - 2
+constexpr bool QX = QKB == 2 && !DIRECT, OBF = BWD_BF16 || QKB;      // OBF: dK / dV leave as bf16
+static_assert(!QX || !KVSS, "the raw k slots are recycled with the K / V registers");
+constexpr int OFF_KX = OFF_KV + KVS * 2 * SKV, OFF_RX = OFF_KX + (QX ? 2 * SKV : 0), OFF_BARS = OFF_RX + (DBC - 1) * SRX;
+constexpr int OFF_OUT = OFF_BARS + 256, OUT_BYTES = DIRECT ? 0 : 2 * NWG * 64 * DH * (OBF ? 2 : 4);   // the dK / dV staging tiles
 
 // what a CTA works on: job = (sample, key tile, head), heads fastest: the 16 heads of a dK / dV row are written together, so whole rows leave L2
 // for DRAM, and a sample's q / dO rows are read once for all its key tiles (samples fastest under DBC: a cluster holds DBC samples)
@@ -219,6 +224,13 @@ struct Job {
 // a job's K / V and first query blocks land under the previous job's last blocks. dK / dV leave by TMA from a staging tile, under the next
 // job. Inside a job, block n's dV / dK products run under block n + 1's seeding and S / dP products. None of this changes the order of a
 // dK / dV accumulation: the bits are those of one CTA a job with every step waited for.
+#if QKB == 2
+#define QKB_KX_PARAM , const __grid_constant__ CUtensorMap mkx   // the raw k projection
+#define QKB_KX_ARG , mkx
+#else
+#define QKB_KX_PARAM
+#define QKB_KX_ARG
+#endif
 template <bool B> struct OutElem { using type = float; };
 template <> struct OutElem<true> { using type = __nv_bfloat16; };
 
@@ -229,7 +241,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
                 const __grid_constant__ CUtensorMap mbias, const __grid_constant__ CUtensorMap mdk,
                 const __grid_constant__ CUtensorMap mdv, const float* __restrict__ KM, const float* __restrict__ LSE,
                 const float* __restrict__ DD, float* __restrict__ DK, float* __restrict__ DV, float* __restrict__ DBT,
-                int L, int H, int A, int nt) {
+                int L, int H, int A, int nt QKB_PARAM QKB_KX_PARAM) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* sm = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + OFF_BARS);
@@ -269,7 +281,10 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         const Job jb = Job::at((int)blockIdx.x + t * ngrid, H, A, nt);
         const int ks = t % KVS;
         if (t >= KVS) mbar_wait(&kvfree[ks], (t / KVS - 1) & 1);
-        mbar_arrive_expect_tx(&kvbar[ks], 2 * 64 * NWG * QW * 2);
+        mbar_arrive_expect_tx(&kvbar[ks], (QX ? 3 : 2) * 64 * NWG * QW * 2);
+#if QKB == 2
+        if (QX) tma_load_2d(sm + OFF_KX + t % 2 * SKV, &mkx, &kvbar[ks], jb.qcol, jb.samp * L + jb.k0);
+#endif
         tma_load_2d(sm + OFF_KV + ks * 2 * SKV, &mk, &kvbar[ks], jb.qcol, jb.samp * L + jb.k0);
         tma_load_2d(sm + OFF_KV + (2 * ks + 1) * SKV, &mv, &kvbar[ks], jb.qcol, jb.samp * L + jb.k0);
         for (int n = 0; n < nblocks; ++n, ++g) {
@@ -314,6 +329,11 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     if (HASM) { m[0] = KM[(size_t)j.samp * L + j.k0 + wg * 64 + r0]; m[1] = KM[(size_t)j.samp * L + j.k0 + wg * 64 + r0 + 8]; }
   };
   load_mask(kmn, jb);
+#if QKB
+  float rrc[2] = {0.f, 0.f}, rrn[2] = {0.f, 0.f};                    // QKB = 2: 1 / rms of the two rows, this job's and the next job's
+  auto load_rr = [&](const Job& j) { qkb_load_rr<DH, DM>(rrn, 1, (size_t)j.samp * L + j.k0 + wg * 64, j.head, warp, lane >> 2, qkb); };
+  if (QX) load_rr(jb);
+#endif
 
   const uint32_t nring = njobs * nblocks;
   // give block g's stage back to the producer: every consumer warp arrives, each after its own wgmma_wait and its own shared reads, so the
@@ -327,11 +347,21 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
 
   // dK / dV leave by TMA from a staging tile (64 rows x DH a warpgroup and tensor): scattered 32-byte st.global runs cost more than the
   // whole rest of the kernel. The copy runs under the next job; its staging tile is free once the elected thread's wait_group.read returns.
-  using OutT = typename OutElem<BWD_BF16>::type;
+  using OutT = typename OutElem<OBF>::type;
   constexpr int OPITCH = DH * (int)sizeof(OutT), OTILE = 64 * OPITCH;
-  auto stage_out = [&](const Job& j) {
+  auto stage_out = [&](const Job& j, int t) {
     const uint32_t sk = sbase + OFF_OUT + 2 * wg * OTILE, sv = sk + OTILE;
+#if QKB
+    const size_t tile0 = (size_t)j.samp * L + j.k0 + wg * 64;        // the finished job's first token row (jb may be it no longer)
+#endif
     if constexpr (DIRECT) {
+#if QKB
+      QkbRows<DH> qx;
+      qkb_load<DH, DM>(qx, 1, tile0, j.head, warp, lane, lane >> 2, qkb);
+      qkb_store<DH, DM>(dk, qx, RL2E, 1, tile0, j.head, warp, lane, lane >> 2, qkb);   // dK -> the QK-norm backward -> dqkvg
+      qkb_store_v<DH, DM>(dv, tile0, j.head, warp, lane, lane >> 2, qkb);
+      return;
+#endif
       OutT* gk = reinterpret_cast<OutT*>(DK); OutT* gv = reinterpret_cast<OutT*>(DV);
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -359,8 +389,8 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
       for (int i = 0; i < DH / 8; ++i) {
         const float k0_ = dk[4 * i + 2 * h] * RL2E, k1_ = dk[4 * i + 2 * h + 1] * RL2E, v0_ = dv[4 * i + 2 * h], v1_ = dv[4 * i + 2 * h + 1];
         const int o = at + i * 8 * (int)sizeof(OutT);
-        if constexpr (BWD_BF16) {
-          sts32(sk + o, __floats2bfloat162_rn(k0_, k1_));
+        if constexpr (OBF) {
+          if (QKB != 2) sts32(sk + o, __floats2bfloat162_rn(k0_, k1_));
           sts32(sv + o, __floats2bfloat162_rn(v0_, v1_));
         } else {
           sts64f(sk + o, k0_, k1_);
@@ -368,6 +398,22 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         }
       }
     }
+#if QKB == 2
+    {                                                                // dK -> the QK-norm backward -> the staging tile
+      QkbRows<DH> qx;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        qx.rr[h] = rrc[h];
+#pragma unroll
+        for (int i = 0; i < DH / 8; ++i)
+          qx.x[h][i] = *reinterpret_cast<const uint32_t*>(sm + OFF_KX + t % 2 * SKV + wg * 8192 + sw128(r0 + 8 * h, (8 * i + cb) * 2));
+      }
+      qkb_finish<DH, DM>(dk, qx, RL2E, 1, tile0, j.head, warp, lane, qkb, [&](int h, const uint32_t (&out)[DH / 8]) {
+#pragma unroll
+        for (int i = 0; i < DH / 8; ++i) *reinterpret_cast<uint32_t*>(sm + OFF_OUT + 2 * wg * OTILE + (r0 + 8 * h) * OPITCH + (8 * i + cb) * 2) = out[i];
+      });
+    }
+#endif
     fence_proxy_async();
     named_bar_sync(2 + wg, 128);
     if (wt == 0) {
@@ -415,6 +461,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         }
       }
     }
+    def_acc(dp, n);
     wgmma_fence();
 #pragma unroll
     for (int ks = 0; ks < DH / 16; ++ks) {
@@ -519,6 +566,10 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     jb = Job::at((int)blockIdx.x + t * ngrid, H, A, nt);
     kmv[0] = kmn[0]; kmv[1] = kmn[1];
     if (t + 1 < njobs) load_mask(kmn, Job::at((int)blockIdx.x + (t + 1) * ngrid, H, A, nt));
+#if QKB
+    rrc[0] = rrn[0]; rrc[1] = rrn[1];
+    if (QX && t + 1 < njobs) load_rr(Job::at((int)blockIdx.x + (t + 1) * ngrid, H, A, nt));
+#endif
     mbar_wait(&kvbar[t % KVS], (t / KVS) & 1);
     auto free_kv = [&] {
       if (t + KVS < njobs) {
@@ -561,7 +612,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         for (int i = 0; i < DH / 2; ++i) { dk[i] += o[i]; dv[i] += o[DH / 2 + i]; }
       }
     }
-    stage_out(jb);
+    stage_out(jb, t);
 #pragma unroll
     for (int i = 0; i < DH / 2; ++i) { dk[i] = 0.f; dv[i] = 0.f; }
   }
@@ -572,6 +623,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
 // ------------------------------------------------------------------------------------------------ host
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include "attn_qkb_host.cuh"
 #include <algorithm>
 #include <array>
 #include <map>
@@ -593,9 +645,9 @@ EncodeTiled encoder() {
 CUtensorMap tile_map(void* ptr, uint64_t rows, uint64_t cols, uint64_t stride, uint32_t bi, uint32_t bo, bool out = false) {
   CUtensorMap map{};
   const cuuint64_t dims[2] = {cols, rows};
-  const cuuint64_t strides[1] = {stride * (out && !BWD_BF16 ? 4 : 2)};
+  const cuuint64_t strides[1] = {stride * (out && !OBF ? 4 : 2)};
   const cuuint32_t box[2] = {bi, bo}, elem[2] = {1, 1};
-  TORCH_CHECK(encoder()(&map, out && !BWD_BF16 ? CU_TENSOR_MAP_DATA_TYPE_FLOAT32 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, ptr, dims, strides, box, elem,
+  TORCH_CHECK(encoder()(&map, out && !OBF ? CU_TENSOR_MAP_DATA_TYPE_FLOAT32 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, ptr, dims, strides, box, elem,
                         CU_TENSOR_MAP_INTERLEAVE_NONE, out ? CU_TENSOR_MAP_SWIZZLE_NONE : CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS, "encode failed");
   return map;
@@ -613,7 +665,7 @@ void attn_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
     TORCH_CHECK(t->stride(1) == 1 && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv layout");
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(PSB ? 3 : 2) == L && H * DH == DM
               && (!PSB || (bias.dim() == 4 && bias.size(1) == A)), "bias layout");
-  for (auto* t : {&DK, &DV}) TORCH_CHECK(t->dim() == 2 && t->size(0) == A * L && t->size(1) == DM &&
+  for (auto* t : {&DK, &DV}) TORCH_CHECK(QKB || t->dim() == 2 && t->size(0) == A * L && t->size(1) == DM &&
       t->stride(0) == BWD_ROW_STRIDE && t->stride(1) == 1 &&
       t->scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "out layout");
   TORCH_CHECK(DBT.is_contiguous() && DBT.scalar_type() == torch::kFloat32, "dbias layout");
@@ -632,8 +684,16 @@ void attn_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   auto mv = tile_map(v.data_ptr(), (uint64_t)A * L, DM, v.stride(0), QW, 64 * NWG);
   auto mdo = tile_map(dO.data_ptr(), (uint64_t)A * L, DM, dO.stride(0), QW, QB);
   auto mb = tile_map(bias.data_ptr(), (uint64_t)H * (PSB ? A : 1) * L, L, L, 64, QB);
+#if QKB   // the column blocks 1 and 2 of dqkvg
+  auto mdk = tile_map(qkb_cur.dqkvg + DM, (uint64_t)A * L, DM, 4 * DM, DH, 64, true);
+  auto mdv = tile_map(qkb_cur.dqkvg + 2 * DM, (uint64_t)A * L, DM, 4 * DM, DH, 64, true);
+#else
   auto mdk = tile_map(DK.data_ptr(), (uint64_t)A * L, DM, DK.stride(0), DH, 64, true);
   auto mdv = tile_map(DV.data_ptr(), (uint64_t)A * L, DM, DV.stride(0), DH, 64, true);
+#endif
+#if QKB == 2
+  auto mkx = tile_map(const_cast<__nv_bfloat16*>(qkb_cur.qkvg) + DM, (uint64_t)A * L, DM, 4 * DM, QW, 64 * NWG);
+#endif
   cudaLaunchConfig_t cfg{};
   int nsm = 0;
   TORCH_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, (int)q.get_device()) == cudaSuccess, "device");
@@ -648,7 +708,7 @@ void attn_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   cfg.attrs = at; cfg.numAttrs = 1;
   TORCH_CHECK(cudaLaunchKernelEx(&cfg, kern, mq, mk, mv, mdo, mb, mdk, mdv, hasm ? kmask->data_ptr<float>() : nullptr,
                                  LSE.data_ptr<float>(), Dd.data_ptr<float>(), reinterpret_cast<float*>(DK.data_ptr()), reinterpret_cast<float*>(DV.data_ptr()),
-                                 DBT.data_ptr<float>(), L, H, A, nt) == cudaSuccess, "launch failed");
+                                 DBT.data_ptr<float>(), L, H, A, nt QKB_ARG QKB_KX_ARG) == cudaSuccess, "launch failed");
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dkv", &attn_dkv); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dkv", &attn_dkv); QKB_DEF(m); }

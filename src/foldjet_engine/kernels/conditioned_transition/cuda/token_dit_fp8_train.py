@@ -39,10 +39,10 @@ FWD = ("expand", "squeeze", "qkvg", "out")
 DGRAD = ("dexpand", "dsqueeze", "dqkvg", "dout")
 #: round 2: byte reductions that need no 8-bit GEMM (bit-identical outputs and gradients): nox = the block input is the residual, the
 #: saved fp32 copy of it is dropped (docs/fp8_training.md "Token DiT round 2")
-BYTES = ("nox", "hsave", "rx1")
+BYTES = ("nox", "hsave", "rx1", "rx1b")
 _ALL = FWD + DGRAD + BYTES
 PRESETS = {
-    "bytes": frozenset(BYTES),
+    "bytes": frozenset(("nox", "hsave", "rx1")),
     "transition": frozenset(("expand", "squeeze", "dexpand", "dsqueeze")),
     "attention": frozenset(("qkvg", "out", "dqkvg", "dout")),
     "all": frozenset(_ALL),
@@ -92,8 +92,11 @@ GRAD_E5M2: bool = os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_GRAD", "e4m
 MIN_ROWS: int = int(os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_MIN_ROWS", "16384"))
 #: release candidate: the bit-identical byte reductions (no FP8) are part of the DEFAULT H100 bf16 training block ("nox": no fp32 copy of
 #: the input, "hsave":
-#: the forward keeps h); FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES=0 restores the 3.0.1 route (bit-identical outputs and gradients either way)
-DEFAULT_BYTES: frozenset[str] = frozenset() if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES", "1") == "0" else frozenset(("nox", "hsave"))
+#: the forward keeps h, "rx1b": x1 is the forward's own scratch (res_c reads it), not kept: the backward recomputes it from the input and y);
+#: FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES=0 restores the 3.0.1 route (bit-identical outputs and gradients either way)
+DEFAULT_BYTES: frozenset[str] = (
+    frozenset() if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_TRAIN_BYTES", "1") == "0" else frozenset(("nox", "hsave", "rx1b"))
+)
 #: round 4: ``res_adaln_b`` writes the e4m3 xt itself (``res_adaln_b_q8``) instead of a q8 pass over xt (the same 8-bit operands)
 FUSE_Q8: bool = os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_FUSE_Q8", "1") != "0"
 
@@ -113,12 +116,12 @@ def ext():
 
 
 def active(M: int, D: int, fp32: bool, plain: bool, h100: bool) -> frozenset[str]:
-    """The placements this block call takes: bf16 default-option blocks on H100 at width 768 (M = A L is a multiple of 128 after the
-    block's padding)."""
-    if fp32 or not plain or not h100 or D != 768:
+    """The placements this block call takes on H100. The byte reductions (no GEMM changes, bit-identical): every option set, width and
+    operand dtype; the FP8 placements: bf16 default-option blocks at width 768 (M = A L is a multiple of 128 after the block's padding)."""
+    if not h100:
         return frozenset()
     places = PLACES | DEFAULT_BYTES
-    if M % 16 or M < MIN_ROWS:  # the byte reductions (no GEMM) apply at every size
+    if fp32 or not plain or D != 768 or M % 16 or M < MIN_ROWS:
         return places & frozenset(BYTES)
     return places
 

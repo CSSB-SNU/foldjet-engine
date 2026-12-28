@@ -434,7 +434,7 @@ __global__ void __launch_bounds__(NT) gate_o_bwd_k(const AT* __restrict__ DOG, c
 template <typename AT>
 __global__ void __launch_bounds__(NT) qknorm_bwd_k(const float* DQ, const float* DK, const float* DV, long sq, long sk, long sv,
     int alias, const AT* __restrict__ QKVG, const float* __restrict__ RQK, const float* __restrict__ WQ, const float* __restrict__ WK,
-    AT* DQKVG, float* __restrict__ PBQ, float* __restrict__ DWQK, long sp, long sw, int M, int rpb, int qk) {
+    AT* DQKVG, float* __restrict__ PBQ, float* __restrict__ DWQK, long sp, long sw, int M, int rpb, int qk, int skip = 0) {   // skip: 1 = dq, 2 = dk and dv are done already (attn_qkb.cuh)
   // qk 2 (the flat LayerNorm): DWQK holds four partial blocks -- dw_q | dw_k | db_q | db_k ([D] each)
   __shared__ float part[NT];
   const int col = threadIdx.x * 4, h = threadIdx.x / HT;
@@ -445,6 +445,7 @@ __global__ void __launch_bounds__(NT) qknorm_bwd_k(const float* DQ, const float*
   for (long r = (long)blockIdx.x * rpb, re = min((long)M, r + rpb); r < re; ++r) {
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
+      if (skip >> t & 1) continue;
       const float4 dn = V4<float>::load(t == 0 ? DQ + r * sq + col : DK + r * sk + col);
       float4 dx = dn;
       if (qk == 2) {
@@ -471,10 +472,11 @@ __global__ void __launch_bounds__(NT) qknorm_bwd_k(const float* DQ, const float*
       if (qk || !(alias & (1 << t))) V4<AT>::store(DQKVG + r * 4 * D + t * D + col, dxb);   // aliased and unchanged: already there
       if (t == 0) acc_b = add4(acc_b, dxb);
     }
-    if (!(alias & 4)) V4<AT>::store(DQKVG + r * 4 * D + 2 * D + col, V4<float>::load(DV + r * sv + col));
+    if (!(alias & 4) && !(skip & 2)) V4<AT>::store(DQKVG + r * 4 * D + 2 * D + col, V4<float>::load(DV + r * sv + col));
   }
-  part_store(PBQ, sp, acc_b);
-  if (qk) { part_store(DWQK, sw, acc_wq); part_store(DWQK + D, sw, acc_wk); }
+  if (!(skip & 1)) part_store(PBQ, sp, acc_b);
+  if (qk && !(skip & 1)) part_store(DWQK, sw, acc_wq);
+  if (qk && !(skip & 2)) part_store(DWQK + D, sw, acc_wk);
   if (qk == 2) { part_store(DWQK + 2 * D, sw, acc_bq); part_store(DWQK + 3 * D, sw, acc_bk); }
 }
 
@@ -1129,11 +1131,11 @@ void gate_o_bwd(at::Tensor dog, at::Tensor o, at::Tensor qkvg, at::Tensor dob, a
 // dq / dk / dv: fp32 [M, D] rows (any row stride), each possibly dqkvg's own column block (the core wrote it there): read and
 // rewritten in place by the thread that owns it, and not rewritten at all where it is unchanged
 void qknorm_bwd(at::Tensor dq, at::Tensor dk, at::Tensor dv, at::Tensor qkvg, at::Tensor rqk, at::Tensor wq, at::Tensor wk,
-                at::Tensor dqkvg, at::Tensor pbq, at::Tensor dwqk, int64_t qk) {   // qk 2: dwqk [rows, 4 D]
+                at::Tensor dqkvg, at::Tensor pbq, at::Tensor dwqk, int64_t qk, int64_t skip) {   // qk 2: dwqk [rows, 4 D]; skip: tensors the attention cores finished
   const int64_t M = qkvg.size(0);
   actc(dqkvg, qkvg, "dqkvg");
   for (const at::Tensor* t : {&dq, &dk, &dv})
-    TORCH_CHECK(t->scalar_type() == at::kFloat && t->stride(1) == 1 && t->size(0) == M && t->size(1) == D, "qknorm_bwd: fp32 [M, D] rows");
+    TORCH_CHECK((skip & (t == &dq ? 1 : 2)) || t->scalar_type() == at::kFloat && t->stride(1) == 1 && t->size(0) == M && t->size(1) == D, "qknorm_bwd: fp32 [M, D] rows");
   const bool f32 = dqkvg.scalar_type() == at::kFloat;
   const int alias = f32 ? ((col_view_of(dq, dqkvg, 0) ? 1 : 0) | (col_view_of(dk, dqkvg, D) ? 2 : 0) | (col_view_of(dv, dqkvg, 2 * D) ? 4 : 0))
                         : 0;
@@ -1142,7 +1144,7 @@ void qknorm_bwd(at::Tensor dq, at::Tensor dk, at::Tensor dv, at::Tensor qkvg, at
     const RowGrid rg = row_grid<AT>(qknorm_bwd_k<AT>, NT, M, pbq.size(0));
     qknorm_bwd_k<AT><<<rg.grid, NT, 0, S()>>>(CP<float>(dq), CP<float>(dk), CP<float>(dv), dq.stride(0), dk.stride(0), dv.stride(0), alias,
                                               CP<AT>(qkvg), CP<float>(rqk), CP<float>(wq), CP<float>(wk), P<AT>(dqkvg), P<float>(pbq),
-                                              P<float>(dwqk), pbq.stride(0), dwqk.stride(0), (int)M, rg.rpb, (int)qk);
+                                              P<float>(dwqk), pbq.stride(0), dwqk.stride(0), (int)M, rg.rpb, (int)qk, (int)skip);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1666,7 +1668,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("bs2"), py::arg("Gg"), py::arg("bg1"), py::arg("y"), py::arg("dx1"), py::arg("dy"), py::arg("dG"), py::arg("dGg"),
         py::arg("ps2"), py::arg("pg1"), py::arg("opt") = 0, py::arg("rx1") = false);
   m.def("gate_o_bwd", &gate_o_bwd);
-  m.def("qknorm_bwd", &qknorm_bwd);
+  m.def("qknorm_bwd", &qknorm_bwd, py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("qkvg"), py::arg("rqk"),
+        py::arg("wq"), py::arg("wk"), py::arg("dqkvg"), py::arg("pbq"), py::arg("dwqk"), py::arg("qk"), py::arg("skip") = 0);
   m.def("adaln_a_bwd", &adaln_a_bwd, py::arg("dxa"), py::arg("x"), py::arg("xst"), py::arg("G"), py::arg("bs1"), py::arg("dx1"),
         py::arg("dx"), py::arg("dG"), py::arg("ps1"), py::arg("opt") = 0, py::arg("dxt") = py::none(), py::arg("bs2") = py::none(),
         py::arg("ps2") = py::none());

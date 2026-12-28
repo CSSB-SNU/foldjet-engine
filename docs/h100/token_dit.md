@@ -128,6 +128,13 @@ kernels for odd multiples of 64 in training.
 - Forward: cond LN + two GEMMs (every in-block LayerNorm of cond shares its statistics, so its weight folds into the projection) ->
   `adaln_a` -> q\|k\|v\|g GEMM -> QK-norm rows -> pair bias -> core (writes `og = sigmoid(g) o`; O is not kept) -> out GEMM ->
   `res_adaln_b` -> expand GEMM + `swiglu_rows` (`a | b` saved) -> squeeze GEMM -> `res_c`.
+- H100 backward traffic (one unit u = M D bf16 bytes, 37.7 MB at A48 L512; every step is a one-line switch, all on by default):
+  the four row kernels with column sums keep them over 16 rows per block (`_part_rpb`; 8 / 4 / 2 for fewer than 1024 blocks) instead of
+  2, whose `[M / 2, 7 D]` fp32 partial buffer was 7 u written and 7 u read back; the bf16 cores run the QK-norm backward in their
+  epilogue (`attn_qkb.cuh`, `-DQKB=1` without / `2` with the per-head norm; `_QKB90`: bit 1 dQ, bit 2 dK / dV) and write bf16 columns of `dqkvg`, no fp32 dQ / dK / dV
+  (6 u written, 6 u read; the flat LayerNorm of RoseTTAFold3 needs a sum over all heads and keeps `qknorm_bwd`, and so does dQ of 64-wide heads in `attn_dqb`, `_fuse90`; `qknorm_bwd` skips the tensors a core has written); `attn_dkv` stages the bf16 rows in shared memory and stores them by TMA, `attn_dq` / `attn_dqb` store
+  whole 32-byte sectors (half-written ones cost ~26 us of the A48 L512 step); the dxt / dxa GEMMs write into dG (`_DIRECT90`, 2 u); x1 is
+  not saved, the backward recomputes it from the input and y (`rx1b`, 1 u). `nox` / `hsave` / `rx1b` apply to every option set and to fp32.
 - Forward HBM traffic (bf16, `_kv_views`, `FUSED_EXPAND_H100`; u = one `[A L, d_single]` bf16 operand, 37.7 MB at L 512 A 48): `attn_fwd_og` and
   `attn_dqb` read v (and k, without a q / k norm) as a column view of the q\|k\|v\|g output, so `qknorm` writes no copy (2 u less, 4 u
   without a norm; bits unchanged). From 4096 rows (`gemm_swiglu.MIN_ROWS_AB_SM90`; not the up gate) the expand GEMM and `swiglu_rows` are one

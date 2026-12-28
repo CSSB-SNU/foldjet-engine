@@ -345,7 +345,29 @@ def _native_rpb():
     return 2
 
 
-_PART_RPB = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_PART_RPB", "0"))
+#: H100: activation rows per block of the four backward row kernels that write partial column sums (``part_rows``). Their [M / rows, 7 D] fp32
+#: buffer is written once and read back once: 264 MB at 2 rows per block and M 24576. "" (default): 16 rows, fewer while that leaves under
+#: 1024 blocks (a wave of the card); a number: that many; 0: the build's own grid (2)
+_PART_RPB = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_PART_RPB", "")
+
+
+def _part_rpb(M: int) -> int:
+    if _PART_RPB != "":
+        return int(_PART_RPB)
+    return next((r for r in (16, 8, 4) if 1024 * r <= M), 2)
+
+
+#: H100 bf16 backward: the QK-norm backward in the attention cores' epilogue (``attn_qkb.cuh``) instead of a row kernel over fp32 dQ / dK / dV
+#: Bits: 1 = dQ (``attn_dqb`` / ``attn_dq``), 2 = dK and dV (``attn_dkv``); what is not fused goes through ``qknorm_bwd`` as before.
+_QKB90 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_QKB", "3"))
+
+
+def _fuse90(A, DH, qkm, fp32) -> int:
+    """The bits of ``_QKB90`` this step fuses. The flat q / k LayerNorm (qkm 2) and fp32 keep the row kernel; so does dQ of 64-wide heads in
+    ``attn_dqb`` (A % 3 == 0): that build has no registers left for the epilogue."""
+    if fp32 or qkm not in (0, 1):
+        return 0
+    return _QKB90 & ~1 if A % 3 == 0 and DH > 48 else _QKB90
 
 
 def _native90(dev):
@@ -363,19 +385,28 @@ def _empty_uniform90(dev, A=None, L=None):
     return _native90(dev) and A == 5 and L in (384, 768)
 
 
+#: H100: the dxt / dxa GEMMs write straight into their column blocks of dG, which the row kernels otherwise fill with a copy
+_DIRECT90 = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIRECT_DG", "1") != "0"
+
+
+def _owned_scratch(single) -> bool:
+    """The calls whose GEMMs run through ``owned_gemm_ext`` (scratch owned by the graph; fresh outputs only)."""
+    return _native90(single.device) and single.shape[0] == 5 and single.shape[2] in (384, 768)
+
+
 def _owned_gemms90(single):
     """GEMMs whose captured scratch belongs to this graph, never a framework handle."""
     # [cfp-b6] bf16 products through a memset-free cuBLASLt algorithm where one is bit-identical and faster (lt_nomemset; else the line as before)
     from foldjet_engine.kernels.conditioned_transition.cuda import lt_nomemset
 
     sel = lt_nomemset.for_device_h100(single.device)
-    if not (_native90(single.device) and single.shape[0] == 5 and single.shape[2] in (384, 768)):
+    if not _owned_scratch(single):
         if sel is None:
             return torch.mm, _mm32, torch.addmm
 
-        def mm(a, b):
-            ref = lambda: torch.mm(a, b)
-            return sel.mm(a, b, None, ref) if a.dtype is BF and b.dtype is BF else ref()
+        def mm(a, b, out=None):
+            ref = lambda: torch.mm(a, b, out=out)
+            return sel.mm(a, b, None, ref, out=out) if a.dtype is BF and b.dtype is BF else ref()
 
         def mm32(a, b):
             ref = lambda: _mm32(a, b)
@@ -965,7 +996,7 @@ def _fwd_fake(single, cond, pair, mask, params, qk, eq, ek, fp32, heads, extra=N
     from foldjet_engine.kernels.conditioned_transition.cuda import token_dit_fp8_train as f8
 
     act = f8.active(single.shape[0] * single.shape[2], single.shape[-1], fp32, plain, _sm90(single.device))
-    nox, hsave, rx1 = "nox" in act, "hsave" in act and "squeeze" not in act and "dexpand" not in act, "rx1" in act
+    nox, hsave, rx1 = "nox" in act, "hsave" in act and "squeeze" not in act and "dexpand" not in act, bool(act & {"rx1", "rx1b"})
     return [
         torch.empty_like(single),
         *_saved_like(
@@ -1211,7 +1242,7 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         LSE,
         og,
         y,
-        x1,
+        x1.new_empty(0, D) if "rx1b" in f8p else x1,  # rx1b: res_c read it, the backward recomputes it (1 u read instead of 2)
         x1st,
         xt,
         ab,
@@ -1265,7 +1296,7 @@ def _tf32_attn_bwd(T, qs, k, v, dob, bias_p, mask, lse, dd, A, L):
     return dq, dk, dv, db_p[..., inv]
 
 
-def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=False):
+def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=False, qkb=None, fuse=0):
     """... `dbf32`: the pair-bias backward reads dbias in fp32 and in the log2-unit bias's scale (the natural-unit dbias / LOG2E): fp32, scaled, unrounded."""
     from foldjet_engine.kernels.augmented_attention import cuda as sm90
 
@@ -1274,7 +1305,16 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
     tf32_defs = sm90.tf32_defs(H, DH)
     bf_defs = sm90.fwd_defs(H, DH)  # attn_fwd / dq / dkv / dqb build defines of this layout (none at 16 x 48)
 
-    dq, dk, dv = (torch.empty_like(qs, dtype=torch.float32) for _ in range(3))
+    f32 = lambda bit: torch.empty_like(qs, dtype=torch.float32) if not fuse & bit else qs.new_empty(0, qs.shape[1], dtype=torch.float32)
+    dq, dk, dv = f32(1), f32(2), f32(2)
+
+    def core(name, defs, bit):  # bit: this core's tensors in ``fuse`` (the QK-norm backward runs in its epilogue)
+        if not fuse & bit:
+            return sm90._ext(name, defs)
+        e = sm90._ext(name, (*defs, f"QKB={qkb[0]}"))
+        e.qkb(*qkb[1:])
+        return e
+
     db = None if (not fp32 and A % 3 == 0) else torch.empty((A, H, L, L), device=qs.device, dtype=torch.float32)
     km, kmp = T.train_keymask90(mask, qs, A, L, fp32)
     empty_defs = ("TOKEN_EMPTY_UNIFORM=1",) if _empty_uniform90(qs.device, A, L) else ()
@@ -1288,23 +1328,23 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
         bt, lp, dp = T.train_tf32_bwd_layout90(bias, lse, dd)
         # per-sample dbias buffer + reduce: the TF32 dQ pass with C chunk buffers is bitwise repeatable too, but measured no
         # faster (dQ 2365 us against 1766 + 613 us), so not used here
-        core = sm90._ext("attn_tf32", ("DB_PER_SAMPLE=1", *tf32_defs, *empty_defs))
-        core.attn_tf32_dqb(qs, dob, k, v, tr(k), bias, lse, dd, kmp, dq, db)
-        core.attn_tf32_dkv(qs, dob, tr(qs), tr(dob), k, v, bt, lp, dp, km, dk, dv)
+        tf = sm90._ext("attn_tf32", ("DB_PER_SAMPLE=1", *tf32_defs, *empty_defs))
+        tf.attn_tf32_dqb(qs, dob, k, v, tr(k), bias, lse, dd, kmp, dq, db)
+        tf.attn_tf32_dkv(qs, dob, tr(qs), tr(dob), k, v, bt, lp, dp, km, dk, dv)
     elif A % 3 == 0:
         # dbias in the dQ pass: the three samples of a work item are added in shared memory to the partial sum of the work item's own
         # rows, in a fixed order (bitwise repeatable). The per-sample variant below writes an [A, H, L, L] fp32 buffer (1.8 GB at A48
         # L768), takes 1.4 ms in dK / dV for the atomics and 0.6 ms in the reduce. (dbc is written, not added to: no memset)
         dbc = torch.empty(sm90.dqb_chunks(A, H, L), H, L, L, device=qs.device, dtype=torch.float32)
-        sm90._ext("attn_dqb", (*bf_defs, *empty_defs)).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
+        core("attn_dqb", (*bf_defs, *empty_defs), 1).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
         dbn = sm90.dqb_sum(dbc)
-        sm90._ext("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs)).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
+        core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
         return dq, dk, dv, (dbn.mul_(1.0 / LOG2E) if dbf32 else dbn.to(torch.bfloat16))
     else:
-        sm90._ext("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs)).attn_dq(
+        core("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs), 1).attn_dq(
             qs, k, v, dob, bias, km, lse, dd, dq
         )
-        sm90._ext("attn_dkv", ("DB_PER_SAMPLE=1", *bf_defs, *empty_defs)).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
+        core("attn_dkv", ("DB_PER_SAMPLE=1", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
     return dq, dk, dv, T.train_db_reduce90(db, fp32, 1.0 / LOG2E if dbf32 else 1.0, dbf32)
 
 
@@ -1611,7 +1651,7 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     )
     # per-block column sums: bg2 bs2 bg1 bs1 bq | dwq dwk (per head); rows: the row kernels' block count (T.part_rows)
     # (the flat q / k LayerNorm: dwq dwk dbq dbk, [D] each)
-    allp = torch.empty(T.part_rows(M, fp32, _PART_RPB if h100 else 0), (9 if qkm == 2 else 7) * D, device=dev)
+    allp = torch.empty(T.part_rows(M, fp32, _part_rpb(M) if h100 else 0), (9 if qkm == 2 else 7) * D, device=dev)
     part = [allp[:, i * D : (i + 1) * D] for i in range(5)]
     pwqk = allp[:, 5 * D :]
     dG = torch.empty(M, 4 * D, device=dev, dtype=at)
@@ -1633,11 +1673,11 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         dWsq = sd.run(0, lambda: mm32(dz.t(), h))
     # fp32: the dxt / dxa GEMMs write straight into their column blocks of dG (the row kernels then copy nothing); the H100 owned
     # GEMMs return a fresh tensor, which the row kernels copy as before
-    direct = fp32 and mm is torch.mm
+    direct = (fp32 and mm is torch.mm) or (_DIRECT90 and h100 and not _owned_scratch(single))
     if "dexpand" in f8p:
         dxt = f8.mm(dab8, sdab, f8w["dexpand"])
     elif direct:
-        dxt = torch.mm(dab, Wab, out=dG[:, 3 * D :])
+        dxt = mm(dab, Wab, out=dG[:, 3 * D :])
     else:
         dxt = mm(dab, Wab)
     if lf is not None:  # expand_a | expand_b (| the up gate): one GEMM per leaf
@@ -1675,9 +1715,13 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     dob = torch.empty(M, D, device=dev, dtype=at)
     dd = torch.empty(A, H, L, device=dev)
     dqkvg = torch.empty(M, 4 * D, device=dev, dtype=at)
+    fuse = 0
     T.gate_o_bwd(dog, og if h100 else O, qkvg, dob, dd, dqkvg, L, h100)  # H100: D and dg from og (dO o = dog og)
     if native:
-        DQ, DK, DV, DB = _native_attn_bwd90(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L, fp32, apb_pair)
+        # bf16, per-head or no QK-norm: the cores apply qknorm_bwd in their epilogue (no fp32 dQ / dK / dV rows)
+        fuse = _fuse90(A, D // H, qkm, fp32)
+        qkb = (2 if qkm else 1, qkvg, rqk, nq, nk, dqkvg, allp)
+        DQ, DK, DV, DB = _native_attn_bwd90(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L, fp32, apb_pair, qkb, fuse)
     elif h100 and fp32:
         DQ, DK, DV, DB = _tf32_attn_bwd(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L)
     elif h100:  # dq for the unscaled q, dbias natural units
@@ -1736,11 +1780,14 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         dpair = torch.empty(R, dpw, device=dev, dtype=pdtype)
         dWf, _keep = _apb_pair_bwd(p2, DB, W["Wf_l2"], pst, bu, L, H, dpw, dpair, pside)  # _keep: held until the join
         early = dpair, dWf
-    T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm)
+    if fuse != 3:
+        T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm, fuse)
     if "dqkvg" in f8p:
         dxa = f8.mm(*f8.q8(dqkvg, e5), f8w["dqkvg"])
+    elif direct:
+        dxa = mm(dqkvg, Wqkvg, out=dG[:, D : 2 * D])
     else:
-        dxa = torch.mm(dqkvg, Wqkvg, out=dG[:, D : 2 * D]) if direct else mm(dqkvg, Wqkvg)
+        dxa = mm(dqkvg, Wqkvg)
     if lf is not None:
         qkvgn = ["attention.to_query.weight", "attention.to_key.weight", "attention.to_value.weight", "attention.to_gate.weight"]
         sd.run(2, lambda: [_mm32(dqkvg[:, i * D : (i + 1) * D].t(), xa, out=lf[n]) for i, n in enumerate(qkvgn)])

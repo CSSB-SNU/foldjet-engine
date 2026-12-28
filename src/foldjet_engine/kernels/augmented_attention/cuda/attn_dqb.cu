@@ -12,6 +12,7 @@
 // Loads: every warpgroup has its own ring of [K V] slots and a group's q / dO tiles travel through it as one more slot, so the pipeline never
 // drains between groups.
 #include "tmn_kernels.cuh"
+#include "attn_qkb.cuh"
 using namespace tmn; using namespace tmn::sm90;
 
 #ifndef BWD_BF16
@@ -105,7 +106,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
                 const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                 const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
                 const float* __restrict__ DD, float* __restrict__ DQ, const __grid_constant__ CUtensorMap mdb,
-                int L, int H, int mt, int ngi) {
+                int L, int H, int mt, int ngi QKB_PARAM) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* sm = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + OFF_BAR);   // [warpgroup][slot]
@@ -219,6 +220,11 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   float acc[DH / 2];
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) acc[i] = 0.f;
+#if QKB
+  QkbRows<DH> qx;
+  static_assert(DH <= 48, "64-wide heads: no registers left for the epilogue (4 to 8 bytes spill), the caller keeps qknorm_bwd for dQ");
+  if (DH == 48) qkb_load_x<DH, DM>(qx, 0, (size_t)a * L + m0, head, warp, lane, qrow(lane >> 2), qkb);   // (32-wide heads: held through the loop they spill 20 bytes)
+#endif
   float lse[2], dd[2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
@@ -289,6 +295,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
       }
     release_bias(bc);
     mbar_wait(&full[wg * STK + s], (it / STK) & 1);
+    def_acc(dp, n);
     wgmma_fence();
 #pragma unroll
     for (int ks = 0; ks < DH / 16; ++ks) mma_s_rs(sc, qr[ks], dK0 + ((s * SLOT + ks * 32) >> 4), 1);
@@ -345,6 +352,11 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   }
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) fence_reg(acc[i]);
+#if QKB
+  if (DH != 48) qkb_load_x<DH, DM>(qx, 0, (size_t)a * L + m0, head, warp, lane, qrow(lane >> 2), qkb);
+  qkb_load_rr<DH, DM>(qx.rr, 0, (size_t)a * L + m0, head, warp, qrow(lane >> 2), qkb);   // (held through the loop they spill 4 bytes)
+  qkb_store<DH, DM>(acc, qx, RSQD, 0, (size_t)a * L + m0, head, warp, lane, qrow(lane >> 2), qkb);   // dQ -> the QK-norm backward -> dqkvg
+#else
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     float* orow = DQ + ((size_t)a * L + m0 + r0 + 8 * h) * DM + qcol;
@@ -359,6 +371,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
       }
     }
   }
+#endif
   }  // groups
   __syncwarp();
 }
@@ -366,6 +379,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
 // ------------------------------------------------------------------------------------------------ host
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include "attn_qkb_host.cuh"
 
 namespace {
 using EncodeTiled = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -401,7 +415,7 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   for (auto* t : {&q, &k, &v, &dO})   // k / v: any row stride (column views of qkvg)
     TORCH_CHECK(((t == &k || t == &v) ? t->stride(1) == 1 : t->is_contiguous()) && t->scalar_type() == torch::kBFloat16 && t->size(1) == DM && t->size(0) == A * L, "qkv layout");
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(2) == L && H * DH == DM, "bias layout");
-  TORCH_CHECK(DQ.is_contiguous() && DQ.scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "dq layout");
+  TORCH_CHECK(QKB || DQ.is_contiguous() && DQ.scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "dq layout");
   TORCH_CHECK(DB.is_contiguous() && DB.scalar_type() == torch::kFloat32, "dbias layout");
   TORCH_CHECK(L % QB == 0 && L % BN == 0 && A % G == 0, "shape");
   const int ngroups = A / G, C = DB.numel() / ((int64_t)H * L * L);
@@ -429,8 +443,8 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   }
   kern<<<C * H * mt, 128 * G + PTHR, smem, at::cuda::getCurrentCUDAStream()>>>(
       mq, mk, mv, mdo, mb, hasm ? kmask->data_ptr<float>() : nullptr, LSE.data_ptr<float>(), Dd.data_ptr<float>(),
-      static_cast<float*>(DQ.data_ptr()), mdb, L, H, mt, ngi);
+      static_cast<float*>(DQ.data_ptr()), mdb, L, H, mt, ngi QKB_ARG);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "launch failed");
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dqb", &attn_dqb); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("attn_dqb", &attn_dqb); QKB_DEF(m); }

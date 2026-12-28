@@ -315,7 +315,9 @@ def gated_inference(qkvg, bias_all, block, S, nh=H, dh=D, groups=1, kmask=None):
         return
     # 128-row query tiles, the half-empty last one not stored (``attn_fwd_rq.cu``); at L 192 two of them lose to three 64-row ones
     if odd_length(L) and L >= 320:
-        _ext("attn_fwd_rq", fwd_defs(nh, dh) + ("RAGGED_Q=1",)).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
+        _ext("attn_fwd_rq", fwd_defs(nh, dh) + ("RAGGED_Q=1",)).attn_inf(
+            qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask
+        )
         return
     defs = fwd_defs(nh, dh) + (ODD_FWD_DEFS if odd_length(L) else ())
     _ext("attn_fwd", defs).attn_inf(qkvg, bias_all.view(-1, L, L), int(block), int(S), int(groups), kmask)
@@ -354,7 +356,9 @@ def tf32_gated_inference(qkg, vt, bias_all, block, S, goff, nh=H, dh=D, kmask=No
     ``kmask`` the bool key mask [L] or None: as ``gated_inference``'s. ``native64``: the 64-row-tile build (one query warpgroup per CTA, the
     grid S x 16 x L / 64) at EVERY multiple of 64 -- the build the odd multiples always used; the default keeps the 128-row build at the even ones."""
     if t64:  # ``attn_tf32_t64kv.cu``: 64-row / 64-key tiles by design, every multiple of 64
-        _ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS)).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
+        _ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS)).attn_tf32_inf(
+            qkg, vt, bias_all, int(block), int(S), int(goff), kmask
+        )
         return
     defs = tf32_fwd_defs(nh, dh) + (ODD_TF32_DEFS if native64 or odd_length(bias_all.shape[-1]) else ())
     _ext("attn_tf32", defs).attn_tf32_inf(qkg, vt, bias_all, int(block), int(S), int(goff), kmask)
@@ -374,7 +378,9 @@ def tf32_forward(q, k, vt, bias, km, A, L, qkvg=None, nh=H, dh=D):
     return o, lse
 
 
-def tf32_backward(qs, k, v, dob, qt, kt, dot, bias_p, bias_tp, lse, dd, lse_p, dd_p, km, km_p, A, L, nh=H, dh=D, dpack=None, dkv_stream=None):
+def tf32_backward(
+    qs, k, v, dob, qt, kt, dot, bias_p, bias_tp, lse, dd, lse_p, dd_p, km, km_p, A, L, nh=H, dh=D, dpack=None, dkv_stream=None
+):
     """The TF32 attention backward (attn_tf32.cu dqb + dkv). qs (q in exp2 units), k, v, dob = dO [A L, 768] fp32 and their
     transposes qt, kt, dot [768, A L]; bias_p the forward's key-permuted bias [16, L, L]; bias_tp [16, L(key), L] the bias
     transposed with its query columns permuted; lse, dd [A, 16, L] and lse_p, dd_p their query-permuted copies; km / km_p the
@@ -534,7 +540,9 @@ def prebuild(target, rows):
 
         yield from prebuild_sm80(rows)
         yield from _sm80_apb(rows)
-        if target.arch == "sm80":  # A100 only (the RTX 5090 and A5000 / A6000 do not serve them): the pair backward at d_pair 320 / 448 (sm80._ext_x)
+        if (
+            target.arch == "sm80"
+        ):  # A100 only (the RTX 5090 and A5000 / A6000 do not serve them): the pair backward at d_pair 320 / 448 (sm80._ext_x)
             yield from _sm80_apb_x(rows)
         return
     if target.arch == "sm100":  # B200: prebuild_sm100.py (augattn_sm100 cores, b200_atom / b200_atom_local)
@@ -591,11 +599,29 @@ def prebuild(target, rows):
                 for nw in ldefs:
                     ext("attn_dq", (*nw, *dq_defs(nh, dh), *e))
             ext("attn_dkv", fd)  # backward, A % 3 != 0
+        # the same cores with qknorm_bwd in their epilogue (attn_qkb.cuh, token_dit_train._QKB90): QKB=2 the per-head QK-norm models, QKB=1
+        # no QK-norm (the flat q / k LayerNorm of RoseTTAFold3 / Chai-1 keeps the builds above)
+        qkb_rows = [r for r in rows if r["module"].startswith("TokenDiT") and need_row(r, _ATTN_BF16_BWD) and act(r) == "bf16"]
+        qkb_defs = set()
+        for r in qkb_rows:
+            d = _kv(r["dims"])
+            qkb_defs.add((int(d["n_head"]), int(d["d_single"]) // int(d["n_head"]), 2 if "MiniWorld" in r["module"] else 1))
+        for nh, dh, qk in sorted(qkb_defs):
+            fd, q = fwd_defs(nh, dh), f"QKB={qk}"
+            for e in empty:
+                if dh <= 48:  # (64-wide heads: token_dit_train._fuse90)
+                    ext("attn_dqb", (*fd, *e, q))
+                ext("attn_dkv", ("DBIAS=0", *fd, *e, q))
+                ext("attn_dkv", ("DB_PER_SAMPLE=1", *fd, *e, q))
+                for nw in ldefs:
+                    ext("attn_dq", (*nw, *dq_defs(nh, dh), *e, q))
         # token DiT, float32 activations (TF32 tensor cores)
         for nh, dh in layouts(_ATTN_TF32_FWD, "f32"):
             ext("attn_tf32", tf32_fwd_defs(nh, dh))  # tf32_forward / tf32_gated_inference
             ext("attn_tf32", (*tf32_fwd_defs(nh, dh), *ODD_TF32_DEFS))  # the odd multiples of 64
-            ext("attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS))  # native 64 inference forward, K / V multicast over a cluster of row tiles
+            ext(
+                "attn_tf32_t64kv", (*tf32_fwd_defs(nh, dh), *T64KV_DEFS)
+            )  # native 64 inference forward, K / V multicast over a cluster of row tiles
         for nh, dh in layouts(_ATTN_TF32_BWD, "f32"):
             td = tf32_defs(nh, dh)
             ext("attn_tf32", td)  # tf32_backward
@@ -629,9 +655,7 @@ def prebuild(target, rows):
         f32_odd = {  # the layouts with a row at an odd 64-multiple length: the inference core built one warpgroup per CTA (``_odd64``)
             (int(_kv(r["dims"])["n_head"]), int(_kv(r["dims"])["d_single"]))
             for r in rows
-            if r["module"] == "AttentionPairBias"
-            and r["dtype"] == "float32"
-            and any(int(x) % 128 == 64 for x in r["lengths"])
+            if r["module"] == "AttentionPairBias" and r["dtype"] == "float32" and any(int(x) % 128 == 64 for x in r["lengths"])
         }
         for (heads, d), ms in sorted(f32_modes.items()):
             dhp = d // heads if d // heads in (48, 64) else 32
