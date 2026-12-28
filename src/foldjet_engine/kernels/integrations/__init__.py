@@ -156,6 +156,10 @@ def prebuild(target, _rows):
         yield functools.partial(pwa_wide._value, dm, dh)
     if value:  # the backward aux kernels of the wide widths (dropout-mask pass, BIG dv permute-copy): one shape-independent build
         yield pwa_wide._aux
+    if (64, 8) in value:  # modules.msa.msa_attention_transition (opt-in entry): the gated output projection + the MSA transition
+        from foldjet_engine.kernels.pair_weighted_averaging.cuda import out_transition
+
+        yield out_transition.ext
     for dm, c in sorted(f8):
         yield functools.partial(pwa_fp8._ext, dm, c)
     if f8_train:  # the opt-in FP8 training route: ln_vt8 natural-layout builds (default / bf16 v), the e4m3 glue and the saved-o quantizer

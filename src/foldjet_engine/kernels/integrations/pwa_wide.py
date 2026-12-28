@@ -230,6 +230,22 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
     return out, w16, v, y, stats, o, dmask, None
 
 
+def contraction(args: list[torch.Tensor], eps_m: float, eps_z: float):
+    """Inference up to the contraction: ``(o [H, N, S*C], (gamma, beta, Wg, Wo))``, for a caller that owns the gate / out pass (d_msa 64, 8 x 8:
+    ``msa_attention_transition_h100``). The kernels and weight forms of ``_forward_math(save=False)``."""
+    from foldjet_engine.kernels import _capture
+
+    msa, pair, pm, lnm_w, lnm_b, wv, wg, lnz_w, wb, wo = args
+    m, z, bf = msa[0], pair[0], torch.bfloat16
+    w16 = _pair(z.shape[2], m.shape[1]).pair_fwd3(z, pm, lnz_w.detach().float().contiguous(), _zeros32(lnz_w), eps_z, wb.detach())
+    lnw, lnb = lnm_w.detach().float().contiguous(), lnm_b.detach().float().contiguous()
+    wv16, wg16, wo16 = _capture.param_forms(
+        "pwa_wide_w16", [wv, wg, wo], lambda: tuple(t.detach().to(bf).contiguous() for t in (wv, wg, wo)), capture_reads_eager=True
+    )
+    v = _value(m.shape[2], wv.shape[0] // H).ln_vg_w(m, lnw, lnb, wv16, eps_m, False)[0]
+    return _lt.bmm(w16, v), (lnw, lnb, wg16, wo16)
+
+
 def _forward_fake(args, eps_m, eps_z, p_drop):
     m = args[0]
     _, s, n, d = m.shape
@@ -421,21 +437,25 @@ def pair_weighted_averaging(module, msa: torch.Tensor, pair: torch.Tensor, mask:
     return out[:, :, :n] if out.shape[2] != n else out
 
 
-def pair_weighted_averaging_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    eps_m = float(getattr(module.ln_msa, "eps", 1e-5))
-    eps_z = float(getattr(module.ln_pair, "eps", 1e-5))
+def inference_args(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> tuple[list[torch.Tensor], int]:
+    """(the argument list of ``_inference_op``, the unpadded length)"""
     m, z, km, n = _prepare(module, msa, pair, mask)
-    args = [
-        m,
-        z,
-        km,
-        module.ln_msa.weight,
-        module.ln_msa.bias,
+    ln_m, ln_z = module.ln_msa, module.ln_pair
+    weights = [
+        ln_m.weight,
+        ln_m.bias,
         module.to_value.weight,
         module.to_gate.weight,
-        module.ln_pair.weight,
+        ln_z.weight,
         module.to_bias.weight,
         module.to_out.weight,
     ]
+    return [m, z, km, *weights], n
+
+
+def pair_weighted_averaging_inference(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    eps_m = float(getattr(module.ln_msa, "eps", 1e-5))
+    eps_z = float(getattr(module.ln_pair, "eps", 1e-5))
+    args, n = inference_args(module, msa, pair, mask)
     out = _inference_op(args, eps_m, eps_z)[None]
     return out[:, :, :n] if out.shape[2] != n else out

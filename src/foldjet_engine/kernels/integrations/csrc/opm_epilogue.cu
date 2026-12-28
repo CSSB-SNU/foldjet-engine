@@ -912,6 +912,11 @@ __global__ __launch_bounds__(512,1) void opm_prologue_tma_hopper(
 #ifndef OPM_PRO_G
 #define OPM_PRO_G 64
 #endif
+#if defined(MINIWORLD_OPM_FP8)
+#define OPM_PRO_S 256
+#else
+#define OPM_PRO_S 128   // depth granularity of opm_prologue_tma_wide: its MSA tile
+#endif
 namespace opm_pro_wide {
 template <int CMT>
 struct Cfg {
@@ -3043,8 +3048,8 @@ std::vector<torch::Tensor> opm_prologue_wide(torch::Tensor m, torch::Tensor mask
   TORCH_CHECK(m.is_cuda() && m.is_contiguous() && m.scalar_type() == torch::kBFloat16 && m.dim() == 3 && m.size(2) == CM_MSA,
               "wide OPM prologue: m is contiguous bf16 [S, N, ", CM_MSA, "]");
   const int S = m.size(0), N = m.size(1);
-  TORCH_CHECK(S % 256 == 0 && N % 64 == 0 && mask.is_contiguous() && mask.scalar_type() == torch::kBool && mask.device() == m.device()
-              && mask.numel() == (long)S * N, "wide OPM prologue: S % 256, N % 64, bool mask [S, N]");
+  TORCH_CHECK(S % OPM_PRO_S == 0 && N % 64 == 0 && mask.is_contiguous() && mask.scalar_type() == torch::kBool && mask.device() == m.device()
+              && mask.numel() == (long)S * N, "wide OPM prologue: S % 128 (FP8 build: 256), N % 64, bool mask [S, N]");
   TORCH_CHECK(gamma.scalar_type() == torch::kFloat32 && beta.scalar_type() == torch::kFloat32 && gamma.numel() == CM_MSA
               && beta.numel() == CM_MSA && gamma.is_contiguous() && beta.is_contiguous(), "wide OPM prologue: gamma / beta fp32 [CM]");
   TORCH_CHECK(wa.scalar_type() == torch::kBFloat16 && wb.scalar_type() == torch::kBFloat16 && wa.is_contiguous() && wb.is_contiguous()
@@ -3414,6 +3419,7 @@ __global__ __launch_bounds__(384, 1) void opm_fused_kernel(
   }
 }
 #include "opm_fused_t64.cuh"
+#include "opm_fused_cf.cuh"
 }  // namespace opm_fused
 
 torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor bits, torch::Tensor wperm, torch::Tensor bias,
@@ -3437,6 +3443,29 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
                            CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     TORCH_CHECK(rc == CUDA_SUCCESS, "fused OPM TMA encode: ", int(rc));
   };
+  if (route == 5) {   // colabfold-cuda's opm16FusedK (opm_fused_cf.cuh); wperm is the weight in its own k = (c, e) order
+    TORCH_CHECK(N % 8 == 0 && S % 64 == 0, "fused OPM route 5: N % 8, S % 64");
+    cf16::Params p{};
+    auto enc3 = [&](CUtensorMap* map, void* ptr, uint64_t d0, uint64_t d1, uint64_t d2, uint64_t s1, uint64_t s2, uint32_t b0, uint32_t b1, uint32_t b2) {
+      uint64_t dims[3] = {d0, d1, d2}, strides[2] = {s1, s2};
+      uint32_t box[3] = {b0, b1, b2};
+      enc(map, ptr, 3, dims, strides, box, CU_TENSOR_MAP_SWIZZLE_128B);
+    };
+    enc3(&p.mL, a2.data_ptr(), S, N, 32, (uint64_t)S * 64, (uint64_t)S * 2, 64, 8, 8);
+    enc3(&p.mR, bt.data_ptr(), S, rows, 1, (uint64_t)S * 2, (uint64_t)S * 2 * rows, 64, 128, 1);
+    enc3(&p.mW, wperm.data_ptr(), 1024, 128, 1, 2048, 2048 * 128, 64, 128, 1);
+    p.bias = bias.data_ptr<float>(); p.bits = reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+    p.residual = residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr;
+    p.z = reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>());
+    p.n = (int)N; p.Sp = (int)S; p.bw = (int)bits.size(1);
+    p.tilesI = (int)((N + 15) / 16); p.tilesJ = (int)(N / 8); p.tiles = p.tilesI * p.tilesJ;
+    p.dmin = (float)dmin; p.doff = (float)doff; p.after = after != 0;
+    static bool ready = false;
+    if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); ready = true; }
+    cf16::opm16FusedK<<<std::min(mw::sm_count(), p.tiles), 384, cf16::Lay::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return z;
+  }
   alignas(64) CUtensorMap amap{}, bmap{}, wmap{};
   {   // A2 as [i][c][s]: a box of BK k x 8 c x 16 i is the 128 rows (i, c) of one pass
     uint64_t dims[3] = {(uint64_t)S, 32, (uint64_t)N}, strides[2] = {(uint64_t)S * 2, (uint64_t)S * 64};

@@ -15,6 +15,7 @@ from foldjet_engine.kernels import _capture
 from foldjet_engine.modules.functional import sigmoid_gate
 from foldjet_engine.modules.norm import LayerNorm, a100, b200, sm86, sm120
 from foldjet_engine.modules.primitives import BackendModule, Dropout, Linear, MasterWeights, key_mask, master_autocast, random_input, wide
+from foldjet_engine.modules.transition import Transition
 
 #: Release directories of the model kits' own MSA kernels (the ``"anthropic"`` backends; ``modules/_anthropic.load(..., path=...)``).
 _AF3T_KERNELS = "af3_torch/opt/forward/af3t/kernels/third_party"  # af3t_opm.py: torch + triton only
@@ -435,8 +436,8 @@ class OuterProductMean(BackendModule, MasterWeights):
         why = self._common_refusal(msa, mask, residual)
         if why is not None:
             return None, why
-        if a100(msa) or sm120(msa) or sm86(
-            msa
+        if (
+            a100(msa) or sm120(msa) or sm86(msa)
         ):  # A100 / RTX 5090 / A5000, A6000 (the sm_120a / sm_86 builds of the sm_80 sources): kernels.integrations.opm_sm80 (forward + backward)
             if self.groups > 1:  # Chai-1: kernels.outer_product_mean.chai on its sm_80 passes (cuda/chai_sm80)
                 from foldjet_engine.kernels.outer_product_mean import chai
@@ -954,8 +955,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         why = self._common_refusal(msa, pair, mask)
         if why is not None:
             return why
-        if a100(msa) or sm120(msa) or sm86(
-            msa
+        if (
+            a100(msa) or sm120(msa) or sm86(msa)
         ):  # A100 / RTX A5000, A6000 (sm_86) / RTX 5090 (the sm_120a build of the sm_80 sources): kernels.integrations.pwa_sm80 (forward + backward)
             from foldjet_engine.kernels.integrations import pwa_sm80
 
@@ -1038,3 +1039,19 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
             "pair": random_input((samples, length, length, d_pair), dtype=dtype, device=device, generator=generator),
             "mask": key_mask(samples, length, device=device),
         }
+
+
+def msa_attention_transition(
+    attention: MSAPairWeightedAveraging, transition: Transition, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``transition(attention(msa, pair, mask))``: an MSA block's pair-weighted averaging and the MSA :class:`Transition` behind it.
+
+    Opt-in entry for a caller that owns both modules and does not need the msa between them: where both run on the ``cuda`` backend of an H100
+    (inference, bf16, d_msa 64, 8 heads x 8, n 4: ``kernels.integrations.msa_attention_transition_h100``) the averaging's gated output projection and
+    the transition are one kernel. Every other call runs the two modules."""
+    if msa.is_cuda and attention.backend == "cuda" and transition.backend == "cuda":
+        from foldjet_engine.kernels.integrations import msa_attention_transition_h100 as fused
+
+        if fused.refusal(attention, transition, msa, pair, mask) is None:
+            return fused.forward(attention, transition, msa, pair, mask)
+    return transition(attention(msa, pair, mask))
