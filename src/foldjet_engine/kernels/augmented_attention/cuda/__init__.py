@@ -164,13 +164,15 @@ def apb_forward_gated(qkvg, bias, L, heads: int = 8, d: int = 384):
     return O, og, LSE
 
 
-def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384):
-    """dQB and dKV own their complete rows: no cross-CTA attention atomics."""
+def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384, after_dqb=None):
+    """dQB and dKV own their complete rows: no cross-CTA attention atomics. ``after_dqb(DB)``: launched between the two (dbias is complete)."""
     opts = dict(memory_format=torch.contiguous_format, dtype=torch.float32)
     DQ, DK, DV = (torch.empty_like(q, **opts) for _ in range(3))
     DB = torch.empty(heads, L, L, device=q.device, dtype=torch.float32)
     defs = _apb_training_defs(heads, d)
     _ext("attn_dq", defs + (f"APB_KS={_APB_KS['dq']}",)).apb_dqb(q, k, v, dob, bias, LSE, Dd, DQ, DB)
+    if after_dqb is not None:
+        after_dqb(DB)
     _ext("attn_dkv", defs + ("DBIAS=0", f"APB_KS={_APB_KS['dkv']}")).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
     return DQ, DK, DV, DB
 

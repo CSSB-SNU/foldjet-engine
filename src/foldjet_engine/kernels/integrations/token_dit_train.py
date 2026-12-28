@@ -48,6 +48,7 @@ LayerNorm are computed per block rather than once per stack.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import cast
 
@@ -236,6 +237,31 @@ _GEARLY_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_GEARLY", "1") != "0"
 #: B200 bf16 training: attn_dqb on side stream 2 beside attn_dkv (both read only their inputs; dQ / dbias joined before
 #: qknorm_bwd / the pair backward). The two grids are heads x (L / 128)^2 and A heads L / 128 work items: 16 + 16 CTAs at L 128.
 _DQB_SIDE_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_DQB_SIDE", "1") != "0"
+
+#: H100 bf16 (``_pair_apb``): the pair passes on a side stream (``attention_pair_bias_b200._PairSide``) up to this many samples A -- the forward
+#: one beside the conditioning GEMMs and the single track up to the core, the backward one beside what follows the attention backward. The
+#: same kernels and operands. 0: program order. (A 48: both passes are 2 % of the step.)
+PAIR_FORK = 1
+#: blocks (one per SM) of the forked pair backward (0: every SM; -1: ``_pair_grid``)
+PAIR_FORK_GRID = -1
+
+
+def _pair_grid(dp: int, L: int) -> int:
+    """Blocks of the forked pair backward: half the SMs reach the card's memory rate at d_pair 128; a wide pair is compute-bound."""
+    if PAIR_FORK_GRID >= 0:
+        return PAIR_FORK_GRID
+    if dp == 128:
+        return 104 if L <= 128 else 66
+    return 108 if L <= 512 else 124
+
+
+def _pair_side(device, A: int, apb_pair: bool):
+    """The side stream of the pair passes (H100, ``PAIR_FORK``), or None."""
+    if not apb_pair or A > PAIR_FORK:
+        return None
+    from foldjet_engine.kernels.integrations.attention_pair_bias_b200 import _PairSide
+
+    return _PairSide(device, True)
 
 
 class _Side:
@@ -849,24 +875,30 @@ def _pair_bwd_apb(h100, fp32, DB, p2, wf_at, dpair, H, L):
     return _colsum(acc[:, o : o + H * 128]).view(H, 128)
 
 
-def _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw):
+def _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw, side=None):
     """The pair -> bias pass of the forward: (LN(pair) where it is kept, the head-major bias, pst, bu); fills ``pst`` with the row (mean, rstd).
     H100 bf16 (``_pair_apb``): the AttentionPairBias tensor-core pass (bf16 bias in log2 units, no key mask: ``train_bias90`` applies it); a pair
-    wider than 128 returns its own (mean, rstd) and the unmasked fp32 bias ``bu`` for the backward (else ``bu`` is empty)."""
+    wider than 128 returns its own (mean, rstd) and the unmasked fp32 bias ``bu`` for the backward (else ``bu`` is empty). ``side``
+    (that route only): launched on this ``_pair_side`` stream, the outputs allocated on the caller's; the caller joins it."""
     R = p2.shape[0]
     bu = p2.new_empty(0, dtype=torch.float32)
     if _pair_apb(h100, fp32, dpw, H, pair.dtype):
         from foldjet_engine.kernels.augmented_attention.cuda import apb
 
         ph = pair.new_empty(0, dpw, dtype=at)
-        if dpw == apb.DP:
-            bias = cast(torch.Tensor, apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0))  # the backward recomputes the row statistics
-        else:  # + (mean, rstd) and the unmasked fp32 bias
-            bias, pst, bu_ = cast(tuple, apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0, saved=True))
-            bu = bu_.view(-1)
-        if extra is not None:  # an [L, L] logit term for every head, in the bias's log2 units
-            bias.add_(extra.view(1, L, L), alpha=LOG2E)
-        return ph, bias, pst, bu
+        bias = torch.empty(H, L, L, device=p2.device, dtype=BF)
+        if dpw != apb.DP:
+            pst, bu = torch.empty(R, 2, device=p2.device), torch.empty(H, L, L, device=p2.device)
+        if side is not None:
+            side.fork()
+        with contextlib.nullcontext() if side is None else side.on():
+            if dpw == apb.DP:
+                apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0, out=bias)  # the backward recomputes the row statistics
+            else:  # + (mean, rstd) and the unmasked fp32 bias
+                apb.pair_bias(p2, W["Wf_l2"], None, L, EPS, 0.0, saved=True, out=(bias, pst, bu))
+            if extra is not None:  # an [L, L] logit term for every head, in the bias's log2 units
+                bias.add_(extra.view(1, L, L), alpha=LOG2E)
+        return ph, bias, pst, bu.view(-1)
     if _pair_fused(h100, fp32, dpw):
         ph = pair.new_empty(0, dpw, dtype=at)
         bias = torch.empty(H, L, L, device=p2.device, dtype=at)
@@ -1019,6 +1051,8 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     apb_pair = _pair_apb(h100, fp32, dpw, H, pair.dtype)
     pst = torch.empty(0 if apb_pair else R, 2, device=dev)  # (apb_pair: the AttentionPairBias route's own statistics, see _pair_fwd)
     bu = torch.empty(0, device=dev)
+    pside = _pair_side(dev, A, apb_pair and native)
+    made = None if pside is None else _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw, pside)
     if h100:
         G = mm(chat, Wn.t())  # [M, 4D] s1 | sh1 | s2 | sh2
         Gg = mm(cast(torch.Tensor, c2 if own_c else cbf), Wg.t())  # [M, 2D] gate1 | gate2
@@ -1059,7 +1093,9 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         qn, kn, vc = (qkvg[:, i * D : (i + 1) * D] for i in range(3))
     O = None
     if h100:
-        ph, bias, pst, bu = _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw)
+        ph, bias, pst, bu = made or _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw)
+        if pside is not None:
+            pside.join()
         km = kmp = perm = None
         if native:
             bias, km, kmp = T.train_bias90(bias, mask, A, fp32)
@@ -1420,17 +1456,28 @@ def _xgrad(DB, extra, H, L, scale=1.0):
     return [(s * scale if scale != 1.0 else s).to(extra.dtype)]
 
 
-def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair):
+def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair, side=None):
     """dpair (written into ``dpair``) and dWf [H, dp] fp32 of the APB pair-bias backward. ``DB``: [H, L, L] fp32, the log2-unit bias's
     gradient (natural dbias / LOG2E: ``_native_attn_bwd90(.., dbf32)``), ``wf_l2`` the forward's bf16 weights (log2 units) -- so
     dxh = sum_h dbias_h Wf_h, its row means and S2 = sum_h dbias_h bias_h are the natural ones, and dWf = dbias^T LN(pair) comes out
-    divided by LOG2E. The per-block dWf partials (one row per block, no atomics) are summed in block order: deterministic."""
+    divided by LOG2E. The per-block dWf partials (one row per block, no atomics) are summed in block order: deterministic.
+    ``side``: launched on this ``_pair_side`` stream (``_pair_grid`` blocks), every buffer allocated on the caller's; the caller joins it."""
     from foldjet_engine.kernels.augmented_attention.cuda import apb
 
-    acc = torch.empty(apb.ext().pair_bwd_blocks(p2, H, L), apb.acc_n(H, 384, dp), device=p2.device)
-    apb.pair_bias_bwd(p2, DB, wf_l2, L, EPS, acc=acc, d=384, saved=None if dp == apb.DP else (pst, bu.view(H, L, L)), out=dpair)
+    grid = 0 if side is None else _pair_grid(dp, L)
+    blocks = apb.ext().pair_bwd_blocks(p2, H, L)
+    acc = torch.empty(min(blocks, grid) if grid else blocks, apb.acc_n(H, 384, dp), device=p2.device)
+    dwf = torch.empty(H * dp, device=p2.device)
     o = 2 * 384 + apb.width(H, 384)
-    return acc[:, o : o + H * dp].sum(0).view(H, dp) * LOG2E
+    if side is not None:
+        side.fork()
+    with contextlib.nullcontext() if side is None else side.on():
+        apb.pair_bias_bwd(
+            p2, DB, wf_l2, L, EPS, acc=acc, d=384, saved=None if dp == apb.DP else (pst, bu.view(H, L, L)), grid=grid, out=dpair
+        )
+        torch.sum(acc[:, o : o + H * dp], 0, out=dwf)
+        dwf.mul_(LOG2E)
+    return (dwf.view(H, dp), acc) if side is not None else dwf.view(H, dp)
 
 
 def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H, extra=None, variant=None):
@@ -1658,6 +1705,11 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         return dpair, dWf
 
     early = sd.run(1, pair_bwd) if not h100 and (fp32 or _pair_fused(h100, fp32, dpw)) else None
+    pside = _pair_side(dev, A, apb_pair and native)
+    if pside is not None:  # H100: the pair backward beside the rest of the chain (joined with ``sd`` below)
+        dpair = torch.empty(R, dpw, device=dev, dtype=pdtype)
+        dWf, _keep = _apb_pair_bwd(p2, DB, W["Wf_l2"], pst, bu, L, H, dpw, dpair, pside)  # _keep: held until the join
+        early = dpair, dWf
     T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm)
     if "dqkvg" in f8p:
         dxa = f8.mm(*f8.q8(dqkvg, e5), f8w["dqkvg"])
@@ -1755,6 +1807,8 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
             dpair = torch.empty(R, dpw, device=dev, dtype=pdtype)
             T.pair_ln_bwd(dph, p2, pst, dpair)
         sd.join()
+        if pside is not None:
+            pside.join()
         outs = _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab[: 2 * nexp * D], dWsq, qk)
         if up:  # the up-gate leaf (after the canonical ones): its own tensor
             outs = [*outs, dWab[2 * nexp * D :].to(params[len(outs)].dtype, copy=True)]
@@ -1766,6 +1820,8 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
             *_xgrad(DB, extra, H, L, LOG2E if apb_pair else 1.0),
         ]
     sd.join()  # dWn (side stream 0) is read below; the pair backward is in too
+    if pside is not None:
+        pside.join()
     dw12 = torch.zeros(2, cond.shape[-1], device=dev)
     if opt & 1:
         # the identity AdaLN: its tables read the raw conditioning (no LayerNorm of it, no folded LN weight)

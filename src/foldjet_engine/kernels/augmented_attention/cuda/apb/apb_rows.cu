@@ -98,6 +98,14 @@ __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t by
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                ::"r"(su32(dst)), "l"(src), "r"(bytes), "r"(su32(b)) : "memory");
 }
+// the same copy, its L2 lines marked evict_first (createpolicy.fractional 1.0): a stream read once gives its own lines up before the dirty lines
+// and the live planes of the kernels around it
+__device__ __forceinline__ void bulk_g2s_once(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+  uint64_t pol;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+               ::"r"(su32(dst)), "l"(src), "r"(bytes), "r"(su32(b)), "l"(pol) : "memory");
+}
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
   asm volatile("{\n .reg .pred p;\n W%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra.uni W%=;\n }"
                ::"r"(su32(b)), "r"(parity) : "memory");
@@ -149,9 +157,11 @@ __device__ __forceinline__ void wf_frags(const bf* W, uint32_t (&b)[NT8][DPW / 1
 // NB pairs (the batched inference): Z [NB, L, L, DPW], MASK [NB, L], OUT [NH, NB, L, L] (head-major, then the batch row: the
 // inference core's per-sample bias groups, attn_inf nbg = NB); the tiles
 // of every batch row in one persistent pass. NB = 1 is the one-pair op.
+// ONCE (H100; compiled for sm_90 only): the pair loads with bulk_g2s_once (the same bits).
 template <int NH, int DPW = DP>
 __global__ void __launch_bounds__(32 * fwd_warps<DPW>()) pair_bias_fwd_k(const bf* __restrict__ Z, const bf* __restrict__ W,
-    const bool* __restrict__ MASK, bf* __restrict__ OUT, float2* __restrict__ ST, float* __restrict__ BU, int L, float eps, float neg, int NB = 1, int LO = 0) {
+    const bool* __restrict__ MASK, bf* __restrict__ OUT, float2* __restrict__ ST, float* __restrict__ BU, int L, float eps, float neg, int NB = 1, int LO = 0,
+    bool ONCE = false) {
   constexpr int NT8 = nhp<NH>() / 8, NHP = nhp<NH>(), NSF = fwd_stages<DPW>(), FT = fwd_tile<DPW>(), UU = DPW / 32;
   constexpr int TR = fwd_rows<DPW>(), NTH = 32 * fwd_warps<DPW>(), TC = TR / 8;   // keys per tile, threads, 8-key chunks per tile
   extern __shared__ __align__(128) uint8_t smem[];
@@ -177,6 +187,9 @@ __global__ void __launch_bounds__(32 * fwd_warps<DPW>()) pair_bias_fwd_k(const b
     uint64_t* fb = &full[n % NSF];
     if (dead_tile(n, i, j0)) { mbar_expect_tx(fb, 0); return; }                           // completes the stage's phase: nothing to load
     mbar_expect_tx(fb, (uint32_t)rows * DPW * 2);
+#if __CUDA_ARCH__ == 900
+    if (ONCE) { bulk_g2s_once(smem + (n % NSF) * FT, Z + ((long)i * L + j0) * DPW, (uint32_t)rows * DPW * 2, fb); return; }
+#endif
     bulk_g2s(smem + (n % NSF) * FT, Z + ((long)i * L + j0) * DPW, (uint32_t)rows * DPW * 2, fb);
   };
   if (threadIdx.x == 0) {
@@ -1249,7 +1262,7 @@ int nsm_of(const at::Tensor& t) {
 
 template <int NH, int DPW>
 void pair_bias_fwd_t(const at::Tensor& z, const at::Tensor& w, const c10::optional<at::Tensor>& mask, at::Tensor& out, float2* st, float* bu,
-                     int64_t L, double eps, double neg, int64_t NB = 1, int64_t LO = 0) {
+                     int64_t L, double eps, double neg, int64_t NB = 1, int64_t LO = 0, bool once = false) {
   static bool attr = false;
   if (!attr) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(pair_bias_fwd_k<NH, DPW>, cudaFuncAttributeMaxDynamicSharedMemorySize, fwd_smem<NH, DPW>()));
@@ -1259,12 +1272,12 @@ void pair_bias_fwd_t(const at::Tensor& z, const at::Tensor& w, const c10::option
   const long ntiles = NB * L * ((L + TR - 1) / TR);
   const long per_sm = DPW > 128 ? 1 : 2;  // the wide ring fills the SM's shared memory
   pair_bias_fwd_k<NH, DPW><<<(unsigned)std::min<long>(per_sm * nsm_of(z), ntiles), 32 * fwd_warps<DPW>(), fwd_smem<NH, DPW>(), S()>>>(
-      CP<bf>(z), CP<bf>(w), mask ? CP<bool>(*mask) : nullptr, P<bf>(out), st, bu, (int)L, (float)eps, (float)neg, (int)NB, (int)LO);
+      CP<bf>(z), CP<bf>(w), mask ? CP<bool>(*mask) : nullptr, P<bf>(out), st, bu, (int)L, (float)eps, (float)neg, (int)NB, (int)LO, once);
 }
 // d_pair 128 (8 / 12 / 16 / 24 heads), 256 (8 / 16 heads), 384 (8 / 16 heads) or 512 (16 heads); ``stats`` (optional [L L, 2] fp32)
 // receives every row's (mean, rstd), ``unmasked`` (optional [NH, L, L] fp32) the bias before the key mask
 void pair_bias_fwd_impl(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, c10::optional<at::Tensor> stats,
-                        c10::optional<at::Tensor> unmasked, int64_t L, double eps, double neg, int64_t NB = 1, int64_t LO = 0) {
+                        c10::optional<at::Tensor> unmasked, int64_t L, double eps, double neg, int64_t NB = 1, int64_t LO = 0, bool once = false) {
   chk(z, at::kBFloat16, "pair"); chk(w, at::kBFloat16, "wf"); chk(out, at::kBFloat16, "bias");
   const int64_t nh = w.size(0), dp = w.size(1);
   TORCH_CHECK(dp == DP || ((dp == 2 * DP || dp == 3 * DP) && (nh == 8 || nh == 16)) || (dp == 4 * DP && nh == 16),
@@ -1280,13 +1293,13 @@ void pair_bias_fwd_impl(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> ma
   float* bu = nullptr;
   if (unmasked) { chk(*unmasked, at::kFloat, "unmasked"); TORCH_CHECK(unmasked->numel() == nh * L * L, "unmasked [NH, L, L]"); bu = P<float>(*unmasked); }
   const at::cuda::CUDAGuard gd(z.device());
-  if (dp == 4 * DP) pair_bias_fwd_t<16, 4 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO);
-  else if (dp == 3 * DP) { if (nh == 16) pair_bias_fwd_t<16, 3 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO); else pair_bias_fwd_t<8, 3 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO); }
-  else if (dp == 2 * DP) { if (nh == 16) pair_bias_fwd_t<16, 2 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO); else pair_bias_fwd_t<8, 2 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO); }
-  else if (nh == 8) pair_bias_fwd_t<8, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO);
-  else if (nh == 12) pair_bias_fwd_t<12, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO);
-  else if (nh == 16) pair_bias_fwd_t<16, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO);
-  else pair_bias_fwd_t<24, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO);
+  if (dp == 4 * DP) pair_bias_fwd_t<16, 4 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once);
+  else if (dp == 3 * DP) { if (nh == 16) pair_bias_fwd_t<16, 3 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once); else pair_bias_fwd_t<8, 3 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once); }
+  else if (dp == 2 * DP) { if (nh == 16) pair_bias_fwd_t<16, 2 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once); else pair_bias_fwd_t<8, 2 * DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once); }
+  else if (nh == 8) pair_bias_fwd_t<8, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once);
+  else if (nh == 12) pair_bias_fwd_t<12, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once);
+  else if (nh == 16) pair_bias_fwd_t<16, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once);
+  else pair_bias_fwd_t<24, DP>(z, w, mask, out, st, bu, L, eps, neg, NB, LO, once);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 void pair_bias_fwd(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, int64_t L, double eps, double neg) {
@@ -1305,6 +1318,11 @@ void pair_bias_fwd_ld(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask
 void pair_bias_fwd_batch_ld(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, int64_t NB, int64_t L, int64_t LO,
                             double eps, double neg) {
   pair_bias_fwd_impl(z, w, mask, out, c10::nullopt, c10::nullopt, L, eps, neg, NB, LO);
+}
+// Every form of the pass in one entry (H100: kernels/integrations/attention_pair_bias_b200.py): ``once`` marks the pair loads evict_first
+void pair_bias_fwd_ex(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, c10::optional<at::Tensor> stats,
+                      c10::optional<at::Tensor> unmasked, int64_t NB, int64_t L, int64_t LO, double eps, double neg, bool once) {
+  pair_bias_fwd_impl(z, w, mask, out, stats, unmasked, L, eps, neg, NB, LO, once);
 }
 void pair_bias_fwd_stats(at::Tensor z, at::Tensor w, c10::optional<at::Tensor> mask, at::Tensor out, at::Tensor stats, int64_t L, double eps, double neg) {
   pair_bias_fwd_impl(z, w, mask, out, stats, c10::nullopt, L, eps, neg);
@@ -1333,7 +1351,7 @@ CUtensorMap tensor_map(void* ptr, CUtensorMapDataType dt, int rank, const cuuint
 
 template <int NH>
 void pair_bias_bwd_t(const at::Tensor& z, const at::Tensor& dbias, const at::Tensor& w, at::Tensor& dz, at::Tensor& acc, int64_t L, double eps,
-                     const Geo& G) {
+                     const Geo& G, int64_t grid = 0) {
   const cuuint64_t zd[2] = {(cuuint64_t)DP, (cuuint64_t)(L * L)}, zs[1] = {DP * 2};
   const cuuint32_t zb[2] = {64, 128};
   const CUtensorMap mz = tensor_map(z.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, zd, zs, zb, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1347,26 +1365,32 @@ void pair_bias_bwd_t(const at::Tensor& z, const at::Tensor& dbias, const at::Ten
   }
   const long ntiles = L * ((L + 127) / 128);
   float* awf = P<float>(acc) + 2 * G.d + width(G);
-  pair_bias_bwd_k<NH><<<(unsigned)std::min<long>((long)bwd_bps<NH>() * nsm_of(z), ntiles), 256, bwd_smem<NH>(), S()>>>(
+  pair_bias_bwd_k<NH><<<(unsigned)std::min<long>(grid > 0 ? grid : (long)bwd_bps<NH>() * nsm_of(z), ntiles), 256, bwd_smem<NH>(), S()>>>(
       mz, md, CP<bf>(w), P<bf>(dz), awf, awf + NH * DP, (int)L, (float)eps, acc.dim() == 2 ? (int)acc.size(1) : 0);
 }
-void pair_bias_bwd(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor dz, at::Tensor acc, int64_t L, double eps, int64_t d) {
+// ``grid``: blocks of the persistent pass (0: pair_bwd_blocks, every SM). Fewer leave SMs to the kernels beside it on another stream (the pass is
+// bound by the memory rate); acc then needs min(grid, pair_bwd_blocks) partial rows.
+void pair_bias_bwd_grid(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor dz, at::Tensor acc, int64_t L, double eps, int64_t d,
+                        int64_t grid) {
   chk(z, at::kBFloat16, "pair"); chk(dbias, at::kFloat, "dbias"); chk(w, at::kBFloat16, "wf"); chk(dz, at::kBFloat16, "dpair");
   const int64_t nh = w.size(0);
   const Geo G = geo(nh, d);
   chk_acc(acc, G);
   TORCH_CHECK(L % 16 == 0 && z.numel() == L * L * DP && dbias.numel() == nh * L * L, "pair_bias_bwd shapes");
   const at::cuda::CUDAGuard gd(z.device());
-  if (nh == 8) pair_bias_bwd_t<8>(z, dbias, w, dz, acc, L, eps, G);
-  else if (nh == 12) pair_bias_bwd_t<12>(z, dbias, w, dz, acc, L, eps, G);
-  else if (nh == 16) pair_bias_bwd_t<16>(z, dbias, w, dz, acc, L, eps, G);
-  else pair_bias_bwd_t<24>(z, dbias, w, dz, acc, L, eps, G);
+  if (nh == 8) pair_bias_bwd_t<8>(z, dbias, w, dz, acc, L, eps, G, grid);
+  else if (nh == 12) pair_bias_bwd_t<12>(z, dbias, w, dz, acc, L, eps, G, grid);
+  else if (nh == 16) pair_bias_bwd_t<16>(z, dbias, w, dz, acc, L, eps, G, grid);
+  else pair_bias_bwd_t<24>(z, dbias, w, dz, acc, L, eps, G, grid);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void pair_bias_bwd(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor dz, at::Tensor acc, int64_t L, double eps, int64_t d) {
+  pair_bias_bwd_grid(z, dbias, w, dz, acc, L, eps, d, 0);
 }
 
 template <int NH>
 void pair_bias_bwd_wide_t(const at::Tensor& z, const at::Tensor& dbias, const at::Tensor& w, const at::Tensor& stats, const at::Tensor& bu,
-                          at::Tensor& dz, at::Tensor& acc, int64_t L, const Geo& G) {
+                          at::Tensor& dz, at::Tensor& acc, int64_t L, const Geo& G, int64_t blocks = 0) {
   const int dp = G.dp;
   const cuuint64_t zd[2] = {(cuuint64_t)dp, (cuuint64_t)(L * L)}, zs[1] = {(cuuint64_t)dp * 2};
   const cuuint32_t zb[2] = {64, 128};
@@ -1381,15 +1405,15 @@ void pair_bias_bwd_wide_t(const at::Tensor& z, const at::Tensor& dbias, const at
   }
   const long ntiles = L * ((L + 127) / 128);
   float* awf = P<float>(acc) + 2 * G.d + width(G);
-  const unsigned grid = (unsigned)std::min<long>((long)bwd_bps<NH>() * nsm_of(z), ntiles);
+  const unsigned grid = (unsigned)std::min<long>(blocks > 0 ? blocks : (long)bwd_bps<NH>() * nsm_of(z), ntiles);
   for (int c0 = 0; c0 < dp; c0 += DP)
     pair_bias_bwd_wide_k<NH><<<grid, 256, bwd_smem<NH>(), S()>>>(mz, md, CP<bf>(w), CP<float2>(stats), CP<float>(bu), P<bf>(dz), awf,
         awf + NH * dp, (int)L, dp, c0, acc.dim() == 2 ? (int)acc.size(1) : 0);
 }
 // pair_bias_bwd for d_pair 256 / 384 / 512 (8 or 16 heads; the grid of pair_bwd_blocks): ``stats`` / ``unmasked`` are
 // pair_bias_fwd_train's, acc holds dWf as [NH, d_pair] (acc_n with dp)
-void pair_bias_bwd_wide(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor stats, at::Tensor unmasked, at::Tensor dz, at::Tensor acc,
-                        int64_t L, int64_t d) {
+void pair_bias_bwd_wide_grid(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor stats, at::Tensor unmasked, at::Tensor dz, at::Tensor acc,
+                             int64_t L, int64_t d, int64_t grid) {
   chk(z, at::kBFloat16, "pair"); chk(dbias, at::kFloat, "dbias"); chk(w, at::kBFloat16, "wf"); chk(dz, at::kBFloat16, "dpair");
   chk(stats, at::kFloat, "stats"); chk(unmasked, at::kFloat, "unmasked");
   const int64_t nh = w.size(0), dp = w.size(1);
@@ -1400,9 +1424,13 @@ void pair_bias_bwd_wide(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor
               && unmasked.numel() == nh * L * L, "pair_bias_bwd_wide shapes");
   TORCH_CHECK(nh == 8 || nh == 16, "pair_bias_bwd_wide: 8 or 16 heads");
   const at::cuda::CUDAGuard gd(z.device());
-  if (nh == 8) pair_bias_bwd_wide_t<8>(z, dbias, w, stats, unmasked, dz, acc, L, G);
-  else pair_bias_bwd_wide_t<16>(z, dbias, w, stats, unmasked, dz, acc, L, G);
+  if (nh == 8) pair_bias_bwd_wide_t<8>(z, dbias, w, stats, unmasked, dz, acc, L, G, grid);
+  else pair_bias_bwd_wide_t<16>(z, dbias, w, stats, unmasked, dz, acc, L, G, grid);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void pair_bias_bwd_wide(at::Tensor z, at::Tensor dbias, at::Tensor w, at::Tensor stats, at::Tensor unmasked, at::Tensor dz, at::Tensor acc,
+                        int64_t L, int64_t d) {
+  pair_bias_bwd_wide_grid(z, dbias, w, stats, unmasked, dz, acc, L, d, 0);
 }
 
 // fp32 pair kernels (the TF32 path): (heads, d_pair) as the bf16 pair kernels -- 128 with 8 / 12 / 16 / 24 heads, 256 / 384 with 8 / 16,
@@ -2486,7 +2514,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pair_bias_fwd_ld", &pair_bias_fwd_ld);
   m.def("pair_bias_fwd_batch_ld", &pair_bias_fwd_batch_ld);
   m.def("pair_bias_fwd_stats", &pair_bias_fwd_stats);
+  m.def("pair_bias_fwd_ex", &pair_bias_fwd_ex);
   m.def("pair_bias_bwd", &pair_bias_bwd);
+  m.def("pair_bias_bwd_grid", &pair_bias_bwd_grid);
+  m.def("pair_bias_bwd_wide_grid", &pair_bias_bwd_wide_grid);
   m.def("pair_bias_fwd_train", &pair_bias_fwd_train);
   m.def("pair_bias_bwd_wide", &pair_bias_bwd_wide);
   m.def("pair_bias32_fwd", &pair_bias32_fwd);

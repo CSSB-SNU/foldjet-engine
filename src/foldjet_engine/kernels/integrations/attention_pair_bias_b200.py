@@ -39,6 +39,7 @@ masked_fill's zero derivative at every masked key."""
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 from typing import Any
@@ -315,6 +316,65 @@ def _batch_chunk(B: int, H: int, L: int) -> int:
     return max(1, min(B, BATCH_BIAS_BYTES // (2 * H * L * L)))
 
 
+#: H100 bf16: the pair passes run on a side stream beside the single track (``_PairSide``). They are bound by the memory rate (2.0-2.6 TB/s)
+#: and are most of a step (L 512: 35 of 67 us eval, 94 of 184 us train), the stages beside them by latency or the tensor cores. The same
+#: kernels on the same operands. 0: every stage in program order on the caller's stream.
+FORK_EVAL = 1
+FORK_FWD = 1
+FORK_BWD = 1
+#: H100: blocks of the forked pair backward (-1: ``_bwd_grid90``)
+BWD_GRID = -1
+#: H100: the forward pair pass loads the pair L2 evict_first (-1: ``_once90``; 0 / 1 forces)
+ONCE = -1
+#: ... while its bias planes stay well inside the 50 MB L2 (bytes)
+ONCE_PLANES = 40_000_000
+
+
+def _once90(planes: int, L: int, train: bool) -> bool:
+    """Whether the forward pair pass marks its loads evict_first (``planes``: the bytes of the bias planes it writes). Measured (graph,
+    flush_l2, plain -> marked, on top of the fork): d_pair 128 eval L 384 -> 1024 2-6 % faster, d_pair 256 / 384 / 512 L 256 -> 768 2-5 %; from
+    42 MB of planes on (B 5 L 512, B 1 L 1536) level to 4 % slower. Training from L 384: below, the plain pass leaves the pair in L2 for the
+    backward."""
+    if ONCE >= 0:
+        return bool(ONCE)
+    return planes < ONCE_PLANES and (L >= 384 or not train)
+
+
+def _bwd_grid90(dp: int, L: int, heads: int) -> int:
+    """Blocks (one per SM) of the pair backward beside dK / dV and the single track's backward; 0: not forked (8 heads: unmeasured). At
+    d_pair 128 it needs half the SMs for the card's memory rate; a wide pair runs one launch per 128 channels and is most of the step."""
+    if BWD_GRID >= 0:
+        return BWD_GRID
+    if heads < 12:
+        return 0
+    if dp == DP:
+        return 66 if L <= 512 else 72
+    if dp == 2 * DP:
+        return 88 if L <= 128 else 100 if L <= 256 else 108 if L <= 640 else 124
+    return 116
+
+
+class _PairSide:
+    """A side stream beside the caller's (H100): ``fork`` orders it after everything launched so far, ``on`` launches on it, ``join`` makes the
+    caller's stream wait for it. Every buffer a side kernel touches is allocated on the caller's stream before the fork and freed after the
+    join, so nothing needs ``record_stream`` (which would keep it to the end of a CUDA-graph capture)."""
+
+    def __init__(self, device: torch.device, on: bool):
+        self.main = torch.cuda.current_stream(device)
+        self.side = _Fork(device, 1)._stream(200) if on else None
+
+    def fork(self) -> None:
+        if self.side is not None:
+            self.side.wait_stream(self.main)
+
+    def on(self):
+        return contextlib.nullcontext() if self.side is None else torch.cuda.stream(self.side)
+
+    def join(self) -> None:
+        if self.side is not None:
+            self.main.wait_stream(self.side)
+
+
 def _inference_fake(single, pair, mask, leaves, eps_s, eps_p, gate_bias=0.0, extra=None, lp=0):
     return torch.empty_like(single)
 
@@ -368,6 +428,7 @@ def inference(
         if core is None:
             core = _cores[(dev.index, H, D)] = _inference_core(dev, H, D)
         out = torch.empty_like(single)  # each row: the residual seed ln_rows writes; to_out accumulates onto it
+        side = _PairSide(dev, bool(FORK_EVAL) and hopper)
         if B > 1 and hopper:
             # H100, B > 1: the batch rows in one launch per stage (LN rows and the GEMMs over the chunk's rows, the pair pass and the
             # core with the batch in the grid) -- per-row results identical to the per-row step, 5 launches per chunk instead of 5 B
@@ -377,28 +438,40 @@ def inference(
                 n = (b1 - b0) * lq
                 x, y = single[b0:b1].view(n, D), out[b0:b1].view(n, D)
                 xa = single.new_empty((n, D))
+                bias = single.new_empty((H, b1 - b0, lq, lq))
+                once = _once90(2 * bias.numel(), L, False)
+                side.fork()  # the pair pass needs the pair and Wf only: beside LayerNorm(single) and the q | k | v | g GEMM
                 rows.ext().ln_rows(x, lnw, lnb, xa, None, eps_s, y)
+                with side.on():
+                    if lq != L:
+                        rows.pair_bias_padded(pair[b0:b1], wf, None if mask is None else mask[b0:b1], eps_p, neg, lq, out=bias, once=once)
+                    else:
+                        rows.pair_bias_batch(pair[b0:b1], wf, None if mask is None else mask[b0:b1], eps_p, neg, out=bias, once=once)
+                    if extra is not None:
+                        bias[:, :, :L, :L].add_(extra[b0:b1].transpose(0, 1).to(bias.dtype), alpha=LOG2E)
                 qkvg = torch.addmm(bvec, xa, wpack.t())
-                if lq != L:
-                    bias = rows.pair_bias_padded(pair[b0:b1], wf, None if mask is None else mask[b0:b1], eps_p, neg, lq)
-                else:
-                    bias = rows.pair_bias_batch(pair[b0:b1], wf, None if mask is None else mask[b0:b1], eps_p, neg)  # [H, b1 - b0, L, L]
-                if extra is not None:
-                    bias[:, :, :L, :L].add_(extra[b0:b1].transpose(0, 1).to(bias.dtype), alpha=LOG2E)
+                side.join()
                 core.batch(qkvg, bias, None if km is None else km[b0:b1])
                 y.addmm_(qkvg[:, :W], wo.t())
             return out if lq == L else out[:, :L].contiguous()
         xa = single.new_empty((lq, D))  # one row's LN(single), rewritten row after row (stream order)
         for b in range(B):
             x, y = single[b], out[b]
+            bias = single.new_empty((H, lq, lq))
+            once = hopper and _once90(2 * bias.numel(), L, False)
+            side.fork()
             rows.ext().ln_rows(x, lnw, lnb, xa, None, eps_s, y)
+            with side.on():
+                if lq != L:
+                    rows.pair_bias_padded(
+                        pair[b : b + 1], wf, None if mask is None else mask[b : b + 1], eps_p, neg, lq, out=bias.unsqueeze(1), once=once
+                    )
+                else:
+                    rows.pair_bias(pair[b].view(L * L, wf.shape[1]), wf, _row(mask, b), L, eps_p, neg, out=bias, once=once)
+                if extra is not None:  # a masked key stays at -inf (H100) / NEG + extra (B200: finite, still far below every real logit)
+                    bias[:, :L, :L].add_(extra[b].to(bias.dtype), alpha=LOG2E)
             qkvg = torch.addmm(bvec, xa, wpack.t())
-            if lq != L:
-                bias = rows.pair_bias_padded(pair[b : b + 1], wf, None if mask is None else mask[b : b + 1], eps_p, neg, lq)[:, 0]
-            else:
-                bias = rows.pair_bias(pair[b].view(L * L, wf.shape[1]), wf, _row(mask, b), L, eps_p, neg)
-            if extra is not None:  # a masked key stays at -inf (H100) / NEG + extra (B200: finite, still far below every real logit)
-                bias[:, :L, :L].add_(extra[b].to(bias.dtype), alpha=LOG2E)
+            side.join()
             if km is None:  # B200 (its masked keys are NEG in the bias planes: no key-length skip) or no mask
                 core(qkvg, bias)
             else:
@@ -991,13 +1064,21 @@ def forward(
             x, y, m = single[b], out[b], _row(mask, b)
             xa = torch.empty_like(x)
             st = x.new_empty((L, 2), dtype=torch.float32)
-            rows.ext().ln_rows(x, lnw, lnb, xa, st, eps_s, y)
-            qkvg = torch.addmm(bvec, xa, wpack.t())
+            bias = x.new_empty((H, L, L))
+            once = hopper and B == 1 and _once90(2 * bias.numel(), L, True)
             wide = []  # a wide pair: (row stats, unmasked bias) for its backward
-            if dp == DP:
-                bias = rows.pair_bias(pair[b].view(L * L, DP), wf, m, L, eps_p, neg)
-            else:
-                bias, *wide = rows.pair_bias(pair[b].view(L * L, dp), wf, m, L, eps_p, neg, saved=True)
+            if dp != DP:
+                wide = [x.new_empty((L * L, 2), dtype=torch.float32), x.new_empty((H, L, L), dtype=torch.float32)]
+            side = _PairSide(single.device, bool(FORK_FWD) and hopper and B == 1)  # (B > 1: the rows run beside each other already)
+            side.fork()  # the pair pass beside LayerNorm(single) and the q | k | v | g GEMM
+            rows.ext().ln_rows(x, lnw, lnb, xa, st, eps_s, y)
+            with side.on():
+                if dp == DP:
+                    rows.pair_bias(pair[b].view(L * L, DP), wf, m, L, eps_p, neg, out=bias, once=once)
+                else:
+                    rows.pair_bias(pair[b].view(L * L, dp), wf, m, L, eps_p, neg, saved=True, out=(bias, *wide), once=once)
+            qkvg = torch.addmm(bvec, xa, wpack.t())
+            side.join()
             if extra is not None:  # natural units; a masked key stays -inf (the unmasked fp32 bias the pair backward reads: pair only)
                 bias.add_(extra[b].to(bias.dtype))
             if hopper:
@@ -1127,10 +1208,14 @@ def backward(
             wide = (rest[0], rest[1]) if dp != DP else None  # a wide pair: its forward's row stats and unmasked bias
             x = single[b]
             dy2 = dyc[b]
+            grid = _bwd_grid90(dp, L, H) if FORK_BWD and hopper and B == 1 else 0  # blocks of the pair backward (0: every SM, not forked)
+            side = _PairSide(single.device, grid > 0)
             if hopper:
                 # Every producer owns a block partial row; finalize reduces the rows each grid wrote, in block order (no zero fill).
                 rows_a = (L + rows.RW - 1) // rows.RW
                 rows_b = E.pair_bwd_blocks(x, H, L)
+                if grid:
+                    rows_b = min(rows_b, grid)
                 acc = torch.empty(max(rows_a, rows_b), rows.acc_n(H, D, dp), device=x.device)
             else:
                 rows_a = rows_b = 1
@@ -1141,6 +1226,22 @@ def backward(
             dd = x.new_empty((H, L), dtype=f32)
             dqkvg = torch.empty_like(qkvg)
             (rows.ext_x().gate_bwd_x if xc and (H, D) == (8, 512) else E.gate_bwd)(dog, O, qkvg, dob, dd, dqkvg)
+
+            def pair_bwd(DB):
+                if xc:
+                    rows.ext_x().pair_bias_bwd_wide_x(
+                        pair[b].view(L * L, dp), DB, wf, wide[0], wide[1], dz_all[b].view(L * L, dp), acc, L, D, dh, dhp, grid
+                    )
+                else:
+                    rows.pair_bias_bwd(
+                        pair[b].view(L * L, dp), DB, wf, L, eps_p, acc, D, saved=wide, grid=grid, out=dz_all[b].view(L * L, dp)
+                    )
+
+            def beside(DB):  # dbias is made: the pair backward beside dK / dV and the single track's backward
+                side.fork()
+                with side.on():
+                    pair_bwd(DB)
+
             DQ, DK, DV, DB = _training_core(single.device).apb_backward(
                 qkvg[:, :W],
                 qkvg[:, W : 2 * W],
@@ -1152,6 +1253,7 @@ def backward(
                 L,
                 H,
                 D,
+                **({} if side.side is None else {"after_dqb": beside}),
             )
             E.qkv_bwd(DQ, DK, DV, dqkvg, acc, D)
             if dex is not None:  # d extra_pair_bias = d logits (natural units; 0 at a masked key)
@@ -1160,12 +1262,9 @@ def backward(
             dxa = dqkvg @ wpack
             dwp = torch.mm(dqkvg.t(), xa, out_dtype=f32)
             E.ln_bwd(dxa, x, st, lnw, dy2, dx_all[b], acc)
-            if xc:
-                rows.ext_x().pair_bias_bwd_wide_x(
-                    pair[b].view(L * L, dp), DB, wf, wide[0], wide[1], dz_all[b].view(L * L, dp), acc, L, D, dh, dhp
-                )
-            else:
-                rows.pair_bias_bwd(pair[b].view(L * L, dp), DB, wf, L, eps_p, acc, D, saved=wide, out=dz_all[b].view(L * L, dp))
+            if side.side is None:
+                pair_bwd(DB)
+            side.join()
             # custom-op outputs may not alias: every parameter gradient leaves as its own tensor, written by one kernel
             row_outs = [torch.empty(t.shape, dtype=f32, device=t.device) for t in leaves]
             if xc:

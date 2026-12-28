@@ -226,6 +226,10 @@ def _tf32_wab(wab, ht=128):
     )[0]
 
 
+#: H100 bf16: the pair pass of a capture that does not hoist the bias runs on a side stream (0: in program order), its pair loads marked L2
+#: evict_first (``PAIR_ONCE``)
+PAIR_FORK = 1
+PAIR_ONCE = 1
 #: The hoisted pair bias of a 256 / 512-wide pair on the AttentionPairBias kernel (``make_bias``); False: LN rows + cuBLAS (the tests' and
 #: the benchmarks' A / B switch)
 WIDE_APB = True
@@ -747,6 +751,13 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # B trunk_seeds of one input share the key mask (the caller passes it expanded over B, stride 0): its first row serves them all
     mask = None if mask is None else mask.reshape(-1, L)[0]
 
+    # H100 bf16: a capture that does not hoist the bias (no ``static_inputs()``: every replay remakes it) launches its pair pass beside the
+    # conditioning GEMM and the single chain (joined before the core); a hoisted or eager one runs no fork.
+    # Only under this call's own lookup (``joined``): ``make_bias`` also runs later, from ``refresh_static_inputs`` (which may be captured in
+    # a graph of its own), where nothing would join the stream.
+    pside: list = []
+    joined = [False]
+
     # The augmented-attention module fills fully masked rows with a finite
     # negative value, so its reference softmax is uniform on that edge.
     # AttentionPairBias has a separate zero-probability reference contract.
@@ -825,7 +836,25 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             fast = dp == 128 or (heads in apb.PAIR_WIDTHS.get(dp, ()) and (b200 or (WIDE_APB and L % 16 == 0)))
             one = (lambda z: apb.pair_bias(z, wf, mask, L, 1e-5, -1e30)) if fast else (lambda z: _pair_bias_wide(z, wf, mask, L))
             if B == 1:
-                bias = one(pair.view(L * L, dp))
+                lazy = (
+                    PAIR_FORK
+                    and joined[0]
+                    and fast
+                    and extra is None
+                    and _capability(single.device) == (9, 0)
+                    and not _capture._STATIC_INPUTS[0]
+                )
+                if lazy and torch.cuda.is_current_stream_capturing():
+                    from ...integrations.attention_pair_bias_b200 import _once90, _PairSide
+
+                    bias = single.new_empty((heads, L, L))
+                    once = bool(PAIR_ONCE) and _once90(2 * bias.numel(), L, False)
+                    pside.append(_PairSide(single.device, True))
+                    pside[0].fork()
+                    with pside[0].on():
+                        apb.pair_bias(pair.view(L * L, dp), wf, mask, L, 1e-5, -1e30, out=bias, once=once)
+                else:
+                    bias = one(pair.view(L * L, dp))
             else:
                 # one bias per trunk_seed (its own pair), laid out [H, B, L, L] for the grouped attention (NBG = B); built once per
                 # trajectory
@@ -852,6 +881,13 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # per-input cache (``static_inputs()``: a replay re-runs no producing kernel, as the harness and a sampler declare);
     # a capture without it records the build once and every replay rebuilds it from the pair as it is then.
     def bias_lookup():
+        joined[0] = True
+        try:
+            return bias_entry()
+        finally:
+            joined[0] = False
+
+    def bias_entry():
         return _capture.lookup_inputs(
             _PAIR_BIAS,
             (
@@ -1190,6 +1226,8 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     # the core skips the key tiles past the last attended key of a padded mask, reading the mask itself (``kernels._key_len``; the same
     # bits)
     _side.join(single.device, sfork)  # the bias (and v^T) are in
+    for s in pside:
+        s.join()
     _side.join(single.device, svt)
     kmask = kernel_mask(mask, L)
     if fp32:
