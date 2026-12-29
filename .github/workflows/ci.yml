@@ -1,0 +1,29 @@
+# The part of tools/check.sh that is green on every commit: ruff over src, tools and tests, and the second ruff
+# pass that reaches inside the blanket-ignored kernel bodies for the defect rules. Formatting, types and the tests
+# need the pixi environment (torch, triton, a CUDA toolchain) or a GPU, so they stay in tools/check.sh, which is
+# run inside a Slurm job -- never on a login node.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: prefix-dev/setup-pixi@v0.8.14
+        with:
+          run-install: false
+      - name: ruff check
+        run: pixi exec ruff@0.16 check src tools tests
+      - name: ruff check - the defect rules inside the blanket-ignored kernel bodies
+        run: pixi exec ruff@0.16 check --isolated --select F --ignore F401,F841,F821,F722 src/foldjet_engine
+      - name: docs/env_switches.md is up to date
+        run: tools/env_switches.sh --check
