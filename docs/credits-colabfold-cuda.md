@@ -247,3 +247,12 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   on the same fp16 operands, so it is captured in CUDA graphs (`FOLDJET_ENGINE_OPM_F16ACC_GUARD`, default on); taken only at depth >= 1024 and
   length >= 384 (`FOLDJET_ENGINE_OPM_F16ACC_MIN_S` / `_MIN_N`), where it is faster than the main route
 - contributors of the upstream file's history: see the entry of `opm16FusedK` above
+
+## One-pass LayerNorm variance clamped at zero (fix, idea only)
+
+- upstream: `af3/src/{common,pairtrack,trunk,...}.cuh` LayerNorm kernels @ da15199c (colabfold-cuda main, "Bug fixes from faster: wrong results ...":
+  `rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f)`)
+- engine: the one-pass statistics of the Triton LayerNorm kernels `adaln/triton/{inference,training,ln_strided}.py`,
+  `layernorm/triton/transpose.py`, `layernorm_linear/triton/{stats,te_style}.py` (`tl.maximum(var, 0.0)`); test `tests/gpu/test_ln_onepass_variance.py`.
+  The engine's CUDA LayerNorms (and the colabfold-cuda copies in `pair_block/cuda/*_cf.cu`) are two-pass or already clamped
+- `Co-authored-by` trailers of da15199c: Zhen Cao (zhencao2006), Kieran Didi (kierandidi), Carson Andorf (andorfc), David Hyunyoo Jang (daylight-00)
