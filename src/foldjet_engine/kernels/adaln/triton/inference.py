@@ -262,7 +262,7 @@ def _adaln_epilogue_kernel(
             s += tl.sum(x, axis=1)
             ss += tl.sum(x * x, axis=1)
         mean = s / N
-        var = ss / N - mean * mean
+        var = tl.maximum(ss / N - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
         rstd = 1.0 / tl.sqrt(var + eps)
         for n0 in range(0, N, BLOCK_K):
             cols = n0 + tl.arange(0, BLOCK_K)

@@ -120,7 +120,7 @@ def _ln_kernel(
             s += tl.sum(x, axis=1)
             ss += tl.sum(x * x, axis=1)
         mean = s / N
-        var = ss / N - mean * mean
+        var = tl.maximum(ss / N - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
         rstd = 1.0 / tl.sqrt(var + eps)
         if SAVE_C:
             tl.store(MC + rm, mean, mask=rmask)
@@ -147,6 +147,6 @@ def _ln_kernel(
             s2 += tl.sum(x2, axis=1)
             ss2 += tl.sum(x2 * x2, axis=1)
         mean2 = s2 / N2
-        rstd2 = tl.rsqrt(ss2 / N2 - mean2 * mean2 + eps2)
+        rstd2 = tl.rsqrt(tl.maximum(ss2 / N2 - mean2 * mean2, 0.0) + eps2)
         tl.store(R2 + rm, rstd2, mask=rmask)
         tl.store(C2 + rm, mean2 * rstd2, mask=rmask)

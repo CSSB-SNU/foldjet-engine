@@ -70,7 +70,7 @@ def _stats_kernel(
         ss += tl.sum(x * x, axis=1)
     inv_k = 1.0 / K
     mean = s * inv_k
-    var = ss * inv_k - mean * mean
+    var = tl.maximum(ss * inv_k - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
     rstd = tl.rsqrt(var + eps)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
     tl.store(c1_ptr + rows, mean * rstd, mask=row_mask)

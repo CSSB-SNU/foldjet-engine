@@ -92,7 +92,7 @@ def _ln_transpose_dbn_kernel(
             s += tl.sum(x, axis=1)
             ss += tl.sum(x * x, axis=1)
         mean = s / D
-        var = ss / D - mean * mean
+        var = tl.maximum(ss / D - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
         rstd = 1.0 / tl.sqrt(var + eps)
         for k0 in range(0, D, BLOCK_K):
             rk = k0 + tl.arange(0, BLOCK_K)

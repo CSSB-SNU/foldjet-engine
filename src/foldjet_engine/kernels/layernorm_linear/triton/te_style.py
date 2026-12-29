@@ -159,7 +159,7 @@ def _ln_mat_kernel(
             s += tl.sum(x, axis=1)
             ss += tl.sum(x * x, axis=1)
         mean = s / N
-        var = ss / N - mean * mean
+        var = tl.maximum(ss / N - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
         rstd = 1.0 / tl.sqrt(var + eps)
         tl.store(Mean + rm, mean, mask=rmask)
         tl.store(Rstd + rm, rstd, mask=rmask)
