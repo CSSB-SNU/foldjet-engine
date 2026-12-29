@@ -1,4 +1,9 @@
+# Measurement output of the paper runs: records, driver logs and lane logs are
+# produced per machine and per session; the repository keeps the scripts and the
+# collected tables, never the raw output (root .gitignore says the same for /records/).
 slurm-*.log
-*/records/**/*.done
+*.log
+logs_*/
+*/records/
 __pycache__/
 .ruff_cache/

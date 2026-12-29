@@ -1,0 +1,16 @@
+# E4 extension: Transition and TokenDiTProtenix, inference, master dtype, every E1 requirements row of the two classes (fp8_pair_ext.py).
+modules: [Transition, TokenDiTProtenix]
+backends: [pytorch, cuda]
+external: []
+rows: []
+dtypes: [master]
+modes: [eval]
+lengths: all
+depths: min
+samples: min
+timing: [graph]
+warmup: 5
+iterations: 20
+flush_l2: true
+device: cuda
+seed: 0
