@@ -1359,6 +1359,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     CUtensorMap qmw = proj_map(q, qw::BQ, "q"), dmw = proj_map(dout, qw::BQ, "dout"), kmw = proj_map(k, qw::BK, "k"), vmw = proj_map(v, qw::BK, "v");
     CUtensorMap bmw = make_map<2>(sbias.data_ptr(), {(uint64_t)S, (uint64_t)(B * H * S)}, {(uint64_t)S}, {64, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "sbias");
     torch::Tensor slabw = Pw > 1 ? torch::empty({Pw, B, H, S, S}, dbias.options()) : dbias;   // every element is stored once: not zeroed
+    if (Pw == 1 && fresh) dbias.zero_();   // one slab reduce-adds straight into the caller's dbias, which `fresh` left uninitialised
     CUtensorMap dbw = make_map<3>(slabw.data_ptr(), {8, (uint64_t)(Pw * B * H * S), (uint64_t)(S / 8)}, {(uint64_t)S, 8}, {8, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE, "dbias",
                                   CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
     const long ntw = tiles * Pw;
@@ -1371,7 +1372,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     };
     if (rn == 5) launch(triattn_bwd_qw_sm90<5>); else launch(triattn_bwd_qw_sm90<3>);
-    if (Pw > 1) sum_slabs(slabw, dbias, Pw, sms0);
+    if (Pw > 1) { if (fresh) slab_sum(slabw, dbias, Pw, 0); else sum_slabs(slabw, dbias, Pw, sms0); }   // fresh: dbias is uninitialised, overwrite it
     return dq;
   }
   if (TB_Q8 >= 2 || (TB_Q8 == 1 && S >= 512)) {
@@ -1394,7 +1395,8 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       }
     }
     l2h = pick_l2h(l2h, P8, B, H, S);
-    torch::Tensor slab8 = P8 > 1 ? torch::empty({P8, B, H, S, S}, dbias.options()) : dbias;   // a task's first group stores: not zeroed
+    // a task's first group stores only when `fresh` (else every group reduce-adds: the slabs must start at zero)
+    torch::Tensor slab8 = P8 > 1 ? (fresh ? torch::empty({P8, B, H, S, S}, dbias.options()) : torch::zeros({P8, B, H, S, S}, dbias.options())) : dbias;
     CUtensorMap dbm8 = make_map<3>(slab8.data_ptr(), {8, (uint64_t)(P8 * B * H * S), (uint64_t)(S / 8)}, {(uint64_t)S, 8}, {8, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE, "dbias",
                                    CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
     static bool attr8 = false;
@@ -1405,7 +1407,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
         (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
         lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (P8 > 1) sum_slabs(slab8, dbias, P8, (int)sms);
+    if (P8 > 1) { if (fresh) slab_sum(slab8, dbias, P8, 0); else sum_slabs(slab8, dbias, P8, (int)sms); }   // fresh: dbias is uninitialised, overwrite it
     return dq;
   }
   CUtensorMap qm = proj_map(q, qk::BQ, "q"), dm = proj_map(dout, qk::BQ, "dout"), km = proj_map(k, qk::BK, "k"), vm = proj_map(v, qk::BK, "v");
