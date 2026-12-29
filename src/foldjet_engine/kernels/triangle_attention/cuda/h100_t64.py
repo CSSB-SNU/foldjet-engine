@@ -233,27 +233,27 @@ def infer_route(length: int, dh: int = 32) -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def core_stream():
+def core_stream(expf: int = 0):
     """The inference core of 4 pair rows x 3 query tiles a task (``triattn_stream_cf_sm90.cu``, colabfold-cuda's 4-row streaming kernel with fp32 P V sums):
     ``triattn_stream(q, k, v, sbias, scale, key_mask, bias_transposed)`` -> O, 32-channel heads, any L % 64 == 0 from 128; the bias rows need no padding."""
     ensure_cuda_home()
     return load_extension(
-        name="triattn_h100_core_stream_v1",
+        name="triattn_h100_core_stream_v1" if expf == 0 else f"triattn_h100_core_stream_expf{expf}_v1",
         sources=[str(_SRC / "triattn_stream_cf_sm90.cu")],
-        extra_cuda_cflags=[*_flags()],
+        extra_cuda_cflags=[*_flags(), *((f"-DCF_EXPF={expf}",) if expf else ())],
         verbose=True,
     )
 
 
 @functools.lru_cache(maxsize=None)
-def core_short():
+def core_short(expf: int = 0):
     """The inference core for pairs of 64 - 256 tokens (``triattn_short_cf_sm90.cu``, colabfold-cuda's resident-bias kernel): a block keeps the bias of one head
     x 1 or 2 query tiles and streams K / V past it; ``triattn_short(q, k, v, sbias, scale, key_mask, bias_transposed, query_tiles)`` -> O."""
     ensure_cuda_home()
     return load_extension(
-        name="triattn_h100_core_short_v1",
+        name="triattn_h100_core_short_v1" if expf == 0 else f"triattn_h100_core_short_expf{expf}_v1",
         sources=[str(_SRC / "triattn_short_cf_sm90.cu")],
-        extra_cuda_cflags=[*_flags()],
+        extra_cuda_cflags=[*_flags(), *((f"-DCF_EXPF={expf}",) if expf else ())],
         verbose=True,
     )
 
@@ -262,6 +262,18 @@ def core_short():
 STREAM_MINL = 64
 #: up to this length ``core_short`` serves instead of ``core_stream`` (not a batch at 192, where the 3-query-tile tasks of ``core_stream`` are faster)
 SHORT_MAXL = 256
+
+
+#: colabfold-cuda's approximate exponentials in core_short / core_stream (``triattn_cf_expf.cuh``), opt-in for measurement only
+CF_EXPF_FORMS = (1, 2, 3, 6, 14, 16, 24, 25, 28)
+
+
+def cf_expf() -> int:
+    """FJE_TRIATTN_CF_EXPF: 0 (default, the exact cores) or one of ``CF_EXPF_FORMS`` (upstream's EXP_FMA number; a separate extension build)."""
+    v = int(os.environ.get("FJE_TRIATTN_CF_EXPF", "0") or 0)
+    if v and v not in CF_EXPF_FORMS:
+        raise ValueError(f"FJE_TRIATTN_CF_EXPF={v}: one of {CF_EXPF_FORMS} or 0")
+    return v
 
 
 def cf_route(length: int, batch: int, heads: int, gated: bool = False) -> str | None:
@@ -298,10 +310,11 @@ def _stream(q, k, v, sbias, scale, want_lse, gate, want_out, key_args, bias_tran
     if not sbias.is_contiguous():
         return None
     args = (q, k, v, sbias, scale, key_args.get("key_mask"), bias_transposed)
+    expf = cf_expf()
     if cf_route(L, B, H, gated) == "short":
-        o = core_short().triattn_short(*args, gate=gate)
+        o = (core_short(expf) if expf else core_short()).triattn_short(*args, gate=gate)
     else:
-        o = core_stream().triattn_stream(*args, gate=gate)
+        o = (core_stream(expf) if expf else core_stream()).triattn_stream(*args, gate=gate)
     return (None, None, None, o) if gated else (o, None, None, None)
 
 

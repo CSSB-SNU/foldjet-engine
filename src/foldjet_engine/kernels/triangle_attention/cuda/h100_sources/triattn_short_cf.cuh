@@ -4,7 +4,8 @@
 //
 // Changed here ([fje] marks the lines):
 //   - only this instance's branches are kept: exact exponentials, fp16 operands (no e4m3 bias / queries / output), no environment switches; whole 64-key tiles
-//     only (LAST = 64), 1 - 4 of them (upstream: 4);
+//     only (LAST = 64), 1 - 4 of them (upstream: 4); (opt-in for measurement: the build define CF_EXPF, triattn_cf_expf.cuh: upstream's EF 24 / 25 and
+//     the partial forms; the default 0 compiles the exact branch)
 //   - TQ (query tiles of an item) 1 or 2: upstream's 2, and with 1 an item is 4 rows x 1 query tile;
 //   - operands: q, k and v in three buffers (upstream: interleaved q | k | v | g); the bias is bias / scale and q is not pre-scaled: scale log2(e) is a
 //     factor of the fused multiply-add in front of the exponential;
@@ -208,7 +209,7 @@ __global__ void __launch_bounds__(RBLay<TQ_, GATED>::THREADS, 1) triattn_short_c
 #pragma unroll
       for (int nb = 1; nb < 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       // [fje] nm: the addend of the exponential's argument (fp16 pair, a row each): x = S c + nm, nm = -peak c
-      const __half2 TH = __float2half2_rn(8.f);
+      const __half2 TH = __float2half2_rn(EXPF_TH);                       // [fje] CF_EXPF: 8 (exact), 14 or 9.5
       if (t == 0 || __any_sync(~0u, __hgt2_mask(__hfma2(x0, asH2(p.c2), __low2half2(nm)), TH) | __hgt2_mask(__hfma2(x1, asH2(p.c2), __high2half2(nm)), TH))) {
         __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
@@ -217,7 +218,8 @@ __global__ void __launch_bounds__(RBLay<TQ_, GATED>::THREADS, 1) triattn_short_c
         const float2 pk = __half22float2(both);
         float n0 = -pk.x * p.c, n1 = -pk.y * p.c;
         const float2 o = __half22float2(nm);
-        if (t > 0) { n0 = fminf(n0, o.x); n1 = fminf(n1, o.y); }
+        if constexpr (EXPF != 0) { n0 = expfAddend(pk.x, p.c, o.x, t == 0); n1 = expfAddend(pk.y, p.c, o.y, t == 0); }   // [fje] CF_EXPF
+        else if (t > 0) { n0 = fminf(n0, o.x); n1 = fminf(n1, o.y); }
         const __half2 nw = __floats2half2_rn(n0, n1);
         const float2 nf = __half22float2(nw);
         if (t > 0) acc.scale(exp2f(nf.x - o.x), exp2f(nf.y - o.y));
@@ -226,6 +228,20 @@ __global__ void __launch_bounds__(RBLay<TQ_, GATED>::THREADS, 1) triattn_short_c
       const __half2 p0 = __low2half2(nm), p1 = __high2half2(nm);
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
       acc.fence();
+      if constexpr (EXPF != 0) {                                        // [fje] CF_EXPF: upstream's per-(kk, j) forms
+        auto doKk = [&](auto kkTag) __attribute__((always_inline)) {
+          constexpr int kk = decltype(kkTag)::value;
+          S[4 * kk + 0] = expfPair<kk, 0>(S[4 * kk + 0], p.c2, p0);
+          S[4 * kk + 2] = expfPair<kk, 2>(S[4 * kk + 2], p.c2, p0);
+          S[4 * kk + 1] = expfPair<kk, 1>(S[4 * kk + 1], p.c2, p1);
+          S[4 * kk + 3] = expfPair<kk, 3>(S[4 * kk + 3], p.c2, p1);
+          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+          wgFence();
+          acc.mma(S + 4 * kk, (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16))));
+        };
+        doKk(std::integral_constant<int, 0>{}); doKk(std::integral_constant<int, 1>{});
+        doKk(std::integral_constant<int, 2>{}); doKk(std::integral_constant<int, 3>{});
+      } else {
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
         S[4 * kk + 0] = ex2h2(asU32(__hfma2(asH2(S[4 * kk + 0]), asH2(p.c2), p0)));
@@ -235,6 +251,7 @@ __global__ void __launch_bounds__(RBLay<TQ_, GATED>::THREADS, 1) triattn_short_c
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         acc.mma(S + 4 * kk, (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16))));
+      }
       }
       wgCommit();
       if constexpr (decltype(hasNext)::value) {

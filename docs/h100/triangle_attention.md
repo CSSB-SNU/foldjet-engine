@@ -663,3 +663,12 @@ Changes (outputs change within rounding; `backend_versions["cuda:h100_sm90"]`: A
 - Tests: `tests/gpu/test_triattn_h100_d64_train.py`.
 Measured (graph replay, interleaved, same-cubin control base2 within 1 %; sustained / cool; step = forward + backward, live dropout): RF3 64x4x64 L384 / 512 / 768 / 1024: 2.70 -> 2.59, 5.47 -> 5.14, 15.9 -> 14.2, 35.2 -> 31.2 ms (sustained; cool -4 / -4.5 / -8 / -9 %); Chai-1 256x4x64 L384 / 512 / 768 / 1024: 3.08 -> 2.94, 6.17 -> 5.71, 17.5 -> 15.9, 38.5 -> 34.6 ms; Triton (same process) 3.28 / 6.30 / 16.4 / 34.7 ms (RF3), 4.47 / 8.35 / 21.3 / 43.6 ms (Chai-1): the loss to Triton is gone. Forward core alone (L256 / 512 / 1024): 0.82 / 0.74 / 0.63 of the mma.sync core. Tried, no gain: TA_POLY 4 / 8 on the bf16 32-channel forward core (1.33 / 1.29x slower, L1024 H4). Gradient error vs fp64 (RF3 L256, Chai-1 ending L256, AF3 512x8 L128): per tensor rms 2e-3 .. 8e-3, equal to the mma.sync path within 1e-4; two runs bitwise equal. L1536 training OOMs with three graphs resident (not measured alone).
 
+
+### colabfold-cuda's approximate exponentials in the cf cores (opt-in, not served; agent e1, 2026-12-29)
+`FJE_TRIATTN_CF_EXPF` = 1 / 2 / 3 / 6 / 14 / 16 / 24 / 25 / 28 builds `core_stream` / `core_short` with that upstream EXP_FMA form (`triattn_cf_expf.cuh`, build
+define `CF_EXPF`); unset or 0: the exact cores (bit-identical to 64ad92e6e, checked on 141 inputs). fp32 P V sums with every form. Error against fp64 (L 64 - 1024,
+8 input families, 3 seeds; max over cases): the partial-polynomial forms 1 / 2 / 3 / 6 / 14 / 16 rms <= 1.19x the exact core, all GREEN; the #279 fold (25) rms
+<= 3.1x, all GREEN; the #192s fold (24) rms <= 9.6x (1.8e-2 at random logits), YELLOW on random / masked / outlier-V inputs; P6 (28) rms <= 29x, YELLOW / RED.
+Core alone (L 384 - 1024, 3 jobs): 24 / 28 0.80 - 0.84, 25 0.87 - 0.90, 2 0.93 - 0.95, 14 0.94 - 0.96, 1 0.98. Modules (d_pair 128, eval): TriangleAttention(AF3)
+L 512 / 1024 with 25: -5.5 / -7.8 %, with 24: -9.6 / -13 %; PairformerBlock L 512 / 768 with 25: -4.0 / -5.0 %, with 24: -6.4 / -8.3 %. Inference only (fp16
+arguments to the exponential; training keeps fp32 logits and softmax). Report: cf-bringin/c3/reports/e1.md.

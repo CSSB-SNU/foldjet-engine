@@ -4,6 +4,7 @@
 //
 // Changed here ([fje] marks the lines):
 //   - only the exact 16-bit branch is kept: no approximate exponentials (EXPF 14 / 16 / 24 / 28), no e4m3 operands, no environment switches;
+//     (opt-in for measurement: the build define CF_EXPF, triattn_cf_expf.cuh; the default 0 compiles the exact branch)
 //     whole 64-key tiles only (LAST = 64);
 //   - the P V sums are fp32 (upstream's 4x3 form has fp16 sums, V / 256 and a rerun of the call on the host after an overflow): the fp16 sums raised the
 //     rms error against fp64 by 11 - 21 %, and a rerun decided on the host cannot be captured in a graph.  Nothing overflows here, so there is no rerun.
@@ -154,6 +155,9 @@ CFS_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 CFS_DEVI uint32_t ex2h2(uint32_t x) { uint32_t y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(x)); return y; }
+}  // namespace cfs
+#include "triattn_cf_expf.cuh"   // [fje] CF_EXPF (opt-in approximate exponentials; 0: none)
+namespace cfs {
 struct PVAcc {
   float o[16] = {}, l[4] = {};
   CFS_DEVI void fence() { fenceF(o); fenceF(l); }
@@ -380,7 +384,7 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
     // nm: the addend of the exponential's argument (fp16 pair, a row each): x = S c + nm, nm = -peak c
     auto softmaxPV = [&](int s, uint32_t (&S)[16], PVAcc& acc, __half2& nm, auto firstTag) __attribute__((always_inline)) {
       constexpr bool IS_FIRST = decltype(firstTag)::value;
-      const __half2 TH = __float2half2_rn(8.f);
+      const __half2 TH = __float2half2_rn(EXPF_TH);                       // [fje] CF_EXPF: 8 (exact), 14 or 9.5
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
@@ -392,7 +396,10 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
         const float2 pk = __half22float2(both);
         // [fje] the new addend, never above the old one (a row's peak only grows)
         float n0 = -pk.x * p.c, n1 = -pk.y * p.c;
-        if constexpr (!IS_FIRST) { const float2 o = __half22float2(nm); n0 = fminf(n0, o.x); n1 = fminf(n1, o.y); }
+        if constexpr (EXPF != 0) {                                      // [fje] CF_EXPF
+          const float2 o = __half22float2(nm);
+          n0 = expfAddend(pk.x, p.c, o.x, IS_FIRST); n1 = expfAddend(pk.y, p.c, o.y, IS_FIRST);
+        } else if constexpr (!IS_FIRST) { const float2 o = __half22float2(nm); n0 = fminf(n0, o.x); n1 = fminf(n1, o.y); }
         const __half2 nw = __floats2half2_rn(n0, n1);
         const float2 nf = __half22float2(nw);
         if constexpr (!IS_FIRST) { const float2 o = __half22float2(nm); acc.scale(exp2f(nf.x - o.x), exp2f(nf.y - o.y)); }
@@ -401,6 +408,20 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
       const __half2 p0 = __low2half2(nm), p1 = __high2half2(nm);
       const uint32_t start = VD0 + (smU >> 4) + (uint32_t)s * startStepS + (uint32_t)wgU * startStepR;
       acc.fence();
+      if constexpr (EXPF != 0) {                                        // [fje] CF_EXPF: upstream's per-(kk, j) forms
+        auto doKk = [&](auto kkTag) __attribute__((always_inline)) {
+          constexpr int kk = decltype(kkTag)::value;
+          S[4 * kk + 0] = expfPair<kk, 0>(S[4 * kk + 0], p.c2, p0);
+          S[4 * kk + 2] = expfPair<kk, 2>(S[4 * kk + 2], p.c2, p0);
+          S[4 * kk + 1] = expfPair<kk, 1>(S[4 * kk + 1], p.c2, p1);
+          S[4 * kk + 3] = expfPair<kk, 3>(S[4 * kk + 3], p.c2, p1);
+          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+          wgFence();
+          acc.mma(S + 4 * kk, (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16))));
+        };
+        doKk(std::integral_constant<int, 0>{}); doKk(std::integral_constant<int, 1>{});
+        doKk(std::integral_constant<int, 2>{}); doKk(std::integral_constant<int, 3>{});
+      } else {
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
         S[4 * kk + 0] = ex2h2(asU32(__hfma2(asH2(S[4 * kk + 0]), asH2(p.c2), p0)));
@@ -410,6 +431,7 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();
         acc.mma(S + 4 * kk, (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16))));
+      }
       }
       wgCommit();
     };
