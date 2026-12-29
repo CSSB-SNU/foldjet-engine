@@ -1,7 +1,7 @@
 """OuterProductMean F16ACC (EXPERIMENTAL, opt-in): colabfold-cuda's fp16-accumulating 3-warpgroup kernel (csrc/opm_fused_cf3wg.cuh).
 
-Off by default; on, it must stay within the engine's fp64 bound (no worse than the bf16 reference), rerun the exact route in eager calls where an
-update overflows, and replay in a CUDA graph as it runs eagerly."""
+Off by default; on, it must stay within the engine's fp64 bound (no worse than the bf16 reference), recompute in fp32 where an update overflows
+(the guard kernel, in eager calls and in CUDA graph replay alike), and replay in a CUDA graph as it runs eagerly."""
 
 import pytest
 import torch
@@ -44,6 +44,8 @@ def _rel(x, gold):
 @pytest.fixture
 def f16acc(monkeypatch):
     monkeypatch.setattr(opm_train, "F16ACC", True)
+    monkeypatch.setattr(opm_train, "F16ACC_MIN_S", 0)
+    monkeypatch.setattr(opm_train, "F16ACC_MIN_N", 0)
     calls = {"n": 0}
     orig = opm_train._forward_f16acc
 
@@ -80,15 +82,72 @@ def test_fp64_bound(f16acc, L, S, maskp, residual):
     assert _rel(out, gold) <= max(_rel(ref, gold), 8e-3)
 
 
-def test_overflow_reruns_exact(f16acc):
-    x, k = _inputs(256, 512, 2)
-    m = _module(0, gscale=128.0)
+def test_gate_defaults(f16acc, monkeypatch):
+    monkeypatch.setattr(opm_train, "F16ACC_MIN_S", 1024)
+    monkeypatch.setattr(opm_train, "F16ACC_MIN_N", 384)
     with torch.no_grad(), torch.autocast("cuda", bf):
-        out = m(x, k)
-        opm_train.F16ACC = False
-        exact = m(x, k)
-    assert f16acc["n"] == 1 and int(next(iter(opm_train._F16ACC_OVF.values())).item()) == 1
-    assert torch.equal(out, exact)
+        _module(0)(*_inputs(256, 1024, 5))
+        _module(0)(*_inputs(384, 512, 5))
+        assert f16acc["n"] == 0
+        _module(0)(*_inputs(384, 1024, 5))
+    assert f16acc["n"] == 1
+
+
+def _ovf():
+    return int(next(iter(opm_train._F16ACC_OVF.values())).item())
+
+
+@pytest.mark.parametrize("gscale,S", [(64.0, 512), (128.0, 512), (128.0, 2048)])
+def test_overflow_guard_recomputes(f16acc, monkeypatch, gscale, S):
+    x, k = _inputs(256, S, 2)
+    with torch.no_grad():
+        gold = _module(0, gscale, backend="pytorch").double()(x.double(), k).double()
+        with torch.autocast("cuda", bf):
+            m = _module(0, gscale)
+            out = m(x, k)
+            assert _ovf() == 1
+            monkeypatch.setattr(opm_train, "F16ACC", False)
+            main = m(x, k)
+            monkeypatch.setattr(opm_train, "F16ACC", True)
+            monkeypatch.setattr(opm_train, "F16ACC_GUARD", False)
+            bare = m(x, k)
+    assert f16acc["n"] == 2
+    assert not torch.isfinite(bare).all()  # the guard is what repairs it
+    assert torch.isfinite(out).all()
+    assert _rel(out, gold) <= max(_rel(main, gold), 8e-3)
+
+
+def test_overflow_guard_in_graph_replay(f16acc):
+    x, k = _inputs(256, 512, 2)
+    m = _module(0, gscale=64.0)
+    with torch.no_grad():
+        gold = _module(0, 64.0, backend="pytorch").double()(x.double(), k).double()
+        with torch.autocast("cuda", bf):
+            ref = _module(0, 64.0, backend="pytorch")(x, k)
+            eager = m(x, k)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+                out = m(x, k)
+            g.replay()
+            torch.cuda.synchronize()
+            assert _ovf() == 1 and torch.isfinite(out).all()
+            assert torch.equal(out, eager)
+            assert _rel(out, gold) <= max(_rel(ref, gold), 8e-3)
+            k0 = k.clone()
+            ks = torch.rand(k.shape, device=dev, generator=torch.Generator(device=dev).manual_seed(7)) > 0.95
+            ks[:, 0] = True
+            k.copy_(ks)  # 5 % of the rows: sums 20x smaller, no overflow, the guard must stay a no-op
+            g.replay()
+            small = m(x, k)
+            torch.cuda.synchronize()
+            assert _ovf() == 0 and torch.equal(out, small)
+            k.copy_(k0)
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, eager)
 
 
 def test_graph_replay_equals_eager(f16acc):

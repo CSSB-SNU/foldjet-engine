@@ -422,10 +422,14 @@ CF_ROUTE = True  # A/B switch
 
 #: EXPERIMENTAL, opt-in, inference only (H100, d_msa 64, d_pair 128): colabfold-cuda's approximation-gated 3-warpgroup outer product
 #: (csrc/opm_fused_cf3wg.cuh, upstream `--approx >= 1`): the first product accumulates in fp16 on operands scaled by 2^-ceil(log2(S / 32)).
-#: Off by default (the output is then bit-identical to the routes above). F16ACC_RETRY: eager calls read the overflow word and rerun the exact
-#: route where an update is not finite (needs a host sync; a captured graph has no rerun).
+#: Off by default (the output is then bit-identical to the routes above). F16ACC_GUARD (default on): a guard kernel launched behind it on the
+#: same stream (PDL) returns at once unless an update was not finite, and then recomputes the call with fp32 sums (csrc/opm_fused_cf.cuh,
+#: opm16FusedK<true>); no host sync, so it is captured into CUDA graphs. Off: an overflow leaves inf / NaN in the output (testing only).
+#: Gate (measured, H100): the form is taken only at padded depth >= F16ACC_MIN_S and length >= F16ACC_MIN_N, where it beats the main route.
 F16ACC = os.environ.get("FOLDJET_ENGINE_OPM_F16ACC", "0") == "1"
-F16ACC_RETRY = os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_RETRY", "1") == "1"
+F16ACC_GUARD = os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_GUARD", "1") == "1"
+F16ACC_MIN_S = int(os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_MIN_S", "1024"))
+F16ACC_MIN_N = int(os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_MIN_N", "384"))
 _F16ACC_OVF: dict[Any, torch.Tensor] = {}
 
 
@@ -785,13 +789,15 @@ def _f16acc_eligible(s: int, n: int, cm: int, cz: int, training: bool, pbias, de
         and s % 128 == 0
         and 128 <= s <= 4096
         and n % 64 == 0
+        and s >= F16ACC_MIN_S
+        and n >= F16ACC_MIN_N
         and torch.cuda.get_device_capability(device) == (9, 0)
     )
 
 
 def _forward_f16acc(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, after, dmin, doff):
     """EXPERIMENTAL (F16ACC): the wide prologue writing fp16 A2 / BT scaled by 2^-shA / 2^-shB, then colabfold-cuda's fp16-accumulating
-    3-warpgroup kernel (`opm_fused_infer_f16acc`). Eager calls with F16ACC_RETRY rerun the exact route where an update is not finite."""
+    3-warpgroup kernel (`opm_fused_infer_f16acc`), and with F16ACC_GUARD its graph-safe guard (fp32 recompute when an update is not finite)."""
     bf = torch.bfloat16
     m = msa[0].contiguous()
     s = m.shape[0]
@@ -813,23 +819,17 @@ def _forward_f16acc(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, aft
             bo.detach().to(bf).float().contiguous(),
         ),
     )
+    wg = _capture.param_forms("opm_fused_w_ce", [wo], lambda: wo.detach().to(bf).contiguous()) if F16ACC_GUARD else None
     sa, sb, up = _f16acc_scales(s)
     dkw = {} if (dmin, doff) == (1.0, 0.0) else {"dmin": float(dmin), "doff": float(doff)}
-    a2, bt, _stats, _mask16, bits = ext.opm_prologue_wide(
-        m, mk, gam, bet, wa16, wb16, float(eps), False, None, False, f16sa=sa, f16sb=sb, **dkw
-    )
     ovf = _F16ACC_OVF.get(msa.device)
     if ovf is None:
         ovf = _F16ACC_OVF[msa.device] = torch.zeros(1, dtype=torch.int32, device=msa.device)
-    ovf.zero_()
-    z = ext.opm_fused_infer_f16acc(a2, bt, bits, wo16, ob, residual, int(after), up, ovf, **dkw)
-    if F16ACC_RETRY and not torch.cuda.is_current_stream_capturing() and int(ovf.item()) != 0:
-        global F16ACC
-        F16ACC = False  # the exact route for this call (upstream: the pass again with PV_HACC_OFF)
-        try:
-            return _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, False, residual, False, after, None, dmin, doff)
-        finally:
-            F16ACC = True
+    # the prologue clears the overflow word (no memset node), the guard reads it after the fused kernel
+    a2, bt, _stats, _mask16, bits = ext.opm_prologue_wide(
+        m, mk, gam, bet, wa16, wb16, float(eps), False, None, False, f16sa=sa, f16sb=sb, f16ovf=ovf, **dkw
+    )
+    z = ext.opm_fused_infer_f16acc(a2, bt, bits, wo16, ob, residual, int(after), up, ovf, wguard=wg, **dkw)
     ctx.save_o = False
     ctx.after = bool(after)
     ctx.eps = eps

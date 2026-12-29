@@ -110,6 +110,7 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");   // [fje] the guard (cf16::opm16FusedK<true>) may be scheduled; it waits for this grid
 
   const int nStepsS = p.Sp >> 6;
   const int stride = (int)gridDim.x;

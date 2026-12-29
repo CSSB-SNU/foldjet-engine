@@ -165,5 +165,8 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - engine: `src/foldjet_engine/kernels/integrations/csrc/opm_fused_cf3wg.cuh` (`opm_fused_infer_f16acc`; the wide prologue writes the scaled fp16 operands under
   the build define `FJE_OPM_F16ACC`), switched on only by `FOLDJET_ENGINE_OPM_F16ACC=1`; off, nothing of it is built or run
 - changed (marked `[fje]`): this engine's [i][c][s] left operand by a 3-D TMA box, the pair divisor from the mask bit rows, this engine's normalisation
-  order, a bf16 update + bf16 residual, a separate output; the overflow word is a caller-given int32 and the exact rerun is the caller's (eager calls only)
+  order, a bf16 update + bf16 residual, a separate output; the overflow word is a caller-given int32 cleared by the prologue; upstream's whole-pass rerun (PV_HACC_OFF) is replaced by a
+  guard kernel on the same stream, `opm16FusedK<true>` (opm_fused_cf.cuh, PDL), a no-op unless the word is set, then the fp32-sum recompute of the call
+  on the same fp16 operands, so it is captured in CUDA graphs (`FOLDJET_ENGINE_OPM_F16ACC_GUARD`, default on); taken only at depth >= 1024 and
+  length >= 384 (`FOLDJET_ENGINE_OPM_F16ACC_MIN_S` / `_MIN_N`), where it is faster than the main route
 - contributors of the upstream file's history: see the entry of `opm16FusedK` above
