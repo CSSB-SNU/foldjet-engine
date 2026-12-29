@@ -57,6 +57,14 @@ FP8_ROWS: frozenset = _fp8_parts(_fp8_env("FOLDJET_ENGINE_ATOMDIT_FP8", ""))
 #: ``why_opts``
 #: (options outside ``f8.OPTIONS``) / ``why_cond`` (per-sample conditioning).
 STATS = {"calls": 0, "pre": 0, "post": 0, "fallbacks": 0, "why_save": 0, "why_tf32": 0, "why_opts": 0, "why_cond": 0}
+#: EXPERIMENTAL, opt-in (default 0 = off): colabfold-cuda's approximate atom attention forms on the inference forward
+#: (``sm100_atom_local/lattn90_cfa.cu``, MODE bits ``CFA_*`` there; ``FOLDJET_CF_ATOM_APPROX`` at import, or set ``CF_APPROX[0]``).
+#: With CFA_F16 the bf16 pre kernels store q / k / v as f16 (``QKV_F16``); where that producer cannot (fp32 blocks, a slid key window,
+#: the e4m3 pre) they are converted in torch, an accuracy-only route. ``CF_OVF[0]``: an optional int32 [1] counter of PVH redos.
+CF_APPROX: list = [int(__import__("os").environ.get("FOLDJET_CF_ATOM_APPROX", "0") or 0)]
+CF_OVF: list = [None]
+#: the route serves padded atom counts N >= CF_MIN_N only (FOLDJET_CF_ATOM_APPROX_MIN_N; measured: see c3/reports/e6.md)
+CF_MIN_N: list = [int(__import__("os").environ.get("FOLDJET_CF_ATOM_APPROX_MIN_N", "2048") or 0)]
 #: Boltz-2 (UP, ``post90_f8up``): the route needs at least this many (padded) atoms per sample. H100, CUDA graph, A = 5: the e4m3 block
 #: is 4 % slower at 512 / 1024 atoms (35.2 / 38.1 against 33.8 / 36.8 us), 24 / 16 / 18 % faster at 2048 / 4096 / 8192
 #: (49.0 / 83.9 / 143.0 against 64.2 / 99.9 / 175.1 us)
@@ -410,9 +418,14 @@ def _fwd(
         def trunks():
             return [_ld._trunk(pair[g : g + 1], n).contiguous() for g in range(groups)]
 
+        # the opt-in approximate attention (default 0: off): bf16 inference only (fp32 blocks and training keep main's path), padded N >= CF_MIN_N
+        cfm = 0 if (save or tf32 or sf32 or n < CF_MIN_N[0]) else CF_APPROX[0]  # sf32 (design: fp32 stream): not measured with the cf forms
+        cf16 = bool(cfm & local.CFA_F16) and not tf32 and not slide and "pre" not in f8  # q / k / v stored f16 by the pre kernel
+        pb = local.pair_bias_mma_h if cfm & local.CFA_B16 else local.pair_bias_mma
+
         def pair_bias():
             kmask, u = keys()
-            biases = [local.pair_bias_mma(zg, p["gamma"], p["wbias"], kmask, n) for zg in trunks()]
+            biases = [pb(zg, p["gamma"], p["wbias"], kmask, n) for zg in trunks()]
             if u is not None:  # Chai-1: a real query sees only the keys of its own conformer
                 same = _same_conformer(u, kmask, n)
                 for b in biases:
@@ -422,7 +435,8 @@ def _fwd(
         # keyed on the caller's mask / uid (and N): stable across the calls of a sampler and its captured steps
         mk = (_n0, None if mask is None else _ld._tkey(mask), None if uid is None else _ld._tkey(uid)) if hoist else None
         also = tuple(t for t in (mask, uid) if t is not None)
-        bias2 = _ld._hoisted(_HOIST_BIAS, pair, (wkey, n, mk), pair_bias, also) if hoist else pair_bias()
+        bkey = (wkey, n, mk) if not cfm & local.CFA_B16 else (wkey, n, mk, "cfa_b16", local.CFA_PB[0])
+        bias2 = _ld._hoisted(_HOIST_BIAS, pair, bkey, pair_bias, also) if hoist else pair_bias()
         if save:
             q, sg, k, v, x1, xkv, *rest = cast(
                 "tuple[torch.Tensor, ...]",
@@ -436,9 +450,17 @@ def _fwd(
         else:
             q, sg, k, v = cast(
                 "tuple[torch.Tensor, ...]",
-                k90.pre_fwd(s2, mod, mkv, p, tf32, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=sopts, kq=kq, kq_eps=kq_eps),
+                k90.pre_fwd(s2, mod, mkv, p, tf32, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=sopts + (("QKV_F16",) if cf16 else ()), kq=kq, kq_eps=kq_eps),
             )
-        o, lse = attn(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, **({"groups": groups} if groups > 1 else {}))
+        if cfm:
+            want = torch.float16 if cfm & local.CFA_F16 else torch.bfloat16
+            qkv = [t.view(a, n, DS) for t in (q, k, v)]
+            qkv = [t.view(torch.float16) if cf16 else t.to(want) for t in qkv]
+            o, lse = local.attn_fwd_cfa(*qkv, bias2, cfm, groups, CF_OVF[0])
+            if tf32:
+                o = o.float()
+        else:
+            o, lse = attn(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, **({"groups": groups} if groups > 1 else {}))
         if slide:
 
             def edges():

@@ -160,8 +160,16 @@ DEVI void body(const CUtensorMap* mw, const T* __restrict__ x, const T* __restri
           p[c00] = d0[4 * i + e]; p[c01] = d0[4 * i + 2 + e]; p[c10] = d1[4 * i + e]; p[c11] = d1[4 * i + 2 + e];
         }
     } else {
-      put_f<NA>(uo, d0, warp, lane);
-      put_f<NA>(uo + XS, d1, warp, lane);
+#if QKV_F16   // opt-in (FOLDJET_CF_ATOM_APPROX): q, k, v as f16 for lattn90_cfa.cu; the gate stays bf16
+      if (wg != 1) {
+        put_fh<NA>(uo, d0, warp, lane);
+        put_fh<NA>(uo + XS, d1, warp, lane);
+      } else
+#endif
+      {
+        put_f<NA>(uo, d0, warp, lane);
+        put_f<NA>(uo + XS, d1, warp, lane);
+      }
     }
     wgbar(wg);
     const int row1 = t0 + warp * RW;
@@ -179,8 +187,13 @@ DEVI void body(const CUtensorMap* mw, const T* __restrict__ x, const T* __restri
         for (int r = 0; r < H; ++r) {
           const int row = row1 + hh * H + r;
           const float m = mean[r], s = rs[r];
+#if QKV_F16
+          reinterpret_cast<uint2*>(dst + (size_t)row * 128)[lane] =
+              make_uint2(pkh((y[r].x - m) * s * ww.x + bb.x, (y[r].y - m) * s * ww.y + bb.y), pkh((y[r].z - m) * s * ww.z + bb.z, (y[r].w - m) * s * ww.w + bb.w));
+#else
           reinterpret_cast<uint2*>(dst + (size_t)row * 128)[lane] =
               make_uint2(pk((y[r].x - m) * s * ww.x + bb.x, (y[r].y - m) * s * ww.y + bb.y), pk((y[r].z - m) * s * ww.z + bb.z, (y[r].w - m) * s * ww.w + bb.w));
+#endif
           if (save) reinterpret_cast<uint2*>(qkr + (size_t)row * 256 + (wg == 2 ? 128 : 0))[lane] = make_uint2(pk(y[r].x, y[r].y), pk(y[r].z, y[r].w));
         }
       }

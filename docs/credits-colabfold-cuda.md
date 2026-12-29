@@ -220,3 +220,17 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   (one more HFMA2 a pair than upstream; no |c| <= 1000 limit and no rerun); fp32 P V sums with every form (upstream pairs EF 24 / 28 with fp16 sums in the stream
   kernels)
 - contributors: as for the 4 x 3 core (the same file)
+
+## Atom attention approximate forms, OPT-IN (H100, numeric forms; batch-5 measurement)
+
+- upstream: `af3/src/atom.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- `atomAttentionMMA1WH2` (half pair logits, `ex2.approx.f16x2`) and
+  `atomwg::atomAttentionWg90K<HQK, LB, ORD0, PVH>` (`--approx 2`: Q K^T accumulated in f16 from the f16 bias, half max / subtract / exp, P V
+  accumulated in f16, the `LF_FL_PVOVF` exponent test), `ex2h2` / `hmax2` / `hsub2`
+- engine: `src/foldjet_engine/kernels/augmented_attention/cuda/sm100_atom_local/lattn90_cfa.cu` (`h_attn_fwd_cfa_<MODE>`, `h_pair_bias_h`), the
+  `QKV_F16` define of `sm90_atom/pre90.cu` / `pre90t.cu` (row90.cuh, row90t.cuh), route `FOLDJET_CF_ATOM_APPROX` in
+  `kernels/integrations/local_dit_h100.py`; default off, not in the prebuild plan
+- taken: the numeric forms only; the kernel frame is the engine's `h_attn_fwd` (mma.sync). Changed: the overflow of the f16 P V is redone in f32 inside
+  the warp (cf: a host-side rerun of the seed group with `PV_HACC_OFF`), a fully masked row is guarded as in `h_attn_fwd`, the gate stays in post90t,
+  bf16 output, LSE written. Not taken: E8 / e4m3 forms, the u8 gate, environment switches of cf
+- contributors of the upstream file's history: sokrypton <so3@mit.edu> (36 commits), bio-rat (2), Claude (1); `Co-authored-by` trailers: sokrypton,
+  BIO-RAT, Stanislav S Moroz, Danial Gharaie, and the AI agents named in the trailers (Claude, Fable, ChatGPT)

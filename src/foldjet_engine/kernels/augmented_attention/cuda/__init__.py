@@ -818,6 +818,10 @@ def prebuild(target, rows):
         for stem, names in _LOCAL_STEMS.items():
             if need(names, "f32" if stem.endswith("tf32") else None):
                 calls.append(ft.partial(sm100_atom_local.cubin, stem, True))
+        # the opt-in approximate atom attention (FOLDJET_CF_ATOM_APPROX, integrations/local_dit_h100: bf16 inference only): every CFA_MODES
+        # entry and the f16 pair bias live in one build of lattn90_cfa.cu; the QKV_F16 pre builds (accuracy-only modes) stay on demand
+        if any(need_row(r, ["local_attn_fwd"]) and r["mode"] == "eval" and act(r) == "bf16" for r in rows):
+            calls.append(ft.partial(sm100_atom_local.cubin, "lattn90_cfa", True))
     yield from calls
 
 

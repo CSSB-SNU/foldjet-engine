@@ -160,7 +160,12 @@ _OPTION_KERNELS = {
 def _defs_for(kind: str, options: tuple) -> tuple:
     """The build defines of ``options`` (names of :data:`_OPTION_KERNELS`) that change kernel ``kind``."""
     base = kind.removesuffix("_g")
-    return tuple(f"-D{o}=1" for o in sorted(options) if base in _OPTION_KERNELS[o])
+    return tuple(f"-D{o}=1" for o in sorted(options) if base in _OPTION_KERNELS.get(o, _OPTIN_KERNELS.get(o, ())))
+
+
+#: opt-in build defines outside the model options (not in the prebuild plan; default off). QKV_F16: pre90 / pre90t store q, k, v as f16
+#: for the approximate attention forms of sm100_atom_local/lattn90_cfa.cu (FOLDJET_CF_ATOM_APPROX, kernels/integrations/local_dit_h100.py).
+_OPTIN_KERNELS = {"QKV_F16": ("pre", "pre_split")}
 
 
 def kernel_cubin(kind: str, tf32: bool, options: tuple = (), nw: int | None = None) -> str:
@@ -453,7 +458,7 @@ def _pre_t_smem(na: int, kqln: bool) -> int:
 
 
 def pre_t_cubin(options: tuple = ()) -> str:
-    return cubin("pre90t", False, NWARP, 1, tuple(f"-D{o}=1" for o in sorted(options) if o in _PRE_T_OPTIONS))
+    return cubin("pre90t", False, NWARP, 1, tuple(f"-D{o}=1" for o in sorted(options) if o in _PRE_T_OPTIONS or o in _OPTIN_KERNELS))
 
 
 @functools.lru_cache(maxsize=None)
@@ -486,7 +491,7 @@ def _pre_fwd_t(x, mod, mkv, p, save: bool, eps: float, nmod: int, par: int, opti
     tm = p.get("_pre_t")
     if tm is None:
         tm = p["_pre_t"] = driver.TensorMap(p["pre"], [128, 128, 4], [256, 256 * 128], [64, 128, 1])
-    opts = tuple(o for o in sorted(options) if o in _PRE_T_OPTIONS)
+    opts = tuple(o for o in sorted(options) if o in _PRE_T_OPTIONS or o in _OPTIN_KERNELS)
     na = int(str(tile).rstrip("p"))
     _pre_t_kernel(tile, _dev(x), opts)(
         (min((M + na - 1) // na, 132), 1, 1),
