@@ -12,6 +12,9 @@
 //     bias is bias / scale and q is not pre-scaled: scale log2(e) is a factor of the fused multiply-add in front of the exponential;
 //   - bf16 output, a fully masked row gives zeros;
 //   - a batch of pairs (bias and live key tiles per batch element); the dead trailing key tiles of each element are skipped (from its key mask).
+// Item decode without integer division (colabfold-cuda @ 560f103a72d552ab5fd9cfd0aa9da2a266d7ce83, #1213, DANIAL + ChatGPT: host-precomputed reciprocals,
+// floor(x / d) = umulhi(x + 1, floor((2^32 - 1) / d)), exact while (x + 1) d <= 2^32, which fillItemDiv checks; the rotation mode from the host too).  [fje] on
+// this file's own item order (row group, head, query tiles; WIDE: head groups) and its own tail map; the items are the same: bit-identical.
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -39,6 +42,9 @@ struct Params {
   int tailP, tailE, tailHA, tailHB, tailTotS;
   CUtensorMap mg;                                       // [fje] WIDE: the gate g, [rows][n][H * 32] fp16 (gate_h16) or bf16, box (32, 64, 4), no swizzle
   int has_gate, gate_h16, hg;                           // [fje] WIDE: out = sigmoid(g) o; heads a group (see itemAt), a divisor of heads
+  // (#1213) the item decode's reciprocals floor((2^32 - 1) / d) of G, qtp, nTrip, nPair, heads, hg, n / 4, heads / hg; the rotation mode; tailP G / qtp
+  uint32_t invG, invQ, invF, invS, invH, invHg, invRgB, invSets;
+  int rotMode, tailG0;
 };
 
 inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
@@ -83,6 +89,22 @@ inline void fillTailBal(Params& p, int sms, int w, int qtp, int nFull) {
   if (oldMax <= optQ) return;
   p.tailP = P; p.tailE = E; p.tailHA = HA; p.tailHB = HB; p.tailTotS = totS;
 }
+// (#1213) after fillTailBal and with p.hg set: the reciprocals of itemAt's divisors and the rotation mode (the kernel's former in-kernel gcd).  false when a
+// quotient's domain leaves (x + 1) d <= 2^32 (never at the shapes the route serves; the caller refuses the call then).
+inline bool fillItemDiv(Params& p, int sms, int qtp, int nTrip, int nPair) {
+  const int G = std::min(p.items, sms);
+  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
+  p.rotMode = (nPair == 0 || gcdInt(G, qtp) == 1) ? 0 : (gcdInt(G + 1, qtp) == 1) ? 1 : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
+  auto inv = [](int d) { return d > 0 ? 0xffffffffu / (uint32_t)d : 0u; };
+  const int rgB = p.n / 4, sets = p.heads / p.hg;
+  p.invG = inv(G); p.invQ = inv(qtp); p.invF = inv(nTrip); p.invS = inv(nPair); p.invH = inv(p.heads);
+  p.invHg = inv(p.hg); p.invRgB = inv(rgB); p.invSets = inv(sets);
+  p.tailG0 = p.tailP < 0x7fffffff ? (p.tailP / qtp) * G : 0;   // tailP is a multiple of qtp (fillTailBal: qtp x cycles)
+  auto fits = [](uint64_t maxX, int d) { return d <= 0 || (maxX + 1) * (uint64_t)d <= (1ull << 32); };
+  const uint64_t items = (uint64_t)p.items, grp = items / (uint64_t)qtp + 1;
+  return fits((uint64_t)G + 5ull * (items / (uint64_t)std::max(G, 1) + 2ull), G) && fits(items, qtp) && fits(items, nTrip) && fits(items, nPair) &&
+         fits(grp, p.heads) && fits(grp, p.hg) && fits(grp / (uint64_t)p.hg + 1, rgB) && fits(grp / ((uint64_t)p.hg * rgB) + 1, sets);
+}
 
 #define CFS_DEVI __device__ __forceinline__
 CFS_DEVI int tailBalItem(const Params& p, int k, int c, int G, int qtp, int nFull) {
@@ -95,6 +117,7 @@ CFS_DEVI int tailBalItem(const Params& p, int k, int c, int G, int qtp, int nFul
   const int rr = D_ + p.tailTotS - 1 - x;
   return p.tailP * G + nFull + rr + nFull * (rr / nShort);
 }
+CFS_DEVI uint32_t udiv(uint32_t x, uint32_t inv) { return __umulhi(x + 1u, inv); }   // (#1213) floor(x / d), inv = floor((2^32 - 1) / d)
 CFS_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 CFS_DEVI uint32_t asU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 CFS_DEVI __half2 asH2(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
@@ -201,31 +224,43 @@ __global__ void __launch_bounds__(640, 1) triattn_stream_cf_sm90(const __grid_co
   const int nTrip = (qt1 - 2 * nPair) / 3;
   const int qtp = nTrip + nPair;
   const int G = (int)gridDim.x;
-  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
-  const int rotMode = (nPair == 0 || gcdInt(G, qtp) == 1) ? 0 : (gcdInt(G + 1, qtp) == 1) ? 1 : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
+  // (#1213) no integer division: the reciprocals and the rotation mode come from the host (fillItemDiv); the same items as the division form
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
-    int item;
+    uint32_t grp;                                    // item / qtp
+    int qi;                                          // item % qtp
     if (k < p.tailP) {
-      const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
-      item = b + k * G;
+      const int rm = p.rotMode;
+      const uint32_t t = (uint32_t)(c + k * rm);
+      const int b = (rm == 0) ? c : (int)(t - udiv(t, p.invG) * (uint32_t)G);
+      const int item = b + k * G;
       if (item >= p.items) return false;
-    } else {
+      grp = udiv((uint32_t)item, p.invQ);
+      qi = item - (int)grp * qtp;
+    } else {                                         // tailBalItem, with its quotient by nFull / nShort kept as the query-tile group
       if (c + k * G >= p.items) return false;
-      item = tailBalItem(p, k, c, G, qtp, nTrip);
+      const int j = k - p.tailP, x = j * G + c;
+      const int u = j * p.tailE + min(c, p.tailE), v = x - u;
+      const int D_ = min(u, p.tailHA) + min(v, p.tailHB);
+      if ((c < p.tailE) ? (u < p.tailHA) : (v < p.tailHB)) {
+        const uint32_t loc = udiv((uint32_t)D_, p.invF);
+        grp = (uint32_t)p.tailG0 + loc;
+        qi = D_ - (int)loc * nTrip;
+      } else {
+        const int rr = D_ + p.tailTotS - 1 - x;
+        const uint32_t loc = udiv((uint32_t)rr, p.invS);
+        grp = (uint32_t)p.tailG0 + loc;
+        qi = nTrip + rr - (int)loc * nPair;
+      }
     }
-    int qi;
     if constexpr (WIDE) {                            // [fje]
       const int rgB = n / 4, sets = heads / p.hg;
-      int t = item / qtp;
-      qi = item - t * qtp;
-      const int hl = t % p.hg; t /= p.hg;
-      const int rg = t % rgB; t /= rgB;
-      h = (t % sets) * p.hg + hl; row0 = ((t / sets) * rgB + rg) * 4;
+      const uint32_t t1 = udiv(grp, p.invHg), t2 = udiv(t1, p.invRgB), t3 = udiv(t2, p.invSets);
+      const int hl = (int)(grp - t1 * (uint32_t)p.hg), rg = (int)(t1 - t2 * (uint32_t)rgB);
+      h = (int)(t2 - t3 * (uint32_t)sets) * p.hg + hl; row0 = ((int)t3 * rgB + rg) * 4;
     } else {
-      const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
-      h = rem / qtp; row0 = rg * 4;
-      qi = rem - h * qtp;
+      const uint32_t rg = (heads == 4) ? (grp >> 2) : udiv(grp, p.invH);
+      h = (int)(grp - rg * (uint32_t)heads); row0 = (int)rg * 4;
     }
     isPair = (qi >= nTrip);
     q0 = (isPair ? (nTrip * 3 + (qi - nTrip) * 2) : (qi * 3)) * BQ;

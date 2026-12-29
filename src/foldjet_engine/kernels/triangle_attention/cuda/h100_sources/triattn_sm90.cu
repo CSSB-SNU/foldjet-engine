@@ -72,12 +72,22 @@ constexpr float LMAX = 1.2980742146337069e33f;                   // 2^110: a spe
 #ifndef TA_TAU
 #define TA_TAU 8.f        // forward: a tile raises a row's offset only when its maximum exceeds it by more than this many log2 units
 #endif
+#ifndef TA_UDIV
+#define TA_UDIV 1         // forward: the task decode by host-precomputed reciprocals (see decode)
+#endif
+#ifndef TA_BPRE
+#define TA_BPRE 4         // forward: ldmatrix x4 loads (of the 8 a bias fragment takes) of the NEXT sub-step's bias issued right after this sub-step's PV, while
+                          // its QK^T and PV run; the G phase then only widens them to fp32 (the idea of colabfold-cuda #1226, "next-bias prefetch during
+                          // PV", tok90.cuh @ 4b8dd07ffc322652c18e340441eca5d3dbca00a5; no code taken).  0 = every load in the G phase.  The same values: bit-identical.
+                          // 4: measured best at S 128 - 768 (8: 4 - 9 % slower than none, 2 / 3 / 5 between)
+#endif
 // ORD1: the task order of TA_ORDER (query tile, row group, head).  SPEC: the speculative offset (the list is linked through FIX), else exact
 // GATED: the gate is applied (GATE / U are read / written).  A template form because the prefetched gate rows take 16 registers, which the
 // ungated form would pay for (3 % at S = 512)
 template <bool SPEC, bool ORD1, bool GATED>
 __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
     int N, int H, int S, int ntasks, float scl,          // scl = scale * log2(e)
+    uint32_t invQT, uint32_t invNG, uint32_t invH,       // floor((2^32 - 1) / d) of S / 128, the row groups, H (see decode)
     const __grid_constant__ CUtensorMap qmap,            // q [B*N*S][H*32] bf16 (rows may sit at a
                                                          // wider stride), box (32, 128), 64B swizzle
     const __grid_constant__ CUtensorMap kmap,
@@ -118,10 +128,19 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   fence_proxy_async();                                      // the ones blocks are read by the tensor core (async proxy)
   __syncthreads();
   // task t: q tile fastest, then the head (the CTAs running together share whole K / V rows), then the row group, then b
+  // (TA_UDIV: no integer division, the host-precomputed reciprocals of colabfold-cuda #1213, flash90.cuh @ 560f103a72d552ab5fd9cfd0aa9da2a266d7ce83:
+  // floor(x / d) = umulhi(x + 1, floor((2^32 - 1) / d)), exact while (x + 1) d <= 2^32, which the host checks; the same tasks)
   auto decode = [&](int t, int& b, int& h, int& qt, int& g) {
+#if TA_UDIV
+    auto dv = [](int x, uint32_t inv) { return (int)__umulhi((uint32_t)x + 1u, inv); };
+    int r = dv(t, invQT); qt = t - r * QTILES;
+    if (ORD1) { const int r2 = dv(r, invNG); g = r - r2 * NG; b = dv(r2, invH); h = r2 - b * H; }
+    else      { const int r2 = dv(r, invH); h = r - r2 * H; b = dv(r2, invNG); g = r2 - b * NG; }
+#else
     qt = t % QTILES; int r = t / QTILES;
     if (ORD1) { g = r % NG; r /= NG; h = r % H; b = r / H; }
     else        { h = r % H; r /= H; g = r % NG; b = r / NG; }
+#endif
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };   // first (b, n) row
   // the producer takes each next task (dynamic schedule: from the global counter, in launch order, so the CTAs running together stay on
@@ -196,25 +215,48 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   bool ex = false;                                  // this task is recomputed exactly (the row maximum of every tile)
   float s[64];                                      // the score accumulator, then the sub-step's probabilities (fp32)
   uint32_t p[32]; // the previous sub-step's P (bf16 pairs): the A fragment of its PV GEMM
-  // G phase of (tile j, row r): bias fragment -> s, S += Q_r K^T issued and committed
-  auto G = [&](int j, int r) {
-    if (r == 0) wait(bfu(bs), bph);
-    const uint32_t btile = blane + bs * BT * 2;
+  constexpr int NPRE = TA_BPRE;
+  static_assert(NPRE >= 0 && NPRE <= 8, "TA_BPRE: 0 - 8");
+  uint32_t bn[NPRE > 0 ? NPRE : 1][4];            // the next sub-step's first NPRE bias words (ldmatrix x4 results)
+  auto bias_ld = [&](int i2, uint32_t (&r4)[4]) {
+    // r4 = (row g, block 2 i2), (row g + 8, block 2 i2), (row g, block 2 i2 + 1), (row g + 8, block 2 i2 + 1)
+    ldsm_x4(blane + bs * BT * 2 + (i2 >> 2) * BM * 128 + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
+  };
+  auto bias_release = [&]() {                    // after the last pair row read the stage
+    fence_proxy_async();
+    __syncwarp();                                // (an arrive does not wait for this thread's loads: the next TMA would race them)
+    if (lane == 0) arrive(bem(bs));
+    if (++bs == NB) { bs = 0; bph ^= 1; }
+  };
+  // the next sub-step's (row r) first NPRE bias loads, issued under this sub-step's products; with all 8, row R - 1 releases the stage here
+  auto bias_pre = [&](int r) {
+    if constexpr (NPRE > 0) {
+      if (r == 0) wait(bfu(bs), bph);
+#pragma unroll
+      for (int i2 = 0; i2 < NPRE; ++i2) bias_ld(i2, bn[i2]);
+      if (NPRE == 8 && r == R - 1) {
+#pragma unroll
+        for (int i2 = 0; i2 < NPRE; ++i2) fence_regs(bn[i2]);
+        bias_release();
+      }
+    }
+  };
+  // G phase of (tile j, row r): bias fragment -> s, S += Q_r K^T issued and committed.  HAD: bias_pre(r) ran for it (every sub-step but a task's first)
+  auto G = [&](int j, int r, auto hadTag) {
+    constexpr bool had = decltype(hadTag)::value && NPRE > 0;
+    if (!had && r == 0) wait(bfu(bs), bph);
 #pragma unroll
     for (int i2 = 0; i2 < 8; ++i2) {
       uint32_t r4[4];
-      ldsm_x4(btile + (i2 >> 2) * BM * 128 + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
-      // r4 = (row g, block 2 i2), (row g + 8, block 2 i2), (row g, block 2 i2 + 1), (row g + 8, block 2 i2 + 1)
+      if (had && i2 < NPRE) { const int i = i2 < NPRE ? i2 : 0; r4[0] = bn[i][0]; r4[1] = bn[i][1]; r4[2] = bn[i][2]; r4[3] = bn[i][3]; }
+      else bias_ld(i2, r4);
       const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
       s[8 * i2 + 0] = a0.x; s[8 * i2 + 1] = a0.y; s[8 * i2 + 2] = a1.x; s[8 * i2 + 3] = a1.y;
       s[8 * i2 + 4] = a2.x; s[8 * i2 + 5] = a2.y; s[8 * i2 + 6] = a3.x; s[8 * i2 + 7] = a3.y;
     }
-    if (r == R - 1) {
-      fence_regs(s);                             // the ldmatrix data is in registers before the stage is released (an arrive
-      fence_proxy_async();
-      __syncwarp();                              // does not wait for this thread's loads: the next TMA would race them)
-      if (lane == 0) arrive(bem(bs));
-      if (++bs == NB) { bs = 0; bph ^= 1; }
+    if (r == R - 1 && !(NPRE == 8 && had)) {
+      fence_regs(s);                             // the ldmatrix data is in registers before the stage is released
+      bias_release();
     }
     wait(kvf(gst), gph);
     wg_fence();
@@ -277,10 +319,11 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   };
   // one pipelined sub-step (tile j, row r): QK^T of this sub-step and PV of the previous one (row 1 - r) are both issued, the
   // exponentials run while the PV executes, and nothing is left in flight at the end (ptxas cannot follow a wgmma across a loop
-  // back edge and serializes them all when one is)
-  auto step = [&](int j, int r) {
-    G(j, r);
+  // back edge and serializes them all when one is).  nxt: a next sub-step of this task (row 1 - r): its first bias loads go right behind the PV
+  auto step = [&](int j, int r, bool nxt) {
+    G(j, r, std::true_type{});
     PV(1 - r);
+    if (nxt) bias_pre(1 - r);
     wg_wait<1>();                                // QK(j, r) retired; the PV may still run
     fence_regs(s);
     X(j, r);
@@ -357,7 +400,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
   };
   for (;;) {
     bool have = take();
-    if (have) { G(0, 0); wg_wait<0>(); fence_regs(s); }
+    if (have) { G(0, 0, std::false_type{}); bias_pre(1); wg_wait<0>(); fence_regs(s); }
     while (have) {
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -379,15 +422,16 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
             for (int half = 0; half < 2; ++half) gpre[r][half] = __ldg(reinterpret_cast<const uint4*>(GATE + (orow + 8 * half) * ldg + h * D + 8 * t4));
           }
         }
-        step(j, 1);
-        if (j + 1 < NK) step(j + 1, 0);
+        step(j, 1, j + 1 < NK);
+        if (j + 1 < NK) step(j + 1, 0, true);
       }
       const int b0 = b, h0 = h, qt0 = qt, g0 = g, t0 = tcur, par = lt & 1;
       if constexpr (!SPEC) {
         // the next task's Q fragments, bias and first QK^T are issued ahead of this task's last PV, and the epilogue of row 0 runs under both
         if (take()) {
-          G(0, 0);
+          G(0, 0, std::false_type{});
           PV(1);
+          bias_pre(1);
           wg_wait<1>();
           epilogue(0, b0, h0, qt0, g0, ex);
           wg_wait<0>();
@@ -414,7 +458,7 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_fwd_sm90(
         epilogue(1, b0, h0, qt0, g0, ex);
         push(t0, par);
         have = take();
-        if (have) { G(0, 0); wg_wait<0>(); fence_regs(s); }
+        if (have) { G(0, 0, std::false_type{}); bias_pre(1); wg_wait<0>(); fence_regs(s); }
       }
     }
     __syncwarp();
@@ -486,9 +530,12 @@ std::vector<torch::Tensor> triattn_fwd(torch::Tensor q, torch::Tensor k, torch::
   const bool spec = TA_SPEC == 1 && (S >= TA_SPEC_MINS || (has_gate && S == BM && ntasks <= 2L * grid));
   auto fix = torch::empty({spec ? ntasks : 0}, q.options().dtype(torch::kInt32));
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  auto inv = [](long d) { return (uint32_t)(0xffffffffu / (uint32_t)d); };
+  // the decode's quotients t / qtiles <= ntasks, (row groups or heads) x the rest <= ntasks: (x + 1) d <= 2^32 holds when (ntasks + 1) x max(d) does
+  TORCH_CHECK((uint64_t)(ntasks + 1) * (uint64_t)std::max({S / BM, (N + R - 1) / R, H}) <= (1ull << 32), "triattn_fwd: too many tasks for the reciprocal decode");
   auto launch = [&](auto kernel, int* sch, int* fx) {
     kernel<<<grid, THREADS, SMEM, stream>>>(
-      (int)N, (int)H, (int)S, (int)ntasks, (float)(scale * 1.4426950408889634), qm, km, vm, bm,
+      (int)N, (int)H, (int)S, (int)ntasks, (float)(scale * 1.4426950408889634), inv(S / BM), inv((N + R - 1) / R), inv(H), qm, km, vm, bm,
       store_out ? reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()) : nullptr, want_lse ? lse.data_ptr<float>() : nullptr, flags.data_ptr<int>(),
       has_gate ? reinterpret_cast<const __nv_bfloat16*>(gate->data_ptr<at::BFloat16>()) : nullptr,
       has_gate ? reinterpret_cast<__nv_bfloat16*>(u.data_ptr<at::BFloat16>()) : nullptr, has_gate ? (long)gate->stride(2) : 0L, sch, fx);
