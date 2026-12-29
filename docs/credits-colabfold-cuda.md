@@ -163,7 +163,8 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - upstream: `af3/src/flash90.cuh` @ 560f103a72d552ab5fd9cfd0aa9da2a266d7ce83 (#1213: `fillItemDiv`, the reciprocal `itemAt` of `streamRows16_4x3K`):
   floor(x / d) = umulhi(x + 1, floor((2^32 - 1) / d)) with host-checked domains, the rotation mode moved to the host
 - engine: `triangle_attention/cuda/h100_sources/triattn_stream_cf.cuh` (`fillItemDiv`, `udiv`, `itemAt`; glue `triattn_stream_cf_sm90.cu`) restated on this
-  file's own item order and tail map; `triattn_sm90.cu` (the training forward core's task `decode`, `TA_UDIV`), the technique only. Bit-identical outputs
+  file's own item order and tail map; `triattn_sm90.cu` (the training forward core's task `decode`, `TA_UDIV`) and `triattn_bwd_sm90.cu` (the task decodes of
+  the dK / dV and dQ kernels, reciprocals taken at kernel start), the technique only. Bit-identical outputs
 - contributors: sokrypton <so3@mit.edu> (commit), `Co-authored-by` DANIAL (Danial Gharaie, Danialgharaie); the commit names ChatGPT for #1213
 
 ## TriangleAttention training forward core: next-bias prefetch during PV (idea only, no code copied)

@@ -9,9 +9,25 @@
 #include "sm90.cuh"
 using namespace sm90;
 
+#ifndef TA_QWB
+#define TA_QWB 1          // dQ (qw) kernel: 0 = each row reads the step's bias tile; 1 = row 1 reuses row 0's words; 2 = + the next step's words read under M(0)  (1 measured best: 2 is no better)
+#endif
+#ifndef TA_KVB
+#define TA_KVB 0          // dK / dV kernel: 1 = row 1 of a step reuses the bias words row 0 read (the same tile; bit-identical, but measured 1.03 - 1.045x slower); 0 = it reads them again
+#endif
+
 namespace {
 constexpr int D = 32;
 }  // namespace
+// Task decode without integer division (the host-precomputed-reciprocal identity of colabfold-cuda #1213, flash90.cuh @ 560f103a72d552ab5fd9cfd0aa9da2a266d7ce83):
+// floor(x / d) = umulhi(x + 1, floor((2^32 - 1) / d)), exact while (x + 1) d <= 2^32 (udiv_domain checks it on the host).  The reciprocals are
+// taken once per thread at kernel start; the decode runs once per task (dQ kernels: also over all the CTA's tasks).  The same tasks.
+__device__ __forceinline__ uint32_t rcp_u(int d) { return 0xffffffffu / (uint32_t)d; }
+__device__ __forceinline__ int udv(long x, uint32_t inv) { return (int)__umulhi((uint32_t)x + 1u, inv); }
+inline void udiv_domain(long ntasks, long maxd, long P, long NG) {
+  TORCH_CHECK((uint64_t)(ntasks + 1) * (uint64_t)maxd <= (1ull << 32) && (uint64_t)(P * NG + 1) * (uint64_t)P <= (1ull << 32),
+              "triattn backward: too many tasks for the reciprocal decode");
+}
 
 // ---- delta[b, n, h, s] = sum_d dout . out (fp32): one thread per (row (b, n, s), h), 64 B of each
 __global__ void __launch_bounds__(256) triattn_delta_kernel(const __nv_bfloat16* __restrict__ dout, const __nv_bfloat16* __restrict__ out,
@@ -112,8 +128,9 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     bar_init_fence();
   }
   __syncthreads();
-  auto decode = [&](int t, int& b, int& h, int& kt, int& g) {
-    kt = t % KTILES; int r = t / KTILES; h = r % H; r /= H; g = r % NG; b = r / NG;
+  const uint32_t iKT = rcp_u(KTILES), iH = rcp_u(H), iNG = rcp_u(NG);
+  auto decode = [&](int t, int& b, int& h, int& kt, int& g) {   // (#1213: t % KTILES, then H, then NG, by reciprocals)
+    int r = udv(t, iKT); kt = t - r * KTILES; const int r2 = udv(r, iH); h = r - r2 * H; b = udv(r2, iNG); g = r2 - b * NG;
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
 
@@ -169,6 +186,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   float dk[KR][16], dv[KR][16];
   float st_[32], dp[32];                                 // S^T, then P^T; dP^T, then dS^T (fp32)
   uint32_t pa[16], sa_[16];                              // the previous sub-step's P^T / dS^T (bf16 A fragments)
+  uint32_t kb[4][4];                                     // TA_KVB: row 0's bias words, reused by row 1 (the same tile)
   int st = 0, ph = 0, mst = 0;                           // stage cursor of the G phase; stage of the pending M phase
   int ys = 0;
 #if TB_PP                                                // the two warpgroups take turns issuing their GEMMs
@@ -191,7 +209,9 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     for (int i2 = 0; i2 < 4; ++i2) {                      // query blocks 2 i2, 2 i2 + 1
       const int qr = 16 * i2 + tq;
       uint32_t r4[4];
-      ldsm_x4_t(bt + qr * 128 + (((tch) ^ (qr & 7)) << 4), r4);
+      if (!TA_KVB || r == 0) ldsm_x4_t(bt + qr * 128 + (((tch) ^ (qr & 7)) << 4), r4);
+      else { r4[0] = kb[i2][0]; r4[1] = kb[i2][1]; r4[2] = kb[i2][2]; r4[3] = kb[i2][3]; }
+      if (TA_KVB && r == 0 && KR > 1) { kb[i2][0] = r4[0]; kb[i2][1] = r4[1]; kb[i2][2] = r4[2]; kb[i2][3] = r4[3]; }
       // r4 = (key g, block 2 i2), (key g + 8, block 2 i2), (key g, block 2 i2 + 1), (key g + 8, block 2 i2 + 1)
       const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
       st_[8 * i2 + 0] = a0.x; st_[8 * i2 + 1] = a0.y; st_[8 * i2 + 2] = a1.x; st_[8 * i2 + 3] = a1.y;
@@ -378,10 +398,11 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
   // Deterministic dbias: a chunk c = (tile (b, h, qt), slab p) owns the pair-row groups [g0, g1) of that tile and is run by ONE CTA, in
   // order; its TMA reduce-adds go to slab p of dbias [P][B*H*S][S].  Every element then receives its adds from one thread in a fixed
   // order (the storer drains each task's reduces before the next), and the slabs are summed in a fixed order afterwards.
-  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {
-    const int tile = c / P; p = c % P;
-    qt = tile % QTILES; int r = tile / QTILES; h = r % H; b = r / H;
-    g0 = (int)((long)p * NG / P); g1 = (int)((long)(p + 1) * NG / P);
+  const uint32_t iP = rcp_u(P), iQT = rcp_u(QTILES), iH = rcp_u(H);
+  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {   // (#1213: the quotients by reciprocals; p NG <= P NG fits 32 bits)
+    const int tile = udv(c, iP); p = c - tile * P;
+    const int r = udv(tile, iQT); qt = tile - r * QTILES; b = udv(r, iH); h = r - b * H;
+    g0 = udv((long)p * NG, iP); g1 = udv((long)(p + 1) * NG, iP);
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
 
@@ -663,10 +684,11 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     bar_init_fence();
   }
   __syncthreads();
-  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {
-    const int tile = c / P; p = c % P;
-    qt = tile % QTILES; int r = tile / QTILES; h = r % H; b = r / H;
-    g0 = (int)((long)p * NG / P); g1 = (int)((long)(p + 1) * NG / P);
+  const uint32_t iP = rcp_u(P), iQT = rcp_u(QTILES), iH = rcp_u(H);
+  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {   // (#1213: the quotients by reciprocals; p NG <= P NG fits 32 bits)
+    const int tile = udv(c, iP); p = c - tile * P;
+    const int r = udv(tile, iQT); qt = tile - r * QTILES; b = udv(r, iH); h = r - b * H;
+    g0 = udv((long)p * NG, iP); g1 = udv((long)(p + 1) * NG, iP);
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
 
@@ -928,10 +950,11 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
     bar_init_fence();
   }
   __syncthreads();
-  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {
-    const int tile = c / P; p = c % P;
-    qt = tile % QTILES; int r = tile / QTILES; h = r % H; b = r / H;
-    g0 = (int)((long)p * NG / P); g1 = (int)((long)(p + 1) * NG / P);
+  const uint32_t iP = rcp_u(P), iQT = rcp_u(QTILES), iH = rcp_u(H);
+  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {   // (#1213: the quotients by reciprocals; p NG <= P NG fits 32 bits)
+    const int tile = udv(c, iP); p = c - tile * P;
+    const int r = udv(tile, iQT); qt = tile - r * QTILES; b = udv(r, iH); h = r - b * H;
+    g0 = udv((long)p * NG, iP); g1 = udv((long)(p + 1) * NG, iP);
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
 
@@ -994,6 +1017,10 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   float dq[RW][16], lse[RW][2], dlt[RW][2], s_[32], dp[32], db[32];
   uint32_t da[16];
+  // TA_QWB: the step's bias words (16 registers).  1: row 1 reuses the words row 0 read (both rows of a step read the same tile); 2: also the next step's
+  // words are read right behind M(0), under the GEMMs (the idea of colabfold-cuda #1226, tok90.cuh @ 4b8dd07f).  The same values: bit-identical
+  uint32_t bw[4][4];
+  bool bpre = false;                                      // TA_QWB 2: bw holds the next step's words
   int y = 0;                                              // sub-step (of row 0 of the current step) since the start: the ring cursors follow from it
   int t = blockIdx.x, u = 0, g = 0, gend = 0, lg = 0;     // task, tasks so far, group, the task's end, groups so far
   bool first = true;                                      // the task's first group: the window is written, not added to
@@ -1011,15 +1038,23 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
       lse[r][0] = LSE[i]; lse[r][1] = LSE[i + 8]; dlt[r][0] = DELTA[i]; dlt[r][1] = DELTA[i + 8];
     }
   };
+  auto bload = [&](int sc) {                              // the words of step sc's bias tile into bw (waits for the tile)
+    wait(bf(sc % NB), (sc / NB) & 1);
+    const uint32_t bt = base + OB + (sc % NB) * BT + lrow * 128;
+#pragma unroll
+    for (int i2 = 0; i2 < 4; ++i2) ldsm_x4(bt + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), bw[i2]);
+  };
   auto G = [&](int r) {
     const int yy = y + r, ks = yy % RN, sc = y / RW;
-    if (r == 0) wait(bf(sc % NB), (sc / NB) & 1);
+    if (TA_QWB == 0) { if (r == 0) wait(bf(sc % NB), (sc / NB) & 1); }
+    else if (r == 0) { if (!bpre) bload(sc); bpre = false; }
     wait(kf(w, ks), (yy / RN) & 1);
     const uint32_t bt = base + OB + (sc % NB) * BT + lrow * 128;
 #pragma unroll
     for (int i2 = 0; i2 < 4; ++i2) {
       uint32_t r4[4];
-      ldsm_x4(bt + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
+      if (TA_QWB == 0) ldsm_x4(bt + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
+      else { r4[0] = bw[i2][0]; r4[1] = bw[i2][1]; r4[2] = bw[i2][2]; r4[3] = bw[i2][3]; }
       const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
       s_[8 * i2 + 0] = a0.x; s_[8 * i2 + 1] = a0.y; s_[8 * i2 + 2] = a1.x; s_[8 * i2 + 3] = a1.y;
       s_[8 * i2 + 4] = a2.x; s_[8 * i2 + 5] = a2.y; s_[8 * i2 + 6] = a3.x; s_[8 * i2 + 7] = a3.y;
@@ -1117,6 +1152,7 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
       if (j == 0) wait(qf(w, 1), lg & 1);                 // row 1: M(row 0) pending
       G(1);
       M(0, y);
+      if (TA_QWB == 2 && !(jl && left == 1)) { bload(y / RW + 1); bpre = true; }   // the next step's bias words, under G(1) / M(0)
       if (j == 0 && lg > 0) finish(1, poff, 1 < plim);    // the previous group's row 1, under the GEMMs
       wg_wait<1>();
       fence_regs(s_); fence_regs(dp);
@@ -1220,6 +1256,7 @@ std::vector<torch::Tensor> triattn_bwd_kv(torch::Tensor q, torch::Tensor k, torc
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEM)); attr = true; }
   const long ntasks = B * H * ((N + kv::KR - 1) / kv::KR) * (S / kv::BK);
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
+  udiv_domain(ntasks, std::max<long>({S / 64, H, N}), 1, 1);
   triattn_bwd_kv_sm90<<<grid, kv::THREADS, kv::SMEM, at::cuda::getCurrentCUDAStream()>>>(
       (int)N, (int)H, (int)S, (int)ntasks, (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm,
       lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dk), bf16p(dv), (long)dk.stride(2));
@@ -1262,6 +1299,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     const long ntw = tiles * Pw;
     auto launch = [&](auto kern) {
       C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      udiv_domain(ntw, std::max<long>({S / 64, H, N, Pw}), Pw, N);
       kern<<<(int)std::min<long>(ntw, sms0), qw::THREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
           (int)N, (int)H, (int)S, (int)ntw, (int)Pw, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qmw, dmw, kmw, vmw, bmw, dbw,
           lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
@@ -1296,6 +1334,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     static bool attr8 = false;
     if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
     const long nt8 = tiles8 * P8;
+    udiv_domain(nt8, std::max<long>({S / 64, H, N, P8}), P8, N);
     triattn_bwd_q8_sm90<<<(int)std::min<long>(nt8, sms), q8::THREADS, q8::SMEM, at::cuda::getCurrentCUDAStream()>>>(
         (int)N, (int)H, (int)S, (int)nt8, (int)P8, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
         lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
@@ -1316,6 +1355,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, qk::SMEM)); attr = true; }
   const long ntasks = tiles * P;
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
+  udiv_domain(ntasks, std::max<long>({S / 64, H, N, P}), P, N);
   triattn_bwd_q_sm90<<<grid, qk::THREADS, qk::SMEM, at::cuda::getCurrentCUDAStream()>>>(
       (int)N, (int)H, (int)S, (int)ntasks, (int)P, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm, dbm,
       lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
