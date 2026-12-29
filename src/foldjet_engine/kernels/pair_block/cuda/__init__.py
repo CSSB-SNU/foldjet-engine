@@ -16,6 +16,7 @@ numerics of the first two are the engine's own module kernels' (``tri_tail_sm90<
 from __future__ import annotations
 
 import functools
+import os
 from pathlib import Path
 
 import torch
@@ -128,6 +129,29 @@ def ext_tail_transition_cf():
     return _load("pair_block_tail_transition_sm90_cf_v1", "tail_transition_sm90_cf.cu", f"-I{_pdl.INCLUDE}")
 
 
+#: OPT-IN, default 0 (batch-5 measurement of colabfold-cuda's approximations): 1 = cf's fp16-accumulated Transition hidden products in
+#: :func:`tail_transition_cf` (goutTrans3F16K at cf level 0, AF3_GT_HACC), 2 = also the gate, out-projection and Ws products in fp16 (cf level 1,
+#: HACC_W2) with cf's non-finite flag (:func:`hacc_overflow_flag`; cf reruns without HACC when it is set, the engine does not), 3 = 2 with
+#: cf's AB128 (Wa | Wb as one m64n128 fp16 chain: cf level 1's launch). 0 = the fp32 form.
+HACC = int(os.environ.get("FOLDJET_ENGINE_CF_HACC", "0") or 0)
+_HACC_OVF: dict = {}
+
+
+@functools.lru_cache(maxsize=None)
+def ext_tail_transition_cf_hacc():
+    return _load("pair_block_tail_transition_sm90_cf_hacc_v1", "tail_transition_sm90_cf_hacc.cu", f"-I{_pdl.INCLUDE}")
+
+
+def hacc_overflow_flag(device) -> torch.Tensor:
+    """The int32 [1] flag HACC 2 sets where its stored pair is not finite (zero it before a call to read one call's result)."""
+    key = torch.device(device)
+    if key.index is None:
+        key = torch.device(key.type, torch.cuda.current_device())
+    if key not in _HACC_OVF:
+        _HACC_OVF[key] = torch.zeros(1, dtype=torch.int32, device=key)
+    return _HACC_OVF[key]
+
+
 def _fold(w: torch.Tensor, g: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """``LN(x) W^T = n(x) (g o W)^T + b W^T``: the fp16 weight [n, k] and the fp32 bias [n] (cf ``foldLnK``)."""
     w = w.float()
@@ -205,8 +229,29 @@ def tail_front_cf(x, o, folds, mask, length: int, scale: float, flip: bool):
     return ext_tail_front_cf().tail_front(x, o, *folds, mask, int(length), float(scale), bool(flip), PDL)
 
 
+def _ring_ab(ring: torch.Tensor) -> torch.Tensor:
+    """HACC 3 (cf's AB128, packF16RingFoldAbK): the ring with per 64 hidden units the slots [0.5 Wa | Wb] of input channels 0..63, the same of
+    64..127, Ws^T -- from :func:`tail_transition_folds`' ring (fp16; the 0.5 is exact above fp16's subnormals)."""
+
+    def build():
+        with torch.no_grad():
+            r = ring.view(8, 3, 2, 64, 64)  # (unit, Wa | Wb | -, k-half, n, k)
+            ab = torch.empty(8, 3, 128, 64, dtype=ring.dtype, device=ring.device)
+            for kh in range(2):
+                ab[:, kh, :64] = r[:, 0, kh] * 0.5
+                ab[:, kh, 64:] = r[:, 1, kh]
+            ab[:, 2] = ring.view(8, 3, 128, 64)[:, 2]
+            return ab.view(-1, 64)
+
+    return _capture.param_forms("pair_block_tail_transition_cf_ab", (ring,), build, capture_reads_eager=True)
+
+
 def tail_transition_cf(x, o, folds, length: int):
     """:func:`tail_transition` in cf's form (both LayerNorm eps 1e-5): ``folds`` from :func:`tail_transition_folds`; a new tensor."""
+    if HACC:
+        if HACC == 3:
+            folds = (*folds[:2], _ring_ab(folds[2]))
+        return ext_tail_transition_cf_hacc().tail_transition(x, o, *folds, int(length), int(HACC), hacc_overflow_flag(x.device), PDL)
     return ext_tail_transition_cf().tail_transition(x, o, *folds, int(length), PDL)
 
 

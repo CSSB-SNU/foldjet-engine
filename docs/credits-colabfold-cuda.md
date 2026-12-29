@@ -154,6 +154,10 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - the plain 16-bit forms, specialised by hand: nothing gated by `--approx`, no FP8, no bit trimming, and every wgmma accumulates in fp32. Where cf
   accumulates in fp16 the engine differs: the attention bias is an fp32 product, and the Transition's hidden products are fp32 in two consumer
   warpgroups (cf: three). Each file's header lists its changes
+- OPT-IN, off by default (`pair_block.cuda.HACC`, environment `FOLDJET_ENGINE_CF_HACC`): `tail_transition_sm90_cf_hacc.cu`, cf's fp16-accumulated
+  arms of `goutTrans3F16K` as they are upstream: the hidden products in fp16 on three consumer warpgroups (`chainRS64h`, cf level 0, 1), also the
+  gate, out-projection and Ws products in fp16 with cf's non-finite check (`HACC_W2`, `mmaRS128h`, `zs::nonfinite2`, 2), and with `AB128`
+  (`packF16RingFoldAbK`'s ring, 3). cf's rerun after an overflow is not ported (the flag is only reported)
 - contributors of the upstream files' history: sokrypton (tout90 73, goutggin90 62, gout90 66, trans90 20 commits), Zhen Cao (gout90 1);
   `Co-authored-by` trailers: BIO-RAT, Travis Pinney, Alex Naka, Stanislav S Moroz, Danial Gharaie, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy,
   Ramith Hettiarachchi, SanggeunParrk, and the AI agents named in the trailers (Claude, Fable, ChatGPT, Gemini)
