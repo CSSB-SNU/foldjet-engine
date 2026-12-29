@@ -157,3 +157,13 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - contributors of the upstream files' history: sokrypton (tout90 73, goutggin90 62, gout90 66, trans90 20 commits), Zhen Cao (gout90 1);
   `Co-authored-by` trailers: BIO-RAT, Travis Pinney, Alex Naka, Stanislav S Moroz, Danial Gharaie, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy,
   Ramith Hettiarachchi, SanggeunParrk, and the AI agents named in the trailers (Claude, Fable, ChatGPT, Gemini)
+
+## OuterProductMean inference, the fp16-accumulating 3-warpgroup kernel (EXPERIMENTAL, opt-in, device code copied)
+
+- upstream: `af3/src/opm16fused90.cuh`: `opm16Fused3WgK` (`opm16Fused3WgBody<false>`, its `Lay3`, `mmaN256_f16`), its approximation gate
+  (`canRun3Wg`: `--approx >= 1`) and the operand scale of `trunk.cuh` (shift = ceil(log2(S / 32)) split between L and R), @ 147b299c2480468cd6f58784368d408c1cdc2853
+- engine: `src/foldjet_engine/kernels/integrations/csrc/opm_fused_cf3wg.cuh` (`opm_fused_infer_f16acc`; the wide prologue writes the scaled fp16 operands under
+  the build define `FJE_OPM_F16ACC`), switched on only by `FOLDJET_ENGINE_OPM_F16ACC=1`; off, nothing of it is built or run
+- changed (marked `[fje]`): this engine's [i][c][s] left operand by a 3-D TMA box, the pair divisor from the mask bit rows, this engine's normalisation
+  order, a bf16 update + bf16 residual, a separate output; the overflow word is a caller-given int32 and the exact rerun is the caller's (eager calls only)
+- contributors of the upstream file's history: see the entry of `opm16FusedK` above
