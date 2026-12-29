@@ -4,7 +4,8 @@
 products, ``route.qkvg(...)`` / ``route.out(...)`` / ``route.down(...)``; a method returns None where the table has no form for the shape
 (the caller then runs its cuBLAS line, unchanged). Nothing else of ``token_inference`` knows about this module.
 
-Switch ``FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM``: ``0`` (default) cuBLAS everywhere -- in the block graphs measured so far (L 128-768, A 1 / 5 / 48) the forms
+Switch ``FOLDJET_ENGINE_TOKEN_H100_DIT_SHORT`` (default ``1``): colabfold-cuda #870's one-wave short-M forms for out (M <= 528) and q|k|v|g
+(M <= 256), bit-identical to cuBLAS (see ``_SHORT``). Switch ``FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM``: ``0`` (default) cuBLAS everywhere else -- in the block graphs measured so far (L 128-768, A 1 / 5 / 48) the forms
 were never faster than cuBLAS (docs/h100/token_dit.md, "DiT GEMM forms"); ``1`` the table below; ``only<names>`` the table for those products (``onlyout,onlydown``); ``force<v>``
 (0 / 1 / 2) one tile form wherever it fits (sweeps only).
 """
@@ -19,6 +20,12 @@ import torch
 from . import gemm_bf16_persist as G
 
 _MODE = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM", "0")
+# [cf-f4] colabfold-cuda #870 (SHORT132) one-wave forms at short M, ON by default (bit-identical to cuBLAS at every M swept, 128..528, and in the
+# block): out (768, 768) at M <= 528 on the transposed 64 x 48 / 24 form (graph, L2-cold weights: 3.1-3.4 us against cuBLAS 4.6-5.2 us), q|k|v|g at
+# M <= 256 on the 64 x 96 form (6.3-6.5 against 6.7-7.2 us). Not taken: down (K 1536: 7.7-8.9 against 5.8-6.5 us) and the 64 x 192 q|k|v|g form
+# beyond 256 rows (slower than cuBLAS). FOLDJET_ENGINE_TOKEN_H100_DIT_SHORT=0: off.
+_SHORT = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIT_SHORT", "1") != "0"
+SHORT_OUT_MAX, SHORT_QKVG_MAX = 528, 256
 
 # The tile table: the form for (M rows, N, K, bias) where one beat cuBLAS in the sweeps (``scratch a5 sweep``: graph of 12 products with distinct,
 # L2-cold weights, PDL launches; us). None = cuBLAS. M = samples x tokens.
@@ -29,9 +36,14 @@ _MODE = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DIT_GEMM", "0")
 
 def pick(M: int, N: int, K: int, bias: bool) -> int | None:
     """The tile form of ``gemm_bf16_persist`` for this product, or None for cuBLAS."""
+    name = "qkvg" if (N, K) == (3072, 768) else "out" if (N, K) == (768, 768) else "down" if (N, K) == (768, 1536) else None
+    if _SHORT and not _MODE.startswith("force"):  # [cf-f4] short-M one-wave forms first
+        if name == "out" and M <= SHORT_OUT_MAX:
+            return G.SHORT
+        if name == "qkvg" and bias and M <= SHORT_QKVG_MAX:
+            return G.SHORTQ
     if _MODE == "0":
         return None
-    name = "qkvg" if (N, K) == (3072, 768) else "out" if (N, K) == (768, 768) else "down" if (N, K) == (768, 1536) else None
     if name is None or M % 64:
         return None
     if _MODE.startswith("force"):
@@ -98,7 +110,7 @@ class Route:
 
 def for_call(single, wqkvg, wo, ws, *, fp32: bool, b200: bool, f8) -> Route | None:
     """The route of one ``token_inference`` call (bf16, H100, d_single 768, no fp8), or None. ``wqkvg`` / ``wo`` / ``ws``: the pack's q|k|v|g, out and squeeze weights (used as they are)."""
-    if _MODE == "0" or fp32 or b200 or f8 or single.dtype is not torch.bfloat16 or single.shape[-1] != 768:
+    if (_MODE == "0" and not _SHORT) or fp32 or b200 or f8 or single.dtype is not torch.bfloat16 or single.shape[-1] != 768:
         return None
     if torch.compiler.is_compiling() or torch.cuda.get_device_capability(single.device) != (9, 0):
         return None
@@ -113,3 +125,22 @@ def for_call(single, wqkvg, wo, ws, *, fp32: bool, b200: bool, f8) -> Route | No
         build_failed("DiT GEMM", exc)
         return None
     return Route(g, wqkvg, wo, ws)
+
+
+def short_mm(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor | None:
+    """[cf-f4] x [M, K] @ w[N, K]^T (+ bias) on a #870 short-M form where ``pick`` names one (out at M <= 528, q|k|v|g at M <= 256), else None.
+    Bit-identical to cuBLAS's bf16 product (tests/gpu/test_dit_gemm_short.py): used by the training forward, whose products are plain cuBLAS calls."""
+    if not _SHORT or x.dtype is not torch.bfloat16 or w.dtype is not torch.bfloat16 or x.dim() != 2 or not w.is_contiguous():
+        return None
+    if torch.compiler.is_compiling() or not x.is_cuda or torch.cuda.get_device_capability(x.device) != (9, 0):
+        return None
+    M, K = x.shape
+    N = w.shape[0]
+    v = pick(M, N, K, bias is not None)
+    if v not in (G.SHORT, G.SHORTQ) or not G.supported(x, w):
+        return None
+    if bias is not None and (bias.dtype is not torch.bfloat16 or not bias.is_contiguous() or bias.numel() != N):
+        return None
+    idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    out = torch.empty(M, N, device=x.device, dtype=torch.bfloat16)
+    return _gemm(idx)(x, w, out, bias, v, pdl=True)

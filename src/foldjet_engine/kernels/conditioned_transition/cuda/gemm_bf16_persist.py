@@ -14,8 +14,9 @@ from foldjet_engine.kernels._device import num_sms
 
 _dir = str(Path(__file__).parent)
 
-#: variant ids of ``gemm_bf16_persist_sm90.cu``: 0 = 64 x 128 (1 warpgroup), 1 = 192 x 96 (3 warpgroups), 2 = 192 x 192 persistent
-ZY1W, ZY192, WS192 = 0, 1, 2
+#: variant ids of ``gemm_bf16_persist_sm90.cu``: 0 = 64 x 128 (1 warpgroup), 1 = 192 x 96 (3 warpgroups), 2 = 192 x 192 persistent,
+#: 3 = transposed 64 weight rows x 48 / 24 token rows (cf #870 SHORT132; no bias, N % 64), 4 = 64 x 192 / 96 one-wave q|k|v|g (cf #870, K 768)
+ZY1W, ZY192, WS192, SHORT, SHORTQ = 0, 1, 2, 3, 4
 
 
 def supported(x: torch.Tensor, w: torch.Tensor) -> bool:

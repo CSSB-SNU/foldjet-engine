@@ -157,3 +157,17 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - contributors of the upstream files' history: sokrypton (tout90 73, goutggin90 62, gout90 66, trans90 20 commits), Zhen Cao (gout90 1);
   `Co-authored-by` trailers: BIO-RAT, Travis Pinney, Alex Naka, Stanislav S Moroz, Danial Gharaie, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy,
   Ramith Hettiarachchi, SanggeunParrk, and the AI agents named in the trailers (Claude, Fable, ChatGPT, Gemini)
+
+## token DiT short-M GEMM forms (#870 SHORT132, bf16, device code)
+
+- upstream: `af3/src/toma_short90.cuh` @ 3dc910bf (added in 177076c428aa8b6e39758b25ad0e303468ab7c1a, PR #870 by BIO-RAT) -- `f16Short64xBMK` (the
+  transposed 64 weight rows x 48 / 24 token rows form) and `f16ShortQkv64K` (64 x 192 / 96), their exact f32-accumulate arms only, and the
+  wgmma n24 / n48 atoms
+- engine: `src/foldjet_engine/kernels/conditioned_transition/cuda/denoisegemm_bf16_cf.cuh` (`bf16Short64xBMK`, `bf16ShortQkv64K`; changed lines
+  marked `[fje]`), glue variants 3 / 4 of `gemm_bf16_persist_sm90.cu`, route `dit_gemm_route._SHORT` / `short_mm` (inference and the training forward)
+- changed: bf16 operands; the HACC (fp16-accumulate) arms, the overflow checks and the `warm` load removed; natural weight order (cf permutes the
+  weight rows, PERM32) with a one-bf16-per-accumulator staging epilogue (transposed form) or `store8` with the bias epilogue (64 x 192 form).
+  Not taken: the e4m3 forms of the same file, the up-SwiGLU forms (gated by `--approx 2` upstream), and the transposed form for the squeeze
+  (K 1536), which is slower than cuBLAS in bf16
+- contributors of the upstream file's history: sokrypton <so3@mit.edu> (1 commit); `Co-authored-by` trailers of 177076c4: bio-rat
+  <etudeofmemories8698@gmail.com>, hat8
