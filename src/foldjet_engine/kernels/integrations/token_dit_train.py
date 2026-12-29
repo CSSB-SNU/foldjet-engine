@@ -1047,6 +1047,7 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     from foldjet_engine.kernels.augmented_attention import cuda as sm90
     from foldjet_engine.kernels.augmented_attention.cuda import sm100
     from foldjet_engine.kernels.conditioned_transition import cuda as rows
+    from foldjet_engine.kernels.conditioned_transition.cuda import dit_gemm_route as _dit_route  # [cf-f4]
     from foldjet_engine.kernels.conditioned_transition.cuda import gemm_swiglu
     from foldjet_engine.kernels.conditioned_transition.cuda.train import ext
 
@@ -1122,7 +1123,10 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         sin, G, bs1, xa, xst, ada_eps, x, opt, xt if par else None, bs2 if par else None
     )  # reads the input, writes x on the way (the parallel block: xt as well)
     Wqkvg, bqkvg = W["Wqkvg"], W["bqkvg"]
-    qkvg = f8.mm(*f8.q8(xa), f8w["qkvg"], bias=bqkvg) if "qkvg" in f8p else addmm(bqkvg, xa, Wqkvg.t())
+    qkvg = f8.mm(*f8.q8(xa), f8w["qkvg"], bias=bqkvg) if "qkvg" in f8p else None
+    if qkvg is None:  # [cf-f4] colabfold-cuda #870 short-M form (bit-identical to cuBLAS) where it applies, else the line as before
+        qkvg = _dit_route.short_mm(xa, Wqkvg, bqkvg) if h100 else None
+        qkvg = addmm(bqkvg, xa, Wqkvg.t()) if qkvg is None else qkvg
     rqk = torch.empty(M, 2 * H, device=dev)
     nq, nk = W["nq"], W["nk"]
     if copies:  # (less k / v where the core reads the column view of qkvg: _kv_views)
@@ -1180,7 +1184,10 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         og = torch.empty(M, D, device=dev, dtype=at)
         T.gate_o(O, qkvg, og)
     Wo = W["Wo"]
-    y = f8.mm(*f8.q8(og), f8w["out"]) if "out" in f8p else mm(og, Wo.t())
+    y = f8.mm(*f8.q8(og), f8w["out"]) if "out" in f8p else None
+    if y is None:  # [cf-f4] colabfold-cuda #870 short-M form (bit-identical to cuBLAS) where it applies, else the line as before
+        y = _dit_route.short_mm(og, Wo) if h100 else None
+        y = mm(og, Wo.t()) if y is None else y
     rx1 = (
         "rx1" in f8p
     )  # round 4: x1 (fp32 residual after the attention branch) is not stored; res_c and the backward recompute it from the input

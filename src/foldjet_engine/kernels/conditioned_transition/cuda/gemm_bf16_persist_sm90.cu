@@ -1,9 +1,11 @@
 // gemm_bf16_persist_sm90.cu -- the token DiT's q|k|v|g, out and squeeze GEMMs (bf16, f32 accumulate) on sm_90a: out = x W^T (+ bias).
 //
-// Glue (this file, engine code) around the colabfold-cuda device bodies of denoisegemm_bf16_cf.cuh, which holds three tile forms:
+// Glue (this file, engine code) around the colabfold-cuda device bodies of denoisegemm_bf16_cf.cuh, which holds five tile forms:
 //   variant 0  ZY1W    64 x 128 tile, 1 warpgroup, grid (N/128, ceil(M/64)), 8-stage ring   -- small M (one row tile a 64 rows)
 //   variant 1  ZY192   192 x 96 tile, 3 warpgroups, grid (N/96, ceil(M/192)), 6-stage ring -- one wave of 132 SMs at 1536 < M <= 3072 for N = 768
 //   variant 2  WS192   192 x 192 tiles, persistent grid min(tiles, SMs), TMA warpgroup + 3 math warpgroups, 4-stage ring -- N = 3072
+//   variant 3  SHORT   64 weight rows x 48 (24 up to M 264) token rows, transposed, grid (N/64, ceil(M/48)), cf #870 SHORT132 -- one wave to M 528
+//   variant 4  SHORTQ  64 x 192 (96 up to M 256), 1 warpgroup, grid (ceil(M/64), N/192), cf #870 f16ShortQkv64K -- q|k|v|g at short M, K 768
 // W is the weight [N, K] in its natural order (cf permutes its rows, PERM32, to get eight consecutive channels in a lane; the epilogue here
 // transposes the pairs inside a lane quad instead: no weight copy).
 // x [M, K] bf16 (row stride may exceed K), out [M, N] bf16 contiguous, bias [N] bf16 or none (added in f32 before the one rounding).
@@ -75,6 +77,33 @@ void run(int variant, torch::Tensor& x, torch::Tensor& w, torch::Tensor& out, co
     map2d(&p.tmW, w.data_ptr(), N, K, K, BK, BN);
     p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr()); p.bias = bias; p.M = M; p.N = N; p.K = K;
     launch(dgbf::bf16ZeroY192x96K<ST, KF, BIAS>, dim3(N / BN, (M + BM - 1) / BM), dim3(384), smem, p, pdl);
+  } else if (variant == 3) {
+    // [cf-f4] transposed one-wave short-M form (cf #870 SHORT132): 64 weight rows x BM token rows a CTA, BM 24 up to 264 rows, else 48
+    TORCH_CHECK(N % 64 == 0 && bias == nullptr, "variant 3: N % 64, no bias");
+    constexpr int PRE_W = 4;
+    constexpr int ST = KF == 768 ? 12 : 15, ST24 = KF == 768 ? 12 : 20;   // K 1536: as many stages as fit 227 KB (cf: 10)
+    const bool b24 = M <= 264;
+    const int BMv = b24 ? 24 : 48;
+    dgbf::ZeroYP p{};
+    map2d(&p.tmX, x.data_ptr(), M, K, xs, BK, BMv);
+    map2d(&p.tmW, w.data_ptr(), N, K, K, BK, 64);
+    p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr()); p.bias = nullptr; p.M = M; p.N = N; p.K = K;
+    const dim3 grid(N / 64, (M + BMv - 1) / BMv);
+    if (b24) launch(dgbf::bf16Short64xBMK<24, KF, ST24, PRE_W>, grid, dim3(128), ST24 * (64 + 24) * BK * 2 + 256, p, pdl);
+    else     launch(dgbf::bf16Short64xBMK<48, KF, ST, PRE_W>, grid, dim3(128), ST * (64 + 48) * BK * 2 + 256, p, pdl);   // (+256: up to 20 mbarriers)
+  } else if (variant == 4) {
+    // [cf-f4] one-wave 64 x 192 (96 up to M 256) q|k|v|g form at short M (cf #870 f16ShortQkv64K), K 768 only
+    TORCH_CHECK(KF == 768 && N % 192 == 0, "variant 4: K 768, N % 192");
+    constexpr int ST = 6, PRE_W = 4;
+    const bool b96 = M <= 256;
+    const int BNv = b96 ? 96 : 192;
+    dgbf::ZeroYP p{};
+    map2d(&p.tmX, x.data_ptr(), M, K, xs, BK, 64);
+    map2d(&p.tmW, w.data_ptr(), N, K, K, BK, 96);
+    p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr()); p.bias = bias; p.M = M; p.N = N; p.K = K;
+    const dim3 grid((M + 63) / 64, N / BNv);
+    if (b96) launch(dgbf::bf16ShortQkv64K<96, ST, PRE_W, BIAS>, grid, dim3(128), ST * (64 + 96) * BK * 2 + 128, p, pdl);
+    else     launch(dgbf::bf16ShortQkv64K<192, ST, PRE_W, BIAS>, grid, dim3(128), ST * (64 + 192) * BK * 2 + 128, p, pdl);
   } else {
     constexpr int ST = 4, BM = 192, BN = 192, smem = ST * (BM + BN) * BK * 2 + 128;
     TORCH_CHECK(N % BN == 0 && (K / BK) % 2 == 0, "variant 2: N % 192, K / 64 even");
@@ -95,7 +124,7 @@ void gemm_bf16(torch::Tensor x, torch::Tensor w, torch::Tensor out, c10::optiona
               "bf16 operands");
   TORCH_CHECK(x.stride(1) == 1 && w.is_contiguous() && out.is_contiguous() && w.size(1) == x.size(1) && out.size(0) == x.size(0) &&
               out.size(1) == w.size(0), "shapes");
-  TORCH_CHECK(variant >= 0 && variant <= 2, "variant");
+  TORCH_CHECK(variant >= 0 && variant <= 4, "variant");
   const int64_t K = x.size(1);
   TORCH_CHECK(K == 768 || K == 1536, "K: 768 or 1536");
   const at::cuda::CUDAGuard guard(x.device());
