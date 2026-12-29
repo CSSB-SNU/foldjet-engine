@@ -30,7 +30,6 @@ bf16 on sm_90a (inference pads S to a multiple of 128 only), normalize_before_pr
 # history: docs/version_history/kernels.integrations.opm_train.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -41,6 +40,7 @@ import torch
 import triton
 import triton.language as tl
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _cast_cuda
 
 CM, CH, CZ = 64, 32, 128

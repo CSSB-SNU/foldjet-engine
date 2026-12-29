@@ -76,7 +76,7 @@ def test_ln_materialize(kind, n, seed):
 
     x = _rows(kind, n, seed)
     w, b = torch.ones(n, device="cuda"), torch.zeros(n, device="cuda")
-    xn, mean, rstd = _ln_materialize(x, w, b, EPS)
+    xn, _mean, rstd = _ln_materialize(x, w, b, EPS)
     _check(xn, _ln64(x), F.layer_norm(x, (n,), w, b, EPS))
     _check(rstd, _rstd64(x), torch.rsqrt(x.var(-1, unbiased=False) + EPS))
 
@@ -101,7 +101,7 @@ def test_adaln_epilogue_train(kind, n, seed):
     from foldjet_engine.kernels.adaln.triton.training import _epilogue_train
 
     x = _rows(kind, n, seed)
-    y, mean, rstd, gate = _epilogue_train(x, _sb_zero(x), EPS, shape_key=atom_key(M))
+    y, mean, rstd, _gate = _epilogue_train(x, _sb_zero(x), EPS, shape_key=atom_key(M))
     _check(y, 0.5 * _ln64(x), 0.5 * F.layer_norm(x, (n,), eps=EPS))
     _check(rstd, _rstd64(x), torch.rsqrt(x.var(-1, unbiased=False) + EPS))
     _check(mean, x.double().mean(-1), x.mean(-1))
@@ -127,7 +127,7 @@ def test_adaln_cond_affine_and_stats(kind, n, seed):
     lnw = torch.ones(n, device="cuda")
     aff = _cond_affine(cond, lnw, EPS, shape_key=atom_key(M))
     _check(aff, _ln64(cond), F.layer_norm(cond, (n,), eps=EPS))
-    _, rstd, c1 = _cond_affine_stats(cond, lnw, EPS, x, EPS, shape_key=atom_key(M))
+    _, rstd, _c1 = _cond_affine_stats(cond, lnw, EPS, x, EPS, shape_key=atom_key(M))
     _check(rstd, _rstd64(x), torch.rsqrt(x.var(-1, unbiased=False) + EPS))
 
 

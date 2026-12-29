@@ -47,7 +47,6 @@ LayerNorm are computed per block rather than once per stack.
 # history: docs/version_history/kernels.integrations.token_dit_train.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import contextlib
 import os
@@ -56,6 +55,7 @@ from typing import cast
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import num_sms
