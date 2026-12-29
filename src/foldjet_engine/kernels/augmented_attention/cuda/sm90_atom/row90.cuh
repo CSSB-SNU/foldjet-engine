@@ -53,6 +53,9 @@ DEVI float rcp(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : 
 DEVI float sigm(float x) { return rcp(1.f + ex2(-LOG2E * x)); }
 DEVI float silu(float x) { return x * sigm(x); }
 DEVI uint32_t pk(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi)); return r; }
+#if QKV_F16
+DEVI uint32_t pkh(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi)); return r; }
+#endif
 DEVI float rnb(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 DEVI uint32_t tf(float x) { uint32_t r; asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x)); return r; }
 DEVI float tff(float x) { return __uint_as_float(tf(x)); }       // x rounded to tf32, as a float
@@ -158,8 +161,18 @@ DEVI void st_nt(const float (*v)[4], T* p, size_t ld, int col, int g, int t) {
     *reinterpret_cast<float4*>(r1 + gp * GS) = make_float4(b[0], b[1], b[2], b[3]);
 #else
     uint32_t wa[4], wb[4];
+#if QKV_F16   // opt-in (FOLDJET_CF_ATOM_APPROX, pre90 only): the attention operands (OP stores: q, k, v) as f16 for lattn90_cfa.cu
+    if (OP) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) { wa[s] = pkh(v[gp * TPG + s][0], v[gp * TPG + s][1]); wb[s] = pkh(v[gp * TPG + s][2], v[gp * TPG + s][3]); }
+    } else {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) { wa[s] = pk(v[gp * TPG + s][0], v[gp * TPG + s][1]); wb[s] = pk(v[gp * TPG + s][2], v[gp * TPG + s][3]); }
+    }
+#else
 #pragma unroll
     for (int s = 0; s < 4; ++s) { wa[s] = pk(v[gp * TPG + s][0], v[gp * TPG + s][1]); wb[s] = pk(v[gp * TPG + s][2], v[gp * TPG + s][3]); }
+#endif
     *reinterpret_cast<uint4*>(r0 + gp * GS) = make_uint4(wa[0], wa[1], wa[2], wa[3]);
     *reinterpret_cast<uint4*>(r1 + gp * GS) = make_uint4(wb[0], wb[1], wb[2], wb[3]);
 #endif

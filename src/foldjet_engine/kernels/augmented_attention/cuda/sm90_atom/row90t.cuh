@@ -57,6 +57,14 @@ template <int NA> DEVI void put_f(uint32_t dst, const float (&d)[NA / 2], int wa
   for (int i = 0; i < NA / 4; ++i) p[i] = pk(d[2 * i], d[2 * i + 1]);
   put_t<NA>(dst, p, warp, lane);
 }
+#if QKV_F16   // opt-in (FOLDJET_CF_ATOM_APPROX): put_f with f16 pairs, for the attention operands of lattn90_cfa.cu
+template <int NA> DEVI void put_fh(uint32_t dst, const float (&d)[NA / 2], int warp, int lane) {
+  uint32_t p[NA / 4];
+#pragma unroll
+  for (int i = 0; i < NA / 4; ++i) p[i] = pkh(d[2 * i], d[2 * i + 1]);
+  put_t<NA>(dst, p, warp, lane);
+}
+#endif
 // d (+)= A[64 rows, KB k-blocks of 64 at stride as] x tile^T
 template <int NA, int KB, bool ACC> DEVI void gemm_t(float (&d)[NA / 2], uint32_t a, int as, uint32_t b) {
 #pragma unroll

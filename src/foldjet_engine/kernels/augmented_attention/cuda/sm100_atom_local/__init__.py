@@ -928,6 +928,85 @@ def attn_fwd_mma(q, k, v, bias2, groups: int = 1):
     return o, lse
 
 
+# ---------------------------------------------------- opt-in approximate forms (lattn90_cfa.cu; FOLDJET_CF_ATOM_APPROX, default off)
+#: MODE bits of lattn90_cfa.cu: B16 (f16 bias2), F16 (f16 q / k / v, f16 P), HE (16-bit exp), HQK (f16 Q K^T accumulate), PVH (f16 P V
+#: accumulate behind the overflow test). The modes built:
+CFA_MODES = (1, 2, 3, 4, 7, 15, 23, 31)
+CFA_B16, CFA_F16, CFA_HE, CFA_HQK, CFA_PVH = 1, 2, 4, 8, 16
+
+
+@functools.lru_cache(maxsize=None)
+def _cfa_load(func: str, smem: int, device_index: int, pdl: bool = True):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    with torch.cuda.device(device_index):
+        return driver.Kernel(cubin("lattn90_cfa", True), func, smem, pdl=pdl)
+
+
+#: A-B only: 0 = h_pair_bias_h (PDL), 1 = h_pair_bias_h without PDL, 2 = pair_bias_mma then a torch cast to f16
+CFA_PB: list = [0]
+
+
+def pair_bias_mma_h(z, gamma, wb, kmask, n, eps=1e-5):
+    """``pair_bias_mma`` with an f16 result (the same arithmetic, rounded to f16 once): bias2 [4, nwin, 32, 128] f16."""
+    if CFA_PB[0] == 2:
+        return pair_bias_mma(z, gamma, wb, kmask, n, eps).half()
+    d = _dev(z)
+    rows = z.numel() // DP
+    out = torch.empty(NH, z.shape[0], WQ, WK, device=z.device, dtype=torch.float16)
+    _cfa_load("h_pair_bias_h", 0, d, CFA_PB[0] == 0)(
+        (min(8 * num_sms(d), (rows + 255) // 256), 1, 1),
+        (256, 1, 1),
+        z.contiguous(),
+        gamma.float().contiguous(),
+        wb.float().contiguous(),
+        _u8(kmask),
+        out,
+        int(n),
+        int(rows),
+        float(eps),
+        int(z.dtype == torch.bfloat16),
+    )
+    return out
+
+
+def attn_fwd_cfa(q, k, v, bias2, mode: int, groups: int = 1, ovf=None):
+    """``attn_fwd_mma`` in an approximate form ``mode`` (CFA_MODES). q, k, v [A, N, 128] f16 with CFA_F16, else bf16; bias2 f16 with CFA_B16,
+    else fp32; ``ovf``: an int32 [1] counter of the warp tiles whose f16 P V overflowed and were redone in f32 (CFA_PVH), or None.
+    -> O [A, N, 128] bf16, LSE."""
+    if mode not in CFA_MODES:
+        raise ValueError(f"lattn90_cfa: mode {mode} is not built")
+    want = torch.float16 if mode & CFA_F16 else torch.bfloat16
+    if q.dtype != want or k.dtype != want or v.dtype != want:
+        raise ValueError(f"lattn90_cfa mode {mode}: q / k / v must be {want}")
+    if bias2.dtype != (torch.float16 if mode & CFA_B16 else torch.float32):
+        raise ValueError(f"lattn90_cfa mode {mode}: wrong bias2 dtype {bias2.dtype}")
+    A, N, _ = q.shape
+    G = int(groups)
+    d = _dev(q)
+    o = torch.empty(A, N, DM, device=q.device, dtype=torch.bfloat16)
+    lse = torch.empty(A, NH, N, device=q.device, dtype=torch.float32)
+    Ag = A // G
+    spc = _chunk(Ag, (N // 64) * NH * G)
+    smem = 64 * 136 * (2 if mode & CFA_B16 else 4) + 2 * (64 + 160 + 160) * 40 * 2
+    _cfa_load(f"h_attn_fwd_cfa_{mode}", smem, d)(
+        (N // 64, NH, G * ((Ag + spc - 1) // spc)),
+        (128, 1, 1),
+        q,
+        k,
+        v,
+        bias2,
+        o,
+        lse,
+        int(N),
+        int(A),
+        int(spc),
+        G,
+        ovf,
+    )
+    return o, lse
+
+
 def attn_bwd_mma(q, k, v, do, bias2, lse, dd, dkv, tf32: bool):
     """dQ, dK, dV into dkv [A N, >= 384] (row stride ``dkv.stride(0)``, columns 0 / 128 / 256 relative to its base) and dbias
     [4, nwin, 32, 128] fp32 (summed over the samples). bias2 from ``pair_bias_mma``; q, k, v, do contiguous [A, N, 128]."""
