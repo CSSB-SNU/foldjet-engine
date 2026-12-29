@@ -32,6 +32,8 @@ Each entry: `- **N** (date): text`.
 
 ### cuda:h100_sm90
 
+- **10** (2026-12-29): training at L <= 384: the dQ and dK / dV backward passes as a programmatic dependent pair (cf #1217 idea; bitwise the same).
+
 - **8** (2026-12-28): the row kernels fork the pair pass and share one launch (inference and training faster; two gradients differ in the last
   bits); fp32 training joins its side streams also when the caller runs on one of them (joins were skipped: failed captures or wrong gradients).
 - **2** (2026-11-11): B > 1 served (one step per batch row, FoldJet 5I28 confidence head).

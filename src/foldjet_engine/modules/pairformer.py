@@ -85,7 +85,7 @@ class PairformerBlock(BackendModule, MasterWeights):
         "anthropic": 2,
         "anthropic:a100_sm80": 3,
         "cuda:a100_sm80": 11,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (AttentionPairBias, Transition)
-        "cuda:h100_sm90": 12,  # 12 (merged): main 11 and design 11 are different work, so the merge of the two is a version of its own; 11: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); 10: a fp32 single track beside a bf16 pair (the single attention reads the pair in the single's dtype)
+        "cuda:h100_sm90": 13,  # 13: the TriangleAttention cores of TriangleAttention 17 (bitwise the same); 12 (merged): main 11 and design 11 are different work, so the merge of the two is a version of its own; 11: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); 10: a fp32 single track beside a bf16 pair (the single attention reads the pair in the single's dtype)
         "cuda:5090_sm120": 7,
         "cuda:b200_sm100": 2,
     }

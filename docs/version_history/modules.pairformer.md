@@ -36,6 +36,8 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 
 ### cuda (H100) / cuda:h100_sm90
 
+- **13** (2026-12-29): its TriangleAttention cores as TriangleAttention 17 (colabfold-cuda #1213 decode, bias prefetch; bitwise the same). Opt-in, default off: `FOLDJET_ENGINE_CF_HACC` (cf HACC arms of the boundary kernels, HACC 1 gated at L >= 384) and `FJE_TRIATTN_CF_EXPF` (cf exponential forms).
+
 - **11** (2026-12-28, d3): inference at d_pair 128: three boundaries run on colabfold-cuda's kernels -- incoming TriMul tail + starting front (`toutGin90K`),
   starting tail + ending front (`goutgGin90K`, fp32 bias), ending tail + pair Transition (`goutTrans3F16K`, hidden products in fp32). Block 1.4-5.5 % faster at
   L 128-1024; no longer bitwise the unfused block (fp64 rms lower). The kernels of the next entries serve LayerNorm eps other than 1e-5.

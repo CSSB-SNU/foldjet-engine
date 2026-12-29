@@ -131,6 +131,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **17** (2026-12-29): colabfold-cuda #1213 (560f103a): the work items of the stream core, the training forward core and the training backward kernels decoded without integer division; the training forward core issues the next sub-step's first bias loads behind the P V product (#1226 idea); the dQ kernel reuses a step's bias words for its second row. Bitwise the same outputs.
+
 - **16** (2026-12-28, further changes under the same number): training: the query-side backward core holds a task's dbias rows in shared memory at S 256 - 512 and has a
   warp-uniform producer role above, the backward front / tail kernel (d_pair 128, 4 x 32) and the core forward are rewritten; inference: the
   fp16-logit core overlaps the exponentials with the P V products at S >= 384 (bitwise the same).
@@ -198,6 +200,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **13** (2026-12-29): as TriangleAttention 17 (bitwise the same).
+
 - **12** (2026-12-22, af2-nowg): the width-generic backward skips every parameter gradient (the weight GEMMs `dWo` / `dW`, the gate and
   out-projection bias column sums, the LayerNorm partial sums and the unpad / cast copies) when no parameter of the call requires grad -- a
   design run descends the pair only. The pair gradient is bit-identical. L 256, fwd+bwd, CUDA graph: 731 -> 491 us (starting node), 743 -> 499 us
@@ -216,6 +220,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **8** (2026-11-22): as 5090_sm120 6 (shared sm80 source)
 
 ### `cuda:h100_sm90`
+
+- **22** (2026-12-29): as TriangleAttention 17 (bitwise the same).
 
 - **21** (2026-12-28, further changes under the same number): training: the query-side backward core holds a task's dbias rows in shared memory at S 256 - 512 and has a
   warp-uniform producer role above, the backward front / tail kernel (d_pair 128, 4 x 32) and the core forward are rewritten; inference: the
@@ -250,6 +256,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 ## _TriangleAttentionFp32Softmax
 
 ### `cuda:h100_sm90`
+
+- **20** (2026-12-29): as TriangleAttention 17: the training forward core and backward task decodes (bitwise the same).
 
 - **19** (2026-12-28): training: the core forward of 32-channel heads (`triattn_sm90.cu`): the overflow of the speculative offset is judged once per task (RF3). Inference of the RF3 class (d_pair 128): the core of TriangleAttention 16 (d1).
 - (2026-11-12): the H100 inference core of 64-channel heads (h100_dh) on a 128-query tile from L 384 (outputs bitwise unchanged)
@@ -286,6 +294,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ### `cuda:h100_sm90`
 
+- **16** (2026-12-29): as _TriangleAttentionFp32Softmax 20.
+
 - **15** (2026-12-28): as _TriangleAttentionFp32Softmax 19. Inference with 32-channel heads: the gated cores of TriangleAttention 16 (d1).
 - **3**: stays 3: no Chai-1 shape takes the d_pair 128 x 4 heads or the d_pair 256 x 8 heads path
 - **4** (2026-11-13): inference with heads of 32 (d_pair 64, d_hidden 128) on the width-generic kernels and the fp16 core (the ending
@@ -303,6 +313,8 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 ## TriangleAttentionChai1Confidence
 
 ### `cuda:h100_sm90`
+
+- **15** (2026-12-29): as _TriangleAttentionFp32Softmax 20.
 
 - **14** (2026-12-28): as _TriangleAttentionFp32Softmax 19. Inference with 32-channel heads: the gated cores of TriangleAttention 16 (d1).
 - **3**: stays 3 (as TriangleAttentionChai1)

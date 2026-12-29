@@ -385,7 +385,15 @@ def _fwd(
         # sampler step; with per-sample tables the route measured slower: A = 1, 4096 atoms 1.09x)
         f8 = (
             FP8_ROWS
-            if (FP8_ROWS and not save and not tf32 and not sf32 and set(opts) <= f8mod.OPTIONS and _shared(cond) and (not up or n >= FP8_UP_MIN_N))
+            if (
+                FP8_ROWS
+                and not save
+                and not tf32
+                and not sf32
+                and set(opts) <= f8mod.OPTIONS
+                and _shared(cond)
+                and (not up or n >= FP8_UP_MIN_N)
+            )
             else frozenset()
         )
         if f8:  # observability only (fp8.route_stats())
@@ -450,7 +458,19 @@ def _fwd(
         else:
             q, sg, k, v = cast(
                 "tuple[torch.Tensor, ...]",
-                k90.pre_fwd(s2, mod, mkv, p, tf32, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=sopts + (("QKV_F16",) if cf16 else ()), kq=kq, kq_eps=kq_eps),
+                k90.pre_fwd(
+                    s2,
+                    mod,
+                    mkv,
+                    p,
+                    tf32,
+                    eps=eps,
+                    nmod=nmod,
+                    parallel_kv=parallel_kv,
+                    options=sopts + (("QKV_F16",) if cf16 else ()),
+                    kq=kq,
+                    kq_eps=kq_eps,
+                ),
             )
         if cfm:
             want = torch.float16 if cfm & local.CFA_F16 else torch.bfloat16
